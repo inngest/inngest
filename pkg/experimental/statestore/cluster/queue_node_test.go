@@ -234,6 +234,37 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 	})
 }
 
+func TestNodeConfig_QueueFinalizePoolMaxBytes(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	for _, bad := range []int64{1, 32, queueengine.MinFinalizePoolMaxBytes - 1} {
+		_, err := NewNode(NodeConfig{
+			NodeID:                    "n-bad-fin-pool",
+			Addr:                      "n-bad-fin-pool:9000",
+			Clock:                     clk,
+			WALFS:                     sim.NewSimFS(sim.NewRand(8110)),
+			ShardFSFactory:            makeQueueSimShardFSFactory(8110),
+			KeyTTL:                    time.Hour,
+			ClaimTTL:                  time.Hour,
+			QueueFinalizePoolMaxBytes: bad,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg, "QueueFinalizePoolMaxBytes=%d must be rejected", bad)
+	}
+	for _, good := range []int64{0, -1, queueengine.MinFinalizePoolMaxBytes} {
+		n, err := NewNode(NodeConfig{
+			NodeID:                    "n-good-fin-pool",
+			Addr:                      "n-good-fin-pool:9000",
+			Clock:                     clk,
+			WALFS:                     sim.NewSimFS(sim.NewRand(8111)),
+			ShardFSFactory:            makeQueueSimShardFSFactory(8111),
+			KeyTTL:                    time.Hour,
+			ClaimTTL:                  time.Hour,
+			QueueFinalizePoolMaxBytes: good,
+		})
+		require.NoError(t, err, "QueueFinalizePoolMaxBytes=%d must be accepted", good)
+		require.NoError(t, n.Close())
+	}
+}
+
 type queueSimClusterOpts struct {
 	numNodes                         int
 	numQueueShards                   int

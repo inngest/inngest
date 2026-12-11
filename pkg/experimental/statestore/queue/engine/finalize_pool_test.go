@@ -354,6 +354,7 @@ func TestFinalizePool_WideCancelDrainsViaClaimWorkUnder64KiBPool(t *testing.T) {
 				WithTable: func(fn func(*Table) error) error {
 					return fn(tbl)
 				},
+				HasMaterializablePendingFinalizes: tbl.HasMaterializablePendingFinalizes,
 			}
 			drained := 0
 			for drained < numRuns {
@@ -1100,19 +1101,16 @@ func TestFinalizePool_MutateAndCancelParityAcrossPoolCaps(t *testing.T) {
 		t.Fatalf("pending counts: leader=%d follower=%d, want 0 / 2", leader.PendingFinalizeCount(), follower.PendingFinalizeCount())
 	}
 
-	// Pick a run whose F is hot on Leader and staged in pendingFinalizes on Follower.
+	// Pick two runs whose F is hot on Leader and staged in pendingFinalizes on Follower:
+	//   - targetGID tests delete/cancel immunity + orphan pending reconcile.
+	//   - mutateGID tests non-delete MutateItemByID (HasAtMS) parity across hot Leader and pending Follower.
 	pendSnap := follower.pendingFinalizes.Snapshot()
 	targetGID := pendSnap[0].GroupID
 	targetKey := queue.FinalizeItemKey(targetGID)
+	mutateGID := pendSnap[1].GroupID
+	mutateKey := queue.FinalizeItemKey(mutateGID)
 
-	// Table.MutateItemByID (non-delete and delete) must reject F with ErrNotFound.
-	if err := leader.MutateItemByID(ctx, queue.MutateItemByIDReq{
-		ItemIDHash: targetKey,
-		HasAtMS:    true,
-		NewAtMS:    baseMS + 5_000,
-	}); !errors.Is(err, queue.ErrNotFound) {
-		t.Fatalf("MutateItemByID(F, HasAtMS) = %v, want ErrNotFound", err)
-	}
+	// Table.MutateItemByID(Delete) must reject F with ErrNotFound.
 	if err := leader.MutateItemByID(ctx, queue.MutateItemByIDReq{
 		ItemIDHash: targetKey,
 		Delete:     true,
@@ -1120,40 +1118,31 @@ func TestFinalizePool_MutateAndCancelParityAcrossPoolCaps(t *testing.T) {
 		t.Fatalf("MutateItemByID(F, Delete) = %v, want ErrNotFound", err)
 	}
 
-	// Stage raw OpMutateItemByID (non-delete with zero Pointer/GroupID, and delete)
-	// and OpCancelItem(zero Pointer, zero GroupID, FinalizeItemKey) directly into WAL
-	// to verify both Leader (hot F) and Follower (pending F) produce identical state.
-	for _, mut := range []Mutation{
-		{
-			Op:            OpMutateItemByID,
-			ItemIDHash:    targetKey,
-			NowMS:         baseMS,
-			MutateHasAtMS: true,
-			AtMS:          baseMS + 9_000,
-		},
-		{
+	// Stage raw OpMutateItemByID(Delete) and OpCancelItem(zero Pointer, zero GroupID, FinalizeItemKey)
+	// directly into WAL to verify both Leader (hot F) and Follower (pending F) reject them identically.
+	{
+		mut := Mutation{
 			Op:           OpMutateItemByID,
 			ItemIDHash:   targetKey,
 			NowMS:        baseMS,
 			MutateDelete: true,
-		},
-	} {
+		}
 		rec, err := leader.prepareOverlayRec([]Mutation{mut}, true)
 		if err != nil {
-			t.Fatalf("prepareOverlayRec raw mutate: %v", err)
+			t.Fatalf("prepareOverlayRec raw mutate delete: %v", err)
 		}
 		s, err := leader.stagePreparedLocked(rec)
 		if err != nil {
-			t.Fatalf("stagePreparedLocked raw mutate: %v", err)
+			t.Fatalf("stagePreparedLocked raw mutate delete: %v", err)
 		}
 		if err := leaderLog.Finish(ctx, s); err != nil {
 			leader.releaseOverlayRec(rec)
-			t.Fatalf("Finish raw mutate: %v", err)
+			t.Fatalf("Finish raw mutate delete: %v", err)
 		}
 		out := leader.waitOverlayOutcome(s.LSN, rec)
 		leader.releaseOverlayRec(rec)
 		if out == nil || !errors.Is(out.err, queue.ErrNotFound) {
-			t.Fatalf("raw OpMutateItemByID outcome = %+v, want ErrNotFound", out)
+			t.Fatalf("raw OpMutateItemByID(Delete) outcome = %+v, want ErrNotFound", out)
 		}
 	}
 	if err := leader.CancelItem(ctx, queue.CancelItemReq{
@@ -1176,7 +1165,7 @@ func TestFinalizePool_MutateAndCancelParityAcrossPoolCaps(t *testing.T) {
 		t.Fatalf("tombstone counts mismatch: leader=(%d,%d,%d,%d,%d) follower=(%d,%d,%d,%d,%d)",
 			lg, li, lp, lr, ls, fg, fi, fp, fr, fs)
 	}
-	// Leader's hot F must still be readable with original AtMS via GetItem.
+	// Leader's hot F and Follower's pending F must both remain readable with original AtMS.
 	itemL, err := leader.GetItem(ctx, targetKey)
 	if err != nil {
 		t.Fatalf("leader GetItem(F): %v", err)
@@ -1184,7 +1173,6 @@ func TestFinalizePool_MutateAndCancelParityAcrossPoolCaps(t *testing.T) {
 	if itemL.AtMS != baseMS {
 		t.Fatalf("leader F.AtMS mutated to %d, want %d", itemL.AtMS, baseMS)
 	}
-	// After follower materializes pending F (by draining its hot F), GetItem matches.
 	if leader.RunTrackerDigest() != follower.RunTrackerDigest() {
 		t.Fatalf("RunTrackerDigest mismatch: leader=%x follower=%x", leader.RunTrackerDigest(), follower.RunTrackerDigest())
 	}
@@ -1215,6 +1203,61 @@ func TestFinalizePool_MutateAndCancelParityAcrossPoolCaps(t *testing.T) {
 	if recStats.Staged[ReconcileKindRetrackFinalize] != 1 {
 		t.Fatalf("expected 1 ReconcileKindRetrackFinalize staged for orphaned pending F, got %d",
 			recStats.Staged[ReconcileKindRetrackFinalize])
+	}
+
+	// Non-delete MutateItemByID(HasAtMS) on mutateGID (hot on Leader, pending on Follower)
+	// must apply identically on both replicas and allow subsequent Claim + Ack parity.
+	mutatedAtMS := baseMS + 5_000
+	if err := leader.MutateItemByID(ctx, queue.MutateItemByIDReq{
+		ItemIDHash: mutateKey,
+		HasAtMS:    true,
+		NewAtMS:    mutatedAtMS,
+	}); err != nil {
+		t.Fatalf("leader MutateItemByID(F, HasAtMS): %v", err)
+	}
+	replicate()
+	gotL, err := leader.GetItem(ctx, mutateKey)
+	if err != nil || gotL.AtMS != mutatedAtMS {
+		t.Fatalf("leader GetItem(mutated F) = (%+v, %v), want AtMS=%d", gotL, err, mutatedAtMS)
+	}
+	gotF, err := follower.GetItem(ctx, mutateKey)
+	if err != nil || gotF.AtMS != mutatedAtMS {
+		t.Fatalf("follower GetItem(mutated F) = (%+v, %v), want AtMS=%d", gotF, err, mutatedAtMS)
+	}
+	if leader.RunTrackerDigest() != follower.RunTrackerDigest() {
+		t.Fatalf("RunTrackerDigest mismatch after MutateItemByID(F): leader=%x follower=%x",
+			leader.RunTrackerDigest(), follower.RunTrackerDigest())
+	}
+
+	// Advance clock past mutatedAtMS and drain all 3 finalize jobs across Leader -> Follower.
+	clk.Advance(10 * time.Second)
+	finPtr := queue.FinalizePointer(sc)
+	cl, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:    finPtr,
+		MaxItems:   10,
+		LeaseTTLMS: 30_000,
+		OwnerID:    [16]byte{4},
+	})
+	if err != nil || len(cl.Items) != 3 {
+		t.Fatalf("ClaimBatch(finPtr) after MutateItemByID(F): len=%d err=%v, want 3", len(cl.Items), err)
+	}
+	replicate()
+	for _, it := range cl.Items {
+		if err := leader.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: it.ItemIDHash,
+			LeaseToken: it.LeaseToken,
+		}); err != nil {
+			t.Fatalf("AckLease(%x): %v", it.GroupID, err)
+		}
+	}
+	replicate()
+	if leader.RunTrackerDigest() != follower.RunTrackerDigest() {
+		t.Fatalf("RunTrackerDigest mismatch after draining mutated F: leader=%x follower=%x",
+			leader.RunTrackerDigest(), follower.RunTrackerDigest())
+	}
+	if leader.Stats().BacklogSize != 0 || follower.Stats().BacklogSize != 0 {
+		t.Fatalf("expected 0 backlog after drain: leader=%d follower=%d",
+			leader.Stats().BacklogSize, follower.Stats().BacklogSize)
 	}
 	assertTrackerHealthy(t, leader)
 	assertTrackerHealthy(t, follower)
@@ -1380,6 +1423,7 @@ func TestFinalizePool_ClaimWorkDrainsRestoredPendingUnderContinuousNormalWork(t 
 		WithTable: func(fn func(*Table) error) error {
 			return fn(tbl2)
 		},
+		HasMaterializablePendingFinalizes: tbl2.HasMaterializablePendingFinalizes,
 	}
 
 	finDrained := 0
@@ -1481,6 +1525,7 @@ func TestFinalizePool_ClaimWorkParksAndWakesOnAckFinalize(t *testing.T) {
 		WithTable: func(fn func(*Table) error) error {
 			return fn(tbl)
 		},
+		HasMaterializablePendingFinalizes: tbl.HasMaterializablePendingFinalizes,
 	}
 
 	type claimResult struct {
@@ -1607,15 +1652,15 @@ func TestFinalizePool_BoundedReadyHubMaxEntriesOne(t *testing.T) {
 		}
 	}
 
+	totalExpected := numFinRuns + numNormPtrs
 	deps := ClaimWorkDeps{
 		Clock: clk,
 		Hub:   hub,
 		WithTable: func(fn func(*Table) error) error {
 			return fn(tbl)
 		},
+		HasMaterializablePendingFinalizes: tbl.HasMaterializablePendingFinalizes,
 	}
-
-	totalExpected := numFinRuns + numNormPtrs
 	drained := 0
 	for drained < totalExpected {
 		if hub.Len() > 1 {
@@ -2099,6 +2144,63 @@ func TestFinalizePool_RejectsCorruptCheckpoints(t *testing.T) {
 				s.HeadItems[0].ItemID = []byte("wrong-finalize-id")
 			},
 		},
+		{
+			name: "non_finalize_item_on_finalize_pointer",
+			mutate: func(s *ckptSnapshot) {
+				id := []byte("normal-on-fin-ptr")
+				s.HeadItems = append(s.HeadItems, ckptHotItem{
+					Pointer:    ptrFin,
+					AtMS:       baseMS,
+					ItemIDHash: queue.HashItemID(id),
+					GroupID:    makeGroupIDWithTS(baseMS, 501),
+					EnqueueLSN: 1,
+					LastMutLSN: 1,
+					Flags:      0,
+					ItemID:     id,
+				})
+			},
+		},
+		{
+			name: "non_finalize_item_with_finalize_item_id",
+			mutate: func(s *ckptSnapshot) {
+				gid := makeGroupIDWithTS(baseMS, 502)
+				id := queue.FinalizeItemID(gid)
+				s.HeadItems = append(s.HeadItems, ckptHotItem{
+					Pointer:    ptrStep,
+					AtMS:       baseMS,
+					ItemIDHash: queue.HashItemID([]byte("other-key")),
+					GroupID:    gid,
+					EnqueueLSN: 1,
+					LastMutLSN: 1,
+					Flags:      0,
+					ItemID:     id,
+				})
+			},
+		},
+		{
+			name: "non_finalize_item_with_finalize_item_key",
+			mutate: func(s *ckptSnapshot) {
+				gid := makeGroupIDWithTS(baseMS, 503)
+				s.HeadItems = append(s.HeadItems, ckptHotItem{
+					Pointer:    ptrStep,
+					AtMS:       baseMS,
+					ItemIDHash: queue.FinalizeItemKey(gid),
+					GroupID:    gid,
+					EnqueueLSN: 1,
+					LastMutLSN: 1,
+					Flags:      0,
+					ItemID:     []byte("normal-id-spoofed-hash"),
+				})
+			},
+		},
+		{
+			name: "conflicting_nonzero_l1_pending_scope",
+			mutate: func(s *ckptSnapshot) {
+				bad := s.PendingFinalizes[0].Scope
+				bad.L1[0] ^= 0xFF
+				s.PendingFinalizes[0].Scope = bad
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -2109,4 +2211,1266 @@ func TestFinalizePool_RejectsCorruptCheckpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinalizePool_RestoreRespectsCapAndPrioritizesActiveLeases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("three_unleased_hot_into_one_slot_pool", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 7, 15, 0, 0, 0, 0, time.UTC))
+		log1 := NewLocalLog()
+		tbl1, err := NewTable(TableOptions{
+			VShard:               1,
+			Log:                  log1,
+			Clock:                clk,
+			FinalizePoolMaxBytes: DefaultFinalizePoolMaxBytes,
+			PoisonOnFree:         true,
+		})
+		if err != nil {
+			t.Fatalf("NewTable tbl1: %v", err)
+		}
+		log1.BindTable(tbl1)
+		defer func() { _ = tbl1.Close() }()
+
+		sc := makeFullScope(73, 1, 1, 7301)
+		ptrStep := makeRunTestPtr(sc, 1)
+		ptrFin := queue.FinalizePointer(sc)
+		baseMS := clk.NowMS()
+
+		for i := 0; i < 3; i++ {
+			confirmedFinalizeStart(t, tbl1, clk, ptrStep, makeGroupIDWithTS(baseMS, uint64(i+1)), fmt.Sprintf("cap-unleased-%d", i))
+		}
+		if err := tbl1.CancelPointer(ctx, ptrStep); err != nil {
+			t.Fatalf("CancelPointer: %v", err)
+		}
+		if tbl1.Stats().HotItemCount != 3 || tbl1.PendingFinalizeCount() != 0 {
+			t.Fatalf("src stats=%+v pending=%d, want hot=3 pending=0", tbl1.Stats(), tbl1.PendingFinalizeCount())
+		}
+
+		ckpt, wrote, err := tbl1.SpillAndCheckpoint(ctx, log1.LastLSN())
+		if err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+		}
+
+		log2 := NewLocalLog()
+		tbl2, err := NewTable(TableOptions{
+			VShard:               1,
+			Log:                  log2,
+			Clock:                clk,
+			FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot = 64 B
+			PoisonOnFree:         true,
+		})
+		if err != nil {
+			t.Fatalf("NewTable tbl2: %v", err)
+		}
+		log2.BindTable(tbl2)
+		defer func() { _ = tbl2.Close() }()
+
+		if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+
+		if got := tbl2.FinalizePoolAllocatedBytes(); got != arenaFinalizeChunkSize {
+			t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, arenaFinalizeChunkSize)
+		}
+		st := tbl2.Stats()
+		if st.HotItemCount != 1 || st.PendingFinalizeCount != 2 || st.BacklogSize != 3 {
+			t.Fatalf("restored stats = %+v, want hot=1 pending=2 backlog=3", st)
+		}
+		if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("VerifyRunTrackerInvariants after restore: %v", err)
+		}
+
+		drained := 0
+		for drained < 3 {
+			cl, err := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{
+				Pointer:    ptrFin,
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				ClientID:   "w-drain",
+			})
+			if err != nil || len(cl.Items) != 1 {
+				t.Fatalf("ClaimBatch drained=%d: items=%d err=%v", drained, len(cl.Items), err)
+			}
+			if err := tbl2.AckLease(ctx, queue.AckLeaseReq{
+				ItemIDHash: cl.Items[0].ItemIDHash,
+				LeaseToken: cl.Items[0].LeaseToken,
+				ClientID:   "w-drain",
+			}); err != nil {
+				t.Fatalf("AckLease drained=%d: %v", drained, err)
+			}
+			drained++
+		}
+		if tbl2.FinalizePoolAllocatedBytes() != 0 || tbl2.PendingFinalizeCount() != 0 || tbl2.Stats().BacklogSize != 0 {
+			t.Fatalf("expected empty after drain: pool=%d pending=%d stats=%+v",
+				tbl2.FinalizePoolAllocatedBytes(), tbl2.PendingFinalizeCount(), tbl2.Stats())
+		}
+		assertTrackerHealthy(t, tbl2)
+	})
+
+	t.Run("inprog_lease_prioritized_over_unleased_hot_into_one_slot_pool", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 7, 15, 1, 0, 0, 0, time.UTC))
+		log1 := NewLocalLog()
+		tbl1, err := NewTable(TableOptions{
+			VShard:               1,
+			Log:                  log1,
+			Clock:                clk,
+			FinalizePoolMaxBytes: DefaultFinalizePoolMaxBytes,
+			PoisonOnFree:         true,
+		})
+		if err != nil {
+			t.Fatalf("NewTable tbl1: %v", err)
+		}
+		log1.BindTable(tbl1)
+		defer func() { _ = tbl1.Close() }()
+
+		sc := makeFullScope(74, 1, 1, 7401)
+		ptrStep := makeRunTestPtr(sc, 1)
+		ptrFin := queue.FinalizePointer(sc)
+		baseMS := clk.NowMS()
+
+		for i := 0; i < 3; i++ {
+			confirmedFinalizeStart(t, tbl1, clk, ptrStep, makeGroupIDWithTS(baseMS, uint64(i+1)), fmt.Sprintf("cap-inprog-%d", i))
+		}
+		if err := tbl1.CancelPointer(ctx, ptrStep); err != nil {
+			t.Fatalf("CancelPointer: %v", err)
+		}
+		clInProg, err := tbl1.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    ptrFin,
+			MaxItems:   1,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w-active",
+		})
+		if err != nil || len(clInProg.Items) != 1 {
+			t.Fatalf("ClaimBatch active lease: items=%d err=%v", len(clInProg.Items), err)
+		}
+		activeF := clInProg.Items[0]
+
+		ckpt, wrote, err := tbl1.SpillAndCheckpoint(ctx, log1.LastLSN())
+		if err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+		}
+
+		log2 := NewLocalLog()
+		tbl2, err := NewTable(TableOptions{
+			VShard:               1,
+			Log:                  log2,
+			Clock:                clk,
+			FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot = 64 B
+			PoisonOnFree:         true,
+		})
+		if err != nil {
+			t.Fatalf("NewTable tbl2: %v", err)
+		}
+		log2.BindTable(tbl2)
+		defer func() { _ = tbl2.Close() }()
+
+		if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+
+		if got := tbl2.FinalizePoolAllocatedBytes(); got != arenaFinalizeChunkSize {
+			t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, arenaFinalizeChunkSize)
+		}
+		st := tbl2.Stats()
+		if st.InProgCount != 1 || st.HotItemCount != 0 || st.PendingFinalizeCount != 2 || st.BacklogSize != 2 {
+			t.Fatalf("restored stats = %+v, want inProg=1 hot=0 pending=2 backlog=2", st)
+		}
+		if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+		}
+
+		// Ack active lease -> immediately materializes 1 of the 2 pending finalizes.
+		if err := tbl2.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: activeF.ItemIDHash,
+			LeaseToken: activeF.LeaseToken,
+			ClientID:   "w-active",
+		}); err != nil {
+			t.Fatalf("AckLease activeF: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			cl, err := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{
+				Pointer:    ptrFin,
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				ClientID:   "w-drain",
+			})
+			if err != nil || len(cl.Items) != 1 {
+				t.Fatalf("ClaimBatch remaining %d: items=%d err=%v", i, len(cl.Items), err)
+			}
+			if err := tbl2.AckLease(ctx, queue.AckLeaseReq{
+				ItemIDHash: cl.Items[0].ItemIDHash,
+				LeaseToken: cl.Items[0].LeaseToken,
+				ClientID:   "w-drain",
+			}); err != nil {
+				t.Fatalf("AckLease remaining %d: %v", i, err)
+			}
+		}
+		if tbl2.FinalizePoolAllocatedBytes() != 0 || tbl2.PendingFinalizeCount() != 0 || tbl2.Stats().BacklogSize != 0 {
+			t.Fatalf("expected clean empty after drain: pool=%d pending=%d stats=%+v",
+				tbl2.FinalizePoolAllocatedBytes(), tbl2.PendingFinalizeCount(), tbl2.Stats())
+		}
+		assertTrackerHealthy(t, tbl2)
+	})
+}
+
+func TestFinalizePool_LogicalReadsAndDepthParityWithPending(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC))
+
+	smallLog := NewLocalLog()
+	small, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  smallLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable small: %v", err)
+	}
+	smallLog.BindTable(small)
+	defer func() { _ = small.Close() }()
+
+	largeLog := NewLocalLog()
+	large, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  largeLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: DefaultFinalizePoolMaxBytes, // 16 MiB
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable large: %v", err)
+	}
+	defer func() { _ = large.Close() }()
+
+	var repLSN uint64
+	syncLarge := func() {
+		t.Helper()
+		for _, r := range smallLog.RecordsAfter(repLSN) {
+			if err := large.AddReplicated(r.LSN, r.Payload); err != nil {
+				t.Fatalf("large.AddReplicated(%d): %v", r.LSN, err)
+			}
+			if err := large.Commit(r.LSN); err != nil {
+				t.Fatalf("large.Commit(%d): %v", r.LSN, err)
+			}
+			large.SetPersistedCommitLSN(r.LSN)
+			if err := large.Apply(r.LSN); err != nil {
+				t.Fatalf("large.Apply(%d): %v", r.LSN, err)
+			}
+			repLSN = r.LSN
+		}
+	}
+
+	sc := makeFullScope(75, 1, 1, 7501)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := queue.FinalizePointer(sc)
+	baseMS := clk.NowMS()
+
+	gid1 := makeGroupIDWithTS(baseMS, 1)
+	gid2 := makeGroupIDWithTS(baseMS, 2)
+	confirmedFinalizeStart(t, small, clk, ptrStep, gid1, "read-s1")
+	confirmedFinalizeStart(t, small, clk, ptrStep, gid2, "read-s2")
+	if err := small.CancelPointer(ctx, ptrStep); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	syncLarge()
+
+	stSmall := small.Stats()
+	stLarge := large.Stats()
+	if stSmall.HotItemCount != 1 || stSmall.PendingFinalizeCount != 1 || stSmall.BacklogSize != 2 {
+		t.Fatalf("small stats = %+v, want hot=1 pending=1 backlog=2", stSmall)
+	}
+	if stLarge.HotItemCount != 2 || stLarge.PendingFinalizeCount != 0 || stLarge.BacklogSize != 2 {
+		t.Fatalf("large stats = %+v, want hot=2 pending=0 backlog=2", stLarge)
+	}
+	if stSmall.BacklogSize != stLarge.BacklogSize {
+		t.Fatalf("BacklogSize mismatch: small=%d large=%d", stSmall.BacklogSize, stLarge.BacklogSize)
+	}
+	if small.RunTrackerDigest() != large.RunTrackerDigest() {
+		t.Fatalf("RunTrackerDigest mismatch: small=%x large=%x", small.RunTrackerDigest(), large.RunTrackerDigest())
+	}
+
+	for _, gid := range [][16]byte{gid1, gid2} {
+		fKey := queue.FinalizeItemKey(gid)
+		itS, err := small.GetItem(ctx, fKey)
+		if err != nil {
+			t.Fatalf("small.GetItem(%x): %v", gid, err)
+		}
+		itL, err := large.GetItem(ctx, fKey)
+		if err != nil {
+			t.Fatalf("large.GetItem(%x): %v", gid, err)
+		}
+		if itS.Pointer != itL.Pointer || !bytes.Equal(itS.ItemID, itL.ItemID) ||
+			itS.ItemIDHash != itL.ItemIDHash || itS.GroupID != itL.GroupID ||
+			itS.AtMS != itL.AtMS || itS.EnqueueLSN != itL.EnqueueLSN ||
+			itS.Flags != itL.Flags || itS.Location != queue.ItemLocHot || itL.Location != queue.ItemLocHot {
+			t.Fatalf("GetItem mismatch for %x:\nsmall=%+v\nlarge=%+v", gid, itS, itL)
+		}
+
+		inspS, err := small.InspectItem(ctx, fKey)
+		if err != nil {
+			t.Fatalf("small.InspectItem(%x): %v", gid, err)
+		}
+		inspL, err := large.InspectItem(ctx, fKey)
+		if err != nil {
+			t.Fatalf("large.InspectItem(%x): %v", gid, err)
+		}
+		if inspS.Item.ItemIDHash != inspL.Item.ItemIDHash || inspS.Item.Pointer != inspL.Item.Pointer {
+			t.Fatalf("InspectItem mismatch for %x: small=%+v large=%+v", gid, inspS.Item, inspL.Item)
+		}
+
+		grpS, err := small.ItemsByGroup(ctx, gid)
+		if err != nil {
+			t.Fatalf("small.ItemsByGroup(%x): %v", gid, err)
+		}
+		grpL, err := large.ItemsByGroup(ctx, gid)
+		if err != nil {
+			t.Fatalf("large.ItemsByGroup(%x): %v", gid, err)
+		}
+		if len(grpS.Items) != 1 || len(grpL.Items) != 1 || grpS.Items[0] != grpL.Items[0] {
+			t.Fatalf("ItemsByGroup mismatch for %x: small=%+v large=%+v", gid, grpS.Items, grpL.Items)
+		}
+
+		if err := small.MutateItemByID(ctx, queue.MutateItemByIDReq{ItemIDHash: fKey, Delete: true}); !errors.Is(err, queue.ErrNotFound) {
+			t.Fatalf("small.MutateItemByID(%x) = %v, want ErrNotFound", gid, err)
+		}
+	}
+
+	peekS, err := small.PeekPointer(ctx, queue.PeekPointerReq{Pointer: ptrFin, MaxItems: 10})
+	if err != nil {
+		t.Fatalf("small.PeekPointer: %v", err)
+	}
+	peekL, err := large.PeekPointer(ctx, queue.PeekPointerReq{Pointer: ptrFin, MaxItems: 10})
+	if err != nil {
+		t.Fatalf("large.PeekPointer: %v", err)
+	}
+	if len(peekS) != 2 || len(peekL) != 2 {
+		t.Fatalf("PeekPointer len: small=%d large=%d, want 2", len(peekS), len(peekL))
+	}
+	for i := range peekS {
+		if peekS[i].ItemIDHash != peekL[i].ItemIDHash || peekS[i].AtMS != peekL[i].AtMS || !bytes.Equal(peekS[i].ItemID, peekL[i].ItemID) {
+			t.Fatalf("PeekPointer[%d] mismatch: small=%+v large=%+v", i, peekS[i], peekL[i])
+		}
+	}
+
+	// Verify pagination cursor + limit across materialized and pending finalizes.
+	page1, err := small.PeekPointer(ctx, queue.PeekPointerReq{Pointer: ptrFin, MaxItems: 1})
+	if err != nil || len(page1) != 1 || page1[0].ItemIDHash != peekS[0].ItemIDHash {
+		t.Fatalf("PeekPointer page1 = %+v err=%v", page1, err)
+	}
+	page2, err := small.PeekPointer(ctx, queue.PeekPointerReq{
+		Pointer:         ptrFin,
+		MaxItems:        1,
+		HasAfterCursor:  true,
+		AfterAtMS:       page1[0].AtMS,
+		AfterItemIDHash: page1[0].ItemIDHash,
+	})
+	if err != nil || len(page2) != 1 || page2[0].ItemIDHash != peekS[1].ItemIDHash {
+		t.Fatalf("PeekPointer page2 = %+v err=%v", page2, err)
+	}
+
+	assertTrackerHealthy(t, small)
+	assertTrackerHealthy(t, large)
+}
+
+func TestFinalizePool_CheckpointPartialScopeBackfillAndNormalization(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC))
+	log1 := NewLocalLog()
+	tbl1, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  log1,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable tbl1: %v", err)
+	}
+	log1.BindTable(tbl1)
+	defer func() { _ = tbl1.Close() }()
+
+	fullScope := makeFullScope(76, 10, 20, 7601)
+	partialScope := queue.ScopePath{L4: fullScope.L4}
+	ptrPartial := makeRunTestPtr(partialScope, 1)
+	ptrFull := makeRunTestPtr(fullScope, 2)
+	baseMS := clk.NowMS()
+
+	gid1 := makeGroupIDWithTS(baseMS, 1)
+	gid2 := makeGroupIDWithTS(baseMS, 2)
+	gid3 := makeGroupIDWithTS(baseMS, 3)
+
+	// Confirm 2 runs with partial scope (zero L1..L3) and cancel so run 1 fills
+	// the 1-slot pool and run 2 lands in pendingFinalizes with partialScope.
+	confirmedFinalizeStart(t, tbl1, clk, ptrPartial, gid1, "bf-1")
+	confirmedFinalizeStart(t, tbl1, clk, ptrPartial, gid2, "bf-2")
+	if err := tbl1.CancelPointer(ctx, ptrPartial); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	if tbl1.PendingFinalizeCount() != 1 {
+		t.Fatalf("PendingFinalizeCount = %d, want 1", tbl1.PendingFinalizeCount())
+	}
+
+	// Confirm a 3rd run under the same L4 with fullScope; internScopeLocked
+	// backfills L1..L3 on the shared scopeSlot while pendingFinalizes still
+	// holds partialScope.
+	confirmedFinalizeStart(t, tbl1, clk, ptrFull, gid3, "bf-3")
+
+	ckpt, wrote, err := tbl1.SpillAndCheckpoint(ctx, log1.LastLSN())
+	if err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+
+	log2 := NewLocalLog()
+	tbl2, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  log2,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize,
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable tbl2: %v", err)
+	}
+	log2.BindTable(tbl2)
+	defer func() { _ = tbl2.Close() }()
+
+	if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
+		t.Fatalf("RestoreFromCheckpoint with partial-to-full scope backfill failed: %v", err)
+	}
+	pfSnap := tbl2.pendingFinalizes.Snapshot()
+	if len(pfSnap) != 1 {
+		t.Fatalf("restored pendingFinalizes len = %d, want 1", len(pfSnap))
+	}
+	if pfSnap[0].GroupID != gid1 && pfSnap[0].GroupID != gid2 {
+		t.Fatalf("unexpected pendingFinalize GroupID %x", pfSnap[0].GroupID)
+	}
+	if pfSnap[0].Scope != fullScope {
+		t.Fatalf("restored pendingFinalize Scope = %+v, want normalized fullScope %+v", pfSnap[0].Scope, fullScope)
+	}
+	if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("VerifyRunTrackerInvariants after backfill restore: %v", err)
+	}
+}
+
+func TestFinalizePool_SequentialRejectedAndReverseAsymmetryParity(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 18, 0, 0, 0, 0, time.UTC))
+
+	leaderLog := NewLocalLog()
+	leader, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  leaderLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // small leader: 1 slot (64 B)
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable leader: %v", err)
+	}
+	leaderLog.BindTable(leader)
+	defer func() { _ = leader.Close() }()
+
+	followerLog := NewLocalLog()
+	follower, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  followerLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: DefaultFinalizePoolMaxBytes, // large follower: 16 MiB
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	var repLSN uint64
+	syncAndAssertParity := func(label string, gids [][16]byte) {
+		t.Helper()
+		for _, r := range leaderLog.RecordsAfter(repLSN) {
+			if err := follower.AddReplicated(r.LSN, r.Payload); err != nil {
+				t.Fatalf("%s: follower.AddReplicated(%d): %v", label, r.LSN, err)
+			}
+			if err := follower.Commit(r.LSN); err != nil {
+				t.Fatalf("%s: follower.Commit(%d): %v", label, r.LSN, err)
+			}
+			follower.SetPersistedCommitLSN(r.LSN)
+			if err := follower.Apply(r.LSN); err != nil {
+				t.Fatalf("%s: follower.Apply(%d): %v", label, r.LSN, err)
+			}
+			repLSN = r.LSN
+		}
+		if leader.RunTrackerDigest() != follower.RunTrackerDigest() {
+			t.Fatalf("%s: digest mismatch leader=%x follower=%x", label, leader.RunTrackerDigest(), follower.RunTrackerDigest())
+		}
+		if leader.Stats().BacklogSize != follower.Stats().BacklogSize {
+			t.Fatalf("%s: BacklogSize mismatch leader=%+v follower=%+v", label, leader.Stats(), follower.Stats())
+		}
+		for _, gid := range gids {
+			fKey := queue.FinalizeItemKey(gid)
+			itL, errL := leader.GetItem(ctx, fKey)
+			itF, errF := follower.GetItem(ctx, fKey)
+			if !errors.Is(errL, errF) {
+				t.Fatalf("%s: GetItem(%x) err mismatch leader=%v follower=%v", label, gid, errL, errF)
+			}
+			if errL == nil && (itL.ItemIDHash != itF.ItemIDHash || itL.InProgress != itF.InProgress || itL.AtMS != itF.AtMS) {
+				t.Fatalf("%s: GetItem(%x) mismatch leader=%+v follower=%+v", label, gid, itL, itF)
+			}
+			gL, err := leader.ItemsByGroup(ctx, gid)
+			if err != nil {
+				t.Fatalf("%s: leader.ItemsByGroup(%x): %v", label, gid, err)
+			}
+			gF, err := follower.ItemsByGroup(ctx, gid)
+			if err != nil {
+				t.Fatalf("%s: follower.ItemsByGroup(%x): %v", label, gid, err)
+			}
+			if len(gL.Items) != len(gF.Items) {
+				t.Fatalf("%s: ItemsByGroup(%x) len mismatch leader=%d follower=%d", label, gid, len(gL.Items), len(gF.Items))
+			}
+		}
+		if err := leader.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("%s: leader invariants: %v", label, err)
+		}
+		if err := follower.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("%s: follower invariants: %v", label, err)
+		}
+	}
+
+	sc := makeFullScope(77, 1, 1, 7701)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := queue.FinalizePointer(sc)
+	baseMS := clk.NowMS()
+
+	gids := make([][16]byte, 4)
+	for i := range gids {
+		gids[i] = makeGroupIDWithTS(baseMS, uint64(i+1))
+		confirmedFinalizeStart(t, leader, clk, ptrStep, gids[i], fmt.Sprintf("rev-s-%d", i))
+	}
+	if err := leader.CancelPointer(ctx, ptrStep); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	syncAndAssertParity("after_cancel", gids)
+
+	// ClaimBatch with Sequential: true on FinalizePointer must be rejected.
+	if _, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:    ptrFin,
+		MaxItems:   1,
+		Sequential: true,
+		LeaseTTLMS: 30_000,
+		ClientID:   "w-seq",
+	}); !errors.Is(err, queue.ErrInvalidArg) {
+		t.Fatalf("ClaimBatch(FinalizePointer, Sequential=true) = %v, want ErrInvalidArg", err)
+	}
+
+	// Claim F0, requeue into L0, claim next F1, CommitLease with successor,
+	// claim + ack remaining Fs, then advance clock and drain requeued F0.
+	cl0, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 30_000, ClientID: "w-rev"})
+	if err != nil || len(cl0.Items) != 1 {
+		t.Fatalf("ClaimBatch 0: items=%d err=%v", len(cl0.Items), err)
+	}
+	syncAndAssertParity("after_claim0", gids)
+
+	f0FutureAt := baseMS + L0ImmediateHorizonMS + 10_000
+	if err := leader.Requeue(ctx, queue.RequeueReq{
+		ItemIDHash: cl0.Items[0].ItemIDHash,
+		LeaseToken: cl0.Items[0].LeaseToken,
+		NewAtMS:    f0FutureAt,
+		ClientID:   "w-rev",
+	}); err != nil {
+		t.Fatalf("Requeue F0 to L0: %v", err)
+	}
+	syncAndAssertParity("after_requeue_l0", gids)
+
+	// Anti-starvation allows leader (1-slot pool pinned by sleeping L0 F0) to
+	// materialize and claim the next due pending finalize!
+	cl1, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 30_000, ClientID: "w-rev"})
+	if err != nil || len(cl1.Items) != 1 {
+		t.Fatalf("ClaimBatch 1 (with F0 sleeping in L0): items=%d err=%v", len(cl1.Items), err)
+	}
+	syncAndAssertParity("after_claim1", gids)
+
+	// CommitLease on F1 with a successor job on a fresh non-canceled pointer
+	// (belongs to a new group so F1 finishes cleanly while normal work is enqueued).
+	ptrStep2 := makeRunTestPtr(sc, 2)
+	if _, err := leader.CommitLease(ctx, queue.CommitLeaseReq{
+		Ack: queue.AckLeaseReq{
+			ItemIDHash: cl1.Items[0].ItemIDHash,
+			LeaseToken: cl1.Items[0].LeaseToken,
+			ClientID:   "w-rev",
+		},
+		Next: []queue.EnqueueReq{{
+			Pointer: ptrStep2,
+			ItemID:  []byte("rev-commit-succ"),
+			GroupID: makeGroupIDWithTS(baseMS, 999),
+			AtMS:    clk.NowMS(),
+			Payload: []byte("ok"),
+		}},
+	}); err != nil {
+		t.Fatalf("CommitLease F1: %v", err)
+	}
+	syncAndAssertParity("after_commit_lease", gids)
+
+	// Apply a direct OpClaim with Sequential: true on FinalizePointer on both
+	// replicas to prove applyClaimLocked never sets ps.sequential or performs
+	// head-of-line rejection on FinalizePointer.
+	remainingDue := 2
+	for i := 0; i < remainingDue; i++ {
+		cl, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 30_000, ClientID: "w-rev"})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("ClaimBatch rem %d: items=%d err=%v", i, len(cl.Items), err)
+		}
+		if err := leader.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			ClientID:   "w-rev",
+		}); err != nil {
+			t.Fatalf("AckLease rem %d: %v", i, err)
+		}
+		syncAndAssertParity(fmt.Sprintf("after_ack_rem_%d", i), gids)
+	}
+
+	// Advance clock to wake F0 from L0, apply a synthetic OpClaim with
+	// Sequential: true on both replicas, and ack F0.
+	clk.Advance(time.Duration(L0ImmediateHorizonMS+15_000) * time.Millisecond)
+	if _, err := leader.PromoteDue(ctx, clk.NowMS()); err != nil {
+		t.Fatalf("PromoteDue: %v", err)
+	}
+	f0ID := queue.FinalizeItemID(cl0.Items[0].GroupID)
+	seqClaimPayload := AppendMutations(nil, []Mutation{{
+		Op:             OpClaim,
+		Pointer:        ptrFin,
+		GroupID:        cl0.Items[0].GroupID,
+		ItemIDHash:     cl0.Items[0].ItemIDHash,
+		ItemID:         f0ID,
+		AtMS:           f0FutureAt,
+		EnqueueLSN:     cl0.Items[0].EnqueueLSN,
+		Flags:          queue.ItemFlagFinalize,
+		LeaseToken:     leader.allocLeaseToken(),
+		LeaseExpiresAt: clk.NowMS() + 30_000,
+		Sequential:     true,
+		NowMS:          clk.NowMS(),
+	}})
+	s, err := leaderLog.Stage(seqClaimPayload)
+	if err != nil {
+		t.Fatalf("Stage synthetic seq OpClaim: %v", err)
+	}
+	if err := leader.AddReplicated(s.LSN, seqClaimPayload); err != nil {
+		t.Fatalf("leader.AddReplicated seq OpClaim: %v", err)
+	}
+	if err := leaderLog.Finish(ctx, s); err != nil {
+		t.Fatalf("leaderLog.Finish seq OpClaim: %v", err)
+	}
+	syncAndAssertParity("after_synthetic_seq_claim", gids)
+
+	// Verify ps.sequential stayed false on both replicas.
+	for name, tbl := range map[string]*Table{"leader": leader, "follower": follower} {
+		st := tbl.stripeOf(ptrFin)
+		st.mu.Lock()
+		if ps := st.ptrs[ptrFin]; ps != nil && ps.sequential {
+			st.mu.Unlock()
+			t.Fatalf("%s: FinalizePointer became sequential=true", name)
+		}
+		st.mu.Unlock()
+	}
+
+	// Ack F0 and drain the successor on ptrStep.
+	f0Stored, err := leader.GetItem(ctx, cl0.Items[0].ItemIDHash)
+	if err != nil || !f0Stored.InProgress {
+		t.Fatalf("leader.GetItem(F0): item=%+v err=%v", f0Stored, err)
+	}
+	if err := leader.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: f0Stored.ItemIDHash,
+		LeaseToken: f0Stored.LeaseToken,
+	}); err != nil {
+		t.Fatalf("AckLease F0: %v", err)
+	}
+	clSucc, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrStep2, MaxItems: 1, LeaseTTLMS: 30_000})
+	if err != nil || len(clSucc.Items) != 1 {
+		t.Fatalf("ClaimBatch succ: items=%d err=%v", len(clSucc.Items), err)
+	}
+	if err := leader.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: clSucc.Items[0].ItemIDHash,
+		LeaseToken: clSucc.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("AckLease succ: %v", err)
+	}
+	syncAndAssertParity("final_empty", gids)
+	assertTrackerHealthy(t, leader)
+	assertTrackerHealthy(t, follower)
+}
+
+func TestFinalizePool_FutureRequeuedDoesNotStarvePendingFinalizes(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		requeueAt int64 // offset from baseMS
+		expectL0  bool
+	}{
+		{
+			name:      "sleeping_retry_pinned_in_l0",
+			requeueAt: L0ImmediateHorizonMS + 60_000,
+			expectL0:  true,
+		},
+		{
+			name:      "sleeping_retry_pinned_in_hw",
+			requeueAt: 2_000,
+			expectL0:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := sim.NewSimClock(time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC))
+			hub := NewReadyHub(clk, 0, 0)
+			defer hub.Close()
+
+			log := NewLocalLog()
+			tbl, err := NewTable(TableOptions{
+				VShard:               1,
+				Log:                  log,
+				Clock:                clk,
+				Observer:             hub,
+				FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot (64 B)
+				PoisonOnFree:         true,
+			})
+			if err != nil {
+				t.Fatalf("NewTable: %v", err)
+			}
+			log.BindTable(tbl)
+			defer func() { _ = tbl.Close() }()
+
+			sc := makeFullScope(78, 1, 1, 7801)
+			ptrStep := makeRunTestPtr(sc, 1)
+			ptrFin := queue.FinalizePointer(sc)
+			baseMS := clk.NowMS()
+
+			for i := 0; i < 3; i++ {
+				confirmedFinalizeStart(t, tbl, clk, ptrStep, makeGroupIDWithTS(baseMS, uint64(i+1)), fmt.Sprintf("starve-%s-%d", tc.name, i))
+			}
+			if err := tbl.CancelPointer(ctx, ptrStep); err != nil {
+				t.Fatalf("CancelPointer: %v", err)
+			}
+			if tbl.FinalizePoolAllocatedBytes() != arenaFinalizeChunkSize || tbl.PendingFinalizeCount() != 2 {
+				t.Fatalf("initial: pool=%d pending=%d, want 64 / 2",
+					tbl.FinalizePoolAllocatedBytes(), tbl.PendingFinalizeCount())
+			}
+
+			// Claim the materialized F1 and requeue it into the future, pinning the
+			// single 64 B pool slot in L0 (or future hw).
+			cl1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+				Pointer:    ptrFin,
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				ClientID:   "w-sleep",
+			})
+			if err != nil || len(cl1.Items) != 1 {
+				t.Fatalf("ClaimBatch F1: items=%d err=%v", len(cl1.Items), err)
+			}
+			f1 := cl1.Items[0]
+			if err := tbl.Requeue(ctx, queue.RequeueReq{
+				ItemIDHash: f1.ItemIDHash,
+				LeaseToken: f1.LeaseToken,
+				NewAtMS:    baseMS + tc.requeueAt,
+				ClientID:   "w-sleep",
+			}); err != nil {
+				t.Fatalf("Requeue F1: %v", err)
+			}
+			if tc.expectL0 {
+				if tbl.Stats().L0ItemCount != 1 || tbl.Stats().HotItemCount != 0 {
+					t.Fatalf("expected F1 in L0: stats=%+v", tbl.Stats())
+				}
+			} else {
+				if tbl.Stats().HotItemCount != 1 || tbl.Stats().L0ItemCount != 0 {
+					t.Fatalf("expected F1 in future hw: stats=%+v", tbl.Stats())
+				}
+			}
+
+			// RunClaimWork at baseMS must NOT starve: both due pending finalizes
+			// must materialize one-at-a-time via the single anti-starvation slot
+			// and drain cleanly while F1 stays sleeping.
+			deps := ClaimWorkDeps{
+				Clock: clk,
+				Hub:   hub,
+				WithTable: func(fn func(*Table) error) error {
+					return fn(tbl)
+				},
+				HasMaterializablePendingFinalizes: tbl.HasMaterializablePendingFinalizes,
+			}
+			drainedDue := 0
+			for drainedDue < 2 {
+				resp, err := RunClaimWork(ctx, deps, queue.ClaimWorkReq{
+					MaxItems:   1,
+					LeaseTTLMS: 30_000,
+					OwnerID:    [16]byte{11},
+					ClientID:   "w-due",
+				})
+				if err != nil || len(resp.Items) != 1 {
+					t.Fatalf("RunClaimWork due %d: items=%d err=%v (pending=%d pool=%d)",
+						drainedDue, len(resp.Items), err, tbl.PendingFinalizeCount(), tbl.FinalizePoolAllocatedBytes())
+				}
+				if resp.Items[0].GroupID == f1.GroupID {
+					t.Fatalf("unexpectedly claimed sleeping future F1 before its AtMS")
+				}
+				// Bounded overhead: at most 1 sleeping slot + 1 active progress slot.
+				if got := tbl.FinalizePoolAllocatedBytes(); got > 2*arenaFinalizeChunkSize {
+					t.Fatalf("FinalizePoolAllocatedBytes = %d, exceeded bounded 2 slots (%d)", got, 2*arenaFinalizeChunkSize)
+				}
+				if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+					ItemIDHash: resp.Items[0].ItemIDHash,
+					LeaseToken: resp.Items[0].LeaseToken,
+					ClientID:   "w-due",
+				}); err != nil {
+					t.Fatalf("AckLease due %d: %v", drainedDue, err)
+				}
+				drainedDue++
+			}
+			if tbl.PendingFinalizeCount() != 0 {
+				t.Fatalf("expected 0 pending finalizes after draining due jobs, got %d", tbl.PendingFinalizeCount())
+			}
+
+			// Now advance clock past F1's scheduled AtMS and drain F1.
+			clk.Advance(time.Duration(tc.requeueAt+1_000) * time.Millisecond)
+			resp, err := RunClaimWork(ctx, deps, queue.ClaimWorkReq{
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				OwnerID:    [16]byte{12},
+				ClientID:   "w-wake",
+			})
+			if err != nil || len(resp.Items) != 1 || resp.Items[0].GroupID != f1.GroupID {
+				t.Fatalf("RunClaimWork wake F1: items=%+v err=%v", resp.Items, err)
+			}
+			if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+				ItemIDHash: resp.Items[0].ItemIDHash,
+				LeaseToken: resp.Items[0].LeaseToken,
+				ClientID:   "w-wake",
+			}); err != nil {
+				t.Fatalf("AckLease F1: %v", err)
+			}
+			if tbl.FinalizePoolAllocatedBytes() != 0 || tbl.Stats().BacklogSize != 0 || tbl.Stats().InProgCount != 0 {
+				t.Fatalf("expected completely drained table: pool=%d stats=%+v",
+					tbl.FinalizePoolAllocatedBytes(), tbl.Stats())
+			}
+			assertTrackerHealthy(t, tbl)
+		})
+	}
+}
+
+func TestFinalizePool_FollowerReversedBatchProvisionalScavengeAndRearmOverCap(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC))
+
+	leaderLog := NewLocalLog()
+	leader, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  leaderLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: DefaultFinalizePoolMaxBytes, // 16 MiB
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable leader: %v", err)
+	}
+	leaderLog.BindTable(leader)
+	defer func() { _ = leader.Close() }()
+
+	followerLog := NewLocalLog()
+	follower, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  followerLog,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot (64 B)
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	var repLSN uint64
+	syncFollower := func(label string) {
+		t.Helper()
+		for _, r := range leaderLog.RecordsAfter(repLSN) {
+			if err := follower.AddReplicated(r.LSN, r.Payload); err != nil {
+				t.Fatalf("%s: follower.AddReplicated(%d): %v", label, r.LSN, err)
+			}
+			if err := follower.Commit(r.LSN); err != nil {
+				t.Fatalf("%s: follower.Commit(%d): %v", label, r.LSN, err)
+			}
+			follower.SetPersistedCommitLSN(r.LSN)
+			if err := follower.Apply(r.LSN); err != nil {
+				t.Fatalf("%s: follower.Apply(%d): %v", label, r.LSN, err)
+			}
+			repLSN = r.LSN
+		}
+		if leader.RunTrackerDigest() != follower.RunTrackerDigest() {
+			t.Fatalf("%s: digest mismatch leader=%x follower=%x", label, leader.RunTrackerDigest(), follower.RunTrackerDigest())
+		}
+		if err := leader.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("%s: leader invariants: %v", label, err)
+		}
+		if err := follower.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("%s: follower invariants: %v", label, err)
+		}
+	}
+
+	sc := makeFullScope(79, 1, 1, 7901)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := queue.FinalizePointer(sc)
+	baseMS := clk.NowMS()
+
+	gid1 := makeGroupIDWithTS(baseMS, 1)
+	gid2 := makeGroupIDWithTS(baseMS, 2)
+	confirmedFinalizeStart(t, leader, clk, ptrStep, gid1, "rb-1")
+	confirmedFinalizeStart(t, leader, clk, ptrStep, gid2, "rb-2")
+	if err := leader.CancelPointer(ctx, ptrStep); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	syncFollower("after_cancel")
+
+	// Determine which F is pending vs hot on the 1-slot follower.
+	var hotGID, pendGID [16]byte
+	if follower.pendingFinalizes.Has(gid2) {
+		hotGID, pendGID = gid1, gid2
+	} else if follower.pendingFinalizes.Has(gid1) {
+		hotGID, pendGID = gid2, gid1
+	} else {
+		t.Fatalf("expected 1 hot + 1 pending on 1-slot follower, got pending=%d", follower.PendingFinalizeCount())
+	}
+
+	hotStored, err := leader.GetItem(ctx, queue.FinalizeItemKey(hotGID))
+	if err != nil {
+		t.Fatalf("GetItem hotGID: %v", err)
+	}
+	pendStored, err := leader.GetItem(ctx, queue.FinalizeItemKey(pendGID))
+	if err != nil {
+		t.Fatalf("GetItem pendGID: %v", err)
+	}
+
+	// Stage a single WAL record with reversed multi-claim order:
+	// [OpClaim(F_pending, Provisional: true), OpClaim(F_hot, Provisional: true)].
+	// On follower: first OpClaim spills F_hot to pending and leases F_pending;
+	// second OpClaim leases F_hot from pending via AllocPackedFinalizeItemForce,
+	// putting follower over cap (128 B = 2 leased slots).
+	tokPend := leader.allocLeaseToken()
+	tokHot := leader.allocLeaseToken()
+	claimNowMS := clk.NowMS()
+	provExp := claimNowMS + 2_000
+	revPayload := AppendMutations(nil, []Mutation{
+		{
+			Op:             OpClaim,
+			Pointer:        ptrFin,
+			GroupID:        pendGID,
+			ItemIDHash:     pendStored.ItemIDHash,
+			ItemID:         pendStored.ItemID,
+			AtMS:           pendStored.AtMS,
+			EnqueueLSN:     pendStored.EnqueueLSN,
+			Flags:          queue.ItemFlagFinalize,
+			LeaseToken:     tokPend,
+			LeaseExpiresAt: provExp,
+			Provisional:    true,
+			NowMS:          claimNowMS,
+		},
+		{
+			Op:             OpClaim,
+			Pointer:        ptrFin,
+			GroupID:        hotGID,
+			ItemIDHash:     hotStored.ItemIDHash,
+			ItemID:         hotStored.ItemID,
+			AtMS:           hotStored.AtMS,
+			EnqueueLSN:     hotStored.EnqueueLSN,
+			Flags:          queue.ItemFlagFinalize,
+			LeaseToken:     tokHot,
+			LeaseExpiresAt: provExp,
+			Provisional:    true,
+			NowMS:          claimNowMS,
+		},
+	})
+	stRec, err := leaderLog.Stage(revPayload)
+	if err != nil {
+		t.Fatalf("Stage reversed batch: %v", err)
+	}
+	if err := leader.AddReplicated(stRec.LSN, revPayload); err != nil {
+		t.Fatalf("leader.AddReplicated reversed batch: %v", err)
+	}
+	if err := leaderLog.Finish(ctx, stRec); err != nil {
+		t.Fatalf("leaderLog.Finish reversed batch: %v", err)
+	}
+	syncFollower("after_reversed_provisional_claim")
+
+	if follower.FinalizePoolAllocatedBytes() != 2*arenaFinalizeChunkSize {
+		t.Fatalf("follower pool = %d, want %d (2 leased via Force)", follower.FinalizePoolAllocatedBytes(), 2*arenaFinalizeChunkSize)
+	}
+
+	// Confirm F_pend's lease (extending TTL), leave F_hot provisional so it expires.
+	if err := leader.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: pendStored.ItemIDHash,
+		LeaseToken: tokPend,
+		LeaseTTLMS: 60_000,
+	}); err != nil {
+		t.Fatalf("ConfirmLease pendGID: %v", err)
+	}
+
+	// Enqueue and ack a normal step on a fresh pointer for pendGID while F_pend
+	// is leased -> sets SawEnqueueWhileFinalizing and returns NormalJobs to 0,
+	// so AckLease(F_pend) must re-enqueue F_2 directly via handle reuse while
+	// follower is over cap!
+	ptrStep2 := makeRunTestPtr(sc, 2)
+	if _, err := leader.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptrStep2,
+		ItemID:  []byte("rearm-step-while-finalizing"),
+		GroupID: pendGID,
+		AtMS:    clk.NowMS(),
+		Payload: []byte("late"),
+	}); err != nil {
+		t.Fatalf("Enqueue late step: %v", err)
+	}
+	clLate, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrStep2, MaxItems: 1, LeaseTTLMS: 30_000})
+	if err != nil || len(clLate.Items) != 1 {
+		t.Fatalf("ClaimBatch late step: items=%d err=%v", len(clLate.Items), err)
+	}
+	if err := leader.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: clLate.Items[0].ItemIDHash,
+		LeaseToken: clLate.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("AckLease late step: %v", err)
+	}
+	syncFollower("after_late_step_saw_enqueue")
+
+	// Expire provisional lease on F_hot and scavenge it (requeues F_hot to hw
+	// with ProvisionalExpiries=1 while follower stays over cap at 128 B).
+	clk.Advance(3 * time.Second)
+	scavResp, err := leader.Scavenge(ctx, queue.ScavengeReq{})
+	if err != nil || scavResp.ProvisionalRequeued != 1 {
+		t.Fatalf("Scavenge provisional F_hot: resp=%+v err=%v", scavResp, err)
+	}
+	syncFollower("after_provisional_scavenge")
+
+	// Ack F_pend while follower is over cap (128 B): triggers SawEnqueueWhileFinalizing
+	// re-enqueue of F_2 reusing F_pend's 64 B handle!
+	if err := leader.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: pendStored.ItemIDHash,
+		LeaseToken: tokPend,
+	}); err != nil {
+		t.Fatalf("AckLease F_pend (re-enqueue F_2): %v", err)
+	}
+	syncFollower("after_ack_rearm_over_cap")
+
+	if leader.FinalizeRearmCount() != 1 || follower.FinalizeRearmCount() != 1 {
+		t.Fatalf("FinalizeRearmCount: leader=%d follower=%d, want 1", leader.FinalizeRearmCount(), follower.FinalizeRearmCount())
+	}
+
+	// Drain both remaining finalize jobs (requeued F_hot and re-enqueued F_2).
+	for i := 0; i < 2; i++ {
+		cl, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 30_000})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("ClaimBatch final %d: items=%d err=%v", i, len(cl.Items), err)
+		}
+		if err := leader.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+		}); err != nil {
+			t.Fatalf("AckLease final %d: %v", i, err)
+		}
+		syncFollower(fmt.Sprintf("after_final_ack_%d", i))
+	}
+
+	if leader.FinalizePoolAllocatedBytes() != 0 || follower.FinalizePoolAllocatedBytes() != 0 {
+		t.Fatalf("expected empty finalize pools: leader=%d follower=%d",
+			leader.FinalizePoolAllocatedBytes(), follower.FinalizePoolAllocatedBytes())
+	}
+	assertTrackerHealthy(t, leader)
+	assertTrackerHealthy(t, follower)
+}
+
+func TestFinalizePool_CursoredReconcileFindsOrphanBeyondMaxItems(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 21, 0, 0, 0, 0, time.UTC))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  log,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	log.BindTable(tbl)
+	defer func() { _ = tbl.Close() }()
+
+	sc := makeFullScope(80, 1, 1, 8001)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := queue.FinalizePointer(sc)
+	baseMS := clk.NowMS()
+
+	const numRuns = 8
+	for i := 0; i < numRuns; i++ {
+		confirmedFinalizeStart(t, tbl, clk, ptrStep, makeGroupIDWithTS(baseMS, uint64(i+1)), fmt.Sprintf("cur-rec-%d", i))
+	}
+	if err := tbl.CancelPointer(ctx, ptrStep); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	if tbl.PendingFinalizeCount() != numRuns-1 {
+		t.Fatalf("PendingFinalizeCount = %d, want %d", tbl.PendingFinalizeCount(), numRuns-1)
+	}
+
+	// Pick an entry well past MaxItems=2 (index 5 in pendingFinalizes) and
+	// remove its runTracker record to simulate an orphaned pending finalize.
+	snap := tbl.pendingFinalizes.Snapshot()
+	if len(snap) < 6 {
+		t.Fatalf("expected >= 6 pending entries, got %d", len(snap))
+	}
+	orphanGID := snap[5].GroupID
+	tbl.cmu.Lock()
+	tbl.runs.mu.Lock()
+	if rIdx, ok := tbl.runs.runIdx[orphanGID]; ok {
+		tbl.runs.freeRunLocked(rIdx)
+	}
+	tbl.runs.mu.Unlock()
+	tbl.cmu.Unlock()
+
+	if tbl.runs.isTracked(orphanGID) {
+		t.Fatalf("expected orphanGID %x to be untracked before reconcile", orphanGID)
+	}
+
+	// Run bounded reconcile passes with MaxItems=2; the persistent cursor must
+	// advance through pendingFinalizes and retrack orphanGID beyond index 2.
+	repaired := false
+	for pass := 0; pass < 6; pass++ {
+		st, err := tbl.ReconcileRunTracker(ctx, ReconcileOptions{
+			MaxItems:       2,
+			MaxRuns:        16,
+			MaxRepairs:     4,
+			StripesPerPass: 32,
+		})
+		if err != nil {
+			t.Fatalf("ReconcileRunTracker pass %d: %v", pass, err)
+		}
+		if st.Staged[ReconcileKindRetrackFinalize] > 0 {
+			repaired = true
+			break
+		}
+	}
+	if !repaired {
+		t.Fatalf("cursored reconcileFinalizeScan failed to detect orphan beyond MaxItems=2")
+	}
+	if !tbl.runs.isTracked(orphanGID) {
+		t.Fatalf("orphanGID %x was not retracked", orphanGID)
+	}
+	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("VerifyRunTrackerInvariants after retrack: %v", err)
+	}
+
+	// Drain all 8 finalize jobs cleanly.
+	for i := 0; i < numRuns; i++ {
+		cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 30_000})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("ClaimBatch %d: items=%d err=%v", i, len(cl.Items), err)
+		}
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+		}); err != nil {
+			t.Fatalf("AckLease %d: %v", i, err)
+		}
+	}
+	assertTrackerHealthy(t, tbl)
+}
+
+func TestFinalizePool_MaterializeSurfacesInfraErrorAndClaimWorkSkipsWithTable(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 22, 0, 0, 0, 0, time.UTC))
+	hub := NewReadyHub(clk, 0, 0)
+	defer hub.Close()
+
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  log,
+		Clock:                clk,
+		Observer:             hub,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // 1 slot
+		PoisonOnFree:         true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	log.BindTable(tbl)
+	defer func() { _ = tbl.Close() }()
+
+	sc := makeFullScope(81, 1, 1, 8101)
+	ptrNorm := makeRunTestPtr(sc, 1)
+	baseMS := clk.NowMS()
+
+	// 1. With 0 pending finalizes and normal work ready in ReadyHub, RunClaimWork
+	//    must call WithTable exactly ONCE (for ClaimBatch) and NOT enter an extra
+	//    WithTable call for MaterializePendingFinalizes.
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptrNorm,
+		ItemID:  []byte("norm-no-pend"),
+		GroupID: makeGroupIDWithTS(baseMS, 1),
+		AtMS:    baseMS,
+		Payload: []byte("ok"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	withTableCalls := 0
+	deps := ClaimWorkDeps{
+		Clock: clk,
+		Hub:   hub,
+		WithTable: func(fn func(*Table) error) error {
+			withTableCalls++
+			return fn(tbl)
+		},
+		HasMaterializablePendingFinalizes: tbl.HasMaterializablePendingFinalizes,
+	}
+	resp, err := RunClaimWork(ctx, deps, queue.ClaimWorkReq{
+		MaxItems:   1,
+		LeaseTTLMS: 30_000,
+		OwnerID:    [16]byte{15},
+		ClientID:   "w-fast",
+	})
+	if err != nil || len(resp.Items) != 1 {
+		t.Fatalf("RunClaimWork: items=%d err=%v", len(resp.Items), err)
+	}
+	if withTableCalls != 1 {
+		t.Fatalf("RunClaimWork WithTable calls = %d, want 1 (lock-free HasMaterializablePendingFinalizes must skip extra WithTable)", withTableCalls)
+	}
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: resp.Items[0].ItemIDHash,
+		LeaseToken: resp.Items[0].LeaseToken,
+		ClientID:   "w-fast",
+	}); err != nil {
+		t.Fatalf("AckLease: %v", err)
+	}
+
+	// 2. Stage 1 pending finalize while arena is closed: MaterializePendingFinalizes
+	//    must surface errArenaClosed rather than silently returning (0, nil).
+	ptrStep := makeRunTestPtr(sc, 2)
+	tbl2, _, clk2, _ := newFinalizeTestTable(t, false, 1<<20)
+	runID := makeGroupIDWithTS(clk2.NowMS(), 20)
+	key, token := confirmedFinalizeStart(t, tbl2, clk2, ptrStep, runID, "infra-err-f")
+	tbl2.arena.mu.Lock()
+	tbl2.arena.closed = true
+	tbl2.arena.mu.Unlock()
+	ackWithoutFinalizePrealloc(t, tbl2, clk2, key, token, nil)
+
+	n, mErr := tbl2.MaterializePendingFinalizes(8)
+	if !errors.Is(mErr, errArenaClosed) || n != 0 {
+		tbl2.arena.mu.Lock()
+		tbl2.arena.closed = false
+		tbl2.arena.mu.Unlock()
+		t.Fatalf("MaterializePendingFinalizes on closed arena: n=%d err=%v, want 0 / errArenaClosed", n, mErr)
+	}
+	tbl2.arena.mu.Lock()
+	tbl2.arena.closed = false
+	tbl2.arena.mu.Unlock()
+	if n, err := tbl2.MaterializePendingFinalizes(8); err != nil || n != 1 {
+		t.Fatalf("MaterializePendingFinalizes after reopen: n=%d err=%v, want 1 / nil", n, err)
+	}
+	assertTrackerHealthy(t, tbl2)
 }
