@@ -20,10 +20,13 @@ func TestQueueScavengePartitionBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		queueName string
+		kind      string
 		limit     int
 	}{
-		{name: "larger cron budget", queueName: osqueue.KindCron, limit: 1000},
-		{name: "other system queues keep default", queueName: osqueue.KindDebounce, limit: 100},
+		{name: "larger cron budget", queueName: osqueue.KindCron, kind: osqueue.KindCron, limit: 1000},
+		{name: "prod cron bucket inherits cron budget", queueName: "cron:prod:5", kind: osqueue.KindCron, limit: 1000},
+		{name: "nonprod cron bucket inherits cron budget", queueName: "cron:nonprod:99", kind: osqueue.KindCron, limit: 1000},
+		{name: "other system queues keep default", queueName: osqueue.KindDebounce, kind: osqueue.KindDebounce, limit: 100},
 		{name: "customer partition keeps default", limit: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,7 +49,7 @@ func TestQueueScavengePartitionBudget(t *testing.T) {
 			for i := 0; i <= tc.limit; i++ {
 				item, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
 					ID: fmt.Sprintf("job-%d", i), FunctionID: fnID, QueueName: queueName,
-					Data: osqueue.Item{Kind: tc.queueName, QueueName: queueName, Payload: json.RawMessage(`{}`),
+					Data: osqueue.Item{Kind: tc.kind, QueueName: queueName, Payload: json.RawMessage(`{}`),
 						Identifier: state.Identifier{AccountID: uuid.New(), WorkflowID: fnID}},
 				}, clock.Now(), osqueue.EnqueueOpts{})
 				require.NoError(t, err)
