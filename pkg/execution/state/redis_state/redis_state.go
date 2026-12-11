@@ -183,7 +183,7 @@ func (c Config) SingleClusterManager(ctx context.Context, h rueidisconn.TTFBHand
 	return New(
 		ctx,
 		WithShardedClient(s),
-		WithPauseDeleter(NewPauseStore(u)),
+		WithPauseDeleter(NewPauseStore(u.Pauses())),
 	)
 }
 
