@@ -3261,7 +3261,7 @@ func (e *executor) HandleInvokeFinish(ctx context.Context, evt event.TrackedEven
 	l.DebugSample(10, "resuming pause from invoke", "pause.DataKey", pause.DataKey)
 
 	resumeData := pause.GetResumeData(evt.GetEvent())
-	return e.Resume(ctx, *pause, execution.ResumeRequest{
+	err = e.Resume(ctx, *pause, execution.ResumeRequest{
 		With:           resumeData.With,
 		EventID:        &evtID,
 		EventName:      evt.GetEvent().Name,
@@ -3269,6 +3269,22 @@ func (e *executor) HandleInvokeFinish(ctx context.Context, evt event.TrackedEven
 		StepName:       resumeData.StepName,
 		IdempotencyKey: correlationID,
 	})
+	if sv2.IsRunNotFound(err) {
+		l.Warn("parent run not found resuming invoke; deleting orphaned pause",
+			"pause_id", pause.ID,
+			"run_id", pause.Identifier.RunID,
+			"error", err,
+		)
+		if delErr := e.pm.Delete(context.WithoutCancel(ctx), pauses.Index{WorkspaceID: pause.WorkspaceID, EventName: eventName}, *pause); delErr != nil {
+			l.Warn("error deleting orphaned invoke pause",
+				"pause_id", pause.ID,
+				"run_id", pause.Identifier.RunID,
+				"error", delErr,
+			)
+		}
+		return nil
+	}
+	return err
 }
 
 // Cancel cancels an in-progress function.
@@ -3583,7 +3599,7 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 	})
 
 	md, err := e.smv2.LoadMetadata(ctx, sv2id)
-	if err == state.ErrRunNotFound {
+	if sv2.IsRunNotFound(err) {
 		return err
 	}
 	if err != nil {
