@@ -43,7 +43,7 @@ func newDeferTestRunService(t *testing.T) (statev2.RunService, statev2.ID) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(ctx,
 		WithShardedClient(shardedClient),
