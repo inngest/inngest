@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	chdashboards "github.com/inngest/inngest/pkg/clickhouse/dashboards"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/duckdb/dashboards"
@@ -31,8 +32,8 @@ import (
 // enabled, the same "not wired up" contract Query.insights uses.
 
 func (qr *queryResolver) SessionKeys(ctx context.Context, search *string, first int, after *string) (*models.SessionKeysConnection, error) {
-	if qr.DuckDB == nil {
-		return nil, fmt.Errorf("sessions requires dual-write (--duckdb) to be enabled")
+	if qr.DuckDB == nil && qr.ClickHouse == nil {
+		return nil, fmt.Errorf("sessions requires dual-write (--clickhouse or --duckdb) to be enabled")
 	}
 	if err := validateSessionsFirst(first); err != nil {
 		return nil, err
@@ -41,6 +42,28 @@ func (qr *queryResolver) SessionKeys(ctx context.Context, search *string, first 
 	var query string
 	if search != nil {
 		query = *search
+	}
+
+	if qr.ClickHouse != nil {
+		result, err := chdashboards.ListSessionKeys(ctx, qr.ClickHouse.Read, consts.DevServerAccountID, consts.DevServerEnvID, chdashboards.SessionKeysOpts{
+			Search: query,
+			Cursor: derefString(after),
+			Limit:  first,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		out := make([]*models.SessionKey, len(result.Keys))
+		var endCursor string
+		for i, key := range result.Keys {
+			out[i] = &models.SessionKey{
+				SessionKey: key.Key,
+				CreatedAt:  key.CreatedAt,
+			}
+			endCursor = key.Cursor
+		}
+		return &models.SessionKeysConnection{Nodes: out, PageInfo: sessionsPageInfo(result.HasMore, endCursor)}, nil
 	}
 
 	result, err := dashboards.ListSessionKeys(ctx, qr.DuckDB, consts.DevServerAccountID, consts.DevServerEnvID, dashboards.SessionKeysOpts{
@@ -65,8 +88,8 @@ func (qr *queryResolver) SessionKeys(ctx context.Context, search *string, first 
 }
 
 func (qr *queryResolver) Sessions(ctx context.Context, sessionKey string, sessionIDSearch *string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionGroupsConnection, error) {
-	if qr.DuckDB == nil {
-		return nil, fmt.Errorf("sessions requires dual-write (--duckdb) to be enabled")
+	if qr.DuckDB == nil && qr.ClickHouse == nil {
+		return nil, fmt.Errorf("sessions requires dual-write (--clickhouse or --duckdb) to be enabled")
 	}
 	if err := validateSessionsFirst(first); err != nil {
 		return nil, err
@@ -77,6 +100,46 @@ func (qr *queryResolver) Sessions(ctx context.Context, sessionKey string, sessio
 		idSearch = *sessionIDSearch
 	}
 	from, until := sessionTimeRange(timeRange)
+
+	if qr.ClickHouse != nil {
+		result, err := chdashboards.ListSessions(ctx, qr.ClickHouse.Read, consts.DevServerAccountID, consts.DevServerEnvID, chdashboards.SessionsOpts{
+			Key:      sessionKey,
+			IDSearch: idSearch,
+			From:     from,
+			Until:    until,
+			Cursor:   derefString(after),
+			Limit:    first,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		functionNames, err := qr.sessionFunctionNames(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		out := make([]*models.SessionGroup, len(result.Sessions))
+		var endCursor string
+		for i, group := range result.Sessions {
+			endCursor = group.Cursor
+			functions := make([]*models.SessionFunction, len(group.Functions))
+			for j, fn := range group.Functions {
+				functions[j] = &models.SessionFunction{Slug: fn.Slug, Name: functionNames(fn.Slug)}
+			}
+
+			out[i] = &models.SessionGroup{
+				SessionKey:     sessionKey,
+				SessionID:      group.ID,
+				RunCount:       group.RunCount,
+				FailedRunCount: group.FailedRunCount,
+				FailureRate:    group.FailureRate(),
+				LastActiveAt:   group.LastActiveAt,
+				Functions:      functions,
+			}
+		}
+		return &models.SessionGroupsConnection{Nodes: out, PageInfo: sessionsPageInfo(result.HasMore, endCursor)}, nil
+	}
 
 	result, err := dashboards.ListSessions(ctx, qr.DuckDB, consts.DevServerAccountID, consts.DevServerEnvID, dashboards.SessionsOpts{
 		Key:      sessionKey,
@@ -118,14 +181,61 @@ func (qr *queryResolver) Sessions(ctx context.Context, sessionKey string, sessio
 }
 
 func (qr *queryResolver) SessionRuns(ctx context.Context, sessionKey string, sessionID string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionRunsConnection, error) {
-	if qr.DuckDB == nil {
-		return nil, fmt.Errorf("sessions requires dual-write (--duckdb) to be enabled")
+	if qr.DuckDB == nil && qr.ClickHouse == nil {
+		return nil, fmt.Errorf("sessions requires dual-write (--clickhouse or --duckdb) to be enabled")
 	}
 	if err := validateSessionsFirst(first); err != nil {
 		return nil, err
 	}
 
 	from, until := sessionTimeRange(timeRange)
+	if qr.ClickHouse != nil {
+		result, err := chdashboards.ListSessionRuns(ctx, qr.ClickHouse.Read, consts.DevServerAccountID, consts.DevServerEnvID, chdashboards.SessionRunsOpts{
+			Key:    sessionKey,
+			ID:     sessionID,
+			From:   from,
+			Until:  until,
+			Cursor: derefString(after),
+			Limit:  first,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		out := make([]*models.SessionRun, len(result.Runs))
+		var endCursor string
+		for i, run := range result.Runs {
+			endCursor = run.Cursor
+			sr := &models.SessionRun{
+				ID:           run.RunID,
+				FunctionSlug: run.Function.Slug,
+				Status:       sessionRunStatusString(run.Status),
+				QueuedAt:     run.QueuedAt,
+			}
+			if run.EventName != "" {
+				eventName := run.EventName
+				sr.EventName = &eventName
+			}
+			if !run.StartedAt.IsZero() {
+				startedAt := run.StartedAt
+				sr.StartedAt = &startedAt
+			}
+			if !run.EndedAt.IsZero() {
+				endedAt := run.EndedAt
+				sr.EndedAt = &endedAt
+			}
+			out[i] = sr
+		}
+		return &models.SessionRunsConnection{
+			Nodes:      out,
+			PageInfo:   sessionsPageInfo(result.HasMore, endCursor),
+			SessionKey: sessionKey,
+			SessionID:  sessionID,
+			From:       from,
+			Until:      until,
+		}, nil
+	}
+
 	result, err := dashboards.ListSessionRuns(ctx, qr.DuckDB, consts.DevServerAccountID, consts.DevServerEnvID, dashboards.SessionRunsOpts{
 		Key:    sessionKey,
 		ID:     sessionID,
@@ -175,8 +285,16 @@ func (qr *queryResolver) SessionRuns(ctx context.Context, sessionKey string, ses
 // TotalCount counts the whole session (ignoring the page cursor), and
 // only runs when the field is selected.
 func (r *sessionRunsConnResolver) TotalCount(ctx context.Context, obj *models.SessionRunsConnection) (int, error) {
-	if r.DuckDB == nil {
-		return 0, fmt.Errorf("sessions requires dual-write (--duckdb) to be enabled")
+	if r.DuckDB == nil && r.ClickHouse == nil {
+		return 0, fmt.Errorf("sessions requires dual-write (--clickhouse or --duckdb) to be enabled")
+	}
+	if r.ClickHouse != nil {
+		return chdashboards.CountSessionRuns(ctx, r.ClickHouse.Read, consts.DevServerAccountID, consts.DevServerEnvID, chdashboards.SessionRunsOpts{
+			Key:   obj.SessionKey,
+			ID:    obj.SessionID,
+			From:  obj.From,
+			Until: obj.Until,
+		})
 	}
 	return dashboards.CountSessionRuns(ctx, r.DuckDB, consts.DevServerAccountID, consts.DevServerEnvID, dashboards.SessionRunsOpts{
 		Key:   obj.SessionKey,

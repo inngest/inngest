@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	chinsights "github.com/inngest/inngest/pkg/clickhouse/insights"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
@@ -31,8 +32,11 @@ var (
 // so a nil DuckDB errors clearly rather than resolving empty — matching
 // 007/008's precedent of a clear GQL error over a silent empty result.
 func (qr *queryResolver) Insights(ctx context.Context, sql string) (res *models.InsightsQueryResult, err error) {
+	if qr.ClickHouse != nil {
+		return qr.insightsClickHouse(ctx, sql)
+	}
 	if qr.DuckDB == nil {
-		return nil, fmt.Errorf("insights requires dual-write (--duckdb) to be enabled")
+		return nil, fmt.Errorf("insights requires dual-write (--clickhouse or --duckdb) to be enabled")
 	}
 
 	start := time.Now()
@@ -265,6 +269,189 @@ func toGQLColumnHint(h insights.ColumnHint) *models.InsightsColumnHint {
 	case insights.HintEventID:
 		hint = models.InsightsColumnHintEventID
 	case insights.HintSession:
+		hint = models.InsightsColumnHintSession
+	default:
+		return nil
+	}
+	return &hint
+}
+
+func (qr *queryResolver) insightsClickHouse(ctx context.Context, sql string) (res *models.InsightsQueryResult, err error) {
+	start := time.Now()
+
+	defer func() {
+		if r := recover(); r != nil {
+			logger.StdlibLogger(ctx).Error("insights: recovered panic running clickhouse query",
+				"panic", r, "stack", string(debug.Stack()))
+			chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusInternalError, "", 0)
+			res, err = nil, errInsightsInternal
+		}
+	}()
+
+	if sc, ok, err := chinsights.TryShortCircuit(sql); ok {
+		if err != nil {
+			if verr, ok := errors.AsType[*chinsights.ValidationError](err); ok {
+				chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusMetaError, "", 0)
+				return emptyCHInsightsResultWithDiagnostic(verr.Diagnostic()), nil
+			}
+			chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusMetaError, "", 0)
+			return nil, err
+		}
+		chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusMeta, "", len(sc.Result.Rows))
+		return toCHShortCircuitResult(sc), nil
+	}
+
+	tr, err := chinsights.Transpile(sql, consts.DevServerAccountID, consts.DevServerEnvID)
+	if err != nil {
+		if verr, ok := errors.AsType[*chinsights.ValidationError](err); ok {
+			chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusValidationError, "", 0)
+			return emptyCHInsightsResultWithDiagnostic(verr.Diagnostic()), nil
+		}
+		chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusParseError, "", 0)
+		return nil, err
+	}
+
+	result, err := chinsights.Execute(ctx, qr.ClickHouse.ReadOnly, qr.ClickHouse.CancelQuery, tr)
+	if err != nil {
+		if eerr, ok := errors.AsType[*chinsights.ExecutionError](err); ok {
+			chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusExecutionError, tr.PrimaryTable, 0)
+			return emptyCHInsightsResultWithDiagnostic(chinsights.ExecutionDiagnostic(eerr)), nil
+		}
+		chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusExecutionError, tr.PrimaryTable, 0)
+		return nil, err
+	}
+
+	chinsights.RecordQueryMetrics(ctx, pkgName, start, chinsights.QueryStatusOK, tr.PrimaryTable, len(result.Rows))
+	return toCHInsightsQueryResult(tr, result), nil
+}
+
+func emptyCHInsightsResultWithDiagnostic(d chinsights.Diagnostic) *models.InsightsQueryResult {
+	return &models.InsightsQueryResult{
+		Columns:     []*models.InsightsQueryColumn{},
+		Rows:        [][]any{},
+		Info:        &models.InsightsQueryInfo{Tables: []string{}},
+		Diagnostics: []*models.InsightsDiagnostic{toCHGQLDiagnostic(d)},
+	}
+}
+
+func toCHInsightsQueryResult(tr *chinsights.TranspileResult, result *chinsights.Result) *models.InsightsQueryResult {
+	columns := make([]*models.InsightsQueryColumn, len(result.Columns))
+	for i, c := range result.Columns {
+		columns[i] = &models.InsightsQueryColumn{
+			Name:      c.Name,
+			Type:      toCHGQLColumnType(c.Type),
+			PathHints: toCHGQLPathHints(c.PathHints),
+		}
+	}
+
+	var primaryTable *string
+	if tr.PrimaryTable != "" {
+		primaryTable = &tr.PrimaryTable
+	}
+
+	diagnostics := make([]*models.InsightsDiagnostic, len(tr.Diagnostics))
+	for i, d := range tr.Diagnostics {
+		diagnostics[i] = toCHGQLDiagnostic(d)
+	}
+
+	return &models.InsightsQueryResult{
+		Columns: columns,
+		Rows:    chinsights.JSONSafeRows(result.Rows),
+		Info: &models.InsightsQueryInfo{
+			PrimaryTable: primaryTable,
+			Tables:       tr.Tables,
+			Limited:      tr.Limited,
+		},
+		Diagnostics: diagnostics,
+	}
+}
+
+func toCHShortCircuitResult(sc *chinsights.ShortCircuitResult) *models.InsightsQueryResult {
+	columns := make([]*models.InsightsQueryColumn, len(sc.Result.Columns))
+	for i, c := range sc.Result.Columns {
+		columns[i] = &models.InsightsQueryColumn{Name: c.Name, Type: toCHGQLColumnType(c.Type)}
+	}
+	return &models.InsightsQueryResult{
+		Columns: columns,
+		Rows:    chinsights.JSONSafeRows(sc.Result.Rows),
+		Info:    &models.InsightsQueryInfo{Tables: sc.Tables},
+	}
+}
+
+func toCHGQLDiagnostic(d chinsights.Diagnostic) *models.InsightsDiagnostic {
+	return &models.InsightsDiagnostic{
+		Start:    &models.InsightsDiagnosticPosition{Line: d.Start.Line, Column: d.Start.Column},
+		End:      &models.InsightsDiagnosticPosition{Line: d.End.Line, Column: d.End.Column},
+		Severity: toCHGQLDiagnosticSeverity(d.Severity),
+		Code:     d.Code,
+		Message:  d.Message,
+	}
+}
+
+func toCHGQLDiagnosticSeverity(s chinsights.DiagnosticSeverity) models.InsightsDiagnosticSeverity {
+	switch s {
+	case chinsights.DiagnosticWarning:
+		return models.InsightsDiagnosticSeverityWarning
+	case chinsights.DiagnosticError:
+		return models.InsightsDiagnosticSeverityError
+	default:
+		return models.InsightsDiagnosticSeverityInfo
+	}
+}
+
+func toCHGQLColumnType(t chinsights.ColumnType) models.InsightsColumnType {
+	switch t {
+	case chinsights.ColumnTypeString:
+		return models.InsightsColumnTypeString
+	case chinsights.ColumnTypeNumber:
+		return models.InsightsColumnTypeNumber
+	case chinsights.ColumnTypeBoolean:
+		return models.InsightsColumnTypeBoolean
+	case chinsights.ColumnTypeDatetime:
+		return models.InsightsColumnTypeDatetime
+	case chinsights.ColumnTypeJSON:
+		return models.InsightsColumnTypeJSON
+	default:
+		return models.InsightsColumnTypeUnknown
+	}
+}
+
+func toCHGQLPathHints(hints []chinsights.PathHint) []*models.InsightsPathHint {
+	out := make([]*models.InsightsPathHint, 0, len(hints))
+	for _, ph := range hints {
+		hint := toCHGQLColumnHint(ph.Hint)
+		if hint == nil {
+			continue
+		}
+		segs := make([]*models.InsightsPathSegment, len(ph.Path))
+		for i, s := range ph.Path {
+			seg := &models.InsightsPathSegment{Wildcard: s.Wildcard}
+			if !s.Wildcard {
+				key := s.Key
+				seg.Key = &key
+			}
+			segs[i] = seg
+		}
+		out = append(out, &models.InsightsPathHint{
+			Path: segs,
+			Hint: *hint,
+		})
+	}
+	return out
+}
+
+func toCHGQLColumnHint(h chinsights.ColumnHint) *models.InsightsColumnHint {
+	var hint models.InsightsColumnHint
+	switch h {
+	case chinsights.HintAppID:
+		hint = models.InsightsColumnHintAppID
+	case chinsights.HintFunctionID:
+		hint = models.InsightsColumnHintFunctionID
+	case chinsights.HintRunID:
+		hint = models.InsightsColumnHintRunID
+	case chinsights.HintEventID:
+		hint = models.InsightsColumnHintEventID
+	case chinsights.HintSession:
 		hint = models.InsightsColumnHintSession
 	default:
 		return nil
