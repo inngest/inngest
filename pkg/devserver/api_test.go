@@ -725,6 +725,9 @@ func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 		var info InfoResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 		require.False(t, info.Features["duckdb-insights"])
+		require.False(t, info.Features["duckdb-reads"])
+		require.False(t, info.Features["clickhouse-insights"])
+		require.False(t, info.Features["clickhouse-reads"])
 	})
 
 	t.Run("true when DuckDB is set", func(t *testing.T) {
@@ -746,6 +749,8 @@ func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 		require.True(t, info.Features["duckdb-insights"])
 		require.False(t, info.Features["duckdb-reads"])
+		require.False(t, info.Features["clickhouse-insights"])
+		require.False(t, info.Features["clickhouse-reads"])
 	})
 
 	t.Run("duckdb-reads needs DuckDB and --duckdb-reads", func(t *testing.T) {
@@ -767,9 +772,11 @@ func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 		require.True(t, info.Features["duckdb-insights"])
 		require.True(t, info.Features["duckdb-reads"])
+		require.False(t, info.Features["clickhouse-insights"])
+		require.False(t, info.Features["clickhouse-reads"])
 	})
 
-	t.Run("true when ClickHouse is set", func(t *testing.T) {
+	t.Run("clickhouse-insights true when ClickHouse is set", func(t *testing.T) {
 		ds := newTestDevServer(t)
 		ds.Opts = StartOpts{Config: config.Config{ServerKind: headers.ServerKindDev}}
 		ds.ClickHouse = &chdriver.Handle{}
@@ -783,11 +790,13 @@ func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 
 		var info InfoResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
-		require.True(t, info.Features["duckdb-insights"])
+		require.False(t, info.Features["duckdb-insights"])
 		require.False(t, info.Features["duckdb-reads"])
+		require.True(t, info.Features["clickhouse-insights"])
+		require.False(t, info.Features["clickhouse-reads"])
 	})
 
-	t.Run("duckdb-reads enabled when ClickHouse and --clickhouse-reads are set", func(t *testing.T) {
+	t.Run("clickhouse-reads needs ClickHouse and --clickhouse-reads", func(t *testing.T) {
 		ds := newTestDevServer(t)
 		ds.Opts = StartOpts{Config: config.Config{ServerKind: headers.ServerKindDev}, EnableClickHouseReads: true}
 		ds.ClickHouse = &chdriver.Handle{}
@@ -801,8 +810,10 @@ func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 
 		var info InfoResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
-		require.True(t, info.Features["duckdb-insights"])
-		require.True(t, info.Features["duckdb-reads"])
+		require.False(t, info.Features["duckdb-insights"])
+		require.False(t, info.Features["duckdb-reads"])
+		require.True(t, info.Features["clickhouse-insights"])
+		require.True(t, info.Features["clickhouse-reads"])
 	})
 }
 
