@@ -24,43 +24,43 @@ type InputCtx struct {
 	JobID      string `json:"job_id"`
 }
 
-// LoopInputKind says what started a loop run.
-type LoopInputKind string
+// ObjectInputKind says what started an object run.
+type ObjectInputKind string
 
 const (
-	// LoopInputEvent is a run started by a triggering event.
-	LoopInputEvent LoopInputKind = "event"
-	// LoopInputSubscription is a run started by an event the instance
-	// subscribed to.  LoopCtx.ID is the subscription id.
-	LoopInputSubscription LoopInputKind = "subscription"
-	// LoopInputWake is a run started by a wake the instance asked for.
-	// LoopCtx.ID is the wake id.
-	LoopInputWake LoopInputKind = "wake"
-	// LoopInputTick is a run started by the tick interval in the loop
+	// ObjectInputEvent is a run started by a triggering event.
+	ObjectInputEvent ObjectInputKind = "event"
+	// ObjectInputSubscription is a run started by an event the instance
+	// subscribed to.  ObjectCtx.ID is the subscription id.
+	ObjectInputSubscription ObjectInputKind = "subscription"
+	// ObjectInputWake is a run started by a wake the instance asked for.
+	// ObjectCtx.ID is the wake id.
+	ObjectInputWake ObjectInputKind = "wake"
+	// ObjectInputTick is a run started by the tick interval in the object
 	// config.
-	LoopInputTick LoopInputKind = "tick"
-	// LoopInputExpired is a run started after a subscription reached its
-	// ttl and was removed.  LoopCtx.ID is the subscription id.
-	LoopInputExpired LoopInputKind = "expired"
+	ObjectInputTick ObjectInputKind = "tick"
+	// ObjectInputExpired is a run started after a subscription reached its
+	// ttl and was removed.  ObjectCtx.ID is the subscription id.
+	ObjectInputExpired ObjectInputKind = "expired"
 )
 
-// LoopInput is the read-only input to a loop handler.  Event, Events, and
+// ObjectInput is the read-only input to an object handler.  Event, Events, and
 // InputCtx match Input so the handler reads both through the same
 // reflection path.  the state is the handler's third argument.
-type LoopInput[EVENT any] struct {
+type ObjectInput[EVENT any] struct {
 	Event    event.GenericEvent[EVENT]   `json:"event"`
 	Events   []event.GenericEvent[EVENT] `json:"events"`
 	InputCtx InputCtx                    `json:"ctx"`
-	Loop     LoopCtx
+	Object   ObjectCtx
 }
 
-// LoopCtx says what kind of input started this run.  ID is the wake id or
+// ObjectCtx says what kind of input started this run.  ID is the wake id or
 // the subscription id for those kinds and empty otherwise.  Version is the
 // state version the run loaded.
-type LoopCtx struct {
-	Kind LoopInputKind
+type ObjectCtx struct {
+	Kind ObjectInputKind
 	ID   string
-	// Key is the value of the loop's key expression for this instance.
+	// Key is the value of the object's key expression for this instance.
 	Key     string
 	Version int64
 }

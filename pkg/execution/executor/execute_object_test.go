@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/inngest/inngest/pkg/execution/driver"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -15,46 +15,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// loopDriverV1 records the loop block that run puts on the context.  it
+// objectDriverV1 records the object block that run puts on the context.  it
 // answers with a retryable error, so the run stays open and Execute never
 // reaches Finalize.
-type loopDriverV1 struct {
+type objectDriverV1 struct {
 	calls int
-	seen  *driver.SDKLoopRequest
+	seen  *driver.SDKObjectRequest
 }
 
-func (d *loopDriverV1) Name() string {
+func (d *objectDriverV1) Name() string {
 	return "http"
 }
 
-func (d *loopDriverV1) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
+func (d *objectDriverV1) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
 	d.calls++
-	d.seen = driver.LoopFromContext(ctx)
-	msg := "loop driver stub"
+	d.seen = driver.ObjectFromContext(ctx)
+	msg := "object driver stub"
 	return &state.DriverResponse{
 		Step: step,
 		Err:  &msg,
 	}, nil
 }
 
-// loopDriverV2 stands in for the sync driver.  a loop run must fail before
+// objectDriverV2 stands in for the sync driver.  an object run must fail before
 // it is called.
-type loopDriverV2 struct {
+type objectDriverV2 struct {
 	calls int
 }
 
-func (d *loopDriverV2) Name() string {
+func (d *objectDriverV2) Name() string {
 	return "httpv2"
 }
 
-func (d *loopDriverV2) Do(context.Context, sv2.StateLoader, driver.V2RequestOpts) (*state.DriverResponse, errs.UserError, errs.InternalError) {
+func (d *objectDriverV2) Do(context.Context, sv2.StateLoader, driver.V2RequestOpts) (*state.DriverResponse, errs.UserError, errs.InternalError) {
 	d.calls++
 	return nil, nil, nil
 }
 
 // execute runs the one queued start item of the run through Execute, the
 // way the executor service does.
-func (h *loopHarness) execute(t *testing.T, id sv2.ID) (*state.DriverResponse, error) {
+func (h *objectHarness) execute(t *testing.T, id sv2.ID) (*state.DriverResponse, error) {
 	t.Helper()
 	scope := queue.Scope{
 		AccountID:  id.Tenant.AccountID,
@@ -72,12 +72,12 @@ func (h *loopHarness) execute(t *testing.T, id sv2.ID) (*state.DriverResponse, e
 
 // openAndCommit opens the instance for a scheduled trigger run and commits
 // one state so the next request carries a version above zero.
-func (h *loopHarness) openAndCommit(t *testing.T) {
+func (h *objectHarness) openAndCommit(t *testing.T) {
 	t.Helper()
 	_, firstID := h.open(t)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
-	_, err = h.store.Commit(h.ctx, loops.Commit{
+	_, err = h.store.Commit(h.ctx, objects.Commit{
 		Base:  snap,
 		RunID: firstID.RunID,
 		State: json.RawMessage(`{"n":1}`),
@@ -85,10 +85,10 @@ func (h *loopHarness) openAndCommit(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestExecuteLoopRequest(t *testing.T) {
-	t.Run("async driver sees the loop block", func(t *testing.T) {
-		h := newLoopHarness(t)
-		d := &loopDriverV1{}
+func TestExecuteObjectRequest(t *testing.T) {
+	t.Run("async driver sees the object block", func(t *testing.T) {
+		h := newObjectHarness(t)
+		d := &objectDriverV1{}
 		h.e.driverv1 = map[string]driver.DriverV1{
 			d.Name(): d,
 		}
@@ -99,22 +99,22 @@ func TestExecuteLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 
 		resp, err := h.execute(t, id)
-		require.ErrorContains(t, err, "loop driver stub")
+		require.ErrorContains(t, err, "object driver stub")
 		require.NotNil(t, resp)
 		require.Equal(t, 1, d.calls)
 		require.NotNil(t, d.seen)
 		require.JSONEq(t, `{"n":1}`, string(d.seen.State))
 		require.Equal(t, int64(1), d.seen.Version)
 		require.Equal(t, "user-1", d.seen.Key)
-		require.Equal(t, driver.SDKLoopInput{
-			Kind: loops.InputWake,
+		require.Equal(t, driver.SDKObjectInput{
+			Kind: objects.InputWake,
 			ID:   "wake-1",
 		}, d.seen.Input)
 	})
 
 	t.Run("sync driver fails without retry", func(t *testing.T) {
-		h := newLoopHarness(t)
-		d := &loopDriverV2{}
+		h := newObjectHarness(t)
+		d := &objectDriverV2{}
 		h.e.driverv2 = map[string]driver.DriverV2{
 			d.Name(): d,
 		}

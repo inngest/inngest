@@ -22,7 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cancellation"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -272,12 +272,12 @@ func (s *Service) Run(ctx context.Context) error {
 			// Function pausing and unpausing is not implemented in the dev server.
 		case queue.KindJobPromote:
 			err = s.handleJobPromote(ctx, item)
-		case queue.KindLoopTick, queue.KindLoopWake, queue.KindLoopInbox:
-			err = s.handleLoopInput(ctx, item)
-		case queue.KindLoopExpire:
-			err = s.handleLoopExpire(ctx, item)
-		case queue.KindLoopSubscriptionExpire:
-			err = s.handleLoopSubscriptionExpire(ctx, item)
+		case queue.KindObjectTick, queue.KindObjectWake, queue.KindObjectInbox:
+			err = s.handleObjectInput(ctx, item)
+		case queue.KindObjectExpire:
+			err = s.handleObjectExpire(ctx, item)
+		case queue.KindObjectSubscriptionExpire:
+			err = s.handleObjectSubscriptionExpire(ctx, item)
 		default:
 			err = fmt.Errorf("unknown payload type: %T", item.Payload)
 		}
@@ -1163,65 +1163,65 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	return err
 }
 
-// handleLoopInput starts one run for a tick, a wake, an inbox, or an expired
+// handleObjectInput starts one run for a tick, a wake, an inbox, or an expired
 // subscription item.  the run's first event is the tick, wake, inbox, or
-// expired event, which carries the key, the loop id of the loop record, and
+// expired event, which carries the key, the object id of the object record, and
 // the wake id or the inbox id, so the executor derives the input from it
 // like any other run.  the event is published to the event stream
 // the way a cron event is, so the dashboard shows it as the run's trigger.
-// an ended instance, a missing function, and a function that is no longer a
-// loop all drop the item.  an item whose loop id is not the loop id of the
+// an ended instance, a missing function, and a function that is no longer an
+// object all drop the item.  an item whose object id is not the object id of the
 // record in the store counts as one for an ended instance.  a skipped wake
 // or inbox item is dropped.  a tick that is skipped, or that fails on its last attempt,
 // runs again one tick interval later.
 //
 // the event id is random, so a second run of the same item starts a second
-// run of the loop.  the queue runs an item twice when a worker stops after
+// run of the object.  the queue runs an item twice when a worker stops after
 // the schedule and before the dequeue.  the handler then gets the same tick
 // or the same wake id twice.
-func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
-	l := s.log.With("handler", "loop", "item_kind", item.Kind, "fn_id", item.Identifier.WorkflowID)
+func (s *Service) handleObjectInput(ctx context.Context, item queue.Item) error {
+	l := s.log.With("handler", "object", "item_kind", item.Kind, "fn_id", item.Identifier.WorkflowID)
 
-	payload, ok := item.Payload.(queue.PayloadLoop)
+	payload, ok := item.Payload.(queue.PayloadObject)
 	if !ok {
-		return queue.NeverRetryError(fmt.Errorf("unexpected loop item payload: %T", item.Payload))
+		return queue.NeverRetryError(fmt.Errorf("unexpected object item payload: %T", item.Payload))
 	}
 
 	fn, err := s.data.GetFunctionByInternalUUID(ctx, item.Identifier.WorkflowID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			l.Warn("dropping loop input, function does not exist")
+			l.Warn("dropping object input, function does not exist")
 			return nil
 		}
-		return fmt.Errorf("error retrieving function for loop input: %w", err)
+		return fmt.Errorf("error retrieving function for object input: %w", err)
 	}
 	if fn.IsArchived() {
-		l.Warn("dropping loop input, function is archived")
+		l.Warn("dropping object input, function is archived")
 		return nil
 	}
 	conf, err := fn.InngestFunction()
 	if err != nil {
 		return fmt.Errorf("error converting function to config: %w", err)
 	}
-	if conf.Loop == nil {
-		l.Warn("dropping loop input, function is no longer a loop")
+	if conf.Object == nil {
+		l.Warn("dropping object input, function is no longer an object")
 		return nil
 	}
 
 	var evt event.Event
 	switch payload.Kind {
-	case loops.InputTick:
-		evt = loops.NewTickEvent(payload.Key, payload.LoopID)
-	case loops.InputWake:
-		evt = loops.NewWakeEvent(payload.Key, payload.ID, payload.LoopID)
-	case loops.InputSubscription:
-		evt = loops.NewInboxEvent(payload.Key, payload.ID, payload.LoopID)
-	case loops.InputExpired:
-		evt = loops.NewExpiredEvent(payload.Key, payload.ID, payload.LoopID)
+	case objects.InputTick:
+		evt = objects.NewTickEvent(payload.Key, payload.ObjectID)
+	case objects.InputWake:
+		evt = objects.NewWakeEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputSubscription:
+		evt = objects.NewInboxEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputExpired:
+		evt = objects.NewExpiredEvent(payload.Key, payload.ID, payload.ObjectID)
 	default:
-		return queue.NeverRetryError(fmt.Errorf("unexpected loop input kind %q", payload.Kind))
+		return queue.NeverRetryError(fmt.Errorf("unexpected object input kind %q", payload.Kind))
 	}
-	evt = loops.WithEventScope(evt, payload.Scope)
+	evt = objects.WithEventScope(evt, payload.Scope)
 	tracked := event.NewBaseTrackedEvent(evt, nil)
 
 	// the app id comes from the function, since an inbox item is enqueued from
@@ -1237,25 +1237,25 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 	metrics.IncrExecutorScheduleCount(ctx, metrics.CounterOpt{
 		PkgName: pkgName,
 		Tags: map[string]any{
-			"type":   "loop",
+			"type":   "object",
 			"status": ScheduleStatus(err),
 		},
 	})
 
 	switch {
 	case err == nil:
-	case errors.Is(err, ErrLoopEnded):
-		l.Debug("dropping loop input, instance ended", "key", payload.Key)
+	case errors.Is(err, ErrObjectEnded):
+		l.Debug("dropping object input, instance ended", "key", payload.Key)
 		return nil
 	case errors.Is(err, ErrFunctionSkipped):
-		if payload.Kind == loops.InputTick && conf.Loop.Tick > 0 {
-			return requeueLoopTick(err, conf.Loop.Tick)
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 {
+			return requeueObjectTick(err, conf.Object.Tick)
 		}
 		return nil
 	default:
-		err = fmt.Errorf("error scheduling loop run: %w", err)
-		if payload.Kind == loops.InputTick && conf.Loop.Tick > 0 && !queue.ShouldRetry(err, item.Attempt, item.GetMaxAttempts()) {
-			return requeueLoopTick(err, conf.Loop.Tick)
+		err = fmt.Errorf("error scheduling object run: %w", err)
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 && !queue.ShouldRetry(err, item.Attempt, item.GetMaxAttempts()) {
+			return requeueObjectTick(err, conf.Object.Tick)
 		}
 		return err
 	}
@@ -1268,7 +1268,7 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 		go func(ctx context.Context) {
 			byt, err := json.Marshal(tracked)
 			if err != nil {
-				l.Error("error marshalling loop event", "error", err)
+				l.Error("error marshalling object event", "error", err)
 				return
 			}
 			if err = s.publisher.Publish(
@@ -1280,47 +1280,47 @@ func (s *Service) handleLoopInput(ctx context.Context, item queue.Item) error {
 					Timestamp: time.Now(),
 				},
 			); err != nil {
-				l.Error("error publishing loop event", "error", err)
+				l.Error("error publishing object event", "error", err)
 			}
 		}(context.WithoutCancel(ctx))
 	}
 	return nil
 }
 
-// handleLoopExpire hands an expiry item to the executor, which has the loop
+// handleObjectExpire hands an expiry item to the executor, which has the object
 // store, the inbox store, and the pause manager that the cleanup uses.
-func (s *Service) handleLoopExpire(ctx context.Context, item queue.Item) error {
+func (s *Service) handleObjectExpire(ctx context.Context, item queue.Item) error {
 	e, ok := s.exec.(*executor)
 	if !ok {
-		return fmt.Errorf("executor %T cannot handle loop expiry items", s.exec)
+		return fmt.Errorf("executor %T cannot handle object expiry items", s.exec)
 	}
-	return e.handleLoopExpire(ctx, item)
+	return e.handleObjectExpire(ctx, item)
 }
 
-// handleLoopSubscriptionExpire removes a subscription at its ttl and then
+// handleObjectSubscriptionExpire removes a subscription at its ttl and then
 // starts one run with the expired input kind.  the removal comes first, so a
 // subscribe in that run creates a new subscription with a new ttl.  an item
 // whose subscription is already gone starts no run.  if the run fails to
 // schedule after the removal, the retry of the item finds no subscription
 // and starts no run.
-func (s *Service) handleLoopSubscriptionExpire(ctx context.Context, item queue.Item) error {
+func (s *Service) handleObjectSubscriptionExpire(ctx context.Context, item queue.Item) error {
 	e, ok := s.exec.(*executor)
 	if !ok {
-		return fmt.Errorf("executor %T cannot handle loop subscription expiry items", s.exec)
+		return fmt.Errorf("executor %T cannot handle object subscription expiry items", s.exec)
 	}
-	removed, err := e.expireLoopSubscription(ctx, item)
+	removed, err := e.expireObjectSubscription(ctx, item)
 	if err != nil || !removed {
 		return err
 	}
-	return s.handleLoopInput(ctx, item)
+	return s.handleObjectInput(ctx, item)
 }
 
-// requeueLoopTick returns the error that makes the queue run the same tick
+// requeueObjectTick returns the error that makes the queue run the same tick
 // item again one tick interval from now.  the attempt count of the item does
 // not go up.  only a run that finishes enqueues the next tick, so without it
 // a tick that started no run is the last tick of the instance until another
 // input arrives.
-func requeueLoopTick(cause error, tick time.Duration) error {
+func requeueObjectTick(cause error, tick time.Duration) error {
 	at := time.Now().Add(tick)
 	return queue.RetryAtError(queue.AlwaysRetryError(cause), &at)
 }

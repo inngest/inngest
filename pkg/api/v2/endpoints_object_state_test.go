@@ -14,27 +14,27 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
 	"github.com/inngest/inngest/pkg/domain"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
-type loopStateStore struct {
-	snap  loops.Snapshot
+type objectStateStore struct {
+	snap  objects.Snapshot
 	err   error
-	got   loops.ID
+	got   objects.ID
 	loads int
 }
 
-func (s *loopStateStore) Load(_ context.Context, id loops.ID) (loops.Snapshot, error) {
+func (s *objectStateStore) Load(_ context.Context, id objects.ID) (objects.Snapshot, error) {
 	s.got = id
 	s.loads++
 	return s.snap, s.err
 }
 
-type loopStateBody struct {
+type objectStateBody struct {
 	Data     json.RawMessage `json:"data"`
 	Metadata struct {
 		FetchedAt string `json:"fetchedAt"`
@@ -45,9 +45,9 @@ type loopStateBody struct {
 	} `json:"errors"`
 }
 
-// getLoopState calls the route over HTTP for function "fn" of app "app".  a
+// getObjectState calls the route over HTTP for function "fn" of app "app".  a
 // nil fn means the function is not in the app.
-func getLoopState(t *testing.T, store *loopStateStore, fn *inngest.DeployedFunction, query url.Values) (int, loopStateBody) {
+func getObjectState(t *testing.T, store *objectStateStore, fn *inngest.DeployedFunction, query url.Values) (int, objectStateBody) {
 	t.Helper()
 
 	functions := &mockFunctionProvider{}
@@ -59,124 +59,124 @@ func getLoopState(t *testing.T, store *loopStateStore, fn *inngest.DeployedFunct
 
 	opts := ServiceOptions{Functions: functions}
 	if store != nil {
-		opts.LoopStates = store
+		opts.ObjectStates = store
 	}
 	handler, err := NewHTTPHandler(t.Context(), opts, HTTPHandlerOptions{}, apiv2base.NewBase())
 	require.NoError(t, err)
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/apps/app/functions/fn/loop?"+query.Encode(), nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/apps/app/functions/fn/object?"+query.Encode(), nil))
 	raw, err := io.ReadAll(rec.Body)
 	require.NoError(t, err)
-	var body loopStateBody
+	var body objectStateBody
 	require.NoError(t, json.Unmarshal(raw, &body), string(raw))
 	return rec.Code, body
 }
 
 // two instances of one key: each Open of a key makes a new one.
 var (
-	loopA = ulid.MustParse("01J0000000000000000000000A")
-	loopB = ulid.MustParse("01J0000000000000000000000B")
+	objectA = ulid.MustParse("01J0000000000000000000000A")
+	objectB = ulid.MustParse("01J0000000000000000000000B")
 )
 
-func TestGetLoopStateReturnsCommittedState(t *testing.T) {
+func TestGetObjectStateReturnsCommittedState(t *testing.T) {
 	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
 
 	for _, tc := range []struct {
 		name  string
-		snap  loops.Snapshot
+		snap  objects.Snapshot
 		err   error
 		query url.Values
 		want  string
 	}{
 		{
 			name:  "committed state",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
+			want:  `{"state":{"n":1},"version":"` + objectA.String() + `:3"}`,
 		},
 		{
-			name:  "state that is not an object",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`[1,"two"]`), Counter: 1},
+			name:  "state that is not a JSON object",
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`[1,"two"]`), Counter: 1},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":[1,"two"],"version":"` + loopA.String() + `:1"}`,
+			want:  `{"state":[1,"two"],"version":"` + objectA.String() + `:1"}`,
 		},
 		{
 			name:  "not expired yet",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(time.Hour)},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(time.Hour)},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
+			want:  `{"state":{"n":1},"version":"` + objectA.String() + `:3"}`,
 		},
 		{
 			name:  "caller has an older version",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
-			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":2"}},
-			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {objectA.String() + ":2"}},
+			want:  `{"state":{"n":1},"version":"` + objectA.String() + `:3"}`,
 		},
 		{
 			name:  "caller has this version",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
-			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":3"}},
-			want:  `{"version":"` + loopA.String() + `:3","unchanged":true}`,
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {objectA.String() + ":3"}},
+			want:  `{"version":"` + objectA.String() + `:3","unchanged":true}`,
 		},
 		{
 			name:  "state strings that look like API enum names",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]}`), Counter: 1},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]}`), Counter: 1},
 			query: url.Values{"key": {"k"}},
-			want:  `{"state":{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]},"version":"` + loopA.String() + `:1"}`,
+			want:  `{"state":{"status":"FUNCTION_RUN_STATUS_FAILED","seen":["SANDBOX_STATUS_RUNNING"]},"version":"` + objectA.String() + `:1"}`,
 		},
 		{
 			name:  "caller has the same commit count of an earlier instance",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":2}`), Counter: 3},
-			query: url.Values{"key": {"k"}, "version": {loopB.String() + ":3"}},
-			want:  `{"state":{"n":2},"version":"` + loopA.String() + `:3"}`,
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":2}`), Counter: 3},
+			query: url.Values{"key": {"k"}, "version": {objectB.String() + ":3"}},
+			want:  `{"state":{"n":2},"version":"` + objectA.String() + `:3"}`,
 		},
 		{
 			name:  "caller sends a bare commit count",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3},
 			query: url.Values{"key": {"k"}, "version": {"3"}},
-			want:  `{"state":{"n":1},"version":"` + loopA.String() + `:3"}`,
+			want:  `{"state":{"n":1},"version":"` + objectA.String() + `:3"}`,
 		},
 		{
 			name:  "opened and never committed",
-			snap:  loops.Snapshot{},
+			snap:  objects.Snapshot{},
 			query: url.Values{"key": {"k"}},
 			want:  `{"state":null}`,
 		},
 		{
 			name:  "never committed and caller says version 0",
-			snap:  loops.Snapshot{},
+			snap:  objects.Snapshot{},
 			query: url.Values{"key": {"k"}, "version": {"0"}},
 			want:  `{"state":null}`,
 		},
 		{
 			name:  "no instance",
-			err:   loops.ErrNotFound,
+			err:   objects.ErrNotFound,
 			query: url.Values{"key": {"k"}},
 			want:  `{"state":null}`,
 		},
 		{
 			name:  "expired",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
 			query: url.Values{"key": {"k"}},
 			want:  `{"state":null}`,
 		},
 		{
 			name:  "expired and caller has its version",
-			snap:  loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
-			query: url.Values{"key": {"k"}, "version": {loopA.String() + ":3"}},
+			snap:  objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 3, ExpiresAt: time.Now().Add(-time.Minute)},
+			query: url.Values{"key": {"k"}, "version": {objectA.String() + ":3"}},
 			want:  `{"state":null}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &loopStateStore{snap: tc.snap, err: tc.err}
+			store := &objectStateStore{snap: tc.snap, err: tc.err}
 
-			status, body := getLoopState(t, store, &fn, tc.query)
+			status, body := getObjectState(t, store, &fn, tc.query)
 
 			require.Equal(t, http.StatusOK, status)
 			require.JSONEq(t, tc.want, string(body.Data))
 			require.NotEmpty(t, body.Metadata.FetchedAt)
-			require.Equal(t, loops.NewID(
+			require.Equal(t, objects.NewID(
 				domain.NewTenant(fn.AccountID, fn.EnvironmentID),
 				fn.ID,
 				"k",
@@ -185,25 +185,25 @@ func TestGetLoopStateReturnsCommittedState(t *testing.T) {
 	}
 }
 
-func TestGetLoopStateScope(t *testing.T) {
+func TestGetObjectStateScope(t *testing.T) {
 	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
-	store := &loopStateStore{snap: loops.Snapshot{LoopID: loopA, State: []byte(`{"n":1}`), Counter: 1}}
+	store := &objectStateStore{snap: objects.Snapshot{ObjectID: objectA, State: []byte(`{"n":1}`), Counter: 1}}
 
-	status, body := getLoopState(t, store, &fn, url.Values{"key": {"k"}, "scope": {"user_1"}})
+	status, body := getObjectState(t, store, &fn, url.Values{"key": {"k"}, "scope": {"user_1"}})
 
 	require.Equal(t, http.StatusOK, status)
-	require.JSONEq(t, `{"state":{"n":1},"version":"`+loopA.String()+`:1"}`, string(body.Data))
-	want := loops.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, "user_1", "k")
+	require.JSONEq(t, `{"state":{"n":1},"version":"`+objectA.String()+`:1"}`, string(body.Data))
+	want := objects.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, "user_1", "k")
 	require.Equal(t, want, store.got)
-	require.NotEqual(t, loops.NewID(want.Tenant, fn.ID, "k").InstanceID(), store.got.InstanceID())
+	require.NotEqual(t, objects.NewID(want.Tenant, fn.ID, "k").InstanceID(), store.got.InstanceID())
 }
 
-func TestGetLoopStateErrors(t *testing.T) {
+func TestGetObjectStateErrors(t *testing.T) {
 	fn := inngest.DeployedFunction{ID: uuid.New(), AccountID: uuid.New(), EnvironmentID: uuid.New()}
 
 	for _, tc := range []struct {
 		name    string
-		store   *loopStateStore
+		store   *objectStateStore
 		fn      *inngest.DeployedFunction
 		query   url.Values
 		status  int
@@ -211,25 +211,25 @@ func TestGetLoopStateErrors(t *testing.T) {
 		message string
 	}{
 		{
-			name:    "loops are not enabled",
+			name:    "objects are not enabled",
 			fn:      &fn,
 			query:   url.Values{"key": {"k"}},
 			status:  http.StatusNotImplemented,
 			code:    apiv2base.ErrorNotImplemented,
-			message: "Get loop state is not implemented",
+			message: "Get object state is not implemented",
 		},
 		{
 			name:    "no key",
-			store:   &loopStateStore{},
+			store:   &objectStateStore{},
 			fn:      &fn,
 			query:   url.Values{},
 			status:  http.StatusBadRequest,
 			code:    apiv2base.ErrorMissingField,
-			message: "A loop key is required",
+			message: "An object key is required",
 		},
 		{
 			name:    "function is not in the app",
-			store:   &loopStateStore{},
+			store:   &objectStateStore{},
 			query:   url.Values{"key": {"k"}},
 			status:  http.StatusNotFound,
 			code:    apiv2base.ErrorNotFound,
@@ -237,16 +237,16 @@ func TestGetLoopStateErrors(t *testing.T) {
 		},
 		{
 			name:    "store fails",
-			store:   &loopStateStore{err: errors.New("storage unavailable")},
+			store:   &objectStateStore{err: errors.New("storage unavailable")},
 			fn:      &fn,
 			query:   url.Values{"key": {"k"}},
 			status:  http.StatusInternalServerError,
 			code:    apiv2base.ErrorInternalError,
-			message: "Unable to load loop state",
+			message: "Unable to load object state",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status, body := getLoopState(t, tc.store, tc.fn, tc.query)
+			status, body := getObjectState(t, tc.store, tc.fn, tc.query)
 
 			require.Equal(t, tc.status, status)
 			require.Len(t, body.Errors, 1)

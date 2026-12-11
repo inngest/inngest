@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -58,7 +58,7 @@ func TestScopedInstanceID(t *testing.T) {
 
 func TestInputFromEventScope(t *testing.T) {
 	ctx := context.Background()
-	loopCfg := inngest.Loop{
+	loopCfg := inngest.Object{
 		Kind:  "agent",
 		Scope: "event.data.user_id",
 		Key:   "event.data.pr_id",
@@ -86,8 +86,8 @@ func TestInputFromEventScope(t *testing.T) {
 	})
 
 	t.Run("internal event carries scope", func(t *testing.T) {
-		loopID := ulid.Make()
-		evt := WithEventScope(NewWakeEvent("pr-42", "check", loopID), "u_123")
+		objectID := ulid.Make()
+		evt := WithEventScope(NewWakeEvent("pr-42", "check", objectID), "u_123")
 		in, err := InputFromEvent(ctx, loopCfg, evt.Map())
 		require.NoError(t, err)
 		require.Equal(t, Input{
@@ -95,7 +95,7 @@ func TestInputFromEventScope(t *testing.T) {
 			Scope:  "u_123",
 			Key:    "pr-42",
 			ID:     "check",
-			LoopID: loopID,
+			ObjectID: objectID,
 		}, in)
 	})
 
@@ -109,16 +109,16 @@ func TestInputFromEventScope(t *testing.T) {
 
 	// an instance created before the function had a scope keeps ticking with
 	// the empty scope it was created with.
-	loopID := ulid.Make()
+	objectID := ulid.Make()
 	for name, tc := range map[string]struct {
 		evt  event.Event
 		kind string
 		id   string
 	}{
-		"tick":    {NewTickEvent("pr-42", loopID), InputTick, ""},
-		"wake":    {NewWakeEvent("pr-42", "w1", loopID), InputWake, "w1"},
-		"inbox":   {NewInboxEvent("pr-42", "i1", loopID), InputSubscription, "i1"},
-		"expired": {NewExpiredEvent("pr-42", "i1", loopID), InputExpired, "i1"},
+		"tick":    {NewTickEvent("pr-42", objectID), InputTick, ""},
+		"wake":    {NewWakeEvent("pr-42", "w1", objectID), InputWake, "w1"},
+		"inbox":   {NewInboxEvent("pr-42", "i1", objectID), InputSubscription, "i1"},
+		"expired": {NewExpiredEvent("pr-42", "i1", objectID), InputExpired, "i1"},
 	} {
 		t.Run("internal "+name+" without scope keeps empty scope", func(t *testing.T) {
 			in, err := InputFromEvent(ctx, loopCfg, tc.evt.Map())
@@ -127,7 +127,7 @@ func TestInputFromEventScope(t *testing.T) {
 				Kind:   tc.kind,
 				Key:    "pr-42",
 				ID:     tc.id,
-				LoopID: loopID,
+				ObjectID: objectID,
 			}, in)
 		})
 	}
@@ -195,7 +195,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	loopExpired := ulid.Make()
 
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopA1,
+		ObjectID:     loopA1,
 		FunctionID: fnA,
 		Scope:      "u_123",
 		Key:        "pr-1",
@@ -204,7 +204,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 		ExpiresAt:  now.Add(time.Hour),
 	}))
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopA2,
+		ObjectID:     loopA2,
 		FunctionID: fnA,
 		Scope:      "u_123",
 		Key:        "pr-2",
@@ -213,7 +213,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 		ExpiresAt:  now.Add(time.Hour),
 	}))
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopB1,
+		ObjectID:     loopB1,
 		FunctionID: fnB,
 		Scope:      "u_123",
 		Key:        "task-9",
@@ -223,7 +223,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	}))
 	// Different scope must be isolated.
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopOtherUser,
+		ObjectID:     loopOtherUser,
 		FunctionID: fnA,
 		Scope:      "u_999",
 		Key:        "pr-1",
@@ -233,7 +233,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	}))
 	// Expired entry must be filtered out on List.
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopExpired,
+		ObjectID:     loopExpired,
 		FunctionID: fnA,
 		Scope:      "u_123",
 		Key:        "pr-old",
@@ -264,7 +264,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	got, err = idx.List(ctx, ListFilter{Tenant: tenant, Scope: "u_123", Key: "task-9", Now: now})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Equal(t, loopB1, got[0].LoopID)
+	require.Equal(t, loopB1, got[0].ObjectID)
 
 	// Limit caps results.
 	got, err = idx.List(ctx, ListFilter{Tenant: tenant, Scope: "u_123", Limit: 1, Now: now})
@@ -273,7 +273,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 
 	// Upsert overwrites card in place without duplicating the entry.
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     loopA1,
+		ObjectID:     loopA1,
 		FunctionID: fnA,
 		Scope:      "u_123",
 		Key:        "pr-1",
@@ -286,10 +286,10 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	require.Len(t, got, 1)
 	require.JSONEq(t, `{"status":"approved"}`, string(got[0].Card))
 
-	// Delete removes only the specified LoopID; a newer LoopID for the same key stays.
+	// Delete removes only the specified ObjectID; a newer ObjectID for the same key stays.
 	newLoopA1 := ulid.Make()
 	require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-		LoopID:     newLoopA1,
+		ObjectID:     newLoopA1,
 		FunctionID: fnA,
 		Scope:      "u_123",
 		Key:        "pr-1",
@@ -301,7 +301,7 @@ func TestScopeIndexUpsertListFilterAndDelete(t *testing.T) {
 	got, err = idx.List(ctx, ListFilter{Tenant: tenant, Scope: "u_123", Key: "pr-1", Now: now})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Equal(t, newLoopA1, got[0].LoopID)
+	require.Equal(t, newLoopA1, got[0].ObjectID)
 }
 
 func fillScopeIndex(t *testing.T, idx Index, tenant domain.Tenant, scope string, n int, card json.RawMessage, expiresAt time.Time) []ulid.ULID {
@@ -311,7 +311,7 @@ func fillScopeIndex(t *testing.T, idx Index, tenant domain.Tenant, scope string,
 		id := ulid.Make()
 		ids = append(ids, id)
 		require.NoError(t, idx.Upsert(context.Background(), tenant, IndexEntry{
-			LoopID:     id,
+			ObjectID:     id,
 			FunctionID: uuid.New(),
 			Scope:      scope,
 			Key:        "k",
@@ -329,7 +329,7 @@ func listIDs(t *testing.T, idx Index, tenant domain.Tenant, scope string, now ti
 	require.NoError(t, err)
 	out := map[ulid.ULID]bool{}
 	for _, e := range got {
-		out[e.LoopID] = true
+		out[e.ObjectID] = true
 	}
 	return out
 }
@@ -343,11 +343,11 @@ func TestScopeIndexUpsertSweepsExpiredWhenFull(t *testing.T) {
 
 	t.Run("item cap", func(t *testing.T) {
 		idx, _ := newTestIndex(t)
-		expired := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxLoopsPerScope, nil, past)
+		expired := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxObjectsPerScope, nil, past)
 
 		fresh := ulid.Make()
 		require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-			LoopID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			ObjectID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
 			UpdatedAt: time.Now().UTC(), ExpiresAt: future,
 		}))
 
@@ -368,7 +368,7 @@ func TestScopeIndexUpsertSweepsExpiredWhenFull(t *testing.T) {
 
 		fresh := ulid.Make()
 		require.NoError(t, idx.Upsert(ctx, tenant, IndexEntry{
-			LoopID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			ObjectID: fresh, FunctionID: uuid.New(), Scope: "u_1", Key: "new",
 			Card: card, UpdatedAt: time.Now().UTC(), ExpiresAt: future,
 		}))
 
@@ -381,10 +381,10 @@ func TestScopeIndexUpsertSweepsExpiredWhenFull(t *testing.T) {
 
 	t.Run("live entries are kept and index stays full", func(t *testing.T) {
 		idx, _ := newTestIndex(t)
-		live := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxLoopsPerScope, nil, future)
+		live := fillScopeIndex(t, idx, tenant, "u_1", consts.MaxObjectsPerScope, nil, future)
 
 		err := idx.Upsert(ctx, tenant, IndexEntry{
-			LoopID: ulid.Make(), FunctionID: uuid.New(), Scope: "u_1", Key: "new",
+			ObjectID: ulid.Make(), FunctionID: uuid.New(), Scope: "u_1", Key: "new",
 			UpdatedAt: time.Now().UTC(), ExpiresAt: future,
 		})
 		require.ErrorIs(t, err, ErrScopeIndexFull)

@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestScheduleLoopRerunFromStep(t *testing.T) {
-	h := newLoopHarness(t)
+func TestScheduleObjectRerunFromStep(t *testing.T) {
+	h := newObjectHarness(t)
 	original, originalID := h.request(nil)
 	_, _, err := h.e.Schedule(h.ctx, original)
 	require.NoError(t, err)
@@ -22,15 +22,15 @@ func TestScheduleLoopRerunFromStep(t *testing.T) {
 	}
 
 	runID, md, err := h.e.Schedule(h.ctx, req)
-	require.ErrorIs(t, err, ErrLoopRerunFromStep)
+	require.ErrorIs(t, err, ErrObjectRerunFromStep)
 	require.Nil(t, runID)
 	require.Nil(t, md)
 	_, err = h.e.smv2.LoadMetadata(h.ctx, id)
 	require.ErrorIs(t, err, state.ErrRunNotFound)
 }
 
-func TestScheduleLoopRerun(t *testing.T) {
-	h := newLoopHarness(t)
+func TestScheduleObjectRerun(t *testing.T) {
+	h := newObjectHarness(t)
 	original, originalID := h.request(nil)
 	_, _, err := h.e.Schedule(h.ctx, original)
 	require.NoError(t, err)

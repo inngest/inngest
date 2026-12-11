@@ -1,4 +1,4 @@
-package sdkloop
+package sdkobject
 
 import (
 	"bytes"
@@ -22,28 +22,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// loopRequest builds the executor request for a loop run of the test
-// counter functions.  id is the event key and is sent as the loop key.  a
-// nil loop block is sent as no loop key.
-func loopRequest(t *testing.T, id string, loop *driver.SDKLoopRequest) []byte {
+// objectRequest builds the executor request for an object run of the test
+// counter functions.  id is the event key and is sent as the object key.  a
+// nil object block is sent as no object key.
+func objectRequest(t *testing.T, id string, object *driver.SDKObjectRequest) []byte {
 	t.Helper()
 
-	if loop != nil {
-		keyed := *loop
+	if object != nil {
+		keyed := *object
 		keyed.Key = id
-		loop = &keyed
+		object = &keyed
 	}
 	return request(t, map[string]any{
-		"name": "loop/tick",
+		"name": "object/tick",
 		"data": map[string]any{
 			"id": id,
 		},
-	}, loop, nil)
+	}, object, nil)
 }
 
-// request builds the executor request with the given event, loop block,
-// and memoized step results.  a nil loop block is sent as no loop key.
-func request(t *testing.T, evt map[string]any, loop *driver.SDKLoopRequest, steps map[string]any) []byte {
+// request builds the executor request with the given event, object block,
+// and memoized step results.  a nil object block is sent as no object key.
+func request(t *testing.T, evt map[string]any, object *driver.SDKObjectRequest, steps map[string]any) []byte {
 	t.Helper()
 
 	if steps == nil {
@@ -61,7 +61,7 @@ func request(t *testing.T, evt map[string]any, loop *driver.SDKLoopRequest, step
 				Current: 0,
 			},
 		},
-		Loop: loop,
+		Object: object,
 	}
 	byt, err := json.Marshal(req)
 	require.NoError(t, err)
@@ -89,34 +89,34 @@ func ops(t *testing.T, rec *httptest.ResponseRecorder) []state.GeneratorOpcode {
 	return out
 }
 
-// loopReturn decodes a 206 body that holds exactly one LoopReturn.
-func loopReturn(t *testing.T, rec *httptest.ResponseRecorder) *state.LoopReturn {
+// objectReturn decodes a 206 body that holds exactly one ObjectReturn.
+func objectReturn(t *testing.T, rec *httptest.ResponseRecorder) *state.ObjectReturn {
 	t.Helper()
 
 	out := ops(t, rec)
 	require.Len(t, out, 1)
-	require.Equal(t, enums.OpcodeLoopReturn, out[0].Op)
-	require.Equal(t, "loop", out[0].Name)
+	require.Equal(t, enums.OpcodeObjectReturn, out[0].Op)
+	require.Equal(t, "object", out[0].Name)
 	require.NotEmpty(t, out[0].ID)
-	ret, err := out[0].LoopReturn()
+	ret, err := out[0].ObjectReturn()
 	require.NoError(t, err)
 	return ret
 }
 
-func newLoop(t *testing.T, id string, initial counter, f inngestgo.LoopFunction[counter, tickData]) inngestgo.Client {
+func newObject(t *testing.T, id string, initial counter, f inngestgo.ObjectFunction[counter, tickData]) inngestgo.Client {
 	t.Helper()
 
 	c, _ := captureSync(t)
-	_, err := inngestgo.CreateLoop(
+	_, err := inngestgo.CreateObject(
 		c,
-		inngestgo.LoopOpts[counter]{
+		inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: id,
 			},
 			Key:     "event.data.id",
 			Initial: initial,
 		},
-		inngestgo.EventTrigger("loop/tick", nil),
+		inngestgo.EventTrigger("object/tick", nil),
 		f,
 	)
 	require.NoError(t, err)
@@ -130,34 +130,34 @@ func TestInvokeNullStateUsesInitial(t *testing.T) {
 	}
 
 	var seen counter
-	var seenLoop inngestgo.LoopCtx
-	c := newLoop(t, "null-state", initial, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+	var seenObject inngestgo.ObjectCtx
+	c := newObject(t, "null-state", initial, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 		seen = *state
-		seenLoop = in.Loop
+		seenObject = in.Object
 		return nil
 	})
 
-	wake := driver.SDKLoopInput{
+	wake := driver.SDKObjectInput{
 		Kind: "wake",
 		ID:   "soak",
 	}
 
 	t.Run("state is null", func(t *testing.T) {
 		seen = counter{}
-		rec := post(t, c, "null-state", loopRequest(t, "a", &driver.SDKLoopRequest{
+		rec := post(t, c, "null-state", objectRequest(t, "a", &driver.SDKObjectRequest{
 			State:   json.RawMessage("null"),
 			Version: 7,
 			Input:   wake,
 		}))
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 
 		require.Equal(t, initial, seen)
-		require.Equal(t, inngestgo.LoopCtx{
-			Kind:    inngestgo.LoopInputWake,
+		require.Equal(t, inngestgo.ObjectCtx{
+			Kind:    inngestgo.ObjectInputWake,
 			ID:      "soak",
 			Key:     "a",
 			Version: 7,
-		}, seenLoop)
+		}, seenObject)
 		require.JSONEq(t, `{"count":5,"last":"seed"}`, string(ret.State))
 		require.Equal(t, int64(7), ret.Version)
 		require.False(t, ret.End)
@@ -166,73 +166,73 @@ func TestInvokeNullStateUsesInitial(t *testing.T) {
 
 	t.Run("state is absent", func(t *testing.T) {
 		seen = counter{}
-		body := loopRequest(t, "a", &driver.SDKLoopRequest{
+		body := objectRequest(t, "a", &driver.SDKObjectRequest{
 			Version: 3,
 			Input:   wake,
 		})
 
-		// drop the state key from the loop block.
+		// drop the state key from the object block.
 		var raw map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(body, &raw))
-		var loop map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(raw["loop"], &loop))
-		delete(loop, "state")
-		loopByt, err := json.Marshal(loop)
+		var object map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw["object"], &object))
+		delete(object, "state")
+		objectByt, err := json.Marshal(object)
 		require.NoError(t, err)
-		raw["loop"] = loopByt
+		raw["object"] = objectByt
 		body, err = json.Marshal(raw)
 		require.NoError(t, err)
 
 		rec := post(t, c, "null-state", body)
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 
 		require.Equal(t, initial, seen)
-		require.Equal(t, int64(3), seenLoop.Version)
+		require.Equal(t, int64(3), seenObject.Version)
 		require.JSONEq(t, `{"count":5,"last":"seed"}`, string(ret.State))
 		require.Equal(t, int64(3), ret.Version)
 	})
 
 	t.Run("version is absent", func(t *testing.T) {
 		seen = counter{}
-		body := loopRequest(t, "a", &driver.SDKLoopRequest{
+		body := objectRequest(t, "a", &driver.SDKObjectRequest{
 			State:   json.RawMessage("null"),
 			Version: 9,
 			Input:   wake,
 		})
 
-		// drop the version key from the loop block.
+		// drop the version key from the object block.
 		var raw map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(body, &raw))
-		var loop map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(raw["loop"], &loop))
-		delete(loop, "version")
-		loopByt, err := json.Marshal(loop)
+		var object map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw["object"], &object))
+		delete(object, "version")
+		objectByt, err := json.Marshal(object)
 		require.NoError(t, err)
-		raw["loop"] = loopByt
+		raw["object"] = objectByt
 		body, err = json.Marshal(raw)
 		require.NoError(t, err)
 
 		rec := post(t, c, "null-state", body)
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 
 		require.Equal(t, initial, seen)
-		require.Equal(t, int64(0), seenLoop.Version)
+		require.Equal(t, int64(0), seenObject.Version)
 		require.JSONEq(t, `{"count":5,"last":"seed"}`, string(ret.State))
 		require.Equal(t, int64(0), ret.Version)
 	})
 }
 
 func TestInvokeReturnsMutatedState(t *testing.T) {
-	c := newLoop(t, "mutate", counter{}, handler)
+	c := newObject(t, "mutate", counter{}, handler)
 
-	rec := post(t, c, "mutate", loopRequest(t, "b", &driver.SDKLoopRequest{
+	rec := post(t, c, "mutate", objectRequest(t, "b", &driver.SDKObjectRequest{
 		State:   json.RawMessage(`{"count":2,"last":"a"}`),
 		Version: 1,
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "event",
 		},
 	}))
-	ret := loopReturn(t, rec)
+	ret := objectReturn(t, rec)
 
 	require.JSONEq(t, `{"count":3,"last":"b"}`, string(ret.State))
 	require.Equal(t, int64(1), ret.Version)
@@ -244,7 +244,7 @@ func TestInvokeReturnsMutatedState(t *testing.T) {
 
 func TestInvokePointerSwapIsLost(t *testing.T) {
 	t.Run("new pointer is lost", func(t *testing.T) {
-		c := newLoop(t, "swap", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newObject(t, "swap", counter{}, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			other := counter{
 				Count: state.Count + 97,
 				Last:  "other",
@@ -254,20 +254,20 @@ func TestInvokePointerSwapIsLost(t *testing.T) {
 			return nil
 		})
 
-		rec := post(t, c, "swap", loopRequest(t, "a", &driver.SDKLoopRequest{
+		rec := post(t, c, "swap", objectRequest(t, "a", &driver.SDKObjectRequest{
 			State:   json.RawMessage(`{"count":2,"last":"a"}`),
 			Version: 1,
-			Input: driver.SDKLoopInput{
+			Input: driver.SDKObjectInput{
 				Kind: "event",
 			},
 		}))
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 
 		require.JSONEq(t, `{"count":2,"last":"a"}`, string(ret.State))
 	})
 
 	t.Run("assignment through the pointer is committed", func(t *testing.T) {
-		c := newLoop(t, "assign", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newObject(t, "assign", counter{}, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			*state = counter{
 				Count: 99,
 				Last:  "other",
@@ -275,40 +275,40 @@ func TestInvokePointerSwapIsLost(t *testing.T) {
 			return nil
 		})
 
-		rec := post(t, c, "assign", loopRequest(t, "a", &driver.SDKLoopRequest{
+		rec := post(t, c, "assign", objectRequest(t, "a", &driver.SDKObjectRequest{
 			State:   json.RawMessage(`{"count":2,"last":"a"}`),
 			Version: 1,
-			Input: driver.SDKLoopInput{
+			Input: driver.SDKObjectInput{
 				Kind: "event",
 			},
 		}))
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 
 		require.JSONEq(t, `{"count":99,"last":"other"}`, string(ret.State))
 	})
 }
 
 func TestInvokeHandlerError(t *testing.T) {
-	c := newLoop(t, "fails", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+	c := newObject(t, "fails", counter{}, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 		state.Count++
 		return errors.New("boom")
 	})
 
-	rec := post(t, c, "fails", loopRequest(t, "c", &driver.SDKLoopRequest{
+	rec := post(t, c, "fails", objectRequest(t, "c", &driver.SDKObjectRequest{
 		State: json.RawMessage(`{"count":0,"last":""}`),
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "event",
 		},
 	}))
 
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "boom")
-	require.NotContains(t, rec.Body.String(), "LoopReturn")
+	require.NotContains(t, rec.Body.String(), "ObjectReturn")
 	require.Empty(t, rec.Header().Get("X-Inngest-No-Retry"))
 }
 
 func TestInvokeStepThenReturn(t *testing.T) {
-	c := newLoop(t, "stepped", counter{}, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+	c := newObject(t, "stepped", counter{}, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 		n, err := step.Run(ctx, "count", func(ctx context.Context) (int, error) {
 			return 10, nil
 		})
@@ -320,23 +320,23 @@ func TestInvokeStepThenReturn(t *testing.T) {
 		return nil
 	})
 
-	loop := &driver.SDKLoopRequest{
+	object := &driver.SDKObjectRequest{
 		State:   json.RawMessage(`{"count":1,"last":""}`),
 		Version: 2,
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "tick",
 		},
 	}
 
-	// the first request hijacks on the step and sends no LoopReturn.
-	first := ops(t, post(t, c, "stepped", loopRequest(t, "d", loop)))
+	// the first request hijacks on the step and sends no ObjectReturn.
+	first := ops(t, post(t, c, "stepped", objectRequest(t, "d", object)))
 	require.Len(t, first, 1)
 	require.Equal(t, enums.OpcodeStepRun, first[0].Op)
 	require.NotEmpty(t, first[0].ID)
 
 	// the second request replays the step from memory and returns the
-	// LoopReturn.
-	body := loopRequest(t, "d", loop)
+	// ObjectReturn.
+	body := objectRequest(t, "d", object)
 	var raw map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(body, &raw))
 	steps, err := json.Marshal(map[string]json.RawMessage{
@@ -347,20 +347,20 @@ func TestInvokeStepThenReturn(t *testing.T) {
 	body, err = json.Marshal(raw)
 	require.NoError(t, err)
 
-	ret := loopReturn(t, post(t, c, "stepped", body))
+	ret := objectReturn(t, post(t, c, "stepped", body))
 	require.JSONEq(t, `{"count":11,"last":"d"}`, string(ret.State))
-	require.Equal(t, loop.Version, ret.Version)
+	require.Equal(t, object.Version, ret.Version)
 	require.False(t, ret.End)
 }
 
-func TestInvokeWithoutLoopBlock(t *testing.T) {
-	c := newLoop(t, "no-block", counter{}, handler)
+func TestInvokeWithoutObjectBlock(t *testing.T) {
+	c := newObject(t, "no-block", counter{}, handler)
 
-	rec := post(t, c, "no-block", loopRequest(t, "e", nil))
+	rec := post(t, c, "no-block", objectRequest(t, "e", nil))
 
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	require.Equal(t, "true", rec.Header().Get("X-Inngest-No-Retry"))
-	require.Contains(t, rec.Body.String(), "without a loop block")
+	require.Contains(t, rec.Body.String(), "without an object block")
 }
 
 // marked uses pointer receivers for both JSON methods.  the wire form adds
@@ -393,9 +393,9 @@ func (m *marked) UnmarshalJSON(byt []byte) error {
 
 func TestInvokePointerReceiverMarshalJSON(t *testing.T) {
 	c, _ := captureSync(t)
-	fn, err := inngestgo.CreateLoop(
+	fn, err := inngestgo.CreateObject(
 		c,
-		inngestgo.LoopOpts[marked]{
+		inngestgo.ObjectOpts[marked]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: "marked",
 			},
@@ -404,8 +404,8 @@ func TestInvokePointerReceiverMarshalJSON(t *testing.T) {
 				N: 1,
 			},
 		},
-		inngestgo.EventTrigger("loop/tick", nil),
-		func(ctx context.Context, in inngestgo.LoopInput[tickData], state *marked) error {
+		inngestgo.EventTrigger("object/tick", nil),
+		func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *marked) error {
 			state.N++
 			return nil
 		},
@@ -416,33 +416,33 @@ func TestInvokePointerReceiverMarshalJSON(t *testing.T) {
 	require.JSONEq(t, `{"n":1,"marked":true}`, string(initial))
 
 	t.Run("initial state", func(t *testing.T) {
-		rec := post(t, c, "marked", loopRequest(t, "f", &driver.SDKLoopRequest{
+		rec := post(t, c, "marked", objectRequest(t, "f", &driver.SDKObjectRequest{
 			State: json.RawMessage("null"),
-			Input: driver.SDKLoopInput{
+			Input: driver.SDKObjectInput{
 				Kind: "event",
 			},
 		}))
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 		require.JSONEq(t, `{"n":2,"marked":true}`, string(ret.State))
 		require.Equal(t, int64(0), ret.Version)
 	})
 
 	t.Run("committed state", func(t *testing.T) {
-		rec := post(t, c, "marked", loopRequest(t, "f", &driver.SDKLoopRequest{
+		rec := post(t, c, "marked", objectRequest(t, "f", &driver.SDKObjectRequest{
 			State:   json.RawMessage(`{"n":5,"marked":true}`),
 			Version: 1,
-			Input: driver.SDKLoopInput{
+			Input: driver.SDKObjectInput{
 				Kind: "event",
 			},
 		}))
-		ret := loopReturn(t, rec)
+		ret := objectReturn(t, rec)
 		require.JSONEq(t, `{"n":6,"marked":true}`, string(ret.State))
 	})
 
 	t.Run("state that skipped MarshalJSON is rejected", func(t *testing.T) {
-		rec := post(t, c, "marked", loopRequest(t, "f", &driver.SDKLoopRequest{
+		rec := post(t, c, "marked", objectRequest(t, "f", &driver.SDKObjectRequest{
 			State: json.RawMessage(`{"n":5}`),
-			Input: driver.SDKLoopInput{
+			Input: driver.SDKObjectInput{
 				Kind: "event",
 			},
 		}))
@@ -476,29 +476,29 @@ func checkpointServer(t *testing.T, status int) (*httptest.Server, func() []map[
 	}
 }
 
-// newCheckpointLoop builds a loop that runs one step and adds its result to
+// newCheckpointObject builds an object that runs one step and adds its result to
 // the count.  the client sends checkpoints to apiURL.
-func newCheckpointLoop(t *testing.T, apiURL string, cfg *checkpoint.Config) inngestgo.Client {
+func newCheckpointObject(t *testing.T, apiURL string, cfg *checkpoint.Config) inngestgo.Client {
 	t.Helper()
 
 	c, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID:      "loops",
+		AppID:      "objects",
 		Dev:        new(true),
 		APIBaseURL: new(apiURL),
 	})
 	require.NoError(t, err)
 
-	_, err = inngestgo.CreateLoop(
+	_, err = inngestgo.CreateObject(
 		c,
-		inngestgo.LoopOpts[counter]{
+		inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID:         "checkpointed",
 				Checkpoint: cfg,
 			},
 			Key: "event.data.id",
 		},
-		inngestgo.EventTrigger("loop/tick", nil),
-		func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		inngestgo.EventTrigger("object/tick", nil),
+		func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			n, err := step.Run(ctx, "count", func(ctx context.Context) (int, error) {
 				return 10, nil
 			})
@@ -516,21 +516,21 @@ func newCheckpointLoop(t *testing.T, apiURL string, cfg *checkpoint.Config) inng
 
 func TestInvokeCheckpointedStepThenReturn(t *testing.T) {
 	ts, received := checkpointServer(t, http.StatusOK)
-	c := newCheckpointLoop(t, ts.URL, checkpoint.ConfigSafe)
+	c := newCheckpointObject(t, ts.URL, checkpoint.ConfigSafe)
 
-	loop := &driver.SDKLoopRequest{
+	object := &driver.SDKObjectRequest{
 		State:   json.RawMessage(`{"count":1,"last":""}`),
 		Version: 2,
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "tick",
 		},
 	}
 
-	// the step checkpoints in the request, so the response is one LoopReturn
+	// the step checkpoints in the request, so the response is one ObjectReturn
 	// with no StepRun next to it.
-	ret := loopReturn(t, post(t, c, "checkpointed", loopRequest(t, "d", loop)))
+	ret := objectReturn(t, post(t, c, "checkpointed", objectRequest(t, "d", object)))
 	require.JSONEq(t, `{"count":11,"last":"d"}`, string(ret.State))
-	require.Equal(t, loop.Version, ret.Version)
+	require.Equal(t, object.Version, ret.Version)
 
 	bodies := received()
 	require.Len(t, bodies, 1)
@@ -542,49 +542,49 @@ func TestInvokeCheckpointedStepThenReturn(t *testing.T) {
 
 func TestInvokeCheckpointFailureYields(t *testing.T) {
 	ts, received := checkpointServer(t, http.StatusInternalServerError)
-	c := newCheckpointLoop(t, ts.URL, checkpoint.ConfigSafe)
+	c := newCheckpointObject(t, ts.URL, checkpoint.ConfigSafe)
 
-	loop := &driver.SDKLoopRequest{
+	object := &driver.SDKObjectRequest{
 		State:   json.RawMessage(`{"count":1,"last":""}`),
 		Version: 2,
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "tick",
 		},
 	}
 
 	// the checkpoint call fails, so the step goes to the executor in the
-	// response and no LoopReturn is sent.
-	out := ops(t, post(t, c, "checkpointed", loopRequest(t, "d", loop)))
+	// response and no ObjectReturn is sent.
+	out := ops(t, post(t, c, "checkpointed", objectRequest(t, "d", object)))
 	require.Len(t, out, 1)
 	require.Equal(t, enums.OpcodeStepRun, out[0].Op)
 	require.NotEmpty(t, received())
 }
 
-func TestInvokeBatchedCheckpointReturnsStepThenLoopReturn(t *testing.T) {
+func TestInvokeBatchedCheckpointReturnsStepThenObjectReturn(t *testing.T) {
 	ts, received := checkpointServer(t, http.StatusOK)
-	c := newCheckpointLoop(t, ts.URL, &checkpoint.Config{
+	c := newCheckpointObject(t, ts.URL, &checkpoint.Config{
 		BatchSteps: 5,
 	})
 
-	loop := &driver.SDKLoopRequest{
+	object := &driver.SDKObjectRequest{
 		State:   json.RawMessage(`{"count":1,"last":""}`),
 		Version: 2,
-		Input: driver.SDKLoopInput{
+		Input: driver.SDKObjectInput{
 			Kind: "tick",
 		},
 	}
 
 	// the batch is not full when the handler returns, so the step is still
-	// in the response and the LoopReturn comes after it.
-	out := ops(t, post(t, c, "checkpointed", loopRequest(t, "d", loop)))
+	// in the response and the ObjectReturn comes after it.
+	out := ops(t, post(t, c, "checkpointed", objectRequest(t, "d", object)))
 	require.Len(t, out, 2)
 	require.Equal(t, enums.OpcodeStepRun, out[0].Op)
 	require.Equal(t, "count", out[0].Name)
-	require.Equal(t, enums.OpcodeLoopReturn, out[1].Op)
+	require.Equal(t, enums.OpcodeObjectReturn, out[1].Op)
 
-	ret, err := out[1].LoopReturn()
+	ret, err := out[1].ObjectReturn()
 	require.NoError(t, err)
 	require.JSONEq(t, `{"count":11,"last":"d"}`, string(ret.State))
-	require.Equal(t, loop.Version, ret.Version)
+	require.Equal(t, object.Version, ret.Version)
 	require.Empty(t, received())
 }

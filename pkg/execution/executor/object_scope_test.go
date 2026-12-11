@@ -11,7 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/driver"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
@@ -23,14 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newScopedLoopHarness(t *testing.T) (*loopHarness, loops.Index) {
+func newScopedObjectHarness(t *testing.T) (*objectHarness, objects.Index) {
 	t.Helper()
-	h := newLoopHarness(t)
-	h.req.Function.Loop = &inngest.Loop{
+	h := newObjectHarness(t)
+	h.req.Function.Object = &inngest.Object{
 		Kind:    "agent",
 		Scope:   "event.data.user_id",
-		Key:     loopTestKeyExpr,
-		IdleTTL: consts.DefaultLoopIdleTTL,
+		Key:     objectTestKeyExpr,
+		IdleTTL: consts.DefaultObjectIdleTTL,
 	}
 	rc, err := rueidis.NewClient(rueidis.ClientOption{
 		InitAddress:  []string{h.mr.Addr()},
@@ -39,13 +39,13 @@ func newScopedLoopHarness(t *testing.T) (*loopHarness, loops.Index) {
 	require.NoError(t, err)
 	t.Cleanup(rc.Close)
 
-	idx := loops.NewIndex(kvredis.New(rc, ""))
-	h.e.loopIndex = idx
+	idx := objects.NewIndex(kvredis.New(rc, ""))
+	h.e.objectIndex = idx
 	h.e.fl = singletonRetryFunctionLoader{fn: &h.req.Function}
 	return h, idx
 }
 
-func scopedEvent(h *loopHarness, scope, key string) event.TrackedEvent {
+func scopedEvent(h *objectHarness, scope, key string) event.TrackedEvent {
 	evt := h.req.Events[0].(event.InternalEvent)
 	id := ulid.Make()
 	evt.ID = id
@@ -57,16 +57,16 @@ func scopedEvent(h *loopHarness, scope, key string) event.TrackedEvent {
 	return evt
 }
 
-func TestLoopScopeIsolationAndIndexLifecycle(t *testing.T) {
-	h, idx := newScopedLoopHarness(t)
+func TestObjectScopeIsolationAndIndexLifecycle(t *testing.T) {
+	h, idx := newScopedObjectHarness(t)
 	tenant := domain.NewTenant(h.req.AccountID, h.req.WorkspaceID)
 
-	drv := &loopReturnDriver{echo: true}
+	drv := &objectReturnDriver{echo: true}
 	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
 
 	// Two different users share the same key "pr-42".
 	drv.ops = []*state.GeneratorOpcode{
-		loopReturnOp(t, state.LoopReturn{
+		objectReturnOp(t, state.ObjectReturn{
 			State: json.RawMessage(`{"owner":"user-a","n":1}`),
 			Card:  json.RawMessage(`{"status":"reviewing","pr":42}`),
 		}),
@@ -84,7 +84,7 @@ func TestLoopScopeIsolationAndIndexLifecycle(t *testing.T) {
 	require.Nil(t, drv.seen.Card)
 
 	drv.ops = []*state.GeneratorOpcode{
-		loopReturnOp(t, state.LoopReturn{
+		objectReturnOp(t, state.ObjectReturn{
 			State: json.RawMessage(`{"owner":"user-b","n":10}`),
 			Card:  json.RawMessage(`{"status":"blocked","pr":42}`),
 		}),
@@ -98,14 +98,14 @@ func TestLoopScopeIsolationAndIndexLifecycle(t *testing.T) {
 	_, err = h.execute(t, mdB.ID)
 	require.NoError(t, err)
 
-	// Each scope sees only its own loop and card.
-	listA, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a"})
+	// Each scope sees only its own object and card.
+	listA, err := idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a"})
 	require.NoError(t, err)
 	require.Len(t, listA, 1)
 	require.Equal(t, "pr-42", listA[0].Key)
 	require.JSONEq(t, `{"status":"reviewing","pr":42}`, string(listA[0].Card))
 
-	listB, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-b"})
+	listB, err := idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-b"})
 	require.NoError(t, err)
 	require.Len(t, listB, 1)
 	require.Equal(t, "pr-42", listB[0].Key)
@@ -113,7 +113,7 @@ func TestLoopScopeIsolationAndIndexLifecycle(t *testing.T) {
 
 	// Second run for user-a receives its committed state + card, and End removes it from the index.
 	drv.ops = []*state.GeneratorOpcode{
-		loopReturnOp(t, state.LoopReturn{
+		objectReturnOp(t, state.ObjectReturn{
 			State: json.RawMessage(`{"owner":"user-a","done":true}`),
 			End:   true,
 		}),
@@ -128,25 +128,25 @@ func TestLoopScopeIsolationAndIndexLifecycle(t *testing.T) {
 	require.JSONEq(t, `{"status":"reviewing","pr":42}`, string(drv.seen.Card))
 
 	// user-a's index is now empty; user-b's index is untouched.
-	listA, err = idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a"})
+	listA, err = idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a"})
 	require.NoError(t, err)
 	require.Empty(t, listA)
 
-	listB, err = idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-b"})
+	listB, err = idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-b"})
 	require.NoError(t, err)
 	require.Len(t, listB, 1)
 }
 
-func TestLoopScopeExpireRemovesIndexEntry(t *testing.T) {
-	h, idx := newScopedLoopHarness(t)
+func TestObjectScopeExpireRemovesIndexEntry(t *testing.T) {
+	h, idx := newScopedObjectHarness(t)
 	clock := clockwork.NewFakeClockAt(time.Now().UTC().Truncate(time.Second))
 	h.e.clock = clock
 	tenant := domain.NewTenant(h.req.AccountID, h.req.WorkspaceID)
 
-	drv := &loopReturnDriver{
+	drv := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 				Card:  json.RawMessage(`{"status":"idle"}`),
 			}),
@@ -161,41 +161,41 @@ func TestLoopScopeExpireRemovesIndexEntry(t *testing.T) {
 	_, err = h.execute(t, md.ID)
 	require.NoError(t, err)
 
-	list, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: clock.Now()})
+	list, err := idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a", Now: clock.Now()})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
-	loopID := list[0].LoopID
+	objectID := list[0].ObjectID
 
 	// Advance past idle TTL and run the expiry handler.
-	clock.Advance(consts.DefaultLoopIdleTTL + time.Hour)
-	err = h.e.handleLoopExpire(h.ctx, queue.Item{
-		Kind: queue.KindLoopExpire,
+	clock.Advance(consts.DefaultObjectIdleTTL + time.Hour)
+	err = h.e.handleObjectExpire(h.ctx, queue.Item{
+		Kind: queue.KindObjectExpire,
 		Identifier: state.Identifier{
 			AccountID:   h.req.AccountID,
 			WorkspaceID: h.req.WorkspaceID,
 			WorkflowID:  h.req.Function.ID,
 		},
-		Payload: queue.PayloadLoop{
+		Payload: queue.PayloadObject{
 			Scope:  "user-a",
 			Key:    "pr-1",
-			LoopID: loopID,
+			ObjectID: objectID,
 		},
 	})
 	require.NoError(t, err)
 
 	// Index entry is removed even when queried with an earlier clock.
-	list, err = idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: clock.Now().Add(-consts.DefaultLoopIdleTTL)})
+	list, err = idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a", Now: clock.Now().Add(-consts.DefaultObjectIdleTTL)})
 	require.NoError(t, err)
 	require.Empty(t, list)
 }
 
-func TestLoopCardSizeLimit(t *testing.T) {
-	h, _ := newScopedLoopHarness(t)
-	oversized := `{"pad":"` + strings.Repeat("x", consts.MaxLoopCardSize) + `"}`
-	drv := &loopReturnDriver{
+func TestObjectCardSizeLimit(t *testing.T) {
+	h, _ := newScopedObjectHarness(t)
+	oversized := `{"pad":"` + strings.Repeat("x", consts.MaxObjectCardSize) + `"}`
+	drv := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 				Card:  json.RawMessage(oversized),
 			}),
@@ -209,10 +209,10 @@ func TestLoopCardSizeLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	resp, err := h.execute(t, md.ID)
-	h.requireLoopFailed(t, md.ID, resp, err, "loop card is")
+	h.requireObjectFailed(t, md.ID, resp, err, "object card is")
 
 	// State was not committed (counter stays at 0).
-	id := loops.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
+	id := objects.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
 	snap, err := h.store.Load(h.ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), snap.Counter)
@@ -220,28 +220,28 @@ func TestLoopCardSizeLimit(t *testing.T) {
 
 type fullScopeIndex struct{}
 
-func (fullScopeIndex) Upsert(context.Context, domain.Tenant, loops.IndexEntry) error {
-	return loops.ErrScopeIndexFull
+func (fullScopeIndex) Upsert(context.Context, domain.Tenant, objects.IndexEntry) error {
+	return objects.ErrScopeIndexFull
 }
 func (fullScopeIndex) Delete(context.Context, domain.Tenant, string, ulid.ULID) error { return nil }
-func (fullScopeIndex) List(context.Context, loops.ListFilter) ([]loops.IndexEntry, error) {
+func (fullScopeIndex) List(context.Context, objects.ListFilter) ([]objects.IndexEntry, error) {
 	return nil, nil
 }
 
-func TestLoopScopeIndexFullRollsBackOpen(t *testing.T) {
-	h, _ := newScopedLoopHarness(t)
-	h.e.loopIndex = fullScopeIndex{}
-	drv := &loopReturnDriver{
+func TestObjectScopeIndexFullRollsBackOpen(t *testing.T) {
+	h, _ := newScopedObjectHarness(t)
+	h.e.objectIndex = fullScopeIndex{}
+	drv := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 			}),
 		},
 	}
 	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
 
-	id := loops.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
+	id := objects.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
 
 	// First trigger fails without retry with ErrScopeIndexFull and rolls back the opened record.
 	req1 := h.req
@@ -255,7 +255,7 @@ func TestLoopScopeIndexFullRollsBackOpen(t *testing.T) {
 	require.Equal(t, 0, drv.calls)
 
 	_, err = h.store.Load(h.ctx, id)
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	require.ErrorIs(t, err, objects.ErrNotFound)
 
 	// A second trigger for the same (scope, key) must not bypass the limit.
 	req2 := h.req
@@ -269,8 +269,8 @@ func TestLoopScopeIndexFullRollsBackOpen(t *testing.T) {
 	require.Equal(t, 0, drv.calls)
 }
 
-func TestLoopSemaphoreKeyDelimiterSafety(t *testing.T) {
-	h, _ := newScopedLoopHarness(t)
+func TestObjectSemaphoreKeyDelimiterSafety(t *testing.T) {
+	h, _ := newScopedObjectHarness(t)
 
 	req1 := h.req
 	req1.Events = []event.TrackedEvent{scopedEvent(h, "a", "b\x00c")}
@@ -285,17 +285,17 @@ func TestLoopSemaphoreKeyDelimiterSafety(t *testing.T) {
 	require.NotEqual(t, md1.Config.Semaphores[0].EvaluatedKeyHash, md2.Config.Semaphores[0].EvaluatedKeyHash)
 }
 
-func TestLoopScopeIndexFullRollsBackUncommittedRecord(t *testing.T) {
-	h, _ := newScopedLoopHarness(t)
-	h.e.loopIndex = fullScopeIndex{}
-	drv := &loopReturnDriver{
+func TestObjectScopeIndexFullRollsBackUncommittedRecord(t *testing.T) {
+	h, _ := newScopedObjectHarness(t)
+	h.e.objectIndex = fullScopeIndex{}
+	drv := &objectReturnDriver{
 		echo: true,
-		ops:  []*state.GeneratorOpcode{loopReturnOp(t, state.LoopReturn{State: json.RawMessage(`{"n":1}`)})},
+		ops:  []*state.GeneratorOpcode{objectReturnOp(t, state.ObjectReturn{State: json.RawMessage(`{"n":1}`)})},
 	}
 	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
 
 	// A record left by a run that died between Open and admission.
-	id := loops.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
+	id := objects.NewScopedID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, "user-a", "pr-1")
 	_, err := h.store.Open(h.ctx, id)
 	require.NoError(t, err)
 
@@ -310,17 +310,17 @@ func TestLoopScopeIndexFullRollsBackUncommittedRecord(t *testing.T) {
 	require.Equal(t, 0, drv.calls)
 
 	_, err = h.store.Load(h.ctx, id)
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	require.ErrorIs(t, err, objects.ErrNotFound)
 }
 
-func TestLoopScopeAdmitsUncommittedRecord(t *testing.T) {
-	h, idx := newScopedLoopHarness(t)
+func TestObjectScopeAdmitsUncommittedRecord(t *testing.T) {
+	h, idx := newScopedObjectHarness(t)
 	tenant := domain.NewTenant(h.req.AccountID, h.req.WorkspaceID)
 	// The SDK returns without committing, so only admission can write the entry.
-	drv := &loopReturnDriver{echo: true}
+	drv := &objectReturnDriver{echo: true}
 	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
 
-	id := loops.NewScopedID(tenant, h.req.Function.ID, "user-a", "pr-1")
+	id := objects.NewScopedID(tenant, h.req.Function.ID, "user-a", "pr-1")
 	_, err := h.store.Open(h.ctx, id)
 	require.NoError(t, err)
 
@@ -330,17 +330,17 @@ func TestLoopScopeAdmitsUncommittedRecord(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = h.execute(t, md.ID)
 
-	list, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a"})
+	list, err := idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a"})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 }
 
-func TestLoopScopeIndexOutlivesInFlightRun(t *testing.T) {
-	h, idx := newScopedLoopHarness(t)
+func TestObjectScopeIndexOutlivesInFlightRun(t *testing.T) {
+	h, idx := newScopedObjectHarness(t)
 	tenant := domain.NewTenant(h.req.AccountID, h.req.WorkspaceID)
-	drv := &loopReturnDriver{
+	drv := &objectReturnDriver{
 		echo: true,
-		ops:  []*state.GeneratorOpcode{loopReturnOp(t, state.LoopReturn{State: json.RawMessage(`{"n":1}`)})},
+		ops:  []*state.GeneratorOpcode{objectReturnOp(t, state.ObjectReturn{State: json.RawMessage(`{"n":1}`)})},
 	}
 	h.e.driverv1 = map[string]driver.DriverV1{drv.Name(): drv}
 
@@ -351,18 +351,18 @@ func TestLoopScopeIndexOutlivesInFlightRun(t *testing.T) {
 	_, err = h.execute(t, md.ID)
 	require.NoError(t, err)
 
-	id := loops.NewScopedID(tenant, h.req.Function.ID, "user-a", "pr-1")
+	id := objects.NewScopedID(tenant, h.req.Function.ID, "user-a", "pr-1")
 	snap, err := h.store.Load(h.ctx, id)
 	require.NoError(t, err)
 
 	// Between the stored expiry and the grace the entry is still listed, so a
 	// run that Touch extended past the idle TTL stays visible.
-	list, err := idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(time.Minute)})
+	list, err := idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(time.Minute)})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.WithinDuration(t, snap.ExpiresAt.Add(consts.MaxFunctionTimeout), list[0].ExpiresAt, time.Millisecond)
 
-	list, err = idx.List(h.ctx, loops.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(consts.MaxFunctionTimeout)})
+	list, err = idx.List(h.ctx, objects.ListFilter{Tenant: tenant, Scope: "user-a", Now: snap.ExpiresAt.Add(consts.MaxFunctionTimeout)})
 	require.NoError(t, err)
 	require.Empty(t, list)
 }

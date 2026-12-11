@@ -607,44 +607,44 @@ func (d *DeferAddOpts) UnmarshalAny(a any) error {
 	return nil
 }
 
-// LoopReturn is the data of an OpcodeLoopReturn.  durations in Wake.After
+// ObjectReturn is the data of an OpcodeObjectReturn.  durations in Wake.After
 // and Subscribe[].TTL are str2duration strings such as "30s".
-type LoopReturn struct {
-	// State is the loop state to commit.  it is always present.
+type ObjectReturn struct {
+	// State is the object state to commit.  it is always present.
 	State json.RawMessage `json:"state"`
 	// Card is an optional small, externally readable status card for this
-	// loop instance, committed alongside State and stored in the scope index.
+	// object instance, committed alongside State and stored in the scope index.
 	// nil leaves the stored card unchanged; "null" clears it.
 	Card json.RawMessage `json:"card,omitempty"`
-	// Version is copied unchanged from the request's loop block.
-	Version     int64           `json:"version"`
-	Wake        *LoopWake       `json:"wake,omitempty"`
-	End         bool            `json:"end"`
-	Subscribe   []LoopSubscribe `json:"subscribe,omitempty"`
-	Unsubscribe []string        `json:"unsubscribe,omitempty"`
+	// Version is copied unchanged from the request's object block.
+	Version     int64             `json:"version"`
+	Wake        *ObjectWake       `json:"wake,omitempty"`
+	End         bool              `json:"end"`
+	Subscribe   []ObjectSubscribe `json:"subscribe,omitempty"`
+	Unsubscribe []string          `json:"unsubscribe,omitempty"`
 	// Read has the ids of the events the run read, by inbox id.  the ids are
 	// the ones the run was given in its inbox step.  the commit removes those
 	// events from the inbox, and an id that is not in the inbox is ignored.
 	Read map[string][]ulid.ULID `json:"read,omitempty"`
 }
 
-// LoopWake starts a new run of the loop after the given duration.
-type LoopWake struct {
+// ObjectWake starts a new run of the object after the given duration.
+type ObjectWake struct {
 	ID    string `json:"id"`
 	After string `json:"after"`
 }
 
-// LoopSubscribe waits for an event that matches If, for at most TTL.
-type LoopSubscribe struct {
+// ObjectSubscribe waits for an event that matches If, for at most TTL.
+type ObjectSubscribe struct {
 	ID    string `json:"id"`
 	Event string `json:"event"`
 	If    string `json:"if,omitempty"`
 	TTL   string `json:"ttl,omitempty"`
 }
 
-func (g GeneratorOpcode) LoopReturn() (*LoopReturn, error) {
-	if g.Op != enums.OpcodeLoopReturn {
-		return nil, fmt.Errorf("unable to return loop data for opcode %s", g.Op.String())
+func (g GeneratorOpcode) ObjectReturn() (*ObjectReturn, error) {
+	if g.Op != enums.OpcodeObjectReturn {
+		return nil, fmt.Errorf("unable to return object data for opcode %s", g.Op.String())
 	}
 	// the state and version keys must be present.  a null state and a
 	// zero version are allowed, so the raw keys are checked before
@@ -654,12 +654,12 @@ func (g GeneratorOpcode) LoopReturn() (*LoopReturn, error) {
 		return nil, err
 	}
 	if _, ok := keys["state"]; !ok {
-		return nil, fmt.Errorf("loop return data is missing the state key")
+		return nil, fmt.Errorf("object return data is missing the state key")
 	}
 	if _, ok := keys["version"]; !ok {
-		return nil, fmt.Errorf("loop return data is missing the version key")
+		return nil, fmt.Errorf("object return data is missing the version key")
 	}
-	ret := &LoopReturn{}
+	ret := &ObjectReturn{}
 	if err := json.Unmarshal(g.Data, ret); err != nil {
 		return nil, err
 	}

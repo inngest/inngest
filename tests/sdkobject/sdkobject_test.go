@@ -1,4 +1,4 @@
-package sdkloop
+package sdkobject
 
 import (
 	"context"
@@ -26,7 +26,7 @@ type tickData struct {
 	ID string `json:"id"`
 }
 
-func handler(ctx context.Context, input inngestgo.LoopInput[tickData], state *counter) error {
+func handler(ctx context.Context, input inngestgo.ObjectInput[tickData], state *counter) error {
 	state.Count++
 	state.Last = input.Event.Data.ID
 	return nil
@@ -51,7 +51,7 @@ func captureSync(t *testing.T) (inngestgo.Client, func() []byte) {
 	t.Cleanup(ts.Close)
 
 	c, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID:       "loops",
+		AppID:       "objects",
 		Dev:         new(true),
 		RegisterURL: new(ts.URL),
 	})
@@ -85,7 +85,7 @@ func syncPayload(t *testing.T, c inngestgo.Client, captured func() []byte) (sdk.
 	return typed, raw
 }
 
-func TestSyncCarriesLoopConfig(t *testing.T) {
+func TestSyncCarriesObjectConfig(t *testing.T) {
 	ctx := context.Background()
 	c, captured := captureSync(t)
 
@@ -94,25 +94,25 @@ func TestSyncCarriesLoopConfig(t *testing.T) {
 		Last:  "seed",
 	}
 
-	loopFn, err := inngestgo.CreateLoop(
+	objectFn, err := inngestgo.CreateObject(
 		c,
-		inngestgo.LoopOpts[counter]{
+		inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
-				ID: "counter-loop",
+				ID: "counter-object",
 			},
 			Key:     "event.data.id",
 			Tick:    30 * time.Second,
 			IdleTTL: 10 * time.Minute,
 			Initial: initial,
 		},
-		inngestgo.EventTrigger("loop/tick", nil),
+		inngestgo.EventTrigger("object/tick", nil),
 		handler,
 	)
 	require.NoError(t, err)
 
 	fsmFn, err := inngestgo.CreateFSM(
 		c,
-		inngestgo.LoopOpts[counter]{
+		inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: "counter-fsm",
 			},
@@ -126,10 +126,10 @@ func TestSyncCarriesLoopConfig(t *testing.T) {
 
 	want, err := json.Marshal(initial)
 	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(loopFn.(interface{ InitialState() json.RawMessage }).InitialState()))
+	require.JSONEq(t, string(want), string(objectFn.(interface{ InitialState() json.RawMessage }).InitialState()))
 	require.JSONEq(t, `{"count":0,"last":""}`, string(fsmFn.(interface{ InitialState() json.RawMessage }).InitialState()))
 
-	// a loop gets the same checkpoint default as a normal function.
+	// an object gets the same checkpoint default as a normal function.
 	plainClient, _ := captureSync(t)
 	plainFn, err := inngestgo.CreateFunction(
 		plainClient,
@@ -143,14 +143,14 @@ func TestSyncCarriesLoopConfig(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, plainFn.Config().Checkpoint)
-	require.NotNil(t, loopFn.Config().Checkpoint)
-	require.False(t, loopFn.Config().Checkpoint.Disable)
-	require.Equal(t, plainFn.Config().Checkpoint, loopFn.Config().Checkpoint)
+	require.NotNil(t, objectFn.Config().Checkpoint)
+	require.False(t, objectFn.Config().Checkpoint.Disable)
+	require.Equal(t, plainFn.Config().Checkpoint, objectFn.Config().Checkpoint)
 	require.Equal(t, plainFn.Config().Checkpoint, fsmFn.Config().Checkpoint)
 
 	typed, raw := syncPayload(t, c, captured)
 
-	require.Equal(t, sdk.LoopV1, typed.Capabilities.Loop)
+	require.Equal(t, sdk.ObjectV1, typed.Capabilities.Object)
 	require.Len(t, typed.Functions, 2)
 
 	byID := map[string]sdk.SDKFunction{}
@@ -158,26 +158,26 @@ func TestSyncCarriesLoopConfig(t *testing.T) {
 		byID[f.Slug] = f
 	}
 
-	loop := byID["loops-counter-loop"]
-	require.NotNil(t, loop.Loop)
-	require.Equal(t, "loop", loop.Loop.Kind)
-	require.Equal(t, "event.data.id", loop.Loop.Key)
-	require.Equal(t, 30*time.Second, loop.Loop.Tick)
-	require.Equal(t, 10*time.Minute, loop.Loop.IdleTTL)
-	require.NotNil(t, loop.Checkpoint)
-	require.NotNil(t, byID["loops-counter-fsm"].Checkpoint)
+	object := byID["objects-counter-object"]
+	require.NotNil(t, object.Object)
+	require.Equal(t, "object", object.Object.Kind)
+	require.Equal(t, "event.data.id", object.Object.Key)
+	require.Equal(t, 30*time.Second, object.Object.Tick)
+	require.Equal(t, 10*time.Minute, object.Object.IdleTTL)
+	require.NotNil(t, object.Checkpoint)
+	require.NotNil(t, byID["objects-counter-fsm"].Checkpoint)
 
-	fsm := byID["loops-counter-fsm"]
-	require.NotNil(t, fsm.Loop)
-	require.Equal(t, "fsm", fsm.Loop.Kind)
-	require.Equal(t, "event.data.id", fsm.Loop.Key)
-	require.Equal(t, 30*time.Second, fsm.Loop.Tick)
-	require.Equal(t, consts.DefaultLoopIdleTTL, fsm.Loop.IdleTTL)
+	fsm := byID["objects-counter-fsm"]
+	require.NotNil(t, fsm.Object)
+	require.Equal(t, "fsm", fsm.Object.Kind)
+	require.Equal(t, "event.data.id", fsm.Object.Key)
+	require.Equal(t, 30*time.Second, fsm.Object.Tick)
+	require.Equal(t, consts.DefaultObjectIdleTTL, fsm.Object.IdleTTL)
 
 	for _, f := range typed.Functions {
 		built, err := f.Function()
 		require.NoError(t, err, f.Slug)
-		require.NotNil(t, built.Loop, f.Slug)
+		require.NotNil(t, built.Object, f.Slug)
 		require.NoError(t, built.Validate(ctx), f.Slug)
 	}
 
@@ -185,25 +185,25 @@ func TestSyncCarriesLoopConfig(t *testing.T) {
 	rawByID := map[string]map[string]any{}
 	for _, f := range raw["functions"].([]any) {
 		m := f.(map[string]any)
-		rawByID[m["id"].(string)] = m["loop"].(map[string]any)
+		rawByID[m["id"].(string)] = m["object"].(map[string]any)
 	}
-	require.Equal(t, "30s", rawByID["loops-counter-loop"]["tick"])
-	require.Equal(t, "10m", rawByID["loops-counter-loop"]["idle_ttl"])
-	require.Equal(t, "30s", rawByID["loops-counter-fsm"]["tick"])
-	_, hasIdle := rawByID["loops-counter-fsm"]["idle_ttl"]
+	require.Equal(t, "30s", rawByID["objects-counter-object"]["tick"])
+	require.Equal(t, "10m", rawByID["objects-counter-object"]["idle_ttl"])
+	require.Equal(t, "30s", rawByID["objects-counter-fsm"]["tick"])
+	_, hasIdle := rawByID["objects-counter-fsm"]["idle_ttl"]
 	require.False(t, hasIdle)
 }
 
-func TestCreateLoopRejectsOptions(t *testing.T) {
+func TestCreateObjectRejectsOptions(t *testing.T) {
 	c, _ := captureSync(t)
 
-	create := func(opts inngestgo.LoopOpts[counter]) error {
-		_, err := inngestgo.CreateLoop(c, opts, inngestgo.EventTrigger("loop/tick", nil), handler)
+	create := func(opts inngestgo.ObjectOpts[counter]) error {
+		_, err := inngestgo.CreateObject(c, opts, inngestgo.EventTrigger("object/tick", nil), handler)
 		return err
 	}
 
-	base := func() inngestgo.LoopOpts[counter] {
-		return inngestgo.LoopOpts[counter]{
+	base := func() inngestgo.ObjectOpts[counter] {
+		return inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: "rejected",
 			},
@@ -292,52 +292,52 @@ func TestCreateLoopRejectsOptions(t *testing.T) {
 	})
 }
 
-func mapHandler(ctx context.Context, input inngestgo.LoopInput[tickData], state *map[string]int) error {
+func mapHandler(ctx context.Context, input inngestgo.ObjectInput[tickData], state *map[string]int) error {
 	(*state)[input.Event.Data.ID]++
 	return nil
 }
 
-func TestCreateLoopRejectsPointerState(t *testing.T) {
+func TestCreateObjectRejectsPointerState(t *testing.T) {
 	c, _ := captureSync(t)
 
-	opts := inngestgo.LoopOpts[*counter]{
+	opts := inngestgo.ObjectOpts[*counter]{
 		FunctionOpts: inngestgo.FunctionOpts{
 			ID: "pointer-state",
 		},
 		Key:     "event.data.id",
 		Initial: &counter{},
 	}
-	f := func(ctx context.Context, in inngestgo.LoopInput[tickData], state **counter) error {
+	f := func(ctx context.Context, in inngestgo.ObjectInput[tickData], state **counter) error {
 		return nil
 	}
 
-	t.Run("loop", func(t *testing.T) {
-		_, err := inngestgo.CreateLoop(c, opts, inngestgo.EventTrigger("loop/tick", nil), f)
+	t.Run("object", func(t *testing.T) {
+		_, err := inngestgo.CreateObject(c, opts, inngestgo.EventTrigger("object/tick", nil), f)
 		require.ErrorContains(t, err, "STATE must not be a pointer type")
 	})
 
 	t.Run("fsm", func(t *testing.T) {
-		_, err := inngestgo.CreateFSM(c, opts, inngestgo.EventTrigger("loop/tick", nil), f)
+		_, err := inngestgo.CreateFSM(c, opts, inngestgo.EventTrigger("object/tick", nil), f)
 		require.ErrorContains(t, err, "STATE must not be a pointer type")
 	})
 }
 
-func TestCreateLoopRejectsNullInitial(t *testing.T) {
+func TestCreateObjectRejectsNullInitial(t *testing.T) {
 	c, _ := captureSync(t)
 
-	create := func(opts inngestgo.LoopOpts[map[string]int]) error {
-		opts.ID = "map-loop"
+	create := func(opts inngestgo.ObjectOpts[map[string]int]) error {
+		opts.ID = "map-object"
 		opts.Key = "event.data.id"
-		_, err := inngestgo.CreateLoop(c, opts, inngestgo.EventTrigger("loop/tick", nil), mapHandler)
+		_, err := inngestgo.CreateObject(c, opts, inngestgo.EventTrigger("object/tick", nil), mapHandler)
 		return err
 	}
 
 	t.Run("nil map initial", func(t *testing.T) {
-		require.ErrorContains(t, create(inngestgo.LoopOpts[map[string]int]{}), "Initial marshals to null")
+		require.ErrorContains(t, create(inngestgo.ObjectOpts[map[string]int]{}), "initial state marshals to null")
 	})
 
 	t.Run("empty map initial", func(t *testing.T) {
-		require.NoError(t, create(inngestgo.LoopOpts[map[string]int]{
+		require.NoError(t, create(inngestgo.ObjectOpts[map[string]int]{
 			Initial: map[string]int{},
 		}))
 	})

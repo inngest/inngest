@@ -82,9 +82,9 @@ type FunctionOpts struct {
 	BatchEvents *EventBatchConfig
 	// Singleton ensures only one active function run per key.
 	Singleton *Singleton
-	// Loop marks the function as a loop, fsm, or agent.  set by CreateLoop
+	// Object marks the function as an object, fsm, or agent.  set by CreateObject
 	// and CreateFSM.  CreateFunction rejects it.
-	Loop *Loop
+	Object *Object
 }
 
 func (f FunctionOpts) Validate() error {
@@ -377,22 +377,22 @@ type Singleton struct {
 }
 
 const (
-	// LoopKindLoop is a loop.  an instance can subscribe to events.
-	LoopKindLoop = "loop"
-	// LoopKindFSM is an fsm.  an instance cannot subscribe to events.
-	LoopKindFSM = "fsm"
+	// ObjectKindObject is an object.  an instance can subscribe to events.
+	ObjectKindObject = "object"
+	// ObjectKindFSM is an fsm.  an instance cannot subscribe to events.
+	ObjectKindFSM = "fsm"
 )
 
-// Loop is the sync config for a loop, fsm, or agent.  Key is a CEL
+// Object is the sync config for an object, fsm, or agent.  Key is a CEL
 // expression over the event that names the instance.  Tick and IdleTTL
 // are sent as str2duration strings such as "30s" and dropped when zero.
-type Loop struct {
+type Object struct {
 	Kind    string        `json:"kind"`
 	Key     string        `json:"key"`
 	Tick    time.Duration `json:"tick,omitempty"`
 	IdleTTL time.Duration `json:"idle_ttl,omitempty"`
 }
 
-func (l Loop) MarshalJSON() ([]byte, error) {
-	return encodeJSONWithDuration(l, "tick", "idle_ttl")
+func (o Object) MarshalJSON() ([]byte, error) {
+	return encodeJSONWithDuration(o, "tick", "idle_ttl")
 }

@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -69,14 +69,14 @@ func TestOpenCreatesOnce(t *testing.T) {
 	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, id, snap.ID)
-	require.NotEqual(t, ulid.ULID{}, snap.LoopID)
+	require.NotEqual(t, ulid.ULID{}, snap.ObjectID)
 	require.Nil(t, snap.State)
 	require.Nil(t, snap.LastRunID)
 	require.Equal(t, int64(0), snap.Counter)
 	require.WithinDuration(t, time.Now(), snap.UpdatedAt, time.Minute)
 	require.WithinDuration(t, time.Now().Add(OpenTTL), snap.ExpiresAt, time.Minute)
 	requireTTL(t, r, id.kvKey().String(), OpenTTL+ExpiredTTL)
-	loopID := snap.LoopID
+	objectID := snap.ObjectID
 
 	// a second open keeps the first loop id.
 	again, err := s.Open(ctx, id)
@@ -92,7 +92,7 @@ func TestOpenCreatesOnce(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), committed.Counter)
-	require.Equal(t, loopID, committed.LoopID)
+	require.Equal(t, objectID, committed.ObjectID)
 
 	// a commit against an older snapshot conflicts.
 	_, err = s.Commit(ctx, Commit{
@@ -108,7 +108,7 @@ func TestOpenCreatesOnce(t *testing.T) {
 		RunID: ulid.Make(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, loopID, committed.LoopID)
+	require.Equal(t, objectID, committed.ObjectID)
 	require.JSONEq(t, `{"n":1}`, string(committed.State))
 
 	// open on an existing instance returns it unchanged.
@@ -123,8 +123,8 @@ func TestOpenCreatesOnce(t *testing.T) {
 	require.NoError(t, s.End(ctx, committed))
 	fresh, err := s.Open(ctx, id)
 	require.NoError(t, err)
-	require.NotEqual(t, ulid.ULID{}, fresh.LoopID)
-	require.NotEqual(t, loopID, fresh.LoopID)
+	require.NotEqual(t, ulid.ULID{}, fresh.ObjectID)
+	require.NotEqual(t, objectID, fresh.ObjectID)
 	require.Equal(t, int64(0), fresh.Counter)
 	require.Greater(t, fresh.Version, committed.Version)
 
@@ -173,7 +173,7 @@ func TestOpenUsesTenantTTL(t *testing.T) {
 	require.NoError(t, s.End(ctx, current))
 	fresh, err := s.Open(ctx, id)
 	require.NoError(t, err)
-	require.NotEqual(t, current.LoopID, fresh.LoopID)
+	require.NotEqual(t, current.ObjectID, fresh.ObjectID)
 	require.Equal(t, time.Hour, fresh.ExpiresAt.Sub(fresh.UpdatedAt))
 }
 
@@ -529,7 +529,7 @@ func TestTouchOpened(t *testing.T) {
 	loaded, err := s.Load(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, snap.Counter, loaded.Counter)
-	require.Equal(t, snap.LoopID, loaded.LoopID)
+	require.Equal(t, snap.ObjectID, loaded.ObjectID)
 	require.Nil(t, loaded.State)
 	require.True(t, expires.Equal(loaded.ExpiresAt))
 }
@@ -665,24 +665,24 @@ func TestEvaluateKey(t *testing.T) {
 }
 
 func TestNewLoopEvents(t *testing.T) {
-	loopID := ulid.Make()
-	tick := NewTickEvent("user-1", loopID)
+	objectID := ulid.Make()
+	tick := NewTickEvent("user-1", objectID)
 	require.Equal(t, EventTick, tick.Name)
 	require.Equal(t, map[string]any{
 		"key":     "user-1",
-		"loop_id": loopID.String(),
+		"object_id": objectID.String(),
 	}, tick.Data)
 	_, err := ulid.Parse(tick.ID)
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now(), time.UnixMilli(tick.Timestamp), 5*time.Second)
 	require.True(t, tick.IsInternal())
 
-	wake := NewWakeEvent("user-1", "wake-1", loopID)
+	wake := NewWakeEvent("user-1", "wake-1", objectID)
 	require.Equal(t, EventWake, wake.Name)
 	require.Equal(t, map[string]any{
 		"key":     "user-1",
 		"id":      "wake-1",
-		"loop_id": loopID.String(),
+		"object_id": objectID.String(),
 	}, wake.Data)
 	_, err = ulid.Parse(wake.ID)
 	require.NoError(t, err)
@@ -691,20 +691,20 @@ func TestNewLoopEvents(t *testing.T) {
 	require.True(t, wake.IsInternal())
 
 	// two events for the same key have different ids.
-	require.NotEqual(t, tick.ID, NewTickEvent("user-1", loopID).ID)
-	require.NotEqual(t, wake.ID, NewWakeEvent("user-1", "wake-1", loopID).ID)
+	require.NotEqual(t, tick.ID, NewTickEvent("user-1", objectID).ID)
+	require.NotEqual(t, wake.ID, NewWakeEvent("user-1", "wake-1", objectID).ID)
 }
 
 func TestInputFromEvent(t *testing.T) {
 	ctx := context.Background()
-	loop := inngest.Loop{
-		Kind: "loop",
+	loop := inngest.Object{
+		Kind: "object",
 		Key:  "event.data.id",
 	}
-	loopID := ulid.Make()
+	objectID := ulid.Make()
 	// stored is a wake event the way run state returns it, decoded from
 	// JSON.
-	raw, err := json.Marshal(NewWakeEvent("user-1", "wake-1", loopID))
+	raw, err := json.Marshal(NewWakeEvent("user-1", "wake-1", objectID))
 	require.NoError(t, err)
 	stored := map[string]any{}
 	require.NoError(t, json.Unmarshal(raw, &stored))
@@ -736,21 +736,21 @@ func TestInputFromEvent(t *testing.T) {
 		},
 		{
 			name: "tick reads the key and the loop id from data",
-			evt:  NewTickEvent("user-1", loopID).Map(),
+			evt:  NewTickEvent("user-1", objectID).Map(),
 			want: Input{
 				Kind:   InputTick,
 				Key:    "user-1",
-				LoopID: loopID,
+				ObjectID: objectID,
 			},
 		},
 		{
 			name: "wake reads the key, the id, and the loop id from data",
-			evt:  NewWakeEvent("user-1", "wake-1", loopID).Map(),
+			evt:  NewWakeEvent("user-1", "wake-1", objectID).Map(),
 			want: Input{
 				Kind:   InputWake,
 				Key:    "user-1",
 				ID:     "wake-1",
-				LoopID: loopID,
+				ObjectID: objectID,
 			},
 		},
 		{
@@ -760,7 +760,7 @@ func TestInputFromEvent(t *testing.T) {
 				Kind:   InputWake,
 				Key:    "user-1",
 				ID:     "wake-1",
-				LoopID: loopID,
+				ObjectID: objectID,
 			},
 		},
 		{
@@ -780,7 +780,7 @@ func TestInputFromEvent(t *testing.T) {
 				"name": EventTick,
 				"data": map[string]any{
 					"key":     "user-1",
-					"loop_id": "not-a-loop-id",
+					"object_id": "not-a-loop-id",
 				},
 			},
 			want: Input{
@@ -806,12 +806,12 @@ func TestInputFromEvent(t *testing.T) {
 		},
 		{
 			name: "inbox reads the key, the inbox id, and the loop id from data",
-			evt:  NewInboxEvent("user-1", "orders", loopID).Map(),
+			evt:  NewInboxEvent("user-1", "orders", objectID).Map(),
 			want: Input{
 				Kind:   InputSubscription,
 				Key:    "user-1",
 				ID:     "orders",
-				LoopID: loopID,
+				ObjectID: objectID,
 			},
 		},
 		{
@@ -824,12 +824,12 @@ func TestInputFromEvent(t *testing.T) {
 		},
 		{
 			name: "expired reads the key, the inbox id, and the loop id from data",
-			evt:  NewExpiredEvent("user-1", "orders", loopID).Map(),
+			evt:  NewExpiredEvent("user-1", "orders", objectID).Map(),
 			want: Input{
 				Kind:   InputExpired,
 				Key:    "user-1",
 				ID:     "orders",
-				LoopID: loopID,
+				ObjectID: objectID,
 			},
 		},
 		{

@@ -57,27 +57,27 @@ func preflight(ctx context.Context, op enums.Opcode) sdkrequest.InvocationManage
 		panic(ErrNotInFunction)
 	}
 	if ok {
-		rejectInLoop(ctx, mgr, op)
+		rejectInObject(ctx, mgr, op)
 	}
 	return mgr
 }
 
-// loopRejected maps the step tools a loop handler cannot call to the name
+// objectRejected maps the step tools an object handler cannot call to the name
 // in the error text.
-var loopRejected = map[enums.Opcode]string{
+var objectRejected = map[enums.Opcode]string{
 	enums.OpcodeSleep:         "step.Sleep",
 	enums.OpcodeWaitForEvent:  "step.WaitForEvent",
 	enums.OpcodeWaitForSignal: "step.WaitForSignal",
 }
 
-// rejectInLoop fails the run without retry when a loop handler calls a
-// step tool that waits.  a loop waits with loop.Wake or loop.Subscribe.
-func rejectInLoop(ctx context.Context, mgr sdkrequest.InvocationManager, op enums.Opcode) {
-	name, ok := loopRejected[op]
-	if !ok || !mgr.IsLoop() {
+// rejectInObject fails the run without retry when an object handler calls a
+// step tool that waits.  an object waits with object.Wake or object.Subscribe.
+func rejectInObject(ctx context.Context, mgr sdkrequest.InvocationManager, op enums.Opcode) {
+	name, ok := objectRejected[op]
+	if !ok || !mgr.IsObject() {
 		return
 	}
-	mgr.SetErr(sdkerrors.NoRetryError(fmt.Errorf("%s is not allowed in a loop handler.  return loop.Wake or loop.Subscribe instead", name)))
+	mgr.SetErr(sdkerrors.NoRetryError(fmt.Errorf("%s is not allowed in an object handler.  return object.Wake or object.Subscribe instead", name)))
 	panic(sdkrequest.ControlHijack{})
 }
 
