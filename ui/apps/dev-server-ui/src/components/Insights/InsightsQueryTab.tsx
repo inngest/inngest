@@ -32,7 +32,7 @@ import { isValidDate } from '@inngest/components/utils/date';
 import type { Monaco } from '@monaco-editor/react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { toast } from 'sonner';
-import { duckdb } from 'sql-formatter';
+import { clickhouse } from 'sql-formatter';
 
 import {
   InsightsColumnHint,
@@ -49,7 +49,7 @@ import { rootHint } from './pathHints';
 import { Section } from './Section';
 
 // Sourced from the generated schema (make insights-schema) rather than
-// hardcoded, so autocomplete can't drift from pkg/duckdb/insights' real
+// hardcoded, so autocomplete can't drift from pkg/clickhouse/insights' real
 // table/column registry the way a hand-maintained list eventually would.
 const TABLES = INSIGHTS_TABLES.map((table) => table.name);
 
@@ -616,7 +616,7 @@ export function InsightsQueryTab({
           <SQLEditor
             completionConfig={completionConfig}
             content={sql}
-            dialect={duckdb}
+            dialect={clickhouse}
             onChange={(value) => {
               setSql(value);
               onSqlChange(value);
