@@ -47,6 +47,48 @@ const (
 	// DefaultMaxStateSizeLimit is the maximum number of bytes of output state per function run allowed.
 	DefaultMaxStateSizeLimit = 1024 * 1024 * 32 // 32MB
 
+	// MaxObjectStateSize is the largest object state an ObjectReturn can commit.
+	// a larger state fails the run without retry and commits nothing.
+	MaxObjectStateSize = 512 * 1024
+
+	// MaxObjectCardSize is the largest public status card an ObjectReturn can commit.
+	// a larger card fails the run without retry and commits nothing.
+	MaxObjectCardSize = 4 * 1024
+
+	// MaxObjectsPerScope is the most active object instances one scope index can hold.
+	MaxObjectsPerScope = 1000
+
+	// MaxObjectScopeIndexBytes is the most bytes of index entries one scope index can hold.
+	MaxObjectScopeIndexBytes = 4 * 1024 * 1024
+
+	// MaxObjectInboxEvents is the most unread events one object inbox can
+	// contain.  an event that arrives for a full inbox is dropped.
+	MaxObjectInboxEvents = 50
+
+	// MaxObjectInboxSize is the most bytes of unread events one object inbox can
+	// contain.  an event that takes the inbox past it is dropped.
+	MaxObjectInboxSize = 4 * 1024 * 1024
+
+	// MaxObjectSubscriptions is the most inboxes one object instance can subscribe
+	// to.  every run copies the unread events of each inbox into its state.
+	MaxObjectSubscriptions = 20
+
+	// MinObjectIdleTTL is the shortest idle_ttl an object can sync with.
+	MinObjectIdleTTL = 5 * time.Minute
+
+	// MaxObjectIdleTTL is the longest idle_ttl an object can sync with.  it is
+	// also the longest wake an ObjectReturn can schedule.  an object that waits
+	// longer wakes again from the wake run.
+	MaxObjectIdleTTL = 7 * 24 * time.Hour
+
+	// MinObjectTickTTLGap is how much shorter than the idle_ttl an object tick
+	// must be.  a commit sets the expiry to the idle_ttl, so this is the
+	// time the queue has to run the tick before the instance expires.
+	MinObjectTickTTLGap = time.Minute
+
+	// DefaultObjectIdleTTL is the idle_ttl of an object that syncs without one.
+	DefaultObjectIdleTTL = 7 * 24 * time.Hour
+
 	// MaxMetadataSpanSize is the maximum size of a single metadata span in bytes (64 KB).
 	MaxMetadataSpanSize = 64 * 1024
 

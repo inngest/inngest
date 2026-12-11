@@ -42,8 +42,12 @@ func (q *queueProducer) selectShard(ctx context.Context, shardName string, qi Qu
 	}
 
 	var queueItemKind *string
-	if q.defaultQueueNameForItemKind(qi.Data.Kind) != nil {
-		queueItemKind = &qi.Data.Kind
+	if qi.QueueName != nil || q.defaultQueueNameForItemKind(qi.Data.Kind) != nil {
+		if qi.Data.Kind != "" {
+			queueItemKind = &qi.Data.Kind
+		} else {
+			queueItemKind = qi.QueueName
+		}
 	}
 
 	selected, err := q.shards.Resolve(ctx, ScopeFromQueueItem(qi), queueItemKind)

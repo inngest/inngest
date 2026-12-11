@@ -22,6 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cancellation"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -271,6 +272,12 @@ func (s *Service) Run(ctx context.Context) error {
 			// Function pausing and unpausing is not implemented in the dev server.
 		case queue.KindJobPromote:
 			err = s.handleJobPromote(ctx, item)
+		case queue.KindObjectTick, queue.KindObjectWake, queue.KindObjectInbox:
+			err = s.handleObjectInput(ctx, item)
+		case queue.KindObjectExpire:
+			err = s.handleObjectExpire(ctx, item)
+		case queue.KindObjectSubscriptionExpire:
+			err = s.handleObjectSubscriptionExpire(ctx, item)
 		default:
 			err = fmt.Errorf("unknown payload type: %T", item.Payload)
 		}
@@ -1154,6 +1161,168 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	// enqueue the next schedule
 	_, err = s.croner.ScheduleNext(ctx, ci)
 	return err
+}
+
+// handleObjectInput starts one run for a tick, a wake, an inbox, or an expired
+// subscription item.  the run's first event is the tick, wake, inbox, or
+// expired event, which carries the key, the object id of the object record, and
+// the wake id or the inbox id, so the executor derives the input from it
+// like any other run.  the event is published to the event stream
+// the way a cron event is, so the dashboard shows it as the run's trigger.
+// an ended instance, a missing function, and a function that is no longer an
+// object all drop the item.  an item whose object id is not the object id of the
+// record in the store counts as one for an ended instance.  a skipped wake
+// or inbox item is dropped.  a tick that is skipped, or that fails on its last attempt,
+// runs again one tick interval later.
+//
+// the event id is random, so a second run of the same item starts a second
+// run of the object.  the queue runs an item twice when a worker stops after
+// the schedule and before the dequeue.  the handler then gets the same tick
+// or the same wake id twice.
+func (s *Service) handleObjectInput(ctx context.Context, item queue.Item) error {
+	l := s.log.With("handler", "object", "item_kind", item.Kind, "fn_id", item.Identifier.WorkflowID)
+
+	payload, ok := item.Payload.(queue.PayloadObject)
+	if !ok {
+		return queue.NeverRetryError(fmt.Errorf("unexpected object item payload: %T", item.Payload))
+	}
+
+	fn, err := s.data.GetFunctionByInternalUUID(ctx, item.Identifier.WorkflowID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			l.Warn("dropping object input, function does not exist")
+			return nil
+		}
+		return fmt.Errorf("error retrieving function for object input: %w", err)
+	}
+	if fn.IsArchived() {
+		l.Warn("dropping object input, function is archived")
+		return nil
+	}
+	conf, err := fn.InngestFunction()
+	if err != nil {
+		return fmt.Errorf("error converting function to config: %w", err)
+	}
+	if conf.Object == nil {
+		l.Warn("dropping object input, function is no longer an object")
+		return nil
+	}
+
+	var evt event.Event
+	switch payload.Kind {
+	case objects.InputTick:
+		evt = objects.NewTickEvent(payload.Key, payload.ObjectID)
+	case objects.InputWake:
+		evt = objects.NewWakeEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputSubscription:
+		evt = objects.NewInboxEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputExpired:
+		evt = objects.NewExpiredEvent(payload.Key, payload.ID, payload.ObjectID)
+	default:
+		return queue.NeverRetryError(fmt.Errorf("unexpected object input kind %q", payload.Kind))
+	}
+	evt = objects.WithEventScope(evt, payload.Scope)
+	tracked := event.NewBaseTrackedEvent(evt, nil)
+
+	// the app id comes from the function, since an inbox item is enqueued from
+	// a pause, which has no app id.
+	_, _, err = s.Executor().Schedule(ctx, execution.ScheduleRequest{
+		AccountID:   item.Identifier.AccountID,
+		WorkspaceID: item.Identifier.WorkspaceID,
+		AppID:       fn.AppID,
+		Function:    *conf,
+		Events:      []event.TrackedEvent{tracked},
+	})
+
+	metrics.IncrExecutorScheduleCount(ctx, metrics.CounterOpt{
+		PkgName: pkgName,
+		Tags: map[string]any{
+			"type":   "object",
+			"status": ScheduleStatus(err),
+		},
+	})
+
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrObjectEnded):
+		l.Debug("dropping object input, instance ended", "key", payload.Key)
+		return nil
+	case errors.Is(err, ErrFunctionSkipped):
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 {
+			return requeueObjectTick(err, conf.Object.Tick)
+		}
+		return nil
+	default:
+		err = fmt.Errorf("error scheduling object run: %w", err)
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 && !queue.ShouldRetry(err, item.Attempt, item.GetMaxAttempts()) {
+			return requeueObjectTick(err, conf.Object.Tick)
+		}
+		return err
+	}
+
+	// publish the event to pubsub, as the cron handler does.  the publish
+	// runs after the handler returns and uses a context the queue cannot
+	// cancel.  the event is published once the run exists.  a dropped input
+	// publishes nothing.
+	if s.publisher != nil {
+		go func(ctx context.Context) {
+			byt, err := json.Marshal(tracked)
+			if err != nil {
+				l.Error("error marshalling object event", "error", err)
+				return
+			}
+			if err = s.publisher.Publish(
+				ctx,
+				s.config.EventStream.Service.TopicName(),
+				pubsub.Message{
+					Name:      event.EventReceivedName,
+					Data:      string(byt),
+					Timestamp: time.Now(),
+				},
+			); err != nil {
+				l.Error("error publishing object event", "error", err)
+			}
+		}(context.WithoutCancel(ctx))
+	}
+	return nil
+}
+
+// handleObjectExpire hands an expiry item to the executor, which has the object
+// store, the inbox store, and the pause manager that the cleanup uses.
+func (s *Service) handleObjectExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle object expiry items", s.exec)
+	}
+	return e.handleObjectExpire(ctx, item)
+}
+
+// handleObjectSubscriptionExpire removes a subscription at its ttl and then
+// starts one run with the expired input kind.  the removal comes first, so a
+// subscribe in that run creates a new subscription with a new ttl.  an item
+// whose subscription is already gone starts no run.  if the run fails to
+// schedule after the removal, the retry of the item finds no subscription
+// and starts no run.
+func (s *Service) handleObjectSubscriptionExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle object subscription expiry items", s.exec)
+	}
+	removed, err := e.expireObjectSubscription(ctx, item)
+	if err != nil || !removed {
+		return err
+	}
+	return s.handleObjectInput(ctx, item)
+}
+
+// requeueObjectTick returns the error that makes the queue run the same tick
+// item again one tick interval from now.  the attempt count of the item does
+// not go up.  only a run that finishes enqueues the next tick, so without it
+// a tick that started no run is the last tick of the instance until another
+// input arrives.
+func requeueObjectTick(cause error, tick time.Duration) error {
+	at := time.Now().Add(tick)
+	return queue.RetryAtError(queue.AlwaysRetryError(cause), &at)
 }
 
 func (s *Service) findFunctionByID(ctx context.Context, fnID uuid.UUID) (*inngest.Function, error) {

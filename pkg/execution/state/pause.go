@@ -279,6 +279,16 @@ type PauseSubscribe struct {
 	// only so the run always holds a queue item while it waits, and does nothing
 	// when it fires.
 	Untimed bool `json:"untimed,omitempty"`
+
+	// ObjectKey is set on the pause of an object inbox.  the pause belongs to an object
+	// instance and not to a run, and Identifier.RunID is the ObjectID of that
+	// instance.  a matching event goes into the object inbox store and not into
+	// run state.
+	ObjectKey string `json:"objectKey,omitempty"`
+
+	// ObjectScope is the optional sub-tenant scope of the object instance that
+	// owns this inbox pause.
+	ObjectScope string `json:"objectScope,omitempty"`
 }
 
 // CreatedAfter reports whether this pause was created after the given

@@ -158,12 +158,14 @@ type replicator struct {
 	drainBuf []memory.Record
 	scratch  []byte
 
-	joins  chan joinRequest
-	stopCh chan struct{}
-	done   chan struct{}
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
+	joins chan joinRequest
+	// flushes asks the drain loop to run one cycle now.
+	flushes chan chan struct{}
+	stopCh  chan struct{}
+	done    chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	once    sync.Once
 }
 
 func newReplicator(r *replica, mgr *memory.Manager, log *memory.Log, term, lastLSN uint64, row ShardRow) *replicator {
@@ -185,6 +187,7 @@ func newReplicator(r *replica, mgr *memory.Manager, log *memory.Log, term, lastL
 		slowWarn:  map[string]time.Time{},
 		started:   time.Now(),
 		joins:     make(chan joinRequest, 16),
+		flushes:   make(chan chan struct{}),
 		stopCh:    make(chan struct{}),
 		done:      make(chan struct{}),
 		ctx:       ctx,
@@ -213,6 +216,9 @@ func (rp *replicator) run() {
 			continue
 		case <-rp.log.Wake():
 			rp.cycle()
+		case done := <-rp.flushes:
+			rp.cycle()
+			close(done)
 		case <-timer.C:
 			// a release does not signal Wake.  the timer picks it up, and
 			// backs off while the log is idle.
@@ -229,6 +235,26 @@ func (rp *replicator) run() {
 			rp.maintainLocked(now)
 			rp.mu.Unlock()
 		}
+	}
+}
+
+// flush runs one drain cycle and waits for it.
+func (rp *replicator) flush(ctx context.Context) error {
+	done := make(chan struct{})
+	select {
+	case rp.flushes <- done:
+	case <-rp.stopCh:
+		return ErrNotPrimary
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-rp.stopCh:
+		return ErrNotPrimary
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

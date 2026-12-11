@@ -82,6 +82,8 @@ const (
 	V2GetAppProcedure = "/api.v2.V2/GetApp"
 	// V2GetAppsProcedure is the fully-qualified name of the V2's GetApps RPC.
 	V2GetAppsProcedure = "/api.v2.V2/GetApps"
+	// V2DeleteAppProcedure is the fully-qualified name of the V2's DeleteApp RPC.
+	V2DeleteAppProcedure = "/api.v2.V2/DeleteApp"
 	// V2CreateBuildProcedure is the fully-qualified name of the V2's CreateBuild RPC.
 	V2CreateBuildProcedure = "/api.v2.V2/CreateBuild"
 	// V2CommitBuildProcedure is the fully-qualified name of the V2's CommitBuild RPC.
@@ -205,6 +207,10 @@ const (
 	V2ListSessionRunsProcedure = "/api.v2.V2/ListSessionRuns"
 	// V2SubmitFeedbackProcedure is the fully-qualified name of the V2's SubmitFeedback RPC.
 	V2SubmitFeedbackProcedure = "/api.v2.V2/SubmitFeedback"
+	// V2GetObjectInboxProcedure is the fully-qualified name of the V2's GetObjectInbox RPC.
+	V2GetObjectInboxProcedure = "/api.v2.V2/GetObjectInbox"
+	// V2GetObjectStateProcedure is the fully-qualified name of the V2's GetObjectState RPC.
+	V2GetObjectStateProcedure = "/api.v2.V2/GetObjectState"
 )
 
 // V2Client is a client for the api.v2.V2 service.
@@ -235,6 +241,7 @@ type V2Client interface {
 	CancelRun(context.Context, *connect.Request[v2.CancelRunRequest]) (*connect.Response[v2.CancelRunResponse], error)
 	GetApp(context.Context, *connect.Request[v2.GetAppRequest]) (*connect.Response[v2.GetAppResponse], error)
 	GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error)
+	DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error)
 	CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error)
 	CommitBuild(context.Context, *connect.Request[v2.CommitBuildRequest]) (*connect.Response[v2.BuildResponse], error)
 	GetBuild(context.Context, *connect.Request[v2.GetBuildRequest]) (*connect.Response[v2.BuildResponse], error)
@@ -294,6 +301,8 @@ type V2Client interface {
 	ListSessions(context.Context, *connect.Request[v2.ListSessionsRequest]) (*connect.Response[v2.ListSessionsResponse], error)
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
+	GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error)
+	GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error)
 }
 
 // NewV2Client constructs a client for the api.v2.V2 service. By default, it uses the Connect
@@ -443,6 +452,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			httpClient,
 			baseURL+V2GetAppsProcedure,
 			connect.WithSchema(v2Methods.ByName("GetApps")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteApp: connect.NewClient[v2.DeleteAppRequest, v2.DeleteAppResponse](
+			httpClient,
+			baseURL+V2DeleteAppProcedure,
+			connect.WithSchema(v2Methods.ByName("DeleteApp")),
 			connect.WithClientOptions(opts...),
 		),
 		createBuild: connect.NewClient[v2.CreateBuildRequest, v2.CreateBuildResponse](
@@ -799,6 +814,18 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("SubmitFeedback")),
 			connect.WithClientOptions(opts...),
 		),
+		getObjectInbox: connect.NewClient[v2.GetObjectInboxRequest, v2.GetObjectInboxResponse](
+			httpClient,
+			baseURL+V2GetObjectInboxProcedure,
+			connect.WithSchema(v2Methods.ByName("GetObjectInbox")),
+			connect.WithClientOptions(opts...),
+		),
+		getObjectState: connect.NewClient[v2.GetObjectStateRequest, v2.GetObjectStateResponse](
+			httpClient,
+			baseURL+V2GetObjectStateProcedure,
+			connect.WithSchema(v2Methods.ByName("GetObjectState")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -827,6 +854,7 @@ type v2Client struct {
 	cancelRun                  *connect.Client[v2.CancelRunRequest, v2.CancelRunResponse]
 	getApp                     *connect.Client[v2.GetAppRequest, v2.GetAppResponse]
 	getApps                    *connect.Client[v2.GetAppsRequest, v2.GetAppsResponse]
+	deleteApp                  *connect.Client[v2.DeleteAppRequest, v2.DeleteAppResponse]
 	createBuild                *connect.Client[v2.CreateBuildRequest, v2.CreateBuildResponse]
 	commitBuild                *connect.Client[v2.CommitBuildRequest, v2.BuildResponse]
 	getBuild                   *connect.Client[v2.GetBuildRequest, v2.BuildResponse]
@@ -886,6 +914,8 @@ type v2Client struct {
 	listSessions               *connect.Client[v2.ListSessionsRequest, v2.ListSessionsResponse]
 	listSessionRuns            *connect.Client[v2.ListSessionRunsRequest, v2.ListSessionRunsResponse]
 	submitFeedback             *connect.Client[v2.SubmitFeedbackRequest, v2.SubmitFeedbackResponse]
+	getObjectInbox             *connect.Client[v2.GetObjectInboxRequest, v2.GetObjectInboxResponse]
+	getObjectState             *connect.Client[v2.GetObjectStateRequest, v2.GetObjectStateResponse]
 }
 
 // Health calls api.v2.V2.Health.
@@ -1001,6 +1031,11 @@ func (c *v2Client) GetApp(ctx context.Context, req *connect.Request[v2.GetAppReq
 // GetApps calls api.v2.V2.GetApps.
 func (c *v2Client) GetApps(ctx context.Context, req *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error) {
 	return c.getApps.CallUnary(ctx, req)
+}
+
+// DeleteApp calls api.v2.V2.DeleteApp.
+func (c *v2Client) DeleteApp(ctx context.Context, req *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error) {
+	return c.deleteApp.CallUnary(ctx, req)
 }
 
 // CreateBuild calls api.v2.V2.CreateBuild.
@@ -1298,6 +1333,16 @@ func (c *v2Client) SubmitFeedback(ctx context.Context, req *connect.Request[v2.S
 	return c.submitFeedback.CallUnary(ctx, req)
 }
 
+// GetObjectInbox calls api.v2.V2.GetObjectInbox.
+func (c *v2Client) GetObjectInbox(ctx context.Context, req *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error) {
+	return c.getObjectInbox.CallUnary(ctx, req)
+}
+
+// GetObjectState calls api.v2.V2.GetObjectState.
+func (c *v2Client) GetObjectState(ctx context.Context, req *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error) {
+	return c.getObjectState.CallUnary(ctx, req)
+}
+
 // V2Handler is an implementation of the api.v2.V2 service.
 type V2Handler interface {
 	Health(context.Context, *connect.Request[v2.HealthRequest]) (*connect.Response[v2.HealthResponse], error)
@@ -1326,6 +1371,7 @@ type V2Handler interface {
 	CancelRun(context.Context, *connect.Request[v2.CancelRunRequest]) (*connect.Response[v2.CancelRunResponse], error)
 	GetApp(context.Context, *connect.Request[v2.GetAppRequest]) (*connect.Response[v2.GetAppResponse], error)
 	GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error)
+	DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error)
 	CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error)
 	CommitBuild(context.Context, *connect.Request[v2.CommitBuildRequest]) (*connect.Response[v2.BuildResponse], error)
 	GetBuild(context.Context, *connect.Request[v2.GetBuildRequest]) (*connect.Response[v2.BuildResponse], error)
@@ -1385,6 +1431,8 @@ type V2Handler interface {
 	ListSessions(context.Context, *connect.Request[v2.ListSessionsRequest]) (*connect.Response[v2.ListSessionsResponse], error)
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
+	GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error)
+	GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error)
 }
 
 // NewV2Handler builds an HTTP handler from the service implementation. It returns the path on which
@@ -1530,6 +1578,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		V2GetAppsProcedure,
 		svc.GetApps,
 		connect.WithSchema(v2Methods.ByName("GetApps")),
+		connect.WithHandlerOptions(opts...),
+	)
+	v2DeleteAppHandler := connect.NewUnaryHandler(
+		V2DeleteAppProcedure,
+		svc.DeleteApp,
+		connect.WithSchema(v2Methods.ByName("DeleteApp")),
 		connect.WithHandlerOptions(opts...),
 	)
 	v2CreateBuildHandler := connect.NewUnaryHandler(
@@ -1886,6 +1940,18 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("SubmitFeedback")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2GetObjectInboxHandler := connect.NewUnaryHandler(
+		V2GetObjectInboxProcedure,
+		svc.GetObjectInbox,
+		connect.WithSchema(v2Methods.ByName("GetObjectInbox")),
+		connect.WithHandlerOptions(opts...),
+	)
+	v2GetObjectStateHandler := connect.NewUnaryHandler(
+		V2GetObjectStateProcedure,
+		svc.GetObjectState,
+		connect.WithSchema(v2Methods.ByName("GetObjectState")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/api.v2.V2/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case V2HealthProcedure:
@@ -1934,6 +2000,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2GetAppHandler.ServeHTTP(w, r)
 		case V2GetAppsProcedure:
 			v2GetAppsHandler.ServeHTTP(w, r)
+		case V2DeleteAppProcedure:
+			v2DeleteAppHandler.ServeHTTP(w, r)
 		case V2CreateBuildProcedure:
 			v2CreateBuildHandler.ServeHTTP(w, r)
 		case V2CommitBuildProcedure:
@@ -2052,6 +2120,10 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListSessionRunsHandler.ServeHTTP(w, r)
 		case V2SubmitFeedbackProcedure:
 			v2SubmitFeedbackHandler.ServeHTTP(w, r)
+		case V2GetObjectInboxProcedure:
+			v2GetObjectInboxHandler.ServeHTTP(w, r)
+		case V2GetObjectStateProcedure:
+			v2GetObjectStateHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2151,6 +2223,10 @@ func (UnimplementedV2Handler) GetApp(context.Context, *connect.Request[v2.GetApp
 
 func (UnimplementedV2Handler) GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetApps is not implemented"))
+}
+
+func (UnimplementedV2Handler) DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.DeleteApp is not implemented"))
 }
 
 func (UnimplementedV2Handler) CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error) {
@@ -2387,4 +2463,12 @@ func (UnimplementedV2Handler) ListSessionRuns(context.Context, *connect.Request[
 
 func (UnimplementedV2Handler) SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.SubmitFeedback is not implemented"))
+}
+
+func (UnimplementedV2Handler) GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetObjectInbox is not implemented"))
+}
+
+func (UnimplementedV2Handler) GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetObjectState is not implemented"))
 }

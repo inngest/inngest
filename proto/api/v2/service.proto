@@ -43,6 +43,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   tags: { name: "Events"       description: "Send events" }
   tags: { name: "Functions"    description: "Invoke and manage functions" }
   tags: { name: "Runs"         description: "Inspect function runs" }
+  tags: { name: "Execution"    description: "Runtime execution APIs" }
   tags: { name: "Insights"     description: "Query event and function data" }
   tags: { name: "Sandboxes"    description: "Create and manage isolated compute sandboxes" }
   tags: { name: "Builds"       description: "Build images for sandboxes and compute" }
@@ -1412,6 +1413,28 @@ service V2 {
       tags: "Apps"
       tags: "Beta"
       description: "Lists active apps in the authenticated environment. Set archived to true to list archived apps instead."
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
+  rpc DeleteApp(DeleteAppRequest) returns (DeleteAppResponse) {
+    option (google.api.http) = {
+      delete: "/apps/{app_id}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:write:delete"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Delete app"
+      tags: "Apps"
+      tags: "Beta"
+      description: "Deletes an app that Inngest compute runs as a connect app. The app is archived, which cancels its runs and stops new ones, and its workers stop within about a minute and stop counting toward compute usage. Unarchiving the app does not start them again: unarchive it and deploy it to run it again. Run history and builds are kept. Deleting an app that is already deleted, or archived with no workers, returns 200 and changes nothing. An active app that compute does not run as a connect app returns 400; archive it instead. Send no request body. The dev server returns 501."
       security: {
         security_requirement: {
           key: "BearerAuth"
@@ -3328,6 +3351,40 @@ service V2 {
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
+
+  rpc GetObjectInbox(GetObjectInboxRequest) returns (GetObjectInboxResponse) {
+    option (google.api.http) = {
+      get: "/execution/runs/{run_id}/object/inboxes/{inbox}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "runs:read:get"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get object inbox events"
+      tags: "Execution"
+      tags: "Beta"
+      description: "Fetches the unread events from an object inbox for a run.  Only events that were in the inbox at the run's first request are returned."
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
+  rpc GetObjectState(GetObjectStateRequest) returns (GetObjectStateResponse) {
+    option (google.api.http) = {
+      get: "/apps/{app_id}/functions/{function_id}/object"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "functions:read:get"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get object state"
+      tags: "Execution"
+      tags: "Beta"
+      description: "Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
 }
 
 message HealthRequest {
@@ -3843,6 +3900,20 @@ message GetAppRequest {
 }
 
 message GetAppResponse {
+  App data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message DeleteAppRequest {
+  string app_id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The user-defined app ID"
+      example: "\"my-app\""
+    }
+  ];
+}
+
+message DeleteAppResponse {
   App data = 1;
   ResponseMetadata metadata = 2;
 }
@@ -5604,4 +5675,96 @@ message FeedbackData {
       description: "True only after the support ticket was created."
     }
   ];
+}
+
+message GetObjectInboxRequest {
+  string run_id = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "ULID of the object run"
+    }
+  ];
+  string inbox = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Subscribed inbox name"
+    }
+  ];
+  optional int32 limit = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Maximum number of events to return"
+    }
+  ];
+}
+
+message ObjectInboxEvent {
+  string id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Internal ULID of the event in the inbox, echoed back in ObjectReturn.Read"
+    }
+  ];
+  google.protobuf.Struct event = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Event payload as delivered to the SDK"
+    }
+  ];
+}
+
+message GetObjectInboxResponse {
+  repeated ObjectInboxEvent data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message GetObjectStateRequest {
+  string app_id = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "App ID defined in user code"
+    }
+  ];
+  string function_id = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "User-defined ID of the object function"
+    }
+  ];
+  string key = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Key of the object instance"
+    }
+  ];
+  optional string version = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is true"
+    }
+  ];
+  optional string scope = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Scope of the object instance, for an object function that sets a scope expression. Leave it out for an unscoped object"
+    }
+  ];
+}
+
+message ObjectState {
+  google.protobuf.Value state = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Committed state of the instance. Null when there is none, and left out when unchanged is true"
+    }
+  ];
+  string version = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committed"
+    }
+  ];
+  bool unchanged = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "True when the caller's version is the current one"
+    }
+  ];
+}
+
+message GetObjectStateResponse {
+  ObjectState data = 1;
+  ResponseMetadata metadata = 2;
 }

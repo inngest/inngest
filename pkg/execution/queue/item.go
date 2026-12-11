@@ -614,6 +614,12 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
+	case KindObjectWake, KindObjectTick, KindObjectExpire, KindObjectInbox, KindObjectSubscriptionExpire:
+		p := &PayloadObject{}
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
+		}
+		return *p, nil
 	case KindLatencyTrack:
 		// No payload for latency tracking items.
 		return nil, nil
@@ -660,6 +666,30 @@ type PayloadPauseTimeout struct {
 	// Pause is the full pause struct for the timeout job.  Note that the identifier
 	// should not exist in the pause, as it already exists in the queue item.
 	Pause state.Pause `json:"pause"`
+}
+
+// PayloadObject names the object instance and the input a timer item delivers.
+// the item has no run id.  the run is created when the item is handled.
+type PayloadObject struct {
+	// Scope is the optional sub-tenant scope the instance was opened with.
+	Scope string `json:"scope,omitempty"`
+	// Key is the object key the instance was opened with.
+	Key string `json:"key"`
+	// Kind is one of the objects package input kinds.  it is empty for a
+	// KindObjectExpire item, which starts no run.
+	Kind string `json:"kind"`
+	// ID is the wake id or the inbox id.  it is empty for a tick.
+	ID string `json:"id,omitempty"`
+	// ObjectID is the ObjectID of the object record the item was enqueued for.
+	// the item is dropped when the record in the store has another object id,
+	// so a timer of an ended instance does not start a run on a new instance
+	// of the same key.  an item without it is dropped.
+	ObjectID ulid.ULID `json:"object_id"`
+	// PauseID is the pause id of the subscription a
+	// KindObjectSubscriptionExpire item was enqueued for.  the item does
+	// nothing when the subscription in the index has another pause id, so
+	// the item of a replaced subscription does not remove the new one.
+	PauseID uuid.UUID `json:"pause_id,omitempty"`
 }
 
 // PayloadPauseFunction represents the queue item payload for the internal system queue for

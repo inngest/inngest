@@ -46,3 +46,35 @@ func TestQueueProducerSelectShardPreservesCanonicalErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueProducerSelectShardPassesKindForSystemQueue(t *testing.T) {
+	systemShard := newTestShard("system", "")
+	tenantShard := newTestShard("tenant", "")
+
+	var gotScope Scope
+	var gotKind *string
+	registry := mustShardRegistry(t,
+		map[string]QueueShard{"system": systemShard, "tenant": tenantShard},
+		WithShardSelector(func(_ context.Context, scope Scope, kind *string) (QueueShard, error) {
+			gotScope = scope
+			gotKind = kind
+			if kind != nil {
+				return systemShard, nil
+			}
+			return tenantShard, nil
+		}),
+	)
+	// No WithProducerKindToQueueMapping configured.
+	producer := &queueProducer{shards: registry}
+
+	queueName := KindObjectExpire
+	shard, err := producer.selectShard(context.Background(), "", QueueItem{
+		QueueName: &queueName,
+		Data:      Item{Kind: KindObjectExpire},
+	})
+	require.NoError(t, err)
+	require.Equal(t, systemShard, shard)
+	require.True(t, gotScope.IsSystem)
+	require.NotNil(t, gotKind)
+	require.Equal(t, KindObjectExpire, *gotKind)
+}

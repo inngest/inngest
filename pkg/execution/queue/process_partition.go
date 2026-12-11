@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"strings"
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi"
@@ -291,17 +290,10 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		})
 	}
 
-	// parallel all queue names with internal mappings for now.
+	// parallel all system queues and queue names with internal mappings.
 	// XXX: Allow parallel partitions for all functions except for fns opting into FIFO
 	_, isSystemFn := q.queueKindMapping[p.Queue()]
-	// Function-scoped batch partitions ("schedule-batch:<fnID>") still get
-	// parallel within-partition processing even though the suffixed name is
-	// not in queueKindMapping.
-	if strings.HasPrefix(p.Queue(), KindScheduleBatch) {
-		isSystemFn = true
-	}
-	// All cron queue partitions get parallel processing.
-	if strings.HasPrefix(p.Queue(), KindCron) {
+	if p.IsSystem() {
 		isSystemFn = true
 	}
 	_, parallelFn := q.disableFifoForFunctions[p.Queue()]

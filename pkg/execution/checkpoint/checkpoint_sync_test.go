@@ -1373,3 +1373,24 @@ type mockInngestFunction struct{}
 func (m *mockInngestFunction) MaxAttempts() int {
 	return 3
 }
+
+// TestCheckpointSyncSteps_RejectsObjectReturn proves an ObjectReturn cannot be
+// checkpointed.  the object state is written only from the run response.
+func TestCheckpointSyncSteps_RejectsObjectReturn(t *testing.T) {
+	ctx := context.Background()
+	require := require.New(t)
+
+	ops := []state.GeneratorOpcode{{
+		ID:   "object-return",
+		Op:   enums.OpcodeObjectReturn,
+		Data: json.RawMessage(`{"state":{"n":1},"version":0}`),
+	}}
+	mocks, testData := setupSyncCheckpointTest(t, ops...)
+
+	err := testData.checkpointer.CheckpointSyncSteps(ctx, testData.syncCheckpoint)
+	require.ErrorContains(err, "cannot be checkpointed")
+
+	mocks.state.AssertNotCalled(t, "SaveStep")
+	mocks.executor.AssertNotCalled(t, "Finalize")
+	mocks.executor.AssertNotCalled(t, "HandleGenerator")
+}

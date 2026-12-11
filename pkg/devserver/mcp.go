@@ -123,6 +123,7 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"CreateSandbox":              {},
 	"CreateScore":                {},
 	"CreateWebhook":              {},
+	"DeleteApp":                  {},
 	"DestroySandbox":             {},
 	"ExecSandbox":                {},
 	"FetchAccount":               {},

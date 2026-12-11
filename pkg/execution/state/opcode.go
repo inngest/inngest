@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/util/gateway"
 	"github.com/inngest/inngest/pkg/util/interval"
 	"github.com/inngest/inngest/pkg/util/strtimeout"
+	"github.com/oklog/ulid/v2"
 	"github.com/xhit/go-str2duration/v2"
 )
 
@@ -604,6 +605,65 @@ func (d *DeferAddOpts) UnmarshalAny(a any) error {
 	}
 	*d = opts
 	return nil
+}
+
+// ObjectReturn is the data of an OpcodeObjectReturn.  durations in Wake.After
+// and Subscribe[].TTL are str2duration strings such as "30s".
+type ObjectReturn struct {
+	// State is the object state to commit.  it is always present.
+	State json.RawMessage `json:"state"`
+	// Card is an optional small, externally readable status card for this
+	// object instance, committed alongside State and stored in the scope index.
+	// nil leaves the stored card unchanged; "null" clears it.
+	Card json.RawMessage `json:"card,omitempty"`
+	// Version is copied unchanged from the request's object block.
+	Version     int64             `json:"version"`
+	Wake        *ObjectWake       `json:"wake,omitempty"`
+	End         bool              `json:"end"`
+	Subscribe   []ObjectSubscribe `json:"subscribe,omitempty"`
+	Unsubscribe []string          `json:"unsubscribe,omitempty"`
+	// Read has the ids of the events the run read, by inbox id.  the ids are
+	// the ones the run was given in its inbox step.  the commit removes those
+	// events from the inbox, and an id that is not in the inbox is ignored.
+	Read map[string][]ulid.ULID `json:"read,omitempty"`
+}
+
+// ObjectWake starts a new run of the object after the given duration.
+type ObjectWake struct {
+	ID    string `json:"id"`
+	After string `json:"after"`
+}
+
+// ObjectSubscribe waits for an event that matches If, for at most TTL.
+type ObjectSubscribe struct {
+	ID    string `json:"id"`
+	Event string `json:"event"`
+	If    string `json:"if,omitempty"`
+	TTL   string `json:"ttl,omitempty"`
+}
+
+func (g GeneratorOpcode) ObjectReturn() (*ObjectReturn, error) {
+	if g.Op != enums.OpcodeObjectReturn {
+		return nil, fmt.Errorf("unable to return object data for opcode %s", g.Op.String())
+	}
+	// the state and version keys must be present.  a null state and a
+	// zero version are allowed, so the raw keys are checked before
+	// decoding into the struct.
+	keys := map[string]json.RawMessage{}
+	if err := json.Unmarshal(g.Data, &keys); err != nil {
+		return nil, err
+	}
+	if _, ok := keys["state"]; !ok {
+		return nil, fmt.Errorf("object return data is missing the state key")
+	}
+	if _, ok := keys["version"]; !ok {
+		return nil, fmt.Errorf("object return data is missing the version key")
+	}
+	ret := &ObjectReturn{}
+	if err := json.Unmarshal(g.Data, ret); err != nil {
+		return nil, err
+	}
+	return ret, nil
 }
 
 func (g GeneratorOpcode) DeferAbortOpts() (*DeferAbortOpts, error) {

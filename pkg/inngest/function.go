@@ -95,6 +95,9 @@ type Function struct {
 	// Slug is the human-friendly ID for the function
 	Slug string `json:"slug"`
 
+	// Object represents the config if this function is an object
+	Object *Object `json:"object,omitempty"`
+
 	Priority *Priority `json:"priority,omitempty"`
 
 	// Timeouts represents timeouts for a function.
@@ -211,6 +214,82 @@ func (f *Function) DeterministicUUID() uuid.UUID {
 	return DeterministicSha1UUID(f.Name + f.URI().String())
 }
 
+// Object is the config for a function that keeps state per key.  each input
+// is one run.
+type Object struct {
+	// Kind names the SDK's type of object, for the dashboard, docs, and
+	// validation.  the executor runs every kind the same way.
+	Kind string `json:"kind"`
+	// Scope is an optional expression over the event that partitions object
+	// instances by sub-tenant (e.g. "event.data.user_id").  when set, object
+	// identity is (fn, scope, key) and instances are indexed under scope.
+	Scope string `json:"scope,omitempty"`
+	// Key is an expression over the event that picks the object state.
+	Key     string        `json:"key"`
+	Tick    time.Duration `json:"tick,omitempty"`
+	IdleTTL time.Duration `json:"idle_ttl,omitempty"`
+}
+
+// objectKinds lists the values Object.Kind accepts.
+var objectKinds = map[string]struct{}{
+	"object": {},
+	"fsm":    {},
+	"agent":  {},
+}
+
+// objectJSON is the wire shape of Object.  tick and idle_ttl are str2duration
+// strings such as "30s", the same as throttle.period.
+type objectJSON struct {
+	Kind    string `json:"kind"`
+	Scope   string `json:"scope,omitempty"`
+	Key     string `json:"key"`
+	Tick    string `json:"tick,omitempty"`
+	IdleTTL string `json:"idle_ttl,omitempty"`
+}
+
+func (o *Object) UnmarshalJSON(in []byte) error {
+	input := objectJSON{}
+	if err := json.Unmarshal(in, &input); err != nil {
+		return err
+	}
+
+	o.Kind = input.Kind
+	o.Scope = input.Scope
+	o.Key = input.Key
+	o.Tick = 0
+	// an object synced without idle_ttl gets the default here, so the stored
+	// config always names the TTL that commits use.
+	o.IdleTTL = consts.DefaultObjectIdleTTL
+
+	var err error
+	if input.Tick != "" {
+		if o.Tick, err = str2duration.ParseDuration(input.Tick); err != nil {
+			return fmt.Errorf("The object tick of '%s' is invalid: %w", input.Tick, err)
+		}
+	}
+	if input.IdleTTL != "" {
+		if o.IdleTTL, err = str2duration.ParseDuration(input.IdleTTL); err != nil {
+			return fmt.Errorf("The object idle_ttl of '%s' is invalid: %w", input.IdleTTL, err)
+		}
+	}
+	return nil
+}
+
+func (o Object) MarshalJSON() ([]byte, error) {
+	out := objectJSON{
+		Kind:  o.Kind,
+		Scope: o.Scope,
+		Key:   o.Key,
+	}
+	if o.Tick != 0 {
+		out.Tick = str2duration.String(o.Tick)
+	}
+	if o.IdleTTL != 0 {
+		out.IdleTTL = str2duration.String(o.IdleTTL)
+	}
+	return json.Marshal(out)
+}
+
 // Throttle represents concurrency over time.
 type Throttle struct {
 	// Limit is how often the function can be called within the specified period.  The
@@ -253,10 +332,6 @@ func (t *Throttle) UnmarshalJSON(in []byte) error {
 	if t.Limit == 0 {
 		t.Limit = 1
 	}
-	// NOTE: why is there a min 1?
-	// if t.Burst == 0 {
-	// 	t.Burst = 1
-	// }
 	return err
 }
 
@@ -577,6 +652,92 @@ func (f Function) Validate(ctx context.Context) error {
 		if rateLimitErr := f.RateLimit.IsValid(ctx); rateLimitErr != nil {
 			err = multierror.Append(err, rateLimitErr)
 		}
+	}
+
+	if f.Object != nil {
+		if oerr := f.validateObject(ctx); oerr != nil {
+			err = multierror.Append(err, oerr)
+		}
+	}
+
+	return err
+}
+
+// validateObject checks the object block against the rest of the config.  a
+// singleton, function concurrency, a keyed step concurrency limit, or a
+// sync endpoint is rejected.  an object takes one input per run, so batching
+// and debouncing are rejected.
+func (f Function) validateObject(ctx context.Context) error {
+	var err error
+
+	if f.Object.Key == "" {
+		err = multierror.Append(err, fmt.Errorf("An object key is required"))
+	} else if exprErr := expressions.Validate(ctx, nil, f.Object.Key); exprErr != nil {
+		err = multierror.Append(err, fmt.Errorf("Object key expression is invalid: %s", exprErr))
+	}
+
+	if f.Object.Scope != "" {
+		if exprErr := expressions.Validate(ctx, nil, f.Object.Scope); exprErr != nil {
+			err = multierror.Append(err, fmt.Errorf("Object scope expression is invalid: %s", exprErr))
+		}
+	}
+
+	if _, ok := objectKinds[f.Object.Kind]; !ok {
+		err = multierror.Append(err, fmt.Errorf("The object kind of '%s' is invalid: must be one of object, fsm, agent", f.Object.Kind))
+	}
+
+	if f.Object.Tick < 0 {
+		err = multierror.Append(err, fmt.Errorf("The object tick of '%s' must not be negative", f.Object.Tick))
+	}
+	if f.Object.IdleTTL < consts.MinObjectIdleTTL || f.Object.IdleTTL > consts.MaxObjectIdleTTL {
+		err = multierror.Append(err, fmt.Errorf("The object idle_ttl of '%s' must be between %s and %s", f.Object.IdleTTL, consts.MinObjectIdleTTL, consts.MaxObjectIdleTTL))
+	}
+	// each tick run commits and moves the expiry.  a tick that the queue
+	// runs after the instance expired finds nothing, and the object stops.
+	if f.Object.Tick > 0 && f.Object.Tick > f.Object.IdleTTL-consts.MinObjectTickTTLGap {
+		err = multierror.Append(err, fmt.Errorf("The object tick of '%s' must be at least %s less than the idle_ttl of '%s'", f.Object.Tick, consts.MinObjectTickTTLGap, f.Object.IdleTTL))
+	}
+
+	// a driver metadata type of "sync" selects the httpv2 sync driver.  a
+	// sync request carries no object block, so the run has no state to work
+	// on.
+	if typ, _ := f.Driver.Metadata["type"].(string); typ == "sync" {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "An object cannot run on a sync endpoint",
+		})
+	}
+
+	if f.Singleton != nil {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "Objects and singletons are mutually exclusive",
+		})
+	}
+	if f.IsBatchEnabled() {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "Objects and batching are mutually exclusive",
+		})
+	}
+	if f.Debounce != nil {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "Objects and debouncing are mutually exclusive",
+		})
+	}
+
+	if f.Concurrency != nil && len(f.Concurrency.Fn) > 0 {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "An object cannot set function concurrency.  An object always runs one input per key",
+		})
+	}
+	if f.Concurrency != nil && f.Concurrency.hasKeyedStepLimit() {
+		err = multierror.Append(err, syscode.Error{
+			Code:    syscode.CodeComboUnsupported,
+			Message: "Objects and keyed step concurrency limits are mutually exclusive",
+		})
 	}
 
 	return err

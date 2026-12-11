@@ -19,12 +19,12 @@ import { Route as authUserSetupRouteImport } from './routes/(auth)/user-setup'
 import { Route as AuthedBillingRouteRouteImport } from './routes/_authed/billing/route'
 import { Route as AuthedIntentRouteRouteImport } from './routes/_authed/intent/route'
 import { Route as AuthedSettingsRouteRouteImport } from './routes/_authed/settings/route'
+import { Route as AuthedVerifyRouteImport } from './routes/_authed/verify'
 import { Route as ApiChatRouteImport } from './routes/api/chat'
 import { Route as ApiChatValidateRouteImport } from './routes/api/chat-validate'
 import { Route as ApiCspReportRouteImport } from './routes/api/csp-report'
 import { Route as ApiInngestRouteImport } from './routes/api/inngest'
 import { Route as ApiSentryRouteImport } from './routes/api/sentry'
-import { Route as ApiSupportTicketsRouteImport } from './routes/api/support-tickets'
 import { Route as SupportIndexRouteImport } from './routes/support/index'
 import { Route as authOrganizationListSplatRouteImport } from './routes/(auth)/organization-list.$'
 import { Route as authSignInSplatRouteImport } from './routes/(auth)/sign-in.$'
@@ -164,6 +164,11 @@ const AuthedSettingsRouteRoute = AuthedSettingsRouteRouteImport.update({
   path: '/settings',
   getParentRoute: () => AuthedRoute,
 } as any)
+const AuthedVerifyRoute = AuthedVerifyRouteImport.update({
+  id: '/verify',
+  path: '/verify',
+  getParentRoute: () => AuthedRoute,
+} as any)
 const ApiChatRoute = ApiChatRouteImport.update({
   id: '/api/chat',
   path: '/api/chat',
@@ -187,11 +192,6 @@ const ApiInngestRoute = ApiInngestRouteImport.update({
 const ApiSentryRoute = ApiSentryRouteImport.update({
   id: '/api/sentry',
   path: '/api/sentry',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiSupportTicketsRoute = ApiSupportTicketsRouteImport.update({
-  id: '/api/support-tickets',
-  path: '/api/support-tickets',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SupportIndexRoute = SupportIndexRouteImport.update({
@@ -726,12 +726,12 @@ export interface FileRoutesByFullPath {
   '/sign-out': typeof authSignOutRoute
   '/switch-organization': typeof authSwitchOrganizationRoute
   '/user-setup': typeof authUserSetupRoute
+  '/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
   '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/organization-list/$': typeof authOrganizationListSplatRoute
@@ -831,12 +831,12 @@ export interface FileRoutesByTo {
   '/sign-out': typeof authSignOutRoute
   '/switch-organization': typeof authSwitchOrganizationRoute
   '/user-setup': typeof authUserSetupRoute
+  '/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
   '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support': typeof SupportIndexRoute
   '/organization-list/$': typeof authOrganizationListSplatRoute
   '/sign-in/$': typeof authSignInSplatRoute
@@ -927,12 +927,12 @@ export interface FileRoutesById {
   '/(auth)/sign-out': typeof authSignOutRoute
   '/(auth)/switch-organization': typeof authSwitchOrganizationRoute
   '/(auth)/user-setup': typeof authUserSetupRoute
+  '/_authed/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
   '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/_authed/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/(auth)/organization-list/$': typeof authOrganizationListSplatRoute
@@ -1035,12 +1035,12 @@ export interface FileRouteTypes {
     | '/sign-out'
     | '/switch-organization'
     | '/user-setup'
+    | '/verify'
     | '/api/chat'
     | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/env/$envSlug'
     | '/organization-list/$'
@@ -1140,12 +1140,12 @@ export interface FileRouteTypes {
     | '/sign-out'
     | '/switch-organization'
     | '/user-setup'
+    | '/verify'
     | '/api/chat'
     | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support'
     | '/organization-list/$'
     | '/sign-in/$'
@@ -1235,12 +1235,12 @@ export interface FileRouteTypes {
     | '/(auth)/sign-out'
     | '/(auth)/switch-organization'
     | '/(auth)/user-setup'
+    | '/_authed/verify'
     | '/api/chat'
     | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/_authed/env/$envSlug'
     | '/(auth)/organization-list/$'
@@ -1345,7 +1345,6 @@ export interface RootRouteChildren {
   ApiCspReportRoute: typeof ApiCspReportRoute
   ApiInngestRoute: typeof ApiInngestRoute
   ApiSentryRoute: typeof ApiSentryRoute
-  ApiSupportTicketsRoute: typeof ApiSupportTicketsRoute
   SupportIndexRoute: typeof SupportIndexRoute
   authOrganizationListSplatRoute: typeof authOrganizationListSplatRoute
   authSignInSplatRoute: typeof authSignInSplatRoute
@@ -1426,6 +1425,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedSettingsRouteRouteImport
       parentRoute: typeof AuthedRoute
     }
+    '/_authed/verify': {
+      id: '/_authed/verify'
+      path: '/verify'
+      fullPath: '/verify'
+      preLoaderRoute: typeof AuthedVerifyRouteImport
+      parentRoute: typeof AuthedRoute
+    }
     '/api/chat': {
       id: '/api/chat'
       path: '/api/chat'
@@ -1459,13 +1465,6 @@ declare module '@tanstack/react-router' {
       path: '/api/sentry'
       fullPath: '/api/sentry'
       preLoaderRoute: typeof ApiSentryRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/support-tickets': {
-      id: '/api/support-tickets'
-      path: '/api/support-tickets'
-      fullPath: '/api/support-tickets'
-      preLoaderRoute: typeof ApiSupportTicketsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/support/': {
@@ -2476,6 +2475,7 @@ interface AuthedRouteChildren {
   AuthedBillingRouteRoute: typeof AuthedBillingRouteRouteWithChildren
   AuthedIntentRouteRoute: typeof AuthedIntentRouteRouteWithChildren
   AuthedSettingsRouteRoute: typeof AuthedSettingsRouteRouteWithChildren
+  AuthedVerifyRoute: typeof AuthedVerifyRoute
   AuthedEnvEnvSlugRouteRoute: typeof AuthedEnvEnvSlugRouteRouteWithChildren
   AuthedCreateEnvironmentIndexRoute: typeof AuthedCreateEnvironmentIndexRoute
   AuthedEnvIndexRoute: typeof AuthedEnvIndexRoute
@@ -2491,6 +2491,7 @@ const AuthedRouteChildren: AuthedRouteChildren = {
   AuthedBillingRouteRoute: AuthedBillingRouteRouteWithChildren,
   AuthedIntentRouteRoute: AuthedIntentRouteRouteWithChildren,
   AuthedSettingsRouteRoute: AuthedSettingsRouteRouteWithChildren,
+  AuthedVerifyRoute: AuthedVerifyRoute,
   AuthedEnvEnvSlugRouteRoute: AuthedEnvEnvSlugRouteRouteWithChildren,
   AuthedCreateEnvironmentIndexRoute: AuthedCreateEnvironmentIndexRoute,
   AuthedEnvIndexRoute: AuthedEnvIndexRoute,
@@ -2520,7 +2521,6 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCspReportRoute: ApiCspReportRoute,
   ApiInngestRoute: ApiInngestRoute,
   ApiSentryRoute: ApiSentryRoute,
-  ApiSupportTicketsRoute: ApiSupportTicketsRoute,
   SupportIndexRoute: SupportIndexRoute,
   authOrganizationListSplatRoute: authOrganizationListSplatRoute,
   authSignInSplatRoute: authSignInSplatRoute,

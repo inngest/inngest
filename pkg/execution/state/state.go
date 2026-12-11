@@ -54,6 +54,11 @@ var (
 	// ErrTimeoutTooLong is returned when a sleep or wait is scheduled further
 	// into the future than the maximum allowed duration (one year).
 	ErrTimeoutTooLong = fmt.Errorf("timeout exceeds the maximum duration")
+	// ErrObjectInvalid is returned when an object run's response cannot be
+	// committed, such as an ObjectReturn next to other opcodes, a stale
+	// version, or a state over consts.MaxObjectStateSize.  the run fails
+	// without retry.
+	ErrObjectInvalid = fmt.Errorf("object return is invalid")
 	// Error Connect Retry Errors
 	ErrConnectWorkerCapacity = fmt.Errorf("connect workers at capacity")
 )
@@ -85,6 +90,8 @@ const (
 	InngestErrStateOverflowed = "InngestErrStateOverflowed"
 	// InngestErrTimeoutTooLong is the public error code for ErrTimeoutTooLong
 	InngestErrTimeoutTooLong = "InngestErrTimeoutTooLong"
+	// InngestErrObjectInvalid is the public error code for ErrObjectInvalid.
+	InngestErrObjectInvalid = "InngestErrObjectInvalid"
 	// InngestErrInternal is the public error code for runs that can't
 	// continue because of a system error.
 	InngestErrInternal = "InngestErrInternal"

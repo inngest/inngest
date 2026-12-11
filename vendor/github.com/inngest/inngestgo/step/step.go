@@ -2,8 +2,10 @@ package step
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/inngest/inngest/pkg/enums"
+	sdkerrors "github.com/inngest/inngestgo/errors"
 	"github.com/inngest/inngestgo/internal/sdkrequest"
 )
 
@@ -54,7 +56,29 @@ func preflight(ctx context.Context, op enums.Opcode) sdkrequest.InvocationManage
 	if !ok && enums.OpcodeIsAsync(op) {
 		panic(ErrNotInFunction)
 	}
+	if ok {
+		rejectInObject(ctx, mgr, op)
+	}
 	return mgr
+}
+
+// objectRejected maps the step tools an object handler cannot call to the name
+// in the error text.
+var objectRejected = map[enums.Opcode]string{
+	enums.OpcodeSleep:         "step.Sleep",
+	enums.OpcodeWaitForEvent:  "step.WaitForEvent",
+	enums.OpcodeWaitForSignal: "step.WaitForSignal",
+}
+
+// rejectInObject fails the run without retry when an object handler calls a
+// step tool that waits.  an object waits with object.Wake or object.Subscribe.
+func rejectInObject(ctx context.Context, mgr sdkrequest.InvocationManager, op enums.Opcode) {
+	name, ok := objectRejected[op]
+	if !ok || !mgr.IsObject() {
+		return
+	}
+	mgr.SetErr(sdkerrors.NoRetryError(fmt.Errorf("%s is not allowed in an object handler.  return object.Wake or object.Subscribe instead", name)))
+	panic(sdkrequest.ControlHijack{})
 }
 
 func IsWithinStep(ctx context.Context) bool {

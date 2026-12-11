@@ -161,12 +161,16 @@ func (p *PauseClient) Client() rueidis.Client {
 	return p.unshardedRc
 }
 
-func NewPauseClient(r rueidis.Client, stateDefaultKey string) *PauseClient {
-	return &PauseClient{
+func NewPauseClient(r rueidis.Client, stateDefaultKey string, opts ...PauseClientOpt) *PauseClient {
+	p := &PauseClient{
 		kg:              pauseKeyGenerator{stateDefaultKey: stateDefaultKey},
 		unshardedRc:     r,
 		stateDefaultKey: stateDefaultKey,
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
 }
 
 type QueueClient struct {
@@ -264,31 +268,27 @@ func (u *UnshardedClient) Global() *GlobalClient {
 	return u.global
 }
 
-type UnshardedClientOpt func(*UnshardedClient)
+type PauseClientOpt func(*PauseClient)
 
 // WithWorkspaceScopedPauseKeys opts a new pause store into workspace hash tags.
 // It does not migrate existing keys. Keep legacy readers on the default layout.
 // Other users of the unsharded client retain their existing key layout.
-func WithWorkspaceScopedPauseKeys() UnshardedClientOpt {
-	return func(u *UnshardedClient) { u.pauses.workspaceScoped = true }
+func WithWorkspaceScopedPauseKeys() PauseClientOpt {
+	return func(p *PauseClient) { p.workspaceScoped = true }
 }
 
 // WithPauseEventBodyExpiry expires event-hash bodies at the pause deadline plus
 // ten minutes. Enable only on stores supporting Valkey 9 hash-field expiration.
-func WithPauseEventBodyExpiry() UnshardedClientOpt {
-	return func(u *UnshardedClient) { u.pauses.expireEventBodies = true }
+func WithPauseEventBodyExpiry() PauseClientOpt {
+	return func(p *PauseClient) { p.expireEventBodies = true }
 }
 
-func NewUnshardedClient(r rueidis.Client, stateDefaultKey, queueDefaultKey string, opts ...UnshardedClientOpt) *UnshardedClient {
-	u := &UnshardedClient{
-		pauses:        NewPauseClient(r, stateDefaultKey),
+func NewUnshardedClient(r rueidis.Client, stateDefaultKey, queueDefaultKey string, opts ...PauseClientOpt) *UnshardedClient {
+	return &UnshardedClient{
+		pauses:        NewPauseClient(r, stateDefaultKey, opts...),
 		queue:         NewQueueClient(r, queueDefaultKey),
 		debounce:      NewDebounceClient(r, queueDefaultKey),
 		global:        NewGlobalClient(r, stateDefaultKey),
 		unshardedConn: r,
 	}
-	for _, opt := range opts {
-		opt(u)
-	}
-	return u
 }

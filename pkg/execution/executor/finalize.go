@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
@@ -85,6 +86,11 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 			)
 		}
 	}
+
+	// an object run that finishes as failed or cancelled still ticks, so the
+	// instance does not stall.  the key comes from the run's events, which
+	// are gone once the state is deleted below.
+	e.finalizeFailedObjectRun(ctx, opts.Metadata, status, opts.Optional.InputEvents)
 
 	// release the function concurrency slot of a run that has StartedAt in
 	// run metadata.  a run that was cancelled while queued has no StartedAt
@@ -613,9 +619,51 @@ func (e *executor) doRemoveRunJobs(ctx context.Context, l logger.Logger, shard q
 		}
 		if err == nil {
 			removed++
+			e.releaseRemovedJobCapacity(l, opts, qi)
 		}
 	}
 	return removed
+}
+
+// releaseRemovedJobCapacity gives back the capacity lease of a queue item
+// that was removed before a worker picked it up.
+//
+// With key queues, backlog refill reserves capacity for an item when it moves
+// into the ready queue.  The queue releases that lease when it finishes
+// processing the item.  An item removed here is never processed, so without
+// this release the reservation counts against the function's limits until it
+// expires.
+//
+// An item a worker has leased is skipped: the queue owns its capacity lease
+// and releases it when processing ends.  The release is best-effort, as the
+// lease still expires if it fails.
+func (e *executor) releaseRemovedJobCapacity(l logger.Logger, opts execution.FinalizeOpts, qi *queue.QueueItem) {
+	if e.capacityManager == nil || qi.CapacityLease == nil || qi.IsLeased(e.now()) {
+		return
+	}
+
+	lease := *qi.CapacityLease
+	accountID := opts.Metadata.ID.Tenant.AccountID
+	service.Go(func() {
+		_, err := e.capacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
+			AccountID:      accountID,
+			IdempotencyKey: lease.LeaseID.String(),
+			LeaseID:        lease.LeaseID,
+			LeaseIssuedAt:  time.UnixMilli(lease.IssuedAtMS),
+			Source: constraintapi.LeaseSource{
+				Service:           constraintapi.ServiceExecutor,
+				Location:          constraintapi.CallerLocationItemLease,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		})
+		if err != nil {
+			l.ReportError(err, "failed to release capacity of removed run job", logger.WithErrorReportTags(map[string]string{
+				"account_id":  accountID.String(),
+				"lease_id":    lease.LeaseID.String(),
+				"function_id": opts.Metadata.ID.FunctionID.String(),
+			}))
+		}
+	})
 }
 
 func (e *executor) finalizeEvents(ctx context.Context, opts execution.FinalizeOpts, extraEvents []event.Event) error {

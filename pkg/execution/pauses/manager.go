@@ -74,7 +74,7 @@ func NewManager(buf Bufferer, bs BlockStore, opts ...ManagerOpt) Manager {
 
 // NewPauseStoreManager creates a pause manager using PauseStore with the given redis clients.
 func NewPauseStoreManager(unsharded *redis_state.UnshardedClient, opts ...ManagerOpt) Manager {
-	pauseStore := redis_state.NewPauseStore(unsharded)
+	pauseStore := redis_state.NewPauseStore(unsharded.Pauses())
 	return NewManager(StateBufferer(pauseStore), nil, opts...)
 }
 

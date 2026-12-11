@@ -191,7 +191,7 @@ func TestHandleInvokeFinishResumes(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(rc.Close)
 			unsharded := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-			pauseStore := redis_state.NewPauseStore(unsharded)
+			pauseStore := redis_state.NewPauseStore(unsharded.Pauses())
 			mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(redis_state.NewShardedClient(redis_state.ShardedClientOpts{
 				UnshardedClient: unsharded, FunctionRunStateClient: rc, BatchClient: rc,
 				StateDefaultKey: redis_state.StateDefaultKey, QueueDefaultKey: redis_state.QueueDefaultKey, FnRunIsSharded: redis_state.AlwaysShardOnRun,

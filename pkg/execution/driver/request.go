@@ -15,6 +15,8 @@ type sdkRequestIDCtxKey struct{}
 
 type sdkJobIDCtxKey struct{}
 
+type sdkObjectCtxKey struct{}
+
 // DispatchRequestID is the single source of truth for the per-dispatch
 // GenerationID the executor stamps on outbound SDK requests.
 func DispatchRequestID(ts time.Time, jobID string, generationID int) ulid.ULID {
@@ -45,6 +47,19 @@ func JobIDFromContext(ctx context.Context) string {
 // executor that handles the inbox opcodes behind step.subscribe.
 const CapabilitySubscribe = "subscribe"
 
+// WithObject stores the object block for one SDK request.  MarshalV1 copies it
+// onto SDKRequest.Object.
+func WithObject(ctx context.Context, object *SDKObjectRequest) context.Context {
+	return context.WithValue(ctx, sdkObjectCtxKey{}, object)
+}
+
+// ObjectFromContext returns the object block for this SDK request.  it is nil
+// for a function without an object.
+func ObjectFromContext(ctx context.Context) *SDKObjectRequest {
+	object, _ := ctx.Value(sdkObjectCtxKey{}).(*SDKObjectRequest)
+	return object
+}
+
 type SDKRequest struct {
 	Event   map[string]any   `json:"event"`
 	Events  []map[string]any `json:"events"`
@@ -52,6 +67,10 @@ type SDKRequest struct {
 
 	// For the "defer" opcodes
 	Defers map[string]SDKDeferEntry `json:"defers"`
+
+	// Object is set for object functions only.  the SDK fails the run when an
+	// object function gets a request without it.
+	Object *SDKObjectRequest `json:"object,omitempty"`
 
 	Context *SDKRequestContext `json:"ctx"`
 	// Version indicates the version used to manage the SDK request context.
@@ -74,6 +93,35 @@ type SDKDeferEntry struct {
 	// run. Aborting a deferred run simply will mean no run will ever exist
 	// (e.g. no run ID).
 	Abortable bool `json:"abortable"`
+}
+
+// SDKObjectRequest carries the committed object state and the input that woke
+// the run.  it is resent on every re-entry of the run, like the step memo.
+type SDKObjectRequest struct {
+	// State is null until the first commit.
+	State json.RawMessage `json:"state"`
+	// Card is the committed status card, omitted when unset.
+	Card    json.RawMessage           `json:"card,omitempty"`
+	Version int64                     `json:"version"`
+	Scope   string                    `json:"scope,omitempty"`
+	Key     string                    `json:"key"`
+	Input   SDKObjectInput            `json:"input"`
+	Inboxes map[string]SDKObjectInbox `json:"inboxes,omitempty"`
+}
+
+// SDKObjectInbox says how many events one inbox gives the run.  the SDK
+// fetches the events from the inbox API.
+type SDKObjectInbox struct {
+	Count int `json:"count"`
+}
+
+// SDKObjectInput says why the run was invoked.  Kind is one of the objects
+// package input constants, "event", "subscription", "wake", or "tick".  ID
+// is the subscription id or the wake id for those two kinds and empty
+// otherwise.
+type SDKObjectInput struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
 }
 
 type SDKRequestContext struct {

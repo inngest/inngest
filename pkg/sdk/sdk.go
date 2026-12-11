@@ -101,12 +101,16 @@ const (
 	InBandSyncV1 string = "v1"
 	TrustProbeV1 string = "v1"
 	ConnectV1    string = "v1"
+	ObjectV1     string = "v1"
 )
 
 type Capabilities struct {
 	InBandSync string `json:"in_band_sync"`
 	TrustProbe string `json:"trust_probe"`
 	Connect    string `json:"connect"`
+	// Object is set when the SDK can run object functions.  a function with an
+	// object block is rejected at sync when this is empty.
+	Object string `json:"object"`
 }
 
 type Headers struct {

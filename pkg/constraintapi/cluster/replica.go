@@ -69,6 +69,9 @@ type replica struct {
 	tail    *tail
 
 	kick chan struct{}
+	// moving lets one movePrimary run at a time, so a move that gives up
+	// can't reopen writes under another.
+	moving chan struct{}
 }
 
 func newReplica(n *Node, shard int, version uint64, row ShardRow) (*replica, error) {
@@ -81,6 +84,7 @@ func newReplica(n *Node, shard int, version uint64, row ShardRow) (*replica, err
 		nonce:   row.Nonce,
 		tail:    newTail(n.cfg.TailBytes, n.cfg.TailWindow),
 		kick:    make(chan struct{}, 1),
+		moving:  make(chan struct{}, 1),
 	}
 	mgr, err := n.newManager(shard, row.Nonce)
 	if err != nil {
@@ -744,6 +748,13 @@ func (r *replica) acceptHello(h Hello, s Stream) {
 // has the most.  it stops accepting requests, waits until that follower has
 // every record, and proposes MovePrimary.
 func (r *replica) movePrimary(ctx context.Context) error {
+	select {
+	case r.moving <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-r.moving }()
+
 	cfg := &r.n.cfg
 	r.mu.Lock()
 	rp := r.rep
@@ -752,6 +763,9 @@ func (r *replica) movePrimary(ctx context.Context) error {
 		return nil
 	}
 	r.open.Store(false)
+	// turn away requests that got the manager before the seat closed.  under
+	// mu, so a later term's SetLog always lifts it.
+	rp.mgr.Fence()
 	r.mu.Unlock()
 
 	moved := false
@@ -761,14 +775,13 @@ func (r *replica) movePrimary(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		if r.mode == modePrimary && r.rep == rp {
+			rp.mgr.Unfence()
 			r.open.Store(true)
 		}
 		r.mu.Unlock()
 	}()
 
-	// a request that got the manager before the seat closed can still
-	// append.  the move goes on once the log is quiet and the target has
-	// all of it, twice in a row.
+	// the move goes on once the target has all of the log, twice in a row.
 pick:
 	for {
 		var target string
@@ -776,6 +789,14 @@ pick:
 		quiet := 0
 		noFollower := time.Now().Add(2 * cfg.AckTimeout)
 		for quiet < 2 {
+			// releases don't wake the drain loop, so ship the log first.
+			if err := rp.flush(ctx); err != nil {
+				if errors.Is(err, ErrNotPrimary) {
+					moved = true
+					return nil
+				}
+				return err
+			}
 			node, caughtUp, last := rp.best()
 			switch {
 			case node == "" && time.Now().After(noFollower):

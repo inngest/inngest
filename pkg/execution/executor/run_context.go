@@ -25,6 +25,9 @@ type runInstance struct {
 	edge       inngest.Edge
 	resp       *state.DriverResponse
 	httpClient exechttp.RequestExecutor
+	// object is what objectRequest found for this request of an object run.  the
+	// ObjectReturn handler reads it.  it is zero for any other function.
+	object     objectRequestInfo
 	stackIndex int
 	requestID  string
 	jobID      string
