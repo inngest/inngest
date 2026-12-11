@@ -1223,6 +1223,13 @@ func (e *executor) schedule(
 
 	skipReason = e.checkExecutionCap(ctx, req)
 
+	// A draining function skips every new run.  Decide that before handling
+	// singletons: in cancel mode that releases the lock and cancels the current
+	// run, which would then be left without a replacement.
+	if skipReason == enums.SkipReasonNone && draining {
+		skipReason = enums.SkipReasonFunctionDrained
+	}
+
 	//
 	// Create singleton information and try to handle it prior to creating state.
 	//
