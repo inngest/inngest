@@ -63,10 +63,10 @@ func (f *faultColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteK
 }
 
 func (f *faultColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error {
-	if f.failPutBatch.Load() && (len(batch.Items) > 0 || len(batch.ShallowItems) > 0 || len(batch.ReadyPtrs) > 0 || len(batch.ReadyScopes) > 0) {
+	if f.failPutBatch.Load() && (len(batch.Items) > 0 || len(batch.ShallowItems) > 0 || len(batch.ReadyPtrs) > 0 || len(batch.ReadyScopes) > 0 || len(batch.Runs) > 0 || len(batch.UpdateRuns) > 0 || len(batch.PendingFinalizes) > 0) {
 		return errSimInjectedColdIdx
 	}
-	if f.failMarkDeleted.Load() && (len(batch.RetireItemKeys) > 0 || len(batch.RetireShallowKeys) > 0 || len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0) {
+	if f.failMarkDeleted.Load() && (len(batch.RetireItemKeys) > 0 || len(batch.RetireShallowKeys) > 0 || len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0 || len(batch.UpdateRuns) > 0 || len(batch.RetireRuns) > 0 || len(batch.RetirePendingFinalizes) > 0) {
 		return errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.WriteSpillBatch(spillEpoch, batch)
@@ -98,6 +98,76 @@ func (f *faultColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtr
 		return errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.DeleteReadyKeys(maxEpoch, ptrKeys, scopeKeys)
+}
+
+func (f *faultColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error {
+	if f.failDeleteKeys.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.DeleteRunKeys(maxSpillEpoch, keys)
+}
+
+func (f *faultColdIndex) GetColdRun(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) (ColdRunMeta, bool, error) {
+	if f.failGetItem.Load() {
+		return ColdRunMeta{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetColdRun(groupID, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) GetColdSingletonLock(scopeL4, keyHash [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([16]byte, bool, error) {
+	if f.failGetItem.Load() {
+		return [16]byte{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetColdSingletonLock(scopeL4, keyHash, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) GetColdRunByItem(itemIDHash queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([16]byte, bool, error) {
+	if f.failGetItem.Load() {
+		return [16]byte{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetColdRunByItem(itemIDHash, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) GetColdPendingFinalize(enqueueLSN uint64, groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error) {
+	if f.failGetItem.Load() {
+		return ColdPendingFinalize{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetColdPendingFinalize(enqueueLSN, groupID, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) GetColdPendingFinalizeByItemKey(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error) {
+	if f.failGetItem.Load() {
+		return ColdPendingFinalize{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetColdPendingFinalizeByItemKey(itemKey, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByPointerListResult, error) {
+	if f.failGetItem.Load() {
+		return ColdRunByPointerListResult{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ListColdRunsByPointer(opts, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByScopeTSListResult, error) {
+	if f.failGetItem.Load() {
+		return ColdRunByScopeTSListResult{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ListColdRunsByScopeTS(opts, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunListAllResult, error) {
+	if f.failGetItem.Load() {
+		return ColdRunListAllResult{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ListColdRunsAll(opts, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	if f.failGetItem.Load() {
+		return ColdPendingFinalizeListResult{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ListColdPendingFinalizes(opts, maxValidEpoch, aborted)
 }
 
 func (f *faultColdIndex) ScrubStep(

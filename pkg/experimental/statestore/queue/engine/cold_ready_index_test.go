@@ -3,11 +3,9 @@ package engine
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -684,59 +682,43 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 }
 
 func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
-	// 1. 'p' v1 (74 B) and v2 (82 B with ShallowTombSafeLSN) decode cleanly.
-	t.Run("PtrMetaV1AndV2Decode", func(t *testing.T) {
+	// 1. 'p' V1 (82 B with ShallowTombSafeLSN) encode/decode and corruption rejection.
+	t.Run("PtrMetaV1EncodeDecodeAndGuards", func(t *testing.T) {
 		ptr := makeTestPointerKey(1, 2, 3, 500, 1, 1, 1)
 		ph := ptr.PointerHash()
 
-		// Synthesize legacy 74-byte v1 'p' value.
-		var v1 [coldIdxPtrLiveValLenV1]byte
-		v1[0] = coldIdxPtrFlagParked | (uint8(ColdStorageTierPebble) << coldIdxPtrFlagTierShift)
-		v1[1] = coldIdxPtrValVersionV1
-		binary.LittleEndian.PutUint64(v1[2:10], 7)
-		binary.LittleEndian.PutUint64(v1[10:18], 2)
-		binary.LittleEndian.PutUint64(v1[18:26], 1000)
-		binary.LittleEndian.PutUint64(v1[58:66], 512)
-		m1, err := decodeColdIdxPtrVal(ph, 4, v1[:])
-		require.NoError(t, err)
-		require.True(t, m1.Parked)
-		require.Equal(t, ColdStorageTierPebble, m1.StorageTier)
-		require.Equal(t, int64(7), m1.ColdCount)
-		require.Equal(t, int64(2), m1.ColdWheelCount)
-		require.Equal(t, int64(512), m1.ShallowFIFOBytes)
-		require.Equal(t, uint64(0), m1.ShallowTombSafeLSN)
-
-		// Encode and decode v2 (82 B) with non-zero ShallowTombSafeLSN.
-		m1.ShallowTombSafeLSN = 98765
-		var v2 [coldIdxPtrLiveValLen]byte
-		enc := encodeColdIdxPtrVal(&v2, &m1)
+		m1 := ColdPointerMeta{
+			PointerHash:        ph,
+			Parked:             true,
+			StorageTier:        ColdStorageTierPebble,
+			ColdCount:          7,
+			ColdWheelCount:     2,
+			ColdFloorMS:        1000,
+			ShallowFIFOBytes:   512,
+			ShallowTombSafeLSN: 98765,
+			SpillEpoch:         4,
+		}
+		var v1 [coldIdxPtrLiveValLen]byte
+		enc := encodeColdIdxPtrVal(&v1, &m1)
 		require.Len(t, enc, coldIdxPtrLiveValLen)
 		require.Equal(t, coldIdxPtrValVersion, enc[1])
 		m2, err := decodeColdIdxPtrVal(ph, 4, enc)
 		require.NoError(t, err)
 		require.Equal(t, m1, m2)
 
-		// Corrupt length / version / cross-version length / reserved flag bits rejected.
+		// Corrupt length / unknown version / reserved flag bits rejected.
 		_, err = decodeColdIdxPtrVal(ph, 4, v1[:70])
 		require.ErrorIs(t, err, ErrColdIndexCorrupt)
-		badVer := v2
+		_, err = decodeColdIdxPtrVal(ph, 4, v1[:74])
+		require.ErrorIs(t, err, ErrColdIndexCorrupt)
+		badVer := v1
 		badVer[1] = 99
 		_, err = decodeColdIdxPtrVal(ph, 4, badVer[:])
 		require.ErrorIs(t, err, ErrColdIndexCorrupt)
 
-		// Cross-version length mismatches: v1 header with 82B body and v2 header with 74B body.
-		v1Long := v2
-		v1Long[1] = coldIdxPtrValVersionV1
-		_, err = decodeColdIdxPtrVal(ph, 4, v1Long[:])
-		require.ErrorIs(t, err, ErrColdIndexCorrupt)
-		v2Short := v1
-		v2Short[1] = coldIdxPtrValVersion
-		_, err = decodeColdIdxPtrVal(ph, 4, v2Short[:])
-		require.ErrorIs(t, err, ErrColdIndexCorrupt)
-
 		// Reserved upper flag bits and delete bit on live 'p', plus extra bits on 1-byte 'p' delete marker.
 		for _, badFlags := range []byte{0x20, 0x40, 0x80, coldIdxPtrFlagDeleted} {
-			badLive := v2
+			badLive := v1
 			badLive[0] = badFlags
 			_, err = decodeColdIdxPtrVal(ph, 4, badLive[:])
 			require.ErrorIs(t, err, ErrColdIndexCorrupt)
@@ -783,45 +765,44 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 		require.True(t, isDel)
 	})
 
-	// 2. 'b' cut binding v1 (32 B), v2 (48 B), v3 (64 B), v4 (88 B) decode and validation.
-	t.Run("CutBindingV1ToV4DecodeAndValidation", func(t *testing.T) {
+	// 2. 'b' cut binding V1 (152 B) encode/decode, width guard, and count validation.
+	t.Run("CutBindingV1DecodeAndValidation", func(t *testing.T) {
 		var cutID [16]byte
 		copy(cutID[:], "cut-id-123456789")
+		var runDigest [16]byte
+		copy(runDigest[:], "run-digest-12345")
 		full := ColdCheckpointCutBinding{
-			CutEpoch:                12,
-			CheckpointLSN:           5000,
-			EvictedPtrCount:         10,
-			EvictedItemCount:        100,
-			EvictedWheelCount:       20,
-			ShallowFIFOPtrCount:     6,
-			ShallowFIFOItemCount:    60,
-			CutID:                   cutID,
-			EvictedReadyPtrCount:    7,
-			EvictedShallowPtrCount:  4,
-			EvictedShallowItemCount: 40,
+			CutEpoch:                   12,
+			CheckpointLSN:              5000,
+			EvictedPtrCount:            10,
+			EvictedItemCount:           100,
+			EvictedWheelCount:          20,
+			ShallowFIFOPtrCount:        6,
+			ShallowFIFOItemCount:       60,
+			CutID:                      cutID,
+			EvictedReadyPtrCount:       7,
+			EvictedShallowPtrCount:     4,
+			EvictedShallowItemCount:    40,
+			EvictedRunCount:            5,
+			EvictedRunItemCount:        15,
+			EvictedRunFOECount:         3,
+			EvictedRunUnfinalizedCount: 2,
+			EvictedSingletonLockCount:  4,
+			EvictedPendingFinCount:     1,
+			EvictedRunDigest:           runDigest,
 		}
 		var raw [coldIdxCutBindingValLen]byte
 		encodeColdIdxCutBindingVal(&raw, full)
 
-		bV1, err := decodeColdIdxCutBindingVal(12, raw[:coldIdxCutBindingValLenV1])
+		got, err := decodeColdIdxCutBindingVal(12, raw[:])
 		require.NoError(t, err)
-		require.Equal(t, int64(10), bV1.EvictedPtrCount)
-		require.Equal(t, int64(0), bV1.ShallowFIFOPtrCount)
-		require.Equal(t, int64(0), bV1.EvictedReadyPtrCount)
+		require.Equal(t, full, got)
 
-		bV2, err := decodeColdIdxCutBindingVal(12, raw[:coldIdxCutBindingValLenV2])
-		require.NoError(t, err)
-		require.Equal(t, int64(6), bV2.ShallowFIFOPtrCount)
-		require.Equal(t, [16]byte{}, bV2.CutID)
-
-		bV3, err := decodeColdIdxCutBindingVal(12, raw[:coldIdxCutBindingValLenV3])
-		require.NoError(t, err)
-		require.Equal(t, cutID, bV3.CutID)
-		require.Equal(t, int64(0), bV3.EvictedReadyPtrCount)
-
-		bV4, err := decodeColdIdxCutBindingVal(12, raw[:coldIdxCutBindingValLen])
-		require.NoError(t, err)
-		require.Equal(t, full, bV4)
+		// Wrong widths rejected as corrupt.
+		for _, badLen := range []int{0, 32, 48, 64, 88, 151} {
+			_, err = decodeColdIdxCutBindingVal(12, raw[:badLen])
+			require.ErrorIs(t, err, ErrColdIndexCorrupt)
+		}
 
 		// Invalid counts rejected on RecordCheckpointCut (ErrColdIndexInvalidArg)
 		// and decodeColdIdxCutBindingVal (ErrColdIndexCorrupt).
@@ -850,8 +831,7 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 			require.ErrorIs(t, decErr, ErrColdIndexCorrupt)
 		}
 
-		// Exact disjoint boundary (EvictedWheelCount + EvictedShallowItemCount == EvictedItemCount) succeeds,
-		// and PebbleColdIndex.RecordCheckpointCut bumps persisted formatVersion to v3.
+		// Exact disjoint boundary (EvictedWheelCount + EvictedShallowItemCount == EvictedItemCount) succeeds.
 		exactDisjoint := ColdCheckpointCutBinding{
 			CutEpoch:                2,
 			CheckpointLSN:           200,
@@ -863,22 +843,22 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 		}
 		require.NoError(t, mem.RecordCheckpointCut(exactDisjoint))
 		require.NoError(t, peb.RecordCheckpointCut(exactDisjoint))
-		require.Equal(t, coldIdxFormatV3, peb.formatVersion)
+		require.Equal(t, coldIdxFormatV1, peb.formatVersion)
 		require.NoError(t, peb.Flush(context.Background()))
 		require.NoError(t, peb.Close())
 
 		pebReopened, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: "/cut-val", FS: pebFS})
 		require.NoError(t, err)
 		defer func() { _ = pebReopened.Close() }()
-		require.Equal(t, coldIdxFormatV3, pebReopened.formatVersion)
+		require.Equal(t, coldIdxFormatV1, pebReopened.formatVersion)
 		gotCut, ok, err := pebReopened.GetCheckpointCut(2)
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, exactDisjoint, gotCut)
 	})
 
-	// 3. MemColdIndex v4 snapshot export/install round-trip + v1/v2/v3 compatibility + Wipe/Quarantine clearing.
-	t.Run("MemColdIndex_V4SnapshotRoundTripAndCleanup", func(t *testing.T) {
+	// 3. MemColdIndex V1 snapshot export/install round-trip + Wipe/Quarantine clearing.
+	t.Run("MemColdIndex_V1SnapshotRoundTripAndCleanup", func(t *testing.T) {
 		src := NewMemColdIndex()
 		defer func() { _ = src.Close() }()
 
@@ -904,13 +884,12 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 			RetireReadyScopeKeys: []ColdReadyScopeKey{{MinAtMS: 2000, ScopeL4: ptr2.Scope.L4}},
 		}))
 
-		// First pin with empty cutBindings -> still v4 because readyPtrs/readyScopes are non-empty.
 		pinEmptyB, filesEmptyB, unpinEmptyB, err := src.PinSnapshotWithHandle()
 		require.NoError(t, err)
 		rawEmptyB := make([]byte, filesEmptyB[0].Size)
 		_, rErr := src.ReadSnapshotChunkForPin(pinEmptyB, filesEmptyB[0].Name, 0, rawEmptyB)
 		require.True(t, rErr == nil || rErr == io.EOF)
-		require.Equal(t, memColdIndexSnapVersionV4, rawEmptyB[4])
+		require.Equal(t, memColdIndexSnapVersionV1, rawEmptyB[4])
 
 		dst1 := NewMemColdIndex()
 		defer func() { _ = dst1.Close() }()
@@ -924,7 +903,7 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 		require.Len(t, gotRes1.Candidates, 1)
 		require.Equal(t, ptr1, gotRes1.Candidates[0].Pointer)
 
-		// Now add cutBinding + scrub sealing, pin v4 again, and transfer to dst2.
+		// Now add cutBinding + scrub sealing, pin again, and transfer to dst2.
 		cut := ColdCheckpointCutBinding{
 			CutEpoch:                2,
 			CheckpointLSN:           900,
@@ -956,15 +935,15 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, uint64(42), gotPM.ShallowTombSafeLSN)
 
-		// Installing a v1 snapshot onto dst2 must clear 's' and 'r' via WipeForInstall.
-		v1Src := NewMemColdIndex()
-		defer func() { _ = v1Src.Close() }()
-		e1 := makeTestColdEntry("v1-only", 1, 10, 1000, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
-		require.NoError(t, v1Src.PutBatch(1, []ColdIndexEntry{e1}))
-		pinV1, filesV1, unpinV1, err := v1Src.PinSnapshotWithHandle()
+		// Installing an item-only snapshot onto dst2 must clear 's' and 'r' via WipeForInstall.
+		itemOnlySrc := NewMemColdIndex()
+		defer func() { _ = itemOnlySrc.Close() }()
+		e1 := makeTestColdEntry("item-only", 1, 10, 1000, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+		require.NoError(t, itemOnlySrc.PutBatch(1, []ColdIndexEntry{e1}))
+		pinItemOnly, filesItemOnly, unpinItemOnly, err := itemOnlySrc.PinSnapshotWithHandle()
 		require.NoError(t, err)
-		transferColdIdxSnapshot(t, v1Src, pinV1, filesV1, dst2)
-		unpinV1()
+		transferColdIdxSnapshot(t, itemOnlySrc, pinItemOnly, filesItemOnly, dst2)
+		unpinItemOnly()
 
 		afterWipe, err := dst2.ScanReadyCandidates(ColdReadyScanOptions{
 			MaxScopes: 4, MaxPointersPerScope: 4, MaxTotalPointers: 4, MaxPhysicalKeys: 64,
@@ -984,20 +963,16 @@ func TestColdIndexReady_WireCompatibilityAndMemSnapshots(t *testing.T) {
 	})
 }
 
-func TestColdIndexReady_PebbleMigrationV1V2ToV3AndDowngradeGuard(t *testing.T) {
+func TestColdIndexReady_PebbleV1FormatAndUnknownVersionGuard(t *testing.T) {
 	ctx := context.Background()
-
-	// Build a genuine v2 Pebble directory ("statestore.queue.coldidx/v2") containing
-	// 'i', 'g', 'h', v1-format 74 B 'p', 'q', 64 B 'b', and non-zero ScrubSealedEpoch,
-	// then open it with current v3 OpenPebbleColdIndex.
-	dir := filepath.Join(t.TempDir(), "pebble-v2-to-v3")
+	dir := filepath.Join(t.TempDir(), "pebble-v1-guards")
 	ptr := makeTestPointerKey(1, 2, 3, 700, 1, 2, 3)
 	ph := ptr.PointerHash()
-	e1 := makeTestColdEntry("v2-item", 1, 10, 1000, 5, 5, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
-	q1 := makeTestShallowItem(ptr, coldqueue.LaneNormal, "v2-shallow", 10, 1500, 6, 6, "v2-pl")
+	e1 := makeTestColdEntry("v1-item", 1, 10, 1000, 5, 5, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+	q1 := makeTestShallowItem(ptr, coldqueue.LaneNormal, "v1-shallow", 10, 1500, 6, 6, "v1-pl")
 	var cutID [16]byte
-	copy(cutID[:], "v2-cut-binding!!")
-	v2Cut := ColdCheckpointCutBinding{
+	copy(cutID[:], "v1-cut-binding!!")
+	cut := ColdCheckpointCutBinding{
 		CutEpoch:             3,
 		CheckpointLSN:        400,
 		EvictedPtrCount:      1,
@@ -1008,125 +983,83 @@ func TestColdIndexReady_PebbleMigrationV1V2ToV3AndDowngradeGuard(t *testing.T) {
 		CutID:                cutID,
 	}
 
-	v2DB, err := pebble.Open(dir, &pebble.Options{
-		Comparer:           coldIndexComparerV2,
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+	require.NoError(t, err)
+	require.NoError(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+		Items:        []ColdIndexEntry{e1},
+		PtrMetas:     []ColdPointerMeta{{Pointer: ptr, ColdCount: 2, ColdFloorMS: 1500, StorageTier: ColdStorageTierPebble, ShallowFIFOBytes: 96, ShallowTombSafeLSN: 555}},
+		ShallowItems: []ShallowFIFOItem{q1},
+		ReadyPtrs:    []ColdReadyPtrEntry{{ScopeL4: ptr.Scope.L4, MinAtMS: 1500, PointerHash: ph, ColdCount: 2}},
+		ReadyScopes:  []ColdReadyScopeEntry{{Scope: ptr.Scope, MinAtMS: 1500}},
+	}))
+	require.NoError(t, idx.RecordCheckpointCut(cut))
+	require.NoError(t, idx.Flush(ctx))
+	require.NoError(t, idx.Close())
+
+	// Opening with a foreign comparer name must be rejected by Pebble.
+	foreignCmp := *coldIndexComparer
+	foreignCmp.Name = "statestore.queue.coldidx/v99"
+	badDB, openErr := pebble.Open(dir, &pebble.Options{
+		Comparer:           &foreignCmp,
+		DisableWAL:         true,
+		FormatMajorVersion: pebble.FormatNewest,
+		Logger:             quietColdIndexLogger{},
+	})
+	require.Error(t, openErr)
+	if badDB != nil {
+		_ = badDB.Close()
+	}
+
+	// Corrupting FormatVersion to 99 or truncating 'm' must fail with ErrColdIndexCorrupt.
+	rawDB, err := pebble.Open(dir, &pebble.Options{
+		Comparer:           coldIndexComparer,
 		DisableWAL:         true,
 		FormatMajorVersion: pebble.FormatNewest,
 		Logger:             quietColdIndexLogger{},
 	})
 	require.NoError(t, err)
-
-	var ik [coldIdxItemKeyLen]byte
-	var gk [coldIdxGroupKeyLen]byte
-	var gv [coldIdxGroupValLen]byte
-	var hk [coldIdxHashKeyLen]byte
-	var hv [coldIdxHashLiveValLen]byte
-	var pk [coldIdxPtrKeyLen]byte
-	var qk [coldIdxQueueKeyLen]byte
-	var bk [coldIdxCutBindingKeyLen]byte
-	var bvFull [coldIdxCutBindingValLen]byte
-	var mBuf [coldIdxMetaValLenV2]byte
-
-	encodeColdIdxItemKey(&ik, e1.ItemIDHash, 3)
-	encodeColdIdxGroupKey(&gk, e1.GroupID, e1.ItemIDHash, 3)
-	encodeColdIdxGroupVal(&gv, &e1)
-	encodeColdIdxHashKey(&hk, ph, 3)
-	encodeColdIdxPtrKey(&pk, ptr.Scope.L4, ph, 3)
-	encodeColdIdxQueueKey(&qk, ph, q1.Lane, q1.Item.AtMS, q1.Item.ItemIDHash, 3)
-	encodeColdIdxCutBindingKey(&bk, v2Cut.CutEpoch)
-	encodeColdIdxCutBindingVal(&bvFull, v2Cut)
-
-	// Encode legacy 74-byte v1 'p' value.
-	var pv1 [coldIdxPtrLiveValLenV1]byte
-	pv1[0] = uint8(ColdStorageTierPebble) << coldIdxPtrFlagTierShift
-	pv1[1] = coldIdxPtrValVersionV1
-	binary.LittleEndian.PutUint64(pv1[2:10], 2)
-	binary.LittleEndian.PutUint64(pv1[18:26], 1500)
-	binary.LittleEndian.PutUint64(pv1[58:66], 96)
-
-	require.NoError(t, v2DB.Set(ik[:], encodeColdIdxItemVal(nil, &e1), pebble.NoSync))
-	require.NoError(t, v2DB.Set(gk[:], gv[:], pebble.NoSync))
-	require.NoError(t, v2DB.Set(hk[:], encodeColdIdxHashVal(&hv, ptr, false), pebble.NoSync))
-	require.NoError(t, v2DB.Set(pk[:], pv1[:], pebble.NoSync))
-	require.NoError(t, v2DB.Set(qk[:], encodeColdIdxQueueLiveVal(nil, &q1.Item), pebble.NoSync))
-	require.NoError(t, v2DB.Set(bk[:], bvFull[:coldIdxCutBindingValLenV3], pebble.NoSync))
-	// Persist v2 meta with non-zero ScrubSealedEpoch = 2.
-	require.NoError(t, v2DB.Set(coldIdxMetaKey, encodeColdIdxMeta(&mBuf, 3, 3, coldIdxFormatV2, 2), pebble.NoSync))
-	require.NoError(t, v2DB.Flush())
-	require.NoError(t, v2DB.Close())
-
-	// Open v2 directory with current v3 OpenPebbleColdIndex -> read-only migration to v3!
-	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+	origMetaRaw, closer, err := rawDB.Get(coldIdxMetaKey)
 	require.NoError(t, err)
-	require.Equal(t, uint64(3), idx.MaxWrittenEpoch())
-	require.Equal(t, uint64(3), idx.CommittedEpoch())
+	origMeta := append([]byte(nil), origMetaRaw...)
+	require.NoError(t, closer.Close())
 
-	// Verify ScrubSealedEpoch=2 survived migration: writes at epoch <= 2 are rejected.
-	require.ErrorIs(t, idx.PutBatch(2, []ColdIndexEntry{e1}), ErrColdIndexInvalidArg)
+	var badMeta [coldIdxMetaValLen]byte
+	require.NoError(t, rawDB.Set(coldIdxMetaKey, encodeColdIdxMeta(&badMeta, 3, 3, 99, 0), pebble.NoSync))
+	require.NoError(t, rawDB.Flush())
+	require.NoError(t, rawDB.Close())
 
-	// Verify all migrated records ('i', 'g', 'h', v1 'p', 'q', 64 B 'b') are intact.
-	gotI, ok, err := idx.GetItem(e1.ItemIDHash, 3, nil)
+	_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+	require.ErrorIs(t, err, ErrColdIndexCorrupt)
+
+	// Restore valid V1 meta and verify full readback.
+	rawDB, err = pebble.Open(dir, &pebble.Options{
+		Comparer:           coldIndexComparer,
+		DisableWAL:         true,
+		FormatMajorVersion: pebble.FormatNewest,
+		Logger:             quietColdIndexLogger{},
+	})
 	require.NoError(t, err)
-	require.True(t, ok)
-	assertColdEntryEqual(t, e1, gotI, 3, true)
+	require.NoError(t, rawDB.Set(coldIdxMetaKey, origMeta, pebble.NoSync))
+	require.NoError(t, rawDB.Flush())
+	require.NoError(t, rawDB.Close())
 
-	gotG, err := idx.ItemsByGroup(e1.GroupID, 3, nil)
-	require.NoError(t, err)
-	require.Len(t, gotG, 1)
-
-	gotP, ok, err := idx.GetPointerMeta(ptr.Scope.L4, ph, 3, nil)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, ptr, gotP.Pointer)
-	require.Equal(t, int64(2), gotP.ColdCount)
-	require.Equal(t, uint64(0), gotP.ShallowTombSafeLSN)
-
-	gotQ, err := idx.ScanShallowFIFO(ShallowFIFOScanOptions{PointerHash: ph, Lane: coldqueue.LaneNormal, Limit: 10}, 3, nil)
-	require.NoError(t, err)
-	require.Len(t, gotQ, 1)
-	require.Equal(t, []byte("v2-pl"), gotQ[0].Item.Payload)
-
-	gotB, ok, err := idx.GetCheckpointCut(3)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, v2Cut, gotB)
-
-	// Write new v3 's'/'r' + v2 'p' records, flush, and close.
-	require.NoError(t, idx.WriteSpillBatch(4, ColdSpillBatch{
-		PtrMetas:    []ColdPointerMeta{{Pointer: ptr, ColdCount: 2, ColdFloorMS: 1500, StorageTier: ColdStorageTierPebble, ShallowFIFOBytes: 96, ShallowTombSafeLSN: 555}},
-		ReadyPtrs:   []ColdReadyPtrEntry{{ScopeL4: ptr.Scope.L4, MinAtMS: 1500, PointerHash: ph, ColdCount: 2}},
-		ReadyScopes: []ColdReadyScopeEntry{{Scope: ptr.Scope, MinAtMS: 1500}},
-	}))
-	require.NoError(t, idx.Flush(ctx))
-	require.NoError(t, idx.Close())
-
-	// Failed downgrade onto v2 and v1 comparers must be rejected BEFORE SST compaction.
-	for _, legacyCmp := range []*pebble.Comparer{coldIndexComparerV2, coldIndexComparerV1} {
-		badDB, openErr := pebble.Open(dir, &pebble.Options{
-			Comparer:           legacyCmp,
-			DisableWAL:         true,
-			FormatMajorVersion: pebble.FormatNewest,
-			Logger:             quietColdIndexLogger{},
-		})
-		require.Error(t, openErr, "downgrade to %s must be rejected", legacyCmp.Name)
-		if badDB != nil {
-			_ = badDB.Close()
-		}
-	}
-
-	// Reopen on v3 after failed downgrades and verify all data including 's'/'r' and v2 'p' remain readable.
 	reopened, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
 	require.NoError(t, err)
 	defer func() { _ = reopened.Close() }()
 
-	gotP4, ok, err := reopened.GetPointerMeta(ptr.Scope.L4, ph, 4, nil)
+	gotP, ok, err := reopened.GetPointerMeta(ptr.Scope.L4, ph, 3, nil)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, uint64(555), gotP4.ShallowTombSafeLSN)
+	require.Equal(t, uint64(555), gotP.ShallowTombSafeLSN)
+
+	gotCut, ok, err := reopened.GetCheckpointCut(3)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, cut, gotCut)
 
 	gotReady, err := reopened.ScanReadyCandidates(ColdReadyScanOptions{
 		MaxScopes: 4, MaxPointersPerScope: 4, MaxTotalPointers: 4, MaxPhysicalKeys: 32,
-	}, 4, nil)
+	}, 3, nil)
 	require.NoError(t, err)
 	require.Len(t, gotReady.Candidates, 1)
 	require.Equal(t, ptr, gotReady.Candidates[0].Pointer)
@@ -2421,203 +2354,6 @@ func TestColdIndexReady_EdgeCasesConcurrencyAndPebbleSnapshot(t *testing.T) {
 		require.Len(t, gotReady.Candidates, 1)
 		require.Equal(t, ptr1, gotReady.Candidates[0].Pointer)
 		require.Equal(t, int64(5), gotReady.Candidates[0].ColdCount)
-	})
-}
-
-type migrationFaultVFS struct {
-	vfs.FS
-	failRenameOnce   bool
-	failRenameSrc    string
-	failRenameDst    string
-	failStatPath     string
-	failStatErr      error
-	renameFaultCount int
-}
-
-func (f *migrationFaultVFS) Rename(oldname, newname string) error {
-	if f.failRenameOnce && oldname == f.failRenameSrc && newname == f.failRenameDst {
-		f.failRenameOnce = false
-		f.renameFaultCount++
-		return errors.New("injected rename fault")
-	}
-	return f.FS.Rename(oldname, newname)
-}
-
-func (f *migrationFaultVFS) Stat(name string) (vfs.FileInfo, error) {
-	if f.failStatErr != nil && name == f.failStatPath {
-		return nil, f.failStatErr
-	}
-	return f.FS.Stat(name)
-}
-
-func TestColdIndex_MigrationBackupRecoveryFaults(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("RenameFailurePreservesBackupAndNextOpenRecoversCommittedEpoch", func(t *testing.T) {
-		baseFS := vfs.NewMem()
-		const dir = "/coldidx-mig-fault"
-		bakDir := dir + ".migrate-bak"
-
-		ptr := makeTestPointerKey(1, 10, 100, 4100, 1, 1, 1)
-		ph := ptr.PointerHash()
-
-		// Create a valid Pebble DB at committed epoch 7 with ready and pointer data.
-		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		require.NoError(t, idx.WriteSpillBatch(7, ColdSpillBatch{
-			PtrMetas: []ColdPointerMeta{{
-				Pointer:            ptr,
-				ColdCount:          4,
-				ColdFloorMS:        1200,
-				StorageTier:        ColdStorageTierPebble,
-				ShallowTombSafeLSN: 77,
-			}},
-			ReadyPtrs:   []ColdReadyPtrEntry{{ScopeL4: ptr.Scope.L4, MinAtMS: 1200, PointerHash: ph, ColdCount: 4}},
-			ReadyScopes: []ColdReadyScopeEntry{{Scope: ptr.Scope, MinAtMS: 1200}},
-		}))
-		require.NoError(t, idx.RecordCommittedEpoch(7))
-		require.NoError(t, idx.Flush(ctx))
-		require.NoError(t, idx.Close())
-
-		// Simulate an interrupted migration where the live directory is absent
-		// and the valid database sits in .migrate-bak.
-		require.NoError(t, baseFS.Rename(dir, bakDir))
-
-		faultFS := &migrationFaultVFS{
-			FS:             baseFS,
-			failRenameOnce: true,
-			failRenameSrc:  bakDir,
-			failRenameDst:  dir,
-		}
-
-		// First open must propagate the rename failure rather than creating an
-		// empty live DB at epoch 0, and must leave .migrate-bak intact.
-		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            faultFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.Error(t, err)
-		require.Equal(t, 1, faultFS.renameFaultCount)
-
-		_, liveStatErr := baseFS.Stat(dir)
-		require.True(t, errors.Is(liveStatErr, os.ErrNotExist), "failed backup restore must not create an empty live directory")
-		_, bakStatErr := baseFS.Stat(bakDir)
-		require.NoError(t, bakStatErr, "migration backup must remain intact after failed restore")
-
-		// Second open (with fault cleared) must restore .migrate-bak and open at
-		// committed epoch 7 with all data intact.
-		recovered, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            faultFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		defer func() { _ = recovered.Close() }()
-
-		require.Equal(t, uint64(7), recovered.CommittedEpoch())
-		require.Equal(t, uint64(7), recovered.MaxWrittenEpoch())
-
-		gotMeta, ok, err := recovered.GetPointerMeta(ptr.Scope.L4, ph, 7, nil)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, uint64(77), gotMeta.ShallowTombSafeLSN)
-
-		gotReady, err := recovered.ScanReadyCandidates(ColdReadyScanOptions{
-			MaxScopes: 4, MaxPointersPerScope: 4, MaxTotalPointers: 4, MaxPhysicalKeys: 32,
-		}, 7, nil)
-		require.NoError(t, err)
-		require.Len(t, gotReady.Candidates, 1)
-		require.Equal(t, ptr, gotReady.Candidates[0].Pointer)
-		require.Equal(t, int64(4), gotReady.Candidates[0].ColdCount)
-
-		_, bakAfterErr := baseFS.Stat(bakDir)
-		require.True(t, errors.Is(bakAfterErr, os.ErrNotExist), "backup should be gone after clean open")
-	})
-
-	t.Run("LiveOpenFailurePreservesBackupUntilOpenSucceeds", func(t *testing.T) {
-		baseFS := vfs.NewMem()
-		const dir = "/coldidx-live-corrupt"
-		bakDir := dir + ".migrate-bak"
-
-		// Create a valid DB at committed epoch 5 and stash it temporarily.
-		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		require.NoError(t, idx.RecordCommittedEpoch(5))
-		require.NoError(t, idx.Flush(ctx))
-		require.NoError(t, idx.Close())
-		savedBak := dir + ".saved"
-		require.NoError(t, baseFS.Rename(dir, savedBak))
-
-		// Create a second live DB at dir and corrupt its MANIFEST so openDB fails,
-		// then place the valid backup at .migrate-bak alongside it.
-		liveDB, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		require.NoError(t, liveDB.Close())
-		liveNames, err := baseFS.List(dir)
-		require.NoError(t, err)
-		corruptedManifest := false
-		for _, name := range liveNames {
-			if len(name) >= len("MANIFEST-") && name[:len("MANIFEST-")] == "MANIFEST-" {
-				mf, cErr := baseFS.Create(baseFS.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
-				require.NoError(t, cErr)
-				_, wErr := mf.Write([]byte("corrupt-manifest-bytes"))
-				require.NoError(t, wErr)
-				require.NoError(t, mf.Close())
-				corruptedManifest = true
-			}
-		}
-		require.True(t, corruptedManifest, "expected MANIFEST file in live Pebble dir")
-		require.NoError(t, baseFS.Rename(savedBak, bakDir))
-
-		// Open must fail AND preserve .migrate-bak untouched.
-		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.Error(t, err)
-
-		_, bakStatErr := baseFS.Stat(bakDir)
-		require.NoError(t, bakStatErr, "backup must not be deleted when opening live dir fails")
-
-		// Non-ErrNotExist Stat error on live dir must also propagate without deleting backup.
-		statFaultFS := &migrationFaultVFS{
-			FS:           baseFS,
-			failStatPath: dir,
-			failStatErr:  errors.New("injected stat io error"),
-		}
-		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            statFaultFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.Error(t, err)
-		_, bakStatErr = baseFS.Stat(bakDir)
-		require.NoError(t, bakStatErr, "backup must not be deleted on live dir Stat error")
-
-		// Removing the broken live dir lets the next open recover .migrate-bak cleanly.
-		require.NoError(t, baseFS.RemoveAll(dir))
-		recovered, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           dir,
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		defer func() { _ = recovered.Close() }()
-		require.Equal(t, uint64(5), recovered.CommittedEpoch())
 	})
 }
 

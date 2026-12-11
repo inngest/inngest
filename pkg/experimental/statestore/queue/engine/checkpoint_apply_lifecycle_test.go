@@ -917,13 +917,20 @@ func buildMemColdIndexSnapBlob(ver uint8, maxWritten, committed, scrubSealed uin
 	buf = binary.LittleEndian.AppendUint64(buf, committed)
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // items
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // groups
-	if ver >= memColdIndexSnapVersionV2 {
-		buf = binary.LittleEndian.AppendUint64(buf, scrubSealed)
-		buf = binary.LittleEndian.AppendUint32(buf, 0) // hashes
-		buf = binary.LittleEndian.AppendUint32(buf, 0) // ptrMetas
-		buf = binary.LittleEndian.AppendUint32(buf, 0) // shallow
-		buf = append(buf, cutBindingSection...)
-	}
+	buf = binary.LittleEndian.AppendUint64(buf, scrubSealed)
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // hashes
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // ptrMetas
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // shallow
+	buf = append(buf, cutBindingSection...)
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // readyPtrs
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // readyScopes
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // runs
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // singletonLocks
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // runItems
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // runPtrs
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // runScopeTS
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // pendingFins
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // pendingFinItems
 	sum := crc32.Checksum(buf, memColdIndexCRC32Table)
 	buf = binary.LittleEndian.AppendUint32(buf, sum)
 	return buf
@@ -942,118 +949,8 @@ func installMemColdIndexBlob(idx *MemColdIndex, blob []byte) error {
 	return idx.CommitSnapshotInstall()
 }
 
-func TestColdIndex_MemSnapshotCutBindingCompatV2AndV3(t *testing.T) {
-	t.Run("LegacyV2_32ByteBindings", func(t *testing.T) {
-		var sec []byte
-		sec = binary.LittleEndian.AppendUint32(sec, 2)
-		appendV1 := func(ep, lsn uint64, ptrs, items, wheel int64) {
-			sec = binary.LittleEndian.AppendUint64(sec, ep)
-			sec = binary.LittleEndian.AppendUint64(sec, lsn)
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(ptrs))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(items))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(wheel))
-		}
-		appendV1(3, 100, 2, 5, 1)
-		appendV1(7, 250, 4, 9, 3)
-
-		blob := buildMemColdIndexSnapBlob(memColdIndexSnapVersionV2, 7, 7, 2, sec)
-		dst := NewMemColdIndex()
-		defer func() { _ = dst.Close() }()
-		require.NoError(t, installMemColdIndexBlob(dst, blob))
-
-		b1, ok, err := dst.GetCheckpointCut(3)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, ColdCheckpointCutBinding{
-			CutEpoch:          3,
-			CheckpointLSN:     100,
-			EvictedPtrCount:   2,
-			EvictedItemCount:  5,
-			EvictedWheelCount: 1,
-		}, b1)
-
-		b2, ok, err := dst.GetCheckpointCut(7)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, ColdCheckpointCutBinding{
-			CutEpoch:          7,
-			CheckpointLSN:     250,
-			EvictedPtrCount:   4,
-			EvictedItemCount:  9,
-			EvictedWheelCount: 3,
-		}, b2)
-	})
-
-	t.Run("LegacyV2_48ByteBindings", func(t *testing.T) {
-		var sec []byte
-		sec = binary.LittleEndian.AppendUint32(sec, 2)
-		appendV2 := func(ep, lsn uint64, ptrs, items, wheel, sPtrs, sItems int64) {
-			sec = binary.LittleEndian.AppendUint64(sec, ep)
-			sec = binary.LittleEndian.AppendUint64(sec, lsn)
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(ptrs))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(items))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(wheel))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(sPtrs))
-			sec = binary.LittleEndian.AppendUint64(sec, uint64(sItems))
-		}
-		appendV2(4, 120, 1, 3, 2, 5, 11)
-		appendV2(8, 300, 0, 0, 0, 2, 6)
-
-		blob := buildMemColdIndexSnapBlob(memColdIndexSnapVersionV2, 8, 8, 1, sec)
-		dst := NewMemColdIndex()
-		defer func() { _ = dst.Close() }()
-		require.NoError(t, installMemColdIndexBlob(dst, blob))
-
-		b1, ok, err := dst.GetCheckpointCut(4)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, ColdCheckpointCutBinding{
-			CutEpoch:             4,
-			CheckpointLSN:        120,
-			EvictedPtrCount:      1,
-			EvictedItemCount:     3,
-			EvictedWheelCount:    2,
-			ShallowFIFOPtrCount:  5,
-			ShallowFIFOItemCount: 11,
-		}, b1)
-
-		b2, ok, err := dst.GetCheckpointCut(8)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, ColdCheckpointCutBinding{
-			CutEpoch:             8,
-			CheckpointLSN:        300,
-			ShallowFIFOPtrCount:  2,
-			ShallowFIFOItemCount: 6,
-		}, b2)
-	})
-
-	t.Run("LegacyV2_ZeroAndTruncatedBindings", func(t *testing.T) {
-		// Zero bindings under v2 decodes cleanly.
-		zeroSec := binary.LittleEndian.AppendUint32(nil, 0)
-		dstZero := NewMemColdIndex()
-		defer func() { _ = dstZero.Close() }()
-		require.NoError(t, installMemColdIndexBlob(dstZero, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV2, 2, 2, 0, zeroSec)))
-
-		// Truncated v2 cut binding record must fail with ErrColdIndexCorrupt.
-		truncSec := binary.LittleEndian.AppendUint32(nil, 1)
-		truncSec = append(truncSec, make([]byte, 20)...)
-		dstTrunc := NewMemColdIndex()
-		defer func() { _ = dstTrunc.Close() }()
-		err := installMemColdIndexBlob(dstTrunc, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV2, 2, 2, 0, truncSec))
-		require.ErrorIs(t, err, ErrColdIndexCorrupt)
-
-		// Wrong width (64-byte binding under v2) must also fail with ErrColdIndexCorrupt.
-		wrongWidthSec := binary.LittleEndian.AppendUint32(nil, 1)
-		wrongWidthSec = binary.LittleEndian.AppendUint64(wrongWidthSec, 5)
-		wrongWidthSec = append(wrongWidthSec, make([]byte, coldIdxCutBindingValLen)...)
-		dstWrong := NewMemColdIndex()
-		defer func() { _ = dstWrong.Close() }()
-		err = installMemColdIndexBlob(dstWrong, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV2, 5, 5, 0, wrongWidthSec))
-		require.ErrorIs(t, err, ErrColdIndexCorrupt)
-	})
-
-	t.Run("V3_LengthPrefixedWithCutIDRoundTrip", func(t *testing.T) {
+func TestColdIndex_MemSnapshotCutBindingFormatValidation(t *testing.T) {
+	t.Run("LengthPrefixedWithCutIDRoundTrip", func(t *testing.T) {
 		src := NewMemColdIndex()
 		defer func() { _ = src.Close() }()
 
@@ -1099,7 +996,7 @@ func TestColdIndex_MemSnapshotCutBindingCompatV2AndV3(t *testing.T) {
 			}
 		}
 		require.Equal(t, files[0].Size, off)
-		require.Equal(t, memColdIndexSnapVersionV3, raw[4], fmt.Sprintf("expected v3 header version, got %d", raw[4]))
+		require.Equal(t, memColdIndexSnapVersionV1, raw[4], fmt.Sprintf("expected v1 header version, got %d", raw[4]))
 
 		dst := NewMemColdIndex()
 		defer func() { _ = dst.Close() }()
@@ -1115,15 +1012,31 @@ func TestColdIndex_MemSnapshotCutBindingCompatV2AndV3(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, want2, got2)
 
-		// Truncated v3 length-prefixed binding must be rejected with ErrColdIndexCorrupt.
-		var truncV3 []byte
-		truncV3 = binary.LittleEndian.AppendUint32(truncV3, 1)
-		truncV3 = binary.LittleEndian.AppendUint64(truncV3, 5)
-		truncV3 = binary.LittleEndian.AppendUint32(truncV3, coldIdxCutBindingValLen)
-		truncV3 = append(truncV3, make([]byte, 10)...)
+		// Truncated length-prefixed binding must be rejected with ErrColdIndexCorrupt.
+		var trunc []byte
+		trunc = binary.LittleEndian.AppendUint32(trunc, 1)
+		trunc = binary.LittleEndian.AppendUint64(trunc, 5)
+		trunc = binary.LittleEndian.AppendUint32(trunc, coldIdxCutBindingValLen)
+		trunc = append(trunc, make([]byte, 10)...)
 		dstBad := NewMemColdIndex()
 		defer func() { _ = dstBad.Close() }()
-		require.ErrorIs(t, installMemColdIndexBlob(dstBad, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV3, 5, 5, 0, truncV3)), ErrColdIndexCorrupt)
+		require.ErrorIs(t, installMemColdIndexBlob(dstBad, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV1, 5, 5, 0, trunc)), ErrColdIndexCorrupt)
+
+		// Unknown snapshot version must be rejected with ErrColdIndexCorrupt.
+		zeroSec := binary.LittleEndian.AppendUint32(nil, 0)
+		dstVer := NewMemColdIndex()
+		defer func() { _ = dstVer.Close() }()
+		require.ErrorIs(t, installMemColdIndexBlob(dstVer, buildMemColdIndexSnapBlob(99, 5, 5, 0, zeroSec)), ErrColdIndexCorrupt)
+
+		// Wrong binding value width must be rejected with ErrColdIndexCorrupt.
+		var wrongWidth []byte
+		wrongWidth = binary.LittleEndian.AppendUint32(wrongWidth, 1)
+		wrongWidth = binary.LittleEndian.AppendUint64(wrongWidth, 5)
+		wrongWidth = binary.LittleEndian.AppendUint32(wrongWidth, 88)
+		wrongWidth = append(wrongWidth, make([]byte, 88)...)
+		dstWidth := NewMemColdIndex()
+		defer func() { _ = dstWidth.Close() }()
+		require.ErrorIs(t, installMemColdIndexBlob(dstWidth, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV1, 5, 5, 0, wrongWidth)), ErrColdIndexCorrupt)
 	})
 }
 

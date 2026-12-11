@@ -1231,14 +1231,14 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, coldFilesBefore)
 
-		for _, legacyTag := range []string{
-			queueengine.SnapshotEngineTagColdIndexV2,
-			queueengine.SnapshotEngineTagColdIndexV3,
+		for _, foreignTag := range []string{
+			"coldqueue-odirect+pebbleidx/v2",
+			"coldqueue-odirect+pebbleidx/v99",
 		} {
 			legacyStore := &legacyTagQueueStore{
 				shardStore: fQS,
 				snap:       fQS,
-				tag:        legacyTag,
+				tag:        foreignTag,
 			}
 			fRep, err := NewReplica(ReplicaConfig{
 				ShardID:           shardID,
@@ -1260,7 +1260,7 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 			catchupFS := sim.NewSimFS(sim.NewRand(96023))
 			err = fRep.RunFullCatchup(ctx, pAddr, catchupFS)
 			require.ErrorIs(t, err, ErrSnapshotEngineMismatch)
-			require.Zero(t, legacyStore.wipeCalls.Load(), "legacy %s follower must reject v4 snapshot before WipeForInstall", legacyTag)
+			require.Zero(t, legacyStore.wipeCalls.Load(), "follower advertising %s must reject v1 snapshot before WipeForInstall", foreignTag)
 			fRep.Stop()
 		}
 
@@ -1278,7 +1278,7 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.Equal(t, []byte(localItemID), got.ItemID)
 	})
 
-	t.Run("V4FollowerAcceptsV2AndV3PrimaryAndRejectsV5OrMismatchedBackendBeforeWipe", func(t *testing.T) {
+	t.Run("V1FollowerAcceptsExactTagAndRejectsUnknownOrMismatchedBackendBeforeWipe", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
 		coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
@@ -1286,9 +1286,9 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		pAddr := primaryID + ":9000"
 		fAddr := followerID + ":9000"
 
-		// Primary advertises v3 tag (rolling upgrade v3 primary -> v4 follower).
+		// Primary advertises exact v1 tag.
 		_, _, itemIDs := setupPrimaryWithItems(
-			t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9611, true, queueengine.SnapshotEngineTagColdIndexV3,
+			t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9611, true, queueengine.SnapshotEngineTagColdIndex,
 		)
 
 		fQS, _, fWC := openTestQueueShard(t, clk, shardID, 9612, true, func(cfg *QueueShardConfig) {
@@ -1298,9 +1298,8 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		})
 		require.Equal(t, queueengine.SnapshotEngineTagColdIndex, fQS.SnapshotEngineTag())
 		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndex))
-		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndexV3))
-		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndexV2))
-		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v5"))
+		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v2"))
+		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v99"))
 		require.False(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagODirectMemIdx))
 
 		fRep, err := NewReplica(ReplicaConfig{
@@ -1325,9 +1324,10 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.False(t, fQS.NeedsCatchup())
 		require.Equal(t, int64(len(itemIDs)), fQS.Table().Stats().BacklogSize)
 
-		// Now test incompatible tags (unknown v5 and mismatched memidx) are rejected BEFORE WipeForInstall.
+		// Incompatible tags (unknown versions and mismatched memidx) are rejected BEFORE WipeForInstall.
 		for idx, badPrimaryTag := range []string{
-			"coldqueue-odirect+pebbleidx/v5",
+			"coldqueue-odirect+pebbleidx/v2",
+			"coldqueue-odirect+pebbleidx/v99",
 			queueengine.SnapshotEngineTagODirectMemIdx,
 		} {
 			clkBad := sim.NewSimClock(time.Unix(1_766_300_000+int64(idx)*1000, 0))

@@ -18,7 +18,12 @@ var (
 	ErrColdIndexCorrupt          = errors.New("statestore/queue: corrupt cold index record")
 	ErrColdIndexInvalidArg       = errors.New("statestore/queue: invalid cold index argument")
 	ErrColdIndexInstallNotActive = errors.New("statestore/queue: cold index snapshot install is not active")
+	ErrColdIndexStaleEpoch       = errors.New("statestore/queue: stale cold index MVCC version")
 )
+
+// MaxEvictableRunItems bounds the number of live items stored inside one
+// evicted run metadata record ('t').
+const MaxEvictableRunItems = 1024
 
 // EpochRange represents an inclusive range [From, To] of aborted spill epochs.
 // Entries written during an aborted epoch (for example, spilled before a crash
@@ -86,22 +91,30 @@ type ColdIndexSnapshotFile struct {
 }
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
-// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 's', 'r', 'b').
+// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 's', 'r',
+// 't', 'l', 'u', 'v', 'w', 'f', 'k', 'b').
 type ColdIndexScrubCursor struct {
 	Phase   uint8  // coldIdxScrubPhaseItem..coldIdxScrubPhaseDone
 	NextKey []byte // inclusive seek key for next logical key group
 }
 
 const (
-	coldIdxScrubPhaseItem       uint8 = 0
-	coldIdxScrubPhaseGroup      uint8 = 1
-	coldIdxScrubPhaseHash       uint8 = 2
-	coldIdxScrubPhasePtr        uint8 = 3
-	coldIdxScrubPhaseQueue      uint8 = 4
-	coldIdxScrubPhaseReadyPtr   uint8 = 5
-	coldIdxScrubPhaseReadyScope uint8 = 6
-	coldIdxScrubPhaseCutBinding uint8 = 7
-	coldIdxScrubPhaseDone       uint8 = 8
+	coldIdxScrubPhaseItem           uint8 = 0
+	coldIdxScrubPhaseGroup          uint8 = 1
+	coldIdxScrubPhaseHash           uint8 = 2
+	coldIdxScrubPhasePtr            uint8 = 3
+	coldIdxScrubPhaseQueue          uint8 = 4
+	coldIdxScrubPhaseReadyPtr       uint8 = 5
+	coldIdxScrubPhaseReadyScope     uint8 = 6
+	coldIdxScrubPhaseRun            uint8 = 7
+	coldIdxScrubPhaseSingletonLock  uint8 = 8
+	coldIdxScrubPhaseRunItem        uint8 = 9
+	coldIdxScrubPhaseRunPtr         uint8 = 10
+	coldIdxScrubPhaseRunScopeTS     uint8 = 11
+	coldIdxScrubPhasePendingFin     uint8 = 12
+	coldIdxScrubPhasePendingFinItem uint8 = 13
+	coldIdxScrubPhaseCutBinding     uint8 = 14
+	coldIdxScrubPhaseDone           uint8 = 15
 )
 
 // ColdStorageTier identifies where a cold pointer's FIFO backlog resides.
@@ -340,22 +353,259 @@ type ShallowFIFOScanOptions struct {
 	Limit       int
 }
 
+// ColdMVCCView identifies an explicit MVCC read view used for fenced
+// ColdIndex batch validation and run/lock ownership checks.
+type ColdMVCCView struct {
+	MaxValidEpoch uint64
+	Aborted       []EpochRange
+}
+
+// ColdRunItem identifies one live normal item belonging to an evicted run ('t').
+type ColdRunItem struct {
+	ItemIDHash  queue.ItemKey
+	PointerHash coldqueue.PointerHash
+}
+
+// ColdRunMeta stores MVCC-versioned cold run-tracker metadata for one evicted
+// run ('t') and its secondary indexes ('l', 'u', 'v', 'w').
+type ColdRunMeta struct {
+	GroupID                   [16]byte
+	Scope                     queue.ScopePath
+	FinalizeOnEmpty           bool
+	Finalizing                bool
+	SawEnqueueWhileFinalizing bool
+	PendingFinalize           bool
+	PendingFinLSN             uint64
+	HasSingleton              bool
+	SingletonKey              [16]byte
+	NormalJobs                uint32
+	Items                     []ColdRunItem
+	SpillEpoch                uint64
+}
+
+// ColdSingletonLockKey identifies one MVCC evicted singleton lock slot ('l').
+type ColdSingletonLockKey struct {
+	ScopeL4 [16]byte
+	KeyHash [16]byte
+}
+
+// ColdRunPtrKey identifies one MVCC pointer-to-run secondary index slot ('v').
+type ColdRunPtrKey struct {
+	PointerHash coldqueue.PointerHash
+	GroupID     [16]byte
+}
+
+// ColdRunScopeTSKey identifies one MVCC scope-timestamp-to-run secondary index
+// slot ('w').
+type ColdRunScopeTSKey struct {
+	ScopeL4 [16]byte
+	GroupTS int64
+	GroupID [16]byte
+}
+
+// ColdPendingFinalizeKey identifies one MVCC pending-finalize FIFO slot ('f').
+type ColdPendingFinalizeKey struct {
+	EnqueueLSN uint64
+	GroupID    [16]byte
+}
+
+// ColdPendingFinalize stores one MVCC pending-finalize job record ('f' and 'k'),
+// preserving the exact Scope captured when the pending finalize job was created.
+type ColdPendingFinalize struct {
+	EnqueueLSN uint64
+	GroupID    [16]byte
+	Scope      queue.ScopePath
+	AtMS       int64
+	SpillEpoch uint64
+}
+
+// ColdRunUpdate describes an MVCC-fenced, strictly shrink-only disk-to-disk
+// update of an existing evicted run. WriteSpillBatch validates
+// ExpectedPriorEpoch against the live 't' record in RunView and automatically
+// derives the exact secondary 'l'/'u'/'v'/'w' retirements from old vs New.
+type ColdRunUpdate struct {
+	ExpectedPriorEpoch uint64
+	New                ColdRunMeta
+}
+
+// ColdRunDeleteKeys lists exact run-tracker and pending-finalize keys to purge
+// physically at spillEpoch <= maxSpillEpoch after a checkpoint cut is durable.
+// Callers must only invoke DeleteRunKeys for maxSpillEpoch <= committedEpoch
+// so no live read view can lose a visible version.
+type ColdRunDeleteKeys struct {
+	Runs             [][16]byte
+	SingletonLocks   []ColdSingletonLockKey
+	Items            []queue.ItemKey
+	Ptrs             []ColdRunPtrKey
+	ScopeTS          []ColdRunScopeTSKey
+	PendingFinalizes []ColdPendingFinalizeKey // purges both 'f' and derived 'k' (FinalizeItemKey(GroupID))
+}
+
+// ColdRunByPointerListOptions configures paginated ListColdRunsByPointer scans
+// over 'v' in ascending GroupID order for one PointerHash.
+//
+// Cursors (AfterGroupID + HasEpochCursor/BeforeEpoch) are bound to the
+// (maxValidEpoch, aborted) MVCC view used to create them. Callers must pass
+// the same (maxValidEpoch, aborted) across pages of a scan, or restart from
+// the beginning when the view changes.
+type ColdRunByPointerListOptions struct {
+	PointerHash     coldqueue.PointerHash
+	HasCursor       bool
+	AfterGroupID    [16]byte
+	HasEpochCursor  bool
+	BeforeEpoch     uint64
+	Limit           int
+	MaxPhysicalKeys int // <= 0 means unlimited
+}
+
+// ColdRunByPointerEntry stores one live pointer-to-run entry from 'v'.
+type ColdRunByPointerEntry struct {
+	PointerHash coldqueue.PointerHash
+	GroupID     [16]byte
+	SpillEpoch  uint64
+}
+
+// ColdRunByPointerListResult holds the output, view-bound cursor, and physical
+// budget state of one ListColdRunsByPointer call.
+type ColdRunByPointerListResult struct {
+	Entries              []ColdRunByPointerEntry
+	HasMore              bool
+	HasNextCursor        bool
+	NextAfterGroupID     [16]byte
+	HasNextEpochCursor   bool
+	NextBeforeEpoch      uint64
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+}
+
+// ColdRunByScopeTSListOptions configures paginated ListColdRunsByScopeTS scans
+// over 'w' in ascending (GroupTS, GroupID) order for one ScopeL4 within the
+// optional inclusive [StartMS, EndMS] time bounds.
+//
+// Cursors (AfterGroupTS, AfterGroupID + HasEpochCursor/BeforeEpoch) are bound
+// to the (maxValidEpoch, aborted) MVCC view used to create them. Callers must
+// pass the same (maxValidEpoch, aborted) across pages of a scan, or restart
+// from the beginning when the view changes.
+type ColdRunByScopeTSListOptions struct {
+	ScopeL4         [16]byte
+	HasStartMS      bool
+	StartMS         int64
+	HasEndMS        bool
+	EndMS           int64
+	HasCursor       bool
+	AfterGroupTS    int64
+	AfterGroupID    [16]byte
+	HasEpochCursor  bool
+	BeforeEpoch     uint64
+	Limit           int
+	MaxPhysicalKeys int // <= 0 means unlimited
+}
+
+// ColdRunByScopeTSEntry stores one live scope-timestamp-to-run entry from 'w'.
+type ColdRunByScopeTSEntry struct {
+	ScopeL4    [16]byte
+	GroupTS    int64
+	GroupID    [16]byte
+	SpillEpoch uint64
+}
+
+// ColdRunByScopeTSListResult holds the output, view-bound cursor, and physical
+// budget state of one ListColdRunsByScopeTS call.
+type ColdRunByScopeTSListResult struct {
+	Entries              []ColdRunByScopeTSEntry
+	HasMore              bool
+	HasNextCursor        bool
+	NextAfterGroupTS     int64
+	NextAfterGroupID     [16]byte
+	HasNextEpochCursor   bool
+	NextBeforeEpoch      uint64
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+}
+
+// ColdRunListAllOptions configures paginated ListColdRunsAll scans over 't'
+// in ascending GroupID order across the shard.
+//
+// Cursors (AfterGroupID + HasEpochCursor/BeforeEpoch) are bound to the
+// (maxValidEpoch, aborted) MVCC view used to create them. Callers must pass
+// the same (maxValidEpoch, aborted) across pages of a scan, or restart from
+// the beginning when the view changes.
+type ColdRunListAllOptions struct {
+	HasCursor       bool
+	AfterGroupID    [16]byte
+	HasEpochCursor  bool
+	BeforeEpoch     uint64
+	Limit           int
+	MaxPhysicalKeys int // <= 0 means unlimited
+}
+
+// ColdRunListAllResult holds the output, view-bound cursor, and physical
+// budget state of one ListColdRunsAll call.
+type ColdRunListAllResult struct {
+	Runs                 []ColdRunMeta
+	HasMore              bool
+	HasNextCursor        bool
+	NextAfterGroupID     [16]byte
+	HasNextEpochCursor   bool
+	NextBeforeEpoch      uint64
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+}
+
+// ColdPendingFinalizeListOptions configures paginated ListColdPendingFinalizes
+// scans over 'f' in ascending (EnqueueLSN, GroupID) FIFO order across the shard.
+//
+// Cursors (AfterEnqueueLSN, AfterGroupID + HasEpochCursor/BeforeEpoch) are
+// bound to the (maxValidEpoch, aborted) MVCC view used to create them. Callers
+// must pass the same (maxValidEpoch, aborted) across pages of a scan, or
+// restart from the beginning when the view changes.
+type ColdPendingFinalizeListOptions struct {
+	HasCursor       bool
+	AfterEnqueueLSN uint64
+	AfterGroupID    [16]byte
+	HasEpochCursor  bool
+	BeforeEpoch     uint64
+	Limit           int
+	MaxPhysicalKeys int // <= 0 means unlimited
+}
+
+// ColdPendingFinalizeListResult holds the output, view-bound cursor, and
+// physical budget state of one ListColdPendingFinalizes call.
+type ColdPendingFinalizeListResult struct {
+	Entries              []ColdPendingFinalize
+	HasMore              bool
+	HasNextCursor        bool
+	NextAfterEnqueueLSN  uint64
+	NextAfterGroupID     [16]byte
+	HasNextEpochCursor   bool
+	NextBeforeEpoch      uint64
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+}
+
 // ColdSpillBatch groups live writes and retirement markers across all ColdIndex
-// key families ('i', 'g', 'h', 'p', 'q', 's', 'r') so spills, evictions,
-// ready-head updates, and shallow-FIFO moves commit in a single atomic batch at
+// key families ('i', 'g', 'h', 'p', 'q', 's', 'r', 't', 'l', 'u', 'v', 'w',
+// 'f', 'k') so spills, evictions, ready-head updates, shallow-FIFO moves, and
+// run-tracker/pending-finalize mutations commit in a single atomic batch at
 // spillEpoch.
 type ColdSpillBatch struct {
-	Items                []ColdIndexEntry
-	PtrMetas             []ColdPointerMeta
-	ShallowItems         []ShallowFIFOItem
-	ReadyPtrs            []ColdReadyPtrEntry
-	ReadyScopes          []ColdReadyScopeEntry
-	RetireItemKeys       []ColdIndexDeleteKey
-	RetirePtrRefs        []ColdPointerKeyRef
-	RetirePtrHash        bool // when true, RetirePtrRefs also writes 'h' delete markers
-	RetireShallowKeys    []ShallowFIFOKey
-	RetireReadyPtrKeys   []ColdReadyPtrKey
-	RetireReadyScopeKeys []ColdReadyScopeKey
+	Items                  []ColdIndexEntry
+	PtrMetas               []ColdPointerMeta
+	ShallowItems           []ShallowFIFOItem
+	ReadyPtrs              []ColdReadyPtrEntry
+	ReadyScopes            []ColdReadyScopeEntry
+	RetireItemKeys         []ColdIndexDeleteKey
+	RetirePtrRefs          []ColdPointerKeyRef
+	RetirePtrHash          bool // when true, RetirePtrRefs also writes 'h' delete markers
+	RetireShallowKeys      []ShallowFIFOKey
+	RetireReadyPtrKeys     []ColdReadyPtrKey
+	RetireReadyScopeKeys   []ColdReadyScopeKey
+	RunView                ColdMVCCView
+	Runs                   []ColdRunMeta
+	UpdateRuns             []ColdRunUpdate
+	RetireRuns             []ColdRunMeta
+	PendingFinalizes       []ColdPendingFinalize
+	RetirePendingFinalizes []ColdPendingFinalizeKey
 }
 
 // ColdIndexScrubStats reports work performed by one bounded ScrubStep call.
@@ -369,17 +619,24 @@ type ColdIndexScrubStats struct {
 // ColdIndex state flushed for that cut so slim/shallow restores verify Aux
 // compatibility beyond an epoch high-water mark.
 type ColdCheckpointCutBinding struct {
-	CutEpoch                uint64
-	CheckpointLSN           uint64
-	EvictedPtrCount         int64
-	EvictedItemCount        int64
-	EvictedWheelCount       int64
-	ShallowFIFOPtrCount     int64
-	ShallowFIFOItemCount    int64
-	CutID                   [16]byte
-	EvictedReadyPtrCount    int64
-	EvictedShallowPtrCount  int64
-	EvictedShallowItemCount int64
+	CutEpoch                   uint64
+	CheckpointLSN              uint64
+	EvictedPtrCount            int64
+	EvictedItemCount           int64
+	EvictedWheelCount          int64
+	ShallowFIFOPtrCount        int64
+	ShallowFIFOItemCount       int64
+	CutID                      [16]byte
+	EvictedReadyPtrCount       int64
+	EvictedShallowPtrCount     int64
+	EvictedShallowItemCount    int64
+	EvictedRunCount            int64
+	EvictedRunItemCount        int64
+	EvictedRunFOECount         int64
+	EvictedRunUnfinalizedCount int64
+	EvictedSingletonLockCount  int64
+	EvictedPendingFinCount     int64
+	EvictedRunDigest           [16]byte
 }
 
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed
@@ -543,10 +800,58 @@ type ColdIndex interface {
 	ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyScanResult, error)
 
 	// WriteSpillBatch atomically applies mixed live writes and retirement
-	// markers across 'i', 'g', 'h', 'p', 'q', 's', and 'r' at spillEpoch.
-	// Validates every entry and checks intra-batch and same-epoch collisions
-	// before mutating any key family or MaxWrittenEpoch.
+	// markers across 'i', 'g', 'h', 'p', 'q', 's', 'r', 't', 'l', 'u', 'v',
+	// 'w', 'f', and 'k' at spillEpoch. Validates every entry and checks
+	// intra-batch, MVCC-fence, and same-epoch collisions before mutating any
+	// key family or MaxWrittenEpoch.
 	WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error
+
+	// DeleteRunKeys physically purges 't', 'l', 'u', 'v', 'w', 'f', and derived
+	// 'k' (FinalizeItemKey(GroupID)) records with spillEpoch <= maxSpillEpoch
+	// without modifying MaxWrittenEpoch. Callers must only pass
+	// maxSpillEpoch <= committedEpoch after the checkpoint cut is durable.
+	DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error
+
+	// GetColdRun returns the live evicted run record ('t') for groupID under
+	// (maxValidEpoch, aborted).
+	GetColdRun(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) (ColdRunMeta, bool, error)
+
+	// GetColdSingletonLock returns the owning GroupID for an evicted singleton
+	// lock ('l') under (maxValidEpoch, aborted).
+	GetColdSingletonLock(scopeL4, keyHash [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([16]byte, bool, error)
+
+	// GetColdRunByItem returns the owning GroupID for an evicted run item ('u')
+	// under (maxValidEpoch, aborted).
+	GetColdRunByItem(itemIDHash queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([16]byte, bool, error)
+
+	// GetColdPendingFinalize returns the live pending-finalize record ('f') for
+	// (enqueueLSN, groupID) under (maxValidEpoch, aborted).
+	GetColdPendingFinalize(enqueueLSN uint64, groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error)
+
+	// GetColdPendingFinalizeByItemKey returns the live pending-finalize record
+	// ('k') for itemKey (queue.FinalizeItemKey(groupID)) under
+	// (maxValidEpoch, aborted).
+	GetColdPendingFinalizeByItemKey(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error)
+
+	// ListColdRunsByPointer returns live pointer-to-run entries ('v') for
+	// opts.PointerHash in ascending GroupID order, bounded by Limit and
+	// MaxPhysicalKeys.
+	ListColdRunsByPointer(opts ColdRunByPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByPointerListResult, error)
+
+	// ListColdRunsByScopeTS returns live scope-timestamp-to-run entries ('w')
+	// for opts.ScopeL4 in ascending (GroupTS, GroupID) order within the
+	// optional inclusive [StartMS, EndMS] bounds, bounded by Limit and
+	// MaxPhysicalKeys.
+	ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByScopeTSListResult, error)
+
+	// ListColdRunsAll returns live evicted runs ('t') across the shard in
+	// ascending GroupID order, bounded by Limit and MaxPhysicalKeys.
+	ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunListAllResult, error)
+
+	// ListColdPendingFinalizes returns live pending-finalize entries ('f')
+	// across the shard in ascending (EnqueueLSN, GroupID) FIFO order, bounded
+	// by Limit and MaxPhysicalKeys.
+	ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error)
 
 	// PinSnapshotWithHandle flushes and pins an immutable point-in-time snapshot
 	// of the index for catchup transfer (SnapshotFamilyAux). Multiple pins may
@@ -875,7 +1180,9 @@ func validateColdCheckpointCutBindingCounts(b *ColdCheckpointCutBinding) bool {
 	if b.EvictedPtrCount < 0 || b.EvictedItemCount < 0 || b.EvictedWheelCount < 0 ||
 		b.EvictedWheelCount > b.EvictedItemCount ||
 		b.ShallowFIFOPtrCount < 0 || b.ShallowFIFOItemCount < 0 ||
-		b.EvictedReadyPtrCount < 0 || b.EvictedShallowPtrCount < 0 || b.EvictedShallowItemCount < 0 {
+		b.EvictedReadyPtrCount < 0 || b.EvictedShallowPtrCount < 0 || b.EvictedShallowItemCount < 0 ||
+		b.EvictedRunCount < 0 || b.EvictedRunItemCount < 0 || b.EvictedRunFOECount < 0 ||
+		b.EvictedRunUnfinalizedCount < 0 || b.EvictedSingletonLockCount < 0 || b.EvictedPendingFinCount < 0 {
 		return false
 	}
 	if b.EvictedReadyPtrCount > b.EvictedPtrCount ||
@@ -884,6 +1191,17 @@ func validateColdCheckpointCutBindingCounts(b *ColdCheckpointCutBinding) bool {
 		return false
 	}
 	if b.EvictedShallowPtrCount == 0 && b.EvictedShallowItemCount > 0 {
+		return false
+	}
+	if b.EvictedRunFOECount > b.EvictedRunCount ||
+		b.EvictedRunUnfinalizedCount > b.EvictedRunFOECount ||
+		b.EvictedSingletonLockCount > b.EvictedRunCount {
+		return false
+	}
+	var zeroDigest [16]byte
+	if b.EvictedRunCount == 0 && (b.EvictedRunItemCount != 0 || b.EvictedRunFOECount != 0 ||
+		b.EvictedRunUnfinalizedCount != 0 || b.EvictedSingletonLockCount != 0 ||
+		b.EvictedRunDigest != zeroDigest) {
 		return false
 	}
 	return true
@@ -1105,5 +1423,698 @@ func (b *ColdSpillBatch) isEmpty() bool {
 		len(b.RetirePtrRefs) == 0 &&
 		len(b.RetireShallowKeys) == 0 &&
 		len(b.RetireReadyPtrKeys) == 0 &&
-		len(b.RetireReadyScopeKeys) == 0
+		len(b.RetireReadyScopeKeys) == 0 &&
+		len(b.Runs) == 0 &&
+		len(b.UpdateRuns) == 0 &&
+		len(b.RetireRuns) == 0 &&
+		len(b.PendingFinalizes) == 0 &&
+		len(b.RetirePendingFinalizes) == 0
+}
+
+func cloneColdRunMeta(r ColdRunMeta) ColdRunMeta {
+	if len(r.Items) > 0 {
+		items := make([]ColdRunItem, len(r.Items))
+		copy(items, r.Items)
+		r.Items = items
+	} else {
+		r.Items = nil
+	}
+	return r
+}
+
+// validateColdRunMeta validates all run metadata invariants and returns a
+// canonicalized copy with Items sorted in strictly ascending ItemIDHash order.
+func validateColdRunMeta(r *ColdRunMeta, sentinel error) (ColdRunMeta, error) {
+	var zero16 [16]byte
+	var zeroItem queue.ItemKey
+	var zeroPtr coldqueue.PointerHash
+
+	if r.GroupID == zero16 {
+		return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run GroupID must be non-zero: %w", sentinel)
+	}
+	if r.Scope.L4 == zero16 {
+		return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run Scope.L4 must be non-zero: %w", sentinel)
+	}
+	if len(r.Items) > MaxEvictableRunItems {
+		return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run item count %d exceeds max %d: %w", len(r.Items), MaxEvictableRunItems, sentinel)
+	}
+	if r.NormalJobs != uint32(len(r.Items)) {
+		return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run NormalJobs %d != len(Items) %d: %w", r.NormalJobs, len(r.Items), sentinel)
+	}
+	if !r.HasSingleton && r.SingletonKey != zero16 {
+		return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run non-zero SingletonKey with !HasSingleton: %w", sentinel)
+	}
+	if r.Finalizing {
+		if r.HasSingleton || !r.FinalizeOnEmpty || r.NormalJobs != 0 || len(r.Items) != 0 || !r.PendingFinalize || r.PendingFinLSN == 0 {
+			return ColdRunMeta{}, fmt.Errorf("statestore/queue: invalid finalizing cold run invariants: %w", sentinel)
+		}
+	} else {
+		if r.NormalJobs == 0 || r.PendingFinalize || r.PendingFinLSN != 0 || r.SawEnqueueWhileFinalizing {
+			return ColdRunMeta{}, fmt.Errorf("statestore/queue: invalid non-finalizing cold run invariants: %w", sentinel)
+		}
+	}
+
+	out := cloneColdRunMeta(*r)
+	for i := range out.Items {
+		if out.Items[i].ItemIDHash == zeroItem {
+			return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run item %d has zero ItemIDHash: %w", i, sentinel)
+		}
+		if out.Items[i].PointerHash == zeroPtr {
+			return ColdRunMeta{}, fmt.Errorf("statestore/queue: cold run item %d has zero PointerHash: %w", i, sentinel)
+		}
+	}
+	if len(out.Items) > 1 {
+		// Sort in canonical ascending ItemIDHash order (insertion sort for small slices, standard sort otherwise).
+		sorted := true
+		for i := 1; i < len(out.Items); i++ {
+			c := out.Items[i-1].ItemIDHash.Compare(out.Items[i].ItemIDHash)
+			if c == 0 {
+				return ColdRunMeta{}, fmt.Errorf("statestore/queue: duplicate ItemIDHash in cold run: %w", sentinel)
+			}
+			if c > 0 {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			sortColdRunItems(out.Items)
+			for i := 1; i < len(out.Items); i++ {
+				if out.Items[i-1].ItemIDHash == out.Items[i].ItemIDHash {
+					return ColdRunMeta{}, fmt.Errorf("statestore/queue: duplicate ItemIDHash in cold run: %w", sentinel)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func sortColdRunItems(items []ColdRunItem) {
+	// Heapsort/quicksort via simple insertion + shell or standard slices.SortFunc?
+	// Keep cold_index.go imports minimal; insertion/shell sort or sort package.
+	for gap := len(items) / 2; gap > 0; gap /= 2 {
+		for i := gap; i < len(items); i++ {
+			cur := items[i]
+			j := i
+			for j >= gap && cur.ItemIDHash.Less(items[j-gap].ItemIDHash) {
+				items[j] = items[j-gap]
+				j -= gap
+			}
+			items[j] = cur
+		}
+	}
+}
+
+func validateColdPendingFinalize(pf *ColdPendingFinalize, sentinel error) error {
+	var zero16 [16]byte
+	if pf.EnqueueLSN == 0 {
+		return fmt.Errorf("statestore/queue: pending finalize EnqueueLSN must be > 0: %w", sentinel)
+	}
+	if pf.GroupID == zero16 {
+		return fmt.Errorf("statestore/queue: pending finalize GroupID must be non-zero: %w", sentinel)
+	}
+	if pf.Scope.L4 == zero16 {
+		return fmt.Errorf("statestore/queue: pending finalize Scope.L4 must be non-zero: %w", sentinel)
+	}
+	return nil
+}
+
+func validateColdPendingFinalizeKey(pk *ColdPendingFinalizeKey) error {
+	var zero16 [16]byte
+	if pk.EnqueueLSN == 0 {
+		return fmt.Errorf("statestore/queue: pending finalize key EnqueueLSN must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if pk.GroupID == zero16 {
+		return fmt.Errorf("statestore/queue: pending finalize key GroupID must be non-zero: %w", ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdRunByPointerListOptions(opts *ColdRunByPointerListOptions) error {
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ListColdRunsByPointer HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListColdRunsByPointer limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdRunByScopeTSListOptions(opts *ColdRunByScopeTSListOptions) error {
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ListColdRunsByScopeTS HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListColdRunsByScopeTS limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdRunListAllOptions(opts *ColdRunListAllOptions) error {
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ListColdRunsAll HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListColdRunsAll limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdPendingFinalizeListOptions(opts *ColdPendingFinalizeListOptions) error {
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ListColdPendingFinalizes HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListColdPendingFinalizes limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func compareRunScopeTSSlot(aTS int64, aGID [16]byte, bTS int64, bGID [16]byte) int {
+	if aTS < bTS {
+		return -1
+	}
+	if aTS > bTS {
+		return 1
+	}
+	return bytes.Compare(aGID[:], bGID[:])
+}
+
+func comparePendingFinSlot(aLSN uint64, aGID [16]byte, bLSN uint64, bGID [16]byte) int {
+	if aLSN < bLSN {
+		return -1
+	}
+	if aLSN > bLSN {
+		return 1
+	}
+	return bytes.Compare(aGID[:], bGID[:])
+}
+
+// coldRunBatchPlan holds the validated, resolved, collision-free writes and
+// retirements across the seven run/pending-finalize key families ('t', 'l',
+// 'u', 'v', 'w', 'f', 'k') for one WriteSpillBatch call.
+type coldRunBatchPlan struct {
+	liveRuns       []ColdRunMeta // from batch.Runs and batch.UpdateRuns
+	retireRuns     [][16]byte    // from batch.RetireRuns
+	liveLocks      []coldRunLiveLock
+	retireLocks    []ColdSingletonLockKey
+	liveItems      []coldRunLiveItem
+	retireItems    []queue.ItemKey
+	livePtrs       []ColdRunPtrKey
+	retirePtrs     []ColdRunPtrKey
+	liveScopeTS    []ColdRunScopeTSKey
+	retireScopeTS  []ColdRunScopeTSKey
+	livePendingFin []ColdPendingFinalize
+	retirePending  []ColdPendingFinalizeKey
+}
+
+type coldRunLiveLock struct {
+	Key     ColdSingletonLockKey
+	GroupID [16]byte
+}
+
+type coldRunLiveItem struct {
+	ItemIDHash queue.ItemKey
+	GroupID    [16]byte
+}
+
+// validateColdRunUpdateShrinkOnly verifies the strict shrink-only invariants
+// between old (from RunView) and next (canonicalized u.New), and returns the
+// exact secondary keys to retire.
+func validateColdRunUpdateShrinkOnly(old *ColdRunMeta, next *ColdRunMeta) (
+	retireLock bool,
+	retireItems []queue.ItemKey,
+	retirePtrs []coldqueue.PointerHash,
+	retireScopeTS bool,
+	err error,
+) {
+	if old.Finalizing {
+		return false, nil, nil, false, fmt.Errorf("statestore/queue: cannot shrink-update an already finalizing cold run: %w", ErrColdIndexInvalidArg)
+	}
+	if next.Scope != old.Scope {
+		return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update cannot change Scope: %w", ErrColdIndexInvalidArg)
+	}
+	if next.SawEnqueueWhileFinalizing {
+		return false, nil, nil, false, fmt.Errorf("statestore/queue: shrink-only cold run update cannot set SawEnqueueWhileFinalizing: %w", ErrColdIndexInvalidArg)
+	}
+	if next.FinalizeOnEmpty != old.FinalizeOnEmpty {
+		return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update cannot change FinalizeOnEmpty: %w", ErrColdIndexInvalidArg)
+	}
+	if next.Finalizing {
+		if !old.FinalizeOnEmpty || len(next.Items) != 0 || next.HasSingleton {
+			return false, nil, nil, false, fmt.Errorf("statestore/queue: invalid finalizing cold run update: %w", ErrColdIndexInvalidArg)
+		}
+	} else {
+		if len(next.Items) >= len(old.Items) {
+			return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update must strictly shrink item count (%d -> %d): %w", len(old.Items), len(next.Items), ErrColdIndexInvalidArg)
+		}
+		if next.HasSingleton != old.HasSingleton || next.SingletonKey != old.SingletonKey {
+			return false, nil, nil, false, fmt.Errorf("statestore/queue: non-finalizing cold run update cannot alter singleton lock: %w", ErrColdIndexInvalidArg)
+		}
+	}
+
+	// Both old.Items and next.Items are strictly sorted ascending by ItemIDHash.
+	// Merge-walk in O(|old| + |next|) to verify next is a strict subset with
+	// identical PointerHash values and derive exact retired items and pointer counts.
+	oldPtrCounts := make(map[coldqueue.PointerHash]int, len(old.Items))
+	newPtrCounts := make(map[coldqueue.PointerHash]int, len(next.Items))
+	i, j := 0, 0
+	for i < len(old.Items) && j < len(next.Items) {
+		c := old.Items[i].ItemIDHash.Compare(next.Items[j].ItemIDHash)
+		switch {
+		case c == 0:
+			if old.Items[i].PointerHash != next.Items[j].PointerHash {
+				return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update cannot change item PointerHash: %w", ErrColdIndexInvalidArg)
+			}
+			oldPtrCounts[old.Items[i].PointerHash]++
+			newPtrCounts[next.Items[j].PointerHash]++
+			i++
+			j++
+		case c < 0:
+			oldPtrCounts[old.Items[i].PointerHash]++
+			retireItems = append(retireItems, old.Items[i].ItemIDHash)
+			i++
+		default:
+			return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update cannot add new item: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	if j < len(next.Items) {
+		return false, nil, nil, false, fmt.Errorf("statestore/queue: cold run update cannot add new item: %w", ErrColdIndexInvalidArg)
+	}
+	for ; i < len(old.Items); i++ {
+		oldPtrCounts[old.Items[i].PointerHash]++
+		retireItems = append(retireItems, old.Items[i].ItemIDHash)
+	}
+
+	// Derive exact 'v' retirements: retire ptrHash iff old count > 0 && new count == 0.
+	// Deduplicate in deterministic order by walking old.Items.
+	seenRetiredPtr := make(map[coldqueue.PointerHash]struct{}, len(oldPtrCounts))
+	for k := range old.Items {
+		ph := old.Items[k].PointerHash
+		if newPtrCounts[ph] == 0 {
+			if _, dup := seenRetiredPtr[ph]; !dup {
+				seenRetiredPtr[ph] = struct{}{}
+				retirePtrs = append(retirePtrs, ph)
+			}
+		}
+	}
+
+	retireLock = old.HasSingleton && !next.HasSingleton
+	retireScopeTS = !old.Finalizing && next.Finalizing
+	return retireLock, retireItems, retirePtrs, retireScopeTS, nil
+}
+
+type coldRunViewLookup struct {
+	getRun       func(groupID [16]byte) (ColdRunMeta, bool, error)
+	getLock      func(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
+	getRunByItem func(itemKey queue.ItemKey) ([16]byte, bool, error)
+	getFinByItem func(itemKey queue.ItemKey) (ColdPendingFinalize, bool, error)
+}
+
+// buildColdRunBatchPlan validates stateless inputs, checks RunView MVCC and
+// ownership fences, derives all secondary writes/retirements, and rejects any
+// intra-batch key collisions across 't', 'l', 'u', 'v', 'w', 'f', and 'k'.
+func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillBatch, view coldRunViewLookup) (*coldRunBatchPlan, error) {
+	if len(batch.Runs) == 0 && len(batch.UpdateRuns) == 0 && len(batch.RetireRuns) == 0 &&
+		len(batch.PendingFinalizes) == 0 && len(batch.RetirePendingFinalizes) == 0 {
+		return nil, nil
+	}
+	if batch.RunView.MaxValidEpoch == 0 {
+		if len(batch.UpdateRuns) > 0 || len(batch.RetireRuns) > 0 || len(batch.RetirePendingFinalizes) > 0 {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run updates and retirements require RunView.MaxValidEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
+		if maxWrittenEpoch > 0 && (len(batch.Runs) > 0 || len(batch.PendingFinalizes) > 0) {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run and pending-finalize writes on non-empty index require RunView.MaxValidEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	if batch.RunView.MaxValidEpoch > 0 && spillEpoch <= batch.RunView.MaxValidEpoch {
+		return nil, fmt.Errorf("statestore/queue: ColdSpillBatch spillEpoch %d must be > RunView.MaxValidEpoch %d: %w", spillEpoch, batch.RunView.MaxValidEpoch, ErrColdIndexInvalidArg)
+	}
+
+	plan := &coldRunBatchPlan{}
+	hasView := batch.RunView.MaxValidEpoch > 0
+
+	// Track every physical logical key touched in this batch across all 7 prefixes
+	// to reject any intra-batch collision (live+live, live+retire, retire+retire).
+	seenT := make(map[[16]byte]struct{}, len(batch.Runs)+len(batch.UpdateRuns)+len(batch.RetireRuns))
+	seenL := make(map[ColdSingletonLockKey]struct{})
+	seenU := make(map[queue.ItemKey]struct{})
+	seenV := make(map[ColdRunPtrKey]struct{})
+	seenW := make(map[ColdRunScopeTSKey]struct{})
+	seenF := make(map[ColdPendingFinalizeKey]struct{}, len(batch.PendingFinalizes)+len(batch.RetirePendingFinalizes))
+	seenK := make(map[queue.ItemKey]struct{}, len(batch.PendingFinalizes)+len(batch.RetirePendingFinalizes))
+
+	// 1. New evicted runs (batch.Runs).
+	for i := range batch.Runs {
+		r, err := validateColdRunMeta(&batch.Runs[i], ErrColdIndexInvalidArg)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenT[r.GroupID]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate run GroupID: %w", ErrColdIndexInvalidArg)
+		}
+		seenT[r.GroupID] = struct{}{}
+		if hasView {
+			_, exists, err := view.getRun(r.GroupID)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				return nil, fmt.Errorf("statestore/queue: cold run already exists in view: %w", ErrColdIndexStaleEpoch)
+			}
+		}
+		plan.liveRuns = append(plan.liveRuns, r)
+
+		if r.HasSingleton {
+			lk := ColdSingletonLockKey{ScopeL4: r.Scope.L4, KeyHash: r.SingletonKey}
+			if _, dup := seenL[lk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate singleton lock key: %w", ErrColdIndexInvalidArg)
+			}
+			seenL[lk] = struct{}{}
+			if hasView {
+				owner, ok, err := view.getLock(lk.ScopeL4, lk.KeyHash)
+				if err != nil {
+					return nil, err
+				}
+				if ok && owner != r.GroupID {
+					return nil, fmt.Errorf("statestore/queue: singleton lock owned by different run: %w", ErrColdIndexStaleEpoch)
+				}
+			}
+			plan.liveLocks = append(plan.liveLocks, coldRunLiveLock{Key: lk, GroupID: r.GroupID})
+		}
+
+		seenPtrInRun := make(map[coldqueue.PointerHash]struct{}, len(r.Items))
+		for j := range r.Items {
+			it := r.Items[j]
+			if _, dup := seenU[it.ItemIDHash]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate run item key: %w", ErrColdIndexInvalidArg)
+			}
+			seenU[it.ItemIDHash] = struct{}{}
+			if hasView {
+				owner, ok, err := view.getRunByItem(it.ItemIDHash)
+				if err != nil {
+					return nil, err
+				}
+				if ok && owner != r.GroupID {
+					return nil, fmt.Errorf("statestore/queue: run item owned by different run: %w", ErrColdIndexStaleEpoch)
+				}
+			}
+			plan.liveItems = append(plan.liveItems, coldRunLiveItem{ItemIDHash: it.ItemIDHash, GroupID: r.GroupID})
+
+			if _, dupPtr := seenPtrInRun[it.PointerHash]; !dupPtr {
+				seenPtrInRun[it.PointerHash] = struct{}{}
+				vk := ColdRunPtrKey{PointerHash: it.PointerHash, GroupID: r.GroupID}
+				if _, dup := seenV[vk]; dup {
+					return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate run pointer key: %w", ErrColdIndexInvalidArg)
+				}
+				seenV[vk] = struct{}{}
+				plan.livePtrs = append(plan.livePtrs, vk)
+			}
+		}
+
+		if !r.Finalizing && r.NormalJobs > 0 {
+			wk := ColdRunScopeTSKey{
+				ScopeL4: r.Scope.L4,
+				GroupTS: coldqueue.GroupTimestampMS(r.GroupID),
+				GroupID: r.GroupID,
+			}
+			if _, dup := seenW[wk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate run scope-ts key: %w", ErrColdIndexInvalidArg)
+			}
+			seenW[wk] = struct{}{}
+			plan.liveScopeTS = append(plan.liveScopeTS, wk)
+		}
+	}
+
+	// 2. Shrink-only updates (batch.UpdateRuns).
+	for i := range batch.UpdateRuns {
+		u := &batch.UpdateRuns[i]
+		if u.ExpectedPriorEpoch == 0 {
+			return nil, fmt.Errorf("statestore/queue: ColdRunUpdate ExpectedPriorEpoch must be > 0: %w", ErrColdIndexInvalidArg)
+		}
+		next, err := validateColdRunMeta(&u.New, ErrColdIndexInvalidArg)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenT[next.GroupID]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate/colliding run GroupID: %w", ErrColdIndexInvalidArg)
+		}
+		seenT[next.GroupID] = struct{}{}
+
+		old, ok, err := view.getRun(next.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || old.SpillEpoch != u.ExpectedPriorEpoch {
+			return nil, fmt.Errorf("statestore/queue: cold run update expected prior epoch %d: %w", u.ExpectedPriorEpoch, ErrColdIndexStaleEpoch)
+		}
+
+		retireLock, retireItems, retirePtrs, retireScopeTS, err := validateColdRunUpdateShrinkOnly(&old, &next)
+		if err != nil {
+			return nil, err
+		}
+
+		plan.liveRuns = append(plan.liveRuns, next)
+
+		if retireLock {
+			lk := ColdSingletonLockKey{ScopeL4: old.Scope.L4, KeyHash: old.SingletonKey}
+			if _, dup := seenL[lk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch singleton lock collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenL[lk] = struct{}{}
+			owner, lOK, err := view.getLock(lk.ScopeL4, lk.KeyHash)
+			if err != nil {
+				return nil, err
+			}
+			if !lOK || owner != old.GroupID {
+				return nil, fmt.Errorf("statestore/queue: singleton lock owner mismatch on run update: %w", ErrColdIndexStaleEpoch)
+			}
+			plan.retireLocks = append(plan.retireLocks, lk)
+		}
+
+		for _, itemKey := range retireItems {
+			if _, dup := seenU[itemKey]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run item collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenU[itemKey] = struct{}{}
+			owner, uOK, err := view.getRunByItem(itemKey)
+			if err != nil {
+				return nil, err
+			}
+			if !uOK || owner != old.GroupID {
+				return nil, fmt.Errorf("statestore/queue: run item owner mismatch on run update: %w", ErrColdIndexStaleEpoch)
+			}
+			plan.retireItems = append(plan.retireItems, itemKey)
+		}
+
+		for _, ph := range retirePtrs {
+			vk := ColdRunPtrKey{PointerHash: ph, GroupID: old.GroupID}
+			if _, dup := seenV[vk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run pointer collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenV[vk] = struct{}{}
+			plan.retirePtrs = append(plan.retirePtrs, vk)
+		}
+
+		if retireScopeTS {
+			wk := ColdRunScopeTSKey{
+				ScopeL4: old.Scope.L4,
+				GroupTS: coldqueue.GroupTimestampMS(old.GroupID),
+				GroupID: old.GroupID,
+			}
+			if _, dup := seenW[wk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run scope-ts collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenW[wk] = struct{}{}
+			plan.retireScopeTS = append(plan.retireScopeTS, wk)
+		}
+	}
+
+	// 3. MVCC-fenced & owner-fenced retirements (batch.RetireRuns).
+	var zero16 [16]byte
+	for i := range batch.RetireRuns {
+		r := &batch.RetireRuns[i]
+		if r.GroupID == zero16 || r.SpillEpoch == 0 {
+			return nil, fmt.Errorf("statestore/queue: RetireRuns requires non-zero GroupID and SpillEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
+		if _, dup := seenT[r.GroupID]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate/colliding run GroupID: %w", ErrColdIndexInvalidArg)
+		}
+		seenT[r.GroupID] = struct{}{}
+
+		old, ok, err := view.getRun(r.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || old.SpillEpoch != r.SpillEpoch {
+			return nil, fmt.Errorf("statestore/queue: cold run retire expected epoch %d: %w", r.SpillEpoch, ErrColdIndexStaleEpoch)
+		}
+
+		plan.retireRuns = append(plan.retireRuns, old.GroupID)
+
+		if old.HasSingleton {
+			lk := ColdSingletonLockKey{ScopeL4: old.Scope.L4, KeyHash: old.SingletonKey}
+			if _, dup := seenL[lk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch singleton lock collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenL[lk] = struct{}{}
+			owner, lOK, err := view.getLock(lk.ScopeL4, lk.KeyHash)
+			if err != nil {
+				return nil, err
+			}
+			if !lOK || owner != old.GroupID {
+				return nil, fmt.Errorf("statestore/queue: singleton lock owner mismatch on run retire: %w", ErrColdIndexStaleEpoch)
+			}
+			plan.retireLocks = append(plan.retireLocks, lk)
+		}
+
+		seenPtrInRun := make(map[coldqueue.PointerHash]struct{}, len(old.Items))
+		for j := range old.Items {
+			it := old.Items[j]
+			if _, dup := seenU[it.ItemIDHash]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run item collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenU[it.ItemIDHash] = struct{}{}
+			owner, uOK, err := view.getRunByItem(it.ItemIDHash)
+			if err != nil {
+				return nil, err
+			}
+			if !uOK || owner != old.GroupID {
+				return nil, fmt.Errorf("statestore/queue: run item owner mismatch on run retire: %w", ErrColdIndexStaleEpoch)
+			}
+			plan.retireItems = append(plan.retireItems, it.ItemIDHash)
+
+			if _, dupPtr := seenPtrInRun[it.PointerHash]; !dupPtr {
+				seenPtrInRun[it.PointerHash] = struct{}{}
+				vk := ColdRunPtrKey{PointerHash: it.PointerHash, GroupID: old.GroupID}
+				if _, dup := seenV[vk]; dup {
+					return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run pointer collision: %w", ErrColdIndexInvalidArg)
+				}
+				seenV[vk] = struct{}{}
+				plan.retirePtrs = append(plan.retirePtrs, vk)
+			}
+		}
+
+		if !old.Finalizing && old.NormalJobs > 0 {
+			wk := ColdRunScopeTSKey{
+				ScopeL4: old.Scope.L4,
+				GroupTS: coldqueue.GroupTimestampMS(old.GroupID),
+				GroupID: old.GroupID,
+			}
+			if _, dup := seenW[wk]; dup {
+				return nil, fmt.Errorf("statestore/queue: ColdSpillBatch run scope-ts collision: %w", ErrColdIndexInvalidArg)
+			}
+			seenW[wk] = struct{}{}
+			plan.retireScopeTS = append(plan.retireScopeTS, wk)
+		}
+	}
+
+	// 4. Live pending finalizes ('f' + 'k').
+	for i := range batch.PendingFinalizes {
+		pf := batch.PendingFinalizes[i]
+		if err := validateColdPendingFinalize(&pf, ErrColdIndexInvalidArg); err != nil {
+			return nil, err
+		}
+		fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+		if _, dup := seenF[fk]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate pending finalize key: %w", ErrColdIndexInvalidArg)
+		}
+		seenF[fk] = struct{}{}
+		finKey := queue.FinalizeItemKey(pf.GroupID)
+		if _, dup := seenK[finKey]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate pending finalize item key: %w", ErrColdIndexInvalidArg)
+		}
+		seenK[finKey] = struct{}{}
+		if hasView {
+			_, kOK, err := view.getFinByItem(finKey)
+			if err != nil {
+				return nil, err
+			}
+			if kOK {
+				return nil, fmt.Errorf("statestore/queue: pending finalize already exists for group: %w", ErrColdIndexStaleEpoch)
+			}
+		}
+		plan.livePendingFin = append(plan.livePendingFin, pf)
+	}
+
+	// 5. Retire pending finalizes ('f' + 'k', fenced against RunView).
+	for i := range batch.RetirePendingFinalizes {
+		pk := batch.RetirePendingFinalizes[i]
+		if err := validateColdPendingFinalizeKey(&pk); err != nil {
+			return nil, err
+		}
+		if _, dup := seenF[pk]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch pending finalize live/retire collision: %w", ErrColdIndexInvalidArg)
+		}
+		seenF[pk] = struct{}{}
+		finKey := queue.FinalizeItemKey(pk.GroupID)
+		if _, dup := seenK[finKey]; dup {
+			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch pending finalize item key collision: %w", ErrColdIndexInvalidArg)
+		}
+		seenK[finKey] = struct{}{}
+		if hasView {
+			cur, kOK, err := view.getFinByItem(finKey)
+			if err != nil {
+				return nil, err
+			}
+			if kOK && (cur.EnqueueLSN != pk.EnqueueLSN || cur.GroupID != pk.GroupID) {
+				return nil, fmt.Errorf("statestore/queue: pending finalize reverse key mismatch: %w", ErrColdIndexStaleEpoch)
+			}
+		}
+		plan.retirePending = append(plan.retirePending, pk)
+	}
+
+	return plan, nil
+}
+
+type pendingFinDeleteTarget struct {
+	itemKey   queue.ItemKey
+	singleLSN uint64
+	multiLSNs map[uint64]struct{}
+}
+
+func (t *pendingFinDeleteTarget) matches(enqLSN uint64) bool {
+	if t.multiLSNs != nil {
+		_, ok := t.multiLSNs[enqLSN]
+		return ok
+	}
+	return enqLSN == t.singleLSN
+}
+
+func groupPendingFinalizeDeleteTargets(keys []ColdPendingFinalizeKey) []pendingFinDeleteTarget {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		return []pendingFinDeleteTarget{{
+			itemKey:   queue.FinalizeItemKey(keys[0].GroupID),
+			singleLSN: keys[0].EnqueueLSN,
+		}}
+	}
+	out := make([]pendingFinDeleteTarget, 0, len(keys))
+	byItem := make(map[queue.ItemKey]int, len(keys))
+	for i := range keys {
+		ik := queue.FinalizeItemKey(keys[i].GroupID)
+		lsn := keys[i].EnqueueLSN
+		if idx, ok := byItem[ik]; ok {
+			t := &out[idx]
+			if t.multiLSNs == nil {
+				if t.singleLSN == lsn {
+					continue
+				}
+				t.multiLSNs = map[uint64]struct{}{
+					t.singleLSN: {},
+					lsn:         {},
+				}
+			} else {
+				t.multiLSNs[lsn] = struct{}{}
+			}
+		} else {
+			byItem[ik] = len(out)
+			out = append(out, pendingFinDeleteTarget{
+				itemKey:   ik,
+				singleLSN: lsn,
+			})
+		}
+	}
+	return out
 }

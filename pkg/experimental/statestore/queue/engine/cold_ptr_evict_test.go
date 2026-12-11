@@ -124,6 +124,56 @@ func (l *lockAssertingColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, 
 	return l.ColdIndex.ScanReadyCandidates(opts, maxValid, aborted)
 }
 
+func (l *lockAssertingColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error {
+	l.checkLocks("DeleteRunKeys")
+	return l.ColdIndex.DeleteRunKeys(maxSpillEpoch, keys)
+}
+
+func (l *lockAssertingColdIndex) GetColdRun(groupID [16]byte, maxValid uint64, aborted []EpochRange) (ColdRunMeta, bool, error) {
+	l.checkLocks("GetColdRun")
+	return l.ColdIndex.GetColdRun(groupID, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) GetColdSingletonLock(scopeL4, keyHash [16]byte, maxValid uint64, aborted []EpochRange) ([16]byte, bool, error) {
+	l.checkLocks("GetColdSingletonLock")
+	return l.ColdIndex.GetColdSingletonLock(scopeL4, keyHash, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) GetColdRunByItem(itemIDHash queue.ItemKey, maxValid uint64, aborted []EpochRange) ([16]byte, bool, error) {
+	l.checkLocks("GetColdRunByItem")
+	return l.ColdIndex.GetColdRunByItem(itemIDHash, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) GetColdPendingFinalize(enqueueLSN uint64, groupID [16]byte, maxValid uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error) {
+	l.checkLocks("GetColdPendingFinalize")
+	return l.ColdIndex.GetColdPendingFinalize(enqueueLSN, groupID, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) GetColdPendingFinalizeByItemKey(itemKey queue.ItemKey, maxValid uint64, aborted []EpochRange) (ColdPendingFinalize, bool, error) {
+	l.checkLocks("GetColdPendingFinalizeByItemKey")
+	return l.ColdIndex.GetColdPendingFinalizeByItemKey(itemKey, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, maxValid uint64, aborted []EpochRange) (ColdRunByPointerListResult, error) {
+	l.checkLocks("ListColdRunsByPointer")
+	return l.ColdIndex.ListColdRunsByPointer(opts, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, maxValid uint64, aborted []EpochRange) (ColdRunByScopeTSListResult, error) {
+	l.checkLocks("ListColdRunsByScopeTS")
+	return l.ColdIndex.ListColdRunsByScopeTS(opts, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValid uint64, aborted []EpochRange) (ColdRunListAllResult, error) {
+	l.checkLocks("ListColdRunsAll")
+	return l.ColdIndex.ListColdRunsAll(opts, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, maxValid uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	l.checkLocks("ListColdPendingFinalizes")
+	return l.ColdIndex.ListColdPendingFinalizes(opts, maxValid, aborted)
+}
+
 func openColdPtrEvictTestStack(
 	t *testing.T,
 	seed uint64,

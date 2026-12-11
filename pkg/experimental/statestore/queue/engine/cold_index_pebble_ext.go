@@ -174,23 +174,13 @@ func decodeColdIdxPtrVal(ptrHash coldqueue.PointerHash, spillEpoch uint64, v []b
 			deleted:     true,
 		}, nil
 	}
-	if len(v) < 2 || (v[0]&^coldIdxPtrLiveFlagsMask) != 0 {
+	if len(v) != coldIdxPtrLiveValLen || (v[0]&^coldIdxPtrLiveFlagsMask) != 0 {
 		return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta value length %d", ErrColdIndexCorrupt, len(v))
 	}
-	var shallowTombSafeLSN uint64
-	switch v[1] {
-	case coldIdxPtrValVersionV1:
-		if len(v) != coldIdxPtrLiveValLenV1 {
-			return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta v1 value length %d", ErrColdIndexCorrupt, len(v))
-		}
-	case coldIdxPtrValVersion:
-		if len(v) != coldIdxPtrLiveValLen {
-			return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta v2 value length %d", ErrColdIndexCorrupt, len(v))
-		}
-		shallowTombSafeLSN = binary.LittleEndian.Uint64(v[74:82])
-	default:
+	if v[1] != coldIdxPtrValVersion {
 		return ColdPointerMeta{}, fmt.Errorf("%w: unsupported pointer meta value version %d", ErrColdIndexCorrupt, v[1])
 	}
+	shallowTombSafeLSN := binary.LittleEndian.Uint64(v[74:82])
 	flags := v[0]
 	tier := ColdStorageTier((flags & coldIdxPtrFlagTierMask) >> coldIdxPtrFlagTierShift)
 	if tier > ColdStorageTierODirect {
@@ -409,7 +399,7 @@ func (p *PebbleColdIndex) validatePointerHashScopeMatchesLocked(ptrHash coldqueu
 }
 
 // PutPointerMeta writes 'h' and 'p' records under spillEpoch and advances
-// MaxWrittenEpoch (upgrading 'm' to v2 on first v2 prefix write).
+// MaxWrittenEpoch.
 func (p *PebbleColdIndex) PutPointerMeta(spillEpoch uint64, metas []ColdPointerMeta) error {
 	return p.WriteSpillBatch(spillEpoch, ColdSpillBatch{PtrMetas: metas})
 }
@@ -573,9 +563,6 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 			return err
 		}
 	}
-
-	touchedV2 := len(batch.PtrMetas) > 0 || len(batch.RetirePtrRefs) > 0 || len(batch.ShallowItems) > 0 || len(shallowMarkers) > 0
-	touchedV3 := len(batch.ReadyPtrs) > 0 || len(batch.RetireReadyPtrKeys) > 0 || len(batch.ReadyScopes) > 0 || len(batch.RetireReadyScopeKeys) > 0 || len(batch.PtrMetas) > 0
 
 	// 3. Live 'h' & 'p' records.
 	for i := range batch.PtrMetas {
@@ -749,19 +736,18 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 		}
 	}
 
+	// 11. Run-tracker and pending-finalize key families ('t', 'l', 'u', 'v', 'w', 'f', 'k').
+	if err := p.stageRunBatchLocked(b, spillEpoch, &batch, checkExistingSameEpoch); err != nil {
+		return err
+	}
+
 	newMax := p.maxWrittenEpoch
 	if spillEpoch > newMax {
 		newMax = spillEpoch
 	}
-	newFmtVer := p.formatVersion
-	if touchedV3 && newFmtVer < coldIdxFormatV3 {
-		newFmtVer = coldIdxFormatV3
-	} else if touchedV2 && newFmtVer < coldIdxFormatV2 {
-		newFmtVer = coldIdxFormatV2
-	}
-	if newMax != p.maxWrittenEpoch || newFmtVer != p.formatVersion {
-		var metaBuf [coldIdxMetaValLenV2]byte
-		metaVal := encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch, newFmtVer, p.scrubSealedEpoch)
+	if newMax != p.maxWrittenEpoch {
+		var metaBuf [coldIdxMetaValLen]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch, coldIdxFormatV1, p.scrubSealedEpoch)
 		if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 			return err
 		}
@@ -774,7 +760,7 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 		p.maxWrittenEpoch = newMax
 		p.maxWrittenEpochAtomic.Store(newMax)
 	}
-	p.formatVersion = newFmtVer
+	p.formatVersion = coldIdxFormatV1
 	p.writeSeq++
 	return nil
 }
@@ -2511,12 +2497,9 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 }
 
 const (
-	coldIdxPrefixCutBinding   byte = 'b'
-	coldIdxCutBindingKeyLen        = 1 + 8 // 'b'(1) + ^CutEpoch(8, BE)
-	coldIdxCutBindingValLenV1      = 32    // CheckpointLSN(8) + EvictedPtrs(8) + EvictedItems(8) + EvictedWheel(8)
-	coldIdxCutBindingValLenV2      = 48    // + ShallowFIFOPtrs(8) + ShallowFIFOItems(8)
-	coldIdxCutBindingValLenV3      = 64    // + CutID(16)
-	coldIdxCutBindingValLen        = 88    // + EvictedReadyPtrs(8) + EvictedShallowPtrs(8) + EvictedShallowItems(8)
+	coldIdxPrefixCutBinding byte = 'b'
+	coldIdxCutBindingKeyLen      = 1 + 8 // 'b'(1) + ^CutEpoch(8, BE)
+	coldIdxCutBindingValLen      = 152   // CheckpointLSN(8)+EvictedPtrs(8)+EvictedItems(8)+EvictedWheel(8)+ShallowFIFOPtrs(8)+ShallowFIFOItems(8)+CutID(16)+EvictedReadyPtrs(8)+EvictedShallowPtrs(8)+EvictedShallowItems(8)+EvictedRunCount(8)+EvictedRunItemCount(8)+EvictedRunFOECount(8)+EvictedRunUnfinalizedCount(8)+EvictedSingletonLockCount(8)+EvictedPendingFinCount(8)+EvictedRunDigest(16)
 )
 
 func encodeColdIdxCutBindingKey(dst *[coldIdxCutBindingKeyLen]byte, cutEpoch uint64) {
@@ -2535,34 +2518,39 @@ func encodeColdIdxCutBindingVal(dst *[coldIdxCutBindingValLen]byte, b ColdCheckp
 	binary.LittleEndian.PutUint64(dst[64:72], uint64(b.EvictedReadyPtrCount))
 	binary.LittleEndian.PutUint64(dst[72:80], uint64(b.EvictedShallowPtrCount))
 	binary.LittleEndian.PutUint64(dst[80:88], uint64(b.EvictedShallowItemCount))
+	binary.LittleEndian.PutUint64(dst[88:96], uint64(b.EvictedRunCount))
+	binary.LittleEndian.PutUint64(dst[96:104], uint64(b.EvictedRunItemCount))
+	binary.LittleEndian.PutUint64(dst[104:112], uint64(b.EvictedRunFOECount))
+	binary.LittleEndian.PutUint64(dst[112:120], uint64(b.EvictedRunUnfinalizedCount))
+	binary.LittleEndian.PutUint64(dst[120:128], uint64(b.EvictedSingletonLockCount))
+	binary.LittleEndian.PutUint64(dst[128:136], uint64(b.EvictedPendingFinCount))
+	copy(dst[136:152], b.EvictedRunDigest[:])
 }
 
 func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutBinding, error) {
-	if len(val) != coldIdxCutBindingValLen &&
-		len(val) != coldIdxCutBindingValLenV3 &&
-		len(val) != coldIdxCutBindingValLenV2 &&
-		len(val) != coldIdxCutBindingValLenV1 {
+	if len(val) != coldIdxCutBindingValLen {
 		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: checkpoint cut binding length %d", ErrColdIndexCorrupt, len(val))
 	}
 	b := ColdCheckpointCutBinding{
-		CutEpoch:          cutEpoch,
-		CheckpointLSN:     binary.LittleEndian.Uint64(val[0:8]),
-		EvictedPtrCount:   int64(binary.LittleEndian.Uint64(val[8:16])),
-		EvictedItemCount:  int64(binary.LittleEndian.Uint64(val[16:24])),
-		EvictedWheelCount: int64(binary.LittleEndian.Uint64(val[24:32])),
+		CutEpoch:                   cutEpoch,
+		CheckpointLSN:              binary.LittleEndian.Uint64(val[0:8]),
+		EvictedPtrCount:            int64(binary.LittleEndian.Uint64(val[8:16])),
+		EvictedItemCount:           int64(binary.LittleEndian.Uint64(val[16:24])),
+		EvictedWheelCount:          int64(binary.LittleEndian.Uint64(val[24:32])),
+		ShallowFIFOPtrCount:        int64(binary.LittleEndian.Uint64(val[32:40])),
+		ShallowFIFOItemCount:       int64(binary.LittleEndian.Uint64(val[40:48])),
+		EvictedReadyPtrCount:       int64(binary.LittleEndian.Uint64(val[64:72])),
+		EvictedShallowPtrCount:     int64(binary.LittleEndian.Uint64(val[72:80])),
+		EvictedShallowItemCount:    int64(binary.LittleEndian.Uint64(val[80:88])),
+		EvictedRunCount:            int64(binary.LittleEndian.Uint64(val[88:96])),
+		EvictedRunItemCount:        int64(binary.LittleEndian.Uint64(val[96:104])),
+		EvictedRunFOECount:         int64(binary.LittleEndian.Uint64(val[104:112])),
+		EvictedRunUnfinalizedCount: int64(binary.LittleEndian.Uint64(val[112:120])),
+		EvictedSingletonLockCount:  int64(binary.LittleEndian.Uint64(val[120:128])),
+		EvictedPendingFinCount:     int64(binary.LittleEndian.Uint64(val[128:136])),
 	}
-	if len(val) >= coldIdxCutBindingValLenV2 {
-		b.ShallowFIFOPtrCount = int64(binary.LittleEndian.Uint64(val[32:40]))
-		b.ShallowFIFOItemCount = int64(binary.LittleEndian.Uint64(val[40:48]))
-	}
-	if len(val) >= coldIdxCutBindingValLenV3 {
-		copy(b.CutID[:], val[48:64])
-	}
-	if len(val) == coldIdxCutBindingValLen {
-		b.EvictedReadyPtrCount = int64(binary.LittleEndian.Uint64(val[64:72]))
-		b.EvictedShallowPtrCount = int64(binary.LittleEndian.Uint64(val[72:80]))
-		b.EvictedShallowItemCount = int64(binary.LittleEndian.Uint64(val[80:88]))
-	}
+	copy(b.CutID[:], val[48:64])
+	copy(b.EvictedRunDigest[:], val[136:152])
 	if !validateColdCheckpointCutBindingCounts(&b) {
 		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: invalid checkpoint cut binding counts", ErrColdIndexCorrupt)
 	}
@@ -2596,13 +2584,9 @@ func (p *PebbleColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) 
 	if binding.CutEpoch > newCommitted {
 		newCommitted = binding.CutEpoch
 	}
-	newFmtVer := p.formatVersion
-	if newFmtVer < coldIdxFormatV3 {
-		newFmtVer = coldIdxFormatV3
-	}
-	if newCommitted != p.committedEpoch || newFmtVer != p.formatVersion {
-		var metaBuf [coldIdxMetaValLenV2]byte
-		metaVal := encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, newCommitted, newFmtVer, p.scrubSealedEpoch)
+	if newCommitted != p.committedEpoch {
+		var metaBuf [coldIdxMetaValLen]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, newCommitted, coldIdxFormatV1, p.scrubSealedEpoch)
 		if err := p.batch.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 			p.batch.Reset()
 			return err
@@ -2614,7 +2598,7 @@ func (p *PebbleColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) 
 	}
 	p.batch.Reset()
 	p.committedEpoch = newCommitted
-	p.formatVersion = newFmtVer
+	p.formatVersion = coldIdxFormatV1
 	p.writeSeq++
 	return nil
 }

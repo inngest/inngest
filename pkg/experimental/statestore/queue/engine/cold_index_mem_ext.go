@@ -191,6 +191,11 @@ func (m *MemColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) 
 		}
 	}
 
+	runPlan, err := m.prepareRunBatchLocked(spillEpoch, &batch)
+	if err != nil {
+		return err
+	}
+
 	// All checks passed; apply mutations atomically under m.mu.
 	for i := range batch.Items {
 		e := cloneColdIndexEntry(batch.Items[i], true)
@@ -413,6 +418,8 @@ func (m *MemColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) 
 		}
 		byEp[spillEpoch] = memReadyScopeEntry{deleted: true}
 	}
+
+	m.applyRunBatchLocked(spillEpoch, runPlan)
 
 	if spillEpoch > m.maxWrittenEpoch {
 		m.maxWrittenEpoch = spillEpoch
@@ -1708,7 +1715,7 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 	return res, nil
 }
 
-func (m *MemColdIndex) scrubV2PhasesLocked(
+func (m *MemColdIndex) scrubExtPhasesLocked(
 	ctx context.Context,
 	nextPhase uint8,
 	nextKey []byte,
@@ -2146,8 +2153,17 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 			}
 		}
 		if !hitBudget {
-			nextPhase = coldIdxScrubPhaseCutBinding
+			nextPhase = coldIdxScrubPhaseRun
 			nextKey = nil
+		}
+	}
+
+	// Run-tracker and pending-finalize prefixes ('t', 'l', 'u', 'v', 'w', 'f', 'k').
+	if nextPhase >= coldIdxScrubPhaseRun && nextPhase <= coldIdxScrubPhasePendingFinItem && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var err error
+		nextPhase, nextKey, err = m.scrubRunPhasesLocked(ctx, nextPhase, nextKey, maxKeys, maxEpoch, aborted, stats)
+		if err != nil {
+			return nextPhase, nextKey, err
 		}
 	}
 
@@ -2196,7 +2212,7 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 	return nextPhase, nextKey, nil
 }
 
-func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte, snapVer uint8) []byte {
+func (m *MemColdIndex) appendSnapshotExtSectionsLocked(buf []byte) []byte {
 	buf = binary.LittleEndian.AppendUint64(buf, m.scrubSealedEpoch)
 
 	// 1. 'h' records
@@ -2312,121 +2328,111 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte, snapVer uint8)
 		buf = append(buf, v...)
 	}
 
-	// 4. 'b' checkpoint cut bindings: optional in v2/v3 when empty (preserving
-	//    v2 fixtures byte-for-byte); always written (count may be 0) in v4+.
-	if snapVer >= memColdIndexSnapVersionV4 || len(m.cutBindings) > 0 {
-		epochs := make([]uint64, 0, len(m.cutBindings))
-		for ep := range m.cutBindings {
-			epochs = append(epochs, ep)
-		}
-		sort.Slice(epochs, func(i, j int) bool { return epochs[i] < epochs[j] })
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(epochs)))
-		var bVal [coldIdxCutBindingValLen]byte
-		for _, ep := range epochs {
-			buf = binary.LittleEndian.AppendUint64(buf, ep)
-			encodeColdIdxCutBindingVal(&bVal, m.cutBindings[ep])
-			if snapVer >= memColdIndexSnapVersionV3 {
-				buf = binary.LittleEndian.AppendUint32(buf, uint32(len(bVal)))
-			}
-			buf = append(buf, bVal[:]...)
-		}
+	// 4. 'b' checkpoint cut bindings (always length-prefixed with 152 B values).
+	epochs := make([]uint64, 0, len(m.cutBindings))
+	for ep := range m.cutBindings {
+		epochs = append(epochs, ep)
+	}
+	sort.Slice(epochs, func(i, j int) bool { return epochs[i] < epochs[j] })
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(epochs)))
+	var bVal [coldIdxCutBindingValLen]byte
+	for _, ep := range epochs {
+		buf = binary.LittleEndian.AppendUint64(buf, ep)
+		encodeColdIdxCutBindingVal(&bVal, m.cutBindings[ep])
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(bVal)))
+		buf = append(buf, bVal[:]...)
 	}
 
-	// 5 & 6. 's' (per-scope ready pointers) and 'r' (per-L4 ready scope heads) in v4+.
-	if snapVer >= memColdIndexSnapVersionV4 {
-		type sRec struct {
-			key   ColdReadyPtrKey
-			epoch uint64
-			ent   memReadyPtrEntry
-		}
-		var sRecs []sRec
-		for _, byKey := range m.readyPtrs {
-			for k, byEp := range byKey {
-				for ep, ent := range byEp {
-					sRecs = append(sRecs, sRec{key: k, epoch: ep, ent: ent})
-				}
-			}
-		}
-		sort.Slice(sRecs, func(i, j int) bool {
-			if c := bytes.Compare(sRecs[i].key.ScopeL4[:], sRecs[j].key.ScopeL4[:]); c != 0 {
-				return c < 0
-			}
-			if c := compareReadyPtrSlot(sRecs[i].key.MinAtMS, sRecs[i].key.PointerHash, sRecs[j].key.MinAtMS, sRecs[j].key.PointerHash); c != 0 {
-				return c < 0
-			}
-			return sRecs[i].epoch > sRecs[j].epoch
-		})
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sRecs)))
-		var sVal [coldIdxReadyPtrLiveValLen]byte
-		for i := range sRecs {
-			r := &sRecs[i]
-			buf = append(buf, r.key.ScopeL4[:]...)
-			buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
-			buf = append(buf, r.key.PointerHash[:]...)
-			buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
-			v := encodeColdIdxReadyPtrVal(&sVal, r.ent.coldCount, r.ent.deleted)
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
-			buf = append(buf, v...)
-		}
-
-		type rRec struct {
-			key   ColdReadyScopeKey
-			epoch uint64
-			ent   memReadyScopeEntry
-		}
-		var rRecs []rRec
-		for k, byEp := range m.readyScopes {
+	// 5 & 6. 's' (per-scope ready pointers) and 'r' (per-L4 ready scope heads).
+	type sRec struct {
+		key   ColdReadyPtrKey
+		epoch uint64
+		ent   memReadyPtrEntry
+	}
+	var sRecs []sRec
+	for _, byKey := range m.readyPtrs {
+		for k, byEp := range byKey {
 			for ep, ent := range byEp {
-				rRecs = append(rRecs, rRec{key: k, epoch: ep, ent: ent})
+				sRecs = append(sRecs, sRec{key: k, epoch: ep, ent: ent})
 			}
-		}
-		sort.Slice(rRecs, func(i, j int) bool {
-			if c := compareReadyScopeSlot(rRecs[i].key.MinAtMS, rRecs[i].key.ScopeL4, rRecs[j].key.MinAtMS, rRecs[j].key.ScopeL4); c != 0 {
-				return c < 0
-			}
-			return rRecs[i].epoch > rRecs[j].epoch
-		})
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(rRecs)))
-		var rVal [coldIdxReadyScopeLiveValLen]byte
-		for i := range rRecs {
-			r := &rRecs[i]
-			buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
-			buf = append(buf, r.key.ScopeL4[:]...)
-			buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
-			v := encodeColdIdxReadyScopeVal(&rVal, r.ent.scope, r.ent.deleted)
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
-			buf = append(buf, v...)
 		}
 	}
+	sort.Slice(sRecs, func(i, j int) bool {
+		if c := bytes.Compare(sRecs[i].key.ScopeL4[:], sRecs[j].key.ScopeL4[:]); c != 0 {
+			return c < 0
+		}
+		if c := compareReadyPtrSlot(sRecs[i].key.MinAtMS, sRecs[i].key.PointerHash, sRecs[j].key.MinAtMS, sRecs[j].key.PointerHash); c != 0 {
+			return c < 0
+		}
+		return sRecs[i].epoch > sRecs[j].epoch
+	})
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sRecs)))
+	var sVal [coldIdxReadyPtrLiveValLen]byte
+	for i := range sRecs {
+		r := &sRecs[i]
+		buf = append(buf, r.key.ScopeL4[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
+		buf = append(buf, r.key.PointerHash[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+		v := encodeColdIdxReadyPtrVal(&sVal, r.ent.coldCount, r.ent.deleted)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+		buf = append(buf, v...)
+	}
+
+	type rRec struct {
+		key   ColdReadyScopeKey
+		epoch uint64
+		ent   memReadyScopeEntry
+	}
+	var rRecs []rRec
+	for k, byEp := range m.readyScopes {
+		for ep, ent := range byEp {
+			rRecs = append(rRecs, rRec{key: k, epoch: ep, ent: ent})
+		}
+	}
+	sort.Slice(rRecs, func(i, j int) bool {
+		if c := compareReadyScopeSlot(rRecs[i].key.MinAtMS, rRecs[i].key.ScopeL4, rRecs[j].key.MinAtMS, rRecs[j].key.ScopeL4); c != 0 {
+			return c < 0
+		}
+		return rRecs[i].epoch > rRecs[j].epoch
+	})
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(rRecs)))
+	var rVal [coldIdxReadyScopeLiveValLen]byte
+	for i := range rRecs {
+		r := &rRecs[i]
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
+		buf = append(buf, r.key.ScopeL4[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+		v := encodeColdIdxReadyScopeVal(&rVal, r.ent.scope, r.ent.deleted)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+		buf = append(buf, v...)
+	}
+
+	// 7..13. Run-tracker and pending-finalize sections ('t', 'l', 'u', 'v', 'w', 'f', 'k').
+	buf = m.appendRunSnapshotSectionsLocked(buf)
 	return buf
 }
 
-func decodeMemSnapshotV2Sections(
+func decodeMemSnapshotExtSections(
 	payload []byte,
 	off int,
-	ver uint8,
-	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
-	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
-	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
-	readyPtrs map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry,
-	readyScopes map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry,
-	cutBindings map[uint64]ColdCheckpointCutBinding,
-) (int, uint64, error) {
+	out *decodedMemColdIndexSnapshot,
+) (int, error) {
 	if len(payload)-off < 8 {
-		return 0, 0, fmt.Errorf("%w: truncated scrubSealedEpoch", ErrColdIndexCorrupt)
+		return 0, fmt.Errorf("%w: truncated scrubSealedEpoch", ErrColdIndexCorrupt)
 	}
-	scrubSealed := binary.LittleEndian.Uint64(payload[off : off+8])
+	out.scrubSealed = binary.LittleEndian.Uint64(payload[off : off+8])
 	off += 8
 
 	// 1. 'h'
 	if len(payload)-off < 4 {
-		return 0, 0, fmt.Errorf("%w: truncated hash count", ErrColdIndexCorrupt)
+		return 0, fmt.Errorf("%w: truncated hash count", ErrColdIndexCorrupt)
 	}
 	hCount := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	for range hCount {
 		if len(payload)-off < 16+8+4 {
-			return 0, 0, fmt.Errorf("%w: truncated hash record header", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated hash record header", ErrColdIndexCorrupt)
 		}
 		var h coldqueue.PointerHash
 		copy(h[:], payload[off:off+16])
@@ -2436,31 +2442,31 @@ func decodeMemSnapshotV2Sections(
 		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
 		if uint64(vLenU) > uint64(len(payload)-off) {
-			return 0, 0, fmt.Errorf("%w: truncated hash record value", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated hash record value", ErrColdIndexCorrupt)
 		}
 		vLen := int(vLenU)
 		ptr, isDel, err := decodeColdIdxHashVal(payload[off : off+vLen])
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		off += vLen
-		byEp := ptrKeys[h]
+		byEp := out.ptrKeys[h]
 		if byEp == nil {
 			byEp = make(map[uint64]memPtrKeyEntry)
-			ptrKeys[h] = byEp
+			out.ptrKeys[h] = byEp
 		}
 		byEp[ep] = memPtrKeyEntry{ptr: ptr, deleted: isDel}
 	}
 
 	// 2. 'p'
 	if len(payload)-off < 4 {
-		return 0, 0, fmt.Errorf("%w: truncated ptr meta count", ErrColdIndexCorrupt)
+		return 0, fmt.Errorf("%w: truncated ptr meta count", ErrColdIndexCorrupt)
 	}
 	pCount := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	for range pCount {
 		if len(payload)-off < 16+16+8+4 {
-			return 0, 0, fmt.Errorf("%w: truncated ptr meta record header", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated ptr meta record header", ErrColdIndexCorrupt)
 		}
 		var scopeL4 [16]byte
 		copy(scopeL4[:], payload[off:off+16])
@@ -2473,18 +2479,18 @@ func decodeMemSnapshotV2Sections(
 		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
 		if uint64(vLenU) > uint64(len(payload)-off) {
-			return 0, 0, fmt.Errorf("%w: truncated ptr meta record value", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated ptr meta record value", ErrColdIndexCorrupt)
 		}
 		vLen := int(vLenU)
 		meta, err := decodeColdIdxPtrVal(h, ep, payload[off:off+vLen])
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		off += vLen
-		byPtr := ptrMetas[scopeL4]
+		byPtr := out.ptrMetas[scopeL4]
 		if byPtr == nil {
 			byPtr = make(map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
-			ptrMetas[scopeL4] = byPtr
+			out.ptrMetas[scopeL4] = byPtr
 		}
 		byEp := byPtr[h]
 		if byEp == nil {
@@ -2496,13 +2502,13 @@ func decodeMemSnapshotV2Sections(
 
 	// 3. 'q'
 	if len(payload)-off < 4 {
-		return 0, 0, fmt.Errorf("%w: truncated shallow FIFO count", ErrColdIndexCorrupt)
+		return 0, fmt.Errorf("%w: truncated shallow FIFO count", ErrColdIndexCorrupt)
 	}
 	qCount := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	for range qCount {
 		if len(payload)-off < 16+1+8+16+8+4 {
-			return 0, 0, fmt.Errorf("%w: truncated shallow FIFO record header", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated shallow FIFO record header", ErrColdIndexCorrupt)
 		}
 		var sk shallowSlotKey
 		copy(sk.PointerHash[:], payload[off:off+16])
@@ -2510,7 +2516,7 @@ func decodeMemSnapshotV2Sections(
 		sk.Lane = coldqueue.LaneID(payload[off])
 		off++
 		if err := validateShallowLane(sk.Lane); err != nil {
-			return 0, 0, fmt.Errorf("%w: invalid lane in shallow FIFO snapshot", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: invalid lane in shallow FIFO snapshot", ErrColdIndexCorrupt)
 		}
 		sk.AtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
 		off += 8
@@ -2521,18 +2527,18 @@ func decodeMemSnapshotV2Sections(
 		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
 		if uint64(vLenU) > uint64(len(payload)-off) {
-			return 0, 0, fmt.Errorf("%w: truncated shallow FIFO record value", ErrColdIndexCorrupt)
+			return 0, fmt.Errorf("%w: truncated shallow FIFO record value", ErrColdIndexCorrupt)
 		}
 		vLen := int(vLenU)
 		qItem, delMaxMut, isDel, err := decodeColdIdxQueueVal(sk.PointerHash, sk.Lane, sk.AtMS, sk.ItemIDHash, ep, payload[off:off+vLen])
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		off += vLen
-		byEp := shallow[sk]
+		byEp := out.shallow[sk]
 		if byEp == nil {
 			byEp = make(map[uint64]memShallowEntry)
-			shallow[sk] = byEp
+			out.shallow[sk] = byEp
 		}
 		byEp[ep] = memShallowEntry{
 			item:      qItem,
@@ -2541,137 +2547,113 @@ func decodeMemSnapshotV2Sections(
 		}
 	}
 
-	// 4. 'b' checkpoint cut bindings (mandatory in v4+, optional in v2/v3).
-	if ver >= memColdIndexSnapVersionV4 || off < len(payload) {
-		if len(payload)-off < 4 {
-			return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding count", ErrColdIndexCorrupt)
+	// 4. 'b' checkpoint cut bindings
+	if len(payload)-off < 4 {
+		return 0, fmt.Errorf("%w: truncated checkpoint cut binding count", ErrColdIndexCorrupt)
+	}
+	bCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range bCount {
+		if len(payload)-off < 8+4 {
+			return 0, fmt.Errorf("%w: truncated checkpoint cut binding record header", ErrColdIndexCorrupt)
 		}
-		bCount := binary.LittleEndian.Uint32(payload[off : off+4])
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		if ver >= memColdIndexSnapVersionV3 {
-			for range bCount {
-				if len(payload)-off < 8+4 {
-					return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record header", ErrColdIndexCorrupt)
-				}
-				ep := binary.LittleEndian.Uint64(payload[off : off+8])
-				off += 8
-				vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
-				off += 4
-				if uint64(vLenU) > uint64(len(payload)-off) {
-					return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record value", ErrColdIndexCorrupt)
-				}
-				vLen := int(vLenU)
-				b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+vLen])
-				if err != nil {
-					return 0, 0, err
-				}
-				off += vLen
-				cutBindings[ep] = b
-			}
-		} else if bCount > 0 {
-			rem := uint64(len(payload) - off)
-			var valLen int
-			switch rem {
-			case uint64(bCount) * (8 + coldIdxCutBindingValLenV1):
-				valLen = coldIdxCutBindingValLenV1
-			case uint64(bCount) * (8 + coldIdxCutBindingValLenV2):
-				valLen = coldIdxCutBindingValLenV2
-			default:
-				return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record", ErrColdIndexCorrupt)
-			}
-			for range bCount {
-				ep := binary.LittleEndian.Uint64(payload[off : off+8])
-				off += 8
-				b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+valLen])
-				if err != nil {
-					return 0, 0, err
-				}
-				off += valLen
-				cutBindings[ep] = b
-			}
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, fmt.Errorf("%w: truncated checkpoint cut binding record value", ErrColdIndexCorrupt)
 		}
+		vLen := int(vLenU)
+		b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+vLen])
+		if err != nil {
+			return 0, err
+		}
+		off += vLen
+		out.cutBindings[ep] = b
 	}
 
-	// 5 & 6. 's' and 'r' sections in v4+.
-	if ver >= memColdIndexSnapVersionV4 {
-		if len(payload)-off < 4 {
-			return 0, 0, fmt.Errorf("%w: truncated ready pointer count", ErrColdIndexCorrupt)
-		}
-		sCount := binary.LittleEndian.Uint32(payload[off : off+4])
-		off += 4
-		for range sCount {
-			if len(payload)-off < 16+8+16+8+4 {
-				return 0, 0, fmt.Errorf("%w: truncated ready pointer record header", ErrColdIndexCorrupt)
-			}
-			var k ColdReadyPtrKey
-			copy(k.ScopeL4[:], payload[off:off+16])
-			off += 16
-			k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
-			off += 8
-			copy(k.PointerHash[:], payload[off:off+16])
-			off += 16
-			ep := binary.LittleEndian.Uint64(payload[off : off+8])
-			off += 8
-			vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
-			off += 4
-			if uint64(vLenU) > uint64(len(payload)-off) {
-				return 0, 0, fmt.Errorf("%w: truncated ready pointer record value", ErrColdIndexCorrupt)
-			}
-			vLen := int(vLenU)
-			coldCount, isDel, err := decodeColdIdxReadyPtrVal(payload[off : off+vLen])
-			if err != nil {
-				return 0, 0, err
-			}
-			off += vLen
-			byKey := readyPtrs[k.ScopeL4]
-			if byKey == nil {
-				byKey = make(map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
-				readyPtrs[k.ScopeL4] = byKey
-			}
-			byEp := byKey[k]
-			if byEp == nil {
-				byEp = make(map[uint64]memReadyPtrEntry)
-				byKey[k] = byEp
-			}
-			byEp[ep] = memReadyPtrEntry{coldCount: coldCount, deleted: isDel}
-		}
-
-		if len(payload)-off < 4 {
-			return 0, 0, fmt.Errorf("%w: truncated ready scope count", ErrColdIndexCorrupt)
-		}
-		rCount := binary.LittleEndian.Uint32(payload[off : off+4])
-		off += 4
-		for range rCount {
-			if len(payload)-off < 8+16+8+4 {
-				return 0, 0, fmt.Errorf("%w: truncated ready scope record header", ErrColdIndexCorrupt)
-			}
-			var k ColdReadyScopeKey
-			k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
-			off += 8
-			copy(k.ScopeL4[:], payload[off:off+16])
-			off += 16
-			ep := binary.LittleEndian.Uint64(payload[off : off+8])
-			off += 8
-			vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
-			off += 4
-			if uint64(vLenU) > uint64(len(payload)-off) {
-				return 0, 0, fmt.Errorf("%w: truncated ready scope record value", ErrColdIndexCorrupt)
-			}
-			vLen := int(vLenU)
-			scope, isDel, err := decodeColdIdxReadyScopeVal(k.ScopeL4, payload[off:off+vLen])
-			if err != nil {
-				return 0, 0, err
-			}
-			off += vLen
-			byEp := readyScopes[k]
-			if byEp == nil {
-				byEp = make(map[uint64]memReadyScopeEntry)
-				readyScopes[k] = byEp
-			}
-			byEp[ep] = memReadyScopeEntry{scope: scope, deleted: isDel}
-		}
+	// 5. 's' ready pointers
+	if len(payload)-off < 4 {
+		return 0, fmt.Errorf("%w: truncated ready pointer count", ErrColdIndexCorrupt)
 	}
-	return off, scrubSealed, nil
+	sCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range sCount {
+		if len(payload)-off < 16+8+16+8+4 {
+			return 0, fmt.Errorf("%w: truncated ready pointer record header", ErrColdIndexCorrupt)
+		}
+		var k ColdReadyPtrKey
+		copy(k.ScopeL4[:], payload[off:off+16])
+		off += 16
+		k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+		off += 8
+		copy(k.PointerHash[:], payload[off:off+16])
+		off += 16
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, fmt.Errorf("%w: truncated ready pointer record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		coldCount, isDel, err := decodeColdIdxReadyPtrVal(payload[off : off+vLen])
+		if err != nil {
+			return 0, err
+		}
+		off += vLen
+		byKey := out.readyPtrs[k.ScopeL4]
+		if byKey == nil {
+			byKey = make(map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+			out.readyPtrs[k.ScopeL4] = byKey
+		}
+		byEp := byKey[k]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyPtrEntry)
+			byKey[k] = byEp
+		}
+		byEp[ep] = memReadyPtrEntry{coldCount: coldCount, deleted: isDel}
+	}
+
+	// 6. 'r' ready scope heads
+	if len(payload)-off < 4 {
+		return 0, fmt.Errorf("%w: truncated ready scope count", ErrColdIndexCorrupt)
+	}
+	rCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range rCount {
+		if len(payload)-off < 8+16+8+4 {
+			return 0, fmt.Errorf("%w: truncated ready scope record header", ErrColdIndexCorrupt)
+		}
+		var k ColdReadyScopeKey
+		k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+		off += 8
+		copy(k.ScopeL4[:], payload[off:off+16])
+		off += 16
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, fmt.Errorf("%w: truncated ready scope record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		scope, isDel, err := decodeColdIdxReadyScopeVal(k.ScopeL4, payload[off:off+vLen])
+		if err != nil {
+			return 0, err
+		}
+		off += vLen
+		byEp := out.readyScopes[k]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyScopeEntry)
+			out.readyScopes[k] = byEp
+		}
+		byEp[ep] = memReadyScopeEntry{scope: scope, deleted: isDel}
+	}
+
+	// 7..13. Run-tracker and pending-finalize sections ('t', 'l', 'u', 'v', 'w', 'f', 'k').
+	return decodeMemRunSnapshotSections(payload, off, out)
 }
 
 // RecordCheckpointCut records a durable cut binding and advances committedEpoch.

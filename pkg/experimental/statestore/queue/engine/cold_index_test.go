@@ -683,12 +683,7 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 	require.Equal(t, len(readyScopeFF), cmp.Split(readyScopeFF[:]))
 	require.Equal(t, 1, cmp.Split(coldIdxMetaKey))
 
-	// Verify v2 comparer splits 'i'/'g'/'h'/'p'/'q' at 17 B and leaves 's'/'r' unprefixed.
-	require.Equal(t, 17, coldIndexComparerV2.Split(queueFF[:]))
-	require.Equal(t, len(readyPtrFF), coldIndexComparerV2.Split(readyPtrFF[:]))
-	require.Equal(t, len(readyScopeFF), coldIndexComparerV2.Split(readyScopeFF[:]))
-
-	// Check ImmediateSuccessor invariants on prefix keys across all 6 prefixes and unprefixed keys.
+	// Check ImmediateSuccessor invariants on prefix keys and unprefixed keys.
 	prefixes := [][]byte{
 		itemZero[:17],
 		itemFF[:17],

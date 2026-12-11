@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"math"
@@ -953,15 +955,15 @@ func TestColdIndexV2_PebbleCrashableVFS_AllCrashCuts(t *testing.T) {
 func TestColdIndexV2_FormatFixturesAndDowngradePolicy(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. v1 MemColdIndex snapshot fixture + WipeForInstall clears v2 maps.
-	t.Run("MemColdIndex_V1SnapshotFixtureAndWipeClearsV2", func(t *testing.T) {
+	// 1. MemColdIndex V1 snapshot export/install clears stale maps on WipeForInstall
+	//    and rejects unknown snapshot versions with ErrColdIndexCorrupt.
+	t.Run("MemColdIndex_SnapshotRoundTripAndUnknownVersionGuard", func(t *testing.T) {
 		v1Src := NewMemColdIndex()
 		defer func() { _ = v1Src.Close() }()
 		e1 := makeTestColdEntry("v1-item", 1, 10, 1000, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
 		require.NoError(t, v1Src.PutBatch(1, []ColdIndexEntry{e1}))
 		require.NoError(t, v1Src.RecordCommittedEpoch(1))
 
-		// Because no 'h'/'p'/'q' records exist, snapshot encodes exact v1 format!
 		pinID, files, unpin, err := v1Src.PinSnapshotWithHandle()
 		require.NoError(t, err)
 		defer unpin()
@@ -969,9 +971,9 @@ func TestColdIndexV2_FormatFixturesAndDowngradePolicy(t *testing.T) {
 		n, rErr := v1Src.ReadSnapshotChunkForPin(pinID, files[0].Name, 0, rawSnap)
 		require.True(t, rErr == nil || rErr == io.EOF)
 		require.Equal(t, int(files[0].Size), n)
-		require.Equal(t, memColdIndexSnapVersionV1, rawSnap[4], "expected exact v1 snapshot fixture")
+		require.Equal(t, memColdIndexSnapVersionV1, rawSnap[4], "expected v1 snapshot format version")
 
-		// Seed dst with v2 'h'/'p'/'q' data, then install v1 snapshot -> WipeForInstall must clear all v2 maps!
+		// Seed dst with 'h'/'p'/'q' data, then install clean snapshot -> WipeForInstall must clear all maps!
 		dst := NewMemColdIndex()
 		defer func() { _ = dst.Close() }()
 		stalePtr := makeTestPointerKey(1, 1, 1, 900, 1, 1, 1)
@@ -996,101 +998,102 @@ func TestColdIndexV2_FormatFixturesAndDowngradePolicy(t *testing.T) {
 		gotStaleQ, err := dst.ScanShallowFIFO(ShallowFIFOScanOptions{PointerHash: stalePtr.PointerHash(), Lane: coldqueue.LaneNormal, Limit: 10}, 99, nil)
 		require.NoError(t, err)
 		require.Empty(t, gotStaleQ, "WipeForInstall must clear stale 'q' map")
+
+		// Unknown snapshot format version (with valid CRC32C) must be rejected with ErrColdIndexCorrupt.
+		badVerSnap := bytes.Clone(rawSnap)
+		badVerSnap[4] = 99
+		binary.LittleEndian.PutUint32(badVerSnap[len(badVerSnap)-4:], crc32.Checksum(badVerSnap[:len(badVerSnap)-4], memColdIndexCRC32Table))
+		_, err = decodeMemColdIndexSnapshot(badVerSnap)
+		require.ErrorIs(t, err, ErrColdIndexCorrupt)
+		badDst := NewMemColdIndex()
+		defer func() { _ = badDst.Close() }()
+		require.NoError(t, badDst.WipeForInstall())
+		require.NoError(t, badDst.WriteSnapshotChunk(files[0].Name, 0, badVerSnap))
+		require.NoError(t, badDst.FinalizeSnapshotFile(files[0].Name))
+		require.ErrorIs(t, badDst.CommitSnapshotInstall(), ErrColdIndexCorrupt)
 	})
 
-	// 2. Real legacy v1 PebbleColdIndex SST fixture (comparer ".../v1" + 16 B 'm')
-	//    migrates cleanly to v2 (".../v2" + 25 B 'm'), AND a failed downgrade
-	//    attempt by an old v1 binary is rejected inside pebble.Open BEFORE
-	//    background compaction can touch or corrupt 'q' Bloom filters!
-	t.Run("PebbleColdIndex_V1SSTUpgradeAndFailedDowngradePreservesQ", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "pebble-v1-upgrade")
+	// 2. PebbleColdIndex persists V1 25-byte 'm' metadata and rejects unknown
+	//    comparers, unknown format versions, and corrupt metadata widths on open.
+	t.Run("PebbleColdIndex_V1FormatAndUnknownVersionRejection", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "pebble-v1-guard")
 		e1 := makeTestColdEntry("pebble-v1-item", 1, 20, 2000, 5, 5, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
-
-		// Build a genuine legacy v1 DB with coldIndexComparerV1 and 16-byte 'm'.
-		v1Opts := &pebble.Options{
-			Comparer:           coldIndexComparerV1,
-			DisableWAL:         true,
-			FormatMajorVersion: pebble.FormatNewest,
-			Logger:             quietColdIndexLogger{},
-		}
-		v1DB, err := pebble.Open(dir, v1Opts)
-		require.NoError(t, err)
-		var ik [coldIdxItemKeyLen]byte
-		var gk [coldIdxGroupKeyLen]byte
-		var gv [coldIdxGroupValLen]byte
-		encodeColdIdxItemKey(&ik, e1.ItemIDHash, 1)
-		encodeColdIdxGroupKey(&gk, e1.GroupID, e1.ItemIDHash, 1)
-		encodeColdIdxGroupVal(&gv, &e1)
-		var mV1 [coldIdxMetaValLenV2]byte
-		require.NoError(t, v1DB.Set(ik[:], encodeColdIdxItemVal(nil, &e1), pebble.NoSync))
-		require.NoError(t, v1DB.Set(gk[:], gv[:], pebble.NoSync))
-		require.NoError(t, v1DB.Set(coldIdxMetaKey, encodeColdIdxMeta(&mV1, 1, 1, coldIdxFormatV1, 0), pebble.NoSync))
-		require.NoError(t, v1DB.Flush())
-		require.NoError(t, v1DB.Close())
-
-		// Open legacy v1 dir with current v2 OpenPebbleColdIndex -> migrates automatically!
-		idx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
-		require.NoError(t, err)
-		gotE1, ok, err := idx2.GetItem(e1.ItemIDHash, 1, nil)
-		require.NoError(t, err)
-		require.True(t, ok)
-		assertColdEntryEqual(t, e1, gotE1, 1, true)
-
 		ptr := makeTestPointerKey(1, 2, 3, 600, 1, 2, 3)
-		qItem := makeTestShallowItem(ptr, coldqueue.LaneNormal, "v2-q-item", 2, 3000, 6, 6, "v2-payload")
-		require.NoError(t, idx2.WriteSpillBatch(2, ColdSpillBatch{
+		qItem := makeTestShallowItem(ptr, coldqueue.LaneNormal, "v1-q-item", 2, 3000, 6, 6, "v1-payload")
+
+		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.NoError(t, err)
+		require.NoError(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+			Items:        []ColdIndexEntry{e1},
 			PtrMetas:     []ColdPointerMeta{{Pointer: ptr, ColdCount: 1, ColdFloorMS: 3000, StorageTier: ColdStorageTierPebble, ShallowFIFOBytes: 64}},
 			ShallowItems: []ShallowFIFOItem{qItem},
 		}))
-		require.NoError(t, idx2.RecordCommittedEpoch(2))
-		require.NoError(t, idx2.Flush(ctx))
-		require.NoError(t, idx2.Close())
+		require.NoError(t, idx.RecordCommittedEpoch(2))
+		require.NoError(t, idx.Flush(ctx))
+		require.NoError(t, idx.Close())
 
-		// Simulate a failed downgrade: an old v1 or v2 binary attempts a WRITABLE
-		// pebble.Open with its legacy comparer. Pebble MUST reject both inside Open
-		// BEFORE compaction!
-		for _, legacyCmp := range []*pebble.Comparer{coldIndexComparerV1, coldIndexComparerV2} {
-			badDB, openErr := pebble.Open(dir, &pebble.Options{
-				Comparer:           legacyCmp,
-				DisableWAL:         true,
-				FormatMajorVersion: pebble.FormatNewest,
-				Logger:             quietColdIndexLogger{},
-			})
-			require.Error(t, openErr, "legacy %s binary must be rejected inside pebble.Open before compaction", legacyCmp.Name)
-			if badDB != nil {
-				_ = badDB.Close()
-			}
+		// Opening with a mismatched comparer name must fail inside pebble.Open.
+		otherCmp := *coldIndexComparer
+		otherCmp.Name = "statestore.queue.coldidx/v99"
+		badDB, openErr := pebble.Open(dir, &pebble.Options{
+			Comparer:           &otherCmp,
+			DisableWAL:         true,
+			FormatMajorVersion: pebble.FormatNewest,
+			Logger:             quietColdIndexLogger{},
+		})
+		require.Error(t, openErr, "mismatched comparer must be rejected inside pebble.Open")
+		if badDB != nil {
+			_ = badDB.Close()
 		}
 
-		// Inspect raw 'm' key with current v3 comparer: must be 25-byte v3 format.
-		rawDB2, err := pebble.Open(dir, &pebble.Options{Comparer: coldIndexComparer, DisableWAL: true, Logger: quietColdIndexLogger{}})
+		// Inspect raw 'm' key: must be 25-byte V1 format.
+		rawDB, err := pebble.Open(dir, &pebble.Options{Comparer: coldIndexComparer, DisableWAL: true, Logger: quietColdIndexLogger{}})
 		require.NoError(t, err)
-		mVal2, closer2, err := rawDB2.Get(coldIdxMetaKey)
+		mVal, closer, err := rawDB.Get(coldIdxMetaKey)
 		require.NoError(t, err)
-		require.Len(t, mVal2, coldIdxMetaValLenV2)
-		require.Equal(t, coldIdxFormatV3, mVal2[16])
-		require.NoError(t, closer2.Close())
-		require.NoError(t, rawDB2.Close())
+		require.Len(t, mVal, coldIdxMetaValLen)
+		require.Equal(t, coldIdxFormatV1, mVal[16])
+		origMeta := bytes.Clone(mVal)
+		require.NoError(t, closer.Close())
 
-		// Reopen v2 DB after the failed downgrade attempt: ALL 'i'/'g'/'h'/'p'/'q' rows remain readable!
-		idx3, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		// Mutate FormatVersion to 99 -> OpenPebbleColdIndex must reject with ErrColdIndexCorrupt.
+		badVerMeta := bytes.Clone(origMeta)
+		badVerMeta[16] = 99
+		require.NoError(t, rawDB.Set(coldIdxMetaKey, badVerMeta, pebble.NoSync))
+		require.NoError(t, rawDB.Flush())
+		require.NoError(t, rawDB.Close())
+
+		_, openErr = OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.ErrorIs(t, openErr, ErrColdIndexCorrupt)
+
+		// Truncated 16-byte 'm' metadata must be rejected with ErrColdIndexCorrupt.
+		rawDB, err = pebble.Open(dir, &pebble.Options{Comparer: coldIndexComparer, DisableWAL: true, Logger: quietColdIndexLogger{}})
 		require.NoError(t, err)
-		defer func() { _ = idx3.Close() }()
-		gotE1Again, ok, err := idx3.GetItem(e1.ItemIDHash, 2, nil)
+		require.NoError(t, rawDB.Set(coldIdxMetaKey, origMeta[:16], pebble.NoSync))
+		require.NoError(t, rawDB.Flush())
+		require.NoError(t, rawDB.Close())
+
+		_, openErr = OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.ErrorIs(t, openErr, ErrColdIndexCorrupt)
+
+		// Restore valid meta and verify all data remains readable.
+		rawDB, err = pebble.Open(dir, &pebble.Options{Comparer: coldIndexComparer, DisableWAL: true, Logger: quietColdIndexLogger{}})
+		require.NoError(t, err)
+		require.NoError(t, rawDB.Set(coldIdxMetaKey, origMeta, pebble.NoSync))
+		require.NoError(t, rawDB.Flush())
+		require.NoError(t, rawDB.Close())
+
+		idxReopen, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.NoError(t, err)
+		defer func() { _ = idxReopen.Close() }()
+		gotE1, ok, err := idxReopen.GetItem(e1.ItemIDHash, 2, nil)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assertColdEntryEqual(t, e1, gotE1Again, 1, true)
-
-		gotMeta, ok, err := idx3.GetPointerMeta(ptr.Scope.L4, ptr.PointerHash(), 2, nil)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.Equal(t, ptr, gotMeta.Pointer)
-		require.Equal(t, int64(1), gotMeta.ColdCount)
-
-		gotQ, err := idx3.ScanShallowFIFO(ShallowFIFOScanOptions{PointerHash: ptr.PointerHash(), Lane: coldqueue.LaneNormal, Limit: 10}, 2, nil)
+		assertColdEntryEqual(t, e1, gotE1, 2, true)
+		gotQ, err := idxReopen.ScanShallowFIFO(ShallowFIFOScanOptions{PointerHash: ptr.PointerHash(), Lane: coldqueue.LaneNormal, Limit: 10}, 2, nil)
 		require.NoError(t, err)
 		require.Len(t, gotQ, 1)
-		require.Equal(t, []byte("v2-payload"), gotQ[0].Item.Payload)
+		require.Equal(t, []byte("v1-payload"), gotQ[0].Item.Payload)
 	})
 }
 
