@@ -1,16 +1,14 @@
-// Command gen-insights-schema dumps pkg/duckdb/insights' static schema
-// registry -- the six logical tables (with their columns, types, hints, and
-// descriptions) and the allowed SQL function list (with descriptions and
-// DuckDB docs links) -- as a single JSON file, embedded into the dev-server
-// UI's SQL editor at build time rather than fetched live over GQL. This
-// keeps the UI's schema explorer and autocomplete in sync with the real
-// backend registry by construction: there is exactly one source of truth
-// (pkg/duckdb/insights), and this tool is the only thing that reads it to
-// produce the UI's copy.
+// Command gen-insights-schema dumps the Insights static schema registry
+// (pkg/duckdb/insights by default, or pkg/clickhouse/insights with
+// -backend=clickhouse) -- the six logical tables (with their columns, types,
+// hints, and descriptions) and the allowed SQL function list (with descriptions
+// and docs links) -- as a single JSON document, embedded into the dev-server
+// UI's SQL editor at build time rather than fetched live over GQL.
 //
 // Usage:
 //
 //	go run ./cmd/gen-insights-schema -o path/to/output.json
+//	go run ./cmd/gen-insights-schema -backend=clickhouse [-o path/to/output.json]
 package main
 
 import (
@@ -19,6 +17,7 @@ import (
 	"fmt"
 	"os"
 
+	chinsights "github.com/inngest/inngest/pkg/clickhouse/insights"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
 )
 
@@ -49,32 +48,55 @@ type functionDump struct {
 }
 
 func main() {
-	output := flag.String("o", "", "output JSON file path (required)")
+	output := flag.String("o", "", "output JSON file path (writes to stdout when omitted or '-')")
+	backend := flag.String("backend", "duckdb", "insights backend schema to emit: duckdb or clickhouse")
 	flag.Parse()
 
-	if *output == "" {
-		fmt.Fprintln(os.Stderr, "error: -o output file is required")
+	var (
+		payload      any
+		numTables    int
+		numFunctions int
+	)
+	switch *backend {
+	case "duckdb":
+		dump := schemaDump{
+			Tables:    tableDumps(),
+			Functions: functionDumps(),
+		}
+		payload = dump
+		numTables = len(dump.Tables)
+		numFunctions = len(dump.Functions)
+	case "clickhouse":
+		dump := chinsights.StaticSchema()
+		payload = dump
+		numTables = len(dump.Tables)
+		numFunctions = len(dump.Functions)
+	default:
+		fmt.Fprintf(os.Stderr, "error: unsupported -backend %q (expected duckdb or clickhouse)\n", *backend)
 		os.Exit(1)
 	}
 
-	dump := schemaDump{
-		Tables:    tableDumps(),
-		Functions: functionDumps(),
-	}
-
-	b, err := json.MarshalIndent(dump, "", "  ")
+	b, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error marshaling schema: %v\n", err)
 		os.Exit(1)
 	}
 	b = append(b, '\n')
 
+	if *output == "" || *output == "-" {
+		if _, err := os.Stdout.Write(b); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing stdout: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := os.WriteFile(*output, b, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "error writing %s: %v\n", *output, err)
 		os.Exit(1)
 	}
 
-	fmt.Printf("Generated %s with %d table(s) and %d function(s)\n", *output, len(dump.Tables), len(dump.Functions))
+	fmt.Printf("Generated %s with %d table(s) and %d function(s)\n", *output, numTables, numFunctions)
 }
 
 func tableDumps() []tableDump {
