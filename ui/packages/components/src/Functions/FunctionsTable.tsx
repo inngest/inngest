@@ -9,6 +9,7 @@ import { type Option } from '@inngest/components/Select/Select';
 import { Table } from '@inngest/components/Table';
 import useDebounce from '@inngest/components/hooks/useDebounce';
 import { type Function, type PageInfo } from '@inngest/components/types/function';
+import { cn } from '@inngest/components/utils/classNames';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useNavigate, type LinkComponentProps } from '@tanstack/react-router';
 
@@ -181,7 +182,22 @@ export function FunctionsTable({
           />
         )}
       </div>
-      <div className="flex-1 overflow-y-auto" ref={containerRef}>
+      <div
+        ref={containerRef}
+        className={cn(
+          'mx-3 mt-2.5 flex-1 overflow-y-auto',
+          '[&_table]:bg-canvasSubtle [&_table]:border-separate [&_table]:border-spacing-0 [&_table]:rounded-lg [&_table]:p-0.5',
+          '[&_thead]:bg-canvasSubtle [&_th]:text-sm [&_th]:font-normal [&_thead_tr]:h-10',
+          '[&_td]:bg-canvasBase [&_tr[role=link]:hover_td]:bg-canvasSubtle',
+          '[&_td]:border-light [&_td:first-child]:border-l-[0.5px] [&_td:last-child]:border-r-[0.5px] [&_td]:border-b',
+          '[&_td:first-child]:border-l-subtle [&_td:last-child]:border-r-subtle',
+          '[&_tbody_tr:first-child_td]:border-t-subtle [&_tbody_tr:first-child_td]:border-t-[0.5px]',
+          '[&_tbody_tr:last-child_td]:border-b-subtle [&_tbody_tr:last-child_td]:border-b-[0.5px]',
+          '[&_tbody_tr:first-child_td:first-child]:rounded-tl-md [&_tbody_tr:first-child_td:last-child]:rounded-tr-md',
+          '[&_tbody_tr:last-child_td:first-child]:rounded-bl-md [&_tbody_tr:last-child_td:last-child]:rounded-br-md',
+          '[&_td[colspan]]:pb-12'
+        )}
+      >
         <Table
           columns={columns}
           data={mergedData || []}
