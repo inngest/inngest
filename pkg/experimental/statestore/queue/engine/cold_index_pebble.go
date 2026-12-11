@@ -135,12 +135,12 @@ var (
 	}
 )
 
-// coldIndexComparer configures Pebble ("statestore.queue.coldidx/v1") with:
+// coldIndexComparer configures Pebble ("statestore.queue.coldidx.run/v1") with:
 //   - 17-byte prefix Split for 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', and 'k'
 //   - 33-byte prefix Split for 'l' ('l' + ScopeL4 + KeyHash)
 //   - full-key Split (len(key)) for range-scanned / metadata prefixes ('r', 'f', 'b', 'm')
 var coldIndexComparer = &pebble.Comparer{
-	Name:                 "statestore.queue.coldidx/v1",
+	Name:                 "statestore.queue.coldidx.run/v1",
 	Compare:              bytes.Compare,
 	Equal:                bytes.Equal,
 	ComparePointSuffixes: bytes.Compare,
@@ -305,6 +305,37 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 }
 
 func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, uint8, uint64, error) {
+	// Pre-validate any existing Pebble database in ReadOnly mode first so
+	// incompatible comparer names, corrupt manifests, or unsupported/corrupt
+	// 'm' metadata are rejected without writing any bytes to p.opts.Dir.
+	desc, peekErr := pebble.Peek(p.opts.Dir, p.fs)
+	if peekErr != nil && !errors.Is(peekErr, os.ErrNotExist) {
+		return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: peek cold index %s: %w", p.opts.Dir, peekErr)
+	}
+	if peekErr == nil && desc != nil && desc.Exists {
+		roOpts := &pebble.Options{
+			FS:                 p.fs,
+			Cache:              p.opts.Cache,
+			Comparer:           coldIndexComparer,
+			DisableWAL:         true,
+			ReadOnly:           true,
+			FormatMajorVersion: pebble.FormatNewest,
+			Logger:             quietColdIndexLogger{},
+		}
+		roDB, roErr := pebble.Open(p.opts.Dir, roOpts)
+		if roErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, roErr)
+		}
+		_, _, _, _, metaErr := readColdIdxMeta(roDB)
+		closeErr := roDB.Close()
+		if metaErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: read cold index meta %s: %w", p.opts.Dir, metaErr)
+		}
+		if closeErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: close pre-validated cold index %s: %w", p.opts.Dir, closeErr)
+		}
+	}
+
 	po := &pebble.Options{
 		FS:                 p.fs,
 		Cache:              p.opts.Cache,

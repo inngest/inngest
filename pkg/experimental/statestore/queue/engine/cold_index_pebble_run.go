@@ -477,6 +477,184 @@ func resolvePebblePendingFinByItemKeyWithIter(it *pebble.Iterator, seekKey *[col
 	return ColdPendingFinalize{}, false, nil
 }
 
+func hasPebbleInterveningRunWithIter(it *pebble.Iterator, seekKey *[coldIdxRunKeyLen]byte, groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxRunKey(seekKey, groupID, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxRunKeyLen || pk[0] != coldIdxPrefixRun || !bytes.Equal(pk[1:17], groupID[:]) {
+			return false, fmt.Errorf("%w: unexpected run key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningLockWithIter(it *pebble.Iterator, seekKey *[coldIdxSingletonLockKeyLen]byte, key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxSingletonLockKey(seekKey, key.ScopeL4, key.KeyHash, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxSingletonLockKeyLen || pk[0] != coldIdxPrefixSingletonLock ||
+			!bytes.Equal(pk[1:17], key.ScopeL4[:]) || !bytes.Equal(pk[17:33], key.KeyHash[:]) {
+			return false, fmt.Errorf("%w: unexpected singleton lock key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[33:41])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningItemWithIter(it *pebble.Iterator, seekKey *[coldIdxRunItemKeyLen]byte, itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxRunItemKey(seekKey, itemKey, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxRunItemKeyLen || pk[0] != coldIdxPrefixRunItem || !bytes.Equal(pk[1:17], itemKey[:]) {
+			return false, fmt.Errorf("%w: unexpected run item key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningPtrWithIter(it *pebble.Iterator, seekKey *[coldIdxRunPtrKeyLen]byte, key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxRunPtrKey(seekKey, key.PointerHash, key.GroupID, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxRunPtrKeyLen || pk[0] != coldIdxPrefixRunPtr || !bytes.Equal(pk[1:17], key.PointerHash[:]) {
+			return false, fmt.Errorf("%w: unexpected run pointer key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		if !bytes.Equal(pk[17:33], key.GroupID[:]) {
+			break
+		}
+		ep := ^binary.BigEndian.Uint64(pk[33:41])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningScopeTSWithIter(it *pebble.Iterator, seekKey *[coldIdxRunScopeTSKeyLen]byte, key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxRunScopeTSKey(seekKey, key.ScopeL4, key.GroupTS, key.GroupID, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxRunScopeTSKeyLen || pk[0] != coldIdxPrefixRunScopeTS || !bytes.Equal(pk[1:17], key.ScopeL4[:]) {
+			return false, fmt.Errorf("%w: unexpected run scope-ts key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		if !bytes.Equal(pk[17:41], seekKey[17:41]) {
+			break
+		}
+		ep := ^binary.BigEndian.Uint64(pk[41:49])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningFinWithIter(it *pebble.Iterator, seekKey *[coldIdxPendingFinKeyLen]byte, key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxPendingFinKey(seekKey, key.EnqueueLSN, key.GroupID, beforeEpoch-1)
+	for ok := it.SeekGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPendingFinKeyLen || pk[0] != coldIdxPrefixPendingFin {
+			return false, fmt.Errorf("%w: unexpected pending finalize key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		if !bytes.Equal(pk[1:25], seekKey[1:25]) {
+			break
+		}
+		ep := ^binary.BigEndian.Uint64(pk[25:33])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningFinItemWithIter(it *pebble.Iterator, seekKey *[coldIdxPendingFinItemKeyLen]byte, itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxPendingFinItemKey(seekKey, itemKey, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPendingFinItemKeyLen || pk[0] != coldIdxPrefixPendingFinItem || !bytes.Equal(pk[1:17], itemKey[:]) {
+			return false, fmt.Errorf("%w: unexpected pending finalize item key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func (p *PebbleColdIndex) checkKeyAbsentLocked(key []byte, spillEpoch uint64) error {
 	_, closer, err := p.db.Get(key)
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -498,10 +676,16 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		return nil
 	}
 
-	var viewIt *pebble.Iterator
+	var (
+		viewIt *pebble.Iterator
+		finIt  *pebble.Iterator
+	)
 	defer func() {
 		if viewIt != nil {
 			_ = viewIt.Close()
+		}
+		if finIt != nil {
+			_ = finIt.Close()
 		}
 	}()
 	ensureViewIter := func() error {
@@ -514,11 +698,27 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		}
 		return nil
 	}
+	ensureFinIter := func() error {
+		if finIt == nil {
+			var err error
+			finIt, err = p.db.NewIter(&pebble.IterOptions{
+				LowerBound: []byte{coldIdxPrefixPendingFin},
+				UpperBound: []byte{coldIdxPrefixPendingFin + 1},
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	var (
 		runSeek  [coldIdxRunKeyLen]byte
 		lockSeek [coldIdxSingletonLockKeyLen]byte
 		itemSeek [coldIdxRunItemKeyLen]byte
+		ptrSeek  [coldIdxRunPtrKeyLen]byte
+		tsSeek   [coldIdxRunScopeTSKeyLen]byte
+		finSeek  [coldIdxPendingFinKeyLen]byte
 		finKSeek [coldIdxPendingFinItemKeyLen]byte
 	)
 	view := coldRunViewLookup{
@@ -546,6 +746,48 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 			}
 			return resolvePebblePendingFinByItemKeyWithIter(viewIt, &finKSeek, itemKey, batch.RunView.MaxValidEpoch, batch.RunView.Aborted)
 		},
+		hasInterveningRun: func(groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningRunWithIter(viewIt, &runSeek, groupID, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningLock: func(key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningLockWithIter(viewIt, &lockSeek, key, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningItem: func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningItemWithIter(viewIt, &itemSeek, itemKey, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningPtr: func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningPtrWithIter(viewIt, &ptrSeek, key, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningScopeTS: func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningScopeTSWithIter(viewIt, &tsSeek, key, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningFin: func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureFinIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningFinWithIter(finIt, &finSeek, key, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningFinItem: func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningFinItemWithIter(viewIt, &finKSeek, itemKey, afterEpoch, beforeEpoch, aborted)
+		},
 	}
 
 	plan, err := buildColdRunBatchPlan(spillEpoch, p.maxWrittenEpoch, batch, view)
@@ -557,6 +799,12 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 			return err
 		}
 		viewIt = nil
+	}
+	if finIt != nil {
+		if err := finIt.Close(); err != nil {
+			return err
+		}
+		finIt = nil
 	}
 	if plan == nil {
 		return nil
@@ -780,11 +1028,19 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 
 // DeleteRunKeys physically purges 't', 'l', 'u', 'v', 'w', 'f', and derived
 // 'k' records with spillEpoch <= maxSpillEpoch without modifying MaxWrittenEpoch.
+// 'l', 'u', and derived 'k' purges are owner/LSN-scoped and retain delete
+// markers whenever an older unmatched live version remains beneath them.
+// Callers queuing deferred purges should also cap maxSpillEpoch at the original
+// retireEpoch (not a later checkpoint epoch) so same-GroupID re-evictions at
+// newer epochs remain protected.
 func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || p.db == nil {
 		return ErrColdIndexClosed
+	}
+	if err := validateColdRunDeleteKeys(&keys); err != nil {
+		return err
 	}
 	if maxSpillEpoch == 0 || (len(keys.Runs) == 0 && len(keys.SingletonLocks) == 0 &&
 		len(keys.Items) == 0 && len(keys.Ptrs) == 0 && len(keys.ScopeTS) == 0 && len(keys.PendingFinalizes) == 0) {
@@ -829,55 +1085,142 @@ func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDelete
 			}
 		}
 
+		type pebbleOwnerVer struct {
+			key   []byte
+			owner [16]byte
+			isDel bool
+		}
+
+		// Owner-scoped 'l' purge: preserve any live owner whose GroupID does not
+		// match a target, and retain delete markers whenever an older unmatched
+		// live owner remains beneath them.
 		var seekL [coldIdxSingletonLockKeyLen]byte
-		for i := range keys.SingletonLocks {
+		lTargets := groupSingletonLockDeleteTargets(keys.SingletonLocks)
+		for i := range lTargets {
 			if iterErr != nil {
 				break
 			}
-			lk := &keys.SingletonLocks[i]
-			encodeColdIdxSingletonLockKey(&seekL, lk.ScopeL4, lk.KeyHash, maxSpillEpoch)
+			tgt := &lTargets[i]
+			encodeColdIdxSingletonLockKey(&seekL, tgt.key.ScopeL4, tgt.key.KeyHash, maxSpillEpoch)
+			var lVers []pebbleOwnerVer
 			for ok := it.SeekPrefixGE(seekL[:]); ok; ok = it.Next() {
 				pk := it.Key()
 				if len(pk) != coldIdxSingletonLockKeyLen || pk[0] != coldIdxPrefixSingletonLock ||
-					!bytes.Equal(pk[1:17], lk.ScopeL4[:]) || !bytes.Equal(pk[17:33], lk.KeyHash[:]) {
+					!bytes.Equal(pk[1:17], tgt.key.ScopeL4[:]) || !bytes.Equal(pk[17:33], tgt.key.KeyHash[:]) {
 					iterErr = fmt.Errorf("%w: unexpected singleton lock key length %d", ErrColdIndexCorrupt, len(pk))
 					break
 				}
 				ep := ^binary.BigEndian.Uint64(pk[33:41])
 				if ep <= maxSpillEpoch {
-					if err := b.Delete(pk, nil); err != nil {
-						iterErr = err
+					val, valErr := it.ValueAndErr()
+					if valErr != nil {
+						iterErr = valErr
 						break
 					}
+					owner, isDel, decErr := decodeColdIdxOwnerVal(val)
+					if decErr != nil {
+						iterErr = decErr
+						break
+					}
+					lVers = append(lVers, pebbleOwnerVer{
+						key:   bytes.Clone(pk),
+						owner: owner,
+						isDel: isDel,
+					})
 				}
 			}
 			if iterErr == nil {
 				iterErr = it.Error()
 			}
-		}
-
-		var seekU [coldIdxRunItemKeyLen]byte
-		for _, ik := range keys.Items {
 			if iterErr != nil {
 				break
 			}
-			encodeColdIdxRunItemKey(&seekU, ik, maxSpillEpoch)
+			hasOlderUnmatchedLive := false
+			for j := len(lVers) - 1; j >= 0; j-- {
+				v := &lVers[j]
+				if v.isDel {
+					if !hasOlderUnmatchedLive {
+						if err := b.Delete(v.key, nil); err != nil {
+							iterErr = err
+							break
+						}
+					}
+					continue
+				}
+				if tgt.matches(v.owner) {
+					if err := b.Delete(v.key, nil); err != nil {
+						iterErr = err
+						break
+					}
+				} else {
+					hasOlderUnmatchedLive = true
+				}
+			}
+		}
+
+		// Owner-scoped 'u' purge: preserve any live owner whose GroupID does not
+		// match a target, and retain delete markers whenever an older unmatched
+		// live owner remains beneath them.
+		var seekU [coldIdxRunItemKeyLen]byte
+		uTargets := groupRunItemDeleteTargets(keys.Items)
+		for i := range uTargets {
+			if iterErr != nil {
+				break
+			}
+			tgt := &uTargets[i]
+			encodeColdIdxRunItemKey(&seekU, tgt.itemKey, maxSpillEpoch)
+			var uVers []pebbleOwnerVer
 			for ok := it.SeekPrefixGE(seekU[:]); ok; ok = it.Next() {
 				pk := it.Key()
-				if len(pk) != coldIdxRunItemKeyLen || pk[0] != coldIdxPrefixRunItem || !bytes.Equal(pk[1:17], ik[:]) {
+				if len(pk) != coldIdxRunItemKeyLen || pk[0] != coldIdxPrefixRunItem || !bytes.Equal(pk[1:17], tgt.itemKey[:]) {
 					iterErr = fmt.Errorf("%w: unexpected run item key length %d", ErrColdIndexCorrupt, len(pk))
 					break
 				}
 				ep := ^binary.BigEndian.Uint64(pk[17:25])
 				if ep <= maxSpillEpoch {
-					if err := b.Delete(pk, nil); err != nil {
-						iterErr = err
+					val, valErr := it.ValueAndErr()
+					if valErr != nil {
+						iterErr = valErr
 						break
 					}
+					owner, isDel, decErr := decodeColdIdxOwnerVal(val)
+					if decErr != nil {
+						iterErr = decErr
+						break
+					}
+					uVers = append(uVers, pebbleOwnerVer{
+						key:   bytes.Clone(pk),
+						owner: owner,
+						isDel: isDel,
+					})
 				}
 			}
 			if iterErr == nil {
 				iterErr = it.Error()
+			}
+			if iterErr != nil {
+				break
+			}
+			hasOlderUnmatchedLive := false
+			for j := len(uVers) - 1; j >= 0; j-- {
+				v := &uVers[j]
+				if v.isDel {
+					if !hasOlderUnmatchedLive {
+						if err := b.Delete(v.key, nil); err != nil {
+							iterErr = err
+							break
+						}
+					}
+					continue
+				}
+				if tgt.matches(v.owner) {
+					if err := b.Delete(v.key, nil); err != nil {
+						iterErr = err
+						break
+					}
+				} else {
+					hasOlderUnmatchedLive = true
+				}
 			}
 		}
 

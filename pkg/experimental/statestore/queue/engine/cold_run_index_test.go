@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -477,9 +478,12 @@ func TestColdRunIndex_CRUDAndDifferentialParity(t *testing.T) {
 			// DeleteRunKeys physically purges versions <= maxSpillEpoch without modifying MaxWrittenEpoch
 			// and preserves versions > maxSpillEpoch.
 			require.NoError(t, idx.DeleteRunKeys(2, ColdRunDeleteKeys{
-				Runs:             [][16]byte{gidSmall},
-				SingletonLocks:   []ColdSingletonLockKey{{ScopeL4: scopeA.L4, KeyHash: runSmall.SingletonKey}},
-				Items:            []queue.ItemKey{itemSmall1.ItemIDHash, itemSmall2.ItemIDHash},
+				Runs:           [][16]byte{gidSmall},
+				SingletonLocks: []ColdSingletonLockDeleteKey{{ScopeL4: scopeA.L4, KeyHash: runSmall.SingletonKey, GroupID: gidSmall}},
+				Items: []ColdRunItemDeleteKey{
+					{ItemIDHash: itemSmall1.ItemIDHash, GroupID: gidSmall},
+					{ItemIDHash: itemSmall2.ItemIDHash, GroupID: gidSmall},
+				},
 				Ptrs:             []ColdRunPtrKey{{PointerHash: ptrShared, GroupID: gidSmall}},
 				ScopeTS:          []ColdRunScopeTSKey{{ScopeL4: scopeA.L4, GroupTS: 2500, GroupID: gidSmall}},
 				PendingFinalizes: []ColdPendingFinalizeKey{{EnqueueLSN: residentFin.EnqueueLSN, GroupID: gidResidentFin}},
@@ -1472,7 +1476,7 @@ func TestColdRunIndex_BloomPrefixSplitAndV1CollapseGuards(t *testing.T) {
 	// 1. Comparer Split & ImmediateSuccessor across all 15 prefixes (+ 'm') and 0xFF edge bytes.
 	t.Run("ComparerPrefixSplitAndImmediateSuccessor", func(t *testing.T) {
 		cmp := coldIndexComparer
-		require.Equal(t, "statestore.queue.coldidx/v1", cmp.Name)
+		require.Equal(t, "statestore.queue.coldidx.run/v1", cmp.Name)
 
 		var ff16 [16]byte
 		for i := range ff16 {
@@ -2277,18 +2281,7 @@ func TestColdRunIndex_PerPageDifferentialParity(t *testing.T) {
 
 func assertMemOrderedMVCCInvariants[K comparable, V any](t *testing.T, name string, o *memOrderedMVCC[K, V]) {
 	t.Helper()
-	require.Equal(t, len(o.byK), len(o.keys), "%s: len(keys) must equal len(byK)", name)
-	for i, k := range o.keys {
-		if i > 0 {
-			require.Less(t, o.cmp(o.keys[i-1], k), 0, "%s: keys must be strictly ascending", name)
-		}
-		vers, ok := o.byK[k]
-		require.True(t, ok, "%s: key in keys slice missing from byK", name)
-		require.NotEmpty(t, vers, "%s: version slice must be non-empty", name)
-		for j := 1; j < len(vers); j++ {
-			require.Greater(t, vers[j-1].epoch, vers[j].epoch, "%s: epochs must be strictly descending", name)
-		}
-	}
+	require.NoError(t, o.verifyInvariants(), "%s: memOrderedMVCC B-tree invariants violated", name)
 }
 
 func assertAllMemRunMVCCInvariants(t *testing.T, m *MemColdIndex) {
@@ -2805,8 +2798,8 @@ func TestColdRunIndex_BoundaryCasesAndLifecycle(t *testing.T) {
 
 		require.NoError(t, m.DeleteRunKeys(3, ColdRunDeleteKeys{
 			Runs:             [][16]byte{gid2},
-			SingletonLocks:   []ColdSingletonLockKey{{ScopeL4: scope.L4, KeyHash: lock2}},
-			Items:            []queue.ItemKey{item2.ItemIDHash},
+			SingletonLocks:   []ColdSingletonLockDeleteKey{{ScopeL4: scope.L4, KeyHash: lock2, GroupID: gid2}},
+			Items:            []ColdRunItemDeleteKey{{ItemIDHash: item2.ItemIDHash, GroupID: gid2}},
 			Ptrs:             []ColdRunPtrKey{{PointerHash: ptr, GroupID: gid2}},
 			ScopeTS:          []ColdRunScopeTSKey{{ScopeL4: scope.L4, GroupTS: 2000, GroupID: gid2}},
 			PendingFinalizes: []ColdPendingFinalizeKey{{EnqueueLSN: 100, GroupID: gid3}},
@@ -2832,5 +2825,861 @@ func TestColdRunIndex_BoundaryCasesAndLifecycle(t *testing.T) {
 		badLenCur.NextKey[0] = coldIdxPrefixRun
 		_, err = m.ScrubStepWithPtrMeta(ctx, &badLenCur, 10, 3, nil, nil)
 		require.ErrorIs(t, err, ErrColdIndexCorrupt)
+	})
+}
+
+func TestColdRunIndex_InterveningVersionFencing(t *testing.T) {
+	sharedCache := pebble.NewCache(4 << 20)
+	defer sharedCache.Unref()
+
+	scope := makeTestRunScope(1, 2, 3, 940)
+	ptr1 := makeTestPointerKey(1, 2, 3, 940, 1, 1, 1).PointerHash()
+	ptr2 := makeTestPointerKey(1, 2, 3, 940, 1, 1, 2).PointerHash()
+
+	for _, b := range coldIndexBackends(sharedCache) {
+		t.Run(b.name, func(t *testing.T) {
+			idx := b.open(t)
+
+			gidA := makeTestRunGroupID(1000, 1)
+			gidB := makeTestRunGroupID(2000, 2)
+			gidFin := makeTestRunGroupID(3000, 3)
+
+			sharedLock := makeTestSingletonKey(77)
+			itemShared := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("intervene-shared")), PointerHash: ptr1}
+			itemExtraA := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("intervene-extra-a")), PointerHash: ptr2}
+
+			runA := ColdRunMeta{
+				GroupID:      gidA,
+				Scope:        scope,
+				HasSingleton: true,
+				SingletonKey: sharedLock,
+				NormalJobs:   2,
+				Items:        []ColdRunItem{itemShared, itemExtraA},
+			}
+			runB := ColdRunMeta{
+				GroupID:      gidB,
+				Scope:        scope,
+				HasSingleton: true,
+				SingletonKey: sharedLock,
+				NormalJobs:   1,
+				Items:        []ColdRunItem{itemShared},
+			}
+
+			// Epoch 1: Run A owns lock L and items U_shared, U_extra.
+			require.NoError(t, idx.WriteSpillBatch(1, ColdSpillBatch{
+				Runs: []ColdRunMeta{runA},
+			}))
+
+			// Epoch 2: Run A retires cleanly.
+			require.NoError(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 1},
+				RetireRuns: []ColdRunMeta{{GroupID: gidA, SpillEpoch: 1}},
+			}))
+
+			// Epoch 3: Run B acquires lock L and item U_shared.
+			require.NoError(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs:    []ColdRunMeta{runB},
+			}))
+
+			// Epoch 4: Retrying Run A's retirement with stale RunView.MaxValidEpoch=1
+			// MUST fail with ErrColdIndexStaleEpoch and leave Run B's lock & item live.
+			require.ErrorIs(t, idx.WriteSpillBatch(4, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 1},
+				RetireRuns: []ColdRunMeta{{GroupID: gidA, SpillEpoch: 1}},
+			}), ErrColdIndexStaleEpoch)
+			require.Equal(t, uint64(3), idx.MaxWrittenEpoch())
+
+			// Epoch 4: Retrying shrink UpdateRuns on Run A with stale RunView.MaxValidEpoch=1
+			// MUST also fail with ErrColdIndexStaleEpoch and zero mutations.
+			require.ErrorIs(t, idx.WriteSpillBatch(4, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 1},
+				UpdateRuns: []ColdRunUpdate{{
+					ExpectedPriorEpoch: 1,
+					New: ColdRunMeta{
+						GroupID:      gidA,
+						Scope:        scope,
+						HasSingleton: true,
+						SingletonKey: sharedLock,
+						NormalJobs:   1,
+						Items:        []ColdRunItem{itemExtraA},
+					},
+				}},
+			}), ErrColdIndexStaleEpoch)
+			require.Equal(t, uint64(3), idx.MaxWrittenEpoch())
+
+			// Run B's run, lock L, and item U_shared MUST remain intact at ep 3 and ep 4.
+			for _, viewEp := range []uint64{3, 4} {
+				gotB, ok, err := idx.GetColdRun(gidB, viewEp, nil)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, uint64(3), gotB.SpillEpoch)
+
+				lockOwner, ok, err := idx.GetColdSingletonLock(scope.L4, sharedLock, viewEp, nil)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, gidB, lockOwner)
+
+				itemOwner, ok, err := idx.GetColdRunByItem(itemShared.ItemIDHash, viewEp, nil)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, gidB, itemOwner)
+			}
+
+			// Intervening retirement on 'f'/'k' blocks stale eviction of a Finalizing run
+			// referencing that 'k' record, as well as stale RetirePendingFinalizes retries.
+			fin := ColdPendingFinalize{EnqueueLSN: 901, GroupID: gidFin, Scope: scope, AtMS: 3100}
+			require.NoError(t, idx.WriteSpillBatch(5, ColdSpillBatch{
+				RunView:          ColdMVCCView{MaxValidEpoch: 3},
+				PendingFinalizes: []ColdPendingFinalize{fin},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(6, ColdSpillBatch{
+				RunView:                ColdMVCCView{MaxValidEpoch: 5},
+				RetirePendingFinalizes: []ColdPendingFinalizeKey{{EnqueueLSN: fin.EnqueueLSN, GroupID: gidFin}},
+			}))
+			require.ErrorIs(t, idx.WriteSpillBatch(7, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 5},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidFin,
+					Scope:           scope,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   fin.EnqueueLSN,
+					NormalJobs:      0,
+				}},
+			}), ErrColdIndexStaleEpoch)
+			require.ErrorIs(t, idx.WriteSpillBatch(7, ColdSpillBatch{
+				RunView:                ColdMVCCView{MaxValidEpoch: 5},
+				RetirePendingFinalizes: []ColdPendingFinalizeKey{{EnqueueLSN: fin.EnqueueLSN, GroupID: gidFin}},
+			}), ErrColdIndexStaleEpoch)
+			require.Equal(t, uint64(6), idx.MaxWrittenEpoch())
+
+			// Disjoint chunks sharing baseView=9 at spillEpoch=10, followed by abort replay
+			// at spillEpoch=11 with Aborted=[10..10], continue to pass cleanly.
+			gidC1 := makeTestRunGroupID(4000, 11)
+			gidC2 := makeTestRunGroupID(4100, 12)
+			itemC1 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("intervene-c1")), PointerHash: ptr1}
+			itemC2 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("intervene-c2")), PointerHash: ptr2}
+			require.NoError(t, idx.WriteSpillBatch(9, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 6},
+				Runs: []ColdRunMeta{
+					{GroupID: gidC1, Scope: scope, NormalJobs: 1, Items: []ColdRunItem{itemC1}},
+					{GroupID: gidC2, Scope: scope, NormalJobs: 1, Items: []ColdRunItem{itemC2}},
+				},
+			}))
+			// Chunk 1 and Chunk 2 share baseView=9 at spillEpoch=10 (O(1) short-circuit).
+			require.NoError(t, idx.WriteSpillBatch(10, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 9},
+				RetireRuns: []ColdRunMeta{{GroupID: gidC1, SpillEpoch: 9}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(10, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 9},
+				RetireRuns: []ColdRunMeta{{GroupID: gidC2, SpillEpoch: 9}},
+			}))
+			// Crash/abort replay at spillEpoch=11 with Aborted=[10..10] skips aborted ep 10.
+			abortView := ColdMVCCView{MaxValidEpoch: 9, Aborted: []EpochRange{{From: 10, To: 10}}}
+			require.NoError(t, idx.WriteSpillBatch(11, ColdSpillBatch{
+				RunView:    abortView,
+				RetireRuns: []ColdRunMeta{{GroupID: gidC1, SpillEpoch: 9}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(11, ColdSpillBatch{
+				RunView:    abortView,
+				RetireRuns: []ColdRunMeta{{GroupID: gidC2, SpillEpoch: 9}},
+			}))
+			_, ok, err := idx.GetColdRun(gidC1, 11, abortView.Aborted)
+			require.NoError(t, err)
+			require.False(t, ok)
+			_, ok, err = idx.GetColdRun(gidC2, 11, abortView.Aborted)
+			require.NoError(t, err)
+			require.False(t, ok)
+		})
+	}
+}
+
+func TestColdRunIndex_FinalizingPendingFinalizePairing(t *testing.T) {
+	sharedCache := pebble.NewCache(4 << 20)
+	defer sharedCache.Unref()
+
+	scopeA := makeTestRunScope(1, 2, 3, 950)
+	scopeOther := makeTestRunScope(1, 2, 3, 951)
+	ptr := makeTestPointerKey(1, 2, 3, 950, 1, 1, 1).PointerHash()
+
+	for _, b := range coldIndexBackends(sharedCache) {
+		t.Run(b.name, func(t *testing.T) {
+			idx := b.open(t)
+
+			gidUpdate := makeTestRunGroupID(1000, 1)
+			gidNewFin := makeTestRunGroupID(2000, 2)
+			gidResident := makeTestRunGroupID(3000, 3)
+
+			item1 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("pair-item-1")), PointerHash: ptr}
+
+			// Finalizing + PendingFinalize in Runs without a matching PendingFinalizes
+			// on an empty index MUST fail with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.WriteSpillBatch(1, ColdSpillBatch{
+				Runs: []ColdRunMeta{{
+					GroupID:         gidNewFin,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   500,
+					NormalJobs:      0,
+				}},
+			}), ErrColdIndexInvalidArg)
+			require.Equal(t, uint64(0), idx.MaxWrittenEpoch())
+
+			// Seed an active FinalizeOnEmpty run at epoch 1.
+			require.NoError(t, idx.WriteSpillBatch(1, ColdSpillBatch{
+				Runs: []ColdRunMeta{{
+					GroupID:         gidUpdate,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					HasSingleton:    true,
+					SingletonKey:    makeTestSingletonKey(81),
+					NormalJobs:      1,
+					Items:           []ColdRunItem{item1},
+				}},
+			}))
+
+			// UpdateRuns transitioning to Finalizing + PendingFinalize WITHOUT a matching
+			// PendingFinalizes record in the same batch MUST fail with ErrColdIndexInvalidArg.
+			finNext := ColdRunMeta{
+				GroupID:         gidUpdate,
+				Scope:           scopeA,
+				FinalizeOnEmpty: true,
+				Finalizing:      true,
+				PendingFinalize: true,
+				PendingFinLSN:   600,
+				NormalJobs:      0,
+			}
+			require.ErrorIs(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 1},
+				UpdateRuns: []ColdRunUpdate{{ExpectedPriorEpoch: 1, New: finNext}},
+			}), ErrColdIndexInvalidArg)
+
+			// Mismatched EnqueueLSN in PendingFinalizes MUST fail with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:          ColdMVCCView{MaxValidEpoch: 1},
+				UpdateRuns:       []ColdRunUpdate{{ExpectedPriorEpoch: 1, New: finNext}},
+				PendingFinalizes: []ColdPendingFinalize{{EnqueueLSN: 601, GroupID: gidUpdate, Scope: scopeA, AtMS: 1200}},
+			}), ErrColdIndexInvalidArg)
+
+			// Mismatched Scope in PendingFinalizes MUST fail with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:          ColdMVCCView{MaxValidEpoch: 1},
+				UpdateRuns:       []ColdRunUpdate{{ExpectedPriorEpoch: 1, New: finNext}},
+				PendingFinalizes: []ColdPendingFinalize{{EnqueueLSN: 600, GroupID: gidUpdate, Scope: scopeOther, AtMS: 1200}},
+			}), ErrColdIndexInvalidArg)
+
+			// Runs with Finalizing + PendingFinalize and no matching PendingFinalizes or live 'k'
+			// in RunView MUST fail with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 1},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidNewFin,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   650,
+					NormalJobs:      0,
+				}},
+			}), ErrColdIndexInvalidArg)
+			require.Equal(t, uint64(1), idx.MaxWrittenEpoch())
+
+			// Standalone PendingFinalizes (no 't' record) remains allowed for DRAM-resident runs.
+			residentFin := ColdPendingFinalize{
+				EnqueueLSN: 700,
+				GroupID:    gidResident,
+				Scope:      scopeA,
+				AtMS:       3100,
+			}
+			require.NoError(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:          ColdMVCCView{MaxValidEpoch: 1},
+				PendingFinalizes: []ColdPendingFinalize{residentFin},
+			}))
+
+			// Evicting gidResident via Runs with mismatched LSN, mismatched Scope, or while
+			// retiring its 'f'/'k' in the same batch MUST fail with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidResident,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   701,
+					NormalJobs:      0,
+				}},
+			}), ErrColdIndexInvalidArg)
+			require.ErrorIs(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidResident,
+					Scope:           scopeOther,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   700,
+					NormalJobs:      0,
+				}},
+			}), ErrColdIndexInvalidArg)
+			require.ErrorIs(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidResident,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   700,
+					NormalJobs:      0,
+				}},
+				RetirePendingFinalizes: []ColdPendingFinalizeKey{{EnqueueLSN: 700, GroupID: gidResident}},
+			}), ErrColdIndexInvalidArg)
+			require.Equal(t, uint64(2), idx.MaxWrittenEpoch())
+
+			// Evicting gidResident via Runs pairing with its already-live 'k' in RunView succeeds.
+			require.NoError(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs: []ColdRunMeta{{
+					GroupID:         gidResident,
+					Scope:           scopeA,
+					FinalizeOnEmpty: true,
+					Finalizing:      true,
+					PendingFinalize: true,
+					PendingFinLSN:   700,
+					NormalJobs:      0,
+				}},
+			}))
+
+			// Properly paired UpdateRuns + PendingFinalizes succeeds.
+			require.NoError(t, idx.WriteSpillBatch(4, ColdSpillBatch{
+				RunView:          ColdMVCCView{MaxValidEpoch: 3},
+				UpdateRuns:       []ColdRunUpdate{{ExpectedPriorEpoch: 1, New: finNext}},
+				PendingFinalizes: []ColdPendingFinalize{{EnqueueLSN: 600, GroupID: gidUpdate, Scope: scopeA, AtMS: 1400}},
+			}))
+			gotR, ok, err := idx.GetColdRun(gidUpdate, 4, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.True(t, gotR.Finalizing)
+			require.True(t, gotR.PendingFinalize)
+			require.Equal(t, uint64(600), gotR.PendingFinLSN)
+		})
+	}
+}
+
+func TestColdRunIndex_OwnerScopedLockAndItemPurge(t *testing.T) {
+	sharedCache := pebble.NewCache(4 << 20)
+	defer sharedCache.Unref()
+
+	scope := makeTestRunScope(1, 2, 3, 960)
+	ptr := makeTestPointerKey(1, 2, 3, 960, 1, 1, 1).PointerHash()
+
+	for _, b := range coldIndexBackends(sharedCache) {
+		t.Run(b.name, func(t *testing.T) {
+			idx := b.open(t)
+
+			gidA := makeTestRunGroupID(1000, 1)
+			gidB := makeTestRunGroupID(2000, 2)
+			gidC := makeTestRunGroupID(3000, 3)
+			gidD := makeTestRunGroupID(4000, 4)
+			gidE := makeTestRunGroupID(5000, 5)
+			gidF := makeTestRunGroupID(6000, 6)
+
+			lock1 := makeTestSingletonKey(91)
+			lock2 := makeTestSingletonKey(92)
+			lock3 := makeTestSingletonKey(93)
+			item1 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("owner-purge-1")), PointerHash: ptr}
+			item2 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("owner-purge-2")), PointerHash: ptr}
+			item3 := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("owner-purge-3")), PointerHash: ptr}
+
+			// Zero GroupID in SingletonLocks or Items MUST be rejected with ErrColdIndexInvalidArg.
+			require.ErrorIs(t, idx.DeleteRunKeys(1, ColdRunDeleteKeys{
+				SingletonLocks: []ColdSingletonLockDeleteKey{{ScopeL4: scope.L4, KeyHash: lock1}},
+			}), ErrColdIndexInvalidArg)
+			require.ErrorIs(t, idx.DeleteRunKeys(1, ColdRunDeleteKeys{
+				Items: []ColdRunItemDeleteKey{{ItemIDHash: item1.ItemIDHash}},
+			}), ErrColdIndexInvalidArg)
+
+			// 1. Replacement owner survival:
+			// Run A owns lock1 & item1 at ep 1 -> retires at ep 2 -> Run B acquires both at ep 3.
+			require.NoError(t, idx.WriteSpillBatch(1, ColdSpillBatch{
+				Runs: []ColdRunMeta{{
+					GroupID: gidA, Scope: scope, HasSingleton: true, SingletonKey: lock1,
+					NormalJobs: 1, Items: []ColdRunItem{item1},
+				}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(2, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 1},
+				RetireRuns: []ColdRunMeta{{GroupID: gidA, SpillEpoch: 1}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(3, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 2},
+				Runs: []ColdRunMeta{{
+					GroupID: gidB, Scope: scope, HasSingleton: true, SingletonKey: lock1,
+					NormalJobs: 1, Items: []ColdRunItem{item1},
+				}},
+			}))
+
+			// Purging A's keys with maxSpillEpoch=3 removes A's versions (ep 1 & ep 2)
+			// while preserving B's live 'l' and 'u' at ep 3!
+			require.NoError(t, idx.DeleteRunKeys(3, ColdRunDeleteKeys{
+				Runs:           [][16]byte{gidA},
+				SingletonLocks: []ColdSingletonLockDeleteKey{{ScopeL4: scope.L4, KeyHash: lock1, GroupID: gidA}},
+				Items:          []ColdRunItemDeleteKey{{ItemIDHash: item1.ItemIDHash, GroupID: gidA}},
+				Ptrs:           []ColdRunPtrKey{{PointerHash: ptr, GroupID: gidA}},
+				ScopeTS:        []ColdRunScopeTSKey{{ScopeL4: scope.L4, GroupTS: 1000, GroupID: gidA}},
+			}))
+
+			// A's purged versions at ep 1 are gone.
+			_, ok, err := idx.GetColdSingletonLock(scope.L4, lock1, 1, nil)
+			require.NoError(t, err)
+			require.False(t, ok, "purged A lock version at ep 1 must be removed")
+			_, ok, err = idx.GetColdRunByItem(item1.ItemIDHash, 1, nil)
+			require.NoError(t, err)
+			require.False(t, ok, "purged A item version at ep 1 must be removed")
+
+			// B's live 'l' and 'u' at ep 3 MUST survive intact.
+			gotLockB, ok, err := idx.GetColdSingletonLock(scope.L4, lock1, 3, nil)
+			require.NoError(t, err)
+			require.True(t, ok, "live B lock at ep 3 must survive A's purge")
+			require.Equal(t, gidB, gotLockB)
+			gotItemB, ok, err := idx.GetColdRunByItem(item1.ItemIDHash, 3, nil)
+			require.NoError(t, err)
+			require.True(t, ok, "live B item at ep 3 must survive A's purge")
+			require.Equal(t, gidB, gotItemB)
+
+			// 2. Delete-marker retention when an older unmatched live owner sits below:
+			// Run C owns lock2 & item2 at ep 4 -> retires at ep 5 -> Run D owns both at ep 6 -> retires at ep 7.
+			require.NoError(t, idx.WriteSpillBatch(4, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 3},
+				Runs: []ColdRunMeta{{
+					GroupID: gidC, Scope: scope, HasSingleton: true, SingletonKey: lock2,
+					NormalJobs: 1, Items: []ColdRunItem{item2},
+				}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(5, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 4},
+				RetireRuns: []ColdRunMeta{{GroupID: gidC, SpillEpoch: 4}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(6, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 5},
+				Runs: []ColdRunMeta{{
+					GroupID: gidD, Scope: scope, HasSingleton: true, SingletonKey: lock2,
+					NormalJobs: 1, Items: []ColdRunItem{item2},
+				}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(7, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 6},
+				RetireRuns: []ColdRunMeta{{GroupID: gidD, SpillEpoch: 6}},
+			}))
+
+			// Purging ONLY D up to ep 7 MUST retain the delete markers above C so neither
+			// ep 6 nor ep 7 resurrects un-purged C!
+			require.NoError(t, idx.DeleteRunKeys(7, ColdRunDeleteKeys{
+				Runs:           [][16]byte{gidD},
+				SingletonLocks: []ColdSingletonLockDeleteKey{{ScopeL4: scope.L4, KeyHash: lock2, GroupID: gidD}},
+				Items:          []ColdRunItemDeleteKey{{ItemIDHash: item2.ItemIDHash, GroupID: gidD}},
+			}))
+			for _, ep := range []uint64{6, 7} {
+				_, ok, err = idx.GetColdSingletonLock(scope.L4, lock2, ep, nil)
+				require.NoError(t, err)
+				require.False(t, ok, "retaining delete marker must prevent resurrecting C lock at ep %d", ep)
+				_, ok, err = idx.GetColdRunByItem(item2.ItemIDHash, ep, nil)
+				require.NoError(t, err)
+				require.False(t, ok, "retaining delete marker must prevent resurrecting C item at ep %d", ep)
+			}
+			// Older un-purged C remains visible at ep 4.
+			gotLockC, ok, err := idx.GetColdSingletonLock(scope.L4, lock2, 4, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, gidC, gotLockC)
+			gotItemC, ok, err := idx.GetColdRunByItem(item2.ItemIDHash, 4, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, gidC, gotItemC)
+
+			// 3. Multi-owner purge for the same lock & item in one DeleteRunKeys call cleans everything.
+			require.NoError(t, idx.WriteSpillBatch(8, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 7},
+				Runs: []ColdRunMeta{{
+					GroupID: gidE, Scope: scope, HasSingleton: true, SingletonKey: lock3,
+					NormalJobs: 1, Items: []ColdRunItem{item3},
+				}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(9, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 8},
+				RetireRuns: []ColdRunMeta{{GroupID: gidE, SpillEpoch: 8}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(10, ColdSpillBatch{
+				RunView: ColdMVCCView{MaxValidEpoch: 9},
+				Runs: []ColdRunMeta{{
+					GroupID: gidF, Scope: scope, HasSingleton: true, SingletonKey: lock3,
+					NormalJobs: 1, Items: []ColdRunItem{item3},
+				}},
+			}))
+			require.NoError(t, idx.WriteSpillBatch(11, ColdSpillBatch{
+				RunView:    ColdMVCCView{MaxValidEpoch: 10},
+				RetireRuns: []ColdRunMeta{{GroupID: gidF, SpillEpoch: 10}},
+			}))
+			require.NoError(t, idx.DeleteRunKeys(11, ColdRunDeleteKeys{
+				Runs: [][16]byte{gidE, gidF},
+				SingletonLocks: []ColdSingletonLockDeleteKey{
+					{ScopeL4: scope.L4, KeyHash: lock3, GroupID: gidE},
+					{ScopeL4: scope.L4, KeyHash: lock3, GroupID: gidF},
+				},
+				Items: []ColdRunItemDeleteKey{
+					{ItemIDHash: item3.ItemIDHash, GroupID: gidE},
+					{ItemIDHash: item3.ItemIDHash, GroupID: gidF},
+				},
+			}))
+			for _, ep := range []uint64{8, 9, 10, 11} {
+				_, ok, err = idx.GetColdSingletonLock(scope.L4, lock3, ep, nil)
+				require.NoError(t, err)
+				require.False(t, ok)
+				_, ok, err = idx.GetColdRunByItem(item3.ItemIDHash, ep, nil)
+				require.NoError(t, err)
+				require.False(t, ok)
+			}
+		})
+	}
+}
+
+func snapshotVFSDirBytes(t *testing.T, fs vfs.FS, dir string) map[string][]byte {
+	t.Helper()
+	out := make(map[string][]byte)
+	var walk func(rel string)
+	walk = func(rel string) {
+		cur := dir
+		if rel != "" {
+			cur = fs.PathJoin(dir, rel)
+		}
+		names, err := fs.List(cur)
+		require.NoError(t, err)
+		for _, name := range names {
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			full := fs.PathJoin(cur, name)
+			info, err := fs.Stat(full)
+			require.NoError(t, err)
+			if info.IsDir() {
+				walk(childRel)
+				continue
+			}
+			f, err := fs.Open(full)
+			require.NoError(t, err)
+			data, err := io.ReadAll(f)
+			require.NoError(t, f.Close())
+			require.NoError(t, err)
+			out[childRel] = data
+		}
+	}
+	walk("")
+	return out
+}
+
+func TestColdRunIndex_ReadOnlyRejectNoDirMutation(t *testing.T) {
+	ctx := context.Background()
+
+	type fsCase struct {
+		name  string
+		newFS func(t *testing.T) (vfs.FS, string)
+	}
+	cases := []fsCase{
+		{
+			name: "PebbleDisk",
+			newFS: func(t *testing.T) (vfs.FS, string) {
+				return vfs.Default, filepath.Join(t.TempDir(), "ro-guard")
+			},
+		},
+		{
+			name: "PebbleMemFS",
+			newFS: func(t *testing.T) (vfs.FS, string) {
+				return vfs.NewMem(), "/ro-guard"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Legacy "statestore.queue.coldidx/v1" fixture MUST be rejected without
+			// modifying a single byte in the directory.
+			t.Run("LegacyComparerNoMutation", func(t *testing.T) {
+				fs, dir := tc.newFS(t)
+				legacyCmp := *coldIndexComparer
+				legacyCmp.Name = "statestore.queue.coldidx/v1"
+
+				rawDB, err := pebble.Open(dir, &pebble.Options{
+					FS:                 fs,
+					Comparer:           &legacyCmp,
+					DisableWAL:         true,
+					FormatMajorVersion: pebble.FormatNewest,
+					Logger:             quietColdIndexLogger{},
+				})
+				require.NoError(t, err)
+				var metaBuf [coldIdxMetaValLen]byte
+				require.NoError(t, rawDB.Set(coldIdxMetaKey, encodeColdIdxMeta(&metaBuf, 3, 2, coldIdxFormatV1, 0), pebble.NoSync))
+				require.NoError(t, rawDB.Flush())
+				require.NoError(t, rawDB.Close())
+
+				before := snapshotVFSDirBytes(t, fs, dir)
+				require.NotEmpty(t, before)
+
+				_, openErr := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir, FS: fs})
+				require.Error(t, openErr, "legacy comparer directory must be rejected")
+
+				after := snapshotVFSDirBytes(t, fs, dir)
+				require.Equal(t, before, after, "rejected legacy directory must not be modified by even one byte")
+			})
+
+			// 2. Unknown FormatVersion=99 fixture MUST be rejected with ErrColdIndexCorrupt
+			// and zero directory byte modifications.
+			t.Run("UnknownFormatVersionNoMutation", func(t *testing.T) {
+				fs, dir := tc.newFS(t)
+				pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir, FS: fs})
+				require.NoError(t, err)
+				require.NoError(t, pIdx.RecordCommittedEpoch(2))
+				require.NoError(t, pIdx.Flush(ctx))
+				require.NoError(t, pIdx.Close())
+
+				rawDB, err := pebble.Open(dir, &pebble.Options{
+					FS:                 fs,
+					Comparer:           coldIndexComparer,
+					DisableWAL:         true,
+					FormatMajorVersion: pebble.FormatNewest,
+					Logger:             quietColdIndexLogger{},
+				})
+				require.NoError(t, err)
+				var badMeta [coldIdxMetaValLen]byte
+				require.NoError(t, rawDB.Set(coldIdxMetaKey, encodeColdIdxMeta(&badMeta, 2, 2, 99, 0), pebble.NoSync))
+				require.NoError(t, rawDB.Flush())
+				require.NoError(t, rawDB.Close())
+
+				before := snapshotVFSDirBytes(t, fs, dir)
+				require.NotEmpty(t, before)
+
+				_, openErr := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir, FS: fs})
+				require.ErrorIs(t, openErr, ErrColdIndexCorrupt)
+
+				after := snapshotVFSDirBytes(t, fs, dir)
+				require.Equal(t, before, after, "rejected FormatVersion=99 directory must not be modified by even one byte")
+			})
+
+			// 3. Truncated 'm' metadata fixture MUST be rejected with ErrColdIndexCorrupt
+			// and zero directory byte modifications.
+			t.Run("TruncatedMetaNoMutation", func(t *testing.T) {
+				fs, dir := tc.newFS(t)
+				pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir, FS: fs})
+				require.NoError(t, err)
+				require.NoError(t, pIdx.RecordCommittedEpoch(2))
+				require.NoError(t, pIdx.Flush(ctx))
+				require.NoError(t, pIdx.Close())
+
+				rawDB, err := pebble.Open(dir, &pebble.Options{
+					FS:                 fs,
+					Comparer:           coldIndexComparer,
+					DisableWAL:         true,
+					FormatMajorVersion: pebble.FormatNewest,
+					Logger:             quietColdIndexLogger{},
+				})
+				require.NoError(t, err)
+				var truncMeta [16]byte
+				require.NoError(t, rawDB.Set(coldIdxMetaKey, truncMeta[:], pebble.NoSync))
+				require.NoError(t, rawDB.Flush())
+				require.NoError(t, rawDB.Close())
+
+				before := snapshotVFSDirBytes(t, fs, dir)
+				require.NotEmpty(t, before)
+
+				_, openErr := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir, FS: fs})
+				require.ErrorIs(t, openErr, ErrColdIndexCorrupt)
+
+				after := snapshotVFSDirBytes(t, fs, dir)
+				require.Equal(t, before, after, "rejected truncated-meta directory must not be modified by even one byte")
+			})
+		})
+	}
+
+	// Verify brand-new directory creation still works cleanly on disk.
+	freshDir := filepath.Join(t.TempDir(), "fresh-new-dir")
+	_, statErr := os.Stat(freshDir)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+	freshIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: freshDir})
+	require.NoError(t, err)
+	require.NoError(t, freshIdx.Close())
+}
+
+func TestColdRunIndex_MemBTreeDeepStackScrubAndInvariants(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("GenericBTreeOperationsAndInvariants", func(t *testing.T) {
+		cmpU64 := func(a, b uint64) int {
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
+		}
+		tr := newMemBTree[uint64, uint64](cmpU64)
+		oracle := make(map[uint64]uint64)
+		rng := sim.NewRand(4242)
+
+		// Insert 1,200 random keys with overwrites.
+		const totalOps = 1500
+		inserted := make([]uint64, 0, totalOps)
+		for i := range totalOps {
+			k := uint64(rng.IntN(1200)) + 1
+			v := uint64(i + 1)
+			_, existed := oracle[k]
+			replaced := tr.Set(k, v)
+			require.Equal(t, existed, replaced)
+			oracle[k] = v
+			if !existed {
+				inserted = append(inserted, k)
+			}
+			if i%50 == 0 {
+				require.NoError(t, tr.verifyInvariants())
+			}
+		}
+		require.NoError(t, tr.verifyInvariants())
+		require.Equal(t, len(oracle), tr.Len())
+
+		// Verify Get, SeekGE, SeekGT across all keys and gaps.
+		for k, wantV := range oracle {
+			gotV, ok := tr.Get(k)
+			require.True(t, ok)
+			require.Equal(t, wantV, gotV)
+
+			var it memBTreeIter[uint64, uint64]
+			it.init(tr)
+			require.True(t, it.SeekGE(k))
+			require.Equal(t, k, it.Key())
+			require.Equal(t, wantV, it.Value())
+		}
+
+		// Delete keys in shuffled order to exercise leaf deletes, internal predecessor/
+		// successor swaps, borrow-left, borrow-right, merges, and root collapse.
+		for i := len(inserted) - 1; i > 0; i-- {
+			j := rng.IntN(i + 1)
+			inserted[i], inserted[j] = inserted[j], inserted[i]
+		}
+		for i, k := range inserted {
+			require.True(t, tr.Delete(k))
+			delete(oracle, k)
+			require.False(t, tr.Delete(k))
+			_, ok := tr.Get(k)
+			require.False(t, ok)
+			if i%25 == 0 || len(oracle) < 40 {
+				require.NoError(t, tr.verifyInvariants())
+			}
+		}
+		require.Equal(t, 0, tr.Len())
+		require.NoError(t, tr.verifyInvariants())
+	})
+
+	t.Run("DeepVersionStackAndManyKeysScrubMaxKeys1", func(t *testing.T) {
+		m := NewMemColdIndex()
+		defer func() { _ = m.Close() }()
+
+		scope := makeTestRunScope(1, 2, 3, 970)
+		ptr := makeTestPointerKey(1, 2, 3, 970, 1, 1, 1).PointerHash()
+
+		const (
+			deepVersions = 2000
+			extraKeys    = 500
+		)
+		gidHot := makeTestRunGroupID(1000, 1)
+		lockHot := makeTestSingletonKey(1)
+		itemHot := ColdRunItem{ItemIDHash: queue.HashItemID([]byte("deep-hot-item")), PointerHash: ptr}
+
+		// Populate one logical key with 2,000 MVCC versions (ep 1..1999 live, ep 2000 delete marker)
+		// plus 500 additional retired logical keys so both deep-stack version deletes and many-key
+		// removals are exercised under maxKeys=1.
+		m.mu.Lock()
+		for ep := uint64(1); ep < deepVersions; ep++ {
+			meta := ColdRunMeta{
+				GroupID:      gidHot,
+				Scope:        scope,
+				HasSingleton: true,
+				SingletonKey: lockHot,
+				NormalJobs:   1,
+				Items:        []ColdRunItem{itemHot},
+				SpillEpoch:   ep,
+			}
+			m.runs.put(gidHot, ep, meta, false)
+			m.singletonLocks.put(ColdSingletonLockKey{ScopeL4: scope.L4, KeyHash: lockHot}, ep, gidHot, false)
+			m.runItems.put(itemHot.ItemIDHash, ep, gidHot, false)
+		}
+		m.runs.put(gidHot, deepVersions, ColdRunMeta{}, true)
+		m.singletonLocks.put(ColdSingletonLockKey{ScopeL4: scope.L4, KeyHash: lockHot}, deepVersions, [16]byte{}, true)
+		m.runItems.put(itemHot.ItemIDHash, deepVersions, [16]byte{}, true)
+
+		for i := range extraKeys {
+			gid := makeTestRunGroupID(2000+int64(i), uint64(i+2))
+			item := ColdRunItem{ItemIDHash: queue.HashItemID([]byte(fmt.Sprintf("extra-item-%d", i))), PointerHash: ptr}
+			meta := ColdRunMeta{
+				GroupID:    gid,
+				Scope:      scope,
+				NormalJobs: 1,
+				Items:      []ColdRunItem{item},
+				SpillEpoch: 1,
+			}
+			m.runs.put(gid, 1, meta, false)
+			m.runs.put(gid, 2, ColdRunMeta{}, true)
+			m.runItems.put(item.ItemIDHash, 1, gid, false)
+			m.runItems.put(item.ItemIDHash, 2, [16]byte{}, true)
+		}
+		m.maxWrittenEpoch = deepVersions
+		m.maxWrittenEpochAtomic.Store(deepVersions)
+		m.mu.Unlock()
+
+		assertAllMemRunMVCCInvariants(t, m)
+
+		// Scrub everything with maxKeys=1 to completion, verifying B-tree invariants
+		// repeatedly during the scrub and ensuring the masking delete marker at ep 2000
+		// is never dropped prematurely (so gidHot stays deleted after every single step).
+		var cur ColdIndexScrubCursor
+		steps := 0
+		totalDeleted := 0
+		for {
+			st, err := m.ScrubStepWithPtrMeta(ctx, &cur, 1, deepVersions, nil, nil)
+			require.NoError(t, err)
+			steps++
+			totalDeleted += st.Deleted
+			if steps%250 == 0 || st.Done {
+				assertAllMemRunMVCCInvariants(t, m)
+				_, ok, gErr := m.GetColdRun(gidHot, deepVersions, nil)
+				require.NoError(t, gErr)
+				require.False(t, ok, "deep-stack delete marker must keep gidHot invisible mid-scrub")
+			}
+			if st.Done {
+				break
+			}
+			require.LessOrEqual(t, steps, 20000, "bounded maxKeys=1 scrub must converge cleanly")
+		}
+
+		// Total physical records deleted:
+		//   runs: 2000 (gidHot) + 500*2 (extra) = 3000
+		//   singletonLocks: 2000 (lockHot)
+		//   runItems: 2000 (itemHot) + 500*2 (extra) = 3000
+		require.Equal(t, 8000, totalDeleted)
+
+		m.mu.Lock()
+		require.Equal(t, 0, m.runs.lenKeys())
+		require.Equal(t, 0, m.runs.totalVersions())
+		require.Equal(t, 0, m.singletonLocks.lenKeys())
+		require.Equal(t, 0, m.singletonLocks.totalVersions())
+		require.Equal(t, 0, m.runItems.lenKeys())
+		require.Equal(t, 0, m.runItems.totalVersions())
+		m.mu.Unlock()
+		assertAllMemRunMVCCInvariants(t, m)
 	})
 }

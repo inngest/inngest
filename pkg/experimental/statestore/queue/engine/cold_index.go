@@ -428,14 +428,33 @@ type ColdRunUpdate struct {
 	New                ColdRunMeta
 }
 
+// ColdSingletonLockDeleteKey identifies one owner-scoped evicted singleton
+// lock ('l') target for physical purging in DeleteRunKeys. GroupID must be
+// non-zero so purging a retired lock never deletes a newer live owner.
+type ColdSingletonLockDeleteKey struct {
+	ScopeL4 [16]byte
+	KeyHash [16]byte
+	GroupID [16]byte
+}
+
+// ColdRunItemDeleteKey identifies one owner-scoped evicted run item ('u')
+// target for physical purging in DeleteRunKeys. GroupID must be non-zero so
+// purging a retired item mapping never deletes a newer live owner.
+type ColdRunItemDeleteKey struct {
+	ItemIDHash queue.ItemKey
+	GroupID    [16]byte
+}
+
 // ColdRunDeleteKeys lists exact run-tracker and pending-finalize keys to purge
 // physically at spillEpoch <= maxSpillEpoch after a checkpoint cut is durable.
 // Callers must only invoke DeleteRunKeys for maxSpillEpoch <= committedEpoch
-// so no live read view can lose a visible version.
+// so no live read view can lose a visible version, and should cap
+// maxSpillEpoch at the original retireEpoch (not a later checkpoint epoch) so
+// same-GroupID re-evictions at newer epochs remain protected.
 type ColdRunDeleteKeys struct {
 	Runs             [][16]byte
-	SingletonLocks   []ColdSingletonLockKey
-	Items            []queue.ItemKey
+	SingletonLocks   []ColdSingletonLockDeleteKey
+	Items            []ColdRunItemDeleteKey
 	Ptrs             []ColdRunPtrKey
 	ScopeTS          []ColdRunScopeTSKey
 	PendingFinalizes []ColdPendingFinalizeKey // purges both 'f' and derived 'k' (FinalizeItemKey(GroupID))
@@ -808,8 +827,13 @@ type ColdIndex interface {
 
 	// DeleteRunKeys physically purges 't', 'l', 'u', 'v', 'w', 'f', and derived
 	// 'k' (FinalizeItemKey(GroupID)) records with spillEpoch <= maxSpillEpoch
-	// without modifying MaxWrittenEpoch. Callers must only pass
-	// maxSpillEpoch <= committedEpoch after the checkpoint cut is durable.
+	// without modifying MaxWrittenEpoch. 'l', 'u', and derived 'k' purges are
+	// owner/LSN-scoped and retain delete markers whenever an older unmatched
+	// live version remains beneath them. Callers must only pass
+	// maxSpillEpoch <= committedEpoch after the checkpoint cut is durable, and
+	// should cap maxSpillEpoch at the original retireEpoch (not a later
+	// checkpoint epoch) so same-GroupID re-evictions at newer epochs remain
+	// protected.
 	DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error
 
 	// GetColdRun returns the live evicted run record ('t') for groupID under
@@ -1724,10 +1748,17 @@ func validateColdRunUpdateShrinkOnly(old *ColdRunMeta, next *ColdRunMeta) (
 }
 
 type coldRunViewLookup struct {
-	getRun       func(groupID [16]byte) (ColdRunMeta, bool, error)
-	getLock      func(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
-	getRunByItem func(itemKey queue.ItemKey) ([16]byte, bool, error)
-	getFinByItem func(itemKey queue.ItemKey) (ColdPendingFinalize, bool, error)
+	getRun                func(groupID [16]byte) (ColdRunMeta, bool, error)
+	getLock               func(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
+	getRunByItem          func(itemKey queue.ItemKey) ([16]byte, bool, error)
+	getFinByItem          func(itemKey queue.ItemKey) (ColdPendingFinalize, bool, error)
+	hasInterveningRun     func(groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningLock    func(key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningItem    func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningPtr     func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningScopeTS func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningFin     func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningFinItem func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 }
 
 // buildColdRunBatchPlan validates stateless inputs, checks RunView MVCC and
@@ -2009,6 +2040,7 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 	}
 
 	// 4. Live pending finalizes ('f' + 'k').
+	batchPendingFinByGroup := make(map[[16]byte]ColdPendingFinalize, len(batch.PendingFinalizes))
 	for i := range batch.PendingFinalizes {
 		pf := batch.PendingFinalizes[i]
 		if err := validateColdPendingFinalize(&pf, ErrColdIndexInvalidArg); err != nil {
@@ -2033,10 +2065,12 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 				return nil, fmt.Errorf("statestore/queue: pending finalize already exists for group: %w", ErrColdIndexStaleEpoch)
 			}
 		}
+		batchPendingFinByGroup[pf.GroupID] = pf
 		plan.livePendingFin = append(plan.livePendingFin, pf)
 	}
 
 	// 5. Retire pending finalizes ('f' + 'k', fenced against RunView).
+	retiredPendingFinByGroup := make(map[[16]byte]struct{}, len(batch.RetirePendingFinalizes))
 	for i := range batch.RetirePendingFinalizes {
 		pk := batch.RetirePendingFinalizes[i]
 		if err := validateColdPendingFinalizeKey(&pk); err != nil {
@@ -2060,10 +2094,284 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 				return nil, fmt.Errorf("statestore/queue: pending finalize reverse key mismatch: %w", ErrColdIndexStaleEpoch)
 			}
 		}
+		retiredPendingFinByGroup[pk.GroupID] = struct{}{}
 		plan.retirePending = append(plan.retirePending, pk)
 	}
 
+	// 6. Validate Finalizing + PendingFinalize runs pair with a matching 'f'/'k' record.
+	var viewPairedFinItemKeys []queue.ItemKey
+	for i := range len(batch.Runs) {
+		r := &plan.liveRuns[i]
+		if !r.Finalizing || !r.PendingFinalize {
+			continue
+		}
+		if pf, ok := batchPendingFinByGroup[r.GroupID]; ok {
+			if pf.GroupID != r.GroupID || pf.EnqueueLSN != r.PendingFinLSN || pf.Scope != r.Scope {
+				return nil, fmt.Errorf("statestore/queue: finalizing cold run pending finalize mismatch: %w", ErrColdIndexInvalidArg)
+			}
+			continue
+		}
+		if !hasView {
+			return nil, fmt.Errorf("statestore/queue: finalizing cold run requires matching PendingFinalizes record: %w", ErrColdIndexInvalidArg)
+		}
+		if _, retiring := retiredPendingFinByGroup[r.GroupID]; retiring {
+			return nil, fmt.Errorf("statestore/queue: finalizing cold run cannot pair with retired pending finalize: %w", ErrColdIndexInvalidArg)
+		}
+		finKey := queue.FinalizeItemKey(r.GroupID)
+		cur, kOK, err := view.getFinByItem(finKey)
+		if err != nil {
+			return nil, err
+		}
+		if !kOK || cur.GroupID != r.GroupID || cur.EnqueueLSN != r.PendingFinLSN || cur.Scope != r.Scope {
+			return nil, fmt.Errorf("statestore/queue: finalizing cold run missing matching pending finalize record: %w", ErrColdIndexInvalidArg)
+		}
+		viewPairedFinItemKeys = append(viewPairedFinItemKeys, finKey)
+	}
+	for i := len(batch.Runs); i < len(plan.liveRuns); i++ {
+		next := &plan.liveRuns[i]
+		if !next.Finalizing || !next.PendingFinalize {
+			continue
+		}
+		pf, ok := batchPendingFinByGroup[next.GroupID]
+		if !ok || pf.GroupID != next.GroupID || pf.EnqueueLSN != next.PendingFinLSN || pf.Scope != next.Scope {
+			return nil, fmt.Errorf("statestore/queue: finalizing cold run update requires matching PendingFinalizes record in batch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+
+	// 7. Fence every affected key against non-aborted intervening versions
+	// strictly between RunView.MaxValidEpoch and spillEpoch. Short-circuit O(1)
+	// when spillEpoch <= RunView.MaxValidEpoch+1 (no integers strictly between).
+	if hasView && spillEpoch > batch.RunView.MaxValidEpoch+1 {
+		afterEp := batch.RunView.MaxValidEpoch
+		aborted := batch.RunView.Aborted
+		for i := range plan.liveRuns {
+			if hit, err := view.hasInterveningRun(plan.liveRuns[i].GroupID, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening cold run version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retireRuns {
+			if hit, err := view.hasInterveningRun(plan.retireRuns[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening cold run version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.liveLocks {
+			if hit, err := view.hasInterveningLock(plan.liveLocks[i].Key, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening singleton lock version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retireLocks {
+			if hit, err := view.hasInterveningLock(plan.retireLocks[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening singleton lock version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.liveItems {
+			if hit, err := view.hasInterveningItem(plan.liveItems[i].ItemIDHash, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retireItems {
+			if hit, err := view.hasInterveningItem(plan.retireItems[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.livePtrs {
+			if hit, err := view.hasInterveningPtr(plan.livePtrs[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run pointer version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retirePtrs {
+			if hit, err := view.hasInterveningPtr(plan.retirePtrs[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run pointer version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.liveScopeTS {
+			if hit, err := view.hasInterveningScopeTS(plan.liveScopeTS[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run scope-ts version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retireScopeTS {
+			if hit, err := view.hasInterveningScopeTS(plan.retireScopeTS[i], afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening run scope-ts version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.livePendingFin {
+			pf := &plan.livePendingFin[i]
+			fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+			if hit, err := view.hasInterveningFin(fk, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening pending finalize version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+			if hit, err := view.hasInterveningFinItem(queue.FinalizeItemKey(pf.GroupID), afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening pending finalize item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for i := range plan.retirePending {
+			pk := plan.retirePending[i]
+			if hit, err := view.hasInterveningFin(pk, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening pending finalize version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+			if hit, err := view.hasInterveningFinItem(queue.FinalizeItemKey(pk.GroupID), afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening pending finalize item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+		for _, finKey := range viewPairedFinItemKeys {
+			if hit, err := view.hasInterveningFinItem(finKey, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening paired pending finalize item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+		}
+	}
+
 	return plan, nil
+}
+
+func validateColdRunDeleteKeys(keys *ColdRunDeleteKeys) error {
+	var zero16 [16]byte
+	for i := range keys.SingletonLocks {
+		if keys.SingletonLocks[i].GroupID == zero16 {
+			return fmt.Errorf("statestore/queue: DeleteRunKeys singleton lock GroupID must be non-zero: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	for i := range keys.Items {
+		if keys.Items[i].GroupID == zero16 {
+			return fmt.Errorf("statestore/queue: DeleteRunKeys item GroupID must be non-zero: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	return nil
+}
+
+type singletonLockDeleteTarget struct {
+	key         ColdSingletonLockKey
+	singleGroup [16]byte
+	multiGroups map[[16]byte]struct{}
+}
+
+func (t *singletonLockDeleteTarget) matches(gid [16]byte) bool {
+	if t.multiGroups != nil {
+		_, ok := t.multiGroups[gid]
+		return ok
+	}
+	return gid == t.singleGroup
+}
+
+func groupSingletonLockDeleteTargets(keys []ColdSingletonLockDeleteKey) []singletonLockDeleteTarget {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		return []singletonLockDeleteTarget{{
+			key:         ColdSingletonLockKey{ScopeL4: keys[0].ScopeL4, KeyHash: keys[0].KeyHash},
+			singleGroup: keys[0].GroupID,
+		}}
+	}
+	out := make([]singletonLockDeleteTarget, 0, len(keys))
+	byKey := make(map[ColdSingletonLockKey]int, len(keys))
+	for i := range keys {
+		lk := ColdSingletonLockKey{ScopeL4: keys[i].ScopeL4, KeyHash: keys[i].KeyHash}
+		gid := keys[i].GroupID
+		if idx, ok := byKey[lk]; ok {
+			t := &out[idx]
+			if t.multiGroups == nil {
+				if t.singleGroup == gid {
+					continue
+				}
+				t.multiGroups = map[[16]byte]struct{}{
+					t.singleGroup: {},
+					gid:           {},
+				}
+			} else {
+				t.multiGroups[gid] = struct{}{}
+			}
+		} else {
+			byKey[lk] = len(out)
+			out = append(out, singletonLockDeleteTarget{
+				key:         lk,
+				singleGroup: gid,
+			})
+		}
+	}
+	return out
+}
+
+type runItemDeleteTarget struct {
+	itemKey     queue.ItemKey
+	singleGroup [16]byte
+	multiGroups map[[16]byte]struct{}
+}
+
+func (t *runItemDeleteTarget) matches(gid [16]byte) bool {
+	if t.multiGroups != nil {
+		_, ok := t.multiGroups[gid]
+		return ok
+	}
+	return gid == t.singleGroup
+}
+
+func groupRunItemDeleteTargets(keys []ColdRunItemDeleteKey) []runItemDeleteTarget {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		return []runItemDeleteTarget{{
+			itemKey:     keys[0].ItemIDHash,
+			singleGroup: keys[0].GroupID,
+		}}
+	}
+	out := make([]runItemDeleteTarget, 0, len(keys))
+	byItem := make(map[queue.ItemKey]int, len(keys))
+	for i := range keys {
+		ik := keys[i].ItemIDHash
+		gid := keys[i].GroupID
+		if idx, ok := byItem[ik]; ok {
+			t := &out[idx]
+			if t.multiGroups == nil {
+				if t.singleGroup == gid {
+					continue
+				}
+				t.multiGroups = map[[16]byte]struct{}{
+					t.singleGroup: {},
+					gid:           {},
+				}
+			} else {
+				t.multiGroups[gid] = struct{}{}
+			}
+		} else {
+			byItem[ik] = len(out)
+			out = append(out, runItemDeleteTarget{
+				itemKey:     ik,
+				singleGroup: gid,
+			})
+		}
+	}
+	return out
 }
 
 type pendingFinDeleteTarget struct {

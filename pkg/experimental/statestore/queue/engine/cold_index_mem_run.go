@@ -5,10 +5,592 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
+
+const (
+	memBTreeDegree      = 16
+	memBTreeMinKeys     = memBTreeDegree - 1
+	memBTreeMaxKeys     = 2*memBTreeDegree - 1
+	memBTreeMaxChildren = 2 * memBTreeDegree
+)
+
+type memBTreeNode[K, V any] struct {
+	leaf     bool
+	n        int
+	keys     [memBTreeMaxKeys]K
+	vals     [memBTreeMaxKeys]V
+	children [memBTreeMaxChildren]*memBTreeNode[K, V]
+}
+
+// memBTree is a compact, zero-dependency generic B-tree providing O(log M)
+// point lookup, insertion, deletion, and forward range iteration. Vacated node
+// slots are zeroed immediately so deleted entries never retain references.
+type memBTree[K, V any] struct {
+	cmp    func(a, b K) int
+	root   *memBTreeNode[K, V]
+	length int
+}
+
+func newMemBTree[K, V any](cmp func(a, b K) int) *memBTree[K, V] {
+	return &memBTree[K, V]{cmp: cmp}
+}
+
+func (t *memBTree[K, V]) Len() int {
+	if t == nil {
+		return 0
+	}
+	return t.length
+}
+
+func (t *memBTree[K, V]) Clear() {
+	if t == nil {
+		return
+	}
+	t.root = nil
+	t.length = 0
+}
+
+func (t *memBTree[K, V]) find(x *memBTreeNode[K, V], k K) (int, bool) {
+	lo, hi := 0, x.n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := t.cmp(x.keys[mid], k)
+		if c < 0 {
+			lo = mid + 1
+		} else if c > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+func (t *memBTree[K, V]) Get(k K) (V, bool) {
+	var zero V
+	if t == nil {
+		return zero, false
+	}
+	x := t.root
+	for x != nil {
+		i, found := t.find(x, k)
+		if found {
+			return x.vals[i], true
+		}
+		if x.leaf {
+			return zero, false
+		}
+		x = x.children[i]
+	}
+	return zero, false
+}
+
+func (t *memBTree[K, V]) splitChild(parent *memBTreeNode[K, V], i int) {
+	full := parent.children[i]
+	right := &memBTreeNode[K, V]{
+		leaf: full.leaf,
+		n:    memBTreeMinKeys,
+	}
+	copy(right.keys[:memBTreeMinKeys], full.keys[memBTreeMinKeys+1:memBTreeMaxKeys])
+	copy(right.vals[:memBTreeMinKeys], full.vals[memBTreeMinKeys+1:memBTreeMaxKeys])
+	if !full.leaf {
+		copy(right.children[:memBTreeDegree], full.children[memBTreeMinKeys+1:memBTreeMaxChildren])
+	}
+
+	medK := full.keys[memBTreeMinKeys]
+	medV := full.vals[memBTreeMinKeys]
+
+	var zeroK K
+	var zeroV V
+	for j := memBTreeMinKeys; j < memBTreeMaxKeys; j++ {
+		full.keys[j] = zeroK
+		full.vals[j] = zeroV
+	}
+	if !full.leaf {
+		for j := memBTreeMinKeys + 1; j < memBTreeMaxChildren; j++ {
+			full.children[j] = nil
+		}
+	}
+	full.n = memBTreeMinKeys
+
+	copy(parent.keys[i+1:parent.n+1], parent.keys[i:parent.n])
+	copy(parent.vals[i+1:parent.n+1], parent.vals[i:parent.n])
+	copy(parent.children[i+2:parent.n+2], parent.children[i+1:parent.n+1])
+	parent.keys[i] = medK
+	parent.vals[i] = medV
+	parent.children[i+1] = right
+	parent.n++
+}
+
+// Set inserts (k, v) or replaces the existing value for k.
+// Returns true iff an existing entry for k was replaced.
+func (t *memBTree[K, V]) Set(k K, v V) bool {
+	if t.root == nil {
+		root := &memBTreeNode[K, V]{leaf: true, n: 1}
+		root.keys[0] = k
+		root.vals[0] = v
+		t.root = root
+		t.length = 1
+		return false
+	}
+	if t.root.n == memBTreeMaxKeys {
+		newRoot := &memBTreeNode[K, V]{leaf: false, n: 0}
+		newRoot.children[0] = t.root
+		t.splitChild(newRoot, 0)
+		t.root = newRoot
+	}
+	x := t.root
+	for {
+		i, found := t.find(x, k)
+		if found {
+			x.vals[i] = v
+			return true
+		}
+		if x.leaf {
+			copy(x.keys[i+1:x.n+1], x.keys[i:x.n])
+			copy(x.vals[i+1:x.n+1], x.vals[i:x.n])
+			x.keys[i] = k
+			x.vals[i] = v
+			x.n++
+			t.length++
+			return false
+		}
+		if x.children[i].n == memBTreeMaxKeys {
+			t.splitChild(x, i)
+			c := t.cmp(k, x.keys[i])
+			if c == 0 {
+				x.vals[i] = v
+				return true
+			}
+			if c > 0 {
+				i++
+			}
+		}
+		x = x.children[i]
+	}
+}
+
+func (t *memBTree[K, V]) borrowFromLeft(parent *memBTreeNode[K, V], i int) {
+	child := parent.children[i]
+	left := parent.children[i-1]
+
+	copy(child.keys[1:child.n+1], child.keys[0:child.n])
+	copy(child.vals[1:child.n+1], child.vals[0:child.n])
+	if !child.leaf {
+		copy(child.children[1:child.n+2], child.children[0:child.n+1])
+		child.children[0] = left.children[left.n]
+		left.children[left.n] = nil
+	}
+	child.keys[0] = parent.keys[i-1]
+	child.vals[0] = parent.vals[i-1]
+	child.n++
+
+	parent.keys[i-1] = left.keys[left.n-1]
+	parent.vals[i-1] = left.vals[left.n-1]
+
+	var zeroK K
+	var zeroV V
+	left.keys[left.n-1] = zeroK
+	left.vals[left.n-1] = zeroV
+	left.n--
+}
+
+func (t *memBTree[K, V]) borrowFromRight(parent *memBTreeNode[K, V], i int) {
+	child := parent.children[i]
+	right := parent.children[i+1]
+
+	child.keys[child.n] = parent.keys[i]
+	child.vals[child.n] = parent.vals[i]
+	if !child.leaf {
+		child.children[child.n+1] = right.children[0]
+	}
+	child.n++
+
+	parent.keys[i] = right.keys[0]
+	parent.vals[i] = right.vals[0]
+
+	copy(right.keys[0:right.n-1], right.keys[1:right.n])
+	copy(right.vals[0:right.n-1], right.vals[1:right.n])
+	if !right.leaf {
+		copy(right.children[0:right.n], right.children[1:right.n+1])
+		right.children[right.n] = nil
+	}
+	var zeroK K
+	var zeroV V
+	right.keys[right.n-1] = zeroK
+	right.vals[right.n-1] = zeroV
+	right.n--
+}
+
+func (t *memBTree[K, V]) mergeChildren(parent *memBTreeNode[K, V], i int) {
+	left := parent.children[i]
+	right := parent.children[i+1]
+
+	left.keys[left.n] = parent.keys[i]
+	left.vals[left.n] = parent.vals[i]
+	copy(left.keys[left.n+1:left.n+1+right.n], right.keys[0:right.n])
+	copy(left.vals[left.n+1:left.n+1+right.n], right.vals[0:right.n])
+	if !left.leaf {
+		copy(left.children[left.n+1:left.n+2+right.n], right.children[0:right.n+1])
+	}
+	left.n += 1 + right.n
+
+	copy(parent.keys[i:parent.n-1], parent.keys[i+1:parent.n])
+	copy(parent.vals[i:parent.n-1], parent.vals[i+1:parent.n])
+	copy(parent.children[i+1:parent.n], parent.children[i+2:parent.n+1])
+	var zeroK K
+	var zeroV V
+	parent.keys[parent.n-1] = zeroK
+	parent.vals[parent.n-1] = zeroV
+	parent.children[parent.n] = nil
+	parent.n--
+}
+
+func (t *memBTree[K, V]) deleteMax(x *memBTreeNode[K, V]) (K, V) {
+	for {
+		if x.leaf {
+			k := x.keys[x.n-1]
+			v := x.vals[x.n-1]
+			var zeroK K
+			var zeroV V
+			x.keys[x.n-1] = zeroK
+			x.vals[x.n-1] = zeroV
+			x.n--
+			return k, v
+		}
+		lastIdx := x.n
+		child := x.children[lastIdx]
+		if child.n == memBTreeMinKeys {
+			if x.children[lastIdx-1].n >= memBTreeDegree {
+				t.borrowFromLeft(x, lastIdx)
+			} else {
+				t.mergeChildren(x, lastIdx-1)
+				child = x.children[lastIdx-1]
+			}
+		}
+		x = child
+	}
+}
+
+func (t *memBTree[K, V]) deleteMin(x *memBTreeNode[K, V]) (K, V) {
+	for {
+		if x.leaf {
+			k := x.keys[0]
+			v := x.vals[0]
+			copy(x.keys[0:x.n-1], x.keys[1:x.n])
+			copy(x.vals[0:x.n-1], x.vals[1:x.n])
+			var zeroK K
+			var zeroV V
+			x.keys[x.n-1] = zeroK
+			x.vals[x.n-1] = zeroV
+			x.n--
+			return k, v
+		}
+		child := x.children[0]
+		if child.n == memBTreeMinKeys {
+			if x.children[1].n >= memBTreeDegree {
+				t.borrowFromRight(x, 0)
+			} else {
+				t.mergeChildren(x, 0)
+				child = x.children[0]
+			}
+		}
+		x = child
+	}
+}
+
+func (t *memBTree[K, V]) deleteFrom(x *memBTreeNode[K, V], k K) bool {
+	for {
+		i, found := t.find(x, k)
+		if found {
+			if x.leaf {
+				copy(x.keys[i:x.n-1], x.keys[i+1:x.n])
+				copy(x.vals[i:x.n-1], x.vals[i+1:x.n])
+				var zeroK K
+				var zeroV V
+				x.keys[x.n-1] = zeroK
+				x.vals[x.n-1] = zeroV
+				x.n--
+				return true
+			}
+			left := x.children[i]
+			right := x.children[i+1]
+			if left.n >= memBTreeDegree {
+				predK, predV := t.deleteMax(left)
+				x.keys[i] = predK
+				x.vals[i] = predV
+				return true
+			}
+			if right.n >= memBTreeDegree {
+				succK, succV := t.deleteMin(right)
+				x.keys[i] = succK
+				x.vals[i] = succV
+				return true
+			}
+			t.mergeChildren(x, i)
+			x = left
+			continue
+		}
+		if x.leaf {
+			return false
+		}
+		child := x.children[i]
+		if child.n == memBTreeMinKeys {
+			if i > 0 && x.children[i-1].n >= memBTreeDegree {
+				t.borrowFromLeft(x, i)
+			} else if i < x.n && x.children[i+1].n >= memBTreeDegree {
+				t.borrowFromRight(x, i)
+			} else if i < x.n {
+				t.mergeChildren(x, i)
+				child = x.children[i]
+			} else {
+				t.mergeChildren(x, i-1)
+				child = x.children[i-1]
+			}
+		}
+		x = child
+	}
+}
+
+// Delete removes k from the tree and returns true iff k was present.
+func (t *memBTree[K, V]) Delete(k K) bool {
+	if t == nil || t.root == nil {
+		return false
+	}
+	deleted := t.deleteFrom(t.root, k)
+	if t.root.n == 0 {
+		if t.root.leaf {
+			t.root = nil
+		} else {
+			t.root = t.root.children[0]
+		}
+	}
+	if deleted {
+		t.length--
+	}
+	return deleted
+}
+
+type memBTreeFrame[K, V any] struct {
+	node *memBTreeNode[K, V]
+	idx  int
+}
+
+type memBTreeIter[K, V any] struct {
+	tree  *memBTree[K, V]
+	stack [16]memBTreeFrame[K, V]
+	depth int
+}
+
+func (it *memBTreeIter[K, V]) init(tree *memBTree[K, V]) {
+	it.tree = tree
+	it.depth = 0
+}
+
+func (it *memBTreeIter[K, V]) Valid() bool {
+	return it.depth > 0
+}
+
+func (it *memBTreeIter[K, V]) Key() K {
+	f := it.stack[it.depth-1]
+	return f.node.keys[f.idx]
+}
+
+func (it *memBTreeIter[K, V]) Value() V {
+	f := it.stack[it.depth-1]
+	return f.node.vals[f.idx]
+}
+
+func (it *memBTreeIter[K, V]) SeekFirst() bool {
+	it.depth = 0
+	if it.tree == nil || it.tree.root == nil {
+		return false
+	}
+	x := it.tree.root
+	for {
+		it.stack[it.depth] = memBTreeFrame[K, V]{node: x, idx: 0}
+		it.depth++
+		if x.leaf {
+			return true
+		}
+		x = x.children[0]
+	}
+}
+
+func (it *memBTreeIter[K, V]) SeekGE(target K) bool {
+	it.depth = 0
+	if it.tree == nil || it.tree.root == nil {
+		return false
+	}
+	x := it.tree.root
+	for {
+		i, found := it.tree.find(x, target)
+		it.stack[it.depth] = memBTreeFrame[K, V]{node: x, idx: i}
+		it.depth++
+		if found {
+			return true
+		}
+		if x.leaf {
+			if i < x.n {
+				return true
+			}
+			for it.depth > 0 && it.stack[it.depth-1].idx >= it.stack[it.depth-1].node.n {
+				it.depth--
+			}
+			return it.depth > 0
+		}
+		x = x.children[i]
+	}
+}
+
+func (it *memBTreeIter[K, V]) SeekGT(target K) bool {
+	if !it.SeekGE(target) {
+		return false
+	}
+	if it.tree.cmp(it.Key(), target) == 0 {
+		return it.Next()
+	}
+	return true
+}
+
+func (it *memBTreeIter[K, V]) Next() bool {
+	if it.depth == 0 {
+		return false
+	}
+	top := &it.stack[it.depth-1]
+	if !top.node.leaf {
+		child := top.node.children[top.idx+1]
+		top.idx++
+		for {
+			it.stack[it.depth] = memBTreeFrame[K, V]{node: child, idx: 0}
+			it.depth++
+			if child.leaf {
+				return true
+			}
+			child = child.children[0]
+		}
+	}
+	top.idx++
+	if top.idx < top.node.n {
+		return true
+	}
+	for it.depth > 0 && it.stack[it.depth-1].idx >= it.stack[it.depth-1].node.n {
+		it.depth--
+	}
+	return it.depth > 0
+}
+
+// verifyInvariants validates all B-tree structural invariants: balanced leaf
+// depth, min/max occupancy, strict key ordering across node boundaries,
+// nil-cleared unused child pointers, exact item count, and iterator ordering.
+func (t *memBTree[K, V]) verifyInvariants() error {
+	if t == nil {
+		return nil
+	}
+	if t.root == nil {
+		if t.length != 0 {
+			return fmt.Errorf("memBTree: nil root with length %d", t.length)
+		}
+		return nil
+	}
+	leafDepth := -1
+	counted := 0
+	var check func(x *memBTreeNode[K, V], depth int, hasLo bool, lo K, hasHi bool, hi K) error
+	check = func(x *memBTreeNode[K, V], depth int, hasLo bool, lo K, hasHi bool, hi K) error {
+		if x == nil {
+			return fmt.Errorf("memBTree: unexpected nil child at depth %d", depth)
+		}
+		if depth == 0 {
+			if x.n < 1 || x.n > memBTreeMaxKeys {
+				return fmt.Errorf("memBTree: root key count %d out of [1, %d]", x.n, memBTreeMaxKeys)
+			}
+		} else {
+			if x.n < memBTreeMinKeys || x.n > memBTreeMaxKeys {
+				return fmt.Errorf("memBTree: node key count %d out of [%d, %d] at depth %d", x.n, memBTreeMinKeys, memBTreeMaxKeys, depth)
+			}
+		}
+		for i := 0; i < x.n; i++ {
+			if i > 0 && t.cmp(x.keys[i-1], x.keys[i]) >= 0 {
+				return fmt.Errorf("memBTree: non-ascending keys in node at depth %d index %d", depth, i)
+			}
+			if hasLo && t.cmp(x.keys[i], lo) <= 0 {
+				return fmt.Errorf("memBTree: key <= lower bound at depth %d index %d", depth, i)
+			}
+			if hasHi && t.cmp(x.keys[i], hi) >= 0 {
+				return fmt.Errorf("memBTree: key >= upper bound at depth %d index %d", depth, i)
+			}
+		}
+		counted += x.n
+		if x.leaf {
+			if leafDepth == -1 {
+				leafDepth = depth
+			} else if leafDepth != depth {
+				return fmt.Errorf("memBTree: unbalanced leaf depth %d != %d", depth, leafDepth)
+			}
+			for j := 0; j < memBTreeMaxChildren; j++ {
+				if x.children[j] != nil {
+					return fmt.Errorf("memBTree: leaf has non-nil child slot %d", j)
+				}
+			}
+			return nil
+		}
+		for j := x.n + 1; j < memBTreeMaxChildren; j++ {
+			if x.children[j] != nil {
+				return fmt.Errorf("memBTree: internal node has leaked child pointer at slot %d (n=%d)", j, x.n)
+			}
+		}
+		for j := 0; j <= x.n; j++ {
+			cHasLo, cLo := hasLo, lo
+			cHasHi, cHi := hasHi, hi
+			if j > 0 {
+				cHasLo = true
+				cLo = x.keys[j-1]
+			}
+			if j < x.n {
+				cHasHi = true
+				cHi = x.keys[j]
+			}
+			if err := check(x.children[j], depth+1, cHasLo, cLo, cHasHi, cHi); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var zeroK K
+	if err := check(t.root, 0, false, zeroK, false, zeroK); err != nil {
+		return err
+	}
+	if counted != t.length {
+		return fmt.Errorf("memBTree: counted %d items != length %d", counted, t.length)
+	}
+	var it memBTreeIter[K, V]
+	it.init(t)
+	iterCount := 0
+	var prev K
+	for ok := it.SeekFirst(); ok; ok = it.Next() {
+		if iterCount > 0 && t.cmp(prev, it.Key()) >= 0 {
+			return fmt.Errorf("memBTree: iterator order violated at item %d", iterCount)
+		}
+		prev = it.Key()
+		iterCount++
+	}
+	if iterCount != t.length {
+		return fmt.Errorf("memBTree: iterator visited %d items != length %d", iterCount, t.length)
+	}
+	return nil
+}
+
+func compareEpochDesc(a, b uint64) int {
+	if a > b {
+		return -1
+	}
+	if a < b {
+		return 1
+	}
+	return 0
+}
 
 type memMVCCVer[V any] struct {
 	epoch   uint64
@@ -16,187 +598,210 @@ type memMVCCVer[V any] struct {
 	deleted bool
 }
 
-// memOrderedMVCC maintains a strictly sorted key slice alongside per-key
-// descending-epoch MVCC slices so point lookups are O(1)+O(log V) and bounded
-// paginated scans and scrubs run in O(log N + MaxPhysicalKeys).
+// memOrderedMVCC maintains a B-tree of logical keys mapping to per-key
+// descending-epoch MVCC B-trees so point lookups, single-version deletions,
+// key removals, bounded paginated scans, and bounded scrubs run in
+// O(log N + log V) without slice shifts or full-stack compaction.
 type memOrderedMVCC[K comparable, V any] struct {
-	cmp  func(a, b K) int
-	keys []K
-	byK  map[K][]memMVCCVer[V]
+	cmp       func(a, b K) int
+	tree      *memBTree[K, *memBTree[uint64, memMVCCVer[V]]]
+	totalVers int
 }
 
 func newMemOrderedMVCC[K comparable, V any](cmp func(a, b K) int) memOrderedMVCC[K, V] {
 	return memOrderedMVCC[K, V]{
-		cmp: cmp,
-		byK: make(map[K][]memMVCCVer[V]),
+		cmp:  cmp,
+		tree: newMemBTree[K, *memBTree[uint64, memMVCCVer[V]]](cmp),
 	}
+}
+
+func (o *memOrderedMVCC[K, V]) lenKeys() int {
+	if o.tree == nil {
+		return 0
+	}
+	return o.tree.Len()
 }
 
 func (o *memOrderedMVCC[K, V]) hasEpoch(k K, ep uint64) bool {
-	vers := o.byK[k]
-	if len(vers) == 0 {
+	if o.tree == nil {
 		return false
 	}
-	idx := sort.Search(len(vers), func(i int) bool { return vers[i].epoch <= ep })
-	return idx < len(vers) && vers[idx].epoch == ep
+	vers, ok := o.tree.Get(k)
+	if !ok || vers == nil {
+		return false
+	}
+	_, found := vers.Get(ep)
+	return found
+}
+
+// hasNonAbortedVersionBetween reports whether k has any non-aborted version at
+// an epoch strictly in (afterEpoch, beforeEpoch).
+func (o *memOrderedMVCC[K, V]) hasNonAbortedVersionBetween(k K, afterEpoch, beforeEpoch uint64, aborted []EpochRange) bool {
+	if o.tree == nil || beforeEpoch <= afterEpoch+1 {
+		return false
+	}
+	vers, ok := o.tree.Get(k)
+	if !ok || vers == nil {
+		return false
+	}
+	var it memBTreeIter[uint64, memMVCCVer[V]]
+	it.init(vers)
+	for ok := it.SeekGE(beforeEpoch - 1); ok; ok = it.Next() {
+		ep := it.Key()
+		if ep <= afterEpoch {
+			return false
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *memOrderedMVCC[K, V]) put(k K, ep uint64, val V, deleted bool) {
-	vers, exists := o.byK[k]
-	if !exists {
-		idx := sort.Search(len(o.keys), func(i int) bool { return o.cmp(o.keys[i], k) >= 0 })
-		o.keys = append(o.keys, k)
-		if idx < len(o.keys)-1 {
-			copy(o.keys[idx+1:], o.keys[idx:])
-			o.keys[idx] = k
-		}
-		o.byK[k] = []memMVCCVer[V]{{epoch: ep, val: val, deleted: deleted}}
+	if o.tree == nil {
+		o.tree = newMemBTree[K, *memBTree[uint64, memMVCCVer[V]]](o.cmp)
+	}
+	vers, exists := o.tree.Get(k)
+	if !exists || vers == nil {
+		vers = newMemBTree[uint64, memMVCCVer[V]](compareEpochDesc)
+		vers.Set(ep, memMVCCVer[V]{epoch: ep, val: val, deleted: deleted})
+		o.tree.Set(k, vers)
+		o.totalVers++
 		return
 	}
-	idx := sort.Search(len(vers), func(i int) bool { return vers[i].epoch <= ep })
-	if idx < len(vers) && vers[idx].epoch == ep {
-		vers[idx] = memMVCCVer[V]{epoch: ep, val: val, deleted: deleted}
-		o.byK[k] = vers
-		return
+	if replaced := vers.Set(ep, memMVCCVer[V]{epoch: ep, val: val, deleted: deleted}); !replaced {
+		o.totalVers++
 	}
-	vers = append(vers, memMVCCVer[V]{})
-	if idx < len(vers)-1 {
-		copy(vers[idx+1:], vers[idx:])
-	}
-	vers[idx] = memMVCCVer[V]{epoch: ep, val: val, deleted: deleted}
-	o.byK[k] = vers
 }
 
-// putBulk appends without maintaining o.keys; caller must call rebuildSorted once done.
 func (o *memOrderedMVCC[K, V]) putBulk(k K, ep uint64, val V, deleted bool) {
-	vers := o.byK[k]
-	vers = append(vers, memMVCCVer[V]{epoch: ep, val: val, deleted: deleted})
-	o.byK[k] = vers
+	o.put(k, ep, val, deleted)
 }
 
-func (o *memOrderedMVCC[K, V]) rebuildSorted() {
-	o.keys = make([]K, 0, len(o.byK))
-	for k, vers := range o.byK {
-		if len(vers) == 0 {
-			delete(o.byK, k)
-			continue
-		}
-		sort.Slice(vers, func(i, j int) bool { return vers[i].epoch > vers[j].epoch })
-		// Deduplicate epochs if any existed in input.
-		w := 1
-		for r := 1; r < len(vers); r++ {
-			if vers[r].epoch != vers[w-1].epoch {
-				vers[w] = vers[r]
-				w++
-			}
-		}
-		o.byK[k] = vers[:w]
-		o.keys = append(o.keys, k)
-	}
-	sort.Slice(o.keys, func(i, j int) bool { return o.cmp(o.keys[i], o.keys[j]) < 0 })
-}
+func (o *memOrderedMVCC[K, V]) rebuildSorted() {}
 
 func (o *memOrderedMVCC[K, V]) resolve(k K, maxValidEpoch uint64, aborted []EpochRange) (V, uint64, bool) {
 	var zero V
-	if maxValidEpoch == 0 {
+	if maxValidEpoch == 0 || o.tree == nil {
 		return zero, 0, false
 	}
-	vers := o.byK[k]
-	if len(vers) == 0 {
+	vers, ok := o.tree.Get(k)
+	if !ok || vers == nil || vers.Len() == 0 {
 		return zero, 0, false
 	}
-	idx := sort.Search(len(vers), func(i int) bool { return vers[i].epoch <= maxValidEpoch })
-	for i := idx; i < len(vers); i++ {
-		ep := vers[i].epoch
-		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+	var it memBTreeIter[uint64, memMVCCVer[V]]
+	it.init(vers)
+	for ok := it.SeekGE(maxValidEpoch); ok; ok = it.Next() {
+		v := it.Value()
+		if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
 			continue
 		}
-		if vers[i].deleted {
+		if v.deleted {
 			return zero, 0, false
 		}
-		return vers[i].val, ep, true
+		return v.val, v.epoch, true
 	}
 	return zero, 0, false
 }
 
 func (o *memOrderedMVCC[K, V]) deleteUpTo(k K, maxEpoch uint64) {
-	vers, exists := o.byK[k]
-	if !exists || len(vers) == 0 {
+	if o.tree == nil {
 		return
 	}
-	// vers is sorted descending by epoch; all indices >= idx have epoch <= maxEpoch.
-	idx := sort.Search(len(vers), func(i int) bool { return vers[i].epoch <= maxEpoch })
-	if idx == len(vers) {
+	vers, ok := o.tree.Get(k)
+	if !ok || vers == nil || vers.Len() == 0 {
 		return
 	}
-	if idx == 0 {
-		o.removeKey(k)
-		return
+	var it memBTreeIter[uint64, memMVCCVer[V]]
+	it.init(vers)
+	var toDelete []uint64
+	for ok := it.SeekGE(maxEpoch); ok; ok = it.Next() {
+		toDelete = append(toDelete, it.Key())
 	}
-	var zero memMVCCVer[V]
-	for i := idx; i < len(vers); i++ {
-		vers[i] = zero
-	}
-	o.byK[k] = vers[:idx]
-}
-
-// deleteDescendingEpochs removes epochs (which must be strictly descending) from k's version list.
-func (o *memOrderedMVCC[K, V]) deleteDescendingEpochs(k K, toDelete []uint64) {
 	if len(toDelete) == 0 {
 		return
 	}
-	vers := o.byK[k]
-	if len(vers) == 0 {
+	if len(toDelete) == vers.Len() {
+		o.totalVers -= vers.Len()
+		o.tree.Delete(k)
 		return
 	}
-	w, d := 0, 0
-	for r := 0; r < len(vers); r++ {
-		for d < len(toDelete) && toDelete[d] > vers[r].epoch {
-			d++
+	for _, ep := range toDelete {
+		if vers.Delete(ep) {
+			o.totalVers--
 		}
-		if d < len(toDelete) && toDelete[d] == vers[r].epoch {
-			d++
-			continue
-		}
-		vers[w] = vers[r]
-		w++
 	}
-	if w == 0 {
-		o.removeKey(k)
+	if vers.Len() == 0 {
+		o.tree.Delete(k)
+	}
+}
+
+func (o *memOrderedMVCC[K, V]) deleteEpochs(k K, toDelete []uint64) {
+	if len(toDelete) == 0 || o.tree == nil {
 		return
 	}
-	var zero memMVCCVer[V]
-	for i := w; i < len(vers); i++ {
-		vers[i] = zero
+	vers, ok := o.tree.Get(k)
+	if !ok || vers == nil || vers.Len() == 0 {
+		return
 	}
-	o.byK[k] = vers[:w]
-}
-
-func (o *memOrderedMVCC[K, V]) removeKey(k K) {
-	delete(o.byK, k)
-	idx := sort.Search(len(o.keys), func(i int) bool { return o.cmp(o.keys[i], k) >= 0 })
-	if idx < len(o.keys) && o.keys[idx] == k {
-		copy(o.keys[idx:], o.keys[idx+1:])
-		var zero K
-		o.keys[len(o.keys)-1] = zero
-		o.keys = o.keys[:len(o.keys)-1]
+	for _, ep := range toDelete {
+		if vers.Delete(ep) {
+			o.totalVers--
+		}
 	}
-}
-
-func (o *memOrderedMVCC[K, V]) seekGE(target K) int {
-	return sort.Search(len(o.keys), func(i int) bool { return o.cmp(o.keys[i], target) >= 0 })
-}
-
-func (o *memOrderedMVCC[K, V]) seekGT(target K) int {
-	return sort.Search(len(o.keys), func(i int) bool { return o.cmp(o.keys[i], target) > 0 })
+	if vers.Len() == 0 {
+		o.tree.Delete(k)
+	}
 }
 
 func (o *memOrderedMVCC[K, V]) totalVersions() int {
-	n := 0
-	for _, k := range o.keys {
-		n += len(o.byK[k])
+	return o.totalVers
+}
+
+func (o *memOrderedMVCC[K, V]) verifyInvariants() error {
+	if o.tree == nil {
+		if o.totalVers != 0 {
+			return fmt.Errorf("memOrderedMVCC: nil tree with totalVers %d", o.totalVers)
+		}
+		return nil
 	}
-	return n
+	if err := o.tree.verifyInvariants(); err != nil {
+		return err
+	}
+	sumVers := 0
+	var kIt memBTreeIter[K, *memBTree[uint64, memMVCCVer[V]]]
+	kIt.init(o.tree)
+	for ok := kIt.SeekFirst(); ok; ok = kIt.Next() {
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
+			return fmt.Errorf("memOrderedMVCC: key has empty version tree")
+		}
+		if err := vers.verifyInvariants(); err != nil {
+			return err
+		}
+		var vIt memBTreeIter[uint64, memMVCCVer[V]]
+		vIt.init(vers)
+		var prevEp uint64
+		first := true
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			ep := vIt.Key()
+			v := vIt.Value()
+			if ep != v.epoch {
+				return fmt.Errorf("memOrderedMVCC: version key %d != value epoch %d", ep, v.epoch)
+			}
+			if !first && prevEp <= ep {
+				return fmt.Errorf("memOrderedMVCC: epochs not strictly descending (%d <= %d)", prevEp, ep)
+			}
+			prevEp = ep
+			first = false
+		}
+		sumVers += vers.Len()
+	}
+	if sumVers != o.totalVers {
+		return fmt.Errorf("memOrderedMVCC: summed versions %d != totalVers %d", sumVers, o.totalVers)
+	}
+	return nil
 }
 
 func compareBytes16(a, b [16]byte) int {
@@ -283,6 +888,27 @@ func (m *MemColdIndex) prepareRunBatchLocked(spillEpoch uint64, batch *ColdSpill
 			}
 			pf.SpillEpoch = ep
 			return pf, true, nil
+		},
+		hasInterveningRun: func(groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.runs.hasNonAbortedVersionBetween(groupID, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningLock: func(key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.singletonLocks.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningItem: func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.runItems.hasNonAbortedVersionBetween(itemKey, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningPtr: func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.runPtrs.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningScopeTS: func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.runScopeTS.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningFin: func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.pendingFins.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningFinItem: func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.pendingFinItems.hasNonAbortedVersionBetween(itemKey, afterEpoch, beforeEpoch, aborted), nil
 		},
 	}
 
@@ -413,13 +1039,61 @@ func (m *MemColdIndex) applyRunBatchLocked(spillEpoch uint64, plan *coldRunBatch
 	}
 }
 
+func deleteScopedMemVersions[K comparable, V any](
+	o *memOrderedMVCC[K, V],
+	key K,
+	maxSpillEpoch uint64,
+	matches func(V) bool,
+) {
+	if o.tree == nil {
+		return
+	}
+	vers, ok := o.tree.Get(key)
+	if !ok || vers == nil || vers.Len() == 0 {
+		return
+	}
+	var it memBTreeIter[uint64, memMVCCVer[V]]
+	it.init(vers)
+	var sub []memMVCCVer[V]
+	for ok := it.SeekGE(maxSpillEpoch); ok; ok = it.Next() {
+		sub = append(sub, it.Value())
+	}
+	if len(sub) == 0 {
+		return
+	}
+	var toDelete []uint64
+	hasOlderUnmatchedLive := false
+	for j := len(sub) - 1; j >= 0; j-- {
+		if sub[j].deleted {
+			if !hasOlderUnmatchedLive {
+				toDelete = append(toDelete, sub[j].epoch)
+			}
+			continue
+		}
+		if matches(sub[j].val) {
+			toDelete = append(toDelete, sub[j].epoch)
+		} else {
+			hasOlderUnmatchedLive = true
+		}
+	}
+	o.deleteEpochs(key, toDelete)
+}
+
 // DeleteRunKeys physically purges 't', 'l', 'u', 'v', 'w', 'f', and derived 'k'
 // records with spillEpoch <= maxSpillEpoch without modifying MaxWrittenEpoch.
+// 'l', 'u', and derived 'k' purges are owner/LSN-scoped and retain delete
+// markers whenever an older unmatched live version remains beneath them.
+// Callers queuing deferred purges should also cap maxSpillEpoch at the original
+// retireEpoch (not a later checkpoint epoch) so same-GroupID re-evictions at
+// newer epochs remain protected.
 func (m *MemColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return ErrColdIndexClosed
+	}
+	if err := validateColdRunDeleteKeys(&keys); err != nil {
+		return err
 	}
 	if maxSpillEpoch == 0 {
 		return nil
@@ -427,11 +1101,15 @@ func (m *MemColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKey
 	for _, gid := range keys.Runs {
 		m.runs.deleteUpTo(gid, maxSpillEpoch)
 	}
-	for _, lk := range keys.SingletonLocks {
-		m.singletonLocks.deleteUpTo(lk, maxSpillEpoch)
+	lTargets := groupSingletonLockDeleteTargets(keys.SingletonLocks)
+	for i := range lTargets {
+		tgt := &lTargets[i]
+		deleteScopedMemVersions(&m.singletonLocks, tgt.key, maxSpillEpoch, tgt.matches)
 	}
-	for _, ik := range keys.Items {
-		m.runItems.deleteUpTo(ik, maxSpillEpoch)
+	uTargets := groupRunItemDeleteTargets(keys.Items)
+	for i := range uTargets {
+		tgt := &uTargets[i]
+		deleteScopedMemVersions(&m.runItems, tgt.itemKey, maxSpillEpoch, tgt.matches)
 	}
 	for _, vk := range keys.Ptrs {
 		m.runPtrs.deleteUpTo(vk, maxSpillEpoch)
@@ -445,37 +1123,9 @@ func (m *MemColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKey
 	kTargets := groupPendingFinalizeDeleteTargets(keys.PendingFinalizes)
 	for i := range kTargets {
 		tgt := &kTargets[i]
-		vers := m.pendingFinItems.byK[tgt.itemKey]
-		if len(vers) == 0 {
-			continue
-		}
-		start := sort.Search(len(vers), func(j int) bool { return vers[j].epoch <= maxSpillEpoch })
-		if start >= len(vers) {
-			continue
-		}
-		sub := vers[start:]
-		delMask := make([]bool, len(sub))
-		hasOlderUnmatchedLive := false
-		for j := len(sub) - 1; j >= 0; j-- {
-			if sub[j].deleted {
-				if !hasOlderUnmatchedLive {
-					delMask[j] = true
-				}
-				continue
-			}
-			if tgt.matches(sub[j].val.EnqueueLSN) {
-				delMask[j] = true
-			} else {
-				hasOlderUnmatchedLive = true
-			}
-		}
-		var toDelete []uint64
-		for j, del := range delMask {
-			if del {
-				toDelete = append(toDelete, sub[j].epoch)
-			}
-		}
-		m.pendingFinItems.deleteDescendingEpochs(tgt.itemKey, toDelete)
+		deleteScopedMemVersions(&m.pendingFinItems, tgt.itemKey, maxSpillEpoch, func(pf ColdPendingFinalize) bool {
+			return tgt.matches(pf.EnqueueLSN)
+		})
 	}
 	return nil
 }
@@ -554,7 +1204,7 @@ func (m *MemColdIndex) GetColdPendingFinalizeByItemKey(itemKey queue.ItemKey, ma
 }
 
 // ListColdRunsByPointer scans 'v' in O(log N + MaxPhysicalKeys) using the
-// sorted runPtrs key slice.
+// B-tree-ordered runPtrs index.
 func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByPointerListResult, error) {
 	if err := validateColdRunByPointerListOptions(&opts); err != nil {
 		return ColdRunByPointerListResult{}, err
@@ -564,21 +1214,23 @@ func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, m
 	if m.closed {
 		return ColdRunByPointerListResult{}, ErrColdIndexClosed
 	}
-	if maxValidEpoch == 0 || len(m.runPtrs.keys) == 0 {
+	if maxValidEpoch == 0 || m.runPtrs.lenKeys() == 0 {
 		return ColdRunByPointerListResult{}, nil
 	}
 
 	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
-	var startIdx int
+	var kIt memBTreeIter[ColdRunPtrKey, *memBTree[uint64, memMVCCVer[struct{}]]]
+	kIt.init(m.runPtrs.tree)
+	var hasKey bool
 	if opts.HasCursor {
 		cursorKey := ColdRunPtrKey{PointerHash: opts.PointerHash, GroupID: opts.AfterGroupID}
 		if resumingSlotAtEpoch {
-			startIdx = m.runPtrs.seekGE(cursorKey)
+			hasKey = kIt.SeekGE(cursorKey)
 		} else {
-			startIdx = m.runPtrs.seekGT(cursorKey)
+			hasKey = kIt.SeekGT(cursorKey)
 		}
 	} else {
-		startIdx = m.runPtrs.seekGE(ColdRunPtrKey{PointerHash: opts.PointerHash})
+		hasKey = kIt.SeekGE(ColdRunPtrKey{PointerHash: opts.PointerHash})
 	}
 
 	maxPhys := opts.MaxPhysicalKeys
@@ -605,21 +1257,25 @@ func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, m
 		}
 	}
 
-	for idx := startIdx; idx < len(m.runPtrs.keys); idx++ {
-		k := m.runPtrs.keys[idx]
+	for ; hasKey; hasKey = kIt.Next() {
+		k := kIt.Key()
 		if k.PointerHash != opts.PointerHash {
 			break
 		}
-		vers := m.runPtrs.byK[k]
-		if len(vers) == 0 {
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
 			continue
 		}
-		vStart := 0
+		var vIt memBTreeIter[uint64, memMVCCVer[struct{}]]
+		vIt.init(vers)
+		var hasVer bool
 		if resumingSlotAtEpoch && k.GroupID == opts.AfterGroupID {
-			vStart = sort.Search(len(vers), func(i int) bool { return vers[i].epoch < opts.BeforeEpoch })
-			if vStart >= len(vers) {
-				continue
-			}
+			hasVer = vIt.SeekGT(opts.BeforeEpoch)
+		} else {
+			hasVer = vIt.SeekFirst()
+		}
+		if !hasVer {
+			continue
 		}
 
 		if hasCur && k.GroupID != curGID {
@@ -630,7 +1286,7 @@ func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, m
 			lastExaminedEpoch = 0
 		}
 
-		for vIdx := vStart; vIdx < len(vers); vIdx++ {
+		for ; hasVer; hasVer = vIt.Next() {
 			if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
 				res.HitPhysicalBudget = true
 				res.HasMore = true
@@ -660,7 +1316,7 @@ func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, m
 			if resolvedCur {
 				continue
 			}
-			v := vers[vIdx]
+			v := vIt.Value()
 			lastExaminedEpoch = v.epoch
 			if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
 				continue
@@ -689,7 +1345,7 @@ func (m *MemColdIndex) ListColdRunsByPointer(opts ColdRunByPointerListOptions, m
 }
 
 // ListColdRunsByScopeTS scans 'w' in O(log N + MaxPhysicalKeys) using the
-// sorted runScopeTS key slice.
+// B-tree-ordered runScopeTS index.
 func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunByScopeTSListResult, error) {
 	if err := validateColdRunByScopeTSListOptions(&opts); err != nil {
 		return ColdRunByScopeTSListResult{}, err
@@ -702,28 +1358,30 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 	if m.closed {
 		return ColdRunByScopeTSListResult{}, ErrColdIndexClosed
 	}
-	if maxValidEpoch == 0 || len(m.runScopeTS.keys) == 0 {
+	if maxValidEpoch == 0 || m.runScopeTS.lenKeys() == 0 {
 		return ColdRunByScopeTSListResult{}, nil
 	}
 
 	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
-	var startIdx int
+	var kIt memBTreeIter[ColdRunScopeTSKey, *memBTree[uint64, memMVCCVer[struct{}]]]
+	kIt.init(m.runScopeTS.tree)
+	var hasKey bool
 	if opts.HasCursor {
 		if opts.HasStartMS && opts.AfterGroupTS < opts.StartMS {
-			startIdx = m.runScopeTS.seekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: opts.StartMS})
+			hasKey = kIt.SeekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: opts.StartMS})
 		} else {
 			cursorKey := ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: opts.AfterGroupTS, GroupID: opts.AfterGroupID}
 			if resumingSlotAtEpoch {
-				startIdx = m.runScopeTS.seekGE(cursorKey)
+				hasKey = kIt.SeekGE(cursorKey)
 			} else {
-				startIdx = m.runScopeTS.seekGT(cursorKey)
+				hasKey = kIt.SeekGT(cursorKey)
 			}
 		}
 	} else if opts.HasStartMS {
-		startIdx = m.runScopeTS.seekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: opts.StartMS})
+		hasKey = kIt.SeekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: opts.StartMS})
 	} else {
 		// Lowest possible GroupTS is math.MinInt64.
-		startIdx = m.runScopeTS.seekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: -1 << 63})
+		hasKey = kIt.SeekGE(ColdRunScopeTSKey{ScopeL4: opts.ScopeL4, GroupTS: -1 << 63})
 	}
 
 	maxPhys := opts.MaxPhysicalKeys
@@ -754,8 +1412,8 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 		}
 	}
 
-	for idx := startIdx; idx < len(m.runScopeTS.keys); idx++ {
-		k := m.runScopeTS.keys[idx]
+	for ; hasKey; hasKey = kIt.Next() {
+		k := kIt.Key()
 		if k.ScopeL4 != opts.ScopeL4 {
 			break
 		}
@@ -765,16 +1423,20 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 		if opts.HasStartMS && k.GroupTS < opts.StartMS {
 			continue
 		}
-		vers := m.runScopeTS.byK[k]
-		if len(vers) == 0 {
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
 			continue
 		}
-		vStart := 0
+		var vIt memBTreeIter[uint64, memMVCCVer[struct{}]]
+		vIt.init(vers)
+		var hasVer bool
 		if resumingSlotAtEpoch && k.GroupTS == opts.AfterGroupTS && k.GroupID == opts.AfterGroupID {
-			vStart = sort.Search(len(vers), func(i int) bool { return vers[i].epoch < opts.BeforeEpoch })
-			if vStart >= len(vers) {
-				continue
-			}
+			hasVer = vIt.SeekGT(opts.BeforeEpoch)
+		} else {
+			hasVer = vIt.SeekFirst()
+		}
+		if !hasVer {
+			continue
 		}
 
 		if hasCur && (k.GroupTS != curTS || k.GroupID != curGID) {
@@ -786,7 +1448,7 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 			lastExaminedEpoch = 0
 		}
 
-		for vIdx := vStart; vIdx < len(vers); vIdx++ {
+		for ; hasVer; hasVer = vIt.Next() {
 			if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
 				res.HitPhysicalBudget = true
 				res.HasMore = true
@@ -819,7 +1481,7 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 			if resolvedCur {
 				continue
 			}
-			v := vers[vIdx]
+			v := vIt.Value()
 			lastExaminedEpoch = v.epoch
 			if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
 				continue
@@ -850,8 +1512,8 @@ func (m *MemColdIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, m
 	return res, nil
 }
 
-// ListColdRunsAll scans 't' in O(log N + MaxPhysicalKeys) using the sorted runs
-// key slice.
+// ListColdRunsAll scans 't' in O(log N + MaxPhysicalKeys) using the
+// B-tree-ordered runs index.
 func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdRunListAllResult, error) {
 	if err := validateColdRunListAllOptions(&opts); err != nil {
 		return ColdRunListAllResult{}, err
@@ -861,18 +1523,22 @@ func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch
 	if m.closed {
 		return ColdRunListAllResult{}, ErrColdIndexClosed
 	}
-	if maxValidEpoch == 0 || len(m.runs.keys) == 0 {
+	if maxValidEpoch == 0 || m.runs.lenKeys() == 0 {
 		return ColdRunListAllResult{}, nil
 	}
 
 	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
-	var startIdx int
+	var kIt memBTreeIter[[16]byte, *memBTree[uint64, memMVCCVer[ColdRunMeta]]]
+	kIt.init(m.runs.tree)
+	var hasKey bool
 	if opts.HasCursor {
 		if resumingSlotAtEpoch {
-			startIdx = m.runs.seekGE(opts.AfterGroupID)
+			hasKey = kIt.SeekGE(opts.AfterGroupID)
 		} else {
-			startIdx = m.runs.seekGT(opts.AfterGroupID)
+			hasKey = kIt.SeekGT(opts.AfterGroupID)
 		}
+	} else {
+		hasKey = kIt.SeekFirst()
 	}
 
 	maxPhys := opts.MaxPhysicalKeys
@@ -899,18 +1565,22 @@ func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch
 		}
 	}
 
-	for idx := startIdx; idx < len(m.runs.keys); idx++ {
-		gid := m.runs.keys[idx]
-		vers := m.runs.byK[gid]
-		if len(vers) == 0 {
+	for ; hasKey; hasKey = kIt.Next() {
+		gid := kIt.Key()
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
 			continue
 		}
-		vStart := 0
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdRunMeta]]
+		vIt.init(vers)
+		var hasVer bool
 		if resumingSlotAtEpoch && gid == opts.AfterGroupID {
-			vStart = sort.Search(len(vers), func(i int) bool { return vers[i].epoch < opts.BeforeEpoch })
-			if vStart >= len(vers) {
-				continue
-			}
+			hasVer = vIt.SeekGT(opts.BeforeEpoch)
+		} else {
+			hasVer = vIt.SeekFirst()
+		}
+		if !hasVer {
+			continue
 		}
 
 		if hasCur && gid != curGID {
@@ -921,7 +1591,7 @@ func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch
 			lastExaminedEpoch = 0
 		}
 
-		for vIdx := vStart; vIdx < len(vers); vIdx++ {
+		for ; hasVer; hasVer = vIt.Next() {
 			if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
 				res.HitPhysicalBudget = true
 				res.HasMore = true
@@ -951,7 +1621,7 @@ func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch
 			if resolvedCur {
 				continue
 			}
-			v := vers[vIdx]
+			v := vIt.Value()
 			lastExaminedEpoch = v.epoch
 			if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
 				continue
@@ -978,7 +1648,7 @@ func (m *MemColdIndex) ListColdRunsAll(opts ColdRunListAllOptions, maxValidEpoch
 }
 
 // ListColdPendingFinalizes scans 'f' in O(log N + MaxPhysicalKeys) using the
-// sorted pendingFins key slice.
+// B-tree-ordered pendingFins index.
 func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
 	if err := validateColdPendingFinalizeListOptions(&opts); err != nil {
 		return ColdPendingFinalizeListResult{}, err
@@ -988,19 +1658,23 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 	if m.closed {
 		return ColdPendingFinalizeListResult{}, ErrColdIndexClosed
 	}
-	if maxValidEpoch == 0 || len(m.pendingFins.keys) == 0 {
+	if maxValidEpoch == 0 || m.pendingFins.lenKeys() == 0 {
 		return ColdPendingFinalizeListResult{}, nil
 	}
 
 	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
-	var startIdx int
+	var kIt memBTreeIter[ColdPendingFinalizeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	kIt.init(m.pendingFins.tree)
+	var hasKey bool
 	if opts.HasCursor {
 		cursorKey := ColdPendingFinalizeKey{EnqueueLSN: opts.AfterEnqueueLSN, GroupID: opts.AfterGroupID}
 		if resumingSlotAtEpoch {
-			startIdx = m.pendingFins.seekGE(cursorKey)
+			hasKey = kIt.SeekGE(cursorKey)
 		} else {
-			startIdx = m.pendingFins.seekGT(cursorKey)
+			hasKey = kIt.SeekGT(cursorKey)
 		}
+	} else {
+		hasKey = kIt.SeekFirst()
 	}
 
 	maxPhys := opts.MaxPhysicalKeys
@@ -1031,18 +1705,22 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 		}
 	}
 
-	for idx := startIdx; idx < len(m.pendingFins.keys); idx++ {
-		k := m.pendingFins.keys[idx]
-		vers := m.pendingFins.byK[k]
-		if len(vers) == 0 {
+	for ; hasKey; hasKey = kIt.Next() {
+		k := kIt.Key()
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
 			continue
 		}
-		vStart := 0
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+		vIt.init(vers)
+		var hasVer bool
 		if resumingSlotAtEpoch && k.EnqueueLSN == opts.AfterEnqueueLSN && k.GroupID == opts.AfterGroupID {
-			vStart = sort.Search(len(vers), func(i int) bool { return vers[i].epoch < opts.BeforeEpoch })
-			if vStart >= len(vers) {
-				continue
-			}
+			hasVer = vIt.SeekGT(opts.BeforeEpoch)
+		} else {
+			hasVer = vIt.SeekFirst()
+		}
+		if !hasVer {
+			continue
 		}
 
 		if hasCur && (k.EnqueueLSN != curLSN || k.GroupID != curGID) {
@@ -1054,7 +1732,7 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 			lastExaminedEpoch = 0
 		}
 
-		for vIdx := vStart; vIdx < len(vers); vIdx++ {
+		for ; hasVer; hasVer = vIt.Next() {
 			if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
 				res.HitPhysicalBudget = true
 				res.HasMore = true
@@ -1087,7 +1765,7 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 			if resolvedCur {
 				continue
 			}
-			v := vers[vIdx]
+			v := vIt.Value()
 			lastExaminedEpoch = v.epoch
 			if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
 				continue
@@ -1116,8 +1794,8 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 }
 
 // scrubMemOrderedMVCCPhase runs crash-safe bounded scrub on one memOrderedMVCC
-// index in O(log N + maxKeys), matching scrubPebbleRunPhase's marker-retention
-// semantics.
+// index in O(log N + maxKeys*log V), matching scrubPebbleRunPhase's
+// marker-retention semantics.
 func scrubMemOrderedMVCCPhase[K comparable, V any](
 	ctx context.Context,
 	o *memOrderedMVCC[K, V],
@@ -1130,38 +1808,47 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 	aborted []EpochRange,
 	stats *ColdIndexScrubStats,
 ) (hitBudget bool, outNextKey []byte, err error) {
-	if len(o.keys) == 0 {
+	if o.lenKeys() == 0 {
 		return false, nil, nil
 	}
 
-	startIdx := 0
+	var kIt memBTreeIter[K, *memBTree[uint64, memMVCCVer[V]]]
+	kIt.init(o.tree)
+
 	var cursorKey K
 	var cursorMaxEp uint64
 	hasCursorEp := false
+	var hasKey bool
 	if len(nextKey) > 0 {
 		var dErr error
 		cursorKey, cursorMaxEp, hasCursorEp, dErr = decodeCursor(nextKey)
 		if dErr != nil {
 			return false, nil, dErr
 		}
-		startIdx = o.seekGE(cursorKey)
+		hasKey = kIt.SeekGE(cursorKey)
+	} else {
+		hasKey = kIt.SeekFirst()
 	}
 
-	idx := startIdx
-	for idx < len(o.keys) {
+	for hasKey {
 		if err := ctx.Err(); err != nil {
 			return false, nil, err
 		}
-		k := o.keys[idx]
-		vers := o.byK[k]
-		if len(vers) == 0 {
-			o.removeKey(k)
+		k := kIt.Key()
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
+			o.tree.Delete(k)
+			hasKey = kIt.SeekGT(k)
 			continue
 		}
 
-		vStart := 0
+		var vIt memBTreeIter[uint64, memMVCCVer[V]]
+		vIt.init(vers)
+		var hasVer bool
 		if hasCursorEp && k == cursorKey {
-			vStart = sort.Search(len(vers), func(i int) bool { return vers[i].epoch <= cursorMaxEp })
+			hasVer = vIt.SeekGE(cursorMaxEp)
+		} else {
+			hasVer = vIt.SeekFirst()
 		}
 		hasCursorEp = false
 
@@ -1171,13 +1858,14 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 		var olderDeletes []uint64
 		stoppedMidGroup := false
 
-		for vIdx := vStart; vIdx < len(vers); vIdx++ {
+		for hasVer {
 			stats.Scanned++
-			v := vers[vIdx]
+			v := vIt.Value()
 			if v.epoch > maxEpoch {
 				if stats.Scanned >= maxKeys {
 					return true, encodeWithEpoch(k, maxEpoch), nil
 				}
+				hasVer = vIt.Next()
 				continue
 			}
 
@@ -1195,41 +1883,38 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 
 			// Mid-group bounded stop: retain holdingDelEp if older versions remain.
 			if stats.Scanned >= maxKeys && len(olderDeletes) > 0 {
-				if vIdx+1 < len(vers) {
-					o.deleteDescendingEpochs(k, olderDeletes)
+				if vIt.Next() {
+					o.deleteEpochs(k, olderDeletes)
 					stats.Deleted += len(olderDeletes)
 					return true, encodeWithEpoch(k, maxEpoch), nil
 				}
 				stoppedMidGroup = true
 				break
 			}
+			hasVer = vIt.Next()
 		}
 
 		// Group complete: delete olderDeletes AND holdingDelEp together.
 		if hasHoldingDel {
-			// Insert holdingDelEp into olderDeletes preserving descending order.
-			pos := sort.Search(len(olderDeletes), func(i int) bool { return olderDeletes[i] <= holdingDelEp })
-			olderDeletes = append(olderDeletes, 0)
-			if pos < len(olderDeletes)-1 {
-				copy(olderDeletes[pos+1:], olderDeletes[pos:])
-			}
-			olderDeletes[pos] = holdingDelEp
+			olderDeletes = append(olderDeletes, holdingDelEp)
 		}
 		removedEntireKey := false
 		if len(olderDeletes) > 0 {
-			beforeLen := len(o.keys)
-			o.deleteDescendingEpochs(k, olderDeletes)
+			beforeLen := o.lenKeys()
+			o.deleteEpochs(k, olderDeletes)
 			stats.Deleted += len(olderDeletes)
-			removedEntireKey = len(o.keys) < beforeLen
-		}
-		if !removedEntireKey {
-			idx++
+			removedEntireKey = o.lenKeys() < beforeLen
 		}
 		if stats.Scanned >= maxKeys || stoppedMidGroup {
-			if idx < len(o.keys) {
-				return true, encodePrefix(o.keys[idx]), nil
+			if kIt.SeekGT(k) {
+				return true, encodePrefix(kIt.Key()), nil
 			}
 			return false, nil, nil
+		}
+		if removedEntireKey {
+			hasKey = kIt.SeekGT(k)
+		} else {
+			hasKey = kIt.Next()
 		}
 	}
 	return false, nil, nil
@@ -1520,8 +2205,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 't' runs
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.runs.totalVersions()))
 	var runValScratch []byte
-	for _, gid := range m.runs.keys {
-		for _, v := range m.runs.byK[gid] {
+	var tKIt memBTreeIter[[16]byte, *memBTree[uint64, memMVCCVer[ColdRunMeta]]]
+	tKIt.init(m.runs.tree)
+	for ok := tKIt.SeekFirst(); ok; ok = tKIt.Next() {
+		gid := tKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdRunMeta]]
+		vIt.init(tKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, gid[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
 			runValScratch = encodeColdIdxRunVal(runValScratch, &v.val, v.deleted)
@@ -1533,8 +2224,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 'l' singleton locks
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.singletonLocks.totalVersions()))
 	var ownerVal [coldIdxSingletonLockLiveValLen]byte
-	for _, lk := range m.singletonLocks.keys {
-		for _, v := range m.singletonLocks.byK[lk] {
+	var lKIt memBTreeIter[ColdSingletonLockKey, *memBTree[uint64, memMVCCVer[[16]byte]]]
+	lKIt.init(m.singletonLocks.tree)
+	for ok := lKIt.SeekFirst(); ok; ok = lKIt.Next() {
+		lk := lKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[[16]byte]]
+		vIt.init(lKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, lk.ScopeL4[:]...)
 			buf = append(buf, lk.KeyHash[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
@@ -1546,8 +2243,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 
 	// 'u' run items
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.runItems.totalVersions()))
-	for _, ik := range m.runItems.keys {
-		for _, v := range m.runItems.byK[ik] {
+	var uKIt memBTreeIter[queue.ItemKey, *memBTree[uint64, memMVCCVer[[16]byte]]]
+	uKIt.init(m.runItems.tree)
+	for ok := uKIt.SeekFirst(); ok; ok = uKIt.Next() {
+		ik := uKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[[16]byte]]
+		vIt.init(uKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, ik[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
 			enc := encodeColdIdxOwnerVal(&ownerVal, v.val, v.deleted)
@@ -1559,8 +2262,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 'v' pointer-to-run
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.runPtrs.totalVersions()))
 	var presVal [1]byte
-	for _, vk := range m.runPtrs.keys {
-		for _, v := range m.runPtrs.byK[vk] {
+	var vKIt memBTreeIter[ColdRunPtrKey, *memBTree[uint64, memMVCCVer[struct{}]]]
+	vKIt.init(m.runPtrs.tree)
+	for ok := vKIt.SeekFirst(); ok; ok = vKIt.Next() {
+		vk := vKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[struct{}]]
+		vIt.init(vKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, vk.PointerHash[:]...)
 			buf = append(buf, vk.GroupID[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
@@ -1572,8 +2281,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 
 	// 'w' scope-ts-to-run
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.runScopeTS.totalVersions()))
-	for _, wk := range m.runScopeTS.keys {
-		for _, v := range m.runScopeTS.byK[wk] {
+	var wKIt memBTreeIter[ColdRunScopeTSKey, *memBTree[uint64, memMVCCVer[struct{}]]]
+	wKIt.init(m.runScopeTS.tree)
+	for ok := wKIt.SeekFirst(); ok; ok = wKIt.Next() {
+		wk := wKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[struct{}]]
+		vIt.init(wKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, wk.ScopeL4[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, uint64(wk.GroupTS))
 			buf = append(buf, wk.GroupID[:]...)
@@ -1587,8 +2302,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 'f' pending finalizes
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.pendingFins.totalVersions()))
 	var finVal [coldIdxPendingFinLiveValLen]byte
-	for _, fk := range m.pendingFins.keys {
-		for _, v := range m.pendingFins.byK[fk] {
+	var fKIt memBTreeIter[ColdPendingFinalizeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	fKIt.init(m.pendingFins.tree)
+	for ok := fKIt.SeekFirst(); ok; ok = fKIt.Next() {
+		fk := fKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+		vIt.init(fKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = binary.LittleEndian.AppendUint64(buf, fk.EnqueueLSN)
 			buf = append(buf, fk.GroupID[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
@@ -1601,8 +2322,14 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 'k' pending finalize reverse index
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.pendingFinItems.totalVersions()))
 	var finKVal [coldIdxPendingFinItemLiveValLen]byte
-	for _, ik := range m.pendingFinItems.keys {
-		for _, v := range m.pendingFinItems.byK[ik] {
+	var kKIt memBTreeIter[queue.ItemKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	kKIt.init(m.pendingFinItems.tree)
+	for ok := kKIt.SeekFirst(); ok; ok = kKIt.Next() {
+		ik := kKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+		vIt.init(kKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
 			buf = append(buf, ik[:]...)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
 			enc := encodeColdIdxPendingFinItemVal(&finKVal, &v.val, v.deleted)
