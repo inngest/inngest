@@ -197,28 +197,58 @@ func TestRetryStepSpanRefFromMetadataAndStepID(t *testing.T) {
 }
 
 func TestNonStepDynamicSeed(t *testing.T) {
-	t.Run("seed encodes nonstep prefix, group ID, and attempt", func(t *testing.T) {
-		item := queue.Item{GroupID: "grp-123", Attempt: 2}
-		seed := NonStepDynamicSeed(item)
-		assert.Equal(t, []byte("nonstep:grp-123:2"), seed)
-	})
+	tests := []struct {
+		name string
+		a    []byte
+		b    []byte
+		same bool
+	}{
+		{
+			name: "no generation keeps the group ID and attempt seed",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-123", Attempt: 2}, 0),
+			b:    []byte("nonstep:grp-123:2"),
+			same: true,
+		},
+		{
+			name: "generation is appended",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-123", Attempt: 2}, 7),
+			b:    []byte("nonstep:grp-123:2:7"),
+			same: true,
+		},
+		{
+			name: "same dispatch produces the same seed",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-abc", Attempt: 0}, 1),
+			b:    NonStepDynamicSeed(queue.Item{GroupID: "grp-abc", Attempt: 0}, 1),
+			same: true,
+		},
+		{
+			name: "different group IDs produce different seeds",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-a", Attempt: 0}, 1),
+			b:    NonStepDynamicSeed(queue.Item{GroupID: "grp-b", Attempt: 0}, 1),
+		},
+		{
+			name: "different attempts produce different seeds",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-x", Attempt: 0}, 1),
+			b:    NonStepDynamicSeed(queue.Item{GroupID: "grp-x", Attempt: 1}, 1),
+		},
+		{
+			// A requeue that doesn't bump the attempt, eg. connect workers at
+			// capacity, still bumps the generation.
+			name: "same attempt on a later dispatch produces a different seed",
+			a:    NonStepDynamicSeed(queue.Item{GroupID: "grp-x", Attempt: 0}, 1),
+			b:    NonStepDynamicSeed(queue.Item{GroupID: "grp-x", Attempt: 0}, 2),
+		},
+	}
 
-	t.Run("same item always produces the same seed", func(t *testing.T) {
-		item := queue.Item{GroupID: "grp-abc", Attempt: 0}
-		assert.Equal(t, NonStepDynamicSeed(item), NonStepDynamicSeed(item))
-	})
-
-	t.Run("different group IDs produce different seeds", func(t *testing.T) {
-		a := queue.Item{GroupID: "grp-a", Attempt: 0}
-		b := queue.Item{GroupID: "grp-b", Attempt: 0}
-		assert.NotEqual(t, NonStepDynamicSeed(a), NonStepDynamicSeed(b))
-	})
-
-	t.Run("different attempts produce different seeds", func(t *testing.T) {
-		a := queue.Item{GroupID: "grp-x", Attempt: 0}
-		b := queue.Item{GroupID: "grp-x", Attempt: 1}
-		assert.NotEqual(t, NonStepDynamicSeed(a), NonStepDynamicSeed(b))
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.same {
+				assert.Equal(t, tt.b, tt.a)
+				return
+			}
+			assert.NotEqual(t, tt.b, tt.a)
+		})
+	}
 }
 
 func TestSleepStepDynamicSeed(t *testing.T) {

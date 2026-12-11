@@ -6557,7 +6557,7 @@ func (e *executor) emitNonStepSpan(ctx context.Context, runCtx execution.RunCont
 		ctx,
 		meta.SpanNameNonStep,
 		&tracing.CreateSpanOptions{
-			Seed:      tracing.NonStepDynamicSeed(item),
+			Seed:      tracing.NonStepDynamicSeed(item, queue.GenerationIDFromContext(ctx)),
 			Debug:     &tracing.SpanDebugData{Location: "executor.emitNonStepSpan"},
 			Metadata:  md,
 			QueueItem: &item,
