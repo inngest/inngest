@@ -59,12 +59,19 @@ function RunsComponent() {
     'polling-disabled',
     false,
   );
-  // duckdb-backed runs queries support CEL search at any result size, so the
-  // 1000-row search cap below only applies to the (slower) non-duckdb path.
+  // DuckDB/ClickHouse-backed runs queries support CEL search at any result
+  // size, so the 1000-row search cap below only applies to the (slower)
+  // SQLite/Postgres path.
   const { value: duckdbInsightsEnabled } = booleanFlag(
     'duckdb-insights',
     false,
   );
+  const { value: clickhouseInsightsEnabled } = booleanFlag(
+    'clickhouse-insights',
+    false,
+  );
+  const analyticsInsightsEnabled =
+    duckdbInsightsEnabled || clickhouseInsightsEnabled;
 
   const [autoRefresh, setAutoRefresh] = useState(true);
 
@@ -271,7 +278,7 @@ function RunsComponent() {
           scope="env"
           totalCount={totalCount}
           searchError={searchError}
-          searchLimit={duckdbInsightsEnabled ? undefined : 1000}
+          searchLimit={analyticsInsightsEnabled ? undefined : 1000}
           infiniteScrollTrigger={(containerRef) => (
             <InfiniteScrollTrigger
               onIntersect={fetchNextPage}

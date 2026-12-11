@@ -3,6 +3,9 @@
 export const clientFeatureFlags = [
   'advanced-observability',
   'ai-overview-dashboard',
+  // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
+  'clickhouse-insights',
+  'clickhouse-reads',
   'connect-worker-concurrency-metrics',
   'dedicated-slack-channel',
   // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
