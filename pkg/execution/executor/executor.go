@@ -964,7 +964,11 @@ func (e *executor) schedule(
 
 	// NOTE: From this point, we are guaranteed to operate within user constraints.
 
-	if req.Function.Debounce != nil && !req.PreventDebounce {
+	// A draining function must not open or extend a debounce.  Fall through so
+	// that the event is recorded as skipped below, like any other function.
+	draining := req.DrainedAt != nil && req.DrainedAt.Before(time.Now())
+
+	if req.Function.Debounce != nil && !req.PreventDebounce && !draining {
 		ctx, span := e.conditionalTracer.NewUserSpan(ctx, "executor.Debounce", req.AccountID, req.WorkspaceID, req.Function.ID)
 		item := debounce.DebounceItem{
 			AccountID:        req.AccountID,
