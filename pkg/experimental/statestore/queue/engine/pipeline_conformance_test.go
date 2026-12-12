@@ -3986,6 +3986,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueueBoundedReady.tla", "QueueBoundedReady.cfg", 0)
 	})
 
+	t.Run("QueueColdRunOwnership_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueColdRunOwnership.tla", "QueueColdRunOwnership.cfg", 0)
+	})
+
 	bugSpotChecks := []struct {
 		tla string
 		cfg string
@@ -4054,6 +4058,15 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueBoundedReady.tla", "QueueBoundedReady_BugOnReadyEvictsRotation.cfg"},
 		{"QueueBoundedReady.tla", "QueueBoundedReady_BugPrematureClearDRAMOverflow.cfg"},
 		{"QueueBoundedReady.tla", "QueueBoundedReady_BugStaleProbeRedefersConfirmed.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugEvictSkipsRevCheck.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugCompactWipesEvictedDigest.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugWideCancelPublishesPerChunk.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugWideCancelExposedByUnrelatedPublish.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugMaintDropClearanceIgnoresColdRuns.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugPreResolveSkipsGateRevalidation.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugConfirmSkipsGroupIDLookup.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugRestoreIgnoresEvictedDigest.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugHydrateIgnoresWideCancel.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc
