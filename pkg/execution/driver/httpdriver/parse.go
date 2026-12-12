@@ -139,7 +139,7 @@ func ParseRetry(retry string) (time.Time, error) {
 		return at, err
 	}
 
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Now().UTC()
 
 	dur := time.Until(at)
 	if dur > consts.MaxRetryDuration {
@@ -159,7 +159,7 @@ func parseRetry(retry string) (time.Time, error) {
 		// Assume this is an int;  no dates can be <= 7 characters.
 		secs, _ := strconv.Atoi(retry)
 		if secs > 0 {
-			return time.Now().UTC().Truncate(time.Second).Add(time.Second * time.Duration(secs)), nil
+			return time.Now().UTC().Add(time.Second * time.Duration(secs)), nil
 		}
 	}
 	return dateutil.ParseString(retry)
