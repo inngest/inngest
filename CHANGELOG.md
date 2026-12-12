@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.56.0] - 2026-12-12
+
+### 🚀 Features
+
+- *(cloud-ui)* Add Compute setup to the Apps empty state (#5393)
+- *(cloud-ui)* Add Compute to Sync new app (#5397)
+- *(dev-server-ui)* Add Move to cloud deployment instructions (#5416)
+
+### 🐛 Bug Fixes
+
+- *(ci)* Restore release tagging and release PR refreshes (#5421)
+- *(ui)* Update cross-spawn to 7.1.2 (#5405)
+- *(executor)* Skip draining functions before debouncing (#5430)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(loops)* Rename to objects (#5424)
+
 ## [v1.55.0] - 2026-12-10
 
 ### 🚀 Features
@@ -68,6 +86,7 @@ All notable changes to this project will be documented in this file.
 - Run PR title check on pull_request (#5366)
 - Add tests to loops (#5235)
 - *(dashboard)* Remove legacy support page (#5415)
+- *(release)* V1.55.0 (#5306)
 
 ## [v1.54.0] - 2026-11-20
 
