@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
@@ -390,6 +391,71 @@ func TestScanIter(t *testing.T) {
 
 	require.Equal(t, context.Canceled, si.Error())
 	require.Equal(t, entries, listed)
+}
+
+func TestScanIterPrefetch(t *testing.T) {
+	for _, scenario := range []string{"empty intermediate page", "fetch error", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, client := initRedis(t)
+			defer client.Close()
+			// Miniredis normally ignores COUNT and returns the entire hash.
+			requested := make(chan struct{}, 1)
+			r.Server().SetPreHook(func(p *server.Peer, cmd string, args ...string) bool {
+				if !strings.EqualFold(cmd, "hscan") {
+					return false
+				}
+				switch args[1] {
+				case "0":
+					p.WriteLen(2)
+					p.WriteBulk("7")
+					p.WriteStrings([]string{"a", `{"stepName":"first"}`, "b", `{"stepName":"second"}`})
+				case "7":
+					requested <- struct{}{}
+					if scenario == "fetch error" {
+						p.WriteError("ERR scan failed")
+						return true
+					}
+					p.WriteLen(2)
+					p.WriteBulk("3")
+					p.WriteStrings(nil)
+				case "3":
+					p.WriteLen(2)
+					p.WriteBulk("0")
+					p.WriteStrings([]string{"c", `{"stepName":"third"}`})
+				default:
+					p.WriteError("ERR unexpected cursor")
+				}
+				return true
+			})
+
+			iter := scanIter{r: client}
+			require.NoError(t, iter.init(ctx, "pauses", 2))
+			select {
+			case <-requested:
+			case <-time.After(5 * time.Second):
+				t.Fatal("second scan did not start while the first page was buffered")
+			}
+			for _, name := range []string{"first", "second"} {
+				require.True(t, iter.Next(ctx))
+				require.Equal(t, name, iter.Val(ctx).StepName)
+			}
+			switch scenario {
+			case "canceled":
+				cancel()
+			case "empty intermediate page":
+				require.True(t, iter.Next(ctx))
+				require.Equal(t, "third", iter.Val(ctx).StepName)
+			}
+			require.False(t, iter.Next(ctx))
+			if scenario == "fetch error" {
+				require.ErrorContains(t, iter.Error(), "scan failed")
+			} else {
+				require.ErrorIs(t, iter.Error(), context.Canceled)
+			}
+		})
+	}
 }
 
 func TestScanIterVal(t *testing.T) {

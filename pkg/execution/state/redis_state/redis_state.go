@@ -1663,11 +1663,11 @@ type scanIter struct {
 	count int64
 
 	// iterator fields
-	i      int
-	cursor int
-	idx    int64
-	vals   rueidis.ScanEntry
-	err    error
+	i       int
+	pending <-chan rueidis.RedisResult
+	idx     int64
+	vals    rueidis.ScanEntry
+	err     error
 
 	l sync.Mutex
 
@@ -1687,11 +1687,24 @@ func (i *scanIter) init(ctx context.Context, key string, chunk int64) error {
 		i.err = err
 		return err
 	}
-	i.cursor = int(scan.Cursor)
+	i.setPage(ctx, scan)
+	return nil
+}
+
+func (i *scanIter) setPage(ctx context.Context, scan rueidis.ScanEntry) {
 	i.vals = scan
 	i.i = -1
-	i.l = sync.Mutex{}
-	return nil
+	i.pending = nil
+	if scan.Cursor == 0 {
+		return
+	}
+
+	// Fetch one page while the caller processes this one. Buffer the result
+	// so the sender can exit even if the caller stops iterating early.
+	cmd := i.r.B().Hscan().Key(i.key).Cursor(scan.Cursor).Count(i.chunk).Build()
+	ch := make(chan rueidis.RedisResult, 1)
+	i.pending = ch
+	go func() { ch <- i.r.Do(ctx, cmd) }()
 }
 
 func (i *scanIter) Count() int {
@@ -1703,48 +1716,39 @@ func (i *scanIter) Index() int64 {
 }
 
 func (i *scanIter) fetch(ctx context.Context) error {
-	if i.cursor == 0 {
-		// We're done, no need to fetch.
-		return errScanDone
-	}
-
-	// Reset the index.
-	i.i = -1
-
-	// Scan 100 times up until there are values
-	for scans := 0; scans < 100; scans++ {
-		cmd := i.r.B().Hscan().
-			Key(i.key).
-			Cursor(uint64(i.cursor)).
-			Count(i.chunk).
-			Build()
-
-		scan, err := i.r.Do(ctx, cmd).AsScanEntry()
+	// Redis can return empty pages with a nonzero cursor.
+	for scans := 1; i.pending != nil; scans++ {
+		var result rueidis.RedisResult
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result = <-i.pending:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		scan, err := result.AsScanEntry()
 		if err != nil {
 			return err
 		}
-
-		i.cursor = int(scan.Cursor)
-		i.vals = scan
-
+		if scans == 100 && len(scan.Elements) == 0 && scan.Cursor != 0 {
+			return fmt.Errorf("Scanned max times without finding pause values")
+		}
+		i.setPage(ctx, scan)
 		if len(i.vals.Elements) > 0 {
 			return nil
 		}
-
-		// Prevent starting a new iteration, otherwise we risk an infinite loop if the data isn't changing
-		// and we get an empty scan with a 0 cursor which is actually possible in Redis.
-		if i.cursor == 0 {
-			return errScanDone
-		}
 	}
-
-	return fmt.Errorf("Scanned max times without finding pause values")
+	return errScanDone
 }
 
 func (i *scanIter) Next(ctx context.Context) bool {
 	i.l.Lock()
 	defer i.l.Unlock()
 
+	if i.err != nil {
+		return false
+	}
 	if i.i >= (len(i.vals.Elements) - 1) {
 		err := i.fetch(ctx)
 		if err == errScanDone {
