@@ -39,9 +39,9 @@ export function isActiveSandboxStatus(status: SandboxStatus): boolean {
 
 export function formatMemory(memoryMB: number): string {
   if (memoryMB >= 1024 && memoryMB % 1024 === 0) {
-    return `${memoryMB / 1024} GB`;
+    return `${memoryMB / 1024} GiB`;
   }
-  return `${memoryMB.toLocaleString()} MB`;
+  return `${memoryMB.toLocaleString()} MiB`;
 }
 
 export function formatDuration(milliseconds: number): string {

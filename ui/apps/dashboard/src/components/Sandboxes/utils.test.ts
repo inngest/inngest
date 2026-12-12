@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import { SandboxStatus } from '@/gql/graphql';
 
-import { formatDuration, formatTimeout, isActiveSandboxStatus } from './utils';
+import {
+  formatDuration,
+  formatMemory,
+  formatTimeout,
+  isActiveSandboxStatus,
+} from './utils';
 
 describe('formatDuration', () => {
   it.each([
@@ -39,5 +44,16 @@ describe('isActiveSandboxStatus', () => {
     [SandboxStatus.LaunchUnknown, false],
   ])('treats %s as active: %s', (status, expected) => {
     expect(isActiveSandboxStatus(status)).toBe(expected);
+  });
+});
+
+describe('formatMemory', () => {
+  it.each([
+    [512, '512 MiB'],
+    [1024, '1 GiB'],
+    [4096, '4 GiB'],
+    [1536, '1,536 MiB'],
+  ])('labels %i MiB as %s', (memoryMB, expected) => {
+    expect(formatMemory(memoryMB)).toBe(expected);
   });
 });
