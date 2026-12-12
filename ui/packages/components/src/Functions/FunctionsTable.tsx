@@ -9,6 +9,7 @@ import { type Option } from '@inngest/components/Select/Select';
 import { Table } from '@inngest/components/Table';
 import useDebounce from '@inngest/components/hooks/useDebounce';
 import { type Function, type PageInfo } from '@inngest/components/types/function';
+import { cn } from '@inngest/components/utils/classNames';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useNavigate, type LinkComponentProps } from '@tanstack/react-router';
 
@@ -50,7 +51,7 @@ export function FunctionsTable({
   apps?: Option[];
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, getFunctionVolume });
+  const columns = useColumns({ pathCreator, getFunctionVolume, fitToWidth: true });
 
   const [filteredStatus, setFilteredStatus, removeFilteredStatus] = useSearchParam('archived');
   const archived = filteredStatus === 'true';
@@ -159,13 +160,13 @@ export function FunctionsTable({
   }
 
   return (
-    <div className="bg-canvasBase text-basis no-scrollbar flex flex-1 flex-col overflow-hidden focus-visible:outline-none">
-      <div className="bg-canvasBase sticky top-0 z-10 mx-3 flex h-11 items-center gap-1.5">
+    <div className="bg-canvasBase text-basis no-scrollbar flex min-w-0 flex-1 flex-col overflow-hidden px-4 focus-visible:outline-none lg:px-6">
+      <div className="bg-canvasBase sticky top-0 z-10 flex flex-wrap items-center gap-2 py-4">
         <Search
           name="search"
           placeholder="Search by function name"
           value={searchInput}
-          className="w-[182px]"
+          className="w-56"
           onUpdate={(value) => {
             setSearchInput(value);
             debouncedSearch();
@@ -181,7 +182,28 @@ export function FunctionsTable({
           />
         )}
       </div>
-      <div className="flex-1 overflow-y-auto" ref={containerRef}>
+      <div
+        ref={containerRef}
+        className={cn(
+          // Keep the frame on the scroll viewport so loading another page never moves its edges.
+          'bg-canvasSubtle mb-4 min-h-0 overflow-auto rounded-lg px-0.5 pb-0.5',
+          '[&_table]:min-w-[540px] [&_table]:table-fixed [&_table]:border-separate [&_table]:border-spacing-0',
+          // The rounded seam follows the sticky header, independent of which row is visible.
+          '[&_thead]:after:pointer-events-none [&_thead]:after:absolute [&_thead]:after:inset-x-0 [&_thead]:after:top-full [&_thead]:after:h-1.5',
+          '[&_thead]:after:border-subtle [&_thead]:after:rounded-t-md [&_thead]:after:border-t-[0.5px] [&_thead]:after:ring-8 [&_thead]:after:ring-[rgb(var(--color-background-canvas-subtle))] [&_thead]:after:[clip-path:inset(0)]',
+          '[&_thead]:bg-canvasSubtle [&_th]:whitespace-normal [&_th]:text-sm [&_th]:font-normal [&_th]:leading-4 [&_thead_tr]:h-10',
+          '[&_td]:px-2 lg:[&_td]:px-3 [&_th]:px-2 lg:[&_th]:px-3',
+          // Keep each trigger accessible when several pills share a narrow cell.
+          '[&_td:nth-child(2)>div>div]:grow [&_td:nth-child(2)>div>div]:basis-16 [&_td:nth-child(2)>div]:flex-wrap [&_td:nth-child(2)]:py-1.5 [&_td:nth-child(2)_a]:w-fit [&_td:nth-child(2)_a]:max-w-full',
+          // Reserve space for the metrics so long names and newly loaded rows cannot widen the table.
+          '[&_td>span]:max-w-full [&_td_a]:min-w-0',
+          '[&_th:first-child]:w-[25%] [&_th:nth-child(2)]:w-[26%] [&_th:nth-child(3)]:w-[17%] [&_th:nth-child(4)]:w-[14%]',
+          '[&_td]:bg-canvasBase [&_tr[role=link]:hover_td]:bg-canvasSubtle',
+          '[&_td]:border-light [&_tbody_tr:last-child_td]:border-b-0 [&_td]:border-b',
+          '[&_td:first-child]:border-l-subtle [&_td:last-child]:border-r-subtle [&_td:first-child]:border-l-[0.5px] [&_td:last-child]:border-r-[0.5px]',
+          '[&_td[colspan]]:pb-12'
+        )}
+      >
         <Table
           columns={columns}
           data={mergedData || []}
@@ -214,7 +236,7 @@ export function FunctionsTable({
           root={containerRef.current}
         />
         {!hasNextPage && hasFunctionsData && isScrollable && !isFetchingNextPage && !isFetching && (
-          <div className="flex flex-col items-center pb-4 pt-8">
+          <div className="bg-canvasBase border-light flex items-center justify-center gap-2 rounded-b-md border-t py-3">
             <p className="text-muted text-sm">No additional functions found.</p>
             <Button
               label="Back to top"
@@ -225,7 +247,7 @@ export function FunctionsTable({
           </div>
         )}
         {isFetchingNextPage && (
-          <div className="flex flex-col items-center">
+          <div className="bg-canvasBase border-light flex items-center justify-center rounded-b-md border-t py-3">
             <Button appearance="outlined" label="loading" loading={true} />
           </div>
         )}
