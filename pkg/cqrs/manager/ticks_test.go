@@ -135,7 +135,7 @@ func TestWaitingReadIsEndedWithItsRun(t *testing.T) {
 		finished := runRow()
 		finished.fragments[0]["attributes"] = ended
 		root = buildRoot(t, enc, []testSpanRow{finished, stepRow("read", waiting)})
-		require.True(t, childNamed(root, "read").Status.IsEnded(), "status %s", childNamed(root, "read").Status)
+		require.Equal(t, enums.StepStatusCancelled, childNamed(root, "read").Status)
 		require.NotNil(t, childNamed(root, "read").Attributes.EndedAt, "the bar stops when the run does")
 	})
 }
@@ -167,9 +167,6 @@ func TestOpenInboxRowIsEndedWithItsRun(t *testing.T) {
 	})
 }
 
-// A run that is still going stays going when one of its steps has completed:
-// the root takes the status of a completed child, but that is a guess, so its
-// open inbox and waiting read are not ended by it.
 func TestCompletedChildDoesNotEndAnOpenInboxOrWaitingRead(t *testing.T) {
 	done := map[string]any{meta.Attrs.DynamicStatus.Key(): enums.StepStatusCompleted.String()}
 	open := map[string]any{
@@ -189,6 +186,7 @@ func TestCompletedChildDoesNotEndAnOpenInboxOrWaitingRead(t *testing.T) {
 			stepRow("read", waiting),
 		})
 
+		require.Equal(t, enums.StepStatusRunning, root.Status)
 		require.Equal(t, enums.StepStatusRunning, childNamed(root, "inbox").Status)
 		require.Nil(t, childNamed(root, "inbox").Attributes.EndedAt)
 		require.Equal(t, enums.StepStatusWaiting, childNamed(root, "read").Status)
