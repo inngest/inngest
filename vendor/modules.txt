@@ -940,7 +940,7 @@ github.com/hashicorp/raft
 # github.com/hashicorp/raft-boltdb/v2 v2.3.1
 ## explicit; go 1.20
 github.com/hashicorp/raft-boltdb/v2
-# github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e
+# github.com/inngest/expr v0.0.0-20261212210749-c9ce13b00f5c
 ## explicit; go 1.24
 github.com/inngest/expr
 # github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d

@@ -44,7 +44,7 @@ require (
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
-	github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e
+	github.com/inngest/expr v0.0.0-20261212210749-c9ce13b00f5c
 	github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d
 	github.com/inngest/inngestgo v0.16.6-0.20261211130855-592a683a4c55
 	github.com/jackc/pgx/v5 v5.9.2

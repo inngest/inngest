@@ -744,8 +744,8 @@ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/inhies/go-bytesize v0.0.0-20220417184213-4913239db9cf h1:FtEj8sfIcaaBfAKrE1Cwb61YDtYq9JxChK1c7AKce7s=
 github.com/inhies/go-bytesize v0.0.0-20220417184213-4913239db9cf/go.mod h1:yrqSXGoD/4EKfF26AOGzscPOgTTJcyAwM2rpixWT+t4=
-github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e h1:zwuRYiHt8izk/iV4IiWKQV1kfaD8Fx/mZecAMZgkUWk=
-github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e/go.mod h1:fwLYQ2NlzdevRRQoldvMrMvCicAG6X3NaONAtxuiT8k=
+github.com/inngest/expr v0.0.0-20261212210749-c9ce13b00f5c h1:bS4qOGyoSZW5gW7SR8VRvO8tX5I9e723JYA4Vbplq6c=
+github.com/inngest/expr v0.0.0-20261212210749-c9ce13b00f5c/go.mod h1:fwLYQ2NlzdevRRQoldvMrMvCicAG6X3NaONAtxuiT8k=
 github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d h1:4AOh36dOODKkMhMpu4OV18HCXckM27G1qVNZPzklCxM=
 github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d/go.mod h1:7SNLkGaD+tiTey1IF9WUNDNurTfqNZqjbdPZo3CmLW4=
 github.com/inngest/grpc-gateway/v2 v2.0.0-20260911163156-0bd4dcb02324 h1:+203ekNNQVpz5C/E4vgJ8vrH/uTEwf03jKM8SIraX4Q=
