@@ -30,6 +30,7 @@ import (
 	"github.com/inngest/inngest/pkg/util/rueidisconn"
 	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
+	segmentjson "github.com/segmentio/encoding/json"
 )
 
 //go:embed lua/*
@@ -1786,9 +1787,13 @@ func (i *scanIter) Val(ctx context.Context) *state.Pause {
 	}
 
 	pause := &state.Pause{}
-	err := json.Unmarshal([]byte(val), pause)
-	if err != nil {
-		return nil
+	if err := segmentjson.Unmarshal([]byte(val), pause); err != nil {
+		// Go accepts some timestamps (e.g. comma fractional seconds) that
+		// Segmentio rejects. Retry without any partially decoded fields.
+		pause = &state.Pause{}
+		if err := json.Unmarshal([]byte(val), pause); err != nil {
+			return nil
+		}
 	}
 	return pause
 }

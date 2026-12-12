@@ -392,6 +392,25 @@ func TestScanIter(t *testing.T) {
 	require.Equal(t, entries, listed)
 }
 
+func TestScanIterVal(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"cancellation", `{"id":"00000000-0000-4000-8000-000000000001","cancel":true,"expression":"async.data.id == 42","expires":1900000000000,"ca":"2026-01-02T03:04:05.123Z"}`},
+		{"timestamp accepted by encoding/json", `{"event":"test","ca":"2026-01-02T03:04:05,123Z","expires":1900000000000}`},
+		{"invalid", `{"event":"test","ca":"bad"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iter := scanIter{vals: rueidis.ScanEntry{Elements: []string{"id", tc.body}}, i: 1}
+			got := iter.Val(t.Context())
+			var want state.Pause
+			if err := json.Unmarshal([]byte(tc.body), &want); err != nil {
+				require.Nil(t, got)
+				return
+			}
+			require.Equal(t, &want, got)
+		})
+	}
+}
+
 func TestBufIter(t *testing.T) {
 	ctx := context.Background()
 	redis := miniredis.RunT(t)
