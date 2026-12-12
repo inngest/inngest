@@ -1363,6 +1363,9 @@ func invoke(
 		fnResponse any
 		// fnError is the actual error from the fn.
 		fnError error
+
+		objectOp  sdkrequest.GeneratorOpcode
+		objectErr error
 	)
 	func() {
 		defer func() {
@@ -1478,6 +1481,10 @@ func invoke(
 			fnResponse = out.Result
 			fnError = out.Error
 		}
+
+		if isObject && fnError == nil && mgr.Err() == nil {
+			objectOp, objectErr = objectReturnOp(mgr, stateVal)
+		}
 	}()
 
 	// Override errors here.
@@ -1488,18 +1495,13 @@ func invoke(
 		fnError = mgr.Err()
 	}
 
+	if objectErr != nil {
+		return nil, nil, objectErr
+	}
 	ops := mgr.Ops()
-	if isObject && fnError == nil && !hijacked {
-		// the handler returned nil and no step hijacked the run.  checkpointed
-		// steps are already saved and are not in ops.  a step op left in ops
-		// is a step that was not sent yet.  it goes to the executor first and
-		// the ObjectReturn goes last, so the executor saves the step and the
-		// next request does not run it again.
-		op, err := objectReturnOp(mgr, stateVal)
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, append(ops, op), nil
+	if objectOp.Op == enums.OpcodeObjectReturn {
+		// the executor saves pending step results before it commits object state.
+		return nil, append(ops, objectOp), nil
 	}
 	if isObject && hijacked && len(ops) == 0 && fnError == nil {
 		// a hijack with no op and no error has no state to commit and no
@@ -1555,6 +1557,9 @@ func objectReturnOp(mgr sdkrequest.InvocationManager, stateVal reflect.Value) (s
 	if err != nil {
 		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling object return: %w", err))
 	}
+	// wait for any active checkpoint so the executor gets pending steps
+	// when the checkpoint fails.
+	mgr.CloseCheckpointer()
 	return sdkrequest.GeneratorOpcode{
 		Op:   enums.OpcodeObjectReturn,
 		ID:   mgr.NewOp(enums.OpcodeObjectReturn, "object").MustHash(),
