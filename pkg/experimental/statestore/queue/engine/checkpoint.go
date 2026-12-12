@@ -102,8 +102,15 @@ type ckptSnapshot struct {
 	EvictedReadyPtrCount      int64
 	EvictedShallowPtrCount    int64
 	EvictedShallowItemCount   int64
-	EvictedShallowTombSafeLSN uint64
-	PendingFinalizes          []PendingFinalizeEntry
+	EvictedShallowTombSafeLSN  uint64
+	PendingFinalizes           []PendingFinalizeEntry
+	EvictedRunCount            int64
+	EvictedRunItemCount        int64
+	EvictedRunFOECount         int64
+	EvictedRunUnfinalizedCount int64
+	EvictedSingletonLockCount  int64
+	EvictedPendingFinCount     int64
+	EvictedRunDigest           [16]byte
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -359,6 +366,15 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = binary.LittleEndian.AppendUint64(dst, pe.EnqueueLSN)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(pe.AtMS))
 	}
+
+	// Evicted runTracker and spilled pendingFinalizes counters + digest (64 bytes).
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedRunCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedRunItemCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedRunFOECount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedRunUnfinalizedCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedSingletonLockCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedPendingFinCount))
+	dst = append(dst, s.EvictedRunDigest[:]...)
 
 	return dst
 }
@@ -1100,6 +1116,51 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			}
 			s.PendingFinalizes[i].AtMS = int64(atU)
 		}
+	}
+
+	evRunU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evRunItemU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evRunFOEU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evRunUnfinU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evRunLocksU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evPendFinU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evDigBytes, ok := readBytes(16)
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	s.EvictedRunCount = int64(evRunU)
+	s.EvictedRunItemCount = int64(evRunItemU)
+	s.EvictedRunFOECount = int64(evRunFOEU)
+	s.EvictedRunUnfinalizedCount = int64(evRunUnfinU)
+	s.EvictedSingletonLockCount = int64(evRunLocksU)
+	s.EvictedPendingFinCount = int64(evPendFinU)
+	copy(s.EvictedRunDigest[:], evDigBytes)
+	if s.EvictedRunCount < 0 || s.EvictedRunItemCount < 0 || s.EvictedRunFOECount < 0 ||
+		s.EvictedRunUnfinalizedCount < 0 || s.EvictedSingletonLockCount < 0 || s.EvictedPendingFinCount < 0 ||
+		s.EvictedRunFOECount > s.EvictedRunCount ||
+		s.EvictedRunUnfinalizedCount > s.EvictedRunFOECount ||
+		s.EvictedSingletonLockCount > s.EvictedRunCount ||
+		(s.EvictedRunCount == 0 && (s.EvictedRunItemCount > 0 || s.EvictedRunDigest != ([16]byte{}))) ||
+		((s.EvictedRunCount > 0 || s.EvictedPendingFinCount > 0) && s.ColdIdxCutID == ([16]byte{})) {
+		return nil, errBadCheckpoint
 	}
 
 	if off != len(p) {

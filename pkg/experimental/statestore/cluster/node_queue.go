@@ -94,6 +94,10 @@ func (c NodeConfig) validateQueueConfig() error {
 		return fmt.Errorf("cluster: NodeConfig.QueueFinalizePoolMaxBytes must be 0, negative (unlimited), or >= %d (got %d): %w",
 			queueengine.MinFinalizePoolMaxBytes, c.QueueFinalizePoolMaxBytes, statestore.ErrInvalidArg)
 	}
+	if c.QueueColdRunEvictBatchSize < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueColdRunEvictBatchSize must be >= 0 (got %d): %w",
+			c.QueueColdRunEvictBatchSize, statestore.ErrInvalidArg)
+	}
 	return nil
 }
 
@@ -269,6 +273,8 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		OverlayBytes:                     n.cfg.QueueOverlayBytes,
 		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
 		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
+		DisableColdRunEviction:           n.cfg.QueueDisableColdRunEviction,
+		ColdRunEvictBatchSize:            n.cfg.QueueColdRunEvictBatchSize,
 		ReadyHubMaxEntries:               n.cfg.QueueReadyHubMaxEntries,
 		ReadyHubMaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
 		ReadyHubOverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
@@ -314,6 +320,12 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		}
 		if opts.PoisonOnFree {
 			qCfg.PoisonOnFree = true
+		}
+		if opts.DisableColdRunEviction {
+			qCfg.DisableColdRunEviction = true
+		}
+		if opts.ColdRunEvictBatchSize != 0 {
+			qCfg.ColdRunEvictBatchSize = opts.ColdRunEvictBatchSize
 		}
 		if opts.Observer != nil {
 			qCfg.Observer = opts.Observer
@@ -1714,8 +1726,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			found bool
 		)
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-			gid, found = qTbl.GetSingletonRunID(req.ScopeL4, req.KeyHash)
-			return nil
+			var gErr error
+			gid, found, gErr = qTbl.GetSingletonRunID(req.ScopeL4, req.KeyHash)
+			return gErr
 		})
 		if err = recheckRead(ms, termBefore, err); err != nil {
 			gid = [16]byte{}

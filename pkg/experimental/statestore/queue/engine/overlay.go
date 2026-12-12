@@ -53,6 +53,8 @@ const (
 	overlayMaxPayload = 1 << 25
 )
 
+var errApplyQuiesced = errors.New("statestore/queue: apply quiesced")
+
 type obuf struct {
 	b     []byte
 	class int
@@ -415,7 +417,19 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 			break
 		}
 	}
-	_ = t.drainCommittedLocked(t.committed.Load())
+	restoreGenBefore := t.restoreGen.Load()
+	for {
+		err := t.drainCommittedLocked(t.committed.Load())
+		if errors.Is(err, errApplyQuiesced) {
+			for t.applyQuiesceWaiters > 0 && !t.closed.Load() {
+				t.applyCond.Wait()
+			}
+			if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
+				continue
+			}
+		}
+		break
+	}
 	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 }
@@ -428,18 +442,39 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 func (t *Table) Apply(lsn uint64) error {
 	t.cmu.Lock()
 
-	target := min(lsn, t.committed.Load())
-	if target == 0 {
-		t.cmu.Unlock()
-		return nil
+	restoreGenBefore := t.restoreGen.Load()
+	for {
+		target := min(lsn, t.committed.Load())
+		if target == 0 {
+			t.unlockCommit()
+			return nil
+		}
+		err := t.drainCommittedLocked(target)
+		if errors.Is(err, errApplyQuiesced) {
+			for t.applyQuiesceWaiters > 0 && !t.closed.Load() {
+				t.applyCond.Wait()
+			}
+			if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
+				continue
+			}
+			t.unlockCommit()
+			if t.closed.Load() {
+				return queue.ErrClosed
+			}
+			return nil
+		}
+		if err != nil {
+			t.unlockCommit()
+			return err
+		}
+		break
 	}
-	if err := t.drainCommittedLocked(target); err != nil {
-		t.unlockCommit()
-		return err
-	}
-	if t.appliedLSN.Load() < target {
-		t.appliedLSN.Store(target)
-		t.SetLastLSN(target)
+	if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
+		target := min(lsn, t.committed.Load())
+		if t.appliedLSN.Load() < target {
+			t.appliedLSN.Store(target)
+			t.SetLastLSN(target)
+		}
 	}
 	t.unlockCommit()
 	t.tryDrainPendingColdOps()
@@ -515,7 +550,33 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 		return &applyOutcome{err: queue.ErrMutationOutcomeUnknown}
 	}
 	t.cmu.Lock()
-	drainErr := t.drainCommittedLocked(min(lsn, t.committed.Load()))
+	restoreGenBefore := t.restoreGen.Load()
+	var drainErr error
+	for {
+		if out := r.outcome.Load(); out != nil {
+			drainErr = nil
+			break
+		}
+		target := min(lsn, t.committed.Load())
+		if target < lsn {
+			break
+		}
+		drainErr = t.drainCommittedLocked(target)
+		if errors.Is(drainErr, errApplyQuiesced) {
+			for t.applyQuiesceWaiters > 0 && !t.closed.Load() {
+				t.applyCond.Wait()
+			}
+			if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
+				continue
+			}
+			if t.closed.Load() {
+				drainErr = queue.ErrClosed
+			} else {
+				drainErr = nil
+			}
+		}
+		break
+	}
 	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 	if out := r.outcome.Load(); out != nil {
@@ -525,6 +586,9 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 			return &cp
 		}
 		return out
+	}
+	if errors.Is(drainErr, queue.ErrClosed) {
+		return &applyOutcome{err: queue.ErrClosed}
 	}
 	if drainErr != nil {
 		return &applyOutcome{err: wrapPostCommitApplyErr(drainErr)}
@@ -560,11 +624,13 @@ func (t *Table) TruncateStrict(lsn uint64) error {
 func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
+	t.incApplyQuiesceWaitersLocked()
 	for t.applyDraining {
 		t.applyCond.Wait()
 	}
+	t.decApplyQuiesceWaitersLocked()
 
-	floor := max(t.persistedCommitLSN.Load(), t.appliedLSN.Load(), t.checkpointLSN.Load(), t.partialApplyLSN)
+	floor := max(t.persistedCommitLSN.Load(), t.appliedLSN.Load(), t.checkpointLSN.Load(), t.partialApplyLSNAtomic.Load())
 	if lsn < floor {
 		if strict {
 			return fmt.Errorf("%w: target %d < floor %d", queue.ErrTruncateBelowCommitted, lsn, floor)
@@ -720,109 +786,213 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				t.setPartialApplyLSNLocked(r.lsn)
 			}
 			const maxOptimisticRetries = 4
-			for attempt := 0; ; attempt++ {
-				if out != nil {
-					out.err = nil
-				}
-				if resumeIdx > 0 || attempt >= maxOptimisticRetries {
-					t.cmu.Unlock()
-					t.coldGateMu.Lock()
-					t.cmu.Lock()
-					if t.closed.Load() {
-						t.coldGateMu.Unlock()
-						applyErr = queue.ErrClosed
+			quiesced := false
+			for resumeIdx < len(muts) {
+				if t.isWideColdCancelMutation(&muts[resumeIdx]) {
+					q, wErr := t.executeWideColdCancelLocked(r, &muts[resumeIdx], resumeIdx)
+					if q {
+						quiesced = true
 						break
 					}
-					spillSeqBefore := t.coldSpillSeq.Load()
-					ownerSeqBefore := t.ptrOwnerSeq.Load()
-					needItems, needPtrs := t.collectApplyColdNeedsLocked(muts[resumeIdx:])
-					var coldCache applyColdCache
-					if len(needItems) == 0 && len(needPtrs) == 0 {
-						coldCache = applyColdCache{
-							ownerSeq: ownerSeqBefore,
-							spillSeq: spillSeqBefore,
-						}
-					} else {
+					if wErr != nil {
+						applyErr = wErr
+						break
+					}
+					if muts[resumeIdx].NowMS > 0 {
+						t.advanceLastAppliedNowMS(muts[resumeIdx].NowMS)
+					}
+					resumeIdx++
+					if resumeIdx < len(muts) {
+						t.setPartialApplyLSNLocked(r.lsn)
+					}
+					continue
+				}
+
+				// Slice up to the next wide cold cancel mutation (if any) so
+				// normal records with zero wide cancels execute as one slice.
+				sliceEnd := len(muts)
+				for k := resumeIdx + 1; k < len(muts); k++ {
+					if t.isWideColdCancelMutation(&muts[k]) {
+						sliceEnd = k
+						break
+					}
+				}
+				subMuts := muts[:sliceEnd]
+
+				for attempt := 0; ; attempt++ {
+					if out != nil {
+						out.err = nil
+					}
+					runOwnerSeqCheck := t.runOwnerSeq.Load()
+					if resumeIdx > 0 || attempt >= maxOptimisticRetries || runOwnerSeqCheck&1 != 0 {
 						t.cmu.Unlock()
-						resolved, rErr := t.resolveApplyColdOffLock(needItems, needPtrs)
+						t.coldGateMu.Lock()
 						t.cmu.Lock()
 						if t.closed.Load() {
 							t.coldGateMu.Unlock()
 							applyErr = queue.ErrClosed
 							break
 						}
-						if rErr != nil {
-							t.coldGateMu.Unlock()
-							applyErr = rErr
-							break
+						spillSeqBefore := t.coldSpillSeq.Load()
+						ownerSeqBefore := t.ptrOwnerSeq.Load()
+						runOwnerSeqBefore := t.runOwnerSeq.Load()
+						needItems, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
+						runNeeds := t.collectApplyColdRunNeedsLocked(subMuts[resumeIdx:])
+						var coldCache applyColdCache
+						if len(needItems) == 0 && len(needPtrs) == 0 && runNeeds.isEmpty() {
+							coldCache = applyColdCache{
+								ownerSeq:    ownerSeqBefore,
+								runOwnerSeq: runOwnerSeqBefore,
+								spillSeq:    spillSeqBefore,
+							}
+						} else {
+							t.cmu.Unlock()
+							var resolved applyColdCache
+							var rErr error
+							if len(needItems) > 0 || len(needPtrs) > 0 {
+								resolved, rErr = t.resolveApplyColdOffLock(needItems, needPtrs)
+							} else {
+								maxValid, aborted := t.coldIdxReadState()
+								resolved = applyColdCache{
+									maxValid:    maxValid,
+									aborted:     aborted,
+									ownerSeq:    ownerSeqBefore,
+									runOwnerSeq: runOwnerSeqBefore,
+									spillSeq:    spillSeqBefore,
+								}
+							}
+							if rErr == nil && !runNeeds.isEmpty() {
+								rErr = t.resolveAndHydrateApplyColdRunsUnderColdGateLocked(runNeeds, &resolved)
+							}
+							t.cmu.Lock()
+							if t.closed.Load() {
+								t.coldGateMu.Unlock()
+								applyErr = queue.ErrClosed
+								break
+							}
+							if rErr != nil {
+								t.coldGateMu.Unlock()
+								applyErr = rErr
+								break
+							}
+							coldCache = resolved
 						}
-						coldCache = resolved
+						var nextIdx int
+						out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, subMuts, resumeIdx, out, r.hasCaller, r, &coldCache)
+						if applyErr != nil && nextIdx > resumeIdx {
+							resumeIdx = nextIdx
+						}
+						if applyErr != nil && resumeIdx > 0 {
+							t.setPartialApplyLSNLocked(r.lsn)
+						}
+						t.coldGateMu.Unlock()
+						if errors.Is(applyErr, errApplyColdCacheStale) {
+							continue
+						}
+						break
+					}
+
+					var coldCache applyColdCache
+					var preErr error
+					spillSeqBefore := t.coldSpillSeq.Load()
+					ownerSeqBefore := t.ptrOwnerSeq.Load()
+					runOwnerSeqBefore := runOwnerSeqCheck
+					needItems, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
+					runNeeds := t.collectApplyColdRunNeedsLocked(subMuts[resumeIdx:])
+					if len(needItems) == 0 && len(needPtrs) == 0 && runNeeds.isEmpty() {
+						coldCache = applyColdCache{
+							ownerSeq:    ownerSeqBefore,
+							runOwnerSeq: runOwnerSeqBefore,
+							spillSeq:    spillSeqBefore,
+						}
+					} else {
+						t.cmu.Unlock()
+						var resolved applyColdCache
+						var rErr error
+						if len(needItems) > 0 || len(needPtrs) > 0 {
+							resolved, rErr = t.resolveApplyColdOffLock(needItems, needPtrs)
+						} else {
+							maxValid, aborted := t.coldIdxReadState()
+							resolved = applyColdCache{
+								maxValid:    maxValid,
+								aborted:     aborted,
+								ownerSeq:    ownerSeqBefore,
+								runOwnerSeq: runOwnerSeqBefore,
+								spillSeq:    spillSeqBefore,
+							}
+						}
+						var needsGate bool
+						var pendingHits map[queue.ItemKey]struct{}
+						if rErr == nil && !runNeeds.isEmpty() {
+							needsGate, pendingHits, rErr = t.probeApplyColdRunNeedsOffLock(runNeeds)
+						}
+						t.cmu.Lock()
+						if t.closed.Load() {
+							preErr = queue.ErrClosed
+						} else if rErr != nil {
+							preErr = rErr
+						} else if needsGate {
+							// Cold run or pending finalize hit requires hydration under coldGateMu.
+							attempt = maxOptimisticRetries - 1
+							continue
+						} else {
+							curMax, curAborted := t.coldIdxReadState()
+							if curMax != resolved.maxValid ||
+								!epochRangesEqual(curAborted, resolved.aborted) ||
+								resolved.ownerSeq != ownerSeqBefore ||
+								resolved.runOwnerSeq != runOwnerSeqBefore ||
+								resolved.spillSeq != spillSeqBefore ||
+								t.ptrOwnerSeq.Load() != ownerSeqBefore ||
+								t.runOwnerSeq.Load() != runOwnerSeqBefore ||
+								t.coldSpillSeq.Load() != spillSeqBefore {
+								continue
+							}
+							if len(pendingHits) > 0 {
+								resolved.pendingFinKeys = pendingHits
+							}
+							coldCache = resolved
+						}
+					}
+
+					if preErr != nil {
+						applyErr = preErr
+						break
 					}
 					var nextIdx int
-					out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
+					out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, subMuts, resumeIdx, out, r.hasCaller, r, &coldCache)
 					if applyErr != nil && nextIdx > resumeIdx {
 						resumeIdx = nextIdx
 					}
 					if applyErr != nil && resumeIdx > 0 {
 						t.setPartialApplyLSNLocked(r.lsn)
 					}
-					t.coldGateMu.Unlock()
 					if errors.Is(applyErr, errApplyColdCacheStale) {
 						continue
 					}
 					break
 				}
-
-				var coldCache applyColdCache
-				var preErr error
-				spillSeqBefore := t.coldSpillSeq.Load()
-				ownerSeqBefore := t.ptrOwnerSeq.Load()
-				needItems, needPtrs := t.collectApplyColdNeedsLocked(muts[resumeIdx:])
-				if len(needItems) == 0 && len(needPtrs) == 0 {
-					coldCache = applyColdCache{
-						ownerSeq: ownerSeqBefore,
-						spillSeq: spillSeqBefore,
-					}
-				} else {
-					t.cmu.Unlock()
-					resolved, rErr := t.resolveApplyColdOffLock(needItems, needPtrs)
-					t.cmu.Lock()
-					if t.closed.Load() {
-						preErr = queue.ErrClosed
-					} else if rErr != nil {
-						preErr = rErr
-					} else {
-						curMax, curAborted := t.coldIdxReadState()
-						if curMax != resolved.maxValid ||
-							!epochRangesEqual(curAborted, resolved.aborted) ||
-							resolved.ownerSeq != ownerSeqBefore ||
-							resolved.spillSeq != spillSeqBefore ||
-							t.ptrOwnerSeq.Load() != ownerSeqBefore ||
-							t.coldSpillSeq.Load() != spillSeqBefore {
-							continue
-						}
-						coldCache = resolved
-					}
-				}
-
-				if preErr != nil {
-					applyErr = preErr
+				if applyErr != nil {
 					break
 				}
-				var nextIdx int
-				out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
-				if applyErr != nil && nextIdx > resumeIdx {
-					resumeIdx = nextIdx
-				}
-				if applyErr != nil && resumeIdx > 0 {
+				resumeIdx = sliceEnd
+				if resumeIdx < len(muts) {
 					t.setPartialApplyLSNLocked(r.lsn)
 				}
-				if errors.Is(applyErr, errApplyColdCacheStale) {
-					continue
-				}
-				break
 			}
 			clear(muts)
+			if quiesced {
+				r.resumeIdx = resumeIdx
+				if resumeIdx > 0 {
+					if out != nil {
+						out.err = nil
+					}
+					r.partialOut = out
+					t.setPartialApplyLSNLocked(r.lsn)
+				}
+				r.next = next
+				reattach(r)
+				return errApplyQuiesced
+			}
 			if applyErr != nil {
 				r.resumeIdx = resumeIdx
 				if resumeIdx > 0 {

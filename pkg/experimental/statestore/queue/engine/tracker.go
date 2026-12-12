@@ -216,6 +216,16 @@ func (g *groupJobTracker) HasItem(itemIDHash queue.ItemKey) bool {
 	return ok
 }
 
+// HasGroup reports in O(1) without allocating whether groupID currently has
+// any live Hot, L0, or InProg jobs tracked.
+func (g *groupJobTracker) HasGroup(groupID [16]byte) bool {
+	if g.tbl == nil || g.occupied == 0 {
+		return false
+	}
+	_, found, _ := g.findSlotLocked(groupID)
+	return found
+}
+
 // Upsert inserts or updates ref for groupID, propagating any off-heap mmap
 // growth error instead of silently dropping entries.
 func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {

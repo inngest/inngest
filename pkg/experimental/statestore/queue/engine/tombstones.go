@@ -282,17 +282,7 @@ func newOffheapKey16TombTable(slots int) (*offheapKey16TombTable, error) {
 	return &offheapKey16TombTable{tbl: tbl}, nil
 }
 
-func (m *offheapKey16TombTable) maybeGrow() error {
-	if m.tbl == nil {
-		return queue.ErrClosed
-	}
-	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
-		return nil
-	}
-	newSlots := m.tbl.slots * 2
-	if m.occupied*100 < m.tbl.slots*30 {
-		newSlots = m.tbl.slots
-	}
+func (m *offheapKey16TombTable) rehash(newSlots int) error {
 	next, err := newMmapTable(newSlots, tombKey16SlotSize)
 	if err != nil {
 		return fmt.Errorf("statestore/queue: grow key16 tombstone table (%d slots): %w", newSlots, err)
@@ -317,6 +307,39 @@ func (m *offheapKey16TombTable) maybeGrow() error {
 	m.tbl = next
 	m.deleted = 0
 	_ = old.close()
+	return nil
+}
+
+func (m *offheapKey16TombTable) maybeGrow() error {
+	if m.tbl == nil {
+		return queue.ErrClosed
+	}
+	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
+		return nil
+	}
+	newSlots := m.tbl.slots * 2
+	if m.occupied*100 < m.tbl.slots*30 {
+		newSlots = m.tbl.slots
+	}
+	return m.rehash(newSlots)
+}
+
+func (m *offheapKey16TombTable) EnsureCapacity(extra int) error {
+	if m.tbl == nil {
+		return queue.ErrClosed
+	}
+	if extra <= 0 {
+		return nil
+	}
+	for (m.occupied+m.deleted+extra)*100 >= m.tbl.slots*65 {
+		newSlots := m.tbl.slots * 2
+		if (m.occupied+extra)*100 < m.tbl.slots*30 {
+			newSlots = m.tbl.slots
+		}
+		if err := m.rehash(newSlots); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -642,6 +665,14 @@ func (ts *tombstoneStore) AddItem(itemIDHash queue.ItemKey, cancelLSN uint64) er
 		ts.recomputeCount()
 	}
 	return nil
+}
+
+// EnsurePointerCapacity pre-grows the pointer tombstone table so at least extra
+// new pointer tombstones can be inserted without failing.
+func (ts *tombstoneStore) EnsurePointerCapacity(extra int) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.pointers.EnsureCapacity(extra)
 }
 
 func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN uint64) error {

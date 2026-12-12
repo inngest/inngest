@@ -937,7 +937,8 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 
 	// Fixed empty trailer after TrackedRuns count:
 	// EvictedCold(24) + ShallowCount(4) + CutID(16) + EvictedReadyShallow(32) + PendingFinalizesCount(4) = 80 bytes.
-	const emptyTrailerLen = 24 + 4 + 16 + 32 + 4
+	const evictedRunTrailerLen = 6*8 + 16
+	const emptyTrailerLen = 24 + 4 + 16 + 32 + 4 + evictedRunTrailerLen
 
 	// 1. Corrupt SeenEntries count (before ScopePrioCount(4) + PausedCount(4) + TrackedRunsCount(4) + emptyTrailerLen).
 	corruptSeen := append([]byte(nil), raw...)
@@ -969,7 +970,7 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 
 	// 3c. Corrupt PendingFinalizes count.
 	corruptPF := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptPF[len(corruptPF)-4:], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptPF[len(corruptPF)-evictedRunTrailerLen-4:len(corruptPF)-evictedRunTrailerLen], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptPF); err == nil {
 		t.Fatalf("expected error on huge PendingFinalizes count")
 	}

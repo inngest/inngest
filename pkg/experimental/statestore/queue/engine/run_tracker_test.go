@@ -1238,8 +1238,8 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: cl1.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
 		t.Fatalf("Ack run1 start: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(sc.L4, sglKey); held {
-		t.Fatal("singleton lock MUST release immediately when NormalJobs hits 0, decoupled from F")
+	if _, held, err := tbl.GetSingletonRunID(sc.L4, sglKey); err != nil || held {
+		t.Fatalf("singleton lock MUST release immediately when NormalJobs hits 0, decoupled from F (err=%v)", err)
 	}
 	if ins := tbl.InspectRun(sc.L4, run1); !ins.Tracked || ins.NormalJobs != 0 || !ins.Finalizing || ins.HasSingleton {
 		t.Fatalf("after Ack run1 want Finalizing=true HasSingleton=false, got %+v", ins)
@@ -1260,8 +1260,8 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Enqueue run2 while F(run1) live: %v", err)
 	}
-	if owner, held := tbl.GetSingletonRunID(sc.L4, sglKey); !held || owner != run2 {
-		t.Fatalf("want sglKey held by run2, got held=%v owner=%x", held, owner)
+	if owner, held, err := tbl.GetSingletonRunID(sc.L4, sglKey); err != nil || !held || owner != run2 {
+		t.Fatalf("want sglKey held by run2, got held=%v owner=%x err=%v", held, owner, err)
 	}
 	// Confirm run2, then ReleaseSingleton on run2 -> singleton lock released, FinalizeOnEmpty preserved!
 	cl2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w2"})
@@ -1372,9 +1372,9 @@ func TestAuditP0_1_CommitLeaseKeepAliveUnified(t *testing.T) {
 			t.Fatalf("CommitLease should succeed and transfer lock to G2: %v", err)
 		}
 
-		owner, held := tbl.GetSingletonRunID(sc.L4, kHash)
-		if !held || owner != g2 {
-			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x", g2, held, owner)
+		owner, held, err := tbl.GetSingletonRunID(sc.L4, kHash)
+		if err != nil || !held || owner != g2 {
+			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x err=%v", g2, held, owner, err)
 		}
 		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 			Pointer:          ptr,
@@ -1449,9 +1449,9 @@ func TestAuditP0_1_CommitLeaseKeepAliveUnified(t *testing.T) {
 			t.Fatalf("CommitLease should NOT falsely reject G2: %v", err)
 		}
 
-		owner, held := tbl.GetSingletonRunID(sc.L4, kHash)
-		if !held || owner != g2 {
-			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x", g2, held, owner)
+		owner, held, err := tbl.GetSingletonRunID(sc.L4, kHash)
+		if err != nil || !held || owner != g2 {
+			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x err=%v", g2, held, owner, err)
 		}
 		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 			Pointer:          ptr,
@@ -1566,8 +1566,8 @@ func TestAuditP0_2_MismatchedScopeL4SingletonAndTransactionalCompact(t *testing.
 
 	// direct defense-in-depth check on runTracker.OnEnqueue.
 	tbl.runs.OnEnqueue(singletonLockKey{ScopeL4: scB.L4, KeyHash: kB}, true, true, g, queue.HashItemID([]byte("direct-bad")), scB, ptrB.PointerHash())
-	if _, held := tbl.GetSingletonRunID(scB.L4, kB); held {
-		t.Fatal("OnEnqueue must not allocate lock for mismatched Scope.L4")
+	if _, held, err := tbl.GetSingletonRunID(scB.L4, kB); err != nil || held {
+		t.Fatalf("OnEnqueue must not allocate lock for mismatched Scope.L4 (err=%v)", err)
 	}
 
 	if err := tbl.VerifyRunTrackerInvariants(); err != nil {

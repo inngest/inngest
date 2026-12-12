@@ -371,7 +371,7 @@ func (t *Table) promoteShallowAndAppendODirectUnderColdGateLocked(
 	t.publishStagedEpochLocked(retireEpoch)
 	t.recordPendingIdxDeleteBatchLocked(retireEpoch, dedupItemRetires, retireShallowKeys)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 	t.coldSpillSeq.Add(1)
 	return res, nil
 }
@@ -554,7 +554,7 @@ func (t *Table) commitShallowPopRetirementUnderColdGateLocked(res *shallowPopRes
 	t.publishStagedEpochLocked(res.retireEpoch)
 	t.recordPendingIdxDeleteBatchLocked(res.retireEpoch, res.retireItemKeys, res.retireShallowKeys)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 }
 
 // readShallowFIFOItemUnderColdGateLocked looks up one live shallow cold FIFO
@@ -720,7 +720,7 @@ func (t *Table) dropShallowFIFOPointerUnderColdGateLocked(ptrHash coldqueue.Poin
 	t.publishStagedEpochLocked(retireEpoch)
 	t.recordPendingIdxDeleteBatchLocked(retireEpoch, dedupItems, retireShallow)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 	return retireEpoch, nil
 }
 
@@ -797,7 +797,7 @@ func (t *Table) dropShallowFIFOGroupTSUnderColdGateLocked(
 	t.publishStagedEpochLocked(retireEpoch)
 	t.recordPendingIdxDeleteBatchLocked(retireEpoch, dedupItems, retireShallow)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 	return droppedCount, droppedBytes, newFloorMS, shallowEmpty, nil
 }
 
@@ -875,6 +875,6 @@ func (t *Table) trimDeadShallowFIFOUnderColdGateLocked(
 	t.publishStagedEpochLocked(retireEpoch)
 	t.recordPendingIdxDeleteBatchLocked(retireEpoch, dedupItems, retireShallow)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 	return trimmedCount, trimmedBytes, newFloorMS, shallowEmpty, nil
 }

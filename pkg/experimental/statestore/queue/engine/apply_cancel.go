@@ -33,7 +33,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 				if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, id) {
 					continue
 				}
-				delete(t.inTransitCold, id)
+				t.deleteInTransitColdLocked(id)
 				if inTransitDec == nil {
 					inTransitDec = make(map[queue.PointerKey]int64)
 				}
@@ -91,12 +91,11 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	return nil
 }
 
-func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
-	// finalize jobs F are immune to CancelItem.  F never spills, so it is
-	// always in either pendingFinalizes or the group job tracker, and the
-	// decision needs no cold index read.  every replica installs the same item
-	// tombstone.
-	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
+func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation, coldCache *applyColdCache) error {
+	// finalize jobs F are immune to CancelItem across DRAM pendingFinalizes,
+	// spilled ColdIndex pending finalizes ('k'), and the group job tracker.
+	// every replica installs the same item tombstone.
+	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) || coldCache.hasPendingFinalizeItemKey(m.ItemIDHash) {
 		return nil
 	}
 	t.trackerMu.Lock()
@@ -123,7 +122,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 	it, inTransit := t.inTransitCold[m.ItemIDHash]
 	removedInTransit := inTransit && !it.FromSpill
 	if removedInTransit {
-		delete(t.inTransitCold, m.ItemIDHash)
+		t.deleteInTransitColdLocked(m.ItemIDHash)
 	}
 	ref, _, found := t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
@@ -249,7 +248,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	if len(t.inTransitCold) > 0 {
 		for id, it := range t.inTransitCold {
 			if it.Pointer == m.Pointer && !it.FromSpill {
-				delete(t.inTransitCold, id)
+				t.deleteInTransitColdLocked(id)
 			}
 		}
 	}
@@ -367,7 +366,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ptrHash: ptrHash,
 		})
 	}
-	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
+	t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 	return nil
 }
 
@@ -394,7 +393,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			}
 			ts := coldqueue.GroupTimestampMS(it.Item.GroupID)
 			if ts >= m.StartMS && ts <= m.EndMS {
-				delete(t.inTransitCold, id)
+				t.deleteInTransitColdLocked(id)
 				if inTransitDec == nil {
 					inTransitDec = make(map[queue.PointerKey]int64)
 				}
@@ -572,7 +571,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			})
 		}
 	}
-	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
+	t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 	return nil
 }
 

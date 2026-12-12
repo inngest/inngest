@@ -303,11 +303,52 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
 	if req.HasSingletonKey {
 		lk := singletonLockKey{ScopeL4: req.Pointer.Scope.L4, KeyHash: req.SingletonKeyHash}
-		if err := t.runs.CheckCanAcquire(lk, req.GroupID); err != nil {
+		needColdCheck := false
+		if t.coldIdx == nil {
+			if err := t.runs.CheckCanAcquire(lk, req.GroupID); err != nil {
+				st.mu.Unlock()
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return queue.EnqueueResp{ItemIDHash: itemHash}, err
+			}
+		} else {
+			seq1 := t.runOwnerSeq.Load()
+			if seq1&1 != 0 {
+				needColdCheck = true
+			} else if err := t.runs.CheckCanAcquire(lk, req.GroupID); err != nil {
+				if t.runOwnerSeq.Load() == seq1 {
+					st.mu.Unlock()
+					rec.refs = 1
+					t.releaseOverlayRec(rec)
+					return queue.EnqueueResp{ItemIDHash: itemHash}, err
+				}
+				needColdCheck = true
+			} else if t.evictedRunCount.Load() > 0 || t.runOwnerSeq.Load() != seq1 {
+				needColdCheck = true
+			}
+		}
+		if needColdCheck {
 			st.mu.Unlock()
-			rec.refs = 1
-			t.releaseOverlayRec(rec)
-			return queue.EnqueueResp{ItemIDHash: itemHash}, err
+			if err := t.checkCanAcquireWithCold(lk, req.GroupID); err != nil {
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return queue.EnqueueResp{ItemIDHash: itemHash}, err
+			}
+			st.mu.Lock()
+			if pe, dup := st.pendingEnqueues[itemHash]; dup {
+				st.mu.Unlock()
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: pe.groupID}, queue.ErrDuplicateItem
+			}
+			if ps, ok := st.ptrs[req.Pointer]; ok {
+				if existing, dup := ps.hw.GetByID(itemHash); dup && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
+					st.mu.Unlock()
+					rec.refs = 1
+					t.releaseOverlayRec(rec)
+					return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, queue.ErrDuplicateItem
+				}
+			}
 		}
 	}
 
@@ -1172,7 +1213,7 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 			TrackSingleton:   req.Next[i].TrackSingleton,
 		})
 	}
-	if err := t.runs.ValidateCommitLease(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
+	if err := t.validateCommitLeaseWithCold(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
 		return nil, err
 	}
 	muts = append(muts, prioMuts...)

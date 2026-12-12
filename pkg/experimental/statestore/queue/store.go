@@ -316,26 +316,26 @@ type GroupSketchesSnapshot struct {
 
 // QueueStats reports exact queue accounting and resource conservation metrics.
 type QueueStats struct {
-	BacklogSize        int64
-	InProgCount        int64
-	ReadyPointerCount  int64
-	ParkedPointerCount int64
+	BacklogSize          int64
+	InProgCount          int64
+	ReadyPointerCount    int64
+	ParkedPointerCount   int64
 	HotItemCount         int64
 	L0ItemCount          int64
 	ColdItemCount        int64
 	PendingFinalizeCount int64
 	AllocatedHotChunks   int64
-	AllocatedHotBytes  int64
-	AdaptiveKHot       int
-	OverlayBytes       int64
-	CommittedLSN       uint64
-	PersistedCommitLSN uint64
-	AppliedLSN         uint64
-	CheckpointLSN      uint64
-	CanceledGroups     int64
-	CanceledItems      int64
-	CanceledPointers   int64
-	BulkCancelRules    int64
+	AllocatedHotBytes    int64
+	AdaptiveKHot         int
+	OverlayBytes         int64
+	CommittedLSN         uint64
+	PersistedCommitLSN   uint64
+	AppliedLSN           uint64
+	CheckpointLSN        uint64
+	CanceledGroups       int64
+	CanceledItems        int64
+	CanceledPointers     int64
+	BulkCancelRules      int64
 	// ScavengeDropped counts items that a confirmed scavenge deleted at
 	// ScavengeDropLimit since the table opened.  it starts at 0 after a restart.
 	ScavengeDropped int64
@@ -569,7 +569,7 @@ type QueueStore interface {
 	TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot
 	InspectBucket(ptr PointerKey) (BucketInspection, bool)
 	InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error)
-	GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool)
+	GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
 	ReleaseSingleton(ctx context.Context, req ReleaseSingletonReq) ([16]byte, bool, error)
 	InspectRun(scopeL4, groupID [16]byte) InspectRunResp
 	Stats() QueueStats

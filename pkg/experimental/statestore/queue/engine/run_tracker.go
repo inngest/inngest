@@ -537,6 +537,7 @@ type runTracker struct {
 	ptrIdx      map[coldqueue.PointerHash]uint32
 
 	runs        []trackedRun
+	runRevs     []uint64
 	runFreeHead uint32
 	runActive   uint32
 	runIdx      map[[16]byte]uint32
@@ -562,10 +563,21 @@ type runTracker struct {
 	// PendingFinalize == true (physical location only; excluded from digest).
 	pendingFinalizeCount uint32
 
-	// digest is the sum of one hash per tracked run and one hash per counted
-	// job.  it depends only on the tracked state and not on slab layout, so
-	// replicas that applied the same records have the same digest.
-	digest trackerDigest
+	// digest is the sum of one hash per resident tracked run and one hash per
+	// resident counted job. evictedDigest holds the exact sum for runs evicted
+	// into ColdIndex ('t'). totalDigestLocked() = digest + evictedDigest depends
+	// only on logical tracked state and not on slab layout or eviction placement.
+	digest        trackerDigest
+	evictedDigest trackerDigest
+
+	evictedRunCount            int64
+	evictedRunItemCount        int64
+	evictedRunFOECount         int64
+	evictedRunUnfinalizedCount int64
+	evictedSingletonLockCount  int64
+
+	runRevSeq       uint64
+	evictScanCursor atomic.Uint32
 
 	// digestLSN is the LSN of the last applied OpTrackerDigest record and
 	// digestAt is the digest at that record.  Clear and Restore reset them, so
@@ -590,6 +602,68 @@ func (d *trackerDigest) add(h trackerDigest) {
 func (d *trackerDigest) sub(h trackerDigest) {
 	d[0] -= h[0]
 	d[1] -= h[1]
+}
+
+func (d trackerDigest) bytes() [16]byte {
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[0:8], d[0])
+	binary.LittleEndian.PutUint64(b[8:16], d[1])
+	return b
+}
+
+func trackerDigestFromBytes(b [16]byte) trackerDigest {
+	return trackerDigest{
+		binary.LittleEndian.Uint64(b[0:8]),
+		binary.LittleEndian.Uint64(b[8:16]),
+	}
+}
+
+func (r *runTracker) totalDigestLocked() trackerDigest {
+	out := r.digest
+	out.add(r.evictedDigest)
+	return out
+}
+
+func (r *runTracker) nextRunRevLocked() uint64 {
+	r.runRevSeq++
+	return r.runRevSeq
+}
+
+func (r *runTracker) bumpRunRevLocked(rIdx uint32) uint64 {
+	rev := r.nextRunRevLocked()
+	r.runRevs[rIdx-1] = rev
+	return rev
+}
+
+func (r *runTracker) runRevAt(rIdx uint32) uint64 {
+	return r.runRevs[rIdx-1]
+}
+
+// coldRunDigest computes the exact 128-bit additive digest contribution of one
+// evicted ColdRunMeta (run header + counted items, excluding physical
+// PendingFinalize location), matching resident runDigestLocked + itemDigestLocked.
+func coldRunDigest(m *ColdRunMeta) trackerDigest {
+	var flags uint64
+	if m.FinalizeOnEmpty {
+		flags |= 1
+	}
+	if m.Finalizing {
+		flags |= 2
+	}
+	if m.SawEnqueueWhileFinalizing {
+		flags |= 4
+	}
+	var lockKey [16]byte
+	if m.HasSingleton {
+		flags |= 8
+		lockKey = m.SingletonKey
+	}
+	d := digestOf(1, m.GroupID, m.Scope.L4, lockKey, flags)
+	for i := range m.Items {
+		it := &m.Items[i]
+		d.add(digestOf(2, it.ItemIDHash, m.GroupID, [16]byte(it.PointerHash), 0))
+	}
+	return d
 }
 
 func digestMix(x uint64) uint64 {
@@ -654,7 +728,9 @@ func (r *runTracker) itemDigestLocked(iIdx uint32) trackerDigest {
 // the run's flags.
 func (r *runTracker) updateRunLocked(rIdx uint32, fn func(run *trackedRun)) {
 	r.digest.sub(r.runDigestLocked(rIdx))
-	fn(r.runAt(rIdx))
+	run := r.runAt(rIdx)
+	fn(run)
+	r.bumpRunRevLocked(rIdx)
 	r.digest.add(r.runDigestLocked(rIdx))
 }
 
@@ -748,13 +824,16 @@ func (r *runTracker) allocRunLocked(groupID [16]byte, scope queue.ScopePath, fin
 		rIdx = r.runFreeHead
 		r.runFreeHead = r.runs[rIdx-1].ScopeNext
 		r.runs[rIdx-1] = trackedRun{}
+		r.runRevs[rIdx-1] = 0
 	} else {
 		r.runs = append(r.runs, trackedRun{})
+		r.runRevs = append(r.runRevs, 0)
 		rIdx = uint32(len(r.runs))
 	}
 	r.runActive++
 	run := r.runAt(rIdx)
 	run.GroupID = groupID
+	r.bumpRunRevLocked(rIdx)
 	run.ScopeIdx = sIdx
 	run.FinalizeOnEmpty = finalizeOnEmpty
 	run.inUse = true
@@ -820,7 +899,9 @@ func (r *runTracker) allocLockLocked(lk singletonLockKey, rIdx uint32) uint32 {
 	}
 	r.lockActive++
 	r.lockIdx[lk] = lIdx
-	r.runAt(rIdx).LockIdx = lIdx
+	run := r.runAt(rIdx)
+	run.LockIdx = lIdx
+	r.bumpRunRevLocked(rIdx)
 	r.digest.add(r.runDigestLocked(rIdx))
 	return lIdx
 }
@@ -841,6 +922,7 @@ func (r *runTracker) releaseLockOnlyLocked(rIdx uint32) {
 	r.lockFreeHead = lIdx
 	r.lockActive--
 	run.LockIdx = 0
+	r.bumpRunRevLocked(rIdx)
 	r.digest.add(r.runDigestLocked(rIdx))
 }
 
@@ -896,6 +978,7 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash queue.ItemKey, ptrHash 
 	}
 	run.HeadItem = iIdx
 	run.NormalJobs++
+	r.bumpRunRevLocked(rIdx)
 
 	// link at head of ptr.HeadItem DLL.
 	pl := r.ptrAt(pIdx)
@@ -947,6 +1030,7 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 	}
 	newPL.HeadItem = iIdx
 	newPL.Count++
+	r.bumpRunRevLocked(it.RunIdx)
 	r.digest.add(r.itemDigestLocked(iIdx))
 }
 
@@ -970,6 +1054,7 @@ func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint3
 		r.itemAt(it.RunNext).RunPrev = it.RunPrev
 	}
 	run.NormalJobs--
+	r.bumpRunRevLocked(rIdx)
 
 	// unlink from ptr DLL when requested (OnCancelPointer frees the whole ptrSlot in bulk).
 	if unlinkPtr {
@@ -1024,6 +1109,7 @@ func (r *runTracker) clearRunItemsLocked(rIdx uint32) {
 	}
 	run.HeadItem = 0
 	run.NormalJobs = 0
+	r.bumpRunRevLocked(rIdx)
 }
 
 // onRunReachedZeroLocked runs when NormalJobs reaches 0.
@@ -1062,10 +1148,12 @@ func (r *runTracker) compactIfEmptyLocked() {
 	if cap(r.runs) <= 1024 && cap(r.items) <= 1024 && cap(r.locks) <= 1024 && cap(r.scopes) <= 1024 && cap(r.ptrs) <= 1024 {
 		return
 	}
-	r.resetLocked()
+	r.resetResidentSlabsLocked()
 }
 
-func (r *runTracker) resetLocked() {
+// resetResidentSlabsLocked frees empty resident slabs while strictly preserving
+// evictedDigest, evicted run counters, runRevSeq, digestLSN, and digestAt.
+func (r *runTracker) resetResidentSlabsLocked() {
 	r.scopes = nil
 	r.scopeFreeHead = 0
 	r.scopeActive = 0
@@ -1077,6 +1165,7 @@ func (r *runTracker) resetLocked() {
 	r.ptrIdx = make(map[coldqueue.PointerHash]uint32)
 
 	r.runs = nil
+	r.runRevs = nil
 	r.runFreeHead = 0
 	r.runActive = 0
 	r.runIdx = make(map[[16]byte]uint32)
@@ -1095,6 +1184,19 @@ func (r *runTracker) resetLocked() {
 	r.foeCount = 0
 	r.pendingFinalizeCount = 0
 	r.digest = trackerDigest{}
+	r.evictScanCursor.Store(0)
+}
+
+// resetAllLocked resets both resident slabs and evicted/digest tracking state
+// (used exclusively by Clear and Restore).
+func (r *runTracker) resetAllLocked() {
+	r.resetResidentSlabsLocked()
+	r.evictedDigest = trackerDigest{}
+	r.evictedRunCount = 0
+	r.evictedRunItemCount = 0
+	r.evictedRunFOECount = 0
+	r.evictedRunUnfinalizedCount = 0
+	r.evictedSingletonLockCount = 0
 	r.digestLSN = 0
 	r.digestAt = trackerDigest{}
 }
@@ -1144,6 +1246,7 @@ func (r *runTracker) compactRebuildLocked() {
 	}
 	snap := r.snapshotLocked()
 	tmp := newRunTracker()
+	tmp.runRevSeq = r.runRevSeq
 	if err := tmp.restoreLocked(snap); err != nil {
 		return
 	}
@@ -1167,6 +1270,7 @@ func (r *runTracker) compactRebuildLocked() {
 	r.ptrIdx = tmp.ptrIdx
 
 	r.runs = tmp.runs
+	r.runRevs = tmp.runRevs
 	r.runFreeHead = tmp.runFreeHead
 	r.runActive = tmp.runActive
 	r.runIdx = tmp.runIdx
@@ -1185,6 +1289,8 @@ func (r *runTracker) compactRebuildLocked() {
 	r.foeCount = tmp.foeCount
 	r.pendingFinalizeCount = tmp.pendingFinalizeCount
 	r.digest = tmp.digest
+	r.runRevSeq = tmp.runRevSeq
+	r.evictScanCursor.Store(0)
 }
 
 // SetPendingFinalize updates the physical-location flag indicating whether
@@ -1202,6 +1308,7 @@ func (r *runTracker) SetPendingFinalize(groupID [16]byte, pending bool) bool {
 		return true
 	}
 	run.PendingFinalize = pending
+	r.bumpRunRevLocked(rIdx)
 	if pending {
 		r.pendingFinalizeCount++
 	} else if r.pendingFinalizeCount > 0 {
@@ -1233,23 +1340,32 @@ func (r *runTracker) HasFinalizeOnEmpty(groupID [16]byte) bool {
 // InspectRun returns the tracked run state for groupID (optionally filtered by
 // non-zero scopeL4).
 func (r *runTracker) InspectRun(scopeL4, groupID [16]byte) queue.InspectRunResp {
+	resp, _, _ := r.InspectRunWithScope(scopeL4, groupID)
+	return resp
+}
+
+// InspectRunWithScope returns the tracked run state, FinalizeOnEmpty flag, and
+// full ScopePath for groupID (optionally filtered by non-zero scopeL4) in a
+// single leaf-locked lookup.
+func (r *runTracker) InspectRunWithScope(scopeL4, groupID [16]byte) (queue.InspectRunResp, bool, queue.ScopePath) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	rIdx, ok := r.runIdx[groupID]
 	if !ok {
-		return queue.InspectRunResp{}
+		return queue.InspectRunResp{}, false, queue.ScopePath{}
 	}
 	run := r.runAt(rIdx)
+	scope := r.scopeAt(run.ScopeIdx).Scope
 	var zero [16]byte
-	if scopeL4 != zero && r.scopeAt(run.ScopeIdx).Scope.L4 != scopeL4 {
-		return queue.InspectRunResp{}
+	if scopeL4 != zero && scope.L4 != scopeL4 {
+		return queue.InspectRunResp{}, false, queue.ScopePath{}
 	}
 	return queue.InspectRunResp{
 		NormalJobs:   run.NormalJobs,
 		Finalizing:   run.Finalizing,
 		Tracked:      true,
 		HasSingleton: run.LockIdx != 0,
-	}
+	}, run.FinalizeOnEmpty, scope
 }
 
 // CheckCanAcquire checks whether groupID can take lk without mutating state.
@@ -1588,6 +1704,7 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 	}
 	if run.PendingFinalize {
 		run.PendingFinalize = false
+		r.bumpRunRevLocked(rIdx)
 		if r.pendingFinalizeCount > 0 {
 			r.pendingFinalizeCount--
 		}
@@ -1735,7 +1852,7 @@ func (r *runTracker) ReleaseRunID(lk singletonLockKey, expectedGroupID [16]byte)
 func (r *runTracker) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.resetLocked()
+	r.resetAllLocked()
 }
 
 // Snapshot returns a deterministically sorted, lossless copy of all tracked
@@ -1838,9 +1955,9 @@ func (r *runTracker) SingletonSnapshot() []SingletonSnapshotEntry {
 func (r *runTracker) Restore(entries []RunTrackerSnapshotEntry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.resetLocked()
+	r.resetAllLocked()
 	if err := r.restoreLocked(entries); err != nil {
-		r.resetLocked()
+		r.resetAllLocked()
 		return err
 	}
 	return nil
@@ -2201,6 +2318,522 @@ func (r *runTracker) VerifyInvariants() error {
 	if err := checkFree("locks", len(r.locks), r.lockActive, r.lockFreeHead, func(i uint32) uint32 { return r.locks[i-1].NextFree }); err != nil {
 		return err
 	}
+	if r.evictedRunCount < 0 || r.evictedRunItemCount < 0 || r.evictedRunFOECount < 0 ||
+		r.evictedRunUnfinalizedCount < 0 || r.evictedSingletonLockCount < 0 {
+		return fmt.Errorf("runTracker negative evicted counts: runs=%d items=%d foe=%d unfin=%d locks=%d",
+			r.evictedRunCount, r.evictedRunItemCount, r.evictedRunFOECount, r.evictedRunUnfinalizedCount, r.evictedSingletonLockCount)
+	}
+	if r.evictedRunFOECount > r.evictedRunCount ||
+		r.evictedRunUnfinalizedCount > r.evictedRunFOECount ||
+		r.evictedSingletonLockCount > r.evictedRunCount {
+		return fmt.Errorf("runTracker evicted count bounds violated: runs=%d foe=%d unfin=%d locks=%d",
+			r.evictedRunCount, r.evictedRunFOECount, r.evictedRunUnfinalizedCount, r.evictedSingletonLockCount)
+	}
+	if r.evictedRunCount == 0 && (r.evictedRunItemCount != 0 || r.evictedRunFOECount != 0 ||
+		r.evictedRunUnfinalizedCount != 0 || r.evictedSingletonLockCount != 0 ||
+		r.evictedDigest != (trackerDigest{})) {
+		return fmt.Errorf("runTracker zero evictedRunCount with non-zero evicted state: items=%d foe=%d unfin=%d locks=%d digest=%x",
+			r.evictedRunItemCount, r.evictedRunFOECount, r.evictedRunUnfinalizedCount, r.evictedSingletonLockCount, r.evictedDigest)
+	}
 
 	return nil
+}
+
+type coldRunCandidateRef struct {
+	GroupID [16]byte
+	Rev     uint64
+}
+
+type coldRunEvictCandidate struct {
+	Meta ColdRunMeta
+	Rev  uint64
+}
+
+type coldRunCancelDelta struct {
+	DigestDelta        trackerDigest
+	RunDelta           int64
+	ItemDelta          int64
+	FOEDelta           int64
+	UnfinalizedDelta   int64
+	SingletonLockDelta int64
+	PendingFinDelta    int64
+	VersionWriteCount  uint64
+}
+
+type runTrackerEvictedState struct {
+	RunCount            int64
+	RunItemCount        int64
+	RunFOECount         int64
+	RunUnfinalizedCount int64
+	SingletonLockCount  int64
+	Digest              [16]byte
+}
+
+func (r *runTracker) evictedState() runTrackerEvictedState {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return runTrackerEvictedState{
+		RunCount:            r.evictedRunCount,
+		RunItemCount:        r.evictedRunItemCount,
+		RunFOECount:         r.evictedRunFOECount,
+		RunUnfinalizedCount: r.evictedRunUnfinalizedCount,
+		SingletonLockCount:  r.evictedSingletonLockCount,
+		Digest:              r.evictedDigest.bytes(),
+	}
+}
+
+func (r *runTracker) restoreEvictedState(st runTrackerEvictedState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.evictedRunCount = st.RunCount
+	r.evictedRunItemCount = st.RunItemCount
+	r.evictedRunFOECount = st.RunFOECount
+	r.evictedRunUnfinalizedCount = st.RunUnfinalizedCount
+	r.evictedSingletonLockCount = st.SingletonLockCount
+	r.evictedDigest = trackerDigestFromBytes(st.Digest)
+}
+
+// sampleEvictableRunRefs steps a resumable cursor over resident runs under
+// r.mu.RLock() alone, returning lightweight {GroupID, Rev} pairs for
+// non-finalizing runs with 1..MaxEvictableRunItems counted jobs.
+func (r *runTracker) sampleEvictableRunRefs(maxCandidates int) []coldRunCandidateRef {
+	if maxCandidates <= 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := uint32(len(r.runs))
+	if n == 0 || r.runActive == 0 {
+		return nil
+	}
+	cursor := r.evictScanCursor.Load()
+	if cursor >= n {
+		cursor = 0
+	}
+	maxScan := maxCandidates * 8
+	if maxScan > int(n) {
+		maxScan = int(n)
+	}
+	out := make([]coldRunCandidateRef, 0, min(maxCandidates, int(r.runActive)))
+	idx := cursor
+	for scanned := 0; scanned < maxScan && len(out) < maxCandidates; scanned++ {
+		run := &r.runs[idx]
+		if run.inUse && !run.Finalizing && run.NormalJobs > 0 && run.NormalJobs <= MaxEvictableRunItems {
+			out = append(out, coldRunCandidateRef{
+				GroupID: run.GroupID,
+				Rev:     r.runRevs[idx],
+			})
+		}
+		idx++
+		if idx >= n {
+			idx = 0
+		}
+	}
+	r.evictScanCursor.Store(idx)
+	return out
+}
+
+// snapshotRunsIfRevMatches snapshots full ColdRunMeta records under r.mu.RLock()
+// alone for refs whose run is still resident with matching revision and
+// eviction eligibility.
+func (r *runTracker) snapshotRunsIfRevMatches(refs []coldRunCandidateRef) []coldRunEvictCandidate {
+	if len(refs) == 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]coldRunEvictCandidate, 0, len(refs))
+	for _, ref := range refs {
+		rIdx, ok := r.runIdx[ref.GroupID]
+		if !ok {
+			continue
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || r.runRevAt(rIdx) != ref.Rev || run.Finalizing || run.NormalJobs == 0 || run.NormalJobs > MaxEvictableRunItems {
+			continue
+		}
+		var hasSgl bool
+		var sglKey [16]byte
+		if run.LockIdx != 0 {
+			hasSgl = true
+			sglKey = r.lockAt(run.LockIdx).KeyHash
+		}
+		items := make([]ColdRunItem, 0, run.NormalJobs)
+		for cur := run.HeadItem; cur != 0; cur = r.itemAt(cur).RunNext {
+			it := r.itemAt(cur)
+			items = append(items, ColdRunItem{
+				ItemIDHash:  it.ItemHash,
+				PointerHash: r.ptrAt(it.PtrIdx).Hash,
+			})
+		}
+		if len(items) > 1 {
+			sortColdRunItems(items)
+		}
+		out = append(out, coldRunEvictCandidate{
+			Meta: ColdRunMeta{
+				GroupID:         run.GroupID,
+				Scope:           r.scopeAt(run.ScopeIdx).Scope,
+				FinalizeOnEmpty: run.FinalizeOnEmpty,
+				Finalizing:      false,
+				HasSingleton:    hasSgl,
+				SingletonKey:    sglKey,
+				NormalJobs:      run.NormalJobs,
+				Items:           items,
+			},
+			Rev: ref.Rev,
+		})
+	}
+	return out
+}
+
+// verifyCandidatesRevMatch reports whether every candidate in cands is still
+// resident, non-finalizing, within item bounds, and at its exact snapshotted rev.
+func (r *runTracker) verifyCandidatesRevMatch(cands []coldRunEvictCandidate) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for i := range cands {
+		c := &cands[i]
+		rIdx, ok := r.runIdx[c.Meta.GroupID]
+		if !ok {
+			return false
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || r.runRevAt(rIdx) != c.Rev || run.Finalizing || run.NormalJobs == 0 || run.NormalJobs > MaxEvictableRunItems {
+			return false
+		}
+	}
+	return true
+}
+
+// evictRunIfRevMatches moves groupID from resident slabs into evictedDigest
+// and evicted counters under r.mu.Lock() iff its current revision equals
+// expectedRev and it remains eligible for eviction.
+func (r *runTracker) evictRunIfRevMatches(gid [16]byte, expectedRev uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[gid]
+	if !ok {
+		return false
+	}
+	run := r.runAt(rIdx)
+	if !run.inUse || r.runRevAt(rIdx) != expectedRev || run.Finalizing || run.NormalJobs == 0 || run.NormalJobs > MaxEvictableRunItems {
+		return false
+	}
+	runDigest := r.runDigestLocked(rIdx)
+	for cur := run.HeadItem; cur != 0; cur = r.itemAt(cur).RunNext {
+		runDigest.add(r.itemDigestLocked(cur))
+	}
+	foe := run.FinalizeOnEmpty
+	hasLock := run.LockIdx != 0
+	normalJobs := int64(run.NormalJobs)
+
+	r.clearRunItemsLocked(rIdx)
+	if hasLock {
+		r.releaseLockOnlyLocked(rIdx)
+	}
+	if foe {
+		r.unfinalizedCount--
+	}
+	r.freeRunLocked(rIdx)
+
+	r.evictedDigest.add(runDigest)
+	r.evictedRunCount++
+	r.evictedRunItemCount += normalJobs
+	if foe {
+		r.evictedRunFOECount++
+		r.evictedRunUnfinalizedCount++
+	}
+	if hasLock {
+		r.evictedSingletonLockCount++
+	}
+	r.compactIfEmptyLocked()
+	return true
+}
+
+// hydrateEvictedRuns moves evicted ColdRunMeta records back into resident slabs
+// while subtracting their exact digest and counters from evicted tracking so
+// totalDigestLocked() stays bit-for-bit invariant.
+func (r *runTracker) hydrateEvictedRuns(runs []ColdRunMeta) int {
+	if len(runs) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hydrated := 0
+	for i := range runs {
+		m := &runs[i]
+		if _, exists := r.runIdx[m.GroupID]; exists {
+			continue
+		}
+		rIdx := r.allocRunLocked(m.GroupID, m.Scope, m.FinalizeOnEmpty)
+		if m.Finalizing {
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = m.SawEnqueueWhileFinalizing
+			})
+			if m.FinalizeOnEmpty {
+				r.unfinalizedCount--
+			}
+			if m.PendingFinalize {
+				r.runAt(rIdx).PendingFinalize = true
+				r.pendingFinalizeCount++
+			}
+		}
+		if m.HasSingleton {
+			r.allocLockLocked(singletonLockKey{ScopeL4: m.Scope.L4, KeyHash: m.SingletonKey}, rIdx)
+		}
+		for j := range m.Items {
+			it := &m.Items[j]
+			r.addItemLocked(rIdx, it.ItemIDHash, it.PointerHash)
+		}
+		r.evictedDigest.sub(coldRunDigest(m))
+		r.evictedRunCount--
+		r.evictedRunItemCount -= int64(len(m.Items))
+		if m.FinalizeOnEmpty {
+			r.evictedRunFOECount--
+			if !m.Finalizing {
+				r.evictedRunUnfinalizedCount--
+			}
+		}
+		if m.HasSingleton {
+			r.evictedSingletonLockCount--
+		}
+		hydrated++
+	}
+	return hydrated
+}
+
+// applyColdRunCancelDelta atomically applies digest and counter deltas from a
+// published disk-to-disk wide cancel against evicted cold runs.
+func (r *runTracker) applyColdRunCancelDelta(delta coldRunCancelDelta) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.evictedDigest.add(delta.DigestDelta)
+	r.evictedRunCount += delta.RunDelta
+	r.evictedRunItemCount += delta.ItemDelta
+	r.evictedRunFOECount += delta.FOEDelta
+	r.evictedRunUnfinalizedCount += delta.UnfinalizedDelta
+	r.evictedSingletonLockCount += delta.SingletonLockDelta
+}
+
+func (r *runTracker) hasResidentLock(lk singletonLockKey) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.lockIdx[lk]
+	return ok
+}
+
+func (r *runTracker) hasResidentItem(itemKey queue.ItemKey) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.itemToIdx[itemKey]
+	return ok
+}
+
+func (r *runTracker) evictedRunCountVal() int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.evictedRunCount
+}
+
+func (r *runTracker) evictRunsBatchIfRevMatches(cands []coldRunEvictCandidate) (int, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	evicted := 0
+	for i := range cands {
+		c := &cands[i]
+		rIdx, ok := r.runIdx[c.Meta.GroupID]
+		if !ok {
+			continue
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || r.runRevAt(rIdx) != c.Rev || run.Finalizing || run.NormalJobs == 0 || run.NormalJobs > MaxEvictableRunItems {
+			continue
+		}
+		runDigest := r.runDigestLocked(rIdx)
+		for cur := run.HeadItem; cur != 0; cur = r.itemAt(cur).RunNext {
+			runDigest.add(r.itemDigestLocked(cur))
+		}
+		foe := run.FinalizeOnEmpty
+		hasLock := run.LockIdx != 0
+		normalJobs := int64(run.NormalJobs)
+
+		r.clearRunItemsLocked(rIdx)
+		if hasLock {
+			r.releaseLockOnlyLocked(rIdx)
+		}
+		if foe {
+			r.unfinalizedCount--
+		}
+		r.freeRunLocked(rIdx)
+
+		r.evictedDigest.add(runDigest)
+		r.evictedRunCount++
+		r.evictedRunItemCount += normalJobs
+		if foe {
+			r.evictedRunFOECount++
+			r.evictedRunUnfinalizedCount++
+		}
+		if hasLock {
+			r.evictedSingletonLockCount++
+		}
+		evicted++
+	}
+	if evicted > 0 {
+		r.compactIfEmptyLocked()
+	}
+	return evicted, r.evictedRunCount
+}
+
+type coldFinalizingEvictCandidate struct {
+	Entry PendingFinalizeEntry
+	Meta  ColdRunMeta
+	Rev   uint64
+}
+
+func (r *runTracker) snapshotFinalizingRunsForPending(entries []PendingFinalizeEntry) []coldFinalizingEvictCandidate {
+	if len(entries) == 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]coldFinalizingEvictCandidate, 0, len(entries))
+	for _, pe := range entries {
+		if pe.EnqueueLSN == 0 {
+			continue
+		}
+		rIdx, ok := r.runIdx[pe.GroupID]
+		if !ok {
+			continue
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || !run.Finalizing || !run.FinalizeOnEmpty || !run.PendingFinalize ||
+			run.SawEnqueueWhileFinalizing || run.NormalJobs != 0 || run.LockIdx != 0 {
+			continue
+		}
+		scope := r.scopeAt(run.ScopeIdx).Scope
+		if scope.L4 != pe.Scope.L4 {
+			continue
+		}
+		entry := pe
+		var zero [16]byte
+		if entry.Scope.L1 == zero {
+			entry.Scope.L1 = scope.L1
+		}
+		if entry.Scope.L2 == zero {
+			entry.Scope.L2 = scope.L2
+		}
+		if entry.Scope.L3 == zero {
+			entry.Scope.L3 = scope.L3
+		}
+		out = append(out, coldFinalizingEvictCandidate{
+			Entry: entry,
+			Meta: ColdRunMeta{
+				GroupID:         run.GroupID,
+				Scope:           entry.Scope,
+				FinalizeOnEmpty: true,
+				Finalizing:      true,
+				PendingFinalize: true,
+				PendingFinLSN:   entry.EnqueueLSN,
+			},
+			Rev: r.runRevAt(rIdx),
+		})
+	}
+	return out
+}
+
+func (r *runTracker) verifyFinalizingCandidatesRevMatch(cands []coldFinalizingEvictCandidate) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for i := range cands {
+		c := &cands[i]
+		rIdx, ok := r.runIdx[c.Entry.GroupID]
+		if !ok {
+			return false
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || r.runRevAt(rIdx) != c.Rev || !run.Finalizing || !run.FinalizeOnEmpty || !run.PendingFinalize ||
+			run.SawEnqueueWhileFinalizing || run.NormalJobs != 0 || run.LockIdx != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *runTracker) evictFinalizingRunsBatchIfRevMatches(cands []coldFinalizingEvictCandidate) (int, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	evicted := 0
+	for i := range cands {
+		c := &cands[i]
+		rIdx, ok := r.runIdx[c.Entry.GroupID]
+		if !ok {
+			continue
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || r.runRevAt(rIdx) != c.Rev || !run.Finalizing || !run.FinalizeOnEmpty || !run.PendingFinalize ||
+			run.SawEnqueueWhileFinalizing || run.NormalJobs != 0 || run.LockIdx != 0 {
+			continue
+		}
+		runDigest := r.runDigestLocked(rIdx)
+		r.freeRunLocked(rIdx)
+		r.evictedDigest.add(runDigest)
+		r.evictedRunCount++
+		r.evictedRunFOECount++
+		evicted++
+	}
+	if evicted > 0 {
+		r.compactIfEmptyLocked()
+	}
+	return evicted, r.evictedRunCount
+}
+
+func (r *runTracker) hydrateEvictedRunsWithPending(runs []ColdRunMeta, keepPendingFlag bool) (int, int64) {
+	if len(runs) == 0 {
+		return 0, r.evictedRunCountVal()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hydrated := 0
+	for i := range runs {
+		m := &runs[i]
+		if _, exists := r.runIdx[m.GroupID]; exists {
+			continue
+		}
+		rIdx := r.allocRunLocked(m.GroupID, m.Scope, m.FinalizeOnEmpty)
+		if m.Finalizing {
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = m.SawEnqueueWhileFinalizing
+			})
+			if m.FinalizeOnEmpty {
+				r.unfinalizedCount--
+			}
+			if keepPendingFlag && m.PendingFinalize {
+				r.runAt(rIdx).PendingFinalize = true
+				r.pendingFinalizeCount++
+			}
+		}
+		if m.HasSingleton {
+			r.allocLockLocked(singletonLockKey{ScopeL4: m.Scope.L4, KeyHash: m.SingletonKey}, rIdx)
+		}
+		for j := range m.Items {
+			it := &m.Items[j]
+			r.addItemLocked(rIdx, it.ItemIDHash, it.PointerHash)
+		}
+		r.evictedDigest.sub(coldRunDigest(m))
+		r.evictedRunCount--
+		r.evictedRunItemCount -= int64(len(m.Items))
+		if m.FinalizeOnEmpty {
+			r.evictedRunFOECount--
+			if !m.Finalizing {
+				r.evictedRunUnfinalizedCount--
+			}
+		}
+		if m.HasSingleton {
+			r.evictedSingletonLockCount--
+		}
+		hydrated++
+	}
+	return hydrated, r.evictedRunCount
 }

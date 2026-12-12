@@ -74,9 +74,9 @@ func TestSingletonLifecycleAndInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Enqueue step-1: %v", err)
 	}
-	owner, held := tbl.GetSingletonRunID(scopeL4, keyHash)
-	if !held || owner != run1 {
-		t.Fatalf("want owner=%x held=true, got owner=%x held=%v", run1, owner, held)
+	owner, held, err := tbl.GetSingletonRunID(scopeL4, keyHash)
+	if err != nil || !held || owner != run1 {
+		t.Fatalf("want owner=%x held=true err=nil, got owner=%x held=%v err=%v", run1, owner, held, err)
 	}
 
 	// 2. Duplicate item check runs BEFORE singleton check (returns ErrDuplicateItem even for another group).
@@ -176,8 +176,8 @@ func TestSingletonLifecycleAndInvariants(t *testing.T) {
 	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: enq2.ItemIDHash, LeaseToken: tok2, ClientID: "w1"}); err != nil {
 		t.Fatalf("AckLease step-2: %v", err)
 	}
-	if owner, held := tbl.GetSingletonRunID(scopeL4, keyHash); !held || owner != run1 {
-		t.Fatalf("lock must remain held while step-1 is live")
+	if owner, held, err := tbl.GetSingletonRunID(scopeL4, keyHash); err != nil || !held || owner != run1 {
+		t.Fatalf("lock must remain held while step-1 is live (err=%v)", err)
 	}
 
 	// CommitLease(Ack step-1 -> Enqueue step-3 for run1): lock MUST stay held without gap!
@@ -200,8 +200,8 @@ func TestSingletonLifecycleAndInvariants(t *testing.T) {
 	if err != nil || len(nextResps) != 1 {
 		t.Fatalf("CommitLease step-1 -> step-3: resps=%v err=%v", nextResps, err)
 	}
-	if owner, held := tbl.GetSingletonRunID(scopeL4, keyHash); !held || owner != run1 {
-		t.Fatalf("CommitLease must keep singleton lock held across step transition")
+	if owner, held, err := tbl.GetSingletonRunID(scopeL4, keyHash); err != nil || !held || owner != run1 {
+		t.Fatalf("CommitLease must keep singleton lock held across step transition (err=%v)", err)
 	}
 
 	// Ack step-3 -> even though sys-item is STILL live, singleton lock MUST be atomically released!
@@ -217,8 +217,8 @@ func TestSingletonLifecycleAndInvariants(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AckLease step-3: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, keyHash); held {
-		t.Fatalf("singleton lock must be released once all non-system items finish (even if sys-item %x is live)", enqSys.ItemIDHash)
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, keyHash); err != nil || held {
+		t.Fatalf("singleton lock must be released once all non-system items finish (even if sys-item %x is live, err=%v)", enqSys.ItemIDHash, err)
 	}
 
 	// 7. Retrying acked step-1 (in seenRing) with HasSingletonKey MUST NOT re-acquire lock!
@@ -234,8 +234,8 @@ func TestSingletonLifecycleAndInvariants(t *testing.T) {
 	}); !errors.Is(err, queue.ErrIdempotentDuplicate) {
 		t.Fatalf("seenRing retry must return ErrIdempotentDuplicate, got %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, keyHash); held {
-		t.Fatalf("seenRing retry must NOT acquire singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, keyHash); err != nil || held {
+		t.Fatalf("seenRing retry must NOT acquire singleton lock (err=%v)", err)
 	}
 	if err := tbl.VerifySingletonInvariants(); err != nil {
 		t.Fatalf("VerifySingletonInvariants final: %v", err)
@@ -337,24 +337,24 @@ func TestSingletonColdSpillCancelsDeleteAndCheckpoint(t *testing.T) {
 	if err := tbl.CancelItem(ctx, queue.CancelItemReq{Pointer: ptr1, ItemIDHash: hItem, GroupID: runItem}); err != nil {
 		t.Fatalf("CancelItem cold: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, kItem); held {
-		t.Fatalf("CancelItem on cold item must release singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, kItem); err != nil || held {
+		t.Fatalf("CancelItem on cold item must release singleton lock (err=%v)", err)
 	}
 
 	// 2. CancelGroup on cold item -> releases kGroup
 	if err := tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: runGroup, GroupScope: scopeL4}); err != nil {
 		t.Fatalf("CancelGroup cold: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, kGroup); held {
-		t.Fatalf("CancelGroup on cold item must release singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, kGroup); err != nil || held {
+		t.Fatalf("CancelGroup on cold item must release singleton lock (err=%v)", err)
 	}
 
 	// 3. CancelPointer on ptr2 -> releases kPtr
 	if err := tbl.CancelPointer(ctx, ptr2); err != nil {
 		t.Fatalf("CancelPointer ptr2: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, kPtr); held {
-		t.Fatalf("CancelPointer on cold item must release singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, kPtr); err != nil || held {
+		t.Fatalf("CancelPointer on cold item must release singleton lock (err=%v)", err)
 	}
 
 	// 4. BulkCancel matching runBulk's timestamp window -> releases kBulk (and NOT kDel!)
@@ -365,11 +365,11 @@ func TestSingletonColdSpillCancelsDeleteAndCheckpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("BulkCancel: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, kBulk); held {
-		t.Fatalf("BulkCancel on cold item must release singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, kBulk); err != nil || held {
+		t.Fatalf("BulkCancel on cold item must release singleton lock (err=%v)", err)
 	}
-	if owner, held := tbl.GetSingletonRunID(scopeL4, kDel); !held || owner != runDel {
-		t.Fatalf("BulkCancel must not release non-matching lock kDel")
+	if owner, held, err := tbl.GetSingletonRunID(scopeL4, kDel); err != nil || !held || owner != runDel {
+		t.Fatalf("BulkCancel must not release non-matching lock kDel (err=%v)", err)
 	}
 
 	// 5. MutateItemByID(Delete: true) on cold item -> releases kDel
@@ -380,8 +380,8 @@ func TestSingletonColdSpillCancelsDeleteAndCheckpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MutateItemByID(Delete) cold: %v", err)
 	}
-	if _, held := tbl.GetSingletonRunID(scopeL4, kDel); held {
-		t.Fatalf("MutateItemByID(Delete) on cold item must release singleton lock")
+	if _, held, err := tbl.GetSingletonRunID(scopeL4, kDel); err != nil || held {
+		t.Fatalf("MutateItemByID(Delete) on cold item must release singleton lock (err=%v)", err)
 	}
 	if len(tbl.SingletonSnapshot()) != 0 {
 		t.Fatalf("expected 0 singleton locks remaining, got %+v", tbl.SingletonSnapshot())

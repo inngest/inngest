@@ -57,7 +57,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 	if m.MutateDelete {
 		// Finalize jobs F are immune to delete mutations, whether materialized
 		// or staged in pendingFinalizes.
-		if isFinalizeJob(m.Flags, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
+		if isFinalizeJob(m.Flags, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) || coldCache.hasPendingFinalizeItemKey(m.ItemIDHash) {
 			if out != nil {
 				out.err = queue.ErrNotFound
 			}
@@ -195,7 +195,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					return err
 				}
 				if !it.FromSpill {
-					delete(t.inTransitCold, m.ItemIDHash)
+					t.deleteInTransitColdLocked(m.ItemIDHash)
 				}
 				toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
 				if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
@@ -255,7 +255,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						return err
 					}
 					t.trackerMu.Lock()
-					delete(t.inTransitCold, m.ItemIDHash)
+					t.deleteInTransitColdLocked(m.ItemIDHash)
 					toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
 					if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 						t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
@@ -569,7 +569,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			ps := t.getOrCreatePointerLocked(st, curPtr)
 			oldDepth := ps.backlog()
 			if curIT, ok := t.inTransitCold[m.ItemIDHash]; ok && !curIT.FromSpill && curIT.Pointer == curPtr {
-				delete(t.inTransitCold, m.ItemIDHash)
+				t.deleteInTransitColdLocked(m.ItemIDHash)
 				if ps.inTransitCount > 0 {
 					ps.inTransitCount--
 					t.inTransitCount.Add(-1)

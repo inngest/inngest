@@ -127,15 +127,28 @@ type reconcileState struct {
 	scanDone                 atomic.Bool
 
 	// mu serializes reconcile passes.  a pass uses TryLock, so it never waits.
-	mu                  sync.Mutex
-	runCursor           uint32
-	stripeCursor        int
-	pendingFinCursor    [16]byte
-	hasPendingFinCursor bool
-	scanCount           int64
-	scanOldestMS        int64
-	lastPassMS          int64
-	lastDigestMS        int64
+	mu                    sync.Mutex
+	runCursor             uint32
+	stripeCursor          int
+	pendingFinCursor      [16]byte
+	hasPendingFinCursor   bool
+	coldRunHasCursor      bool
+	coldRunAfterGID       [16]byte
+	coldRunHasEpochCursor bool
+	coldRunBeforeEpoch    uint64
+	coldRunCursorMaxValid uint64
+	coldRunCursorAborted  []EpochRange
+	coldFinHasCursor      bool
+	coldFinAfterLSN       uint64
+	coldFinAfterGID       [16]byte
+	coldFinHasEpochCursor bool
+	coldFinBeforeEpoch    uint64
+	coldFinCursorMaxValid uint64
+	coldFinCursorAborted  []EpochRange
+	scanCount             int64
+	scanOldestMS          int64
+	lastPassMS            int64
+	lastDigestMS          int64
 }
 
 // ReconcileOptions bounds one reconcile pass.  a zero field takes its default.
@@ -209,15 +222,16 @@ type RunTrackerStats struct {
 	Undercounts              uint64
 }
 
-// RunTrackerStats returns the run tracker gauges and counters.
+// RunTrackerStats returns the run tracker gauges and counters across both
+// resident DRAM runs and evicted ColdIndex runs/pending finalizes.
 func (t *Table) RunTrackerStats() RunTrackerStats {
 	var out RunTrackerStats
 	t.runs.mu.RLock()
-	out.TrackedRuns = uint64(t.runs.runActive)
-	out.FinalizeOnEmptyRuns = uint64(t.runs.foeCount)
-	out.FinalizingRuns = uint64(t.runs.foeCount - t.runs.unfinalizedCount)
+	out.TrackedRuns = uint64(int64(t.runs.runActive) + t.runs.evictedRunCount)
+	out.FinalizeOnEmptyRuns = uint64(int64(t.runs.foeCount) + t.runs.evictedRunFOECount)
+	out.FinalizingRuns = uint64(int64(t.runs.foeCount-t.runs.unfinalizedCount) + (t.runs.evictedRunFOECount - t.runs.evictedRunUnfinalizedCount))
 	out.PendingFinalizeJobs = uint64(t.PendingFinalizeCount())
-	out.CountedJobs = uint64(t.runs.itemActive)
+	out.CountedJobs = uint64(int64(t.runs.itemActive) + t.runs.evictedRunItemCount)
 	t.runs.mu.RUnlock()
 	if !t.recon.scanDone.Load() {
 		out.QueuedFinalizeJobs = -1
@@ -238,12 +252,13 @@ func (t *Table) RunTrackerStats() RunTrackerStats {
 	return out
 }
 
-// RunTrackerDigest returns the current run tracker digest.  two replicas that
-// applied the same records return the same value.
+// RunTrackerDigest returns the current run tracker digest (resident + evicted).
+// Two replicas that applied the same records return the same value regardless
+// of which runs are evicted to ColdIndex.
 func (t *Table) RunTrackerDigest() [2]uint64 {
 	t.runs.mu.RLock()
 	defer t.runs.mu.RUnlock()
-	return t.runs.digest
+	return t.runs.totalDigestLocked()
 }
 
 // --- run tracker access for reconcile ---
@@ -593,7 +608,15 @@ func (t *Table) finalizeLive(groupID [16]byte) (bool, error) {
 	if t.finalizeInMemory(groupID) {
 		return true, nil
 	}
-	_, _, ok, err := t.lookupLiveColdItemErr(queue.FinalizeItemKey(groupID))
+	fKey := queue.FinalizeItemKey(groupID)
+	if t.coldIdx != nil {
+		if _, ok, err := t.lookupColdPendingFinalizeByItemKeyWithSeqlock(fKey); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	_, _, ok, err := t.lookupLiveColdItemErr(fKey)
 	return ok, err
 }
 
@@ -717,7 +740,7 @@ func (t *Table) applyTrackerDigestLocked(lsn uint64, m *Mutation) {
 	r.mu.Lock()
 	prevLSN, prev := r.digestLSN, r.digestAt
 	r.digestLSN = lsn
-	r.digestAt = r.digest
+	r.digestAt = r.totalDigestLocked()
 	r.mu.Unlock()
 	if m.EnqueueLSN == 0 || m.EnqueueLSN != prevLSN {
 		return
@@ -826,10 +849,115 @@ func (t *Table) reconcilePassLocked(ctx context.Context, opts ReconcileOptions) 
 			return stats, err
 		}
 	}
+	if err := t.reconcileColdRunsPass(ctx, opts, &stats); err != nil {
+		return stats, err
+	}
 	if err := t.reconcileFinalizeScan(ctx, opts, &stats); err != nil {
 		return stats, err
 	}
 	return stats, nil
+}
+
+// reconcileColdRunsPass checks a bounded paginated batch of evicted runs from
+// ColdIndex ('t') with an explicit MaxPhysicalKeys budget.
+func (t *Table) reconcileColdRunsPass(ctx context.Context, opts ReconcileOptions, stats *ReconcileStats) error {
+	if t.coldIdx == nil || t.evictedRunCount.Load() == 0 {
+		t.recon.coldRunHasCursor = false
+		t.recon.coldRunAfterGID = [16]byte{}
+		t.recon.coldRunHasEpochCursor = false
+		t.recon.coldRunBeforeEpoch = 0
+		t.recon.coldRunCursorMaxValid = 0
+		t.recon.coldRunCursorAborted = nil
+		return nil
+	}
+	if stats.TotalStaged() >= opts.MaxRepairs {
+		return nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	if t.recon.coldRunHasEpochCursor &&
+		(t.recon.coldRunCursorMaxValid != maxValid || !epochRangesEqual(t.recon.coldRunCursorAborted, aborted)) {
+		t.recon.coldRunHasEpochCursor = false
+		t.recon.coldRunBeforeEpoch = 0
+	}
+	res, err := t.coldIdx.ListColdRunsAll(ColdRunListAllOptions{
+		HasCursor:       t.recon.coldRunHasCursor,
+		AfterGroupID:    t.recon.coldRunAfterGID,
+		HasEpochCursor:  t.recon.coldRunHasEpochCursor,
+		BeforeEpoch:     t.recon.coldRunBeforeEpoch,
+		Limit:           opts.MaxRuns,
+		MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+	}, maxValid, aborted)
+	if err != nil {
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return queue.ErrClosed
+		}
+		return err
+	}
+	saveRunCursorAt := func(lastIdx int) {
+		if lastIdx >= 0 {
+			t.recon.coldRunHasCursor = true
+			t.recon.coldRunAfterGID = res.Runs[lastIdx].GroupID
+			t.recon.coldRunHasEpochCursor = false
+			t.recon.coldRunBeforeEpoch = 0
+			t.recon.coldRunCursorMaxValid = maxValid
+			t.recon.coldRunCursorAborted = aborted
+		}
+	}
+	itemsLeft := opts.MaxItems
+	stoppedEarly := false
+	for i := range res.Runs {
+		if err := ctx.Err(); err != nil {
+			saveRunCursorAt(i - 1)
+			return err
+		}
+		if stats.TotalStaged() >= opts.MaxRepairs || itemsLeft <= 0 {
+			saveRunCursorAt(i - 1)
+			stoppedEarly = true
+			break
+		}
+		m := &res.Runs[i]
+		v := reconcileRunView{
+			GroupID:         m.GroupID,
+			Scope:           m.Scope,
+			FinalizeOnEmpty: m.FinalizeOnEmpty,
+			Finalizing:      m.Finalizing,
+			NormalJobs:      m.NormalJobs,
+		}
+		if len(m.Items) > 0 {
+			v.Items = make([]RunTrackerSnapshotItem, len(m.Items))
+			for j, it := range m.Items {
+				v.Items[j] = RunTrackerSnapshotItem{
+					ItemIDHash:  it.ItemIDHash,
+					PointerHash: it.PointerHash,
+				}
+			}
+			itemsLeft -= len(m.Items)
+		} else {
+			itemsLeft--
+		}
+		if err := t.reconcileOneRun(ctx, &v, stats); err != nil {
+			saveRunCursorAt(i - 1)
+			return err
+		}
+	}
+	if !stoppedEarly {
+		if res.HasMore {
+			t.recon.coldRunHasCursor = res.HasNextCursor
+			t.recon.coldRunAfterGID = res.NextAfterGroupID
+			t.recon.coldRunHasEpochCursor = res.HasNextEpochCursor
+			t.recon.coldRunBeforeEpoch = res.NextBeforeEpoch
+			t.recon.coldRunCursorMaxValid = maxValid
+			t.recon.coldRunCursorAborted = aborted
+		} else {
+			t.recon.coldRunHasCursor = false
+			t.recon.coldRunAfterGID = [16]byte{}
+			t.recon.coldRunHasEpochCursor = false
+			t.recon.coldRunBeforeEpoch = 0
+			t.recon.coldRunCursorMaxValid = 0
+			t.recon.coldRunCursorAborted = nil
+		}
+	}
+	return nil
 }
 
 func (t *Table) reconcileOneRun(ctx context.Context, v *reconcileRunView, stats *ReconcileStats) error {
@@ -918,13 +1046,39 @@ func (t *Table) confirmFinalizeState(groupID [16]byte) (reconcileRunView, bool, 
 	cur, tracked := t.runs.reconcileRunState(groupID)
 	inMem := t.finalizeInMemory(groupID)
 	t.cmu.Unlock()
+	if !tracked && t.coldIdx != nil && t.evictedRunCount.Load() > 0 {
+		maxValid, aborted := t.coldIdxReadState()
+		meta, ok, err := t.coldIdx.GetColdRun(groupID, maxValid, aborted)
+		if err != nil {
+			return reconcileRunView{}, false, err
+		}
+		if ok {
+			tracked = true
+			cur = reconcileRunView{
+				GroupID:         meta.GroupID,
+				Scope:           meta.Scope,
+				FinalizeOnEmpty: meta.FinalizeOnEmpty,
+				Finalizing:      meta.Finalizing,
+				NormalJobs:      meta.NormalJobs,
+			}
+		}
+	}
 	if !tracked {
 		return reconcileRunView{}, true, nil
 	}
 	if inMem {
 		return cur, true, nil
 	}
-	_, _, ok, err := t.lookupLiveColdItemErr(queue.FinalizeItemKey(groupID))
+	fKey := queue.FinalizeItemKey(groupID)
+	if t.coldIdx != nil && t.evictedPendingFinCount.Load() > 0 {
+		maxValid, aborted := t.coldIdxReadState()
+		if _, ok, err := t.coldIdx.GetColdPendingFinalizeByItemKey(fKey, maxValid, aborted); err != nil {
+			return cur, false, err
+		} else if ok {
+			return cur, true, nil
+		}
+	}
+	_, _, ok, err := t.lookupLiveColdItemErr(fKey)
 	return cur, ok, err
 }
 
@@ -941,6 +1095,19 @@ func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, s
 		}
 	}
 	t.coldGateMu.Lock()
+	if t.stagedRunCancelEpochLoad() != 0 || t.partialApplyLSNAtomic.Load() != 0 {
+		t.coldGateMu.Unlock()
+		return nil
+	}
+	if !t.runs.isTracked(v.GroupID) && t.coldIdx != nil && t.evictedRunCount.Load() > 0 {
+		if _, hErr := t.hydrateColdRunsUnderColdGateLocked([][16]byte{v.GroupID}, nil); hErr != nil {
+			t.coldGateMu.Unlock()
+			if errors.Is(hErr, errColdRunWideCancelActive) {
+				return nil
+			}
+			return hErr
+		}
+	}
 	t.cmu.Lock()
 	if st != nil {
 		st.mu.Lock()
@@ -1075,9 +1242,22 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 			}
 		}
 		if idx == queue.StripeCount-1 {
-			t.recon.scanCount += int64(t.pendingFinalizes.Len())
+			t.recon.scanCount += int64(t.PendingFinalizeCount())
 			if pe, ok := t.pendingFinalizes.PeekFront(); ok && pe.AtMS > 0 && (t.recon.scanOldestMS == 0 || pe.AtMS < t.recon.scanOldestMS) {
 				t.recon.scanOldestMS = pe.AtMS
+			}
+			if t.coldIdx != nil && t.evictedPendingFinCount.Load() > 0 {
+				mv, ab := t.coldIdxReadState()
+				if fRes, fErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+					Limit:           64,
+					MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+				}, mv, ab); fErr == nil {
+					for _, pf := range fRes.Entries {
+						if pf.AtMS > 0 && (t.recon.scanOldestMS == 0 || pf.AtMS < t.recon.scanOldestMS) {
+							t.recon.scanOldestMS = pf.AtMS
+						}
+					}
+				}
 			}
 			t.recon.queuedFinalize.Store(t.recon.scanCount)
 			t.recon.oldestQueuedFinalizeAtMS.Store(t.recon.scanOldestMS)
@@ -1118,44 +1298,173 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 	if t.pendingFinalizes.Len() == 0 {
 		t.recon.pendingFinCursor = [16]byte{}
 		t.recon.hasPendingFinCursor = false
+	} else if stats.TotalStaged() < opts.MaxRepairs {
+		page, nextGID, hasMore := t.pendingFinalizes.SnapshotPage(
+			t.recon.pendingFinCursor,
+			t.recon.hasPendingFinCursor,
+			opts.MaxItems,
+		)
+		if len(page) == 0 {
+			t.recon.pendingFinCursor = [16]byte{}
+			t.recon.hasPendingFinCursor = false
+		} else {
+			stoppedEarly := false
+			for j, pe := range page {
+				if stats.TotalStaged() >= opts.MaxRepairs {
+					if j > 0 {
+						t.recon.pendingFinCursor = page[j-1].GroupID
+						t.recon.hasPendingFinCursor = true
+					}
+					stoppedEarly = true
+					break
+				}
+				if t.runs.isTracked(pe.GroupID) {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					if j > 0 {
+						t.recon.pendingFinCursor = page[j-1].GroupID
+						t.recon.hasPendingFinCursor = true
+					}
+					return err
+				}
+				t.cmu.Lock()
+				orphan := !t.runs.isTracked(pe.GroupID) && t.finalizeInMemory(pe.GroupID)
+				t.cmu.Unlock()
+				if !orphan {
+					continue
+				}
+				t.recon.found[ReconcileKindRetrackFinalize].Add(1)
+				stats.Staged[ReconcileKindRetrackFinalize]++
+				if err := t.stageReconcileRecord(ctx, Mutation{
+					Op:            OpReconcileRun,
+					ReconcileKind: ReconcileKindRetrackFinalize,
+					GroupID:       pe.GroupID,
+					Pointer:       queue.FinalizePointer(pe.Scope),
+					NowMS:         t.stampedNowMS(),
+				}); err != nil {
+					if j > 0 {
+						t.recon.pendingFinCursor = page[j-1].GroupID
+						t.recon.hasPendingFinCursor = true
+					}
+					return err
+				}
+			}
+			if !stoppedEarly {
+				if hasMore {
+					t.recon.pendingFinCursor = nextGID
+					t.recon.hasPendingFinCursor = true
+				} else {
+					t.recon.pendingFinCursor = [16]byte{}
+					t.recon.hasPendingFinCursor = false
+				}
+			}
+		}
+	}
+
+	// Walk spilled ColdIndex ('f') pending finalizes in bounded cursored pages
+	// with explicit MaxPhysicalKeys to detect any orphaned spilled finalize jobs.
+	if t.coldIdx == nil || t.evictedPendingFinCount.Load() == 0 {
+		t.recon.coldFinHasCursor = false
+		t.recon.coldFinAfterLSN = 0
+		t.recon.coldFinAfterGID = [16]byte{}
+		t.recon.coldFinHasEpochCursor = false
+		t.recon.coldFinBeforeEpoch = 0
+		t.recon.coldFinCursorMaxValid = 0
+		t.recon.coldFinCursorAborted = nil
 		return nil
 	}
 	if stats.TotalStaged() >= opts.MaxRepairs {
 		return nil
 	}
-	page, nextGID, hasMore := t.pendingFinalizes.SnapshotPage(
-		t.recon.pendingFinCursor,
-		t.recon.hasPendingFinCursor,
-		opts.MaxItems,
-	)
-	if len(page) == 0 {
-		t.recon.pendingFinCursor = [16]byte{}
-		t.recon.hasPendingFinCursor = false
-		return nil
+	maxValid, aborted := t.coldIdxReadState()
+	if t.recon.coldFinHasEpochCursor &&
+		(t.recon.coldFinCursorMaxValid != maxValid || !epochRangesEqual(t.recon.coldFinCursorAborted, aborted)) {
+		t.recon.coldFinHasEpochCursor = false
+		t.recon.coldFinBeforeEpoch = 0
 	}
-	stoppedEarly := false
-	for j, pe := range page {
+	cRes, cErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+		HasCursor:       t.recon.coldFinHasCursor,
+		AfterEnqueueLSN: t.recon.coldFinAfterLSN,
+		AfterGroupID:    t.recon.coldFinAfterGID,
+		HasEpochCursor:  t.recon.coldFinHasEpochCursor,
+		BeforeEpoch:     t.recon.coldFinBeforeEpoch,
+		Limit:           opts.MaxItems,
+		MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+	}, maxValid, aborted)
+	if cErr != nil {
+		if t.closed.Load() && errors.Is(cErr, ErrColdIndexClosed) {
+			return queue.ErrClosed
+		}
+		return cErr
+	}
+	saveFinCursorAt := func(lastIdx int) {
+		if lastIdx >= 0 {
+			t.recon.coldFinHasCursor = true
+			t.recon.coldFinAfterLSN = cRes.Entries[lastIdx].EnqueueLSN
+			t.recon.coldFinAfterGID = cRes.Entries[lastIdx].GroupID
+			t.recon.coldFinHasEpochCursor = false
+			t.recon.coldFinBeforeEpoch = 0
+			t.recon.coldFinCursorMaxValid = maxValid
+			t.recon.coldFinCursorAborted = aborted
+		}
+	}
+	coldStoppedEarly := false
+	for j, pf := range cRes.Entries {
 		if stats.TotalStaged() >= opts.MaxRepairs {
-			if j > 0 {
-				t.recon.pendingFinCursor = page[j-1].GroupID
-				t.recon.hasPendingFinCursor = true
-			}
-			stoppedEarly = true
+			saveFinCursorAt(j - 1)
+			coldStoppedEarly = true
 			break
 		}
-		if t.runs.isTracked(pe.GroupID) {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
-			if j > 0 {
-				t.recon.pendingFinCursor = page[j-1].GroupID
-				t.recon.hasPendingFinCursor = true
-			}
+			saveFinCursorAt(j - 1)
 			return err
 		}
+		resp, _, _, iErr := t.inspectRunWithSeqlock([16]byte{}, pf.GroupID)
+		if iErr != nil {
+			saveFinCursorAt(j - 1)
+			return iErr
+		}
+		if resp.Tracked {
+			continue
+		}
+		// Re-verify under coldGateMu -> cmu (releasing cmu before ColdIndex I/O)
+		// that the run is absent from both DRAM and ColdIndex 't' AND that its
+		// finalize job is still live in DRAM or ColdIndex 'k'.
+		t.coldGateMu.Lock()
 		t.cmu.Lock()
-		orphan := !t.runs.isTracked(pe.GroupID) && t.finalizeInMemory(pe.GroupID)
+		resTracked := t.runs.isTracked(pf.GroupID)
+		inMem := t.finalizeInMemory(pf.GroupID)
 		t.cmu.Unlock()
+		orphan := false
+		var verifyErr error
+		if !resTracked {
+			mv, ab := t.coldIdxReadState()
+			var coldTracked bool
+			if t.evictedRunCount.Load() > 0 {
+				_, coldTracked, verifyErr = t.coldIdx.GetColdRun(pf.GroupID, mv, ab)
+			}
+			if verifyErr == nil && !coldTracked {
+				if inMem {
+					orphan = true
+				} else if t.evictedPendingFinCount.Load() > 0 {
+					_, inColdK, kErr := t.coldIdx.GetColdPendingFinalizeByItemKey(queue.FinalizeItemKey(pf.GroupID), mv, ab)
+					if kErr != nil {
+						verifyErr = kErr
+					} else if inColdK {
+						orphan = true
+					}
+				}
+			}
+		}
+		t.coldGateMu.Unlock()
+		if verifyErr != nil {
+			saveFinCursorAt(j - 1)
+			if t.closed.Load() && errors.Is(verifyErr, ErrColdIndexClosed) {
+				return queue.ErrClosed
+			}
+			return verifyErr
+		}
 		if !orphan {
 			continue
 		}
@@ -1164,24 +1473,31 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 		if err := t.stageReconcileRecord(ctx, Mutation{
 			Op:            OpReconcileRun,
 			ReconcileKind: ReconcileKindRetrackFinalize,
-			GroupID:       pe.GroupID,
-			Pointer:       queue.FinalizePointer(pe.Scope),
+			GroupID:       pf.GroupID,
+			Pointer:       queue.FinalizePointer(pf.Scope),
 			NowMS:         t.stampedNowMS(),
 		}); err != nil {
-			if j > 0 {
-				t.recon.pendingFinCursor = page[j-1].GroupID
-				t.recon.hasPendingFinCursor = true
-			}
+			saveFinCursorAt(j - 1)
 			return err
 		}
 	}
-	if !stoppedEarly {
-		if hasMore {
-			t.recon.pendingFinCursor = nextGID
-			t.recon.hasPendingFinCursor = true
+	if !coldStoppedEarly {
+		if cRes.HasMore {
+			t.recon.coldFinHasCursor = cRes.HasNextCursor
+			t.recon.coldFinAfterLSN = cRes.NextAfterEnqueueLSN
+			t.recon.coldFinAfterGID = cRes.NextAfterGroupID
+			t.recon.coldFinHasEpochCursor = cRes.HasNextEpochCursor
+			t.recon.coldFinBeforeEpoch = cRes.NextBeforeEpoch
+			t.recon.coldFinCursorMaxValid = maxValid
+			t.recon.coldFinCursorAborted = aborted
 		} else {
-			t.recon.pendingFinCursor = [16]byte{}
-			t.recon.hasPendingFinCursor = false
+			t.recon.coldFinHasCursor = false
+			t.recon.coldFinAfterLSN = 0
+			t.recon.coldFinAfterGID = [16]byte{}
+			t.recon.coldFinHasEpochCursor = false
+			t.recon.coldFinBeforeEpoch = 0
+			t.recon.coldFinCursorMaxValid = 0
+			t.recon.coldFinCursorAborted = nil
 		}
 	}
 	return nil
@@ -1257,9 +1573,19 @@ func (t *Table) reconcileSuspects(ctx context.Context, opts ReconcileOptions, st
 		t.recon.suspectMu.Lock()
 		delete(t.recon.suspects, gid)
 		t.recon.suspectMu.Unlock()
-		v, ok := t.runs.reconcileRunState(gid)
-		if !ok || !v.FinalizeOnEmpty {
+		resp, foe, scope, iErr := t.inspectRunWithSeqlock([16]byte{}, gid)
+		if iErr != nil {
+			return iErr
+		}
+		if !resp.Tracked || !foe {
 			continue
+		}
+		v := reconcileRunView{
+			GroupID:         gid,
+			Scope:           scope,
+			FinalizeOnEmpty: true,
+			Finalizing:      resp.Finalizing,
+			NormalJobs:      resp.NormalJobs,
 		}
 		if err := t.reconcileAddMissingRun(ctx, &v, stats); err != nil {
 			return err
@@ -1331,8 +1657,36 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 			HasPtr:  true,
 		})
 	}
-	missing := t.runs.notCountedUnder(groupID, live)
+	residentTracked := t.runs.isTracked(groupID)
+	var missing []reconcileAdd
+	if residentTracked {
+		missing = t.runs.notCountedUnder(groupID, live)
+	}
 	t.cmu.Unlock()
+
+	var coldCounted map[queue.ItemKey]struct{}
+	if !residentTracked {
+		if t.coldIdx == nil || t.evictedRunCount.Load() == 0 {
+			return nil, nil
+		}
+		maxValid, aborted := t.coldIdxReadState()
+		meta, ok, err := t.coldIdx.GetColdRun(groupID, maxValid, aborted)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, nil
+		}
+		coldCounted = make(map[queue.ItemKey]struct{}, len(meta.Items))
+		for _, it := range meta.Items {
+			coldCounted[it.ItemIDHash] = struct{}{}
+		}
+		for _, a := range live {
+			if _, counted := coldCounted[a.Key]; !counted {
+				missing = append(missing, a)
+			}
+		}
+	}
 
 	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
 		return missing, nil
@@ -1368,7 +1722,15 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 			HasPtr:  true,
 		})
 	}
-	return append(missing, t.runs.notCountedUnder(groupID, cold)...), nil
+	if residentTracked {
+		return append(missing, t.runs.notCountedUnder(groupID, cold)...), nil
+	}
+	for _, a := range cold {
+		if _, counted := coldCounted[a.Key]; !counted {
+			missing = append(missing, a)
+		}
+	}
+	return missing, nil
 }
 
 // reconcileAddMissingRun stages ReconcileKindAddMissing records for the live
@@ -1417,6 +1779,19 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 		}
 	}
 	t.coldGateMu.Lock()
+	if t.stagedRunCancelEpochLoad() != 0 || t.partialApplyLSNAtomic.Load() != 0 {
+		t.coldGateMu.Unlock()
+		return nil
+	}
+	if !t.runs.isTracked(v.GroupID) && t.coldIdx != nil && t.evictedRunCount.Load() > 0 {
+		if _, hErr := t.hydrateColdRunsUnderColdGateLocked([][16]byte{v.GroupID}, nil); hErr != nil {
+			t.coldGateMu.Unlock()
+			if errors.Is(hErr, errColdRunWideCancelActive) {
+				return nil
+			}
+			return hErr
+		}
+	}
 	t.cmu.Lock()
 	if st != nil {
 		st.mu.Lock()
@@ -1632,7 +2007,7 @@ func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	snap := t.runs.Snapshot()
+	snap := t.RunTrackerSnapshot()
 	tracked := make(map[[16]byte]struct{}, len(snap))
 	finalizingTracked := make(map[[16]byte]struct{})
 	for i := range snap {
@@ -1689,12 +2064,46 @@ func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 		}
 	}
 	pendF := t.pendingFinalizes.Snapshot()
+	pendSet := make(map[[16]byte]struct{}, len(pendF))
 	for _, pe := range pendF {
+		pendSet[pe.GroupID] = struct{}{}
 		if _, ok := finalizingTracked[pe.GroupID]; !ok {
 			add(fmt.Errorf("pending finalize job of run %x has no Finalizing tracked run", pe.GroupID))
 		}
 		if _, dup := matSet[pe.GroupID]; dup {
 			add(fmt.Errorf("run %x has finalize job in both materialized queue and pendingFinalizes", pe.GroupID))
+		}
+	}
+	if t.coldIdx != nil && t.evictedPendingFinCount.Load() > 0 {
+		maxValid, aborted := t.coldIdxReadState()
+		coldPend, err := t.listAllColdPendingFinalizes(maxValid, aborted)
+		if err != nil {
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return queue.ErrClosed
+			}
+			return err
+		}
+		if int64(len(coldPend)) != t.evictedPendingFinCount.Load() {
+			add(fmt.Errorf("evictedPendingFinCount=%d != cold pending finalizes=%d", t.evictedPendingFinCount.Load(), len(coldPend)))
+		}
+		coldPendSet := make(map[[16]byte]struct{}, len(coldPend))
+		for _, pf := range coldPend {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, dup := coldPendSet[pf.GroupID]; dup {
+				add(fmt.Errorf("cold pending finalizes contains duplicate run %x", pf.GroupID))
+			}
+			coldPendSet[pf.GroupID] = struct{}{}
+			if _, ok := finalizingTracked[pf.GroupID]; !ok {
+				add(fmt.Errorf("cold pending finalize job of run %x has no Finalizing tracked run", pf.GroupID))
+			}
+			if _, dup := matSet[pf.GroupID]; dup {
+				add(fmt.Errorf("run %x has finalize job in both materialized queue and cold pending finalizes", pf.GroupID))
+			}
+			if _, dup := pendSet[pf.GroupID]; dup {
+				add(fmt.Errorf("run %x has finalize job in both DRAM pendingFinalizes and cold pending finalizes", pf.GroupID))
+			}
 		}
 	}
 	wantFinBytes := int64(len(matF)) * finalizeArenaAllocBytes()

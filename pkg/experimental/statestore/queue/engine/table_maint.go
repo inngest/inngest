@@ -322,7 +322,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	if t.HasMaterializablePendingFinalizes() {
 		_, _ = t.MaterializePendingFinalizes(256)
 	}
-	if t.cold == nil {
+	if t.cold == nil && t.coldIdx == nil {
 		return ColdMaintStats{
 			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),
 		}, nil
@@ -915,17 +915,49 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		}
 	}
 
-	// 4. O(1) unscrubbed drop clearance when cold is completely empty BOTH now
-	//    AND at the latest durable 0x13 checkpoint cut (t.ckptColdItemCount == 0).
+	// 3c. Bounded cold run eviction, pending-finalize spill, and deferred
+	//     ColdRunDeleteKeys drain (capped at committedSpillEpoch).
+	if t.coldIdx != nil && ctx.Err() == nil {
+		if t.coldRunEvictionEnabled {
+			if _, evErr := t.evictEligibleColdRunsUnderColdGateLocked(t.coldRunEvictBatchSize); evErr != nil {
+				recordErr(evErr)
+				if !(t.closed.Load() && errors.Is(evErr, ErrColdIndexClosed)) {
+					t.recordColdIdxRetryErr(evErr)
+				}
+			}
+			if _, spErr := t.spillPendingFinalizesUnderColdGateLocked(t.coldRunEvictBatchSize); spErr != nil {
+				recordErr(spErr)
+				if !(t.closed.Load() && errors.Is(spErr, ErrColdIndexClosed)) {
+					t.recordColdIdxRetryErr(spErr)
+				}
+			}
+		}
+		if cEp := t.committedSpillEpoch.Load(); cEp > 0 {
+			t.drainPendingRunIdxDeletesUpToLocked(cEp)
+		}
+	}
+
+	// 4. O(1) unscrubbed drop clearance when cold items, evicted tracked runs,
+	//    and spilled pending finalizes are all completely empty BOTH now AND at
+	//    the latest durable 0x13 checkpoint cut, with no staged wide-cancel epoch.
 	//    Never abort epochs <= committedSpillEpoch while the durable 0x13 cut
-	//    still references live cold items, and abort through max(curEpoch,
-	//    maxStagedEpoch) so failed staged epochs > curEpoch stay invisible.
-	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 && t.ckptColdItemCount == 0 && t.coldItemCount.Load() == 0 && t.cold.Stats().LiveItems == 0 && t.checkpointLSN.Load() >= dropLSN {
+	//    still references live cold items, runs, or pending finalizes, and abort
+	//    through max(curEpoch, maxStagedEpoch) so failed staged epochs stay invisible.
+	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 &&
+		t.ckptColdItemCount == 0 &&
+		t.coldItemCount.Load() == 0 &&
+		(t.cold == nil || t.cold.Stats().LiveItems == 0) &&
+		t.evictedRunCount.Load() == 0 &&
+		t.evictedPendingFinCount.Load() == 0 &&
+		t.ckptEvictedRunCount == 0 &&
+		t.ckptEvictedPendingFinCount == 0 &&
+		t.stagedRunCancelEpochLoad() == 0 &&
+		t.checkpointLSN.Load() >= dropLSN {
 		maxEp := max(t.currentSpillEpoch.Load(), t.maxStagedEpoch)
 		if maxEp > 0 {
 			t.setColdIdxAborted([]EpochRange{{From: 1, To: maxEp}})
 			nextEp := t.allocStagedEpochLocked()
-			t.currentSpillEpoch.Store(nextEp)
+			t.setCurrentSpillEpoch(nextEp)
 		}
 		t.unscrubbedDropLSN.CompareAndSwap(dropLSN, 0)
 		t.resetColdScrubLocked()
@@ -933,14 +965,14 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	// 4b. Cursor-resumable ColdIndex background scrub pass (under coldGateMu,
 	//     off cmu) to physically reclaim dead keys (from DropPointerFIFO /
-	//     BulkCancel, aborted epochs, committed MarkDeleted markers, and
-	//     superseded 'h'/'p' pointer-metadata versions), clear
-	//     unscrubbedDropLSN, and prune scrubbed abortedEpochs even while other
-	//     cold items stay live.
+	//     BulkCancel, aborted epochs, committed MarkDeleted markers, superseded
+	//     'h'/'p' pointer-metadata versions, and retired 't'/'u'/'l'/'f'/'k'
+	//     run-tracker versions), clear unscrubbedDropLSN, and prune scrubbed
+	//     abortedEpochs even while other cold state stays live.
 	if t.coldIdx != nil && ctx.Err() == nil {
 		if !t.coldScrubActive {
 			committedEpoch := t.committedSpillEpoch.Load()
-			_, aborted := t.coldIdxReadState()
+			aborted := t.coldIdxRawAbortedState()
 			dropLSN := t.unscrubbedDropLSN.Load()
 			ckptLSN := t.checkpointLSN.Load()
 			// Never evaluate isDead above ckptLSN: on power loss before the next
@@ -951,7 +983,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			canScrubAborted := hasAbortedUpTo(aborted, committedEpoch)
 			ptrVerSeq := t.coldPtrVersionWriteSeq.Load()
 			canScrubPtrVersions := ptrVerSeq >= t.coldPtrVersionScrubbedSeq+coldPtrVersionScrubThreshold
-			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted || canScrubPtrVersions) {
+			runVerSeq := t.coldRunVersionWriteSeq.Load()
+			canScrubRunVersions := runVerSeq >= t.coldRunVersionScrubbedSeq+coldPtrVersionScrubThreshold
+			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted || canScrubPtrVersions || canScrubRunVersions) {
 				t.coldScrubActive = true
 				t.coldScrubDeferred = false
 				if canScrubDrop {
@@ -967,6 +1001,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				// moves a pointer to Pebble never mixes liveness views.
 				t.coldScrubCkptLivePtrs = t.ckptLiveColdPtrs
 				t.coldScrubStartPtrVerSeq = ptrVerSeq
+				t.coldScrubStartRunVerSeq = runVerSeq
 				if len(aborted) > 0 {
 					t.coldScrubAborted = append([]EpochRange(nil), aborted...)
 				} else {
@@ -1066,10 +1101,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 						if !t.coldScrubDeferred && t.coldScrubStartPtrVerSeq > t.coldPtrVersionScrubbedSeq {
 							t.coldPtrVersionScrubbedSeq = t.coldScrubStartPtrVerSeq
 						}
+						if !t.coldScrubDeferred && t.coldScrubStartRunVerSeq > t.coldRunVersionScrubbedSeq {
+							t.coldRunVersionScrubbedSeq = t.coldScrubStartRunVerSeq
+						}
 						if len(t.coldScrubAborted) > 0 {
-							_, curAborted := t.coldIdxReadState()
-							pruned := subtractAbortedEpochsUpTo(curAborted, t.coldScrubAborted, t.coldScrubMaxEpoch)
-							t.setColdIdxAborted(pruned)
+							t.pruneAbortedEpochsUpToLocked(t.coldScrubAborted, t.coldScrubMaxEpoch)
 						}
 						t.resetColdScrubLocked()
 						stats.ColdIdxScrubPasses++

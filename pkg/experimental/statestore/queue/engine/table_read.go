@@ -26,9 +26,23 @@ func (t *Table) ResolvePriority(ptr queue.PointerKey) uint16 {
 }
 
 // GetSingletonRunID returns the GroupID currently holding the singleton lock
-// (scopeL4, keyHash), or (zero, false) if not held.
-func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool) {
-	return t.runs.GetRunID(singletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash})
+// (scopeL4, keyHash) across resident t.runs and ColdIndex ('l'), or (zero, false, nil)
+// if not held. ColdIndex read errors are surfaced directly.
+func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
+	if t.closed.Load() {
+		return [16]byte{}, false, queue.ErrClosed
+	}
+	return t.readColdSingletonWithSeqlock(scopeL4, keyHash)
+}
+
+// InspectRunErr returns the exact WAL-tracked run membership state for groupID
+// across resident t.runs and ColdIndex ('t'), surfacing ColdIndex read errors.
+func (t *Table) InspectRunErr(scopeL4, groupID [16]byte) (queue.InspectRunResp, error) {
+	if t.closed.Load() {
+		return queue.InspectRunResp{}, queue.ErrClosed
+	}
+	resp, _, _, err := t.inspectRunWithSeqlock(scopeL4, groupID)
+	return resp, err
 }
 
 // InspectRun returns the exact WAL-tracked run membership state for groupID
@@ -36,32 +50,44 @@ func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool) {
 // Tracked false for a run it cannot see.  RPC handlers and finalize callers use
 // InspectTrackedRun.
 func (t *Table) InspectRun(scopeL4, groupID [16]byte) queue.InspectRunResp {
-	return t.runs.InspectRun(scopeL4, groupID)
+	resp, _ := t.InspectRunErr(scopeL4, groupID)
+	return resp
 }
 
-// InspectTrackedRun returns the tracked state of groupID.  it returns
-// ErrRunNotTracked when groupID is not tracked, or is tracked under an L4 other
-// than a non-zero scopeL4.  for a FinalizeOnEmpty run it also lists the run's
-// live jobs in every tier, cold storage included.  when the run tracker does
-// not count one of them it returns ErrRunTrackerUndercount and queues the run
-// for the reconcile pass, so the finalize job retries and never finalizes a
-// run that still has jobs.  a cold index read error is returned.
+// InspectTrackedRun returns the tracked state of groupID across resident t.runs
+// and ColdIndex ('t').  it returns ErrRunNotTracked when groupID is not tracked,
+// or is tracked under an L4 other than a non-zero scopeL4.  for a
+// FinalizeOnEmpty run it also lists the run's live jobs in every tier, cold
+// storage included.  when the run tracker does not count one of them it returns
+// ErrRunTrackerUndercount and queues the run for the reconcile pass, so the
+// finalize job retries and never finalizes a run that still has jobs.  a cold
+// index read error is returned.
 func (t *Table) InspectTrackedRun(scopeL4, groupID [16]byte) (queue.InspectRunResp, error) {
-	if !t.runs.InspectRun(scopeL4, groupID).Tracked {
+	if t.closed.Load() {
+		return queue.InspectRunResp{}, queue.ErrClosed
+	}
+	resp, checkFOE, runScope, err := t.inspectRunWithSeqlock(scopeL4, groupID)
+	if err != nil {
+		return queue.InspectRunResp{}, err
+	}
+	if !resp.Tracked {
 		return queue.InspectRunResp{}, queue.ErrRunNotTracked
 	}
-	if v, ok := t.runs.reconcileRunState(groupID); ok && v.FinalizeOnEmpty {
-		missing, err := t.uncountedRunJobs(groupID, v.Scope.L4)
-		if err != nil {
-			return queue.InspectRunResp{}, fmt.Errorf("statestore/queue: list live jobs of run %x: %w", groupID, err)
+	if checkFOE {
+		missing, uErr := t.uncountedRunJobs(groupID, runScope.L4)
+		if uErr != nil {
+			return queue.InspectRunResp{}, fmt.Errorf("statestore/queue: list live jobs of run %x: %w", groupID, uErr)
 		}
 		if len(missing) > 0 {
 			t.recon.undercounts.Add(1)
-			t.noteUndercountSuspect(groupID, v.Scope.L4)
+			t.noteUndercountSuspect(groupID, runScope.L4)
 			return queue.InspectRunResp{}, fmt.Errorf("%w: run %x has %d live jobs that the run tracker does not count", ErrRunTrackerUndercount, groupID, len(missing))
 		}
 	}
-	resp := t.runs.InspectRun(scopeL4, groupID)
+	resp, _, _, err = t.inspectRunWithSeqlock(scopeL4, groupID)
+	if err != nil {
+		return queue.InspectRunResp{}, err
+	}
 	if !resp.Tracked {
 		return queue.InspectRunResp{}, queue.ErrRunNotTracked
 	}
@@ -69,15 +95,89 @@ func (t *Table) InspectTrackedRun(scopeL4, groupID [16]byte) (queue.InspectRunRe
 }
 
 // SingletonSnapshot returns a deterministically sorted snapshot of all active
-// singleton locks and their tracked items (for tests and parity verification).
+// singleton locks and their tracked items across resident t.runs and ColdIndex
+// ('t') (for tests and parity verification).
 func (t *Table) SingletonSnapshot() []SingletonSnapshotEntry {
-	return t.runs.SingletonSnapshot()
+	if t.coldIdx == nil {
+		return t.runs.SingletonSnapshot()
+	}
+	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
+		seq1 := t.runOwnerSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		res := t.runs.SingletonSnapshot()
+		if t.evictedRunCount.Load() == 0 {
+			if t.runOwnerSeq.Load() == seq1 {
+				return res
+			}
+			continue
+		}
+		maxValid, aborted := t.coldIdxReadState()
+		evicted, err := t.listAllColdRuns(maxValid, aborted)
+		if err != nil {
+			return res
+		}
+		if t.runOwnerSeq.Load() == seq1 {
+			return mergeSingletonSnapshots(res, evicted)
+		}
+	}
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	res := t.runs.SingletonSnapshot()
+	if t.evictedRunCount.Load() == 0 {
+		return res
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	evicted, err := t.listAllColdRuns(maxValid, aborted)
+	if err != nil {
+		return res
+	}
+	return mergeSingletonSnapshots(res, evicted)
 }
 
 // RunTrackerSnapshot returns a deterministically sorted lossless snapshot of
-// all tracked runs (FinalizeOnEmpty, Finalizing, and singleton locks).
+// all tracked runs (FinalizeOnEmpty, Finalizing, and singleton locks) across
+// resident t.runs and ColdIndex ('t').
 func (t *Table) RunTrackerSnapshot() []RunTrackerSnapshotEntry {
-	return t.runs.Snapshot()
+	if t.coldIdx == nil {
+		return t.runs.Snapshot()
+	}
+	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
+		seq1 := t.runOwnerSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		res := t.runs.Snapshot()
+		if t.evictedRunCount.Load() == 0 {
+			if t.runOwnerSeq.Load() == seq1 {
+				return res
+			}
+			continue
+		}
+		maxValid, aborted := t.coldIdxReadState()
+		evicted, err := t.listAllColdRuns(maxValid, aborted)
+		if err != nil {
+			return res
+		}
+		if t.runOwnerSeq.Load() == seq1 {
+			return mergeRunTrackerSnapshots(res, evicted)
+		}
+	}
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	res := t.runs.Snapshot()
+	if t.evictedRunCount.Load() == 0 {
+		return res
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	evicted, err := t.listAllColdRuns(maxValid, aborted)
+	if err != nil {
+		return res
+	}
+	return mergeRunTrackerSnapshots(res, evicted)
 }
 
 // VerifySingletonInvariants verifies the run tracker's bijection, DLL,
@@ -87,11 +187,32 @@ func (t *Table) VerifySingletonInvariants() error {
 }
 
 // VerifyRunTrackerInvariants verifies runTracker slab/DLL/lock invariants,
-// pendingFinalizeQueue bijection, finalizing-run conservation
-// (finalizingRuns == hotF + l0F + inProgF + pendingF), disjointness between
-// materialized F jobs and pendingFinalizes, and exact finalize pool byte
-// accounting.
+// pendingFinalizeQueue bijection, evicted ColdIndex ('t'/'f'/'k') conservation
+// and digest parity, finalizing-run conservation
+// (finalizingRuns == hotF + l0F + inProgF + dramPendingF + coldPendingF),
+// disjointness between materialized F jobs and pendingFinalizes, and exact
+// finalize pool byte accounting.
 func (t *Table) VerifyRunTrackerInvariants() error {
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+
+	var (
+		coldRuns    []ColdRunMeta
+		coldPending []ColdPendingFinalize
+	)
+	if t.coldIdx != nil && (t.evictedRunCount.Load() > 0 || t.evictedPendingFinCount.Load() > 0) {
+		maxValid, aborted := t.coldIdxReadState()
+		var err error
+		coldRuns, err = t.listAllColdRuns(maxValid, aborted)
+		if err != nil {
+			return fmt.Errorf("list cold runs: %w", err)
+		}
+		coldPending, err = t.listAllColdPendingFinalizes(maxValid, aborted)
+		if err != nil {
+			return fmt.Errorf("list cold pending finalizes: %w", err)
+		}
+	}
+
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
 
@@ -223,6 +344,84 @@ func (t *Table) VerifyRunTrackerInvariants() error {
 	}
 	if got := t.hotFinMinAtMS.Load(); got != minHotFinAtMS {
 		return fmt.Errorf("hotFinMinAtMS=%d != actual=%d", got, minHotFinAtMS)
+	}
+
+	// Verify evicted ColdIndex ('t'/'f'/'k') conservation, disjointness, and digest parity.
+	evSt := t.runs.evictedState()
+	if got := t.evictedRunCount.Load(); got != evSt.RunCount {
+		return fmt.Errorf("table.evictedRunCount=%d != runs.evictedRunCount=%d", got, evSt.RunCount)
+	}
+	if t.coldIdx != nil && (evSt.RunCount > 0 || t.evictedPendingFinCount.Load() > 0) {
+		var (
+			actualRuns, actualItems, actualFOE, actualUnfin, actualLocks int64
+			actualDigest                                                 trackerDigest
+		)
+		evFinRuns := make(map[[16]byte]bool)
+		evLocks := make(map[singletonLockKey][16]byte)
+		for i := range coldRuns {
+			m := &coldRuns[i]
+			if t.runs.isTracked(m.GroupID) {
+				return fmt.Errorf("run %x exists in both resident runTracker and ColdIndex", m.GroupID)
+			}
+			actualRuns++
+			actualItems += int64(len(m.Items))
+			if m.FinalizeOnEmpty {
+				actualFOE++
+				if !m.Finalizing {
+					actualUnfin++
+				} else {
+					evFinRuns[m.GroupID] = m.PendingFinalize
+				}
+			}
+			if m.HasSingleton {
+				actualLocks++
+				lk := singletonLockKey{ScopeL4: m.Scope.L4, KeyHash: m.SingletonKey}
+				if t.runs.hasResidentLock(lk) {
+					return fmt.Errorf("singleton lock (%x,%x) held in both resident and evicted runs", lk.ScopeL4, lk.KeyHash)
+				}
+				if prev, dup := evLocks[lk]; dup {
+					return fmt.Errorf("singleton lock (%x,%x) held by two evicted runs %x and %x", lk.ScopeL4, lk.KeyHash, prev, m.GroupID)
+				}
+				evLocks[lk] = m.GroupID
+			}
+			actualDigest.add(coldRunDigest(m))
+		}
+		if actualRuns != evSt.RunCount ||
+			actualItems != evSt.RunItemCount ||
+			actualFOE != evSt.RunFOECount ||
+			actualUnfin != evSt.RunUnfinalizedCount ||
+			actualLocks != evSt.SingletonLockCount ||
+			actualDigest.bytes() != evSt.Digest {
+			return fmt.Errorf("evicted run accounting mismatch: actual(runs=%d items=%d foe=%d unfin=%d locks=%d digest=%x) != tracked(runs=%d items=%d foe=%d unfin=%d locks=%d digest=%x)",
+				actualRuns, actualItems, actualFOE, actualUnfin, actualLocks, actualDigest.bytes(),
+				evSt.RunCount, evSt.RunItemCount, evSt.RunFOECount, evSt.RunUnfinalizedCount, evSt.SingletonLockCount, evSt.Digest)
+		}
+		if int64(len(coldPending)) != t.evictedPendingFinCount.Load() {
+			return fmt.Errorf("evictedPendingFinCount=%d != actual ColdIndex 'f' count=%d",
+				t.evictedPendingFinCount.Load(), len(coldPending))
+		}
+		evPendSet := make(map[[16]byte]struct{}, len(coldPending))
+		for _, pf := range coldPending {
+			if _, dup := evPendSet[pf.GroupID]; dup {
+				return fmt.Errorf("ColdIndex pending finalize contains duplicate groupID %x", pf.GroupID)
+			}
+			evPendSet[pf.GroupID] = struct{}{}
+			if _, inMat := matSet[pf.GroupID]; inMat {
+				return fmt.Errorf("group %x is in both materialized queue and ColdIndex pending finalize", pf.GroupID)
+			}
+			if _, inDRAM := pendingSet[pf.GroupID]; inDRAM {
+				return fmt.Errorf("group %x is in both DRAM pendingFinalizes and ColdIndex pending finalize", pf.GroupID)
+			}
+			isPend, ok := evFinRuns[pf.GroupID]
+			if !ok || !isPend {
+				return fmt.Errorf("ColdIndex pending finalize %x lacks matching evicted Finalizing run", pf.GroupID)
+			}
+		}
+		for gid, isPend := range evFinRuns {
+			if _, ok := evPendSet[gid]; !ok || !isPend {
+				return fmt.Errorf("evicted Finalizing run %x lacks matching ColdIndex pending finalize", gid)
+			}
+		}
 	}
 	return nil
 }
@@ -488,6 +687,52 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 		// lockrank (QueueColdGate [17] < QueueCommit [18]).
 		unlockCMU()
 
+		if t.coldIdx != nil {
+			var (
+				coldPE PendingFinalizeEntry
+				coldOK bool
+				pErr   error
+			)
+			if coldGateHeld {
+				if t.evictedPendingFinCount.Load() > 0 {
+					maxValid, aborted := t.coldIdxReadState()
+					pf, ok, err := t.coldIdx.GetColdPendingFinalizeByItemKey(itemIDHash, maxValid, aborted)
+					if err != nil {
+						if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+							pErr = queue.ErrClosed
+						} else {
+							pErr = err
+						}
+					} else if ok {
+						coldPE = PendingFinalizeEntry{
+							GroupID:    pf.GroupID,
+							Scope:      pf.Scope,
+							EnqueueLSN: pf.EnqueueLSN,
+							AtMS:       pf.AtMS,
+						}
+						coldOK = true
+					}
+				}
+			} else {
+				coldPE, coldOK, pErr = t.lookupColdPendingFinalizeByItemKeyWithSeqlock(itemIDHash)
+			}
+			if pErr != nil {
+				return queue.StoredItem{}, 0, pErr
+			}
+			if coldOK {
+				return queue.StoredItem{
+					Pointer:    queue.FinalizePointer(coldPE.Scope),
+					ItemID:     queue.FinalizeItemID(coldPE.GroupID),
+					ItemIDHash: itemIDHash,
+					GroupID:    coldPE.GroupID,
+					AtMS:       coldPE.AtMS,
+					EnqueueLSN: coldPE.EnqueueLSN,
+					Flags:      queue.ItemFlagFinalize,
+					Location:   queue.ItemLocHot,
+				}, coldPE.EnqueueLSN, nil
+			}
+		}
+
 		ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(itemIDHash)
 		if coldErr != nil {
 			return queue.StoredItem{}, 0, coldErr
@@ -496,7 +741,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			// If a concurrent refill or finalize materialization/spill moved
 			// the item between tiers while we probed unlocked, retry before
 			// concluding ErrNotFound (attempt 4 serializes under cmu).
-			if attempt < 5 && (t.hasEverSpilled.Load() || t.pendingFinalizes.Len() > 0 || t.hotFinCount.Load() > 0 || t.inProgFinCount.Load() > 0) {
+			if attempt < 5 && (t.hasEverSpilled.Load() || t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0 || t.hotFinCount.Load() > 0 || t.inProgFinCount.Load() > 0) {
 				t.trackerMu.Lock()
 				moved := t.tracker.HasItem(itemIDHash)
 				if !moved {
@@ -778,49 +1023,121 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 	}
 	t.trackerMu.Unlock()
 
-	// 2b. Collect any matching pending finalize entries for FinalizePointer in
-	//     bounded pages so pendingFinalizes.mu is never held for an O(N) scan.
-	if queue.IsFinalizePointer(req.Pointer) && t.pendingFinalizes.Len() > 0 {
+	// 2b. Collect any matching pending finalize entries (DRAM pendingFinalizes
+	//     and spilled ColdIndex 'f' entries) for FinalizePointer in bounded
+	//     pages so pendingFinalizes.mu is never held for an O(N) scan.
+	if queue.IsFinalizePointer(req.Pointer) && (t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0) {
 		const pageSize = 256
-		maxPages := t.pendingFinalizes.Len()/pageSize + 4
 		var (
-			cursorGID  [16]byte
-			hasCursor  bool
 			pendingOut []PendingFinalizeEntry
 			trimLimit  = max(maxItems*2, 512)
 		)
-		for page := 0; page < maxPages; page++ {
-			entries, nextGID, hasMore := t.pendingFinalizes.SnapshotPointerPage(req.Pointer, cursorGID, hasCursor, pageSize)
-			for _, pe := range entries {
-				if queue.FinalizePointer(pe.Scope) != req.Pointer {
-					continue
-				}
-				fKey := queue.FinalizeItemKey(pe.GroupID)
-				if _, dup := seen[fKey]; dup {
-					continue
-				}
-				if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
-					continue
-				}
-				seen[fKey] = struct{}{}
-				pendingOut = append(pendingOut, pe)
-			}
-			if len(pendingOut) > trimLimit {
-				sort.Slice(pendingOut, func(i, j int) bool {
-					if pendingOut[i].AtMS != pendingOut[j].AtMS {
-						return pendingOut[i].AtMS < pendingOut[j].AtMS
+		if t.pendingFinalizes.Len() > 0 {
+			maxPages := t.pendingFinalizes.Len()/pageSize + 4
+			var (
+				cursorGID [16]byte
+				hasCursor bool
+			)
+			for page := 0; page < maxPages; page++ {
+				entries, nextGID, hasMore := t.pendingFinalizes.SnapshotPointerPage(req.Pointer, cursorGID, hasCursor, pageSize)
+				for _, pe := range entries {
+					if queue.FinalizePointer(pe.Scope) != req.Pointer {
+						continue
 					}
-					ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
-					kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
-					return ki.Less(kj)
-				})
-				pendingOut = pendingOut[:maxItems]
+					fKey := queue.FinalizeItemKey(pe.GroupID)
+					if _, dup := seen[fKey]; dup {
+						continue
+					}
+					if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
+						continue
+					}
+					seen[fKey] = struct{}{}
+					pendingOut = append(pendingOut, pe)
+				}
+				if len(pendingOut) > trimLimit {
+					sort.Slice(pendingOut, func(i, j int) bool {
+						if pendingOut[i].AtMS != pendingOut[j].AtMS {
+							return pendingOut[i].AtMS < pendingOut[j].AtMS
+						}
+						ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
+						kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
+						return ki.Less(kj)
+					})
+					pendingOut = pendingOut[:maxItems]
+				}
+				if !hasMore {
+					break
+				}
+				cursorGID = nextGID
+				hasCursor = true
 			}
-			if !hasMore {
-				break
+		}
+		if t.coldIdx != nil && t.evictedPendingFinCount.Load() > 0 {
+			maxValid, aborted := t.coldIdxReadState()
+			var (
+				hasCursor      bool
+				afterLSN       uint64
+				afterGID       [16]byte
+				hasEpochCursor bool
+				beforeEpoch    uint64
+			)
+			for {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				res, readErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+					HasCursor:       hasCursor,
+					AfterEnqueueLSN: afterLSN,
+					AfterGroupID:    afterGID,
+					HasEpochCursor:  hasEpochCursor,
+					BeforeEpoch:     beforeEpoch,
+					Limit:           pageSize,
+					MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+				}, maxValid, aborted)
+				if readErr != nil {
+					if t.closed.Load() && errors.Is(readErr, ErrColdIndexClosed) {
+						return nil, queue.ErrClosed
+					}
+					return nil, readErr
+				}
+				for _, pf := range res.Entries {
+					if queue.FinalizePointer(pf.Scope) != req.Pointer {
+						continue
+					}
+					fKey := queue.FinalizeItemKey(pf.GroupID)
+					if _, dup := seen[fKey]; dup {
+						continue
+					}
+					if !inRange(pf.AtMS) || !afterCursor(pf.AtMS, fKey) {
+						continue
+					}
+					pendingOut = append(pendingOut, PendingFinalizeEntry{
+						GroupID:    pf.GroupID,
+						Scope:      pf.Scope,
+						EnqueueLSN: pf.EnqueueLSN,
+						AtMS:       pf.AtMS,
+					})
+				}
+				if len(pendingOut) > trimLimit {
+					sort.Slice(pendingOut, func(i, j int) bool {
+						if pendingOut[i].AtMS != pendingOut[j].AtMS {
+							return pendingOut[i].AtMS < pendingOut[j].AtMS
+						}
+						ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
+						kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
+						return ki.Less(kj)
+					})
+					pendingOut = pendingOut[:maxItems]
+				}
+				if !res.HasMore {
+					break
+				}
+				hasCursor = res.HasNextCursor
+				afterLSN = res.NextAfterEnqueueLSN
+				afterGID = res.NextAfterGroupID
+				hasEpochCursor = res.HasNextEpochCursor
+				beforeEpoch = res.NextBeforeEpoch
 			}
-			cursorGID = nextGID
-			hasCursor = true
 		}
 		if len(pendingOut) > maxItems {
 			sort.Slice(pendingOut, func(i, j int) bool {
@@ -3321,9 +3638,10 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 		items, _ := collectTrackerAndInTransit()
 		return queue.ItemsByGroupResp{GroupID: groupID, Items: items}, nil
 	}
-	if !t.hasEverSpilled.Load() && t.coldItemCount.Load() == 0 && t.inTransitCount.Load() == 0 {
+	seq1 := t.runOwnerSeq.Load()
+	if seq1&1 == 0 && !t.hasEverSpilled.Load() && t.coldItemCount.Load() == 0 && t.inTransitCount.Load() == 0 && t.evictedPendingFinCount.Load() == 0 {
 		items, _ := collectTrackerAndInTransit()
-		if !t.hasEverSpilled.Load() && t.coldItemCount.Load() == 0 && t.inTransitCount.Load() == 0 {
+		if t.runOwnerSeq.Load() == seq1 && !t.hasEverSpilled.Load() && t.coldItemCount.Load() == 0 && t.inTransitCount.Load() == 0 && t.evictedPendingFinCount.Load() == 0 {
 			return queue.ItemsByGroupResp{GroupID: groupID, Items: items}, nil
 		}
 	}
@@ -3344,6 +3662,9 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 		maxValid, aborted := t.coldIdxReadState()
 		coldEnts, err := t.coldIdx.ItemsByGroup(groupID, maxValid, aborted)
 		if err != nil {
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return queue.ItemsByGroupResp{}, queue.ErrClosed
+			}
 			return queue.ItemsByGroupResp{}, err
 		}
 		for _, ent := range coldEnts {
@@ -3357,6 +3678,9 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			}
 			ptr, hasPtr, pErr := t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
 			if pErr != nil {
+				if t.closed.Load() && errors.Is(pErr, ErrColdIndexClosed) {
+					return queue.ItemsByGroupResp{}, queue.ErrClosed
+				}
 				return queue.ItemsByGroupResp{}, pErr
 			}
 			if !hasPtr {
@@ -3381,6 +3705,31 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 		}
 	}
 
+	if t.evictedPendingFinCount.Load() > 0 {
+		fKey := queue.FinalizeItemKey(groupID)
+		_, already := seen[fKey]
+		if !already {
+			maxValid, aborted := t.coldIdxReadState()
+			pf, ok, err := t.coldIdx.GetColdPendingFinalizeByItemKey(fKey, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					return queue.ItemsByGroupResp{}, queue.ErrClosed
+				}
+				return queue.ItemsByGroupResp{}, err
+			}
+			if ok {
+				ptr := queue.FinalizePointer(pf.Scope)
+				items = append(items, queue.GroupJobSummary{
+					ItemIDHash:  fKey,
+					PointerHash: ptr.PointerHash(),
+					Pointer:     ptr,
+					AtMS:        pf.AtMS,
+					EnqueueLSN:  pf.EnqueueLSN,
+				})
+			}
+		}
+	}
+
 	return queue.ItemsByGroupResp{GroupID: groupID, Items: items}, nil
 }
 
@@ -3398,7 +3747,7 @@ func (t *Table) ClientDeathStats() queue.ClientDeathSnapshot {
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() queue.QueueStats {
 	cg, ci, cp, br, _ := t.tombstones.Counts()
-	pendingFin := int64(t.pendingFinalizes.Len())
+	pendingFin := int64(t.PendingFinalizeCount())
 
 	return queue.QueueStats{
 		BacklogSize:          t.backlogSize.Load() + pendingFin,

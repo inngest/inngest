@@ -242,6 +242,8 @@ type NodeConfig struct {
 	// QueueFinalizePoolMaxBytes caps each mounted queue shard's dedicated
 	// 64-byte off-heap finalize slab pool (0 = 16 MiB default, < 0 = unlimited).
 	QueueFinalizePoolMaxBytes             int64
+	QueueDisableColdRunEviction           bool
+	QueueColdRunEvictBatchSize            int
 	QueueTableOpts                        func(shardID uint32) queueengine.TableOptions
 	QueueReadyHubMaxEntries               int
 	QueueReadyHubMaxEntriesPerScope       int

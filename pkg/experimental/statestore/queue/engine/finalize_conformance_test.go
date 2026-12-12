@@ -1054,8 +1054,8 @@ func TestQueueFinalizeConformance(t *testing.T) {
 		h.commitLease(ctx, "b1", "b2")
 		h.claim(ctx, "b2", false)
 		h.ack(ctx, "b2")
-		if _, held := h.tbl.GetSingletonRunID(h.ptrs["p1"].Scope.L4, key); held {
-			t.Fatalf("the lock must go away when r2 has no jobs")
+		if _, held, gErr := h.tbl.GetSingletonRunID(h.ptrs["p1"].Scope.L4, key); gErr != nil || held {
+			t.Fatalf("the lock must go away when r2 has no jobs (held=%v err=%v)", held, gErr)
 		}
 		_, err := h.tbl.Enqueue(ctx, h.enqReq("b1", false, key))
 		if err == nil || !errors.Is(err, queue.ErrIdempotentDuplicate) {

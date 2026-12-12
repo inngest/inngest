@@ -33,15 +33,15 @@ func (t *Table) allocStagedEpochLocked() uint64 {
 
 // publishStagedEpochLocked atomically makes stagedEpoch visible to readers via
 // currentSpillEpoch. Any previously aborted epochs < stagedEpoch MUST already
-// have been published to t.coldIdxAborted before calling this method.
+// have been published to t.rawColdIdxAborted before calling this method.
 // Caller locks coldGateMu.
 func (t *Table) publishStagedEpochLocked(stagedEpoch uint64) {
-	for {
-		cur := t.currentSpillEpoch.Load()
-		if stagedEpoch <= cur || t.currentSpillEpoch.CompareAndSwap(cur, stagedEpoch) {
-			break
-		}
+	t.coldIdxMetaMu.Lock()
+	if stagedEpoch > t.currentSpillEpoch.Load() {
+		t.currentSpillEpoch.Store(stagedEpoch)
+		t.rebuildColdIdxViewLocked()
 	}
+	t.coldIdxMetaMu.Unlock()
 	if stagedEpoch > t.maxStagedEpoch {
 		t.maxStagedEpoch = stagedEpoch
 	}
@@ -55,11 +55,13 @@ func (t *Table) abortStagedEpochLocked(stagedEpoch uint64) {
 	if stagedEpoch == 0 {
 		return
 	}
-	_, curAborted := t.coldIdxReadState()
-	next := make([]EpochRange, 0, len(curAborted)+1)
-	next = append(next, curAborted...)
+	t.coldIdxMetaMu.Lock()
+	next := make([]EpochRange, 0, len(t.rawColdIdxAborted)+1)
+	next = append(next, t.rawColdIdxAborted...)
 	next = append(next, EpochRange{From: stagedEpoch, To: stagedEpoch})
-	t.setColdIdxAborted(next)
+	t.rawColdIdxAborted = coalesceEpochRanges(next)
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
 }
 
 func (t *Table) markEvictedPtrCancelPending(ptrHash coldqueue.PointerHash, lsn uint64) {
@@ -1751,12 +1753,22 @@ var errApplyColdCacheStale = errors.New("statestore/queue: apply cold cache stal
 // applyColdCache holds cold item and evicted-pointer lookups pre-resolved
 // strictly outside cmu, st.mu, and trackerMu before applyRecordLocked runs.
 type applyColdCache struct {
-	maxValid    uint64
-	aborted     []EpochRange
-	ownerSeq    uint64
-	spillSeq    uint64
-	items       map[queue.ItemKey]applyColdItemView
-	evictedPtrs map[coldqueue.PointerHash]applyColdPtrView
+	maxValid       uint64
+	aborted        []EpochRange
+	ownerSeq       uint64
+	runOwnerSeq    uint64
+	spillSeq       uint64
+	items          map[queue.ItemKey]applyColdItemView
+	evictedPtrs    map[coldqueue.PointerHash]applyColdPtrView
+	pendingFinKeys map[queue.ItemKey]struct{}
+}
+
+func (c *applyColdCache) hasPendingFinalizeItemKey(k queue.ItemKey) bool {
+	if c == nil || len(c.pendingFinKeys) == 0 {
+		return false
+	}
+	_, ok := c.pendingFinKeys[k]
+	return ok
 }
 
 func epochRangesEqual(a, b []EpochRange) bool {
@@ -1881,12 +1893,14 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPtrs []queue.PointerKey) (applyColdCache, error) {
 	maxValid, aborted := t.coldIdxReadState()
 	ownerSeq := t.ptrOwnerSeq.Load()
+	runOwnerSeq := t.runOwnerSeq.Load()
 	spillSeq := t.coldSpillSeq.Load()
 	cache := applyColdCache{
-		maxValid: maxValid,
-		aborted:  aborted,
-		ownerSeq: ownerSeq,
-		spillSeq: spillSeq,
+		maxValid:    maxValid,
+		aborted:     aborted,
+		ownerSeq:    ownerSeq,
+		runOwnerSeq: runOwnerSeq,
+		spillSeq:    spillSeq,
 	}
 	if len(needItems) > 0 {
 		cache.items = make(map[queue.ItemKey]applyColdItemView, len(needItems))

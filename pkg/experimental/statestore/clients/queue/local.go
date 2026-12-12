@@ -56,8 +56,10 @@ type LocalOptions struct {
 	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
 	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
 	// Overridden by TableOptions.FinalizePoolMaxBytes when non-zero.
-	FinalizePoolMaxBytes  int64
-	TableOptions          *queueengine.TableOptions
+	FinalizePoolMaxBytes       int64
+	DisableColdRunEviction     bool
+	ColdRunEvictBatchSize      int
+	TableOptions               *queueengine.TableOptions
 }
 
 // OpenLocal opens an in-memory queue when dir is empty.  with a directory, it
@@ -100,6 +102,8 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
 			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
 			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
+			DisableColdRunEviction:  o.DisableColdRunEviction,
+			ColdRunEvictBatchSize:   o.ColdRunEvictBatchSize,
 		}
 		if o.TableOptions != nil {
 			tOpts = *o.TableOptions
@@ -117,6 +121,12 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			}
 			if tOpts.FinalizePoolMaxBytes == 0 {
 				tOpts.FinalizePoolMaxBytes = o.FinalizePoolMaxBytes
+			}
+			if !tOpts.DisableColdRunEviction && o.DisableColdRunEviction {
+				tOpts.DisableColdRunEviction = true
+			}
+			if tOpts.ColdRunEvictBatchSize == 0 {
+				tOpts.ColdRunEvictBatchSize = o.ColdRunEvictBatchSize
 			}
 		}
 		tbl, err := queueengine.NewTable(tOpts)
@@ -180,6 +190,8 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
 			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
 			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
+			DisableColdRunEviction:  o.DisableColdRunEviction,
+			ColdRunEvictBatchSize:   o.ColdRunEvictBatchSize,
 		}
 		if o.TableOptions != nil {
 			shOpts.OverlayBytes = o.TableOptions.OverlayBytes
@@ -187,6 +199,12 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			shOpts.ArenaMaxBytes = o.TableOptions.ArenaMaxBytes
 			if o.TableOptions.FinalizePoolMaxBytes != 0 {
 				shOpts.FinalizePoolMaxBytes = o.TableOptions.FinalizePoolMaxBytes
+			}
+			if o.TableOptions.DisableColdRunEviction {
+				shOpts.DisableColdRunEviction = true
+			}
+			if o.TableOptions.ColdRunEvictBatchSize != 0 {
+				shOpts.ColdRunEvictBatchSize = o.TableOptions.ColdRunEvictBatchSize
 			}
 			shOpts.MaxKHot = o.TableOptions.MaxKHot
 			shOpts.MinKHot = o.TableOptions.MinKHot
@@ -399,8 +417,7 @@ func (b *LocalBackend) GetSingleton(ctx context.Context, scopeL4, keyHash [16]by
 			return [16]byte{}, false, err
 		}
 	}
-	gid, found := b.table.GetSingletonRunID(scopeL4, keyHash)
-	return gid, found, nil
+	return b.table.GetSingletonRunID(scopeL4, keyHash)
 }
 
 func (b *LocalBackend) ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {

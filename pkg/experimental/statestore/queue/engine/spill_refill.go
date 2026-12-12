@@ -376,11 +376,11 @@ func (t *Table) spillPointerUpToInternalLocked(
 			if e.AtMS < ps.hw.coldFloorMS {
 				ps.hw.coldFloorMS = e.AtMS
 			}
-			t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+			t.putInTransitColdLocked(ci.ItemIDHash, inTransitColdItem{
 				Pointer:   ptr,
 				Item:      ci,
 				FromSpill: true,
-			}
+			})
 		}
 		t.trackerMu.Unlock()
 	}
@@ -425,7 +425,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 		_ = t.tracker.EnsureCapacity(len(items))
 		for i, ci := range items {
 			if it, ok := t.inTransitCold[ci.ItemIDHash]; ok && it.FromSpill {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 			}
 			mutLSN := coldItemMutLSN(&ci)
 			dead := t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) ||
@@ -484,7 +484,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 		t.trackerMu.Lock()
 		for i := range items {
 			if it, ok := t.inTransitCold[items[i].ItemIDHash]; ok && it.FromSpill {
-				delete(t.inTransitCold, items[i].ItemIDHash)
+				t.deleteInTransitColdLocked(items[i].ItemIDHash)
 			}
 		}
 		t.trackerMu.Unlock()
@@ -894,7 +894,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 			for i := range batch {
 				id := batch[i].ItemIDHash
 				if it, ok := t.inTransitCold[id]; ok && !it.FromSpill && it.Pointer == ptr {
-					delete(t.inTransitCold, id)
+					t.deleteInTransitColdLocked(id)
 					removed++
 				}
 			}
@@ -921,7 +921,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 			dead := t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) ||
 				t.tracker.HasItem(ci.ItemIDHash)
 			if dead {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 				t.trackerMu.Unlock()
 				if ps.inTransitCount > 0 {
 					ps.inTransitCount--
@@ -956,7 +956,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 			dead2 := t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) ||
 				t.tracker.HasItem(ci.ItemIDHash)
 			if dead2 {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 				t.trackerMu.Unlock()
 				if ps.inTransitCount > 0 {
 					ps.inTransitCount--
@@ -988,7 +988,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 				ArenaHandle:         h,
 				EncodedLen:          encLen,
 			}) {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 				if ps.inTransitCount > 0 {
 					ps.inTransitCount--
 				}
@@ -1005,7 +1005,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 				t.trackerMu.Unlock()
 				inserted++
 			} else {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 				t.trackerMu.Unlock()
 				if ps.inTransitCount > 0 {
 					ps.inTransitCount--
@@ -1058,7 +1058,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		for i := range activePopped {
 			id := activePopped[i].ItemIDHash
 			if it, ok := t.inTransitCold[id]; ok && !it.FromSpill && it.Pointer == ptr {
-				delete(t.inTransitCold, id)
+				t.deleteInTransitColdLocked(id)
 				removed++
 			}
 		}
@@ -1233,11 +1233,11 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 						continue
 					}
 					validPopped = append(validPopped, ci)
-					t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+					t.putInTransitColdLocked(ci.ItemIDHash, inTransitColdItem{
 						Pointer:   ptr,
 						Item:      ci,
 						FromSpill: false,
-					}
+					})
 				}
 				t.trackerMu.Unlock()
 			}
@@ -1370,11 +1370,11 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 						continue
 					}
 					validPopped = append(validPopped, ci)
-					t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+					t.putInTransitColdLocked(ci.ItemIDHash, inTransitColdItem{
 						Pointer:   ptr,
 						Item:      ci,
 						FromSpill: false,
-					}
+					})
 				}
 				t.trackerMu.Unlock()
 			}
@@ -1605,7 +1605,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 						ci := &stillLive[i]
 						it, inT := t.inTransitCold[ci.ItemIDHash]
 						if inT && !it.FromSpill {
-							delete(t.inTransitCold, ci.ItemIDHash)
+							t.deleteInTransitColdLocked(ci.ItemIDHash)
 							if ps2 != nil && ps2.inTransitCount > 0 {
 								ps2.inTransitCount--
 							}
@@ -1877,11 +1877,11 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 			ps.coldWheelMinAtMS = claimedEnt.Entry.AtMS
 		}
 		t.coldItemCount.Add(1)
-		t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+		t.putInTransitColdLocked(ci.ItemIDHash, inTransitColdItem{
 			Pointer:   ptr,
 			Item:      ci,
 			FromSpill: true,
-		}
+		})
 		t.trackerMu.Unlock()
 		st.mu.Unlock()
 
@@ -1906,7 +1906,7 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 			st.mu.Lock()
 			t.trackerMu.Lock()
 			if it, ok := t.inTransitCold[ci.ItemIDHash]; ok && it.FromSpill {
-				delete(t.inTransitCold, ci.ItemIDHash)
+				t.deleteInTransitColdLocked(ci.ItemIDHash)
 			}
 			dead := t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) ||
 				t.tracker.HasItem(ci.ItemIDHash)
@@ -1950,7 +1950,7 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 		for i := range staged {
 			id := staged[i].ci.ItemIDHash
 			if it, ok := t.inTransitCold[id]; ok && it.FromSpill {
-				delete(t.inTransitCold, id)
+				t.deleteInTransitColdLocked(id)
 			}
 		}
 		t.trackerMu.Unlock()

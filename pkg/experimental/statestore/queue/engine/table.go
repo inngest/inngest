@@ -28,6 +28,9 @@ const (
 	// FIFO blocks. Pointers whose cumulative cold FIFO bytes reach or exceed
 	// this threshold bypass 'q' or atomically promote to ODirectFIFOWheelStore.
 	DefaultShallowColdMaxBytes int64 = 32 << 10
+	// DefaultColdRunEvictBatchSize is the default batch size for evicting idle
+	// cold-only tracked runs and spilling pending finalizes into ColdIndex.
+	DefaultColdRunEvictBatchSize = 256
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
@@ -96,6 +99,14 @@ type TableOptions struct {
 	// DisableShallowColdFIFO disables storing shallow cold FIFO backlogs in
 	// ColdIndex ('q'), routing all cold FIFO spills straight to ColdQueueStore.
 	DisableShallowColdFIFO bool
+	// DisableColdRunEviction disables automatic eviction of cold-only tracked
+	// runs and pending finalizes into ColdIndex ('t'/'l'/'u'/'v'/'w'/'f'/'k').
+	// Defaults to false (enabled whenever ColdIndex != nil).
+	DisableColdRunEviction bool
+	// ColdRunEvictBatchSize bounds the number of tracked runs or pending
+	// finalizes moved per maintenance eviction/spill batch. Zero defaults to
+	// DefaultColdRunEvictBatchSize (256).
+	ColdRunEvictBatchSize int
 }
 
 type pointerState struct {
@@ -373,6 +384,18 @@ type pendingColdOp struct {
 	endMS      int64
 }
 
+type coldIdxViewSnapshot struct {
+	maxValid             uint64
+	aborted              []EpochRange
+	rawAborted           []EpochRange
+	stagedRunCancelEpoch uint64
+}
+
+type pendingRunIdxDeleteBatch struct {
+	retireEpoch uint64
+	keys        ColdRunDeleteKeys
+}
+
 type pendingIdxDeleteBatch struct {
 	upToEpoch      uint64
 	keys           []ColdIndexDeleteKey
@@ -408,6 +431,8 @@ type Table struct {
 	defragAgeRewriteLSNWindow uint64
 	leaseTokenPrefix          uint64
 	coldPtrEvictionEnabled    bool
+	coldRunEvictionEnabled    bool
+	coldRunEvictBatchSize     int
 	shallowColdMaxBytes       int64
 	shallowColdEnabled        bool
 
@@ -421,10 +446,11 @@ type Table struct {
 	telemetry *telemetryTracker
 	ptrReg    *pointerRegistry
 
-	trackerMu     lockrank.Mutex[lockrank.QueueTracker]
-	tracker       *groupJobTracker
-	tombstones    *tombstoneStore
-	inTransitCold map[queue.ItemKey]inTransitColdItem
+	trackerMu        lockrank.Mutex[lockrank.QueueTracker]
+	tracker          *groupJobTracker
+	tombstones       *tombstoneStore
+	inTransitCold    map[queue.ItemKey]inTransitColdItem
+	inTransitByGroup map[[16]byte]int
 
 	stripes [queue.StripeCount]stripe
 
@@ -446,13 +472,38 @@ type Table struct {
 	pendingColdOps    []pendingColdOp
 	hasPendingColdOps atomic.Bool
 
-	// ColdIndex epoch & deferred-delete state (mutated strictly under coldGateMu).
-	currentSpillEpoch    atomic.Uint64
-	maxStagedEpoch       uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
-	committedSpillEpoch  atomic.Uint64
-	coldIdxAborted       atomic.Pointer[[]EpochRange]
-	pendingIdxDeletes    []pendingIdxDeleteBatch
-	hasPendingIdxDeletes atomic.Bool
+	// ColdIndex epoch & deferred-delete state.
+	// coldIdxMetaMu is a strict leaf mutex synchronizing currentSpillEpoch,
+	// rawColdIdxAborted, stagedRunCancelEpoch, and the atomic coldIdxView
+	// snapshot so lock-free coldIdxReadState() always observes a consistent pair
+	// and never exposes an in-flight stagedRunCancelEpoch even when an unrelated
+	// pointer hydration publishes a newer epoch.
+	coldIdxMetaMu              sync.Mutex
+	coldIdxView                atomic.Pointer[coldIdxViewSnapshot]
+	rawColdIdxAborted          []EpochRange
+	stagedRunCancelEpoch       uint64
+	stagedRunCancelEpochAtomic atomic.Uint64
+	currentSpillEpoch          atomic.Uint64
+	maxStagedEpoch             uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
+	committedSpillEpoch        atomic.Uint64
+	coldIdxAborted             atomic.Pointer[[]EpochRange]
+	pendingIdxDeletes          []pendingIdxDeleteBatch
+	pendingRunIdxDeletes       []pendingRunIdxDeleteBatch
+	hasPendingIdxDeletes       atomic.Bool
+	// Odd/even runOwnerSeq seqlock wrapping every run/pending-finalize ownership
+	// transfer between DRAM and ColdIndex under cmu (odd = transfer in flight,
+	// even = quiescent).
+	runOwnerSeq                atomic.Uint64
+	evictedRunCount            atomic.Int64
+	evictedPendingFinCount     atomic.Int64
+	ckptEvictedRunCount        int64 // guarded by coldGateMu
+	ckptEvictedPendingFinCount int64 // guarded by coldGateMu
+	coldRunVersionWriteSeq     atomic.Uint64
+	coldRunVersionScrubbedSeq  uint64 // guarded by coldGateMu
+	coldScrubStartRunVerSeq    uint64 // guarded by coldGateMu
+	// wideCancelBetweenChunksHook is an optional test hook invoked between
+	// bounded disk-to-disk wide-cancel chunks (strictly nil in production).
+	wideCancelBetweenChunksHook func()
 	// Cold pointer eviction & ownership state.
 	// ptrOwnerSeq increments on every atomic DRAM <-> Pebble ownership change so
 	// multi-scan readers (ListPointers, ScopeStats, InspectBucket) can detect
@@ -507,11 +558,12 @@ type Table struct {
 	//  - partialApplyLSN is non-zero whenever a multi-mutation record has
 	//    already mutated live DRAM state ahead of appliedLSN (whether mid-retry
 	//    or re-attached to overlayHead awaiting retry), deferring checkpoints.
-	applyDraining         bool
-	applyQuiesceWaiters   int
-	partialApplyLSN       uint64
-	partialApplyLSNAtomic atomic.Uint64
-	applyCond             *sync.Cond
+	applyDraining             bool
+	applyQuiesceWaiters       int
+	applyQuiesceWaitersAtomic atomic.Int32
+	partialApplyLSN           uint64
+	partialApplyLSNAtomic     atomic.Uint64
+	applyCond                 *sync.Cond
 	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
 	// ckptLiveColdPtrs records the exact set of DRAM PointerHashes with
 	// ColdCount > 0 at the latest committed 0x13 checkpoint.
@@ -633,7 +685,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.Log == nil || o.Clock == nil {
 		return nil, fmt.Errorf("statestore/queue: TableOptions requires Log and Clock: %w", queue.ErrInvalidArg)
 	}
-	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 || o.ShallowColdMaxBytes < 0 {
+	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 || o.ShallowColdMaxBytes < 0 || o.ColdRunEvictBatchSize < 0 {
 		return nil, fmt.Errorf("statestore/queue: negative option value: %w", queue.ErrInvalidArg)
 	}
 	if o.FinalizePoolMaxBytes > 0 && o.FinalizePoolMaxBytes < arenaFinalizeChunkSize {
@@ -677,6 +729,10 @@ func NewTable(o TableOptions) (*Table, error) {
 	if shallowMaxBytes == 0 {
 		shallowMaxBytes = DefaultShallowColdMaxBytes
 	}
+	coldRunBatchSize := o.ColdRunEvictBatchSize
+	if coldRunBatchSize == 0 {
+		coldRunBatchSize = DefaultColdRunEvictBatchSize
+	}
 
 	tracker, err := newGroupJobTracker()
 	if err != nil {
@@ -714,6 +770,8 @@ func NewTable(o TableOptions) (*Table, error) {
 		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
 		leaseTokenPrefix:          o.LeaseTokenPrefix,
 		coldPtrEvictionEnabled:    o.ColdIndex != nil && !o.DisableColdPointerEviction,
+		coldRunEvictionEnabled:    o.ColdIndex != nil && !o.DisableColdRunEviction,
+		coldRunEvictBatchSize:     coldRunBatchSize,
 		shallowColdMaxBytes:       shallowMaxBytes,
 		shallowColdEnabled:        o.Cold != nil && o.ColdIndex != nil && !o.DisableShallowColdFIFO && shallowMaxBytes > 0,
 		arena:                     NewArenaWithFinalizePool(o.ArenaMaxBytes, o.FinalizePoolMaxBytes, o.PoisonOnFree),
@@ -728,8 +786,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		tracker:                   tracker,
 		tombstones:                tombs,
 		inTransitCold:             make(map[queue.ItemKey]inTransitColdItem),
+		inTransitByGroup:          make(map[[16]byte]int),
 	}
-	t.currentSpillEpoch.Store(1)
+	t.setCurrentSpillEpoch(1)
 	t.maxStagedEpoch = 1
 	t.hotFinMinAtMS.Store(math.MaxInt64)
 	t.applyCond = sync.NewCond(&t.cmu)
@@ -829,18 +888,24 @@ func (t *Table) FinalizePoolAllocatedBytes() int64 {
 }
 
 // PendingFinalizeCount returns the number of finalized runs whose F job is
-// currently staged in the durable DRAM pending-finalize queue awaiting a free
-// finalize pool slot.
+// currently staged in DRAM pendingFinalizes or spilled to ColdIndex ('f'/'k')
+// awaiting a free finalize pool slot.
 func (t *Table) PendingFinalizeCount() int {
-	return t.pendingFinalizes.Len()
+	return t.pendingFinalizes.Len() + int(t.evictedPendingFinCount.Load())
 }
 
 // HasMaterializablePendingFinalizes reports without taking Table.cmu whether
-// at least one pending finalize job is ready to materialize either into a free
-// 64-byte finalize pool slot or via the single anti-starvation progress slot
-// when all materialized finalize jobs are sleeping future retries.
+// at least one pending finalize job (DRAM or ColdIndex 'f'/'k') is ready to
+// materialize either into a free 64-byte finalize pool slot or via the single
+// anti-starvation progress slot when all materialized finalize jobs are
+// sleeping future retries.
 func (t *Table) HasMaterializablePendingFinalizes() bool {
-	if t.closed.Load() || t.pendingFinalizes.Len() == 0 {
+	if t.closed.Load() {
+		return false
+	}
+	hasDRAM := t.pendingFinalizes.Len() > 0
+	hasCold := t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0
+	if !hasDRAM && !hasCold {
 		return false
 	}
 	if t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
@@ -858,8 +923,12 @@ func (t *Table) HasMaterializablePendingFinalizes() bool {
 	} else if t.l0FinCount.Load() == 0 {
 		return false
 	}
-	pe, ok := t.pendingFinalizes.PeekFront()
-	return ok && pe.AtMS <= nowMS
+	if hasDRAM {
+		if pe, ok := t.pendingFinalizes.PeekFront(); ok && pe.AtMS <= nowMS {
+			return true
+		}
+	}
+	return hasCold
 }
 
 type hotFinHeapEntry struct {
@@ -1321,12 +1390,155 @@ func (t *Table) decPointerColdCountLocked(ps *pointerState, fifoDec, wheelDec in
 	return total
 }
 
+func (t *Table) rebuildColdIdxViewLocked() {
+	maxValid := t.currentSpillEpoch.Load()
+	var raw []EpochRange
+	if len(t.rawColdIdxAborted) > 0 {
+		raw = append([]EpochRange(nil), t.rawColdIdxAborted...)
+	}
+	eff := raw
+	if t.stagedRunCancelEpoch != 0 {
+		tmp := make([]EpochRange, 0, len(raw)+1)
+		tmp = append(tmp, raw...)
+		tmp = append(tmp, EpochRange{From: t.stagedRunCancelEpoch, To: t.stagedRunCancelEpoch})
+		eff = coalesceEpochRanges(tmp)
+	}
+	snap := &coldIdxViewSnapshot{
+		maxValid:             maxValid,
+		aborted:              eff,
+		rawAborted:           raw,
+		stagedRunCancelEpoch: t.stagedRunCancelEpoch,
+	}
+	t.coldIdxView.Store(snap)
+	if len(eff) == 0 {
+		t.coldIdxAborted.Store(nil)
+	} else {
+		effCopy := eff
+		t.coldIdxAborted.Store(&effCopy)
+	}
+	t.stagedRunCancelEpochAtomic.Store(t.stagedRunCancelEpoch)
+}
+
 func (t *Table) coldIdxReadState() (maxValid uint64, aborted []EpochRange) {
+	if v := t.coldIdxView.Load(); v != nil {
+		return v.maxValid, v.aborted
+	}
 	maxValid = t.currentSpillEpoch.Load()
 	if p := t.coldIdxAborted.Load(); p != nil {
 		aborted = *p
 	}
 	return maxValid, aborted
+}
+
+func (t *Table) coldIdxRawAbortedState() []EpochRange {
+	if v := t.coldIdxView.Load(); v != nil {
+		return v.rawAborted
+	}
+	if p := t.coldIdxAborted.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (t *Table) stagedRunCancelEpochLoad() uint64 {
+	return t.stagedRunCancelEpochAtomic.Load()
+}
+
+func (t *Table) setCurrentSpillEpoch(ep uint64) {
+	t.coldIdxMetaMu.Lock()
+	t.currentSpillEpoch.Store(ep)
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
+}
+
+func (t *Table) setStagedRunCancelEpochLocked(stageEp uint64) {
+	t.coldIdxMetaMu.Lock()
+	t.stagedRunCancelEpoch = stageEp
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
+}
+
+func (t *Table) publishRunCancelEpochLocked(stageEp uint64) {
+	t.coldIdxMetaMu.Lock()
+	if t.stagedRunCancelEpoch == stageEp {
+		t.stagedRunCancelEpoch = 0
+	}
+	if stageEp > t.currentSpillEpoch.Load() {
+		t.currentSpillEpoch.Store(stageEp)
+	}
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
+	if stageEp > t.maxStagedEpoch {
+		t.maxStagedEpoch = stageEp
+	}
+}
+
+func (t *Table) abortRunCancelEpochLocked(stageEp uint64) {
+	if stageEp == 0 {
+		return
+	}
+	t.coldIdxMetaMu.Lock()
+	if t.stagedRunCancelEpoch == stageEp {
+		t.stagedRunCancelEpoch = 0
+	}
+	next := make([]EpochRange, 0, len(t.rawColdIdxAborted)+1)
+	next = append(next, t.rawColdIdxAborted...)
+	next = append(next, EpochRange{From: stageEp, To: stageEp})
+	t.rawColdIdxAborted = coalesceEpochRanges(next)
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
+}
+
+func (t *Table) pruneAbortedEpochsUpToLocked(scrubbed []EpochRange, maxEpoch uint64) {
+	t.coldIdxMetaMu.Lock()
+	t.rawColdIdxAborted = coalesceEpochRanges(subtractAbortedEpochsUpTo(t.rawColdIdxAborted, scrubbed, maxEpoch))
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
+}
+
+func (t *Table) putInTransitColdLocked(id queue.ItemKey, item inTransitColdItem) {
+	if old, existed := t.inTransitCold[id]; existed {
+		if old.Item.GroupID != item.Item.GroupID {
+			t.decInTransitGroupLocked(old.Item.GroupID)
+			t.inTransitByGroup[item.Item.GroupID]++
+		}
+	} else {
+		t.inTransitByGroup[item.Item.GroupID]++
+	}
+	t.inTransitCold[id] = item
+}
+
+func (t *Table) deleteInTransitColdLocked(id queue.ItemKey) {
+	if old, existed := t.inTransitCold[id]; existed {
+		delete(t.inTransitCold, id)
+		t.decInTransitGroupLocked(old.Item.GroupID)
+	}
+}
+
+func (t *Table) decInTransitGroupLocked(gid [16]byte) {
+	if n := t.inTransitByGroup[gid]; n <= 1 {
+		delete(t.inTransitByGroup, gid)
+	} else {
+		t.inTransitByGroup[gid] = n - 1
+	}
+}
+
+func (t *Table) clearInTransitColdLocked() {
+	clear(t.inTransitCold)
+	clear(t.inTransitByGroup)
+}
+
+func (t *Table) incApplyQuiesceWaitersLocked() {
+	t.applyQuiesceWaiters++
+	t.applyQuiesceWaitersAtomic.Store(int32(t.applyQuiesceWaiters))
+}
+
+func (t *Table) decApplyQuiesceWaitersLocked() {
+	t.applyQuiesceWaiters--
+	t.applyQuiesceWaitersAtomic.Store(int32(t.applyQuiesceWaiters))
+	if t.applyQuiesceWaiters == 0 {
+		t.applyCond.Broadcast()
+	}
 }
 
 func coalesceEpochRanges(ranges []EpochRange) []EpochRange {
@@ -1365,12 +1577,10 @@ func coalesceEpochRanges(ranges []EpochRange) []EpochRange {
 }
 
 func (t *Table) setColdIdxAborted(ranges []EpochRange) {
-	merged := coalesceEpochRanges(ranges)
-	if len(merged) == 0 {
-		t.coldIdxAborted.Store(nil)
-		return
-	}
-	t.coldIdxAborted.Store(&merged)
+	t.coldIdxMetaMu.Lock()
+	t.rawColdIdxAborted = coalesceEpochRanges(ranges)
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
 }
 
 func (t *Table) resetColdScrubLocked() {
@@ -1383,6 +1593,7 @@ func (t *Table) resetColdScrubLocked() {
 	t.coldScrubAborted = nil
 	t.coldScrubCkptLivePtrs = nil
 	t.coldScrubStartPtrVerSeq = 0
+	t.coldScrubStartRunVerSeq = 0
 }
 
 func hasAbortedUpTo(aborted []EpochRange, maxEpoch uint64) bool {
@@ -1629,77 +1840,80 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	}
 	t.recordPendingIdxDeleteBatchLocked(retireEpoch, cp, nil)
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
+	t.setCurrentSpillEpoch(nextEp)
 }
 
 // drainPendingIdxDeletesUpToLocked applies all deferred ColdIndex deletes whose
 // retire epoch <= cutEpoch after checkpoint cutEpoch is durable. Caller locks coldGateMu.
 func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
-	if t.coldIdx == nil || len(t.pendingIdxDeletes) == 0 {
+	if t.coldIdx == nil {
 		return
 	}
 	writeIdx := 0
 	hadErr := false
-	for _, b := range t.pendingIdxDeletes {
-		if b.upToEpoch <= cutEpoch {
-			var batchErr error
-			if len(b.keys) > 0 {
-				if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
-					t.recordColdIdxRetryErr(err)
-					hadErr = true
-					batchErr = err
-				} else {
-					b.keys = nil
+	if len(t.pendingIdxDeletes) > 0 {
+		for _, b := range t.pendingIdxDeletes {
+			if b.upToEpoch <= cutEpoch {
+				var batchErr error
+				if len(b.keys) > 0 {
+					if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
+						t.recordColdIdxRetryErr(err)
+						hadErr = true
+						batchErr = err
+					} else {
+						b.keys = nil
+					}
 				}
-			}
-			if len(b.shallowKeys) > 0 {
-				if err := t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys); err != nil {
-					t.recordColdIdxRetryErr(err)
-					hadErr = true
-					batchErr = err
-				} else {
-					b.shallowKeys = nil
+				if len(b.shallowKeys) > 0 {
+					if err := t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys); err != nil {
+						t.recordColdIdxRetryErr(err)
+						hadErr = true
+						batchErr = err
+					} else {
+						b.shallowKeys = nil
+					}
 				}
-			}
-			if len(b.readyPtrKeys) > 0 || len(b.readyScopeKeys) > 0 {
-				if err := t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys); err != nil {
-					t.recordColdIdxRetryErr(err)
-					hadErr = true
-					batchErr = err
-				} else {
-					b.readyPtrKeys = nil
-					b.readyScopeKeys = nil
+				if len(b.readyPtrKeys) > 0 || len(b.readyScopeKeys) > 0 {
+					if err := t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys); err != nil {
+						t.recordColdIdxRetryErr(err)
+						hadErr = true
+						batchErr = err
+					} else {
+						b.readyPtrKeys = nil
+						b.readyScopeKeys = nil
+					}
 				}
-			}
-			if batchErr != nil {
+				if batchErr != nil {
+					t.pendingIdxDeletes[writeIdx] = b
+					writeIdx++
+				}
+			} else {
 				t.pendingIdxDeletes[writeIdx] = b
 				writeIdx++
 			}
+		}
+		clear(t.pendingIdxDeletes[writeIdx:])
+		t.pendingIdxDeletes = t.pendingIdxDeletes[:writeIdx]
+		t.pendingIdxRetiredMu.Lock()
+		if writeIdx == 0 {
+			t.pendingIdxRetired = nil
 		} else {
-			t.pendingIdxDeletes[writeIdx] = b
-			writeIdx++
-		}
-	}
-	clear(t.pendingIdxDeletes[writeIdx:])
-	t.pendingIdxDeletes = t.pendingIdxDeletes[:writeIdx]
-	t.pendingIdxRetiredMu.Lock()
-	if writeIdx == 0 {
-		t.pendingIdxRetired = nil
-	} else {
-		rebuilt := make(map[queue.ItemKey][]retiredIdxMask)
-		for _, b := range t.pendingIdxDeletes {
-			for _, k := range b.keys {
-				rebuilt[k.ItemIDHash] = append(rebuilt[k.ItemIDHash], retiredIdxMask{
-					upToEpoch: b.upToEpoch,
-					maxMutLSN: k.MaxMutLSN,
-				})
+			rebuilt := make(map[queue.ItemKey][]retiredIdxMask)
+			for _, b := range t.pendingIdxDeletes {
+				for _, k := range b.keys {
+					rebuilt[k.ItemIDHash] = append(rebuilt[k.ItemIDHash], retiredIdxMask{
+						upToEpoch: b.upToEpoch,
+						maxMutLSN: k.MaxMutLSN,
+					})
+				}
 			}
+			t.pendingIdxRetired = rebuilt
 		}
-		t.pendingIdxRetired = rebuilt
+		t.pendingIdxRetiredMu.Unlock()
+		t.hasPendingIdxDeletes.Store(writeIdx > 0)
 	}
-	t.pendingIdxRetiredMu.Unlock()
-	t.hasPendingIdxDeletes.Store(writeIdx > 0)
-	if !hadErr && writeIdx == 0 {
+	t.drainPendingRunIdxDeletesUpToLocked(cutEpoch)
+	if !hadErr && writeIdx == 0 && len(t.pendingRunIdxDeletes) == 0 {
 		t.lastColdIdxRetryErr.Store(nil)
 	}
 }
@@ -1709,6 +1923,7 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 // spill epochs are permanently invisible. Caller locks coldGateMu (or owns Table exclusively).
 func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAborted []EpochRange) {
 	t.pendingIdxDeletes = nil
+	t.pendingRunIdxDeletes = nil
 	t.pendingIdxRetiredMu.Lock()
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
@@ -1720,27 +1935,26 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 	if len(savedAborted) > 0 {
 		aborted = append(aborted, savedAborted...)
 	}
+	var nextEpoch uint64
 	if t.coldIdx != nil {
 		maxWritten := t.coldIdx.MaxWrittenEpoch()
 		if maxWritten > committedEpoch {
 			aborted = append(aborted, EpochRange{From: committedEpoch + 1, To: maxWritten})
 		}
-		nextEpoch := max(committedEpoch, maxWritten) + 1
-		if nextEpoch == 0 {
-			nextEpoch = 1
-		}
-		t.currentSpillEpoch.Store(nextEpoch)
-		t.maxStagedEpoch = nextEpoch
-		t.setColdIdxAborted(aborted)
-		return
+		nextEpoch = max(committedEpoch, maxWritten) + 1
+	} else {
+		nextEpoch = committedEpoch + 1
 	}
-	nextEpoch := committedEpoch + 1
 	if nextEpoch == 0 {
 		nextEpoch = 1
 	}
+	t.coldIdxMetaMu.Lock()
+	t.stagedRunCancelEpoch = 0
 	t.currentSpillEpoch.Store(nextEpoch)
+	t.rawColdIdxAborted = coalesceEpochRanges(aborted)
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
 	t.maxStagedEpoch = nextEpoch
-	t.setColdIdxAborted(aborted)
 }
 
 func (t *Table) raiseUnscrubbedDropLSN(lsn uint64) {
@@ -1904,7 +2118,7 @@ func (t *Table) Close() error {
 	// apply retry that needs coldGateMu to resume can observe closed and exit
 	// without deadlocking, while applyQuiesceWaiters blocks new drains.
 	t.cmu.Lock()
-	t.applyQuiesceWaiters++
+	t.incApplyQuiesceWaitersLocked()
 	t.applyCond.Broadcast()
 	for t.applyDraining {
 		t.applyCond.Wait()
@@ -1939,12 +2153,22 @@ func (t *Table) Close() error {
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil
+	t.pendingRunIdxDeletes = nil
 	t.pendingIdxRetiredMu.Lock()
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
 	t.stormPromotedInFlight = nil
 	t.ckptLiveColdPtrs = nil
+	t.ckptColdItemCount = 0
+	t.ckptEvictedRunCount = 0
+	t.ckptEvictedPendingFinCount = 0
+	t.evictedRunCount.Store(0)
+	t.evictedPendingFinCount.Store(0)
+	t.coldIdxMetaMu.Lock()
+	t.stagedRunCancelEpoch = 0
+	t.rebuildColdIdxViewLocked()
+	t.coldIdxMetaMu.Unlock()
 	t.evictedCancelMu.Lock()
 	t.evictedCancelPending = nil
 	t.evictedCancelMu.Unlock()
@@ -1962,7 +2186,7 @@ func (t *Table) Close() error {
 	t.setEvictedShallowTombSafeLSNLocked(0)
 	t.resetEvictedShallowSweepLocked()
 	t.resetColdScrubLocked()
-	t.applyQuiesceWaiters--
+	t.decApplyQuiesceWaitersLocked()
 	t.applyCond.Broadcast()
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
@@ -1973,6 +2197,7 @@ func (t *Table) Close() error {
 	t.ptrReg.Clear()
 	e1 := t.arena.Close()
 	t.trackerMu.Lock()
+	t.clearInTransitColdLocked()
 	e2 := t.tracker.Close()
 	t.trackerMu.Unlock()
 	e3 := t.tombstones.Close()

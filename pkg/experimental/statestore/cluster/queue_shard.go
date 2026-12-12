@@ -66,6 +66,8 @@ type QueueShardConfig struct {
 	DefaultProvisionalTTLMS          int64
 	DefaultLeaseTTLMS                int64
 	PoisonOnFree                     bool
+	DisableColdRunEviction           bool
+	ColdRunEvictBatchSize            int
 	ReadyHubMaxEntries               int
 	ReadyHubMaxEntriesPerScope       int
 	ReadyHubOverflowProbeInterval    uint64
@@ -196,6 +198,8 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		DefaultProvisionalTTLMS: cfg.DefaultProvisionalTTLMS,
 		DefaultLeaseTTLMS:       cfg.DefaultLeaseTTLMS,
 		PoisonOnFree:            cfg.PoisonOnFree,
+		DisableColdRunEviction:  cfg.DisableColdRunEviction,
+		ColdRunEvictBatchSize:   cfg.ColdRunEvictBatchSize,
 	})
 	if err != nil {
 		cancel()

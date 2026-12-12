@@ -123,6 +123,14 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 				t.coldGateMu.Unlock()
 				return coldqueue.CheckpointData{}, false, err
 			}
+			if _, err := t.evictEligibleColdRunsUnderColdGateLocked(0); err != nil {
+				t.coldGateMu.Unlock()
+				return coldqueue.CheckpointData{}, false, err
+			}
+			if _, err := t.spillPendingFinalizesUnderColdGateLocked(0); err != nil {
+				t.coldGateMu.Unlock()
+				return coldqueue.CheckpointData{}, false, err
+			}
 		}
 		if p := effectivePersisted(); p > 0 {
 			t.drainPendingColdOpsUpToUnderGateLocked(p)
@@ -199,6 +207,12 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 	for attempt := 0; ; attempt++ {
 		if attempt == 0 {
 			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
+				return coldqueue.CheckpointData{}, false, err
+			}
+			if _, err := t.evictEligibleColdRunsUnderColdGateLocked(0); err != nil {
+				return coldqueue.CheckpointData{}, false, err
+			}
+			if _, err := t.spillPendingFinalizesUnderColdGateLocked(0); err != nil {
 				return coldqueue.CheckpointData{}, false, err
 			}
 		}
@@ -283,25 +297,33 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
 	cutEpoch := t.currentSpillEpoch.Load()
 	nextEp := t.allocStagedEpochLocked()
-	t.currentSpillEpoch.Store(nextEp)
-	_, abortedEpochs := t.coldIdxReadState()
+	t.setCurrentSpillEpoch(nextEp)
+	abortedEpochs := t.coldIdxRawAbortedState()
 
+	evRunSt := t.runs.evictedState()
 	seenEntries, seenMaxSec := t.seenRing.Snapshot()
 	snap := ckptSnapshot{
-		NextLeaseToken:        t.nextLeaseToken.Load(),
-		LastAppliedNowMS:      t.lastAppliedNowMS.Load(),
-		ColdIdxCommittedEpoch: cutEpoch,
-		ColdIdxAbortedEpochs:  append([]EpochRange(nil), abortedEpochs...),
-		UnscrubbedDropLSN:     t.unscrubbedDropLSN.Load(),
-		SeenMaxSec:            seenMaxSec,
-		SeenEntries:           seenEntries,
-		EvictedColdItemCount:      t.evictedColdItemCount.Load(),
-		EvictedColdWheelCount:     t.evictedColdWheelCount.Load(),
-		EvictedColdPtrCount:       t.coldEvictedPtrCount.Load(),
-		EvictedReadyPtrCount:      t.evictedReadyPtrCount.Load(),
-		EvictedShallowPtrCount:    t.evictedShallowPtrCount.Load(),
-		EvictedShallowItemCount:   t.evictedShallowItemCount.Load(),
-		EvictedShallowTombSafeLSN: t.evictedShallowTombSafeLSN,
+		NextLeaseToken:             t.nextLeaseToken.Load(),
+		LastAppliedNowMS:           t.lastAppliedNowMS.Load(),
+		ColdIdxCommittedEpoch:      cutEpoch,
+		ColdIdxAbortedEpochs:       append([]EpochRange(nil), abortedEpochs...),
+		UnscrubbedDropLSN:          t.unscrubbedDropLSN.Load(),
+		SeenMaxSec:                 seenMaxSec,
+		SeenEntries:                seenEntries,
+		EvictedColdItemCount:       t.evictedColdItemCount.Load(),
+		EvictedColdWheelCount:      t.evictedColdWheelCount.Load(),
+		EvictedColdPtrCount:        t.coldEvictedPtrCount.Load(),
+		EvictedReadyPtrCount:       t.evictedReadyPtrCount.Load(),
+		EvictedShallowPtrCount:     t.evictedShallowPtrCount.Load(),
+		EvictedShallowItemCount:    t.evictedShallowItemCount.Load(),
+		EvictedShallowTombSafeLSN:  t.evictedShallowTombSafeLSN,
+		EvictedRunCount:            evRunSt.RunCount,
+		EvictedRunItemCount:        evRunSt.RunItemCount,
+		EvictedRunFOECount:         evRunSt.RunFOECount,
+		EvictedRunUnfinalizedCount: evRunSt.RunUnfinalizedCount,
+		EvictedSingletonLockCount:  evRunSt.SingletonLockCount,
+		EvictedPendingFinCount:     t.evictedPendingFinCount.Load(),
+		EvictedRunDigest:           evRunSt.Digest,
 	}
 	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
 	snap.TrackedRuns = t.runs.Snapshot()
@@ -590,22 +612,30 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		// FIFO/wheel), and for any evicted/shallow checkpoint.
 		if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
 			snap.EvictedReadyPtrCount > 0 || snap.EvictedShallowPtrCount > 0 || snap.EvictedShallowItemCount > 0 ||
+			snap.EvictedRunCount > 0 || snap.EvictedPendingFinCount > 0 ||
 			shallowPtrCount > 0 || shallowItemCount > 0 ||
 			(!t.ownsColdIdx && totalColdItems > 0) {
 			snap.ColdIdxCutID = cutID
 		}
 		cutBinding := ColdCheckpointCutBinding{
-			CutEpoch:                cutEpoch,
-			CheckpointLSN:           applied,
-			EvictedPtrCount:         snap.EvictedColdPtrCount,
-			EvictedItemCount:        snap.EvictedColdItemCount,
-			EvictedWheelCount:       snap.EvictedColdWheelCount,
-			ShallowFIFOPtrCount:     shallowPtrCount,
-			ShallowFIFOItemCount:    shallowItemCount,
-			CutID:                   cutID,
-			EvictedReadyPtrCount:    snap.EvictedReadyPtrCount,
-			EvictedShallowPtrCount:  snap.EvictedShallowPtrCount,
-			EvictedShallowItemCount: snap.EvictedShallowItemCount,
+			CutEpoch:                   cutEpoch,
+			CheckpointLSN:              applied,
+			EvictedPtrCount:            snap.EvictedColdPtrCount,
+			EvictedItemCount:           snap.EvictedColdItemCount,
+			EvictedWheelCount:          snap.EvictedColdWheelCount,
+			ShallowFIFOPtrCount:        shallowPtrCount,
+			ShallowFIFOItemCount:       shallowItemCount,
+			CutID:                      cutID,
+			EvictedReadyPtrCount:       snap.EvictedReadyPtrCount,
+			EvictedShallowPtrCount:     snap.EvictedShallowPtrCount,
+			EvictedShallowItemCount:    snap.EvictedShallowItemCount,
+			EvictedRunCount:            snap.EvictedRunCount,
+			EvictedRunItemCount:        snap.EvictedRunItemCount,
+			EvictedRunFOECount:         snap.EvictedRunFOECount,
+			EvictedRunUnfinalizedCount: snap.EvictedRunUnfinalizedCount,
+			EvictedSingletonLockCount:  snap.EvictedSingletonLockCount,
+			EvictedPendingFinCount:     snap.EvictedPendingFinCount,
+			EvictedRunDigest:           snap.EvictedRunDigest,
 		}
 		if err := t.coldIdx.RecordCheckpointCut(cutBinding); err != nil {
 			t.recordColdIdxRetryErr(err)
@@ -614,7 +644,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		if err := t.coldIdx.Flush(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
-		if !t.hasPendingIdxDeletes.Load() && t.pendingEvictedColdDecCount() == 0 {
+		if !t.hasPendingIdxDeletes.Load() && len(t.pendingRunIdxDeletes) == 0 && t.pendingEvictedColdDecCount() == 0 {
 			t.lastColdIdxRetryErr.Store(nil)
 		}
 	}
@@ -648,6 +678,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	ckptColdItems += snap.EvictedColdItemCount
 	t.ckptLiveColdPtrs = ckptLiveColdPtrs
 	t.ckptColdItemCount = ckptColdItems
+	t.ckptEvictedRunCount = snap.EvictedRunCount
+	t.ckptEvictedPendingFinCount = snap.EvictedPendingFinCount
 
 	t.cmu.Lock()
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
@@ -691,17 +723,14 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		t.cmu.Unlock()
 		return queue.ErrClosed
 	}
-	t.applyQuiesceWaiters++
+	t.incApplyQuiesceWaitersLocked()
 	for t.applyDraining {
 		t.applyCond.Wait()
 	}
 	t.cmu.Unlock()
 	defer func() {
 		t.cmu.Lock()
-		t.applyQuiesceWaiters--
-		if t.applyQuiesceWaiters == 0 {
-			t.applyCond.Broadcast()
-		}
+		t.decApplyQuiesceWaitersLocked()
 		t.cmu.Unlock()
 	}()
 
@@ -736,9 +765,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
 		snap.EvictedReadyPtrCount > 0 || snap.EvictedShallowPtrCount > 0 || snap.EvictedShallowItemCount > 0 ||
+		snap.EvictedRunCount > 0 || snap.EvictedPendingFinCount > 0 ||
 		shallowPtrCount > 0 || shallowItemCount > 0 || snap.ColdIdxCutID != ([16]byte{}) {
 		if t.coldIdx == nil {
-			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d cutID=%x): %w", snap.EvictedColdPtrCount, shallowPtrCount, snap.ColdIdxCutID, errBadCheckpoint)
+			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d evRuns=%d evPendFin=%d cutID=%x): %w", snap.EvictedColdPtrCount, shallowPtrCount, snap.EvictedRunCount, snap.EvictedPendingFinCount, snap.ColdIdxCutID, errBadCheckpoint)
 		}
 		if snap.ColdIdxCommittedEpoch == 0 {
 			return fmt.Errorf("statestore/queue: Aux-backed checkpoint has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
@@ -760,9 +790,42 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			binding.CutID != snap.ColdIdxCutID ||
 			binding.EvictedReadyPtrCount != snap.EvictedReadyPtrCount ||
 			binding.EvictedShallowPtrCount != snap.EvictedShallowPtrCount ||
-			binding.EvictedShallowItemCount != snap.EvictedShallowItemCount {
-			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d ready=%d evShallowPtrs=%d evShallowItems=%d shallowPtrs=%d shallowItems=%d cutID=%x): %w",
-				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, snap.EvictedReadyPtrCount, snap.EvictedShallowPtrCount, snap.EvictedShallowItemCount, shallowPtrCount, shallowItemCount, snap.ColdIdxCutID, errBadCheckpoint)
+			binding.EvictedShallowItemCount != snap.EvictedShallowItemCount ||
+			binding.EvictedRunCount != snap.EvictedRunCount ||
+			binding.EvictedRunItemCount != snap.EvictedRunItemCount ||
+			binding.EvictedRunFOECount != snap.EvictedRunFOECount ||
+			binding.EvictedRunUnfinalizedCount != snap.EvictedRunUnfinalizedCount ||
+			binding.EvictedSingletonLockCount != snap.EvictedSingletonLockCount ||
+			binding.EvictedPendingFinCount != snap.EvictedPendingFinCount ||
+			binding.EvictedRunDigest != snap.EvictedRunDigest {
+			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d ready=%d evShallowPtrs=%d evShallowItems=%d shallowPtrs=%d shallowItems=%d evRuns=%d evRunItems=%d evFOE=%d evUnfin=%d evLocks=%d evPendFin=%d evDigest=%x cutID=%x): %w",
+				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, snap.EvictedReadyPtrCount, snap.EvictedShallowPtrCount, snap.EvictedShallowItemCount, shallowPtrCount, shallowItemCount, snap.EvictedRunCount, snap.EvictedRunItemCount, snap.EvictedRunFOECount, snap.EvictedRunUnfinalizedCount, snap.EvictedSingletonLockCount, snap.EvictedPendingFinCount, snap.EvictedRunDigest, snap.ColdIdxCutID, errBadCheckpoint)
+		}
+		if snap.EvictedRunCount > 0 {
+			rRes, rErr := t.coldIdx.ListColdRunsAll(ColdRunListAllOptions{
+				Limit:           1,
+				MaxPhysicalKeys: 0,
+			}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+			if rErr != nil {
+				return fmt.Errorf("statestore/queue: verify ColdIndex evicted run records for epoch %d: %w", snap.ColdIdxCommittedEpoch, rErr)
+			}
+			if len(rRes.Runs) == 0 {
+				return fmt.Errorf("statestore/queue: ColdIndex has zero live evicted run records for checkpoint epoch %d (want %d): %w",
+					snap.ColdIdxCommittedEpoch, snap.EvictedRunCount, errBadCheckpoint)
+			}
+		}
+		if snap.EvictedPendingFinCount > 0 {
+			fRes, fErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+				Limit:           1,
+				MaxPhysicalKeys: 0,
+			}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+			if fErr != nil {
+				return fmt.Errorf("statestore/queue: verify ColdIndex evicted pending finalize records for epoch %d: %w", snap.ColdIdxCommittedEpoch, fErr)
+			}
+			if len(fRes.Entries) == 0 {
+				return fmt.Errorf("statestore/queue: ColdIndex has zero live evicted pending finalize records for checkpoint epoch %d (want %d): %w",
+					snap.ColdIdxCommittedEpoch, snap.EvictedPendingFinCount, errBadCheckpoint)
+			}
 		}
 		if snap.EvictedColdPtrCount > 0 {
 			page, _, lErr := t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{Limit: 1}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
@@ -844,7 +907,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	if t.closed.Load() {
 		return queue.ErrClosed
 	}
-	t.restoreGen.Add(1)
 
 	// Pre-validate lease token shard prefix BEFORE mutating DRAM state.
 	// Allow NextLeaseToken == 0 for fresh/empty snapshots.
@@ -954,6 +1016,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		return queue.ErrArenaFull
 	}
 
+	t.restoreGen.Add(1)
+
 	// 1. Clear all existing volatile DRAM state & free off-heap ArenaHandles.
 	t.qmu.Lock()
 	r := t.overlayHead
@@ -982,6 +1046,14 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.committedSpillEpoch.Store(0)
 	t.ckptLiveColdPtrs = nil
 	t.ckptColdItemCount = 0
+	t.ckptEvictedRunCount = 0
+	t.ckptEvictedPendingFinCount = 0
+	t.evictedRunCount.Store(0)
+	t.evictedPendingFinCount.Store(0)
+	t.coldRunVersionWriteSeq.Store(0)
+	t.coldRunVersionScrubbedSeq = 0
+	t.pendingRunIdxDeletes = nil
+	t.runOwnerSeq.Add(2)
 	t.evictedCancelMu.Lock()
 	t.evictedCancelPending = nil
 	t.evictedCancelMu.Unlock()
@@ -1035,7 +1107,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	t.trackerMu.Lock()
 	t.tracker.Clear()
-	clear(t.inTransitCold)
+	t.clearInTransitColdLocked()
 	t.trackerMu.Unlock()
 	t.tombstones.Clear()
 	t.telemetry.Clear()
@@ -1475,6 +1547,18 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	if err := t.runs.Restore(snap.TrackedRuns); err != nil {
 		return err
 	}
+	t.runs.restoreEvictedState(runTrackerEvictedState{
+		RunCount:            snap.EvictedRunCount,
+		RunItemCount:        snap.EvictedRunItemCount,
+		RunFOECount:         snap.EvictedRunFOECount,
+		RunUnfinalizedCount: snap.EvictedRunUnfinalizedCount,
+		SingletonLockCount:  snap.EvictedSingletonLockCount,
+		Digest:              snap.EvictedRunDigest,
+	})
+	t.evictedRunCount.Store(snap.EvictedRunCount)
+	t.evictedPendingFinCount.Store(snap.EvictedPendingFinCount)
+	t.ckptEvictedRunCount = snap.EvictedRunCount
+	t.ckptEvictedPendingFinCount = snap.EvictedPendingFinCount
 	for _, pe := range overflowedHeadFin {
 		if t.pendingFinalizes.PushBack(pe) {
 			t.runs.SetPendingFinalize(pe.GroupID, true)

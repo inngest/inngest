@@ -283,7 +283,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 				return out, i, err
 			}
 		case OpCancelItem:
-			if err := t.applyCancelItemLocked(lsn, m); err != nil {
+			if err := t.applyCancelItemLocked(lsn, m, coldCache); err != nil {
 				if out != nil {
 					out.err = err
 				}
@@ -438,26 +438,75 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 	if !t.HasMaterializablePendingFinalizes() {
 		return 0, nil
 	}
+	if maxBatch <= 0 {
+		maxBatch = 256
+	}
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
+	total := 0
+
+	// Drain spilled ColdIndex ('f'/'k') entries first so older EnqueueLSN
+	// entries materialize ahead of newer DRAM pending finalizes.
+	if t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
+		cn, cerr := t.materializeColdPendingFinalizes(maxBatch, nowMS, false)
+		total += cn
+		if cerr != nil {
+			return total, cerr
+		}
+	}
+
+	rem := maxBatch - total
 	t.cmu.Lock()
-	defer t.unlockCommit()
 	if t.closed.Load() {
-		return 0, queue.ErrClosed
+		t.cmu.Unlock()
+		return total, queue.ErrClosed
 	}
-	n, err := t.materializePendingFinalizesLocked(maxBatch)
-	if err != nil || n > 0 {
-		return n, err
+	if rem > 0 {
+		n, err := t.materializePendingFinalizesLocked(rem)
+		total += n
+		if err != nil {
+			t.unlockCommit()
+			return total, err
+		}
 	}
-	if t.pendingFinalizes.Len() > 0 &&
+	tryColdAntiStarve := false
+	if total == 0 &&
 		t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() &&
 		t.inProgFinCount.Load() == 0 &&
 		((t.hotFinCount.Load() == 0 && t.l0FinCount.Load() > 0) || (t.hotFinCount.Load() > 0 && t.hotFinMinAtMS.Load() > nowMS)) {
-		pe, ok := t.pendingFinalizes.PeekFront()
-		if ok && pe.AtMS <= nowMS {
-			return t.materializeOnePendingFinalizeForceLocked()
+		if t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 {
+			tryColdAntiStarve = true
+		} else if t.pendingFinalizes.Len() > 0 {
+			pe, ok := t.pendingFinalizes.PeekFront()
+			if ok && pe.AtMS <= nowMS {
+				fn, ferr := t.materializeOnePendingFinalizeForceLocked()
+				t.unlockCommit()
+				return fn, ferr
+			}
 		}
 	}
-	return 0, nil
+	t.unlockCommit()
+
+	if tryColdAntiStarve {
+		cn, cerr := t.materializeColdPendingFinalizes(1, nowMS, true)
+		if cerr != nil || cn > 0 {
+			return cn, cerr
+		}
+		t.cmu.Lock()
+		defer t.unlockCommit()
+		if t.closed.Load() {
+			return 0, queue.ErrClosed
+		}
+		if t.pendingFinalizes.Len() > 0 &&
+			t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() &&
+			t.inProgFinCount.Load() == 0 &&
+			((t.hotFinCount.Load() == 0 && t.l0FinCount.Load() > 0) || (t.hotFinCount.Load() > 0 && t.hotFinMinAtMS.Load() > nowMS)) {
+			pe, ok := t.pendingFinalizes.PeekFront()
+			if ok && pe.AtMS <= nowMS {
+				return t.materializeOnePendingFinalizeForceLocked()
+			}
+		}
+	}
+	return total, nil
 }
 
 // materializePendingFinalizesLocked streams up to maxBatch pending finalize

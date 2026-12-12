@@ -125,6 +125,8 @@ type ShardOptions struct {
 	DefaultLeaseTTLMS          int64
 	PoisonOnFree               bool
 	DisableColdPointerEviction bool
+	DisableColdRunEviction     bool
+	ColdRunEvictBatchSize      int
 	ShallowColdMaxBytes        int64
 	DisableShallowColdFIFO     bool
 }
@@ -309,6 +311,8 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			LeaseTokenPrefix:           leaseTokenPrefix,
 			PoisonOnFree:               opts.PoisonOnFree,
 			DisableColdPointerEviction: opts.DisableColdPointerEviction,
+			DisableColdRunEviction:     opts.DisableColdRunEviction,
+			ColdRunEvictBatchSize:      opts.ColdRunEvictBatchSize,
 			ShallowColdMaxBytes:        opts.ShallowColdMaxBytes,
 			DisableShallowColdFIFO:     opts.DisableShallowColdFIFO,
 		},

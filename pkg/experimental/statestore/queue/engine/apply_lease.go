@@ -443,7 +443,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	t.trackerMu.Lock()
 	if fromCold || fromPendingFin {
 		if fromInTransit {
-			delete(t.inTransitCold, entry.ItemIDHash)
+			t.deleteInTransitColdLocked(entry.ItemIDHash)
 		}
 		_ = t.tracker.Upsert(entry.GroupID, JobRef{
 			ItemIDHash:  entry.ItemIDHash,
