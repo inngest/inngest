@@ -26,6 +26,10 @@ func (q *queueProcessor) executionScan(ctx context.Context, dispatch DispatchFun
 
 	backoff := time.Millisecond * 250
 
+	// Wait for enough free workers to process a batch without requiring
+	// more workers than a small pool can ever provide.
+	minFree := max(1, min(minWorkersFree, int64(q.numWorkers)))
+
 	var err error
 LOOP:
 	for {
@@ -42,12 +46,7 @@ LOOP:
 			break LOOP
 
 		case <-tick.Chan():
-			if q.capacity() < minWorkersFree || q.partitionCapacity() == 0 {
-				// Wait until we have more workers free.  This stops us from
-				// claiming a partition to work on a single job, ensuring we
-				// have capacity to run at least MinWorkersFree concurrent
-				// QueueItems.  This reduces latency of enqueued items when
-				// there are lots of enqueued and available jobs.
+			if q.capacity() < minFree || q.partitionCapacity() == 0 {
 				l.Trace("all workers busy, early exiting scan", "worker_capacity", q.capacity(), "partition_capacity", q.partitionCapacity())
 				continue
 			}
