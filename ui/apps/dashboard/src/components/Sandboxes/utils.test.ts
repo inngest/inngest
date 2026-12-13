@@ -52,7 +52,7 @@ describe('formatMemory', () => {
     [512, '512 MiB'],
     [1024, '1 GiB'],
     [4096, '4 GiB'],
-    [1536, '1,536 MiB'],
+    [1536, `${(1536).toLocaleString()} MiB`],
   ])('labels %i MiB as %s', (memoryMB, expected) => {
     expect(formatMemory(memoryMB)).toBe(expected);
   });
