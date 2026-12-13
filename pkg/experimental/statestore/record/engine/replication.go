@@ -383,6 +383,19 @@ func (e *Engine) broadcastCommitWaiters() {
 	e.commitWaitMu.Unlock()
 }
 
+func (e *Engine) walHaltCommitErr(lsn uint64) error {
+	if e.wal == nil || !e.wal.Halted() {
+		return nil
+	}
+	if lsn <= e.shardDurableLSN() {
+		return nil
+	}
+	if haltErr := e.wal.HaltErr(); haltErr != nil {
+		return fmt.Errorf("%w: %w", wal.ErrWALHalted, haltErr)
+	}
+	return wal.ErrWALHalted
+}
+
 func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
 	if lsn == 0 || e.committedLSN.Load() >= lsn {
 		return nil
@@ -400,6 +413,9 @@ func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
 		if e.fenced.Load() {
 			return ErrFenced
 		}
+		if err := e.walHaltCommitErr(lsn); err != nil {
+			return err
+		}
 		e.commitWaitMu.Lock()
 		if e.committedLSN.Load() >= lsn {
 			e.commitWaitMu.Unlock()
@@ -412,6 +428,10 @@ func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
 		if e.fenced.Load() {
 			e.commitWaitMu.Unlock()
 			return ErrFenced
+		}
+		if err := e.walHaltCommitErr(lsn); err != nil {
+			e.commitWaitMu.Unlock()
+			return err
 		}
 		if e.commitWaitCh == nil {
 			e.commitWaitCh = make(chan struct{})
@@ -441,7 +461,7 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 		sp.mu.RUnlock()
 		return false, ErrFenced
 	}
-	if !found || (!e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load()) {
+	if !found || (e.wal == nil && !e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load()) {
 		return false, nil
 	}
 	ent := &sp.entries[slot]
@@ -476,7 +496,7 @@ func (e *Engine) waitMutSlotCommitted(ctx context.Context, rc *replayCtx, hint u
 		sp.mu.Unlock()
 		return false, ErrFenced
 	}
-	if !e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load() {
+	if e.wal == nil && !e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load() {
 		return false, nil
 	}
 	ent := &sp.entries[slot]
@@ -772,10 +792,14 @@ func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut
 		} else {
 			err = lsh.OnMutationWithLocalSync(postCommitContext(ctx, mut), sw.rec, waitLocal)
 		}
+		if err != nil && e.wal.Halted() {
+			e.broadcastCommitWaiters()
+		}
 		return wrapAmbiguous(err)
 	}
 	if hook != nil {
 		if err := e.wal.WaitDurable(sw.sa); err != nil {
+			e.broadcastCommitWaiters()
 			return wrapAmbiguous(err)
 		}
 		if mut != nil && mut.active && !mut.recorded {
@@ -795,9 +819,11 @@ func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut
 		return wrapAmbiguous(ErrFenced)
 	}
 	if err := e.wal.WaitDurable(sw.sa); err != nil {
+		e.broadcastCommitWaiters()
 		return wrapAmbiguous(err)
 	}
 	if e.fenced.Load() || e.commitTrackingEnabled.Load() {
+		e.broadcastCommitWaiters()
 		return wrapAmbiguous(ErrFenced)
 	}
 	e.advanceCommittedLSN(sw.sa.LSN)
@@ -822,6 +848,9 @@ func (e *Engine) localSyncWait(sw stagedWAL, mut *mutationTelemetry) (wait func(
 	}
 	wait = func() error {
 		werr := e.wal.WaitDurable(sw.sa)
+		if werr != nil && e.wal.Halted() {
+			e.broadcastCommitWaiters()
+		}
 		if trackLocal && localRecorded.CompareAndSwap(false, true) {
 			e.recordApplyLatency(stripe, startMono)
 		}

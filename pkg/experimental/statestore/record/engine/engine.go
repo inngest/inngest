@@ -1943,24 +1943,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 
 		reuseSlot = NilSlot
 		if existingSlot, existingEnt, found := sp.findLocked(bi, id); found {
-			if rc == nil && (e.commitWaitEnabled.Load() || e.commitTrackingEnabled.Load()) {
-				inFlight := e.slotInFlightLSNLocked(sp, existingSlot, existingEnt, hint)
-				if inFlight > e.committedLSN.Load() {
-					sp.mu.Unlock()
-					e.lifecycleMu.RUnlock(lockStripe)
-					err := e.waitCommittedLSN(ctx, inFlight)
-					e.lifecycleMu.RLock(lockStripe)
-					if err != nil {
-						return record.RecordSections{}, err
-					}
-					if e.closed.Load() {
-						return record.RecordSections{}, ErrEngineClosed
-					}
-					if e.fenced.Load() {
-						return record.RecordSections{}, ErrFenced
-					}
-					continue
-				}
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, lockStripe, sp, existingSlot); wErr != nil {
+				return record.RecordSections{}, wErr
+			} else if waited {
+				continue
 			}
 			if existingEnt.IsLive() {
 				if existingEnt.TierState() == TierHot || (existingEnt.TierState() == TierFlushing && e.slotColdLocLocked(existingEnt, hint) == 0) {
@@ -1972,7 +1958,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 					return sec, record.ErrAlreadyExists
 				}
 				sp.mu.Unlock()
-				sec, err := e.loadStateSectionsUnlocked(id, hint)
+				sec, err := e.loadStateSectionsUnlocked(ctx, rc, id, hint)
 				if err != nil {
 					if errors.Is(err, record.ErrNotFound) {
 						continue
@@ -2997,6 +2983,11 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		if nextStateSize < 0 {
 			nextStateSize = 0
 		} else if nextStateSize > math.MaxUint32 {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return false, wErr
+			} else if waited {
+				continue
+			}
 			sp.mu.Unlock()
 			return false, ErrChunkTooLarge
 		}
@@ -4082,14 +4073,24 @@ func (e *Engine) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []stri
 	}
 }
 
-func (e *Engine) loadStateSectionsUnlocked(runID ulid.ULID, hint uint32) (record.RecordSections, error) {
+func (e *Engine) loadStateSectionsUnlocked(ctx context.Context, rc *replayCtx, runID ulid.ULID, hint uint32) (record.RecordSections, error) {
 	const stateMask = record.SectionMeta | record.SectionOrder | record.SectionEvents | record.SectionItems
 	for {
 		sp, bi, ok := e.index.tryRLockSprig(runID)
 		if !ok {
 			return record.RecordSections{}, ErrEngineClosed
 		}
-		_, ent, found := sp.findLocked(bi, runID)
+		slot, ent, found := sp.findLocked(bi, runID)
+		if rc == nil {
+			if waited, err := e.waitSlotCommitted(ctx, hint, sp, slot, found); err != nil {
+				return record.RecordSections{}, err
+			} else if waited {
+				if e.fenced.Load() {
+					return record.RecordSections{}, ErrFenced
+				}
+				continue
+			}
+		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
 			return record.RecordSections{}, record.ErrNotFound
@@ -4223,15 +4224,29 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 			sp.mu.Unlock()
 			return record.ErrLimitExceeded
 		}
+		if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload && !req.RejectOnOverflow {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return record.ErrAggregateExceeded
+		}
+		if len(subs) >= math.MaxUint16 {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return fmt.Errorf("engine: sub-record count %d exceeds uint16", len(subs)+1)
+		}
 		break
 	}
 	var err error
 
 	if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload {
-		if !req.RejectOnOverflow {
-			sp.mu.Unlock()
-			return record.ErrAggregateExceeded
-		}
 		// Persist an overflow sentinel consuming 1 count slot, 0 payload bytes, nil Meta.
 		subs = append(subs, storedSubRecord{
 			Label:  rec.Label,
@@ -4396,44 +4411,65 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id, hint)
-	if err != nil {
-		return err
-	}
-	if !foundLive {
-		return record.ErrNotFound
-	}
+	var (
+		sp        *indexSprig
+		slot      uint32
+		ent       *RunIndexEntry
+		headChunk []byte
+		hdr       hotRunHeader
+		subs      []storedSubRecord
+		foundIdx  int
+	)
+	for {
+		var (
+			foundLive bool
+			err       error
+		)
+		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id, hint)
+		if err != nil {
+			return err
+		}
+		if !foundLive {
+			return record.ErrNotFound
+		}
 
-	hdr, err := decodeHotRunHeader(headChunk)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-
-	var subs []storedSubRecord
-	if hdr.DefersHandle != InvalidHandle {
-		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+		hdr, err = decodeHotRunHeader(headChunk)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-		subs, err = decodeStoredSubRecords(buf)
-		if err != nil {
-			sp.mu.Unlock()
-			return err
-		}
-	}
 
-	foundIdx := -1
-	for i := range subs {
-		if subs[i].Key == key {
-			foundIdx = i
-			break
+		subs = nil
+		if hdr.DefersHandle != InvalidHandle {
+			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
+			subs, err = decodeStoredSubRecords(buf)
+			if err != nil {
+				sp.mu.Unlock()
+				return err
+			}
 		}
-	}
-	if foundIdx < 0 {
-		sp.mu.Unlock()
-		return fmt.Errorf("%w for key %q", record.ErrSubRecordNotFound, key)
+
+		foundIdx = -1
+		for i := range subs {
+			if subs[i].Key == key {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return fmt.Errorf("%w for key %q", record.ErrSubRecordNotFound, key)
+		}
+		break
 	}
 
 	sr := &subs[foundIdx]
@@ -4628,14 +4664,29 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 			// Idempotent: write nothing, still evaluate wait below.
 		} else {
 			if req.MaxItems > 0 && int(hdr.StepCount) >= req.MaxItems {
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, wErr
+				} else if waited {
+					continue
+				}
 				sp.mu.Unlock()
 				return nil, record.ErrLimitExceeded
 			}
 			if req.MaxStateSize > 0 && int(hdr.StateSize)+len(req.Value) > req.MaxStateSize {
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, wErr
+				} else if waited {
+					continue
+				}
 				sp.mu.Unlock()
 				return nil, record.ErrAggregateExceeded
 			}
 			if uint64(hdr.StateSize)+uint64(len(req.Value)) > math.MaxUint32 {
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, wErr
+				} else if waited {
+					continue
+				}
 				sp.mu.Unlock()
 				return nil, ErrChunkTooLarge
 			}
@@ -4786,6 +4837,11 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 				val := encodeMailboxCutValue(cut)
 				if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 					rollbackAll()
+					if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+						return nil, wErr
+					} else if waited {
+						continue
+					}
 					sp.mu.Unlock()
 					return nil, ErrChunkTooLarge
 				}
@@ -4983,6 +5039,11 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 				return nil, err
 			}
 			if !inPend {
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, wErr
+				} else if waited {
+					continue
+				}
 				if wait.Batch != nil {
 					saved, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
 					if err != nil {
@@ -5054,6 +5115,11 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 					val := encodeMailboxCutValue(cut)
 					if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 						freeChunkChain(e.alloc, newInboxH, hint)
+						if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+							return nil, wErr
+						} else if waited {
+							continue
+						}
 						sp.mu.Unlock()
 						return nil, ErrChunkTooLarge
 					}
@@ -5252,6 +5318,11 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		}
 		wait, exists := ist.Waits[mailbox]
 		if !exists || wait.WaitID != waitID {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return nil, wErr
+			} else if waited {
+				continue
+			}
 			sp.mu.Unlock()
 			return nil, nil
 		}
@@ -5281,6 +5352,11 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		var staged *stagedStepAppend
 		if !saved {
 			if uint64(hdr.StateSize)+uint64(len(data)) > math.MaxUint32 {
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, wErr
+				} else if waited {
+					continue
+				}
 				sp.mu.Unlock()
 				return nil, ErrChunkTooLarge
 			}
@@ -5451,6 +5527,11 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 			val := encodeMailboxCutValue(cut)
 			if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 				freeChunkChain(e.alloc, newInboxH, hint)
+				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+					return nil, false, wErr
+				} else if waited {
+					continue
+				}
 				sp.mu.Unlock()
 				return nil, false, ErrChunkTooLarge
 			}
@@ -5579,35 +5660,68 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 	}
 	// Fast-path under RLock so no-op DeleteMailboxWait on a missing record or a
 	// TierCold record with no mailbox state never wakes it into DRAM delta chunks.
-	spCheck, biCheck, okCheck := e.index.tryRLockSprig(id)
-	if !okCheck {
-		return ErrEngineClosed
-	}
-	_, entCheck, foundCheck := spCheck.findLocked(biCheck, id)
-	noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState() != TierFlushing && !entCheck.HasInbox())
-	spCheck.mu.RUnlock()
-	if noOp {
+	for {
+		spCheck, biCheck, okCheck := e.index.tryRLockSprig(id)
+		if !okCheck {
+			return ErrEngineClosed
+		}
+		slotCheck, entCheck, foundCheck := spCheck.findLocked(biCheck, id)
+		noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState() != TierFlushing && !entCheck.HasInbox())
+		if !noOp {
+			spCheck.mu.RUnlock()
+			break
+		}
+		if rc == nil {
+			if waited, wErr := e.waitSlotCommitted(ctx, hint, spCheck, slotCheck, foundCheck); wErr != nil {
+				return wErr
+			} else if waited {
+				if e.fenced.Load() {
+					return ErrFenced
+				}
+				continue
+			}
+		}
+		spCheck.mu.RUnlock()
 		return nil
 	}
 
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id, hint)
-	if err != nil {
-		return err
-	}
-	if !foundLive {
-		return nil
-	}
+	var (
+		sp        *indexSprig
+		slot      uint32
+		ent       *RunIndexEntry
+		headChunk []byte
+		hdr       hotRunHeader
+	)
+	for {
+		var (
+			foundLive bool
+			err       error
+		)
+		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id, hint)
+		if err != nil {
+			return err
+		}
+		if !foundLive {
+			return nil
+		}
 
-	hdr, err := decodeHotRunHeader(headChunk)
-	if err != nil {
-		sp.mu.Unlock()
-		return err
-	}
-	if hdr.InboxHandle == InvalidHandle {
-		sp.mu.Unlock()
-		return nil
+		hdr, err = decodeHotRunHeader(headChunk)
+		if err != nil {
+			sp.mu.Unlock()
+			return err
+		}
+		if hdr.InboxHandle == InvalidHandle {
+			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
+				return wErr
+			} else if waited {
+				continue
+			}
+			sp.mu.Unlock()
+			return nil
+		}
+		break
 	}
 	ist, err := e.loadMailboxLocked(&hdr, hint)
 	if err != nil {
