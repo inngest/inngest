@@ -4,6 +4,7 @@ import {
   ensureFirstTouch,
   getGoogleAttribution,
   getSignupAttribution,
+  getSignupLinkAttribution,
   getSignupMetadata,
   parseGaClientId,
   parseGaSessionId,
@@ -22,10 +23,12 @@ const stubBrowser = ({
   href,
   cookie = '',
   referrer = '',
+  storage = new Map<string, string>(),
 }: {
   href: string;
   cookie?: string;
   referrer?: string;
+  storage?: Map<string, string>;
 }) => {
   const url = new URL(href);
   const written: string[] = [];
@@ -47,6 +50,10 @@ const stubBrowser = ({
       search: url.search,
       hostname: url.hostname,
       protocol: url.protocol,
+    },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
     },
   });
   return written;
@@ -210,7 +217,124 @@ describe('getSignupMetadata', () => {
       utmSource: 'card',
       utmCampaign: 'taic26',
       firstLandingUrl: href,
+      signupUtmMedium: 'booth',
+      signupUtmSource: 'card',
+      signupUtmCampaign: 'taic26',
     });
+  });
+
+  it('keeps first touch and adds the sign-up link tags', () => {
+    const firstTouch = encodeURIComponent(
+      JSON.stringify({
+        first_utm_source: 'first-visit',
+        first_utm_campaign: 'attribution-test',
+        first_landing_url:
+          'https://www.inngest.com/?utm_source=first-visit&utm_campaign=attribution-test',
+      }),
+    );
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up?ref=agent-prompt-homepage-dx&utm_source=agent-prompt&utm_campaign=attribution-test-2',
+      cookie: `inngest_first_touch=${firstTouch}`,
+    });
+
+    expect(getSignupMetadata()).toEqual({
+      utmSource: 'first-visit',
+      utmCampaign: 'attribution-test',
+      firstLandingUrl:
+        'https://www.inngest.com/?utm_source=first-visit&utm_campaign=attribution-test',
+      signupRef: 'agent-prompt-homepage-dx',
+      signupUtmSource: 'agent-prompt',
+      signupUtmCampaign: 'attribution-test-2',
+    });
+  });
+});
+
+describe('getSignupLinkAttribution', () => {
+  it('returns nothing during server rendering', () => {
+    expect(getSignupLinkAttribution()).toEqual({});
+  });
+
+  it('reads ref and utm parameters from the sign-up link', () => {
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up?ref=homepage-hero&utm_source=agent-prompt&utm_medium=test&utm_campaign=c&utm_content=homepage_dx&utm_term=durable%20workflows&other=x',
+    });
+
+    expect(getSignupLinkAttribution()).toEqual({
+      signupRef: 'homepage-hero',
+      signupUtmSource: 'agent-prompt',
+      signupUtmMedium: 'test',
+      signupUtmCampaign: 'c',
+      signupUtmContent: 'homepage_dx',
+      signupUtmTerm: 'durable workflows',
+    });
+  });
+
+  it('keeps the tags after a later step drops them from the url', () => {
+    const storage = new Map<string, string>();
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up?ref=agent-prompt-homepage-dx',
+      storage,
+    });
+    expect(getSignupLinkAttribution()).toEqual({
+      signupRef: 'agent-prompt-homepage-dx',
+    });
+
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up/verify-email-address',
+      storage,
+    });
+    expect(getSignupLinkAttribution()).toEqual({
+      signupRef: 'agent-prompt-homepage-dx',
+    });
+  });
+
+  it('replaces stored tags when a new tagged link is opened', () => {
+    const storage = new Map<string, string>();
+    stubBrowser({ href: 'https://app.inngest.com/sign-up?ref=nav', storage });
+    getSignupLinkAttribution();
+
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up?ref=pricing-card-free',
+      storage,
+    });
+    expect(getSignupLinkAttribution()).toEqual({
+      signupRef: 'pricing-card-free',
+    });
+  });
+
+  it('drops malformed values', () => {
+    stubBrowser({
+      href: `https://app.inngest.com/sign-up?ref=has%20spaces&utm_source=${'a'.repeat(201)}&utm_medium=line%0Abreak&utm_campaign=ok`,
+    });
+
+    expect(getSignupLinkAttribution()).toEqual({ signupUtmCampaign: 'ok' });
+  });
+
+  it('ignores unexpected stored values', () => {
+    const storage = new Map([
+      [
+        'inngest_signup_link',
+        JSON.stringify({
+          signupRef: 'nav',
+          anonymousID: 'spoofed',
+          signupUtmSource: 1,
+        }),
+      ],
+    ]);
+    stubBrowser({ href: 'https://app.inngest.com/sign-up', storage });
+
+    expect(getSignupLinkAttribution()).toEqual({ signupRef: 'nav' });
+  });
+
+  it('returns nothing when storage is unavailable', () => {
+    vi.stubGlobal('window', {
+      location: { search: '' },
+      get sessionStorage(): Storage {
+        throw new Error('blocked');
+      },
+    });
+
+    expect(getSignupLinkAttribution()).toEqual({});
   });
 });
 
