@@ -83,11 +83,6 @@ notarize:
       sign:
         certificate: "{{ .Env.MACOS_SIGN_P12 }}"
         password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
-      notarize:
-        issuer_id: "{{ .Env.MACOS_NOTARY_ISSUER_ID }}"
-        key_id: "{{ .Env.MACOS_NOTARY_KEY_ID }}"
-        key: "{{ .Env.MACOS_NOTARY_KEY }}"
-        wait: false
 
 snapshot:
   version_template: "{{ incpatch .Tag }}-next"
@@ -102,22 +97,11 @@ changelog:
 homebrew_casks:
   - name: inngest
 
-    # https://github.com/inngest/homebrew-tap
     repository:
       owner: inngest
       name: homebrew-tap
-      branch: "goreleaser/{{ .ProjectName }}-{{ .Tag }}"
-      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
-      pull_request:
-        enabled: true
-        base:
-          owner: inngest
-          name: homebrew-tap
-          branch: main
-
-    # auto only uploads stable releases to homebrew-tap
-    # set to false temporarily if testing prereleases too
-    skip_upload: auto
+    # The Homebrew job opens the tap PR after Apple accepts both binaries.
+    skip_upload: true
 
     homepage: "https://www.inngest.com/"
     description: "Inngest CLI and development server"
