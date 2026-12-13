@@ -100,7 +100,7 @@ homebrew_casks:
     repository:
       owner: inngest
       name: homebrew-tap
-    # The Homebrew job opens the tap PR after Apple accepts both binaries.
+    # The Homebrew job pushes the cask to the tap after Apple accepts both binaries.
     skip_upload: true
 
     homepage: "https://www.inngest.com/"
