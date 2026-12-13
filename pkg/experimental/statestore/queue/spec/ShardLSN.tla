@@ -1,0 +1,1 @@
+../../shard/spec/ShardLSN.tla
