@@ -170,6 +170,13 @@ func (f *faultColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOp
 	return f.MemColdIndex.ListColdPendingFinalizes(opts, maxValidEpoch, aborted)
 }
 
+func (f *faultColdIndex) ListColdPendingFinalizesByScope(opts ColdPendingFinalizeScopeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	if f.failGetItem.Load() {
+		return ColdPendingFinalizeListResult{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ListColdPendingFinalizesByScope(opts, maxValidEpoch, aborted)
+}
+
 func (f *faultColdIndex) ScrubStep(
 	ctx context.Context,
 	cursor *ColdIndexScrubCursor,

@@ -174,6 +174,11 @@ func (l *lockAssertingColdIndex) ListColdPendingFinalizes(opts ColdPendingFinali
 	return l.ColdIndex.ListColdPendingFinalizes(opts, maxValid, aborted)
 }
 
+func (l *lockAssertingColdIndex) ListColdPendingFinalizesByScope(opts ColdPendingFinalizeScopeListOptions, maxValid uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	l.checkLocks("ListColdPendingFinalizesByScope")
+	return l.ColdIndex.ListColdPendingFinalizesByScope(opts, maxValid, aborted)
+}
+
 func openColdPtrEvictTestStack(
 	t *testing.T,
 	seed uint64,

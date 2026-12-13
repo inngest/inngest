@@ -1441,6 +1441,7 @@ func TestColdRunIndex_CrashSafeMultiStepScrub(t *testing.T) {
 					require.Equal(t, 2, impl.runScopeTS.totalVersions())
 					require.Equal(t, 2, impl.pendingFins.totalVersions())
 					require.Equal(t, 2, impl.pendingFinItems.totalVersions())
+					require.Equal(t, 2, impl.pendingFinScopes.totalVersions())
 					impl.mu.Unlock()
 				case *PebbleColdIndex:
 					for _, prefix := range []byte{
@@ -1451,6 +1452,7 @@ func TestColdRunIndex_CrashSafeMultiStepScrub(t *testing.T) {
 						coldIdxPrefixRunScopeTS,
 						coldIdxPrefixPendingFin,
 						coldIdxPrefixPendingFinItem,
+						coldIdxPrefixPendingFinScope,
 					} {
 						it, err := impl.db.NewIter(&pebble.IterOptions{
 							LowerBound: []byte{prefix},
@@ -2295,6 +2297,7 @@ func assertAllMemRunMVCCInvariants(t *testing.T, m *MemColdIndex) {
 	assertMemOrderedMVCCInvariants(t, "runScopeTS", &m.runScopeTS)
 	assertMemOrderedMVCCInvariants(t, "pendingFins", &m.pendingFins)
 	assertMemOrderedMVCCInvariants(t, "pendingFinItems", &m.pendingFinItems)
+	assertMemOrderedMVCCInvariants(t, "pendingFinScopes", &m.pendingFinScopes)
 }
 
 func TestColdRunIndex_BoundaryCasesAndLifecycle(t *testing.T) {

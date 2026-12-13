@@ -931,6 +931,7 @@ func buildMemColdIndexSnapBlob(ver uint8, maxWritten, committed, scrubSealed uin
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // runScopeTS
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // pendingFins
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // pendingFinItems
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // pendingFinScopes
 	sum := crc32.Checksum(buf, memColdIndexCRC32Table)
 	buf = binary.LittleEndian.AppendUint32(buf, sum)
 	return buf

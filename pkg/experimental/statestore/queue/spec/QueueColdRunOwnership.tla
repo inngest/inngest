@@ -21,7 +21,8 @@ CONSTANTS
   BugRestoreSkipsAbortedRange,
   BugHydrateIgnoresWideCancel,
   BugScopeBackfillDivergesReplicas,
-  BugFinalizeScanResetsCursor
+  BugFinalizeScanResetsCursor,
+  BugUnrelatedPendingWriteResetsScan
 
 Runs == {"r1", "r2"}
 Scopes == {"partial", "full"}
@@ -191,6 +192,7 @@ VisibleColdPending(r) ==
 
 AnyColdRunVisible == \E r \in Runs : VisibleColdRun(r).present
 AnyColdPendingVisible == \E r \in Runs : VisibleColdPending(r)
+EarliestColdPending == IF VisibleColdPending("r1") THEN "r1" ELSE "r2"
 
 SumDramDigest(owner, items, foe, fin, sgl, sc) ==
   (IF owner["r1"] THEN RunDigest("r1", TRUE, items["r1"], foe["r1"], fin["r1"], sgl["r1"], sc["r1"]) ELSE 0) +
@@ -566,9 +568,13 @@ CommitHydrateRun ==
        /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
        /\ dramDigest' = dramDigest + d
        /\ evictedDigest' = evictedDigest - d
+       /\ finScanCursor' =
+            IF hadColdF /\ (r = EarliestColdPending \/ BugUnrelatedPendingWriteResetsScan)
+            THEN 0
+            ELSE finScanCursor
        /\ hydrateActive' = FALSE
        /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
-                      abortedEpochs, stagedCancelEp, stagedRun, stagedPending, matFin, finScanCursor,
+                      abortedEpochs, stagedCancelEp, stagedRun, stagedPending, matFin,
                       evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
@@ -829,10 +835,14 @@ ApplyPreResolvedOp ==
          /\ evictedDigest' = evictedDigest - d
          /\ dramDigest' = dramDigest + d
          /\ matFin' = matFin \union {r}
+         /\ finScanCursor' =
+              IF r = EarliestColdPending \/ BugUnrelatedPendingWriteResetsScan
+              THEN 0
+              ELSE finScanCursor
          /\ preActive' = FALSE
          /\ preOp' = "none"
          /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
-                        abortedEpochs, stagedCancelEp, stagedRun, stagedPending, dramPendingF, finScanCursor,
+                        abortedEpochs, stagedCancelEp, stagedRun, stagedPending, dramPendingF,
                         evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
@@ -1107,6 +1117,33 @@ ScanColdFinalizeStep ==
   /\ AnyColdPendingVisible
   /\ finScanCursor = 0
   /\ finScanCursor' = IF BugFinalizeScanResetsCursor THEN 0 ELSE 1
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
+                 dramRev, dramDigest, evictedDigest,
+                 curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
+                 hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
+                 wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
+                 hasCkpt, ckptCurEpoch, ckptAborted,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                 auxCorruptDigest, crashCount>>
+
+\* Concurrent unrelated pending-finalize write or retirement while a mid-key
+\* scan cursor is in progress on EarliestColdPending. Exact key-level
+\* invalidation leaves finScanCursor intact; coarse global invalidation
+\* (BugUnrelatedPendingWriteResetsScan) resets it to 0, starving progress.
+UnrelatedColdPendingMutation ==
+  /\ ~wideActive
+  /\ ~evictActive
+  /\ ~hydrateActive
+  /\ ~preActive
+  /\ AnyColdPendingVisible
+  /\ finScanCursor = 1
+  /\ finScanCursor' = IF BugUnrelatedPendingWriteResetsScan THEN 0 ELSE finScanCursor
   /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
                  dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
@@ -1440,6 +1477,7 @@ Next ==
   \/ CommitWideCancel
   \/ AbortWideCancel
   \/ ScanColdFinalizeStep
+  \/ UnrelatedColdPendingMutation
   \/ \E r \in Runs : MaterializePendingStep(r)
   \/ \E r \in Runs : AckFinalize(r)
   \/ CompactIfEmpty
