@@ -1201,7 +1201,7 @@ func TestShardCluster_AdvanceCommitFinishNeverSilentNilOutcome(t *testing.T) {
 	smallTbl, err := NewTable(TableOptions{
 		Log:           ll,
 		Clock:         clk,
-		ArenaMaxBytes: 4 << 10, // 1 chunk max
+		ArenaMaxBytes: int64(arenaClassSizes[0]), // 1 chunk max
 	})
 	if err != nil {
 		t.Fatalf("NewTable small: %v", err)

@@ -23,6 +23,14 @@ const (
 	hwMaxItems = 2*hwDegree - 1
 	hwMinItems = hwDegree - 1
 
+	// hwInlineCap is the number of sorted entries stored inline inside
+	// headWindow before promoting to a pooled hwNode B-tree.
+	hwInlineCap = 4
+
+	// hwDemoteThreshold is the entry count at or below which a single-leaf
+	// B-tree root demotes back to inline storage, preventing 4<->5 churn.
+	hwDemoteThreshold = 2
+
 	// hwInlineByIDMax is the threshold up to which headWindow avoids allocating
 	// the byID map and scans its single root leaf inline. Must stay strictly
 	// below hwMaxItems so root is guaranteed to be a single leaf whenever byID == nil.
@@ -132,15 +140,24 @@ type hwNode struct {
 }
 
 // headWindow is a per-pointer compact B-tree ordered by (AtMS, ItemIDHash)
-// paired with an O(1) ItemIDHash -> AtMS lookup map, cold-tail floor tracking
-// for the Priority Flood Guard, and coldTailMaxAtMS tracking to guarantee
-// NormalColdFIFO remains strictly non-decreasing in AtMS.
+// paired with inline sorted storage for shallow buckets (<= hwInlineCap items),
+// an O(1) ItemIDHash -> AtMS lookup map above hwInlineByIDMax, cold-tail floor
+// tracking for the Priority Flood Guard, and coldTailMaxAtMS tracking to
+// guarantee NormalColdFIFO remains strictly non-decreasing in AtMS.
+//
+// Storage invariants:
+//   - root == nil iff operating in inline mode (including empty).
+//   - When root == nil: byID == nil, count == int(inlineLen), inline[:inlineLen]
+//     is strictly sorted by hotEntryLess, and inline[inlineLen:] is zeroed.
+//   - When root != nil: inlineLen == 0 and inline is zeroed.
 type headWindow struct {
 	root            *hwNode
-	count           int
 	byID            map[queue.ItemKey]int64
+	count           int
 	coldFloorMS     int64
 	coldTailMaxAtMS int64
+	inline          [hwInlineCap]hotEntry
+	inlineLen       uint8
 }
 
 func newHeadWindow() headWindow {
@@ -154,15 +171,43 @@ func (hw *headWindow) Len() int {
 	return hw.count
 }
 
+func (hw *headWindow) maybeDemote() {
+	if hw.count == 0 {
+		if hw.root != nil {
+			freeHWNode(hw.root)
+			hw.root = nil
+		}
+		hw.byID = nil
+		hw.inlineLen = 0
+		return
+	}
+	if hw.root != nil && hw.root.leaf && hw.count <= hwDemoteThreshold {
+		n := hw.root.n
+		copy(hw.inline[:n], hw.root.items[:n])
+		hw.inlineLen = uint8(n)
+		freeHWNode(hw.root)
+		hw.root = nil
+		hw.byID = nil
+	}
+}
+
 func (hw *headWindow) HasID(itemIDHash queue.ItemKey) bool {
 	if hw.count == 0 {
+		return false
+	}
+	if hw.root == nil {
+		for i := 0; i < int(hw.inlineLen); i++ {
+			if hw.inline[i].ItemIDHash == itemIDHash {
+				return true
+			}
+		}
 		return false
 	}
 	if hw.byID != nil {
 		_, ok := hw.byID[itemIDHash]
 		return ok
 	}
-	if hw.root != nil && hw.root.leaf {
+	if hw.root.leaf {
 		for i := 0; i < hw.root.n; i++ {
 			if hw.root.items[i].ItemIDHash == itemIDHash {
 				return true
@@ -173,7 +218,15 @@ func (hw *headWindow) HasID(itemIDHash queue.ItemKey) bool {
 }
 
 func (hw *headWindow) GetByID(itemIDHash queue.ItemKey) (hotEntry, bool) {
-	if hw.root == nil || hw.count == 0 {
+	if hw.count == 0 {
+		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		for i := 0; i < int(hw.inlineLen); i++ {
+			if hw.inline[i].ItemIDHash == itemIDHash {
+				return hw.inline[i], true
+			}
+		}
 		return hotEntry{}, false
 	}
 	if hw.byID != nil {
@@ -193,14 +246,44 @@ func (hw *headWindow) GetByID(itemIDHash queue.ItemKey) (hotEntry, bool) {
 	return hotEntry{}, false
 }
 
-// Insert adds e to the B-tree. Returns false if an entry with the same
-// ItemIDHash already exists.
+// Insert adds e in ascending (AtMS, ItemIDHash) order. Returns false if an
+// entry with the same ItemIDHash already exists.
 func (hw *headWindow) Insert(e hotEntry) bool {
+	if hw.root == nil {
+		n := int(hw.inlineLen)
+		for i := 0; i < n; i++ {
+			if hw.inline[i].ItemIDHash == e.ItemIDHash {
+				return false
+			}
+		}
+		if n < hwInlineCap {
+			pos := 0
+			for pos < n && hotEntryLess(hw.inline[pos], e) {
+				pos++
+			}
+			copy(hw.inline[pos+1:n+1], hw.inline[pos:n])
+			hw.inline[pos] = e
+			hw.inlineLen++
+			hw.count++
+			return true
+		}
+		// Promote inline entries into a single-leaf B-tree root before inserting the 5th item.
+		root := allocHWNode(true)
+		copy(root.items[:hwInlineCap], hw.inline[:hwInlineCap])
+		root.n = hwInlineCap
+		hw.inline = [hwInlineCap]hotEntry{}
+		hw.inlineLen = 0
+		hw.root = root
+		hw.root.insertNonFull(e)
+		hw.count++
+		return true
+	}
+
 	if hw.byID != nil {
 		if _, exists := hw.byID[e.ItemIDHash]; exists {
 			return false
 		}
-	} else if hw.root != nil && hw.root.leaf {
+	} else if hw.root.leaf {
 		for i := 0; i < hw.root.n; i++ {
 			if hw.root.items[i].ItemIDHash == e.ItemIDHash {
 				return false
@@ -212,9 +295,6 @@ func (hw *headWindow) Insert(e hotEntry) bool {
 				hw.byID[hw.root.items[i].ItemIDHash] = hw.root.items[i].AtMS
 			}
 		}
-	}
-	if hw.root == nil {
-		hw.root = allocHWNode(true)
 	}
 	if hw.root.n == hwMaxItems {
 		newRoot := allocHWNode(false)
@@ -230,9 +310,23 @@ func (hw *headWindow) Insert(e hotEntry) bool {
 	return true
 }
 
-// DeleteByID removes the entry with itemIDHash from the B-tree.
+// DeleteByID removes the entry with itemIDHash.
 func (hw *headWindow) DeleteByID(itemIDHash queue.ItemKey) (hotEntry, bool) {
-	if hw.root == nil || hw.count == 0 {
+	if hw.count == 0 {
+		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		n := int(hw.inlineLen)
+		for i := 0; i < n; i++ {
+			if hw.inline[i].ItemIDHash == itemIDHash {
+				e := hw.inline[i]
+				copy(hw.inline[i:n-1], hw.inline[i+1:n])
+				hw.inline[n-1] = hotEntry{}
+				hw.inlineLen--
+				hw.count--
+				return e, true
+			}
+		}
 		return hotEntry{}, false
 	}
 	if hw.byID == nil {
@@ -247,10 +341,7 @@ func (hw *headWindow) DeleteByID(itemIDHash queue.ItemKey) (hotEntry, bool) {
 				n.items[n.n-1] = hotEntry{}
 				n.n--
 				hw.count--
-				if n.n == 0 {
-					hw.root = nil
-					freeHWNode(n)
-				}
+				hw.maybeDemote()
 				return e, true
 			}
 		}
@@ -264,10 +355,7 @@ func (hw *headWindow) DeleteByID(itemIDHash queue.ItemKey) (hotEntry, bool) {
 	if removed {
 		delete(hw.byID, itemIDHash)
 		hw.count--
-		if hw.count == 0 && hw.root != nil {
-			freeHWNode(hw.root)
-			hw.root = nil
-		}
+		hw.maybeDemote()
 	}
 	return e, removed
 }
@@ -292,10 +380,13 @@ func (hw *headWindow) deleteKey(atMS int64, itemIDHash queue.ItemKey) (hotEntry,
 	return e, true
 }
 
-// PeekMin returns the earliest (AtMS, ItemIDHash) entry in O(log K).
+// PeekMin returns the earliest (AtMS, ItemIDHash) entry.
 func (hw *headWindow) PeekMin() (hotEntry, bool) {
-	if hw.root == nil || hw.count == 0 {
+	if hw.count == 0 {
 		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		return hw.inline[0], true
 	}
 	cur := hw.root
 	for !cur.leaf {
@@ -306,6 +397,18 @@ func (hw *headWindow) PeekMin() (hotEntry, bool) {
 
 // PopMin removes and returns the earliest entry.
 func (hw *headWindow) PopMin() (hotEntry, bool) {
+	if hw.count == 0 {
+		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		n := int(hw.inlineLen)
+		e := hw.inline[0]
+		copy(hw.inline[:n-1], hw.inline[1:n])
+		hw.inline[n-1] = hotEntry{}
+		hw.inlineLen--
+		hw.count--
+		return e, true
+	}
 	e, ok := hw.PeekMin()
 	if !ok {
 		return hotEntry{}, false
@@ -315,8 +418,11 @@ func (hw *headWindow) PopMin() (hotEntry, bool) {
 
 // PeekMax returns the latest (largest AtMS, ItemIDHash) entry.
 func (hw *headWindow) PeekMax() (hotEntry, bool) {
-	if hw.root == nil || hw.count == 0 {
+	if hw.count == 0 {
 		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		return hw.inline[hw.inlineLen-1], true
 	}
 	cur := hw.root
 	for !cur.leaf {
@@ -325,13 +431,33 @@ func (hw *headWindow) PeekMax() (hotEntry, bool) {
 	return cur.items[cur.n-1], true
 }
 
+// PopMax removes and returns the latest (largest AtMS, ItemIDHash) entry.
+func (hw *headWindow) PopMax() (hotEntry, bool) {
+	if hw.count == 0 {
+		return hotEntry{}, false
+	}
+	if hw.root == nil {
+		last := int(hw.inlineLen) - 1
+		e := hw.inline[last]
+		hw.inline[last] = hotEntry{}
+		hw.inlineLen--
+		hw.count--
+		return e, true
+	}
+	e, ok := hw.PeekMax()
+	if !ok {
+		return hotEntry{}, false
+	}
+	return hw.DeleteByID(e.ItemIDHash)
+}
+
 // PeekDue appends up to limit entries with AtMS <= maxAtMS in ascending order,
 // skipping entries where skip(itemIDHash) returns true.
 func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(queue.ItemKey) bool, dst []hotEntry) []hotEntry {
-	if hw.root == nil || limit <= 0 {
+	if hw.count == 0 || limit <= 0 {
 		return dst
 	}
-	hw.root.forEach(func(e hotEntry) bool {
+	hw.ForEach(func(e hotEntry) bool {
 		if e.AtMS > maxAtMS {
 			return false
 		}
@@ -348,7 +474,23 @@ func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(queue.ItemKey)
 // max(EnqueueLSN, LastMutLSN) <= maxLSN so only persisted-committed mutations
 // ever spill to cold.
 func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEntry) []hotEntry {
-	if hw.root == nil || maxCount <= 0 {
+	if hw.count == 0 || maxCount <= 0 {
+		return dst
+	}
+	if hw.root == nil {
+		popped := 0
+		for i := int(hw.inlineLen) - 1; i >= 0 && popped < maxCount; i-- {
+			if hw.inline[i].mutLSN() <= maxLSN {
+				e := hw.inline[i]
+				n := int(hw.inlineLen)
+				copy(hw.inline[i:n-1], hw.inline[i+1:n])
+				hw.inline[n-1] = hotEntry{}
+				hw.inlineLen--
+				hw.count--
+				dst = append(dst, e)
+				popped++
+			}
+		}
 		return dst
 	}
 	// Collect eligible tail keys in reverse order.
@@ -376,7 +518,31 @@ func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEnt
 // are preserved so self-spilling for Arena headroom never evicts an item
 // earlier than the cold head being loaded.
 func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS int64, minID queue.ItemKey, hasMinID bool, dst []hotEntry) []hotEntry {
-	if hw.root == nil || maxCount <= 0 {
+	if hw.count == 0 || maxCount <= 0 {
+		return dst
+	}
+	if hw.root == nil {
+		popped := 0
+		for i := int(hw.inlineLen) - 1; i >= 0 && popped < maxCount; i-- {
+			e := hw.inline[i]
+			if e.AtMS < minAtMS {
+				break
+			}
+			if e.AtMS == minAtMS {
+				if !hasMinID || !minID.Less(e.ItemIDHash) {
+					break
+				}
+			}
+			if e.mutLSN() <= maxLSN {
+				n := int(hw.inlineLen)
+				copy(hw.inline[i:n-1], hw.inline[i+1:n])
+				hw.inline[n-1] = hotEntry{}
+				hw.inlineLen--
+				hw.count--
+				dst = append(dst, e)
+				popped++
+			}
+		}
 		return dst
 	}
 	var toDelete []hotEntry
@@ -408,7 +574,15 @@ func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS
 // ForEach visits every entry in ascending (AtMS, ItemIDHash) order until fn
 // returns false.
 func (hw *headWindow) ForEach(fn func(hotEntry) bool) {
+	if hw.count == 0 {
+		return
+	}
 	if hw.root == nil {
+		for i := 0; i < int(hw.inlineLen); i++ {
+			if !fn(hw.inline[i]) {
+				return
+			}
+		}
 		return
 	}
 	hw.root.forEach(fn)
@@ -417,7 +591,15 @@ func (hw *headWindow) ForEach(fn func(hotEntry) bool) {
 // ForEachReverse visits every entry in descending (AtMS, ItemIDHash) order
 // until fn returns false.
 func (hw *headWindow) ForEachReverse(fn func(hotEntry) bool) {
+	if hw.count == 0 {
+		return
+	}
 	if hw.root == nil {
+		for i := int(hw.inlineLen) - 1; i >= 0; i-- {
+			if !fn(hw.inline[i]) {
+				return
+			}
+		}
 		return
 	}
 	hw.root.forEachReverse(fn)

@@ -617,10 +617,10 @@ func TestQueueCommitLeaseAllOrNothingAndArenaExhaustion(t *testing.T) {
 	})
 
 	t.Run("arena_exhaustion_primary_and_replay_preserves_appliedLSN", func(t *testing.T) {
-		// 2 chunks of 4 KiB = 8 KiB max arena capacity.
+		// 2 Class-0 chunks max arena capacity.
 		tbl, log, clk, _, _ := newTestTable(t, func(o *TableOptions) {
 			o.Cold = nil // pure DRAM to exercise hard arena cap
-			o.ArenaMaxBytes = 8 << 10
+			o.ArenaMaxBytes = 2 * int64(arenaClassSizes[0])
 		})
 		ptr := makePtr(5, 1, 602)
 		now := clk.NowMS()
@@ -1036,12 +1036,12 @@ func TestQueueColdRefillForwardProgressAndArenaFullStop(t *testing.T) {
 	})
 
 	t.Run("arena_full_during_refill_preserves_uninserted_items", func(t *testing.T) {
-		// 3 x 4 KiB = 12 KiB arena cap; MaxKHot = 2 -> 3rd item spills to cold,
-		// so we can load 5 items total (2 hot + 3 cold), then test refill under tight arena!
+		// 3 Class-0 chunks arena cap; MaxKHot = 2 -> 3rd item spills to cold,
+		// so we can load 6 items total (2 hot + 4 cold), then test refill under tight arena!
 		_, _, clk, _, _, _, sh := openTestShardEnv(t, 902, false, func(o *ShardOptions) {
 			o.MaxKHot = 2
 			o.MinKHot = 2
-			o.ArenaMaxBytes = 12 << 10 // 3 chunks max
+			o.ArenaMaxBytes = 3 * int64(arenaClassSizes[0]) // 3 chunks max
 			o.AutoPersist = true
 		})
 		tbl := sh.Table()

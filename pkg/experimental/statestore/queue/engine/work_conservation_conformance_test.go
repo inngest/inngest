@@ -1317,8 +1317,8 @@ func TestQueueWorkConservationConform(t *testing.T) {
 	// InvalidArenaHandle into a live item and does not stop the commit drain.
 	// ========================================================================
 	t.Run("replace_payload_tight_arena_preserves_live_handle", func(t *testing.T) {
-		// MaxHotDRAMBytes = 4 KiB = exactly ONE Class-0 chunk!
-		const oneChunkBytes = 4 << 10
+		// MaxHotDRAMBytes = 1 Class-0 chunk so item 2 fills 100% of the arena.
+		oneChunkBytes := int64(arenaClassSizes[0])
 		h := newWCReplicaHarness(t, 8605, oneChunkBytes)
 		defer h.close()
 
@@ -1345,6 +1345,9 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			Payload: []byte("initial-payload-v1"),
 		}); err != nil {
 			t.Fatalf("Enqueue item 2: %v", err)
+		}
+		if avail := h.leader.arena.AvailableBytes(); avail != 0 {
+			t.Fatalf("expected 100%% full 1-chunk arena before Requeue(ReplacePayload), avail=%d", avail)
 		}
 
 		// Spawn concurrent arena contenders (modeling concurrent cold refills

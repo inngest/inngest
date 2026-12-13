@@ -26,7 +26,7 @@ func TestTightArenaConcurrentEnqueueNoSilentDropAndCommitLeaseDuplicateSuccessor
 	t.Run("concurrent_enqueues_pre_reserve_no_ack_deadlock", func(t *testing.T) {
 		tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
 			o.Cold = nil
-			o.ArenaMaxBytes = 8 << 10 // exactly 2 x 4 KiB chunks
+			o.ArenaMaxBytes = 2 * int64(arenaClassSizes[0]) // exactly 2 Class-0 chunks
 		})
 		ptr := makePtr(6, 0, 6001)
 		now := clk.NowMS()
@@ -96,7 +96,7 @@ func TestTightArenaConcurrentEnqueueNoSilentDropAndCommitLeaseDuplicateSuccessor
 	t.Run("commitLease_dup_successors_requeue_1chunk_and_unclaim_validation", func(t *testing.T) {
 		tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
 			o.Cold = nil
-			o.ArenaMaxBytes = 4 << 10 // 1 chunk of 4 KiB
+			o.ArenaMaxBytes = int64(arenaClassSizes[0]) // 1 Class-0 chunk
 		})
 		ptrA := makePtr(6, 0, 6002)
 		ptrB := makePtr(6, 0, 6003)
@@ -204,7 +204,7 @@ func TestTightArenaConcurrentEnqueueNoSilentDropAndCommitLeaseDuplicateSuccessor
 
 		dst, _, _, _, _ := newTestTable(t, func(o *TableOptions) {
 			o.Cold = nil
-			o.ArenaMaxBytes = 4 << 10 // only 1 chunk -> cannot fit 2 items
+			o.ArenaMaxBytes = int64(arenaClassSizes[0]) // only 1 chunk -> cannot fit 2 items
 		})
 		if err := dst.RestoreFromCheckpoint(ckpt); !errors.Is(err, queue.ErrArenaFull) {
 			t.Fatalf("expected ErrArenaFull on RestoreFromCheckpoint, got %v", err)

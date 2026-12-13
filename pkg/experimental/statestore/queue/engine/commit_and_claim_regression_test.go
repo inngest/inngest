@@ -342,7 +342,11 @@ func TestAuditWave2_CheckpointFailsOnArenaReadErrorAndRestoresSentinels(t *testi
 		st := tbl.stripeOf(ptr)
 		st.mu.Lock()
 		ps := st.ptrs[ptr]
-		ps.hw.root.items[0].ArenaHandle = InvalidArenaHandle
+		if ps.hw.root != nil {
+			ps.hw.root.items[0].ArenaHandle = InvalidArenaHandle
+		} else {
+			ps.hw.inline[0].ArenaHandle = InvalidArenaHandle
+		}
 		st.mu.Unlock()
 
 		tbl.SetPersistedCommitLSN(log.LastLSN())

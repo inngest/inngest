@@ -410,7 +410,7 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 	const seed = uint64(2026120702)
 
 	fc := newFinalizeProdCluster(t, finalizeProdClusterOpts{
-		arenaMaxBytes:    128 << 10,
+		arenaMaxBytes:    8 << 10, // 32 Class-0 chunks so follower genuinely hits ErrArenaFull deferred-apply backlog
 		maxKHot:          4,
 		minKHot:          1,
 		l0SlotMaxBytes:   1 << 10,

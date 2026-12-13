@@ -506,9 +506,10 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("refill_honors_reserved_arena_bytes", func(t *testing.T) {
-		// 8 KiB arena = exactly two 4 KiB chunks.
+		// Exactly two Class-0 chunks.
+		oneChunk := int64(arenaClassSizes[0])
 		env := openRealEnv(t, 2501, nil, func(o *ShardOptions) {
-			o.ArenaMaxBytes = 8 << 10
+			o.ArenaMaxBytes = 2 * oneChunk
 			o.MaxKHot = 1
 			o.MinKHot = 1
 			o.AutoPersist = true
@@ -538,12 +539,12 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Enqueue cold1: %v", err)
 		}
-		if st := tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || tbl.arena.AllocatedBytes() != 4<<10 {
+		if st := tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || tbl.arena.AllocatedBytes() != oneChunk {
 			t.Fatalf("unexpected pre-stage state: stats=%+v alloc=%d", st, tbl.arena.AllocatedBytes())
 		}
 
-		// Switch shard to StageOnly so the next Enqueue stages & keeps its 4 KiB
-		// arena reservation BEFORE committing (4 KiB allocated + 4 KiB reserved = 8 KiB).
+		// Switch shard to StageOnly so the next Enqueue stages & keeps its 1-chunk
+		// arena reservation BEFORE committing (1 chunk allocated + 1 chunk reserved).
 		env.sh.SetStageOnly(true)
 		stagedResp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: ptr,
@@ -555,16 +556,16 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 		if err != nil {
 			t.Fatalf("staged Enqueue: %v", err)
 		}
-		if tbl.arena.ReservedBytes() != 4<<10 {
-			t.Fatalf("expected 4 KiB reserved by staged Enqueue, got %d", tbl.arena.ReservedBytes())
+		if tbl.arena.ReservedBytes() != oneChunk {
+			t.Fatalf("expected %d bytes reserved by staged Enqueue, got %d", oneChunk, tbl.arena.ReservedBytes())
 		}
 
-		// Trigger cold refill while the 4 KiB reservation is active: refill MUST
-		// NOT steal the reserved 4 KiB chunk!
+		// Trigger cold refill while the 1-chunk reservation is active: refill MUST
+		// NOT steal the reserved chunk!
 		if err := tbl.refillPointerFromCold(ctx, ptr, 2, 1); err != nil {
 			t.Fatalf("refillPointerFromCold: %v", err)
 		}
-		if st := tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || tbl.arena.AllocatedBytes() != 4<<10 {
+		if st := tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || tbl.arena.AllocatedBytes() != oneChunk {
 			t.Fatalf("refill stole reserved arena bytes! stats=%+v alloc=%d reserved=%d",
 				st, tbl.arena.AllocatedBytes(), tbl.arena.ReservedBytes())
 		}
@@ -584,13 +585,13 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 	})
 
 	t.Run("blocked_apply_surfaces_error_via_waitOverlayOutcome", func(t *testing.T) {
-		// 4 KiB arena = 1 chunk max.
+		// 1 Class-0 chunk max.
 		clk := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
 		ll := NewLocalLog()
 		tbl, err := NewTable(TableOptions{
 			Log:           ll,
 			Clock:         clk,
-			ArenaMaxBytes: 4 << 10,
+			ArenaMaxBytes: int64(arenaClassSizes[0]),
 			PoisonOnFree:  true,
 		})
 		if err != nil {

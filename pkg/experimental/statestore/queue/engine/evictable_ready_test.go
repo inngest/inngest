@@ -172,10 +172,11 @@ func TestZeroMinKHot_TightArenaRefillAndClaim(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			// Arena holds exactly 2 x 4 KiB chunks (8 KiB total).
+			// Arena holds exactly 2 Class-0 chunks.
+			oneChunk := int64(arenaClassSizes[0])
 			tbl, clk, _, _, lockIdx, _ := openEvictableReadyStack(t, 2001, true, func(o *TableOptions) {
-				o.ArenaMaxBytes = 8 << 10
-				o.MaxHotDRAMBytes = 4 << 10
+				o.ArenaMaxBytes = 2 * oneChunk
+				o.MaxHotDRAMBytes = oneChunk
 				o.MaxKHot = 2
 				o.MinKHot = 0
 				o.AllowZeroMinKHot = true
@@ -216,7 +217,7 @@ func TestZeroMinKHot_TightArenaRefillAndClaim(t *testing.T) {
 			require.Equal(t, int64(0), tbl.arena.AvailableBytes(), "Arena must be 100% full before ClaimBatch(pA)")
 
 			// Restore tight DRAM budget and claim from evicted pA: must spill pB down to K_hot=0 and complete!
-			tbl.maxHotDRAMBytes = 4 << 10
+			tbl.maxHotDRAMBytes = oneChunk
 			claimResp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
 				Pointer:  pA,
 				MaxItems: 2,
@@ -2873,9 +2874,9 @@ func TestReadyPointers_LargeSingleScopeExceeds256OnMemAndPebble(t *testing.T) {
 // space becomes available.
 func TestZeroMinKHot_ArenaPressurePreservesSequentialClaimOrder(t *testing.T) {
 	ctx := context.Background()
-	// Arena holds exactly 2 x 4 KiB chunks (8 KiB total).
+	// Arena holds exactly 2 Class-0 chunks.
 	tbl, clk, _, _, lockIdx, lLog := openEvictableReadyStack(t, 10201, true, func(o *TableOptions) {
-		o.ArenaMaxBytes = 8 << 10
+		o.ArenaMaxBytes = 2 * int64(arenaClassSizes[0])
 		o.MaxHotDRAMBytes = 64 << 20
 		o.MaxKHot = 4
 		o.MinKHot = 0

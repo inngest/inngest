@@ -27,7 +27,7 @@ func TestLocalBackend_AllowZeroMinKHotForwardingAndSyncReadyHubErr(t *testing.T)
 			MinKHot:          0,
 			AllowZeroMinKHot: true,
 			ArenaMaxBytes:    64 << 10,
-			MaxHotDRAMBytes:  4 << 10,
+			MaxHotDRAMBytes:  256,
 		},
 	})
 	require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 			MinKHot:          0,
 			AllowZeroMinKHot: true,
 			ArenaMaxBytes:    64 << 10,
-			MaxHotDRAMBytes:  4 << 10,
+			MaxHotDRAMBytes:  256,
 		},
 	})
 	require.NoError(t, err)

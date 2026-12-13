@@ -16,17 +16,19 @@ import (
 )
 
 // assertL0WheelInvariants validates every internal invariant of l0Wheel:
-//   - farFuture min-heap order by Entry.AtMS
-//   - exact w.index[(slot, pos)] bidirectional consistency for slots, farFuture, and inTransit
+//   - farFuture min-heap order by atMS and node consistency
+//   - exact node slab (activeNodes, freeHead free-list, slot/pos back-references)
+//   - exact w.index[id] -> nodeIdx consistency across slots, farFuture, and inTransit
 //   - conservative slot minAtMS <= every entry in that slot (and MaxInt64 when empty)
-//   - exact w.byPtr membership with no empty pointer maps
-//   - exact w.count accounting
+//   - exact w.byPtrHead intrusive doubly-linked list integrity with no zero heads
+//   - exact w.count and w.inTransitCount accounting
 func assertL0WheelInvariants(t *testing.T, w *l0Wheel) {
 	t.Helper()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	seen := make(map[queue.ItemKey]queue.PointerKey, int(w.count))
+	seenNodes := make(map[uint32]struct{}, int(w.count))
 
 	// 1. Validate 60x1s slots.
 	for s := 0; s < l0SlotCount; s++ {
@@ -41,21 +43,31 @@ func assertL0WheelInvariants(t *testing.T, w *l0Wheel) {
 			continue
 		}
 		var wantBytes int64
-		for i, ent := range sl.entries {
+		for i, nodeIdx := range sl.entries {
+			if nodeIdx == 0 || int(nodeIdx) > len(w.nodes) {
+				t.Fatalf("slot %d entry[%d] invalid nodeIdx=%d (len=%d)", s, i, nodeIdx, len(w.nodes))
+			}
+			nd := &w.nodes[nodeIdx-1]
+			if !nd.active || int(nd.slot) != s || int(nd.pos) != i {
+				t.Fatalf("slot %d entry[%d] node %d mismatch: active=%v slot=%d pos=%d",
+					s, i, nodeIdx, nd.active, nd.slot, nd.pos)
+			}
+			ent := nd.entry
 			id := ent.Entry.ItemIDHash
 			if ent.Entry.AtMS < sl.minAtMS {
 				t.Fatalf("slot %d entry[%d] AtMS=%d < slot.minAtMS=%d (conservative lower bound violated)",
 					s, i, ent.Entry.AtMS, sl.minAtMS)
 			}
-			lc, ok := w.index[id]
-			if !ok || lc.slot != s || lc.pos != i {
-				t.Fatalf("slot %d entry[%d] index mismatch: got (%+v, ok=%v), want {slot:%d pos:%d}",
-					s, i, lc, ok, s, i)
+			gotIdx, ok := w.index[id]
+			if !ok || gotIdx != nodeIdx {
+				t.Fatalf("slot %d entry[%d] index mismatch: got (%d, ok=%v), want %d",
+					s, i, gotIdx, ok, nodeIdx)
 			}
 			if _, dup := seen[id]; dup {
 				t.Fatalf("duplicate item %x found in slot %d", id, s)
 			}
 			seen[id] = ent.Pointer
+			seenNodes[nodeIdx] = struct{}{}
 			wantBytes += int64(ent.Entry.EncodedLen) + 64
 		}
 		if sl.bytes != wantBytes {
@@ -64,43 +76,93 @@ func assertL0WheelInvariants(t *testing.T, w *l0Wheel) {
 	}
 
 	// 2. Validate farFuture min-heap property + index consistency.
-	for i, ent := range w.farFuture {
+	for i, ref := range w.farFuture {
+		if ref.nodeIdx == 0 || int(ref.nodeIdx) > len(w.nodes) {
+			t.Fatalf("farFuture[%d] invalid nodeIdx=%d (len=%d)", i, ref.nodeIdx, len(w.nodes))
+		}
+		nd := &w.nodes[ref.nodeIdx-1]
+		if !nd.active || nd.slot != l0IndexFarFuture || int(nd.pos) != i {
+			t.Fatalf("farFuture[%d] node %d mismatch: active=%v slot=%d pos=%d",
+				i, ref.nodeIdx, nd.active, nd.slot, nd.pos)
+		}
+		if ref.atMS != nd.entry.Entry.AtMS {
+			t.Fatalf("farFuture[%d] atMS=%d != node AtMS=%d", i, ref.atMS, nd.entry.Entry.AtMS)
+		}
 		if i > 0 {
 			p := (i - 1) / 2
-			if w.farFuture[p].Entry.AtMS > ent.Entry.AtMS {
-				t.Fatalf("farFuture heap property violated: parent[%d].AtMS=%d > child[%d].AtMS=%d",
-					p, w.farFuture[p].Entry.AtMS, i, ent.Entry.AtMS)
+			if w.farFuture[p].atMS > ref.atMS {
+				t.Fatalf("farFuture heap property violated: parent[%d].atMS=%d > child[%d].atMS=%d",
+					p, w.farFuture[p].atMS, i, ref.atMS)
 			}
 		}
+		ent := nd.entry
 		id := ent.Entry.ItemIDHash
-		lc, ok := w.index[id]
-		if !ok || lc.slot != l0IndexFarFuture || lc.pos != i {
-			t.Fatalf("farFuture[%d] index mismatch: got (%+v, ok=%v), want {slot:%d pos:%d}",
-				i, lc, ok, l0IndexFarFuture, i)
+		gotIdx, ok := w.index[id]
+		if !ok || gotIdx != ref.nodeIdx {
+			t.Fatalf("farFuture[%d] index mismatch: got (%d, ok=%v), want %d",
+				i, gotIdx, ok, ref.nodeIdx)
 		}
 		if _, dup := seen[id]; dup {
 			t.Fatalf("duplicate item %x found in farFuture[%d]", id, i)
 		}
 		seen[id] = ent.Pointer
+		seenNodes[ref.nodeIdx] = struct{}{}
 	}
 
-	// 3. Validate inTransit entries.
-	for id, ent := range w.inTransit {
-		if ent.Entry.ItemIDHash != id {
-			t.Fatalf("inTransit key %x != entry ItemIDHash %x", id, ent.Entry.ItemIDHash)
+	// 3. Validate inTransit nodes and overall node slab active/free accounting.
+	inTransitSeen := 0
+	activeCount := 0
+	for i := range w.nodes {
+		nodeIdx := uint32(i + 1)
+		nd := &w.nodes[i]
+		if !nd.active {
+			continue
 		}
-		lc, ok := w.index[id]
-		if !ok || lc.slot != l0IndexInTransit {
-			t.Fatalf("inTransit[%x] index mismatch: got (%+v, ok=%v), want slot=%d",
-				id, lc, ok, l0IndexInTransit)
+		activeCount++
+		if nd.slot == l0IndexInTransit {
+			inTransitSeen++
+			id := nd.entry.Entry.ItemIDHash
+			gotIdx, ok := w.index[id]
+			if !ok || gotIdx != nodeIdx {
+				t.Fatalf("inTransit node %d index mismatch: got (%d, ok=%v)", nodeIdx, gotIdx, ok)
+			}
+			if _, dup := seen[id]; dup {
+				t.Fatalf("duplicate item %x found in inTransit", id)
+			}
+			seen[id] = nd.entry.Pointer
+			seenNodes[nodeIdx] = struct{}{}
+		} else if _, ok := seenNodes[nodeIdx]; !ok {
+			t.Fatalf("active node %d (slot=%d pos=%d) not found in slots/farFuture/inTransit",
+				nodeIdx, nd.slot, nd.pos)
 		}
-		if _, dup := seen[id]; dup {
-			t.Fatalf("duplicate item %x found in inTransit", id)
-		}
-		seen[id] = ent.Pointer
+	}
+	if inTransitSeen != w.inTransitCount {
+		t.Fatalf("inTransitCount=%d != actual inTransit nodes %d", w.inTransitCount, inTransitSeen)
+	}
+	if activeCount != w.activeNodes {
+		t.Fatalf("activeNodes=%d != actual active nodes %d", w.activeNodes, activeCount)
 	}
 
-	// 4. Validate w.count, w.index, and w.byPtr completeness.
+	// Validate free list has no cycles and covers all inactive nodes.
+	freeSeen := make(map[uint32]struct{}, len(w.nodes)-activeCount)
+	for cur := w.freeHead; cur != 0; {
+		if int(cur) > len(w.nodes) {
+			t.Fatalf("free list nodeIdx=%d out of bounds (len=%d)", cur, len(w.nodes))
+		}
+		if _, dup := freeSeen[cur]; dup {
+			t.Fatalf("cycle in free list at nodeIdx=%d", cur)
+		}
+		if w.nodes[cur-1].active {
+			t.Fatalf("active node %d present on free list", cur)
+		}
+		freeSeen[cur] = struct{}{}
+		cur = w.nodes[cur-1].nextFree
+	}
+	if len(freeSeen)+activeCount != len(w.nodes) {
+		t.Fatalf("freeSeen(%d) + active(%d) != len(nodes)(%d)", len(freeSeen), activeCount, len(w.nodes))
+	}
+
+	// 4. Validate w.count, w.index, and w.byPtrHead doubly-linked list completeness.
 	if int64(len(seen)) != w.count {
 		t.Fatalf("w.count=%d != total stored items %d", w.count, len(seen))
 	}
@@ -108,23 +170,40 @@ func assertL0WheelInvariants(t *testing.T, w *l0Wheel) {
 		t.Fatalf("len(w.index)=%d != total stored items %d", len(w.index), len(seen))
 	}
 	byPtrCount := 0
-	for ptr, ids := range w.byPtr {
-		if len(ids) == 0 {
-			t.Fatalf("empty byPtr map left behind for pointer %+v", ptr)
+	for ptr, head := range w.byPtrHead {
+		if head == 0 {
+			t.Fatalf("zero head left behind in byPtrHead for pointer %+v", ptr)
 		}
-		for id := range ids {
+		var prev uint32
+		for cur := head; cur != 0; {
+			if int(cur) > len(w.nodes) {
+				t.Fatalf("byPtrHead[%+v] nodeIdx=%d out of bounds", ptr, cur)
+			}
+			nd := &w.nodes[cur-1]
+			if !nd.active {
+				t.Fatalf("byPtrHead[%+v] links inactive node %d", ptr, cur)
+			}
+			if nd.ptrPrev != prev {
+				t.Fatalf("byPtrHead[%+v] node %d ptrPrev=%d, want %d", ptr, cur, nd.ptrPrev, prev)
+			}
+			id := nd.entry.Entry.ItemIDHash
 			wantPtr, ok := seen[id]
 			if !ok {
-				t.Fatalf("byPtr[%+v] contains unknown item %x", ptr, id)
+				t.Fatalf("byPtrHead[%+v] contains unknown item %x", ptr, id)
 			}
 			if wantPtr != ptr {
-				t.Fatalf("byPtr mismatch for %x: in %+v, stored under %+v", id, ptr, wantPtr)
+				t.Fatalf("byPtrHead mismatch for %x: in %+v, stored under %+v", id, ptr, wantPtr)
 			}
 			byPtrCount++
+			if byPtrCount > len(seen) {
+				t.Fatalf("cycle detected in byPtrHead[%+v]", ptr)
+			}
+			prev = cur
+			cur = nd.ptrNext
 		}
 	}
 	if byPtrCount != len(seen) {
-		t.Fatalf("byPtr total=%d != stored items %d", byPtrCount, len(seen))
+		t.Fatalf("byPtrHead total=%d != stored items %d", byPtrCount, len(seen))
 	}
 }
 
@@ -167,9 +246,9 @@ func TestL0FarFutureHeapInvariants(t *testing.T) {
 
 	// 2. Remove head (pos 0), middle (forcing both siftDown and siftUp), and tail.
 	w.mu.Lock()
-	headID := w.farFuture[0].Entry.ItemIDHash
-	midID := w.farFuture[len(w.farFuture)/2].Entry.ItemIDHash
-	tailID := w.farFuture[len(w.farFuture)-1].Entry.ItemIDHash
+	headID := w.nodes[w.farFuture[0].nodeIdx-1].entry.Entry.ItemIDHash
+	midID := w.nodes[w.farFuture[len(w.farFuture)/2].nodeIdx-1].entry.Entry.ItemIDHash
+	tailID := w.nodes[w.farFuture[len(w.farFuture)-1].nodeIdx-1].entry.Entry.ItemIDHash
 	w.mu.Unlock()
 
 	for _, id := range []queue.ItemKey{headID, midID, tailID} {
@@ -672,7 +751,7 @@ func TestPromoteDue_ContextCancelReturnsInTransitToL0(t *testing.T) {
 
 	// Verify 0 items stranded in inTransit and all 1000 remain in L0.
 	tbl.l0.mu.Lock()
-	inTransitLen := len(tbl.l0.inTransit)
+	inTransitLen := tbl.l0.inTransitCount
 	tbl.l0.mu.Unlock()
 	if inTransitLen != 0 {
 		t.Fatalf("expected 0 inTransit after ctx cancel, got %d", inTransitLen)

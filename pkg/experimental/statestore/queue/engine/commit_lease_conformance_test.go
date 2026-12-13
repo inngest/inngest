@@ -17,7 +17,7 @@ import (
 const (
 	commitLeaseConformHiddenSteps = 4
 	commitLeaseMaxArena           = 2
-	commitLeaseChunkBytes         = 4 << 10 // Class 0 off-heap arena chunk size (4 KiB)
+	commitLeaseChunkBytes         = 256 // Class 0 off-heap arena chunk size (256 B)
 )
 
 type claObs struct {

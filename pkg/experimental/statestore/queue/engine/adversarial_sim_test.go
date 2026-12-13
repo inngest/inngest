@@ -1200,7 +1200,7 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 		ColdIndex:     coldIdx,
 		MaxKHot:                1,
 		MinKHot:                1,
-		ArenaMaxBytes:          12 << 10,
+		ArenaMaxBytes:          3 * int64(arenaClassSizes[0]),
 		PoisonOnFree:           true,
 		DisableShallowColdFIFO: true,
 	})

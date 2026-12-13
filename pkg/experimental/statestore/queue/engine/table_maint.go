@@ -323,6 +323,10 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		t.runs.CompactIfSparse()
 	}
 	t.cmu.Unlock()
+	if !t.closed.Load() {
+		t.l0.CompactIfSparse()
+		t.arena.ReclaimEmptySlabs(16)
+	}
 	if t.HasMaterializablePendingFinalizes() {
 		_, _ = t.MaterializePendingFinalizes(256)
 	}

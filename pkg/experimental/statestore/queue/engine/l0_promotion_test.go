@@ -114,11 +114,11 @@ func TestL0PromotionConcurrentCheckpointAndCancel(t *testing.T) {
 	})
 
 	t.Run("cold_wheel_advance_arena_full_does_not_drop_segment", func(t *testing.T) {
-		// 1-chunk arena (4 KiB): far-future item spills to cold wheel, then a hot
+		// 1-chunk arena: far-future item spills to cold wheel, then a hot
 		// blocker fills the single arena chunk so AdvanceWheel hits ErrArenaFull
 		// and MUST preserve the wheel segment for retry after blocker is acked!
 		env := openRealEnv(t, 1006, nil, func(o *ShardOptions) {
-			o.ArenaMaxBytes = 4 << 10 // exactly 1 chunk of 4 KiB
+			o.ArenaMaxBytes = int64(arenaClassSizes[0]) // exactly 1 Class-0 chunk
 			o.MaxKHot = 1
 			o.MinKHot = 1
 			o.AutoPersist = true
@@ -262,15 +262,15 @@ func TestL0PerPointerIndexAndShortCircuit(t *testing.T) {
 		t.Fatalf("ClaimBatch ptrB: items=%+v err=%v", respB.Items, err)
 	}
 
-	// Cancel ptrB and verify its empty byPtr map is cleaned up.
+	// Cancel ptrB and verify its empty byPtrHead entry is cleaned up.
 	if err := tbl.CancelPointer(ctx, ptrB); err != nil {
 		t.Fatalf("CancelPointer ptrB: %v", err)
 	}
 	tbl.l0.mu.Lock()
-	_, stillIndexed := tbl.l0.byPtr[ptrB]
+	_, stillIndexed := tbl.l0.byPtrHead[ptrB]
 	tbl.l0.mu.Unlock()
 	if stillIndexed {
-		t.Fatalf("expected empty byPtr map for ptrB to be deleted after removal")
+		t.Fatalf("expected empty byPtrHead entry for ptrB to be deleted after removal")
 	}
 	if got := tbl.l0.Len(); got != 2000 {
 		t.Fatalf("expected 2000 unrelated L0 items to remain untouched, got %d", got)

@@ -1044,7 +1044,11 @@ func TestAuditWave3_Minors(t *testing.T) {
 		// Corrupt HeadWindow handle -> PeekPointer MUST return error (not skip).
 		stHot := tbl.stripeOf(ptrHot)
 		stHot.mu.Lock()
-		stHot.ptrs[ptrHot].hw.root.items[0].ArenaHandle = InvalidArenaHandle
+		if hw := &stHot.ptrs[ptrHot].hw; hw.root != nil {
+			hw.root.items[0].ArenaHandle = InvalidArenaHandle
+		} else {
+			hw.inline[0].ArenaHandle = InvalidArenaHandle
+		}
 		stHot.mu.Unlock()
 		if items, err := tbl.PeekPointer(ctx, queue.PeekPointerReq{Pointer: ptrHot, MaxItems: 10}); err == nil {
 			t.Fatalf("PeekPointer with corrupt HeadWindow handle succeeded (%d items), want arena error", len(items))
@@ -1053,12 +1057,12 @@ func TestAuditWave3_Minors(t *testing.T) {
 		// Corrupt L0 handle -> PeekPointer MUST return error (not skip).
 		l0Hash := queue.HashItemID([]byte("peek-corrupt-l0"))
 		tbl.l0.mu.Lock()
-		loc, ok := tbl.l0.index[l0Hash]
-		if !ok || loc.slot < 0 {
+		nodeIdx, ok := tbl.l0.index[l0Hash]
+		if !ok || nodeIdx == 0 || tbl.l0.nodes[nodeIdx-1].slot < 0 {
 			tbl.l0.mu.Unlock()
-			t.Fatalf("expected peek-corrupt-l0 in L0 slot, got ok=%v loc=%+v", ok, loc)
+			t.Fatalf("expected peek-corrupt-l0 in L0 slot, got ok=%v nodeIdx=%d", ok, nodeIdx)
 		}
-		tbl.l0.slots[loc.slot].entries[loc.pos].Entry.ArenaHandle = InvalidArenaHandle
+		tbl.l0.nodes[nodeIdx-1].entry.Entry.ArenaHandle = InvalidArenaHandle
 		tbl.l0.mu.Unlock()
 		if items, err := tbl.PeekPointer(ctx, queue.PeekPointerReq{Pointer: ptrL0, MaxItems: 10}); err == nil {
 			t.Fatalf("PeekPointer with corrupt L0 handle succeeded (%d items), want arena error", len(items))

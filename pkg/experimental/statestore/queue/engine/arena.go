@@ -14,8 +14,16 @@ import (
 )
 
 const (
-	// arenaSlabSize is the fixed 4 MiB mmap granularity of the user-data off-heap slab pool.
+	// arenaSlabSize is the 4 MiB mmap granularity used by the 4 KiB..256 KiB
+	// user-data off-heap slab classes. Smaller user-data classes (256 B, 512 B,
+	// 1 KiB) use 1024-chunk slabs (256 KiB, 512 KiB, 1 MiB) so every class fits
+	// within the 10-bit chunkIdx handle field.
 	arenaSlabSize = 4 << 20
+
+	// arenaMaxWarmEmptySlabsPerClass bounds the number of completely empty slabs
+	// retained per size class by ReclaimEmptySlabs to avoid mmap churn while
+	// releasing mappedBytes across workload size-class shifts.
+	arenaMaxWarmEmptySlabsPerClass = 4
 
 	// arenaFinalizeSlabSize is the 64 KiB mmap granularity of the dedicated
 	// finalize off-heap slab pool (1024 chunks of 64 bytes per slab).
@@ -32,14 +40,14 @@ const (
 	DefaultFinalizePoolMaxBytes int64 = 16 << 20
 
 	// arenaNumUserClasses is the number of user-data size-classed off-heap slab
-	// pools: 4 KiB, 16 KiB, 64 KiB, 256 KiB.
-	arenaNumUserClasses = 4
+	// pools: 256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB.
+	arenaNumUserClasses = 7
 
 	// arenaFinalizeClass is the dedicated 64-byte off-heap slab class for
 	// payload-free queue-generated finalize jobs F.
 	arenaFinalizeClass = arenaNumUserClasses
 
-	// arenaNumClasses is the total number of slab-backed classes (4 user-data
+	// arenaNumClasses is the total number of slab-backed classes (7 user-data
 	// classes plus the dedicated 64-byte finalize class).
 	arenaNumClasses = arenaNumUserClasses + 1
 
@@ -52,7 +60,7 @@ const (
 
 	// Handle bit layout (64 bits):
 	//   [classPlus1:4][slabIdx:20][chunkIdx:10][tag:30]
-	// classPlus1 in [1..6], ensuring every valid handle is non-zero.
+	// classPlus1 in [1..9], ensuring every valid handle is non-zero.
 	arenaTagBits   = 30
 	arenaChunkBits = 10
 	arenaSlabBits  = 20
@@ -76,16 +84,22 @@ const (
 
 var (
 	// arenaClassSizes defines the chunk byte size for every slab-backed class
-	// (classes 0..3 for user data, class 4 for payload-free finalize jobs).
+	// (classes 0..6 for user data, class 7 for payload-free finalize jobs).
 	arenaClassSizes = [arenaNumClasses]int{
-		4 << 10,                // Class 0: 4 KiB   (1024 chunks / 4 MiB slab)
-		16 << 10,               // Class 1: 16 KiB  (256 chunks / 4 MiB slab)
-		64 << 10,               // Class 2: 64 KiB  (64 chunks / 4 MiB slab)
-		256 << 10,              // Class 3: 256 KiB (16 chunks / 4 MiB slab)
-		arenaFinalizeChunkSize, // Class 4: 64 B    (1024 chunks / 64 KiB slab)
+		256,                    // Class 0: 256 B   (1024 chunks / 256 KiB slab)
+		512,                    // Class 1: 512 B   (1024 chunks / 512 KiB slab)
+		1 << 10,                // Class 2: 1 KiB   (1024 chunks / 1 MiB slab)
+		4 << 10,                // Class 3: 4 KiB   (1024 chunks / 4 MiB slab)
+		16 << 10,               // Class 4: 16 KiB  (256 chunks / 4 MiB slab)
+		64 << 10,               // Class 5: 64 KiB  (64 chunks / 4 MiB slab)
+		256 << 10,              // Class 6: 256 KiB (16 chunks / 4 MiB slab)
+		arenaFinalizeChunkSize, // Class 7: 64 B    (1024 chunks / 64 KiB slab)
 	}
 
 	arenaSlabSizes = [arenaNumClasses]int{
+		256 << 10,
+		512 << 10,
+		1 << 20,
 		arenaSlabSize,
 		arenaSlabSize,
 		arenaSlabSize,
@@ -94,6 +108,9 @@ var (
 	}
 
 	arenaChunksPerSlab = [arenaNumClasses]uint16{
+		1024,
+		1024,
+		1024,
 		1024,
 		256,
 		64,
@@ -155,9 +172,15 @@ func arenaClassForSize(size int) int {
 
 type arenaSlab struct {
 	class    int
-	data     []byte // 4 MiB (user classes) or 64 KiB (finalize class) anonymous mmap (zero Go GC pointers)
+	data     []byte // class-sized anonymous mmap (zero Go GC pointers)
 	meta     []uint32
 	freeList []uint16
+	// initTag is the highest tag previously issued on this slabIdx before it
+	// was reclaimed and reused (0 for a fresh slabIdx). maxTag tracks the
+	// farthest tag issued by this slab relative to initTag so reclaimed slots
+	// never collide with stale handles.
+	initTag uint32
+	maxTag  uint32
 }
 
 type arenaJumbo struct {
@@ -166,10 +189,10 @@ type arenaJumbo struct {
 	used bool
 }
 
-// Arena is a self-contained off-heap mmap slab allocator with 4 user-data size
-// classes (4 KiB, 16 KiB, 64 KiB, 256 KiB), jumbo fallback, and an independent
-// 64-byte slab pool for payload-free finalize jobs. Stored item bytes live
-// entirely outside the Go heap (zero GC scanning).
+// Arena is a self-contained off-heap mmap slab allocator with 7 user-data size
+// classes (256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB), jumbo fallback,
+// and an independent 64-byte slab pool for payload-free finalize jobs. Stored
+// item bytes live entirely outside the Go heap (zero GC scanning).
 type Arena struct {
 	mu               sync.RWMutex
 	maxBytes         int64
@@ -177,8 +200,10 @@ type Arena struct {
 	poisonOnFree     bool
 	closed           bool
 
-	slabs    [arenaNumClasses][]*arenaSlab
-	nonEmpty [arenaNumClasses][]int // slab indices with >= 1 free chunk
+	slabs        [arenaNumClasses][]*arenaSlab
+	nonEmpty     [arenaNumClasses][]int    // slab indices with >= 1 free chunk
+	freeSlabIdx  [arenaNumClasses][]int    // reclaimed nil slab indices available for reuse
+	reclaimedTag [arenaNumClasses][]uint32 // highest tag issued per slabIdx prior to reclaim
 
 	jumbos    []arenaJumbo
 	freeJumbo []int
@@ -227,6 +252,12 @@ func (a *Arena) AllocatedChunks() int64 {
 // AllocatedBytes returns the exact number of currently allocated user-data chunk bytes.
 func (a *Arena) AllocatedBytes() int64 {
 	return a.allocBytes.Load()
+}
+
+// MappedBytes returns the total anonymous off-heap bytes currently mapped by
+// the arena across all user-data slabs, finalize slabs, and live jumbo chunks.
+func (a *Arena) MappedBytes() int64 {
+	return a.mappedBytes.Load()
 }
 
 // FinalizeMaxBytes returns the configured finalize pool cap in bytes (0 = unlimited).
@@ -336,6 +367,12 @@ func (a *Arena) Alloc(size int) (ArenaHandle, []byte, error) {
 }
 
 func (a *Arena) alloc(size int, respectReserved bool) (ArenaHandle, []byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allocLocked(size, respectReserved)
+}
+
+func (a *Arena) allocLocked(size int, respectReserved bool) (ArenaHandle, []byte, error) {
 	if size < 0 {
 		return InvalidArenaHandle, nil, queue.ErrInvalidArg
 	}
@@ -348,9 +385,6 @@ func (a *Arena) alloc(size int, respectReserved bool) (ArenaHandle, []byte, erro
 	}
 
 	class := arenaClassForSize(size)
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed {
 		return InvalidArenaHandle, nil, errArenaClosed
 	}
@@ -396,9 +430,48 @@ func (a *Arena) allocFinalizeLocked(size int, force bool) (ArenaHandle, []byte, 
 	return h, buf, nil
 }
 
+func (a *Arena) mapNewSlabLocked(class int) (int, *arenaSlab, error) {
+	if len(a.freeSlabIdx[class]) == 0 && len(a.slabs[class]) >= int(arenaSlabMask) {
+		return 0, nil, errArenaOutOfMemory
+	}
+	slabSize := slabSizeForClass(class)
+	mem, err := mmapAnon(slabSize)
+	if err != nil {
+		return 0, nil, err
+	}
+	n := int(arenaChunksPerSlab[class])
+	free := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		// Reverse order so chunk 0 allocates first.
+		free[i] = uint16(n - 1 - i)
+	}
+	var slabIdx int
+	var initTag uint32
+	if freeN := len(a.freeSlabIdx[class]); freeN > 0 {
+		slabIdx = a.freeSlabIdx[class][freeN-1]
+		a.freeSlabIdx[class] = a.freeSlabIdx[class][:freeN-1]
+		initTag = a.reclaimedTag[class][slabIdx]
+	} else {
+		slabIdx = len(a.slabs[class])
+		a.slabs[class] = append(a.slabs[class], nil)
+		a.reclaimedTag[class] = append(a.reclaimedTag[class], 0)
+	}
+	sl := &arenaSlab{
+		class:    class,
+		data:     mem,
+		meta:     make([]uint32, n),
+		freeList: free,
+		initTag:  initTag,
+		maxTag:   initTag,
+	}
+	a.slabs[class][slabIdx] = sl
+	a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
+	a.mappedBytes.Add(int64(slabSize))
+	return slabIdx, sl, nil
+}
+
 func (a *Arena) allocSlabChunkLocked(class, size int) (ArenaHandle, []byte, error) {
 	chunkSize := chunkSizeForClass(class)
-	slabSize := slabSizeForClass(class)
 
 	var slabIdx int
 	var sl *arenaSlab
@@ -406,7 +479,7 @@ func (a *Arena) allocSlabChunkLocked(class, size int) (ArenaHandle, []byte, erro
 		last := len(a.nonEmpty[class]) - 1
 		idx := a.nonEmpty[class][last]
 		cand := a.slabs[class][idx]
-		if len(cand.freeList) > 0 {
+		if cand != nil && len(cand.freeList) > 0 {
 			slabIdx = idx
 			sl = cand
 			break
@@ -415,29 +488,11 @@ func (a *Arena) allocSlabChunkLocked(class, size int) (ArenaHandle, []byte, erro
 	}
 
 	if sl == nil {
-		if len(a.slabs[class]) >= int(arenaSlabMask) {
-			return InvalidArenaHandle, nil, errArenaOutOfMemory
-		}
-		mem, err := mmapAnon(slabSize)
+		var err error
+		slabIdx, sl, err = a.mapNewSlabLocked(class)
 		if err != nil {
 			return InvalidArenaHandle, nil, err
 		}
-		n := int(arenaChunksPerSlab[class])
-		free := make([]uint16, n)
-		for i := 0; i < n; i++ {
-			// Reverse order so chunk 0 allocates first.
-			free[i] = uint16(n - 1 - i)
-		}
-		sl = &arenaSlab{
-			class:    class,
-			data:     mem,
-			meta:     make([]uint32, n),
-			freeList: free,
-		}
-		slabIdx = len(a.slabs[class])
-		a.slabs[class] = append(a.slabs[class], sl)
-		a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
-		a.mappedBytes.Add(int64(slabSize))
 	}
 
 	flLast := len(sl.freeList) - 1
@@ -451,11 +506,17 @@ func (a *Arena) allocSlabChunkLocked(class, size int) (ArenaHandle, []byte, erro
 	}
 
 	prevTag := sl.meta[chunkIdx] & arenaChunkTagMask
+	if prevTag == 0 {
+		prevTag = sl.initTag
+	}
 	nextTag := (prevTag + 1) & arenaChunkTagMask
 	if nextTag == 0 {
 		nextTag = 1
 	}
 	sl.meta[chunkIdx] = arenaChunkAllocBit | nextTag
+	if ((nextTag - sl.initTag) & arenaChunkTagMask) > ((sl.maxTag - sl.initTag) & arenaChunkTagMask) {
+		sl.maxTag = nextTag
+	}
 
 	off := int(chunkIdx) * chunkSize
 	buf := sl.data[off : off+size : off+chunkSize]
@@ -535,7 +596,7 @@ func (a *Arena) readLocked(h ArenaHandle, length int) ([]byte, error) {
 		return nil, errArenaInvalidHandle
 	}
 	sl := a.slabs[class][slabIdx]
-	if int(chunkIdx) >= len(sl.meta) {
+	if sl == nil || int(chunkIdx) >= len(sl.meta) {
 		return nil, errArenaInvalidHandle
 	}
 	m := sl.meta[chunkIdx]
@@ -583,7 +644,7 @@ func (a *Arena) validateHandleLocked(h ArenaHandle) (class int, chunkBytes int64
 		return 0, 0, false
 	}
 	sl := a.slabs[class][slabIdx]
-	if int(chunkIdx) >= len(sl.meta) {
+	if sl == nil || int(chunkIdx) >= len(sl.meta) {
 		return 0, 0, false
 	}
 	m := sl.meta[chunkIdx]
@@ -626,7 +687,7 @@ func (a *Arena) freeLocked(h ArenaHandle) error {
 		return errArenaInvalidHandle
 	}
 	sl := a.slabs[class][slabIdx]
-	if int(chunkIdx) >= len(sl.meta) {
+	if sl == nil || int(chunkIdx) >= len(sl.meta) {
 		return errArenaInvalidHandle
 	}
 	m := sl.meta[chunkIdx]
@@ -655,11 +716,66 @@ func (a *Arena) freeLocked(h ArenaHandle) error {
 	return nil
 }
 
+// ReclaimEmptySlabs unmaps completely empty slabs beyond
+// arenaMaxWarmEmptySlabsPerClass per class, bounded to at most maxUnmaps slabs
+// per call (unlimited when maxUnmaps <= 0). Reclaimed slab indices are recorded
+// in freeSlabIdx for reuse without growing slabs[class] unboundedly, and stale
+// handles targeting reclaimed slabs safely return errArenaInvalidHandle.
+func (a *Arena) ReclaimEmptySlabs(maxUnmaps int) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return 0
+	}
+	unmapped := 0
+	for c := 0; c < arenaNumClasses; c++ {
+		if maxUnmaps > 0 && unmapped >= maxUnmaps {
+			break
+		}
+		fullChunks := int(arenaChunksPerSlab[c])
+		slabSize := int64(slabSizeForClass(c))
+		warmEmpty := 0
+		reclaimedAny := false
+		for idx, sl := range a.slabs[c] {
+			if sl == nil || len(sl.freeList) != fullChunks {
+				continue
+			}
+			if warmEmpty < arenaMaxWarmEmptySlabsPerClass {
+				warmEmpty++
+				continue
+			}
+			if maxUnmaps > 0 && unmapped >= maxUnmaps {
+				break
+			}
+			if err := munmapAnon(sl.data); err != nil {
+				continue
+			}
+			sl.data = nil
+			a.reclaimedTag[c][idx] = sl.maxTag
+			a.slabs[c][idx] = nil
+			a.freeSlabIdx[c] = append(a.freeSlabIdx[c], idx)
+			a.mappedBytes.Add(-slabSize)
+			unmapped++
+			reclaimedAny = true
+		}
+		if reclaimedAny {
+			dst := a.nonEmpty[c][:0]
+			for _, idx := range a.nonEmpty[c] {
+				if idx >= 0 && idx < len(a.slabs[c]) && a.slabs[c][idx] != nil && len(a.slabs[c][idx].freeList) > 0 {
+					dst = append(dst, idx)
+				}
+			}
+			a.nonEmpty[c] = dst
+		}
+	}
+	return unmapped
+}
+
 func (a *Arena) hasFreeSlabChunkLocked(class int) bool {
 	for len(a.nonEmpty[class]) > 0 {
 		last := len(a.nonEmpty[class]) - 1
 		idx := a.nonEmpty[class][last]
-		if len(a.slabs[class][idx].freeList) > 0 {
+		if cand := a.slabs[class][idx]; cand != nil && len(cand.freeList) > 0 {
 			return true
 		}
 		a.nonEmpty[class] = a.nonEmpty[class][:last]
@@ -671,30 +787,8 @@ func (a *Arena) ensureSlabChunkLocked(class int) error {
 	if a.hasFreeSlabChunkLocked(class) {
 		return nil
 	}
-	if len(a.slabs[class]) >= int(arenaSlabMask) {
-		return errArenaOutOfMemory
-	}
-	slabSize := slabSizeForClass(class)
-	mem, err := mmapAnon(slabSize)
-	if err != nil {
-		return err
-	}
-	n := int(arenaChunksPerSlab[class])
-	free := make([]uint16, n)
-	for i := 0; i < n; i++ {
-		free[i] = uint16(n - 1 - i)
-	}
-	sl := &arenaSlab{
-		class:    class,
-		data:     mem,
-		meta:     make([]uint32, n),
-		freeList: free,
-	}
-	slabIdx := len(a.slabs[class])
-	a.slabs[class] = append(a.slabs[class], sl)
-	a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
-	a.mappedBytes.Add(int64(slabSize))
-	return nil
+	_, _, err := a.mapNewSlabLocked(class)
+	return err
 }
 
 // ReallocPackedItem atomically replaces oldHandle with a newly packed
@@ -875,7 +969,9 @@ func (a *Arena) allocPackedFinalizeItem(itemID []byte, force bool) (ArenaHandle,
 
 func (a *Arena) allocPackedItem(itemID, constraintKeys, payload []byte, respectReserved bool) (ArenaHandle, uint32, error) {
 	total := packedItemHeaderLen + len(itemID) + len(constraintKeys) + len(payload)
-	h, dst, err := a.alloc(total, respectReserved)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	h, dst, err := a.allocLocked(total, respectReserved)
 	if err != nil {
 		return InvalidArenaHandle, 0, err
 	}
@@ -977,6 +1073,9 @@ func (a *Arena) Close() error {
 	var firstErr error
 	for c := 0; c < arenaNumClasses; c++ {
 		for _, sl := range a.slabs[c] {
+			if sl == nil || sl.data == nil {
+				continue
+			}
 			if err := munmapAnon(sl.data); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -984,6 +1083,8 @@ func (a *Arena) Close() error {
 		}
 		a.slabs[c] = nil
 		a.nonEmpty[c] = nil
+		a.freeSlabIdx[c] = nil
+		a.reclaimedTag[c] = nil
 	}
 	for i := range a.jumbos {
 		if a.jumbos[i].data != nil {
