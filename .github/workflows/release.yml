@@ -94,11 +94,24 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             "${release_pr_body_arg[@]}" \
             --output /tmp/RELEASE_NOTES.md
+      - name: Check signing credentials for the macOS beta
+        if: github.ref == 'refs/tags/v1.56.0-beta.1'
+        env:
+          HAS_CERTIFICATE: ${{ secrets.MACOS_SIGN_P12 != '' }}
+        run: |
+          if [ "$HAS_CERTIFICATE" != "true" ]; then
+            echo "::error::This beta requires a macOS signing certificate"
+            exit 1
+          fi
       - name: Build prerelease notes
         if: needs.check-release-type.outputs.prerelease != ''
         run: |
           {
             echo "## Prerelease"
+            if [ "$GITHUB_REF_NAME" = "v1.56.0-beta.1" ]; then
+              echo
+              echo "This beta skips Apple notarization. macOS may block binaries downloaded through a browser."
+            fi
             echo
             echo "This prerelease was built from \`${GITHUB_REF_NAME}\`."
             echo
@@ -114,9 +127,9 @@ jobs:
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_ISSUER_ID: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+          MACOS_NOTARY_KEY_ID: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          MACOS_NOTARY_KEY: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_KEY || '' }}
   npm:
     runs-on: ubuntu-22.04
     needs: [goreleaser, check-release-type]
