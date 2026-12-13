@@ -114,30 +114,21 @@ jobs:
             echo
             echo "- Commit: \`$(git rev-parse HEAD)\`"
           } > /tmp/RELEASE_NOTES.md
-      - name: Add macOS notice to release notes
-        run: |
-          {
-            echo '> macOS may block browser downloads of signed binaries until Apple notarizes them.'
-            printf '> Run `npx inngest-cli@%s` for this version.\n\n' "${GITHUB_REF_NAME#v}"
-            cat /tmp/RELEASE_NOTES.md
-          } > /tmp/release-with-notice.md
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: "~> v2"
-          args: release --clean --verbose --release-notes=/tmp/release-with-notice.md
+          args: release --clean --verbose --release-notes=/tmp/RELEASE_NOTES.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-      - name: Pass the generated cask to the Homebrew job
-        if: needs.check-release-type.outputs.prerelease == ''
+      - name: Export the generated Homebrew cask
         id: cask
         run: echo "cask=$(base64 -w 0 dist/homebrew/Casks/inngest.rb)" >> "$GITHUB_OUTPUT"
 
-  homebrew:
-    if: needs.check-release-type.outputs.prerelease == ''
-    needs: [goreleaser, check-release-type]
+  notarize:
+    needs: [goreleaser]
     runs-on: macos-latest
     permissions:
       contents: read
@@ -164,6 +155,7 @@ jobs:
           done
           zip -q macos.zip amd64/inngest arm64/inngest
       - name: Notarize both macOS binaries
+        id: submit
         shell: bash
         env:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
@@ -177,20 +169,32 @@ jobs:
           xcrun notarytool submit macos.zip --key "$key" --key-id "$MACOS_NOTARY_KEY_ID" \
             --issuer "$MACOS_NOTARY_ISSUER_ID" --wait --timeout 20m --output-format json | tee result.json
           jq -e '.status == "Accepted"' result.json
+      - name: Explain notarization failure
+        if: failure() && steps.submit.outcome == 'failure'
+        run: |
+          echo 'npm publishes independently. Re-run this job to retry notarization without republishing.' >> "$GITHUB_STEP_SUMMARY"
+
+  homebrew:
+    if: needs.check-release-type.outputs.prerelease == ''
+    needs: [goreleaser, check-release-type, notarize]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
       - name: Check out the Homebrew tap
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: inngest/homebrew-tap
           token: ${{ secrets.TAP_GITHUB_TOKEN }}
-          path: tap
           persist-credentials: false
       - name: Update the cask
-        run: cp inngest.rb tap/Casks/inngest.rb
+        env:
+          CASK: ${{ needs.goreleaser.outputs.cask }}
+        run: echo "${CASK:?Missing generated Homebrew cask}" | base64 --decode > Casks/inngest.rb
       - name: Open Homebrew tap PR
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.TAP_GITHUB_TOKEN }}
-          path: tap
           branch: goreleaser/inngest-${{ github.ref_name }}
           base: main
           commit-message: Brew cask update for inngest version ${{ github.ref_name }}
