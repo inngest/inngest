@@ -12,6 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -349,7 +350,8 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		errors.Is(err, ErrIdemTombstone),
 		errors.Is(err, ErrAlreadyExists):
 		return statusConflict, 0, false
-	case errors.Is(err, kvstore.ErrOverlayFull):
+	case errors.Is(err, kvstore.ErrOverlayFull),
+		errors.Is(err, stqueue.ErrOverlayFull):
 		return statusOverlayFull, rejOverlayFull, true
 	case errors.Is(err, engine.ErrIndexFull):
 		return statusLimitExceeded, rejIndexFull, true

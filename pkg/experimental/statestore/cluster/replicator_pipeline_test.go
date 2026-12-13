@@ -803,7 +803,13 @@ func TestFollowerReorderWaitOutOfOrderAndTimeout(t *testing.T) {
 				ShardID: shardID,
 				Epoch:   1,
 				Term:    1,
-				Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: 10}},
+				Records: []wal.Record{{
+					Type:       wal.RecSaveStep,
+					ShardID:    shardID,
+					Term:       1,
+					LSN:        10,
+					PrefixHash: wal.NextPrefixHash(0, 1, 10, wal.RecSaveStep, nil),
+				}},
 			})
 		}()
 		deadline := time.Now().Add(time.Second)
@@ -843,7 +849,13 @@ func TestFollowerReorderWaitOutOfOrderAndTimeout(t *testing.T) {
 				ShardID: shardID,
 				Epoch:   1,
 				Term:    1,
-				Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: 5}},
+				Records: []wal.Record{{
+					Type:       wal.RecSaveStep,
+					ShardID:    shardID,
+					Term:       1,
+					LSN:        5,
+					PrefixHash: wal.NextPrefixHash(0, 1, 5, wal.RecSaveStep, nil),
+				}},
 			})
 		}()
 		time.Sleep(5 * time.Millisecond)

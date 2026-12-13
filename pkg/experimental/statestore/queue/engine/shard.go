@@ -175,6 +175,8 @@ type Shard struct {
 	unfenceMu     lockrank.Mutex[lockrank.QueueUnfence]
 	fenceCh       chan struct{}
 	fenceChClosed bool
+	escalating    bool          // true while EscalateStuckFenced writes the install marker off unfenceMu
+	escalateDone  chan struct{} // closed when an in-flight EscalateStuckFenced completes
 
 	hookMu  lockrank.RWMutex[lockrank.QueueHook]
 	repHook ReplicationHook
@@ -211,6 +213,7 @@ type Shard struct {
 	fenced           atomic.Bool
 	replicaOnly      atomic.Bool
 	needsCatchup     atomic.Bool
+	walForgotten     atomic.Bool
 	installing       atomic.Bool
 	closing          atomic.Bool
 	closed           atomic.Bool
@@ -955,6 +958,7 @@ func (s *Shard) Stage(payload []byte) (Staged, error) {
 		}, nil
 	}
 
+	s.ensureWALRegistered()
 	forceSync := s.walCoord == nil || s.walCoord.IsAutoSync(s.shardID)
 	rec := wal.Record{
 		Type:    s.recordType,
@@ -1527,7 +1531,14 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 	if s.closed.Load() {
 		return queue.ErrClosed
 	}
-	if s.wal == nil || s.fenced.Load() || s.needsCatchup.Load() {
+	if s.wal == nil {
+		return nil
+	}
+	if s.needsCatchup.Load() {
+		s.releaseWALForNeedsCatchup()
+		return nil
+	}
+	if s.fenced.Load() {
 		return nil
 	}
 
@@ -1539,10 +1550,16 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 		s.applyMu.Unlock()
 		return queue.ErrClosed
 	}
-	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+	if s.needsCatchup.Load() {
+		s.releaseWALForNeedsCatchupLocked()
 		s.applyMu.Unlock()
 		return nil
 	}
+	if s.fenced.Load() || s.installing.Load() {
+		s.applyMu.Unlock()
+		return nil
+	}
+	s.ensureWALRegistered()
 	walResetGen := s.wal.ShardResetGen(s.shardID)
 	var coordResetGen uint64
 	if s.walCoord != nil {
@@ -2280,11 +2297,17 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 			if err := s.wal.PersistCommittedLSN(s.shardID, snapLSN); err != nil {
 				s.stageMu.Unlock()
 				s.broadcastCommitWaiters()
+				// AppendShardReset already cleared the forgotten bit in wal.ckpt;
+				// re-release the WAL floor so the shard does not pin shared WAL
+				// segments while still in NeedsCatchup.
+				s.walForgotten.Store(false)
+				s.releaseWALForNeedsCatchupLocked()
 				_ = newTbl.Close()
 				return err
 			}
 		}
 	}
+	s.ensureWALRegistered()
 	if s.walCoord != nil {
 		var resetCkpt uint64
 		if snapLSN > 0 {
@@ -2298,6 +2321,7 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 	// coldqueue.install.inprogress (+ SyncDir) and publish the restored Table.
 	if phased != nil {
 		if err := phased.CompleteSnapshotInstall(); err != nil {
+			s.releaseWALForNeedsCatchupLocked()
 			_ = newTbl.Close()
 			return err
 		}

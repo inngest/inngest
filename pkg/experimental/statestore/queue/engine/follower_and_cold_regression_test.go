@@ -98,22 +98,30 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 		}
 
 		// Now send the next batch carrying leaderCommittedLSN = lastAdmitted.
-		// Follower MUST return ErrOverlayFull (NACKing the new batch pre-WAL)
-		// AND advance CommittedLSN == lastAdmitted so the overlay drains!
+		// Store MUST return ErrOverlayFull (NACKing the new batch pre-WAL)
+		// WITHOUT advancing CommittedLSN (prefix verification belongs to Follower).
 		nextLSN := lastAdmitted + 1
 		nextRec := makeRec(31, 1, nextLSN, ptr, gid, clk.NowMS(), body)
 		err = sh.ApplyReplicatedWithCommit([]wal.Record{nextRec}, lastAdmitted)
 		if !errors.Is(err, queue.ErrOverlayFull) {
 			t.Fatalf("ApplyReplicatedWithCommit(%d, commit=%d) = %v, want ErrOverlayFull", nextLSN, lastAdmitted, err)
 		}
-		if got := sh.CommittedLSN(); got != lastAdmitted {
-			t.Fatalf("CommittedLSN = %d, want %d after ErrOverlayFull with leaderCommittedLSN", got, lastAdmitted)
+		if got := sh.CommittedLSN(); got != 0 {
+			t.Fatalf("CommittedLSN = %d, want 0 after pre-WAL ErrOverlayFull (store must not commit unverified prefix)", got)
 		}
 		if got := sh.DurableLSN(); got != lastAdmitted {
 			t.Fatalf("DurableLSN = %d, want %d (rejected batch must not advance WAL)", got, lastAdmitted)
 		}
 		if pressureCalls.Load() == 0 {
 			t.Fatal("expected OnOverlayPressure callback on ErrOverlayFull")
+		}
+
+		// Deliver the Follower-verified commit watermark via ApplyReplicatedWithCommit(nil, lastAdmitted).
+		if err := sh.ApplyReplicatedWithCommit(nil, lastAdmitted); err != nil {
+			t.Fatalf("ApplyReplicatedWithCommit(nil, %d): %v", lastAdmitted, err)
+		}
+		if got := sh.CommittedLSN(); got != lastAdmitted {
+			t.Fatalf("CommittedLSN = %d, want %d after verified commit advance", got, lastAdmitted)
 		}
 
 		// Overlay must drain (either synchronously in best-effort Apply or via applier).
@@ -202,8 +210,14 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 		if !errors.Is(err, queue.ErrOverlayFull) {
 			t.Fatalf("ApplyReplicatedWithCommit(%d, commit=%d) = %v, want ErrOverlayFull", nextLSN, lastAdmitted, err)
 		}
+		if got := sh.CommittedLSN(); got != 0 {
+			t.Fatalf("CommittedLSN = %d, want 0 after pre-WAL ErrOverlayFull", got)
+		}
+		if err := sh.ApplyReplicatedWithCommit(nil, lastAdmitted); err != nil {
+			t.Fatalf("ApplyReplicatedWithCommit(nil, %d): %v", lastAdmitted, err)
+		}
 		if got := sh.CommittedLSN(); got != lastAdmitted {
-			t.Fatalf("CommittedLSN = %d, want %d", got, lastAdmitted)
+			t.Fatalf("CommittedLSN = %d, want %d after verified commit advance", got, lastAdmitted)
 		}
 
 		// Background applier must persist commit, spill cold headroom, and drain overlay.

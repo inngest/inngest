@@ -128,9 +128,10 @@ var (
 	_ contextFlushPendingStore = (*QueueShard)(nil)
 	_ healthCheckStore         = (*QueueShard)(nil)
 	_ shardStore               = (*QueueShard)(nil)
-	_ reclaimableStore         = (*QueueShard)(nil)
-	_ contextReclaimableStore  = (*QueueShard)(nil)
-	_ FileSnapshotStore         = (*QueueShard)(nil)
+	_ reclaimableStore            = (*QueueShard)(nil)
+	_ contextReclaimableStore     = (*QueueShard)(nil)
+	_ stuckFencedEscalatableStore = (*QueueShard)(nil)
+	_ FileSnapshotStore           = (*QueueShard)(nil)
 	_ SnapshotEngineTagAcceptor = (*QueueShard)(nil)
 	_ PinnedSnapshotStore       = (*QueueShard)(nil)
 	_ io.Closer                = (*QueueShard)(nil)
@@ -928,6 +929,17 @@ func (s *QueueShard) AcceptsSnapshotEngineTag(remoteTag string) bool {
 // before serving or participating in primary elections.
 func (s *QueueShard) NeedsCatchup() bool {
 	return s.shard.NeedsCatchup()
+}
+
+// EscalateStuckFenced transitions a fenced QueueShard that is pinning the
+// shared WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for
+// healthy shards. It durably persists coldqueue.install.inprogress BEFORE
+// latching needsCatchup or calling ForgetShard so a crash always reopens in
+// NeedsCatchup. It returns (true, nil) only on the actual false -> true
+// transition into NeedsCatchup.
+func (s *QueueShard) EscalateStuckFenced() (bool, error) {
+	escalated, err := s.shard.EscalateStuckFenced()
+	return escalated, mapQueueError(err)
 }
 
 // FlushForSnapshot ensures every committed record up to snapLSN is persisted

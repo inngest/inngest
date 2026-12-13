@@ -24,6 +24,11 @@ func isFollowerClosedErr(err error) bool {
 		errors.Is(err, ErrReplicaClosed)
 }
 
+func isOverlayFullErr(err error) bool {
+	return errors.Is(err, kvstore.ErrOverlayFull) ||
+		errors.Is(err, stqueue.ErrOverlayFull)
+}
+
 // followerStore is the minimal replication apply interface shared by
 // *engine.Engine and *IdemStore.
 type followerStore interface {
@@ -456,6 +461,9 @@ func (f *Follower) verifyLocalAnchorLocked(lsn, term, prefixHash uint64) bool {
 	if lsn == 0 {
 		return term == 0 && prefixHash == 0
 	}
+	if prefixHash == 0 {
+		return false
+	}
 	if lsn == f.durableLSN {
 		if f.lastTerm != 0 && term != f.lastTerm {
 			return false
@@ -554,6 +562,9 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.durableLSN = anchorLSN
 	f.lastTerm = anchorTerm
 	f.prefixHash = anchorHash
+	if f.verifiedLSN > anchorLSN {
+		f.verifiedLSN = anchorLSN
+	}
 	f.needsCatchup = false
 	f.atomicStalled.Store(false)
 	f.applyDiverged = false
@@ -604,6 +615,9 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 	for _, rec := range records {
 		if rec.ShardID != f.shardID {
 			return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
+		}
+		if rec.LSN > 0 && rec.PrefixHash == 0 {
+			return false, fmt.Sprintf("overlap record at lsn %d missing prefix hash", rec.LSN)
 		}
 		if rec.LSN == f.durableLSN {
 			if f.lastTerm != 0 && rec.Term != f.lastTerm {
@@ -1231,6 +1245,41 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 			ErrMsg:     ErrTermStale.Error(),
 		}
 	}
+
+	// Replicated data records (LSN > 0) and non-zero truncate anchors must carry
+	// a non-zero PrefixHash before overlap verification, anchor verification, or
+	// WAL mutation so a missing hash can never bypass verification or let the
+	// WAL synthesize a hash from an unverified local prefix. Empty heartbeats
+	// and RecShardReset at LSN == 0 are unaffected.
+	if batch.TruncateToLSN > 0 && batch.TruncateToHash == 0 {
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   f.lastTerm,
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     fmt.Sprintf("truncate anchor at lsn %d missing prefix hash", batch.TruncateToLSN),
+		}
+	}
+	for i := range batch.Records {
+		rec := batch.Records[i]
+		if rec.LSN > 0 && rec.PrefixHash == 0 {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     fmt.Sprintf("replicated record at lsn %d missing prefix hash", rec.LSN),
+			}
+		}
+	}
 	if batch.Term > f.leaderCommittedTerm {
 		f.leaderCommittedTerm = batch.Term
 		f.atomicLeaderCommitted.Store(batch.LeaderCommittedLSN)
@@ -1668,12 +1717,41 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
 				return f.needTruncateAckLocked(err.Error())
 			}
-			if errors.Is(err, kvstore.ErrOverlayFull) && max(stDur, stStaged) <= f.durableLSN {
+			if isOverlayFullErr(err) && max(stDur, stStaged) <= f.durableLSN {
 				// Deliver the verified commit watermark even when the new batch
 				// cannot enter a full overlay so already-durable records on
 				// this follower can drain and clear overlay space.
 				if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() || verifiedCommit > f.appliedLSN {
-					_ = f.store.ApplyReplicatedWithCommit(nil, verifiedCommit)
+					if commitErr := f.store.ApplyReplicatedWithCommit(nil, verifiedCommit); commitErr != nil {
+						if isFollowerClosedErr(commitErr) {
+							return ReplAckMsg{
+								ShardID:    f.shardID,
+								Epoch:      f.epoch,
+								Term:       f.term,
+								OK:         false,
+								LastTerm:   f.lastTerm,
+								DurableLSN: f.durableLSN,
+								AppliedLSN: f.appliedLSN,
+								PrefixHash: f.prefixHash,
+								ErrMsg:     commitErr.Error(),
+							}
+						}
+						if !isOverlayFullErr(commitErr) && !errors.Is(commitErr, stqueue.ErrArenaFull) {
+							f.recordApplyDivergedLocked(ctx, "overlay_commit_advance", commitErr)
+							return ReplAckMsg{
+								ShardID:     f.shardID,
+								Epoch:       f.epoch,
+								Term:        f.term,
+								OK:          false,
+								NeedCatchup: true,
+								LastTerm:    f.lastTerm,
+								DurableLSN:  f.durableLSN,
+								AppliedLSN:  f.appliedLSN,
+								PrefixHash:  f.prefixHash,
+								ErrMsg:      commitErr.Error(),
+							}
+						}
+					}
 				}
 				f.appliedLSN = f.store.AppliedLSN()
 			}

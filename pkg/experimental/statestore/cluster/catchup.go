@@ -14,7 +14,6 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -2238,17 +2237,31 @@ func (r *Replica) HandleCatchupLiveBatch(msg CatchupLiveBatchMsg) CatchupLiveAck
 		}
 	}
 
-	if msg.LeaderCommittedLSN > recv.leaderCommittedLSN {
-		recv.leaderCommittedLSN = msg.LeaderCommittedLSN
-	}
-
 	if len(msg.Records) == 0 {
+		if msg.LeaderCommittedLSN > recv.leaderCommittedLSN {
+			recv.leaderCommittedLSN = msg.LeaderCommittedLSN
+		}
 		return CatchupLiveAckMsg{
 			ShardID:   r.shardID,
 			SessionID: msg.SessionID,
 			OK:        true,
 			LastLSN:   recv.lastLSN,
 		}
+	}
+
+	if err := validateReplicatedRecordHashes(msg.Records); err != nil {
+		recv.err = err
+		recv.signalLocked()
+		return CatchupLiveAckMsg{
+			ShardID:   r.shardID,
+			SessionID: msg.SessionID,
+			OK:        false,
+			ErrMsg:    err.Error(),
+		}
+	}
+
+	if msg.LeaderCommittedLSN > recv.leaderCommittedLSN {
+		recv.leaderCommittedLSN = msg.LeaderCommittedLSN
 	}
 
 	if !recv.initialized {
@@ -2624,6 +2637,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	if startResp.DeltaMode {
 		if err := catchupCtx.Err(); err != nil {
 			return err
+		}
+		if err := validateReplicatedRecordHashes(startResp.DeltaRecords); err != nil {
+			r.follower.SetNeedsCatchup(true)
+			failReason = catchupFailReplay
+			return fmt.Errorf("cluster: apply catchup delta records: %w", err)
 		}
 		_, _, _, _ = r.store.Fence()
 		r.recordFence("catchup")
@@ -3508,6 +3526,9 @@ func (b *catchupReplayBatcher) maybeReportProgress(lsn uint64) error {
 }
 
 func (b *catchupReplayBatcher) Add(rec wal.Record) error {
+	if rec.LSN > 0 && rec.PrefixHash == 0 {
+		return fmt.Errorf("replicated record at lsn %d missing prefix hash", rec.LSN)
+	}
 	recBytes := catchupReplayRecordBytes(rec)
 	if len(b.batch) > 0 && (len(b.batch) >= catchupReplayMaxBatchRecords || b.batchBytes+recBytes > b.maxBatchBytes) {
 		if err := b.Flush(); err != nil {
@@ -3650,20 +3671,33 @@ func (r *Replica) sendCatchupReplayKeepalive(ctx context.Context, primaryAddr st
 	return nil
 }
 
-func (r *Replica) catchupReplayMaxBatchBytes() int {
-	if kv, ok := r.store.(*KVShard); ok {
-		if tbl := kv.Table(); tbl != nil {
-			if budget := tbl.OverlayBudget(); budget > 0 {
-				half := budget / 2
-				if half < 1 {
-					half = 1
-				}
-				if half > catchupReplayMaxBytesCap {
-					return catchupReplayMaxBytesCap
-				}
-				return int(half)
-			}
+func validateReplicatedRecordHashes(records []wal.Record) error {
+	for i := range records {
+		if records[i].LSN > 0 && records[i].PrefixHash == 0 {
+			return fmt.Errorf("replicated record at lsn %d missing prefix hash", records[i].LSN)
 		}
+	}
+	return nil
+}
+
+func (r *Replica) catchupReplayMaxBatchBytes() int {
+	var budget int64
+	if ob, ok := r.store.(interface{ OverlayBudget() int64 }); ok {
+		budget = ob.OverlayBudget()
+	} else if kv, ok := r.store.(*KVShard); ok {
+		if tbl := kv.Table(); tbl != nil {
+			budget = tbl.OverlayBudget()
+		}
+	}
+	if budget > 0 {
+		half := budget / 2
+		if half < 1 {
+			half = 1
+		}
+		if half > catchupReplayMaxBytesCap {
+			return catchupReplayMaxBytesCap
+		}
+		return int(half)
 	}
 	return catchupReplayDefaultMaxBytes
 }
@@ -3702,6 +3736,9 @@ func (r *Replica) applyCatchupBatchWithDrain(
 	if len(batch) == 0 {
 		return nil
 	}
+	if err := validateReplicatedRecordHashes(batch); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -3737,7 +3774,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, kvstore.ErrOverlayFull) {
+	if !isOverlayFullErr(err) {
 		return err
 	}
 	if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {
@@ -3747,7 +3784,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, kvstore.ErrOverlayFull) || len(batch) == 1 {
+	if !isOverlayFullErr(err) || len(batch) == 1 {
 		return err
 	}
 	// The batch itself exceeds available overlay headroom (for example when
@@ -3760,7 +3797,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 		}
 		single := batch[i : i+1]
 		if err := applyAndRecord(single); err != nil {
-			if !errors.Is(err, kvstore.ErrOverlayFull) {
+			if !isOverlayFullErr(err) {
 				return err
 			}
 			if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {

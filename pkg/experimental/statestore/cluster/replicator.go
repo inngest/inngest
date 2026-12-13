@@ -14,6 +14,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -598,7 +599,8 @@ func (p *peerState) clearOverlayBackpressureLocked() {
 
 func isOverlayFullAck(ack ReplAckMsg) bool {
 	return !ack.OK && !ack.NeedCatchup && !ack.NeedTruncate &&
-		strings.Contains(ack.ErrMsg, kvstore.ErrOverlayFull.Error())
+		(strings.Contains(ack.ErrMsg, kvstore.ErrOverlayFull.Error()) ||
+			strings.Contains(ack.ErrMsg, stqueue.ErrOverlayFull.Error()))
 }
 
 // Replicator manages asynchronous ISR replication from one primary shard to

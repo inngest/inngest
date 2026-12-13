@@ -171,40 +171,96 @@ func (s *Shard) FlushWAL() error {
 
 // AppendTermBarrier durably appends a RecTermBarrier starting term on this
 // shard's WAL stream. Releases stageMu BEFORE updating Table.SetLastLSN so no
-// stageMu critical section ever calls into Table.
+// stageMu critical section ever calls into Table. Waits for any in-flight
+// EscalateStuckFenced and rejects if NeedsCatchup is latched so it never
+// un-forgets an escalated shard.
 func (s *Shard) AppendTermBarrier(term uint64) (uint64, error) {
-	s.stageMu.Lock()
-	if s.closed.Load() || s.closing.Load() {
-		s.stageMu.Unlock()
-		return 0, queue.ErrClosed
-	}
-	if s.wal == nil {
+	for {
+		s.unfenceMu.Lock()
+		s.waitEscalationLocked()
+		if s.closed.Load() || s.closing.Load() {
+			s.unfenceMu.Unlock()
+			return 0, queue.ErrClosed
+		}
+		if s.needsCatchup.Load() {
+			s.unfenceMu.Unlock()
+			return 0, coldqueue.ErrNeedsCatchup
+		}
+		s.unfenceMu.Unlock()
+
+		if s.wal != nil && s.walCoord != nil && s.walForgotten.Load() {
+			s.reclaimMu.Lock()
+			s.applyMu.Lock()
+			if s.closed.Load() || s.closing.Load() {
+				s.applyMu.Unlock()
+				s.reclaimMu.Unlock()
+				return 0, queue.ErrClosed
+			}
+			if s.needsCatchup.Load() {
+				s.applyMu.Unlock()
+				s.reclaimMu.Unlock()
+				return 0, coldqueue.ErrNeedsCatchup
+			}
+			s.ensureWALRegistered()
+			s.applyMu.Unlock()
+			s.reclaimMu.Unlock()
+			continue
+		}
+
+		s.stageMu.Lock()
+		if s.closed.Load() || s.closing.Load() {
+			s.stageMu.Unlock()
+			return 0, queue.ErrClosed
+		}
+		s.unfenceMu.Lock()
+		if s.escalating {
+			done := s.escalateDone
+			s.unfenceMu.Unlock()
+			s.stageMu.Unlock()
+			if done != nil {
+				<-done
+			}
+			continue
+		}
+		if s.needsCatchup.Load() {
+			s.unfenceMu.Unlock()
+			s.stageMu.Unlock()
+			return 0, coldqueue.ErrNeedsCatchup
+		}
+		s.unfenceMu.Unlock()
+
+		if s.wal == nil {
+			s.term.Store(term)
+			s.stageGen.Add(1)
+			s.stageMu.Unlock()
+			s.broadcastCommitWaiters()
+			return 0, nil
+		}
+		if s.walCoord != nil && s.walForgotten.Load() {
+			s.stageMu.Unlock()
+			continue
+		}
+		if err := s.wal.Flush(); err != nil {
+			s.stageMu.Unlock()
+			return 0, err
+		}
+		prev, _ := s.wal.ShardState(s.shardID)
+		lsn, err := s.wal.AppendTermBarrier(s.shardID, term, prev.LastTerm, prev.DurableLSN)
+		if err != nil {
+			s.stageMu.Unlock()
+			return 0, err
+		}
 		s.term.Store(term)
 		s.stageGen.Add(1)
 		s.stageMu.Unlock()
 		s.broadcastCommitWaiters()
-		return 0, nil
-	}
-	if err := s.wal.Flush(); err != nil {
-		s.stageMu.Unlock()
-		return 0, err
-	}
-	prev, _ := s.wal.ShardState(s.shardID)
-	lsn, err := s.wal.AppendTermBarrier(s.shardID, term, prev.LastTerm, prev.DurableLSN)
-	if err != nil {
-		s.stageMu.Unlock()
-		return 0, err
-	}
-	s.term.Store(term)
-	s.stageGen.Add(1)
-	s.stageMu.Unlock()
-	s.broadcastCommitWaiters()
 
-	if tbl := s.table.Load(); tbl != nil {
-		tbl.SetLastLSN(lsn)
+		if tbl := s.table.Load(); tbl != nil {
+			tbl.SetLastLSN(lsn)
+		}
+		s.advanceWALLastLSN(lsn)
+		return lsn, nil
 	}
-	s.advanceWALLastLSN(lsn)
-	return lsn, nil
 }
 
 // clientWritesBlocked reads fenced before replicaOnly so UnfenceFollower
@@ -256,42 +312,224 @@ func (s *Shard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	return t, d, ph, nil
 }
 
+// waitEscalationLocked waits for any in-flight EscalateStuckFenced marker write
+// to finish by releasing unfenceMu across <-done and re-locking it. Caller must
+// hold unfenceMu and no lower-ranked lock that EscalateStuckFenced could block
+// on.
+func (s *Shard) waitEscalationLocked() {
+	for s.escalating {
+		done := s.escalateDone
+		s.unfenceMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		s.unfenceMu.Lock()
+	}
+}
+
 // Unfence clears the fence so primary writes may resume, updates the term when
 // newTerm > 0, records the pre-unfence committed watermark as the required
-// AppliedLSN floor for primary readiness, and reopens FenceCh. It never loops
-// or blocks. A shard that is closed, closing, installing, or needs catchup
-// remains fenced.
+// AppliedLSN floor for primary readiness, and reopens FenceCh. If an
+// EscalateStuckFenced marker write is in flight, Unfence waits for it off
+// unfenceMu so a failed escalation never drops an Unfence. A shard that is
+// closed, closing, installing, or needs catchup remains fenced.
 func (s *Shard) Unfence(newTerm uint64) {
 	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
-	if s.closed.Load() || s.closing.Load() || s.needsCatchup.Load() || s.installing.Load() {
+	for {
+		s.waitEscalationLocked()
+		if s.closed.Load() || s.closing.Load() || s.needsCatchup.Load() || s.installing.Load() {
+			s.unfenceMu.Unlock()
+			return
+		}
+		if s.walCoord != nil && s.walForgotten.Load() {
+			s.unfenceMu.Unlock()
+			// Re-register outside leaf unfenceMu so wal.ckpt fsync never runs
+			// under QueueUnfence, serialized against EscalateStuckFenced via
+			// reclaimMu -> applyMu.
+			s.reclaimMu.Lock()
+			s.applyMu.Lock()
+			if !s.closed.Load() && !s.closing.Load() && !s.needsCatchup.Load() && !s.installing.Load() {
+				s.ensureWALRegistered()
+			}
+			s.applyMu.Unlock()
+			s.reclaimMu.Unlock()
+			s.unfenceMu.Lock()
+			continue
+		}
+		s.replicaOnly.Store(false)
+		if newTerm > 0 {
+			s.term.Store(newTerm)
+		}
+		s.unfenceAppliedFloor.Store(s.committedLSN.Load())
+		if s.fenceChClosed {
+			s.fenceCh = make(chan struct{})
+			s.fenceChClosed = false
+		}
+		s.fenced.Store(false)
+		s.unfenceMu.Unlock()
 		return
 	}
-	s.replicaOnly.Store(false)
-	if newTerm > 0 {
-		s.term.Store(newTerm)
-	}
-	s.unfenceAppliedFloor.Store(s.committedLSN.Load())
-	if s.fenceChClosed {
-		s.fenceCh = make(chan struct{})
-		s.fenceChClosed = false
-	}
-	s.fenced.Store(false)
 }
 
 // UnfenceFollower clears the fenced flag for a follower while keeping client
-// primary writes blocked (replicaOnly=true) until the next Unfence.
+// primary writes blocked (replicaOnly=true) until the next Unfence. If an
+// EscalateStuckFenced marker write is in flight, UnfenceFollower waits for it
+// off unfenceMu so a failed escalation never drops an UnfenceFollower.
 func (s *Shard) UnfenceFollower(newTerm uint64) {
 	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
-	if !s.fenced.Load() || s.closed.Load() || s.closing.Load() || s.needsCatchup.Load() || s.installing.Load() {
+	for {
+		s.waitEscalationLocked()
+		if !s.fenced.Load() || s.closed.Load() || s.closing.Load() || s.needsCatchup.Load() || s.installing.Load() {
+			s.unfenceMu.Unlock()
+			return
+		}
+		if s.walCoord != nil && s.walForgotten.Load() {
+			s.unfenceMu.Unlock()
+			s.reclaimMu.Lock()
+			s.applyMu.Lock()
+			if !s.closed.Load() && !s.closing.Load() && !s.needsCatchup.Load() && !s.installing.Load() {
+				s.ensureWALRegistered()
+			}
+			s.applyMu.Unlock()
+			s.reclaimMu.Unlock()
+			s.unfenceMu.Lock()
+			continue
+		}
+		s.replicaOnly.Store(true)
+		if newTerm > 0 {
+			s.term.Store(newTerm)
+		}
+		s.fenced.Store(false)
+		s.unfenceMu.Unlock()
 		return
 	}
-	s.replicaOnly.Store(true)
-	if newTerm > 0 {
-		s.term.Store(newTerm)
+}
+
+func (s *Shard) ensureWALRegistered() {
+	if s.walCoord != nil && s.walForgotten.Swap(false) {
+		s.walCoord.RegisterShard(s.shardID)
 	}
-	s.fenced.Store(false)
+}
+
+// EscalateStuckFenced transitions a fenced queue Shard that is pinning the
+// shared WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for
+// healthy shards. It durably persists coldqueue.install.inprogress BEFORE
+// latching needsCatchup or calling ForgetShard so a crash always reopens in
+// NeedsCatchup. It returns (true, nil) only on the actual false -> true
+// transition into NeedsCatchup.
+//
+// Respects lockrank strictly: unfenceMu (QueueUnfence, 32) is never held across
+// s.cold.WriteInstallMarker() (which acquires QueueCold, 25). Instead,
+// s.escalating and s.escalateDone are latched under unfenceMu while
+// WriteInstallMarker runs so concurrent Unfence / UnfenceFollower /
+// AppendTermBarrier calls wait for escalation to complete and either see
+// needsCatchup == true (on success) or proceed cleanly (on marker write error).
+func (s *Shard) EscalateStuckFenced() (bool, error) {
+	if s.closed.Load() || s.closing.Load() {
+		return false, queue.ErrClosed
+	}
+	if !s.fenced.Load() || s.installing.Load() || s.needsCatchup.Load() {
+		return false, nil
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	s.unfenceMu.Lock()
+	if s.closed.Load() || s.closing.Load() {
+		s.unfenceMu.Unlock()
+		return false, queue.ErrClosed
+	}
+	if !s.fenced.Load() || s.installing.Load() || s.needsCatchup.Load() || s.escalating {
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	if s.cold == nil {
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	done := make(chan struct{})
+	s.escalating = true
+	s.escalateDone = done
+	s.unfenceMu.Unlock()
+
+	cleared := false
+	defer func() {
+		if !cleared {
+			s.unfenceMu.Lock()
+			s.escalating = false
+			if s.escalateDone == done {
+				s.escalateDone = nil
+			}
+			s.unfenceMu.Unlock()
+			close(done)
+		}
+	}()
+
+	err := s.cold.WriteInstallMarker()
+
+	s.unfenceMu.Lock()
+	s.escalating = false
+	if s.escalateDone == done {
+		s.escalateDone = nil
+	}
+	cleared = true
+	if err != nil {
+		s.unfenceMu.Unlock()
+		close(done)
+		return false, err
+	}
+	if s.closed.Load() || s.closing.Load() {
+		s.unfenceMu.Unlock()
+		close(done)
+		return false, queue.ErrClosed
+	}
+	s.needsCatchup.Store(true)
+	s.unfenceMu.Unlock()
+	close(done)
+
+	if s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
+		s.walCoord.ForgetShard(s.shardID)
+	}
+	return true, nil
+}
+
+// releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
+// once when needsCatchup is latched. Because local cold state is already
+// invalid and must be wiped and replaced by a full snapshot before serving or
+// promoting, keeping older sealed WAL segments pinned would starve healthy
+// shards sharing the same node WAL.
+func (s *Shard) releaseWALForNeedsCatchup() {
+	if s.walCoord == nil || s.walForgotten.Load() {
+		return
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.releaseWALForNeedsCatchupLocked()
+}
+
+// releaseWALForNeedsCatchupLocked calls ForgetShard only after
+// WriteInstallMarker returns nil in this call. A power loss can delete a marker
+// file that is not synced, and the shard then reopens without NeedsCatchup and
+// without the released WAL records. The caller must lock reclaimMu and applyMu.
+func (s *Shard) releaseWALForNeedsCatchupLocked() {
+	if s.walCoord == nil || s.closed.Load() || s.closing.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
+		return
+	}
+	if s.cold == nil {
+		return
+	}
+	if err := s.cold.WriteInstallMarker(); err != nil {
+		slog.Warn("queue: keeping shared WAL pinned for queue shard because install marker could not be persisted",
+			"shard_id", s.shardID, "write_err", err)
+		return
+	}
+	if s.walForgotten.CompareAndSwap(false, true) {
+		s.walCoord.ForgetShard(s.shardID)
+	}
 }
 
 // FenceCh returns a channel that is closed when the shard is fenced (and stays
@@ -899,6 +1137,9 @@ func (s *Shard) appendReplicatedToWALLocked(recs []wal.Record) error {
 	if s.wal == nil {
 		return nil
 	}
+	if !s.needsCatchup.Load() {
+		s.ensureWALRegistered()
+	}
 
 	flushChunk := func(chunk []wal.Record) error {
 		if len(chunk) == 0 {
@@ -1108,33 +1349,10 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 						return err
 					}
 					if !ok {
-						// Advance commit on the ALREADY-DURABLE WAL prefix BEFORE
-						// rejecting the new batch with ErrOverlayFull. Otherwise a
-						// follower whose overlay filled with uncommitted records
-						// would reject every leader resend without ever learning
-						// leaderCommittedLSN and could never drain.
-						existingMax := s.walLastLSN.Load()
-						if s.wal != nil {
-							if dur := s.DurableLSN(); dur > existingMax {
-								existingMax = dur
-							}
-							if staged := s.wal.ShardStagedLSN(s.shardID); staged > existingMax {
-								existingMax = staged
-							}
-						}
-						commitTarget := min(leaderCommittedLSN, existingMax)
-						if commitTarget > 0 {
-							tbl.AdvanceCommit(commitTarget)
-							if tbl.LastApplyError() == nil {
-								_ = tbl.Apply(commitTarget)
-							}
-							if s.wal != nil {
-								s.wal.RecordCommittedLSN(s.shardID, commitTarget)
-							}
-							if s.advanceCommittedLSN(commitTarget) {
-								s.broadcastCommitWaiters()
-							}
-						}
+						// Do not advance commit here: prefix verification belongs
+						// to Follower, which advances commit only up to the
+						// verified prefix for the batch's term after receiving
+						// ErrOverlayFull.
 						if s.onOverlayPressure != nil {
 							s.onOverlayPressure()
 						}
@@ -1166,11 +1384,19 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 	}
 	commitTarget := min(leaderCommittedLSN, maxLSN)
 	tbl := s.table.Load()
+	var commitFatalErr error
 	if commitTarget > 0 {
+		gen := s.resetGen.Load()
 		if tbl != nil {
 			tbl.AdvanceCommit(commitTarget)
-			if tbl.LastApplyError() == nil {
-				_ = tbl.Apply(commitTarget)
+			if applyErr := tbl.LastApplyError(); applyErr == nil {
+				if applyErr = tbl.Apply(commitTarget); isFatalShardError(applyErr) {
+					s.recordFatalErr(gen, applyErr)
+					commitFatalErr = applyErr
+				}
+			} else if isFatalShardError(applyErr) {
+				s.recordFatalErr(gen, applyErr)
+				commitFatalErr = applyErr
 			}
 		}
 		if s.wal != nil {
@@ -1180,6 +1406,18 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 		if raised {
 			s.broadcastCommitWaiters()
 		}
+		if commitFatalErr == nil {
+			if err := s.UnhealthyError(); err != nil {
+				s.recordFatalErr(gen, err)
+				commitFatalErr = err
+			}
+		}
+	}
+	if commitFatalErr != nil {
+		return commitFatalErr
+	}
+	if s.closed.Load() || s.closing.Load() {
+		return queue.ErrClosed
 	}
 	if tbl != nil && (tbl.LastApplyError() != nil || tbl.AppliedLSN() < s.committedLSN.Load()) {
 		s.NotifyPersistedCommit()

@@ -388,22 +388,37 @@ func (p *PebbleKVSnapshotter) WriteInstallMarker() error {
 	if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, parent); err != nil {
 		return fmt.Errorf("cluster: mkdir for kv install marker: %w", err)
 	}
-	f, err := p.fs.Create(p.markerPath(), vfs.WriteCategoryUnspecified)
+	markerPath := p.markerPath()
+	_, statErr := p.fs.Stat(markerPath)
+	existed := !errors.Is(statErr, os.ErrNotExist)
+	cleanup := func() {
+		if existed {
+			return
+		}
+		_ = p.fs.Remove(markerPath)
+		_ = syncVFSDir(p.fs, parent)
+	}
+
+	f, err := p.fs.Create(markerPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
 		return fmt.Errorf("cluster: create kv install marker: %w", err)
 	}
 	if _, err := f.Write([]byte("inprogress\n")); err != nil {
 		_ = f.Close()
+		cleanup()
 		return fmt.Errorf("cluster: write kv install marker: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		cleanup()
 		return fmt.Errorf("cluster: sync kv install marker: %w", err)
 	}
 	if err := f.Close(); err != nil {
+		cleanup()
 		return fmt.Errorf("cluster: close kv install marker: %w", err)
 	}
 	if err := syncVFSDir(p.fs, parent); err != nil {
+		cleanup()
 		return fmt.Errorf("cluster: sync parent dir for kv install marker: %w", err)
 	}
 	return nil
@@ -1016,7 +1031,14 @@ func (m *MemKVSnapshotter) HasInstallMarker() (bool, error) {
 
 func (m *MemKVSnapshotter) WriteInstallMarker() error {
 	if m.metaFS != nil {
-		return engine.WriteInstallMarker(m.metaFS)
+		existed, existErr := engine.HasInstallMarker(m.metaFS)
+		if err := engine.WriteInstallMarker(m.metaFS); err != nil {
+			if existErr == nil && !existed {
+				_ = engine.RemoveInstallMarker(m.metaFS)
+			}
+			return err
+		}
+		return nil
 	}
 	m.mu.Lock()
 	m.memMarker = true

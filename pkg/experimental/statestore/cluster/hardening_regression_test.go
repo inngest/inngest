@@ -1434,7 +1434,13 @@ func TestForceElectSucceedsWithBenignLSNGapNeedsCatchup(t *testing.T) {
 		ShardID: 1,
 		Epoch:   sr.Epoch,
 		Term:    sr.Term,
-		Records: []wal.Record{{ShardID: 1, Term: sr.Term, LSN: durLSN + 5000}},
+		Records: []wal.Record{{
+			Type:       wal.RecSaveStep,
+			ShardID:    1,
+			Term:       sr.Term,
+			LSN:        durLSN + 5000,
+			PrefixHash: wal.NextPrefixHash(0, sr.Term, durLSN+5000, wal.RecSaveStep, nil),
+		}},
 	})
 	require.False(t, ack.OK)
 	require.True(t, ack.NeedCatchup)

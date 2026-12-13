@@ -17,6 +17,8 @@ var clusterApplyPurityAllow = map[string]string{
 	"clock IdemStore.quarantinePebbleLocked s.clock.Now()": "names the quarantined idem-pebble directory",
 	"clock idemPebbleBackend.clockTimes p.clock.MonoNow()": "timestamps rate-limited Pebble background warning logs",
 	"clock idemPebbleBackend.clockTimes p.clock.Now()":     "timestamps rate-limited Pebble background warning logs",
+	// Snapshot instance IDs are node-local cache tokens, not replicated state.
+	"random nextSnapshotInstanceID rand.Read(b[:])": "generates a node-local snapshot cache token",
 }
 
 // TestApplyPurityIdemAndFollower checks that the apply and replay paths of

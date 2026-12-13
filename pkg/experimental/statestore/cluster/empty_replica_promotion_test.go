@@ -639,14 +639,29 @@ func TestFollowerRefusesTruncatePastLocalCommittedLSN(t *testing.T) {
 	// Append one uncommitted record (LSN = committed+1) so TruncateToLSN < durableLSN
 	// triggers executeTruncationLocked with anchorLSN < committed.
 	row := p.row(t)
+	var anchorHash uint64
+	require.NoError(t, p.fol.walCoord.WAL().ReplayShardRange(1, 1, 1, func(r wal.Record) error {
+		if r.LSN == 1 {
+			anchorHash = r.PrefixHash
+		}
+		return nil
+	}))
+	require.NotZero(t, anchorHash, "expected non-zero prefix hash at LSN 1")
 	ack := p.fol.replica.Follower().HandleBatch(cluster.ReplBatchMsg{
 		ShardID:            1,
 		Epoch:              row.Epoch,
 		Term:               row.Term + 1,
 		TruncateToLSN:      1,
 		TruncateToTerm:     row.Term,
+		TruncateToHash:     anchorHash,
 		LeaderCommittedLSN: 1,
-		Records:            []wal.Record{{ShardID: 1, Term: row.Term + 1, LSN: 2}},
+		Records: []wal.Record{{
+			Type:       wal.RecSaveStep,
+			ShardID:    1,
+			Term:       row.Term + 1,
+			LSN:        2,
+			PrefixHash: wal.NextPrefixHash(anchorHash, row.Term+1, 2, wal.RecSaveStep, nil),
+		}},
 	})
 	require.False(t, ack.OK)
 	require.True(t, ack.NeedCatchup, "truncation below local CommittedLSN must be refused with NeedCatchup")

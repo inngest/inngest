@@ -130,6 +130,24 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
 }
 
 func (s *ODirectFIFOWheelStore) writeMarkerFile(fileName, kind string) error {
+	existed := true
+	if names, err := s.fs.List(); err == nil {
+		existed = false
+		for _, n := range names {
+			if n == fileName {
+				existed = true
+				break
+			}
+		}
+	}
+	cleanup := func() {
+		if existed {
+			return
+		}
+		_ = removeFileIgnoreNotExist(s.fs, fileName)
+		_ = s.io.SyncDir(s.fs)
+	}
+
 	f, err := s.fs.Open(fileName)
 	if err != nil {
 		return fmt.Errorf("coldqueue: open %s marker: %w", kind, err)
@@ -137,16 +155,20 @@ func (s *ODirectFIFOWheelStore) writeMarkerFile(fileName, kind string) error {
 	page := encodeInstallMarkerPage()
 	if err := s.pwriteFull(f, page[:], 0); err != nil {
 		_ = f.Close()
+		cleanup()
 		return fmt.Errorf("coldqueue: write %s marker: %w", kind, err)
 	}
 	if err := s.io.Fdatasync(f); err != nil {
 		_ = f.Close()
+		cleanup()
 		return fmt.Errorf("coldqueue: fdatasync %s marker: %w", kind, err)
 	}
 	if err := f.Close(); err != nil {
+		cleanup()
 		return fmt.Errorf("coldqueue: close %s marker: %w", kind, err)
 	}
 	if err := s.io.SyncDir(s.fs); err != nil {
+		cleanup()
 		return fmt.Errorf("coldqueue: syncdir %s marker: %w", kind, err)
 	}
 	return nil

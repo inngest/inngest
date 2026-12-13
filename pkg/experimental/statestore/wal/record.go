@@ -131,7 +131,11 @@ func nextPrefixHashWithPayloadHash(prevHash, term, lsn uint64, recType RecordTyp
 	binary.LittleEndian.PutUint64(buf[16:24], lsn)
 	buf[24] = byte(recType)
 	binary.LittleEndian.PutUint64(buf[25:33], payloadHash)
-	return xxhash.Sum64(buf[:])
+	// Reserve 0 as the sentinel for an absent prefix hash on replicated records.
+	if h := xxhash.Sum64(buf[:]); h != 0 {
+		return h
+	}
+	return 1
 }
 
 // NextPrefixHash computes the deterministic per-shard prefix hash chain:
