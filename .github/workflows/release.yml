@@ -21,6 +21,14 @@ jobs:
     runs-on: depot-ubuntu-22.04-4
     needs: [check-release-type]
     steps:
+      - name: Check macOS signing certificate
+        env:
+          HAS_CERTIFICATE: ${{ secrets.MACOS_SIGN_P12 != '' }}
+        run: |
+          if [ "$HAS_CERTIFICATE" != "true" ]; then
+            echo "::error::Releases require a macOS signing certificate"
+            exit 1
+          fi
       - name: Login to Docker Hub
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
         with:
@@ -94,42 +102,36 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             "${release_pr_body_arg[@]}" \
             --output /tmp/RELEASE_NOTES.md
-      - name: Check signing credentials for the macOS beta
-        if: github.ref == 'refs/tags/v1.56.0-beta.1'
-        env:
-          HAS_CERTIFICATE: ${{ secrets.MACOS_SIGN_P12 != '' }}
-        run: |
-          if [ "$HAS_CERTIFICATE" != "true" ]; then
-            echo "::error::This beta requires a macOS signing certificate"
-            exit 1
-          fi
       - name: Build prerelease notes
         if: needs.check-release-type.outputs.prerelease != ''
         run: |
           {
             echo "## Prerelease"
-            if [ "$GITHUB_REF_NAME" = "v1.56.0-beta.1" ]; then
-              echo
-              echo "This beta skips Apple notarization. macOS may block binaries downloaded through a browser."
-            fi
             echo
             echo "This prerelease was built from \`${GITHUB_REF_NAME}\`."
             echo
             echo "- Commit: \`$(git rev-parse HEAD)\`"
           } > /tmp/RELEASE_NOTES.md
+      - name: Add macOS notice to release notes
+        run: |
+          {
+            echo '> The macOS binaries are signed but lack Apple notarization. macOS may block browser downloads.'
+            printf '> Run `npx inngest-cli@%s` for this version. Homebrew stays on the last notarized release.\n\n' "${GITHUB_REF_NAME#v}"
+            cat /tmp/RELEASE_NOTES.md
+          } > /tmp/release-with-notice.md
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: "~> v2"
-          args: release --clean --verbose --release-notes=/tmp/RELEASE_NOTES.md
+          args: release --clean --verbose --skip=homebrew --release-notes=/tmp/release-with-notice.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-          MACOS_NOTARY_ISSUER_ID: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
-          MACOS_NOTARY_KEY_ID: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_KEY_ID || '' }}
-          MACOS_NOTARY_KEY: ${{ github.ref != 'refs/tags/v1.56.0-beta.1' && secrets.MACOS_NOTARY_KEY || '' }}
+          # --skip=notarize would also disable Developer ID signing.
+          MACOS_NOTARY_ISSUER_ID: ""
+          MACOS_NOTARY_KEY_ID: ""
+          MACOS_NOTARY_KEY: ""
   npm:
     runs-on: ubuntu-22.04
     needs: [goreleaser, check-release-type]
