@@ -174,7 +174,7 @@ func TestScopePriority_HierarchyPrecedenceDedupAndPause(t *testing.T) {
 		t.Fatalf("ReadyPointers before pause = %d, want 2", len(ready))
 	}
 
-	// Pause L4 of ptrA -> emits ReadyEventParked for ptrA, ptrB remains ready!
+	// Pause L4 of ptrA -> emits single O(1) ReadyEventScopePaused for L4, ptrB remains ready!
 	obs.Drain()
 	if err := tbl.PauseScope(ctx, queue.PauseScopeReq{Level: queue.ScopeLevelL4, ScopeID: makeScopeID(4)}); err != nil {
 		t.Fatalf("PauseScope L4: %v", err)
@@ -183,11 +183,14 @@ func TestScopePriority_HierarchyPrecedenceDedupAndPause(t *testing.T) {
 		t.Fatalf("IsScopePaused(L4, 4) = false, want true")
 	}
 	evs := obs.Drain()
-	if len(evs) != 1 || evs[0].Kind != queue.ReadyEventParked || evs[0].Pointer != ptrA {
-		t.Fatalf("PauseScope events = %+v, want 1 ReadyEventParked for ptrA", evs)
+	if len(evs) != 1 || evs[0].Kind != queue.ReadyEventScopePaused || evs[0].ScopeLevel != queue.ScopeLevelL4 || evs[0].ScopeID != makeScopeID(4) {
+		t.Fatalf("PauseScope events = %+v, want 1 ReadyEventScopePaused for L4(4)", evs)
 	}
 	if ready := tbl.ReadyPointers(); len(ready) != 1 || ready[0].Pointer != ptrB {
 		t.Fatalf("ReadyPointers after L4 pause = %+v, want only ptrB", ready)
+	}
+	if got := tbl.Stats().ReadyPointerCount; got != 1 {
+		t.Fatalf("Stats().ReadyPointerCount after L4 pause = %d, want 1", got)
 	}
 	// Watchdog must NOT flag paused pointers as violations.
 	if viols := tbl.VerifyWatchdogInvariants(clk.NowMS()); len(viols) != 0 {
@@ -215,14 +218,21 @@ func TestScopePriority_HierarchyPrecedenceDedupAndPause(t *testing.T) {
 	if ready := tbl.ReadyPointers(); len(ready) != 0 {
 		t.Fatalf("ReadyPointers after L1 pause = %d, want 0", len(ready))
 	}
+	if got := tbl.Stats().ReadyPointerCount; got != 0 {
+		t.Fatalf("Stats().ReadyPointerCount after L1 pause = %d, want 0", got)
+	}
 
-	// Unpause L4 while L1 is STILL paused -> ptrA must stay suppressed!
+	// Unpause L4 while L1 is STILL paused -> emits O(1) ReadyEventScopeUnpaused for L4,
+	// while ptrA stays suppressed because ancestor L1 is still paused!
 	obs.Drain()
 	if err := tbl.UnpauseScope(ctx, queue.PauseScopeReq{Level: queue.ScopeLevelL4, ScopeID: makeScopeID(4)}); err != nil {
 		t.Fatalf("UnpauseScope L4: %v", err)
 	}
-	if evs := obs.Drain(); len(evs) != 0 {
-		t.Fatalf("UnpauseScope L4 while L1 paused should emit 0 events, got %+v", evs)
+	if evs := obs.Drain(); len(evs) != 1 || evs[0].Kind != queue.ReadyEventScopeUnpaused || evs[0].ScopeLevel != queue.ScopeLevelL4 || evs[0].ScopeID != makeScopeID(4) {
+		t.Fatalf("UnpauseScope L4 events = %+v, want 1 ReadyEventScopeUnpaused for L4(4)", evs)
+	}
+	if ready := tbl.ReadyPointers(); len(ready) != 0 {
+		t.Fatalf("ReadyPointers after L4 unpause while L1 still paused = %d, want 0", len(ready))
 	}
 
 	// Checkpoint & Restore while L1 is paused: priorities + paused state MUST survive!
@@ -249,13 +259,14 @@ func TestScopePriority_HierarchyPrecedenceDedupAndPause(t *testing.T) {
 		t.Fatalf("restored table should have 0 ready pointers while L1 paused, got %d", len(ready))
 	}
 
-	// Unpause L1 on restored table -> re-emits ReadyEventReady for both ptrA and ptrB!
+	// Unpause L1 on restored table -> emits single O(1) ReadyEventScopeUnpaused for L1,
+	// and ReadyPointers immediately returns both ptrA and ptrB!
 	obs2.Drain()
 	if err := tbl2.UnpauseScope(ctx, queue.PauseScopeReq{Level: queue.ScopeLevelL1, ScopeID: makeScopeID(1)}); err != nil {
 		t.Fatalf("UnpauseScope L1 on restored table: %v", err)
 	}
-	if evs := obs2.Drain(); len(evs) != 2 {
-		t.Fatalf("UnpauseScope L1 emitted %d events, want 2 (%+v)", len(evs), evs)
+	if evs := obs2.Drain(); len(evs) != 1 || evs[0].Kind != queue.ReadyEventScopeUnpaused || evs[0].ScopeLevel != queue.ScopeLevelL1 || evs[0].ScopeID != makeScopeID(1) {
+		t.Fatalf("UnpauseScope L1 events = %+v, want 1 ReadyEventScopeUnpaused for L1(1)", evs)
 	}
 	readyAfter := tbl2.ReadyPointers()
 	if len(readyAfter) != 2 {

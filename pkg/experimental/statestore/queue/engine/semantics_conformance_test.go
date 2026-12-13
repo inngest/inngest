@@ -391,7 +391,7 @@ func (h *qsHarness) observe(action string) {
 		if parked {
 			parkedUntil = h.toTick(ps.wakeAtMS)
 		}
-		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && hasMin && minAt <= nowMS {
+		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && !h.tbl.scopeCtrl.IsPointerPaused(h.ptr) && hasMin && minAt <= nowMS {
 			pointerReady = true
 		}
 		provLeaseCount = int(ps.provisionalCount)

@@ -1025,6 +1025,12 @@ func (o *recordingObserver) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64
 	o.mu.Unlock()
 }
 
+func (o *recordingObserver) OnReadyEvent(ev queue.ReadyEvent) {
+	o.mu.Lock()
+	o.events = append(o.events, ev)
+	o.mu.Unlock()
+}
+
 func (o *recordingObserver) Drain() []queue.ReadyEvent {
 	o.mu.Lock()
 	defer o.mu.Unlock()

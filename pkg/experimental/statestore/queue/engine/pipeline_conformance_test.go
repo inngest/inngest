@@ -3990,6 +3990,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueueColdRunOwnership.tla", "QueueColdRunOwnership.cfg", 0)
 	})
 
+	t.Run("QueueSeqPauseLifecycle_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueSeqPauseLifecycle.tla", "QueueSeqPauseLifecycle.cfg", 0)
+	})
+
 	bugSpotChecks := []struct {
 		tla string
 		cfg string
@@ -4072,6 +4076,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugScopeBackfillDivergesReplicas.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugFinalizeScanResetsCursor.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugUnrelatedPendingWriteResetsScan.cfg"},
+		{"QueueSeqPauseLifecycle.tla", "QueueSeqPauseLifecycle_BugHydrateCopiesStaleSequentialAfterBulkCancel.cfg"},
+		{"QueueSeqPauseLifecycle.tla", "QueueSeqPauseLifecycle_BugUnpauseMissesReadyGenBump.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc

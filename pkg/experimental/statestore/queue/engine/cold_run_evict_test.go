@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -2100,7 +2099,7 @@ func TestColdRunEviction_CheckpointDrainsPendingRunIdxDeletesAlone(t *testing.T)
 	tbl.coldGateMu.Unlock()
 
 	// Inject a retryable error on DeleteRunKeys during checkpoint 1.
-	retryErr := errors.New("transient run key delete failure")
+	retryErr := fmt.Errorf("transient run key delete failure: %w", ErrColdIndexDraining)
 	wrapIdx.failErr.Store(&retryErr)
 	_, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN())
 	require.NoError(t, err)

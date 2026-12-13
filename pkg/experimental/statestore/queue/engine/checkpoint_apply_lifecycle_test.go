@@ -126,7 +126,7 @@ func TestCheckpoint_PartialApplyDefersCapture(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = peb.Close() }()
 
-	transientErr := errors.New("transient cold index lookup failure")
+	transientErr := fmt.Errorf("transient cold index lookup failure: %w", ErrColdIndexDraining)
 	idx := &transientGetItemColdIndex{
 		ColdIndex: peb,
 		err:       transientErr,
