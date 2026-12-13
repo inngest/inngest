@@ -1,16 +1,19 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -508,7 +511,7 @@ func TestColdRunEviction_WideCancelQuiesceBoundedLatency(t *testing.T) {
 
 func TestColdRunEviction_WideCancelsAndBoundedPhysicalKeys(t *testing.T) {
 	ctx := context.Background()
-	for _, poolCap := range []int64{64, 64 << 10} {
+	for _, poolCap := range []int64{64, 64 * 16} {
 		t.Run(fmt.Sprintf("pool_%dB", poolCap), func(t *testing.T) {
 			tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleMemFS, func(o *TableOptions) {
 				o.FinalizePoolMaxBytes = poolCap
@@ -524,24 +527,31 @@ func TestColdRunEviction_WideCancelsAndBoundedPhysicalKeys(t *testing.T) {
 			}
 			forceSpillAndEvictAllRuns(t, tbl, ll, ptr)
 
-			// Inject aborted version noise at higher epochs on the first few runs so
-			// MaxPhysicalKeys pagination exercises epoch-cursor stepping too!
+			// Inject enough aborted 'w' keys (> MaxColdCancelPhysicalKeys) at baseMS so
+			// ListColdRunsByScopeTS genuinely exhausts MaxPhysicalKeys and exercises
+			// multi-chunk cursor progression alongside finalize-pool overflow.
 			tbl.coldGateMu.Lock()
 			baseView := tbl.coldRunWriteViewLocked()
-			for noise := 0; noise < 8; noise++ {
-				abEp := tbl.allocStagedEpochLocked()
-				_ = tbl.coldIdx.WriteSpillBatch(abEp, ColdSpillBatch{
-					RunView: baseView,
-					Runs: []ColdRunMeta{{
-						GroupID:    makeColdRunGID(baseMS, uint64(90000+noise)),
+			abEp := tbl.allocStagedEpochLocked()
+			const noiseCount = MaxColdCancelPhysicalKeys + 128
+			for off := 0; off < noiseCount; off += MaxColdCancelBatch {
+				b := ColdSpillBatch{RunView: baseView}
+				end := min(off+MaxColdCancelBatch, noiseCount)
+				for k := off; k < end; k++ {
+					b.Runs = append(b.Runs, ColdRunMeta{
+						GroupID:    makeColdRunGID(baseMS, uint64(90000+k)),
 						Scope:      ptr.Scope,
 						NormalJobs: 1,
-						Items:      []ColdRunItem{{ItemIDHash: queue.HashItemID([]byte(fmt.Sprintf("noise-%d", noise))), PointerHash: ptr.PointerHash()}},
-					}},
-				})
-				tbl.abortStagedEpochLocked(abEp)
+						Items:      []ColdRunItem{{ItemIDHash: queue.HashItemID([]byte(fmt.Sprintf("noise-%d", k))), PointerHash: ptr.PointerHash()}},
+					})
+				}
+				require.NoError(t, tbl.coldIdx.WriteSpillBatch(abEp, b))
 			}
+			tbl.abortStagedEpochLocked(abEp)
 			tbl.coldGateMu.Unlock()
+
+			probeIdx := &coldRunScanProbeIndex{ColdIndex: tbl.coldIdx}
+			tbl.coldIdx = probeIdx
 
 			// BulkCancel all totalRuns evicted runs!
 			require.NoError(t, tbl.BulkCancel(ctx, queue.BulkCancelReq{
@@ -549,6 +559,8 @@ func TestColdRunEviction_WideCancelsAndBoundedPhysicalKeys(t *testing.T) {
 				StartMS:    baseMS - 1000,
 				EndMS:      baseMS + int64(totalRuns) + 1000,
 			}))
+			require.GreaterOrEqual(t, probeIdx.scopeBudgetHits.Load(), int64(1), "wide BulkCancel must hit MaxPhysicalKeys budget on aborted prefix")
+			require.GreaterOrEqual(t, probeIdx.scopeListCalls.Load(), int64(3), "wide BulkCancel must advance cursor across multiple chunks")
 			require.Equal(t, int64(totalRuns), tbl.evictedPendingFinCount.Load())
 			require.NoError(t, tbl.VerifyRunTrackerInvariants())
 
@@ -1271,6 +1283,58 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 		}
 	}
 
+	// Arm FinalizeOnEmpty on a dedicated cohort of runs under ptrFOE so the 50K
+	// benchmark also exercises confirmed FOE eviction, wide BulkCancel, and O(N)
+	// cold pending-finalize draining on the restored slim checkpoint!
+	ptrFOE := makeColdRunPtr(99, 9999)
+	const numConfirmedFOE = 128
+	foeBaseMS := clk.NowMS()
+	for i := 0; i < numConfirmedFOE; i++ {
+		gid := makeColdRunGID(foeBaseMS, uint64(numRuns+1000+i))
+		id := []byte(fmt.Sprintf("scale-foe-%d", i))
+		h := queue.HashItemID(id)
+		curLSN++
+		require.NoError(t, tbl.AddReplicated(curLSN, AppendMutations(nil, []Mutation{{
+			Op:         OpEnqueue,
+			Pointer:    ptrFOE,
+			GroupID:    gid,
+			ItemID:     id,
+			ItemIDHash: h,
+			AtMS:       foeBaseMS,
+			NowMS:      foeBaseMS,
+			Flags:      queue.ItemFlagFinalizeOnEmpty,
+		}})))
+		tbl.AdvanceCommit(curLSN)
+		require.NoError(t, tbl.Apply(curLSN))
+		curLSN++
+		tok := uint64(500000 + i)
+		require.NoError(t, tbl.AddReplicated(curLSN, AppendMutations(nil, []Mutation{{
+			Op:             OpClaim,
+			Pointer:        ptrFOE,
+			GroupID:        gid,
+			ItemID:         id,
+			ItemIDHash:     h,
+			AtMS:           foeBaseMS,
+			NowMS:          foeBaseMS,
+			Flags:          queue.ItemFlagFinalizeOnEmpty,
+			LeaseToken:     tok,
+			LeaseExpiresAt: foeBaseMS + 10_000,
+			ClientID:       []byte("scale-arm"),
+		}})))
+		tbl.AdvanceCommit(curLSN)
+		require.NoError(t, tbl.Apply(curLSN))
+		curLSN++
+		require.NoError(t, tbl.AddReplicated(curLSN, AppendMutations(nil, []Mutation{{
+			Op:         OpRequeue,
+			ItemIDHash: h,
+			LeaseToken: tok,
+			AtMS:       foeBaseMS + 5000,
+			NowMS:      foeBaseMS,
+		}})))
+		tbl.AdvanceCommit(curLSN)
+		require.NoError(t, tbl.Apply(curLSN))
+	}
+
 	// Final spill + measure resident checkpoint size BEFORE evicting runs (by
 	// temporarily toggling coldRunEvictionEnabled off for the baseline snapshot).
 	finalLSN := curLSN
@@ -1278,6 +1342,7 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 	for _, p := range ptrs {
 		require.NoError(t, tbl.spillPointerUpTo(p, 0, finalLSN))
 	}
+	require.NoError(t, tbl.spillPointerUpTo(ptrFOE, 0, finalLSN))
 
 	tbl.coldRunEvictionEnabled = false
 	baseCkpt, wroteBase, err := tbl.SpillAndCheckpoint(ctx, finalLSN)
@@ -1285,7 +1350,7 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 	require.True(t, wroteBase)
 	tbl.coldRunEvictionEnabled = true
 
-	// Now evict all 50,000 runs into Pebble and cut the slim 0x13 checkpoint!
+	// Now evict all 50,000 + 128 runs into Pebble and cut the slim 0x13 checkpoint!
 	tEvict := time.Now()
 	slimCkpt, wroteSlim, err := tbl.SpillAndCheckpoint(ctx, finalLSN)
 	require.NoError(t, err)
@@ -1299,26 +1364,30 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 	capAfter := cap(tbl.runs.runs)
 	tbl.runs.mu.Unlock()
 
+	totalExpectedRuns := int64(numRuns + numConfirmedFOE)
 	require.Equal(t, uint32(0), residentAfter)
 	require.Equal(t, 0, capAfter)
-	require.Equal(t, int64(numRuns), tbl.evictedRunCount.Load())
+	require.Equal(t, totalExpectedRuns, tbl.evictedRunCount.Load())
 
 	// Restore slim checkpoint into a fresh Table and verify exact digest + spot checks.
 	tRestore := time.Now()
+	ll2 := NewLocalLog()
 	tbl2, err := NewTable(TableOptions{
-		VShard:    1,
-		Log:       NewLocalLog(),
-		Clock:     clk,
-		Cold:      cq,
-		ColdIndex: pebIdx,
+		VShard:               1,
+		Log:                  ll2,
+		Clock:                clk,
+		Cold:                 cq,
+		ColdIndex:            pebIdx,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize,
 	})
 	require.NoError(t, err)
 	defer func() { _ = tbl2.Close() }()
+	ll2.BindTable(tbl2)
 	require.NoError(t, tbl2.RestoreFromCheckpoint(slimCkpt))
 	restoreDur := time.Since(tRestore)
 
 	require.Equal(t, tbl.RunTrackerDigest(), tbl2.RunTrackerDigest())
-	require.Equal(t, int64(numRuns), tbl2.evictedRunCount.Load())
+	require.Equal(t, totalExpectedRuns, tbl2.evictedRunCount.Load())
 
 	// Spot-check evicted singleton & run reads on restored table.
 	for _, sample := range []int{0, 12345, 25000, numRuns - 1} {
@@ -1331,11 +1400,50 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 		require.Equal(t, wantGID, owner)
 	}
 
+	// Execute wide BulkCancel on the 128 confirmed FOE runs and drain all 128
+	// finalize jobs 1-by-1 while verifying O(N) physical key reads on 'f'.
+	ll2.SetBaseLSN(finalLSN)
+	probe2 := &coldRunScanProbeIndex{ColdIndex: tbl2.coldIdx}
+	tbl2.coldIdx = probe2
+	require.NoError(t, tbl2.BulkCancel(ctx, queue.BulkCancelReq{
+		GroupScope: ptrFOE.Scope.L4,
+		StartMS:    foeBaseMS - 1000,
+		EndMS:      foeBaseMS + 1000,
+	}))
+	require.Equal(t, int64(numConfirmedFOE), tbl2.evictedPendingFinCount.Load())
+
+	fPtr := queue.FinalizePointer(ptrFOE.Scope)
+	drained := 0
+	for drained < numConfirmedFOE {
+		mat, mErr := tbl2.MaterializePendingFinalizes(1)
+		require.NoError(t, mErr)
+		require.Equal(t, 1, mat)
+		cl, cErr := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    fPtr,
+			MaxItems:   1,
+			LeaseTTLMS: 5000,
+			ClientID:   "scale-fin",
+		})
+		require.NoError(t, cErr)
+		require.Len(t, cl.Items, 1)
+		require.NoError(t, tbl2.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			ClientID:   "scale-fin",
+		}))
+		drained++
+	}
+	require.Equal(t, int64(0), tbl2.evictedPendingFinCount.Load())
+	require.Equal(t, int64(numRuns), tbl2.evictedRunCount.Load())
+	require.Less(t, probe2.pendingPhysKeys.Load(), int64(numConfirmedFOE*4),
+		"draining %d cold pending finalizes 1-by-1 must stay O(N), scanned %d keys",
+		numConfirmedFOE, probe2.pendingPhysKeys.Load())
+
 	reduction := 100.0 * (1.0 - float64(len(slimCkpt.Payload))/float64(len(baseCkpt.Payload)))
-	t.Logf("50K tracked-run scale benchmark: enqueue+spill=%v evict+ckpt=%v restore=%v | baseline_0x13=%d B slim_0x13=%d B (%.2f%% smaller) | residentRuns=%d residentCap=%d evictedRuns=%d",
+	t.Logf("50K tracked-run scale benchmark: enqueue+spill=%v evict+ckpt=%v restore=%v | baseline_0x13=%d B slim_0x13=%d B (%.2f%% smaller) | residentRuns=%d residentCap=%d evictedRuns=%d | foeDrainKeys=%d",
 		time.Since(t0), evictDur, restoreDur,
 		len(baseCkpt.Payload), len(slimCkpt.Payload), reduction,
-		residentAfter, capAfter, tbl2.evictedRunCount.Load())
+		residentAfter, capAfter, tbl2.evictedRunCount.Load(), probe2.pendingPhysKeys.Load())
 
 	require.Less(t, len(slimCkpt.Payload), len(baseCkpt.Payload)/20, "slim 0x13 checkpoint must be >95% smaller than resident baseline")
 }
@@ -2491,3 +2599,949 @@ func TestColdRunEviction_DrainingErrorPropagationAndReverseReplicaParity(t *test
 }
 
 var _ = sync.Mutex{}
+
+type coldRunScanProbeIndex struct {
+	ColdIndex
+	scopeListCalls  atomic.Int64
+	scopeBudgetHits atomic.Int64
+	pendingPhysKeys atomic.Int64
+}
+
+func (p *coldRunScanProbeIndex) ListColdRunsByScopeTS(opts ColdRunByScopeTSListOptions, ep uint64, ab []EpochRange) (ColdRunByScopeTSListResult, error) {
+	p.scopeListCalls.Add(1)
+	res, err := p.ColdIndex.ListColdRunsByScopeTS(opts, ep, ab)
+	if res.HitPhysicalBudget {
+		p.scopeBudgetHits.Add(1)
+	}
+	return res, err
+}
+
+func (p *coldRunScanProbeIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, ep uint64, ab []EpochRange) (ColdPendingFinalizeListResult, error) {
+	res, err := p.ColdIndex.ListColdPendingFinalizes(opts, ep, ab)
+	p.pendingPhysKeys.Add(int64(res.PhysicalKeysExamined))
+	return res, err
+}
+
+type coldRunSpillPauseIndex struct {
+	ColdIndex
+	matchPending bool
+	ready        chan struct{}
+	resume       chan struct{}
+	fired        atomic.Bool
+}
+
+func (b *coldRunSpillPauseIndex) WriteSpillBatch(ep uint64, batch ColdSpillBatch) error {
+	err := b.ColdIndex.WriteSpillBatch(ep, batch)
+	shouldPause := (b.matchPending && len(batch.PendingFinalizes) > 0) || (!b.matchPending && len(batch.Runs) > 0 && len(batch.PendingFinalizes) == 0)
+	if shouldPause && b.fired.CompareAndSwap(false, true) {
+		close(b.ready)
+		<-b.resume
+	}
+	return err
+}
+
+type coldRunPeekHookIndex struct {
+	ColdIndex
+	onGetPtrMeta func()
+}
+
+func (w *coldRunPeekHookIndex) GetPointerMeta(l4 [16]byte, ph coldqueue.PointerHash, ep uint64, ab []EpochRange) (ColdPointerMeta, bool, error) {
+	if w.onGetPtrMeta != nil {
+		fn := w.onGetPtrMeta
+		w.onGetPtrMeta = nil
+		fn()
+	}
+	return w.ColdIndex.GetPointerMeta(l4, ph, ep, ab)
+}
+
+type coldRunFailListAllIndex struct {
+	ColdIndex
+	err error
+}
+
+func (w *coldRunFailListAllIndex) ListColdRunsAll(ColdRunListAllOptions, uint64, []EpochRange) (ColdRunListAllResult, error) {
+	return ColdRunListAllResult{}, w.err
+}
+
+// TestColdRunEviction_PartialScopeReplicaParity verifies that partial-to-full
+// ScopePath enrichment is strictly per-run and deterministic across resident
+// and evicted replicas in both eviction directions, for both CancelPointer and
+// BulkCancel, with an intervening checkpoint, and across finalize claim/ack.
+func TestColdRunEviction_PartialScopeReplicaParity(t *testing.T) {
+	ctx := context.Background()
+
+	type testCase struct {
+		name           string
+		evictOnLeader  bool
+		useBulkCancel  bool
+		ckptMidway     bool
+		selfEnrichG1   bool
+	}
+	cases := []testCase{
+		{name: "evict_follower_cancel_ptr", evictOnLeader: false, useBulkCancel: false, ckptMidway: false, selfEnrichG1: false},
+		{name: "evict_leader_cancel_ptr", evictOnLeader: true, useBulkCancel: false, ckptMidway: true, selfEnrichG1: false},
+		{name: "evict_follower_bulk_cancel_ckpt", evictOnLeader: false, useBulkCancel: true, ckptMidway: true, selfEnrichG1: false},
+		{name: "evict_leader_bulk_cancel_self_enrich", evictOnLeader: true, useBulkCancel: true, ckptMidway: true, selfEnrichG1: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			leader, lLog, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+			follower, fLog, _, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+
+			var lsn uint64
+			apply := func(m Mutation) {
+				lsn++
+				p := AppendMutations(nil, []Mutation{m})
+				for _, tbl := range []*Table{leader, follower} {
+					require.NoError(t, tbl.AddReplicated(lsn, p))
+					tbl.AdvanceCommit(lsn)
+					require.NoError(t, tbl.Apply(lsn))
+				}
+			}
+			assertParity := func(label string) {
+				t.Helper()
+				require.Equal(t, leader.RunTrackerDigest(), follower.RunTrackerDigest(), "digest mismatch at %s", label)
+				lSnap, err := leader.RunTrackerSnapshotErr()
+				require.NoError(t, err)
+				fSnap, err := follower.RunTrackerSnapshotErr()
+				require.NoError(t, err)
+				require.True(t, RunTrackerSnapshotsEqual(lSnap, fSnap), "snapshot mismatch at %s", label)
+				require.NoError(t, leader.VerifyRunTrackerInvariants(), "leader invariants at %s", label)
+				require.NoError(t, follower.VerifyRunTrackerInvariants(), "follower invariants at %s", label)
+			}
+
+			now := clk.NowMS()
+			fullPtr := makeColdRunPtr(12, 2)
+			partialPtr := makeColdRunPtr(12, 1)
+			partialPtr.Scope.L1 = [16]byte{}
+			gid1 := makeColdRunGID(now, 42)
+			gid2 := makeColdRunGID(now, 43)
+			item1Key := queue.HashItemID([]byte("g1-start"))
+
+			apply(Mutation{Op: OpEnqueue, Pointer: partialPtr, GroupID: gid1, ItemID: []byte("g1-start"), ItemIDHash: item1Key, AtMS: now, NowMS: now, Flags: queue.ItemFlagFinalizeOnEmpty})
+			apply(Mutation{Op: OpClaim, Pointer: partialPtr, GroupID: gid1, ItemID: []byte("g1-start"), ItemIDHash: item1Key, AtMS: now, NowMS: now, Flags: queue.ItemFlagFinalizeOnEmpty, LeaseToken: 31, LeaseExpiresAt: now + 10_000, ClientID: []byte("arm")})
+			apply(Mutation{Op: OpRequeue, ItemIDHash: item1Key, LeaseToken: 31, AtMS: now + 5000, NowMS: now})
+
+			if tc.evictOnLeader {
+				forceSpillAndEvictAllRuns(t, leader, lLog, partialPtr)
+				require.Equal(t, int64(1), leader.evictedRunCount.Load())
+				require.Equal(t, int64(0), follower.evictedRunCount.Load())
+			} else {
+				forceSpillAndEvictAllRuns(t, follower, fLog, partialPtr)
+				require.Equal(t, int64(1), follower.evictedRunCount.Load())
+				require.Equal(t, int64(0), leader.evictedRunCount.Load())
+			}
+			assertParity("after_g1_evict")
+
+			// Unrelated run G2 under the same L4 supplies full L1..L3; must NOT mutate G1's scope.
+			apply(Mutation{
+				Op:               OpEnqueue,
+				Pointer:          fullPtr,
+				GroupID:          gid2,
+				ItemID:           []byte("g2-item"),
+				ItemIDHash:       queue.HashItemID([]byte("g2-item")),
+				AtMS:             now + 50_000,
+				NowMS:            now,
+				HasSingletonKey:  true,
+				TrackSingleton:   true,
+				SingletonKeyHash: queue.HashSingletonKey("g2-sgl"),
+			})
+			assertParity("after_g2_full_scope_enqueue")
+
+			wantG1Scope := partialPtr.Scope
+			if tc.selfEnrichG1 {
+				// G1 itself receives a full-scope job: both replicas hydrate G1 and enrich G1 deterministically.
+				g1FullPtr := makeColdRunPtr(12, 1)
+				item1bKey := queue.HashItemID([]byte("g1-full"))
+				apply(Mutation{Op: OpEnqueue, Pointer: g1FullPtr, GroupID: gid1, ItemID: []byte("g1-full"), ItemIDHash: item1bKey, AtMS: now + 5000, NowMS: now})
+				wantG1Scope = g1FullPtr.Scope
+				assertParity("after_g1_self_enrich")
+				if tc.evictOnLeader {
+					forceSpillAndEvictAllRuns(t, leader, lLog, partialPtr, g1FullPtr)
+				} else {
+					forceSpillAndEvictAllRuns(t, follower, fLog, partialPtr, g1FullPtr)
+				}
+			}
+
+			if tc.ckptMidway {
+				target, targetLog := follower, fLog
+				if tc.evictOnLeader {
+					target, targetLog = leader, lLog
+				}
+				target.SetPersistedCommitLSN(lsn)
+				_ = targetLog
+				ck, wrote, err := target.SpillAndCheckpoint(ctx, lsn)
+				require.NoError(t, err)
+				require.True(t, wrote)
+				require.NoError(t, target.RestoreFromCheckpoint(ck))
+				assertParity("after_midway_checkpoint_restore")
+			}
+
+			if tc.useBulkCancel {
+				apply(Mutation{Op: OpBulkCancel, GroupScope: partialPtr.Scope.L4, StartMS: now - 1000, EndMS: now + 1000, NowMS: now})
+			} else {
+				apply(Mutation{Op: OpCancelPointer, Pointer: partialPtr, NowMS: now})
+			}
+			assertParity("after_cancel")
+
+			fk := queue.FinalizeItemKey(gid1)
+			lItem, err := leader.GetItem(ctx, fk)
+			require.NoError(t, err)
+			fItem, err := follower.GetItem(ctx, fk)
+			require.NoError(t, err)
+			require.Equal(t, queue.FinalizePointer(wantG1Scope), lItem.Pointer)
+			require.Equal(t, lItem.Pointer, fItem.Pointer, "leader and follower must compute identical FinalizePointer")
+
+			apply(Mutation{
+				Op:             OpClaim,
+				Pointer:        lItem.Pointer,
+				ItemIDHash:     fk,
+				GroupID:        gid1,
+				ItemID:         queue.FinalizeItemID(gid1),
+				Flags:          queue.ItemFlagFinalize,
+				AtMS:           now,
+				NowMS:          now,
+				LeaseToken:     32,
+				LeaseExpiresAt: now + 10_000,
+				ClientID:       []byte("fin"),
+			})
+			_, lClaimed := leader.inProg.Get(fk)
+			_, fClaimed := follower.inProg.Get(fk)
+			require.True(t, lClaimed && fClaimed, "both replicas must claim F cleanly")
+			assertParity("after_claim_f")
+
+			apply(Mutation{Op: OpAckLease, ItemIDHash: fk, LeaseToken: 32, NowMS: now, ClientID: []byte("fin")})
+			assertParity("after_ack_f")
+		})
+	}
+}
+
+// TestColdRunEviction_CompactIfSparseConcurrency verifies that CompactIfSparse
+// preserves run revisions and never causes duplicate DRAM+ColdIndex ownership
+// when racing with normal cold-run eviction or pending-finalize spill, followed
+// by checkpoint + restore verification.
+func TestColdRunEviction_CompactIfSparseConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pending_finalize_spill", func(t *testing.T) {
+		tbl, ll, clk, _, idx := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) { o.FinalizePoolMaxBytes = 64 })
+		idx.armed.Store(false)
+		ptr := makeColdRunPtr(1, 10)
+		now := clk.NowMS()
+		for i := 1; i <= 2; i++ {
+			gid := makeColdRunGID(now, uint64(i))
+			enqueueAndArmFOERun(t, ctx, tbl, ptr, fmt.Sprint(i), gid, now, now+5000, false, [16]byte{})
+			require.NoError(t, tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: gid, GroupScope: ptr.Scope.L4}))
+		}
+		gid := makeColdRunGID(now, 2)
+		tbl.SetPersistedCommitLSN(ll.LastLSN())
+
+		r := tbl.runs
+		r.mu.Lock()
+		buf := make([]trackedRun, len(r.runs), 2048)
+		copy(buf, r.runs)
+		r.runs = buf
+		r.mu.Unlock()
+
+		pause := &coldRunSpillPauseIndex{ColdIndex: tbl.coldIdx, matchPending: true, ready: make(chan struct{}), resume: make(chan struct{})}
+		tbl.coldIdx = pause
+
+		done := make(chan error, 1)
+		go func() {
+			tbl.coldGateMu.Lock()
+			_, err := tbl.spillPendingFinalizesUnderColdGateLocked(0)
+			tbl.coldGateMu.Unlock()
+			done <- err
+		}()
+		select {
+		case <-pause.ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pending finalize spill did not reach barrier")
+		}
+
+		tbl.pendingFinalizes.mu.Lock()
+		close(pause.resume)
+		reached := false
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			stack := make([]byte, 1<<17)
+			n := runtime.Stack(stack, true)
+			if bytes.Contains(stack[:n], []byte("(*pendingFinalizeQueue).PeekByGroupID")) {
+				reached = true
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		require.True(t, reached)
+		r.CompactIfSparse()
+		tbl.pendingFinalizes.mu.Unlock()
+		require.NoError(t, <-done)
+
+		require.NoError(t, tbl.VerifyRunTrackerInvariants())
+		require.Equal(t, int64(1), tbl.evictedRunCount.Load())
+		require.Equal(t, int64(1), tbl.evictedPendingFinCount.Load())
+		require.False(t, tbl.runs.isTracked(gid))
+
+		tbl.coldIdx = pause.ColdIndex
+		ck, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+		require.NoError(t, err)
+		require.True(t, wrote)
+		require.NoError(t, tbl.RestoreFromCheckpoint(ck))
+		require.NoError(t, tbl.VerifyRunTrackerInvariants())
+	})
+
+	t.Run("normal_cold_run_eviction", func(t *testing.T) {
+		tbl, ll, clk, _, idx := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+		idx.armed.Store(false)
+		ptr := makeColdRunPtr(1, 11)
+		now := clk.NowMS()
+		gid := makeColdRunGID(now, 100)
+		_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte("norm-1"),
+			GroupID:          gid,
+			AtMS:             now + 7_200_000,
+			HasSingletonKey:  true,
+			SingletonKeyHash: queue.HashSingletonKey("norm-sgl"),
+			TrackSingleton:   true,
+		})
+		require.NoError(t, err)
+		tbl.SetPersistedCommitLSN(ll.LastLSN())
+		require.NoError(t, tbl.spillFutureUpTo(ll.LastLSN()))
+
+		r := tbl.runs
+		r.mu.Lock()
+		buf := make([]trackedRun, len(r.runs), 2048)
+		copy(buf, r.runs)
+		r.runs = buf
+		r.mu.Unlock()
+
+		pause := &coldRunSpillPauseIndex{ColdIndex: tbl.coldIdx, matchPending: false, ready: make(chan struct{}), resume: make(chan struct{})}
+		tbl.coldIdx = pause
+		done := make(chan error, 1)
+		go func() {
+			tbl.coldGateMu.Lock()
+			_, evErr := tbl.evictEligibleColdRunsUnderColdGateLocked(0)
+			tbl.coldGateMu.Unlock()
+			done <- evErr
+		}()
+		select {
+		case <-pause.ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("normal run eviction did not reach barrier")
+		}
+		r.CompactIfSparse()
+		close(pause.resume)
+		require.NoError(t, <-done)
+
+		require.NoError(t, tbl.VerifyRunTrackerInvariants())
+		require.Equal(t, int64(1), tbl.evictedRunCount.Load())
+		require.False(t, tbl.runs.isTracked(gid))
+
+		tbl.coldIdx = pause.ColdIndex
+		ck, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+		require.NoError(t, err)
+		require.True(t, wrote)
+		require.NoError(t, tbl.RestoreFromCheckpoint(ck))
+		require.NoError(t, tbl.VerifyRunTrackerInvariants())
+	})
+}
+
+// TestColdRunEviction_ResumableFinalizeScanProgress verifies that persistent
+// cold pending-finalize cursors deliver O(N) physical-key reads on 1-by-1 drain,
+// cross large aborted-key and future-entry prefixes in bounded calls, and wrap
+// cleanly to pick up earlier-LSN insertions.
+func TestColdRunEviction_ResumableFinalizeScanProgress(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("linear_physical_reads_on_single_drain", func(t *testing.T) {
+		tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) { o.FinalizePoolMaxBytes = 128 * 64 })
+		ptr := makeColdRunPtr(1, 10)
+		now := clk.NowMS()
+		for i := 1; i <= 128; i++ {
+			gid := makeColdRunGID(now, uint64(i))
+			enqueueAndArmFOERun(t, ctx, tbl, ptr, fmt.Sprint(i), gid, now, now+5000, false, [16]byte{})
+		}
+		forceSpillAndEvictAllRuns(t, tbl, ll, ptr)
+		require.NoError(t, tbl.CancelPointer(ctx, ptr))
+
+		probe := &coldRunScanProbeIndex{ColdIndex: tbl.coldIdx}
+		tbl.coldIdx = probe
+		for i := 1; i <= 128; i++ {
+			n, err := tbl.MaterializePendingFinalizes(1)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+		}
+		require.Less(t, probe.pendingPhysKeys.Load(), int64(512), "128 1-by-1 drains must scan O(N) keys, got %d", probe.pendingPhysKeys.Load())
+	})
+
+	t.Run("anti_starvation_crosses_aborted_prefix", func(t *testing.T) {
+		tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) { o.FinalizePoolMaxBytes = 64 })
+		ptr := makeColdRunPtr(1, 12)
+		now := clk.NowMS()
+		for i := 1; i <= 2; i++ {
+			gid := makeColdRunGID(now, uint64(i))
+			enqueueAndArmFOERun(t, ctx, tbl, ptr, fmt.Sprint(i), gid, now, now+5000, false, [16]byte{})
+			require.NoError(t, tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: gid, GroupScope: ptr.Scope.L4}))
+		}
+		fPtr := queue.FinalizePointer(ptr.Scope)
+		cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: fPtr, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "sleep"})
+		require.NoError(t, err)
+		require.NoError(t, tbl.Requeue(ctx, queue.RequeueReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, NewAtMS: now + 60_000, ClientID: "sleep"}))
+		tbl.SetPersistedCommitLSN(ll.LastLSN())
+
+		tbl.coldGateMu.Lock()
+		view := tbl.coldRunWriteViewLocked()
+		ep := tbl.allocStagedEpochLocked()
+		for j := 0; j < 16*MaxColdCancelPhysicalKeys; j += MaxColdCancelBatch {
+			b := ColdSpillBatch{RunView: view}
+			for k := 0; k < MaxColdCancelBatch; k++ {
+				b.PendingFinalizes = append(b.PendingFinalizes, ColdPendingFinalize{
+					GroupID:    makeColdRunGID(now, uint64(50000+j+k)),
+					Scope:      ptr.Scope,
+					AtMS:       now,
+					EnqueueLSN: 1,
+				})
+			}
+			require.NoError(t, tbl.coldIdx.WriteSpillBatch(ep, b))
+		}
+		tbl.abortStagedEpochLocked(ep)
+		n, err := tbl.spillPendingFinalizesUnderColdGateLocked(0)
+		tbl.coldGateMu.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+
+		var materialized int
+		for i := 0; i < 3 && materialized == 0; i++ {
+			require.True(t, tbl.HasMaterializablePendingFinalizes())
+			materialized, err = tbl.MaterializePendingFinalizes(1)
+			require.NoError(t, err)
+		}
+		require.Equal(t, 1, materialized)
+	})
+}
+
+// TestColdRunEviction_ZeroL4RemainsResidentAcrossCheckpoint verifies that
+// zero-L4 runs and zero-L4 pending finalizes stay resident in DRAM so
+// SpillAndCheckpoint and RestoreFromCheckpoint succeed cleanly.
+func TestColdRunEviction_ZeroL4RemainsResidentAcrossCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) { o.FinalizePoolMaxBytes = 64 })
+	ptr := makeColdRunPtr(1, 10)
+	ptr.Scope.L4 = [16]byte{}
+	now := clk.NowMS()
+
+	gidSgl := makeColdRunGID(now, 1)
+	_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:          ptr,
+		ItemID:           []byte("zero-sgl"),
+		GroupID:          gidSgl,
+		AtMS:             now + 7_200_000,
+		HasSingletonKey:  true,
+		SingletonKeyHash: queue.HashSingletonKey("z"),
+		TrackSingleton:   true,
+	})
+	require.NoError(t, err)
+	for i := 2; i <= 3; i++ {
+		gid := makeColdRunGID(now, uint64(i))
+		enqueueAndArmFOERun(t, ctx, tbl, ptr, fmt.Sprintf("zero-foe-%d", i), gid, now, now+5000, false, [16]byte{})
+		require.NoError(t, tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: gid, GroupScope: ptr.Scope.L4}))
+	}
+	require.Equal(t, 1, tbl.pendingFinalizes.Len())
+
+	tbl.SetPersistedCommitLSN(ll.LastLSN())
+	require.NoError(t, tbl.spillFutureUpTo(ll.LastLSN()))
+	ck, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN())
+	require.NoError(t, err)
+	require.True(t, wrote)
+	require.Equal(t, int64(0), tbl.evictedRunCount.Load())
+	require.Equal(t, int64(0), tbl.evictedPendingFinCount.Load())
+	require.NoError(t, tbl.RestoreFromCheckpoint(ck))
+	require.NoError(t, tbl.VerifyRunTrackerInvariants())
+}
+
+// TestColdRunEviction_CheckpointEvictionAndPendingSpillTraversal verifies that
+// hot runs and ineligible pending-finalize heads never block evicting/spilling
+// eligible entries behind them.
+func TestColdRunEviction_CheckpointEvictionAndPendingSpillTraversal(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("hot_head_does_not_block_checkpoint_eviction", func(t *testing.T) {
+		tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) { o.ColdRunEvictBatchSize = 1 })
+		ptr := makeColdRunPtr(1, 10)
+		now := clk.NowMS()
+		for i := 1; i <= 10; i++ {
+			at := now + 7_200_000
+			if i == 1 {
+				at = now
+			}
+			s := fmt.Sprint(i)
+			_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer:          ptr,
+				ItemID:           []byte(s),
+				GroupID:          makeColdRunGID(now, uint64(i)),
+				AtMS:             at,
+				HasSingletonKey:  true,
+				SingletonKeyHash: queue.HashSingletonKey(s),
+				TrackSingleton:   true,
+			})
+			require.NoError(t, err)
+		}
+		tbl.SetPersistedCommitLSN(ll.LastLSN())
+		require.NoError(t, tbl.spillFutureUpTo(ll.LastLSN()))
+		_, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN())
+		require.NoError(t, err)
+		require.True(t, wrote)
+		require.Equal(t, int64(9), tbl.evictedRunCount.Load())
+	})
+
+	t.Run("ineligible_pending_head_does_not_block_spill", func(t *testing.T) {
+		tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, func(o *TableOptions) {
+			o.ColdRunEvictBatchSize = 1
+			o.FinalizePoolMaxBytes = 64
+		})
+		ptr := makeColdRunPtr(1, 11)
+		now := clk.NowMS()
+		for i := 1; i <= 3; i++ {
+			gid := makeColdRunGID(now, uint64(i))
+			_, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: ptr, ItemID: []byte(fmt.Sprint(i)), GroupID: gid, AtMS: now, FinalizeOnEmpty: true})
+			require.NoError(t, err)
+			cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w"})
+			require.NoError(t, err)
+			require.Len(t, cl.Items, 1)
+			require.NoError(t, tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, ClientID: "w"}))
+		}
+		// Make head pending run ineligible by adding a new normal job to it.
+		_, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: ptr, ItemID: []byte("more"), GroupID: makeColdRunGID(now, 2), AtMS: now + 7_200_000, FinalizeOnEmpty: true})
+		require.NoError(t, err)
+		tbl.SetPersistedCommitLSN(ll.LastLSN())
+
+		// Maintenance pass (batchSize = 1) must skip the ineligible head and spill gid3.
+		tbl.coldGateMu.Lock()
+		n, err := tbl.spillPendingFinalizesUnderColdGateLocked(1)
+		tbl.coldGateMu.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		require.Equal(t, int64(1), tbl.evictedPendingFinCount.Load())
+		require.NoError(t, tbl.VerifyRunTrackerInvariants())
+	})
+}
+
+// TestColdRunEviction_SeqlockReaderConsistency verifies odd/even runOwnerSeq
+// visibility invariants across in-place RestoreFromCheckpoint, PeekPointer on
+// FinalizePointer during concurrent materialization, and RunTrackerDigest during
+// a mixed resident+cold BulkCancel.
+func TestColdRunEviction_SeqlockReaderConsistency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("restore_blocks_false_singleton_miss", func(t *testing.T) {
+		tbl, ll, clk, _, idx := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+		idx.armed.Store(false)
+		ptr := makeColdRunPtr(1, 10)
+		now := clk.NowMS()
+		gid := makeColdRunGID(now, 1)
+		sk := queue.HashSingletonKey("restore-seq")
+		enqueueAndArmFOERun(t, ctx, tbl, ptr, "item", gid, now, now+5000, true, sk)
+		forceSpillAndEvictAllRuns(t, tbl, ll, ptr)
+		ck, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+		require.NoError(t, err)
+		require.True(t, wrote)
+
+		resCh := make(chan error, 1)
+		lookupCh := make(chan bool, 1)
+		tbl.stripes[0].mu.Lock()
+		go func() { resCh <- tbl.RestoreFromCheckpoint(ck) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for tbl.evictedRunCount.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		require.Equal(t, int64(0), tbl.evictedRunCount.Load())
+		go func() {
+			_, held, gErr := tbl.GetSingletonRunID(ptr.Scope.L4, sk)
+			lookupCh <- held || gErr != nil
+		}()
+		var duringOK bool
+		select {
+		case duringOK = <-lookupCh:
+		case <-time.After(300 * time.Millisecond):
+			duringOK = true
+		}
+		tbl.stripes[0].mu.Unlock()
+		require.NoError(t, <-resCh)
+		require.True(t, duringOK)
+		_, afterHeld, err := tbl.GetSingletonRunID(ptr.Scope.L4, sk)
+		require.NoError(t, err)
+		require.True(t, afterHeld)
+	})
+
+	t.Run("peek_finalize_pointer_retries_across_materialization", func(t *testing.T) {
+		tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+		ptr := makeColdRunPtr(1, 10)
+		other := makeColdRunPtr(2, 20)
+		now := clk.NowMS()
+		gid := makeColdRunGID(now, 1)
+		enqueueAndArmFOERun(t, ctx, tbl, ptr, "item", gid, now, now+5000, true, queue.HashSingletonKey("sgl"))
+		_, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: other, ItemID: []byte("other"), GroupID: makeColdRunGID(now, 2), AtMS: now + 7_200_000, Payload: []byte("other")})
+		require.NoError(t, err)
+		forceSpillAndEvictAllRuns(t, tbl, ll, ptr, other)
+		_, _, err = tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
+		require.NoError(t, err)
+		require.NoError(t, tbl.CancelPointer(ctx, ptr))
+
+		req := queue.PeekPointerReq{Pointer: queue.FinalizePointer(ptr.Scope), MaxItems: 1}
+		hooked := false
+		tbl.coldIdx = &coldRunPeekHookIndex{ColdIndex: tbl.coldIdx, onGetPtrMeta: func() {
+			hooked = true
+			n, mErr := tbl.MaterializePendingFinalizes(1)
+			require.NoError(t, mErr)
+			require.Equal(t, 1, n)
+		}}
+		items, err := tbl.PeekPointer(ctx, req)
+		require.NoError(t, err)
+		require.True(t, hooked)
+		require.Len(t, items, 1)
+	})
+
+	t.Run("public_digest_atomic_during_mixed_bulk_cancel", func(t *testing.T) {
+		tbl, ll, clk, _, idx := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+		idx.armed.Store(false)
+		ptr := makeColdRunPtr(1, 10)
+		now := clk.NowMS()
+		add := func(i uint64, at int64) {
+			s := fmt.Sprint(i)
+			_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer:          ptr,
+				ItemID:           []byte(s),
+				GroupID:          makeColdRunGID(now, i),
+				AtMS:             at,
+				HasSingletonKey:  true,
+				SingletonKeyHash: queue.HashSingletonKey(s),
+				TrackSingleton:   true,
+			})
+			require.NoError(t, err)
+		}
+		add(1, now+7_200_000)
+		forceSpillAndEvictAllRuns(t, tbl, ll, ptr)
+		add(2, now)
+		before := tbl.RunTrackerDigest()
+
+		tbl.tombstones.mu.Lock()
+		done := make(chan error, 1)
+		go func() {
+			done <- tbl.BulkCancel(ctx, queue.BulkCancelReq{GroupScope: ptr.Scope.L4, StartMS: now - 1, EndMS: now + 1})
+		}()
+		reached := false
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			stack := make([]byte, 1<<17)
+			n := runtime.Stack(stack, true)
+			if bytes.Contains(stack[:n], []byte("(*tombstoneStore).AddBulkRule")) {
+				reached = true
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		require.True(t, reached)
+		gotCh := make(chan [2]uint64, 1)
+		go func() { gotCh <- tbl.RunTrackerDigest() }()
+		var during [2]uint64
+		select {
+		case during = <-gotCh:
+		case <-time.After(300 * time.Millisecond):
+			during = before
+		}
+		tbl.tombstones.mu.Unlock()
+		require.NoError(t, <-done)
+		after := tbl.RunTrackerDigest()
+		require.True(t, during == before || during == after, "digest must not be torn: before=%x during=%x after=%x", before, during, after)
+	})
+}
+
+// TestColdRunEviction_SnapshotErrorPropagationAndDeleteByteCap verifies that
+// error-returning snapshot APIs and CheckRunTrackerAgainstTable surface
+// ColdIndex errors, and that pendingRunIdxDeletes enforces its global byte cap.
+func TestColdRunEviction_SnapshotErrorPropagationAndDeleteByteCap(t *testing.T) {
+	ctx := context.Background()
+	tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleDisk, nil)
+	ptr := makeColdRunPtr(1, 10)
+	now := clk.NowMS()
+	_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:          ptr,
+		ItemID:           []byte("s"),
+		GroupID:          makeColdRunGID(now, 1),
+		AtMS:             now + 7_200_000,
+		HasSingletonKey:  true,
+		SingletonKeyHash: queue.HashSingletonKey("s"),
+		TrackSingleton:   true,
+	})
+	require.NoError(t, err)
+	forceSpillAndEvictAllRuns(t, tbl, ll, ptr)
+
+	origIdx := tbl.coldIdx
+	tbl.coldIdx = &coldRunFailListAllIndex{ColdIndex: origIdx, err: ErrColdIndexDraining}
+	_, err = tbl.RunTrackerSnapshotErr()
+	require.ErrorIs(t, err, ErrColdIndexDraining)
+	_, err = tbl.SingletonSnapshotErr()
+	require.ErrorIs(t, err, ErrColdIndexDraining)
+	err = tbl.CheckRunTrackerAgainstTable(ctx)
+	require.ErrorIs(t, err, ErrColdIndexDraining)
+	tbl.coldIdx = origIdx
+
+	// Verify global pendingRunIdxDeletes retained-byte cap drops overflow to scrub.
+	tbl.coldGateMu.Lock()
+	bigKeys := ColdRunDeleteKeys{
+		Runs:  make([][16]byte, 1),
+		Items: make([]ColdRunItemDeleteKey, (maxPendingRunIdxDeleteBytes/32)+1),
+	}
+	seqBefore := tbl.coldRunVersionWriteSeq.Load()
+	tbl.recordPendingRunIdxDeletesLocked(99, bigKeys)
+	require.Empty(t, tbl.pendingRunIdxDeletes, "oversized delete batch must overflow to background scrub")
+	require.Equal(t, int64(0), tbl.pendingRunIdxDeleteBytes)
+	require.Greater(t, tbl.coldRunVersionWriteSeq.Load(), seqBefore)
+	tbl.coldGateMu.Unlock()
+}
+
+type coldRunObserverFunc struct {
+	onReady func(ev queue.ReadyEvent)
+}
+
+func (o *coldRunObserverFunc) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int64) {}
+func (o *coldRunObserverFunc) OnPointerEmpty(ptr queue.PointerKey)                           {}
+func (o *coldRunObserverFunc) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64)          {}
+func (o *coldRunObserverFunc) OnReadyEvent(ev queue.ReadyEvent) {
+	if o.onReady != nil {
+		o.onReady(ev)
+	}
+}
+
+// TestColdRunEviction_MidKeyEpochCursorViewChangeProgress verifies that when
+// materializeColdPendingFinalizes stops mid-key on an aborted MVCC stack,
+// an unrelated MaxValidEpoch bump preserves the mid-key epoch cursor (avoiding
+// skipping or livelocking the key), while an intervening 'f' mutation rewinds
+// to the last completed key rather than skipping the unfinished key.
+func TestColdRunEviction_MidKeyEpochCursorViewChangeProgress(t *testing.T) {
+	ctx := context.Background()
+	tbl, ll, clk, _, _ := newColdRunTestTable(t, coldRunBackendPebbleMemFS, func(o *TableOptions) {
+		o.FinalizePoolMaxBytes = 2 * finalizeArenaAllocBytes()
+	})
+	nowMS := clk.NowMS()
+	ptr1 := makeColdRunPtr(5101, 1)
+	ptr2 := makeColdRunPtr(5102, 1)
+
+	for i := 0; i < 4; i++ {
+		enqueueAndArmFOERun(t, ctx, tbl, ptr1, fmt.Sprintf("job-%d", i), makeColdRunGID(nowMS, uint64(i+1)), nowMS, nowMS+60_000, false, [16]byte{})
+	}
+	require.NoError(t, tbl.CancelPointer(ctx, ptr1))
+	forceSpillAndEvictAllRuns(t, tbl, ll, ptr1)
+	require.Equal(t, int64(2), tbl.evictedPendingFinCount.Load())
+
+	tbl.coldGateMu.Lock()
+	view := tbl.coldRunWriteViewLocked()
+	listRes, err := tbl.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{Limit: 10}, view.MaxValidEpoch, view.Aborted)
+	tbl.coldGateMu.Unlock()
+	require.NoError(t, err)
+	require.Len(t, listRes.Entries, 2)
+	k1 := listRes.Entries[0]
+	k2 := listRes.Entries[1]
+
+	// Stack aborted tombstone versions on k1 exceeding one scan budget so Call 1
+	// stops mid-key with hasEpochCursor=true.
+	const numAborted = MaxColdFinalizeScanPhysicalKeys + 500
+	pebIdx := tbl.coldIdx.(*lockAssertingColdIndex).ColdIndex.(*PebbleColdIndex)
+	tbl.coldGateMu.Lock()
+	startEp := tbl.maxStagedEpoch + 1
+	endEp := startEp + numAborted - 1
+	tbl.maxStagedEpoch = endEp
+	b := pebIdx.db.NewBatch()
+	var keyBuf [coldIdxPendingFinKeyLen]byte
+	var valBuf [coldIdxPendingFinLiveValLen]byte
+	delVal := encodeColdIdxPendingFinVal(&valBuf, nil, true)
+	for ep := startEp; ep <= endEp; ep++ {
+		encodeColdIdxPendingFinKey(&keyBuf, k1.EnqueueLSN, k1.GroupID, ep)
+		require.NoError(t, b.Set(keyBuf[:], delVal, nil))
+	}
+	err = b.Commit(pebble.NoSync)
+	_ = b.Close()
+	if err != nil {
+		tbl.coldGateMu.Unlock()
+		require.NoError(t, err)
+	}
+	tbl.coldIdxMetaMu.Lock()
+	nextAb := append(append([]EpochRange(nil), tbl.rawColdIdxAborted...), EpochRange{From: startEp, To: endEp})
+	tbl.rawColdIdxAborted = coalesceEpochRanges(nextAb)
+	tbl.rebuildColdIdxViewLocked()
+	tbl.coldIdxMetaMu.Unlock()
+	tbl.coldGateMu.Unlock()
+
+	finPtr := queue.FinalizePointer(ptr1.Scope)
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: finPtr, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "c"})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+	require.NoError(t, tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, ClientID: "c"}))
+
+	n1, err := tbl.materializeColdPendingFinalizes(1, nowMS, false)
+	require.NoError(t, err)
+	require.Equal(t, 0, n1)
+	require.True(t, tbl.coldPendingFinCursor.hasEpochCursor)
+	require.Equal(t, k1.GroupID, tbl.coldPendingFinCursor.afterGroupID)
+
+	// Unrelated run eviction advances MaxValidEpoch without modifying 'f'.
+	epBefore, _ := tbl.coldIdxReadState()
+	_, err = tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr2, ItemID: []byte("unrel-1"), GroupID: makeColdRunGID(nowMS, 9001), AtMS: nowMS + 1000, Payload: []byte("p"),
+		SingletonKeyHash: queue.HashSingletonKey("unrel-sgl"), HasSingletonKey: true, TrackSingleton: true,
+	})
+	require.NoError(t, err)
+	forceSpillAndEvictAllRuns(t, tbl, ll, ptr2)
+	epAfter, _ := tbl.coldIdxReadState()
+	require.Greater(t, epAfter, epBefore)
+
+	// Call 2 must resume k1 and materialize k1 (not skip to k2).
+	n2, err := tbl.materializeColdPendingFinalizes(1, nowMS, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, n2)
+	maxV, ab := tbl.coldIdxReadState()
+	_, k1StillCold, err := tbl.coldIdx.GetColdPendingFinalizeByItemKey(queue.FinalizeItemKey(k1.GroupID), maxV, ab)
+	require.NoError(t, err)
+	_, k2StillCold, err := tbl.coldIdx.GetColdPendingFinalizeByItemKey(queue.FinalizeItemKey(k2.GroupID), maxV, ab)
+	require.NoError(t, err)
+	require.False(t, k1StillCold)
+	require.True(t, k2StillCold)
+}
+
+// TestColdRunEviction_NestedRunOwnerSeqRemainsOddInWideCancel verifies that
+// nested DRAM pending-finalize materialization inside an enclosing wide cold
+// cancel does not invert runOwnerSeq parity back to even before the cancel
+// completes.
+func TestColdRunEviction_NestedRunOwnerSeqRemainsOddInWideCancel(t *testing.T) {
+	ctx := context.Background()
+	var (
+		inWideCancel atomic.Bool
+		sawEvenSeq   atomic.Bool
+		sawCallback  atomic.Bool
+	)
+	var tbl *Table
+	obs := &coldRunObserverFunc{
+		onReady: func(ev queue.ReadyEvent) {
+			if !inWideCancel.Load() || !queue.IsFinalizePointer(ev.Pointer) {
+				return
+			}
+			sawCallback.Store(true)
+			if tbl.runOwnerSeq.Load()&1 == 0 {
+				sawEvenSeq.Store(true)
+			}
+		},
+	}
+
+	var ll *LocalLog
+	var clk interface{ NowMS() int64 }
+	tbl, ll, clk, _, _ = newColdRunTestTable(t, coldRunBackendPebbleMemFS, func(o *TableOptions) {
+		o.FinalizePoolMaxBytes = 2 * finalizeArenaAllocBytes()
+		o.Observer = obs
+	})
+	nowMS := clk.NowMS()
+	ptrFinSrc := makeColdRunPtr(6001, 1)
+	ptrCancel := makeColdRunPtr(6002, 1)
+
+	for i := 0; i < 3; i++ {
+		enqueueAndArmFOERun(t, ctx, tbl, ptrFinSrc, fmt.Sprintf("fsrc-%d", i), makeColdRunGID(nowMS, uint64(10+i)), nowMS, nowMS+60_000, false, [16]byte{})
+	}
+	require.NoError(t, tbl.CancelPointer(ctx, ptrFinSrc))
+	f3Entry, ok := tbl.pendingFinalizes.PeekFront()
+	require.True(t, ok)
+
+	forceSpillAndEvictAllRuns(t, tbl, ll, ptrFinSrc)
+	finPtrSrc := queue.FinalizePointer(ptrFinSrc.Scope)
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: finPtrSrc, MaxItems: 2, LeaseTTLMS: 5000, ClientID: "drain"})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 2)
+	for _, it := range cl.Items {
+		require.NoError(t, tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, ClientID: "drain"}))
+	}
+
+	// Hydrate f3 back into DRAM pendingFinalizes while pool slots are free.
+	ptrFinSrc2 := makeRunTestPtr(ptrFinSrc.Scope, 2)
+	_, err = tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptrFinSrc2, ItemID: []byte("hydrate-f3"), GroupID: f3Entry.GroupID, AtMS: nowMS + 60_000, Payload: []byte("p"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, tbl.pendingFinalizes.Len())
+
+	_, err = tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptrCancel, ItemID: []byte("c1"), GroupID: makeColdRunGID(nowMS, 100), AtMS: nowMS + 1000, Payload: []byte("p"),
+		SingletonKeyHash: queue.HashSingletonKey("c1-sgl"), HasSingletonKey: true, TrackSingleton: true,
+	})
+	require.NoError(t, err)
+	forceSpillAndEvictAllRuns(t, tbl, ll, ptrCancel)
+	enqueueAndArmFOERun(t, ctx, tbl, ptrCancel, "r1", makeColdRunGID(nowMS, 200), nowMS, nowMS+60_000, false, [16]byte{})
+
+	require.Zero(t, tbl.runOwnerSeq.Load()&1)
+	inWideCancel.Store(true)
+	require.NoError(t, tbl.CancelPointer(ctx, ptrCancel))
+	inWideCancel.Store(false)
+	require.Zero(t, tbl.runOwnerSeq.Load()&1)
+	require.True(t, sawCallback.Load(), "expected nested finalize materialization callback during wide cancel")
+	require.False(t, sawEvenSeq.Load(), "runOwnerSeq must remain odd throughout nested wide cancel")
+}
+
+// TestColdRunEviction_MutatePendingFinalizeFencesPeekPointer verifies that
+// promoting a pending finalize via MutateItemByID bumps runOwnerSeq so
+// concurrent PeekPointer(FinalizePointer) readers never observe a false miss.
+func TestColdRunEviction_MutatePendingFinalizeFencesPeekPointer(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newColdRunTestTable(t, coldRunBackendMem, func(o *TableOptions) {
+		o.FinalizePoolMaxBytes = 1 * finalizeArenaAllocBytes()
+	})
+	nowMS := clk.NowMS()
+	ptr := makeColdRunPtr(7100, 1)
+	finPtr := queue.FinalizePointer(ptr.Scope)
+	const numPending = 128
+
+	enqueueAndArmFOERun(t, ctx, tbl, ptr, "pin-0", makeColdRunGID(nowMS, 1), nowMS, nowMS+60_000, false, [16]byte{})
+	for i := 0; i < numPending; i++ {
+		enqueueAndArmFOERun(t, ctx, tbl, ptr, fmt.Sprintf("p-%d", i), makeColdRunGID(nowMS, uint64(10+i)), nowMS, nowMS+60_000, false, [16]byte{})
+	}
+	require.NoError(t, tbl.CancelPointer(ctx, ptr))
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: finPtr, MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "pin"})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+
+	snap := tbl.pendingFinalizes.Snapshot()
+	require.Len(t, snap, numPending)
+
+	seqBefore := tbl.runOwnerSeq.Load()
+	var misses atomic.Int64
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					items, pErr := tbl.PeekPointer(ctx, queue.PeekPointerReq{Pointer: finPtr, MaxItems: numPending + 10})
+					if pErr == nil && len(items) < numPending {
+						misses.Add(1)
+					}
+				}
+			}
+		}()
+	}
+	for _, pe := range snap {
+		require.NoError(t, tbl.MutateItemByID(ctx, queue.MutateItemByIDReq{
+			ItemIDHash: queue.FinalizeItemKey(pe.GroupID),
+			HasAtMS:    true,
+			NewAtMS:    nowMS + 50,
+		}))
+	}
+	close(stop)
+	wg.Wait()
+
+	require.Greater(t, tbl.runOwnerSeq.Load(), seqBefore)
+	require.Zero(t, tbl.runOwnerSeq.Load()&1)
+	require.Zero(t, misses.Load())
+}

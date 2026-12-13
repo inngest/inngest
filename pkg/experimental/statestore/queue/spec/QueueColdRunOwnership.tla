@@ -1,43 +1,54 @@
 ------------------------ MODULE QueueColdRunOwnership ------------------------
 \* Formal specification of cold runTracker ownership, leaf-lock-safe eviction,
-\* off-commit-lock pre-hydration across WAL opcodes, single-staged-epoch
-\* bounded wide cancels, pending-finalize spill/materialization, maintenance
-\* drop-clearance safety, and checkpoint/restore digest binding.
+\* sparse compaction revision preservation, per-run ScopePath parity across
+\* resident and evicted replicas, off-commit-lock pre-hydration across WAL
+\* opcodes, single-staged-epoch bounded wide cancels, bounded resumable
+\* pending-finalize scanning, maintenance drop-clearance safety, and
+\* checkpoint/crash-restore recovery with WAL replay.
 
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
   BugEvictSkipsRevCheck,
   BugCompactWipesEvictedDigest,
+  BugCompactRacesEviction,
   BugWideCancelPublishesPerChunk,
   BugWideCancelExposedByUnrelatedPublish,
   BugMaintDropClearanceIgnoresColdRuns,
   BugPreResolveSkipsGateRevalidation,
   BugConfirmSkipsGroupIDLookup,
   BugRestoreIgnoresEvictedDigest,
-  BugHydrateIgnoresWideCancel
+  BugRestoreSkipsAbortedRange,
+  BugHydrateIgnoresWideCancel,
+  BugScopeBackfillDivergesReplicas,
+  BugFinalizeScanResetsCursor
 
 Runs == {"r1", "r2"}
+Scopes == {"partial", "full"}
 FinalizePoolCap == 1
 MaxWorkEpoch == 5
 MaxEpoch == 7
 MaxCrashes == 1
 
-\* Deterministic integer digest per run state so additive multiset conservation
-\* holds across resident DRAM and evicted ColdIndex partitions.
+\* Deterministic integer digest per run state (including full ScopePath) so
+\* additive multiset conservation holds across resident DRAM and evicted
+\* ColdIndex partitions and catches any scope divergence.
 RunWeight(r) == IF r = "r1" THEN 17 ELSE 31
 
-RunDigest(r, tracked, items, foe, fin, sgl) ==
+ScopeCode(sc) == IF sc = "full" THEN 1 ELSE 0
+
+RunDigest(r, tracked, items, foe, fin, sgl, sc) ==
   IF ~tracked THEN 0
   ELSE RunWeight(r) * (1 + 2 * items + 5 * (IF foe THEN 1 ELSE 0)
                          + 11 * (IF fin THEN 1 ELSE 0)
-                         + 23 * (IF sgl THEN 1 ELSE 0))
+                         + 23 * (IF sgl THEN 1 ELSE 0)
+                         + 47 * ScopeCode(sc))
 
 EmptyColdRun ==
-  [present |-> FALSE, ep |-> 0, items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE]
+  [present |-> FALSE, ep |-> 0, items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE, scope |-> "partial"]
 
 EmptyStagedRun ==
-  [present |-> FALSE, ep |-> 0, live |-> FALSE, items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE]
+  [present |-> FALSE, ep |-> 0, live |-> FALSE, items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE, scope |-> "partial"]
 
 EmptyColdPending ==
   [present |-> FALSE, ep |-> 0]
@@ -52,6 +63,7 @@ VARIABLES
   truthFOE,
   truthFinalizing,
   truthSingleton,
+  truthScope,
 
   \* Resident DRAM runTracker state
   dramOwner,
@@ -59,6 +71,7 @@ VARIABLES
   dramFOE,
   dramFinalizing,
   dramSingleton,
+  dramScope,
   dramRev,
   dramDigest,
   evictedDigest,
@@ -73,9 +86,10 @@ VARIABLES
   coldPending,
   stagedPending,
 
-  \* Finalize pool and DRAM pending-finalize queue
+  \* Finalize pool, DRAM pending-finalize queue, and resumable cold scan cursor
   matFin,
   dramPendingF,
+  finScanCursor,
 
   \* Split cross-lock in-flight operation state
   evictActive,
@@ -85,6 +99,8 @@ VARIABLES
   evictSnapFOE,
   evictSnapFin,
   evictSnapSgl,
+  evictSnapScope,
+  compactRacedEvict,
 
   hydrateActive,
   hydrateRun,
@@ -99,7 +115,7 @@ VARIABLES
   wideChunk1Done,
   wideChunk2Done,
 
-  \* Checkpoint cut and bounded crash/restore state
+  \* Checkpoint cut and bounded crash/restore + WAL replay state
   hasCkpt,
   ckptCurEpoch,
   ckptAborted,
@@ -108,9 +124,12 @@ VARIABLES
   ckptDramFOE,
   ckptDramFin,
   ckptDramSgl,
+  ckptDramScope,
   ckptDramDigest,
   ckptEvictedDigest,
   ckptEvictedRunCount,
+  ckptColdRun,
+  ckptColdPending,
   ckptMatFin,
   ckptDramPendingF,
   ckptTruthTracked,
@@ -118,24 +137,26 @@ VARIABLES
   ckptTruthFOE,
   ckptTruthFin,
   ckptTruthSgl,
+  ckptTruthScope,
   auxCorruptDigest,
   crashCount
 
 vars == <<
-  truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-  dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+  dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
   dramRev, dramDigest, evictedDigest,
   curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
   coldRun, stagedRun, coldPending, stagedPending,
-  matFin, dramPendingF,
-  evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+  matFin, dramPendingF, finScanCursor,
+  evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
   hydrateActive, hydrateRun,
   preActive, preOp, preRun, preSawFreeLock,
   wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
   hasCkpt, ckptCurEpoch, ckptAborted,
-  ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-  ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-  ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+  ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+  ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+  ckptMatFin, ckptDramPendingF,
+  ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
   auxCorruptDigest, crashCount
 >>
 
@@ -155,7 +176,8 @@ VisibleColdRun(r) ==
      items   |-> stagedRun[r].items,
      foe     |-> stagedRun[r].foe,
      fin     |-> stagedRun[r].fin,
-     sgl     |-> stagedRun[r].sgl]
+     sgl     |-> stagedRun[r].sgl,
+     scope   |-> stagedRun[r].scope]
   ELSE IF coldRun[r].present /\ EpochVisible(coldRun[r].ep) THEN
     coldRun[r]
   ELSE
@@ -170,25 +192,27 @@ VisibleColdPending(r) ==
 AnyColdRunVisible == \E r \in Runs : VisibleColdRun(r).present
 AnyColdPendingVisible == \E r \in Runs : VisibleColdPending(r)
 
-SumDramDigest(owner, items, foe, fin, sgl) ==
-  (IF owner["r1"] THEN RunDigest("r1", TRUE, items["r1"], foe["r1"], fin["r1"], sgl["r1"]) ELSE 0) +
-  (IF owner["r2"] THEN RunDigest("r2", TRUE, items["r2"], foe["r2"], fin["r2"], sgl["r2"]) ELSE 0)
+SumDramDigest(owner, items, foe, fin, sgl, sc) ==
+  (IF owner["r1"] THEN RunDigest("r1", TRUE, items["r1"], foe["r1"], fin["r1"], sgl["r1"], sc["r1"]) ELSE 0) +
+  (IF owner["r2"] THEN RunDigest("r2", TRUE, items["r2"], foe["r2"], fin["r2"], sgl["r2"], sc["r2"]) ELSE 0)
 
-SumTruthDigest(tracked, items, foe, fin, sgl) ==
-  RunDigest("r1", tracked["r1"], items["r1"], foe["r1"], fin["r1"], sgl["r1"]) +
-  RunDigest("r2", tracked["r2"], items["r2"], foe["r2"], fin["r2"], sgl["r2"])
+SumTruthDigest(tracked, items, foe, fin, sgl, sc) ==
+  RunDigest("r1", tracked["r1"], items["r1"], foe["r1"], fin["r1"], sgl["r1"], sc["r1"]) +
+  RunDigest("r2", tracked["r2"], items["r2"], foe["r2"], fin["r2"], sgl["r2"], sc["r2"])
 
 SumVisibleColdDigest ==
   (IF VisibleColdRun("r1").present
-   THEN RunDigest("r1", TRUE, VisibleColdRun("r1").items, VisibleColdRun("r1").foe, VisibleColdRun("r1").fin, VisibleColdRun("r1").sgl)
+   THEN RunDigest("r1", TRUE, VisibleColdRun("r1").items, VisibleColdRun("r1").foe, VisibleColdRun("r1").fin, VisibleColdRun("r1").sgl, VisibleColdRun("r1").scope)
    ELSE 0) +
   (IF VisibleColdRun("r2").present
-   THEN RunDigest("r2", TRUE, VisibleColdRun("r2").items, VisibleColdRun("r2").foe, VisibleColdRun("r2").fin, VisibleColdRun("r2").sgl)
+   THEN RunDigest("r2", TRUE, VisibleColdRun("r2").items, VisibleColdRun("r2").foe, VisibleColdRun("r2").fin, VisibleColdRun("r2").sgl, VisibleColdRun("r2").scope)
    ELSE 0)
 
 AnyLockHeldDRAM == \E r \in Runs : dramOwner[r] /\ dramSingleton[r]
 AnyLockHeldCold == \E r \in Runs : VisibleColdRun(r).present /\ VisibleColdRun(r).sgl
 AnyLockHeld == AnyLockHeldDRAM \/ AnyLockHeldCold
+
+InitScope(r) == IF r = "r1" THEN "partial" ELSE "full"
 
 Init ==
   /\ truthTracked = [r \in Runs |-> FALSE]
@@ -196,11 +220,13 @@ Init ==
   /\ truthFOE = [r \in Runs |-> FALSE]
   /\ truthFinalizing = [r \in Runs |-> FALSE]
   /\ truthSingleton = [r \in Runs |-> FALSE]
+  /\ truthScope = [r \in Runs |-> InitScope(r)]
   /\ dramOwner = [r \in Runs |-> FALSE]
   /\ dramItems = [r \in Runs |-> 0]
   /\ dramFOE = [r \in Runs |-> FALSE]
   /\ dramFinalizing = [r \in Runs |-> FALSE]
   /\ dramSingleton = [r \in Runs |-> FALSE]
+  /\ dramScope = [r \in Runs |-> InitScope(r)]
   /\ dramRev = [r \in Runs |-> 0]
   /\ dramDigest = 0
   /\ evictedDigest = 0
@@ -214,6 +240,7 @@ Init ==
   /\ stagedPending = [r \in Runs |-> EmptyStagedPending]
   /\ matFin = {}
   /\ dramPendingF = {}
+  /\ finScanCursor = 0
   /\ evictActive = FALSE
   /\ evictRun = "r1"
   /\ evictSnapRev = 0
@@ -221,6 +248,8 @@ Init ==
   /\ evictSnapFOE = FALSE
   /\ evictSnapFin = FALSE
   /\ evictSnapSgl = FALSE
+  /\ evictSnapScope = "partial"
+  /\ compactRacedEvict = FALSE
   /\ hydrateActive = FALSE
   /\ hydrateRun = "r1"
   /\ preActive = FALSE
@@ -239,9 +268,12 @@ Init ==
   /\ ckptDramFOE = [r \in Runs |-> FALSE]
   /\ ckptDramFin = [r \in Runs |-> FALSE]
   /\ ckptDramSgl = [r \in Runs |-> FALSE]
+  /\ ckptDramScope = [r \in Runs |-> InitScope(r)]
   /\ ckptDramDigest = 0
   /\ ckptEvictedDigest = 0
   /\ ckptEvictedRunCount = 0
+  /\ ckptColdRun = [r \in Runs |-> EmptyColdRun]
+  /\ ckptColdPending = [r \in Runs |-> EmptyColdPending]
   /\ ckptMatFin = {}
   /\ ckptDramPendingF = {}
   /\ ckptTruthTracked = [r \in Runs |-> FALSE]
@@ -249,11 +281,16 @@ Init ==
   /\ ckptTruthFOE = [r \in Runs |-> FALSE]
   /\ ckptTruthFin = [r \in Runs |-> FALSE]
   /\ ckptTruthSgl = [r \in Runs |-> FALSE]
+  /\ ckptTruthScope = [r \in Runs |-> InitScope(r)]
   /\ auxCorruptDigest = FALSE
   /\ crashCount = 0
 
 \* ---------------------------------------------------------------------------
 \* Direct Resident Enqueue (FOE or Singleton)
+\* r1 starts with "partial" scope; r2 starts with "full" scope under the same
+\* L4. Clean scope indexing isolates each run's ScopePath; under
+\* BugScopeBackfillDivergesReplicas, enqueuing r2 mutates a resident r1's scope
+\* in place (diverging from an evicted follower where r1 stayed "partial").
 \* ---------------------------------------------------------------------------
 EnqueueRun(r, withFOE, withSgl) ==
   /\ ~wideActive
@@ -261,28 +298,43 @@ EnqueueRun(r, withFOE, withSgl) ==
   /\ ~truthTracked[r]
   /\ (withFOE \/ withSgl)
   /\ (~withSgl \/ ~AnyLockHeld)
-  /\ truthTracked' = [truthTracked EXCEPT ![r] = TRUE]
-  /\ truthItems' = [truthItems EXCEPT ![r] = 1]
-  /\ truthFOE' = [truthFOE EXCEPT ![r] = withFOE]
-  /\ truthFinalizing' = [truthFinalizing EXCEPT ![r] = FALSE]
-  /\ truthSingleton' = [truthSingleton EXCEPT ![r] = withSgl]
-  /\ dramOwner' = [dramOwner EXCEPT ![r] = TRUE]
-  /\ dramItems' = [dramItems EXCEPT ![r] = 1]
-  /\ dramFOE' = [dramFOE EXCEPT ![r] = withFOE]
-  /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = FALSE]
-  /\ dramSingleton' = [dramSingleton EXCEPT ![r] = withSgl]
-  /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
-  /\ dramDigest' = dramDigest + RunDigest(r, TRUE, 1, withFOE, FALSE, withSgl)
-  /\ UNCHANGED <<evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
-                 hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
-                 wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
-                 hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
-                 auxCorruptDigest, crashCount>>
+  /\ LET sc == InitScope(r)
+         mutatesR1 == BugScopeBackfillDivergesReplicas /\ r = "r2" /\ dramOwner["r1"] /\ dramScope["r1"] = "partial"
+         nextDramOwner == [dramOwner EXCEPT ![r] = TRUE]
+         nextDramItems == [dramItems EXCEPT ![r] = 1]
+         nextDramFOE == [dramFOE EXCEPT ![r] = withFOE]
+         nextDramFin == [dramFinalizing EXCEPT ![r] = FALSE]
+         nextDramSgl == [dramSingleton EXCEPT ![r] = withSgl]
+         nextDramScope ==
+           IF mutatesR1
+           THEN [dramScope EXCEPT ![r] = sc, !["r1"] = "full"]
+           ELSE [dramScope EXCEPT ![r] = sc]
+     IN
+     /\ truthTracked' = [truthTracked EXCEPT ![r] = TRUE]
+     /\ truthItems' = [truthItems EXCEPT ![r] = 1]
+     /\ truthFOE' = [truthFOE EXCEPT ![r] = withFOE]
+     /\ truthFinalizing' = [truthFinalizing EXCEPT ![r] = FALSE]
+     /\ truthSingleton' = [truthSingleton EXCEPT ![r] = withSgl]
+     /\ truthScope' = [truthScope EXCEPT ![r] = sc]
+     /\ dramOwner' = nextDramOwner
+     /\ dramItems' = nextDramItems
+     /\ dramFOE' = nextDramFOE
+     /\ dramFinalizing' = nextDramFin
+     /\ dramSingleton' = nextDramSgl
+     /\ dramScope' = nextDramScope
+     /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
+     /\ dramDigest' = SumDramDigest(nextDramOwner, nextDramItems, nextDramFOE, nextDramFin, nextDramSgl, nextDramScope)
+     /\ UNCHANGED <<evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
+                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
+                    hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
+                    wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
+                    hasCkpt, ckptCurEpoch, ckptAborted,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                    auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
 \* Split Cross-Lock Run Eviction: BeginEvictRun (under r.mu) -> CommitEvictRun
@@ -301,17 +353,47 @@ BeginEvictRun(r) ==
   /\ evictSnapFOE' = dramFOE[r]
   /\ evictSnapFin' = dramFinalizing[r]
   /\ evictSnapSgl' = dramSingleton[r]
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ evictSnapScope' = dramScope[r]
+  /\ compactRacedEvict' = FALSE
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
                  hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                 auxCorruptDigest, crashCount>>
+
+\* CompactIfSparse rebuilds sparse resident slabs while an eviction may be
+\* between revision verification and publication. Clean rebuild preserves each
+\* unchanged run's exact dramRev; BugCompactRacesEviction resets dramRev mid-handoff!
+CompactIfSparse ==
+  /\ evictActive
+  /\ ~compactRacedEvict
+  /\ dramOwner[evictRun]
+  /\ IF BugCompactRacesEviction THEN
+       /\ dramRev' = [dramRev EXCEPT ![evictRun] = @ + 1]
+       /\ compactRacedEvict' = TRUE
+     ELSE
+       /\ UNCHANGED <<dramRev, compactRacedEvict>>
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
+                 dramDigest, evictedDigest,
+                 curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope,
+                 hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
+                 wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
+                 hasCkpt, ckptCurEpoch, ckptAborted,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 CommitEvictRun ==
@@ -321,9 +403,37 @@ CommitEvictRun ==
          nextEp == maxStagedEpoch + 1
          revMatch == dramOwner[r] /\ (dramRev[r] = evictSnapRev)
      IN
-     IF (revMatch \/ (BugEvictSkipsRevCheck /\ dramOwner[r])) /\ maxStagedEpoch < MaxWorkEpoch THEN
-       LET oldDramD == RunDigest(r, TRUE, dramItems[r], dramFOE[r], dramFinalizing[r], dramSingleton[r])
-           snapD    == RunDigest(r, TRUE, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl)
+     IF compactRacedEvict /\ dramOwner[r] /\ maxStagedEpoch < MaxWorkEpoch THEN
+       \* BugCompactRacesEviction: verification succeeded before CompactIfSparse
+       \* reset dramRev, so stageEp publishes to ColdIndex while post-publish
+       \* evictRunsBatchIfRevMatches skips removing the resident run -> duplicate owner!
+       /\ maxStagedEpoch' = nextEp
+       /\ curEpoch' = nextEp
+       /\ coldRun' = [coldRun EXCEPT ![r] = [present |-> TRUE, ep |-> nextEp,
+                                              items |-> evictSnapItems,
+                                              foe   |-> evictSnapFOE,
+                                              fin   |-> evictSnapFin,
+                                              sgl   |-> evictSnapSgl,
+                                              scope |-> evictSnapScope]]
+       /\ evictActive' = FALSE
+       /\ compactRacedEvict' = FALSE
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
+                      dramRev, dramDigest, evictedDigest,
+                      abortedEpochs, stagedCancelEp, stagedRun, coldPending, stagedPending,
+                      matFin, dramPendingF, finScanCursor,
+                      evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope,
+                      hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
+                      wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
+                      hasCkpt, ckptCurEpoch, ckptAborted,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                      auxCorruptDigest, crashCount>>
+     ELSE IF (revMatch \/ (BugEvictSkipsRevCheck /\ dramOwner[r])) /\ maxStagedEpoch < MaxWorkEpoch THEN
+       LET oldDramD == RunDigest(r, TRUE, dramItems[r], dramFOE[r], dramFinalizing[r], dramSingleton[r], dramScope[r])
+           snapD    == RunDigest(r, TRUE, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope)
        IN
        /\ maxStagedEpoch' = nextEp
        /\ curEpoch' = nextEp
@@ -331,7 +441,8 @@ CommitEvictRun ==
                                               items |-> evictSnapItems,
                                               foe   |-> evictSnapFOE,
                                               fin   |-> evictSnapFin,
-                                              sgl   |-> evictSnapSgl]]
+                                              sgl   |-> evictSnapSgl,
+                                              scope |-> evictSnapScope]]
        /\ dramOwner' = [dramOwner EXCEPT ![r] = FALSE]
        /\ dramItems' = [dramItems EXCEPT ![r] = 0]
        /\ dramFOE' = [dramFOE EXCEPT ![r] = FALSE]
@@ -340,60 +451,68 @@ CommitEvictRun ==
        /\ dramDigest' = dramDigest - oldDramD
        /\ evictedDigest' = evictedDigest + snapD
        /\ evictActive' = FALSE
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      dramRev, abortedEpochs, stagedCancelEp, stagedRun, coldPending, stagedPending,
-                      matFin, dramPendingF,
-                      evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+       /\ compactRacedEvict' = FALSE
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramScope, dramRev, abortedEpochs, stagedCancelEp, stagedRun, coldPending, stagedPending,
+                      matFin, dramPendingF, finScanCursor,
+                      evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope,
                       hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest, crashCount>>
      ELSE
        \* Rev mismatch detected under coldGateMu -> cmu: abort eviction cleanly.
        /\ evictActive' = FALSE
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+       /\ compactRacedEvict' = FALSE
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                       dramRev, dramDigest, evictedDigest,
                       curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                      evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                      evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope,
                       hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest, crashCount>>
 
-\* Resident mutation on DRAM run (Confirm FOE on resident singleton run)
-\* can race between BeginEvictRun and CommitEvictRun, bumping dramRev[r].
+\* Resident mutation on DRAM run (Confirm FOE on resident singleton run, also
+\* self-enriching its own partial scope to "full") can race between
+\* BeginEvictRun and CommitEvictRun, bumping dramRev[r].
 MutateResidentConfirm(r) ==
   /\ ~wideActive
   /\ ~preActive
   /\ dramOwner[r]
   /\ ~dramFOE[r]
   /\ ~dramFinalizing[r]
-  /\ LET oldD == RunDigest(r, TRUE, dramItems[r], FALSE, FALSE, dramSingleton[r])
-         newD == RunDigest(r, TRUE, dramItems[r], TRUE, FALSE, dramSingleton[r])
+  /\ LET oldD == RunDigest(r, TRUE, dramItems[r], FALSE, FALSE, dramSingleton[r], dramScope[r])
+         newD == RunDigest(r, TRUE, dramItems[r], TRUE, FALSE, dramSingleton[r], "full")
      IN
      /\ truthFOE' = [truthFOE EXCEPT ![r] = TRUE]
+     /\ truthScope' = [truthScope EXCEPT ![r] = "full"]
      /\ dramFOE' = [dramFOE EXCEPT ![r] = TRUE]
+     /\ dramScope' = [dramScope EXCEPT ![r] = "full"]
      /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
      /\ dramDigest' = dramDigest - oldD + newD
      /\ UNCHANGED <<truthTracked, truthItems, truthFinalizing, truthSingleton,
                     dramOwner, dramItems, dramFinalizing, dramSingleton, evictedDigest,
                     curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
@@ -407,18 +526,19 @@ BeginHydrateRun(r) ==
   /\ maxStagedEpoch < MaxWorkEpoch
   /\ hydrateActive' = TRUE
   /\ hydrateRun' = r
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  preActive, preOp, preRun, preSawFreeLock,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 CommitHydrateRun ==
@@ -429,7 +549,7 @@ CommitHydrateRun ==
          nextEp == maxStagedEpoch + 1
      IN
      IF cv.present /\ maxStagedEpoch < MaxWorkEpoch THEN
-       LET d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl)
+       LET d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl, cv.scope)
            hadColdF == VisibleColdPending(r)
        IN
        /\ maxStagedEpoch' = nextEp
@@ -442,43 +562,41 @@ CommitHydrateRun ==
        /\ dramFOE' = [dramFOE EXCEPT ![r] = cv.foe]
        /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = cv.fin]
        /\ dramSingleton' = [dramSingleton EXCEPT ![r] = cv.sgl]
+       /\ dramScope' = [dramScope EXCEPT ![r] = cv.scope]
        /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
        /\ dramDigest' = dramDigest + d
        /\ evictedDigest' = evictedDigest - d
        /\ hydrateActive' = FALSE
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      abortedEpochs, stagedCancelEp, stagedRun, stagedPending, matFin,
-                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      abortedEpochs, stagedCancelEp, stagedRun, stagedPending, matFin, finScanCursor,
+                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest, crashCount>>
      ELSE
        /\ hydrateActive' = FALSE
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                       dramRev, dramDigest, evictedDigest,
                       curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
 \* Split Cross-Lock Off-cmu Pre-Resolution & ApplyOp
-\*   - "enq_sgl": probes ColdIndex for singleton lock off-lock; must revalidate
-\*     under coldGateMu if a concurrent eviction moved the lock holder to cold.
-\*   - "confirm": OpExtendLease(Confirm) on a singleton-only evicted run absent
-\*     from 'u'; must look up GroupID in 't' and hydrate before arming FOE.
-\*   - "follower_claim_f": follower OpClaim(F) while F is spilled in 'f'/'k'.
 \* ---------------------------------------------------------------------------
 BeginPreResolveEnqSgl(r) ==
   /\ ~preActive
@@ -488,18 +606,19 @@ BeginPreResolveEnqSgl(r) ==
   /\ preOp' = "enq_sgl"
   /\ preRun' = r
   /\ preSawFreeLock' = ~AnyLockHeldCold
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  hydrateActive, hydrateRun,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 BeginPreResolveConfirm(r) ==
@@ -513,18 +632,19 @@ BeginPreResolveConfirm(r) ==
   /\ preOp' = "confirm"
   /\ preRun' = r
   /\ preSawFreeLock' = FALSE
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  hydrateActive, hydrateRun,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 BeginPreResolveFollowerClaimF(r) ==
@@ -536,18 +656,19 @@ BeginPreResolveFollowerClaimF(r) ==
   /\ preOp' = "follower_claim_f"
   /\ preRun' = r
   /\ preSawFreeLock' = FALSE
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  hydrateActive, hydrateRun,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 ApplyPreResolvedOp ==
@@ -559,6 +680,7 @@ ApplyPreResolvedOp ==
              IF BugPreResolveSkipsGateRevalidation
              THEN ~AnyLockHeldDRAM /\ preSawFreeLock
              ELSE ~AnyLockHeld
+           sc == InitScope(r)
        IN
        IF ~truthTracked[r] /\ lockFree THEN
          /\ truthTracked' = [truthTracked EXCEPT ![r] = TRUE]
@@ -566,41 +688,44 @@ ApplyPreResolvedOp ==
          /\ truthFOE' = [truthFOE EXCEPT ![r] = FALSE]
          /\ truthFinalizing' = [truthFinalizing EXCEPT ![r] = FALSE]
          /\ truthSingleton' = [truthSingleton EXCEPT ![r] = TRUE]
+         /\ truthScope' = [truthScope EXCEPT ![r] = sc]
          /\ dramOwner' = [dramOwner EXCEPT ![r] = TRUE]
          /\ dramItems' = [dramItems EXCEPT ![r] = 1]
          /\ dramFOE' = [dramFOE EXCEPT ![r] = FALSE]
          /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = FALSE]
          /\ dramSingleton' = [dramSingleton EXCEPT ![r] = TRUE]
+         /\ dramScope' = [dramScope EXCEPT ![r] = sc]
          /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
-         /\ dramDigest' = dramDigest + RunDigest(r, TRUE, 1, FALSE, FALSE, TRUE)
+         /\ dramDigest' = dramDigest + RunDigest(r, TRUE, 1, FALSE, FALSE, TRUE, sc)
          /\ preActive' = FALSE
          /\ preOp' = "none"
          /\ UNCHANGED <<evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                         hasCkpt, ckptCurEpoch, ckptAborted,
-                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                        ckptMatFin, ckptDramPendingF,
+                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                         auxCorruptDigest, crashCount>>
        ELSE
-         \* Rejected deterministically (lock already held) or retry after revalidation.
          /\ preActive' = FALSE
          /\ preOp' = "none"
-         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                         dramRev, dramDigest, evictedDigest,
                         curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                         hasCkpt, ckptCurEpoch, ckptAborted,
-                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                        ckptMatFin, ckptDramPendingF,
+                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                         auxCorruptDigest, crashCount>>
 
      [] preOp = "confirm" ->
@@ -609,42 +734,45 @@ ApplyPreResolvedOp ==
        IN
        IF cv.present /\ ~cv.foe /\ ~cv.fin /\ maxStagedEpoch < MaxWorkEpoch THEN
          IF BugConfirmSkipsGroupIDLookup THEN
-           \* Bug: fails to hydrate evicted run by GroupID ('t') and allocates a
-           \* second resident entry in DRAM while coldRun[r] remains live!
            /\ truthFOE' = [truthFOE EXCEPT ![r] = TRUE]
            /\ dramOwner' = [dramOwner EXCEPT ![r] = TRUE]
            /\ dramItems' = [dramItems EXCEPT ![r] = cv.items]
            /\ dramFOE' = [dramFOE EXCEPT ![r] = TRUE]
            /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = FALSE]
            /\ dramSingleton' = [dramSingleton EXCEPT ![r] = FALSE]
-           /\ dramDigest' = dramDigest + RunDigest(r, TRUE, cv.items, TRUE, FALSE, FALSE)
+           /\ dramScope' = [dramScope EXCEPT ![r] = cv.scope]
+           /\ dramDigest' = dramDigest + RunDigest(r, TRUE, cv.items, TRUE, FALSE, FALSE, cv.scope)
            /\ preActive' = FALSE
            /\ preOp' = "none"
-           /\ UNCHANGED <<truthTracked, truthItems, truthFinalizing, truthSingleton,
+           /\ UNCHANGED <<truthTracked, truthItems, truthFinalizing, truthSingleton, truthScope,
                           dramRev, evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                          coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                          evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                          coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                          evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                           hydrateActive, hydrateRun, preRun, preSawFreeLock,
                           wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                           hasCkpt, ckptCurEpoch, ckptAborted,
-                          ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                          ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                          ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                          ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                          ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                          ckptMatFin, ckptDramPendingF,
+                          ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                           auxCorruptDigest, crashCount>>
          ELSE
-           \* Clean: hydrates 't' atomically under coldGateMu -> cmu, then arms FOE.
-           LET oldD == RunDigest(r, TRUE, cv.items, FALSE, FALSE, cv.sgl)
-               newD == RunDigest(r, TRUE, cv.items, TRUE, FALSE, cv.sgl)
+           \* Clean: hydrates 't' atomically under coldGateMu -> cmu, then arms FOE
+           \* and enriches r's own scope to "full" deterministically.
+           LET oldD == RunDigest(r, TRUE, cv.items, FALSE, FALSE, cv.sgl, cv.scope)
+               newD == RunDigest(r, TRUE, cv.items, TRUE, FALSE, cv.sgl, "full")
            IN
            /\ maxStagedEpoch' = nextEp
            /\ curEpoch' = nextEp
            /\ coldRun' = [coldRun EXCEPT ![r] = EmptyColdRun]
            /\ truthFOE' = [truthFOE EXCEPT ![r] = TRUE]
+           /\ truthScope' = [truthScope EXCEPT ![r] = "full"]
            /\ dramOwner' = [dramOwner EXCEPT ![r] = TRUE]
            /\ dramItems' = [dramItems EXCEPT ![r] = cv.items]
            /\ dramFOE' = [dramFOE EXCEPT ![r] = TRUE]
            /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = FALSE]
            /\ dramSingleton' = [dramSingleton EXCEPT ![r] = cv.sgl]
+           /\ dramScope' = [dramScope EXCEPT ![r] = "full"]
            /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
            /\ evictedDigest' = evictedDigest - oldD
            /\ dramDigest' = dramDigest + newD
@@ -652,30 +780,32 @@ ApplyPreResolvedOp ==
            /\ preOp' = "none"
            /\ UNCHANGED <<truthTracked, truthItems, truthFinalizing, truthSingleton,
                           abortedEpochs, stagedCancelEp, stagedRun, coldPending, stagedPending,
-                          matFin, dramPendingF,
-                          evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                          matFin, dramPendingF, finScanCursor,
+                          evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                           hydrateActive, hydrateRun, preRun, preSawFreeLock,
                           wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                           hasCkpt, ckptCurEpoch, ckptAborted,
-                          ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                          ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                          ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                          ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                          ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                          ckptMatFin, ckptDramPendingF,
+                          ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                           auxCorruptDigest, crashCount>>
        ELSE
          /\ preActive' = FALSE
          /\ preOp' = "none"
-         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                         dramRev, dramDigest, evictedDigest,
                         curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                         hasCkpt, ckptCurEpoch, ckptAborted,
-                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                        ckptMatFin, ckptDramPendingF,
+                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                         auxCorruptDigest, crashCount>>
 
      [] preOp = "follower_claim_f" ->
@@ -683,7 +813,7 @@ ApplyPreResolvedOp ==
            nextEp == maxStagedEpoch + 1
        IN
        IF VisibleColdPending(r) /\ cv.present /\ maxStagedEpoch < MaxEpoch THEN
-         LET d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl)
+         LET d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl, cv.scope)
          IN
          /\ maxStagedEpoch' = nextEp
          /\ curEpoch' = nextEp
@@ -694,37 +824,40 @@ ApplyPreResolvedOp ==
          /\ dramFOE' = [dramFOE EXCEPT ![r] = cv.foe]
          /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = TRUE]
          /\ dramSingleton' = [dramSingleton EXCEPT ![r] = FALSE]
+         /\ dramScope' = [dramScope EXCEPT ![r] = cv.scope]
          /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
          /\ evictedDigest' = evictedDigest - d
          /\ dramDigest' = dramDigest + d
          /\ matFin' = matFin \union {r}
          /\ preActive' = FALSE
          /\ preOp' = "none"
-         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                        abortedEpochs, stagedCancelEp, stagedRun, stagedPending, dramPendingF,
-                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                        abortedEpochs, stagedCancelEp, stagedRun, stagedPending, dramPendingF, finScanCursor,
+                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                         hasCkpt, ckptCurEpoch, ckptAborted,
-                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                        ckptMatFin, ckptDramPendingF,
+                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                         auxCorruptDigest, crashCount>>
        ELSE
          /\ preActive' = FALSE
          /\ preOp' = "none"
-         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+         /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                        dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                         dramRev, dramDigest, evictedDigest,
                         curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                        coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                        evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                         hydrateActive, hydrateRun, preRun, preSawFreeLock,
                         wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                         hasCkpt, ckptCurEpoch, ckptAborted,
-                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                        ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                        ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                        ckptMatFin, ckptDramPendingF,
+                        ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                         auxCorruptDigest, crashCount>>
 
      [] OTHER -> FALSE
@@ -748,16 +881,17 @@ BeginWideCancel ==
      /\ stagedCancelEp' = sEp
      /\ stagedRun' = [r \in Runs |-> EmptyStagedRun]
      /\ stagedPending' = [r \in Runs |-> EmptyStagedPending]
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest,
-                    curEpoch, abortedEpochs, coldRun, coldPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    curEpoch, abortedEpochs, coldRun, coldPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 WideCancelChunk1 ==
@@ -772,10 +906,10 @@ WideCancelChunk1 ==
           IF cvLive /\ cv.items > 0 THEN
             IF cv.foe THEN
               [stagedRun EXCEPT ![r] = [present |-> TRUE, ep |-> wideStageEp, live |-> TRUE,
-                                        items |-> 0, foe |-> TRUE, fin |-> TRUE, sgl |-> FALSE]]
+                                        items |-> 0, foe |-> TRUE, fin |-> TRUE, sgl |-> FALSE, scope |-> cv.scope]]
             ELSE
               [stagedRun EXCEPT ![r] = [present |-> TRUE, ep |-> wideStageEp, live |-> FALSE,
-                                        items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE]]
+                                        items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE, scope |-> cv.scope]]
           ELSE stagedRun
      /\ stagedPending' =
           IF cvLive /\ cv.items > 0 /\ cv.foe THEN
@@ -783,17 +917,18 @@ WideCancelChunk1 ==
           ELSE stagedPending
      /\ curEpoch' = IF BugWideCancelPublishesPerChunk THEN wideStageEp ELSE curEpoch
      /\ stagedCancelEp' = IF BugWideCancelPublishesPerChunk THEN 0 ELSE stagedCancelEp
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest,
-                    maxStagedEpoch, abortedEpochs, coldRun, coldPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    maxStagedEpoch, abortedEpochs, coldRun, coldPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk2Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 WideCancelChunk2 ==
@@ -809,27 +944,28 @@ WideCancelChunk2 ==
           IF cvLive /\ cv.items > 0 THEN
             IF cv.foe THEN
               [stagedRun EXCEPT ![r] = [present |-> TRUE, ep |-> wideStageEp, live |-> TRUE,
-                                        items |-> 0, foe |-> TRUE, fin |-> TRUE, sgl |-> FALSE]]
+                                        items |-> 0, foe |-> TRUE, fin |-> TRUE, sgl |-> FALSE, scope |-> cv.scope]]
             ELSE
               [stagedRun EXCEPT ![r] = [present |-> TRUE, ep |-> wideStageEp, live |-> FALSE,
-                                        items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE]]
+                                        items |-> 0, foe |-> FALSE, fin |-> FALSE, sgl |-> FALSE, scope |-> cv.scope]]
           ELSE stagedRun
      /\ stagedPending' =
           IF cvLive /\ cv.items > 0 /\ cv.foe THEN
             [stagedPending EXCEPT ![r] = [present |-> TRUE, ep |-> wideStageEp, live |-> TRUE]]
           ELSE stagedPending
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest,
                     curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                    coldRun, coldPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    coldRun, coldPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 \* Unrelated pointer hydration allocates ep2 > wideStageEp and raises curEpoch
@@ -843,18 +979,19 @@ UnrelatedPointerHydrationPublishesNewerEpoch ==
   /\ LET ep2 == maxStagedEpoch + 1 IN
      /\ maxStagedEpoch' = ep2
      /\ curEpoch' = ep2
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest,
                     abortedEpochs, stagedCancelEp, coldRun, stagedRun, coldPending, stagedPending,
-                    matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 CommitWideCancel ==
@@ -866,7 +1003,7 @@ CommitWideCancel ==
            IF stagedRun[r].present THEN
              IF stagedRun[r].live THEN
                [present |-> TRUE, ep |-> wideStageEp, items |-> stagedRun[r].items,
-                foe |-> stagedRun[r].foe, fin |-> stagedRun[r].fin, sgl |-> stagedRun[r].sgl]
+                foe |-> stagedRun[r].foe, fin |-> stagedRun[r].fin, sgl |-> stagedRun[r].sgl, scope |-> stagedRun[r].scope]
              ELSE EmptyColdRun
            ELSE coldRun[r]]
          nextColdPend == [r \in Runs |->
@@ -891,10 +1028,10 @@ CommitWideCancel ==
            IF truthTracked[r] /\ truthItems[r] > 0 THEN FALSE ELSE truthSingleton[r]]
          nextEvDigest ==
            (IF nextColdRun["r1"].present /\ nextColdRun["r1"].ep <= newCur /\ nextColdRun["r1"].ep \notin abortedEpochs
-            THEN RunDigest("r1", TRUE, nextColdRun["r1"].items, nextColdRun["r1"].foe, nextColdRun["r1"].fin, nextColdRun["r1"].sgl)
+            THEN RunDigest("r1", TRUE, nextColdRun["r1"].items, nextColdRun["r1"].foe, nextColdRun["r1"].fin, nextColdRun["r1"].sgl, nextColdRun["r1"].scope)
             ELSE 0) +
            (IF nextColdRun["r2"].present /\ nextColdRun["r2"].ep <= newCur /\ nextColdRun["r2"].ep \notin abortedEpochs
-            THEN RunDigest("r2", TRUE, nextColdRun["r2"].items, nextColdRun["r2"].foe, nextColdRun["r2"].fin, nextColdRun["r2"].sgl)
+            THEN RunDigest("r2", TRUE, nextColdRun["r2"].items, nextColdRun["r2"].foe, nextColdRun["r2"].fin, nextColdRun["r2"].sgl, nextColdRun["r2"].scope)
             ELSE 0)
      IN
      /\ curEpoch' = newCur
@@ -910,7 +1047,7 @@ CommitWideCancel ==
      /\ dramSingleton' = nextDramSgl
      /\ dramDigest' = SumDramDigest(nextDramOwner, nextDramItems,
                                     [r \in Runs |-> IF nextDramOwner[r] THEN dramFOE[r] ELSE FALSE],
-                                    nextDramFin, nextDramSgl)
+                                    nextDramFin, nextDramSgl, dramScope)
      /\ evictedDigest' = nextEvDigest
      /\ dramPendingF' = dramPendingF \union newlyFinDram
      /\ truthTracked' = nextTruthTracked
@@ -922,13 +1059,14 @@ CommitWideCancel ==
      /\ wideStageEp' = 0
      /\ wideChunk1Done' = FALSE
      /\ wideChunk2Done' = FALSE
-     /\ UNCHANGED <<dramRev, maxStagedEpoch, abortedEpochs, matFin,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+     /\ UNCHANGED <<truthScope, dramScope, dramRev, maxStagedEpoch, abortedEpochs, matFin, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 AbortWideCancel ==
@@ -943,16 +1081,45 @@ AbortWideCancel ==
   /\ wideStageEp' = 0
   /\ wideChunk1Done' = FALSE
   /\ wideChunk2Done' = FALSE
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                  dramRev, dramDigest, evictedDigest,
-                 curEpoch, maxStagedEpoch, coldRun, coldPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 curEpoch, maxStagedEpoch, coldRun, coldPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                 auxCorruptDigest, crashCount>>
+
+\* ---------------------------------------------------------------------------
+\* Bounded Resumable Cold Pending-Finalize Scanner (past aborted/future prefix)
+\* Clean scanner persists finScanCursor across bounded calls (0 -> 1); under
+\* BugFinalizeScanResetsCursor the cursor resets to 0 every call, starving F!
+\* ---------------------------------------------------------------------------
+ScanColdFinalizeStep ==
+  /\ ~wideActive
+  /\ ~evictActive
+  /\ ~hydrateActive
+  /\ ~preActive
+  /\ AnyColdPendingVisible
+  /\ finScanCursor = 0
+  /\ finScanCursor' = IF BugFinalizeScanResetsCursor THEN 0 ELSE 1
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
+                 dramRev, dramDigest, evictedDigest,
+                 curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
+                 hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
+                 wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
+                 hasCkpt, ckptCurEpoch, ckptAborted,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
@@ -964,29 +1131,30 @@ MaterializePendingStep(r) ==
   /\ ~hydrateActive
   /\ ~preActive
   /\ Cardinality(matFin) < FinalizePoolCap
-  /\ (r \in dramPendingF \/ VisibleColdPending(r))
+  /\ (r \in dramPendingF \/ (VisibleColdPending(r) /\ finScanCursor = 1))
   /\ IF r \in dramPendingF THEN
        /\ dramPendingF' = dramPendingF \ {r}
        /\ matFin' = matFin \union {r}
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                       dramRev, dramDigest, evictedDigest,
                       curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                      coldRun, stagedRun, coldPending, stagedPending,
-                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                      coldRun, stagedRun, coldPending, stagedPending, finScanCursor,
+                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest, crashCount>>
      ELSE
        /\ maxStagedEpoch < MaxEpoch
        /\ VisibleColdRun(r).present
        /\ LET cv == VisibleColdRun(r)
               nextEp == maxStagedEpoch + 1
-              d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl)
+              d == RunDigest(r, TRUE, cv.items, cv.foe, cv.fin, cv.sgl, cv.scope)
           IN
           /\ maxStagedEpoch' = nextEp
           /\ curEpoch' = nextEp
@@ -997,19 +1165,22 @@ MaterializePendingStep(r) ==
           /\ dramFOE' = [dramFOE EXCEPT ![r] = cv.foe]
           /\ dramFinalizing' = [dramFinalizing EXCEPT ![r] = TRUE]
           /\ dramSingleton' = [dramSingleton EXCEPT ![r] = FALSE]
+          /\ dramScope' = [dramScope EXCEPT ![r] = cv.scope]
           /\ dramRev' = [dramRev EXCEPT ![r] = @ + 1]
           /\ evictedDigest' = evictedDigest - d
           /\ dramDigest' = dramDigest + d
           /\ matFin' = matFin \union {r}
-          /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
+          /\ finScanCursor' = 0
+          /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
                          abortedEpochs, stagedCancelEp, stagedRun, stagedPending, dramPendingF,
-                         evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                         evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                          hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                          wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                          hasCkpt, ckptCurEpoch, ckptAborted,
-                         ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                         ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                         ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                         ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                         ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                         ckptMatFin, ckptDramPendingF,
+                         ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                          auxCorruptDigest, crashCount>>
 
 AckFinalize(r) ==
@@ -1018,7 +1189,7 @@ AckFinalize(r) ==
   /\ r \in matFin
   /\ dramOwner[r]
   /\ dramFinalizing[r]
-  /\ LET oldD == RunDigest(r, TRUE, dramItems[r], dramFOE[r], TRUE, dramSingleton[r]) IN
+  /\ LET oldD == RunDigest(r, TRUE, dramItems[r], dramFOE[r], TRUE, dramSingleton[r], dramScope[r]) IN
      /\ matFin' = matFin \ {r}
      /\ dramOwner' = [dramOwner EXCEPT ![r] = FALSE]
      /\ dramItems' = [dramItems EXCEPT ![r] = 0]
@@ -1032,15 +1203,16 @@ AckFinalize(r) ==
      /\ truthFOE' = [truthFOE EXCEPT ![r] = FALSE]
      /\ truthFinalizing' = [truthFinalizing EXCEPT ![r] = FALSE]
      /\ truthSingleton' = [truthSingleton EXCEPT ![r] = FALSE]
-     /\ UNCHANGED <<evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                    coldRun, stagedRun, coldPending, stagedPending, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+     /\ UNCHANGED <<truthScope, dramScope, evictedDigest, curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
+                    coldRun, stagedRun, coldPending, stagedPending, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
@@ -1051,17 +1223,18 @@ CompactIfEmpty ==
   /\ AnyColdRunVisible
   /\ dramDigest' = 0
   /\ evictedDigest' = IF BugCompactWipesEvictedDigest THEN 0 ELSE evictedDigest
-  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramRev,
+  /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                 dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope, dramRev,
                  curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                 coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                 evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                  hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                  wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                  hasCkpt, ckptCurEpoch, ckptAborted,
-                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                  auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
@@ -1075,21 +1248,23 @@ MaintainColdDropClearance ==
      /\ abortedEpochs' = abortedEpochs \union (1..maxStagedEpoch)
      /\ maxStagedEpoch' = nextEp
      /\ curEpoch' = nextEp
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest, stagedCancelEp,
-                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                     hasCkpt, ckptCurEpoch, ckptAborted,
-                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                    ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                    ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                    ckptMatFin, ckptDramPendingF,
+                    ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                     auxCorruptDigest, crashCount>>
 
 \* ---------------------------------------------------------------------------
-\* CheckpointCut & CrashRestore (with optional Aux digest corruption check)
+\* CheckpointCut, Clean CrashRestore (including during active wide cancel),
+\* and Mismatched-Aux Rejection
 \* ---------------------------------------------------------------------------
 CheckpointCut ==
   /\ ~wideActive
@@ -1107,9 +1282,12 @@ CheckpointCut ==
      /\ ckptDramFOE' = dramFOE
      /\ ckptDramFin' = dramFinalizing
      /\ ckptDramSgl' = dramSingleton
+     /\ ckptDramScope' = dramScope
      /\ ckptDramDigest' = dramDigest
      /\ ckptEvictedDigest' = evictedDigest
      /\ ckptEvictedRunCount' = evCnt
+     /\ ckptColdRun' = [r \in Runs |-> VisibleColdRun(r)]
+     /\ ckptColdPending' = [r \in Runs |-> IF VisibleColdPending(r) THEN coldPending[r] ELSE EmptyColdPending]
      /\ ckptMatFin' = matFin
      /\ ckptDramPendingF' = dramPendingF
      /\ ckptTruthTracked' = truthTracked
@@ -1117,15 +1295,71 @@ CheckpointCut ==
      /\ ckptTruthFOE' = truthFOE
      /\ ckptTruthFin' = truthFinalizing
      /\ ckptTruthSgl' = truthSingleton
-     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+     /\ ckptTruthScope' = truthScope
+     /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                    dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                     dramRev, dramDigest, evictedDigest,
                     curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                    coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                    evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                     hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                     wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                     auxCorruptDigest, crashCount>>
+
+\* Genuine crash + restore from the durable checkpoint cut (even mid-wide-cancel
+\* after WideCancelChunk1 and UnrelatedPointerHydrationPublishesNewerEpoch!).
+\* Reconciles ColdIndex by aborting (ckptCurEpoch+1..maxStagedEpoch) so pre-crash
+\* uncommitted staged writes stay permanently invisible even when subsequent WAL
+\* replay publishes newer epochs > maxStagedEpoch.
+CrashRestoreClean ==
+  /\ hasCkpt
+  /\ crashCount < MaxCrashes
+  /\ maxStagedEpoch <= MaxWorkEpoch
+  /\ (wideActive \/ maxStagedEpoch > ckptCurEpoch)
+  /\ crashCount' = crashCount + 1
+  /\ curEpoch' = ckptCurEpoch
+  /\ abortedEpochs' =
+       IF BugRestoreSkipsAbortedRange
+       THEN ckptAborted
+       ELSE ckptAborted \union ((ckptCurEpoch + 1)..maxStagedEpoch)
+  /\ stagedCancelEp' = 0
+  /\ coldRun' = ckptColdRun
+  /\ coldPending' = ckptColdPending
+  /\ dramOwner' = ckptDramOwner
+  /\ dramItems' = ckptDramItems
+  /\ dramFOE' = ckptDramFOE
+  /\ dramFinalizing' = ckptDramFin
+  /\ dramSingleton' = ckptDramSgl
+  /\ dramScope' = ckptDramScope
+  /\ dramDigest' = ckptDramDigest
+  /\ evictedDigest' = ckptEvictedDigest
+  /\ matFin' = ckptMatFin
+  /\ dramPendingF' = ckptDramPendingF
+  /\ finScanCursor' = 0
+  /\ truthTracked' = ckptTruthTracked
+  /\ truthItems' = ckptTruthItems
+  /\ truthFOE' = ckptTruthFOE
+  /\ truthFinalizing' = ckptTruthFin
+  /\ truthSingleton' = ckptTruthSgl
+  /\ truthScope' = ckptTruthScope
+  /\ evictActive' = FALSE
+  /\ compactRacedEvict' = FALSE
+  /\ hydrateActive' = FALSE
+  /\ preActive' = FALSE
+  /\ preOp' = "none"
+  /\ wideActive' = FALSE
+  /\ wideStageEp' = 0
+  /\ wideChunk1Done' = FALSE
+  /\ wideChunk2Done' = FALSE
+  /\ UNCHANGED <<dramRev, maxStagedEpoch, stagedRun, stagedPending,
+                 evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope,
+                 hydrateRun, preRun, preSawFreeLock,
+                 hasCkpt, ckptCurEpoch, ckptAborted,
+                 ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                 ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                 ckptMatFin, ckptDramPendingF,
+                 ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
+                 auxCorruptDigest>>
 
 \* Models restoring a checkpoint against a tampered/mismatched Aux ColdIndex
 \* whose EvictedRunDigest differs from the checkpoint binding.
@@ -1149,6 +1383,7 @@ CrashRestoreWithMismatchedAux ==
        /\ dramFOE' = ckptDramFOE
        /\ dramFinalizing' = ckptDramFin
        /\ dramSingleton' = ckptDramSgl
+       /\ dramScope' = ckptDramScope
        /\ dramDigest' = ckptDramDigest
        /\ evictedDigest' = ckptEvictedDigest + 1
        /\ matFin' = ckptMatFin
@@ -1158,34 +1393,38 @@ CrashRestoreWithMismatchedAux ==
        /\ truthFOE' = ckptTruthFOE
        /\ truthFinalizing' = ckptTruthFin
        /\ truthSingleton' = ckptTruthSgl
-       /\ UNCHANGED <<dramRev, maxStagedEpoch, coldRun, stagedRun, coldPending, stagedPending,
-                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+       /\ truthScope' = ckptTruthScope
+       /\ UNCHANGED <<dramRev, maxStagedEpoch, coldRun, stagedRun, coldPending, stagedPending, finScanCursor,
+                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl>>
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope>>
      ELSE
        \* Clean restore checks ColdCheckpointCutBinding.EvictedRunDigest and rejects!
        /\ crashCount' = crashCount + 1
-       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton,
-                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton,
+       /\ UNCHANGED <<truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope,
+                      dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope,
                       dramRev, dramDigest, evictedDigest,
                       curEpoch, maxStagedEpoch, abortedEpochs, stagedCancelEp,
-                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF,
-                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl,
+                      coldRun, stagedRun, coldPending, stagedPending, matFin, dramPendingF, finScanCursor,
+                      evictActive, evictRun, evictSnapRev, evictSnapItems, evictSnapFOE, evictSnapFin, evictSnapSgl, evictSnapScope, compactRacedEvict,
                       hydrateActive, hydrateRun, preActive, preOp, preRun, preSawFreeLock,
                       wideActive, wideStageEp, wideChunk1Done, wideChunk2Done,
                       hasCkpt, ckptCurEpoch, ckptAborted,
-                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl,
-                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptMatFin, ckptDramPendingF,
-                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl,
+                      ckptDramOwner, ckptDramItems, ckptDramFOE, ckptDramFin, ckptDramSgl, ckptDramScope,
+                      ckptDramDigest, ckptEvictedDigest, ckptEvictedRunCount, ckptColdRun, ckptColdPending,
+                      ckptMatFin, ckptDramPendingF,
+                      ckptTruthTracked, ckptTruthItems, ckptTruthFOE, ckptTruthFin, ckptTruthSgl, ckptTruthScope,
                       auxCorruptDigest>>
 
 Next ==
   \/ \E r \in Runs, f \in BOOLEAN, s \in BOOLEAN : EnqueueRun(r, f, s)
   \/ \E r \in Runs : BeginEvictRun(r)
+  \/ CompactIfSparse
   \/ CommitEvictRun
   \/ \E r \in Runs : MutateResidentConfirm(r)
   \/ \E r \in Runs : BeginHydrateRun(r)
@@ -1200,11 +1439,13 @@ Next ==
   \/ UnrelatedPointerHydrationPublishesNewerEpoch
   \/ CommitWideCancel
   \/ AbortWideCancel
+  \/ ScanColdFinalizeStep
   \/ \E r \in Runs : MaterializePendingStep(r)
   \/ \E r \in Runs : AckFinalize(r)
   \/ CompactIfEmpty
   \/ MaintainColdDropClearance
   \/ CheckpointCut
+  \/ CrashRestoreClean
   \/ CrashRestoreWithMismatchedAux
 
 Spec ==
@@ -1221,6 +1462,7 @@ TypeOK ==
   /\ stagedCancelEp \in 0..MaxEpoch
   /\ matFin \subseteq Runs
   /\ dramPendingF \subseteq Runs
+  /\ finScanCursor \in {0, 1}
   /\ crashCount \in 0..MaxCrashes
 
 \* 1. Every run has at most one live owner (DRAM XOR ColdIndex).
@@ -1233,26 +1475,32 @@ InvSingletonExclusivity ==
     (dramOwner[r] /\ dramSingleton[r]) \/
     (VisibleColdRun(r).present /\ VisibleColdRun(r).sgl)}) <= 1
 
-\* 3. Total digest (resident + evicted) equals both authoritative truth digest
+\* 3. Per-run ScopePath parity across resident DRAM and evicted ColdIndex.
+InvScopeParity ==
+  \A r \in Runs :
+    /\ (dramOwner[r] => dramScope[r] = truthScope[r])
+    /\ (VisibleColdRun(r).present => VisibleColdRun(r).scope = truthScope[r])
+
+\* 4. Total digest (resident + evicted) equals both authoritative truth digest
 \*    and actual resident + visible cold run digests at every state.
 InvDigestConservation ==
   /\ ~auxCorruptDigest
-  /\ dramDigest + evictedDigest = SumTruthDigest(truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton)
-  /\ dramDigest = SumDramDigest(dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton)
+  /\ dramDigest + evictedDigest = SumTruthDigest(truthTracked, truthItems, truthFOE, truthFinalizing, truthSingleton, truthScope)
+  /\ dramDigest = SumDramDigest(dramOwner, dramItems, dramFOE, dramFinalizing, dramSingleton, dramScope)
   /\ evictedDigest = SumVisibleColdDigest
 
-\* 4. No reader ever observes a partial/torn wide-cancel chunk before CommitWideCancel.
+\* 5. No reader ever observes a partial/torn wide-cancel chunk before CommitWideCancel.
 InvNoTornWideCancel ==
   wideActive =>
     \A r \in Runs :
       ~(stagedRun[r].present /\ EpochVisible(stagedRun[r].ep))
 
-\* 5. Live evicted runs and pending finalizes survive MaintainCold drop clearance.
+\* 6. Live evicted runs and pending finalizes survive MaintainCold drop clearance.
 InvLiveColdRunsSurviveMaintDropClearance ==
   \A r \in Runs :
     truthTracked[r] => (dramOwner[r] \/ VisibleColdRun(r).present)
 
-\* 6. Finalize job conservation & disjointness across matFin, dramPendingF, coldPendingF.
+\* 7. Finalize job conservation & disjointness across matFin, dramPendingF, coldPendingF.
 InvFinalizeConservation ==
   /\ matFin \intersect dramPendingF = {}
   /\ \A r \in Runs :
@@ -1261,7 +1509,7 @@ InvFinalizeConservation ==
        /\ (truthFinalizing[r] <=> (r \in matFin \/ r \in dramPendingF \/ VisibleColdPending(r)))
 
 \* ---------------------------------------------------------------------------
-\* Liveness (bounded finalize pool = 1 drains every finalizing run)
+\* Liveness (bounded finalize pool = 1 + bounded resumable cold scan drains all F)
 \* ---------------------------------------------------------------------------
 LivenessSpec ==
   /\ Init
@@ -1272,6 +1520,7 @@ LivenessSpec ==
   /\ WF_vars(CommitEvictRun)
   /\ WF_vars(CommitHydrateRun)
   /\ WF_vars(ApplyPreResolvedOp)
+  /\ WF_vars(ScanColdFinalizeStep)
   /\ \A r \in Runs : WF_vars(MaterializePendingStep(r))
   /\ \A r \in Runs : WF_vars(AckFinalize(r))
 

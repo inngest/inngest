@@ -52,8 +52,9 @@ type finalizeProdCluster struct {
 	sid1              uint32
 	origPrimary       string
 	survivingFollower string
-	arenaMaxBytes     int64
-	maxKHot           int
+	arenaMaxBytes        int64
+	finalizePoolMaxBytes int64
+	maxKHot              int
 	minKHot           int
 	l0SlotMaxBytes    int64
 	queueLeaderIntv   time.Duration
@@ -66,8 +67,9 @@ type finalizeProdCluster struct {
 }
 
 type finalizeProdClusterOpts struct {
-	arenaMaxBytes   int64
-	maxKHot         int
+	arenaMaxBytes        int64
+	finalizePoolMaxBytes int64
+	maxKHot              int
 	minKHot         int
 	l0SlotMaxBytes  int64
 	queueLeaderIntv time.Duration
@@ -136,8 +138,9 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 		nodes:            make(map[string]*Node, numNodes),
 		handlers:         make(map[string]Handler, numNodes),
 		closedNodes:      make(map[string]bool, numNodes),
-		arenaMaxBytes:    opts.arenaMaxBytes,
-		maxKHot:          opts.maxKHot,
+		arenaMaxBytes:        opts.arenaMaxBytes,
+		finalizePoolMaxBytes: opts.finalizePoolMaxBytes,
+		maxKHot:              opts.maxKHot,
 		minKHot:          opts.minKHot,
 		l0SlotMaxBytes:   opts.l0SlotMaxBytes,
 		queueLeaderIntv:  opts.queueLeaderIntv,
@@ -335,11 +338,12 @@ func (fc *finalizeProdCluster) makeNodeConfig(id, addr, bootID string, tr RPCTra
 		QueueColdIndexMemTableBytes: 4 << 20,
 		QueueTableOpts: func(_ uint32) queueengine.TableOptions {
 			return queueengine.TableOptions{
-				OverlayBytes:   4 << 20,
-				ArenaMaxBytes:  fc.arenaMaxBytes,
-				MaxKHot:        fc.maxKHot,
-				MinKHot:        fc.minKHot,
-				L0SlotMaxBytes: fc.l0SlotMaxBytes,
+				OverlayBytes:         4 << 20,
+				ArenaMaxBytes:        fc.arenaMaxBytes,
+				FinalizePoolMaxBytes: fc.finalizePoolMaxBytes,
+				MaxKHot:              fc.maxKHot,
+				MinKHot:              fc.minKHot,
+				L0SlotMaxBytes:       fc.l0SlotMaxBytes,
 			}
 		},
 		QueueLeaderInterval:        fc.queueLeaderIntv,

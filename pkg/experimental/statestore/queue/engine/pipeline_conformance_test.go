@@ -4060,13 +4060,17 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueBoundedReady.tla", "QueueBoundedReady_BugStaleProbeRedefersConfirmed.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugEvictSkipsRevCheck.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugCompactWipesEvictedDigest.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugCompactRacesEviction.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugWideCancelPublishesPerChunk.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugWideCancelExposedByUnrelatedPublish.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugMaintDropClearanceIgnoresColdRuns.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugPreResolveSkipsGateRevalidation.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugConfirmSkipsGroupIDLookup.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugRestoreIgnoresEvictedDigest.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugRestoreSkipsAbortedRange.cfg"},
 		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugHydrateIgnoresWideCancel.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugScopeBackfillDivergesReplicas.cfg"},
+		{"QueueColdRunOwnership.tla", "QueueColdRunOwnership_BugFinalizeScanResetsCursor.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc

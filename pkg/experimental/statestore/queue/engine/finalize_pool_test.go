@@ -2613,9 +2613,9 @@ func TestFinalizePool_CheckpointPartialScopeBackfillAndNormalization(t *testing.
 		t.Fatalf("PendingFinalizeCount = %d, want 1", tbl1.PendingFinalizeCount())
 	}
 
-	// Confirm a 3rd run under the same L4 with fullScope; internScopeLocked
-	// backfills L1..L3 on the shared scopeSlot while pendingFinalizes still
-	// holds partialScope.
+	// Confirm a 3rd run under the same L4 with fullScope; unrelated runs must
+	// NEVER mutate existing runs' ScopePath, so gid1/gid2 retain partialScope
+	// while gid3 gets its own fullScope slot.
 	confirmedFinalizeStart(t, tbl1, clk, ptrFull, gid3, "bf-3")
 
 	ckpt, wrote, err := tbl1.SpillAndCheckpoint(ctx, log1.LastLSN())
@@ -2638,7 +2638,7 @@ func TestFinalizePool_CheckpointPartialScopeBackfillAndNormalization(t *testing.
 	defer func() { _ = tbl2.Close() }()
 
 	if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
-		t.Fatalf("RestoreFromCheckpoint with partial-to-full scope backfill failed: %v", err)
+		t.Fatalf("RestoreFromCheckpoint with mixed partial/full scopes failed: %v", err)
 	}
 	pfSnap := tbl2.pendingFinalizes.Snapshot()
 	if len(pfSnap) != 1 {
@@ -2647,11 +2647,15 @@ func TestFinalizePool_CheckpointPartialScopeBackfillAndNormalization(t *testing.
 	if pfSnap[0].GroupID != gid1 && pfSnap[0].GroupID != gid2 {
 		t.Fatalf("unexpected pendingFinalize GroupID %x", pfSnap[0].GroupID)
 	}
-	if pfSnap[0].Scope != fullScope {
-		t.Fatalf("restored pendingFinalize Scope = %+v, want normalized fullScope %+v", pfSnap[0].Scope, fullScope)
+	if pfSnap[0].Scope != partialScope {
+		t.Fatalf("restored pendingFinalize Scope = %+v, want preserved partialScope %+v", pfSnap[0].Scope, partialScope)
+	}
+	_, _, gotG3Scope := tbl2.runs.InspectRunWithScope(fullScope.L4, gid3)
+	if gotG3Scope != fullScope {
+		t.Fatalf("restored gid3 Scope = %+v, want fullScope %+v", gotG3Scope, fullScope)
 	}
 	if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
-		t.Fatalf("VerifyRunTrackerInvariants after backfill restore: %v", err)
+		t.Fatalf("VerifyRunTrackerInvariants after mixed-scope restore: %v", err)
 	}
 }
 
