@@ -60,6 +60,15 @@ func encodeColdIdxPendingFinItemKey(dst *[coldIdxPendingFinItemKeyLen]byte, item
 	binary.BigEndian.PutUint64(dst[17:25], ^spillEpoch)
 }
 
+func encodeColdIdxPendingFinScopeKey(dst *[coldIdxPendingFinScopeKeyLen]byte, scopeL4 [16]byte, atMS int64, itemKey queue.ItemKey, enqueueLSN uint64, spillEpoch uint64) {
+	dst[0] = coldIdxPrefixPendingFinScope
+	copy(dst[1:17], scopeL4[:])
+	encodeOrderInt64(dst[17:25], atMS)
+	copy(dst[25:41], itemKey[:])
+	binary.BigEndian.PutUint64(dst[41:49], enqueueLSN)
+	binary.BigEndian.PutUint64(dst[49:57], ^spillEpoch)
+}
+
 func encodeColdIdxRunVal(dst []byte, r *ColdRunMeta, deleted bool) []byte {
 	if deleted {
 		if cap(dst) < 1 {
@@ -604,7 +613,7 @@ func hasPebbleInterveningScopeTSWithIter(it *pebble.Iterator, seekKey *[coldIdxR
 	return false, nil
 }
 
-func hasPebbleInterveningFinWithIter(it *pebble.Iterator, seekKey *[coldIdxPendingFinKeyLen]byte, key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+func hasPebbleInterveningFinWithIter(it *pebble.Iterator, seekKey *[coldIdxPendingFinKeyLen]byte, key coldPendingFinSlotKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
 	if beforeEpoch <= afterEpoch+1 {
 		return false, nil
 	}
@@ -642,6 +651,33 @@ func hasPebbleInterveningFinItemWithIter(it *pebble.Iterator, seekKey *[coldIdxP
 			return false, fmt.Errorf("%w: unexpected pending finalize item key length %d", ErrColdIndexCorrupt, len(pk))
 		}
 		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if ep <= afterEpoch {
+			break
+		}
+		if !IsEpochAborted(ep, aborted) {
+			return true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func hasPebbleInterveningFinScopeWithIter(it *pebble.Iterator, seekKey *[coldIdxPendingFinScopeKeyLen]byte, key coldPendingFinScopeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+	if beforeEpoch <= afterEpoch+1 {
+		return false, nil
+	}
+	encodeColdIdxPendingFinScopeKey(seekKey, key.ScopeL4, key.AtMS, key.ItemIDHash, key.EnqueueLSN, beforeEpoch-1)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPendingFinScopeKeyLen || pk[0] != coldIdxPrefixPendingFinScope || !bytes.Equal(pk[1:17], key.ScopeL4[:]) {
+			return false, fmt.Errorf("%w: unexpected pending finalize scope key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		if !bytes.Equal(pk[17:49], seekKey[17:49]) {
+			break
+		}
+		ep := ^binary.BigEndian.Uint64(pk[49:57])
 		if ep <= afterEpoch {
 			break
 		}
@@ -720,6 +756,7 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		tsSeek   [coldIdxRunScopeTSKeyLen]byte
 		finSeek  [coldIdxPendingFinKeyLen]byte
 		finKSeek [coldIdxPendingFinItemKeyLen]byte
+		finXSeek [coldIdxPendingFinScopeKeyLen]byte
 	)
 	view := coldRunViewLookup{
 		getRun: func(groupID [16]byte) (ColdRunMeta, bool, error) {
@@ -776,7 +813,7 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 			}
 			return hasPebbleInterveningScopeTSWithIter(viewIt, &tsSeek, key, afterEpoch, beforeEpoch, aborted)
 		},
-		hasInterveningFin: func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+		hasInterveningFin: func(key coldPendingFinSlotKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
 			if err := ensureFinIter(); err != nil {
 				return false, err
 			}
@@ -787,6 +824,12 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 				return false, err
 			}
 			return hasPebbleInterveningFinItemWithIter(viewIt, &finKSeek, itemKey, afterEpoch, beforeEpoch, aborted)
+		},
+		hasInterveningFinScope: func(key coldPendingFinScopeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			if err := ensureViewIter(); err != nil {
+				return false, err
+			}
+			return hasPebbleInterveningFinScopeWithIter(viewIt, &finXSeek, key, afterEpoch, beforeEpoch, aborted)
 		},
 	}
 
@@ -818,6 +861,7 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		tsKeyBuf    [coldIdxRunScopeTSKeyLen]byte
 		finKeyBuf   [coldIdxPendingFinKeyLen]byte
 		finKKeyBuf  [coldIdxPendingFinItemKeyLen]byte
+		finXKeyBuf  [coldIdxPendingFinScopeKeyLen]byte
 		ownerValBuf [coldIdxSingletonLockLiveValLen]byte
 		presValBuf  [1]byte
 		finValBuf   [coldIdxPendingFinLiveValLen]byte
@@ -975,17 +1019,21 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		}
 	}
 
-	// 'f' and 'k' live pending finalizes
+	// 'f', 'k', and 'x' live pending finalizes
 	for i := range plan.livePendingFin {
 		pf := &plan.livePendingFin[i]
 		encodeColdIdxPendingFinKey(&finKeyBuf, pf.EnqueueLSN, pf.GroupID, spillEpoch)
 		finItemKey := queue.FinalizeItemKey(pf.GroupID)
 		encodeColdIdxPendingFinItemKey(&finKKeyBuf, finItemKey, spillEpoch)
+		encodeColdIdxPendingFinScopeKey(&finXKeyBuf, pf.Scope.L4, pf.AtMS, finItemKey, pf.EnqueueLSN, spillEpoch)
 		if checkExistingSameEpoch {
 			if err := p.checkKeyAbsentLocked(finKeyBuf[:], spillEpoch); err != nil {
 				return err
 			}
 			if err := p.checkKeyAbsentLocked(finKKeyBuf[:], spillEpoch); err != nil {
+				return err
+			}
+			if err := p.checkKeyAbsentLocked(finXKeyBuf[:], spillEpoch); err != nil {
 				return err
 			}
 		}
@@ -997,20 +1045,33 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		if err := b.Set(finKKeyBuf[:], kv, nil); err != nil {
 			return err
 		}
+		if err := b.Set(finXKeyBuf[:], kv, nil); err != nil {
+			return err
+		}
 	}
 
-	// 'f' and 'k' retire pending finalizes
+	// 'f', 'k', and 'x' retire pending finalizes
+	var zero16 [16]byte
 	for i := range plan.retirePending {
 		pk := &plan.retirePending[i]
 		encodeColdIdxPendingFinKey(&finKeyBuf, pk.EnqueueLSN, pk.GroupID, spillEpoch)
 		finItemKey := queue.FinalizeItemKey(pk.GroupID)
 		encodeColdIdxPendingFinItemKey(&finKKeyBuf, finItemKey, spillEpoch)
+		hasScope := pk.ScopeL4 != zero16 && pk.HasAtMS
+		if hasScope {
+			encodeColdIdxPendingFinScopeKey(&finXKeyBuf, pk.ScopeL4, pk.AtMS, finItemKey, pk.EnqueueLSN, spillEpoch)
+		}
 		if checkExistingSameEpoch {
 			if err := p.checkKeyAbsentLocked(finKeyBuf[:], spillEpoch); err != nil {
 				return err
 			}
 			if err := p.checkKeyAbsentLocked(finKKeyBuf[:], spillEpoch); err != nil {
 				return err
+			}
+			if hasScope {
+				if err := p.checkKeyAbsentLocked(finXKeyBuf[:], spillEpoch); err != nil {
+					return err
+				}
 			}
 		}
 		fv := encodeColdIdxPendingFinVal(&finValBuf, nil, true)
@@ -1020,6 +1081,11 @@ func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64
 		kv := encodeColdIdxPendingFinItemVal(&finKValBuf, nil, true)
 		if err := b.Set(finKKeyBuf[:], kv, nil); err != nil {
 			return err
+		}
+		if hasScope {
+			if err := b.Set(finXKeyBuf[:], kv, nil); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1289,7 +1355,36 @@ func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDelete
 		type pebblePendingFinKVer struct {
 			key        []byte
 			enqueueLSN uint64
+			scopeL4    [16]byte
+			atMS       int64
 			isDel      bool
+		}
+		var zero16 [16]byte
+		var xTargets []coldPendingFinScopeKey
+		var seenXTarget map[coldPendingFinScopeKey]struct{}
+		addXTarget := func(xk coldPendingFinScopeKey) {
+			if xk.ScopeL4 == zero16 {
+				return
+			}
+			if seenXTarget == nil {
+				seenXTarget = make(map[coldPendingFinScopeKey]struct{}, len(keys.PendingFinalizes))
+			}
+			if _, dup := seenXTarget[xk]; dup {
+				return
+			}
+			seenXTarget[xk] = struct{}{}
+			xTargets = append(xTargets, xk)
+		}
+		for i := range keys.PendingFinalizes {
+			fk := &keys.PendingFinalizes[i]
+			if fk.ScopeL4 != zero16 && (fk.HasAtMS || fk.AtMS != 0) {
+				addXTarget(coldPendingFinScopeKey{
+					ScopeL4:    fk.ScopeL4,
+					AtMS:       fk.AtMS,
+					ItemIDHash: queue.FinalizeItemKey(fk.GroupID),
+					EnqueueLSN: fk.EnqueueLSN,
+				})
+			}
 		}
 		var seekK [coldIdxPendingFinItemKeyLen]byte
 		kTargets := groupPendingFinalizeDeleteTargets(keys.PendingFinalizes)
@@ -1321,6 +1416,8 @@ func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDelete
 					kVers = append(kVers, pebblePendingFinKVer{
 						key:        bytes.Clone(pk),
 						enqueueLSN: pf.EnqueueLSN,
+						scopeL4:    pf.Scope.L4,
+						atMS:       pf.AtMS,
 						isDel:      isDel,
 					})
 				}
@@ -1346,6 +1443,12 @@ func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDelete
 					continue
 				}
 				if tgt.matches(v.enqueueLSN) {
+					addXTarget(coldPendingFinScopeKey{
+						ScopeL4:    v.scopeL4,
+						AtMS:       v.atMS,
+						ItemIDHash: tgt.itemKey,
+						EnqueueLSN: v.enqueueLSN,
+					})
 					if err := b.Delete(v.key, nil); err != nil {
 						iterErr = err
 						break
@@ -1353,6 +1456,36 @@ func (p *PebbleColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDelete
 				} else {
 					hasOlderUnmatchedLive = true
 				}
+			}
+		}
+
+		// Scope-indexed 'x' keys for PendingFinalizes.
+		var seekX [coldIdxPendingFinScopeKeyLen]byte
+		for i := range xTargets {
+			if iterErr != nil {
+				break
+			}
+			xk := &xTargets[i]
+			encodeColdIdxPendingFinScopeKey(&seekX, xk.ScopeL4, xk.AtMS, xk.ItemIDHash, xk.EnqueueLSN, maxSpillEpoch)
+			for ok := it.SeekPrefixGE(seekX[:]); ok; ok = it.Next() {
+				pk := it.Key()
+				if len(pk) != coldIdxPendingFinScopeKeyLen || pk[0] != coldIdxPrefixPendingFinScope || !bytes.Equal(pk[1:17], xk.ScopeL4[:]) {
+					iterErr = fmt.Errorf("%w: unexpected pending finalize scope key length %d", ErrColdIndexCorrupt, len(pk))
+					break
+				}
+				if !bytes.Equal(pk[17:49], seekX[17:49]) {
+					break
+				}
+				ep := ^binary.BigEndian.Uint64(pk[49:57])
+				if ep <= maxSpillEpoch {
+					if err := b.Delete(pk, nil); err != nil {
+						iterErr = err
+						break
+					}
+				}
+			}
+			if iterErr == nil {
+				iterErr = it.Error()
 			}
 		}
 
@@ -2194,6 +2327,268 @@ func (p *PebbleColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListO
 	return res, nil
 }
 
+func resolvePebblePendingFinFromItemKey(it *pebble.Iterator, itemKey queue.ItemKey, enqueueLSN uint64, maxValidEpoch uint64) (ColdPendingFinalize, bool, error) {
+	var kSeek [coldIdxPendingFinItemKeyLen]byte
+	encodeColdIdxPendingFinItemKey(&kSeek, itemKey, maxValidEpoch)
+	for ok := it.SeekPrefixGE(kSeek[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPendingFinItemKeyLen || pk[0] != coldIdxPrefixPendingFinItem || !bytes.Equal(pk[1:17], itemKey[:]) {
+			return ColdPendingFinalize{}, false, fmt.Errorf("%w: unexpected pending finalize item key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return ColdPendingFinalize{}, false, valErr
+		}
+		pf, isDel, decErr := decodeColdIdxPendingFinItemVal(itemKey, ep, val)
+		if decErr != nil {
+			return ColdPendingFinalize{}, false, decErr
+		}
+		if !isDel && pf.EnqueueLSN == enqueueLSN {
+			return pf, true, nil
+		}
+	}
+	if err := it.Error(); err != nil {
+		return ColdPendingFinalize{}, false, err
+	}
+	return ColdPendingFinalize{}, false, nil
+}
+
+// ListColdPendingFinalizesByScope scans 'x' for opts.Scope.L4 using the 17-byte
+// Bloom prefix ('x' + Scope.L4) in ascending (AtMS, FinalizeItemKey, EnqueueLSN)
+// order, filtering exact Scope (L1..L3) and bounding by opts.Limit and
+// opts.MaxPhysicalKeys.
+func (p *PebbleColdIndex) ListColdPendingFinalizesByScope(opts ColdPendingFinalizeScopeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	if err := validateColdPendingFinalizeScopeListOptions(&opts); err != nil {
+		return ColdPendingFinalizeListResult{}, err
+	}
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdPendingFinalizeListResult{}, err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return ColdPendingFinalizeListResult{}, nil
+	}
+
+	it, err := db.NewIter(&coldIdxIterOptions)
+	if err != nil {
+		return ColdPendingFinalizeListResult{}, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var zero16 [16]byte
+	var zeroItem queue.ItemKey
+	afterAtMS := opts.AfterAtMS
+	afterItemKey := opts.AfterItemIDHash
+	afterLSN := opts.AfterEnqueueLSN
+	afterGID := opts.AfterGroupID
+	if opts.HasCursor && !opts.HasAfterAtMS && afterItemKey == zeroItem && afterGID != zero16 {
+		afterItemKey = queue.FinalizeItemKey(afterGID)
+		if pf, found, rErr := resolvePebblePendingFinFromItemKey(it, afterItemKey, afterLSN, maxValidEpoch); rErr != nil {
+			return ColdPendingFinalizeListResult{}, rErr
+		} else if found {
+			afterAtMS = pf.AtMS
+		}
+	}
+
+	maxPhys := opts.MaxPhysicalKeys
+	var seekKey []byte
+	if opts.HasCursor {
+		var buf [coldIdxPendingFinScopeKeyLen]byte
+		if opts.HasEpochCursor && opts.BeforeEpoch > 1 {
+			encodeColdIdxPendingFinScopeKey(&buf, opts.Scope.L4, afterAtMS, afterItemKey, afterLSN, opts.BeforeEpoch-1)
+		} else {
+			encodeColdIdxPendingFinScopeKey(&buf, opts.Scope.L4, afterAtMS, afterItemKey, afterLSN, 0)
+		}
+		seekKey = buf[:]
+	} else if opts.HasFromMS {
+		var buf [coldIdxPendingFinScopeKeyLen]byte
+		encodeColdIdxPendingFinScopeKey(&buf, opts.Scope.L4, opts.FromMS, zeroItem, 0, math.MaxUint64)
+		seekKey = buf[:]
+	} else {
+		var buf [coldIdxPrefixLen]byte
+		buf[0] = coldIdxPrefixPendingFinScope
+		copy(buf[1:17], opts.Scope.L4[:])
+		seekKey = buf[:]
+	}
+
+	initCap := min(opts.Limit, 64)
+	res := ColdPendingFinalizeListResult{
+		Entries: make([]ColdPendingFinalize, 0, initCap),
+	}
+	var (
+		curAtMS           int64
+		curItemKey        queue.ItemKey
+		curLSN            uint64
+		curGID            [16]byte
+		hasCur            bool
+		resolvedCur       bool
+		lastExaminedEpoch uint64
+		hasLastCompleted  bool
+		lastCompAtMS      int64
+		lastCompItemKey   queue.ItemKey
+		lastCompLSN       uint64
+		lastCompGID       [16]byte
+	)
+	setNextCursor := func() {
+		if hasLastCompleted {
+			res.HasNextCursor = true
+			res.NextAfterAtMS = lastCompAtMS
+			res.NextAfterItemIDHash = lastCompItemKey
+			res.NextAfterEnqueueLSN = lastCompLSN
+			res.NextAfterGroupID = lastCompGID
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
+		} else if opts.HasCursor {
+			res.HasNextCursor = true
+			res.NextAfterAtMS = afterAtMS
+			res.NextAfterItemIDHash = afterItemKey
+			res.NextAfterEnqueueLSN = afterLSN
+			res.NextAfterGroupID = afterGID
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
+		}
+	}
+
+	for ok := it.SeekPrefixGE(seekKey); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPendingFinScopeKeyLen || pk[0] != coldIdxPrefixPendingFinScope || !bytes.Equal(pk[1:17], opts.Scope.L4[:]) {
+			return ColdPendingFinalizeListResult{}, fmt.Errorf("%w: unexpected pending finalize scope key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		atMS := decodeOrderInt64(pk[17:25])
+		var itemKey queue.ItemKey
+		copy(itemKey[:], pk[25:41])
+		enqLSN := binary.BigEndian.Uint64(pk[41:49])
+		ep := ^binary.BigEndian.Uint64(pk[49:57])
+		if opts.HasFromMS && atMS < opts.FromMS {
+			continue
+		}
+		if opts.HasUntilMS && atMS > opts.UntilMS {
+			break
+		}
+		if opts.HasCursor {
+			cmp := comparePendingFinScopeSlot(atMS, itemKey, enqLSN, afterAtMS, afterItemKey, afterLSN)
+			if cmp < 0 {
+				continue
+			}
+			if cmp == 0 {
+				if !opts.HasEpochCursor || opts.BeforeEpoch <= 1 || ep >= opts.BeforeEpoch {
+					continue
+				}
+			}
+		}
+		if hasCur && (atMS != curAtMS || itemKey != curItemKey || enqLSN != curLSN) {
+			hasLastCompleted = true
+			lastCompAtMS = curAtMS
+			lastCompItemKey = curItemKey
+			lastCompLSN = curLSN
+			lastCompGID = curGID
+			hasCur = false
+			resolvedCur = false
+			lastExaminedEpoch = 0
+			curGID = zero16
+		}
+		if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
+			res.HitPhysicalBudget = true
+			res.HasMore = true
+			if hasCur && !resolvedCur {
+				if lastExaminedEpoch > 1 {
+					res.HasNextCursor = true
+					res.NextAfterAtMS = curAtMS
+					res.NextAfterItemIDHash = curItemKey
+					res.NextAfterEnqueueLSN = curLSN
+					res.NextAfterGroupID = curGID
+					res.HasNextEpochCursor = true
+					res.NextBeforeEpoch = lastExaminedEpoch
+				} else {
+					hasLastCompleted = true
+					lastCompAtMS = curAtMS
+					lastCompItemKey = curItemKey
+					lastCompLSN = curLSN
+					lastCompGID = curGID
+					setNextCursor()
+				}
+			} else {
+				setNextCursor()
+			}
+			break
+		}
+		res.PhysicalKeysExamined++
+
+		if !hasCur || atMS != curAtMS || itemKey != curItemKey || enqLSN != curLSN {
+			curAtMS = atMS
+			curItemKey = itemKey
+			curLSN = enqLSN
+			curGID = zero16
+			hasCur = true
+			resolvedCur = false
+			lastExaminedEpoch = 0
+		}
+		if resolvedCur {
+			continue
+		}
+		lastExaminedEpoch = ep
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return ColdPendingFinalizeListResult{}, valErr
+		}
+		pf, isDel, decErr := decodeColdIdxPendingFinItemVal(itemKey, ep, val)
+		if decErr != nil {
+			return ColdPendingFinalizeListResult{}, decErr
+		}
+		resolvedCur = true
+		if isDel {
+			hasLastCompleted = true
+			lastCompAtMS = atMS
+			lastCompItemKey = itemKey
+			lastCompLSN = enqLSN
+			lastCompGID = zero16
+			continue
+		}
+		if pf.Scope.L4 != opts.Scope.L4 || pf.AtMS != atMS || pf.EnqueueLSN != enqLSN {
+			return ColdPendingFinalizeListResult{}, fmt.Errorf("%w: pending finalize scope record key/value mismatch", ErrColdIndexCorrupt)
+		}
+		curGID = pf.GroupID
+		if pf.Scope != opts.Scope {
+			hasLastCompleted = true
+			lastCompAtMS = atMS
+			lastCompItemKey = itemKey
+			lastCompLSN = enqLSN
+			lastCompGID = pf.GroupID
+			continue
+		}
+		if len(res.Entries) == opts.Limit {
+			res.HasMore = true
+			setNextCursor()
+			break
+		}
+		res.Entries = append(res.Entries, pf)
+		hasLastCompleted = true
+		lastCompAtMS = atMS
+		lastCompItemKey = itemKey
+		lastCompLSN = enqLSN
+		lastCompGID = pf.GroupID
+	}
+	if err := it.Error(); err != nil {
+		return ColdPendingFinalizeListResult{}, err
+	}
+	if res.HasNextCursor && res.NextAfterGroupID == zero16 && res.NextAfterItemIDHash != zeroItem {
+		if pf, found, rErr := resolvePebblePendingFinFromItemKey(it, res.NextAfterItemIDHash, res.NextAfterEnqueueLSN, maxValidEpoch); rErr != nil {
+			return ColdPendingFinalizeListResult{}, rErr
+		} else if found {
+			res.NextAfterGroupID = pf.GroupID
+		}
+	}
+	if len(res.Entries) == 0 {
+		res.Entries = nil
+	}
+	return res, nil
+}
+
 // scrubPebbleRunPhase performs crash-safe bounded scrub for one run/pending-finalize
 // prefix ('t', 'l', 'u', 'v', 'w', 'f', 'k'). When the maxKeys budget runs out
 // mid-group while older versions still remain behind a committed delete marker,
@@ -2245,6 +2640,10 @@ func scrubPebbleRunPhase(
 		prefixByte = coldIdxPrefixPendingFinItem
 		keyLen = coldIdxPendingFinItemKeyLen
 		groupPreLen = 1 + 16
+	case coldIdxScrubPhasePendingFinScope:
+		prefixByte = coldIdxPrefixPendingFinScope
+		keyLen = coldIdxPendingFinScopeKeyLen
+		groupPreLen = 1 + 16 + 8 + 16 + 8
 	default:
 		return false, nil, 0, nil
 	}
@@ -2270,7 +2669,7 @@ func scrubPebbleRunPhase(
 		ok = it.First()
 	}
 
-	var curGroupPrefix [42]byte
+	var curGroupPrefix [64]byte
 	hasCurGroup := false
 	sawValidInRange := false
 	var holdingDelMarker []byte
@@ -2324,6 +2723,11 @@ func scrubPebbleRunPhase(
 		case coldIdxScrubPhasePendingFinItem:
 			var ik queue.ItemKey
 			copy(ik[:], pk[1:17])
+			_, isDel, decErr := decodeColdIdxPendingFinItemVal(ik, ep, val)
+			return isDel, decErr
+		case coldIdxScrubPhasePendingFinScope:
+			var ik queue.ItemKey
+			copy(ik[:], pk[25:41])
 			_, isDel, decErr := decodeColdIdxPendingFinItemVal(ik, ep, val)
 			return isDel, decErr
 		default:

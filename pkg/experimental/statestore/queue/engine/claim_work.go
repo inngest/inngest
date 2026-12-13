@@ -348,11 +348,11 @@ type ClaimWorkDeps struct {
 	WithTable                         func(fn func(*Table) error) error // executes ClaimBatch / Inspect under Shard.WithTable (or direct Table)
 	HasMaterializablePendingFinalizes func() bool                       // optional lock-free check to avoid entering WithTable when no pending finalizes can materialize
 	FenceCh                           <-chan struct{}                   // optional; closed when shard is fenced
-	CheckPrimaryWrite func() error                      // optional; checked before parking and on wake
-	Replay            *ClaimWorkReplayCache             // optional; enabled when req.Seq != 0 && req.OwnerID != [16]byte{}
-	Margin            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
-	MaxParkSlice      time.Duration                     // defaults to MaxClaimWorkParkSlice (5s)
-	WallAbortCh       <-chan struct{}                   // optional wall-clock safety abort for frozen SimClock local tests
+	CheckPrimaryWrite                 func() error                      // optional; checked before parking and on wake
+	Replay                            *ClaimWorkReplayCache             // optional; enabled when req.Seq != 0 && req.OwnerID != [16]byte{}
+	Margin                            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
+	MaxParkSlice                      time.Duration                     // defaults to MaxClaimWorkParkSlice (5s)
+	WallAbortCh                       <-chan struct{}                   // optional wall-clock safety abort for frozen SimClock local tests
 }
 
 // RunClaimWork executes the shared ClaimWork long-poll loop:
@@ -506,6 +506,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 	}()
 
+	const maxConsecutiveTransientMaterializeErrs = 4
+	var (
+		consecutiveTransientMatErrs int
+		lastMatTransientErr         error
+	)
 	finalCheck := noPark
 	for {
 		if err := ctx.Err(); err != nil {
@@ -595,8 +600,20 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			triedMaterialize = true
 			if err := deps.WithTable(func(tbl *Table) error {
 				_, mErr := tbl.MaterializePendingFinalizes(256)
+				if mErr == nil {
+					consecutiveTransientMatErrs = 0
+					lastMatTransientErr = nil
+					return nil
+				}
 				if isTerminalPromoteError(mErr) {
 					return mErr
+				}
+				if isRetryableColdIdxErr(mErr) {
+					consecutiveTransientMatErrs++
+					lastMatTransientErr = mErr
+					if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
+						return mErr
+					}
 				}
 				return nil
 			}); err != nil {
@@ -613,8 +630,17 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
 					n, mErr := tbl.MaterializePendingFinalizes(256)
 					promoted += n
-					if isTerminalPromoteError(mErr) {
+					if mErr == nil {
+						consecutiveTransientMatErrs = 0
+						lastMatTransientErr = nil
+					} else if isTerminalPromoteError(mErr) {
 						return mErr
+					} else if isRetryableColdIdxErr(mErr) {
+						consecutiveTransientMatErrs++
+						lastMatTransientErr = mErr
+						if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
+							return mErr
+						}
 					}
 				}
 				st := tbl.Stats()
@@ -695,7 +721,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 						nextWakeMS = probeRes.NextConfirmWakeAtMS
 					}
 				}
-				if probeRes.NeedsRetry || lastProbeErr != nil {
+				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil {
 					retryAtMS := nowMS + claimWorkOverflowRetryMS
 					if nextWakeMS == 0 || retryAtMS < nextWakeMS {
 						nextWakeMS = retryAtMS
@@ -802,11 +828,17 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 
 		if finalCheck {
+			if lastMatTransientErr != nil {
+				return queue.ClaimWorkResp{}, lastMatTransientErr
+			}
 			return queue.ClaimWorkResp{}, nil
 		}
 
 		rem := parkDeadlineMono - clk.MonoNow()
 		if rem <= 0 {
+			if lastMatTransientErr != nil {
+				return queue.ClaimWorkResp{}, lastMatTransientErr
+			}
 			return queue.ClaimWorkResp{}, nil
 		}
 
@@ -862,7 +894,8 @@ func isTerminalPromoteError(err error) bool {
 	return errors.Is(err, queue.ErrFenced) ||
 		errors.Is(err, queue.ErrClosed) ||
 		errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded)
+		errors.Is(err, context.DeadlineExceeded) ||
+		isFatalColdStorageErr(err)
 }
 
 func claimWorkReplayExpiresAtMS(items []queue.ClaimedItem, req queue.ClaimWorkReq, nowMS int64) int64 {

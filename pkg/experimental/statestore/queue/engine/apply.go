@@ -390,13 +390,21 @@ func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []Final
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
 	}
+	slotBytes := finalizeArenaAllocBytes()
+	reservedForCold := false
 	for i := range specs {
 		spec := specs[i]
 		if t.pendingFinalizes.Has(spec.GroupID) || t.finalizeMaterializedInMemory(spec.GroupID) {
 			t.recordRunTrackerAnomaly(RunTrackerAnomalyDuplicateFinalize, spec.GroupID, fmt.Errorf("finalize job of run %x is already live", spec.GroupID))
 			continue
 		}
-		if t.pendingFinalizes.Len() == 0 {
+		canDirectInsert := t.pendingFinalizes.Len() == 0
+		if canDirectInsert && t.shouldReserveFinalizeSlotForCold() && slotBytes > 0 &&
+			t.arena.FinalizeAvailableBytes() < 2*slotBytes {
+			canDirectInsert = false
+			reservedForCold = true
+		}
+		if canDirectInsert {
 			idBuf := queue.FinalizeItemIDBuf(spec.GroupID)
 			h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
 			if err == nil {
@@ -404,7 +412,10 @@ func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []Final
 				growErr := t.tracker.EnsureCapacity(1)
 				t.trackerMu.Unlock()
 				if growErr == nil {
-					t.insertFinalizeItemLocked(lsn, nowMS, spec, h, encLen)
+					inserted, dup, insErr := t.insertFinalizeItemLocked(lsn, nowMS, spec, h, encLen)
+					if insErr == nil && inserted && !dup {
+						t.noteDRAMFinalizeMaterialized(1)
+					}
 					continue
 				}
 				_ = t.arena.Free(h)
@@ -420,16 +431,35 @@ func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []Final
 			t.runs.SetPendingFinalize(spec.GroupID, true)
 		}
 	}
-	if t.pendingFinalizes.Len() > 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
-		_, _ = t.materializePendingFinalizesLocked(len(specs))
+	if t.pendingFinalizes.Len() > 0 && slotBytes > 0 && t.arena.FinalizeAvailableBytes() >= slotBytes {
+		_, _ = t.materializePendingFinalizesLocked(len(specs), true)
+	} else if reservedForCold {
+		t.notifyExternalReady()
+	}
+}
+
+// afterFinalizeSlotFreedLocked refills DRAM pending finalizes after a 64-byte
+// finalize slot is freed while reserving at least one slot for cold pending
+// finalizes whenever resident arrivals have reached the fairness streak cap.
+// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+func (t *Table) afterFinalizeSlotFreedLocked(maxInline int) {
+	slotBytes := finalizeArenaAllocBytes()
+	hasCold := t.evictedPendingFinCount.Load() > 0 &&
+		t.stagedRunCancelEpochLoad() == 0
+	if t.pendingFinalizes.Len() > 0 {
+		_, _ = t.materializePendingFinalizesLocked(maxInline, true)
+	}
+	if hasCold && slotBytes > 0 && t.arena.FinalizeAvailableBytes() >= slotBytes {
+		t.notifyExternalReady()
 	}
 }
 
 // MaterializePendingFinalizes drains up to maxBatch pending finalize entries
-// from t.pendingFinalizes into FinalizePointer.hw as 64-byte finalize pool
-// slots become available, emitting ReadyEventReady transitions for ClaimWork.
+// from t.pendingFinalizes and ColdIndex ('f'/'k') into FinalizePointer.hw as
+// 64-byte finalize pool slots become available, emitting ReadyEventReady
+// transitions for ClaimWork.
 // When the entire finalize pool is pinned by sleeping future retries (zero
-// in-progress F and zero due hot F) while the front pending finalize is due,
+// in-progress F and zero due hot F) while a pending finalize is due,
 // it allows one anti-starvation progress slot so pending finalizes never starve.
 func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 	if t.closed.Load() {
@@ -444,11 +474,24 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
 	total := 0
 
-	// Drain spilled ColdIndex ('f'/'k') entries first so older EnqueueLSN
-	// entries materialize ahead of newer DRAM pending finalizes.
-	if t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
-		cn, cerr := t.materializeColdPendingFinalizes(maxBatch, nowMS, false)
+	// Give spilled ColdIndex ('f'/'k') entries first turn when cold pending
+	// finalizes are present (splitting multi-slot batches fairly with DRAM so
+	// neither tier starves; falling through immediately to DRAM if cold yields 0).
+	slotBytes := finalizeArenaAllocBytes()
+	coldAvail := t.evictedPendingFinCount.Load() > 0 &&
+		t.partialApplyLSNAtomic.Load() == 0 &&
+		t.stagedRunCancelEpochLoad() == 0
+	if coldAvail && slotBytes > 0 && t.arena.FinalizeAvailableBytes() >= slotBytes {
+		availSlots := int(t.arena.FinalizeAvailableBytes() / slotBytes)
+		coldBudget := min(maxBatch, availSlots)
+		if t.pendingFinalizes.Len() > 0 && coldBudget > 1 {
+			coldBudget = max(1, coldBudget/2)
+		}
+		cn, cerr := t.materializeColdPendingFinalizes(coldBudget, nowMS, false)
 		total += cn
+		if cn > 0 {
+			t.dramFinMaterializeStreak.Store(0)
+		}
 		if cerr != nil {
 			return total, cerr
 		}
@@ -461,7 +504,7 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 		return total, queue.ErrClosed
 	}
 	if rem > 0 {
-		n, err := t.materializePendingFinalizesLocked(rem)
+		n, err := t.materializePendingFinalizesLocked(rem, false)
 		total += n
 		if err != nil {
 			t.unlockCommit()
@@ -469,18 +512,18 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 		}
 	}
 	tryColdAntiStarve := false
-	if total == 0 &&
-		t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() &&
+	if t.arena.FinalizeAvailableBytes() < slotBytes &&
 		t.inProgFinCount.Load() == 0 &&
 		((t.hotFinCount.Load() == 0 && t.l0FinCount.Load() > 0) || (t.hotFinCount.Load() > 0 && t.hotFinMinAtMS.Load() > nowMS)) {
-		if t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 {
+		if t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 && t.stagedRunCancelEpochLoad() == 0 {
 			tryColdAntiStarve = true
 		} else if t.pendingFinalizes.Len() > 0 {
 			pe, ok := t.pendingFinalizes.PeekFront()
 			if ok && pe.AtMS <= nowMS {
 				fn, ferr := t.materializeOnePendingFinalizeForceLocked()
+				total += fn
 				t.unlockCommit()
-				return fn, ferr
+				return total, ferr
 			}
 		}
 	}
@@ -488,21 +531,27 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 
 	if tryColdAntiStarve {
 		cn, cerr := t.materializeColdPendingFinalizes(1, nowMS, true)
+		total += cn
+		if cn > 0 {
+			t.dramFinMaterializeStreak.Store(0)
+		}
 		if cerr != nil || cn > 0 {
-			return cn, cerr
+			return total, cerr
 		}
 		t.cmu.Lock()
 		defer t.unlockCommit()
 		if t.closed.Load() {
-			return 0, queue.ErrClosed
+			return total, queue.ErrClosed
 		}
 		if t.pendingFinalizes.Len() > 0 &&
-			t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() &&
+			t.arena.FinalizeAvailableBytes() < slotBytes &&
 			t.inProgFinCount.Load() == 0 &&
 			((t.hotFinCount.Load() == 0 && t.l0FinCount.Load() > 0) || (t.hotFinCount.Load() > 0 && t.hotFinMinAtMS.Load() > nowMS)) {
 			pe, ok := t.pendingFinalizes.PeekFront()
 			if ok && pe.AtMS <= nowMS {
-				return t.materializeOnePendingFinalizeForceLocked()
+				dn, derr := t.materializeOnePendingFinalizeForceLocked()
+				total += dn
+				return total, derr
 			}
 		}
 	}
@@ -511,16 +560,26 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 
 // materializePendingFinalizesLocked streams up to maxBatch pending finalize
 // entries into FinalizePointer.hw while finalize pool headroom is available.
+// When reserveForCold is true (inline WAL apply paths), leaves at least one
+// finalize pool slot free and notifies external ready waiters once resident
+// materializations reach maxDRAMFinStreakWhenColdPending while cold pending
+// finalizes are waiting on disk.
 // errArenaOutOfMemory cleanly stops the batch and returns (materialized, nil);
 // infrastructure errors (e.g. closed arena or tracker capacity failure) are
 // surfaced to the caller.
 // Caller locks cmu and must not lock any QueueStripe or QueueTracker.
-func (t *Table) materializePendingFinalizesLocked(maxBatch int) (int, error) {
+func (t *Table) materializePendingFinalizesLocked(maxBatch int, reserveForCold bool) (int, error) {
 	if maxBatch <= 0 {
 		maxBatch = 256
 	}
+	slotBytes := finalizeArenaAllocBytes()
 	materialized := 0
 	for materialized < maxBatch {
+		if reserveForCold && t.shouldReserveFinalizeSlotForCold() && slotBytes > 0 &&
+			t.arena.FinalizeAvailableBytes() < 2*slotBytes {
+			t.notifyExternalReady()
+			break
+		}
 		pe, ok := t.pendingFinalizes.PeekFront()
 		if !ok {
 			break
@@ -556,6 +615,7 @@ func (t *Table) materializePendingFinalizesLocked(maxBatch int) (int, error) {
 		}
 		if inserted && !dup {
 			materialized++
+			t.noteDRAMFinalizeMaterialized(1)
 		}
 	}
 	return materialized, nil
@@ -1095,9 +1155,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 				if rearmed {
 					t.finalizeRearms.Add(1)
 				}
-				if t.pendingFinalizes.Len() > 0 {
-					t.materializePendingFinalizesLocked(16)
-				}
+				t.afterFinalizeSlotFreedLocked(16)
 			}
 		} else {
 			toFin := t.runs.OnItemRemoved(ackMut.ItemIDHash)

@@ -74,15 +74,16 @@ type MemColdIndex struct {
 	readyPtrs map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry
 	// readyScopes[key][spillEpoch] -> per-L4 ready scope head or delete marker ('r')
 	readyScopes map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry
-	// Run-tracker and pending-finalize MVCC indexes ('t', 'l', 'u', 'v', 'w', 'f', 'k')
-	// backed by sorted key slices + descending epoch slices for O(log N + MaxPhysicalKeys) scans.
-	runs            memOrderedMVCC[[16]byte, ColdRunMeta]
-	singletonLocks  memOrderedMVCC[ColdSingletonLockKey, [16]byte]
-	runItems        memOrderedMVCC[queue.ItemKey, [16]byte]
-	runPtrs         memOrderedMVCC[ColdRunPtrKey, struct{}]
-	runScopeTS      memOrderedMVCC[ColdRunScopeTSKey, struct{}]
-	pendingFins     memOrderedMVCC[ColdPendingFinalizeKey, ColdPendingFinalize]
-	pendingFinItems memOrderedMVCC[queue.ItemKey, ColdPendingFinalize]
+	// Run-tracker and pending-finalize MVCC indexes ('t', 'l', 'u', 'v', 'w', 'f', 'k', 'x')
+	// backed by B-trees for O(log N + MaxPhysicalKeys) scans.
+	runs             memOrderedMVCC[[16]byte, ColdRunMeta]
+	singletonLocks   memOrderedMVCC[ColdSingletonLockKey, [16]byte]
+	runItems         memOrderedMVCC[queue.ItemKey, [16]byte]
+	runPtrs          memOrderedMVCC[ColdRunPtrKey, struct{}]
+	runScopeTS       memOrderedMVCC[ColdRunScopeTSKey, struct{}]
+	pendingFins      memOrderedMVCC[coldPendingFinSlotKey, ColdPendingFinalize]
+	pendingFinItems  memOrderedMVCC[queue.ItemKey, ColdPendingFinalize]
+	pendingFinScopes memOrderedMVCC[coldPendingFinScopeKey, ColdPendingFinalize]
 	// cutBindings[cutEpoch] -> durable 0x13 checkpoint cut binding ('b')
 	cutBindings map[uint64]ColdCheckpointCutBinding
 
@@ -922,6 +923,7 @@ func (m *MemColdIndex) CommitSnapshotInstall() error {
 	m.runScopeTS = decoded.runScopeTS
 	m.pendingFins = decoded.pendingFins
 	m.pendingFinItems = decoded.pendingFinItems
+	m.pendingFinScopes = decoded.pendingFinScopes
 	m.cutBindings = decoded.cutBindings
 	m.maxWrittenEpoch = decoded.maxWritten
 	m.committedEpoch = decoded.committed
@@ -1052,14 +1054,15 @@ type decodedMemColdIndexSnapshot struct {
 	shallow         map[shallowSlotKey]map[uint64]memShallowEntry
 	readyPtrs       map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry
 	readyScopes     map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry
-	runs            memOrderedMVCC[[16]byte, ColdRunMeta]
-	singletonLocks  memOrderedMVCC[ColdSingletonLockKey, [16]byte]
-	runItems        memOrderedMVCC[queue.ItemKey, [16]byte]
-	runPtrs         memOrderedMVCC[ColdRunPtrKey, struct{}]
-	runScopeTS      memOrderedMVCC[ColdRunScopeTSKey, struct{}]
-	pendingFins     memOrderedMVCC[ColdPendingFinalizeKey, ColdPendingFinalize]
-	pendingFinItems memOrderedMVCC[queue.ItemKey, ColdPendingFinalize]
-	cutBindings     map[uint64]ColdCheckpointCutBinding
+	runs             memOrderedMVCC[[16]byte, ColdRunMeta]
+	singletonLocks   memOrderedMVCC[ColdSingletonLockKey, [16]byte]
+	runItems         memOrderedMVCC[queue.ItemKey, [16]byte]
+	runPtrs          memOrderedMVCC[ColdRunPtrKey, struct{}]
+	runScopeTS       memOrderedMVCC[ColdRunScopeTSKey, struct{}]
+	pendingFins      memOrderedMVCC[coldPendingFinSlotKey, ColdPendingFinalize]
+	pendingFinItems  memOrderedMVCC[queue.ItemKey, ColdPendingFinalize]
+	pendingFinScopes memOrderedMVCC[coldPendingFinScopeKey, ColdPendingFinalize]
+	cutBindings      map[uint64]ColdCheckpointCutBinding
 	maxWritten      uint64
 	committed       uint64
 	scrubSealed     uint64
@@ -1101,9 +1104,10 @@ func decodeMemColdIndexSnapshot(blob []byte) (*decodedMemColdIndexSnapshot, erro
 		runItems:        newMemOrderedMVCC[queue.ItemKey, [16]byte](compareItemKey),
 		runPtrs:         newMemOrderedMVCC[ColdRunPtrKey, struct{}](compareRunPtrKey),
 		runScopeTS:      newMemOrderedMVCC[ColdRunScopeTSKey, struct{}](compareRunScopeTSKey),
-		pendingFins:     newMemOrderedMVCC[ColdPendingFinalizeKey, ColdPendingFinalize](comparePendingFinKey),
-		pendingFinItems: newMemOrderedMVCC[queue.ItemKey, ColdPendingFinalize](compareItemKey),
-		cutBindings:     make(map[uint64]ColdCheckpointCutBinding),
+		pendingFins:      newMemOrderedMVCC[coldPendingFinSlotKey, ColdPendingFinalize](comparePendingFinSlotKey),
+		pendingFinItems:  newMemOrderedMVCC[queue.ItemKey, ColdPendingFinalize](compareItemKey),
+		pendingFinScopes: newMemOrderedMVCC[coldPendingFinScopeKey, ColdPendingFinalize](comparePendingFinScopeKey),
+		cutBindings:      make(map[uint64]ColdCheckpointCutBinding),
 	}
 	out.maxWritten = binary.LittleEndian.Uint64(payload[off : off+8])
 	off += 8

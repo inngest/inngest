@@ -1365,8 +1365,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			found bool
 		)
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-			ins, found = qTbl.InspectBucket(req.Pointer)
-			return nil
+			var bErr error
+			ins, found, bErr = qTbl.InspectBucketErr(req.Pointer)
+			return bErr
 		})
 		if err = recheckRead(ms, termBefore, err); err != nil {
 			ins = stqueue.BucketInspection{}

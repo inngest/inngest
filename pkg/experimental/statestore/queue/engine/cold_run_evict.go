@@ -28,22 +28,13 @@ const (
 	maxRunOwnerSeqlockRetries     = 8
 )
 
-func abortedViewSig(aborted []EpochRange) uint64 {
-	h := uint64(0x9e3779b97f4a7c15) ^ uint64(len(aborted))
-	for _, r := range aborted {
-		h = digestMix(h ^ r.From)
-		h = digestMix(h + r.To*0xff51afd7ed558ccd)
-	}
-	return h
-}
-
 func coldRunDeleteKeysApproxBytes(k *ColdRunDeleteKeys) int64 {
 	return int64(len(k.Runs))*16 +
 		int64(len(k.SingletonLocks))*48 +
 		int64(len(k.Items))*32 +
 		int64(len(k.Ptrs))*32 +
 		int64(len(k.ScopeTS))*40 +
-		int64(len(k.PendingFinalizes))*24
+		int64(len(k.PendingFinalizes))*40
 }
 
 var errColdRunWideCancelActive = errors.New("statestore/queue: wide cold cancel in progress")
@@ -141,7 +132,7 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 	for _, b := range t.pendingRunIdxDeletes {
 		if b.retireEpoch <= cutEpoch {
 			if err := t.coldIdx.DeleteRunKeys(b.retireEpoch, b.keys); err != nil {
-				t.recordColdIdxRetryErr(err)
+				t.recordColdIdxErr(err)
 				t.pendingRunIdxDeletes[writeIdx] = b
 				retainedBytes += b.approxBytes
 				writeIdx++
@@ -185,7 +176,8 @@ func (t *Table) evictEligibleColdRunsUnderColdGateLocked(batchSize int) (int, er
 			if t.closed.Load() || t.partialApplyLSNAtomic.Load() != 0 {
 				break
 			}
-			n, scanned, curSlots, err := t.evictOneColdRunBatchUnderColdGateLocked(batchSize-totalEvicted, slotBudget-slotsScanned)
+			chunkScan := min(slotBudget-slotsScanned, coldRunSampleMaxSlotsPerLock)
+			n, scanned, curSlots, err := t.evictOneColdRunBatchUnderColdGateLocked(batchSize-totalEvicted, chunkScan)
 			totalEvicted += n
 			slotsScanned += scanned
 			if err != nil {
@@ -193,6 +185,9 @@ func (t *Table) evictEligibleColdRunsUnderColdGateLocked(batchSize int) (int, er
 			}
 			if curSlots == 0 || scanned == 0 {
 				break
+			}
+			if curSlots < slotBudget {
+				slotBudget = curSlots
 			}
 		}
 		return totalEvicted, nil
@@ -208,7 +203,8 @@ func (t *Table) evictEligibleColdRunsUnderColdGateLocked(batchSize int) (int, er
 		if t.closed.Load() || t.partialApplyLSNAtomic.Load() != 0 {
 			break
 		}
-		n, scanned, curSlots, err := t.evictOneColdRunBatchUnderColdGateLocked(chunk, totalSlots-slotsScanned)
+		chunkScan := min(totalSlots-slotsScanned, coldRunSampleMaxSlotsPerLock)
+		n, scanned, curSlots, err := t.evictOneColdRunBatchUnderColdGateLocked(chunk, chunkScan)
 		totalEvicted += n
 		slotsScanned += scanned
 		if err != nil {
@@ -216,6 +212,9 @@ func (t *Table) evictEligibleColdRunsUnderColdGateLocked(batchSize int) (int, er
 		}
 		if curSlots == 0 || scanned == 0 {
 			break
+		}
+		if curSlots < totalSlots {
+			totalSlots = curSlots
 		}
 	}
 	return totalEvicted, nil
@@ -225,7 +224,10 @@ func (t *Table) evictOneColdRunBatchUnderColdGateLocked(limit, maxSlotScan int) 
 	if !t.coldRunEvictionEnabled || t.coldIdx == nil || t.closed.Load() || t.partialApplyLSNAtomic.Load() != 0 || limit <= 0 {
 		return 0, 0, 0, nil
 	}
-	// Step 1: sample lightweight {GroupID, Rev} refs under runs.mu.RLock() alone.
+	if maxSlotScan <= 0 || maxSlotScan > coldRunSampleMaxSlotsPerLock {
+		maxSlotScan = coldRunSampleMaxSlotsPerLock
+	}
+	// Step 1: sample lightweight {GroupID, Rev} refs under a bounded runs.mu.RLock() chunk.
 	refs, scanned, total := t.runs.sampleEvictableRunRefs(limit, maxSlotScan)
 	if len(refs) == 0 {
 		return 0, scanned, total, nil
@@ -349,6 +351,9 @@ func (t *Table) hydrateColdRunsUnderColdGateLocked(runGIDs [][16]byte, pendingFi
 		retirePending = append(retirePending, ColdPendingFinalizeKey{
 			EnqueueLSN: pf.EnqueueLSN,
 			GroupID:    pf.GroupID,
+			ScopeL4:    pf.Scope.L4,
+			AtMS:       pf.AtMS,
+			HasAtMS:    true,
 		})
 	}
 
@@ -445,8 +450,8 @@ func (t *Table) hydrateColdRunsUnderColdGateLocked(runGIDs [][16]byte, pendingFi
 
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishStagedEpochLocked(stageEp)
-	if len(retirePending) > 0 {
-		t.coldPendingFinMutSeq++
+	for _, pk := range retirePending {
+		t.noteColdPendingFinKeyMutLocked(pk)
 	}
 	hydratedRuns, evictedRuns := t.runs.hydrateEvictedRunsWithPending(coldRuns, true)
 	for _, pf := range coldPendingFins {
@@ -623,7 +628,15 @@ func (t *Table) spillOnePendingFinalizeBatchUnderColdGateLocked(startGID [16]byt
 
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishStagedEpochLocked(stageEp)
-	t.coldPendingFinMutSeq++
+	for i := range pfs {
+		t.noteColdPendingFinKeyMutLocked(ColdPendingFinalizeKey{
+			EnqueueLSN: pfs[i].EnqueueLSN,
+			GroupID:    pfs[i].GroupID,
+			ScopeL4:    pfs[i].Scope.L4,
+			AtMS:       pfs[i].AtMS,
+			HasAtMS:    true,
+		})
+	}
 	t.evictedPendingFinCount.Add(int64(len(cands)))
 	t.evictedRunCount.Add(int64(len(cands)))
 	evicted, evictedRuns := t.runs.evictFinalizingRunsBatchIfRevMatches(cands)
@@ -676,29 +689,30 @@ func (t *Table) materializeColdPendingFinalizes(maxBatch int, nowMS int64, antiS
 	}
 
 	baseView := t.coldRunWriteViewLocked()
-	viewSig := abortedViewSig(baseView.Aborted)
+	pruneGen := t.coldIdxAbortedPruneGen
 	cur := t.coldPendingFinCursor
 	if cur.hasCursor && cur.hasEpochCursor {
-		if cur.viewAbortedSig == viewSig &&
-			baseView.MaxValidEpoch >= cur.viewMaxValid &&
-			cur.viewPendingFinMutSeq == t.coldPendingFinMutSeq {
-			// Unrelated epochs advanced MaxValidEpoch without adding aborted
-			// ranges or mutating any 'f' key. Versions at epochs < beforeEpoch
-			// are unchanged, so keep the mid-key epoch cursor intact to avoid
-			// restarting or livelocking on deep aborted stacks.
+		if baseView.MaxValidEpoch >= cur.viewMaxValid &&
+			!cur.currentKeyMutated &&
+			cur.abortedPruneGen == pruneGen {
+			// Unrelated epochs (committed or newly aborted > cur.viewMaxValid)
+			// and unrelated 'f' writes or retirements cannot alter any version
+			// at epochs < beforeEpoch on this unfinished logical key, so keep
+			// the mid-key epoch cursor intact to avoid restarting or livelocking
+			// on deep aborted stacks.
 			cur.viewMaxValid = baseView.MaxValidEpoch
 		} else {
-			// An 'f' mutation or aborted-set change invalidated the mid-key
-			// epoch cursor. Rewind to the last completed logical key rather
-			// than dropping hasEpochCursor on the unfinished key (which would
-			// turn an inclusive resume into an exclusive skip).
+			// The unfinished logical key itself was mutated, MaxValidEpoch
+			// regressed, or aborted epochs were pruned. Rewind to the last
+			// completed logical key rather than dropping hasEpochCursor on the
+			// unfinished key (which would turn an inclusive resume into an
+			// exclusive skip).
 			cur = coldPendingFinalizeScanCursor{
-				hasCursor:            cur.prevCompletedHasCursor,
-				afterEnqueueLSN:      cur.prevCompletedLSN,
-				afterGroupID:         cur.prevCompletedGID,
-				viewMaxValid:         baseView.MaxValidEpoch,
-				viewAbortedSig:       viewSig,
-				viewPendingFinMutSeq: t.coldPendingFinMutSeq,
+				hasCursor:       cur.prevCompletedHasCursor,
+				afterEnqueueLSN: cur.prevCompletedLSN,
+				afterGroupID:    cur.prevCompletedGID,
+				viewMaxValid:    baseView.MaxValidEpoch,
+				abortedPruneGen: pruneGen,
 			}
 		}
 	}
@@ -731,6 +745,7 @@ scanLoop:
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return 0, queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return 0, err
 		}
 		remainingPhys -= res.PhysicalKeysExamined
@@ -739,12 +754,11 @@ scanLoop:
 			for i, pf := range res.Entries {
 				if wrapped && comparePendingFinSlot(pf.EnqueueLSN, pf.GroupID, startLSN, startGID) > 0 {
 					nextCursor = coldPendingFinalizeScanCursor{
-						hasCursor:            true,
-						afterEnqueueLSN:      startLSN,
-						afterGroupID:         startGID,
-						viewMaxValid:         baseView.MaxValidEpoch,
-						viewAbortedSig:       viewSig,
-						viewPendingFinMutSeq: t.coldPendingFinMutSeq,
+						hasCursor:       true,
+						afterEnqueueLSN: startLSN,
+						afterGroupID:    startGID,
+						viewMaxValid:    baseView.MaxValidEpoch,
+						abortedPruneGen: pruneGen,
 					}
 					break scanLoop
 				}
@@ -754,12 +768,11 @@ scanLoop:
 						nextCursor = coldPendingFinalizeScanCursor{}
 					} else {
 						nextCursor = coldPendingFinalizeScanCursor{
-							hasCursor:            true,
-							afterEnqueueLSN:      pf.EnqueueLSN,
-							afterGroupID:         pf.GroupID,
-							viewMaxValid:         baseView.MaxValidEpoch,
-							viewAbortedSig:       viewSig,
-							viewPendingFinMutSeq: t.coldPendingFinMutSeq,
+							hasCursor:       true,
+							afterEnqueueLSN: pf.EnqueueLSN,
+							afterGroupID:    pf.GroupID,
+							viewMaxValid:    baseView.MaxValidEpoch,
+							abortedPruneGen: pruneGen,
 						}
 					}
 					break scanLoop
@@ -769,12 +782,11 @@ scanLoop:
 			for i, pf := range res.Entries {
 				if wrapped && comparePendingFinSlot(pf.EnqueueLSN, pf.GroupID, startLSN, startGID) > 0 {
 					nextCursor = coldPendingFinalizeScanCursor{
-						hasCursor:            true,
-						afterEnqueueLSN:      startLSN,
-						afterGroupID:         startGID,
-						viewMaxValid:         baseView.MaxValidEpoch,
-						viewAbortedSig:       viewSig,
-						viewPendingFinMutSeq: t.coldPendingFinMutSeq,
+						hasCursor:       true,
+						afterEnqueueLSN: startLSN,
+						afterGroupID:    startGID,
+						viewMaxValid:    baseView.MaxValidEpoch,
+						abortedPruneGen: pruneGen,
 					}
 					break scanLoop
 				}
@@ -783,12 +795,11 @@ scanLoop:
 					nextCursor = coldPendingFinalizeScanCursor{}
 				} else {
 					nextCursor = coldPendingFinalizeScanCursor{
-						hasCursor:            true,
-						afterEnqueueLSN:      pf.EnqueueLSN,
-						afterGroupID:         pf.GroupID,
-						viewMaxValid:         baseView.MaxValidEpoch,
-						viewAbortedSig:       viewSig,
-						viewPendingFinMutSeq: t.coldPendingFinMutSeq,
+						hasCursor:       true,
+						afterEnqueueLSN: pf.EnqueueLSN,
+						afterGroupID:    pf.GroupID,
+						viewMaxValid:    baseView.MaxValidEpoch,
+						abortedPruneGen: pruneGen,
 					}
 				}
 				if len(entries) >= maxBatch {
@@ -830,8 +841,7 @@ scanLoop:
 				prevCompletedLSN:       prevLSN,
 				prevCompletedGID:       prevGID,
 				viewMaxValid:           baseView.MaxValidEpoch,
-				viewAbortedSig:         viewSig,
-				viewPendingFinMutSeq:   t.coldPendingFinMutSeq,
+				abortedPruneGen:        pruneGen,
 			}
 			nextCursor = cur
 			continue
@@ -858,9 +868,16 @@ scanLoop:
 		retirePending[i] = ColdPendingFinalizeKey{
 			EnqueueLSN: pf.EnqueueLSN,
 			GroupID:    pf.GroupID,
+			ScopeL4:    pf.Scope.L4,
+			AtMS:       pf.AtMS,
+			HasAtMS:    true,
 		}
 		meta, ok, err := t.coldIdx.GetColdRun(pf.GroupID, baseView.MaxValidEpoch, baseView.Aborted)
 		if err != nil {
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return 0, queue.ErrClosed
+			}
+			t.recordColdIdxErr(err)
 			return 0, err
 		}
 		if ok {
@@ -877,6 +894,10 @@ scanLoop:
 		RetirePendingFinalizes: retirePending,
 	}); err != nil {
 		t.abortStagedEpochLocked(stageEp)
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return 0, queue.ErrClosed
+		}
+		t.recordColdIdxErr(err)
 		return 0, err
 	}
 
@@ -951,7 +972,9 @@ scanLoop:
 
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishStagedEpochLocked(stageEp)
-	t.coldPendingFinMutSeq++
+	for _, pk := range retirePending {
+		t.noteColdPendingFinKeyMutLocked(pk)
+	}
 	_, evictedRuns := t.runs.hydrateEvictedRunsWithPending(coldRuns, false)
 	t.evictedRunCount.Store(evictedRuns)
 	t.evictedPendingFinCount.Add(-int64(len(entries)))
@@ -975,7 +998,6 @@ scanLoop:
 	t.endRunOwnerSeqLocked(runSeqEntered)
 	t.unlockCommit()
 
-	nextCursor.viewPendingFinMutSeq = t.coldPendingFinMutSeq
 	t.coldPendingFinCursor = nextCursor
 	t.recordPendingRunIdxDeletesLocked(stageEp, delKeys)
 	return materialized, firstInsErr
@@ -1037,6 +1059,7 @@ func (t *Table) readColdSingletonWithSeqlock(scopeL4, keyHash [16]byte) ([16]byt
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return [16]byte{}, false, queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return [16]byte{}, false, err
 		}
 		if t.runOwnerSeq.Load() == seq1 {
@@ -1054,8 +1077,11 @@ func (t *Table) readColdSingletonWithSeqlock(scopeL4, keyHash [16]byte) ([16]byt
 	}
 	maxValid, aborted := t.coldIdxReadState()
 	gid, ok, err := t.coldIdx.GetColdSingletonLock(scopeL4, keyHash, maxValid, aborted)
-	if err != nil && t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
-		return [16]byte{}, false, queue.ErrClosed
+	if err != nil {
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return [16]byte{}, false, queue.ErrClosed
+		}
+		t.recordColdIdxErr(err)
 	}
 	return gid, ok, err
 }
@@ -1093,6 +1119,7 @@ func (t *Table) inspectRunWithSeqlock(scopeL4, groupID [16]byte) (queue.InspectR
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return queue.InspectRunResp{}, false, queue.ScopePath{}, queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return queue.InspectRunResp{}, false, queue.ScopePath{}, err
 		}
 		if t.runOwnerSeq.Load() != seq1 {
@@ -1122,6 +1149,7 @@ func (t *Table) inspectRunWithSeqlock(scopeL4, groupID [16]byte) (queue.InspectR
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return queue.InspectRunResp{}, false, queue.ScopePath{}, queue.ErrClosed
 		}
+		t.recordColdIdxErr(err)
 		return queue.InspectRunResp{}, false, queue.ScopePath{}, err
 	}
 	if !ok || (scopeL4 != zero && meta.Scope.L4 != scopeL4) {
@@ -1166,6 +1194,7 @@ func (t *Table) lookupColdPendingFinalizeByItemKeyWithSeqlock(itemKey queue.Item
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return PendingFinalizeEntry{}, false, queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return PendingFinalizeEntry{}, false, err
 		}
 		if t.runOwnerSeq.Load() != seq1 {
@@ -1195,6 +1224,7 @@ func (t *Table) lookupColdPendingFinalizeByItemKeyWithSeqlock(itemKey queue.Item
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return PendingFinalizeEntry{}, false, queue.ErrClosed
 		}
+		t.recordColdIdxErr(err)
 		return PendingFinalizeEntry{}, false, err
 	}
 	if !ok {
@@ -1240,6 +1270,7 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return err
 		}
 		if hasOwner && owner != groupID {
@@ -1255,6 +1286,7 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 				if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
 					return queue.ErrClosed
 				}
+				t.recordColdIdxErr(rErr)
 				return rErr
 			}
 			if hasRun {
@@ -1290,6 +1322,7 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return queue.ErrClosed
 		}
+		t.recordColdIdxErr(err)
 		return err
 	}
 	if hasOwner && owner != groupID {
@@ -1301,6 +1334,7 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 			if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
 				return queue.ErrClosed
 			}
+			t.recordColdIdxErr(rErr)
 			return rErr
 		}
 		if hasRun {
@@ -1345,6 +1379,7 @@ func (t *Table) checkCommitLeaseColdAt(ackItem queue.ItemKey, ackGroupID [16]byt
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return err
 		}
 		if hasAckRun && ackMeta.NormalJobs == 1 {
@@ -1378,6 +1413,7 @@ func (t *Table) checkCommitLeaseColdAt(ackItem queue.ItemKey, ackGroupID [16]byt
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return err
 		}
 		if hasOwner && owner != s.GroupID && !(ackReleasesLock && lk == ackReleasedLK && owner == ackGroupID) {
@@ -1389,6 +1425,7 @@ func (t *Table) checkCommitLeaseColdAt(ackItem queue.ItemKey, ackGroupID [16]byt
 				if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
 					return queue.ErrClosed
 				}
+				t.recordColdIdxErr(rErr)
 				return rErr
 			}
 			if hasRun {
@@ -1477,6 +1514,7 @@ func (t *Table) listAllColdRuns(maxValid uint64, aborted []EpochRange) ([]ColdRu
 			MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
 		}, maxValid, aborted)
 		if err != nil {
+			t.recordColdIdxErr(err)
 			return nil, err
 		}
 		out = append(out, res.Runs...)
@@ -1514,6 +1552,7 @@ func (t *Table) listAllColdPendingFinalizes(maxValid uint64, aborted []EpochRang
 			MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
 		}, maxValid, aborted)
 		if err != nil {
+			t.recordColdIdxErr(err)
 			return nil, err
 		}
 		out = append(out, res.Entries...)
@@ -1936,6 +1975,11 @@ func (t *Table) wrapApplyColdIdxReadErr(err error) error {
 	if errors.Is(err, ErrColdIndexClosed) || errors.Is(err, queue.ErrClosed) || errors.Is(err, errTransientColdIdxRead) {
 		return err
 	}
+	if isFatalColdStorageErr(err) {
+		t.recordColdIdxFatalErr(err)
+		return err
+	}
+	t.recordColdIdxErr(err)
 	return fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 }
 
@@ -2009,15 +2053,17 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 	}
 
 	var (
-		hasCursor      bool
-		afterTS        int64
-		afterGID       [16]byte
-		hasEpochCursor bool
-		beforeEpoch    uint64
-		totalDelta             coldRunCancelDelta
-		retiredDelKeys         ColdRunDeleteKeys
-		retiredDelKeysOverflow bool
-		ptrHash                = m.Pointer.PointerHash()
+		hasCursor               bool
+		afterTS                 int64
+		afterGID                [16]byte
+		hasEpochCursor          bool
+		beforeEpoch             uint64
+		totalDelta              coldRunCancelDelta
+		retiredDelKeys          ColdRunDeleteKeys
+		retiredDelKeysOverflow  bool
+		wideCancelMutatedCurKey bool
+		wideCancelMatchedKey    ColdPendingFinalizeKey
+		ptrHash                 = m.Pointer.PointerHash()
 	)
 
 	// Bounded chunk loop strictly OFF cmu.
@@ -2179,6 +2225,19 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 					New:                next,
 				})
 				batch.PendingFinalizes = append(batch.PendingFinalizes, pf)
+				if t.coldPendingFinCursor.hasCursor &&
+					t.coldPendingFinCursor.hasEpochCursor &&
+					t.coldPendingFinCursor.afterEnqueueLSN == pf.EnqueueLSN &&
+					t.coldPendingFinCursor.afterGroupID == pf.GroupID {
+					wideCancelMutatedCurKey = true
+					wideCancelMatchedKey = ColdPendingFinalizeKey{
+						EnqueueLSN: pf.EnqueueLSN,
+						GroupID:    pf.GroupID,
+						ScopeL4:    pf.Scope.L4,
+						AtMS:       pf.AtMS,
+						HasAtMS:    true,
+					}
+				}
 				nextDigest := coldRunDigest(&next)
 				totalDelta.DigestDelta.sub(oldDigest)
 				totalDelta.DigestDelta.add(nextDigest)
@@ -2254,7 +2313,9 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 	t.runs.applyColdRunCancelDelta(totalDelta)
 	t.evictedRunCount.Store(t.runs.evictedRunCountVal())
 	if totalDelta.PendingFinDelta != 0 {
-		t.coldPendingFinMutSeq++
+		if wideCancelMutatedCurKey {
+			t.noteColdPendingFinKeyMutLocked(wideCancelMatchedKey)
+		}
 		t.evictedPendingFinCount.Add(totalDelta.PendingFinDelta)
 	}
 	if totalDelta.VersionWriteCount > 0 {
@@ -2367,6 +2428,9 @@ func mergeSingletonSnapshots(resident []SingletonSnapshotEntry, evicted []ColdRu
 			GroupID: m.GroupID,
 			Items:   items,
 		})
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if c := bytes.Compare(out[i].ScopeL4[:], out[j].ScopeL4[:]); c != 0 {

@@ -428,8 +428,21 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 
 	// Materialize pending finalize jobs before inspecting an empty or sparse
 	// FinalizePointer so explicit ClaimBatch(FinalizePointer) drains smoothly.
+	var materializeTransientErr error
 	if queue.IsFinalizePointer(req.Pointer) && t.HasMaterializablePendingFinalizes() {
-		_, _ = t.MaterializePendingFinalizes(max(req.MaxItems, 64))
+		_, mErr := t.MaterializePendingFinalizes(max(req.MaxItems, 64))
+		if mErr != nil {
+			if isFatalColdStorageErr(mErr) ||
+				errors.Is(mErr, queue.ErrClosed) ||
+				errors.Is(mErr, context.Canceled) ||
+				errors.Is(mErr, context.DeadlineExceeded) {
+				return queue.ClaimBatchResp{}, mErr
+			}
+			if isRetryableColdIdxErr(mErr) {
+				t.recordColdIdxRetryErr(mErr)
+				materializeTransientErr = mErr
+			}
+		}
 	}
 
 	// 0. On-demand hydration and eviction pin for evicted or unhydrated-delta
@@ -563,6 +576,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		ps = st.ptrs[req.Pointer]
 		if ps == nil {
 			st.mu.Unlock()
+			if materializeTransientErr != nil && t.evictedPendingFinCount.Load() > 0 {
+				return queue.ClaimBatchResp{}, materializeTransientErr
+			}
 			return queue.ClaimBatchResp{}, nil
 		}
 
@@ -660,11 +676,15 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	}
 
 	if len(due) == 0 {
-		resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
+		backlog := ps.backlog()
+		resp := queue.ClaimBatchResp{RemainingCount: backlog}
 		if minAt, ok := ps.minHotOrColdAtMS(); ok {
 			resp.NextAtMS = minAt
 		}
 		st.mu.Unlock()
+		if materializeTransientErr != nil && t.evictedPendingFinCount.Load() > 0 {
+			return queue.ClaimBatchResp{}, materializeTransientErr
+		}
 		return resp, nil
 	}
 

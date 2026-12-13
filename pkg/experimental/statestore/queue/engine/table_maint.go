@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"math"
 	"sync/atomic"
 
@@ -327,25 +326,28 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		t.l0.CompactIfSparse()
 		t.arena.ReclaimEmptySlabs(16)
 	}
-	if t.HasMaterializablePendingFinalizes() {
-		_, _ = t.MaterializePendingFinalizes(256)
-	}
-	if t.cold == nil && t.coldIdx == nil {
-		return ColdMaintStats{
-			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),
-		}, nil
-	}
-
-	var stats ColdMaintStats
-	var allDelKeys []ColdIndexDeleteKey
-	var allEvents []queue.ReadyEvent
 	var firstErr error
-	var maintErr error
 	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	if t.HasMaterializablePendingFinalizes() {
+		if _, mErr := t.MaterializePendingFinalizes(256); mErr != nil {
+			t.recordColdIdxErr(mErr)
+			recordErr(mErr)
+		}
+	}
+	if t.cold == nil && t.coldIdx == nil {
+		return ColdMaintStats{
+			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),
+		}, firstErr
+	}
+
+	var stats ColdMaintStats
+	var allDelKeys []ColdIndexDeleteKey
+	var allEvents []queue.ReadyEvent
+	var maintErr error
 	recordMaintErr := func(err error) {
 		if err != nil {
 			t.recordColdMaintErr(err)
@@ -834,9 +836,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				}, maxValid, aborted)
 				if lErr != nil {
 					recordErr(lErr)
-					if !(t.closed.Load() && errors.Is(lErr, ErrColdIndexClosed)) {
-						t.recordColdIdxRetryErr(lErr)
-					}
+					t.recordColdIdxErr(lErr)
 				} else {
 					var stepErr error
 					for _, pm := range metas {
@@ -900,9 +900,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			if t.evictedShallowSweepReadyToFlush {
 				if flushErr := t.coldIdx.Flush(ctx); flushErr != nil {
 					recordErr(flushErr)
-					if !(t.closed.Load() && errors.Is(flushErr, ErrColdIndexClosed)) {
-						t.recordColdIdxRetryErr(flushErr)
-					}
+					t.recordColdIdxErr(flushErr)
 				} else {
 					if t.evictedShallowPtrCount.Load() == 0 {
 						if t.unscrubbedDropLSN.Load() == 0 && !t.hasPendingColdOps.Load() && !t.hasPendingIdxDeletes.Load() {
@@ -929,15 +927,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		if t.coldRunEvictionEnabled {
 			if _, evErr := t.evictEligibleColdRunsUnderColdGateLocked(t.coldRunEvictBatchSize); evErr != nil {
 				recordErr(evErr)
-				if !(t.closed.Load() && errors.Is(evErr, ErrColdIndexClosed)) {
-					t.recordColdIdxRetryErr(evErr)
-				}
+				t.recordColdIdxErr(evErr)
 			}
 			if _, spErr := t.spillPendingFinalizesUnderColdGateLocked(t.coldRunEvictBatchSize); spErr != nil {
 				recordErr(spErr)
-				if !(t.closed.Load() && errors.Is(spErr, ErrColdIndexClosed)) {
-					t.recordColdIdxRetryErr(spErr)
-				}
+				t.recordColdIdxErr(spErr)
 			}
 		}
 		if cEp := t.committedSpillEpoch.Load(); cEp > 0 {
@@ -964,6 +958,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		maxEp := max(t.currentSpillEpoch.Load(), t.maxStagedEpoch)
 		if maxEp > 0 {
 			t.setColdIdxAborted([]EpochRange{{From: 1, To: maxEp}})
+			t.coldIdxAbortedPruneGen++
 			nextEp := t.allocStagedEpochLocked()
 			t.setCurrentSpillEpoch(nextEp)
 		}
@@ -1087,9 +1082,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			)
 			if sErr != nil {
 				recordErr(sErr)
-				if !(t.closed.Load() && errors.Is(sErr, ErrColdIndexClosed)) {
-					t.recordColdIdxRetryErr(sErr)
-				}
+				t.recordColdIdxErr(sErr)
 			} else {
 				stats.ColdIdxScrubbedKeys += sStats.Deleted
 				if sStats.Done {
@@ -1099,9 +1092,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					// of durable key reclamation.
 					if flushErr := t.coldIdx.Flush(ctx); flushErr != nil {
 						recordErr(flushErr)
-						if !(t.closed.Load() && errors.Is(flushErr, ErrColdIndexClosed)) {
-							t.recordColdIdxRetryErr(flushErr)
-						}
+						t.recordColdIdxErr(flushErr)
 					} else {
 						if t.coldScrubTargetDropLSN > 0 && !t.coldScrubDeferred {
 							t.unscrubbedDropLSN.CompareAndSwap(t.coldScrubTargetDropLSN, 0)

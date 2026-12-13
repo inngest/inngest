@@ -725,8 +725,8 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	} else if len(toFinalize) > 0 {
 		t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 	}
-	if freedFinalizeSlot && t.pendingFinalizes.Len() > 0 {
-		_, _ = t.materializePendingFinalizesLocked(16)
+	if freedFinalizeSlot {
+		t.afterFinalizeSlotFreedLocked(16)
 	}
 	return true, ptr, keptHandle, keptEncLen, nil
 }

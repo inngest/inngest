@@ -47,8 +47,9 @@ const (
 	coldIdxPrefixReadyPtr       byte = 's' // 0x73
 	coldIdxPrefixRun            byte = 't' // 0x74
 	coldIdxPrefixRunItem        byte = 'u' // 0x75
-	coldIdxPrefixRunPtr         byte = 'v' // 0x76
-	coldIdxPrefixRunScopeTS     byte = 'w' // 0x77
+	coldIdxPrefixRunPtr          byte = 'v' // 0x76
+	coldIdxPrefixRunScopeTS      byte = 'w' // 0x77
+	coldIdxPrefixPendingFinScope byte = 'x' // 0x78
 
 	coldIdxPrefixLen               = 1 + 16                  // 17 B: prefix byte + 16-byte hash/scope
 	coldIdxSingletonPrefixLen      = 1 + 16 + 16             // 33 B: 'l' + ScopeL4 + KeyHash
@@ -64,8 +65,9 @@ const (
 	coldIdxRunItemKeyLen           = 1 + 16 + 8              // 25 B: 'u' + ItemIDHash + ^SpillEpoch
 	coldIdxRunPtrKeyLen            = 1 + 16 + 16 + 8         // 41 B: 'v' + PointerHash + GroupID + ^SpillEpoch
 	coldIdxRunScopeTSKeyLen        = 1 + 16 + 8 + 16 + 8     // 49 B: 'w' + ScopeL4 + orderInt64(GroupTS) + GroupID + ^SpillEpoch
-	coldIdxPendingFinKeyLen        = 1 + 8 + 16 + 8          // 33 B: 'f' + orderUint64(EnqueueLSN) + GroupID + ^SpillEpoch
-	coldIdxPendingFinItemKeyLen    = 1 + 16 + 8              // 25 B: 'k' + FinalizeItemKey + ^SpillEpoch
+	coldIdxPendingFinKeyLen         = 1 + 8 + 16 + 8          // 33 B: 'f' + orderUint64(EnqueueLSN) + GroupID + ^SpillEpoch
+	coldIdxPendingFinItemKeyLen     = 1 + 16 + 8              // 25 B: 'k' + FinalizeItemKey + ^SpillEpoch
+	coldIdxPendingFinScopeKeyLen    = 1 + 16 + 8 + 16 + 8 + 8 // 57 B: 'x' + ScopeL4 + orderInt64(AtMS) + FinalizeItemKey + orderUint64(EnqueueLSN) + ^SpillEpoch
 	coldIdxItemValFixedLen         = 74                      // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
 	coldIdxItemValMutLSNOff        = 48
 	coldIdxGroupValLen             = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
@@ -125,7 +127,8 @@ func isColdIdxPrefixedKey(prefix byte) bool {
 		prefix == coldIdxPrefixRunItem ||
 		prefix == coldIdxPrefixRunPtr ||
 		prefix == coldIdxPrefixRunScopeTS ||
-		prefix == coldIdxPrefixPendingFinItem
+		prefix == coldIdxPrefixPendingFinItem ||
+		prefix == coldIdxPrefixPendingFinScope
 }
 
 var (
@@ -136,7 +139,7 @@ var (
 )
 
 // coldIndexComparer configures Pebble ("statestore.queue.coldidx.run/v1") with:
-//   - 17-byte prefix Split for 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', and 'k'
+//   - 17-byte prefix Split for 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', 'k', and 'x'
 //   - 33-byte prefix Split for 'l' ('l' + ScopeL4 + KeyHash)
 //   - full-key Split (len(key)) for range-scanned / metadata prefixes ('r', 'f', 'b', 'm')
 var coldIndexComparer = &pebble.Comparer{
@@ -1240,7 +1243,7 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 	deletedInBatch := 0
 
 	scrubPhase := func(phase uint8) (bool, error) {
-		if phase >= coldIdxScrubPhaseRun && phase <= coldIdxScrubPhasePendingFinItem {
+		if phase >= coldIdxScrubPhaseRun && phase <= coldIdxScrubPhasePendingFinScope {
 			hitBudget, newNextKey, delCount, err := scrubPebbleRunPhase(ctx, db, b, phase, nextKey, maxKeys, maxEpoch, aborted, &stats)
 			if err != nil {
 				return false, err

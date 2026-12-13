@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
@@ -833,8 +834,15 @@ func compareRunScopeTSKey(a, b ColdRunScopeTSKey) int {
 	return compareRunScopeTSSlot(a.GroupTS, a.GroupID, b.GroupTS, b.GroupID)
 }
 
-func comparePendingFinKey(a, b ColdPendingFinalizeKey) int {
+func comparePendingFinSlotKey(a, b coldPendingFinSlotKey) int {
 	return comparePendingFinSlot(a.EnqueueLSN, a.GroupID, b.EnqueueLSN, b.GroupID)
+}
+
+func comparePendingFinScopeKey(a, b coldPendingFinScopeKey) int {
+	if c := bytes.Compare(a.ScopeL4[:], b.ScopeL4[:]); c != 0 {
+		return c
+	}
+	return comparePendingFinScopeSlot(a.AtMS, a.ItemIDHash, a.EnqueueLSN, b.AtMS, b.ItemIDHash, b.EnqueueLSN)
 }
 
 func (m *MemColdIndex) resetRunIndexesLocked() {
@@ -843,8 +851,9 @@ func (m *MemColdIndex) resetRunIndexesLocked() {
 	m.runItems = newMemOrderedMVCC[queue.ItemKey, [16]byte](compareItemKey)
 	m.runPtrs = newMemOrderedMVCC[ColdRunPtrKey, struct{}](compareRunPtrKey)
 	m.runScopeTS = newMemOrderedMVCC[ColdRunScopeTSKey, struct{}](compareRunScopeTSKey)
-	m.pendingFins = newMemOrderedMVCC[ColdPendingFinalizeKey, ColdPendingFinalize](comparePendingFinKey)
+	m.pendingFins = newMemOrderedMVCC[coldPendingFinSlotKey, ColdPendingFinalize](comparePendingFinSlotKey)
 	m.pendingFinItems = newMemOrderedMVCC[queue.ItemKey, ColdPendingFinalize](compareItemKey)
+	m.pendingFinScopes = newMemOrderedMVCC[coldPendingFinScopeKey, ColdPendingFinalize](comparePendingFinScopeKey)
 }
 
 func (m *MemColdIndex) clearRunIndexesLocked() {
@@ -853,8 +862,9 @@ func (m *MemColdIndex) clearRunIndexesLocked() {
 	m.runItems = memOrderedMVCC[queue.ItemKey, [16]byte]{}
 	m.runPtrs = memOrderedMVCC[ColdRunPtrKey, struct{}]{}
 	m.runScopeTS = memOrderedMVCC[ColdRunScopeTSKey, struct{}]{}
-	m.pendingFins = memOrderedMVCC[ColdPendingFinalizeKey, ColdPendingFinalize]{}
+	m.pendingFins = memOrderedMVCC[coldPendingFinSlotKey, ColdPendingFinalize]{}
 	m.pendingFinItems = memOrderedMVCC[queue.ItemKey, ColdPendingFinalize]{}
+	m.pendingFinScopes = memOrderedMVCC[coldPendingFinScopeKey, ColdPendingFinalize]{}
 }
 
 func (m *MemColdIndex) prepareRunBatchLocked(spillEpoch uint64, batch *ColdSpillBatch) (*coldRunBatchPlan, error) {
@@ -904,11 +914,14 @@ func (m *MemColdIndex) prepareRunBatchLocked(spillEpoch uint64, batch *ColdSpill
 		hasInterveningScopeTS: func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
 			return m.runScopeTS.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
 		},
-		hasInterveningFin: func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+		hasInterveningFin: func(key coldPendingFinSlotKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
 			return m.pendingFins.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
 		},
 		hasInterveningFinItem: func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
 			return m.pendingFinItems.hasNonAbortedVersionBetween(itemKey, afterEpoch, beforeEpoch, aborted), nil
+		},
+		hasInterveningFinScope: func(key coldPendingFinScopeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error) {
+			return m.pendingFinScopes.hasNonAbortedVersionBetween(key, afterEpoch, beforeEpoch, aborted), nil
 		},
 	}
 
@@ -969,17 +982,30 @@ func (m *MemColdIndex) prepareRunBatchLocked(spillEpoch uint64, batch *ColdSpill
 				return nil, fmt.Errorf("statestore/queue: duplicate write to run scope-ts key at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
 			}
 		}
+		var zero16 [16]byte
 		for i := range plan.livePendingFin {
 			pf := &plan.livePendingFin[i]
-			fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
-			if m.pendingFins.hasEpoch(fk, spillEpoch) || m.pendingFinItems.hasEpoch(queue.FinalizeItemKey(pf.GroupID), spillEpoch) {
+			finItemKey := queue.FinalizeItemKey(pf.GroupID)
+			fk := coldPendingFinSlotKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+			xk := coldPendingFinScopeKey{ScopeL4: pf.Scope.L4, AtMS: pf.AtMS, ItemIDHash: finItemKey, EnqueueLSN: pf.EnqueueLSN}
+			if m.pendingFins.hasEpoch(fk, spillEpoch) ||
+				m.pendingFinItems.hasEpoch(finItemKey, spillEpoch) ||
+				m.pendingFinScopes.hasEpoch(xk, spillEpoch) {
 				return nil, fmt.Errorf("statestore/queue: duplicate write to pending finalize key at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
 			}
 		}
 		for i := range plan.retirePending {
 			pk := plan.retirePending[i]
-			if m.pendingFins.hasEpoch(pk, spillEpoch) || m.pendingFinItems.hasEpoch(queue.FinalizeItemKey(pk.GroupID), spillEpoch) {
+			finItemKey := queue.FinalizeItemKey(pk.GroupID)
+			fk := coldPendingFinSlotKey{EnqueueLSN: pk.EnqueueLSN, GroupID: pk.GroupID}
+			if m.pendingFins.hasEpoch(fk, spillEpoch) || m.pendingFinItems.hasEpoch(finItemKey, spillEpoch) {
 				return nil, fmt.Errorf("statestore/queue: duplicate write to pending finalize key at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+			if pk.ScopeL4 != zero16 && pk.HasAtMS {
+				xk := coldPendingFinScopeKey{ScopeL4: pk.ScopeL4, AtMS: pk.AtMS, ItemIDHash: finItemKey, EnqueueLSN: pk.EnqueueLSN}
+				if m.pendingFinScopes.hasEpoch(xk, spillEpoch) {
+					return nil, fmt.Errorf("statestore/queue: duplicate write to pending finalize key at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
 			}
 		}
 	}
@@ -1025,17 +1051,27 @@ func (m *MemColdIndex) applyRunBatchLocked(spillEpoch uint64, plan *coldRunBatch
 	for i := range plan.retireScopeTS {
 		m.runScopeTS.put(plan.retireScopeTS[i], spillEpoch, struct{}{}, true)
 	}
+	var zero16 [16]byte
 	for i := range plan.livePendingFin {
 		pf := plan.livePendingFin[i]
 		pf.SpillEpoch = spillEpoch
-		fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+		finItemKey := queue.FinalizeItemKey(pf.GroupID)
+		fk := coldPendingFinSlotKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+		xk := coldPendingFinScopeKey{ScopeL4: pf.Scope.L4, AtMS: pf.AtMS, ItemIDHash: finItemKey, EnqueueLSN: pf.EnqueueLSN}
 		m.pendingFins.put(fk, spillEpoch, pf, false)
-		m.pendingFinItems.put(queue.FinalizeItemKey(pf.GroupID), spillEpoch, pf, false)
+		m.pendingFinItems.put(finItemKey, spillEpoch, pf, false)
+		m.pendingFinScopes.put(xk, spillEpoch, pf, false)
 	}
 	for i := range plan.retirePending {
 		pk := plan.retirePending[i]
-		m.pendingFins.put(pk, spillEpoch, ColdPendingFinalize{}, true)
-		m.pendingFinItems.put(queue.FinalizeItemKey(pk.GroupID), spillEpoch, ColdPendingFinalize{}, true)
+		finItemKey := queue.FinalizeItemKey(pk.GroupID)
+		fk := coldPendingFinSlotKey{EnqueueLSN: pk.EnqueueLSN, GroupID: pk.GroupID}
+		m.pendingFins.put(fk, spillEpoch, ColdPendingFinalize{}, true)
+		m.pendingFinItems.put(finItemKey, spillEpoch, ColdPendingFinalize{}, true)
+		if pk.ScopeL4 != zero16 && pk.HasAtMS {
+			xk := coldPendingFinScopeKey{ScopeL4: pk.ScopeL4, AtMS: pk.AtMS, ItemIDHash: finItemKey, EnqueueLSN: pk.EnqueueLSN}
+			m.pendingFinScopes.put(xk, spillEpoch, ColdPendingFinalize{}, true)
+		}
 	}
 }
 
@@ -1117,15 +1153,39 @@ func (m *MemColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKey
 	for _, wk := range keys.ScopeTS {
 		m.runScopeTS.deleteUpTo(wk, maxSpillEpoch)
 	}
+	var zero16 [16]byte
+	var xTargets []coldPendingFinScopeKey
 	for _, fk := range keys.PendingFinalizes {
-		m.pendingFins.deleteUpTo(fk, maxSpillEpoch)
+		if fk.ScopeL4 != zero16 && (fk.HasAtMS || fk.AtMS != 0) {
+			xTargets = append(xTargets, coldPendingFinScopeKey{
+				ScopeL4:    fk.ScopeL4,
+				AtMS:       fk.AtMS,
+				ItemIDHash: queue.FinalizeItemKey(fk.GroupID),
+				EnqueueLSN: fk.EnqueueLSN,
+			})
+		}
+		m.pendingFins.deleteUpTo(coldPendingFinSlotKey{EnqueueLSN: fk.EnqueueLSN, GroupID: fk.GroupID}, maxSpillEpoch)
 	}
 	kTargets := groupPendingFinalizeDeleteTargets(keys.PendingFinalizes)
 	for i := range kTargets {
 		tgt := &kTargets[i]
 		deleteScopedMemVersions(&m.pendingFinItems, tgt.itemKey, maxSpillEpoch, func(pf ColdPendingFinalize) bool {
-			return tgt.matches(pf.EnqueueLSN)
+			if tgt.matches(pf.EnqueueLSN) {
+				if pf.Scope.L4 != zero16 {
+					xTargets = append(xTargets, coldPendingFinScopeKey{
+						ScopeL4:    pf.Scope.L4,
+						AtMS:       pf.AtMS,
+						ItemIDHash: tgt.itemKey,
+						EnqueueLSN: pf.EnqueueLSN,
+					})
+				}
+				return true
+			}
+			return false
 		})
+	}
+	for _, xk := range xTargets {
+		m.pendingFinScopes.deleteUpTo(xk, maxSpillEpoch)
 	}
 	return nil
 }
@@ -1179,7 +1239,7 @@ func (m *MemColdIndex) GetColdPendingFinalize(enqueueLSN uint64, groupID [16]byt
 	if m.closed {
 		return ColdPendingFinalize{}, false, ErrColdIndexClosed
 	}
-	pf, ep, ok := m.pendingFins.resolve(ColdPendingFinalizeKey{EnqueueLSN: enqueueLSN, GroupID: groupID}, maxValidEpoch, aborted)
+	pf, ep, ok := m.pendingFins.resolve(coldPendingFinSlotKey{EnqueueLSN: enqueueLSN, GroupID: groupID}, maxValidEpoch, aborted)
 	if !ok {
 		return ColdPendingFinalize{}, false, nil
 	}
@@ -1663,11 +1723,11 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 	}
 
 	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
-	var kIt memBTreeIter[ColdPendingFinalizeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	var kIt memBTreeIter[coldPendingFinSlotKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
 	kIt.init(m.pendingFins.tree)
 	var hasKey bool
 	if opts.HasCursor {
-		cursorKey := ColdPendingFinalizeKey{EnqueueLSN: opts.AfterEnqueueLSN, GroupID: opts.AfterGroupID}
+		cursorKey := coldPendingFinSlotKey{EnqueueLSN: opts.AfterEnqueueLSN, GroupID: opts.AfterGroupID}
 		if resumingSlotAtEpoch {
 			hasKey = kIt.SeekGE(cursorKey)
 		} else {
@@ -1788,6 +1848,235 @@ func (m *MemColdIndex) ListColdPendingFinalizes(opts ColdPendingFinalizeListOpti
 			hasLastCompleted = true
 			lastCompLSN = k.EnqueueLSN
 			lastCompGID = k.GroupID
+		}
+	}
+	return res, nil
+}
+
+func (m *MemColdIndex) resolvePendingFinFromItemKeyLocked(itemKey queue.ItemKey, enqueueLSN uint64, maxValidEpoch uint64) (ColdPendingFinalize, bool) {
+	if m.pendingFinItems.tree == nil {
+		return ColdPendingFinalize{}, false
+	}
+	vers, ok := m.pendingFinItems.tree.Get(itemKey)
+	if !ok || vers == nil || vers.Len() == 0 {
+		return ColdPendingFinalize{}, false
+	}
+	var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+	vIt.init(vers)
+	for ok := vIt.SeekGE(maxValidEpoch); ok; ok = vIt.Next() {
+		v := vIt.Value()
+		if !v.deleted && v.val.EnqueueLSN == enqueueLSN {
+			return v.val, true
+		}
+	}
+	return ColdPendingFinalize{}, false
+}
+
+// ListColdPendingFinalizesByScope scans 'x' in O(log N + MaxPhysicalKeys) using
+// the B-tree-ordered pendingFinScopes index for opts.Scope.L4 in ascending
+// (AtMS, FinalizeItemKey, EnqueueLSN) order and filters exact Scope (L1..L3).
+func (m *MemColdIndex) ListColdPendingFinalizesByScope(opts ColdPendingFinalizeScopeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error) {
+	if err := validateColdPendingFinalizeScopeListOptions(&opts); err != nil {
+		return ColdPendingFinalizeListResult{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ColdPendingFinalizeListResult{}, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 || m.pendingFinScopes.lenKeys() == 0 {
+		return ColdPendingFinalizeListResult{}, nil
+	}
+
+	var zero16 [16]byte
+	var zeroItem queue.ItemKey
+	afterAtMS := opts.AfterAtMS
+	afterItemKey := opts.AfterItemIDHash
+	afterLSN := opts.AfterEnqueueLSN
+	afterGID := opts.AfterGroupID
+	if opts.HasCursor && !opts.HasAfterAtMS && afterItemKey == zeroItem && afterGID != zero16 {
+		afterItemKey = queue.FinalizeItemKey(afterGID)
+		if pf, found := m.resolvePendingFinFromItemKeyLocked(afterItemKey, afterLSN, maxValidEpoch); found {
+			afterAtMS = pf.AtMS
+		}
+	}
+
+	resumingSlotAtEpoch := opts.HasCursor && opts.HasEpochCursor && opts.BeforeEpoch > 1
+	var kIt memBTreeIter[coldPendingFinScopeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	kIt.init(m.pendingFinScopes.tree)
+	var hasKey bool
+	if opts.HasCursor {
+		cursorKey := coldPendingFinScopeKey{ScopeL4: opts.Scope.L4, AtMS: afterAtMS, ItemIDHash: afterItemKey, EnqueueLSN: afterLSN}
+		if resumingSlotAtEpoch {
+			hasKey = kIt.SeekGE(cursorKey)
+		} else {
+			hasKey = kIt.SeekGT(cursorKey)
+		}
+	} else if opts.HasFromMS {
+		hasKey = kIt.SeekGE(coldPendingFinScopeKey{ScopeL4: opts.Scope.L4, AtMS: opts.FromMS})
+	} else {
+		hasKey = kIt.SeekGE(coldPendingFinScopeKey{ScopeL4: opts.Scope.L4, AtMS: math.MinInt64})
+	}
+
+	maxPhys := opts.MaxPhysicalKeys
+	var (
+		res               ColdPendingFinalizeListResult
+		curAtMS           int64
+		curItemKey        queue.ItemKey
+		curLSN            uint64
+		curGID            [16]byte
+		hasCur            bool
+		resolvedCur       bool
+		lastExaminedEpoch uint64
+		hasLastCompleted  bool
+		lastCompAtMS      int64
+		lastCompItemKey   queue.ItemKey
+		lastCompLSN       uint64
+		lastCompGID       [16]byte
+	)
+	finalizeCursor := func() {
+		if res.HasNextCursor && res.NextAfterGroupID == zero16 && res.NextAfterItemIDHash != zeroItem {
+			if pf, found := m.resolvePendingFinFromItemKeyLocked(res.NextAfterItemIDHash, res.NextAfterEnqueueLSN, maxValidEpoch); found {
+				res.NextAfterGroupID = pf.GroupID
+			}
+		}
+	}
+	setNextCursor := func() {
+		if hasLastCompleted {
+			res.HasNextCursor = true
+			res.NextAfterAtMS = lastCompAtMS
+			res.NextAfterItemIDHash = lastCompItemKey
+			res.NextAfterEnqueueLSN = lastCompLSN
+			res.NextAfterGroupID = lastCompGID
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
+		} else if opts.HasCursor {
+			res.HasNextCursor = true
+			res.NextAfterAtMS = afterAtMS
+			res.NextAfterItemIDHash = afterItemKey
+			res.NextAfterEnqueueLSN = afterLSN
+			res.NextAfterGroupID = afterGID
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
+		}
+		finalizeCursor()
+	}
+
+	for ; hasKey; hasKey = kIt.Next() {
+		k := kIt.Key()
+		if k.ScopeL4 != opts.Scope.L4 {
+			break
+		}
+		if opts.HasFromMS && k.AtMS < opts.FromMS {
+			continue
+		}
+		if opts.HasUntilMS && k.AtMS > opts.UntilMS {
+			break
+		}
+		vers := kIt.Value()
+		if vers == nil || vers.Len() == 0 {
+			continue
+		}
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+		vIt.init(vers)
+		var hasVer bool
+		if resumingSlotAtEpoch && k.AtMS == afterAtMS && k.ItemIDHash == afterItemKey && k.EnqueueLSN == afterLSN {
+			hasVer = vIt.SeekGT(opts.BeforeEpoch)
+		} else {
+			hasVer = vIt.SeekFirst()
+		}
+		if !hasVer {
+			continue
+		}
+
+		if hasCur && (k.AtMS != curAtMS || k.ItemIDHash != curItemKey || k.EnqueueLSN != curLSN) {
+			hasLastCompleted = true
+			lastCompAtMS = curAtMS
+			lastCompItemKey = curItemKey
+			lastCompLSN = curLSN
+			lastCompGID = curGID
+			hasCur = false
+			resolvedCur = false
+			lastExaminedEpoch = 0
+			curGID = zero16
+		}
+
+		for ; hasVer; hasVer = vIt.Next() {
+			if maxPhys > 0 && res.PhysicalKeysExamined >= maxPhys {
+				res.HitPhysicalBudget = true
+				res.HasMore = true
+				if hasCur && !resolvedCur {
+					if lastExaminedEpoch > 1 {
+						res.HasNextCursor = true
+						res.NextAfterAtMS = curAtMS
+						res.NextAfterItemIDHash = curItemKey
+						res.NextAfterEnqueueLSN = curLSN
+						res.NextAfterGroupID = curGID
+						res.HasNextEpochCursor = true
+						res.NextBeforeEpoch = lastExaminedEpoch
+						finalizeCursor()
+					} else {
+						hasLastCompleted = true
+						lastCompAtMS = curAtMS
+						lastCompItemKey = curItemKey
+						lastCompLSN = curLSN
+						lastCompGID = curGID
+						setNextCursor()
+					}
+				} else {
+					setNextCursor()
+				}
+				return res, nil
+			}
+			res.PhysicalKeysExamined++
+			if !hasCur || k.AtMS != curAtMS || k.ItemIDHash != curItemKey || k.EnqueueLSN != curLSN {
+				curAtMS = k.AtMS
+				curItemKey = k.ItemIDHash
+				curLSN = k.EnqueueLSN
+				curGID = zero16
+				hasCur = true
+				resolvedCur = false
+				lastExaminedEpoch = 0
+			}
+			if resolvedCur {
+				continue
+			}
+			v := vIt.Value()
+			lastExaminedEpoch = v.epoch
+			if !IsValidColdIdxEpoch(v.epoch, maxValidEpoch, aborted) {
+				continue
+			}
+			resolvedCur = true
+			if v.deleted {
+				hasLastCompleted = true
+				lastCompAtMS = k.AtMS
+				lastCompItemKey = k.ItemIDHash
+				lastCompLSN = k.EnqueueLSN
+				lastCompGID = zero16
+				continue
+			}
+			pf := v.val
+			curGID = pf.GroupID
+			if pf.Scope != opts.Scope {
+				hasLastCompleted = true
+				lastCompAtMS = k.AtMS
+				lastCompItemKey = k.ItemIDHash
+				lastCompLSN = k.EnqueueLSN
+				lastCompGID = pf.GroupID
+				continue
+			}
+			if len(res.Entries) == opts.Limit {
+				res.HasMore = true
+				setNextCursor()
+				return res, nil
+			}
+			pf.SpillEpoch = v.epoch
+			res.Entries = append(res.Entries, pf)
+			hasLastCompleted = true
+			lastCompAtMS = k.AtMS
+			lastCompItemKey = k.ItemIDHash
+			lastCompLSN = k.EnqueueLSN
+			lastCompGID = pf.GroupID
 		}
 	}
 	return res, nil
@@ -2125,23 +2414,23 @@ func (m *MemColdIndex) scrubRunPhasesLocked(
 	if nextPhase == coldIdxScrubPhasePendingFin && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		hit, nk, err := scrubMemOrderedMVCCPhase(
 			ctx, &m.pendingFins, nextKey,
-			func(fk ColdPendingFinalizeKey) []byte {
+			func(fk coldPendingFinSlotKey) []byte {
 				b := make([]byte, 1+8+16)
 				b[0] = coldIdxPrefixPendingFin
 				binary.BigEndian.PutUint64(b[1:9], fk.EnqueueLSN)
 				copy(b[9:25], fk.GroupID[:])
 				return b
 			},
-			func(fk ColdPendingFinalizeKey, ep uint64) []byte {
+			func(fk coldPendingFinSlotKey, ep uint64) []byte {
 				var b [coldIdxPendingFinKeyLen]byte
 				encodeColdIdxPendingFinKey(&b, fk.EnqueueLSN, fk.GroupID, ep)
 				return b[:]
 			},
-			func(nk []byte) (ColdPendingFinalizeKey, uint64, bool, error) {
+			func(nk []byte) (coldPendingFinSlotKey, uint64, bool, error) {
 				if (len(nk) != 1+8+16 && len(nk) != coldIdxPendingFinKeyLen) || nk[0] != coldIdxPrefixPendingFin {
-					return ColdPendingFinalizeKey{}, 0, false, fmt.Errorf("%w: invalid pending finalize scrub cursor", ErrColdIndexCorrupt)
+					return coldPendingFinSlotKey{}, 0, false, fmt.Errorf("%w: invalid pending finalize scrub cursor", ErrColdIndexCorrupt)
 				}
-				var fk ColdPendingFinalizeKey
+				var fk coldPendingFinSlotKey
 				fk.EnqueueLSN = binary.BigEndian.Uint64(nk[1:9])
 				copy(fk.GroupID[:], nk[9:25])
 				if len(nk) == coldIdxPendingFinKeyLen {
@@ -2185,6 +2474,49 @@ func (m *MemColdIndex) scrubRunPhasesLocked(
 					return ik, ^binary.BigEndian.Uint64(nk[17:25]), true, nil
 				}
 				return ik, 0, false, nil
+			},
+			maxKeys, maxEpoch, aborted, stats,
+		)
+		if err != nil {
+			return nextPhase, nextKey, err
+		}
+		if hit {
+			return nextPhase, nk, nil
+		}
+		nextPhase = coldIdxScrubPhasePendingFinScope
+		nextKey = nil
+	}
+
+	if nextPhase == coldIdxScrubPhasePendingFinScope && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		hit, nk, err := scrubMemOrderedMVCCPhase(
+			ctx, &m.pendingFinScopes, nextKey,
+			func(xk coldPendingFinScopeKey) []byte {
+				b := make([]byte, 1+16+8+16+8)
+				b[0] = coldIdxPrefixPendingFinScope
+				copy(b[1:17], xk.ScopeL4[:])
+				encodeOrderInt64(b[17:25], xk.AtMS)
+				copy(b[25:41], xk.ItemIDHash[:])
+				binary.BigEndian.PutUint64(b[41:49], xk.EnqueueLSN)
+				return b
+			},
+			func(xk coldPendingFinScopeKey, ep uint64) []byte {
+				var b [coldIdxPendingFinScopeKeyLen]byte
+				encodeColdIdxPendingFinScopeKey(&b, xk.ScopeL4, xk.AtMS, xk.ItemIDHash, xk.EnqueueLSN, ep)
+				return b[:]
+			},
+			func(nk []byte) (coldPendingFinScopeKey, uint64, bool, error) {
+				if (len(nk) != 1+16+8+16+8 && len(nk) != coldIdxPendingFinScopeKeyLen) || nk[0] != coldIdxPrefixPendingFinScope {
+					return coldPendingFinScopeKey{}, 0, false, fmt.Errorf("%w: invalid pending finalize scope scrub cursor", ErrColdIndexCorrupt)
+				}
+				var xk coldPendingFinScopeKey
+				copy(xk.ScopeL4[:], nk[1:17])
+				xk.AtMS = decodeOrderInt64(nk[17:25])
+				copy(xk.ItemIDHash[:], nk[25:41])
+				xk.EnqueueLSN = binary.BigEndian.Uint64(nk[41:49])
+				if len(nk) == coldIdxPendingFinScopeKeyLen {
+					return xk, ^binary.BigEndian.Uint64(nk[49:57]), true, nil
+				}
+				return xk, 0, false, nil
 			},
 			maxKeys, maxEpoch, aborted, stats,
 		)
@@ -2302,7 +2634,7 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 	// 'f' pending finalizes
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.pendingFins.totalVersions()))
 	var finVal [coldIdxPendingFinLiveValLen]byte
-	var fKIt memBTreeIter[ColdPendingFinalizeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	var fKIt memBTreeIter[coldPendingFinSlotKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
 	fKIt.init(m.pendingFins.tree)
 	for ok := fKIt.SeekFirst(); ok; ok = fKIt.Next() {
 		fk := fKIt.Key()
@@ -2331,6 +2663,27 @@ func (m *MemColdIndex) appendRunSnapshotSectionsLocked(buf []byte) []byte {
 		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
 			v := vIt.Value()
 			buf = append(buf, ik[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
+			enc := encodeColdIdxPendingFinItemVal(&finKVal, &v.val, v.deleted)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(enc)))
+			buf = append(buf, enc...)
+		}
+	}
+
+	// 'x' scope-indexed pending finalizes
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(m.pendingFinScopes.totalVersions()))
+	var xKIt memBTreeIter[coldPendingFinScopeKey, *memBTree[uint64, memMVCCVer[ColdPendingFinalize]]]
+	xKIt.init(m.pendingFinScopes.tree)
+	for ok := xKIt.SeekFirst(); ok; ok = xKIt.Next() {
+		xk := xKIt.Key()
+		var vIt memBTreeIter[uint64, memMVCCVer[ColdPendingFinalize]]
+		vIt.init(xKIt.Value())
+		for vOK := vIt.SeekFirst(); vOK; vOK = vIt.Next() {
+			v := vIt.Value()
+			buf = append(buf, xk.ScopeL4[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(xk.AtMS))
+			buf = append(buf, xk.ItemIDHash[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, xk.EnqueueLSN)
 			buf = binary.LittleEndian.AppendUint64(buf, v.epoch)
 			enc := encodeColdIdxPendingFinItemVal(&finKVal, &v.val, v.deleted)
 			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(enc)))
@@ -2510,7 +2863,7 @@ func decodeMemRunSnapshotSections(payload []byte, off int, out *decodedMemColdIn
 		if len(payload)-off < 8+16+8+4 {
 			return 0, fmt.Errorf("%w: truncated pending finalize record header", ErrColdIndexCorrupt)
 		}
-		var fk ColdPendingFinalizeKey
+		var fk coldPendingFinSlotKey
 		fk.EnqueueLSN = binary.LittleEndian.Uint64(payload[off : off+8])
 		off += 8
 		copy(fk.GroupID[:], payload[off:off+16])
@@ -2561,6 +2914,45 @@ func decodeMemRunSnapshotSections(payload []byte, off int, out *decodedMemColdIn
 		out.pendingFinItems.putBulk(ik, ep, pf, isDel)
 	}
 	out.pendingFinItems.rebuildSorted()
+
+	// 'x' scope-indexed pending finalizes
+	if len(payload)-off < 4 {
+		return 0, fmt.Errorf("%w: truncated pending finalize scope count", ErrColdIndexCorrupt)
+	}
+	xCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range xCount {
+		if len(payload)-off < 16+8+16+8+8+4 {
+			return 0, fmt.Errorf("%w: truncated pending finalize scope record header", ErrColdIndexCorrupt)
+		}
+		var xk coldPendingFinScopeKey
+		copy(xk.ScopeL4[:], payload[off:off+16])
+		off += 16
+		xk.AtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+		off += 8
+		copy(xk.ItemIDHash[:], payload[off:off+16])
+		off += 16
+		xk.EnqueueLSN = binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, fmt.Errorf("%w: truncated pending finalize scope record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		pf, isDel, err := decodeColdIdxPendingFinItemVal(xk.ItemIDHash, ep, payload[off:off+vLen])
+		if err != nil {
+			return 0, err
+		}
+		if !isDel && (pf.Scope.L4 != xk.ScopeL4 || pf.AtMS != xk.AtMS || pf.EnqueueLSN != xk.EnqueueLSN) {
+			return 0, fmt.Errorf("%w: pending finalize scope snapshot key/value mismatch", ErrColdIndexCorrupt)
+		}
+		off += vLen
+		out.pendingFinScopes.putBulk(xk, ep, pf, isDel)
+	}
+	out.pendingFinScopes.rebuildSorted()
 
 	return off, nil
 }

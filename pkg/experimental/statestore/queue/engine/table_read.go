@@ -95,9 +95,27 @@ func (t *Table) InspectTrackedRun(scopeL4, groupID [16]byte) (queue.InspectRunRe
 }
 
 // ColdRunCounts returns the current count of evicted runs ('t') and spilled
-// pending finalizes ('f'/'k') stored in ColdIndex.
+// pending finalizes ('f'/'k') stored in ColdIndex. Uses odd/even runOwnerSeq
+// retries (falling back to cmu) so concurrent eviction, hydration, or restore
+// transitions never expose torn counts.
 func (t *Table) ColdRunCounts() (evictedRuns, evictedPendingFinalizes int64) {
-	return t.evictedRunCount.Load(), t.evictedPendingFinCount.Load()
+	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
+		seq1 := t.runOwnerSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		er := t.evictedRunCount.Load()
+		ef := t.evictedPendingFinCount.Load()
+		if t.runOwnerSeq.Load() == seq1 {
+			return er, ef
+		}
+	}
+	t.cmu.Lock()
+	er := t.evictedRunCount.Load()
+	ef := t.evictedPendingFinCount.Load()
+	t.cmu.Unlock()
+	return er, ef
 }
 
 // ColdIndex returns the Table's ColdIndex backend, if configured.
@@ -740,6 +758,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 						if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 							pErr = queue.ErrClosed
 						} else {
+							t.recordColdIdxErr(err)
 							pErr = err
 						}
 					} else if ok {
@@ -942,8 +961,10 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 	var hasCold, hasColdWheel bool
 
 	const pendingPageSize = 256
-	trimLimit := max(maxItems*2, 512)
-	sortTrimPending := func(list []PendingFinalizeEntry, limit int) []PendingFinalizeEntry {
+	trimPendingWithSeen := func(list []PendingFinalizeEntry, pendingSeen map[queue.ItemKey]struct{}, limit int) []PendingFinalizeEntry {
+		if len(list) <= limit {
+			return list
+		}
 		sort.Slice(list, func(i, j int) bool {
 			if list[i].AtMS != list[j].AtMS {
 				return list[i].AtMS < list[j].AtMS
@@ -952,10 +973,11 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			kj := queue.FinalizeItemKey(list[j].GroupID)
 			return ki.Less(kj)
 		})
-		if len(list) > limit {
-			return list[:limit]
+		for i := limit; i < len(list); i++ {
+			delete(pendingSeen, queue.FinalizeItemKey(list[i].GroupID))
 		}
-		return list
+		clear(list[limit:])
+		return list[:limit]
 	}
 	readHotAndL0 := func() (needColdBase bool, err error) {
 		st.mu.Lock()
@@ -1033,7 +1055,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		st.mu.Unlock()
 		return needColdBase, arenaReadErr
 	}
-	collectDRAMPending := func(pendingOut []PendingFinalizeEntry) []PendingFinalizeEntry {
+	collectDRAMPending := func(pendingOut []PendingFinalizeEntry, pendingSeen map[queue.ItemKey]struct{}) []PendingFinalizeEntry {
 		if t.pendingFinalizes.Len() == 0 {
 			return pendingOut
 		}
@@ -1052,14 +1074,17 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if _, dup := seen[fKey]; dup {
 					continue
 				}
+				if _, dup := pendingSeen[fKey]; dup {
+					continue
+				}
 				if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
 					continue
 				}
-				seen[fKey] = struct{}{}
+				pendingSeen[fKey] = struct{}{}
 				pendingOut = append(pendingOut, pe)
 			}
-			if len(pendingOut) > trimLimit {
-				pendingOut = sortTrimPending(pendingOut, maxItems)
+			if len(pendingOut) > maxItems {
+				pendingOut = trimPendingWithSeen(pendingOut, pendingSeen, maxItems)
 			}
 			if !hasMore {
 				break
@@ -1069,63 +1094,181 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		}
 		return pendingOut
 	}
-	collectColdPending := func(pendingOut []PendingFinalizeEntry) ([]PendingFinalizeEntry, error) {
-		if t.coldIdx == nil || t.evictedPendingFinCount.Load() == 0 {
+	collectColdPending := func(pendingOut []PendingFinalizeEntry, pendingSeen map[queue.ItemKey]struct{}, maxPhysTotal int) ([]PendingFinalizeEntry, error) {
+		var zeroL4 [16]byte
+		// Zero-L4 pending finalizes are never spilled to ColdIndex (they stay
+		// resident in DRAM), so skip ColdIndex scope scans for zero-L4 scopes.
+		if t.coldIdx == nil || t.evictedPendingFinCount.Load() == 0 || req.Pointer.Scope.L4 == zeroL4 {
 			return pendingOut, nil
 		}
+		type peekOrderKey struct {
+			atMS int64
+			id   queue.ItemKey
+		}
+		var (
+			hasCutoff    bool
+			cutoffAtMS   int64
+			cutoffItemID queue.ItemKey
+		)
+		updateCutoff := func() {
+			totalCand := len(out) + len(pendingOut)
+			if totalCand < maxItems {
+				return
+			}
+			if len(out) == 0 {
+				if len(pendingOut) > maxItems {
+					pendingOut = trimPendingWithSeen(pendingOut, pendingSeen, maxItems)
+				} else {
+					sort.Slice(pendingOut, func(i, j int) bool {
+						if pendingOut[i].AtMS != pendingOut[j].AtMS {
+							return pendingOut[i].AtMS < pendingOut[j].AtMS
+						}
+						ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
+						kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
+						return ki.Less(kj)
+					})
+				}
+				last := pendingOut[maxItems-1]
+				hasCutoff = true
+				cutoffAtMS = last.AtMS
+				cutoffItemID = queue.FinalizeItemKey(last.GroupID)
+				return
+			}
+			keys := make([]peekOrderKey, 0, totalCand)
+			for i := range out {
+				keys = append(keys, peekOrderKey{atMS: out[i].AtMS, id: out[i].ItemIDHash})
+			}
+			for i := range pendingOut {
+				keys = append(keys, peekOrderKey{atMS: pendingOut[i].AtMS, id: queue.FinalizeItemKey(pendingOut[i].GroupID)})
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				if keys[i].atMS != keys[j].atMS {
+					return keys[i].atMS < keys[j].atMS
+				}
+				return keys[i].id.Less(keys[j].id)
+			})
+			last := keys[maxItems-1]
+			hasCutoff = true
+			cutoffAtMS = last.atMS
+			cutoffItemID = last.id
+		}
+		updateCutoff()
+
 		maxValid, aborted := t.coldIdxReadState()
 		var (
 			hasCursor      bool
+			hasAfterAtMS   bool
+			afterAtMS      int64
+			afterItemID    queue.ItemKey
 			afterLSN       uint64
 			afterGID       [16]byte
 			hasEpochCursor bool
 			beforeEpoch    uint64
+			hasFromMS      = req.FromMS != 0
+			fromMS         = req.FromMS
+			hasUntilMS     = req.UntilMS != 0
+			untilMS        = req.UntilMS
+			coldAccepted   int
+			physTotal      int
 		)
-		for {
+		if req.HasAfterCursor {
+			if !hasFromMS || req.AfterAtMS >= fromMS {
+				hasCursor = true
+				hasAfterAtMS = true
+				afterAtMS = req.AfterAtMS
+				afterItemID = req.AfterItemIDHash
+				afterLSN = math.MaxUint64
+				hasFromMS = false
+			}
+		}
+		for coldAccepted < maxItems {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			res, readErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+			pageLimit := min(pendingPageSize, (maxItems-coldAccepted)+min(len(seen), pendingPageSize))
+			pagePhys := MaxColdCancelPhysicalKeys
+			if maxPhysTotal > 0 {
+				remPhys := maxPhysTotal - physTotal
+				if remPhys <= 0 {
+					break
+				}
+				pagePhys = min(pagePhys, remPhys)
+			}
+			pageHasUntil := hasUntilMS
+			pageUntil := untilMS
+			if hasCutoff && (!pageHasUntil || cutoffAtMS < pageUntil) {
+				pageHasUntil = true
+				pageUntil = cutoffAtMS
+			}
+			res, readErr := t.coldIdx.ListColdPendingFinalizesByScope(ColdPendingFinalizeScopeListOptions{
+				Scope:           req.Pointer.Scope,
 				HasCursor:       hasCursor,
+				HasAfterAtMS:    hasAfterAtMS,
+				AfterAtMS:       afterAtMS,
+				AfterItemIDHash: afterItemID,
 				AfterEnqueueLSN: afterLSN,
 				AfterGroupID:    afterGID,
 				HasEpochCursor:  hasEpochCursor,
 				BeforeEpoch:     beforeEpoch,
-				Limit:           pendingPageSize,
-				MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+				HasFromMS:       hasFromMS,
+				FromMS:          fromMS,
+				HasUntilMS:      pageHasUntil,
+				UntilMS:         pageUntil,
+				Limit:           pageLimit,
+				MaxPhysicalKeys: pagePhys,
 			}, maxValid, aborted)
 			if readErr != nil {
 				if t.closed.Load() && errors.Is(readErr, ErrColdIndexClosed) {
 					return nil, queue.ErrClosed
 				}
+				t.recordColdIdxErr(readErr)
 				return nil, readErr
 			}
+			physTotal += res.PhysicalKeysExamined
+			exceededCutoff := false
 			for _, pf := range res.Entries {
 				if queue.FinalizePointer(pf.Scope) != req.Pointer {
 					continue
 				}
 				fKey := queue.FinalizeItemKey(pf.GroupID)
+				if hasCutoff && (pf.AtMS > cutoffAtMS || (pf.AtMS == cutoffAtMS && bytes.Compare(fKey[:], cutoffItemID[:]) >= 0)) {
+					exceededCutoff = true
+					break
+				}
 				if _, dup := seen[fKey]; dup {
+					continue
+				}
+				if _, dup := pendingSeen[fKey]; dup {
 					continue
 				}
 				if !inRange(pf.AtMS) || !afterCursor(pf.AtMS, fKey) {
 					continue
 				}
-				seen[fKey] = struct{}{}
+				pendingSeen[fKey] = struct{}{}
 				pendingOut = append(pendingOut, PendingFinalizeEntry{
 					GroupID:    pf.GroupID,
 					Scope:      pf.Scope,
 					EnqueueLSN: pf.EnqueueLSN,
 					AtMS:       pf.AtMS,
 				})
+				coldAccepted++
 			}
-			if len(pendingOut) > trimLimit {
-				pendingOut = sortTrimPending(pendingOut, maxItems)
+			if len(pendingOut) > maxItems {
+				pendingOut = trimPendingWithSeen(pendingOut, pendingSeen, maxItems)
+				updateCutoff()
+			} else if len(out)+len(pendingOut) >= maxItems {
+				updateCutoff()
 			}
-			if !res.HasMore {
+			if exceededCutoff || coldAccepted >= maxItems || !res.HasMore {
+				break
+			}
+			if res.PhysicalKeysExamined == 0 && len(res.Entries) == 0 {
 				break
 			}
 			hasCursor = res.HasNextCursor
+			hasAfterAtMS = res.HasNextCursor
+			afterAtMS = res.NextAfterAtMS
+			afterItemID = res.NextAfterItemIDHash
 			afterLSN = res.NextAfterEnqueueLSN
 			afterGID = res.NextAfterGroupID
 			hasEpochCursor = res.HasNextEpochCursor
@@ -1133,18 +1276,20 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		}
 		return pendingOut, nil
 	}
-	appendPendingToOut := func(pendingOut []PendingFinalizeEntry) {
+	appendPendingToOut := func(pendingOut []PendingFinalizeEntry, pendingSeen map[queue.ItemKey]struct{}) {
 		if len(pendingOut) == 0 {
 			return
 		}
 		if len(pendingOut) > maxItems {
-			pendingOut = sortTrimPending(pendingOut, maxItems)
+			pendingOut = trimPendingWithSeen(pendingOut, pendingSeen, maxItems)
 		}
 		for _, pe := range pendingOut {
+			fKey := queue.FinalizeItemKey(pe.GroupID)
+			seen[fKey] = struct{}{}
 			out = append(out, queue.StoredItem{
 				Pointer:    req.Pointer,
 				ItemID:     queue.FinalizeItemID(pe.GroupID),
-				ItemIDHash: queue.FinalizeItemKey(pe.GroupID),
+				ItemIDHash: fKey,
 				GroupID:    pe.GroupID,
 				AtMS:       pe.AtMS,
 				EnqueueLSN: pe.EnqueueLSN,
@@ -1169,6 +1314,10 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			}
 		}
 		verBefore := t.ptrOwnerSeq.Load()
+		if verBefore&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
 		seen = make(map[queue.ItemKey]struct{})
 		out = out[:0]
 
@@ -1183,6 +1332,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
 					return nil, queue.ErrClosed
 				}
+				t.recordColdIdxErr(mErr)
 				return nil, mErr
 			}
 			if found {
@@ -1194,39 +1344,45 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				}
 			}
 		}
-		var pendingOut []PendingFinalizeEntry
+		var (
+			pendingOut  []PendingFinalizeEntry
+			pendingSeen map[queue.ItemKey]struct{}
+		)
 		if isFinPtr && (t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0) {
-			pendingOut = collectDRAMPending(pendingOut)
+			pendingSeen = make(map[queue.ItemKey]struct{}, min(maxItems, 64))
+			pendingOut = collectDRAMPending(pendingOut, pendingSeen)
 			var cErr error
-			pendingOut, cErr = collectColdPending(pendingOut)
+			pendingOut, cErr = collectColdPending(pendingOut, pendingSeen, 0)
 			if cErr != nil {
 				return nil, cErr
 			}
 		}
 		if t.ptrOwnerSeq.Load() == verBefore && (!isFinPtr || t.runOwnerSeq.Load() == runSeqBefore) {
-			appendPendingToOut(pendingOut)
+			appendPendingToOut(pendingOut, pendingSeen)
 			consistent = true
 			break
 		}
 	}
 	if !consistent && isFinPtr {
 		// Escalate on sustained finalize ownership contention: hold coldGateMu
-		// for ColdIndex reads (strictly OFF cmu), then acquire cmu briefly for
-		// DRAM hot/L0/pendingFinalizes so no concurrent materialization or spill
-		// can split the combined read.
+		// for bounded scope-indexed ColdIndex reads (strictly OFF cmu), then
+		// acquire cmu briefly for DRAM hot/L0/pendingFinalizes so no concurrent
+		// materialization or spill can split the combined read.
 		t.coldGateMu.Lock()
 		seen = make(map[queue.ItemKey]struct{})
 		out = out[:0]
-		coldPending, cErr := collectColdPending(nil)
+		coldSeen := make(map[queue.ItemKey]struct{}, min(maxItems, 64))
+		coldPending, cErr := collectColdPending(nil, coldSeen, 0)
 		if cErr != nil {
 			t.coldGateMu.Unlock()
 			return nil, cErr
 		}
 		// Reset seen so DRAM hot/L0/pending entries take precedence and dedup against coldPending.
 		seen = make(map[queue.ItemKey]struct{})
+		pendingSeen := make(map[queue.ItemKey]struct{}, min(maxItems, 64))
 		t.cmu.Lock()
 		needColdBase, arenaReadErr := readHotAndL0()
-		pendingOut := collectDRAMPending(nil)
+		pendingOut := collectDRAMPending(nil, pendingSeen)
 		t.cmu.Unlock()
 		if arenaReadErr != nil {
 			t.coldGateMu.Unlock()
@@ -1240,6 +1396,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
 					return nil, queue.ErrClosed
 				}
+				t.recordColdIdxErr(mErr)
 				return nil, mErr
 			}
 			if found {
@@ -1257,10 +1414,49 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			if _, dup := seen[fKey]; dup {
 				continue
 			}
-			seen[fKey] = struct{}{}
+			if _, dup := pendingSeen[fKey]; dup {
+				continue
+			}
+			pendingSeen[fKey] = struct{}{}
 			pendingOut = append(pendingOut, pe)
 		}
-		appendPendingToOut(pendingOut)
+		if len(pendingOut) > maxItems {
+			pendingOut = trimPendingWithSeen(pendingOut, pendingSeen, maxItems)
+		}
+		appendPendingToOut(pendingOut, pendingSeen)
+	} else if !consistent {
+		// Escalate on sustained pointer ownership contention or mid-restore
+		// seqlock hold: coldGateMu serializes with RestoreFromCheckpoint and
+		// cold pointer eviction/hydration strictly off cmu.
+		t.coldGateMu.Lock()
+		seen = make(map[queue.ItemKey]struct{})
+		out = out[:0]
+		needColdBase, arenaReadErr := readHotAndL0()
+		if arenaReadErr != nil {
+			t.coldGateMu.Unlock()
+			return nil, arenaReadErr
+		}
+		if needColdBase {
+			maxValid, aborted := t.coldIdxReadState()
+			meta, found, mErr := t.coldIdx.GetPointerMeta(req.Pointer.Scope.L4, ptrHash, maxValid, aborted)
+			if mErr != nil {
+				t.coldGateMu.Unlock()
+				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+					return nil, queue.ErrClosed
+				}
+				t.recordColdIdxErr(mErr)
+				return nil, mErr
+			}
+			if found {
+				if meta.ColdCount > 0 {
+					hasCold = true
+				}
+				if meta.ColdWheelCount > 0 {
+					hasColdWheel = true
+				}
+			}
+		}
+		t.coldGateMu.Unlock()
 	}
 
 	// 2. Collect any live inTransitCold items for req.Pointer.
@@ -1317,6 +1513,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
 					err = queue.ErrClosed
 				} else {
+					t.recordColdIdxErr(mErr)
 					err = mErr
 				}
 			} else if found {
@@ -1331,6 +1528,9 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		if err == nil {
 			if curTier == ColdStorageTierPebble && t.coldIdx != nil {
 				shallowItems, err = t.peekShallowFIFOUnderColdGateLocked(ptrHash, coldFromMS, req.UntilMS)
+				if err != nil {
+					t.recordColdIdxErr(err)
+				}
 			} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
 				prioItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, coldFromMS, req.UntilMS, maxItems, isStale)
 				if err == nil {
@@ -1408,10 +1608,21 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 // depth, cardinality, heavy-hitter keys, burndown, resolved priority, and
 // pause state. Combines an unhydrated DRAM delta with its evicted Pebble 'p'
 // base (retrying on concurrent ownership moves). Returns (zero, false) when
-// ptr is empty/pruned or table closed.
+// ptr is empty/pruned or table closed. Callers that can handle ColdIndex read
+// errors should prefer InspectBucketErr.
 func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, bool) {
-	if t.closed.Load() {
+	resp, ok, err := t.InspectBucketErr(ptr)
+	if err != nil {
 		return queue.BucketInspection{}, false
+	}
+	return resp, ok
+}
+
+// InspectBucketErr returns a point-in-time diagnostic snapshot for ptr,
+// surfacing any ColdIndex storage error instead of returning (zero, false).
+func (t *Table) InspectBucketErr(ptr queue.PointerKey) (queue.BucketInspection, bool, error) {
+	if t.closed.Load() {
+		return queue.BucketInspection{}, false, nil
 	}
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
 	funcMeanExecMS, funcCompRate := t.telemetry.FunctionRates(nowMS, ptr.Scope)
@@ -1420,11 +1631,10 @@ func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, boo
 	ptrHash := ptr.PointerHash()
 	st := t.stripeOf(ptr)
 
-	const maxOwnerRetries = 4
-	var lastResp queue.BucketInspection
-	var lastOK bool
-	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
-		verBefore := t.ptrOwnerSeq.Load()
+	readOnce := func() (queue.BucketInspection, bool, error) {
+		if t.closed.Load() {
+			return queue.BucketInspection{}, false, nil
+		}
 		st.mu.Lock()
 		ps := st.ptrs[ptr]
 		hasHot := ps != nil
@@ -1439,16 +1649,24 @@ func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, boo
 		var coldMeta ColdPointerMeta
 		if needColdBase && !t.hasEvictedPtrCancelPending(ptrHash) {
 			maxValid, aborted := t.coldIdxReadState()
-			if meta, found, err := t.coldIdx.GetPointerMeta(ptr.Scope.L4, ptrHash, maxValid, aborted); err == nil && found && (meta.ColdCount > 0 || meta.Parked) {
+			meta, found, err := t.coldIdx.GetPointerMeta(ptr.Scope.L4, ptrHash, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					return queue.BucketInspection{}, false, queue.ErrClosed
+				}
+				t.recordColdIdxErr(err)
+				return queue.BucketInspection{}, false, err
+			}
+			if found && (meta.ColdCount > 0 || meta.Parked) {
 				hasColdBase = true
 				coldMeta = meta
 			}
 		}
 
 		if !hasHot && !hasColdBase {
-			lastResp = queue.BucketInspection{}
-			lastOK = false
-		} else if !hasHot && hasColdBase {
+			return queue.BucketInspection{}, false, nil
+		}
+		if !hasHot && hasColdBase {
 			bSec, bKnown, bSrc := computeBurndown(coldMeta.ColdCount, 0, 0, 0, funcMeanExecMS, funcCompRate)
 			entry = queue.BucketRankingEntry{
 				Pointer:        ptr,
@@ -1462,41 +1680,51 @@ func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, boo
 			if coldMeta.Parked {
 				entry.ParkWakeAtMS = coldMeta.WakeAtMS
 			}
-			lastResp = queue.BucketInspection{
+			return queue.BucketInspection{
 				BucketRankingEntry: entry,
 				Priority:           prio,
 				Paused:             paused,
+			}, true, nil
+		}
+		if hasColdBase {
+			entry.ColdCount += coldMeta.ColdCount
+			entry.Depth += coldMeta.ColdCount
+			if coldMeta.Parked && !entry.Parked {
+				entry.Parked = true
+				entry.ParkWakeAtMS = coldMeta.WakeAtMS
 			}
-			lastOK = true
-		} else {
-			if hasColdBase {
-				entry.ColdCount += coldMeta.ColdCount
-				entry.Depth += coldMeta.ColdCount
-				if coldMeta.Parked && !entry.Parked {
-					entry.Parked = true
-					entry.ParkWakeAtMS = coldMeta.WakeAtMS
-				}
-				entry.EstBurndownSec, entry.BurndownKnown, entry.BurndownSource = computeBurndown(
-					entry.Depth, entry.InProgCount, entry.CompletionRate, entry.MeanExecTimeMS, funcMeanExecMS, funcCompRate,
-				)
-			}
-			if needColdBase && !hasColdBase && entry.Depth == 0 && entry.InProgCount == 0 && !entry.Parked {
-				lastResp = queue.BucketInspection{}
-				lastOK = false
-			} else {
-				lastResp = queue.BucketInspection{
-					BucketRankingEntry: entry,
-					Priority:           prio,
-					Paused:             paused,
-				}
-				lastOK = true
-			}
+			entry.EstBurndownSec, entry.BurndownKnown, entry.BurndownSource = computeBurndown(
+				entry.Depth, entry.InProgCount, entry.CompletionRate, entry.MeanExecTimeMS, funcMeanExecMS, funcCompRate,
+			)
+		}
+		if needColdBase && !hasColdBase && entry.Depth == 0 && entry.InProgCount == 0 && !entry.Parked {
+			return queue.BucketInspection{}, false, nil
+		}
+		return queue.BucketInspection{
+			BucketRankingEntry: entry,
+			Priority:           prio,
+			Paused:             paused,
+		}, true, nil
+	}
+
+	const maxOwnerRetries = 4
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		if verBefore&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		resp, ok, err := readOnce()
+		if err != nil {
+			return queue.BucketInspection{}, false, err
 		}
 		if t.ptrOwnerSeq.Load() == verBefore {
-			return lastResp, lastOK
+			return resp, ok, nil
 		}
 	}
-	return lastResp, lastOK
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	return readOnce()
 }
 
 // InspectItem returns a point-in-time diagnostic snapshot of the live item
@@ -1529,7 +1757,10 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 	}
 
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
-	bucket, bucketOK := t.InspectBucket(item.Pointer)
+	bucket, bucketOK, bErr := t.InspectBucketErr(item.Pointer)
+	if bErr != nil {
+		return queue.ItemInspection{}, bErr
+	}
 	if !bucketOK {
 		bucket.Pointer = item.Pointer
 	}
@@ -1615,6 +1846,10 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 		var coldDirty bool
 		for attempt := 0; attempt < 4; attempt++ {
 			verBefore := t.ptrOwnerSeq.Load()
+			if verBefore&1 != 0 {
+				runtime.Gosched()
+				continue
+			}
 			hotAhead, coldCount = 0, 0
 			st.mu.Lock()
 			_, coldDirty = st.coldDirtyPtrs[ptrHash]
@@ -1633,7 +1868,15 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 			st.mu.Unlock()
 			if needColdBase {
 				maxValid, aborted := t.coldIdxReadState()
-				if meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, ptrHash, maxValid, aborted); mErr == nil && found {
+				meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, ptrHash, maxValid, aborted)
+				if mErr != nil {
+					if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+						return queue.ItemInspection{}, queue.ErrClosed
+					}
+					t.recordColdIdxErr(mErr)
+					return queue.ItemInspection{}, mErr
+				}
+				if found {
 					coldCount += meta.ColdCount
 				}
 			}
@@ -1728,6 +1971,10 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 		var hotAhead, coldFIFOCount, l0Ahead int64
 		for attempt := 0; attempt < 4; attempt++ {
 			verBefore := t.ptrOwnerSeq.Load()
+			if verBefore&1 != 0 {
+				runtime.Gosched()
+				continue
+			}
 			hotAhead, coldFIFOCount, l0Ahead = 0, 0, 0
 			st.mu.Lock()
 			ps := st.ptrs[item.Pointer]
@@ -1756,7 +2003,15 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 			st.mu.Unlock()
 			if needColdBase {
 				maxValid, aborted := t.coldIdxReadState()
-				if meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, item.Pointer.PointerHash(), maxValid, aborted); mErr == nil && found {
+				meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, item.Pointer.PointerHash(), maxValid, aborted)
+				if mErr != nil {
+					if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+						return queue.ItemInspection{}, queue.ErrClosed
+					}
+					t.recordColdIdxErr(mErr)
+					return queue.ItemInspection{}, mErr
+				}
+				if found {
 					coldFIFOCount += max(int64(0), meta.ColdCount-meta.ColdWheelCount)
 				}
 			}
@@ -1891,6 +2146,7 @@ func (t *Table) listEvictedPointerMetas(scope queue.ScopePath, level uint8) ([]C
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return nil, queue.ErrClosed
 		}
+		t.recordColdIdxErr(err)
 		return nil, err
 	}
 }
@@ -1911,10 +2167,10 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 		return queue.ScopeStatsResp{}, nil
 	}
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
-	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so an eviction
-	// racing the fast-path decision cannot slip past verBefore.
+	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so a concurrent
+	// eviction or RestoreFromCheckpoint cannot slip past fastVerBefore.
 	fastVerBefore := t.ptrOwnerSeq.Load()
-	if t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+	if fastVerBefore&1 == 0 && (t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0)) {
 		var resp queue.ScopeStatsResp
 		for i := range t.stripes {
 			st := &t.stripes[i]
@@ -1949,15 +2205,12 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 			}
 			st.mu.Unlock()
 		}
-		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+		if t.ptrOwnerSeq.Load() == fastVerBefore {
 			return resp, nil
 		}
 	}
 
-	const maxOwnerRetries = 4
-	var lastResp queue.ScopeStatsResp
-	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
-		verBefore := t.ptrOwnerSeq.Load()
+	readOnce := func() (queue.ScopeStatsResp, error) {
 		type hotDelta struct {
 			counted        bool
 			coldMetaLoaded bool
@@ -2027,12 +2280,27 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 				resp.ParkedCount++
 			}
 		}
-		lastResp = resp
+		return resp, nil
+	}
+
+	const maxOwnerRetries = 4
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		if verBefore&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		resp, err := readOnce()
+		if err != nil {
+			return queue.ScopeStatsResp{}, err
+		}
 		if t.ptrOwnerSeq.Load() == verBefore {
 			return resp, nil
 		}
 	}
-	return lastResp, nil
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	return readOnce()
 }
 
 // ListPointers walks all 256 stripes and merges evicted Pebble 'p' pointers.
@@ -2051,10 +2319,10 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 	if level != 0 && !isValidScopeLevel(level) {
 		return nil, nil
 	}
-	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so an eviction
-	// racing the fast-path decision cannot slip past verBefore.
+	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so a concurrent
+	// eviction or RestoreFromCheckpoint cannot slip past fastVerBefore.
 	fastVerBefore := t.ptrOwnerSeq.Load()
-	if t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+	if fastVerBefore&1 == 0 && (t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0)) {
 		var out []queue.PointerSummary
 		for i := range t.stripes {
 			st := &t.stripes[i]
@@ -2104,15 +2372,12 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 			}
 			st.mu.Unlock()
 		}
-		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+		if t.ptrOwnerSeq.Load() == fastVerBefore {
 			return out, nil
 		}
 	}
 
-	const maxOwnerRetries = 4
-	var lastOut []queue.PointerSummary
-	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
-		verBefore := t.ptrOwnerSeq.Load()
+	readOnce := func() ([]queue.PointerSummary, error) {
 		type hotEntryRec struct {
 			idx            int // -1 if not yet appended to out
 			coldMetaLoaded bool
@@ -2224,12 +2489,27 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				Sequential:     pm.Sequential,
 			})
 		}
-		lastOut = out
+		return out, nil
+	}
+
+	const maxOwnerRetries = 4
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		if verBefore&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		out, err := readOnce()
+		if err != nil {
+			return nil, err
+		}
 		if t.ptrOwnerSeq.Load() == verBefore {
 			return out, nil
 		}
 	}
-	return lastOut, nil
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	return readOnce()
 }
 
 // scanAllEvictedReadyCandidates paginates ColdIndex.ScanReadyCandidates across
@@ -2289,6 +2569,7 @@ func (t *Table) scanAllEvictedReadyCandidates(applyPauseFilter bool) ([]ColdRead
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return nil, queue.ErrClosed
 		}
+		t.recordColdIdxErr(err)
 		return nil, err
 	}
 }
@@ -2407,9 +2688,9 @@ func (t *Table) ReadyPointers() []queue.ReadyEvent {
 // Surfaces ColdIndex read errors (e.g. persistent ErrColdIndexDraining).
 func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 	// Fast path: sample ptrOwnerSeq BEFORE checking evicted/delta counts so a
-	// concurrent eviction racing the fast-path check cannot slip past verBefore.
+	// concurrent eviction or RestoreFromCheckpoint cannot slip past fastVerBefore.
 	fastVerBefore := t.ptrOwnerSeq.Load()
-	if t.coldIdx == nil || (t.evictedReadyPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+	if fastVerBefore&1 == 0 && (t.coldIdx == nil || (t.evictedReadyPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0)) {
 		var out []queue.ReadyEvent
 		for i := range t.stripes {
 			st := &t.stripes[i]
@@ -2436,27 +2717,38 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 			}
 			st.mu.Unlock()
 		}
-		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+		if t.ptrOwnerSeq.Load() == fastVerBefore {
 			return out, nil
 		}
 	}
 
-	const maxOwnerRetries = 4
-	var lastOut []queue.ReadyEvent
-	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
-		verBefore := t.ptrOwnerSeq.Load()
+	readOnce := func() ([]queue.ReadyEvent, error) {
 		out, hotIdx := t.collectDRAMReadyAndDeltas()
 		evicted, err := t.scanAllEvictedReadyCandidates(true)
 		if err != nil {
 			return nil, err
 		}
-		out = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
-		lastOut = out
+		return t.mergeEvictedReadyCandidates(out, hotIdx, evicted), nil
+	}
+
+	const maxOwnerRetries = 4
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		if verBefore&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		out, err := readOnce()
+		if err != nil {
+			return nil, err
+		}
 		if t.ptrOwnerSeq.Load() == verBefore {
 			return out, nil
 		}
 	}
-	return lastOut, nil
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	return readOnce()
 }
 
 // HasEvictedReadyPointers reports whether any ready cold-FIFO pointers are
@@ -3784,6 +4076,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 				return queue.ItemsByGroupResp{}, queue.ErrClosed
 			}
+			t.recordColdIdxErr(err)
 			return queue.ItemsByGroupResp{}, err
 		}
 		for _, ent := range coldEnts {
@@ -3834,6 +4127,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 					return queue.ItemsByGroupResp{}, queue.ErrClosed
 				}
+				t.recordColdIdxErr(err)
 				return queue.ItemsByGroupResp{}, err
 			}
 			if ok {

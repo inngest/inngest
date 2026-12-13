@@ -92,29 +92,30 @@ type ColdIndexSnapshotFile struct {
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
 // calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 's', 'r',
-// 't', 'l', 'u', 'v', 'w', 'f', 'k', 'b').
+// 't', 'l', 'u', 'v', 'w', 'f', 'k', 'x', 'b').
 type ColdIndexScrubCursor struct {
 	Phase   uint8  // coldIdxScrubPhaseItem..coldIdxScrubPhaseDone
 	NextKey []byte // inclusive seek key for next logical key group
 }
 
 const (
-	coldIdxScrubPhaseItem           uint8 = 0
-	coldIdxScrubPhaseGroup          uint8 = 1
-	coldIdxScrubPhaseHash           uint8 = 2
-	coldIdxScrubPhasePtr            uint8 = 3
-	coldIdxScrubPhaseQueue          uint8 = 4
-	coldIdxScrubPhaseReadyPtr       uint8 = 5
-	coldIdxScrubPhaseReadyScope     uint8 = 6
-	coldIdxScrubPhaseRun            uint8 = 7
-	coldIdxScrubPhaseSingletonLock  uint8 = 8
-	coldIdxScrubPhaseRunItem        uint8 = 9
-	coldIdxScrubPhaseRunPtr         uint8 = 10
-	coldIdxScrubPhaseRunScopeTS     uint8 = 11
-	coldIdxScrubPhasePendingFin     uint8 = 12
-	coldIdxScrubPhasePendingFinItem uint8 = 13
-	coldIdxScrubPhaseCutBinding     uint8 = 14
-	coldIdxScrubPhaseDone           uint8 = 15
+	coldIdxScrubPhaseItem            uint8 = 0
+	coldIdxScrubPhaseGroup           uint8 = 1
+	coldIdxScrubPhaseHash            uint8 = 2
+	coldIdxScrubPhasePtr             uint8 = 3
+	coldIdxScrubPhaseQueue           uint8 = 4
+	coldIdxScrubPhaseReadyPtr        uint8 = 5
+	coldIdxScrubPhaseReadyScope      uint8 = 6
+	coldIdxScrubPhaseRun             uint8 = 7
+	coldIdxScrubPhaseSingletonLock   uint8 = 8
+	coldIdxScrubPhaseRunItem         uint8 = 9
+	coldIdxScrubPhaseRunPtr          uint8 = 10
+	coldIdxScrubPhaseRunScopeTS      uint8 = 11
+	coldIdxScrubPhasePendingFin      uint8 = 12
+	coldIdxScrubPhasePendingFinItem  uint8 = 13
+	coldIdxScrubPhasePendingFinScope uint8 = 14
+	coldIdxScrubPhaseCutBinding      uint8 = 15
+	coldIdxScrubPhaseDone            uint8 = 16
 )
 
 // ColdStorageTier identifies where a cold pointer's FIFO backlog resides.
@@ -403,10 +404,31 @@ type ColdRunScopeTSKey struct {
 	GroupID [16]byte
 }
 
-// ColdPendingFinalizeKey identifies one MVCC pending-finalize FIFO slot ('f').
+// ColdPendingFinalizeKey identifies one MVCC pending-finalize FIFO slot ('f')
+// and its scope-indexed secondary slot ('x' when ScopeL4 and AtMS are populated
+// or derived from 'k').
 type ColdPendingFinalizeKey struct {
 	EnqueueLSN uint64
 	GroupID    [16]byte
+	ScopeL4    [16]byte
+	AtMS       int64
+	HasAtMS    bool
+}
+
+// coldPendingFinSlotKey is the scope-independent 'f' logical key.
+type coldPendingFinSlotKey struct {
+	EnqueueLSN uint64
+	GroupID    [16]byte
+}
+
+// coldPendingFinScopeKey is the scope-indexed 'x' logical key ordered by
+// (ScopeL4 ASC, AtMS ASC, ItemIDHash ASC, EnqueueLSN ASC), where ItemIDHash is
+// FinalizeItemKey(GroupID).
+type coldPendingFinScopeKey struct {
+	ScopeL4    [16]byte
+	AtMS       int64
+	ItemIDHash queue.ItemKey
+	EnqueueLSN uint64
 }
 
 // ColdPendingFinalize stores one MVCC pending-finalize job record ('f' and 'k'),
@@ -588,12 +610,44 @@ type ColdPendingFinalizeListOptions struct {
 	MaxPhysicalKeys int // <= 0 means unlimited
 }
 
+// ColdPendingFinalizeScopeListOptions configures paginated
+// ListColdPendingFinalizesByScope scans over 'x' in ascending
+// (AtMS, FinalizeItemKey(GroupID), EnqueueLSN) order for a single exact Scope
+// (scanning the 17-byte Bloom-prefixed 'x' + Scope.L4 range and filtering exact
+// L1..L3).
+//
+// Callers may seek directly by setting HasCursor with HasAfterAtMS (or non-zero
+// AfterItemIDHash) and (AfterAtMS, AfterItemIDHash, AfterEnqueueLSN); callers
+// resuming with only (AfterEnqueueLSN, AfterGroupID) have AtMS resolved from
+// 'k'. Cursors (+ HasEpochCursor/BeforeEpoch) are bound to the (maxValidEpoch,
+// aborted) MVCC view used to create them.
+type ColdPendingFinalizeScopeListOptions struct {
+	Scope           queue.ScopePath
+	HasCursor       bool
+	HasAfterAtMS    bool
+	AfterAtMS       int64
+	AfterItemIDHash queue.ItemKey
+	AfterEnqueueLSN uint64
+	AfterGroupID    [16]byte
+	HasEpochCursor  bool
+	BeforeEpoch     uint64
+	HasFromMS       bool
+	FromMS          int64
+	HasUntilMS      bool
+	UntilMS         int64
+	Limit           int
+	MaxPhysicalKeys int // <= 0 means unlimited
+}
+
 // ColdPendingFinalizeListResult holds the output, view-bound cursor, and
-// physical budget state of one ListColdPendingFinalizes call.
+// physical budget state of one ListColdPendingFinalizes or
+// ListColdPendingFinalizesByScope call.
 type ColdPendingFinalizeListResult struct {
 	Entries              []ColdPendingFinalize
 	HasMore              bool
 	HasNextCursor        bool
+	NextAfterAtMS        int64
+	NextAfterItemIDHash  queue.ItemKey
 	NextAfterEnqueueLSN  uint64
 	NextAfterGroupID     [16]byte
 	HasNextEpochCursor   bool
@@ -876,6 +930,12 @@ type ColdIndex interface {
 	// across the shard in ascending (EnqueueLSN, GroupID) FIFO order, bounded
 	// by Limit and MaxPhysicalKeys.
 	ListColdPendingFinalizes(opts ColdPendingFinalizeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error)
+
+	// ListColdPendingFinalizesByScope returns live pending-finalize entries ('x')
+	// matching opts.Scope in ascending (EnqueueLSN, GroupID) FIFO order, using
+	// the 17-byte ('x' + Scope.L4) Bloom prefix and filtering exact L1..L3,
+	// bounded by Limit and MaxPhysicalKeys.
+	ListColdPendingFinalizesByScope(opts ColdPendingFinalizeScopeListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdPendingFinalizeListResult, error)
 
 	// PinSnapshotWithHandle flushes and pins an immutable point-in-time snapshot
 	// of the index for catchup transfer (SnapshotFamilyAux). Multiple pins may
@@ -1613,6 +1673,20 @@ func validateColdPendingFinalizeListOptions(opts *ColdPendingFinalizeListOptions
 	return nil
 }
 
+func validateColdPendingFinalizeScopeListOptions(opts *ColdPendingFinalizeScopeListOptions) error {
+	var zero16 [16]byte
+	if opts.Scope.L4 == zero16 {
+		return fmt.Errorf("statestore/queue: ListColdPendingFinalizesByScope Scope.L4 must be non-zero: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ListColdPendingFinalizesByScope HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListColdPendingFinalizesByScope limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
 func compareRunScopeTSSlot(aTS int64, aGID [16]byte, bTS int64, bGID [16]byte) int {
 	if aTS < bTS {
 		return -1
@@ -1631,6 +1705,25 @@ func comparePendingFinSlot(aLSN uint64, aGID [16]byte, bLSN uint64, bGID [16]byt
 		return 1
 	}
 	return bytes.Compare(aGID[:], bGID[:])
+}
+
+func comparePendingFinScopeSlot(aAt int64, aItem queue.ItemKey, aLSN uint64, bAt int64, bItem queue.ItemKey, bLSN uint64) int {
+	if aAt < bAt {
+		return -1
+	}
+	if aAt > bAt {
+		return 1
+	}
+	if c := bytes.Compare(aItem[:], bItem[:]); c != 0 {
+		return c
+	}
+	if aLSN < bLSN {
+		return -1
+	}
+	if aLSN > bLSN {
+		return 1
+	}
+	return 0
 }
 
 // coldRunBatchPlan holds the validated, resolved, collision-free writes and
@@ -1757,8 +1850,9 @@ type coldRunViewLookup struct {
 	hasInterveningItem    func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 	hasInterveningPtr     func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 	hasInterveningScopeTS func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningFin     func(key ColdPendingFinalizeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningFinItem func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningFin      func(key coldPendingFinSlotKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningFinItem  func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningFinScope func(key coldPendingFinScopeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 }
 
 // buildColdRunBatchPlan validates stateless inputs, checks RunView MVCC and
@@ -1791,7 +1885,7 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 	seenU := make(map[queue.ItemKey]struct{})
 	seenV := make(map[ColdRunPtrKey]struct{})
 	seenW := make(map[ColdRunScopeTSKey]struct{})
-	seenF := make(map[ColdPendingFinalizeKey]struct{}, len(batch.PendingFinalizes)+len(batch.RetirePendingFinalizes))
+	seenF := make(map[coldPendingFinSlotKey]struct{}, len(batch.PendingFinalizes)+len(batch.RetirePendingFinalizes))
 	seenK := make(map[queue.ItemKey]struct{}, len(batch.PendingFinalizes)+len(batch.RetirePendingFinalizes))
 
 	// 1. New evicted runs (batch.Runs).
@@ -2039,14 +2133,14 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 		}
 	}
 
-	// 4. Live pending finalizes ('f' + 'k').
+	// 4. Live pending finalizes ('f' + 'k' + 'x').
 	batchPendingFinByGroup := make(map[[16]byte]ColdPendingFinalize, len(batch.PendingFinalizes))
 	for i := range batch.PendingFinalizes {
 		pf := batch.PendingFinalizes[i]
 		if err := validateColdPendingFinalize(&pf, ErrColdIndexInvalidArg); err != nil {
 			return nil, err
 		}
-		fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+		fk := coldPendingFinSlotKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
 		if _, dup := seenF[fk]; dup {
 			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate pending finalize key: %w", ErrColdIndexInvalidArg)
 		}
@@ -2069,17 +2163,21 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 		plan.livePendingFin = append(plan.livePendingFin, pf)
 	}
 
-	// 5. Retire pending finalizes ('f' + 'k', fenced against RunView).
+	// 5. Retire pending finalizes ('f' + 'k' + 'x', fenced against RunView).
 	retiredPendingFinByGroup := make(map[[16]byte]struct{}, len(batch.RetirePendingFinalizes))
 	for i := range batch.RetirePendingFinalizes {
 		pk := batch.RetirePendingFinalizes[i]
 		if err := validateColdPendingFinalizeKey(&pk); err != nil {
 			return nil, err
 		}
-		if _, dup := seenF[pk]; dup {
+		if !pk.HasAtMS && pk.AtMS != 0 {
+			pk.HasAtMS = true
+		}
+		fk := coldPendingFinSlotKey{EnqueueLSN: pk.EnqueueLSN, GroupID: pk.GroupID}
+		if _, dup := seenF[fk]; dup {
 			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch pending finalize live/retire collision: %w", ErrColdIndexInvalidArg)
 		}
-		seenF[pk] = struct{}{}
+		seenF[fk] = struct{}{}
 		finKey := queue.FinalizeItemKey(pk.GroupID)
 		if _, dup := seenK[finKey]; dup {
 			return nil, fmt.Errorf("statestore/queue: ColdSpillBatch pending finalize item key collision: %w", ErrColdIndexInvalidArg)
@@ -2090,8 +2188,21 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 			if err != nil {
 				return nil, err
 			}
-			if kOK && (cur.EnqueueLSN != pk.EnqueueLSN || cur.GroupID != pk.GroupID) {
-				return nil, fmt.Errorf("statestore/queue: pending finalize reverse key mismatch: %w", ErrColdIndexStaleEpoch)
+			if kOK {
+				if cur.EnqueueLSN != pk.EnqueueLSN || cur.GroupID != pk.GroupID {
+					return nil, fmt.Errorf("statestore/queue: pending finalize reverse key mismatch: %w", ErrColdIndexStaleEpoch)
+				}
+				if pk.ScopeL4 == zero16 {
+					pk.ScopeL4 = cur.Scope.L4
+				} else if pk.ScopeL4 != cur.Scope.L4 {
+					return nil, fmt.Errorf("statestore/queue: pending finalize scope mismatch: %w", ErrColdIndexStaleEpoch)
+				}
+				if !pk.HasAtMS {
+					pk.AtMS = cur.AtMS
+					pk.HasAtMS = true
+				} else if pk.AtMS != cur.AtMS {
+					return nil, fmt.Errorf("statestore/queue: pending finalize AtMS mismatch: %w", ErrColdIndexStaleEpoch)
+				}
 			}
 		}
 		retiredPendingFinByGroup[pk.GroupID] = struct{}{}
@@ -2216,7 +2327,7 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 		}
 		for i := range plan.livePendingFin {
 			pf := &plan.livePendingFin[i]
-			fk := ColdPendingFinalizeKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
+			fk := coldPendingFinSlotKey{EnqueueLSN: pf.EnqueueLSN, GroupID: pf.GroupID}
 			if hit, err := view.hasInterveningFin(fk, afterEp, spillEpoch, aborted); err != nil {
 				return nil, err
 			} else if hit {
@@ -2227,18 +2338,34 @@ func buildColdRunBatchPlan(spillEpoch, maxWrittenEpoch uint64, batch *ColdSpillB
 			} else if hit {
 				return nil, fmt.Errorf("statestore/queue: intervening pending finalize item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
 			}
+			xk := coldPendingFinScopeKey{ScopeL4: pf.Scope.L4, AtMS: pf.AtMS, ItemIDHash: queue.FinalizeItemKey(pf.GroupID), EnqueueLSN: pf.EnqueueLSN}
+			if hit, err := view.hasInterveningFinScope(xk, afterEp, spillEpoch, aborted); err != nil {
+				return nil, err
+			} else if hit {
+				return nil, fmt.Errorf("statestore/queue: intervening pending finalize scope version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
 		}
 		for i := range plan.retirePending {
 			pk := plan.retirePending[i]
-			if hit, err := view.hasInterveningFin(pk, afterEp, spillEpoch, aborted); err != nil {
+			fk := coldPendingFinSlotKey{EnqueueLSN: pk.EnqueueLSN, GroupID: pk.GroupID}
+			if hit, err := view.hasInterveningFin(fk, afterEp, spillEpoch, aborted); err != nil {
 				return nil, err
 			} else if hit {
 				return nil, fmt.Errorf("statestore/queue: intervening pending finalize version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
 			}
-			if hit, err := view.hasInterveningFinItem(queue.FinalizeItemKey(pk.GroupID), afterEp, spillEpoch, aborted); err != nil {
+			finKey := queue.FinalizeItemKey(pk.GroupID)
+			if hit, err := view.hasInterveningFinItem(finKey, afterEp, spillEpoch, aborted); err != nil {
 				return nil, err
 			} else if hit {
 				return nil, fmt.Errorf("statestore/queue: intervening pending finalize item version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+			}
+			if pk.ScopeL4 != zero16 && pk.HasAtMS {
+				xk := coldPendingFinScopeKey{ScopeL4: pk.ScopeL4, AtMS: pk.AtMS, ItemIDHash: finKey, EnqueueLSN: pk.EnqueueLSN}
+				if hit, err := view.hasInterveningFinScope(xk, afterEp, spillEpoch, aborted); err != nil {
+					return nil, err
+				} else if hit {
+					return nil, fmt.Errorf("statestore/queue: intervening pending finalize scope version in (%d, %d): %w", afterEp, spillEpoch, ErrColdIndexStaleEpoch)
+				}
 			}
 		}
 		for _, finKey := range viewPairedFinItemKeys {

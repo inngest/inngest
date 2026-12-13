@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -108,6 +109,34 @@ func isRetryableColdIdxErr(err error) bool {
 		return false
 	}
 	return errors.Is(err, ErrColdIndexDraining) || errors.Is(err, errTransientColdIdxRead)
+}
+
+// isFatalColdStorageErr reports whether err is a permanent cold-index or
+// cold-store storage failure (such as ErrColdIndexCorrupt or disk I/O errors)
+// rather than a benign cancellation, close, fencing, pressure, MVCC-fence
+// retry, or transient draining condition.
+func isFatalColdStorageErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isRetryableColdIdxErr(err) ||
+		errors.Is(err, ErrColdIndexInvalidArg) ||
+		errors.Is(err, queue.ErrInvalidArg) ||
+		errors.Is(err, ErrColdIndexStaleEpoch) ||
+		errors.Is(err, queue.ErrArenaFull) ||
+		errors.Is(err, queue.ErrOverlayFull) ||
+		errors.Is(err, queue.ErrClosed) ||
+		errors.Is(err, ErrColdIndexClosed) ||
+		errors.Is(err, coldqueue.ErrStoreClosed) ||
+		errors.Is(err, queue.ErrFenced) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, queue.ErrNeedCatchup) ||
+		errors.Is(err, coldqueue.ErrNeedsCatchup) ||
+		errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+		return false
+	}
+	return true
 }
 
 // recordPendingWheelDecLocked retains a wheel removal count delta whose
@@ -254,6 +283,11 @@ func (t *Table) resolvePointerKeyAt(ptrHash coldqueue.PointerHash, maxValid uint
 		if errors.Is(err, ErrColdIndexClosed) {
 			return queue.PointerKey{}, false, err
 		}
+		if isFatalColdStorageErr(err) {
+			t.recordColdIdxFatalErr(err)
+			return queue.PointerKey{}, false, err
+		}
+		t.recordColdIdxErr(err)
 		return queue.PointerKey{}, false, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}
 	return ptr, ok, nil
@@ -618,7 +652,7 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 	if metaReady {
 		t.evictedReadyPtrCount.Add(1)
 	}
-	t.ptrOwnerSeq.Add(1)
+	t.ptrOwnerSeq.Add(2)
 	t.coldPtrVersionWriteSeq.Add(1)
 	t.readyGen.Add(1)
 	st.mu.Unlock()
@@ -765,7 +799,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 			t.updatePointerReadinessLocked(ps, &events)
 			t.maybePrunePointerLocked(st, ps)
 		}
-		t.ptrOwnerSeq.Add(1)
+		t.ptrOwnerSeq.Add(2)
 		t.readyGen.Add(1)
 		st.mu.Unlock()
 		t.clearPendingEvictedDecsLocked(ptrHash)
@@ -889,7 +923,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	}
 	t.updatePointerReadinessLocked(ps, &events)
 	t.maybePrunePointerLocked(st, ps)
-	t.ptrOwnerSeq.Add(1)
+	t.ptrOwnerSeq.Add(2)
 	t.readyGen.Add(1)
 	st.mu.Unlock()
 
@@ -1159,7 +1193,7 @@ func (t *Table) decEvictedWheelCountUnderColdGateLocked(ptr queue.PointerKey, de
 			t.updatePointerReadinessLocked(ps, events)
 			t.maybePrunePointerLocked(st, ps)
 		}
-		t.ptrOwnerSeq.Add(1)
+		t.ptrOwnerSeq.Add(2)
 	}
 	t.coldPtrVersionWriteSeq.Add(1)
 	st.mu.Unlock()
@@ -1285,7 +1319,7 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 		t.updatePointerReadinessLocked(ps, &events)
 		t.maybePrunePointerLocked(st, ps)
 	}
-	t.ptrOwnerSeq.Add(1)
+	t.ptrOwnerSeq.Add(2)
 	t.readyGen.Add(1)
 	st.mu.Unlock()
 	t.clearPendingEvictedDecsLocked(ptrHash)
@@ -1716,7 +1750,7 @@ func (t *Table) applyDroppedColdFIFOToOwnerUnderColdGateLocked(
 			t.updatePointerReadinessLocked(psCur, events)
 			t.maybePrunePointerLocked(st, psCur)
 		}
-		t.ptrOwnerSeq.Add(1)
+		t.ptrOwnerSeq.Add(2)
 	}
 	if !retiring && !delta.hasODirectWM && delta.odirectDropped > 0 && newFIFOCount > 0 {
 		st.markColdDirtyLocked(ptrHash)
@@ -1924,6 +1958,11 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPtrs []qu
 				if errors.Is(err, ErrColdIndexClosed) {
 					return applyColdCache{}, err
 				}
+				if isFatalColdStorageErr(err) {
+					t.recordColdIdxFatalErr(err)
+					return applyColdCache{}, err
+				}
+				t.recordColdIdxErr(err)
 				return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 			}
 			cache.evictedPtrs[ph] = applyColdPtrView{meta: meta, found: ok}

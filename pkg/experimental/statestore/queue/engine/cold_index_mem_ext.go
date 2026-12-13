@@ -2158,8 +2158,8 @@ func (m *MemColdIndex) scrubExtPhasesLocked(
 		}
 	}
 
-	// Run-tracker and pending-finalize prefixes ('t', 'l', 'u', 'v', 'w', 'f', 'k').
-	if nextPhase >= coldIdxScrubPhaseRun && nextPhase <= coldIdxScrubPhasePendingFinItem && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+	// Run-tracker and pending-finalize prefixes ('t', 'l', 'u', 'v', 'w', 'f', 'k', 'x').
+	if nextPhase >= coldIdxScrubPhaseRun && nextPhase <= coldIdxScrubPhasePendingFinScope && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		var err error
 		nextPhase, nextKey, err = m.scrubRunPhasesLocked(ctx, nextPhase, nextKey, maxKeys, maxEpoch, aborted, stats)
 		if err != nil {

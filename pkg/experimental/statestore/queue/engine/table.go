@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -407,8 +408,8 @@ type coldPendingFinalizeScanCursor struct {
 	prevCompletedLSN       uint64
 	prevCompletedGID       [16]byte
 	viewMaxValid           uint64
-	viewAbortedSig         uint64
-	viewPendingFinMutSeq   uint64
+	abortedPruneGen        uint64
+	currentKeyMutated      bool
 }
 
 type pendingIdxDeleteBatch struct {
@@ -506,7 +507,7 @@ type Table struct {
 	pendingRunIdxDeletes     []pendingRunIdxDeleteBatch
 	pendingRunIdxDeleteBytes int64 // guarded by coldGateMu
 	coldPendingFinCursor     coldPendingFinalizeScanCursor // guarded by coldGateMu
-	coldPendingFinMutSeq     uint64                        // guarded by coldGateMu; bumped on any 'f' write/retire
+	coldIdxAbortedPruneGen   uint64                        // guarded by coldGateMu; bumped only when aborted epochs are pruned or reset
 	pendingFinSpillCursorGID [16]byte                      // guarded by coldGateMu
 	pendingFinSpillHasCursor bool                          // guarded by coldGateMu
 	hasPendingIdxDeletes     atomic.Bool
@@ -516,6 +517,7 @@ type Table struct {
 	runOwnerSeq                atomic.Uint64
 	evictedRunCount            atomic.Int64
 	evictedPendingFinCount     atomic.Int64
+	dramFinMaterializeStreak   atomic.Int32
 	ckptEvictedRunCount        int64 // guarded by coldGateMu
 	ckptEvictedPendingFinCount int64 // guarded by coldGateMu
 	coldRunVersionWriteSeq     atomic.Uint64
@@ -525,9 +527,11 @@ type Table struct {
 	// bounded disk-to-disk wide-cancel chunks (strictly nil in production).
 	wideCancelBetweenChunksHook func()
 	// Cold pointer eviction & ownership state.
-	// ptrOwnerSeq increments on every atomic DRAM <-> Pebble ownership change so
-	// multi-scan readers (ListPointers, ScopeStats, InspectBucket) can detect
-	// concurrent moves and retry on a consistent view.
+	// Odd/even ptrOwnerSeq seqlock: normal DRAM <-> Pebble pointer ownership
+	// transitions add 2 (preserving even parity while invalidating readers),
+	// and RestoreFromCheckpoint adds 1 on entry and 1 on exit so ptrOwnerSeq
+	// stays odd across the entire clear-and-reinstall window. Multi-scan
+	// readers retry on odd or changed values and escalate under coldGateMu.
 	ptrOwnerSeq               atomic.Uint64
 	readyGen                  atomic.Uint64
 	coldEvictedPtrCount       atomic.Int64
@@ -909,9 +913,48 @@ func (t *Table) FinalizePoolAllocatedBytes() int64 {
 
 // PendingFinalizeCount returns the number of finalized runs whose F job is
 // currently staged in DRAM pendingFinalizes or spilled to ColdIndex ('f'/'k')
-// awaiting a free finalize pool slot.
+// awaiting a free finalize pool slot. Uses odd/even runOwnerSeq retries
+// (falling back to cmu) so concurrent spill, materialization, or restore
+// transitions never expose a torn count.
 func (t *Table) PendingFinalizeCount() int {
-	return t.pendingFinalizes.Len() + int(t.evictedPendingFinCount.Load())
+	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
+		seq1 := t.runOwnerSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		n := t.pendingFinalizes.Len() + int(t.evictedPendingFinCount.Load())
+		if t.runOwnerSeq.Load() == seq1 {
+			return n
+		}
+	}
+	t.cmu.Lock()
+	n := t.pendingFinalizes.Len() + int(t.evictedPendingFinCount.Load())
+	t.cmu.Unlock()
+	return n
+}
+
+const maxDRAMFinStreakWhenColdPending = 2
+
+func (t *Table) shouldReserveFinalizeSlotForCold() bool {
+	return t.evictedPendingFinCount.Load() > 0 &&
+		t.stagedRunCancelEpochLoad() == 0 &&
+		t.dramFinMaterializeStreak.Load() >= maxDRAMFinStreakWhenColdPending
+}
+
+func (t *Table) noteDRAMFinalizeMaterialized(n int) {
+	if n <= 0 {
+		return
+	}
+	if t.evictedPendingFinCount.Load() == 0 {
+		if t.dramFinMaterializeStreak.Load() != 0 {
+			t.dramFinMaterializeStreak.Store(0)
+		}
+		return
+	}
+	if t.dramFinMaterializeStreak.Load() < maxDRAMFinStreakWhenColdPending {
+		t.dramFinMaterializeStreak.Add(int32(n))
+	}
 }
 
 // HasMaterializablePendingFinalizes reports without taking Table.cmu whether
@@ -924,7 +967,7 @@ func (t *Table) HasMaterializablePendingFinalizes() bool {
 		return false
 	}
 	hasDRAM := t.pendingFinalizes.Len() > 0
-	hasCold := t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0
+	hasCold := t.evictedPendingFinCount.Load() > 0 && t.partialApplyLSNAtomic.Load() == 0 && t.stagedRunCancelEpochLoad() == 0
 	if !hasDRAM && !hasCold {
 		return false
 	}
@@ -1191,9 +1234,12 @@ func (t *Table) clearColdMaintErr() {
 }
 
 // LastColdFatalError returns the most recent critical data-path cold storage
-// I/O error recorded on this Table, or nil when healthy.
+// or fatal ColdIndex error recorded on this Table, or nil when healthy.
 func (t *Table) LastColdFatalError() error {
 	if p := t.lastColdFatalErr.Load(); p != nil {
+		return *p
+	}
+	if p := t.lastColdIdxFatalErr.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -1239,6 +1285,20 @@ func (t *Table) recordColdIdxRetryErr(err error) {
 	}
 	errCopy := err
 	t.lastColdIdxRetryErr.Store(&errCopy)
+}
+
+// recordColdIdxErr classifies err and records permanent storage failures via
+// recordColdIdxFatalErr (surfacing through LastColdFatalError /
+// Shard.UnhealthyError) and transient errors via recordColdIdxRetryErr.
+func (t *Table) recordColdIdxErr(err error) {
+	if err == nil || (t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+		return
+	}
+	if isFatalColdStorageErr(err) {
+		t.recordColdIdxFatalErr(err)
+	} else if isRetryableColdIdxErr(err) {
+		t.recordColdIdxRetryErr(err)
+	}
 }
 
 // LastColdIdxFatalError returns the most recent unrecoverable ColdIndex
@@ -1514,6 +1574,21 @@ func (t *Table) pruneAbortedEpochsUpToLocked(scrubbed []EpochRange, maxEpoch uin
 	t.rawColdIdxAborted = coalesceEpochRanges(subtractAbortedEpochsUpTo(t.rawColdIdxAborted, scrubbed, maxEpoch))
 	t.rebuildColdIdxViewLocked()
 	t.coldIdxMetaMu.Unlock()
+	t.coldIdxAbortedPruneGen++
+}
+
+// noteColdPendingFinKeyMutLocked marks the active mid-key pending-finalize
+// scan cursor as mutated only when key matches the exact unfinished logical
+// key (EnqueueLSN, GroupID). Unrelated 'f' writes or retirements leave the
+// mid-key epoch cursor intact so concurrent traffic cannot reset a scan over a
+// deep aborted version stack. Caller locks coldGateMu.
+func (t *Table) noteColdPendingFinKeyMutLocked(key ColdPendingFinalizeKey) {
+	if t.coldPendingFinCursor.hasCursor &&
+		t.coldPendingFinCursor.hasEpochCursor &&
+		t.coldPendingFinCursor.afterEnqueueLSN == key.EnqueueLSN &&
+		t.coldPendingFinCursor.afterGroupID == key.GroupID {
+		t.coldPendingFinCursor.currentKeyMutated = true
+	}
 }
 
 func (t *Table) putInTransitColdLocked(id queue.ItemKey, item inTransitColdItem) {
@@ -1726,6 +1801,11 @@ func (t *Table) lookupLiveColdItemErrAt(itemKey queue.ItemKey, maxValid uint64, 
 		if errors.Is(err, ErrColdIndexClosed) {
 			return ColdIndexEntry{}, queue.PointerKey{}, false, err
 		}
+		if isFatalColdStorageErr(err) {
+			t.recordColdIdxFatalErr(err)
+			return ColdIndexEntry{}, queue.PointerKey{}, false, err
+		}
+		t.recordColdIdxErr(err)
 		return ColdIndexEntry{}, queue.PointerKey{}, false, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}
 	if !found {
@@ -1946,6 +2026,8 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 	t.pendingRunIdxDeletes = nil
 	t.pendingRunIdxDeleteBytes = 0
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
+	t.coldIdxAbortedPruneGen++
+	t.dramFinMaterializeStreak.Store(0)
 	t.pendingFinSpillCursorGID = [16]byte{}
 	t.pendingFinSpillHasCursor = false
 	t.pendingIdxRetiredMu.Lock()
@@ -2180,6 +2262,8 @@ func (t *Table) Close() error {
 	t.pendingRunIdxDeletes = nil
 	t.pendingRunIdxDeleteBytes = 0
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
+	t.coldIdxAbortedPruneGen++
+	t.dramFinMaterializeStreak.Store(0)
 	t.pendingFinSpillCursorGID = [16]byte{}
 	t.pendingFinSpillHasCursor = false
 	t.pendingIdxRetiredMu.Lock()

@@ -637,6 +637,11 @@ type runTracker struct {
 	// the Table sets it to count the anomaly.  it runs with mu locked and must
 	// not take a lock.
 	onCorrupt func(kind uint8, groupID [16]byte, err error)
+
+	// evictSampleChunkHook is an optional test hook invoked after releasing
+	// mu.RLock() in sampleEvictableRunRefs with the slots scanned in that lock
+	// acquisition (strictly nil in production).
+	evictSampleChunkHook func(scanned int)
 }
 
 // trackerDigest is a 128-bit multiset hash of the run tracker state.
@@ -2562,27 +2567,30 @@ func (r *runTracker) restoreEvictedState(st runTrackerEvictedState) {
 	r.evictedDigest = trackerDigestFromBytes(st.Digest)
 }
 
+const coldRunSampleMaxSlotsPerLock = 1024
+
 // sampleEvictableRunRefs steps a resumable cursor over resident runs under
-// r.mu.RLock() alone, returning lightweight {GroupID, Rev} pairs for
-// non-finalizing, non-zero-L4 runs with 1..MaxEvictableRunItems counted jobs,
-// along with the number of slab slots scanned and total slab length.
-func (r *runTracker) sampleEvictableRunRefs(maxCandidates, maxSlotScan int) (refs []coldRunCandidateRef, slotsScanned int, totalSlots int) {
+// r.mu.RLock() alone, stopping as soon as maxCandidates eligible runs are
+// sampled or maxSlotsToScan (clamped to coldRunSampleMaxSlotsPerLock) slab
+// slots have been examined so checkpoint sweeps never hold r.mu.RLock() across
+// unbounded resident slabs.
+func (r *runTracker) sampleEvictableRunRefs(maxCandidates, maxSlotsToScan int) (refs []coldRunCandidateRef, slotsScanned int, totalSlots int) {
 	if maxCandidates <= 0 {
 		return nil, 0, 0
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	n := uint32(len(r.runs))
 	if n == 0 || r.runActive == 0 {
+		r.mu.RUnlock()
 		return nil, 0, 0
 	}
 	cursor := r.evictScanCursor.Load()
 	if cursor >= n {
 		cursor = 0
 	}
-	maxScan := maxSlotScan
-	if maxScan <= 0 {
-		maxScan = maxCandidates * 8
+	maxScan := maxSlotsToScan
+	if maxScan <= 0 || maxScan > coldRunSampleMaxSlotsPerLock {
+		maxScan = coldRunSampleMaxSlotsPerLock
 	}
 	if maxScan > int(n) {
 		maxScan = int(n)
@@ -2607,6 +2615,11 @@ func (r *runTracker) sampleEvictableRunRefs(maxCandidates, maxSlotScan int) (ref
 		}
 	}
 	r.evictScanCursor.Store(idx)
+	hook := r.evictSampleChunkHook
+	r.mu.RUnlock()
+	if hook != nil {
+		hook(scanned)
+	}
 	return out, scanned, int(n)
 }
 

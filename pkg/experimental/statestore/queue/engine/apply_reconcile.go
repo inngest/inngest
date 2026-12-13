@@ -231,9 +231,9 @@ func (t *Table) RunTrackerStats() RunTrackerStats {
 	out.TrackedRuns = uint64(int64(t.runs.runActive) + t.runs.evictedRunCount)
 	out.FinalizeOnEmptyRuns = uint64(int64(t.runs.foeCount) + t.runs.evictedRunFOECount)
 	out.FinalizingRuns = uint64(int64(t.runs.foeCount-t.runs.unfinalizedCount) + (t.runs.evictedRunFOECount - t.runs.evictedRunUnfinalizedCount))
-	out.PendingFinalizeJobs = uint64(t.PendingFinalizeCount())
 	out.CountedJobs = uint64(int64(t.runs.itemActive) + t.runs.evictedRunItemCount)
 	t.runs.mu.RUnlock()
+	out.PendingFinalizeJobs = uint64(t.PendingFinalizeCount())
 	if !t.recon.scanDone.Load() {
 		out.QueuedFinalizeJobs = -1
 	} else {
