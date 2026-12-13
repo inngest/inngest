@@ -6,7 +6,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
-// ClaimWorkReq asks ClaimWork to lease due items from one key-queue
+// ClaimWorkReq asks ClaimWork to lease due items from one (potential key-queue)
 // bucket.  the ready scheduler chooses the bucket by
 // weight or due time.  if no bucket has eligible work before the wait ends,
 // the call returns an empty batch.

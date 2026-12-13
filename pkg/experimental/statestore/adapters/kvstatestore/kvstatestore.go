@@ -39,7 +39,8 @@ var (
 	_ kvClient     = (*cluster.Client)(nil)
 )
 
-// New returns a Store backed by client.
+// New returns a Store backed by client.  This implements the generic kv.Store,
+// generic kv.ListStore, and kvClient (specific to the statestore) interfaces
 func New(client *cluster.Client) *Store {
 	if client == nil {
 		return &Store{}
@@ -338,7 +339,12 @@ func toKVKey(k kv.Key, kind kvstore.Kind) (kvstore.Key, error) {
 	if err := k.Validate(); err != nil {
 		return kvstore.Key{}, err
 	}
-	key, err := kvstore.NewKey([32]byte(k.Tenant), kind, k.Namespace, k.Key)
+	key, err := kvstore.NewKey(
+		[32]byte(k.Tenant),
+		kind,
+		k.Namespace,
+		k.Key,
+	)
 	if err != nil {
 		return kvstore.Key{}, mapErr(err)
 	}
