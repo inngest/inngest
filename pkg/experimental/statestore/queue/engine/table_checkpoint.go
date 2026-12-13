@@ -1000,15 +1000,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 					(pe.Scope.L3 != zero && runScope.L3 != zero && pe.Scope.L3 != runScope.L3) {
 					return fmt.Errorf("statestore/queue: pendingFinalize groupID %x scope mismatch: %w", gid, errBadCheckpoint)
 				}
-				if pe.Scope.L1 == zero {
-					pe.Scope.L1 = runScope.L1
-				}
-				if pe.Scope.L2 == zero {
-					pe.Scope.L2 = runScope.L2
-				}
-				if pe.Scope.L3 == zero {
-					pe.Scope.L3 = runScope.L3
-				}
 			}
 		}
 	}
@@ -1017,6 +1008,15 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 
 	t.restoreGen.Add(1)
+	// Keep runOwnerSeq odd across the entire in-place replacement (including
+	// early error returns) so lock-free readers never observe cleared counts
+	// before restored evicted/resident state is installed.
+	runSeqEntered := t.beginRunOwnerSeqLocked()
+	defer func() {
+		t.endRunOwnerSeqLocked(runSeqEntered)
+		t.ptrOwnerSeq.Add(1)
+	}()
+	t.ptrOwnerSeq.Add(1)
 
 	// 1. Clear all existing volatile DRAM state & free off-heap ArenaHandles.
 	t.qmu.Lock()
@@ -1053,7 +1053,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.coldRunVersionWriteSeq.Store(0)
 	t.coldRunVersionScrubbedSeq = 0
 	t.pendingRunIdxDeletes = nil
-	t.runOwnerSeq.Add(2)
+	t.pendingRunIdxDeleteBytes = 0
+	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
+	t.pendingFinSpillCursorGID = [16]byte{}
+	t.pendingFinSpillHasCursor = false
 	t.evictedCancelMu.Lock()
 	t.evictedCancelPending = nil
 	t.evictedCancelMu.Unlock()
@@ -1074,7 +1077,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hasEverUsedShallowCold.Store(false)
 	t.coldPtrVersionWriteSeq.Store(0)
 	t.coldPtrVersionScrubbedSeq = 0
-	t.ptrOwnerSeq.Add(1)
 	t.resetColdScrubLocked()
 	t.unscrubbedDropLSN.Store(0)
 

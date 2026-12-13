@@ -318,7 +318,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		return ColdMaintStats{}, err
 	}
 	nowMS = t.EffectiveNowMS(nowMS)
-	t.runs.CompactIfSparse()
+	t.cmu.Lock()
+	if !t.closed.Load() {
+		t.runs.CompactIfSparse()
+	}
+	t.cmu.Unlock()
 	if t.HasMaterializablePendingFinalizes() {
 		_, _ = t.MaterializePendingFinalizes(256)
 	}

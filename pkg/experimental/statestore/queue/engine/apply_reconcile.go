@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -254,11 +255,29 @@ func (t *Table) RunTrackerStats() RunTrackerStats {
 
 // RunTrackerDigest returns the current run tracker digest (resident + evicted).
 // Two replicas that applied the same records return the same value regardless
-// of which runs are evicted to ColdIndex.
+// of which runs are evicted to ColdIndex. Uses odd/even runOwnerSeq retries
+// (falling back to cmu) so concurrent wide cancels or restores never expose an
+// intermediate half-applied digest.
 func (t *Table) RunTrackerDigest() [2]uint64 {
+	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
+		seq1 := t.runOwnerSeq.Load()
+		if seq1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		t.runs.mu.RLock()
+		d := t.runs.totalDigestLocked()
+		t.runs.mu.RUnlock()
+		if t.runOwnerSeq.Load() == seq1 {
+			return d
+		}
+	}
+	t.cmu.Lock()
 	t.runs.mu.RLock()
-	defer t.runs.mu.RUnlock()
-	return t.runs.totalDigestLocked()
+	d := t.runs.totalDigestLocked()
+	t.runs.mu.RUnlock()
+	t.cmu.Unlock()
+	return d
 }
 
 // --- run tracker access for reconcile ---
@@ -2007,7 +2026,10 @@ func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	snap := t.RunTrackerSnapshot()
+	snap, err := t.RunTrackerSnapshotErr()
+	if err != nil {
+		return err
+	}
 	tracked := make(map[[16]byte]struct{}, len(snap))
 	finalizingTracked := make(map[[16]byte]struct{})
 	for i := range snap {

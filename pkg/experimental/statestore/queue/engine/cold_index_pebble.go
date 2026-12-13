@@ -1674,6 +1674,22 @@ func (p *PebbleColdIndex) endReadDrainLocked() {
 	}
 }
 
+// PauseReadsForDrain enters read-drain mode so subsequent read calls fail fast
+// with ErrColdIndexDraining until the returned resume callback is invoked.
+func (p *PebbleColdIndex) PauseReadsForDrain() (resume func()) {
+	p.mu.Lock()
+	p.beginReadDrainLocked()
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.endReadDrainLocked()
+			p.mu.Unlock()
+		})
+	}
+}
+
 // enterReadIO pins an activeReadIO lease and returns the current *pebble.DB
 // without holding p.mu across Pebble I/O so slow disk reads or scans never
 // block writers (p.mu.Lock) or trigger Go sync.RWMutex reader convoys.

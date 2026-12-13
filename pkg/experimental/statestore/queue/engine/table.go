@@ -394,6 +394,21 @@ type coldIdxViewSnapshot struct {
 type pendingRunIdxDeleteBatch struct {
 	retireEpoch uint64
 	keys        ColdRunDeleteKeys
+	approxBytes int64
+}
+
+type coldPendingFinalizeScanCursor struct {
+	hasCursor              bool
+	afterEnqueueLSN        uint64
+	afterGroupID           [16]byte
+	hasEpochCursor         bool
+	beforeEpoch            uint64
+	prevCompletedHasCursor bool
+	prevCompletedLSN       uint64
+	prevCompletedGID       [16]byte
+	viewMaxValid           uint64
+	viewAbortedSig         uint64
+	viewPendingFinMutSeq   uint64
 }
 
 type pendingIdxDeleteBatch struct {
@@ -487,9 +502,14 @@ type Table struct {
 	maxStagedEpoch             uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
 	committedSpillEpoch        atomic.Uint64
 	coldIdxAborted             atomic.Pointer[[]EpochRange]
-	pendingIdxDeletes          []pendingIdxDeleteBatch
-	pendingRunIdxDeletes       []pendingRunIdxDeleteBatch
-	hasPendingIdxDeletes       atomic.Bool
+	pendingIdxDeletes        []pendingIdxDeleteBatch
+	pendingRunIdxDeletes     []pendingRunIdxDeleteBatch
+	pendingRunIdxDeleteBytes int64 // guarded by coldGateMu
+	coldPendingFinCursor     coldPendingFinalizeScanCursor // guarded by coldGateMu
+	coldPendingFinMutSeq     uint64                        // guarded by coldGateMu; bumped on any 'f' write/retire
+	pendingFinSpillCursorGID [16]byte                      // guarded by coldGateMu
+	pendingFinSpillHasCursor bool                          // guarded by coldGateMu
+	hasPendingIdxDeletes     atomic.Bool
 	// Odd/even runOwnerSeq seqlock wrapping every run/pending-finalize ownership
 	// transfer between DRAM and ColdIndex under cmu (odd = transfer in flight,
 	// even = quiescent).
@@ -1924,6 +1944,10 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAborted []EpochRange) {
 	t.pendingIdxDeletes = nil
 	t.pendingRunIdxDeletes = nil
+	t.pendingRunIdxDeleteBytes = 0
+	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
+	t.pendingFinSpillCursorGID = [16]byte{}
+	t.pendingFinSpillHasCursor = false
 	t.pendingIdxRetiredMu.Lock()
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
@@ -2154,6 +2178,10 @@ func (t *Table) Close() error {
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil
 	t.pendingRunIdxDeletes = nil
+	t.pendingRunIdxDeleteBytes = 0
+	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
+	t.pendingFinSpillCursorGID = [16]byte{}
+	t.pendingFinSpillHasCursor = false
 	t.pendingIdxRetiredMu.Lock()
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()

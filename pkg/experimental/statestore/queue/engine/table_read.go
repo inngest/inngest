@@ -94,12 +94,31 @@ func (t *Table) InspectTrackedRun(scopeL4, groupID [16]byte) (queue.InspectRunRe
 	return resp, nil
 }
 
+// ColdRunCounts returns the current count of evicted runs ('t') and spilled
+// pending finalizes ('f'/'k') stored in ColdIndex.
+func (t *Table) ColdRunCounts() (evictedRuns, evictedPendingFinalizes int64) {
+	return t.evictedRunCount.Load(), t.evictedPendingFinCount.Load()
+}
+
+// ColdIndex returns the Table's ColdIndex backend, if configured.
+func (t *Table) ColdIndex() ColdIndex {
+	return t.coldIdx
+}
+
 // SingletonSnapshot returns a deterministically sorted snapshot of all active
 // singleton locks and their tracked items across resident t.runs and ColdIndex
 // ('t') (for tests and parity verification).
 func (t *Table) SingletonSnapshot() []SingletonSnapshotEntry {
+	out, _ := t.SingletonSnapshotErr()
+	return out
+}
+
+// SingletonSnapshotErr returns a deterministically sorted snapshot of all
+// active singleton locks across resident t.runs and ColdIndex ('t'), returning
+// any ColdIndex read error instead of a partial result.
+func (t *Table) SingletonSnapshotErr() ([]SingletonSnapshotEntry, error) {
 	if t.coldIdx == nil {
-		return t.runs.SingletonSnapshot()
+		return t.runs.SingletonSnapshot(), nil
 	}
 	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
 		seq1 := t.runOwnerSeq.Load()
@@ -110,39 +129,53 @@ func (t *Table) SingletonSnapshot() []SingletonSnapshotEntry {
 		res := t.runs.SingletonSnapshot()
 		if t.evictedRunCount.Load() == 0 {
 			if t.runOwnerSeq.Load() == seq1 {
-				return res
+				return res, nil
 			}
 			continue
 		}
 		maxValid, aborted := t.coldIdxReadState()
 		evicted, err := t.listAllColdRuns(maxValid, aborted)
 		if err != nil {
-			return res
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return nil, queue.ErrClosed
+			}
+			return nil, err
 		}
 		if t.runOwnerSeq.Load() == seq1 {
-			return mergeSingletonSnapshots(res, evicted)
+			return mergeSingletonSnapshots(res, evicted), nil
 		}
 	}
 	t.coldGateMu.Lock()
 	defer t.coldGateMu.Unlock()
 	res := t.runs.SingletonSnapshot()
 	if t.evictedRunCount.Load() == 0 {
-		return res
+		return res, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
 	evicted, err := t.listAllColdRuns(maxValid, aborted)
 	if err != nil {
-		return res
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return nil, queue.ErrClosed
+		}
+		return nil, err
 	}
-	return mergeSingletonSnapshots(res, evicted)
+	return mergeSingletonSnapshots(res, evicted), nil
 }
 
 // RunTrackerSnapshot returns a deterministically sorted lossless snapshot of
 // all tracked runs (FinalizeOnEmpty, Finalizing, and singleton locks) across
 // resident t.runs and ColdIndex ('t').
 func (t *Table) RunTrackerSnapshot() []RunTrackerSnapshotEntry {
+	out, _ := t.RunTrackerSnapshotErr()
+	return out
+}
+
+// RunTrackerSnapshotErr returns a deterministically sorted lossless snapshot of
+// all tracked runs across resident t.runs and ColdIndex ('t'), returning any
+// ColdIndex read error instead of a partial result.
+func (t *Table) RunTrackerSnapshotErr() ([]RunTrackerSnapshotEntry, error) {
 	if t.coldIdx == nil {
-		return t.runs.Snapshot()
+		return t.runs.Snapshot(), nil
 	}
 	for attempt := 0; attempt < maxRunOwnerSeqlockRetries; attempt++ {
 		seq1 := t.runOwnerSeq.Load()
@@ -153,31 +186,37 @@ func (t *Table) RunTrackerSnapshot() []RunTrackerSnapshotEntry {
 		res := t.runs.Snapshot()
 		if t.evictedRunCount.Load() == 0 {
 			if t.runOwnerSeq.Load() == seq1 {
-				return res
+				return res, nil
 			}
 			continue
 		}
 		maxValid, aborted := t.coldIdxReadState()
 		evicted, err := t.listAllColdRuns(maxValid, aborted)
 		if err != nil {
-			return res
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return nil, queue.ErrClosed
+			}
+			return nil, err
 		}
 		if t.runOwnerSeq.Load() == seq1 {
-			return mergeRunTrackerSnapshots(res, evicted)
+			return mergeRunTrackerSnapshots(res, evicted), nil
 		}
 	}
 	t.coldGateMu.Lock()
 	defer t.coldGateMu.Unlock()
 	res := t.runs.Snapshot()
 	if t.evictedRunCount.Load() == 0 {
-		return res
+		return res, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
 	evicted, err := t.listAllColdRuns(maxValid, aborted)
 	if err != nil {
-		return res
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return nil, queue.ErrClosed
+		}
+		return nil, err
 	}
-	return mergeRunTrackerSnapshots(res, evicted)
+	return mergeRunTrackerSnapshots(res, evicted), nil
 }
 
 // VerifySingletonInvariants verifies the run tracker's bijection, DLL,
@@ -892,22 +931,38 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 	}
 
 	// 1. Collect from HeadWindow and L0 under QueueStripe so ArenaHandles stay pinned,
-	//    retrying if pointer ownership moves between DRAM and Pebble mid-read.
+	//    and for FinalizePointer also collect DRAM pendingFinalizes + ColdIndex 'f'
+	//    within the same odd/even runOwnerSeq + ptrOwnerSeq seqlock loop so concurrent
+	//    materialization or pending-finalize spill never causes a false miss.
 	st := t.stripeOf(req.Pointer)
 	ptrHash := req.Pointer.PointerHash()
+	isFinPtr := queue.IsFinalizePointer(req.Pointer)
 	var seen map[queue.ItemKey]struct{}
 	var out []queue.StoredItem
 	var hasCold, hasColdWheel bool
-	const maxOwnerRetries = 4
-	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
-		verBefore := t.ptrOwnerSeq.Load()
-		seen = make(map[queue.ItemKey]struct{})
-		out = out[:0]
+
+	const pendingPageSize = 256
+	trimLimit := max(maxItems*2, 512)
+	sortTrimPending := func(list []PendingFinalizeEntry, limit int) []PendingFinalizeEntry {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].AtMS != list[j].AtMS {
+				return list[i].AtMS < list[j].AtMS
+			}
+			ki := queue.FinalizeItemKey(list[i].GroupID)
+			kj := queue.FinalizeItemKey(list[j].GroupID)
+			return ki.Less(kj)
+		})
+		if len(list) > limit {
+			return list[:limit]
+		}
+		return list
+	}
+	readHotAndL0 := func() (needColdBase bool, err error) {
 		st.mu.Lock()
 		ps := st.ptrs[req.Pointer]
 		hasCold = ps != nil && ps.coldCount > 0
 		hasColdWheel = ps != nil && ps.coldWheelCount > 0
-		needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+		needColdBase = (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
 		var arenaReadErr error
 		if ps != nil {
 			hwCollected := 0
@@ -918,9 +973,9 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if !inRange(e.AtMS) || !afterCursor(e.AtMS, e.ItemIDHash) {
 					return true
 				}
-				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
-				if err != nil {
-					arenaReadErr = err
+				idB, ckB, plB, rErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
+				if rErr != nil {
+					arenaReadErr = rErr
 					return false
 				}
 				seen[e.ItemIDHash] = struct{}{}
@@ -952,9 +1007,9 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				if !inRange(ent.Entry.AtMS) || !afterCursor(ent.Entry.AtMS, ent.Entry.ItemIDHash) {
 					continue
 				}
-				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
-				if err != nil {
-					arenaReadErr = err
+				idB, ckB, plB, rErr := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
+				if rErr != nil {
+					arenaReadErr = rErr
 					break
 				}
 				seen[ent.Entry.ItemIDHash] = struct{}{}
@@ -976,10 +1031,151 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			}
 		}
 		st.mu.Unlock()
+		return needColdBase, arenaReadErr
+	}
+	collectDRAMPending := func(pendingOut []PendingFinalizeEntry) []PendingFinalizeEntry {
+		if t.pendingFinalizes.Len() == 0 {
+			return pendingOut
+		}
+		maxPages := t.pendingFinalizes.Len()/pendingPageSize + 4
+		var (
+			cursorGID [16]byte
+			hasCursor bool
+		)
+		for page := 0; page < maxPages; page++ {
+			entries, nextGID, hasMore := t.pendingFinalizes.SnapshotPointerPage(req.Pointer, cursorGID, hasCursor, pendingPageSize)
+			for _, pe := range entries {
+				if queue.FinalizePointer(pe.Scope) != req.Pointer {
+					continue
+				}
+				fKey := queue.FinalizeItemKey(pe.GroupID)
+				if _, dup := seen[fKey]; dup {
+					continue
+				}
+				if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
+					continue
+				}
+				seen[fKey] = struct{}{}
+				pendingOut = append(pendingOut, pe)
+			}
+			if len(pendingOut) > trimLimit {
+				pendingOut = sortTrimPending(pendingOut, maxItems)
+			}
+			if !hasMore {
+				break
+			}
+			cursorGID = nextGID
+			hasCursor = true
+		}
+		return pendingOut
+	}
+	collectColdPending := func(pendingOut []PendingFinalizeEntry) ([]PendingFinalizeEntry, error) {
+		if t.coldIdx == nil || t.evictedPendingFinCount.Load() == 0 {
+			return pendingOut, nil
+		}
+		maxValid, aborted := t.coldIdxReadState()
+		var (
+			hasCursor      bool
+			afterLSN       uint64
+			afterGID       [16]byte
+			hasEpochCursor bool
+			beforeEpoch    uint64
+		)
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			res, readErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
+				HasCursor:       hasCursor,
+				AfterEnqueueLSN: afterLSN,
+				AfterGroupID:    afterGID,
+				HasEpochCursor:  hasEpochCursor,
+				BeforeEpoch:     beforeEpoch,
+				Limit:           pendingPageSize,
+				MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
+			}, maxValid, aborted)
+			if readErr != nil {
+				if t.closed.Load() && errors.Is(readErr, ErrColdIndexClosed) {
+					return nil, queue.ErrClosed
+				}
+				return nil, readErr
+			}
+			for _, pf := range res.Entries {
+				if queue.FinalizePointer(pf.Scope) != req.Pointer {
+					continue
+				}
+				fKey := queue.FinalizeItemKey(pf.GroupID)
+				if _, dup := seen[fKey]; dup {
+					continue
+				}
+				if !inRange(pf.AtMS) || !afterCursor(pf.AtMS, fKey) {
+					continue
+				}
+				seen[fKey] = struct{}{}
+				pendingOut = append(pendingOut, PendingFinalizeEntry{
+					GroupID:    pf.GroupID,
+					Scope:      pf.Scope,
+					EnqueueLSN: pf.EnqueueLSN,
+					AtMS:       pf.AtMS,
+				})
+			}
+			if len(pendingOut) > trimLimit {
+				pendingOut = sortTrimPending(pendingOut, maxItems)
+			}
+			if !res.HasMore {
+				break
+			}
+			hasCursor = res.HasNextCursor
+			afterLSN = res.NextAfterEnqueueLSN
+			afterGID = res.NextAfterGroupID
+			hasEpochCursor = res.HasNextEpochCursor
+			beforeEpoch = res.NextBeforeEpoch
+		}
+		return pendingOut, nil
+	}
+	appendPendingToOut := func(pendingOut []PendingFinalizeEntry) {
+		if len(pendingOut) == 0 {
+			return
+		}
+		if len(pendingOut) > maxItems {
+			pendingOut = sortTrimPending(pendingOut, maxItems)
+		}
+		for _, pe := range pendingOut {
+			out = append(out, queue.StoredItem{
+				Pointer:    req.Pointer,
+				ItemID:     queue.FinalizeItemID(pe.GroupID),
+				ItemIDHash: queue.FinalizeItemKey(pe.GroupID),
+				GroupID:    pe.GroupID,
+				AtMS:       pe.AtMS,
+				EnqueueLSN: pe.EnqueueLSN,
+				Flags:      queue.ItemFlagFinalize,
+				Location:   queue.ItemLocHot,
+			})
+		}
+	}
+
+	maxOwnerRetries := 4
+	if isFinPtr {
+		maxOwnerRetries = maxRunOwnerSeqlockRetries
+	}
+	consistent := false
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		var runSeqBefore uint64
+		if isFinPtr {
+			runSeqBefore = t.runOwnerSeq.Load()
+			if runSeqBefore&1 != 0 {
+				runtime.Gosched()
+				continue
+			}
+		}
+		verBefore := t.ptrOwnerSeq.Load()
+		seen = make(map[queue.ItemKey]struct{})
+		out = out[:0]
+
+		needColdBase, arenaReadErr := readHotAndL0()
 		if arenaReadErr != nil {
 			return nil, arenaReadErr
 		}
-
 		if needColdBase {
 			maxValid, aborted := t.coldIdxReadState()
 			meta, found, mErr := t.coldIdx.GetPointerMeta(req.Pointer.Scope.L4, ptrHash, maxValid, aborted)
@@ -998,9 +1194,73 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 				}
 			}
 		}
-		if t.ptrOwnerSeq.Load() == verBefore {
+		var pendingOut []PendingFinalizeEntry
+		if isFinPtr && (t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0) {
+			pendingOut = collectDRAMPending(pendingOut)
+			var cErr error
+			pendingOut, cErr = collectColdPending(pendingOut)
+			if cErr != nil {
+				return nil, cErr
+			}
+		}
+		if t.ptrOwnerSeq.Load() == verBefore && (!isFinPtr || t.runOwnerSeq.Load() == runSeqBefore) {
+			appendPendingToOut(pendingOut)
+			consistent = true
 			break
 		}
+	}
+	if !consistent && isFinPtr {
+		// Escalate on sustained finalize ownership contention: hold coldGateMu
+		// for ColdIndex reads (strictly OFF cmu), then acquire cmu briefly for
+		// DRAM hot/L0/pendingFinalizes so no concurrent materialization or spill
+		// can split the combined read.
+		t.coldGateMu.Lock()
+		seen = make(map[queue.ItemKey]struct{})
+		out = out[:0]
+		coldPending, cErr := collectColdPending(nil)
+		if cErr != nil {
+			t.coldGateMu.Unlock()
+			return nil, cErr
+		}
+		// Reset seen so DRAM hot/L0/pending entries take precedence and dedup against coldPending.
+		seen = make(map[queue.ItemKey]struct{})
+		t.cmu.Lock()
+		needColdBase, arenaReadErr := readHotAndL0()
+		pendingOut := collectDRAMPending(nil)
+		t.cmu.Unlock()
+		if arenaReadErr != nil {
+			t.coldGateMu.Unlock()
+			return nil, arenaReadErr
+		}
+		if needColdBase {
+			maxValid, aborted := t.coldIdxReadState()
+			meta, found, mErr := t.coldIdx.GetPointerMeta(req.Pointer.Scope.L4, ptrHash, maxValid, aborted)
+			if mErr != nil {
+				t.coldGateMu.Unlock()
+				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+					return nil, queue.ErrClosed
+				}
+				return nil, mErr
+			}
+			if found {
+				if meta.ColdCount > 0 {
+					hasCold = true
+				}
+				if meta.ColdWheelCount > 0 {
+					hasColdWheel = true
+				}
+			}
+		}
+		t.coldGateMu.Unlock()
+		for _, pe := range coldPending {
+			fKey := queue.FinalizeItemKey(pe.GroupID)
+			if _, dup := seen[fKey]; dup {
+				continue
+			}
+			seen[fKey] = struct{}{}
+			pendingOut = append(pendingOut, pe)
+		}
+		appendPendingToOut(pendingOut)
 	}
 
 	// 2. Collect any live inTransitCold items for req.Pointer.
@@ -1022,147 +1282,6 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		out = append(out, storedItemFromCold(req.Pointer, &it.Item))
 	}
 	t.trackerMu.Unlock()
-
-	// 2b. Collect any matching pending finalize entries (DRAM pendingFinalizes
-	//     and spilled ColdIndex 'f' entries) for FinalizePointer in bounded
-	//     pages so pendingFinalizes.mu is never held for an O(N) scan.
-	if queue.IsFinalizePointer(req.Pointer) && (t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0) {
-		const pageSize = 256
-		var (
-			pendingOut []PendingFinalizeEntry
-			trimLimit  = max(maxItems*2, 512)
-		)
-		if t.pendingFinalizes.Len() > 0 {
-			maxPages := t.pendingFinalizes.Len()/pageSize + 4
-			var (
-				cursorGID [16]byte
-				hasCursor bool
-			)
-			for page := 0; page < maxPages; page++ {
-				entries, nextGID, hasMore := t.pendingFinalizes.SnapshotPointerPage(req.Pointer, cursorGID, hasCursor, pageSize)
-				for _, pe := range entries {
-					if queue.FinalizePointer(pe.Scope) != req.Pointer {
-						continue
-					}
-					fKey := queue.FinalizeItemKey(pe.GroupID)
-					if _, dup := seen[fKey]; dup {
-						continue
-					}
-					if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
-						continue
-					}
-					seen[fKey] = struct{}{}
-					pendingOut = append(pendingOut, pe)
-				}
-				if len(pendingOut) > trimLimit {
-					sort.Slice(pendingOut, func(i, j int) bool {
-						if pendingOut[i].AtMS != pendingOut[j].AtMS {
-							return pendingOut[i].AtMS < pendingOut[j].AtMS
-						}
-						ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
-						kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
-						return ki.Less(kj)
-					})
-					pendingOut = pendingOut[:maxItems]
-				}
-				if !hasMore {
-					break
-				}
-				cursorGID = nextGID
-				hasCursor = true
-			}
-		}
-		if t.coldIdx != nil && t.evictedPendingFinCount.Load() > 0 {
-			maxValid, aborted := t.coldIdxReadState()
-			var (
-				hasCursor      bool
-				afterLSN       uint64
-				afterGID       [16]byte
-				hasEpochCursor bool
-				beforeEpoch    uint64
-			)
-			for {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				res, readErr := t.coldIdx.ListColdPendingFinalizes(ColdPendingFinalizeListOptions{
-					HasCursor:       hasCursor,
-					AfterEnqueueLSN: afterLSN,
-					AfterGroupID:    afterGID,
-					HasEpochCursor:  hasEpochCursor,
-					BeforeEpoch:     beforeEpoch,
-					Limit:           pageSize,
-					MaxPhysicalKeys: MaxColdCancelPhysicalKeys,
-				}, maxValid, aborted)
-				if readErr != nil {
-					if t.closed.Load() && errors.Is(readErr, ErrColdIndexClosed) {
-						return nil, queue.ErrClosed
-					}
-					return nil, readErr
-				}
-				for _, pf := range res.Entries {
-					if queue.FinalizePointer(pf.Scope) != req.Pointer {
-						continue
-					}
-					fKey := queue.FinalizeItemKey(pf.GroupID)
-					if _, dup := seen[fKey]; dup {
-						continue
-					}
-					if !inRange(pf.AtMS) || !afterCursor(pf.AtMS, fKey) {
-						continue
-					}
-					pendingOut = append(pendingOut, PendingFinalizeEntry{
-						GroupID:    pf.GroupID,
-						Scope:      pf.Scope,
-						EnqueueLSN: pf.EnqueueLSN,
-						AtMS:       pf.AtMS,
-					})
-				}
-				if len(pendingOut) > trimLimit {
-					sort.Slice(pendingOut, func(i, j int) bool {
-						if pendingOut[i].AtMS != pendingOut[j].AtMS {
-							return pendingOut[i].AtMS < pendingOut[j].AtMS
-						}
-						ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
-						kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
-						return ki.Less(kj)
-					})
-					pendingOut = pendingOut[:maxItems]
-				}
-				if !res.HasMore {
-					break
-				}
-				hasCursor = res.HasNextCursor
-				afterLSN = res.NextAfterEnqueueLSN
-				afterGID = res.NextAfterGroupID
-				hasEpochCursor = res.HasNextEpochCursor
-				beforeEpoch = res.NextBeforeEpoch
-			}
-		}
-		if len(pendingOut) > maxItems {
-			sort.Slice(pendingOut, func(i, j int) bool {
-				if pendingOut[i].AtMS != pendingOut[j].AtMS {
-					return pendingOut[i].AtMS < pendingOut[j].AtMS
-				}
-				ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
-				kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
-				return ki.Less(kj)
-			})
-			pendingOut = pendingOut[:maxItems]
-		}
-		for _, pe := range pendingOut {
-			out = append(out, queue.StoredItem{
-				Pointer:    req.Pointer,
-				ItemID:     queue.FinalizeItemID(pe.GroupID),
-				ItemIDHash: queue.FinalizeItemKey(pe.GroupID),
-				GroupID:    pe.GroupID,
-				AtMS:       pe.AtMS,
-				EnqueueLSN: pe.EnqueueLSN,
-				Flags:      queue.ItemFlagFinalize,
-				Location:   queue.ItemLocHot,
-			})
-		}
-	}
 
 	// 3. Collect from Cold FIFO (Pebble 'q' or ODirect LanePriority+LaneNormal)
 	//    and Cold Wheel under coldGateMu.

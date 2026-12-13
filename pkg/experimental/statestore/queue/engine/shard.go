@@ -767,14 +767,19 @@ func (s *Shard) Table() *Table {
 	return s.table.Load()
 }
 
-// HasMaterializablePendingFinalizes reports without acquiring Shard.applyStateMu
-// whether the active Table has pending finalize jobs ready to materialize.
+// HasMaterializablePendingFinalizes reports whether the active Table has
+// pending finalize jobs ready to materialize while pinning the Table against
+// concurrent snapshot installs and Close without blocking on paused ops.
 func (s *Shard) HasMaterializablePendingFinalizes() bool {
 	if s.closed.Load() || s.closing.Load() {
 		return false
 	}
-	tbl := s.table.Load()
-	return tbl != nil && tbl.HasMaterializablePendingFinalizes()
+	var ready bool
+	_ = s.withTablePinned(false, func(tbl *Table) error {
+		ready = tbl.HasMaterializablePendingFinalizes()
+		return nil
+	})
+	return ready
 }
 
 // ListPointers delegates active pointer enumeration to the shard's active Table

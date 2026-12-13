@@ -403,6 +403,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					EncodedLen:  encLen,
 				}
 				var events []queue.ReadyEvent
+				runSeqEntered := t.beginRunOwnerSeqLocked()
 				st := t.stripeOf(finPtr)
 				st.mu.Lock()
 				ps := t.getOrCreatePointerLocked(st, finPtr)
@@ -448,6 +449,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				newDepth := ps.backlog()
 				t.updatePointerReadinessLocked(ps, &events)
 				st.mu.Unlock()
+				t.endRunOwnerSeqLocked(runSeqEntered)
 				t.bufferTelemetryLocked(finPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 				t.emitEvents(events)
 				return nil

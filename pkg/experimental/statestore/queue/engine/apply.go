@@ -540,15 +540,19 @@ func (t *Table) materializePendingFinalizesLocked(maxBatch int) (int, error) {
 			_ = t.arena.Free(h)
 			return materialized, growErr
 		}
+		runSeqEntered := t.beginRunOwnerSeqLocked()
 		inserted, dup, insErr := t.insertFinalizeItemLocked(pe.EnqueueLSN, pe.AtMS, FinalizeSpec{
 			GroupID: pe.GroupID,
 			Scope:   pe.Scope,
 		}, h, encLen)
+		if insErr == nil {
+			if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
+				t.runs.SetPendingFinalize(pe.GroupID, false)
+			}
+		}
+		t.endRunOwnerSeqLocked(runSeqEntered)
 		if insErr != nil {
 			return materialized, insErr
-		}
-		if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
-			t.runs.SetPendingFinalize(pe.GroupID, false)
 		}
 		if inserted && !dup {
 			materialized++
@@ -578,15 +582,19 @@ func (t *Table) materializeOnePendingFinalizeForceLocked() (int, error) {
 		_ = t.arena.Free(h)
 		return 0, growErr
 	}
+	runSeqEntered := t.beginRunOwnerSeqLocked()
 	inserted, dup, insErr := t.insertFinalizeItemLocked(pe.EnqueueLSN, pe.AtMS, FinalizeSpec{
 		GroupID: pe.GroupID,
 		Scope:   pe.Scope,
 	}, h, encLen)
+	if insErr == nil {
+		if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
+			t.runs.SetPendingFinalize(pe.GroupID, false)
+		}
+	}
+	t.endRunOwnerSeqLocked(runSeqEntered)
 	if insErr != nil {
 		return 0, insErr
-	}
-	if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
-		t.runs.SetPendingFinalize(pe.GroupID, false)
 	}
 	if inserted && !dup {
 		return 1, nil
@@ -626,8 +634,10 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 			return false
 		}
 		oldDepth := ps.backlog()
+		runSeqEntered := t.beginRunOwnerSeqLocked()
 		deleted, ok := ps.hw.DeleteByID(cand.ItemIDHash)
 		if !ok {
+			t.endRunOwnerSeqLocked(runSeqEntered)
 			return false
 		}
 		t.hotItemCount.Add(-1)
@@ -645,6 +655,7 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 		if t.pendingFinalizes.PushFront(pe) {
 			t.runs.SetPendingFinalize(deleted.GroupID, true)
 		}
+		t.endRunOwnerSeqLocked(runSeqEntered)
 		t.trackerMu.Lock()
 		t.tracker.RemoveItem(deleted.ItemIDHash)
 		t.trackerMu.Unlock()
