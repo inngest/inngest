@@ -374,7 +374,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			if liveColdPtrs != nil && ps.coldCount > 0 {
 				liveColdPtrs[ptr.PointerHash()] = struct{}{}
 			}
-			if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked && ps.lastUnparkedAtMS == 0 && !ps.sequential {
+			if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked && ps.lastUnparkedAtMS == 0 {
 				continue
 			}
 			snap.Pointers = append(snap.Pointers, ckptPointerMeta{
@@ -387,7 +387,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				Parked:           ps.parked,
 				WakeAtMS:         ps.wakeAtMS,
 				LastUnparkedAtMS: ps.lastUnparkedAtMS,
-				Sequential:       ps.sequential,
+				Sequential:       ps.sequential && (ps.backlog() > 0 || ps.inProgCount > 0),
 				StorageTier:      ps.coldStorageTier,
 				ShallowFIFOBytes: ps.shallowFIFOBytes,
 			})
@@ -1068,6 +1068,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.evictedColdItemCount.Store(0)
 	t.evictedColdWheelCount.Store(0)
 	t.evictedReadyPtrCount.Store(0)
+	t.evictedSeqPtrCount.Store(0)
+	t.evictedSeqMayExist.Store(false)
 	t.evictedShallowPtrCount.Store(0)
 	t.evictedShallowItemCount.Store(0)
 	t.setEvictedShallowTombSafeLSNLocked(0)
@@ -1093,6 +1095,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			}
 		}
 		clear(st.ptrs)
+		st.clearLRULocked()
 		st.clearReadyLocked()
 		clear(st.pendingEnqueues)
 		clear(st.pendingClaims)
@@ -1521,6 +1524,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		snap.EvictedReadyPtrCount > 0 || snap.EvictedShallowPtrCount > 0 || snap.EvictedShallowItemCount > 0 ||
 		snap.EvictedShallowTombSafeLSN > 0 {
 		t.coldEvictedPtrCount.Store(snap.EvictedColdPtrCount)
+		t.evictedSeqMayExist.Store(snap.EvictedColdPtrCount > 0)
 		t.evictedColdItemCount.Store(snap.EvictedColdItemCount)
 		t.evictedColdWheelCount.Store(snap.EvictedColdWheelCount)
 		t.evictedReadyPtrCount.Store(snap.EvictedReadyPtrCount)

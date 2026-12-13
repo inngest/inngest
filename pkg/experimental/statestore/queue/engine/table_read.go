@@ -2379,9 +2379,10 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 
 	readOnce := func() ([]queue.PointerSummary, error) {
 		type hotEntryRec struct {
-			idx            int // -1 if not yet appended to out
-			coldMetaLoaded bool
-			hasMin         bool
+			idx              int // -1 if not yet appended to out
+			coldMetaLoaded   bool
+			cancelClearedSeq bool
+			hasMin           bool
 		}
 		var out []queue.PointerSummary
 		hotIdx := make(map[queue.PointerKey]hotEntryRec)
@@ -2394,7 +2395,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				}
 				activeHot := ps.backlog() > 0 || ps.inProgCount > 0 || ps.parked
 				if !activeHot {
-					hotIdx[ptr] = hotEntryRec{idx: -1, coldMetaLoaded: ps.coldMetaLoaded}
+					hotIdx[ptr] = hotEntryRec{idx: -1, coldMetaLoaded: ps.coldMetaLoaded, cancelClearedSeq: ps.cancelClearedSeq}
 					continue
 				}
 				minAt, hasMin := ps.minHotOrColdAtMS()
@@ -2416,7 +2417,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				if ps.parked {
 					parkWake = ps.wakeAtMS
 				}
-				hotIdx[ptr] = hotEntryRec{idx: len(out), coldMetaLoaded: ps.coldMetaLoaded, hasMin: hasMin}
+				hotIdx[ptr] = hotEntryRec{idx: len(out), coldMetaLoaded: ps.coldMetaLoaded, cancelClearedSeq: ps.cancelClearedSeq, hasMin: hasMin}
 				out = append(out, queue.PointerSummary{
 					Pointer:                 ptr,
 					MinAtMS:                 minAt,
@@ -2457,6 +2458,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 					hasColdMin = true
 				}
 			}
+			seq := pm.Sequential
 			if rec, inHot := hotIdx[pm.Pointer]; inHot {
 				if rec.coldMetaLoaded {
 					continue
@@ -2468,10 +2470,13 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 					if hasColdMin && (!rec.hasMin || coldMinAt < s.MinAtMS) {
 						s.MinAtMS = coldMinAt
 					}
-					if pm.Sequential {
+					if pm.Sequential && !rec.cancelClearedSeq {
 						s.Sequential = true
 					}
 					continue
+				}
+				if rec.cancelClearedSeq {
+					seq = false
 				}
 			}
 			var parkWake int64
@@ -2486,7 +2491,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				Parked:         pm.Parked,
 				ParkWakeAtMS:   parkWake,
 				Paused:         t.scopeCtrl.IsPointerPaused(pm.Pointer),
-				Sequential:     pm.Sequential,
+				Sequential:     seq,
 			})
 		}
 		return out, nil
@@ -2905,6 +2910,7 @@ func (t *Table) scanColdOverflowPass(
 
 	cutoffMS := nowMS + lookaheadMS
 	passEvictGen := hub.OverflowEvictGen()
+	passPauseGen := hub.ScopePauseGen()
 	skipScope := func(sc queue.ScopePath) bool {
 		return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
 	}
@@ -3075,12 +3081,21 @@ func (t *Table) scanColdOverflowPass(
 	}
 
 	out.nextCursor = curCursor
-	out.foundDue = len(discovered)
 	if len(deferredEvents) > 0 {
-		hub.seedOverflowReady(deferredEvents, false, cutoffMS, 0, true, passEvictGen)
+		hub.seedOverflowReadyGuarded(deferredEvents, false, cutoffMS, 0, true, passEvictGen, true, passPauseGen)
 	}
 	if len(discovered) > 0 {
-		out.seeded = hub.seedOverflowReady(discovered, rotateAdmit, cutoffMS, maxRotAdd, false, 0)
+		seeded := hub.seedOverflowReadyGuarded(discovered, rotateAdmit, cutoffMS, maxRotAdd, false, 0, true, passPauseGen)
+		if hub.ScopePauseGen() == passPauseGen {
+			out.foundDue = len(discovered)
+			out.seeded = seeded
+		} else {
+			out.exhausted = false
+			out.hitBudget = true
+		}
+	} else if hub.ScopePauseGen() != passPauseGen {
+		out.exhausted = false
+		out.hitBudget = true
 	}
 	return out, nil
 }
@@ -3148,6 +3163,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		dramScanned = true
 		startRemoveGen := t.readyRemoveGen.Load()
 		dramPassEvictGen := hub.OverflowEvictGen()
+		dramPassPauseGen := hub.ScopePauseGen()
 		const perStripeSlice = 64
 		maxDRAMExamined := 256
 		if maxEntries > 0 {
@@ -3287,13 +3303,22 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		nextDRAMCur = dramProbeCursor{stripe: curS, offset: curOff}
 
 		if len(dramDeferred) > 0 {
-			hub.seedOverflowReady(dramDeferred, false, cutoffMS, 0, true, dramPassEvictGen)
+			hub.seedOverflowReadyGuarded(dramDeferred, false, cutoffMS, 0, true, dramPassEvictGen, true, dramPassPauseGen)
 		}
 		if len(dramDue) > 0 {
-			out.FoundDue += len(dramDue)
-			out.Seeded += hub.seedOverflowReady(dramDue, rotate, cutoffMS, maxRot, false, 0)
+			seeded := hub.seedOverflowReadyGuarded(dramDue, rotate, cutoffMS, maxRot, false, 0, true, dramPassPauseGen)
+			if hub.ScopePauseGen() == dramPassPauseGen {
+				out.FoundDue += len(dramDue)
+				out.Seeded += seeded
+			} else {
+				dramNeedsRetry = true
+			}
 		}
-		dramExhausted = startedFromZero && finishedAllStripes && !dramSkippedAny && t.readyRemoveGen.Load() == startRemoveGen
+		pauseClean := hub.ScopePauseGen() == dramPassPauseGen
+		if !pauseClean {
+			dramNeedsRetry = true
+		}
+		dramExhausted = startedFromZero && finishedAllStripes && !dramSkippedAny && t.readyRemoveGen.Load() == startRemoveGen && pauseClean
 	}
 
 	runColdScan := func(maxRot int) {
@@ -3478,6 +3503,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 	nowMS := t.EffectiveNowMS(t.clock.NowMS())
 	for drainAttempt := 0; ; drainAttempt++ {
 		passEvictGen := hub.OverflowEvictGen()
+		passPauseGen := hub.ScopePauseGen()
 		maxValid, aborted := t.coldIdxReadState()
 		opts := ColdReadyScanOptions{
 			HasCutoffMS:         true,
@@ -3593,9 +3619,9 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 		}
 		if scanErr == nil {
 			if len(deferredEvents) > 0 {
-				hub.seedOverflowReady(deferredEvents, false, cutoffMS, 0, true, passEvictGen)
+				hub.seedOverflowReadyGuarded(deferredEvents, false, cutoffMS, 0, true, passEvictGen, true, passPauseGen)
 			}
-			n := hub.SeedColdReady(discovered)
+			n := hub.seedOverflowReadyGuarded(discovered, false, 0, 0, false, 0, true, passPauseGen)
 			return len(discovered), n, wakeAt, hasWake, nil
 		}
 		if errors.Is(scanErr, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {
@@ -4157,15 +4183,44 @@ func (t *Table) ClientDeathStats() queue.ClientDeathSnapshot {
 	return t.telemetry.ClientDeathSnapshot()
 }
 
+func (t *Table) countUnpausedResidentReady() int64 {
+	var count int64
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		st.mu.Lock()
+		for _, ptr := range st.readyList {
+			ps := st.ptrs[ptr]
+			if ps != nil && ps.isReady && !ps.parked && !t.scopeCtrl.IsPointerPaused(ptr) && ps.canBeReady() {
+				count++
+			}
+		}
+		st.mu.Unlock()
+	}
+	return count
+}
+
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() queue.QueueStats {
 	cg, ci, cp, br, _ := t.tombstones.Counts()
 	pendingFin := int64(t.PendingFinalizeCount())
 
+	var readyCount int64
+	if t.scopeCtrl.PausedCount() == 0 {
+		readyCount = t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load()
+	} else if t.evictedReadyPtrCount.Load() > 0 {
+		if readyEvs, err := t.ReadyPointersErr(); err == nil {
+			readyCount = int64(len(readyEvs))
+		} else {
+			readyCount = t.countUnpausedResidentReady()
+		}
+	} else {
+		readyCount = t.countUnpausedResidentReady()
+	}
+
 	return queue.QueueStats{
 		BacklogSize:          t.backlogSize.Load() + pendingFin,
 		InProgCount:          t.inProgCount.Load(),
-		ReadyPointerCount:    t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load(),
+		ReadyPointerCount:    readyCount,
 		ParkedPointerCount:   t.l0.ParkedCount(),
 		HotItemCount:         t.hotItemCount.Load(),
 		L0ItemCount:          t.l0ItemCount.Load(),

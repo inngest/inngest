@@ -45,6 +45,7 @@ type scopeControl struct {
 	hasAnyPrio   atomic.Bool
 	hasPaused    atomic.Bool
 	hasPauseVers atomic.Bool
+	pausedCount  atomic.Int64
 
 	scopePrios map[scopeKey]scopePriorityEntry
 	ptrPrios   map[queue.PointerKey]scopePriorityEntry
@@ -331,6 +332,7 @@ func (sc *scopeControl) Pause(level uint8, scopeID [16]byte, version uint64) boo
 		return false
 	}
 	sc.paused[k] = struct{}{}
+	sc.pausedCount.Store(int64(len(sc.paused)))
 	sc.hasPaused.Store(true)
 	sc.mu.Unlock()
 	return true
@@ -360,9 +362,15 @@ func (sc *scopeControl) Unpause(level uint8, scopeID [16]byte, version uint64) b
 		return false
 	}
 	delete(sc.paused, k)
+	sc.pausedCount.Store(int64(len(sc.paused)))
 	sc.hasPaused.Store(len(sc.paused) > 0)
 	sc.mu.Unlock()
 	return true
+}
+
+// PausedCount returns the exact number of currently paused scopes in O(1).
+func (sc *scopeControl) PausedCount() int64 {
+	return sc.pausedCount.Load()
 }
 
 // IsScopePaused reports whether the exact (level, scopeID) is paused.
@@ -524,6 +532,7 @@ func (sc *scopeControl) Restore(prios []ckptScopePriority, paused []ckptPausedSc
 		}
 	}
 	sc.hasAnyPrio.Store(len(sc.scopePrios) > 0 || len(sc.ptrPrios) > 0)
+	sc.pausedCount.Store(int64(len(sc.paused)))
 	sc.hasPaused.Store(len(sc.paused) > 0)
 	sc.hasPauseVers.Store(len(sc.pauseVers) > 0)
 	sc.mu.Unlock()
@@ -537,6 +546,7 @@ func (sc *scopeControl) Clear() {
 	clear(sc.paused)
 	clear(sc.pauseVers)
 	sc.hasAnyPrio.Store(false)
+	sc.pausedCount.Store(0)
 	sc.hasPaused.Store(false)
 	sc.hasPauseVers.Store(false)
 	sc.mu.Unlock()

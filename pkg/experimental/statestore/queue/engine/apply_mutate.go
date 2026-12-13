@@ -547,6 +547,28 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 				return nil
 			}
+			existingPS := st.ptrs[curPtr]
+			var inheritEvictedSeq bool
+			if coldCache != nil && t.coldIdx != nil && t.coldItemCount.Load() > 0 &&
+				!queue.IsFinalizePointer(curPtr) && t.hasPossibleEvictedSequential() &&
+				(existingPS == nil || (!existingPS.coldMetaLoaded && !existingPS.sequential && !existingPS.cancelClearedSeq)) {
+				if t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq {
+					t.trackerMu.Unlock()
+					st.mu.Unlock()
+					_ = t.arena.Free(h)
+					return errApplyColdCacheStale
+				}
+				pv, hasEntry := coldCache.evictedPtrs[curPtr.PointerHash()]
+				if !hasEntry {
+					t.trackerMu.Unlock()
+					st.mu.Unlock()
+					_ = t.arena.Free(h)
+					return errApplyColdCacheStale
+				}
+				if pv.found && pv.meta.Sequential {
+					inheritEvictedSeq = true
+				}
+			}
 			if growErr := t.tracker.EnsureCapacity(1); growErr != nil {
 				t.trackerMu.Unlock()
 				st.mu.Unlock()
@@ -569,6 +591,10 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 
 			ps := t.getOrCreatePointerLocked(st, curPtr)
+			if inheritEvictedSeq {
+				ps.sequential = true
+				ps.cancelClearedSeq = false
+			}
 			oldDepth := ps.backlog()
 			if curIT, ok := t.inTransitCold[m.ItemIDHash]; ok && !curIT.FromSpill && curIT.Pointer == curPtr {
 				t.deleteInTransitColdLocked(m.ItemIDHash)
@@ -632,6 +658,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 			}
 			t.trackerMu.Unlock()
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 			newDepth := ps.backlog()
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
@@ -725,6 +752,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			if isFin {
 				t.syncHotFinPointerLocked(ps)
 			}
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
 			t.emitEvents(events)
@@ -793,6 +821,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				t.trackerMu.Unlock()
 				t.updatePointerReadinessLocked(ps, &events)
 			}
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 			st.mu.Unlock()
 			t.emitEvents(events)
 			return nil
@@ -897,6 +926,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 				t.trackerMu.Unlock()
 			}
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 			newDepth := ps.backlog()
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()

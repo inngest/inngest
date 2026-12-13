@@ -327,6 +327,12 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			st.markColdDirtyLocked(ptrHash)
 		}
 		ps.stateRev++
+		if ps.inProgCount == 0 && ps.provisionalCount == 0 {
+			ps.sequential = false
+			if !ps.coldMetaLoaded {
+				ps.cancelClearedSeq = true
+			}
+		}
 		if ps.parked {
 			ps.parked = false
 			ps.wakeAtMS = 0
@@ -666,57 +672,31 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 	if !t.scopeCtrl.Pause(m.ScopeLevel, m.ScopeID, m.PauseVersion) {
 		return
 	}
-	var events []queue.ReadyEvent
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if queue.IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
-				continue
-			}
-			if ps.isReady {
-				ps.isReady = false
-				ps.lastReadyAwaiting = false
-				ps.lastReadyLeaseUntilMS = 0
-				st.removeReadyLocked(ptr)
-				t.readyPointerCount.Add(-1)
-				seq := t.readyGen.Add(1)
-				ps.readyEventSeq = seq
-				if t.observer != nil {
-					events = append(events, queue.ReadyEvent{
-						Kind:     queue.ReadyEventParked,
-						Pointer:  ptr,
-						WakeAtMS: 0,
-						EventSeq: seq,
-					})
-				}
-			}
-		}
-		st.mu.Unlock()
+	seq := t.readyGen.Add(1)
+	if t.observer != nil {
+		t.emitEvents([]queue.ReadyEvent{{
+			Kind:         queue.ReadyEventScopePaused,
+			ScopeLevel:   m.ScopeLevel,
+			ScopeID:      m.ScopeID,
+			PauseVersion: m.PauseVersion,
+			EventSeq:     seq,
+		}})
 	}
-	t.readyGen.Add(1)
-	t.emitEvents(events)
 }
 
 func (t *Table) applyUnpauseScopeLocked(m *Mutation) {
 	if !t.scopeCtrl.Unpause(m.ScopeLevel, m.ScopeID, m.PauseVersion) {
 		return
 	}
-	var events []queue.ReadyEvent
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if queue.IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
-				continue
-			}
-			t.updatePointerReadinessLocked(ps, &events)
-		}
-		st.mu.Unlock()
+	seq := t.readyGen.Add(1)
+	if t.observer != nil {
+		t.emitEvents([]queue.ReadyEvent{{
+			Kind:         queue.ReadyEventScopeUnpaused,
+			ScopeLevel:   m.ScopeLevel,
+			ScopeID:      m.ScopeID,
+			PauseVersion: m.PauseVersion,
+			EventSeq:     seq,
+		}})
 	}
-	t.readyGen.Add(1)
-	t.emitEvents(events)
-	if t.evictedReadyPtrCount.Load() > 0 {
-		t.notifyExternalReady()
-	}
+	t.notifyExternalReady()
 }

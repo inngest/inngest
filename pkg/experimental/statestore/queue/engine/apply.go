@@ -272,7 +272,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 				return out, i, err
 			}
 		case OpRequeue:
-			if err := t.applyRequeueLocked(lsn, m, out); err != nil {
+			if err := t.applyRequeueWithCacheLocked(lsn, m, out, coldCache); err != nil {
 				return out, i, err
 			}
 		case OpCancelGroup:
@@ -1024,6 +1024,27 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 			if !ok && coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
 				return errApplyColdCacheStale
 			}
+			if !s.Sequential {
+				st := t.stripeOf(s.Pointer)
+				st.mu.Lock()
+				ps := st.ptrs[s.Pointer]
+				_, seqOK := t.checkSeqCacheForNonSeqInsertLocked(s.Pointer, ps, coldCache)
+				needCommitSeqCheck := t.coldIdx != nil && !queue.IsFinalizePointer(s.Pointer) &&
+					ps != nil && ps.sequential &&
+					s.Pointer == ackEntry.Pointer && ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 1 && ps.inTransitCount == 0 &&
+					(!ps.coldMetaLoaded || (ps.coldCount > 0 && t.tombstones.HasAny()))
+				if seqOK && needCommitSeqCheck && coldCache != nil {
+					if t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq {
+						seqOK = false
+					} else if sv, has := coldCache.seqChecks[s.Pointer.PointerHash()]; !has || !sv.checked {
+						seqOK = false
+					}
+				}
+				st.mu.Unlock()
+				if !seqOK {
+					return errApplyColdCacheStale
+				}
+			}
 		}
 	}
 	if logicalErr == nil {
@@ -1136,7 +1157,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	}
 	for i := range succs {
 		obsHash, obsSample := rec.enqueueObsAt(i)
-		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample)
+		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample, coldCache)
 	}
 	if deferRunRemove {
 		if ackEntry.Flags&queue.ItemFlagFinalize != 0 {
@@ -1171,17 +1192,20 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	return nil
 }
 
-func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h ArenaHandle, encLen uint32, obsRawKeyHash uint64, obsKeySample []byte) {
+func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h ArenaHandle, encLen uint32, obsRawKeyHash uint64, obsKeySample []byte, coldCache *applyColdCache) {
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
 	if pe, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pe.lsn <= lsn {
 		delete(st.pendingEnqueues, m.ItemIDHash)
 	}
-	ps := t.getOrCreatePointerLocked(st, m.Pointer)
-	if m.Sequential {
-		ps.sequential = true
+	var seqView applyColdSeqView
+	if !m.Sequential && coldCache != nil {
+		seqView = coldCache.seqChecks[m.Pointer.PointerHash()]
 	}
+	ps := t.getOrCreatePointerLocked(st, m.Pointer)
+	st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
+	applySeqModeOnInsertLocked(ps, m.Sequential, seqView)
 
 	entry := hotEntry{
 		AtMS:        m.AtMS,
@@ -1449,6 +1473,15 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 	}
+	var seqView applyColdSeqView
+	if !m.Sequential {
+		var seqOK bool
+		seqView, seqOK = t.checkSeqCacheForNonSeqInsertLocked(m.Pointer, st.ptrs[m.Pointer], coldCache)
+		if !seqOK {
+			st.mu.Unlock()
+			return errApplyColdCacheStale
+		}
+	}
 	t.trackerMu.Lock()
 	if err := t.tracker.EnsureCapacity(1); err != nil {
 		t.trackerMu.Unlock()
@@ -1473,9 +1506,8 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	}
 
 	ps := t.getOrCreatePointerLocked(st, m.Pointer)
-	if m.Sequential {
-		ps.sequential = true
-	}
+	st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
+	applySeqModeOnInsertLocked(ps, m.Sequential, seqView)
 
 	entry := hotEntry{
 		AtMS:        m.AtMS,

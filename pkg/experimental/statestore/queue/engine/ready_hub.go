@@ -436,14 +436,17 @@ type ReadyHub struct {
 	rng       *rand.Rand
 
 	// Overflow tracking and resumable probe cursors (mutated under mu).
-	overflowed       atomic.Bool
-	dramOverflowed   atomic.Bool
-	coldOverflowed   atomic.Bool
-	overflowEvictGen uint64
-	dramCursor       dramProbeCursor
-	coldCursor       coldProbeCursor
-	claimsSinceProbe atomic.Uint64
-	rotProbeSeq      atomic.Uint64
+	overflowed        atomic.Bool
+	dramOverflowed    atomic.Bool
+	coldOverflowed    atomic.Bool
+	overflowEvictGen  uint64
+	scopePauseGen     uint64
+	lastScopePauseSeq uint64
+	pausedScopes      map[readyHubScopeKey]uint64
+	dramCursor        dramProbeCursor
+	coldCursor        coldProbeCursor
+	claimsSinceProbe  atomic.Uint64
+	rotProbeSeq       atomic.Uint64
 
 	externalGen             atomic.Uint64
 	probedExternalGen       atomic.Uint64
@@ -697,6 +700,38 @@ func (h *ReadyHub) OverflowEvictGen() uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.overflowEvictGen
+}
+
+// ScopePauseGen returns a monotonically increasing counter bumped on every
+// ReadyEventScopePaused transition.
+func (h *ReadyHub) ScopePauseGen() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.scopePauseGen
+}
+
+type readyHubScopeKey struct {
+	level uint8
+	id    [16]byte
+}
+
+func (h *ReadyHub) isPointerPausedAtSeqLocked(ptr queue.PointerKey, eventSeq uint64) bool {
+	if len(h.pausedScopes) == 0 || queue.IsFinalizePointer(ptr) {
+		return false
+	}
+	if seq, ok := h.pausedScopes[readyHubScopeKey{level: queue.ScopeLevelL4, id: ptr.Scope.L4}]; ok && (eventSeq == 0 || seq == 0 || eventSeq < seq) {
+		return true
+	}
+	if seq, ok := h.pausedScopes[readyHubScopeKey{level: queue.ScopeLevelL3, id: ptr.Scope.L3}]; ok && (eventSeq == 0 || seq == 0 || eventSeq < seq) {
+		return true
+	}
+	if seq, ok := h.pausedScopes[readyHubScopeKey{level: queue.ScopeLevelL2, id: ptr.Scope.L2}]; ok && (eventSeq == 0 || seq == 0 || eventSeq < seq) {
+		return true
+	}
+	if seq, ok := h.pausedScopes[readyHubScopeKey{level: queue.ScopeLevelL1, id: ptr.Scope.L1}]; ok && (eventSeq == 0 || seq == 0 || eventSeq < seq) {
+		return true
+	}
+	return false
 }
 
 func (h *ReadyHub) nextRotationProbeTurn() uint64 {
@@ -1465,6 +1500,7 @@ func (h *ReadyHub) SyncReadyBounded(
 	clear(h.scopeDeferredMax)
 	clear(h.scopeTotalCount)
 	clear(h.groups)
+	clear(h.pausedScopes)
 	clear(h.scopeHeap)
 	h.scopeHeap = h.scopeHeap[:0]
 	clear(h.selectableMaxHeap)
@@ -1606,6 +1642,9 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 
 	switch ev.Kind {
 	case queue.ReadyEventReady:
+		if h.isPointerPausedAtSeqLocked(ev.Pointer, ev.EventSeq) {
+			return
+		}
 		prio := ev.Priority
 		if prio == 0 {
 			prio = queue.DefaultScopePriority
@@ -1664,7 +1703,77 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 		} else {
 			h.removeDeferredByPtrLocked(ev.Pointer)
 		}
+
+	case queue.ReadyEventScopePaused:
+		if ev.EventSeq > h.lastScopePauseSeq {
+			h.lastScopePauseSeq = ev.EventSeq
+		}
+		h.scopePauseGen++
+		h.overflowEvictGen++
+		if h.pausedScopes == nil {
+			h.pausedScopes = make(map[readyHubScopeKey]uint64)
+		}
+		key := readyHubScopeKey{level: ev.ScopeLevel, id: ev.ScopeID}
+		if cur, ok := h.pausedScopes[key]; !ok || ev.EventSeq >= cur {
+			h.pausedScopes[key] = ev.EventSeq
+		}
+		evicted := h.evictPausedScopeLocked(ev.ScopeLevel, ev.ScopeID)
+		if evicted > 0 {
+			h.overflowed.Store(true)
+			h.dramOverflowed.Store(true)
+			h.nextExternalProbeAtMS.Store(0)
+			h.nextExternalConfirmAtMS.Store(0)
+			h.externalGen.Add(1)
+			if !h.resyncing.Load() {
+				h.wakeAllLocked()
+			}
+		}
+
+	case queue.ReadyEventScopeUnpaused:
+		delete(h.pausedScopes, readyHubScopeKey{level: ev.ScopeLevel, id: ev.ScopeID})
+		h.overflowEvictGen++
+		h.overflowed.Store(true)
+		h.dramOverflowed.Store(true)
+		h.nextExternalProbeAtMS.Store(0)
+		h.nextExternalConfirmAtMS.Store(0)
+		h.externalGen.Add(1)
+		if !h.resyncing.Load() {
+			h.wakeAllLocked()
+		}
 	}
+}
+
+// evictPausedScopeLocked removes all non-finalize entries matching
+// (level, scopeID) from ReadyHub. Uses O(entries in L4) indexed lookup for
+// L4 pauses and bounded scan over h.ready for L1..L3 pauses. Caller locks h.mu.
+func (h *ReadyHub) evictPausedScopeLocked(level uint8, scopeID [16]byte) int {
+	var victims []*readyEntry
+	if level == queue.ScopeLevelL4 {
+		if g := h.groups[scopeID]; g != nil && len(g.ptrs) > 0 {
+			for _, e := range g.ptrs {
+				if !queue.IsFinalizePointer(e.ptr) {
+					victims = append(victims, e)
+				}
+			}
+		}
+		if sd := h.scopeDeferredMax[scopeID]; sd != nil && len(*sd) > 0 {
+			for _, e := range *sd {
+				if !queue.IsFinalizePointer(e.ptr) {
+					victims = append(victims, e)
+				}
+			}
+		}
+	} else {
+		for _, e := range h.ready {
+			if !queue.IsFinalizePointer(e.ptr) && pointerMatchesScope(e.ptr, level, scopeID) {
+				victims = append(victims, e)
+			}
+		}
+	}
+	for _, v := range victims {
+		h.deleteEntryLocked(v)
+	}
+	return len(victims)
 }
 
 // OnPointerReady implements ReadyObserver.
@@ -2121,12 +2230,29 @@ func (h *ReadyHub) seedOverflowReady(
 	checkEvictGen bool,
 	startEvictGen uint64,
 ) int {
+	return h.seedOverflowReadyGuarded(events, rotateAdmit, cutoffMS, maxRotAdd, checkEvictGen, startEvictGen, false, 0)
+}
+
+func (h *ReadyHub) seedOverflowReadyGuarded(
+	events []queue.ReadyEvent,
+	rotateAdmit bool,
+	cutoffMS int64,
+	maxRotAdd int,
+	checkEvictGen bool,
+	startEvictGen uint64,
+	checkPauseGen bool,
+	startPauseGen uint64,
+) int {
 	if len(events) == 0 {
 		return 0
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed.Load() || h.resyncing.Load() {
+		return 0
+	}
+	if checkPauseGen && h.scopePauseGen != startPauseGen {
+		h.overflowed.Store(true)
 		return 0
 	}
 	rotCap := h.rotationQueueCapLocked()
@@ -2138,6 +2264,9 @@ func (h *ReadyHub) seedOverflowReady(
 	rotAdded := 0
 	for _, ev := range events {
 		if ev.Kind != queue.ReadyEventReady {
+			continue
+		}
+		if h.isPointerPausedAtSeqLocked(ev.Pointer, ev.EventSeq) {
 			continue
 		}
 		prio := ev.Priority

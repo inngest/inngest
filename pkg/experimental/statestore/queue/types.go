@@ -127,10 +127,12 @@ const (
 	ReadyEventReady ReadyEventKind = iota + 1
 	ReadyEventEmpty
 	ReadyEventParked
+	ReadyEventScopePaused
+	ReadyEventScopeUnpaused
 )
 
-// ReadyEvent describes a pointer transition emitted to a ReadyObserver or
-// returned by ReadyPointers.
+// ReadyEvent describes a pointer or scope transition emitted to a ReadyObserver
+// or returned by ReadyPointers.
 type ReadyEvent struct {
 	Kind                    ReadyEventKind
 	Pointer                 PointerKey
@@ -143,6 +145,9 @@ type ReadyEvent struct {
 	ProvisionalLeaseUntilMS int64
 	IsDelta                 bool
 	EventSeq                uint64
+	ScopeLevel              uint8
+	ScopeID                 [16]byte
+	PauseVersion            uint64
 }
 
 // ReadyObserver receives synchronous DRAM notifications when pointers become

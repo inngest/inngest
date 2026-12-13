@@ -680,6 +680,7 @@ func (t *Table) insertPromotedL0StripeChunk(
 			hotFinInc++
 		}
 		promoted++
+		st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 		t.tracker.UpdateItem(claimedEnt.Entry.ItemIDHash, func(ref *JobRef) {
 			ref.StateFlags = jobFlagInHot
 		})
@@ -1463,6 +1464,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 				}
 				t.decPointerColdCountLocked(ps, 0, 1, false)
 				t.hotItemCount.Add(1)
+				st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 				_ = t.tracker.Upsert(ci.GroupID, JobRef{
 					ItemIDHash:  ci.ItemIDHash,
 					PointerHash: ci.PointerHash,
@@ -1650,6 +1652,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 			continue
 		}
+		st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 		t.decPointerColdCountLocked(ps, 0, 1, false)
 		t.hotItemCount.Add(1)
 		_ = t.tracker.Upsert(ci.GroupID, JobRef{

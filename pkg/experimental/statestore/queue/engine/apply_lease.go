@@ -77,15 +77,41 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			}
 		}
 	} else if ps != nil {
-		if !isFinalizeClaim {
-			if m.Sequential {
-				ps.sequential = true
-			}
-			isSequential = ps.sequential
-		}
-		// Re-check parking, scope pause, and sequential exclusivity at commit/apply
-		// time (guards against racing ParkBucket, PauseScope, or competing ClaimBatch).
+		// Re-check parking and scope pause before any coldCache staleness check
+		// so paused/parked claims return immediately without retrying.
 		if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if !isFinalizeClaim {
+			isSequential = ps.sequential || m.Sequential
+			if !ps.coldMetaLoaded && !isSequential && !ps.cancelClearedSeq && t.hasPossibleEvictedSequential() {
+				if coldCache != nil {
+					if t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq {
+						st.mu.Unlock()
+						freePreAlloc()
+						return errApplyColdCacheStale
+					}
+					pv, hasEntry := coldCache.evictedPtrs[m.Pointer.PointerHash()]
+					if !hasEntry && t.coldIdx != nil && t.coldItemCount.Load() > 0 {
+						st.mu.Unlock()
+						freePreAlloc()
+						return errApplyColdCacheStale
+					}
+					if hasEntry && pv.found {
+						evictedMeta = pv.meta
+						hasEvictedMeta = true
+						if pv.meta.Sequential {
+							isSequential = true
+						}
+					}
+				}
+			}
+		}
+		// Re-check evicted parking and sequential exclusivity at commit/apply
+		// time (guards against racing ParkBucket or competing ClaimBatch).
+		if hasEvictedMeta && evictedMeta.Parked {
 			st.mu.Unlock()
 			freePreAlloc()
 			return nil
@@ -393,6 +419,11 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		}
 		t.backlogSize.Add(-1)
 	}
+	if !isFinalizeClaim && isSequential {
+		ps.sequential = true
+		ps.cancelClearedSeq = false
+	}
+	st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 	ps.inProgCount++
 	ps.stateRev++
 	if m.Provisional {
@@ -736,11 +767,15 @@ func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
 	if !ok {
 		return nil
 	}
-	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, false)
+	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, false, nil)
 	return err
 }
 
 func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
+	return t.applyRequeueWithCacheLocked(lsn, m, out, nil)
+}
+
+func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyOutcome, coldCache *applyColdCache) error {
 	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
 	if !ok {
 		if !m.IsScavenge && out != nil {
@@ -814,7 +849,7 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 	bumpAttempt := !m.ProvisionalExpiry && !m.ConfirmedScavenge
 	requeued, droppedCanceled, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS,
 		m.HasPointer && targetPtr != cur.Pointer, targetPtr, m.HasFlags, m.Flags, m.HasAttempt, m.Attempt, m.ReplacePayload, m.Payload,
-		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge)
+		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge, coldCache)
 	if err != nil {
 		if out != nil {
 			out.err = err
@@ -877,7 +912,17 @@ func (t *Table) reinsertFromInProgLocked(
 	bumpAttempt bool,
 	provisionalExpiry bool,
 	confirmedScavenge bool,
+	coldCache *applyColdCache,
 ) (requeued bool, droppedCanceled bool, err error) {
+	if movePtr && !queue.IsFinalizePointer(newPtr) {
+		stChk := t.stripeOf(newPtr)
+		stChk.mu.Lock()
+		_, seqOK := t.checkSeqCacheForNonSeqInsertLocked(newPtr, stChk.ptrs[newPtr], coldCache)
+		stChk.mu.Unlock()
+		if !seqOK {
+			return false, false, errApplyColdCacheStale
+		}
+	}
 	// pre-ensure tracker capacity before removing the item from inProg.
 	t.trackerMu.Lock()
 	growErr := t.tracker.EnsureCapacity(1)
@@ -1045,6 +1090,14 @@ func (t *Table) reinsertFromInProgLocked(
 		stDst.mu.Lock()
 	}
 	ps := t.getOrCreatePointerLocked(stDst, targetPtr)
+	stDst.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
+	if movePtr && !queue.IsFinalizePointer(targetPtr) {
+		var seqView applyColdSeqView
+		if coldCache != nil {
+			seqView = coldCache.seqChecks[targetPtr.PointerHash()]
+		}
+		applySeqModeOnInsertLocked(ps, false, seqView)
+	}
 	oldDepth := ps.backlog()
 	toL0 := atMS > nowMS+L0ImmediateHorizonMS
 	if toL0 {

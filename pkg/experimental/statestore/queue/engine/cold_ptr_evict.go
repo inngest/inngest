@@ -505,8 +505,8 @@ func (t *Table) buildReadyIndexTransitionLocked(
 // isPointerEvictableLocked reports whether ps can be evicted from DRAM st.ptrs
 // & ptrReg into ColdIndex ('h'/'p', and 's'/'r' when ready cold FIFO exists).
 // Evicts cold-backed (wheel, shallow 'q', ODirect FIFO, or mixed) non-parked,
-// non-sequential, non-finalize pointers with zero hot/in-flight work and no
-// pending sequential claims or pending cancellations.
+// non-finalize pointers (including idle sequential pointers) with zero
+// hot/in-flight work and no pending sequential claims or pending cancellations.
 // Caller locks st.mu.
 func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
 	if !t.coldPtrEvictionEnabled || t.coldIdx == nil || ps == nil {
@@ -524,7 +524,7 @@ func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
 	if ps.hw.Len() != 0 || ps.l0Count != 0 || ps.inProgCount != 0 || ps.provisionalCount != 0 || ps.inTransitCount != 0 {
 		return false
 	}
-	if ps.parked || ps.sequential {
+	if ps.parked {
 		return false
 	}
 	if queue.IsFinalizePointer(ps.ptr) {
@@ -645,7 +645,11 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 	}
 	cur.setColdStorageTierLocked(t, ColdStorageTierNone)
 	delete(st.ptrs, ptr)
+	st.unlinkPointerLRULocked(cur)
 	t.ptrReg.Unregister(ptr)
+	if meta.Sequential {
+		t.evictedSeqPtrCount.Add(1)
+	}
 	t.coldEvictedPtrCount.Add(1)
 	t.evictedColdItemCount.Add(meta.ColdCount)
 	t.evictedColdWheelCount.Add(meta.ColdWheelCount)
@@ -661,6 +665,96 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 		t.recordPendingReadyIdxDeletesLocked(stageEp, nil, batch.RetireReadyScopeKeys)
 	}
 	return true, nil
+}
+
+// hasLiveColdItemForPointer checks whether ptr has at least one non-dead
+// (non-tombstoned, non-superseded, non-retired) item in cold storage across
+// shallow 'q', ODirect FIFO, and Cold Wheel. Caller MUST NOT hold cmu or st.mu.
+func (t *Table) hasLiveColdItemForPointer(
+	ptr queue.PointerKey,
+	tier ColdStorageTier,
+	fifoCount int64,
+	wheelCount int64,
+	maxValid uint64,
+	aborted []EpochRange,
+) (bool, error) {
+	if fifoCount <= 0 && wheelCount <= 0 {
+		return false, nil
+	}
+	ptrHash := ptr.PointerHash()
+	if t.hasEvictedPtrCancelPending(ptrHash) {
+		return false, nil
+	}
+	if !t.tombstones.HasAny() && !t.hasPendingIdxDeletes.Load() {
+		return true, nil
+	}
+	isDead := func(ci coldqueue.ColdItem) bool {
+		return t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
+	}
+
+	if fifoCount > 0 {
+		if tier == ColdStorageTierPebble {
+			if t.coldIdx == nil {
+				return true, nil
+			}
+			scanned, err := t.coldIdx.ScanShallowFIFO(ShallowFIFOScanOptions{
+				PointerHash: ptrHash,
+				Lane:        coldqueue.LaneNormal,
+				Limit:       math.MaxInt,
+			}, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					return false, nil
+				}
+				return false, err
+			}
+			for i := range scanned {
+				ent := &scanned[i]
+				if t.isColdIdxEntryRetired(ent.Item.ItemIDHash, ent.SpillEpoch, coldItemMutLSN(&ent.Item)) {
+					continue
+				}
+				if !isDead(ent.Item) {
+					return true, nil
+				}
+			}
+		} else if t.cold != nil {
+			insp, ok := t.cold.(coldInspectionStore)
+			if !ok {
+				return true, nil
+			}
+			for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+				items, err := insp.PeekFIFO(context.Background(), t.vshard, ptrHash, lane, 0, 0, 1, isDead)
+				if err != nil {
+					if t.closed.Load() && errors.Is(err, coldqueue.ErrStoreClosed) {
+						return false, nil
+					}
+					return false, err
+				}
+				if len(items) > 0 {
+					return true, nil
+				}
+			}
+		}
+	}
+
+	if wheelCount > 0 && t.cold != nil {
+		winsp, ok := t.cold.(coldWheelInspectionStore)
+		if !ok {
+			return true, nil
+		}
+		items, err := winsp.PeekWheel(context.Background(), t.vshard, ptrHash, 0, 0, 1, isDead)
+		if err != nil {
+			if t.closed.Load() && errors.Is(err, coldqueue.ErrStoreClosed) {
+				return false, nil
+			}
+			return false, err
+		}
+		if len(items) > 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // hydratePointerUnderColdGateLocked moves an evicted pointer (or an unhydrated
@@ -723,6 +817,38 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	metaShallow := isColdMetaShallow(meta)
 	metaFIFOCount := coldMetaFIFOCount(meta)
 
+	st.mu.Lock()
+	deltaHasSeq := false
+	if ps := st.ptrs[ptr]; ps != nil && !ps.coldMetaLoaded && ps.sequential {
+		deltaHasSeq = true
+	}
+	st.mu.Unlock()
+
+	// Determine whether any pre-existing cold item in meta still survives
+	// tombstones before retiring 'p', so hydration never resurrects
+	// meta.Sequential from an evicted record already logically emptied by
+	// CancelPointer, BulkCancel, or other cancels before post-cancel enqueues.
+	checkedSurviving := false
+	metaSurvivingCold := false
+	if (meta.Sequential || deltaHasSeq) && !t.hasEvictedPtrCancelPending(ptrHash) {
+		checkedSurviving = true
+		remFIFO := metaFIFOCount
+		if rec, ok := t.pendingEvictedFIFODecs[ptrHash]; ok && rec.itemsDropped > 0 {
+			remFIFO = max(int64(0), remFIFO-rec.itemsDropped)
+		}
+		remWheel := meta.ColdWheelCount
+		if wrec, ok := t.pendingEvictedWheelDecs[ptrHash]; ok && wrec.count > 0 {
+			remWheel = max(int64(0), remWheel-wrec.count)
+		}
+		if remFIFO+remWheel > 0 {
+			live, lErr := t.hasLiveColdItemForPointer(ptr, meta.StorageTier, remFIFO, remWheel, maxValid, aborted)
+			if lErr != nil {
+				return false, lErr
+			}
+			metaSurvivingCold = live
+		}
+	}
+
 	// Stage retirement of 'p' (keep 'h' alive so wheel records & tombstones can
 	// still resolve ptrHash until scrub) together with 's'/'r' retirement in ONE
 	// WriteSpillBatch.
@@ -768,6 +894,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 
 	t.publishStagedEpochLocked(stageEp)
 	t.coldEvictedPtrCount.Add(-1)
+	t.decEvictedSeqPtrCount(meta.Sequential)
 	t.evictedColdItemCount.Add(-meta.ColdCount)
 	t.evictedColdWheelCount.Add(-meta.ColdWheelCount)
 	if metaReady {
@@ -789,6 +916,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 		if ps != nil {
 			wasUnhydrated := !ps.coldMetaLoaded
 			ps.coldMetaLoaded = true
+			ps.cancelClearedSeq = false
 			if meta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
 				ps.lastUnparkedAtMS = meta.LastUnparkedAtMS
 			}
@@ -815,6 +943,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 		ps = newPointerState(ptr)
 		ps.coldMetaLoaded = true
 		st.ptrs[ptr] = ps
+		st.linkPointerLRUHeadLocked(ps, t.lruAccessSeq.Add(1))
 		t.ptrReg.Register(ptr)
 	} else {
 		wasUnhydrated = !ps.coldMetaLoaded
@@ -855,9 +984,12 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	if meta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
 		ps.lastUnparkedAtMS = meta.LastUnparkedAtMS
 	}
-	if meta.Sequential {
+	if meta.Sequential && metaSurvivingCold && !ps.cancelClearedSeq {
 		ps.sequential = true
+	} else if checkedSurviving && !metaSurvivingCold && ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0 {
+		ps.sequential = false
 	}
+	ps.cancelClearedSeq = false
 	if meta.Parked && !ps.parked {
 		ps.parked = true
 		ps.wakeAtMS = meta.WakeAtMS
@@ -1173,20 +1305,20 @@ func (t *Table) decEvictedWheelCountUnderColdGateLocked(ptr queue.PointerKey, de
 	t.backlogSize.Add(-actualWheel)
 	if retiring {
 		t.coldEvictedPtrCount.Add(-1)
+		t.decEvictedSeqPtrCount(meta.Sequential)
 		// If a foreground delta appeared while 'p' was being retired, fold the
 		// non-count metadata (e.g. LastUnparkedAtMS) into the delta and promote
-		// it to fully loaded so metadata is never lost when 'p' disappears.
+		// it to fully loaded. Zero cold items survived, so meta.Sequential MUST
+		// NOT be copied onto ps.
 		if ps := st.ptrs[ptr]; ps != nil && !ps.coldMetaLoaded {
 			if meta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
 				ps.lastUnparkedAtMS = meta.LastUnparkedAtMS
-			}
-			if meta.Sequential {
-				ps.sequential = true
 			}
 			if meta.Parked && !ps.parked {
 				ps.parked = true
 				ps.wakeAtMS = meta.WakeAtMS
 			}
+			ps.cancelClearedSeq = false
 			ps.coldMetaLoaded = true
 			ps.stateRev++
 			t.unhydratedDeltaCount.Add(-1)
@@ -1295,6 +1427,7 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 	st.mu.Lock()
 	t.publishStagedEpochLocked(stageEp)
 	t.coldEvictedPtrCount.Add(-1)
+	t.decEvictedSeqPtrCount(meta.Sequential)
 	t.evictedColdItemCount.Add(-meta.ColdCount)
 	t.evictedColdWheelCount.Add(-meta.ColdWheelCount)
 	if metaReady {
@@ -1311,6 +1444,7 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 	if ps := st.ptrs[ptr]; ps != nil && !ps.coldMetaLoaded {
 		// Preserve any post-cancel hot/inProg items already in ps!
 		ps.coldMetaLoaded = true
+		ps.cancelClearedSeq = false
 		if meta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
 			ps.lastUnparkedAtMS = meta.LastUnparkedAtMS
 		}
@@ -1733,17 +1867,16 @@ func (t *Table) applyDroppedColdFIFOToOwnerUnderColdGateLocked(
 	}
 	if retiring {
 		t.coldEvictedPtrCount.Add(-1)
+		t.decEvictedSeqPtrCount(meta.Sequential)
 		if psCur := st.ptrs[ptr]; psCur != nil && !psCur.coldMetaLoaded {
 			if meta.LastUnparkedAtMS > psCur.lastUnparkedAtMS {
 				psCur.lastUnparkedAtMS = meta.LastUnparkedAtMS
-			}
-			if meta.Sequential {
-				psCur.sequential = true
 			}
 			if meta.Parked && !psCur.parked {
 				psCur.parked = true
 				psCur.wakeAtMS = meta.WakeAtMS
 			}
+			psCur.cancelClearedSeq = false
 			psCur.coldMetaLoaded = true
 			psCur.stateRev++
 			t.unhydratedDeltaCount.Add(-1)
@@ -1782,6 +1915,12 @@ type applyColdPtrView struct {
 	found bool
 }
 
+type applyColdSeqView struct {
+	checked       bool
+	hasEvictedSeq bool
+	hasLiveCold   bool
+}
+
 var errApplyColdCacheStale = errors.New("statestore/queue: apply cold cache stale")
 
 // applyColdCache holds cold item and evicted-pointer lookups pre-resolved
@@ -1794,6 +1933,7 @@ type applyColdCache struct {
 	spillSeq       uint64
 	items          map[queue.ItemKey]applyColdItemView
 	evictedPtrs    map[coldqueue.PointerHash]applyColdPtrView
+	seqChecks      map[coldqueue.PointerHash]applyColdSeqView
 	pendingFinKeys map[queue.ItemKey]struct{}
 }
 
@@ -1877,11 +2017,46 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 	}
 
 	hasEvicted := t.coldEvictedPtrCount.Load() > 0
+	hasPossibleEvictedSeq := t.hasPossibleEvictedSequential()
+	hasTombs := t.tombstones.HasAny()
+	isCommitLease := len(muts) > 1 && muts[0].Op == OpAckLease && muts[1].Op == OpEnqueue
+	checkSeqPtrNeed := func(p queue.PointerKey) {
+		if queue.IsFinalizePointer(p) {
+			return
+		}
+		st := t.stripeOf(p)
+		st.mu.Lock()
+		ps := st.ptrs[p]
+		need := false
+		maxInProg := int64(0)
+		if isCommitLease {
+			maxInProg = 1
+		}
+		deltaEmptySeq := ps != nil && !ps.coldMetaLoaded && ps.sequential &&
+			ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount <= maxInProg && ps.inTransitCount == 0
+		if (hasPossibleEvictedSeq && (ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq))) || deltaEmptySeq {
+			need = true
+		} else if hasTombs && ps != nil && ps.coldMetaLoaded && ps.sequential &&
+			ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount <= maxInProg && ps.inTransitCount == 0 && ps.coldCount > 0 {
+			need = true
+		}
+		st.mu.Unlock()
+		if need {
+			addPtr(p)
+		}
+	}
 	for i := range muts {
 		m := &muts[i]
 		switch m.Op {
 		case OpEnqueue:
 			addItem(m.ItemIDHash)
+			if !m.Sequential {
+				checkSeqPtrNeed(m.Pointer)
+			}
+		case OpRequeue:
+			if m.HasPointer {
+				checkSeqPtrNeed(m.Pointer)
+			}
 		case OpClaim:
 			if queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0 {
 				continue
@@ -1893,8 +2068,12 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 			st.mu.Lock()
 			ps := st.ptrs[m.Pointer]
 			inHot := ps != nil && ps.hw.HasID(m.ItemIDHash)
-			psMissing := ps == nil
+			needEvictedMeta := ps == nil || !ps.coldMetaLoaded
+			needUnhydratedSeq := hasPossibleEvictedSeq && !m.Sequential && ps != nil && !ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq
 			st.mu.Unlock()
+			if needUnhydratedSeq {
+				addPtr(m.Pointer)
+			}
 			if inHot || t.l0.Has(m.ItemIDHash) {
 				continue
 			}
@@ -1906,20 +2085,104 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 				continue
 			}
 			addItem(m.ItemIDHash)
-			if psMissing && hasEvicted {
+			if needEvictedMeta && hasEvicted {
 				addPtr(m.Pointer)
 			}
 		case OpMutateItemByID:
 			t.trackerMu.Lock()
 			tracked := t.tracker.HasItem(m.ItemIDHash)
-			_, inTransit := t.inTransitCold[m.ItemIDHash]
+			it, inTransit := t.inTransitCold[m.ItemIDHash]
 			t.trackerMu.Unlock()
 			if !tracked && !inTransit {
 				addItem(m.ItemIDHash)
+				if !m.MutateDelete && m.HasPointer && hasPossibleEvictedSeq && !queue.IsFinalizePointer(m.Pointer) {
+					st := t.stripeOf(m.Pointer)
+					st.mu.Lock()
+					ps := st.ptrs[m.Pointer]
+					need := ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq)
+					st.mu.Unlock()
+					if need {
+						addPtr(m.Pointer)
+					}
+				}
+			} else if inTransit && !m.MutateDelete && hasPossibleEvictedSeq && !queue.IsFinalizePointer(it.Pointer) {
+				st := t.stripeOf(it.Pointer)
+				st.mu.Lock()
+				ps := st.ptrs[it.Pointer]
+				need := ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq)
+				st.mu.Unlock()
+				if need {
+					addPtr(it.Pointer)
+				}
 			}
 		}
 	}
 	return needItems, needPtrs
+}
+
+// checkSeqCacheForNonSeqInsertLocked verifies that coldCache has a fresh
+// sequentiality check whenever a non-sequential insertion targets an unhydrated
+// or empty-hot cold-backed sequential pointer. Caller locks st.mu.
+func (t *Table) checkSeqCacheForNonSeqInsertLocked(ptr queue.PointerKey, ps *pointerState, coldCache *applyColdCache) (applyColdSeqView, bool) {
+	if coldCache == nil || t.coldIdx == nil || t.coldItemCount.Load() <= 0 || queue.IsFinalizePointer(ptr) {
+		return applyColdSeqView{}, true
+	}
+	ph := ptr.PointerHash()
+	needEvicted := (t.hasPossibleEvictedSequential() && (ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq))) ||
+		(ps != nil && !ps.coldMetaLoaded && ps.sequential &&
+			ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0)
+	needResident := ps != nil && ps.coldMetaLoaded && ps.sequential &&
+		ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0 &&
+		ps.coldCount > 0 && t.tombstones.HasAny()
+	if !needEvicted && !needResident {
+		return applyColdSeqView{}, true
+	}
+	if t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq {
+		return applyColdSeqView{}, false
+	}
+	sv, ok := coldCache.seqChecks[ph]
+	if !ok || !sv.checked {
+		return applyColdSeqView{}, false
+	}
+	return sv, true
+}
+
+// applySeqModeOnInsertLocked updates ps.sequential and ps.cancelClearedSeq on a
+// hot/L0 insertion using the pre-resolved cold check so hot and cold replicas
+// maintain identical sequentiality after empty-drain or cross-tier cancels.
+// Caller locks st.mu.
+func applySeqModeOnInsertLocked(ps *pointerState, reqSequential bool, sv applyColdSeqView) {
+	if reqSequential {
+		ps.sequential = true
+		ps.cancelClearedSeq = false
+		return
+	}
+	deltaEmpty := ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0
+	if !ps.coldMetaLoaded {
+		if sv.checked {
+			if ps.sequential {
+				if deltaEmpty && !sv.hasLiveCold {
+					ps.sequential = false
+					ps.cancelClearedSeq = true
+				}
+			} else if sv.hasEvictedSeq {
+				if sv.hasLiveCold {
+					ps.sequential = true
+					ps.cancelClearedSeq = false
+				} else if deltaEmpty {
+					ps.sequential = false
+					ps.cancelClearedSeq = true
+				}
+			}
+		}
+		return
+	}
+	if ps.sequential && deltaEmpty {
+		if ps.coldCount == 0 || (sv.checked && !sv.hasLiveCold) {
+			ps.sequential = false
+			ps.cancelClearedSeq = false
+		}
+	}
 }
 
 // resolveApplyColdOffLock performs all ColdIndex lookups for one overlay record
@@ -1948,8 +2211,48 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPtrs []qu
 	}
 	if len(needPtrs) > 0 && t.coldIdx != nil {
 		cache.evictedPtrs = make(map[coldqueue.PointerHash]applyColdPtrView, len(needPtrs))
+		cache.seqChecks = make(map[coldqueue.PointerHash]applyColdSeqView, len(needPtrs))
 		for _, p := range needPtrs {
 			ph := p.PointerHash()
+			var (
+				resLoaded bool
+				resSeq    bool
+				deltaSeq  bool
+				resTier   ColdStorageTier
+				resFIFO   int64
+				resWheel  int64
+			)
+			st := t.stripeOf(p)
+			st.mu.Lock()
+			if ps := st.ptrs[p]; ps != nil {
+				if ps.coldMetaLoaded {
+					resLoaded = true
+					resSeq = ps.sequential
+					resTier = ps.coldStorageTier
+					resFIFO = ps.coldFIFOCount()
+					resWheel = ps.coldWheelCount
+				} else if ps.sequential {
+					deltaSeq = true
+				}
+			}
+			st.mu.Unlock()
+			if resLoaded {
+				if resSeq && (resFIFO > 0 || resWheel > 0) {
+					live, lErr := t.hasLiveColdItemForPointer(p, resTier, resFIFO, resWheel, maxValid, aborted)
+					if lErr != nil {
+						if isFatalColdStorageErr(lErr) {
+							t.recordColdIdxFatalErr(lErr)
+							return applyColdCache{}, lErr
+						}
+						t.recordColdIdxErr(lErr)
+						return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, lErr)
+					}
+					cache.seqChecks[ph] = applyColdSeqView{checked: true, hasEvictedSeq: false, hasLiveCold: live}
+				} else {
+					cache.seqChecks[ph] = applyColdSeqView{checked: true, hasEvictedSeq: false, hasLiveCold: false}
+				}
+				continue
+			}
 			meta, ok, err := t.coldIdx.GetPointerMeta(p.Scope.L4, ph, maxValid, aborted)
 			if err != nil {
 				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
@@ -1964,6 +2267,61 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPtrs []qu
 				}
 				t.recordColdIdxErr(err)
 				return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+			}
+			cache.evictedPtrs[ph] = applyColdPtrView{meta: meta, found: ok}
+			if ok && (meta.Sequential || deltaSeq) {
+				live, lErr := t.hasLiveColdItemForPointer(p, meta.StorageTier, coldMetaFIFOCount(meta), meta.ColdWheelCount, maxValid, aborted)
+				if lErr != nil {
+					if isFatalColdStorageErr(lErr) {
+						t.recordColdIdxFatalErr(lErr)
+						return applyColdCache{}, lErr
+					}
+					t.recordColdIdxErr(lErr)
+					return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, lErr)
+				}
+				cache.seqChecks[ph] = applyColdSeqView{checked: true, hasEvictedSeq: meta.Sequential, hasLiveCold: live}
+			} else {
+				cache.seqChecks[ph] = applyColdSeqView{checked: true, hasEvictedSeq: false, hasLiveCold: false}
+			}
+		}
+	}
+	// Resolve evicted pointer metadata for cold items discovered via needItems
+	// (e.g. non-delete OpMutateItemByID without a pointer hint or after a
+	// cross-pointer requeue) so sequentiality is inherited onto unhydrated deltas.
+	if len(cache.items) > 0 && t.coldIdx != nil && t.hasPossibleEvictedSequential() {
+		for _, iv := range cache.items {
+			if !iv.found || queue.IsFinalizePointer(iv.ptr) {
+				continue
+			}
+			ph := iv.ptr.PointerHash()
+			if _, exists := cache.evictedPtrs[ph]; exists {
+				continue
+			}
+			st := t.stripeOf(iv.ptr)
+			st.mu.Lock()
+			ps := st.ptrs[iv.ptr]
+			need := ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq)
+			st.mu.Unlock()
+			if !need {
+				continue
+			}
+			meta, ok, err := t.coldIdx.GetPointerMeta(iv.ptr.Scope.L4, ph, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					continue
+				}
+				if errors.Is(err, ErrColdIndexClosed) {
+					return applyColdCache{}, err
+				}
+				if isFatalColdStorageErr(err) {
+					t.recordColdIdxFatalErr(err)
+					return applyColdCache{}, err
+				}
+				t.recordColdIdxErr(err)
+				return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+			}
+			if cache.evictedPtrs == nil {
+				cache.evictedPtrs = make(map[coldqueue.PointerHash]applyColdPtrView, 1)
 			}
 			cache.evictedPtrs[ph] = applyColdPtrView{meta: meta, found: ok}
 		}

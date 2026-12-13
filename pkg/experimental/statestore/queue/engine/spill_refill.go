@@ -18,8 +18,30 @@ func (t *Table) replaySpillPressureBytes() int64 {
 	return t.arena.AllocatedBytes()
 }
 
+const (
+	maxSpillCandidatesPerPass = 64
+	maxSpillTailScanPerStripe = 4
+)
+
+type spillLRUCand struct {
+	ptr queue.PointerKey
+	seq uint64
+}
+
 func (t *Table) spillForArenaHeadroom() error {
-	return t.spillForArenaHeadroomExcluding(queue.PointerKey{}, false)
+	return t.spillForArenaHeadroomAtKHotForBytes(t.headroomSpillKHot(), queue.PointerKey{}, false, 0)
+}
+
+func (t *Table) spillForArenaHeadroomForBytes(minNeededBytes int64) error {
+	return t.spillForArenaHeadroomAtKHotForBytes(t.headroomSpillKHot(), queue.PointerKey{}, false, minNeededBytes)
+}
+
+func (t *Table) headroomSpillKHot() int {
+	kHot := t.minKHot
+	if !t.allowZeroMinKHot && kHot < 1 {
+		kHot = 1
+	}
+	return kHot
 }
 
 // spillForArenaHeadroomForApply frees Arena headroom after a replicated Apply
@@ -41,42 +63,79 @@ func (t *Table) spillForArenaHeadroomForApply() error {
 }
 
 func (t *Table) spillForArenaHeadroomExcluding(exclude queue.PointerKey, hasExclude bool) error {
-	kHot := t.minKHot
-	if !t.allowZeroMinKHot && kHot < 1 {
-		kHot = 1
-	}
-	return t.spillForArenaHeadroomAtKHot(kHot, exclude, hasExclude)
+	return t.spillForArenaHeadroomAtKHotForBytes(t.headroomSpillKHot(), exclude, hasExclude, 0)
 }
 
 func (t *Table) spillForArenaHeadroomAtKHot(kHot int, exclude queue.PointerKey, hasExclude bool) error {
+	return t.spillForArenaHeadroomAtKHotForBytes(kHot, exclude, hasExclude, 0)
+}
+
+func (t *Table) spillForArenaHeadroomAtKHotForBytes(kHot int, exclude queue.PointerKey, hasExclude bool, minNeededBytes int64) error {
 	persistedLSN := t.persistedCommitLSN.Load()
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
-	var activePtrs []queue.PointerKey
-	var evictPtrs []queue.PointerKey
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if (hasExclude && ptr == exclude) || ps.evictPinCount > 0 {
-				continue
-			}
-			if ps.hw.Len() > effectivePointerKHotLocked(ps, kHot) {
-				activePtrs = append(activePtrs, ptr)
-			} else if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && ps.hw.Len() == 0 && t.isPointerEvictableLocked(st, ps) {
-				evictPtrs = append(evictPtrs, ptr)
-			}
+
+	maxBytes := t.arena.maxBytes
+	availBefore := t.arena.AvailableBytes()
+	var headroomTarget int64
+	if maxBytes > 0 {
+		headroomTarget = max(maxBytes/8, int64(arenaClassSizes[0]))
+		if minNeededBytes > headroomTarget {
+			headroomTarget = minNeededBytes
 		}
-		st.mu.Unlock()
-	}
-	var firstErr error
-	for _, ptr := range activePtrs {
-		if err := t.spillPointerUpTo(ptr, kHot, persistedLSN); err != nil && firstErr == nil {
-			firstErr = err
+		if headroomTarget > maxBytes {
+			headroomTarget = maxBytes
 		}
 	}
-	if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && len(evictPtrs) > 0 {
+	useHeadroomTarget := maxBytes > 0 && availBefore < headroomTarget
+	headroomMet := func() bool {
+		return useHeadroomTarget && t.arena.AvailableBytes() >= headroomTarget
+	}
+
+	collectLRUCands := func(skip map[queue.PointerKey]struct{}, perStripeLimit int) ([]spillLRUCand, []queue.PointerKey) {
+		var activeCands []spillLRUCand
+		var evictPtrs []queue.PointerKey
+		startStripe := int(t.spillStripeCursor.Load()) % len(t.stripes)
+		for offset := 0; offset < len(t.stripes); offset++ {
+			st := &t.stripes[(startStripe+offset)%len(t.stripes)]
+			st.mu.Lock()
+			picked := 0
+			for cur := st.lruTail; cur != nil; cur = cur.lruPrev {
+				if (hasExclude && cur.ptr == exclude) || cur.evictPinCount > 0 {
+					continue
+				}
+				if skip != nil {
+					if _, seen := skip[cur.ptr]; seen {
+						continue
+					}
+				}
+				if cur.hw.Len() > effectivePointerKHotLocked(cur, kHot) {
+					activeCands = append(activeCands, spillLRUCand{
+						ptr: cur.ptr,
+						seq: cur.lastAccessSeq,
+					})
+					picked++
+					if perStripeLimit > 0 && picked >= perStripeLimit {
+						break
+					}
+				} else if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && cur.hw.Len() == 0 && t.isPointerEvictableLocked(st, cur) {
+					evictPtrs = append(evictPtrs, cur.ptr)
+				}
+			}
+			st.mu.Unlock()
+		}
+		t.spillStripeCursor.Add(1)
+		sort.Slice(activeCands, func(i, j int) bool {
+			return activeCands[i].seq < activeCands[j].seq
+		})
+		return activeCands, evictPtrs
+	}
+
+	evictColdPtrs := func(evictPtrs []queue.PointerKey) {
+		if kHot != 0 || !t.allowZeroMinKHot || !t.coldPtrEvictionEnabled || len(evictPtrs) == 0 {
+			return
+		}
 		startGen := t.restoreGen.Load()
 		t.coldGateMu.Lock()
 		if !t.closed.Load() && t.restoreGen.Load() == startGen {
@@ -88,6 +147,79 @@ func (t *Table) spillForArenaHeadroomAtKHot(kHot int, exclude queue.PointerKey, 
 		}
 		t.coldGateMu.Unlock()
 	}
+
+	var firstErr error
+	if maxBytes > 0 {
+		tried := make(map[queue.PointerKey]struct{}, maxSpillCandidatesPerPass)
+		activeCands, evictPtrs := collectLRUCands(nil, maxSpillTailScanPerStripe)
+		batch := activeCands
+		if len(batch) > maxSpillCandidatesPerPass {
+			batch = batch[:maxSpillCandidatesPerPass]
+		}
+		for _, c := range batch {
+			tried[c.ptr] = struct{}{}
+			if err := t.spillPointerUpTo(c.ptr, kHot, persistedLSN); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			if headroomMet() {
+				break
+			}
+		}
+		if len(evictPtrs) > maxSpillCandidatesPerPass {
+			evictPtrs = evictPtrs[:maxSpillCandidatesPerPass]
+		}
+		evictColdPtrs(evictPtrs)
+
+		// Work-conservation fallback: if the bounded LRU-tail pass freed 0 bytes
+		// (e.g. LRU-tail items are still unpersisted) or did not satisfy a large
+		// requested allocation, complete one full lap across all stripes before
+		// returning.
+		needFallback := t.arena.AvailableBytes() <= availBefore ||
+			(minNeededBytes > 0 && t.arena.AvailableBytes() < minNeededBytes)
+		if needFallback && !headroomMet() {
+			remCands, remEvict := collectLRUCands(tried, 0)
+			for _, c := range remCands {
+				if err := t.spillPointerUpTo(c.ptr, kHot, persistedLSN); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				if headroomMet() {
+					break
+				}
+				if !useHeadroomTarget && minNeededBytes <= 0 && t.arena.AvailableBytes() > availBefore {
+					break
+				}
+			}
+			evictColdPtrs(remEvict)
+		}
+	} else {
+		tried := make(map[queue.PointerKey]struct{})
+		for {
+			activeCands, evictPtrs := collectLRUCands(tried, maxSpillTailScanPerStripe)
+			if len(activeCands) == 0 && len(evictPtrs) == 0 {
+				break
+			}
+			batch := activeCands
+			if len(batch) > maxSpillCandidatesPerPass {
+				batch = batch[:maxSpillCandidatesPerPass]
+			}
+			for _, c := range batch {
+				tried[c.ptr] = struct{}{}
+				if err := t.spillPointerUpTo(c.ptr, kHot, persistedLSN); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			if len(evictPtrs) > 0 {
+				if len(evictPtrs) > maxSpillCandidatesPerPass {
+					evictPtrs = evictPtrs[:maxSpillCandidatesPerPass]
+				}
+				for _, ptr := range evictPtrs {
+					tried[ptr] = struct{}{}
+				}
+				evictColdPtrs(evictPtrs)
+			}
+		}
+	}
+
 	if err := t.spillFutureUpTo(persistedLSN); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -1030,6 +1162,9 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 			if seen > 0 && ps.hw.coldFloorMS <= kthAtMS {
 				coldEarlier = true
 			}
+		}
+		if inserted > 0 {
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
 		}
 		t.updatePointerReadinessLocked(ps, &events)
 		t.maybePrunePointerLocked(st, ps)

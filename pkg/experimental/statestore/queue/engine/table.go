@@ -53,6 +53,11 @@ type coldInspectionStore interface {
 		isCanceled func(item coldqueue.ColdItem) bool) (ahead int64, exact bool, found bool, err error)
 }
 
+type coldWheelInspectionStore interface {
+	PeekWheel(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash,
+		fromMS, untilMS int64, maxItems int, isCanceled func(item coldqueue.ColdItem) bool) ([]coldqueue.ColdItem, error)
+}
+
 // TableOptions configures a standalone per-shard queue Table.
 type TableOptions struct {
 	VShard coldqueue.VShardID
@@ -128,7 +133,12 @@ type pointerState struct {
 	parked                  bool
 	wakeAtMS                int64
 	lastUnparkedAtMS        int64
-	sequential              bool
+	sequential bool
+	// cancelClearedSeq marks an unhydrated delta whose pre-existing evicted
+	// cold items were logically emptied (via CancelPointer or BulkCancel/cancel
+	// tombstones) before post-cancel enqueues arrived, so hydration and cold
+	// readers never resurrect meta.Sequential from the stale evicted 'p' record.
+	cancelClearedSeq bool
 	// coldMetaLoaded is true when this pointerState owns its cold metadata (or
 	// has none). It is false for a lightweight delta pointerState created by
 	// foreground Enqueue/Claim while evicted cold pointers exist in ColdIndex.
@@ -145,6 +155,13 @@ type pointerState struct {
 	lastReadyAwaiting     bool
 	lastReadyLeaseUntilMS int64
 	readyEventSeq         uint64
+
+	// Intrusive per-stripe access-recency LRU links (strictly guarded by st.mu).
+	// lruHead is most-recently active; lruTail is least-recently active.
+	lruPrev       *pointerState
+	lruNext       *pointerState
+	lruLinked     bool
+	lastAccessSeq uint64
 
 	// Lazy per-bucket cardinality & heavy-hitter tracking (pure DRAM; sketch is
 	// nil for single-key buckets and cleaned up on maybePrunePointerLocked).
@@ -301,14 +318,152 @@ type pendingEnqueue struct {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
-	readyList       []queue.PointerKey                 // resident pointers with ps.isReady == true
-	readyIdx        map[queue.PointerKey]int           // pointer -> index in readyList
-	readyRemoveGen  *atomic.Uint64                     // shared Table counter bumped on readyList swap/remove
-	pendingEnqueues map[queue.ItemKey]pendingEnqueue   // ItemIDHash -> staged LSN + GroupID
-	pendingClaims   map[queue.ItemKey]uint64           // ItemIDHash -> staged LSN
-	pendingSeqClaim map[queue.PointerKey]uint64        // sequential pointer -> staged LSN
-	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
-	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
+	lruHead         *pointerState                       // most recently active pointer in this stripe
+	lruTail         *pointerState                       // least recently active pointer in this stripe
+	lruCount        int                                 // exact node count in intrusive LRU list
+	readyList       []queue.PointerKey                  // resident pointers with ps.isReady == true
+	readyIdx        map[queue.PointerKey]int            // pointer -> index in readyList
+	readyRemoveGen  *atomic.Uint64                      // shared Table counter bumped on readyList swap/remove
+	pendingEnqueues map[queue.ItemKey]pendingEnqueue    // ItemIDHash -> staged LSN + GroupID
+	pendingClaims   map[queue.ItemKey]uint64            // ItemIDHash -> staged LSN
+	pendingSeqClaim map[queue.PointerKey]uint64         // sequential pointer -> staged LSN
+	coldDirtyPtrs   map[coldqueue.PointerHash]struct{}  // pointers that may have unpopped dead/mutated cold copies
+	coldDirtyGen    uint64                              // incremented on every markColdDirtyLocked
+}
+
+func (st *stripe) linkPointerLRUHeadLocked(ps *pointerState, seq uint64) {
+	if ps == nil {
+		return
+	}
+	ps.lastAccessSeq = seq
+	if ps.lruLinked {
+		if st.lruHead == ps {
+			return
+		}
+		st.unlinkPointerLRULocked(ps)
+	}
+	ps.lruPrev = nil
+	ps.lruNext = st.lruHead
+	if st.lruHead != nil {
+		st.lruHead.lruPrev = ps
+	} else {
+		st.lruTail = ps
+	}
+	st.lruHead = ps
+	ps.lruLinked = true
+	st.lruCount++
+}
+
+func (st *stripe) touchPointerLRULocked(ps *pointerState, seq uint64) {
+	if ps == nil {
+		return
+	}
+	if ps.lruLinked && st.lruHead == ps {
+		ps.lastAccessSeq = seq
+		return
+	}
+	st.linkPointerLRUHeadLocked(ps, seq)
+}
+
+func (st *stripe) unlinkPointerLRULocked(ps *pointerState) {
+	if ps == nil || !ps.lruLinked {
+		return
+	}
+	if ps.lruPrev != nil {
+		ps.lruPrev.lruNext = ps.lruNext
+	} else {
+		st.lruHead = ps.lruNext
+	}
+	if ps.lruNext != nil {
+		ps.lruNext.lruPrev = ps.lruPrev
+	} else {
+		st.lruTail = ps.lruPrev
+	}
+	ps.lruPrev = nil
+	ps.lruNext = nil
+	ps.lruLinked = false
+	st.lruCount--
+}
+
+func (st *stripe) clearLRULocked() {
+	for cur := st.lruHead; cur != nil; {
+		next := cur.lruNext
+		cur.lruPrev = nil
+		cur.lruNext = nil
+		cur.lruLinked = false
+		cur = next
+	}
+	st.lruHead = nil
+	st.lruTail = nil
+	st.lruCount = 0
+}
+
+// VerifyStripeLRUInvariants validates that every stripe's intrusive LRU list
+// matches st.ptrs with zero cycles, zero dangling pointers, and valid links.
+func (t *Table) VerifyStripeLRUInvariants() error {
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		st.mu.Lock()
+		if st.lruCount != len(st.ptrs) {
+			gotCount, wantCount := st.lruCount, len(st.ptrs)
+			st.mu.Unlock()
+			return fmt.Errorf("stripe[%d]: lruCount=%d != len(ptrs)=%d", i, gotCount, wantCount)
+		}
+		if st.lruCount == 0 {
+			if st.lruHead != nil || st.lruTail != nil {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: empty LRU has non-nil head/tail", i)
+			}
+			st.mu.Unlock()
+			continue
+		}
+		if st.lruHead == nil || st.lruTail == nil {
+			st.mu.Unlock()
+			return fmt.Errorf("stripe[%d]: non-empty LRU has nil head/tail", i)
+		}
+		if st.lruHead.lruPrev != nil {
+			st.mu.Unlock()
+			return fmt.Errorf("stripe[%d]: lruHead.lruPrev != nil", i)
+		}
+		if st.lruTail.lruNext != nil {
+			st.mu.Unlock()
+			return fmt.Errorf("stripe[%d]: lruTail.lruNext != nil", i)
+		}
+		walked := 0
+		var prev *pointerState
+		for cur := st.lruHead; cur != nil; cur = cur.lruNext {
+			walked++
+			if walked > len(st.ptrs) {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: cycle detected in LRU list", i)
+			}
+			if cur.lruPrev != prev {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: broken lruPrev link at pos %d", i, walked)
+			}
+			if !cur.lruLinked {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: node in LRU list has lruLinked=false", i)
+			}
+			if mapped, ok := st.ptrs[cur.ptr]; !ok || mapped != cur {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: dangling node in LRU list not in st.ptrs", i)
+			}
+			prev = cur
+		}
+		if prev != st.lruTail || walked != len(st.ptrs) {
+			st.mu.Unlock()
+			return fmt.Errorf("stripe[%d]: walked=%d len=%d tailMatch=%v", i, walked, len(st.ptrs), prev == st.lruTail)
+		}
+		for _, ps := range st.ptrs {
+			if !ps.lruLinked {
+				st.mu.Unlock()
+				return fmt.Errorf("stripe[%d]: pointer in st.ptrs missing from LRU list", i)
+			}
+		}
+		st.mu.Unlock()
+	}
+	return nil
 }
 
 func (st *stripe) addReadyLocked(ptr queue.PointerKey) {
@@ -534,7 +689,11 @@ type Table struct {
 	// readers retry on odd or changed values and escalate under coldGateMu.
 	ptrOwnerSeq               atomic.Uint64
 	readyGen                  atomic.Uint64
+	lruAccessSeq              atomic.Uint64
+	spillStripeCursor         atomic.Uint32
 	coldEvictedPtrCount       atomic.Int64
+	evictedSeqPtrCount        atomic.Int64
+	evictedSeqMayExist        atomic.Bool
 	evictedColdItemCount      atomic.Int64
 	evictedColdWheelCount     atomic.Int64
 	evictedReadyPtrCount      atomic.Int64
@@ -1344,7 +1503,11 @@ func (t *Table) reserveArenaCapacity(sizes ...int) (int64, error) {
 		return n, nil
 	}
 	if t.cold != nil {
-		_ = t.spillForArenaHeadroom()
+		var needed int64
+		for _, sz := range sizes {
+			needed += arenaChunkBytes(sz)
+		}
+		_ = t.spillForArenaHeadroomForBytes(needed)
 		if n, ok := t.arena.ReservePacked(sizes...); ok {
 			return n, nil
 		}
@@ -1360,7 +1523,7 @@ func (t *Table) reserveArenaBytes(needed int64) (int64, error) {
 		return n, nil
 	}
 	if t.cold != nil {
-		_ = t.spillForArenaHeadroom()
+		_ = t.spillForArenaHeadroomForBytes(needed)
 		if n, ok := t.arena.ReserveBytes(needed); ok {
 			return n, nil
 		}
@@ -1388,14 +1551,17 @@ func (t *Table) getOrCreatePointerLocked(st *stripe, ptr queue.PointerKey) *poin
 			t.unhydratedDeltaCount.Add(1)
 		}
 		st.ptrs[ptr] = ps
+		st.linkPointerLRUHeadLocked(ps, t.lruAccessSeq.Add(1))
 		t.ptrReg.Register(ptr)
 	}
 	return ps
 }
 
-// maybePrunePointerLocked removes a completely idle, unparked, non-sequential
-// pointer entry from st.ptrs so transient drained pointers do not accumulate
-// unboundedly in DRAM. Caller locks st.mu.
+// maybePrunePointerLocked removes a completely idle, unparked pointer entry
+// from st.ptrs so drained pointers (including sequential pointers) do not
+// accumulate unboundedly in DRAM. When a loaded pointer has zero live backlog
+// and zero in-progress leases, ps.sequential is cleared immediately even if
+// the entry stays resident (e.g. parked or temporarily pinned). Caller locks st.mu.
 func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	if ps == nil {
 		return false
@@ -1403,22 +1569,47 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	if !ps.coldMetaLoaded {
 		return false
 	}
-	if ps.evictPinCount != 0 {
-		return false
-	}
 	if ps.backlog() != 0 || ps.inProgCount != 0 || ps.provisionalCount != 0 || ps.l0Count != 0 || ps.coldCount != 0 || ps.inTransitCount != 0 {
 		return false
 	}
-	if ps.parked || ps.isReady || ps.sequential {
+	ps.sequential = false
+	ps.cancelClearedSeq = false
+	if ps.evictPinCount != 0 {
+		return false
+	}
+	if ps.parked || ps.isReady {
 		return false
 	}
 	if _, hasPendingSeq := st.pendingSeqClaim[ps.ptr]; hasPendingSeq {
 		return false
 	}
 	delete(st.ptrs, ps.ptr)
+	st.unlinkPointerLRULocked(ps)
 	st.removeReadyLocked(ps.ptr)
 	t.ptrReg.Unregister(ps.ptr)
 	return true
+}
+
+func (t *Table) hasPossibleEvictedSequential() bool {
+	return t.coldEvictedPtrCount.Load() > 0 && (t.evictedSeqPtrCount.Load() > 0 || t.evictedSeqMayExist.Load())
+}
+
+func (t *Table) decEvictedSeqPtrCount(wasSeq bool) {
+	if wasSeq {
+		for {
+			cur := t.evictedSeqPtrCount.Load()
+			if cur <= 0 {
+				break
+			}
+			if t.evictedSeqPtrCount.CompareAndSwap(cur, cur-1) {
+				break
+			}
+		}
+	}
+	if t.coldEvictedPtrCount.Load() <= 0 {
+		t.evictedSeqMayExist.Store(false)
+		t.evictedSeqPtrCount.Store(0)
+	}
 }
 
 // decPointerColdCountLocked decrements ps.coldCount (and ps.coldWheelCount for
@@ -2110,7 +2301,9 @@ func (t *Table) notifyExternalReady() {
 
 func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.ReadyEvent) {
 	st := t.stripeOf(ps.ptr)
-	if ps.parked || t.scopeCtrl.IsPointerPaused(ps.ptr) {
+	// ps.isReady and st.readyList track pointer-local readiness, independent of
+	// ancestor scope pauses so PauseScope/UnpauseScope execute in strict O(1).
+	if ps.parked {
 		if ps.isReady {
 			ps.isReady = false
 			ps.lastReadyAwaiting = false
@@ -2135,7 +2328,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 				t.readyPointerCount.Add(1)
 				seq := t.readyGen.Add(1)
 				ps.readyEventSeq = seq
-				if t.observer != nil {
+				if t.observer != nil && !t.scopeCtrl.IsPointerPaused(ps.ptr) {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ps.ptr,
@@ -2155,7 +2348,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 				ps.lastReadyLeaseUntilMS = leaseUntil
 				seq := t.readyGen.Add(1)
 				ps.readyEventSeq = seq
-				if t.observer != nil {
+				if t.observer != nil && !t.scopeCtrl.IsPointerPaused(ps.ptr) {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ps.ptr,
@@ -2250,6 +2443,8 @@ func (t *Table) Close() error {
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
+		clear(st.ptrs)
+		st.clearLRULocked()
 		st.clearReadyLocked()
 		clear(st.coldDirtyPtrs)
 		st.coldDirtyGen++
@@ -2285,6 +2480,8 @@ func (t *Table) Close() error {
 	t.evictedCancelPending = nil
 	t.evictedCancelMu.Unlock()
 	t.coldEvictedPtrCount.Store(0)
+	t.evictedSeqPtrCount.Store(0)
+	t.evictedSeqMayExist.Store(false)
 	t.evictedColdItemCount.Store(0)
 	t.evictedColdWheelCount.Store(0)
 	t.evictedReadyPtrCount.Store(0)

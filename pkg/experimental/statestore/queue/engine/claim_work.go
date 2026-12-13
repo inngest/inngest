@@ -643,15 +643,14 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 						}
 					}
 				}
-				st := tbl.Stats()
-				if st.L0ItemCount > 0 || st.ColdItemCount > 0 {
+				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
 					n, pErr := tbl.PromoteDue(ctx, nowMS)
 					promoted += n
 					if isTerminalPromoteError(pErr) {
 						return pErr
 					}
 				}
-				if st.ParkedPointerCount > 0 {
+				if tbl.l0.ParkedCount() > 0 {
 					n, uErr := tbl.UnparkExpired(ctx, nowMS)
 					promoted += n
 					if isTerminalPromoteError(uErr) {
