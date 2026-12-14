@@ -147,7 +147,7 @@ function Consent({
         </p>
       </div>
       {!approved && (
-        <div className="border-muted bg-canvasSubtle flex flex-col gap-2 rounded-md border p-4">
+        <div className="border-subtle bg-canvasSubtle flex flex-col gap-2 rounded-md border p-4">
           <p className="text-subtle text-sm">
             Check the code in your terminal. If it doesn’t match, cancel.
           </p>
@@ -212,7 +212,7 @@ function Consent({
             actions={actions}
           />
         ) : (
-          <div className="bg-canvasSubtle rounded-lg p-0.5">
+          <div className="border-subtle bg-canvasSubtle rounded-lg border p-0.5">
             {selected.length === 1 && levels.inngest_compute === 'write' ? (
               <div className="flex flex-col gap-1 p-4">
                 <h3 className="text-base">Inngest Compute</h3>
@@ -231,7 +231,7 @@ function Consent({
                 ))}
               </ul>
             )}
-            <dl className="bg-canvasBase divide-subtle border-subtle divide-y rounded-md border text-sm">
+            <dl className="bg-canvasBase border-subtle rounded-md border text-sm">
               {Object.entries({
                 Account: account,
                 Environment: all ? 'All environments' : environment.name,
@@ -239,7 +239,7 @@ function Consent({
               }).map(([label, value]) => (
                 <div
                   key={label}
-                  className="flex justify-between gap-3 px-4 py-3"
+                  className="border-light flex justify-between gap-3 border-t px-4 py-3 first:border-t-0"
                 >
                   <dt className="text-subtle">{label}</dt>
                   <dd>{value}</dd>
