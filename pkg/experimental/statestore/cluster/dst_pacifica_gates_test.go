@@ -17,8 +17,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -51,6 +51,18 @@ func assertEventually(timeout, interval time.Duration, fn func() bool) bool {
 //     all 3 replicas converge with identical WALState and zero lost committed
 //     or leaked uncommitted writes.
 func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
+	for _, f := range allGateEngineFactories() {
+		t.Run(f.Name(), func(t *testing.T) {
+			if f.Kind() == cluster.ShardKindRun {
+				runGateUncommittedSuffixDivergenceUnderPartitionRun(t)
+				return
+			}
+			runGateUncommittedSuffixDivergenceUnderPartitionForFactory(t, f)
+		})
+	}
+}
+
+func runGateUncommittedSuffixDivergenceUnderPartitionRun(t *testing.T) {
 	ctx := context.Background()
 	gc := newGateCluster(t, gateClusterOpts{
 		baseMS: 1_761_000_000_000,
@@ -369,6 +381,18 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 // in flight, verifying zero lost acknowledged writes, zero corrupted payloads,
 // and bit-for-bit parity across run and idempotency shards.
 func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
+	for _, f := range allGateEngineFactories() {
+		t.Run(f.Name(), func(t *testing.T) {
+			if f.Kind() == cluster.ShardKindRun {
+				runGatePowerLossTornPageAndReorderSubsetDurabilityRun(t)
+				return
+			}
+			runGatePowerLossTornPageAndReorderSubsetDurabilityForFactory(t, f)
+		})
+	}
+}
+
+func runGatePowerLossTornPageAndReorderSubsetDurabilityRun(t *testing.T) {
 	profiles := []struct {
 		name string
 		rf   int

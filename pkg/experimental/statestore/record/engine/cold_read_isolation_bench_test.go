@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -72,24 +73,32 @@ func (f *coldReadGateOSFile) Pread(p []byte, off int64) (int, error) {
 	return f.File.Pread(p, off)
 }
 
+// computePercentilesUS returns nearest-rank percentiles in microseconds.  a
+// percentile is -1 when the samples cannot give it.  a p99 needs 100 samples
+// and a p999 needs 1000, because with fewer samples it is only the maximum.
 func computePercentilesUS(samplesNS []int64) (p50, p99, p999, maxUS float64) {
 	if len(samplesNS) == 0 {
-		return 0, 0, 0, 0
+		return -1, -1, -1, -1
 	}
 	sorted := make([]int64, len(samplesNS))
 	copy(sorted, samplesNS)
 	slices.Sort(sorted)
-	pct := func(p float64) float64 {
-		idx := int(float64(len(sorted)-1) * p)
-		if idx < 0 {
-			idx = 0
+	n := len(sorted)
+	pct := func(p float64, minSamples int) float64 {
+		if n < minSamples {
+			return -1
 		}
-		if idx >= len(sorted) {
-			idx = len(sorted) - 1
-		}
-		return float64(sorted[idx]) / 1000.0
+		idx := int(math.Ceil(p*float64(n))) - 1
+		return float64(sorted[max(0, min(idx, n-1))]) / 1000.0
 	}
-	return pct(0.50), pct(0.99), pct(0.999), float64(sorted[len(sorted)-1]) / 1000.0
+	return pct(0.50, 1), pct(0.99, 100), pct(0.999, 1000), float64(sorted[n-1]) / 1000.0
+}
+
+// reportPercentileUS reports v under unit only when the samples could give it.
+func reportPercentileUS(b *testing.B, v float64, unit string) {
+	if v >= 0 {
+		b.ReportMetric(v, unit)
+	}
 }
 
 type coldIsolationEnv struct {
@@ -228,15 +237,19 @@ func BenchmarkRunsBlockedColdReadIsolation(b *testing.B) {
 		ctx := context.Background()
 
 		var (
-			coldDone chan error
-			released bool
+			coldDone     chan error
+			coldConsumed bool
+			released     bool
 		)
 		releaseCold := func() {
 			if coldDone != nil && !released {
 				released = true
 				close(env.gate.release)
-				if err := <-coldDone; err != nil {
-					b.Errorf("blocked cold op (%s) failed after release: %v", blockMode, err)
+				if !coldConsumed {
+					coldConsumed = true
+					if err := <-coldDone; err != nil {
+						b.Errorf("blocked cold op (%s) failed after release: %v", blockMode, err)
+					}
 				}
 			}
 		}
@@ -264,6 +277,7 @@ func BenchmarkRunsBlockedColdReadIsolation(b *testing.B) {
 			select {
 			case <-env.gate.entered:
 			case err := <-coldDone:
+				coldConsumed = true
 				b.Fatalf("cold op %s returned without hitting cold Pread gate (err=%v)", blockMode, err)
 			case <-time.After(5 * time.Second):
 				b.Fatalf("timed out waiting for cold op %s to enter cold Pread gate", blockMode)
@@ -358,6 +372,7 @@ func BenchmarkRunsBlockedColdReadIsolation(b *testing.B) {
 		if coldDone != nil {
 			select {
 			case err := <-coldDone:
+				coldConsumed = true
 				b.Fatalf("cold op %s completed prematurely before gate release (err=%v)", blockMode, err)
 			default:
 			}
@@ -369,10 +384,10 @@ func BenchmarkRunsBlockedColdReadIsolation(b *testing.B) {
 		if elapsed > 0 && len(samples) > 0 {
 			b.ReportMetric(float64(len(samples))/elapsed.Seconds(), "ops/s")
 		}
-		b.ReportMetric(p50, "p50_us")
-		b.ReportMetric(p99, "p99_us")
-		b.ReportMetric(p999, "p999_us")
-		b.ReportMetric(maxUS, "max_us")
+		reportPercentileUS(b, p50, "p50_us")
+		reportPercentileUS(b, p99, "p99_us")
+		reportPercentileUS(b, p999, "p999_us")
+		reportPercentileUS(b, maxUS, "max_us")
 	}
 
 	b.Run("BufferedWAL2ms", func(b *testing.B) {
@@ -401,6 +416,7 @@ func TestRunsBlockedColdReadIsolation(t *testing.T) {
 
 		env.gate.armed.Store(true)
 		coldDone := make(chan error, 1)
+		coldConsumed := false
 		released := false
 		releaseCold := func() error {
 			if released {
@@ -408,6 +424,10 @@ func TestRunsBlockedColdReadIsolation(t *testing.T) {
 			}
 			released = true
 			close(env.gate.release)
+			if coldConsumed {
+				return nil
+			}
+			coldConsumed = true
 			return <-coldDone
 		}
 		go func() {
@@ -427,7 +447,7 @@ func TestRunsBlockedColdReadIsolation(t *testing.T) {
 		select {
 		case <-env.gate.entered:
 		case err := <-coldDone:
-			released = true
+			coldConsumed = true
 			t.Fatalf("cold AppendItem finished without hitting cold Pread gate: %v", err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for cold AppendItem to block in cold Pread")
@@ -458,12 +478,26 @@ func TestRunsBlockedColdReadIsolation(t *testing.T) {
 				}
 			}(w)
 		}
-		wg.Wait()
+		hotDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(hotDone)
+		}()
+		select {
+		case <-hotDone:
+		case <-time.After(15 * time.Second):
+			_ = releaseCold()
+			select {
+			case <-hotDone:
+			case <-time.After(5 * time.Second):
+			}
+			t.Fatal("hot AppendItem writes stalled while unrelated cold read was blocked")
+		}
 
 		// Verify the cold read is still blocked after all hot writes completed.
 		select {
 		case err := <-coldDone:
-			released = true
+			coldConsumed = true
 			t.Fatalf("cold AppendItem completed prematurely before gate release (err=%v)", err)
 		default:
 		}
@@ -672,7 +706,11 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	}
 
 	// 3. Snapshot send: flush dirty hot runs, pin snapshot, stream all cold block chunks.
-	snapTerm, snapLSN, snapHash, _ := eng.WALState()
+	// WALState returns (term, durableLSN, stagedLSN, prefixHash).
+	snapTerm, snapLSN, _, snapHash := eng.WALState()
+	if snapLSN == 0 || snapHash == 0 {
+		tb.Fatalf("source WALState returned unexpected anchor (term=%d, lsn=%d, hash=%d)", snapTerm, snapLSN, snapHash)
+	}
 	eng.SetCommittedLSN(snapLSN)
 
 	tSend := time.Now()
@@ -784,6 +822,11 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	resetElapsed := time.Since(tReset)
 	installElapsed := writeElapsed + resetElapsed
 
+	dstTerm, dstLSN, _, dstHash := dst.WALState()
+	if dstTerm != snapTerm || dstLSN != snapLSN || dstHash != snapHash {
+		tb.Fatalf("installed WALState mismatch: got (term=%d, lsn=%d, hash=%d), want (term=%d, lsn=%d, hash=%d)",
+			dstTerm, dstLSN, dstHash, snapTerm, snapLSN, snapHash)
+	}
 	if got := dst.ResourceStats().LiveRuns; got != int64(totalRuns) {
 		tb.Fatalf("installed LiveRuns = %d, want %d", got, totalRuns)
 	}
@@ -859,4 +902,26 @@ func BenchmarkRunShardScaleLifecycle(b *testing.B) {
 	b.ReportMetric(float64(last.SnapInstallTime.Microseconds())/1000.0, "snap_install_ms")
 	b.ReportMetric(float64(last.SnapResetTime.Microseconds())/1000.0, "snap_reset_ms")
 	b.ReportMetric(float64(last.SnapshotBytes)/(1024.0*1024.0), "snap_MiB")
+}
+
+func TestComputePercentilesUSSampleGuard(t *testing.T) {
+	seq := func(n int) []int64 {
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = int64(i+1) * 1000
+		}
+		return out
+	}
+	p50, p99, p999, maxUS := computePercentilesUS(seq(999))
+	if p50 != 500 || p99 != 990 || p999 != -1 || maxUS != 999 {
+		t.Fatalf("999 samples: p50=%v p99=%v p999=%v max=%v", p50, p99, p999, maxUS)
+	}
+	_, p99, p999, _ = computePercentilesUS(seq(1000))
+	if p99 != 990 || p999 != 999 {
+		t.Fatalf("1000 samples: p99=%v p999=%v", p99, p999)
+	}
+	_, p99, p999, _ = computePercentilesUS(seq(99))
+	if p99 != -1 || p999 != -1 {
+		t.Fatalf("99 samples: p99=%v p999=%v", p99, p999)
+	}
 }

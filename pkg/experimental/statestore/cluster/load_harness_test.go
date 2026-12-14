@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -24,6 +26,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
 )
 
 // ============================================================================
@@ -298,16 +301,60 @@ func (lc *loadRF3Cluster) sampleShardLag(kind ShardKind) (minApplyDiff, maxApply
 }
 
 type opLatencySummary struct {
-	Op           string
-	Attempted    int64
-	Succeeded    int64
-	Rejected     int64
-	Throughput   float64
-	P50MS        float64
-	P99MS        float64
-	P999MS       float64
-	MaxMS        float64
+	Op         string
+	Attempted  int64
+	Succeeded  int64
+	Rejected   int64
+	Throughput float64
+	// Samples is the number of latencies behind the percentiles.  a
+	// percentile is -1 when Samples is too small to give it.
+	Samples      int
+	P50NS        int64
+	P99NS        int64
+	P999NS       int64
+	MaxNS        int64
 	RejectReason map[string]int64
+}
+
+// minPercentileSamples is the smallest sample count that has at least one
+// latency above percentile p.  with fewer samples the p999 is only the
+// maximum.
+func minPercentileSamples(p float64) int {
+	switch {
+	case p >= 0.999:
+		return 1000
+	case p >= 0.99:
+		return 100
+	default:
+		return 1
+	}
+}
+
+// latencyPercentile returns the nearest-rank percentile of sorted, or -1 when
+// sorted has fewer than minPercentileSamples(p) entries.
+func latencyPercentile(sorted []int64, p float64) int64 {
+	n := len(sorted)
+	if n == 0 || n < minPercentileSamples(p) {
+		return -1
+	}
+	idx := int(math.Ceil(p*float64(n))) - 1
+	return sorted[max(0, min(idx, n-1))]
+}
+
+// nsToMS converts a latency to milliseconds.  -1 stays -1.
+func nsToMS(ns int64) float64 {
+	if ns < 0 {
+		return -1
+	}
+	return float64(ns) / 1e6
+}
+
+// msCell formats a latency for the markdown table.
+func msCell(ns int64) string {
+	if ns < 0 {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.2f", nsToMS(ns))
 }
 
 type lagSummary struct {
@@ -536,22 +583,9 @@ func runOpenLoopWorkload(lc *loadRF3Cluster, spec openLoopSpec) openLoopReport {
 	for _, name := range opNames {
 		lats := latByOp[name]
 		slices.Sort(lats)
-		pctMS := func(p float64) float64 {
-			if len(lats) == 0 {
-				return 0
-			}
-			idx := int(float64(len(lats)-1) * p)
-			if idx < 0 {
-				idx = 0
-			}
-			if idx >= len(lats) {
-				idx = len(lats) - 1
-			}
-			return float64(lats[idx]) / 1e6
-		}
-		var maxMS float64
+		maxNS := int64(-1)
 		if len(lats) > 0 {
-			maxMS = float64(lats[len(lats)-1]) / 1e6
+			maxNS = lats[len(lats)-1]
 		}
 		ok := okByOp[name]
 		rej := rejByOp[name]
@@ -563,10 +597,11 @@ func runOpenLoopWorkload(lc *loadRF3Cluster, spec openLoopSpec) openLoopReport {
 			Succeeded:    ok,
 			Rejected:     rej,
 			Throughput:   float64(ok) / windowSec,
-			P50MS:        pctMS(0.50),
-			P99MS:        pctMS(0.99),
-			P999MS:       pctMS(0.999),
-			MaxMS:        maxMS,
+			Samples:      len(lats),
+			P50NS:        latencyPercentile(lats, 0.50),
+			P99NS:        latencyPercentile(lats, 0.99),
+			P999NS:       latencyPercentile(lats, 0.999),
+			MaxNS:        maxNS,
 			RejectReason: rejByReason[name],
 		})
 	}
@@ -1082,7 +1117,7 @@ func offeredRPSInt(v float64) int64 { return int64(v + 0.5) }
 func formatLoadReportsMarkdown(reports []openLoopReport) string {
 	var sb strings.Builder
 	sb.WriteString("\n### Stage 0.1 Open-Loop RF=3 TCP Load Harness Results\n")
-	sb.WriteString("| Engine | Offered (ops/s) | Op | Achieved (ops/s) | p50 (ms) | p99 (ms) | p999 (ms) | Reject % | Reject Reasons | C-A (min/p99/max) | C-P (p99/max) |\n")
+	sb.WriteString("| Engine | Offered (ops/s) | Op | Achieved (ops/s) | p50 (ms) | p99 (ms) | p999 (ms) | Reject (cnt/tot %) | Reject Reasons | C-A (min/p99/max) | C-P (p99/max) |\n")
 	sb.WriteString("|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|\n")
 	for _, r := range reports {
 		for _, op := range r.Ops {
@@ -1103,15 +1138,79 @@ func formatLoadReportsMarkdown(reports []openLoopReport) string {
 				}
 				reasons = strings.Join(parts, ",")
 			}
-			fmt.Fprintf(&sb, "| %s | %.0f | %s | %.0f | %.2f | %.2f | %.2f | %.2f%% | %s | %d/%d/%d | %d/%d |\n",
+			fmt.Fprintf(&sb, "| %s | %.0f | %s | %.0f | %s | %s | %s | %d/%d (%.2f%%) | %s | %d/%d/%d | %d/%d |\n",
 				r.Engine, r.OfferedRPS, op.Op, op.Throughput,
-				op.P50MS, op.P99MS, op.P999MS, rejPct, reasons,
+				msCell(op.P50NS), msCell(op.P99NS), msCell(op.P999NS), op.Rejected, op.Attempted, rejPct, reasons,
 				r.Lag.ApplyDiffMin, r.Lag.ApplyLagP99, r.Lag.ApplyLagMax,
 				r.Lag.PersistLagP99, r.Lag.PersistLagMax,
 			)
 		}
 	}
 	return sb.String()
+}
+
+// loadRowJSON is one LOADROW line.  scripts/statestore-load-regression.sh
+// reads these raw values.  a nil percentile means too few samples.
+type loadRowJSON struct {
+	Engine        string           `json:"engine"`
+	OfferedRPS    float64          `json:"offered_rps"`
+	Op            string           `json:"op"`
+	Attempted     int64            `json:"attempted"`
+	Succeeded     int64            `json:"succeeded"`
+	Rejected      int64            `json:"rejected"`
+	RejectReasons map[string]int64 `json:"reject_reasons"`
+	AchievedRPS   float64          `json:"achieved_rps"`
+	Samples       int              `json:"samples"`
+	P50NS         *int64           `json:"p50_ns"`
+	P99NS         *int64           `json:"p99_ns"`
+	P999NS        *int64           `json:"p999_ns"`
+	MaxNS         *int64           `json:"max_ns"`
+	ApplyDiffMin  int64            `json:"apply_diff_min"`
+	ApplyLagP99   int64            `json:"apply_lag_p99"`
+	ApplyLagMax   int64            `json:"apply_lag_max"`
+	PersistLagP99 uint64           `json:"persist_lag_p99"`
+	PersistLagMax uint64           `json:"persist_lag_max"`
+}
+
+func optNS(ns int64) *int64 {
+	if ns < 0 {
+		return nil
+	}
+	return &ns
+}
+
+// formatLoadReportsJSON returns one "LOADROW {json}" line per engine and op.
+func formatLoadReportsJSON(reports []openLoopReport) []string {
+	var out []string
+	for _, r := range reports {
+		for _, op := range r.Ops {
+			b, err := json.Marshal(loadRowJSON{
+				Engine:        r.Engine,
+				OfferedRPS:    r.OfferedRPS,
+				Op:            op.Op,
+				Attempted:     op.Attempted,
+				Succeeded:     op.Succeeded,
+				Rejected:      op.Rejected,
+				RejectReasons: op.RejectReason,
+				AchievedRPS:   op.Throughput,
+				Samples:       op.Samples,
+				P50NS:         optNS(op.P50NS),
+				P99NS:         optNS(op.P99NS),
+				P999NS:        optNS(op.P999NS),
+				MaxNS:         optNS(op.MaxNS),
+				ApplyDiffMin:  r.Lag.ApplyDiffMin,
+				ApplyLagP99:   r.Lag.ApplyLagP99,
+				ApplyLagMax:   r.Lag.ApplyLagMax,
+				PersistLagP99: r.Lag.PersistLagP99,
+				PersistLagMax: r.Lag.PersistLagMax,
+			})
+			if err != nil {
+				panic(err)
+			}
+			out = append(out, "LOADROW "+string(b))
+		}
+	}
+	return out
 }
 
 func parseEnvRates(defaultRates []float64) []float64 {
@@ -1198,6 +1297,9 @@ func TestOpenLoopRF3LoadHarness(t *testing.T) {
 		}
 	}
 	t.Log(formatLoadReportsMarkdown(reports))
+	for _, line := range formatLoadReportsJSON(reports) {
+		t.Log(line)
+	}
 }
 
 // BenchmarkOpenLoopRF3Load exposes the Stage 0.1 open-loop RF=3 TCP load
@@ -1239,15 +1341,28 @@ func BenchmarkOpenLoopRF3Load(b *testing.B) {
 			}
 			b.StopTimer()
 			b.ReportMetric(last.Achieved, "ops/s")
-			var p50Max, p99Max, p999Max float64
-			for _, op := range last.Ops {
-				p50Max = max(p50Max, op.P50MS)
-				p99Max = max(p99Max, op.P99MS)
-				p999Max = max(p999Max, op.P999MS)
+			// a percentile is reported only when every op has enough samples.
+			for _, pc := range []struct {
+				unit string
+				get  func(opLatencySummary) int64
+			}{
+				{"p50_ms", func(o opLatencySummary) int64 { return o.P50NS }},
+				{"p99_ms", func(o opLatencySummary) int64 { return o.P99NS }},
+				{"p999_ms", func(o opLatencySummary) int64 { return o.P999NS }},
+			} {
+				worst := int64(0)
+				for _, op := range last.Ops {
+					v := pc.get(op)
+					if v < 0 {
+						worst = -1
+						break
+					}
+					worst = max(worst, v)
+				}
+				if worst >= 0 && len(last.Ops) > 0 {
+					b.ReportMetric(nsToMS(worst), pc.unit)
+				}
 			}
-			b.ReportMetric(p50Max, "p50_ms")
-			b.ReportMetric(p99Max, "p99_ms")
-			b.ReportMetric(p999Max, "p999_ms")
 			if total := last.TotalOps + last.TotalRej; total > 0 {
 				b.ReportMetric(100.0*float64(last.TotalRej)/float64(total), "reject_%")
 			}
@@ -1256,4 +1371,23 @@ func BenchmarkOpenLoopRF3Load(b *testing.B) {
 			b.ReportMetric(float64(last.Lag.PersistLagMax), "max_persist_lag")
 		})
 	}
+}
+
+func TestLatencyPercentileSampleGuard(t *testing.T) {
+	seq := func(n int) []int64 {
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = int64(i + 1)
+		}
+		return out
+	}
+	require.Equal(t, int64(-1), latencyPercentile(seq(999), 0.999), "999 samples cannot give a p999")
+	require.Equal(t, int64(999), latencyPercentile(seq(1000), 0.999))
+	require.Equal(t, int64(1998), latencyPercentile(seq(2000), 0.999))
+	require.Equal(t, int64(-1), latencyPercentile(seq(99), 0.99), "99 samples cannot give a p99")
+	require.Equal(t, int64(99), latencyPercentile(seq(100), 0.99))
+	require.Equal(t, int64(1), latencyPercentile(seq(1), 0.50))
+	require.Equal(t, int64(50), latencyPercentile(seq(100), 0.50))
+	require.Equal(t, int64(-1), latencyPercentile(nil, 0.50))
+	require.Equal(t, "n/a", msCell(latencyPercentile(seq(10), 0.999)))
 }

@@ -1,4 +1,4 @@
-package cluster
+package cluster_test
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -27,7 +28,7 @@ type runIdemChaosDisk struct {
 	mu     sync.Mutex
 	seed   uint64
 	walFS  *sim.SimFS
-	shards map[uint32]*kvGateShardFS
+	shards map[uint32]*gateShardFS
 	idemFS *vfs.MemFS
 }
 
@@ -35,7 +36,7 @@ func newRunIdemChaosDisk(seed uint64) *runIdemChaosDisk {
 	return &runIdemChaosDisk{
 		seed:   seed,
 		walFS:  sim.NewSimFS(sim.NewRand(seed)),
-		shards: make(map[uint32]*kvGateShardFS),
+		shards: make(map[uint32]*gateShardFS),
 		idemFS: vfs.NewCrashableMem(),
 	}
 }
@@ -46,23 +47,23 @@ func (d *runIdemChaosDisk) currentIdemFS() vfs.FS {
 	return d.idemFS
 }
 
-func (d *runIdemChaosDisk) shardFactory() ShardFSFactory {
-	return func(shardID uint32, kind ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+func (d *runIdemChaosDisk) shardFactory() cluster.ShardFSFactory {
+	return func(shardID uint32, kind cluster.ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		sfs, ok := d.shards[shardID]
 		if !ok {
 			base := d.seed + uint64(shardID)*97
-			sfs = &kvGateShardFS{
+			sfs = &gateShardFS{
 				cold:    sim.NewSimFS(sim.NewRand(base + 1)),
 				catchup: sim.NewSimFS(sim.NewRand(base + 3)),
 			}
-			if kind == ShardKindRun {
+			if kind == cluster.ShardKindRun {
 				sfs.aux = sim.NewSimFS(sim.NewRand(base + 2))
 			}
 			d.shards[shardID] = sfs
 		}
-		if kind == ShardKindIdem {
+		if kind == cluster.ShardKindIdem {
 			return sfs.cold, nil, sfs.catchup, nil
 		}
 		return sfs.cold, sfs.aux, sfs.catchup, nil
@@ -76,7 +77,7 @@ func (d *runIdemChaosDisk) crashAll(mode sim.PowerLossMode) {
 		cfg := vfs.CrashCloneCfg{UnsyncedDataPercent: 0}
 		d.idemFS = d.idemFS.CrashClone(cfg)
 	}
-	shards := make([]*kvGateShardFS, 0, len(d.shards))
+	shards := make([]*gateShardFS, 0, len(d.shards))
 	for _, s := range d.shards {
 		shards = append(shards, s)
 	}
@@ -98,10 +99,10 @@ type runIdemChaosCluster struct {
 	t         *testing.T
 	seed      uint64
 	clk       sys.Clock
-	coord     *MemCoordinator
-	mt        *MemTransport
-	ctrl      *Controller
-	client    *Client
+	coord     *cluster.MemCoordinator
+	mt        *cluster.MemTransport
+	ctrl      *cluster.Controller
+	client    *cluster.Client
 	ctx       context.Context
 	cancel    context.CancelFunc
 	nodeOrder []string
@@ -114,7 +115,7 @@ type runIdemChaosCluster struct {
 	catchupLiveBufSize int
 
 	mu          sync.RWMutex
-	nodes       map[string]*Node
+	nodes       map[string]*cluster.Node
 	nodeCancels map[string]context.CancelFunc
 	bootSeq     map[string]int
 
@@ -140,8 +141,8 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 	addrs := map[string]string{"n1": "n1:9100", "n2": "n2:9100", "n3": "n3:9100"}
 	azs := map[string]string{"n1": "az-a", "n2": "az-b", "n3": "az-c"}
 
-	mt := NewMemTransport(clk)
-	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+	mt := cluster.NewMemTransport(clk)
+	coord := cluster.NewMemCoordinatorWithConfig(cluster.MemCoordinatorConfig{
 		Clock:      clk,
 		LeaderID:   "n1",
 		LeaderAddr: addrs["n1"],
@@ -149,9 +150,9 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 		MaxDrift:   maxDrift,
 	})
 
-	initNodes := make([]NodeRow, len(nodeOrder))
+	initNodes := make([]cluster.NodeRow, len(nodeOrder))
 	for i, id := range nodeOrder {
-		initNodes[i] = NodeRow{
+		initNodes[i] = cluster.NodeRow{
 			ID:     id,
 			Addr:   addrs[id],
 			AZ:     azs[id],
@@ -161,8 +162,8 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := coord.Propose(ctx, Command{
-		Type:          CmdInit,
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:          cluster.CmdInit,
 		Nodes:         initNodes,
 		RF:            3,
 		NumRunShards:  1,
@@ -190,12 +191,12 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 		nodePart:           make(map[string]*atomic.Bool, len(nodeOrder)),
 		tailMaxRecords:     tailMaxRecords,
 		catchupLiveBufSize: catchupLiveBufSize,
-		nodes:              make(map[string]*Node, len(nodeOrder)),
+		nodes:              make(map[string]*cluster.Node, len(nodeOrder)),
 		nodeCancels:        make(map[string]context.CancelFunc, len(nodeOrder)),
 		bootSeq:            make(map[string]int, len(nodeOrder)),
 	}
 
-	c.ctrl = NewController(coord, ControllerConfig{
+	c.ctrl = cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:         clk,
 		LeaseTTL:      leaseTTL,
 		MaxDrift:      maxDrift,
@@ -205,14 +206,14 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 			n := c.pickLiveNode()
 			if n == nil {
-				return ErrPeerUnavailable
+				return cluster.ErrPeerUnavailable
 			}
 			return n.SendTransferPrimary(callCtx, fromNodeID, shardID, toNodeID, expectedTerm)
 		},
 		PrimaryShrinkFunc: func(callCtx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
 			n := c.pickLiveNode()
 			if n == nil {
-				return ErrPeerUnavailable
+				return cluster.ErrPeerUnavailable
 			}
 			return n.SendPrimaryShrink(callCtx, primaryNodeID, shardID, targetNodeID, expectedTerm, expectedEpoch)
 		},
@@ -238,7 +239,7 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 	c.ctrl.Start(ctx)
 
 	seeds := []string{addrs["n1"], addrs["n2"], addrs["n3"]}
-	client, err := NewClient(ClientConfig{
+	client, err := cluster.NewClient(cluster.ClientConfig{
 		Transport:    mt.Client("run-idem-chaos-client"),
 		Seeds:        seeds,
 		Clock:        clk,
@@ -254,7 +255,7 @@ func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLi
 	return c
 }
 
-func (c *runIdemChaosCluster) applyTailLimits(n *Node) {
+func (c *runIdemChaosCluster) applyTailLimits(n *cluster.Node) {
 	if n == nil {
 		return
 	}
@@ -264,24 +265,17 @@ func (c *runIdemChaosCluster) applyTailLimits(n *Node) {
 		if rep == nil {
 			continue
 		}
-		if tail := rep.Tail(); tail != nil && c.tailMaxRecords > 0 {
-			tail.mu.Lock()
-			tail.maxRecords = c.tailMaxRecords
-			tail.mu.Unlock()
-		}
-		if c.catchupLiveBufSize > 0 {
-			rep.cfg.CatchupLiveBufSize = c.catchupLiveBufSize
-		}
+		rep.SetTailAndCatchupLimitsForTest(c.tailMaxRecords, c.catchupLiveBufSize)
 	}
 }
 
-func (c *runIdemChaosCluster) node(id string) *Node {
+func (c *runIdemChaosCluster) node(id string) *cluster.Node {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.nodes[id]
 }
 
-func (c *runIdemChaosCluster) pickLiveNode() *Node {
+func (c *runIdemChaosCluster) pickLiveNode() *cluster.Node {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, id := range c.nodeOrder {
@@ -294,7 +288,7 @@ func (c *runIdemChaosCluster) pickLiveNode() *Node {
 
 func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterval time.Duration) error {
 	disk := c.disks[id]
-	ncfg := NodeConfig{
+	ncfg := cluster.NodeConfig{
 		NodeID:               id,
 		Addr:                 c.addrs[id],
 		AZ:                   c.azs[id],
@@ -302,7 +296,7 @@ func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterv
 		Voter:                true,
 		RF:                   3,
 		Clock:                c.clk,
-		Coordinator:          &kvGatePartCoord{inner: c.coord, partitioned: c.nodePart[id]},
+		Coordinator:          &gatePartitionableCoord{inner: c.coord, nodeID: id, partitioned: c.nodePart[id]},
 		Controller:           c.ctrl,
 		Transport:            c.mt.Client(c.addrs[id]),
 		WALFS:                disk.walFS,
@@ -323,17 +317,17 @@ func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterv
 		},
 	}
 
-	n, err := NewNode(ncfg)
+	n, err := cluster.NewNode(ncfg)
 	if err != nil {
 		return err
 	}
 	nodeCtx, nodeCancel := context.WithCancel(c.ctx)
 	c.mt.Register(c.addrs[id], func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		switch msgID {
-		case MsgCatchupStartReq:
+		case cluster.MsgCatchupStartReq:
 			c.catchupStarts.Add(1)
-		case MsgCatchupBlockChunkReq:
-			if req, decErr := DecodeCatchupChunkReq(payload); decErr == nil && req.Filename != "" && req.Length > 0 {
+		case cluster.MsgCatchupBlockChunkReq:
+			if req, decErr := cluster.DecodeCatchupChunkReq(payload); decErr == nil && req.Filename != "" && req.Length > 0 {
 				c.catchupChunks.Add(1)
 				if d := c.chunkDelayNS.Load(); d > 0 {
 					if c.chunkDelayBudget.Add(-1) >= 0 {
@@ -350,16 +344,16 @@ func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterv
 		respID, respPayload, rpcErr := n.HandleRPC(rpcCtx, msgID, payload)
 		if rpcErr == nil {
 			switch respID {
-			case MsgCatchupStartResp:
-				if resp, decErr := DecodeCatchupStartResp(respPayload); decErr == nil && !resp.OK {
+			case cluster.MsgCatchupStartResp:
+				if resp, decErr := cluster.DecodeCatchupStartResp(respPayload); decErr == nil && !resp.OK {
 					c.catchupStartRejects.Add(1)
 				}
-			case MsgCatchupDoneResp:
-				if resp, decErr := DecodeCatchupDoneResp(respPayload); decErr == nil && !resp.OK {
+			case cluster.MsgCatchupDoneResp:
+				if resp, decErr := cluster.DecodeCatchupDoneResp(respPayload); decErr == nil && !resp.OK {
 					c.catchupDoneRejects.Add(1)
 				}
-			case MsgCatchupLiveAck:
-				if ack, decErr := DecodeCatchupLiveAck(respPayload); decErr == nil && !ack.OK && ack.ErrMsg != catchupClosingReason {
+			case cluster.MsgCatchupLiveAck:
+				if ack, decErr := cluster.DecodeCatchupLiveAck(respPayload); decErr == nil && !ack.OK && ack.ErrMsg != "catchup receiver closing" {
 					c.catchupLiveErrors.Add(1)
 				}
 			}
@@ -429,15 +423,19 @@ func (c *runIdemChaosCluster) restartNode(id string) {
 	bootID := fmt.Sprintf("%s-boot-%d", id, c.bootSeq[id])
 	c.mu.Unlock()
 
+	// Keep the restarted node isolated on MemTransport until tail/catchup limits
+	// are applied to its mounted replicas so no HandleCatchupStart RPC can race
+	// with SetTailAndCatchupLimitsForTest.
 	c.nodePart[id].Store(false)
-	c.mt.Unisolate(c.addrs[id])
+	c.mt.Isolate(c.addrs[id])
 	require.NoError(c.t, c.createAndStartNode(id, bootID, 40*time.Millisecond), "restart node %s", id)
 	c.applyTailLimits(c.node(id))
+	c.mt.Unisolate(c.addrs[id])
 }
 
 func (c *runIdemChaosCluster) waitAllOpenAndInSync(timeout time.Duration, wantInSync int, desc string) {
 	c.t.Helper()
-	kvClusterWaitUntil(c.t, timeout, desc, func() bool {
+	waitUntil(c.t, timeout, desc, func() bool {
 		tbl := c.coord.Table()
 		if tbl == nil || len(tbl.Shards) == 0 {
 			return false
@@ -451,7 +449,7 @@ func (c *runIdemChaosCluster) waitAllOpenAndInSync(timeout time.Duration, wantIn
 				return false
 			}
 			rep := pNode.Replica(sr.ShardID)
-			if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary {
+			if rep == nil || !rep.IsOpen() || rep.Mode() != cluster.ModePrimary {
 				return false
 			}
 			for _, peer := range sr.InSync {
@@ -500,7 +498,7 @@ func (c *runIdemChaosCluster) close() {
 	cancels := c.nodeCancels
 	c.nodeCancels = make(map[string]context.CancelFunc)
 	nodes := c.nodes
-	c.nodes = make(map[string]*Node)
+	c.nodes = make(map[string]*cluster.Node)
 	c.mu.Unlock()
 
 	for _, cancel := range cancels {
@@ -518,15 +516,7 @@ func (c *runIdemChaosCluster) close() {
 }
 
 func isRunIdemChaosTransientErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if isChaosTransientErr(err) {
-		return true
-	}
-	return errors.Is(err, ErrNotPrimary) ||
-		strings.Contains(err.Error(), "shard not mounted") ||
-		strings.Contains(err.Error(), "replica fenced")
+	return isGateTransientErr(err)
 }
 
 type trackedChaosRun struct {
@@ -543,7 +533,7 @@ type trackedChaosRun struct {
 // DeleteRecord) concurrently through every fault, failover, wipe, partition,
 // and catchup, maintaining a strict thread-safe linearizability oracle.
 type continuousRunIdemWriter struct {
-	client          *Client
+	client          *cluster.Client
 	namespace       string
 	seed            uint64
 	opTimeout       time.Duration
@@ -579,7 +569,7 @@ func newContinuousRunIdemWriter(
 ) *continuousRunIdemWriter {
 	t.Helper()
 	seeds := []string{cl.addrs["n1"], cl.addrs["n2"], cl.addrs["n3"]}
-	wClient, err := NewClient(ClientConfig{
+	wClient, err := cluster.NewClient(cluster.ClientConfig{
 		Transport:    cl.mt.Client("continuous-run-idem-writer"),
 		Seeds:        seeds,
 		Clock:        cl.clk,
@@ -1006,13 +996,25 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 	w.uncertainDelete = remainingUncertain
 }
 
-// TestGateRunIdemContinuousWriterChaosCatchup verifies end-to-end Run + Idem
+// TestGateRunIdemContinuousWriterChaosCatchup verifies end-to-end
 // linearizability, zero catchup livelock storms, and shared WAL reclamation
-// while a constant-rate continuous writer runs concurrently through primary
-// crash/failover, follower disk wipe + full 3-phase snapshot catchup, and
-// follower network partition + rejoin catchup under fault-amplifying tail
-// limits (CatchupLiveBufSize=16, TailMaxRecords=128).
+// across all four shard kinds (run, idem, kv, queue) while a constant-rate
+// continuous writer runs concurrently through primary crash/failover, follower
+// disk wipe + full 3-phase snapshot catchup, and follower network partition +
+// rejoin catchup under fault-amplifying tail limits.
 func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
+	for _, f := range allGateEngineFactories() {
+		t.Run(f.Name(), func(t *testing.T) {
+			if f.Kind() == cluster.ShardKindRun {
+				runGateRunIdemContinuousWriterChaosCatchup(t)
+				return
+			}
+			runGateContinuousWriterChaosCatchupForFactory(t, f)
+		})
+	}
+}
+
+func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	ctx := context.Background()
 	const (
 		seed               = uint64(9001)
@@ -1032,7 +1034,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		idem := cl.node(id).IdemStore(idemShardID)
 		require.NotNil(t, idem)
 		require.True(t, idem.HasFileSnapshot(), "node %s idem shard must use Pebble FileSnapshotStore", id)
-		require.Equal(t, IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag())
+		require.Equal(t, cluster.IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag())
 	}
 
 	var (
@@ -1044,7 +1046,11 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	// Seed 36 initial runs with 12 KiB events + 4 KiB steps and flush them to
 	// cold blocks + Pebble SSTs so Phase 2 full snapshot catchup copies real
 	// multi-chunk cold and Pebble files.
-	writer.seedInitialRuns(t, ctx, 36)
+	seedCount := 36
+	if testing.Short() {
+		seedCount = 16
+	}
+	writer.seedInitialRuns(t, ctx, seedCount)
 
 	flushAndReclaimSurviving := func() int {
 		totalReclaimed := 0
@@ -1078,7 +1084,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		writer.run(ctx, stopCh)
 	}()
 
-	kvClusterWaitUntil(t, 5*time.Second, "continuous Run+Idem writer warm up", func() bool {
+	waitUntil(t, 5*time.Second, "continuous Run+Idem writer warm up", func() bool {
 		return writer.ackedWrites.Load() >= 40
 	})
 
@@ -1111,7 +1117,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		inFaultWindow.Store(true)
 		cl.crashNode(crashedPrimary, sim.PowerLossDropAll)
 
-		kvClusterWaitUntil(t, 8*time.Second, "failover election away from crashed primary", func() bool {
+		waitUntil(t, 8*time.Second, "failover election away from crashed primary", func() bool {
 			curTbl := cl.coord.Table()
 			for _, sr := range curTbl.Shards {
 				if sr.Primary == "" || sr.Primary == crashedPrimary || sr.MinCommittedTerm < sr.Term {
@@ -1122,7 +1128,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 					return false
 				}
 				rep := n.Replica(sr.ShardID)
-				if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary {
+				if rep == nil || !rep.IsOpen() || rep.Mode() != cluster.ModePrimary {
 					return false
 				}
 			}
@@ -1155,7 +1161,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		cl.crashNode(wipeNode, sim.PowerLossDropAll)
 
 		// Wait for surviving primaries to shrink wipeNode out of InSync on BOTH shards.
-		kvClusterWaitUntil(t, 8*time.Second, "wiped follower shrunk out of InSync on Run+Idem", func() bool {
+		waitUntil(t, 8*time.Second, "wiped follower shrunk out of InSync on Run+Idem", func() bool {
 			curTbl := cl.coord.Table()
 			for _, sr := range curTbl.Shards {
 				if slices.Contains(sr.InSync, wipeNode) {
@@ -1225,14 +1231,36 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		cl.assertZeroTailOverflows(t)
 
 		inFaultWindow.Store(true)
-		ackedAtPartition := writer.ackedWrites.Load()
+		// committedLSN reads each shard from its primary.  the writer splits
+		// its writes across the run and idem shards, so a total write count
+		// does not show that each shard tail evicted the partitioned node.
+		committedLSN := func() map[uint32]uint64 {
+			out := make(map[uint32]uint64)
+			for _, sr := range cl.coord.Table().Shards {
+				if n := cl.node(sr.Primary); n != nil {
+					if rep := n.Replica(sr.ShardID); rep != nil {
+						out[sr.ShardID] = rep.BuildReport().CommittedLSN
+					}
+				}
+			}
+			return out
+		}
+		lsnAtPartition := committedLSN()
 		cl.isolateNode(partNode)
 
-		// Wait for primaries to shrink partNode out of InSync AND let > 160 writes
-		// commit (> TailMaxRecords=128) so rejoin must execute full catchup under writes.
-		kvClusterWaitUntil(t, 8*time.Second, "partitioned follower shrunk out of InSync and tail evicted", func() bool {
-			if writer.ackedWrites.Load()-ackedAtPartition < 160 {
-				return false
+		// every shard commits more than tailMaxRecords records while partNode
+		// is away, so its rejoin cannot use the tail and must run a full
+		// catchup under writes.  -short only lowers the margin above the tail.
+		minPartRecords := uint64(tailMaxRecords + 32)
+		if testing.Short() {
+			minPartRecords = uint64(tailMaxRecords + 8)
+		}
+		waitUntil(t, 15*time.Second, "partitioned follower shrunk out of InSync and tail evicted", func() bool {
+			cur := committedLSN()
+			for sid, base := range lsnAtPartition {
+				if cur[sid] < base+minPartRecords {
+					return false
+				}
 			}
 			curTbl := cl.coord.Table()
 			for _, sr := range curTbl.Shards {
@@ -1242,6 +1270,12 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 			}
 			return true
 		})
+		lsnAtHeal := committedLSN()
+		for sid, base := range lsnAtPartition {
+			require.Greater(t, lsnAtHeal[sid]-base, uint64(tailMaxRecords),
+				"Fault 3 shard %d must commit more records than its tail keeps while %s is away", sid, partNode)
+		}
+		t.Logf("Fault 3 records committed while %s was away: before=%v at heal=%v", partNode, lsnAtPartition, lsnAtHeal)
 
 		startsBefore := cl.catchupStarts.Load()
 		doneRejectsBefore := cl.catchupDoneRejects.Load()
@@ -1263,6 +1297,8 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		t.Logf("Fault 3 (partitioned follower=%s): catchupWrites=%d catchupStarts=%d doneRejects=%d",
 			partNode, partCatchupWrites, partCatchupStarts, cl.catchupDoneRejects.Load()-doneRejectsBefore)
 
+		require.GreaterOrEqual(t, partCatchupStarts, int64(len(lsnAtPartition)),
+			"Fault 3 rejoin must run a full catchup on every shard because each tail evicted the node")
 		require.Equal(t, doneRejectsBefore, cl.catchupDoneRejects.Load(),
 			"Fault 3 rejoin catchup must have zero CatchupDone rejections")
 		require.LessOrEqual(t, partCatchupStarts, int64(2),
@@ -1278,18 +1314,21 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	writerWG.Wait()
 	require.Empty(t, writer.errors(), "continuous Run+Idem writer fatal errors: %v", writer.errors())
 
-	// Assert continuous writer actually overlapped catchup heavily (> 200 writes!).
-	require.Greater(t, writer.writesDuringCatchup.Load(), int64(200),
-		"expected > 200 continuous writes during catchup windows (got %d)", writer.writesDuringCatchup.Load())
-	require.Greater(t, writer.ackedDuringCatchup.Load(), int64(200),
-		"expected > 200 acknowledged continuous writes during catchup windows (got %d)", writer.ackedDuringCatchup.Load())
+	minCatchupWrites := int64(200)
+	if testing.Short() {
+		minCatchupWrites = 80
+	}
+	require.Greater(t, writer.writesDuringCatchup.Load(), minCatchupWrites,
+		"expected > %d continuous writes during catchup windows (got %d)", minCatchupWrites, writer.writesDuringCatchup.Load())
+	require.Greater(t, writer.ackedDuringCatchup.Load(), minCatchupWrites,
+		"expected > %d acknowledged continuous writes during catchup windows (got %d)", minCatchupWrites, writer.ackedDuringCatchup.Load())
 	require.Positive(t, writer.readOps.Load(), "expected concurrent LoadExecutionState reads")
 
 	// -------------------------------------------------------------------------
 	// Phase 4: Verify shared node WAL reclamation advances cleanly after catchup
 	// -------------------------------------------------------------------------
 	// Wait for all 3 replicas to converge on both Run and Idem shards.
-	kvClusterWaitUntil(t, 8*time.Second, "all replicas converge before WAL reclamation", func() bool {
+	waitUntil(t, 8*time.Second, "all replicas converge before WAL reclamation", func() bool {
 		curTbl := cl.coord.Table()
 		for _, sr := range curTbl.Shards {
 			pNode := cl.node(sr.Primary)
@@ -1297,7 +1336,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 				return false
 			}
 			var wantLSN uint64
-			if sr.Kind == ShardKindRun {
+			if sr.Kind == cluster.ShardKindRun {
 				_, _, wantLSN, _ = pNode.Engine(sr.ShardID).WALState()
 			} else {
 				_, _, wantLSN, _ = pNode.IdemStore(sr.ShardID).WALState()
@@ -1311,7 +1350,7 @@ func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 					return false
 				}
 				var gotLSN uint64
-				if sr.Kind == ShardKindRun {
+				if sr.Kind == cluster.ShardKindRun {
 					_, _, gotLSN, _ = n.Engine(sr.ShardID).WALState()
 				} else {
 					_, _, gotLSN, _ = n.IdemStore(sr.ShardID).WALState()

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"slices"
@@ -58,6 +59,12 @@ type gateNodeDisk struct {
 	// pebbleFS, when non-nil, backs Pebble-mounted KV shards on a crashable
 	// in-memory VFS so simulated power loss drops unflushed memtables.
 	pebbleFS *vfs.MemFS
+	// idemPebbleFS, when non-nil, backs Pebble-mounted Idem shards on a
+	// crashable in-memory VFS.
+	idemPebbleFS *vfs.MemFS
+	// queuePebbleFS, when non-nil, backs Pebble-mounted Queue cold indexes on
+	// a crashable in-memory VFS.
+	queuePebbleFS *vfs.MemFS
 }
 
 func newGateNodeDisk(seed uint64) *gateNodeDisk {
@@ -75,6 +82,24 @@ func (d *gateNodeDisk) currentPebbleFS() vfs.FS {
 		return nil
 	}
 	return d.pebbleFS
+}
+
+func (d *gateNodeDisk) currentIdemPebbleFS() vfs.FS {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.idemPebbleFS == nil {
+		return nil
+	}
+	return d.idemPebbleFS
+}
+
+func (d *gateNodeDisk) currentQueuePebbleFS() vfs.FS {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.queuePebbleFS == nil {
+		return nil
+	}
+	return d.queuePebbleFS
 }
 
 func (d *gateNodeDisk) shardFactory() cluster.ShardFSFactory {
@@ -110,9 +135,20 @@ func (d *gateNodeDisk) shardFactory() cluster.ShardFSFactory {
 func (d *gateNodeDisk) crashAll(mode sim.PowerLossMode) {
 	d.walFS.Crash(mode)
 	d.mu.Lock()
-	if d.pebbleFS != nil {
-		d.pebbleFS = d.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	cloneVFS := func(fs *vfs.MemFS, salt uint64) *vfs.MemFS {
+		if fs == nil {
+			return nil
+		}
+		cfg := vfs.CrashCloneCfg{UnsyncedDataPercent: 0}
+		if mode != sim.PowerLossDropAll {
+			cfg.UnsyncedDataPercent = 50
+			cfg.RNG = rand.New(rand.NewPCG(d.seed^salt, uint64(mode)+1))
+		}
+		return fs.CrashClone(cfg)
 	}
+	d.pebbleFS = cloneVFS(d.pebbleFS, 0x11)
+	d.idemPebbleFS = cloneVFS(d.idemPebbleFS, 0x22)
+	d.queuePebbleFS = cloneVFS(d.queuePebbleFS, 0x33)
 	shards := make([]*gateShardFS, 0, len(d.shards))
 	for _, s := range d.shards {
 		shards = append(shards, s)
@@ -226,6 +262,10 @@ type gateClusterOpts struct {
 
 	// the fields below default to zero, which keeps the node defaults.
 	numKVShards                int
+	numQueueShards             int
+	idemPebble                 bool
+	idemPebbleCacheBytes       int64
+	kvUseMemEngine             bool
 	kvPebble                   bool
 	kvCacheBytes               int64
 	kvMemTableBytes            int
@@ -235,8 +275,16 @@ type gateClusterOpts struct {
 	kvCommitPersistInterval    time.Duration
 	kvCommitPersistMinInterval time.Duration
 	kvSweepInterval            time.Duration
+	queuePebble                bool
+	queueUseMemCold            bool
+	queueUseMemColdIndex       bool
+	queueColdIndexMemTable     int
+	queueOverlayBytes          int64
+	queueOverlayPressureBytes  int64
+	queueMaintInterval         time.Duration
 	walKeepReplayBytes         int64
 	runIndexBudgetBytes        int64
+	runArenaBytes              int
 	runMaxRuns                 int
 	runIndexSprigs             int
 	runFlushAge                time.Duration
@@ -382,12 +430,13 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 	}
 
 	if _, err := coord.Propose(ctx, cluster.Command{
-		Type:          cluster.CmdInit,
-		Nodes:         initRows,
-		RF:            opts.rf,
-		NumRunShards:  opts.numRunShards,
-		NumIdemShards: opts.numIdemShards,
-		NumKVShards:   opts.numKVShards,
+		Type:           cluster.CmdInit,
+		Nodes:          initRows,
+		RF:             opts.rf,
+		NumRunShards:   opts.numRunShards,
+		NumIdemShards:  opts.numIdemShards,
+		NumKVShards:    opts.numKVShards,
+		NumQueueShards: opts.numQueueShards,
 	}); err != nil {
 		gc.close()
 		t.Fatalf("CmdInit: %v", err)
@@ -564,12 +613,17 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 
 		WALKeepReplayBytes:  gc.opts.walKeepReplayBytes,
 		RunIndexBudgetBytes: gc.opts.runIndexBudgetBytes,
+		RunArenaBytes:       gc.opts.runArenaBytes,
 		RunMaxRuns:          gc.opts.runMaxRuns,
 		RunIndexSprigs:      gc.opts.runIndexSprigs,
 		RunFlushAge:         gc.opts.runFlushAge,
 		RunMaintInterval:    gc.opts.runMaintInterval,
 		AckTimeout:          gc.opts.ackTimeout,
 
+		IdemPebbleFS:         disk.currentIdemPebbleFS(),
+		IdemPebbleCacheBytes: gc.opts.idemPebbleCacheBytes,
+
+		KVUseMemEngine:             gc.opts.kvUseMemEngine,
 		KVPebbleFS:                 disk.currentPebbleFS(),
 		KVCacheBytes:               gc.opts.kvCacheBytes,
 		KVMemTableBytes:            gc.opts.kvMemTableBytes,
@@ -579,6 +633,14 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		KVCommitPersistInterval:    gc.opts.kvCommitPersistInterval,
 		KVCommitPersistMinInterval: gc.opts.kvCommitPersistMinInterval,
 		KVSweepInterval:            gc.opts.kvSweepInterval,
+
+		QueuePebbleFS:               disk.currentQueuePebbleFS(),
+		QueueUseMemCold:             gc.opts.queueUseMemCold,
+		QueueUseMemColdIndex:        gc.opts.queueUseMemColdIndex,
+		QueueColdIndexMemTableBytes: gc.opts.queueColdIndexMemTable,
+		QueueOverlayBytes:           gc.opts.queueOverlayBytes,
+		QueueOverlayPressureBytes:   gc.opts.queueOverlayPressureBytes,
+		QueueMaintInterval:          gc.opts.queueMaintInterval,
 
 		KeyTTL:   24 * time.Hour,
 		ClaimTTL: 24 * time.Hour,
@@ -612,6 +674,12 @@ func (gc *gateCluster) newNodeDisk(seed uint64) *gateNodeDisk {
 	d := newGateNodeDisk(seed)
 	if gc.opts.kvPebble {
 		d.pebbleFS = vfs.NewCrashableMem()
+	}
+	if gc.opts.idemPebble {
+		d.idemPebbleFS = vfs.NewCrashableMem()
+	}
+	if gc.opts.queuePebble {
+		d.queuePebbleFS = vfs.NewCrashableMem()
 	}
 	if gc.opts.walFSCapacityBytes > 0 {
 		d.walFS.SetCapacityLimit(gc.opts.walFSCapacityBytes)
@@ -2622,7 +2690,19 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 // LoadExecutionState, and Delete alongside injected TransferPrimary, temporary
 // network partitions/heals, and primary failovers.
 func TestGateClusterLinearizabilityMultiSeed(t *testing.T) {
-	numSeeds := *flagLinSeeds
+	numSeeds := gateSeedCount("statestore.lin.seeds", *flagLinSeeds, 2)
+	for _, f := range allGateEngineFactories() {
+		t.Run(f.Name(), func(t *testing.T) {
+			if f.Kind() == cluster.ShardKindRun {
+				runGateClusterLinearizabilityMultiSeedRun(t, numSeeds)
+				return
+			}
+			runGateClusterLinearizabilityMultiSeedForFactory(t, f, numSeeds)
+		})
+	}
+}
+
+func runGateClusterLinearizabilityMultiSeedRun(t *testing.T, numSeeds int) {
 	const (
 		opsPerRun = 150
 		baseMS    = int64(1_750_000_000_000)
@@ -3119,7 +3199,19 @@ type chaosRunLedger struct {
 // ClaimFinalization across randomized crashes, quick/slow restarts, partitions,
 // and planned primary transfers.
 func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
-	numSeeds := *flagChaosSeeds
+	numSeeds := gateSeedCount("statestore.chaos.seeds", *flagChaosSeeds, 2)
+	for _, f := range allGateEngineFactories() {
+		t.Run(f.Name(), func(t *testing.T) {
+			if f.Kind() == cluster.ShardKindRun {
+				runGateAcknowledgedWriteDurabilityChaosRun(t, numSeeds)
+				return
+			}
+			runGateAcknowledgedWriteDurabilityChaosForFactory(t, f, numSeeds)
+		})
+	}
+}
+
+func runGateAcknowledgedWriteDurabilityChaosRun(t *testing.T, numSeeds int) {
 	if numSeeds < 1 {
 		numSeeds = 1
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -37,13 +39,14 @@ import (
 // ============================================================================
 
 type scaleNodeConfig struct {
-	numRun       int
-	numIdem      int
-	numKV        int
-	numQueue     int
-	diskMode     bool
-	pureInMemory bool
-	seed         uint64
+	numRun                    int
+	numIdem                   int
+	numKV                     int
+	numQueue                  int
+	diskMode                  bool
+	pureInMemory              bool
+	seed                      uint64
+	queueFinalizePoolMaxBytes int64
 }
 
 type scaleNodeHarness struct {
@@ -75,8 +78,8 @@ func newScaleNode(tb testing.TB, cfg scaleNodeConfig) *scaleNodeHarness {
 	const addr = "scale-n1:9000"
 
 	leaseTTLMS := int64(60_000)
-	if cfg.pureInMemory {
-		leaseTTLMS = 3_600_000 // 1h lease so SimClock TTL-rotation in benchmarks never expires the lease
+	if !cfg.diskMode {
+		leaseTTLMS = 3_600_000 // 1h lease so SimClock advances in benchmarks never expire the lease
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,6 +170,9 @@ func newScaleNode(tb testing.TB, cfg scaleNodeConfig) *scaleNodeHarness {
 		nc.QueueUseMemCold = true
 		nc.QueueUseMemColdIndex = true
 		nc.QueueFinalizePoolMaxBytes = 64 << 10
+	}
+	if cfg.queueFinalizePoolMaxBytes != 0 {
+		nc.QueueFinalizePoolMaxBytes = cfg.queueFinalizePoolMaxBytes
 	}
 
 	node, err := NewNode(nc)
@@ -320,79 +326,148 @@ type idleCostRow struct {
 	RSSKiBPerSh       float64
 }
 
-func measureIdleShardCost(tb testing.TB, kind ShardKind, kindName string, diskMode bool, delta int) idleCostRow {
-	tb.Helper()
-	makeCfg := func(count int, seed uint64) scaleNodeConfig {
-		c := scaleNodeConfig{diskMode: diskMode, seed: seed}
-		switch kind {
-		case ShardKindRun:
-			c.numRun = count
-		case ShardKindIdem:
-			c.numIdem = count
-		case ShardKindKV:
-			c.numKV = count
-		case ShardKindQueue:
-			c.numQueue = count
-		}
-		return c
+// idleChildEnv names the variable that makes TestScaleBaselineIdleCostChild
+// mount one scale node and print its footprint.
+const idleChildEnv = "STATESTORE_IDLE_CHILD"
+
+// idleChildSample is the footprint of one scale node, measured in its own
+// process.  the RSS of a fresh process does not depend on pages that an
+// earlier node in the same process freed or reused.
+type idleChildSample struct {
+	Goroutines int    `json:"goroutines"`
+	HeapAlloc  uint64 `json:"heap_alloc"`
+	HeapInuse  uint64 `json:"heap_inuse"`
+	RSSBytes   int64  `json:"rss_bytes"`
+	OffHeap    int64  `json:"off_heap"`
+	Leaked     int    `json:"leaked_goroutines"`
+}
+
+type idleChildSpec struct {
+	Kind  ShardKind `json:"kind"`
+	Disk  bool      `json:"disk"`
+	Count int       `json:"count"`
+	Seed  uint64    `json:"seed"`
+}
+
+func (c idleChildSpec) config() scaleNodeConfig {
+	cfg := scaleNodeConfig{diskMode: c.Disk, seed: c.Seed}
+	switch c.Kind {
+	case ShardKindRun:
+		cfg.numRun = c.Count
+	case ShardKindIdem:
+		cfg.numIdem = c.Count
+	case ShardKindKV:
+		cfg.numKV = c.Count
+	case ShardKindQueue:
+		cfg.numQueue = c.Count
 	}
+	return cfg
+}
 
+// runIdleChild runs the test binary again with only
+// TestScaleBaselineIdleCostChild and reads its IDLECHILD line.
+func runIdleChild(tb testing.TB, spec idleChildSpec) idleChildSample {
+	tb.Helper()
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		tb.Fatalf("marshal idle child spec: %v", err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestScaleBaselineIdleCostChild$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), idleChildEnv+"="+string(raw))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		tb.Fatalf("idle child %s failed: %v\n%s", raw, err, out)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		_, js, ok := strings.Cut(line, "IDLECHILD ")
+		if !ok {
+			continue
+		}
+		var smp idleChildSample
+		if err := json.Unmarshal([]byte(strings.TrimSpace(js)), &smp); err != nil {
+			tb.Fatalf("idle child %s bad sample %q: %v", raw, js, err)
+		}
+		return smp
+	}
+	tb.Fatalf("idle child %s printed no IDLECHILD line\n%s", raw, out)
+	return idleChildSample{}
+}
+
+// TestScaleBaselineIdleCostChild runs only as a child of
+// TestScaleBaselineIdleCost.  it mounts one scale node, prints its footprint
+// and the goroutines left after close.
+func TestScaleBaselineIdleCostChild(t *testing.T) {
+	raw := os.Getenv(idleChildEnv)
+	if raw == "" {
+		t.Skip("runs only as a child of TestScaleBaselineIdleCost")
+	}
+	var spec idleChildSpec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		t.Fatalf("bad %s=%q: %v", idleChildEnv, raw, err)
+	}
 	gPre, _, _, _ := sampleRuntimeFootprint()
+	h := newScaleNode(t, spec.config())
+	var smp idleChildSample
+	smp.Goroutines, smp.HeapAlloc, smp.HeapInuse, smp.RSSBytes = sampleRuntimeFootprint()
+	smp.OffHeap = sampleNodeOffHeapBytes(h.node, spec.Kind)
+	h.close()
 
-	// Mount 1-shard baseline first so one-time node pools/caches are excluded from delta.
-	var (
-		gBase, gScaled         int
-		allocBase, allocScaled uint64
-		inuseBase, inuseScaled uint64
-		rssBase, rssScaled     int64
-		offBase, offScaled     int64
-	)
-	func() {
-		base := newScaleNode(tb, makeCfg(1, 10_000+uint64(kind)*100))
-		defer base.close()
-		gBase, allocBase, inuseBase, rssBase = sampleRuntimeFootprint()
-		offBase = sampleNodeOffHeapBytes(base.node, kind)
-	}()
-
-	_, _, _, _ = sampleRuntimeFootprint()
-
-	func() {
-		scaled := newScaleNode(tb, makeCfg(1+delta, 20_000+uint64(kind)*100))
-		defer scaled.close()
-		gScaled, allocScaled, inuseScaled, rssScaled = sampleRuntimeFootprint()
-		offScaled = sampleNodeOffHeapBytes(scaled.node, kind)
-	}()
-
-	// Assert goroutines return near pre-test baseline after closing both nodes.
 	const maxGoroutineSlack = 16
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		gPost := runtime.NumGoroutine()
-		if gPost <= gPre+maxGoroutineSlack {
-			break
-		}
-		if time.Now().After(deadline) {
-			tb.Errorf("goroutine leak after closing %s (%v) scale nodes: before=%d after=%d (slack=%d)",
-				kindName, diskMode, gPre, gPost, maxGoroutineSlack)
+		smp.Leaked = runtime.NumGoroutine() - gPre
+		if smp.Leaked <= maxGoroutineSlack || time.Now().After(deadline) {
 			break
 		}
 		runtime.GC()
 		time.Sleep(25 * time.Millisecond)
+	}
+	out, err := json.Marshal(smp)
+	if err != nil {
+		t.Fatalf("marshal idle child sample: %v", err)
+	}
+	fmt.Printf("IDLECHILD %s\n", out)
+}
+
+// measureIdleShardCost mounts a 1-shard node and a (1+delta)-shard node, each
+// in a fresh child process, and divides the difference by delta.  the 1-shard
+// node removes the one-time cost of a node from every column.
+func measureIdleShardCost(tb testing.TB, kind ShardKind, kindName string, diskMode bool, delta int) idleCostRow {
+	tb.Helper()
+	const maxGoroutineSlack = 16
+	base := runIdleChild(tb, idleChildSpec{
+		Kind:  kind,
+		Disk:  diskMode,
+		Count: 1,
+		Seed:  10_000 + uint64(kind)*100,
+	})
+	scaled := runIdleChild(tb, idleChildSpec{
+		Kind:  kind,
+		Disk:  diskMode,
+		Count: 1 + delta,
+		Seed:  20_000 + uint64(kind)*100,
+	})
+	for _, smp := range []idleChildSample{base, scaled} {
+		if smp.Leaked > maxGoroutineSlack {
+			tb.Errorf("goroutine leak after closing %s (disk=%v) scale node: %d goroutines left (slack=%d)",
+				kindName, diskMode, smp.Leaked, maxGoroutineSlack)
+		}
 	}
 
 	mode := "sim_mem"
 	if diskMode {
 		mode = "disk_pebble"
 	}
+	perShard := func(scaled, base int64) float64 { return float64(scaled-base) / float64(delta) }
 	return idleCostRow{
 		Mode:              mode,
 		Kind:              kindName,
 		DeltaShards:       delta,
-		GoroutinesPerShd:  float64(gScaled-gBase) / float64(delta),
-		HeapAllocKiBPerSh: float64(int64(allocScaled)-int64(allocBase)) / float64(delta) / 1024.0,
-		HeapInuseKiBPerSh: float64(int64(inuseScaled)-int64(inuseBase)) / float64(delta) / 1024.0,
-		OffHeapKiBPerSh:   float64(offScaled-offBase) / float64(delta) / 1024.0,
-		RSSKiBPerSh:       float64(rssScaled-rssBase) / float64(delta) / 1024.0,
+		GoroutinesPerShd:  perShard(int64(scaled.Goroutines), int64(base.Goroutines)),
+		HeapAllocKiBPerSh: perShard(int64(scaled.HeapAlloc), int64(base.HeapAlloc)) / 1024.0,
+		HeapInuseKiBPerSh: perShard(int64(scaled.HeapInuse), int64(base.HeapInuse)) / 1024.0,
+		OffHeapKiBPerSh:   perShard(scaled.OffHeap, base.OffHeap) / 1024.0,
+		RSSKiBPerSh:       perShard(scaled.RSSBytes, base.RSSBytes) / 1024.0,
 	}
 }
 
@@ -426,17 +501,25 @@ func TestScaleBaselineIdleCost(t *testing.T) {
 		{ShardKindQueue, "queue"},
 	}
 
+	kindFilter := strings.TrimSpace(os.Getenv("STATESTORE_IDLE_KIND"))
 	var rows []idleCostRow
 	for _, k := range kinds {
+		if kindFilter != "" && kindFilter != k.name {
+			continue
+		}
 		rows = append(rows, measureIdleShardCost(t, k.kind, k.name, false, simDelta))
 	}
 	for _, k := range kinds {
+		if kindFilter != "" && kindFilter != k.name {
+			continue
+		}
 		rows = append(rows, measureIdleShardCost(t, k.kind, k.name, true, diskDelta))
 	}
 
 	var sb strings.Builder
 	sb.WriteString("\n### Stage 0.1a Per-Shard Fixed Idle Cost\n")
-	sb.WriteString("| Mode | Kind | Delta Shards | Goroutines/Shard | HeapAlloc (KiB/Shard) | HeapInuse (KiB/Shard) | OffHeap (KiB/Shard) | RSS Delta (KiB/Shard) |\n")
+	sb.WriteString("_Note: each node is measured in its own child process after `runtime.GC()` + `debug.FreeOSMemory()`.  RSS includes off-heap memory such as Pebble caches.  RSS counts only pages that were written, so an arena that is allocated but not yet written shows in HeapInuse or OffHeap and not in RSS._\n\n")
+	sb.WriteString("| Mode | Kind | Delta Shards | Goroutines/Shard | HeapAlloc (KiB/Shard) | HeapInuse (KiB/Shard) | OffHeap (KiB/Shard) | RSS (KiB/Shard) |\n")
 	sb.WriteString("|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, r := range rows {
 		fmt.Fprintf(&sb, "| %s | %s | %d | %.2f | %.1f | %.1f | %.1f | %.1f |\n",
@@ -452,16 +535,16 @@ func TestScaleBaselineIdleCost(t *testing.T) {
 // ============================================================================
 
 type fullListPassRow struct {
-	TotalShards       int
-	ActivePerKind     int
-	MountTime         time.Duration
-	Goroutines        int
-	HeapAllocMiB      float64
-	ReclaimSharedWAL  time.Duration
-	PersistKVCommits  time.Duration
-	KVSweepPass       time.Duration
-	QueueLeaderPass   time.Duration
-	QueueMaintPass    time.Duration
+	TotalShards      int
+	ActivePerKind    int
+	MountTime        time.Duration
+	Goroutines       int
+	HeapAllocMiB     float64
+	ReclaimSharedWAL time.Duration
+	PersistKVCommits time.Duration
+	KVSweepPass      time.Duration
+	QueueLeaderPass  time.Duration
+	QueueMaintPass   time.Duration
 }
 
 func parseScaleCounts(defaultCounts []int) []int {
@@ -506,12 +589,13 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	activePerKind := max(1, perKind/100) // 1% active per kind, minimum 1
 
 	h := newScaleNode(tb, scaleNodeConfig{
-		numRun:   perKind,
-		numIdem:  perKind,
-		numKV:    perKind,
-		numQueue: perKind,
-		diskMode: false,
-		seed:     500_000 + uint64(totalShards),
+		numRun:                    perKind,
+		numIdem:                   perKind,
+		numKV:                     perKind,
+		numQueue:                  perKind,
+		diskMode:                  false,
+		seed:                      500_000 + uint64(totalShards),
+		queueFinalizePoolMaxBytes: queueengine.MinFinalizePoolMaxBytes,
 	})
 	defer h.close()
 
@@ -566,6 +650,86 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	kvVal := bytes.Repeat([]byte("k"), 256)
 	qPayload := bytes.Repeat([]byte("q"), 256)
 
+	// Arm a FinalizeOnEmpty run and cancel its pointer so a finalize job is emitted.
+	armAndCancelFOE := func(tbl *queueengine.Table, ptr stqueue.PointerKey, gid [16]byte, itemID string, nowMS int64) {
+		res, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer:         ptr,
+			GroupID:         gid,
+			ItemID:          []byte(itemID),
+			AtMS:            nowMS,
+			Payload:         qPayload,
+			FinalizeOnEmpty: true,
+		})
+		if err != nil {
+			tb.Fatalf("FOE Enqueue(%s): %v", itemID, err)
+		}
+		cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   1,
+			LeaseTTLMS: 5_000,
+			ClientID:   "scale-foe",
+		})
+		if err != nil || len(cl.Items) != 1 || cl.Items[0].ItemIDHash != res.ItemIDHash {
+			tb.Fatalf("FOE ClaimBatch(%s): err=%v len=%d", itemID, err, len(cl.Items))
+		}
+		if err := tbl.Requeue(ctx, stqueue.RequeueReq{
+			ItemIDHash: res.ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			NewAtMS:    nowMS + 30_000,
+			ClientID:   "scale-foe",
+		}); err != nil {
+			tb.Fatalf("FOE Requeue(%s): %v", itemID, err)
+		}
+		if err := tbl.CancelPointer(ctx, ptr); err != nil {
+			tb.Fatalf("FOE CancelPointer(%s): %v", itemID, err)
+		}
+	}
+
+	queueScope := func(shardID uint32) stqueue.ScopePath {
+		var scope stqueue.ScopePath
+		scope.L1[0] = 1
+		scope.L4[0] = byte(shardID & 0xff)
+		return scope
+	}
+
+	// Pin the 1-slot finalize pool on each active queue shard with a sleeping
+	// future finalize retry so subsequent FinalizeOnEmpty cancellations stage
+	// into pendingFinalizes and exercise MaterializePendingFinalizes on every
+	// runQueueLeaderPass tick.
+	initNowMS := h.clk.NowMS()
+	for i, ms := range activeQueues {
+		tbl := ms.queue.Table()
+		scope := queueScope(ms.shardID)
+		pinPtr := stqueue.PointerKey{
+			Scope:    scope,
+			BucketID: uint64(ms.shardID),
+			KeyHash:  uint64(ms.shardID) | (1 << 40),
+		}
+		var pinGID [16]byte
+		binary.BigEndian.PutUint64(pinGID[:8], 0xF100_0000+uint64(ms.shardID))
+		binary.BigEndian.PutUint64(pinGID[8:], uint64(i+1))
+		armAndCancelFOE(tbl, pinPtr, pinGID, fmt.Sprintf("q-pin-foe-%d", ms.shardID), initNowMS)
+
+		finPtr := stqueue.FinalizePointer(scope)
+		cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+			Pointer:    finPtr,
+			MaxItems:   1,
+			LeaseTTLMS: 5_000,
+			ClientID:   "scale-foe-pin",
+		})
+		if err != nil || len(cl.Items) != 1 {
+			tb.Fatalf("claim pinned finalize job shard %d: err=%v len=%d", ms.shardID, err, len(cl.Items))
+		}
+		if err := tbl.Requeue(ctx, stqueue.RequeueReq{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			NewAtMS:    initNowMS + 3_600_000, // sleep 1h so anti-starvation slot activates for pending finalizes
+			ClientID:   "scale-foe-pin",
+		}); err != nil {
+			tb.Fatalf("requeue pinned finalize job shard %d: %v", ms.shardID, err)
+		}
+	}
+
 	var roundSeq uint64
 	dirtyActiveShards := func() {
 		roundSeq++
@@ -605,23 +769,48 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 			}
 		}
 		for i, ms := range activeQueues {
-			var ptr stqueue.PointerKey
-			ptr.Scope.L1[0] = 1
-			ptr.Scope.L4[0] = byte(ms.shardID & 0xff)
-			ptr.BucketID = uint64(ms.shardID)
-			ptr.KeyHash = uint64(ms.shardID)
+			tbl := ms.queue.Table()
+			scope := queueScope(ms.shardID)
+			ptr := stqueue.PointerKey{
+				Scope:    scope,
+				BucketID: uint64(ms.shardID),
+				KeyHash:  uint64(ms.shardID),
+			}
 			var gid [16]byte
 			binary.BigEndian.PutUint64(gid[8:], roundSeq*10_000+uint64(i+1))
-			if _, err := ms.queue.Table().Enqueue(ctx, stqueue.EnqueueReq{
+			// Schedule >5s ahead (outside L0ImmediateHorizonMS) so the item enters
+			// the L0 timing wheel and exercises PromoteDue on the measured tick.
+			if _, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(fmt.Sprintf("q-%d-%d", roundSeq, i)),
-				AtMS:    nowMS + 500, // due after clock advances
+				AtMS:    nowMS + 10_000,
 				Payload: qPayload,
 			}); err != nil {
 				tb.Fatalf("active queue Enqueue shard %d: %v", ms.shardID, err)
 			}
+
+			// Seed a pending finalization (staged because the 1-slot finalize pool
+			// is pinned by the sleeping future finalize job).
+			pendPtr := stqueue.PointerKey{
+				Scope:    scope,
+				BucketID: uint64(ms.shardID),
+				KeyHash:  uint64(ms.shardID) | (2 << 40) | (roundSeq << 20),
+			}
+			var pendGID [16]byte
+			binary.BigEndian.PutUint64(pendGID[:8], 0xF200_0000+uint64(ms.shardID))
+			binary.BigEndian.PutUint64(pendGID[8:], roundSeq*10_000+uint64(i+1))
+			armAndCancelFOE(tbl, pendPtr, pendGID, fmt.Sprintf("q-pend-foe-%d-%d", roundSeq, i), nowMS)
 		}
+	}
+
+	sumActiveQueueWork := func() (l0Total, pendingFinTotal int64) {
+		for _, ms := range activeQueues {
+			st := ms.queue.Table().Stats()
+			l0Total += st.L0ItemCount
+			pendingFinTotal += st.PendingFinalizeCount
+		}
+		return l0Total, pendingFinTotal
 	}
 
 	cursors := make(map[uint32][]byte, perKind)
@@ -637,7 +826,7 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	// Warm-up round + numTicks measured rounds.
 	for round := 0; round <= numTicks; round++ {
 		dirtyActiveShards()
-		h.clk.Advance(2 * time.Second) // expire short-TTL KV keys and make delayed queue items due
+		h.clk.Advance(12 * time.Second) // expire short-TTL KV keys and make +10s L0 queue items due
 
 		t0 := time.Now()
 		if err := n.PersistKVCommitsNow(); err != nil {
@@ -649,9 +838,29 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 		n.sweepMountedKVShards(ctx, cursors, initialized)
 		dSweep := time.Since(t1)
 
+		l0Before, pendBefore := sumActiveQueueWork()
+		if l0Before < int64(len(activeQueues)) {
+			tb.Fatalf("round %d: expected >= %d L0 queue items before runQueueLeaderPass, got %d",
+				round, len(activeQueues), l0Before)
+		}
+		if pendBefore < int64(len(activeQueues)) {
+			tb.Fatalf("round %d: expected >= %d pending finalizations before runQueueLeaderPass, got %d",
+				round, len(activeQueues), pendBefore)
+		}
+
 		t2 := time.Now()
 		n.runQueueLeaderPass(ctx)
 		dQLeader := time.Since(t2)
+
+		l0After, pendAfter := sumActiveQueueWork()
+		if l0After >= l0Before {
+			tb.Fatalf("round %d: runQueueLeaderPass promoted 0 L0 items (before=%d after=%d)",
+				round, l0Before, l0After)
+		}
+		if pendAfter >= pendBefore {
+			tb.Fatalf("round %d: runQueueLeaderPass materialized 0 pending finalizations (before=%d after=%d)",
+				round, pendBefore, pendAfter)
+		}
 
 		t3 := time.Now()
 		n.runQueueMaintPass(ctx)
@@ -662,6 +871,32 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 			tb.Fatalf("ReclaimSharedWAL: %v", err)
 		}
 		dReclaim := time.Since(t4)
+
+		// Drain the due finalize jobs materialized by runQueueLeaderPass so the
+		// sleeping pinned finalize job remains the sole occupant of the 1-slot pool
+		// for the next round.
+		for _, ms := range activeQueues {
+			tbl := ms.queue.Table()
+			finPtr := stqueue.FinalizePointer(queueScope(ms.shardID))
+			cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+				Pointer:    finPtr,
+				MaxItems:   4,
+				LeaseTTLMS: 5_000,
+				ClientID:   "scale-foe-drain",
+			})
+			if err != nil {
+				tb.Fatalf("drain materialized finalize shard %d: %v", ms.shardID, err)
+			}
+			for _, it := range cl.Items {
+				if err := tbl.AckLease(ctx, stqueue.AckLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					ClientID:   "scale-foe-drain",
+				}); err != nil {
+					tb.Fatalf("ack materialized finalize shard %d: %v", ms.shardID, err)
+				}
+			}
+		}
 
 		if round > 0 {
 			persistDurs = append(persistDurs, dPersist)

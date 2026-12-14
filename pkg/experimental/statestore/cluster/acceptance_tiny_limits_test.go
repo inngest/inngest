@@ -2832,14 +2832,16 @@ func (w *acceptWriter) verify() string {
 // acknowledged write.  the sim clock moves only when every goroutine of the
 // test waits, so every bound is in sim time.
 func TestAcceptanceTinyLimits(t *testing.T) {
-	seeds := *flagAcceptSeeds
-	if seeds < 1 {
-		seeds = 1
-	}
+	seeds := gateSeedCount("statestore.accept.seeds", *flagAcceptSeeds, 1)
 	for i := range seeds {
 		seed := uint64(i + 1)
 		t.Run(fmt.Sprintf("seed_%02d", seed), func(t *testing.T) {
 			runAcceptanceTinyLimits(t, seed)
+		})
+	}
+	for _, f := range allGateEngineFactories() {
+		t.Run("tiny_budget/"+f.Name(), func(t *testing.T) {
+			runGateAcceptanceTinyLimitsForFactory(t, f)
 		})
 	}
 	if n := acceptSprigFullSkips.Load(); n > 0 {
