@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -96,11 +97,13 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 				return err
 			}
 		}
-		r.checkpointLSN.Store(k)
-		r.appliedLSN.Store(k)
+		r.stagedLSN.Store(k)
+		r.walLastLSN.Store(k)
+		r.quorumLSN.Store(k)
 		r.committedLSN.Store(k)
 		r.persistedLSN.Store(k)
-		r.walLastLSN.Store(k)
+		r.appliedLSN.Store(k)
+		r.checkpointLSN.Store(k)
 		initF := nextFloorLSN(k)
 		r.reclaimFloor.Store(initF)
 		r.walRegistered.Store(true)
@@ -243,6 +246,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 				// not hold the entire WAL.
 				if rec.LSN <= initC && r.replayDrainBytes > 0 && staging.Bytes() >= r.replayDrainBytes {
 					staging.AdvanceCommit(rec.LSN)
+					r.advanceQuorumLSN(rec.LSN)
 					r.advanceCommittedLSN(rec.LSN)
 					if err := r.applyReplayCommittedLocked(ctx, rec.LSN); err != nil {
 						return err
@@ -265,14 +269,16 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		}
 	}
 
+	r.stagedLSN.Store(maxSeen)
 	r.walLastLSN.Store(maxSeen)
 
 	// keep records above initC staged until replication commits or discards
 	// them.
 	if initC > 0 {
 		staging.AdvanceCommit(initC)
-		r.wal.RecordCommittedLSN(r.shardID, initC)
+		r.advanceQuorumLSN(initC)
 		r.committedLSN.Store(initC)
+		r.wal.RecordCommittedLSN(r.shardID, initC)
 	}
 	if initC > k {
 		if err := r.applyReplayCommittedLocked(ctx, initC); err != nil {
@@ -416,6 +422,7 @@ func (r *Runtime) quarantineAndResetLocked(
 	}
 	if hasMarkerStore {
 		if err := markerStore.WriteInstallMarker(); err != nil {
+			slog.Warn("shard: write install marker failed during quarantine", "shard_id", r.shardID, "err", err)
 			return err
 		}
 	}
@@ -459,6 +466,7 @@ func (r *Runtime) finishQuarantineStartupLocked(
 func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMarkerStore bool, writeMarker bool) error {
 	if writeMarker && hasMarkerStore {
 		if err := markerStore.WriteInstallMarker(); err != nil {
+			slog.Warn("shard: write install marker failed entering catchup", "shard_id", r.shardID, "err", err)
 			return err
 		}
 	}
@@ -498,8 +506,10 @@ func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMar
 	r.checkpointLSN.Store(0)
 	r.appliedLSN.Store(0)
 	r.committedLSN.Store(0)
+	r.quorumLSN.Store(0)
 	r.persistedLSN.Store(0)
 	r.walLastLSN.Store(0)
+	r.stagedLSN.Store(0)
 	r.unfenceFloor.Store(0)
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()

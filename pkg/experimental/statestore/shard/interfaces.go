@@ -182,6 +182,46 @@ type InstallMarkerStore interface {
 	RemoveInstallMarker() error
 }
 
+// InstallCompleteHook is optionally implemented by engines that keep an
+// engine-local fatal error latch (such as Pebble background errors) that must
+// survive failed or aborted installs and clear only after a verified snapshot
+// install completes and removes its install marker.
+type InstallCompleteHook interface {
+	OnInstallComplete()
+}
+
+// StagingResetter is optionally implemented by Staging types that support
+// resetting all watermarks (including appliedLSN and persistedLSN) to baseLSN
+// on a RecShardReset below the prior applied LSN.
+type StagingResetter interface {
+	Reset(baseLSN uint64)
+}
+
+// SnapshotCutManifest describes the expected snapshot anchor verified by
+// SnapshotCutVerifier.VerifyCut after every installed file family is opened and
+// strictly before RecShardReset is appended or the install marker is removed.
+type SnapshotCutManifest struct {
+	Term       uint64
+	SnapLSN    uint64
+	PrefixHash uint64
+}
+
+// SnapshotCutVerifier splits snapshot opening from cross-family cut
+// verification so Runtime.ResetFromSnapshot invokes VerifyCut strictly after
+// every installed file family is open and strictly before appending
+// RecShardReset or removing the install marker.
+type SnapshotCutVerifier interface {
+	// OpenInstalledSnapshot opens every installed snapshot file family without
+	// publishing WAL reset state or removing the install marker.  The returned
+	// opened handle is passed directly to VerifyCut.
+	OpenInstalledSnapshot(ctx context.Context, manifest SnapshotCutManifest) (opened any, err error)
+	// VerifyCut verifies that opened covers manifest.SnapLSN and that every
+	// opened family belongs to one consistent cut (for queue: CutID,
+	// ColdIdxCommittedEpoch, and evicted counts and digests).  On failure it
+	// must discard opened without mounting it.
+	VerifyCut(ctx context.Context, manifest SnapshotCutManifest, opened any) (coveredLSN uint64, err error)
+}
+
 // ReplayPreparer lets the engine discard writes beyond the checkpoint after
 // recovery verifies WAL coverage.  pruning them earlier can hide a missing
 // segment.

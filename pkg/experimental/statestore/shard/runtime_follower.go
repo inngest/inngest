@@ -2,6 +2,7 @@ package shard
 
 import (
 	"fmt"
+	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -149,12 +150,17 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			newA := min(r.appliedLSN.Load(), rec.LSN)
 			newC := min(r.committedLSN.Load(), rec.LSN)
 			newP := min(r.PersistedCommittedLSN(), rec.LSN)
-			staging.Truncate(rec.LSN)
+			if resetter, ok := staging.(StagingResetter); ok && (rec.LSN == 0 || rec.LSN < r.appliedLSN.Load() || rec.LSN < r.PersistedCommittedLSN()) {
+				resetter.Reset(rec.LSN)
+			} else {
+				staging.Truncate(rec.LSN)
+			}
 			staging.SetLastLSN(rec.LSN)
 			staging.SetPersistedCommitLSN(newP)
 			r.checkpointLSN.Store(newK)
 			r.appliedLSN.Store(newA)
 			r.committedLSN.Store(newC)
+			r.quorumLSN.Store(newC)
 			r.persistedLSN.Store(newP)
 			if r.walRegistered.Load() {
 				var floor uint64
@@ -164,6 +170,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 				r.reclaimFloor.Store(floor)
 			}
 			r.walLastLSN.Store(rec.LSN)
+			r.stagedLSN.Store(rec.LSN)
 			if r.unfenceFloor.Load() > rec.LSN {
 				r.unfenceFloor.Store(rec.LSN)
 			}
@@ -175,6 +182,12 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			staging.Truncate(rec.LSN)
 			if r.walLastLSN.Load() > rec.LSN {
 				r.walLastLSN.Store(rec.LSN)
+			}
+			if r.stagedLSN.Load() > rec.LSN {
+				r.stagedLSN.Store(rec.LSN)
+			}
+			if r.quorumLSN.Load() > rec.LSN {
+				r.quorumLSN.Store(rec.LSN)
 			}
 			if r.unfenceFloor.Load() > rec.LSN {
 				r.unfenceFloor.Store(rec.LSN)
@@ -392,6 +405,12 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	if r.walLastLSN.Load() > anchorLSN {
 		r.walLastLSN.Store(anchorLSN)
 	}
+	if r.stagedLSN.Load() > anchorLSN {
+		r.stagedLSN.Store(anchorLSN)
+	}
+	if r.quorumLSN.Load() > anchorLSN {
+		r.quorumLSN.Store(anchorLSN)
+	}
 	if r.unfenceFloor.Load() > anchorLSN {
 		r.unfenceFloor.Store(anchorLSN)
 	}
@@ -558,14 +577,20 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
 			r.term.Store(rec.Term)
-			staging.Truncate(rec.LSN)
+			if resetter, ok := staging.(StagingResetter); ok {
+				resetter.Reset(rec.LSN)
+			} else {
+				staging.Truncate(rec.LSN)
+			}
 			staging.SetLastLSN(rec.LSN)
 			if rec.LSN > 0 {
 				staging.AdvanceCommit(rec.LSN)
 			}
 			r.appliedLSN.Store(rec.LSN)
 			r.committedLSN.Store(rec.LSN)
+			r.quorumLSN.Store(rec.LSN)
 			r.walLastLSN.Store(rec.LSN)
+			r.stagedLSN.Store(rec.LSN)
 			r.broadcastCommitWaiters()
 			r.broadcastApplyWaiters()
 		case wal.RecShardTruncate:
@@ -575,8 +600,14 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 			if r.committedLSN.Load() > rec.LSN {
 				r.committedLSN.Store(rec.LSN)
 			}
+			if r.quorumLSN.Load() > rec.LSN {
+				r.quorumLSN.Store(rec.LSN)
+			}
 			if r.walLastLSN.Load() > rec.LSN {
 				r.walLastLSN.Store(rec.LSN)
+			}
+			if r.stagedLSN.Load() > rec.LSN {
+				r.stagedLSN.Store(rec.LSN)
 			}
 			if r.unfenceFloor.Load() > rec.LSN {
 				r.unfenceFloor.Store(rec.LSN)
@@ -656,20 +687,26 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	r.stageMu.Unlock()
 
 	staging := r.engine.Staging()
-	staging.Truncate(lsn)
+	if resetter, ok := staging.(StagingResetter); ok {
+		resetter.Reset(lsn)
+	} else {
+		staging.Truncate(lsn)
+	}
 	staging.SetLastLSN(lsn)
 	staging.SetPersistedCommitLSN(lsn)
 	if lsn > 0 {
 		staging.AdvanceCommit(lsn)
 	}
-	r.appliedLSN.Store(lsn)
+	r.stagedLSN.Store(lsn)
+	r.walLastLSN.Store(lsn)
+	r.quorumLSN.Store(lsn)
 	r.committedLSN.Store(lsn)
 	r.persistedLSN.Store(lsn)
+	r.appliedLSN.Store(lsn)
 	r.checkpointLSN.Store(newK)
 	if r.walRegistered.Load() {
 		r.reclaimFloor.Store(resetCkpt)
 	}
-	r.walLastLSN.Store(lsn)
 	r.unfenceFloor.Store(lsn)
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
@@ -701,6 +738,7 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 		r.broadcastApplyWaiters()
 		if ms, ok := r.engine.(InstallMarkerStore); ok {
 			if mErr := ms.WriteInstallMarker(); mErr != nil {
+				slog.Warn("shard: write install marker failed during rollback escalation", "shard_id", r.shardID, "err", mErr)
 				return fmt.Errorf("%w (floor=%d > maxLSN=%d): %w", ErrNeedsCatchup, floor, maxLSN, mErr)
 			}
 		}
@@ -736,8 +774,14 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 	if r.committedLSN.Load() > maxLSN {
 		r.committedLSN.Store(maxLSN)
 	}
+	if r.quorumLSN.Load() > maxLSN {
+		r.quorumLSN.Store(maxLSN)
+	}
 	if r.walLastLSN.Load() > maxLSN {
 		r.walLastLSN.Store(maxLSN)
+	}
+	if r.stagedLSN.Load() > maxLSN {
+		r.stagedLSN.Store(maxLSN)
 	}
 	if r.unfenceFloor.Load() > maxLSN {
 		r.unfenceFloor.Store(maxLSN)

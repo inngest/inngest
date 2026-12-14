@@ -9,10 +9,57 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
+// BeginEngineOp pins the engine open against concurrent WipeForInstall,
+// ResetFromSnapshot, and Close without requiring a closure allocation.
+// Every nil return MUST be paired with EndEngineOp.
+func (r *Runtime) BeginEngineOp() error {
+	r.applyStateMu.Lock()
+	if r.closed.Load() || r.closing.Load() {
+		r.applyStateMu.Unlock()
+		return ErrClosed
+	}
+	if r.needsCatchup.Load() || r.installing.Load() {
+		r.applyStateMu.Unlock()
+		return ErrNeedsCatchup
+	}
+	if r.opPauseCount > 0 || r.wiping.Load() {
+		r.applyStateMu.Unlock()
+		return ErrFenced
+	}
+	if !r.fenced.Load() && !r.replicaOnly.Load() {
+		if r.visibleLSN() < r.unfenceFloor.Load() {
+			r.applyStateMu.Unlock()
+			return ErrFenced
+		}
+	}
+	r.opActive++
+	r.applyStateMu.Unlock()
+	return nil
+}
+
+// EndEngineOp releases an engine pin acquired via BeginEngineOp.
+func (r *Runtime) EndEngineOp() {
+	r.applyStateMu.Lock()
+	r.opActive--
+	if r.opActive == 0 && r.opPauseCount > 0 {
+		r.applyCond.Broadcast()
+	}
+	r.applyStateMu.Unlock()
+}
+
 // Stage assigns the WAL record an LSN before the caller adds it to the
 // overlay.  the caller holds the engine ordering lock across both operations
 // so replay sees the same order.
 func (r *Runtime) Stage(payload []byte) (Staged, error) {
+	return r.StageWithHook(payload, nil)
+}
+
+// StageWithHook assigns the WAL record an LSN and invokes onStaged(id) while
+// still holding stageMu.RLock().  Because Fence, AppendTermBarrier, Truncate,
+// AppendShardReset, and RollbackOverlayOrCatchup all acquire stageMu.Lock(),
+// none of them can observe or advance past the newly appended LSN until
+// onStaged has registered it in engine staging and per-key serialization state.
+func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return Staged{}, ErrClosed
 	}
@@ -53,16 +100,28 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	term := r.term.Load()
 
 	if r.wal == nil {
-		lsn := r.walLastLSN.Add(1)
+		lsn := r.stagedLSN.Add(1)
+		id := RecordID{Term: term, LSN: lsn, StageGen: gen}
+		if onStaged != nil {
+			sim.BuggifyYield("shard.stage.before_hook")
+			if hookErr := onStaged(id); hookErr != nil {
+				r.stageMu.RUnlock()
+				return Staged{}, hookErr
+			}
+		}
+		r.advanceWALLastLSN(lsn)
 		r.stageMu.RUnlock()
+		recPayload := payload
+		if onStaged == nil {
+			recPayload = bytes.Clone(payload)
+		}
 		rec := wal.Record{
 			Type:    r.recordType,
 			ShardID: r.shardID,
 			Term:    term,
 			LSN:     lsn,
-			Payload: bytes.Clone(payload),
+			Payload: recPayload,
 		}
-		id := RecordID{Term: term, LSN: lsn, StageGen: gen}
 		r.markDirty()
 		r.emitTrace("shard.stage.after_wal", "PrimaryFinishStage", id, nil)
 		return Staged{
@@ -90,8 +149,8 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	} else {
 		sa, err = r.wal.AppendStagedSync(rec, forceSync)
 	}
-	r.stageMu.RUnlock()
 	if err != nil {
+		r.stageMu.RUnlock()
 		if Classify(err) == ClassFatalStorage {
 			r.latchHealthErr(err)
 		}
@@ -101,13 +160,21 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	rec.LSN = sa.LSN
 	rec.Term = sa.Term
 	rec.PrefixHash = sa.PrefixHash
-	r.advanceWALLastLSN(sa.LSN)
-
 	id := RecordID{
 		Term:     rec.Term,
 		LSN:      sa.LSN,
 		StageGen: gen,
 	}
+	if onStaged != nil {
+		sim.BuggifyYield("shard.stage.before_hook")
+		if hookErr := onStaged(id); hookErr != nil {
+			r.stageMu.RUnlock()
+			return Staged{}, hookErr
+		}
+	}
+	r.advanceWALLastLSN(sa.LSN)
+	r.stageMu.RUnlock()
+
 	r.markDirty()
 	r.emitTrace("shard.stage.after_wal", "PrimaryFinishStage", id, nil)
 	return Staged{
@@ -116,6 +183,49 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 		Append:   sa,
 		Record:   rec,
 	}, nil
+}
+
+func (r *Runtime) isStagedStale(id RecordID) bool {
+	return r.stageGen.Load() != id.StageGen || r.term.Load() != id.Term
+}
+
+func (r *Runtime) finishOutcomeKnown(s Staged) (bool, error) {
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
+		return false, nil
+	}
+	if r.resetGen.Load() != s.ResetGen || r.term.Load() != s.ID.Term {
+		return false, nil
+	}
+	if r.committedLSN.Load() < s.ID.LSN || r.visibleLSN() < s.ID.LSN {
+		return false, nil
+	}
+	if op, ok := r.engine.Staging().(OutcomeProvider); ok {
+		delivered, outErr := op.OutcomeFor(s.ID)
+		if !delivered {
+			return false, nil
+		}
+		return true, outErr
+	}
+	return true, nil
+}
+
+func (r *Runtime) finishWaitLocal(s Staged) error {
+	if r.wal == nil {
+		return nil
+	}
+	sim.BuggifyYield("shard.finish.before_durability")
+	beforeD := r.DurableLSN()
+	err := r.wal.WaitDurable(s.Append)
+	if err != nil {
+		if Classify(err) == ClassFatalStorage {
+			r.latchHealthErr(err)
+		}
+		return err
+	}
+	if r.DurableLSN() > beforeD {
+		r.emitTrace("shard.finish.after_local_fsync", "PrimaryLocalFsync", s.ID, nil)
+	}
+	return nil
 }
 
 // Finish waits for a committed result that later reads can see.  a failure
@@ -129,36 +239,11 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 		return nil
 	}
 
-	startResetGen := s.ResetGen
-	stale := func() bool {
-		return r.stageGen.Load() != s.ID.StageGen || r.term.Load() != s.ID.Term
-	}
-
-	outcomeKnown := func() (bool, error) {
-		if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
-			return false, nil
-		}
-		if r.resetGen.Load() != startResetGen || r.term.Load() != s.ID.Term {
-			return false, nil
-		}
-		if r.committedLSN.Load() < s.ID.LSN || r.visibleLSN() < s.ID.LSN {
-			return false, nil
-		}
-		if op, ok := r.engine.Staging().(OutcomeProvider); ok {
-			delivered, outErr := op.OutcomeFor(s.ID)
-			if !delivered {
-				return false, nil
-			}
-			return true, outErr
-		}
-		return true, nil
-	}
-
 	if r.closed.Load() || r.closing.Load() {
 		return wrapOutcomeUnknown(ErrClosed)
 	}
-	if r.fenced.Load() || stale() {
-		if known, outErr := outcomeKnown(); known {
+	if r.fenced.Load() || r.isStagedStale(s.ID) {
+		if known, outErr := r.finishOutcomeKnown(s); known {
 			return outErr
 		}
 		return wrapOutcomeUnknown(ErrFenced)
@@ -168,53 +253,42 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	// in the WAL; skipping handoff leaves a gap in Tail and stalls unrelated
 	// writes buffered behind it.
 
-	waitLocal := func() error {
-		if r.wal == nil {
-			return nil
-		}
-		sim.BuggifyYield("shard.finish.before_durability")
-		beforeD := r.DurableLSN()
-		err := r.wal.WaitDurable(s.Append)
-		if err != nil {
-			if Classify(err) == ClassFatalStorage {
-				r.latchHealthErr(err)
-			}
-			return err
-		}
-		if r.DurableLSN() > beforeD {
-			r.emitTrace("shard.finish.after_local_fsync", "PrimaryLocalFsync", s.ID, nil)
-		}
-		return nil
-	}
+	var (
+		clonedRec wal.Record
+		cloned    bool
+	)
 
 	hook := r.getReplicationHook()
 	if hook != nil {
-		rec := s.Record
-		rec.Payload = bytes.Clone(rec.Payload)
+		clonedRec = s.Record
+		clonedRec.Payload = bytes.Clone(s.Record.Payload)
+		cloned = true
 		if lsh, ok := hook.(LocalSyncReplicationHook); ok {
-			if err := lsh.OnMutationWithLocalSync(ctx, rec, waitLocal); err != nil {
-				if known, outErr := outcomeKnown(); known {
+			if err := lsh.OnMutationWithLocalSync(ctx, clonedRec, func() error {
+				return r.finishWaitLocal(s)
+			}); err != nil {
+				if known, outErr := r.finishOutcomeKnown(s); known {
 					return outErr
 				}
 				return wrapOutcomeUnknown(err)
 			}
 		} else {
-			if err := waitLocal(); err != nil {
-				if known, outErr := outcomeKnown(); known {
+			if err := r.finishWaitLocal(s); err != nil {
+				if known, outErr := r.finishOutcomeKnown(s); known {
 					return outErr
 				}
 				return wrapOutcomeUnknown(err)
 			}
-			if err := hook.OnMutation(ctx, rec); err != nil {
-				if known, outErr := outcomeKnown(); known {
+			if err := hook.OnMutation(ctx, clonedRec); err != nil {
+				if known, outErr := r.finishOutcomeKnown(s); known {
 					return outErr
 				}
 				return wrapOutcomeUnknown(err)
 			}
 		}
 	} else {
-		if err := waitLocal(); err != nil {
-			if known, outErr := outcomeKnown(); known {
+		if err := r.finishWaitLocal(s); err != nil {
+			if known, outErr := r.finishOutcomeKnown(s); known {
 				return outErr
 			}
 			return wrapOutcomeUnknown(err)
@@ -222,52 +296,60 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	}
 
 	if tail := r.getTail(); tail != nil {
-		rec := s.Record
-		rec.Payload = bytes.Clone(rec.Payload)
-		tail.Publish(rec)
+		if !cloned {
+			clonedRec = s.Record
+			clonedRec.Payload = bytes.Clone(s.Record.Payload)
+		}
+		tail.Publish(clonedRec)
 	}
 
 	if r.closed.Load() || r.closing.Load() {
 		return wrapOutcomeUnknown(ErrClosed)
 	}
-	if stale() {
-		if known, outErr := outcomeKnown(); known {
+	if r.isStagedStale(s.ID) {
+		if known, outErr := r.finishOutcomeKnown(s); known {
 			return outErr
 		}
 		return wrapOutcomeUnknown(ErrFenced)
 	}
 	if err := ctx.Err(); err != nil {
-		if known, outErr := outcomeKnown(); known {
+		if known, outErr := r.finishOutcomeKnown(s); known {
 			return outErr
+		}
+		if !r.commitTracking.Load() {
+			// The record is already durable in the local WAL for this standalone
+			// shard. Advance the commit watermark and wake the applier before
+			// returning so the record cannot remain stranded uncommitted forever.
+			_ = r.finishCommitPrimary(s)
 		}
 		return wrapOutcomeUnknown(contextCauseOrErr(ctx))
 	}
 
 	if !r.commitTracking.Load() {
 		if err := r.finishCommitPrimary(s); err != nil {
-			if known, outErr := outcomeKnown(); known {
+			if known, outErr := r.finishOutcomeKnown(s); known {
 				return outErr
 			}
 			return wrapOutcomeUnknown(err)
 		}
 	} else {
 		if err := r.waitCommittedWithGen(ctx, s.ID.LSN, true, s.ID.StageGen, s.ID.Term); err != nil {
-			if known, outErr := outcomeKnown(); known {
+			if known, outErr := r.finishOutcomeKnown(s); known {
 				return outErr
 			}
 			return wrapOutcomeUnknown(err)
 		}
 	}
 
-	if err := r.waitVisible(ctx, s.ID, startResetGen); err != nil {
-		if known, outErr := outcomeKnown(); known {
+	if err := r.waitVisible(ctx, s.ID, s.ResetGen); err != nil {
+		if known, outErr := r.finishOutcomeKnown(s); known {
 			return outErr
 		}
 		return wrapOutcomeUnknown(err)
 	}
 
-	if stale() {
-		if known, outErr := outcomeKnown(); known {
+	if r.isStagedStale(s.ID) {
+		if known, outErr := r.finishOutcomeKnown(s); known {
 			return outErr
 		}
 		return wrapOutcomeUnknown(ErrFenced)
@@ -456,6 +538,62 @@ func (r *Runtime) WaitCommitted(ctx context.Context, lsn uint64) error {
 	return r.waitCommittedWithGen(ctx, lsn, false, 0, 0)
 }
 
+// WaitReadVisible confirms a read-only fast path against the installed
+// ReadCommitWaiter and runtime role/term state. Even when lsn is already
+// committed locally, an installed ReadCommitWaiter is consulted so a
+// partitioned old primary cannot serve stale committed data after leadership
+// loss.
+func (r *Runtime) WaitReadVisible(ctx context.Context, lsn uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if err := r.UnhealthyError(); err != nil {
+		return err
+	}
+	if r.fenced.Load() || r.replicaOnly.Load() || r.wiping.Load() {
+		return ErrFenced
+	}
+	if r.needsCatchup.Load() || r.installing.Load() {
+		return ErrNeedsCatchup
+	}
+	startTerm := r.term.Load()
+	startStageGen := r.stageGen.Load()
+	if waiter := r.getReadCommitWaiter(); waiter != nil {
+		if err := waiter.WaitCommitted(ctx, lsn); err != nil {
+			if r.closed.Load() || r.closing.Load() {
+				return ErrClosed
+			}
+			if r.fenced.Load() || r.replicaOnly.Load() || r.wiping.Load() ||
+				r.term.Load() != startTerm || r.stageGen.Load() != startStageGen {
+				return ErrFenced
+			}
+			return err
+		}
+	}
+	if lsn > r.committedLSN.Load() {
+		if err := r.waitCommittedWithGen(ctx, lsn, true, startStageGen, startTerm); err != nil {
+			return err
+		}
+	}
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if err := r.UnhealthyError(); err != nil {
+		return err
+	}
+	if r.fenced.Load() || r.replicaOnly.Load() || r.wiping.Load() ||
+		r.term.Load() != startTerm || r.stageGen.Load() != startStageGen {
+		return ErrFenced
+	}
+	if r.needsCatchup.Load() || r.installing.Load() {
+		return ErrNeedsCatchup
+	}
+	return nil
+}
+
 func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen, expectedTerm uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -479,6 +617,9 @@ func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen
 		return ErrFenced
 	}
 	if waiter := r.getReadCommitWaiter(); waiter != nil {
+		if err := r.UnhealthyError(); err != nil {
+			return err
+		}
 		if err := waiter.WaitCommitted(ctx, lsn); err != nil {
 			if !stale() && r.committedLSN.Load() >= lsn {
 				return nil
@@ -510,6 +651,7 @@ func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen
 	}
 
 	for {
+		healthCh := r.HealthCh()
 		r.commitWaitMu.Lock()
 		if r.closed.Load() || r.closing.Load() {
 			r.commitWaitMu.Unlock()
@@ -526,8 +668,13 @@ func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen
 		ch := r.commitWaitCh
 		r.commitWaitMu.Unlock()
 
+		if healthErr := r.UnhealthyError(); healthErr != nil {
+			return healthErr
+		}
+
 		select {
 		case <-ch:
+		case <-healthCh:
 		case <-ctx.Done():
 			return contextCauseOrErr(ctx)
 		}
@@ -604,12 +751,13 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 	raised := false
 	if target > r.committedLSN.Load() {
 		r.engine.Staging().AdvanceCommit(target)
+		r.advanceQuorumLSN(target)
+		raised = r.advanceCommittedLSN(target)
 		if r.wal != nil {
 			if recTarget := min(target, durable); recTarget > 0 {
 				r.wal.RecordCommittedLSN(r.shardID, recTarget)
 			}
 		}
-		raised = r.advanceCommittedLSN(target)
 		if raised {
 			r.markDirty()
 		}

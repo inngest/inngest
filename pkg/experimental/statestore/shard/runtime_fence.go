@@ -371,6 +371,7 @@ func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 		return
 	}
 	if err := markerStore.WriteInstallMarker(); err != nil {
+		slog.Warn("shard: write install marker failed during catchup WAL release", "shard_id", r.shardID, "err", err)
 		return
 	}
 	if r.walRegistered.Swap(false) {

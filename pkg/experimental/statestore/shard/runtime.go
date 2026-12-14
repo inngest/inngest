@@ -125,6 +125,7 @@ type Runtime struct {
 	applyNeedsPersistedCommit bool
 	externalCommitPersist     bool
 	engine                    Engine
+	bgErrChecker              BackgroundErrorChecker
 	wal                       *wal.WAL
 	walCoord                  *wal.NodeWALCoordinator
 	clock                     sys.Clock
@@ -178,6 +179,12 @@ type Runtime struct {
 	escalating    bool
 	escalateDone  chan struct{}
 
+	// healthMu is a strict leaf lock guarding healthCh/healthChClosed; never
+	// acquire any other lock while holding healthMu.
+	healthMu       lockrank.Mutex[lockrank.RuntimeHealth]
+	healthCh       chan struct{}
+	healthChClosed bool
+
 	hookMu   lockrank.RWMutex[lockrank.RuntimeHook]
 	repHook  ReplicationHook
 	observer LifecycleObserver
@@ -204,16 +211,19 @@ type Runtime struct {
 	term          atomic.Uint64
 	stageGen      atomic.Uint64
 	resetGen      atomic.Uint64
+	quorumLSN     atomic.Uint64
 	committedLSN  atomic.Uint64
 	appliedLSN    atomic.Uint64
 	persistedLSN  atomic.Uint64
 	checkpointLSN atomic.Uint64
 	replayStart   atomic.Uint64
 	reclaimFloor  atomic.Uint64
+	stagedLSN     atomic.Uint64
 	walLastLSN    atomic.Uint64
 	unfenceFloor  atomic.Uint64
 
 	commitTracking  atomic.Bool
+	hasQuorumLSN    atomic.Bool
 	autoPersist     atomic.Bool
 	fenced          atomic.Bool
 	replicaOnly     atomic.Bool
@@ -285,6 +295,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		fenceChClosed = true
 	}
 
+	bgErrChecker, _ := cfg.Engine.(BackgroundErrorChecker)
 	r := &Runtime{
 		shardID:                   cfg.ShardID,
 		recordType:                recType,
@@ -292,6 +303,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		applyNeedsPersistedCommit: cfg.ApplyNeedsPersistedCommit,
 		externalCommitPersist:     cfg.ExternalCommitPersist,
 		engine:                    cfg.Engine,
+		bgErrChecker:              bgErrChecker,
 		wal:                       w,
 		walCoord:                  cfg.WALCoord,
 		clock:                     clk,
@@ -313,6 +325,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		applyWaitCh:               make(chan struct{}),
 		fenceCh:                   fenceCh,
 		fenceChClosed:             fenceChClosed,
+		healthCh:                  make(chan struct{}),
 		snapPins:                  make(map[uint64]walPinEntry),
 	}
 	r.applyCond = sync.NewCond(&r.applyStateMu)
@@ -432,12 +445,22 @@ func (r *Runtime) DurableLSN() uint64 {
 	return r.wal.ShardDurableLSN(r.shardID)
 }
 
-// StagedLSN returns S from the WAL (or walLastLSN when no WAL is attached).
+// StagedLSN returns S from the WAL (or stagedLSN when no WAL is attached).
 func (r *Runtime) StagedLSN() uint64 {
 	if r.wal == nil {
-		return r.walLastLSN.Load()
+		return r.stagedLSN.Load()
 	}
 	return r.wal.ShardStagedLSN(r.shardID)
+}
+
+// QuorumLSN returns Q, the replicator's decided quorum commit LSN.
+func (r *Runtime) QuorumLSN() uint64 { return r.quorumLSN.Load() }
+
+// SetQuorumLSN records the replicator's decided quorum commit LSN Q so
+// Watermarks and CheckLSNOrder verify C <= Q <= D (or S on buffered primary).
+func (r *Runtime) SetQuorumLSN(lsn uint64) {
+	r.hasQuorumLSN.Store(true)
+	r.advanceQuorumLSN(lsn)
 }
 
 // PersistedCommittedLSN returns the saved commit point.  during an install the
@@ -469,8 +492,7 @@ func (r *Runtime) ReplayStartLSN() uint64 {
 func (r *Runtime) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
 	term = r.term.Load()
 	if r.wal == nil {
-		last := r.walLastLSN.Load()
-		return term, last, last, 0
+		return term, r.walLastLSN.Load(), r.stagedLSN.Load(), 0
 	}
 	st, ok := r.wal.ShardState(r.shardID)
 	if ok && st.LastTerm > term {
@@ -540,20 +562,21 @@ func (r *Runtime) watermarksWithReplayStart(rLSN uint64) Watermarks {
 	a := r.appliedLSN.Load()
 	p := r.PersistedCommittedLSN()
 	c := r.committedLSN.Load()
+	hasQ := r.commitTracking.Load() || r.hasQuorumLSN.Load()
+	q := r.quorumLSN.Load()
 	d := r.DurableLSN()
 	s := r.StagedLSN()
-	if r.wal == nil && s < d {
-		s = d
-	}
 	return Watermarks{
 		S:                         s,
 		D:                         d,
+		Q:                         q,
 		C:                         c,
 		A:                         a,
 		P:                         p,
 		K:                         k,
 		R:                         rLSN,
 		F:                         f,
+		HasQ:                      hasQ,
 		Primary:                   !r.replicaOnly.Load(),
 		ApplyNeedsPersistedCommit: r.applyNeedsPersistedCommit,
 		WALRegistered:             registered,
@@ -759,6 +782,27 @@ func (r *Runtime) emitTrace(buggifyPoint, action string, recID RecordID, extra m
 	})
 }
 
+// emitTraceWithAppliedLSN emits a trace event with Watermarks.A raised to at
+// least appliedLSN so shard.apply.complete can be emitted strictly before
+// advanceAppliedLSN wakes Finish waiters. Callers must invoke
+// sim.BuggifyYield("<point>") with a string literal immediately beforehand.
+func (r *Runtime) emitTraceWithAppliedLSN(action string, recID RecordID, appliedLSN uint64, extra map[string]any) {
+	sink := r.getTraceSink()
+	if sink == nil {
+		return
+	}
+	w := r.Watermarks()
+	if appliedLSN > w.A {
+		w.A = appliedLSN
+	}
+	sink(TraceEvent{
+		Action:     action,
+		RecordID:   recID,
+		Watermarks: w,
+		Extra:      extra,
+	})
+}
+
 // UnhealthyError returns the latched fatal storage error or active WAL/engine
 // background fatal error, or nil when healthy.
 func (r *Runtime) UnhealthyError() error {
@@ -771,13 +815,14 @@ func (r *Runtime) UnhealthyError() error {
 		}
 	}
 	if r.wal != nil && r.wal.Halted() {
+		r.closeHealthCh()
 		if err := r.wal.HaltErr(); err != nil {
 			return fmt.Errorf("%w: %w", ErrWALHalted, err)
 		}
 		return ErrWALHalted
 	}
-	if checker, ok := r.engine.(BackgroundErrorChecker); ok {
-		if bgErr := checker.BackgroundError(); bgErr != nil {
+	if r.bgErrChecker != nil {
+		if bgErr := r.bgErrChecker.BackgroundError(); bgErr != nil {
 			if ClassifyEngineOp(r.engine, bgErr) == ClassFatalStorage {
 				r.latchHealthErr(bgErr)
 				return bgErr
@@ -819,6 +864,25 @@ func (r *Runtime) RecordEngineOpError(err error) ErrorClass {
 	return class
 }
 
+// HealthCh returns a channel that closes when a fatal storage error is latched
+// on this shard or when Close begins. A fresh open channel is installed only
+// when a completed snapshot install clears the health error.
+func (r *Runtime) HealthCh() <-chan struct{} {
+	r.healthMu.Lock()
+	ch := r.healthCh
+	r.healthMu.Unlock()
+	return ch
+}
+
+func (r *Runtime) closeHealthCh() {
+	r.healthMu.Lock()
+	if !r.healthChClosed {
+		close(r.healthCh)
+		r.healthChClosed = true
+	}
+	r.healthMu.Unlock()
+}
+
 func (r *Runtime) latchHealthErr(err error) {
 	if err == nil {
 		return
@@ -829,6 +893,7 @@ func (r *Runtime) latchHealthErr(err error) {
 		r.hasHealthErr.Store(true)
 	}
 	r.applyStateMu.Unlock()
+	r.closeHealthCh()
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 }
@@ -837,10 +902,20 @@ func (r *Runtime) latchHealthErr(err error) {
 // removal.  UnhealthyError still checks the shared WAL because a snapshot
 // cannot repair it.
 func (r *Runtime) clearHealthErrOnInstallComplete() {
+	if h, ok := r.engine.(InstallCompleteHook); ok {
+		h.OnInstallComplete()
+	}
 	r.applyStateMu.Lock()
 	r.healthErr = nil
 	r.hasHealthErr.Store(false)
 	r.applyStateMu.Unlock()
+
+	r.healthMu.Lock()
+	if r.healthChClosed && !r.closed.Load() && !r.closing.Load() {
+		r.healthCh = make(chan struct{})
+		r.healthChClosed = false
+	}
+	r.healthMu.Unlock()
 }
 
 // WithEngine runs fn while pinning the engine open against concurrent
@@ -871,7 +946,7 @@ func (r *Runtime) WithEngine(fn func(Engine) error) error {
 	defer func() {
 		r.applyStateMu.Lock()
 		r.opActive--
-		if r.opActive == 0 {
+		if r.opActive == 0 && r.opPauseCount > 0 {
 			r.applyCond.Broadcast()
 		}
 		r.applyStateMu.Unlock()
@@ -889,7 +964,7 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 		for r.opPauseCount > 0 && !r.closed.Load() && !r.closing.Load() {
 			r.applyCond.Wait()
 		}
-	} else if r.opPauseCount > 0 {
+	} else if r.opPauseCount > 0 || r.wiping.Load() {
 		r.applyStateMu.Unlock()
 		return ErrFenced
 	}
@@ -907,7 +982,7 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 	defer func() {
 		r.applyStateMu.Lock()
 		r.opActive--
-		if r.opActive == 0 {
+		if r.opActive == 0 && r.opPauseCount > 0 {
 			r.applyCond.Broadcast()
 		}
 		r.applyStateMu.Unlock()
@@ -957,11 +1032,21 @@ func (r *Runtime) ResumeOps() {
 // PinWAL retains WAL records starting at fromLSN until the snapshot releases
 // its pin.  the caller can safely release the pin more than once.
 func (r *Runtime) PinWAL(fromLSN uint64) func() {
+	if r.closed.Load() || r.closing.Load() {
+		return func() {}
+	}
 	var coordUnpin func()
 	if r.walCoord != nil {
 		coordUnpin = r.walCoord.PinShard(r.shardID, fromLSN)
 	}
 	r.snapPinsMu.Lock()
+	if r.closed.Load() {
+		r.snapPinsMu.Unlock()
+		if coordUnpin != nil {
+			coordUnpin()
+		}
+		return func() {}
+	}
 	r.nextPinID++
 	id := r.nextPinID
 	r.snapPins[id] = walPinEntry{
@@ -1051,10 +1136,29 @@ func (r *Runtime) maybeNotifyStagingPressure() {
 	}
 }
 
+func (r *Runtime) advanceStagedLSN(lsn uint64) {
+	for {
+		cur := r.stagedLSN.Load()
+		if lsn <= cur || r.stagedLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (r *Runtime) advanceWALLastLSN(lsn uint64) {
+	r.advanceStagedLSN(lsn)
 	for {
 		cur := r.walLastLSN.Load()
 		if lsn <= cur || r.walLastLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+func (r *Runtime) advanceQuorumLSN(lsn uint64) {
+	for {
+		cur := r.quorumLSN.Load()
+		if lsn <= cur || r.quorumLSN.CompareAndSwap(cur, lsn) {
 			return
 		}
 	}
@@ -1085,11 +1189,19 @@ func (r *Runtime) advanceAppliedLSN(lsn uint64) bool {
 }
 
 func (r *Runtime) advancePersistedLSN(lsn uint64) {
+	raised := false
 	for {
 		cur := r.persistedLSN.Load()
-		if lsn <= cur || r.persistedLSN.CompareAndSwap(cur, lsn) {
-			return
+		if lsn <= cur {
+			break
 		}
+		if r.persistedLSN.CompareAndSwap(cur, lsn) {
+			raised = true
+			break
+		}
+	}
+	if raised {
+		r.assertLSNOrder()
 	}
 }
 
@@ -1101,11 +1213,19 @@ func (r *Runtime) advanceCheckpointLSN(lsn uint64) {
 	if lsn > bound {
 		lsn = bound
 	}
+	raised := false
 	for {
 		cur := r.checkpointLSN.Load()
-		if lsn <= cur || r.checkpointLSN.CompareAndSwap(cur, lsn) {
-			return
+		if lsn <= cur {
+			break
 		}
+		if r.checkpointLSN.CompareAndSwap(cur, lsn) {
+			raised = true
+			break
+		}
+	}
+	if raised {
+		r.assertLSNOrder()
 	}
 }
 
@@ -1169,6 +1289,7 @@ func (r *Runtime) Close() error {
 	}
 	r.unfenceMu.Unlock()
 
+	r.closeHealthCh()
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 

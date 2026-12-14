@@ -373,6 +373,20 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, err)
 		_, err = env.eng.Put(ctx, env.rt, mapOp{Key: "k2", Val: "v2"})
 		require.NoError(t, err)
+		// Also exercise StageWithHook with a non-nil hook so shard.stage.before_hook is covered.
+		{
+			raw := encodeMapOps(mapOp{Key: "k2h", Val: "v2h"})
+			env.eng.orderMu.Lock()
+			st, sErr := env.rt.StageWithHook(raw, func(id RecordID) error {
+				env.eng.mu.Lock()
+				env.eng.enqueueStagedLocked(id.LSN, id, true, raw, []mapOp{{Key: "k2h", Val: "v2h"}})
+				env.eng.mu.Unlock()
+				return nil
+			})
+			env.eng.orderMu.Unlock()
+			require.NoError(t, sErr)
+			require.NoError(t, env.rt.Finish(ctx, st))
+		}
 		require.NoError(t, env.rt.PersistCommit(env.rt.CommittedLSN()))
 		require.Eventually(t, func() bool {
 			return env.rt.AppliedLSN() >= env.rt.CommittedLSN()

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -18,7 +19,7 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
-	if errors.Is(err, ErrBadPayload) || errors.Is(err, errOverlayState) {
+	if errors.Is(err, ErrBadPayload) || errors.Is(err, errOverlayState) || isKVPebbleDecodeError(err) {
 		return shard.ClassFatalStorage, true
 	}
 	if errors.Is(err, kvstore.ErrOverlayFull) {
@@ -33,6 +34,19 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 		return shard.ClassCallerValidation, true
 	}
 	return shard.ClassNone, false
+}
+
+// isKVPebbleDecodeError matches on-disk corruption/decode sentinels returned by
+// kvstore/engine/kvpebble (which imports this package, so sentinels cannot be
+// imported directly without creating an import cycle).
+func isKVPebbleDecodeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "statestore/kvpebble: malformed ") ||
+		strings.Contains(msg, "statestore/kvpebble: meta record without a value record") ||
+		strings.Contains(msg, "statestore/kvpebble: invalid list item")
 }
 
 // ShardStaging keeps committed writes visible in the KV overlay until the

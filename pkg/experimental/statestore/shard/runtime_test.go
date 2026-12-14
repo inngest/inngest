@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -2769,7 +2771,7 @@ func TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedW
 		err = env.rt.DrainApply(drainCtx)
 		require.ErrorIs(t, err, errMapValidation, "DrainApply must return CallerValidation promptly without spinning until timeout")
 		require.NoError(t, env.rt.UnhealthyError())
-		require.False(t, env.rt.ApplyStalled())
+		require.True(t, env.rt.ApplyStalled(), "CallerValidation blocking apply must set ApplyStalled() == true")
 
 		// A subsequent valid committed write must NOT be permanently wedged!
 		st2, err := env.eng.StageOnly(env.rt, mapOp{Key: "v2", Val: "ok2"})
@@ -2781,6 +2783,7 @@ func TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedW
 		defer cancel2()
 		require.NoError(t, env.rt.DrainApply(drainCtx2), "subsequent valid write must not be permanently wedged after CallerValidation")
 		require.Equal(t, uint64(2), env.rt.AppliedLSN())
+		require.False(t, env.rt.ApplyStalled(), "ApplyStalled must clear once apply advances")
 		val, ok := env.eng.Get("v2")
 		require.True(t, ok)
 		require.Equal(t, "ok2", val)
@@ -2911,6 +2914,7 @@ func TestRuntimeFinishCanceledContextStillDeliversToHookAndTail(t *testing.T) {
 		err = env.rt.Finish(canceledCtx, st)
 		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
 		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, uint64(1), env.rt.CommittedLSN(), "standalone Finish must advance CommittedLSN even when ctx is canceled after local WAL sync")
 
 		tail.mu.Lock()
 		got := append([]wal.Record(nil), tail.records...)
@@ -2918,5 +2922,990 @@ func TestRuntimeFinishCanceledContextStillDeliversToHookAndTail(t *testing.T) {
 		require.Len(t, got, 1, "canceled Finish must still publish staged record to TailPublisher")
 		require.Equal(t, uint64(1), got[0].LSN)
 	})
+}
+
+type cutVerifyingMapEngine struct {
+	*mapEngine
+	mu          sync.Mutex
+	events      []string
+	onVerifyCut func(manifest SnapshotCutManifest, opened any)
+	failCutErr  error
+}
+
+var _ SnapshotCutVerifier = (*cutVerifyingMapEngine)(nil)
+
+func (e *cutVerifyingMapEngine) OpenInstalledSnapshot(_ context.Context, manifest SnapshotCutManifest) (any, error) {
+	e.mu.Lock()
+	e.events = append(e.events, "open")
+	e.mu.Unlock()
+	return manifest, nil
+}
+
+func (e *cutVerifyingMapEngine) VerifyCut(ctx context.Context, manifest SnapshotCutManifest, opened any) (uint64, error) {
+	e.mu.Lock()
+	e.events = append(e.events, "verify_cut")
+	hook := e.onVerifyCut
+	failErr := e.failCutErr
+	e.mu.Unlock()
+	if hook != nil {
+		hook(manifest, opened)
+	}
+	if failErr != nil {
+		return 0, failErr
+	}
+	return e.mapEngine.VerifyInstalledSnapshot(ctx, manifest.SnapLSN)
+}
+
+func TestRuntimeSnapshotCutVerifierAndPrefixHash(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("VerifyCutFailureAbortsBeforeResetAndKeepsMarker", func(t *testing.T) {
+		var cvEng *cutVerifyingMapEngine
+		env := newTestRuntimeEnv(t, 4101, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
+			c.Engine = cvEng
+		})
+
+		env.rt.latchHealthErr(errMapFatalStorage)
+		require.NoError(t, env.rt.WipeForInstall())
+		require.NoError(t, env.eng.StageSnapshotFiles(5, map[string]string{"k": "v"}, true))
+
+		cvEng.mu.Lock()
+		cvEng.failCutErr = errMapBadCut
+		cvEng.mu.Unlock()
+
+		err := env.rt.ResetFromSnapshot(ctx, 2, 5, 0x5555)
+		require.ErrorIs(t, err, errMapBadCut)
+
+		// VerifyCut ran after OpenInstalledSnapshot and stopped install strictly before WAL reset or marker removal.
+		cvEng.mu.Lock()
+		require.Equal(t, []string{"open", "verify_cut"}, cvEng.events)
+		cvEng.mu.Unlock()
+
+		_, hasReset := env.w.ShardResetAnchor(env.shardID)
+		require.False(t, hasReset, "RecShardReset must NOT be appended when VerifyCut fails")
+		marked, mErr := env.eng.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.True(t, marked, "install marker must stay on disk when VerifyCut fails")
+		require.True(t, env.rt.NeedsCatchup(), "needsCatchup must stay true when VerifyCut fails")
+		require.True(t, env.rt.Fenced(), "fenced must stay true when VerifyCut fails")
+		require.ErrorIs(t, env.rt.UnhealthyError(), errMapFatalStorage, "health latch must NOT clear when VerifyCut fails")
+	})
+
+	t.Run("VerifyCutRunsStrictlyBeforeWALReset", func(t *testing.T) {
+		var cvEng *cutVerifyingMapEngine
+		env := newTestRuntimeEnv(t, 4102, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
+			c.Engine = cvEng
+		})
+
+		env.rt.latchHealthErr(errMapFatalStorage)
+		require.NoError(t, env.rt.WipeForInstall())
+		require.NoError(t, env.eng.StageSnapshotFiles(5, map[string]string{"k": "v"}, true))
+
+		verifyCutSawCleanPreReset := false
+		cvEng.mu.Lock()
+		cvEng.onVerifyCut = func(manifest SnapshotCutManifest, _ any) {
+			require.Equal(t, uint64(5), manifest.SnapLSN)
+			require.Equal(t, uint64(0x6666), manifest.PrefixHash)
+			_, hasReset := env.w.ShardResetAnchor(env.shardID)
+			require.False(t, hasReset, "VerifyCut must execute BEFORE RecShardReset is appended")
+			marked, mErr := env.eng.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, marked, "VerifyCut must execute BEFORE install marker is removed")
+			require.ErrorIs(t, env.rt.UnhealthyError(), errMapFatalStorage, "VerifyCut must execute BEFORE health latch clears")
+			verifyCutSawCleanPreReset = true
+		}
+		cvEng.mu.Unlock()
+
+		require.NoError(t, env.rt.ResetFromSnapshot(ctx, 2, 5, 0x6666))
+		require.True(t, verifyCutSawCleanPreReset, "VerifyCut hook must have executed")
+
+		anc, hasReset := env.w.ShardResetAnchor(env.shardID)
+		require.True(t, hasReset)
+		require.Equal(t, uint64(5), anc.LSN)
+		require.Equal(t, uint64(0x6666), anc.PrefixHash)
+		marked, mErr := env.eng.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.False(t, marked)
+		require.False(t, env.rt.NeedsCatchup())
+		require.NoError(t, env.rt.UnhealthyError())
+	})
+
+	t.Run("ZeroPrefixHashAtPositiveSnapLSNRejectedBeforeReset", func(t *testing.T) {
+		var cvEng *cutVerifyingMapEngine
+		env := newTestRuntimeEnv(t, 4103, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
+			c.Engine = cvEng
+		})
+
+		env.rt.latchHealthErr(errMapFatalStorage)
+		require.NoError(t, env.rt.WipeForInstall())
+		require.NoError(t, env.eng.StageSnapshotFiles(5, map[string]string{"k": "v"}, true))
+
+		err := env.rt.ResetFromSnapshot(ctx, 2, 5, 0)
+		require.ErrorIs(t, err, wal.ErrPrefixHashMismatch)
+
+		cvEng.mu.Lock()
+		require.Empty(t, cvEng.events, "zero prefixHash at snapLSN > 0 must fail before opening snapshot")
+		cvEng.mu.Unlock()
+
+		_, hasReset := env.w.ShardResetAnchor(env.shardID)
+		require.False(t, hasReset)
+		marked, mErr := env.eng.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.True(t, marked)
+		require.True(t, env.rt.NeedsCatchup())
+		require.True(t, env.rt.Fenced())
+		require.ErrorIs(t, env.rt.UnhealthyError(), errMapFatalStorage)
+
+		// Empty snapshot (snapLSN == 0, prefixHash == 0) remains valid.
+		require.NoError(t, env.eng.StageSnapshotFiles(0, nil, true))
+		require.NoError(t, env.rt.ResetFromSnapshot(ctx, 2, 0, 0))
+		require.False(t, env.rt.NeedsCatchup())
+	})
+}
+
+func TestRuntimeWipeForInstallFastFailsConcurrentReads(t *testing.T) {
+	env := newTestRuntimeEnv(t, 4104, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	wipeEntered := make(chan struct{})
+	releaseWipe := make(chan struct{})
+	var enteredOnce sync.Once
+	sim.SetPointHook(func(name string) {
+		if name == "shard.install.before_marker" {
+			enteredOnce.Do(func() {
+				close(wipeEntered)
+				<-releaseWipe
+			})
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	wipeDone := make(chan error, 1)
+	go func() {
+		wipeDone <- env.rt.WipeForInstall()
+	}()
+
+	select {
+	case <-wipeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WipeForInstall to reach shard.install.before_marker")
+	}
+
+	require.True(t, env.rt.Wiping(), "Wiping() must be true while WipeForInstall is active")
+
+	// Concurrent reads MUST fail immediately with transient ErrFenced without waiting for WipeForInstall.
+	readErrCh := make(chan error, 8)
+	for range 8 {
+		go func() {
+			readErrCh <- env.rt.WithEngine(func(_ Engine) error {
+				return nil
+			})
+		}()
+	}
+	for range 8 {
+		select {
+		case err := <-readErrCh:
+			require.ErrorIs(t, err, ErrFenced, "read during WipeForInstall must fast-fail with ErrFenced")
+		case <-time.After(500 * time.Millisecond):
+			close(releaseWipe)
+			t.Fatal("read blocked waiting for WipeForInstall")
+		}
+	}
+
+	// Non-waiting WithEnginePinned(false, ...) must also fast-fail during WipeForInstall.
+	pinErr := env.rt.WithEnginePinned(false, func(_ Engine) error {
+		return nil
+	})
+	require.ErrorIs(t, pinErr, ErrFenced, "WithEnginePinned(false) during WipeForInstall must fast-fail with ErrFenced")
+
+	close(releaseWipe)
+	require.NoError(t, <-wipeDone)
+	require.False(t, env.rt.Wiping(), "Wiping() must clear after WipeForInstall returns")
+}
+
+func TestRuntimeHealthChPinWALAfterCloseAndMarkerAlias(t *testing.T) {
+	// ErrInstallMarkerIndeterminate must alias installmarker.ErrIndeterminate directly.
+	require.Equal(t, installmarker.ErrIndeterminate, ErrInstallMarkerIndeterminate)
+	require.ErrorIs(t, ErrInstallMarkerIndeterminate, installmarker.ErrIndeterminate)
+
+	env := newTestRuntimeEnv(t, 4105, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	// HealthCh starts open, closes on fatal error, and reopens ONLY on install complete.
+	hch1 := env.rt.HealthCh()
+	select {
+	case <-hch1:
+		t.Fatal("HealthCh must be open when healthy")
+	default:
+	}
+
+	fatalErr := WrapClass(ClassFatalStorage, errors.New("boom-fatal"))
+	env.rt.RecordEngineOpError(fatalErr)
+	select {
+	case <-hch1:
+	case <-time.After(time.Second):
+		t.Fatal("HealthCh did not close after latching fatal error")
+	}
+
+	// WipeForInstall + AbortSnapshotInstall must keep HealthCh closed.
+	require.NoError(t, env.rt.WipeForInstall())
+	require.NoError(t, env.rt.AbortSnapshotInstall())
+	select {
+	case <-env.rt.HealthCh():
+	default:
+		t.Fatal("HealthCh must stay closed after aborted install")
+	}
+
+	// Completed ResetFromSnapshot clears health error and installs a fresh open HealthCh.
+	require.NoError(t, env.rt.WipeForInstall())
+	require.NoError(t, env.eng.StageSnapshotFiles(0, nil, true))
+	require.NoError(t, env.rt.ResetFromSnapshot(context.Background(), 1, 0, 0))
+	hch2 := env.rt.HealthCh()
+	select {
+	case <-hch2:
+		t.Fatal("HealthCh must be open after completed snapshot install")
+	default:
+	}
+
+	// WaitReadVisible consults installed ReadCommitWaiter even when lsn <= CommittedLSN.
+	require.NoError(t, env.rt.Unfence(1))
+	waiterErr := errors.New("lease-lost")
+	var waitedLSN atomic.Uint64
+	env.rt.SetReadCommitWaiter(ReadCommitWaiterFunc(func(_ context.Context, lsn uint64) error {
+		waitedLSN.Store(lsn)
+		return waiterErr
+	}))
+	err := env.rt.WaitReadVisible(context.Background(), 0)
+	require.ErrorIs(t, err, waiterErr)
+
+	// Close closes HealthCh, and PinWAL after Close must NOT leak a coordinator pin.
+	require.NoError(t, env.rt.Close())
+	select {
+	case <-hch2:
+	case <-time.After(time.Second):
+		t.Fatal("HealthCh must close on Runtime.Close")
+	}
+
+	unpin := env.rt.PinWAL(1)
+	require.Equal(t, uint64(0), env.rt.MinActivePinLSN(), "PinWAL after Close must not register a pin")
+	_, pinned := env.coord.EffectiveSafeLSN(env.shardID)
+	require.False(t, pinned, "PinWAL after Close must not leave a leaked pin in NodeWALCoordinator")
+	unpin()
+}
+
+// Regression for U2: advanceCommitGuarded must raise C before calling
+// wal.RecordCommittedLSN so a concurrent PersistCommittedAll can never observe
+// the WAL commit and advance P past C.
+func TestRuntimeAdvanceCommitRaisesCBeforeWALRecordCommit(t *testing.T) {
+	env := newTestRuntimeEnv(t, 4201, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	// Stage 1000 durable records in a single batch so AdvanceCommit can step
+	// through 1000 commit raises with minimal setup time.
+	const total = 1000
+	p := encodeMapOps(mapOp{Key: "k", Val: "v"})
+	recs := make([]wal.Record, 0, total)
+	var h uint64
+	for i := uint64(1); i <= total; i++ {
+		h = wal.NextPrefixHash(h, 1, i, wal.RecKVOp, p)
+		recs = append(recs, wal.Record{
+			Type:       wal.RecKVOp,
+			ShardID:    env.shardID,
+			Term:       1,
+			LSN:        i,
+			PrefixHash: h,
+			Payload:    p,
+		})
+	}
+	require.NoError(t, env.rt.AppendReplicated(recs))
+	require.Equal(t, uint64(total), env.rt.DurableLSN())
+
+	var (
+		done      atomic.Bool
+		violation atomic.Pointer[string]
+		readyWG   sync.WaitGroup
+		wg        sync.WaitGroup
+	)
+
+	// Readers spin on wal.CommittedLSN FIRST, then Runtime.CommittedLSN.
+	// Because advanceCommittedLSN happens-before wal.RecordCommittedLSN,
+	// Runtime.CommittedLSN must ALWAYS be >= wal.CommittedLSN.
+	for range 4 {
+		readyWG.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			readyWG.Done()
+			for !done.Load() {
+				wc := env.w.CommittedLSN(env.shardID)
+				c := env.rt.CommittedLSN()
+				if wc > c {
+					msg := fmt.Sprintf("WAL recorded committed LSN %d before Runtime raised C=%d", wc, c)
+					violation.CompareAndSwap(nil, &msg)
+					return
+				}
+			}
+		}()
+	}
+
+	// Concurrent PersistCommittedAll driver checks P <= C and LSNOrder.
+	readyWG.Add(1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		readyWG.Done()
+		for !done.Load() {
+			if env.w.CommittedLSN(env.shardID) > env.w.PersistedCommittedLSN(env.shardID) {
+				_ = env.w.PersistCommittedAll()
+				wm := env.rt.Watermarks()
+				if wm.P > wm.C {
+					msg := fmt.Sprintf("P=%d passed C=%d during concurrent PersistCommittedAll", wm.P, wm.C)
+					violation.CompareAndSwap(nil, &msg)
+					return
+				}
+				if err := wm.CheckLSNOrder(); err != nil {
+					msg := err.Error()
+					violation.CompareAndSwap(nil, &msg)
+					return
+				}
+			}
+		}
+	}()
+
+	readyWG.Wait()
+	for i := uint64(1); i <= total; i++ {
+		env.rt.AdvanceCommit(i)
+		if violation.Load() != nil {
+			break
+		}
+	}
+	done.Store(true)
+	wg.Wait()
+
+	if v := violation.Load(); v != nil {
+		t.Fatal(*v)
+	}
+}
+
+type countingBgErrEngine struct {
+	*mapEngine
+	bgCalls   atomic.Int64
+	onFirstBg func()
+	firstOnce sync.Once
+}
+
+func (e *countingBgErrEngine) BackgroundError() error {
+	e.bgCalls.Add(1)
+	if e.onFirstBg != nil {
+		e.firstOnce.Do(e.onFirstBg)
+	}
+	return nil
+}
+
+// Regression for U5: waitCommittedWithGen must return nil for an
+// already-committed LSN even when unhealthy, wake promptly via HealthCh for an
+// uncommitted LSN when unhealthy is latched, and call UnhealthyError at most
+// once per wait-loop iteration.
+func TestRuntimeWaitCommittedAlreadyCommittedWhenUnhealthyAndSingleHealthCheck(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Already-committed LSN returns nil even after fatal storage error is latched.
+	env := newTestRuntimeEnv(t, 4202, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st1.Append))
+	env.rt.AdvanceCommit(1)
+	require.Equal(t, uint64(1), env.rt.CommittedLSN())
+
+	env.rt.RecordReadError(errMapFatalStorage)
+	require.ErrorIs(t, env.rt.UnhealthyError(), errMapFatalStorage)
+
+	require.NoError(t, env.rt.WaitCommitted(ctx, 1),
+		"already-committed LSN must return nil from WaitCommitted even when shard is unhealthy")
+
+	// 2. Uncommitted LSN wakes promptly on HealthCh and calls UnhealthyError at most once per loop iteration.
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(4203))
+	engFS := sim.NewSimFS(sim.NewRand(4204))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer w.Close()
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer coord.Close()
+
+	enteredLoop := make(chan struct{})
+	baseEng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
+	eng := &countingBgErrEngine{
+		mapEngine: baseEng,
+		onFirstBg: func() { close(enteredLoop) },
+	}
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                  4203,
+		RecordType:               wal.RecKVOp,
+		VisibilityMode:           VisibilityApplied,
+		Engine:                   eng,
+		WAL:                      w,
+		WALCoord:                 coord,
+		Clock:                    clk,
+		CommitTracking:           true,
+		DisableBackgroundApplier: true,
+		Term:                     1,
+	})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- rt.WaitCommitted(ctx, 5)
+	}()
+
+	select {
+	case <-enteredLoop:
+	case <-time.After(time.Second):
+		t.Fatal("WaitCommitted did not enter wait loop")
+	}
+	// First loop iteration checked UnhealthyError exactly ONCE before blocking on select.
+	require.Equal(t, int64(1), eng.bgCalls.Load(), "WaitCommitted must call UnhealthyError at most once per loop iteration")
+
+	// Latch fatal error -> WaitCommitted must wake immediately on HealthCh and return the error.
+	rt.RecordReadError(errMapFatalStorage)
+	select {
+	case wErr := <-waitErrCh:
+		require.ErrorIs(t, wErr, errMapFatalStorage)
+	case <-time.After(time.Second):
+		t.Fatal("WaitCommitted did not wake promptly after fatal error was latched")
+	}
+	// Note: once healthErr is latched, UnhealthyError short-circuits before BackgroundError(),
+	// so total BackgroundError calls across the whole wait remains 1.
+	require.LessOrEqual(t, eng.bgCalls.Load(), int64(2))
+}
+
+type countingValidationStaging struct {
+	Staging
+	applyCalls atomic.Int64
+	failActive atomic.Bool
+	failErr    error
+}
+
+func (s *countingValidationStaging) Apply(upToLSN uint64) ApplyResult {
+	s.applyCalls.Add(1)
+	if s.failActive.Load() {
+		return ApplyResult{Err: s.failErr}
+	}
+	return s.Staging.Apply(upToLSN)
+}
+
+type countingValidationEngine struct {
+	*mapEngine
+	st *countingValidationStaging
+}
+
+func (e *countingValidationEngine) Staging() Staging { return e.st }
+
+// Regression for U6 (A4): persistent ClassCallerValidation errors on apply must
+// set ApplyStalled() == true without latching health or spinning, and must clear
+// ApplyStalled() == false once apply advances.
+func TestRuntimePersistentCallerValidationReportsApplyStalledWithoutSpinning(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(4205))
+	engFS := sim.NewSimFS(sim.NewRand(4206))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer w.Close()
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer coord.Close()
+
+	baseEng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
+	stWrap := &countingValidationStaging{
+		Staging: baseEng,
+		failErr: errMapValidation,
+	}
+	stWrap.failActive.Store(true)
+	eng := &countingValidationEngine{mapEngine: baseEng, st: stWrap}
+
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                  4205,
+		RecordType:               wal.RecKVOp,
+		VisibilityMode:           VisibilityApplied,
+		Engine:                   eng,
+		WAL:                      w,
+		WALCoord:                 coord,
+		Clock:                    clk,
+		CommitTracking:           true,
+		DisableBackgroundApplier: false,
+		Term:                     1,
+	})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	st1, err := baseEng.StageOnly(rt, mapOp{Key: "k1", Val: "v1"})
+	require.NoError(t, err)
+	require.NoError(t, w.WaitDurable(st1.Append))
+	rt.AdvanceCommit(1)
+
+	require.Eventually(t, func() bool {
+		return rt.ApplyStalled()
+	}, 2*time.Second, time.Millisecond, "persistent ClassCallerValidation must report ApplyStalled() == true")
+	require.NoError(t, rt.UnhealthyError(), "ClassCallerValidation must never latch health")
+	require.Equal(t, uint64(0), rt.AppliedLSN())
+
+	// Repeated wakes/DrainApply at the same C must NOT spin Apply.
+	callsAtStall := stWrap.applyCalls.Load()
+	require.ErrorIs(t, rt.DrainApply(ctx), errMapValidation)
+	rt.WakeApplier()
+	time.Sleep(15 * time.Millisecond)
+	require.Equal(t, callsAtStall, stWrap.applyCalls.Load(), "applier must not spin on cached CallerValidation")
+	require.True(t, rt.ApplyStalled())
+
+	// Commit LSN 2 while validation failure is still persistent: retries once, stays stalled without spinning.
+	st2, err := baseEng.StageOnly(rt, mapOp{Key: "k2", Val: "v2"})
+	require.NoError(t, err)
+	require.NoError(t, w.WaitDurable(st2.Append))
+	rt.AdvanceCommit(2)
+	require.Eventually(t, func() bool {
+		return stWrap.applyCalls.Load() == callsAtStall+1
+	}, 2*time.Second, time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+	require.Equal(t, callsAtStall+1, stWrap.applyCalls.Load())
+	require.True(t, rt.ApplyStalled(), "ApplyStalled must remain true while persistent validation blocks apply")
+	require.NoError(t, rt.UnhealthyError())
+
+	// Clear validation error and commit LSN 3 -> apply advances and ApplyStalled clears.
+	stWrap.failActive.Store(false)
+	st3, err := baseEng.StageOnly(rt, mapOp{Key: "k3", Val: "v3"})
+	require.NoError(t, err)
+	require.NoError(t, w.WaitDurable(st3.Append))
+	rt.AdvanceCommit(3)
+
+	require.Eventually(t, func() bool {
+		return rt.AppliedLSN() == 3 && !rt.ApplyStalled()
+	}, 2*time.Second, time.Millisecond, "ApplyStalled must clear once apply advances")
+}
+
+// Regression for U12 (A7): AdvanceCommit must wake the applier strictly BEFORE
+// broadcasting commit waiters.
+func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	engFS := sim.NewSimFS(sim.NewRand(4207))
+	eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
+
+	applierParked := make(chan struct{})
+	applierRelease := make(chan struct{})
+	var parkOnce sync.Once
+
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                  4207,
+		RecordType:               wal.RecKVOp,
+		VisibilityMode:           VisibilityApplied,
+		Engine:                   eng,
+		Clock:                    clk,
+		CommitTracking:           true,
+		DisableBackgroundApplier: false,
+		Term:                     1,
+		BeforeBackgroundApply: func() {
+			parkOnce.Do(func() {
+				close(applierParked)
+				<-applierRelease
+			})
+		},
+	})
+	require.NoError(t, err)
+	defer func() {
+		close(applierRelease)
+		require.NoError(t, rt.Close())
+	}()
+
+	// Park the background applier goroutine inside BeforeBackgroundApply so it
+	// cannot consume tokens from rt.applyWakeCh during our ordering check.
+	rt.WakeApplier()
+	select {
+	case <-applierParked:
+	case <-time.After(time.Second):
+		t.Fatal("background applier did not park")
+	}
+
+	st, sErr := eng.StageOnly(rt, mapOp{Key: "k1", Val: "v"})
+	require.NoError(t, sErr)
+	require.Equal(t, uint64(1), st.ID.LSN)
+
+	// Ensure applyWakeCh is empty before AdvanceCommit.
+	select {
+	case <-rt.applyWakeCh:
+	default:
+	}
+
+	// Hold commitWaitMu so broadcastCommitWaiters blocks on entering its lock.
+	// Because WakeApplier must execute strictly BEFORE broadcastCommitWaiters,
+	// applyWakeCh MUST receive a wake token while commitWaitMu is still held.
+	rt.commitWaitMu.Lock()
+	advDone := make(chan struct{})
+	go func() {
+		defer close(advDone)
+		rt.AdvanceCommit(1)
+	}()
+
+	select {
+	case <-rt.applyWakeCh:
+		rt.commitWaitMu.Unlock()
+		<-advDone
+	case <-time.After(150 * time.Millisecond):
+		rt.commitWaitMu.Unlock()
+		<-advDone
+		t.Fatal("AdvanceCommit attempted broadcastCommitWaiters before WakeApplier")
+	}
+}
+
+// Regression for U12 (B5): AbortSnapshotInstall must bump resetGen (and stageGen)
+// so any pre-abort apply/visibility generation is invalidated.
+func TestRuntimeAbortSnapshotInstallBumpsResetGen(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4208, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	require.NoError(t, env.rt.WipeForInstall())
+	beforeStageGen := env.rt.StageGen()
+	beforeResetGen := env.rt.ResetGen()
+
+	require.NoError(t, env.rt.AbortSnapshotInstall())
+
+	require.Greater(t, env.rt.StageGen(), beforeStageGen, "AbortSnapshotInstall must bump stageGen")
+	require.Greater(t, env.rt.ResetGen(), beforeResetGen, "AbortSnapshotInstall must bump resetGen")
+
+	// Pre-abort resetGen must be rejected as stale by StepApplyUpToWithGen.
+	prog, retry, err := env.rt.StepApplyUpToWithGen(ctx, 1, beforeResetGen)
+	require.NoError(t, err)
+	require.False(t, prog)
+	require.False(t, retry)
+}
+
+// Regression for U16 & U17: ResetFromSnapshot must run coordinator reset BEFORE
+// PersistCommittedLSN, and must raise K before publishing R so R <= K+1 holds
+// at every intermediate instant and in every emitted trace event.
+func TestRuntimeInstallTailOrderAndRNeverExceedsKPlus1(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4209, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	require.NoError(t, env.rt.WipeForInstall())
+	require.NoError(t, env.eng.StageSnapshotFiles(5, map[string]string{"a": "b"}, true))
+
+	coordGenBefore := env.coord.ShardResetGen(env.shardID)
+	var (
+		mu                      sync.Mutex
+		persistedAtBeforeCoord  uint64
+		sawBeforeCoord          bool
+		events                  []TraceEvent
+		persistedAtWALReset     uint64
+		persistedAtCoordReset   uint64
+		coordGenAtCoordReset    uint64
+	)
+
+	sim.SetPointHook(func(name string) {
+		if name == "shard.install.before_coord_reset" {
+			mu.Lock()
+			sawBeforeCoord = true
+			persistedAtBeforeCoord = env.w.PersistedCommittedLSN(env.shardID)
+			mu.Unlock()
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	env.rt.SetTraceSink(func(ev TraceEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, ev)
+		switch ev.Action {
+		case "InstallAppendWALReset":
+			persistedAtWALReset = env.w.PersistedCommittedLSN(env.shardID)
+		case "InstallResetCoordinator":
+			persistedAtCoordReset = env.w.PersistedCommittedLSN(env.shardID)
+			coordGenAtCoordReset = env.coord.ShardResetGen(env.shardID)
+		}
+	})
+
+	require.NoError(t, env.rt.ResetFromSnapshot(ctx, 2, 5, 0x9999))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.True(t, sawBeforeCoord)
+	require.Equal(t, uint64(0), persistedAtWALReset,
+		"U16: PersistCommittedLSN must NOT run before coordinator reset (InstallAppendWALReset)")
+	require.Equal(t, uint64(0), persistedAtBeforeCoord,
+		"U16: PersistCommittedLSN must NOT run before shard.install.before_coord_reset")
+	require.Greater(t, coordGenAtCoordReset, coordGenBefore,
+		"U16: coordinator reset must complete by InstallResetCoordinator")
+	require.Equal(t, uint64(5), persistedAtCoordReset,
+		"U16: PersistCommittedLSN must complete after coordinator reset")
+
+	for _, ev := range events {
+		wm := ev.Watermarks
+		if wm.R > 0 {
+			require.LessOrEqual(t, wm.R-1, wm.K,
+				"U17: emitted trace event %q violated R <= K+1 (R=%d, K=%d)", ev.Action, wm.R, wm.K)
+		}
+	}
+}
+
+// Regression for U18 (A8): verify HasQ (C <= Q <= D), WAL-less S tracking
+// (never silently masking D > S), and assertLSNOrder on P/K raises.
+func TestRuntimeLSNOrderQuorumWALlessAndPersistAssert(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("HasQVerifiedOnPrimary", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4210, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+
+		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st1.Append))
+		st2, err := env.eng.StageOnly(env.rt, mapOp{Key: "k2", Val: "v2"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st2.Append))
+
+		env.rt.AdvanceCommit(1)
+		wm := env.rt.Watermarks()
+		require.True(t, wm.HasQ, "CommitTracking primary must report HasQ=true")
+		require.Equal(t, uint64(1), wm.Q)
+		require.NoError(t, wm.CheckLSNOrder())
+
+		// Setting Q=2 while D=2 and C=1 is valid (C <= Q <= D).
+		env.rt.SetQuorumLSN(2)
+		wm = env.rt.Watermarks()
+		require.Equal(t, uint64(2), wm.Q)
+		require.NoError(t, wm.CheckLSNOrder())
+
+		// Setting Q=3 while D=2 on non-buffered primary violates Q <= D.
+		env.rt.SetQuorumLSN(3)
+		wm = env.rt.Watermarks()
+		err = wm.CheckLSNOrder()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Q=3 > D=2")
+
+		// Lowering Q below C violates C <= Q.
+		env.rt.quorumLSN.Store(0)
+		wm = env.rt.Watermarks()
+		err = wm.CheckLSNOrder()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "C=1 > Q=0")
+		env.rt.quorumLSN.Store(1) // restore valid state before Close
+	})
+
+	t.Run("WALlessStagedLSNNotHiddenByD", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		eng := newMapEngine(mapEngineConfig{FS: sim.NewSimFS(sim.NewRand(4211)), Mode: VisibilityApplied})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:                  4211,
+			RecordType:               wal.RecKVOp,
+			VisibilityMode:           VisibilityApplied,
+			Engine:                   eng,
+			Clock:                    clk,
+			DisableBackgroundApplier: true,
+			Term:                     1,
+		})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		_, err = eng.StageOnly(rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		wm := rt.Watermarks()
+		require.Equal(t, uint64(1), wm.S)
+		require.Equal(t, uint64(1), wm.D)
+		require.NoError(t, wm.CheckLSNOrder())
+
+		// Inject D > S in WAL-less mode: Watermarks must NOT silently raise S to D.
+		rt.walLastLSN.Store(2)
+		wm = rt.Watermarks()
+		require.Equal(t, uint64(2), wm.D)
+		require.Equal(t, uint64(1), wm.S)
+		err = wm.CheckLSNOrder()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "D=2 > S=1")
+		rt.walLastLSN.Store(1)
+	})
+
+	t.Run("PersistRaiseAssertsLSNOrder", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4212, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st1.Append))
+		env.rt.AdvanceCommit(1)
+
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			env.rt.advancePersistedLSN(99)
+		}()
+		if InvariantsEnabled {
+			require.True(t, panicked, "advancePersistedLSN raising P > C must panic under -tags invariants")
+		}
+		env.rt.persistedLSN.Store(0)
+	})
+}
+
+type captureHook struct {
+	mu  sync.Mutex
+	rec wal.Record
+}
+
+func (h *captureHook) OnMutation(_ context.Context, rec wal.Record) error {
+	h.mu.Lock()
+	h.rec = rec
+	h.mu.Unlock()
+	return nil
+}
+
+// Regression for U19 (A11): Finish must clone s.Record.Payload at most once
+// even when both a ReplicationHook and a TailPublisher are attached.
+func TestRuntimeFinishClonesPayloadAtMostOnce(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4213, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+		c.CommitTracking = false
+		c.DisableBackgroundApplier = true
+	})
+
+	hook := &captureHook{}
+	tail := &recordingTailPublisher{}
+	env.rt.SetReplicationHook(hook)
+	env.rt.SetTail(tail)
+
+	st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+	require.NoError(t, err)
+	origBuf := st.Record.Payload
+	expectedCopy := append([]byte(nil), origBuf...)
+	require.NoError(t, env.rt.Finish(ctx, st))
+
+	// Mutating the caller's reusable buffer after Finish must not corrupt hook or tail.
+	origBuf[0] ^= 0xff
+
+	hook.mu.Lock()
+	hookPayload := hook.rec.Payload
+	hook.mu.Unlock()
+
+	tail.mu.Lock()
+	require.Len(t, tail.records, 1)
+	tailPayload := tail.records[0].Payload
+	tail.mu.Unlock()
+
+	require.Equal(t, expectedCopy, hookPayload)
+	require.Equal(t, expectedCopy, tailPayload)
+	require.NotSame(t, &origBuf[0], &hookPayload[0], "hook must receive a detached clone")
+	require.Same(t, &hookPayload[0], &tailPayload[0], "hook and tail must share the single cloned payload")
+}
+
+type warnCaptureHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *warnCaptureHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn
+}
+
+func (h *warnCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Clone())
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *warnCaptureHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *warnCaptureHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *warnCaptureHandler) countWithShardAndErr(shardID uint32) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Level != slog.LevelWarn {
+			continue
+		}
+		var hasShard, hasErr bool
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "shard_id" && a.Value.Uint64() == uint64(shardID) {
+				hasShard = true
+			}
+			if a.Key == "err" && a.Value.Any() != nil {
+				hasErr = true
+			}
+			return true
+		})
+		if hasShard && hasErr {
+			n++
+		}
+	}
+	return n
+}
+
+// Regression for U21 (B9): failed WriteInstallMarker and RemoveInstallMarker
+// calls must always emit slog.Warn with shard_id and err (never silently dropped).
+func TestRuntimeInstallMarkerFailureLogsWarning(t *testing.T) {
+	ctx := context.Background()
+	handler := &warnCaptureHandler{}
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	defer slog.SetDefault(prevLogger)
+
+	env := newTestRuntimeEnv(t, 4214, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	// 1. Failing WriteInstallMarker inside releaseWALForNeedsCatchupLocked (via ReclaimWAL).
+	env.rt.needsCatchup.Store(true)
+	env.eng.mu.Lock()
+	env.eng.writeMarkerErr = errors.New("disk-full-marker-write")
+	env.eng.mu.Unlock()
+
+	require.NoError(t, env.rt.ReclaimWAL(ctx))
+	require.GreaterOrEqual(t, handler.countWithShardAndErr(env.shardID), 1,
+		"failed WriteInstallMarker in releaseWALForNeedsCatchupLocked must emit slog.Warn")
+
+	// 2. Failing RemoveInstallMarker inside ResetFromSnapshot.
+	beforeCount := handler.countWithShardAndErr(env.shardID)
+	env.eng.mu.Lock()
+	env.eng.writeMarkerErr = nil
+	env.eng.mu.Unlock()
+	require.NoError(t, env.rt.WipeForInstall())
+	require.NoError(t, env.eng.StageSnapshotFiles(2, map[string]string{"k": "v"}, true))
+	env.eng.mu.Lock()
+	env.eng.removeMarkerErr = errors.New("disk-io-marker-remove")
+	env.eng.mu.Unlock()
+
+	require.Error(t, env.rt.ResetFromSnapshot(ctx, 2, 2, 0x4242))
+	require.Greater(t, handler.countWithShardAndErr(env.shardID), beforeCount,
+		"failed RemoveInstallMarker in ResetFromSnapshot must emit slog.Warn")
 }
 

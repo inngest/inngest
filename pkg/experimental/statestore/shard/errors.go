@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
@@ -112,9 +113,10 @@ var (
 	ErrMissingWALPrefix = errors.New("statestore/shard: missing WAL prefix")
 	// ErrWALBehindEngine indicates durable engine state exceeds the WAL durable tip.
 	ErrWALBehindEngine = errors.New("statestore/shard: WAL behind engine")
-	// ErrInstallMarkerIndeterminate means the marker can still exist on
-	// disk.  keep the shard fenced and retain its WAL records.
-	ErrInstallMarkerIndeterminate = errors.New("statestore/shard: install marker indeterminate")
+	// ErrInstallMarkerIndeterminate aliases installmarker.ErrIndeterminate so
+	// callers across packages share one sentinel.  keep the shard fenced and
+	// retain its WAL records.
+	ErrInstallMarkerIndeterminate = installmarker.ErrIndeterminate
 	// ErrWALHalted aliases wal.ErrWALHalted so callers can match either sentinel.
 	ErrWALHalted = wal.ErrWALHalted
 )

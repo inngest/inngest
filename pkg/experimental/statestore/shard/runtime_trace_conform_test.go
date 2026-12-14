@@ -1125,6 +1125,7 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 					"walRegistered":  wm.WALRegistered,
 					"healthLatched":  r.unhealthy,
 					"installSnapLSN": r.ev.RecordID.LSN,
+					"lsnK":           wm.K,
 					"lsnA":           wm.A,
 					"lsnC":           wm.C,
 					"lsnP":           wm.P,

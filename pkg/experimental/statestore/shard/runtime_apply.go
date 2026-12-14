@@ -125,14 +125,16 @@ func (r *Runtime) runApplier() {
 		if r.beforeBackgroundApply != nil {
 			r.beforeBackgroundApply()
 		}
-		_, needRetry, _, _ := r.runApplyLoop(context.Background(), 0, 0, false, &transientRetries)
+		_, needRetry, lastErr, _ := r.runApplyLoop(context.Background(), 0, 0, false, &transientRetries)
 		if r.afterBackgroundApply != nil {
 			r.afterBackgroundApply()
 		}
 		if !needRetry {
 			backoff = r.applierMinBackoff
 			transientRetries = 0
-			r.applyStalled.Store(false)
+			if lastErr == nil || ClassifyEngineOp(r.engine, lastErr) != ClassCallerValidation {
+				r.applyStalled.Store(false)
+			}
 			stopTimer()
 			continue
 		}
@@ -166,9 +168,10 @@ func (r *Runtime) StepApply(ctx context.Context) (progressed bool, needRetry boo
 		ctx = context.Background()
 	}
 	transientRetries := 0
-	progressed, needRetry, _, err = r.runApplyLoop(ctx, 0, 0, false, &transientRetries)
+	var lastErr error
+	progressed, needRetry, lastErr, err = r.runApplyLoop(ctx, 0, 0, false, &transientRetries)
 	if !needRetry {
-		if progressed || r.appliedLSN.Load() >= r.committedLSN.Load() {
+		if lastErr == nil && (progressed || r.appliedLSN.Load() >= r.committedLSN.Load()) {
 			r.applyStalled.Store(false)
 		}
 	} else if transientRetries >= r.stalledThreshold {
@@ -197,7 +200,7 @@ func (r *Runtime) stepApplyUpTo(ctx context.Context, maxLSN, expectedGen uint64,
 	var lastErr, fatalErr error
 	progressed, needRetry, lastErr, fatalErr = r.runApplyLoop(ctx, maxLSN, expectedGen, checkGen, &transientRetries)
 	if !needRetry {
-		if progressed || r.appliedLSN.Load() >= r.committedLSN.Load() {
+		if lastErr == nil && (progressed || r.appliedLSN.Load() >= r.committedLSN.Load()) {
 			r.applyStalled.Store(false)
 		}
 	} else if transientRetries >= r.stalledThreshold {
@@ -306,6 +309,9 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		if r.committedLSN.Load() == r.applyValidationCommittedLSN &&
 			r.appliedLSN.Load() == r.applyValidationAppliedLSN &&
 			gen == r.applyValidationResetGen {
+			if r.appliedLSN.Load() < r.committedLSN.Load() {
+				r.applyStalled.Store(true)
+			}
 			vErr := r.applyLastErr
 			r.applyStateMu.Unlock()
 			return false, false, vErr, nil
@@ -424,6 +430,40 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		prevApplied := r.appliedLSN.Load()
 		res := staging.Apply(upTo)
 
+		// Emit shard.apply.complete strictly before advanceAppliedLSN wakes
+		// Finish waiters so shard.apply.complete happens-before shard.finish.ack.
+		completeNow := res.Err == nil && !res.Stalled && res.NeedPersistedCommit == 0 && !res.Partial
+		if completeNow {
+			bounded := prevApplied
+			if res.AppliedThrough > prevApplied {
+				bounded = min(res.AppliedThrough, upTo)
+			}
+			if transientRetries != nil {
+				*transientRetries = 0
+			}
+			sim.BuggifyYield("shard.apply.complete")
+			r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
+				Term:     r.term.Load(),
+				LSN:      bounded,
+				StageGen: r.stageGen.Load(),
+			}, bounded, nil)
+			if bounded > prevApplied {
+				if r.advanceAppliedLSN(bounded) {
+					progressed = true
+					r.broadcastApplyWaiters()
+					r.markDirty()
+				}
+			}
+			r.assertLSNOrder()
+			if r.appliedLSN.Load() >= upTo || r.appliedLSN.Load() <= prevApplied {
+				return progressed, false, nil, nil
+			}
+			if r.disableBackgroundApplier {
+				return progressed, false, nil, nil
+			}
+			continue
+		}
+
 		// a partial record still needs its place in the WAL for replay.
 		if res.AppliedThrough > prevApplied {
 			bounded := min(res.AppliedThrough, upTo)
@@ -505,23 +545,30 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			}
 			beforeRetry := r.appliedLSN.Load()
 			retryRes := staging.Apply(upTo)
+			retryComplete := retryRes.Err == nil && !retryRes.Stalled && retryRes.NeedPersistedCommit == 0
+			retryBounded := beforeRetry
 			if retryRes.AppliedThrough > beforeRetry {
-				bounded := min(retryRes.AppliedThrough, upTo)
-				if r.advanceAppliedLSN(bounded) {
+				retryBounded = min(retryRes.AppliedThrough, upTo)
+			}
+			if retryComplete {
+				if transientRetries != nil {
+					*transientRetries = 0
+				}
+				sim.BuggifyYield("shard.apply.complete")
+				r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
+					Term:     r.term.Load(),
+					LSN:      retryBounded,
+					StageGen: r.stageGen.Load(),
+				}, retryBounded, map[string]any{"partial": retryRes.Partial})
+			}
+			if retryBounded > beforeRetry {
+				if r.advanceAppliedLSN(retryBounded) {
 					progressed = true
 					r.broadcastApplyWaiters()
 					r.markDirty()
 				}
 			}
-			if retryRes.Err == nil && !retryRes.Stalled && retryRes.NeedPersistedCommit == 0 {
-				if transientRetries != nil {
-					*transientRetries = 0
-				}
-				r.emitTrace("shard.apply.complete", "ApplyCompleteHead", RecordID{
-					Term:     r.term.Load(),
-					LSN:      r.appliedLSN.Load(),
-					StageGen: r.stageGen.Load(),
-				}, map[string]any{"partial": retryRes.Partial})
+			if retryComplete {
 				r.assertLSNOrder()
 				if (r.appliedLSN.Load() >= upTo || r.appliedLSN.Load() <= beforeRetry) && !retryRes.Partial {
 					return progressed, false, nil, nil
@@ -568,7 +615,12 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 					StageGen: r.stageGen.Load(),
 				}, map[string]any{"err": res.Err.Error()})
 				return progressed, true, res.Err, nil
-			case ClassCallerValidation, ClassRuntimeControl:
+			case ClassCallerValidation:
+				if r.appliedLSN.Load() < upTo {
+					r.applyStalled.Store(true)
+				}
+				return progressed, false, res.Err, nil
+			case ClassRuntimeControl:
 				return progressed, false, res.Err, nil
 			}
 		}

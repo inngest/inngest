@@ -7,7 +7,15 @@ import (
 	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
+
+// Wiping reports whether WipeForInstall is currently running.  Read entry
+// points check Wiping (directly or through WithEngine) to fail fast with a
+// transient error without waiting for the wipe to finish.
+func (r *Runtime) Wiping() bool {
+	return r.wiping.Load()
+}
 
 // WipeForInstall fences the shard before it removes the engine files.  the
 // install marker tells the next process to request a snapshot if the transfer
@@ -114,10 +122,13 @@ func (r *Runtime) WipeForInstall() error {
 	r.checkpointLSN.Store(0)
 	r.appliedLSN.Store(0)
 	r.committedLSN.Store(0)
+	r.quorumLSN.Store(0)
 	r.persistedLSN.Store(0)
 	r.replayStart.Store(0)
 	r.walLastLSN.Store(0)
+	r.stagedLSN.Store(0)
 	r.unfenceFloor.Store(0)
+	r.applyStalled.Store(false)
 	// the install marker now protects recovery.  keeping the old floor can
 	// prevent other shards from reclaiming WAL segments.
 	if r.walRegistered.Load() && r.reclaimFloor.Load() > 1 {
@@ -177,20 +188,44 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	if !r.installing.Load() {
 		return fmt.Errorf("statestore/shard: reset from snapshot without active install")
 	}
+	if snapLSN > 0 && prefixHash == 0 {
+		return fmt.Errorf("statestore/shard: shard %d snapshot reset at lsn %d missing PrefixHash: %w",
+			r.shardID, snapLSN, wal.ErrPrefixHashMismatch)
+	}
 
 	r.PauseAndDrainApply()
 	defer r.ResumeApply()
 
 	sim.BuggifyYield("shard.install.before_verify")
 
-	// a different LSN would cause replay to skip records or apply them twice.
+	manifest := SnapshotCutManifest{
+		Term:       term,
+		SnapLSN:    snapLSN,
+		PrefixHash: prefixHash,
+	}
+
+	// Open installed file families, then verify cross-family cut consistency
+	// and snapshot LSN strictly before appending RecShardReset or removing the
+	// install marker.  a different LSN would cause replay to skip records or
+	// apply them twice.
 	var (
 		coveredLSN uint64
 		err        error
 	)
-	if verifier, ok := r.engine.(SnapshotInstallVerifier); ok {
-		coveredLSN, err = verifier.VerifyInstalledSnapshot(ctx, snapLSN)
-	} else {
+	switch v := r.engine.(type) {
+	case SnapshotCutVerifier:
+		var opened any
+		opened, err = v.OpenInstalledSnapshot(ctx, manifest)
+		if err != nil {
+			return err
+		}
+		sim.BuggifyYield("shard.install.before_verify_cut")
+		coveredLSN, err = v.VerifyCut(ctx, manifest, opened)
+	case SnapshotInstallVerifier:
+		sim.BuggifyYield("shard.install.before_verify_cut")
+		coveredLSN, err = v.VerifyInstalledSnapshot(ctx, snapLSN)
+	default:
+		sim.BuggifyYield("shard.install.before_verify_cut")
 		coveredLSN, err = r.engine.Recover(ctx)
 	}
 	if err != nil {
@@ -213,8 +248,11 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 			_ = r.wal.ForgetShard(r.shardID)
 		}
 		r.replayStart.Store(0)
+		r.checkpointLSN.Store(0)
+		r.appliedLSN.Store(0)
 		r.persistedLSN.Store(0)
 		r.committedLSN.Store(0)
+		r.quorumLSN.Store(0)
 		r.broadcastCommitWaiters()
 		r.broadcastApplyWaiters()
 		r.assertLSNOrder()
@@ -236,22 +274,12 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 			rollbackInstall()
 			return err
 		}
-		if snapLSN > 0 {
-			if err := r.wal.PersistCommittedLSN(r.shardID, snapLSN); err != nil {
-				r.stageMu.Unlock()
-				if Classify(err) == ClassFatalStorage {
-					r.latchHealthErr(err)
-				}
-				rollbackInstall()
-				return err
-			}
-		}
 	}
 	r.stageMu.Unlock()
 	r.emitTrace("shard.install.wal_reset", "InstallAppendWALReset", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
 	// the new replay position is safe only after the WAL has the reset
-	// record.
+	// record.  order per N13: coordinator reset first, then persist commit.
 	sim.BuggifyYield("shard.install.before_coord_reset")
 	var newFloor uint64
 	if snapLSN > 0 {
@@ -268,15 +296,29 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 			return err
 		}
 	}
-	r.replayStart.Store(newFloor)
-	r.persistedLSN.Store(snapLSN)
+	if r.wal != nil && snapLSN > 0 {
+		if err := r.wal.PersistCommittedLSN(r.shardID, snapLSN); err != nil {
+			if Classify(err) == ClassFatalStorage {
+				r.latchHealthErr(err)
+			}
+			rollbackInstall()
+			return err
+		}
+	}
+	// Raise K/C/P before publishing R so R <= K+1 holds at every intermediate
+	// instant and in every emitted install trace event.
+	r.quorumLSN.Store(snapLSN)
 	r.committedLSN.Store(snapLSN)
+	r.persistedLSN.Store(snapLSN)
+	r.checkpointLSN.Store(snapLSN)
+	r.replayStart.Store(newFloor)
 	r.emitTrace("shard.install.coord_reset", "InstallResetCoordinator", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
 	// after marker removal the next process uses these files for recovery.
 	sim.BuggifyYield("shard.install.before_remove_marker")
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		if err := markerStore.RemoveInstallMarker(); err != nil {
+			slog.Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
 			// the shard still needs a snapshot and must release its WAL
 			// segments.
 			rollbackInstall()
@@ -296,12 +338,14 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	if term > 0 {
 		r.term.Store(term)
 	}
-	r.checkpointLSN.Store(snapLSN)
-	r.appliedLSN.Store(snapLSN)
+	r.stagedLSN.Store(snapLSN)
+	r.walLastLSN.Store(snapLSN)
+	r.quorumLSN.Store(snapLSN)
 	r.committedLSN.Store(snapLSN)
 	r.persistedLSN.Store(snapLSN)
+	r.appliedLSN.Store(snapLSN)
+	r.checkpointLSN.Store(snapLSN)
 	r.replayStart.Store(newFloor)
-	r.walLastLSN.Store(snapLSN)
 	r.unfenceFloor.Store(snapLSN)
 	r.emitTrace("shard.install.watermarks_set", "InstallSetWatermarks", RecordID{Term: r.term.Load(), LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
