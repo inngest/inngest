@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
@@ -1234,14 +1235,17 @@ func TestKVCatchupLiveOverflowExhaustsRoundsFailsCleanly(t *testing.T) {
 			!primary.replica.CatchupPacingStats().Active
 	}, 5*time.Second, 10*time.Millisecond)
 
-	// Verify VFS directly: the durable .install.inprogress fail-closed marker
-	// MUST remain on the follower until a future catchup completes, while zero
-	// staging (.install) or checkpoint pin (.pin*) directories remain on either
-	// follower or primary.
+	// Verify VFS directly: the durable <dir>.marker/install.inprogress
+	// fail-closed marker MUST remain on the follower until a future catchup
+	// completes, while zero staging (.install) or checkpoint pin (.pin*)
+	// directories remain on either follower or primary.
 	followerEntries, listErr := follower.fs.List("/data")
 	require.NoError(t, listErr)
-	require.Contains(t, followerEntries, "n2-kv.install.inprogress",
-		"expected durable fail-closed install marker to remain on follower")
+	require.Contains(t, followerEntries, "n2-kv.marker",
+		"expected durable fail-closed install marker dir to remain on follower")
+	_, statErr := follower.fs.Stat("/data/n2-kv.marker/" + installmarker.FileName)
+	require.NoError(t, statErr,
+		"expected durable fail-closed install marker file to remain on follower")
 	for _, entry := range followerEntries {
 		require.False(t, strings.HasSuffix(entry, ".install") || strings.Contains(entry, ".pin"),
 			"unexpected leftover follower staging/pin dir: %s", entry)

@@ -18,11 +18,12 @@ const (
 )
 
 // SnapshotFile is one file of a pinned snapshot.  Name is unique in its
-// family.
+// family.  Checksum holds the file's Castagnoli CRC32C (0 for 0-byte files).
 type SnapshotFile struct {
-	Family SnapshotFileFamily
-	Name   string
-	Size   int64
+	Family   SnapshotFileFamily
+	Name     string
+	Size     int64
+	Checksum uint32
 }
 
 // FileSnapshotStore is a shard store whose full snapshot is a set of files.
@@ -42,14 +43,17 @@ type FileSnapshotStore interface {
 	// replica calls it on the primary after snapLSN is committed.
 	FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error
 
-	// PinSnapshot pins the files that contain a committed point-in-time state
-	// at actualSnapLSN >= minSnapLSN (and <= CommittedLSN).  the store keeps
-	// each file unchanged on disk until unpin is called.  the replica calls
-	// unpin one time.
-	PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
+	// PinSnapshotWithHandle pins the files that contain a committed
+	// point-in-time state at actualSnapLSN >= minSnapLSN (and <= CommittedLSN)
+	// under an opaque pinID so overlapping catchup sessions always read chunks
+	// strictly from their own pinned snapshot files.  the store keeps each file
+	// unchanged on disk (and retains WAL records > actualSnapLSN) until unpin
+	// is called.  the replica calls unpin one time.
+	PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
 
-	// ReadSnapshotChunk reads from a pinned file on the primary.
-	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+	// ReadSnapshotChunkForPin reads from a file belonging to the exact snapshot
+	// identified by pinID on the primary.
+	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 
 	// WipeForInstall deletes the local files on the follower.  from this
 	// call NeedsCatchup is true.
@@ -60,9 +64,11 @@ type FileSnapshotStore interface {
 	// time.
 	WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error
 
-	// FinalizeSnapshotFile makes one fully written file durable.  a file of
-	// size 0 gets this call and no WriteSnapshotChunk call.
-	FinalizeSnapshotFile(family SnapshotFileFamily, name string) error
+	// FinalizeSnapshotFile verifies the file's Castagnoli CRC32C against
+	// expectedChecksum (unconditionally, removing corrupt files before syncing)
+	// and makes one fully written file durable.  a file of size 0 gets this
+	// call and no WriteSnapshotChunk call.
+	FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error
 
 	// ResetFromSnapshot loads the installed files and moves the shard's WAL
 	// state to term, snapLSN and prefixHash.
@@ -81,20 +87,6 @@ type SnapshotEngineTagAcceptor interface {
 	// AcceptsSnapshotEngineTag reports whether the local store can safely
 	// install and recover a snapshot whose primary advertised remoteTag.
 	AcceptsSnapshotEngineTag(remoteTag string) bool
-}
-
-// PinnedSnapshotStore is an optional extension of FileSnapshotStore that binds
-// each pinned snapshot to a unique pinID so overlapping catchup sessions always
-// read chunks from their own pinned snapshot files.
-type PinnedSnapshotStore interface {
-	// PinSnapshotWithHandle pins a committed snapshot at actualSnapLSN >=
-	// minSnapLSN and returns an opaque pinID identifying that exact pin for
-	// subsequent ReadSnapshotChunkForPin calls until unpin is invoked.
-	PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
-
-	// ReadSnapshotChunkForPin reads from a file belonging to the exact snapshot
-	// identified by pinID.
-	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 }
 
 // ReusableSnapshotStore lets a follower keep completed copies of immutable

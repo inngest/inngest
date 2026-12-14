@@ -92,12 +92,12 @@ func TestGoldenIdemSnapshots(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = encStore.Close() }()
 
-		encStore.reclaimMu.Lock()
-		encStore.applyMu.Lock()
-		require.NoError(t, encStore.stageDiskSnapshotLocked(wantTerm, wantLSN, wantPrefix, wantItems))
-		require.NoError(t, encStore.commitDiskSnapshotLocked())
-		encStore.applyMu.Unlock()
-		encStore.reclaimMu.Unlock()
+		require.NoError(t, encStore.rt.WithReclaim(func() error {
+			if err := encStore.stageDiskSnapshotLocked(wantTerm, wantLSN, wantPrefix, wantItems); err != nil {
+				return err
+			}
+			return encStore.commitDiskSnapshotLocked()
+		}))
 
 		f, err := encFS.Open(idemSnapFilename)
 		require.NoError(t, err)
@@ -127,9 +127,7 @@ func TestGoldenIdemSnapshots(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = decStore.Close() }()
 
-		decStore.applyMu.Lock()
 		gotTerm, gotLSN, gotPrefix, gotItems, err := decStore.readDiskSnapshotFileLocked(idemSnapFilename)
-		decStore.applyMu.Unlock()
 		require.NoError(t, err)
 		require.Equal(t, wantTerm, gotTerm)
 		require.Equal(t, wantLSN, gotLSN)

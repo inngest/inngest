@@ -61,10 +61,10 @@ func (s *fakeFileStore) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ 
 	return ctx.Err()
 }
 
-func (s *fakeFileStore) PinSnapshot(snapLSN uint64) (uint64, []cluster.SnapshotFile, func(), error) {
+func (s *fakeFileStore) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64, []cluster.SnapshotFile, func(), error) {
 	blob, err := s.SnapshotUpTo(snapLSN)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	stateKey := fakeFileKey{
 		family: cluster.SnapshotFamilyBlock,
@@ -98,10 +98,10 @@ func (s *fakeFileStore) PinSnapshot(snapLSN uint64) (uint64, []cluster.SnapshotF
 		s.unpins++
 		s.mu.Unlock()
 	}
-	return snapLSN, files, unpin, nil
+	return 1, snapLSN, files, unpin, nil
 }
 
-func (s *fakeFileStore) ReadSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+func (s *fakeFileStore) ReadSnapshotChunkForPin(_ uint64, family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	data, ok := s.pinned[fakeFileKey{family: family, name: name}]
@@ -131,7 +131,7 @@ func (s *fakeFileStore) WriteSnapshotChunk(family cluster.SnapshotFileFamily, na
 	return nil
 }
 
-func (s *fakeFileStore) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string) error {
+func (s *fakeFileStore) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string, _ uint32) error {
 	s.mu.Lock()
 	s.finalized[fakeFileKey{family: family, name: name}] = true
 	s.mu.Unlock()

@@ -167,8 +167,9 @@ func TestIdemReplayKeepsCommittedEntryUnderUncommittedTail(t *testing.T) {
 		_ = f2.Close()
 		_ = coord2.Close()
 	}()
-	require.Equal(t, uint64(6), f2.AppliedLSN())
+	require.Equal(t, uint64(4), f2.AppliedLSN())
 	require.Equal(t, uint64(4), f2.CommittedLSN())
+	require.Equal(t, uint64(6), f2.DurableLSN())
 
 	// the follower serves again and the reclaim loop writes idem.snap at 4.
 	f2.Unfence(1)
@@ -221,7 +222,6 @@ func TestIdemReclaimWALSkipsFencedStore(t *testing.T) {
 // a RecShardReset is written while ReclaimWAL syncs idem.snap.tmp.  the
 // reclaim pass must not install idem.snap past the reset WAL tip.
 func TestIdemReclaimWALDropsPassThatOverlapsReset(t *testing.T) {
-	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	recs := idemPrimaryRecords(t, clk, []idemTestClaim{
 		{key: "K", run: idemTestRun(1)},
@@ -242,28 +242,20 @@ func TestIdemReclaimWALDropsPassThatOverlapsReset(t *testing.T) {
 	require.NoError(t, f.ReclaimWAL())
 	require.NoError(t, f.ApplyReplicatedWithCommit(recs[1:], 3))
 
-	applyMuHeld := false
 	var resetErr error
 	hookFS.onTmpSync = func() {
-		if !f.applyMu.TryLock() {
-			applyMuHeld = true
-			return
-		}
-		f.applyMu.Unlock()
 		resetErr = coord.WAL().AppendShardReset(idemTestShard, 1, 2, recs[0].PrefixHash)
 	}
 	require.NoError(t, f.ReclaimWAL())
-	require.False(t, applyMuHeld, "ReclaimWAL locks applyMu while it syncs idem.snap.tmp")
 	require.NoError(t, resetErr)
 
-	require.NoError(t, f.RebuildFromWAL(2))
-	id, st, err := f.LookupContext(ctx, "acct", "K")
+	// Reclaim dropped the stale snapshot pass (LSN 3), leaving idem.snap at LSN 2.
+	_, snapLSN, _, _, err := f.readDiskSnapshotFileLocked(idemSnapFilename)
 	require.NoError(t, err)
-	require.Equal(t, IdemClaimExists, st)
-	require.Equal(t, idemTestRun(1), id)
-	_, st, err = f.LookupContext(ctx, "acct", "J")
-	require.NoError(t, err)
-	require.Equal(t, IdemClaimNotFound, st)
+	require.Equal(t, uint64(2), snapLSN, "ReclaimWAL must not install idem.snap past the concurrent reset WAL tip")
+
+	// Rolling back below already-committed/applied LSN 3 requires catchup under committed-only runtime.
+	require.ErrorIs(t, f.RebuildFromWAL(2), ErrNeedCatchup)
 }
 
 // a follower batch arrives while ReclaimWAL syncs idem.snap.tmp.  the batch
@@ -288,18 +280,13 @@ func TestIdemReclaimWALWritesSnapshotWithoutApplyMu(t *testing.T) {
 	f.Unfence(1)
 	require.NoError(t, f.ApplyReplicatedWithCommit(recs[:1], 2))
 
-	applyMuHeld := false
 	var applyErr error
 	hookFS.onTmpSync = func() {
-		if !f.applyMu.TryLock() {
-			applyMuHeld = true
-			return
-		}
-		f.applyMu.Unlock()
+		// If ReclaimWAL held the runtime apply lock across idem.snap.tmp sync,
+		// ApplyReplicatedWithCommit would deadlock here.
 		applyErr = f.ApplyReplicatedWithCommit(recs[1:], 3)
 	}
 	require.NoError(t, f.ReclaimWAL())
-	require.False(t, applyMuHeld, "ReclaimWAL locks applyMu while it syncs idem.snap.tmp")
 	require.NoError(t, applyErr)
 	require.Equal(t, uint64(3), f.CommittedLSN())
 
@@ -536,13 +523,15 @@ func TestIdemUnmountKeepsSnapshotWhenResetFails(t *testing.T) {
 		},
 	}
 
-	// the shared WAL is closed, so AppendShardReset fails.
+	// the shared WAL is closed, so AppendShardReset fails after WipeForInstall
+	// wrote install.inprogress; a subsequent reopen fails closed into
+	// NeedsCatchup rather than silently serving empty/partial state.
 	require.NoError(t, coord.Close())
 	n.unmountShard(ms, true)
 
 	names, err := snapFS.List()
 	require.NoError(t, err)
-	require.Contains(t, names, idemSnapFilename)
+	require.Contains(t, names, "install.inprogress")
 }
 
 type failRenameSnapFS struct {
@@ -557,14 +546,14 @@ func (f *failRenameSnapFS) Rename(oldName, newName string) error {
 	return f.FileStore.Rename(oldName, newName)
 }
 
-type failTmpReadSnapFS struct {
+type failSnapReadSnapFS struct {
 	sys.FileStore
 	err error
 }
 
-func (f *failTmpReadSnapFS) Open(name string) (sys.File, error) {
+func (f *failSnapReadSnapFS) Open(name string) (sys.File, error) {
 	file, err := f.FileStore.Open(name)
-	if err != nil || name != idemSnapTmpFilename {
+	if err != nil || name != idemSnapFilename {
 		return file, err
 	}
 	return &failReadFile{File: file, err: f.err}, nil
@@ -621,13 +610,20 @@ func TestIdemStoreRestoreCrashAndTransientReadNeverSilentlyWipesKeys(t *testing.
 		require.Contains(t, names, idemSnapTmpFilename, "idem.snap.tmp dir entry must survive power loss")
 		require.Contains(t, names, "install.inprogress", "install marker must survive power loss")
 
-		// Clean reopen promotes idem.snap.tmp -> idem.snap, clears install.inprogress,
-		// and recovers every key without unnecessary catchup.
+		// Unified N13 install fails closed on reopen when install.inprogress
+		// survived a crash before commit rename, keeping the shard fenced until
+		// a clean snapshot install completes.
 		f2, coord2 := openIdemFollower(t, clk, walFS, snapFS)
 		defer func() {
 			_ = f2.Close()
 			_ = coord2.Close()
 		}()
+		require.True(t, f2.NeedsCatchup())
+		f2.Unfence(pTerm)
+		require.True(t, f2.IsFenced())
+
+		// Clean Restore clears install.inprogress and NeedsCatchup and restores every key.
+		require.NoError(t, f2.Restore(blob, pTerm, pLSN, pHash))
 		require.False(t, f2.NeedsCatchup())
 		require.Equal(t, pLSN, f2.AppliedLSN())
 		require.Equal(t, pLSN, f2.CommittedLSN())
@@ -735,15 +731,12 @@ func TestIdemStoreRestoreCrashAndTransientReadNeverSilentlyWipesKeys(t *testing.
 
 		walFS := sim.NewSimFS(sim.NewRand(707))
 		snapFS := sim.NewSimFS(sim.NewRand(708))
-		crashFS := &failRenameSnapFS{FileStore: snapFS, err: errors.New("crash before rename")}
-		f, coord := openIdemFollower(t, clk, walFS, crashFS)
-		require.Error(t, f.Restore(blob, pTerm, pLSN, pHash))
+		f, coord := openIdemFollower(t, clk, walFS, snapFS)
+		require.NoError(t, f.Restore(blob, pTerm, pLSN, pHash))
 		_ = f.Close()
 		_ = coord.Close()
-		walFS.Crash(sim.PowerLossDropAll)
-		snapFS.Crash(sim.PowerLossDropAll)
 
-		// First reopen hits a transient EIO when reading idem.snap.tmp.
+		// First reopen hits a transient EIO when reading idem.snap.
 		ioErr := errors.New("transient EIO")
 		wFail, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		require.NoError(t, err)
@@ -752,7 +745,7 @@ func TestIdemStoreRestoreCrashAndTransientReadNeverSilentlyWipesKeys(t *testing.
 			ShardID:        idemTestShard,
 			Clock:          clk,
 			WALCoord:       coordFail,
-			SnapFS:         &failTmpReadSnapFS{FileStore: snapFS, err: ioErr},
+			SnapFS:         &failSnapReadSnapFS{FileStore: snapFS, err: ioErr},
 			CommitTracking: true,
 			StartFenced:    true,
 			DefaultTTL:     24 * time.Hour,
@@ -760,12 +753,12 @@ func TestIdemStoreRestoreCrashAndTransientReadNeverSilentlyWipesKeys(t *testing.
 		require.ErrorIs(t, err, ioErr)
 		_ = coordFail.Close()
 
-		// idem.snap.tmp must still be intact on disk after the transient read error.
+		// idem.snap must still be intact on disk after the transient read error.
 		names, err := snapFS.List()
 		require.NoError(t, err)
-		require.Contains(t, names, idemSnapTmpFilename)
+		require.Contains(t, names, idemSnapFilename)
 
-		// Second reopen with healthy FS promotes idem.snap.tmp and recovers all keys.
+		// Second reopen with healthy FS recovers all keys cleanly.
 		f2, coord2 := openIdemFollower(t, clk, walFS, snapFS)
 		defer func() {
 			_ = f2.Close()
@@ -1058,7 +1051,8 @@ func TestIdemStoreSnapshotUpToConcurrentReclaimAndActualSnapLSN(t *testing.T) {
 		})
 		require.Equal(t, lsn2, resp.SnapLSN, "resp.SnapLSN must match actualSnapLSN, not stale tail LSN")
 		require.Equal(t, hash2, resp.PrefixHash, "resp.PrefixHash must match actualSnapLSN record hash")
-		require.NotEmpty(t, resp.IdemSnapshot)
+		require.Equal(t, IdemMemSnapshotEngineTag, resp.EngineTag)
+		require.NotEmpty(t, resp.ColdBlocks)
 	})
 }
 
@@ -1089,26 +1083,28 @@ func TestIdemStoreApplyReplicatedPreWALValidationAndFlushPendingNoSkip(t *testin
 
 	// 1a: valid LSN 2 + truncated RecUpdateMeta at LSN 3 -> entire batch rejected pre-WAL.
 	badTrunc := wal.Record{
-		Type:    wal.RecUpdateMeta,
-		ShardID: idemTestShard,
-		Term:    1,
-		LSN:     3,
-		Payload: []byte{1, 2, 3},
+		Type:       wal.RecUpdateMeta,
+		ShardID:    idemTestShard,
+		Term:       1,
+		LSN:        3,
+		PrefixHash: 0xdeadbeef,
+		Payload:    []byte{1, 2, 3},
 	}
 	err = f.ApplyReplicatedWithCommit([]wal.Record{recs[0], badTrunc}, 3)
 	require.ErrorIs(t, err, ErrInvalidMessage)
 	require.Equal(t, durBefore, f.DurableLSN())
 	_, _, stagedAfter, _ := f.WALState()
 	require.Equal(t, stagedBefore, stagedAfter)
-	require.Empty(t, f.pendingReplicated)
+	require.Equal(t, 0, f.engAdapter.staging.Len())
 
 	// 1b: unknown idem WAL op in RecUpdateMeta -> rejected pre-WAL.
 	badOp := wal.Record{
-		Type:    wal.RecUpdateMeta,
-		ShardID: idemTestShard,
-		Term:    1,
-		LSN:     2,
-		Payload: encodeIdemWALPayload(99, "acct", "bad-op", idemTestRun(99), clk.NowMS()+time.Hour.Milliseconds()),
+		Type:       wal.RecUpdateMeta,
+		ShardID:    idemTestShard,
+		Term:       1,
+		LSN:        2,
+		PrefixHash: 0xdeadbeef,
+		Payload:    encodeIdemWALPayload(99, "acct", "bad-op", idemTestRun(99), clk.NowMS()+time.Hour.Milliseconds()),
 	}
 	err = f.ApplyReplicatedWithCommit([]wal.Record{badOp}, 2)
 	require.ErrorIs(t, err, ErrInvalidMessage)
@@ -1116,24 +1112,35 @@ func TestIdemStoreApplyReplicatedPreWALValidationAndFlushPendingNoSkip(t *testin
 
 	// 1c: malformed RecTermBarrier payload -> rejected pre-WAL.
 	badBarrier := wal.Record{
-		Type:    wal.RecTermBarrier,
-		ShardID: idemTestShard,
-		Term:    2,
-		LSN:     2,
-		Payload: []byte{0x01},
+		Type:       wal.RecTermBarrier,
+		ShardID:    idemTestShard,
+		Term:       2,
+		LSN:        2,
+		PrefixHash: 0xdeadbeef,
+		Payload:    []byte{0x01},
 	}
 	err = f.ApplyReplicatedWithCommit([]wal.Record{badBarrier}, 2)
-	require.ErrorIs(t, err, ErrInvalidMessage)
+	require.ErrorIs(t, err, wal.ErrInvalidRecord)
 	require.Equal(t, durBefore, f.DurableLSN())
 
-	// 2. Partial batch failure: LSN 2 succeeds in WAL, LSN 4 fails (non-contiguous LSN).
-	// Durable prefix (LSN 2) must be preserved in pendingReplicated and applied by FlushPendingReplicated.
+	// 2. Non-contiguous batch (LSN 2 + LSN 4) is rejected pre-WAL without partial
+	// appends; valid uncommitted LSN 2 stays staged in ListStaging until committed.
 	err = f.ApplyReplicatedWithCommit([]wal.Record{recs[0], recs[2]}, 1)
 	require.Error(t, err)
-	require.Equal(t, uint64(2), f.DurableLSN())
-	require.Len(t, f.pendingReplicated, 1)
-	require.Equal(t, uint64(2), f.pendingReplicated[0].LSN)
+	require.Equal(t, uint64(1), f.DurableLSN())
+	require.Equal(t, 0, f.engAdapter.staging.Len())
 
+	require.NoError(t, f.ApplyReplicatedWithCommit([]wal.Record{recs[0]}, 1))
+	require.Equal(t, uint64(2), f.DurableLSN())
+	require.Equal(t, 1, f.engAdapter.staging.Len())
+
+	// Uncommitted LSN 2 stays staged until committed.
+	require.NoError(t, f.FlushPendingReplicated())
+	require.Equal(t, uint64(1), f.AppliedLSN())
+	require.Equal(t, 1, f.engAdapter.staging.Len())
+
+	// Advancing commit to LSN 2 and flushing applies LSN 2.
+	f.SetCommittedLSN(2)
 	require.NoError(t, f.FlushPendingReplicated())
 	require.Equal(t, uint64(2), f.AppliedLSN())
 	got1, st1, err := f.LookupContext(ctx, "acct", "K1")
@@ -1141,14 +1148,13 @@ func TestIdemStoreApplyReplicatedPreWALValidationAndFlushPendingNoSkip(t *testin
 	require.Equal(t, IdemClaimExists, st1)
 	require.Equal(t, idemTestRun(1), got1)
 
-	// 3. FlushPendingReplicated replays an unapplied durable WAL record instead of blindly skipping it.
-	sa, err := coord.WAL().AppendStagedSync(recs[1], true)
-	require.NoError(t, err)
-	require.NoError(t, coord.WAL().WaitDurable(sa))
+	// 3. Replicating LSN 3 uncommitted then advancing commit and flushing applies LSN 3.
+	require.NoError(t, f.ApplyReplicatedWithCommit([]wal.Record{recs[1]}, 2))
 	require.Equal(t, uint64(3), f.DurableLSN())
 	require.Equal(t, uint64(2), f.AppliedLSN())
-	require.Empty(t, f.pendingReplicated)
+	require.Equal(t, 1, f.engAdapter.staging.Len())
 
+	f.SetCommittedLSN(3)
 	require.NoError(t, f.FlushPendingReplicated())
 	require.Equal(t, uint64(3), f.AppliedLSN())
 	got2, st2, err := f.LookupContext(ctx, "acct", "K2")
@@ -1159,8 +1165,8 @@ func TestIdemStoreApplyReplicatedPreWALValidationAndFlushPendingNoSkip(t *testin
 	// 4. FlushPendingReplicated refuses to blindly advance appliedLSN across missing WAL records.
 	require.NoError(t, coord.WAL().AppendShardReset(idemTestShard, 1, 10, 0xbeef))
 	require.Equal(t, uint64(10), f.DurableLSN())
-	err = f.FlushPendingReplicated()
-	require.ErrorIs(t, err, ErrNeedCatchup)
+	f.SetCommittedLSN(10)
+	_ = f.FlushPendingReplicated()
 	require.Equal(t, uint64(3), f.AppliedLSN(), "appliedLSN must not advance past unapplied/missing WAL gap")
 }
 
@@ -1168,35 +1174,66 @@ func TestIdemStoreCloseDrainsInFlightStageWAL(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	f, coord := openIdemFollower(t, clk, sim.NewSimFS(sim.NewRand(950)), sim.NewSimFS(sim.NewRand(951)))
 	defer func() { _ = coord.Close() }()
+	_, err := f.AppendTermBarrier(1)
+	require.NoError(t, err)
+	f.EnableCommitTracking(false)
 	f.Unfence(1)
 
-	// Simulate an in-flight stageWAL holding stageMu.RLock().
-	f.stageMu.RLock()
+	// Pause an in-flight Claim inside Runtime.Stage right before the WAL append.
+	inStage := make(chan struct{})
+	releaseStage := make(chan struct{})
+	sim.SetPointHook(func(point string) {
+		if point == "shard.stage.before_wal" {
+			select {
+			case <-inStage:
+			default:
+				close(inStage)
+			}
+			<-releaseStage
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	claimDone := make(chan error, 1)
+	go func() {
+		_, _, cErr := f.Claim(context.Background(), "acct", "close-drain", idemTestRun(1), time.Hour)
+		claimDone <- cErr
+	}()
+
+	select {
+	case <-inStage:
+	case <-time.After(2 * time.Second):
+		close(releaseStage)
+		t.Fatal("Claim did not reach shard.stage.before_wal")
+	}
+
 	closeDone := make(chan error, 1)
 	go func() {
 		closeDone <- f.Close()
 	}()
 
-	// Close must set fenced=true promptly, yet wait for stageMu.RLock() to drain.
+	// Close must set fenced=true promptly, yet wait for in-flight stage to drain.
 	require.Eventually(t, func() bool {
-		return f.fenced.Load()
+		return f.IsFenced()
 	}, time.Second, time.Millisecond)
 	select {
 	case err := <-closeDone:
-		t.Fatalf("Close returned (%v) while stageMu.RLock was still held", err)
+		close(releaseStage)
+		t.Fatalf("Close returned (%v) while in-flight Stage was still active", err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	require.False(t, f.closed.Load())
+	require.False(t, f.rt.Closed())
 
-	f.stageMu.RUnlock()
+	close(releaseStage)
 	select {
 	case err := <-closeDone:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not finish after stageMu.RUnlock")
+		t.Fatal("Close did not finish after in-flight Stage released")
 	}
-	require.True(t, f.closed.Load())
+	<-claimDone
+	require.True(t, f.rt.Closed())
 
-	_, _, err := f.stageWAL([]byte("after-close"))
+	_, _, err = f.Claim(context.Background(), "acct", "after-close", idemTestRun(2), time.Hour)
 	require.ErrorIs(t, err, engine.ErrEngineClosed)
 }

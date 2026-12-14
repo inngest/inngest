@@ -2,17 +2,14 @@ package cluster
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"log/slog"
 	"math"
-	"os"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +18,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -190,34 +188,26 @@ func decodeIdemMetaVal(raw []byte) (term, appliedLSN, prefixHash uint64, err err
 // Pebble backend struct & lifecycle
 // -----------------------------------------------------------------------------
 
-type idemPebblePin struct {
-	id       uint64
-	lsn      uint64
-	dir      string
-	files    map[string]struct{}
-	refs     int
-	unpinned bool
-}
-
 type idemPebbleBackend struct {
 	shardID             uint32
 	clock               sys.Clock
 	dir                 string
 	fs                  vfs.FS
+	mgr                 *pebblesnap.Manager
 	cache               *pebble.Cache
 	ownedCache          *pebble.Cache
 	memTableBytes       uint64
 	overlayMaxItems     int
 	hardOverlayMaxItems int
 
-	// Lock order with IdemStore locks:
-	//   reclaimMu -> applyMu -> stripes[i].mu -> stageMu -> writeMu -> dbMu -> snapMu
+	// Lock order with IdemStore and shard.Runtime locks:
+	//   RuntimeReclaim -> RuntimeApply -> stripes[i].mu -> writeMu -> dbMu
 	writeMu sync.Mutex
 	dbMu    sync.RWMutex
 	db      *pebble.DB
 
 	// sweepCursor persists the expiry-index resume cursor across bounded
-	// SweepExpired passes. Protected by IdemStore.reclaimMu.
+	// SweepExpired passes. Protected by Runtime.reclaimMu.
 	sweepCursor []byte
 
 	appliedMemLSN  atomic.Uint64
@@ -227,6 +217,7 @@ type idemPebbleBackend struct {
 	persistedTerm  atomic.Uint64
 	persistedHash  atomic.Uint64
 	dirtyMem       atomic.Bool
+	hasPrimaryKeys atomic.Bool
 
 	// Lock-free health counters & rate limiters for persist errors and Pebble
 	// EventListener callbacks.
@@ -238,6 +229,8 @@ type idemPebbleBackend struct {
 	writeStallTotal   atomic.Uint64
 	writeStallActive  atomic.Int32
 	lastBgErrMsg      atomic.Pointer[string]
+	bgFatalErr        atomic.Pointer[error]
+	onFatalErr        atomic.Pointer[func(error)]
 
 	bgJobMu                sync.Mutex
 	pendingCategorizedErrs []error
@@ -254,26 +247,16 @@ type idemPebbleBackend struct {
 	flushDone     chan struct{}
 	flushStopOnce sync.Once
 
-	snapMu        sync.Mutex
-	nextPinID     uint64
-	pins          []*idemPebblePin
-	pinsByID      map[uint64]*idemPebblePin
-	installActive bool
-	installDir    string
-	installing    atomic.Bool
-	instanceID    atomic.Uint64
+	instanceID atomic.Uint64
 }
 
 func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBackend, error) {
-	fs := cfg.PebbleFS
-	if fs == nil {
-		fs = vfs.Default
-	}
-	dir := fs.PathJoin(cfg.PebbleDir)
-	if dir == "" || dir == "." || dir == "/" ||
-		strings.HasSuffix(dir, "/") || strings.HasSuffix(dir, string(os.PathSeparator)) {
+	mgr, err := pebblesnap.NewManager(cfg.PebbleDir, cfg.PebbleFS)
+	if err != nil {
 		return nil, fmt.Errorf("cluster: IdemStoreConfig.PebbleDir must be a non-root directory (got %q): %w", cfg.PebbleDir, statestore.ErrInvalidArg)
 	}
+	fs := mgr.FS()
+	dir := mgr.Dir()
 
 	var (
 		cache      *pebble.Cache
@@ -310,6 +293,7 @@ func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBacken
 		clock:               clk,
 		dir:                 dir,
 		fs:                  fs,
+		mgr:                 mgr,
 		cache:               cache,
 		ownedCache:          ownedCache,
 		memTableBytes:       uint64(memTableBytes),
@@ -318,29 +302,8 @@ func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBacken
 	}, nil
 }
 
-func (p *idemPebbleBackend) parentDir() string {
-	return p.fs.PathDir(p.dir)
-}
-
-func (p *idemPebbleBackend) baseName() string {
-	return p.fs.PathBase(p.dir)
-}
-
-func (p *idemPebbleBackend) markerPath() string {
-	return p.dir + ".install.inprogress"
-}
-
-func (p *idemPebbleBackend) initDirPath() string {
-	return p.dir + ".init"
-}
-
-func (p *idemPebbleBackend) installDirPath() string {
-	return p.dir + ".install"
-}
-
-func (p *idemPebbleBackend) quarantineRoot() string {
-	return p.dir + ".quarantine"
-}
+func (p *idemPebbleBackend) parentDir() string      { return p.mgr.ParentDir() }
+func (p *idemPebbleBackend) installDirPath() string { return p.mgr.InstallDirPath() }
 
 func (p *idemPebbleBackend) clockTimes() (time.Duration, time.Time) {
 	return p.clock.MonoNow(), p.clock.Now()
@@ -384,6 +347,21 @@ func (p *idemPebbleBackend) setLastBgErrMsg(err error) {
 	}
 	msg := err.Error()
 	p.lastBgErrMsg.Store(&msg)
+	if p.bgFatalErr.Load() == nil && !errors.Is(err, pebble.ErrClosed) {
+		e := err
+		if p.bgFatalErr.CompareAndSwap(nil, &e) {
+			if fn := p.onFatalErr.Load(); fn != nil && *fn != nil {
+				(*fn)(e)
+			}
+		}
+	}
+}
+
+func (p *idemPebbleBackend) backgroundError() error {
+	if ep := p.bgFatalErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
 }
 
 func (p *idemPebbleBackend) onBackgroundError(err error) {
@@ -546,131 +524,22 @@ func readIdemPebbleMeta(db *pebble.DB) (term, appliedLSN, prefixHash uint64, err
 	return decodeIdemMetaVal(v)
 }
 
-func (p *idemPebbleBackend) cleanupLeftoverCheckpoints() {
-	parent := p.parentDir()
-	prefix := p.baseName() + ".ckpt-"
-	names, err := p.fs.List(parent)
-	if err != nil && parent == "." && errors.Is(err, os.ErrNotExist) {
-		names, err = p.fs.List("")
-	}
-	if err != nil {
-		return
-	}
-	p.snapMu.Lock()
-	active := make(map[string]struct{}, len(p.pins))
-	for _, pin := range p.pins {
-		active[p.fs.PathBase(pin.dir)] = struct{}{}
-	}
-	p.snapMu.Unlock()
-	removed := false
-	for _, name := range names {
-		if !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		if _, pinned := active[name]; pinned {
-			continue
-		}
-		if rmErr := p.fs.RemoveAll(p.fs.PathJoin(parent, name)); rmErr == nil {
-			removed = true
-		}
-	}
-	if removed {
-		_ = syncParentDir(p.fs, parent)
-	}
-}
-
-// vfsDirs is the sys.DirStore of a Pebble VFS.
-type vfsDirs struct {
-	fs vfs.FS
-}
-
-func (d vfsDirs) Exists(dir string) (bool, error) {
-	_, err := d.fs.Stat(dir)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, err
-}
-
-func (d vfsDirs) MkdirAll(dir string) error { return d.fs.MkdirAll(dir, 0o755) }
-
-func (d vfsDirs) SyncDir(dir string) error { return syncParentDir(d.fs, dir) }
-
-func (d vfsDirs) ParentDir(dir string) string { return d.fs.PathDir(dir) }
-
 func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, uint64, error) {
 	if !mustExist {
-		p.cleanupLeftoverCheckpoints()
-
-		if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, p.parentDir()); err != nil {
+		if err := sys.MkdirAllSynced(pebblesnap.VFSDirs{FS: p.fs}, p.parentDir()); err != nil {
 			return nil, 0, 0, 0, fmt.Errorf("cluster: mkdir idem pebble parent dir: %w", err)
 		}
-
-		// Clean any leftover sibling staging dir from an interrupted init.
-		initDir := p.initDirPath()
-		if _, err := p.fs.Stat(initDir); err == nil {
-			if rmErr := p.fs.RemoveAll(initDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return nil, 0, 0, 0, fmt.Errorf("cluster: remove leftover idem init dir: %w", rmErr)
-			}
-			if syncErr := syncParentDir(p.fs, p.parentDir()); syncErr != nil && !errors.Is(syncErr, os.ErrNotExist) {
-				return nil, 0, 0, 0, fmt.Errorf("cluster: sync parent dir after removing leftover idem init dir: %w", syncErr)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, 0, 0, 0, fmt.Errorf("cluster: stat idem init dir: %w", err)
-		}
-
-		needsInit := false
-		removeEmptyDir := false
-		info, statErr := p.fs.Stat(p.dir)
-		switch {
-		case errors.Is(statErr, os.ErrNotExist):
-			needsInit = true
-		case statErr != nil:
-			return nil, 0, 0, 0, fmt.Errorf("cluster: stat idem pebble dir: %w", statErr)
-		case info.IsDir():
-			names, listErr := p.fs.List(p.dir)
-			if listErr != nil {
-				return nil, 0, 0, 0, fmt.Errorf("cluster: list idem pebble dir: %w", listErr)
-			}
-			if len(names) == 0 {
-				needsInit = true
-				removeEmptyDir = true
-			}
-		}
-
-		if needsInit {
-			// Initialize brand-new DBs in a sibling staging directory and
-			// rename atomically so a crash during initial Pebble creation
-			// cannot leave a corrupt partial database at p.dir.
+		if err := p.mgr.EnsureInitialized(func(initDir string) error {
 			initDB, err := pebble.Open(initDir, p.pebbleOptions(false))
 			if err != nil {
-				_ = p.fs.RemoveAll(initDir)
-				return nil, 0, 0, 0, fmt.Errorf("cluster: init idem pebble db %s: %w", initDir, err)
+				return fmt.Errorf("cluster: init idem pebble db %s: %w", initDir, err)
 			}
 			if err := initDB.Close(); err != nil {
-				_ = p.fs.RemoveAll(initDir)
-				return nil, 0, 0, 0, fmt.Errorf("cluster: close staged idem pebble db: %w", err)
+				return fmt.Errorf("cluster: close staged idem pebble db: %w", err)
 			}
-			if err := syncVFSDir(p.fs, initDir); err != nil {
-				_ = p.fs.RemoveAll(initDir)
-				return nil, 0, 0, 0, fmt.Errorf("cluster: sync staged idem init dir: %w", err)
-			}
-			if removeEmptyDir {
-				if err := p.fs.Remove(p.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-					_ = p.fs.RemoveAll(initDir)
-					return nil, 0, 0, 0, fmt.Errorf("cluster: remove empty idem dir before rename: %w", err)
-				}
-			}
-			if err := p.fs.Rename(initDir, p.dir); err != nil {
-				_ = p.fs.RemoveAll(initDir)
-				return nil, 0, 0, 0, fmt.Errorf("cluster: rename staged idem init dir: %w", err)
-			}
-			if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, 0, 0, 0, fmt.Errorf("cluster: sync parent dir after creating idem dir: %w", err)
-			}
+			return nil
+		}); err != nil {
+			return nil, 0, 0, 0, err
 		}
 	}
 
@@ -683,8 +552,37 @@ func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, 
 		_ = db.Close()
 		return nil, 0, 0, 0, fmt.Errorf("cluster: read idem pebble meta %s: %w", p.dir, err)
 	}
+	p.mgr.RotateInstanceID()
 	p.instanceID.Store(nextSnapshotInstanceID())
 	return db, term, lsn, hash, nil
+}
+
+// readStagedMeta opens the staged snapshot directory read-only to inspect its
+// applied metadata before CommitInstall replaces the live Pebble directory.
+func (p *idemPebbleBackend) readStagedMeta() (term, lsn, hash uint64, err error) {
+	installDir := p.mgr.InstallDirPath()
+	roOpts := &pebble.Options{
+		FS:                 p.fs,
+		Cache:              p.cache,
+		DisableWAL:         true,
+		ErrorIfNotExists:   true,
+		ReadOnly:           true,
+		FormatMajorVersion: pebble.FormatNewest,
+		Logger:             idemQuietLogger{},
+	}
+	roDB, err := pebble.Open(installDir, roOpts)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("cluster: open staged idem pebble db %s: %w", installDir, err)
+	}
+	term, lsn, hash, metaErr := readIdemPebbleMeta(roDB)
+	closeErr := roDB.Close()
+	if metaErr != nil {
+		return 0, 0, 0, fmt.Errorf("cluster: read staged idem pebble meta %s: %w", installDir, metaErr)
+	}
+	if closeErr != nil {
+		return 0, 0, 0, fmt.Errorf("cluster: close staged idem pebble db %s: %w", installDir, closeErr)
+	}
+	return term, lsn, hash, nil
 }
 
 func (p *idemPebbleBackend) setMetaState(term, lsn, hash uint64) {
@@ -739,164 +637,55 @@ func (p *idemPebbleBackend) get(mk idemMapKey) (idemEntry, bool, error) {
 	return p.getLocked(mk)
 }
 
-func (p *idemPebbleBackend) hasInstallMarker() (bool, error) {
-	_, err := p.fs.Stat(p.markerPath())
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
+func (p *idemPebbleBackend) hasAnyPrimaryKeyLocked() (bool, error) {
+	p.dbMu.RLock()
+	defer p.dbMu.RUnlock()
+	if p.db == nil {
 		return false, nil
 	}
-	return false, fmt.Errorf("cluster: stat idem install marker: %w", err)
+	iter, err := p.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{idemPebblePrefixPrimary},
+		UpperBound: []byte{idemPebblePrefixExpiry},
+	})
+	if err != nil {
+		return false, err
+	}
+	has := iter.First()
+	iterErr := iter.Error()
+	closeErr := iter.Close()
+	if iterErr != nil {
+		return false, iterErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return has, nil
+}
+
+func (p *idemPebbleBackend) hasInstallMarker() (bool, error) {
+	return p.mgr.HasInstallMarker()
 }
 
 func (p *idemPebbleBackend) writeInstallMarker() error {
-	return writePebbleInstallMarker(p.fs, p.parentDir(), p.markerPath(), "idem")
+	return wrapIdemInstallMarkerErr(p.mgr.WriteInstallMarker())
 }
 
 func (p *idemPebbleBackend) removeInstallMarker() error {
-	if err := p.fs.Remove(p.markerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cluster: remove idem install marker: %w", err)
-	}
-	if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cluster: sync parent dir after removing idem install marker: %w", err)
-	}
-	return nil
+	return wrapIdemInstallMarkerErr(p.mgr.RemoveInstallMarker())
 }
 
 func (p *idemPebbleBackend) hasLocalData() (bool, error) {
-	names, err := p.fs.List(p.dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return len(names) > 0, nil
+	return p.mgr.HasLocalData()
 }
 
 func (p *idemPebbleBackend) wipeLocal() error {
 	p.instanceID.Store(0)
-	p.cleanupLeftoverCheckpoints()
-	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(p.installDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(p.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func (p *idemPebbleBackend) dirTotalBytes(dir string) int64 {
-	names, err := p.fs.List(dir)
-	if err != nil {
-		return 0
-	}
-	var total int64
-	for _, name := range names {
-		full := p.fs.PathJoin(dir, name)
-		info, err := p.fs.Stat(full)
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			total += p.dirTotalBytes(full)
-		} else {
-			total += info.Size()
-		}
-	}
-	return total
+	return p.mgr.WipeLocal()
 }
 
 func (p *idemPebbleBackend) quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
 	p.instanceID.Store(0)
-	if _, err := p.fs.Stat(p.dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	size := p.dirTotalBytes(p.dir)
-	attrs = append(attrs, "bytes", size)
-	if size > sys.QuarantineMaxBytes {
-		slog.Error("statestore: local idem data ahead of the WAL is above the quarantine cap and is deleted", attrs...)
-		return errors.Join(p.fs.RemoveAll(p.dir), syncParentDir(p.fs, p.parentDir()))
-	}
-
-	quarRoot := p.quarantineRoot()
-	if err := p.fs.MkdirAll(quarRoot, 0o755); err != nil {
-		return err
-	}
-	baseEntry := fmt.Sprintf("%s-%d-%d", p.baseName(), lsn, now.Unix())
-	entry := baseEntry
-	dest := p.fs.PathJoin(quarRoot, entry)
-	for suffix := 1; ; suffix++ {
-		_, err := p.fs.Stat(dest)
-		if errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
-		dest = p.fs.PathJoin(quarRoot, entry)
-	}
-	if err := p.fs.Rename(p.dir, dest); err != nil {
-		return err
-	}
-	if err := errors.Join(syncVFSDir(p.fs, quarRoot), syncParentDir(p.fs, p.parentDir())); err != nil {
-		return err
-	}
-	slog.Log(context.Background(), level, "statestore: local idem data ahead of the WAL is moved to quarantine", append(attrs, "entry", entry)...)
-
-	// Enforce the quarantine byte cap by keeping newest entries first.
-	names, err := p.fs.List(quarRoot)
-	if err != nil {
-		return err
-	}
-	prefix := p.baseName() + "-"
-	parseOrder := func(n string) (int64, int64) {
-		var tsField, suffixField string
-		if rest, ok := strings.CutPrefix(n, prefix); ok {
-			parts := strings.SplitN(rest, "-", 3)
-			if len(parts) >= 2 {
-				tsField = parts[1]
-			}
-			if len(parts) >= 3 {
-				suffixField = parts[2]
-			}
-		}
-		ts, _ := strconv.ParseInt(tsField, 10, 64)
-		sfx, _ := strconv.ParseInt(suffixField, 10, 64)
-		return ts, sfx
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		aTS, aSfx := parseOrder(a)
-		bTS, bSfx := parseOrder(b)
-		if c := cmp.Compare(bTS, aTS); c != 0 {
-			return c
-		}
-		return cmp.Compare(bSfx, aSfx)
-	})
-	var total int64
-	for _, n := range names {
-		full := p.fs.PathJoin(quarRoot, n)
-		sz := p.dirTotalBytes(full)
-		if total+sz > sys.QuarantineMaxBytes {
-			if err := p.fs.RemoveAll(full); err != nil {
-				return err
-			}
-			continue
-		}
-		total += sz
-	}
-	return syncVFSDir(p.fs, quarRoot)
+	return p.mgr.Quarantine(p.dir, lsn, now, level, attrs...)
 }
 
 func (p *idemPebbleBackend) closeDBLocked() error {
@@ -912,26 +701,15 @@ func (p *idemPebbleBackend) closeDBLocked() error {
 }
 
 func (p *idemPebbleBackend) close() error {
-	p.snapMu.Lock()
-	pins := p.pins
-	p.pins = nil
-	p.pinsByID = nil
-	installDir := p.installDir
-	p.installActive = false
-	p.installDir = ""
-	p.snapMu.Unlock()
-	p.installing.Store(false)
-
-	for _, pin := range pins {
-		_ = p.fs.RemoveAll(pin.dir)
-	}
-	if installDir != "" {
-		_ = p.fs.RemoveAll(installDir)
-	}
+	p.instanceID.Store(0)
 
 	p.writeMu.Lock()
 	err := p.closeDBLocked()
 	p.writeMu.Unlock()
+
+	if mgrErr := p.mgr.Close(); mgrErr != nil && err == nil {
+		err = mgrErr
+	}
 
 	if p.ownedCache != nil {
 		p.ownedCache.Unref()
@@ -946,8 +724,7 @@ func (p *idemPebbleBackend) close() error {
 
 // startPebbleOverlayFlusher starts a single background worker goroutine that
 // drains committed overlay entries into Pebble's memtable when signaled by
-// maybePersistOverlay, keeping hot client/follower apply paths lock-free and
-// free of disk I/O.
+// maybePersistOverlay, keeping hot client/follower apply paths free of disk I/O.
 func (s *IdemStore) startPebbleOverlayFlusher() {
 	p := s.pebble
 	if p == nil {
@@ -964,26 +741,24 @@ func (s *IdemStore) startPebbleOverlayFlusher() {
 				return
 			case <-p.flushWake:
 				for {
-					if s.closed.Load() {
+					if s.rt.Closed() {
 						return
 					}
-					if s.fenced.Load() || s.needsCatchup.Load() || p.installing.Load() {
+					if s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.UnhealthyError() != nil {
 						break
 					}
 					before := s.overlayCount.Load()
 					if before < int64(p.overlayMaxItems) {
 						break
 					}
-					if s.wal != nil && s.committedLSN.Load() <= p.appliedMemLSN.Load() {
+					if s.wal != nil && s.rt.AppliedLSN() <= p.appliedMemLSN.Load() {
 						break
 					}
 					if _, err := s.persistCommitted(false, false, false); err != nil {
-						// persistCommitted records errors and emits rate-limited
-						// warnings via p.recordPersistErr.
 						break
 					}
 					// Stop if the drain made no progress (e.g. entries are
-					// uncommitted or pinned by an active SnapshotUpTo).
+					// pinned by an active SnapshotUpTo).
 					if s.overlayCount.Load() >= before {
 						break
 					}
@@ -1000,11 +775,17 @@ func (s *IdemStore) PersistCommitted() error {
 	if s.pebble == nil {
 		return nil
 	}
-	if s.closed.Load() {
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
-	if s.fenced.Load() || s.needsCatchup.Load() {
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() {
 		return nil
+	}
+	if err := s.drainCommittedToApplied(context.Background(), s.rt.CommittedLSN()); err != nil {
+		return mapIdemShardErr(err)
 	}
 	_, err := s.persistCommitted(false, false, true)
 	return err
@@ -1012,17 +793,16 @@ func (s *IdemStore) PersistCommitted() error {
 
 func (s *IdemStore) maybePersistOverlay() {
 	p := s.pebble
-	if p == nil || p.flushWake == nil || s.closed.Load() || s.fenced.Load() || s.needsCatchup.Load() || p.installing.Load() {
+	if p == nil || p.flushWake == nil || s.rt == nil ||
+		s.rt.Closed() || s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.UnhealthyError() != nil {
 		return
 	}
 	if s.overlayCount.Load() < int64(p.overlayMaxItems) {
 		return
 	}
-	if s.wal != nil && s.committedLSN.Load() <= p.appliedMemLSN.Load() {
+	if s.wal != nil && s.rt.AppliedLSN() <= p.appliedMemLSN.Load() {
 		return
 	}
-	// Non-blocking wakeup of the background overlay flusher so replication ACKs
-	// and client writes never stall on reclaimMu, WAL sync, or Pebble I/O.
 	select {
 	case p.flushWake <- struct{}{}:
 	default:
@@ -1052,94 +832,131 @@ func (s *IdemStore) resolveWALMetaAtLSN(targetLSN, durableLSN, tipTerm, tipHash 
 	return term, prefixHash, nil
 }
 
-// persistCommitted writes committed overlay entries up to safeLSN into Pebble,
-// evicts persisted overlay entries, optionally flushes Pebble SSTs to disk
-// (when syncFlush is true), and optionally advances the WAL coordinator
-// checkpoint.
+// persistCommitted drains committed overlay entries into Pebble, optionally
+// flushing SSTs to disk (syncFlush) and optionally advancing the WAL reclaim
+// floor (updateWALCheckpoint). All WAL commit persistence and checkpoint floor
+// updates execute inside shard.Runtime.
 func (s *IdemStore) persistCommitted(allowFenced bool, updateWALCheckpoint bool, syncFlush bool) (uint64, error) {
 	p := s.pebble
 	if p == nil {
 		return 0, nil
 	}
-
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-
-	lsn, err := s.persistCommittedReclaimLocked(allowFenced, updateWALCheckpoint, syncFlush)
-	if err != nil {
-		p.recordPersistErr(err)
-	} else {
-		p.clearPersistErr()
-	}
-	return lsn, err
-}
-
-// persistCommittedReclaimLocked implements persistCommitted while caller holds
-// reclaimMu (and MUST NOT hold applyMu).
-//
-// applyMu is only held briefly at entry (to snapshot WAL/commit watermarks and
-// reset generations) and at exit after syncFlush (to update lastSnapLSN and
-// the WAL checkpoint). WAL metadata lookups, PersistCommittedLSN, Pebble batch
-// writes, and db.Flush all execute without applyMu or stripe locks so follower
-// replication applies and client claims never stall on disk or Pebble I/O.
-func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALCheckpoint bool, syncFlush bool) (uint64, error) {
-	p := s.pebble
-
-	var (
-		walResetGen   uint64
-		coordResetGen uint64
-		term          uint64
-		durableLSN    uint64
-		prefixHash    uint64
-		safeLSN       uint64
-	)
-
-	s.applyMu.Lock()
-	if s.closed.Load() {
-		s.applyMu.Unlock()
+	if s.rt.Closed() {
 		return 0, engine.ErrEngineClosed
 	}
-	if s.needsCatchup.Load() {
-		if updateWALCheckpoint {
-			s.releaseWALForNeedsCatchupLocked()
+	if err := s.rt.UnhealthyError(); err != nil {
+		return p.persistedLSN.Load(), err
+	}
+
+	if updateWALCheckpoint {
+		if err := s.ReclaimWALContext(context.Background()); err != nil {
+			p.recordPersistErr(err)
+			return p.persistedLSN.Load(), err
 		}
-		s.applyMu.Unlock()
+		p.clearPersistErr()
 		return p.persistedLSN.Load(), nil
 	}
-	if p.installing.Load() || (!allowFenced && s.fenced.Load()) {
-		s.applyMu.Unlock()
-		return p.persistedLSN.Load(), nil
-	}
-	s.ensureWALRegistered()
-	if s.wal != nil {
-		walResetGen = s.wal.ShardResetGen(s.shardID)
-		if s.walCoord != nil {
-			coordResetGen = s.walCoord.ShardResetGen(s.shardID)
-		}
-		term, durableLSN, _, prefixHash = s.WALState()
-		safeLSN = min(durableLSN, s.appliedLSN.Load(), s.committedLSN.Load())
-		if pMin := s.pendingMinLSN.Load(); pMin > 0 {
-			if capLSN := pMin - 1; capLSN < safeLSN {
-				safeLSN = capLSN
+
+	if syncFlush && !allowFenced {
+		if s.wal != nil {
+			if target := min(s.rt.AppliedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN()); target > 0 {
+				if err := s.rt.PersistCommit(target); err != nil {
+					p.recordPersistErr(err)
+					return p.persistedLSN.Load(), mapIdemShardErr(err)
+				}
 			}
 		}
-		safeLSN = s.versionPruneCutoff(safeLSN)
-	} else {
-		term = s.term.Load()
+		var (
+			persisted uint64
+			drainErr  error
+		)
+		err := s.rt.WithReclaim(func() error {
+			upTo := min(s.rt.AppliedLSN(), s.rt.PersistedCommittedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN())
+			persisted, drainErr = s.drainOverlayToPebbleReclaimLocked(upTo, false, true)
+			if drainErr == nil && persisted > 0 {
+				s.rt.AdvanceCheckpointLSN(persisted)
+			}
+			return drainErr
+		})
+		if err != nil {
+			p.recordPersistErr(err)
+			s.rt.RecordEngineOpError(err)
+			return p.persistedLSN.Load(), mapIdemShardErr(err)
+		}
+		p.clearPersistErr()
+		return persisted, nil
 	}
-	s.applyMu.Unlock()
+
+	// Non-flushing background overlay drain or allowFenced snapshot flush:
+	// persist committed watermark in wal.ckpt via shard.Runtime BEFORE writing
+	// records into Pebble so Pebble never holds entries above wal.CommittedLSN.
+	if s.wal != nil {
+		if target := min(s.rt.AppliedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN()); target > s.rt.PersistedCommittedLSN() {
+			if err := s.rt.PersistCommit(target); err != nil {
+				p.recordPersistErr(err)
+				return p.persistedLSN.Load(), mapIdemShardErr(err)
+			}
+		}
+	}
+
+	var persisted uint64
+	err := s.rt.WithReclaim(func() error {
+		upTo := min(s.rt.AppliedLSN(), s.rt.PersistedCommittedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN())
+		var drainErr error
+		persisted, drainErr = s.drainOverlayToPebbleReclaimLocked(upTo, allowFenced, syncFlush)
+		if drainErr == nil && syncFlush && persisted > 0 {
+			s.rt.AdvanceCheckpointLSN(persisted)
+		}
+		return drainErr
+	})
+	if err != nil {
+		p.recordPersistErr(err)
+		s.rt.RecordEngineOpError(err)
+		return p.persistedLSN.Load(), mapIdemShardErr(err)
+	}
+	p.clearPersistErr()
+	return persisted, nil
+}
+
+// drainOverlayToPebbleReclaimLocked drains committed overlay entries through
+// upTo into Pebble, optionally flushes SSTs to disk (syncFlush), and evicts
+// drained entries from the stripe overlay. Caller must hold Runtime.reclaimMu.
+func (s *IdemStore) drainOverlayToPebbleReclaimLocked(upTo uint64, allowFenced bool, syncFlush bool) (uint64, error) {
+	p := s.pebble
+	if s.rt.Closed() {
+		return 0, engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return p.persistedLSN.Load(), err
+	}
+	if s.rt.NeedsCatchup() || s.rt.Installing() || (!allowFenced && s.rt.Fenced()) {
+		return p.persistedLSN.Load(), nil
+	}
+
+	snapResetGen := s.rt.ResetGen()
+	var walResetGen uint64
+	if s.wal != nil {
+		walResetGen = s.wal.ShardResetGen(s.shardID)
+	}
+	term, durableLSN, _, prefixHash := s.WALState()
+
+	var safeLSN uint64
+	if s.wal != nil {
+		safeLSN = min(upTo, durableLSN, s.rt.AppliedLSN(), s.rt.CommittedLSN(), s.rt.PersistedCommittedLSN())
+		safeLSN = s.versionPruneCutoff(safeLSN)
+	}
 
 	isStale := func() bool {
-		if s.closed.Load() || p.installing.Load() || s.needsCatchup.Load() {
+		if s.rt.Closed() || s.rt.Installing() || s.rt.NeedsCatchup() {
 			return true
 		}
-		if !allowFenced && s.fenced.Load() {
+		if !allowFenced && s.rt.Fenced() {
+			return true
+		}
+		if s.rt.ResetGen() != snapResetGen {
 			return true
 		}
 		if s.wal != nil && s.wal.ShardResetGen(s.shardID) != walResetGen {
-			return true
-		}
-		if s.walCoord != nil && s.walCoord.ShardResetGen(s.shardID) != coordResetGen {
 			return true
 		}
 		return false
@@ -1151,11 +968,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 	if !advanceMeta && s.overlayCount.Load() == 0 {
 		needFlush := syncFlush && (curMemLSN > p.persistedLSN.Load() || p.dirtyMem.Load())
 		if !needFlush {
-			persisted := p.persistedLSN.Load()
-			if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 && !isStale() {
-				s.walCoord.UpdateCheckpointGuarded(s.shardID, persisted+1, coordResetGen)
-			}
-			return persisted, nil
+			return p.persistedLSN.Load(), nil
 		}
 	}
 
@@ -1167,29 +980,13 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 			return p.persistedLSN.Load(), err
 		}
 		if isStale() {
-			if s.closed.Load() {
+			if s.rt.Closed() {
 				return p.persistedLSN.Load(), engine.ErrEngineClosed
 			}
 			return p.persistedLSN.Load(), nil
 		}
-		if safeLSN > 0 {
-			// Persist committed watermark in wal.ckpt BEFORE applying to Pebble
-			// so Pebble never contains records above wal.CommittedLSN.
-			if err := s.wal.PersistCommittedLSN(s.shardID, safeLSN); err != nil {
-				return p.persistedLSN.Load(), err
-			}
-		}
 	}
 
-	// Drain each stripe without holding applyMu or holding st.mu across Pebble
-	// writes:
-	//   1. Snapshot committed overlay entries under a brief st.mu.RLock() along
-	//      with st.pebbleDelGen.
-	//   2. Apply to Pebble in bounded chunks under p.writeMu -> p.dbMu.RLock(),
-	//      re-checking st.pebbleDelGen before each chunk so a concurrent
-	//      TombstoneWithRunID deletion can never be overwritten by a stale
-	//      pre-delete copy (SweepExpired is already serialized by reclaimMu).
-	//   3. Evict only unchanged committed entries under a brief st.mu.Lock().
 	var (
 		wroteAny    bool
 		stripeLive  []idemSnapItem
@@ -1199,7 +996,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		st := &s.stripes[i]
 		for {
 			if isStale() {
-				if s.closed.Load() {
+				if s.rt.Closed() {
 					return p.persistedLSN.Load(), engine.ErrEngineClosed
 				}
 				return p.persistedLSN.Load(), nil
@@ -1242,7 +1039,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 			retryStripe := false
 			for off := 0; off < len(stripeLive); off += idemPebbleFlushChunkSize {
 				if isStale() {
-					if s.closed.Load() {
+					if s.rt.Closed() {
 						return p.persistedLSN.Load(), engine.ErrEngineClosed
 					}
 					return p.persistedLSN.Load(), nil
@@ -1265,6 +1062,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 				applyErr := applyOverlayBatchToDB(p.db, chunk, false, 0, 0, 0)
 				if applyErr == nil {
 					p.dirtyMem.Store(true)
+					p.hasPrimaryKeys.Store(true)
 				}
 				p.dbMu.RUnlock()
 				p.writeMu.Unlock()
@@ -1277,9 +1075,6 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 				continue
 			}
 
-			// Re-check snapFloor and entry identity under st.mu.Lock() so any
-			// concurrent SnapshotUpTo or newer overwrite on the same key is
-			// preserved in the overlay.
 			if len(stripeEvict) > 0 {
 				st.mu.Lock()
 				pruneLSN = s.versionPruneCutoff(safeLSN)
@@ -1313,7 +1108,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 
 	if advanceMeta {
 		if isStale() {
-			if s.closed.Load() {
+			if s.rt.Closed() {
 				return p.persistedLSN.Load(), engine.ErrEngineClosed
 			}
 			return p.persistedLSN.Load(), nil
@@ -1341,17 +1136,12 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 
 	needFlush := syncFlush && (wroteAny || advanceMeta || p.appliedMemLSN.Load() > p.persistedLSN.Load() || p.dirtyMem.Load())
 	if !needFlush {
-		persisted := p.persistedLSN.Load()
-		if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 && !isStale() {
-			s.walCoord.UpdateCheckpointGuarded(s.shardID, persisted+1, coordResetGen)
+		if bgErr := p.backgroundError(); bgErr != nil {
+			return p.persistedLSN.Load(), bgErr
 		}
-		return persisted, nil
+		return p.persistedLSN.Load(), nil
 	}
 
-	// Capture the memtable watermark BEFORE calling db.Flush() so concurrent
-	// writes after Flush() are never falsely marked persisted, and term/hash
-	// stay aligned even when the metadata was written by an earlier
-	// non-flushing overlay drain.
 	targetFlushLSN := p.appliedMemLSN.Load()
 	targetFlushTerm := p.appliedMemTerm.Load()
 	targetFlushHash := p.appliedMemHash.Load()
@@ -1369,35 +1159,25 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		p.dirtyMem.Store(true)
 		return p.persistedLSN.Load(), flushErr
 	}
+	if bgErr := p.backgroundError(); bgErr != nil {
+		p.dirtyMem.Store(true)
+		return p.persistedLSN.Load(), bgErr
+	}
 
-	// Record durable flushed watermark (reclaimMu serializes all flushes).
 	if targetFlushLSN > p.persistedLSN.Load() {
 		p.persistedTerm.Store(targetFlushTerm)
 		p.persistedHash.Store(targetFlushHash)
 		p.persistedLSN.Store(targetFlushLSN)
 	}
-
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return p.persistedLSN.Load(), engine.ErrEngineClosed
-	}
 	if targetFlushLSN > s.lastSnapLSN {
 		s.lastSnapLSN = targetFlushLSN
-	}
-	if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && !isStale() {
-		if targetFlushLSN > 0 {
-			s.walCoord.UpdateCheckpointGuarded(s.shardID, targetFlushLSN+1, coordResetGen)
-		}
 	}
 	return p.persistedLSN.Load(), nil
 }
 
 // applyOverlayBatchToDB writes live items and optionally updates the
 // applied_lsn meta key in a single Pebble batch against db without issuing
-// per-key point reads. Stale expiry index entries from earlier versions of an
-// updated key are cleaned up lazily by sweepPebbleExpired, which verifies the
-// primary key's current expiresAtMS before deleting.
+// per-key point reads.
 func applyOverlayBatchToDB(
 	db *pebble.DB,
 	liveItems []idemSnapItem,
@@ -1495,22 +1275,27 @@ type idemExpiryCand struct {
 
 // sweepPebbleExpired range-scans Pebble's [0x01][..cutoffMS] expiry index in
 // O(expired) time, bounded by maxKeys scanned candidates, maxDur wall-clock
-// budget, and ctx cancellation. It persists a cursor across passes so large
-// expiration backlogs drain incrementally without holding reclaimMu long enough
-// to starve overlay flushing or Node.ReclaimSharedWAL(). For every candidate,
-// it verifies under the stripe lock + Pebble writeMu that the key is absent
-// from the overlay and that Pebble's primary key still has
-// expiresAtMS <= cutoffMS before deleting.
+// budget, and ctx cancellation. Caller holds Runtime.reclaimMu.
 func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxKeys int, maxDur time.Duration) (int, error) {
+	removed, _, err := s.sweepPebbleExpiredWithRemaining(ctx, cutoffMS, maxKeys, maxDur)
+	return removed, err
+}
+
+// sweepPebbleExpiredWithRemaining performs the bounded expiry-index sweep and
+// reports hasRemaining=true whenever the scan observed an unexpired expiry-index
+// entry or stopped early on a budget or time cap, so callers can avoid an extra
+// primary-key iterator walk over newly written tombstones. Caller holds
+// Runtime.reclaimMu.
+func (s *IdemStore) sweepPebbleExpiredWithRemaining(ctx context.Context, cutoffMS int64, maxKeys int, maxDur time.Duration) (removed int, hasRemaining bool, err error) {
 	p := s.pebble
-	if p == nil || p.installing.Load() || s.closed.Load() {
-		return 0, nil
+	if p == nil || s.rt.Installing() || s.rt.Closed() {
+		return 0, false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, contextCauseOrErr(ctx)
+		return 0, true, contextCauseOrErr(ctx)
 	}
 	if maxKeys <= 0 {
 		maxKeys = defaultIdemSweepBatchLimit
@@ -1520,6 +1305,7 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 	}
 
 	upperBound := encodeIdemExpiryUpperBound(cutoffMS)
+	expiryEnd := []byte{idemPebblePrefixMeta}
 	seekKey := []byte{idemPebblePrefixExpiry}
 	if len(p.sweepCursor) > 0 && bytes.Compare(p.sweepCursor, upperBound) < 0 {
 		seekKey = p.sweepCursor
@@ -1527,40 +1313,44 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 	clk := p.clock
 	startMono := clk.MonoNow()
 	scanned := 0
-	removed := 0
 
 	for scanned < maxKeys {
 		if err := ctx.Err(); err != nil {
-			return removed, contextCauseOrErr(ctx)
+			return removed, true, contextCauseOrErr(ctx)
 		}
 		if scanned > 0 && clk.MonoNow()-startMono >= maxDur {
-			return removed, nil
+			return removed, true, nil
 		}
-		if s.closed.Load() || s.fenced.Load() || p.installing.Load() {
-			return removed, nil
+		if s.rt.Closed() || s.rt.Fenced() || s.rt.Installing() {
+			return removed, true, nil
 		}
 
 		chunkLimit := min(idemPebbleSweepChunkSize, maxKeys-scanned)
 		var (
-			cands       []idemExpiryCand
-			nextSeekKey []byte
-			rawScanned  int
+			cands        []idemExpiryCand
+			nextSeekKey  []byte
+			rawScanned   int
+			sawUnexpired bool
 		)
 		p.dbMu.RLock()
 		if p.db == nil {
 			p.dbMu.RUnlock()
-			return removed, nil
+			return removed, true, nil
 		}
-		iter, err := p.db.NewIter(&pebble.IterOptions{
+		iter, iterOpenErr := p.db.NewIter(&pebble.IterOptions{
 			LowerBound: seekKey,
-			UpperBound: upperBound,
+			UpperBound: expiryEnd,
 		})
-		if err != nil {
+		if iterOpenErr != nil {
 			p.dbMu.RUnlock()
-			return removed, err
+			return removed, true, iterOpenErr
 		}
 		for valid := iter.First(); valid && rawScanned < chunkLimit; valid = iter.Next() {
 			raw := iter.Key()
+			if bytes.Compare(raw, upperBound) >= 0 {
+				sawUnexpired = true
+				break
+			}
 			rawCopy := make([]byte, len(raw))
 			copy(rawCopy, raw)
 			expMS, acct, key, ok := decodeIdemExpiryKey(rawCopy)
@@ -1578,12 +1368,12 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 		_ = iter.Close()
 		p.dbMu.RUnlock()
 		if iterErr != nil {
-			return removed, iterErr
+			return removed, true, iterErr
 		}
 
 		if rawScanned == 0 {
 			p.sweepCursor = nil
-			break
+			return removed, sawUnexpired, nil
 		}
 		scanned += rawScanned
 
@@ -1608,8 +1398,6 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 				batch := p.db.NewBatch()
 				batchRemoved := 0
 				for _, c := range b {
-					// Overlay always holds newer state than Pebble; skip so
-					// sweep never deletes or races with a newer overlay write.
 					if _, inOverlay := st.entries[c.mk]; inOverlay {
 						continue
 					}
@@ -1618,13 +1406,10 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 						continue
 					}
 					if !found {
-						// Orphan expiry index entry; clean up silently.
 						_ = batch.Delete(c.rawIndexKey, nil)
 						continue
 					}
 					if curEnt.expiresAtMS != c.indexExpMS || curEnt.expiresAtMS > cutoffMS {
-						// Stale expiry index entry from an earlier claim; clean
-						// up the stale index key without touching the live primary.
 						_ = batch.Delete(c.rawIndexKey, nil)
 						continue
 					}
@@ -1648,45 +1433,27 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 			st.mu.Unlock()
 			if applyErr != nil {
 				p.recordPersistErr(applyErr)
-				return removed, applyErr
+				return removed, true, applyErr
 			}
 		}
 
+		if sawUnexpired {
+			p.sweepCursor = nil
+			return removed, true, nil
+		}
 		if rawScanned < chunkLimit {
 			p.sweepCursor = nil
-			break
+			return removed, false, nil
 		}
 		seekKey = append(nextSeekKey, 0x00)
 		p.sweepCursor = seekKey
 	}
-	return removed, nil
+	return removed, true, nil
 }
 
 // -----------------------------------------------------------------------------
-// Pebble startup recovery, rebuildFromWAL, Restore, and WipeDiskSnapshot
+// Pebble quarantine, restore staging, and snapshot export helpers
 // -----------------------------------------------------------------------------
-
-func (s *IdemStore) openAndRecoverPebble() error {
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	return s.recoverPebbleLocked(0, false, true)
-}
-
-func (s *IdemStore) rebuildFromWALPebble(maxLSN uint64, bounded bool) error {
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	return s.recoverPebbleLocked(maxLSN, bounded, false)
-}
 
 func (s *IdemStore) quarantinePebbleLocked(markerLSN, walLSN uint64, bounded bool) error {
 	level, cause := slog.LevelError, "wal_lost_or_damaged"
@@ -1701,58 +1468,8 @@ func (s *IdemStore) quarantinePebbleLocked(markerLSN, walLSN uint64, bounded boo
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", markerLSN, "wal_durable_lsn", walLSN)
 }
 
-func (s *IdemStore) resetPebbleToEmptyLocked() error {
-	p := s.pebble
-	if s.wal != nil {
-		if err := s.wal.AppendShardReset(s.shardID, 0, 0, 0); err != nil {
-			return err
-		}
-	}
-	if s.walCoord != nil {
-		s.walCoord.ResetShardCheckpoint(s.shardID, 0)
-	}
-
-	p.writeMu.Lock()
-	if err := p.closeDBLocked(); err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	if err := p.wipeLocal(); err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	db, term, lsn, hash, err := p.openDB(false)
-	if err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	p.dbMu.Lock()
-	p.db = db
-	p.dbMu.Unlock()
-	p.setMetaState(term, lsn, hash)
-	p.writeMu.Unlock()
-
-	p.sweepCursor = nil
-	s.clearAllStripes()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-	s.lastSnapLSN = 0
-	s.term.Store(0)
-	s.appliedLSN.Store(0)
-	s.committedLSN.Store(0)
-	return nil
-}
-
 func (s *IdemStore) handleMarkedPebbleStartupLocked() error {
 	p := s.pebble
-	p.writeMu.Lock()
-	if err := p.closeDBLocked(); err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	p.writeMu.Unlock()
-
 	hasData, err := p.hasLocalData()
 	if err != nil {
 		return err
@@ -1775,332 +1492,75 @@ func (s *IdemStore) handleMarkedPebbleStartupLocked() error {
 	return p.wipeLocal()
 }
 
-// recoverPebbleLocked handles both initial open (initialOpen=true) and
-// RebuildFromWAL / RebuildFromWALAll (initialOpen=false) for Pebble-backed
-// IdemStore. Caller must hold reclaimMu and applyMu.
-func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen bool) error {
+// stagePebbleRestoreLocked populates and flushes a replacement Pebble DB inside
+// the active pebblesnap install staging directory so IdemStore.Restore can
+// complete through shard.Runtime.ResetFromSnapshot.
+func (s *IdemStore) stagePebbleRestoreLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64) error {
 	p := s.pebble
-
-	if initialOpen || !bounded {
-		marked, err := p.hasInstallMarker()
-		if err != nil {
-			return err
-		}
-		if marked {
-			s.latchNeedsCatchupAndFence()
-			if err := s.handleMarkedPebbleStartupLocked(); err != nil {
-				return err
-			}
-			return s.resetPebbleToEmptyLocked()
-		}
-	}
-
-	// Ensure Pebble DB is open.
-	// Track two distinct LSNs:
-	//   - diskLSN: durable SST watermark on disk (safe for lastSnapLSN and WAL
-	//     checkpoint advancement because DisableWAL: true means memtable-only
-	//     writes are lost on process crash).
-	//   - memLSN:  in-process memtable + SST watermark (used as the in-process
-	//     WAL replay floor so RebuildFromWAL does not re-apply records already
-	//     present in Pebble's memtable).
-	var (
-		memTerm uint64
-		memLSN  uint64
-		diskLSN uint64
-	)
-	p.writeMu.Lock()
-	p.dbMu.RLock()
-	needOpen := p.db == nil
-	p.dbMu.RUnlock()
-	if needOpen {
-		db, t, l, h, err := p.openDB(false)
-		if err != nil {
-			p.writeMu.Unlock()
-			return err
-		}
-		p.dbMu.Lock()
-		p.db = db
-		p.dbMu.Unlock()
-		p.setMetaState(t, l, h)
-		memTerm, memLSN, diskLSN = t, l, l
-	} else {
-		diskLSN = p.persistedLSN.Load()
-		memLSN = max(diskLSN, p.appliedMemLSN.Load())
-		memTerm = max(p.persistedTerm.Load(), p.appliedMemTerm.Load())
-	}
-	p.writeMu.Unlock()
-
-	if s.wal == nil {
-		s.clearAllStripes()
-		clear(s.pendingReplicated)
-		s.pendingReplicated = nil
-		s.pendingMinLSN.Store(0)
-		s.lastSnapLSN = diskLSN
-		if memTerm > s.term.Load() {
-			s.term.Store(memTerm)
-		}
-		s.appliedLSN.Store(memLSN)
-		s.committedLSN.Store(memLSN)
-		return nil
-	}
-
-	if err := s.wal.Flush(); err != nil {
-		return err
-	}
-	walSt, _ := s.wal.ShardState(s.shardID)
-
-	if memLSN > walSt.DurableLSN {
-		if err := s.beginSnapshotInstall(); err != nil {
-			return err
-		}
-		p.writeMu.Lock()
-		closeErr := p.closeDBLocked()
-		p.writeMu.Unlock()
-		if closeErr != nil {
-			return closeErr
-		}
-		if err := s.quarantinePebbleLocked(memLSN, walSt.DurableLSN, bounded); err != nil {
-			return err
-		}
-		if err := s.resetPebbleToEmptyLocked(); err != nil {
-			return err
-		}
-		if bounded {
-			return fmt.Errorf("%w: idempotency pebble lsn %d exceeds wal lsn %d", ErrNeedCatchup, memLSN, walSt.DurableLSN)
-		}
-		return nil
-	}
-
-	rst, hasRst := s.wal.ShardResetAnchor(s.shardID)
-	ckpt := s.wal.Checkpoint(s.shardID)
-	if (hasRst && rst.LSN > 0 && memLSN < rst.LSN) ||
-		(ckpt > 1 && memLSN+1 < ckpt) {
-		if err := s.beginSnapshotInstall(); err != nil {
-			return err
-		}
-		p.writeMu.Lock()
-		closeErr := p.closeDBLocked()
-		p.writeMu.Unlock()
-		if closeErr != nil {
-			return closeErr
-		}
-		if memLSN > 0 {
-			if err := s.quarantinePebbleLocked(memLSN, walSt.DurableLSN, bounded); err != nil {
-				return err
-			}
-		}
-		if err := s.resetPebbleToEmptyLocked(); err != nil {
-			return err
-		}
-		if bounded {
-			return fmt.Errorf("%w: idempotency pebble lsn %d behind wal baseline (reset=%d ckpt=%d)", ErrNeedCatchup, memLSN, rst.LSN, ckpt)
-		}
-		return nil
-	}
-
-	if bounded && memLSN > maxLSN {
-		mErr := p.writeInstallMarker()
-		s.latchNeedsCatchupAndFence()
-		if mErr != nil {
-			return errors.Join(fmt.Errorf("%w: idempotency pebble lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, memLSN, maxLSN), mErr)
-		}
-		return fmt.Errorf("%w: idempotency pebble lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, memLSN, maxLSN)
-	}
-
-	// Clear overlay and replay only WAL records strictly above memLSN.
-	s.clearAllStripes()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-
-	if memTerm > s.term.Load() {
-		s.term.Store(memTerm)
-	}
-	if walSt.LastTerm > s.term.Load() && !bounded {
-		s.term.Store(walSt.LastTerm)
-	}
-	s.lastSnapLSN = diskLSN
-
-	lastLSN := memLSN
-	var replayFrom uint64
-	if memLSN > 0 {
-		replayFrom = memLSN + 1
-	}
-
-	if !bounded || maxLSN > 0 {
-		fromLSN := max(ckpt, replayFrom)
-		if !bounded && s.commitTracking.Load() {
-			s.committedLSN.Store(max(memLSN, s.wal.CommittedLSN(s.shardID)))
-		}
-		if !bounded || fromLSN <= maxLSN {
-			err := s.wal.ReplayShardRange(s.shardID, fromLSN, maxLSN, func(rec wal.Record) error {
-				if rec.LSN > lastLSN {
-					lastLSN = rec.LSN
-				}
-				return s.applyRecordMemory(rec)
-			})
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	if bounded {
-		s.appliedLSN.Store(maxLSN)
-		s.committedLSN.Store(min(s.committedLSN.Load(), maxLSN))
-	} else {
-		endLSN := max(lastLSN, s.DurableLSN())
-		s.appliedLSN.Store(endLSN)
-		if s.commitTracking.Load() {
-			initCommit := s.wal.CommittedLSN(s.shardID)
-			if ckpt > 0 && ckpt-1 > initCommit {
-				initCommit = ckpt - 1
-			}
-			if memLSN > initCommit {
-				initCommit = memLSN
-			}
-			if initCommit > endLSN {
-				initCommit = endLSN
-			}
-			s.committedLSN.Store(initCommit)
-			if initCommit > 0 {
-				s.wal.RecordCommittedLSN(s.shardID, initCommit)
-			}
-		} else {
-			s.committedLSN.Store(lastLSN)
-		}
-		// Only advance the WAL coordinator checkpoint up to diskLSN (what is
-		// actually fsynced in Pebble SSTs), never past volatile memtable state.
-		if s.walCoord != nil && diskLSN > 0 {
-			s.walCoord.UpdateCheckpoint(s.shardID, diskLSN+1)
-		}
-	}
-	if s.getReadCommitWaiter() != nil || s.getReplicationHook() != nil {
-		s.commitTracking.Store(true)
-	}
-	return nil
-}
-
-// installSnapshotPebbleLocked handles Restore() when Pebble backend is active.
-// Caller must hold reclaimMu and applyMu.
-func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64) error {
-	p := s.pebble
-	if err := s.beginSnapshotInstall(); err != nil {
-		return err
-	}
-
-	// Build, populate, and flush the replacement Pebble DB BEFORE publishing
-	// p.db so concurrent readers never observe a half-populated database.
-	p.writeMu.Lock()
-	if err := p.closeDBLocked(); err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	if err := p.wipeLocal(); err != nil {
-		p.writeMu.Unlock()
-		return err
-	}
-	db, _, _, _, err := p.openDB(false)
+	installDir := p.installDirPath()
+	db, err := pebble.Open(installDir, p.pebbleOptions(false))
 	if err != nil {
-		p.writeMu.Unlock()
-		return err
+		return fmt.Errorf("cluster: open idem pebble restore staging %s: %w", installDir, err)
 	}
 	applyErr := applyOverlayBatchToDB(db, items, snapLSN > 0 || term > 0 || prefixHash > 0, term, snapLSN, prefixHash)
 	var flushErr error
 	if applyErr == nil {
 		flushErr = db.Flush()
 	}
-	p.writeMu.Unlock()
+	closeErr := db.Close()
 	if applyErr != nil {
-		_ = db.Close()
 		return applyErr
 	}
 	if flushErr != nil {
-		_ = db.Close()
 		return flushErr
 	}
-
-	s.stageMu.Lock()
-	s.ensureWALRegistered()
-	if s.wal != nil {
-		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
-			s.stageMu.Unlock()
-			_ = db.Close()
-			return err
+	if closeErr != nil {
+		return closeErr
+	}
+	names, err := p.fs.List(installDir)
+	if err != nil {
+		return fmt.Errorf("cluster: list idem pebble restore staging %s: %w", installDir, err)
+	}
+	var crcBuf [64 << 10]byte
+	for _, name := range names {
+		if name == "LOCK" {
+			continue
 		}
-		if snapLSN > 0 {
-			if err := s.wal.PersistCommittedLSN(s.shardID, snapLSN); err != nil {
-				s.stageMu.Unlock()
-				_ = db.Close()
-				return err
-			}
+		f, openErr := p.fs.Open(p.fs.PathJoin(installDir, name))
+		if openErr != nil {
+			return fmt.Errorf("cluster: open staged restore file %q: %w", name, openErr)
+		}
+		h := crc32.New(idemSnapCRC32Table)
+		_, copyErr := io.CopyBuffer(h, f, crcBuf[:])
+		fCloseErr := f.Close()
+		if copyErr != nil {
+			return fmt.Errorf("cluster: checksum staged restore file %q: %w", name, copyErr)
+		}
+		if fCloseErr != nil {
+			return fmt.Errorf("cluster: close staged restore file %q: %w", name, fCloseErr)
+		}
+		if finErr := p.mgr.FinalizeFile(name, h.Sum32()); finErr != nil {
+			return finErr
 		}
 	}
-	if s.walCoord != nil {
-		if snapLSN > 0 {
-			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
-		} else {
-			s.walCoord.ResetShardCheckpoint(s.shardID, 0)
-		}
-	}
-	s.stageMu.Unlock()
-
-	if err := p.removeInstallMarker(); err != nil {
-		_ = db.Close()
+	if err := pebblesnap.SyncDir(p.fs, installDir); err != nil {
 		return err
 	}
-
-	p.writeMu.Lock()
-	p.dbMu.Lock()
-	oldDB := p.db
-	p.db = db
-	p.dbMu.Unlock()
-	p.setMetaState(term, snapLSN, prefixHash)
-	p.writeMu.Unlock()
-	if oldDB != nil {
-		_ = oldDB.Close()
-	}
-
-	p.sweepCursor = nil
-	s.clearAllStripes()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-	s.lastSnapLSN = snapLSN
-	s.term.Store(term)
-	s.appliedLSN.Store(snapLSN)
-	s.committedLSN.Store(snapLSN)
-	s.needsCatchup.Store(false)
 	return nil
 }
 
 // wipeDiskSnapshotPebbleLocked handles WipeDiskSnapshot() when Pebble backend
-// is active. Caller must hold reclaimMu and applyMu.
+// is active. Caller holds Runtime.reclaimMu.
 func (s *IdemStore) wipeDiskSnapshotPebbleLocked(reopen bool) error {
 	p := s.pebble
 
-	p.snapMu.Lock()
-	pins := p.pins
-	p.pins = nil
-	p.pinsByID = nil
-	installDir := p.installDir
-	p.installActive = false
-	p.installDir = ""
-	p.snapMu.Unlock()
-	p.installing.Store(false)
-	for _, pin := range pins {
-		_ = p.fs.RemoveAll(pin.dir)
-	}
-	if installDir != "" {
-		_ = p.fs.RemoveAll(installDir)
-	}
-
 	p.writeMu.Lock()
 	closeErr := p.closeDBLocked()
+	_ = p.mgr.AbortInstall()
 	wipeErr := p.wipeLocal()
 	markerErr := p.removeInstallMarker()
 	var openErr error
-	if reopen && !s.closed.Load() && closeErr == nil && wipeErr == nil {
+	if reopen && (s.rt == nil || !s.rt.Closed()) && closeErr == nil && wipeErr == nil {
 		var db *pebble.DB
 		db, _, _, _, openErr = p.openDB(false)
 		if openErr == nil {
@@ -2113,8 +1573,8 @@ func (s *IdemStore) wipeDiskSnapshotPebbleLocked(reopen bool) error {
 	p.writeMu.Unlock()
 
 	p.sweepCursor = nil
+	p.hasPrimaryKeys.Store(false)
 	s.lastSnapLSN = 0
-	s.needsCatchup.Store(false)
 	return errors.Join(closeErr, wipeErr, markerErr, openErr)
 }
 

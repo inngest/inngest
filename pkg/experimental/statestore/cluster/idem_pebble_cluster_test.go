@@ -190,8 +190,7 @@ func TestIdemPebbleClusterEndToEnd(t *testing.T) {
 		for _, id := range nodeIDs {
 			idem := nodes[id].IdemStore(sr.ShardID)
 			require.NotNil(t, idem, "node %s missing idem shard %d", id, sr.ShardID)
-			require.True(t, idem.HasFileSnapshot(), "disk-backed node %s shard %d must use Pebble FileSnapshotStore", id, sr.ShardID)
-			require.Equal(t, cluster.IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag())
+			require.Equal(t, cluster.IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag(), "disk-backed node %s shard %d must use Pebble FileSnapshotStore", id, sr.ShardID)
 		}
 	}
 

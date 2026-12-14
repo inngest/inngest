@@ -87,7 +87,7 @@ func (f *faultKVEngine) Close() error {
 type faultKVSnapshotBackend struct {
 	*MemKVSnapshotter
 	wrapEngine    func(kvengine.Engine) kvengine.Engine
-	onPinSnapshot func(inner *MemKVSnapshotter, eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
+	onPinSnapshot func(inner *MemKVSnapshotter, eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error)
 }
 
 func (b *faultKVSnapshotBackend) Open() (kvengine.Engine, error) {
@@ -101,11 +101,11 @@ func (b *faultKVSnapshotBackend) Open() (kvengine.Engine, error) {
 	return eng, nil
 }
 
-func (b *faultKVSnapshotBackend) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (b *faultKVSnapshotBackend) PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	if b.onPinSnapshot != nil {
 		return b.onPinSnapshot(b.MemKVSnapshotter, eng, minSnapLSN)
 	}
-	return b.MemKVSnapshotter.PinSnapshot(eng, minSnapLSN)
+	return b.MemKVSnapshotter.PinSnapshotWithHandle(eng, minSnapLSN)
 }
 
 func (b *faultKVSnapshotBackend) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
@@ -376,8 +376,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 					"engMem":          engMem,
 					"engDisk":         engDisk,
 					"snap":            rec.snap,
+					"snapPinActive":   sh.Runtime().MinActivePinLSN() > 0,
 					"installMarker":   false,
 					"needsCatchup":    sh.NeedsCatchup(),
+					"installPhase":    "none",
 				},
 			})
 
@@ -549,8 +551,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 						"engMem":          engMem,
 						"engDisk":         engDisk,
 						"snap":            rec.snap,
+						"snapPinActive":   sh.Runtime().MinActivePinLSN() > 0,
 						"installMarker":   false,
 						"needsCatchup":    sh.NeedsCatchup(),
+						"installPhase":    "none",
 					},
 				})
 			} else {
@@ -775,14 +779,14 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		okTrace, invErr, reopenErr := runScenario(t, false)
 		require.NoError(t, invErr)
 		require.NoError(t, reopenErr)
-		requireKVPipelineConformHidden(t, everystateBin, "gate_batch_without_marker_control", okTrace, 6)
+		requireKVPipelineConformHidden(t, everystateBin, "gate_batch_without_marker_control", okTrace, kvConformHiddenSteps)
 
 		// Mutated: batch without marker violates EngineEqualsLogPrefix, fails
 		// crash/reopen replay of OpSetMeta, and is rejected by everystate conform.
 		mutTrace, mutInvErr, mutReopenErr := runScenario(t, true)
 		require.Error(t, mutInvErr, "mutated batch without marker must violate marker-vs-state invariant")
 		require.Error(t, mutReopenErr, "reopen replay from stale marker must fail on double-applied OpSetMeta")
-		requireKVPipelineRejected(t, everystateBin, "gate_batch_without_marker_mutated", mutTrace, 6)
+		requireKVPipelineRejected(t, everystateBin, "gate_batch_without_marker_mutated", mutTrace, kvConformHiddenSteps)
 	})
 
 	t.Run("SnapshotAboveCommitPoint", func(t *testing.T) {
@@ -877,26 +881,27 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			_ = shOK.Close()
 			_ = coordOK.Close()
 		}()
-		pinnedLSN, files, unpin, err := shOK.PinSnapshot(1)
+		pinID, pinnedLSN, files, unpin, err := shOK.PinSnapshotWithHandle(1)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), pinnedLSN)
-		snapOK := readKVSpecPinnedSnap(t, kvBackendMem, shOK, files, trackedKey, baseMS)
+		snapOK := readKVSpecPinnedSnap(t, kvBackendMem, shOK, pinID, files, trackedKey, baseMS)
 		require.Len(t, files, 1)
 		bufOK := make([]byte, files[0].Size)
-		nOK, rErr := shOK.ReadSnapshotChunk(files[0].Family, files[0].Name, 0, bufOK)
+		nOK, rErr := shOK.ReadSnapshotChunkForPin(pinID, files[0].Family, files[0].Name, 0, bufOK)
 		if rErr != nil && !errors.Is(rErr, io.EOF) {
-			t.Fatalf("ReadSnapshotChunk: %v", rErr)
+			t.Fatalf("ReadSnapshotChunkForPin: %v", rErr)
 		}
 		require.Equal(t, files[0].Size, int64(nOK))
+		recOK.snap = snapOK
+		recOK.observe(t, ctx, shOK, coordOK, hOK, "ExportSnapshot")
 		unpin()
+		recOK.observe(t, ctx, shOK, coordOK, hOK, "UnpinSnapshot")
 
 		snapEngOK, err := decodeMemEngineSnapshot(bufOK)
 		require.NoError(t, err)
 		defer func() { _ = snapEngOK.Close() }()
 		require.NoError(t, checkSnapMatchesCommitted(t, pinnedLSN, snapEngOK, shOK.CommittedLSN(), coordOK.WAL()))
 
-		recOK.snap = snapOK
-		recOK.observe(t, ctx, shOK, coordOK, hOK, "ExportSnapshot")
 		requireKVPipelineConformHidden(t, everystateBin, "gate_snapshot_above_commit_control", recOK.observations, 6)
 
 		// Mutated: backend PinSnapshot builds a snapshot including uncommitted
@@ -910,16 +915,16 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		)
 		mutBackend := &faultKVSnapshotBackend{
 			MemKVSnapshotter: NewMemKVSnapshotter(nil),
-			onPinSnapshot: func(_ *MemKVSnapshotter, eng kvengine.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
+			onPinSnapshot: func(_ *MemKVSnapshotter, eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 				// Build an isolated copy of the engine with uncommitted LSN 2
 				// applied so we simulate a snapshotter exporting past commitLSN.
 				baseBlob, err := encodeMemEngineSnapshot(eng, eng.AppliedLSN())
 				if err != nil {
-					return 0, nil, nil, err
+					return 0, 0, nil, nil, err
 				}
 				cloneEng, err := decodeMemEngineSnapshot(baseBlob)
 				if err != nil {
-					return 0, nil, nil, err
+					return 0, 0, nil, nil, err
 				}
 				defer func() { _ = cloneEng.Close() }()
 
@@ -927,18 +932,18 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				r := uncommittedRec
 				uncommittedMu.Unlock()
 				if r == nil {
-					return 0, nil, nil, errors.New("missing captured uncommitted record")
+					return 0, 0, nil, nil, errors.New("missing captured uncommitted record")
 				}
 				muts, err := kvengine.DecodeMutations(nil, r.Payload)
 				if err != nil {
-					return 0, nil, nil, err
+					return 0, 0, nil, nil, err
 				}
 				if err := cloneEng.Apply(muts, r.LSN); err != nil {
-					return 0, nil, nil, err
+					return 0, 0, nil, nil, err
 				}
 				badBlob, err := encodeMemEngineSnapshot(cloneEng, r.LSN)
 				if err != nil {
-					return 0, nil, nil, err
+					return 0, 0, nil, nil, err
 				}
 				leakedBlob = badBlob
 				files := []SnapshotFile{{
@@ -946,7 +951,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 					Name:   kvMemSnapFilename,
 					Size:   int64(len(badBlob)),
 				}}
-				return r.LSN, files, func() { unpinCalled.Store(true) }, nil
+				return 1, r.LSN, files, func() { unpinCalled.Store(true) }, nil
 			},
 		}
 
@@ -962,9 +967,9 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			_ = coordMut.Close()
 		}()
 
-		// Guard check: KVShard.PinSnapshot must reject pinnedLSN (2) > CommittedLSN (1)
+		// Guard check: KVShard.PinSnapshotWithHandle must reject pinnedLSN (2) > CommittedLSN (1)
 		// with ErrCatchupAborted and invoke unpin().
-		_, _, _, pinErr := shMut.PinSnapshot(1)
+		_, _, _, _, pinErr := shMut.PinSnapshotWithHandle(1)
 		require.ErrorIs(t, pinErr, ErrCatchupAborted, "KVShard.PinSnapshot must catch snapshot above CommittedLSN")
 		require.True(t, unpinCalled.Load(), "KVShard.PinSnapshot must unpin rejected snapshot")
 		require.NotEmpty(t, leakedBlob)
@@ -3046,8 +3051,10 @@ func initKVConformObs() kvPipelineObs {
 			"engMem":          kvEmptyEng(),
 			"engDisk":         kvEmptyEng(),
 			"snap":            kvEmptySnap(),
+			"snapPinActive":   false,
 			"installMarker":   false,
 			"needsCatchup":    false,
+			"installPhase":    "none",
 		},
 	}
 }
@@ -3092,8 +3099,12 @@ func observeClusterKVShard(
 		"engMem":          engMem,
 		"engDisk":         engDisk,
 		"snap":            rec.snap,
+		"snapPinActive":   sh.Runtime().MinActivePinLSN() > 0,
 		"installMarker":   marked,
 		"needsCatchup":    needsCatchup,
+	}
+	if !sh.Runtime().Installing() {
+		st["installPhase"] = "none"
 	}
 
 	overlayBytes := sh.Table().OverlayBytes()

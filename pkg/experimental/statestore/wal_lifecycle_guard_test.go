@@ -126,23 +126,38 @@ var forbiddenInterfaceWALMethods = map[string]bool{
 	"SealActiveSegment":       true,
 }
 
-// clusterWALOwnerAllowlist lists the explicit non-KV/Queue files in cluster/
-// that legitimately own or manage shared WAL/coordinator infrastructure or the
-// non-migrated Idem shard engine. Every other non-test cluster/*.go file —
-// including kv_shard*.go, queue_shard*.go, follower.go, replicator.go, and any
+// clusterWALOwnerAllowlist lists the explicit non-KV/Queue/Idem files in
+// cluster/ that legitimately own or manage shared WAL/coordinator
+// infrastructure. Every other non-test cluster/*.go file — including
+// kv_shard*.go, queue_shard*.go, idem_*.go, follower.go, replicator.go, and any
 // newly added helper file — is automatically guarded against direct WAL
 // lifecycle calls.
 var clusterWALOwnerAllowlist = map[string]string{
-	"catchup.go":              "snapshot/WAL catchup driver (shared WAL read/reset for Idem catchup)",
-	"debug.go":                "node-level debug endpoint reading NodeWALCoordinator stats",
-	"idem_pebble.go":          "non-migrated Idem Pebble shard engine (owns its WAL lifecycle directly)",
-	"idem_pebble_snapshot.go": "non-migrated Idem Pebble snapshot install (resets WAL/coordinator)",
-	"idem_shard.go":           "non-migrated Idem shard wrapper (owns its WAL lifecycle directly)",
-	"metrics.go":              "node-level metrics collector reading NodeWALCoordinator stats",
-	"node.go":                 "node-level shared WAL and NodeWALCoordinator lifecycle owner",
-	"node_kv.go":              "node-level KV shared-WAL wiring and periodic PersistCommittedAll driver",
-	"node_queue.go":           "node-level Queue shared-WAL wiring passing WAL handle to shard constructor",
-	"replica.go":              "cluster replica actor delegating AppendTermBarrier and reading shared WAL",
+	"catchup.go":    "snapshot/WAL catchup driver (shared WAL read/reset for legacy catchup)",
+	"debug.go":      "node-level debug endpoint reading NodeWALCoordinator stats",
+	"metrics.go":    "node-level metrics collector reading NodeWALCoordinator stats",
+	"node.go":       "node-level shared WAL and NodeWALCoordinator lifecycle owner",
+	"node_queue.go": "node-level Queue shared-WAL wiring passing WAL handle to shard constructor",
+	"replica.go":    "cluster replica actor delegating AppendTermBarrier and reading shared WAL",
+}
+
+// fileWALMethodAllowlist grants narrow, per-method exemptions for guarded
+// cluster/*.go files that perform specific node-wide shared-WAL operations
+// while still forbidding all other WAL/coordinator mutations.
+type fileWALMethodAllowlist struct {
+	walMethods   map[string]bool
+	coordMethods map[string]bool
+}
+
+var clusterFileWALMethodAllowlist = map[string]fileWALMethodAllowlist{
+	"cluster/node_kv.go": {
+		walMethods: map[string]bool{
+			"PersistCommittedAll": true,
+		},
+		coordMethods: map[string]bool{
+			"WAL": true,
+		},
+	},
 }
 
 // TestWALLifecycleGuard enforces Plan 2.11: once KV and Queue are migrated onto
@@ -156,6 +171,11 @@ func TestWALLifecycleGuard(t *testing.T) {
 		matches, err := filepath.Glob(filepath.Join("cluster", name))
 		if err != nil || len(matches) != 1 {
 			t.Errorf("clusterWALOwnerAllowlist entry %q does not match an existing cluster/ file", name)
+		}
+	}
+	for rel := range clusterFileWALMethodAllowlist {
+		if _, err := os.Stat(filepath.FromSlash(rel)); err != nil {
+			t.Errorf("clusterFileWALMethodAllowlist entry %q does not match an existing file: %v", rel, err)
 		}
 	}
 
@@ -566,6 +586,90 @@ func f(w *wal.WAL) {
 		}
 	})
 
+	t.Run("node_kv_narrow_method_allowlist", func(t *testing.T) {
+		const allowedSrc = `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func ok(c *wal.NodeWALCoordinator) {
+	w := c.WAL()
+	_ = w.CommittedLSN(1)
+	_ = w.PersistedCommittedLSN(1)
+	_ = w.PersistCommittedAll()
+}
+`
+		if vs := checkSyntheticWALSource(t, walPkg, "cluster/node_kv.go", allowedSrc); len(vs) != 0 {
+			t.Fatalf("expected zero violations for allowlisted node_kv.go calls, got %v", vs)
+		}
+
+		forbiddenNodeKVCases := []struct {
+			name string
+			src  string
+			want string
+		}{
+			{
+				name: "AppendStaged",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL) { _, _ = w.AppendStaged(wal.Record{}, true) }
+`,
+				want: "AppendStaged",
+			},
+			{
+				name: "AppendShardTruncate",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL) { _ = w.AppendShardTruncate(1, 2, 3, 4) }
+`,
+				want: "AppendShardTruncate",
+			},
+			{
+				name: "ForgetShard",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL) { _ = w.ForgetShard(1) }
+`,
+				want: "ForgetShard",
+			},
+			{
+				name: "WriteCheckpoints",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL) { _ = w.WriteCheckpoints(nil) }
+`,
+				want: "WriteCheckpoints",
+			},
+			{
+				name: "PersistCommittedLSN",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL) { _ = w.PersistCommittedLSN(1, 2) }
+`,
+				want: "PersistCommittedLSN",
+			},
+			{
+				name: "CoordRegisterShard",
+				src: `package cluster
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(c *wal.NodeWALCoordinator) { c.RegisterShard(1) }
+`,
+				want: "RegisterShard",
+			},
+		}
+		for _, tc := range forbiddenNodeKVCases {
+			t.Run(tc.name, func(t *testing.T) {
+				vs := checkSyntheticWALSource(t, walPkg, "cluster/node_kv.go", tc.src)
+				if len(vs) == 0 {
+					t.Fatalf("expected violation containing %q in cluster/node_kv.go, got none", tc.want)
+				}
+				for _, v := range vs {
+					if strings.Contains(v, tc.want) {
+						return
+					}
+				}
+				t.Fatalf("expected violation containing %q in cluster/node_kv.go, got %v", tc.want, vs)
+			})
+		}
+	})
+
 	t.Run("new_cluster_helper_file_automatically_guarded", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTempGo := func(rel, content string) string {
@@ -583,6 +687,7 @@ func f(w *wal.WAL) {
 		kvOK := writeTempGo("kvstore/ok.go", "package kvstore\n")
 		queueOK := writeTempGo("queue/ok.go", "package queue\n")
 		allowlisted := writeTempGo("cluster/node.go", "package cluster\n")
+		nodeKV := writeTempGo("cluster/node_kv.go", "package cluster\n")
 		extraKV := writeTempGo("cluster/kv_extra.go", "package cluster\n")
 		extraQueue := writeTempGo("cluster/queue_extra.go", "package cluster\n")
 		testOnly := writeTempGo("cluster/kv_extra_test.go", "package cluster\n")
@@ -596,7 +701,7 @@ func f(w *wal.WAL) {
 			got[filepath.Clean(f)] = true
 		}
 
-		for _, mustInclude := range []string{kvOK, queueOK, extraKV, extraQueue} {
+		for _, mustInclude := range []string{kvOK, queueOK, nodeKV, extraKV, extraQueue} {
 			if !got[mustInclude] {
 				t.Fatalf("expected %s to be automatically guarded, got %v", mustInclude, files)
 			}
@@ -852,6 +957,7 @@ func checkTypedFileWALLifecycle(fset *token.FileSet, path string, f *ast.File, i
 	if info == nil {
 		return []string{fmt.Sprintf("%s: missing go/types.Info", path)}
 	}
+	allow := clusterFileWALMethodAllowlist[filepath.ToSlash(path)]
 
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -880,14 +986,16 @@ func checkTypedFileWALLifecycle(fset *token.FileSet, path string, f *ast.File, i
 					if sig != nil && sig.Recv() != nil {
 						recvType := sig.Recv().Type()
 						if isWALNamedType(recvType, "NodeWALCoordinator") {
-							violations = append(violations, fmt.Sprintf(
-								"%s:%d: forbidden *wal.NodeWALCoordinator method reference %q (must go through shard.Runtime)",
-								path, pos.Line, fn.Name(),
-							))
+							if !allow.coordMethods[fn.Name()] {
+								violations = append(violations, fmt.Sprintf(
+									"%s:%d: forbidden *wal.NodeWALCoordinator method reference %q (must go through shard.Runtime)",
+									path, pos.Line, fn.Name(),
+								))
+							}
 							return true
 						}
 						if isWALNamedType(recvType, "WAL") {
-							if forbiddenWALMethods[fn.Name()] {
+							if forbiddenWALMethods[fn.Name()] && !allow.walMethods[fn.Name()] {
 								violations = append(violations, fmt.Sprintf(
 									"%s:%d: forbidden *wal.WAL mutating/lifecycle method reference %q (must go through shard.Runtime)",
 									path, pos.Line, fn.Name(),

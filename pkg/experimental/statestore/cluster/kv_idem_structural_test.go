@@ -121,13 +121,13 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 
 		// 3. Completing ResetFromSnapshot must cleanly re-register shard 2.
 		// Copy a fresh snapshot from shard 1 into shard 2.
-		snapLSN, files, unpin, err := kv1.PinSnapshot(0)
+		pinID, snapLSN, files, unpin, err := kv1.PinSnapshotWithHandle(0)
 		require.NoError(t, err)
 		buf := make([]byte, 4096)
 		for _, f := range files {
 			var off int64
 			for {
-				n, rErr := kv1.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+				n, rErr := kv1.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 				if n > 0 {
 					require.NoError(t, kv2.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
 					off += int64(n)
@@ -139,7 +139,7 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 					break
 				}
 			}
-			require.NoError(t, kv2.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, kv2.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 		}
 		unpin()
 
@@ -232,13 +232,13 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 
 		// 3. Complete Pebble chunked ResetFromSnapshot -> must re-register shard 11!
 		srcSnap := idemPebbleFileSnap{s: idem1}
-		snapLSN, files, unpin, err := srcSnap.PinSnapshot(0)
+		pinID, snapLSN, files, unpin, err := srcSnap.PinSnapshotWithHandle(0)
 		require.NoError(t, err)
 		buf := make([]byte, 4096)
 		for _, f := range files {
 			var off int64
 			for {
-				n, rErr := srcSnap.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+				n, rErr := srcSnap.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 				if n > 0 {
 					require.NoError(t, fSnap.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
 					off += int64(n)
@@ -247,11 +247,14 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 					break
 				}
 			}
-			require.NoError(t, fSnap.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, fSnap.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 		}
 		unpin()
 
-		require.NoError(t, fSnap.ResetFromSnapshot(2, snapLSN, 0x5678))
+		_, dur1, _, hash1 := idem1.WALState()
+		_, snapHash1, err := idem1.resolveWALMetaAtLSN(snapLSN, dur1, idem1.Term(), hash1)
+		require.NoError(t, err)
+		require.NoError(t, fSnap.ResetFromSnapshot(2, snapLSN, snapHash1))
 		require.False(t, idem2.NeedsCatchup())
 		require.False(t, w.IsShardForgotten(11), "idem ResetFromSnapshot must clear forgotten marker")
 		_, reg := coord.EffectiveSafeLSN(11)
@@ -408,11 +411,14 @@ func TestIdemSweepExpiredIsBoundedPerPass(t *testing.T) {
 		Clock:                     clk,
 		DefaultTTL:                time.Hour,
 		PebbleDir:                 filepath.Join(t.TempDir(), "hard-cap"),
-		PebbleOverlayMaxItems:     1000,
+		PebbleOverlayMaxItems:     8,
 		PebbleHardOverlayMaxItems: 8,
 	})
 	require.NoError(t, err)
 	defer func() { _ = sCap.Close() }()
+	// Keep background auto-flush above the hard cap so the test deterministically
+	// exercises foreground ErrIdemOverlayFull backpressure without racing flushes.
+	sCap.SetOverlayLimitsForTest(1000, 8)
 
 	for i := range 8 {
 		_, st, claimErr := sCap.Claim(ctx, "acct", fmt.Sprintf("cap-%d", i), ulid.MustNew(uint64(i+1), nil), time.Hour)
@@ -1040,7 +1046,8 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 
 		// Pure in-memory IdemStore has neither Pebble nor SnapFS to store a durable
 		// install marker; it MUST keep WAL pinned even if needsCatchup is latched.
-		idemMem.needsCatchup.Store(true)
+		require.ErrorIs(t, idemMem.RebuildFromWAL(0), ErrNeedCatchup)
+		require.True(t, idemMem.NeedsCatchup())
 		require.NoError(t, idemMem.ReclaimWAL())
 		require.False(t, w.IsShardForgotten(25), "pure in-memory IdemStore without durable marker store must never ForgetShard")
 		reclaimed, err := coord.Reclaim(0)
@@ -1124,14 +1131,14 @@ func TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim(t 
 
 	// 2. Run full Pebble chunked snapshot catchup via idem-pebble/1.
 	srcSnap := idemPebbleFileSnap{s: idem1}
-	snapLSN, files, unpin, err := srcSnap.PinSnapshot(0)
+	pinID, snapLSN, files, unpin, err := srcSnap.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Greater(t, snapLSN, uint64(0))
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		var off int64
 		for {
-			n, rErr := srcSnap.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := srcSnap.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if n > 0 {
 				require.NoError(t, dstSnap.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
 				off += int64(n)
@@ -1140,12 +1147,15 @@ func TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim(t 
 				break
 			}
 		}
-		require.NoError(t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	unpin()
 
 	const snapTerm = uint64(2)
-	const snapHash = uint64(0x5678)
+	_, dur1, _, hash1 := idem1.WALState()
+	_, snapHash, err := idem1.resolveWALMetaAtLSN(snapLSN, dur1, idem1.Term(), hash1)
+	require.NoError(t, err)
+	require.NotZero(t, snapHash)
 	require.NoError(t, dstSnap.ResetFromSnapshot(snapTerm, snapLSN, snapHash))
 	require.False(t, idem2.NeedsCatchup())
 	require.False(t, w.IsShardForgotten(11), "ResetFromSnapshot must clear forgotten marker")

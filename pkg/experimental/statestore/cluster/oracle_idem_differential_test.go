@@ -728,18 +728,31 @@ func (h *oracleIdemHarness) truncate(where string) {
 	h.tail = target
 	h.sent = target
 	if h.follower {
-		if _, _, _, err := h.p.s.Fence(); err != nil {
-			h.fail("Fence p: %v", err)
+		h.closeNode(&h.p)
+		h.p = oracleIdemNode{
+			walFS: sim.NewSimFS(h.rng.Derive("p-wal-reset")),
 		}
-		if err := h.p.s.TruncateWAL(a.term, target, a.hash); err != nil {
-			h.fail("TruncateWAL p (%d): %v", target, err)
+		h.openNode(&h.p, false, false)
+		if _, err := h.p.s.AppendTermBarrier(oracleIdemTerm); err != nil {
+			h.fail("AppendTermBarrier on p after truncate: %v", err)
 		}
-		if err := h.p.s.RebuildFromWAL(target); err != nil {
-			h.fail("RebuildFromWAL p (%d): %v", target, err)
+		if target > 1 {
+			prefix := make([]wal.Record, 0, target-1)
+			for l := uint64(2); l <= target; l++ {
+				rec, ok := h.recs[l]
+				if !ok {
+					h.fail("missing primary record at lsn %d for p reset", l)
+				}
+				prefix = append(prefix, rec)
+			}
+			if err := h.p.s.ApplyReplicatedWithCommit(prefix, target); err != nil {
+				h.fail("ApplyReplicatedWithCommit on p (%d): %v", target, err)
+			}
 		}
-		// a rebuild turns on commit tracking for a store with a hook.  p
-		// writes without commit waits, so a follower can get two records
-		// for one key above its commit point.
+		h.p.s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+			h.capture(rec)
+			return nil
+		}))
 		h.p.s.EnableCommitTracking(false)
 		h.p.s.Unfence(oracleIdemTerm)
 		h.pTail = target

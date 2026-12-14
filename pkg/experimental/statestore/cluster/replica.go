@@ -550,9 +550,8 @@ type Replica struct {
 	eng   *engine.Engine
 	idem  *IdemStore
 	store shardStore
-	// snap moves the full snapshot as files.  it is nil for an in-memory
-	// IdemStore, which sends its snapshot in CatchupStartRespMsg.IdemSnapshot;
-	// Pebble-backed IdemStores provide a chunked FileSnapshotStore.
+	// snap moves the full snapshot as files for all four shard kinds
+	// (run, idem, kv, queue).
 	snap          FileSnapshotStore
 	ctxFlushStore contextFlushPendingStore
 	healthStore   healthCheckStore
@@ -607,6 +606,8 @@ type Replica struct {
 	minLeaseReqStartMono  time.Duration
 	leaseFloorSet         bool
 	replicator            *Replicator
+	walAutoSyncInit       bool
+	walAutoSyncVal        bool
 
 	evCh     chan replicaEvent
 	evStopCh chan struct{}
@@ -657,9 +658,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		snap = runEngineSnapshot{Engine: cfg.Engine}
 	} else if cfg.IdemStore != nil {
 		store = cfg.IdemStore
-		if cfg.IdemStore.HasFileSnapshot() {
-			snap = cfg.IdemStore.FileSnapshotStore()
-		}
+		snap = cfg.IdemStore.FileSnapshotStore()
 	} else if cfg.Store != nil {
 		store = cfg.Store
 		snap, _ = cfg.Store.(FileSnapshotStore)
@@ -822,6 +821,7 @@ func (r *Replica) publishSnapshots() {
 	if r.follower != nil && !transitioning {
 		batchAbortGen = r.follower.AbortGen()
 	}
+	r.syncWALAutoSyncLocked()
 	r.primarySnap.Store(&replicaPrimarySnap{
 		mode:               r.mode,
 		promoting:          r.promoting,
@@ -853,6 +853,27 @@ func (r *Replica) publishSnapshots() {
 		}
 		r.pendingCloseWaitChs = nil
 	}
+}
+
+func (r *Replica) syncWALAutoSyncLocked() {
+	if r.cfg.WALCoord == nil {
+		return
+	}
+	isPrimary := r.mode == ModePrimary || r.promoting
+	autoSync := !isPrimary || len(r.inSync) <= 1
+	if r.walAutoSyncInit && r.walAutoSyncVal == autoSync {
+		return
+	}
+	// When leaving buffered-primary mode (false -> true), flush primary WAL if
+	// committedLSN is ahead of DurableLSN so CheckLSNOrder (C <= D) holds.
+	if autoSync && !r.cfg.WALCoord.IsAutoSync(r.shardID) {
+		if w := r.cfg.WALCoord.WAL(); w != nil && r.store != nil && r.store.CommittedLSN() > w.ShardDurableLSN(r.shardID) {
+			_ = w.Flush()
+		}
+	}
+	r.cfg.WALCoord.SetShardAutoSync(r.shardID, autoSync)
+	r.walAutoSyncInit = true
+	r.walAutoSyncVal = autoSync
 }
 
 func (r *Replica) nextOpID() uint64 {
@@ -2583,7 +2604,12 @@ func (r *Replica) setupPromotionReplicator(
 		Clock:                        r.cfg.Clock,
 		Transport:                    r.cfg.Transport,
 		Tail:                         r.tail,
-		WAL:                          repWAL,
+		WAL: repWAL,
+		SetAutoSync: func(enabled bool) {
+			if r.cfg.WALCoord != nil {
+				r.cfg.WALCoord.SetShardAutoSync(r.shardID, enabled)
+			}
+		},
 		MaxBatchBytes:                r.cfg.MaxBatchBytes,
 		MaxBatchRecords:              r.cfg.MaxBatchRecords,
 		MaxInFlightBatches:           r.cfg.MaxInFlightBatches,

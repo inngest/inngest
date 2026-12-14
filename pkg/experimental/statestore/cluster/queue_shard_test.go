@@ -714,23 +714,6 @@ func TestQueueShardFollowerReplicaCatchupInstall(t *testing.T) {
 			unpin()
 			require.Zero(t, pQS.MinActiveSnapLSN())
 
-			// Also verify legacy PinSnapshot + ReadSnapshotChunk fallback works.
-			legLSN, legFiles, legUnpin, err := pQS.PinSnapshot(pDur)
-			require.NoError(t, err)
-			require.Equal(t, pDur, legLSN)
-			for _, f := range legFiles {
-				if f.Size > 0 {
-					buf := make([]byte, min(f.Size, 32))
-					n, rErr := pQS.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
-					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						t.Fatalf("ReadSnapshotChunk(%v, %s): %v", f.Family, f.Name, rErr)
-					}
-					require.Greater(t, n, 0)
-					break
-				}
-			}
-			legUnpin()
-
 			// Run end-to-end 2-replica catchup through Replica.RunFullCatchup
 			// (exercises FlushForSnapshot, PinSnapshotWithHandle,
 			// ReadSnapshotChunkForPin, WipeForInstall, WriteSnapshotChunk,
@@ -938,10 +921,10 @@ func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *
 	qs.SetCommittedLSN(barrierLSN)
 	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
 
-	// 2. PinSnapshot via legacy API without calling unpin; Close() MUST invoke
-	// all remaining legacy pin unpin callbacks.
+	// 2. PinSnapshotWithHandle without calling unpin; Close() MUST invoke
+	// all remaining snapshot pin unpin callbacks.
 	require.NoError(t, qs.FlushForSnapshot(ctx, barrierLSN, 0))
-	_, _, _, pinErr := qs.PinSnapshot(barrierLSN)
+	_, _, _, _, pinErr := qs.PinSnapshotWithHandle(barrierLSN)
 	require.NoError(t, pinErr)
 	require.NotZero(t, qs.MinActiveSnapLSN())
 
@@ -955,7 +938,7 @@ func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *
 	f.mu.Unlock()
 
 	require.NoError(t, qs.Close())
-	require.Zero(t, qs.MinActiveSnapLSN(), "Close must invoke remaining legacy snapshot unpin callbacks")
+	require.Zero(t, qs.MinActiveSnapLSN(), "Close must invoke remaining snapshot unpin callbacks")
 
 	hbAck := f.HandleBatch(ReplBatchMsg{
 		ShardID:            shardID,
@@ -1056,11 +1039,11 @@ func (s *legacyTagQueueStore) NeedsCatchup() bool        { return s.snap.NeedsCa
 func (s *legacyTagQueueStore) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error {
 	return s.snap.FlushForSnapshot(ctx, snapLSN, maxBytesPerSec)
 }
-func (s *legacyTagQueueStore) PinSnapshot(minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
-	return s.snap.PinSnapshot(minSnapLSN)
+func (s *legacyTagQueueStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	return s.snap.PinSnapshotWithHandle(minSnapLSN)
 }
-func (s *legacyTagQueueStore) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	return s.snap.ReadSnapshotChunk(family, name, off, buf)
+func (s *legacyTagQueueStore) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	return s.snap.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
 }
 func (s *legacyTagQueueStore) WipeForInstall() error {
 	s.wipeCalls.Add(1)
@@ -1069,8 +1052,8 @@ func (s *legacyTagQueueStore) WipeForInstall() error {
 func (s *legacyTagQueueStore) WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error {
 	return s.snap.WriteSnapshotChunk(family, name, off, data)
 }
-func (s *legacyTagQueueStore) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
-	return s.snap.FinalizeSnapshotFile(family, name)
+func (s *legacyTagQueueStore) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
+	return s.snap.FinalizeSnapshotFile(family, name, expectedChecksum)
 }
 func (s *legacyTagQueueStore) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	return s.snap.ResetFromSnapshot(term, snapLSN, prefixHash)
@@ -1686,4 +1669,102 @@ func TestQueueShard_ThreeNodeBoundedAllColdFailover(t *testing.T) {
 	}
 	require.Len(t, claimed, totalPtrs)
 	require.NoError(t, npQS.ReadyHub().VerifyInvariants())
+}
+
+// TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache verifies B8:
+// calling Fence() (including via the underlying shard.Runtime lifecycle path)
+// fires LifecycleObserver.OnFenced, clears ReadyHub entries, priority resolver,
+// and resync state, wakes parked ReadyHub waiters, and clears
+// ClaimWorkReplayCache.
+func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
+	qs, _, _ := openTestQueueShard(t, clk, 48, 9480, false, func(cfg *QueueShardConfig) {
+		cfg.StartFenced = true
+		cfg.CommitTracking = false
+	})
+
+	qs.Unfence(2)
+	queueWaitUntil(t, 5*time.Second, nil, func() bool {
+		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+	}, "initial primary ReadyHub resync")
+
+	ptr := queueTestPtr(48, 1, 1)
+	gid := queueTestGroupID(48)
+	now := clk.NowMS()
+
+	// Seed a custom priority resolver and enqueue an item 500ms in the future
+	// (within the ReadyHub horizon so Len > 0, yet not due at now so
+	// WaitForReady(lookahead=0) parks cleanly until OnFenced -> WakeAll()).
+	qs.ReadyHub().SetPriorityResolver(func(stqueue.PointerKey) uint16 { return 42 })
+	require.Equal(t, uint16(42), qs.ReadyHub().EffectivePriority(ptr))
+
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
+		_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("b8-job-1"),
+			GroupID: gid,
+			AtMS:    now + 500,
+			Payload: []byte("b8-payload"),
+		})
+		return err
+	}))
+	require.Greater(t, qs.ReadyHub().Len(), 0, "ReadyHub must contain enqueued pointer before Fence")
+	require.True(t, qs.ReadyHub().HasDueWork(now+500, 0))
+
+	// Populate ClaimWorkReplayCache as well.
+	nonce := queueengine.ClaimWorkNonceKey{OwnerID: [16]byte{48}, Seq: 1}
+	qs.ClaimWorkReplay().Record(nonce, stqueue.ClaimWorkResp{
+		Items: []stqueue.ClaimedItem{{ItemID: []byte("b8-job-1")}},
+	}, now+60_000, now)
+	require.Equal(t, 1, qs.ClaimWorkReplay().Len())
+
+	// Park a waiter (no work is due at now with lookahead=0) so OnFenced ->
+	// hub.WakeAll() wakes it.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- qs.ReadyHub().WaitForReady(ctx, 0, now+30_000, 5*time.Second)
+	}()
+	queueWaitUntil(t, 2*time.Second, nil, func() bool {
+		return qs.ReadyHub().WaiterCount() > 0
+	}, "waiter parked on ReadyHub")
+
+	// Invoke Fence via the underlying queueengine.Shard (which calls
+	// shard.Runtime.Fence -> QueueShard.OnFenced) so the test proves OnFenced
+	// itself clears ReadyHub AND ClaimWorkReplayCache (not merely a pre-call in
+	// QueueShard.Fence).
+	_, _, _, err := qs.Shard().Fence()
+	require.NoError(t, err)
+	require.True(t, qs.IsFenced())
+
+	// Parked waiter must wake up promptly via OnFenced -> hub.WakeAll().
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadyHub waiter did not wake on Fence -> OnFenced")
+	}
+
+	require.Zero(t, qs.ReadyHub().Len(), "OnFenced must clear ReadyHub entries")
+	require.False(t, qs.ReadyHub().HasDueWork(now+500, 0), "OnFenced must clear ReadyHub work")
+	require.False(t, qs.ReadyHub().IsResyncing(), "OnFenced must clear ReadyHub resyncing flag")
+	require.NotEqual(t, uint16(42), qs.ReadyHub().EffectivePriority(ptr), "OnFenced must clear ReadyHub priority resolver")
+	require.Zero(t, qs.ClaimWorkReplay().Len(), "OnFenced must clear ClaimWorkReplayCache")
+	_, found := qs.ClaimWorkReplay().Lookup(nonce, now)
+	require.False(t, found)
+
+	// Re-verify through QueueShard.Fence() directly as well.
+	qs.Unfence(3)
+	queueWaitUntil(t, 5*time.Second, nil, func() bool {
+		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+	}, "second primary ReadyHub resync")
+	require.Greater(t, qs.ReadyHub().Len(), 0, "resync on promotion must repopulate ReadyHub")
+	qs.ClaimWorkReplay().Record(nonce, stqueue.ClaimWorkResp{
+		Items: []stqueue.ClaimedItem{{ItemID: []byte("b8-job-1")}},
+	}, now+60_000, now)
+	require.Equal(t, 1, qs.ClaimWorkReplay().Len())
+
+	_, _, _, err = qs.Fence()
+	require.NoError(t, err)
+	require.Zero(t, qs.ReadyHub().Len(), "QueueShard.Fence must clear ReadyHub")
+	require.Zero(t, qs.ClaimWorkReplay().Len(), "QueueShard.Fence must clear ClaimWorkReplayCache")
 }

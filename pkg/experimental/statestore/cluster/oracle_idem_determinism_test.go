@@ -280,7 +280,7 @@ func (h *idemDetHarness) restart(n *idemDetNode) {
 		h.fail("%s after restart: WAL ends at %d, but the follower acked records up to %d", n.name, durable, n.sent)
 	}
 	n.sent = durable
-	n.commit = min(n.commit, durable)
+	n.commit = min(n.commit, n.s.CommittedLSN())
 }
 
 // stored returns the entries of s that are live at refMS.  every node is

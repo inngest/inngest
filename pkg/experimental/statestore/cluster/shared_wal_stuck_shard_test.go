@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
@@ -79,6 +80,11 @@ const (
 
 var errStuckNodeMarkerFault = errors.New("injected install marker fault")
 
+func isPebbleInstallMarkerPath(fs vfs.FS, name string) bool {
+	return fs.PathBase(name) == installmarker.FileName &&
+		strings.HasSuffix(fs.PathDir(name), ".marker")
+}
+
 // stuckMarkerFS applies markerFault to the install marker files on a Pebble
 // disk.
 type stuckMarkerFS struct {
@@ -87,7 +93,7 @@ type stuckMarkerFS struct {
 }
 
 func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
-	if fs.d.markerFault.Load() == stuckMarkerReopenFault && strings.HasSuffix(name, ".install.inprogress") {
+	if fs.d.markerFault.Load() == stuckMarkerReopenFault && isPebbleInstallMarkerPath(fs.FS, name) {
 		// pebble removes an existing file before it retries Create.  if the
 		// retry fails the next process cannot see the install marker.
 		if err := fs.FS.Remove(name); err != nil {
@@ -96,7 +102,7 @@ func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs
 		return nil, syscall.ENOSPC
 	}
 	f, err := fs.FS.Create(name, category)
-	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
+	if err != nil || !isPebbleInstallMarkerPath(fs.FS, name) {
 		return f, err
 	}
 	return stuckMarkerFile{
@@ -106,11 +112,11 @@ func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs
 }
 
 func (fs stuckMarkerFS) OpenReadWrite(name string, category vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
-	if fs.d.markerFault.Load() == stuckMarkerReopenFault && strings.HasSuffix(name, ".install.inprogress") {
+	if fs.d.markerFault.Load() == stuckMarkerReopenFault && isPebbleInstallMarkerPath(fs.FS, name) {
 		return nil, syscall.ENOSPC
 	}
 	f, err := fs.FS.OpenReadWrite(name, category, opts...)
-	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
+	if err != nil || !isPebbleInstallMarkerPath(fs.FS, name) {
 		return f, err
 	}
 	return stuckMarkerFile{File: f, d: fs.d}, nil
@@ -122,7 +128,7 @@ func (fs stuckMarkerFS) OpenDir(name string) (vfs.File, error) {
 	if fault := fs.d.markerFault.Load(); fault == stuckMarkerDirFault || fault == stuckMarkerDirAndRemoveFault {
 		names, _ := fs.FS.List(name)
 		for _, n := range names {
-			if strings.HasSuffix(n, ".install.inprogress") {
+			if n == installmarker.FileName {
 				return nil, os.ErrNotExist
 			}
 		}
@@ -131,14 +137,14 @@ func (fs stuckMarkerFS) OpenDir(name string) (vfs.File, error) {
 }
 
 func (fs stuckMarkerFS) Remove(name string) error {
-	if fs.d.markerFault.Load() == stuckMarkerDirAndRemoveFault && strings.HasSuffix(name, ".install.inprogress") {
+	if fs.d.markerFault.Load() == stuckMarkerDirAndRemoveFault && isPebbleInstallMarkerPath(fs.FS, name) {
 		return errStuckNodeMarkerFault
 	}
 	return fs.FS.Remove(name)
 }
 
 func (fs stuckMarkerFS) Stat(name string) (vfs.FileInfo, error) {
-	if fs.d.markerFault.Load() == stuckMarkerListFault && strings.HasSuffix(name, ".install.inprogress") {
+	if fs.d.markerFault.Load() == stuckMarkerListFault && isPebbleInstallMarkerPath(fs.FS, name) {
 		return nil, errStuckNodeMarkerFault
 	}
 	return fs.FS.Stat(name)
@@ -779,7 +785,7 @@ func (n *stuckWALNode) installFrom(src *stuckWALNode, sid uint32, afterReset fun
 	}
 	term, durable, _, prefixHash := srcStore.WALState()
 	require.NoError(n.t, srcSnap.FlushForSnapshot(n.ctx, durable, 0))
-	snapLSN, files, unpin, err := srcSnap.PinSnapshot(durable)
+	pinID, snapLSN, files, unpin, err := srcSnap.PinSnapshotWithHandle(durable)
 	require.NoError(n.t, err)
 	require.Equal(n.t, durable, snapLSN, "source pinned a different snapshot LSN")
 
@@ -790,7 +796,7 @@ func (n *stuckWALNode) installFrom(src *stuckWALNode, sid uint32, afterReset fun
 	for _, f := range files {
 		var off int64
 		for {
-			k, rErr := srcSnap.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			k, rErr := srcSnap.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if k > 0 {
 				require.NoError(n.t, dstSnap.WriteSnapshotChunk(f.Family, f.Name, off, buf[:k]))
 				off += int64(k)
@@ -803,7 +809,7 @@ func (n *stuckWALNode) installFrom(src *stuckWALNode, sid uint32, afterReset fun
 				break
 			}
 		}
-		require.NoError(n.t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(n.t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	unpin()
 	require.NoError(n.t, dstSnap.ResetFromSnapshot(term, snapLSN, prefixHash))
@@ -2798,7 +2804,7 @@ type blockingMarkerFileStore struct {
 
 func (b *blockingMarkerFileStore) Open(name string) (sys.File, error) {
 	f, err := b.FileStore.Open(name)
-	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
+	if err != nil || !strings.HasSuffix(name, installmarker.FileName) {
 		return f, err
 	}
 	return &blockingMarkerSysFile{
@@ -3241,7 +3247,7 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			escalated, escErr := qs.EscalateStuckFenced()
 			require.False(t, escalated)
 			require.Error(t, escErr)
-			require.False(t, coldStore.HasInstallMarker(), "failed marker write must not leave coldqueue.install.inprogress behind")
+			require.False(t, coldStore.HasInstallMarker(), "failed marker write must not leave install.inprogress behind")
 			require.False(t, qs.NeedsCatchup())
 
 			// Clear fault, unfence, write a second committed item, close cleanly, and reopen.
@@ -3937,7 +3943,7 @@ type blockingMarkerVFS struct {
 }
 
 func (fs *blockingMarkerVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
-	if strings.HasSuffix(name, ".install.inprogress") && fs.arm.CompareAndSwap(true, false) {
+	if isPebbleInstallMarkerPath(fs.FS, name) && fs.arm.CompareAndSwap(true, false) {
 		close(fs.entered)
 		<-fs.release
 	}
@@ -4097,14 +4103,14 @@ func (fs *dirSyncEIOVFS) OpenDir(name string) (vfs.File, error) {
 }
 
 func (fs *dirSyncEIOVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
-	if strings.HasSuffix(name, ".install.inprogress") {
+	if isPebbleInstallMarkerPath(fs.FS, name) {
 		fs.openCalls.Add(1)
 	}
 	return fs.FS.Create(name, category)
 }
 
 func (fs *dirSyncEIOVFS) OpenReadWrite(name string, category vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
-	if strings.HasSuffix(name, ".install.inprogress") {
+	if isPebbleInstallMarkerPath(fs.FS, name) {
 		fs.openCalls.Add(1)
 	}
 	return fs.FS.OpenReadWrite(name, category, opts...)

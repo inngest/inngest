@@ -824,6 +824,7 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
+	fStore.UnfenceFollower(1)
 	require.NoError(t, fStore.ApplyReplicatedWithCommit(recs, 1))
 	require.Equal(t, uint64(4), fStore.DurableLSN())
 	require.Equal(t, uint64(1), fStore.AppliedLSN())
@@ -876,6 +877,7 @@ func TestIdemStoreTruncateUnappliedSuffixCrashRecoveryAndNoSnapFSGuard(t *testin
 		DefaultTTL: 24 * time.Hour,
 	})
 	require.NoError(t, err)
+	noSnapStore.UnfenceFollower(1)
 	require.NoError(t, noSnapStore.ApplyReplicatedWithCommit(recs, 1))
 	require.NoError(t, noSnapStore.TruncateUnappliedSuffix(anchor.LSN, anchor.Term, anchor.PrefixHash))
 	require.Equal(t, uint64(1), noSnapStore.CommittedLSN(), "the anchor is not a commit point, so the leader's commit 1 stays")
@@ -976,7 +978,6 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 	beforeSafe, registered := failWC.EffectiveSafeLSN(42)
 	require.True(t, registered)
 	require.Equal(t, baselineCkpt, beforeSafe)
-	beforeGen := failWC.ShardResetGen(42)
 
 	// Inject a write error on failWALFS so AppendShardReset fails after
 	// idem.snap.tmp is staged.
@@ -984,15 +985,18 @@ func TestIdemStoreRestoreRequiresSnapFSAndOrdersCheckpointAfterReset(t *testing.
 	err = withSnap.Restore(snap, term, lsn, hash)
 	require.ErrorIs(t, err, sim.ErrInjectedIO, "Restore must propagate AppendShardReset failure")
 
-	afterSafe, registered := failWC.EffectiveSafeLSN(42)
-	require.True(t, registered)
-	require.Equal(t, baselineCkpt, afterSafe, "WALCoord checkpoint must not mutate when AppendShardReset fails")
-	require.Equal(t, beforeGen, failWC.ShardResetGen(42), "WALCoord resetGen must not advance when AppendShardReset fails")
+	// Under unified shard.Runtime N13 install, a failed AppendShardReset rolls
+	// back the WAL floor registration (leaving install.inprogress on disk so
+	// recovery fails closed into NeedsCatchup without pinning other shards' WAL
+	// segments).
+	_, registered = failWC.EffectiveSafeLSN(42)
+	require.False(t, registered, "failed install must release WAL floor while install.inprogress protects recovery")
+	require.True(t, withSnap.NeedsCatchup(), "failed AppendShardReset must leave NeedsCatchup latched")
 
 	snapFiles, err := failSnapFS.List()
 	require.NoError(t, err)
-	require.NotContains(t, snapFiles, "idem.snap", "idem.snap must not be prematurely promoted when AppendShardReset fails")
-	require.NotContains(t, snapFiles, "idem.snap.tmp", "idem.snap.tmp must be cleaned up when AppendShardReset fails")
+	require.Contains(t, snapFiles, "install.inprogress", "install.inprogress must remain on disk when AppendShardReset fails")
+	require.NotContains(t, snapFiles, "idem.snap.tmp", "idem.snap.tmp must not be left dangling")
 
 	// SnapshotUpTo must reject when committedLSN < requested minCommittedLSN.
 	pStore.EnableCommitTracking(true)

@@ -20,9 +20,9 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
-	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -70,6 +70,7 @@ type IdemStoreConfig struct {
 	Clock          sys.Clock
 	WALCoord       *wal.NodeWALCoordinator
 	WAL            *wal.WAL
+	DirtySet       *shard.DirtySet
 	SnapFS         sys.FileStore
 	DefaultTTL     time.Duration
 	CommitTracking bool
@@ -99,6 +100,15 @@ type IdemStoreConfig struct {
 	PebbleHardOverlayMaxItems int
 	// PebbleFS optionally overrides the Pebble VFS (defaults to vfs.Default).
 	PebbleFS vfs.FS
+
+	// StagingMaxBytes caps total uncommitted/unapplied WAL payload bytes held
+	// in ListStaging before follower AppendReplicated returns an OverloadError
+	// (defaults to 64 MiB if <= 0).
+	StagingMaxBytes int64
+	// StagingMaxItems caps total uncommitted/unapplied WAL entries held in
+	// ListStaging before follower AppendReplicated returns an OverloadError
+	// (defaults to max(131072, PebbleHardOverlayMaxItems) if <= 0).
+	StagingMaxItems int
 }
 
 type idemMapKey struct {
@@ -111,9 +121,9 @@ type idemEntry struct {
 	expiresAtMS int64
 	tombstoned  bool
 	walLSN      uint64
-	// prevs lists the older versions of the key, newest first, down to the
-	// newest version at or below the commit point.  idem.snap and Snapshot
-	// read the committed version from it while walLSN is not committed.
+	// prevs lists older committed versions of the key, newest first, down to
+	// the active snapshot floor pinned by pinSnapFloor. When no snapshot pin is
+	// active, prevs is nil.
 	prevs []idemEntry
 }
 
@@ -122,75 +132,196 @@ type idemSnapItem struct {
 	ent idemEntry
 }
 
+// idemKeyGate serializes primary decisions for a single (accountID, key) while
+// a mutation is being decided or staged in ListStaging awaiting commit+apply or
+// truncation. Once bound to a WAL LSN, the gate is NEVER released on caller
+// context cancellation; it is released only when the record is applied or
+// dropped by Truncate/Reset/Close.
+//
+// Channels (ch, bound) are lazy-allocated only when a second caller contends on
+// the gate, and lsn0 holds the single bound LSN inline so uncontended Claims
+// perform zero heap allocations for gate tracking.
+type idemKeyGate struct {
+	ch          chan struct{}
+	bound       chan struct{}
+	boundClosed bool
+	token       uint64
+	primary     bool
+	lsn0        uint64
+	extraLSNs   []uint64
+}
+
+var idemKeyGatePool = sync.Pool{
+	New: func() any { return &idemKeyGate{} },
+}
+
+func (g *idemKeyGate) addLSN(lsn uint64) {
+	if g.lsn0 == 0 {
+		g.lsn0 = lsn
+		return
+	}
+	g.extraLSNs = append(g.extraLSNs, lsn)
+}
+
+func (g *idemKeyGate) maxLSN() uint64 {
+	m := g.lsn0
+	for _, l := range g.extraLSNs {
+		if l > m {
+			m = l
+		}
+	}
+	return m
+}
+
+func (g *idemKeyGate) hasLSN() bool {
+	return g.lsn0 != 0 || len(g.extraLSNs) > 0
+}
+
+func (g *idemKeyGate) dropLSNsAtOrBelow(lsn uint64) {
+	if g.lsn0 <= lsn {
+		g.lsn0 = 0
+	}
+	if len(g.extraLSNs) > 0 {
+		kept := g.extraLSNs[:0]
+		for _, cur := range g.extraLSNs {
+			if cur > lsn {
+				kept = append(kept, cur)
+			}
+		}
+		g.extraLSNs = kept
+		if g.lsn0 == 0 && len(g.extraLSNs) > 0 {
+			g.lsn0 = g.extraLSNs[0]
+			g.extraLSNs = g.extraLSNs[1:]
+		}
+	}
+}
+
+func (g *idemKeyGate) dropLSNsAbove(afterLSN uint64) {
+	if afterLSN == 0 {
+		g.lsn0 = 0
+		g.extraLSNs = g.extraLSNs[:0]
+		return
+	}
+	if g.lsn0 > afterLSN {
+		g.lsn0 = 0
+	}
+	if len(g.extraLSNs) > 0 {
+		kept := g.extraLSNs[:0]
+		for _, cur := range g.extraLSNs {
+			if cur <= afterLSN {
+				kept = append(kept, cur)
+			}
+		}
+		g.extraLSNs = kept
+		if g.lsn0 == 0 && len(g.extraLSNs) > 0 {
+			g.lsn0 = g.extraLSNs[0]
+			g.extraLSNs = g.extraLSNs[1:]
+		}
+	}
+}
+
+func recycleKeyGate(g *idemKeyGate) {
+	if g.ch != nil {
+		close(g.ch)
+		g.ch = nil
+	}
+	if g.bound != nil && !g.boundClosed {
+		close(g.bound)
+	}
+	g.bound = nil
+	g.boundClosed = false
+	g.token = 0
+	g.primary = false
+	g.lsn0 = 0
+	if cap(g.extraLSNs) > 8 {
+		g.extraLSNs = nil
+	} else {
+		g.extraLSNs = g.extraLSNs[:0]
+	}
+	idemKeyGatePool.Put(g)
+}
+
 type idemStripe struct {
 	mu      sync.RWMutex
 	entries map[idemMapKey]idemEntry
 	// pebbleDelGen increments whenever TombstoneWithRunID deletes an expired
-	// key from Pebble so persistCommittedReclaimLocked can apply overlay
+	// key from Pebble so drainOverlayToPebbleReclaimLocked can apply overlay
 	// batches without holding mu and never write a stale pre-delete copy.
 	pebbleDelGen atomic.Uint64
+
+	// gateCount mirrors len(gates) so Claim's read-only fast path can verify
+	// no gates are active on this stripe with a single atomic load.
+	gateCount atomic.Int32
+	// gateMu is a strict leaf mutex guarding per-key serialization gates.
+	gateMu sync.Mutex
+	gates  map[idemMapKey]*idemKeyGate
 }
 
-// IdemStore is a WAL-backed, 16-stripe in-memory store for 24-hour idempotency
-// keys and tombstones backing ShardKindIdem shards. It implements the same
-// fencing, replication, WAL recovery, and snapshot/restore lifecycle as
-// engine.Engine.
+// IdemStore is a WAL-backed, 16-stripe idempotency store for 24-hour keys and
+// tombstones backing ShardKindIdem shards. Stripes hold committed entries only;
+// all WAL staging, commit, apply, fencing, truncation, reclaim, recovery, and
+// snapshot-install lifecycle runs on the shared *shard.Runtime.
 type IdemStore struct {
 	shardID    uint32
 	clock      sys.Clock
-	walCoord   *wal.NodeWALCoordinator
 	wal        *wal.WAL
 	snapFS     sys.FileStore
 	defaultTTL time.Duration
 
-	stripes [idemStripeCount]idemStripe
+	stripes       [idemStripeCount]idemStripe
+	nextGateToken atomic.Uint64
+
+	// stageOrderMu serializes primary Runtime.Stage + ListStaging.AddStaged
+	// against ListStaging.Truncate and replicated Add so records enter
+	// ListStaging in strict WAL LSN order.
+	stageOrderMu lockrank.Mutex[lockrank.IdemOrder]
 
 	// pebble is non-nil when IdemStoreConfig.PebbleDir is configured. stripes
-	// then act as a bounded in-memory overlay for uncommitted/unflushed writes.
+	// then act as a bounded in-memory overlay for committed-but-unflushed writes.
 	pebble       *idemPebbleBackend
 	overlayCount atomic.Int64
 
-	stageMu           sync.RWMutex
-	applyMu           sync.Mutex
-	lastSnapLSN       uint64
-	pendingReplicated []wal.Record // protected by applyMu
+	memSnap idemMemSnapshotState
 
-	// reclaimMu gives one caller at a time the use of idem.snap.tmp.
-	// ReclaimWAL writes that file without applyMu, so Restore, rebuild,
-	// WipeDiskSnapshot and Close lock reclaimMu before applyMu.
-	reclaimMu sync.Mutex
+	rt         *shard.Runtime
+	engAdapter *idemShardEngine
+
+	// lastSnapLSN tracks the highest LSN durably written to idem.snap or Pebble
+	// SSTs. Protected by Runtime.reclaimMu.
+	lastSnapLSN uint64
 
 	// snapFloorMu guards activeSnapFloors; minSnapFloor stores floorLSN+1
-	// (0 when no SnapshotUpTo is active) so concurrent ReclaimWAL and
-	// overwrites retain older entry versions needed by active snapshots.
+	// (0 when no SnapshotUpTo/PinSnapshotWithHandle is active) so concurrent
+	// ReclaimWAL and overwrites retain older committed versions needed by
+	// active in-memory snapshots.
 	snapFloorMu      sync.Mutex
 	activeSnapFloors []uint64
 	minSnapFloor     atomic.Uint64
 
-	hookMu     sync.RWMutex
-	repHook    engine.ReplicationHook
-	waiterMu   sync.RWMutex
-	readWaiter engine.ReadCommitWaiter
+	flushPendingMu sync.Mutex
+	flushPending   *flushPendingWait
 
-	term   atomic.Uint64
-	fenced atomic.Bool
-	// replicaOnly is set while this store is a follower.  Claim and Tombstone
-	// then fail, because a client record in the follower WAL makes it differ
-	// from the primary WAL.  unfenceMu orders Unfence and UnfenceFollower.
-	replicaOnly    atomic.Bool
-	unfenceMu      sync.Mutex
-	appliedLSN     atomic.Uint64
-	committedLSN   atomic.Uint64
-	pendingMinLSN  atomic.Uint64
-	commitTracking atomic.Bool
-	closed         atomic.Bool
-	// needsCatchup is true while snapFS has the install marker.  the shard
-	// report then carries NeedsCatchup, so the controller does not elect
-	// this replica.  Restore removes the marker.
-	needsCatchup atomic.Bool
-	walForgotten atomic.Bool
-	sweepStripe  atomic.Uint32
+	sweepStripe atomic.Uint32
+	hasData     atomic.Bool
+	dataGen     atomic.Uint64
+	hasReplHook atomic.Bool
+
+	// applyHook is an optional test-only per-record fault injection hook
+	// invoked by applyRecordMemoryWithOutcome when non-nil.
+	applyHook atomic.Pointer[func(wal.Record) error]
 }
+
+var (
+	_ shardStore                  = (*IdemStore)(nil)
+	_ followerStore               = (*IdemStore)(nil)
+	_ commitTrackedStore          = (*IdemStore)(nil)
+	_ contextFlushPendingStore    = (*IdemStore)(nil)
+	_ healthCheckStore            = (*IdemStore)(nil)
+	_ reclaimableStore            = (*IdemStore)(nil)
+	_ contextReclaimableStore     = (*IdemStore)(nil)
+	_ stuckFencedEscalatableStore = (*IdemStore)(nil)
+	_ io.Closer                   = (*IdemStore)(nil)
+)
 
 // IdemHealthStats reports operational overlay depth, persistence error, and
 // Pebble background error / write-stall health counters for an IdemStore.
@@ -229,73 +360,105 @@ func (s *IdemStore) HealthStats() IdemHealthStats {
 	return out
 }
 
-// NewIdemStore creates an IdemStore, loads any durable on-disk snapshot, and
-// replays any existing durable WAL records for cfg.ShardID.
+// NewIdemStore creates an IdemStore wired onto *shard.Runtime, loads any
+// durable on-disk snapshot or Pebble DB, and replays committed/uncommitted WAL
+// records for cfg.ShardID.
 func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 	if cfg.DefaultTTL <= 0 || cfg.DefaultTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: IdemStoreConfig.DefaultTTL must be > 0 (got %v): %w", cfg.DefaultTTL, statestore.ErrInvalidArg)
+	}
+	if cfg.PebbleOverlayMaxItems > 0 && cfg.PebbleHardOverlayMaxItems > 0 &&
+		cfg.PebbleOverlayMaxItems > cfg.PebbleHardOverlayMaxItems {
+		return nil, fmt.Errorf("cluster: IdemStoreConfig.PebbleOverlayMaxItems (%d) must be <= PebbleHardOverlayMaxItems (%d): %w",
+			cfg.PebbleOverlayMaxItems, cfg.PebbleHardOverlayMaxItems, statestore.ErrInvalidArg)
 	}
 	clk := cfg.Clock
 	if clk == nil {
 		clk = sys.NewRealClock()
 	}
-	w := cfg.WAL
-	if w == nil && cfg.WALCoord != nil {
-		w = cfg.WALCoord.WAL()
-	}
+	w := shard.ResolveWAL(cfg.WAL, cfg.WALCoord)
 
 	s := &IdemStore{
 		shardID:    cfg.ShardID,
 		clock:      clk,
-		walCoord:   cfg.WALCoord,
 		wal:        w,
 		snapFS:     cfg.SnapFS,
 		defaultTTL: cfg.DefaultTTL,
 	}
-	s.commitTracking.Store(cfg.CommitTracking)
-	s.fenced.Store(cfg.StartFenced)
 	for i := range s.stripes {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)
+		s.stripes[i].gates = make(map[idemMapKey]*idemKeyGate)
 	}
+
 	if cfg.PebbleDir != "" {
 		pb, err := newIdemPebbleBackend(cfg, clk)
 		if err != nil {
 			return nil, err
 		}
 		s.pebble = pb
-		if s.walCoord != nil {
-			s.walCoord.RegisterShard(s.shardID)
+	}
+
+	s.engAdapter = newIdemShardEngine(s, cfg)
+	var rtEngine shard.Engine = s.engAdapter
+	if s.pebble != nil || s.snapFS != nil {
+		rtEngine = &idemMarkerEngine{idemShardEngine: s.engAdapter}
+	}
+
+	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
+		ShardID:                   cfg.ShardID,
+		RecordType:                wal.RecUpdateMeta,
+		VisibilityMode:            shard.VisibilityApplied,
+		ApplyNeedsPersistedCommit: false,
+		Engine:                    rtEngine,
+		WAL:                       w,
+		WALCoord:                  cfg.WALCoord,
+		Clock:                     clk,
+		DirtySet:                  cfg.DirtySet,
+		StartFenced:               cfg.StartFenced,
+		CommitTracking:            cfg.CommitTracking,
+		DisableBackgroundApplier:  w == nil && !cfg.CommitTracking,
+	})
+	if err != nil {
+		_ = s.engAdapter.Close()
+		return nil, mapIdemShardErr(err)
+	}
+	s.rt = rt
+	if s.pebble != nil {
+		onFatal := func(fatalErr error) {
+			rt.RecordEngineOpError(fatalErr)
 		}
-		if err := s.openAndRecoverPebble(); err != nil {
-			_ = pb.close()
-			if s.walCoord != nil {
-				s.walCoord.UnregisterShard(s.shardID)
-			}
-			return nil, err
+		s.pebble.onFatalErr.Store(&onFatal)
+		if bgErr := s.pebble.backgroundError(); bgErr != nil {
+			rt.RecordEngineOpError(bgErr)
 		}
+	}
+
+	// Preserve zero initial term when neither the WAL nor a recovered snapshot
+	// recorded a replication term (matching OpenKVShard).
+	s.engAdapter.mu.Lock()
+	recTerm := s.engAdapter.recoveredSnapTerm
+	s.engAdapter.mu.Unlock()
+	if w == nil {
+		rt.SetTerm(recTerm)
+	} else if st, ok := w.ShardState(cfg.ShardID); !ok || st.LastTerm == 0 {
+		if recTerm > 0 {
+			rt.SetTerm(recTerm)
+		} else if rt.NeedsCatchup() || st.DurableLSN == 0 {
+			rt.SetTerm(0)
+		}
+	}
+
+	if s.pebble != nil {
 		s.startPebbleOverlayFlusher()
-		return s, nil
-	}
-	// Run RebuildFromWALAll BEFORE calling RegisterShard so rebuildFromWAL can
-	// observe whether this shard was forgotten in the shared WAL (e.g. after
-	// stuck-fenced escalation) and preserve install.inprogress / NeedsCatchup.
-	if s.wal != nil || s.snapFS != nil {
-		if err := s.RebuildFromWALAll(); err != nil {
-			return nil, err
-		}
-	}
-	if s.walCoord != nil {
-		if s.needsCatchup.Load() {
-			s.releaseWALForNeedsCatchup()
-			if !s.walForgotten.Load() {
-				s.walCoord.RegisterShard(s.shardID)
-			}
-		} else {
-			s.walCoord.RegisterShard(s.shardID)
-		}
 	}
 	return s, nil
 }
+
+// Runtime returns the underlying shared *shard.Runtime.
+func (s *IdemStore) Runtime() *shard.Runtime { return s.rt }
+
+// Watermarks reports the shard's current LSN watermarks without blocking writes.
+func (s *IdemStore) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 
 func idemStripeIndex(accountID, key string) int {
 	var d xxhash.Digest
@@ -310,87 +473,439 @@ func (s *IdemStore) ShardID() uint32 {
 	return s.shardID
 }
 
+type localSyncReplicationHook interface {
+	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
+}
+
 // SetReplicationHook installs or clears the replication hook invoked after
 // staging a primary idempotency mutation into the WAL.
 func (s *IdemStore) SetReplicationHook(hook engine.ReplicationHook) {
-	s.hookMu.Lock()
-	s.repHook = hook
-	s.hookMu.Unlock()
+	if hook == nil {
+		s.hasReplHook.Store(false)
+		s.rt.SetReplicationHook(nil)
+		return
+	}
+	s.hasReplHook.Store(true)
+	if lsh, ok := hook.(localSyncReplicationHook); ok {
+		s.rt.SetReplicationHook(&kvLocalSyncHookAdapter{base: hook, inner: lsh})
+		return
+	}
+	s.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
 }
 
-func (s *IdemStore) getReplicationHook() engine.ReplicationHook {
-	s.hookMu.RLock()
-	h := s.repHook
-	s.hookMu.RUnlock()
-	return h
+// SetTail wires an optional live replication Tail notified on primary Finish.
+func (s *IdemStore) SetTail(tail *Tail) {
+	if tail == nil {
+		s.rt.SetTail(nil)
+		return
+	}
+	s.rt.SetTail(kvTailAdapter{tail: tail})
 }
 
 // EnableCommitTracking explicitly enables or disables committed-only visibility
-// tracking so uncommitted DRAM entries are never exposed while fenced or
-// awaiting replication quorum.
+// tracking.
 func (s *IdemStore) EnableCommitTracking(enabled bool) {
-	s.commitTracking.Store(enabled)
+	s.rt.SetCommitTracking(enabled)
 }
 
-// SetReadCommitWaiter installs or clears the waiter invoked when a reader or
-// competing writer encounters an uncommitted idempotency entry.
+// SetReadCommitWaiter installs or clears the waiter invoked when waiting for a
+// WAL record to reach quorum commit.
 func (s *IdemStore) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
-	s.waiterMu.Lock()
-	s.readWaiter = fn
-	s.waiterMu.Unlock()
-	if fn != nil {
-		s.commitTracking.Store(true)
+	if fn == nil {
+		s.rt.SetReadCommitWaiter(nil)
+		return
 	}
-}
-
-func (s *IdemStore) getReadCommitWaiter() engine.ReadCommitWaiter {
-	s.waiterMu.RLock()
-	fn := s.readWaiter
-	s.waiterMu.RUnlock()
-	return fn
-}
-
-func (s *IdemStore) needsCommitWait(lsn uint64) bool {
-	if lsn == 0 {
-		return false
-	}
-	if !s.commitTracking.Load() && s.getReadCommitWaiter() == nil {
-		return false
-	}
-	return s.committedLSN.Load() < lsn
-}
-
-func (s *IdemStore) waitEntryCommitted(ctx context.Context, lsn uint64) error {
-	if !s.needsCommitWait(lsn) {
-		return nil
-	}
-	if s.fenced.Load() {
-		return engine.ErrFenced
-	}
-	if fn := s.getReadCommitWaiter(); fn != nil {
-		if err := fn(ctx, lsn); err != nil {
-			if s.committedLSN.Load() >= lsn {
-				return nil
-			}
-			if errors.Is(err, ErrNotPrimary) {
-				return engine.ErrFenced
-			}
-			return err
+	s.rt.SetReadCommitWaiter(shard.ReadCommitWaiterFunc(func(ctx context.Context, lsn uint64) error {
+		err := fn(ctx, lsn)
+		if errors.Is(err, ErrNotPrimary) {
+			return fmt.Errorf("%w: %w", shard.ErrFenced, err)
 		}
-		return nil
+		return err
+	}))
+}
+
+// UnhealthyError returns any latched fatal storage error, halted WAL error, or
+// fatal Pebble background error, or nil when healthy.
+func (s *IdemStore) UnhealthyError() error {
+	return s.rt.UnhealthyError()
+}
+
+// HasPendingReclaim reports whether this shard has uncheckpointed writes,
+// active snapshot pins, or a fenced/catchup state requiring WAL reclaim.
+func (s *IdemStore) HasPendingReclaim() bool {
+	return s.rt.HasPendingReclaim()
+}
+
+// HasSweepableData reports whether the shard may hold live or expired
+// idempotency keys that need periodic expiry sweeping.
+func (s *IdemStore) HasSweepableData() bool {
+	return s.hasData.Load()
+}
+
+func (s *IdemStore) markHasData() {
+	s.dataGen.Add(1)
+	s.hasData.Store(true)
+}
+
+// SetApplyHookForTest installs or clears a per-record apply hook for
+// deterministic mid-batch fault injection tests. Pass nil to clear.
+func (s *IdemStore) SetApplyHookForTest(fn func(wal.Record) error) {
+	if fn == nil {
+		s.applyHook.Store(nil)
+		return
 	}
-	if s.committedLSN.Load() < lsn {
-		return engine.ErrFenced
+	s.applyHook.Store(&fn)
+}
+
+// -----------------------------------------------------------------------------
+// Per-key primary serialization gate
+// -----------------------------------------------------------------------------
+
+func (s *IdemStore) acquirePrimaryKeyGate(ctx context.Context, mk idemMapKey) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	for {
+		if s.rt.Closed() {
+			return 0, engine.ErrEngineClosed
+		}
+		if err := s.rt.UnhealthyError(); err != nil {
+			return 0, err
+		}
+		if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() {
+			return 0, engine.ErrFenced
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, contextCauseOrErr(ctx)
+		}
+
+		st.gateMu.Lock()
+		g := st.gates[mk]
+		if g == nil {
+			tok := s.nextGateToken.Add(1)
+			ng := idemKeyGatePool.Get().(*idemKeyGate)
+			ng.ch = nil
+			ng.bound = nil
+			ng.boundClosed = false
+			ng.token = tok
+			ng.primary = true
+			ng.lsn0 = 0
+			ng.extraLSNs = ng.extraLSNs[:0]
+			st.gates[mk] = ng
+			st.gateCount.Add(1)
+			st.gateMu.Unlock()
+			return tok, nil
+		}
+		primary := g.primary
+		if g.ch == nil {
+			g.ch = make(chan struct{})
+		}
+		waitCh := g.ch
+		var boundCh chan struct{}
+		if primary {
+			if g.bound == nil && !g.boundClosed {
+				g.bound = make(chan struct{})
+			}
+			boundCh = g.bound
+		}
+		maxLSN := g.maxLSN()
+		st.gateMu.Unlock()
+
+		fenceCh := s.rt.FenceCh()
+		healthCh := s.rt.HealthCh()
+
+		// Re-check health/fence/closed after capturing channels to avoid waiting
+		// on a closed, unhealthy, wiping, or already-fenced shard.
+		if s.rt.Closed() {
+			return 0, engine.ErrEngineClosed
+		}
+		if err := s.rt.UnhealthyError(); err != nil {
+			return 0, err
+		}
+		if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.Wiping() {
+			return 0, engine.ErrFenced
+		}
+
+		if primary {
+			select {
+			case <-waitCh:
+			case <-boundCh:
+			case <-healthCh:
+				if s.rt.Closed() {
+					return 0, engine.ErrEngineClosed
+				}
+				if err := s.rt.UnhealthyError(); err != nil {
+					return 0, err
+				}
+				if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() {
+					return 0, engine.ErrFenced
+				}
+			case <-fenceCh:
+				if s.rt.Closed() {
+					return 0, engine.ErrEngineClosed
+				}
+				return 0, engine.ErrFenced
+			case <-ctx.Done():
+				return 0, contextCauseOrErr(ctx)
+			}
+			continue
+		}
+
+		if maxLSN > 0 {
+			if s.rt.CommitTracking() && s.rt.CommittedLSN() < maxLSN {
+				if err := s.rt.WaitCommitted(ctx, maxLSN); err != nil {
+					return 0, mapIdemShardErr(err)
+				}
+			} else if !s.rt.CommitTracking() && s.rt.CommittedLSN() < maxLSN && s.rt.DurableLSN() >= maxLSN {
+				// Defense-in-depth for standalone shards: if a prior durable
+				// record somehow stayed uncommitted, advance commit so it can
+				// apply and release the per-key gate instead of parking forever.
+				s.rt.AdvanceCommit(maxLSN)
+			}
+			if s.rt.CommittedLSN() >= maxLSN && s.rt.AppliedLSN() < maxLSN {
+				if err := s.drainCommittedToApplied(ctx, maxLSN); err != nil {
+					return 0, mapIdemShardErr(err)
+				}
+			}
+		}
+
+		select {
+		case <-waitCh:
+		case <-healthCh:
+			if s.rt.Closed() {
+				return 0, engine.ErrEngineClosed
+			}
+			if err := s.rt.UnhealthyError(); err != nil {
+				return 0, err
+			}
+			if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() {
+				return 0, engine.ErrFenced
+			}
+		case <-fenceCh:
+			if s.rt.Closed() {
+				return 0, engine.ErrEngineClosed
+			}
+			return 0, engine.ErrFenced
+		case <-ctx.Done():
+			return 0, contextCauseOrErr(ctx)
+		}
+	}
+}
+
+func closeKeyGateBound(g *idemKeyGate) {
+	if !g.boundClosed {
+		g.boundClosed = true
+		if g.bound != nil {
+			close(g.bound)
+		}
+	}
+}
+
+func (s *IdemStore) releaseUnboundKeyGate(mk idemMapKey, token uint64) {
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	st.gateMu.Lock()
+	if g := st.gates[mk]; g != nil && g.primary && g.token == token {
+		g.primary = false
+		closeKeyGateBound(g)
+		if !g.hasLSN() {
+			delete(st.gates, mk)
+			st.gateCount.Add(-1)
+			st.gateMu.Unlock()
+			recycleKeyGate(g)
+			return
+		}
+	}
+	st.gateMu.Unlock()
+}
+
+func (s *IdemStore) bindPrimaryKeyGateToLSN(mk idemMapKey, token, lsn uint64) {
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	st.gateMu.Lock()
+	if g := st.gates[mk]; g != nil && g.token == token {
+		g.primary = false
+		g.addLSN(lsn)
+		closeKeyGateBound(g)
+	} else if g != nil {
+		g.addLSN(lsn)
+		if !g.primary {
+			closeKeyGateBound(g)
+		}
+	} else {
+		ng := idemKeyGatePool.Get().(*idemKeyGate)
+		ng.ch = nil
+		ng.bound = nil
+		ng.boundClosed = true
+		ng.token = 0
+		ng.primary = false
+		ng.lsn0 = lsn
+		ng.extraLSNs = ng.extraLSNs[:0]
+		st.gates[mk] = ng
+		st.gateCount.Add(1)
+	}
+	st.gateMu.Unlock()
+}
+
+func (s *IdemStore) registerStagedKeyGateLSN(mk idemMapKey, lsn uint64) {
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	st.gateMu.Lock()
+	if g := st.gates[mk]; g != nil {
+		g.addLSN(lsn)
+	} else {
+		ng := idemKeyGatePool.Get().(*idemKeyGate)
+		ng.ch = nil
+		ng.bound = nil
+		ng.boundClosed = true
+		ng.token = 0
+		ng.primary = false
+		ng.lsn0 = lsn
+		ng.extraLSNs = ng.extraLSNs[:0]
+		st.gates[mk] = ng
+		st.gateCount.Add(1)
+	}
+	st.gateMu.Unlock()
+}
+
+func (s *IdemStore) releaseKeyGateLSN(mk idemMapKey, lsn uint64) {
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	st.gateMu.Lock()
+	var recycled *idemKeyGate
+	if g := st.gates[mk]; g != nil {
+		recycled = removeLSNFromGate(st, mk, g, lsn)
+	}
+	st.gateMu.Unlock()
+	if recycled != nil {
+		recycleKeyGate(recycled)
+	}
+}
+
+func (s *IdemStore) releaseAppliedKeyGates(applied []idemAppliedKey) {
+	for _, ak := range applied {
+		st := &s.stripes[idemStripeIndex(ak.mk.accountID, ak.mk.key)]
+		st.gateMu.Lock()
+		var recycled *idemKeyGate
+		if g := st.gates[ak.mk]; g != nil {
+			recycled = removeLSNFromGate(st, ak.mk, g, ak.lsn)
+		}
+		st.gateMu.Unlock()
+		if recycled != nil {
+			recycleKeyGate(recycled)
+		}
+	}
+}
+
+func removeLSNFromGate(st *idemStripe, mk idemMapKey, g *idemKeyGate, lsn uint64) *idemKeyGate {
+	g.dropLSNsAtOrBelow(lsn)
+	if !g.primary && !g.hasLSN() {
+		delete(st.gates, mk)
+		st.gateCount.Add(-1)
+		return g
 	}
 	return nil
 }
 
+func (s *IdemStore) releaseKeyGatesAbove(afterLSN uint64) {
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		st.gateMu.Lock()
+		var recycled []*idemKeyGate
+		for mk, g := range st.gates {
+			g.dropLSNsAbove(afterLSN)
+			if !g.primary && !g.hasLSN() {
+				delete(st.gates, mk)
+				st.gateCount.Add(-1)
+				recycled = append(recycled, g)
+			}
+		}
+		st.gateMu.Unlock()
+		for _, g := range recycled {
+			recycleKeyGate(g)
+		}
+	}
+}
+
+func (s *IdemStore) clearAllKeyGates() {
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		st.gateMu.Lock()
+		var recycled []*idemKeyGate
+		for mk, g := range st.gates {
+			delete(st.gates, mk)
+			st.gateCount.Add(-1)
+			recycled = append(recycled, g)
+		}
+		st.gateMu.Unlock()
+		for _, g := range recycled {
+			recycleKeyGate(g)
+		}
+	}
+}
+
+// drainCommittedToApplied synchronously drains committed staged entries through
+// targetLSN into committed stripe state so callers never observe stale stripes
+// while the background applier catches up to CommittedLSN.
+func (s *IdemStore) drainCommittedToApplied(ctx context.Context, targetLSN uint64) error {
+	if targetLSN == 0 || s.rt.AppliedLSN() >= targetLSN {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for s.rt.AppliedLSN() < targetLSN {
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
+		if s.rt.Closed() {
+			return shard.ErrClosed
+		}
+		if s.rt.Wiping() {
+			return shard.ErrFenced
+		}
+		if s.rt.NeedsCatchup() || s.rt.Installing() {
+			return shard.ErrNeedsCatchup
+		}
+		if err := s.rt.UnhealthyError(); err != nil {
+			return err
+		}
+		curC := s.rt.CommittedLSN()
+		want := min(targetLSN, curC)
+		if want == 0 || s.rt.AppliedLSN() >= want {
+			return nil
+		}
+		progressed, needRetry, err := s.rt.StepApplyUpTo(ctx, want)
+		if err != nil {
+			return err
+		}
+		if s.rt.AppliedLSN() >= want {
+			return nil
+		}
+		if !progressed || needRetry {
+			if !needRetry {
+				s.rt.WakeApplier()
+			}
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-s.rt.HealthCh():
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+				return contextCauseOrErr(ctx)
+			}
+		}
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Primary Mutations & Reads
+// -----------------------------------------------------------------------------
+
 // Claim atomically records a new idempotency claim for (accountID, key) -> runID.
 //
-// If a live, unexpired claim already exists, Claim returns (existingRunID,
-// IdemClaimExists, nil) so the caller can perform phantom-key recovery against
-// the target run shard. If the key is actively tombstoned, Claim returns
-// (originalRunID, IdemClaimTombstone, nil).
+// Same-key decisions are serialized on the primary via a per-key gate held
+// until the staged WAL record is applied or truncated (even on caller context
+// cancellation). Stripes hold committed entries only.
 func (s *IdemStore) Claim(
 	ctx context.Context,
 	accountID string,
@@ -401,10 +916,22 @@ func (s *IdemStore) Claim(
 	if runID == (ulid.ULID{}) {
 		return ulid.ULID{}, IdemClaimNotFound, fmt.Errorf("cluster: idem claim requires non-zero runID: %w", statestore.ErrInvalidArg)
 	}
-	if s.closed.Load() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.rt.Closed() {
 		return ulid.ULID{}, IdemClaimNotFound, engine.ErrEngineClosed
 	}
-	if s.clientWritesBlocked() {
+	if err := s.rt.UnhealthyError(); err != nil {
+		return ulid.ULID{}, IdemClaimNotFound, err
+	}
+	if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.Wiping() {
+		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
+	}
+	// Fail closed when CommitTracking is active without a ReplicationHook so
+	// primary writes never stage and wait indefinitely for a commit that cannot
+	// arrive.
+	if s.rt.CommitTracking() && !s.hasReplHook.Load() {
 		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
 	}
 	if ttl <= 0 {
@@ -414,100 +941,179 @@ func (s *IdemStore) Claim(
 	mk := idemMapKey{accountID: accountID, key: key}
 	st := &s.stripes[idemStripeIndex(accountID, key)]
 
-	for {
+	// Fast path for already-committed, unexpired overlay hits (single-key
+	// contention): when no per-key gates are active on this stripe and applied
+	// state is caught up with commit, serve the committed hit under RLock with
+	// zero gate, channel, or closure allocations. Only check the in-memory
+	// stripe map here (never Pebble) so distinct-key misses do not pay double
+	// Pebble lookups. Re-verify runtime atomics after RUnlock and consult
+	// WaitReadVisible in CommitTracking mode so WipeForInstall, Fence, fatal
+	// health errors, and leadership loss are strictly honored.
+	if st.gateCount.Load() == 0 && s.rt.AppliedLSN() >= s.rt.CommittedLSN() &&
+		!s.rt.NeedsCatchup() && !s.rt.Installing() && !s.rt.Wiping() {
 		nowMS := s.clock.NowMS()
-		expiresAtMS := nowMS + ttl.Milliseconds()
-
-		st.mu.Lock()
+		st.mu.RLock()
 		cur, hadCur := st.entries[mk]
-		inOverlay := hadCur
-		if !hadCur && s.pebble != nil {
-			pEnt, pFound, pErr := s.pebble.get(mk)
-			if pErr != nil {
-				st.mu.Unlock()
-				return ulid.ULID{}, IdemClaimNotFound, pErr
-			}
-			if pFound {
-				cur = pEnt
-				hadCur = true
-			}
-		}
-		if hadCur {
-			if s.needsCommitWait(cur.walLSN) {
-				waitLSN := cur.walLSN
-				st.mu.Unlock()
-				if err := s.waitEntryCommitted(ctx, waitLSN); err != nil {
-					return ulid.ULID{}, IdemClaimNotFound, err
+		st.mu.RUnlock()
+		if hadCur && nowMS < cur.expiresAtMS {
+			if st.gateCount.Load() == 0 && !s.rt.Closed() && !s.rt.Fenced() && !s.rt.ReplicaOnly() &&
+				!s.rt.Wiping() && !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
+				if s.rt.CommitTracking() {
+					noOpLSN := cur.walLSN
+					if noOpLSN == 0 {
+						noOpLSN = s.rt.CommittedLSN()
+					}
+					if err := s.rt.WaitReadVisible(ctx, noOpLSN); err != nil {
+						return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+					}
 				}
-				continue
-			}
-			if nowMS < cur.expiresAtMS {
-				st.mu.Unlock()
 				if cur.tombstoned {
 					return cur.runID, IdemClaimTombstone, nil
 				}
 				return cur.runID, IdemClaimExists, nil
 			}
 		}
-
-		if !inOverlay && s.pebble != nil {
-			if count := s.overlayCount.Load(); count >= int64(s.pebble.hardOverlayMaxItems) {
-				st.mu.Unlock()
-				s.maybePersistOverlay()
-				baseErr := fmt.Errorf("cluster: idem shard %d overlay full (%d >= %d): %w: %w",
-					s.shardID, count, s.pebble.hardOverlayMaxItems, ErrIdemOverlayFull, statestore.ErrLimitExceeded)
-				err := &shard.OverloadError{
-					Reason: shard.OverloadOverlayBudget,
-					Detail: fmt.Sprintf("idem shard %d overlay %d >= %d", s.shardID, count, s.pebble.hardOverlayMaxItems),
-					Err:    baseErr,
-				}
-				if shouldLog, consecutive, suppressed := s.pebble.overlayFullWarn.Fail(s.clock.MonoNow(), s.clock.Now(), err); shouldLog {
-					slog.Warn("cluster: idem overlay hard cap reached",
-						"shard_id", s.shardID,
-						"overlay_items", count,
-						"hard_cap", s.pebble.hardOverlayMaxItems,
-						"consecutive", consecutive,
-						"suppressed", suppressed,
-					)
-				}
-				return ulid.ULID{}, IdemClaimNotFound, err
-			}
-			s.pebble.overlayFullWarn.Succeed()
-		}
-
-		payload := encodeIdemWALPayload(idemWALOpClaim, accountID, key, runID, expiresAtMS)
-		sa, rec, err := s.stageWAL(payload)
-		if err != nil {
-			st.mu.Unlock()
-			return ulid.ULID{}, IdemClaimNotFound, err
-		}
-
-		nextEnt := idemEntry{
-			runID:       runID,
-			expiresAtMS: expiresAtMS,
-			tombstoned:  false,
-			walLSN:      sa.LSN,
-		}
-		if hadCur {
-			pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
-			if cur.walLSN > pruneLSN || (!inOverlay && (s.commitTracking.Load() || s.minSnapFloor.Load() > 0)) {
-				nextEnt.prevs = idemPrevVersions(cur, pruneLSN)
-			}
-		}
-		st.entries[mk] = nextEnt
-		if !inOverlay {
-			s.overlayCount.Add(1)
-		}
-		st.mu.Unlock()
-
-		if err := s.finishWAL(ctx, sa, rec); err != nil {
-			return ulid.ULID{}, IdemClaimNotFound, err
-		}
-		if s.pebble != nil {
-			s.maybePersistOverlay()
-		}
-		return runID, IdemClaimCreated, nil
 	}
+
+	token, err := s.acquirePrimaryKeyGate(ctx, mk)
+	if err != nil {
+		return ulid.ULID{}, IdemClaimNotFound, err
+	}
+	gateOwned := true
+	defer func() {
+		if gateOwned {
+			s.releaseUnboundKeyGate(mk, token)
+		}
+	}()
+
+	if target := s.rt.CommittedLSN(); s.rt.AppliedLSN() < target {
+		if err := s.drainCommittedToApplied(ctx, target); err != nil {
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+		}
+	}
+
+	if err := s.rt.BeginEngineOp(); err != nil {
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+	}
+	if s.rt.Fenced() || s.rt.ReplicaOnly() {
+		s.rt.EndEngineOp()
+		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
+	}
+	if uErr := s.rt.UnhealthyError(); uErr != nil {
+		s.rt.EndEngineOp()
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(uErr)
+	}
+
+	nowMS := s.clock.NowMS()
+	expiresAtMS := nowMS + ttl.Milliseconds()
+
+	st.mu.RLock()
+	cur, hadCur := st.entries[mk]
+	inOverlay := hadCur
+	if !hadCur && s.pebble != nil {
+		pEnt, pFound, pErr := s.pebble.get(mk)
+		if pErr != nil {
+			st.mu.RUnlock()
+			s.rt.RecordReadError(pErr)
+			s.rt.EndEngineOp()
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pErr)
+		}
+		if pFound {
+			cur = pEnt
+			hadCur = true
+		}
+	}
+	st.mu.RUnlock()
+
+	if hadCur && nowMS < cur.expiresAtMS {
+		noOpRunID := cur.runID
+		noOpLSN := cur.walLSN
+		if noOpLSN == 0 {
+			noOpLSN = s.rt.CommittedLSN()
+		}
+		noOpStatus := IdemClaimExists
+		if cur.tombstoned {
+			noOpStatus = IdemClaimTombstone
+		}
+		s.rt.EndEngineOp()
+		if gateOwned {
+			s.releaseUnboundKeyGate(mk, token)
+			gateOwned = false
+		}
+		if s.rt.CommitTracking() {
+			if err := s.rt.WaitReadVisible(ctx, noOpLSN); err != nil {
+				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+			}
+		}
+		return noOpRunID, noOpStatus, nil
+	}
+
+	if !inOverlay && s.pebble != nil {
+		count := s.overlayCount.Load() + int64(s.engAdapter.staging.Len())
+		if count >= int64(s.pebble.hardOverlayMaxItems) {
+			s.maybePersistOverlay()
+			baseErr := fmt.Errorf("cluster: idem shard %d overlay full (%d >= %d): %w: %w",
+				s.shardID, count, s.pebble.hardOverlayMaxItems, ErrIdemOverlayFull, statestore.ErrLimitExceeded)
+			ovErr := &shard.OverloadError{
+				Reason: shard.OverloadOverlayBudget,
+				Detail: fmt.Sprintf("idem shard %d overlay %d >= %d", s.shardID, count, s.pebble.hardOverlayMaxItems),
+				Err:    baseErr,
+			}
+			if shouldLog, consecutive, suppressed := s.pebble.overlayFullWarn.Fail(s.clock.MonoNow(), s.clock.Now(), ovErr); shouldLog {
+				slog.Warn("cluster: idem overlay hard cap reached",
+					"shard_id", s.shardID,
+					"overlay_items", count,
+					"hard_cap", s.pebble.hardOverlayMaxItems,
+					"consecutive", consecutive,
+					"suppressed", suppressed,
+				)
+			}
+			s.rt.EndEngineOp()
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(ovErr)
+		}
+		s.pebble.overlayFullWarn.Succeed()
+	}
+
+	payload := encodeIdemWALPayload(idemWALOpClaim, accountID, key, runID, expiresAtMS)
+
+	s.stageOrderMu.Lock()
+	staged, stageErr := s.rt.StageWithHook(payload, func(id shard.RecordID) error {
+		// Runs while Runtime.stageMu.RLock() is STILL held so Fence,
+		// AppendTermBarrier, Truncate, and Reset cannot race ahead of
+		// staging enqueue or key-gate LSN binding (U0).
+		s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
+		gateOwned = false
+		if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
+			s.releaseKeyGateLSN(mk, id.LSN)
+			return addErr
+		}
+		return nil
+	})
+	s.stageOrderMu.Unlock()
+	s.rt.EndEngineOp()
+	if stageErr != nil {
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(stageErr)
+	}
+
+	if err := s.rt.Finish(ctx, staged); err != nil {
+		s.engAdapter.staging.ReleaseOutcome(staged.ID)
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+	}
+
+	val, outErr, delivered := s.engAdapter.staging.TakeOutcome(staged.ID)
+	if !delivered {
+		return ulid.ULID{}, IdemClaimNotFound, fmt.Errorf("%w: idem claim outcome not delivered for %s", engine.ErrMutationOutcomeUnknown, staged.ID)
+	}
+	if outErr != nil {
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(outErr)
+	}
+	if s.pebble != nil {
+		s.maybePersistOverlay()
+	}
+	if out, ok := val.(idemApplyOutcome); ok {
+		return out.runID, out.status, nil
+	}
+	return runID, IdemClaimCreated, nil
 }
 
 // TombstoneWithRunID marks (accountID, key) as tombstoned while preserving its
@@ -527,17 +1133,60 @@ func (s *IdemStore) TombstoneWithRunID(
 	if runID == (ulid.ULID{}) {
 		return fmt.Errorf("cluster: idem tombstone requires non-zero runID: %w", statestore.ErrInvalidArg)
 	}
-	if s.closed.Load() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
-	if s.clientWritesBlocked() {
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if s.rt.Fenced() || s.rt.ReplicaOnly() || s.rt.Wiping() {
+		return engine.ErrFenced
+	}
+	if s.rt.CommitTracking() && !s.hasReplHook.Load() {
 		return engine.ErrFenced
 	}
 
 	mk := idemMapKey{accountID: accountID, key: key}
 	st := &s.stripes[idemStripeIndex(accountID, key)]
 
-	for {
+	token, err := s.acquirePrimaryKeyGate(ctx, mk)
+	if err != nil {
+		return err
+	}
+	gateOwned := true
+	defer func() {
+		if gateOwned {
+			s.releaseUnboundKeyGate(mk, token)
+		}
+	}()
+
+	if target := s.rt.CommittedLSN(); s.rt.AppliedLSN() < target {
+		if err := s.drainCommittedToApplied(ctx, target); err != nil {
+			return mapIdemShardErr(err)
+		}
+	}
+
+	var (
+		noOp    bool
+		noOpLSN uint64
+		staged  shard.Staged
+	)
+
+	if err := s.rt.BeginEngineOp(); err != nil {
+		return mapIdemShardErr(err)
+	}
+	err = func() error {
+		defer s.rt.EndEngineOp()
+		if s.rt.Fenced() || s.rt.ReplicaOnly() {
+			return engine.ErrFenced
+		}
+		if uErr := s.rt.UnhealthyError(); uErr != nil {
+			return uErr
+		}
+
 		nowMS := s.clock.NowMS()
 		st.mu.Lock()
 		cur, exists := st.entries[mk]
@@ -546,6 +1195,7 @@ func (s *IdemStore) TombstoneWithRunID(
 			pEnt, pFound, pErr := s.pebble.get(mk)
 			if pErr != nil {
 				st.mu.Unlock()
+				s.rt.RecordReadError(pErr)
 				return pErr
 			}
 			if pFound {
@@ -553,32 +1203,21 @@ func (s *IdemStore) TombstoneWithRunID(
 				exists = true
 			}
 		}
-		if exists && s.needsCommitWait(cur.walLSN) {
-			waitLSN := cur.walLSN
-			st.mu.Unlock()
-			if err := s.waitEntryCommitted(ctx, waitLSN); err != nil {
-				return err
-			}
-			continue
-		}
-		hadExpiredCur := false
-		var expiredCur idemEntry
+
 		if exists && nowMS >= cur.expiresAtMS {
-			expiredCur = cur
-			hadExpiredCur = true
 			if inOverlay {
-				pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
+				pruneLSN := s.versionPruneCutoff(s.rt.AppliedLSN())
 				if cur.walLSN <= pruneLSN {
 					if s.pebble != nil {
 						st.pebbleDelGen.Add(1)
-						if err := s.pebble.deleteKeysFromPebbleStripeLocked([]idemMapKey{mk}); err != nil {
+						if delErr := s.pebble.deleteKeysFromPebbleStripeLocked([]idemMapKey{mk}); delErr != nil {
 							st.mu.Unlock()
-							return err
+							s.rt.RecordEngineOpError(delErr)
+							return delErr
 						}
 					}
 					delete(st.entries, mk)
 					s.overlayCount.Add(-1)
-					inOverlay = false
 				}
 			}
 			exists = false
@@ -588,6 +1227,11 @@ func (s *IdemStore) TombstoneWithRunID(
 		if exists {
 			if cur.runID != runID {
 				st.mu.Unlock()
+				noOp = true
+				noOpLSN = cur.walLSN
+				if noOpLSN == 0 {
+					noOpLSN = s.rt.CommittedLSN()
+				}
 				return nil
 			}
 			// Never extend an existing entry's expiration timestamp.
@@ -596,47 +1240,73 @@ func (s *IdemStore) TombstoneWithRunID(
 			}
 			if cur.tombstoned && cur.expiresAtMS <= targetExp {
 				st.mu.Unlock()
+				noOp = true
+				noOpLSN = cur.walLSN
+				if noOpLSN == 0 {
+					noOpLSN = s.rt.CommittedLSN()
+				}
 				return nil
 			}
 		}
+		st.mu.Unlock()
+
 		if targetExp <= nowMS {
-			st.mu.Unlock()
+			noOp = true
+			noOpLSN = s.rt.CommittedLSN()
 			return nil
 		}
 
 		payload := encodeIdemWALPayload(idemWALOpTombstone, accountID, key, runID, targetExp)
-		sa, rec, err := s.stageWAL(payload)
-		if err != nil {
-			st.mu.Unlock()
-			return err
-		}
 
-		nextEnt := idemEntry{
-			runID:       runID,
-			expiresAtMS: targetExp,
-			tombstoned:  true,
-			walLSN:      sa.LSN,
+		s.stageOrderMu.Lock()
+		stRes, stageErr := s.rt.StageWithHook(payload, func(id shard.RecordID) error {
+			s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
+			gateOwned = false
+			if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
+				s.releaseKeyGateLSN(mk, id.LSN)
+				return addErr
+			}
+			return nil
+		})
+		s.stageOrderMu.Unlock()
+		if stageErr != nil {
+			return stageErr
 		}
-		pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
-		if exists {
-			nextEnt.prevs = idemPrevVersions(cur, pruneLSN)
-		} else if hadExpiredCur && expiredCur.walLSN > pruneLSN {
-			nextEnt.prevs = idemPrevVersions(expiredCur, pruneLSN)
+		staged = stRes
+		return nil
+	}()
+	if err != nil {
+		return mapIdemShardErr(err)
+	}
+	if noOp {
+		if gateOwned {
+			s.releaseUnboundKeyGate(mk, token)
+			gateOwned = false
 		}
-		st.entries[mk] = nextEnt
-		if !inOverlay {
-			s.overlayCount.Add(1)
-		}
-		st.mu.Unlock()
-
-		if err := s.finishWAL(ctx, sa, rec); err != nil {
-			return err
-		}
-		if s.pebble != nil {
-			s.maybePersistOverlay()
+		if s.rt.CommitTracking() {
+			if err := s.rt.WaitReadVisible(ctx, noOpLSN); err != nil {
+				return mapIdemShardErr(err)
+			}
 		}
 		return nil
 	}
+
+	if err := s.rt.Finish(ctx, staged); err != nil {
+		s.engAdapter.staging.ReleaseOutcome(staged.ID)
+		return mapIdemShardErr(err)
+	}
+
+	_, outErr, delivered := s.engAdapter.staging.TakeOutcome(staged.ID)
+	if !delivered {
+		return fmt.Errorf("%w: idem tombstone outcome not delivered for %s", engine.ErrMutationOutcomeUnknown, staged.ID)
+	}
+	if outErr != nil {
+		return mapIdemShardErr(outErr)
+	}
+	if s.pebble != nil {
+		s.maybePersistOverlay()
+	}
+	return nil
 }
 
 // Lookup performs a read-only lookup for (accountID, key) honoring current
@@ -646,52 +1316,121 @@ func (s *IdemStore) Lookup(accountID, key string) (ulid.ULID, IdemClaimStatus) {
 	return id, st
 }
 
-// LookupContext performs a committed-only read lookup for (accountID, key),
-// waiting outside stripe locks if the entry's WAL mutation is not yet
-// committed.
+// LookupContext performs a committed-only read lookup for (accountID, key).
+// It fast-fails immediately during WipeForInstall or when unhealthy.
 func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (ulid.ULID, IdemClaimStatus, error) {
-	if s.closed.Load() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.rt.Closed() {
 		return ulid.ULID{}, IdemClaimNotFound, engine.ErrEngineClosed
 	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return ulid.ULID{}, IdemClaimNotFound, err
+	}
+	// A fenced commit-tracked store can miss committed records; every lookup on
+	// it returns ErrFenced, matching Engine.LookupIdempotency.
+	if s.rt.CommitTracking() && s.rt.Fenced() {
+		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
+	}
+	if s.rt.Installing() || s.rt.Wiping() {
+		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
+	}
+
 	mk := idemMapKey{accountID: accountID, key: key}
 	st := &s.stripes[idemStripeIndex(accountID, key)]
 
-	for {
-		// a fenced store can contain replayed records that are not committed
-		// and can miss committed records.  every lookup on it returns
-		// ErrFenced, as Engine.LookupIdempotency does.
-		if s.commitTracking.Load() && s.fenced.Load() {
-			return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
+	// On a commit-tracked primary, if this key has an uncommitted staged write
+	// in flight (or recovered from WAL tail), wait for it to commit and apply
+	// via ReadCommitWaiter so LookupContext is linearizable.
+	if s.rt.CommitTracking() && !s.rt.ReplicaOnly() && !s.rt.Fenced() && !s.rt.NeedsCatchup() && !s.rt.Installing() {
+		var stagedLSN uint64
+		if st.gateCount.Load() > 0 {
+			st.gateMu.Lock()
+			if g := st.gates[mk]; g != nil {
+				stagedLSN = g.maxLSN()
+			}
+			st.gateMu.Unlock()
 		}
-		nowMS := s.clock.NowMS()
+		if stagedLSN > s.rt.CommittedLSN() {
+			if err := s.rt.WaitCommitted(ctx, stagedLSN); err != nil {
+				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+			}
+			if err := s.drainCommittedToApplied(ctx, stagedLSN); err != nil {
+				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+			}
+		}
+	}
+
+	// Ensure committed records are applied before reading stripes (fast-path is
+	// two atomic loads when A == C).
+	if !s.rt.Fenced() && !s.rt.NeedsCatchup() {
+		if target := s.rt.CommittedLSN(); s.rt.AppliedLSN() < target {
+			if err := s.drainCommittedToApplied(ctx, target); err != nil {
+				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+			}
+		}
+	}
+
+	var (
+		ent       idemEntry
+		ok        bool
+		nowMS     int64
+		pebbleErr error
+	)
+
+	err := s.rt.BeginEngineOp()
+	if err == nil {
+		nowMS = s.clock.NowMS()
 		st.mu.RLock()
-		ent, ok := st.entries[mk]
-		var pebbleErr error
+		ent, ok = st.entries[mk]
 		if !ok && s.pebble != nil {
 			ent, ok, pebbleErr = s.pebble.get(mk)
 		}
 		st.mu.RUnlock()
 		if pebbleErr != nil {
-			return ulid.ULID{}, IdemClaimNotFound, pebbleErr
+			s.rt.RecordReadError(pebbleErr)
 		}
-		if !ok {
-			return ulid.ULID{}, IdemClaimNotFound, nil
+		s.rt.EndEngineOp()
+		if pebbleErr != nil {
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pebbleErr)
 		}
-		if s.needsCommitWait(ent.walLSN) {
-			if err := s.waitEntryCommitted(ctx, ent.walLSN); err != nil {
-				return ulid.ULID{}, IdemClaimNotFound, err
+	} else {
+		// On a standalone non-commit-tracked store whose RebuildFromWAL refused
+		// rollback without wiping live keys (NeedsCatchup && !Installing &&
+		// !Wiping), preserve read access to intact local keys.
+		if errors.Is(err, shard.ErrNeedsCatchup) && !s.rt.CommitTracking() && !s.rt.Installing() && !s.rt.Wiping() && !s.rt.Closed() {
+			nowMS = s.clock.NowMS()
+			st.mu.RLock()
+			ent, ok = st.entries[mk]
+			if !ok && s.pebble != nil {
+				ent, ok, pebbleErr = s.pebble.get(mk)
 			}
-			continue
+			st.mu.RUnlock()
+			if pebbleErr != nil {
+				s.rt.RecordReadError(pebbleErr)
+				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pebbleErr)
+			}
+		} else {
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
 		}
-		if nowMS >= ent.expiresAtMS {
-			return ulid.ULID{}, IdemClaimNotFound, nil
-		}
-		if ent.tombstoned {
-			return ent.runID, IdemClaimTombstone, nil
-		}
-		return ent.runID, IdemClaimExists, nil
 	}
+
+	if !ok {
+		return ulid.ULID{}, IdemClaimNotFound, nil
+	}
+	if nowMS >= ent.expiresAtMS {
+		return ulid.ULID{}, IdemClaimNotFound, nil
+	}
+	if ent.tombstoned {
+		return ent.runID, IdemClaimTombstone, nil
+	}
+	return ent.runID, IdemClaimExists, nil
 }
+
+// -----------------------------------------------------------------------------
+// Expiry sweeping & in-memory checkpoint
+// -----------------------------------------------------------------------------
 
 // sweepCutoffMS returns the expiration cutoff for background sweeping and
 // snapshot compaction. Followers subtract followerExpiryGrace because they do
@@ -699,7 +1438,7 @@ func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (u
 // still live on a primary behind their local clock.
 func (s *IdemStore) sweepCutoffMS() int64 {
 	nowMS := s.clock.NowMS()
-	if s.replicaOnly.Load() || s.fenced.Load() {
+	if s.rt.ReplicaOnly() || s.rt.Fenced() {
 		return nowMS - followerExpiryGrace.Milliseconds()
 	}
 	return nowMS
@@ -707,8 +1446,7 @@ func (s *IdemStore) sweepCutoffMS() int64 {
 
 // SweepExpired removes a bounded batch of expired committed entries across
 // stripes (and Pebble's expiry index when enabled) and returns the number of
-// reclaimed entries. Callers requiring cancellation or a deadline should use
-// SweepExpiredContext.
+// reclaimed entries.
 func (s *IdemStore) SweepExpired() int {
 	removed, _ := s.SweepExpiredContext(context.Background())
 	return removed
@@ -716,10 +1454,7 @@ func (s *IdemStore) SweepExpired() int {
 
 // SweepExpiredContext removes a bounded batch of expired committed entries
 // (at most defaultIdemSweepBatchLimit keys or defaultIdemSweepTimeBudget wall
-// time per pass) while respecting ctx cancellation, resuming from saved stripe
-// and Pebble expiry-index cursors on subsequent passes. Uncommitted entries are
-// preserved so an in-flight overwrite with a shorter expiry cannot drop its
-// prior committed entry before commit.
+// time per pass) while respecting ctx cancellation.
 func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -727,32 +1462,42 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, contextCauseOrErr(ctx)
 	}
-	if s.closed.Load() || s.fenced.Load() {
+	if s.rt.Closed() || s.rt.Fenced() || s.rt.Installing() || s.rt.NeedsCatchup() || s.rt.UnhealthyError() != nil {
+		return 0, nil
+	}
+	if !s.hasData.Load() {
 		return 0, nil
 	}
 	if s.pebble != nil {
-		// Serialize against persistCommittedReclaimLocked and lifecycle resets
-		// so a concurrent overlay drain cannot write a stale pre-sweep copy
-		// into Pebble while SweepExpired removes expired entries.
-		s.reclaimMu.Lock()
-		defer s.reclaimMu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return 0, contextCauseOrErr(ctx)
-		}
-		if s.closed.Load() || s.fenced.Load() {
-			return 0, nil
-		}
+		var removed int
+		err := s.rt.WithReclaim(func() error {
+			var sweepErr error
+			removed, sweepErr = s.sweepExpiredReclaimLocked(ctx)
+			return sweepErr
+		})
+		return removed, err
+	}
+	return s.sweepExpiredReclaimLocked(ctx)
+}
+
+func (s *IdemStore) sweepExpiredReclaimLocked(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, contextCauseOrErr(ctx)
+	}
+	if s.rt.Closed() || s.rt.Fenced() || s.rt.Installing() || s.rt.NeedsCatchup() {
+		return 0, nil
 	}
 
 	cutoffMS := s.sweepCutoffMS()
-	trackCommit := s.commitTracking.Load()
-	safeLSN := s.committedLSN.Load()
+	safeLSN := s.rt.AppliedLSN()
 	startMono := s.clock.MonoNow()
 	budget := defaultIdemSweepBatchLimit
 	removed := 0
 
+	genBefore := s.dataGen.Load()
 	startStripe := int(s.sweepStripe.Load() % idemStripeCount)
 	completedAllStripes := true
+	overlayNonEmpty := false
 	for offset := range idemStripeCount {
 		idx := (startStripe + offset) % idemStripeCount
 		if err := ctx.Err(); err != nil {
@@ -772,7 +1517,7 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 		if s.pebble != nil {
 			var expiredKeys []idemMapKey
 			for k, ent := range st.entries {
-				if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
+				if hasSnapPin && ent.walLSN > pruneLSN {
 					continue
 				}
 				if cutoffMS >= ent.expiresAtMS {
@@ -795,7 +1540,7 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 			}
 		} else {
 			for k, ent := range st.entries {
-				if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
+				if hasSnapPin && ent.walLSN > pruneLSN {
 					continue
 				}
 				if cutoffMS >= ent.expiresAtMS {
@@ -809,6 +1554,9 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 				}
 			}
 		}
+		if len(st.entries) > 0 {
+			overlayNonEmpty = true
+		}
 		st.mu.Unlock()
 		if hitBudgetInStripe {
 			s.sweepStripe.Store(uint32(idx))
@@ -820,19 +1568,193 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 		s.sweepStripe.Store(0)
 	}
 
+	pebbleRemoved := 0
+	pebbleHasRemaining := false
 	if s.pebble != nil && budget > 0 {
 		elapsed := s.clock.MonoNow() - startMono
 		remaining := defaultIdemSweepTimeBudget - elapsed
 		if remaining > 0 {
-			pebbleRemoved, err := s.sweepPebbleExpired(ctx, cutoffMS, budget, remaining)
+			var err error
+			pebbleRemoved, pebbleHasRemaining, err = s.sweepPebbleExpiredWithRemaining(ctx, cutoffMS, budget, remaining)
 			removed += pebbleRemoved
 			if err != nil {
 				return removed, err
+			}
+		} else {
+			pebbleHasRemaining = true
+		}
+	} else if s.pebble != nil {
+		pebbleHasRemaining = true
+	}
+	if completedAllStripes && !overlayNonEmpty && s.dataGen.Load() == genBefore {
+		canClear := true
+		if s.pebble != nil {
+			// Skip the secondary primary-key iterator probe when sweepPebbleExpired
+			// already observed remaining live keys (unexpired expiry entry or
+			// budget/time stop), or when no keys were removed and Pebble is already
+			// known to hold primary keys.
+			if pebbleHasRemaining {
+				s.pebble.hasPrimaryKeys.Store(true)
+				canClear = false
+			} else if pebbleRemoved == 0 && s.pebble.hasPrimaryKeys.Load() {
+				canClear = false
+			} else {
+				hasKey, keyErr := s.pebble.hasAnyPrimaryKeyLocked()
+				if keyErr != nil || hasKey {
+					if keyErr == nil && hasKey {
+						s.pebble.hasPrimaryKeys.Store(true)
+					}
+					canClear = false
+				} else {
+					s.pebble.hasPrimaryKeys.Store(false)
+				}
+			}
+		}
+		if canClear {
+			s.hasData.Store(false)
+			if s.dataGen.Load() != genBefore {
+				s.hasData.Store(true)
 			}
 		}
 	}
 	return removed, nil
 }
+
+// checkpointMemoryReclaimLocked implements Engine.Checkpoint for in-memory
+// IdemStore (with or without SnapFS). Caller holds Runtime.reclaimMu.
+func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint64) shard.CheckpointResult {
+	if err := ctx.Err(); err != nil {
+		return shard.CheckpointResult{Err: contextCauseOrErr(ctx)}
+	}
+	if s.rt.Closed() {
+		return shard.CheckpointResult{Err: engine.ErrEngineClosed}
+	}
+	if s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() {
+		return shard.CheckpointResult{Deferred: true}
+	}
+
+	snapResetGen := s.rt.ResetGen()
+	var walResetGen uint64
+	if s.wal != nil {
+		walResetGen = s.wal.ShardResetGen(s.shardID)
+	}
+	tipTerm, durableLSN, _, tipHash := s.WALState()
+	safeLSN := min(upTo, s.rt.AppliedLSN(), s.rt.CommittedLSN())
+	if s.wal != nil {
+		safeLSN = min(safeLSN, durableLSN, s.rt.PersistedCommittedLSN())
+	}
+	cutoffMS := s.sweepCutoffMS()
+
+	if s.snapFS != nil {
+		var items []idemSnapItem
+		hasAnyRemaining := false
+		for i := range s.stripes {
+			st := &s.stripes[i]
+			st.mu.Lock()
+			pruneLSN := s.versionPruneCutoff(safeLSN)
+			for k, ent := range st.entries {
+				eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
+				if !ok {
+					continue
+				}
+				if ent.walLSN <= safeLSN {
+					if cutoffMS >= eff.expiresAtMS {
+						if ent.walLSN <= pruneLSN {
+							delete(st.entries, k)
+						}
+						continue
+					}
+					if ent.prevs != nil && ent.walLSN <= pruneLSN {
+						ent.prevs = nil
+						st.entries[k] = ent
+					}
+					items = append(items, idemSnapItem{mk: k, ent: eff})
+				} else if cutoffMS < eff.expiresAtMS {
+					items = append(items, idemSnapItem{mk: k, ent: eff})
+				}
+			}
+			if len(st.entries) > 0 {
+				hasAnyRemaining = true
+			}
+			st.mu.Unlock()
+		}
+		s.hasData.Store(hasAnyRemaining)
+
+		if safeLSN > s.lastSnapLSN {
+			metaTerm, metaHash, err := s.resolveWALMetaAtLSN(safeLSN, durableLSN, tipTerm, tipHash)
+			if err != nil {
+				return shard.CheckpointResult{Err: err}
+			}
+			if err := s.stageDiskSnapshotLocked(metaTerm, safeLSN, metaHash, items); err != nil {
+				return shard.CheckpointResult{Err: err}
+			}
+			if s.rt.Closed() || s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() ||
+				s.rt.ResetGen() != snapResetGen ||
+				(s.wal != nil && s.wal.ShardResetGen(s.shardID) != walResetGen) {
+				_ = s.snapFS.Remove(idemSnapTmpFilename)
+				if s.rt.Closed() {
+					return shard.CheckpointResult{Err: engine.ErrEngineClosed}
+				}
+				return shard.CheckpointResult{Deferred: true}
+			}
+			if err := s.commitDiskSnapshotLocked(); err != nil {
+				return shard.CheckpointResult{Err: err}
+			}
+			s.lastSnapLSN = safeLSN
+		}
+		return shard.CheckpointResult{CoveredLSN: s.lastSnapLSN}
+	}
+
+	// Pure in-memory (no SnapFS): sweep expired entries and report minLiveLSN-1
+	// so the WAL retains records for any surviving live entry.
+	var (
+		minLiveLSN      uint64
+		hasAnyRemaining bool
+	)
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		st.mu.Lock()
+		pruneLSN := s.versionPruneCutoff(safeLSN)
+		for k, ent := range st.entries {
+			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
+			if !ok {
+				continue
+			}
+			if ent.walLSN <= safeLSN {
+				if cutoffMS >= eff.expiresAtMS {
+					if ent.walLSN <= pruneLSN {
+						delete(st.entries, k)
+					}
+					continue
+				}
+				if ent.prevs != nil && ent.walLSN <= pruneLSN {
+					ent.prevs = nil
+					st.entries[k] = ent
+				}
+			}
+			if eff.walLSN > 0 && (minLiveLSN == 0 || eff.walLSN < minLiveLSN) {
+				minLiveLSN = eff.walLSN
+			}
+		}
+		if len(st.entries) > 0 {
+			hasAnyRemaining = true
+		}
+		st.mu.Unlock()
+	}
+	s.hasData.Store(hasAnyRemaining)
+
+	var covered uint64
+	if minLiveLSN > 0 {
+		covered = min(minLiveLSN-1, safeLSN)
+	} else {
+		covered = safeLSN
+	}
+	return shard.CheckpointResult{CoveredLSN: covered}
+}
+
+// -----------------------------------------------------------------------------
+// Snapshot version pinning (retained for concurrent in-memory snapshots)
+// -----------------------------------------------------------------------------
 
 func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool) (idemEntry, bool) {
 	if !trackCommit || ent.walLSN <= safeLSN {
@@ -846,10 +1768,9 @@ func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool
 	return idemEntry{}, false
 }
 
-// idemPrevVersions returns the prevs list for an entry that replaces cur.  it
-// keeps every version down to the newest one at or below committedLSN.  the
-// commit point can later stop between two of these versions, and idem.snap
-// then needs the version at that point.
+// idemPrevVersions returns the prevs list for an entry that replaces cur,
+// keeping versions down to the newest one at or below pruneCutoffLSN so
+// concurrent in-memory snapshots pinned at an earlier floor can read them.
 func idemPrevVersions(cur idemEntry, pruneCutoffLSN uint64) []idemEntry {
 	flat := cur
 	flat.prevs = nil
@@ -883,9 +1804,9 @@ func encodeSnapFloor(lsn uint64) uint64 {
 	return lsn + 1
 }
 
-// pinSnapFloor pins a snapshot version floor before reading committedLSN so
-// concurrent ReclaimWAL and overwrites retain older entry versions needed by
-// this SnapshotUpTo call.
+// pinSnapFloor pins a snapshot version floor before reading AppliedLSN so
+// concurrent ReclaimWAL and overwrites retain older committed versions needed
+// by an in-flight in-memory snapshot export.
 func (s *IdemStore) pinSnapFloor() (uint64, func()) {
 	const provisionalEncoded uint64 = 1 // encodes LSN 0
 	s.snapFloorMu.Lock()
@@ -893,7 +1814,7 @@ func (s *IdemStore) pinSnapFloor() (uint64, func()) {
 	s.recomputeMinSnapFloorLocked()
 	s.snapFloorMu.Unlock()
 
-	safeLSN := s.committedLSN.Load()
+	safeLSN := s.rt.AppliedLSN()
 	encoded := encodeSnapFloor(safeLSN)
 
 	s.snapFloorMu.Lock()
@@ -929,217 +1850,121 @@ func (s *IdemStore) versionPruneCutoff(safeLSN uint64) uint64 {
 	return safeLSN
 }
 
-type localSyncReplicationHook interface {
-	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
-}
+// -----------------------------------------------------------------------------
+// Deterministic Apply (called exclusively on committed records by ListStaging)
+// -----------------------------------------------------------------------------
 
-// clientWritesBlocked reports whether Claim and Tombstone must fail.  it reads
-// fenced before replicaOnly, and UnfenceFollower sets replicaOnly before it
-// clears fenced, so a client write can not stage on a follower.
-func (s *IdemStore) clientWritesBlocked() bool {
-	return s.fenced.Load() || s.replicaOnly.Load()
-}
-
-func (s *IdemStore) stageWAL(payload []byte) (wal.StagedAppend, wal.Record, error) {
-	s.stageMu.RLock()
-	if s.closed.Load() {
-		s.stageMu.RUnlock()
-		return wal.StagedAppend{}, wal.Record{}, engine.ErrEngineClosed
-	}
-	if s.clientWritesBlocked() {
-		s.stageMu.RUnlock()
-		return wal.StagedAppend{}, wal.Record{}, engine.ErrFenced
-	}
-	if s.wal == nil {
-		s.stageMu.RUnlock()
-		return wal.StagedAppend{}, wal.Record{}, nil
-	}
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
-	}
-	rec := wal.Record{
-		Type:    wal.RecUpdateMeta,
-		ShardID: s.shardID,
-		Term:    s.term.Load(),
-		Payload: payload,
-	}
-	sa, err := s.wal.AppendStagedSync(rec, true)
-	s.stageMu.RUnlock()
+func validateIdemWALPayload(payload []byte) error {
+	op, _, _, _, _, err := decodeIdemWALPayload(payload)
 	if err != nil {
-		return wal.StagedAppend{}, wal.Record{}, err
+		return err
 	}
-	rec.LSN = sa.LSN
-	rec.Term = sa.Term
-	rec.PrefixHash = sa.PrefixHash
-	return sa, rec, nil
-}
-
-func (s *IdemStore) finishWAL(ctx context.Context, sa wal.StagedAppend, rec wal.Record) error {
-	if s.wal == nil || sa.LSN == 0 {
-		return nil
+	if op != idemWALOpClaim && op != idemWALOpTombstone {
+		return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
 	}
-	s.advanceAppliedLSN(sa.LSN)
-	wrapUnknown := func(err error) error {
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
-			return err
-		}
-		return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
-	}
-	if s.fenced.Load() {
-		return wrapUnknown(engine.ErrFenced)
-	}
-	if hook := s.getReplicationHook(); hook != nil {
-		if lsh, ok := hook.(localSyncReplicationHook); ok {
-			if err := lsh.OnMutationWithLocalSync(ctx, rec, func() error {
-				return s.wal.WaitDurable(sa)
-			}); err != nil {
-				return wrapUnknown(err)
-			}
-			return nil
-		}
-		if err := s.wal.WaitDurable(sa); err != nil {
-			return wrapUnknown(err)
-		}
-		if err := hook.OnMutation(ctx, rec); err != nil {
-			return wrapUnknown(err)
-		}
-		return nil
-	}
-	if s.commitTracking.Load() {
-		return wrapUnknown(engine.ErrFenced)
-	}
-	if err := s.wal.WaitDurable(sa); err != nil {
-		return wrapUnknown(err)
-	}
-	if s.fenced.Load() || s.commitTracking.Load() {
-		return wrapUnknown(engine.ErrFenced)
-	}
-	s.advanceCommittedLSN(sa.LSN)
 	return nil
 }
 
-// FlushWAL forces an immediate Fdatasync of any buffered WAL records.
-func (s *IdemStore) FlushWAL() error {
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	if s.wal == nil {
-		return nil
-	}
-	return s.wal.Flush()
+func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
+	_, _, err := s.applyRecordMemoryWithOutcome(rec)
+	return err
 }
 
-func (s *IdemStore) ensureWALRegistered() {
-	if s.walCoord != nil && s.walForgotten.Swap(false) {
-		s.walCoord.RegisterShard(s.shardID)
+func (s *IdemStore) applyRecordMemoryWithOutcome(rec wal.Record) (idemMapKey, idemApplyOutcome, error) {
+	if rec.Type != wal.RecUpdateMeta {
+		return idemMapKey{}, idemApplyOutcome{}, nil
 	}
+	if hook := s.applyHook.Load(); hook != nil && *hook != nil {
+		if err := (*hook)(rec); err != nil {
+			return idemMapKey{}, idemApplyOutcome{}, err
+		}
+	}
+	op, accountID, key, runID, expiresAtMS, err := decodeIdemWALPayload(rec.Payload)
+	if err != nil {
+		return idemMapKey{}, idemApplyOutcome{}, err
+	}
+	mk := idemMapKey{accountID: accountID, key: key}
+	st := &s.stripes[idemStripeIndex(accountID, key)]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	cur, exists := st.entries[mk]
+	inOverlay := exists
+	snapPinned := s.minSnapFloor.Load() > 0
+	if !exists && s.pebble != nil && snapPinned {
+		pEnt, pFound, pErr := s.pebble.get(mk)
+		if pErr != nil {
+			return idemMapKey{}, idemApplyOutcome{}, pErr
+		}
+		if pFound {
+			cur = pEnt
+			exists = true
+		}
+	}
+
+	var (
+		next idemEntry
+		out  idemApplyOutcome
+	)
+	switch op {
+	case idemWALOpClaim:
+		next = idemEntry{
+			runID:       runID,
+			expiresAtMS: expiresAtMS,
+			tombstoned:  false,
+			walLSN:      rec.LSN,
+		}
+		out = idemApplyOutcome{
+			runID:       runID,
+			status:      IdemClaimCreated,
+			expiresAtMS: expiresAtMS,
+		}
+	case idemWALOpTombstone:
+		next = idemEntry{
+			runID:       runID,
+			expiresAtMS: expiresAtMS,
+			tombstoned:  true,
+			walLSN:      rec.LSN,
+		}
+		out = idemApplyOutcome{
+			runID:       runID,
+			status:      IdemClaimTombstone,
+			expiresAtMS: expiresAtMS,
+		}
+	default:
+		return idemMapKey{}, idemApplyOutcome{}, fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
+	}
+
+	if exists && snapPinned {
+		pruneLSN := s.versionPruneCutoff(s.rt.AppliedLSN())
+		next.prevs = idemPrevVersions(cur, pruneLSN)
+	}
+	st.entries[mk] = next
+	if !inOverlay {
+		s.overlayCount.Add(1)
+	}
+	s.markHasData()
+	return mk, out, nil
+}
+
+// -----------------------------------------------------------------------------
+// Lifecycle methods delegating to *shard.Runtime
+// -----------------------------------------------------------------------------
+
+// FlushWAL forces an immediate Fdatasync of any buffered WAL records.
+func (s *IdemStore) FlushWAL() error {
+	return mapIdemShardErr(s.rt.FlushWAL())
 }
 
 // EscalateStuckFenced moves a fenced IdemStore that pins the shared WAL into
-// NeedsCatchup, so the WAL segments that healthy shards no longer need can be
-// deleted.  it syncs the install marker before it sets needsCatchup or calls
-// ForgetShard, so a crash always reopens in NeedsCatchup.  it returns true only
-// when this call sets needsCatchup.
+// NeedsCatchup and releases its WAL floor via shard.Runtime.
 func (s *IdemStore) EscalateStuckFenced() (bool, error) {
-	if s.closed.Load() {
-		return false, engine.ErrEngineClosed
-	}
-	if !s.fenced.Load() || s.needsCatchup.Load() || (s.pebble != nil && s.pebble.installing.Load()) {
-		return false, nil
-	}
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	s.unfenceMu.Lock()
-	if s.closed.Load() {
-		s.unfenceMu.Unlock()
-		return false, engine.ErrEngineClosed
-	}
-	if !s.fenced.Load() || s.needsCatchup.Load() || (s.pebble != nil && s.pebble.installing.Load()) {
-		s.unfenceMu.Unlock()
-		return false, nil
-	}
-	var err error
-	switch {
-	case s.pebble != nil:
-		err = s.pebble.writeInstallMarker()
-	case s.snapFS != nil:
-		err = engine.WriteInstallMarker(s.snapFS)
-	default:
-		s.unfenceMu.Unlock()
-		return false, nil
-	}
-	if err != nil {
-		if errors.Is(err, engine.ErrInstallMarkerIndeterminate) && !s.closed.Load() {
-			// a failed stat or cleanup leaves it unknown whether the install
-			// marker is on disk.  needsCatchup makes Unfence and
-			// UnfenceFollower refuse to serve, because the next open wipes
-			// local state when the marker is on disk.  ForgetShard is not
-			// called, so the shared WAL keeps the records of this shard.
-			s.needsCatchup.Store(true)
-		}
-		s.unfenceMu.Unlock()
-		return false, err
-	}
-	s.needsCatchup.Store(true)
-	s.unfenceMu.Unlock()
-	if s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
-		s.walCoord.ForgetShard(s.shardID)
-	}
-	return true, nil
+	escalated, err := s.rt.EscalateStuckFenced()
+	return escalated, mapIdemShardErr(err)
 }
 
-// releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
-// once when needsCatchup is latched so a replica awaiting full snapshot catchup
-// does not pin sealed WAL segments shared with healthy shards on the same node.
-func (s *IdemStore) releaseWALForNeedsCatchup() {
-	if s.walCoord == nil || s.walForgotten.Load() {
-		return
-	}
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	s.releaseWALForNeedsCatchupLocked()
-}
-
-// releaseWALForNeedsCatchupLocked calls ForgetShard only after the install
-// marker write returns nil in this call, and the caller must lock reclaimMu and
-// applyMu.  a power loss can delete a marker file that is not synced, and the
-// shard then reopens without NeedsCatchup and without the released WAL records.
-// a store with no Pebble or SnapFS backend has no marker file and keeps the WAL
-// pinned.
-func (s *IdemStore) releaseWALForNeedsCatchupLocked() {
-	if s.walCoord == nil || s.closed.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
-		return
-	}
-	var err error
-	switch {
-	case s.pebble != nil:
-		err = s.pebble.writeInstallMarker()
-	case s.snapFS != nil:
-		err = engine.WriteInstallMarker(s.snapFS)
-	default:
-		return
-	}
-	if err != nil {
-		slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker could not be persisted",
-			"shard_id", s.shardID, "pebble", s.pebble != nil, "write_err", err)
-		return
-	}
-	if s.walForgotten.CompareAndSwap(false, true) {
-		s.walCoord.ForgetShard(s.shardID)
-	}
-}
-
-// ReclaimWAL sweeps a bounded batch of expired committed idempotency entries,
-// persists a durable on-disk snapshot when SnapFS is configured, and advances
-// this shard's WAL checkpoint in the shared WAL coordinator so obsolete sealed
-// segments can be reclaimed.
+// ReclaimWAL sweeps expired committed entries, checkpoints idem.snap or Pebble
+// SSTs, and advances the shared WAL reclaim floor via shard.Runtime.
 func (s *IdemStore) ReclaimWAL() error {
 	return s.ReclaimWALContext(context.Background())
 }
@@ -1153,255 +1978,24 @@ func (s *IdemStore) ReclaimWALContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return contextCauseOrErr(ctx)
 	}
-	if s.closed.Load() {
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
-	if s.wal == nil || s.walCoord == nil {
+	if s.wal == nil {
 		return nil
 	}
-	if s.needsCatchup.Load() {
-		s.releaseWALForNeedsCatchup()
-		return nil
-	}
-	if s.fenced.Load() {
-		return nil
-	}
-	if s.pebble != nil {
-		s.ensureWALRegistered()
-		// Actively sweep a bounded batch of expired overlay and Pebble keys
-		// before flushing SSTs so expired 24h entries are reclaimed
-		// incrementally without blocking WAL reclamation or overlay flushing.
-		if _, err := s.SweepExpiredContext(ctx); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return contextCauseOrErr(ctx)
-		}
-		_, err := s.persistCommitted(false, true, true)
-		return err
-	}
-
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	applyLocked := true
-	defer func() {
-		if applyLocked {
-			s.applyMu.Unlock()
-		}
-	}()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	if s.needsCatchup.Load() {
-		s.releaseWALForNeedsCatchupLocked()
-		return nil
-	}
-	// the store is fenced during a truncate, a catchup and a change of
-	// primary.  then its memory and its WAL can disagree, so this pass writes
-	// no idem.snap and does not move the WAL checkpoint.
-	if s.fenced.Load() {
-		return nil
-	}
-	s.ensureWALRegistered()
-	// a RecShardReset or RecShardTruncate for this shard changes these
-	// counters.  if one is written during this pass, the pass writes no
-	// idem.snap and no checkpoint.
-	walResetGen := s.wal.ShardResetGen(s.shardID)
-	coordResetGen := s.walCoord.ShardResetGen(s.shardID)
-
-	// Capture the safe committed durable applied boundary before scanning
-	// stripes so concurrent writes or unapplied pending follower records cannot
-	// be skipped by the checkpoint or written to idem.snap.
-	term, durableLSN, _, prefixHash := s.WALState()
-	safeLSN := min(durableLSN, s.appliedLSN.Load(), s.committedLSN.Load())
-	if pMin := s.pendingMinLSN.Load(); pMin > 0 {
-		if capLSN := pMin - 1; capLSN < safeLSN {
-			safeLSN = capLSN
-		}
-	}
-	cutoffMS := s.sweepCutoffMS()
-
-	if s.snapFS != nil {
-		var (
-			items      []idemSnapItem
-			minPrevLSN uint64
-		)
-		for i := range s.stripes {
-			st := &s.stripes[i]
-			st.mu.Lock()
-			pruneLSN := s.versionPruneCutoff(safeLSN)
-			for k, ent := range st.entries {
-				eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
-				if !ok {
-					continue
-				}
-				if ent.walLSN <= safeLSN {
-					if cutoffMS >= eff.expiresAtMS {
-						if ent.walLSN <= pruneLSN {
-							delete(st.entries, k)
-						}
-						continue
-					}
-					// the entry is committed, so its older versions are not
-					// read again once no active snapshot needs an earlier LSN.
-					if ent.prevs != nil && ent.walLSN <= pruneLSN {
-						ent.prevs = nil
-						st.entries[k] = ent
-					}
-					items = append(items, idemSnapItem{mk: k, ent: eff})
-				} else {
-					// An uncommitted overwrite is in flight for an already-committed
-					// entry: emit the prior committed entry into idem.snap so a crash
-					// or deposition rebuild never loses the committed idempotency key.
-					if cutoffMS < eff.expiresAtMS {
-						items = append(items, idemSnapItem{mk: k, ent: eff})
-					}
-					if eff.walLSN > 0 && (minPrevLSN == 0 || eff.walLSN < minPrevLSN) {
-						minPrevLSN = eff.walLSN
-					}
-				}
-			}
-			st.mu.Unlock()
-		}
-
-		// write and sync idem.snap.tmp without applyMu, so follower applies
-		// and their acks do not wait for the snapshot write.
-		writeSnap := safeLSN > s.lastSnapLSN
-		s.applyMu.Unlock()
-		applyLocked = false
-		if writeSnap && safeLSN != durableLSN {
-			// idem.snap carries the term and prefix hash of the record at
-			// safeLSN.  below the WAL tip, they are not the tip values.
-			found := false
-			if rst, ok := s.wal.ShardResetAnchor(s.shardID); ok && rst.LSN == safeLSN {
-				term, prefixHash, found = rst.Term, rst.PrefixHash, true
-			} else if err := s.wal.ReplayShardRange(s.shardID, safeLSN, safeLSN, func(rec wal.Record) error {
-				term, prefixHash, found = rec.Term, rec.PrefixHash, true
-				return nil
-			}); err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("cluster: idem shard %d has no wal record at lsn %d", s.shardID, safeLSN)
+	if !s.rt.Fenced() && !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
+		if target := s.rt.CommittedLSN(); s.rt.AppliedLSN() < target {
+			if err := s.drainCommittedToApplied(ctx, target); err != nil {
+				return mapIdemShardErr(err)
 			}
 		}
-		if writeSnap {
-			if err := s.stageDiskSnapshotLocked(term, safeLSN, prefixHash, items); err != nil {
-				return err
-			}
-		}
-		s.applyMu.Lock()
-		applyLocked = true
-		if s.closed.Load() || s.fenced.Load() ||
-			s.wal.ShardResetGen(s.shardID) != walResetGen ||
-			s.walCoord.ShardResetGen(s.shardID) != coordResetGen {
-			if writeSnap {
-				_ = s.snapFS.Remove(idemSnapTmpFilename)
-			}
-			if s.closed.Load() {
-				return engine.ErrEngineClosed
-			}
-			return nil
-		}
-
-		if writeSnap {
-			if safeLSN > 0 {
-				if err := s.wal.PersistCommittedLSN(s.shardID, safeLSN); err != nil {
-					return err
-				}
-			}
-			if err := s.commitDiskSnapshotLocked(); err != nil {
-				return err
-			}
-			s.lastSnapLSN = safeLSN
-		}
-		if safeLSN > 0 {
-			ckpt := safeLSN + 1
-			if minPrevLSN > 0 && minPrevLSN < ckpt {
-				ckpt = minPrevLSN
-			}
-			s.walCoord.UpdateCheckpointGuarded(s.shardID, ckpt, coordResetGen)
-		}
-		return nil
 	}
-
-	var minLiveLSN uint64
-	for i := range s.stripes {
-		st := &s.stripes[i]
-		st.mu.Lock()
-		pruneLSN := s.versionPruneCutoff(safeLSN)
-		for k, ent := range st.entries {
-			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
-			if !ok {
-				continue
-			}
-			if ent.walLSN <= safeLSN {
-				if cutoffMS >= eff.expiresAtMS {
-					if ent.walLSN <= pruneLSN {
-						delete(st.entries, k)
-					}
-					continue
-				}
-				if ent.prevs != nil && ent.walLSN <= pruneLSN {
-					ent.prevs = nil
-					st.entries[k] = ent
-				}
-			}
-			if eff.walLSN > 0 && (minLiveLSN == 0 || eff.walLSN < minLiveLSN) {
-				minLiveLSN = eff.walLSN
-			}
-		}
-		st.mu.Unlock()
-	}
-
-	var ckpt uint64
-	if minLiveLSN > 0 {
-		ckpt = minLiveLSN
-		if ckpt > safeLSN+1 {
-			ckpt = safeLSN + 1
-		}
-	} else if safeLSN > 0 {
-		ckpt = safeLSN + 1
-	}
-	if pMin := s.pendingMinLSN.Load(); pMin > 0 && ckpt > pMin {
-		ckpt = pMin
-	}
-	if ckpt > 0 {
-		s.walCoord.UpdateCheckpointGuarded(s.shardID, ckpt, coordResetGen)
-	}
-	return nil
-}
-
-func (s *IdemStore) advanceAppliedLSN(lsn uint64) {
-	for {
-		cur := s.appliedLSN.Load()
-		if lsn <= cur {
-			return
-		}
-		if s.appliedLSN.CompareAndSwap(cur, lsn) {
-			return
-		}
-	}
-}
-
-func (s *IdemStore) advanceCommittedLSN(lsn uint64) {
-	for {
-		cur := s.committedLSN.Load()
-		if lsn <= cur {
-			return
-		}
-		if s.committedLSN.CompareAndSwap(cur, lsn) {
-			if s.wal != nil && lsn > 0 {
-				s.wal.RecordCommittedLSN(s.shardID, lsn)
-			}
-			return
-		}
-	}
+	return mapIdemShardErr(s.rt.ReclaimWAL(ctx))
 }
 
 // ApplyReplicated durably appends replicated WAL records for this shard and
-// applies each mutation to the in-memory idempotency map in order.
+// commits them.
 func (s *IdemStore) ApplyReplicated(recs []wal.Record) error {
 	if len(recs) == 0 {
 		return nil
@@ -1409,501 +2003,433 @@ func (s *IdemStore) ApplyReplicated(recs []wal.Record) error {
 	return s.ApplyReplicatedWithCommit(recs, math.MaxUint64)
 }
 
-func validateIdemWALRecord(rec wal.Record) error {
-	switch rec.Type {
-	case wal.RecTermBarrier:
-		if _, err := wal.DecodeTermBarrier(rec.Payload); err != nil {
-			return fmt.Errorf("%w: invalid term barrier payload: %w", ErrInvalidMessage, err)
+// ApplyReplicatedWithCommit durably appends recs into the local WAL via
+// shard.Runtime.AppendReplicated, advances the commit watermark up to
+// min(leaderCommittedLSN, DurableLSN), and drains committed entries into
+// stripes.
+func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
+	if s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if len(recs) > 0 {
+		if err := s.rt.AppendReplicated(recs); err != nil {
+			return mapIdemShardErr(err)
 		}
-	case wal.RecUpdateMeta:
-		op, _, _, _, _, err := decodeIdemWALPayload(rec.Payload)
-		if err != nil {
-			return err
-		}
-		if op != idemWALOpClaim && op != idemWALOpTombstone {
-			return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
+	}
+	if leaderCommittedLSN > 0 {
+		s.rt.AdvanceCommit(leaderCommittedLSN)
+		if target := s.rt.CommittedLSN(); target > 0 && !s.rt.NeedsCatchup() && !s.rt.Installing() {
+			if err := s.applyCommittedUpTo(context.Background(), target); err != nil {
+				return mapIdemShardErr(err)
+			}
+			if s.pebble != nil {
+				s.maybePersistOverlay()
+			}
 		}
 	}
 	return nil
 }
 
-// ApplyReplicatedWithCommit durably appends and Fdatasyncs recs into the local
-// WAL, queues them into pendingReplicated, and drains only committed records
-// (rec.LSN <= leaderCommittedLSN or RecShardReset) into in-memory stripes.
-func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
-	err := s.applyReplicatedWithCommitLocked(recs, leaderCommittedLSN)
-	if err == nil && s.pebble != nil {
+// applyCommittedUpTo drains committed staged records into in-memory stripes up
+// to target without writing wal.ckpt; IdemStore persists wal.ckpt before
+// flushing Pebble/idem.snap in ReclaimWAL / persistCommitted.
+func (s *IdemStore) applyCommittedUpTo(ctx context.Context, target uint64) error {
+	if target == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for s.rt.AppliedLSN() < target {
+		progressed, needRetry, err := s.rt.StepApplyUpTo(ctx, target)
+		if err != nil {
+			return err
+		}
+		if needRetry || !progressed {
+			return nil
+		}
+	}
+	return nil
+}
+
+// FlushPendingReplicated drains all committed staged records into stripes via
+// shard.Runtime.
+func (s *IdemStore) FlushPendingReplicated() error {
+	return s.flushPendingOnce(context.Background())
+}
+
+func (s *IdemStore) flushPendingOnce(ctx context.Context) error {
+	if s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if s.rt.NeedsCatchup() || s.rt.Installing() {
+		return ErrNeedCatchup
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	target := s.rt.CommittedLSN()
+	if target == 0 {
+		return nil
+	}
+	if err := s.applyCommittedUpTo(ctx, target); err != nil {
+		return mapIdemShardErr(err)
+	}
+	if s.pebble != nil {
 		s.maybePersistOverlay()
 	}
-	return err
+	return nil
 }
 
-func (s *IdemStore) applyReplicatedWithCommitLocked(recs []wal.Record, leaderCommittedLSN uint64) error {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+// FlushPendingReplicatedContext waits for all committed staged records present
+// on entry to apply while respecting ctx cancellation without aborting the
+// shared flush for other waiters.
+func (s *IdemStore) FlushPendingReplicatedContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
-
-	hasEligiblePending := len(s.pendingReplicated) > 0 &&
-		(s.pendingReplicated[0].Type == wal.RecShardReset || s.pendingReplicated[0].LSN <= leaderCommittedLSN)
-	if len(recs) == 0 && !hasEligiblePending {
-		return nil
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if s.rt.NeedsCatchup() || s.rt.Installing() {
+		return ErrNeedCatchup
 	}
 
-	if len(recs) > 0 {
-		// Validate every record for this shard BEFORE touching the WAL so
-		// malformed payloads can never be appended to durable storage.
-		for _, rec := range recs {
-			if rec.ShardID != s.shardID {
-				continue
-			}
-			if err := validateIdemWALRecord(rec); err != nil {
-				return err
-			}
+	target := s.rt.CommittedLSN()
+	if target == 0 {
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
 		}
-
-		if !s.needsCatchup.Load() {
-			s.ensureWALRegistered()
-		}
-		s.stageMu.RLock()
-		if s.closed.Load() {
-			s.stageMu.RUnlock()
+		if s.rt.Closed() {
 			return engine.ErrEngineClosed
 		}
-		var (
-			walErr      error
-			stagedRecs  []wal.Record
-			stagedCount int
-		)
-		if s.wal != nil {
-			const forceSync = true
-			var (
-				lastSA        wal.StagedAppend
-				hasStaged     bool
-				waitAttempted bool
-			)
-			for _, rec := range recs {
-				if rec.ShardID != s.shardID {
-					continue
-				}
-				if rec.Type == wal.RecShardReset {
-					if hasStaged {
-						if err := s.wal.WaitDurable(lastSA); err != nil {
-							walErr = err
-							waitAttempted = true
-							break
-						}
-						hasStaged = false
-					}
-					if err := s.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash); err != nil {
-						walErr = err
-						break
-					}
-					if s.walCoord != nil {
-						var resetCkpt uint64
-						if rec.LSN > 0 {
-							resetCkpt = rec.LSN + 1
-						}
-						s.walCoord.ResetShardCheckpoint(s.shardID, resetCkpt)
-					}
-					stagedRecs = append(stagedRecs, rec)
-					stagedCount++
-					continue
-				}
-				sa, err := s.wal.AppendStagedSync(rec, forceSync)
-				if err != nil {
-					walErr = err
-					break
-				}
-				lastSA = sa
-				hasStaged = true
-				stagedRecs = append(stagedRecs, rec)
-				stagedCount++
-			}
-			if walErr == nil && hasStaged {
-				if err := s.wal.WaitDurable(lastSA); err != nil {
-					walErr = err
-				}
-			} else if walErr != nil && hasStaged && !waitAttempted {
-				// Flush any prefix records already staged into the WAL buffer
-				// before recording the durable prefix in pendingReplicated.
-				_ = s.wal.WaitDurable(lastSA)
-			}
-		} else {
-			for _, rec := range recs {
-				if rec.ShardID != s.shardID {
-					continue
-				}
-				stagedRecs = append(stagedRecs, rec)
-				stagedCount++
-			}
-		}
-
-		if walErr == nil {
-			for _, rec := range stagedRecs {
-				if rec.Type == wal.RecShardReset {
-					s.trimPendingAfterLocked(rec.LSN)
-				}
-				s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
-			}
-			s.syncPendingMinLSNLocked()
-		} else if stagedCount > 0 {
-			// Retain any durably persisted prefix from the failed batch in
-			// pendingReplicated so those WAL records are never silently lost.
-			durLSN := s.DurableLSN()
-			queuedAny := false
-			for _, rec := range stagedRecs[:stagedCount] {
-				if rec.Type == wal.RecShardReset {
-					s.trimPendingAfterLocked(rec.LSN)
-					s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
-					queuedAny = true
-					continue
-				}
-				if rec.LSN <= durLSN {
-					s.pendingReplicated = append(s.pendingReplicated, cloneWALRecord(rec))
-					queuedAny = true
-				}
-			}
-			if queuedAny {
-				s.syncPendingMinLSNLocked()
-			}
-		}
-		s.stageMu.RUnlock()
-		if walErr != nil {
-			return walErr
-		}
-	}
-
-	return s.drainPendingReplicatedLocked(leaderCommittedLSN)
-}
-
-// FlushPendingReplicated drains all remaining durably replicated records into
-// in-memory idempotency state, advancing appliedLSN and committedLSN only
-// across records verified as applied.
-func (s *IdemStore) FlushPendingReplicated() error {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	if len(s.pendingReplicated) > 0 {
-		if err := s.drainPendingReplicatedLocked(math.MaxUint64); err != nil {
+		if err := s.rt.UnhealthyError(); err != nil {
 			return err
 		}
+		if s.rt.NeedsCatchup() || s.rt.Installing() {
+			return ErrNeedCatchup
+		}
+		needTarget := min(target, s.rt.CommittedLSN())
+		if needTarget == 0 || s.rt.AppliedLSN() >= needTarget {
+			return nil
+		}
+
+		s.flushPendingMu.Lock()
+		wait := s.flushPending
+		if wait == nil {
+			wait = &flushPendingWait{done: make(chan struct{})}
+			s.flushPending = wait
+			w := wait
+			if !s.rt.TrackFlush(func() {
+				err := s.FlushPendingReplicated()
+				s.flushPendingMu.Lock()
+				w.err = err
+				if s.flushPending == w {
+					s.flushPending = nil
+				}
+				s.flushPendingMu.Unlock()
+				close(w.done)
+			}) {
+				if s.flushPending == w {
+					s.flushPending = nil
+				}
+				s.flushPendingMu.Unlock()
+				return engine.ErrEngineClosed
+			}
+		}
+		s.flushPendingMu.Unlock()
+
+		select {
+		case <-wait.done:
+			if wait.err != nil {
+				return wait.err
+			}
+		case <-ctx.Done():
+			return contextCauseOrErr(ctx)
+		}
 	}
-	if s.wal != nil {
-		shardDur := s.wal.ShardDurableLSN(s.shardID)
-		if applied := s.appliedLSN.Load(); shardDur > applied {
-			fromLSN := applied + 1
-			err := s.wal.ReplayShardRange(s.shardID, fromLSN, shardDur, func(rec wal.Record) error {
-				if err := validateIdemWALRecord(rec); err != nil {
-					return err
-				}
-				if s.wal.PerShardLSN() && rec.Type != wal.RecShardReset {
-					if cur := s.appliedLSN.Load(); rec.LSN != cur+1 {
-						return fmt.Errorf("%w: idem WAL gap during flush (applied=%d, next=%d)", ErrNeedCatchup, cur, rec.LSN)
-					}
-				}
-				if err := s.applyRecordMemory(rec); err != nil {
-					return err
-				}
-				if rec.Type == wal.RecShardReset {
-					s.term.Store(rec.Term)
-					s.appliedLSN.Store(rec.LSN)
-					s.committedLSN.Store(rec.LSN)
-				} else {
-					s.advanceAppliedLSN(rec.LSN)
-					s.advanceCommittedLSN(rec.LSN)
-				}
+}
+
+// TruncateUnappliedSuffix discards uncommitted WAL and staged entries above
+// anchorLSN via shard.Runtime.Truncate.
+func (s *IdemStore) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
+	return mapIdemShardErr(s.rt.Truncate(anchorTerm, anchorLSN, anchorHash))
+}
+
+// TruncateWAL discards uncommitted WAL and staged entries above targetLSN via
+// shard.Runtime.Truncate.
+func (s *IdemStore) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	return mapIdemShardErr(s.rt.Truncate(targetTerm, targetLSN, targetHash))
+}
+
+// RebuildFromWAL drops uncommitted staged entries above maxLSN via
+// shard.Runtime.RollbackOverlayOrCatchup. If committed/applied/persisted state
+// already exceeds maxLSN, it writes install.inprogress, latches NeedsCatchup,
+// and returns ErrNeedCatchup. When local snapshot/Pebble state is ahead of the
+// WAL durable tip after a bounded truncate/reset (fork), it quarantines the
+// ahead-of-WAL local state with cause="truncate", fork=true and clears local
+// stripes while preserving install.inprogress, NeedsCatchup, and Fenced.
+func (s *IdemStore) RebuildFromWAL(maxLSN uint64) error {
+	if s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	err := s.rt.RollbackOverlayOrCatchup(maxLSN)
+	if err == nil || !errors.Is(err, shard.ErrNeedsCatchup) || s.wal == nil {
+		return mapIdemShardErr(err)
+	}
+	if qErr := s.quarantineForkIfAheadOfWAL(); qErr != nil {
+		return mapIdemShardErr(errors.Join(err, qErr))
+	}
+	return mapIdemShardErr(err)
+}
+
+func (s *IdemStore) quarantineForkIfAheadOfWAL() error {
+	if s.wal == nil {
+		return nil
+	}
+	if err := s.wal.Flush(); err != nil {
+		return err
+	}
+	walSt, _ := s.wal.ShardState(s.shardID)
+
+	var quarantined bool
+	reclaimErr := s.rt.WithReclaim(func() error {
+		s.rt.PauseAndDrainApply()
+		defer s.rt.ResumeApply()
+
+		if s.pebble != nil {
+			p := s.pebble
+			memLSN := max(p.appliedMemLSN.Load(), p.persistedLSN.Load())
+			if memLSN <= walSt.DurableLSN {
 				return nil
-			})
-			if err != nil {
+			}
+			p.writeMu.Lock()
+			closeErr := p.closeDBLocked()
+			p.writeMu.Unlock()
+			if closeErr != nil {
+				return closeErr
+			}
+			if err := s.quarantinePebbleLocked(memLSN, walSt.DurableLSN, true); err != nil {
 				return err
 			}
-			if s.appliedLSN.Load() < shardDur {
-				return fmt.Errorf("%w: unapplied idem WAL gap (%d, %d] missing records", ErrNeedCatchup, applied, shardDur)
+			if err := p.wipeLocal(); err != nil {
+				return err
 			}
-		}
-	}
-	return nil
-}
-
-// TruncateUnappliedSuffix clamps the WAL checkpoint, appends a durable
-// RecShardTruncate(shardID, anchorTerm, anchorLSN, anchorHash) to the local
-// WAL and drops the pendingReplicated records above anchorLSN.  pending
-// records at or below anchorLSN stay queued until the primary's committed LSN
-// covers them, because the anchor is a common record and not a commit point.
-// it returns engine.ErrSuffixAlreadyApplied when anchorLSN < AppliedLSN().
-func (s *IdemStore) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-	if anchorLSN < s.appliedLSN.Load() {
-		return engine.ErrSuffixAlreadyApplied
-	}
-
-	s.stageMu.RLock()
-	if s.closed.Load() {
-		s.stageMu.RUnlock()
-		return engine.ErrEngineClosed
-	}
-	if s.wal != nil {
-		if s.walCoord != nil {
-			var maxCkpt uint64
-			if anchorLSN > 0 && anchorLSN < math.MaxUint64 {
-				maxCkpt = anchorLSN + 1
-			} else if anchorLSN == math.MaxUint64 {
-				maxCkpt = math.MaxUint64
+			p.writeMu.Lock()
+			db, t, l, h, openErr := p.openDB(false)
+			if openErr != nil {
+				p.writeMu.Unlock()
+				return openErr
 			}
-			s.walCoord.ClampShardCheckpoint(s.shardID, maxCkpt)
+			p.dbMu.Lock()
+			p.db = db
+			p.dbMu.Unlock()
+			p.setMetaState(t, l, h)
+			p.sweepCursor = nil
+			p.hasPrimaryKeys.Store(false)
+			p.writeMu.Unlock()
+
+			s.clearAllStripes()
+			s.clearAllKeyGates()
+			s.lastSnapLSN = 0
+			s.hasData.Store(false)
+			quarantined = true
+			return nil
 		}
-		if err := s.wal.AppendShardTruncate(s.shardID, anchorTerm, anchorLSN, anchorHash); err != nil {
-			s.stageMu.RUnlock()
+
+		if s.snapFS == nil {
+			return nil
+		}
+		names, listErr := s.snapFS.List()
+		if listErr != nil {
+			return listErr
+		}
+		if !slices.Contains(names, idemSnapFilename) {
+			return nil
+		}
+		_, snapLSN, _, _, readErr := s.readDiskSnapshotFileLocked(idemSnapFilename)
+		if readErr != nil || snapLSN <= walSt.DurableLSN {
+			return nil
+		}
+		if err := s.quarantineSnapLocked(snapLSN, walSt.DurableLSN, true); err != nil {
 			return err
 		}
+		_ = s.snapFS.Remove(idemSnapTmpFilename)
+		s.clearAllStripes()
+		s.clearAllKeyGates()
+		s.lastSnapLSN = 0
+		s.hasData.Store(false)
+		quarantined = true
+		return nil
+	})
+	if reclaimErr != nil {
+		return reclaimErr
 	}
-	s.term.Store(anchorTerm)
-	s.stageMu.RUnlock()
-
-	s.trimPendingAfterLocked(anchorLSN)
+	if quarantined {
+		if resetErr := s.rt.AppendShardReset(0, 0, 0); resetErr != nil {
+			return resetErr
+		}
+	}
 	return nil
 }
 
-// TruncateWAL durably appends a RecShardTruncate record for this shard,
-// discarding any earlier WAL records with LSN > targetLSN while preserving all
-// earlier records <= targetLSN and resetting the shard's WAL tip to
-// (targetTerm, targetLSN, targetHash).
-func (s *IdemStore) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+// RebuildFromWALAll reconciles an existing open store with any on-disk install
+// marker without advancing WAL checkpoints past persisted state.
+func (s *IdemStore) RebuildFromWALAll() error {
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
-	s.stageMu.RLock()
-	defer s.stageMu.RUnlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
+	var (
+		marked bool
+		err    error
+	)
+	if s.pebble != nil {
+		marked, err = s.pebble.hasInstallMarker()
+	} else if s.snapFS != nil {
+		marked, err = (&idemMarkerEngine{idemShardEngine: s.engAdapter}).HasInstallMarker()
 	}
-	if s.wal != nil {
-		if s.walCoord != nil {
-			var maxCkpt uint64
-			if targetLSN > 0 && targetLSN < math.MaxUint64 {
-				maxCkpt = targetLSN + 1
-			} else if targetLSN == math.MaxUint64 {
-				maxCkpt = math.MaxUint64
-			}
-			s.walCoord.ClampShardCheckpoint(s.shardID, maxCkpt)
-		}
-		if err := s.wal.AppendShardTruncate(s.shardID, targetTerm, targetLSN, targetHash); err != nil {
-			return err
-		}
-	}
-	s.term.Store(targetTerm)
-	s.trimPendingAfterLocked(targetLSN)
-	return nil
-}
-
-func (s *IdemStore) syncPendingMinLSNLocked() {
-	if len(s.pendingReplicated) == 0 {
-		s.pendingMinLSN.Store(0)
-		return
-	}
-	minLSN := s.pendingReplicated[0].LSN
-	if minLSN == 0 {
-		// Sentinel 1 maps minLSN-1 == 0 when a zero-LSN record sits at front.
-		minLSN = 1
-	}
-	s.pendingMinLSN.Store(minLSN)
-}
-
-func (s *IdemStore) trimPendingAfterLocked(anchorLSN uint64) {
-	if len(s.pendingReplicated) == 0 {
-		s.pendingMinLSN.Store(0)
-		return
-	}
-	kept := s.pendingReplicated[:0]
-	for _, rec := range s.pendingReplicated {
-		if rec.LSN <= anchorLSN {
-			kept = append(kept, rec)
-		}
-	}
-	for i := len(kept); i < len(s.pendingReplicated); i++ {
-		s.pendingReplicated[i] = wal.Record{}
-	}
-	if len(kept) == 0 {
-		s.pendingReplicated = nil
-	} else {
-		s.pendingReplicated = kept
-	}
-	s.syncPendingMinLSNLocked()
-}
-
-func (s *IdemStore) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
-	drainCount := 0
-	for drainCount < len(s.pendingReplicated) {
-		rec := s.pendingReplicated[drainCount]
-		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
-			break
-		}
-		drainCount++
-	}
-	if drainCount == 0 {
-		return nil
-	}
-
-	applied := 0
-	for applied < drainCount {
-		rec := s.pendingReplicated[applied]
-		if err := s.applyRecordMemory(rec); err != nil {
-			s.consumePendingLocked(applied)
-			return err
-		}
-		if rec.Type == wal.RecShardReset {
-			s.term.Store(rec.Term)
-			s.appliedLSN.Store(rec.LSN)
-			s.committedLSN.Store(rec.LSN)
-		} else {
-			s.advanceAppliedLSN(rec.LSN)
-			s.advanceCommittedLSN(rec.LSN)
-		}
-		applied++
-	}
-	s.consumePendingLocked(applied)
-	return nil
-}
-
-func (s *IdemStore) consumePendingLocked(n int) {
-	if n <= 0 {
-		return
-	}
-	rem := len(s.pendingReplicated) - n
-	if rem <= 0 {
-		clear(s.pendingReplicated)
-		s.pendingReplicated = nil
-		s.pendingMinLSN.Store(0)
-		return
-	}
-	copy(s.pendingReplicated, s.pendingReplicated[n:])
-	for i := rem; i < len(s.pendingReplicated); i++ {
-		s.pendingReplicated[i] = wal.Record{}
-	}
-	s.pendingReplicated = s.pendingReplicated[:rem]
-	s.syncPendingMinLSNLocked()
-}
-
-func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
-	if rec.Type == wal.RecShardReset {
-		s.term.Store(rec.Term)
-		return nil
-	}
-	if rec.Term > s.term.Load() {
-		s.term.Store(rec.Term)
-	}
-	if rec.Type == wal.RecTermBarrier {
-		tb, err := wal.DecodeTermBarrier(rec.Payload)
-		if err != nil {
-			return err
-		}
-		if tb.Term > s.term.Load() {
-			s.term.Store(tb.Term)
-		}
-		return nil
-	}
-	if rec.Type != wal.RecUpdateMeta {
-		return nil
-	}
-
-	op, accountID, key, runID, expiresAtMS, err := decodeIdemWALPayload(rec.Payload)
 	if err != nil {
 		return err
 	}
-	mk := idemMapKey{accountID: accountID, key: key}
-	st := &s.stripes[idemStripeIndex(accountID, key)]
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	// The WAL record already carries the primary's resolved post-state (runID
-	// and expiresAtMS). Applying it without consulting the local clock keeps
-	// all replicas deterministic under clock skew and preserves prior versions
-	// in prevs so uncommitted tails can still roll back to the committed entry.
-	cur, exists := st.entries[mk]
-	inOverlay := exists
-	if !exists && s.pebble != nil && (s.minSnapFloor.Load() > 0 || (s.commitTracking.Load() && rec.LSN > s.committedLSN.Load())) {
-		pEnt, pFound, pErr := s.pebble.get(mk)
-		if pErr != nil {
-			return pErr
+	if marked {
+		if err := s.rt.WipeForInstall(); err != nil {
+			return mapIdemShardErr(err)
 		}
-		if pFound {
-			cur = pEnt
-			exists = true
-		}
+		return mapIdemShardErr(s.rt.AbortSnapshotInstall())
 	}
-	var next idemEntry
-	switch op {
-	case idemWALOpClaim:
-		next = idemEntry{
-			runID:       runID,
-			expiresAtMS: expiresAtMS,
-			tombstoned:  false,
-			walLSN:      rec.LSN,
-		}
-	case idemWALOpTombstone:
-		next = idemEntry{
-			runID:       runID,
-			expiresAtMS: expiresAtMS,
-			tombstoned:  true,
-			walLSN:      rec.LSN,
-		}
-	default:
-		return fmt.Errorf("%w: unknown idem WAL op %d", ErrInvalidMessage, op)
-	}
-	if exists {
-		next.prevs = idemPrevVersions(cur, s.versionPruneCutoff(s.committedLSN.Load()))
-	}
-	st.entries[mk] = next
-	if !inOverlay {
-		s.overlayCount.Add(1)
-	}
-	return nil
+	return s.rt.UnhealthyError()
 }
 
+// Fence immediately blocks new primary mutations, drains in-flight WAL staging
+// calls, flushes the WAL, and returns (term, lastLSN, prefixHash).
+func (s *IdemStore) Fence() (term, lastLSN, prefixHash uint64, err error) {
+	term, lastLSN, prefixHash, err = s.rt.Fence()
+	return term, lastLSN, prefixHash, mapIdemShardErr(err)
+}
+
+// Unfence sets the replication term and re-enables primary mutations unless
+// NeedsCatchup or Installing is latched.
+func (s *IdemStore) Unfence(term uint64) {
+	_ = s.rt.Unfence(term)
+}
+
+// UnfenceFollower clears the fenced flag for a follower while keeping primary
+// mutations blocked until the next Unfence.
+func (s *IdemStore) UnfenceFollower(term uint64) {
+	_ = s.rt.UnfenceFollower(term)
+}
+
+// IsFenced reports whether primary writes are currently fenced.
+func (s *IdemStore) IsFenced() bool {
+	if s.rt == nil {
+		return true
+	}
+	return s.rt.Fenced()
+}
+
+// NeedsCatchup reports whether local state requires a full snapshot catchup.
+func (s *IdemStore) NeedsCatchup() bool {
+	if s.rt == nil {
+		return false
+	}
+	return s.rt.NeedsCatchup()
+}
+
+// AppendTermBarrier durably appends a RecTermBarrier starting term on this
+// shard's WAL stream via shard.Runtime.
+func (s *IdemStore) AppendTermBarrier(term uint64) (uint64, error) {
+	lsn, err := s.rt.AppendTermBarrier(term)
+	return lsn, mapIdemShardErr(err)
+}
+
+// SetTerm updates the shard's current replication term.
+func (s *IdemStore) SetTerm(term uint64) { s.rt.SetTerm(term) }
+
+// Term returns the shard's current replication term.
+func (s *IdemStore) Term() uint64 { return s.rt.Term() }
+
+// AppliedLSN returns the highest WAL LSN applied to committed stripe state.
+func (s *IdemStore) AppliedLSN() uint64 { return s.rt.AppliedLSN() }
+
+// DurableLSN returns the highest WAL LSN durably persisted for this shard.
+func (s *IdemStore) DurableLSN() uint64 {
+	if s.wal == nil {
+		return s.rt.DurableLSN()
+	}
+	if s.wal.PerShardLSN() {
+		return s.wal.ShardDurableLSN(s.shardID)
+	}
+	return s.wal.DurableLSN()
+}
+
+// CommittedLSN returns the highest WAL LSN confirmed committed on this shard.
+func (s *IdemStore) CommittedLSN() uint64 { return s.rt.CommittedLSN() }
+
+// SetCommittedLSN monotonically advances the shard's committed LSN watermark
+// without applying records or blocking on disk I/O.
+func (s *IdemStore) SetCommittedLSN(lsn uint64) { s.rt.SetCommittedLSN(lsn) }
+
+// WALState returns the shard's current (term, durableLSN, stagedLSN,
+// prefixHash).
+func (s *IdemStore) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
+	return s.rt.WALState()
+}
+
+// -----------------------------------------------------------------------------
+// Legacy wire Snapshot / Restore helpers (routed through shard.Runtime)
+// -----------------------------------------------------------------------------
+
 // Snapshot serializes all unexpired committed idempotency claims and tombstones
-// into a compact binary slice for instant catchup transfer.
+// into a compact binary slice.
 func (s *IdemStore) Snapshot() ([]byte, error) {
 	return s.SnapshotUpTo(0)
 }
 
 // SnapshotUpTo verifies that committedLSN has reached at least minCommittedLSN
-// (when commit tracking is active and minCommittedLSN > 0) and serializes all
-// unexpired committed idempotency claims and tombstones into a compact binary
-// slice for catchup transfer.
+// and serializes all unexpired committed idempotency claims and tombstones.
 func (s *IdemStore) SnapshotUpTo(minCommittedLSN uint64) ([]byte, error) {
 	data, _, err := s.SnapshotUpToWithLSN(minCommittedLSN)
 	return data, err
 }
 
 // SnapshotUpToWithLSN pins an active snapshot version floor before capturing
-// safeLSN, verifies that committedLSN has reached at least minCommittedLSN
-// (when commit tracking is active and minCommittedLSN > 0), and serializes all
-// unexpired committed idempotency claims and tombstones as of actualSnapLSN.
+// safeLSN, verifies that committed/applied state has reached minCommittedLSN,
+// and serializes all unexpired committed claims and tombstones as of actualSnapLSN.
 func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64, error) {
-	if s.closed.Load() {
+	if s.rt.Closed() {
 		return nil, 0, engine.ErrEngineClosed
 	}
-	trackCommit := s.commitTracking.Load()
+	if err := s.rt.UnhealthyError(); err != nil {
+		return nil, 0, err
+	}
+	trackCommit := s.rt.CommitTracking()
+	if minCommittedLSN > 0 && trackCommit && s.rt.CommittedLSN() < minCommittedLSN {
+		return nil, 0, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, s.rt.CommittedLSN(), minCommittedLSN)
+	}
+	if target := s.rt.CommittedLSN(); target > s.rt.AppliedLSN() && !s.rt.NeedsCatchup() && !s.rt.Installing() {
+		if err := s.drainCommittedToApplied(context.Background(), target); err != nil {
+			return nil, 0, mapIdemShardErr(err)
+		}
+	}
+
 	safeLSN, unpin := s.pinSnapFloor()
 	defer unpin()
-	if !trackCommit {
-		safeLSN = max(safeLSN, s.appliedLSN.Load())
-	}
 	if minCommittedLSN > 0 && trackCommit && safeLSN < minCommittedLSN {
 		return nil, 0, fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, safeLSN, minCommittedLSN)
 	}
+
 	cutoffMS := s.sweepCutoffMS()
 	w := newBinWriter(256)
 	w.putUint32(idemSnapMagic)
@@ -1923,7 +2449,7 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 			if overlaySeen != nil {
 				overlaySeen[k] = struct{}{}
 			}
-			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, trackCommit)
+			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
 			if !ok || cutoffMS >= eff.expiresAtMS {
 				continue
 			}
@@ -1951,178 +2477,124 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 	return w.buf, safeLSN, nil
 }
 
-// Restore replaces all in-memory idempotency state from a Snapshot blob,
-// persists a durable idem.snap file when SnapFS is configured, resets the WAL
-// checkpoint and appends a durable RecShardReset, and updates term and
-// committedLSN.
+// Restore replaces all idempotency state from a wire Snapshot blob using the
+// unified shard.Runtime WipeForInstall -> stage -> ResetFromSnapshot lifecycle.
 func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error {
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
 
-	var items []idemSnapItem
-	if len(data) > 0 {
-		r := newBinReader(data)
-		magic, err := r.getUint32()
-		if err != nil {
-			return err
-		}
-		if magic != idemSnapMagic {
-			return fmt.Errorf("%w: bad idem snapshot magic 0x%x", ErrInvalidMessage, magic)
-		}
-		ver, err := r.getUint8()
-		if err != nil {
-			return err
-		}
-		if ver != idemSnapVersion {
-			return fmt.Errorf("%w: unsupported idem snapshot version %d", ErrInvalidMessage, ver)
-		}
-		count, err := r.getUint32()
-		if err != nil {
-			return err
-		}
-		if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
-			return fmt.Errorf("%w: implausible idem snapshot entry count %d (remaining=%d)", ErrInvalidMessage, count, r.remaining())
-		}
-		items = make([]idemSnapItem, 0, count)
-		for range count {
-			acct, err := r.getString()
-			if err != nil {
-				return err
-			}
-			key, err := r.getString()
-			if err != nil {
-				return err
-			}
-			if r.remaining() < 16 {
-				return fmt.Errorf("%w: truncated runID in idem snapshot", ErrInvalidMessage)
-			}
-			var runID ulid.ULID
-			copy(runID[:], r.b[r.off:r.off+16])
-			r.off += 16
-			expMS, err := r.getInt64()
-			if err != nil {
-				return err
-			}
-			tomb, err := r.getBool()
-			if err != nil {
-				return err
-			}
-			items = append(items, idemSnapItem{
-				mk: idemMapKey{accountID: acct, key: key},
-				ent: idemEntry{
-					runID:       runID,
-					expiresAtMS: expMS,
-					tombstoned:  tomb,
-				},
-			})
-		}
-		if err := r.checkDone(); err != nil {
-			return err
-		}
-	}
-	if s.pebble != nil {
-		return s.installSnapshotPebbleLocked(items, term, snapLSN, prefixHash)
-	}
-	if err := s.installSnapshotLocked(items, term, snapLSN, prefixHash, true); err != nil {
+	items, err := decodeIdemWireSnapshot(data)
+	if err != nil {
 		return err
 	}
-	if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
-		s.latchNeedsCatchupAndFence()
-		return err
-	}
-	s.needsCatchup.Store(false)
-	return nil
-}
-
-// installSnapshotLocked makes items the shard's state at snapLSN in idem.snap,
-// in the WAL and in memory.  the caller locks reclaimMu and applyMu.
-func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64, reregisterWAL bool) (err error) {
-	if s.snapFS == nil && (len(items) > 0 || snapLSN > 0) {
+	if s.pebble == nil && s.snapFS == nil && (len(items) > 0 || snapLSN > 0) {
 		return fmt.Errorf("cluster: cannot restore idem shard %d snapshot (lsn=%d entries=%d) without SnapFS", s.shardID, snapLSN, len(items))
 	}
 
-	// Stage and fsync idem.snap.tmp (including directory entry) and write the
-	// durable install.inprogress marker BEFORE AppendShardReset, then append
-	// the durable RecShardReset, promote idem.snap.tmp to idem.snap, and only
-	// afterwards update the WAL coordinator checkpoint (with Restore removing
-	// install.inprogress only after commitDiskSnapshotLocked succeeds).
-	sim.BuggifyYield("idem.restore.before_stage")
-	if s.snapFS != nil {
-		if err := s.stageDiskSnapshotLocked(term, snapLSN, prefixHash, items); err != nil {
-			return err
-		}
-		if err := engine.WriteInstallMarker(s.snapFS); err != nil {
-			if errors.Is(err, engine.ErrInstallMarkerIndeterminate) {
-				s.latchNeedsCatchupAndFence()
-			}
-			return err
-		}
-		// a successful standalone restore keeps its original fence state.
-		// after an error the marker still blocks writes until the next restore.
-		defer func() {
-			if err != nil {
-				s.latchNeedsCatchupAndFence()
-			}
-		}()
+	wasFenced := s.rt.Fenced()
+	wasReplicaOnly := s.rt.ReplicaOnly()
+
+	if err := s.rt.WipeForInstall(); err != nil {
+		return mapIdemShardErr(err)
 	}
 
-	sim.BuggifyYield("idem.restore.after_stage_before_wal_reset")
-	if reregisterWAL {
-		s.ensureWALRegistered()
-	}
-	if s.wal != nil {
-		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
-			if s.snapFS != nil {
-				_ = s.snapFS.Remove(idemSnapTmpFilename)
-			}
-			return err
+	if s.pebble != nil {
+		if err := s.stagePebbleRestoreLocked(items, term, snapLSN, prefixHash); err != nil {
+			return mapIdemShardErr(err)
 		}
-		if snapLSN > 0 {
-			if err := s.wal.PersistCommittedLSN(s.shardID, snapLSN); err != nil {
-				return err
-			}
+	} else {
+		if err := s.stageMemSnapshotRestoreLocked(term, snapLSN, prefixHash, items); err != nil {
+			return mapIdemShardErr(err)
 		}
 	}
 
-	sim.BuggifyYield("idem.restore.after_wal_reset_before_commit")
-	if s.snapFS != nil {
-		if err := s.commitDiskSnapshotLocked(); err != nil {
-			return err
-		}
-		s.lastSnapLSN = snapLSN
+	if err := s.rt.ResetFromSnapshot(context.Background(), term, snapLSN, prefixHash); err != nil {
+		return mapIdemShardErr(err)
 	}
 
-	if s.walCoord != nil {
-		if snapLSN > 0 {
-			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
+	// Preserve caller's original unfenced state on successful standalone Restore.
+	if !wasFenced {
+		if wasReplicaOnly {
+			_ = s.rt.UnfenceFollower(term)
 		} else {
-			s.walCoord.ResetShardCheckpoint(s.shardID, 0)
+			_ = s.rt.Unfence(term)
 		}
 	}
-
-	s.clearAllStripes()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-	for _, it := range items {
-		st := &s.stripes[idemStripeIndex(it.mk.accountID, it.mk.key)]
-		st.mu.Lock()
-		st.entries[it.mk] = it.ent
-		st.mu.Unlock()
-	}
-	s.term.Store(term)
-	s.appliedLSN.Store(snapLSN)
-	s.committedLSN.Store(snapLSN)
 	return nil
 }
 
-// sortIdemSnapItems puts items in (accountID, key) order.  two replicas with
-// the same entries then write the same idem.snap and Snapshot bytes.
+func decodeIdemWireSnapshot(data []byte) ([]idemSnapItem, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	r := newBinReader(data)
+	magic, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if magic != idemSnapMagic {
+		return nil, fmt.Errorf("%w: bad idem snapshot magic 0x%x", ErrInvalidMessage, magic)
+	}
+	ver, err := r.getUint8()
+	if err != nil {
+		return nil, err
+	}
+	if ver != idemSnapVersion {
+		return nil, fmt.Errorf("%w: unsupported idem snapshot version %d", ErrInvalidMessage, ver)
+	}
+	count, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible idem snapshot entry count %d (remaining=%d)", ErrInvalidMessage, count, r.remaining())
+	}
+	items := make([]idemSnapItem, 0, count)
+	for range count {
+		acct, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		key, err := r.getString()
+		if err != nil {
+			return nil, err
+		}
+		if r.remaining() < 16 {
+			return nil, fmt.Errorf("%w: truncated runID in idem snapshot", ErrInvalidMessage)
+		}
+		var runID ulid.ULID
+		copy(runID[:], r.b[r.off:r.off+16])
+		r.off += 16
+		expMS, err := r.getInt64()
+		if err != nil {
+			return nil, err
+		}
+		tomb, err := r.getBool()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, idemSnapItem{
+			mk: idemMapKey{accountID: acct, key: key},
+			ent: idemEntry{
+				runID:       runID,
+				expiresAtMS: expMS,
+				tombstoned:  tomb,
+			},
+		})
+	}
+	if err := r.checkDone(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// -----------------------------------------------------------------------------
+// On-disk idem.snap helpers & quarantine
+// -----------------------------------------------------------------------------
+
+// sortIdemSnapItems puts items in (accountID, key) order so two replicas with
+// the same entries write identical idem.snap and Snapshot bytes.
 func sortIdemSnapItems(items []idemSnapItem) {
 	slices.SortFunc(items, func(a, b idemSnapItem) int {
 		if c := cmp.Compare(a.mk.accountID, b.mk.accountID); c != 0 {
@@ -2136,23 +2608,7 @@ func (s *IdemStore) stageDiskSnapshotLocked(term, snapLSN, prefixHash uint64, it
 	if s.snapFS == nil {
 		return nil
 	}
-	sortIdemSnapItems(items)
-	w := newBinWriter(40 + len(items)*64)
-	w.putUint32(idemDiskSnapMagic)
-	w.putUint8(idemDiskSnapVersion)
-	w.putUint64(term)
-	w.putUint64(snapLSN)
-	w.putUint64(prefixHash)
-	w.putUint32(uint32(len(items)))
-	for _, it := range items {
-		w.putString(it.mk.accountID)
-		w.putString(it.mk.key)
-		w.buf = append(w.buf, it.ent.runID[:]...)
-		w.putInt64(it.ent.expiresAtMS)
-		w.putBool(it.ent.tombstoned)
-	}
-	checksum := crc32.Checksum(w.buf, idemSnapCRC32Table)
-	w.putUint32(checksum)
+	buf := encodeIdemDiskSnapshot(term, snapLSN, prefixHash, items)
 
 	f, err := s.snapFS.Open(idemSnapTmpFilename)
 	if err != nil {
@@ -2162,7 +2618,7 @@ func (s *IdemStore) stageDiskSnapshotLocked(term, snapLSN, prefixHash uint64, it
 		_ = f.Close()
 		return fmt.Errorf("cluster: truncate %s: %w", idemSnapTmpFilename, err)
 	}
-	if _, err := f.Pwrite(w.buf, 0); err != nil {
+	if err := pwriteAllFile(f, buf, 0); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("cluster: write %s: %w", idemSnapTmpFilename, err)
 	}
@@ -2227,8 +2683,6 @@ func (s *IdemStore) loadDiskSnapshotLocked() (term, snapLSN, prefixHash uint64, 
 					return tmpTerm, tmpLSN, tmpHash, tmpItems, true, true, nil
 				}
 			} else if !errors.Is(tmpErr, ErrInvalidMessage) {
-				// Propagate I/O errors without deleting idem.snap.tmp so a
-				// transient read failure never destroys a recoverable snapshot.
 				return 0, 0, 0, nil, false, false, tmpErr
 			}
 		}
@@ -2272,115 +2726,19 @@ func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, 
 	if int64(n) != sz {
 		return 0, 0, 0, nil, fmt.Errorf("%w: short read %s (%d < %d)", ErrInvalidMessage, filename, n, sz)
 	}
-	body := buf[:len(buf)-4]
-	wantCRC := binary.LittleEndian.Uint32(buf[len(buf)-4:])
-	gotCRC := crc32.Checksum(body, idemSnapCRC32Table)
-	if gotCRC != wantCRC {
-		return 0, 0, 0, nil, fmt.Errorf("%w: %s checksum mismatch (got 0x%x, want 0x%x)", ErrInvalidMessage, filename, gotCRC, wantCRC)
-	}
-
-	r := newBinReader(body)
-	magic, err := r.getUint32()
-	if err != nil {
-		return 0, 0, 0, nil, err
-	}
-	if magic != idemDiskSnapMagic {
-		return 0, 0, 0, nil, fmt.Errorf("%w: bad %s magic 0x%x", ErrInvalidMessage, filename, magic)
-	}
-	ver, err := r.getUint8()
-	if err != nil {
-		return 0, 0, 0, nil, err
-	}
-	if ver != idemDiskSnapVersion {
-		return 0, 0, 0, nil, fmt.Errorf("%w: unsupported %s version %d", ErrInvalidMessage, filename, ver)
-	}
-	if term, err = r.getUint64(); err != nil {
-		return 0, 0, 0, nil, err
-	}
-	if snapLSN, err = r.getUint64(); err != nil {
-		return 0, 0, 0, nil, err
-	}
-	if prefixHash, err = r.getUint64(); err != nil {
-		return 0, 0, 0, nil, err
-	}
-	count, err := r.getUint32()
-	if err != nil {
-		return 0, 0, 0, nil, err
-	}
-	if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
-		return 0, 0, 0, nil, fmt.Errorf("%w: implausible %s entry count %d (remaining=%d)", ErrInvalidMessage, filename, count, r.remaining())
-	}
-	items = make([]idemSnapItem, 0, count)
-	for range count {
-		acct, err := r.getString()
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		key, err := r.getString()
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		if r.remaining() < 16 {
-			return 0, 0, 0, nil, fmt.Errorf("%w: truncated runID in %s", ErrInvalidMessage, filename)
-		}
-		var runID ulid.ULID
-		copy(runID[:], r.b[r.off:r.off+16])
-		r.off += 16
-		expMS, err := r.getInt64()
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		tomb, err := r.getBool()
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		items = append(items, idemSnapItem{
-			mk: idemMapKey{accountID: acct, key: key},
-			ent: idemEntry{
-				runID:       runID,
-				expiresAtMS: expMS,
-				tombstoned:  tomb,
-			},
-		})
-	}
-	if err := r.checkDone(); err != nil {
-		return 0, 0, 0, nil, err
-	}
-	return term, snapLSN, prefixHash, items, nil
+	return decodeIdemDiskSnapshot(buf, filename)
 }
 
-// beginSnapshotInstall keeps the shard fenced if the marker can survive
-// a restart.  the next process discards local data when it finds the marker.
-func (s *IdemStore) beginSnapshotInstall() error {
-	var err error
-	if s.pebble != nil {
-		err = s.pebble.writeInstallMarker()
-	} else {
-		err = engine.WriteInstallMarker(s.snapFS)
-	}
-	if err == nil || errors.Is(err, engine.ErrInstallMarkerIndeterminate) {
-		s.latchNeedsCatchupAndFence()
-	}
-	return err
-}
-
-// latchNeedsCatchupAndFence atomically latches needsCatchup and fenced under
-// unfenceMu so a concurrent Unfence/UnfenceFollower cannot clear fenced after
-// quarantine or an incomplete snapshot install latches it.
-func (s *IdemStore) latchNeedsCatchupAndFence() {
-	s.unfenceMu.Lock()
-	s.needsCatchup.Store(true)
-	s.fenced.Store(true)
-	s.unfenceMu.Unlock()
-}
-
-// quarantineSnapLocked writes the install marker, moves idem.snap into
-// quarantine and resets the shard to empty at LSN 0.  the marker is durable
-// first, so after a crash at any step the next open reports NeedsCatchup and
-// never loads the moved idem.snap.  bounded is a rebuild after a truncate.
 func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) error {
-	if err := s.beginSnapshotInstall(); err != nil {
+	if s.snapFS == nil {
+		return nil
+	}
+	names, err := s.snapFS.List()
+	if err != nil {
 		return err
+	}
+	if !slices.Contains(names, idemSnapFilename) {
+		return nil
 	}
 	level, cause := slog.LevelError, "wal_lost_or_damaged"
 	if bounded {
@@ -2390,224 +2748,8 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 			level, cause = slog.LevelInfo, "reset"
 		}
 	}
-	err := sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), level,
+	return sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), level,
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", snapLSN, "wal_durable_lsn", walLSN)
-	if err != nil {
-		return err
-	}
-	return s.installSnapshotLocked(nil, 0, 0, 0, false)
-}
-
-func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLSN uint64, bounded bool) error {
-	if snapFound {
-		return s.quarantineSnapLocked(snapLSN, walLSN, bounded)
-	}
-	if err := s.beginSnapshotInstall(); err != nil {
-		return err
-	}
-	return s.installSnapshotLocked(nil, 0, 0, 0, false)
-}
-
-// NeedsCatchup reports whether the store has the install marker.  a replica
-// with the marker reports NeedsCatchup until a catchup Restore completes.
-func (s *IdemStore) NeedsCatchup() bool {
-	return s.needsCatchup.Load()
-}
-
-// RebuildFromWAL clears in-memory state and replays this shard's WAL records up
-// to maxLSN. Passing maxLSN == 0 strictly bounds replay to 0 WAL records.
-func (s *IdemStore) RebuildFromWAL(maxLSN uint64) error {
-	return s.rebuildFromWAL(maxLSN, true)
-}
-
-// RebuildFromWALAll clears in-memory state and replays all retained WAL records
-// for this shard without an upper LSN cap.
-func (s *IdemStore) RebuildFromWALAll() error {
-	return s.rebuildFromWAL(0, false)
-}
-
-func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
-	if s.pebble != nil {
-		return s.rebuildFromWALPebble(maxLSN, bounded)
-	}
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.closed.Load() {
-		return engine.ErrEngineClosed
-	}
-
-	var (
-		snapTerm  uint64
-		snapLSN   uint64
-		snapHash  uint64
-		snapItems []idemSnapItem
-		snapFound bool
-	)
-	if s.snapFS != nil {
-		marked, err := engine.HasInstallMarker(s.snapFS)
-		if err != nil {
-			return err
-		}
-		var promotedTmp bool
-		snapTerm, snapLSN, snapHash, snapItems, snapFound, promotedTmp, err = s.loadDiskSnapshotLocked()
-		if err != nil {
-			return err
-		}
-		if marked {
-			// If a previous Restore crashed after AppendShardReset with a
-			// valid snapshot matching the WAL baseline (either promoted from
-			// idem.snap.tmp or already committed to idem.snap), finish the
-			// install cleanly by removing the marker — unless the shard was
-			// forgotten in the WAL (e.g. stuck-fenced escalation), in which
-			// case post-snapshot WAL records may already be reclaimed.
-			walForgotten := s.wal != nil && s.wal.IsShardForgotten(s.shardID)
-			if !walForgotten && snapFound && snapLSN > 0 && (promotedTmp || s.snapMatchesWALResetLocked(snapTerm, snapLSN, snapHash)) {
-				if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
-					return err
-				}
-				s.needsCatchup.Store(false)
-				marked = false
-			} else {
-				s.latchNeedsCatchupAndFence()
-			}
-		}
-		if s.wal != nil {
-			walSt, _ := s.wal.ShardState(s.shardID)
-			if snapFound && snapLSN > walSt.DurableLSN {
-				if err := s.quarantineSnapLocked(snapLSN, walSt.DurableLSN, bounded); err != nil {
-					return err
-				}
-				if bounded {
-					return fmt.Errorf("%w: idempotency snapshot lsn %d exceeds wal lsn %d", ErrNeedCatchup, snapLSN, walSt.DurableLSN)
-				}
-				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
-				marked = false
-			}
-			rst, hasRst := s.wal.ShardResetAnchor(s.shardID)
-			ckpt := s.wal.Checkpoint(s.shardID)
-			if (hasRst && rst.LSN > 0 && (!snapFound || snapLSN < rst.LSN)) ||
-				(ckpt > 1 && (!snapFound || snapLSN+1 < ckpt)) {
-				if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, walSt.DurableLSN, bounded); err != nil {
-					return err
-				}
-				if bounded {
-					return fmt.Errorf("%w: idempotency snapshot behind wal baseline (snap=%d reset=%d ckpt=%d)", ErrNeedCatchup, snapLSN, rst.LSN, ckpt)
-				}
-				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
-				marked = false
-			}
-			if marked && ((snapFound && (snapLSN > 0 || len(snapItems) > 0)) || walSt.DurableLSN > 0) {
-				if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, walSt.DurableLSN, bounded); err != nil {
-					return err
-				}
-				if bounded {
-					return fmt.Errorf("%w: incomplete idempotency snapshot install marker present", ErrNeedCatchup)
-				}
-				snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
-			}
-		} else if marked && snapFound && (snapLSN > 0 || len(snapItems) > 0) {
-			if err := s.resetIncompleteSnapshotLocked(snapFound, snapLSN, 0, bounded); err != nil {
-				return err
-			}
-			snapTerm, snapLSN, snapItems, snapFound = 0, 0, nil, false
-		}
-		if snapFound && bounded && snapLSN > maxLSN {
-			// The persisted snapshot already advanced past the requested
-			// rollback point, so earlier WAL segments may have been reclaimed.
-			// Refuse to skip the snapshot and silently wipe live keys; fence
-			// and latch NeedsCatchup so callers fail closed until catchup.
-			mErr := engine.WriteInstallMarker(s.snapFS)
-			s.latchNeedsCatchupAndFence()
-			err := fmt.Errorf("%w: idempotency snapshot lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, snapLSN, maxLSN)
-			if mErr != nil {
-				return errors.Join(err, mErr)
-			}
-			return err
-		}
-	}
-
-	s.clearAllStripes()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-	var (
-		lastLSN    uint64
-		replayFrom uint64
-	)
-	if snapFound {
-		for _, it := range snapItems {
-			st := &s.stripes[idemStripeIndex(it.mk.accountID, it.mk.key)]
-			st.mu.Lock()
-			st.entries[it.mk] = it.ent
-			st.mu.Unlock()
-		}
-		if snapTerm > s.term.Load() {
-			s.term.Store(snapTerm)
-		}
-		lastLSN = snapLSN
-		s.lastSnapLSN = snapLSN
-		if snapLSN > 0 {
-			replayFrom = snapLSN + 1
-		}
-	}
-	if s.wal != nil {
-		if err := s.wal.Flush(); err != nil {
-			return err
-		}
-		if !bounded || maxLSN > 0 {
-			fromLSN := max(s.wal.Checkpoint(s.shardID), replayFrom)
-			if !bounded && s.commitTracking.Load() {
-				// applyRecordMemory compares with this commit point to link
-				// each replayed entry to the newest committed version of its key.
-				s.committedLSN.Store(s.wal.CommittedLSN(s.shardID))
-			}
-			if !bounded || fromLSN <= maxLSN {
-				err := s.wal.ReplayShardRange(s.shardID, fromLSN, maxLSN, func(rec wal.Record) error {
-					if rec.LSN > lastLSN {
-						lastLSN = rec.LSN
-					}
-					return s.applyRecordMemory(rec)
-				})
-				if err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if bounded {
-		// maxLSN is a truncation anchor and not a commit point.  replayed
-		// records above the old commit point stay uncommitted until a later
-		// batch from the primary commits past them.
-		s.appliedLSN.Store(maxLSN)
-		s.committedLSN.Store(min(s.committedLSN.Load(), maxLSN))
-	} else {
-		endLSN := max(lastLSN, s.DurableLSN())
-		s.appliedLSN.Store(endLSN)
-		if s.commitTracking.Load() && s.wal != nil {
-			initCommit := s.wal.CommittedLSN(s.shardID)
-			if ckpt := s.wal.Checkpoint(s.shardID); ckpt > 0 && ckpt-1 > initCommit {
-				initCommit = ckpt - 1
-			}
-			if snapFound && snapLSN > initCommit {
-				initCommit = snapLSN
-			}
-			if initCommit > endLSN {
-				initCommit = endLSN
-			}
-			s.committedLSN.Store(initCommit)
-			if initCommit > 0 {
-				s.wal.RecordCommittedLSN(s.shardID, initCommit)
-			}
-		} else {
-			s.committedLSN.Store(lastLSN)
-		}
-	}
-	if s.getReadCommitWaiter() != nil || s.getReplicationHook() != nil {
-		s.commitTracking.Store(true)
-	}
-	return nil
 }
 
 func (s *IdemStore) clearAllStripes() {
@@ -2620,208 +2762,35 @@ func (s *IdemStore) clearAllStripes() {
 	s.overlayCount.Store(0)
 }
 
-// Fence immediately blocks new primary mutations, drains any in-flight WAL
-// staging calls, flushes the WAL, and returns the durable (term, lastLSN,
-// prefixHash).
-func (s *IdemStore) Fence() (term, lastLSN, prefixHash uint64, err error) {
-	if s.closed.Load() {
-		return 0, 0, 0, engine.ErrEngineClosed
-	}
-	s.fenced.Store(true)
-	s.stageMu.Lock()
-	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
-	if s.wal != nil {
-		if err := s.wal.Flush(); err != nil {
-			t, d, _, ph := s.WALState()
-			return t, d, ph, err
-		}
-	}
-	t, d, _, ph := s.WALState()
-	return t, d, ph, nil
-}
-
-// Unfence sets the replication term and re-enables primary mutations. It
-// refuses to unfence while needsCatchup is latched so a shard whose shared WAL
-// floor was released can never serve as primary before full snapshot catchup.
-func (s *IdemStore) Unfence(term uint64) {
-	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
-	if s.needsCatchup.Load() {
-		return
-	}
-	s.ensureWALRegistered()
-	s.replicaOnly.Store(false)
-	s.term.Store(term)
-	s.fenced.Store(false)
-}
-
-// UnfenceFollower clears the fenced flag for a follower.  Claim and Tombstone
-// still fail until the next Unfence.  it does nothing when the store is not
-// fenced, so a late call can not stop client writes on a primary that Unfence
-// opened first.
-func (s *IdemStore) UnfenceFollower(term uint64) {
-	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
-	if !s.fenced.Load() || s.needsCatchup.Load() {
-		return
-	}
-	s.ensureWALRegistered()
-	s.replicaOnly.Store(true)
-	s.term.Store(term)
-	s.fenced.Store(false)
-}
-
-// IsFenced reports whether primary writes are currently fenced.
-func (s *IdemStore) IsFenced() bool {
-	return s.fenced.Load()
-}
-
-// AppendTermBarrier durably appends a RecTermBarrier starting term on this
-// shard's WAL stream.
-func (s *IdemStore) AppendTermBarrier(term uint64) (uint64, error) {
-	s.stageMu.Lock()
-	defer s.stageMu.Unlock()
-	if s.closed.Load() {
-		return 0, engine.ErrEngineClosed
-	}
-	if s.wal == nil {
-		s.term.Store(term)
-		return 0, nil
-	}
-	if err := s.wal.Flush(); err != nil {
-		return 0, err
-	}
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
-	}
-	prev, _ := s.wal.ShardState(s.shardID)
-	lsn, err := s.wal.AppendTermBarrier(s.shardID, term, prev.LastTerm, prev.DurableLSN)
-	if err != nil {
-		return 0, err
-	}
-	s.term.Store(term)
-	applyTarget := lsn
-	if pMin := s.pendingMinLSN.Load(); pMin > 0 {
-		if capLSN := pMin - 1; applyTarget > capLSN {
-			applyTarget = capLSN
-		}
-	}
-	s.advanceAppliedLSN(applyTarget)
-	return lsn, nil
-}
-
-// SetTerm updates the shard's current replication term.
-func (s *IdemStore) SetTerm(term uint64) {
-	s.term.Store(term)
-}
-
-// Term returns the shard's current replication term.
-func (s *IdemStore) Term() uint64 {
-	return s.term.Load()
-}
-
-// AppliedLSN returns the highest WAL LSN applied to in-memory idempotency state.
-func (s *IdemStore) AppliedLSN() uint64 {
-	return s.appliedLSN.Load()
-}
-
-// DurableLSN returns the highest WAL LSN durably persisted for this shard.
-func (s *IdemStore) DurableLSN() uint64 {
-	if s.wal == nil {
-		return 0
-	}
-	if s.wal.PerShardLSN() {
-		return s.wal.ShardDurableLSN(s.shardID)
-	}
-	return s.wal.DurableLSN()
-}
-
-// CommittedLSN returns the highest WAL LSN confirmed committed on this shard.
-func (s *IdemStore) CommittedLSN() uint64 {
-	return s.committedLSN.Load()
-}
-
-// SetCommittedLSN monotonically advances the shard's committed LSN watermark.
-func (s *IdemStore) SetCommittedLSN(lsn uint64) {
-	s.advanceCommittedLSN(lsn)
-}
-
-// WALState returns the shard's current (term, durableLSN, stagedLSN,
-// prefixHash).
-func (s *IdemStore) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
-	term = s.term.Load()
-	if s.wal == nil {
-		return term, 0, 0, 0
-	}
-	st, ok := s.wal.ShardState(s.shardID)
-	if ok && st.LastTerm > term {
-		term = st.LastTerm
-	}
-	stagedLSN = s.wal.ShardStagedLSN(s.shardID)
-	return term, st.DurableLSN, stagedLSN, st.PrefixHash
-}
-
-// WipeDiskSnapshot removes any persisted on-disk idempotency snapshot files
-// (idem.snap and idem.snap.tmp) so a decommissioned shard cannot reload stale
-// state if re-assigned to this node later.
+// WipeDiskSnapshot removes persisted on-disk idempotency snapshot files
+// (idem.snap and idem.snap.tmp or Pebble DB files) so a decommissioned shard
+// cannot reload stale state if re-assigned to this node later.
 func (s *IdemStore) WipeDiskSnapshot() error {
-	return s.wipeDiskSnapshot(true)
+	return s.Restore(nil, 0, 0, 0)
 }
 
 func (s *IdemStore) wipeDiskSnapshot(reopen bool) error {
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	if s.pebble != nil {
-		return s.wipeDiskSnapshotPebbleLocked(reopen)
-	}
-	if s.snapFS == nil {
-		return nil
-	}
-	var firstErr error
-	for _, name := range []string{idemSnapFilename, idemSnapTmpFilename} {
-		if err := s.snapFS.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-			firstErr = err
+	return s.rt.WithReclaim(func() error {
+		if s.pebble != nil {
+			return s.wipeDiskSnapshotPebbleLocked(reopen)
 		}
-	}
-	if err := s.snapFS.SyncDir(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	s.lastSnapLSN = 0
-	return firstErr
+		if s.snapFS == nil {
+			return nil
+		}
+		err := s.removeDiskSnapshotsLocked()
+		s.lastSnapLSN = 0
+		return err
+	})
 }
 
-// Close marks the store closed, drains any in-flight apply or WAL reclaim
-// operation, and unregisters its shard from the shared WAL coordinator
-// (without closing the shared WAL).
+// Close stops the Pebble overlay flusher (if active) and closes the underlying
+// *shard.Runtime, draining all in-flight operations and unregistering from the
+// shared WAL coordinator without closing the shared WAL.
 func (s *IdemStore) Close() error {
-	s.fenced.Store(true)
 	if s.pebble != nil {
-		// Stop the background overlay flusher BEFORE acquiring reclaimMu so an
-		// in-flight background persistCommitted can finish without deadlocking.
 		s.pebble.stopFlusher()
 	}
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	s.stageMu.Lock()
-	if !s.closed.CompareAndSwap(false, true) {
-		s.stageMu.Unlock()
-		return nil
-	}
-	s.stageMu.Unlock()
-	clear(s.pendingReplicated)
-	s.pendingReplicated = nil
-	s.pendingMinLSN.Store(0)
-	if s.walCoord != nil {
-		s.walCoord.UnregisterShard(s.shardID)
-	}
-	if s.pebble != nil {
-		return s.pebble.close()
-	}
-	return nil
+	return s.rt.Close()
 }
 
 func encodeIdemWALPayload(op uint8, accountID, key string, runID ulid.ULID, expiresAtMS int64) []byte {

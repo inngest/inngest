@@ -79,6 +79,7 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = fol.Close() }()
+	fol.UnfenceFollower(1)
 
 	// Replicate LSN 1..3 with leaderCommittedLSN=1: LSN 2..3 must be durable in
 	// WAL yet absent from in-memory stripes and excluded from idem.snap.
@@ -202,10 +203,14 @@ func TestIdemStoreDeferredApplyAndWALOnlyTruncation(t *testing.T) {
 	_, st3 = fol.Lookup("acct", "k3")
 	require.Equal(t, cluster.IdemClaimNotFound, st3)
 
-	// Verify FlushPendingReplicated drains buffered LSN 5 (k4-prime).
+	// Verify FlushPendingReplicated does not apply uncommitted LSN 5, then drains
+	// LSN 5 (k4-prime) once committed.
 	require.NoError(t, fol.ApplyReplicatedWithCommit(term2Recs[2:3], 4))
 	require.Equal(t, uint64(5), fol.DurableLSN())
 	require.Equal(t, uint64(4), fol.AppliedLSN())
+	require.NoError(t, fol.FlushPendingReplicated())
+	require.Equal(t, uint64(4), fol.AppliedLSN())
+	fol.SetCommittedLSN(5)
 	require.NoError(t, fol.FlushPendingReplicated())
 	require.Equal(t, uint64(5), fol.AppliedLSN())
 	got4P, st4P := fol.Lookup("acct", "k4-prime")

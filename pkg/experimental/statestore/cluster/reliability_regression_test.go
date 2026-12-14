@@ -1528,12 +1528,12 @@ func TestIdemSnapPreservesCommittedKeyDuringUncommittedOverwrite(t *testing.T) {
 	defer func() { _ = walCoord2.Close() }()
 
 	store2, err := cluster.NewIdemStore(cluster.IdemStoreConfig{
-		ShardID:  10,
-		Clock:    clk,
-		WALCoord: walCoord2,
-		SnapFS:   snapFS,
-
-		DefaultTTL: 24 * time.Hour,
+		ShardID:        10,
+		Clock:          clk,
+		WALCoord:       walCoord2,
+		SnapFS:         snapFS,
+		CommitTracking: true,
+		DefaultTTL:     24 * time.Hour,
 	})
 	require.NoError(t, err)
 	defer func() { _ = store2.Close() }()
@@ -2077,7 +2077,7 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 	require.Equal(t, cluster.IdemClaimCreated, status1)
 	require.Equal(t, run1, gotID1)
 
-	_, dur1, _, _ := store.WALState()
+	_, dur1, _, hash1 := store.WALState()
 	require.Equal(t, dur1, store.CommittedLSN())
 
 	// Out-of-order lower SetCommittedLSN must not regress CommittedLSN.
@@ -2115,7 +2115,7 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = store2.Close() }()
-	require.NoError(t, store2.Restore(snapBytes, 1, dur1, 0))
+	require.NoError(t, store2.Restore(snapBytes, 1, dur1, hash1))
 	store2.Unfence(1)
 
 	gotID2, status2, err := store2.Claim(ctx, "acct-1", "key-1", ulid.Make(), time.Hour)

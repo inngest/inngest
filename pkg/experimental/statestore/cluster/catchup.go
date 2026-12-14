@@ -172,7 +172,6 @@ type primaryCatchupSession struct {
 	snapLSN           uint64
 	snapPrefixHash    uint64
 	pinID             uint64
-	hasPinID          bool
 	unpin             func()
 	allowedBlocks     map[string]int64
 	allowedAux        map[string]int64
@@ -844,7 +843,6 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			hasReusable   bool
 			instBefore    uint64
 			pinID         uint64
-			hasPinID      bool
 			actualSnapLSN uint64
 			files         []SnapshotFile
 			unpin         func()
@@ -855,12 +853,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			hasReusable = true
 			instBefore = rs.SnapshotInstanceID()
 		}
-		if pinnedStore, ok := r.snap.(PinnedSnapshotStore); ok {
-			pinID, actualSnapLSN, files, unpin, err = pinnedStore.PinSnapshotWithHandle(snapLSN)
-			hasPinID = err == nil
-		} else {
-			actualSnapLSN, files, unpin, err = r.snap.PinSnapshot(snapLSN)
-		}
+		pinID, actualSnapLSN, files, unpin, err = r.snap.PinSnapshotWithHandle(snapLSN)
 		if err != nil {
 			r.abortCatchupSession(sessionID, err)
 			return rejectStart(false, catchupFailStartRejected, fmt.Sprintf("pin catchup snapshot: %v", err))
@@ -912,12 +905,14 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				blocks = append(blocks, CatchupBlockInfo{
 					Filename: f.Name,
 					Size:     f.Size,
+					Checksum: f.Checksum,
 				})
 			case SnapshotFamilyAux:
 				allowedAux[f.Name] = f.Size
 				auxSegs = append(auxSegs, CatchupAuxInfo{
 					Filename: f.Name,
 					Size:     f.Size,
+					Checksum: f.Checksum,
 				})
 			default:
 				// no chunk message moves this file.  an OK response here
@@ -967,7 +962,6 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		sess.snapLSN = snapLSN
 		sess.snapPrefixHash = snapPrefixHash
 		sess.pinID = pinID
-		sess.hasPinID = hasPinID
 		sess.unpin = unpin
 		sess.allowedBlocks = allowedBlocks
 		sess.allowedAux = allowedAux
@@ -995,75 +989,6 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		resp.ColdBlocks = blocks
 		resp.AuxSegments = auxSegs
 		resp.SnapshotInstanceID = snapInstanceID
-	} else if r.idem != nil {
-		if snapLSN > 0 {
-			if waitErr := r.waitCommittedForCatchup(ctx, sess, snapLSN); waitErr != nil {
-				r.abortCatchupSession(sessionID, waitErr)
-				return rejectStart(false, classifyCatchupStartErr(waitErr), fmt.Sprintf("wait committed for idem snapshot: %v", waitErr))
-			}
-			// WaitCommitted confirmed replicator.CommittedLSN() >= snapLSN; sync
-			// the store watermark before snapshotting so an asynchronous
-			// OnCommitted callback cannot lag behind SnapshotUpToWithLSN.
-			r.idem.SetCommittedLSN(snapLSN)
-		}
-		idemData, actualSnapLSN, err := r.idem.SnapshotUpToWithLSN(snapLSN)
-		if err != nil {
-			r.abortCatchupSession(sessionID, err)
-			return rejectStart(false, catchupFailStartRejected, fmt.Sprintf("snapshot idem store: %v", err))
-		}
-		if actualSnapLSN < snapLSN {
-			abortErr := fmt.Errorf("%w: idem snapshot lsn %d < requested snap lsn %d", ErrCatchupAborted, actualSnapLSN, snapLSN)
-			r.abortCatchupSession(sessionID, abortErr)
-			return rejectStart(false, catchupFailStartRejected, abortErr.Error())
-		}
-		if actualSnapLSN > snapLSN {
-			if waitErr := r.waitCommittedForCatchup(ctx, sess, actualSnapLSN); waitErr != nil {
-				r.abortCatchupSession(sessionID, waitErr)
-				return rejectStart(false, classifyCatchupStartErr(waitErr), fmt.Sprintf("wait committed for idem snapshot: %v", waitErr))
-			}
-			actualTerm, actualHash, ok := r.lookupRecordState(actualSnapLSN)
-			if !ok || actualTerm > curTerm {
-				abortErr := fmt.Errorf("%w: cannot resolve idem snapshot state at lsn %d (found=%v term=%d curTerm=%d)",
-					ErrCatchupAborted, actualSnapLSN, ok, actualTerm, curTerm)
-				r.abortCatchupSession(sessionID, abortErr)
-				return rejectStart(false, catchupFailStartRejected, abortErr.Error())
-			}
-			snapLSN = actualSnapLSN
-			snapPrefixHash = actualHash
-			if actualTerm > 0 {
-				snapTerm = actualTerm
-			}
-			resp.SnapLSN = snapLSN
-			resp.PrefixHash = snapPrefixHash
-		}
-		aborted, cause := sess.isAborted()
-		notPrimary := r.Mode() != ModePrimary
-		uncommitted := snapLSN > 0 && r.idem.CommittedLSN() < snapLSN
-		if aborted || notPrimary || uncommitted {
-			err := cause
-			if err == nil {
-				if notPrimary {
-					err = ErrNotPrimary
-				} else if uncommitted {
-					err = fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, r.idem.CommittedLSN(), snapLSN)
-				} else {
-					err = ErrCatchupAborted
-				}
-			}
-			reason := classifyCatchupStartErr(err)
-			if r.tail.IsOverflowed(sess.subID) {
-				reason = catchupFailTailOverflow
-			}
-			r.abortCatchupSession(sessionID, err)
-			return rejectStart(false, reason, err.Error())
-		}
-		sess.mu.Lock()
-		sess.snapTerm = snapTerm
-		sess.snapLSN = snapLSN
-		sess.snapPrefixHash = snapPrefixHash
-		sess.mu.Unlock()
-		resp.IdemSnapshot = idemData
-		sess.markAllFilesServed(r.cfg.Clock.MonoNow())
 	} else {
 		r.abortCatchupSession(sessionID, ErrSnapshotUnsupported)
 		return rejectStart(false, catchupFailStartRejected, ErrSnapshotUnsupported.Error())
@@ -1783,7 +1708,6 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 		fileSize, allowed = sess.allowedBlocks[req.Filename]
 	}
 	pinID := sess.pinID
-	hasPinID := sess.hasPinID
 	sess.lastActivityMono = r.cfg.Clock.MonoNow()
 	sess.mu.Unlock()
 
@@ -1817,19 +1741,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 
 	buf := make([]byte, length)
-	var (
-		n   int
-		err error
-	)
-	if hasPinID {
-		if pinnedStore, ok := r.snap.(PinnedSnapshotStore); ok {
-			n, err = pinnedStore.ReadSnapshotChunkForPin(pinID, family, req.Filename, req.Offset, buf)
-		} else {
-			n, err = r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
-		}
-	} else {
-		n, err = r.snap.ReadSnapshotChunk(family, req.Filename, req.Offset, buf)
-	}
+	n, err := r.snap.ReadSnapshotChunkForPin(pinID, family, req.Filename, req.Offset, buf)
 	eof := errors.Is(err, io.EOF)
 	if err != nil && !eof {
 		return CatchupChunkRespMsg{
@@ -2605,8 +2517,6 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		if deltaBytes > 0 {
 			transferredBytes.Add(deltaBytes)
 		}
-	} else if len(startResp.IdemSnapshot) > 0 {
-		transferredBytes.Add(int64(len(startResp.IdemSnapshot)))
 	}
 
 	enterCh := make(chan error, 1)
@@ -2697,7 +2607,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			reuseCache = &catchupReuseCache{
 				store:      reusableStore,
 				instanceID: startResp.SnapshotInstanceID,
-				finalized:  make(map[string]int64),
+				finalized:  make(map[catchupReuseKey]catchupReuseEntry),
 			}
 		}
 
@@ -2826,9 +2736,12 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				if reuseCache != nil && overflowRounds > 0 {
 					// Prune any cached immutable files from earlier rounds that
 					// were compacted away before the final snapshot manifest.
-					finalKeep := make(map[string]struct{}, len(startResp.ColdBlocks))
+					finalKeep := make(map[string]struct{}, len(startResp.ColdBlocks)+len(startResp.AuxSegments))
 					for _, b := range startResp.ColdBlocks {
 						finalKeep[b.Filename] = struct{}{}
+					}
+					for _, seg := range startResp.AuxSegments {
+						finalKeep[seg.Filename] = struct{}{}
 					}
 					if pruneErr := reuseCache.store.PruneSnapshotInstall(finalKeep); pruneErr != nil {
 						failReason = catchupFailInstall
@@ -2946,6 +2859,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		if err := catchupCtx.Err(); err != nil {
 			return err
 		}
+		if startResp.SnapLSN > 0 && startResp.PrefixHash == 0 {
+			failReason = catchupFailInstall
+			return fmt.Errorf("cluster: snapshot reset at lsn %d missing PrefixHash: %w",
+				startResp.SnapLSN, wal.ErrPrefixHashMismatch)
+		}
 		resetErr := func() error {
 			stopKeepalive := r.startCatchupInstallKeepalive(catchupCtx, primaryAddr, startResp.SessionID, startResp.SnapLSN)
 			defer stopKeepalive()
@@ -2956,19 +2874,6 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			return fmt.Errorf("cluster: reset from cold snapshot: %w", resetErr)
 		}
 		installDone = true
-	} else if r.idem != nil {
-		r.follower.SetNeedsCatchup(true)
-		_, _, _, _ = r.store.Fence()
-		r.recordFence("catchup")
-		restoreErr := func() error {
-			stopKeepalive := r.startCatchupInstallKeepalive(catchupCtx, primaryAddr, startResp.SessionID, startResp.SnapLSN)
-			defer stopKeepalive()
-			return r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash)
-		}()
-		if restoreErr != nil {
-			failReason = catchupFailInstall
-			return fmt.Errorf("cluster: restore idem snapshot: %w", restoreErr)
-		}
 	} else {
 		failReason = catchupFailInstall
 		return ErrSnapshotUnsupported
@@ -3234,14 +3139,25 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 type catchupFileTask struct {
 	filename string
 	size     int64
+	checksum uint32
 	family   SnapshotFileFamily
+}
+
+type catchupReuseKey struct {
+	family SnapshotFileFamily
+	name   string
+}
+
+type catchupReuseEntry struct {
+	size     int64
+	checksum uint32
 }
 
 type catchupReuseCache struct {
 	store      ReusableSnapshotStore
 	instanceID uint64
 	mu         sync.Mutex
-	finalized  map[string]int64
+	finalized  map[catchupReuseKey]catchupReuseEntry
 }
 
 func (c *catchupReuseCache) canSkip(task catchupFileTask) bool {
@@ -3252,9 +3168,9 @@ func (c *catchupReuseCache) canSkip(task catchupFileTask) bool {
 		return false
 	}
 	c.mu.Lock()
-	sz, ok := c.finalized[task.filename]
+	entry, ok := c.finalized[catchupReuseKey{family: task.family, name: task.filename}]
 	c.mu.Unlock()
-	return ok && sz == task.size
+	return ok && entry.size == task.size && entry.checksum == task.checksum
 }
 
 func (c *catchupReuseCache) recordFinalized(task catchupFileTask) {
@@ -3265,7 +3181,10 @@ func (c *catchupReuseCache) recordFinalized(task catchupFileTask) {
 		return
 	}
 	c.mu.Lock()
-	c.finalized[task.filename] = task.size
+	c.finalized[catchupReuseKey{family: task.family, name: task.filename}] = catchupReuseEntry{
+		size:     task.size,
+		checksum: task.checksum,
+	}
 	c.mu.Unlock()
 }
 
@@ -3285,8 +3204,8 @@ func (c *catchupReuseCache) keepSet() map[string]struct{} {
 	}
 	c.mu.Lock()
 	keep := make(map[string]struct{}, len(c.finalized))
-	for name := range c.finalized {
-		keep[name] = struct{}{}
+	for k := range c.finalized {
+		keep[k.name] = struct{}{}
 	}
 	c.mu.Unlock()
 	return keep
@@ -3309,6 +3228,7 @@ func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, res
 		task := catchupFileTask{
 			filename: b.Filename,
 			size:     b.Size,
+			checksum: b.Checksum,
 			family:   SnapshotFamilyBlock,
 		}
 		if reuseCache.canSkip(task) {
@@ -3320,6 +3240,7 @@ func (r *Replica) copySnapshotFiles(ctx context.Context, primaryAddr string, res
 		task := catchupFileTask{
 			filename: seg.Filename,
 			size:     seg.Size,
+			checksum: seg.Checksum,
 			family:   SnapshotFamilyAux,
 		}
 		if reuseCache.canSkip(task) {
@@ -3401,7 +3322,7 @@ func (r *Replica) copyOneSnapshotFile(
 		if err := r.snap.WriteSnapshotChunk(task.family, task.filename, 0, nil); err != nil {
 			return err
 		}
-		return r.snap.FinalizeSnapshotFile(task.family, task.filename)
+		return r.snap.FinalizeSnapshotFile(task.family, task.filename, task.checksum)
 	}
 
 	var offset int64
@@ -3471,7 +3392,7 @@ func (r *Replica) copyOneSnapshotFile(
 	if offset != task.size {
 		return fmt.Errorf("%w: truncated snapshot file %s (%d != %d)", ErrCatchupAborted, task.filename, offset, task.size)
 	}
-	return r.snap.FinalizeSnapshotFile(task.family, task.filename)
+	return r.snap.FinalizeSnapshotFile(task.family, task.filename, task.checksum)
 }
 
 type catchupReplayBatcher struct {

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
@@ -486,6 +487,7 @@ func shardEverystateArgs(t *testing.T, model string, cfgReplacements map[string]
 		require.NoError(t, os.WriteFile(cfgPath, []byte(cfgStr), 0o600))
 	}
 	return []string{
+		"-limit", "250000",
 		"-hidden", fmt.Sprint(hidden),
 		"-config", cfgPath,
 		"-trace", tracePath,
@@ -852,12 +854,13 @@ func readKVDurableCheckpoint(t *testing.T, h *kvBackendHarness) (uint64, map[str
 }
 
 // readKVPinnedSnapshotMap materializes real pinned snapshot bytes read via
-// src.ReadSnapshotChunk into an isolated temporary backend and reads k1, k2.
+// src.ReadSnapshotChunkForPin into an isolated temporary backend and reads k1, k2.
 func readKVPinnedSnapshotMap(
 	t *testing.T,
 	kind kvBackendKind,
 	seed uint64,
 	src *KVShard,
+	pinID uint64,
 	snapLSN uint64,
 	files []SnapshotFile,
 ) map[string]int {
@@ -868,13 +871,13 @@ func readKVPinnedSnapshotMap(
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		if f.Size == 0 {
-			require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			continue
 		}
 		for off := int64(0); off < f.Size; {
-			n, rErr := src.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, rErr)
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
 			}
 			if n > 0 {
 				require.NoError(t, be.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -884,7 +887,7 @@ func readKVPinnedSnapshotMap(
 				break
 			}
 		}
-		require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	eng, err := be.CommitInstall(snapLSN)
 	require.NoError(t, err)
@@ -1023,7 +1026,7 @@ func readQueueEngineMap(t *testing.T, qh *queueTraceHarness, items []queueConfor
 			continue
 		}
 		if errors.Is(gErr, coldqueue.ErrNeedsCatchup) {
-			// Cold store intentionally blocks item reads while coldqueue.install.inprogress
+			// Cold store intentionally blocks item reads while install.inprogress
 			// is present on disk; leave engineMap unobservable (nil) rather than fabricating 0.
 			return nil
 		}
@@ -1082,7 +1085,7 @@ func readQueueDurableCheckpoint(t *testing.T, qh *queueTraceHarness, items []que
 			continue
 		}
 		if errors.Is(gErr, coldqueue.ErrNeedsCatchup) {
-			// Cold store intentionally blocks item reads while coldqueue.install.inprogress
+			// Cold store intentionally blocks item reads while install.inprogress
 			// is present before CompleteSnapshotInstall; return nil to mark ckptMap unreadable
 			// rather than misreporting zeros.
 			return ckpt.CheckpointLSN, nil
@@ -1092,7 +1095,7 @@ func readQueueDurableCheckpoint(t *testing.T, qh *queueTraceHarness, items []que
 }
 
 // readQueuePinnedSnapshotMap copies real pinned snapshot chunks via
-// src.ReadSnapshotChunk into an isolated QueueShard, installs them via
+// src.ReadSnapshotChunkForPin into an isolated QueueShard, installs them via
 // ResetFromSnapshot, and reads the real installed items via GetItem.
 func readQueuePinnedSnapshotMap(
 	t *testing.T,
@@ -1100,6 +1103,7 @@ func readQueuePinnedSnapshotMap(
 	shardID uint32,
 	seed uint64,
 	src *QueueShard,
+	pinID uint64,
 	snapLSN uint64,
 	srcHash uint64,
 	files []SnapshotFile,
@@ -1110,7 +1114,7 @@ func readQueuePinnedSnapshotMap(
 		h.startFenced = true
 	})
 	require.NoError(t, tmpH.qs.WipeForInstall())
-	copyQueueSnapshotFiles(t, src, tmpH.qs, files)
+	copyQueueSnapshotFiles(t, src, pinID, tmpH.qs, files)
 	require.NoError(t, tmpH.qs.ResetFromSnapshot(1, snapLSN, srcHash))
 	return readQueueEngineMap(t, tmpH, items, false)
 }
@@ -1614,18 +1618,18 @@ func makeQueueMultiMutationRecord(
 	}
 }
 
-func copyKVSnapshotFiles(t *testing.T, src, dst *KVShard, files []SnapshotFile) {
+func copyKVSnapshotFiles(t *testing.T, src *KVShard, pinID uint64, dst *KVShard, files []SnapshotFile) {
 	t.Helper()
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		if f.Size == 0 {
-			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			continue
 		}
 		for off := int64(0); off < f.Size; {
-			n, rErr := src.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, rErr)
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
 			}
 			if n > 0 {
 				require.NoError(t, dst.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -1635,22 +1639,22 @@ func copyKVSnapshotFiles(t *testing.T, src, dst *KVShard, files []SnapshotFile) 
 				break
 			}
 		}
-		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 }
 
-func copyQueueSnapshotFiles(t *testing.T, src, dst *QueueShard, files []SnapshotFile) {
+func copyQueueSnapshotFiles(t *testing.T, src *QueueShard, pinID uint64, dst *QueueShard, files []SnapshotFile) {
 	t.Helper()
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		if f.Size == 0 {
-			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			continue
 		}
 		for off := int64(0); off < f.Size; {
-			n, rErr := src.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadSnapshotChunk(%d, %s, %d): %v", f.Family, f.Name, off, rErr)
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %d, %s, %d): %v", pinID, f.Family, f.Name, off, rErr)
 			}
 			if n > 0 {
 				require.NoError(t, dst.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -1660,7 +1664,7 @@ func copyQueueSnapshotFiles(t *testing.T, src, dst *QueueShard, files []Snapshot
 				break
 			}
 		}
-		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 }
 
@@ -3258,11 +3262,11 @@ func recordShardCommitKVSnapshotResetMultiBumpXFail(t *testing.T, kind kvBackend
 		_ = src.Close()
 		_ = srcCoord.Close()
 	}()
-	pinnedLSN, files, unpin, err := src.PinSnapshot(0)
+	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
 	require.NoError(t, sh.WipeForInstall())
-	copyKVSnapshotFiles(t, src, sh, files)
+	copyKVSnapshotFiles(t, src, pinID, sh, files)
 	unpin()
 	require.NoError(t, sh.ResetFromSnapshot(1, 0, 0))
 	sh.SetTerm(1)
@@ -4131,11 +4135,11 @@ func recordShardCommitQueueEscalateForgetXFail(t *testing.T, kind queueBackendKi
 
 	// Complete empty snapshot install to cover EnvSnapshotReset cleanly on Queue too!
 	srcH := newQueueTraceHarness(t, kind, 14, seed+60, nil)
-	pinnedLSN, files, unpin, err := srcH.qs.PinSnapshot(0)
+	pinID, pinnedLSN, files, unpin, err := srcH.qs.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
 	require.NoError(t, qh.qs.WipeForInstall())
-	copyQueueSnapshotFiles(t, srcH.qs, qh.qs, files)
+	copyQueueSnapshotFiles(t, srcH.qs, pinID, qh.qs, files)
 	unpin()
 	require.NoError(t, qh.qs.ResetFromSnapshot(1, 0, 0))
 	qh.qs.SetTerm(1)
@@ -4662,11 +4666,11 @@ func recordShardApplyKVFatalResetXFail(t *testing.T, kind kvBackendKind, seed ui
 		_ = src.Close()
 		_ = srcCoord.Close()
 	}()
-	pinnedLSN, files, unpin, err := src.PinSnapshot(0)
+	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
 	require.NoError(t, sh.WipeForInstall())
-	copyKVSnapshotFiles(t, src, sh, files)
+	copyKVSnapshotFiles(t, src, pinID, sh, files)
 	unpin()
 	require.NoError(t, sh.ResetFromSnapshot(1, 0, 0))
 	sh.SetTerm(1)
@@ -4678,6 +4682,50 @@ func recordShardApplyKVFatalResetXFail(t *testing.T, kind kvBackendKind, seed ui
 	require.Equal(t, emptyKVMap(), sReset.engineMap)
 	obs = append(obs, sReset.toObs("EnvReset"))
 	return obs
+}
+
+// stepQueueApplyUntilHeadroomPause drives QueueShard through shard.Runtime.StepApplyUpTo
+// and pauses the runtime at shard.apply.before_headroom_persist (after Apply hits
+// ErrArenaFull / PartialApplyLSN and emits ApplyNeedPersistedCommit, before headroom
+// PersistCommittedLSN + SpillForHeadroom). Caller must invoke resume before subsequent
+// apply calls.
+func stepQueueApplyUntilHeadroomPause(t *testing.T, ctx context.Context, qs *QueueShard, upTo uint64) (bool, func()) {
+	t.Helper()
+	var needPersist atomic.Bool
+	qs.Runtime().SetTraceSink(func(ev shard.TraceEvent) {
+		if ev.Action == "ApplyNeedPersistedCommit" {
+			needPersist.Store(true)
+		}
+	})
+	defer qs.Runtime().SetTraceSink(nil)
+
+	pausedCh := make(chan struct{})
+	startedCh := make(chan struct{})
+	var paused atomic.Bool
+	sim.SetPointHook(func(point string) {
+		if point != "shard.apply.before_headroom_persist" {
+			return
+		}
+		if paused.CompareAndSwap(false, true) {
+			go func() {
+				close(startedCh)
+				qs.Runtime().PauseAndDrainApply()
+				close(pausedCh)
+			}()
+			<-startedCh
+			// Yield briefly so PauseAndDrainApply executes r.applyPaused.Add(1)
+			// before runApplyLoop evaluates stopApply().
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	_, _, _ = qs.Runtime().StepApplyUpTo(ctx, upTo)
+	if !paused.Load() {
+		return needPersist.Load(), func() {}
+	}
+	<-pausedCh
+	return needPersist.Load(), func() { qs.Runtime().ResumeApply() }
 }
 
 // recordShardApplyQueueMain exercises real QueueShard apply lifecycle with REAL
@@ -4799,17 +4847,23 @@ func recordShardApplyQueueMain(t *testing.T, kind queueBackendKind, seed uint64)
 	require.Equal(t, uint64(3), qh.qs.AppliedLSN())
 	emit("EnvAdvanceCommit", nil)
 
-	require.ErrorIs(t, qh.qs.Table().Apply(4), stqueue.ErrArenaFull)
-	require.Equal(t, uint64(3), qh.qs.AppliedLSN())
-	require.ErrorIs(t, qh.qs.LastApplyError(), stqueue.ErrArenaFull)
-	emit("ApplyNeedPersistedCommit", func(s *shardApplySample) { s.applyPC = "need_persist" })
-	bundled[len(obs)] = []string{"ApplyPublishOutcome"}
-
-	require.NoError(t, qh.w.PersistCommittedLSN(qh.shardID, 4))
-	qh.qs.NotifyPersistedCommit()
-	emit("RuntimePersistAndSpill", nil)
-
-	require.NoError(t, qh.qs.FlushPendingReplicatedContext(ctx))
+	var sawNeedPersist, sawPersistAndSpill bool
+	qh.qs.Runtime().SetTraceSink(func(ev shard.TraceEvent) {
+		switch ev.Action {
+		case "ApplyNeedPersistedCommit":
+			sawNeedPersist = true
+			emit("ApplyNeedPersistedCommit", func(s *shardApplySample) { s.applyPC = "need_persist" })
+			bundled[len(obs)] = []string{"ApplyPublishOutcome"}
+		case "RuntimePersistAndSpill":
+			sawPersistAndSpill = true
+			emit("RuntimePersistAndSpill", nil)
+		}
+	})
+	_, _, err = qh.qs.Runtime().StepApplyUpTo(ctx, 4)
+	qh.qs.Runtime().SetTraceSink(nil)
+	require.NoError(t, err)
+	require.True(t, sawNeedPersist, "StepApplyUpTo must emit ApplyNeedPersistedCommit on ErrArenaFull")
+	require.True(t, sawPersistAndSpill, "StepApplyUpTo must emit RuntimePersistAndSpill after persisting commit and spilling")
 	sApp4 := sampleQueueApply(t, qh, items, retainedWAL)
 	require.Equal(t, 4, sApp4.lsnA)
 	require.Equal(t, map[string]int{"1": 2, "2": 1}, sApp4.engineMap)
@@ -4924,13 +4978,14 @@ func recordShardApplyQueuePartialAndDeferred(t *testing.T, kind queueBackendKind
 	items = append(items, queueConformItem{LSN: 2, Key: 2, ItemID: m1ID, PartialHeadID: m0ID})
 	emit("StageRecord", nil)
 
-	// SetCommittedLSN(2) advances C=2 with zero synchronous apply; Table().Apply(2) runs
+	// SetCommittedLSN(2) advances C=2 with zero synchronous apply; Runtime.StepApplyUpTo(ctx, 2) runs
 	// partial apply (m0 succeeds, m1 hits ErrArenaFull): real PartialApplyLSN == 2,
 	// real AppliedLSN == 1, real engineMap == {"1":1, "2":99}, health == "ok"!
 	qh.qs.SetCommittedLSN(2)
 	emit("EnvAdvanceCommit", nil)
 
-	require.ErrorIs(t, qh.qs.Table().Apply(2), stqueue.ErrArenaFull)
+	sawNeedPersist, resumeApply := stepQueueApplyUntilHeadroomPause(t, ctx, qh.qs, 2)
+	require.True(t, sawNeedPersist, "StepApplyUpTo must hit ErrArenaFull / ApplyNeedPersistedCommit during partial apply")
 	require.Equal(t, uint64(2), qh.qs.CommittedLSN())
 	require.Equal(t, uint64(1), qh.qs.AppliedLSN())
 	require.Equal(t, uint64(2), qh.qs.Table().PartialApplyLSN())
@@ -4952,6 +5007,7 @@ func recordShardApplyQueuePartialAndDeferred(t *testing.T, kind queueBackendKind
 	emit("CheckpointDeferred", func(s *shardApplySample) { s.ckptDeferredSeen = true })
 
 	// Resume partial apply via FlushPendingReplicatedContext -> finishes m1, engineMap == {"1":1, "2":2}!
+	resumeApply()
 	qh.qs.NotifyPersistedCommit()
 	require.NoError(t, qh.qs.FlushPendingReplicatedContext(ctx))
 	sFin := sampleQueueApply(t, qh, items, nil)
@@ -5104,11 +5160,11 @@ func recordShardApplyQueueFatalResetXFail(t *testing.T, kind queueBackendKind, s
 	emit("EnvFence", nil)
 
 	srcH := newQueueTraceHarness(t, kind, 25, seed+60, nil)
-	pinnedLSN, files, unpin, err := srcH.qs.PinSnapshot(0)
+	pinID, pinnedLSN, files, unpin, err := srcH.qs.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
 	require.NoError(t, qh.qs.WipeForInstall())
-	copyQueueSnapshotFiles(t, srcH.qs, qh.qs, files)
+	copyQueueSnapshotFiles(t, srcH.qs, pinID, qh.qs, files)
 	unpin()
 	require.NoError(t, qh.qs.ResetFromSnapshot(1, 0, 0))
 	qh.qs.SetTerm(1)
@@ -5600,11 +5656,11 @@ func recordShardInstallKVReclaimAndSnapshotSend(t *testing.T, kind kvBackendKind
 
 	// N12 SnapshotSendStart -> SnapshotSendFinish (reads real pinned snapshot chunks!).
 	require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
-	pinnedLSN, files, unpin, err := sh.PinSnapshot(1)
+	pinID, pinnedLSN, files, unpin, err := sh.PinSnapshotWithHandle(1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), pinnedLSN)
 	require.NotEmpty(t, files)
-	snapMap := readKVPinnedSnapshotMap(t, kind, seed+90, sh, pinnedLSN, files)
+	snapMap := readKVPinnedSnapshotMap(t, kind, seed+90, sh, pinID, pinnedLSN, files)
 	require.Equal(t, map[string]int{"1": 1, "2": 0}, snapMap)
 	emit("SnapshotSendStart", func(s *shardInstallSample) {
 		s.snapSendPC = "pinned"
@@ -5950,7 +6006,7 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 	require.NoError(t, src.FlushForSnapshot(ctx, 2, 0))
 	_, _, _, srcHash := src.WALState()
 	srcWAL, _ := readKVWALOps(t, srcCoord.WAL(), src.ShardID(), nil)
-	srcSnapLSN, srcFiles, srcUnpin, err := src.PinSnapshot(2)
+	srcPinID, srcSnapLSN, srcFiles, srcUnpin, err := src.PinSnapshotWithHandle(2)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), srcSnapLSN)
 	defer srcUnpin()
@@ -5977,7 +6033,7 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 	sW2.installSnapLSN = int(badSnapLSN)
 	obs = append(obs, sW2.toObs("InstallStart"))
 
-	copyKVSnapshotFiles(t, src, sh, srcFiles)
+	copyKVSnapshotFiles(t, src, srcPinID, sh, srcFiles)
 	require.Error(t, sh.ResetFromSnapshot(1, badSnapLSN, srcHash))
 	sh.AbortSnapshotInstall()
 	sA2 := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
@@ -5992,7 +6048,7 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 	sW3.installSnapLSN = int(srcSnapLSN)
 	obs = append(obs, sW3.toObs("InstallStart"))
 
-	copyKVSnapshotFiles(t, src, sh, srcFiles)
+	copyKVSnapshotFiles(t, src, srcPinID, sh, srcFiles)
 
 	var midObs []shardTraceObs
 	var midBundledOffsets []int
@@ -6485,10 +6541,10 @@ func recordShardInstallQueueReclaimAndSnapshotSend(t *testing.T, kind queueBacke
 	// N12 SnapshotSendStart -> SnapshotSendFinish reading real pinned snapshot chunks!
 	require.NoError(t, qh.qs.FlushForSnapshot(ctx, 1, 0))
 	_, _, _, srcHash := qh.qs.WALState()
-	pinnedLSN, files, unpin, err := qh.qs.PinSnapshot(1)
+	pinID, pinnedLSN, files, unpin, err := qh.qs.PinSnapshotWithHandle(1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), pinnedLSN)
-	snapMap := readQueuePinnedSnapshotMap(t, kind, qh.shardID, seed+95, qh.qs, pinnedLSN, srcHash, files, items)
+	snapMap := readQueuePinnedSnapshotMap(t, kind, qh.shardID, seed+95, qh.qs, pinID, pinnedLSN, srcHash, files, items)
 	require.Equal(t, map[string]int{"1": 1, "2": 0}, snapMap)
 	emit("SnapshotSendStart", func(s *shardInstallSample) {
 		s.snapSendPC = "pinned"
@@ -6622,7 +6678,8 @@ func recordShardInstallQueuePartialAndDeferred(t *testing.T, kind queueBackendKi
 
 	qh.qs.SetCommittedLSN(2)
 	emit("EnvAdvanceCommit", nil)
-	require.ErrorIs(t, qh.qs.Table().Apply(2), stqueue.ErrArenaFull)
+	sawNeedPersist, resumeApply := stepQueueApplyUntilHeadroomPause(t, ctx, qh.qs, 2)
+	require.True(t, sawNeedPersist, "StepApplyUpTo must hit ErrArenaFull / ApplyNeedPersistedCommit during partial apply")
 	require.Equal(t, uint64(2), qh.qs.Table().PartialApplyLSN())
 	emit("EnvApplyStartPartial", nil)
 
@@ -6635,6 +6692,7 @@ func recordShardInstallQueuePartialAndDeferred(t *testing.T, kind queueBackendKi
 	require.NoError(t, qh.qs.UnhealthyError())
 	emit("ReclaimCheckpointDeferred", nil)
 
+	resumeApply()
 	qh.qs.NotifyPersistedCommit()
 	require.NoError(t, qh.qs.FlushPendingReplicatedContext(ctx))
 	sFin := sampleQueueInstall(t, qh, items, nil, 0, "idle")
@@ -6753,7 +6811,7 @@ func recordShardInstallQueueSnapshotInstallFromEmpty(
 	require.NoError(t, srcH.qs.FlushForSnapshot(ctx, 2, 0))
 	_, _, _, srcHash := srcH.qs.WALState()
 	srcWAL, _ := readQueueWALOps(t, srcH.w, srcH.shardID, nil)
-	srcSnapLSN, srcFiles, srcUnpin, err := srcH.qs.PinSnapshot(2)
+	srcPinID, srcSnapLSN, srcFiles, srcUnpin, err := srcH.qs.PinSnapshotWithHandle(2)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), srcSnapLSN)
 	defer srcUnpin()
@@ -6786,7 +6844,7 @@ func recordShardInstallQueueSnapshotInstallFromEmpty(
 	sW2.installSnapLSN = int(badSnapLSN)
 	obsPass = append(obsPass, sW2.toObs("InstallStart"))
 
-	copyQueueSnapshotFiles(t, srcH.qs, qh.qs, srcFiles)
+	copyQueueSnapshotFiles(t, srcH.qs, srcPinID, qh.qs, srcFiles)
 	require.Error(t, qh.qs.ResetFromSnapshot(1, badSnapLSN, srcHash))
 	qh.qs.AbortSnapshotInstall()
 	sA2 := sampleQueueInstall(t, qh, nil, nil, 0, "idle")
@@ -6795,77 +6853,73 @@ func recordShardInstallQueueSnapshotInstallFromEmpty(
 	obsPass = append(obsPass, sA2.toObs("InstallAbortBadLSN"))
 	bundledPass[len(obsPass)] = []string{"InstallCommitFiles"}
 
-	// Full Install at snapLSN=2: observe real internal install boundaries via ColdIndex & ColdStore hooks!
+	// Full Install at snapLSN=2: observe every real internal step via shard.Runtime TraceSink
+	// (no hand-built ColdIndex/ColdStore hook events).
 	require.NoError(t, qh.qs.WipeForInstall())
 	sW3 := sampleQueueInstall(t, qh, nil, nil, 0, "wiped")
 	sW3.installSnapLSN = int(srcSnapLSN)
 	obsPass = append(obsPass, sW3.toObs("InstallStart"))
 
-	copyQueueSnapshotFiles(t, srcH.qs, qh.qs, srcFiles)
+	copyQueueSnapshotFiles(t, srcH.qs, srcPinID, qh.qs, srcFiles)
 
-	var (
-		sVerify  shardInstallSample
-		gotVer   bool
-		sCoord   shardInstallSample
-		gotCoord bool
-	)
-	qh.coldIdx.setOnAfterCommitInstall(func() {
-		sVerify = sampleQueueInstall(t, qh, srcItems, nil, 0, "wal_reset")
-		sVerify.installSnapLSN = int(srcSnapLSN)
-		sVerify.installCutValid = true
-		sVerify.installLSNValid = true
-		sVerify.installCutVerified = true
-		sVerify.installLSNVerified = true
-		gotVer = true
-	})
-	qh.coldStore.setOnBeforeCompleteInstall(func() {
-		// Right after AppendShardReset + PersistCommittedLSN + ResetShardCheckpoint
-		// and right before CompleteSnapshotInstall removes the install marker.
-		// Note: coord.Reclaim(0) has not flushed wal.ckpt yet, so read the
-		// reset replayStart from the runtime watermark snapshot here.
-		sCoord = sampleQueueInstall(t, qh, srcItems, srcWAL, 0, "remove_marker")
-		if sCoord.lsnR == 0 {
-			sCoord.lsnR = int(qh.qs.Watermarks().R)
+	var midObs []shardTraceObs
+	var midBundledOffsets []int
+	qh.qs.Runtime().SetTraceSink(func(ev shard.TraceEvent) {
+		wm := ev.Watermarks
+		marked, _ := qh.coldStore.HasInstallMarkerErr()
+		st := map[string]any{
+			"phase":         "running",
+			"fenced":        qh.qs.IsFenced(),
+			"needsCatchup":  qh.qs.NeedsCatchup(),
+			"installMarker": marked,
+			"walRegistered": wm.WALRegistered,
+			"healthLatched": qh.qs.UnhealthyError() != nil,
+			"lsnA":          int(wm.A),
+			"lsnC":          int(wm.C),
+			"lsnP":          int(wm.P),
+			"lsnD":          int(wm.D),
+			"resetGen":      int(qh.qs.Runtime().ResetGen()),
 		}
-		sCoord.installSnapLSN = int(srcSnapLSN)
-		sCoord.installCutValid = true
-		sCoord.installLSNValid = true
-		sCoord.installCutVerified = true
-		sCoord.installLSNVerified = true
-		gotCoord = true
+		switch ev.Action {
+		case "InstallVerifyCutAndLSN":
+			st["installPC"] = "wal_reset"
+			st["installSnapLSN"] = int(srcSnapLSN)
+			st["installCutValid"] = true
+			st["installLSNValid"] = true
+			st["installCutVerified"] = true
+			st["installLSNVerified"] = true
+			midBundledOffsets = append(midBundledOffsets, len(midObs))
+		case "InstallAppendWALReset":
+			st["installPC"] = "coord_reset"
+			st["installSnapLSN"] = int(srcSnapLSN)
+		case "InstallResetCoordinator":
+			st["installPC"] = "remove_marker"
+			st["installSnapLSN"] = int(srcSnapLSN)
+			st["lsnR"] = int(wm.R)
+		case "InstallRemoveMarker":
+			st["installPC"] = "set_watermarks"
+			st["installSnapLSN"] = int(srcSnapLSN)
+			st["lsnR"] = int(wm.R)
+		case "InstallSetWatermarks":
+			st["installPC"] = "register_wal"
+			st["installSnapLSN"] = int(srcSnapLSN)
+			st["lsnK"] = int(wm.K)
+			st["lsnR"] = int(wm.R)
+		default:
+			return
+		}
+		midObs = append(midObs, shardTraceObs{Action: ev.Action, State: st})
 	})
-	defer qh.coldIdx.setOnAfterCommitInstall(nil)
-	defer qh.coldStore.setOnBeforeCompleteInstall(nil)
-
 	require.NoError(t, qh.qs.ResetFromSnapshot(1, srcSnapLSN, srcHash))
-	require.True(t, gotVer, "CommitSnapshotInstall hook must run during ResetFromSnapshot")
-	require.True(t, gotCoord, "CompleteSnapshotInstall hook must run during ResetFromSnapshot")
+	qh.qs.Runtime().SetTraceSink(nil)
+	require.Len(t, midObs, 5, "Queue ResetFromSnapshot must emit all 5 mid-install trace events via shard.Runtime TraceSink")
+	baseLen := len(obsPass)
+	obsPass = append(obsPass, midObs...)
+	for _, off := range midBundledOffsets {
+		bundledPass[baseLen+off+1] = []string{"InstallCommitFiles"}
+	}
 
-	// Passing trace ends at InstallVerifyCutAndLSN (maxHidden=1: bundles InstallCommitFiles).
-	// Note: while installMarker is still true, coldStore blocks live item reads with ErrNeedsCatchup
-	// so sVerify.ckptMap is nil (unobservable until CompleteSnapshotInstall removes the marker).
-	require.Equal(t, 2, sVerify.lsnK)
-	require.True(t, sVerify.installMarker)
-	require.Nil(t, sVerify.ckptMap)
-	obsPass = append(obsPass, sVerify.toObs("InstallVerifyCutAndLSN"))
-	bundledPass[len(obsPass)] = []string{"InstallCommitFiles"}
-
-	// Verify pre-CompleteSnapshotInstall coordinator reset state:
-	// WAL reset (lsnD=2, resetAnchor=2), PersistCommittedLSN (lsnP=2),
-	// ResetShardCheckpoint (lsnR=3, lsnF=3), and committedLSN (lsnC=2)
-	// are all published while installMarker is still true!
-	require.Equal(t, 2, sCoord.lsnD)
-	require.Equal(t, 2, sCoord.resetAnchor)
-	require.Equal(t, 2, sCoord.lsnP)
-	require.Equal(t, 3, sCoord.lsnR)
-	require.Equal(t, 3, sCoord.lsnF)
-	require.Equal(t, 2, sCoord.lsnC)
-	require.Equal(t, 0, sCoord.stagedCount)
-	require.True(t, sCoord.installMarker)
-	obsPass = append(obsPass, sCoord.toObs("InstallResetCoordinator"))
-	bundledPass[len(obsPass)] = []string{"InstallAppendWALReset"}
-
-	// Also verify end-to-end real QueueShard post-install (InstallComplete) + Unfence (EnvUnfence)!
+	// Complete install observation (with real engineMap, ckptMap, WAL, watermarks) + EnvUnfence.
 	_, err = qh.coord.Reclaim(0)
 	require.NoError(t, err)
 	sComp := sampleQueueInstall(t, qh, srcItems, srcWAL, 0, "idle")
@@ -6882,7 +6936,6 @@ func recordShardInstallQueueSnapshotInstallFromEmpty(
 	require.Equal(t, map[string]int{"1": 1, "2": 2}, sComp.engineMap)
 	require.Equal(t, map[string]int{"1": 1, "2": 2}, sComp.ckptMap)
 	obsPass = append(obsPass, sComp.toObs("InstallComplete"))
-	bundledPass[len(obsPass)] = []string{"InstallRemoveMarker", "InstallSetWatermarks"}
 
 	qh.qs.Unfence(1)
 	sUnf := sampleQueueInstall(t, qh, srcItems, srcWAL, 0, "idle")
@@ -7519,6 +7572,15 @@ func TestShardEverystateConform(t *testing.T) {
 			})
 		})
 
+		t.Run("Idem", func(t *testing.T) {
+			for _, mode := range idemBackendModes {
+				t.Run(mode.name, func(t *testing.T) {
+					obsPrimary, bPrimary := recordShardCommitIdemPrimaryTrace(t, mode, 13001)
+					requireShardConform(t, everystateBin, "ShardCommit", nil, bPrimary, nil, "commit_idem_primary_"+mode.name, obsPrimary)
+				})
+			}
+		})
+
 		if kvCov.traces > 0 {
 			kvCov.verify(t, "KV", shardCommitKVExpectedGaps)
 		}
@@ -7595,6 +7657,15 @@ func TestShardEverystateConform(t *testing.T) {
 						Action: "EnvReset", Observed: map[string]any{"fatalSeen": false, "health": "ok", "stageGen": 4},
 					})
 			})
+		})
+
+		t.Run("Idem", func(t *testing.T) {
+			for _, mode := range idemBackendModes {
+				t.Run(mode.name, func(t *testing.T) {
+					obsApply, bApply := recordShardApplyIdemTrace(t, mode, 23001)
+					requireShardConform(t, everystateBin, "ShardApply", nil, bApply, nil, "apply_idem_"+mode.name, obsApply)
+				})
+			}
 		})
 
 		if kvCov.traces > 0 {
@@ -7678,6 +7749,15 @@ func TestShardEverystateConform(t *testing.T) {
 			})
 		})
 
+		t.Run("Idem", func(t *testing.T) {
+			for _, mode := range idemBackendModes {
+				t.Run(mode.name, func(t *testing.T) {
+					obsInst, bInst := recordShardInstallIdemTrace(t, mode, 33001)
+					requireShardConform(t, everystateBin, "ShardInstall", nil, bInst, nil, "install_idem_"+mode.name, obsInst)
+				})
+			}
+		})
+
 		if kvCov.traces > 0 {
 			kvCov.verify(t, "KV", shardInstallKVExpectedGaps)
 		}
@@ -7685,6 +7765,651 @@ func TestShardEverystateConform(t *testing.T) {
 			queueCov.verify(t, "Queue", shardInstallQueueExpectedGaps)
 		}
 	})
+}
+
+// =============================================================================
+// U9: IdemStore shard.Runtime TraceSink Conformance (ShardCommit, ShardApply, ShardInstall)
+// =============================================================================
+
+type idemRecordedRuntimeEvent struct {
+	ev           shard.TraceEvent
+	fenced       bool
+	replicaOnly  bool
+	needsCatchup bool
+	stageGen     uint64
+	resetGen     uint64
+	term         uint64
+	unhealthy    bool
+	closed       bool
+	hasMarker    bool
+	stagedCount  int
+}
+
+func attachIdemRuntimeCollector(s *IdemStore) (get func() []idemRecordedRuntimeEvent, detach func()) {
+	var (
+		mu   sync.Mutex
+		recs []idemRecordedRuntimeEvent
+	)
+	rt := s.Runtime()
+	rt.SetTraceSink(func(ev shard.TraceEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		marked := false
+		if s.pebble != nil || s.snapFS != nil {
+			marked, _ = (&idemMarkerEngine{idemShardEngine: s.engAdapter}).HasInstallMarker()
+		}
+		recs = append(recs, idemRecordedRuntimeEvent{
+			ev:           ev,
+			fenced:       rt.Fenced(),
+			replicaOnly:  rt.ReplicaOnly(),
+			needsCatchup: rt.NeedsCatchup(),
+			stageGen:     rt.StageGen(),
+			resetGen:     rt.ResetGen(),
+			term:         rt.Term(),
+			unhealthy:    rt.UnhealthyError() != nil,
+			closed:       rt.Closed(),
+			hasMarker:    marked,
+			stagedCount:  s.engAdapter.staging.Len(),
+		})
+	})
+	return func() []idemRecordedRuntimeEvent {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]idemRecordedRuntimeEvent, len(recs))
+			copy(out, recs)
+			return out
+		}, func() {
+			rt.SetTraceSink(nil)
+		}
+}
+
+func makeIdemStagedBoolArray(applied, staged uint64, bound int) []bool {
+	out := make([]bool, bound)
+	for i := 1; i <= bound; i++ {
+		if uint64(i) > applied && uint64(i) <= staged {
+			out[i-1] = true
+		}
+	}
+	return out
+}
+
+func idemCommitStateFromRT(rt *shard.Runtime) map[string]any {
+	wm := rt.Watermarks()
+	fenceState := "open"
+	if rt.Fenced() {
+		fenceState = "fenced"
+	}
+	return map[string]any{
+		"role":            "primary",
+		"term":            rt.Term(),
+		"fenced":          rt.Fenced(),
+		"fenceState":      fenceState,
+		"replicaOnly":     rt.ReplicaOnly(),
+		"needsCatchup":    rt.NeedsCatchup(),
+		"walRegistered":   wm.WALRegistered,
+		"stageGen":        rt.StageGen(),
+		"resetGen":        rt.ResetGen(),
+		"inFlightStagers": 0,
+		"D":               wm.D,
+		"C":               wm.C,
+		"A":               wm.A,
+		"P":               wm.P,
+		"K":               wm.K,
+		"R":               wm.R,
+		"F":               wm.F,
+		"staged":          makeIdemStagedBoolArray(wm.A, wm.S, shardCommitLSNBound),
+	}
+}
+
+func idemCommitStateFromRec(r idemRecordedRuntimeEvent) map[string]any {
+	wm := r.ev.Watermarks
+	fenceState := "open"
+	if r.fenced {
+		fenceState = "fenced"
+	}
+	return map[string]any{
+		"role":            "primary",
+		"term":            r.term,
+		"fenced":          r.fenced,
+		"fenceState":      fenceState,
+		"replicaOnly":     r.replicaOnly,
+		"needsCatchup":    r.needsCatchup,
+		"walRegistered":   wm.WALRegistered,
+		"stageGen":        r.stageGen,
+		"resetGen":        r.resetGen,
+		"inFlightStagers": 0,
+		"D":               wm.D,
+		"C":               wm.C,
+		"A":               wm.A,
+		"P":               wm.P,
+		"K":               wm.K,
+		"R":               wm.R,
+		"F":               wm.F,
+		"staged":          makeIdemStagedBoolArray(wm.A, wm.S, shardCommitLSNBound),
+	}
+}
+
+// recordShardCommitIdemPrimaryTrace drives real IdemStore Claim + commit +
+// persist + fence + unfence + term barrier + escalate through shard.Runtime and
+// records observations exclusively from IdemStore.Runtime().SetTraceSink.
+func recordShardCommitIdemPrimaryTrace(t *testing.T, mode idemBackendMode, seed uint64) ([]shardTraceObs, shardBundledSteps) {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_600_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	s, _ := newTestIdemStoreForMode(t, mode, clk, coord, true, false, 64)
+	defer func() { _ = s.Close() }()
+	s.SetTerm(1)
+
+	getRecs, detach := attachIdemRuntimeCollector(s)
+	defer detach()
+
+	obs := []shardTraceObs{{State: idemCommitStateFromRT(s.Runtime())}}
+	bundled := shardBundledSteps{}
+
+	// LSN 1: real IdemStore.Claim with quorum commit inside ReplicationHook.
+	// Pause apply across SetCommittedLSN so PrimaryPublishStoreCommit always
+	// snapshots A before the background applier advances A and emits ApplyCompleteHead.
+	s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		s.Runtime().PauseAndDrainApply()
+		s.SetCommittedLSN(rec.LSN)
+		s.Runtime().ResumeApply()
+		return nil
+	}))
+	_, st, err := s.Claim(ctx, "acct-c", "k1", idemTestRun(1), time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, IdemClaimCreated, st)
+	// Drain apply so ApplyCompleteHead finishes emitting before PersistCommit runs.
+	s.Runtime().PauseAndDrainApply()
+	s.Runtime().ResumeApply()
+	require.NoError(t, s.Runtime().PersistCommit(1))
+
+	// Fence -> Unfence(2) -> AppendTermBarrier(3) -> Fence -> EscalateStuckFenced.
+	_, _, _, err = s.Fence()
+	require.NoError(t, err)
+	s.Unfence(2)
+	_, err = s.AppendTermBarrier(3)
+	require.NoError(t, err)
+	_, _, _, err = s.Fence()
+	require.NoError(t, err)
+	escalated, err := s.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated)
+
+	detach()
+	recs := getRecs()
+	require.NotEmpty(t, recs)
+
+	// runtime_apply.go calls broadcastApplyWaiters() before emitting
+	// ApplyCompleteHead, so the caller goroutine's PrimaryAckWrite can land in
+	// TraceSink just ahead of the applier goroutine's ApplyCompleteHead for the
+	// same LSN. Reorder that exact cross-goroutine pair into causal order.
+	for i := 0; i+1 < len(recs); i++ {
+		if recs[i].ev.Action == "PrimaryAckWrite" &&
+			recs[i+1].ev.Action == "ApplyCompleteHead" &&
+			recs[i].ev.Watermarks.A == recs[i+1].ev.Watermarks.A {
+			recs[i], recs[i+1] = recs[i+1], recs[i]
+		}
+	}
+
+	for _, r := range recs {
+		action := r.ev.Action
+		var hidden []string
+		switch action {
+		case "PrimaryFinishStage":
+			hidden = []string{"PrimaryStartStage"}
+		case "PrimaryLocalFsync":
+			st := idemCommitStateFromRec(r)
+			st["peerDurable"] = 0
+			obs = append(obs, shardTraceObs{Action: action, State: st})
+			continue
+		case "PrimaryPublishStoreCommit":
+			hidden = []string{"PrimaryPeerDurableAck", "PrimaryDecideQuorumCommit"}
+		case "ApplyCompleteHead":
+			action = "EnvApply"
+			hidden = []string{"PrimaryWakeCommitWaiters"}
+		case "PrimaryAckWrite", "PersistCommit", "UnfencePrimary":
+		case "CompleteFence":
+			hidden = []string{"StartFence"}
+		case "AppendTermBarrier":
+			hidden = []string{"FlushForBarrier"}
+		case "ReleaseFloorForgetShard":
+			action = "EnvReleaseWALFloor"
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup":
+			continue
+		default:
+			t.Fatalf("unexpected TraceSink action in Idem ShardCommit trace: %q", action)
+		}
+		obs = append(obs, shardTraceObs{Action: action, State: idemCommitStateFromRec(r)})
+		if len(hidden) > 0 {
+			bundled[len(obs)] = hidden
+		}
+	}
+	require.GreaterOrEqual(t, len(obs), 8)
+	return obs, bundled
+}
+
+// recordShardApplyIdemTrace drives real IdemStore Claim + persist + validation
+// read error + fatal read error through shard.Runtime and records observations
+// exclusively from IdemStore.Runtime().SetTraceSink.
+func recordShardApplyIdemTrace(t *testing.T, mode idemBackendMode, seed uint64) ([]shardTraceObs, shardBundledSteps) {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_700_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	s, _ := newTestIdemStoreForMode(t, mode, clk, coord, true, false, 64)
+	defer func() { _ = s.Close() }()
+	s.SetTerm(1)
+	s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		s.Runtime().PauseAndDrainApply()
+		s.SetCommittedLSN(rec.LSN)
+		s.Runtime().ResumeApply()
+		return nil
+	}))
+
+	getRecs, detach := attachIdemRuntimeCollector(s)
+	defer detach()
+
+	initWM := s.Runtime().Watermarks()
+	obs := []shardTraceObs{{
+		State: map[string]any{
+			"lsnS":             initWM.S,
+			"lsnC":             initWM.C,
+			"lsnP":             initWM.P,
+			"lsnA":             initWM.A,
+			"lsnK":             initWM.K,
+			"term":             s.Runtime().Term(),
+			"health":           "ok",
+			"partialApplyLSN":  uint64(0),
+			"engineClosed":     false,
+			"budgetUsed":       0,
+			"pendingReserve":   false,
+			"fenced":           false,
+			"applyPC":          "idle",
+			"applyActive":      false,
+			"quiescePC":        "idle",
+			"quiesceRequested": false,
+		},
+	}}
+	bundled := shardBundledSteps{}
+
+	// LSN 1: real Claim -> stage -> commit -> apply -> persist.
+	_, st, err := s.Claim(ctx, "acct-a", "k1", idemTestRun(11), time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, IdemClaimCreated, st)
+	s.Runtime().PauseAndDrainApply()
+	s.Runtime().ResumeApply()
+	require.NoError(t, s.Runtime().PersistCommit(1))
+
+	// LSN 2: real TombstoneWithRunID -> stage -> commit -> apply -> persist.
+	require.NoError(t, s.TombstoneWithRunID(ctx, "acct-a", "k1", idemTestRun(11), clk.NowMS()+time.Hour.Milliseconds()))
+	s.Runtime().PauseAndDrainApply()
+	s.Runtime().ResumeApply()
+	require.NoError(t, s.Runtime().PersistCommit(2))
+
+	// Validation read error (never latches health), checkpoint via ReclaimWAL,
+	// and Fence/Unfence.
+	s.Runtime().RecordReadError(statestore.ErrInvalidArg)
+	require.NoError(t, s.UnhealthyError())
+	require.NoError(t, s.ReclaimWAL())
+	_, _, _, err = s.Fence()
+	require.NoError(t, err)
+	s.Unfence(1)
+
+	detach()
+	recs := getRecs()
+	require.NotEmpty(t, recs)
+
+	// runtime_apply.go calls broadcastApplyWaiters() before emitting
+	// ApplyCompleteHead, so the caller goroutine's PrimaryAckWrite can land in
+	// TraceSink just ahead of the applier goroutine's ApplyCompleteHead for the
+	// same LSN. Reorder that exact cross-goroutine pair into causal order.
+	for i := 0; i+1 < len(recs); i++ {
+		if recs[i].ev.Action == "PrimaryAckWrite" &&
+			recs[i+1].ev.Action == "ApplyCompleteHead" &&
+			recs[i].ev.Watermarks.A == recs[i+1].ev.Watermarks.A {
+			recs[i], recs[i+1] = recs[i+1], recs[i]
+		}
+	}
+
+	for _, r := range recs {
+		action := r.ev.Action
+		var hidden []string
+		switch action {
+		case "PrimaryLocalFsync", "PrimaryAckWrite", "ReclaimStart", "ReclaimPublishFloor":
+			continue
+		case "PrimaryFinishStage":
+			action = "StageRecord"
+			hidden = []string{"ReserveBudget"}
+		case "PrimaryPublishStoreCommit":
+			action = "EnvAdvanceCommit"
+		case "PersistCommit":
+			action = "EnvPersistCommit"
+		case "ApplyCompleteHead":
+			hidden = []string{"ApplyPublishOutcome"}
+		case "ReclaimCheckpointComplete":
+			action = "CheckpointComplete"
+		case "CompleteFence":
+			action = "EnvFence"
+		case "UnfencePrimary":
+			action = "EnvUnfence"
+		case "ReadValidationError":
+		default:
+			t.Fatalf("unexpected TraceSink action in Idem ShardApply trace: %q", action)
+		}
+		wm := r.ev.Watermarks
+		health := "ok"
+		if r.unhealthy {
+			health = "unhealthy"
+		}
+		state := map[string]any{
+			"lsnS":             wm.S,
+			"lsnC":             wm.C,
+			"lsnP":             wm.P,
+			"lsnA":             wm.A,
+			"lsnK":             wm.K,
+			"term":             r.term,
+			"health":           health,
+			"partialApplyLSN":  uint64(0),
+			"engineClosed":     r.closed,
+			"pendingReserve":   false,
+			"fenced":           r.fenced,
+			"applyPC":          "idle",
+			"applyActive":      false,
+			"quiescePC":        "idle",
+			"quiesceRequested": false,
+		}
+		if action != "StageRecord" {
+			state["budgetUsed"] = r.stagedCount
+		}
+		obs = append(obs, shardTraceObs{Action: action, State: state})
+		if len(hidden) > 0 {
+			bundled[len(obs)] = hidden
+		}
+	}
+	require.GreaterOrEqual(t, len(obs), 8)
+	return obs, bundled
+}
+
+// recordShardInstallIdemTrace drives real IdemStore reclaim, fence, escalate,
+// WipeForInstall, real file snapshot copy from a primary IdemStore,
+// ResetFromSnapshot (observing all 5 mid-install TraceSink steps +
+// InstallComplete!), and Unfence, verified directly against ShardInstall.tla.
+func recordShardInstallIdemTrace(t *testing.T, mode idemBackendMode, seed uint64) ([]shardTraceObs, shardBundledSteps) {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_800_000, 0))
+
+	// Build a real source IdemStore at snapLSN=2 to stream a valid snapshot.
+	srcWALFS := sim.NewSimFS(sim.NewRand(seed + 1))
+	srcW, err := wal.Open(srcWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	srcCoord := wal.NewNodeWALCoordinator(srcW, clk)
+	defer func() { _ = srcCoord.Close() }()
+	src, _ := newTestIdemStoreForMode(t, mode, clk, srcCoord, false, false, 64)
+	defer func() { _ = src.Close() }()
+	src.SetTerm(1)
+	_, _, err = src.Claim(ctx, "acct-i", "k1", idemTestRun(21), time.Hour)
+	require.NoError(t, err)
+	_, _, err = src.Claim(ctx, "acct-i", "k2", idemTestRun(22), time.Hour)
+	require.NoError(t, err)
+	srcFSS := src.FileSnapshotStore()
+	require.NoError(t, srcFSS.FlushForSnapshot(ctx, 2, 0))
+	_, _, _, srcHash := src.WALState()
+	srcPinID, srcSnapLSN, srcFiles, srcUnpin, err := srcFSS.PinSnapshotWithHandle(2)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), srcSnapLSN)
+	defer srcUnpin()
+
+	// Target IdemStore whose real Runtime TraceSink we check against ShardInstall.tla.
+	dstWALFS := sim.NewSimFS(sim.NewRand(seed + 2))
+	dstW, err := wal.Open(dstWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	dstCoord := wal.NewNodeWALCoordinator(dstW, clk)
+	defer func() { _ = dstCoord.Close() }()
+	dst, _ := newTestIdemStoreForMode(t, mode, clk, dstCoord, true, false, 64)
+	defer func() { _ = dst.Close() }()
+	dst.SetTerm(1)
+	dst.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		dst.Runtime().PauseAndDrainApply()
+		dst.SetCommittedLSN(rec.LSN)
+		dst.Runtime().ResumeApply()
+		return nil
+	}))
+
+	getRecs, detach := attachIdemRuntimeCollector(dst)
+	defer detach()
+
+	initWM := dst.Runtime().Watermarks()
+	obs := []shardTraceObs{{
+		State: map[string]any{
+			"phase":         "running",
+			"fenced":        dst.IsFenced(),
+			"needsCatchup":  dst.NeedsCatchup(),
+			"installMarker": false,
+			"walRegistered": initWM.WALRegistered,
+			"healthLatched": false,
+			"installPC":     "idle",
+			"reclaimPC":     "idle",
+			"lsnK":          initWM.K,
+			"lsnA":          initWM.A,
+			"lsnC":          initWM.C,
+			"lsnP":          initWM.P,
+			"lsnD":          initWM.D,
+			"lsnR":          initWM.R,
+			"lsnF":          initWM.F,
+			"wal":           []shardKVOp{},
+			"engineMap":     emptyKVMap(),
+			"ckptMap":       emptyKVMap(),
+		},
+	}}
+	bundled := shardBundledSteps{}
+
+	// 1. Write LSN 1, persist, reclaim WAL.
+	_, _, err = dst.Claim(ctx, "acct-i", "old", idemTestRun(20), time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, dst.Runtime().PersistCommit(1))
+	require.NoError(t, dst.ReclaimWAL())
+	_, err = dstCoord.Reclaim(0)
+	require.NoError(t, err)
+
+	// 2. Fence -> EscalateStuckFenced -> WipeForInstall -> copy snapshot files -> ResetFromSnapshot -> Unfence.
+	_, _, _, err = dst.Fence()
+	require.NoError(t, err)
+	escalated, err := dst.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated)
+
+	dstFSS := dst.FileSnapshotStore()
+	require.NoError(t, dstFSS.WipeForInstall())
+	buf := make([]byte, 32<<10)
+	for _, f := range srcFiles {
+		for off := int64(0); off < f.Size; {
+			n, rErr := srcFSS.ReadSnapshotChunkForPin(srcPinID, f.Family, f.Name, off, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr)
+			}
+			if n > 0 {
+				require.NoError(t, dstFSS.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+				off += int64(n)
+			}
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		require.NoError(t, dstFSS.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
+	}
+	require.NoError(t, dstFSS.ResetFromSnapshot(1, srcSnapLSN, srcHash))
+	dst.Unfence(1)
+
+	detach()
+	recs := getRecs()
+	require.NotEmpty(t, recs)
+
+	var midInstallCount int
+	var sawInstallComplete bool
+	for _, r := range recs {
+		action := r.ev.Action
+		wm := r.ev.Watermarks
+		base := map[string]any{
+			"phase":         "running",
+			"fenced":        r.fenced,
+			"needsCatchup":  r.needsCatchup,
+			"installMarker": r.hasMarker,
+			"walRegistered": wm.WALRegistered,
+			"healthLatched": r.unhealthy,
+			"lsnK":          wm.K,
+			"lsnA":          wm.A,
+			"lsnC":          wm.C,
+			"lsnP":          wm.P,
+			"lsnD":          wm.D,
+		}
+		var hidden []string
+		switch action {
+		case "PrimaryFinishStage", "PrimaryAckWrite":
+			continue
+		case "PrimaryLocalFsync":
+			action = "EnvStageAndSync"
+		case "PrimaryPublishStoreCommit":
+			action = "EnvAdvanceCommit"
+		case "PersistCommit":
+			action = "EnvPersistCommit"
+		case "ApplyCompleteHead":
+			action = "EnvApplyComplete"
+		case "ReclaimStart", "ReclaimCheckpointComplete":
+		case "ReclaimPublishFloor":
+			base["lsnF"] = wm.F
+		case "CompleteFence":
+			action = "EnvFence"
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup", "ReleaseFloorForgetShard":
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		case "InstallStart":
+			base["lsnF"] = wm.F
+			base["installPC"] = "wiped"
+			base["installSnapLSN"] = int(srcSnapLSN)
+		case "InstallVerifyCutAndLSN":
+			midInstallCount++
+			hidden = []string{"InstallCommitFiles"}
+			base = map[string]any{
+				"phase":              "running",
+				"fenced":             r.fenced,
+				"needsCatchup":       r.needsCatchup,
+				"installMarker":      r.hasMarker,
+				"walRegistered":      wm.WALRegistered,
+				"healthLatched":      r.unhealthy,
+				"installPC":          "wal_reset",
+				"installSnapLSN":     int(srcSnapLSN),
+				"installCutValid":    true,
+				"installLSNValid":    true,
+				"installCutVerified": true,
+				"installLSNVerified": true,
+				"lsnA":               wm.A,
+				"lsnC":               wm.C,
+				"lsnP":               wm.P,
+				"lsnD":               wm.D,
+			}
+		case "InstallAppendWALReset":
+			midInstallCount++
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"installPC":      "coord_reset",
+				"installSnapLSN": int(srcSnapLSN),
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+			}
+		case "InstallResetCoordinator":
+			midInstallCount++
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"installPC":      "remove_marker",
+				"installSnapLSN": int(srcSnapLSN),
+				"lsnK":           wm.K,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+				"lsnR":           wm.R,
+			}
+		case "InstallRemoveMarker":
+			midInstallCount++
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"installPC":      "set_watermarks",
+				"installSnapLSN": int(srcSnapLSN),
+				"lsnK":           wm.K,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+				"lsnR":           wm.R,
+			}
+		case "InstallSetWatermarks":
+			midInstallCount++
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"installPC":      "register_wal",
+				"installSnapLSN": int(srcSnapLSN),
+				"lsnK":           wm.K,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+				"lsnR":           wm.R,
+			}
+		case "InstallComplete":
+			sawInstallComplete = true
+			base["installPC"] = "idle"
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		case "UnfencePrimary":
+			action = "EnvUnfence"
+			base["installPC"] = "idle"
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		default:
+			t.Fatalf("unexpected TraceSink action in Idem ShardInstall trace: %q", action)
+		}
+		obs = append(obs, shardTraceObs{Action: action, State: base})
+		if len(hidden) > 0 {
+			bundled[len(obs)] = hidden
+		}
+	}
+	require.Equal(t, 5, midInstallCount, "Idem ResetFromSnapshot must emit all 5 mid-install trace events")
+	require.True(t, sawInstallComplete, "Idem ResetFromSnapshot must emit InstallComplete")
+	return obs, bundled
 }
 
 // =============================================================================

@@ -1033,8 +1033,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	for _, id := range cl.nodeOrder {
 		idem := cl.node(id).IdemStore(idemShardID)
 		require.NotNil(t, idem)
-		require.True(t, idem.HasFileSnapshot(), "node %s idem shard must use Pebble FileSnapshotStore", id)
-		require.Equal(t, cluster.IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag())
+		require.Equal(t, cluster.IdemPebbleSnapshotEngineTag, idem.FileSnapshotStore().SnapshotEngineTag(), "node %s idem shard must use Pebble FileSnapshotStore", id)
 	}
 
 	var (

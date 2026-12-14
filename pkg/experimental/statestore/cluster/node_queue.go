@@ -14,6 +14,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -229,7 +230,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 			_ = coldStore.Close()
 			return fmt.Errorf("cluster: mkdir queue-idx parent dir for shard %d: %w", sr.ShardID, err)
 		}
-		if err := syncVFSDir(pfs, parentDir); err != nil {
+		if err := pebblesnap.SyncDir(pfs, parentDir); err != nil {
 			_ = coldStore.Close()
 			return fmt.Errorf("cluster: sync queue-idx parent dir for shard %d: %w", sr.ShardID, err)
 		}

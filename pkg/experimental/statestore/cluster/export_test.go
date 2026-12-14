@@ -9,22 +9,19 @@ func (s *IdemStore) SetOverlayLimitsForTest(overlayMax, hardMax int) {
 	if s == nil || s.pebble == nil {
 		return
 	}
-	// Follow the documented IdemStore lock order:
-	//   reclaimMu -> applyMu -> stripes[i].mu
-	s.reclaimMu.Lock()
-	defer s.reclaimMu.Unlock()
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	for i := range s.stripes {
-		s.stripes[i].mu.Lock()
-	}
-	defer func() {
-		for i := len(s.stripes) - 1; i >= 0; i-- {
-			s.stripes[i].mu.Unlock()
+	_ = s.rt.WithReclaim(func() error {
+		for i := range s.stripes {
+			s.stripes[i].mu.Lock()
 		}
-	}()
-	s.pebble.overlayMaxItems = overlayMax
-	s.pebble.hardOverlayMaxItems = hardMax
+		defer func() {
+			for i := len(s.stripes) - 1; i >= 0; i-- {
+				s.stripes[i].mu.Unlock()
+			}
+		}()
+		s.pebble.overlayMaxItems = overlayMax
+		s.pebble.hardOverlayMaxItems = hardMax
+		return nil
+	})
 }
 
 // SetTailAndCatchupLimitsForTest overrides a Replica's replication Tail record

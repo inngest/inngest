@@ -114,6 +114,7 @@ type ReplicatorConfig struct {
 	Transport                    RPCTransport
 	Tail                         *Tail
 	WAL                          *wal.WAL
+	SetAutoSync                  func(bool)
 	MaxBatchBytes                int
 	MaxBatchRecords              int
 	MaxInFlightBatches           int
@@ -616,6 +617,7 @@ type Replicator struct {
 	term            uint64
 	headLSN         uint64
 	localDurableLSN uint64
+	localStagedLSN  uint64
 	replicas        []string
 	inSync          []string
 	expanding       []string
@@ -655,6 +657,7 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		term:                    cfg.Term,
 		headLSN:                 cfg.BaseLSN,
 		localDurableLSN:         cfg.BaseLSN,
+		localStagedLSN:          cfg.BaseLSN,
 		peers:                   make(map[string]*peerState),
 		commitWaitCh:            make(chan struct{}),
 		peerFailCh:              make(chan struct{}),
@@ -736,15 +739,53 @@ func (r *Replicator) onMutationWithLocalSync(ctx context.Context, rec wal.Record
 		}
 	}
 
+	var actualDurable uint64
+	if r.cfg.WAL != nil {
+		actualDurable = r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID)
+	}
+
 	r.mu.Lock()
 	if r.stopped.Load() {
 		r.mu.Unlock()
 		return ErrNotPrimary
 	}
+	if rec.LSN > r.localStagedLSN {
+		r.localStagedLSN = rec.LSN
+	}
 	localAdvanced := false
-	if rec.LSN > r.localDurableLSN {
-		r.localDurableLSN = rec.LSN
-		localAdvanced = true
+	if r.cfg.WAL == nil {
+		if rec.LSN > r.localDurableLSN {
+			r.localDurableLSN = rec.LSN
+			localAdvanced = true
+		}
+	} else {
+		if actualDurable > r.localDurableLSN {
+			r.localDurableLSN = actualDurable
+			localAdvanced = true
+		}
+		// Close the transition race where a write was staged with forceSync=false
+		// right before InSync shrank to RF=1 (required == 0): never advance
+		// localDurableLSN or commit an RF=1 write before primary WAL durability.
+		if actualDurable < rec.LSN && r.quorumPeerCountLocked() == 0 {
+			r.mu.Unlock()
+			flushedDur, err := r.flushPrimaryWAL()
+			if err != nil {
+				return err
+			}
+			actualDurable = max(flushedDur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
+			if actualDurable < rec.LSN {
+				return fmt.Errorf("cluster: RF=1 primary WAL flush durable LSN %d < record LSN %d", actualDurable, rec.LSN)
+			}
+			r.mu.Lock()
+			if r.stopped.Load() {
+				r.mu.Unlock()
+				return ErrNotPrimary
+			}
+			if actualDurable > r.localDurableLSN {
+				r.localDurableLSN = actualDurable
+				localAdvanced = true
+			}
+		}
 	}
 	advLSN, advanced, ready, leaseErr := r.recomputeCommittedLocked()
 	if localAdvanced && !advanced && leaseErr == nil {
@@ -1153,8 +1194,15 @@ func (r *Replicator) SetHeadLSN(lsn uint64) {
 	if lsn > r.headLSN {
 		r.headLSN = lsn
 	}
-	if lsn > r.localDurableLSN {
-		r.localDurableLSN = lsn
+	if lsn > r.localStagedLSN {
+		r.localStagedLSN = lsn
+	}
+	if r.cfg.WAL == nil {
+		if lsn > r.localDurableLSN {
+			r.localDurableLSN = lsn
+		}
+	} else if dur := min(lsn, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID)); dur > r.localDurableLSN {
+		r.localDurableLSN = dur
 	}
 	for _, p := range r.peers {
 		signalWake(p.wakeCh)
@@ -1198,6 +1246,38 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 		if r.stopped.Load() {
 			r.mu.Unlock()
 			return ErrNotPrimary
+		}
+		// If membership shrank to RF=1 while this write was buffered and
+		// waiting for follower acks, flush the primary WAL before committing.
+		if r.cfg.WAL != nil && r.quorumPeerCountLocked() == 0 && r.headLSN >= lsn && r.localDurableLSN < lsn {
+			r.mu.Unlock()
+			flushedDur, err := r.flushPrimaryWAL()
+			if err != nil {
+				return err
+			}
+			actualDurable := max(flushedDur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
+			if actualDurable < lsn {
+				return fmt.Errorf("cluster: RF=1 primary WAL flush durable LSN %d < target LSN %d", actualDurable, lsn)
+			}
+			r.mu.Lock()
+			if r.stopped.Load() {
+				r.mu.Unlock()
+				return ErrNotPrimary
+			}
+			if actualDurable > r.localDurableLSN {
+				r.localDurableLSN = actualDurable
+			}
+			advLSN, advanced, ready, leaseErr := r.recomputeCommittedLocked()
+			committedNow := r.committedLSN.Load() >= lsn
+			r.mu.Unlock()
+			r.fireCommitCallbacks(advLSN, advanced, ready)
+			if leaseErr != nil {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNotPrimary)
+			}
+			if committedNow {
+				return nil
+			}
+			continue
 		}
 		ch := r.commitWaitCh
 		stopCh := r.stopCh
@@ -1421,7 +1501,26 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 		signalWake(p.wakeCh)
 	}
 
+	wantAutoSync := len(inSync) <= 1 || r.inSyncPeerCountLocked() == 0
+	quorumPeers := r.quorumPeerCountLocked()
+	needAutoSyncPreFlush := false
+	if r.cfg.SetAutoSync != nil {
+		if !wantAutoSync {
+			r.cfg.SetAutoSync(false)
+		} else if r.cfg.WAL == nil || r.committedLSN.Load() <= r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID) {
+			r.cfg.SetAutoSync(true)
+		} else {
+			needAutoSyncPreFlush = true
+		}
+	}
+
 	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
+	if !advanced && quorumPeers == 0 && r.cfg.WAL != nil && r.localDurableLSN < r.headLSN {
+		// Wake any WaitCommitted callers that were waiting on follower acks so
+		// they flush primary WAL and commit under RF=1.
+		close(r.commitWaitCh)
+		r.commitWaitCh = make(chan struct{})
+	}
 	r.mu.Unlock()
 	for _, id := range clearPacingAndRetry {
 		r.clearPeerPacingAndRetry(id, true, false)
@@ -1433,6 +1532,28 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 		r.clearPeerPacingAndRetry(id, false, false)
 	}
 	r.fireCommitCallbacks(advLSN, advanced, ready)
+
+	if needAutoSyncPreFlush {
+		flushedDur, err := r.flushPrimaryWAL()
+		r.mu.Lock()
+		if !r.stopped.Load() {
+			if err == nil && r.cfg.WAL != nil {
+				dur := max(flushedDur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
+				if dur > r.localDurableLSN {
+					r.localDurableLSN = dur
+				}
+			}
+			stillAutoSync := len(r.inSync) <= 1 || r.inSyncPeerCountLocked() == 0
+			if stillAutoSync && r.cfg.SetAutoSync != nil {
+				r.cfg.SetAutoSync(true)
+			}
+			adv2, advanced2, ready2, _ := r.recomputeCommittedLocked()
+			r.mu.Unlock()
+			r.fireCommitCallbacks(adv2, advanced2, ready2)
+		} else {
+			r.mu.Unlock()
+		}
+	}
 
 	for _, p := range toStop {
 		r.stopPeer(p)
@@ -1587,10 +1708,15 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 			return lsn, ErrNotPrimary
 		}
 		target := r.headLSN
+		if r.cfg.WAL != nil {
+			if dur := r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID); dur > r.localDurableLSN {
+				r.localDurableLSN = dur
+			}
+		}
 		localDurable := r.localDurableLSN >= target
-		if !localDurable && r.cfg.FlushPrimaryWAL != nil {
+		if !localDurable && (r.cfg.FlushPrimaryWAL != nil || r.cfg.WAL != nil) {
 			r.mu.Unlock()
-			dur, err := r.cfg.FlushPrimaryWAL()
+			dur, err := r.flushPrimaryWAL()
 			if err != nil {
 				return r.committedLSN.Load(), err
 			}
@@ -1599,6 +1725,9 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 				lsn := r.committedLSN.Load()
 				r.mu.Unlock()
 				return lsn, ErrNotPrimary
+			}
+			if r.cfg.WAL != nil {
+				dur = max(dur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
 			}
 			if dur > r.localDurableLSN {
 				r.localDurableLSN = dur
@@ -1685,10 +1814,15 @@ func (r *Replicator) FlushPeersUpTo(ctx context.Context, targetLSN uint64) error
 			r.mu.Unlock()
 			return ErrNotPrimary
 		}
+		if r.cfg.WAL != nil {
+			if dur := r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID); dur > r.localDurableLSN {
+				r.localDurableLSN = dur
+			}
+		}
 		localDurable := r.localDurableLSN >= targetLSN
-		if !localDurable && r.cfg.FlushPrimaryWAL != nil {
+		if !localDurable && (r.cfg.FlushPrimaryWAL != nil || r.cfg.WAL != nil) {
 			r.mu.Unlock()
-			dur, err := r.cfg.FlushPrimaryWAL()
+			dur, err := r.flushPrimaryWAL()
 			if err != nil {
 				return err
 			}
@@ -1696,6 +1830,9 @@ func (r *Replicator) FlushPeersUpTo(ctx context.Context, targetLSN uint64) error
 			if r.stopped.Load() {
 				r.mu.Unlock()
 				return ErrNotPrimary
+			}
+			if r.cfg.WAL != nil {
+				dur = max(dur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
 			}
 			if dur > r.localDurableLSN {
 				r.localDurableLSN = dur
@@ -2096,9 +2233,10 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 
 	required := len(quorumAcks)
 
-	// Cap committedLSN at the primary's own durable WAL watermark so commits
-	// never outrun primary Fdatasync even when followers ack first or at RF=1.
-	target := min(r.headLSN, r.localDurableLSN)
+	// Cap committedLSN at primary durability when RF=1 (required == 0). At
+	// RF>=2 (required > 0), buffered primary WAL (WALDelay > 0) may commit once
+	// all InSync ∪ Expanding peers have durably acked localStagedLSN.
+	var target uint64
 	if required > 0 {
 		slices.SortFunc(quorumAcks, func(a, b uint64) int {
 			if a > b {
@@ -2110,8 +2248,17 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 			return 0
 		})
 		quorumLSN := quorumAcks[required-1]
-		if quorumLSN < target {
-			target = quorumLSN
+		localCap := max(r.localDurableLSN, r.localStagedLSN)
+		target = min(r.headLSN, localCap, quorumLSN)
+	} else {
+		if r.cfg.WAL != nil {
+			actualDurable := r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID)
+			if actualDurable > r.localDurableLSN {
+				r.localDurableLSN = actualDurable
+			}
+			target = min(r.headLSN, r.localDurableLSN, actualDurable)
+		} else {
+			target = min(r.headLSN, r.localDurableLSN)
 		}
 	}
 
@@ -2172,6 +2319,43 @@ func (r *Replicator) fireCommitCallbacks(_ uint64, _ bool, ready []func()) {
 	for _, fn := range ready {
 		fn()
 	}
+}
+
+func (r *Replicator) quorumPeerCountLocked() int {
+	count := 0
+	for _, p := range r.peers {
+		p.mu.Lock()
+		if p.inSync || p.tableExpanding {
+			count++
+		}
+		p.mu.Unlock()
+	}
+	return count
+}
+
+func (r *Replicator) inSyncPeerCountLocked() int {
+	count := 0
+	for _, p := range r.peers {
+		p.mu.Lock()
+		if p.inSync {
+			count++
+		}
+		p.mu.Unlock()
+	}
+	return count
+}
+
+func (r *Replicator) flushPrimaryWAL() (uint64, error) {
+	if r.cfg.FlushPrimaryWAL != nil {
+		return r.cfg.FlushPrimaryWAL()
+	}
+	if r.cfg.WAL != nil {
+		if err := r.cfg.WAL.Flush(); err != nil {
+			return 0, err
+		}
+		return r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID), nil
+	}
+	return 0, nil
 }
 
 func clearInFlightLocked(p *peerState) {

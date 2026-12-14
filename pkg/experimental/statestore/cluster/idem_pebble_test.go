@@ -81,17 +81,13 @@ func TestIdemDualBackendConformance(t *testing.T) {
 			s, _ := newTestIdemStoreForMode(t, mode, clk, coord, false, false, 64)
 			defer func() { _ = s.Close() }()
 
-			// Verify FileSnapshotStore adapter contract.
+			// Verify FileSnapshotStore adapter contract (both memory and Pebble).
+			fs := s.FileSnapshotStore()
+			require.NotNil(t, fs)
 			if mode.pebble {
-				require.True(t, s.HasFileSnapshot())
-				fs := s.FileSnapshotStore()
-				require.NotNil(t, fs)
 				require.Equal(t, IdemPebbleSnapshotEngineTag, fs.SnapshotEngineTag())
-				_, ok := fs.(PinnedSnapshotStore)
-				require.True(t, ok, "pebble FileSnapshotStore must implement PinnedSnapshotStore")
 			} else {
-				require.False(t, s.HasFileSnapshot())
-				require.Nil(t, s.FileSnapshotStore())
+				require.Equal(t, IdemMemSnapshotEngineTag, fs.SnapshotEngineTag())
 			}
 
 			// Invalid zero runID rejected.
@@ -238,7 +234,7 @@ func TestIdemDualBackendCommitWaitAndUncommittedRollback(t *testing.T) {
 			s, pebbleDir := newTestIdemStoreForMode(t, mode, clk, coord, true, true, 16)
 			_, err = s.AppendTermBarrier(1)
 			require.NoError(t, err)
-			s.Unfence(1)
+			s.UnfenceFollower(1)
 
 			// Commit K (LSN 2) and J (LSN 3), persist via ReclaimWAL.
 			require.NoError(t, s.ApplyReplicatedWithCommit(recs[:2], 3))
@@ -289,8 +285,9 @@ func TestIdemDualBackendCommitWaitAndUncommittedRollback(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { _ = s2.Close() }()
 
-			require.Equal(t, uint64(6), s2.AppliedLSN())
+			require.Equal(t, uint64(4), s2.AppliedLSN())
 			require.Equal(t, uint64(4), s2.CommittedLSN())
+			require.Equal(t, uint64(6), s2.DurableLSN())
 
 			// Lookup while fenced returns ErrFenced.
 			_, _, err = s2.LookupContext(ctx, "acct", "K")
@@ -487,7 +484,7 @@ func TestIdemPebbleQuarantineAndInstallMarker(t *testing.T) {
 	quarEntries, err := os.ReadDir(pebbleDir + ".quarantine")
 	require.NoError(t, err)
 	require.NotEmpty(t, quarEntries)
-	_, err = os.Stat(pebbleDir + ".install.inprogress")
+	_, err = os.Stat(filepath.Join(pebbleDir+".marker", "install.inprogress"))
 	require.NoError(t, err)
 
 	// Reopening again keeps NeedsCatchup latched because install marker persists.
@@ -540,10 +537,8 @@ func transferIdemFileSnapshot(
 	require.Equal(t, pSnap.SnapshotEngineTag(), fSnap.SnapshotEngineTag())
 
 	require.NoError(t, pSnap.FlushForSnapshot(context.Background(), minSnapLSN, 0))
-	pPinned, ok := pSnap.(PinnedSnapshotStore)
-	require.True(t, ok)
 
-	pinID, actualLSN, files, unpin, err := pPinned.PinSnapshotWithHandle(minSnapLSN)
+	pinID, actualLSN, files, unpin, err := pSnap.PinSnapshotWithHandle(minSnapLSN)
 	require.NoError(t, err)
 	defer unpin()
 	require.GreaterOrEqual(t, actualLSN, minSnapLSN)
@@ -560,12 +555,12 @@ func transferIdemFileSnapshot(
 
 	copyFile := func(sf SnapshotFile) error {
 		if sf.Size == 0 {
-			return fSnap.FinalizeSnapshotFile(sf.Family, sf.Name)
+			return fSnap.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum)
 		}
 		buf := make([]byte, chunkSize)
 		var off int64
 		for off < sf.Size {
-			n, rErr := pPinned.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
+			n, rErr := pSnap.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				return rErr
 			}
@@ -579,7 +574,7 @@ func transferIdemFileSnapshot(
 				break
 			}
 		}
-		return fSnap.FinalizeSnapshotFile(sf.Family, sf.Name)
+		return fSnap.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum)
 	}
 
 	if parallel {
@@ -655,8 +650,8 @@ func TestIdemPebbleFileSnapshotEndToEnd(t *testing.T) {
 
 	// Pin snapshot 1, then perform concurrent writes + PersistCommitted on primary
 	// while pin 1 is open, and open overlapping pin 2!
-	pSnap := primary.FileSnapshotStore().(PinnedSnapshotStore)
-	require.NoError(t, primary.FileSnapshotStore().FlushForSnapshot(ctx, snap1TargetLSN, 0))
+	pSnap := primary.FileSnapshotStore()
+	require.NoError(t, pSnap.FlushForSnapshot(ctx, snap1TargetLSN, 0))
 	pin1ID, pin1LSN, pin1Files, unpin1, err := pSnap.PinSnapshotWithHandle(snap1TargetLSN)
 	require.NoError(t, err)
 	require.Equal(t, snap1TargetLSN, pin1LSN)
@@ -703,7 +698,7 @@ func TestIdemPebbleFileSnapshotEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	for _, sf := range pin1Files {
 		if sf.Size == 0 {
-			require.NoError(t, f1Snap.FinalizeSnapshotFile(sf.Family, sf.Name))
+			require.NoError(t, f1Snap.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum))
 			continue
 		}
 		buf := make([]byte, 4096)
@@ -721,7 +716,7 @@ func TestIdemPebbleFileSnapshotEndToEnd(t *testing.T) {
 				break
 			}
 		}
-		require.NoError(t, f1Snap.FinalizeSnapshotFile(sf.Family, sf.Name))
+		require.NoError(t, f1Snap.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum))
 	}
 	require.NoError(t, f1Snap.ResetFromSnapshot(term1, pin1LSN, hash1))
 	unpin1()
@@ -1157,15 +1152,40 @@ func BenchmarkIdemPebble1MKeys(b *testing.B) {
 		}
 	})
 
+	firstSweep1000 := true
+	seedSeq := 0
 	b.Run("SweepExpired_1000", func(b *testing.B) {
-		clk.Advance(2 * time.Hour)
-		t0 := time.Now()
-		removed := s.SweepExpired()
-		dur := time.Since(t0)
-		if removed != shortKeys {
-			b.Fatalf("expected %d removed, got %d", shortKeys, removed)
+		var totalDur time.Duration
+		for range b.N {
+			b.StopTimer()
+			if firstSweep1000 {
+				firstSweep1000 = false
+				clk.Advance(2 * time.Hour)
+			} else {
+				seedSeq++
+				for i := range shortKeys {
+					_, _, cErr := s.Claim(ctx, "acct-1m", fmt.Sprintf("exp-%06d-%04d", seedSeq, i), idemTestRun(totalKeys+seedSeq*shortKeys+i+1), 100*time.Millisecond)
+					if cErr != nil {
+						b.Fatalf("re-seed short key %d: %v", i, cErr)
+					}
+				}
+				// Drain the overlay batch into Pebble's memtable without forcing
+				// an L0 SST flush on every iteration (which would stack hundreds
+				// of tiny overlapping L0 tables during benchmarking).
+				if _, pErr := s.persistCommitted(false, false, false); pErr != nil {
+					b.Fatalf("re-seed persistCommitted: %v", pErr)
+				}
+				clk.Advance(200 * time.Millisecond)
+			}
+			b.StartTimer()
+			t0 := time.Now()
+			removed := s.SweepExpired()
+			totalDur += time.Since(t0)
+			if removed != shortKeys {
+				b.Fatalf("expected %d removed, got %d", shortKeys, removed)
+			}
 		}
-		b.ReportMetric(float64(dur.Microseconds()), "us/sweep1000")
+		b.ReportMetric(float64(totalDur.Microseconds())/float64(max(b.N, 1)), "us/sweep1000")
 	})
 }
 
@@ -1436,8 +1456,20 @@ func TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply(t *testing.T) {
 	}
 	recs := idemPrimaryRecords(t, clk, claims, nil)
 
-	// Hold reclaimMu to simulate an in-flight ReclaimWAL/flush.
-	s.reclaimMu.Lock()
+	// Hold the runtime reclaim lock to simulate an in-flight ReclaimWAL/flush.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	reclaimHeld := make(chan struct{})
+	go func() {
+		defer close(reclaimHeld)
+		_ = s.rt.WithReclaim(func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
 	done := make(chan error, 1)
 	go func() {
 		done <- s.ApplyReplicatedWithCommit(recs, recs[len(recs)-1].LSN)
@@ -1447,10 +1479,12 @@ func TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply(t *testing.T) {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
-		s.reclaimMu.Unlock()
-		t.Fatal("ApplyReplicatedWithCommit blocked on reclaimMu (maybePersistOverlay was synchronous!)")
+		close(release)
+		<-reclaimHeld
+		t.Fatal("ApplyReplicatedWithCommit blocked on reclaim lock (maybePersistOverlay was synchronous!)")
 	}
-	s.reclaimMu.Unlock()
+	close(release)
+	<-reclaimHeld
 
 	// Background flusher must drain overlayCount down to 0 asynchronously.
 	require.Eventually(t, func() bool {
@@ -1564,7 +1598,7 @@ func TestNodeMountIdemPebbleFSWithoutDataDir(t *testing.T) {
 		ms := node.replicas[sr.ShardID]
 		require.NotNil(t, ms)
 		require.NotNil(t, ms.idem)
-		require.True(t, ms.idem.HasFileSnapshot(), "IdemPebbleFS with empty DataDir must mount Pebble backend")
+		require.Equal(t, IdemPebbleSnapshotEngineTag, ms.idem.FileSnapshotStore().SnapshotEngineTag(), "IdemPebbleFS with empty DataDir must mount Pebble backend")
 	}
 }
 
@@ -1609,13 +1643,15 @@ func TestIdemPebblePropagatesErrorsOnClosedDB(t *testing.T) {
 	stripe.mu.RUnlock()
 	require.True(t, stillInOverlay, "overlay entry must not be deleted when Pebble delete fails")
 
-	// applyRecordMemory must propagate ErrFenced when pebble.get fails under commitTracking.
-	s.commitTracking.Store(true)
+	// applyRecordMemory must propagate ErrFenced when pebble.get fails while
+	// a snapshot floor pin requires loading the prior entry from Pebble.
+	_, unpin := s.pinSnapFloor()
+	defer unpin()
 	payload := encodeIdemWALPayload(idemWALOpClaim, "acct", "k-new", idemTestRun(2), clk.NowMS()+time.Hour.Milliseconds())
 	rec := wal.Record{
 		ShardID: idemTestShard,
 		Type:    wal.RecUpdateMeta,
-		LSN:     s.committedLSN.Load() + 10,
+		LSN:     s.CommittedLSN() + 10,
 		Payload: payload,
 	}
 	require.ErrorIs(t, s.applyRecordMemory(rec), engine.ErrFenced)
@@ -1670,21 +1706,33 @@ func TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes(t *testing.T) {
 	// Hold p.writeMu so ReclaimWAL -> persistCommitted blocks right before
 	// applying the first stripe chunk to Pebble.
 	s.pebble.writeMu.Lock()
+	reclaimEntered := make(chan struct{})
+	sim.SetPointHook(func(point string) {
+		if point == "shard.reclaim.before_checkpoint" {
+			select {
+			case <-reclaimEntered:
+			default:
+				close(reclaimEntered)
+			}
+		}
+	})
+	defer sim.SetPointHook(nil)
 	reclaimDone := make(chan error, 1)
 	go func() {
 		reclaimDone <- s.ReclaimWAL()
 	}()
 
-	// Wait until ReclaimWAL has acquired reclaimMu and reached p.writeMu.
-	require.Eventually(t, func() bool {
-		if s.reclaimMu.TryLock() {
-			s.reclaimMu.Unlock()
-			return false
-		}
-		return true
-	}, 2*time.Second, time.Millisecond, "ReclaimWAL should acquire reclaimMu")
+	// Wait until ReclaimWAL has acquired the runtime reclaim lock and reached checkpoint.
+	select {
+	case <-reclaimEntered:
+	case <-time.After(2 * time.Second):
+		sim.SetPointHook(nil)
+		s.pebble.writeMu.Unlock()
+		t.Fatal("ReclaimWAL did not reach checkpoint")
+	}
+	sim.SetPointHook(nil)
 
-	// Give ReclaimWAL time to pass the brief entry applyMu snapshot and block on p.writeMu.
+	// Give ReclaimWAL time to pass the brief entry snapshot and block on p.writeMu.
 	time.Sleep(25 * time.Millisecond)
 
 	// applyMu and all 16 stripe locks MUST be free while persistCommitted waits on Pebble.

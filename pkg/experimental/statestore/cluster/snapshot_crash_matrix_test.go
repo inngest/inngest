@@ -27,6 +27,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -38,51 +39,11 @@ import (
 // Stage 1.5: Unified Snapshot Crash Matrix over all 7 engine factories
 // ============================================================================
 
-// stage3XFail records a named expected failure for behavior that Stage 3 will
-// implement. It MUST specify a concrete expected error (wantErr and/or
-// wantSubstr) so unrelated setup/runtime failures can never be silently
-// absorbed. If the assertion unexpectedly passes against current code, the
-// test fails loudly so the xfail entry is removed immediately.
-type stage3XFail struct {
-	stage3Item string
-	reason     string
-	wantErr    error
-	wantSubstr string
-}
-
 var (
-	errStage3IdemNoFileSnapStore   = errors.New("in-memory IdemStore does not implement FileSnapshotStore yet")
-	errStage3CorruptSnapAccepted   = errors.New("corrupted snapshot chunk was accepted without checksum/integrity error at finalize/install")
-	errStage3IdemNoEngineTagCheck  = errors.New("in-memory IdemStore did not reject mismatched engine tag with ErrSnapshotEngineMismatch")
 	errStage3ReadBlockedDuringWipe = errors.New("concurrent read blocked across WipeForInstall instead of failing fast with transient error")
 	errStage3ReadAllowedDuringWipe = errors.New("read succeeded during active wipe instead of failing fast with transient error")
 	errStage3RunColdLoadLivelock   = errors.New("run LoadItemsByID livelocked retrying ErrInvalidColdLoc after WipeForInstall")
 )
-
-func assertOrExpectStage3XFail(t *testing.T, factoryName string, xf *stage3XFail, err error) {
-	t.Helper()
-	if xf == nil {
-		require.NoError(t, err)
-		return
-	}
-	if xf.wantErr == nil && xf.wantSubstr == "" {
-		t.Fatalf("invalid stage3XFail [%s] on %s: must specify wantErr or wantSubstr", xf.stage3Item, factoryName)
-	}
-	if err == nil {
-		t.Fatalf("UNEXPECTED PASS on %s: %s (%s) now passes — remove this Stage 3 expected failure entry",
-			factoryName, xf.stage3Item, xf.reason)
-	}
-	if xf.wantErr != nil && !errors.Is(err, xf.wantErr) {
-		t.Fatalf("UNEXPECTED ERROR on %s for [%s]: got %v, want errors.Is(_, %v)",
-			factoryName, xf.stage3Item, err, xf.wantErr)
-	}
-	if xf.wantSubstr != "" && !strings.Contains(err.Error(), xf.wantSubstr) {
-		t.Fatalf("UNEXPECTED ERROR on %s for [%s]: got %q, want substring %q",
-			factoryName, xf.stage3Item, err.Error(), xf.wantSubstr)
-	}
-	t.Logf("EXPECTED FAILURE [%s] on %s: %s (observed: %v)",
-		xf.stage3Item, factoryName, xf.reason, err)
-}
 
 var errMatrixSimulatedCrash = errors.New("snapshot matrix: simulated power-loss crash")
 var errMatrixInjectedInstallRecovery = errors.New("snapshot matrix: injected crash during install recovery")
@@ -355,7 +316,7 @@ type snapMatrixFactory struct {
 
 var allSnapMatrixFactories = []snapMatrixFactory{
 	{id: snapFactoryRun, shardKind: ShardKindRun, hasFile: true},
-	{id: snapFactoryIdemMem, shardKind: ShardKindIdem, hasFile: false},
+	{id: snapFactoryIdemMem, shardKind: ShardKindIdem, hasFile: true},
 	{id: snapFactoryIdemPebble, shardKind: ShardKindIdem, hasFile: true},
 	{id: snapFactoryKVMem, shardKind: ShardKindKV, hasFile: true},
 	{id: snapFactoryKVPebble, shardKind: ShardKindKV, hasFile: true},
@@ -501,7 +462,7 @@ func (n *snapMatrixNode) openWithHooksAfterWAL(postWALHooks matrixSimFSHooks) er
 		}
 		n.idemSt = st
 		n.store = st
-		n.snap = nil // Stage 3.6 converts in-memory idem to FileSnapshotStore.
+		n.snap = st.FileSnapshotStore()
 		return nil
 
 	case snapFactoryIdemPebble:
@@ -1115,9 +1076,7 @@ func (n *snapMatrixNode) flushAndCheckpoint(ctx context.Context) error {
 	switch n.factory.id {
 	case snapFactoryRun:
 		return n.runEng.FlushDirtyForSnapshot(ctx, dur, 0)
-	case snapFactoryIdemMem:
-		return n.idemSt.ReclaimWAL()
-	case snapFactoryIdemPebble:
+	case snapFactoryIdemMem, snapFactoryIdemPebble:
 		if err := n.snap.FlushForSnapshot(ctx, dur, 0); err != nil {
 			return err
 		}
@@ -1150,7 +1109,6 @@ type capturedSnapshot struct {
 	snapLSN    uint64
 	prefixHash uint64
 	files      []snapFilePayload
-	idemBlob   []byte // populated only for idem_mem
 }
 
 func (n *snapMatrixNode) captureSnapshot(t *testing.T, ctx context.Context, minSnapLSN uint64) capturedSnapshot {
@@ -1163,37 +1121,12 @@ func (n *snapMatrixNode) captureSnapshot(t *testing.T, ctx context.Context, minS
 		n.store.SetCommittedLSN(dur)
 	}
 
-	if n.factory.id == snapFactoryIdemMem {
-		blob, actualLSN, err := n.idemSt.SnapshotUpToWithLSN(minSnapLSN)
-		require.NoError(t, err)
-		actualTerm, actualHash := n.lookupAnchor(t, actualLSN, term, hash)
-		return capturedSnapshot{
-			term:       actualTerm,
-			snapLSN:    actualLSN,
-			prefixHash: actualHash,
-			idemBlob:   blob,
-		}
-	}
-
 	if n.factory.isQueue && (n.factory.id == snapFactoryQueuePeb || n.opts.queueForceEvict) {
 		_, _ = n.queueSh.MaintainCold(ctx, n.clk.NowMS())
 	}
 	require.NoError(t, n.snap.FlushForSnapshot(ctx, minSnapLSN, 0))
 
-	var (
-		pinID     uint64
-		hasPinID  bool
-		actualLSN uint64
-		files     []SnapshotFile
-		unpin     func()
-		err       error
-	)
-	if ps, ok := n.snap.(PinnedSnapshotStore); ok {
-		pinID, actualLSN, files, unpin, err = ps.PinSnapshotWithHandle(minSnapLSN)
-		hasPinID = true
-	} else {
-		actualLSN, files, unpin, err = n.snap.PinSnapshot(minSnapLSN)
-	}
+	pinID, actualLSN, files, unpin, err := n.snap.PinSnapshotWithHandle(minSnapLSN)
 	require.NoError(t, err)
 	defer unpin()
 
@@ -1202,15 +1135,7 @@ func (n *snapMatrixNode) captureSnapshot(t *testing.T, ctx context.Context, minS
 	for _, sf := range files {
 		data := make([]byte, 0, sf.Size)
 		for off := int64(0); off < sf.Size; {
-			var (
-				nr   int
-				rErr error
-			)
-			if hasPinID {
-				nr, rErr = n.snap.(PinnedSnapshotStore).ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
-			} else {
-				nr, rErr = n.snap.ReadSnapshotChunk(sf.Family, sf.Name, off, buf)
-			}
+			nr, rErr := n.snap.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				t.Fatalf("read snapshot chunk %s: %v", sf.Name, rErr)
 			}
@@ -1265,9 +1190,6 @@ func (n *snapMatrixNode) lookupAnchor(t *testing.T, targetLSN, fallbackTerm, fal
 }
 
 func (n *snapMatrixNode) installCapturedSnapshot(snap capturedSnapshot, chunkSize int) error {
-	if n.factory.id == snapFactoryIdemMem {
-		return n.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash)
-	}
 	if err := n.snap.WipeForInstall(); err != nil {
 		return err
 	}
@@ -1288,7 +1210,7 @@ func (n *snapMatrixNode) installCapturedSnapshot(snap capturedSnapshot, chunkSiz
 				return err
 			}
 		}
-		if err := n.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name); err != nil {
+		if err := n.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum); err != nil {
 			n.snap.AbortSnapshotInstall()
 			return err
 		}
@@ -1470,8 +1392,10 @@ func newMatrixPrimaryClusterStopped(t *testing.T, f snapMatrixFactory, clk sys.C
 // takes several chunks.
 func matrixCatchupChunkBytes(f snapMatrixFactory) int {
 	switch f.id {
-	case snapFactoryKVMem, snapFactoryIdemMem:
+	case snapFactoryKVMem:
 		return 512
+	case snapFactoryIdemMem:
+		return 128
 	case snapFactoryRun:
 		return 4 << 10
 	default:
@@ -1756,7 +1680,9 @@ func runMatrixScenario1N13ReceiverCrashes(t *testing.T, f snapMatrixFactory, see
 		{name: "mid_chunk_write", mustLatch: true},
 		{name: "after_finalize", mustLatch: true},
 		{name: "after_commit_before_reset", mustLatch: true},
+		{name: "after_reset_before_persist_commit"},
 		{name: "after_reset_before_marker_removal"},
+		{name: "after_marker_removal_before_register_wal"},
 		{name: "after_marker_removal"},
 	}
 
@@ -1781,11 +1707,7 @@ func runMatrixScenario1N13ReceiverCrashes(t *testing.T, f snapMatrixFactory, see
 			_, recvDur, _, _ := recv.store.WALState()
 			require.Greater(t, recvDur, snap.snapLSN, "receiver WAL must extend above the snapshot LSN")
 
-			if f.id == snapFactoryIdemMem {
-				injectIdemMemN13Crash(t, recv, snap, step.name)
-			} else {
-				injectFileSnapN13Crash(t, recv, snap, step.name)
-			}
+			injectFileSnapN13Crash(t, recv, snap, step.name)
 
 			// Abrupt power loss (PowerLossDropAll + Pebble CrashClone) and clean reopen.
 			recv.crashAndReopen(t)
@@ -1796,6 +1718,8 @@ func runMatrixScenario1N13ReceiverCrashes(t *testing.T, f snapMatrixFactory, see
 				latchedCount.Add(1)
 				require.NotEqual(t, "after_marker_removal", step.name,
 					"crash after marker removal must complete install rather than latching NeedsCatchup")
+				require.NotEqual(t, "after_marker_removal_before_register_wal", step.name,
+					"crash after durable marker removal (before WAL register) must complete install rather than latching NeedsCatchup")
 				recv.store.Unfence(snap.term)
 				require.True(t, recv.store.IsFenced(), "a latched shard must stay fenced after Unfence")
 				cl.installViaCatchupAndCrash(t, recv, senderItems, receiverOnly)
@@ -1813,54 +1737,6 @@ func runMatrixScenario1N13ReceiverCrashes(t *testing.T, f snapMatrixFactory, see
 		"factory %s must observe NeedsCatchup latched branch across N13 crash points", f.id)
 	require.Greater(t, completeCount.Load(), int32(0),
 		"factory %s must observe snapshot-complete branch across N13 crash points", f.id)
-}
-
-func injectIdemMemN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSnapshot, step string) {
-	t.Helper()
-	switch step {
-	case "after_marker_write", "after_wipe", "mid_chunk_write":
-		// Write durable install marker (and partial/empty tmp file) before WAL reset.
-		require.NoError(t, engine.WriteInstallMarker(recv.engHook))
-		if step == "mid_chunk_write" {
-			f, err := recv.engHook.Open(idemSnapTmpFilename)
-			require.NoError(t, err)
-			_, err = f.Pwrite([]byte("partial-snap"), 0)
-			require.NoError(t, err)
-			require.NoError(t, f.Fdatasync())
-			require.NoError(t, f.Close())
-			require.NoError(t, recv.engHook.SyncDir())
-		}
-	case "after_finalize", "after_commit_before_reset":
-		// Stage full idem.snap.tmp + durable marker inside Restore, then freeze
-		// all disk writes abruptly at WAL AppendShardReset (preventing any
-		// post-fault graceful cleanup before PowerLossDropAll).
-		recv.walHook.setHooks(matrixSimFSHooks{
-			onPwrite: func(name string, _ int64, _ []byte) error {
-				recv.freezeDiskForAbruptCrash()
-				return errMatrixSimulatedCrash
-			},
-		})
-		err := recv.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash)
-		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
-	case "after_reset_before_marker_removal":
-		// Allow WAL AppendShardReset + idem.snap commit, then cut power abruptly
-		// right before marker removal (so no rollback writes touch disk before
-		// PowerLossDropAll).
-		recv.engHook.setHooks(matrixSimFSHooks{
-			onRemove: func(name string) error {
-				if isInstallMarkerName(name) {
-					recv.freezeDiskForAbruptCrash()
-					return errMatrixSimulatedCrash
-				}
-				return nil
-			},
-		})
-		err := recv.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash)
-		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
-	case "after_marker_removal":
-		// Complete Restore including durable marker removal, then abrupt power loss.
-		require.NoError(t, recv.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash))
-	}
 }
 
 func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSnapshot, step string) {
@@ -1928,7 +1804,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 			if len(fp.data) > 0 {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 			}
-			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name))
+			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 		}
 
 	case "after_commit_before_reset":
@@ -1937,7 +1813,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 			if len(fp.data) > 0 {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 			}
-			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name))
+			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 		}
 		// Cut power abruptly on WAL AppendShardReset so CommitInstall/reload
 		// finished on engine FS while no reset record or post-fault cleanup
@@ -1951,13 +1827,44 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 		err := recv.snap.ResetFromSnapshot(snap.term, snap.snapLSN, snap.prefixHash)
 		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
 
+	case "after_reset_before_persist_commit":
+		require.NoError(t, recv.snap.WipeForInstall())
+		for _, fp := range snap.files {
+			if len(fp.data) > 0 {
+				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
+			}
+			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
+		}
+		// Allow CommitInstall + WAL AppendShardReset (seg-*.wal Fdatasync) to
+		// become durable, then cut power right as wal.ckpt is opened for
+		// clamp/PersistCommittedLSN (strictly before RemoveInstallMarker).
+		var sawResetSynced atomic.Bool
+		recv.walHook.setHooks(matrixSimFSHooks{
+			onFdatasync: func(name string) error {
+				if strings.HasSuffix(name, ".seg") {
+					sawResetSynced.Store(true)
+				}
+				return nil
+			},
+			onOpen: func(name string) error {
+				if sawResetSynced.Load() && strings.HasPrefix(name, "wal.ckpt") {
+					recv.freezeDiskForAbruptCrash()
+					return errMatrixSimulatedCrash
+				}
+				return nil
+			},
+		})
+		err := recv.snap.ResetFromSnapshot(snap.term, snap.snapLSN, snap.prefixHash)
+		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
+		require.True(t, sawResetSynced.Load(), "expected RecShardReset segment Fdatasync before crash")
+
 	case "after_reset_before_marker_removal":
 		require.NoError(t, recv.snap.WipeForInstall())
 		for _, fp := range snap.files {
 			if len(fp.data) > 0 {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 			}
-			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name))
+			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 		}
 		// Allow CommitInstall + WAL AppendShardReset + PersistCommittedLSN, then
 		// simulate abrupt power loss right before marker removal so no error
@@ -1986,6 +1893,61 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 		}
 		err := recv.snap.ResetFromSnapshot(snap.term, snap.snapLSN, snap.prefixHash)
 		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
+
+	case "after_marker_removal_before_register_wal":
+		require.NoError(t, recv.snap.WipeForInstall())
+		for _, fp := range snap.files {
+			if len(fp.data) > 0 {
+				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
+			}
+			require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
+		}
+		// Allow CommitInstall + WAL AppendShardReset + PersistCommittedLSN AND
+		// durable RemoveInstallMarker (Remove + SyncDir on disk), then cut power
+		// strictly BEFORE RegisterShard / ClearNeedsCatchup completes in memory.
+		var sawMarkerRemoved atomic.Bool
+		switch recv.factory.id {
+		case snapFactoryIdemPebble, snapFactoryKVPebble:
+			recv.pebbleHook.setHooks(matrixVFSHooks{
+				onRemove: func(name string) error {
+					if isInstallMarkerName(name) {
+						if rmErr := recv.pebbleMem.Remove(name); rmErr != nil {
+							return rmErr
+						}
+						if d, dErr := recv.pebbleMem.OpenDir(recv.pebbleMem.PathDir(name)); dErr == nil {
+							_ = d.Sync()
+							_ = d.Close()
+						}
+						sawMarkerRemoved.Store(true)
+						recv.freezeDiskForAbruptCrash()
+						return errMatrixSimulatedCrash
+					}
+					return nil
+				},
+			})
+		default:
+			recv.engHook.setHooks(matrixSimFSHooks{
+				onRemove: func(name string) error {
+					if isInstallMarkerName(name) {
+						sawMarkerRemoved.Store(true)
+					}
+					return nil
+				},
+				onSyncDir: func() error {
+					if sawMarkerRemoved.Load() {
+						if sErr := recv.rawEngFS.SyncDir(); sErr != nil {
+							return sErr
+						}
+						recv.freezeDiskForAbruptCrash()
+						return errMatrixSimulatedCrash
+					}
+					return nil
+				},
+			})
+		}
+		err := recv.snap.ResetFromSnapshot(snap.term, snap.snapLSN, snap.prefixHash)
+		require.ErrorContains(t, err, errMatrixSimulatedCrash.Error())
+		require.True(t, sawMarkerRemoved.Load(), "expected durable install marker removal before crash")
 
 	case "after_marker_removal":
 		// Full install completes including durable marker removal, then abrupt
@@ -2024,12 +1986,8 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 		defer recv.closeHandles()
 		receiverOnly := seedReceiverState(t, ctx, recv)
 
-		// Begin install and write partial chunk (or marker+tmp for idem_mem), then Crash #1.
-		if f.id == snapFactoryIdemMem {
-			injectIdemMemN13Crash(t, recv, snap, "mid_chunk_write")
-		} else {
-			injectFileSnapN13Crash(t, recv, snap, "mid_chunk_write")
-		}
+		// Begin install and write partial chunk, then Crash #1.
+		injectFileSnapN13Crash(t, recv, snap, "mid_chunk_write")
 		recv.crashAbrupt()
 
 		// Reopen #1 lets wal.Open finish cleanly (so segment redirty at wal.go
@@ -2201,36 +2159,8 @@ func runMatrixScenario3SenderConcurrency(t *testing.T, f snapMatrixFactory, seed
 		require.NoError(t, node.flushAndCheckpoint(ctx))
 		_, lsn1, _, _ := node.store.WALState()
 
-		if f.id == snapFactoryIdemMem {
-			// In-memory IdemStore returns an immutable snapshot slice (Stage 3.6
-			// will move it onto FileSnapshotStore). Verify the snapshot bytes do
-			// not mutate when newer writes + ReclaimWAL overwrite idem.snap.
-			blob1, snapLSN1, err := node.idemSt.SnapshotUpToWithLSN(lsn1)
-			require.NoError(t, err)
-			require.Equal(t, lsn1, snapLSN1)
-			ref := bytes.Clone(blob1)
-
-			for i := 3; i < 8; i++ {
-				require.NoError(t, node.write(ctx, i))
-			}
-			require.NoError(t, node.idemSt.ReclaimWAL())
-			require.Equal(t, ref, blob1, "pinned idem_mem snapshot slice mutated after newer writes/reclaim")
-			return
-		}
-
-		// Pin snapshot #1 (using PinSnapshotWithHandle when implemented).
-		var (
-			pinID1   uint64
-			hasPinID bool
-			files1   []SnapshotFile
-			unpin1   func()
-		)
-		if ps, ok := node.snap.(PinnedSnapshotStore); ok {
-			pinID1, _, files1, unpin1, err = ps.PinSnapshotWithHandle(lsn1)
-			hasPinID = true
-		} else {
-			_, files1, unpin1, err = node.snap.PinSnapshot(lsn1)
-		}
+		// Pin snapshot #1 via PinSnapshotWithHandle.
+		pinID1, _, files1, unpin1, err := node.snap.PinSnapshotWithHandle(lsn1)
 		require.NoError(t, err)
 		defer unpin1()
 
@@ -2238,15 +2168,7 @@ func runMatrixScenario3SenderConcurrency(t *testing.T, f snapMatrixFactory, seed
 			buf := make([]byte, 64<<10)
 			out := make([]byte, 0, sf.Size)
 			for off := int64(0); off < sf.Size; {
-				var (
-					nr   int
-					rErr error
-				)
-				if hasPinID {
-					nr, rErr = node.snap.(PinnedSnapshotStore).ReadSnapshotChunkForPin(pinID1, sf.Family, sf.Name, off, buf)
-				} else {
-					nr, rErr = node.snap.ReadSnapshotChunk(sf.Family, sf.Name, off, buf)
-				}
+				nr, rErr := node.snap.ReadSnapshotChunkForPin(pinID1, sf.Family, sf.Name, off, buf)
 				if rErr != nil && !errors.Is(rErr, io.EOF) {
 					return nil, rErr
 				}
@@ -2276,15 +2198,9 @@ func runMatrixScenario3SenderConcurrency(t *testing.T, f snapMatrixFactory, seed
 		}
 		require.NoError(t, node.flushAndCheckpoint(ctx))
 		_, lsn2, _, _ := node.store.WALState()
-		if ps, ok := node.snap.(PinnedSnapshotStore); ok {
-			_, _, _, unpin2, pErr := ps.PinSnapshotWithHandle(lsn2)
-			require.NoError(t, pErr)
-			unpin2()
-		} else {
-			_, _, unpin2, pErr := node.snap.PinSnapshot(lsn2)
-			require.NoError(t, pErr)
-			unpin2()
-		}
+		_, _, _, unpin2, pErr := node.snap.PinSnapshotWithHandle(lsn2)
+		require.NoError(t, pErr)
+		unpin2()
 
 		// Re-read EVERY file of pin #1: must either return the exact pinned bytes
 		// recorded earlier OR return an error — NEVER bytes from newer files!
@@ -2402,73 +2318,7 @@ func runMatrixScenario3SenderConcurrency(t *testing.T, f snapMatrixFactory, seed
 
 func runMatrixScenario4AbortAndReinstall(t *testing.T, f snapMatrixFactory, seed uint64) {
 	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-
 	const senderItems = 6
-	sender := newSnapMatrixNode(t, f, clk, snapMatrixNodeOpts{
-		shardID: 104,
-		seed:    seed,
-	})
-	defer sender.closeHandles()
-	_, err := sender.store.AppendTermBarrier(1)
-	require.NoError(t, err)
-	// Write in two flushed batches so file-based snapshots span multiple files/SSTs.
-	for i := range 3 {
-		require.NoError(t, sender.write(ctx, i))
-	}
-	require.NoError(t, sender.flushAndCheckpoint(ctx))
-	for i := 3; i < senderItems; i++ {
-		require.NoError(t, sender.write(ctx, i))
-	}
-	snap := sender.captureSnapshot(t, ctx, 0)
-
-	if f.id == snapFactoryIdemMem {
-		// Verify current idem_mem retry-over-failed-Restore works cleanly AND record
-		// named xfail for Stage 3.6 (FileSnapshotStore step-by-step abort).
-		t.Run("failed_restore_retry_over_remains", func(t *testing.T) {
-			recv := newSnapMatrixNode(t, f, clk, snapMatrixNodeOpts{
-				shardID:        104,
-				seed:           seed + 10,
-				commitTracking: true,
-				startFenced:    false,
-			})
-			defer recv.closeHandles()
-			_, err := recv.store.AppendTermBarrier(1)
-			require.NoError(t, err)
-			require.NoError(t, recv.seedWrite(ctx, 55))
-
-			// Fail Restore while staging idem.snap.tmp (without halting the WAL),
-			// leaving partial staging files on snapFS.
-			recv.engHook.setHooks(matrixSimFSHooks{
-				onFdatasync: func(name string) error {
-					if name == idemSnapTmpFilename {
-						return errors.New("abort restore during staging")
-					}
-					return nil
-				},
-			})
-			require.Error(t, recv.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash))
-
-			// Clear fault and run second clean Restore over the remains.
-			recv.engHook.setHooks(matrixSimFSHooks{})
-			require.NoError(t, recv.idemSt.Restore(snap.idemBlob, snap.term, snap.snapLSN, snap.prefixHash))
-			require.False(t, recv.needsCatchup())
-			recv.store.Unfence(snap.term)
-			recv.verifyCommittedPrefix(t, ctx, senderItems)
-		})
-		t.Run("file_snapshot_store_abort_steps", func(t *testing.T) {
-			var checkErr error
-			if sender.idemSt.FileSnapshotStore() == nil {
-				checkErr = errStage3IdemNoFileSnapStore
-			}
-			assertOrExpectStage3XFail(t, string(f.id), &stage3XFail{
-				stage3Item: "Stage 3.6",
-				reason:     "in-memory idempotency snapshot is not yet a FileSnapshotStore with WipeForInstall/WriteSnapshotChunk/AbortSnapshotInstall",
-				wantErr:    errStage3IdemNoFileSnapStore,
-			}, checkErr)
-		})
-		return
-	}
 
 	abortPoints := []string{"after_wipe", "mid_chunk_write", "after_finalize"}
 	for idx, pt := range abortPoints {
@@ -2501,7 +2351,7 @@ func runMatrixScenario4AbortAndReinstall(t *testing.T, f snapMatrixFactory, seed
 					if len(fp.data) > 0 {
 						require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 					}
-					require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name))
+					require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 				}
 			}
 
@@ -2551,7 +2401,6 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 		term:       snap.term,
 		snapLSN:    snap.snapLSN,
 		prefixHash: snap.prefixHash,
-		idemBlob:   bytes.Clone(snap.idemBlob),
 		files:      make([]snapFilePayload, len(snap.files)),
 	}
 	for i, fp := range snap.files {
@@ -2562,13 +2411,7 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 	}
 
 	flipped := false
-	if f.id == snapFactoryIdemMem {
-		// Flip a bit inside the first entry's runID bytes (not magic/version/lengths).
-		if len(corrupt.idemBlob) > 20 {
-			corrupt.idemBlob[len(corrupt.idemBlob)-12] ^= 0x01
-			flipped = true
-		}
-	} else {
+	{
 		// For Pebble checkpoints (idem_pebble, kv_pebble, queue_pebble_cold),
 		// flip 1 bit in a numeric option value inside OPTIONS-* (e.g., after
 		// "bytes_per_sync=" — toggling '0'<->'1', '8'<->'9' keeps valid INI syntax).
@@ -2595,7 +2438,7 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 				if len(fp.data) == 0 {
 					continue
 				}
-				if strings.HasSuffix(fp.file.Name, ".dat") || fp.file.Name == kvMemSnapFilename {
+				if strings.HasSuffix(fp.file.Name, ".dat") || fp.file.Name == kvMemSnapFilename || fp.file.Name == idemSnapFilename {
 					if targetIdx == -1 || len(fp.data) > len(corrupt.files[targetIdx].data) {
 						targetIdx = i
 					}
@@ -2632,38 +2475,25 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 
 	installErr := recv.installCapturedSnapshot(corrupt, 0)
 
-	// Determine whether this factory lacks Stage 3.5 per-file manifest checksums
-	// today (silent acceptance of a flipped payload bit during install).
-	var xfail *stage3XFail
+	// Stage 3.5: EVERY factory must reject the flipped payload bit via
+	// per-file Castagnoli CRC32C verification at FinalizeSnapshotFile BEFORE
+	// ResetFromSnapshot!
+	require.Error(t, installErr, "factory %s must reject bit-flipped snapshot file at FinalizeSnapshotFile", f.id)
+	require.True(t, recv.needsCatchup(), "factory %s must remain NeedsCatchup after corrupt file rejection", f.id)
 	switch f.id {
-	case snapFactoryKVMem:
+	case snapFactoryKVMem, snapFactoryIdemMem:
 		require.ErrorIs(t, installErr, ErrInvalidMessage)
 		require.ErrorContains(t, installErr, "checksum mismatch")
 	case snapFactoryQueueMem:
 		require.ErrorIs(t, installErr, coldqueue.ErrCorruptData)
 		require.ErrorContains(t, installErr, "CRC mismatch")
-	case snapFactoryIdemMem:
-		xfail = &stage3XFail{
-			stage3Item: "Stage 3.5 / Stage 3.6",
-			reason:     "in-memory IdemSnapshot wire blob has no whole-file checksum and is not yet a FileSnapshotStore",
-			wantErr:    errStage3CorruptSnapAccepted,
-		}
-	case snapFactoryRun, snapFactoryIdemPebble, snapFactoryKVPebble, snapFactoryQueuePeb:
-		xfail = &stage3XFail{
-			stage3Item: "Stage 3.5",
-			reason:     "no per-file manifest checksum checked at FinalizeSnapshotFile; bit-flip in cold block / Pebble manifest file is not rejected at install time",
-			wantErr:    errStage3CorruptSnapAccepted,
-		}
+	default:
+		msg := strings.ToLower(installErr.Error())
+		require.True(t, strings.Contains(msg, "checksum") || strings.Contains(msg, "crc"),
+			"expected checksum/CRC mismatch error on %s, got: %v", f.id, installErr)
 	}
 
-	var checkErr error
-	if installErr == nil {
-		checkErr = errStage3CorruptSnapAccepted
-	}
-	assertOrExpectStage3XFail(t, string(f.id), xfail, checkErr)
-
-	// Regardless of whether the corrupt install was rejected or hit xfail, a
-	// subsequent clean install MUST succeed and restore exact sender data.
+	// A subsequent clean install MUST succeed and restore exact sender data.
 	require.NoError(t, recv.installCapturedSnapshot(snap, 0))
 	require.False(t, recv.needsCatchup())
 	recv.store.Unfence(snap.term)
@@ -3017,21 +2847,6 @@ func runMatrixScenario8EngineTagMismatch(t *testing.T, f snapMatrixFactory, seed
 	catchupCancel()
 	require.True(t, injectedMismatch.Load(), "no successful start response to change (err=%v)", err)
 
-	if f.id == snapFactoryIdemMem {
-		var checkErr error
-		if err == nil {
-			checkErr = errStage3IdemNoEngineTagCheck
-		} else {
-			require.ErrorIs(t, err, ErrSnapshotEngineMismatch)
-		}
-		assertOrExpectStage3XFail(t, string(f.id), &stage3XFail{
-			stage3Item: "Stage 3.6",
-			reason:     "in-memory IdemStore uses legacy r.idem catchup branch without SnapshotEngineTag check",
-			wantErr:    errStage3IdemNoEngineTagCheck,
-		}, checkErr)
-		return
-	}
-
 	require.ErrorIs(t, err, ErrSnapshotEngineMismatch, "mismatched engine tag must be refused")
 	require.False(t, cl.followerNode.needsCatchup(), "local store must NOT enter NeedsCatchup on refused tag")
 
@@ -3145,7 +2960,7 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 		if len(fp.data) > 0 {
 			require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 		}
-		require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name))
+		require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 	}
 	err = recv.snap.ResetFromSnapshot(snapA.term, snapA.snapLSN, snapA.prefixHash)
 	require.Error(t, err, "mismatched CutID across block and aux families MUST fail cut check")
@@ -3206,30 +3021,8 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		})
 	}
 
-	var (
-		wipeDone = make(chan error, 1)
-		idemBlob []byte
-		idemTerm uint64
-		idemLSN  uint64
-		idemHash uint64
-	)
-	if f.id == snapFactoryIdemMem {
-		// Capture a valid snapshot blob for Restore (since idem_mem has no
-		// WipeForInstall until Stage 3.6).
-		sc := node.captureSnapshot(t, ctx, 0)
-		idemBlob, idemTerm, idemLSN, idemHash = sc.idemBlob, sc.term, sc.snapLSN, sc.prefixHash
-		node.engHook.setHooks(matrixSimFSHooks{
-			onFdatasync: func(name string) error {
-				if name == idemSnapTmpFilename {
-					signalAndWait()
-				}
-				return nil
-			},
-		})
-		go func() {
-			wipeDone <- node.idemSt.Restore(idemBlob, idemTerm, idemLSN, idemHash)
-		}()
-	} else {
+	wipeDone := make(chan error, 1)
+	{
 		var sawMarker atomic.Bool
 		switch f.id {
 		case snapFactoryIdemPebble, snapFactoryKVPebble:
@@ -3345,22 +3138,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		}
 	}
 
-	var xfail *stage3XFail
-	switch f.id {
-	case snapFactoryRun:
-		xfail = &stage3XFail{
-			stage3Item: "Stage 3.1b",
-			reason:     "run Engine.WipeColdAndAuxForInstall holds lifecycleMu.LockAll() while LoadItemsByID/RecordExists blocks on lifecycleMu.RLock()",
-			wantErr:    errStage3ReadBlockedDuringWipe,
-		}
-	case snapFactoryIdemMem:
-		xfail = &stage3XFail{
-			stage3Item: "Stage 3.1b / Stage 3.6",
-			reason:     "in-memory IdemStore lacks WipeForInstall and Restore does not fast-fail reads with a transient error",
-			wantErr:    errStage3ReadAllowedDuringWipe,
-		}
-	}
-	assertOrExpectStage3XFail(t, string(f.id), xfail, fastFailErr)
+	require.NoError(t, fastFailErr)
 
 	// Verify run LoadItemsByID returns cleanly (e.g. ErrFenced) after
 	// WipeForInstall instead of livelocking on stale TierCold index entries.
@@ -3370,6 +3148,60 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		t.Run("run_LoadItemsByID_livelock_after_wipe", func(t *testing.T) {
 			livelockErr := probeRunLoadItemsByIDLivelockInSubprocess(t)
 			require.NoError(t, livelockErr)
+		})
+	}
+
+	// Also verify non-CommitTracking standalone IdemStore concurrent reads
+	// fast-fail with ErrFenced during WipeForInstall without falling through
+	// the NeedsCatchup standalone read path.
+	if f.id == snapFactoryIdemMem || f.id == snapFactoryIdemPebble {
+		t.Run("standalone_non_commit_tracking", func(t *testing.T) {
+			saClk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			saNode := newSnapMatrixNode(t, f, saClk, snapMatrixNodeOpts{
+				shardID:        111,
+				seed:           seed + 1000,
+				commitTracking: false,
+				startFenced:    false,
+			})
+			defer saNode.closeHandles()
+
+			_, err := saNode.store.AppendTermBarrier(1)
+			require.NoError(t, err)
+			require.NoError(t, saNode.seedWrite(ctx, 0))
+			require.NoError(t, saNode.flushAndCheckpoint(ctx))
+			saNode.verifyCommittedPrefix(t, ctx, 1)
+
+			opStarted := make(chan struct{})
+			releaseOp := make(chan struct{})
+			opDone := make(chan error, 1)
+			go func() {
+				opDone <- saNode.idemSt.Runtime().WithEngine(func(shard.Engine) error {
+					close(opStarted)
+					<-releaseOp
+					return nil
+				})
+			}()
+			<-opStarted
+
+			saWipeDone := make(chan error, 1)
+			go func() {
+				saWipeDone <- saNode.snap.WipeForInstall()
+			}()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for !saNode.idemSt.Runtime().NeedsCatchup() || !saNode.idemSt.Runtime().Wiping() {
+				if time.Now().After(deadline) {
+					close(releaseOp)
+					t.Fatal("timed out waiting for standalone WipeForInstall to latch NeedsCatchup + Wiping")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			_, _, rErr := saNode.read(ctx, 0)
+			close(releaseOp)
+			require.NoError(t, <-opDone)
+			require.NoError(t, <-saWipeDone)
+			require.ErrorIs(t, rErr, engine.ErrFenced, "standalone IdemStore read during WipeForInstall must fast-fail with ErrFenced")
 		})
 	}
 }

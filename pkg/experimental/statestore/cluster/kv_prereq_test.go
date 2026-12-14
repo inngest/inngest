@@ -64,7 +64,7 @@ func (s *prereqZeroFileStore) FlushForSnapshot(ctx context.Context, snapLSN uint
 	return ctx.Err()
 }
 
-func (s *prereqZeroFileStore) PinSnapshot(snapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (s *prereqZeroFileStore) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	out := make([]SnapshotFile, 0, len(s.files))
 	for k, data := range s.files {
 		out = append(out, SnapshotFile{
@@ -73,10 +73,10 @@ func (s *prereqZeroFileStore) PinSnapshot(snapLSN uint64) (uint64, []SnapshotFil
 			Size:   int64(len(data)),
 		})
 	}
-	return snapLSN, out, func() {}, nil
+	return 1, snapLSN, out, func() {}, nil
 }
 
-func (s *prereqZeroFileStore) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+func (s *prereqZeroFileStore) ReadSnapshotChunkForPin(_ uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	k := prereqZeroFileKey{family: family, name: name}
 	s.mu.Lock()
 	s.chunkReadCalls[k]++
@@ -115,7 +115,7 @@ func (s *prereqZeroFileStore) WriteSnapshotChunk(family SnapshotFileFamily, name
 	return nil
 }
 
-func (s *prereqZeroFileStore) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+func (s *prereqZeroFileStore) FinalizeSnapshotFile(family SnapshotFileFamily, name string, _ uint32) error {
 	k := prereqZeroFileKey{family: family, name: name}
 	s.mu.Lock()
 	s.finalizeCalls[k]++

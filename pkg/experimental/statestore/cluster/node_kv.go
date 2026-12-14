@@ -16,6 +16,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
@@ -372,12 +373,12 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		if err := pfs.MkdirAll(parentDir, 0o755); err != nil {
 			return fmt.Errorf("cluster: mkdir kv parent dir for shard %d: %w", sr.ShardID, err)
 		}
-		if err := syncVFSDir(pfs, parentDir); err != nil {
+		if err := pebblesnap.SyncDir(pfs, parentDir); err != nil {
 			return fmt.Errorf("cluster: sync kv parent dir for shard %d: %w", sr.ShardID, err)
 		}
 		grandparentDir := pfs.PathDir(parentDir)
 		if grandparentDir != "" && grandparentDir != parentDir {
-			if err := syncParentDir(pfs, grandparentDir); err != nil {
+			if err := pebblesnap.SyncParentDir(pfs, grandparentDir); err != nil {
 				return fmt.Errorf("cluster: sync kv grandparent dir for shard %d: %w", sr.ShardID, err)
 			}
 		}
@@ -494,6 +495,21 @@ func (n *Node) mountedKVShards() []*KVShard {
 	return kvShards
 }
 
+func queueShardNeedsPersistedNotify(qs *QueueShard, w *wal.WAL) bool {
+	if qs == nil || w == nil || qs.NeedsCatchup() || qs.UnhealthyError() != nil {
+		return false
+	}
+	if rt := qs.Runtime(); rt == nil || rt.Closed() || rt.Installing() {
+		return false
+	}
+	tbl := qs.Table()
+	if tbl == nil {
+		return false
+	}
+	avail := min(w.PersistedCommittedLSN(qs.ShardID()), qs.CommittedLSN(), qs.DurableLSN())
+	return tbl.Stats().PersistedCommitLSN < avail
+}
+
 func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 	if ms == nil {
 		return
@@ -519,7 +535,7 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(ms.queue, w) {
 			n.commitDirty.MarkDirty(sid)
 		}
 		if queueShardHasLeaderWork(ms.queue) {
@@ -582,7 +598,8 @@ func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persi
 	}
 	for _, sh := range shards {
 		sid := sh.ShardID()
-		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		qs, _ := sh.(*QueueShard)
+		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(qs, w) {
 			n.commitDirty.MarkDirty(sid)
 		}
 	}
@@ -686,12 +703,8 @@ func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
 				kvs.emitKVTrace("KV.PersistCommit", []any{persisted}, map[string]any{"lsn": persisted})
 			}
 		}
-		if sh.HasPendingApply() {
+		if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
 			sh.NotifyPersistedCommit()
-		} else if persistedAny {
-			if _, isQueue := sh.(*QueueShard); isQueue {
-				sh.NotifyPersistedCommit()
-			}
 		}
 	}
 	n.remarkDirtyDeferredApplyShards(shards, persistErr)
@@ -814,10 +827,11 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 			return
 		}
 		// Skip wal.ckpt rewrite when no shard is blocked on an unpersisted
-		// commit watermark; wake any shard with pending apply work with zero I/O.
+		// commit watermark; wake any shard with pending apply work (or a queue
+		// shard whose Table needs a WAL-piggybacked persisted commit) with zero I/O.
 		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
-			if sh.HasPendingApply() {
+			if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
 				sh.NotifyPersistedCommit()
 			}
 		}
@@ -848,7 +862,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
 		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
-			if sh.HasPendingApply() {
+			if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
 				sh.NotifyPersistedCommit()
 			}
 		}

@@ -530,7 +530,7 @@ func (ms *mountedShard) snapshotStore() FileSnapshotStore {
 	if ms.eng != nil {
 		return runEngineSnapshot{Engine: ms.eng}
 	}
-	if ms.idem != nil && ms.idem.HasFileSnapshot() {
+	if ms.idem != nil {
 		return ms.idem.FileSnapshotStore()
 	}
 	if snap, ok := ms.mountedStore().(FileSnapshotStore); ok {
@@ -1878,7 +1878,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		}
 		replicas = make([]*mountedShard, 0, len(dirtyIDs)+len(n.nonRuntimeShards))
 		for _, id := range dirtyIDs {
-			if ms := n.replicas[id]; ms != nil && (ms.kv != nil || ms.queue != nil) {
+			if ms := n.replicas[id]; ms != nil && (ms.kv != nil || ms.queue != nil || ms.idem != nil) {
 				replicas = append(replicas, ms)
 			}
 		}
@@ -1903,6 +1903,9 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		for _, ms := range replicas {
 			if ms.idem != nil {
 				ms.idem.SweepExpired()
+				if ms.idem.HasSweepableData() {
+					n.reclaimDirty.MarkDirty(ms.shardID)
+				}
 			}
 		}
 		return 0, nil
@@ -1935,6 +1938,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 				reclaimCtx, cancel = context.WithTimeout(parentCtx, defaultShardReclaimTimeout)
 			}
 			err := s.ReclaimWALContext(reclaimCtx)
+			err = clockTimeoutErr(reclaimCtx, parentCtx, err)
 			cancel()
 			if err != nil && !errors.Is(err, engine.ErrEngineClosed) {
 				shardErr = err
@@ -1960,6 +1964,8 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		if ms.kv != nil && (shardErr != nil || ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
+			n.reclaimDirty.MarkDirty(ms.shardID)
+		} else if ms.idem != nil && (shardErr != nil || ms.idem.HasPendingReclaim() || ms.idem.HasSweepableData()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		}
 	}
@@ -2740,8 +2746,12 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 			continue
 		}
 		n.replicas[sr.ShardID] = out.ms
-		if out.ms.eng != nil || out.ms.idem != nil {
+		if out.ms.eng != nil {
 			n.nonRuntimeShards[sr.ShardID] = out.ms
+		} else if out.ms.idem != nil {
+			if out.ms.idem.HasPendingReclaim() || out.ms.idem.HasSweepableData() {
+				n.reclaimDirty.MarkDirty(sr.ShardID)
+			}
 		} else {
 			n.seedMountedRuntimeDirty(out.ms)
 		}
@@ -2921,6 +2931,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			ShardID:        sr.ShardID,
 			Clock:          n.clock,
 			WALCoord:       n.walCoord,
+			DirtySet:       &n.runtimeDirty,
 			SnapFS:         coldFS,
 			DefaultTTL:     n.cfg.KeyTTL,
 			CommitTracking: true,
@@ -2943,9 +2954,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		}
 		ms.idem = idem
 		ms.store = idem
-		if idem.HasFileSnapshot() {
-			ms.snap = idem.FileSnapshotStore()
-		}
+		ms.snap = idem.FileSnapshotStore()
 		repCfg.IdemStore = idem
 
 	case ShardKindKV:
@@ -2966,6 +2975,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 	if err != nil {
 		_ = ms.closeStore()
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
+	}
+	if n.walCoord != nil {
+		n.walCoord.SetShardAutoSync(sr.ShardID, len(sr.InSync) <= 1)
 	}
 	if tail := rep.Tail(); tail != nil {
 		tail.SetShardMeta(sr.ShardID, sr.Kind)

@@ -50,7 +50,6 @@ type mockBoundShardStore struct {
 var (
 	_ shardStore               = (*mockBoundShardStore)(nil)
 	_ FileSnapshotStore        = (*mockBoundShardStore)(nil)
-	_ PinnedSnapshotStore      = (*mockBoundShardStore)(nil)
 	_ contextFlushPendingStore = (*mockBoundShardStore)(nil)
 	_ healthCheckStore         = (*mockBoundShardStore)(nil)
 )
@@ -228,11 +227,6 @@ func (m *mockBoundShardStore) NeedsCatchup() bool {
 
 func (m *mockBoundShardStore) FlushForSnapshot(context.Context, uint64, int64) error { return nil }
 
-func (m *mockBoundShardStore) PinSnapshot(minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
-	_, actual, files, unpin, err := m.PinSnapshotWithHandle(minSnapLSN)
-	return actual, files, unpin, err
-}
-
 func (m *mockBoundShardStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -262,20 +256,6 @@ func (m *mockBoundShardStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, 
 		m.mu.Unlock()
 	}
 	return pinID, actualLSN, files, unpin, nil
-}
-
-func (m *mockBoundShardStore) ReadSnapshotChunk(_ SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	// Deliberately read from the highest pinID (mirroring an unpinned store) so
-	// tests fail immediately if HandleCatchupChunk forgets to use ReadSnapshotChunkForPin.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var maxID uint64
-	for id := range m.pinData {
-		if id > maxID {
-			maxID = id
-		}
-	}
-	return m.readFromPinLocked(maxID, name, off, buf)
 }
 
 func (m *mockBoundShardStore) ReadSnapshotChunkForPin(pinID uint64, _ SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
@@ -315,7 +295,7 @@ func (m *mockBoundShardStore) WriteSnapshotChunk(SnapshotFileFamily, string, int
 	return nil
 }
 
-func (m *mockBoundShardStore) FinalizeSnapshotFile(SnapshotFileFamily, string) error {
+func (m *mockBoundShardStore) FinalizeSnapshotFile(SnapshotFileFamily, string, uint32) error {
 	return nil
 }
 

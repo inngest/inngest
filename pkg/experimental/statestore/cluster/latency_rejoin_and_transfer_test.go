@@ -1493,17 +1493,23 @@ func TestLatencyBulkCatchupBatchThroughputNormalized(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(rep.Stop)
 
-	// Build an 8 MiB catchup batch (1024 records x 8 KiB payload).
+	// Build an 8 MiB catchup batch (1024 records x 8 KiB payload) with valid
+	// chained non-zero PrefixHashes.
 	const numRecs = 1024
 	const payloadSize = 8 << 10
 	bulkBatch := make([]wal.Record, numRecs)
 	payload := make([]byte, payloadSize)
+	var prevHash uint64
 	for i := range bulkBatch {
+		lsn := uint64(i + 1)
+		prevHash = wal.NextPrefixHash(prevHash, 1, lsn, wal.RecSaveStep, payload)
 		bulkBatch[i] = wal.Record{
-			ShardID: 1,
-			Term:    1,
-			LSN:     uint64(i + 1),
-			Payload: payload,
+			Type:       wal.RecSaveStep,
+			ShardID:    1,
+			Term:       1,
+			LSN:        lsn,
+			PrefixHash: prevHash,
+			Payload:    payload,
 		}
 	}
 
@@ -1528,7 +1534,16 @@ func TestLatencyBulkCatchupBatchThroughputNormalized(t *testing.T) {
 
 	// 3. Slow disk on small 1-record batch: 40ms with negligible size allowance -> ~40ms.
 	clk.Advance(defaultLatencyWindowDuration + time.Second)
-	smallBatch := []wal.Record{{ShardID: 1, Term: 1, LSN: numRecs + 1, Payload: make([]byte, 128)}}
+	smallPayload := make([]byte, 128)
+	smallHash := wal.NextPrefixHash(prevHash, 1, numRecs+1, wal.RecSaveStep, smallPayload)
+	smallBatch := []wal.Record{{
+		Type:       wal.RecSaveStep,
+		ShardID:    1,
+		Term:       1,
+		LSN:        numRecs + 1,
+		PrefixHash: smallHash,
+		Payload:    smallPayload,
+	}}
 	stub.applyDelay = 40 * time.Millisecond
 	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, smallBatch, numRecs+1, nil))
 	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, smallBatch, numRecs+1, nil))

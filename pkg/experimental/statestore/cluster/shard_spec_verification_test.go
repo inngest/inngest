@@ -1501,6 +1501,23 @@ func TestShardModelActionCoverage(t *testing.T) {
 			spec: "KVPipeline.tla",
 		},
 		{
+			name: "IdemPipeline",
+			dir:  clusterSpecDir(),
+			cfg:  "IdemPipeline.cfg",
+			spec: "IdemPipeline.tla",
+		},
+		{
+			name: "CatchupSession_Install",
+			dir:  clusterSpecDir(),
+			cfg:  "CatchupSession_Install.cfg",
+			spec: "CatchupSession.tla",
+			knownUnhitActions: map[string]string{
+				"CopyStep": "CatchupSession_Install.cfg sets EnableSnapshotProtocol=TRUE, replacing coarse CopyStep (~EnableSnapshotProtocol) with fine-grained N12/N13 chunk transfer actions",
+				"Install":  "CatchupSession_Install.cfg sets EnableSnapshotProtocol=TRUE, replacing coarse Install (~EnableSnapshotProtocol) with fine-grained N13 install actions",
+				"Stall":    "CatchupSession_Install.cfg sets MaxStalls=0 to bound state space while checking N12/N13 install faults (covered by CatchupSession.cfg)",
+			},
+		},
+		{
 			name: "QueuePipeline",
 			dir:  queueSpecDir(),
 			cfg:  "QueuePipeline.cfg",

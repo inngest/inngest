@@ -398,9 +398,9 @@ func TestIdemStorePendingMinLSNClampsBarrierReclaimAndPreservesCommitTracking(t 
 	require.NoError(t, fStore.ReclaimWAL())
 	require.LessOrEqual(t, fWAL.Checkpoint(51), uint64(2), "ReclaimWAL must not advance checkpoint past pendingMinLSN")
 
-	// FlushPendingReplicated drains pendingReplicated and advances AppliedLSN through the barrier.
+	// FlushPendingReplicated must NOT apply uncommitted staged records above CommittedLSN (1).
 	require.NoError(t, fStore.FlushPendingReplicated())
-	require.Equal(t, uint64(4), fStore.AppliedLSN())
+	require.Equal(t, uint64(1), fStore.AppliedLSN())
 
 	// RebuildFromWAL MUST preserve commitTracking=true on a follower (no repHook/readWaiter):
 	// attempting an unhooked primary Claim must still fail with ErrFenced.

@@ -2,8 +2,6 @@ package cluster
 
 import (
 	"bytes"
-	"cmp"
-	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -14,19 +12,17 @@ import (
 	"math"
 	"os"
 	"slices"
-	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -82,252 +78,100 @@ type KVSnapshotEngine interface {
 	WipeLocal() error
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
 
-	PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
-	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+	PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
+	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 	WipeForInstall() error
 	WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error
-	FinalizeSnapshotFile(family SnapshotFileFamily, name string) error
+	FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error
 	CommitInstall(snapLSN uint64) (kvengine.Engine, error)
 	AbortInstall()
 	Close() error
 }
 
-// PinnedKVSnapshotEngine is an optional extension of KVSnapshotEngine that
-// binds each snapshot pin to a unique handle so overlapping catchup sessions
-// always read chunks from their own pinned snapshot files.
-type PinnedKVSnapshotEngine interface {
-	PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
-	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
+// CutVerifyingKVSnapshotEngine is an optional extension of KVSnapshotEngine
+// that verifies an opened snapshot cut against expectedSnapLSN before the
+// shard runtime appends RecShardReset or removes the install marker.
+type CutVerifyingKVSnapshotEngine interface {
+	VerifyCut(expectedSnapLSN uint64, opened kvengine.Engine) (uint64, error)
 }
 
-func validSnapshotFilename(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-	return !strings.ContainsAny(name, "/\\")
+// TwoPhaseKVSnapshotEngine is an optional extension of KVSnapshotEngine that
+// splits snapshot pinning into a fast locked phase (BeginPinSnapshot, which
+// only creates a hard-linked checkpoint) and an off-lock phase
+// (FinishPinSnapshot, which stats and CRC32C-checksums the immutable checkpoint
+// files) so callers can release PauseAndDrainApply and engine/reclaim locks
+// before hashing snapshot files.
+type TwoPhaseKVSnapshotEngine interface {
+	BeginPinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, err error)
+	FinishPinSnapshot(pinID uint64) (files []SnapshotFile, unpin func(), err error)
+	AbortPendingPin(pinID uint64)
 }
 
-// PebbleKVSnapshotter implements KVSnapshotEngine for kvpebble.Engine using
-// hardlinked Pebble checkpoints and atomic directory swap on install.
+// PebbleKVSnapshotter implements KVSnapshotEngine for kvpebble.Engine by
+// delegating checkpoint pins, install staging, quarantine, and sibling install
+// markers to internal/pebblesnap.
 type PebbleKVSnapshotter struct {
 	opts kvpebble.Options
 	fs   vfs.FS
+	mgr  *pebblesnap.Manager
 
+	// instanceID mirrors mgr.SnapshotInstanceID() (0 before Open / after Close
+	// or Abort) and lets white-box tests simulate instance rotation directly.
 	instanceID atomic.Uint64
-
-	mu         sync.Mutex
-	nextPinID  uint64
-	pins       []*pebblePinnedSnapshot
-	pinsByID   map[uint64]*pebblePinnedSnapshot
-	installing bool
-	installDir string
-}
-
-type pebblePinnedSnapshot struct {
-	id       uint64
-	lsn      uint64
-	dir      string
-	files    map[string]struct{}
-	refs     int
-	unpinned bool
 }
 
 var (
-	_ KVSnapshotEngine         = (*PebbleKVSnapshotter)(nil)
-	_ PinnedKVSnapshotEngine   = (*PebbleKVSnapshotter)(nil)
-	_ ReusableKVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
+	_ KVSnapshotEngine             = (*PebbleKVSnapshotter)(nil)
+	_ ReusableKVSnapshotEngine     = (*PebbleKVSnapshotter)(nil)
+	_ CutVerifyingKVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
+	_ TwoPhaseKVSnapshotEngine     = (*PebbleKVSnapshotter)(nil)
 )
 
 // NewPebbleKVSnapshotter constructs a KVSnapshotEngine backed by kvpebble.Engine
 // at opts.Dir on opts.FS (defaulting to vfs.Default when opts.FS is nil).
 func NewPebbleKVSnapshotter(opts kvpebble.Options) (*PebbleKVSnapshotter, error) {
-	if opts.Dir == "" {
-		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires non-empty Dir: %w", statestore.ErrInvalidArg)
+	mgr, err := pebblesnap.NewManager(opts.Dir, opts.FS)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter %v: %w", err, statestore.ErrInvalidArg)
 	}
-	fs := opts.FS
-	if fs == nil {
-		fs = vfs.Default
-	}
-	opts.Dir = fs.PathJoin(opts.Dir)
-	if opts.Dir == "" || opts.Dir == "." || opts.Dir == "/" ||
-		strings.HasSuffix(opts.Dir, "/") || strings.HasSuffix(opts.Dir, string(os.PathSeparator)) {
-		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires a non-root Dir: %w", statestore.ErrInvalidArg)
-	}
-	opts.FS = fs
+	opts.Dir = mgr.Dir()
+	opts.FS = mgr.FS()
 	return &PebbleKVSnapshotter{
 		opts: opts,
-		fs:   fs,
+		fs:   mgr.FS(),
+		mgr:  mgr,
 	}, nil
 }
 
-func (p *PebbleKVSnapshotter) EngineTag() string {
-	return KVPebbleSnapshotEngineTag
-}
-
-func (p *PebbleKVSnapshotter) parentDir() string {
-	return p.fs.PathDir(p.opts.Dir)
-}
-
-func (p *PebbleKVSnapshotter) baseName() string {
-	return p.fs.PathBase(p.opts.Dir)
-}
-
-func (p *PebbleKVSnapshotter) markerPath() string {
-	return p.opts.Dir + ".install.inprogress"
-}
-
-func (p *PebbleKVSnapshotter) initDirPath() string {
-	return p.opts.Dir + ".init"
-}
-
-func (p *PebbleKVSnapshotter) installDirPath() string {
-	return p.opts.Dir + ".install"
-}
-
-func (p *PebbleKVSnapshotter) quarantineRoot() string {
-	return p.opts.Dir + ".quarantine"
-}
-
-func syncVFSDir(fs vfs.FS, dir string) error {
-	d, err := fs.OpenDir(dir)
-	if err != nil && dir == "." && errors.Is(err, os.ErrNotExist) {
-		d, err = fs.OpenDir("")
-	}
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
-}
-
-func (p *PebbleKVSnapshotter) cleanupLeftoverCheckpoints() {
-	parent := p.parentDir()
-	prefix := p.baseName() + ".ckpt-"
-	names, err := p.fs.List(parent)
-	if err != nil && parent == "." && errors.Is(err, os.ErrNotExist) {
-		names, err = p.fs.List("")
-	}
-	if err != nil {
-		return
-	}
-	p.mu.Lock()
-	active := make(map[string]struct{}, len(p.pins))
-	for _, pin := range p.pins {
-		active[p.fs.PathBase(pin.dir)] = struct{}{}
-	}
-	p.mu.Unlock()
-	removed := false
-	for _, name := range names {
-		if !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		if _, pinned := active[name]; pinned {
-			continue
-		}
-		if rmErr := p.fs.RemoveAll(p.fs.PathJoin(parent, name)); rmErr == nil {
-			removed = true
-		}
-	}
-	if removed {
-		_ = syncParentDir(p.fs, parent)
-	}
-}
-
-func syncParentDir(fs vfs.FS, dir string) error {
-	if fs == vfs.Default {
-		d, err := os.Open(dir)
-		if err != nil {
-			return err
-		}
-		syncErr := d.Sync()
-		closeErr := d.Close()
-		if syncErr != nil {
-			return syncErr
-		}
-		return closeErr
-	}
-	return syncVFSDir(fs, dir)
-}
+func (p *PebbleKVSnapshotter) EngineTag() string      { return KVPebbleSnapshotEngineTag }
+func (p *PebbleKVSnapshotter) parentDir() string      { return p.mgr.ParentDir() }
+func (p *PebbleKVSnapshotter) baseName() string       { return p.mgr.BaseName() }
+func (p *PebbleKVSnapshotter) markerPath() string     { return p.mgr.MarkerPath() }
+func (p *PebbleKVSnapshotter) initDirPath() string    { return p.mgr.InitDirPath() }
+func (p *PebbleKVSnapshotter) installDirPath() string { return p.mgr.InstallDirPath() }
+func (p *PebbleKVSnapshotter) quarantineRoot() string { return p.mgr.QuarantineRoot() }
 
 func (p *PebbleKVSnapshotter) Open() (kvengine.Engine, error) {
-	p.cleanupLeftoverCheckpoints()
-
-	// Remove any leftover staging directory from an interrupted first-time
-	// initialization. Existing non-empty database directories are never wiped.
-	initDir := p.initDirPath()
-	if _, err := p.fs.Stat(initDir); err == nil {
-		if rmErr := p.fs.RemoveAll(initDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("cluster: remove leftover kv init dir: %w", rmErr)
-		}
-		if syncErr := syncParentDir(p.fs, p.parentDir()); syncErr != nil && !errors.Is(syncErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("cluster: sync parent dir after removing leftover kv init dir: %w", syncErr)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("cluster: stat kv init dir: %w", err)
-	}
-
-	needsInit := false
-	removeEmptyDir := false
-	info, statErr := p.fs.Stat(p.opts.Dir)
-	switch {
-	case errors.Is(statErr, os.ErrNotExist):
-		needsInit = true
-	case statErr != nil:
-		return nil, fmt.Errorf("cluster: stat kv dir: %w", statErr)
-	case info.IsDir():
-		names, listErr := p.fs.List(p.opts.Dir)
-		if listErr != nil {
-			return nil, fmt.Errorf("cluster: list kv dir: %w", listErr)
-		}
-		if len(names) == 0 {
-			needsInit = true
-			removeEmptyDir = true
-		}
-	}
-
-	if needsInit {
-		// Initialize brand-new databases in a sibling staging directory and
-		// rename atomically so a crash during initial Pebble creation cannot
-		// leave a corrupt partial database at opts.Dir.
+	if err := p.mgr.EnsureInitialized(func(initDir string) error {
 		initOpts := p.opts
 		initOpts.Dir = initDir
 		eng, err := kvpebble.Open(initOpts)
 		if err != nil {
-			_ = p.fs.RemoveAll(initDir)
-			return nil, err
+			return err
 		}
 		if err := eng.Close(); err != nil {
-			_ = p.fs.RemoveAll(initDir)
-			return nil, fmt.Errorf("cluster: close staged kv init engine: %w", err)
+			return fmt.Errorf("cluster: close staged kv init engine: %w", err)
 		}
-		if err := syncVFSDir(p.fs, initDir); err != nil {
-			_ = p.fs.RemoveAll(initDir)
-			return nil, fmt.Errorf("cluster: sync staged kv init dir: %w", err)
-		}
-		if removeEmptyDir {
-			if err := p.fs.Remove(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-				_ = p.fs.RemoveAll(initDir)
-				return nil, fmt.Errorf("cluster: remove empty kv dir before init rename: %w", err)
-			}
-		}
-		if err := p.fs.Rename(initDir, p.opts.Dir); err != nil {
-			_ = p.fs.RemoveAll(initDir)
-			return nil, fmt.Errorf("cluster: rename staged kv init dir: %w", err)
-		}
-		if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("cluster: sync parent dir after creating kv dir: %w", err)
-		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	eng, err := kvpebble.Open(p.opts)
 	if err != nil {
 		return nil, err
 	}
-	p.instanceID.Store(nextSnapshotInstanceID())
+	p.instanceID.Store(p.mgr.RotateInstanceID())
 	return eng, nil
 }
 
@@ -336,606 +180,156 @@ func (p *PebbleKVSnapshotter) SnapshotInstanceID() uint64 {
 }
 
 func (p *PebbleKVSnapshotter) IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool {
-	return family == SnapshotFamilyBlock && validSnapshotFilename(name) && strings.HasSuffix(name, ".sst")
+	return family == SnapshotFamilyBlock && p.mgr.IsImmutableFile(name)
 }
 
 func (p *PebbleKVSnapshotter) PruneSnapshotInstall(keep map[string]struct{}) error {
-	p.mu.Lock()
-	installing := p.installing
-	dir := p.installDir
-	p.mu.Unlock()
-	if !installing || dir == "" {
-		return errors.New("cluster: pebble snapshot install is not active")
-	}
-	names, err := p.fs.List(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	removed := false
-	for _, name := range names {
-		if _, ok := keep[name]; ok {
-			continue
-		}
-		if err := p.fs.RemoveAll(p.fs.PathJoin(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		removed = true
-	}
-	if removed {
-		if err := syncVFSDir(p.fs, dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
+	return p.mgr.PruneStaging(keep)
 }
 
 func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
-	_, err := p.fs.Stat(p.markerPath())
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, fmt.Errorf("cluster: stat kv install marker: %w", err)
+	return p.mgr.HasInstallMarker()
 }
 
 func (p *PebbleKVSnapshotter) WriteInstallMarker() error {
-	return writePebbleInstallMarker(p.fs, p.parentDir(), p.markerPath(), "kv")
-}
-
-// writePebbleInstallMarker opens an existing marker in place.  pebble Create
-// removes the file first.  if creation then fails, the next process cannot
-// tell that the shard released its WAL records.
-func writePebbleInstallMarker(fs vfs.FS, parent, path, kind string) error {
-	_, statErr := fs.Stat(path)
-	existed := statErr == nil
-	if !existed && !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("cluster: stat %s install marker before write (%w): %w", kind, engine.ErrInstallMarkerIndeterminate, statErr)
-	}
-	if err := sys.MkdirAllSynced(vfsDirs{fs: fs}, parent); err != nil {
-		if existed {
-			return fmt.Errorf("cluster: mkdir for %s install marker (%w): %w", kind, engine.ErrInstallMarkerIndeterminate, err)
-		}
-		return fmt.Errorf("cluster: mkdir for %s install marker: %w", kind, err)
-	}
-
-	var f vfs.File
-	var err error
-	if existed {
-		f, err = fs.OpenReadWrite(path, vfs.WriteCategoryUnspecified)
-		if err != nil {
-			return fmt.Errorf("cluster: open %s install marker (%w): %w", kind, engine.ErrInstallMarkerIndeterminate, err)
-		}
-	} else {
-		f, err = fs.Create(path, vfs.WriteCategoryUnspecified)
-		if err != nil {
-			return fmt.Errorf("cluster: create %s install marker: %w", kind, err)
-		}
-	}
-
-	cleanup := func(op string, opErr error) error {
-		if existed {
-			return fmt.Errorf("cluster: %s %s install marker (%w): %w", op, kind, engine.ErrInstallMarkerIndeterminate, opErr)
-		}
-		if rmErr := fs.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return fmt.Errorf("cluster: %s %s install marker (%w): %w (cleanup remove: %w)", op, kind, engine.ErrInstallMarkerIndeterminate, opErr, rmErr)
-		}
-		if syncErr := syncParentDir(fs, parent); syncErr != nil {
-			return fmt.Errorf("cluster: %s %s install marker (%w): %w (cleanup syncdir: %w)", op, kind, engine.ErrInstallMarkerIndeterminate, opErr, syncErr)
-		}
-		return fmt.Errorf("cluster: %s %s install marker: %w", op, kind, opErr)
-	}
-	if _, err := f.Write([]byte("inprogress\n")); err != nil {
-		_ = f.Close()
-		return cleanup("write", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return cleanup("sync", err)
-	}
-	if err := f.Close(); err != nil {
-		return cleanup("close", err)
-	}
-	if err := syncParentDir(fs, parent); err != nil {
-		return cleanup("sync parent dir for", err)
-	}
-	return nil
+	return p.mgr.WriteInstallMarker()
 }
 
 func (p *PebbleKVSnapshotter) RemoveInstallMarker() error {
-	if err := p.fs.Remove(p.markerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cluster: remove kv install marker: %w", err)
-	}
-	if err := syncVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cluster: sync parent dir after removing kv install marker: %w", err)
-	}
-	return nil
+	return p.mgr.RemoveInstallMarker()
 }
 
 func (p *PebbleKVSnapshotter) HasLocalData() (bool, error) {
-	names, err := p.fs.List(p.opts.Dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return len(names) > 0, nil
+	return p.mgr.HasLocalData()
 }
 
 func (p *PebbleKVSnapshotter) WipeLocal() error {
 	p.instanceID.Store(0)
-	p.cleanupLeftoverCheckpoints()
-	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(p.installDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := syncVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func (p *PebbleKVSnapshotter) dirTotalBytes(dir string) int64 {
-	names, err := p.fs.List(dir)
-	if err != nil {
-		return 0
-	}
-	var total int64
-	for _, name := range names {
-		full := p.fs.PathJoin(dir, name)
-		info, err := p.fs.Stat(full)
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			total += p.dirTotalBytes(full)
-		} else {
-			total += info.Size()
-		}
-	}
-	return total
+	return p.mgr.WipeLocal()
 }
 
 func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
 	p.instanceID.Store(0)
-	if _, err := p.fs.Stat(p.opts.Dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	size := p.dirTotalBytes(p.opts.Dir)
-	attrs = append(attrs, "bytes", size)
-	if size > sys.QuarantineMaxBytes {
-		slog.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", attrs...)
-		return errors.Join(p.fs.RemoveAll(p.opts.Dir), syncVFSDir(p.fs, p.parentDir()))
-	}
-
-	quarRoot := p.quarantineRoot()
-	if err := p.fs.MkdirAll(quarRoot, 0o755); err != nil {
-		return err
-	}
-	baseEntry := fmt.Sprintf("%s-%d-%d", p.baseName(), lsn, now.Unix())
-	entry := baseEntry
-	dest := p.fs.PathJoin(quarRoot, entry)
-	for suffix := 1; ; suffix++ {
-		_, err := p.fs.Stat(dest)
-		if errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
-		dest = p.fs.PathJoin(quarRoot, entry)
-	}
-	if err := p.fs.Rename(p.opts.Dir, dest); err != nil {
-		return err
-	}
-	if err := errors.Join(syncVFSDir(p.fs, quarRoot), syncVFSDir(p.fs, p.parentDir())); err != nil {
-		return err
-	}
-	slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(attrs, "entry", entry)...)
-
-	// Enforce the quarantine byte cap by keeping newest entries first.
-	names, err := p.fs.List(quarRoot)
-	if err != nil {
-		return err
-	}
-	prefix := p.baseName() + "-"
-	parseQuarantineOrder := func(n string) (int64, int64) {
-		var tsField, suffixField string
-		if rest, ok := strings.CutPrefix(n, prefix); ok {
-			parts := strings.SplitN(rest, "-", 3)
-			if len(parts) >= 2 {
-				tsField = parts[1]
-			}
-			if len(parts) >= 3 {
-				suffixField = parts[2]
-			}
-		} else {
-			parts := strings.Split(n, "-")
-			if len(parts) >= 3 {
-				tsField = parts[2]
-			}
-			if len(parts) >= 4 {
-				suffixField = parts[3]
-			}
-		}
-		ts, _ := strconv.ParseInt(tsField, 10, 64)
-		sfx, _ := strconv.ParseInt(suffixField, 10, 64)
-		return ts, sfx
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		aTS, aSfx := parseQuarantineOrder(a)
-		bTS, bSfx := parseQuarantineOrder(b)
-		if c := cmp.Compare(bTS, aTS); c != 0 {
-			return c
-		}
-		return cmp.Compare(bSfx, aSfx)
-	})
-	var total int64
-	for _, n := range names {
-		full := p.fs.PathJoin(quarRoot, n)
-		sz := p.dirTotalBytes(full)
-		if total+sz > sys.QuarantineMaxBytes {
-			if err := p.fs.RemoveAll(full); err != nil {
-				return err
-			}
-			continue
-		}
-		total += sz
-	}
-	return syncVFSDir(p.fs, quarRoot)
+	return p.mgr.Quarantine(p.opts.Dir, lsn, now, level, attrs...)
 }
 
-func (p *PebbleKVSnapshotter) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
-	_, lsn, files, unpin, err := p.PinSnapshotWithHandle(eng, minSnapLSN)
-	return lsn, files, unpin, err
-}
-
-func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+// BeginPinSnapshot creates the fast hard-linked Pebble checkpoint without
+// reading or CRC32C-checksumming any files. Callers should release engine /
+// PauseAndDrainApply locks and then call FinishPinSnapshot(pinID) off-lock
+// (or AbortPendingPin(pinID) on error).
+func (p *PebbleKVSnapshotter) BeginPinSnapshot(eng kvengine.Engine, _ uint64) (uint64, uint64, error) {
 	pe, ok := eng.(*kvpebble.Engine)
 	if !ok || pe == nil {
-		return 0, 0, nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
+		return 0, 0, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
 	}
 
-	p.mu.Lock()
-	p.nextPinID++
-	pinID := p.nextPinID
-	p.mu.Unlock()
-
-	ckptDir := fmt.Sprintf("%s.ckpt-%d", p.opts.Dir, pinID)
-	_ = p.fs.RemoveAll(ckptDir)
-	lsn, err := pe.Checkpoint(ckptDir)
+	var lsn uint64
+	pinID, err := p.mgr.BeginPin(func(ckptDir string) error {
+		var ckptErr error
+		lsn, ckptErr = pe.Checkpoint(ckptDir)
+		return ckptErr
+	})
 	if err != nil {
-		_ = p.fs.RemoveAll(ckptDir)
+		return 0, 0, err
+	}
+	return pinID, lsn, nil
+}
+
+// FinishPinSnapshot stats and CRC32C-checksums the immutable hard-linked files
+// created by BeginPinSnapshot(pinID) completely off any engine lock.
+func (p *PebbleKVSnapshotter) FinishPinSnapshot(pinID uint64) ([]SnapshotFile, func(), error) {
+	fileInfos, mgrUnpin, err := p.mgr.FinishPin(pinID)
+	if err != nil {
+		return nil, nil, err
+	}
+	files := make([]SnapshotFile, len(fileInfos))
+	for i, fi := range fileInfos {
+		files[i] = SnapshotFile{
+			Family:   SnapshotFamilyBlock,
+			Name:     fi.Name,
+			Size:     fi.Size,
+			Checksum: fi.CRC32C,
+		}
+	}
+	return files, mgrUnpin, nil
+}
+
+// AbortPendingPin cleans up an unfinished pin created by BeginPinSnapshot.
+func (p *PebbleKVSnapshotter) AbortPendingPin(pinID uint64) {
+	p.mgr.AbortPendingPin(pinID)
+}
+
+func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	pinID, lsn, err := p.BeginPinSnapshot(eng, minSnapLSN)
+	if err != nil {
 		return 0, 0, nil, nil, err
 	}
-
-	names, err := p.fs.List(ckptDir)
+	files, mgrUnpin, err := p.FinishPinSnapshot(pinID)
 	if err != nil {
-		_ = p.fs.RemoveAll(ckptDir)
-		return 0, 0, nil, nil, fmt.Errorf("cluster: list pebble checkpoint %s: %w", ckptDir, err)
+		return 0, 0, nil, nil, err
 	}
-	sort.Strings(names)
-
-	files := make([]SnapshotFile, 0, len(names))
-	fileSet := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if name == "LOCK" {
-			continue
-		}
-		info, err := p.fs.Stat(p.fs.PathJoin(ckptDir, name))
-		if err != nil {
-			_ = p.fs.RemoveAll(ckptDir)
-			return 0, 0, nil, nil, fmt.Errorf("cluster: stat pebble checkpoint file %s: %w", name, err)
-		}
-		if info.IsDir() {
-			continue
-		}
-		files = append(files, SnapshotFile{
-			Family: SnapshotFamilyBlock,
-			Name:   name,
-			Size:   info.Size(),
-		})
-		fileSet[name] = struct{}{}
-	}
-
-	pin := &pebblePinnedSnapshot{
-		id:    pinID,
-		lsn:   lsn,
-		dir:   ckptDir,
-		files: fileSet,
-	}
-	p.mu.Lock()
-	if p.pinsByID == nil {
-		p.pinsByID = make(map[uint64]*pebblePinnedSnapshot)
-	}
-	p.pins = append(p.pins, pin)
-	p.pinsByID[pinID] = pin
-	p.mu.Unlock()
-
-	var once sync.Once
-	unpin := func() {
-		once.Do(func() {
-			p.releasePin(pin)
-		})
-	}
-	return pinID, lsn, files, unpin, nil
-}
-
-func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
-	var removeDir string
-	p.mu.Lock()
-	pin.unpinned = true
-	if pin.refs == 0 {
-		removeDir = pin.dir
-		p.removePinLocked(pin)
-	}
-	p.mu.Unlock()
-	if removeDir != "" {
-		_ = p.fs.RemoveAll(removeDir)
-		_ = syncParentDir(p.fs, p.parentDir())
-	}
-}
-
-func (p *PebbleKVSnapshotter) removePinLocked(target *pebblePinnedSnapshot) {
-	delete(p.pinsByID, target.id)
-	for i, pin := range p.pins {
-		if pin == target {
-			p.pins = append(p.pins[:i], p.pins[i+1:]...)
-			return
-		}
-	}
-}
-
-func (p *PebbleKVSnapshotter) readFromPin(pin *pebblePinnedSnapshot, name string, off int64, buf []byte) (int, error) {
-	defer func() {
-		var removeDir string
-		p.mu.Lock()
-		pin.refs--
-		if pin.unpinned && pin.refs == 0 {
-			removeDir = pin.dir
-			p.removePinLocked(pin)
-		}
-		p.mu.Unlock()
-		if removeDir != "" {
-			_ = p.fs.RemoveAll(removeDir)
-		}
-	}()
-
-	f, err := p.fs.Open(p.fs.PathJoin(pin.dir, name))
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-	return f.ReadAt(buf, off)
-}
-
-func (p *PebbleKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	if family != SnapshotFamilyBlock {
-		return 0, fmt.Errorf("cluster: pebble snapshot has no family %d", family)
-	}
-	if !validSnapshotFilename(name) {
-		return 0, fmt.Errorf("cluster: invalid snapshot filename %q", name)
-	}
-	if off < 0 {
-		return 0, fmt.Errorf("cluster: negative snapshot read offset %d", off)
-	}
-
-	p.mu.Lock()
-	var pin *pebblePinnedSnapshot
-	for i := len(p.pins) - 1; i >= 0; i-- {
-		cand := p.pins[i]
-		if cand.unpinned {
-			continue
-		}
-		if _, ok := cand.files[name]; ok {
-			pin = cand
-			pin.refs++
-			break
-		}
-	}
-	p.mu.Unlock()
-	if pin == nil {
-		return 0, fmt.Errorf("cluster: snapshot file %q is not pinned", name)
-	}
-	return p.readFromPin(pin, name, off, buf)
+	return pinID, lsn, files, mgrUnpin, nil
 }
 
 func (p *PebbleKVSnapshotter) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	if family != SnapshotFamilyBlock {
 		return 0, fmt.Errorf("cluster: pebble snapshot has no family %d", family)
 	}
-	if !validSnapshotFilename(name) {
-		return 0, fmt.Errorf("cluster: invalid snapshot filename %q", name)
-	}
-	if off < 0 {
-		return 0, fmt.Errorf("cluster: negative snapshot read offset %d", off)
-	}
-
-	p.mu.Lock()
-	cand := p.pinsByID[pinID]
-	if cand == nil || cand.unpinned {
-		p.mu.Unlock()
-		return 0, fmt.Errorf("cluster: snapshot pin %d is not active", pinID)
-	}
-	if _, ok := cand.files[name]; !ok {
-		p.mu.Unlock()
-		return 0, fmt.Errorf("cluster: snapshot file %q is not in pin %d", name, pinID)
-	}
-	cand.refs++
-	p.mu.Unlock()
-	return p.readFromPin(cand, name, off, buf)
+	return p.mgr.ReadChunkForPin(pinID, name, off, buf)
 }
 
 func (p *PebbleKVSnapshotter) WipeForInstall() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	p.instanceID.Store(0)
-	installDir := p.installDirPath()
-	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(installDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.RemoveAll(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := p.fs.MkdirAll(installDir, 0o755); err != nil {
-		return err
-	}
-	if err := syncVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	p.installing = true
-	p.installDir = installDir
-	return nil
+	return p.mgr.PrepareInstallStaging()
 }
 
 func (p *PebbleKVSnapshotter) WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error {
 	if family != SnapshotFamilyBlock {
 		return fmt.Errorf("cluster: pebble snapshot has no family %d", family)
 	}
-	if !validSnapshotFilename(name) {
-		return fmt.Errorf("cluster: invalid snapshot filename %q", name)
-	}
-	if off < 0 {
-		return fmt.Errorf("cluster: negative snapshot write offset %d", off)
-	}
-
-	p.mu.Lock()
-	installing := p.installing
-	dir := p.installDir
-	p.mu.Unlock()
-	if !installing || dir == "" {
-		return errors.New("cluster: pebble snapshot install is not active")
-	}
-
-	f, err := p.fs.OpenReadWrite(p.fs.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
-	if err != nil {
-		return err
-	}
-	for written := 0; written < len(data); {
-		n, wErr := f.WriteAt(data[written:], off+int64(written))
-		if wErr != nil {
-			_ = f.Close()
-			return wErr
-		}
-		written += n
-	}
-	return f.Close()
+	return p.mgr.WriteChunk(name, off, data)
 }
 
-func (p *PebbleKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+func (p *PebbleKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	if family != SnapshotFamilyBlock {
 		return fmt.Errorf("cluster: pebble snapshot has no family %d", family)
 	}
-	if !validSnapshotFilename(name) {
-		return fmt.Errorf("cluster: invalid snapshot filename %q", name)
-	}
-
-	p.mu.Lock()
-	installing := p.installing
-	dir := p.installDir
-	p.mu.Unlock()
-	if !installing || dir == "" {
-		return errors.New("cluster: pebble snapshot install is not active")
-	}
-
-	// OpenReadWrite creates an empty file for zero-byte Pebble markers and log
-	// files that received no WriteSnapshotChunk call.
-	f, err := p.fs.OpenReadWrite(p.fs.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
-	if err != nil {
-		return err
-	}
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return p.mgr.FinalizeFile(name, expectedChecksum)
 }
 
 func (p *PebbleKVSnapshotter) CommitInstall(_ uint64) (kvengine.Engine, error) {
-	p.mu.Lock()
-	installing := p.installing
-	dir := p.installDir
-	p.mu.Unlock()
-	if !installing || dir == "" {
-		return nil, errors.New("cluster: pebble snapshot install is not active")
-	}
-
-	if err := syncVFSDir(p.fs, dir); err != nil {
+	if err := p.mgr.CommitInstall(p.opts.Dir); err != nil {
 		return nil, err
 	}
-	if err := p.fs.RemoveAll(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if err := p.fs.Rename(dir, p.opts.Dir); err != nil {
-		return nil, err
-	}
-	if err := syncVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-
 	newEng, err := kvpebble.OpenCheckpoint(p.opts)
 	if err != nil {
 		return nil, err
 	}
-
-	p.instanceID.Store(nextSnapshotInstanceID())
-	p.mu.Lock()
-	p.installing = false
-	p.installDir = ""
-	p.mu.Unlock()
+	p.instanceID.Store(p.mgr.SnapshotInstanceID())
 	return newEng, nil
+}
+
+// VerifyCut checks that the opened Pebble snapshot engine covers exactly
+// expectedSnapLSN before WAL reset or install-marker removal.
+func (p *PebbleKVSnapshotter) VerifyCut(expectedSnapLSN uint64, opened kvengine.Engine) (uint64, error) {
+	if opened == nil {
+		return 0, errors.New("cluster: pebble snapshot VerifyCut received nil engine")
+	}
+	engLSN := opened.AppliedLSN()
+	if engLSN != expectedSnapLSN {
+		return engLSN, fmt.Errorf("cluster: installed pebble kv snapshot applied lsn %d does not match snap lsn %d", engLSN, expectedSnapLSN)
+	}
+	return engLSN, nil
 }
 
 func (p *PebbleKVSnapshotter) AbortInstall() {
 	p.instanceID.Store(0)
-	p.mu.Lock()
-	dir := p.installDir
-	p.installing = false
-	p.installDir = ""
-	p.mu.Unlock()
-	if dir != "" {
-		_ = p.fs.RemoveAll(dir)
-		_ = syncVFSDir(p.fs, p.parentDir())
-	}
+	_ = p.mgr.AbortInstall()
 }
 
 func (p *PebbleKVSnapshotter) Close() error {
 	p.instanceID.Store(0)
-	p.mu.Lock()
-	pins := p.pins
-	p.pins = nil
-	p.pinsByID = nil
-	dir := p.installDir
-	p.installing = false
-	p.installDir = ""
-	p.mu.Unlock()
-
-	for _, pin := range pins {
-		_ = p.fs.RemoveAll(pin.dir)
-	}
-	if dir != "" {
-		_ = p.fs.RemoveAll(dir)
-	}
-	return nil
+	return p.mgr.Close()
 }
 
 // -----------------------------------------------------------------------------
@@ -954,7 +348,6 @@ type MemKVSnapshotter struct {
 	initialEng *kvengine.MemEngine
 	memMarker  bool
 	nextPinID  uint64
-	pins       []*memPinnedSnapshot
 	pinsByID   map[uint64]*memPinnedSnapshot
 	installing bool
 	incoming   map[string][]byte
@@ -967,8 +360,8 @@ type memPinnedSnapshot struct {
 }
 
 var (
-	_ KVSnapshotEngine       = (*MemKVSnapshotter)(nil)
-	_ PinnedKVSnapshotEngine = (*MemKVSnapshotter)(nil)
+	_ KVSnapshotEngine             = (*MemKVSnapshotter)(nil)
+	_ CutVerifyingKVSnapshotEngine = (*MemKVSnapshotter)(nil)
 )
 
 // NewMemKVSnapshotter constructs an in-memory KVSnapshotEngine wrapping eng
@@ -1044,7 +437,7 @@ func (m *MemKVSnapshotter) Open() (kvengine.Engine, error) {
 
 func (m *MemKVSnapshotter) HasInstallMarker() (bool, error) {
 	if m.metaFS != nil {
-		return engine.HasInstallMarker(m.metaFS)
+		return installmarker.Has(m.metaFS)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1053,7 +446,7 @@ func (m *MemKVSnapshotter) HasInstallMarker() (bool, error) {
 
 func (m *MemKVSnapshotter) WriteInstallMarker() error {
 	if m.metaFS != nil {
-		return engine.WriteInstallMarker(m.metaFS)
+		return installmarker.Write(m.metaFS)
 	}
 	m.mu.Lock()
 	m.memMarker = true
@@ -1063,7 +456,7 @@ func (m *MemKVSnapshotter) WriteInstallMarker() error {
 
 func (m *MemKVSnapshotter) RemoveInstallMarker() error {
 	if m.metaFS != nil {
-		return engine.RemoveInstallMarker(m.metaFS)
+		return installmarker.Remove(m.metaFS)
 	}
 	m.mu.Lock()
 	m.memMarker = false
@@ -1122,11 +515,6 @@ func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Leve
 	return sys.QuarantineFile(m.metaFS, kvMemSnapFilename, lsn, now, level, attrs...)
 }
 
-func (m *MemKVSnapshotter) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
-	_, lsn, files, unpin, err := m.PinSnapshotWithHandle(eng, minSnapLSN)
-	return lsn, files, unpin, err
-}
-
 func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	if eng == nil {
 		return 0, 0, nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
@@ -1150,15 +538,15 @@ func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) 
 	if m.pinsByID == nil {
 		m.pinsByID = make(map[uint64]*memPinnedSnapshot)
 	}
-	m.pins = append(m.pins, pin)
 	m.pinsByID[pinID] = pin
 	m.mu.Unlock()
 
 	files := []SnapshotFile{
 		{
-			Family: SnapshotFamilyBlock,
-			Name:   kvMemSnapFilename,
-			Size:   int64(len(blob)),
+			Family:   SnapshotFamilyBlock,
+			Name:     kvMemSnapFilename,
+			Size:     int64(len(blob)),
+			Checksum: crc32.Checksum(blob, kvSnapCRC32Table),
 		},
 	}
 	var once sync.Once
@@ -1166,12 +554,6 @@ func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) 
 		once.Do(func() {
 			m.mu.Lock()
 			delete(m.pinsByID, pin.id)
-			for i, p := range m.pins {
-				if p == pin {
-					m.pins = append(m.pins[:i], m.pins[i+1:]...)
-					break
-				}
-			}
 			m.mu.Unlock()
 		})
 	}
@@ -1187,26 +569,6 @@ func copySnapshotChunk(data []byte, off int64, buf []byte) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
-}
-
-func (m *MemKVSnapshotter) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	if family != SnapshotFamilyBlock || name != kvMemSnapFilename {
-		return 0, fmt.Errorf("cluster: mem snapshot has no file %q in family %d", name, family)
-	}
-	if off < 0 {
-		return 0, fmt.Errorf("cluster: negative snapshot read offset %d", off)
-	}
-
-	m.mu.Lock()
-	var data []byte
-	if len(m.pins) > 0 {
-		data = m.pins[len(m.pins)-1].data
-	}
-	m.mu.Unlock()
-	if data == nil {
-		return 0, fmt.Errorf("cluster: snapshot file %q is not pinned", name)
-	}
-	return copySnapshotChunk(data, off, buf)
 }
 
 func (m *MemKVSnapshotter) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
@@ -1246,7 +608,7 @@ func (m *MemKVSnapshotter) WriteSnapshotChunk(family SnapshotFileFamily, name st
 	if family != SnapshotFamilyBlock {
 		return fmt.Errorf("cluster: mem snapshot has no family %d", family)
 	}
-	if !validSnapshotFilename(name) {
+	if !pebblesnap.ValidFilename(name) {
 		return fmt.Errorf("cluster: invalid snapshot filename %q", name)
 	}
 	if off < 0 {
@@ -1276,11 +638,11 @@ func (m *MemKVSnapshotter) WriteSnapshotChunk(family SnapshotFileFamily, name st
 	return nil
 }
 
-func (m *MemKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+func (m *MemKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	if family != SnapshotFamilyBlock {
 		return fmt.Errorf("cluster: mem snapshot has no family %d", family)
 	}
-	if !validSnapshotFilename(name) {
+	if !pebblesnap.ValidFilename(name) {
 		return fmt.Errorf("cluster: invalid snapshot filename %q", name)
 	}
 
@@ -1289,8 +651,17 @@ func (m *MemKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name 
 	if !m.installing {
 		return errors.New("cluster: mem snapshot install is not active")
 	}
-	if _, ok := m.incoming[name]; !ok {
-		m.incoming[name] = []byte{}
+	data, ok := m.incoming[name]
+	if !ok {
+		data = []byte{}
+		m.incoming[name] = data
+	}
+	gotCRC := crc32.Checksum(data, kvSnapCRC32Table)
+	if gotCRC != expectedChecksum {
+		delete(m.incoming, name)
+		delete(m.finalized, name)
+		return fmt.Errorf("%w: mem kv snapshot %q checksum mismatch (got 0x%08x, want 0x%08x)",
+			ErrInvalidMessage, name, gotCRC, expectedChecksum)
 	}
 	m.finalized[name] = true
 	return nil
@@ -1332,6 +703,19 @@ func (m *MemKVSnapshotter) CommitInstall(_ uint64) (kvengine.Engine, error) {
 	return eng, nil
 }
 
+// VerifyCut checks that the opened in-memory KV snapshot engine covers exactly
+// expectedSnapLSN before WAL reset or install-marker removal.
+func (m *MemKVSnapshotter) VerifyCut(expectedSnapLSN uint64, opened kvengine.Engine) (uint64, error) {
+	if opened == nil {
+		return 0, errors.New("cluster: mem snapshot VerifyCut received nil engine")
+	}
+	engLSN := opened.AppliedLSN()
+	if engLSN != expectedSnapLSN {
+		return engLSN, fmt.Errorf("cluster: installed mem kv snapshot applied lsn %d does not match snap lsn %d", engLSN, expectedSnapLSN)
+	}
+	return engLSN, nil
+}
+
 func (m *MemKVSnapshotter) AbortInstall() {
 	m.mu.Lock()
 	m.installing = false
@@ -1342,7 +726,6 @@ func (m *MemKVSnapshotter) AbortInstall() {
 
 func (m *MemKVSnapshotter) Close() error {
 	m.mu.Lock()
-	m.pins = nil
 	m.pinsByID = nil
 	m.installing = false
 	m.incoming = nil

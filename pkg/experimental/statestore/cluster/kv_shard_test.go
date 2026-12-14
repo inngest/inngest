@@ -19,14 +19,21 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -589,9 +596,10 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 					applyMuHeld = true
 					return
 				}
-				// Reset coordinator + WAL while Flush is running.
+				// Reset coordinator + WAL while Flush is running (keeping D >= C so
+				// out-of-band test injection does not violate LSNOrder invariants).
 				coord.ResetShardCheckpoint(kvTestShard, 0)
-				resetErr = coord.WAL().AppendShardReset(kvTestShard, 1, 2, recs[0].PrefixHash)
+				resetErr = coord.WAL().AppendShardReset(kvTestShard, 1, 3, recs[1].PrefixHash)
 			}
 			hookBackend.mu.Unlock()
 
@@ -994,7 +1002,7 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 			require.Equal(t, uint64(6), snapLSN)
 
 			require.NoError(t, primary.FlushForSnapshot(ctx, snapLSN, 0))
-			pinnedLSN, files, unpin, err := primary.PinSnapshot(snapLSN)
+			pinID, pinnedLSN, files, unpin, err := primary.PinSnapshotWithHandle(snapLSN)
 			require.NoError(t, err)
 			require.Equal(t, snapLSN, pinnedLSN)
 			require.NotEmpty(t, files)
@@ -1046,13 +1054,13 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 						require.NoError(t, follower.WriteSnapshotChunk(f.Family, f.Name, 0, nil))
 					}
 					zeroIdx++
-					require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name))
+					require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 					continue
 				}
 				for off := int64(0); off < f.Size; {
-					n, rErr := primary.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					n, rErr := primary.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, rErr)
+						t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
 					}
 					if n > 0 {
 						require.NoError(t, follower.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -1062,7 +1070,7 @@ func TestKVShardFileSnapshotStoreRoundTripAndAbort(t *testing.T) {
 						break
 					}
 				}
-				require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name))
+				require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			}
 
 			require.NoError(t, follower.ResetFromSnapshot(snapTerm, snapLSN, snapHash))
@@ -1507,7 +1515,7 @@ func TestKVShardInFlightApplyDrainedBeforeResetAndClose(t *testing.T) {
 				_ = emptySh.Close()
 				_ = emptyCoord.Close()
 			}()
-			pinnedLSN, files, unpin, err := emptySh.PinSnapshot(0)
+			pinID, pinnedLSN, files, unpin, err := emptySh.PinSnapshotWithHandle(0)
 			require.NoError(t, err)
 			require.Zero(t, pinnedLSN)
 
@@ -1515,13 +1523,13 @@ func TestKVShardInFlightApplyDrainedBeforeResetAndClose(t *testing.T) {
 			buf := make([]byte, 4096)
 			for _, f := range files {
 				if f.Size == 0 {
-					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 					continue
 				}
 				for off := int64(0); off < f.Size; {
-					n, rErr := emptySh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					n, rErr := emptySh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						t.Fatalf("ReadSnapshotChunk: %v", rErr)
+						t.Fatalf("ReadSnapshotChunkForPin: %v", rErr)
 					}
 					if n > 0 {
 						require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -1531,7 +1539,7 @@ func TestKVShardInFlightApplyDrainedBeforeResetAndClose(t *testing.T) {
 						break
 					}
 				}
-				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			}
 			unpin()
 			require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
@@ -2390,7 +2398,7 @@ func TestKVShardOldTableCannotStageAfterResetFromSnapshot(t *testing.T) {
 	emptyEng, err := emptySnap.Open()
 	require.NoError(t, err)
 	defer func() { _ = emptyEng.Close() }()
-	_, files, unpin, err := emptySnap.PinSnapshot(emptyEng, 0)
+	emptyPinID, _, files, unpin, err := emptySnap.PinSnapshotWithHandle(emptyEng, 0)
 	require.NoError(t, err)
 	defer unpin()
 
@@ -2398,14 +2406,14 @@ func TestKVShardOldTableCannotStageAfterResetFromSnapshot(t *testing.T) {
 	for _, f := range files {
 		buf := make([]byte, f.Size)
 		if f.Size > 0 {
-			n, rErr := emptySnap.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+			n, rErr := emptySnap.ReadSnapshotChunkForPin(emptyPinID, f.Family, f.Name, 0, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				require.NoError(t, rErr)
 			}
 			buf = buf[:n]
 		}
 		require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, 0, buf))
-		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
 	sh.Unfence(2)
@@ -2526,7 +2534,7 @@ func TestKVShardResetFromSnapshotRequiresExactAppliedLSN(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, primary.FlushForSnapshot(ctx, 2, 0))
 
-		snapLSN, files, unpin, err := primary.PinSnapshot(2)
+		pinID, snapLSN, files, unpin, err := primary.PinSnapshotWithHandle(2)
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), snapLSN)
 		defer unpin()
@@ -2536,7 +2544,7 @@ func TestKVShardResetFromSnapshotRequiresExactAppliedLSN(t *testing.T) {
 			buf := make([]byte, 4096)
 			for _, f := range files {
 				for off := int64(0); off < f.Size; {
-					n, rErr := primary.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					n, rErr := primary.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 					if rErr != nil && !errors.Is(rErr, io.EOF) {
 						require.NoError(t, rErr)
 					}
@@ -2548,7 +2556,7 @@ func TestKVShardResetFromSnapshotRequiresExactAppliedLSN(t *testing.T) {
 						break
 					}
 				}
-				require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+				require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			}
 		}
 
@@ -2681,14 +2689,14 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 		term, lsn, hash, fErr := sh.Fence()
 		require.NoError(t, fErr)
 		require.NoError(t, sh.FlushForSnapshot(ctx, lsn, 0))
-		pinned, files, unpin, pErr := sh.PinSnapshot(lsn)
+		pinID, pinned, files, unpin, pErr := sh.PinSnapshotWithHandle(lsn)
 		require.NoError(t, pErr)
 		require.Equal(t, lsn, pinned)
 
 		require.NoError(t, sh.WipeForInstall())
 		for _, f := range files {
 			for off := int64(0); off < f.Size; {
-				n, rErr := sh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+				n, rErr := sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 				if rErr != nil && !errors.Is(rErr, io.EOF) {
 					require.NoError(t, rErr)
 				}
@@ -2700,7 +2708,7 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 					break
 				}
 			}
-			require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 		}
 		unpin()
 		require.NoError(t, sh.ResetFromSnapshot(term+1, lsn, hash))
@@ -3302,9 +3310,9 @@ func TestKVShardOverlappingPinnedSnapshotReads(t *testing.T) {
 						break
 					}
 				}
-				require.NoError(t, f.FinalizeSnapshotFile(sf.Family, sf.Name))
+				require.NoError(t, f.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum))
 			}
-			require.NoError(t, f.ResetFromSnapshot(1, snapLSN, 0))
+			require.NoError(t, f.ResetFromSnapshot(1, snapLSN, 0x1234))
 			return f, fc
 		}
 
@@ -3872,7 +3880,7 @@ func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
 				_, _, _, err := sh.Fence()
 				require.NoError(t, err)
 				require.NoError(t, sh.FlushForSnapshot(ctx, anchorLSN, 0))
-				pinned, files, unpin, err := sh.PinSnapshot(anchorLSN)
+				pinID, pinned, files, unpin, err := sh.PinSnapshotWithHandle(anchorLSN)
 				require.NoError(t, err)
 				require.Equal(t, anchorLSN, pinned)
 				defer unpin()
@@ -3881,7 +3889,7 @@ func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
 				buf := make([]byte, 4096)
 				for _, f := range files {
 					for off := int64(0); off < f.Size; {
-						n, rErr := sh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+						n, rErr := sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 						if rErr != nil && !errors.Is(rErr, io.EOF) {
 							require.NoError(t, rErr)
 						}
@@ -3893,7 +3901,7 @@ func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
 							break
 						}
 					}
-					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 				}
 				require.NoError(t, sh.ResetFromSnapshot(anchorTerm, anchorLSN, anchorHash))
 				sh.Unfence(anchorTerm)
@@ -4279,7 +4287,7 @@ func TestKVShardApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T) {
 			_, err := srcSh.Table().Set(ctx, kvstore.SetReq{Key: kSnap, Value: []byte("snap-v1")})
 			require.NoError(t, err)
 			require.NoError(t, srcSh.FlushForSnapshot(ctx, 1, 0))
-			pinnedLSN, files, unpin, err := srcSh.PinSnapshot(1)
+			pinID, pinnedLSN, files, unpin, err := srcSh.PinSnapshotWithHandle(1)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), pinnedLSN)
 
@@ -4307,13 +4315,13 @@ func TestKVShardApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T) {
 			buf := make([]byte, 4096)
 			for _, f := range files {
 				if f.Size == 0 {
-					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+					require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 					continue
 				}
 				for off := int64(0); off < f.Size; {
-					n, rErr := srcSh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+					n, rErr := srcSh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 					if rErr != nil && !errors.Is(rErr, io.EOF) {
-						t.Fatalf("ReadSnapshotChunk: %v", rErr)
+						t.Fatalf("ReadSnapshotChunkForPin: %v", rErr)
 					}
 					if n > 0 {
 						require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -4323,7 +4331,7 @@ func TestKVShardApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T) {
 						break
 					}
 				}
-				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+				require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			}
 			unpin()
 
@@ -4967,7 +4975,7 @@ func TestPebbleKVSnapshotterTrailingSlashDir(t *testing.T) {
 	require.Equal(t, "/data/kv", snap.opts.Dir)
 	require.Equal(t, "/data", snap.parentDir())
 	require.Equal(t, "kv", snap.baseName())
-	require.Equal(t, "/data/kv.install.inprogress", snap.markerPath())
+	require.Equal(t, "/data/kv.marker/"+installmarker.FileName, snap.markerPath())
 	require.Equal(t, "/data/kv.init", snap.initDirPath())
 	require.Equal(t, "/data/kv.install", snap.installDirPath())
 	require.Equal(t, "/data/kv.quarantine", snap.quarantineRoot())
@@ -4978,7 +4986,7 @@ func TestPebbleKVSnapshotterTrailingSlashDir(t *testing.T) {
 	marked, err := snap.HasInstallMarker()
 	require.NoError(t, err)
 	require.True(t, marked)
-	_, err = memFS.Stat("/data/kv.install.inprogress")
+	_, err = memFS.Stat("/data/kv.marker/" + installmarker.FileName)
 	require.NoError(t, err)
 	require.NoError(t, snap.RemoveInstallMarker())
 
@@ -4989,7 +4997,7 @@ func TestPebbleKVSnapshotterTrailingSlashDir(t *testing.T) {
 	innerNames, err := memFS.List("/data/kv")
 	require.NoError(t, err)
 	for _, n := range innerNames {
-		require.False(t, strings.HasPrefix(n, ".install") || strings.HasPrefix(n, ".init") || strings.HasPrefix(n, ".quarantine"),
+		require.False(t, strings.HasPrefix(n, ".install") || strings.HasPrefix(n, ".init") || strings.HasPrefix(n, ".quarantine") || strings.HasPrefix(n, ".marker"),
 			"auxiliary path %q must not be placed inside db dir", n)
 	}
 
@@ -5029,7 +5037,7 @@ func TestKVShardAbortSnapshotInstallAfterCommitInstallDoesNotMountUnverifiedDB(t
 		require.NoError(t, err)
 		require.NoError(t, primary.FlushForSnapshot(ctx, 2, 0))
 
-		snapLSN, files, unpin, err := primary.PinSnapshot(2)
+		pinID, snapLSN, files, unpin, err := primary.PinSnapshotWithHandle(2)
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), snapLSN)
 		defer unpin()
@@ -5045,7 +5053,7 @@ func TestKVShardAbortSnapshotInstallAfterCommitInstallDoesNotMountUnverifiedDB(t
 		buf := make([]byte, 4096)
 		for _, f := range files {
 			for off := int64(0); off < f.Size; {
-				n, rErr := primary.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+				n, rErr := primary.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 				if rErr != nil && !errors.Is(rErr, io.EOF) {
 					require.NoError(t, rErr)
 				}
@@ -5057,7 +5065,7 @@ func TestKVShardAbortSnapshotInstallAfterCommitInstallDoesNotMountUnverifiedDB(t
 					break
 				}
 			}
-			require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, follower.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 		}
 
 		// ResetFromSnapshot runs CommitInstall (swapping .install -> opts.Dir /
@@ -5387,7 +5395,7 @@ func TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog(t *testing.T) {
 	emptyEng, err := emptySnap.Open()
 	require.NoError(t, err)
 	defer func() { _ = emptyEng.Close() }()
-	_, files, unpin, err := emptySnap.PinSnapshot(emptyEng, 0)
+	emptyPinID, _, files, unpin, err := emptySnap.PinSnapshotWithHandle(emptyEng, 0)
 	require.NoError(t, err)
 	defer unpin()
 
@@ -5400,14 +5408,14 @@ func TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog(t *testing.T) {
 	for _, f := range files {
 		buf := make([]byte, f.Size)
 		if f.Size > 0 {
-			n, rErr := emptySnap.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+			n, rErr := emptySnap.ReadSnapshotChunkForPin(emptyPinID, f.Family, f.Name, 0, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				require.NoError(t, rErr)
 			}
 			buf = buf[:n]
 		}
 		require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, 0, buf))
-		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
 	sh.Unfence(2)
@@ -5875,4 +5883,669 @@ func TestKVShardCanceledWriteDoesNotStallTailOrSubsequentWrites(t *testing.T) {
 	require.NoError(t, err, "unrelated write after canceled write must not stall waiting on missing Tail LSN")
 	require.GreaterOrEqual(t, primary.CommittedLSN(), uint64(4))
 	require.GreaterOrEqual(t, follower.DurableLSN(), uint64(4))
+}
+
+func TestKVShardVerifyCutAndConcurrentReadsDuringWipe(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+
+		t.Run("VerifyCutRejectsLSNMismatchAndZeroPrefixHashBeforeReset", func(t *testing.T) {
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			pHarness := newKVBackendHarness(t, kind, 9101)
+			primary, pCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9101)), pHarness.newBackend(t), func(c *KVShardConfig) {
+				c.ShardID = 9101
+			})
+			defer func() {
+				_ = primary.Close()
+				_ = pCoord.Close()
+			}()
+
+			k1 := kvTestKey(t, kvstore.KindValue, "ns", "verify-cut-k1")
+			k2 := kvTestKey(t, kvstore.KindValue, "ns", "verify-cut-k2")
+			_, err := primary.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+			require.NoError(t, err)
+			_, err = primary.Table().Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("v2")})
+			require.NoError(t, err)
+
+			snapLSN := primary.CommittedLSN()
+			require.GreaterOrEqual(t, snapLSN, uint64(2))
+			require.NoError(t, primary.FlushForSnapshot(ctx, snapLSN, 0))
+			pinID, pinnedLSN, files, unpin, err := primary.PinSnapshotWithHandle(snapLSN)
+			require.NoError(t, err)
+			defer unpin()
+			require.Equal(t, snapLSN, pinnedLSN)
+
+			fHarness := newKVBackendHarness(t, kind, 9102)
+			follower, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9102)), fHarness.newBackend(t), func(c *KVShardConfig) {
+				c.ShardID = 9102
+			})
+			defer func() {
+				_ = follower.Close()
+				_ = fCoord.Close()
+			}()
+			_, _, _, err = follower.Fence()
+			require.NoError(t, err)
+
+			transfer := func() {
+				require.NoError(t, follower.WipeForInstall())
+				buf := make([]byte, 4096)
+				for _, sf := range files {
+					for off := int64(0); off < sf.Size; {
+						n, rErr := primary.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							require.NoError(t, rErr)
+						}
+						if n > 0 {
+							require.NoError(t, follower.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]))
+							off += int64(n)
+						}
+						if errors.Is(rErr, io.EOF) {
+							break
+						}
+					}
+					require.NoError(t, follower.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum))
+				}
+			}
+
+			// 1. Mismatched snapLSN fails in VerifyCut BEFORE RecShardReset and keeps marker.
+			transfer()
+			err = follower.ResetFromSnapshot(2, pinnedLSN+1, 0x1234)
+			require.Error(t, err)
+			_, hasReset := follower.wal.ShardResetAnchor(9102)
+			require.False(t, hasReset, "RecShardReset must not be appended when VerifyCut fails")
+			marked, mErr := follower.backend.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, marked, "install marker must stay on disk when VerifyCut fails")
+			require.True(t, follower.NeedsCatchup())
+			follower.AbortSnapshotInstall()
+
+			// 2. Zero prefixHash at snapLSN > 0 fails BEFORE RecShardReset and keeps marker.
+			transfer()
+			err = follower.ResetFromSnapshot(2, pinnedLSN, 0)
+			require.ErrorIs(t, err, wal.ErrPrefixHashMismatch)
+			_, hasReset = follower.wal.ShardResetAnchor(9102)
+			require.False(t, hasReset)
+			marked, mErr = follower.backend.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, marked)
+			require.True(t, follower.NeedsCatchup())
+
+			// 3. Valid ResetFromSnapshot succeeds, appends RecShardReset, and clears marker.
+			require.NoError(t, follower.ResetFromSnapshot(2, pinnedLSN, 0x1234))
+			anc, hasReset := follower.wal.ShardResetAnchor(9102)
+			require.True(t, hasReset)
+			require.Equal(t, pinnedLSN, anc.LSN)
+			marked, mErr = follower.backend.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.False(t, marked)
+			require.False(t, follower.NeedsCatchup())
+		})
+
+		t.Run("WipeForInstallFastFailsReadsWithoutBlocking", func(t *testing.T) {
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			shHarness := newKVBackendHarness(t, kind, 9103)
+			sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9103)), shHarness.newBackend(t), func(c *KVShardConfig) {
+				c.ShardID = 9103
+			})
+			defer func() {
+				_ = sh.Close()
+				_ = coord.Close()
+			}()
+
+			k1 := kvTestKey(t, kvstore.KindValue, "ns", "wipe-read-k1")
+			_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+			require.NoError(t, err)
+
+			wipePaused := make(chan struct{})
+			releaseWipe := make(chan struct{})
+			var pauseOnce sync.Once
+			sim.SetPointHook(func(point string) {
+				if point == "shard.install.before_marker" {
+					pauseOnce.Do(func() {
+						close(wipePaused)
+						<-releaseWipe
+					})
+				}
+			})
+			defer sim.SetPointHook(nil)
+
+			wipeDone := make(chan error, 1)
+			go func() {
+				wipeDone <- sh.WipeForInstall()
+			}()
+
+			select {
+			case <-wipePaused:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for KV WipeForInstall pause")
+			}
+
+			readErrCh := make(chan error, 4)
+			for range 4 {
+				go func() {
+					readErrCh <- sh.WithTable(func(tbl *kvengine.Table) error {
+						_, _, gErr := tbl.Get(ctx, k1, nil)
+						return gErr
+					})
+				}()
+			}
+			for range 4 {
+				select {
+				case rErr := <-readErrCh:
+					require.ErrorIs(t, rErr, engine.ErrFenced, "KV read during WipeForInstall must fail fast with ErrFenced")
+				case <-time.After(500 * time.Millisecond):
+					close(releaseWipe)
+					t.Fatal("KV read blocked waiting for WipeForInstall")
+				}
+			}
+
+			close(releaseWipe)
+			require.NoError(t, <-wipeDone)
+		})
+	})
+}
+
+func TestKVShardRunEngineFileSnapshotStoreContract(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9201))
+	coldFS := sim.NewSimFS(sim.NewRand(9202))
+	eng, err := engine.New(
+		engine.WithShardID(9201),
+		engine.WithClock(clk),
+		engine.WithWALStore(walFS),
+		engine.WithColdStore(coldFS),
+		engine.WithKeyTTL(time.Hour),
+		engine.WithArenaBytes(4<<20),
+	)
+	require.NoError(t, err)
+	defer func() { _ = eng.Close() }()
+
+	var store FileSnapshotStore = runEngineSnapshot{Engine: eng}
+	makeRunReq := func(seq byte, key string) record.CreateRecordReq {
+		var id ulid.ULID
+		id[15] = seq
+		return record.CreateRecordReq{
+			ID: id,
+			Meta: record.RecordMeta{
+				ID:   id,
+				Body: []byte(key),
+			},
+			Events: [][]byte{[]byte(`{"name":"` + key + `"}`)},
+		}
+	}
+
+	_, err = eng.CreateRecord(ctx, makeRunReq(1, "s1"))
+	require.NoError(t, err)
+	lsn1 := eng.DurableLSN()
+	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn1, 0))
+
+	pinID1, actual1, files1, unpin1, err := store.PinSnapshotWithHandle(lsn1)
+	require.NoError(t, err)
+	require.NotZero(t, pinID1)
+	require.Equal(t, lsn1, actual1)
+	require.NotEmpty(t, files1)
+
+	_, err = eng.CreateRecord(ctx, makeRunReq(2, "s2"))
+	require.NoError(t, err)
+	lsn2 := eng.DurableLSN()
+	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn2, 0))
+
+	pinID2, actual2, files2, unpin2, err := store.PinSnapshotWithHandle(lsn2)
+	require.NoError(t, err)
+	require.Greater(t, pinID2, pinID1)
+	require.Equal(t, lsn2, actual2)
+	require.Greater(t, len(files2), len(files1))
+
+	// Read from pinID1 while pinID2 is active.
+	buf := make([]byte, 4096)
+	n, err := store.ReadSnapshotChunkForPin(pinID1, SnapshotFamilyBlock, files1[0].Name, 0, buf)
+	require.True(t, err == nil || errors.Is(err, io.EOF))
+	require.Greater(t, n, 0)
+
+	// pinID1 must reject a file that exists only in pinID2.
+	var onlyInPin2 string
+	pin1Set := make(map[string]bool, len(files1))
+	for _, f := range files1 {
+		pin1Set[f.Name] = true
+	}
+	for _, f := range files2 {
+		if !pin1Set[f.Name] {
+			onlyInPin2 = f.Name
+			break
+		}
+	}
+	require.NotEmpty(t, onlyInPin2)
+	_, err = store.ReadSnapshotChunkForPin(pinID1, SnapshotFamilyBlock, onlyInPin2, 0, buf)
+	require.Error(t, err)
+
+	// Unpinning pinID1 invalidates pinID1 while pinID2 stays readable.
+	unpin1()
+	_, err = store.ReadSnapshotChunkForPin(pinID1, SnapshotFamilyBlock, files1[0].Name, 0, buf)
+	require.Error(t, err)
+
+	n, err = store.ReadSnapshotChunkForPin(pinID2, SnapshotFamilyBlock, onlyInPin2, 0, buf)
+	require.True(t, err == nil || errors.Is(err, io.EOF))
+	require.Greater(t, n, 0)
+	unpin2()
+}
+
+// TestKVShardPebbleDecodeErrorLatchesUnhealthy verifies U20: on-disk kvpebble
+// decode/corruption errors (such as a malformed meta record) are classified as
+// shard.ClassFatalStorage and immediately latch KVShard.UnhealthyError().
+func TestKVShardPebbleDecodeErrorLatchesUnhealthy(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9301))
+	pebbleFS := vfs.NewMem()
+	const dbDir = "kv-pebble-decode-err"
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	backend1, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		Dir:           dbDir,
+		FS:            pebbleFS,
+		MemTableBytes: 256 << 10,
+	})
+	require.NoError(t, err)
+	sh1, err := OpenKVShard(KVShardConfig{
+		ShardID: 9301,
+		Clock:   clk,
+		WALCoord: wc,
+		Backend: backend1,
+	})
+	require.NoError(t, err)
+
+	k := kvTestKey(t, kvstore.KindValue, "decode-err", "k1")
+	_, err = sh1.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("valid-value")})
+	require.NoError(t, err)
+	require.NoError(t, sh1.FlushForSnapshot(ctx, sh1.AppliedLSN(), 0))
+	require.NoError(t, sh1.Close())
+
+	// Corrupt the physical meta record (suffix 0x00, excluding \xffapplied-lsn)
+	// directly in Pebble so kvpebble returns errBadMeta on Get.
+	db, err := pebble.Open(dbDir, &pebble.Options{FS: pebbleFS, DisableWAL: true})
+	require.NoError(t, err)
+	iter, err := db.NewIter(nil)
+	require.NoError(t, err)
+	corrupted := false
+	for iter.First(); iter.Valid(); iter.Next() {
+		rawKey := bytes.Clone(iter.Key())
+		if len(rawKey) > 0 && rawKey[0] != 0xff && rawKey[len(rawKey)-1] == 0x00 {
+			require.NoError(t, db.Set(rawKey, []byte{0xde, 0xad, 0xbe}, pebble.NoSync))
+			corrupted = true
+			break
+		}
+	}
+	require.NoError(t, iter.Close())
+	require.True(t, corrupted, "must locate physical KV meta key in Pebble")
+	require.NoError(t, db.Flush())
+	require.NoError(t, db.Close())
+
+	// Reopen KVShard and read the corrupted key -> must fail AND latch UnhealthyError.
+	backend2, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		Dir:           dbDir,
+		FS:            pebbleFS,
+		MemTableBytes: 256 << 10,
+	})
+	require.NoError(t, err)
+	sh2, err := OpenKVShard(KVShardConfig{
+		ShardID:  9301,
+		Clock:    clk,
+		WALCoord: wc,
+		Backend:  backend2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = sh2.Close() }()
+
+	_, _, getErr := sh2.Table().Get(ctx, k, nil)
+	require.Error(t, getErr, "reading malformed meta record from Pebble must error")
+	require.Contains(t, getErr.Error(), "malformed meta record")
+	require.Error(t, sh2.UnhealthyError(), "kvpebble decode error must latch KVShard.UnhealthyError() as ClassFatalStorage")
+}
+
+type countingApplyKVEngine struct {
+	kvengine.Engine
+	applyCalls *atomic.Int64
+	totalMuts  *atomic.Int64
+}
+
+func (e *countingApplyKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
+	e.applyCalls.Add(1)
+	e.totalMuts.Add(int64(len(muts)))
+	return e.Engine.Apply(muts, lsn)
+}
+
+type countingApplyKVBackend struct {
+	KVSnapshotEngine
+	applyCalls atomic.Int64
+	totalMuts  atomic.Int64
+}
+
+func (b *countingApplyKVBackend) Open() (kvengine.Engine, error) {
+	eng, err := b.KVSnapshotEngine.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &countingApplyKVEngine{
+		Engine:     eng,
+		applyCalls: &b.applyCalls,
+		totalMuts:  &b.totalMuts,
+	}, nil
+}
+
+// TestKVShardRuntimePebbleBatchCoalescing verifies C6: burst writes flowing
+// through KVShard + shard.Runtime coalesce multiple committed WAL records
+// into fewer Pebble batches (records/batch > 1).
+func TestKVShardRuntimePebbleBatchCoalescing(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9311))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	pebBackend, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		Dir:           "kv-pebble-coalesce",
+		FS:            vfs.NewMem(),
+		MemTableBytes: 2 << 20,
+	})
+	require.NoError(t, err)
+	counting := &countingApplyKVBackend{KVSnapshotEngine: pebBackend}
+
+	sh, err := OpenKVShard(KVShardConfig{
+		ShardID:          9311,
+		Clock:            clk,
+		WALCoord:         wc,
+		Backend:          counting,
+		CommitTracking:   true,
+		DeferEngineApply: true,
+		OverlayBytes:     8 << 20,
+		ApplyBatchBytes:  4 << 20,
+	})
+	require.NoError(t, err)
+	defer func() { _ = sh.Close() }()
+
+	sh.SetTerm(1)
+	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		sh.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+	sh.Unfence(1)
+
+	// Stage and commit a burst of 64 distinct keys while wal.ckpt persistence
+	// has not yet fired, so records accumulate in the committed overlay.
+	const numKeys = 64
+	keys := make([]kvstore.Key, numKeys)
+	for i := range numKeys {
+		keys[i] = kvTestKey(t, kvstore.KindValue, "coalesce", fmt.Sprintf("k-%03d", i))
+		_, setErr := sh.Table().Set(ctx, kvstore.SetReq{
+			Key:   keys[i],
+			Value: []byte(fmt.Sprintf("val-%03d", i)),
+		})
+		require.NoError(t, setErr)
+	}
+	require.Zero(t, counting.applyCalls.Load(), "deferred apply must not apply before commit is persisted")
+
+	// Persist commit point and drain through shard.Runtime's applier.
+	require.NoError(t, sh.PersistAndApplyCommitted())
+	require.Equal(t, uint64(numKeys), sh.EngineAppliedLSN())
+
+	batches := counting.applyCalls.Load()
+	muts := counting.totalMuts.Load()
+	require.Greater(t, batches, int64(0), "expected at least one Pebble Apply batch")
+	require.Equal(t, int64(numKeys), muts, "all %d mutations must apply", numKeys)
+	recordsPerBatch := float64(muts) / float64(batches)
+	require.Greater(t, recordsPerBatch, 1.0,
+		"KVShard + shard.Runtime must coalesce burst writes into multi-record Pebble batches (got %.2f records/batch: %d muts / %d batches)",
+		recordsPerBatch, muts, batches)
+
+	// Verify every key is durably readable after overlay drain.
+	for i, k := range keys {
+		_, got, getErr := sh.Table().Get(ctx, k, nil)
+		require.NoError(t, getErr)
+		require.Equal(t, fmt.Sprintf("val-%03d", i), string(got))
+	}
+}
+
+// TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime verifies B3: foreground
+// Queue Table operations (waitOverlayOutcome) MUST route apply through
+// shard.Runtime (via runtimeApplyDriver.driveRuntimeApplyOnce), advancing
+// Runtime.Watermarks().A and emitting Runtime apply trace events rather than
+// bypassing shard.Runtime via direct Table.drainCommittedLocked.
+func TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9321))
+	coldFS := sim.NewSimFS(sim.NewRand(9322))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
+	coldStore, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 4 << 10,
+		MaxStagingBytes:       64 << 10,
+	})
+	require.NoError(t, err)
+
+	// DeferApply=false disables the background applier goroutine so ONLY
+	// Table.waitOverlayOutcome -> runtimeApplyDriver can drive shard.Runtime apply.
+	qs, err := OpenQueueShard(QueueShardConfig{
+		ShardID:                 9321,
+		VShard:                  coldqueue.VShardID(9321),
+		Clock:                   clk,
+		WALCoord:                wc,
+		ColdStore:               coldStore,
+		ColdIndex:               queueengine.NewMemColdIndex(),
+		DeferApply:              false,
+		CommitTracking:          false,
+		OverlayBytes:            2 << 20,
+		MaxKHot:                 16,
+		MinKHot:                 8,
+		L0SlotMaxBytes:          1024,
+		DefaultProvisionalTTLMS: 2000,
+		DefaultLeaseTTLMS:       5000,
+	})
+	require.NoError(t, err)
+	defer func() { _ = qs.Close() }()
+
+	var runtimeApplyEvents atomic.Int32
+	qs.Runtime().SetTraceSink(func(ev shard.TraceEvent) {
+		switch ev.Action {
+		case "ApplyCompleteHead", "ApplyCompleteBatch":
+			runtimeApplyEvents.Add(1)
+		}
+	})
+	defer qs.Runtime().SetTraceSink(nil)
+
+	ptr := queueTestPtr(1, 1, 9321)
+	var gid [16]byte
+	gid[15] = 1
+	resp, err := qs.Table().Enqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("b3-route-item"),
+		AtMS:    clk.NowMS(),
+		Payload: []byte("b3-payload"),
+	})
+	require.NoError(t, err)
+	require.Greater(t, resp.LSN, uint64(0))
+
+	// If waitOverlayOutcome bypassed runtimeApplyDriver and called
+	// drainCommittedLocked directly, Runtime.Watermarks().A would remain 0 and
+	// zero Runtime apply trace events would be emitted!
+	require.Equal(t, resp.LSN, qs.Runtime().Watermarks().A,
+		"waitOverlayOutcome must advance shard.Runtime applied watermark via runtimeApplyDriver")
+	require.GreaterOrEqual(t, runtimeApplyEvents.Load(), int32(1),
+		"waitOverlayOutcome must route apply through shard.Runtime and emit ApplyComplete* trace events")
+}
+
+type twoPhasePinSpyBackend struct {
+	*PebbleKVSnapshotter
+
+	beginCalls    atomic.Int32
+	finishCalls   atomic.Int32
+	abortCalls    atomic.Int32
+	onePhaseCalls atomic.Int32
+
+	finishEntered chan struct{}
+	finishRelease chan struct{}
+	finishOnce    sync.Once
+	finishErr     atomic.Pointer[error]
+}
+
+var _ TwoPhaseKVSnapshotEngine = (*twoPhasePinSpyBackend)(nil)
+
+func (b *twoPhasePinSpyBackend) PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	b.onePhaseCalls.Add(1)
+	return b.PebbleKVSnapshotter.PinSnapshotWithHandle(eng, minSnapLSN)
+}
+
+func (b *twoPhasePinSpyBackend) BeginPinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, error) {
+	b.beginCalls.Add(1)
+	return b.PebbleKVSnapshotter.BeginPinSnapshot(eng, minSnapLSN)
+}
+
+func (b *twoPhasePinSpyBackend) FinishPinSnapshot(pinID uint64) ([]SnapshotFile, func(), error) {
+	b.finishCalls.Add(1)
+	if b.finishEntered != nil {
+		b.finishOnce.Do(func() {
+			close(b.finishEntered)
+			<-b.finishRelease
+		})
+	}
+	if errPtr := b.finishErr.Load(); errPtr != nil && *errPtr != nil {
+		return nil, nil, *errPtr
+	}
+	return b.PebbleKVSnapshotter.FinishPinSnapshot(pinID)
+}
+
+func (b *twoPhasePinSpyBackend) AbortPendingPin(pinID uint64) {
+	b.abortCalls.Add(1)
+	b.PebbleKVSnapshotter.AbortPendingPin(pinID)
+}
+
+func TestKVShardPebblePinSnapshotUsesTwoPhaseOffLock(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(7741)
+
+	walFS := sim.NewSimFS(rng.Derive("wal"))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	t.Cleanup(func() { _ = wc.Close() })
+
+	memFS := vfs.NewMem()
+	snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		Dir:           "/data/kv",
+		FS:            memFS,
+		MemTableBytes: 256 << 10,
+	})
+	require.NoError(t, err)
+
+	spy := &twoPhasePinSpyBackend{
+		PebbleKVSnapshotter: snap,
+		finishEntered:       make(chan struct{}),
+		finishRelease:       make(chan struct{}),
+	}
+
+	kv, err := OpenKVShard(KVShardConfig{
+		ShardID:  kvTestShard,
+		Clock:    clk,
+		WALCoord: wc,
+		WAL:      w,
+		Backend:  spy,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kv.Close() })
+
+	k1 := kvTestKey(t, kvstore.KindValue, "ns", "k1")
+	require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+		_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+		return setErr
+	}))
+	require.NoError(t, kv.FlushForSnapshot(ctx, 1, 0))
+
+	type pinResult struct {
+		pinID     uint64
+		pinnedLSN uint64
+		files     []SnapshotFile
+		unpin     func()
+		err       error
+	}
+	resCh := make(chan pinResult, 1)
+	go func() {
+		pinID, pinnedLSN, files, unpin, pErr := kv.PinSnapshotWithHandle(1)
+		resCh <- pinResult{pinID: pinID, pinnedLSN: pinnedLSN, files: files, unpin: unpin, err: pErr}
+	}()
+
+	select {
+	case <-spy.finishEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for FinishPinSnapshot")
+	}
+
+	// While FinishPinSnapshot is running, WithEnginePinned, WithReclaim, and
+	// foreground writes must all be completely unblocked.
+	offLockDone := make(chan struct{})
+	go func() {
+		defer close(offLockDone)
+		kv.rt.PauseAndDrainOps()
+		kv.rt.ResumeOps()
+		require.NoError(t, kv.rt.WithReclaim(func() error { return nil }))
+		k2 := kvTestKey(t, kvstore.KindValue, "ns", "k2")
+		require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+			_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("v2"), TTL: time.Hour})
+			return setErr
+		}))
+	}()
+	select {
+	case <-offLockDone:
+	case <-time.After(5 * time.Second):
+		close(spy.finishRelease)
+		t.Fatal("PauseAndDrainOps/WithReclaim/writes blocked while FinishPinSnapshot ran")
+	}
+
+	close(spy.finishRelease)
+	res := <-resCh
+	require.NoError(t, res.err)
+	require.NotZero(t, res.pinID)
+	require.GreaterOrEqual(t, res.pinnedLSN, uint64(1))
+	require.NotEmpty(t, res.files)
+	require.NotNil(t, res.unpin)
+	res.unpin()
+
+	require.Equal(t, int32(1), spy.beginCalls.Load(), "must call BeginPinSnapshot")
+	require.Equal(t, int32(1), spy.finishCalls.Load(), "must call FinishPinSnapshot")
+	require.Zero(t, spy.onePhaseCalls.Load(), "must not fall back to single-phase PinSnapshotWithHandle")
+
+	// Verify FinishPinSnapshot error calls AbortPendingPin, cleans up checkpoint
+	// dirs, and releases the WAL pin.
+	appliedBeforeErr := kv.AppliedLSN()
+	wc.UpdateCheckpoint(kvTestShard, appliedBeforeErr+10)
+	injectedErr := errors.New("injected finish pin error")
+	spy.finishErr.Store(&injectedErr)
+	_, _, _, _, err = kv.PinSnapshotWithHandle(1)
+	require.ErrorIs(t, err, injectedErr)
+	require.Equal(t, int32(1), spy.abortCalls.Load(), "FinishPinSnapshot failure must call AbortPendingPin")
+
+	entries, err := memFS.List("/data")
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.False(t, strings.Contains(entry, ".ckpt-"), "unexpected leftover checkpoint dir after FinishPinSnapshot abort: %s", entry)
+	}
+	safeLSN, registered := wc.EffectiveSafeLSN(kvTestShard)
+	require.True(t, registered)
+	require.Equal(t, appliedBeforeErr+10, safeLSN, "WAL pin must be released on FinishPinSnapshot failure")
 }

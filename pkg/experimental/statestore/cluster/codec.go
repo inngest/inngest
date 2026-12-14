@@ -570,7 +570,7 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 
 // EncodeCatchupStartResp encodes a CatchupStartRespMsg.
 func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
-	hint := 76 + len(m.EngineTag) + len(m.IdemSnapshot) + len(m.ErrMsg)
+	hint := 76 + len(m.EngineTag) + len(m.ErrMsg)
 	for i := range m.DeltaRecords {
 		hint += 33 + len(m.DeltaRecords[i].Payload)
 	}
@@ -587,10 +587,10 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 		w.putUint32(blk.BlockID)
 		w.putString(blk.Filename)
 		w.putInt64(blk.Size)
+		w.putUint32(blk.Checksum)
 		w.putBool(blk.IsJumbo)
 		w.putUint32(blk.BlockEpoch)
 	}
-	w.putBytes(m.IdemSnapshot)
 	w.putString(m.ErrMsg)
 	w.putBool(m.DeltaMode)
 	w.putUint32(uint32(len(m.DeltaRecords)))
@@ -602,6 +602,7 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 		for _, seg := range m.AuxSegments {
 			w.putString(seg.Filename)
 			w.putInt64(seg.Size)
+			w.putUint32(seg.Checksum)
 			w.putString(seg.Kind)
 			w.putUint64(seg.SegID)
 		}
@@ -642,7 +643,7 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 	if err != nil {
 		return m, err
 	}
-	if uint64(numBlocks) > uint64(r.remaining()/21+1) {
+	if uint64(numBlocks) > uint64(r.remaining()/25+1) {
 		return m, fmt.Errorf("%w: implausible block count %d", ErrInvalidMessage, numBlocks)
 	}
 	if numBlocks > 0 {
@@ -658,6 +659,9 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 			if blk.Size, err = r.getInt64(); err != nil {
 				return m, err
 			}
+			if blk.Checksum, err = r.getUint32(); err != nil {
+				return m, err
+			}
 			if blk.IsJumbo, err = r.getBool(); err != nil {
 				return m, err
 			}
@@ -666,9 +670,6 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 			}
 			m.ColdBlocks[i] = blk
 		}
-	}
-	if m.IdemSnapshot, err = r.getBytes(); err != nil {
-		return m, err
 	}
 	if m.ErrMsg, err = r.getString(); err != nil {
 		return m, err
@@ -700,7 +701,7 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 		if err != nil {
 			return m, err
 		}
-		if uint64(numAux) > uint64(r.remaining()/24+1) {
+		if uint64(numAux) > uint64(r.remaining()/28+1) {
 			return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
 		}
 		if numAux > 0 {
@@ -711,6 +712,9 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 					return m, err
 				}
 				if seg.Size, err = r.getInt64(); err != nil {
+					return m, err
+				}
+				if seg.Checksum, err = r.getUint32(); err != nil {
 					return m, err
 				}
 				if seg.Kind, err = r.getString(); err != nil {

@@ -16,6 +16,8 @@ type runEngineSnapshot struct {
 	*engine.Engine
 }
 
+var _ FileSnapshotStore = runEngineSnapshot{}
+
 func (s runEngineSnapshot) SnapshotEngineTag() string {
 	return runEngineSnapshotTag
 }
@@ -24,26 +26,27 @@ func (s runEngineSnapshot) FlushForSnapshot(ctx context.Context, snapLSN uint64,
 	return s.FlushDirtyForSnapshot(ctx, snapLSN, maxBytesPerSec)
 }
 
-func (s runEngineSnapshot) PinSnapshot(snapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (s runEngineSnapshot) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	snap, err := s.PinCatchupSnapshotUpTo(snapLSN)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	files := make([]SnapshotFile, 0, len(snap.ColdBlocks))
 	for _, b := range snap.ColdBlocks {
 		files = append(files, SnapshotFile{
-			Family: SnapshotFamilyBlock,
-			Name:   b.Filename,
-			Size:   b.Size,
+			Family:   SnapshotFamilyBlock,
+			Name:     b.Filename,
+			Size:     b.Size,
+			Checksum: snap.Checksums[b.Filename],
 		})
 	}
-	return snapLSN, files, snap.Unpin, nil
+	return snap.PinID, snapLSN, files, snap.Unpin, nil
 }
 
-func (s runEngineSnapshot) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+func (s runEngineSnapshot) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	switch family {
 	case SnapshotFamilyBlock:
-		return s.ReadColdBlockChunk(name, off, buf)
+		return s.Engine.ReadSnapshotChunkForPin(pinID, name, off, buf)
 	}
 	return 0, fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }
@@ -60,10 +63,10 @@ func (s runEngineSnapshot) WriteSnapshotChunk(family SnapshotFileFamily, name st
 	return fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }
 
-func (s runEngineSnapshot) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+func (s runEngineSnapshot) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	switch family {
 	case SnapshotFamilyBlock:
-		return s.FinalizeColdBlock(name)
+		return s.FinalizeColdBlockWithChecksum(name, expectedChecksum)
 	}
 	return fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }

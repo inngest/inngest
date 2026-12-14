@@ -13,12 +13,8 @@ import (
 var clusterApplyPurityAllow = map[string]string{
 	"clock * f.clock.MonoNow()":                            "times the apply for the follower latency metric",
 	"clock Follower.recordDivergenceLocked f.clock.Now()":  "timestamps rate-limited divergence warning logs",
-	"clock IdemStore.quarantineSnapLocked s.clock.Now()":   "names the quarantined idem.snap file",
-	"clock IdemStore.quarantinePebbleLocked s.clock.Now()": "names the quarantined idem-pebble directory",
 	"clock idemPebbleBackend.clockTimes p.clock.MonoNow()": "timestamps rate-limited Pebble background warning logs",
 	"clock idemPebbleBackend.clockTimes p.clock.Now()":     "timestamps rate-limited Pebble background warning logs",
-	// Snapshot instance IDs are node-local cache tokens, not replicated state.
-	"random nextSnapshotInstanceID rand.Read(b[:])": "generates a node-local snapshot cache token",
 }
 
 // TestApplyPurityIdemAndFollower checks that the apply and replay paths of
@@ -32,6 +28,7 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 			"IdemStore.ApplyReplicated",
 			"IdemStore.ApplyReplicatedWithCommit",
 			"IdemStore.applyRecordMemory",
+			"idemShardEngine.applyBatch",
 			"IdemStore.RebuildFromWAL",
 			"IdemStore.RebuildFromWALAll",
 			"IdemStore.Restore",
@@ -40,6 +37,7 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 		},
 		Files: []string{
 			"idem_shard.go",
+			"idem_shard_adapter.go",
 			"idem_pebble.go",
 			"follower.go",
 		},

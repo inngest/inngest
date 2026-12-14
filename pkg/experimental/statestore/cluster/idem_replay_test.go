@@ -88,7 +88,8 @@ func TestIdemReplayLinksNewestCommittedVersion(t *testing.T) {
 		_ = f2.Close()
 		_ = coord2.Close()
 	}()
-	require.Equal(t, uint64(8), f2.AppliedLSN())
+	require.Equal(t, uint64(8), f2.DurableLSN())
+	require.Equal(t, uint64(5), f2.AppliedLSN())
 	require.Equal(t, uint64(5), f2.CommittedLSN())
 	f2.Unfence(1)
 	require.NoError(t, f2.ReclaimWAL())
@@ -152,7 +153,7 @@ func TestIdemCloseWaitsForReclaimWAL(t *testing.T) {
 		go func() { closeDone <- f.Close() }()
 		deadline := time.Now().Add(200 * time.Millisecond)
 		for time.Now().Before(deadline) {
-			if f.closed.Load() {
+			if f.rt.Closed() {
 				closedDuringWrite = true
 				return
 			}
@@ -242,7 +243,8 @@ func TestIdemReplayKeepsVersionsAboveCommitPoint(t *testing.T) {
 		_ = f2.Close()
 		_ = coord2.Close()
 	}()
-	require.Equal(t, uint64(6), f2.AppliedLSN())
+	require.Equal(t, uint64(6), f2.DurableLSN())
+	require.Equal(t, f2.CommittedLSN(), f2.AppliedLSN())
 	require.Less(t, f2.CommittedLSN(), uint64(2))
 	f2.Unfence(1)
 	f2.SetCommittedLSN(3)

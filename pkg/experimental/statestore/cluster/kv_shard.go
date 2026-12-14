@@ -13,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
@@ -223,7 +224,6 @@ var (
 	_ deferredApplyShard          = (*KVShard)(nil)
 	_ io.Closer                   = (*KVShard)(nil)
 	_ FileSnapshotStore           = (*KVShard)(nil)
-	_ PinnedSnapshotStore         = (*KVShard)(nil)
 	_ ReusableSnapshotStore       = (*KVShard)(nil)
 	_ kvengine.Log                = (*kvShardLog)(nil)
 )
@@ -339,8 +339,12 @@ func (s *KVShard) Table() *kvengine.Table { return s.engAdapter.tbl.Load() }
 
 // WithTable runs fn against the shard's active kvengine.Table while pinning the
 // underlying engine open so concurrent snapshot installs or Close wait for fn
-// to return before closing the engine.
+// to return before closing the engine.  While WipeForInstall is active, reads
+// fail immediately with a transient error without waiting for the wipe.
 func (s *KVShard) WithTable(fn func(tbl *kvengine.Table) error) error {
+	if s.rt.Wiping() {
+		return fmt.Errorf("%w: %w", engine.ErrFenced, shard.ErrFenced)
+	}
 	err := s.rt.WithEngine(func(shard.Engine) error {
 		tbl := s.engAdapter.tbl.Load()
 		if tbl == nil || s.engAdapter.rawEngine() == nil {
@@ -1006,6 +1010,9 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
+	if s.rt.Wiping() {
+		return fmt.Errorf("%w: %w", engine.ErrFenced, shard.ErrFenced)
+	}
 	if err := s.rt.UnhealthyError(); err != nil {
 		return err
 	}
@@ -1058,25 +1065,16 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	return ctx.Err()
 }
 
-// PinSnapshot creates and pins a committed point-in-time snapshot of the
-// engine at actualSnapLSN >= minSnapLSN and pins the shared WAL at
-// actualSnapLSN+1 until unpin is called.
-func (s *KVShard) PinSnapshot(minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
-	_, pinnedLSN, files, unpin, err := s.pinSnapshot(minSnapLSN, false)
-	return pinnedLSN, files, unpin, err
-}
-
 // PinSnapshotWithHandle creates and pins a committed point-in-time snapshot of
-// the engine at actualSnapLSN >= minSnapLSN and returns an opaque pinID bound
-// to that snapshot along with the actual snapshot LSN, files, and an idempotent
-// unpin function.
+// the engine at actualSnapLSN >= minSnapLSN, pins the shared WAL at
+// actualSnapLSN+1, and returns an opaque pinID bound to that snapshot along
+// with the actual snapshot LSN, files, and an idempotent unpin function.
 func (s *KVShard) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
-	return s.pinSnapshot(minSnapLSN, true)
-}
-
-func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint64, []SnapshotFile, func(), error) {
 	if s.rt.Closed() {
 		return 0, 0, nil, nil, engine.ErrEngineClosed
+	}
+	if s.rt.Wiping() {
+		return 0, 0, nil, nil, fmt.Errorf("%w: %w", engine.ErrFenced, shard.ErrFenced)
 	}
 	if minSnapLSN > 0 && s.rt.CommitTracking() && s.rt.CommittedLSN() < minSnapLSN {
 		return 0, 0, nil, nil, fmt.Errorf("%w: kv committed lsn %d < snap lsn %d", ErrCatchupAborted, s.rt.CommittedLSN(), minSnapLSN)
@@ -1090,6 +1088,8 @@ func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint6
 		}
 	}
 
+	twoPhase, isTwoPhase := s.backend.(TwoPhaseKVSnapshotEngine)
+
 	var (
 		pinID     uint64
 		pinnedLSN uint64
@@ -1098,15 +1098,17 @@ func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint6
 		walUnpin  func()
 	)
 	pinErr := s.rt.WithEnginePinned(true, func(shard.Engine) error {
-		return s.rt.WithReclaim(func() error {
-			s.rt.PauseAndDrainApply()
-			defer s.rt.ResumeApply()
-
-			eng := s.engAdapter.rawEngine()
+		var (
+			eng           kvengine.Engine
+			actualSnapLSN uint64
+			preWalUnpin   func()
+		)
+		if err := s.rt.WithReclaim(func() error {
+			eng = s.engAdapter.rawEngine()
 			if eng == nil {
 				return engine.ErrEngineClosed
 			}
-			actualSnapLSN := eng.AppliedLSN()
+			actualSnapLSN = eng.AppliedLSN()
 			if actualSnapLSN < minSnapLSN {
 				return fmt.Errorf("%w: kv engine applied lsn %d < min snap lsn %d", ErrCatchupAborted, actualSnapLSN, minSnapLSN)
 			}
@@ -1114,43 +1116,93 @@ func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint6
 				return fmt.Errorf("%w: kv engine applied lsn %d exceeds committed lsn %d", ErrCatchupAborted, actualSnapLSN, s.rt.CommittedLSN())
 			}
 
-			var err error
-			if withHandle {
-				if pb, ok := s.backend.(PinnedKVSnapshotEngine); ok {
-					pinID, pinnedLSN, files, unpin, err = pb.PinSnapshotWithHandle(eng, actualSnapLSN)
-				} else {
-					pinnedLSN, files, unpin, err = s.backend.PinSnapshot(eng, actualSnapLSN)
-				}
-			} else {
-				pinnedLSN, files, unpin, err = s.backend.PinSnapshot(eng, actualSnapLSN)
+			// Pin the WAL conservatively at actualSnapLSN+1 (even when 0,
+			// pinning LSN 1) BEFORE releasing reclaimMu so concurrent WAL
+			// reclamation cannot drop tail records while the backend
+			// checkpoints and computes SST CRC32C checksums off-lock.
+			prePinLSN := actualSnapLSN + 1
+			if actualSnapLSN == math.MaxUint64 {
+				prePinLSN = math.MaxUint64
 			}
-			if err != nil {
-				s.rt.RecordReadError(err)
-				return err
-			}
-			if pinnedLSN < minSnapLSN {
-				unpin()
-				return fmt.Errorf("%w: kv pinned snapshot lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
-			}
-			if s.rt.CommitTracking() && pinnedLSN > s.rt.CommittedLSN() {
-				unpin()
-				return fmt.Errorf("%w: kv pinned snapshot lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, s.rt.CommittedLSN())
-			}
-
-			// Pin the WAL at pinnedLSN+1 so concurrent WAL reclamation cannot drop
-			// tail records needed by the follower after snapshot restore.
-			if pinnedLSN > 0 {
-				pinLSN := pinnedLSN + 1
-				if pinnedLSN == math.MaxUint64 {
-					pinLSN = math.MaxUint64
-				}
-				walUnpin = s.rt.PinWAL(pinLSN)
-			}
+			preWalUnpin = s.rt.PinWAL(prePinLSN)
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+
+		// Only non-Pebble backends (such as MemKVSnapshotter, which scans
+		// MemEngine maps without an engine-internal apply lock) need apply
+		// paused during PinSnapshotWithHandle. PebbleKVSnapshotter uses
+		// kvpebble.Engine.Checkpoint, which holds its own applyMu strictly
+		// across the brief hard-link step and checksums SSTs off-lock via
+		// TwoPhaseKVSnapshotEngine.
+		if _, isPebble := eng.(*kvpebble.Engine); !isPebble {
+			s.rt.PauseAndDrainApply()
+			defer s.rt.ResumeApply()
+		}
+
+		var err error
+		if isTwoPhase {
+			pinID, pinnedLSN, err = twoPhase.BeginPinSnapshot(eng, actualSnapLSN)
+		} else {
+			pinID, pinnedLSN, files, unpin, err = s.backend.PinSnapshotWithHandle(eng, actualSnapLSN)
+		}
+		if err != nil {
+			preWalUnpin()
+			if errors.Is(err, pebblesnap.ErrClosed) {
+				return engine.ErrEngineClosed
+			}
+			s.rt.RecordReadError(err)
+			return err
+		}
+		abortPin := func() {
+			if isTwoPhase {
+				twoPhase.AbortPendingPin(pinID)
+			} else if unpin != nil {
+				unpin()
+			}
+		}
+		if pinnedLSN < minSnapLSN {
+			abortPin()
+			preWalUnpin()
+			return fmt.Errorf("%w: kv pinned snapshot lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
+		}
+		if s.rt.CommitTracking() && pinnedLSN > s.rt.CommittedLSN() {
+			abortPin()
+			preWalUnpin()
+			return fmt.Errorf("%w: kv pinned snapshot lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, s.rt.CommittedLSN())
+		}
+
+		if pinnedLSN > actualSnapLSN {
+			pinLSN := pinnedLSN + 1
+			if pinnedLSN == math.MaxUint64 {
+				pinLSN = math.MaxUint64
+			}
+			walUnpin = s.rt.PinWAL(pinLSN)
+			preWalUnpin()
+		} else {
+			walUnpin = preWalUnpin
+		}
+		return nil
 	})
 	if pinErr != nil {
 		return 0, 0, nil, nil, mapKVShardErr(pinErr)
+	}
+
+	if isTwoPhase {
+		var finishErr error
+		files, unpin, finishErr = twoPhase.FinishPinSnapshot(pinID)
+		if finishErr != nil {
+			twoPhase.AbortPendingPin(pinID)
+			if walUnpin != nil {
+				walUnpin()
+			}
+			if errors.Is(finishErr, pebblesnap.ErrClosed) {
+				return 0, 0, nil, nil, engine.ErrEngineClosed
+			}
+			s.rt.RecordReadError(finishErr)
+			return 0, 0, nil, nil, mapKVShardErr(finishErr)
+		}
 	}
 
 	var once sync.Once
@@ -1168,33 +1220,13 @@ func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint6
 	return pinID, pinnedLSN, files, combinedUnpin, nil
 }
 
-// ReadSnapshotChunk reads a chunk from a pinned snapshot file.
-func (s *KVShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	if s.rt.Closed() {
-		return 0, engine.ErrEngineClosed
-	}
-	n, err := s.backend.ReadSnapshotChunk(family, name, off, buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		s.rt.RecordReadError(err)
-	}
-	return n, err
-}
-
 // ReadSnapshotChunkForPin reads a chunk from a file belonging to the exact
 // snapshot identified by pinID.
 func (s *KVShard) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	if s.rt.Closed() {
 		return 0, engine.ErrEngineClosed
 	}
-	var (
-		n   int
-		err error
-	)
-	if pb, ok := s.backend.(PinnedKVSnapshotEngine); ok {
-		n, err = pb.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
-	} else {
-		n, err = s.backend.ReadSnapshotChunk(family, name, off, buf)
-	}
+	n, err := s.backend.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
 	if err != nil && !errors.Is(err, io.EOF) {
 		s.rt.RecordReadError(err)
 	}
@@ -1218,15 +1250,16 @@ func (s *KVShard) WriteSnapshotChunk(family SnapshotFileFamily, name string, off
 	return s.backend.WriteSnapshotChunk(family, name, off, data)
 }
 
-// FinalizeSnapshotFile durably finalizes one snapshot file during install.
-func (s *KVShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+// FinalizeSnapshotFile unconditionally verifies the Castagnoli CRC32C against
+// expectedChecksum and durably finalizes one snapshot file during install.
+func (s *KVShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	if s.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
 	if !s.rt.Installing() {
 		return errors.New("cluster: kv snapshot install is not active")
 	}
-	return s.backend.FinalizeSnapshotFile(family, name)
+	return s.backend.FinalizeSnapshotFile(family, name, expectedChecksum)
 }
 
 // SnapshotInstanceID returns the backing engine's opaque snapshot instance ID
@@ -1559,6 +1592,7 @@ type kvShardEngine struct {
 
 	mu                sync.Mutex
 	rawEng            kvengine.Engine
+	rawEngPtr         atomic.Pointer[kvengine.Engine]
 	pendingInstallEng kvengine.Engine
 	activeLog         *kvShardLog
 	tbl               atomic.Pointer[kvengine.Table]
@@ -1573,14 +1607,26 @@ var (
 	_ shard.QuarantineMarkerStore   = (*kvShardEngine)(nil)
 	_ shard.BackgroundErrorChecker  = (*kvShardEngine)(nil)
 	_ shard.SnapshotInstallVerifier = (*kvShardEngine)(nil)
+	_ shard.SnapshotCutVerifier     = (*kvShardEngine)(nil)
 	_ shard.SnapshotInstallAborter  = (*kvShardEngine)(nil)
 )
 
 func (e *kvShardEngine) rawEngine() kvengine.Engine {
-	e.mu.Lock()
-	eng := e.rawEng
-	e.mu.Unlock()
-	return eng
+	if p := e.rawEngPtr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (e *kvShardEngine) storeRawEngineLocked(rawEng kvengine.Engine) {
+	e.rawEng = rawEng
+	e.shard.eng = rawEng
+	if rawEng != nil {
+		eng := rawEng
+		e.rawEngPtr.Store(&eng)
+	} else {
+		e.rawEngPtr.Store(nil)
+	}
 }
 
 func (e *kvShardEngine) newTable(rawEng kvengine.Engine) (*kvengine.Table, *kvShardLog, shard.Staging, error) {
@@ -1613,8 +1659,7 @@ func (e *kvShardEngine) installEngine(rawEng kvengine.Engine, tbl *kvengine.Tabl
 		e.activeLog.retired.Store(true)
 	}
 	e.activeLog = log
-	e.rawEng = rawEng
-	e.shard.eng = rawEng
+	e.storeRawEngineLocked(rawEng)
 	if staging != nil {
 		st := staging
 		e.stagingPtr.Store(&st)
@@ -1655,8 +1700,7 @@ func (e *kvShardEngine) closePendingInstallEngine() {
 		e.activeLog.retired.Store(true)
 		e.activeLog = nil
 	}
-	e.rawEng = nil
-	e.shard.eng = nil
+	e.storeRawEngineLocked(nil)
 	e.stagingPtr.Store(nil)
 	e.mu.Unlock()
 	if oldEng != nil {
@@ -1673,8 +1717,7 @@ func (e *kvShardEngine) closeActiveEngine() {
 		e.activeLog = nil
 	}
 	e.pendingInstallEng = nil
-	e.rawEng = nil
-	e.shard.eng = nil
+	e.storeRawEngineLocked(nil)
 	e.stagingPtr.Store(nil)
 	e.mu.Unlock()
 	if oldEng != nil {
@@ -1757,18 +1800,33 @@ func (e *kvShardEngine) Recover(_ context.Context) (uint64, error) {
 	return rawEng.AppliedLSN(), nil
 }
 
-func (e *kvShardEngine) VerifyInstalledSnapshot(_ context.Context, expectedLSN uint64) (uint64, error) {
+func (e *kvShardEngine) OpenInstalledSnapshot(_ context.Context, manifest shard.SnapshotCutManifest) (any, error) {
 	if e.shard.rt != nil && !e.shard.rt.Installing() {
-		return 0, errors.New("cluster: kv snapshot install is not active")
+		return nil, errors.New("cluster: kv snapshot install is not active")
 	}
-	newEng, err := e.shard.backend.CommitInstall(expectedLSN)
+	return e.shard.backend.CommitInstall(manifest.SnapLSN)
+}
+
+func (e *kvShardEngine) VerifyCut(_ context.Context, manifest shard.SnapshotCutManifest, opened any) (uint64, error) {
+	newEng, ok := opened.(kvengine.Engine)
+	if !ok || newEng == nil {
+		return 0, fmt.Errorf("cluster: unexpected opened kv snapshot type %T", opened)
+	}
+	var (
+		engLSN uint64
+		err    error
+	)
+	if cv, ok := e.shard.backend.(CutVerifyingKVSnapshotEngine); ok {
+		engLSN, err = cv.VerifyCut(manifest.SnapLSN, newEng)
+	} else {
+		engLSN = newEng.AppliedLSN()
+		if engLSN != manifest.SnapLSN {
+			err = fmt.Errorf("cluster: installed kv snapshot applied lsn %d does not match snap lsn %d", engLSN, manifest.SnapLSN)
+		}
+	}
 	if err != nil {
-		return 0, err
-	}
-	engLSN := newEng.AppliedLSN()
-	if engLSN != expectedLSN {
 		_ = newEng.Close()
-		return engLSN, fmt.Errorf("cluster: installed kv snapshot applied lsn %d does not match snap lsn %d", engLSN, expectedLSN)
+		return engLSN, err
 	}
 	newTbl, newLog, staging, err := e.newTable(newEng)
 	if err != nil {
@@ -1781,6 +1839,15 @@ func (e *kvShardEngine) VerifyInstalledSnapshot(_ context.Context, expectedLSN u
 	e.mu.Unlock()
 	e.shard.hasKVData.Store(engLSN > 0)
 	return engLSN, nil
+}
+
+func (e *kvShardEngine) VerifyInstalledSnapshot(ctx context.Context, expectedLSN uint64) (uint64, error) {
+	manifest := shard.SnapshotCutManifest{SnapLSN: expectedLSN}
+	opened, err := e.OpenInstalledSnapshot(ctx, manifest)
+	if err != nil {
+		return 0, err
+	}
+	return e.VerifyCut(ctx, manifest, opened)
 }
 
 func (e *kvShardEngine) HasInstallMarker() (bool, error) {
@@ -1944,8 +2011,7 @@ func (e *kvShardEngine) Close() error {
 		e.activeLog = nil
 	}
 	e.pendingInstallEng = nil
-	e.rawEng = nil
-	e.shard.eng = nil
+	e.storeRawEngineLocked(nil)
 	e.stagingPtr.Store(nil)
 	e.mu.Unlock()
 

@@ -666,25 +666,25 @@ func (r *kvLifecycleRun) stepFlushPinSnapshot(_ *sim.Rand) error {
 	if err := r.sh.FlushForSnapshot(r.ctx, lsn, 0); err != nil {
 		return fmt.Errorf("FlushForSnapshot(%d): %w", lsn, err)
 	}
-	pinned, files, unpin, err := r.sh.PinSnapshot(lsn)
+	pinID, pinned, files, unpin, err := r.sh.PinSnapshotWithHandle(lsn)
 	if errors.Is(err, ErrCatchupAborted) {
 		r.pinAborts.Add(1)
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("PinSnapshot(%d): %w", lsn, err)
+		return fmt.Errorf("PinSnapshotWithHandle(%d): %w", lsn, err)
 	}
 	defer unpin()
 	if pinned < lsn {
-		return fmt.Errorf("PinSnapshot(%d) pinned lsn %d", lsn, pinned)
+		return fmt.Errorf("PinSnapshotWithHandle(%d) pinned lsn %d", lsn, pinned)
 	}
 	buf := make([]byte, 512)
 	for _, f := range files {
 		if f.Size == 0 {
 			continue
 		}
-		if _, err := r.sh.ReadSnapshotChunk(f.Family, f.Name, 0, buf); err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("ReadSnapshotChunk(%s): %w", f.Name, err)
+		if _, err := r.sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, 0, buf); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("ReadSnapshotChunkForPin(%d, %s): %w", pinID, f.Name, err)
 		}
 	}
 	return nil
@@ -782,9 +782,9 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 	if err := r.sh.FlushForSnapshot(r.ctx, lsn, 0); err != nil {
 		return fmt.Errorf("FlushForSnapshot(%d): %w", lsn, err)
 	}
-	pinned, files, unpin, err := r.sh.PinSnapshot(lsn)
+	pinID, pinned, files, unpin, err := r.sh.PinSnapshotWithHandle(lsn)
 	if err != nil {
-		return fmt.Errorf("PinSnapshot(%d): %w", lsn, err)
+		return fmt.Errorf("PinSnapshotWithHandle(%d): %w", lsn, err)
 	}
 	defer unpin()
 	if pinned != lsn {
@@ -807,9 +807,9 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		for off := int64(0); off < f.Size; {
-			n, rErr := r.sh.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := r.sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				return fmt.Errorf("ReadSnapshotChunk(%s, %d): %w", f.Name, off, rErr)
+				return fmt.Errorf("ReadSnapshotChunkForPin(%d, %s, %d): %w", pinID, f.Name, off, rErr)
 			}
 			if n > 0 {
 				if err := r.sh.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]); err != nil {
@@ -821,7 +821,7 @@ func (r *kvLifecycleRun) stepSnapshotInstall(rng *sim.Rand) error {
 				break
 			}
 		}
-		if err := r.sh.FinalizeSnapshotFile(f.Family, f.Name); err != nil {
+		if err := r.sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum); err != nil {
 			return fmt.Errorf("FinalizeSnapshotFile(%s): %w", f.Name, err)
 		}
 	}

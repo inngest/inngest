@@ -304,6 +304,7 @@ type CatchupBlockInfo struct {
 	BlockID    uint32
 	Filename   string
 	Size       int64
+	Checksum   uint32 // Castagnoli CRC32C of the file contents
 	IsJumbo    bool
 	BlockEpoch uint32
 }
@@ -313,6 +314,7 @@ type CatchupBlockInfo struct {
 type CatchupAuxInfo struct {
 	Filename string
 	Size     int64
+	Checksum uint32 // Castagnoli CRC32C of the file contents
 	Kind     string
 	SegID    uint64
 }
@@ -344,10 +346,8 @@ type CatchupStartReqMsg struct {
 }
 
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup
-// session, or a fast WAL delta when DeltaMode is true. For idempotency shards
-// needing a full snapshot, IdemSnapshot holds the serialized key table.
-// EngineTag is the SnapshotEngineTag of the primary's FileSnapshotStore.  it
-// is empty in a delta response and in an idempotency snapshot.
+// session, or a fast WAL delta when DeltaMode is true. EngineTag is the
+// SnapshotEngineTag of the primary's FileSnapshotStore (empty in delta mode).
 type CatchupStartRespMsg struct {
 	ShardID            uint32
 	OK                 bool
@@ -358,7 +358,6 @@ type CatchupStartRespMsg struct {
 	EngineTag          string
 	ColdBlocks         []CatchupBlockInfo
 	AuxSegments        []CatchupAuxInfo
-	IdemSnapshot       []byte
 	ErrMsg             string
 	DeltaMode          bool
 	DeltaRecords       []wal.Record

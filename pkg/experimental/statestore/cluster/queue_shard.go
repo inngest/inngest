@@ -75,17 +75,6 @@ type QueueShardConfig struct {
 	ReadyHubRotationDispatchInterval uint64
 }
 
-type queueLegacyPinKey struct {
-	family SnapshotFileFamily
-	name   string
-}
-
-type queueLegacyPin struct {
-	pinID uint64
-	files map[queueLegacyPinKey]struct{}
-	unpin func()
-}
-
 const (
 	queueResyncBaseBackoff = 2 * time.Millisecond
 	queueResyncMaxBackoff  = 50 * time.Millisecond
@@ -95,8 +84,7 @@ var errQueueResyncAborted = errors.New("cluster: queue ReadyHub resync aborted")
 
 // QueueShard is a thin cluster wrapper over *queueengine.Shard (backed by
 // *shard.Runtime) owning ONLY Queue-specific cluster state: ReadyHub,
-// ClaimWorkReplayCache, off-actor ReadyHub resync via shard.LifecycleObserver,
-// and legacy handle-free PinSnapshot tracking.
+// ClaimWorkReplayCache, and off-actor ReadyHub resync via shard.LifecycleObserver.
 type QueueShard struct {
 	shard       *queueengine.Shard
 	clock       sys.Clock
@@ -114,11 +102,6 @@ type QueueShard struct {
 	resyncRunning bool
 	resyncWake    chan struct{}
 	resyncWG      sync.WaitGroup
-
-	// legacyPinMu tracks pins opened via the handle-free PinSnapshot API so
-	// ReadSnapshotChunk can route to ReadSnapshotChunkForPin.
-	legacyPinMu sync.Mutex
-	legacyPins  []queueLegacyPin
 }
 
 var (
@@ -132,7 +115,6 @@ var (
 	_ stuckFencedEscalatableStore = (*QueueShard)(nil)
 	_ FileSnapshotStore           = (*QueueShard)(nil)
 	_ SnapshotEngineTagAcceptor   = (*QueueShard)(nil)
-	_ PinnedSnapshotStore         = (*QueueShard)(nil)
 	_ shard.LifecycleObserver     = (*QueueShard)(nil)
 	_ io.Closer                   = (*QueueShard)(nil)
 )
@@ -280,6 +262,7 @@ func (s *QueueShard) clearReadyAndReplay(wakeHub bool) {
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
 		s.hub.SetPriorityResolver(nil)
+		s.hub.SyncReady(nil)
 		if wakeHub {
 			s.hub.WakeAll()
 		}
@@ -809,7 +792,7 @@ func (s *QueueShard) ReclaimWALContext(ctx context.Context) error {
 }
 
 // ============================================================================
-// FileSnapshotStore & PinnedSnapshotStore
+// FileSnapshotStore
 // ============================================================================
 
 func toQueueSnapshotFamily(f SnapshotFileFamily) (queueengine.SnapshotFileFamily, error) {
@@ -842,9 +825,10 @@ func fromQueueSnapshotFiles(in []queueengine.SnapshotFile) ([]SnapshotFile, erro
 			return nil, err
 		}
 		out = append(out, SnapshotFile{
-			Family: fam,
-			Name:   f.Name,
-			Size:   f.Size,
+			Family:   fam,
+			Name:     f.Name,
+			Size:     f.Size,
+			Checksum: f.Checksum,
 		})
 	}
 	return out, nil
@@ -891,64 +875,6 @@ func (s *QueueShard) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFa
 	return n, mapQueueError(err)
 }
 
-func (s *QueueShard) PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
-	pinID, actualSnapLSN, files, rawUnpin, err := s.PinSnapshotWithHandle(minSnapLSN)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	fileSet := make(map[queueLegacyPinKey]struct{}, len(files))
-	for _, f := range files {
-		fileSet[queueLegacyPinKey{family: f.Family, name: f.Name}] = struct{}{}
-	}
-	var once sync.Once
-	unpin = func() {
-		once.Do(func() {
-			s.legacyPinMu.Lock()
-			for i, p := range s.legacyPins {
-				if p.pinID == pinID {
-					s.legacyPins = append(s.legacyPins[:i], s.legacyPins[i+1:]...)
-					break
-				}
-			}
-			s.legacyPinMu.Unlock()
-			if rawUnpin != nil {
-				rawUnpin()
-			}
-		})
-	}
-
-	s.legacyPinMu.Lock()
-	s.legacyPins = append(s.legacyPins, queueLegacyPin{
-		pinID: pinID,
-		files: fileSet,
-		unpin: unpin,
-	})
-	s.legacyPinMu.Unlock()
-
-	return actualSnapLSN, files, unpin, nil
-}
-
-func (s *QueueShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	key := queueLegacyPinKey{family: family, name: name}
-	var (
-		pinID uint64
-		found bool
-	)
-	s.legacyPinMu.Lock()
-	for i := len(s.legacyPins) - 1; i >= 0; i-- {
-		if _, ok := s.legacyPins[i].files[key]; ok {
-			pinID = s.legacyPins[i].pinID
-			found = true
-			break
-		}
-	}
-	s.legacyPinMu.Unlock()
-	if !found {
-		return 0, fmt.Errorf("cluster: queue snapshot file %q (family %d) is not pinned", name, family)
-	}
-	return s.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
-}
-
 func (s *QueueShard) WipeForInstall() error {
 	return mapQueueError(s.shard.WipeForInstall())
 }
@@ -961,12 +887,12 @@ func (s *QueueShard) WriteSnapshotChunk(family SnapshotFileFamily, name string, 
 	return mapQueueError(s.shard.WriteSnapshotChunk(qFam, name, off, data))
 }
 
-func (s *QueueShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+func (s *QueueShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	qFam, err := toQueueSnapshotFamily(family)
 	if err != nil {
 		return err
 	}
-	return mapQueueError(s.shard.FinalizeSnapshotFile(qFam, name))
+	return mapQueueError(s.shard.FinalizeSnapshotFile(qFam, name, expectedChecksum))
 }
 
 func (s *QueueShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
@@ -978,22 +904,12 @@ func (s *QueueShard) AbortSnapshotInstall() {
 }
 
 // Close stops the off-actor ReadyHub resync loop, clears ClaimWorkReplayCache,
-// releases legacy snapshot pins, and closes the underlying *queueengine.Shard.
+// and closes the underlying *queueengine.Shard.
 func (s *QueueShard) Close() error {
 	s.OnClosed()
 	s.resyncWG.Wait()
 	if s.hub != nil {
 		s.hub.SetPriorityResolver(nil)
-	}
-
-	s.legacyPinMu.Lock()
-	pins := s.legacyPins
-	s.legacyPins = nil
-	s.legacyPinMu.Unlock()
-	for _, p := range pins {
-		if p.unpin != nil {
-			p.unpin()
-		}
 	}
 
 	return mapQueueError(s.shard.Close())

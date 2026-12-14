@@ -204,6 +204,7 @@ func readKVSpecPinnedSnap(
 	t *testing.T,
 	kind kvBackendKind,
 	sh *KVShard,
+	pinID uint64,
 	files []SnapshotFile,
 	trackedKey kvstore.Key,
 	baseMS int64,
@@ -213,9 +214,9 @@ func readKVSpecPinnedSnap(
 		buf := make([]byte, f.Size)
 		var off int64
 		for off < f.Size {
-			n, err := sh.ReadSnapshotChunk(f.Family, f.Name, off, buf[off:])
+			n, err := sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf[off:])
 			if err != nil && !errors.Is(err, io.EOF) {
-				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, err)
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, err)
 			}
 			off += int64(n)
 			if errors.Is(err, io.EOF) {
@@ -354,6 +355,7 @@ func (r *kvPipelineRecorder) observe(
 	marked, err := sh.backend.HasInstallMarker()
 	require.NoError(t, err)
 	needsCatchup := sh.NeedsCatchup()
+	snapPinActive := sh.Runtime().MinActivePinLSN() > 0
 
 	overlay := kvEmptyOverlay()
 	overlayBytes := sh.Table().OverlayBytes()
@@ -392,8 +394,12 @@ func (r *kvPipelineRecorder) observe(
 		"engMem":          engMem,
 		"engDisk":         engDisk,
 		"snap":            r.snap,
+		"snapPinActive":   snapPinActive,
 		"installMarker":   marked,
 		"needsCatchup":    needsCatchup,
+	}
+	if !sh.Runtime().Installing() {
+		st["installPhase"] = "none"
 	}
 	r.observations = append(r.observations, kvPipelineObs{
 		Action: action,
@@ -409,8 +415,10 @@ func (r *kvPipelineRecorder) observeBeginInstall(t *testing.T, sh *KVShard) {
 		Action: "BeginInstall",
 		State: map[string]any{
 			"fenced":        sh.IsFenced(),
+			"snapPinActive": sh.Runtime().MinActivePinLSN() > 0,
 			"installMarker": marked,
 			"needsCatchup":  sh.NeedsCatchup(),
+			"installPhase":  "wiped",
 		},
 	})
 }
@@ -430,8 +438,10 @@ func (r *kvPipelineRecorder) observeQuarantineMarked(t *testing.T, backend KVSna
 			"persistedCommit": 0,
 			"fenced":          true,
 			"engDisk":         engDisk,
+			"snapPinActive":   false,
 			"installMarker":   marked,
 			"needsCatchup":    true,
+			"installPhase":    "none",
 		},
 	})
 }
@@ -691,7 +701,7 @@ func installEmptySnapshot(t *testing.T, clk *sim.SimClock, kind kvBackendKind, s
 		_ = srcCoord.Close()
 	}()
 
-	pinnedLSN, files, unpin, err := src.PinSnapshot(0)
+	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
 	defer unpin()
@@ -705,13 +715,13 @@ func installEmptySnapshot(t *testing.T, clk *sim.SimClock, kind kvBackendKind, s
 	buf := make([]byte, 4096)
 	for _, f := range files {
 		if f.Size == 0 {
-			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 			continue
 		}
 		for off := int64(0); off < f.Size; {
-			n, rErr := src.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadSnapshotChunk(%s, %d): %v", f.Name, off, rErr)
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
 			}
 			if n > 0 {
 				require.NoError(t, dst.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
@@ -721,7 +731,7 @@ func installEmptySnapshot(t *testing.T, clk *sim.SimClock, kind kvBackendKind, s
 				break
 			}
 		}
-		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
 	require.NoError(t, dst.ResetFromSnapshot(0, 0, 0))
 	dst.Unfence(0)
@@ -939,16 +949,17 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			require.NoError(t, sh.ApplyPersisted(1))
 			rec.observe(t, ctx, sh, coord, h, "DropApplied")
 
-			// Export snapshot via FlushForSnapshot + PinSnapshot.
+			// Export snapshot via FlushForSnapshot + PinSnapshotWithHandle.
 			require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
-			pinnedLSN, files, unpin, err := sh.PinSnapshot(1)
+			pinID, pinnedLSN, files, unpin, err := sh.PinSnapshotWithHandle(1)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), pinnedLSN)
-			rec.snap = readKVSpecPinnedSnap(t, kind, sh, files, trackedKey, baseMS)
-			unpin()
+			rec.snap = readKVSpecPinnedSnap(t, kind, sh, pinID, files, trackedKey, baseMS)
 			require.Equal(t, 1, rec.snap.LSN)
 			require.True(t, rec.snap.Entry.Present)
 			rec.observe(t, ctx, sh, coord, h, "ExportSnapshot")
+			unpin()
+			rec.observe(t, ctx, sh, coord, h, "UnpinSnapshot")
 
 			// Stage Put(2) uncommitted in WAL + overlay, then crash and reopen.
 			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
