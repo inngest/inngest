@@ -122,6 +122,14 @@ const (
 	// MinDebouncePeriod is the minimum period of time that can be used to configure a debounce.
 	MinDebouncePeriod = time.Second
 
+	// MinThrottlePeriod is the minimum period that can be used to configure a throttle.  Throttle
+	// periods are stored in whole seconds, so anything shorter truncates to zero.
+	MinThrottlePeriod = time.Second
+
+	// MinRateLimitPeriod is the minimum period that can be used to configure a rate limit.  Rate
+	// limit periods are stored in whole seconds, so anything shorter truncates to zero.
+	MinRateLimitPeriod = time.Second
+
 	// MaxDebouncePeriod is the maximum period of time that can be used to configure a debounce.  This
 	// lets users delay functions for up to MaxDebouncePeriod when events are received.
 	MaxDebouncePeriod = time.Hour * 24 * 7
