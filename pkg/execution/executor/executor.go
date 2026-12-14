@@ -3286,12 +3286,13 @@ func (e *executor) HandleInvokeFinish(ctx context.Context, evt event.TrackedEven
 			"run_id", pause.Identifier.RunID,
 			"error", err,
 		)
-		if delErr := e.pm.Delete(context.WithoutCancel(ctx), pauses.Index{WorkspaceID: pause.WorkspaceID, EventName: eventName}, *pause); delErr != nil {
+		if delErr := e.pm.Delete(context.WithoutCancel(ctx), pauses.Index{WorkspaceID: pause.WorkspaceID, EventName: eventName}, *pause); delErr != nil && !errors.Is(delErr, state.ErrPauseNotFound) && !errors.Is(delErr, state.ErrInvokePauseNotFound) {
 			l.Warn("error deleting orphaned invoke pause",
 				"pause_id", pause.ID,
 				"run_id", pause.Identifier.RunID,
 				"error", delErr,
 			)
+			return fmt.Errorf("error deleting orphaned invoke pause: %w", delErr)
 		}
 		return nil
 	}

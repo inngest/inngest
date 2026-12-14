@@ -51,9 +51,10 @@ func invokePauseFixture() (state.Pause, event.InternalEvent) {
 
 type invokeLookupManager struct {
 	pauses.Manager
-	lookup  func() (*state.Pause, error)
-	byID    func(pauses.Index, uuid.UUID) (*state.Pause, error)
-	deletes int
+	lookup    func() (*state.Pause, error)
+	byID      func(pauses.Index, uuid.UUID) (*state.Pause, error)
+	deleteErr error
+	deletes   int
 }
 
 func (m *invokeLookupManager) PauseByInvokeCorrelationID(context.Context, uuid.UUID, string) (*state.Pause, error) {
@@ -64,7 +65,7 @@ func (m *invokeLookupManager) PauseByID(_ context.Context, index pauses.Index, i
 }
 func (m *invokeLookupManager) Delete(context.Context, pauses.Index, state.Pause, ...state.DeletePauseOpt) error {
 	m.deletes++
-	return nil
+	return m.deleteErr
 }
 func (m *invokeLookupManager) ConsumePause(ctx context.Context, rs sv2.RunService, pause state.Pause, opts state.ConsumePauseOpts) (state.ConsumePauseResult, func() error, error) {
 	res, err := rs.ConsumePause(ctx, pause, opts)
@@ -319,7 +320,7 @@ func TestHandleInvokeFinishRunNotFoundDeletesOrphanedPause(t *testing.T) {
 	t.Cleanup(rc.Close)
 
 	unsharded := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unsharded)
+	pauseStore := redis_state.NewPauseStore(unsharded.Pauses())
 	mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(redis_state.NewShardedClient(redis_state.ShardedClientOpts{
 		UnshardedClient: unsharded, FunctionRunStateClient: rc, BatchClient: rc,
 		StateDefaultKey: redis_state.StateDefaultKey, QueueDefaultKey: redis_state.QueueDefaultKey, FnRunIsSharded: redis_state.AlwaysShardOnRun,
@@ -370,12 +371,15 @@ func (s *invokeRunServiceStub) ConsumePause(context.Context, state.Pause, state.
 
 func TestHandleInvokeFinishResumeErrors(t *testing.T) {
 	transientErr := errors.New("redis timeout")
+	deleteErr := errors.New("redis delete failed")
 
 	tests := []struct {
 		name            string
 		loadMetadataErr error
 		consumePauseErr error
+		deleteErr       error
 		wantErr         error
+		wantNotRunNotFd bool
 		wantDelete      bool
 	}{
 		{
@@ -399,6 +403,20 @@ func TestHandleInvokeFinishResumeErrors(t *testing.T) {
 			wantDelete:      true,
 		},
 		{
+			name:            "Delete failure returns retryable error without wrapping ErrRunNotFound",
+			loadMetadataErr: state.ErrRunNotFound,
+			deleteErr:       deleteErr,
+			wantErr:         deleteErr,
+			wantNotRunNotFd: true,
+			wantDelete:      true,
+		},
+		{
+			name:            "Delete ErrPauseNotFound is treated as already cleaned up",
+			loadMetadataErr: state.ErrRunNotFound,
+			deleteErr:       state.ErrPauseNotFound,
+			wantDelete:      true,
+		},
+		{
 			name:            "LoadMetadata transient error is returned without deleting pause",
 			loadMetadataErr: transientErr,
 			wantErr:         transientErr,
@@ -413,6 +431,7 @@ func TestHandleInvokeFinishResumeErrors(t *testing.T) {
 				byID: func(pauses.Index, uuid.UUID) (*state.Pause, error) {
 					return &p, nil
 				},
+				deleteErr: tt.deleteErr,
 			}
 			rs := &invokeRunServiceStub{
 				loadMetadataErr: tt.loadMetadataErr,
@@ -429,6 +448,9 @@ func TestHandleInvokeFinishResumeErrors(t *testing.T) {
 			err := e.HandleInvokeFinish(context.Background(), evt)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
+				if tt.wantNotRunNotFd {
+					require.False(t, sv2.IsRunNotFound(err))
+				}
 			} else {
 				require.NoError(t, err)
 			}
