@@ -69,8 +69,10 @@ export function SecretEditor({
     cancelled.current = false;
     return () => {
       cancelled.current = true;
+      onSavingChange(false);
+      onDirtyChange(false);
     };
-  }, []);
+  }, [onSavingChange, onDirtyChange]);
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
@@ -106,7 +108,9 @@ export function SecretEditor({
     setAttempted(true);
     setError(undefined);
     setPasteMessage(
-      `${parsed.entries.length} ${parsed.entries.length === 1 ? 'secret' : 'secrets'} imported. Review before saving.`,
+      `${parsed.entries.length} ${
+        parsed.entries.length === 1 ? 'secret' : 'secrets'
+      } imported. Review before saving.`,
     );
   }
 
@@ -340,7 +344,9 @@ export function SecretEditor({
           label={
             replacing
               ? 'Replace Value'
-              : `Save ${selected.length > 1 ? `${selected.length} Secrets` : 'Secret'}`
+              : `Save ${
+                  selected.length > 1 ? `${selected.length} Secrets` : 'Secret'
+                }`
           }
           loading={saving}
           disabled={saving || (!replacing && selected.length === 0)}
