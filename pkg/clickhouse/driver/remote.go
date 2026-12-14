@@ -47,27 +47,18 @@ func openRemote(ctx context.Context, opts Options, mode Mode) (*Handle, error) {
 	sqlOpts.MaxOpenConns = 4
 	sqlOpts.MaxIdleConns = 2
 
-	var (
-		roOpts              *clickhouse.Options
-		readOnlyViaSettings bool
-	)
+	var roOpts *clickhouse.Options
 	if strings.TrimSpace(opts.ReadOnlyDSN) != "" {
 		roOpts, err = parseDSN(opts.ReadOnlyDSN, baseOpts.Auth.Database, opts.TLSCACert, opts.TLSSkipVerify, mode)
 		if err != nil {
 			return nil, fmt.Errorf("clickhouse: parsing ReadOnlyDSN: %w", err)
 		}
-	} else {
-		roOpts = cloneClickHouseOptions(baseOpts)
 		applyReadOnlySettings(roOpts, opts.ResourceLimits)
-		readOnlyViaSettings = true
+		roOpts.MaxOpenConns = opts.ReadOnlyMaxConns
+		roOpts.MaxIdleConns = min(opts.ReadOnlyMaxConns, 4)
+		roOpts.ConnMaxLifetime = time.Hour
+		roOpts.Settings["json_type_escape_dots_in_keys"] = 1
 	}
-	roOpts.MaxOpenConns = opts.ReadOnlyMaxConns
-	roOpts.MaxIdleConns = min(opts.ReadOnlyMaxConns, 4)
-	roOpts.ConnMaxLifetime = time.Hour
-	if roOpts.Settings == nil {
-		roOpts.Settings = make(clickhouse.Settings)
-	}
-	roOpts.Settings["json_type_escape_dots_in_keys"] = 1
 
 	writeConn, err := clickhouse.Open(writeOpts)
 	if err != nil {
@@ -80,17 +71,22 @@ func openRemote(ctx context.Context, opts Options, mode Mode) (*Handle, error) {
 		return nil, fmt.Errorf("clickhouse: opening read connection: %s", redactError(err, opts.DSN))
 	}
 
-	roConn, err := clickhouse.Open(roOpts)
-	if err != nil {
-		_ = readConn.Close()
-		_ = writeConn.Close()
-		return nil, fmt.Errorf("clickhouse: opening readonly connection: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+	var roConn clickhouse.Conn
+	if roOpts != nil {
+		roConn, err = clickhouse.Open(roOpts)
+		if err != nil {
+			_ = readConn.Close()
+			_ = writeConn.Close()
+			return nil, fmt.Errorf("clickhouse: opening readonly connection: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+		}
 	}
 
 	sqlDB := clickhouse.OpenDB(sqlOpts)
 
 	closeAll := func() {
-		_ = roConn.Close()
+		if roConn != nil {
+			_ = roConn.Close()
+		}
 		_ = readConn.Close()
 		_ = writeConn.Close()
 		_ = sqlDB.Close()
@@ -101,9 +97,11 @@ func openRemote(ctx context.Context, opts Options, mode Mode) (*Handle, error) {
 			closeAll()
 			return nil, fmt.Errorf("clickhouse: write connection ping failed: %s", redactError(err, opts.DSN))
 		}
-		if err := pingWithWakeupRetry(ctx, roConn.Ping, opts.StartupTimeout, defaultCloudInitialDelay); err != nil {
-			closeAll()
-			return nil, fmt.Errorf("clickhouse: readonly connection ping failed: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+		if roConn != nil {
+			if err := pingWithWakeupRetry(ctx, roConn.Ping, opts.StartupTimeout, defaultCloudInitialDelay); err != nil {
+				closeAll()
+				return nil, fmt.Errorf("clickhouse: readonly connection ping failed: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+			}
 		}
 	} else {
 		pingCtx, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
@@ -114,20 +112,21 @@ func openRemote(ctx context.Context, opts Options, mode Mode) (*Handle, error) {
 			return nil, fmt.Errorf("clickhouse: ping failed: %s", redactError(err, opts.DSN))
 		}
 
-		roPingCtx, roCancel := context.WithTimeout(ctx, opts.StartupTimeout)
-		err = roConn.Ping(roPingCtx)
-		roCancel()
-		if err != nil {
-			closeAll()
-			return nil, fmt.Errorf("clickhouse: readonly ping failed: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+		if roConn != nil {
+			roPingCtx, roCancel := context.WithTimeout(ctx, opts.StartupTimeout)
+			err = roConn.Ping(roPingCtx)
+			roCancel()
+			if err != nil {
+				closeAll()
+				return nil, fmt.Errorf("clickhouse: readonly ping failed: %s", redactError(err, opts.DSN, opts.ReadOnlyDSN))
+			}
 		}
 	}
 
 	caps := Capabilities{
-		UseAsyncInsert:      isCloud,
-		FlushInterval:       500 * time.Millisecond,
-		IsLocal:             false,
-		ReadOnlyViaSettings: readOnlyViaSettings,
+		UseAsyncInsert: isCloud,
+		FlushInterval:  500 * time.Millisecond,
+		IsLocal:        false,
 	}
 	if isCloud {
 		caps.FlushInterval = 2 * time.Second

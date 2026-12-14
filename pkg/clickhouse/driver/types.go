@@ -158,10 +158,9 @@ func (o Options) withDefaults() Options {
 
 // Capabilities describes operational characteristics of an opened Handle.
 type Capabilities struct {
-	UseAsyncInsert      bool
-	FlushInterval       time.Duration
-	IsLocal             bool
-	ReadOnlyViaSettings bool
+	UseAsyncInsert bool
+	FlushInterval  time.Duration
+	IsLocal        bool
 }
 
 // Handle bundles the ClickHouse connections, metadata, and lifecycle controls
@@ -181,6 +180,20 @@ type Handle struct {
 	closeOnce sync.Once
 	closeErr  error
 	closeFn   func(context.Context) error
+	aliveFn   func() bool
+}
+
+// Alive reports whether the handle's underlying ClickHouse backend is still
+// running. For managed subprocesses this returns false once the subprocess
+// exits; for remote/cloud handles it returns true while Write is non-nil.
+func (h *Handle) Alive() bool {
+	if h == nil || h.Write == nil {
+		return false
+	}
+	if h.aliveFn != nil {
+		return h.aliveFn()
+	}
+	return true
 }
 
 // CancelQuery cancels a running query by query_id on the Write connection.

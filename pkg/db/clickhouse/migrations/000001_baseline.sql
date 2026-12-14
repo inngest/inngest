@@ -489,34 +489,38 @@ WHERE scope IN ('run', 'step', 'step_attempt', 'extended_trace');
 -- the parameterized views and cannot read raw underlying tables directly.
 
 CREATE OR REPLACE VIEW insights_runs DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
-SELECT
-  run_id AS id,
-  app_id,
-  function_id,
-  queued_at,
-  scheduled_at,
-  started_at,
-  ended_at,
-  triggering_event_name,
-  app_name,
-  function_slug,
-  status,
-  inputs,
-  output,
-  error,
-  attributes,
-  event_ids,
-  is_deferred,
-  defer_parent_fn_slug,
-  defer_parent_run_ids,
-  trace_id,
-  sessions.key AS `sessions.key`,
-  sessions.id AS `sessions.id`
-FROM runs
-WHERE account_id = {account_id:String}
-  AND env_id = {env_id:String}
-  AND toYearWeek(queued_at) BETWEEN toYearWeek(fromUnixTimestamp64Milli({history_lower_bound:Int64})) AND toYearWeek(fromUnixTimestamp64Milli({history_upper_bound:Int64}))
-  AND run_id BETWEEN {history_lower_bound_run_id:String} AND {history_upper_bound_run_id:String}
+SELECT * FROM (
+  SELECT
+    run_id AS id,
+    app_id,
+    function_id,
+    queued_at,
+    scheduled_at,
+    started_at,
+    ended_at,
+    triggering_event_name,
+    app_name,
+    function_slug,
+    status,
+    inputs,
+    output,
+    error,
+    attributes,
+    event_ids,
+    is_deferred,
+    defer_parent_fn_slug,
+    defer_parent_run_ids,
+    trace_id,
+    sessions.key AS `sessions.key`,
+    sessions.id AS `sessions.id`
+  FROM runs
+  WHERE account_id = {account_id:String}
+    AND env_id = {env_id:String}
+    AND toYearWeek(queued_at) BETWEEN toYearWeek(fromUnixTimestamp64Milli({history_lower_bound:Int64})) AND toYearWeek(fromUnixTimestamp64Milli({history_upper_bound:Int64}))
+    AND run_id BETWEEN {history_lower_bound_run_id:String} AND {history_upper_bound_run_id:String}
+  ORDER BY isNull(ended_at) ASC, ingested_at DESC
+  LIMIT 1 BY run_id
+)
 UNION ALL
 SELECT
   run_id AS id,

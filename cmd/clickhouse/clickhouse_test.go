@@ -86,7 +86,11 @@ func TestCommandRegistersDownloadSubcommand(t *testing.T) {
 }
 
 func TestWatchCommandExitsCleanlyWithoutPipeStdin(t *testing.T) {
-	cmd := Command()
-	err := cmd.Run(context.Background(), []string{"clickhouse", "watch", "--pid", "999999"})
-	require.NoError(t, err)
+	// RunSubprocessSupervisor returns non-zero when stdin is not a pipe (without
+	// launching any child binary).
+	code := chdriver.RunSubprocessSupervisor(chdriver.SupervisorConfig{
+		BinPath:    "/nonexistent/clickhouse",
+		ConfigPath: "/nonexistent/config.xml",
+	})
+	require.Equal(t, 1, code)
 }

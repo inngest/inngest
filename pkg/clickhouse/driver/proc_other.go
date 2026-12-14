@@ -7,6 +7,16 @@ import (
 	"os/exec"
 )
 
+// SupervisorConfig configures the detached ClickHouse supervisor (Unix only).
+type SupervisorConfig struct {
+	BinPath    string
+	ConfigPath string
+	PIDPath    string
+	DataDir    string
+	Ephemeral  bool
+	LockFD     int
+}
+
 func configureSubprocessPlatform(_ *exec.Cmd) {}
 
 func killProcessGroup(_ int) {}
@@ -14,11 +24,11 @@ func killProcessGroup(_ int) {}
 // EnableCLIWatcher is a no-op on non-Unix platforms.
 func EnableCLIWatcher() {}
 
-// RunParentDeathWatcher is a no-op on non-Unix platforms.
-func RunParentDeathWatcher(_ int, _ string) {}
+// RunSubprocessSupervisor is a no-op on non-Unix platforms.
+func RunSubprocessSupervisor(_ SupervisorConfig) int { return 1 }
 
-func startParentDeathWatcher(_ int, _ string) func() {
-	return func() {}
+func getSupervisorCommand() func(cfg SupervisorConfig) (*exec.Cmd, error) {
+	return nil
 }
 
 func sweepStaleEphemeralDirs() {}

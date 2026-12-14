@@ -44,8 +44,11 @@ func TestSubprocessLifecycleEphemeral(t *testing.T) {
 	if h.Database != "inngest" {
 		t.Fatalf("Database = %q, want inngest", h.Database)
 	}
-	if !h.Caps.IsLocal || h.Caps.ReadOnlyViaSettings {
+	if !h.Caps.IsLocal {
 		t.Fatalf("unexpected Caps: %+v", h.Caps)
+	}
+	if !h.Alive() {
+		t.Fatal("expected Alive() to be true while subprocess is running")
 	}
 
 	if err := h.Write.Ping(ctx); err != nil {
@@ -275,7 +278,7 @@ func TestRemoteModeAgainstSubprocess(t *testing.T) {
 	}
 
 	// Read the bootstrap admin password from users.xml so we can exercise live
-	// ModeRemote DSN connections (including ReadOnlyViaSettings enforcement).
+	// ModeRemote DSN connections (both with and without explicit ReadOnlyDSN).
 	usersBytes, err := os.ReadFile(filepath.Join(sub.DataDir, "users.xml"))
 	if err != nil {
 		t.Fatalf("reading users.xml: %v", err)
@@ -304,21 +307,53 @@ func TestRemoteModeAgainstSubprocess(t *testing.T) {
 	if remoteH.Mode != ModeRemote {
 		t.Fatalf("Mode = %v, want ModeRemote", remoteH.Mode)
 	}
-	if !remoteH.Caps.ReadOnlyViaSettings || remoteH.Caps.IsLocal {
+	if remoteH.Caps.IsLocal {
 		t.Fatalf("unexpected remote Caps: %+v", remoteH.Caps)
+	}
+	// Without an explicit ReadOnlyDSN, ReadOnly must remain nil so remote
+	// Insights never silently runs under primary RW credentials.
+	if remoteH.ReadOnly != nil {
+		t.Fatal("expected remoteH.ReadOnly to be nil when ReadOnlyDSN is omitted")
 	}
 
 	var got uint64
-	if err := remoteH.ReadOnly.QueryRow(ctx, "SELECT x FROM remote_test").Scan(&got); err != nil {
+	if err := remoteH.Read.QueryRow(ctx, "SELECT x FROM remote_test").Scan(&got); err != nil {
+		t.Fatalf("remote Read SELECT: %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("remote Read SELECT = %d, want 7", got)
+	}
+
+	// With an explicit ReadOnlyDSN, ReadOnly connects with readonly=2 settings
+	// and rejects writes.
+	const roUserPass = "explicit-ro-test-pass-123"
+	if err := remoteH.Write.Exec(ctx, fmt.Sprintf("CREATE USER IF NOT EXISTS test_ro IDENTIFIED WITH sha256_password BY '%s' SETTINGS PROFILE 'readonly'", roUserPass)); err != nil {
+		t.Fatalf("CREATE USER test_ro: %v", err)
+	}
+	if err := remoteH.Write.Exec(ctx, "GRANT SELECT ON inngest.remote_test TO test_ro"); err != nil {
+		t.Fatalf("GRANT SELECT TO test_ro: %v", err)
+	}
+	roDSN := fmt.Sprintf("clickhouse://test_ro:%s@%s/inngest", roUserPass, sub.TCPAddr)
+	remoteWithRO, err := Open(ctx, Options{
+		Mode:        ModeRemote,
+		DSN:         remoteDSN,
+		ReadOnlyDSN: roDSN,
+	})
+	if err != nil {
+		t.Fatalf("Open(ModeRemote + ReadOnlyDSN): %v", err)
+	}
+	defer func() { _ = remoteWithRO.Close(ctx) }()
+	if remoteWithRO.ReadOnly == nil {
+		t.Fatal("expected remoteWithRO.ReadOnly to be non-nil when ReadOnlyDSN is provided")
+	}
+	if err := remoteWithRO.ReadOnly.QueryRow(ctx, "SELECT x FROM remote_test").Scan(&got); err != nil {
 		t.Fatalf("remote ReadOnly SELECT: %v", err)
 	}
 	if got != 7 {
 		t.Fatalf("remote ReadOnly SELECT = %d, want 7", got)
 	}
-
-	// ReadOnlyViaSettings must reject INSERT via readonly=1 setting.
-	if err := remoteH.ReadOnly.Exec(ctx, "INSERT INTO remote_test VALUES (8)"); err == nil {
-		t.Fatal("expected remote ReadOnly INSERT to be rejected via readonly=1 setting")
+	if err := remoteWithRO.ReadOnly.Exec(ctx, "INSERT INTO remote_test VALUES (8)"); err == nil {
+		t.Fatal("expected remote ReadOnly INSERT to be rejected")
 	}
 
 	// Verify ReadOnlyDSN is pinged at open time and bad password fails without leaking secret.
