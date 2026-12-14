@@ -1,4 +1,4 @@
-package tracing
+package listener
 
 import (
 	"context"
@@ -27,19 +27,39 @@ type BatchingSink struct {
 
 // NewBatchingSink returns a BatchingSink flushing through ins, with its
 // batcher goroutines already running. They run until Close.
+//
+// If ins implements tracingv3.FlushErrorClassifier (and no explicit
+// WithErrorClassifier option was passed), the batchers automatically use it to
+// classify retryable and terminal-disabled flush failures.
 func NewBatchingSink(ins tracingv3.Inserter, opts ...Option) *BatchingSink {
 	o := defaultSetupOpts()
 	for _, apply := range opts {
-		apply(&o)
+		if apply != nil {
+			apply(&o)
+		}
+	}
+	classifier := o.classifier
+	if classifier == nil {
+		if c, ok := ins.(tracingv3.FlushErrorClassifier); ok {
+			classifier = c
+		}
 	}
 
 	s := newBatchingSinkChannels(o.spansCap, o.eventsCap, o.metadataCap)
 	s.ins = ins
 
-	// One shared disabledState across every batcher, so the driver's
-	// terminal duckdb.ErrDisabled state stops the whole dual-write path and
-	// is logged once rather than once per entity.
-	bopts := batcherOpts{maxSize: o.batchMaxSize, flushInterval: o.batchInterval, disabled: &disabledState{}}
+	// One shared disabledState across every batcher, so a backend's terminal
+	// disabled state stops the whole dual-write path and is logged once rather
+	// than once per entity.
+	bopts := batcherOpts{
+		maxSize:        o.batchMaxSize,
+		flushInterval:  o.batchInterval,
+		disabled:       &disabledState{backend: o.backendName},
+		classifier:     classifier,
+		maxAttempts:    o.maxAttempts,
+		retryBaseDelay: o.retryBaseDelay,
+		retryMaxDelay:  o.retryMaxDelay,
+	}
 	startBatcher(s, newBatcher("run_trace_spans", s.spans, ins.InsertSpans, bopts))
 	startBatcher(s, newBatcher("events", s.events, ins.InsertEvents, bopts))
 	startBatcher(s, newBatcher("run_metadata", s.metadata, ins.InsertRunMetadata, bopts))
@@ -101,9 +121,7 @@ func (s *BatchingSink) Dropped() (spans, events, metadata int64) {
 // flush, then closes the Inserter if it implements interface{ Close() error }.
 //
 // If ctx expires before every batcher has drained, Close does not wait
-// forever: it closes the Inserter anyway (for DuckDBInserter, the db, which
-// kills any subprocess a batcher is still blocked on and unblocks it), so a
-// wedged batcher self-resolves within roughly db.Close()'s own teardown bound
+// forever: it closes the Inserter anyway so a wedged backend call is unblocked
 // rather than leaking permanently.
 func (s *BatchingSink) Close(ctx context.Context) error {
 	for _, b := range s.batchers {

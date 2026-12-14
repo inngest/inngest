@@ -95,9 +95,34 @@ type Sink interface {
 // Inserter persists batches of trace v3 entities. Implementations must be safe
 // for concurrent calls across methods. If an Inserter also implements
 // interface{ Close() error }, the batching sink's Close calls it after every
-// batcher has drained.
+// batcher has drained. If it implements FlushErrorClassifier, the batcher uses
+// those hooks to decide which flush failures are safe to retry or permanently
+// disable the backend.
 type Inserter interface {
 	InsertSpans(ctx context.Context, spans []Span) error
 	InsertEvents(ctx context.Context, events []Event) error
 	InsertRunMetadata(ctx context.Context, entries []RunMetadata) error
+}
+
+// PartialFlushError wraps a flush error after part of a batch already
+// committed. Retrying the full batch would duplicate the committed subset, so
+// the batcher retries only Retry instead.
+type PartialFlushError struct {
+	Err   error
+	Retry func(ctx context.Context) error
+}
+
+func (e *PartialFlushError) Error() string { return e.Err.Error() }
+func (e *PartialFlushError) Unwrap() error { return e.Err }
+
+// FlushErrorClassifier is an optional interface an Inserter may implement to
+// classify backend-specific flush failures for the batcher.
+type FlushErrorClassifier interface {
+	// IsRetryableFlushError reports whether err is a transient failure where
+	// the batch definitely did not commit and retrying is safe without risking
+	// duplicate rows.
+	IsRetryableFlushError(err error) bool
+	// IsDisabledFlushError reports whether err indicates the backend is
+	// permanently unavailable for the remainder of the process lifetime.
+	IsDisabledFlushError(err error) bool
 }

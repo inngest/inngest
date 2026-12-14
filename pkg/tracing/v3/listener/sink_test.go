@@ -1,22 +1,42 @@
-package tracing
+package listener
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/tracing"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func testMetadata(t *testing.T) sv2.Metadata {
+	t.Helper()
+	return sv2.Metadata{
+		ID: sv2.ID{
+			RunID:      ulid.MustNew(ulid.Now(), rand.Reader),
+			FunctionID: uuid.New(),
+			Tenant: sv2.Tenant{
+				AccountID: uuid.New(),
+				EnvID:     uuid.New(),
+				AppID:     uuid.New(),
+			},
+		},
+		Config: *sv2.InitConfig(&sv2.Config{}),
+	}
+}
 
 // memInserter is an in-memory Inserter: it records every flushed batch by
 // entity, so listener tests can assert what reached the sink without a
@@ -73,7 +93,7 @@ func (m *memInserter) snapshot() (spans []tracingv3.Span, events []tracingv3.Eve
 // via the listener's own SpanExporter.
 func TestListenerWithInserterRoutesEntities(t *testing.T) {
 	ins := &memInserter{}
-	l := NewListenerWithInserter(ins, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewWithInserter(ins, WithBatchInterval(20*time.Millisecond))
 	md := testMetadata(t)
 
 	l.OnEventReceived(context.Background(), event.NewBaseTrackedEvent(event.Event{Name: "app/test"}, nil))
@@ -106,7 +126,7 @@ func TestListenerWithInserterRoutesEntities(t *testing.T) {
 // contained: the batch is dropped and later batches still flush.
 func TestListenerWithInserterDropsFailedBatches(t *testing.T) {
 	ins := &memInserter{err: errors.New("sink down")}
-	l := NewListenerWithInserter(ins, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewWithInserter(ins, WithBatchInterval(20*time.Millisecond))
 	t.Cleanup(func() { _ = l.(Closer).Close(context.Background()) })
 
 	l.OnEventReceived(context.Background(), event.NewBaseTrackedEvent(event.Event{Name: "app/dropped"}, nil))
@@ -168,7 +188,7 @@ func (m *memSink) Close(context.Context) error {
 // TracerProvider and SpanExporter) and metadata.
 func TestListenerWithSinkSendsEntitiesSynchronously(t *testing.T) {
 	sink := &memSink{}
-	l := NewListenerWithSink(sink)
+	l := NewWithSink(sink)
 	md := testMetadata(t)
 
 	l.OnEventReceived(context.Background(), event.NewBaseTrackedEvent(event.Event{Name: "app/direct"}, nil))
@@ -218,9 +238,33 @@ func TestListenerWithSinkSendsEntitiesSynchronously(t *testing.T) {
 	require.True(t, sink.closed, "Close should close a Sink that implements Close(ctx)")
 }
 
+func TestListenerOnEventReceivedNonBlockingWhenBufferFull(t *testing.T) {
+	sink := newBatchingSinkChannels(1, 1, 1)
+	l := newListenerWithSink(sink)
+
+	evt := event.NewBaseTrackedEvent(event.Event{Name: "test"}, nil)
+
+	l.OnEventReceived(context.Background(), evt)
+	_, dropped, _ := sink.Dropped()
+	require.Equal(t, int64(0), dropped)
+
+	done := make(chan struct{})
+	go func() {
+		l.OnEventReceived(context.Background(), evt)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("OnEventReceived blocked on a full channel")
+	}
+	_, dropped, _ = sink.Dropped()
+	require.Equal(t, int64(1), dropped)
+}
+
 // Compile-time checks.
 var (
-	_ tracingv3.Inserter              = (*DuckDBInserter)(nil)
 	_ tracingv3.Inserter              = (*memInserter)(nil)
 	_ tracingv3.Sink                  = (*BatchingSink)(nil)
 	_ tracingv3.Sink                  = (*memSink)(nil)
