@@ -52,7 +52,7 @@ func push(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 
-	api, err := newClient(ctx)
+	api, err := newClient(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -146,10 +146,13 @@ func waitForBuild(ctx context.Context, api *client, b *apiv2.Build) (*apiv2.Buil
 	}
 }
 
+var errAuthRequired = errors.New("authentication required; log in with `inngest login`")
+
 // newClient returns an API client that uses the stored login.  it checks the
 // login once, and deploy calls it before docker runs, so no image is built
-// that cannot be uploaded.
-func newClient(ctx context.Context) (*client, error) {
+// that cannot be uploaded.  when there is no login and login is not nil, it
+// calls login and checks again.
+func newClient(ctx context.Context, login func(context.Context) error) (*client, error) {
 	manager, err := cliauth.NewManager()
 	if err != nil {
 		return nil, err
@@ -162,11 +165,19 @@ func newClient(ctx context.Context) (*client, error) {
 	token := func(ctx context.Context) (string, error) {
 		token, _, err := manager.AccessToken(ctx, resource)
 		if errors.Is(err, cliauth.ErrNotLoggedIn) {
-			return "", errors.New("authentication required; log in with `inngest login`")
+			return "", errAuthRequired
 		}
 		return token, err
 	}
-	if _, err := token(ctx); err != nil {
+	_, err = token(ctx)
+	if errors.Is(err, errAuthRequired) && login != nil {
+		if loginErr := login(ctx); loginErr != nil {
+			// keep the line people search for, after the reason
+			return nil, errors.Join(loginErr, errAuthRequired)
+		}
+		_, err = token(ctx)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &client{

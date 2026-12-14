@@ -217,6 +217,63 @@ func TestDeviceLoginAndLogout(t *testing.T) {
 	require.ErrorIs(t, err, cliauth.ErrNotLoggedIn)
 }
 
+// TestComputeLogin checks that a login from `inngest deploy` asks for the same
+// scopes as `inngest login`, and tells the approval page it is for Compute in
+// both the browser URL and the printed link.
+func TestComputeLogin(t *testing.T) {
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth/device/code":
+			require.Equal(t, strings.Join(cliauth.DefaultScopes(), " "), r.PostForm.Get("scope"))
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"device_code": "device-secret", "user_code": "ABCD-EFGH",
+				"verification_uri":          "https://app.example.com/oauth/device",
+				"verification_uri_complete": "https://app.example.com/oauth/device?request=inngest_bh_1&user_code=ABCD-EFGH",
+				"expires_in":                30, "interval": 1,
+			}))
+		case "/oauth/token":
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "access-secret", "refresh_token": "refresh-secret",
+				"token_type": "Bearer", "expires_in": 3600,
+				"resource": server.URL + "/v2", "scope": "images:read:* images:write:*",
+				"session_id": "session-id", "account_id": "account-id",
+				"account_name": "Acme", "resource_boundary_mode": "single_env",
+				"workspace_id": "prod-id", "workspace_name": "Production",
+				"session_expires_at": time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			}))
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	var opened string
+	openBrowser = func(url string) error { opened = url; return nil }
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// the same options as ComputeLogin, but with file storage: test machines
+	// may have no OS credential store.
+	manager, err := cliauth.NewManager()
+	require.NoError(t, err)
+	_, err = deviceLogin(ctx, manager, server.URL, loginOptions{out: &output, intent: "compute", insecureStorage: true})
+	require.NoError(t, err)
+
+	require.Equal(t, "https://app.example.com/oauth/device?intent=compute&request=inngest_bh_1&user_code=ABCD-EFGH", opened)
+	require.Contains(t, output.String(), "Authorize at https://app.example.com/oauth/device?intent=compute with code ABCD-EFGH.")
+	require.NotContains(t, output.String(), "inngest_bh_1", "the printed link must not carry the browser handle")
+	metadata, err := manager.Store().Metadata()
+	require.NoError(t, err)
+	require.Equal(t, "session-id", metadata.SessionID)
+}
+
 func TestLogoutWaitsForRefresh(t *testing.T) {
 	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
