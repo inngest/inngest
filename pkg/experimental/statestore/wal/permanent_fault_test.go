@@ -485,11 +485,11 @@ func TestWALDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 						failf("%s: shard %d IsShardForgotten=%v, want %v", stage, sid, gotForg, m.forgotten)
 					}
 					if m.forgotten {
-						if got := w.Checkpoint(sid); got != 0 {
-							failf("%s: forgotten shard %d Checkpoint=%d, want 0", stage, sid, got)
+						if got := w.Checkpoint(sid); got != m.ckpt {
+							failf("%s: forgotten shard %d Checkpoint=%d, want %d (Decision 2 preserves R)", stage, sid, got, m.ckpt)
 						}
-						if got := w.PersistedCommittedLSN(sid); got != 0 {
-							failf("%s: forgotten shard %d PersistedCommittedLSN=%d, want 0", stage, sid, got)
+						if got := w.PersistedCommittedLSN(sid); got != m.committed {
+							failf("%s: forgotten shard %d PersistedCommittedLSN=%d, want %d (Decision 2 preserves P)", stage, sid, got, m.committed)
 						}
 						continue
 					}
@@ -597,8 +597,6 @@ func TestWALDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 							failf("%s: ForgetShard(s%d): %v", phase, sid, err)
 						}
 						m.forgotten = true
-						m.ckpt = 0
-						m.committed = 0
 						note("%s: ForgetShard(s%d)", phase, sid)
 					case roll < 83:
 						applyReset(w, sid, rng.IntN(2) == 0)

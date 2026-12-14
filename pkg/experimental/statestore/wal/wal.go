@@ -2813,6 +2813,12 @@ func (w *WAL) haltLocked(op string, cause error) error {
 		slog.Error("wal: permanently halted on I/O error", "op", op, "err", cause)
 	}
 	w.stopFlushTimerLocked()
+	// Pending un-synced records are discarded on halt, so roll stagedShards back
+	// to durableShards to preserve S >= D (for example after a failed RecShardReset).
+	clear(w.stagedShards)
+	for sid, st := range w.durableShards {
+		w.stagedShards[sid] = st
+	}
 	if len(w.pendingPooled) > 0 {
 		for i := range w.pending {
 			w.pending[i].Payload = nil
@@ -4153,15 +4159,12 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 			clamped = true
 			continue
 		}
+		// Decision 2: preserve on-disk R (ckpts) and P (committed/persistedCommitted)
+		// across ForgetShard and restart; forgotten only marks the shard eligible
+		// for segment reclamation while its durable watermarks stay intact.
 		w.forgotten[fe.ShardID] = fe.LSN
-		delete(w.committed, fe.ShardID)
-		delete(w.persistedCommitted, fe.ShardID)
 	}
 	for _, e := range entries {
-		if _, isForg := w.forgotten[e.ShardID]; isForg {
-			clamped = true
-			continue
-		}
 		resetLoc, hasReset := w.shardResetPos[e.ShardID]
 		truncRules := w.shardTruncates[e.ShardID]
 		hasTruncate := len(truncRules) > 0
@@ -4203,10 +4206,6 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 		if e.LSN == 0 {
 			continue
 		}
-		if _, isForg := w.forgotten[e.ShardID]; isForg {
-			clamped = true
-			continue
-		}
 		resetLoc, hasReset := w.shardResetPos[e.ShardID]
 		truncRules := w.shardTruncates[e.ShardID]
 		hasTruncate := len(truncRules) > 0
@@ -4233,7 +4232,16 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 			continue
 		}
 		commitLSN := e.LSN
-		if st, hasShard := w.durableShards[e.ShardID]; hasShard && commitLSN > st.DurableLSN {
+		if forgetAt, isForg := w.forgotten[e.ShardID]; isForg {
+			maxValid := forgetAt
+			if st, hasShard := w.durableShards[e.ShardID]; hasShard && st.DurableLSN > maxValid {
+				maxValid = st.DurableLSN
+			}
+			if maxValid > 0 && commitLSN > maxValid {
+				commitLSN = maxValid
+				clamped = true
+			}
+		} else if st, hasShard := w.durableShards[e.ShardID]; hasShard && commitLSN > st.DurableLSN {
 			commitLSN = st.DurableLSN
 			clamped = true
 		}
@@ -4262,9 +4270,10 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 	return nil
 }
 
-// ForgetShard durably marks shardID as decommissioned in wal.ckpt and clears
-// its checkpoint and committed LSN watermarks so sealed WAL segments carrying
-// spans for shardID can be reclaimed even across restarts.
+// ForgetShard durably marks shardID as decommissioned in wal.ckpt while
+// preserving its on-disk checkpoint (R) and persisted committed LSN (P)
+// watermarks (Decision 2), so sealed WAL segments carrying spans for shardID
+// can be reclaimed across restarts without erasing durable commit/replay facts.
 //
 // Re-mounting shardID later via UnforgetShard, SetCheckpoint, WriteCheckpoints,
 // PersistCommittedLSN, AppendShardReset, AppendShardTruncate, or new WAL
@@ -4344,28 +4353,16 @@ func (w *WAL) forgetShardGuarded(shardID uint32, guard func() bool) (retErr erro
 	forgetAtLSN := w.durableShards[shardID].DurableLSN
 	oldForgetLSN, wasForgotten := w.forgotten[shardID]
 	w.commitMu.RLock()
-	_, hadCommit := w.committed[shardID]
-	_, hadPersisted := w.persistedCommitted[shardID]
-	_, hadCkptCommit := w.ckptCommitted[shardID]
+	_, hasDirtyCommit := w.dirtyCommitted[shardID]
+	unflushedCkptCommit := w.persistedCommitted[shardID] > w.ckptCommitted[shardID]
 	w.commitMu.RUnlock()
-	oldCkpt, hadCkpt := w.ckpts[shardID]
-	if wasForgotten && oldForgetLSN == forgetAtLSN && !hadCkpt && !hadCommit && !hadPersisted && !hadCkptCommit {
+	if wasForgotten && oldForgetLSN == forgetAtLSN && !hasDirtyCommit && !unflushedCkptCommit {
 		w.mu.Unlock()
 		return nil
 	}
 	w.forgotten[shardID] = forgetAtLSN
 	w.shardResetGen[shardID]++
 	w.mu.Unlock()
-
-	delete(w.ckpts, shardID)
-
-	w.commitMu.Lock()
-	oldCommit := w.committed[shardID]
-	oldPersisted := w.persistedCommitted[shardID]
-	delete(w.committed, shardID)
-	delete(w.persistedCommitted, shardID)
-	delete(w.dirtyCommitted, shardID)
-	w.commitMu.Unlock()
 
 	if err := w.persistCheckpointsLocked(); err != nil {
 		w.mu.Lock()
@@ -4375,20 +4372,6 @@ func (w *WAL) forgetShardGuarded(shardID uint32, guard func() bool) (retErr erro
 			delete(w.forgotten, shardID)
 		}
 		w.mu.Unlock()
-		if hadCkpt {
-			w.ckpts[shardID] = oldCkpt
-		}
-		if hadCommit || hadPersisted {
-			w.commitMu.Lock()
-			if hadCommit {
-				w.committed[shardID] = oldCommit
-			}
-			if hadPersisted {
-				w.persistedCommitted[shardID] = oldPersisted
-			}
-			w.syncDirtyCommitLocked(shardID)
-			w.commitMu.Unlock()
-		}
 		return err
 	}
 	return nil
@@ -4527,8 +4510,12 @@ func (w *WAL) RecordCommittedLSN(shardID uint32, lsn uint64) {
 		return
 	}
 	w.mu.RLock()
-	if st, hasShard := w.stagedShards[shardID]; hasShard && lsn > st.DurableLSN {
-		lsn = st.DurableLSN
+	durable := w.durableShards[shardID].DurableLSN
+	if !w.perShardLSN && durable == 0 && w.stagedShards[shardID].DurableLSN == 0 {
+		durable = w.durableLSN
+	}
+	if lsn > durable {
+		lsn = durable
 	}
 	if lsn > 0 {
 		w.commitMu.Lock()
@@ -4588,8 +4575,12 @@ func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 		oldForgottenLSN uint64
 	)
 	w.mu.Lock()
-	if st, hasShard := w.stagedShards[shardID]; hasShard && lsn > st.DurableLSN {
-		lsn = st.DurableLSN
+	durable := w.durableShards[shardID].DurableLSN
+	if !w.perShardLSN && durable == 0 && w.stagedShards[shardID].DurableLSN == 0 {
+		durable = w.durableLSN
+	}
+	if lsn > durable {
+		lsn = durable
 	}
 	if oldLSN, ok := w.forgotten[shardID]; ok {
 		wasForgotten = true

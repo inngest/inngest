@@ -6073,18 +6073,19 @@ func TestWALForgetShardPersistenceAndRemount(t *testing.T) {
 			t.Fatalf("append s1 seg2: %v", err)
 		}
 
-		// Forget shards 2 and 3; verify checkpoint/committed for shard 2 are cleared.
+		// Forget shards 2 and 3; Decision 2 preserves on-disk checkpoint (R) and
+		// persisted committed (P) watermarks for shard 2 while marking it forgotten.
 		if err := w.ForgetShard(2); err != nil {
 			t.Fatalf("ForgetShard(2): %v", err)
 		}
 		if err := w.ForgetShard(3); err != nil {
 			t.Fatalf("ForgetShard(3): %v", err)
 		}
-		if got := w.Checkpoint(2); got != 0 {
-			t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 0", got)
+		if got := w.Checkpoint(2); got != 3 {
+			t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 3 (Decision 2 preserves R)", got)
 		}
-		if got := w.CommittedLSN(2); got != 0 || w.PersistedCommittedLSN(2) != 0 {
-			t.Fatalf("committed(2) after ForgetShard = (%d, %d), want (0, 0)", got, w.PersistedCommittedLSN(2))
+		if got := w.CommittedLSN(2); got != 3 || w.PersistedCommittedLSN(2) != 3 {
+			t.Fatalf("committed(2) after ForgetShard = (%d, %d), want (3, 3) (Decision 2 preserves P)", got, w.PersistedCommittedLSN(2))
 		}
 
 		// Repeating ForgetShard on an already-forgotten shard must be a zero-I/O no-op.
@@ -6837,5 +6838,191 @@ func TestShardMinRetainedLSN(t *testing.T) {
 				t.Fatalf("final Close: %v", err)
 			}
 		})
+	}
+}
+
+func TestWALRecordAndPersistCommittedLSNCappedAtDurableNotStaged(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(9101))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Stage LSN 1 without syncing (S=1, D=0).
+	sa, err := w.AppendStaged(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 7,
+		Term:    1,
+		Payload: []byte("buffered"),
+	}, false)
+	if err != nil {
+		t.Fatalf("AppendStaged: %v", err)
+	}
+	if sa.LSN != 1 {
+		t.Fatalf("staged LSN = %d, want 1", sa.LSN)
+	}
+	if got := w.ShardDurableLSN(7); got != 0 {
+		t.Fatalf("precondition ShardDurableLSN(7) = %d, want 0", got)
+	}
+	if got := w.ShardStagedLSN(7); got != 1 {
+		t.Fatalf("precondition ShardStagedLSN(7) = %d, want 1", got)
+	}
+
+	// Recording or persisting commit above D=0 must cap at durable (0), never staged (1).
+	w.RecordCommittedLSN(7, 1)
+	if got := w.CommittedLSN(7); got != 0 {
+		t.Fatalf("CommittedLSN(7) while D=0 = %d, want 0 (must cap at durable, not staged)", got)
+	}
+	if err := w.PersistCommittedAll(); err != nil {
+		t.Fatalf("PersistCommittedAll while D=0: %v", err)
+	}
+	if got := w.PersistedCommittedLSN(7); got != 0 {
+		t.Fatalf("PersistedCommittedLSN(7) after PersistCommittedAll while D=0 = %d, want 0", got)
+	}
+	if err := w.PersistCommittedLSN(7, 1); err != nil {
+		t.Fatalf("PersistCommittedLSN(7, 1) while D=0: %v", err)
+	}
+	if got := w.PersistedCommittedLSN(7); got != 0 {
+		t.Fatalf("PersistedCommittedLSN(7) after PersistCommittedLSN while D=0 = %d, want 0", got)
+	}
+
+	// Once flushed (D=1), RecordCommittedLSN and PersistCommittedAll must persist 1.
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := w.ShardDurableLSN(7); got != 1 {
+		t.Fatalf("ShardDurableLSN(7) after Flush = %d, want 1", got)
+	}
+	w.RecordCommittedLSN(7, 1)
+	if err := w.PersistCommittedAll(); err != nil {
+		t.Fatalf("PersistCommittedAll after Flush: %v", err)
+	}
+	if got := w.PersistedCommittedLSN(7); got != 1 {
+		t.Fatalf("PersistedCommittedLSN(7) after Flush = %d, want 1", got)
+	}
+}
+
+func TestWALForgetShardPreservesDiskPAndRAcrossRestartAndReclaim(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(9102))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, sid := range []uint32{1, 2} {
+		for i := 1; i <= 4; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecSaveStep,
+				ShardID: sid,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s%d-%d", sid, i)),
+			}); err != nil {
+				t.Fatalf("append s%d-%d: %v", sid, i, err)
+			}
+		}
+	}
+	if err := w.SetCheckpoint(2, 3); err != nil {
+		t.Fatalf("SetCheckpoint(2, 3): %v", err)
+	}
+	if err := w.PersistCommittedLSN(2, 4); err != nil {
+		t.Fatalf("PersistCommittedLSN(2, 4): %v", err)
+	}
+	if err := w.SealActiveSegment(); err != nil {
+		t.Fatalf("SealActiveSegment: %v", err)
+	}
+	if _, err := w.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		Payload: []byte("s1-seg2"),
+	}); err != nil {
+		t.Fatalf("append s1 seg2: %v", err)
+	}
+
+	// Decision 2: ForgetShard must preserve on-disk R (Checkpoint) and P (PersistedCommittedLSN).
+	if err := w.ForgetShard(2); err != nil {
+		t.Fatalf("ForgetShard(2): %v", err)
+	}
+	if !w.IsShardForgotten(2) {
+		t.Fatalf("IsShardForgotten(2) = false, want true")
+	}
+	if got := w.Checkpoint(2); got != 3 {
+		t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 3", got)
+	}
+	if got := w.PersistedCommittedLSN(2); got != 4 {
+		t.Fatalf("PersistedCommittedLSN(2) after ForgetShard = %d, want 4", got)
+	}
+	// Truncate below preserved P=4 must still be rejected.
+	if err := w.AppendShardTruncate(2, 1, 2, 0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("AppendShardTruncate(2, 2) after ForgetShard = %v, want ErrTruncateBelowCommitted", err)
+	}
+
+	// Crash and reopen: R=3 and P=4 must survive on disk while shard 2 remains forgotten.
+	fs.Crash(sim.PowerLossDropAll)
+	_ = w.Close()
+
+	w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen 1: %v", err)
+	}
+	if !w2.IsShardForgotten(2) {
+		t.Fatalf("reopen 1: IsShardForgotten(2) = false, want true")
+	}
+	if got := w2.Checkpoint(2); got != 3 {
+		t.Fatalf("reopen 1: Checkpoint(2) = %d, want 3", got)
+	}
+	if got := w2.PersistedCommittedLSN(2); got != 4 {
+		t.Fatalf("reopen 1: PersistedCommittedLSN(2) = %d, want 4", got)
+	}
+
+	// Reclaim must still reclaim segment 1 because shard 2 is forgotten.
+	n, err := w2.Reclaim(func(sid uint32) uint64 {
+		if sid == 1 {
+			return 5
+		}
+		return 0
+	}, 0)
+	if err != nil || n != 1 {
+		t.Fatalf("Reclaim after ForgetShard = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// Crash and reopen AFTER segment 1 was deleted: R=3 and P=4 must STILL be preserved!
+	fs.Crash(sim.PowerLossDropAll)
+	_ = w2.Close()
+
+	w3, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("reopen 2: %v", err)
+	}
+	defer func() { _ = w3.Close() }()
+	if !w3.IsShardForgotten(2) {
+		t.Fatalf("reopen 2: IsShardForgotten(2) = false, want true")
+	}
+	if got := w3.Checkpoint(2); got != 3 {
+		t.Fatalf("reopen 2: Checkpoint(2) = %d, want 3", got)
+	}
+	if got := w3.PersistedCommittedLSN(2); got != 4 {
+		t.Fatalf("reopen 2: PersistedCommittedLSN(2) = %d, want 4", got)
+	}
+	if err := w3.AppendShardTruncate(2, 1, 2, 0); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("reopen 2: AppendShardTruncate(2, 2) = %v, want ErrTruncateBelowCommitted", err)
+	}
+
+	// AppendShardReset resets shard 2 cleanly (un-forgetting and clearing R/P to 0).
+	if err := w3.AppendShardReset(2, 2, 0, 0); err != nil {
+		t.Fatalf("AppendShardReset(2, 0): %v", err)
+	}
+	if w3.IsShardForgotten(2) {
+		t.Fatalf("IsShardForgotten(2) after AppendShardReset = true, want false")
+	}
+	if got := w3.Checkpoint(2); got != 0 {
+		t.Fatalf("Checkpoint(2) after AppendShardReset(0) = %d, want 0", got)
+	}
+	if got := w3.PersistedCommittedLSN(2); got != 0 {
+		t.Fatalf("PersistedCommittedLSN(2) after AppendShardReset(0) = %d, want 0", got)
 	}
 }

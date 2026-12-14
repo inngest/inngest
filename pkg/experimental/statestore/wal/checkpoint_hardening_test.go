@@ -2494,9 +2494,11 @@ func TestForgetThenResetLowerLSNTwoCrashDoesNotResurrectForgotten(t *testing.T) 
 		fs.mu.Unlock()
 
 		// AppendShardReset clears forgotten in wal.ckpt BEFORE persisting
-		// RecShardReset(20), so post-reset clamp has nothing left to rewrite.
-		if err := w.AppendShardReset(1, 2, 20, 0xBEEF); err != nil {
-			t.Fatalf("AppendShardReset(20): %v", err)
+		// RecShardReset(20); with Decision 2 preserving R=50 and P=100 across
+		// ForgetShard, the post-reset wal.ckpt clamp hits the injected crash
+		// failure on wal.ckpt.tmp right after RecShardReset(20) Fdatasyncs.
+		if err := w.AppendShardReset(1, 2, 20, 0xBEEF); err == nil {
+			t.Fatalf("expected injected wal.ckpt.tmp failure during post-reset clamp after RecShardReset(20)")
 		}
 
 		// Crash #1: power loss & reopen.
