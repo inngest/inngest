@@ -38,18 +38,32 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 function OrganizationSettingsPage() {
   const location = useLocation();
   const { value: enabled } = useBooleanFlag('dashboard-rbac');
-  if (
+  const [manageMembers, setManageMembers] = useState(false);
+  const membersPage =
     enabled &&
     location.pathname.replace(/\/$/, '') ===
-      '/settings/organization/organization-members'
-  )
-    return <RoleSettings />;
+      '/settings/organization/organization-members';
+  if (membersPage && !manageMembers)
+    return <RoleSettings onManageMembers={() => setManageMembers(true)} />;
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||
     location.pathname === '/settings/organization/';
 
   return (
     <div className="flex w-full flex-col justify-start">
+      {membersPage && (
+        <div className="mb-4 flex flex-wrap items-center gap-4">
+          <Button
+            kind="secondary"
+            appearance="outlined"
+            label="Back to members and roles"
+            onClick={() => setManageMembers(false)}
+          />
+          <p className="text-subtle text-sm">
+            Use Members and roles to invite someone with a custom role.
+          </p>
+        </div>
+      )}
       <OrganizationProfile
         key={location.pathname}
         routing="path"

@@ -21,6 +21,11 @@ vi.mock('@clerk/tanstack-react-start', () => ({
   }),
 }));
 
+vi.mock('@/components/FeatureFlags/hooks', () => ({
+  useBooleanFlag: () => ({ value: true, isReady: true }),
+}));
+
+const manageMembers = vi.fn();
 const request = vi.fn();
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
@@ -30,6 +35,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   request.mockReset();
+  manageMembers.mockClear();
 });
 
 beforeEach(() => {
@@ -48,14 +54,31 @@ beforeEach(() => {
   };
   request.mockImplementation(async () =>
     Response.json({
-      members: [member],
+      members: [
+        member,
+        { ...member, id: 'm2', email: 'reader@example.com', role: 'r1' },
+      ],
       roles: [
-        { id: 'org:admin', name: 'Admin' },
-        { id: 'org:member', name: 'Member' },
-        { id: 'r1', name: 'Read only' },
+        {
+          id: 'org:admin',
+          name: 'Admin',
+          grants: ['runs:read:get', 'runs:write:cancel'],
+        },
+        {
+          id: 'org:member',
+          name: 'Member',
+          grants: ['runs:read:get', 'runs:write:cancel'],
+        },
+        { id: 'r1', name: 'Read only', grants: ['runs:read:get'] },
       ],
       invitations: [],
-      groups: [],
+      groups: [
+        {
+          resource: 'runs',
+          read: ['runs:read:get'],
+          write: ['runs:write:cancel'],
+        },
+      ],
       enabled: true,
     }),
   );
@@ -63,7 +86,7 @@ beforeEach(() => {
   render(
     <QueryClientProvider client={new QueryClient()}>
       <TooltipProvider>
-        <RoleSettings />
+        <RoleSettings onManageMembers={manageMembers} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -104,6 +127,61 @@ it('requires an explicit role before sending an invitation', async () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ email, role: 'r1' }),
+      }),
+    ),
+  );
+});
+
+it('keeps Clerk membership controls within reach for admins', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: 'Manage admins and remove members',
+    }),
+  );
+  expect(manageMembers).toHaveBeenCalledOnce();
+});
+
+it('creates a role with just the selected grants', async () => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Create role' }));
+  fireEvent.change(await screen.findByLabelText('Role name'), {
+    target: { value: 'Observer' },
+  });
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Read' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save role' }));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ name: 'Observer', grants: ['runs:read:get'] }),
+      }),
+    ),
+  );
+});
+
+it('updates grants but prevents deleting an assigned role', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Edit Read only role' }),
+  );
+  expect(
+    (await screen.findByRole<HTMLInputElement>('radio', { name: 'Runs: Read' }))
+      .checked,
+  ).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Delete role' })).toBeNull();
+  expect(
+    screen.getByText(/Saving changes affects reader@example.com/),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/r1',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({
+          name: 'Read only',
+          grants: ['runs:read:get', 'runs:write:cancel'],
+        }),
       }),
     ),
   );

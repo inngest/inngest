@@ -35,7 +35,9 @@ const endpoint = '/dashboard/roles/';
 const directoryTable =
   'border-subtle rounded-md border [&_table]:table-fixed max-sm:[&_td]:px-2 max-sm:[&_th]:px-2';
 
-export function RoleSettings() {
+type RoleSettingsProps = { onManageMembers: () => void };
+
+export function RoleSettings({ onManageMembers }: RoleSettingsProps) {
   const { orgId, userId, orgRole, isLoaded } = useAuth();
   if (!isLoaded) return null;
   if (!orgId || !userId || orgRole !== 'org:admin') {
@@ -45,7 +47,14 @@ export function RoleSettings() {
       </p>
     );
   }
-  return <DirectoryEditor key={orgId + userId} orgId={orgId} userId={userId} />;
+  return (
+    <DirectoryEditor
+      key={orgId + userId}
+      orgId={orgId}
+      userId={userId}
+      onManageMembers={onManageMembers}
+    />
+  );
 }
 
 function panelTitle(panel: Role | 'invite') {
@@ -54,7 +63,11 @@ function panelTitle(panel: Role | 'invite') {
   return panel.id ? 'Edit role' : 'Create role';
 }
 
-function DirectoryEditor({ orgId, userId }: { orgId: string; userId: string }) {
+function DirectoryEditor({
+  orgId,
+  userId,
+  onManageMembers,
+}: RoleSettingsProps & { orgId: string; userId: string }) {
   const request = useInngestAPIFetch();
   const [panel, setPanel] = useState<Role | 'invite'>();
   const [filter, setFilter] = useState('');
@@ -116,13 +129,22 @@ function DirectoryEditor({ orgId, userId }: { orgId: string; userId: string }) {
           <h1 className="text-basis text-lg font-medium sm:text-xl">
             Members and roles
           </h1>
-          <Button
-            label="Invite member"
-            icon={<RiUserAddLine />}
-            iconSide="left"
-            disabled={busy}
-            onClick={() => edit('invite')}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              kind="secondary"
+              appearance="outlined"
+              label="Manage admins and remove members"
+              disabled={busy}
+              onClick={onManageMembers}
+            />
+            <Button
+              label="Invite member"
+              icon={<RiUserAddLine />}
+              iconSide="left"
+              disabled={busy}
+              onClick={() => edit('invite')}
+            />
+          </div>
         </div>
         <p className="text-subtle text-sm">
           Each member has one role. Changes apply immediately to all
