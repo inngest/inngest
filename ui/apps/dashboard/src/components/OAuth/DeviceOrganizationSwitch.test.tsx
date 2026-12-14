@@ -244,6 +244,26 @@ describe('logins from inngest deploy', () => {
     expect(submissions()).toHaveLength(0);
   });
 
+  it('drops a name typed in the form when going back to the card', async () => {
+    renderApproval(computeUrl);
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Customize permissions' }),
+    );
+    fireEvent.change(screen.getByDisplayValue('Inngest CLI'), {
+      target: { value: 'x'.repeat(200) },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Reset to Compute preset' }),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Approve access' }),
+    );
+    await screen.findByRole('heading', { name: 'Inngest CLI connected' });
+    expect(JSON.parse(String(submissions()[0][1].body))).toMatchObject({
+      session_name: 'Inngest CLI',
+    });
+  });
+
   it('shows the full form when this user cannot grant a deploy', async () => {
     permissionGroups = [
       { resource: 'images', read: ['images:read:*'], write: [] },

@@ -570,7 +570,11 @@ function OAuthAuthorizationForm({
             appearance="outlined"
             size="small"
             label="Reset to Compute preset"
-            onClick={() => setCustomized(false)}
+            onClick={() => {
+              // the card hides the name, so don't submit one typed here
+              setSessionName(details.default_session_name);
+              setCustomized(false);
+            }}
             disabled={submitting}
           />
         </div>
