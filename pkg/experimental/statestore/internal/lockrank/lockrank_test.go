@@ -12,8 +12,8 @@ import (
 // TestLockUnlock runs in both builds.  it locks in rank order, so it passes
 // with the tag too.
 func TestLockUnlock(t *testing.T) {
-	var mu Mutex[KVApply]
-	var rw RWMutex[KVStage]
+	var mu Mutex[RuntimeApply]
+	var rw RWMutex[RuntimeStage]
 	var _ sync.Locker = &mu
 
 	mu.Lock()

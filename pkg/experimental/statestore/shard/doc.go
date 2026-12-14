@@ -95,12 +95,21 @@
 // these relationships apply to every engine and every replica role, except
 // for the differences listed at the top of this file.
 //
-//	K <= P <= C <= D <= S        (and on a primary: C <= Q <= D)
+//	K <= P <= C <= D <= S        (followers and non-buffered primaries; on primary: C <= Q <= D)
+//	K <= P <= D <= S, P <= C <= S (buffered group-commit primary: T_wal > 0, RF >= 2, !IsAutoSync; C <= Q <= S)
 //	K <= A <= C
-//	R <= K + 1 and F <= K + 1    (with F at or below every live pin)
+//	R <= K + 1 and F <= K + 1    (with F at or below every live pin; F == 0 when !WALRegistered)
 //
 // Engine-specific and role-specific constraints:
 //
+//   - Buffered primary WAL (T_wal > 0, RF >= 2, !IsAutoSync): follower fsyncs
+//     provide quorum durability while the primary's local WAL flushes on its
+//     timer, so C and Q may lead D up to S. Nothing written outside the WAL may
+//     exceed D (P <= D and K <= P <= D), and leaving buffered mode (deposition,
+//     hook detach, fence) flushes local WAL so C <= D holds immediately.
+//   - ForgetShard (Decision 2): forgetting a shard from the shared WAL
+//     coordinator clears ONLY F = 0 and WALRegistered = false so sealed WAL
+//     segments can be reclaimed, while preserving on-disk P and R in wal.ckpt.
 //   - KV: A <= P, because apply writes to Pebble, which lives outside the WAL.
 //   - Runs and queue: no cold block, spill, or checkpoint contains an LSN above P.
 //   - Follower: C is never above the leader's Q, and never above the verified
@@ -179,8 +188,9 @@
 //     typed overload error. Otherwise it appends durably (verifying a non-zero
 //     prefix hash chain) and enqueues records into Staging without advancing
 //     C.
-//   - AdvanceCommit caps the commit point at DurableLSN (D, never StagedLSN
-//     S), publishes C, and wakes the applier and commit waiters.
+//   - AdvanceCommit caps the commit point at DurableLSN (D, or StagedLSN S on a
+//     buffered group-commit primary), publishes C, records min(C, D) in WAL
+//     memory so P <= D always holds, and wakes the applier and commit waiters.
 //   - On a budget reject (with the WAL unchanged), Follower calls
 //     AdvanceCommit(commitLimitLocked(batch)) so only the prefix already
 //     verified in batch.Term can drain. On a successful append, Follower marks
