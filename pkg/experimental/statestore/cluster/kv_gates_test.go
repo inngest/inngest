@@ -312,28 +312,32 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			wantVal := kvEncodeVal(1, strings.Repeat("a", 3000))
-			m1, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: wantVal,
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: wantVal,
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			m1 := p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   otherKey,
-				Value: bytes.Repeat([]byte("b"), 3200),
-				TTL:   time.Hour,
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   otherKey,
+					Value: bytes.Repeat([]byte("b"), 3200),
+					TTL:   time.Hour,
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StageOther")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
+			p2.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedAll())
@@ -367,7 +371,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 					"commitLSN":       int(sh.CommittedLSN()),
 					"persistedCommit": int(coord.WAL().PersistedCommittedLSN(kvTestShard)),
 					"fenced":          sh.IsFenced(),
-					"lastLSN":         int(sh.walLastLSN.Load()),
+					"lastLSN":         int(sh.rt.StagedLSN()),
 					"overlay":         kvEmptyOverlay(),
 					"engMem":          engMem,
 					"engDisk":         engDisk,
@@ -466,12 +470,17 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				_ = coord.Close()
 			}()
 
+			rec2Ready := make(chan struct{}, 1)
 			sh.SetReplicationHook(idemRecordHook(func(_ context.Context, r wal.Record) error {
 				if r.LSN == 2 {
 					cp := cloneWALRecord(r)
 					uncommittedRecMu.Lock()
 					uncommittedRec = &cp
 					uncommittedRecMu.Unlock()
+					select {
+					case rec2Ready <- struct{}{}:
+					default:
+					}
 				}
 				return nil
 			}))
@@ -481,16 +490,18 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// LSN 1: committed & persisted, still waiting in overlay before Apply.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, "committed"),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, "committed"),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -503,12 +514,18 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			}))
 
 			// LSN 2: staged uncommitted diverged write in WAL + overlay.
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, "diverged"),
-				TTL:   kvEncodeTTL(2),
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, "diverged"),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
+			select {
+			case <-rec2Ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for replication hook on LSN 2")
+			}
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			// ApplyPersisted(1) drains only committed LSN 1 in the unmutated path;
@@ -528,7 +545,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 						"commitLSN":       int(sh.CommittedLSN()),
 						"persistedCommit": int(coord.WAL().PersistedCommittedLSN(kvTestShard)),
 						"fenced":          sh.IsFenced(),
-						"lastLSN":         int(sh.walLastLSN.Load()),
+						"lastLSN":         int(sh.rt.StagedLSN()),
 						"engMem":          engMem,
 						"engDisk":         engDisk,
 						"snap":            rec.snap,
@@ -544,9 +561,13 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			invErr = checkEngineMatchesWALPrefix(t, sh.eng, coord.WAL(), kvTestShard, trackedKey, maxAllowed)
 
 			// Fence and truncate the diverged uncommitted tail at LSN 1.
-			_, _, _, err = sh.Fence()
+			_, _, _, err := sh.Fence()
 			require.NoError(t, err)
-			require.NoError(t, sh.TruncateWAL(anchor.Term, 1, anchor.PrefixHash))
+			p2.waitUncommittedErr(t)
+			if truncErr := sh.TruncateWAL(anchor.Term, 1, anchor.PrefixHash); truncErr != nil {
+				require.True(t, mutate, "unmutated TruncateWAL must succeed: %v", truncErr)
+				require.ErrorIs(t, truncErr, engine.ErrSuffixAlreadyApplied)
+			}
 			rollbackErr = sh.RebuildFromWAL(1)
 
 			if rollbackErr == nil {
@@ -647,16 +668,18 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// LSN 1: Put(K) -> Commit -> Persist -> Apply -> Flush.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, ""),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, ""),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -665,34 +688,42 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			require.NoError(t, sh.ApplyPersisted(1))
 			rec.observe(t, ctx, sh, coord, h, "DropApplied")
 
-			_, err = sh.eng.Flush()
+			_, err := sh.eng.Flush()
 			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
 
 			// LSN 2: Extend(K) (OpSetMeta), LSN 3: Put(otherKey) to split reopen
 			// apply batches so value coalescing does not collapse LSN 2 with LSN 4,
 			// LSN 4: Delete(K) (OpDelete).
-			require.NoError(t, sh.Table().Extend(ctx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds()))
+			p2 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+				return sh.Table().Extend(opCtx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds())
+			})
 			rec.observe(t, ctx, sh, coord, h, "StageMeta")
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
+			p2.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   otherKey,
-				Value: bytes.Repeat([]byte("o"), 128),
-				TTL:   time.Hour,
+			p3 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   otherKey,
+					Value: bytes.Repeat([]byte("o"), 128),
+					TTL:   time.Hour,
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StageOther")
 			rec.quorumCommit = 3
 			sh.SetCommittedLSN(3)
+			p3.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
-			require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
+			p4 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+				return sh.Table().Delete(opCtx, kvstore.DeleteReq{Key: trackedKey})
+			})
 			rec.observe(t, ctx, sh, coord, h, "StageDel")
 			rec.quorumCommit = 4
 			sh.SetCommittedLSN(4)
+			p4.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 4))
@@ -773,9 +804,16 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			}
 
 			sh, coord := openKVGateShard(t, clk, walFS, backend)
+			rec2Ready := make(chan struct{}, 1)
 			sh.SetReplicationHook(idemRecordHook(func(_ context.Context, r wal.Record) error {
 				if onRec != nil {
 					onRec(cloneWALRecord(r))
+				}
+				if r.LSN == 2 {
+					select {
+					case rec2Ready <- struct{}{}:
+					default:
+					}
 				}
 				return nil
 			}))
@@ -784,16 +822,18 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// LSN 1: committed, persisted, applied, flushed.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, "committed"),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, "committed"),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -805,13 +845,20 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
 
 			// LSN 2: staged uncommitted in WAL + overlay (CommittedLSN stays 1).
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, "uncommitted"),
-				TTL:   kvEncodeTTL(2),
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, "uncommitted"),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
+			select {
+			case <-rec2Ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for replication hook on LSN 2")
+			}
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			p2.cancelAndWaitUncommitted(t)
 
 			return sh, coord, h, rec
 		}
@@ -3024,11 +3071,9 @@ func observeClusterKVShard(
 	commitLSN := int(sh.CommittedLSN())
 	persistedCommit := int(w.PersistedCommittedLSN(shardID))
 	fenced := sh.IsFenced()
-	lastLSN := int(sh.walLastLSN.Load())
+	lastLSN := int(sh.rt.StagedLSN())
 
-	sh.applyStateMu.Lock()
-	eng := sh.eng
-	sh.applyStateMu.Unlock()
+	eng := sh.engAdapter.rawEngine()
 	engMem := readKVSpecEng(t, eng, rec.trackedKey, rec.baseMS)
 	engDisk := readKVSpecDurableEng(t, &kvBackendHarness{kind: kvBackendMem, simFS: kvFS}, rec.trackedKey, rec.baseMS)
 

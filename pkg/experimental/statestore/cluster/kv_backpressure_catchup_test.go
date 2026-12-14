@@ -13,6 +13,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -809,15 +810,20 @@ func containsNode(nodes []string, target string) bool {
 	return false
 }
 
-// Sanity check that errors.Is still matches ErrOverlayFull on wrapped errors.
+// Sanity check that typed OverloadReason ack detection ignores error text and
+// requires a non-unknown OverloadReason with !OK, !NeedCatchup, !NeedTruncate.
 func TestKVOverlayFullAckDetection(t *testing.T) {
 	err := fmt.Errorf("apply failed: %w", kvstore.ErrOverlayFull)
 	require.True(t, errors.Is(err, kvstore.ErrOverlayFull))
-	require.True(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: err.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: true, ErrMsg: err.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedCatchup: true, ErrMsg: err.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedTruncate: true, ErrMsg: err.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: "io error"}))
+	oe, ok := asOverloadError(err)
+	require.True(t, ok)
+	require.Equal(t, shard.OverloadOverlayBudget, oe.Reason)
+	require.True(t, isOverloadAck(ReplAckMsg{OK: false, OverloadReason: shard.OverloadOverlayBudget, ErrMsg: err.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: err.Error()}), "string-only ErrMsg without typed OverloadReason must not match")
+	require.False(t, isOverloadAck(ReplAckMsg{OK: true, OverloadReason: shard.OverloadOverlayBudget, ErrMsg: err.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, NeedCatchup: true, OverloadReason: shard.OverloadOverlayBudget, ErrMsg: err.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, NeedTruncate: true, OverloadReason: shard.OverloadOverlayBudget, ErrMsg: err.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: "io error"}))
 }
 
 type slowApplyKVSnapshotEngine struct {

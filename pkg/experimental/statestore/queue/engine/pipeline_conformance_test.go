@@ -429,10 +429,10 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		ColdIndex:    coldIdx,
 		Clock:        clk,
 		RecordType:   DefaultQueueRecordType,
-		Term:         queueConformTerm,
-		StageOnly:    true,
-		MaxKHot:      4,
-		MinKHot:      1,
+		Term:           queueConformTerm,
+		CommitTracking: true,
+		MaxKHot:        4,
+		MinKHot:        1,
 		MaxParkTTLMS:           5000,
 		PoisonOnFree:           true,
 		DisableShallowColdFIFO: true,
@@ -443,6 +443,7 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		_ = w.Close()
 		t.Fatalf("OpenShard: %v", err)
 	}
+	setTestStageOnly(sh, true)
 
 	ptr := makePtr(1, 1, 1001)
 	trackedID := []byte("tracked-item-1")
@@ -1089,7 +1090,7 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 		RecordType:   DefaultQueueRecordType,
 		Term:         queueConformTerm,
 		StartFenced:            true,
-		StageOnly:              true,
+		CommitTracking:         true,
 		MaxKHot:                4,
 		MinKHot:                1,
 		MaxParkTTLMS:           5000,
@@ -1099,6 +1100,7 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	if err != nil {
 		h.t.Fatalf("OpenShard after crash: %v", err)
 	}
+	setTestStageOnly(sh, true)
 	h.sh = sh
 }
 
@@ -1150,6 +1152,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		// AdvanceCommit(1) -> immediately promotes to volatile DRAM via Shard.
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		if st := h.tbl().Stats(); st.BacklogSize != 1 || st.HotItemCount != 1 || st.OverlayBytes != 0 {
 			t.Fatalf("expected committed item in DRAM, got %+v", st)
 		}
@@ -1223,6 +1228,10 @@ func TestQueuePipelineConform(t *testing.T) {
 			// Concurrent AdvanceCommit(2): decrements BacklogSize to 0 immediately.
 			h.quorumCommit = 2
 			h.sh.AdvanceCommit(2)
+			if err := h.sh.FlushPendingReplicated(); err != nil {
+				hookErr = fmt.Errorf("FlushPendingReplicated(2): %w", err)
+				return
+			}
 			if st := h.tbl().Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
 				hookErr = fmt.Errorf("expected BacklogSize=0 after cancel commit, got %+v", st)
 				return
@@ -1318,6 +1327,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -1336,6 +1348,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageClaim")
 		h.quorumCommit = 2
 		h.sh.AdvanceCommit(2)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(2): %v", err)
+		}
 		ipEntry, ok := h.tbl().inProg.Get(h.trackedHash)
 		if !ok {
 			t.Fatalf("expected tracked item in inProg after Claim commit")
@@ -1355,6 +1370,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageRequeue")
 		h.quorumCommit = 3
 		h.sh.AdvanceCommit(3)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(3): %v", err)
+		}
 		if st := h.tbl().Stats(); st.BacklogSize != 1 || st.HotItemCount != 1 || st.InProgCount != 0 {
 			t.Fatalf("expected item requeued hot after commit, got %+v", st)
 		}
@@ -1410,7 +1428,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		// Post-conformance verification: unfence, claim recovered item, and assert
 		// payload is "requeue-v2" (not reverted to "requeue-v1").
 		h.sh.Unfence(0)
-		h.sh.SetStageOnly(false)
+		setTestStageOnly(h.sh, false)
 		clm, err := h.tbl().ClaimBatch(ctx, queue.ClaimBatchReq{
 			Pointer:    h.ptr,
 			MaxItems:   1,
@@ -1446,6 +1464,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 
 		// LSN 2: Claim -> Commit.
@@ -1460,6 +1481,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageClaim")
 		h.quorumCommit = 2
 		h.sh.AdvanceCommit(2)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(2): %v", err)
+		}
 		ipEntry, ok := h.tbl().inProg.Get(h.trackedHash)
 		if !ok {
 			t.Fatalf("expected tracked item in inProg after Claim commit")
@@ -1477,6 +1501,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageAck")
 		h.quorumCommit = 3
 		h.sh.AdvanceCommit(3)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(3): %v", err)
+		}
 		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.InProgCount != 0 {
 			t.Fatalf("expected empty table after Ack commit, got %+v", st)
 		}
@@ -1546,9 +1573,9 @@ func TestQueuePipelineConform(t *testing.T) {
 			Cold:       recvCold,
 			ColdIndex:  recvColdIdx,
 			Clock:      h.clk,
-			RecordType: DefaultQueueRecordType,
-			Term:       queueConformTerm,
-			StageOnly:  true,
+			RecordType:     DefaultQueueRecordType,
+			Term:           queueConformTerm,
+			CommitTracking: true,
 		})
 		if err != nil {
 			unpin()
@@ -1557,6 +1584,7 @@ func TestQueuePipelineConform(t *testing.T) {
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver shard: %v", err)
 		}
+		setTestStageOnly(recvSh, true)
 		h.receiverWAL = recvWAL
 		h.receiverCold = recvCold
 		h.receiverColdFS = recvColdFS
@@ -1694,6 +1722,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -1758,6 +1789,9 @@ func TestQueuePipelineConform(t *testing.T) {
 
 		h.quorumCommit = 2
 		h.sh.AdvanceCommit(2)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(2): %v", err)
+		}
 		if st := h.tbl().Stats(); st.BacklogSize != 0 || st.InProgCount != 1 {
 			t.Fatalf("expected item claimed after truncate rollback, got %+v", st)
 		}
@@ -1789,6 +1823,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -1876,7 +1913,7 @@ func TestQueuePipelineConform(t *testing.T) {
 			RecordType:   DefaultQueueRecordType,
 			Term:         queueConformTerm,
 			StartFenced:            true,
-			StageOnly:              true,
+			CommitTracking:         true,
 			MaxKHot:                4,
 			MinKHot:                1,
 			MaxParkTTLMS:           5000,
@@ -1885,6 +1922,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenShard quarantine: %v", err)
 		}
+		setTestStageOnly(sh, true)
 		h.sh = sh
 		if !h.sh.NeedsCatchup() || !h.sh.IsFenced() || !h.cold.HasInstallMarker() || !h.cold.NeedsCatchup() {
 			t.Fatalf("expected quarantined shard with install marker + needsCatchup, got fenced=%v needsCatchup=%v marker=%v coldCatchup=%v",
@@ -2003,6 +2041,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -2171,6 +2212,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -2292,9 +2336,9 @@ func TestQueuePipelineConform(t *testing.T) {
 			Cold:       recvCold,
 			ColdIndex:  recvColdIdx,
 			Clock:      h.clk,
-			RecordType: DefaultQueueRecordType,
-			Term:       queueConformTerm,
-			StageOnly:  true,
+			RecordType:     DefaultQueueRecordType,
+			Term:           queueConformTerm,
+			CommitTracking: true,
 		})
 		if err != nil {
 			unpin()
@@ -2303,6 +2347,7 @@ func TestQueuePipelineConform(t *testing.T) {
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver shard: %v", err)
 		}
+		setTestStageOnly(recvSh, true)
 		h.receiverWAL = recvWAL
 		h.receiverCold = recvCold
 		h.receiverColdFS = recvColdFS
@@ -2360,7 +2405,7 @@ func TestQueuePipelineConform(t *testing.T) {
 
 		// Post-conformance live receiver verification: unfence & claim the recovered item!
 		recvSh.Unfence(0)
-		recvSh.SetStageOnly(false)
+		setTestStageOnly(recvSh, false)
 		clm, err := recvSh.Table().ClaimBatch(ctx, queue.ClaimBatchReq{
 			Pointer:    h.ptr,
 			MaxItems:   1,
@@ -2399,6 +2444,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageEnqueue")
 		h.quorumCommit = 1
 		h.sh.AdvanceCommit(1)
+		if err := h.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated(1): %v", err)
+		}
 		h.observe("AdvanceCommit")
 		if err := h.sh.PersistCommit(1); err != nil {
 			t.Fatalf("PersistCommit(1): %v", err)
@@ -2448,6 +2496,10 @@ func TestQueuePipelineConform(t *testing.T) {
 
 				h.quorumCommit = 2
 				h.sh.AdvanceCommit(2)
+				if err := h.sh.FlushPendingReplicated(); err != nil {
+					done <- fmt.Errorf("FlushPendingReplicated(2): %w", err)
+					return
+				}
 				if tombLSN, canceled := h.tbl().tombstones.IsItemCanceled(h.trackedHash); !canceled || tombLSN != 2 {
 					done <- fmt.Errorf("expected item tombstoned at LSN 2 after concurrent cancel commit, got canceled=%v lsn=%d", canceled, tombLSN)
 					return
@@ -2522,7 +2574,7 @@ func TestQueuePipelineConform(t *testing.T) {
 
 		// Post-conformance live verification: unfence & claim the recovered item!
 		h.sh.Unfence(0)
-		h.sh.SetStageOnly(false)
+		setTestStageOnly(h.sh, false)
 		clm, err := h.tbl().ClaimBatch(ctx, queue.ClaimBatchReq{
 			Pointer:    h.ptr,
 			MaxItems:   1,
@@ -2880,9 +2932,9 @@ func newQPFollowerNode(
 		Clock:         clk,
 		RecordType:    DefaultQueueRecordType,
 		Term:          queueConformTerm,
-		StartFenced:   startFenced,
-		StageOnly:     true,
-		DeferApply:    deferApply,
+		StartFenced:    startFenced,
+		CommitTracking: true,
+		DeferApply:     deferApply,
 		ArenaMaxBytes:          arenaMaxBytes,
 		MaxKHot:                4,
 		MinKHot:                1,
@@ -2896,6 +2948,7 @@ func newQPFollowerNode(
 		_ = w.Close()
 		t.Fatalf("OpenShard: %v", err)
 	}
+	setTestStageOnly(sh, true)
 	return &qpFollowerNode{
 		walFS:     walFS,
 		coldFS:    coldFS,
@@ -3246,6 +3299,9 @@ func (h *qpFollowerHarness) advancePrimaryCommit(nextQ uint64) {
 	}
 	h.quorumCommit = int(nextQ)
 	h.primary.sh.AdvanceCommit(nextQ)
+	if err := h.primary.sh.FlushPendingReplicated(); err != nil {
+		h.t.Fatalf("primary.FlushPendingReplicated(%d): %v", nextQ, err)
+	}
 }
 
 func requireQueuePipelineFollowerConform(t *testing.T, everystateBin, name string, obs []qpObs) {
@@ -3311,6 +3367,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
 			t.Fatalf("fol heartbeat(1): %v", err)
 		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("fol flush(1): %v", err)
+		}
 		h.observe("FollowerAdvanceCommit")
 
 		// LSN 2: Non-tracked filler item at head of h.ptr (AtMS = now < now+100).
@@ -3331,6 +3390,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.observe("AdvanceCommit")
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 2); err != nil {
 			t.Fatalf("fol heartbeat(2): %v", err)
+		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("fol flush(2): %v", err)
 		}
 		h.observe("FollowerAdvanceCommit")
 
@@ -3354,24 +3416,25 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		// and FlushPendingReplicatedContext so we deterministically observe
 		// arenaFull=true before promotion drain (Scenario F3 below exercises
 		// unpaused asynchronous runApplier recovery).
-		h.fol.sh.pauseAndDrainApply()
+		h.fol.sh.Runtime().PauseAndDrainApply()
 
 		// Heartbeat raises follower commitLSN to 3 -> hits ErrArenaFull, MUST return nil!
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 3); err != nil {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("fol heartbeat(3) must succeed on ErrArenaFull, got %v", err)
 		}
+		_ = h.fol.sh.Table().Apply(3)
 		if err := h.fol.sh.UnhealthyError(); err != nil {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("fol UnhealthyError() must be nil under ErrArenaFull, got %v", err)
 		}
 		if !errors.Is(h.fol.sh.Table().LastApplyError(), queue.ErrArenaFull) {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("expected follower LastApplyError=ErrArenaFull, got %v (applied=%d committed=%d)",
 				h.fol.sh.Table().LastApplyError(), h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
 		}
 		if h.fol.sh.AppliedLSN() != 2 || h.fol.sh.CommittedLSN() != 3 {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("expected follower applied=2 committed=3, got applied=%d committed=%d",
 				h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
 		}
@@ -3379,22 +3442,21 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 
 		// Failover sequence: fence old primary, fence follower, drain FlushPendingReplicatedContext!
 		if _, _, _, err := h.primary.sh.Fence(); err != nil {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("primary.Fence: %v", err)
 		}
 		h.observe("FenceStore")
 
 		if _, _, _, err := h.fol.sh.Fence(); err != nil {
-			h.fol.sh.resumeApply()
+			h.fol.sh.Runtime().ResumeApply()
 			t.Fatalf("fol.Fence: %v", err)
 		}
 		h.observe("FollowerFence")
 
+		h.fol.sh.Runtime().ResumeApply()
 		if err := h.fol.sh.FlushPendingReplicatedContext(ctx); err != nil {
-			h.fol.sh.resumeApply()
 			t.Fatalf("fol.FlushPendingReplicatedContext: %v", err)
 		}
-		h.fol.sh.resumeApply()
 		if err := h.fol.cold.FlushUpTo(ctx, queueConformVShard, h.fol.sh.PersistedCommittedLSN()); err != nil {
 			t.Fatalf("fol.cold.FlushUpTo: %v", err)
 		}
@@ -3437,6 +3499,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 4); err != nil {
 			t.Fatalf("demoted follower heartbeat(4): %v", err)
 		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("demoted follower flush(4): %v", err)
+		}
 		h.observe("FollowerAdvanceCommit")
 
 		failoverObs = h.observations
@@ -3470,6 +3535,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.observe("AdvanceCommit")
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
 			t.Fatalf("fol heartbeat(1): %v", err)
+		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("fol flush(1): %v", err)
 		}
 		h.observe("FollowerAdvanceCommit")
 
@@ -3551,8 +3619,8 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 			Clock:        h.clk,
 			RecordType:   DefaultQueueRecordType,
 			Term:         queueConformTerm,
-			StartFenced:  true,
-			StageOnly:    true,
+			StartFenced:            true,
+			CommitTracking:         true,
 			DeferApply:             true,
 			MaxKHot:                4,
 			MinKHot:                1,
@@ -3562,6 +3630,7 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenShard follower quarantine: %v", err)
 		}
+		setTestStageOnly(fsh, true)
 		h.fol.sh = fsh
 		h.fol.quarPhase = "none"
 		if !h.fol.sh.NeedsCatchup() || !h.fol.cold.HasInstallMarker() {
@@ -3685,6 +3754,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
 			t.Fatalf("fol heartbeat(1): %v", err)
 		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("fol flush(1): %v", err)
+		}
 		h.observe("FollowerAdvanceCommit")
 
 		// LSN 2: Head filler item at now.
@@ -3705,6 +3777,9 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.observe("AdvanceCommit")
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 2); err != nil {
 			t.Fatalf("fol heartbeat(2): %v", err)
+		}
+		if err := h.fol.sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("fol flush(2): %v", err)
 		}
 		h.observe("FollowerAdvanceCommit")
 

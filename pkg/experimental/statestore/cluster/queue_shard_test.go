@@ -543,14 +543,38 @@ func TestQueueShardErrorMapping(t *testing.T) {
 	for lsn := uint64(1); lsn <= 20; lsn++ {
 		rec := queueTestEnqueueRecord(22, 1, lsn, prevHash, ptr, fmt.Sprintf("arena-%02d", lsn), gid, now+int64(lsn), now, bigPayload)
 		prevHash = rec.PrefixHash
+		// With DeferApply=false, ApplyReplicatedWithCommit drives shard.Runtime.StepApplyUpTo
+		// directly (no bypassing via Table().Apply).
 		require.NoError(t, arenaQS.ApplyReplicatedWithCommit([]wal.Record{rec}, lsn))
 		if errors.Is(arenaQS.LastApplyError(), stqueue.ErrArenaFull) {
 			sawArenaFull = true
 			break
 		}
 	}
-	require.True(t, sawArenaFull, "expected tight arena to trigger ErrArenaFull")
+	require.True(t, sawArenaFull, "expected tight arena to trigger ErrArenaFull through shard.Runtime")
 	require.NoError(t, arenaQS.UnhealthyError(), "UnhealthyError() must return nil on transient ErrArenaFull")
+
+	// 7. NeedPersistedCommit headroom spill driven THROUGH shard.Runtime (with a
+	//    ColdStore) must recover without latching UnhealthyError().
+	coldQS, _, _ := openTestQueueShard(t, clk, 23, 9298, false, func(cfg *QueueShardConfig) {
+		cfg.StartFenced = true
+		cfg.DeferApply = false
+		cfg.OverlayBytes = 1 << 20
+		cfg.ArenaMaxBytes = 12 << 10
+		cfg.MaxKHot = 1
+	})
+	coldQS.UnfenceFollower(1)
+
+	var coldPrevHash uint64
+	for lsn := uint64(1); lsn <= 12; lsn++ {
+		rec := queueTestEnqueueRecord(23, 1, lsn, coldPrevHash, ptr, fmt.Sprintf("need-persist-%02d", lsn), gid, now+int64(lsn), now, bigPayload)
+		coldPrevHash = rec.PrefixHash
+		require.NoError(t, coldQS.ApplyReplicatedWithCommit([]wal.Record{rec}, lsn))
+	}
+	require.NoError(t, coldQS.FlushPendingReplicatedContext(ctx))
+	require.Equal(t, uint64(12), coldQS.AppliedLSN(), "NeedPersistedCommit headroom recovery through shard.Runtime must apply all records")
+	require.Greater(t, coldQS.Shard().PersistedCommittedLSN(), uint64(0), "NeedPersistedCommit must persist commit watermark through shard.Runtime")
+	require.NoError(t, coldQS.UnhealthyError(), "UnhealthyError() must remain nil after NeedPersistedCommit headroom recovery")
 }
 
 // TestQueueShardFollowerReplicaCatchupInstall verifies 2-family

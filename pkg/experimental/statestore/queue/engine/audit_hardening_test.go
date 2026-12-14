@@ -185,11 +185,12 @@ func TestShardCluster_ApplyReplicatedPostWALNeverOverlayFull(t *testing.T) {
 
 	// 2. Normal oversized batch is rejected by CanAdmitReplicatedBatch BEFORE WAL append.
 	rec1 := wal.Record{
-		Type:    DefaultQueueRecordType,
-		ShardID: 42,
-		Term:    1,
-		LSN:     1,
-		Payload: bigMutPayload,
+		Type:       DefaultQueueRecordType,
+		ShardID:    42,
+		Term:       1,
+		LSN:        1,
+		Payload:    bigMutPayload,
+		PrefixHash: wal.NextPrefixHash(0, 1, 1, DefaultQueueRecordType, bigMutPayload),
 	}
 	if err := sh.ApplyReplicatedWithCommit([]wal.Record{rec1}, 0); !errors.Is(err, queue.ErrOverlayFull) {
 		t.Fatalf("expected ErrOverlayFull before WAL append, got %v", err)
@@ -198,23 +199,65 @@ func TestShardCluster_ApplyReplicatedPostWALNeverOverlayFull(t *testing.T) {
 		t.Fatalf("pre-WAL ErrOverlayFull advanced DurableLSN to %d, want 0", dur)
 	}
 
-	// 3. Batch containing RecShardReset + oversized queue record MUST NOT fail
-	// with ErrOverlayFull AFTER durably appending to WAL!
+	// 3. Batch containing RecShardReset + oversized queue record (> OverlayBytes)
+	// MUST be rejected pre-WAL with ErrOverlayFull (never mutating the WAL).
 	resetRec := wal.Record{
-		Type:    wal.RecShardReset,
-		ShardID: 42,
-		Term:    2,
-		LSN:     5,
+		Type:       wal.RecShardReset,
+		ShardID:    42,
+		Term:       2,
+		LSN:        5,
+		PrefixHash: 0x5555,
 	}
 	recAfterReset := wal.Record{
-		Type:    DefaultQueueRecordType,
-		ShardID: 42,
-		Term:    2,
-		LSN:     6,
-		Payload: bigMutPayload,
+		Type:       DefaultQueueRecordType,
+		ShardID:    42,
+		Term:       2,
+		LSN:        6,
+		Payload:    bigMutPayload,
+		PrefixHash: wal.NextPrefixHash(resetRec.PrefixHash, 2, 6, DefaultQueueRecordType, bigMutPayload),
 	}
-	if err := sh.ApplyReplicatedWithCommit([]wal.Record{resetRec, recAfterReset}, 6); err != nil {
-		t.Fatalf("reset + oversized batch failed post-WAL: %v", err)
+	if err := sh.ApplyReplicatedWithCommit([]wal.Record{resetRec, recAfterReset}, 6); !errors.Is(err, queue.ErrOverlayFull) {
+		t.Fatalf("reset + oversized batch: got %v, want ErrOverlayFull", err)
+	}
+	if sh.DurableLSN() != 0 || sh.CommittedLSN() != 0 {
+		t.Fatalf("pre-WAL reject on reset+oversized advanced DurableLSN=%d CommittedLSN=%d, want 0/0", sh.DurableLSN(), sh.CommittedLSN())
+	}
+
+	// 4. Batch containing RecShardReset + a record that fits within OverlayBytes
+	// after the reset drops pre-reset overlay usage MUST succeed without failing
+	// post-WAL with ErrOverlayFull.
+	smallPayload := bytes.Repeat([]byte("B"), 200) // ~330 B encoded -> 512 + 256 = 768 B cost (fits once, not twice in 1024 B)
+	smallMutPayload := AppendMutations(nil, []Mutation{{
+		Op:         OpEnqueue,
+		Pointer:    ptr,
+		GroupID:    gid,
+		ItemIDHash: queue.HashItemID([]byte("fits-after-reset-1")),
+		ItemID:     []byte("fits-after-reset-1"),
+		AtMS:       now,
+		NowMS:      now,
+		Payload:    smallPayload,
+	}})
+	preResetRec := wal.Record{
+		Type:       DefaultQueueRecordType,
+		ShardID:    42,
+		Term:       1,
+		LSN:        1,
+		Payload:    smallMutPayload,
+		PrefixHash: wal.NextPrefixHash(0, 1, 1, DefaultQueueRecordType, smallMutPayload),
+	}
+	if err := sh.ApplyReplicatedWithCommit([]wal.Record{preResetRec}, 0); err != nil {
+		t.Fatalf("pre-reset record failed: %v", err)
+	}
+	recFitsAfterReset := wal.Record{
+		Type:       DefaultQueueRecordType,
+		ShardID:    42,
+		Term:       2,
+		LSN:        6,
+		Payload:    smallMutPayload,
+		PrefixHash: wal.NextPrefixHash(resetRec.PrefixHash, 2, 6, DefaultQueueRecordType, smallMutPayload),
+	}
+	if err := sh.ApplyReplicatedWithCommit([]wal.Record{resetRec, recFitsAfterReset}, 6); err != nil {
+		t.Fatalf("reset + fitting batch failed: %v", err)
 	}
 	if sh.DurableLSN() != 6 || sh.CommittedLSN() != 6 {
 		t.Fatalf("DurableLSN=%d CommittedLSN=%d, want 6/6", sh.DurableLSN(), sh.CommittedLSN())
@@ -298,6 +341,7 @@ func TestShardCluster_ColdSpillENOSPCStopsApplierAndLatchesUnhealthy(t *testing.
 
 	// Replicate 3 items (each ~2 KiB -> 1 chunk each; 3rd hits ErrArenaFull on 8 KiB arena).
 	var recs []wal.Record
+	var prevHash uint64
 	for i := uint64(1); i <= 3; i++ {
 		pl := AppendMutations(nil, []Mutation{{
 			Op:         OpEnqueue,
@@ -309,12 +353,15 @@ func TestShardCluster_ColdSpillENOSPCStopsApplierAndLatchesUnhealthy(t *testing.
 			NowMS:      now,
 			Payload:    bytes.Repeat([]byte("Z"), 2048),
 		}})
+		h := wal.NextPrefixHash(prevHash, 1, i, DefaultQueueRecordType, pl)
+		prevHash = h
 		recs = append(recs, wal.Record{
-			Type:    DefaultQueueRecordType,
-			ShardID: 43,
-			Term:    1,
-			LSN:     i,
-			Payload: pl,
+			Type:       DefaultQueueRecordType,
+			ShardID:    43,
+			Term:       1,
+			LSN:        i,
+			Payload:    pl,
+			PrefixHash: h,
 		})
 	}
 	if err := sh.ApplyReplicatedWithCommit(recs, 3); err != nil {
@@ -336,9 +383,9 @@ func TestShardCluster_ColdSpillENOSPCStopsApplierAndLatchesUnhealthy(t *testing.
 	if err := sh.UnhealthyError(); !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("Shard.UnhealthyError() = %v, want ENOSPC", err)
 	}
-	// Verify runApplierStep now returns false (does not spin) once fatal cold error occurs.
-	if retry := sh.runApplierStep(); retry {
-		t.Fatal("runApplierStep returned needRetry=true on fatal ENOSPC; expected false")
+	// Verify StepApply now returns needRetry=false (does not spin) once fatal cold error occurs.
+	if _, retry, _ := sh.Runtime().StepApply(ctx); retry {
+		t.Fatal("StepApply returned needRetry=true on fatal ENOSPC; expected false")
 	}
 }
 

@@ -584,9 +584,7 @@ type kvEngineDump struct {
 
 func snapshotKVEngineState(t *testing.T, kv *KVShard) kvEngineDump {
 	t.Helper()
-	kv.applyStateMu.Lock()
-	eng := kv.eng
-	kv.applyStateMu.Unlock()
+	eng := kv.engAdapter.rawEngine()
 	require.NotNil(t, eng)
 
 	dump := kvEngineDump{
@@ -1942,7 +1940,7 @@ func TestKVClusterRollingRestartUsesDeltaCatchup(t *testing.T) {
 	restartedRep := tc.nodes[followerID].Replica(sid)
 	require.NotNil(t, restartedKV)
 	require.NotNil(t, restartedRep)
-	require.Zero(t, restartedKV.resetGen.Load(), "delta catchup must not wipe or reset the Pebble engine")
+	require.Zero(t, restartedKV.rt.ResetGen(), "delta catchup must not wipe or reset the Pebble engine")
 	require.False(t, restartedRep.NeedsCatchup(), "NeedsCatchup must remain false during delta catchup")
 	// MsgCatchupStartReq uses the bulk lane once; delta catchup sends zero
 	// snapshot chunk fetches afterwards.

@@ -317,17 +317,42 @@ func TestColdRunEviction_ColdIndexCorruptionSurfacedOnFinalizeClaimAndMaint(t *t
 		require.ErrorIs(t, tbl.LastColdIdxFatalError(), ErrColdIndexCorrupt)
 		require.ErrorIs(t, sh.UnhealthyError(), ErrColdIndexCorrupt)
 
-		// 4. Clearing the injected error allows a healthy retry to return the exact 1 item.
+		// 4. Fatal storage corruption permanently latches UnhealthyError until
+		// snapshot install: clearing the injected fault must NOT silently
+		// unlatch health or allow new mutations, while the pending finalize
+		// record itself remains intact in cold storage.
 		inj.setListErr(nil, 0)
-		okResp, okErr := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		require.ErrorIs(t, sh.UnhealthyError(), ErrColdIndexCorrupt)
+		require.True(t, tbl.HasMaterializablePendingFinalizes())
+		_, latchedErr := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
 			Pointer:    finPtr,
 			MaxItems:   1,
 			LeaseTTLMS: 10_000,
 			ClientID:   "c2",
 		})
+		require.ErrorIs(t, latchedErr, ErrColdIndexCorrupt)
+
+		// Verify on a clean shard with a transient non-corrupt fault that
+		// clearing the fault allows ClaimBatch to return the exact 1 item.
+		_, tbl2, _, inj2, _, finPtr2, coldGID2 := setupShardWithOneColdFinalize(t)
+		inj2.setListErr(ErrColdIndexDraining, 1)
+		_, drErr := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    finPtr2,
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "c2-draining",
+		})
+		require.ErrorIs(t, drErr, ErrColdIndexDraining)
+		okResp, okErr := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    finPtr2,
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "c2-ok",
+		})
 		require.NoError(t, okErr)
 		require.Len(t, okResp.Items, 1)
-		require.Equal(t, coldGID, okResp.Items[0].GroupID)
+		require.Equal(t, coldGID2, okResp.Items[0].GroupID)
+		_ = coldGID
 	})
 
 	t.Run("transient_draining_retries_and_bounds_failures_without_fatal_health", func(t *testing.T) {

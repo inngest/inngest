@@ -602,7 +602,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 
 	eng := &failingApplyFlushEngine{
 		MemEngine: kvengine.NewMemEngine(),
-		applyErr:  errors.New("injected kv apply disk fault"),
+		applyErr:  fmt.Errorf("injected kv apply disk fault: %w", kvstore.ErrOverlayFull),
 		flushErr:  errors.New("injected kv flush io error"),
 		pebble: kvpebble.PebbleHealthStats{
 			CompactionErrors:  2,

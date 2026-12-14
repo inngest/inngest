@@ -70,12 +70,14 @@ func TestApplierTransientColdIdxReadStallsAndHeals(t *testing.T) {
 		NowMS:      clk.NowMS(),
 		Payload:    bytes.Repeat([]byte("c"), 1024),
 	}})
+	h1 := wal.NextPrefixHash(0, 1, 1, DefaultQueueRecordType, seed)
 	if err := sh.ApplyReplicatedWithCommit([]wal.Record{{
-		ShardID: 92,
-		LSN:     1,
-		Term:    1,
-		Type:    DefaultQueueRecordType,
-		Payload: seed,
+		ShardID:    92,
+		LSN:        1,
+		Term:       1,
+		Type:       DefaultQueueRecordType,
+		Payload:    seed,
+		PrefixHash: h1,
 	}}, 1); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit seed: %v", err)
 	}
@@ -100,12 +102,14 @@ func TestApplierTransientColdIdxReadStallsAndHeals(t *testing.T) {
 		MutateDelete: true,
 		NowMS:        clk.NowMS(),
 	}})
+	h2 := wal.NextPrefixHash(h1, 1, 2, DefaultQueueRecordType, del)
 	if err := sh.ApplyReplicatedWithCommit([]wal.Record{{
-		ShardID: 92,
-		LSN:     2,
-		Term:    1,
-		Type:    DefaultQueueRecordType,
-		Payload: del,
+		ShardID:    92,
+		LSN:        2,
+		Term:       1,
+		Type:       DefaultQueueRecordType,
+		Payload:    del,
+		PrefixHash: h2,
 	}}, 2); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit delete: %v", err)
 	}
@@ -113,6 +117,7 @@ func TestApplierTransientColdIdxReadStallsAndHeals(t *testing.T) {
 	// each clock step fires the applier retry timer.  stop when the shard
 	// reports a stall, with more than maxApplierTransientColdIdxRetries
 	// failures used.
+	const testApplierMaxBackoff = 100 * time.Millisecond
 	deadline := time.Now().Add(20 * time.Second)
 	for !sh.ApplyStalled() || failures-idx.failRemaining.Load() <= maxApplierTransientColdIdxRetries {
 		if time.Now().After(deadline) || idx.failRemaining.Load() <= 0 {
@@ -121,7 +126,7 @@ func TestApplierTransientColdIdxReadStallsAndHeals(t *testing.T) {
 		if uerr := sh.UnhealthyError(); uerr != nil {
 			t.Fatalf("transient cold index errors latched UnhealthyError after %d failures: %v", failures-idx.failRemaining.Load(), uerr)
 		}
-		clk.Advance(applierMaxBackoff)
+		clk.Advance(testApplierMaxBackoff)
 		time.Sleep(200 * time.Microsecond)
 	}
 	if got := sh.AppliedLSN(); got != 1 {
@@ -142,7 +147,7 @@ func TestApplierTransientColdIdxReadStallsAndHeals(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("shard did not heal: AppliedLSN %d stalled %v", sh.AppliedLSN(), sh.ApplyStalled())
 		}
-		clk.Advance(applierMaxBackoff)
+		clk.Advance(testApplierMaxBackoff)
 		time.Sleep(200 * time.Microsecond)
 	}
 	if uerr := sh.UnhealthyError(); uerr != nil {

@@ -75,6 +75,11 @@ retry:
 	if err != nil {
 		return queue.EnqueueResp{}, err
 	}
+	if gate, ok := t.log.(runtimeWriteGate); ok {
+		if err := gate.checkPrimaryWrite(); err != nil {
+			return queue.EnqueueResp{}, err
+		}
+	}
 	var prioMut Mutation
 	hasPrioMut := false
 	if req.PriorityHint > 0 {
@@ -415,6 +420,9 @@ func (t *Table) waitPendingEnqueue(ctx context.Context, lsn uint64) error {
 			return ctxErr
 		}
 		return err
+	}
+	if drv, ok := t.log.(runtimeApplyDriver); ok && drv.hasRuntime() {
+		return drv.driveRuntimeApply(ctx, lsn)
 	}
 	if t.committed.Load() < lsn {
 		t.AdvanceCommit(lsn)

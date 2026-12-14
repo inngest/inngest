@@ -130,7 +130,7 @@ func TestQueueShardOpenRecoverCheckpointReclaimAndTruncate(t *testing.T) {
 	}
 
 	// 3. Stage an uncommitted record, Fence, verify TruncateWAL guards and overlay drop.
-	sh.SetStageOnly(true)
+	setTestStageOnly(sh, true)
 	r2, err := sh.Table().Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr, ItemID: []byte("uncommitted-2"), GroupID: gid, AtMS: now, Payload: []byte("p2"),
 	})
@@ -166,7 +166,7 @@ func TestQueueShardOpenRecoverCheckpointReclaimAndTruncate(t *testing.T) {
 
 	// 4. Unfence, enqueue another committed item AFTER checkpoint, close, and reopen via OpenShard.
 	sh.Unfence(0)
-	sh.SetStageOnly(false)
+	setTestStageOnly(sh, false)
 	r3, err := sh.Table().Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr, ItemID: []byte("item-3"), GroupID: gid, AtMS: now, Payload: []byte("p3"),
 	})
@@ -227,7 +227,7 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 
 		var hooked atomic.Bool
 		sim.SetPointHook(func(point string) {
-			if point == "queue.checkpoint.before_publish" && hooked.CompareAndSwap(false, true) {
+			if point == "shard.checkpoint.before_publish" && hooked.CompareAndSwap(false, true) {
 				_, _, _, _ = sh.Fence()
 			}
 		})
@@ -238,7 +238,7 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 			t.Fatalf("FlushAndCheckpoint: %v", err)
 		}
 		if !hooked.Load() {
-			t.Fatalf("expected queue.checkpoint.before_publish hook to fire")
+			t.Fatalf("expected shard.checkpoint.before_publish hook to fire")
 		}
 		if got != 0 || sh.LastCheckpointLSN() != 0 {
 			t.Fatalf("fenced checkpoint must NOT publish lastCheckpointLSN: got=%d last=%d", got, sh.LastCheckpointLSN())
@@ -258,9 +258,10 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 			t.Fatalf("PersistCommit: %v", err)
 		}
 
+		initialSafe, _ := coord.EffectiveSafeLSN(7)
 		var hooked atomic.Bool
 		sim.SetPointHook(func(point string) {
-			if point == "queue.reclaim.after_flush" && hooked.CompareAndSwap(false, true) {
+			if point == "shard.reclaim.after_checkpoint" && hooked.CompareAndSwap(false, true) {
 				_, _, _, _ = sh.Fence()
 			}
 		})
@@ -270,10 +271,10 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 			t.Fatalf("ReclaimWAL: %v", err)
 		}
 		if !hooked.Load() {
-			t.Fatalf("expected queue.reclaim.after_flush hook to fire")
+			t.Fatalf("expected shard.reclaim.after_checkpoint hook to fire")
 		}
-		if safe, _ := coord.EffectiveSafeLSN(7); safe != 0 {
-			t.Fatalf("fenced ReclaimWAL must NOT advance coordinator checkpoint: got %d", safe)
+		if safe, _ := coord.EffectiveSafeLSN(7); safe != initialSafe {
+			t.Fatalf("fenced ReclaimWAL must NOT advance coordinator checkpoint: got %d want %d", safe, initialSafe)
 		}
 	})
 
@@ -1140,7 +1141,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 			var hooked atomic.Bool
 			var truncErr error
 			sim.SetPointHook(func(point string) {
-				if point == "queue.finish.before_commit" && hooked.CompareAndSwap(false, true) {
+				if point == "shard.finish.before_commit" && hooked.CompareAndSwap(false, true) {
 					_, _, _, _ = sh.Fence()
 					truncErr = sh.TruncateWAL(r1.LSN)
 				}
@@ -1151,7 +1152,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 				Pointer: ptr, ItemID: []byte("item-2"), GroupID: gid, AtMS: now, Payload: []byte("v2"),
 			})
 			if !hooked.Load() {
-				t.Fatal("expected queue.finish.before_commit hook to fire")
+				t.Fatal("expected shard.finish.before_commit hook to fire")
 			}
 			if !errors.Is(enqErr, queue.ErrFenced) {
 				t.Fatalf("Enqueue item-2 after Fence+TruncateWAL: err = %v, want ErrFenced (must not acknowledge truncated/fenced write)", enqErr)
@@ -1161,8 +1162,12 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 				if !errors.Is(truncErr, wal.ErrTruncateBelowCommitted) {
 					t.Fatalf("TruncateWAL(%d) with piggybacked auto-commit: err = %v, want ErrTruncateBelowCommitted", r1.LSN, truncErr)
 				}
-				if sh.PersistedCommittedLSN() < r1.LSN+1 || sh.DurableLSN() < r1.LSN+1 {
-					t.Fatalf("expected item-2 to remain durable & committed in WAL: persisted=%d durable=%d", sh.PersistedCommittedLSN(), sh.DurableLSN())
+				walPersisted := sh.wal.PersistedCommittedLSN(sh.ShardID())
+				if walPersisted < r1.LSN+1 || sh.DurableLSN() < r1.LSN+1 {
+					t.Fatalf("expected item-2 to remain durable & committed in WAL: walPersisted=%d durable=%d", walPersisted, sh.DurableLSN())
+				}
+				if sh.PersistedCommittedLSN() > sh.CommittedLSN() {
+					t.Fatalf("runtime PersistedCommittedLSN=%d must remain <= CommittedLSN=%d", sh.PersistedCommittedLSN(), sh.CommittedLSN())
 				}
 			} else {
 				if truncErr != nil {
@@ -1334,4 +1339,474 @@ func (cf *ckptSyncGateFile) Fdatasync() error {
 		<-release
 	}
 	return cf.File.Fdatasync()
+}
+
+// testStageOnlyLog is a test-only Log wrapper used by deterministic pipeline
+// and truncation tests to stage records into WAL + overlay without committing.
+type testStageOnlyLog struct {
+	sh *Shard
+}
+
+func (l *testStageOnlyLog) Stage(payload []byte) (Staged, error) {
+	return l.sh.Stage(payload)
+}
+
+func (l *testStageOnlyLog) Finish(_ context.Context, s Staged) error {
+	if s.LSN == 0 {
+		return nil
+	}
+	return l.sh.FlushWAL()
+}
+
+func init() {
+	testAllowUncommittedOutcome = func(log Log) bool {
+		if _, ok := log.(*testStageOnlyLog); ok {
+			return true
+		}
+		if ll, ok := log.(*LocalLog); ok {
+			ll.mu.Lock()
+			auto := ll.AutoCommit
+			ll.mu.Unlock()
+			return !auto
+		}
+		return false
+	}
+}
+
+func (l *testStageOnlyLog) WaitCommitted(ctx context.Context, lsn uint64) error {
+	return l.sh.WaitCommitted(ctx, lsn)
+}
+
+func setTestStageOnly(sh *Shard, enabled bool) {
+	if sh == nil || sh.adapter == nil {
+		return
+	}
+	var log Log = sh.adapter.logBridge
+	if enabled {
+		log = &testStageOnlyLog{sh: sh}
+	}
+	sh.adapter.baseOpts.Log = log
+	if tbl := sh.Table(); tbl != nil {
+		tbl.log = log
+	}
+	sh.EnableCommitTracking(enabled)
+}
+
+// TestQueueShardDuplicateEnqueueRespectsPausedFencedUnhealthy is a regression
+// test for Bug B5: duplicate Enqueue must NOT bypass paused ops, fenced state,
+// or fatal unhealthy state by returning ErrDuplicateItem early.
+func TestQueueShardDuplicateEnqueueRespectsPausedFencedUnhealthy(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8101))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID: 81,
+		VShard:  81,
+		WAL:     w,
+		Clock:   clk,
+		Term:    1,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	ptr := makePtr(1, 81, 8101)
+	now := clk.NowMS()
+	dupReq := queue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("dup-item-1"),
+		GroupID: makeGroupIDWithTS(now, 1),
+		AtMS:    now,
+		Payload: []byte("p1"),
+	}
+	if _, err := sh.Table().Enqueue(ctx, dupReq); err != nil {
+		t.Fatalf("initial Enqueue: %v", err)
+	}
+
+	// Sanity: healthy unfenced duplicate returns ErrDuplicateItem.
+	if _, err := sh.Table().Enqueue(ctx, dupReq); !errors.Is(err, queue.ErrDuplicateItem) {
+		t.Fatalf("healthy duplicate Enqueue err=%v, want ErrDuplicateItem", err)
+	}
+
+	// 1. Paused ops: duplicate Enqueue must fail with ErrFenced (not ErrDuplicateItem).
+	sh.rt.PauseAndDrainOps()
+	_, err = sh.Table().Enqueue(ctx, dupReq)
+	sh.rt.ResumeOps()
+	if !errors.Is(err, queue.ErrFenced) {
+		t.Fatalf("duplicate Enqueue while ops paused err=%v, want ErrFenced", err)
+	}
+
+	// 2. Fenced shard: duplicate Enqueue must fail with ErrFenced (not ErrDuplicateItem).
+	if _, _, _, err := sh.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if _, err := sh.Table().Enqueue(ctx, dupReq); !errors.Is(err, queue.ErrFenced) {
+		t.Fatalf("duplicate Enqueue while fenced err=%v, want ErrFenced", err)
+	}
+	sh.Unfence(2)
+
+	// 3. Unhealthy shard: duplicate Enqueue must fail with latched fatal error (not ErrDuplicateItem).
+	sh.rt.RecordReadError(ErrColdIndexCorrupt)
+	if _, err := sh.Table().Enqueue(ctx, dupReq); !errors.Is(err, ErrColdIndexCorrupt) {
+		t.Fatalf("duplicate Enqueue while unhealthy err=%v, want ErrColdIndexCorrupt", err)
+	}
+}
+
+// TestQueueShardFlushPendingReplicatedContextCloseRace is a -race stress test
+// for Bug B6: FlushPendingReplicatedContext must route through rt.TrackFlush so
+// concurrent Shard.Close never races WaitGroup.Add vs WaitGroup.Wait.
+func TestQueueShardFlushPendingReplicatedContextCloseRace(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	for iter := range 16 {
+		walFS := sim.NewSimFS(sim.NewRand(uint64(8200 + iter)))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:     82,
+			VShard:      82,
+			WAL:         w,
+			Clock:       clk,
+			Term:        1,
+			StartFenced: true,
+			DeferApply:  true,
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("OpenShard: %v", err)
+		}
+		sh.UnfenceFollower(1)
+
+		ptr := makePtr(1, 82, 8201)
+		now := clk.NowMS()
+		p1 := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "race-1", now, now, 1, []byte("v"))})
+		rec := makeReplicatedQueueRecord(82, 1, 1, 0, p1)
+		if err := sh.ApplyReplicatedWithCommit([]wal.Record{rec}, 1); err != nil {
+			_ = sh.Close()
+			_ = w.Close()
+			t.Fatalf("ApplyReplicatedWithCommit: %v", err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = sh.FlushPendingReplicatedContext(ctx)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = sh.Close()
+		}()
+		close(start)
+		wg.Wait()
+		_ = w.Close()
+	}
+}
+
+// TestQueueShardStageRejectsWhenLastApplyErrorSet is a regression test for
+// P1 #7: Shard.Stage must reject staging with queue.ErrFenced when the active
+// Table has a non-validation LastApplyError set, without appending to the WAL.
+func TestQueueShardStageRejectsWhenLastApplyErrorSet(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8301))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID: 83,
+		VShard:  83,
+		WAL:     w,
+		Clock:   clk,
+		Term:    1,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	// Latch a transient apply error on the active Table.
+	arenaErr := queue.ErrArenaFull
+	sh.Table().lastApplyErr.Store(&arenaErr)
+
+	ptr := makePtr(1, 83, 8301)
+	now := clk.NowMS()
+	payload := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "blocked-by-apply-err", now, now, 1, []byte("p"))})
+
+	_, err = sh.Stage(payload)
+	if !errors.Is(err, queue.ErrFenced) {
+		t.Fatalf("Stage with LastApplyError=%v returned %v, want ErrFenced", arenaErr, err)
+	}
+	_, dur, staged, _ := sh.WALState()
+	if dur != 0 || staged != 0 {
+		t.Fatalf("Stage appended to WAL despite LastApplyError: durable=%d staged=%d", dur, staged)
+	}
+}
+
+// TestQueueTableCommitAndWaitPendingEnqueueRespectRuntimePauseAndHealth is a
+// regression test for P1 #8: Table.Commit and Table.waitPendingEnqueue must
+// route apply through shard.Runtime so PauseAndDrainApply and fatal health
+// latch block ALL caller-side applies.
+func TestQueueTableCommitAndWaitPendingEnqueueRespectRuntimePauseAndHealth(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8401))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:        84,
+		VShard:         84,
+		WAL:            w,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		DeferApply:     false,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	ptr := makePtr(1, 84, 8401)
+	now := clk.NowMS()
+	p1 := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "p8-1", now, now, 1, []byte("v1"))})
+	rec1 := makeReplicatedQueueRecord(84, 1, 1, 0, p1)
+	if err := sh.rt.AppendReplicated([]wal.Record{rec1}); err != nil {
+		t.Fatalf("AppendReplicated: %v", err)
+	}
+	sh.AdvanceCommit(1)
+
+	// 1. PauseAndDrainApply must block both Table.Commit and waitPendingEnqueue.
+	sh.rt.PauseAndDrainApply()
+	if err := sh.Table().Commit(1); err == nil {
+		t.Fatalf("Table.Commit succeeded while PauseAndDrainApply was held")
+	}
+	if sh.AppliedLSN() != 0 || sh.Table().AppliedLSN() != 0 {
+		t.Fatalf("Table.Commit bypassed PauseAndDrainApply: rt=%d tbl=%d", sh.AppliedLSN(), sh.Table().AppliedLSN())
+	}
+
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	err = sh.Table().waitPendingEnqueue(shortCtx, 1)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitPendingEnqueue while paused err=%v, want DeadlineExceeded", err)
+	}
+	if sh.AppliedLSN() != 0 || sh.Table().AppliedLSN() != 0 {
+		t.Fatalf("waitPendingEnqueue bypassed PauseAndDrainApply: rt=%d tbl=%d", sh.AppliedLSN(), sh.Table().AppliedLSN())
+	}
+	sh.rt.ResumeApply()
+
+	// 2. Fatal health latch must block both Table.Commit and waitPendingEnqueue.
+	sh.rt.RecordReadError(ErrColdIndexCorrupt)
+	if err := sh.Table().Commit(1); !errors.Is(err, ErrColdIndexCorrupt) {
+		t.Fatalf("Table.Commit while unhealthy err=%v, want ErrColdIndexCorrupt", err)
+	}
+	if err := sh.Table().waitPendingEnqueue(ctx, 1); !errors.Is(err, ErrColdIndexCorrupt) {
+		t.Fatalf("waitPendingEnqueue while unhealthy err=%v, want ErrColdIndexCorrupt", err)
+	}
+	if sh.AppliedLSN() != 0 || sh.Table().AppliedLSN() != 0 {
+		t.Fatalf("apply bypassed fatal health latch: rt=%d tbl=%d", sh.AppliedLSN(), sh.Table().AppliedLSN())
+	}
+}
+
+// TestQueueFollowerDeferApplyFalseAppliesSynchronously is a regression test for
+// P1 #9: a queue follower with DeferApply=false has no background applier, so
+// ApplyReplicatedWithCommit must synchronously drain committed records into DRAM.
+func TestQueueFollowerDeferApplyFalseAppliesSynchronously(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8501))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:     85,
+		VShard:      85,
+		WAL:         w,
+		Clock:       clk,
+		Term:        1,
+		StartFenced: true,
+		DeferApply:  false,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+	sh.UnfenceFollower(1)
+
+	ptr := makePtr(1, 85, 8501)
+	now := clk.NowMS()
+	p1 := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "sync-fol-1", now, now, 1, []byte("v1"))})
+	rec1 := makeReplicatedQueueRecord(85, 1, 1, 0, p1)
+	if err := sh.ApplyReplicatedWithCommit([]wal.Record{rec1}, 1); err != nil {
+		t.Fatalf("ApplyReplicatedWithCommit: %v", err)
+	}
+	if sh.AppliedLSN() != 1 || sh.Table().AppliedLSN() != 1 {
+		t.Fatalf("DeferApply=false follower did not apply synchronously: rt=%d tbl=%d", sh.AppliedLSN(), sh.Table().AppliedLSN())
+	}
+	if sh.Table().Stats().BacklogSize != 1 {
+		t.Fatalf("expected BacklogSize=1 after synchronous apply, got %d", sh.Table().Stats().BacklogSize)
+	}
+}
+
+// TestQueueShardErrArenaFullWithoutColdStoreFailsFast is a regression test for
+// Unlisted 2.2 #2: when Cold==nil and DeferApply==true, hitting ErrArenaFull
+// during primary Enqueue apply must fail fast (not spin until ctx deadline)
+// while leaving UnhealthyError() == nil.
+func TestQueueShardErrArenaFullWithoutColdStoreFailsFast(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8601))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:       86,
+		VShard:        86,
+		WAL:           w,
+		Cold:          nil,
+		Clock:         clk,
+		Term:          1,
+		DeferApply:    true,
+		ArenaMaxBytes: 8 << 10,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	ptr := makePtr(1, 86, 8601)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+	bigPayload := make([]byte, 2048)
+
+	// Fill arena via Enqueue until pre-stage reservation rejects, then stage+Finish
+	// a record directly (simulating a concurrent primary write or post-failover
+	// commit) so Apply itself hits ErrArenaFull inside shard.Runtime.waitVisible!
+	for i := range 20 {
+		_, enqErr := sh.Table().Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("arena-nc-%02d", i)),
+			GroupID: gid,
+			AtMS:    now + int64(i),
+			Payload: bigPayload,
+		})
+		if errors.Is(enqErr, queue.ErrArenaFull) {
+			break
+		}
+		if enqErr != nil {
+			t.Fatalf("unexpected pre-fill Enqueue error: %v", enqErr)
+		}
+	}
+
+	// Stage one more record directly via Shard.Stage + Shard.Finish (bypassing
+	// pre-stage reserveArenaCapacity) so Apply hits ErrArenaFull with Cold==nil.
+	// With a 300ms timeout, spinning in waitVisible hits DeadlineExceeded.
+	payload := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "arena-nc-apply-hit", now, now, 99, bigPayload)})
+	st, err := sh.Stage(payload)
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if err := sh.Table().AddReplicated(st.LSN, payload); err != nil {
+		t.Fatalf("AddReplicated: %v", err)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	start := time.Now()
+	finErr := sh.Finish(callCtx, st)
+	elapsed := time.Since(start)
+	cancel()
+	if finErr == nil {
+		t.Fatalf("expected Finish to fail on ErrArenaFull with Cold==nil")
+	}
+	if errors.Is(finErr, context.DeadlineExceeded) || elapsed > 200*time.Millisecond {
+		t.Fatalf("Finish spun on ErrArenaFull with Cold==nil (elapsed=%v, err=%v)", elapsed, finErr)
+	}
+	if uErr := sh.UnhealthyError(); uErr != nil {
+		t.Fatalf("ErrArenaFull with Cold==nil must not latch UnhealthyError, got %v", uErr)
+	}
+}
+
+// TestQueueShardRebuildFromWALBelowCommittedDoesNotLatchNeedsCatchup is a
+// regression test for Unlisted 2.2 #1: RebuildFromWAL below committed/applied
+// must return ErrNeedCatchup + wal.ErrTruncateBelowCommitted WITHOUT writing an
+// install marker or latching NeedsCatchup.
+func TestQueueShardRebuildFromWALBelowCommittedDoesNotLatchNeedsCatchup(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8701))
+	coldFS := sim.NewSimFS(sim.NewRand(8702))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+	coldStore, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = coldStore.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID: 87,
+		VShard:  87,
+		WAL:     w,
+		Cold:    coldStore,
+		Clock:   clk,
+		Term:    1,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	ptr := makePtr(1, 87, 8701)
+	now := clk.NowMS()
+	if _, err := sh.Table().Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("committed-1"),
+		GroupID: makeGroupIDWithTS(now, 1),
+		AtMS:    now,
+		Payload: []byte("p1"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	err = sh.RebuildFromWAL(0)
+	if !errors.Is(err, queue.ErrNeedCatchup) || !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("RebuildFromWAL(0) err=%v, want ErrNeedCatchup+ErrTruncateBelowCommitted", err)
+	}
+	if sh.NeedsCatchup() {
+		t.Fatalf("RebuildFromWAL below committed must NOT latch NeedsCatchup")
+	}
+	if coldStore.HasInstallMarker() {
+		t.Fatalf("RebuildFromWAL below committed must NOT write install marker")
+	}
 }

@@ -40,11 +40,11 @@ type LocalLog struct {
 	// drops records.  WaitCommitted makes it, so it is nil when no caller
 	// waits.
 	commitWaitCh chan struct{}
-	// truncating is true from the time TruncateToStrict drops records until
-	// Table.Truncate has cleared the pending entries.  WaitCommitted does not
+	// truncating counts the TruncateToStrict calls that dropped records and
+	// whose Table.Truncate has not cleared the pending entries yet.  WaitCommitted does not
 	// report a truncate in this window, so a waiting Enqueue never finds the
 	// dropped pending enqueue still in the table.
-	truncating bool
+	truncating int
 }
 
 // errLocalLogTruncated tells a WaitCommitted caller that a truncate dropped
@@ -57,12 +57,6 @@ func NewLocalLog() *LocalLog {
 		AutoCommit:  true,
 		AutoPersist: true,
 	}
-}
-
-func (l *LocalLog) isStageOnly() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return !l.AutoCommit
 }
 
 // BindTable attaches t so LocalLog.Finish can auto-promote commits.
@@ -154,7 +148,7 @@ func (l *LocalLog) WaitCommitted(ctx context.Context, lsn uint64) error {
 			l.mu.Unlock()
 			return nil
 		}
-		if lsn > l.nextLSN && !l.truncating {
+		if lsn > l.nextLSN && l.truncating == 0 {
 			l.mu.Unlock()
 			return errLocalLogTruncated
 		}
@@ -242,7 +236,7 @@ func (l *LocalLog) truncateToImpl(lsn uint64, strict bool) error {
 	if l.nextLSN > lsn {
 		l.nextLSN = lsn
 	}
-	l.truncating = true
+	l.truncating++
 	l.mu.Unlock()
 	l.stageMu.Unlock()
 
@@ -252,7 +246,7 @@ func (l *LocalLog) truncateToImpl(lsn uint64, strict bool) error {
 	// wake waiters after Table.Truncate so a waiting Enqueue finds the dropped
 	// pending enqueue gone when it checks the table again.
 	l.mu.Lock()
-	l.truncating = false
+	l.truncating--
 	l.wakeCommitWaitersLocked()
 	l.mu.Unlock()
 	return nil

@@ -347,7 +347,7 @@ func (r *kvPipelineRecorder) observe(
 	commitLSN := int(sh.CommittedLSN())
 	persistedCommit := int(w.PersistedCommittedLSN(r.shardID))
 	fenced := sh.IsFenced()
-	lastLSN := int(sh.walLastLSN.Load())
+	lastLSN := int(sh.rt.StagedLSN())
 	engMem := readKVSpecEng(t, sh.eng, r.trackedKey, r.baseMS)
 	engDisk := readKVSpecDurableEng(t, h, r.trackedKey, r.baseMS)
 
@@ -553,14 +553,112 @@ func openKVConformShard(
 		c.DeferEngineApply = true
 		c.StartFenced = startFenced
 	})
-	// Install a no-op replication hook with no ReadCommitWaiter so primary
-	// Table writes stage into the WAL and overlay and return synchronously
-	// without auto-committing, letting the test drive AdvanceCommit,
-	// PersistCommit, ApplyPersisted, Flush, and ReclaimWAL as distinct steps.
+	// Install a no-op replication hook without auto-committing so primary
+	// Table writes stage into the WAL and overlay and then wait in
+	// Runtime.Finish until the test drives AdvanceCommit (or Fence/cancel),
+	// letting the test observe Stage, AdvanceCommit, PersistCommit,
+	// ApplyPersisted, Flush, and ReclaimWAL as distinct steps.
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error {
 		return nil
 	}))
 	return sh, coord
+}
+
+type kvStageResult[T any] struct {
+	val T
+	err error
+}
+
+// kvPendingStage represents an in-flight primary KV write that has durably
+// staged into the WAL and overlay and is awaiting quorum commit in Finish.
+type kvPendingStage[T any] struct {
+	lsn    uint64
+	cancel context.CancelFunc
+	done   chan kvStageResult[T]
+}
+
+// stageKVOp launches a primary KV write asynchronously and waits until its WAL
+// record is durable (at which point it is also staged in the overlay), without
+// advancing CommittedLSN. Callers then either advance commit and call
+// waitCommitted, or fence/cancel and call waitUncommittedErr/cancelAndWaitUncommitted.
+func stageKVOp[T any](
+	t *testing.T,
+	ctx context.Context,
+	sh *KVShard,
+	op func(opCtx context.Context) (T, error),
+) *kvPendingStage[T] {
+	t.Helper()
+	prevDurable := sh.DurableLSN()
+	opCtx, cancel := context.WithCancel(ctx)
+	done := make(chan kvStageResult[T], 1)
+	go func() {
+		v, err := op(opCtx)
+		done <- kvStageResult[T]{val: v, err: err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for sh.DurableLSN() <= prevDurable {
+		select {
+		case res := <-done:
+			cancel()
+			t.Fatalf("stageKVOp failed before WAL durability: %v", res.err)
+		default:
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatalf("stageKVOp timed out waiting for DurableLSN > %d", prevDurable)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return &kvPendingStage[T]{
+		lsn:    sh.DurableLSN(),
+		cancel: cancel,
+		done:   done,
+	}
+}
+
+func stageKVOpErr(
+	t *testing.T,
+	ctx context.Context,
+	sh *KVShard,
+	op func(opCtx context.Context) error,
+) *kvPendingStage[struct{}] {
+	t.Helper()
+	return stageKVOp(t, ctx, sh, func(opCtx context.Context) (struct{}, error) {
+		return struct{}{}, op(opCtx)
+	})
+}
+
+func (p *kvPendingStage[T]) waitCommitted(t *testing.T) T {
+	t.Helper()
+	defer p.cancel()
+	select {
+	case res := <-p.done:
+		require.NoError(t, res.err)
+		return res.val
+	case <-time.After(5 * time.Second):
+		p.cancel()
+		t.Fatalf("pending staged LSN %d did not complete after commit", p.lsn)
+		var zero T
+		return zero
+	}
+}
+
+func (p *kvPendingStage[T]) cancelAndWaitUncommitted(t *testing.T) {
+	t.Helper()
+	p.cancel()
+	p.waitUncommittedErr(t)
+}
+
+func (p *kvPendingStage[T]) waitUncommittedErr(t *testing.T) {
+	t.Helper()
+	defer p.cancel()
+	select {
+	case res := <-p.done:
+		require.ErrorIs(t, res.err, engine.ErrMutationOutcomeUnknown)
+	case <-time.After(5 * time.Second):
+		p.cancel()
+		t.Fatalf("pending staged LSN %d did not return ErrMutationOutcomeUnknown", p.lsn)
+	}
 }
 
 // crashKVShard simulates an abrupt power loss that drops any unflushed engine
@@ -652,25 +750,30 @@ func recordStageCommitPersistApplyDrop(t *testing.T, kind kvBackendKind, seed ui
 	rec.observe(t, ctx, sh, coord, h, "")
 
 	// LSN 1: Put(K) -> AdvanceCommit(1).
-	m1, err := sh.Table().Set(ctx, kvstore.SetReq{
-		Key:   trackedKey,
-		Value: kvEncodeVal(1, ""),
-		TTL:   kvEncodeTTL(1),
+	p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+		return sh.Table().Set(opCtx, kvstore.SetReq{
+			Key:   trackedKey,
+			Value: kvEncodeVal(1, ""),
+			TTL:   kvEncodeTTL(1),
+		})
 	})
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), m1.Version)
 	rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 1
 	sh.SetCommittedLSN(1)
+	m1 := p1.waitCommitted(t)
+	require.Equal(t, uint64(1), m1.Version)
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 2: Extend(K) resolved directly from uncommitted-to-engine overlay -> AdvanceCommit(2).
-	require.NoError(t, sh.Table().Extend(ctx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds()))
+	p2 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+		return sh.Table().Extend(opCtx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds())
+	})
 	rec.observe(t, ctx, sh, coord, h, "StageMeta")
 
 	rec.quorumCommit = 2
 	sh.SetCommittedLSN(2)
+	p2.waitCommitted(t)
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// PersistCommittedLSN(2) -> ApplyPersisted(2) -> explicit FlushEngine.
@@ -688,52 +791,61 @@ func recordStageCommitPersistApplyDrop(t *testing.T, kind kvBackendKind, seed ui
 	rec.observe(t, ctx, sh, coord, h, "FlushEngine")
 
 	// LSN 3: Put(K) overwrite -> AdvanceCommit(3).
-	m3, err := sh.Table().Set(ctx, kvstore.SetReq{
-		Key:   trackedKey,
-		Value: kvEncodeVal(3, ""),
-		TTL:   kvEncodeTTL(3),
+	p3 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+		return sh.Table().Set(opCtx, kvstore.SetReq{
+			Key:   trackedKey,
+			Value: kvEncodeVal(3, ""),
+			TTL:   kvEncodeTTL(3),
+		})
 	})
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), m3.Version)
 	rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 3
 	sh.SetCommittedLSN(3)
+	m3 := p3.waitCommitted(t)
+	require.Equal(t, uint64(2), m3.Version)
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 4: Delete(K) -> AdvanceCommit(4).
-	require.NoError(t, sh.Table().Delete(ctx, kvstore.DeleteReq{Key: trackedKey}))
+	p4 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+		return sh.Table().Delete(opCtx, kvstore.DeleteReq{Key: trackedKey})
+	})
 	rec.observe(t, ctx, sh, coord, h, "StageDel")
 
 	rec.quorumCommit = 4
 	sh.SetCommittedLSN(4)
+	p4.waitCommitted(t)
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 5: Put(K) recreate after delete; version must strictly exceed previous.
-	m5, err := sh.Table().Set(ctx, kvstore.SetReq{
-		Key:   trackedKey,
-		Value: kvEncodeVal(5, ""),
-		TTL:   kvEncodeTTL(5),
+	p5 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+		return sh.Table().Set(opCtx, kvstore.SetReq{
+			Key:   trackedKey,
+			Value: kvEncodeVal(5, ""),
+			TTL:   kvEncodeTTL(5),
+		})
 	})
-	require.NoError(t, err)
-	require.Greater(t, m5.Version, m3.Version, "recreated key version must strictly exceed prior version")
 	rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 5
 	sh.SetCommittedLSN(5)
+	m5 := p5.waitCommitted(t)
+	require.Greater(t, m5.Version, m3.Version, "recreated key version must strictly exceed prior version")
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 6: Write to another key ("Other") -> AdvanceCommit(6).
-	_, err = sh.Table().Set(ctx, kvstore.SetReq{
-		Key:   otherKey,
-		Value: []byte("other-val"),
-		TTL:   time.Hour,
+	p6 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+		return sh.Table().Set(opCtx, kvstore.SetReq{
+			Key:   otherKey,
+			Value: []byte("other-val"),
+			TTL:   time.Hour,
+		})
 	})
-	require.NoError(t, err)
 	rec.observe(t, ctx, sh, coord, h, "StageOther")
 
 	rec.quorumCommit = 6
 	sh.SetCommittedLSN(6)
+	p6.waitCommitted(t)
 	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// PersistCommittedAll -> ApplyPersisted(6) -> ReclaimWAL (flushes engDisk & advances walCkpt to 7).
@@ -807,16 +919,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// Put(1) -> Commit -> Persist -> Apply.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, ""),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, ""),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -837,13 +951,15 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "ExportSnapshot")
 
 			// Stage Put(2) uncommitted in WAL + overlay, then crash and reopen.
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, ""),
-				TTL:   kvEncodeTTL(2),
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, ""),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			p2.cancelAndWaitUncommitted(t)
 
 			crashKVShard(t, sh, coord, walFS, h)
 
@@ -894,16 +1010,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// Put(1) -> Commit -> Persist -> Apply.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, "committed"),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, "committed"),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -920,19 +1038,21 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			require.Equal(t, uint64(1), anchor.LSN)
 
 			// Put(2) uncommitted in WAL + overlay.
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, "diverged"),
-				TTL:   kvEncodeTTL(2),
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, "diverged"),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
 			require.Positive(t, sh.Table().OverlayBytes())
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			// Fence -> verify writes are rejected -> TruncateWAL(1) + RebuildFromWAL(1):
 			// overlay drops LSN 2, engine stays at 1.
-			_, _, _, err = sh.Fence()
+			_, _, _, err := sh.Fence()
 			require.NoError(t, err)
+			p2.waitUncommittedErr(t)
 			_, err = sh.Table().Set(ctx, kvstore.SetReq{
 				Key:   trackedKey,
 				Value: kvEncodeVal(3, "fenced"),
@@ -955,16 +1075,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, kvEncodeVal(1, "committed"), gotVal)
 
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, "replacement"),
-				TTL:   kvEncodeTTL(2),
+			p2Repl := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, "replacement"),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
+			p2Repl.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
@@ -996,16 +1118,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// Populate durable engine state at LSN 1 and reclaim WAL.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, ""),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, ""),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -1015,7 +1139,7 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "DropApplied")
 
 			require.NoError(t, sh.ReclaimWAL())
-			_, err = coord.Reclaim(0)
+			_, err := coord.Reclaim(0)
 			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
 
@@ -1088,16 +1212,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh3, coord3, h, "CompleteCatchupRestore")
 
 			// Fresh write after catchup restore conforms cleanly.
-			_, err = sh3.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, "post-restore"),
-				TTL:   kvEncodeTTL(1),
+			pPost := stageKVOp(t, ctx, sh3, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh3.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, "post-restore"),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh3, coord3, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh3.SetCommittedLSN(1)
+			pPost.waitCommitted(t)
 			rec.observe(t, ctx, sh3, coord3, h, "AdvanceCommit")
 
 			require.NoError(t, coord3.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -1129,16 +1255,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "")
 
 			// Put(1) committed, persisted, applied, and flushed.
-			_, err := sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, ""),
-				TTL:   kvEncodeTTL(1),
+			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, ""),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			p1.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -1147,21 +1275,23 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			require.NoError(t, sh.ApplyPersisted(1))
 			rec.observe(t, ctx, sh, coord, h, "DropApplied")
 
-			_, err = sh.eng.Flush()
+			_, err := sh.eng.Flush()
 			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
 
 			// Put(2) committed and persisted in WAL, still pending in overlay (unapplied).
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(2, ""),
-				TTL:   kvEncodeTTL(2),
+			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(2, ""),
+					TTL:   kvEncodeTTL(2),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
+			p2.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
@@ -1184,16 +1314,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			rec.observe(t, ctx, sh, coord, h, "CompleteCatchupRestore")
 
 			// Post-install write confirms clean resumed state.
-			_, err = sh.Table().Set(ctx, kvstore.SetReq{
-				Key:   trackedKey,
-				Value: kvEncodeVal(1, "resumed"),
-				TTL:   kvEncodeTTL(1),
+			pResumed := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+				return sh.Table().Set(opCtx, kvstore.SetReq{
+					Key:   trackedKey,
+					Value: kvEncodeVal(1, "resumed"),
+					TTL:   kvEncodeTTL(1),
+				})
 			})
-			require.NoError(t, err)
 			rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
+			pResumed.waitCommitted(t)
 			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -1456,16 +1588,18 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 		rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
 		rec.observe(t, ctx, sh, coord, h, "")
 
-		_, err := sh.Table().Set(ctx, kvstore.SetReq{
-			Key:   trackedKey,
-			Value: kvEncodeVal(1, ""),
-			TTL:   kvEncodeTTL(1),
+		p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			return sh.Table().Set(opCtx, kvstore.SetReq{
+				Key:   trackedKey,
+				Value: kvEncodeVal(1, ""),
+				TTL:   kvEncodeTTL(1),
+			})
 		})
-		require.NoError(t, err)
 		rec.observe(t, ctx, sh, coord, h, "StagePut")
 
 		rec.quorumCommit = 1
 		sh.SetCommittedLSN(1)
+		p1.waitCommitted(t)
 		rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
 
 		require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
@@ -1475,7 +1609,7 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 		rec.observe(t, ctx, sh, coord, h, "DropApplied")
 
 		require.NoError(t, sh.ReclaimWAL())
-		_, err = coord.Reclaim(0)
+		_, err := coord.Reclaim(0)
 		require.NoError(t, err)
 		rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
 

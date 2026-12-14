@@ -23,7 +23,7 @@ import (
 func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 	ctx := context.Background()
 
-	makeRec := func(shardID uint32, term, lsn uint64, ptr queue.PointerKey, gid [16]byte, nowMS int64, payloadBytes []byte) wal.Record {
+	makeRec := func(shardID uint32, term, lsn, prevHash uint64, ptr queue.PointerKey, gid [16]byte, nowMS int64, payloadBytes []byte) wal.Record {
 		id := []byte(fmt.Sprintf("n1-item-%d", lsn))
 		p := AppendMutations(nil, []Mutation{{
 			Op:         OpEnqueue,
@@ -36,11 +36,12 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 			Payload:    payloadBytes,
 		}})
 		return wal.Record{
-			Type:    DefaultQueueRecordType,
-			ShardID: shardID,
-			Term:    term,
-			LSN:     lsn,
-			Payload: p,
+			Type:       DefaultQueueRecordType,
+			ShardID:    shardID,
+			Term:       term,
+			LSN:        lsn,
+			Payload:    p,
+			PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, DefaultQueueRecordType, p),
 		}
 	}
 
@@ -76,8 +77,9 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 
 		// Fill follower overlay to 100% with uncommitted records (leaderCommittedLSN = 0).
 		var lastAdmitted uint64
+		var prevHash uint64
 		for lsn := uint64(1); lsn <= 64; lsn++ {
-			rec := makeRec(31, 1, lsn, ptr, gid, clk.NowMS(), body)
+			rec := makeRec(31, 1, lsn, prevHash, ptr, gid, clk.NowMS(), body)
 			err := sh.ApplyReplicatedWithCommit([]wal.Record{rec}, 0)
 			if errors.Is(err, queue.ErrOverlayFull) {
 				break
@@ -86,6 +88,7 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 				t.Fatalf("ApplyReplicatedWithCommit(%d, 0): %v", lsn, err)
 			}
 			lastAdmitted = lsn
+			prevHash = rec.PrefixHash
 		}
 		if lastAdmitted == 0 {
 			t.Fatal("expected at least 1 record admitted before overlay filled")
@@ -101,7 +104,7 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 		// Store MUST return ErrOverlayFull (NACKing the new batch pre-WAL)
 		// WITHOUT advancing CommittedLSN (prefix verification belongs to Follower).
 		nextLSN := lastAdmitted + 1
-		nextRec := makeRec(31, 1, nextLSN, ptr, gid, clk.NowMS(), body)
+		nextRec := makeRec(31, 1, nextLSN, prevHash, ptr, gid, clk.NowMS(), body)
 		err = sh.ApplyReplicatedWithCommit([]wal.Record{nextRec}, lastAdmitted)
 		if !errors.Is(err, queue.ErrOverlayFull) {
 			t.Fatalf("ApplyReplicatedWithCommit(%d, commit=%d) = %v, want ErrOverlayFull", nextLSN, lastAdmitted, err)
@@ -140,6 +143,9 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 		// Retried batch MUST now be accepted cleanly!
 		if err := sh.ApplyReplicatedWithCommit([]wal.Record{nextRec}, nextLSN); err != nil {
 			t.Fatalf("retry ApplyReplicatedWithCommit(%d, commit=%d): %v", nextLSN, nextLSN, err)
+		}
+		if err := sh.FlushPendingReplicated(); err != nil {
+			t.Fatalf("FlushPendingReplicated: %v", err)
 		}
 		if sh.CommittedLSN() != nextLSN || sh.AppliedLSN() != nextLSN {
 			t.Fatalf("after retry: committed=%d applied=%d, want %d", sh.CommittedLSN(), sh.AppliedLSN(), nextLSN)
@@ -189,8 +195,9 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 		body := make([]byte, 1200)
 
 		var lastAdmitted uint64
+		var prevHash uint64
 		for lsn := uint64(1); lsn <= 64; lsn++ {
-			rec := makeRec(32, 1, lsn, ptr, gid, clk.NowMS(), body)
+			rec := makeRec(32, 1, lsn, prevHash, ptr, gid, clk.NowMS(), body)
 			err := sh.ApplyReplicatedWithCommit([]wal.Record{rec}, 0)
 			if errors.Is(err, queue.ErrOverlayFull) {
 				break
@@ -199,13 +206,14 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 				t.Fatalf("ApplyReplicatedWithCommit(%d, 0): %v", lsn, err)
 			}
 			lastAdmitted = lsn
+			prevHash = rec.PrefixHash
 		}
 		if lastAdmitted < 2 {
 			t.Fatalf("expected >= 2 records admitted, got %d", lastAdmitted)
 		}
 
 		nextLSN := lastAdmitted + 1
-		nextRec := makeRec(32, 1, nextLSN, ptr, gid, clk.NowMS(), body)
+		nextRec := makeRec(32, 1, nextLSN, prevHash, ptr, gid, clk.NowMS(), body)
 		err = sh.ApplyReplicatedWithCommit([]wal.Record{nextRec}, lastAdmitted)
 		if !errors.Is(err, queue.ErrOverlayFull) {
 			t.Fatalf("ApplyReplicatedWithCommit(%d, commit=%d) = %v, want ErrOverlayFull", nextLSN, lastAdmitted, err)
@@ -1109,7 +1117,7 @@ func TestAuditWave3_Minors(t *testing.T) {
 		// and THEN immediately fences the shard before returning!
 		sh.SetReplicationHook(repHookFunc(func(_ context.Context, rec wal.Record) error {
 			sh.AdvanceCommit(rec.LSN)
-			if err := sh.ensureCommittedApplied(rec.LSN); err != nil {
+			if err := sh.FlushPendingReplicated(); err != nil {
 				return err
 			}
 			_, _, _, _ = sh.Fence()
@@ -1204,12 +1212,19 @@ func TestAuditWave3_Minors(t *testing.T) {
 			t.Fatalf("FlushUpTo: %v", err)
 		}
 
-		// Bump sh.resetGen inside WriteCheckpoint (simulating a concurrent
-		// TruncateWAL / RecShardReset on applyMu during the checkpoint cut).
+		// Trigger a concurrent TruncateWAL from another goroutine inside
+		// WriteCheckpoint (which bumps shard.Runtime's resetGen on applyMu
+		// during the checkpoint cut without re-entering under QueueColdGate).
 		var bumped atomic.Bool
 		hc.onWriteCheckpoint = func() {
 			if bumped.CompareAndSwap(false, true) {
-				sh.resetGen.Add(1)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _, _, _ = sh.Fence()
+					_ = sh.TruncateWAL(tbl.AppliedLSN())
+				}()
+				<-done
 			}
 		}
 		_, _, _, unpin, err := sh.PinSnapshotWithHandle(ckpt1)
@@ -1224,7 +1239,7 @@ func TestAuditWave3_Minors(t *testing.T) {
 		}
 	})
 
-	t.Run("runApplierStep_nonfatal_lifecycle_errors_do_not_latch_fatal", func(t *testing.T) {
+	t.Run("StepApply_nonfatal_lifecycle_errors_do_not_latch_fatal", func(t *testing.T) {
 		clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 		w, err := wal.Open(sim.NewSimFS(sim.NewRand(3704)), wal.WithClock(clk), wal.WithPerShardLSN(true))
 		if err != nil {
@@ -1249,17 +1264,15 @@ func TestAuditWave3_Minors(t *testing.T) {
 		for _, nonFatal := range []error{queue.ErrFenced, queue.ErrClosed, coldqueue.ErrNeedsCatchup} {
 			e := nonFatal
 			sh.Table().lastApplyErr.Store(&e)
-			sh.committedLSN.Store(1)
-			var retries int
-			if needRetry := sh.runApplierStepWithCounter(&retries); needRetry {
-				t.Fatalf("runApplierStepWithCounter(%v) needRetry = true, want false", nonFatal)
+			_, needRetry, _ := sh.Runtime().StepApply(ctx)
+			if needRetry {
+				t.Fatalf("StepApply(%v) needRetry = true, want false", nonFatal)
 			}
 			if uErr := sh.UnhealthyError(); uErr != nil {
 				t.Fatalf("UnhealthyError() after non-fatal %v = %v, want nil", nonFatal, uErr)
 			}
 		}
 		sh.Table().lastApplyErr.Store(nil)
-		sh.committedLSN.Store(0)
 	})
 }
 

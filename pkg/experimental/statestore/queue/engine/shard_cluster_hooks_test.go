@@ -18,7 +18,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-func encodeTestEnqueueRecord(shardID uint32, term, lsn uint64, ptr queue.PointerKey, itemID string, gid [16]byte, atMS, nowMS int64, payload []byte) wal.Record {
+func encodeTestEnqueueRecord(shardID uint32, term, lsn, prevHash uint64, ptr queue.PointerKey, itemID string, gid [16]byte, atMS, nowMS int64, payload []byte) wal.Record {
 	enc := AppendMutations(nil, []Mutation{{
 		Op:         OpEnqueue,
 		Pointer:    ptr,
@@ -30,11 +30,12 @@ func encodeTestEnqueueRecord(shardID uint32, term, lsn uint64, ptr queue.Pointer
 		Payload:    payload,
 	}})
 	return wal.Record{
-		Type:    DefaultQueueRecordType,
-		ShardID: shardID,
-		Term:    term,
-		LSN:     lsn,
-		Payload: enc,
+		Type:       DefaultQueueRecordType,
+		ShardID:    shardID,
+		Term:       term,
+		LSN:        lsn,
+		PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, DefaultQueueRecordType, enc),
+		Payload:    enc,
 	}
 }
 
@@ -194,8 +195,10 @@ func TestQueueShard_FollowerArenaFullKeepsAckingAndRecovers(t *testing.T) {
 
 	const totalItems = 40
 	var sawArenaErr atomic.Bool
+	var prevHash uint64
 	for i := 1; i <= totalItems; i++ {
-		rec := encodeTestEnqueueRecord(shardID, 2, uint64(i), ptr, fmt.Sprintf("arena-item-%03d", i), gid, now+int64(i), now, payload)
+		rec := encodeTestEnqueueRecord(shardID, 2, uint64(i), prevHash, ptr, fmt.Sprintf("arena-item-%03d", i), gid, now+int64(i), now, payload)
+		prevHash = rec.PrefixHash
 		if err := sh.ApplyReplicatedWithCommit([]wal.Record{rec}, uint64(i)); err != nil {
 			t.Fatalf("ApplyReplicatedWithCommit(lsn=%d) must keep acking on ErrArenaFull, got %v", i, err)
 		}
@@ -268,9 +271,11 @@ func TestQueueShard_FollowerOverlayFullRefusesBeforeWALAppend(t *testing.T) {
 
 	var rejectedAt uint64
 	var durableBefore uint64
+	var prevHash uint64
 	for i := uint64(1); i <= 50; i++ {
 		durableBefore = sh.DurableLSN()
-		rec := encodeTestEnqueueRecord(shardID, 2, i, ptr, fmt.Sprintf("ov-item-%03d", i), gid, now+int64(i), now, payload)
+		rec := encodeTestEnqueueRecord(shardID, 2, i, prevHash, ptr, fmt.Sprintf("ov-item-%03d", i), gid, now+int64(i), now, payload)
+		prevHash = rec.PrefixHash
 		err := sh.ApplyReplicatedWithCommit([]wal.Record{rec}, i)
 		if errors.Is(err, queue.ErrOverlayFull) {
 			rejectedAt = i
@@ -710,8 +715,10 @@ func TestQueueShard_LargeWALStartupReplayBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wal.Open 1: %v", err)
 	}
+	var prevHash uint64
 	for i := uint64(1); i <= totalItems; i++ {
-		rec := encodeTestEnqueueRecord(shardID, 3, i, ptr, fmt.Sprintf("replay-item-%03d", i), gid, now+int64(i), now, payload)
+		rec := encodeTestEnqueueRecord(shardID, 3, i, prevHash, ptr, fmt.Sprintf("replay-item-%03d", i), gid, now+int64(i), now, payload)
+		prevHash = rec.PrefixHash
 		sa, err := w1.AppendStagedSync(rec, true)
 		if err != nil {
 			t.Fatalf("AppendStagedSync %d: %v", i, err)
@@ -1405,12 +1412,12 @@ func TestQueueShard_ClusterLifecycleHooks(t *testing.T) {
 	}
 	defer func() { _ = wFresh.Close() }()
 	shFresh, err := OpenShard(ctx, ShardOptions{
-		ShardID:   26,
-		VShard:    26,
-		WAL:       wFresh,
-		Clock:     clk,
-		Term:      5,
-		StageOnly: true,
+		ShardID:        26,
+		VShard:         26,
+		WAL:            wFresh,
+		Clock:          clk,
+		Term:           5,
+		CommitTracking: true,
 	})
 	if err != nil {
 		t.Fatalf("OpenShard fresh: %v", err)

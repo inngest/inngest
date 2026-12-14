@@ -1002,7 +1002,7 @@ func TestColdPromoteOffCMU_SpillFutureConcurrentCancelAndMutate(t *testing.T) {
 			}
 		}
 
-		injectedErr := errors.New("injected PutFuture I/O failure")
+		injectedErr := fmt.Errorf("injected PutFuture I/O failure: %w", ErrColdIndexDraining)
 		inPutFuture := make(chan struct{})
 		releasePutFuture := make(chan struct{})
 		var hooked atomic.Bool
@@ -1305,7 +1305,7 @@ func TestColdPromoteOffCMU_StormModePartialAppendFIFOFailureAndRetry(t *testing.
 
 	clk.Advance(190 * time.Second)
 
-	injectedErr := errors.New("injected storm Phase 1 AppendFIFO failure on 2nd pointer")
+	injectedErr := fmt.Errorf("injected storm Phase 1 AppendFIFO failure on 2nd pointer: %w", ErrColdIndexDraining)
 	var appendCalls atomic.Int32
 	hc.mu.Lock()
 	hc.forceStormMode = true

@@ -199,6 +199,10 @@ func (t *Table) hasPendingColdOpsUpToLocked(lsn uint64) bool {
 // and re-verified under cmu before capture.
 // Leaves coldGateMu locked on return (and cmu unlocked).
 func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
+	return t.checkpointCutUpToUnderColdGateLocked(ctx, math.MaxUint64, persistFn)
+}
+
+func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPersisted uint64, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
 	if t.closed.Load() {
 		return coldqueue.CheckpointData{}, false, queue.ErrClosed
 	}
@@ -216,7 +220,7 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 				return coldqueue.CheckpointData{}, false, err
 			}
 		}
-		if p := t.persistedCommitLSN.Load(); p > 0 {
+		if p := min(t.persistedCommitLSN.Load(), maxPersisted); p > 0 {
 			t.drainPendingColdOpsUpToUnderGateLocked(p)
 		}
 		var wheelEvents []queue.ReadyEvent
@@ -246,7 +250,7 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 			return coldqueue.CheckpointData{}, false, nil
 		}
 		applied = t.appliedLSN.Load()
-		curPersisted = t.persistedCommitLSN.Load()
+		curPersisted = min(t.persistedCommitLSN.Load(), maxPersisted)
 		if applied > curPersisted {
 			if persistFn == nil {
 				t.cmu.Unlock()
@@ -263,7 +267,7 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 					break
 				}
 			}
-			curPersisted = t.persistedCommitLSN.Load()
+			curPersisted = min(t.persistedCommitLSN.Load(), p)
 			if applied > curPersisted {
 				t.cmu.Unlock()
 				return coldqueue.CheckpointData{}, false, nil

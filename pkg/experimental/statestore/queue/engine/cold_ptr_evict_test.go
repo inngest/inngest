@@ -561,10 +561,22 @@ func TestColdPtrEvict_CancelRacingHydrationAndPostCancelEnqueueAcrossCrashCuts(t
 			require.Equal(t, int64(2), tbl.coldEvictedPtrCount.Load())
 			require.Equal(t, int64(4), tbl.Stats().ColdItemCount)
 
-			// Hold coldGateMu while applying CancelPointer(ptr) + BulkCancel(ptrBulk)
-			// + immediate post-BulkCancel Enqueue on evicted ptrBulk (creating a delta
-			// on ptrBulk!) so tryDrainPendingColdOps does NOT drain automatically yet!
-			tbl.coldGateMu.Lock()
+			// Hold coldGateMu on a separate goroutine while applying CancelPointer(ptr)
+			// + BulkCancel(ptrBulk) + immediate post-BulkCancel Enqueue on evicted
+			// ptrBulk (creating a delta on ptrBulk!) so tryDrainPendingColdOps does
+			// NOT drain automatically yet (and without violating lockrank RuntimeApply
+			// < QueueColdGate on the writer goroutine).
+			gateHeld := make(chan struct{})
+			releaseGate := make(chan struct{})
+			gateDone := make(chan struct{})
+			go func() {
+				tbl.coldGateMu.Lock()
+				close(gateHeld)
+				<-releaseGate
+				tbl.coldGateMu.Unlock()
+				close(gateDone)
+			}()
+			<-gateHeld
 			require.NoError(t, tbl.CancelPointer(ctx, ptr))
 			require.NoError(t, tbl.BulkCancel(ctx, queue.BulkCancelReq{
 				GroupScope: ptrBulk.Scope.L4,
@@ -575,6 +587,10 @@ func TestColdPtrEvict_CancelRacingHydrationAndPostCancelEnqueueAcrossCrashCuts(t
 			// window or after CancelLSN) creates a delta while ptrBulk is evicted!
 			postResp := enqueueFutureJob(t, tbl, ptrBulk, "post-cancel-alive", 3, farAt+5000)
 			require.Equal(t, int64(1), tbl.unhydratedDeltaCount.Load())
+			close(releaseGate)
+			<-gateDone
+
+			tbl.coldGateMu.Lock()
 
 			if hydrateFirst {
 				// Force hydration BEFORE coldOpDropPtr / coldOpDropScopeGroupTS runs!

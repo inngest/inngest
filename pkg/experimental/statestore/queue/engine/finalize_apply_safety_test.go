@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
@@ -457,7 +458,7 @@ func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	if !errors.Is(tbl.LastColdIdxFatalError(), ErrRunTrackerCorrupt) {
 		t.Fatalf("LastColdIdxFatalError = %v, want ErrRunTrackerCorrupt", tbl.LastColdIdxFatalError())
 	}
-	if !isFatalShardError(tbl.LastColdIdxFatalError()) {
+	if shard.Classify(tbl.LastColdIdxFatalError()) != shard.ClassFatalStorage {
 		t.Fatal("tracker failure must count as a fatal shard error")
 	}
 	if got := tbl.RunTrackerFatalCount(); got != 1 {

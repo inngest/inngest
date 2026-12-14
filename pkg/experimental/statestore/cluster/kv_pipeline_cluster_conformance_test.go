@@ -486,7 +486,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 	sh *KVShard,
 	ev TraceEvent,
 ) {
-	if sh.closed.Load() {
+	if sh.rt != nil && sh.rt.Closed() {
 		return
 	}
 	w := sh.wal
@@ -499,7 +499,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 	// ResetFromSnapshot.  KVPipeline.tla has no state for this, so the sample
 	// contains only the fields that BeginInstall sets, as observeBeginInstall
 	// does in kv_pipeline_conformance_test.go.
-	if sh.installing.Load() {
+	if sh.rt != nil && sh.rt.Installing() {
 		marked, err := sh.backend.HasInstallMarker()
 		if err != nil {
 			return
@@ -526,9 +526,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 		return
 	}
 
-	sh.applyStateMu.Lock()
-	eng := sh.eng
-	sh.applyStateMu.Unlock()
+	eng := sh.engAdapter.rawEngine()
 	engMem, ok := r.readEngState(eng)
 	if !ok {
 		return
@@ -536,7 +534,10 @@ func (r *kvClusterTraceRecorder) captureLocked(
 
 	persistedCommit := int(w.PersistedCommittedLSN(r.shardID))
 	commitLSN := int(sh.CommittedLSN())
-	lastLSN := int(sh.walLastLSN.Load())
+	var lastLSN int
+	if sh.rt != nil {
+		lastLSN = int(sh.rt.StagedLSN())
+	}
 	fenced := sh.IsFenced()
 	needsCatchup := sh.NeedsCatchup()
 	marked, err := sh.backend.HasInstallMarker()

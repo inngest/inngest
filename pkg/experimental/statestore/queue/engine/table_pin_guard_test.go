@@ -17,42 +17,14 @@ import (
 // so concurrent WipeForInstall / ResetFromSnapshot / Close cannot unmap Table
 // arenas while an operation is in flight.
 var tableLoadAllowlist = map[string]string{
-	// Pinning helpers and explicit raw accessor:
-	"Shard.Table":           "explicit raw *Table accessor",
-	"Shard.WithTable":       "pins Table via opActive++ under applyStateMu",
-	"Shard.withTablePinned": "pins Table via opActive++ under applyStateMu",
-
-	// Pure atomic getters/setters on Table (never dereference mmap arena/tracker/tombstones):
-	"Shard.AppliedLSN":                    "reads atomic appliedLSN only",
-	"Shard.SetCommittedLSN":               "reads atomic lastApplyErr/appliedLSN only",
-	"Shard.AppendTermBarrier":             "updates atomic lastLSN only",
-	"Shard.BackgroundError":               "reads atomic error pointers only",
-	"Shard.UnhealthyError":                "reads atomic error pointers only",
-	"Shard.HasPendingApply":               "reads atomic lastApplyErr/appliedLSN only",
-	"Shard.maybeNotifyOverlayPressure":    "reads atomic overlayUsed only",
-	"Shard.FlushPendingReplicatedContext": "reads atomic appliedLSN/lastApplyErr only",
-
-	// Log write paths invoked strictly while caller holds WithTable pin:
-	"Shard.Stage":                  "called from Table write ops pinned via WithTable under stageMu",
-	"Shard.Finish":                 "called from Table write ops pinned via WithTable",
-	"Shard.finishCommitPrimary":    "called from Finish while caller holds WithTable pin",
-	"Shard.ensureCommittedApplied": "called from Finish while caller holds WithTable pin",
-
-	// Lifecycle / apply / reclaim paths holding reclaimMu, applyMu, or applyInFlight:
-	"Shard.AdvanceCommit":              "holds applyMu",
-	"Shard.flushAndCheckpointLocked":   "holds reclaimMu and applyMu",
-	"Shard.ReclaimWAL":                 "holds reclaimMu and applyMu",
-	"Shard.PinSnapshotWithHandle":      "holds reclaimMu (excludes WipeForInstall/ResetFromSnapshot/Close)",
-	"Shard.TruncateWAL":                "holds applyMu",
-	"Shard.RebuildFromWAL":             "holds reclaimMu and applyMu",
-	"Shard.runApplierStepWithCounter":  "increments applyInFlight (drained by pauseAndDrainApply)",
-	"Shard.applyWALRecordsLocked":      "holds applyMu",
-	"Shard.ApplyReplicatedWithCommit":  "holds applyMu",
-	"Shard.FlushPendingReplicated":     "holds applyMu",
-	"Shard.minNonTruncatableLSNLocked": "holds applyMu",
-	"Shard.TruncateUnappliedSuffix":    "holds applyMu",
-	"Shard.TruncateWALAnchor":          "holds applyMu",
-	"Shard.FlushForSnapshot":           "holds reclaimMu and applyMu",
+	// ShardEngineAdapter owns the active *Table pointer and is called by shard.Runtime
+	// under RuntimeReclaim/RuntimeApply or via atomic status getters:
+	"ShardEngineAdapter.Table":                     "explicit raw *Table accessor",
+	"ShardEngineAdapter.SpillForHeadroom":          "called by shard.Runtime apply loop",
+	"ShardEngineAdapter.Checkpoint":                "called by shard.Runtime under RuntimeReclaim",
+	"ShardEngineAdapter.BackgroundError":           "reads atomic error pointers only",
+	"ShardEngineAdapter.MaxPersistedLSN":           "reads atomic checkpointLSN only",
+	"ShardEngineAdapter.pruneColdOnceBeforeReplay": "one-shot pre-replay cold prune fallback",
 }
 
 func TestTableLoadPinGuard(t *testing.T) {

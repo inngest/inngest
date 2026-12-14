@@ -29,8 +29,9 @@ type reconcileHarness struct {
 	leader       *Table
 	log          *LocalLog
 	cold         *coldqueue.ODirectFIFOWheelStore
-	fol          *Shard
-	replicatedTo uint64
+	fol            *Shard
+	replicatedTo   uint64
+	replicatedHash uint64
 }
 
 func newReconcileHarness(t *testing.T) *reconcileHarness {
@@ -142,13 +143,17 @@ func (h *reconcileHarness) replicate() {
 		return
 	}
 	walRecs := make([]wal.Record, len(recs))
+	prevHash := h.replicatedHash
 	for i, r := range recs {
+		hash := wal.NextPrefixHash(prevHash, reconcileFollowerTerm, r.LSN, DefaultQueueRecordType, r.Payload)
+		prevHash = hash
 		walRecs[i] = wal.Record{
-			Type:    DefaultQueueRecordType,
-			ShardID: reconcileFollowerShardID,
-			Term:    reconcileFollowerTerm,
-			LSN:     r.LSN,
-			Payload: r.Payload,
+			Type:       DefaultQueueRecordType,
+			ShardID:    reconcileFollowerShardID,
+			Term:       reconcileFollowerTerm,
+			LSN:        r.LSN,
+			Payload:    r.Payload,
+			PrefixHash: hash,
 		}
 	}
 	last := recs[len(recs)-1].LSN
@@ -156,6 +161,7 @@ func (h *reconcileHarness) replicate() {
 		h.t.Fatalf("follower ApplyReplicatedWithCommit(%d): %v", last, err)
 	}
 	h.replicatedTo = last
+	h.replicatedHash = prevHash
 	waitUntil(h.t, 10*time.Second, nil, func() bool {
 		return h.fol.AppliedLSN() >= last && !h.fol.HasPendingApply()
 	}, fmt.Sprintf("follower apply to %d (applied=%d err=%v)", last, h.fol.AppliedLSN(), h.fol.Table().LastApplyError()))

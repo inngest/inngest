@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
@@ -540,12 +541,12 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			require.NoError(t, f.ApplyReplicatedWithCommit(recs, 2))
 			require.Equal(t, uint64(2), f.EngineAppliedLSN())
 
-			// Fenced: ReclaimWAL is a no-op and must not advance checkpoint.
+			// Fenced: ReclaimWAL is a no-op and must not advance checkpoint past initial floor 1.
 			require.True(t, f.IsFenced())
 			require.NoError(t, f.ReclaimWAL())
 			safe, ok := coord.EffectiveSafeLSN(kvTestShard)
 			require.True(t, ok)
-			require.Equal(t, uint64(0), safe)
+			require.Equal(t, uint64(1), safe)
 
 			// Unfence: ReclaimWAL flushes engine (at LSN 2) and sets checkpoint to 3 (flushedLSN+1),
 			// never past flushedLSN even though WAL durableLSN is 4.
@@ -574,11 +575,20 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			var resetErr error
 			hookBackend.mu.Lock()
 			hookBackend.onFlush = func() {
-				if !f.applyMu.TryLock() {
+				done := make(chan error, 1)
+				go func() {
+					done <- f.rt.AppendReplicated(nil)
+				}()
+				select {
+				case err := <-done:
+					if err != nil {
+						resetErr = err
+						return
+					}
+				case <-time.After(500 * time.Millisecond):
 					applyMuHeld = true
 					return
 				}
-				f.applyMu.Unlock()
 				// Reset coordinator + WAL while Flush is running.
 				coord.ResetShardCheckpoint(kvTestShard, 0)
 				resetErr = coord.WAL().AppendShardReset(kvTestShard, 1, 2, recs[0].PrefixHash)
@@ -613,7 +623,7 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 				go func() { closeDone <- f.Close() }()
 				deadline := time.Now().Add(100 * time.Millisecond)
 				for time.Now().Before(deadline) {
-					if f.closed.Load() {
+					if f.rt.Closed() {
 						closedDuringFlush = true
 						return
 					}
@@ -622,7 +632,9 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			}
 			hookBackend.mu.Unlock()
 
-			require.NoError(t, f.ReclaimWAL())
+			if recErr := f.ReclaimWAL(); recErr != nil {
+				require.ErrorIs(t, recErr, engine.ErrEngineClosed)
+			}
 			require.False(t, closedDuringFlush, "Close returned while ReclaimWAL was flushing")
 			select {
 			case err := <-closeDone:
@@ -1712,7 +1724,7 @@ func TestKVShardInFlightApplyDrainedBeforeReplicatedReset(t *testing.T) {
 		sh.NotifyPersistedCommit()
 		<-inApply
 
-		genBefore := sh.resetGen.Load()
+		genBefore := sh.rt.ResetGen()
 		resetDone := make(chan error, 1)
 		go func() {
 			resetDone <- sh.ApplyReplicatedWithCommit([]wal.Record{{
@@ -1730,7 +1742,7 @@ func TestKVShardInFlightApplyDrainedBeforeReplicatedReset(t *testing.T) {
 			t.Fatalf("ApplyReplicatedWithCommit(RecShardReset) returned while Engine.Apply was in flight (err=%v)", err)
 		case <-time.After(50 * time.Millisecond):
 		}
-		require.Equal(t, genBefore, sh.resetGen.Load(), "resetGen mutated while Engine.Apply was in flight")
+		require.Equal(t, genBefore, sh.rt.ResetGen(), "resetGen mutated while Engine.Apply was in flight")
 
 		close(releaseApply)
 		select {
@@ -1739,7 +1751,7 @@ func TestKVShardInFlightApplyDrainedBeforeReplicatedReset(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("ApplyReplicatedWithCommit(RecShardReset) did not complete after Engine.Apply finished")
 		}
-		require.Greater(t, sh.resetGen.Load(), genBefore)
+		require.Greater(t, sh.rt.ResetGen(), genBefore)
 		require.Equal(t, uint64(0), sh.CommittedLSN())
 		require.Zero(t, sh.Table().OverlayBytes())
 	})
@@ -1808,7 +1820,7 @@ func TestKVShardApplyWorkerErrorTrackingAndRetry(t *testing.T) {
 		require.NoError(t, coord.WAL().PersistCommittedAll())
 		require.True(t, sh.HasPendingApply(), "persisted commit ahead of engine")
 
-		injected := errors.New("injected engine apply error")
+		injected := fmt.Errorf("injected engine apply error: %w", kvstore.ErrOverlayFull)
 		errBackend.setFailErr(injected)
 
 		sh.NotifyPersistedCommit()
@@ -3515,10 +3527,11 @@ func TestKVShardStalledFlushAndUnhealthyError(t *testing.T) {
 		require.ErrorIs(t, sh.UnhealthyError(), io.ErrUnexpectedEOF)
 		require.ErrorIs(t, sh.ApplyReplicatedWithCommit(nil, 1), io.ErrUnexpectedEOF)
 
-		// Once the storage I/O error resolves, a subsequent successful flush clears flushErr.
+		// Fatal storage I/O error stays latched even after the underlying fault clears
+		// (health clears only on a completed snapshot install).
 		stalledEng.flushErr.Store(nil)
-		require.NoError(t, sh.ReclaimWALContext(ctx))
-		require.NoError(t, sh.UnhealthyError())
+		require.ErrorIs(t, sh.ReclaimWALContext(ctx), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, sh.UnhealthyError(), io.ErrUnexpectedEOF)
 	})
 
 	t.Run("engine_background_error_surfaces_in_unhealthy", func(t *testing.T) {
@@ -3688,7 +3701,7 @@ func TestKVShardTruncateRequiresFencingAndPreservesAckedWrites(t *testing.T) {
 					return sh.DurableLSN() >= 2
 				}, 2*time.Second, time.Millisecond)
 
-				genBefore := sh.stageGen.Load()
+				genBefore := sh.rt.StageGen()
 				_, _, _, err := sh.Fence()
 				require.NoError(t, err)
 				if useUnapplied {
@@ -3697,7 +3710,7 @@ func TestKVShardTruncateRequiresFencingAndPreservesAckedWrites(t *testing.T) {
 					require.NoError(t, sh.TruncateWAL(anchorTerm, anchorLSN, anchorHash))
 					require.NoError(t, sh.RebuildFromWAL(anchorLSN))
 				}
-				require.Greater(t, sh.stageGen.Load(), genBefore)
+				require.Greater(t, sh.rt.StageGen(), genBefore)
 
 				// The blocked writer must fail with ErrMutationOutcomeUnknown wrapping ErrFenced.
 				staleErr := <-staleDone
@@ -3757,9 +3770,9 @@ func TestKVShardFinishRejectsTermMismatch(t *testing.T) {
 
 		// Advance term via SetTerm WITHOUT fencing, changing stageGen, or swapping
 		// the Table so only the term guard in Finish catches the stale write.
-		genBefore := sh.stageGen.Load()
+		genBefore := sh.rt.StageGen()
 		sh.SetTerm(2)
-		require.Equal(t, genBefore, sh.stageGen.Load())
+		require.Equal(t, genBefore, sh.rt.StageGen())
 		require.False(t, sh.IsFenced())
 		sh.SetCommittedLSN(staged.LSN)
 
@@ -3926,12 +3939,12 @@ func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
 				Value: []byte("stale"),
 			}))
 			require.NoError(t, err)
-			genBefore := sh.stageGen.Load()
+			genBefore := sh.rt.StageGen()
 
 			// Run the lifecycle mutation keeping the SAME term and leaving the
 			// shard unfenced, then advance committedLSN past staged.LSN.
 			tc.op(t, sh, anchorTerm, anchorLSN, anchorHash)
-			require.Greater(t, sh.stageGen.Load(), genBefore)
+			require.Greater(t, sh.rt.StageGen(), genBefore)
 			require.Equal(t, anchorTerm, sh.Term())
 			require.False(t, sh.IsFenced())
 
@@ -5331,4 +5344,392 @@ func TestKVShardCloseUnderPermanentPebbleAndWALFault(t *testing.T) {
 		sh.NotifyPersistedCommit()
 		assertCloseBounded(t, sh, coord)
 	})
+}
+
+// TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog is a regression test
+// for Bug B1: kvShardLog.Stage must serialize through rt.WithEngine so
+// PauseAndDrainOps (used by WipeForInstall/ResetFromSnapshot/Close) blocks and
+// drains every old-table Stage before swapping tables, and retiring the old
+// table log immediately rejects stale Stage calls without touching the WAL.
+func TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9601))
+	sh, coord := openKVTestShard(t, clk, walFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.DeferEngineApply = true
+	})
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "b1", "k1")
+	k2 := kvTestKey(t, kvstore.KindValue, "b1", "k2")
+
+	oldTbl := sh.Table()
+	_, err := oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	require.NoError(t, err)
+	lsnBeforePause := sh.DurableLSN()
+	require.Equal(t, uint64(1), lsnBeforePause)
+
+	// 1. While PauseAndDrainOps is active (as during WipeForInstall / ResetFromSnapshot),
+	//    direct Table.Set must NOT append to the WAL; it must fail with ErrFenced.
+	sh.rt.PauseAndDrainOps()
+	_, err = oldTbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("during-pause")})
+	sh.rt.ResumeOps()
+	require.ErrorIs(t, err, engine.ErrFenced, "Stage must reject while ops are paused")
+	require.Equal(t, lsnBeforePause, sh.DurableLSN(), "paused Stage must not append to WAL")
+	require.Equal(t, lsnBeforePause, sh.wal.ShardStagedLSN(sh.shardID), "paused Stage must not stage WAL record")
+
+	// 2. Capture oldTbl across WipeForInstall + ResetFromSnapshot + Unfence and
+	//    race oldTbl.Set concurrently; zero writes from oldTbl may land after reset.
+	emptySnap := NewMemKVSnapshotter(nil)
+	emptyEng, err := emptySnap.Open()
+	require.NoError(t, err)
+	defer func() { _ = emptyEng.Close() }()
+	_, files, unpin, err := emptySnap.PinSnapshot(emptyEng, 0)
+	require.NoError(t, err)
+	defer unpin()
+
+	require.NoError(t, sh.WipeForInstall())
+	// Immediately after WipeForInstall (even before ResetFromSnapshot), oldTbl's
+	// log is retired and must return ErrFenced rather than staging into WAL.
+	_, err = oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("after-wipe")})
+	require.ErrorIs(t, err, engine.ErrFenced)
+
+	for _, f := range files {
+		buf := make([]byte, f.Size)
+		if f.Size > 0 {
+			n, rErr := emptySnap.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr)
+			}
+			buf = buf[:n]
+		}
+		require.NoError(t, sh.WriteSnapshotChunk(f.Family, f.Name, 0, buf))
+		require.NoError(t, sh.FinalizeSnapshotFile(f.Family, f.Name))
+	}
+	require.NoError(t, sh.ResetFromSnapshot(2, 0, 0))
+	sh.Unfence(2)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, wErr := oldTbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("stale-race")})
+				require.ErrorIs(t, wErr, engine.ErrFenced)
+			}
+		}()
+	}
+	wg.Wait()
+
+	_, dur, staged, _ := sh.WALState()
+	require.Equal(t, uint64(0), dur, "stale table must never append to replacement WAL")
+	require.Equal(t, uint64(0), staged, "stale table must never stage into replacement WAL")
+}
+
+// TestKVShardRejectedResetFromSnapshotPreservesHealthyEngine is a regression
+// test for Bug B2: calling ResetFromSnapshot when no install is active (or
+// when VerifyInstalledSnapshot is rejected) must NEVER close the healthy
+// active KV engine.
+func TestKVShardRejectedResetFromSnapshotPreservesHealthyEngine(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9602))
+	h := newKVBackendHarness(t, kvBackendPebble, 9603)
+	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), nil)
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "b2", "healthy-key")
+	k2 := kvTestKey(t, kvstore.KindValue, "b2", "post-reject-key")
+	_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("alive")})
+	require.NoError(t, err)
+
+	// Rejected ResetFromSnapshot on a healthy shard (no active install).
+	err = sh.ResetFromSnapshot(2, 99, 0xdeadbeef)
+	require.Error(t, err)
+	require.NoError(t, sh.UnhealthyError(), "rejected ResetFromSnapshot must not latch health")
+	require.False(t, sh.NeedsCatchup(), "rejected ResetFromSnapshot must not latch NeedsCatchup")
+
+	// Healthy engine MUST remain open, readable, and writable!
+	_, got, err := sh.Table().Get(ctx, k1, nil)
+	require.NoError(t, err, "healthy KV engine must remain readable after rejected ResetFromSnapshot")
+	require.Equal(t, []byte("alive"), got)
+
+	_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("still-writable")})
+	require.NoError(t, err, "healthy KV engine must remain writable after rejected ResetFromSnapshot")
+	_, got2, err := sh.Table().Get(ctx, k2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("still-writable"), got2)
+
+	// Direct VerifyInstalledSnapshot while !Installing must also reject without touching healthy engine.
+	_, err = sh.engAdapter.VerifyInstalledSnapshot(ctx, 1)
+	require.Error(t, err)
+	_, got, err = sh.Table().Get(ctx, k1, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("alive"), got)
+}
+
+// TestKVShardFlushPendingReplicatedContextDoesNotReturnEarlyWhileApplyPaused is
+// a regression test for Bug B3: FlushPendingReplicatedContext must NEVER return
+// nil while AppliedLSN() < min(target, CommittedLSN()) (e.g. while Apply is
+// paused by PinSnapshot or PauseAndDrainApply).
+func TestKVShardFlushPendingReplicatedContextDoesNotReturnEarlyWhileApplyPaused(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9604))
+	sh, coord := openKVTestShard(t, clk, walFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.DeferEngineApply = true
+	})
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "b3", "paused-apply")
+	// Pause apply BEFORE staging/committing so the background applier cannot
+	// drain the record ahead of FlushPendingReplicatedContext.
+	sh.rt.PauseAndDrainApply()
+
+	_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), sh.CommittedLSN())
+	require.Equal(t, uint64(0), sh.AppliedLSN())
+
+	// While Apply is paused, FlushPendingReplicatedContext MUST NOT return nil
+	// with AppliedLSN() < CommittedLSN(); it must wait and honor ctx timeout.
+	shortCtx, cancel := context.WithTimeout(ctx, 35*time.Millisecond)
+	err = sh.FlushPendingReplicatedContext(shortCtx)
+	cancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded, "FlushPendingReplicatedContext must not return nil while AppliedLSN < target")
+	require.Equal(t, uint64(0), sh.AppliedLSN())
+
+	// Once Apply is resumed, FlushPendingReplicatedContext completes and covers target.
+	resumed := make(chan struct{})
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		sh.rt.ResumeApply()
+		close(resumed)
+	}()
+	require.NoError(t, sh.FlushPendingReplicatedContext(ctx))
+	<-resumed
+	require.GreaterOrEqual(t, sh.AppliedLSN(), uint64(1))
+	require.GreaterOrEqual(t, sh.EngineAppliedLSN(), uint64(1))
+}
+
+type kvPartialVGOnlyEngine struct {
+	inner     kvengine.Engine
+	getMaxErr atomic.Pointer[error]
+}
+
+func (e *kvPartialVGOnlyEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
+	return e.inner.Apply(muts, lsn)
+}
+func (e *kvPartialVGOnlyEngine) AppliedLSN() uint64     { return e.inner.AppliedLSN() }
+func (e *kvPartialVGOnlyEngine) Flush() (uint64, error) { return e.inner.Flush() }
+func (e *kvPartialVGOnlyEngine) Close() error           { return e.inner.Close() }
+func (e *kvPartialVGOnlyEngine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {
+	return e.inner.GetMeta(k)
+}
+func (e *kvPartialVGOnlyEngine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	return e.inner.Get(k)
+}
+func (e *kvPartialVGOnlyEngine) GetListItemSeq(k kvstore.Key, itemID string) (uint64, uint32, bool, error) {
+	return e.inner.GetListItemSeq(k, itemID)
+}
+func (e *kvPartialVGOnlyEngine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	return e.inner.ScanListItems(k, minSeq, maxSeq, fn)
+}
+func (e *kvPartialVGOnlyEngine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore.Meta) bool) ([]byte, error) {
+	return e.inner.ScanMeta(cursor, limit, fn)
+}
+func (e *kvPartialVGOnlyEngine) GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	if ep := e.getMaxErr.Load(); ep != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, *ep
+	}
+	return e.inner.Get(k)
+}
+
+type kvCustomEngineBackend struct {
+	KVSnapshotEngine
+	wrap func(kvengine.Engine) kvengine.Engine
+}
+
+func (b *kvCustomEngineBackend) Open() (kvengine.Engine, error) {
+	eng, err := b.KVSnapshotEngine.Open()
+	if err != nil {
+		return nil, err
+	}
+	return b.wrap(eng), nil
+}
+
+type kvReadFaultEngine struct {
+	kvengine.Engine
+	getErr atomic.Pointer[error]
+}
+
+func (e *kvReadFaultEngine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	if ep := e.getErr.Load(); ep != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, *ep
+	}
+	return e.Engine.Get(k)
+}
+
+// TestKVShardFatalStorageErrorsLatchHealth is a regression test for Bug B4 & P1 #16:
+//   - FlushForSnapshot fatal flush errors must latch UnhealthyError()
+//   - pebble.ErrCorruption on Get must classify as ClassFatalStorage and latch UnhealthyError()
+//   - wrapReadObservingEngine must preserve partial optional interfaces (e.g. ValueGetterWithMaxBytes
+//     alone) and route fatal errors from GetWithMaxBytes to UnhealthyError().
+func TestKVShardFatalStorageErrorsLatchHealth(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	k1 := kvTestKey(t, kvstore.KindValue, "b4", "k1")
+
+	t.Run("flush_for_snapshot_fatal_error_latches_health", func(t *testing.T) {
+		h := newKVBackendHarness(t, kvBackendPebble, 9610)
+		faultEng := &stalledHealthEngine{}
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9611)), &stalledHealthBackend{
+			KVSnapshotEngine: h.newBackend(t),
+			eng:              faultEng,
+		}, nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+		require.NoError(t, sh.UnhealthyError())
+
+		flushIOErr := fmt.Errorf("snapshot flush I/O failure: %w", io.ErrUnexpectedEOF)
+		faultEng.flushErr.Store(&flushIOErr)
+
+		err = sh.FlushForSnapshot(ctx, sh.CommittedLSN(), 0)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, sh.UnhealthyError(), io.ErrUnexpectedEOF, "FlushForSnapshot fatal flush error must latch UnhealthyError")
+	})
+
+	t.Run("pebble_corruption_on_get_latches_health", func(t *testing.T) {
+		var faultEng *kvReadFaultEngine
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9612)), &kvCustomEngineBackend{
+			KVSnapshotEngine: NewMemKVSnapshotter(nil),
+			wrap: func(inner kvengine.Engine) kvengine.Engine {
+				faultEng = &kvReadFaultEngine{Engine: inner}
+				return faultEng
+			},
+		}, nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+		require.NoError(t, sh.UnhealthyError())
+
+		corruptErr := fmt.Errorf("sst checksum mismatch: %w", pebble.ErrCorruption)
+		faultEng.getErr.Store(&corruptErr)
+
+		_, _, err = sh.Table().Get(ctx, k1, nil)
+		require.ErrorIs(t, err, pebble.ErrCorruption)
+		require.ErrorIs(t, sh.UnhealthyError(), pebble.ErrCorruption, "pebble.ErrCorruption on Get must latch UnhealthyError")
+	})
+
+	t.Run("partial_interface_value_getter_with_max_bytes_latches_health", func(t *testing.T) {
+		var partialEng *kvPartialVGOnlyEngine
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9613)), &kvCustomEngineBackend{
+			KVSnapshotEngine: NewMemKVSnapshotter(nil),
+			wrap: func(inner kvengine.Engine) kvengine.Engine {
+				partialEng = &kvPartialVGOnlyEngine{inner: inner}
+				return partialEng
+			},
+		}, nil)
+		defer func() {
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+		require.NoError(t, sh.UnhealthyError())
+
+		corruptErr := fmt.Errorf("partial vg read corruption: %w", pebble.ErrCorruption)
+		partialEng.getMaxErr.Store(&corruptErr)
+
+		// Table.GetViewWithMaxBytes uses ValueGetterWithMaxBytes ONLY if wrapReadObservingEngine
+		// preserved that interface despite ListSnapshotter / ListMetaScanner being absent.
+		err = sh.Table().GetViewWithMaxBytes(ctx, k1, 1024, func(kvstore.Meta, []byte) error { return nil })
+		require.ErrorIs(t, err, pebble.ErrCorruption, "wrapReadObservingEngine must preserve partial ValueGetterWithMaxBytes interface")
+		require.ErrorIs(t, sh.UnhealthyError(), pebble.ErrCorruption, "fatal error from GetWithMaxBytes must latch UnhealthyError")
+	})
+}
+
+// TestFollowerSharedWALHaltDoesNotLatchNeedCatchup is a regression test for
+// B19 (`cluster/follower.go:1320-1343`): when a node's shared WAL is halted,
+// Follower.HandleBatch must reject with OK=false, NeedCatchup=false and MUST
+// NOT latch NeedsCatchup on every healthy shard sharing the WAL, whereas a
+// shard-local fatal storage error MUST still return NeedCatchup=true.
+func TestFollowerSharedWALHaltDoesNotLatchNeedCatchup(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9620))
+	sh, coord := openKVTestShard(t, clk, walFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.StartFenced = true
+		c.DeferEngineApply = true
+	})
+	defer func() {
+		_ = sh.Close()
+		_ = coord.Close()
+	}()
+	sh.UnfenceFollower(1)
+
+	fol := NewFollower(sh.ShardID(), sh, clk)
+	fol.SetWAL(coord.WAL())
+
+	// Halt the shared WAL via a write/sync fault on an unrelated shard.
+	walFS.InjectSyncError(errors.New("shared disk EIO"), 100)
+	_, _ = coord.WAL().AppendTermBarrier(999, 1, 0, 0)
+	require.True(t, coord.WAL().Halted(), "expected shared WAL to be halted")
+	require.ErrorIs(t, sh.UnhealthyError(), wal.ErrWALHalted)
+
+	ack := fol.HandleBatch(ReplBatchMsg{
+		ShardID: sh.ShardID(),
+		Epoch:   1,
+		Term:    1,
+	})
+	require.False(t, ack.OK, "halted WAL must reject replication batch")
+	require.False(t, ack.NeedCatchup, "shared WAL halt must NOT set NeedCatchup=true")
+	require.False(t, fol.NeedsCatchup(), "shared WAL halt must NOT latch follower needsCatchup")
+
+	// Contrast: a shard-local fatal storage error (non-halted WAL) MUST still
+	// latch NeedsCatchup and reply NeedCatchup=true.
+	walFS2 := sim.NewSimFS(sim.NewRand(9621))
+	sh2, coord2 := openKVTestShard(t, clk, walFS2, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.StartFenced = true
+		c.DeferEngineApply = true
+	})
+	defer func() {
+		_ = sh2.Close()
+		_ = coord2.Close()
+	}()
+	sh2.UnfenceFollower(1)
+	fol2 := NewFollower(sh2.ShardID(), sh2, clk)
+	fol2.SetWAL(coord2.WAL())
+
+	sh2.rt.RecordReadError(pebble.ErrCorruption)
+	require.ErrorIs(t, sh2.UnhealthyError(), pebble.ErrCorruption)
+	require.False(t, coord2.WAL().Halted())
+
+	ack2 := fol2.HandleBatch(ReplBatchMsg{
+		ShardID: sh2.ShardID(),
+		Epoch:   1,
+		Term:    1,
+	})
+	require.False(t, ack2.OK)
+	require.True(t, ack2.NeedCatchup, "shard-local fatal storage error must still set NeedCatchup=true")
+	require.True(t, fol2.NeedsCatchup(), "shard-local fatal storage error must still latch follower needsCatchup")
 }

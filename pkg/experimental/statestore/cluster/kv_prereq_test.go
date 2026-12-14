@@ -443,7 +443,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = kvSh.Close() })
-	require.False(t, kvSh.commitTracking.Load())
+	require.False(t, kvSh.rt.CommitTracking())
 	require.Nil(t, kvSh.getReadCommitWaiter())
 
 	addr := primaryID + ":9000"
@@ -463,7 +463,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	t.Cleanup(rep.Stop)
 
 	require.Equal(t, ShardKindKV, rep.Kind())
-	require.True(t, kvSh.commitTracking.Load(), "NewReplica must enable commit tracking on ReplicaConfig.Store")
+	require.True(t, kvSh.rt.CommitTracking(), "NewReplica must enable commit tracking on ReplicaConfig.Store")
 
 	require.NoError(t, rep.ApplyTable(ctx, tbl))
 	rep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
@@ -496,7 +496,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 
 	require.True(t, rep.RevokeIfDeposedBy(deposedTbl))
 	require.Nil(t, kvSh.getReadCommitWaiter(), "deposition must detach ReadCommitWaiter from ReplicaConfig.Store")
-	require.True(t, kvSh.commitTracking.Load(), "deposition must keep commit tracking enabled on ReplicaConfig.Store")
+	require.True(t, kvSh.rt.CommitTracking(), "deposition must keep commit tracking enabled on ReplicaConfig.Store")
 }
 
 // TestKVPrereqNodeLifecycleHooksForKVShard verifies that Node.ReclaimSharedWAL,
@@ -572,7 +572,7 @@ func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 		// unmountShard(forgetWAL=true) must wipe through FileSnapshotStore,
 		// close the KVShard, and reset/forget the shard WAL state.
 		n.unmountShard(ms, true)
-		require.True(t, kvSh.closed.Load(), "unmountShard must close mounted KVShard")
+		require.True(t, kvSh.rt.Closed(), "unmountShard must close mounted KVShard")
 		marked, err := kvSh.backend.HasInstallMarker()
 		require.NoError(t, err)
 		require.True(t, marked, "unmountShard(forgetWAL=true) must invoke FileSnapshotStore.WipeForInstall")
@@ -693,7 +693,7 @@ func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 			},
 		}
 		require.NoError(t, n.Close())
-		require.True(t, kvSh.closed.Load(), "Node.Close must close mounted KVShard")
+		require.True(t, kvSh.rt.Closed(), "Node.Close must close mounted KVShard")
 	})
 }
 

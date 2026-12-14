@@ -1997,6 +1997,9 @@ func (t *Table) lookupLiveColdItemErrAt(itemKey queue.ItemKey, maxValid uint64, 
 			t.recordColdIdxFatalErr(err)
 			return ColdIndexEntry{}, queue.PointerKey{}, false, err
 		}
+		if isCallerValidationColdIdxErr(err) {
+			return ColdIndexEntry{}, queue.PointerKey{}, false, err
+		}
 		t.recordColdIdxErr(err)
 		return ColdIndexEntry{}, queue.PointerKey{}, false, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}

@@ -1034,8 +1034,9 @@ func TestAuditWave2_F1_TransientColdIdxReadInApplyRetriesWithoutFatalFence(t *te
 		Payload:    payload,
 	}}
 	seedBytes := AppendMutations(nil, enqMuts)
+	h1 := wal.NextPrefixHash(0, 1, 1, DefaultQueueRecordType, seedBytes)
 	if err := sh.ApplyReplicatedWithCommit([]wal.Record{{
-		ShardID: 91, LSN: 1, Term: 1, Type: DefaultQueueRecordType, Payload: seedBytes,
+		ShardID: 91, LSN: 1, Term: 1, Type: DefaultQueueRecordType, Payload: seedBytes, PrefixHash: h1,
 	}}, 1); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit seed: %v", err)
 	}
@@ -1066,8 +1067,9 @@ func TestAuditWave2_F1_TransientColdIdxReadInApplyRetriesWithoutFatalFence(t *te
 		MutateDelete: true,
 		NowMS:        clk.NowMS(),
 	}})
+	h2 := wal.NextPrefixHash(h1, 1, 2, DefaultQueueRecordType, delBytes)
 	if err := sh.ApplyReplicatedWithCommit([]wal.Record{{
-		ShardID: 91, LSN: 2, Term: 1, Type: DefaultQueueRecordType, Payload: delBytes,
+		ShardID: 91, LSN: 2, Term: 1, Type: DefaultQueueRecordType, Payload: delBytes, PrefixHash: h2,
 	}}, 2); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit del: %v", err)
 	}

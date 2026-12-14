@@ -19,8 +19,9 @@ import (
 )
 
 var (
-	errSimInjectedColdIdx    = errors.New("sim: injected cold index error")
-	errSimInjectedAppendFIFO = errors.New("sim: injected AppendFIFO error")
+	errSimInjectedColdIdx      = errors.New("sim: injected cold index error")
+	errSimInjectedColdIdxRetry = fmt.Errorf("%w: %w", errSimInjectedColdIdx, ErrColdIndexDraining)
+	errSimInjectedAppendFIFO   = errors.New("sim: injected AppendFIFO error")
 )
 
 // faultColdIndex wraps *MemColdIndex with deterministic atomic fault-injection
@@ -74,35 +75,35 @@ func (f *faultColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch
 
 func (f *faultColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 	if f.failRecordCommitted.Load() {
-		return errSimInjectedColdIdx
+		return errSimInjectedColdIdxRetry
 	}
 	return f.MemColdIndex.RecordCommittedEpoch(committedEpoch)
 }
 
 func (f *faultColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
 	if f.failRecordCommitted.Load() {
-		return errSimInjectedColdIdx
+		return errSimInjectedColdIdxRetry
 	}
 	return f.MemColdIndex.RecordCheckpointCut(binding)
 }
 
 func (f *faultColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
 	if f.failDeleteKeys.Load() {
-		return errSimInjectedColdIdx
+		return errSimInjectedColdIdxRetry
 	}
 	return f.MemColdIndex.DeleteKeys(maxSpillEpoch, keys)
 }
 
 func (f *faultColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
 	if f.failDeleteKeys.Load() {
-		return errSimInjectedColdIdx
+		return errSimInjectedColdIdxRetry
 	}
 	return f.MemColdIndex.DeleteReadyKeys(maxEpoch, ptrKeys, scopeKeys)
 }
 
 func (f *faultColdIndex) DeleteRunKeys(maxSpillEpoch uint64, keys ColdRunDeleteKeys) error {
 	if f.failDeleteKeys.Load() {
-		return errSimInjectedColdIdx
+		return errSimInjectedColdIdxRetry
 	}
 	return f.MemColdIndex.DeleteRunKeys(maxSpillEpoch, keys)
 }

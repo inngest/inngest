@@ -28,10 +28,11 @@ type Log interface {
 
 // Staged identifies one WAL record returned by Log.Stage.
 type Staged struct {
-	LSN    uint64
-	Seq    uint64
-	Append wal.StagedAppend
-	Record wal.Record
+	LSN      uint64
+	Seq      uint64
+	ResetGen uint64
+	Append   wal.StagedAppend
+	Record   wal.Record
 }
 
 // Committer is the shard lifecycle boundary for replication, commit promotion,
@@ -404,6 +405,10 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 // failed record remains at the head of the overlay, appliedLSN does NOT
 // advance, and LastApplyError() surfaces the failure until retried via Apply.
 func (t *Table) AdvanceCommit(lsn uint64) {
+	if drv, ok := t.log.(runtimeApplyDriver); ok && drv.hasRuntime() {
+		drv.advanceRuntimeCommit(lsn)
+		return
+	}
 	// appliedLSN never passes committed, so committed is already at least lsn
 	// and the record at lsn is applied.  drainCommittedLocked stores its outcome
 	// and sends its ready events before it stores appliedLSN, so a caller that
@@ -486,12 +491,10 @@ func (t *Table) Apply(lsn uint64) error {
 	return nil
 }
 
-// stageOnlyLog is an optional internal marker implemented by logs that may
-// intentionally return nil from Finish before committing (e.g. Shard StageOnly
-// or LocalLog AutoCommit=false in deterministic staging tests).
-type stageOnlyLog interface {
-	isStageOnly() bool
-}
+// testAllowUncommittedOutcome is nil in production builds and set only by
+// package-internal tests that deliberately stage uncommitted records (such as
+// LocalLog{AutoCommit: false} or testStageOnlyLog).
+var testAllowUncommittedOutcome func(Log) bool
 
 // wrapPostCommitApplyErr maps the error of a committed record for its caller.
 // a logical reject that apply gives the same on every replica is returned as
@@ -560,8 +563,17 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	if out := r.callerResult(); out != nil {
 		return out
 	}
+	if drv, ok := t.log.(runtimeApplyDriver); ok && drv.hasRuntime() {
+		if err := drv.driveRuntimeApplyOnce(context.Background(), lsn); err != nil {
+			return &applyOutcome{err: wrapPostCommitApplyErr(err)}
+		}
+		if out := r.callerResult(); out != nil {
+			return out
+		}
+		return &applyOutcome{err: queue.ErrMutationOutcomeUnknown}
+	}
 	if t.committed.Load() < lsn {
-		if sol, ok := t.log.(stageOnlyLog); ok && sol.isStageOnly() {
+		if testAllowUncommittedOutcome != nil && testAllowUncommittedOutcome(t.log) {
 			return nil
 		}
 		return &applyOutcome{err: queue.ErrMutationOutcomeUnknown}
@@ -611,6 +623,9 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 // Commit raises the commit point to at least lsn and promotes all overlay
 // records up to lsn into volatile DRAM.
 func (t *Table) Commit(lsn uint64) error {
+	if drv, ok := t.log.(runtimeApplyDriver); ok && drv.hasRuntime() {
+		return drv.driveRuntimeCommit(context.Background(), lsn)
+	}
 	t.AdvanceCommit(lsn)
 	return t.Apply(lsn)
 }

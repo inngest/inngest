@@ -1801,9 +1801,7 @@ func (r *kvLifecycleRun) settle(t *testing.T) {
 func (r *kvLifecycleRun) verify(t *testing.T, writers []*kvLifecycleWriter) (checked, open int) {
 	t.Helper()
 	tbl := r.sh.Table()
-	r.sh.applyMu.Lock()
-	eng := r.sh.eng
-	r.sh.applyMu.Unlock()
+	eng := r.sh.engAdapter.rawEngine()
 
 	for _, w := range writers {
 		for i := range w.values {

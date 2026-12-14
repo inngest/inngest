@@ -18,6 +18,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -1761,6 +1762,6 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		}
 		require.ErrorIs(t, getItemErr, ErrColdIndexDraining)
 		require.ErrorIs(t, getPtrErr, ErrColdIndexDraining)
-		require.False(t, isFatalShardError(ErrColdIndexDraining))
+		require.NotEqual(t, shard.ClassFatalStorage, shard.Classify(ErrColdIndexDraining))
 	})
 }

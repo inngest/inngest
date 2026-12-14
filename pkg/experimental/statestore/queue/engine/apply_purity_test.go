@@ -26,13 +26,16 @@ func TestApplyPurity(t *testing.T) {
 			"DecodeMutations",
 			"Shard.ApplyReplicated",
 			"Shard.ApplyReplicatedWithCommit",
-			"Shard.applyWALRecordsLocked",
 			"Shard.AdvanceCommit",
 			"Shard.RebuildFromWAL",
 			"Shard.ResetFromSnapshot",
 			"Shard.TruncateWAL",
 			"Shard.TruncateUnappliedSuffix",
 			"Shard.TruncateWALAnchor",
+			"ShardStaging.Add",
+			"ShardStaging.Apply",
+			"ShardStaging.AdvanceCommit",
+			"ShardStaging.Truncate",
 		},
 	})
 	if err != nil {

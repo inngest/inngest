@@ -367,7 +367,7 @@ func TestInterruptedColdRefillPreservesPoppedItemsOnPowerLoss(t *testing.T) {
 
 		// Inject a cold read error immediately after Lane 0's pop detaches j1, so
 		// Lane 1's subsequent PopFIFO fails while ClaimBatch is canceled/aborted.
-		injectedErr := errors.New("injected lane1 cold read error")
+		injectedErr := fmt.Errorf("injected lane1 cold read error: %w", ErrColdIndexDraining)
 		var injected atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.pop.after_detach" && injected.CompareAndSwap(false, true) {
@@ -421,7 +421,7 @@ func TestInterruptedColdRefillPreservesPoppedItemsOnPowerLoss(t *testing.T) {
 			o.MinKHot = 1
 			o.AutoPersist = true
 		})
-		injectedErr := errors.New("injected mid-popfifo segment error")
+		injectedErr := fmt.Errorf("injected mid-popfifo segment error: %w", ErrColdIndexDraining)
 		wrap := &partialErrColdWrapper{
 			ColdQueueStore: env.cold,
 			injectedErr:    injectedErr,
@@ -543,9 +543,10 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 			t.Fatalf("unexpected pre-stage state: stats=%+v alloc=%d", st, tbl.arena.AllocatedBytes())
 		}
 
-		// Switch shard to StageOnly so the next Enqueue stages & keeps its 1-chunk
-		// arena reservation BEFORE committing (1 chunk allocated + 1 chunk reserved).
-		env.sh.SetStageOnly(true)
+		// Switch shard to test stage-only mode so the next Enqueue stages & keeps its
+		// 1-chunk arena reservation BEFORE committing (1 chunk allocated + 1 chunk reserved).
+		setTestStageOnly(env.sh, true)
+		defer setTestStageOnly(env.sh, false)
 		stagedResp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("r2-5-staged2"),
