@@ -4,11 +4,10 @@ import { Button } from '@inngest/components/Button';
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@inngest/components/DropdownMenu/DropdownMenu';
-import { OptionalTooltip } from '@inngest/components/Tooltip/OptionalTooltip';
+import { PermissionMenuItem } from '@/components/PermissionMenuItem';
 import {
   RiArchive2Line,
   RiFirstAidKitLine,
@@ -50,44 +49,43 @@ export const ActionsMenu = ({
         />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        {can('apps:write:sync') && !disableResync && (
-          <DropdownMenuItem disabled={disableResync} onSelect={showResync}>
+        {!disableResync && (
+          <PermissionMenuItem
+            allowed={can('apps:write:sync')}
+            onSelect={showResync}
+          >
             <RiRefreshLine className="h-4 w-4" />
             Resync app
-          </DropdownMenuItem>
+          </PermissionMenuItem>
         )}
-        <OptionalTooltip
+        <PermissionMenuItem
           tooltip={
             disableValidate ? 'App health check not available.' : undefined
           }
+          allowed={can('apps:read:check')}
+          disabled={disableValidate}
+          onSelect={showValidate}
         >
-          <DropdownMenuItem
-            disabled={disableValidate || !can('apps:read:check')}
-            onSelect={showValidate}
-          >
-            <RiFirstAidKitLine className="h-4 w-4" />
-            Check app health
-          </DropdownMenuItem>
-        </OptionalTooltip>
-        {can('apps:write:archive') && (!isArchived || showUnarchive) && (
+          <RiFirstAidKitLine className="h-4 w-4" />
+          Check app health
+        </PermissionMenuItem>
+        {(!isArchived || showUnarchive) && (
           <>
             <DropdownMenuSeparator />
-            <OptionalTooltip
+            <PermissionMenuItem
               tooltip={
                 disableArchive
                   ? 'Parent app is archived. Archive action not available.'
                   : undefined
               }
+              allowed={can('apps:write:archive')}
+              disabled={disableArchive}
+              onSelect={showArchive}
+              className={menuDangerItemClassName}
             >
-              <DropdownMenuItem
-                disabled={disableArchive}
-                onSelect={showArchive}
-                className={menuDangerItemClassName}
-              >
-                <RiArchive2Line className="h-4 w-4" />
-                {isArchived ? 'Unarchive app' : 'Archive app'}
-              </DropdownMenuItem>
-            </OptionalTooltip>
+              <RiArchive2Line className="h-4 w-4" />
+              {isArchived ? 'Unarchive app' : 'Archive app'}
+            </PermissionMenuItem>
           </>
         )}
       </DropdownMenuContent>

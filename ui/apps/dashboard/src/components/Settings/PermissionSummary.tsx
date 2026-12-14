@@ -21,7 +21,7 @@ const columns: ColumnDef<PermissionRow>[] = [
           return (
             <span key={grant}>
               {access === 'write' ? 'Write' : 'Read'}
-              {operation !== '*' && `: ${operation}`}
+              {operation !== '*' && `: ${operation?.replaceAll('_', ' ')}`}
             </span>
           );
         })}
@@ -30,7 +30,7 @@ const columns: ColumnDef<PermissionRow>[] = [
   },
 ];
 
-export function APIKeyPermissions({ permissions }: { permissions: string[] }) {
+export function PermissionSummary({ permissions }: { permissions: string[] }) {
   const resources = [
     ...new Set(permissions.map((grant) => grant.split(':')[0])),
   ].sort();

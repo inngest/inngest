@@ -12,7 +12,6 @@ export type Environment = {
   hasParent: boolean;
   name: string;
   slug: string;
-  webhookSigningKey: string;
   createdAt: string;
   isArchived: boolean;
   isAutoArchiveEnabled: boolean | null | undefined;
@@ -141,7 +140,6 @@ export function workspaceToEnvironment(
     | 'parentID'
     | 'test'
     | 'type'
-    | 'webhookSigningKey'
     | 'createdAt'
     | 'isArchived'
     | 'isAutoArchiveEnabled'
@@ -161,7 +159,6 @@ export function workspaceToEnvironment(
     slug,
     type: workspace.type,
     hasParent: Boolean(workspace.parentID),
-    webhookSigningKey: workspace.webhookSigningKey,
     createdAt: workspace.createdAt,
     isArchived: workspace.isArchived,
     isAutoArchiveEnabled: workspace.isAutoArchiveEnabled,
@@ -208,7 +205,6 @@ export function workspacesToEnvironments(
     | 'parentID'
     | 'test'
     | 'type'
-    | 'webhookSigningKey'
     | 'createdAt'
     | 'isArchived'
     | 'isAutoArchiveEnabled'

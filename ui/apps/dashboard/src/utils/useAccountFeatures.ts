@@ -1,7 +1,8 @@
 import type { Features } from '@inngest/components/types/features';
 
 import { graphql } from '@/gql';
-import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
+import { useCanQuery } from '@/queries/usePermissions';
+import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const query = graphql(`
   query GetAccountEntitlements {
@@ -16,7 +17,12 @@ const query = graphql(`
 `);
 
 export function useAccountFeatures() {
-  const res = useGraphQLQuery({ query, variables: {} });
+  const allowed = useCanQuery('accounts:read:get');
+  const res = useSkippableGraphQLQuery({
+    query,
+    variables: {},
+    skip: !allowed,
+  });
 
   if (res.data) {
     const features: Features = {

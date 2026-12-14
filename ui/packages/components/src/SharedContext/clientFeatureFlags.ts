@@ -4,7 +4,7 @@ export const clientFeatureFlags = [
   'advanced-observability',
   'ai-overview-dashboard',
   'connect-worker-concurrency-metrics',
-  'dashboard-rbac-ui',
+  'dashboard-rbac',
   'dedicated-slack-channel',
   // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
   'duckdb-insights',

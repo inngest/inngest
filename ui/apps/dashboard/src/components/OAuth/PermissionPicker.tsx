@@ -93,7 +93,7 @@ export function PermissionPicker({
   onChange,
 }: Props) {
   const id = useId();
-  const { value: showOperations } = useBooleanFlag('dashboard-rbac-ui');
+  const { value: showOperations } = useBooleanFlag('dashboard-rbac');
   const rows: PermissionRow[] = [...groups]
     .sort((a, b) => a.resource.localeCompare(b.resource))
     .map((group) => ({

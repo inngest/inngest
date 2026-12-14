@@ -13,6 +13,10 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
   useBooleanFlag: mocks.useBooleanFlag,
 }));
 
+vi.mock('@/queries/usePermissions', () => ({
+  usePermissions: () => () => true,
+}));
+
 vi.mock('@/gql', () => ({
   graphql: (source: string) => source,
 }));

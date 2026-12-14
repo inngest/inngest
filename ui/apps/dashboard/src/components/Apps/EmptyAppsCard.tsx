@@ -1,3 +1,4 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { usePermissions } from '@/queries/usePermissions';
 import EmptyCard from '@inngest/components/Apps/EmptyCard';
 import { Button } from '@inngest/components/Button';
@@ -61,9 +62,9 @@ export function EmptyActiveCard({ envSlug }: { envSlug: string }) {
             icon={<RiExternalLinkLine />}
             iconSide="left"
           />
-          <Button
+          <PermissionButton
             label="Sync new app"
-            disabled={!can('apps:write:sync')}
+            allowed={can('apps:write:sync')}
             icon={<RiAddLine />}
             iconSide="left"
             onClick={() => navigate({ to: pathCreator.createApp({ envSlug }) })}

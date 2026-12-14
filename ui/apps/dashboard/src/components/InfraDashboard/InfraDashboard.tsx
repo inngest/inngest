@@ -79,14 +79,10 @@ function formatCacheAge(cachedAt: number) {
   return `${minutes}m`;
 }
 
-export function InfraDashboard({
-  availablePlans,
-}: {
-  availablePlans: SelfServePlan[];
-}) {
+export function InfraDashboard() {
   const env = useEnvironment();
-  const { cacheStatus, data, loading, refetchBillingData } =
-    useInfraDashboardData(TIME_RANGE_OPTIONS[0], availablePlans);
+  const { access, cacheStatus, data, loading, refetchBillingData } =
+    useInfraDashboardData(TIME_RANGE_OPTIONS[0]);
   const cacheAge = cacheStatus.cachedAt
     ? formatCacheAge(cacheStatus.cachedAt)
     : null;
@@ -111,40 +107,53 @@ export function InfraDashboard({
           ) : null}
         </div>
 
-        <div className="flex w-fit max-w-full flex-col items-stretch gap-2">
-          <InfraPlanDropdown
-            billingActionsReady={data.billingActionsReady}
-            billingPlanReady={data.billingPlanReady}
-            concurrencyAddon={data.concurrencyAddon}
-            currentBillingPlan={data.currentBillingPlan}
-            currentConcurrencyLimit={data.accountConcurrencyLimit}
-            currentPlanSku={data.currentInfraPlanSku}
-            hasPaymentMethod={data.hasPaymentMethod}
-            hobbyPlan={data.hobbyPlan}
-            onBillingChange={refetchBillingData}
-            isEnterprisePlan={data.isEnterprisePlan}
-            plans={data.infraPlans}
-            proPlan={data.proPlan}
-            selectedPlan={selectedPlan}
-          />
-          <div className="text-muted flex w-full items-center justify-between gap-3 text-xs">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate opacity-70">
-                Billing cycle ends in {billingDays} days
-              </span>
+        {access.billing && (
+          <div className="flex w-fit max-w-full flex-col items-stretch gap-2">
+            <InfraPlanDropdown
+              billingActionsReady={data.billingActionsReady}
+              billingPlanReady={data.billingPlanReady}
+              concurrencyAddon={data.concurrencyAddon}
+              currentBillingPlan={data.currentBillingPlan}
+              currentConcurrencyLimit={data.accountConcurrencyLimit}
+              currentPlanSku={data.currentInfraPlanSku}
+              hasPaymentMethod={data.hasPaymentMethod}
+              hobbyPlan={data.hobbyPlan}
+              onBillingChange={refetchBillingData}
+              isEnterprisePlan={data.isEnterprisePlan}
+              plans={data.infraPlans}
+              proPlan={data.proPlan}
+              selectedPlan={selectedPlan}
+            />
+            <div className="text-muted flex w-full items-center justify-between gap-3 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate opacity-70">
+                  Billing cycle ends in {billingDays} days
+                </span>
+              </div>
+              <a
+                className="text-link shrink-0 hover:underline"
+                href={pathCreator.billing({ tab: 'usage' })}
+              >
+                View usage
+              </a>
             </div>
-            <a
-              className="text-link shrink-0 hover:underline"
-              href={pathCreator.billing({ tab: 'usage' })}
-            >
-              View usage
-            </a>
           </div>
-        </div>
+        )}
       </header>
 
-      <section className="mb-4 grid grid-cols-1 gap-2 md:grid-cols-3">
-        {executionLimit?.enhanced ? (
+      <section
+        className={cn(
+          'mb-4 grid grid-cols-1 gap-2',
+          access.events ? 'md:grid-cols-3' : 'md:grid-cols-2',
+        )}
+      >
+        {!access.usage ? (
+          <KpiCard
+            fetching={loading.executors}
+            label="Account concurrency in use"
+            value={formatCompactNumber(data.currentConcurrency)}
+          />
+        ) : executionLimit?.enhanced ? (
           <KpiCard
             cap={{
               value: executionLimit.usage,
@@ -162,11 +171,13 @@ export function InfraDashboard({
             value={formatCompactNumber(data.executionsRan)}
           />
         )}
-        <KpiCard
-          fetching={loading.eventsReceived}
-          label="Events received"
-          value={formatCompactNumber(data.eventsReceived)}
-        />
+        {access.events && (
+          <KpiCard
+            fetching={loading.eventsReceived}
+            label="Events received"
+            value={formatCompactNumber(data.eventsReceived)}
+          />
+        )}
         <KpiCard
           fetching={loading.backlog}
           label="Current backlog"
@@ -187,30 +198,34 @@ export function InfraDashboard({
         */}
       </section>
 
-      <InfraFlowPanel
-        backlogDepth={data.backlogDepth}
-        currentConcurrency={data.currentConcurrency}
-        currentInfraTierId={
-          data.isEnterprisePlan
-            ? 'dedicated'
-            : data.billingPlanReady && data.currentInfraPlan.isCurrent
+      {access.billing && access.events && (
+        <InfraFlowPanel
+          backlogDepth={data.backlogDepth}
+          currentConcurrency={data.currentConcurrency}
+          currentInfraTierId={
+            data.isEnterprisePlan
+              ? 'dedicated'
+              : data.billingPlanReady && data.currentInfraPlan.isCurrent
               ? getCurrentInfraTierId(data.currentInfraPlanSku)
               : undefined
-        }
-        eventsReceived={data.eventsReceived}
-        eventsFetching={loading.eventsReceived}
-        infraPlan={data.currentInfraPlan}
-        isEnterprisePlan={data.isEnterprisePlan}
-        placeholders={placeholders}
-        queueFetching={loading.queue}
-        executorsFetching={loading.executors}
-      />
+          }
+          eventsReceived={data.eventsReceived}
+          eventsFetching={loading.eventsReceived}
+          infraPlan={data.currentInfraPlan}
+          isEnterprisePlan={data.isEnterprisePlan}
+          placeholders={placeholders}
+          queueFetching={loading.queue}
+          executorsFetching={loading.executors}
+        />
+      )}
 
-      <MostRanFunctions
-        envSlug={env.slug}
-        rows={data.topFunctions}
-        fetching={loading.topFunctions}
-      />
+      {access.functions && (
+        <MostRanFunctions
+          envSlug={env.slug}
+          rows={data.topFunctions}
+          fetching={loading.topFunctions}
+        />
+      )}
     </div>
   );
 }
@@ -561,8 +576,8 @@ function InfraPlanDropdown({
                       !canChangePlan
                         ? 'Only organization admins can change plans.'
                         : action.type === 'unavailable'
-                          ? action.reason
-                          : undefined
+                        ? action.reason
+                        : undefined
                     }
                     type="button"
                   >
@@ -995,10 +1010,10 @@ function FlowNode({
     progressPercent !== null && progressPercent >= 90
       ? 'bg-errorContrast'
       : progressPercent !== null && progressPercent >= 75
-        ? 'bg-warning'
-        : accent
-          ? 'bg-secondary-moderate'
-          : 'bg-primary-moderate';
+      ? 'bg-warning'
+      : accent
+      ? 'bg-secondary-moderate'
+      : 'bg-primary-moderate';
   const limitLabel =
     typeof limit === 'number' ? formatCompactNumber(limit) : 'Unlimited';
 

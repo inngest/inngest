@@ -35,7 +35,7 @@ it.each([
         </TooltipProvider>
       </SharedProvider>
     );
-    expect(!!screen.queryByText('Rerun')).toBe(rerun);
-    expect(!!screen.queryByText('Cancel')).toBe(cancel);
+    expect(screen.getByRole('button', { name: 'Rerun' }).hasAttribute('disabled')).toBe(!rerun);
+    expect(screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled')).toBe(!cancel);
   }
 );

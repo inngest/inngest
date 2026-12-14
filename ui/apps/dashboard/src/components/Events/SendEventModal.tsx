@@ -1,3 +1,4 @@
+import { useCanSendEvent } from '@/queries/usePermissions';
 import { useCallback, useMemo } from 'react';
 import {
   SendEventModal as BaseSendEventModal,
@@ -38,7 +39,8 @@ export function SendEventModal({
 }: CloudSendEventModalProps) {
   const router = useRouter();
   const environment = useEnvironment();
-  const eventKey = usePreferDefaultEventKey();
+  const canSend = useCanSendEvent();
+  const eventKey = usePreferDefaultEventKey(canSend);
 
   const protocol =
     import.meta.env.MODE === 'development' ? 'http://' : 'https://';
@@ -148,22 +150,24 @@ await inngest.send(${JSON.stringify(payload, null, 2)});`;
   return (
     <BaseSendEventModal
       data={data}
-      isOpen={isOpen}
+      isOpen={canSend && isOpen}
       onClose={onClose}
       config={config}
     />
   );
 }
 
-function usePreferDefaultEventKey(): string | undefined {
+function usePreferDefaultEventKey(canSend: boolean): string | undefined {
   const environment = useEnvironment();
   const [{ data }] = useQuery({
     query: GetEventKeysDocument,
+    pause: !canSend,
     variables: {
       environmentID: environment.id,
     },
   });
 
+  if (!canSend) return undefined;
   const eventKeys = data?.environment.eventKeys;
 
   const defaultKey = eventKeys?.find((eventKey) => {

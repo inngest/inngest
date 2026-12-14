@@ -7,6 +7,7 @@ import {
   useMatch,
 } from '@tanstack/react-router';
 
+import { PageAccess } from '@/components/Layout/PageAccess';
 import LayoutV1 from '@/components/Layout/Layout';
 import LayoutV2 from '@/components/Layout/LayoutV2';
 import { useNavigationV2 } from '@/components/Layout/useNavigationV2';
@@ -82,7 +83,9 @@ function Authed() {
   return (
     <PermissionProvider>
       <Layout collapsed={navCollapsed} activeEnv={activeEnv} profile={profile}>
-        <Outlet />
+        <PageAccess>
+          <Outlet />
+        </PageAccess>
       </Layout>
     </PermissionProvider>
   );

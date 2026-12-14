@@ -1,22 +1,36 @@
+// @vitest-environment jsdom
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ActionsMenu } from '@/components/Functions/ActionMenu';
-import { Route as keys } from '@/routes/_authed/env/$envSlug/manage/$ingestKeys/route';
-import { PermissionProvider, usePermissions } from './usePermissions';
+import { PageAccess } from '@/components/Layout/PageAccess';
+import {
+  PermissionProvider,
+  useCanQuery,
+  usePermissions,
+} from './usePermissions';
 
 const mocks = vi.hoisted(() => ({
-  permissions: [] as string[],
+  permissions: [] as string[] | null,
   enabled: true,
+  ready: true,
+  loading: false,
+  routeId: '/_authed/env/$envSlug/manage/$ingestKeys',
   error: false,
   query: vi.fn(),
 }));
 vi.mock('@tanstack/react-router', () => ({
-  createFileRoute: () => (opts: unknown) => opts,
-  Outlet: () => null,
+  useRouter: () => ({ history: { canGoBack: () => true } }),
+  useMatches: ({
+    select,
+  }: {
+    select: (matches: { routeId: string }[]) => unknown;
+  }) => select([{ routeId: mocks.routeId }]),
 }));
 vi.mock('@/components/FeatureFlags/hooks', () => ({
   useBooleanFlag: (key: string) => ({
-    value: key === 'dashboard-rbac-ui' && mocks.enabled,
+    value: key === 'dashboard-rbac' && mocks.enabled,
+    isReady: mocks.ready,
   }),
 }));
 vi.mock('urql', () => ({
@@ -24,15 +38,31 @@ vi.mock('urql', () => ({
     mocks.query(args);
     return [
       {
-        data: { session: { permissions: mocks.permissions } },
+        fetching: mocks.loading,
+        data: mocks.loading
+          ? undefined
+          : {
+              session: mocks.permissions && { permissions: mocks.permissions },
+            },
         error: mocks.error,
       },
     ];
   },
 }));
-vi.mock('@/components/Manage/Keys', () => ({
-  default: () => <span>keys list</span>,
-}));
+
+beforeEach(() => {
+  mocks.enabled = true;
+  mocks.ready = true;
+  mocks.routeId = '/_authed/env/$envSlug/manage/$ingestKeys';
+  mocks.loading = false;
+  mocks.error = false;
+  mocks.permissions = [];
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 function Access({ admin = false }: { admin?: boolean }) {
   const can = usePermissions();
@@ -71,9 +101,7 @@ describe.each([
 ])('$name', ({ permissions, write, admin }) => {
   it('uses session permissions for actions and key access', () => {
     mocks.permissions = permissions;
-    const Keys = (keys as unknown as { component: () => React.ReactElement })
-      .component;
-    const html = renderToStaticMarkup(
+    const html = render(
       <PermissionProvider>
         <Access />
         <ActionsMenu
@@ -82,10 +110,10 @@ describe.each([
           showPause={vi.fn()}
           showCancel={vi.fn()}
         />
-        <Keys />
+        <PageAccess>keys list</PageAccess>
       </PermissionProvider>,
-    );
-    expect(html.includes('All actions')).toBe(write);
+    ).container.innerHTML;
+    expect(html).toContain('All actions');
     expect(html.includes('keys list')).toBe(write);
     expect(html.includes('billing')).toBe(admin);
     expect(html.includes('manage keys')).toBe(admin);
@@ -97,9 +125,10 @@ it.each([false, true])(
   (admin) => {
     mocks.enabled = false;
     mocks.permissions = admin ? [] : ['billing:write:manage'];
-    const html = renderToStaticMarkup(
+    const html = render(
       <PermissionProvider>
         <Access admin={admin} />
+        <PageAccess>keys list</PageAccess>
         <ActionsMenu
           showInvoke={vi.fn()}
           showReplay={vi.fn()}
@@ -107,17 +136,44 @@ it.each([false, true])(
           showCancel={vi.fn()}
         />
       </PermissionProvider>,
-    );
+    ).container.innerHTML;
     expect(mocks.query).toHaveBeenLastCalledWith(
       expect.objectContaining({ pause: true }),
     );
     expect(html.includes('billing')).toBe(admin);
     expect(html.includes('manage keys')).toBe(admin);
     expect(html).toContain('All actions');
+    expect(html).toContain('keys list');
   },
 );
-it('ignores stale grants on a failed permission check', () => {
+it('waits for the flag and all required grants before optional reads', () => {
+  function Probe() {
+    return useCanQuery('billing:read:get', 'accounts:read:get')
+      ? 'load'
+      : 'skip';
+  }
+  const read = () =>
+    renderToStaticMarkup(
+      <PermissionProvider>
+        <Probe />
+      </PermissionProvider>,
+    );
+  mocks.ready = false;
+  mocks.enabled = false;
+  expect(read()).toBe('skip');
+  mocks.ready = true;
+  expect(read()).toBe('load');
   mocks.enabled = true;
+  mocks.loading = true;
+  expect(read()).toBe('skip');
+  mocks.loading = false;
+  mocks.permissions = ['billing:read:get'];
+  expect(read()).toBe('skip');
+  mocks.permissions.push('accounts:read:get');
+  expect(read()).toBe('load');
+});
+
+it('ignores stale grants on a failed permission check', () => {
   mocks.error = true;
   mocks.permissions = ['billing:write:manage'];
   const html = renderToStaticMarkup(
@@ -129,4 +185,98 @@ it('ignores stale grants on a failed permission check', () => {
     expect.objectContaining({ pause: false }),
   );
   expect(html).toBe('');
+});
+
+it('keeps navigation available and distinguishes denial from a failed lookup', () => {
+  mocks.routeId = '/_authed/env/$envSlug/runs/';
+  mocks.permissions = ['runs:read:list'];
+  mocks.loading = true;
+  const render = () =>
+    renderToStaticMarkup(
+      <PermissionProvider>
+        <nav>Runs</nav>
+        <PageAccess>run list</PageAccess>
+      </PermissionProvider>,
+    );
+
+  expect(render()).toContain('aria-label="Loading"');
+  mocks.loading = false;
+  expect(render()).toContain('run list');
+  mocks.error = true;
+  expect(render()).toContain('Couldn’t check your access');
+  mocks.error = false;
+  mocks.permissions = [];
+  const denied = render();
+  expect(denied).toContain('<nav>Runs</nav>');
+  expect(denied).toContain('Ask an organization admin');
+  expect(denied).not.toContain('run list');
+});
+
+function KeysPage() {
+  return (
+    <PermissionProvider>
+      <Access admin />
+      <PageAccess>keys list</PageAccess>
+    </PermissionProvider>
+  );
+}
+
+it('stops a stuck check without exposing the page or granting actions', () => {
+  vi.useFakeTimers();
+  mocks.loading = true;
+  const { rerender } = render(<KeysPage />);
+  expect(screen.getByRole('status', { name: 'Loading' })).toBeTruthy();
+  expect(screen.queryByText('keys list')).toBeNull();
+  act(() => {
+    vi.advanceTimersByTime(10_000);
+  });
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Reload page' })).toBeTruthy();
+  expect(mocks.query).toHaveBeenLastCalledWith(
+    expect.objectContaining({ pause: true }),
+  );
+  expect(screen.queryByText(/billing/)).toBeNull();
+  expect(screen.queryByText('keys list')).toBeNull();
+
+  mocks.enabled = false;
+  rerender(<KeysPage />);
+  expect(screen.getByText(/keys list/)).toBeTruthy();
+});
+
+it('clears the timeout when permissions arrive', () => {
+  vi.useFakeTimers();
+  mocks.loading = true;
+  const { rerender } = render(<KeysPage />);
+  mocks.loading = false;
+  mocks.permissions = ['event_keys:read:list'];
+  rerender(<KeysPage />);
+  act(() => {
+    vi.advanceTimersByTime(10_000);
+  });
+  expect(screen.getByText('keys list')).toBeTruthy();
+});
+
+it('treats a missing session as a failed check, not a role denial', () => {
+  mocks.permissions = null;
+  render(<KeysPage />);
+  expect(screen.getByRole('alert').textContent).toContain(
+    'Couldn’t check your access',
+  );
+  expect(screen.queryByText('keys list')).toBeNull();
+});
+
+it('allows metrics readers to open Overview without granting billing access', () => {
+  mocks.permissions = ['metrics:read:get'];
+  const render = (routeId: string) => {
+    mocks.routeId = routeId;
+    return renderToStaticMarkup(
+      <PermissionProvider>
+        <PageAccess>page content</PageAccess>
+      </PermissionProvider>,
+    );
+  };
+  expect(render('/_authed/env/$envSlug/')).toContain('page content');
+  expect(render('/_authed/billing')).not.toContain('page content');
+  mocks.permissions = [];
+  expect(render('/_authed/env/$envSlug/')).not.toContain('page content');
 });

@@ -1,5 +1,6 @@
 import { graphql } from '@/gql';
-import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
+import { usePermissions } from './usePermissions';
+import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const query = graphql(`
   query GetEventKeysForBlankSlate($environmentID: ID!) {
@@ -14,7 +15,9 @@ const query = graphql(`
 `);
 
 export function useDefaultEventKey({ envID }: { envID: string }) {
-  const res = useGraphQLQuery({
+  const can = usePermissions();
+  const res = useSkippableGraphQLQuery({
+    skip: !can('event_keys:read:list'),
     query,
     variables: { environmentID: envID },
   });

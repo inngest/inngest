@@ -1,5 +1,5 @@
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { toast } from 'sonner';
+import { handleForbiddenGraphQL } from '@/queries/permissionErrors';
 import { useEffect, useMemo, useRef } from 'react';
 import { authExchange } from '@urql/exchange-auth';
 import { requestPolicyExchange } from '@urql/exchange-request-policy';
@@ -51,7 +51,7 @@ export default function URQLProviderWrapper({
 export function URQLProvider({ children }: { children: React.ReactNode }) {
   const { getToken, signOut } = useAuth();
   const navigate = useNavigate();
-  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac-ui');
+  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac');
 
   const client = useMemo(() => {
     return createClient({
@@ -71,19 +71,11 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         }),
         cacheExchange,
         mapExchange({
-          onError(error) {
+          onError(error, operation) {
             if (
               showPermissionErrors &&
-              (error.response?.status === 403 ||
-                error.graphQLErrors.some(
-                  (e) =>
-                    e.message === 'forbidden' ||
-                    e.extensions.code === 'FORBIDDEN',
-                ))
+              handleForbiddenGraphQL(error, operation)
             ) {
-              toast.error("Your role doesn't allow this action.", {
-                id: 'permission-denied',
-              });
               return;
             }
             // Handle unauthenticated errors after (1) trying to refresh the token and (2) retrying the operation.

@@ -1,3 +1,5 @@
+import { usePermissions } from '@/queries/usePermissions';
+import { permissionDeniedMessage } from '@inngest/components/Button/PermissionButton';
 import { useCallback, useEffect, useState } from 'react';
 import { usePaginationUI } from '@inngest/components/Pagination';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
@@ -120,6 +122,8 @@ export default function BranchEnvironmentListTable({
 }
 
 function TableRow(props: { env: Environment }) {
+  const can = usePermissions();
+  const canUpdate = can('environments:write:update');
   // Use an internal env object for optimistic updating.
   const [env, setEnv] = useState(props.env);
   useEffect(() => {
@@ -198,10 +202,12 @@ function TableRow(props: { env: Environment }) {
           <Switch
             checked={isAutoArchiveEnabled}
             className="block"
-            disabled={isModifying || env.isArchived}
+            disabled={!canUpdate || isModifying || env.isArchived}
             onClick={() => onClickAutoArchive(id, !isAutoArchiveEnabled)}
             title={
-              isAutoArchiveEnabled
+              !canUpdate
+                ? permissionDeniedMessage
+                : isAutoArchiveEnabled
                 ? 'Click to disable auto archive'
                 : 'Click to enable auto archive'
             }

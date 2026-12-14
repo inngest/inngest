@@ -1,3 +1,4 @@
+import { useSetupKey } from '@/queries/useSetupKey';
 import { useMemo, useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { InlineCode } from '@inngest/components/Code';
@@ -43,6 +44,7 @@ export const ManualSync = ({ appsURL, showCompute = false }: Props) => {
   const [isSyncing, setIsSyncing] = useState(false);
   const navigate = useNavigate();
   const env = useEnvironment();
+  const setup = useSetupKey(env.id);
   const [, syncNewApp] = useMutation(SyncNewAppDocument);
 
   const onSync = async () => {
@@ -155,11 +157,11 @@ export const ManualSync = ({ appsURL, showCompute = false }: Props) => {
           </p>
         </>
       )}
-      <Secret
-        className="my-6"
-        kind="event-key"
-        secret={env.webhookSigningKey}
-      />
+      {setup.key ? (
+        <Secret className="my-6" kind="signing-key" secret={setup.key} />
+      ) : (
+        <p className="text-subtle my-4 text-sm">{setup.message}</p>
+      )}
 
       <div className="border-subtle border-t">
         <label htmlFor="url" className="text-muted my-2 block">

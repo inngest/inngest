@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { RiCheckboxCircleFill, RiExternalLinkLine } from '@remixicon/react';
 import { toast } from 'sonner';
 
-import { Button } from '../Button';
+import { PermissionButton } from '../Button/PermissionButton';
 import { Link } from '../Link';
 import { useShared } from '../SharedContext/SharedContext';
 import { useCancelRun } from '../SharedContext/useCancelRun';
@@ -24,14 +24,19 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
   const { rerun } = useRerun();
   const { cancelRun } = useCancelRun();
   const { cloud, can } = useShared();
-  const canRerun = !cloud || can?.('runs:write:rerun');
-  const canCancel = !cloud || can?.('runs:write:cancel');
+  const canRerun = !cloud || !!can?.('runs:write:rerun');
+  const canCancel = !cloud || !!can?.('runs:write:cancel');
 
   return (
     <div className="flex flex-row items-center justify-end gap-2">
-      <CancelModal runID={runID} open={cancelOpen} onClose={() => setCancelOpen(false)} />
-      {canRerun && !isDurableEndpoint && (
-        <Button
+      <CancelModal
+        runID={runID}
+        open={canCancel && cancelOpen}
+        onClose={() => setCancelOpen(false)}
+      />
+      {!isDurableEndpoint && (
+        <PermissionButton
+          allowed={canRerun}
           kind="primary"
           appearance="outlined"
           size="medium"
@@ -65,37 +70,36 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
           }}
         />
       )}
-      {canCancel && (
-        <OptionalTooltip tooltip={!allowCancel && 'Only active runs can be cancelled'}>
-          <Button
-            kind="danger"
-            appearance="outlined"
-            size="medium"
-            iconSide="left"
-            label="Cancel"
-            loading={cancelLoading}
-            disabled={!allowCancel || cancelLoading}
-            onClick={async () => {
-              if (cloud) {
-                setCancelOpen(true);
-                return;
-              }
+      <OptionalTooltip tooltip={canCancel && !allowCancel && 'Only active runs can be cancelled'}>
+        <PermissionButton
+          allowed={canCancel}
+          kind="danger"
+          appearance="outlined"
+          size="medium"
+          iconSide="left"
+          label="Cancel"
+          loading={cancelLoading}
+          disabled={!allowCancel || cancelLoading}
+          onClick={async () => {
+            if (cloud) {
+              setCancelOpen(true);
+              return;
+            }
 
-              setCancelLoading(true);
+            setCancelLoading(true);
 
-              const { data, error } = await cancelRun({ runID });
-              if (error) {
-                toast.error('Failed to cancel run');
-              }
-              if (data?.cancelRun?.id) {
-                toast.success('Run cancelled!');
-              }
+            const { data, error } = await cancelRun({ runID });
+            if (error) {
+              toast.error('Failed to cancel run');
+            }
+            if (data?.cancelRun?.id) {
+              toast.success('Run cancelled!');
+            }
 
-              setCancelLoading(false);
-            }}
-          />
-        </OptionalTooltip>
-      )}
+            setCancelLoading(false);
+          }}
+        />
+      </OptionalTooltip>
     </div>
   );
 };

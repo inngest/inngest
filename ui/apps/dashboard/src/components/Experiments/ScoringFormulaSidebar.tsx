@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Checkbox } from '@inngest/components/Checkbox';
@@ -40,6 +41,8 @@ export function ScoringFormulaSidebar({
   metricRanges,
   onUpdateMetric,
 }: Props) {
+  const can = usePermissions();
+  const canConfigure = can('experiments:write:configure');
   const colorMap = buildMetricColorMap(metrics);
 
   return (
@@ -47,9 +50,9 @@ export function ScoringFormulaSidebar({
       <div>
         <h3 className="text-basis text-sm font-medium">Scoring formula</h3>
         <p className="text-muted mt-1 text-xs">
-          Assign importance to each metric to find the best variant based on
-          your preferences. Toggle a metric off to exclude it from the score
-          entirely.
+          {canConfigure
+            ? 'Assign importance to each metric to find the best variant based on your preferences. Toggle a metric off to exclude it from the score entirely.'
+            : 'Your role can view the scoring formula but cannot change it.'}
         </p>
       </div>
 
@@ -58,6 +61,7 @@ export function ScoringFormulaSidebar({
       <div className="divide-subtle border-subtle flex flex-col divide-y border-y">
         {metrics.map((metric) => (
           <MetricWeightRow
+            disabled={!canConfigure}
             key={metric.key}
             metric={metric}
             range={metricRanges?.[metric.key]}
@@ -170,6 +174,7 @@ function MetricWeightRow({
                 size="small"
                 icon={<RiPencilLine />}
                 className="shrink-0"
+                disabled={disabled}
                 aria-label={`Edit ${metric.displayName} settings`}
               />
             </PopoverTrigger>

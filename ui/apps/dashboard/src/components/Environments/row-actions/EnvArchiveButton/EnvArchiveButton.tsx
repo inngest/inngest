@@ -1,5 +1,6 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
-import { Button } from '@inngest/components/Button/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { RiArchive2Line } from '@remixicon/react';
 
 import { EnvironmentType } from '@/gql/graphql';
@@ -11,6 +12,8 @@ type Props = {
 };
 
 export function EnvArchiveButton({ env }: Props) {
+  const can = usePermissions();
+  const canArchive = can('environments:write:update');
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   // Need to store local state since the mutations don't invalidate the cache,
@@ -20,7 +23,8 @@ export function EnvArchiveButton({ env }: Props) {
 
   return (
     <>
-      <Button
+      <PermissionButton
+        allowed={canArchive}
         appearance="outlined"
         className={!isArchived ? 'text-error' : undefined}
         icon={<RiArchive2Line />}
@@ -37,7 +41,7 @@ export function EnvArchiveButton({ env }: Props) {
         envID={env.id}
         isArchived={isArchived}
         isBranchEnv={env.type === EnvironmentType.BranchChild}
-        isOpen={isModalOpen}
+        isOpen={canArchive && isModalOpen}
         onCancel={() => {
           setIsModalOpen(false);
         }}

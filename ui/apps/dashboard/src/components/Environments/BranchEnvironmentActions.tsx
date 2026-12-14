@@ -1,3 +1,4 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { usePermissions } from '@/queries/usePermissions';
 import { useNavigate } from '@tanstack/react-router';
 import { Button } from '@inngest/components/Button';
@@ -22,12 +23,12 @@ export function BranchEnvironmentActions({
 }: BranchEnvironmentActionsProps) {
   const navigate = useNavigate();
   const can = usePermissions();
-  if (!can('apps:write:sync')) return null;
 
   return (
     <SplitButton
       left={
-        <Button
+        <PermissionButton
+          allowed={can('apps:write:sync')}
           appearance="solid"
           className="rounded-r-none border-r-0 text-sm"
           kind="primary"

@@ -4,6 +4,7 @@ import { ComputeSetupInstructions } from '@/components/Apps/ComputeSetupInstruct
 import { useComputeAccess } from '@/components/Apps/useComputeAccess';
 import { useComputeDiscovery } from '@/components/Apps/useComputeDiscovery';
 import { staticSlugs } from '@/utils/environments';
+import { useSetupKey } from '@/queries/useSetupKey';
 import { useNavigate } from '@tanstack/react-router';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
@@ -70,6 +71,7 @@ function DeploymentMethods({
   const { updateCompletedSteps } = useOnboardingStep();
   const navigate = useNavigate();
   const env = useEnvironment();
+  const setup = useSetupKey(env.id);
   const res = useDefaultEventKey({ envID: env.id });
   const defaultEventKey = res.data?.defaultKey.presharedKey || 'Unknown key';
   const tracking = useOnboardingTracking();
@@ -235,11 +237,11 @@ function DeploymentMethods({
             The <InlineCode>INNGEST_SIGNING_KEY</InlineCode> is used for
             authenticating requests between Inngest and your app
           </p>
-          <Secret
-            kind="signing-key"
-            secret={env.webhookSigningKey}
-            className="mb-6"
-          />
+          {setup.key ? (
+            <Secret kind="signing-key" secret={setup.key} className="mb-6" />
+          ) : (
+            <p className="text-subtle my-4 text-sm">{setup.message}</p>
+          )}
           <Button
             label="Next"
             onClick={() => {
@@ -402,11 +404,11 @@ function DeploymentMethods({
           <div className="text-basis mb-2 text-sm font-medium">Event key</div>
           <Secret kind="event-key" secret={defaultEventKey} className="mb-4" />
           <div className="text-basis mb-2 text-sm font-medium">Signing key</div>
-          <Secret
-            kind="signing-key"
-            secret={env.webhookSigningKey}
-            className="mb-6"
-          />
+          {setup.key ? (
+            <Secret kind="signing-key" secret={setup.key} className="mb-6" />
+          ) : (
+            <p className="text-subtle my-4 text-sm">{setup.message}</p>
+          )}
           <Button
             label="Next"
             onClick={() => {
@@ -456,11 +458,15 @@ function DeploymentMethods({
             className="mb-4"
           />
           <div className="text-basis mb-2 text-sm font-medium">Signing key</div>
-          <Secret
-            kind="command"
-            secret={`fly secrets set INNGEST_SIGNING_KEY=${env.webhookSigningKey}`}
-            className="mb-6"
-          />
+          {setup.key ? (
+            <Secret
+              kind="command"
+              secret={`fly secrets set INNGEST_SIGNING_KEY=${setup.key}`}
+              className="mb-6"
+            />
+          ) : (
+            <p className="text-subtle my-4 text-sm">{setup.message}</p>
+          )}
           <Button
             label="Next"
             onClick={() => {

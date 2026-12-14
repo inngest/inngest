@@ -6,7 +6,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from '@inngest/components/Popover';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { RiCheckLine } from '@remixicon/react';
 import { toast } from 'sonner';
 
@@ -30,6 +31,8 @@ export default function FeedbackPopover({
   side = 'top',
   leadingDivider = false,
 }: Props) {
+  const can = usePermissions();
+  const canSubmit = can('feedback:write:create');
   const apiFetch = useInngestAPIFetch();
   const { user } = useUser();
   const { organization } = useOrganization();
@@ -54,6 +57,7 @@ export default function FeedbackPopover({
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (
+      !canSubmit ||
       !feedback.trim() ||
       exceedsLimit ||
       !user ||
@@ -117,7 +121,9 @@ export default function FeedbackPopover({
               required
             />
             <p
-              className={`text-xs ${exceedsLimit ? 'text-error' : 'text-muted'}`}
+              className={`text-xs ${
+                exceedsLimit ? 'text-error' : 'text-muted'
+              }`}
             >
               {feedbackLength.toLocaleString('en-US')} / 10,000 characters
             </p>
@@ -128,7 +134,8 @@ export default function FeedbackPopover({
               </p>
             )}
             <div className="flex items-center justify-between gap-3">
-              <Button
+              <PermissionButton
+                allowed={canSubmit}
                 type="submit"
                 kind="primary"
                 label="Submit"

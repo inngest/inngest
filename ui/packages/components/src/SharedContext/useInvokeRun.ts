@@ -1,5 +1,4 @@
-import { useState } from 'react';
-
+import { permissionDeniedMessage } from '../Button/PermissionButton';
 import { useShared } from './SharedContext';
 
 export interface InvokeRunPayload {
@@ -18,26 +17,15 @@ export type InvokeRunResult = {
 };
 
 export const useInvokeRun = () => {
-  const shared = useShared();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
+  const { can, cloud, invokeRun } = useShared();
+  const canInvoke = !cloud || !!can?.('functions:write:invoke');
 
   const invoke = async (payload: InvokeRunPayload) => {
-    try {
-      setLoading(true);
-      setError(null);
-      return await shared.invokeRun(payload);
-    } catch (err) {
-      console.error('error invoking function', err);
-      setError(err instanceof Error ? err : new Error('Error invoking function'));
-    } finally {
-      setLoading(false);
-    }
+    if (!canInvoke) throw new Error(permissionDeniedMessage);
+    const { data, error } = await invokeRun(payload);
+    if (error instanceof Error) throw error;
+    if (error || !data) throw new Error('Failed to invoke function.');
   };
 
-  return {
-    invoke,
-    loading,
-    error,
-  };
+  return { invoke, canInvoke };
 };

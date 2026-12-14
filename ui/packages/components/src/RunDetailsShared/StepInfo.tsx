@@ -1,8 +1,7 @@
 import { useEffect, useState, type JSX } from 'react';
-import { Button as NewButton } from '@inngest/components/Button';
-import { Button } from '@inngest/components/Button/Button';
 import { RiArrowRightSLine } from '@remixicon/react';
 
+import { PermissionButton } from '../Button/PermissionButton';
 import {
   CodeElement,
   ElementWrapper,
@@ -10,7 +9,7 @@ import {
   TextElement,
   TimeElement,
 } from '../DetailsCard/Element';
-import { RerunModal as NewRerunModal, RerunModal } from '../Rerun/RerunModal';
+import { RerunModal } from '../Rerun/RerunModal';
 import { ScoresAttrs, isScoreKind } from '../RunDetails/ScoresAttrs';
 import { useShared } from '../SharedContext/SharedContext';
 import { useBooleanFlag } from '../SharedContext/useBooleanFlag';
@@ -130,14 +129,13 @@ export const StepInfo = ({
   selectedStep,
   pollInterval: initialPollInterval,
   debug = false,
-  newStack = false,
 }: {
   selectedStep: StepInfoType;
   pollInterval?: number;
   debug?: boolean;
-  newStack?: boolean;
 }) => {
   const { cloud, can } = useShared();
+  const canRerun = !cloud || !!can?.('runs:write:rerun');
   const [expanded, setExpanded] = useState(true);
   const [rerunModalOpen, setRerunModalOpen] = useState(false);
   const { runID, trace } = selectedStep;
@@ -204,45 +202,25 @@ export const StepInfo = ({
 
           <span className="text-basis text-sm font-normal">{trace.name}</span>
         </div>
-        {!debug &&
-          runID &&
-          trace.stepID &&
-          (!cloud || (prettyInput && can?.('runs:write:rerun'))) &&
-          (newStack ? (
-            <>
-              <NewButton
-                kind="primary"
-                appearance="outlined"
-                size="medium"
-                label="Rerun from step"
-                onClick={() => setRerunModalOpen(true)}
-              />
-              <NewRerunModal
-                open={rerunModalOpen}
-                setOpen={setRerunModalOpen}
-                runID={runID}
-                stepID={trace.stepID}
-                input={prettyInput || result?.input || ''}
-              />
-            </>
-          ) : (
-            <>
-              <Button
-                kind="primary"
-                appearance="outlined"
-                size="medium"
-                label="Rerun from step"
-                onClick={() => setRerunModalOpen(true)}
-              />
-              <RerunModal
-                open={rerunModalOpen}
-                setOpen={setRerunModalOpen}
-                runID={runID}
-                stepID={trace.stepID}
-                input={prettyInput || result?.input || ''}
-              />
-            </>
-          ))}
+        {!debug && runID && trace.stepID && (!cloud || prettyInput) && (
+          <>
+            <PermissionButton
+              allowed={canRerun}
+              kind="primary"
+              appearance="outlined"
+              size="medium"
+              label="Rerun from step"
+              onClick={() => setRerunModalOpen(true)}
+            />
+            <RerunModal
+              open={canRerun && rerunModalOpen}
+              setOpen={setRerunModalOpen}
+              runID={runID}
+              stepID={trace.stepID}
+              input={prettyInput || result?.input || ''}
+            />
+          </>
+        )}
       </div>
 
       {expanded && (

@@ -1,5 +1,5 @@
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { toast } from 'sonner';
+import { showForbiddenAction } from './permissionErrors';
 import { useMemo } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
 
@@ -18,6 +18,7 @@ export function createInngestAPIFetch(
   showPermissionErrors = false,
 ): InngestAPIFetch {
   return async (pathname, init = {}) => {
+    const url = new URL(pathname, import.meta.env.VITE_API_URL);
     const request = async (skipTokenCache = false) => {
       const headers = new Headers(init.headers);
       const sessionToken = skipTokenCache
@@ -30,7 +31,7 @@ export function createInngestAPIFetch(
         headers.set('X-Inngest-Env', environmentSlug);
       }
 
-      return fetch(new URL(pathname, import.meta.env.VITE_API_URL), {
+      return fetch(url, {
         ...init,
         // Non-Clerk sessions (e.g. marketplace) authenticate with a non-Clerk
         // JWT cookie. Clerk sessions use the bearer token above.
@@ -42,9 +43,15 @@ export function createInngestAPIFetch(
     const first = await request();
     const response = first.status === 401 ? await request(true) : first;
     if (showPermissionErrors && response.status === 403) {
-      toast.error("Your role doesn't allow this action.", {
-        id: 'permission-denied',
-      });
+      const method = init.method?.toUpperCase() ?? 'GET';
+      if (method === 'GET' || method === 'HEAD') {
+        console.warn('Dashboard read forbidden', {
+          method,
+          path: url.pathname,
+        });
+      } else {
+        showForbiddenAction();
+      }
     }
     return response;
   };
@@ -52,7 +59,7 @@ export function createInngestAPIFetch(
 
 export function useInngestAPIFetch(environmentSlug?: string): InngestAPIFetch {
   const { getToken } = useAuth();
-  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac-ui');
+  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac');
 
   return useMemo(
     () =>

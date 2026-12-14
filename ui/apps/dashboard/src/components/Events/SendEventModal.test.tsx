@@ -7,10 +7,14 @@ import { SendEventModal } from './SendEventModal';
 
 const mocks = vi.hoisted(() => ({
   useQuery: vi.fn(),
+  canSend: true,
   post: vi.fn(),
   config: undefined as SendEventConfig | undefined,
 }));
 
+vi.mock('@/queries/usePermissions', () => ({
+  useCanSendEvent: () => mocks.canSend,
+}));
 vi.mock('urql', () => ({ useQuery: mocks.useQuery }));
 vi.mock('ky', () => ({ default: { post: mocks.post } }));
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({}) }));
@@ -29,6 +33,7 @@ const renderModal = () =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.canSend = true;
   mocks.config = undefined;
 });
 
@@ -42,6 +47,20 @@ describe('event replay key selection', () => {
     };
     expect(print(query)).toContain('ingestKeys(filter: {source: "key"})');
     expect(variables.environmentID).toBe('environment-id');
+  });
+
+  it('skips key lookup and ignores a cached key after access is lost', async () => {
+    mocks.canSend = false;
+    const eventKeys = [{ name: 'Default Inngest', value: 'stale' }];
+    mocks.useQuery.mockReturnValue([{ data: { environment: { eventKeys } } }]);
+    renderModal();
+    expect(mocks.useQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ pause: true }),
+    );
+    await expect(
+      mocks.config!.sendEvent({ name: 'demo', data: {} }),
+    ).rejects.toThrow('No event key');
+    expect(mocks.post).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -30,7 +30,13 @@ import {
   type ConcurrencyAlertCheckQuery,
 } from './useConcurrencyAlert';
 
-const mocks = vi.hoisted(() => ({ useQuery: vi.fn(), track: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  useQuery: vi.fn(),
+  track: vi.fn(),
+  canQuery: vi.fn(() => true),
+}));
+
+vi.mock('@/queries/usePermissions', () => ({ useCanQuery: mocks.canQuery }));
 
 vi.mock('@/utils/segment', () => ({ analytics: { track: mocks.track } }));
 
@@ -123,6 +129,17 @@ afterEach(() => {
 });
 
 describe('useConcurrencyAlert', () => {
+  it('skips both reads and ignores cached alerts without access', () => {
+    mockQueries(account({ bursting: true, limitReached: true }));
+    mocks.canQuery.mockReturnValueOnce(false);
+    const { result } = renderHook(() => useConcurrencyAlert('pill'));
+    expect(result.current).toBeNull();
+    expect(mocks.useQuery.mock.calls.map(([args]) => args.pause)).toEqual([
+      true,
+      true,
+    ]);
+  });
+
   it('reports boosted with the burst limit while bursting', () => {
     mockQueries(account({ bursting: true, limitReached: true }));
 

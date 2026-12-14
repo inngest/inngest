@@ -1,6 +1,6 @@
 import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { methodTypes } from '@inngest/components/types/app';
 import { RiRefreshLine } from '@remixicon/react';
 
@@ -24,11 +24,12 @@ export function ResyncButton({
   const [isModalVisible, setIsModalVisible] = useState(false);
 
   const can = usePermissions();
-  if (!can('apps:write:sync')) return null;
+  const canSync = can('apps:write:sync');
 
   return (
     <>
-      <Button
+      <PermissionButton
+        allowed={canSync}
         onClick={() => setIsModalVisible(true)}
         disabled={disabled}
         appearance={appMethod === methodTypes.Connect ? 'outlined' : 'solid'}
@@ -41,7 +42,7 @@ export function ResyncButton({
       <ResyncModal
         appExternalID={appExternalID}
         appMethod={appMethod}
-        isOpen={isModalVisible}
+        isOpen={canSync && isModalVisible}
         onClose={() => setIsModalVisible(false)}
         url={latestSyncUrl}
         platform={platform}

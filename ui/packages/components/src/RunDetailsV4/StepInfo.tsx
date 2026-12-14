@@ -3,7 +3,7 @@ import { RiArrowRightSLine } from '@remixicon/react';
 
 import { looksLikeAIOutput } from '../AI/utils';
 import { Alert } from '../Alert';
-import { Button } from '../Button/Button';
+import { PermissionButton } from '../Button/PermissionButton';
 import {
   CodeElement,
   ElementWrapper,
@@ -226,8 +226,8 @@ export const StepInfo = ({
   const prettyShortError = usePrettyShortError(result?.error);
   const spanGroup = isSpanGroup(trace);
   const rerunStepID = spanGroup ? firstStepID(trace) : trace.stepID;
-  const showRerunFromStep =
-    (!cloud || can?.('runs:write:rerun')) && !isDurableEndpoint && !debug && runID && rerunStepID;
+  const canRerun = !cloud || !!can?.('runs:write:rerun');
+  const showRerunFromStep = !isDurableEndpoint && !debug && runID && rerunStepID;
   const editableInput =
     trace.stepOp === 'RUN' || trace.stepOp === 'AI_GATEWAY' || Boolean(result?.input);
 
@@ -330,7 +330,8 @@ export const StepInfo = ({
         </div>
         {showRerunFromStep && (
           <>
-            <Button
+            <PermissionButton
+              allowed={canRerun}
               kind="primary"
               appearance="outlined"
               size="medium"
@@ -338,7 +339,7 @@ export const StepInfo = ({
               onClick={() => setRerunModalOpen(true)}
             />
             <RerunModal
-              open={rerunModalOpen}
+              open={canRerun && rerunModalOpen}
               setOpen={setRerunModalOpen}
               runID={runID}
               stepID={rerunStepID!}

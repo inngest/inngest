@@ -11,7 +11,7 @@ import { StatusMenu } from '@/components/Apps/StatusMenu';
 import { useAppsEmptyState } from '@/components/Apps/useAppsEmptyState';
 import { ComputeAppsEmptyState } from '@/components/Apps/ComputeAppsEmptyState';
 import { pathCreator } from '@/utils/urls';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Header } from '@inngest/components/Header/Header';
 import { RiAddLine } from '@remixicon/react';
 import { AppInfo } from './route';
@@ -55,9 +55,9 @@ function AppsPage() {
         breadcrumb={[{ text: 'Apps' }]}
         infoIcon={<AppInfo />}
         action={
-          can('apps:write:sync') &&
           (!isArchived || displayOnboarding) && (
-            <Button
+            <PermissionButton
+              allowed={can('apps:write:sync')}
               kind="primary"
               label="Sync new app"
               to={pathCreator.createApp({ envSlug })}

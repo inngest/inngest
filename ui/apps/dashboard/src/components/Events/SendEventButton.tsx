@@ -1,6 +1,6 @@
-import { usePermissions } from '@/queries/usePermissions';
+import { useCanSendEvent } from '@/queries/usePermissions';
 import { useState, lazy, Suspense } from 'react';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { OptionalTooltip } from '@inngest/components/Tooltip/OptionalTooltip';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
@@ -18,15 +18,17 @@ export default function SendEventButton({ eventName }: SendEventButtonProps) {
 
   const [isModalVisible, setIsModalVisible] = useState(false);
 
-  const can = usePermissions();
-  if (!can('events:write:send')) return null;
+  const canSend = useCanSendEvent();
 
   return (
     <>
       <OptionalTooltip
-        tooltip={isArchived && 'Cannot send events. Environment is archived'}
+        tooltip={
+          canSend && isArchived && 'Cannot send events. Environment is archived'
+        }
       >
-        <Button
+        <PermissionButton
+          allowed={canSend}
           disabled={isArchived}
           onClick={() => setIsModalVisible(true)}
           kind="primary"
@@ -34,7 +36,7 @@ export default function SendEventButton({ eventName }: SendEventButtonProps) {
         />
       </OptionalTooltip>
 
-      {isModalVisible && (
+      {canSend && isModalVisible && (
         <Suspense fallback={null}>
           <SendEventModal
             isOpen={isModalVisible}

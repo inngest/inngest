@@ -25,18 +25,11 @@ import { canManageAPIKeys } from '@/components/APIKeys/permissions';
 import { RestrictedAPIKeys } from '@/components/APIKeys/RestrictedAPIKeys';
 
 export const Route = createFileRoute('/_authed/settings/api-keys/')({
-  component: APIKeysPage,
+  component: Keys,
 });
 
 const ADMIN_TOOLTIP = 'Only organization admins can manage API keys.';
 const authedRoute = getRouteApi('/_authed');
-
-function APIKeysPage() {
-  const can = usePermissions();
-  if (!can('api_keys:read:list'))
-    return <p>Your role does not allow access to API keys.</p>;
-  return <Keys />;
-}
 
 function Keys() {
   const res = useAPIKeys();

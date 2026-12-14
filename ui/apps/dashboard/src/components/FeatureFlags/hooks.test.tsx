@@ -54,10 +54,11 @@ const mocks = vi.hoisted(() => ({
   error: undefined as Error | undefined,
   accountID: 'account-1',
   hasClerkIdentity: true,
+  clientReady: true,
 }));
 vi.mock('launchdarkly-react-client-sdk', () => ({
   useFlags: () => mocks.flags,
-  useLDClient: () => client,
+  useLDClient: () => (mocks.clientReady ? client : undefined),
   useLDClientError: () => mocks.error,
   withLDProvider: () => (component: unknown) => component,
 }));
@@ -88,6 +89,7 @@ afterEach(() => {
   mocks.error = undefined;
   mocks.accountID = 'account-1';
   mocks.hasClerkIdentity = true;
+  mocks.clientReady = true;
   vi.useRealTimers();
 });
 it.each([undefined, 'true', null, 1])(
@@ -154,6 +156,28 @@ it('uses ready defaults when JWT auth has no Clerk identity', () => {
 
   expect(result.current).toEqual({ isReady: true, value: false });
   expect(mocks.identify).not.toHaveBeenCalled();
+});
+it('uses defaults if the client stalls and recovers when it arrives', async () => {
+  vi.useFakeTimers();
+  mocks.clientReady = false;
+  mocks.flags = { [flag]: true };
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const { result, rerender } = renderHook(() => useBooleanFlag(flag), {
+    wrapper: ClientFeatureFlagProvider,
+  });
+
+  expect(result.current.isReady).toBe(false);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(IDENTIFICATION_TIMEOUT_MS);
+  });
+  expect(result.current).toEqual({ isReady: true, value: false });
+  expect(mocks.identify).not.toHaveBeenCalled();
+
+  mocks.clientReady = true;
+  rerender();
+  await waitFor(() =>
+    expect(result.current).toEqual({ isReady: true, value: true }),
+  );
 });
 it('uses ready defaults when identification times out', async () => {
   vi.useFakeTimers();

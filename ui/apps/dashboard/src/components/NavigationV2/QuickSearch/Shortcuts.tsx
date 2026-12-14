@@ -64,15 +64,14 @@ export default function Shortcuts({
         heading="Actions"
         className="text-muted mb-4 text-xs [&_[cmdk-group-heading]]:mb-1"
       >
-        {can('apps:write:sync') && (
-          <ResultItem
-            onClick={onClose}
-            path={pathCreator.createApp({ envSlug })}
-            text="Sync new app"
-            value="sync-new-app"
-            icon={<RiAddLine />}
-          />
-        )}
+        <ResultItem
+          disabled={!can('apps:write:sync')}
+          onClick={onClose}
+          path={pathCreator.createApp({ envSlug })}
+          text="Sync new app"
+          value="sync-new-app"
+          icon={<RiAddLine />}
+        />
         {theme !== 'dark' && (
           <ResultItem
             onClick={() => {
