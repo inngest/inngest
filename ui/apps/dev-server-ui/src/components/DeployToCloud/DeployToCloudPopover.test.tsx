@@ -45,6 +45,14 @@ afterEach(() => {
   Reflect.deleteProperty(navigator, 'clipboard');
 });
 
+it('says Compute is available to select accounts', () => {
+  expect(
+    screen.getByText(
+      /^Compute is available to select accounts\. Open your app folder and start Docker\./,
+    ),
+  ).toBeTruthy();
+});
+
 it('shows only deploy and tracks successful copies and external links', async () => {
   expect(
     screen.getByRole('dialog', { name: 'Deploy to Inngest Compute' }),
