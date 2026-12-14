@@ -237,13 +237,13 @@ func TestQuarantineFilesSimFSAndPruning(t *testing.T) {
 
 	writeFile(t, simFS, "qblk-000001.dat", []byte("aaa"))
 	writeFile(t, simFS, "qblk-000002.dat", []byte("bbbbb"))
-	writeFile(t, simFS, "coldqueue.install.inprogress", []byte("marker"))
+	writeFile(t, simFS, "install.inprogress", []byte("marker"))
 
 	require.NoError(t, sys.QuarantineFiles(simFS, []string{"qblk-000001.dat", "qblk-000002.dat"}, "coldqueue", 9, now, slog.LevelWarn, "shard", uint32(3)))
 	names, err := simFS.List()
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{
-		"coldqueue.install.inprogress",
+		"install.inprogress",
 		"quarantine/coldqueue-9-1700000500/qblk-000001.dat",
 		"quarantine/coldqueue-9-1700000500/qblk-000002.dat",
 	}, names)
