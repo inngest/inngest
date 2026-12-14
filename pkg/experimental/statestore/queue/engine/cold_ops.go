@@ -655,6 +655,7 @@ func (t *Table) insertPromotedL0StripeChunk(
 				claimedEnt.Entry.GroupID,
 				claimedEnt.Entry.ItemIDHash,
 				claimedEnt.Entry.EnqueueLSN,
+				claimedEnt.Entry.mutLSN(),
 			)
 		}
 		if canceled {

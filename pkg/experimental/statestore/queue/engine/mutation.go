@@ -89,6 +89,8 @@ type Mutation struct {
 	LookaheadMS             int64
 	EnqueueLSN              uint64
 	ExpectedMutLSN          uint64
+	SupersedeTombstoneLSN   uint64
+	DropCanceled            bool
 	Flags                   uint16
 	Attempt                 uint32
 	ScavengeCount           uint32

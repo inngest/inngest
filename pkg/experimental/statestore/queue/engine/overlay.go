@@ -101,6 +101,7 @@ type overlayRec struct {
 	refs               int32
 	hasCaller          bool
 	outcome            atomic.Pointer[applyOutcome]
+	retryErr           atomic.Pointer[error]
 	resumeIdx          int
 	partialOut         *applyOutcome
 	next               *overlayRec
@@ -276,21 +277,22 @@ func (t *Table) enqueueOverlayLocked(r *overlayRec) {
 	t.SetLastLSN(r.lsn)
 }
 
-// stagePreparedLocked stages an already-encoded overlayRec under qmu (QueueOrder).
-// Mutation encoding happened before calling this so qmu is locked ONLY across
-// log.Stage and the O(1) linked-list append.
 func (t *Table) stagePreparedLocked(r *overlayRec) (Staged, error) {
 	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	return t.stageOrdered(r)
+}
+
+// stageOrdered requires qmu so the overlay and WAL have the same order.
+func (t *Table) stageOrdered(r *overlayRec) (Staged, error) {
 	s, err := t.log.Stage(r.payload)
 	if err != nil {
-		t.qmu.Unlock()
 		r.refs = 1
 		t.releaseOverlayRec(r)
 		return Staged{}, err
 	}
 	r.lsn = s.LSN
 	t.enqueueOverlayLocked(r)
-	t.qmu.Unlock()
 	return s, nil
 }
 
@@ -345,7 +347,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		return err
 	}
 	t.replDecode = muts
-	clear(muts)
+	defer clear(muts)
 
 	if lsn == 0 {
 		return fmt.Errorf("statestore/queue: replicated LSN must be > 0: %w", queue.ErrInvalidArg)
@@ -385,6 +387,9 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		return fmt.Errorf("statestore/queue: replicated LSN %d at or below last LSN %d", lsn, last)
 	}
 	t.enqueueOverlayLocked(r)
+	for i := range muts {
+		t.rememberCancelLocked(lsn, &muts[i])
+	}
 	t.qmu.Unlock()
 	return nil
 }
@@ -527,6 +532,23 @@ func isDeterministicApplyReject(err error) bool {
 		errors.Is(err, errMutateStaleSnapshot)
 }
 
+// callerResult reports a failed attempt while the record is still staged.
+// only the completed record has an outcome.  a retry cannot change it.
+func (r *overlayRec) callerResult() *applyOutcome {
+	if out := r.outcome.Load(); out != nil {
+		if wrapped := wrapPostCommitApplyErr(out.err); wrapped != out.err {
+			cp := *out
+			cp.err = wrapped
+			return &cp
+		}
+		return out
+	}
+	if err := r.retryErr.Load(); err != nil {
+		return &applyOutcome{err: wrapPostCommitApplyErr(*err)}
+	}
+	return nil
+}
+
 // waitOverlayOutcome returns the authoritative applyOutcome for a caller's
 // overlayRec once lsn has committed. Only explicit stage-only test logs may
 // observe a nil outcome before commit; in all normal / replicated paths, if
@@ -535,12 +557,7 @@ func isDeterministicApplyReject(err error) bool {
 // Post-commit ErrArenaFull is wrapped in ErrMutationOutcomeUnknown so callers
 // never treat a committed mutation as a clean pre-commit failure.
 func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
-	if out := r.outcome.Load(); out != nil {
-		if wrapped := wrapPostCommitApplyErr(out.err); wrapped != out.err {
-			cp := *out
-			cp.err = wrapped
-			return &cp
-		}
+	if out := r.callerResult(); out != nil {
 		return out
 	}
 	if t.committed.Load() < lsn {
@@ -553,7 +570,7 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	restoreGenBefore := t.restoreGen.Load()
 	var drainErr error
 	for {
-		if out := r.outcome.Load(); out != nil {
+		if r.outcome.Load() != nil || r.retryErr.Load() != nil {
 			drainErr = nil
 			break
 		}
@@ -579,12 +596,7 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	}
 	t.unlockCommit()
 	t.tryDrainPendingColdOps()
-	if out := r.outcome.Load(); out != nil {
-		if wrapped := wrapPostCommitApplyErr(out.err); wrapped != out.err {
-			cp := *out
-			cp.err = wrapped
-			return &cp
-		}
+	if out := r.callerResult(); out != nil {
 		return out
 	}
 	if errors.Is(drainErr, queue.ErrClosed) {
@@ -652,6 +664,9 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 		keep.next = nil
 	}
 	t.overlayTail = keep
+	for n := len(t.pendingCancels); n > 0 && t.pendingCancels[n-1].lsn > lsn; n-- {
+		t.pendingCancels = t.pendingCancels[:n-1]
+	}
 
 	for {
 		cur := t.lastLSN.Load()
@@ -752,10 +767,10 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			r.next = nil
 			muts, decErr := DecodeMutations(t.applyDecode[:0], r.payload)
 			if decErr != nil {
-				if r.hasCaller {
-					r.outcome.Store(&applyOutcome{err: decErr})
-				}
 				errCopy := decErr
+				if r.hasCaller {
+					r.retryErr.Store(&errCopy)
+				}
 				t.lastApplyErr.Store(&errCopy)
 				// Re-attach r..last at the front of the overlay so a corrupt
 				// replicated record is never silently skipped and appliedLSN
@@ -1002,12 +1017,11 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 					r.partialOut = out
 					t.setPartialApplyLSNLocked(r.lsn)
 				}
-				if r.hasCaller {
-					// Publish a fresh immutable error outcome rather than aliasing
-					// r.partialOut, which a concurrent retry will mutate under cmu.
-					r.outcome.Store(&applyOutcome{err: applyErr})
-				}
 				errCopy := applyErr
+				if r.hasCaller {
+					// a retry can change partialOut while the caller reads this error.
+					r.retryErr.Store(&errCopy)
+				}
 				t.lastApplyErr.Store(&errCopy)
 				// Re-attach r..last at the front of the overlay so a later
 				// Apply / AdvanceCommit retries them in exact LSN order.

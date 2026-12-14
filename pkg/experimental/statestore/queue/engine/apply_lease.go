@@ -767,7 +767,7 @@ func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
 	if !ok {
 		return nil
 	}
-	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, false, nil)
+	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, false, 0, false, nil)
 	return err
 }
 
@@ -849,7 +849,7 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 	bumpAttempt := !m.ProvisionalExpiry && !m.ConfirmedScavenge
 	requeued, droppedCanceled, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS,
 		m.HasPointer && targetPtr != cur.Pointer, targetPtr, m.HasFlags, m.Flags, m.HasAttempt, m.Attempt, m.ReplacePayload, m.Payload,
-		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge, coldCache)
+		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge, m.SupersedeTombstoneLSN, m.DropCanceled, coldCache)
 	if err != nil {
 		if out != nil {
 			out.err = err
@@ -874,25 +874,26 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 }
 
 // inFlightCanceledLocked reports whether a job that leaves InProg through
-// requeue or unclaim is cancelled and must be dropped.  reinsertFromInProgLocked
-// calls it both before the op, to allocate F's chunk, and for the real drop,
-// so the two decisions cannot differ.  F is never cancelled, and a move to a
-// finalize pointer is ignored.
-func (t *Table) inFlightCanceledLocked(e *InProgEntry, oldPtr queue.PointerKey, movePtr bool, newPtr queue.PointerKey) bool {
+// requeue or unclaim is cancelled and must be dropped.  F is never cancelled,
+// and a move to a finalize pointer is ignored.
+func (t *Table) inFlightCanceledLocked(e *InProgEntry, oldPtr queue.PointerKey, movePtr bool, newPtr queue.PointerKey, supersedeTombstoneLSN uint64) bool {
 	if e.Flags&queue.ItemFlagFinalize != 0 || !t.tombstones.HasAny() {
 		return false
 	}
-	if t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), e.GroupID, e.ItemIDHash, e.EnqueueLSN) {
+	if t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), e.GroupID, e.ItemIDHash, e.EnqueueLSN, e.LastMutLSN) {
 		return true
 	}
 	if !movePtr || queue.IsFinalizePointer(newPtr) {
 		return false
 	}
-	if t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), e.GroupID, e.ItemIDHash, e.EnqueueLSN) {
+	if ptrCancelLSN, ptrCanceled := t.tombstones.IsPointerCanceled(newPtr.PointerHash()); ptrCanceled && ptrCancelLSN > supersedeTombstoneLSN {
 		return true
 	}
-	_, ptrCanceled := t.tombstones.IsPointerCanceled(newPtr.PointerHash())
-	return ptrCanceled
+	if newPtr.Scope.L4 != oldPtr.Scope.L4 &&
+		t.tombstones.IsBulkRuleCanceledAfter(newPtr.Scope.L4, e.GroupID, e.EnqueueLSN, supersedeTombstoneLSN) {
+		return true
+	}
+	return false
 }
 
 func (t *Table) reinsertFromInProgLocked(
@@ -912,6 +913,8 @@ func (t *Table) reinsertFromInProgLocked(
 	bumpAttempt bool,
 	provisionalExpiry bool,
 	confirmedScavenge bool,
+	supersedeTombstoneLSN uint64,
+	dropCanceled bool,
 	coldCache *applyColdCache,
 ) (requeued bool, droppedCanceled bool, err error) {
 	if movePtr && !queue.IsFinalizePointer(newPtr) {
@@ -954,7 +957,7 @@ func (t *Table) reinsertFromInProgLocked(
 	// Guard: if the item (or its target NewPointer when moving pointers) was
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
 	// finalize jobs F are immune to all cancellations.
-	if t.inFlightCanceledLocked(removed, oldPtr, movePtr, newPtr) {
+	if (dropCanceled && removed.Flags&queue.ItemFlagFinalize == 0) || t.inFlightCanceledLocked(removed, oldPtr, movePtr, newPtr, supersedeTombstoneLSN) {
 		t.trackerMu.Lock()
 		t.tracker.RemoveItem(removed.ItemIDHash)
 		t.trackerMu.Unlock()
@@ -1142,6 +1145,7 @@ func (t *Table) reinsertFromInProgLocked(
 	// relink PtrIdx DLL in O(1) if the item moved to another pointer.
 	if movePtr {
 		t.runs.OnItemMoved(entry.ItemIDHash, targetPtr.PointerHash())
+		t.tombstones.reopen(nil, targetPtr.PointerHash(), supersedeTombstoneLSN)
 	}
 	newDepth := ps.backlog()
 	t.updatePointerReadinessLocked(ps, &events)

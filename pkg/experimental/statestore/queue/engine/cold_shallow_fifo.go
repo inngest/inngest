@@ -94,7 +94,7 @@ func (t *Table) writeShallowSpillUnderColdGateLocked(ptrHash coldqueue.PointerHa
 			bySlot := make(map[slotAtItem]int64, len(existing))
 			for i := range existing {
 				ei := &existing[i].Item
-				if ptrCanceled && ei.EnqueueLSN <= ptrCancelLSN {
+				if ptrCanceled && coldItemMutLSN(ei) <= ptrCancelLSN {
 					continue
 				}
 				bySlot[slotAtItem{atMS: ei.AtMS, id: ei.ItemIDHash}] = shallowItemBytes(ei)
@@ -267,7 +267,7 @@ func (t *Table) promoteShallowAndAppendODirectUnderColdGateLocked(
 				// Pre-CancelPointer copies were already zeroed from ps.coldCount
 				// by applyCancelPointerLocked; retire their 'q' keys without
 				// double-decrementing live post-cancel counts.
-				if !(ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN) {
+				if !ptrCanceled || effMut > ptrCancelLSN {
 					res.deadSkipped++
 				}
 				deadRetireCandidates = append(deadRetireCandidates, ColdIndexDeleteKey{
@@ -456,7 +456,7 @@ func (t *Table) popShallowFIFOForRefillUnderColdGateLocked(
 		}
 		consumedIdx = i + 1
 		effMut := coldItemMutLSN(&ci)
-		preCancel := ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN
+		preCancel := ptrCanceled && effMut <= ptrCancelLSN
 		if !preCancel {
 			res.consumedCount++
 			res.consumedBytes += shallowItemBytes(&ci)
@@ -688,7 +688,7 @@ func (t *Table) dropShallowFIFOPointerUnderColdGateLocked(ptrHash coldqueue.Poin
 	for i := range qItems {
 		qi := &qItems[i]
 		ci := &qi.Item
-		if maxLSN > 0 && ci.EnqueueLSN > maxLSN {
+		if maxLSN > 0 && coldItemMutLSN(ci) > maxLSN {
 			continue
 		}
 		effMut := coldItemMutLSN(ci)
@@ -756,9 +756,9 @@ func (t *Table) dropShallowFIFOGroupTSUnderColdGateLocked(
 		qi := &qItems[i]
 		ci := &qi.Item
 		ts := coldqueue.GroupTimestampMS(ci.GroupID)
-		preCancel := ptrCanceled && ptrCancelLSN <= maxLSN && ci.EnqueueLSN <= ptrCancelLSN
-		if preCancel || (ci.EnqueueLSN <= maxLSN && ts >= startMS && ts <= endMS) {
-			effMut := coldItemMutLSN(ci)
+		effMut := coldItemMutLSN(ci)
+		preCancel := ptrCanceled && ptrCancelLSN <= maxLSN && effMut <= ptrCancelLSN
+		if preCancel || (effMut <= maxLSN && ts >= startMS && ts <= endMS) {
 			if !preCancel {
 				droppedCount++
 				droppedBytes += shallowItemBytes(ci)
@@ -834,9 +834,9 @@ func (t *Table) trimDeadShallowFIFOUnderColdGateLocked(
 	for i := range qItems {
 		qi := &qItems[i]
 		ci := qi.Item
-		preCancel := ptrCanceled && ptrCancelLSN <= safeLSN && ci.EnqueueLSN <= ptrCancelLSN
+		effMut := coldItemMutLSN(&ci)
+		preCancel := ptrCanceled && ptrCancelLSN <= safeLSN && effMut <= ptrCancelLSN
 		if preCancel || isDead(&ci) {
-			effMut := coldItemMutLSN(&ci)
 			if !preCancel {
 				trimmedCount++
 				trimmedBytes += shallowItemBytes(&ci)

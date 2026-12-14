@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -168,6 +169,21 @@ func TestQueueColdRunCatchupAndRPC(t *testing.T) {
 	fc.kickColdSpill(sid)
 
 	rejoinSpy := fc.wipeAndRestartNode(fc.origPrimary)
+	// the controller can still have a catchup report after the snapshot arrives.
+	// transfer checks the report for this node even when two replicas agree.
+	queueTCPWaitUntil(t, 12*time.Second, "restored node eligible for transfer", func() bool {
+		tbl := fc.coord.Table()
+		row, ok := tbl.Shard(sid)
+		if !ok || !slices.Contains(row.InSync, fc.origPrimary) {
+			return false
+		}
+		reports := fc.coord.LatestReports()
+		if _, ok := reports[fc.origPrimary].Report.Shards[sid]; !ok {
+			return false
+		}
+		_, ineligible := transferTargetReportIneligible(tbl, row, fc.origPrimary, reports, fc.clk.MonoNow(), tbl.LeaseTTL(), false)
+		return !ineligible
+	})
 	fc.assertReplicaRunTrackerParity(sid, 2, "after_2family_catchup")
 
 	// Confirm real 2-family file snapshot transfer (Data blocks + Aux Pebble files).

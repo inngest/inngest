@@ -1204,10 +1204,12 @@ func TestApply_CallerPartialRetryNoOutcomeRaceOrStaleErr(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = cq.Close() })
 
+		cache := pebble.NewCache(4 << 20)
+		t.Cleanup(cache.Unref)
 		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/" + name,
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -1314,14 +1316,19 @@ func TestApply_CallerPartialRetryNoOutcomeRaceOrStaleErr(t *testing.T) {
 		require.ErrorIs(t, err, transientErr)
 		<-coordDone
 
-		// Verify r.outcome holds a fresh immutable error outcome distinct from r.partialOut,
-		// and r.partialOut.err was cleared so retry cannot inherit a stale error.
-		published := rec.outcome.Load()
-		require.NotNil(t, published)
-		require.ErrorIs(t, published.err, transientErr)
+		// the caller can leave with an unknown result while the record stays
+		// staged.  a failed attempt must not publish a partial claim.
+		for range 2 {
+			require.Nil(t, rec.outcome.Load())
+			require.ErrorIs(t, tbl.waitOverlayOutcome(claimLSN, rec).err, queue.ErrMutationOutcomeUnknown)
+			idx.failRemaining.Store(1)
+			require.ErrorIs(t, tbl.Apply(claimLSN), transientErr)
+		}
+		require.Nil(t, rec.outcome.Load())
+		require.NotNil(t, rec.retryErr.Load())
+		require.ErrorIs(t, *rec.retryErr.Load(), transientErr)
 		tbl.cmu.Lock()
 		require.NotNil(t, rec.partialOut)
-		require.True(t, published != rec.partialOut, "r.outcome must never alias mutable r.partialOut")
 		require.NoError(t, rec.partialOut.err, "r.partialOut.err must be nil when re-attached for retry")
 		require.Len(t, rec.partialOut.claimed, 1)
 		tbl.cmu.Unlock()
@@ -1333,12 +1340,14 @@ func TestApply_CallerPartialRetryNoOutcomeRaceOrStaleErr(t *testing.T) {
 		tbl, rec, claimLSN, _ := setupPartialCallerRecord(t, "caller-retry-clean", 7701)
 		defer tbl.releaseOverlayRec(rec)
 
-		// Retry completes claim 1 cleanly and replaces r.outcome with the full outcome.
 		require.NoError(t, tbl.Apply(claimLSN))
 		require.Equal(t, claimLSN, tbl.AppliedLSN())
 
 		out := tbl.waitOverlayOutcome(claimLSN, rec)
 		require.NotNil(t, out)
+		require.Same(t, out, rec.outcome.Load())
+		require.NoError(t, tbl.Apply(claimLSN))
+		require.Same(t, out, rec.outcome.Load())
 		require.NoError(t, out.err, "successful retry must not leak stale transient error in out.err")
 		require.Len(t, out.claimed, 2)
 		require.Equal(t, []byte("caller-item-0"), out.claimed[0].ItemID)

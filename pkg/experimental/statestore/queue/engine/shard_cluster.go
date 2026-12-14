@@ -411,19 +411,15 @@ func (s *Shard) ensureWALRegistered() {
 	}
 }
 
-// EscalateStuckFenced transitions a fenced queue Shard that is pinning the
-// shared WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for
-// healthy shards. It durably persists coldqueue.install.inprogress BEFORE
-// latching needsCatchup or calling ForgetShard so a crash always reopens in
-// NeedsCatchup. It returns (true, nil) only on the actual false -> true
-// transition into NeedsCatchup.
+// EscalateStuckFenced moves a fenced Shard that pins the shared WAL into
+// NeedsCatchup, so the WAL segments that healthy shards no longer need can be
+// deleted.  it syncs coldqueue.install.inprogress before it sets needsCatchup
+// or calls ForgetShard, so a crash always reopens in NeedsCatchup.  it returns
+// true only when this call sets needsCatchup.
 //
-// Respects lockrank strictly: unfenceMu (QueueUnfence, 32) is never held across
-// s.cold.WriteInstallMarker() (which acquires QueueCold, 25). Instead,
-// s.escalating and s.escalateDone are latched under unfenceMu while
-// WriteInstallMarker runs so concurrent Unfence / UnfenceFollower /
-// AppendTermBarrier calls wait for escalation to complete and either see
-// needsCatchup == true (on success) or proceed cleanly (on marker write error).
+// unfenceMu is not locked during WriteInstallMarker, which takes the lower
+// QueueCold rank.  Unfence, UnfenceFollower and AppendTermBarrier wait on
+// s.escalateDone, and then see needsCatchup set or go on when the write fails.
 func (s *Shard) EscalateStuckFenced() (bool, error) {
 	if s.closed.Load() || s.closing.Load() {
 		return false, queue.ErrClosed
@@ -476,6 +472,14 @@ func (s *Shard) EscalateStuckFenced() (bool, error) {
 	}
 	cleared = true
 	if err != nil {
+		if errors.Is(err, coldqueue.ErrInstallMarkerIndeterminate) && !s.closed.Load() && !s.closing.Load() {
+			// a failed list or cleanup leaves it unknown whether
+			// coldqueue.install.inprogress is on disk.  needsCatchup makes
+			// Unfence and UnfenceFollower refuse to serve, because the next
+			// open wipes local state when the marker is on disk.  ForgetShard
+			// is not called, so the shared WAL keeps the records of this shard.
+			s.needsCatchup.Store(true)
+		}
 		s.unfenceMu.Unlock()
 		close(done)
 		return false, err
@@ -840,10 +844,37 @@ func (s *Shard) maybeNotifyOverlayPressure() {
 	}
 }
 
+// maxApplierTransientColdIdxRetries is the number of transient cold index
+// read failures in a row after which ApplyStalled reports true.  the applier
+// goes on with retries after this number and never latches UnhealthyError.
 const maxApplierTransientColdIdxRetries = 50
+
+// ApplyStalled reports whether the background applier failed with a transient
+// cold index read error maxApplierTransientColdIdxRetries times in a row and
+// has not applied since.  a stalled shard is not unhealthy.  the applier goes
+// on with retries and clears the stall when an apply succeeds.
+func (s *Shard) ApplyStalled() bool {
+	return s.applyStalled.Load()
+}
+
+func (s *Shard) setApplyStalled(stalled bool, retries int) {
+	if !stalled {
+		s.applyStalled.Store(false)
+		return
+	}
+	if !s.applyStalled.Swap(true) {
+		slog.Warn("statestore/queue: apply is stalled on transient cold index read errors",
+			"shard_id", s.shardID,
+			"retries", retries,
+			"applied_lsn", s.AppliedLSN(),
+			"committed_lsn", s.committedLSN.Load(),
+		)
+	}
+}
 
 func (s *Shard) runApplier() {
 	defer close(s.applyDoneCh)
+	defer s.setApplyStalled(false, 0)
 	backoff := applierMinBackoff
 	transientColdRetries := 0
 	retryCh := make(chan struct{}, 1)
@@ -882,9 +913,11 @@ func (s *Shard) runApplier() {
 		if !needRetry {
 			backoff = applierMinBackoff
 			transientColdRetries = 0
+			s.setApplyStalled(false, 0)
 			stopTimer()
 			continue
 		}
+		s.setApplyStalled(transientColdRetries >= maxApplierTransientColdIdxRetries, transientColdRetries)
 
 		stopTimer()
 		delay := backoff
@@ -941,18 +974,12 @@ func (s *Shard) runApplierStepWithCounter(transientColdRetries *int) (needRetry 
 			if tbl.AppliedLSN() > prevApplied && transientColdRetries != nil {
 				*transientColdRetries = 0
 			}
-			n := 1
+			// a transient error never latches UnhealthyError.  runApplier
+			// retries with backoff and reports a stall through ApplyStalled.
 			if transientColdRetries != nil {
 				*transientColdRetries++
-				n = *transientColdRetries
 			}
-			if n < maxApplierTransientColdIdxRetries {
-				return true, false
-			}
-			// Persistent failure across bounded retries: escalate to fatal
-			// without the transient wrapper so UnhealthyError surfaces it.
-			s.recordFatalErr(gen, fmt.Errorf("queue: persistent cold index read error after %d retries: %v", n, err))
-			return false, true
+			return true, false
 		}
 		if !isFatalShardError(err) {
 			// Non-fatal lifecycle errors (ErrNeedsCatchup, ErrFenced, ErrClosed,

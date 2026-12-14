@@ -58,8 +58,16 @@ func (t *Table) validateEnqueueReq(req *queue.EnqueueReq) (queue.ItemKey, error)
 	return queue.HashItemID(req.ItemID), nil
 }
 
-// Enqueue stages and commits one item onto req.Pointer.
+// Enqueue stages and commits one item onto req.Pointer.  when another enqueue
+// of the same ItemID is staged and not committed, Enqueue waits for that WAL
+// record to commit or to be dropped, then runs all checks again.  a duplicate
+// answer before that record commits names an item that a read does not find.
 func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.EnqueueResp, error) {
+	// waitErr is the error of the last wait for a staged enqueue of this ItemID.
+	// when the ItemID is still staged after that wait failed, Enqueue returns
+	// waitErr, because a second wait ends the same way.
+	var waitErr error
+retry:
 	if t.closed.Load() {
 		return queue.EnqueueResp{}, queue.ErrClosed
 	}
@@ -123,8 +131,10 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 	}
 
 	var muts []Mutation
+	enqOff := 0
 	if hasPrioMut {
 		muts = []Mutation{prioMut, mut}
+		enqOff = mutationWireLen(&prioMut)
 	} else {
 		muts = []Mutation{mut}
 	}
@@ -142,6 +152,7 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 	rec.reservedArenaBytes.Store(reservedArena)
 	rec.setSingleEnqueueObs(keyHash, req.KeySample)
 
+	sim.BuggifyYield("queue.enqueue.before_stripe")
 	st := t.stripeOf(req.Pointer)
 	st.mu.Lock()
 	// Check committed live state (hot, in-prog, L0, tracker/Cold) BEFORE
@@ -274,7 +285,14 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 		st.mu.Unlock()
 		rec.refs = 1
 		t.releaseOverlayRec(rec)
-		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: pe.groupID}, queue.ErrDuplicateItem
+		if waitErr != nil {
+			return queue.EnqueueResp{}, waitErr
+		}
+		waitErr = t.waitPendingEnqueue(ctx, pe.lsn)
+		if err := ctx.Err(); err != nil {
+			return queue.EnqueueResp{}, err
+		}
+		goto retry
 	}
 	// Check post-ack idempotency ring (fast-fail without writing WAL).
 	if t.seenRing.Contains(itemHash, msToSec(nowMS)) {
@@ -283,21 +301,11 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 		t.releaseOverlayRec(rec)
 		return queue.EnqueueResp{ItemIDHash: itemHash}, queue.ErrIdempotentDuplicate
 	}
-	if t.tombstones.HasAny() {
-		canceled := false
-		if _, ok := t.tombstones.IsGroupCanceled(req.GroupID); ok {
-			canceled = true
-		} else if _, ok := t.tombstones.IsItemCanceled(itemHash); ok {
-			canceled = true
-		} else if _, ok := t.tombstones.IsPointerCanceled(req.Pointer.PointerHash()); ok {
-			canceled = true
-		}
-		if canceled {
-			st.mu.Unlock()
-			rec.refs = 1
-			t.releaseOverlayRec(rec)
-			return queue.EnqueueResp{}, queue.ErrCanceled
-		}
+	if t.tombstones.blocksEnqueue(&mut) {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return queue.EnqueueResp{}, queue.ErrCanceled
 	}
 	// Fast-fail singleton lock conflict AFTER duplicate, seenRing, and tombstone
 	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
@@ -339,7 +347,14 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 				st.mu.Unlock()
 				rec.refs = 1
 				t.releaseOverlayRec(rec)
-				return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: pe.groupID}, queue.ErrDuplicateItem
+				if waitErr != nil {
+					return queue.EnqueueResp{}, waitErr
+				}
+				waitErr = t.waitPendingEnqueue(ctx, pe.lsn)
+				if err := ctx.Err(); err != nil {
+					return queue.EnqueueResp{}, err
+				}
+				goto retry
 			}
 			if ps, ok := st.ptrs[req.Pointer]; ok {
 				if existing, dup := ps.hw.GetByID(itemHash); dup && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
@@ -352,7 +367,7 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 		}
 	}
 
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageEnqueues(rec, muts[len(muts)-1:], enqOff)
 	if err != nil {
 		st.mu.Unlock()
 		return queue.EnqueueResp{}, err
@@ -388,6 +403,26 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 	}
 
 	return queue.EnqueueResp{LSN: s.LSN, ItemIDHash: itemHash}, nil
+}
+
+// waitPendingEnqueue waits until the WAL record at lsn commits and the table
+// applies it, with no table lock taken.  it returns early with the log error
+// when the shard is fenced or closed, or when a truncate drops the record from
+// a LocalLog.  it returns ctx.Err() when ctx ends first.
+func (t *Table) waitPendingEnqueue(ctx context.Context, lsn uint64) error {
+	if err := t.log.WaitCommitted(ctx, lsn); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	if t.committed.Load() < lsn {
+		t.AdvanceCommit(lsn)
+	}
+	if t.appliedLSN.Load() < lsn {
+		return t.Apply(lsn)
+	}
+	return nil
 }
 
 // ClaimBatch leases up to req.MaxItems due items from req.Pointer.
@@ -929,9 +964,9 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 		return 0, queue.ErrInvalidLease
 	}
 	if cur.Flags&queue.ItemFlagFinalize == 0 && t.tombstones.HasAny() {
-		_, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
-		_, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
-		if gc || ic {
+		gLSN, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
+		iLSN, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
+		if (gc && cur.EnqueueLSN <= gLSN) || (ic && cur.EnqueueLSN <= iLSN) {
 			return 0, queue.ErrCanceled
 		}
 	}
@@ -1203,17 +1238,6 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 		if t.seenRing.Contains(h, msToSec(nowMS)) {
 			return nil, queue.ErrIdempotentDuplicate
 		}
-		if t.tombstones.HasAny() {
-			if _, ok := t.tombstones.IsGroupCanceled(req.Next[i].GroupID); ok {
-				return nil, queue.ErrCanceled
-			}
-			if _, ok := t.tombstones.IsItemCanceled(h); ok {
-				return nil, queue.ErrCanceled
-			}
-			if _, ok := t.tombstones.IsPointerCanceled(req.Next[i].Pointer.PointerHash()); ok {
-				return nil, queue.ErrCanceled
-			}
-		}
 		nextFlags := req.Next[i].Flags &^ (queue.ItemFlagFinalize | queue.ItemFlagFinalizeOnEmpty)
 		muts = append(muts, Mutation{
 			Op:               OpEnqueue,
@@ -1245,7 +1269,6 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 			return nil, err
 		}
 	}
-
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
 		t.arena.ReleaseReserved(reservedArena)
@@ -1264,7 +1287,7 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 		}
 		rec.obsMulti = obsMulti
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageEnqueues(rec, muts[1:1+len(req.Next)], mutationWireLen(&muts[0]))
 	if err != nil {
 		return nil, err
 	}
@@ -1476,7 +1499,12 @@ func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
 		return err
 	}
 	rec.reservedArenaBytes.Store(reservedArena)
-	s, err := t.stagePreparedLocked(rec)
+	var s Staged
+	if mut.HasPointer && mut.Pointer != cur.Pointer {
+		s, err = t.stageMove(rec, &mut, &cur)
+	} else {
+		s, err = t.stagePreparedLocked(rec)
+	}
 	if err != nil {
 		return err
 	}
@@ -1510,7 +1538,7 @@ func (t *Table) CancelGroup(ctx context.Context, req queue.CancelGroupReq) error
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageCancel(rec, &mut)
 	if err != nil {
 		return err
 	}
@@ -1543,7 +1571,7 @@ func (t *Table) CancelItem(ctx context.Context, req queue.CancelItemReq) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageCancel(rec, &mut)
 	if err != nil {
 		return err
 	}
@@ -1573,7 +1601,7 @@ func (t *Table) CancelPointer(ctx context.Context, ptr queue.PointerKey) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageCancel(rec, &mut)
 	if err != nil {
 		return err
 	}
@@ -1609,7 +1637,7 @@ func (t *Table) BulkCancel(ctx context.Context, req queue.BulkCancelReq) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stageCancel(rec, &mut)
 	if err != nil {
 		return err
 	}

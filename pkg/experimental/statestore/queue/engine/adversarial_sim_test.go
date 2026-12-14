@@ -1411,11 +1411,18 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 	defer cleanupBuggify()
 
 	mutatedAtMS5 := now + 1800
+	mutate := queue.MutateItemByIDReq{
+		ItemIDHash:   itemHashes[5],
+		HasAtMS:      true,
+		NewAtMS:      mutatedAtMS5,
+		UnleasedOnly: true,
+	}
+	var cancelErr, mutateErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = tbl.CancelItem(ctx, queue.CancelItemReq{
+		cancelErr = tbl.CancelItem(ctx, queue.CancelItemReq{
 			Pointer:    ptrP,
 			ItemIDHash: itemHashes[4],
 			GroupID:    gidP,
@@ -1423,16 +1430,29 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		_ = tbl.MutateItemByID(ctx, queue.MutateItemByIDReq{
-			ItemIDHash:   itemHashes[5],
-			HasAtMS:      true,
-			NewAtMS:      mutatedAtMS5,
-			UnleasedOnly: true,
-		})
+		mutateErr = tbl.MutateItemByID(ctx, mutate)
 	}()
-	_ = tbl.refillPointerFromCold(ctx, ptrP, 4, 4)
+	refillErr := tbl.refillPointerFromCold(ctx, ptrP, 4, 4)
 	wg.Wait()
 	cleanupBuggify()
+	if cancelErr != nil || refillErr != nil {
+		t.Fatalf("cancel ra-04 returned %v, refill returned %v", cancelErr, refillErr)
+	}
+	// refill can reserve the last chunk before the mutation.  the rejected
+	// request must leave the old time intact until a retry succeeds.
+	if errors.Is(mutateErr, queue.ErrArenaFull) {
+		got, err := tbl.GetItem(ctx, itemHashes[5])
+		if err != nil || got.AtMS != now+60 {
+			t.Fatalf("ra-05 after rejected mutation has AtMS=%d, err=%v", got.AtMS, err)
+		}
+		if _, _, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil {
+			t.Fatalf("spill after refill returned %v", err)
+		}
+		mutateErr = tbl.MutateItemByID(ctx, mutate)
+	}
+	if mutateErr != nil {
+		t.Fatalf("mutate ra-05 returned %v", mutateErr)
+	}
 
 	// Advance clock past all AtMS, drain ALL remaining items, and run MaintainCold.
 	clk.Advance(10 * time.Second)

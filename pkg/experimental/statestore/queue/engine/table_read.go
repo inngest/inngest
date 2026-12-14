@@ -619,7 +619,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 				}
 				return queue.StoredItem{}, 0, queue.ErrNotFound
 			}
-			if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, itemIDHash, ref.EnqueueLSN) {
+			if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, itemIDHash, ref.EnqueueLSN, ref.mutLSN()) {
 				return queue.StoredItem{}, 0, queue.ErrNotFound
 			}
 

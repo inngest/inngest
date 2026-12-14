@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -35,7 +36,20 @@ type LocalLog struct {
 	AutoPersist        bool
 	StageErr           error
 	FinishErr          error
+	// commitWaitCh is closed when the commit point moves or a truncate
+	// drops records.  WaitCommitted makes it, so it is nil when no caller
+	// waits.
+	commitWaitCh chan struct{}
+	// truncating is true from the time TruncateToStrict drops records until
+	// Table.Truncate has cleared the pending entries.  WaitCommitted does not
+	// report a truncate in this window, so a waiting Enqueue never finds the
+	// dropped pending enqueue still in the table.
+	truncating bool
 }
+
+// errLocalLogTruncated tells a WaitCommitted caller that a truncate dropped
+// the record it waits for.
+var errLocalLogTruncated = errors.New("statestore/queue: local log truncated the record")
 
 // NewLocalLog creates a standalone LocalLog with AutoCommit and AutoPersist enabled.
 func NewLocalLog() *LocalLog {
@@ -71,6 +85,7 @@ func (l *LocalLog) SetBaseLSN(lsn uint64) {
 	if lsn > l.persistedCommitLSN {
 		l.persistedCommitLSN = lsn
 	}
+	l.wakeCommitWaitersLocked()
 	l.mu.Unlock()
 	l.stageMu.Unlock()
 }
@@ -111,6 +126,7 @@ func (l *LocalLog) Finish(ctx context.Context, s Staged) error {
 	if finErr == nil && autoCommit && autoPersist && s.LSN > l.persistedCommitLSN {
 		l.persistedCommitLSN = s.LSN
 	}
+	l.wakeCommitWaitersLocked()
 	l.mu.Unlock()
 
 	if finErr != nil {
@@ -128,19 +144,44 @@ func (l *LocalLog) Finish(ctx context.Context, s Staged) error {
 	return nil
 }
 
-// WaitCommitted returns immediately when lsn is already committed, or errors if
-// ctx is canceled.
+// WaitCommitted blocks until lsn is committed.  it returns errLocalLogTruncated
+// when a truncate dropped lsn and no later Stage reused it, and ctx.Err() when
+// ctx ends first.
 func (l *LocalLog) WaitCommitted(ctx context.Context, lsn uint64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	l.mu.Lock()
-	c := l.committedLSN
-	l.mu.Unlock()
-	if lsn <= c {
-		return nil
+	for {
+		if lsn <= l.committedLSN {
+			l.mu.Unlock()
+			return nil
+		}
+		if lsn > l.nextLSN && !l.truncating {
+			l.mu.Unlock()
+			return errLocalLogTruncated
+		}
+		if err := ctx.Err(); err != nil {
+			l.mu.Unlock()
+			return err
+		}
+		if l.commitWaitCh == nil {
+			l.commitWaitCh = make(chan struct{})
+		}
+		ch := l.commitWaitCh
+		l.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		l.mu.Lock()
 	}
-	return ctx.Err()
+}
+
+// wakeCommitWaitersLocked wakes every WaitCommitted caller so it checks the
+// log again.  the caller locks l.mu.
+func (l *LocalLog) wakeCommitWaitersLocked() {
+	if l.commitWaitCh != nil {
+		close(l.commitWaitCh)
+		l.commitWaitCh = nil
+	}
 }
 
 // CommitUpTo manually advances the LocalLog's committed LSN and promotes on the
@@ -154,6 +195,7 @@ func (l *LocalLog) CommitUpTo(lsn uint64, persist bool) {
 		l.persistedCommitLSN = lsn
 	}
 	tbl := l.table
+	l.wakeCommitWaitersLocked()
 	l.mu.Unlock()
 	if tbl != nil {
 		if persist {
@@ -200,12 +242,19 @@ func (l *LocalLog) truncateToImpl(lsn uint64, strict bool) error {
 	if l.nextLSN > lsn {
 		l.nextLSN = lsn
 	}
+	l.truncating = true
 	l.mu.Unlock()
 	l.stageMu.Unlock()
 
 	if tbl != nil {
 		tbl.Truncate(lsn)
 	}
+	// wake waiters after Table.Truncate so a waiting Enqueue finds the dropped
+	// pending enqueue gone when it checks the table again.
+	l.mu.Lock()
+	l.truncating = false
+	l.wakeCommitWaitersLocked()
+	l.mu.Unlock()
 	return nil
 }
 

@@ -85,6 +85,7 @@ type ExpiredLease struct {
 	LeaseExpiresAtMS int64
 	AtMS             int64
 	EnqueueLSN       uint64
+	LastMutLSN       uint64
 	Attempt          uint32
 	Provisional      bool
 	ClientID         string
@@ -359,6 +360,7 @@ func (s *inProgStore) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLe
 			LeaseExpiresAtMS: e.LeaseExpiresAtMS,
 			AtMS:             e.AtMS,
 			EnqueueLSN:       e.EnqueueLSN,
+			LastMutLSN:       e.LastMutLSN,
 			Attempt:          e.Attempt,
 			Provisional:      e.Provisional,
 			ClientID:         e.clientIDString(),

@@ -788,6 +788,7 @@ type Table struct {
 	hasEverSpilled        atomic.Bool
 
 	overlayHead *overlayRec
+	pendingCancels []stagedCancel
 	overlayTail *overlayRec
 	overlayUsed atomic.Int64
 

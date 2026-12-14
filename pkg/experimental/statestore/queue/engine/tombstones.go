@@ -433,6 +433,22 @@ func (m *offheapKey16TombTable) GetWithMeta(key [16]byte) (cancelLSN, meta uint6
 	return binary.LittleEndian.Uint64(sl[24:32]), binary.LittleEndian.Uint64(sl[32:40]), true
 }
 
+func (m *offheapKey16TombTable) Delete(key [16]byte) bool {
+	if m.tbl == nil || m.occupied == 0 {
+		return false
+	}
+	idx, found := m.find(key)
+	if !found {
+		return false
+	}
+	sl := m.tbl.slot(idx)
+	clear(sl)
+	sl[0] = tombSlotDeleted
+	m.occupied--
+	m.deleted++
+	return true
+}
+
 func (m *offheapKey16TombTable) GC(safeLSN uint64) int {
 	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
 		return 0
@@ -739,6 +755,113 @@ func (ts *tombstoneStore) AddSupersededAt(itemKey queue.ItemKey, maxDeadLSN, com
 	return nil
 }
 
+// EnsureSupersededCapacity pre-grows the coldSuperseded table so at least extra
+// new entries can be inserted without failing during an atomic apply phase.
+func (ts *tombstoneStore) EnsureSupersededCapacity(extra int) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.superseded.EnsureCapacity(extra)
+}
+
+// SupersedeItem replaces an ItemTombstone at or below maxSupersedeLSN with a
+// coldSuperseded watermark at the same LSN.  cold copies from before the
+// cancellation stay dead, and the new item is not blocked by IsItemCanceled.
+func (ts *tombstoneStore) SupersedeItem(itemKey queue.ItemKey, maxSupersedeLSN uint64) error {
+	if maxSupersedeLSN == 0 || !ts.HasAny() {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	cancelLSN, ok := ts.items.Get([16]byte(itemKey))
+	if !ok || cancelLSN > maxSupersedeLSN {
+		return nil
+	}
+	if cancelLSN > 0 {
+		if _, err := ts.superseded.Put([16]byte(itemKey), cancelLSN, cancelLSN); err != nil {
+			return err
+		}
+		ts.raiseMaxDeadLSN(cancelLSN)
+	}
+	ts.items.Delete([16]byte(itemKey))
+	ts.recomputeCount()
+	return nil
+}
+
+// IsBulkRuleCanceledAfter reports whether a BulkCancelRule matching
+// (groupScope, groupID) committed strictly after minCancelLSN cancels an item
+// with the given enqueueLSN.
+func (ts *tombstoneStore) IsBulkRuleCanceledAfter(groupScope [16]byte, groupID [16]byte, enqueueLSN, minCancelLSN uint64) bool {
+	if !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if len(ts.rules) == 0 {
+		return false
+	}
+	tsMS := coldqueue.GroupTimestampMS(groupID)
+	for i := range ts.rules {
+		r := &ts.rules[i]
+		if r.GroupScope == groupScope && r.CancelLSN > minCancelLSN && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+			return true
+		}
+	}
+	return false
+}
+
+// a zero epoch keeps older cold copies hidden after an accepted enqueue
+// reopens a group or pointer.  a later cancellation sets a new epoch.
+func (ts *tombstoneStore) blocksEnqueue(m *Mutation) bool {
+	if !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if _, ok := ts.items.Get(m.ItemIDHash); ok {
+		return true
+	}
+	if idx, ok := ts.groups.find(m.GroupID); ok && binary.LittleEndian.Uint64(ts.groups.tbl.slot(idx)[32:40]) != 0 {
+		return true
+	}
+	_, epoch, ok := ts.pointers.GetWithMeta(m.Pointer.PointerHash())
+	return ok && epoch != 0
+}
+
+func (ts *tombstoneStore) blocksMove(e *InProgEntry, target queue.PointerKey) bool {
+	if !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	_, epoch, ok := ts.pointers.GetWithMeta(target.PointerHash())
+	ts.mu.RUnlock()
+	return (ok && epoch != 0) || (target.Scope.L4 != e.Pointer.Scope.L4 &&
+		ts.IsBulkRuleCanceledAfter(target.Scope.L4, e.GroupID, e.EnqueueLSN, 0))
+}
+
+// reopen clears admission checks only after the replacement commits.  a
+// follower can still need the cancellation LSN to skip old cold items.
+func (ts *tombstoneStore) reopen(group *[16]byte, ptr coldqueue.PointerHash, through uint64) {
+	if through == 0 || !ts.HasAny() {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if group != nil {
+		if i, ok := ts.groups.find(*group); ok {
+			slot := ts.groups.tbl.slot(i)
+			if binary.LittleEndian.Uint64(slot[24:32]) <= through {
+				clear(slot[32:40])
+			}
+		}
+	}
+	if i, ok := ts.pointers.find(ptr); ok {
+		slot := ts.pointers.tbl.slot(i)
+		if binary.LittleEndian.Uint64(slot[24:32]) <= through {
+			clear(slot[32:40])
+		}
+	}
+}
+
 // IsGroupCanceled reports whether groupID is currently tombstoned.
 func (ts *tombstoneStore) IsGroupCanceled(groupID [16]byte) (uint64, bool) {
 	if !ts.HasAny() {
@@ -784,7 +907,7 @@ func (ts *tombstoneStore) IsSuperseded(itemKey queue.ItemKey, effectiveMutLSN ui
 	return ok && effectiveMutLSN <= sLSN
 }
 
-func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash queue.ItemKey, enqueueLSN uint64) bool {
+func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash queue.ItemKey, enqueueLSN, effectiveMutLSN uint64) bool {
 	// queue-generated finalize jobs F are immune to all cancellation tombstones
 	// (group, item, pointer, and bulk rules) even if F spills to cold.
 	if isFinalizeJob(0, queue.PointerKey{}, groupID, itemIDHash) {
@@ -796,14 +919,16 @@ func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash 
 	if cLSN, ok := ts.items.Get([16]byte(itemIDHash)); ok && enqueueLSN <= cLSN {
 		return true
 	}
-	if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && enqueueLSN <= cLSN {
+	// a move keeps the original item and group.  only the destination
+	// pointer and its bulk rules use the LSN of the newer copy.
+	if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && max(enqueueLSN, effectiveMutLSN) <= cLSN {
 		return true
 	}
 	if len(ts.rules) > 0 {
 		tsMS := coldqueue.GroupTimestampMS(groupID)
 		for i := range ts.rules {
 			r := &ts.rules[i]
-			if r.GroupScope == groupScope && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+			if r.GroupScope == groupScope && max(enqueueLSN, effectiveMutLSN) <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
 				return true
 			}
 		}
@@ -813,12 +938,12 @@ func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash 
 
 // IsColdItemCanceled checks all tombstone tables and BulkCancelRules for an
 // item popped from ColdQueueStore.
-func (ts *tombstoneStore) IsColdItemCanceled(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash queue.ItemKey, enqueueLSN uint64) bool {
+func (ts *tombstoneStore) IsColdItemCanceled(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash queue.ItemKey, enqueueLSN, effectiveMutLSN uint64) bool {
 	if !ts.HasAny() {
 		return false
 	}
 	ts.mu.RLock()
-	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemIDHash, enqueueLSN)
+	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemIDHash, enqueueLSN, effectiveMutLSN)
 	ts.mu.RUnlock()
 	return dead
 }
@@ -830,7 +955,7 @@ func (ts *tombstoneStore) IsColdItemDead(groupScope [16]byte, ptrHash coldqueue.
 		return false
 	}
 	ts.mu.RLock()
-	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemKey, enqueueLSN)
+	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemKey, enqueueLSN, effectiveMutLSN)
 	if !dead {
 		if sLSN, ok := ts.superseded.Get([16]byte(itemKey)); ok && effectiveMutLSN <= sLSN {
 			dead = true
@@ -861,7 +986,7 @@ func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqu
 			}
 		}
 		if !dead {
-			if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+			if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && cLSN <= maxTombLSN && max(enqueueLSN, effectiveMutLSN) <= cLSN {
 				dead = true
 			}
 		}
@@ -869,7 +994,7 @@ func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqu
 			tsMS := coldqueue.GroupTimestampMS(groupID)
 			for i := range ts.rules {
 				r := &ts.rules[i]
-				if r.GroupScope == groupScope && r.CancelLSN <= maxTombLSN && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+				if r.GroupScope == groupScope && r.CancelLSN <= maxTombLSN && max(enqueueLSN, effectiveMutLSN) <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
 					dead = true
 					break
 				}

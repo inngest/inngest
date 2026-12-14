@@ -2,6 +2,7 @@ package coldqueue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,15 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
+
+// ErrInstallMarkerIndeterminate is wrapped by WriteInstallMarker and
+// WriteQuarantineMarker when the marker's on-disk presence cannot be ruled out
+// after a failure (listing failed before open, the marker already existed
+// before a failed rewrite, or cleanup removal / SyncDir failed after a failed
+// write/fdatasync/close/syncdir). Callers must keep the shard fenced in
+// NeedsCatchup without releasing its shared WAL floor until a clean snapshot
+// install or durable marker write resolves the state.
+var ErrInstallMarkerIndeterminate = errors.New("coldqueue: install marker state indeterminate")
 
 // SnapshotEngineTag returns the coldqueue catchup snapshot format identifier.
 func (s *ODirectFIFOWheelStore) SnapshotEngineTag() string {
@@ -117,6 +127,9 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
 	s.mu.Lock()
 	s.endOffLockIOLocked()
 	if err != nil {
+		if errors.Is(err, ErrInstallMarkerIndeterminate) && !s.closed {
+			s.needsCatchup = true
+		}
 		s.mu.Unlock()
 		return err
 	}
@@ -130,46 +143,51 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
 }
 
 func (s *ODirectFIFOWheelStore) writeMarkerFile(fileName, kind string) error {
-	existed := true
-	if names, err := s.fs.List(); err == nil {
-		existed = false
-		for _, n := range names {
-			if n == fileName {
-				existed = true
-				break
-			}
+	names, listErr := s.fs.List()
+	if listErr != nil {
+		return fmt.Errorf("coldqueue: list dir before %s marker (%w): %w", kind, ErrInstallMarkerIndeterminate, listErr)
+	}
+	existed := false
+	for _, n := range names {
+		if n == fileName {
+			existed = true
+			break
 		}
 	}
-	cleanup := func() {
+	cleanup := func(op string, opErr error) error {
 		if existed {
-			return
+			return fmt.Errorf("coldqueue: %s %s marker (%w): %w", op, kind, ErrInstallMarkerIndeterminate, opErr)
 		}
-		_ = removeFileIgnoreNotExist(s.fs, fileName)
-		_ = s.io.SyncDir(s.fs)
+		if rmErr := removeFileIgnoreNotExist(s.fs, fileName); rmErr != nil {
+			return fmt.Errorf("coldqueue: %s %s marker (%w): %w (cleanup remove: %w)", op, kind, ErrInstallMarkerIndeterminate, opErr, rmErr)
+		}
+		if syncErr := s.io.SyncDir(s.fs); syncErr != nil {
+			return fmt.Errorf("coldqueue: %s %s marker (%w): %w (cleanup syncdir: %w)", op, kind, ErrInstallMarkerIndeterminate, opErr, syncErr)
+		}
+		return fmt.Errorf("coldqueue: %s %s marker: %w", op, kind, opErr)
 	}
 
 	f, err := s.fs.Open(fileName)
 	if err != nil {
+		if existed {
+			return fmt.Errorf("coldqueue: open %s marker (%w): %w", kind, ErrInstallMarkerIndeterminate, err)
+		}
 		return fmt.Errorf("coldqueue: open %s marker: %w", kind, err)
 	}
 	page := encodeInstallMarkerPage()
 	if err := s.pwriteFull(f, page[:], 0); err != nil {
 		_ = f.Close()
-		cleanup()
-		return fmt.Errorf("coldqueue: write %s marker: %w", kind, err)
+		return cleanup("write", err)
 	}
 	if err := s.io.Fdatasync(f); err != nil {
 		_ = f.Close()
-		cleanup()
-		return fmt.Errorf("coldqueue: fdatasync %s marker: %w", kind, err)
+		return cleanup("fdatasync", err)
 	}
 	if err := f.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("coldqueue: close %s marker: %w", kind, err)
+		return cleanup("close", err)
 	}
 	if err := s.io.SyncDir(s.fs); err != nil {
-		cleanup()
-		return fmt.Errorf("coldqueue: syncdir %s marker: %w", kind, err)
+		return cleanup("syncdir", err)
 	}
 	return nil
 }

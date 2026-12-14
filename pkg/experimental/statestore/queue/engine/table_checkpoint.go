@@ -1023,6 +1023,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	r := t.overlayHead
 	t.overlayHead = nil
 	t.overlayTail = nil
+	t.pendingCancels = nil
 	t.qmu.Unlock()
 	for r != nil {
 		next := r.next

@@ -1047,6 +1047,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 			}
 		}
 	}
+	var supersededItemIndices []int
 	if logicalErr == nil {
 		for i := range succs {
 			s := &succs[i]
@@ -1055,16 +1056,23 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 				logicalErr = queue.ErrIdempotentDuplicate
 				break
 			}
+			if s.DropCanceled {
+				logicalErr = queue.ErrCanceled
+				break
+			}
 			if t.tombstones.HasAny() {
-				if _, ok := t.tombstones.IsGroupCanceled(s.GroupID); ok {
+				if cLSN, ok := t.tombstones.IsGroupCanceled(s.GroupID); ok && cLSN > s.SupersedeTombstoneLSN {
 					logicalErr = queue.ErrCanceled
 					break
 				}
-				if _, ok := t.tombstones.IsItemCanceled(s.ItemIDHash); ok {
-					logicalErr = queue.ErrCanceled
-					break
+				if cLSN, ok := t.tombstones.IsItemCanceled(s.ItemIDHash); ok {
+					if cLSN > s.SupersedeTombstoneLSN {
+						logicalErr = queue.ErrCanceled
+						break
+					}
+					supersededItemIndices = append(supersededItemIndices, i)
 				}
-				if _, ok := t.tombstones.IsPointerCanceled(s.Pointer.PointerHash()); ok {
+				if cLSN, ok := t.tombstones.IsPointerCanceled(s.Pointer.PointerHash()); ok && cLSN > s.SupersedeTombstoneLSN {
 					logicalErr = queue.ErrCanceled
 					break
 				}
@@ -1085,6 +1093,9 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		t.trackerMu.Lock()
 		trackerGrowErr = t.tracker.EnsureCapacity(growBy)
 		t.trackerMu.Unlock()
+		if trackerGrowErr == nil && len(supersededItemIndices) > 0 {
+			trackerGrowErr = t.tombstones.EnsureSupersededCapacity(len(supersededItemIndices))
+		}
 	}
 	if logicalErr != nil {
 		if out != nil {
@@ -1155,6 +1166,10 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	for i := range prioMuts {
 		t.applySetScopePriorityLocked(&prioMuts[i])
 	}
+	for _, idx := range supersededItemIndices {
+		s := &succs[idx]
+		t.supersedeItemTombLocked(s.ItemIDHash, s.SupersedeTombstoneLSN)
+	}
 	for i := range succs {
 		obsHash, obsSample := rec.enqueueObsAt(i)
 		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample, coldCache)
@@ -1190,6 +1205,16 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	}
 	ackSt.mu.Unlock()
 	return nil
+}
+
+// supersedeItemTombLocked replaces the item tombstone of an accepted enqueue.
+// the caller reserved the superseded table capacity, so only a closed table
+// fails here.  a failure keeps a tombstone that other replicas removed, so it
+// marks the shard unhealthy and stops 0x13 checkpoints.
+func (t *Table) supersedeItemTombLocked(key queue.ItemKey, through uint64) {
+	if err := t.tombstones.SupersedeItem(key, through); err != nil {
+		t.recordColdIdxFatalErr(fmt.Errorf("statestore/queue: replace item tombstone %x at LSN %d: %w", key, through, err))
+	}
 }
 
 func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h ArenaHandle, encLen uint32, obsRawKeyHash uint64, obsKeySample []byte, coldCache *applyColdCache) {
@@ -1264,6 +1289,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 		t.trackerMu.Unlock()
 		t.updatePointerReadinessLocked(ps, &events)
 	}
+	t.tombstones.reopen(&m.GroupID, m.Pointer.PointerHash(), m.SupersedeTombstoneLSN)
 	if obsRawKeyHash != 0 {
 		ps.observeRawKeyLocked(obsRawKeyHash, obsKeySample)
 	}
@@ -1438,22 +1464,33 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		return nil
 	}
+	if m.DropCanceled {
+		st.mu.Unlock()
+		if out != nil {
+			out.err = queue.ErrCanceled
+		}
+		return nil
+	}
+	supersedeItemTomb := false
 	if t.tombstones.HasAny() {
-		if _, ok := t.tombstones.IsGroupCanceled(m.GroupID); ok {
+		if cLSN, ok := t.tombstones.IsGroupCanceled(m.GroupID); ok && cLSN > m.SupersedeTombstoneLSN {
 			st.mu.Unlock()
 			if out != nil {
 				out.err = queue.ErrCanceled
 			}
 			return nil
 		}
-		if _, ok := t.tombstones.IsItemCanceled(m.ItemIDHash); ok {
-			st.mu.Unlock()
-			if out != nil {
-				out.err = queue.ErrCanceled
+		if cLSN, ok := t.tombstones.IsItemCanceled(m.ItemIDHash); ok {
+			if cLSN > m.SupersedeTombstoneLSN {
+				st.mu.Unlock()
+				if out != nil {
+					out.err = queue.ErrCanceled
+				}
+				return nil
 			}
-			return nil
+			supersedeItemTomb = true
 		}
-		if _, ok := t.tombstones.IsPointerCanceled(m.Pointer.PointerHash()); ok {
+		if cLSN, ok := t.tombstones.IsPointerCanceled(m.Pointer.PointerHash()); ok && cLSN > m.SupersedeTombstoneLSN {
 			st.mu.Unlock()
 			if out != nil {
 				out.err = queue.ErrCanceled
@@ -1492,6 +1529,15 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		return err
 	}
 	t.trackerMu.Unlock()
+	if supersedeItemTomb {
+		if err := t.tombstones.EnsureSupersededCapacity(1); err != nil {
+			st.mu.Unlock()
+			if out != nil {
+				out.err = err
+			}
+			return err
+		}
+	}
 
 	h, encLen, err := t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
 	if err != nil {
@@ -1579,6 +1625,10 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			t.applySetScopePriorityLocked(prioMut)
 		}
 		t.updatePointerReadinessLocked(ps, &events)
+	}
+	t.tombstones.reopen(&m.GroupID, m.Pointer.PointerHash(), m.SupersedeTombstoneLSN)
+	if supersedeItemTomb {
+		t.supersedeItemTombLocked(m.ItemIDHash, m.SupersedeTombstoneLSN)
 	}
 	if obsRawKeyHash != 0 {
 		ps.observeRawKeyLocked(obsRawKeyHash, obsKeySample)

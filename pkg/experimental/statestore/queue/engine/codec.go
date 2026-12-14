@@ -25,6 +25,7 @@ const (
 	mutFlagEnqueueHasAttempt      uint8 = 1 << 0
 	mutFlagEnqueueHasSingletonKey uint8 = 1 << 1
 	mutFlagEnqueueTrackSingleton  uint8 = 1 << 2
+	mutFlagEnqueueCanceled        uint8 = 1 << 3
 
 	// OpReleaseSingleton-specific flag.
 	mutFlagReleaseHasExpected uint8 = 1 << 0
@@ -38,6 +39,13 @@ const (
 	mutFlagHasExpectedExpiry       uint8  = 1 << 1
 	mutFlagHasExpectedLeaseVersion uint8  = 1 << 5
 	mutFlagRequeueHasAttempt       uint16 = 1 << 8
+	mutFlagRequeueHasSupersedeLSN  uint16 = 1 << 9
+	mutFlagRequeueDropCanceled     uint16 = 1 << 10
+
+	// opEnqueueSupersedeLSNOffset is the byte offset of SupersedeTombstoneLSN
+	// in an encoded OpEnqueue mutation.  the fields before it are op(1),
+	// ptr(PointerKeyWireLen), groupID(16), itemHash(16), atMS(8) and nowMS(8).
+	opEnqueueSupersedeLSNOffset = 1 + queue.PointerKeyWireLen + 16 + 16 + 8 + 8
 
 	// OpUnparkBucket-specific flag reusing bit 0 (unused by OpUnparkBucket).
 	mutFlagConditionalOnExpiry uint8 = 1 << 0
@@ -62,10 +70,10 @@ const (
 func mutationWireLen(m *Mutation) int {
 	switch m.Op {
 	case OpEnqueue:
-		// op(1) + ptr(84) + groupID(16) + itemHash(16) + atMS(8) + nowMS(8) + flags(2) + bits(1)
+		// op(1) + ptr(84) + groupID(16) + itemHash(16) + atMS(8) + nowMS(8) + supersedeTombLSN(8) + flags(2) + bits(1)
 		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl
 		// + [attempt(4) if Attempt != 0] + [singletonKeyHash(16) if HasSingletonKey]
-		n := 1 + queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
+		n := 1 + queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
 		if m.Attempt != 0 {
 			n += 4
 		}
@@ -125,6 +133,9 @@ func mutationWireLen(m *Mutation) int {
 		}
 		if m.HasAttempt {
 			n += 4
+		}
+		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
+			n += 8
 		}
 		return n
 	case OpCancelGroup:
@@ -218,6 +229,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
+		dst = binary.LittleEndian.AppendUint64(dst, m.SupersedeTombstoneLSN)
 		dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
 		var enqBits uint8
 		if m.Sequential {
@@ -231,6 +243,9 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		}
 		if m.TrackSingleton {
 			enqBits |= mutFlagEnqueueTrackSingleton
+		}
+		if m.DropCanceled {
+			enqBits |= mutFlagEnqueueCanceled
 		}
 		dst = append(dst, enqBits)
 		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.ItemID)))
@@ -353,6 +368,12 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		if m.HasAttempt {
 			bits |= mutFlagRequeueHasAttempt
 		}
+		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
+			bits |= mutFlagRequeueHasSupersedeLSN
+		}
+		if m.DropCanceled {
+			bits |= mutFlagRequeueDropCanceled
+		}
 		dst = binary.LittleEndian.AppendUint16(dst, bits)
 		if m.HasPointer {
 			m.Pointer.EncodeCanonical(&ptrBuf)
@@ -373,6 +394,9 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		}
 		if m.HasAttempt {
 			dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
+		}
+		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
+			dst = binary.LittleEndian.AppendUint64(dst, m.SupersedeTombstoneLSN)
 		}
 	case OpCancelGroup:
 		dst = append(dst, m.GroupID[:]...)
@@ -505,6 +529,27 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 	return dst
 }
 
+// patchEnqueueDecision updates only the fixed fields so the queue order
+// lock need not cover the copy of the payload.
+func patchEnqueueDecision(payload []byte, opOff int, through uint64, canceled bool) {
+	pos := opOff + opEnqueueSupersedeLSNOffset
+	binary.LittleEndian.PutUint64(payload[pos:pos+8], through)
+	if canceled {
+		payload[pos+8+2] |= mutFlagEnqueueCanceled
+	}
+}
+
+// patchMoveDecision requires one OpRequeue with a pointer.  the last eight
+// bytes hold the LSN even when the destination has no tombstone.
+func patchMoveDecision(payload []byte, through uint64, canceled bool) {
+	const flags = 1 + 16 + 8 + 8 + 8
+	binary.LittleEndian.PutUint64(payload[len(payload)-8:], through)
+	if canceled {
+		bits := binary.LittleEndian.Uint16(payload[flags:])
+		binary.LittleEndian.PutUint16(payload[flags:], bits|mutFlagRequeueDropCanceled)
+	}
+}
+
 // DecodeMutations decodes one WAL payload into dst with zero heap allocations
 // when dst has room. Returned byte slices reference payload directly.
 func DecodeMutations(dst []Mutation, payload []byte) ([]Mutation, error) {
@@ -532,7 +577,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 	off := 1
 	switch m.Op {
 	case OpEnqueue:
-		const fixed = queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 2 + 1 + 2
+		const fixed = queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 8 + 2 + 1 + 2
 		if len(p)-off < fixed {
 			return 0, false
 		}
@@ -546,17 +591,20 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
 		off += 8
+		m.SupersedeTombstoneLSN = binary.LittleEndian.Uint64(p[off:])
+		off += 8
 		m.Flags = binary.LittleEndian.Uint16(p[off:])
 		off += 2
 		enqBits := p[off]
 		off++
-		if enqBits&^(mutFlagSequential|mutFlagEnqueueHasAttempt|mutFlagEnqueueHasSingletonKey|mutFlagEnqueueTrackSingleton) != 0 {
+		if enqBits&^(mutFlagSequential|mutFlagEnqueueHasAttempt|mutFlagEnqueueHasSingletonKey|mutFlagEnqueueTrackSingleton|mutFlagEnqueueCanceled) != 0 {
 			return 0, false
 		}
 		m.Sequential = enqBits&mutFlagSequential != 0
 		hasAttempt := enqBits&mutFlagEnqueueHasAttempt != 0
 		m.HasSingletonKey = enqBits&mutFlagEnqueueHasSingletonKey != 0
 		m.TrackSingleton = enqBits&mutFlagEnqueueTrackSingleton != 0
+		m.DropCanceled = enqBits&mutFlagEnqueueCanceled != 0
 
 		idLen := int(binary.LittleEndian.Uint16(p[off:]))
 		off += 2
@@ -795,7 +843,8 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		bits := binary.LittleEndian.Uint16(p[off:])
 		off += 2
-		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagProvisionalExpiry|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) | mutFlagRequeueHasAttempt
+		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagProvisionalExpiry|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) |
+			mutFlagRequeueHasAttempt | mutFlagRequeueHasSupersedeLSN | mutFlagRequeueDropCanceled
 		if bits&^allowedRequeueBits != 0 {
 			return 0, false
 		}
@@ -808,6 +857,8 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		hasExpectedExpiry := bits&uint16(mutFlagHasExpectedExpiry) != 0
 		m.HasExpectedLeaseVersion = bits&uint16(mutFlagHasExpectedLeaseVersion) != 0
 		m.HasAttempt = bits&mutFlagRequeueHasAttempt != 0
+		hasSupersedeLSN := bits&mutFlagRequeueHasSupersedeLSN != 0
+		m.DropCanceled = bits&mutFlagRequeueDropCanceled != 0
 		if m.HasPointer {
 			if len(p)-off < queue.PointerKeyWireLen {
 				return 0, false
@@ -856,6 +907,13 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 			}
 			m.Attempt = binary.LittleEndian.Uint32(p[off:])
 			off += 4
+		}
+		if hasSupersedeLSN {
+			if len(p)-off < 8 {
+				return 0, false
+			}
+			m.SupersedeTombstoneLSN = binary.LittleEndian.Uint64(p[off:])
+			off += 8
 		}
 		return off, true
 

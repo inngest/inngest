@@ -1752,7 +1752,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 							// re-append, coldOpDropPtr will drop the FIFO
 							// without decrementing coldCount; avoid inflating
 							// coldCount for that case.
-							if ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN {
+							if ptrCanceled && coldItemMutLSN(ci) <= ptrCancelLSN {
 								continue
 							}
 						}

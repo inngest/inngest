@@ -604,7 +604,7 @@ func (t *Table) jobInMemoryLive(key queue.ItemKey) bool {
 		if !ok {
 			return true
 		}
-		return !t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, key, ref.EnqueueLSN)
+		return !t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, key, ref.EnqueueLSN, ref.mutLSN())
 	}
 	if inTransit {
 		return !t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, key, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item))
@@ -1646,7 +1646,7 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 		if !ok || ptr.Scope.L4 != l4 || queue.IsFinalizePointer(ptr) {
 			continue
 		}
-		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN) {
+		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN, ref.mutLSN()) {
 			continue
 		}
 		live = append(live, reconcileAdd{
@@ -2157,7 +2157,7 @@ func (t *Table) liveRunJobs(groupID [16]byte, l4 [16]byte) (map[queue.ItemKey]st
 		if !ok || ptr.Scope.L4 != l4 || queue.IsFinalizePointer(ptr) {
 			continue
 		}
-		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN) {
+		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN, ref.mutLSN()) {
 			continue
 		}
 		out[ref.ItemIDHash] = struct{}{}

@@ -958,9 +958,8 @@ func (s *selectiveQuarSizeVFS) Stat(name string) (vfs.FileInfo, error) {
 }
 
 // ============================================================================
-// 10. Transient ColdIndex GetItem error inside Apply retries without
-//          permanently fencing or poisoning UnhealthyError, while persistent
-//          failures still escalate to fatal after bounded retries.
+// 10. a transient ColdIndex GetItem error inside Apply is retried.  it does
+//     not fence the shard or set UnhealthyError, also after many failures.
 // ============================================================================
 
 type transientGetItemColdIndex struct {
@@ -997,7 +996,7 @@ func TestAuditWave2_F1_TransientColdIdxReadInApplyRetriesWithoutFatalFence(t *te
 
 	idx := &transientGetItemColdIndex{
 		ColdIndex: NewMemColdIndex(),
-		err:       errors.New("transient pebble read hiccup"),
+		err:       ErrColdIndexDraining,
 	}
 
 	sh, err := OpenShard(ctx, ShardOptions{
@@ -1081,6 +1080,9 @@ func TestAuditWave2_F1_TransientColdIdxReadInApplyRetriesWithoutFatalFence(t *te
 			t.Fatalf("transient coldIdx GetItem error poisoned UnhealthyError: %v", uerr)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if remaining := idx.failRemaining.Load(); remaining >= 0 {
+		t.Fatalf("expected both cold reads to fail and a retry to succeed, remaining %d", remaining)
 	}
 	if sh.AppliedLSN() != 2 {
 		t.Fatalf("AppliedLSN = %d, want 2 (applier did not recover from transient coldIdx read error)", sh.AppliedLSN())

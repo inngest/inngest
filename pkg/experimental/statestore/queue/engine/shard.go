@@ -217,6 +217,9 @@ type Shard struct {
 	installing       atomic.Bool
 	closing          atomic.Bool
 	closed           atomic.Bool
+	// applyStalled is true while the background applier is stalled on
+	// transient cold index read errors.  runApplier clears it on exit.
+	applyStalled atomic.Bool
 }
 
 var _ Log = (*Shard)(nil)
@@ -2156,14 +2159,28 @@ func (s *Shard) WipeForInstall() error {
 	s.pauseAndDrainApply()
 	defer s.resumeApply()
 
+	var markerErr error
 	if s.cold != nil {
-		if err := s.cold.WriteInstallMarker(); err != nil {
-			return err
+		markerErr = s.cold.WriteInstallMarker()
+		if markerErr != nil && !errors.Is(markerErr, coldqueue.ErrInstallMarkerIndeterminate) {
+			return markerErr
 		}
+	}
+	// Unfence can run while the cold store writes the marker.  keep the
+	// shard fenced if the next process can find the marker and wipe the table.
+	s.unfenceMu.Lock()
+	s.needsCatchup.Store(true)
+	s.fenced.Store(true)
+	if !s.fenceChClosed {
+		close(s.fenceCh)
+		s.fenceChClosed = true
+	}
+	s.unfenceMu.Unlock()
+	if markerErr != nil {
+		return markerErr
 	}
 	s.resetGen.Add(1)
 	s.clearHealthErrors()
-	s.needsCatchup.Store(true)
 	s.installing.Store(true)
 
 	if s.cold != nil {

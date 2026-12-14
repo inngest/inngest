@@ -50,7 +50,7 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	for _, ex := range expired {
 		canceled := false
 		if t.tombstones.HasAny() && !queue.IsFinalizePointer(ex.Pointer) && !queue.IsFinalizeItemKey(ex.GroupID, ex.ItemIDHash) {
-			canceled = t.tombstones.IsColdItemCanceled(ex.Pointer.Scope.L4, ex.Pointer.PointerHash(), ex.GroupID, ex.ItemIDHash, ex.EnqueueLSN)
+			canceled = t.tombstones.IsColdItemCanceled(ex.Pointer.Scope.L4, ex.Pointer.PointerHash(), ex.GroupID, ex.ItemIDHash, ex.EnqueueLSN, ex.LastMutLSN)
 		}
 		if canceled {
 			muts = append(muts, Mutation{
