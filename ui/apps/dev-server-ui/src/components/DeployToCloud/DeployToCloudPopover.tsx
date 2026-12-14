@@ -130,10 +130,10 @@ export function DeployToCloudPopover() {
             .
           </p>
           <Command onCopied={() => track('deploy_copied')} />
-          <p>
+          <p className="text-sm">
             Your app will appear in Apps on Inngest Cloud. New to Inngest Cloud?{' '}
             <Link
-              className="inline text-xs"
+              className="inline text-sm"
               href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
               onClick={() => track('signup_clicked')}
             >
@@ -143,7 +143,7 @@ export function DeployToCloudPopover() {
         </div>
         <div className="border-subtle border-t px-4 pt-3">
           <Link
-            className="inline text-xs"
+            className="inline text-sm"
             href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"
             onClick={() => track('hosting_options_clicked')}
           >
