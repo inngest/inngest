@@ -102,14 +102,7 @@ function extendedTracesTooltip(reason?: number | null): React.ReactNode {
   return reason != null ? <FeatureReadinessTooltip kind="extendedTraces" /> : null;
 }
 
-export function AppCardContent({
-  url,
-  app,
-  pill,
-  subtitleBadge,
-  actions,
-  workerCounter,
-}: CardContentProps) {
+export function AppCardContent({ url, app, pill, subtitleBadge, actions, workerCounter }: CardContentProps) {
   const Wrapper = url ? 'a' : 'div';
   const aiMetadataReason = app.sdkFeatureReadiness?.aiMetadataExtraction?.reason;
   const extendedTracesReason = app.sdkFeatureReadiness?.extendedTraces?.reason;
@@ -216,7 +209,7 @@ export function AppCardFooter({ kind, headerTitle, headerSecondaryCTA, content }
                     <RiArrowDownSLine
                       className={cn(
                         'transform-90 transition-transform duration-500 group-data-[state=open]:-rotate-180',
-                        kindStyles[kind].text
+                        kindStyles[kind].text,
                       )}
                     />
                   }

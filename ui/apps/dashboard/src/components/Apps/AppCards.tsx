@@ -79,9 +79,7 @@ export default function AppCards({
                 })}
                 app={app}
                 subtitleBadge={
-                  app.isDeployedOnInngest ? (
-                    <ComputeDeploymentPill />
-                  ) : undefined
+                  app.isDeployedOnInngest ? <ComputeDeploymentPill /> : undefined
                 }
                 pill={
                   status && !isSyncStatusHiddenOnAppCard(app.status) ? (
