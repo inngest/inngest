@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
+
+// ErrDisabled indicates the ClickHouse backend is permanently unavailable for
+// the remainder of the process lifetime (e.g. a managed local subprocess exited
+// unexpectedly).
+var ErrDisabled = errors.New("clickhouse: dual-write permanently disabled")
 
 const (
 	insertSpansSQL = "INSERT INTO run_trace_spans (account_id, env_id, run_id, run_queued_at, app_id, function_id, trace_id, span_id, parent_span_id, name, start_time, end_time, attributes, input, output, error)"
@@ -20,7 +27,10 @@ const (
 	insertEventsSQL = "INSERT INTO events (internal_id, account_id, workspace_id, ingest_source, ingest_source_id, received_at, event_id, event_name, event_data, event_user_encrypted, event_v, event_ts, metadata)"
 )
 
-var _ tracingv3.Inserter = (*ClickHouseInserter)(nil)
+var (
+	_ tracingv3.Inserter             = (*ClickHouseInserter)(nil)
+	_ tracingv3.FlushErrorClassifier = (*ClickHouseInserter)(nil)
+)
 
 // InserterOption configures a ClickHouseInserter.
 type InserterOption func(*ClickHouseInserter)
@@ -41,6 +51,15 @@ func WithCloseFunc(fn func() error) InserterOption {
 	}
 }
 
+// WithAliveCheck registers a liveness probe (e.g. driver.Handle.Alive) so
+// IsDisabledFlushError can detect when a managed local ClickHouse subprocess
+// has died permanently instead of warning on every subsequent flush.
+func WithAliveCheck(fn func() bool) InserterOption {
+	return func(i *ClickHouseInserter) {
+		i.aliveFn = fn
+	}
+}
+
 // ClickHouseInserter persists batches of trace v3 spans, events, and run
 // metadata to ClickHouse via clickhouse-go/v2 native batches. It is safe for
 // concurrent use across methods.
@@ -48,6 +67,7 @@ type ClickHouseInserter struct {
 	conn        driver.Conn
 	asyncInsert bool
 	closeFn     func() error
+	aliveFn     func() bool
 }
 
 // NewClickHouseInserter constructs a ClickHouseInserter writing to conn.
@@ -257,4 +277,71 @@ func intPtrToInt32Ptr(v *int) *int32 {
 	}
 	n := int32(*v)
 	return &n
+}
+
+// IsDisabledFlushError implements tracingv3.FlushErrorClassifier.
+func (i *ClickHouseInserter) IsDisabledFlushError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDisabled) {
+		return true
+	}
+	return i.aliveFn != nil && !i.aliveFn()
+}
+
+// IsRetryableFlushError implements tracingv3.FlushErrorClassifier.
+//
+// Plain MergeTree tables (run_trace_spans, run_metadata) do not deduplicate on
+// write, so only failures that definitely occurred before the server committed
+// a part are retried:
+//   - local pool wait timeout (clickhouse.ErrAcquireConnTimeout)
+//   - pre-send TCP dial errors (*net.OpError with Op == "dial")
+//   - structured *clickhouse.Exception codes where ClickHouse explicitly
+//     rejected the INSERT pre-commit due to transient overload, merge backlog,
+//     or Keeper/replica failover.
+//
+// Ambiguous failures (post-send EOF/reset, context timeouts, code 319
+// UNKNOWN_STATUS_OF_INSERT) and deterministic errors (syntax/type/schema,
+// RBAC 497, readonly 164, auth 516) are never retried.
+func (i *ClickHouseInserter) IsRetryableFlushError(err error) bool {
+	if err == nil || i.IsDisabledFlushError(err) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, clickhouse.ErrAcquireConnTimeout) {
+		return true
+	}
+	var netErr *net.OpError
+	if errors.As(err, &netErr) && netErr.Op == "dial" {
+		return true
+	}
+	var chErr *clickhouse.Exception
+	if errors.As(err, &chErr) {
+		return isRetryableClickHouseCode(chErr.Code)
+	}
+	return false
+}
+
+// isRetryableClickHouseCode reports whether a ClickHouse server exception code
+// represents a transient pre-commit rejection safe to retry.
+func isRetryableClickHouseCode(code int32) bool {
+	switch code {
+	case 173, // CANNOT_ALLOCATE_MEMORY
+		202, // TOO_MANY_SIMULTANEOUS_QUERIES
+		225, // NO_ZOOKEEPER
+		236, // ABORTED
+		241, // MEMORY_LIMIT_EXCEEDED
+		242, // TABLE_IS_READ_ONLY (transient replica/Keeper failover)
+		252, // TOO_MANY_PARTS
+		285, // TOO_FEW_LIVE_REPLICAS
+		369, // ALL_CONNECTION_TRIES_FAILED
+		439, // CANNOT_SCHEDULE_TASK
+		999: // KEEPER_EXCEPTION
+		return true
+	default:
+		return false
+	}
 }

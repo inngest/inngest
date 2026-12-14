@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/google/uuid"
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
+	v3listener "github.com/inngest/inngest/pkg/tracing/v3/listener"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -692,4 +696,119 @@ func TestClickHouseInserter_Concurrent(t *testing.T) {
 	}
 	wg.Wait()
 	require.Len(t, conn.batches, 24)
+}
+
+func TestClickHouseInserter_FlushErrorClassification(t *testing.T) {
+	ins := NewClickHouseInserter(&mockConn{})
+
+	cases := []struct {
+		name      string
+		err       error
+		retryable bool
+		disabled  bool
+	}{
+		{"nil", nil, false, false},
+		{"too many parts (252)", fmt.Errorf("send batch: %w", &clickhouse.Exception{Code: 252, Name: "TOO_MANY_PARTS"}), true, false},
+		{"too many queries (202)", &clickhouse.Exception{Code: 202, Name: "TOO_MANY_SIMULTANEOUS_QUERIES"}, true, false},
+		{"memory limit (241)", &clickhouse.Exception{Code: 241, Name: "MEMORY_LIMIT_EXCEEDED"}, true, false},
+		{"replica read only (242)", &clickhouse.Exception{Code: 242, Name: "TABLE_IS_READ_ONLY"}, true, false},
+		{"keeper exception (999)", &clickhouse.Exception{Code: 999, Name: "KEEPER_EXCEPTION"}, true, false},
+		{"cannot schedule task (439)", &clickhouse.Exception{Code: 439, Name: "CANNOT_SCHEDULE_TASK"}, true, false},
+		{"acquire conn timeout", fmt.Errorf("prepare batch: %w", clickhouse.ErrAcquireConnTimeout), true, false},
+		{"pre-send dial error", fmt.Errorf("prepare batch: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), true, false},
+		// Ambiguous or permanent errors must NOT retry.
+		{"unknown status of insert (319)", &clickhouse.Exception{Code: 319, Name: "UNKNOWN_STATUS_OF_INSERT"}, false, false},
+		{"server timeout (159)", &clickhouse.Exception{Code: 159, Name: "TIMEOUT_EXCEEDED"}, false, false},
+		{"access denied (497)", &clickhouse.Exception{Code: 497, Name: "ACCESS_DENIED"}, false, false},
+		{"readonly (164)", &clickhouse.Exception{Code: 164, Name: "READONLY"}, false, false},
+		{"auth failed (516)", &clickhouse.Exception{Code: 516, Name: "AUTHENTICATION_FAILED"}, false, false},
+		{"unknown table (60)", &clickhouse.Exception{Code: 60, Name: "UNKNOWN_TABLE"}, false, false},
+		{"post-send read reset", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, false, false},
+		{"post-send write broken pipe", &net.OpError{Op: "write", Net: "tcp", Err: errors.New("broken pipe")}, false, false},
+		{"context deadline exceeded", context.DeadlineExceeded, false, false},
+		{"context canceled", context.Canceled, false, false},
+		{"explicit disabled", ErrDisabled, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.retryable, ins.IsRetryableFlushError(tc.err))
+			require.Equal(t, tc.disabled, ins.IsDisabledFlushError(tc.err))
+		})
+	}
+
+	t.Run("alive check marks dead subprocess as disabled and non-retryable", func(t *testing.T) {
+		var alive atomic.Bool
+		alive.Store(true)
+		insAlive := NewClickHouseInserter(&mockConn{}, WithAliveCheck(alive.Load))
+		transient := &clickhouse.Exception{Code: 252, Name: "TOO_MANY_PARTS"}
+
+		require.True(t, insAlive.IsRetryableFlushError(transient))
+		require.False(t, insAlive.IsDisabledFlushError(transient))
+
+		alive.Store(false)
+		require.True(t, insAlive.IsDisabledFlushError(transient))
+		require.False(t, insAlive.IsRetryableFlushError(transient))
+	})
+}
+
+type flakyCHConn struct {
+	mockConn
+	mu        sync.Mutex
+	sendErrs  []error
+	calls     atomic.Int64
+	sentCount atomic.Int64
+}
+
+type flakyCHBatch struct {
+	*mockBatch
+	sentCount *atomic.Int64
+}
+
+func (b *flakyCHBatch) Send() error {
+	if err := b.mockBatch.Send(); err != nil {
+		return err
+	}
+	b.sentCount.Add(1)
+	return nil
+}
+
+func (f *flakyCHConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (driver.Batch, error) {
+	f.calls.Add(1)
+	f.mu.Lock()
+	var sendErr error
+	if len(f.sendErrs) > 0 {
+		sendErr, f.sendErrs = f.sendErrs[0], f.sendErrs[1:]
+	}
+	f.mu.Unlock()
+	b := &recordedBatch{ctx: ctx, query: query, sendErr: sendErr}
+	return &flakyCHBatch{mockBatch: &mockBatch{rec: b}, sentCount: &f.sentCount}, nil
+}
+
+func TestClickHouseInserter_BatchingSinkRetriesTransientError(t *testing.T) {
+	conn := &flakyCHConn{
+		sendErrs: []error{
+			&clickhouse.Exception{Code: 252, Name: "TOO_MANY_PARTS"},
+			&clickhouse.Exception{Code: 202, Name: "TOO_MANY_SIMULTANEOUS_QUERIES"},
+		},
+	}
+	ins := NewClickHouseInserter(conn)
+	sink := v3listener.NewBatchingSink(
+		ins,
+		v3listener.WithBackendName("clickhouse"),
+		v3listener.WithBatchMaxSize(1),
+		v3listener.WithBatchInterval(time.Hour),
+		v3listener.WithRetryBounds(5, 5*time.Millisecond, 10*time.Millisecond),
+	)
+	t.Cleanup(func() { _ = sink.Close(context.Background()) })
+
+	sink.SendEvent(context.Background(), tracingv3.Event{
+		InternalID: ulid.Make(),
+		EventName:  "ch/retried",
+	})
+
+	require.Eventually(t, func() bool {
+		return conn.sentCount.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(3), conn.calls.Load())
 }
