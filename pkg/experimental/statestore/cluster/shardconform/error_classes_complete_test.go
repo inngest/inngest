@@ -11,6 +11,14 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 // ErrorClass is one of the three error classes in the "Error classes" section
@@ -34,9 +42,10 @@ func (c ErrorClass) valid() bool {
 }
 
 // engineErrorPackages lists every package whose exported Err* sentinel errors
-// and concrete error types belong to the four storage engines, WAL, or cluster
-// shard layer.
+// and concrete error types belong to the shared shard runtime, the four storage
+// engines, WAL, or cluster shard layer.
 var engineErrorPackages = []string{
+	"shard",
 	"wal",
 	"record",
 	"record/engine",
@@ -55,6 +64,10 @@ var engineErrorPackages = []string{
 // reject that reaches the caller, such as ErrNotFound or ErrDuplicateItem, is
 // caller validation because the runtime returns it and does not latch or retry.
 var classifiedEngineErrors = map[string]ErrorClass{
+	// shard
+	"shard.ErrInstallMarkerIndeterminate": ClassFatalStorage,
+	"shard.ErrWALHalted":                  ClassFatalStorage,
+
 	// wal
 	"wal.ErrWALHalted":              ClassFatalStorage,
 	"wal.ErrCorruptSegment":         ClassFatalStorage,
@@ -130,7 +143,7 @@ var classifiedEngineErrors = map[string]ErrorClass{
 
 	// queue/engine
 	"queue/engine.ErrRunTrackerCorrupt":         ClassFatalStorage,
-	"queue/engine.ErrRunTrackerUndercount":      ClassFatalStorage,
+	"queue/engine.ErrRunTrackerUndercount":      ClassTransient,
 	"queue/engine.ErrBadPayload":                ClassFatalStorage,
 	"queue/engine.ErrColdIndexDraining":         ClassTransient,
 	"queue/engine.ErrColdIndexCorrupt":          ClassFatalStorage,
@@ -177,6 +190,13 @@ var classifiedEngineErrors = map[string]ErrorClass{
 // record or the storage.  Classify(err) must not see them, because a class
 // would latch, retry or reject a shard that is only closed, fenced or deposed.
 var controlFlowSentinels = map[string]string{
+	"shard.ErrFenced":                         "the shard runtime is fenced",
+	"shard.ErrNotPrimary":                     "the replica is not the active shard primary",
+	"shard.ErrNeedsCatchup":                   "the shard needs snapshot catchup",
+	"shard.ErrClosed":                         "the shard runtime is closed",
+	"shard.ErrMutationOutcomeUnknown":         "the runtime cannot tell the caller if the write committed",
+	"shard.ErrMissingWALPrefix":               "the retained WAL no longer covers K+1",
+	"shard.ErrWALBehindEngine":                "durable engine state exceeds the WAL durable tip",
 	"wal.ErrWALClosed":                        "the WAL is closed",
 	"wal.ErrStaleTerm":                        "the writer is a deposed primary and steps down",
 	"record/engine.ErrEngineClosed":           "the engine is closed",
@@ -221,6 +241,14 @@ func (c ErrorTypeClass) valid() bool {
 // classifiedEngineErrorTypes is the authoritative classification table for
 // exported concrete types implementing Error() string across engineErrorPackages.
 var classifiedEngineErrorTypes = map[string]ErrorTypeClass{
+	"shard.ClassifiedError": {
+		WrapsInner: true,
+		Note:       "attaches an explicit shard.ErrorClass via ShardErrorClass() while unwrapping to inner Err",
+	},
+	"shard.OverloadError": {
+		Class: ClassTransient,
+		Note:  "implements shard.Classifier returning shard.ClassTransient",
+	},
 	"record/engine.MaintenanceError": {
 		WrapsInner: true,
 		Note:       "transparent stage wrapper; Unwrap() returns inner Err for Classify(err)",
@@ -448,4 +476,188 @@ func TestErrorClassesComplete(t *testing.T) {
 
 	t.Logf("verified %d exported Err* sentinels (%d control flow) and %d concrete error types across %d packages",
 		len(discovered), len(controlFlowSentinels), len(discoveredTypes), len(engineErrorPackages))
+}
+
+// stage2MigratedPackages lists every package migrated onto shard.Runtime in
+// Stage 2 whose exported Err* sentinels must be recognized by production
+// shard.Classify(err) with the exact class recorded in this test file.
+var stage2MigratedPackages = []string{
+	"shard",
+	"wal",
+	"kvstore",
+	"kvstore/engine",
+	"queue",
+	"queue/engine",
+	"queue/engine/cold",
+}
+
+// stage2SentinelValues binds every exported Err* sentinel in
+// stage2MigratedPackages to its runtime value so TestShardClassifyMatchesTable
+// cross-checks production shard.Classify(err) against classifiedEngineErrors
+// and controlFlowSentinels. Importing kvengine and queueengine also guarantees
+// their init()-registered shard error classifiers are active.
+var stage2SentinelValues = map[string]error{
+	// shard
+	"shard.ErrFenced":                     shard.ErrFenced,
+	"shard.ErrNotPrimary":                 shard.ErrNotPrimary,
+	"shard.ErrNeedsCatchup":               shard.ErrNeedsCatchup,
+	"shard.ErrClosed":                     shard.ErrClosed,
+	"shard.ErrMutationOutcomeUnknown":     shard.ErrMutationOutcomeUnknown,
+	"shard.ErrMissingWALPrefix":           shard.ErrMissingWALPrefix,
+	"shard.ErrWALBehindEngine":            shard.ErrWALBehindEngine,
+	"shard.ErrInstallMarkerIndeterminate": shard.ErrInstallMarkerIndeterminate,
+	"shard.ErrWALHalted":                  shard.ErrWALHalted,
+
+	// wal
+	"wal.ErrWALHalted":              wal.ErrWALHalted,
+	"wal.ErrCorruptSegment":         wal.ErrCorruptSegment,
+	"wal.ErrCorruptBatch":           wal.ErrCorruptBatch,
+	"wal.ErrInvalidRecord":          wal.ErrInvalidRecord,
+	"wal.ErrNonMonotonicLSN":        wal.ErrNonMonotonicLSN,
+	"wal.ErrPrefixHashMismatch":     wal.ErrPrefixHashMismatch,
+	"wal.ErrInvalidTermBarrier":     wal.ErrInvalidTermBarrier,
+	"wal.ErrTruncateBelowCommitted": wal.ErrTruncateBelowCommitted,
+	"wal.ErrWALClosed":              wal.ErrWALClosed,
+	"wal.ErrStaleTerm":              wal.ErrStaleTerm,
+
+	// kvstore
+	"kvstore.ErrNotFound":    kvstore.ErrNotFound,
+	"kvstore.ErrInvalidArg":  kvstore.ErrInvalidArg,
+	"kvstore.ErrConflict":    kvstore.ErrConflict,
+	"kvstore.ErrFull":        kvstore.ErrFull,
+	"kvstore.ErrTooLarge":    kvstore.ErrTooLarge,
+	"kvstore.ErrOverlayFull": kvstore.ErrOverlayFull,
+	"kvstore.ErrInvalidKey":  kvstore.ErrInvalidKey,
+
+	// kvstore/engine
+	"kvstore/engine.ErrBadPayload": kvengine.ErrBadPayload,
+
+	// queue
+	"queue.ErrNotFound":               queue.ErrNotFound,
+	"queue.ErrDuplicateItem":          queue.ErrDuplicateItem,
+	"queue.ErrIdempotentDuplicate":    queue.ErrIdempotentDuplicate,
+	"queue.ErrInvalidLease":           queue.ErrInvalidLease,
+	"queue.ErrItemLeased":             queue.ErrItemLeased,
+	"queue.ErrOverlayFull":            queue.ErrOverlayFull,
+	"queue.ErrArenaFull":              queue.ErrArenaFull,
+	"queue.ErrInvalidArg":             queue.ErrInvalidArg,
+	"queue.ErrCanceled":               queue.ErrCanceled,
+	"queue.ErrNotFenced":              queue.ErrNotFenced,
+	"queue.ErrTruncateBelowCommitted": queue.ErrTruncateBelowCommitted,
+	"queue.ErrSuffixAlreadyApplied":   queue.ErrSuffixAlreadyApplied,
+	"queue.ErrSingletonExists":        queue.ErrSingletonExists,
+	"queue.ErrRunNotTracked":          queue.ErrRunNotTracked,
+	"queue.ErrClosed":                 queue.ErrClosed,
+	"queue.ErrFenced":                 queue.ErrFenced,
+	"queue.ErrMutationOutcomeUnknown": queue.ErrMutationOutcomeUnknown,
+	"queue.ErrNeedCatchup":            queue.ErrNeedCatchup,
+
+	// queue/engine
+	"queue/engine.ErrRunTrackerCorrupt":         queueengine.ErrRunTrackerCorrupt,
+	"queue/engine.ErrRunTrackerUndercount":      queueengine.ErrRunTrackerUndercount,
+	"queue/engine.ErrBadPayload":                queueengine.ErrBadPayload,
+	"queue/engine.ErrColdIndexDraining":         queueengine.ErrColdIndexDraining,
+	"queue/engine.ErrColdIndexCorrupt":          queueengine.ErrColdIndexCorrupt,
+	"queue/engine.ErrColdIndexInvalidArg":       queueengine.ErrColdIndexInvalidArg,
+	"queue/engine.ErrColdIndexInstallNotActive": queueengine.ErrColdIndexInstallNotActive,
+	"queue/engine.ErrColdIndexStaleEpoch":       queueengine.ErrColdIndexStaleEpoch,
+	"queue/engine.ErrWaitTimeout":               queueengine.ErrWaitTimeout,
+	"queue/engine.ErrColdIndexClosed":           queueengine.ErrColdIndexClosed,
+	"queue/engine.ErrWaitAborted":               queueengine.ErrWaitAborted,
+
+	// queue/engine/cold
+	"queue/engine/cold.ErrCorruptData":                coldqueue.ErrCorruptData,
+	"queue/engine/cold.ErrInvalidArg":                 coldqueue.ErrInvalidArg,
+	"queue/engine/cold.ErrItemTooLarge":               coldqueue.ErrItemTooLarge,
+	"queue/engine/cold.ErrSnapshotNotFound":           coldqueue.ErrSnapshotNotFound,
+	"queue/engine/cold.ErrInstallMarkerIndeterminate": coldqueue.ErrInstallMarkerIndeterminate,
+	"queue/engine/cold.ErrOutOfBlocks":                coldqueue.ErrOutOfBlocks,
+	"queue/engine/cold.ErrSnapshotTooNew":             coldqueue.ErrSnapshotTooNew,
+	"queue/engine/cold.ErrStoreClosed":                coldqueue.ErrStoreClosed,
+	"queue/engine/cold.ErrNeedsCatchup":               coldqueue.ErrNeedsCatchup,
+}
+
+func expectedShardErrorClass(t *testing.T, key string) shard.ErrorClass {
+	t.Helper()
+	if _, isControl := controlFlowSentinels[key]; isControl {
+		return shard.ClassRuntimeControl
+	}
+	cls, ok := classifiedEngineErrors[key]
+	if !ok {
+		t.Fatalf("sentinel %q missing from classifiedEngineErrors and controlFlowSentinels", key)
+	}
+	switch cls {
+	case ClassFatalStorage:
+		return shard.ClassFatalStorage
+	case ClassTransient:
+		return shard.ClassTransient
+	case ClassCallerValidation:
+		return shard.ClassCallerValidation
+	default:
+		t.Fatalf("sentinel %q has unknown ErrorClass %q", key, cls)
+		return shard.ClassNone
+	}
+}
+
+// TestShardClassifyMatchesTable cross-checks production shard.Classify(err)
+// against the authoritative table for every exported Err* sentinel in all
+// Stage-2-migrated packages (shard, wal, kvstore, kvstore/engine, queue,
+// queue/engine, queue/engine/cold), both directly and when wrapped.
+func TestShardClassifyMatchesTable(t *testing.T) {
+	root := statestoreRootDir(t)
+	discovered := make(map[string]bool)
+	var missing []string
+
+	for _, relPkg := range stage2MigratedPackages {
+		dir := filepath.Join(root, filepath.FromSlash(relPkg))
+		for _, errName := range discoverExportedErrors(t, dir) {
+			key := fmt.Sprintf("%s.%s", relPkg, errName)
+			discovered[key] = true
+			errVal, ok := stage2SentinelValues[key]
+			if !ok {
+				missing = append(missing, key)
+				continue
+			}
+			if errVal == nil {
+				t.Errorf("stage2SentinelValues[%q] is nil", key)
+				continue
+			}
+			want := expectedShardErrorClass(t, key)
+			if got := shard.Classify(errVal); got != want {
+				t.Errorf("shard.Classify(%s) = %s, want %s", key, got, want)
+			}
+			wrapped := fmt.Errorf("wrapped %s: %w", key, errVal)
+			if got := shard.Classify(wrapped); got != want {
+				t.Errorf("shard.Classify(wrapped %s) = %s, want %s", key, got, want)
+			}
+		}
+	}
+
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		t.Errorf("exported Stage 2 sentinels missing from stage2SentinelValues:\n  %s",
+			strings.Join(missing, "\n  "))
+	}
+
+	var stale []string
+	for key := range stage2SentinelValues {
+		if !discovered[key] {
+			stale = append(stale, key)
+		}
+	}
+	if len(stale) > 0 {
+		sort.Strings(stale)
+		t.Errorf("stale entries in stage2SentinelValues not found in AST:\n  %s",
+			strings.Join(stale, "\n  "))
+	}
+
+	if got := shard.Classify(&shard.OverloadError{Reason: shard.OverloadBackpressure}); got != shard.ClassTransient {
+		t.Errorf("shard.Classify(&shard.OverloadError{}) = %s, want %s", got, shard.ClassTransient)
+	}
+	if got := shard.Classify(shard.WrapClass(shard.ClassTransient, kvstore.ErrNotFound)); got != shard.ClassTransient {
+		t.Errorf("shard.Classify(WrapClass(Transient, ...)) = %s, want %s", got, shard.ClassTransient)
+	}
+
+	t.Logf("cross-checked production shard.Classify(err) on %d Stage 2 sentinels across %d packages",
+		len(discovered), len(stage2MigratedPackages))
 }

@@ -57,7 +57,6 @@ var (
 	errStage3ReadBlockedDuringWipe = errors.New("concurrent read blocked across WipeForInstall instead of failing fast with transient error")
 	errStage3ReadAllowedDuringWipe = errors.New("read succeeded during active wipe instead of failing fast with transient error")
 	errStage3RunColdLoadLivelock   = errors.New("run LoadItemsByID livelocked retrying ErrInvalidColdLoc after WipeForInstall")
-	errStage3RunWipeNotFenced      = errors.New("run engine latched NeedsCatchup after WipeForInstall but stayed unfenced")
 )
 
 func assertOrExpectStage3XFail(t *testing.T, factoryName string, xf *stage3XFail, err error) {
@@ -624,7 +623,7 @@ func (n *snapMatrixNode) openWithHooksAfterWAL(postWALHooks matrixSimFSHooks) er
 			ColdIndex:               coldIdx,
 			StartFenced:             n.opts.startFenced,
 			CommitTracking:          n.opts.commitTracking,
-			DeferApply:              false,
+			DeferApply:              true,
 			AutoPersistInWAL:        !n.opts.commitTracking,
 			OverlayBytes:            2 << 20,
 			MaxKHot:                 maxKHot,
@@ -1607,6 +1606,9 @@ func (cl *matrixReplicaCluster) installViaCatchupAndCrash(t *testing.T, recv *sn
 	_, recvDur, _, _ := recv.store.WALState()
 	require.GreaterOrEqual(t, recvDur, primaryDur, "factory=%s replicated records after the install must survive the crash", recv.factory.id)
 	recv.store.SetCommittedLSN(primaryDur)
+	if flusher, ok := recv.store.(interface{ FlushPendingReplicated() error }); ok {
+		require.NoError(t, flusher.FlushPendingReplicated(), "factory=%s flush applied prefix after crash reopen", recv.factory.id)
+	}
 	recv.store.Unfence(cl.primaryNode.store.Term())
 	recv.verifyCommittedPrefix(t, ctx, senderItems+postInstallItems)
 	recv.verifyAbsent(t, ctx, receiverOnly)
@@ -2506,22 +2508,7 @@ func runMatrixScenario4AbortAndReinstall(t *testing.T, f snapMatrixFactory, seed
 			recv.snap.AbortSnapshotInstall()
 			require.True(t, recv.needsCatchup(), "NeedsCatchup must stay latched after abort at %s", pt)
 			recv.store.Unfence(snap.term)
-			var fenceErr error
-			if !recv.store.IsFenced() {
-				fenceErr = errStage3RunWipeNotFenced
-			}
-			var fenceXFail *stage3XFail
-			if f.id == snapFactoryRun {
-				// the Replica fences before it calls WipeForInstall, so only a
-				// direct call shows this.  stageWAL checks only fenced, so
-				// client writes stage on the wiped engine.
-				fenceXFail = &stage3XFail{
-					stage3Item: "Stage 3.1",
-					reason:     "run WipeColdAndAuxForInstall sets needsCatchup and not fenced, and stageWAL checks only fenced",
-					wantErr:    errStage3RunWipeNotFenced,
-				}
-			}
-			assertOrExpectStage3XFail(t, string(f.id), fenceXFail, fenceErr)
+			require.True(t, recv.store.IsFenced(), "NeedsCatchup must keep store fenced after Unfence at %s", pt)
 
 			// Second clean install over the remains MUST succeed and match committed prefix.
 			cl.installViaCatchupAndCrash(t, recv, senderItems, receiverOnly)
@@ -3375,19 +3362,14 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 	}
 	assertOrExpectStage3XFail(t, string(f.id), xfail, fastFailErr)
 
-	// after WipeForInstall the run index still points at the wiped cold
-	// blocks, and LoadItemsByID retries cold.ErrInvalidColdLoc with no end.
-	// the looping call keeps lifecycleMu, so Engine.Close never returns.  the
-	// probe runs in a child process that counts the retries, and the parent
-	// kills it.
+	// Verify run LoadItemsByID returns cleanly (e.g. ErrFenced) after
+	// WipeForInstall instead of livelocking on stale TierCold index entries.
+	// The probe runs in a child process so any future regression to a livelock
+	// is detected and killed cleanly without hanging the test binary.
 	if f.id == snapFactoryRun {
 		t.Run("run_LoadItemsByID_livelock_after_wipe", func(t *testing.T) {
 			livelockErr := probeRunLoadItemsByIDLivelockInSubprocess(t)
-			assertOrExpectStage3XFail(t, string(f.id), &stage3XFail{
-				stage3Item: "Stage 3.1b",
-				reason:     "run Engine.LoadItemsByID livelocks retrying cold.ErrInvalidColdLoc on stale TierCold index entry after WipeColdAndAuxForInstall",
-				wantErr:    errStage3RunColdLoadLivelock,
-			}, livelockErr)
+			require.NoError(t, livelockErr)
 		})
 	}
 }

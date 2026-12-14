@@ -13,9 +13,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -597,10 +596,9 @@ func (p *peerState) clearOverlayBackpressureLocked() {
 	p.overlayLastAppliedLSN = 0
 }
 
-func isOverlayFullAck(ack ReplAckMsg) bool {
+func isOverloadAck(ack ReplAckMsg) bool {
 	return !ack.OK && !ack.NeedCatchup && !ack.NeedTruncate &&
-		(strings.Contains(ack.ErrMsg, kvstore.ErrOverlayFull.Error()) ||
-			strings.Contains(ack.ErrMsg, stqueue.ErrOverlayFull.Error()))
+		ack.OverloadReason != shard.OverloadUnknown
 }
 
 // Replicator manages asynchronous ISR replication from one primary shard to
@@ -3708,7 +3706,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			ack.NeedCatchup = true
 		}
 
-		if isOverlayFullAck(ack) {
+		if isOverloadAck(ack) {
 			nowMono := r.cfg.Clock.MonoNow()
 			stallWindow := r.cfg.SlowFollowerDuration
 			if stallWindow <= 0 {
@@ -3737,7 +3735,9 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			}
 			stalled := inQuorum && nowMono-p.overlayBackpressureAt >= stallWindow
 			p.mu.Unlock()
-			r.recordReplBatchError(p, "overlay_full", errors.New(ack.ErrMsg), true, "first_lsn", firstSentLSN, "applied_lsn", ack.AppliedLSN, "stalled", stalled)
+			r.recordReplBatchError(p, "overlay_full", errors.New(ack.ErrMsg), true,
+				"overload_reason", ack.OverloadReason.String(),
+				"first_lsn", firstSentLSN, "applied_lsn", ack.AppliedLSN, "stalled", stalled)
 			if stalled {
 				if inSync {
 					r.signalPeerFailure()

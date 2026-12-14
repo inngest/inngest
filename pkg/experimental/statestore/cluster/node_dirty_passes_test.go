@@ -1,0 +1,481 @@
+package cluster
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNodeDirtySetPeriodicPassesSkipIdleShards(t *testing.T) {
+	ctx := context.Background()
+	const (
+		numKV    = 64
+		numQueue = 64
+	)
+
+	h := newScaleNode(t, scaleNodeConfig{
+		numKV:    numKV,
+		numQueue: numQueue,
+		seed:     7701,
+	})
+	defer h.close()
+
+	node := h.node
+	clk := h.clk
+
+	kvIDs := make([]uint32, 0, numKV)
+	queueIDs := make([]uint32, 0, numQueue)
+	node.mu.RLock()
+	for sid, ms := range node.replicas {
+		switch {
+		case ms.kv != nil:
+			kvIDs = append(kvIDs, sid)
+		case ms.queue != nil:
+			queueIDs = append(queueIDs, sid)
+		}
+	}
+	node.mu.RUnlock()
+	require.Len(t, kvIDs, numKV)
+	require.Len(t, queueIDs, numQueue)
+
+	cursors := make(map[uint32][]byte)
+	initialized := make(map[uint32]bool)
+
+	// Drain initial boot/unfence dirty marks until all background appliers and
+	// per-pass dirty sets are completely idle.
+	require.Eventually(t, func() bool {
+		require.NoError(t, node.PersistKVCommitsNow())
+		_, err := node.ReclaimSharedWAL()
+		require.NoError(t, err)
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		node.runQueueLeaderPass(ctx)
+		node.runQueueMaintPass(ctx)
+		for _, sid := range kvIDs {
+			if node.KVShard(sid).HasPendingReclaim() || node.KVShard(sid).HasPendingApply() {
+				return false
+			}
+		}
+		for _, sid := range queueIDs {
+			if node.QueueShard(sid).HasPendingReclaim() || node.QueueShard(sid).HasPendingApply() {
+				return false
+			}
+		}
+		return node.runtimeDirty.Len() == 0 &&
+			node.commitDirty.Len() == 0 &&
+			node.reclaimDirty.Len() == 0 &&
+			node.sweepDirty.Len() == 0 &&
+			node.queueLeaderDirty.Len() == 0 &&
+			node.queueMaintDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	// Reset visit counters and verify an idle tick visits ZERO shards across all 5 passes!
+	node.persistVisitedShards.Store(0)
+	node.reclaimVisitedShards.Store(0)
+	node.kvSweepVisitedShards.Store(0)
+	node.queueLeaderVisitedShards.Store(0)
+	node.queueMaintVisitedShards.Store(0)
+
+	require.NoError(t, node.PersistKVCommitsNow())
+	_, err := node.ReclaimSharedWAL()
+	require.NoError(t, err)
+	node.sweepMountedKVShards(ctx, cursors, initialized)
+	node.runQueueLeaderPass(ctx)
+	node.runQueueMaintPass(ctx)
+
+	require.Zero(t, node.persistVisitedShards.Load(), "idle PersistKVCommitsNow must visit 0 shards")
+	require.Zero(t, node.reclaimVisitedShards.Load(), "idle ReclaimSharedWAL must visit 0 shards")
+	require.Zero(t, node.kvSweepVisitedShards.Load(), "idle kvSweepLoop pass must visit 0 shards")
+	require.Zero(t, node.queueLeaderVisitedShards.Load(), "idle runQueueLeaderPass must visit 0 shards")
+	require.Zero(t, node.queueMaintVisitedShards.Load(), "idle runQueueMaintPass must visit 0 shards")
+
+	// Mutate ONLY 2 KV shards and 2 Queue shards out of 128 total shards (~3% active).
+	activeKV := kvIDs[:2]
+	activeQueue := queueIDs[:2]
+	nowMS := clk.NowMS()
+
+	for i, sid := range activeKV {
+		var tenant [32]byte
+		binary.BigEndian.PutUint64(tenant[:8], uint64(sid))
+		k, err := kvstore.NewKey(tenant, kvstore.KindValue, "dirty", fmt.Sprintf("k-%d", i))
+		require.NoError(t, err)
+		_, err = node.KVShard(sid).Table().Set(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte("hello-dirty"),
+			TTL:   time.Second,
+		})
+		require.NoError(t, err)
+	}
+	for i, sid := range activeQueue {
+		var scope stqueue.ScopePath
+		scope.L1[0] = 1
+		binary.BigEndian.PutUint64(scope.L4[:8], uint64(sid))
+		ptr := stqueue.PointerKey{
+			Scope:    scope,
+			BucketID: uint64(sid),
+			KeyHash:  uint64(sid),
+		}
+		var gid [16]byte
+		binary.BigEndian.PutUint64(gid[8:], uint64(i+1))
+		_, err := node.QueueShard(sid).Table().Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte(fmt.Sprintf("item-%d", i)),
+			AtMS:    nowMS + 10_000,
+			Payload: []byte("payload"),
+		})
+		require.NoError(t, err)
+	}
+
+	// 1. PersistKVCommitsNow visits ONLY the 4 dirty shards (not the 124 idle shards).
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.Equal(t, uint64(4), node.persistVisitedShards.Load(), "PersistKVCommitsNow must visit only the 4 dirty shards")
+
+	// Wait for background appliers on the 2 KV shards to finish applying.
+	require.Eventually(t, func() bool {
+		return !node.KVShard(activeKV[0]).HasPendingApply() && !node.KVShard(activeKV[1]).HasPendingApply()
+	}, 5*time.Second, time.Millisecond)
+
+	// 2. ReclaimSharedWAL visits ONLY the 4 dirty shards (not the 124 idle shards).
+	_, err = node.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), node.reclaimVisitedShards.Load(), "ReclaimSharedWAL must visit only the 4 dirty shards")
+
+	// After reclaim completes on those 4 shards (with no pending work), a second
+	// ReclaimSharedWAL visits 0 shards!
+	require.Eventually(t, func() bool {
+		_, rErr := node.ReclaimSharedWAL()
+		require.NoError(t, rErr)
+		for _, sid := range activeKV {
+			if node.KVShard(sid).HasPendingReclaim() {
+				return false
+			}
+		}
+		for _, sid := range activeQueue {
+			if node.QueueShard(sid).HasPendingReclaim() {
+				return false
+			}
+		}
+		return node.runtimeDirty.Len() == 0 && node.reclaimDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+	node.reclaimVisitedShards.Store(0)
+	_, err = node.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Zero(t, node.reclaimVisitedShards.Load(), "subsequent ReclaimSharedWAL after clean flush must visit 0 shards")
+
+	// 3. Advance clock past KV TTL and Queue L0 schedule:
+	//    - sweepMountedKVShards visits ONLY the 2 active KV shards and expires both keys!
+	//    - runQueueLeaderPass visits ONLY the 2 active Queue shards and promotes both items!
+	//    - runQueueMaintPass visits ONLY the 2 active Queue shards!
+	clk.Advance(15 * time.Second)
+	beforeDeleted := node.kvMetrics.sweepKeysDeleted.Load()
+	// Two passes cover a random initial sweep cursor wrap-around; only the 2
+	// active KV shards are visited on each pass (4 total visits, never any idle shard).
+	node.sweepMountedKVShards(ctx, cursors, initialized)
+	node.sweepMountedKVShards(ctx, cursors, initialized)
+	require.Equal(t, uint64(4), node.kvSweepVisitedShards.Load(), "two kvSweepLoop passes must visit only the 2 active KV shards each time")
+	require.Equal(t, beforeDeleted+2, node.kvMetrics.sweepKeysDeleted.Load(), "kvSweepLoop must expire both TTL keys")
+
+	node.runQueueLeaderPass(ctx)
+	require.Equal(t, uint64(2), node.queueLeaderVisitedShards.Load(), "runQueueLeaderPass must visit only the 2 active Queue shards")
+	for _, sid := range activeQueue {
+		require.Zero(t, node.QueueShard(sid).Table().Stats().L0ItemCount, "active queue shard %d must promote due L0 item", sid)
+	}
+
+	node.runQueueMaintPass(ctx)
+	require.Equal(t, uint64(2), node.queueMaintVisitedShards.Load(), "runQueueMaintPass must visit only the 2 active Queue shards")
+}
+
+// Regression for P1 #2 & P2 #11: transient lease lapse (replica.open = false -> true)
+// across periodic ticks must NEVER starve KV TTL expiry or Queue L0 promotion,
+// and OnPrimaryOpen + snapshot unpin / ReclaimWAL advancement must re-mark
+// dirty sets so deferred work always runs once the primary re-opens.
+func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
+	ctx := context.Background()
+
+	h := newScaleNode(t, scaleNodeConfig{
+		numKV:    4,
+		numQueue: 4,
+		seed:     7702,
+	})
+	defer h.close()
+
+	node := h.node
+	clk := h.clk
+
+	var kvSID, qSID uint32
+	node.mu.RLock()
+	for sid, ms := range node.replicas {
+		if ms.kv != nil && kvSID == 0 {
+			kvSID = sid
+		}
+		if ms.queue != nil && qSID == 0 {
+			qSID = sid
+		}
+	}
+	node.mu.RUnlock()
+	require.NotZero(t, kvSID)
+	require.NotZero(t, qSID)
+
+	cursors := make(map[uint32][]byte)
+	initialized := make(map[uint32]bool)
+
+	// Drain initial boot dirty marks.
+	require.Eventually(t, func() bool {
+		require.NoError(t, node.PersistKVCommitsNow())
+		_, err := node.ReclaimSharedWAL()
+		require.NoError(t, err)
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		node.runQueueLeaderPass(ctx)
+		node.runQueueMaintPass(ctx)
+		return node.runtimeDirty.Len() == 0 &&
+			node.sweepDirty.Len() == 0 &&
+			node.queueLeaderDirty.Len() == 0 &&
+			node.queueMaintDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	// Write a 1s-TTL KV key and a future Queue L0 item (+10s).
+	var tenant [32]byte
+	binary.BigEndian.PutUint64(tenant[:8], uint64(kvSID))
+	k, err := kvstore.NewKey(tenant, kvstore.KindValue, "lapse", "ttl-key")
+	require.NoError(t, err)
+	_, err = node.KVShard(kvSID).Table().Set(ctx, kvstore.SetReq{
+		Key:   k,
+		Value: []byte("will-expire"),
+		TTL:   time.Second,
+	})
+	require.NoError(t, err)
+
+	nowMS := clk.NowMS()
+	var scope stqueue.ScopePath
+	scope.L1[0] = 1
+	binary.BigEndian.PutUint64(scope.L4[:8], uint64(qSID))
+	ptr := stqueue.PointerKey{
+		Scope:    scope,
+		BucketID: uint64(qSID),
+		KeyHash:  uint64(qSID),
+	}
+	var gid [16]byte
+	binary.BigEndian.PutUint64(gid[8:], 99)
+	_, err = node.QueueShard(qSID).Table().Enqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("lapse-l0-item"),
+		AtMS:    nowMS + 10_000,
+		Payload: []byte("payload"),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.Eventually(t, func() bool {
+		return !node.KVShard(kvSID).HasPendingApply()
+	}, 5*time.Second, time.Millisecond)
+
+	node.mu.RLock()
+	kvRep := node.replicas[kvSID].replica
+	qRep := node.replicas[qSID].replica
+	node.mu.RUnlock()
+
+	// Simulate transient lease lapse (replica.open = false) while periodic ticks run!
+	kvRep.open.Store(false)
+	qRep.open.Store(false)
+
+	clk.Advance(15 * time.Second)
+	beforeDeleted := node.kvMetrics.sweepKeysDeleted.Load()
+
+	// Run multiple ticks while closed: passes must skip execution yet keep both
+	// shards dirty (zero starvation).
+	for range 3 {
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		node.runQueueLeaderPass(ctx)
+	}
+	require.Equal(t, beforeDeleted, node.kvMetrics.sweepKeysDeleted.Load(), "closed KV primary must not sweep")
+	require.Equal(t, int64(1), node.QueueShard(qSID).Table().Stats().L0ItemCount, "closed Queue primary must not promote")
+
+	// Assert BEFORE clearing that closed-primary ticks kept BOTH shards dirty
+	// (so dropping the re-mark in node_kv.go or node_queue.go fails this test!).
+	keptSweep := node.sweepDirty.TakeDirty(nil)
+	keptLeader := node.queueLeaderDirty.TakeDirty(nil)
+	require.Contains(t, keptSweep, kvSID, "closed KV primary with sweepable data must remain in sweepDirty across ticks")
+	require.Contains(t, keptLeader, qSID, "closed Queue primary with leader work must remain in queueLeaderDirty across ticks")
+
+	// Also verify OnPrimaryOpen re-marks even if dirty sets were cleared while closed.
+	monoNow := clk.MonoNow()
+	kvRep.OnReportAckTagged(kvRep.CurrentTerm(), 0, monoNow, 10*time.Second, clk.NowMS())
+	qRep.OnReportAckTagged(qRep.CurrentTerm(), 0, monoNow, 10*time.Second, clk.NowMS())
+	require.True(t, kvRep.IsOpen())
+	require.True(t, qRep.IsOpen())
+
+	// Periodic ticks after lease renewal MUST expire the KV TTL key and promote
+	// the Queue L0 item without any new client write!
+	node.sweepMountedKVShards(ctx, cursors, initialized)
+	node.sweepMountedKVShards(ctx, cursors, initialized)
+	require.Equal(t, beforeDeleted+1, node.kvMetrics.sweepKeysDeleted.Load(), "KV TTL key must expire after transient lease lapse")
+
+	node.runQueueLeaderPass(ctx)
+	require.Zero(t, node.QueueShard(qSID).Table().Stats().L0ItemCount, "Queue L0 item must promote after transient lease lapse")
+
+	// Verify snapshot pin unpin marks runtimeDirty -> fans out to queueMaintDirty (P2 #11).
+	node.runtimeDirty.TakeDirty(nil)
+	node.queueMaintDirty.TakeDirty(nil)
+	unpin := node.QueueShard(qSID).Runtime().PinWAL(1)
+	unpin()
+	node.fanoutRuntimeDirty()
+	maintIDs := node.queueMaintDirty.TakeDirty(nil)
+	require.Contains(t, maintIDs, qSID, "snapshot unpin must mark queueMaintDirty via runtimeDirty")
+}
+
+// Regression for P1 #17: runQueueLeaderPass must re-mark queueLeaderDirty when
+// a shard still has future (not-yet-due) leader work so a subsequent tick after
+// the clock advances promotes the item even with zero new client writes.
+func TestNodeQueueLeaderPassRemarkPromotesFutureDueItem(t *testing.T) {
+	ctx := context.Background()
+	h := newScaleNode(t, scaleNodeConfig{
+		numKV:    0,
+		numQueue: 2,
+		seed:     7703,
+	})
+	defer h.close()
+
+	node := h.node
+	clk := h.clk
+
+	var qSID uint32
+	node.mu.RLock()
+	for sid, ms := range node.replicas {
+		if ms.queue != nil {
+			qSID = sid
+			break
+		}
+	}
+	node.mu.RUnlock()
+	require.NotZero(t, qSID)
+
+	// Drain initial boot dirty marks.
+	require.Eventually(t, func() bool {
+		require.NoError(t, node.PersistKVCommitsNow())
+		_, err := node.ReclaimSharedWAL()
+		require.NoError(t, err)
+		node.runQueueLeaderPass(ctx)
+		node.runQueueMaintPass(ctx)
+		return node.runtimeDirty.Len() == 0 && node.queueLeaderDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	// Enqueue one future L0 item due at nowMS + 10s.
+	nowMS := clk.NowMS()
+	var scope stqueue.ScopePath
+	scope.L1[0] = 1
+	binary.BigEndian.PutUint64(scope.L4[:8], uint64(qSID))
+	ptr := stqueue.PointerKey{
+		Scope:    scope,
+		BucketID: uint64(qSID),
+		KeyHash:  uint64(qSID),
+	}
+	var gid [16]byte
+	binary.BigEndian.PutUint64(gid[8:], 77)
+	_, err := node.QueueShard(qSID).Table().Enqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("future-l0-item"),
+		AtMS:    nowMS + 10_000,
+		Payload: []byte("payload"),
+	})
+	require.NoError(t, err)
+
+	// Tick 1 BEFORE the item is due: runQueueLeaderPass consumes queueLeaderDirty,
+	// finds nothing due yet, and MUST re-mark qSID because L0ItemCount == 1.
+	clk.Advance(time.Second)
+	node.runQueueLeaderPass(ctx)
+	require.Equal(t, int64(1), node.QueueShard(qSID).Table().Stats().L0ItemCount, "item must not promote early")
+
+	// Tick 2 AFTER the item becomes due, with ZERO new writes: must visit qSID
+	// (thanks to the end-of-pass re-mark) and promote the due L0 item!
+	node.queueLeaderVisitedShards.Store(0)
+	clk.Advance(15 * time.Second)
+	node.runQueueLeaderPass(ctx)
+	require.Equal(t, uint64(1), node.queueLeaderVisitedShards.Load(), "tick 2 must revisit shard re-marked by tick 1")
+	require.Zero(t, node.QueueShard(qSID).Table().Stats().L0ItemCount, "future due L0 item must promote on tick 2 without new writes")
+}
+
+// Regression for P2 #7: queueShardHasMaintWork must return true when a shard
+// has pending post-crash aborted ColdIndex epochs even with zero live cold
+// items and zero cold blocks.
+func TestQueueShardHasMaintWorkDetectsAbortedColdIndexEpochs(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const sid uint32 = 171
+
+	walFS := sim.NewSimFS(sim.NewRand(7704))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	// Seed WAL with 1 committed record (so reopen does not treat ColdIndex data
+	// as WAL-loss quarantine), then simulate a crash leaving uncommitted spill
+	// epoch 1 in ColdIndex with zero 0x13 checkpoints / cold blocks.
+	coldIdx := queueengine.NewMemColdIndex()
+	qs0, err := OpenQueueShard(QueueShardConfig{
+		ShardID:   sid,
+		VShard:    coldqueue.VShardID(sid),
+		Clock:     clk,
+		WAL:       w,
+		ColdIndex: coldIdx,
+	})
+	require.NoError(t, err)
+	nowMS := clk.NowMS()
+	var scope stqueue.ScopePath
+	scope.L1[0] = 1
+	binary.BigEndian.PutUint64(scope.L4[:8], uint64(sid))
+	ptr := stqueue.PointerKey{Scope: scope, BucketID: uint64(sid), KeyHash: uint64(sid)}
+	var gid [16]byte
+	binary.BigEndian.PutUint64(gid[8:], 171)
+	_, err = qs0.Table().Enqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("seed-item"),
+		AtMS:    nowMS,
+		Payload: []byte("p"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, qs0.Close())
+
+	// Re-create ColdIndex (Close closed the previous MemColdIndex) with an
+	// uncommitted spill epoch 1 left behind by a crash before any checkpoint.
+	coldIdx2 := queueengine.NewMemColdIndex()
+	var itemKey stqueue.ItemKey
+	itemKey[0] = 0xab
+	require.NoError(t, coldIdx2.PutBatch(1, []queueengine.ColdIndexEntry{{
+		ItemIDHash: itemKey,
+		SpillEpoch: 1,
+		EnqueueLSN: 1,
+		MutLSN:     1,
+	}}))
+
+	qs, err := OpenQueueShard(QueueShardConfig{
+		ShardID:   sid,
+		VShard:    coldqueue.VShardID(sid),
+		Clock:     clk,
+		WAL:       w,
+		ColdIndex: coldIdx2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = qs.Close() }()
+
+	st := qs.Table().Stats()
+	require.Zero(t, st.ColdItemCount)
+	require.Zero(t, st.CanceledGroups)
+	require.Zero(t, st.CanceledItems)
+	require.Zero(t, st.CanceledPointers)
+	require.Zero(t, st.BulkCancelRules)
+	require.True(t, queueShardHasMaintWork(qs), "aborted ColdIndex epochs must keep shard in queueMaintDirty")
+}
+

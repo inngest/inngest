@@ -27,8 +27,9 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -574,7 +575,28 @@ type Node struct {
 
 	mu                     sync.RWMutex
 	replicas               map[uint32]*mountedShard
+	nonRuntimeShards       map[uint32]*mountedShard
 	tablePtr               atomic.Pointer[Table]
+
+	// Dirty-shard tracking for O(|dirty|) periodic node passes: shard.Runtime
+	// marks runtimeDirty lock-free on writes/commits/applies/fences/truncates,
+	// and fanoutRuntimeDirty distributes those marks to per-pass DirtySets so
+	// no periodic loop steals dirty marks from another. Enabled by NewNode;
+	// bare struct-literal &Node{} test fixtures fall back to scanning n.replicas.
+	dirtyTrackingEnabled     bool
+	runtimeDirty             shard.DirtySet
+	reclaimDirty             shard.DirtySet
+	commitDirty              shard.DirtySet
+	sweepDirty               shard.DirtySet
+	queueLeaderDirty         shard.DirtySet
+	queueMaintDirty          shard.DirtySet
+	dirtyFanoutMu            sync.Mutex
+	dirtyScratch             []uint32
+	reclaimVisitedShards     atomic.Uint64
+	persistVisitedShards     atomic.Uint64
+	kvSweepVisitedShards     atomic.Uint64
+	queueLeaderVisitedShards atomic.Uint64
+	queueMaintVisitedShards  atomic.Uint64
 	reconciledVer          uint64
 	reconciledVersion      atomic.Uint64
 	reconcileFailVer       uint64
@@ -755,8 +777,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		catchupSem:          make(chan struct{}, cfg.MaxConcurrentCatchups),
 		runIndexBudget:      runIndexBudget,
 		replByteBudget:      replByteBudget,
-		replicas:            make(map[uint32]*mountedShard),
-		lastShardLeases:     make(map[uint32]cachedShardLease),
+		replicas:             make(map[uint32]*mountedShard),
+		nonRuntimeShards:     make(map[uint32]*mountedShard),
+		dirtyTrackingEnabled: true,
+		lastShardLeases:      make(map[uint32]cachedShardLease),
 		reconcileWarn:       storemetrics.NewWarnLimiter(0),
 		reportWarn:          storemetrics.NewWarnLimiter(0),
 		registerWarn:        storemetrics.NewWarnLimiter(0),
@@ -1826,22 +1850,60 @@ func (n *Node) evaluateFencedWALPinning(replicas []*mountedShard) {
 	}
 }
 
-// ReclaimSharedWAL advances per-shard WAL checkpoints across all mounted run
-// and idempotency shards and reclaims obsolete sealed segments from the node's
-// shared WAL. When running purely in memory (walCoord == nil), it still sweeps
-// expired keys from mounted IdemStores so long-running dev servers do not leak
-// expired entries.
+// fanoutRuntimeDirty drains shard IDs marked dirty by shard.Runtime into the
+// per-pass dirty sets so no periodic loop steals dirty notifications from
+// another pass.
+func (n *Node) fanoutRuntimeDirty() {
+	n.dirtyFanoutMu.Lock()
+	n.dirtyScratch = n.runtimeDirty.TakeDirty(n.dirtyScratch[:0])
+	for _, id := range n.dirtyScratch {
+		n.reclaimDirty.MarkDirty(id)
+		n.commitDirty.MarkDirty(id)
+		n.sweepDirty.MarkDirty(id)
+		n.queueLeaderDirty.MarkDirty(id)
+		n.queueMaintDirty.MarkDirty(id)
+	}
+	n.dirtyFanoutMu.Unlock()
+}
+
+// ReclaimSharedWAL advances per-shard WAL checkpoints across dirty mounted
+// shards (plus non-runtime Run/Idem shards) and reclaims obsolete sealed
+// segments from the node's shared WAL. When running purely in memory
+// (walCoord == nil), it still sweeps expired keys from mounted IdemStores so
+// long-running dev servers do not leak expired entries.
 func (n *Node) ReclaimSharedWAL() (int, error) {
-	n.mu.RLock()
-	if n.closed {
+	var replicas []*mountedShard
+	if n.dirtyTrackingEnabled {
+		n.fanoutRuntimeDirty()
+		dirtyIDs := n.reclaimDirty.TakeDirty(nil)
+
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return 0, ErrReplicaClosed
+		}
+		replicas = make([]*mountedShard, 0, len(dirtyIDs)+len(n.nonRuntimeShards))
+		for _, id := range dirtyIDs {
+			if ms := n.replicas[id]; ms != nil && (ms.kv != nil || ms.queue != nil) {
+				replicas = append(replicas, ms)
+			}
+		}
+		for _, ms := range n.nonRuntimeShards {
+			replicas = append(replicas, ms)
+		}
 		n.mu.RUnlock()
-		return 0, ErrReplicaClosed
+	} else {
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return 0, ErrReplicaClosed
+		}
+		replicas = make([]*mountedShard, 0, len(n.replicas))
+		for _, ms := range n.replicas {
+			replicas = append(replicas, ms)
+		}
+		n.mu.RUnlock()
 	}
-	replicas := make([]*mountedShard, 0, len(n.replicas))
-	for _, ms := range n.replicas {
-		replicas = append(replicas, ms)
-	}
-	n.mu.RUnlock()
 
 	if n.walCoord == nil {
 		for _, ms := range replicas {
@@ -1858,10 +1920,15 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 	}
 	var firstErr error
 	for _, ms := range replicas {
+		n.reclaimVisitedShards.Add(1)
+		var shardErr error
 		switch s := ms.mountedStore().(type) {
 		case replayReclaimableStore:
-			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
-				firstErr = err
+			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
+				shardErr = err
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		case contextReclaimableStore:
 			var (
@@ -1876,6 +1943,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 			err := s.ReclaimWALContext(reclaimCtx)
 			cancel()
 			if err != nil && !errors.Is(err, engine.ErrEngineClosed) {
+				shardErr = err
 				if errors.Is(err, context.DeadlineExceeded) {
 					slog.Warn("cluster: shard wal reclaim timed out",
 						"node_id", n.cfg.NodeID,
@@ -1888,9 +1956,17 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 				}
 			}
 		case reclaimableStore:
-			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) && firstErr == nil {
-				firstErr = err
+			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
+				shardErr = err
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
+		}
+		if ms.kv != nil && (shardErr != nil || ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply()) {
+			n.reclaimDirty.MarkDirty(ms.shardID)
+		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
+			n.reclaimDirty.MarkDirty(ms.shardID)
 		}
 	}
 	n.evaluateFencedWALPinning(replicas)
@@ -2670,6 +2746,11 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 			continue
 		}
 		n.replicas[sr.ShardID] = out.ms
+		if out.ms.eng != nil || out.ms.idem != nil {
+			n.nonRuntimeShards[sr.ShardID] = out.ms
+		} else {
+			n.seedMountedRuntimeDirty(out.ms)
+		}
 		mounted[sr.ShardID] = out.ms
 	}
 	n.mu.Unlock()
@@ -2902,7 +2983,14 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.mu.Lock()
 	delete(n.replicas, ms.shardID)
+	delete(n.nonRuntimeShards, ms.shardID)
 	n.mu.Unlock()
+	n.runtimeDirty.Remove(ms.shardID)
+	n.reclaimDirty.Remove(ms.shardID)
+	n.commitDirty.Remove(ms.shardID)
+	n.sweepDirty.Remove(ms.shardID)
+	n.queueLeaderDirty.Remove(ms.shardID)
+	n.queueMaintDirty.Remove(ms.shardID)
 
 	ms.catchupMu.Lock()
 	if ms.catchupCancel != nil {
@@ -3459,38 +3547,82 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 
 // --- Client RPC Dispatch (32..63) ---
 
-func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, uint64, error) {
+type shardAccessSpec struct {
+	kind             ShardKind
+	routeReason      string
+	notMountedReason string
+	// route resolves the expected shard ID for the request key when routing is
+	// key-based. When nil, validateShardAccess verifies that hdr.ShardID exists
+	// in tbl with sr.Kind == kind.
+	route func(tbl *Table) (expectedShardID uint32, ok bool)
+	// extraHeaderCheck runs after routing (when non-nil) to enforce
+	// kind-specific header invariants such as lease token shard prefixes.
+	extraHeaderCheck func(tableVer uint64) error
+}
+
+func mountedShardMatchesKind(ms *mountedShard, kind ShardKind) bool {
+	if ms == nil {
+		return false
+	}
+	switch kind {
+	case ShardKindRun:
+		return ms.eng != nil
+	case ShardKindIdem:
+		return ms.idem != nil
+	case ShardKindKV:
+		return ms.kv != nil
+	case ShardKindQueue:
+		return ms.queue != nil
+	default:
+		return false
+	}
+}
+
+// validateShardAccess is the unified primary read/write routing, mount, and
+// lease/fence validator shared by Run, Idem, KV, and Queue client RPCs.
+func (n *Node) validateShardAccess(hdr ClientHeader, write bool, spec shardAccessSpec) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
-	var tableVer uint64
+	var (
+		tableVer   uint64
+		expectedID uint32
+	)
 	if tbl != nil {
 		tableVer = tbl.Version
-		if runID != (ulid.ULID{}) {
-			if expected, _, ok := tbl.RouteRun(runID); ok && expected.ShardID != hdr.ShardID {
-				return nil, tbl, 0, &WrongShardError{
-					ShardID:         hdr.ShardID,
-					ExpectedShardID: expected.ShardID,
-					TableVersion:    tableVer,
-					Reason:          "run routes to a different shard",
+		if spec.route != nil {
+			if expected, ok := spec.route(tbl); ok {
+				expectedID = expected
+				if expected != hdr.ShardID {
+					return nil, tbl, 0, &WrongShardError{
+						ShardID:         hdr.ShardID,
+						ExpectedShardID: expected,
+						TableVersion:    tableVer,
+						Reason:          spec.routeReason,
+					}
 				}
 			}
+		} else if sr, ok := tbl.Shard(hdr.ShardID); !ok || sr.Kind != spec.kind {
+			return nil, tbl, 0, &WrongShardError{
+				ShardID:      hdr.ShardID,
+				TableVersion: tableVer,
+				Reason:       spec.routeReason,
+			}
+		}
+	}
+	if spec.extraHeaderCheck != nil {
+		if err := spec.extraHeaderCheck(tableVer); err != nil {
+			return nil, tbl, 0, err
 		}
 	}
 
 	n.mu.RLock()
 	ms := n.replicas[hdr.ShardID]
 	n.mu.RUnlock()
-	if ms == nil || ms.eng == nil {
-		var expectedID uint32
-		if tbl != nil && runID != (ulid.ULID{}) {
-			if expected, _, ok := tbl.RouteRun(runID); ok {
-				expectedID = expected.ShardID
-			}
-		}
+	if !mountedShardMatchesKind(ms, spec.kind) {
 		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
-			Reason:          "run shard not mounted on node",
+			Reason:          spec.notMountedReason,
 		}
 	}
 
@@ -3507,50 +3639,31 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 	return ms, tbl, term, nil
 }
 
+func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, uint64, error) {
+	return n.validateShardAccess(hdr, write, shardAccessSpec{
+		kind:             ShardKindRun,
+		routeReason:      "run routes to a different shard",
+		notMountedReason: "run shard not mounted on node",
+		route: func(tbl *Table) (uint32, bool) {
+			if runID == (ulid.ULID{}) {
+				return 0, false
+			}
+			expected, _, ok := tbl.RouteRun(runID)
+			return expected.ShardID, ok
+		},
+	})
+}
+
 func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey string, write bool) (*mountedShard, *Table, uint64, error) {
-	tbl := n.currentTable()
-	var tableVer uint64
-	if tbl != nil {
-		tableVer = tbl.Version
-		if expected, ok := tbl.RouteIdem(accountID, idemKey); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, 0, &WrongShardError{
-				ShardID:         hdr.ShardID,
-				ExpectedShardID: expected.ShardID,
-				TableVersion:    tableVer,
-				Reason:          "idempotency key routes to a different shard",
-			}
-		}
-	}
-
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
-	if ms == nil || ms.idem == nil {
-		var expectedID uint32
-		if tbl != nil {
-			if expected, ok := tbl.RouteIdem(accountID, idemKey); ok {
-				expectedID = expected.ShardID
-			}
-		}
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:         hdr.ShardID,
-			ExpectedShardID: expectedID,
-			TableVersion:    tableVer,
-			Reason:          "idempotency shard not mounted on node",
-		}
-	}
-
-	if write {
-		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return ms, tbl, 0, err
-		}
-		return ms, tbl, 0, nil
-	}
-	term, err := ms.replica.CheckPrimaryReadTerm()
-	if err != nil {
-		return ms, tbl, 0, err
-	}
-	return ms, tbl, term, nil
+	return n.validateShardAccess(hdr, write, shardAccessSpec{
+		kind:             ShardKindIdem,
+		routeReason:      "idempotency key routes to a different shard",
+		notMountedReason: "idempotency shard not mounted on node",
+		route: func(tbl *Table) (uint32, bool) {
+			expected, ok := tbl.RouteIdem(accountID, idemKey)
+			return expected.ShardID, ok
+		},
+	})
 }
 
 // recheckRead checks the primary lease, primary term continuity, and store

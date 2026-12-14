@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -295,6 +296,7 @@ type ReplAckMsg struct {
 	ErrMsg             string
 	BootID             string
 	Anchors            []LogAnchor
+	OverloadReason     shard.OverloadReason
 }
 
 // CatchupBlockInfo describes one pinned cold block file in a catchup snapshot.

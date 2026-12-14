@@ -1411,6 +1411,28 @@ func TestShardModelActionCoverage(t *testing.T) {
 			},
 		},
 		{
+			name:                "ShardCommit_BufferedPrimary",
+			dir:                 shardSpecDir(),
+			cfg:                 "ShardCommit_BufferedPrimary.cfg",
+			checkDeadlock:       true,
+			spec:                "ShardCommit.tla",
+			requireFullCoverage: true,
+			branches: []actionBranch{
+				{
+					label: "PrimaryPublishStoreCommit[bufferedCAboveD]",
+					expr:  `PrimaryPublishStoreCommit /\ C' > D`,
+				},
+				{
+					label: "PrimaryAckWrite[bufferedCAboveD]",
+					expr:  `PrimaryAckWrite /\ C > D`,
+				},
+				{
+					label: "CrashAndRecover[bufferedFailoverWithAckedCAboveD]",
+					expr:  `CrashAndRecover /\ C > D /\ ackedDurable # {}`,
+				},
+			},
+		},
+		{
 			name:                "ShardApply",
 			dir:                 shardSpecDir(),
 			cfg:                 "ShardApply.cfg",
@@ -1449,8 +1471,17 @@ func TestShardModelActionCoverage(t *testing.T) {
 				{label: "ReclaimPublishFloor[unpinned]", expr: `ReclaimPublishFloor /\ livePin = 0`},
 				{label: "ReclaimAbortStale[fenced]", expr: `ReclaimAbortStale /\ fenced`},
 				{label: "ReclaimAbortStale[resetGenChanged]", expr: `ReclaimAbortStale /\ resetGen # reclaimSnapGen`},
+				{label: "ReclaimAbortStale[healthLatched]", expr: `ReclaimAbortStale /\ healthLatched`},
+				{label: "ReclaimAbortStale[walHalted]", expr: `ReclaimAbortStale /\ walHalted`},
+				{label: "InstallComplete[clearsShardHealth]", expr: `InstallComplete /\ healthLatched /\ ~healthLatched'`},
+				{label: "InstallComplete[preservesWALHalt]", expr: `InstallComplete /\ walHalted /\ walHalted'`},
+				{label: "EnvUnfence[afterInstallComplete]", expr: `EnvUnfence /\ installedValid`},
+				{label: "RecoverZeroRNoCkpt[nonzeroK]", expr: `RecoverZeroRNoCkpt /\ lsnK > 0 /\ lsnF' = lsnK + 1`},
+				{label: "RecoverReplayFromCheckpoint[rLessThanKPlus1]", expr: `RecoverReplayFromCheckpoint /\ lsnR > 0 /\ lsnR < lsnK + 1 /\ lsnF' = lsnR`},
+				{label: "ReleaseFloorForgetShard[preservesPR]", expr: `ReleaseFloorForgetShard /\ lsnF > 0 /\ lsnF' = 0 /\ lsnP > 0 /\ lsnP' = lsnP /\ lsnR > 0 /\ lsnR' = lsnR`},
 				{label: "CrashClean[running]", expr: `CrashClean /\ phase = "running"`},
 				{label: "CrashClean[quarantineMove]", expr: `CrashClean /\ phase = "quarantine_move"`},
+				{label: "CrashClean[resetsResetGen]", expr: `CrashClean /\ resetGen > 0 /\ resetGen' = 0`},
 				{label: "EnvFence[withStagedRecords]", expr: `EnvFence /\ stagedCount > 0`},
 			},
 		},
@@ -1666,6 +1697,69 @@ func TestShardModelActionCoverage(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ShardBugConfigs", func(t *testing.T) {
+		verifyShardBugConfigs(t, everystateBin, workers)
+	})
+}
+
+var tlaBugExpectRE = regexp.MustCompile(`(?m)^\\\*\s*EXPECT:\s*(\S+)\s*$`)
+
+// verifyShardBugConfigs checks every Shard*_Bug*.cfg in shard/spec/ against
+// everystate and asserts that it fails with the exact invariant or temporal
+// property named on its `\* EXPECT: <name>` line.
+func verifyShardBugConfigs(t *testing.T, everystateBin string, workers int) {
+	t.Helper()
+	dir := shardSpecDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	var cfgs []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, "Shard") && strings.Contains(name, "_Bug") && strings.HasSuffix(name, ".cfg") {
+			cfgs = append(cfgs, name)
+		}
+	}
+	sort.Strings(cfgs)
+	if len(cfgs) == 0 {
+		t.Fatalf("no Shard*_Bug*.cfg files found in %s", dir)
+	}
+	for _, cfgName := range cfgs {
+		raw, err := os.ReadFile(filepath.Join(dir, cfgName))
+		if err != nil {
+			t.Fatalf("read %s: %v", cfgName, err)
+		}
+		m := tlaBugExpectRE.FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatalf("%s missing '\\* EXPECT: <invariant>' header", cfgName)
+		}
+		expect := m[1]
+		idx := strings.Index(cfgName, "_Bug")
+		specName := cfgName[:idx] + ".tla"
+
+		args := []string{"-workers", strconv.Itoa(workers)}
+		if strings.Contains(string(raw), `\* DEADLOCK_CHECK_OFF`) {
+			args = append(args, "-deadlock")
+		}
+		args = append(args, "-config", cfgName, specName)
+		cmd := exec.Command(everystateBin, args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		outStr := string(out)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || (exitErr.ExitCode() != 12 && exitErr.ExitCode() != 13) {
+			t.Errorf("%s (%s): expected exit 12 or 13 violating %s, got err=%v\n%s", cfgName, specName, expect, err, outStr)
+			continue
+		}
+		invHit := strings.Contains(outStr, "Invariant "+expect+" is violated")
+		propHit := strings.Contains(outStr, "Temporal properties were violated") && strings.Contains(outStr, expect)
+		if !invHit && !propHit && exitErr.ExitCode() != 13 {
+			t.Errorf("%s (%s): exited %d but did not violate expected %s\n%s", cfgName, specName, exitErr.ExitCode(), expect, outStr)
+		}
+	}
+	t.Logf("Verified %d/%d Shard*_Bug*.cfg configs violate their EXPECT invariant/property", len(cfgs), len(cfgs))
 }
 
 // checkActionBranches fails the test when a listed branch never fires.
@@ -1709,6 +1803,10 @@ var shardCommitBranches = []actionBranch{
 	{label: "CompleteUnfenceFollower[clearsVerified]", expr: `CompleteUnfenceFollower /\ verifiedTerm > 0 /\ verifiedTerm' = 0`},
 	{label: "CrashAndRecover[primary]", expr: `CrashAndRecover /\ role = "primary"`},
 	{label: "CrashAndRecover[follower]", expr: `CrashAndRecover /\ role = "follower"`},
+	{label: "CrashAndRecover[zeroR_nonzeroK]", expr: `CrashAndRecover /\ R = 0 /\ K > 0 /\ F' = K + 1`},
+	{label: "CrashAndRecover[nonzeroR]", expr: `CrashAndRecover /\ R > 0 /\ F' = R`},
+	{label: "CrashAndRecover[resetsGens]", expr: `CrashAndRecover /\ stageGen > 0 /\ stageGen' = 0 /\ resetGen' = 0`},
+	{label: "EnvReleaseWALFloor[clearsFloorPreservesPR]", expr: `EnvReleaseWALFloor /\ F > 0 /\ F' = 0 /\ P > 0 /\ P' = P /\ R > 0 /\ R' = R`},
 }
 
 // shardStuckMutant names an action of a shard spec and a guard that never
@@ -1742,7 +1840,7 @@ func TestShardDeadlockGuard(t *testing.T) {
 		},
 		{
 			module: "ShardInstall",
-			action: "InstallRegisterAndUnfence",
+			action: "InstallComplete",
 			guard:  "~fenced",
 		},
 	}

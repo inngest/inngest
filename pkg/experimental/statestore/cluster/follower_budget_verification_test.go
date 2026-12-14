@@ -10,6 +10,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -504,13 +505,15 @@ func TestFollowerOverlayFullCommitAdvanceSurfacesErrors(t *testing.T) {
 	})
 }
 
-func TestIsOverlayFullAckMatchesKVAndQueue(t *testing.T) {
-	require.True(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: kvstore.ErrOverlayFull.Error()}))
-	require.True(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: stqueue.ErrOverlayFull.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: true, ErrMsg: stqueue.ErrOverlayFull.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedCatchup: true, ErrMsg: stqueue.ErrOverlayFull.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, NeedTruncate: true, ErrMsg: stqueue.ErrOverlayFull.Error()}))
-	require.False(t, isOverlayFullAck(ReplAckMsg{OK: false, ErrMsg: "some other error"}))
+func TestIsOverloadAckRequiresTypedReason(t *testing.T) {
+	require.True(t, isOverloadAck(ReplAckMsg{OK: false, OverloadReason: shard.OverloadOverlayBudget}))
+	require.True(t, isOverloadAck(ReplAckMsg{OK: false, OverloadReason: shard.OverloadArenaMemory}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: kvstore.ErrOverlayFull.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: stqueue.ErrOverlayFull.Error()}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: true, OverloadReason: shard.OverloadOverlayBudget}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, NeedCatchup: true, OverloadReason: shard.OverloadOverlayBudget}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, NeedTruncate: true, OverloadReason: shard.OverloadOverlayBudget}))
+	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: "some other error"}))
 }
 
 func TestCatchupApplyBatchWithDrainHandlesQueueOverlayFull(t *testing.T) {

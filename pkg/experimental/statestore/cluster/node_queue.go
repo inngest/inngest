@@ -18,6 +18,7 @@ import (
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -263,6 +264,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		Clock:                n.clock,
 		WALCoord:             n.walCoord,
 		WAL:                  w,
+		DirtySet:             &n.runtimeDirty,
 		ColdStore:            coldStore,
 		ColdIndex:            coldIdx,
 		StartFenced:          true,
@@ -344,23 +346,16 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	ms.store = qShard
 	ms.snap = qShard
 	repCfg.Store = qShard
+	sid := sr.ShardID
+	repCfg.OnPrimaryOpen = func() {
+		// Pure O(1) lock-free dirty marks on the replica control actor (zero cold
+		// reads); periodic loops clear idle shards on their next pass.
+		n.queueLeaderDirty.MarkDirty(sid)
+		n.queueMaintDirty.MarkDirty(sid)
+		n.reclaimDirty.MarkDirty(sid)
+		n.commitDirty.MarkDirty(sid)
+	}
 	return nil
-}
-
-func (n *Node) mountedQueueShards() []*mountedShard {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-		return nil
-	}
-	shards := make([]*mountedShard, 0, len(n.replicas))
-	for _, ms := range n.replicas {
-		if ms.queue != nil {
-			shards = append(shards, ms)
-		}
-	}
-	n.mu.RUnlock()
-	return shards
 }
 
 func isIgnorableQueueLoopErr(err error) bool {
@@ -427,8 +422,109 @@ func (n *Node) queueLeaderLoop(ctx context.Context) {
 	}
 }
 
+func queueShardHasLeaderWork(qs *QueueShard) bool {
+	if qs == nil {
+		return false
+	}
+	if qs.HasPendingApply() {
+		return true
+	}
+	tbl := qs.Table()
+	if tbl == nil {
+		return false
+	}
+	st := tbl.Stats()
+	if st.BacklogSize > 0 ||
+		st.InProgCount > 0 ||
+		st.ParkedPointerCount > 0 ||
+		st.L0ItemCount > 0 ||
+		st.ColdItemCount > 0 ||
+		st.PendingFinalizeCount > 0 ||
+		st.HotItemCount > 0 ||
+		st.OverlayBytes > 0 {
+		return true
+	}
+	return tbl.RunTrackerStats().TrackedRuns > 0
+}
+
+func queueShardHasMaintWork(qs *QueueShard) bool {
+	if qs == nil {
+		return false
+	}
+	if qs.MinActiveSnapLSN() > 0 {
+		return true
+	}
+	tbl := qs.Table()
+	if tbl == nil {
+		return false
+	}
+	st := tbl.Stats()
+	if st.ColdItemCount > 0 ||
+		st.CanceledGroups > 0 ||
+		st.CanceledItems > 0 ||
+		st.CanceledPointers > 0 ||
+		st.BulkCancelRules > 0 ||
+		tbl.HasPendingColdMaintWork() {
+		return true
+	}
+	if rt := qs.Runtime(); rt != nil {
+		if adapter, ok := rt.Engine().(*queueengine.ShardEngineAdapter); ok {
+			if cold := adapter.Cold(); cold != nil {
+				cs := cold.Stats()
+				if cs.LiveBlocks > cs.CheckpointBlocks ||
+					cs.DedicatedBlocks > 0 ||
+					cs.SharedSlabBlocks > 0 ||
+					cs.WheelBlocks > 0 ||
+					cs.AllocatedStagingSlabs > 0 ||
+					cs.PinnedBlocks > 0 ||
+					cs.LiveItems > 0 ||
+					cs.LiveSlots > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (n *Node) takeDirtyQueueShards(ds *shard.DirtySet) []*mountedShard {
+	if !n.dirtyTrackingEnabled {
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return nil
+		}
+		shards := make([]*mountedShard, 0, len(n.replicas))
+		for _, ms := range n.replicas {
+			if ms.queue != nil {
+				shards = append(shards, ms)
+			}
+		}
+		n.mu.RUnlock()
+		return shards
+	}
+	n.fanoutRuntimeDirty()
+	ids := ds.TakeDirty(nil)
+	if len(ids) == 0 {
+		return nil
+	}
+	n.mu.RLock()
+	if n.closed {
+		n.mu.RUnlock()
+		return nil
+	}
+	shards := make([]*mountedShard, 0, len(ids))
+	for _, id := range ids {
+		if ms := n.replicas[id]; ms != nil && ms.queue != nil {
+			shards = append(shards, ms)
+		}
+	}
+	n.mu.RUnlock()
+	return shards
+}
+
 func (n *Node) runQueueLeaderPass(ctx context.Context) {
-	shards := n.mountedQueueShards()
+	shards := n.takeDirtyQueueShards(&n.queueLeaderDirty)
 	if len(shards) == 0 {
 		return
 	}
@@ -436,7 +532,8 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, ms := range shards {
 		if ctx.Err() != nil {
-			break
+			n.queueLeaderDirty.MarkDirty(ms.shardID)
+			continue
 		}
 		wg.Add(1)
 		go func(ms *mountedShard) {
@@ -445,17 +542,26 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				n.queueLeaderDirty.MarkDirty(ms.shardID)
 				return
 			}
 			if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
+				// Re-mark primary shards with pending leader work so transient
+				// lease lapses or pre-lease promotions never starve L0 promotion.
+				if ms.replica != nil && ms.replica.Mode() == ModePrimary && queueShardHasLeaderWork(ms.queue) {
+					n.queueLeaderDirty.MarkDirty(ms.shardID)
+				}
 				return
 			}
+			n.queueLeaderVisitedShards.Add(1)
 			shardCtx, cancel := context.WithTimeout(ctx, queueLeaderShardTimeout)
 			defer cancel()
 			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
+			hadErr := false
 			err := ms.queue.WithTable(func(tbl *queueengine.Table) error {
 				if tbl.HasMaterializablePendingFinalizes() {
 					if _, mErr := tbl.MaterializePendingFinalizes(256); mErr != nil && !isIgnorableQueueLoopErr(mErr) {
+						hadErr = true
 						slog.Warn("cluster: queue MaterializePendingFinalizes failed",
 							"node_id", n.cfg.NodeID,
 							"shard_id", ms.shardID,
@@ -467,6 +573,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 					return nil
 				}
 				if _, pErr := tbl.PromoteDue(shardCtx, nowMS); pErr != nil && !isIgnorableQueueLoopErr(pErr) {
+					hadErr = true
 					slog.Warn("cluster: queue PromoteDue failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
@@ -477,6 +584,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 					return nil
 				}
 				if _, uErr := tbl.UnparkExpiredLimit(shardCtx, nowMS, 4096); uErr != nil && !isIgnorableQueueLoopErr(uErr) {
+					hadErr = true
 					slog.Warn("cluster: queue UnparkExpired failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
@@ -487,6 +595,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 					return nil
 				}
 				if _, sErr := tbl.Scavenge(shardCtx, stqueue.ScavengeReq{}); sErr != nil && !isIgnorableQueueLoopErr(sErr) {
+					hadErr = true
 					slog.Warn("cluster: queue Scavenge failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
@@ -500,6 +609,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				// with the table, through OpReconcileRun records.  it runs at most
 				// once per second and checks a bounded batch of runs.
 				if _, rErr := tbl.ReconcileRunTrackerTick(shardCtx, nowMS); rErr != nil && !isIgnorableQueueLoopErr(rErr) {
+					hadErr = true
 					slog.Warn("cluster: queue run tracker reconcile failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
@@ -509,6 +619,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				return nil
 			})
 			if err != nil && !isIgnorableQueueLoopErr(err) {
+				hadErr = true
 				slog.Warn("cluster: queue leader pass failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
@@ -520,6 +631,9 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			}
 			if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 				replay.PruneExpired(nowMS)
+			}
+			if hadErr || queueShardHasLeaderWork(ms.queue) {
+				n.queueLeaderDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)
 	}
@@ -570,7 +684,7 @@ func (n *Node) queueMaintLoop(ctx context.Context) {
 }
 
 func (n *Node) runQueueMaintPass(ctx context.Context) {
-	shards := n.mountedQueueShards()
+	shards := n.takeDirtyQueueShards(&n.queueMaintDirty)
 	if len(shards) == 0 {
 		return
 	}
@@ -578,7 +692,8 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, ms := range shards {
 		if ctx.Err() != nil {
-			break
+			n.queueMaintDirty.MarkDirty(ms.shardID)
+			continue
 		}
 		if ms.queue == nil || ms.queue.NeedsCatchup() {
 			continue
@@ -590,20 +705,34 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				n.queueMaintDirty.MarkDirty(ms.shardID)
 				return
 			}
 			if ms.queue == nil || ms.queue.NeedsCatchup() {
 				return
 			}
+			n.queueMaintVisitedShards.Add(1)
 			shardCtx, cancel := context.WithTimeout(ctx, queueMaintShardTimeout)
 			defer cancel()
 			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
-			if _, err := ms.queue.MaintainCold(shardCtx, nowMS); err != nil && !isIgnorableQueueLoopErr(err) {
+			stats, err := ms.queue.MaintainCold(shardCtx, nowMS)
+			hadErr := false
+			if err != nil && !isIgnorableQueueLoopErr(err) {
+				hadErr = true
 				slog.Warn("cluster: queue MaintainCold failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
 					"err", err,
 				)
+			}
+			didWork := stats.FIFOItemsTrimmed > 0 ||
+				stats.WheelItemsTrimmed > 0 ||
+				stats.DefragReclaimed > 0 ||
+				stats.BlocksFreed > 0 ||
+				stats.TombstonesGCd > 0 ||
+				stats.ColdIdxScrubbedKeys > 0
+			if hadErr || didWork || queueShardHasMaintWork(ms.queue) {
+				n.queueMaintDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)
 	}
@@ -613,145 +742,49 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 // --- Queue Client RPC Validation & Dispatch (128..191) ---
 
 func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, isWrite bool) (*mountedShard, *Table, uint64, error) {
-	tbl := n.currentTable()
-	var tableVer uint64
-	if tbl != nil {
-		tableVer = tbl.Version
-		if expected, ok := tbl.RouteQueueGroup(groupScope); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, 0, &WrongShardError{
-				ShardID:         hdr.ShardID,
-				ExpectedShardID: expected.ShardID,
-				TableVersion:    tableVer,
-				Reason:          "queue group routes to a different shard",
-			}
-		}
-	}
-
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
-	if ms == nil || ms.queue == nil {
-		var expectedID uint32
-		if tbl != nil {
-			if expected, ok := tbl.RouteQueueGroup(groupScope); ok {
-				expectedID = expected.ShardID
-			}
-		}
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:         hdr.ShardID,
-			ExpectedShardID: expectedID,
-			TableVersion:    tableVer,
-			Reason:          "queue shard not mounted on node",
-		}
-	}
-
-	if isWrite {
-		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, 0, err
-		}
-		return ms, tbl, 0, nil
-	}
-	term, err := ms.replica.CheckPrimaryReadTerm()
-	if err != nil {
-		return nil, tbl, 0, err
-	}
-	return ms, tbl, term, nil
+	return n.validateShardAccess(hdr, isWrite, shardAccessSpec{
+		kind:             ShardKindQueue,
+		routeReason:      "queue group routes to a different shard",
+		notMountedReason: "queue shard not mounted on node",
+		route: func(tbl *Table) (uint32, bool) {
+			expected, ok := tbl.RouteQueueGroup(groupScope)
+			return expected.ShardID, ok
+		},
+	})
 }
 
 func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, isWrite bool) (*mountedShard, *Table, uint64, error) {
-	tbl := n.currentTable()
 	if leaseToken == 0 {
-		return nil, tbl, 0, stqueue.ErrInvalidArg
+		return nil, n.currentTable(), 0, stqueue.ErrInvalidArg
 	}
-	var tableVer uint64
-	if tbl != nil {
-		tableVer = tbl.Version
-		if expected, ok := tbl.RouteQueueLease(leaseToken); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, 0, &WrongShardError{
-				ShardID:         hdr.ShardID,
-				ExpectedShardID: expected.ShardID,
-				TableVersion:    tableVer,
-				Reason:          "queue lease token routes to a different shard",
+	return n.validateShardAccess(hdr, isWrite, shardAccessSpec{
+		kind:             ShardKindQueue,
+		routeReason:      "queue lease token routes to a different shard",
+		notMountedReason: "queue shard not mounted on node",
+		route: func(tbl *Table) (uint32, bool) {
+			expected, ok := tbl.RouteQueueLease(leaseToken)
+			return expected.ShardID, ok
+		},
+		extraHeaderCheck: func(tableVer uint64) error {
+			if tokenShard := stqueue.ShardIDFromLeaseToken(leaseToken); tokenShard != hdr.ShardID {
+				return &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: tokenShard,
+					TableVersion:    tableVer,
+					Reason:          "queue lease token shard prefix mismatches header shard",
+				}
 			}
-		}
-	}
-	if tokenShard := stqueue.ShardIDFromLeaseToken(leaseToken); tokenShard != hdr.ShardID {
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:         hdr.ShardID,
-			ExpectedShardID: tokenShard,
-			TableVersion:    tableVer,
-			Reason:          "queue lease token shard prefix mismatches header shard",
-		}
-	}
-
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
-	if ms == nil || ms.queue == nil {
-		var expectedID uint32
-		if tbl != nil {
-			if expected, ok := tbl.RouteQueueLease(leaseToken); ok {
-				expectedID = expected.ShardID
-			}
-		}
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:         hdr.ShardID,
-			ExpectedShardID: expectedID,
-			TableVersion:    tableVer,
-			Reason:          "queue shard not mounted on node",
-		}
-	}
-
-	if isWrite {
-		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, 0, err
-		}
-		return ms, tbl, 0, nil
-	}
-	term, err := ms.replica.CheckPrimaryReadTerm()
-	if err != nil {
-		return nil, tbl, 0, err
-	}
-	return ms, tbl, term, nil
+			return nil
+		},
+	})
 }
 
 func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mountedShard, *Table, uint64, error) {
-	tbl := n.currentTable()
-	var tableVer uint64
-	if tbl != nil {
-		tableVer = tbl.Version
-		sr, ok := tbl.Shard(hdr.ShardID)
-		if !ok || sr.Kind != ShardKindQueue {
-			return nil, tbl, 0, &WrongShardError{
-				ShardID:      hdr.ShardID,
-				TableVersion: tableVer,
-				Reason:       "shard is not a queue shard",
-			}
-		}
-	}
-
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
-	if ms == nil || ms.queue == nil {
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:      hdr.ShardID,
-			TableVersion: tableVer,
-			Reason:       "queue shard not mounted on node",
-		}
-	}
-
-	if isWrite {
-		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, 0, err
-		}
-		return ms, tbl, 0, nil
-	}
-	term, err := ms.replica.CheckPrimaryReadTerm()
-	if err != nil {
-		return nil, tbl, 0, err
-	}
-	return ms, tbl, term, nil
+	return n.validateShardAccess(hdr, isWrite, shardAccessSpec{
+		kind:             ShardKindQueue,
+		routeReason:      "shard is not a queue shard",
+		notMountedReason: "queue shard not mounted on node",
+	})
 }
 
 func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {

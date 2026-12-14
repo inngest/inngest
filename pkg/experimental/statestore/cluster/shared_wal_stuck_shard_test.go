@@ -3898,7 +3898,7 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 	faultIdx.getItemErr.Store(&eio)
 
 	f := NewFollower(shardID, qs, clk)
-	ack := f.HandleBatch(ReplBatchMsg{
+	batch := ReplBatchMsg{
 		ShardID:            shardID,
 		Epoch:              1,
 		Term:               1,
@@ -3906,8 +3906,24 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 		PrevPrefixHash:     h2,
 		LeaderCommittedLSN: 2,
 		Records:            []wal.Record{rec3},
-	})
+	}
+	ack := f.HandleBatch(batch)
 	require.False(t, ack.OK)
+	// Under shard.Runtime, SetCommittedLSN(2) performs zero synchronous Apply
+	// and wakes the background applier asynchronously. Wait for the applier to
+	// hit the injected fatal cold-index EIO and latch UnhealthyError, then
+	// verify HandleBatch surfaces NeedCatchup + ApplyDiverged.
+	require.Eventually(t, func() bool {
+		return errors.Is(qs.UnhealthyError(), syscall.EIO)
+	}, 5*time.Second, time.Millisecond, "fatal cold-index error must latch Shard.UnhealthyError")
+	if !ack.NeedCatchup {
+		// Next heartbeat / commit-advance batch observes the latched fatal
+		// UnhealthyError and transitions the follower to NeedCatchup + ApplyDiverged.
+		hb := batch
+		hb.Records = nil
+		ack = f.HandleBatch(hb)
+		require.False(t, ack.OK)
+	}
 	require.True(t, ack.NeedCatchup, "fatal cold-index error during overlay-full commit advance must request catchup (errMsg=%q)", ack.ErrMsg)
 	require.True(t, f.ApplyDiverged(), "fatal cold-index error during overlay-full commit advance must latch ApplyDiverged")
 	require.ErrorIs(t, qs.UnhealthyError(), syscall.EIO, "fatal cold-index error must latch Shard.UnhealthyError")

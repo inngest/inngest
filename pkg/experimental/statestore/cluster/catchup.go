@@ -3774,7 +3774,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 	if err == nil {
 		return nil
 	}
-	if !isOverlayFullErr(err) {
+	if _, isOverload := asOverloadError(err); !isOverload {
 		return err
 	}
 	if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {
@@ -3784,7 +3784,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 	if err == nil {
 		return nil
 	}
-	if !isOverlayFullErr(err) || len(batch) == 1 {
+	if _, isOverload := asOverloadError(err); !isOverload || len(batch) == 1 {
 		return err
 	}
 	// The batch itself exceeds available overlay headroom (for example when
@@ -3797,7 +3797,7 @@ func (r *Replica) applyCatchupBatchWithDrain(
 		}
 		single := batch[i : i+1]
 		if err := applyAndRecord(single); err != nil {
-			if !isOverlayFullErr(err) {
+			if _, isOverload := asOverloadError(err); !isOverload {
 				return err
 			}
 			if drainErr := r.drainCatchupOverlay(ctx, leaderCommittedLSN); drainErr != nil {

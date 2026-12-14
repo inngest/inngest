@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -28,9 +29,26 @@ func isFollowerClosedErr(err error) bool {
 		errors.Is(err, wal.ErrWALClosed)
 }
 
-func isOverlayFullErr(err error) bool {
-	return errors.Is(err, kvstore.ErrOverlayFull) ||
-		errors.Is(err, stqueue.ErrOverlayFull)
+// asOverloadError extracts a typed *shard.OverloadError from err, mapping
+// exported KV, Queue, and Idempotency overload sentinels onto their exact
+// shard.OverloadReason without error-text matching.
+func asOverloadError(err error) (*shard.OverloadError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if oe, ok := shard.IsOverload(err); ok {
+		return oe, true
+	}
+	switch {
+	case errors.Is(err, kvstore.ErrOverlayFull),
+		errors.Is(err, stqueue.ErrOverlayFull),
+		errors.Is(err, ErrIdemOverlayFull):
+		return &shard.OverloadError{Reason: shard.OverloadOverlayBudget, Err: err}, true
+	case errors.Is(err, stqueue.ErrArenaFull):
+		return &shard.OverloadError{Reason: shard.OverloadArenaMemory, Err: err}, true
+	default:
+		return nil, false
+	}
 }
 
 // followerStore is the minimal replication apply interface shared by
@@ -1302,6 +1320,42 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		}
 	}
 
+	// Reject both heartbeats and data batches consistently before touching the
+	// WAL whenever the underlying shard store has latched a fatal health error.
+	if f.store != nil {
+		if hs, ok := f.store.(healthCheckStore); ok {
+			if unhealthyErr := hs.UnhealthyError(); unhealthyErr != nil {
+				if errors.Is(unhealthyErr, wal.ErrWALHalted) || (f.wal != nil && f.wal.Halted()) {
+					return ReplAckMsg{
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: false,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
+					}
+				}
+				f.recordApplyDivergedLocked(ctx, "store_unhealthy", unhealthyErr)
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: true,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
+				}
+			}
+		}
+	}
+
 	// Replicated data records (LSN > 0) and non-zero truncate anchors must carry
 	// a non-zero PrefixHash before overlap verification, anchor verification, or
 	// WAL mutation so a missing hash can never bypass verification or let the
@@ -1794,7 +1848,9 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
 				return f.needTruncateAckLocked(err.Error())
 			}
-			if isOverlayFullErr(err) && max(stDur, stStaged) <= f.durableLSN {
+			var overloadReason shard.OverloadReason
+			if oe, isOverload := asOverloadError(err); isOverload && max(stDur, stStaged) <= f.durableLSN {
+				overloadReason = oe.Reason
 				// Deliver the verified commit watermark even when the new batch
 				// cannot enter a full overlay so already-durable records on
 				// this follower can drain and clear overlay space.
@@ -1813,7 +1869,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 								ErrMsg:     commitErr.Error(),
 							}
 						}
-						if !isOverlayFullErr(commitErr) && !errors.Is(commitErr, stqueue.ErrArenaFull) {
+						if _, commitOverload := asOverloadError(commitErr); !commitOverload {
 							f.recordApplyDivergedLocked(ctx, "overlay_commit_advance", commitErr)
 							return ReplAckMsg{
 								ShardID:     f.shardID,
@@ -1839,23 +1895,28 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				// rebuilt or caught up so retries can never silently skip records.
 				f.recordApplyDivergedLocked(ctx, "apply_replicated", err)
 				needCatchup = true
+			} else if hs, ok := f.store.(healthCheckStore); ok && hs.UnhealthyError() != nil {
+				f.recordApplyDivergedLocked(ctx, "store_unhealthy", hs.UnhealthyError())
+				needCatchup = true
 			} else if isWALConflict {
 				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
 			}
 			if needCatchup {
 				f.needsCatchup = true
+				overloadReason = shard.OverloadUnknown
 			}
 			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: needCatchup,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      err.Error(),
+				ShardID:        f.shardID,
+				Epoch:          f.epoch,
+				Term:           f.term,
+				OK:             false,
+				NeedCatchup:    needCatchup,
+				LastTerm:       f.lastTerm,
+				DurableLSN:     f.durableLSN,
+				AppliedLSN:     f.appliedLSN,
+				PrefixHash:     f.prefixHash,
+				ErrMsg:         err.Error(),
+				OverloadReason: overloadReason,
 			}
 		}
 	}

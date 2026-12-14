@@ -406,6 +406,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		Clock:                n.clock,
 		WALCoord:             n.walCoord,
 		WAL:                  w,
+		DirtySet:             &n.runtimeDirty,
 		Backend:              backend,
 		CommitTracking:       true,
 		StartFenced:          true,
@@ -428,6 +429,18 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	ms.store = kvShard
 	ms.snap = kvShard
 	repCfg.Store = kvShard
+	sid := sr.ShardID
+	repCfg.OnPrimaryOpen = func() {
+		if kvShard.HasSweepableData() {
+			n.sweepDirty.MarkDirty(sid)
+		}
+		if kvShard.HasPendingReclaim() || kvShard.HasPendingApply() {
+			n.reclaimDirty.MarkDirty(sid)
+		}
+		if kvShard.HasPendingApply() {
+			n.commitDirty.MarkDirty(sid)
+		}
+	}
 	if repCfg.AckTimeout <= 0 {
 		repCfg.AckTimeout = DefaultKVAckTimeout
 	}
@@ -479,14 +492,77 @@ func (n *Node) mountedKVShards() []*KVShard {
 	return kvShards
 }
 
-func (n *Node) mountedDeferredApplyShards() []deferredApplyShard {
+func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
+	if ms == nil {
+		return
+	}
+	var w *wal.WAL
+	if n.walCoord != nil {
+		w = n.walCoord.WAL()
+	}
+	sid := ms.shardID
+	if ms.kv != nil {
+		if ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply() {
+			n.reclaimDirty.MarkDirty(sid)
+		}
+		if ms.kv.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+			n.commitDirty.MarkDirty(sid)
+		}
+		if ms.kv.HasSweepableData() {
+			n.sweepDirty.MarkDirty(sid)
+		}
+		return
+	}
+	if ms.queue != nil {
+		if ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply() {
+			n.reclaimDirty.MarkDirty(sid)
+		}
+		if ms.queue.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+			n.commitDirty.MarkDirty(sid)
+		}
+		if queueShardHasLeaderWork(ms.queue) {
+			n.queueLeaderDirty.MarkDirty(sid)
+		}
+		if queueShardHasMaintWork(ms.queue) {
+			n.queueMaintDirty.MarkDirty(sid)
+		}
+	}
+}
+
+func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
+	if !n.dirtyTrackingEnabled {
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return nil
+		}
+		shards := make([]deferredApplyShard, 0, len(n.replicas))
+		for _, ms := range n.replicas {
+			if ms.kv != nil {
+				shards = append(shards, ms.kv)
+			} else if ms.queue != nil {
+				shards = append(shards, ms.queue)
+			}
+		}
+		n.mu.RUnlock()
+		return shards
+	}
+	n.fanoutRuntimeDirty()
+	ids := n.commitDirty.TakeDirty(nil)
+	if len(ids) == 0 {
+		return nil
+	}
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
 		return nil
 	}
-	shards := make([]deferredApplyShard, 0, len(n.replicas))
-	for _, ms := range n.replicas {
+	shards := make([]deferredApplyShard, 0, len(ids))
+	for _, id := range ids {
+		ms := n.replicas[id]
+		if ms == nil {
+			continue
+		}
 		if ms.kv != nil {
 			shards = append(shards, ms.kv)
 		} else if ms.queue != nil {
@@ -497,7 +573,20 @@ func (n *Node) mountedDeferredApplyShards() []deferredApplyShard {
 	return shards
 }
 
-// hasUnpersistedCommit reports whether at least one mounted deferred-apply
+func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persistErr error) {
+	var w *wal.WAL
+	if n.walCoord != nil {
+		w = n.walCoord.WAL()
+	}
+	for _, sh := range shards {
+		sid := sh.ShardID()
+		if persistErr != nil || sh.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+			n.commitDirty.MarkDirty(sid)
+		}
+	}
+}
+
+// hasUnpersistedCommit reports whether at least one dirty deferred-apply
 // shard (KV or Queue) has a committed LSN ahead of its durably persisted
 // commit watermark in the WAL.
 func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
@@ -517,7 +606,7 @@ func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
 	return false
 }
 
-// hasUnpersistedCommitBlockingApply reports whether any mounted deferred-apply
+// hasUnpersistedCommitBlockingApply reports whether any dirty deferred-apply
 // shard has an unpersisted commit watermark and has already drained its
 // previously persisted records, so persisting wal.ckpt now will immediately
 // unblock apply or spill.
@@ -547,16 +636,11 @@ func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bo
 	return false
 }
 
-// PersistKVCommitsNow executes one synchronous node-wide commit-persistence
-// and apply-notification pass across all mounted deferred-apply shards (KV and
-// Queue). When no such shards are mounted or none has an unpersisted commit
-// watermark, it skips wal.ckpt I/O completely and still wakes any shard with
-// pending apply work.
-func (n *Node) PersistKVCommitsNow() error {
-	shards := n.mountedDeferredApplyShards()
+func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
 	if len(shards) == 0 {
 		return nil
 	}
+	n.persistVisitedShards.Add(uint64(len(shards)))
 
 	var persistErr error
 	persistedAny := false
@@ -592,7 +676,17 @@ func (n *Node) PersistKVCommitsNow() error {
 			}
 		}
 	}
+	n.remarkDirtyDeferredApplyShards(shards, persistErr)
 	return persistErr
+}
+
+// PersistKVCommitsNow executes one synchronous node-wide commit-persistence
+// and apply-notification pass across dirty deferred-apply shards (KV and
+// Queue). When no such shards are dirty or none has an unpersisted commit
+// watermark, it skips wal.ckpt I/O completely and still wakes any dirty shard
+// with pending apply work.
+func (n *Node) PersistKVCommitsNow() error {
+	return n.persistDeferredCommits(n.takeDirtyDeferredApplyShards())
 }
 
 // kvCommitPersistLoop runs a single node-wide commit-persister goroutine that
@@ -675,9 +769,9 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		lastPersistMono time.Duration
 		lastCkptMono    = n.clock.MonoNow()
 	)
-	runPersistPass := func() {
+	runPersistPass := func(shards []deferredApplyShard) {
 		cancelEarly()
-		if err := n.PersistKVCommitsNow(); err != nil {
+		if err := n.persistDeferredCommits(shards); err != nil {
 			mono, wall := n.kvClockTimes()
 			if shouldLog, consecutive, suppressed := n.kvMetrics.persistErrWarn.Fail(mono, wall, err); shouldLog {
 				slog.Error("cluster: persist kv commits failed",
@@ -697,44 +791,48 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	}
 
 	runEarlyPass := func() {
-		shards := n.mountedDeferredApplyShards()
+		shards := n.takeDirtyDeferredApplyShards()
 		if len(shards) == 0 {
 			return
 		}
 		if n.hasUnpersistedCommitBlockingApply(shards) {
-			runPersistPass()
+			runPersistPass(shards)
 			return
 		}
 		// Skip wal.ckpt rewrite when no shard is blocked on an unpersisted
 		// commit watermark; wake any shard with pending apply work with zero I/O.
+		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
 			if sh.HasPendingApply() {
 				sh.NotifyPersistedCommit()
 			}
 		}
+		n.remarkDirtyDeferredApplyShards(shards, nil)
 		lastPersistMono = n.clock.MonoNow()
 		hasPersisted = true
 	}
 
 	runPeriodicPass := func() {
-		shards := n.mountedDeferredApplyShards()
+		shards := n.takeDirtyDeferredApplyShards()
 		if len(shards) == 0 {
 			return
 		}
 		now := n.clock.MonoNow()
 		if now-lastCkptMono >= ckptFallbackInterval {
 			if n.hasUnpersistedCommit(shards) {
-				runPersistPass()
+				runPersistPass(shards)
 				return
 			}
 			lastCkptMono = now
 		}
 		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
+		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
 			if sh.HasPendingApply() {
 				sh.NotifyPersistedCommit()
 			}
 		}
+		n.remarkDirtyDeferredApplyShards(shards, nil)
 	}
 
 	for {
@@ -822,31 +920,56 @@ func (n *Node) kvSweepLoop(ctx context.Context) {
 }
 
 func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]byte, initialized map[uint32]bool) {
-	n.mu.RLock()
-	if n.closed {
-		n.mu.RUnlock()
-		return
-	}
-	shards := make([]*mountedShard, 0, len(n.replicas))
-	mountedIDs := make(map[uint32]struct{}, len(n.replicas))
-	for id, ms := range n.replicas {
-		if ms.kv != nil {
+	var shards []*mountedShard
+	if n.dirtyTrackingEnabled {
+		n.fanoutRuntimeDirty()
+		dirtyIDs := n.sweepDirty.TakeDirty(nil)
+		if len(dirtyIDs) == 0 {
+			return
+		}
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return
+		}
+		shards = make([]*mountedShard, 0, len(dirtyIDs))
+		for _, id := range dirtyIDs {
+			ms := n.replicas[id]
+			if ms == nil || ms.kv == nil {
+				delete(cursors, id)
+				delete(initialized, id)
+				continue
+			}
 			shards = append(shards, ms)
-			mountedIDs[id] = struct{}{}
 		}
-	}
-	n.mu.RUnlock()
-
-	for id := range initialized {
-		if _, ok := mountedIDs[id]; !ok {
-			delete(cursors, id)
-			delete(initialized, id)
+		if len(cursors) > len(n.replicas) {
+			for id := range cursors {
+				if ms := n.replicas[id]; ms == nil || ms.kv == nil {
+					delete(cursors, id)
+				}
+			}
 		}
-	}
-	for id := range cursors {
-		if _, ok := mountedIDs[id]; !ok {
-			delete(cursors, id)
+		if len(initialized) > len(n.replicas) {
+			for id := range initialized {
+				if ms := n.replicas[id]; ms == nil || ms.kv == nil {
+					delete(initialized, id)
+				}
+			}
 		}
+		n.mu.RUnlock()
+	} else {
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return
+		}
+		shards = make([]*mountedShard, 0, len(n.replicas))
+		for _, ms := range n.replicas {
+			if ms.kv != nil {
+				shards = append(shards, ms)
+			}
+		}
+		n.mu.RUnlock()
 	}
 
 	clk := n.clock
@@ -856,22 +979,35 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 	}
 	for _, ms := range shards {
 		if ctx.Err() != nil {
-			return
+			n.sweepDirty.MarkDirty(ms.shardID)
+			continue
 		}
 		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
 			delete(cursors, ms.shardID)
 			delete(initialized, ms.shardID)
+			// Re-mark primary shards with sweepable data so transient lease
+			// lapses or pre-lease promotions never starve TTL expiry.
+			if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.kv.HasSweepableData() {
+				n.sweepDirty.MarkDirty(ms.shardID)
+			}
 			continue
 		}
+		// Skip idle KV shards that have never recorded any KV data mutation
+		// (only control records such as RecTermBarrier).
+		if n.dirtyTrackingEnabled && !ms.kv.HasSweepableData() {
+			continue
+		}
+		n.kvSweepVisitedShards.Add(1)
 		if !initialized[ms.shardID] {
 			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, clk.Now().UnixNano())
 			cursors[ms.shardID] = kvengine.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
 		}
 		shardStartMono := clk.MonoNow()
+		stillPrimary := true
 		for pass := 0; pass < maxAdaptiveSweepPasses; pass++ {
 			if ctx.Err() != nil {
-				return
+				break
 			}
 			if pass > 0 && clk.MonoNow()-shardStartMono >= maxAdaptiveSweepTimePerShard {
 				break
@@ -879,6 +1015,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			if pass > 0 && (ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil) {
 				delete(cursors, ms.shardID)
 				delete(initialized, ms.shardID)
+				stillPrimary = ms.replica != nil && ms.replica.Mode() == ModePrimary
 				break
 			}
 			var (
@@ -898,6 +1035,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
 					delete(cursors, ms.shardID)
 					delete(initialized, ms.shardID)
+					stillPrimary = !errors.Is(err, engine.ErrEngineClosed) && ms.replica != nil && ms.replica.Mode() == ModePrimary
 					break
 				}
 				if errors.Is(err, context.Canceled) {
@@ -926,53 +1064,24 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				break
 			}
 		}
+		// Keep active primary KV shards in sweepDirty so future TTLs expire on
+		// schedule; idle never-written shards and followers are skipped.
+		if stillPrimary && ms.kv.HasSweepableData() {
+			n.sweepDirty.MarkDirty(ms.shardID)
+		}
 	}
 }
 
 func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite bool) (*mountedShard, *Table, uint64, error) {
-	tbl := n.currentTable()
-	var tableVer uint64
-	if tbl != nil {
-		tableVer = tbl.Version
-		if expected, ok := tbl.RouteKVKey(key); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, 0, &WrongShardError{
-				ShardID:         hdr.ShardID,
-				ExpectedShardID: expected.ShardID,
-				TableVersion:    tableVer,
-				Reason:          "kv key routes to a different shard",
-			}
-		}
-	}
-
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
-	if ms == nil || ms.kv == nil {
-		var expectedID uint32
-		if tbl != nil {
-			if expected, ok := tbl.RouteKVKey(key); ok {
-				expectedID = expected.ShardID
-			}
-		}
-		return nil, tbl, 0, &WrongShardError{
-			ShardID:         hdr.ShardID,
-			ExpectedShardID: expectedID,
-			TableVersion:    tableVer,
-			Reason:          "kv shard not mounted on node",
-		}
-	}
-
-	if isWrite {
-		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return ms, tbl, 0, err
-		}
-		return ms, tbl, 0, nil
-	}
-	term, err := ms.replica.CheckPrimaryReadTerm()
-	if err != nil {
-		return ms, tbl, 0, err
-	}
-	return ms, tbl, term, nil
+	return n.validateShardAccess(hdr, isWrite, shardAccessSpec{
+		kind:             ShardKindKV,
+		routeReason:      "kv key routes to a different shard",
+		notMountedReason: "kv shard not mounted on node",
+		route: func(tbl *Table) (uint32, bool) {
+			expected, ok := tbl.RouteKVKey(key)
+			return expected.ShardID, ok
+		},
+	})
 }
 
 // acquireKVBulkReadSem claims a per-shard bulk read slot without blocking so a

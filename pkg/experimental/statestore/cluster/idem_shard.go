@@ -21,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -453,8 +454,13 @@ func (s *IdemStore) Claim(
 			if count := s.overlayCount.Load(); count >= int64(s.pebble.hardOverlayMaxItems) {
 				st.mu.Unlock()
 				s.maybePersistOverlay()
-				err := fmt.Errorf("cluster: idem shard %d overlay full (%d >= %d): %w: %w",
+				baseErr := fmt.Errorf("cluster: idem shard %d overlay full (%d >= %d): %w: %w",
 					s.shardID, count, s.pebble.hardOverlayMaxItems, ErrIdemOverlayFull, statestore.ErrLimitExceeded)
+				err := &shard.OverloadError{
+					Reason: shard.OverloadOverlayBudget,
+					Detail: fmt.Sprintf("idem shard %d overlay %d >= %d", s.shardID, count, s.pebble.hardOverlayMaxItems),
+					Err:    baseErr,
+				}
 				if shouldLog, consecutive, suppressed := s.pebble.overlayFullWarn.Fail(s.clock.MonoNow(), s.clock.Now(), err); shouldLog {
 					slog.Warn("cluster: idem overlay hard cap reached",
 						"shard_id", s.shardID,

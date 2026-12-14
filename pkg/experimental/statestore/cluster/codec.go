@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
@@ -359,12 +360,16 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 func EncodeReplAck(m ReplAckMsg) []byte {
 	hasTruncate := m.NeedTruncate || len(m.Anchors) > 0
 	hasQueueWait := m.QueueWaitLatencyUS > 0
+	hasOverload := m.OverloadReason != shard.OverloadUnknown
 	hint := 72 + len(m.ErrMsg) + len(m.BootID)
-	if hasTruncate || hasQueueWait {
+	if hasTruncate || hasQueueWait || hasOverload {
 		hint += 5 + len(m.Anchors)*24
 	}
-	if hasQueueWait {
+	if hasQueueWait || hasOverload {
 		hint += 8
+	}
+	if hasOverload {
+		hint++
 	}
 	w := newBinWriter(hint)
 	w.putUint32(m.ShardID)
@@ -378,10 +383,10 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 	w.putUint64(m.PrefixHash)
 	w.putUint64(m.ApplyLatencyUS)
 	w.putString(m.ErrMsg)
-	if m.BootID != "" || hasTruncate || hasQueueWait {
+	if m.BootID != "" || hasTruncate || hasQueueWait || hasOverload {
 		w.putString(m.BootID)
 	}
-	if hasTruncate || hasQueueWait {
+	if hasTruncate || hasQueueWait || hasOverload {
 		w.putBool(m.NeedTruncate)
 		w.putUint32(uint32(len(m.Anchors)))
 		for _, a := range m.Anchors {
@@ -390,8 +395,11 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 			w.putUint64(a.PrefixHash)
 		}
 	}
-	if hasQueueWait {
+	if hasQueueWait || hasOverload {
 		w.putUint64(m.QueueWaitLatencyUS)
+	}
+	if hasOverload {
+		w.putUint8(uint8(m.OverloadReason))
 	}
 	return w.buf
 }
@@ -471,6 +479,13 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 		if m.QueueWaitLatencyUS, err = r.getUint64(); err != nil {
 			return m, err
 		}
+	}
+	if r.remaining() > 0 {
+		reason, err := r.getUint8()
+		if err != nil {
+			return m, err
+		}
+		m.OverloadReason = shard.OverloadReason(reason)
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err

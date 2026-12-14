@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -775,11 +776,12 @@ func TestReplicatorPeerStatusAndSlogWarnRecovery(t *testing.T) {
 				return 0, nil, errors.New("simulated peer disconnect")
 			case 1:
 				return MsgReplAck, EncodeReplAck(ReplAckMsg{
-					ShardID: batch.ShardID,
-					Epoch:   batch.Epoch,
-					Term:    batch.Term,
-					OK:      false,
-					ErrMsg:  kvstore.ErrOverlayFull.Error(),
+					ShardID:        batch.ShardID,
+					Epoch:          batch.Epoch,
+					Term:           batch.Term,
+					OK:             false,
+					OverloadReason: shard.OverloadOverlayBudget,
+					ErrMsg:         kvstore.ErrOverlayFull.Error(),
 				}), nil
 			default:
 				var last uint64

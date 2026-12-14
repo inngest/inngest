@@ -12,9 +12,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
@@ -305,6 +305,10 @@ type rejectionReason uint8
 
 const (
 	rejOverlayFull rejectionReason = iota
+	rejOverloadStagedRecords
+	rejOverloadBackpressure
+	rejOverloadArenaMemory
+	rejOverloadWALPending
 	rejLimitExceeded
 	rejIndexFull
 	rejIndexBudgetSoftLimit
@@ -320,23 +324,47 @@ const (
 )
 
 var rejectionReasonNames = [rejectionReasonCount]string{
-	rejOverlayFull:          "overlay_full",
-	rejLimitExceeded:        "limit_exceeded",
-	rejIndexFull:            "index_full",
-	rejIndexBudgetSoftLimit: "index_budget_soft_limit",
-	rejSlabOOM:              "slab_oom",
-	rejNotPrimary:           "not_primary",
-	rejWrongShard:           "wrong_shard",
-	rejFenced:               "fenced",
-	rejOverloaded:           "overloaded",
-	rejInvalidArg:           "invalid_arg",
-	rejTooLarge:             "too_large",
-	rejTimeout:              "timeout",
+	rejOverlayFull:           "overlay_full",
+	rejOverloadStagedRecords: "staged_records",
+	rejOverloadBackpressure:  "backpressure",
+	rejOverloadArenaMemory:   "arena_memory",
+	rejOverloadWALPending:    "wal_pending",
+	rejLimitExceeded:         "limit_exceeded",
+	rejIndexFull:             "index_full",
+	rejIndexBudgetSoftLimit:  "index_budget_soft_limit",
+	rejSlabOOM:               "slab_oom",
+	rejNotPrimary:            "not_primary",
+	rejWrongShard:            "wrong_shard",
+	rejFenced:                "fenced",
+	rejOverloaded:            "overloaded",
+	rejInvalidArg:            "invalid_arg",
+	rejTooLarge:              "too_large",
+	rejTimeout:               "timeout",
+}
+
+func overloadRejectionReason(reason shard.OverloadReason) rejectionReason {
+	switch reason {
+	case shard.OverloadOverlayBudget:
+		return rejOverlayFull
+	case shard.OverloadStagedRecords:
+		return rejOverloadStagedRecords
+	case shard.OverloadBackpressure:
+		return rejOverloadBackpressure
+	case shard.OverloadArenaMemory:
+		return rejOverloadArenaMemory
+	case shard.OverloadWALPending:
+		return rejOverloadWALPending
+	default:
+		return rejOverloaded
+	}
 }
 
 func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejection bool) {
 	if err == nil {
 		return statusOK, 0, false
+	}
+	if oe, ok := asOverloadError(err); ok {
+		return statusOverlayFull, overloadRejectionReason(oe.Reason), true
 	}
 	switch {
 	case errors.Is(err, statestore.ErrNotFound),
@@ -350,9 +378,6 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		errors.Is(err, ErrIdemTombstone),
 		errors.Is(err, ErrAlreadyExists):
 		return statusConflict, 0, false
-	case errors.Is(err, kvstore.ErrOverlayFull),
-		errors.Is(err, stqueue.ErrOverlayFull):
-		return statusOverlayFull, rejOverlayFull, true
 	case errors.Is(err, engine.ErrIndexFull):
 		return statusLimitExceeded, rejIndexFull, true
 	case errors.Is(err, engine.ErrIndexBudgetSoftLimit):

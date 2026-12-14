@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,8 +69,8 @@ func (c adversarialErrorClass) String() string {
 }
 
 var (
-	errAdversarialTransientKV           = errors.New("adversarial: injected transient kv apply fault")
-	errAdversarialFatalKV               = errors.New("adversarial: injected fatal kv storage fault")
+	errAdversarialTransientKV           = fmt.Errorf("adversarial: injected transient kv apply fault: %w", kvstore.ErrOverlayFull)
+	errAdversarialFatalKV               = fmt.Errorf("adversarial: injected fatal kv storage fault: %w", syscall.EIO)
 	errAdversarialTransientQueueColdIdx = fmt.Errorf("adversarial: injected transient queue cold index fault: %w", queueengine.ErrColdIndexDraining)
 )
 
@@ -1152,7 +1153,7 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 		runAdversarialPointInterleaving(t, adversarialInterleavingSpec{
 			Name:        "queue-fence-at-finish-before-commit",
 			Seed:        101,
-			TargetPoint: "queue.finish.before_commit",
+			TargetPoint: "shard.finish.before_commit",
 			FaultClass:  advErrNone,
 			PrimaryOp: func(ctx context.Context) error {
 				_, err := sh.Table().Enqueue(ctx, stqueue.EnqueueReq{
@@ -1169,7 +1170,7 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 				return err
 			},
 			CheckInvariants: func(t testing.TB, res adversarialInterleavingResult) {
-				require.True(t, res.ConcurrentRanWhilePaused, "Fence must complete while primary is paused at queue.finish.before_commit")
+				require.True(t, res.ConcurrentRanWhilePaused, "Fence must complete while primary is paused at shard.finish.before_commit")
 				require.NoError(t, res.ConcurrentErr)
 				require.Error(t, res.PrimaryErr, "staged primary write fenced before commit must not silently succeed")
 				require.True(t, sh.IsFenced())
@@ -1205,7 +1206,7 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 		runAdversarialPointInterleaving(t, adversarialInterleavingSpec{
 			Name:        "queue-fence-read-at-reclaim-after-flush",
 			Seed:        102,
-			TargetPoint: "queue.reclaim.after_flush",
+			TargetPoint: "shard.reclaim.after_checkpoint",
 			FaultClass:  advErrNone,
 			PrimaryOp: func(_ context.Context) error {
 				return sh.ReclaimWAL()
@@ -1335,6 +1336,9 @@ func (f *queueAdvFixture) enqueue(ctx context.Context) error {
 // still accepts writes and writes a checkpoint after the interleaving.
 func (f *queueAdvFixture) followUp(ctx context.Context) error {
 	if f.sh.IsFenced() {
+		if err := f.sh.FlushPendingReplicatedContext(ctx); err != nil {
+			return fmt.Errorf("follow-up flush: %w", err)
+		}
 		f.sh.Unfence(1)
 	}
 	if err := f.enqueue(ctx); err != nil {
@@ -1430,6 +1434,14 @@ func discoverAdversarialPoints(t *testing.T, op func() error) []string {
 var queueAdvReadWaitsAt = map[string]string{
 	"queue.enqueue.before_stage": "Enqueue keeps the stripe lock from before_stripe through staging, " +
 		"and PeekPointer takes the same stripe lock",
+	"enqueue/shard.stage.before_wal": "Enqueue calls log.Stage while holding the stripe lock, " +
+		"and PeekPointer takes the same stripe lock",
+	"enqueue/shard.stage.after_wal": "Enqueue calls log.Stage while holding the stripe lock, " +
+		"and PeekPointer takes the same stripe lock",
+	"claim/shard.stage.before_wal": "ClaimBatch calls log.Stage while holding the stripe lock, " +
+		"and PeekPointer takes the same stripe lock",
+	"claim/shard.stage.after_wal": "ClaimBatch calls log.Stage while holding the stripe lock, " +
+		"and PeekPointer takes the same stripe lock",
 	"queue.checkpoint.after_capture": "the checkpoint keeps coldGateMu locked through the cold block flush, " +
 		"and PeekPointer on a pointer with cold items takes coldGateMu",
 	"coldqueue.checkpoint.before_commit_footer": "the checkpoint keeps coldGateMu locked through the checkpoint file write, " +
@@ -1473,7 +1485,10 @@ func runQueueAllPointsMatrix(t *testing.T) {
 func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, point string, fc adversarialErrorClass, fence bool) {
 	ctx := context.Background()
 	readOp := fc != advErrCallerValidation && !fence
-	waitReason, readWaits := queueAdvReadWaitsAt[point]
+	waitReason, readWaits := queueAdvReadWaitsAt[op.name+"/"+point]
+	if !readWaits {
+		waitReason, readWaits = queueAdvReadWaitsAt[point]
+	}
 	readWaits = readWaits && readOp
 	res := runAdversarialPointInterleaving(t, adversarialInterleavingSpec{
 		Name:                          fmt.Sprintf("queue-%s-%s-%s", op.name, point, fc),
@@ -1901,14 +1916,7 @@ func runKVAllPointsCase(t *testing.T, f *kvAdvFixture, op kvAdvOp, point string,
 	case advErrFatalStorage:
 		require.Equal(t, int64(1), eng.InjectedCount(), "the armed fatal engine error did not fire")
 		require.ErrorIs(t, faultErr, errAdversarialFatalKV)
-		if op.name != "get" {
-			require.ErrorIs(t, f.sh.UnhealthyError(), errAdversarialFatalKV, "a fatal engine write or flush error must latch health")
-		} else {
-			// KNOWN LIMITATION: KVShard returns an engine Get error to the
-			// caller and does not latch health.  KV engine errors carry no
-			// class, so the shard can not tell a corrupt read from a transient one.
-			require.NoError(t, f.sh.UnhealthyError())
-		}
+		require.ErrorIs(t, f.sh.UnhealthyError(), errAdversarialFatalKV, "a fatal engine read, write, or flush error must latch health")
 	}
 	assertAdversarialLSNOrder(t, "kv-all-points-after-follow-up", kvShardWatermarks(f.sh, f.w, f.sid))
 }

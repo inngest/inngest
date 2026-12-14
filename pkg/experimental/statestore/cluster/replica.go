@@ -161,6 +161,11 @@ type ReplicaConfig struct {
 	Transport        RPCTransport
 	ResolveAddr      func(nodeID string) string
 	WakeReport       func()
+	// OnPrimaryOpen is invoked (non-blockingly on the replica control actor)
+	// whenever the replica transitions into an open primary state with a valid
+	// lease (on promotion or lease renewal), so node-level dirty sets never
+	// starve shards promoted before lease grant or after a transient lease lapse.
+	OnPrimaryOpen    func()
 
 	// Backing store: provide Engine for ShardKindRun or IdemStore for ShardKindIdem.
 	Engine            *engine.Engine
@@ -1393,11 +1398,15 @@ func (r *Replica) handleReportAck(ev evReportAck) {
 		return
 	}
 	if r.mode == ModePrimary {
-		r.lease.RecordRenewal(ev.reqStartMono, ev.leaseTTL)
 		nowMono := r.cfg.Clock.MonoNow()
+		wasOpen := r.open.Load() && r.lease.Valid(nowMono)
+		r.lease.RecordRenewal(ev.reqStartMono, ev.leaseTTL)
 		if r.termBarrierDurable && !r.plannedTransfer && r.lease.Valid(nowMono) && !r.store.IsFenced() {
 			r.open.Store(true)
 			r.publishSnapshots()
+			if !wasOpen && r.cfg.OnPrimaryOpen != nil {
+				r.cfg.OnPrimaryOpen()
+			}
 		}
 	} else if r.mode == ModeInit && r.promoting {
 		// Renew lease while promoting so completePromotion can open once the
@@ -2331,8 +2340,11 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 	// valid monotonic lease covers this term; otherwise remain closed in
 	// ModePrimary until the next OnReportAckTagged grants a lease.
 	canOpen := r.cfg.Coordinator == nil || r.lease.Valid(r.cfg.Clock.MonoNow())
-	r.open.Store(canOpen)
+	prevOpen := r.open.Swap(canOpen)
 	r.publishSnapshots()
+	if canOpen && !prevOpen && r.cfg.OnPrimaryOpen != nil {
+		r.cfg.OnPrimaryOpen()
+	}
 	r.resolvePromoteWaiters(nil)
 	ev.replyCh <- nil
 	r.finishTaskLocked(ev.opID)
@@ -3831,7 +3843,9 @@ func (r *Replica) handleTransferPreFenceAbort(ev evTransferPreFenceAbort) {
 	// Pre-fence abort: only re-open immediately if store was never fenced and
 	// the monotonic lease was never revoked/expired.
 	if !r.store.IsFenced() && (r.cfg.Coordinator == nil || r.lease.Valid(r.cfg.Clock.MonoNow())) {
-		r.open.Store(true)
+		if !r.open.Swap(true) && r.cfg.OnPrimaryOpen != nil {
+			r.cfg.OnPrimaryOpen()
+		}
 	} else if r.cfg.WakeReport != nil {
 		r.cfg.WakeReport()
 	}
