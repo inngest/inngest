@@ -79,6 +79,34 @@
  *     with primary-measured gap (head - applied).  it passes.
  *   - CatchupSession_WritesKeepUpWithReplay.cfg tests write rate >= replay
  *     rate (MaxBurst = ReplayBatch).  it passes EventuallyInSync.
+ *   - CatchupSession_Install.cfg enables EnableSnapshotProtocol = TRUE and
+ *     explicitly checks every N12 (primary snapshot flush/pin/WAL-pin/
+ *     pinID-bound chunk transfer/unpin) and N13 (follower install marker,
+ *     indeterminate marker failure, WipeForInstall fast-fail reads, chunk
+ *     write + FinalizeSnapshotFile per-file checksum check, VerifyCut +
+ *     PrefixHash before RecShardReset and marker removal, coordinator reset,
+ *     persist commit, WAL registration, shard-local health latch clearing ONLY
+ *     at install complete while never clearing shared-WAL halt, and
+ *     AbortSnapshotInstall keeping needsCatchup=TRUE) step.  it passes.
+ *   - CatchupSession_BugMissingWALPin.cfg omits PinWAL(actualSnapLSN) during
+ *     snapshot send; fails WALPinProtectsSnapshotTail.
+ *   - CatchupSession_BugMissingPinIDBinding.cfg reads chunks from newest pin
+ *     instead of session pinID; fails ChunksBoundToSinglePin.
+ *   - CatchupSession_BugSkipFileChecksum.cfg skips per-file checksum check at
+ *     finalize; fails NoCorruptedFileInstalled.
+ *   - CatchupSession_BugSkipPrefixHashVerify.cfg skips PrefixHash check at
+ *     install; fails PrefixHashVerifiedBeforeReset.
+ *   - CatchupSession_BugSkipVerifyCut.cfg skips VerifyCut across file
+ *     families before reset/marker removal; fails
+ *     CutVerifiedBeforeResetAndMarkerRemoval.
+ *   - CatchupSession_BugInstallClearsSharedWALHalt.cfg clears shared-WAL halt
+ *     on shard install completion; fails SharedWALHaltNeverClearedByInstall.
+ *   - CatchupSession_BugClearHealthBeforeComplete.cfg clears shard-local fatal
+ *     health latch during WipeForInstall before install completion; fails
+ *     HealthLatchOnlyClearedAtComplete.
+ *   - CatchupSession_BugReadProceedsDuringWipe.cfg allows concurrent follower
+ *     reads to proceed during WipeForInstall instead of failing fast; fails
+ *     WipeFencesAndFailsReadsFast.
  *
  * run.
  *   everystate -workers 14 -config CatchupSession.cfg CatchupSession.tla
@@ -110,7 +138,18 @@ CONSTANTS
     ReplayCreditByRecords,        \* a replay step of fewer records gives fewer writes
     PrewarmOnOverflow,            \* copy-only prewarm + SST reuse + overflow pacing
     PacedStreamRate,              \* client writes between live batches while paced
-    BugPrewarmDoneWithoutLive     \* bug: prewarm session finishes CatchupDone with no live stream
+    BugPrewarmDoneWithoutLive,    \* bug: prewarm session finishes CatchupDone with no live stream
+    EnableSnapshotProtocol,       \* enable explicit N12 (snapshot send) & N13 (snapshot install) steps
+    MaxInstallFaults,             \* bound on transient N13 faults (indeterminate marker, corrupt file, bad cut/hash)
+    BugMissingWALPin,             \* N12 bug: PinSnapshotWithHandle omits PinWAL(actualSnapLSN)
+    BugMissingPinIDBinding,       \* N12 bug: ReadSnapshotChunkForPin reads newest pin cut instead of session pinID
+    BugSkipFileChecksum,          \* N13 bug: FinalizeSnapshotFile skips per-file checksum verification
+    BugSkipPrefixHashVerify,      \* N13 bug: install skips PrefixHash verification before WAL reset/marker removal
+    BugSkipVerifyCut,             \* N13 bug: install skips VerifyCut(manifest, opened) before WAL reset/marker removal
+    AllowSharedWALHalt,           \* enable FollowerSharedWALHalt fault (FALSE in liveness configs)
+    BugInstallClearsSharedWALHalt,\* N13 bug: FollowerCompleteInstall erroneously clears fSharedWALHalted
+    BugClearHealthBeforeComplete, \* N13 bug: FollowerWipeForInstall clears fHealthLatched before FollowerCompleteInstall
+    BugReadProceedsDuringWipe     \* N13 bug: FollowerClientRead proceeds during WipeForInstall instead of fast-failing
 
 ASSUME
     /\ MaxTail \in Nat \ {0}
@@ -140,6 +179,17 @@ ASSUME
     /\ PrewarmOnOverflow \in BOOLEAN
     /\ PacedStreamRate \in 1..StreamRate
     /\ BugPrewarmDoneWithoutLive \in BOOLEAN
+    /\ EnableSnapshotProtocol \in BOOLEAN
+    /\ MaxInstallFaults \in Nat
+    /\ BugMissingWALPin \in BOOLEAN
+    /\ BugMissingPinIDBinding \in BOOLEAN
+    /\ BugSkipFileChecksum \in BOOLEAN
+    /\ BugSkipPrefixHashVerify \in BOOLEAN
+    /\ BugSkipVerifyCut \in BOOLEAN
+    /\ AllowSharedWALHalt \in BOOLEAN
+    /\ BugInstallClearsSharedWALHalt \in BOOLEAN
+    /\ BugClearHealthBeforeComplete \in BOOLEAN
+    /\ BugReadProceedsDuringWipe \in BOOLEAN
 
 VARIABLES
     credit,       \* writes that the client can make before the next follower step
@@ -170,14 +220,65 @@ VARIABLES
     paced,        \* the primary paces the client writes of the shard
     pacedEver,    \* the primary paced the client at least once
     needCatchup,  \* the previous session ended in need_catchup or live overflow
-    prewarmed     \* PrewarmOnOverflow: immutable SSTs cached from a prewarm pass
+    prewarmed,    \* PrewarmOnOverflow: immutable SSTs cached from a prewarm pass
+    \* N12 (Primary Snapshot Send) & N13 (Follower Snapshot Install) state
+    \* (constant defaults when EnableSnapshotProtocol = FALSE).
+    snapSendPhase,          \* "idle" | "need_flush" | "flushed" | "pinned"
+    walPinned,              \* TRUE while primary holds PinWAL(actualSnapLSN)
+    walRetainedLag,         \* lag of oldest primary WAL record still retained
+    sessionPinCut,          \* cut ID bound to this session's pinID (0 when unpinned, 1..2 when pinned)
+    latestCut,              \* newest snapshot cut ID on primary (1..2; flipped by overlapping catchup)
+    recvChunkCut,           \* 0=none, 1=cut1, 2=cut2, 3=mixed cuts
+    installPhase,           \* "idle"|"need_marker"|"marker_written"|"wiped"|"chunks_done"|"finalized"|"cut_verified"|"verified"|"wal_reset"|"coord_reset"|"commit_persisted"|"marker_removed"
+    installFaults,          \* count of transient N13 faults injected so far (<= MaxInstallFaults)
+    fInstallMarker,         \* durable install marker on follower disk
+    fFenced,                \* follower shard fenced during install
+    fReadsFailFast,         \* WipeForInstall fails reads immediately with transient error
+    fNeedsCatchup,          \* follower needsCatchup latch (kept TRUE across aborts/crashes, cleared at install complete)
+    fWALRegistered,         \* follower WAL registration (registered ONLY at install complete)
+    fileCorrupted,          \* staged snapshot file suffered corruption before FinalizeSnapshotFile
+    blockCutID,             \* SnapshotFamilyBlock cut ID on follower (0=none, 1..2=cut ID)
+    auxCutID,               \* SnapshotFamilyAux cut ID on follower (0=none, 1..2=cut ID)
+    prefixHashValid,        \* snapshot PrefixHash matches expected cluster history
+    cutVerified,            \* TRUE once VerifyCut(manifest, opened) succeeded
+    prefixHashVerified,     \* TRUE once PrefixHash verification succeeded
+    fHealthLatched,              \* follower shard-local fatal health latch
+    fHealthLatchedAtInstallStart,\* whether fHealthLatched was set when install started (marker written)
+    fSharedWALHalted,            \* follower shared-WAL halt latch (never cleared by shard install)
+    fSharedWALHaltEver,          \* ghost: shared-WAL halt occurred on this follower
+    abortedInstall,              \* ghost: last snapshot install aborted and has not yet completed
+    readFastFailed,              \* a concurrent client read fast-failed during the current wipe
+    readObservedWipe             \* a concurrent client read proceeded during wipe and observed wiped state
+
+snapVars == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
+              recvChunkCut, installPhase, installFaults, fInstallMarker, fFenced,
+              fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
+              blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
+              fHealthLatched, fHealthLatchedAtInstallStart, fSharedWALHalted,
+              fSharedWALHaltEver, abortedInstall, readFastFailed, readObservedWipe>>
 
 vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
-          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
+          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed,
+          snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
+          recvChunkCut, installPhase, installFaults, fInstallMarker, fFenced,
+          fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
+          blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
+          fHealthLatched, fHealthLatchedAtInstallStart, fSharedWALHalted,
+          fSharedWALHaltEver, abortedInstall, readFastFailed, readObservedWipe>>
 
 a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
+
+SnapSendPhases == {"idle", "need_flush", "flushed", "pinned"}
+InstallPhases == {"idle", "need_marker", "marker_written", "wiped", "chunks_done",
+                  "finalized", "cut_verified", "verified", "wal_reset",
+                  "coord_reset", "commit_persisted", "marker_removed"}
+
+\* Multi-family cut consistency: both SnapshotFamilyBlock and SnapshotFamilyAux
+\* were opened from the same non-zero snapshot cut ID.
+CutConsistent ==
+    blockCutID > 0 /\ auxCutID > 0 /\ blockCutID = auxCutID
 
 Phases == {"idle", "copy", "prewarm", "pre", "post", "doneSent", "expanding", "acking",
            "insync"}
@@ -217,6 +318,32 @@ TypeOK ==
     /\ pacedEver \in BOOLEAN
     /\ needCatchup \in BOOLEAN
     /\ prewarmed \in BOOLEAN
+    /\ snapSendPhase \in SnapSendPhases
+    /\ walPinned \in BOOLEAN
+    /\ walRetainedLag \in Lags
+    /\ sessionPinCut \in 0..2
+    /\ latestCut \in 1..2
+    /\ recvChunkCut \in 0..3
+    /\ installPhase \in InstallPhases
+    /\ installFaults \in 0..MaxInstallFaults
+    /\ fInstallMarker \in BOOLEAN
+    /\ fFenced \in BOOLEAN
+    /\ fReadsFailFast \in BOOLEAN
+    /\ fNeedsCatchup \in BOOLEAN
+    /\ fWALRegistered \in BOOLEAN
+    /\ fileCorrupted \in BOOLEAN
+    /\ blockCutID \in 0..2
+    /\ auxCutID \in 0..2
+    /\ prefixHashValid \in BOOLEAN
+    /\ cutVerified \in BOOLEAN
+    /\ prefixHashVerified \in BOOLEAN
+    /\ fHealthLatched \in BOOLEAN
+    /\ fHealthLatchedAtInstallStart \in BOOLEAN
+    /\ fSharedWALHalted \in BOOLEAN
+    /\ fSharedWALHaltEver \in BOOLEAN
+    /\ abortedInstall \in BOOLEAN
+    /\ readFastFailed \in BOOLEAN
+    /\ readObservedWipe \in BOOLEAN
 
 InSync == fPhase = "insync"
 
@@ -252,6 +379,52 @@ Init ==
     /\ pacedEver = FALSE
     /\ needCatchup = FALSE
     /\ prewarmed = FALSE
+    /\ snapSendPhase = "idle"
+    /\ walPinned = FALSE
+    /\ walRetainedLag = 0
+    /\ sessionPinCut = 0
+    /\ latestCut = 1
+    /\ recvChunkCut = 0
+    /\ installPhase = "idle"
+    /\ installFaults = 0
+    /\ fInstallMarker = FALSE
+    /\ fFenced = FALSE
+    /\ fReadsFailFast = FALSE
+    /\ fNeedsCatchup = (EnableSnapshotProtocol /\ appliedLag > DeltaCap)
+    /\ fWALRegistered = (EnableSnapshotProtocol /\ appliedLag <= DeltaCap)
+    /\ fileCorrupted = FALSE
+    /\ blockCutID = 0
+    /\ auxCutID = 0
+    /\ prefixHashValid = TRUE
+    /\ cutVerified = FALSE
+    /\ prefixHashVerified = FALSE
+    /\ fHealthLatched = FALSE
+    /\ fHealthLatchedAtInstallStart = FALSE
+    /\ fSharedWALHalted = FALSE
+    /\ fSharedWALHaltEver = FALSE
+    /\ abortedInstall = FALSE
+    /\ readFastFailed = FALSE
+    /\ readObservedWipe = FALSE
+
+\* unpin primary snapshot handle + WAL pin and clear ephemeral N12/N13 session
+\* fields (leaving durable marker, needsCatchup, health latches, and fault count
+\* intact for the caller to update explicitly).
+ClearSnapshotSession ==
+    /\ snapSendPhase' = "idle"
+    /\ walPinned' = FALSE
+    /\ walRetainedLag' = 0
+    /\ sessionPinCut' = 0
+    /\ recvChunkCut' = 0
+    /\ installPhase' = "idle"
+    /\ fReadsFailFast' = FALSE
+    /\ fileCorrupted' = FALSE
+    /\ blockCutID' = 0
+    /\ auxCutID' = 0
+    /\ prefixHashValid' = TRUE
+    /\ cutVerified' = FALSE
+    /\ prefixHashVerified' = FALSE
+    /\ fHealthLatchedAtInstallStart' = FALSE
+    /\ readFastFailed' = FALSE
 
 \* reset replay counters when the session starts or the stream closes.
 ResetReplayState ==
@@ -324,6 +497,17 @@ Write ==
     /\ UNCHANGED <<fPhase, replaying, passes, copyLeft, recvClosing, streamOn,
                    inflight, aborted, rejects, stalls, gap>>
     /\ UNCHANGED a3vars
+    /\ walRetainedLag' = IF EnableSnapshotProtocol /\ fPhase = "copy"
+                           THEN Inc(walRetainedLag)
+                           ELSE walRetainedLag
+    /\ UNCHANGED <<snapSendPhase, walPinned, sessionPinCut, latestCut,
+                   recvChunkCut, installPhase, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
 
 -----------------------------------------------------------------------------
 \* the primary.
@@ -345,6 +529,7 @@ Send ==
                    streamOn, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 \* the follower answers a live batch.  an open receiver appends it to
 \* catchupWAL.  a closing receiver refuses it, and the stream detaches the
@@ -367,6 +552,7 @@ Answer ==
                    inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 \* the stream finds its channel closed by an overflow and aborts the session
 \* at once.  abortCatchupSession removes the subscriber and releases pacing.
@@ -385,6 +571,7 @@ StreamSeesOverflow ==
                    recvClosing, inflight, inflightLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, prewarmed>>
+    /\ UNCHANGED snapVars
 
 \* HandleCatchupDone.  it rejects on an overflow mark, on an abort, on a
 \* copy-only SkipLiveStream session (unless BugPrewarmDoneWithoutLive disables
@@ -410,6 +597,7 @@ HandleDone ==
     /\ UNCHANGED <<pacedEver, prewarmed>>
     /\ UNCHANGED <<credit, appliedLag, sentLag, aborted>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED snapVars
 
 \* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
 \* AppliedLSN+1 only while appliedLag is at most MaxTail.  on Tail eviction
@@ -430,6 +618,7 @@ ExpandSend ==
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED snapVars
 
 -----------------------------------------------------------------------------
 \* the follower.  a step that does real work gives the client MaxBurst writes.
@@ -455,14 +644,37 @@ Start ==
     /\ snapLag' = 0
     /\ replaying' = FALSE
     /\ passes' = 0
-    /\ IF appliedLag <= DeltaCap
+    /\ IF appliedLag <= DeltaCap /\ ~(EnableSnapshotProtocol /\ fHealthLatched)
          THEN /\ fPhase' = "pre"
               /\ gap' = (gap \/ appliedLag > DeltaCap)
               /\ appliedLag' = 0
               /\ copyLeft' = 0
+              /\ UNCHANGED snapVars
          ELSE /\ fPhase' = "copy"
               /\ copyLeft' = fullSteps
               /\ UNCHANGED <<appliedLag, gap>>
+              /\ IF EnableSnapshotProtocol
+                   THEN /\ snapSendPhase' = "need_flush"
+                        /\ walPinned' = FALSE
+                        /\ walRetainedLag' = 1
+                        /\ sessionPinCut' = 0
+                        /\ recvChunkCut' = 0
+                        /\ installPhase' = "need_marker"
+                        /\ fReadsFailFast' = FALSE
+                        /\ fNeedsCatchup' = TRUE
+                        /\ fileCorrupted' = FALSE
+                        /\ blockCutID' = 0
+                        /\ auxCutID' = 0
+                        /\ prefixHashValid' = TRUE
+                        /\ cutVerified' = FALSE
+                        /\ prefixHashVerified' = FALSE
+                        /\ fHealthLatchedAtInstallStart' = FALSE
+                        /\ readFastFailed' = FALSE
+                        /\ UNCHANGED <<latestCut, installFaults, fInstallMarker,
+                                       fFenced, fWALRegistered, fHealthLatched,
+                                       fSharedWALHalted, fSharedWALHaltEver,
+                                       abortedInstall, readObservedWipe>>
+                   ELSE UNCHANGED snapVars
     /\ ResetReplayState
     /\ paced' = startPaced
     /\ pacedEver' = (pacedEver \/ startPaced)
@@ -473,9 +685,14 @@ Start ==
 \* with PrewarmOnOverflow, an abort during cold copy enters a copy-only prewarm
 \* pass (SkipLiveStream) without attaching a Tail subscriber so remaining
 \* immutable SSTs finish transferring without overflowing the live buffer.
+\* with EnableSnapshotProtocol, an abort during copy (before local WAL reset)
+\* unpins primary snapshot+WAL, preserves installMarker/health latches, and
+\* leaves fNeedsCatchup=TRUE.
 SeeAbort ==
     /\ fPhase \in {"copy", "pre", "post"}
     /\ aborted
+    /\ (EnableSnapshotProtocol /\ fPhase = "copy") =>
+         installPhase \in {"need_marker", "marker_written", "wiped", "chunks_done", "finalized", "cut_verified"}
     /\ IF PrewarmOnOverflow /\ fPhase = "copy"
          THEN /\ fPhase' = "prewarm"
               /\ credit' = IF prewarmed THEN PacedBurst ELSE MaxBurst
@@ -497,10 +714,20 @@ SeeAbort ==
               /\ paced' = prewarmed
               /\ pacedEver' = (pacedEver \/ prewarmed)
               /\ UNCHANGED <<needCatchup, prewarmed>>
+              /\ UNCHANGED snapVars
          ELSE /\ fPhase' = "idle"
               /\ credit' = Refill
               /\ EndSession
               /\ UNCHANGED aborted
+              /\ IF EnableSnapshotProtocol /\ fPhase = "copy"
+                   THEN /\ ClearSnapshotSession
+                        /\ fNeedsCatchup' = TRUE
+                        /\ abortedInstall' = TRUE
+                        /\ UNCHANGED <<latestCut, installFaults, fInstallMarker,
+                                       fFenced, fWALRegistered, fHealthLatched,
+                                       fSharedWALHalted, fSharedWALHaltEver,
+                                       readObservedWipe>>
+                   ELSE UNCHANGED snapVars
     /\ UNCHANGED <<appliedLag, sentLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
 
@@ -517,6 +744,7 @@ PrewarmCopyStep ==
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 \* prewarm finishes and closes its copy-only session (Abort=true) with
 \* immutable SSTs cached (prewarmed'=TRUE), returning to idle for the final
@@ -549,8 +777,10 @@ PrewarmFinish ==
                    inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, needCatchup>>
+    /\ UNCHANGED snapVars
 
 CopyStep ==
+    /\ ~EnableSnapshotProtocol
     /\ fPhase = "copy"
     /\ copyLeft > 0
     /\ copyLeft' = copyLeft - 1
@@ -560,9 +790,11 @@ CopyStep ==
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
-\* the installed snapshot puts the applied LSN at snapLSN.
+\* the installed snapshot puts the applied LSN at snapLSN (abstract mode).
 Install ==
+    /\ ~EnableSnapshotProtocol
     /\ fPhase = "copy"
     /\ copyLeft = 0
     /\ fPhase' = "pre"
@@ -573,6 +805,552 @@ Install ==
                    inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
+
+-----------------------------------------------------------------------------
+\* N12 (Primary Snapshot Send) and N13 (Follower Snapshot Install) explicit
+\* protocol steps (active when EnableSnapshotProtocol = TRUE).
+
+\* N12.1: FlushForSnapshot flushes primary engine state up to snapLSN <= C.
+PrimaryFlushForSnapshot ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "need_flush"
+    /\ ~aborted
+    /\ snapSendPhase' = "flushed"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<walPinned, walRetainedLag, sessionPinCut, latestCut,
+                   recvChunkCut, installPhase, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N12.2: PinSnapshotWithHandle returns pinID (bound to sessionPinCut),
+\* actualSnapLSN, and file manifest with per-file checksums & PrefixHash,
+\* AND calls PinWAL(actualSnapLSN) so WAL reclamation cannot discard tail
+\* records above actualSnapLSN while sending (unless BugMissingWALPin).
+PrimaryPinSnapshot ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "flushed"
+    /\ ~aborted
+    /\ snapSendPhase' = "pinned"
+    /\ sessionPinCut' = latestCut
+    /\ walPinned' = ~BugMissingWALPin
+    /\ recvChunkCut' = 0
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<walRetainedLag, latestCut, installPhase, installFaults,
+                   fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
+                   fWALRegistered, fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* Primary background WAL reclamation runs concurrently while sending.
+\* With PinWAL active (walPinned = TRUE), reclaim clamps at actualSnapLSN + 1
+\* (walRetainedLag >= snapLag).  Without PinWAL (BugMissingWALPin = TRUE),
+\* reclaim discards WAL records above actualSnapLSN (walRetainedLag -> 0).
+PrimaryWALReclaim ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ LET targetRetained == IF walPinned THEN Min(walRetainedLag, snapLag) ELSE 0
+       IN /\ walRetainedLag > targetRetained
+          /\ walRetainedLag' = targetRetained
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, sessionPinCut, latestCut,
+                   recvChunkCut, installPhase, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* Another overlapping catchup session creates a newer snapshot pin/cut on
+\* the primary while this session is transferring chunks.
+PrimaryOverlappingPin ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ latestCut = sessionPinCut
+    /\ latestCut' = IF latestCut = 1 THEN 2 ELSE 1
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   recvChunkCut, installPhase, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.1: WriteInstallMarker writes durable install marker BEFORE WipeLocal.
+FollowerWriteInstallMarker ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "need_marker"
+    /\ ~aborted
+    /\ fInstallMarker' = TRUE
+    /\ fHealthLatchedAtInstallStart' = fHealthLatched
+    /\ installPhase' = "marker_written"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fFenced,
+                   fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
+                   blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
+                   fHealthLatched, fSharedWALHalted, fSharedWALHaltEver,
+                   abortedInstall, readFastFailed, readObservedWipe>>
+
+\* N13.1 (fault): Indeterminate WriteInstallMarker failure.  Marker may now be
+\* durable on disk, WipeLocal does NOT run, needsCatchup stays TRUE, and the
+\* session aborts cleanly while unpinning the primary's snapshot handle + WAL.
+FollowerMarkerWriteIndeterminate ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "need_marker"
+    /\ ~aborted
+    /\ installFaults < MaxInstallFaults
+    /\ installFaults' = installFaults + 1
+    /\ fInstallMarker' = TRUE
+    /\ fFenced' = TRUE
+    /\ fWALRegistered' = FALSE
+    /\ fNeedsCatchup' = TRUE
+    /\ abortedInstall' = TRUE
+    /\ fPhase' = "idle"
+    /\ credit' = Refill
+    /\ EndSession
+    /\ ClearSnapshotSession
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED <<latestCut, fHealthLatched,
+                   fSharedWALHalted, fSharedWALHaltEver, readObservedWipe>>
+
+\* N13.2: WipeForInstall runs strictly AFTER WriteInstallMarker.  Fences shard,
+\* fails concurrent reads immediately with transient error (fReadsFailFast),
+\* wipes local state, and keeps fNeedsCatchup = TRUE.  Must NOT clear
+\* fHealthLatched (unless BugClearHealthBeforeComplete).
+FollowerWipeForInstall ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "marker_written"
+    /\ fInstallMarker
+    /\ ~aborted
+    /\ fFenced' = TRUE
+    /\ fReadsFailFast' = TRUE
+    /\ fNeedsCatchup' = TRUE
+    /\ fWALRegistered' = FALSE
+    /\ fHealthLatched' = IF BugClearHealthBeforeComplete THEN FALSE ELSE fHealthLatched
+    /\ readFastFailed' = FALSE
+    /\ installPhase' = IF copyLeft = 0 THEN "chunks_done" ELSE "wiped"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatchedAtInstallStart,
+                   fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
+                   readObservedWipe>>
+
+\* N13.2: Concurrent follower client read during WipeForInstall.  When
+\* fReadsFailFast is active (and ~BugReadProceedsDuringWipe), the read fails
+\* immediately with a transient error without observing wiped local state.
+\* With BugReadProceedsDuringWipe (or ~fReadsFailFast), the read proceeds
+\* during wipe and observes wiped state (readObservedWipe' = TRUE).
+FollowerClientRead ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "wiped"
+    /\ IF fReadsFailFast /\ ~BugReadProceedsDuringWipe
+         THEN /\ ~readFastFailed
+              /\ readFastFailed' = TRUE
+              /\ UNCHANGED readObservedWipe
+         ELSE /\ ~readObservedWipe
+              /\ readObservedWipe' = TRUE
+              /\ UNCHANGED readFastFailed
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, installFaults,
+                   fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
+                   fWALRegistered, fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall>>
+
+\* N12.3 + N13.3 (chunk transfer): ReadSnapshotChunkForPin reads a chunk bound
+\* strictly to sessionPinCut (unless BugMissingPinIDBinding falls back to
+\* latestCut) and writes it into follower staging (where a bounded corruption
+\* fault may flip bits before FinalizeSnapshotFile).
+ReadSnapshotChunkForPin ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "wiped"
+    /\ copyLeft > 0
+    /\ ~aborted
+    /\ LET chunkCut == IF BugMissingPinIDBinding THEN latestCut ELSE sessionPinCut
+           nextRecv == IF recvChunkCut = 0 THEN chunkCut
+                       ELSE IF recvChunkCut = chunkCut THEN chunkCut
+                       ELSE 3
+       IN
+       /\ recvChunkCut' = nextRecv
+       /\ \E corrupt \in (IF ~fileCorrupted /\ installFaults < MaxInstallFaults
+                            THEN {FALSE, TRUE}
+                            ELSE {FALSE}) :
+            /\ fileCorrupted' = (fileCorrupted \/ corrupt)
+            /\ installFaults' = IF corrupt THEN installFaults + 1 ELSE installFaults
+    /\ copyLeft' = copyLeft - 1
+    /\ installPhase' = IF copyLeft - 1 = 0 THEN "chunks_done" ELSE "wiped"
+    /\ readFastFailed' = IF copyLeft - 1 = 0 THEN FALSE ELSE readFastFailed
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, bursts, fPhase, appliedLag, snapLag, walLag,
+                   targetLag, sentLag, replaying, passes, recvClosing, sub,
+                   buf, streamOn, inflight, inflightLag, aborted, rejects,
+                   stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, fInstallMarker, fFenced, fReadsFailFast,
+                   fNeedsCatchup, fWALRegistered, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readObservedWipe>>
+
+\* N13.3 (finalize): FinalizeSnapshotFile verifies the per-file checksum
+\* against the manifest (rejecting corrupted files unless BugSkipFileChecksum).
+\* Once finalized and opened, the two file families (SnapshotFamilyBlock and
+\* SnapshotFamilyAux) expose explicit cut IDs (blockCutID, auxCutID) and
+\* PrefixHash validity.  When installFaults < MaxInstallFaults, a bounded fault
+\* may produce either a mixed multi-family cut (blockCutID # auxCutID) or a
+\* mismatched PrefixHash.
+FollowerFinalizeFile ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "chunks_done"
+    /\ ~aborted
+    /\ (~fileCorrupted \/ BugSkipFileChecksum)
+    /\ LET otherCut == IF sessionPinCut = 1 THEN 2 ELSE 1
+           choices  == {<<sessionPinCut, sessionPinCut, TRUE>>} \cup
+                       (IF installFaults < MaxInstallFaults
+                          THEN {<<sessionPinCut, otherCut, TRUE>>,
+                                <<sessionPinCut, sessionPinCut, FALSE>>}
+                          ELSE {})
+       IN
+       \E triple \in choices :
+         /\ blockCutID' = triple[1]
+         /\ auxCutID' = triple[2]
+         /\ prefixHashValid' = triple[3]
+         /\ installFaults' = IF ~(triple[1] = triple[2] /\ triple[3])
+                               THEN installFaults + 1
+                               ELSE installFaults
+    /\ installPhase' = "finalized"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, fInstallMarker, fFenced,
+                   fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.4a: VerifyCut(manifest, opened) across file families (blockCutID = auxCutID)
+\* strictly BEFORE PrefixHash check, RecShardReset, and marker removal.
+FollowerVerifyCut ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "finalized"
+    /\ ~aborted
+    /\ (CutConsistent \/ BugSkipVerifyCut)
+    /\ cutVerified' = CutConsistent
+    /\ installPhase' = "cut_verified"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.4b: PrefixHash verification at install, strictly BEFORE RecShardReset
+\* and marker removal.
+FollowerVerifyPrefixHash ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ snapSendPhase = "pinned"
+    /\ installPhase = "cut_verified"
+    /\ ~aborted
+    /\ (prefixHashValid \/ BugSkipPrefixHashVerify)
+    /\ prefixHashVerified' = prefixHashValid
+    /\ installPhase' = "verified"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.5a: Append RecShardReset to follower WAL (marker stays on disk).
+\* Fails when the follower's shared WAL is halted (~fSharedWALHalted).
+FollowerAppendShardReset ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "verified"
+    /\ fInstallMarker
+    /\ ~fSharedWALHalted
+    /\ installPhase' = "wal_reset"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.5b: Coordinator checkpoint reset (strictly after RecShardReset, while
+\* install marker still stays on disk).
+FollowerResetCoordinator ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "wal_reset"
+    /\ fInstallMarker
+    /\ installPhase' = "coord_reset"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.5c: Persist committed LSN (strictly after coordinator checkpoint reset,
+\* while install marker still stays on disk).
+FollowerPersistCommit ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "coord_reset"
+    /\ fInstallMarker
+    /\ installPhase' = "commit_persisted"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fInstallMarker,
+                   fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
+                   fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.5d: RemoveInstallMarker strictly after RecShardReset, coordinator reset,
+\* and persist commit.
+FollowerRemoveInstallMarker ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "commit_persisted"
+    /\ fInstallMarker' = FALSE
+    /\ installPhase' = "marker_removed"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installFaults, fFenced,
+                   fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
+                   blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
+
+\* N13.5d + N12.4: Register WAL, advance follower appliedLag to snapLag,
+\* clear shard-local health latch ONLY here (never clearing shared-WAL halt
+\* unless BugInstallClearsSharedWALHalt), clear needsCatchup, and unpin
+\* primary's snapshot handle + WAL pin.
+FollowerCompleteInstall ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "marker_removed"
+    /\ ~fInstallMarker
+    /\ fPhase' = "pre"
+    /\ appliedLag' = snapLag
+    /\ snapLag' = 0
+    /\ fWALRegistered' = TRUE
+    /\ fNeedsCatchup' = FALSE
+    /\ abortedInstall' = FALSE
+    /\ fHealthLatched' = FALSE
+    /\ fSharedWALHalted' = IF BugInstallClearsSharedWALHalt THEN FALSE ELSE fSharedWALHalted
+    /\ ClearSnapshotSession
+    /\ UNCHANGED <<credit, sinceSend, bursts, walLag, targetLag, sentLag,
+                   replaying, passes, copyLeft, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects, stalls,
+                   gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
+                   fSharedWALHaltEver, readObservedWipe>>
+
+\* N13.5e + N12.4: AbortSnapshotInstall on any verification/checksum failure or
+\* halted shared WAL during ResetFromSnapshot.  Keeps fNeedsCatchup = TRUE,
+\* keeps fInstallMarker and health/WAL-halt latches intact, unpins primary's
+\* snapshot handle + WAL pin, and returns to idle for retry.
+FollowerAbortInstall ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ \/ (installPhase = "chunks_done" /\ fileCorrupted /\ ~BugSkipFileChecksum)
+       \/ (installPhase = "finalized" /\ ~CutConsistent /\ ~BugSkipVerifyCut)
+       \/ (installPhase = "cut_verified" /\ ~prefixHashValid /\ ~BugSkipPrefixHashVerify)
+       \/ (installPhase = "verified" /\ fSharedWALHalted)
+    /\ fPhase' = "idle"
+    /\ credit' = Refill
+    /\ EndSession
+    /\ ClearSnapshotSession
+    /\ fNeedsCatchup' = TRUE
+    /\ abortedInstall' = TRUE
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
+                   fWALRegistered, fHealthLatched, fSharedWALHalted,
+                   fSharedWALHaltEver, readObservedWipe>>
+
+\* N13.5f (fault): Follower crashes mid-install while durable fInstallMarker is
+\* on disk (at any point between WriteInstallMarker and RemoveInstallMarker) and
+\* reopens.  The durable marker survives the crash, forces wipe of half-installed
+\* state, keeps fNeedsCatchup = TRUE, fFenced = TRUE, fWALRegistered = FALSE,
+\* unpins the primary's snapshot session, and forces a full retry from idle.
+FollowerCrashAndRecover ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installFaults < MaxInstallFaults
+    /\ installPhase \in {"marker_written", "wiped", "chunks_done", "finalized",
+                         "cut_verified", "verified", "wal_reset", "coord_reset",
+                         "commit_persisted"}
+    /\ fInstallMarker
+    /\ installFaults' = installFaults + 1
+    /\ fPhase' = "idle"
+    /\ credit' = Refill
+    /\ EndSession
+    /\ ClearSnapshotSession
+    /\ fNeedsCatchup' = TRUE
+    /\ fFenced' = TRUE
+    /\ fWALRegistered' = FALSE
+    /\ abortedInstall' = TRUE
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED <<latestCut, fInstallMarker, fHealthLatched,
+                   fSharedWALHalted, fSharedWALHaltEver, readObservedWipe>>
+
+\* N13.5b (fault): Shard-local fatal engine error latches fHealthLatched,
+\* requiring a full snapshot install to clear (never cleared on abort or
+\* mid-install).  Bounded by MaxInstallFaults.
+FollowerLatchFatalHealth ==
+    /\ EnableSnapshotProtocol
+    /\ ~fHealthLatched
+    /\ installFaults < MaxInstallFaults
+    /\ \/ fPhase = "idle"
+       \/ (fPhase = "copy" /\ installPhase \in {"need_marker", "marker_written"})
+    /\ installFaults' = installFaults + 1
+    /\ fHealthLatched' = TRUE
+    /\ fHealthLatchedAtInstallStart' = (fHealthLatchedAtInstallStart \/ installPhase = "marker_written")
+    /\ fNeedsCatchup' = TRUE
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, fInstallMarker,
+                   fFenced, fReadsFailFast, fWALRegistered, fileCorrupted,
+                   blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
+                   fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
+                   readFastFailed, readObservedWipe>>
+
+\* N13.5c (fault): Shared WAL suffers a fatal I/O error on this follower node
+\* (e.g., from another shard sharing the WAL).  Gated by AllowSharedWALHalt so
+\* liveness configs (EventuallyInSync) can keep the shared WAL healthy while
+\* safety/bug configs exercise halted-WAL interleavings (including a halt after
+\* FollowerAppendShardReset and before FollowerCompleteInstall).
+FollowerSharedWALHalt ==
+    /\ EnableSnapshotProtocol
+    /\ AllowSharedWALHalt
+    /\ ~fSharedWALHalted
+    /\ fSharedWALHalted' = TRUE
+    /\ fSharedWALHaltEver' = TRUE
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, installFaults,
+                   fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
+                   fWALRegistered, fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, abortedInstall,
+                   readFastFailed, readObservedWipe>>
 
 \* the start of a phase 3a pass.  without write pacing it closes the receiver when
 \* catchupWAL has nothing new, when a later pass finds at most Converged
@@ -614,6 +1392,7 @@ PassStart ==
                    passes, copyLeft, sub, buf, streamOn, inflight,
                    inflightLag, aborted, rejects, gap, steps3a, needCatchup, prewarmed>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED snapVars
 
 ReplayStep ==
     LET k == Min(ReplayBatch, appliedLag - targetLag)
@@ -642,6 +1421,7 @@ ReplayStep ==
                    copyLeft, recvClosing, sub, buf, streamOn, inflight,
                    inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED snapVars
 
 \* phase 3b replays catchupWAL up to the close point.
 PostReplayStep ==
@@ -657,6 +1437,7 @@ PostReplayStep ==
                    streamOn, inflight, inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 SendDone ==
     /\ fPhase = "post"
@@ -668,6 +1449,7 @@ SendDone ==
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 \* the follower applies the replicator batch and acks it.  the follower is
 \* then InSync, and pacing ends (clause d).
@@ -679,11 +1461,20 @@ ExpandAck ==
     /\ paced' = FALSE
     /\ needCatchup' = FALSE
     /\ prewarmed' = FALSE
+    /\ fFenced' = FALSE
     /\ UNCHANGED <<sinceSend, snapLag, walLag, targetLag, sentLag, replaying,
                    passes, copyLeft, recvClosing, sub, buf, streamOn,
                    inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver>>
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, installFaults,
+                   fInstallMarker, fReadsFailFast, fNeedsCatchup,
+                   fWALRegistered, fileCorrupted, blockCutID, auxCutID, prefixHashValid,
+                   cutVerified, prefixHashVerified, fHealthLatched,
+                   fHealthLatchedAtInstallStart, fSharedWALHalted,
+                   fSharedWALHaltEver, abortedInstall, readFastFailed,
+                   readObservedWipe>>
 
 \* the follower pauses, for example for a slow disk or a GC pause, while the
 \* client keeps writing.
@@ -696,6 +1487,7 @@ Stall ==
                    sub, buf, streamOn, inflight, inflightLag, aborted, rejects,
                    gap>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 \* an InSync follower applies each batch, so the client keeps writing.
 SteadyApply ==
@@ -707,6 +1499,7 @@ SteadyApply ==
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
+    /\ UNCHANGED snapVars
 
 -----------------------------------------------------------------------------
 
@@ -723,6 +1516,27 @@ Next ==
     \/ PrewarmCopyStep
     \/ PrewarmFinish
     \/ Install
+    \/ PrimaryFlushForSnapshot
+    \/ PrimaryPinSnapshot
+    \/ PrimaryWALReclaim
+    \/ PrimaryOverlappingPin
+    \/ FollowerWriteInstallMarker
+    \/ FollowerMarkerWriteIndeterminate
+    \/ FollowerWipeForInstall
+    \/ FollowerClientRead
+    \/ ReadSnapshotChunkForPin
+    \/ FollowerFinalizeFile
+    \/ FollowerVerifyCut
+    \/ FollowerVerifyPrefixHash
+    \/ FollowerAppendShardReset
+    \/ FollowerResetCoordinator
+    \/ FollowerPersistCommit
+    \/ FollowerRemoveInstallMarker
+    \/ FollowerCompleteInstall
+    \/ FollowerAbortInstall
+    \/ FollowerCrashAndRecover
+    \/ FollowerLatchFatalHealth
+    \/ FollowerSharedWALHalt
     \/ PassStart
     \/ ReplayStep
     \/ PostReplayStep
@@ -744,6 +1558,20 @@ Fairness ==
     /\ WF_vars(PrewarmCopyStep)
     /\ WF_vars(PrewarmFinish)
     /\ WF_vars(Install)
+    /\ WF_vars(PrimaryFlushForSnapshot)
+    /\ WF_vars(PrimaryPinSnapshot)
+    /\ WF_vars(FollowerWriteInstallMarker)
+    /\ WF_vars(FollowerWipeForInstall)
+    /\ WF_vars(ReadSnapshotChunkForPin)
+    /\ WF_vars(FollowerFinalizeFile)
+    /\ WF_vars(FollowerVerifyCut)
+    /\ WF_vars(FollowerVerifyPrefixHash)
+    /\ WF_vars(FollowerAppendShardReset)
+    /\ WF_vars(FollowerResetCoordinator)
+    /\ WF_vars(FollowerPersistCommit)
+    /\ WF_vars(FollowerRemoveInstallMarker)
+    /\ WF_vars(FollowerCompleteInstall)
+    /\ WF_vars(FollowerAbortInstall)
     /\ WF_vars(PassStart)
     /\ WF_vars(ReplayStep)
     /\ WF_vars(PostReplayStep)
@@ -793,5 +1621,108 @@ NoPacingWhenReplayFaster == (MaxBurst < ReplayBatch) => ~pacedEver
 \* a reachability check.  it must fail, which shows that an overflow can
 \* happen.
 NeverOverflows == sub # "overflowed"
+
+-----------------------------------------------------------------------------
+\* N12 (Primary Snapshot Send) & N13 (Follower Snapshot Install) invariants.
+
+\* N12.2: PinWAL(actualSnapLSN) prevents primary WAL reclamation from discarding
+\* tail records above actualSnapLSN while the snapshot is pinned and sending.
+WALPinProtectsSnapshotTail ==
+    EnableSnapshotProtocol =>
+        ((fPhase = "copy" /\ snapSendPhase = "pinned" /\ snapLag > 0) =>
+            walRetainedLag >= snapLag)
+
+\* N12.3: ReadSnapshotChunkForPin binds every transferred chunk strictly to
+\* this session's pinID/cut, even when an overlapping catchup session creates
+\* a newer snapshot pin.
+ChunksBoundToSinglePin ==
+    EnableSnapshotProtocol =>
+        ((fPhase = "copy" /\ snapSendPhase = "pinned" /\ recvChunkCut # 0) =>
+            recvChunkCut = sessionPinCut)
+
+\* N12.4: Snapshot pin handle and WAL pin are released whenever the session
+\* finishes or aborts back to idle / InSync.
+PinsReleasedWhenIdle ==
+    EnableSnapshotProtocol =>
+        ((fPhase \in {"idle", "insync"}) =>
+            (snapSendPhase = "idle" /\ ~walPinned /\ sessionPinCut = 0))
+
+\* N13.1: Install marker is always durable on disk before WipeLocal and stays
+\* durable through RecShardReset, coordinator reset, and persist commit.
+MarkerWrittenBeforeWipe ==
+    EnableSnapshotProtocol =>
+        (installPhase \in {"marker_written", "wiped", "chunks_done",
+                           "finalized", "cut_verified", "verified",
+                           "wal_reset", "coord_reset", "commit_persisted"} =>
+            fInstallMarker)
+
+\* N13.2: WipeForInstall fences the shard, fails reads immediately with a
+\* transient error (no read observes wiped state), and keeps needsCatchup latched.
+WipeFencesAndFailsReadsFast ==
+    EnableSnapshotProtocol =>
+        /\ ~readObservedWipe
+        /\ (installPhase \in {"wiped", "chunks_done", "finalized", "cut_verified",
+                              "verified", "wal_reset", "coord_reset",
+                              "commit_persisted", "marker_removed"} =>
+                (fFenced /\ fReadsFailFast /\ fNeedsCatchup /\ ~fWALRegistered))
+
+\* N13.3: FinalizeSnapshotFile rejects corrupted files via per-file checksum
+\* verification; no corrupted file ever enters finalize/verify/install.
+NoCorruptedFileInstalled ==
+    EnableSnapshotProtocol =>
+        (installPhase \in {"finalized", "cut_verified", "verified", "wal_reset",
+                           "coord_reset", "commit_persisted", "marker_removed"} =>
+            ~fileCorrupted)
+
+\* N13.4a: VerifyCut(manifest, opened) succeeds across all file families
+\* (blockCutID = auxCutID) strictly before PrefixHash, RecShardReset, and
+\* marker removal.
+CutVerifiedBeforeResetAndMarkerRemoval ==
+    EnableSnapshotProtocol =>
+        (installPhase \in {"cut_verified", "verified", "wal_reset", "coord_reset",
+                           "commit_persisted", "marker_removed"} =>
+            (cutVerified /\ CutConsistent))
+
+\* N13.4b: PrefixHash verification succeeds at install strictly before
+\* RecShardReset and marker removal.
+PrefixHashVerifiedBeforeReset ==
+    EnableSnapshotProtocol =>
+        (installPhase \in {"verified", "wal_reset", "coord_reset",
+                           "commit_persisted", "marker_removed"} =>
+            (prefixHashVerified /\ prefixHashValid))
+
+\* N13.5a: Install tail preserves strict ordering (marker stays on disk through
+\* wal_reset, coord_reset, and commit_persisted, and is removed only before WAL
+\* registration).
+InstallTailOrdering ==
+    EnableSnapshotProtocol =>
+        /\ (installPhase \in {"wal_reset", "coord_reset", "commit_persisted"} => fInstallMarker)
+        /\ (installPhase = "marker_removed" => ~fInstallMarker)
+
+\* N13.5b: Shard-local fatal health latch is cleared ONLY at install completion
+\* (never mid-install and never on abort).
+HealthLatchOnlyClearedAtComplete ==
+    EnableSnapshotProtocol =>
+        (installPhase \in {"marker_written", "wiped", "chunks_done",
+                           "finalized", "cut_verified", "verified", "wal_reset",
+                           "coord_reset", "commit_persisted", "marker_removed"} =>
+            (fHealthLatchedAtInstallStart => fHealthLatched))
+
+\* N13.5c: Shared-WAL halt is NEVER cleared by one shard's snapshot install.
+SharedWALHaltNeverClearedByInstall ==
+    EnableSnapshotProtocol =>
+        (fSharedWALHaltEver => fSharedWALHalted)
+
+\* N13.5d: Any aborted/failed snapshot install leaves needsCatchup = TRUE.
+AbortLeavesNeedsCatchup ==
+    EnableSnapshotProtocol =>
+        (abortedInstall => fNeedsCatchup)
+
+\* N13.5e: Durable install marker survives follower crash during install and
+\* forces retry from scratch with needsCatchup latched and shard fenced/unregistered.
+InstallMarkerSurvivesCrash ==
+    EnableSnapshotProtocol =>
+        /\ (fInstallMarker => fNeedsCatchup)
+        /\ ((fPhase = "idle" /\ fInstallMarker) => (fNeedsCatchup /\ fFenced /\ ~fWALRegistered))
 
 =============================================================================

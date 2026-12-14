@@ -126,10 +126,10 @@
  *                                     ckptCutLSN, updates cold block pins, and
  *                                     recycles superseded PendingRecycle blocks
  *   StartReclaim / FinishReclaim      QueueShard.ReclaimWAL (fence + gen check)
- *   ExportSnapshot                    QueueShard.PinSnapshotWithHandle (at
+ *   ExportSnapshot / UnpinSnapshot    QueueShard.PinSnapshotWithHandle (at
  *                                     coldDisk.ckptLSN <= persistedCommit,
  *                                     including checkpoint-pinned PendingRecycle
- *                                     cold blocks)
+ *                                     cold blocks, + PinWAL) / unpin
  *   FenceStore / UnfenceStore         QueueShard.Fence / Unfence
  *   TruncateWAL / TruncateOverlay     QueueShard.TruncateWAL / O(1) overlay drop
  *   CrashAndRecover                   QueueShard.OpenAndRecover (coldDisk 0x10-
@@ -140,6 +140,9 @@
  *   BeginInstall                      QueueShard.WipeForInstall
  *   ReloadSnapshotFiles               InstallPhasedColdStore.ReloadSnapshotFiles
  *                                     (keeps installMarker & needsCatchup latched)
+ *   VerifySnapshotCut                 VerifyCut(manifest, opened) across
+ *                                     SnapshotFamilyBlock + SnapshotFamilyAux +
+ *                                     PrefixHash check before AppendShardReset
  *   AppendShardReset                  WAL.AppendShardReset (durably resets WAL
  *                                     to snapLSN while marker remains on disk)
  *   CompleteSnapshotInstall           InstallPhasedColdStore.CompleteSnapshotInstall
@@ -229,7 +232,9 @@ CONSTANTS
   BugFollowerQuarantineSkipsMarkerFirst,   \* follower quarantine wipes coldDisk before writing durable installMarker
   BugFollowerPromoteStalePrefix,           \* PromoteFollower promotes follower missing quorum-committed prefix
   BugFollowerOutOfOrderApply,              \* follower applies newer committed LSN skipping earlier unapplied LSN
-  BugPromoteCommitSuffixWithoutFlush       \* PromoteFollower commits uncommitted follower WAL suffix & unfences without flushing pending apply
+  BugPromoteCommitSuffixWithoutFlush,      \* PromoteFollower commits uncommitted follower WAL suffix & unfences without flushing pending apply
+  BugMissingWALPin,                        \* N12 bug: ExportSnapshot omits PinWAL(snapLSN) during send
+  BugSkipVerifyCut                         \* N13 bug: AppendShardReset runs before VerifyCut(manifest, opened) + PrefixHash check
 
 VARIABLES
   wal,
@@ -250,11 +255,16 @@ VARIABLES
   ckptCut,
   qReclaim,
   snap,
+  snapPinActive,
   installMarker,
   needsCatchup,
   mustCatchup,
   quarPhase,
   installPhase,
+  installCutVerified,
+  snapBlockCutID,
+  snapColdIdxCutID,
+  mountedMixedCut,
   fol,
   failoverCount,
   committedLog
@@ -264,14 +274,18 @@ folVars == <<fol, failoverCount, committedLog>>
 primaryNonFolVars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                        primaryAppliedLSN, fenced, truncTarget, justRecovered,
                        overlay, dramHot, inTransit, coldDisk, ckptCutActive,
-                       ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-                       needsCatchup, mustCatchup, quarPhase, installPhase>>
+                       ckptCutLSN, ckptCut, qReclaim, snap, snapPinActive,
+                       installMarker, needsCatchup, mustCatchup, quarPhase,
+                       installPhase, installCutVerified, snapBlockCutID,
+                       snapColdIdxCutID, mountedMixedCut>>
 
 vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
           primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
           dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN, ckptCut,
-          qReclaim, snap, installMarker, needsCatchup, mustCatchup, quarPhase,
-          installPhase, fol, failoverCount, committedLog>>
+          qReclaim, snap, snapPinActive, installMarker, needsCatchup,
+          mustCatchup, quarPhase, installPhase, installCutVerified,
+          snapBlockCutID, snapColdIdxCutID, mountedMixedCut, fol,
+          failoverCount, committedLog>>
 
 LSNs == 1..MaxLSN
 
@@ -487,11 +501,16 @@ Init ==
   /\ ckptCut = EmptyCkptCut
   /\ qReclaim = IdleReclaim
   /\ snap = EmptySnap
+  /\ snapPinActive = FALSE
   /\ installMarker = FALSE
   /\ needsCatchup = FALSE
   /\ mustCatchup = FALSE
   /\ quarPhase = "none"
   /\ installPhase = "none"
+  /\ installCutVerified = FALSE
+  /\ snapBlockCutID = 0
+  /\ snapColdIdxCutID = 0
+  /\ mountedMixedCut = FALSE
   /\ fol = InitFol
   /\ failoverCount = 0
   /\ committedLog = <<>>
@@ -509,8 +528,10 @@ StageRec(r) ==
   /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, dramHot, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
 
 StageEnqueue ==
   /\ Normal /\ Len(wal) < MaxLSN
@@ -598,8 +619,10 @@ AdvanceCommit ==
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<wal, walCkpt, persistedCommit, fenced, truncTarget, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount>>
 
 PersistCommit ==
   /\ Usable
@@ -608,8 +631,10 @@ PersistCommit ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, primaryAppliedLSN,
                  fenced, truncTarget, justRecovered, overlay, dramHot,
                  inTransit, coldDisk, ckptCutActive, ckptCutLSN, ckptCut,
-                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase, fol, failoverCount, committedLog>>
+                 qReclaim, snap, snapPinActive, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, installCutVerified,
+                 snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
+                 fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* cold tier (0x10-0x12 segments, multi-step PopCold + RetireColdBlock) and
@@ -640,8 +665,10 @@ SpillToCold ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  inTransit, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
 
 \* PopColdDetach detaches a cold item into an in-transit state while retaining
 \* the physical 0x10-0x12 cold segment intact on disk (segHasItem = TRUE,
@@ -667,8 +694,10 @@ PopColdDetach ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  dramHot, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
 
 \* PopColdPublish publishes the in-transit item into hot DRAM, or cleanly
 \* discards it without double-decrementing backlogCount if it was canceled in
@@ -694,8 +723,10 @@ PopColdPublish ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
 
 \* RetireColdBlock physically removes the 0x10-0x12 cold segment ONLY AFTER a
 \* durable 0x13 checkpoint has superseded it (ckptLSN >= segLastMutLSN, checkpoint
@@ -720,8 +751,10 @@ RetireColdBlock ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  dramHot, inTransit, ckptCutActive, ckptCutLSN, ckptCut,
-                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase, fol, failoverCount, committedLog>>
+                 qReclaim, snap, snapPinActive, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, installCutVerified,
+                 snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
+                 fol, failoverCount, committedLog>>
 
 \* BeginCheckpointCut (phase 1 of rotating 0x13 v1 checkpoint): captures an
 \* in-flight hot+cold snapshot cut at commitLSN (<= persistedCommit), pins live
@@ -757,9 +790,11 @@ BeginCheckpointCut ==
                     ELSE coldDisk
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
-                 dramHot, inTransit, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase,
-                 fol, failoverCount, committedLog>>
+                 dramHot, inTransit, qReclaim, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol, failoverCount,
+                 committedLog>>
 
 \* FinishWriteCheckpoint (phase 2 of rotating 0x13 v1 checkpoint): commits the
 \* durable 0x13 checkpoint at ckptCutLSN, clears ckptCutActive, advances
@@ -811,9 +846,11 @@ FinishWriteCheckpoint ==
   /\ AbortCkptCut
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
-                 dramHot, inTransit, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase,
-                 fol, failoverCount, committedLog>>
+                 dramHot, inTransit, qReclaim, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol, failoverCount,
+                 committedLog>>
 
 -----------------------------------------------------------------------------
 \* WAL reclaim and catchup snapshot export.
@@ -828,10 +865,13 @@ StartReclaim ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
-                 ckptCut, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase, fol, failoverCount, committedLog>>
+                 ckptCut, snap, snapPinActive, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, installCutVerified,
+                 snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
+                 fol, failoverCount, committedLog>>
 
-\* reclaim phase 2: re-check fence and reset generation before advancing walCkpt.
+\* reclaim phase 2: re-check fence and reset generation before advancing walCkpt
+\* (clamped by any live snapshot WAL pin unless BugMissingWALPin).
 FinishReclaim ==
   /\ qReclaim.active
   /\ IF ~BugReclaimIgnoresFenceOrGen
@@ -840,20 +880,25 @@ FinishReclaim ==
        /\ qReclaim' = IdleReclaim
        /\ UNCHANGED <<walCkpt, persistedCommit>>
      ELSE
-       /\ walCkpt' = ShardLSN!MaxLSN(walCkpt, qReclaim.lsn + 1)
+       /\ LET rawCkpt == ShardLSN!MaxLSN(walCkpt, qReclaim.lsn + 1) IN
+          walCkpt' = IF snapPinActive /\ snap.valid /\ ~BugMissingWALPin
+                     THEN ShardLSN!MinLSN(rawCkpt, snap.lsn + 1)
+                     ELSE rawCkpt
        /\ persistedCommit' = ShardLSN!MaxLSN(persistedCommit, ShardLSN!MinLSN(Len(wal), commitLSN))
        /\ qReclaim' = IdleReclaim
   /\ UNCHANGED <<wal, quorumCommit, commitLSN, primaryAppliedLSN, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, ckptCut, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
 
 \* ExportSnapshot pins a 2-family catchup snapshot (SnapshotFamilyBlock for
 \* coldqueue blocks including checkpoint-pinned PendingRecycle blocks, and
 \* SnapshotFamilyAux for the committed PebbleColdIndex checkpoint) at the
 \* durable 0x13 checkpoint cut coldDisk.ckptLSN (<= persistedCommit and >=
-\* coldDisk.maxLSN).
+\* coldDisk.maxLSN), and pins the WAL at snapLSN (unless BugMissingWALPin).
 \* BugSnapshotAbovePersistedCommit exports commitLSN above persistedCommit / coldDisk.maxLSN.
 \* BugSnapshotDropsPendingBlock omits PendingRecycle blocks from SnapshotFamilyBlock.
 ExportSnapshot ==
@@ -871,11 +916,27 @@ ExportSnapshot ==
          \/ BugSnapshotAbovePersistedCommit)
      /\ (~snap.valid \/ snap.lsn < snapLSN \/ snap.hasSeg # hasSeg \/ snap.hasAux # hasAux)
      /\ snap' = [valid |-> TRUE, lsn |-> snapLSN, hasSeg |-> hasSeg, hasAux |-> hasAux, item |-> snapItem]
+     /\ snapPinActive' = TRUE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
                  dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
                  ckptCut, qReclaim, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase, fol, failoverCount, committedLog>>
+                 quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                 failoverCount, committedLog>>
+
+\* UnpinSnapshot releases the snapshot pin handle and WAL pin after send
+\* completes or aborts.
+UnpinSnapshot ==
+  /\ snapPinActive
+  /\ snapPinActive' = FALSE
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, snap, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, installCutVerified,
+                 snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
+                 fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* fencing, truncation, crash recovery, quarantine, and install.
@@ -886,9 +947,10 @@ FenceStore ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, truncTarget, justRecovered, overlay,
                  dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
-                 ckptCut, qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase, fol, failoverCount,
-                 committedLog>>
+                 ckptCut, qReclaim, snap, snapPinActive, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase,
+                 installCutVerified, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
 
 UnfenceStore ==
   /\ fenced /\ Usable
@@ -896,9 +958,10 @@ UnfenceStore ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, truncTarget, justRecovered, overlay,
                  dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
-                 ckptCut, qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase, fol, failoverCount,
-                 committedLog>>
+                 ckptCut, qReclaim, snap, snapPinActive, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase,
+                 installCutVerified, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
 
 \* TruncateWAL never truncates below max(commitLSN, persistedCommit) (or below
 \* quorumCommit in cluster follower mode).
@@ -916,9 +979,11 @@ TruncateWAL ==
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<commitLSN, persistedCommit, primaryAppliedLSN, fenced,
-                 overlay, dramHot, inTransit, coldDisk, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase, fol,
-                 failoverCount, committedLog>>
+                 overlay, dramHot, inTransit, coldDisk, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol, failoverCount,
+                 committedLog>>
 
 \* TruncateOverlay drops uncommitted overlay records > truncTarget in O(1)
 \* without touching committed DRAM or coldDisk.  if committed state or coldDisk
@@ -939,8 +1004,10 @@ TruncateOverlay ==
        /\ truncTarget' = -1
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                       primaryAppliedLSN, fenced, justRecovered, overlay,
-                      dramHot, inTransit, coldDisk, qReclaim, snap, quarPhase,
-                      installPhase, fol, failoverCount, committedLog>>
+                      dramHot, inTransit, coldDisk, qReclaim, snap,
+                      snapPinActive, quarPhase, installPhase,
+                      installCutVerified, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
      ELSE
        /\ overlay' = IF BugTruncateKeepsOverlay THEN overlay
                      ELSE [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
@@ -950,8 +1017,10 @@ TruncateOverlay ==
        /\ justRecovered' = TRUE
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, fenced,
                       dramHot, inTransit, coldDisk, qReclaim, snap,
-                      installMarker, needsCatchup, mustCatchup, quarPhase,
-                      installPhase, fol, failoverCount, committedLog>>
+                      snapPinActive, installMarker, needsCatchup, mustCatchup,
+                      quarPhase, installPhase, installCutVerified, snapBlockCutID,
+                 snapColdIdxCutID, mountedMixedCut, fol,
+                      failoverCount, committedLog>>
 
 \* crash and restart.  discards volatile dramHot, inTransit, in-flight ckptCut,
 \* and overlay, recovers coldDisk (0x10-0x13), and replays WAL from
@@ -960,6 +1029,11 @@ TruncateOverlay ==
 CrashAndRecover ==
   /\ quarPhase \in {"none", "marked", "wiped"}
   /\ AbortCkptCut
+  /\ snapPinActive' = FALSE
+  /\ installCutVerified' = FALSE
+  /\ snapBlockCutID' = 0
+  /\ snapColdIdxCutID' = 0
+  /\ UNCHANGED mountedMixedCut
   /\ IF installMarker THEN
        \* an install or quarantine was in progress: wipe local state and keep
        \* installMarker set across double crashes until CompleteSnapshotInstall.
@@ -1065,11 +1139,15 @@ WALExternalLoss ==
   /\ inTransit' = FALSE
   /\ AbortCkptCut
   /\ qReclaim' = IdleReclaim
+  /\ snapPinActive' = FALSE
   /\ mustCatchup' = TRUE
   /\ needsCatchup' = FALSE
   /\ quarPhase' = "pending"
-  /\ UNCHANGED <<coldDisk, snap, installMarker, installPhase, fol,
-                 failoverCount, committedLog>>
+  /\ installCutVerified' = FALSE
+  /\ snapBlockCutID' = 0
+  /\ snapColdIdxCutID' = 0
+  /\ UNCHANGED <<coldDisk, snap, installMarker, installPhase, mountedMixedCut,
+                 fol, failoverCount, committedLog>>
 
 \* quarantine order is write installMarker FIRST, then wipe coldDisk.
 \* BugQuarantineSkipsMarkerFirst inverts the order.
@@ -1088,8 +1166,9 @@ QuarantineStep1 ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered,
                  overlay, dramHot, inTransit, ckptCutActive, ckptCutLSN,
-                 ckptCut, qReclaim, mustCatchup, installPhase, fol,
-                 failoverCount, committedLog>>
+                 ckptCut, qReclaim, snapPinActive, mustCatchup, installPhase,
+                 installCutVerified, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
 
 QuarantineStep2 ==
   /\ quarPhase \in {"marked", "wiped"}
@@ -1106,8 +1185,9 @@ QuarantineStep2 ==
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered,
                  overlay, dramHot, inTransit, ckptCutActive, ckptCutLSN,
-                 ckptCut, qReclaim, mustCatchup, installPhase, fol,
-                 failoverCount, committedLog>>
+                 ckptCut, qReclaim, snapPinActive, mustCatchup, installPhase,
+                 installCutVerified, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
 
 \* full catchup begins on a running process; in-flight reclaim must observe the
 \* reset generation change.
@@ -1117,27 +1197,40 @@ BeginInstall ==
   /\ installMarker' = TRUE
   /\ needsCatchup' = TRUE
   /\ mustCatchup' = TRUE
+  /\ snapPinActive' = FALSE
+  /\ installCutVerified' = FALSE
+  /\ snapBlockCutID' = 0
+  /\ snapColdIdxCutID' = 0
   /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered,
                  overlay, dramHot, inTransit, coldDisk, snap, quarPhase,
-                 installPhase, fol, failoverCount, committedLog>>
+                 installPhase, mountedMixedCut, fol, failoverCount, committedLog>>
 
 \* Phased catchup snapshot restore (matching Shard.ResetFromSnapshot /
 \* coldqueue.InstallPhasedColdStore):
 \*   1. ReloadSnapshotFiles     installs snapshot files into coldDisk & dramHot
 \*                              while KEEPING installMarker & needsCatchup latched.
-\*   2. AppendShardReset        durably resets WAL to snapLSN (0 for empty catchup)
+\*   2. VerifySnapshotCut       VerifyCut(manifest, opened) across both file
+\*                              families (SnapshotFamilyBlock + SnapshotFamilyAux)
+\*                              + PrefixHash check BEFORE AppendShardReset and
+\*                              marker removal.
+\*   3. AppendShardReset        durably resets WAL to snapLSN (0 for empty catchup)
 \*                              while KEEPING installMarker & needsCatchup latched
 \*                              so a crash here still forces catchup on reopen.
-\*   3. CompleteSnapshotInstall removes installMarker & clears needsCatchup ONLY
+\*   4. CompleteSnapshotInstall removes installMarker & clears needsCatchup ONLY
 \*                              after AppendShardReset has durably completed.
 \*
 \* BugRemoveMarkerBeforeWALReset clears installMarker in ReloadSnapshotFiles
 \* BEFORE AppendShardReset, so a crash before WAL reset reopens with
 \* needsCatchup = FALSE while WAL is not reset to snapLSN.
 
+\* ReloadSnapshotFiles loads both file families (SnapshotFamilyBlock at
+\* snapBlockCutID and SnapshotFamilyAux / ColdIndex at snapColdIdxCutID).
+\* <<1, 1>> is a consistent cut (both families from checkpoint A); <<1, 2>> is
+\* a mixed cut (blocks from checkpoint A paired with a ColdIndex from a later
+\* checkpoint B), which VerifySnapshotCut must reject.
 ReloadSnapshotFiles ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "none"
   /\ (~EnableFollower \/ quorumCommit = 0)
@@ -1151,12 +1244,54 @@ ReloadSnapshotFiles ==
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ installMarker' = IF BugRemoveMarkerBeforeWALReset THEN FALSE ELSE installMarker
   /\ installPhase' = "files_loaded"
+  /\ installCutVerified' = FALSE
+  /\ \E pair \in {<<1, 1>>, <<1, 2>>} :
+       /\ snapBlockCutID' = pair[1]
+       /\ snapColdIdxCutID' = pair[2]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
-                 primaryAppliedLSN, fenced, snap, needsCatchup, mustCatchup,
-                 quarPhase, fol, failoverCount, committedLog>>
+                 primaryAppliedLSN, fenced, snap, snapPinActive, needsCatchup,
+                 mustCatchup, quarPhase, mountedMixedCut, fol, failoverCount,
+                 committedLog>>
+
+\* VerifySnapshotCut enforces multi-family cut equality (snapBlockCutID =
+\* snapColdIdxCutID), rejecting any mixed cut (blocks from checkpoint A +
+\* ColdIndex from later checkpoint B) before AppendShardReset can run
+\* (unless BugSkipVerifyCut skips the cross-family cut check).
+VerifySnapshotCut ==
+  /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "files_loaded"
+  /\ ~installCutVerified
+  /\ snapBlockCutID > 0 /\ snapColdIdxCutID > 0
+  /\ (snapBlockCutID = snapColdIdxCutID \/ BugSkipVerifyCut)
+  /\ installCutVerified' = TRUE
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, coldDisk, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, snapBlockCutID, snapColdIdxCutID,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
+
+\* AbortBadSnapshotCut rejects a mixed multi-family cut (snapBlockCutID #
+\* snapColdIdxCutID), aborting back to installPhase = "none" while keeping
+\* installMarker & needsCatchup latched for retry.
+AbortBadSnapshotCut ==
+  /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "files_loaded"
+  /\ ~installCutVerified
+  /\ snapBlockCutID # snapColdIdxCutID
+  /\ installPhase' = "none"
+  /\ snapBlockCutID' = 0
+  /\ snapColdIdxCutID' = 0
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, coldDisk, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installCutVerified, mountedMixedCut, fol, failoverCount,
+                 committedLog>>
 
 AppendShardReset ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "files_loaded"
+  /\ installCutVerified
   /\ wal' = <<>>
   /\ walCkpt' = 1
   /\ quorumCommit' = 0
@@ -1165,10 +1300,13 @@ AppendShardReset ==
   /\ primaryAppliedLSN' = 0
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ snap' = EmptySnap
+  /\ snapPinActive' = FALSE
   /\ installPhase' = "wal_reset"
+  /\ mountedMixedCut' = (mountedMixedCut \/ (snapBlockCutID # snapColdIdxCutID))
   /\ UNCHANGED <<fenced, truncTarget, justRecovered, overlay, dramHot, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, ckptCut, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, fol, failoverCount,
+                 needsCatchup, mustCatchup, quarPhase, installCutVerified,
+                 snapBlockCutID, snapColdIdxCutID, fol, failoverCount,
                  committedLog>>
 
 CompleteSnapshotInstall ==
@@ -1177,11 +1315,14 @@ CompleteSnapshotInstall ==
   /\ needsCatchup' = FALSE
   /\ mustCatchup' = FALSE
   /\ installPhase' = "none"
+  /\ installCutVerified' = FALSE
+  /\ snapBlockCutID' = 0
+  /\ snapColdIdxCutID' = 0
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered,
                  overlay, dramHot, inTransit, coldDisk, ckptCutActive,
-                 ckptCutLSN, ckptCut, qReclaim, snap, quarPhase, fol,
-                 failoverCount, committedLog>>
+                 ckptCutLSN, ckptCut, qReclaim, snap, snapPinActive, quarPhase,
+                 mountedMixedCut, fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* replicated follower, off-ack arena pressure, independent cold
@@ -1678,11 +1819,16 @@ PromoteFollower ==
      /\ AbortCkptCut
      /\ qReclaim' = IdleReclaim
      /\ snap' = EmptySnap
+     /\ snapPinActive' = FALSE
      /\ installMarker' = FALSE
      /\ needsCatchup' = FALSE
      /\ mustCatchup' = FALSE
      /\ quarPhase' = "none"
      /\ installPhase' = "none"
+     /\ installCutVerified' = FALSE
+     /\ snapBlockCutID' = 0
+     /\ snapColdIdxCutID' = 0
+     /\ UNCHANGED mountedMixedCut
      /\ committedLog' = nextCommittedLog
      /\ fol' = [wal             |-> wal,
                 commitLSN       |-> commitLSN,
@@ -1705,10 +1851,10 @@ Next ==
   \/ AdvanceCommit \/ PersistCommit
   \/ SpillToCold \/ PopColdDetach \/ PopColdPublish \/ RetireColdBlock
   \/ BeginCheckpointCut \/ FinishWriteCheckpoint
-  \/ StartReclaim \/ FinishReclaim \/ ExportSnapshot
+  \/ StartReclaim \/ FinishReclaim \/ ExportSnapshot \/ UnpinSnapshot
   \/ FenceStore \/ UnfenceStore \/ TruncateWAL \/ TruncateOverlay
   \/ CrashAndRecover \/ WALExternalLoss \/ QuarantineStep1 \/ QuarantineStep2
-  \/ BeginInstall \/ ReloadSnapshotFiles \/ AppendShardReset \/ CompleteSnapshotInstall
+  \/ BeginInstall \/ ReloadSnapshotFiles \/ VerifySnapshotCut \/ AbortBadSnapshotCut \/ AppendShardReset \/ CompleteSnapshotInstall
   \/ FollowerReplicate \/ FollowerAdvanceCommit \/ FollowerPersistCommit
   \/ FollowerSpillToCold \/ FollowerApplierRecover \/ FollowerCheckpoint
   \/ FollowerBeginInstall \/ FollowerReloadSnapshotFiles \/ FollowerInstallSnapshot
@@ -1913,4 +2059,22 @@ CommittedPrefixNeverLostAcrossFailover ==
 FollowerInstallMarkerSurvivesCrash ==
   (EnableFollower /\ fol.mustCatchup /\ fol.quarPhase = "none") =>
     fol.needsCatchup
+
+\* 21. N12: while a snapshot send is pinned, WAL reclamation never advances
+\*     walCkpt past snap.lsn + 1.
+SnapshotWALPinRespected ==
+  (snapPinActive /\ snap.valid /\ ~mustCatchup) => walCkpt <= snap.lsn + 1
+
+\* 22. N13: VerifyCut(manifest, opened) across both file families + PrefixHash
+\*     check must complete strictly before AppendShardReset and marker removal,
+\*     and no mixed multi-family cut (blocks from checkpoint A + ColdIndex from
+\*     later checkpoint B) may ever be mounted.
+InstallCutVerifiedBeforeReset ==
+  /\ (installPhase = "wal_reset" =>
+        (installCutVerified /\ snapBlockCutID > 0 /\ snapBlockCutID = snapColdIdxCutID))
+  /\ ~mountedMixedCut
+
+\* 23. N13: No mixed multi-family snapshot cut is ever mounted.
+NoMixedCutMounted ==
+  ~mountedMixedCut
 =============================================================================
