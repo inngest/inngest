@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Alert } from '@inngest/components/Alert';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import { AlertModal } from '@inngest/components/Modal';
@@ -29,6 +30,7 @@ export type SecretsView =
   | { kind: 'replace'; secret: SandboxSecret };
 
 type Props = {
+  canManage: boolean;
   environmentID: string;
   view: SecretsView;
   onViewChange: (view: SecretsView) => void;
@@ -39,6 +41,7 @@ type Props = {
 };
 
 export function SandboxSecretsPanel({
+  canManage,
   environmentID,
   view,
   onViewChange,
@@ -61,7 +64,7 @@ export function SandboxSecretsPanel({
   const secrets = data?.workspace.envSecrets ?? [];
 
   async function submitArchive() {
-    if (!archiveTarget || archiving) return;
+    if (!canManage || !archiveTarget || archiving) return;
     setArchiving(true);
     setArchiveError(undefined);
     onSavingChange(true);
@@ -92,7 +95,7 @@ export function SandboxSecretsPanel({
   }
 
   // Keep an active draft mounted if a metadata refresh fails.
-  if (view.kind !== 'list') {
+  if (canManage && view.kind !== 'list') {
     return (
       <SecretEditor
         key={view.kind === 'replace' ? view.secret.id : 'create'}
@@ -168,7 +171,8 @@ export function SandboxSecretsPanel({
           <p className="text-muted mb-5 mt-1 max-w-xs text-xs">
             Add a secret or paste a .env file to get started.
           </p>
-          <Button
+          <PermissionButton
+            allowed={canManage}
             label="Add Secrets"
             icon={<RiAddLine />}
             iconSide="left"
@@ -181,7 +185,8 @@ export function SandboxSecretsPanel({
             <h2 className="text-basis text-sm font-medium">
               {secrets.length} {secrets.length === 1 ? 'Secret' : 'Secrets'}
             </h2>
-            <Button
+            <PermissionButton
+              allowed={canManage}
               kind="secondary"
               appearance="outlined"
               size="small"
@@ -213,7 +218,8 @@ export function SandboxSecretsPanel({
                     />
                   </p>
                 </div>
-                <Button
+                <PermissionButton
+                  allowed={canManage}
                   kind="secondary"
                   appearance="ghost"
                   size="small"
@@ -222,7 +228,8 @@ export function SandboxSecretsPanel({
                   tooltip="Replace Value"
                   onClick={() => onViewChange({ kind: 'replace', secret })}
                 />
-                <Button
+                <PermissionButton
+                  allowed={canManage}
                   kind="secondary"
                   appearance="ghost"
                   size="small"
@@ -245,7 +252,7 @@ export function SandboxSecretsPanel({
         </div>
       )}
       <AlertModal
-        isOpen={Boolean(archiveTarget)}
+        isOpen={canManage && Boolean(archiveTarget)}
         onClose={() => {
           if (!archiving) setArchiveTarget(undefined);
         }}

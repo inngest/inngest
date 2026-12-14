@@ -72,11 +72,15 @@ export function SandboxesLayout({ children }: { children: ReactNode }) {
               ) ? (
               <div className="p-4">
                 <Alert severity="info">
-                  Only organization admins can view and manage secrets.
+                  Your role doesn’t allow you to view secrets.
                 </Alert>
               </div>
             ) : (
               <SandboxSecretsPanel
+                canManage={can(
+                  'env_secrets:write:manage',
+                  membership?.role === 'org:admin',
+                )}
                 environmentID={environment.id}
                 view={view}
                 onViewChange={setView}
