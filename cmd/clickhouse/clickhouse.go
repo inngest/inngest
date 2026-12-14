@@ -18,6 +18,30 @@ func Command() *cli.Command {
 		Usage: "Manage the ClickHouse binary used by Inngest's local ClickHouse backend",
 		Commands: []*cli.Command{
 			downloadCommand(),
+			watchCommand(),
+		},
+	}
+}
+
+func watchCommand() *cli.Command {
+	return &cli.Command{
+		Name:   "watch",
+		Hidden: true,
+		Usage:  "Internal helper: terminate a managed ClickHouse subprocess if its parent exits uncleanly",
+		Flags: []cli.Flag{
+			&cli.IntFlag{
+				Name:     "pid",
+				Required: true,
+				Usage:    "PID of the managed ClickHouse subprocess to terminate on parent death",
+			},
+			&cli.StringFlag{
+				Name:  "ephemeral-dir",
+				Usage: "Optional ephemeral ClickHouse data directory to remove after termination",
+			},
+		},
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			chdriver.RunParentDeathWatcher(int(cmd.Int("pid")), cmd.String("ephemeral-dir"))
+			return nil
 		},
 	}
 }

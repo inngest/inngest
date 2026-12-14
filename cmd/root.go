@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/cmd/version"
 	"github.com/inngest/inngest/pkg/api/tel"
 	inncli "github.com/inngest/inngest/pkg/cli"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	inngestversion "github.com/inngest/inngest/pkg/inngest/version"
 	"github.com/inngest/inngest/pkg/update"
 	isatty "github.com/mattn/go-isatty"
@@ -73,6 +74,8 @@ var globalFlags = []cli.Flag{
 }
 
 func execute() {
+	chdriver.EnableCLIWatcher()
+
 	app := &cli.Command{
 		Name: "inngest",
 		Usage: inncli.TextStyle.Render(fmt.Sprintf(
@@ -98,6 +101,12 @@ func execute() {
 				} else {
 					os.Setenv("LOG_LEVEL", "info")
 				}
+			}
+
+			// Internal parent-death watcher (`inngest clickhouse watch`) must
+			// stay lightweight and silent -- skip telemetry and update checks.
+			if cmd.Args().Get(0) == "clickhouse" && cmd.Args().Get(1) == "watch" {
+				return ctx, nil
 			}
 
 			// `api` and `dev` send their own events w/ flag context (`dev`
