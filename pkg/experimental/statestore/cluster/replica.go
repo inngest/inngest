@@ -165,7 +165,7 @@ type ReplicaConfig struct {
 	// whenever the replica transitions into an open primary state with a valid
 	// lease (on promotion or lease renewal), so node-level dirty sets never
 	// starve shards promoted before lease grant or after a transient lease lapse.
-	OnPrimaryOpen    func()
+	OnPrimaryOpen func()
 
 	// Backing store: provide Engine for ShardKindRun or IdemStore for ShardKindIdem.
 	Engine            *engine.Engine

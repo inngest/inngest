@@ -62,9 +62,8 @@ type shardSnapPin struct {
 	unpin     func()
 }
 
-// ShardOptions configures a queue.Shard lifecycle owner connecting a *wal.WAL,
-// optional *wal.NodeWALCoordinator, *queue.Table, and coldqueue.ColdQueueStore
-// onto the shared *shard.Runtime.
+// ShardOptions supplies the WAL, cold storage and memory limits for a queue
+// shard.
 type ShardOptions struct {
 	ShardID           uint32
 	VShard            coldqueue.VShardID
@@ -80,33 +79,28 @@ type ShardOptions struct {
 	Term              uint64
 
 	StartFenced bool
-	// CommitTracking makes Log.Finish wait for external AdvanceCommit calls
-	// (replicated quorum commit mode) instead of auto-committing on local WAL
-	// durability.
+	// CommitTracking waits for the replicator to commit a write.  a local WAL
+	// sync alone cannot confirm a replicated write.
 	CommitTracking bool
-	// AutoPersist makes single-node auto-commit also persist the commit
-	// watermark during Log.Finish. When false (default), Finish promotes
-	// volatile DRAM via AdvanceCommit with zero wal.ckpt I/O.
+	// AutoPersist saves the local commit point during Finish so it survives a
+	// restart.
 	AutoPersist bool
-	// AutoPersistInWAL commits standalone mutations with their WAL batch.
-	// It also enables AutoPersist so recovery can persist older WAL records.
+	// AutoPersistInWAL includes the local commit in its WAL batch so one sync
+	// covers both.  it also enables AutoPersist during recovery.
 	AutoPersistInWAL bool
 
-	// DeferApply enables off-ack-path follower apply via shard.Runtime's
-	// background applier goroutine.
+	// DeferApply lets a follower acknowledge durable records while the worker
+	// applies them.  a primary still waits for a visible result.
 	DeferApply bool
-	// OnOverlayPressure is called (non-blocking) when overlay usage reaches
-	// OverlayPressureBytes or Staging.Admit rejects a batch.
+	// OnOverlayPressure signals the node when the overlay reaches its limit
+	// for early cleanup or a batch exceeds the budget.
 	OnOverlayPressure func()
-	// OverlayPressureBytes sets the threshold for OnOverlayPressure. Defaults
-	// to half of OverlayBytes (or DefaultOverlayBytes/2).
+	// OverlayPressureBytes defaults to half the overlay budget.
 	OverlayPressureBytes int64
-	// LeaseTokenPrefix overrides the upper 20-bit ShardID prefix embedded in
-	// lease tokens. When 0 and ShardID > 0, defaults to
-	// LeaseTokenPrefixForShard(ShardID).
+	// LeaseTokenPrefix reserves the upper 20 bits for routing.  zero selects
+	// the prefix derived from ShardID.
 	LeaseTokenPrefix uint64
 
-	// Table tuning options forwarded to NewTable.
 	OverlayBytes    int64
 	MaxHotDRAMBytes int64
 	ArenaMaxBytes   int64
@@ -128,8 +122,8 @@ type ShardOptions struct {
 	DisableShallowColdFIFO     bool
 }
 
-// Shard is the thin Queue shard owner mounting *ShardEngineAdapter (owning the
-// active *Table, ColdQueueStore, and ColdIndex) onto the shared *shard.Runtime.
+// Shard keeps the queue table, cold blocks and index together so a snapshot
+// can restore them at the same LSN.
 type Shard struct {
 	shardID    uint32
 	vshard     coldqueue.VShardID
@@ -144,8 +138,8 @@ type Shard struct {
 	rt      *shard.Runtime
 	rtPtr   atomic.Pointer[shard.Runtime]
 
-	// Leaf mutex (QueueSnapPins) for 2-family snapshot pin handles + single-flight
-	// FlushPendingReplicatedContext deduplication.
+	// release snapPinsMu before waiting for a flush.  the worker needs it to
+	// publish the result.
 	snapPinsMu    lockrank.Mutex[lockrank.QueueSnapPins]
 	nextSnapPinID uint64
 	snapPins      map[uint64]shardSnapPin
@@ -154,10 +148,8 @@ type Shard struct {
 
 var _ Log = (*Shard)(nil)
 
-// OpenShard opens a queue.Shard backed by *shard.Runtime, checks for leftover
-// install/quarantine markers or WAL external loss, recovers cold storage and
-// the latest 0x13 checkpoint into a fresh Table, replays durable WAL records
-// strictly above ckptLSN within memory bounds, and registers with WALCoord.
+// OpenShard restores the queue checkpoint and replays the WAL before accepting
+// writes.  a missing prefix requires a snapshot.
 func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -303,7 +295,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 // Runtime returns the underlying shared *shard.Runtime.
 func (s *Shard) Runtime() *shard.Runtime { return s.rt }
 
-// Watermarks returns a consistent point-in-time snapshot of the shard's LSN watermarks.
+// Watermarks reports the shard's progress without stopping writes.
 func (s *Shard) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 
 // Table returns the shard's active *Table.
@@ -555,11 +547,11 @@ func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN
 // and ColdIndex, and pins the shared WAL via shard.Runtime.PinWAL(actualSnapLSN+1).
 func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
 	var (
-		outPinID  uint64
-		outLSN    uint64
-		outFiles  []SnapshotFile
-		outUnpin  func()
-		pinErr    error
+		outPinID uint64
+		outLSN   uint64
+		outFiles []SnapshotFile
+		outUnpin func()
+		pinErr   error
 	)
 	_ = s.rt.WithReclaim(func() error {
 		if s.rt.Closed() {

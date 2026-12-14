@@ -5,9 +5,8 @@ import (
 	"math"
 )
 
-// RecordID uniquely identifies a staged WAL record across truncations and term
-// changes. LSN alone is insufficient because truncation lets a later term reuse
-// the same LSN.
+// RecordID distinguishes writes that use the same LSN after
+// truncation.  StageGen is local to the open shard.
 type RecordID struct {
 	Term     uint64
 	LSN      uint64
@@ -29,49 +28,47 @@ func (r RecordID) String() string {
 	return fmt.Sprintf("RecordID{term=%d lsn=%d stageGen=%d}", r.Term, r.LSN, r.StageGen)
 }
 
-// Watermarks captures a point-in-time snapshot of the nine LSN watermarks and
-// role flags defined in shard/doc.go and shard/spec/ShardLSN.tla.
+// Watermarks uses the LSN names in spec/ShardLSN.tla so the runtime and the
+// model can check the same ordering rules.
 type Watermarks struct {
-	// S (Staged): highest LSN assigned by the WAL to the shard.
+	// S is the last LSN assigned by the WAL.
 	S uint64
-	// D (Durable): highest LSN in a local fsync.
+	// D is the last LSN synced locally.
 	D uint64
-	// Q (Quorum commit): highest LSN decided as committed by the primary's replicator (Q_decided).
+	// Q is the commit point decided by the primary's replicator.
 	Q uint64
-	// C (Committed): store commit point.
+	// C is the commit point published to the store.
 	C uint64
-	// A (Applied): highest LSN with complete engine application.
+	// A is the last LSN the engine applied in full.
 	A uint64
-	// P (Persisted): highest committed LSN held by a synced WAL batch or wal.ckpt.
+	// P is the commit point saved in a synced WAL batch or wal.ckpt.
 	P uint64
-	// K (Checkpoint): engine state outside the WAL is complete up to K.
+	// K is the last LSN covered by the engine checkpoint.
 	K uint64
-	// R (Replay start): durable WAL checkpoint in wal.ckpt (0 means none written).
+	// R is the replay position in wal.ckpt.  zero means no position was
+	// saved.
 	R uint64
-	// F (Reclaim floor): in-memory lowest LSN still needed in WAL (0 when !WALRegistered).
+	// F is the first LSN the shard needs to retain.  an unregistered shard
+	// has no floor.
 	F uint64
 
 	// HasQ reports whether Q is populated for this snapshot.
 	HasQ bool
 	// Primary reports whether this replica is acting as primary.
 	Primary bool
-	// ApplyNeedsPersistedCommit enforces A <= P (true for engines such as KV
-	// whose Apply writes outside the WAL).
+	// ApplyNeedsPersistedCommit requires A <= P because apply writes outside
+	// the WAL.
 	ApplyNeedsPersistedCommit bool
-	// WALRegistered reports whether the shard is currently registered with the
-	// shared WAL coordinator (false after ForgetShard, when F == 0 while P and R
-	// remain preserved).
+	// WALRegistered tells reclaim to respect F.  forgetting a shard clears F
+	// and preserves the recovery positions P and R.
 	WALRegistered bool
-	// BufferedPrimaryWAL reports that this primary operates with buffered
-	// group-commit WAL (T_wal > 0, RF >= 2, !IsAutoSync), where follower fsyncs
-	// provide quorum durability while the primary's local WAL flushes on its
-	// timer. In that mode C <= S and P <= D still hold (nothing outside the WAL
-	// may exceed D), while followers and non-buffered primaries enforce C <= D.
+	// BufferedPrimaryWAL allows C to pass D after follower syncs.  P must
+	// stay at or below D so recovery can find every saved commit.
 	BufferedPrimaryWAL bool
 }
 
-// CheckLSNOrder validates every watermark ordering invariant from shard/doc.go
-// and shard/spec/ShardLSN.tla. It returns nil if all invariants hold.
+// CheckLSNOrder reports the first violation of the ordering rules in
+// spec/ShardLSN.tla.
 func (w Watermarks) CheckLSNOrder() error {
 	if w.K > w.P {
 		return fmt.Errorf("shard: LSNOrder violated: K=%d > P=%d (%+v)", w.K, w.P, w)
@@ -113,7 +110,7 @@ func (w Watermarks) CheckLSNOrder() error {
 			return fmt.Errorf("shard: LSNOrder violated: Q=%d > D=%d on primary (%+v)", w.Q, w.D, w)
 		}
 	}
-	// Overflow-safe check for R <= K + 1 when R > 0.
+	// subtract from R because K + 1 can overflow.
 	if w.R > 0 && w.R-1 > w.K {
 		return fmt.Errorf("shard: LSNOrder violated: R=%d > K+1 (K=%d) (%+v)", w.R, w.K, w)
 	}
@@ -122,16 +119,13 @@ func (w Watermarks) CheckLSNOrder() error {
 			return fmt.Errorf("shard: LSNOrder violated: F=%d != 0 while WALRegistered=false (%+v)", w.F, w)
 		}
 	} else if w.F > 0 && w.F-1 > w.K {
-		// Overflow-safe check for F <= K + 1 when WALRegistered.
 		return fmt.Errorf("shard: LSNOrder violated: F=%d > K+1 (K=%d) (%+v)", w.F, w.K, w)
 	}
 	return nil
 }
 
-// InitialCommit computes the single recovery initial-commit point defined in
-// shard/doc.go and ShardLSN.tla:
-//
-//	C = min(max(walCommit, P, K, R-1 when R > 0), D)
+// InitialCommit bounds recovery by the durable WAL.  a nonzero replay position
+// also proves that the preceding records were committed.
 func InitialCommit(walCommit, p, k, r, d uint64) uint64 {
 	var rBound uint64
 	if r > 0 {
@@ -140,11 +134,9 @@ func InitialCommit(walCommit, p, k, r, d uint64) uint64 {
 	return min(max(walCommit, p, k, rBound), d)
 }
 
-// InitialFloor computes the initial in-memory WAL reclaim floor F on open from
-// durable checkpoint K and durable WAL replay start R:
-//   - R > K + 1 -> ErrMissingWALPrefix
-//   - R > 0     -> R
-//   - R == 0    -> K + 1
+// InitialFloor keeps records from the saved replay position or the first LSN
+// after the checkpoint.  if a gap separates those positions, replay needs a
+// snapshot.
 func InitialFloor(k, r uint64) (uint64, error) {
 	if r > 0 && r-1 > k {
 		return 0, fmt.Errorf("%w: replay start R=%d exceeds K+1 (K=%d)", ErrMissingWALPrefix, r, k)

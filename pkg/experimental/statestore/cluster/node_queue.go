@@ -259,19 +259,19 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	}
 
 	qCfg := QueueShardConfig{
-		ShardID:              sr.ShardID,
-		VShard:               coldqueue.VShardID(sr.ShardID),
-		Clock:                n.clock,
-		WALCoord:             n.walCoord,
-		WAL:                  w,
-		DirtySet:             &n.runtimeDirty,
-		ColdStore:            coldStore,
-		ColdIndex:            coldIdx,
-		StartFenced:          true,
-		CommitTracking:       true,
-		DeferApply:           true,
-		LeaseTokenPrefix:     stqueue.LeaseTokenPrefixForShard(sr.ShardID),
-		OnOverlayPressure:    n.signalCommitPersist,
+		ShardID:                          sr.ShardID,
+		VShard:                           coldqueue.VShardID(sr.ShardID),
+		Clock:                            n.clock,
+		WALCoord:                         n.walCoord,
+		WAL:                              w,
+		DirtySet:                         &n.runtimeDirty,
+		ColdStore:                        coldStore,
+		ColdIndex:                        coldIdx,
+		StartFenced:                      true,
+		CommitTracking:                   true,
+		DeferApply:                       true,
+		LeaseTokenPrefix:                 stqueue.LeaseTokenPrefixForShard(sr.ShardID),
+		OnOverlayPressure:                n.signalCommitPersist,
 		OverlayBytes:                     n.cfg.QueueOverlayBytes,
 		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
 		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
@@ -348,8 +348,8 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	repCfg.Store = qShard
 	sid := sr.ShardID
 	repCfg.OnPrimaryOpen = func() {
-		// Pure O(1) lock-free dirty marks on the replica control actor (zero cold
-		// reads); periodic loops clear idle shards on their next pass.
+		// a new primary can inherit pending work without receiving a
+		// write.  leave the cold storage checks to the periodic passes.
 		n.queueLeaderDirty.MarkDirty(sid)
 		n.queueMaintDirty.MarkDirty(sid)
 		n.reclaimDirty.MarkDirty(sid)
@@ -379,9 +379,8 @@ func isIgnorableQueueLoopErr(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
-// queueLeaderLoop periodically promotes due future items, unparks expired
-// buckets, scavenges expired leases, and releases expired ReadyHub deferrals
-// on every mounted queue shard where this node is the open, unfenced primary.
+// queueLeaderLoop revisits active primary shards so delayed jobs and expired
+// leases can become ready without another write.
 func (n *Node) queueLeaderLoop(ctx context.Context) {
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
@@ -546,8 +545,8 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				return
 			}
 			if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
-				// Re-mark primary shards with pending leader work so transient
-				// lease lapses or pre-lease promotions never starve L0 promotion.
+				// a lease can reopen without a new write.  keep the mark
+				// so delayed jobs still run.
 				if ms.replica != nil && ms.replica.Mode() == ModePrimary && queueShardHasLeaderWork(ms.queue) {
 					n.queueLeaderDirty.MarkDirty(ms.shardID)
 				}
@@ -640,9 +639,8 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 	wg.Wait()
 }
 
-// queueMaintLoop runs bounded cold storage maintenance on mounted primary and
-// follower queue shards.  MaintainCold uses MinActiveSnapLSN so maintenance
-// preserves files that active snapshots still reference.
+// queueMaintLoop cleans up cold storage on primaries and followers.  active
+// snapshots still need the files protected by MinActiveSnapLSN.
 func (n *Node) queueMaintLoop(ctx context.Context) {
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex

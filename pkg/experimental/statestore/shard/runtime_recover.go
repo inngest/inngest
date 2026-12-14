@@ -9,17 +9,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// recoverOnOpen executes the three-step recovery contract defined in
-// shard/doc.go and ShardInstall.tla:
-//  0. Marker check (quarantine marker / install marker -> finish quarantine or
-//     wipe, reset empty, latch needsCatchup).
-//  1. Coverage check using durable evidence only (K > D -> quarantine;
-//     D == 0 with local data -> quarantine; R > K+1 or resetAnchor > K or
-//     firstReplayedLSN > K+1 -> missing prefix wipe + reset + needsCatchup).
-//  2. Initial commit: C = InitialCommit(walCommit, P, K, R, D).
-//  3. Replay (K, C] into Engine via Staging.Apply, stage uncommitted (C, D]
-//     without applying (A <= C), and register with WAL coordinator at initial
-//     reclaim floor F = InitialFloor(K, R) (R when R > 0, K + 1 when R == 0).
+// recoverOnOpen checks that the WAL covers the records missing from the engine
+// checkpoint.  replay needs that prefix to reconstruct committed state before
+// the shard can serve requests.
 func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
@@ -28,7 +20,8 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 
 	sim.BuggifyYield("shard.recover.start")
 
-	// Step 0: Check leftover durable quarantine / install markers.
+	// a marker takes precedence over the engine files.  a crash can leave
+	// only part of a snapshot on disk.
 	quarStore, hasQuarStore := r.engine.(QuarantineMarkerStore)
 	markerStore, hasMarkerStore := r.engine.(InstallMarkerStore)
 
@@ -59,7 +52,6 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		}
 	}
 
-	// Step 1: Open/recover engine durable state to obtain durable checkpoint K.
 	k, err := r.engine.Recover(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNeedsCatchup) {
@@ -133,7 +125,8 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		r.term.Store(walSt.LastTerm)
 	}
 
-	// Step 1a: K > D (or maxPersisted > D) -> WAL behind engine -> quarantine.
+	// cold files can contain records beyond the last checkpoint.  keep them
+	// for inspection if the WAL ends before those records.
 	if k > d || maxPersisted > d {
 		highLSN := max(k, maxPersisted)
 		if err := r.quarantineAndResetLocked(quarStore, hasQuarStore, markerStore, hasMarkerStore, highLSN, d, "RecoverQuarantineKAheadOfD"); err != nil {
@@ -142,7 +135,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		return nil
 	}
 
-	// Step 1b: D == 0 while engine has local data -> WAL lost -> quarantine.
+	// local data with no WAL history also requires quarantine, even at K = 0.
 	if d == 0 && hasLocalData {
 		if err := r.quarantineAndResetLocked(quarStore, hasQuarStore, markerStore, hasMarkerStore, maxPersisted, d, "RecoverQuarantineWALEmptyWithData"); err != nil {
 			return err
@@ -150,7 +143,8 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		return nil
 	}
 
-	// Step 1c: Missing WAL prefix checks (R > K+1, resetAnchor > K, or walMinLSN > K+1 when K < D).
+	// a gap after the checkpoint requires a snapshot.  replay cannot
+	// reconstruct records that the WAL no longer contains.
 	sim.BuggifyYield("shard.recover.before_coverage")
 	if rLSN > 0 && rLSN-1 > k {
 		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
@@ -174,23 +168,22 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		return nil
 	}
 
-	// Step 2: Compute initial commit point via the single canonical formula.
+	// a local shard without commit tracking treats every synced WAL record as
+	// committed.
 	initC := InitialCommit(walCommit, p, k, rLSN, d)
 	if !r.commitTracking.Load() {
 		initC = d
 	}
 
-	// Coverage checks succeeded; allow the engine to prune post-checkpoint
-	// durable writes to K before replay begins.
+	// pruning before the coverage check can hide evidence of a lost WAL.
 	if prep, ok := r.engine.(ReplayPreparer); ok {
 		if err := prep.PrepareForReplay(ctx); err != nil {
 			return err
 		}
 	}
 
-	// Step 3: Replay records strictly above K up to D.
-	// Verify first replayed record LSN <= K + 1 so any missing prefix gap is
-	// caught even if WAL segment metadata didn't surface walMinLSN.
+	// check the first record during replay as well.  segment metadata alone
+	// does not prove that the WAL still contains it.
 	sim.BuggifyYield("shard.recover.before_replay")
 	staging := r.engine.Staging()
 	initP := min(max(p, k), d)
@@ -246,9 +239,8 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 				if addErr := staging.Add(rec.LSN, rec.Payload); addErr != nil {
 					return addErr
 				}
-				// Drain committed records incrementally during startup replay so
-				// large WALs stay within the overlay memory budget while keeping
-				// wal.ckpt persisted before every engine apply.
+				// apply committed records in batches so the overlay need
+				// not hold the entire WAL.
 				if rec.LSN <= initC && r.replayDrainBytes > 0 && staging.Bytes() >= r.replayDrainBytes {
 					staging.AdvanceCommit(rec.LSN)
 					r.advanceCommittedLSN(rec.LSN)
@@ -275,8 +267,8 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 
 	r.walLastLSN.Store(maxSeen)
 
-	// Publish initial commit C and apply ONLY committed records (K, C].
-	// Uncommitted suffix (C, D] remains in Staging without being applied (A <= C).
+	// keep records above initC staged until replication commits or discards
+	// them.
 	if initC > 0 {
 		staging.AdvanceCommit(initC)
 		r.wal.RecordCommittedLSN(r.shardID, initC)
@@ -296,7 +288,6 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		staging.SetPersistedCommitLSN(persisted)
 	}
 
-	// Compute initial reclaim floor F = InitialFloor(K, R) and register with coordinator.
 	initF, err := InitialFloor(k, rLSN)
 	if err != nil {
 		staging.Truncate(0)
@@ -399,7 +390,7 @@ func (r *Runtime) applyReplayCommittedLocked(ctx context.Context, targetC uint64
 			continue
 		}
 		if r.appliedLSN.Load() == prevA {
-			// No remaining engine records up to targetC (e.g., term barrier at targetC).
+			// a term barrier takes an LSN without adding an engine record.
 			r.advanceAppliedLSN(upTo)
 			break
 		}
@@ -415,8 +406,8 @@ func (r *Runtime) quarantineAndResetLocked(
 	markerLSN, walLSN uint64,
 	detectAction string,
 ) error {
-	// Write durable quarantine/install markers STRICTLY BEFORE moving/wiping
-	// local files so a crash mid-quarantine always finishes quarantine on reopen.
+	// a crash while moving files must leave a marker that tells the next
+	// process to finish quarantine.
 	sim.BuggifyYield("shard.recover.before_quarantine")
 	if hasQuarStore {
 		if err := quarStore.WriteQuarantineMarker(); err != nil {
@@ -450,11 +441,9 @@ func (r *Runtime) finishQuarantineStartupLocked(
 		if err := quarStore.QuarantineLocal(markerLSN, walLSN); err != nil {
 			return err
 		}
-		// Complete enterCatchupEmptyLocked (which writes the durable install
-		// marker when supported, wipes local state, appends RecShardReset, and
-		// forgets the shard) STRICTLY BEFORE removing the quarantine marker so
-		// at least one durable recovery marker remains on disk across every
-		// possible crash or error point.
+		// keep the quarantine marker until the install marker protects the
+		// empty shard.  a crash between these writes must still require a
+		// snapshot.
 		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
 			return err
 		}

@@ -251,8 +251,8 @@ type NodeConfig struct {
 	QueueReadyHubOverflowProbeInterval    uint64
 	QueueReadyHubRotationDispatchInterval uint64
 	QueueLeaderInterval                   time.Duration
-	QueueMaintInterval          time.Duration
-	ClaimWorkLimit              int
+	QueueMaintInterval                    time.Duration
+	ClaimWorkLimit                        int
 
 	CatchupBandwidthBytesPerSec int64
 	// MaxConcurrentCatchups bounds the number of shard replicas on this node
@@ -573,16 +573,13 @@ type Node struct {
 	tableRefreshRunning  atomic.Bool
 	tableRefreshLastMono atomic.Int64
 
-	mu                     sync.RWMutex
-	replicas               map[uint32]*mountedShard
-	nonRuntimeShards       map[uint32]*mountedShard
-	tablePtr               atomic.Pointer[Table]
+	mu               sync.RWMutex
+	replicas         map[uint32]*mountedShard
+	nonRuntimeShards map[uint32]*mountedShard
+	tablePtr         atomic.Pointer[Table]
 
-	// Dirty-shard tracking for O(|dirty|) periodic node passes: shard.Runtime
-	// marks runtimeDirty lock-free on writes/commits/applies/fences/truncates,
-	// and fanoutRuntimeDirty distributes those marks to per-pass DirtySets so
-	// no periodic loop steals dirty marks from another. Enabled by NewNode;
-	// bare struct-literal &Node{} test fixtures fall back to scanning n.replicas.
+	// each periodic pass needs its own marks.  otherwise a sweep can consume
+	// the only notice that a shard needs a commit sync.
 	dirtyTrackingEnabled     bool
 	runtimeDirty             shard.DirtySet
 	reclaimDirty             shard.DirtySet
@@ -597,26 +594,26 @@ type Node struct {
 	kvSweepVisitedShards     atomic.Uint64
 	queueLeaderVisitedShards atomic.Uint64
 	queueMaintVisitedShards  atomic.Uint64
-	reconciledVer          uint64
-	reconciledVersion      atomic.Uint64
-	reconcileFailVer       uint64
-	reconcileNextRetryMono time.Duration
-	reconcileBackoff       time.Duration
-	reconcileWarn          *storemetrics.WarnLimiter
-	reportWarn             *storemetrics.WarnLimiter
-	registerWarn           *storemetrics.WarnLimiter
-	walReclaimWarn         *storemetrics.WarnLimiter
-	walReclaimErrors       atomic.Uint64
-	lastReportOKAt         atomic.Int64
-	lastShardLeases        map[uint32]cachedShardLease
-	lastLeaderNowMS        int64
-	started                bool
-	closed                 bool
-	nodeCtx                context.Context
-	nodeCancel             context.CancelFunc
-	reportWakeCh           chan struct{}
-	walReclaimWakeCh       chan struct{}
-	kvPersistWakeCh        chan struct{}
+	reconciledVer            uint64
+	reconciledVersion        atomic.Uint64
+	reconcileFailVer         uint64
+	reconcileNextRetryMono   time.Duration
+	reconcileBackoff         time.Duration
+	reconcileWarn            *storemetrics.WarnLimiter
+	reportWarn               *storemetrics.WarnLimiter
+	registerWarn             *storemetrics.WarnLimiter
+	walReclaimWarn           *storemetrics.WarnLimiter
+	walReclaimErrors         atomic.Uint64
+	lastReportOKAt           atomic.Int64
+	lastShardLeases          map[uint32]cachedShardLease
+	lastLeaderNowMS          int64
+	started                  bool
+	closed                   bool
+	nodeCtx                  context.Context
+	nodeCancel               context.CancelFunc
+	reportWakeCh             chan struct{}
+	walReclaimWakeCh         chan struct{}
+	kvPersistWakeCh          chan struct{}
 	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
 	// target Idem shard so a multi-second failover on one Idem shard cannot
 	// starve deliveries to healthy Idem shards.
@@ -768,31 +765,31 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:                 cfg,
-		clock:               cfg.Clock,
-		coord:               cfg.Coordinator,
-		transport:           cfg.Transport,
-		walCoord:            walCoord,
-		catchupLimiter:      catchupLimiter,
-		catchupSem:          make(chan struct{}, cfg.MaxConcurrentCatchups),
-		runIndexBudget:      runIndexBudget,
-		replByteBudget:      replByteBudget,
+		cfg:                  cfg,
+		clock:                cfg.Clock,
+		coord:                cfg.Coordinator,
+		transport:            cfg.Transport,
+		walCoord:             walCoord,
+		catchupLimiter:       catchupLimiter,
+		catchupSem:           make(chan struct{}, cfg.MaxConcurrentCatchups),
+		runIndexBudget:       runIndexBudget,
+		replByteBudget:       replByteBudget,
 		replicas:             make(map[uint32]*mountedShard),
 		nonRuntimeShards:     make(map[uint32]*mountedShard),
 		dirtyTrackingEnabled: true,
 		lastShardLeases:      make(map[uint32]cachedShardLease),
-		reconcileWarn:       storemetrics.NewWarnLimiter(0),
-		reportWarn:          storemetrics.NewWarnLimiter(0),
-		registerWarn:        storemetrics.NewWarnLimiter(0),
-		walReclaimWarn:      storemetrics.NewWarnLimiter(0),
-		tombstoneDropWarn:   storemetrics.NewWarnLimiter(0),
-		tombstoneReemitWarn: storemetrics.NewWarnLimiter(0),
-		nodeCtx:             nodeCtx,
-		nodeCancel:          nodeCancel,
-		reportWakeCh:        make(chan struct{}, 1),
-		walReclaimWakeCh:    make(chan struct{}, 1),
-		kvPersistWakeCh:     make(chan struct{}, 1),
-		idemReemitWake:      make(chan struct{}, 1),
+		reconcileWarn:        storemetrics.NewWarnLimiter(0),
+		reportWarn:           storemetrics.NewWarnLimiter(0),
+		registerWarn:         storemetrics.NewWarnLimiter(0),
+		walReclaimWarn:       storemetrics.NewWarnLimiter(0),
+		tombstoneDropWarn:    storemetrics.NewWarnLimiter(0),
+		tombstoneReemitWarn:  storemetrics.NewWarnLimiter(0),
+		nodeCtx:              nodeCtx,
+		nodeCancel:           nodeCancel,
+		reportWakeCh:         make(chan struct{}, 1),
+		walReclaimWakeCh:     make(chan struct{}, 1),
+		kvPersistWakeCh:      make(chan struct{}, 1),
+		idemReemitWake:       make(chan struct{}, 1),
 	}
 	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
@@ -1850,9 +1847,8 @@ func (n *Node) evaluateFencedWALPinning(replicas []*mountedShard) {
 	}
 }
 
-// fanoutRuntimeDirty drains shard IDs marked dirty by shard.Runtime into the
-// per-pass dirty sets so no periodic loop steals dirty notifications from
-// another pass.
+// fanoutRuntimeDirty copies each mark to every pass before any pass can drain
+// it.
 func (n *Node) fanoutRuntimeDirty() {
 	n.dirtyFanoutMu.Lock()
 	n.dirtyScratch = n.runtimeDirty.TakeDirty(n.dirtyScratch[:0])
@@ -1866,11 +1862,9 @@ func (n *Node) fanoutRuntimeDirty() {
 	n.dirtyFanoutMu.Unlock()
 }
 
-// ReclaimSharedWAL advances per-shard WAL checkpoints across dirty mounted
-// shards (plus non-runtime Run/Idem shards) and reclaims obsolete sealed
-// segments from the node's shared WAL. When running purely in memory
-// (walCoord == nil), it still sweeps expired keys from mounted IdemStores so
-// long-running dev servers do not leak expired entries.
+// ReclaimSharedWAL checks marked KV and queue shards and all run and
+// idempotency shards.  a segment stays on disk until every shard using it
+// releases its records.  nodes without a WAL still expire idempotency keys.
 func (n *Node) ReclaimSharedWAL() (int, error) {
 	var replicas []*mountedShard
 	if n.dirtyTrackingEnabled {
@@ -3551,12 +3545,11 @@ type shardAccessSpec struct {
 	kind             ShardKind
 	routeReason      string
 	notMountedReason string
-	// route resolves the expected shard ID for the request key when routing is
-	// key-based. When nil, validateShardAccess verifies that hdr.ShardID exists
-	// in tbl with sr.Kind == kind.
+	// route maps a request key to its shard.  a request without a key needs a
+	// direct check of the shard kind.
 	route func(tbl *Table) (expectedShardID uint32, ok bool)
-	// extraHeaderCheck runs after routing (when non-nil) to enforce
-	// kind-specific header invariants such as lease token shard prefixes.
+	// extraHeaderCheck validates fields such as the shard ID in a queue lease
+	// token.
 	extraHeaderCheck func(tableVer uint64) error
 }
 
@@ -3578,8 +3571,8 @@ func mountedShardMatchesKind(ms *mountedShard, kind ShardKind) bool {
 	}
 }
 
-// validateShardAccess is the unified primary read/write routing, mount, and
-// lease/fence validator shared by Run, Idem, KV, and Queue client RPCs.
+// validateShardAccess checks routing before the primary lease so a client with
+// an old table can find the correct shard.
 func (n *Node) validateShardAccess(hdr ClientHeader, write bool, spec shardAccessSpec) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var (

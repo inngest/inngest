@@ -286,11 +286,9 @@ func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 	}
 }
 
-// UnforgetShard clears shardID's forgotten marker in both the coordinator and
-// underlying WAL without marking shardID as registered yet. Until RegisterShard
-// or ForgetShard is called, Reclaim treats shardID as an unregistered active
-// shard and retains its sealed segments (preventing a concurrent Reclaim from
-// deleting a fresh RecShardReset anchor during snapshot install).
+// UnforgetShard protects the shard's WAL segments before
+// registration.  otherwise reclaim can delete the new RecShardReset record
+// while the snapshot still has an install marker.
 func (c *NodeWALCoordinator) UnforgetShard(shardID uint32) {
 	c.mu.Lock()
 	c.resetGen[shardID]++

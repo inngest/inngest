@@ -73,16 +73,16 @@ type TableOptions struct {
 	// Observer receives synchronous DRAM Ready/Empty/Parked pointer transitions.
 	Observer queue.ReadyObserver
 
-	OverlayBytes              int64
-	MaxHotDRAMBytes           int64
-	ArenaMaxBytes             int64
+	OverlayBytes    int64
+	MaxHotDRAMBytes int64
+	ArenaMaxBytes   int64
 	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap slab pool used
 	// for live payload-free finalize jobs F (completely independent of
 	// ArenaMaxBytes). Zero defaults to DefaultFinalizePoolMaxBytes (16 MiB =
 	// 262,144 concurrent live F jobs); negative disables the cap (unlimited).
-	FinalizePoolMaxBytes      int64
-	MaxKHot                   int
-	MinKHot                   int
+	FinalizePoolMaxBytes int64
+	MaxKHot              int
+	MinKHot              int
 	// AllowZeroMinKHot opts into allowing MinKHot == 0 so ready pointers can
 	// spill their entire HeadWindow to cold storage under DRAM pressure instead
 	// of clamping MinKHot == 0 to DefaultMinKHot.
@@ -133,7 +133,7 @@ type pointerState struct {
 	parked                  bool
 	wakeAtMS                int64
 	lastUnparkedAtMS        int64
-	sequential bool
+	sequential              bool
 	// cancelClearedSeq marks an unhydrated delta whose pre-existing evicted
 	// cold items were logically emptied (via CancelPointer or BulkCancel/cancel
 	// tombstones) before post-cancel enqueues arrived, so hydration and cold
@@ -318,17 +318,17 @@ type pendingEnqueue struct {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
-	lruHead         *pointerState                       // most recently active pointer in this stripe
-	lruTail         *pointerState                       // least recently active pointer in this stripe
-	lruCount        int                                 // exact node count in intrusive LRU list
-	readyList       []queue.PointerKey                  // resident pointers with ps.isReady == true
-	readyIdx        map[queue.PointerKey]int            // pointer -> index in readyList
-	readyRemoveGen  *atomic.Uint64                      // shared Table counter bumped on readyList swap/remove
-	pendingEnqueues map[queue.ItemKey]pendingEnqueue    // ItemIDHash -> staged LSN + GroupID
-	pendingClaims   map[queue.ItemKey]uint64            // ItemIDHash -> staged LSN
-	pendingSeqClaim map[queue.PointerKey]uint64         // sequential pointer -> staged LSN
-	coldDirtyPtrs   map[coldqueue.PointerHash]struct{}  // pointers that may have unpopped dead/mutated cold copies
-	coldDirtyGen    uint64                              // incremented on every markColdDirtyLocked
+	lruHead         *pointerState                      // most recently active pointer in this stripe
+	lruTail         *pointerState                      // least recently active pointer in this stripe
+	lruCount        int                                // exact node count in intrusive LRU list
+	readyList       []queue.PointerKey                 // resident pointers with ps.isReady == true
+	readyIdx        map[queue.PointerKey]int           // pointer -> index in readyList
+	readyRemoveGen  *atomic.Uint64                     // shared Table counter bumped on readyList swap/remove
+	pendingEnqueues map[queue.ItemKey]pendingEnqueue   // ItemIDHash -> staged LSN + GroupID
+	pendingClaims   map[queue.ItemKey]uint64           // ItemIDHash -> staged LSN
+	pendingSeqClaim map[queue.PointerKey]uint64        // sequential pointer -> staged LSN
+	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
+	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
 }
 
 func (st *stripe) linkPointerLRUHeadLocked(ps *pointerState, seq uint64) {
@@ -607,15 +607,15 @@ type Table struct {
 	shallowColdMaxBytes       int64
 	shallowColdEnabled        bool
 
-	arena     *Arena
-	l0        *l0Wheel
-	inProg    *inProgStore
+	arena            *Arena
+	l0               *l0Wheel
+	inProg           *inProgStore
 	seenRing         *seenRing
 	runs             *runTracker
 	pendingFinalizes *pendingFinalizeQueue
 	scopeCtrl        *scopeControl
-	telemetry *telemetryTracker
-	ptrReg    *pointerRegistry
+	telemetry        *telemetryTracker
+	ptrReg           *pointerRegistry
 
 	trackerMu        lockrank.Mutex[lockrank.QueueTracker]
 	tracker          *groupJobTracker
@@ -658,14 +658,14 @@ type Table struct {
 	maxStagedEpoch             uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
 	committedSpillEpoch        atomic.Uint64
 	coldIdxAborted             atomic.Pointer[[]EpochRange]
-	pendingIdxDeletes        []pendingIdxDeleteBatch
-	pendingRunIdxDeletes     []pendingRunIdxDeleteBatch
-	pendingRunIdxDeleteBytes int64 // guarded by coldGateMu
-	coldPendingFinCursor     coldPendingFinalizeScanCursor // guarded by coldGateMu
-	coldIdxAbortedPruneGen   uint64                        // guarded by coldGateMu; bumped only when aborted epochs are pruned or reset
-	pendingFinSpillCursorGID [16]byte                      // guarded by coldGateMu
-	pendingFinSpillHasCursor bool                          // guarded by coldGateMu
-	hasPendingIdxDeletes     atomic.Bool
+	pendingIdxDeletes          []pendingIdxDeleteBatch
+	pendingRunIdxDeletes       []pendingRunIdxDeleteBatch
+	pendingRunIdxDeleteBytes   int64                         // guarded by coldGateMu
+	coldPendingFinCursor       coldPendingFinalizeScanCursor // guarded by coldGateMu
+	coldIdxAbortedPruneGen     uint64                        // guarded by coldGateMu; bumped only when aborted epochs are pruned or reset
+	pendingFinSpillCursorGID   [16]byte                      // guarded by coldGateMu
+	pendingFinSpillHasCursor   bool                          // guarded by coldGateMu
+	hasPendingIdxDeletes       atomic.Bool
 	// Odd/even runOwnerSeq seqlock wrapping every run/pending-finalize ownership
 	// transfer between DRAM and ColdIndex under cmu (odd = transfer in flight,
 	// even = quiescent).
@@ -756,18 +756,18 @@ type Table struct {
 	// coldScrubCkptLivePtrs pins the exact map matching coldScrubMaxEpoch for
 	// the entire scrub pass so a newer checkpoint moving ownership to Pebble
 	// cannot create a mismatched liveness view mid-pass.
-	ckptLiveColdPtrs          map[coldqueue.PointerHash]struct{}
-	ckptColdItemCount         int64
-	coldScrubCkptLivePtrs     map[coldqueue.PointerHash]struct{}
-	coldSpillSeq              atomic.Uint64
-	coldScrubStartPtrVerSeq   uint64
-	coldScrubActive           bool
-	coldScrubDeferred         bool
-	coldScrubTargetDropLSN    uint64
-	coldScrubMaxEpoch         uint64
-	coldScrubPersistedLSN     uint64
-	coldScrubCursor           ColdIndexScrubCursor
-	coldScrubAborted          []EpochRange
+	ckptLiveColdPtrs        map[coldqueue.PointerHash]struct{}
+	ckptColdItemCount       int64
+	coldScrubCkptLivePtrs   map[coldqueue.PointerHash]struct{}
+	coldSpillSeq            atomic.Uint64
+	coldScrubStartPtrVerSeq uint64
+	coldScrubActive         bool
+	coldScrubDeferred       bool
+	coldScrubTargetDropLSN  uint64
+	coldScrubMaxEpoch       uint64
+	coldScrubPersistedLSN   uint64
+	coldScrubCursor         ColdIndexScrubCursor
+	coldScrubAborted        []EpochRange
 	// pendingIdxRetired mirrors pendingIdxDeletes in memory under a strict leaf
 	// RWMutex so readers never observe ColdIndex records that were already popped
 	// from coldqueue (e.g. refilled -> claimed -> acked) before the next
@@ -787,10 +787,10 @@ type Table struct {
 	lastColdIdxRetryErr   atomic.Pointer[error]
 	hasEverSpilled        atomic.Bool
 
-	overlayHead *overlayRec
+	overlayHead    *overlayRec
 	pendingCancels []stagedCancel
-	overlayTail *overlayRec
-	overlayUsed atomic.Int64
+	overlayTail    *overlayRec
+	overlayUsed    atomic.Int64
 
 	replDecode   []Mutation
 	applyDecode  []Mutation

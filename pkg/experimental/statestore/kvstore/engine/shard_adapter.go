@@ -35,9 +35,8 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 	return shard.ClassNone, false
 }
 
-// ShardStaging adapts a KV Table and Engine to shard.Staging while preserving
-// multi-LSN Pebble batching, same-key value coalescing, and mixed reset/truncate
-// batch budget admission.
+// ShardStaging keeps committed writes visible in the KV overlay until the
+// engine applies them.
 type ShardStaging struct {
 	tbl                *Table
 	eng                Engine
@@ -47,14 +46,9 @@ type ShardStaging struct {
 
 var _ shard.Staging = (*ShardStaging)(nil)
 
-// NewShardStaging returns a shard.Staging backed by tbl and eng.
-//
-// maxOverlayBytes controls pre-WAL budget admission in Admit:
-//   - > 0: enforce maxOverlayBytes as the overlay byte ceiling.
-//   - == 0: default to tbl.OverlayBudget().
-//   - < 0: unbounded budget (Admit validates payloads without rejecting on size).
-//
-// If eng is nil, tbl's configured Engine is used.
+// NewShardStaging uses the table's engine when eng is nil.  zero selects the
+// table's overlay budget.  a negative limit skips the size check but still
+// requires valid records.
 func NewShardStaging(tbl *Table, eng Engine, maxOverlayBytes int64) shard.Staging {
 	if eng == nil && tbl != nil {
 		eng = tbl.eng
@@ -69,12 +63,8 @@ func NewShardStaging(tbl *Table, eng Engine, maxOverlayBytes int64) shard.Stagin
 	}
 }
 
-// Admit validates every payload in items and verifies that admitting the batch
-// stays within the configured overlay budget before WAL append.
-//
-// Mixed batches containing AdmitShardReset or AdmitShardTruncate simulate the
-// sequential drop of earlier in-batch records above AnchorLSN so dropped
-// records do not falsely exhaust the budget.
+// Admit checks the budget in WAL order.  a truncate in the batch can free
+// space for later records.
 func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	if len(items) == 0 {
 		return true, nil
@@ -142,9 +132,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		}
 		inBatch = kept
 		inBatchCost = keptCost
-		// Truncate/Reset to 0 drops every pre-existing overlay record. For
-		// anchorLSN > 0, retain baseUsed as a conservative upper bound so
-		// post-WAL Add never exceeds budget unexpectedly.
+		// only a zero anchor discards the entire existing overlay.  keep its
+		// full cost for other anchors to avoid admitting more than will fit.
 		if anchorLSN == 0 {
 			baseUsed = 0
 		}
@@ -184,14 +173,14 @@ func (s *ShardStaging) Add(lsn uint64, payload []byte) error {
 	return s.tbl.AddReplicated(lsn, payload)
 }
 
-// SetLastLSN monotonically raises the Table's last-seen LSN floor for
-// non-engine WAL records (RecTermBarrier, RecShardReset).
+// SetLastLSN includes term barriers and resets so the table cannot reuse their
+// LSNs.
 func (s *ShardStaging) SetLastLSN(lsn uint64) {
 	s.tbl.SetLastLSN(lsn)
 }
 
-// SetPersistedCommitLSN monotonically raises the persisted commit watermark
-// observed by this Staging instance.
+// SetPersistedCommitLSN protects records that are already committed on disk
+// from truncation.
 func (s *ShardStaging) SetPersistedCommitLSN(lsn uint64) {
 	for {
 		cur := s.persistedCommitLSN.Load()
@@ -201,20 +190,19 @@ func (s *ShardStaging) SetPersistedCommitLSN(lsn uint64) {
 	}
 }
 
-// MinNonTruncatableLSN returns the lowest LSN below which KV engine state
-// cannot be truncated.
+// MinNonTruncatableLSN includes changes the engine cannot undo.
 func (s *ShardStaging) MinNonTruncatableLSN() uint64 {
 	return max(s.eng.AppliedLSN(), s.persistedCommitLSN.Load())
 }
 
-// AdvanceCommit raises the Table's in-memory commit point to at least lsn
-// without disk I/O or engine Apply work.
+// AdvanceCommit makes the overlay visible without blocking replication on a
+// storage write.
 func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	s.tbl.AdvanceCommit(lsn)
 }
 
-// Apply drains committed overlay records up to min(upTo, committed) into the
-// underlying KV Engine in bounded multi-LSN batches with same-key coalescing.
+// Apply batches complete records through upTo so the engine can merge writes
+// to the same key.
 func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 	err := s.tbl.Apply(upTo)
 	return shard.ApplyResult{

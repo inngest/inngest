@@ -166,22 +166,22 @@ type primaryCatchupSession struct {
 	unsubscribe          func()
 	skipLiveStream       bool
 
-	mu               sync.Mutex
-	deltaMode        bool
-	snapTerm         uint64
-	snapLSN          uint64
-	snapPrefixHash   uint64
-	pinID            uint64
-	hasPinID         bool
-	unpin            func()
-	allowedBlocks    map[string]int64
-	allowedAux       map[string]int64
-	servedFiles      map[string]bool
-	lastActivityMono time.Duration
-	lastReplayLSN    int64
-	aborted          bool
-	abortErr         error
-	closed           bool
+	mu                sync.Mutex
+	deltaMode         bool
+	snapTerm          uint64
+	snapLSN           uint64
+	snapPrefixHash    uint64
+	pinID             uint64
+	hasPinID          bool
+	unpin             func()
+	allowedBlocks     map[string]int64
+	allowedAux        map[string]int64
+	servedFiles       map[string]bool
+	lastActivityMono  time.Duration
+	lastReplayLSN     int64
+	aborted           bool
+	abortErr          error
+	closed            bool
 	watchdog          sys.Timer
 	allFilesServed    bool
 	liveHighBatches   int

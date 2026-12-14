@@ -7,17 +7,16 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// VisibilityMode defines where reads observe committed writes and what LSN
-// gates mutation acknowledgment and primary unfence readiness.
+// VisibilityMode selects the progress a write needs before the caller can read
+// its result.
 type VisibilityMode uint8
 
 const (
-	// VisibilityCommitOverlay means reads observe committed writes directly from
-	// the in-memory overlay once C covers the record, while engine apply (A) may
-	// lag behind C (used by KV).
+	// VisibilityCommitOverlay lets KV acknowledge writes once reads can see
+	// the committed overlay.
 	VisibilityCommitOverlay VisibilityMode = iota
-	// VisibilityApplied means reads observe committed writes only after engine
-	// application (A) completes for the record (used by Queue, Runs, and Idem).
+	// VisibilityApplied waits for the engine to apply the record so a queue
+	// caller can see the result.
 	VisibilityApplied
 )
 
@@ -63,12 +62,9 @@ func (k AdmitKind) String() string {
 	}
 }
 
-// AdmitItem represents one record in a replicated batch for pre-WAL budget
-// admission and payload validation.
-//
-// For AdmitShardReset and AdmitShardTruncate, AnchorLSN is the target anchor
-// LSN (records with LSN > AnchorLSN are discarded by the control record;
-// AnchorLSN == 0 discards all pre-existing staged records).
+// AdmitItem describes a record before it reaches the WAL.  AnchorLSN tells the
+// engine which staged records a reset or truncation discards so later records
+// can use the space.
 type AdmitItem struct {
 	Kind      AdmitKind
 	LSN       uint64
@@ -78,22 +74,17 @@ type AdmitItem struct {
 
 // ApplyResult reports the outcome of one Staging.Apply(upTo) step.
 type ApplyResult struct {
-	// AppliedThrough is the highest LSN completely applied to engine state.
-	// It satisfies old A <= AppliedThrough <= C and stops before any partially
-	// applied record.
+	// AppliedThrough stops at the last complete record.  advancing past a
+	// partial record would let a checkpoint skip the rest.
 	AppliedThrough uint64
-	// Partial is true when the next record has been partly applied and retains
-	// an in-memory resume position (so A stopped before it and Checkpoint must
-	// defer until it completes).
+	// Partial means the next record needs more work.  the engine keeps its
+	// resume position until apply finishes.
 	Partial bool
-	// NeedPersistedCommit, when non-zero, signals that Apply hit a headroom
-	// limit (e.g. queue ErrArenaFull) and needs the runtime to persist commit up
-	// to this LSN, call SetPersistedCommitLSN, call Engine.SpillForHeadroom, and
-	// retry Apply.
+	// NeedPersistedCommit requests a commit sync through this LSN.  the
+	// engine needs that limit before it can spill records to free memory.
 	NeedPersistedCommit uint64
-	// Stalled is true when Apply encountered a transient error (e.g. cold index
-	// draining/stale); the runtime retries with backoff and tracks ApplyStalled
-	// without latching UnhealthyError.
+	// Stalled requests a retry after a delay.  a temporary failure must leave
+	// the shard available.
 	Stalled bool
 	// Err is the underlying error, if any.
 	Err error
@@ -103,117 +94,97 @@ type ApplyResult struct {
 type CheckpointResult struct {
 	// CoveredLSN is the highest LSN durably covered outside the WAL.
 	CoveredLSN uint64
-	// Deferred is a normal control result (not an error) indicating that a
-	// record is partly applied or cold work must run again; the reclaim pass
-	// finishes cleanly without error and without latching health.
+	// Deferred keeps the WAL floor in place until the engine can save a
+	// complete checkpoint.
 	Deferred bool
 	// Err is the underlying error, if any.
 	Err error
 }
 
-// Staging holds the staged records of one shard and drives commit promotion,
-// bounded engine application, and uncommitted suffix truncation.
-//
-// Implementations must preserve the Staging invariants in shard/doc.go:
-//   - No record leaves before it is completely applied.
-//   - AdvanceCommit performs zero disk I/O and zero engine Apply work.
-//   - Apply processes a bounded prefix of committed records in LSN order (the
-//     engine chooses the batch bound, preserving multi-LSN batching and same-key
-//     coalescing).
-//   - Truncate clears any partial-apply resume position and drops records above lsn.
+// Staging retains records in WAL order until apply completes or truncation
+// discards them.  publish each waiting caller's result before releasing its
+// record.  a partial record must retain its resume position across retries.
 type Staging interface {
-	// Admit validates payloads and checks memory budget BEFORE WAL append.
-	// Mixed batches containing AdmitShardReset or AdmitShardTruncate account for
-	// earlier in-batch records dropped by the control record.
-	// Returns (true, nil) when admitted, (false, nil) when over budget, or
-	// (false, err) when a payload is malformed.
+	// Admit checks the batch before append.  report a full overlay with false
+	// and a nil error so the sender can retry.  malformed records require an
+	// error.
 	Admit(items []AdmitItem) (bool, error)
-	// Add enqueues one replicated or replayed WAL payload at lsn after WAL
-	// append without enforcing the admission budget.
+	// Add stages a record from replication or replay.  the record is already
+	// in the WAL, so the budget check belongs in Admit.
 	Add(lsn uint64, payload []byte) error
-	// SetLastLSN monotonically raises the last-seen LSN floor for non-engine
-	// records (e.g. RecTermBarrier, RecShardReset) so version generators never
-	// regress.
+	// SetLastLSN includes control records so the engine cannot reuse their
+	// LSNs.
 	SetLastLSN(lsn uint64)
-	// SetPersistedCommitLSN monotonically raises the WAL-persisted commit
-	// watermark that gates cold spills, flushes, and pending cold ops.
+	// SetPersistedCommitLSN limits what the engine can write outside the WAL.
 	SetPersistedCommitLSN(lsn uint64)
-	// MinNonTruncatableLSN returns the lowest LSN below which engine state
-	// cannot be truncated (incorporating applied, persisted commit, checkpoint,
-	// partial-apply, and persisted cold watermarks).
+	// MinNonTruncatableLSN includes partial work and durable writes that the
+	// engine cannot undo.
 	MinNonTruncatableLSN() uint64
-	// AdvanceCommit monotonically raises the in-memory commit point to at least
-	// lsn without performing disk I/O or engine Apply work.
+	// AdvanceCommit runs under the replicator lock.  it must publish the
+	// commit point without applying records or waiting for disk I/O.
 	AdvanceCommit(lsn uint64)
-	// Apply drains a bounded prefix of committed staged records up to min(upTo, C)
-	// in LSN order and returns the highest completely applied LSN and status.
+	// Apply processes a bounded prefix through the lesser of upTo and the
+	// commit point.  the engine chooses the batch size so it can merge writes
+	// to the same key.
 	Apply(upTo uint64) ApplyResult
-	// Truncate drops every uncommitted staged record with LSN > lsn and clears
-	// any partial-apply resume position above lsn.
+	// Truncate drops records above lsn and any resume position that belongs
+	// to them.
 	Truncate(lsn uint64)
 	// Bytes returns the current memory usage of staged records in bytes.
 	Bytes() int64
 }
 
-// Engine is the storage engine contract driven by shard.Runtime.
+// Engine owns a shard's data and the files needed to recover it.
 type Engine interface {
 	// Staging returns the engine's active Staging handle.
 	Staging() Staging
-	// SpillForHeadroom frees hot memory (e.g. spilling committed queue items up
-	// to persistedLSN to cold storage) after the runtime persisted commit in
-	// response to ApplyResult.NeedPersistedCommit.
+	// SpillForHeadroom frees memory for a retry.  writes to cold storage must
+	// stay at or below persistedLSN.
 	SpillForHeadroom(ctx context.Context, persistedLSN uint64) error
-	// Checkpoint durably flushes/checkpoints engine state outside the WAL up to
-	// at most upTo. persistCommit allows the engine to ask the runtime to persist
-	// a commit watermark inside its checkpoint cut without calling the WAL
-	// directly.
+	// Checkpoint saves engine state through at most upTo.  use persistCommit
+	// to confirm the WAL covers the selected records before saving them.
 	Checkpoint(ctx context.Context, upTo uint64, persistCommit func(uint64) (uint64, error)) CheckpointResult
-	// Recover opens/recovers durable engine state on startup and returns the
-	// durable covered checkpoint LSN (K).
+	// Recover returns the checkpoint LSN so replay starts with the first
+	// missing record.
 	Recover(ctx context.Context) (coveredLSN uint64, err error)
 	// WipeLocal removes local engine files to prepare for an empty reset or
 	// snapshot install.
 	WipeLocal() error
-	// ClassifyError maps engine-specific errors to their ErrorClass without
-	// requiring package shard to import the engine package.
+	// ClassifyError tells the runtime which engine failures it can retry.
 	ClassifyError(err error) (ErrorClass, bool)
 	// Close releases all engine resources.
 	Close() error
 }
 
-// BackgroundErrorChecker is an optional Engine capability reporting fatal
-// asynchronous storage errors (such as Pebble background compaction errors or
-// async cold-store write failures).
+// BackgroundErrorChecker reports storage failures that occur after an engine
+// call returns.
 type BackgroundErrorChecker interface {
 	BackgroundError() error
 }
 
-// LocalDataChecker is an optional Engine capability reporting whether durable
-// engine files exist on disk (used during recovery step 1 to quarantine when
-// WAL DurableLSN == 0 while the engine has local data).
+// LocalDataChecker detects engine files left behind when the WAL is
+// empty.  those files require quarantine before replay.
 type LocalDataChecker interface {
 	HasLocalData() (bool, error)
 }
 
-// MaxPersistedLSNProvider is an optional Engine capability reporting the
-// highest LSN persisted to external engine storage (e.g. spilled cold blocks
-// ahead of the last checkpoint K) for recovery step 1 WAL-loss detection.
+// MaxPersistedLSNProvider includes cold blocks written after the
+// checkpoint.  ignoring those blocks can hide a lost WAL segment.
 type MaxPersistedLSNProvider interface {
 	MaxPersistedLSN() uint64
 }
 
-// InstallMarkerStore is an optional Engine capability managing the durable
-// install/quarantine marker file on disk.
+// InstallMarkerStore keeps a marker on disk so a restart can detect an
+// incomplete snapshot.
 type InstallMarkerStore interface {
 	HasInstallMarker() (bool, error)
 	WriteInstallMarker() error
 	RemoveInstallMarker() error
 }
 
-// ReplayPreparer is an optional Engine capability invoked during startup
-// recovery strictly after WAL-loss quarantine and missing-prefix coverage
-// checks succeed and before WAL replay begins (e.g. to prune post-checkpoint
-// cold writes to the winning checkpoint cut).
+// ReplayPreparer lets the engine discard writes beyond the checkpoint after
+// recovery verifies WAL coverage.  pruning them earlier can hide a missing
+// segment.
 type ReplayPreparer interface {
 	PrepareForReplay(ctx context.Context) error
 }
@@ -227,15 +198,14 @@ type Staged struct {
 	Record   wal.Record
 }
 
-// Log is the shard's replicated WAL boundary seen by primary engine mutations.
-// It unifies kvstore/engine.Log and queue/engine.Log behind RecordID.
+// Log keeps primary writes in WAL order while letting the engine release its
+// locks during replication.
 type Log interface {
-	// Stage appends one encoded mutation payload into the WAL without waiting
-	// for disk fsync. The caller holds its ordering lock across Stage so WAL LSN
-	// order matches staged overlay order without gaps.
+	// Stage assigns an LSN under the caller's ordering lock.  keep the lock
+	// until the overlay contains the record.
 	Stage(payload []byte) (Staged, error)
-	// Finish waits until s is committed (and visible according to the engine's
-	// VisibilityMode). Callers invoke Finish without holding engine locks.
+	// Finish waits for a visible result.  release the engine locks first so
+	// apply can finish.
 	Finish(ctx context.Context, s Staged) error
 	// WaitCommitted blocks until lsn is committed on the shard.
 	WaitCommitted(ctx context.Context, lsn uint64) error

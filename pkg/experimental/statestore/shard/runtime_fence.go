@@ -7,8 +7,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
-// FenceCh returns a channel that is closed while the shard is fenced and
-// replaced with a fresh open channel on Unfence.
+// FenceCh closes when the shard is fenced.  callers must get a new channel
+// after the shard reopens.
 func (r *Runtime) FenceCh() <-chan struct{} {
 	r.unfenceMu.Lock()
 	ch := r.fenceCh
@@ -16,9 +16,8 @@ func (r *Runtime) FenceCh() <-chan struct{} {
 	return ch
 }
 
-// latchNeedsCatchupAndFenceLocked latches needsCatchup and fenced, bumps
-// stageGen if transitioning from unfenced to fenced, and closes fenceCh.
-// Caller MUST hold unfenceMu.
+// latchNeedsCatchupAndFenceLocked blocks writes until a snapshot restores the
+// shard.  the caller holds unfenceMu so a concurrent Unfence cannot reopen it.
 func (r *Runtime) latchNeedsCatchupAndFenceLocked() {
 	r.needsCatchup.Store(true)
 	if !r.fenced.Swap(true) {
@@ -31,8 +30,8 @@ func (r *Runtime) latchNeedsCatchupAndFenceLocked() {
 	r.markDirty()
 }
 
-// waitEscalationLocked waits for any in-flight EscalateStuckFenced marker
-// write to finish by releasing unfenceMu across <-done and re-locking it.
+// waitEscalationLocked releases unfenceMu while it waits.  the writer needs
+// that lock to publish the result of the marker write.
 func (r *Runtime) waitEscalationLocked() {
 	for r.escalating {
 		done := r.escalateDone
@@ -60,10 +59,9 @@ func (r *Runtime) ensureWALRegisteredLocked() {
 	r.walRegistered.Store(true)
 }
 
-// Fence blocks new primary WAL staging, bumps stageGen (leaving resetGen and
-// all staged records intact), closes FenceCh, wakes commit waiters, drains
-// in-flight WAL stagers under RuntimeStage, flushes the WAL, and returns the
-// durable (term, lastLSN, prefixHash).
+// Fence stops primary writes and flushes the WAL so the next primary can
+// verify the durable prefix.  it changes stageGen and keeps staged records
+// until commit or truncation.
 func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	if r.closed.Load() || r.closing.Load() {
 		return 0, 0, 0, ErrClosed
@@ -83,7 +81,7 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 
 	sim.BuggifyYield("shard.fence.before_drain")
 
-	// Drain in-flight primary stagers without dropping any staged records.
+	// include writes that passed the fence check before the flush.
 	r.stageMu.Lock()
 	r.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 
@@ -116,9 +114,8 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	return t, d, ph, nil
 }
 
-// SetFenced explicitly sets or clears the fenced flag without flushing the WAL.
-// Clearing the fence delegates to Unfence(0) and is ignored while needsCatchup
-// or installing is latched.
+// SetFenced changes the write fence without forcing a WAL sync.  use Fence
+// when the caller needs the durable prefix.
 func (r *Runtime) SetFenced(fenced bool) {
 	if fenced {
 		r.unfenceMu.Lock()
@@ -136,11 +133,8 @@ func (r *Runtime) SetFenced(fenced bool) {
 	_ = r.Unfence(0)
 }
 
-// Unfence clears the fence so primary writes may resume, sets replicaOnly to
-// false, updates term when newTerm > 0, sets unfenceFloor to the current
-// committed watermark (gated on engine visibility), and reopens FenceCh.
-// Waits for any in-flight EscalateStuckFenced off unfenceMu and rejects if
-// closed, installing, or needsCatchup is latched.
+// Unfence opens the shard as primary.  new writes must wait for the engine to
+// expose the records committed before promotion.
 func (r *Runtime) Unfence(newTerm uint64) error {
 	r.unfenceMu.Lock()
 	for {
@@ -193,10 +187,7 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 	}
 }
 
-// UnfenceFollower clears the fenced flag for a follower while keeping primary
-// writes blocked (setting replicaOnly=true strictly BEFORE clearing fenced).
-// Waits for any in-flight EscalateStuckFenced off unfenceMu and rejects if
-// closed, installing, or needsCatchup is latched.
+// UnfenceFollower resumes replication while keeping client writes blocked.
 func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 	r.unfenceMu.Lock()
 	for {
@@ -234,8 +225,8 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 			continue
 		}
 
-		// Set replicaOnly strictly BEFORE clearing fenced so concurrent
-		// primary stagers checking fenced || replicaOnly never slip through.
+		// Stage checks fenced first.  set replicaOnly before clearing fenced
+		// so a follower cannot accept a primary write.
 		r.replicaOnly.Store(true)
 		if newTerm > 0 {
 			r.term.Store(newTerm)
@@ -259,19 +250,9 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 	}
 }
 
-// EscalateStuckFenced transitions a fenced shard that pins the shared WAL into
-// NeedsCatchup and forgets it from the WAL coordinator so healthy shards can
-// reclaim sealed WAL segments.
-//
-// Strictly respects lockrank: WriteInstallMarker (disk fsync) NEVER runs under
-// RuntimeUnfence. Concurrent Unfence / UnfenceFollower / AppendTermBarrier
-// wait on escalateDone and re-check needsCatchup afterward.
-//
-// On BOTH marker-write success and ErrInstallMarkerIndeterminate,
-// latchNeedsCatchupAndFenceLocked is invoked under unfenceMu. ForgetShard is
-// called ONLY after WriteInstallMarker returns nil (never on indeterminate).
-// ForgetShard clears ONLY F=0 and walRegistered=false while preserving on-disk
-// P and R.
+// EscalateStuckFenced releases WAL segments held by a fenced shard that needs
+// a snapshot.  the install marker must reach disk first so a restart cannot
+// use files that need those segments.
 func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return false, ErrClosed
@@ -319,7 +300,8 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 
 	sim.BuggifyYield("shard.escalate.before_marker")
 
-	// Write durable install marker strictly BEFORE calling ForgetShard and OFF unfenceMu.
+	// unfence waits on escalateDone so the marker write can run without
+	// unfenceMu.
 	err := markerStore.WriteInstallMarker()
 	if err != nil {
 		slog.Warn("shard: write install marker failed during stuck-fenced escalation", "shard_id", r.shardID, "err", err)
@@ -337,8 +319,8 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	cleared = true
 	if err != nil {
 		if errors.Is(err, ErrInstallMarkerIndeterminate) && !r.closed.Load() && !r.closing.Load() {
-			// Indeterminate marker state: latch needsCatchup + fence unconditionally,
-			// but do NOT call ForgetShard so shared WAL retains this shard's records.
+			// the marker can exist on disk even though the write
+			// failed.  keep both the fence and the WAL records.
 			r.latchNeedsCatchupAndFenceLocked()
 		}
 		r.unfenceMu.Unlock()
@@ -360,7 +342,6 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	r.broadcastApplyWaiters()
 	r.emitTrace("shard.escalate.latched", "ReleaseFloorLatchNeedsCatchup", RecordID{}, nil)
 
-	// ForgetShard: clear ONLY F=0 and walRegistered=false; preserve on-disk P and R.
 	if r.walRegistered.Swap(false) {
 		sim.BuggifyYield("shard.escalate.before_forget")
 		r.advancePersistedLSN(r.PersistedCommittedLSN())
@@ -378,9 +359,9 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	return true, nil
 }
 
-// releaseWALForNeedsCatchupLocked ensures a shard already in NeedsCatchup has
-// a durable install marker before forgetting it from the shared WAL.
-// Caller holds reclaimMu and applyMu.
+// releaseWALForNeedsCatchupLocked keeps the WAL records until the install
+// marker is durable.  the caller holds reclaimMu and applyMu to exclude
+// snapshot installation.
 func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 	if r.closed.Load() || r.closing.Load() || !r.needsCatchup.Load() || !r.walRegistered.Load() {
 		return

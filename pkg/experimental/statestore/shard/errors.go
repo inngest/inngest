@@ -11,29 +11,23 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// ErrorClass classifies every error observed by the shard runtime so one
-// function (Classify) decides whether to latch health, retry, return to the
-// caller, or handle as runtime lifecycle control flow.
+// ErrorClass tells the runtime whether to retry an operation, stop the shard
+// or return the error to the caller.
 type ErrorClass uint8
 
 const (
-	// ClassNone indicates nil or an unclassified error (callers apply the
-	// operation-specific default via ClassifyEngineOp or ClassifyRead).
+	// ClassNone leaves the default to the operation that failed.
 	ClassNone ErrorClass = iota
-	// ClassFatalStorage indicates unrecoverable storage/WAL corruption or I/O
-	// failure: latch UnhealthyError immediately, stop apply/checkpoint/reclaim,
-	// never retry, never wrap as transient.
+	// ClassFatalStorage stops apply and reclaim so a damaged record cannot be
+	// skipped.
 	ClassFatalStorage
-	// ClassTransient indicates temporary pressure or contention (e.g. arena full,
-	// overlay full, draining cold index, context cancellation): bounded retry,
-	// never latch health.
+	// ClassTransient allows a retry without marking the shard unhealthy.
 	ClassTransient
-	// ClassCallerValidation indicates an invalid caller request or deterministic
-	// logical rejection: return to the caller, never latch health, never retry.
+	// ClassCallerValidation returns the rejection to the caller.  repeating
+	// the same request cannot fix it.
 	ClassCallerValidation
-	// ClassRuntimeControl indicates shard lifecycle or role control flow (fenced,
-	// not primary, closed, needs catchup, outcome unknown): never latch health or
-	// classify as an engine storage error.
+	// ClassRuntimeControl covers changes in role or availability that do not
+	// indicate damaged storage.
 	ClassRuntimeControl
 )
 
@@ -91,7 +85,7 @@ func (e *ClassifiedError) ShardErrorClass() ErrorClass {
 	return e.Class
 }
 
-// WrapClass attaches class to err. Returns nil when err is nil.
+// WrapClass attaches class to a non-nil error.
 func WrapClass(class ErrorClass, err error) error {
 	if err == nil {
 		return nil
@@ -102,7 +96,6 @@ func WrapClass(class ErrorClass, err error) error {
 	}
 }
 
-// Shared runtime lifecycle and storage errors.
 var (
 	// ErrFenced indicates the shard is fenced against primary writes or reads.
 	ErrFenced = errors.New("statestore/shard: fenced")
@@ -112,15 +105,15 @@ var (
 	ErrNeedsCatchup = errors.New("statestore/shard: needs catchup")
 	// ErrClosed indicates the shard runtime has been closed.
 	ErrClosed = errors.New("statestore/shard: closed")
-	// ErrMutationOutcomeUnknown indicates an error occurred after staging a
-	// mutation into the WAL, so callers must not blindly retry non-idempotent ops.
+	// ErrMutationOutcomeUnknown means the WAL can still contain the write.  a
+	// retry can repeat its effects.
 	ErrMutationOutcomeUnknown = errors.New("statestore/shard: mutation outcome unknown")
 	// ErrMissingWALPrefix indicates the retained WAL no longer covers K+1.
 	ErrMissingWALPrefix = errors.New("statestore/shard: missing WAL prefix")
 	// ErrWALBehindEngine indicates durable engine state exceeds the WAL durable tip.
 	ErrWALBehindEngine = errors.New("statestore/shard: WAL behind engine")
-	// ErrInstallMarkerIndeterminate indicates install marker state could not be
-	// verified or cleaned up safely on disk.
+	// ErrInstallMarkerIndeterminate means the marker can still exist on
+	// disk.  keep the shard fenced and retain its WAL records.
 	ErrInstallMarkerIndeterminate = errors.New("statestore/shard: install marker indeterminate")
 	// ErrWALHalted aliases wal.ErrWALHalted so callers can match either sentinel.
 	ErrWALHalted = wal.ErrWALHalted
@@ -190,7 +183,7 @@ func (e *OverloadError) Unwrap() error {
 	return e.Err
 }
 
-// ShardErrorClass implements Classifier; overload errors are always transient.
+// ShardErrorClass allows a retry when the shard has capacity again.
 func (e *OverloadError) ShardErrorClass() ErrorClass {
 	return ClassTransient
 }
@@ -213,9 +206,8 @@ var (
 	regClassifiers   atomic.Pointer[[]ErrorClassifierFunc]
 )
 
-// RegisterErrorClassifier appends fn to the process-wide classifier registry so
-// engine packages can register their exported Err* sentinels without creating
-// import cycles with package shard.
+// RegisterErrorClassifier lets an engine identify its errors without an import
+// cycle between the engine and shard packages.
 func RegisterErrorClassifier(fn ErrorClassifierFunc) {
 	if fn == nil {
 		return
@@ -232,16 +224,14 @@ func RegisterErrorClassifier(fn ErrorClassifierFunc) {
 	regClassifiers.Store(&next)
 }
 
-// Classify maps err to its ErrorClass without applying an operation-specific
-// fallback default. Unrecognized non-nil errors return ClassNone.
+// Classify returns ClassNone for errors it does not recognize.  use
+// ClassifyEngineOp or ClassifyRead to apply the default for the operation.
 func Classify(err error) ErrorClass {
 	return classify(err, nil)
 }
 
-// ClassifyEngineOp classifies an error returned from Apply, Checkpoint, or
-// Recover. Per shard/doc.go, any unrecognized error defaults to
-// ClassFatalStorage because silently skipping a committed record diverges
-// replicas.
+// ClassifyEngineOp treats unknown errors as fatal.  skipping a committed
+// record makes replicas disagree.
 func ClassifyEngineOp(eng Engine, err error) ErrorClass {
 	if err == nil {
 		return ClassNone
@@ -252,9 +242,8 @@ func ClassifyEngineOp(eng Engine, err error) ErrorClass {
 	return ClassFatalStorage
 }
 
-// ClassifyRead classifies an error returned from a read path. Per shard/doc.go,
-// any unrecognized error defaults to ClassCallerValidation so a read never
-// latches health unless the error is explicitly fatal storage.
+// ClassifyRead treats unknown errors as caller errors.  only a known storage
+// failure can stop the shard on a read.
 func ClassifyRead(eng Engine, err error) ErrorClass {
 	if err == nil {
 		return ClassNone
@@ -270,8 +259,7 @@ func classify(err error, eng Engine) ErrorClass {
 		return ClassNone
 	}
 
-	// Built-in fatal storage errors are checked first so a fatal storage error
-	// can never be accidentally downgraded to transient by an outer wrapper.
+	// a wrapper that permits retries must not hide a storage failure.
 	if isBuiltinFatalStorage(err) {
 		return ClassFatalStorage
 	}

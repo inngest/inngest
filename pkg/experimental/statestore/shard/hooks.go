@@ -6,23 +6,22 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// ReplicationHook is invoked by primary mutations after staging a WAL record
-// and releasing engine locks, and before returning to the caller.
+// ReplicationHook receives staged writes after the engine releases its
+// locks.  waiting for replication under those locks can block apply.
 type ReplicationHook interface {
 	OnMutation(ctx context.Context, rec wal.Record) error
 }
 
-// LocalSyncReplicationHook is an optional extension of ReplicationHook allowing
-// a replicator to overlap follower replication with the primary's local WAL
-// Fdatasync while guaranteeing quorum commit never advances before waitLocal
-// succeeds.
+// LocalSyncReplicationHook lets followers sync while the primary waits for its
+// WAL.  the replicator must call waitLocal before it counts the primary
+// towards commit.
 type LocalSyncReplicationHook interface {
 	ReplicationHook
 	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
 }
 
-// ReadCommitWaiter blocks until lsn is committed on the shard or ctx ends (or
-// the shard is fenced/closed).
+// ReadCommitWaiter delays a read until the record it depends on commits or the
+// wait fails.
 type ReadCommitWaiter interface {
 	WaitCommitted(ctx context.Context, lsn uint64) error
 }
@@ -35,8 +34,8 @@ func (f ReadCommitWaiterFunc) WaitCommitted(ctx context.Context, lsn uint64) err
 	return f(ctx, lsn)
 }
 
-// TraceEvent records a single shard runtime transition for TLA+ conformance
-// checking against ShardCommit.tla, ShardApply.tla, and ShardInstall.tla.
+// TraceEvent pairs a runtime action with the record and watermarks used to
+// check the models in shard/spec.
 type TraceEvent struct {
 	Action     string
 	RecordID   RecordID
@@ -47,12 +46,9 @@ type TraceEvent struct {
 // TraceSink receives structured shard runtime transition events.
 type TraceSink func(TraceEvent)
 
-// LifecycleObserver receives optional callbacks on shard runtime lifecycle
-// transitions so engine-specific cluster shells (such as queue's ReadyHub,
-// ClaimWorkReplayCache, and off-actor ReadyHub resync loop) can react cleanly
-// without reaching into shard.Runtime internals.
-//
-// Callbacks are invoked without holding any runtime leaf or engine locks.
+// LifecycleObserver lets the queue stop ready notifications when a shard loses
+// its role or replaces its table.  callbacks run without the engine locks or
+// the locks that protect the observer.
 type LifecycleObserver interface {
 	OnFenced()
 	OnUnfenced(term uint64, primary bool)
@@ -61,12 +57,12 @@ type LifecycleObserver interface {
 	OnClosed()
 }
 
-// NopLifecycleObserver is an embeddable no-op implementation of
-// LifecycleObserver for observers that only handle a subset of transitions.
+// NopLifecycleObserver supplies empty callbacks so an observer can handle only
+// the events it needs.
 type NopLifecycleObserver struct{}
 
-func (NopLifecycleObserver) OnFenced()                        {}
-func (NopLifecycleObserver) OnUnfenced(uint64, bool)          {}
-func (NopLifecycleObserver) OnWipeForInstall()                {}
-func (NopLifecycleObserver) OnResetFromSnapshot(uint64)       {}
-func (NopLifecycleObserver) OnClosed()                        {}
+func (NopLifecycleObserver) OnFenced()                  {}
+func (NopLifecycleObserver) OnUnfenced(uint64, bool)    {}
+func (NopLifecycleObserver) OnWipeForInstall()          {}
+func (NopLifecycleObserver) OnResetFromSnapshot(uint64) {}
+func (NopLifecycleObserver) OnClosed()                  {}

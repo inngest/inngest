@@ -937,29 +937,29 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 		}
 
 		type stormPtrPlan struct {
-			ptr              queue.PointerKey
-			ptrHash          coldqueue.PointerHash
-			parked           bool
-			curTier          ColdStorageTier
-			curShallowBytes  int64
+			ptr                 queue.PointerKey
+			ptrHash             coldqueue.PointerHash
+			parked              bool
+			curTier             ColdStorageTier
+			curShallowBytes     int64
 			targetTier          ColdStorageTier
 			addedShallow        int64
 			shadowedShallow     int64
 			shadowedShallowByts int64
 			shallowMinMutLSN    uint64
 			promoDeadSkipped    int64
-			hotSlice         []livePromo
-			coldSlice        []livePromo
-			prioItems        []coldqueue.ColdItem
-			normItems        []coldqueue.ColdItem
-			prioHints        []coldqueue.ColdLocHint
-			normHints        []coldqueue.ColdLocHint
-			minColdAtMS      int64
-			maxNormAtMS      int64
-			prioWritten      bool
-			normWritten      bool
-			shallowWritten   bool
-			promotedWritten  bool
+			hotSlice            []livePromo
+			coldSlice           []livePromo
+			prioItems           []coldqueue.ColdItem
+			normItems           []coldqueue.ColdItem
+			prioHints           []coldqueue.ColdLocHint
+			normHints           []coldqueue.ColdLocHint
+			minColdAtMS         int64
+			maxNormAtMS         int64
+			prioWritten         bool
+			normWritten         bool
+			shallowWritten      bool
+			promotedWritten     bool
 		}
 		plans := make([]stormPtrPlan, 0, len(ptrOrder))
 		var unregDelKeys []ColdIndexDeleteKey

@@ -7,8 +7,7 @@ import (
 )
 
 const (
-	// dirtyFastLimit is the exclusive upper bound for the lock-free 2-level
-	// atomic bitmap fast path (65,536 shards = 1,024 uint64 words = 8 KiB).
+	// dirtyFastLimit bounds the memory reserved for shard IDs on each node.
 	dirtyFastLimit   = 1 << 16
 	dirtyWordCount   = dirtyFastLimit / 64 // 1024 words
 	dirtySummaryLen  = dirtyWordCount / 64 // 16 summary words
@@ -21,16 +20,8 @@ type dirtyOverflowStripe struct {
 	_   [40]byte // pad to avoid false sharing across stripes
 }
 
-// DirtySet tracks shards with pending work (WAL reclaim, commit persistence,
-// sweeps, or maintenance) with zero global lock on the MarkDirty write fast
-// path.
-//
-// Shard IDs in [0, 65536) use a lock-free two-level atomic bitmap: repeated
-// MarkDirty calls on an already-dirty shard perform a single atomic load with
-// zero writes or contention, and TakeDirty visits only dirty words via the
-// 16-word summary bitmap. Shard IDs >= 65536 fall back to 64 sharded stripes.
-//
-// The zero value of DirtySet is ready for use.
+// DirtySet lets a node visit shards with pending work without scanning every
+// mounted shard.  its zero value is ready for use.
 type DirtySet struct {
 	summary       [dirtySummaryLen]atomic.Uint64
 	words         [dirtyWordCount]atomic.Uint64
@@ -43,17 +34,16 @@ func NewDirtySet() *DirtySet {
 	return &DirtySet{}
 }
 
-// MarkDirty marks shardID as having pending work. Safe for concurrent calls
-// from arbitrary goroutines without taking a global lock.
+// MarkDirty requests a visit to shardID.  concurrent requests can share one
+// visit.
 func (d *DirtySet) MarkDirty(shardID uint32) {
 	if shardID < dirtyFastLimit {
 		wIdx := shardID >> 6
 		bit := uint64(1) << (shardID & 63)
 		sIdx := wIdx >> 6
 		sBit := uint64(1) << (wIdx & 63)
-		// Fast check: avoid atomic RMWs when both the shard bit and its summary
-		// bit are already visible (checking summary too ensures MarkDirty never
-		// returns before TakeDirty can observe the bit).
+		// TakeDirty clears the summary before it drains the word.  check
+		// both bits so a mark cannot disappear between those operations.
 		if d.words[wIdx].Load()&bit != 0 && d.summary[sIdx].Load()&sBit != 0 {
 			return
 		}
@@ -76,9 +66,8 @@ func (d *DirtySet) MarkDirty(shardID uint32) {
 	st.mu.Unlock()
 }
 
-// TakeDirty atomically drains all currently dirty shard IDs, appending them to
-// dst and returning the extended slice. Only non-zero bitmap words (and
-// non-empty overflow stripes when overflowCount > 0) are visited.
+// TakeDirty appends pending shard IDs to dst and clears their marks.  a caller
+// must mark a shard again if it still needs work.
 func (d *DirtySet) TakeDirty(dst []uint32) []uint32 {
 	for sIdx := range d.summary {
 		if d.summary[sIdx].Load() == 0 {
@@ -117,8 +106,7 @@ func (d *DirtySet) TakeDirty(dst []uint32) []uint32 {
 	return dst
 }
 
-// Remove clears shardID from the dirty set (for example when a shard closes or
-// is removed from the node).
+// Remove clears a shard's mark when it leaves the node.
 func (d *DirtySet) Remove(shardID uint32) {
 	if shardID < dirtyFastLimit {
 		wIdx := shardID >> 6
@@ -138,7 +126,8 @@ func (d *DirtySet) Remove(shardID uint32) {
 	st.mu.Unlock()
 }
 
-// Len returns the instantaneous count of dirty shards in d.
+// Len counts marked shards.  a concurrent drain can change the count during
+// the scan.
 func (d *DirtySet) Len() int {
 	n := 0
 	for i := range d.words {

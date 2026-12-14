@@ -2813,8 +2813,8 @@ func (w *WAL) haltLocked(op string, cause error) error {
 		slog.Error("wal: permanently halted on I/O error", "op", op, "err", cause)
 	}
 	w.stopFlushTimerLocked()
-	// Pending un-synced records are discarded on halt, so roll stagedShards back
-	// to durableShards to preserve S >= D (for example after a failed RecShardReset).
+	// a failed reset can leave the staged LSN below the last synced
+	// record.  after a halt only the durable records remain.
 	clear(w.stagedShards)
 	for sid, st := range w.durableShards {
 		w.stagedShards[sid] = st
@@ -4159,9 +4159,8 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 			clamped = true
 			continue
 		}
-		// Decision 2: preserve on-disk R (ckpts) and P (committed/persistedCommitted)
-		// across ForgetShard and restart; forgotten only marks the shard eligible
-		// for segment reclamation while its durable watermarks stay intact.
+		// a forgotten shard no longer holds sealed segments.  recovery still
+		// needs its checkpoint and commit position from wal.ckpt.
 		w.forgotten[fe.ShardID] = fe.LSN
 	}
 	for _, e := range entries {
@@ -4270,14 +4269,9 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 	return nil
 }
 
-// ForgetShard durably marks shardID as decommissioned in wal.ckpt while
-// preserving its on-disk checkpoint (R) and persisted committed LSN (P)
-// watermarks (Decision 2), so sealed WAL segments carrying spans for shardID
-// can be reclaimed across restarts without erasing durable commit/replay facts.
-//
-// Re-mounting shardID later via UnforgetShard, SetCheckpoint, WriteCheckpoints,
-// PersistCommittedLSN, AppendShardReset, AppendShardTruncate, or new WAL
-// appends clears the forgotten marker.
+// ForgetShard records in wal.ckpt that the shard no longer needs its sealed
+// WAL segments.  it preserves the replay position and the saved commit point
+// for recovery.  a later mount or write clears the marker.
 func (w *WAL) ForgetShard(shardID uint32) error {
 	return w.forgetShardGuarded(shardID, nil)
 }

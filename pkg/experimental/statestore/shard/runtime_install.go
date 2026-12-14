@@ -9,29 +9,16 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
-// WipeForInstall prepares local engine state for a full snapshot install:
-//   - drains active ops and pauses/drains apply
-//   - gates concurrent Unfence/UnfenceFollower/AppendTermBarrier across
-//     WriteInstallMarker using the escalating/escalateDone latch (off unfenceMu)
-//   - writes durable install marker FIRST
-//   - calls latchNeedsCatchupAndFenceLocked under unfenceMu unconditionally on
-//     BOTH marker-write success AND ErrInstallMarkerIndeterminate
-//   - bumps stageGen and drains in-flight stagers via stageMu.Lock()/Unlock()
-//     BEFORE wiping local engine files and Staging (preserving resetGen until
-//     ResetFromSnapshot appends RecShardReset, matching ShardInstall.tla)
-//   - releases WAL floor via ForgetShard if F > 1 so Watermarks().CheckLSNOrder()
-//     stays valid immediately after WipeForInstall
-//   - NEVER clears healthErr (health clears only on completed install).
+// WipeForInstall fences the shard before it removes the engine files.  the
+// install marker tells the next process to request a snapshot if the transfer
+// stops.
 func (r *Runtime) WipeForInstall() error {
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
 
-	// Gate concurrent Unfence / UnfenceFollower / AppendTermBarrier across
-	// WriteInstallMarker without holding RuntimeUnfence across disk I/O, and
-	// latch needsCatchup + fence + wake commit/apply waiters BEFORE
-	// PauseAndDrainOps so a direct WipeForInstall never deadlocks waiting on an
-	// active WithEngine op blocked in Finish (WaitCommitted / waitVisible / FenceCh).
+	// unfence and term changes must wait for the marker write.  wake callers
+	// in Finish before waiting for their engine operations to end.
 	r.unfenceMu.Lock()
 	r.waitEscalationLocked()
 	if r.closed.Load() || r.closing.Load() {
@@ -79,8 +66,8 @@ func (r *Runtime) WipeForInstall() error {
 		close(done)
 		return markerErr
 	}
-	// Latch needsCatchup and fenced unconditionally on BOTH marker-write
-	// success and ErrInstallMarkerIndeterminate before releasing waiters.
+	// if the marker's state is unknown, a restart can discard these
+	// files.  keep the shard fenced until the next install.
 	r.latchNeedsCatchupAndFenceLocked()
 	r.unfenceMu.Unlock()
 	close(done)
@@ -112,8 +99,7 @@ func (r *Runtime) WipeForInstall() error {
 
 	r.installing.Store(true)
 
-	// Drain in-flight WAL stagers and PersistCommit calls and unconditionally
-	// bump stageGen BEFORE wiping local state.
+	// wait for writes to the old table before removing its files.
 	r.stageMu.Lock()
 	r.stageGen.Add(1)
 	r.stageMu.Unlock()
@@ -132,9 +118,8 @@ func (r *Runtime) WipeForInstall() error {
 	r.replayStart.Store(0)
 	r.walLastLSN.Store(0)
 	r.unfenceFloor.Store(0)
-	// If the shard previously checkpointed past LSN 0 (F > 1), forget it from
-	// the shared WAL coordinator now that the install marker is durable so
-	// F <= K + 1 holds and healthy shards are not pinned during install.
+	// the install marker now protects recovery.  keeping the old floor can
+	// prevent other shards from reclaiming WAL segments.
 	if r.walRegistered.Load() && r.reclaimFloor.Load() > 1 {
 		if r.walRegistered.Swap(false) {
 			r.reclaimFloor.Store(0)
@@ -164,17 +149,9 @@ func (r *Runtime) WipeForInstall() error {
 	return nil
 }
 
-// ResetFromSnapshot completes a phased snapshot install started by
-// WipeForInstall in strict crash-safe order (matching ShardInstall.tla):
-//  1. Verify installed snapshot cut consistency AND coveredLSN == snapLSN
-//     BEFORE WAL reset or marker removal.
-//  2. Append durable RecShardReset(term, snapLSN, prefixHash) and persist
-//     snapLSN as committed in WAL; bump resetGen and stageGen.
-//  3. Reset coordinator checkpoint and re-register shard AFTER WAL reset.
-//  4. Remove durable install marker ONLY AFTER steps 1–3 succeed.
-//  5. Set watermarks K=A=C=P=snapLSN, F=snapLSN+1, walRegistered=true.
-//  6. Clear installing, needsCatchup, and shard-local healthErr ONLY HERE
-//     (never clearing a shared-WAL halt).
+// ResetFromSnapshot accepts the installed files only if they cover
+// snapLSN.  the install marker must stay on disk until the WAL and checkpoint
+// match those files.  the shard rejoins the shared WAL after marker removal.
 func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -206,8 +183,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 
 	sim.BuggifyYield("shard.install.before_verify")
 
-	// Step 1: Verify multi-family cut consistency and exact snapshot LSN match
-	// BEFORE touching the WAL or removing the install marker.
+	// a different LSN would cause replay to skip records or apply them twice.
 	var (
 		coveredLSN uint64
 		err        error
@@ -225,11 +201,9 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	}
 	r.emitTrace("shard.install.verified", "InstallVerifyCutAndLSN", RecordID{Term: term, LSN: snapLSN}, nil)
 
-	// Step 2: Unforget in WAL coordinator BEFORE appending RecShardReset so
-	// concurrent coordinator Reclaim cannot delete the freshly appended reset
-	// segment across Steps 2–5, then append durable RecShardReset +
-	// PersistCommittedLSN BEFORE resetting coordinator checkpoint or removing
-	// the install marker.
+	// protect the segment that holds RecShardReset from reclamation during
+	// installation.  a failed install leaves the marker in place so the shard
+	// can release the segment again.
 	rollbackInstall := func() {
 		r.walRegistered.Store(false)
 		r.reclaimFloor.Store(0)
@@ -276,10 +250,8 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.stageMu.Unlock()
 	r.emitTrace("shard.install.wal_reset", "InstallAppendWALReset", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
-	// Step 3: Reset WAL coordinator checkpoint STRICTLY AFTER WAL reset
-	// succeeded, deferring RegisterShard and publishing reclaimFloor until
-	// Step 6 after RemoveInstallMarker succeeds (matching ShardInstall.tla and
-	// keeping F <= K + 1 throughout).
+	// the new replay position is safe only after the WAL has the reset
+	// record.
 	sim.BuggifyYield("shard.install.before_coord_reset")
 	var newFloor uint64
 	if snapLSN > 0 {
@@ -301,20 +273,18 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.committedLSN.Store(snapLSN)
 	r.emitTrace("shard.install.coord_reset", "InstallResetCoordinator", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
-	// Step 4: Remove durable install marker ONLY AFTER cut verification, WAL
-	// reset, and coordinator reset have all succeeded.
+	// after marker removal the next process uses these files for recovery.
 	sim.BuggifyYield("shard.install.before_remove_marker")
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		if err := markerStore.RemoveInstallMarker(); err != nil {
-			// Roll back coordinator registration/watermarks so CheckLSNOrder
-			// stays valid and the failed install never pins the shared WAL.
+			// the shard still needs a snapshot and must release its WAL
+			// segments.
 			rollbackInstall()
 			return err
 		}
 	}
 	r.emitTrace("shard.install.marker_removed", "InstallRemoveMarker", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
-	// Step 5: Publish restored watermarks and Staging state.
 	sim.BuggifyYield("shard.install.before_watermarks")
 	staging := r.engine.Staging()
 	staging.Truncate(snapLSN)
@@ -335,17 +305,15 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.unfenceFloor.Store(snapLSN)
 	r.emitTrace("shard.install.watermarks_set", "InstallSetWatermarks", RecordID{Term: r.term.Load(), LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
-	// Step 6: Register shard with WAL coordinator AFTER marker removal and
-	// complete install — clear installing, needsCatchup, and ONLY HERE clear
-	// shard-local healthErr (shared-WAL halt is never cleared).
+	// a completed install clears only this shard's error.  a halted WAL still
+	// blocks every shard that uses it.
 	sim.BuggifyYield("shard.install.before_complete")
 	if r.walCoord != nil {
 		r.walCoord.RegisterShard(r.shardID)
 		r.walCoord.ResetShardCheckpoint(r.shardID, newFloor)
 	} else if r.wal != nil {
-		// Step 3 already unforgot the shard and durably persisted newFloor in
-		// wal.ckpt strictly before RemoveInstallMarker; avoid a redundant
-		// post-marker SetCheckpoint write here.
+		// wal.ckpt already contains newFloor.  a second write here can fail
+		// after the install marker is gone.
 		_ = r.wal.UnforgetShard(r.shardID)
 	}
 	r.reclaimFloor.Store(newFloor)
@@ -377,8 +345,8 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	return nil
 }
 
-// AbortSnapshotInstall aborts an in-progress snapshot install while keeping
-// the durable install marker, NeedsCatchup, and any latched healthErr intact.
+// AbortSnapshotInstall keeps the install marker and the shard error.  the next
+// process must reject the incomplete files.
 func (r *Runtime) AbortSnapshotInstall() error {
 	r.stageGen.Add(1)
 	r.resetGen.Add(1)

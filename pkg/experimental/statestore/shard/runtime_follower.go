@@ -7,10 +7,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// AppendReplicated validates mixed control/engine records via Staging.Admit
-// BEFORE touching the WAL, verifies non-zero PrefixHash on replicated data
-// records (LSN > 0), appends durably to the WAL, and enqueues records into
-// Staging. It NEVER advances C (commit publication is strictly AdvanceCommit).
+// AppendReplicated checks the batch against the engine budget before writing
+// it to the WAL.  the caller advances commit separately because only the
+// follower knows which prefix the leader verified.
 func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -28,7 +27,6 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		return nil
 	}
 
-	// Pre-WAL validation & AdmissionItem construction.
 	var (
 		hasControlResetOrTrunc bool
 		itemsBuf               [32]AdmitItem
@@ -96,7 +94,8 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		return err
 	}
 	if !admitted {
-		// Budget reject: touch NEITHER WAL nor C; wake pressure & applier.
+		// a rejected batch must leave the WAL intact so the leader can retry
+		// it.
 		r.emitTrace("shard.follower.budget_reject", "FollowerBudgetReject", RecordID{Term: r.term.Load(), StageGen: r.stageGen.Load()}, nil)
 		if r.onStagingPressure != nil {
 			r.onStagingPressure()
@@ -139,8 +138,8 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
-			// When r.wal != nil, appendReplicatedToWALLocked already bumped
-			// stageGen and resetGen once under stageMu.Lock().
+			// the WAL reset already changed both counters when a WAL is
+			// present.
 			if r.wal == nil {
 				r.resetGen.Add(1)
 				r.stageGen.Add(1)
@@ -256,7 +255,8 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 			}
 		}
 		sa, err := r.wal.AppendBatchStaged(chunk, true)
-		// Release RuntimeStage BEFORE WaitDurable so Fence/Close never block on fsync.
+		// release stageMu before the sync so Fence and Close can drain
+		// writers.
 		r.stageMu.RUnlock()
 		if err != nil {
 			return err
@@ -337,11 +337,10 @@ func (r *Runtime) minNonTruncatableLSN() uint64 {
 	return minAllowed
 }
 
-// Truncate discards uncommitted WAL and staged records above anchorLSN.
-// Primary writes must be blocked (fenced or replicaOnly). Rejects anchorLSN
-// below max(C, P, A, K, Staging.MinNonTruncatableLSN()) with
-// wal.ErrTruncateBelowCommitted, bumps BOTH stageGen and resetGen, clamps the
-// coordinator floor, truncates WAL and Staging, updates term, and wakes waiters.
+// Truncate discards the uncommitted suffix above anchorLSN while primary
+// writes are blocked.  the anchor must cover every change the engine cannot
+// undo.  both stageGen and resetGen change because a new record can reuse a
+// discarded LSN.
 func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -350,7 +349,6 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 		return ErrClosed
 	}
 
-	// Quiesce in-flight apply steps before truncating Staging/WAL.
 	r.PauseAndDrainApply()
 	defer r.ResumeApply()
 
@@ -422,10 +420,9 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	return nil
 }
 
-// AppendTermBarrier flushes the WAL so the barrier follows the durable prefix,
-// durably appends RecTermBarrier for term, bumps stageGen, updates term and
-// Staging.SetLastLSN, and wakes waiters. Waits for any in-flight
-// EscalateStuckFenced and rejects if NeedsCatchup is latched.
+// AppendTermBarrier starts a term after the durable WAL prefix.  it waits for
+// any install marker write because a shard that needs a snapshot cannot start
+// a term.
 func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 	for {
 		r.unfenceMu.Lock()
@@ -496,8 +493,8 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 			continue
 		}
 
-		// Flush WAL strictly BEFORE appending RecTermBarrier so the barrier
-		// follows the durable prefix (TermBarrierFollowsDurablePrefix).
+		// the term barrier must follow all buffered records from the prior
+		// term.
 		if err := r.wal.Flush(); err != nil {
 			r.stageMu.Unlock()
 			if Classify(err) == ClassFatalStorage {
@@ -527,9 +524,8 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 	}
 }
 
-// ApplyLocalWALRecords applies decoded WAL records into Staging and updates
-// runtime watermarks without writing to the WAL and without advancing commit
-// for uncommitted records.
+// ApplyLocalWALRecords stages records that are already in the WAL.  replay
+// must keep uncommitted records out of the visible state.
 func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -612,9 +608,8 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 	return nil
 }
 
-// AppendShardReset durably appends a RecShardReset anchor for this shard,
-// updates the WAL coordinator checkpoint, bumps stageGen and resetGen, and
-// resets Staging and runtime watermarks to lsn.
+// AppendShardReset sets the WAL and engine watermarks to the same snapshot LSN
+// so replay starts after the installed records.
 func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
@@ -682,10 +677,9 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	return nil
 }
 
-// RollbackOverlayOrCatchup drops uncommitted staged records above maxLSN
-// without modifying the engine. If applied engine state or persisted commit
-// already exceeds maxLSN, it persists the install marker, latches needsCatchup
-// and fenced, and returns ErrNeedsCatchup.
+// RollbackOverlayOrCatchup drops staged records above maxLSN.  the shard needs
+// a snapshot if the engine has already applied or persisted a change beyond
+// that point.
 func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
@@ -726,8 +720,8 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 		return latchCatchup(nonRollbackable)
 	}
 
-	// Serialize with AdvanceCommit and PersistCommit under stageMu.Lock() so C
-	// can never be lowered below P or raced upward across the rollback.
+	// exclude commit and persistence while checking the rollback
+	// limit.  otherwise the WAL can commit a record that rollback discards.
 	r.stageMu.Lock()
 	if r.closed.Load() || r.closing.Load() {
 		r.stageMu.Unlock()

@@ -2873,16 +2873,16 @@ func coldProbeCursorFromResult(res ColdReadyScanResult, maxValid uint64, aborted
 }
 
 type coldOverflowPassResult struct {
-	foundDue         int
-	seeded           int
-	nextItemWakeAt   int64
-	hasItemWake      bool
-	nextConfirmAt    int64
-	hasConfirmWake   bool
-	nextCursor       coldProbeCursor
-	exhausted        bool
-	hitBudget        bool
-	keysConsumed     int
+	foundDue       int
+	seeded         int
+	nextItemWakeAt int64
+	hasItemWake    bool
+	nextConfirmAt  int64
+	hasConfirmWake bool
+	nextCursor     coldProbeCursor
+	exhausted      bool
+	hitBudget      bool
+	keysConsumed   int
 }
 
 func (t *Table) scanColdOverflowPass(

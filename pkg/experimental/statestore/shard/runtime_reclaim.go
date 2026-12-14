@@ -6,15 +6,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
-// ReclaimWAL runs one bounded checkpoint-and-reclaim pass under RuntimeReclaim:
-//   - refuses to run when closed, fenced, installing, needsCatchup, or unhealthy
-//   - captures (stageGen, resetGen, walResetGen, coordResetGen)
-//   - persists commit when needed and invokes Engine.Checkpoint with a runtime
-//     persistCommit callback so engines never touch the WAL directly
-//   - treats CheckpointResult.Deferred as a clean control result (no error,
-//     no health latch, no floor advance)
-//   - re-validates fencing/generations/health before advancing K and F <= K+1
-//   - never clears healthErr.
+// ReclaimWAL advances the WAL floor only for a complete checkpoint that still
+// belongs to the shard.  a deferred checkpoint leaves the records available
+// for replay.
 func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -37,8 +31,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
-	// Release the shared WAL floor for a NeedsCatchup shard BEFORE checking
-	// UnhealthyError so a fatal-latched catchup shard never pins healthy shards.
+	// a shard that needs a snapshot can release its WAL records even after a
+	// storage failure.  otherwise it blocks reclamation for healthy shards.
 	if r.needsCatchup.Load() {
 		r.applyMu.Lock()
 		r.releaseWALForNeedsCatchupLocked()
@@ -69,8 +63,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		StageGen: snapStageGen,
 	}, nil)
 
-	// Persist committed watermark up to min(A, C, D) before checkpointing so
-	// nothing written outside the WAL exceeds persisted commit P.
+	// recovery trusts the checkpoint.  save its commit point before the
+	// engine writes records outside the WAL.
 	persistCommit := func(target uint64) (uint64, error) {
 		if r.closed.Load() || r.closing.Load() {
 			return 0, ErrClosed
@@ -115,8 +109,6 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 
 	res := r.engine.Checkpoint(ctx, upTo, persistCommit)
 	if res.Deferred {
-		// CheckpointResult.Deferred is a normal control result, NEVER an error
-		// and NEVER latches health.
 		r.emitTrace("shard.reclaim.deferred", "ReclaimCheckpointDeferred", RecordID{
 			Term:     r.term.Load(),
 			LSN:      r.checkpointLSN.Load(),
@@ -132,7 +124,6 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		return res.Err
 	}
 
-	// Clamp covered checkpoint LSN to durable, persisted, and applied bounds.
 	prevK := r.checkpointLSN.Load()
 	covered := min(res.CoveredLSN, r.appliedLSN.Load(), r.PersistedCommittedLSN(), r.DurableLSN())
 	if covered > prevK {
@@ -147,8 +138,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	}, nil)
 	sim.BuggifyYield("shard.reclaim.after_checkpoint")
 
-	// Re-check fencing, close, catchup, health, and generations BEFORE
-	// advancing coordinator floor F so a stale pass never moves F past K+1.
+	// the checkpoint can finish after a fence or reset.  publishing its floor
+	// would let the WAL discard records needed by the new state.
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
@@ -169,7 +160,6 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		return nil
 	}
 
-	// Effective reclaim floor F <= K + 1, bounded by any live snapshot pin.
 	rawFloor := nextFloorLSN(r.checkpointLSN.Load())
 	effFloor := rawFloor
 	if minPin := r.MinActivePinLSN(); minPin > 0 && minPin < effFloor {
@@ -216,8 +206,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		r.advanceReplayStartLSN(effFloor)
 	}
 
-	// Re-clamp and store reclaimFloor under snapPinsMu so a concurrent PinWAL
-	// lowering reclaimFloor can never be overwritten by a higher effFloor.
+	// a snapshot can pin an older record during the checkpoint write.  check
+	// the pins again under the same lock as PinWAL.
 	r.snapPinsMu.Lock()
 	if minPin := r.minPinLSN.Load(); minPin > 0 && minPin < effFloor {
 		effFloor = minPin
@@ -238,12 +228,9 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	return nil
 }
 
-// Checkpoint runs one bounded engine checkpoint pass under RuntimeReclaim
-// without advancing the WAL reclaim floor F. When persistPending is false, it
-// checkpoints only records already covered by persisted commit P (never
-// checkpointing unpersisted commits); when persistPending is true, it persists
-// applied commits and provides the runtime's persistCommit callback to
-// Engine.Checkpoint.
+// Checkpoint saves engine state without releasing WAL records.  a caller that
+// sets persistPending allows the engine to save a newer commit point during
+// the checkpoint.
 func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()

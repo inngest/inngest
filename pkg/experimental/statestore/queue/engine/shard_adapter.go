@@ -20,18 +20,13 @@ func init() {
 	shard.RegisterErrorClassifier(ClassifyQueueError)
 }
 
-// ClassifyQueueError maps every exported and internal error sentinel from
-// queue, queue/engine, and queue/engine/cold to its canonical shard.ErrorClass
-// matching cluster/shardconform/error_classes_complete_test.go.
-//
-// Fatal storage sentinels are checked first so a fatal error can never be
-// downgraded by an outer transient or validation wrapper.
+// ClassifyQueueError tells the runtime how to handle a queue failure.  a
+// wrapper that allows retries must not hide a storage failure.
 func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
 
-	// 1. Fatal storage errors (latch health immediately, never retry).
 	if errors.Is(err, ErrRunTrackerCorrupt) ||
 		errors.Is(err, ErrBadPayload) ||
 		errors.Is(err, ErrColdIndexCorrupt) ||
@@ -41,7 +36,6 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		return shard.ClassFatalStorage, true
 	}
 
-	// 2. Runtime control-flow sentinels (lifecycle / role transitions; never latch health).
 	if errors.Is(err, queue.ErrClosed) ||
 		errors.Is(err, queue.ErrFenced) ||
 		errors.Is(err, queue.ErrMutationOutcomeUnknown) ||
@@ -53,7 +47,6 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		return shard.ClassRuntimeControl, true
 	}
 
-	// 3. Transient pressure / retryable errors (backoff retry; never latch health).
 	if errors.Is(err, queue.ErrOverlayFull) ||
 		errors.Is(err, queue.ErrArenaFull) ||
 		errors.Is(err, ErrRunTrackerUndercount) ||
@@ -66,7 +59,6 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		return shard.ClassTransient, true
 	}
 
-	// 4. Deterministic caller validation / logical rejection errors.
 	if errors.Is(err, queue.ErrNotFound) ||
 		errors.Is(err, queue.ErrDuplicateItem) ||
 		errors.Is(err, queue.ErrIdempotentDuplicate) ||
@@ -91,8 +83,8 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 	return shard.ClassNone, false
 }
 
-// isTransientColdIndexReadErr reports whether err is a retryable cold-index
-// read error that should stall Apply with backoff instead of latching health.
+// isTransientColdIndexReadErr identifies reads that can resume with the same
+// staged record.
 func isTransientColdIndexReadErr(err error) bool {
 	if err == nil {
 		return false
@@ -105,9 +97,8 @@ func isTransientColdIndexReadErr(err error) bool {
 		errors.Is(err, ErrColdIndexStaleEpoch)
 }
 
-// isCallerValidationColdIdxErr reports whether err is a deterministic caller
-// validation error from ColdIndex that must NOT be wrapped as transient or
-// latched as fatal storage.
+// isCallerValidationColdIdxErr identifies requests that retries cannot
+// fix.  the index remains available to other callers.
 func isCallerValidationColdIdxErr(err error) bool {
 	if err == nil {
 		return false
@@ -116,17 +107,15 @@ func isCallerValidationColdIdxErr(err error) bool {
 	return ok && class == shard.ClassCallerValidation
 }
 
-// runtimeWriteGate is optionally implemented by Log adapters backed by
-// *shard.Runtime so fast-fail primary write paths (such as duplicate Enqueue)
-// respect paused ops, fencing, catchup, close, and fatal health state.
+// runtimeWriteGate checks the primary role before a request can return without
+// writing to the WAL.  a fenced table cannot decide whether an enqueue is a
+// duplicate.
 type runtimeWriteGate interface {
 	checkPrimaryWrite() error
 }
 
-// runtimeApplyDriver is optionally implemented by Log adapters backed by
-// *shard.Runtime so Table callers (waitPendingEnqueue, Table.Commit,
-// Table.AdvanceCommit, waitOverlayOutcome) route commit/apply strictly through
-// shard.Runtime rather than bypassing PauseAndDrainApply and the fatal health latch.
+// runtimeApplyDriver routes table operations through the runtime so a caller
+// cannot start apply while the shard replaces its files.
 type runtimeApplyDriver interface {
 	hasRuntime() bool
 	advanceRuntimeCommit(lsn uint64)
@@ -135,9 +124,8 @@ type runtimeApplyDriver interface {
 	driveRuntimeCommit(ctx context.Context, lsn uint64) error
 }
 
-// ShardLogAdapter adapts a shard.Log (such as *shard.Runtime) to the queue
-// engine's Log interface, allowing primary Table mutations to stage and finish
-// through shard.Runtime while preserving queue sentinel error matching.
+// ShardLogAdapter preserves queue errors and the identity of each staged
+// record when the table uses shard.Log.
 type ShardLogAdapter struct {
 	log      atomic.Pointer[shard.Log]
 	tablePtr *atomic.Pointer[Table]
@@ -449,10 +437,8 @@ func (a *ShardLogAdapter) WaitCommitted(ctx context.Context, lsn uint64) error {
 	return nil
 }
 
-// ShardStaging adapts a queue *Table to shard.Staging while enforcing Queue's
-// exact overlay byte accounting, non-blocking commit watermark promotion,
-// partial-apply tracking, arena-headroom signaling, and transient cold-index
-// stall reporting.
+// ShardStaging keeps queue records available across retries.  the runtime
+// needs the last complete LSN to decide which WAL records to retain.
 type ShardStaging struct {
 	staticTbl       *Table
 	dynamicTbl      *atomic.Pointer[Table]
@@ -463,12 +449,9 @@ type ShardStaging struct {
 
 var _ shard.Staging = (*ShardStaging)(nil)
 
-// NewShardStaging constructs a ShardStaging wrapping a fixed *Table.
-//
-// maxOverlayBytes controls pre-WAL budget admission in Admit:
-//   - > 0: enforce maxOverlayBytes as the overlay byte ceiling.
-//   - == 0: default to tbl.OverlayBudget().
-//   - < 0: unbounded budget (Admit validates payloads without rejecting on size).
+// NewShardStaging binds staging to one table.  zero selects the table's
+// overlay budget.  a negative limit skips the size check but still requires
+// valid records.
 func NewShardStaging(tbl *Table, cold coldqueue.ColdQueueStore, maxOverlayBytes int64) *ShardStaging {
 	if cold == nil && tbl != nil {
 		cold = tbl.cold
@@ -529,16 +512,9 @@ func queueOverlayRecordCost(payloadLen int) int64 {
 	return int64(overlayRecCost) + int64(bufSize)
 }
 
-// Admit validates every payload in items and verifies that admitting the batch
-// stays within the configured overlay budget BEFORE WAL append.
-//
-// Mixed batches containing AdmitShardReset or AdmitShardTruncate account for
-// earlier in-batch and pre-existing overlay records dropped above AnchorLSN so
-// dropped records do not falsely exhaust the budget.
-//
-// Returns (true, nil) when admitted, (false, nil) when over budget (so
-// shard.Runtime emits FollowerBudgetReject and returns *shard.OverloadError),
-// or (false, err) when a payload is malformed.
+// Admit checks the budget in WAL order before append.  a reset or truncation
+// can free space for later records in the batch.  a full overlay permits a
+// retry while a malformed payload returns an error.
 func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	if len(items) == 0 {
 		return true, nil
@@ -599,9 +575,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		cost int64
 	}
 
-	// Snapshot pre-existing overlay records under QueueOrder (rank 25, strictly
-	// below QueueCommit rank 20) so mid-batch reset/truncate drops their cost
-	// accurately while honoring Queue's non-truncatable floor.
+	// a truncation can discard records already in the overlay.  count their
+	// cost separately so records below the truncation limit keep their space.
 	var (
 		preBuf  [32]batchOverlayItem
 		preList = preBuf[:0]
@@ -631,9 +606,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 
 	dropTracked := func(anchorLSN uint64, isReset bool) {
 		if isReset {
-			// RecShardReset resets overlay state to AnchorLSN; drop prior
-			// overlay accounting so subsequent records in this batch are
-			// budget-checked against a clean post-reset baseline.
+			// a reset starts a new overlay budget for the rest of the
+			// batch.
 			inBatch = inBatch[:0]
 			inBatchCost = 0
 			preList = preList[:0]
@@ -702,8 +676,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	return true, nil
 }
 
-// Add enqueues one replicated or replayed WAL payload at lsn into the Table's
-// overlay without applying it and without enforcing the admission budget.
+// Add stages a record from the WAL.  rejecting it for lack of space here would
+// leave a gap in replay.
 func (s *ShardStaging) Add(lsn uint64, payload []byte) error {
 	if s.onBeforeReplay != nil {
 		s.onBeforeReplay()
@@ -715,16 +689,16 @@ func (s *ShardStaging) Add(lsn uint64, payload []byte) error {
 	return tbl.AddReplicated(lsn, payload)
 }
 
-// SetLastLSN monotonically advances the Table's last-seen LSN floor for
-// non-engine WAL records (RecTermBarrier, RecShardReset).
+// SetLastLSN includes control records so the next queue write cannot reuse
+// their LSNs.
 func (s *ShardStaging) SetLastLSN(lsn uint64) {
 	if tbl := s.table(); tbl != nil {
 		tbl.SetLastLSN(lsn)
 	}
 }
 
-// SetPersistedCommitLSN monotonically raises the Table's persisted-commit LSN
-// watermark gating cold spills, flushes, and pending cold ops.
+// SetPersistedCommitLSN releases cold writes covered by the saved commit
+// point.
 func (s *ShardStaging) SetPersistedCommitLSN(lsn uint64) {
 	if s.onBeforeReplay != nil {
 		s.onBeforeReplay()
@@ -734,9 +708,8 @@ func (s *ShardStaging) SetPersistedCommitLSN(lsn uint64) {
 	}
 }
 
-// MinNonTruncatableLSN returns the lowest LSN below which Queue engine state
-// cannot be truncated:
-// max(appliedLSN, persistedCommitLSN, checkpointLSN, PartialApplyLSN, cold.MaxPersistedLSN).
+// MinNonTruncatableLSN includes partial records and cold blocks because
+// truncation cannot undo those writes.
 func (s *ShardStaging) MinNonTruncatableLSN() uint64 {
 	var floor uint64
 	tbl := s.table()
@@ -754,8 +727,8 @@ func (s *ShardStaging) MinNonTruncatableLSN() uint64 {
 	return floor
 }
 
-// AdvanceCommit monotonically advances the Table's committed LSN watermark ONLY,
-// performing zero disk I/O and zero synchronous Apply work.
+// AdvanceCommit publishes the commit point without running apply.  the
+// replicator holds its lock until this call returns.
 func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	if lsn == 0 {
 		return
@@ -772,13 +745,9 @@ func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	}
 }
 
-// Apply drains committed overlay records up to min(upTo, committed) into the
-// Table and maps Queue errors to shard.ApplyResult fields:
-//   - AppliedThrough reflects tbl.AppliedLSN() (never advancing past a partial record)
-//   - Partial reflects tbl.PartialApplyLSN() != 0
-//   - queue.ErrArenaFull sets NeedPersistedCommit = upTo (when cold storage is configured)
-//   - transient cold-index read errors set Stalled = true (never fatal)
-//   - fatal storage errors are explicitly tagged with shard.ClassFatalStorage.
+// Apply stops the applied LSN before a partial record so a retry can finish
+// it.  a full arena needs a spill when cold storage is available.  a transient
+// index failure leaves the record staged for retry.
 func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 	if s.onBeforeReplay != nil {
 		s.onBeforeReplay()
@@ -828,7 +797,7 @@ func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 	}
 }
 
-// Truncate drops every uncommitted overlay record with LSN > lsn via Table.Truncate.
+// Truncate removes records above lsn that the table can still discard.
 func (s *ShardStaging) Truncate(lsn uint64) {
 	if tbl := s.table(); tbl != nil {
 		tbl.Truncate(lsn)
@@ -843,8 +812,8 @@ func (s *ShardStaging) Bytes() int64 {
 	return 0
 }
 
-// ShardEngineAdapterConfig configures a ShardEngineAdapter mounting a queue
-// *Table, optional ColdQueueStore, and optional ColdIndex onto shard.Runtime.
+// ShardEngineAdapterConfig supplies the queue table and its storage for
+// recovery and snapshot installation.
 type ShardEngineAdapterConfig struct {
 	ShardID         uint32
 	VShard          coldqueue.VShardID
@@ -854,13 +823,13 @@ type ShardEngineAdapterConfig struct {
 	TableOptions    TableOptions
 	MaxOverlayBytes int64
 	Log             shard.Log
-	// IsPrimaryActive, when non-nil, gates ReadyObserver events emitted by the
-	// active Table so followers and closed shards never emit stale notifications.
+	// IsPrimaryActive limits ready notifications to the current primary.  a
+	// follower's table can contain the same items.
 	IsPrimaryActive func() bool
 }
 
-// ShardEngineAdapter implements shard.Engine and its optional storage-engine
-// capabilities for queue/engine so QueueShard can be driven by shard.Runtime.
+// ShardEngineAdapter keeps the active table and its cold storage together when
+// a snapshot replaces the table.
 type ShardEngineAdapter struct {
 	shardID         uint32
 	vshard          coldqueue.VShardID
@@ -891,9 +860,8 @@ var (
 	_ shard.ReplayPreparer          = (*ShardEngineAdapter)(nil)
 )
 
-// NewShardEngineAdapter creates a ShardEngineAdapter ready to be passed to
-// shard.OpenRuntime. Call AttachLog(rt) after shard.OpenRuntime returns so
-// primary Table mutations stage and finish through the runtime.
+// NewShardEngineAdapter prepares the queue for shard.OpenRuntime.  call
+// AttachLog after recovery so writes use the recovered WAL position.
 func NewShardEngineAdapter(cfg ShardEngineAdapterConfig) *ShardEngineAdapter {
 	clk := cfg.Clock
 	if clk == nil {
@@ -943,8 +911,7 @@ func NewShardEngineAdapter(cfg ShardEngineAdapterConfig) *ShardEngineAdapter {
 	return a
 }
 
-// AttachLog binds log (typically the *shard.Runtime returned by OpenRuntime)
-// as the Table's primary WAL Log.
+// AttachLog connects the recovered table to the primary WAL.
 func (a *ShardEngineAdapter) AttachLog(log shard.Log) {
 	a.logBridge.SetLog(log)
 }
@@ -1043,8 +1010,8 @@ func (a *ShardEngineAdapter) swapTable(next *Table) {
 	}
 }
 
-// PrepareForReplay implements shard.ReplayPreparer by pruning post-checkpoint
-// cold writes strictly after WAL-loss quarantine and missing-prefix checks pass.
+// PrepareForReplay prunes cold writes after the runtime verifies WAL
+// coverage.  pruning earlier can hide a lost WAL segment.
 func (a *ShardEngineAdapter) PrepareForReplay(ctx context.Context) error {
 	if !a.needsPruneBeforeReplay.CompareAndSwap(true, false) {
 		return nil
@@ -1071,8 +1038,8 @@ func (a *ShardEngineAdapter) Staging() shard.Staging {
 	return a.staging
 }
 
-// SpillForHeadroom implements shard.Engine by forwarding persistedLSN to the
-// active Table and spilling committed hot items to free arena headroom.
+// SpillForHeadroom frees arena space for the record that blocked apply.  only
+// items covered by the saved commit can move to cold storage.
 func (a *ShardEngineAdapter) SpillForHeadroom(ctx context.Context, persistedLSN uint64) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1092,12 +1059,9 @@ func (a *ShardEngineAdapter) SpillForHeadroom(ctx context.Context, persistedLSN 
 	return tbl.spillForArenaHeadroomForApply()
 }
 
-// Checkpoint implements shard.Engine by spilling eligible hot/L0 items up to
-// persistedCommitLSN and executing Queue's coldGateMu -> cmu checkpoint cut,
-// invoking persistCommit instead of writing to the WAL directly.
-//
-// When PartialApplyLSN() != 0 or pending cold work requires deferral, it
-// returns shard.CheckpointResult{Deferred: true} with Err == nil.
+// Checkpoint saves the table and cold index at the same LSN.  a partial record
+// or unfinished cold write defers the checkpoint so recovery can replay the
+// entire record.
 func (a *ShardEngineAdapter) Checkpoint(
 	ctx context.Context,
 	upTo uint64,
@@ -1122,15 +1086,12 @@ func (a *ShardEngineAdapter) Checkpoint(
 	if upTo == 0 && tbl.AppliedLSN() == 0 && tbl.LastColdIdxError() == nil {
 		return shard.CheckpointResult{CoveredLSN: tbl.CheckpointLSN()}
 	}
-	// Monotonically advance Table.persistedCommitLSN up to upTo without ever
-	// lowering it, and clamp the local spill ceiling to min(persistedCommitLSN, upTo)
-	// so checkpoint spills never exceed P.
 	if upTo > 0 {
 		tbl.SetPersistedCommitLSN(upTo)
 	}
 
-	// Spill eligible hot tails and far-future L0 items up to min(persistedCommitLSN, upTo)
-	// strictly off coldGateMu (matching Table.spillAndCheckpointUnlocked step 1).
+	// spill before taking coldGateMu.  the checkpoint needs exclusive access
+	// only while it selects and saves the records.
 	if p := min(tbl.persistedCommitLSN.Load(), upTo); p > 0 {
 		kHot := tbl.AdaptiveKHot()
 		var activePtrs []queue.PointerKey
@@ -1170,13 +1131,9 @@ func (a *ShardEngineAdapter) Checkpoint(
 	return shard.CheckpointResult{CoveredLSN: ckpt.CheckpointLSN}
 }
 
-// Recover implements shard.Engine by recovering ColdQueueStore, restoring the
-// latest 0x13 checkpoint into a fresh *Table, and returning the covered
-// checkpoint LSN (K).
-//
-// Post-checkpoint cold blocks are NOT pruned until WAL coverage checks succeed
-// (deferred to the one-shot prune before replay) so WAL-loss quarantine preserves
-// all on-disk blocks intact.
+// Recover restores a fresh table from the last queue checkpoint.  cold blocks
+// written after that checkpoint stay intact until the runtime checks the WAL
+// for missing records.
 func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1223,8 +1180,8 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 	return ckptLSN, nil
 }
 
-// WipeLocal implements shard.Engine by wiping ColdQueueStore and ColdIndex for
-// install and swapping in a fresh empty *Table.
+// WipeLocal replaces the table and clears both sets of files.  keeping the old
+// index would leave references to discarded blocks.
 func (a *ShardEngineAdapter) WipeLocal() error {
 	a.needsPruneBeforeReplay.Store(false)
 	if a.cold != nil {
@@ -1250,8 +1207,7 @@ func (a *ShardEngineAdapter) ClassifyError(err error) (shard.ErrorClass, bool) {
 	return ClassifyQueueError(err)
 }
 
-// Close implements shard.Engine by idempotently closing the active Table,
-// ColdQueueStore, and ColdIndex in lifecycle teardown order.
+// Close shuts down the table before releasing the cold storage it uses.
 func (a *ShardEngineAdapter) Close() error {
 	if !a.closed.CompareAndSwap(false, true) {
 		return nil
@@ -1276,9 +1232,8 @@ func (a *ShardEngineAdapter) Close() error {
 	return firstErr
 }
 
-// AbortSnapshotInstall implements shard.SnapshotInstallAborter by aborting
-// staged install state in ColdQueueStore and ColdIndex while keeping the
-// durable install marker intact.
+// AbortSnapshotInstall keeps the marker on disk so a restart detects the
+// incomplete transfer.
 func (a *ShardEngineAdapter) AbortSnapshotInstall() error {
 	var err error
 	if a.cold != nil {
@@ -1292,9 +1247,8 @@ func (a *ShardEngineAdapter) AbortSnapshotInstall() error {
 	return err
 }
 
-// BackgroundError implements shard.BackgroundErrorChecker by surfacing ONLY
-// fatal asynchronous storage/index/apply errors (never transient pressure or
-// retryable cold-index read errors).
+// BackgroundError reports fatal errors from storage or apply.  temporary index
+// pressure must leave the shard available for retry.
 func (a *ShardEngineAdapter) BackgroundError() error {
 	isFatal := func(err error) bool {
 		if err == nil {
@@ -1322,8 +1276,8 @@ func (a *ShardEngineAdapter) BackgroundError() error {
 	return nil
 }
 
-// HasLocalData implements shard.LocalDataChecker so startup recovery detects
-// WAL loss (WAL DurableLSN == 0 while local cold blocks or ColdIndex exist).
+// HasLocalData detects a lost WAL even when no checkpoint covers the cold
+// blocks or index files.
 func (a *ShardEngineAdapter) HasLocalData() (bool, error) {
 	if a.cold != nil {
 		if a.cold.MaxPersistedLSN() > 0 {
@@ -1348,8 +1302,8 @@ func (a *ShardEngineAdapter) HasLocalData() (bool, error) {
 	return false, nil
 }
 
-// MaxPersistedLSN implements shard.MaxPersistedLSNProvider, returning the
-// highest LSN durably persisted in cold storage or checkpoints.
+// MaxPersistedLSN includes cold writes beyond the last checkpoint so recovery
+// can detect a missing WAL segment.
 func (a *ShardEngineAdapter) MaxPersistedLSN() uint64 {
 	var high uint64
 	if a.cold != nil {
@@ -1374,9 +1328,9 @@ func (a *ShardEngineAdapter) HasInstallMarker() (bool, error) {
 	return a.cold.HasInstallMarker(), nil
 }
 
-// WriteInstallMarker implements shard.InstallMarkerStore, preserving both
-// shard.ErrInstallMarkerIndeterminate and coldqueue.ErrInstallMarkerIndeterminate
-// when marker state on disk is indeterminate.
+// WriteInstallMarker preserves both error types when the state of the marker
+// is unknown.  the runtime must keep the shard fenced and retain its WAL
+// records.
 func (a *ShardEngineAdapter) WriteInstallMarker() error {
 	if a.cold == nil {
 		return nil
@@ -1425,8 +1379,8 @@ func (a *ShardEngineAdapter) RemoveQuarantineMarker() error {
 	return nil
 }
 
-// QuarantineLocal implements shard.QuarantineMarkerStore by moving local cold
-// blocks and ColdIndex files aside before wiping during WAL-loss recovery.
+// QuarantineLocal moves cold blocks and index files aside before recovery
+// clears the active files.
 func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 	a.needsPruneBeforeReplay.Store(false)
 	now := a.clock.Now()
@@ -1479,10 +1433,8 @@ func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 	return nil
 }
 
-// HasPendingColdMaintWork reports whether t still has cold-index or tombstone
-// cleanup work that MaintainCold must visit even when ColdItemCount and cold
-// block counts are zero (aborted ColdIndex epochs, unscrubbed drop LSN,
-// coldSuperseded entries, or pending deferred cold ops/index deletes).
+// HasPendingColdMaintWork includes aborted index writes, pending deletes and
+// tombstones.  these still need cleanup after the last cold item disappears.
 func (t *Table) HasPendingColdMaintWork() bool {
 	if t == nil {
 		return false
@@ -1496,10 +1448,9 @@ func (t *Table) HasPendingColdMaintWork() bool {
 	return len(t.coldIdxRawAbortedState()) > 0
 }
 
-// VerifyInstalledSnapshot implements shard.SnapshotInstallVerifier by reloading
-// installed snapshot files without removing the install marker, validating the
-// 0x13 checkpoint LSN against expectedLSN, pruning cold blocks to the cut,
-// committing the ColdIndex install, and restoring a fresh *Table.
+// VerifyInstalledSnapshot checks the queue checkpoint against expectedLSN
+// before it commits the cold index.  a mismatch must leave the install marker
+// in place.
 func (a *ShardEngineAdapter) VerifyInstalledSnapshot(ctx context.Context, expectedLSN uint64) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
