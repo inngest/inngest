@@ -29,12 +29,17 @@ type coldBlockChecker interface {
 
 type coldQuarantineMarker interface {
 	HasQuarantineMarker() bool
+	HasQuarantineMarkerErr() (bool, error)
 	WriteQuarantineMarker() error
 	RemoveQuarantineMarker() error
 }
 
 type coldIndexQuarantiner interface {
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
+}
+
+type coldIndexBgErrClearer interface {
+	ClearInstallBackgroundErrors()
 }
 
 type snapshotIndexTagger interface {
@@ -126,8 +131,13 @@ func (s *Shard) EscalateStuckFenced() (bool, error) {
 func (s *Shard) FenceCh() <-chan struct{} { return s.rt.FenceCh() }
 
 // WithTable runs fn against the shard's active Table while pinning the Table
-// open against concurrent snapshot installs and Close via shard.Runtime.
+// open against concurrent snapshot installs and Close via shard.Runtime.  While
+// WipeForInstall is active, reads fail immediately with a transient error
+// without waiting for the wipe.
 func (s *Shard) WithTable(fn func(*Table) error) error {
+	if s.rt.Wiping() {
+		return fmt.Errorf("%w: %w", queue.ErrFenced, shard.ErrFenced)
+	}
 	err := s.rt.WithEngine(func(shard.Engine) error {
 		tbl := s.adapter.Table()
 		if tbl == nil {
@@ -157,6 +167,9 @@ func (s *Shard) WithTable(fn func(*Table) error) error {
 }
 
 func (s *Shard) withTablePinned(wait bool, fn func(*Table) error) error {
+	if s.rt.Wiping() {
+		return fmt.Errorf("%w: %w", queue.ErrFenced, shard.ErrFenced)
+	}
 	err := s.rt.WithEnginePinned(wait, func(shard.Engine) error {
 		tbl := s.adapter.Table()
 		if tbl == nil {

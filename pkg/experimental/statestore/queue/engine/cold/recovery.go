@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 )
 
 // Recover scans all qblk-*.dat files on disk, validates Page 0 + Page 1023 for
@@ -34,9 +36,19 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
-	if !allowInstallMarker && (s.fileExists(InstallMarkerFile) || s.fileExists(QuarantineMarkerFile)) {
-		s.needsCatchup = true
-		return ErrNeedsCatchup
+	if !allowInstallMarker {
+		hasInstall, err := installmarker.Has(s.fs)
+		if err != nil {
+			return fmt.Errorf("coldqueue: check install marker during recovery: %w", err)
+		}
+		hasQuar, err := installmarker.HasNamed(s.fs, QuarantineMarkerFile)
+		if err != nil {
+			return fmt.Errorf("coldqueue: check quarantine marker during recovery: %w", err)
+		}
+		if hasInstall || hasQuar {
+			s.needsCatchup = true
+			return ErrNeedsCatchup
+		}
 	}
 
 	s.inRecover = true
@@ -588,6 +600,7 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.retiredSlots = make(map[retiredSlotKey]struct{})
 	s.maxPersistedLSN = 0
 	s.pins = make(map[uint64]*snapshotPin)
+	s.pendingPins = make(map[uint64]*pendingSnapshotPin)
 }
 
 func (s *ODirectFIFOWheelStore) recoverDedicatedBlockLocked(

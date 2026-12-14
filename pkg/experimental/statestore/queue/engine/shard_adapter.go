@@ -856,6 +856,7 @@ var (
 	_ shard.InstallMarkerStore      = (*ShardEngineAdapter)(nil)
 	_ shard.QuarantineMarkerStore   = (*ShardEngineAdapter)(nil)
 	_ shard.SnapshotInstallVerifier = (*ShardEngineAdapter)(nil)
+	_ shard.SnapshotCutVerifier     = (*ShardEngineAdapter)(nil)
 	_ shard.SnapshotInstallAborter  = (*ShardEngineAdapter)(nil)
 	_ shard.ReplayPreparer          = (*ShardEngineAdapter)(nil)
 )
@@ -1151,7 +1152,11 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 		if err := a.cold.Recover(ctx); err != nil {
 			return 0, err
 		}
-		if a.cold.NeedsCatchup() || a.cold.HasInstallMarker() {
+		marked, mErr := a.cold.HasInstallMarkerErr()
+		if mErr != nil {
+			return 0, mErr
+		}
+		if a.cold.NeedsCatchup() || marked {
 			return 0, fmt.Errorf("%w: %w", shard.ErrNeedsCatchup, coldqueue.ErrNeedsCatchup)
 		}
 		ckptData, hasCkpt = a.cold.LatestCheckpoint(a.vshard)
@@ -1233,13 +1238,16 @@ func (a *ShardEngineAdapter) Close() error {
 }
 
 // AbortSnapshotInstall keeps the marker on disk so a restart detects the
-// incomplete transfer.
+// incomplete transfer, and wipes ColdIndex back to a clean state.
 func (a *ShardEngineAdapter) AbortSnapshotInstall() error {
 	var err error
 	if a.cold != nil {
 		err = a.cold.AbortSnapshotInstall()
 	}
 	if a.coldIdx != nil {
+		if wipeErr := a.coldIdx.WipeForInstall(); wipeErr != nil && err == nil {
+			err = wipeErr
+		}
 		if idxErr := a.coldIdx.AbortSnapshotInstall(); idxErr != nil && err == nil {
 			err = idxErr
 		}
@@ -1325,7 +1333,7 @@ func (a *ShardEngineAdapter) HasInstallMarker() (bool, error) {
 	if a.cold == nil {
 		return false, nil
 	}
-	return a.cold.HasInstallMarker(), nil
+	return a.cold.HasInstallMarkerErr()
 }
 
 // WriteInstallMarker preserves both error types when the state of the marker
@@ -1346,11 +1354,15 @@ func (a *ShardEngineAdapter) WriteInstallMarker() error {
 
 // RemoveInstallMarker implements shard.InstallMarkerStore.
 func (a *ShardEngineAdapter) RemoveInstallMarker() error {
-	if a.cold == nil {
-		return nil
+	if a.cold != nil {
+		if phased, ok := a.cold.(coldqueue.InstallPhasedColdStore); ok {
+			if err := phased.CompleteSnapshotInstall(); err != nil {
+				return err
+			}
+		}
 	}
-	if phased, ok := a.cold.(coldqueue.InstallPhasedColdStore); ok {
-		return phased.CompleteSnapshotInstall()
+	if clearer, ok := a.coldIdx.(coldIndexBgErrClearer); ok {
+		clearer.ClearInstallBackgroundErrors()
 	}
 	return nil
 }
@@ -1358,7 +1370,7 @@ func (a *ShardEngineAdapter) RemoveInstallMarker() error {
 // HasQuarantineMarker implements shard.QuarantineMarkerStore.
 func (a *ShardEngineAdapter) HasQuarantineMarker() (bool, error) {
 	if qm, ok := a.cold.(coldQuarantineMarker); ok {
-		return qm.HasQuarantineMarker(), nil
+		return qm.HasQuarantineMarkerErr()
 	}
 	return false, nil
 }
@@ -1448,53 +1460,215 @@ func (t *Table) HasPendingColdMaintWork() bool {
 	return len(t.coldIdxRawAbortedState()) > 0
 }
 
-// VerifyInstalledSnapshot checks the queue checkpoint against expectedLSN
-// before it commits the cold index.  a mismatch must leave the install marker
-// in place.
-func (a *ShardEngineAdapter) VerifyInstalledSnapshot(ctx context.Context, expectedLSN uint64) (uint64, error) {
+type openedQueueSnapshot struct {
+	ckpt coldqueue.CheckpointData
+	snap *ckptSnapshot
+}
+
+// OpenInstalledSnapshot opens both installed snapshot families (cold blocks and
+// cold index) without appending RecShardReset or removing the install marker.
+// The checkpoint LSN is validated before committing the cold index so a wrong
+// snapLSN never swaps an unverified cold index directory into place.
+func (a *ShardEngineAdapter) OpenInstalledSnapshot(ctx context.Context, manifest shard.SnapshotCutManifest) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if a.cold != nil {
+		if phased, ok := a.cold.(coldqueue.InstallPhasedColdStore); ok {
+			if err := phased.ReloadSnapshotFiles(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := a.cold.ResetFromSnapshot(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	expectedLSN := manifest.SnapLSN
+	var ckpt coldqueue.CheckpointData
+	if expectedLSN > 0 {
+		if a.cold == nil {
+			return nil, fmt.Errorf("statestore/queue: reset to snap lsn %d requires cold store: %w", expectedLSN, queue.ErrInvalidArg)
+		}
+		c, ok := a.cold.LatestCheckpoint(a.vshard)
+		if !ok || c.CheckpointLSN != expectedLSN {
+			return nil, fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d (present=%v) does not match snap lsn %d", c.CheckpointLSN, ok, expectedLSN)
+		}
+		ckpt = c
+	} else if a.cold != nil {
+		if c, ok := a.cold.LatestCheckpoint(a.vshard); ok && c.CheckpointLSN != 0 {
+			return nil, fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d does not match snap lsn 0", c.CheckpointLSN)
+		}
+	}
+
+	var snap *ckptSnapshot
+	if len(ckpt.Payload) > 0 {
+		var err error
+		snap, err = decodeCheckpointPayload(ckpt.Payload)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		snap = &ckptSnapshot{}
+	}
+
+	if pruner, ok := a.cold.(coldqueue.CheckpointCutPruner); ok {
+		if err := pruner.PruneToCheckpoint(ctx, a.vshard); err != nil {
+			return nil, err
+		}
+	}
+	if a.coldIdx != nil {
+		if err := a.coldIdx.CommitSnapshotInstall(); err != nil {
+			return nil, err
+		}
+	}
+
+	return &openedQueueSnapshot{
+		ckpt: ckpt,
+		snap: snap,
+	}, nil
+}
+
+// VerifyCut checks that the opened block family and cold-index family form one
+// consistent cut matching manifest.SnapLSN (verifying CutID,
+// ColdIdxCommittedEpoch, evicted counts and digests, and CheckpointLSN) BEFORE
+// mounting the new table, appending RecShardReset, or removing the install
+// marker. If verification fails, any mounted ColdIndex state is wiped so no
+// mismatched or corrupt ColdIndex remains live.
+func (a *ShardEngineAdapter) VerifyCut(ctx context.Context, manifest shard.SnapshotCutManifest, opened any) (uint64, error) {
+	verified := false
+	defer func() {
+		if !verified && a.coldIdx != nil {
+			_ = a.coldIdx.WipeForInstall()
+			_ = a.coldIdx.AbortSnapshotInstall()
+		}
+	}()
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	os, ok := opened.(*openedQueueSnapshot)
+	if !ok || os == nil {
+		return 0, fmt.Errorf("statestore/queue: unexpected opened snapshot type %T", opened)
+	}
+	expectedLSN := manifest.SnapLSN
+	if os.ckpt.CheckpointLSN != expectedLSN {
+		return os.ckpt.CheckpointLSN, fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d does not match snap lsn %d", os.ckpt.CheckpointLSN, expectedLSN)
+	}
 
-	if a.cold != nil {
-		if phased, ok := a.cold.(coldqueue.InstallPhasedColdStore); ok {
-			if err := phased.ReloadSnapshotFiles(ctx); err != nil {
-				return 0, err
-			}
-		} else {
-			if err := a.cold.ResetFromSnapshot(ctx); err != nil {
-				return 0, err
-			}
+	snap := os.snap
+	if snap == nil {
+		snap = &ckptSnapshot{}
+	}
+	var shallowPtrCount, shallowItemCount int64
+	for i := range snap.Pointers {
+		pm := &snap.Pointers[i]
+		if pm.StorageTier == ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount {
+			shallowPtrCount++
+			shallowItemCount += pm.ColdCount - pm.ColdWheelCount
 		}
 	}
 
-	var ckpt coldqueue.CheckpointData
-	if expectedLSN > 0 {
-		if a.cold == nil {
-			return 0, fmt.Errorf("statestore/queue: reset to snap lsn %d requires cold store: %w", expectedLSN, queue.ErrInvalidArg)
+	// Cross-family cut verification between the 0x13 cold-block checkpoint and
+	// the opened ColdIndex family.
+	needsAuxCut := snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
+		snap.EvictedReadyPtrCount > 0 || snap.EvictedShallowPtrCount > 0 || snap.EvictedShallowItemCount > 0 ||
+		snap.EvictedRunCount > 0 || snap.EvictedPendingFinCount > 0 ||
+		shallowPtrCount > 0 || shallowItemCount > 0 || snap.ColdIdxCutID != ([16]byte{})
+	if needsAuxCut {
+		if a.coldIdx == nil {
+			return 0, fmt.Errorf("statestore/queue: snapshot cut requires ColdIndex (evicted=%d shallow=%d evRuns=%d evPendFin=%d cutID=%x): %w",
+				snap.EvictedColdPtrCount, shallowPtrCount, snap.EvictedRunCount, snap.EvictedPendingFinCount, snap.ColdIdxCutID, errBadCheckpoint)
 		}
-		c, ok := a.cold.LatestCheckpoint(a.vshard)
-		if !ok || c.CheckpointLSN != expectedLSN {
-			return 0, fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d (present=%v) does not match snap lsn %d", c.CheckpointLSN, ok, expectedLSN)
+		if snap.ColdIdxCommittedEpoch == 0 {
+			return 0, fmt.Errorf("statestore/queue: snapshot cut has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
 		}
-		ckpt = c
-	} else if a.cold != nil {
-		if c, ok := a.cold.LatestCheckpoint(a.vshard); ok && c.CheckpointLSN != 0 {
-			return 0, fmt.Errorf("statestore/queue: installed snapshot checkpoint lsn %d does not match snap lsn 0", c.CheckpointLSN)
+		if commEp := a.coldIdx.CommittedEpoch(); commEp != snap.ColdIdxCommittedEpoch {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex committed epoch %d does not match checkpoint epoch %d: %w",
+				commEp, snap.ColdIdxCommittedEpoch, errBadCheckpoint)
 		}
-	}
-
-	if pruner, ok := a.cold.(coldqueue.CheckpointCutPruner); ok {
-		if err := pruner.PruneToCheckpoint(ctx, a.vshard); err != nil {
-			return 0, err
+		binding, found, err := a.coldIdx.GetCheckpointCut(snap.ColdIdxCommittedEpoch)
+		if err != nil {
+			return 0, fmt.Errorf("statestore/queue: read ColdIndex cut binding for epoch %d: %w", snap.ColdIdxCommittedEpoch, err)
 		}
-	}
-	if a.coldIdx != nil {
-		if err := a.coldIdx.CommitSnapshotInstall(); err != nil {
-			return 0, err
+		if !found {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex missing durable cut binding for checkpoint epoch %d: %w",
+				snap.ColdIdxCommittedEpoch, errBadCheckpoint)
+		}
+		if binding.CutID == ([16]byte{}) ||
+			binding.CheckpointLSN != os.ckpt.CheckpointLSN ||
+			binding.CutID != snap.ColdIdxCutID ||
+			binding.EvictedPtrCount != snap.EvictedColdPtrCount ||
+			binding.EvictedItemCount != snap.EvictedColdItemCount ||
+			binding.EvictedWheelCount != snap.EvictedColdWheelCount ||
+			binding.ShallowFIFOPtrCount != shallowPtrCount ||
+			binding.ShallowFIFOItemCount != shallowItemCount ||
+			binding.EvictedReadyPtrCount != snap.EvictedReadyPtrCount ||
+			binding.EvictedShallowPtrCount != snap.EvictedShallowPtrCount ||
+			binding.EvictedShallowItemCount != snap.EvictedShallowItemCount ||
+			binding.EvictedRunCount != snap.EvictedRunCount ||
+			binding.EvictedRunItemCount != snap.EvictedRunItemCount ||
+			binding.EvictedRunFOECount != snap.EvictedRunFOECount ||
+			binding.EvictedRunUnfinalizedCount != snap.EvictedRunUnfinalizedCount ||
+			binding.EvictedSingletonLockCount != snap.EvictedSingletonLockCount ||
+			binding.EvictedPendingFinCount != snap.EvictedPendingFinCount ||
+			binding.EvictedRunDigest != snap.EvictedRunDigest {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d cutID=%x evDigest=%x): %w",
+				snap.ColdIdxCommittedEpoch, binding, os.ckpt.CheckpointLSN, snap.ColdIdxCutID, snap.EvictedRunDigest, errBadCheckpoint)
+		}
+	} else if a.coldIdx != nil && snap.ColdIdxCommittedEpoch > 0 {
+		// Even without evicted/shallow items, when a ColdIndex epoch is
+		// recorded in the checkpoint, require exact CommittedEpoch equality
+		// and ensure the ColdIndex cut binding has a non-zero CutID and
+		// matches CheckpointLSN and zero evicted counts/digest.
+		if commEp := a.coldIdx.CommittedEpoch(); commEp != snap.ColdIdxCommittedEpoch {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex committed epoch %d does not match checkpoint epoch %d: %w",
+				commEp, snap.ColdIdxCommittedEpoch, errBadCheckpoint)
+		}
+		binding, found, err := a.coldIdx.GetCheckpointCut(snap.ColdIdxCommittedEpoch)
+		if err != nil {
+			return 0, fmt.Errorf("statestore/queue: read ColdIndex cut binding for epoch %d: %w", snap.ColdIdxCommittedEpoch, err)
+		}
+		if !found {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex missing durable cut binding for checkpoint epoch %d: %w",
+				snap.ColdIdxCommittedEpoch, errBadCheckpoint)
+		}
+		if binding.CutID == ([16]byte{}) ||
+			binding.CheckpointLSN != os.ckpt.CheckpointLSN ||
+			binding.EvictedPtrCount != 0 ||
+			binding.EvictedItemCount != 0 ||
+			binding.EvictedWheelCount != 0 ||
+			binding.ShallowFIFOPtrCount != 0 ||
+			binding.ShallowFIFOItemCount != 0 ||
+			binding.EvictedReadyPtrCount != 0 ||
+			binding.EvictedShallowPtrCount != 0 ||
+			binding.EvictedShallowItemCount != 0 ||
+			binding.EvictedRunCount != 0 ||
+			binding.EvictedRunItemCount != 0 ||
+			binding.EvictedRunFOECount != 0 ||
+			binding.EvictedRunUnfinalizedCount != 0 ||
+			binding.EvictedSingletonLockCount != 0 ||
+			binding.EvictedPendingFinCount != 0 ||
+			binding.EvictedRunDigest != ([16]byte{}) {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for non-evicted epoch %d (aux=%+v, ckpt lsn=%d): %w",
+				snap.ColdIdxCommittedEpoch, binding, os.ckpt.CheckpointLSN, errBadCheckpoint)
+		}
+	} else if a.coldIdx != nil {
+		if maxEp := a.coldIdx.MaxWrittenEpoch(); maxEp != 0 {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex has non-zero MaxWrittenEpoch %d for checkpoint with ColdIdxCommittedEpoch 0: %w",
+				maxEp, errBadCheckpoint)
+		}
+		if commEp := a.coldIdx.CommittedEpoch(); commEp != 0 {
+			return 0, fmt.Errorf("statestore/queue: ColdIndex has non-zero CommittedEpoch %d for checkpoint with ColdIdxCommittedEpoch 0: %w",
+				commEp, errBadCheckpoint)
 		}
 	}
 
@@ -1502,12 +1676,25 @@ func (a *ShardEngineAdapter) VerifyInstalledSnapshot(ctx context.Context, expect
 	if err != nil {
 		return 0, err
 	}
-	if err := tbl.restoreFromCheckpointUnlocked(ckpt); err != nil {
+	if err := tbl.restoreFromCheckpointUnlocked(os.ckpt); err != nil {
 		_ = tbl.Close()
 		return 0, err
 	}
 
+	verified = true
 	a.needsPruneBeforeReplay.Store(false)
 	a.swapTable(tbl)
 	return expectedLSN, nil
+}
+
+// VerifyInstalledSnapshot opens and verifies the installed snapshot cut against
+// expectedLSN.  Kept as a compatibility delegate over OpenInstalledSnapshot +
+// VerifyCut.
+func (a *ShardEngineAdapter) VerifyInstalledSnapshot(ctx context.Context, expectedLSN uint64) (uint64, error) {
+	manifest := shard.SnapshotCutManifest{SnapLSN: expectedLSN}
+	opened, err := a.OpenInstalledSnapshot(ctx, manifest)
+	if err != nil {
+		return 0, err
+	}
+	return a.VerifyCut(ctx, manifest, opened)
 }

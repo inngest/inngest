@@ -211,12 +211,16 @@ func TestCheckpointSucceedsUnderContinuousLoad(t *testing.T) {
 			}()
 		}
 
-		// Concurrently run SpillAndCheckpoint + cold.DefragStep every 20ms for 300ms.
+		// Concurrently run SpillAndCheckpoint + cold.DefragStep every 20ms for at
+		// least 300ms and at least 8 attempts (bounded by a 5s safety ceiling so
+		// CPU saturation under -race never starves the test loop itself).
 		var attempts, succeeded int
 		var lastCkptLSN uint64
 		var strictAdvances int
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for time.Now().Before(deadline) {
+		start := time.Now()
+		minDeadline := start.Add(300 * time.Millisecond)
+		maxDeadline := start.Add(5 * time.Second)
+		for (time.Now().Before(minDeadline) || attempts < 8) && time.Now().Before(maxDeadline) {
 			time.Sleep(20 * time.Millisecond)
 			attempts++
 			ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().PersistedCommitLSN)
@@ -345,11 +349,15 @@ func TestCheckpointSucceedsUnderContinuousLoad(t *testing.T) {
 			}()
 		}
 
+		var attempts int
 		var lastCkptLSN uint64
 		var strictAdvances int
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for time.Now().Before(deadline) {
+		start := time.Now()
+		minDeadline := start.Add(300 * time.Millisecond)
+		maxDeadline := start.Add(5 * time.Second)
+		for (time.Now().Before(minDeadline) || attempts < 8) && time.Now().Before(maxDeadline) {
 			time.Sleep(20 * time.Millisecond)
+			attempts++
 			ckptLSN, err := sh.FlushAndCheckpoint(ctx)
 			if err != nil {
 				close(stopCh)

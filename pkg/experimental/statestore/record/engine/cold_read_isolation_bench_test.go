@@ -730,14 +730,14 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 		var off int64
 		for off < blk.Size {
 			want := min(int64(len(readBuf)), blk.Size-off)
-			n, err := eng.ReadColdBlockChunk(blk.Filename, off, readBuf[:want])
+			n, err := eng.readColdBlockChunk(blk.Filename, off, readBuf[:want])
 			if err != nil {
 				snap.Unpin()
-				tb.Fatalf("ReadColdBlockChunk(%s, %d): %v", blk.Filename, off, err)
+				tb.Fatalf("readColdBlockChunk(%s, %d): %v", blk.Filename, off, err)
 			}
 			if n == 0 {
 				snap.Unpin()
-				tb.Fatalf("ReadColdBlockChunk(%s, %d): returned 0 bytes with nil error", blk.Filename, off)
+				tb.Fatalf("readColdBlockChunk(%s, %d): returned 0 bytes with nil error", blk.Filename, off)
 			}
 			snapBytes += int64(n)
 			off += int64(n)
@@ -776,7 +776,7 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	}
 	defer func() { _ = dst.Close() }()
 
-	// Measure receiver-only install time (excluding source ReadColdBlockChunk).
+	// Measure receiver-only install time (excluding source readColdBlockChunk).
 	var writeElapsed time.Duration
 	tWipe := time.Now()
 	if err := dst.WipeColdAndAuxForInstall(); err != nil {
@@ -788,14 +788,14 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 		var off int64
 		for off < blk.Size {
 			want := min(int64(len(readBuf)), blk.Size-off)
-			n, err := eng.ReadColdBlockChunk(blk.Filename, off, readBuf[:want])
+			n, err := eng.readColdBlockChunk(blk.Filename, off, readBuf[:want])
 			if err != nil {
 				snap.Unpin()
-				tb.Fatalf("install ReadColdBlockChunk(%s): %v", blk.Filename, err)
+				tb.Fatalf("install readColdBlockChunk(%s): %v", blk.Filename, err)
 			}
 			if n == 0 {
 				snap.Unpin()
-				tb.Fatalf("install ReadColdBlockChunk(%s, %d): returned 0 bytes with nil error", blk.Filename, off)
+				tb.Fatalf("install readColdBlockChunk(%s, %d): returned 0 bytes with nil error", blk.Filename, off)
 			}
 			tW := time.Now()
 			if err := dst.WriteColdBlockChunk(blk.Filename, off, readBuf[:n]); err != nil {

@@ -608,9 +608,9 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 			var off int64
 			for off < b.Size {
 				want := min(int64(len(buf)), b.Size-off)
-				n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+				n, rErr := prim.readColdBlockChunk(b.Filename, off, buf[:want])
 				if rErr != nil && !errors.Is(rErr, io.EOF) {
-					t.Fatalf("ReadColdBlockChunk: %v", rErr)
+					t.Fatalf("readColdBlockChunk: %v", rErr)
 				}
 				if n == 0 {
 					break

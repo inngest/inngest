@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"log/slog"
 	"math"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -30,7 +32,7 @@ var (
 	ErrMutationOutcomeUnknown     = errors.New("statestore/engine: mutation outcome unknown")
 	ErrSuffixAlreadyApplied       = errors.New("statestore/engine: truncation anchor already applied to memory")
 	ErrNeedCatchup                = errors.New("statestore/engine: cold state exceeds rollback LSN; full catchup required")
-	ErrInstallMarkerIndeterminate = errors.New("statestore/engine: install marker state indeterminate")
+	ErrInstallMarkerIndeterminate = installmarker.ErrIndeterminate
 )
 
 // ReplicationHook is invoked by primary mutations after staging the record to
@@ -205,6 +207,13 @@ func (e *Engine) SetTerm(term uint64) {
 // mutations.
 func (e *Engine) IsFenced() bool {
 	return e.fenced.Load()
+}
+
+// Wiping reports whether WipeColdAndAuxForInstall is currently executing.
+// Read entry points check Wiping to fail immediately with a transient error
+// without waiting for the wipe to complete.
+func (e *Engine) Wiping() bool {
+	return e.wiping.Load()
 }
 
 // NeedsCatchup reports whether the engine discarded incomplete cold snapshot
@@ -482,6 +491,10 @@ func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
 // re-acquires lifecycleMu, and returns waited=true so the caller retries its
 // lookup loop cleanly.
 func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSprig, slot uint32, found bool) (bool, error) {
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		sp.mu.RUnlock()
+		return false, ErrFenced
+	}
 	if e.commitTrackingEnabled.Load() && e.fenced.Load() {
 		sp.mu.RUnlock()
 		return false, ErrFenced
@@ -503,6 +516,9 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 	}
 	if e.closed.Load() {
 		return true, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return true, ErrFenced
 	}
 	return true, nil
 }
@@ -2020,8 +2036,25 @@ func (e *Engine) applyDecodedWALRecord(
 
 // CatchupSnapshot holds pinned cold block files for raw catchup transfer.
 // Always call Unpin() when transfer completes or aborts.
+var runSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+
+type runSnapshotPin struct {
+	pinID     uint64
+	snapLSN   uint64
+	files     map[string]cold.BlockFileInfo
+	checksums map[string]uint32
+	unpinCold func()
+	unpinWAL  func()
+	inFlight  int
+	pending   bool
+	released  bool
+}
+
 type CatchupSnapshot struct {
+	PinID      uint64
 	ColdBlocks []cold.BlockFileInfo
+	// Checksums maps each pinned cold block filename to its Castagnoli CRC32C.
+	Checksums map[string]uint32
 
 	unpinOnce sync.Once
 	unpinFn   func()
@@ -2450,17 +2483,63 @@ func (e *Engine) PinCatchupSnapshot() (*CatchupSnapshot, error) {
 }
 
 // PinCatchupSnapshotUpTo flushes eligible pending cold tombstones up to snapLSN
-// (or unfenced when snapLSN == 0), seals the active cold block, and pins all
-// live cold block files for raw catchup transfer.
+// (or unfenced when snapLSN == 0), seals the active cold block, computes per-file
+// CRC32C checksums, pins all live cold block files under a unique monotonic
+// pinID, and returns a CatchupSnapshot handle for raw catchup transfer.
 func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return nil, ErrFenced
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return nil, ErrFenced
+	}
 	if snapLSN > 0 && e.commitTrackingEnabled.Load() && e.committedLSN.Load() < snapLSN {
 		return nil, ErrFenced
 	}
+
+	// Pin the WAL at snapLSN+1 (even when snapLSN == 0, pinning LSN 1) BEFORE
+	// releasing reclaimMu and BEFORE SnapshotBlocksUpTo / disk CRC32C reads so
+	// a concurrent ReclaimWAL cannot advance wal.ckpt past snapLSN+1 while cold
+	// blocks are being pinned and checksummed.
+	pinLSN := snapLSN + 1
+	if snapLSN == math.MaxUint64 {
+		pinLSN = math.MaxUint64
+	}
+	e.reclaimMu.Lock()
+	var unpinWAL func()
+	if e.walCoord != nil {
+		unpinWAL = e.walCoord.PinShard(e.shardID, pinLSN)
+	}
+	e.snapPinMu.Lock()
+	e.nextSnapPin++
+	pinID := e.nextSnapPin
+	if e.snapPins == nil {
+		e.snapPins = make(map[uint64]*runSnapshotPin)
+	}
+	pin := &runSnapshotPin{
+		pinID:    pinID,
+		snapLSN:  snapLSN,
+		pending:  true,
+		unpinWAL: unpinWAL,
+	}
+	e.snapPins[pinID] = pin
+	e.snapPinMu.Unlock()
+	e.reclaimMu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			e.releaseSnapshotPin(pinID)
+		}
+	}()
 
 	var (
 		blocks    []cold.BlockFileInfo
@@ -2474,19 +2553,194 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 		}
 	}
 
-	return &CatchupSnapshot{
-		ColdBlocks: blocks,
-		unpinFn: func() {
-			if unpinCold != nil {
-				unpinCold()
+	checksums := make(map[string]uint32, len(blocks))
+	fileMap := make(map[string]cold.BlockFileInfo, len(blocks))
+	if e.cold != nil {
+		var crcBuf [64 << 10]byte
+		for _, b := range blocks {
+			// Checksumming runs completely outside reclaimMu, applyMu, and
+			// engine write locks (cold blocks and WAL tail are already pinned).
+			crcVal, crcErr := e.computeColdBlockCRC32C(b.Filename, b.Size, crcBuf[:])
+			if crcErr != nil {
+				if unpinCold != nil {
+					unpinCold()
+				}
+				return nil, fmt.Errorf("engine: checksum pinned cold block %q: %w", b.Filename, crcErr)
 			}
+			checksums[b.Filename] = crcVal
+			fileMap[b.Filename] = b
+		}
+	}
+
+	e.snapPinMu.Lock()
+	pin.files = fileMap
+	pin.checksums = checksums
+	pin.unpinCold = unpinCold
+	pin.pending = false
+	committed = true
+	e.snapPinMu.Unlock()
+
+	return &CatchupSnapshot{
+		PinID:      pinID,
+		ColdBlocks: blocks,
+		Checksums:  checksums,
+		unpinFn: func() {
+			e.releaseSnapshotPin(pinID)
 		},
 	}, nil
 }
 
-// ReadColdBlockChunk reads a raw chunk from a cold block file via the engine's
+// PinSnapshotWithHandle pins a committed cold snapshot at snapLSN under a
+// unique monotonic pinID so overlapping catchup sessions read only from their
+// own pinned cold block files via ReadSnapshotChunkForPin.
+func (e *Engine) PinSnapshotWithHandle(snapLSN uint64) (pinID uint64, actualSnapLSN uint64, blocks []cold.BlockFileInfo, unpin func(), err error) {
+	snap, err := e.PinCatchupSnapshotUpTo(snapLSN)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	return snap.PinID, snapLSN, snap.ColdBlocks, snap.Unpin, nil
+}
+
+func (e *Engine) computeColdBlockCRC32C(filename string, size int64, buf []byte) (uint32, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	var (
+		h   uint32
+		off int64
+	)
+	for off < size {
+		want := int64(len(buf))
+		if rem := size - off; rem < want {
+			want = rem
+		}
+		n, err := e.cold.ReadBlockChunk(filename, off, buf[:want])
+		if n > 0 {
+			h = crc32.Update(h, runSnapCRC32Table, buf[:n])
+			off += int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return 0, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if off != size {
+		return 0, fmt.Errorf("%w: short read checksumming cold block %q (%d/%d bytes)", cold.ErrCorruptData, filename, off, size)
+	}
+	return h, nil
+}
+
+func (e *Engine) releaseSnapshotPin(pinID uint64) {
+	e.snapPinMu.Lock()
+	pin, ok := e.snapPins[pinID]
+	if !ok {
+		e.snapPinMu.Unlock()
+		return
+	}
+	delete(e.snapPins, pinID)
+	pin.released = true
+	unpinWAL := pin.unpinWAL
+	pin.unpinWAL = nil
+	var fn func()
+	if pin.inFlight == 0 {
+		fn = pin.unpinCold
+		pin.unpinCold = nil
+	}
+	e.snapPinMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	if unpinWAL != nil {
+		unpinWAL()
+	}
+}
+
+func (e *Engine) releaseAllSnapshotPins() {
+	e.snapPinMu.Lock()
+	var unpins []func()
+	for id, pin := range e.snapPins {
+		delete(e.snapPins, id)
+		pin.released = true
+		if pin.inFlight == 0 && pin.unpinCold != nil {
+			unpins = append(unpins, pin.unpinCold)
+			pin.unpinCold = nil
+		}
+		if pin.unpinWAL != nil {
+			unpins = append(unpins, pin.unpinWAL)
+			pin.unpinWAL = nil
+		}
+	}
+	e.snapPinMu.Unlock()
+	for _, fn := range unpins {
+		fn()
+	}
+}
+
+// ReadSnapshotChunkForPin reads up to len(buf) bytes from filename at off
+// belonging to the exact active snapshot pin identified by pinID.  Unknown or
+// unpinned pinIDs and files outside pinID's pinned file set return an error.
+func (e *Engine) ReadSnapshotChunkForPin(pinID uint64, filename string, off int64, buf []byte) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("%w: negative offset %d", cold.ErrInvalidColdLoc, off)
+	}
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return 0, ErrEngineClosed
+	}
+	if e.cold == nil {
+		return 0, ErrColdNotConfigured
+	}
+
+	e.snapPinMu.Lock()
+	pin := e.snapPins[pinID]
+	if pin == nil || pin.released || pin.pending {
+		e.snapPinMu.Unlock()
+		return 0, fmt.Errorf("engine: snapshot pin %d is not active", pinID)
+	}
+	info, ok := pin.files[filename]
+	if !ok {
+		e.snapPinMu.Unlock()
+		return 0, fmt.Errorf("engine: file %q is not in snapshot pin %d", filename, pinID)
+	}
+	pin.inFlight++
+	e.snapPinMu.Unlock()
+
+	defer func() {
+		var fn func()
+		e.snapPinMu.Lock()
+		pin.inFlight--
+		if pin.released && pin.inFlight == 0 && pin.unpinCold != nil {
+			fn = pin.unpinCold
+			pin.unpinCold = nil
+		}
+		e.snapPinMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}()
+
+	if off >= info.Size {
+		return 0, io.EOF
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	want := int64(len(buf))
+	if rem := info.Size - off; rem < want {
+		want = rem
+	}
+	return e.cold.ReadBlockChunk(filename, off, buf[:want])
+}
+
+// readColdBlockChunk reads a raw chunk from a cold block file via the engine's
 // cold store (using its injected sys.FileStore).
-func (e *Engine) ReadColdBlockChunk(filename string, off int64, buf []byte) (int, error) {
+func (e *Engine) readColdBlockChunk(filename string, off int64, buf []byte) (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
@@ -2498,7 +2752,7 @@ func (e *Engine) ReadColdBlockChunk(filename string, off int64, buf []byte) (int
 	return e.cold.ReadBlockChunk(filename, off, buf)
 }
 
-const installInProgressMarker = "install.inprogress"
+const installInProgressMarker = installmarker.FileName
 
 func (e *Engine) installMarkerFS() sys.FileStore {
 	return e.coldFS
@@ -2509,67 +2763,14 @@ func (e *Engine) writeInstallMarker() error { return WriteInstallMarker(e.instal
 // WriteInstallMarker durably writes the install.inprogress marker into fs.  a
 // store with the marker reports NeedsCatchup until a catchup install removes it.
 func WriteInstallMarker(fs sys.FileStore) error {
-	if fs == nil {
-		return nil
-	}
-	existed, existErr := HasInstallMarker(fs)
-	if existErr != nil {
-		return fmt.Errorf("engine: check install marker before write (%w): %w", ErrInstallMarkerIndeterminate, existErr)
-	}
-	cleanup := func(op string, opErr error) error {
-		if existed {
-			return fmt.Errorf("engine: %s install marker (%w): %w", op, ErrInstallMarkerIndeterminate, opErr)
-		}
-		if rmErr := fs.Remove(installInProgressMarker); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return fmt.Errorf("engine: %s install marker (%w): %w (cleanup remove: %w)", op, ErrInstallMarkerIndeterminate, opErr, rmErr)
-		}
-		if syncErr := fs.SyncDir(); syncErr != nil {
-			return fmt.Errorf("engine: %s install marker (%w): %w (cleanup syncdir: %w)", op, ErrInstallMarkerIndeterminate, opErr, syncErr)
-		}
-		return fmt.Errorf("engine: %s install marker: %w", op, opErr)
-	}
-
-	f, err := fs.Open(installInProgressMarker)
-	if err != nil {
-		if existed {
-			return fmt.Errorf("engine: open install marker (%w): %w", ErrInstallMarkerIndeterminate, err)
-		}
-		return fmt.Errorf("engine: open install marker: %w", err)
-	}
-	if _, err := f.Pwrite([]byte("inprogress\n"), 0); err != nil {
-		_ = f.Close()
-		return cleanup("write", err)
-	}
-	if err := f.Fdatasync(); err != nil {
-		_ = f.Close()
-		return cleanup("sync", err)
-	}
-	if err := f.Close(); err != nil {
-		return cleanup("close", err)
-	}
-	if err := fs.SyncDir(); err != nil {
-		return cleanup("sync dir for", err)
-	}
-	return nil
+	return installmarker.Write(fs)
 }
 
 func (e *Engine) hasInstallMarker() (bool, error) { return HasInstallMarker(e.installMarkerFS()) }
 
 // HasInstallMarker reports whether fs has the install.inprogress marker.
 func HasInstallMarker(fs sys.FileStore) (bool, error) {
-	if fs == nil {
-		return false, nil
-	}
-	names, err := fs.List()
-	if err != nil {
-		return false, fmt.Errorf("engine: list dir for install marker: %w", err)
-	}
-	for _, name := range names {
-		if name == installInProgressMarker {
-			return true, nil
-		}
-	}
-	return false, nil
+	return installmarker.Has(fs)
 }
 
 // refuseRollbackLocked returns err for a bounded rebuild to maxLSN that it
@@ -2596,16 +2797,7 @@ func (e *Engine) removeInstallMarker() error { return RemoveInstallMarker(e.inst
 
 // RemoveInstallMarker durably removes the install.inprogress marker from fs.
 func RemoveInstallMarker(fs sys.FileStore) error {
-	if fs == nil {
-		return nil
-	}
-	if err := fs.Remove(installInProgressMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("engine: remove install marker: %w", err)
-	}
-	if err := fs.SyncDir(); err != nil {
-		return fmt.Errorf("engine: sync dir after removing install marker: %w", err)
-	}
-	return nil
+	return installmarker.Remove(fs)
 }
 
 // WipeColdAndAuxForInstall pauses background cold/aux flushes and maintenance,
@@ -2615,33 +2807,75 @@ func RemoveInstallMarker(fs sys.FileStore) error {
 // Background maintenance and WAL reclamation remain paused until
 // ResetFromColdSnapshot succeeds.
 func (e *Engine) WipeColdAndAuxForInstall() error {
+	e.wiping.Store(true)
+	defer e.wiping.Store(false)
+	e.unfenceMu.Lock()
 	e.snapshotInstalling.Store(true)
+	e.unfenceMu.Unlock()
+	sim.BuggifyYield("record.install.before_wipe")
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
-	e.lifecycleMu.LockAll()
-	defer e.lifecycleMu.UnlockAll()
 	if e.closed.Load() {
+		e.unfenceMu.Lock()
 		e.snapshotInstalling.Store(false)
+		e.unfenceMu.Unlock()
 		return ErrEngineClosed
 	}
+	// Re-assert snapshotInstalling under applyMu so concurrent Close/Abort
+	// cannot leave it cleared while we proceed.
+	e.unfenceMu.Lock()
+	e.snapshotInstalling.Store(true)
+	e.unfenceMu.Unlock()
 	if err := e.writeInstallMarker(); err != nil {
 		if errors.Is(err, ErrInstallMarkerIndeterminate) {
 			// the next process can find install.inprogress and erase the
 			// cold blocks.  keep the WAL until the marker is durable.
 			e.latchNeedsCatchupAndFence()
 		}
+		e.unfenceMu.Lock()
 		e.snapshotInstalling.Store(false)
+		e.unfenceMu.Unlock()
 		return err
 	}
 	e.latchNeedsCatchupAndFence()
+
+	// Acquire lifecycleMu.LockAll() ONLY long enough to drain in-flight
+	// operations and clear snapshot pins/watermarks, then release lifecycleMu
+	// BEFORE slow disk e.cold.Wipe(). Because wiping==true,
+	// snapshotInstalling==true, and fenced==true are already visible, any
+	// concurrent reader that passed the pre-RLock check immediately acquires
+	// RLock and fast-fails with ErrFenced instead of waiting out disk wipe.
+	// In-memory index/recentDeletes remain intact until ResetFromColdSnapshot
+	// (preserving recent delete tombstones and NeedsCatchup hot-tier semantics).
+	// e.applyMu remains held to serialize against Close, ResetFromColdSnapshot,
+	// AbortSnapshotInstall, ApplyReplicated, and RebuildFromWAL.
+	e.lifecycleMu.LockAll()
+	if e.closed.Load() {
+		e.lifecycleMu.UnlockAll()
+		e.unfenceMu.Lock()
+		e.snapshotInstalling.Store(false)
+		e.unfenceMu.Unlock()
+		return ErrEngineClosed
+	}
+	e.releaseAllSnapshotPins()
+	e.coldMaxFlushedLSN.Store(0)
+	e.committedLSN.Store(0)
+	e.appliedLSN.Store(0)
+	e.lifecycleMu.UnlockAll()
+
+	sim.BuggifyYield("record.install.during_wipe")
 	if e.cold != nil {
 		if err := e.cold.Wipe(); err != nil {
+			e.unfenceMu.Lock()
 			e.snapshotInstalling.Store(false)
+			e.unfenceMu.Unlock()
 			return err
 		}
 	}
-	e.coldMaxFlushedLSN.Store(0)
+	e.lifecycleMu.RLock(0)
 	e.releaseSharedWALForCatchup()
+	e.lifecycleMu.RUnlock(0)
+	e.broadcastCommitWaiters()
 	return nil
 }
 
@@ -2656,11 +2890,14 @@ func (e *Engine) AbortSnapshotInstall() {
 	e.lifecycleMu.LockAll()
 	defer e.lifecycleMu.UnlockAll()
 	if e.closed.Load() {
+		e.unfenceMu.Lock()
 		e.snapshotInstalling.Store(false)
+		e.unfenceMu.Unlock()
 		return
 	}
 	if e.snapshotInstalling.Load() || e.needsCatchup.Load() {
-		e.needsCatchup.Store(true)
+		e.latchNeedsCatchupAndFence()
+		e.releaseAllSnapshotPins()
 		if e.cold != nil {
 			if err := e.cold.Wipe(); err != nil {
 				slog.Error("statestore: failed to wipe cold store during aborted snapshot install",
@@ -2668,9 +2905,14 @@ func (e *Engine) AbortSnapshotInstall() {
 			}
 		}
 		e.coldMaxFlushedLSN.Store(0)
+		e.committedLSN.Store(0)
+		e.appliedLSN.Store(0)
 		e.releaseSharedWALForCatchup()
+		e.broadcastCommitWaiters()
 	}
+	e.unfenceMu.Lock()
 	e.snapshotInstalling.Store(false)
+	e.unfenceMu.Unlock()
 }
 
 // WriteColdBlockChunk writes a raw chunk of a cold block file during snapshot
@@ -2687,7 +2929,8 @@ func (e *Engine) WriteColdBlockChunk(filename string, off int64, data []byte) er
 	return e.cold.WriteBlockFile(filename, off, data)
 }
 
-// FinalizeColdBlock durably Fdatasyncs a transferred cold block file; the cold
+// FinalizeColdBlock durably Fdatasyncs a transferred cold block file without
+// verifying a caller-supplied checksum (legacy internal test helper); the cold
 // directory is synced once when ResetFromColdSnapshot reloads the snapshot.
 func (e *Engine) FinalizeColdBlock(filename string) error {
 	e.lifecycleMu.RLock(0)
@@ -2697,6 +2940,46 @@ func (e *Engine) FinalizeColdBlock(filename string) error {
 	}
 	if e.cold == nil {
 		return ErrColdNotConfigured
+	}
+	return e.cold.FinalizeBlockFile(filename)
+}
+
+// FinalizeColdBlockWithChecksum unconditionally verifies the Castagnoli CRC32C
+// of a transferred cold block file against expectedCRC32C (0 matches only
+// zero-byte files) and durably Fdatasyncs it.
+func (e *Engine) FinalizeColdBlockWithChecksum(filename string, expectedCRC32C uint32) error {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if e.cold == nil {
+		return ErrColdNotConfigured
+	}
+	var (
+		buf [64 << 10]byte
+		h   uint32
+		off int64
+	)
+	for {
+		n, err := e.cold.ReadBlockChunk(filename, off, buf[:])
+		if n > 0 {
+			h = crc32.Update(h, runSnapCRC32Table, buf[:n])
+			off += int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return fmt.Errorf("engine: checksum cold block %q: %w", filename, err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if h != expectedCRC32C {
+		_ = e.cold.RemoveBlockFile(filename)
+		return fmt.Errorf("%w: cold block %q checksum 0x%08x != expected 0x%08x", cold.ErrCorruptData, filename, h, expectedCRC32C)
 	}
 	return e.cold.FinalizeBlockFile(filename)
 }
@@ -2759,10 +3042,55 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	return nil
 }
 
+// verifyColdSnapshotCutLocked checks run snapshot cut invariants after cold
+// blocks are opened and strictly before RecShardReset is appended or the
+// install marker is removed.
+func (e *Engine) verifyColdSnapshotCutLocked(snapLSN, prefixHash uint64, stats cold.RecoverStats) error {
+	if snapLSN > 0 && prefixHash == 0 {
+		return fmt.Errorf("engine: shard %d snapshot reset at lsn %d missing PrefixHash: %w",
+			e.shardID, snapLSN, wal.ErrPrefixHashMismatch)
+	}
+	// Every file pinned by SnapshotBlocksUpTo is a sealed standard block or
+	// intact Jumbo block; uncommitted/truncated/corrupt/unsealed/orphan blocks
+	// indicate a corrupt or incomplete snapshot cut and must never pass install.
+	if stats.UncommittedOrFreeBlocks > 0 {
+		return fmt.Errorf("engine: installed cold snapshot contains %d corrupt or uncommitted block(s): %w",
+			stats.UncommittedOrFreeBlocks, cold.ErrCorruptData)
+	}
+	if stats.CorruptJumboBlocks > 0 || stats.OrphanJumboReclaimed > 0 {
+		return fmt.Errorf("engine: installed cold snapshot contains %d corrupt and %d orphan jumbo block(s): %w",
+			stats.CorruptJumboBlocks, stats.OrphanJumboReclaimed, cold.ErrCorruptData)
+	}
+	if stats.UnsealedBlocksScanned > 0 {
+		return fmt.Errorf("engine: installed cold snapshot contains %d unsealed block(s): %w",
+			stats.UnsealedBlocksScanned, cold.ErrCorruptData)
+	}
+	if snapLSN == 0 {
+		if flsn := e.coldMaxFlushedLSN.Load(); flsn > 0 {
+			return fmt.Errorf("engine: installed cold snapshot flushed lsn %d does not match snap lsn 0: %w", flsn, cold.ErrCorruptData)
+		}
+		if e.index != nil && e.index.Stats().LiveRuns > 0 {
+			return fmt.Errorf("engine: installed cold snapshot has %d live runs for snap lsn 0: %w", e.index.Stats().LiveRuns, cold.ErrCorruptData)
+		}
+		if stats.SealedBlocksScanned > 0 || stats.TombstonesCount > 0 {
+			return fmt.Errorf("engine: installed cold snapshot has %d sealed block(s) and %d tombstone(s) for snap lsn 0: %w",
+				stats.SealedBlocksScanned, stats.TombstonesCount, cold.ErrCorruptData)
+		}
+		return nil
+	}
+	if e.wal != nil && stats.LiveRunsCount > 0 && e.coldMaxFlushedLSN.Load() == 0 {
+		return fmt.Errorf("engine: installed cold snapshot at snap lsn %d has %d live runs with missing flushed LSN metadata: %w",
+			snapLSN, stats.LiveRunsCount, cold.ErrCorruptData)
+	}
+	return nil
+}
+
 // ResetFromColdSnapshot resets all in-memory hot state, reloads cold blocks
-// from disk, appends a durable RecShardReset(shardID, term, snapLSN,
-// prefixHash) to the WAL, removes the install-in-progress marker, and
-// repopulates RunIndex from the newly installed cold snapshot.
+// from disk, verifies the snapshot cut and prefix hash, appends a durable
+// RecShardReset(shardID, term, snapLSN, prefixHash) to the WAL, resets the
+// coordinator checkpoint, persists committed LSN, removes the install-in-progress
+// marker, and registers the WAL / clears needsCatchup only on install complete
+// (canonical N13 order proved by ShardInstall.tla).
 func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	e.broadcastCommitWaiters()
 	e.applyMu.Lock()
@@ -2772,6 +3100,14 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if !e.snapshotInstalling.Load() {
+		return fmt.Errorf("engine: reset from cold snapshot without active install")
+	}
+	if snapLSN > 0 && prefixHash == 0 {
+		return fmt.Errorf("engine: shard %d snapshot reset at lsn %d missing PrefixHash: %w",
+			e.shardID, snapLSN, wal.ErrPrefixHashMismatch)
+	}
+	e.releaseAllSnapshotPins()
 
 	e.recentDelMu.Lock()
 	prevRecentDeletes := e.recentDeletes.snapshot()
@@ -2782,7 +3118,10 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	}
 	e.coldMaxFlushedLSN.Store(0)
 
-	var coldFlushedLSN map[ulid.ULID]uint64
+	var (
+		coldFlushedLSN map[ulid.ULID]uint64
+		coldStats      cold.RecoverStats
+	)
 	if e.cold != nil {
 		var err error
 		// ResetFromColdSnapshot does not replay local WAL; it only passes
@@ -2790,10 +3129,26 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 		// entries with flushedLSN > snapLSN. Filter directly against snapLSN
 		// so a stale pre-reset local WAL durable LSN cannot drop catchup dedup
 		// entries and historical runs <= snapLSN do not populate the map.
-		coldFlushedLSN, _, err = e.recoverFromColdFiltered(true, snapLSN, 0)
+		coldFlushedLSN, _, coldStats, err = e.recoverFromColdFiltered(true, snapLSN, 0)
 		if err != nil {
+			_ = e.resetInMemoryStateAllLocked()
+			e.coldMaxFlushedLSN.Store(0)
+			e.committedLSN.Store(0)
+			e.appliedLSN.Store(0)
+			e.broadcastCommitWaiters()
 			return fmt.Errorf("engine: reload cold snapshot: %w", err)
 		}
+	}
+
+	// Step 1 (N13): Verify cut & snapshot LSN strictly BEFORE WAL reset or
+	// install-marker removal.
+	if err := e.verifyColdSnapshotCutLocked(snapLSN, prefixHash, coldStats); err != nil {
+		_ = e.resetInMemoryStateAllLocked()
+		e.coldMaxFlushedLSN.Store(0)
+		e.committedLSN.Store(0)
+		e.appliedLSN.Store(0)
+		e.broadcastCommitWaiters()
+		return err
 	}
 
 	// Preserve recent delete entries for runs that are not live in the newly
@@ -2823,45 +3178,85 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	// in the cold snapshot.
 	e.retainCatchupColdDedup(snapLSN, coldFlushedLSN)
 
+	// Protect the segment holding RecShardReset from reclamation during
+	// installation.  A failed install keeps install.inprogress on disk and
+	// releases the segment again so other shards are not pinned.
+	rollbackInstall := func() {
+		if e.walCoord != nil {
+			e.walForgottenForCatchup.Store(true)
+			e.walCoord.ForgetShard(e.shardID)
+		} else if e.wal != nil {
+			_ = e.wal.ForgetShard(e.shardID)
+		}
+		_ = e.resetInMemoryStateAllLocked()
+		e.coldMaxFlushedLSN.Store(0)
+		e.committedLSN.Store(0)
+		e.appliedLSN.Store(0)
+		e.broadcastCommitWaiters()
+	}
+
+	if e.walCoord != nil {
+		e.walCoord.UnforgetShard(e.shardID)
+	}
+
+	// Step 2 (N13): Append durable RecShardReset to the WAL.
+	if e.wal != nil {
+		if err := e.wal.AppendShardReset(e.shardID, term, snapLSN, prefixHash); err != nil {
+			rollbackInstall()
+			return fmt.Errorf("engine: append shard reset: %w", err)
+		}
+	}
+
+	// Step 3 (N13): Reset coordinator / WAL checkpoint after RecShardReset.
 	var resetCkpt uint64
 	if snapLSN > 0 {
 		resetCkpt = snapLSN + 1
 	}
 	if e.walCoord != nil {
-		// Re-register first if needsCatchup had released this shard's shared
-		// WAL floor via ForgetShard, then lower the coordinator checkpoint
-		// before AppendShardReset so a concurrent NodeWALCoordinator.Reclaim
-		// protects all post-snapshot records and cannot overwrite wal.ckpt back
-		// up to a stale pre-reset LSN.
-		e.reregisterSharedWALAfterCatchup()
 		e.walCoord.ResetShardCheckpoint(e.shardID, resetCkpt)
-	}
-	if e.wal != nil {
-		if err := e.wal.AppendShardReset(e.shardID, term, snapLSN, prefixHash); err != nil {
-			return fmt.Errorf("engine: append shard reset: %w", err)
-		}
-		if snapLSN > 0 {
-			if err := e.wal.PersistCommittedLSN(e.shardID, snapLSN); err != nil {
-				return fmt.Errorf("engine: persist reset commit point: %w", err)
-			}
+	} else if e.wal != nil {
+		if err := e.wal.SetCheckpoint(e.shardID, resetCkpt); err != nil {
+			rollbackInstall()
+			return fmt.Errorf("engine: set reset checkpoint: %w", err)
 		}
 	}
 
-	// Remove the crash marker only after cold reload, checkpoint reset, and
-	// durable RecShardReset have all succeeded.
+	// Step 4 (N13): Persist committed LSN.
+	if e.wal != nil && snapLSN > 0 {
+		if err := e.wal.PersistCommittedLSN(e.shardID, snapLSN); err != nil {
+			rollbackInstall()
+			return fmt.Errorf("engine: persist reset commit point: %w", err)
+		}
+	}
+
+	// Step 5 (N13): Remove the install marker ONLY after VerifyCut,
+	// RecShardReset, coordinator reset, and PersistCommittedLSN all succeed.
 	if err := e.removeInstallMarker(); err != nil {
+		rollbackInstall()
 		return err
 	}
 
+	// Step 6 (N13): Set watermarks, register WAL, and clear needsCatchup /
+	// snapshotInstalling ONLY at install complete (never clearing a shared-WAL
+	// halt).
 	e.term.Store(term)
 	e.committedLSN.Store(snapLSN)
 	e.appliedLSN.Store(snapLSN)
 	if snapLSN > 0 {
 		advanceAtomicMax(&e.coldMaxFlushedLSN, snapLSN)
 	}
+	if e.walCoord != nil {
+		e.walForgottenForCatchup.Store(false)
+		e.walCoord.RegisterShard(e.shardID)
+		e.walCoord.ResetShardCheckpoint(e.shardID, resetCkpt)
+	} else if e.wal != nil {
+		_ = e.wal.UnforgetShard(e.shardID)
+	}
+	e.unfenceMu.Lock()
 	e.needsCatchup.Store(false)
-	e.broadcastCommitWaiters()
 	e.snapshotInstalling.Store(false)
+	e.unfenceMu.Unlock()
+	e.broadcastCommitWaiters()
 	return nil
 }
 
@@ -3138,14 +3533,30 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 // SectionPending, SectionMailboxWaits, and inline SectionOrder) issue only a
 // single 4 KiB metadata Pread without reading the cold record body.
 func (e *Engine) LoadSections(ctx context.Context, id ulid.ULID, mask record.SectionMask) (record.RecordSections, error) {
+	if e.closed.Load() {
+		return record.RecordSections{}, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return record.RecordSections{}, ErrFenced
+	}
+	sim.BuggifyYield("record.read.before_lifecycle_rlock")
 	hint := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
 		return record.RecordSections{}, ErrEngineClosed
 	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return record.RecordSections{}, ErrFenced
+	}
 
 	for {
+		if e.closed.Load() {
+			return record.RecordSections{}, ErrEngineClosed
+		}
+		if e.wiping.Load() || e.snapshotInstalling.Load() {
+			return record.RecordSections{}, ErrFenced
+		}
 		sp, bi, ok := e.index.tryRLockSprig(id)
 		if !ok {
 			return record.RecordSections{}, ErrEngineClosed

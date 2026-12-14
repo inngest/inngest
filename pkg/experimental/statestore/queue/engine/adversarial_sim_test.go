@@ -250,6 +250,16 @@ func (w *simHookColdStore) AppendFIFO(
 	return hints, err
 }
 
+func (w *simHookColdStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uint64, error) {
+	w.mu.Lock()
+	fn := w.onBeforePinSnapshot
+	w.mu.Unlock()
+	if fn != nil {
+		fn(minSnapLSN)
+	}
+	return w.ODirectFIFOWheelStore.BeginPinSnapshot(minSnapLSN)
+}
+
 func (w *simHookColdStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {
 	w.mu.Lock()
 	fn := w.onBeforePinSnapshot

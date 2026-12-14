@@ -402,9 +402,9 @@ func (n *stuckNode) catchupFromPrimary(stuck *Engine) []ulid.ULID {
 		buf := make([]byte, blk.Size)
 		var off int64
 		for off < blk.Size {
-			k, rErr := src.ReadColdBlockChunk(blk.Filename, off, buf[off:])
+			k, rErr := src.readColdBlockChunk(blk.Filename, off, buf[off:])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				n.t.Fatalf("ReadColdBlockChunk %s: %v", blk.Filename, rErr)
+				n.t.Fatalf("readColdBlockChunk %s: %v", blk.Filename, rErr)
 			}
 			if k == 0 {
 				break

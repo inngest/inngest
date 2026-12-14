@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
 // TestPinSnapshotNeverPinsUnsealedActiveBlock verifies that
@@ -588,7 +589,7 @@ func TestSnapshotIncludesCheckpointPinnedPendingRecycleBlocks(t *testing.T) {
 
 // TestPhasedInstallKeepsMarkerUntilComplete verifies the two-phase
 // InstallPhasedColdStore contract: ReloadSnapshotFiles loads blocks/checkpoint
-// while preserving coldqueue.install.inprogress and NeedsCatchup()==true across
+// while preserving install.inprogress and NeedsCatchup()==true across
 // crashes, and CompleteSnapshotInstall durably removes the marker and clears
 // NeedsCatchup().
 func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
@@ -705,4 +706,128 @@ func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
 		t.Fatalf("after durable CompleteSnapshotInstall crash: HasInstallMarker=%v NeedsCatchup=%v, want false/false",
 			rx3.HasInstallMarker(), rx3.NeedsCatchup())
 	}
+}
+
+type cleanupErrFileStore struct {
+	sys.FileStore
+	removeErr  error
+	syncDirErr error
+}
+
+func (f *cleanupErrFileStore) Remove(name string) error {
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	return f.FileStore.Remove(name)
+}
+
+func (f *cleanupErrFileStore) SyncDir() error {
+	if f.syncDirErr != nil {
+		return f.syncDirErr
+	}
+	return f.FileStore.SyncDir()
+}
+
+func TestFinalizeSnapshotFileChecksumMismatchSurfacesCleanupErrors(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	baseFS := sim.NewSimFS(sim.NewRand(9021))
+	cfs := &cleanupErrFileStore{FileStore: baseFS}
+
+	st, err := Open(Options{FS: cfs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.WipeForInstall(); err != nil {
+		t.Fatalf("WipeForInstall: %v", err)
+	}
+	page := make([]byte, PageSize)
+	copy(page, "corrupt-block-bytes")
+	if err := st.WriteSnapshotChunk(blockFileName(1), 0, page); err != nil {
+		t.Fatalf("WriteSnapshotChunk: %v", err)
+	}
+
+	injectedRemove := errors.New("injected cold remove failure")
+	injectedSyncDir := errors.New("injected cold syncdir failure")
+	cfs.removeErr = injectedRemove
+	cfs.syncDirErr = injectedSyncDir
+
+	err = st.FinalizeSnapshotFile(blockFileName(1), 0xDEADBEEF)
+	if !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("expected ErrCorruptData, got %v", err)
+	}
+	if !errors.Is(err, injectedRemove) {
+		t.Fatalf("expected remove cleanup error to be surfaced, got %v", err)
+	}
+	if !errors.Is(err, injectedSyncDir) {
+		t.Fatalf("expected syncdir cleanup error to be surfaced, got %v", err)
+	}
+}
+
+func TestBeginFinishAbortPendingSnapshotPin(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	hfs := newHookFS(9022)
+	st, err := Open(Options{FS: hfs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := clk.NowMS()
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+		makeTestItem(1, PointerHashFromUint64(1), now+1, now, 1, 70<<10),
+	}); err != nil {
+		t.Fatalf("AppendFIFO: %v", err)
+	}
+
+	var sizeCalls atomic.Int32
+	hfs.mu.Lock()
+	hfs.onSize = func(_ string) error {
+		sizeCalls.Add(1)
+		return nil
+	}
+	hfs.mu.Unlock()
+
+	pinID, snapLSN, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot: %v", err)
+	}
+	if snapLSN == 0 {
+		t.Fatalf("expected non-zero snapLSN")
+	}
+	if calls := sizeCalls.Load(); calls != 0 {
+		t.Fatalf("BeginPinSnapshot must not stat/checksum block files, got %d Size calls", calls)
+	}
+
+	files, unpin, err := st.FinishPinSnapshot(pinID)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("expected pinned files")
+	}
+	if sizeCalls.Load() == 0 {
+		t.Fatalf("expected FinishPinSnapshot to stat/checksum pinned block files")
+	}
+	unpin()
+
+	// AbortPendingPin releases PinnedCount cleanly.
+	abortID, _, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot(abort): %v", err)
+	}
+	st.AbortPendingPin(abortID)
+	st.AbortPendingPin(abortID) // idempotent
+	if _, _, err := st.FinishPinSnapshot(abortID); !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("FinishPinSnapshot after AbortPendingPin = %v, want ErrSnapshotNotFound", err)
+	}
+	st.mu.Lock()
+	for id, meta := range st.blocks {
+		if meta.PinnedCount != 0 {
+			st.mu.Unlock()
+			t.Fatalf("block %d leaked PinnedCount=%d after AbortPendingPin", id, meta.PinnedCount)
+		}
+	}
+	st.mu.Unlock()
 }

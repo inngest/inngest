@@ -133,7 +133,7 @@ func copySnapshotToStore(t *testing.T, sender *ODirectFIFOWheelStore, pinID uint
 				t.Fatalf("ReadSnapshotChunkForPin(%s, %d): %v", f.Name, off, err)
 			}
 		}
-		if err := receiver.FinalizeSnapshotFile(f.Name); err != nil {
+		if err := receiver.FinalizeSnapshotFile(f.Name, f.Checksum); err != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", f.Name, err)
 		}
 	}

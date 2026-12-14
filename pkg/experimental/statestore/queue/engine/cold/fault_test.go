@@ -620,7 +620,7 @@ func TestInstallMarkerDoubleCrash(t *testing.T) {
 			}
 			off += int64(n)
 		}
-		if err := s3.FinalizeSnapshotFile(sf.Name); err != nil {
+		if err := s3.FinalizeSnapshotFile(sf.Name, sf.Checksum); err != nil {
 			t.Fatalf("FinalizeSnapshotFile: %v", err)
 		}
 	}

@@ -925,7 +925,7 @@ func (h *detHarness) snapshot(n *detNode) {
 	}
 	for _, blk := range snap.ColdBlocks {
 		name := blk.Filename
-		if err := copyFile(blk.Size, func(off int64, b []byte) (int, error) { return src.ReadColdBlockChunk(name, off, b) },
+		if err := copyFile(blk.Size, func(off int64, b []byte) (int, error) { return src.readColdBlockChunk(name, off, b) },
 			func(off int64, b []byte) error { return fresh.WriteColdBlockChunk(name, off, b) }); err != nil {
 			h.fail("copy cold block %s: %v", name, err)
 		}

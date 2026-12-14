@@ -4,23 +4,91 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
+	"os"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
+var snapshotCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+func crc32cColdFile(ioPool *sys.IOPool, f sys.File, size int64, buf []byte) (uint32, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	var (
+		h   uint32
+		off int64
+	)
+	for off < size {
+		want := int64(len(buf))
+		if rem := size - off; rem < want {
+			want = rem
+		}
+		n, err := ioPool.Pread(f, buf[:want], off)
+		if n > 0 {
+			h = crc32.Update(h, snapshotCRC32CTable, buf[:n])
+			off += int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return 0, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if off != size {
+		return 0, fmt.Errorf("%w: short read checksumming cold block (%d/%d bytes)", ErrCorruptData, off, size)
+	}
+	return h, nil
+}
+
 // ErrInstallMarkerIndeterminate is wrapped by WriteInstallMarker and
 // WriteQuarantineMarker when the marker's on-disk presence cannot be ruled out
-// after a failure (listing failed before open, the marker already existed
-// before a failed rewrite, or cleanup removal / SyncDir failed after a failed
-// write/fdatasync/close/syncdir). Callers must keep the shard fenced in
-// NeedsCatchup without releasing its shared WAL floor until a clean snapshot
-// install or durable marker write resolves the state.
-var ErrInstallMarkerIndeterminate = errors.New("coldqueue: install marker state indeterminate")
+// after a failure. Aliases installmarker.ErrIndeterminate so callers checking
+// either sentinel match.
+var ErrInstallMarkerIndeterminate = installmarker.ErrIndeterminate
+
+type ioPoolFileStore struct {
+	fs sys.FileStore
+	io *sys.IOPool
+}
+
+func (s ioPoolFileStore) Open(name string) (sys.File, error) {
+	f, err := s.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return ioPoolFile{File: f, io: s.io}, nil
+}
+
+func (s ioPoolFileStore) Remove(name string) error             { return s.fs.Remove(name) }
+func (s ioPoolFileStore) Rename(oldName, newName string) error { return s.fs.Rename(oldName, newName) }
+func (s ioPoolFileStore) List() ([]string, error)              { return s.fs.List() }
+func (s ioPoolFileStore) SyncDir() error                       { return s.io.SyncDir(s.fs) }
+
+type ioPoolFile struct {
+	sys.File
+	io *sys.IOPool
+}
+
+func (f ioPoolFile) Pread(p []byte, off int64) (int, error)  { return f.io.Pread(f.File, p, off) }
+func (f ioPoolFile) Pwrite(p []byte, off int64) (int, error) { return f.io.Pwrite(f.File, p, off) }
+func (f ioPoolFile) Fdatasync() error                        { return f.io.Fdatasync(f.File) }
+func (f ioPoolFile) Truncate(size int64) error               { return f.io.Truncate(f.File, size) }
+
+func (s *ODirectFIFOWheelStore) markerFS() sys.FileStore {
+	return ioPoolFileStore{fs: s.fs, io: s.io}
+}
 
 // SnapshotEngineTag returns the coldqueue catchup snapshot format identifier.
 func (s *ODirectFIFOWheelStore) SnapshotEngineTag() string {
@@ -36,16 +104,31 @@ func (s *ODirectFIFOWheelStore) NeedsCatchup() bool {
 	return s.needsCatchup
 }
 
-// HasInstallMarker reports whether coldqueue.install.inprogress currently
-// exists in the store's FileStore.
+// HasInstallMarker reports whether install.inprogress currently exists in the
+// store's FileStore.
 func (s *ODirectFIFOWheelStore) HasInstallMarker() bool {
-	return s.fileExists(InstallMarkerFile)
+	marked, err := installmarker.Has(s.fs)
+	return err == nil && marked
+}
+
+// HasInstallMarkerErr reports whether install.inprogress currently exists in
+// the store's FileStore, surfacing any directory listing error.
+func (s *ODirectFIFOWheelStore) HasInstallMarkerErr() (bool, error) {
+	return installmarker.Has(s.fs)
 }
 
 // HasQuarantineMarker reports whether coldqueue.quarantine.inprogress currently
 // exists in the store's FileStore.
 func (s *ODirectFIFOWheelStore) HasQuarantineMarker() bool {
-	return s.fileExists(QuarantineMarkerFile)
+	marked, err := installmarker.HasNamed(s.fs, QuarantineMarkerFile)
+	return err == nil && marked
+}
+
+// HasQuarantineMarkerErr reports whether coldqueue.quarantine.inprogress
+// currently exists in the store's FileStore, surfacing any directory listing
+// error.
+func (s *ODirectFIFOWheelStore) HasQuarantineMarkerErr() (bool, error) {
+	return installmarker.HasNamed(s.fs, QuarantineMarkerFile)
 }
 
 // HasBlockFiles reports whether any qblk-*.dat block file currently exists in
@@ -63,11 +146,11 @@ func (s *ODirectFIFOWheelStore) HasBlockFiles() (bool, error) {
 	return false, nil
 }
 
-// WriteInstallMarker durably writes coldqueue.install.inprogress (Fdatasync +
-// SyncDir) and marks NeedsCatchup() == true so any crash before
-// ResetFromSnapshot finishes is detected on reopen.
+// WriteInstallMarker durably writes install.inprogress (Fdatasync + SyncDir)
+// and marks NeedsCatchup() == true so any crash before ResetFromSnapshot
+// finishes is detected on reopen.
 func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
-	return s.writeMarker(InstallMarkerFile, "install")
+	return s.writeMarker(InstallMarkerFile)
 }
 
 // WriteQuarantineMarker durably writes coldqueue.quarantine.inprogress
@@ -75,12 +158,11 @@ func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
 // quarantining cold blocks and quarantining ColdIndex unconditionally finishes
 // quarantine on reopen without false-quarantining mid-snapshot installs.
 func (s *ODirectFIFOWheelStore) WriteQuarantineMarker() error {
-	return s.writeMarker(QuarantineMarkerFile, "quarantine")
+	return s.writeMarker(QuarantineMarkerFile)
 }
 
 // RemoveQuarantineMarker durably removes coldqueue.quarantine.inprogress (with
-// SyncDir) while leaving NeedsCatchup() and coldqueue.install.inprogress
-// intact.
+// SyncDir) while leaving NeedsCatchup() and install.inprogress intact.
 func (s *ODirectFIFOWheelStore) RemoveQuarantineMarker() error {
 	s.mu.Lock()
 	if s.closed {
@@ -90,22 +172,15 @@ func (s *ODirectFIFOWheelStore) RemoveQuarantineMarker() error {
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	rmErr := removeFileIgnoreNotExist(s.fs, QuarantineMarkerFile)
-	var syncErr error
-	if rmErr == nil {
-		syncErr = s.io.SyncDir(s.fs)
-	}
+	err := installmarker.RemoveNamed(s.markerFS(), QuarantineMarkerFile)
 
 	s.mu.Lock()
 	s.endOffLockIOLocked()
 	closed := s.closed
 	s.mu.Unlock()
 
-	if rmErr != nil {
-		return fmt.Errorf("coldqueue: remove quarantine marker: %w", rmErr)
-	}
-	if syncErr != nil {
-		return fmt.Errorf("coldqueue: syncdir after removing quarantine marker: %w", syncErr)
+	if err != nil {
+		return fmt.Errorf("coldqueue: remove quarantine marker: %w", err)
 	}
 	if closed {
 		return ErrStoreClosed
@@ -113,7 +188,7 @@ func (s *ODirectFIFOWheelStore) RemoveQuarantineMarker() error {
 	return nil
 }
 
-func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
+func (s *ODirectFIFOWheelStore) writeMarker(fileName string) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -122,7 +197,7 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	err := s.writeMarkerFile(fileName, kind)
+	err := installmarker.WriteNamed(s.markerFS(), fileName)
 
 	s.mu.Lock()
 	s.endOffLockIOLocked()
@@ -142,70 +217,17 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
 	return nil
 }
 
-func (s *ODirectFIFOWheelStore) writeMarkerFile(fileName, kind string) error {
-	names, listErr := s.fs.List()
-	if listErr != nil {
-		return fmt.Errorf("coldqueue: list dir before %s marker (%w): %w", kind, ErrInstallMarkerIndeterminate, listErr)
-	}
-	existed := false
-	for _, n := range names {
-		if n == fileName {
-			existed = true
-			break
-		}
-	}
-	cleanup := func(op string, opErr error) error {
-		if existed {
-			return fmt.Errorf("coldqueue: %s %s marker (%w): %w", op, kind, ErrInstallMarkerIndeterminate, opErr)
-		}
-		if rmErr := removeFileIgnoreNotExist(s.fs, fileName); rmErr != nil {
-			return fmt.Errorf("coldqueue: %s %s marker (%w): %w (cleanup remove: %w)", op, kind, ErrInstallMarkerIndeterminate, opErr, rmErr)
-		}
-		if syncErr := s.io.SyncDir(s.fs); syncErr != nil {
-			return fmt.Errorf("coldqueue: %s %s marker (%w): %w (cleanup syncdir: %w)", op, kind, ErrInstallMarkerIndeterminate, opErr, syncErr)
-		}
-		return fmt.Errorf("coldqueue: %s %s marker: %w", op, kind, opErr)
-	}
-
-	f, err := s.fs.Open(fileName)
-	if err != nil {
-		if existed {
-			return fmt.Errorf("coldqueue: open %s marker (%w): %w", kind, ErrInstallMarkerIndeterminate, err)
-		}
-		return fmt.Errorf("coldqueue: open %s marker: %w", kind, err)
-	}
-	page := encodeInstallMarkerPage()
-	if err := s.pwriteFull(f, page[:], 0); err != nil {
-		_ = f.Close()
-		return cleanup("write", err)
-	}
-	if err := s.io.Fdatasync(f); err != nil {
-		_ = f.Close()
-		return cleanup("fdatasync", err)
-	}
-	if err := f.Close(); err != nil {
-		return cleanup("close", err)
-	}
-	if err := s.io.SyncDir(s.fs); err != nil {
-		return cleanup("syncdir", err)
-	}
-	return nil
-}
-
-// PinSnapshotWithHandle flushes all buffered slabs/pages, seals active blocks
-// so pinned files remain immutable under concurrent writes, pins every live
-// block with a unique pinID, and returns their SnapshotFile descriptors along
-// with an idempotent unpin function.
-func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+// BeginPinSnapshot flushes all buffered slabs/pages, seals active blocks so
+// pinned files remain immutable under concurrent writes, pins every live
+// immutable block under a unique pinID, and returns immediately WITHOUT reading
+// or CRC32C-checksumming any block files. Callers holding outer locks (such as
+// coldGateMu and RuntimeReclaim) release those locks and then call
+// FinishPinSnapshot(pinID) off-lock (or AbortPendingPin(pinID) on error).
+func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uint64, error) {
 	s.mu.Lock()
-	muLocked := true
-	defer func() {
-		if muLocked {
-			s.mu.Unlock()
-		}
-	}()
+	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
-		return 0, 0, nil, nil, err
+		return 0, 0, err
 	}
 
 	flushAndSealLocked := func() error {
@@ -304,7 +326,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	}
 
 	if err := flushAndSealLocked(); err != nil {
-		return 0, 0, nil, nil, err
+		return 0, 0, err
 	}
 
 	// Strictly validate minSnapLSN against durable persisted LSN BEFORE writing any
@@ -312,7 +334,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	// Payload checkpoint's CheckpointLSN or inflate above maxPersistedLSN.
 	actualSnapLSN, hasPayloadCkpt := computeSnapLSNLocked()
 	if minSnapLSN > 0 && actualSnapLSN < minSnapLSN {
-		return 0, 0, nil, nil, fmt.Errorf("%w: minSnapLSN=%d > actualSnapLSN=%d", ErrSnapshotTooNew, minSnapLSN, actualSnapLSN)
+		return 0, 0, fmt.Errorf("%w: minSnapLSN=%d > actualSnapLSN=%d", ErrSnapshotTooNew, minSnapLSN, actualSnapLSN)
 	}
 
 	// 4. In pure standalone coldqueue usage (no vshard has a caller-owned hot
@@ -367,21 +389,21 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 				PersistedCommitLSN: s.maxPersistedLSN,
 			}
 			if err := s.writeCheckpointLocked(context.Background(), vs, metaOnly); err != nil {
-				return 0, 0, nil, nil, err
+				return 0, 0, err
 			}
 		}
 		if len(ckptVShards) > 0 {
 			// writeCheckpointLocked yields outside s.mu; re-check open state and seal any
 			// concurrent writers that appeared during the yield.
 			if err := s.checkOpenLocked(); err != nil {
-				return 0, 0, nil, nil, err
+				return 0, 0, err
 			}
 			if err := flushAndSealLocked(); err != nil {
-				return 0, 0, nil, nil, err
+				return 0, 0, err
 			}
 			actualSnapLSN, _ = computeSnapLSNLocked()
 			if minSnapLSN > 0 && actualSnapLSN < minSnapLSN {
-				return 0, 0, nil, nil, fmt.Errorf("%w: minSnapLSN=%d > actualSnapLSN=%d", ErrSnapshotTooNew, minSnapLSN, actualSnapLSN)
+				return 0, 0, fmt.Errorf("%w: minSnapLSN=%d > actualSnapLSN=%d", ErrSnapshotTooNew, minSnapLSN, actualSnapLSN)
 			}
 		}
 	}
@@ -390,13 +412,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	// block still pinned by the selected durable 0x13 checkpoint. Never pin a
 	// concurrently opened unsealed BlockStateActive block whose bytes/size are
 	// still being mutated by an active writer.
-	type snapMeta struct {
-		blockID    uint32
-		blockType  BlockType
-		blockEpoch uint64
-		meta       *BlockMeta
-	}
-	var live []snapMeta
+	var live []pendingSnapBlock
 	var pinnedIDs []uint32
 	for id, meta := range s.blocks {
 		isSealed := meta.State == BlockStateSealed
@@ -406,7 +422,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 		}
 		meta.PinnedCount++
 		pinnedIDs = append(pinnedIDs, id)
-		live = append(live, snapMeta{
+		live = append(live, pendingSnapBlock{
 			blockID:    id,
 			blockType:  meta.BlockType,
 			blockEpoch: meta.BlockEpoch,
@@ -415,31 +431,55 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	}
 	pinID := s.nextPinID
 	s.nextPinID++
-	pinGen := s.resetGen
+	if s.pendingPins == nil {
+		s.pendingPins = make(map[uint64]*pendingSnapshotPin)
+	}
+	s.pendingPins[pinID] = &pendingSnapshotPin{
+		pinID:     pinID,
+		pinGen:    s.resetGen,
+		live:      live,
+		pinnedIDs: pinnedIDs,
+	}
+	return pinID, actualSnapLSN, nil
+}
+
+// FinishPinSnapshot stats and CRC32C-checksums every block pinned by
+// BeginPinSnapshot(pinID) outside s.mu, promotes pinID into s.pins, and returns
+// the SnapshotFile descriptors along with an idempotent unpin function.
+func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile, func(), error) {
+	s.mu.Lock()
+	pending, ok := s.pendingPins[pinID]
+	if ok {
+		delete(s.pendingPins, pinID)
+	}
+	if err := s.checkOpenLocked(); err != nil {
+		if ok {
+			s.unpinPendingBlocksLocked(pending)
+		}
+		s.mu.Unlock()
+		return nil, nil, err
+	}
+	if !ok {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: pending pin %d", ErrSnapshotNotFound, pinID)
+	}
+	if s.resetGen != pending.pinGen {
+		s.mu.Unlock()
+		return nil, nil, ErrNeedsCatchup
+	}
 	s.beginOffLockIOLocked()
-	muLocked = false
 	s.mu.Unlock()
 
+	live := pending.live
 	sort.Slice(live, func(i, j int) bool { return live[i].blockID < live[j].blockID })
 
-	unpinLiveLocked := func() {
-		if s.resetGen != pinGen {
-			return
-		}
-		for _, ent := range live {
-			if cur, ok := s.blocks[ent.blockID]; ok && cur == ent.meta {
-				if cur.PinnedCount > 0 {
-					cur.PinnedCount--
-				}
-				s.maybeRecycleDeferredLocked(cur)
-			}
-		}
-	}
-
-	// 6. Stat each pinned block file outside s.mu.
+	// Stat and checksum each pinned block file completely outside s.mu.
 	files := make([]SnapshotFile, 0, len(live))
 	fileMap := make(map[string]SnapshotFile, len(live))
-	var statErr error
+	var (
+		statErr error
+		crcBuf  [64 << 10]byte
+	)
 	for _, ent := range live {
 		h, err := s.acquireHandle(ent.blockID)
 		if err != nil {
@@ -447,14 +487,19 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			break
 		}
 		sz, err := h.file.Size()
+		var crcVal uint32
+		if err == nil {
+			crcVal, err = crc32cColdFile(s.io, h.file, sz, crcBuf[:])
+		}
 		s.releaseHandle(h)
 		if err != nil {
-			statErr = fmt.Errorf("coldqueue: stat pinned block %d: %w", ent.blockID, err)
+			statErr = fmt.Errorf("coldqueue: stat/checksum pinned block %d: %w", ent.blockID, err)
 			break
 		}
 		sf := SnapshotFile{
 			Name:       blockFileName(ent.blockID),
 			Size:       sz,
+			Checksum:   crcVal,
 			BlockID:    ent.blockID,
 			BlockType:  ent.blockType,
 			BlockEpoch: ent.blockEpoch,
@@ -466,23 +511,23 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 	s.mu.Lock()
 	s.endOffLockIOLocked()
 	if statErr != nil {
-		unpinLiveLocked()
+		s.unpinPendingBlocksLocked(pending)
 		s.mu.Unlock()
-		return 0, 0, nil, nil, statErr
+		return nil, nil, statErr
 	}
 	if err := s.checkOpenLocked(); err != nil {
-		unpinLiveLocked()
+		s.unpinPendingBlocksLocked(pending)
 		s.mu.Unlock()
-		return 0, 0, nil, nil, err
+		return nil, nil, err
 	}
-	if s.resetGen != pinGen {
+	if s.resetGen != pending.pinGen {
 		s.mu.Unlock()
-		return 0, 0, nil, nil, ErrNeedsCatchup
+		return nil, nil, ErrNeedsCatchup
 	}
 	s.pins[pinID] = &snapshotPin{
 		pinID:    pinID,
 		files:    fileMap,
-		blockIDs: pinnedIDs,
+		blockIDs: pending.pinnedIDs,
 	}
 	s.mu.Unlock()
 
@@ -491,6 +536,49 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 		once.Do(func() {
 			s.releasePin(pinID)
 		})
+	}
+	return files, unpin, nil
+}
+
+// AbortPendingPin releases the pinned block counts for an unfinished pin
+// created by BeginPinSnapshot. Safe and idempotent to call on unknown pinIDs.
+func (s *ODirectFIFOWheelStore) AbortPendingPin(pinID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending, ok := s.pendingPins[pinID]
+	if !ok {
+		return
+	}
+	delete(s.pendingPins, pinID)
+	s.unpinPendingBlocksLocked(pending)
+}
+
+func (s *ODirectFIFOWheelStore) unpinPendingBlocksLocked(pending *pendingSnapshotPin) {
+	if s.resetGen != pending.pinGen {
+		return
+	}
+	for _, ent := range pending.live {
+		if cur, ok := s.blocks[ent.blockID]; ok && cur == ent.meta {
+			if cur.PinnedCount > 0 {
+				cur.PinnedCount--
+			}
+			s.maybeRecycleDeferredLocked(cur)
+		}
+	}
+}
+
+// PinSnapshotWithHandle flushes all buffered slabs/pages, seals active blocks
+// so pinned files remain immutable under concurrent writes, pins every live
+// block with a unique pinID, and returns their SnapshotFile descriptors along
+// with an idempotent unpin function.
+func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	pinID, actualSnapLSN, err := s.BeginPinSnapshot(minSnapLSN)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	files, unpin, err := s.FinishPinSnapshot(pinID)
+	if err != nil {
+		return 0, 0, nil, nil, err
 	}
 	return pinID, actualSnapLSN, files, unpin, nil
 }
@@ -710,9 +798,12 @@ func (s *ODirectFIFOWheelStore) WriteSnapshotChunk(name string, off int64, data 
 	return nil
 }
 
-// FinalizeSnapshotFile durably Fdatasyncs block file name (creating it if it is
-// a zero-byte file that received no WriteSnapshotChunk calls) and calls SyncDir.
-func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string) error {
+// FinalizeSnapshotFile unconditionally verifies the Castagnoli CRC32C of block
+// file name against expectedChecksum (removing corrupt files before syncing;
+// expectedChecksum == 0 matches only zero-byte files), durably Fdatasyncs the
+// file (creating it if it is a zero-byte file that received no
+// WriteSnapshotChunk calls), and calls SyncDir.
+func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string, expectedChecksum uint32) error {
 	blockID, ok := parseBlockFileName(name)
 	if !ok {
 		return fmt.Errorf("%w: invalid snapshot filename %q", ErrInvalidArg, name)
@@ -735,6 +826,32 @@ func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string) error {
 	if err != nil {
 		return err
 	}
+	sz, szErr := h.file.Size()
+	if szErr != nil {
+		s.releaseHandle(h)
+		return szErr
+	}
+	var crcBuf [64 << 10]byte
+	gotCRC, crcErr := crc32cColdFile(s.io, h.file, sz, crcBuf[:])
+	if crcErr != nil {
+		s.releaseHandle(h)
+		return crcErr
+	}
+	if gotCRC != expectedChecksum {
+		s.releaseHandle(h)
+		s.evictHandle(blockID)
+		mismatchErr := fmt.Errorf("%w: snapshot block %q CRC mismatch (got 0x%08x, want 0x%08x)",
+			ErrCorruptData, name, gotCRC, expectedChecksum)
+		var errs []error
+		errs = append(errs, mismatchErr)
+		if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("coldqueue: remove corrupt snapshot block %q: %w", name, rmErr))
+		}
+		if syncErr := s.io.SyncDir(s.fs); syncErr != nil && !errors.Is(syncErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("coldqueue: syncdir after corrupt snapshot block %q: %w", name, syncErr))
+		}
+		return errors.Join(errs...)
+	}
 	if err := s.io.Fdatasync(h.file); err != nil {
 		s.releaseHandle(h)
 		return err
@@ -744,14 +861,18 @@ func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string) error {
 }
 
 // ReloadSnapshotFiles recovers all installed snapshot block files into memory
-// while keeping coldqueue.install.inprogress on disk and NeedsCatchup() == true
-// until CompleteSnapshotInstall is called after dependent WAL reset metadata
-// has durably committed.
+// while keeping install.inprogress on disk and NeedsCatchup() == true until
+// CompleteSnapshotInstall is called after dependent WAL reset metadata has
+// durably committed.
 func (s *ODirectFIFOWheelStore) ReloadSnapshotFiles(ctx context.Context) error {
 	if err := s.recoverInternal(ctx, true); err != nil {
 		return err
 	}
-	if s.fileExists(InstallMarkerFile) {
+	marked, err := installmarker.Has(s.fs)
+	if err != nil {
+		return fmt.Errorf("coldqueue: check install marker after reload: %w", err)
+	}
+	if marked {
 		s.mu.Lock()
 		s.needsCatchup = true
 		s.mu.Unlock()
@@ -759,10 +880,10 @@ func (s *ODirectFIFOWheelStore) ReloadSnapshotFiles(ctx context.Context) error {
 	return nil
 }
 
-// CompleteSnapshotInstall durably removes coldqueue.install.inprogress (with
-// SyncDir) and clears NeedsCatchup() so the store resumes serving traffic.
-// Callers must invoke this ONLY AFTER ReloadSnapshotFiles and any dependent
-// WAL reset metadata (e.g. AppendShardReset + PersistCommittedLSN) succeed.
+// CompleteSnapshotInstall durably removes install.inprogress (with SyncDir) and
+// clears NeedsCatchup() so the store resumes serving traffic. Callers must
+// invoke this ONLY AFTER ReloadSnapshotFiles and any dependent WAL reset
+// metadata (e.g. AppendShardReset + PersistCommittedLSN) succeed.
 func (s *ODirectFIFOWheelStore) CompleteSnapshotInstall() error {
 	s.mu.Lock()
 	if s.closed {
@@ -772,21 +893,13 @@ func (s *ODirectFIFOWheelStore) CompleteSnapshotInstall() error {
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	rmErr := removeFileIgnoreNotExist(s.fs, InstallMarkerFile)
-	var syncErr error
-	if rmErr == nil {
-		syncErr = s.io.SyncDir(s.fs)
-	}
+	err := installmarker.Remove(s.markerFS())
 
 	s.mu.Lock()
 	s.endOffLockIOLocked()
-	if rmErr != nil {
+	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("coldqueue: remove install marker: %w", rmErr)
-	}
-	if syncErr != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("coldqueue: syncdir after removing install marker: %w", syncErr)
+		return fmt.Errorf("coldqueue: complete snapshot install: %w", err)
 	}
 	if s.closed {
 		s.mu.Unlock()
@@ -808,7 +921,7 @@ func (s *ODirectFIFOWheelStore) ResetFromSnapshot(ctx context.Context) error {
 }
 
 // AbortSnapshotInstall cleans up any partially installed block files while
-// keeping coldqueue.install.inprogress durable and NeedsCatchup() == true.
+// keeping install.inprogress durable and NeedsCatchup() == true.
 func (s *ODirectFIFOWheelStore) AbortSnapshotInstall() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -844,9 +957,8 @@ func (s *ODirectFIFOWheelStore) AbortSnapshotInstall() error {
 }
 
 // Quarantine closes all open block handles, moves ONLY local qblk-*.dat files
-// into sys.QuarantineDir (leaving coldqueue.install.inprogress and
-// coldqueue.lock untouched), resets in-memory state, and leaves
-// NeedsCatchup() == true.
+// into sys.QuarantineDir (leaving install.inprogress and coldqueue.lock
+// untouched), resets in-memory state, and leaves NeedsCatchup() == true.
 func (s *ODirectFIFOWheelStore) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

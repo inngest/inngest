@@ -368,7 +368,7 @@ func TestQueueShardPinSnapshotValidationAndCatchupInstall(t *testing.T) {
 			}
 			off += int64(n)
 		}
-		if err := follower.FinalizeSnapshotFile(f.Family, f.Name); err != nil {
+		if err := follower.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum); err != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", f.Name, err)
 		}
 	}

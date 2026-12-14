@@ -860,10 +860,11 @@ func (f *fakeColdQueueStore) Recover(_ context.Context) error {
 	}
 	return nil
 }
-func (f *fakeColdQueueStore) SnapshotEngineTag() string { return coldqueue.SnapshotEngineTagODirect }
-func (f *fakeColdQueueStore) NeedsCatchup() bool        { return false }
-func (f *fakeColdQueueStore) HasInstallMarker() bool    { return false }
-func (f *fakeColdQueueStore) WriteInstallMarker() error { return nil }
+func (f *fakeColdQueueStore) SnapshotEngineTag() string           { return coldqueue.SnapshotEngineTagODirect }
+func (f *fakeColdQueueStore) NeedsCatchup() bool                  { return false }
+func (f *fakeColdQueueStore) HasInstallMarker() bool              { return false }
+func (f *fakeColdQueueStore) HasInstallMarkerErr() (bool, error)  { return false, nil }
+func (f *fakeColdQueueStore) WriteInstallMarker() error           { return nil }
 func (f *fakeColdQueueStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {
 	return 1, minSnapLSN, nil, func() {}, nil
 }
@@ -872,7 +873,7 @@ func (f *fakeColdQueueStore) ReadSnapshotChunkForPin(_ uint64, _ string, _ int64
 }
 func (f *fakeColdQueueStore) WipeForInstall() error                                { return nil }
 func (f *fakeColdQueueStore) WriteSnapshotChunk(_ string, _ int64, _ []byte) error { return nil }
-func (f *fakeColdQueueStore) FinalizeSnapshotFile(_ string) error                  { return nil }
+func (f *fakeColdQueueStore) FinalizeSnapshotFile(_ string, _ uint32) error        { return nil }
 func (f *fakeColdQueueStore) ResetFromSnapshot(_ context.Context) error            { return nil }
 func (f *fakeColdQueueStore) AbortSnapshotInstall() error                          { return nil }
 func (f *fakeColdQueueStore) Stats() coldqueue.StoreStats {

@@ -280,6 +280,26 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 	return nil
 }
 
+// RemoveBlockFile evicts any cached handle for filename and deletes the block
+// file from the cold store (used to discard a corrupt staged snapshot block
+// before exposing it).
+func (s *Store) RemoveBlockFile(filename string) error {
+	blockID, ok := parseBlockFileName(filename)
+	if !ok {
+		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
+	}
+	if err := s.beginOp(); err != nil {
+		return err
+	}
+	defer s.endOp()
+
+	s.evictHandle(blockID)
+	if err := s.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.io.SyncDir(s.fs)
+}
+
 // SyncColdDir durably syncs the cold block directory once so newly created or
 // finalized snapshot block files survive power loss.
 func (s *Store) SyncColdDir() error {

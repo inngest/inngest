@@ -515,8 +515,15 @@ type Engine struct {
 	// install (including crash recovery of install.inprogress) until catchup
 	// completes.
 	snapshotInstalling     atomic.Bool
+	wiping                 atomic.Bool
 	needsCatchup           atomic.Bool
 	walForgottenForCatchup atomic.Bool
+
+	// Active pinned catchup snapshots keyed by monotonic pinID so overlapping
+	// catchup sessions read only from their own pinned cold block files.
+	snapPinMu   sync.Mutex
+	nextSnapPin uint64
+	snapPins    map[uint64]*runSnapshotPin
 	// coldCloseMu is a leaf lock protecting the cold store pointer between
 	// signalColdClosing (before stopMaintenance) and AbandonAfterCrash's detach.
 	coldCloseMu sync.Mutex
@@ -1282,6 +1289,7 @@ func (e *Engine) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
+	e.releaseAllSnapshotPins()
 	e.pendingReplicated = nil
 	e.pendingMinLSN.Store(0)
 	e.broadcastCommitWaiters()
@@ -1354,9 +1362,12 @@ func (e *Engine) AbandonAfterCrash() {
 
 // ResourceStats implements sys.ConservationReporter for exact leak detection.
 func (e *Engine) ResourceStats() sys.ResourceStats {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
+		return sys.ResourceStats{}
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
 		return sys.ResourceStats{}
 	}
 	st := sys.ResourceStats{
@@ -1376,9 +1387,12 @@ func (e *Engine) ResourceStats() sys.ResourceStats {
 
 // SlabStats returns detailed slab arena statistics.
 func (e *Engine) SlabStats() SlabStats {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
+		return SlabStats{}
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
 		return SlabStats{}
 	}
 	return e.alloc.Stats()
@@ -1386,9 +1400,12 @@ func (e *Engine) SlabStats() SlabStats {
 
 // IndexStats returns a lock-free operational snapshot of the off-heap RunIndex.
 func (e *Engine) IndexStats() RunIndexStats {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
+		return RunIndexStats{}
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.index == nil {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() || e.index == nil {
 		return RunIndexStats{}
 	}
 	return e.index.Stats()
@@ -1480,10 +1497,13 @@ func (e *Engine) ReleaseIdleMemory(keepFreeSlabs int) int {
 // IndexLookup returns a copy of the off-heap RunIndexEntry for runID (for
 // inspection and testing).
 func (e *Engine) IndexLookup(runID ulid.ULID) (RunIndexEntry, bool) {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
+		return RunIndexEntry{}, false
+	}
 	stripe := uint32(e.index.SprigFor(runID))
 	e.lifecycleMu.RLock(stripe)
 	defer e.lifecycleMu.RUnlock(stripe)
-	if e.closed.Load() {
+	if e.closed.Load() || e.wiping.Load() || e.snapshotInstalling.Load() {
 		return RunIndexEntry{}, false
 	}
 	return e.index.Lookup(runID)
@@ -1495,11 +1515,20 @@ func (e *Engine) IndexLookup(runID ulid.ULID) (RunIndexEntry, bool) {
 // a single framed chunk buffer with the standard 16-byte chunk header so callers
 // observe uniform step-chunk framing regardless of inline vs external layout.
 func (e *Engine) VisitStepChunks(id ulid.ULID, fn func(chunk []byte, used int) error) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
 	hint := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
 		return ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return ErrFenced
 	}
 	sp, bi, ok := e.index.tryRLockSprig(id)
 	if !ok {
@@ -2596,11 +2625,20 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 }
 
 func (e *Engine) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
+	if e.closed.Load() {
+		return false, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return false, ErrFenced
+	}
 	stripe := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(stripe)
 	defer e.lifecycleMu.RUnlock(stripe)
 	if e.closed.Load() {
 		return false, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return false, ErrFenced
 	}
 	for {
 		sp, bi, ok := e.index.tryRLockSprig(id)
@@ -3966,11 +4004,20 @@ func (e *Engine) migrateInternal(
 // --- Selective item reads & collision snapshot helpers ---
 
 func (e *Engine) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error) {
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return nil, ErrFenced
+	}
 	hint := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
+	}
+	if e.wiping.Load() || e.snapshotInstalling.Load() {
+		return nil, ErrFenced
 	}
 	out := make(map[string][]byte)
 	if len(itemIDs) == 0 {

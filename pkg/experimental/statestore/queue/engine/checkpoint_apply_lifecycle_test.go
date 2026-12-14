@@ -944,7 +944,7 @@ func installMemColdIndexBlob(idx *MemColdIndex, blob []byte) error {
 	if err := idx.WriteSnapshotChunk(memColdIndexSnapFilename, 0, blob); err != nil {
 		return err
 	}
-	if err := idx.FinalizeSnapshotFile(memColdIndexSnapFilename); err != nil {
+	if err := idx.FinalizeSnapshotFile(memColdIndexSnapFilename, crc32.Checksum(blob, memColdIndexCRC32Table)); err != nil {
 		return err
 	}
 	return idx.CommitSnapshotInstall()
@@ -1745,7 +1745,7 @@ func TestColdIndex_ScrubPrunesSupersededCutBindings(t *testing.T) {
 					}
 					require.NoError(t, rErr)
 				}
-				require.NoError(t, dest.FinalizeSnapshotFile(f.Name))
+				require.NoError(t, dest.FinalizeSnapshotFile(f.Name, f.Checksum))
 			}
 			require.NoError(t, dest.CommitSnapshotInstall())
 

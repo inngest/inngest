@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"os"
@@ -428,7 +429,7 @@ func transferSnapshotConcurrent(t *testing.T, src, dst ColdIndex, pinID uint64, 
 				// Deliberately skip WriteSnapshotChunk for 0-byte files (e.g.
 				// Pebble empty NNNNNN.log and marker.* files) and only call
 				// FinalizeSnapshotFile.
-				if err := dst.FinalizeSnapshotFile(sf.Name); err != nil {
+				if err := dst.FinalizeSnapshotFile(sf.Name, sf.Checksum); err != nil {
 					errCh <- fmt.Errorf("finalize 0-byte %s: %w", sf.Name, err)
 				}
 				return
@@ -457,7 +458,7 @@ func transferSnapshotConcurrent(t *testing.T, src, dst ColdIndex, pinID uint64, 
 				errCh <- fmt.Errorf("short read for %s: got %d, want %d", sf.Name, off, sf.Size)
 				return
 			}
-			if err := dst.FinalizeSnapshotFile(sf.Name); err != nil {
+			if err := dst.FinalizeSnapshotFile(sf.Name, sf.Checksum); err != nil {
 				errCh <- fmt.Errorf("finalize %s: %w", sf.Name, err)
 			}
 		}()
@@ -467,7 +468,7 @@ func transferSnapshotConcurrent(t *testing.T, src, dst ColdIndex, pinID uint64, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := dst.FinalizeSnapshotFile("marker.zero-test"); err != nil {
+			if err := dst.FinalizeSnapshotFile("marker.zero-test", 0); err != nil {
 				errCh <- fmt.Errorf("finalize extra zero file: %w", err)
 			}
 		}()
@@ -561,7 +562,7 @@ func TestColdIndex_SnapshotOverlappingPinsAndInstall(t *testing.T) {
 			require.NoError(t, dst2.AbortSnapshotInstall())
 			require.ErrorIs(t, dst2.CommitSnapshotInstall(), ErrColdIndexInstallNotActive)
 			require.ErrorIs(t, dst2.WriteSnapshotChunk("partial.tmp", 0, []byte("x")), ErrColdIndexInstallNotActive)
-			require.ErrorIs(t, dst2.FinalizeSnapshotFile("partial.tmp"), ErrColdIndexInstallNotActive)
+			require.ErrorIs(t, dst2.FinalizeSnapshotFile("partial.tmp", 0), ErrColdIndexInstallNotActive)
 
 			// Now cleanly install pin2 into dst2 concurrently.
 			transferSnapshotConcurrent(t, src, dst2, pin2, files2, false)
@@ -1015,6 +1016,7 @@ func TestPebbleColdIndex_ConcurrentPinCloseAndInstallIO(t *testing.T) {
 			var wg sync.WaitGroup
 			errCh := make(chan error, 16)
 			payload := bytes.Repeat([]byte("chunk-data-"), 64)
+			fullFileCRC := crc32.Checksum(bytes.Repeat(payload, 8), crc32.MakeTable(crc32.Castagnoli))
 
 			for w := range 6 {
 				w := w
@@ -1031,7 +1033,7 @@ func TestPebbleColdIndex_ConcurrentPinCloseAndInstallIO(t *testing.T) {
 							return
 						}
 					}
-					if fErr := idx.FinalizeSnapshotFile(name); fErr != nil {
+					if fErr := idx.FinalizeSnapshotFile(name, fullFileCRC); fErr != nil {
 						if !errors.Is(fErr, ErrColdIndexInstallNotActive) && !errors.Is(fErr, ErrColdIndexClosed) {
 							errCh <- fmt.Errorf("unexpected FinalizeSnapshotFile error: %w", fErr)
 						}

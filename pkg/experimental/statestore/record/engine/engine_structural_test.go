@@ -462,9 +462,12 @@ func TestNeedsCatchupShardDoesNotPinSharedWAL(t *testing.T) {
 		t.Fatalf("expected all sealed WAL segments reclaimed, got %d remaining", gotSealed)
 	}
 
-	// 4. Complete snapshot catchup on Shard A via ResetFromColdSnapshot and
-	// unfence: Shard A MUST re-register with coord so its new unflushed WAL
-	// records ARE protected and NOT reclaimed!
+	// 4. Complete snapshot catchup on Shard A via WipeColdAndAuxForInstall +
+	// ResetFromColdSnapshot and unfence: Shard A MUST re-register with coord
+	// so its new unflushed WAL records ARE protected and NOT reclaimed!
+	if err := engA.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("engA.WipeColdAndAuxForInstall (retry): %v", err)
+	}
 	if err := engA.ResetFromColdSnapshot(2, 100, 0x1234); err != nil {
 		t.Fatalf("engA.ResetFromColdSnapshot: %v", err)
 	}

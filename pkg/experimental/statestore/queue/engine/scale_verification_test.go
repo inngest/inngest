@@ -1269,7 +1269,7 @@ func TestScale_ClusterTwoFamilyCatchupSnapshot(t *testing.T) {
 					break
 				}
 			}
-			if err := dst.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
+			if err := dst.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); err != nil {
 				t.Fatalf("FinalizeSnapshotFile(%v/%s): %v", sf.Family, sf.Name, err)
 			}
 		}
@@ -1415,7 +1415,7 @@ func TestScale_ClusterTwoFamilyCatchupSnapshot(t *testing.T) {
 	assertBlockedForCatchup := func(phase string) {
 		t.Helper()
 		if !follower2.cold.HasInstallMarker() {
-			t.Fatalf("%s: expected coldqueue.install.inprogress marker to exist", phase)
+			t.Fatalf("%s: expected install.inprogress marker to exist", phase)
 		}
 		if !follower2.sh.NeedsCatchup() || !follower2.sh.IsFenced() {
 			t.Fatalf("%s: expected NeedsCatchup=true IsFenced=true (nc=%v fenced=%v)",

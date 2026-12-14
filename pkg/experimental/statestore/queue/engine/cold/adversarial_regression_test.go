@@ -2506,7 +2506,7 @@ func (fs *quarantineSizeOverrideFS) Open(name string) (sys.File, error) {
 // TestColdQueueQuarantineMovesBlocksAndPreservesInstallMarker verifies that
 // ODirectFIFOWheelStore.Quarantine moves only qblk-*.dat files into
 // sys.QuarantineDir (never auto-loaded by Recover), leaves
-// coldqueue.install.inprogress and coldqueue.lock intact, and enforces
+// install.inprogress and coldqueue.lock intact, and enforces
 // sys.QuarantineMaxBytes on both cap pruning and over-cap deletion.
 func TestColdQueueQuarantineMovesBlocksAndPreservesInstallMarker(t *testing.T) {
 	ctx := context.Background()
@@ -2575,7 +2575,7 @@ func TestColdQueueQuarantineMovesBlocksAndPreservesInstallMarker(t *testing.T) {
 			t.Fatalf("expected NeedsCatchup() == true after Quarantine")
 		}
 		if !s.HasInstallMarker() {
-			t.Fatalf("expected coldqueue.install.inprogress to remain intact after Quarantine")
+			t.Fatalf("expected %s to remain intact after Quarantine", InstallMarkerFile)
 		}
 		hasBlocks, err = s.HasBlockFiles()
 		if err != nil || hasBlocks {

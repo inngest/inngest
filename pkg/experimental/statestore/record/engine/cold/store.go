@@ -235,11 +235,13 @@ type RecoveredState struct {
 
 // RecoverStats summarizes recovery scan counts produced by Store.RecoverInto.
 type RecoverStats struct {
-	LiveRunsCount         int
-	TombstonesCount       int
-	OrphanJumboReclaimed  int
-	SealedBlocksScanned   int
-	UnsealedBlocksScanned int
+	LiveRunsCount           int
+	TombstonesCount         int
+	OrphanJumboReclaimed    int
+	SealedBlocksScanned     int
+	UnsealedBlocksScanned   int
+	UncommittedOrFreeBlocks int
+	CorruptJumboBlocks      int
 }
 
 type deltaRefKey struct {
@@ -5322,10 +5324,12 @@ func (s *Store) recoverInternal(
 
 			switch res.kind {
 			case scanUncommittedOrFree:
+				stats.UncommittedOrFreeBlocks++
 				uncommittedOrFree[blockID] = struct{}{}
 				return nil
 
 			case scanCorruptJumbo:
+				stats.CorruptJumboBlocks++
 				corruptJumbos[blockID] = corruptJumboInfo{epoch: res.corruptEpoch}
 				return nil
 

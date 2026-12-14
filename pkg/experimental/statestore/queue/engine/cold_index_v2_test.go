@@ -825,7 +825,7 @@ func transferColdIdxSnapshot(t *testing.T, src ColdIndex, pinID uint64, files []
 			}
 			require.NoError(t, rErr)
 		}
-		require.NoError(t, dst.FinalizeSnapshotFile(f.Name))
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Name, f.Checksum))
 	}
 	require.NoError(t, dst.CommitSnapshotInstall())
 }
@@ -1010,7 +1010,7 @@ func TestColdIndexV2_FormatFixturesAndDowngradePolicy(t *testing.T) {
 		defer func() { _ = badDst.Close() }()
 		require.NoError(t, badDst.WipeForInstall())
 		require.NoError(t, badDst.WriteSnapshotChunk(files[0].Name, 0, badVerSnap))
-		require.NoError(t, badDst.FinalizeSnapshotFile(files[0].Name))
+		require.NoError(t, badDst.FinalizeSnapshotFile(files[0].Name, crc32.Checksum(badVerSnap, memColdIndexCRC32Table)))
 		require.ErrorIs(t, badDst.CommitSnapshotInstall(), ErrColdIndexCorrupt)
 	})
 
@@ -1212,9 +1212,9 @@ func TestColdIndexV2_ShardTwoFamilySnapshotInstall(t *testing.T) {
 			}
 			require.NoError(t, rErr)
 		}
-		require.NoError(t, dstShard.FinalizeSnapshotFile(f.Family, f.Name))
+		require.NoError(t, dstShard.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
 	}
-	require.NoError(t, dstShard.ResetFromSnapshot(ctx, 1, snapLSN, 0))
+	require.NoError(t, dstShard.ResetFromSnapshot(ctx, 1, snapLSN, 0x1234))
 
 	// Verify BOTH the restored 0x13 queue state AND the pinned v2 'h'/'p'/'q' state on dst!
 	require.Equal(t, int64(6), dstShard.Table().Stats().BacklogSize)

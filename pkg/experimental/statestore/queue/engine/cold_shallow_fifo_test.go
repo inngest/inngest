@@ -1042,11 +1042,11 @@ func TestColdShallowFIFO_CatchupSnapshotInstall(t *testing.T) {
 				break
 			}
 		}
-		if fErr := follower.sh.FinalizeSnapshotFile(f.Family, f.Name); fErr != nil {
+		if fErr := follower.sh.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum); fErr != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", f.Name, fErr)
 		}
 	}
-	if err := follower.sh.ResetFromSnapshot(ctx, 1, snapLSN, 0); err != nil {
+	if err := follower.sh.ResetFromSnapshot(ctx, 1, snapLSN, 0x1234); err != nil {
 		t.Fatalf("ResetFromSnapshot: %v", err)
 	}
 	follower.sh.Unfence(1)

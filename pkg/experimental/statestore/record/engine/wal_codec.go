@@ -1802,6 +1802,9 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if reclaimCutoff == 0 {
 		return 0, nil
 	}
+	if pinFloor := e.minSnapPinWALFloor(); pinFloor > 0 && pinFloor < reclaimCutoff {
+		reclaimCutoff = pinFloor
+	}
 	if e.fenced.Load() || e.persistencePaused() || e.wal.ShardResetGen(e.shardID) != walResetGen {
 		return 0, nil
 	}
@@ -1817,6 +1820,9 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			if e.fenced.Load() || e.persistencePaused() {
 				return 0, false
 			}
+			if pinFloor := e.minSnapPinWALFloor(); pinFloor > 0 && pinFloor < lsn {
+				lsn = pinFloor
+			}
 			return lsn, true
 		},
 	); err != nil {
@@ -1830,10 +1836,36 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 			if e.fenced.Load() || e.persistencePaused() {
 				return 0
 			}
-			return reclaimCutoff
+			cutoff := reclaimCutoff
+			if pinFloor := e.minSnapPinWALFloor(); pinFloor > 0 && pinFloor < cutoff {
+				cutoff = pinFloor
+			}
+			return cutoff
 		}
 		return math.MaxUint64
 	}, keepReplayBytes, expectedGens)
+}
+
+// minSnapPinWALFloor returns the lowest WAL LSN that must be retained for any
+// active snapshot pin (min(pin.snapLSN)+1, including LSN 1 when snapLSN == 0),
+// or 0 when no snapshot pin is active.
+func (e *Engine) minSnapPinWALFloor() uint64 {
+	e.snapPinMu.Lock()
+	defer e.snapPinMu.Unlock()
+	var minFloor uint64
+	for _, pin := range e.snapPins {
+		if pin == nil || pin.released {
+			continue
+		}
+		floor := pin.snapLSN + 1
+		if pin.snapLSN == math.MaxUint64 {
+			floor = math.MaxUint64
+		}
+		if minFloor == 0 || floor < minFloor {
+			minFloor = floor
+		}
+	}
+	return minFloor
 }
 
 // AppendTermBarrier writes a durable RecTermBarrier that starts term on the
@@ -2000,14 +2032,15 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 		walDur = e.shardDurableLSN()
 		walMinLSN = e.wal.ShardMinRetainedLSN(e.shardID)
 	}
-	return e.recoverFromColdFiltered(hasWAL, walDur, walMinLSN)
+	flushed, hasTombs, _, err := e.recoverFromColdFiltered(hasWAL, walDur, walMinLSN)
+	return flushed, hasTombs, err
 }
 
 func (e *Engine) recoverFromColdFiltered(
 	trackDedup bool,
 	walDur uint64,
 	walMinLSN uint64,
-) (map[ulid.ULID]uint64, bool, error) {
+) (map[ulid.ULID]uint64, bool, cold.RecoverStats, error) {
 	var (
 		coldFlushedLSN    map[ulid.ULID]uint64
 		legacyRuns        []cold.RecoveredRun
@@ -2056,7 +2089,7 @@ func (e *Engine) recoverFromColdFiltered(
 	// Stream recovered live runs directly into RunIndex without allocating an
 	// intermediate map[ulid.ULID]cold.RecoveredRun or staging slice. Only legacy
 	// blocks lacking a valid footer summary are deferred to one ReadMetadataBatch.
-	_, err := e.cold.RecoverInto(
+	stats, err := e.cold.RecoverInto(
 		func(rr cold.RecoveredRun) error {
 			sum, ok := decodeColdSummary(&rr.Summary)
 			if !ok {
@@ -2079,7 +2112,7 @@ func (e *Engine) recoverFromColdFiltered(
 		},
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, false, stats, err
 	}
 
 	if len(legacyRuns) > 0 {
@@ -2089,28 +2122,28 @@ func (e *Engine) recoverFromColdFiltered(
 		}
 		rawMetas, err := e.cold.ReadMetadataBatch(locs)
 		if err != nil {
-			return nil, false, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
+			return nil, false, stats, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
 		}
 		if len(rawMetas) != len(locs) {
-			return nil, false, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
+			return nil, false, stats, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
 		}
 		for i, rr := range legacyRuns {
 			if rawMetas[i] == nil {
-				return nil, false, fmt.Errorf("read cold metadata for %s: nil metadata", rr.RunID)
+				return nil, false, stats, fmt.Errorf("read cold metadata for %s: nil metadata", rr.RunID)
 			}
 			cm, err := decodeColdMetaBytes(rawMetas[i].MetaBytes)
 			if err != nil {
-				return nil, false, fmt.Errorf("decode cold metadata for %s: %w", rr.RunID, err)
+				return nil, false, stats, fmt.Errorf("decode cold metadata for %s: %w", rr.RunID, err)
 			}
 			sum := newColdSummary(cm)
 			if err := insertRecovered(rr, &sum); err != nil {
-				return nil, false, err
+				return nil, false, stats, err
 			}
 		}
 		e.recovery.coldMetaReads += len(legacyRuns)
 	}
 
-	return coldFlushedLSN, hasColdTombstones, nil
+	return coldFlushedLSN, hasColdTombstones, stats, nil
 }
 
 func (e *Engine) replayFromWAL(

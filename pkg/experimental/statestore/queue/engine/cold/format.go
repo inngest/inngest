@@ -6,6 +6,8 @@ import (
 	"hash/crc32"
 	"math"
 	"strings"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 )
 
 const (
@@ -98,7 +100,7 @@ const (
 	// Block file and directory metadata filenames.
 	blockFilePrefix      = "qblk-"
 	blockFileSuffix      = ".dat"
-	InstallMarkerFile    = "coldqueue.install.inprogress"
+	InstallMarkerFile    = installmarker.FileName
 	QuarantineMarkerFile = "coldqueue.quarantine.inprogress"
 	DirLockFile          = "coldqueue.lock"
 
@@ -1039,14 +1041,6 @@ func decodeCheckpointCommitPage(page []byte, expectedEpoch uint64) (checkpointCo
 		return checkpointCommitFooter{}, fmt.Errorf("%w: checkpoint commit TotalChunks=%d mismatches TotalBytes=%d (want %d)", ErrCorruptData, f.TotalChunks, f.TotalBytes, wantChunks)
 	}
 	return f, nil
-}
-
-func encodeInstallMarkerPage() [PageSize]byte {
-	var page [PageSize]byte
-	binary.LittleEndian.PutUint32(page[0:4], InstallMarkerMagic)
-	crc := checksumCRC32C(page[0:4])
-	binary.LittleEndian.PutUint32(page[4:8], crc)
-	return page
 }
 
 func cloneCheckpointData(in CheckpointData) CheckpointData {

@@ -86,8 +86,9 @@ type ColdIndexDeleteKey struct {
 // ColdIndexSnapshotFile describes one file exported by ColdIndex as part of a
 // 2-family catchup snapshot (SnapshotFamilyAux).
 type ColdIndexSnapshotFile struct {
-	Name string
-	Size int64
+	Name     string
+	Size     int64
+	Checksum uint32
 }
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
@@ -955,10 +956,12 @@ type ColdIndex interface {
 	// distinct files from multiple goroutines.
 	WriteSnapshotChunk(name string, off int64, data []byte) error
 
-	// FinalizeSnapshotFile fsyncs and finalizes snapshot file name in the active
+	// FinalizeSnapshotFile unconditionally verifies the Castagnoli CRC32C of
+	// file name against expectedChecksum (removing corrupt files; 0 matches
+	// only empty files), fsyncs and finalizes snapshot file name in the active
 	// install staging area, creating an empty file if name received no
 	// WriteSnapshotChunk calls (e.g. 0-byte Pebble markers and log files).
-	FinalizeSnapshotFile(name string) error
+	FinalizeSnapshotFile(name string, expectedChecksum uint32) error
 
 	// CommitSnapshotInstall atomically swaps the staged snapshot into place and
 	// reopens the index from the installed files.
@@ -970,6 +973,17 @@ type ColdIndex interface {
 	// Close releases all index resources and cleans up any active pins or
 	// staging directories. Safe to call multiple times.
 	Close() error
+}
+
+// twoPhaseColdIndex is an optional extension of ColdIndex implemented by
+// PebbleColdIndex that splits snapshot pinning into a fast hard-link checkpoint
+// phase (BeginPinSnapshot) and an off-lock CRC32C checksumming phase
+// (FinishPinSnapshot) so callers can release coldGateMu and reclaim locks
+// before hashing SST files.
+type twoPhaseColdIndex interface {
+	BeginPinSnapshot() (pinID uint64, err error)
+	FinishPinSnapshot(pinID uint64) (files []ColdIndexSnapshotFile, unpin func(), err error)
+	AbortPendingPin(pinID uint64)
 }
 
 func validColdIndexSnapshotFilename(name string) bool {

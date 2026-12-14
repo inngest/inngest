@@ -835,7 +835,7 @@ func TestColdRunEviction_ScopeIndexedFinalizePeekBoundsScanAcrossBackends(t *tes
 						break
 					}
 				}
-				require.NoError(t, dstIdx.FinalizeSnapshotFile(f.Name))
+				require.NoError(t, dstIdx.FinalizeSnapshotFile(f.Name, f.Checksum))
 			}
 			require.NoError(t, dstIdx.CommitSnapshotInstall())
 

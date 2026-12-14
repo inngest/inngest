@@ -181,6 +181,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	if err != nil || hasMarker {
 		t.Fatalf("HasInstallMarker after ResetFromColdSnapshot = (%v, %v), want (false, nil)", hasMarker, err)
 	}
+	eng.Unfence(1)
 	idC := makeFenceTestRunID(3)
 	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(idC, "post-reset-c")); err != nil {
 		t.Fatalf("CreateRecord(C) after reset: %v", err)

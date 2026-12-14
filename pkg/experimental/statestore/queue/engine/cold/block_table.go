@@ -325,6 +325,20 @@ type snapshotPin struct {
 	blockIDs []uint32
 }
 
+type pendingSnapBlock struct {
+	blockID    uint32
+	blockType  BlockType
+	blockEpoch uint64
+	meta       *BlockMeta
+}
+
+type pendingSnapshotPin struct {
+	pinID     uint64
+	pinGen    uint64
+	live      []pendingSnapBlock
+	pinnedIDs []uint32
+}
+
 // ODirectFIFOWheelStore is a no-LSM 4 MiB O_DIRECT FIFO-segment and
 // disk-backed hierarchical timing wheel implementation of ColdQueueStore.
 type ODirectFIFOWheelStore struct {
@@ -401,8 +415,9 @@ type ODirectFIFOWheelStore struct {
 	maxPersistedLSN uint64
 
 	// Snapshot pins
-	nextPinID uint64
-	pins      map[uint64]*snapshotPin
+	nextPinID   uint64
+	pins        map[uint64]*snapshotPin
+	pendingPins map[uint64]*pendingSnapshotPin
 
 	// Open handle LRU (protected exclusively by ioMu)
 	ioClosed   bool
@@ -510,6 +525,7 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 		retiredSlots:                make(map[retiredSlotKey]struct{}),
 		nextPinID:                   1,
 		pins:                        make(map[uint64]*snapshotPin),
+		pendingPins:                 make(map[uint64]*pendingSnapshotPin),
 		handles:                     make(map[uint32]*openHandle),
 	}
 
@@ -708,6 +724,23 @@ func (s *ODirectFIFOWheelStore) releaseHandle(h *openHandle) {
 	h.inUse--
 	if h.evicting && h.inUse == 0 {
 		closeFile = h.file
+	}
+	s.ioMu.Unlock()
+	if closeFile != nil {
+		_ = closeFile.Close()
+	}
+}
+
+func (s *ODirectFIFOWheelStore) evictHandle(blockID uint32) {
+	var closeFile sys.File
+	s.ioMu.Lock()
+	if h, ok := s.handles[blockID]; ok {
+		delete(s.handles, blockID)
+		s.unlinkHandleLocked(h)
+		h.evicting = true
+		if h.inUse == 0 {
+			closeFile = h.file
+		}
 	}
 	s.ioMu.Unlock()
 	if closeFile != nil {
@@ -1580,19 +1613,6 @@ func (s *ODirectFIFOWheelStore) clampBlockLiveItemsLocked(meta *BlockMeta) {
 	if meta.LiveItems < 0 {
 		meta.LiveItems = 0
 	}
-}
-
-func (s *ODirectFIFOWheelStore) fileExists(name string) bool {
-	names, err := s.fs.List()
-	if err != nil {
-		return false
-	}
-	for _, n := range names {
-		if n == name {
-			return true
-		}
-	}
-	return false
 }
 
 func removeFileIgnoreNotExist(fs sys.FileStore, name string) error {

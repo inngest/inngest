@@ -795,6 +795,9 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 		t.Fatalf("FlushAgedRuns = %d, want %d", flushed, len(coldIDs))
 	}
 	snapLSN := src.WALStats().DurableLSN
+	if err := src.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
+		t.Fatalf("FlushDirtyForSnapshot: %v", err)
+	}
 	if err := src.Close(); err != nil {
 		t.Fatalf("Close(src): %v", err)
 	}
@@ -821,6 +824,11 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 		t.Fatalf("New(foll): %v", err)
 	}
 	foll.stopMaintenance()
+
+	// Begin snapshot install before copying cold block files into follColdFS.
+	if err := foll.WipeColdAndAuxForInstall(); err != nil {
+		t.Fatalf("foll.WipeColdAndAuxForInstall: %v", err)
+	}
 
 	// Copy cold block files from sharedColdFS into follColdFS (simulating cold snapshot transfer).
 	names, err := sharedColdFS.List()
@@ -869,9 +877,10 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 	logs.reset()
 
 	// ResetFromColdSnapshot MUST succeed cleanly despite tight 12 KiB budget (24 KiB needed).
-	if err := foll.ResetFromColdSnapshot(1, snapLSN, 0); err != nil {
+	if err := foll.ResetFromColdSnapshot(1, snapLSN, 0x1234); err != nil {
 		t.Fatalf("ResetFromColdSnapshot under tight budget: %v", err)
 	}
+	foll.Unfence(1)
 
 	if follBudget.UsedBytes() <= follBudget.LimitBytes() {
 		t.Fatalf("expected follBudget overdraft: used=%d limit=%d", follBudget.UsedBytes(), follBudget.LimitBytes())

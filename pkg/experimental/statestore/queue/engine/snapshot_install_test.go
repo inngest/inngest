@@ -132,7 +132,7 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 				break
 			}
 		}
-		if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
+		if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); err != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, err)
 		}
 	}
@@ -178,7 +178,7 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 // (a) Rejects ResetFromSnapshot without WipeForInstall AND rejects an
 //     empty transfer at snapLSN=12 while keeping NeedsCatchup=true.
 // (b) Valid transfer + injected WAL reset error fails, keeps
-//     coldqueue.install.inprogress on disk, and reopens NeedsCatchup=true.
+//     install.inprogress on disk, and reopens NeedsCatchup=true.
 // ============================================================================
 
 func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testing.T) {
@@ -254,7 +254,7 @@ func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testi
 					break
 				}
 			}
-			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
+			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); err != nil {
 				t.Fatalf("FinalizeSnapshotFile: %v", err)
 			}
 		}
@@ -273,7 +273,7 @@ func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testi
 			t.Fatalf("expected ResetFromSnapshot to fail on WAL reset error")
 		}
 		if !follower.cold.HasInstallMarker() {
-			t.Fatalf("expected coldqueue.install.inprogress to remain on disk after WAL reset failure")
+			t.Fatalf("expected install.inprogress to remain on disk after WAL reset failure")
 		}
 		if !follower.sh.NeedsCatchup() || !follower.cold.NeedsCatchup() {
 			t.Fatalf("expected NeedsCatchup=true after WAL reset failure (sh=%v cold=%v)",
@@ -383,7 +383,7 @@ func TestShard_ResetFromSnapshotValidationBeforeColdIdxCommit(t *testing.T) {
 					break
 				}
 			}
-			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
+			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); err != nil {
 				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, err)
 			}
 		}

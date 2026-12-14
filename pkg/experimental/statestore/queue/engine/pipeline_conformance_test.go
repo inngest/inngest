@@ -553,7 +553,7 @@ func (h *qpHarness) stageEmptyAuxSnapshot() {
 				break
 			}
 		}
-		if ferr := h.sh.FinalizeSnapshotFile(SnapshotFamilyAux, sf.Name); ferr != nil {
+		if ferr := h.sh.FinalizeSnapshotFile(SnapshotFamilyAux, sf.Name, sf.Checksum); ferr != nil {
 			h.t.Fatalf("FinalizeSnapshotFile(aux, %s): %v", sf.Name, ferr)
 		}
 	}
@@ -1626,12 +1626,12 @@ func TestQueuePipelineConform(t *testing.T) {
 				unpin()
 				t.Fatalf("short snapshot copy for %s: got %d want %d", sf.Name, off, sf.Size)
 			}
-			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); ferr != nil {
 				unpin()
 				t.Fatalf("FinalizeSnapshotFile(%d, %s): %v", sf.Family, sf.Name, ferr)
 			}
 		}
-		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0x1234); err != nil {
 			unpin()
 			t.Fatalf("receiver ResetFromSnapshot: %v", err)
 		}
@@ -2379,12 +2379,12 @@ func TestQueuePipelineConform(t *testing.T) {
 					break
 				}
 			}
-			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); ferr != nil {
 				unpin()
 				t.Fatalf("FinalizeSnapshotFile(%d, %s): %v", sf.Family, sf.Name, ferr)
 			}
 		}
-		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0x1234); err != nil {
 			unpin()
 			t.Fatalf("receiver ResetFromSnapshot: %v", err)
 		}
@@ -3696,11 +3696,11 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 					break
 				}
 			}
-			if ferr := h.fol.sh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
+			if ferr := h.fol.sh.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum); ferr != nil {
 				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
 			}
 		}
-		if err := h.fol.sh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+		if err := h.fol.sh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0x1234); err != nil {
 			t.Fatalf("fol.ResetFromSnapshot: %v", err)
 		}
 		h.fol.sh.UnfenceFollower(queueConformTerm)
@@ -3911,7 +3911,7 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 func TestQueueSpecModelChecks(t *testing.T) {
 	everystateBin := lookupQueueEverystateBinary(t)
 	specDir := queueSpecDir(t)
-	workers := fmt.Sprintf("%d", max(1, runtime.NumCPU()-2))
+	workers := fmt.Sprintf("%d", min(12, max(1, runtime.NumCPU())))
 
 	runModelCheck := func(t *testing.T, tlaFile, cfgFile string, wantExit int) {
 		t.Helper()
@@ -3966,8 +3966,9 @@ func TestQueueSpecModelChecks(t *testing.T) {
 
 	// runBugCheck runs a bug cfg and checks that everystate reports the
 	// violation on the cfg's EXPECT line.  a bug cfg without that line only
-	// needs exit 12.  everystate does not name a failed temporal property, so
-	// a cfg that expects one must list it as its only property.
+	// needs exit 12.  supports both everystate 0.4.12 named temporal property
+	// violations ("Error: Temporal property <NAME> was violated.") and older
+	// unnamed temporal violation output.
 	runBugCheck := func(t *testing.T, tlaFile, cfgFile string) {
 		t.Helper()
 		cfgBytes, err := os.ReadFile(filepath.Join(specDir, cfgFile))
@@ -3996,7 +3997,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		text := string(out)
 		switch {
 		case strings.Contains(text, "Error: Invariant "+expect+" is violated"),
-			strings.Contains(text, "Error: Action property "+expect+" is violated"):
+			strings.Contains(text, "Error: Action property "+expect+" is violated"),
+			strings.Contains(text, "Error: Temporal property "+expect+" was violated"):
 		case strings.Contains(text, "Error: Temporal properties were violated"):
 			props := strings.Fields(strings.SplitN(string(cfgBytes), "PROPERTIES", 2)[1])
 			if len(props) != 1 || props[0] != expect {
@@ -4090,6 +4092,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugFollowerPromoteStalePrefix.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugFollowerOutOfOrderApply.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugPromoteCommitSuffixWithoutFlush.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugMissingWALPin.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugSkipVerifyCut.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugDoubleDecrementColdCancel.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},

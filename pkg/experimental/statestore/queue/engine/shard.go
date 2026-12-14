@@ -37,6 +37,7 @@ type SnapshotFile struct {
 	Family     SnapshotFileFamily
 	Name       string
 	Size       int64
+	Checksum   uint32
 	BlockID    uint32
 	BlockType  coldqueue.BlockType
 	BlockEpoch uint64
@@ -523,6 +524,17 @@ func (s *Shard) BackgroundError() error {
 // active Table while pinning the Table against concurrent snapshot installs
 // and Close, deriving walOldestRetainedLSN from the shard's WAL checkpoint.
 func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN uint64) (ColdMaintStats, error) {
+	// Defense-in-depth: if a shared WAL batch piggybacked this shard's committed
+	// LSN before the node commit-persist pass notified Table, push the persisted
+	// watermark forward so cold maintenance can trim covered tombstones.
+	if s.wal != nil && !s.rt.Closed() && !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
+		if tbl := s.Table(); tbl != nil {
+			avail := min(s.rt.PersistedCommittedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN())
+			if tbl.Stats().PersistedCommitLSN < avail {
+				s.rt.NotifyPersistedCommit()
+			}
+		}
+	}
 	var stats ColdMaintStats
 	err := s.withTablePinned(true, func(tbl *Table) error {
 		var walOldestRetainedLSN uint64
@@ -545,12 +557,25 @@ func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN
 // PinSnapshotWithHandle validates committed, persisted-commit, and durable cold
 // LSN bounds before pinning a point-in-time 2-family snapshot of ColdQueueStore
 // and ColdIndex, and pins the shared WAL via shard.Runtime.PinWAL(actualSnapLSN+1).
+// Block/SST CRC32C checksumming runs completely off-lock after releasing
+// coldGateMu and RuntimeReclaim.
 func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
 	var (
-		outPinID uint64
-		outLSN   uint64
-		outFiles []SnapshotFile
-		outUnpin func()
+		coldPinID   uint64
+		pinnedLSN   uint64
+		coldFiles   []coldqueue.SnapshotFile
+		coldUnpin   func()
+		tpCold      coldqueue.TwoPhaseSnapshotStore
+		coldPending bool
+
+		idxPinID   uint64
+		idxFiles   []ColdIndexSnapshotFile
+		idxUnpin   func()
+		tpIdx      twoPhaseColdIndex
+		idxPending bool
+
+		hasIdx   bool
+		walUnpin func()
 		pinErr   error
 	)
 	_ = s.rt.WithReclaim(func() error {
@@ -645,117 +670,208 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 			return nil
 		}
 
-		coldPinID, pinnedLSN, coldFiles, coldUnpin, err := s.cold.PinSnapshotWithHandle(minSnapLSN)
-		if err != nil {
-			pinErr = err
-			return nil
+		// Phase 1 (locked): pin immutable cold block handles and hard-linked
+		// ColdIndex checkpoint without reading or checksumming any files.
+		if tp, ok := s.cold.(coldqueue.TwoPhaseSnapshotStore); ok {
+			var bErr error
+			coldPinID, pinnedLSN, bErr = tp.BeginPinSnapshot(minSnapLSN)
+			if bErr != nil {
+				pinErr = bErr
+				return nil
+			}
+			tpCold = tp
+			coldPending = true
+		} else {
+			var pErr error
+			coldPinID, pinnedLSN, coldFiles, coldUnpin, pErr = s.cold.PinSnapshotWithHandle(minSnapLSN)
+			if pErr != nil {
+				pinErr = pErr
+				return nil
+			}
 		}
+
+		abortColdLocked := func() {
+			if coldPending {
+				tpCold.AbortPendingPin(coldPinID)
+				coldPending = false
+			} else if coldUnpin != nil {
+				coldUnpin()
+				coldUnpin = nil
+			}
+		}
+
 		if pinnedLSN < minSnapLSN {
-			coldUnpin()
+			abortColdLocked()
 			pinErr = fmt.Errorf("%w: pinned snap lsn %d < min snap lsn %d", coldqueue.ErrSnapshotTooNew, pinnedLSN, minSnapLSN)
 			return nil
 		}
 		if pinnedLSN > hotCkptLSN {
-			coldUnpin()
+			abortColdLocked()
 			pinErr = fmt.Errorf("%w: pinned snap lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, pinnedLSN, hotCkptLSN)
 			return nil
 		}
 		if pinnedLSN > committed {
-			coldUnpin()
+			abortColdLocked()
 			pinErr = fmt.Errorf("%w: pinned snap lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, pinnedLSN, committed)
 			return nil
 		}
 		if pinnedLSN > persisted {
-			coldUnpin()
+			abortColdLocked()
 			pinErr = fmt.Errorf("%w: pinned snap lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, pinnedLSN, persisted)
 			return nil
 		}
 
-		sf := make([]SnapshotFile, 0, len(coldFiles))
-		for _, f := range coldFiles {
-			sf = append(sf, SnapshotFile{
-				Family:     SnapshotFamilyBlock,
-				Name:       f.Name,
-				Size:       f.Size,
-				BlockID:    f.BlockID,
-				BlockType:  f.BlockType,
-				BlockEpoch: f.BlockEpoch,
-			})
-		}
-
-		var (
-			idxPinID uint64
-			idxUnpin func()
-		)
 		if s.coldIdx != nil {
-			var idxFiles []ColdIndexSnapshotFile
-			var idxErr error
-			idxPinID, idxFiles, idxUnpin, idxErr = s.coldIdx.PinSnapshotWithHandle()
-			if idxErr != nil {
-				coldUnpin()
-				pinErr = idxErr
-				return nil
-			}
-			for _, f := range idxFiles {
-				sf = append(sf, SnapshotFile{
-					Family: SnapshotFamilyAux,
-					Name:   f.Name,
-					Size:   f.Size,
-				})
-			}
-		}
-
-		// Pin the WAL at pinnedLSN+1 so concurrent WAL reclamation cannot drop
-		// tail records needed by the follower after snapshot restore.
-		var walUnpin func()
-		if pinnedLSN > 0 {
-			walPinLSN := pinnedLSN + 1
-			if pinnedLSN == math.MaxUint64 {
-				walPinLSN = math.MaxUint64
-			}
-			walUnpin = s.rt.PinWAL(walPinLSN)
-		}
-
-		var once sync.Once
-		releasePins := func() {
-			once.Do(func() {
-				coldUnpin()
-				if idxUnpin != nil {
-					idxUnpin()
+			hasIdx = true
+			if tp, ok := s.coldIdx.(twoPhaseColdIndex); ok {
+				var idxErr error
+				idxPinID, idxErr = tp.BeginPinSnapshot()
+				if idxErr != nil {
+					abortColdLocked()
+					pinErr = idxErr
+					return nil
 				}
-				if walUnpin != nil {
-					walUnpin()
+				tpIdx = tp
+				idxPending = true
+			} else {
+				var idxErr error
+				idxPinID, idxFiles, idxUnpin, idxErr = s.coldIdx.PinSnapshotWithHandle()
+				if idxErr != nil {
+					abortColdLocked()
+					pinErr = idxErr
+					return nil
 				}
-			})
+			}
 		}
 
-		s.snapPinsMu.Lock()
-		s.nextSnapPinID++
-		shardPinID := s.nextSnapPinID
-		if s.snapPins == nil {
-			s.snapPins = make(map[uint64]shardSnapPin)
+		// Pin the WAL at pinnedLSN+1 (even when pinnedLSN == 0, pinning LSN 1)
+		// so concurrent WAL reclamation cannot drop tail records needed by the
+		// follower after snapshot restore.
+		walPinLSN := pinnedLSN + 1
+		if pinnedLSN == math.MaxUint64 {
+			walPinLSN = math.MaxUint64
 		}
-		s.snapPins[shardPinID] = shardSnapPin{
-			coldPinID: coldPinID,
-			idxPinID:  idxPinID,
-			hasIdxPin: s.coldIdx != nil,
-			snapLSN:   pinnedLSN,
-			unpin:     releasePins,
-		}
-		s.snapPinsMu.Unlock()
-
-		outPinID = shardPinID
-		outLSN = pinnedLSN
-		outFiles = sf
-		outUnpin = func() {
-			s.snapPinsMu.Lock()
-			delete(s.snapPins, shardPinID)
-			s.snapPinsMu.Unlock()
-			releasePins()
-		}
+		walUnpin = s.rt.PinWAL(walPinLSN)
 		return nil
 	})
-	return outPinID, outLSN, outFiles, outUnpin, pinErr
+	if pinErr != nil {
+		return 0, 0, nil, nil, pinErr
+	}
+
+	releaseAll := func() {
+		if coldPending {
+			tpCold.AbortPendingPin(coldPinID)
+			coldPending = false
+		} else if coldUnpin != nil {
+			coldUnpin()
+			coldUnpin = nil
+		}
+		if idxPending {
+			tpIdx.AbortPendingPin(idxPinID)
+			idxPending = false
+		} else if idxUnpin != nil {
+			idxUnpin()
+			idxUnpin = nil
+		}
+		if walUnpin != nil {
+			walUnpin()
+			walUnpin = nil
+		}
+	}
+
+	// Phase 2 (completely off-lock): stat and compute CRC32C checksums of both
+	// pinned cold blocks and hard-linked ColdIndex files after coldGateMu and
+	// RuntimeReclaim have been released.
+	if coldPending {
+		var fErr error
+		coldFiles, coldUnpin, fErr = tpCold.FinishPinSnapshot(coldPinID)
+		coldPending = false
+		if fErr != nil {
+			releaseAll()
+			return 0, 0, nil, nil, fErr
+		}
+	}
+	if idxPending {
+		var fErr error
+		idxFiles, idxUnpin, fErr = tpIdx.FinishPinSnapshot(idxPinID)
+		idxPending = false
+		if fErr != nil {
+			releaseAll()
+			return 0, 0, nil, nil, fErr
+		}
+	}
+
+	if s.rt.Closed() {
+		releaseAll()
+		return 0, 0, nil, nil, queue.ErrClosed
+	}
+
+	sf := make([]SnapshotFile, 0, len(coldFiles)+len(idxFiles))
+	for _, f := range coldFiles {
+		sf = append(sf, SnapshotFile{
+			Family:     SnapshotFamilyBlock,
+			Name:       f.Name,
+			Size:       f.Size,
+			Checksum:   f.Checksum,
+			BlockID:    f.BlockID,
+			BlockType:  f.BlockType,
+			BlockEpoch: f.BlockEpoch,
+		})
+	}
+	for _, f := range idxFiles {
+		sf = append(sf, SnapshotFile{
+			Family:   SnapshotFamilyAux,
+			Name:     f.Name,
+			Size:     f.Size,
+			Checksum: f.Checksum,
+		})
+	}
+
+	var once sync.Once
+	finalColdUnpin := coldUnpin
+	finalIdxUnpin := idxUnpin
+	finalWalUnpin := walUnpin
+	releasePins := func() {
+		once.Do(func() {
+			if finalColdUnpin != nil {
+				finalColdUnpin()
+			}
+			if finalIdxUnpin != nil {
+				finalIdxUnpin()
+			}
+			if finalWalUnpin != nil {
+				finalWalUnpin()
+			}
+		})
+	}
+
+	s.snapPinsMu.Lock()
+	if s.rt.Closed() {
+		s.snapPinsMu.Unlock()
+		releasePins()
+		return 0, 0, nil, nil, queue.ErrClosed
+	}
+	s.nextSnapPinID++
+	shardPinID := s.nextSnapPinID
+	if s.snapPins == nil {
+		s.snapPins = make(map[uint64]shardSnapPin)
+	}
+	s.snapPins[shardPinID] = shardSnapPin{
+		coldPinID: coldPinID,
+		idxPinID:  idxPinID,
+		hasIdxPin: hasIdx,
+		snapLSN:   pinnedLSN,
+		unpin:     releasePins,
+	}
+	s.snapPinsMu.Unlock()
+
+	outUnpin := func() {
+		s.snapPinsMu.Lock()
+		delete(s.snapPins, shardPinID)
+		s.snapPinsMu.Unlock()
+		releasePins()
+	}
+	return shardPinID, pinnedLSN, sf, outUnpin, nil
 }
 
 // ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID in the
@@ -811,9 +927,10 @@ func (s *Shard) WriteSnapshotChunk(family SnapshotFileFamily, name string, off i
 	}
 }
 
-// FinalizeSnapshotFile durably finalizes one snapshot file in the given family
-// during install.
-func (s *Shard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+// FinalizeSnapshotFile unconditionally verifies the Castagnoli CRC32C against
+// expectedChecksum (removing corrupt files; 0 matches only empty files) and
+// durably finalizes one snapshot file in the given family during install.
+func (s *Shard) FinalizeSnapshotFile(family SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	if s.rt.Closed() {
 		return queue.ErrClosed
 	}
@@ -825,12 +942,12 @@ func (s *Shard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) err
 		if s.cold == nil {
 			return queue.ErrInvalidArg
 		}
-		return s.cold.FinalizeSnapshotFile(name)
+		return s.cold.FinalizeSnapshotFile(name, expectedChecksum)
 	case SnapshotFamilyAux:
 		if s.coldIdx == nil {
 			return queue.ErrInvalidArg
 		}
-		return s.coldIdx.FinalizeSnapshotFile(name)
+		return s.coldIdx.FinalizeSnapshotFile(name, expectedChecksum)
 	default:
 		return queue.ErrInvalidArg
 	}

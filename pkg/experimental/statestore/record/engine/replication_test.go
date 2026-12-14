@@ -988,9 +988,9 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		var off int64
 		for off < blk.Size {
 			want := min(int64(len(buf)), blk.Size-off)
-			n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf[:want])
+			n, rErr := prim.ReadColdBlockChunkForTest(blk.Filename, off, buf[:want])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadColdBlockChunk %s: %v", blk.Filename, rErr)
+				t.Fatalf("readColdBlockChunk %s: %v", blk.Filename, rErr)
 			}
 			if n == 0 {
 				break
@@ -1494,9 +1494,9 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		var off int64
 		for off < b.Size {
 			want := min(int64(len(buf)), b.Size-off)
-			n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+			n, rErr := prim.ReadColdBlockChunkForTest(b.Filename, off, buf[:want])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				t.Fatalf("readColdBlockChunk: %v", rErr)
 			}
 			if n == 0 {
 				break
@@ -2194,7 +2194,7 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 	for _, blk := range snap.ColdBlocks {
 		var off int64
 		for off < blk.Size {
-			n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf)
+			n, rErr := prim.ReadColdBlockChunkForTest(blk.Filename, off, buf)
 			if n > 0 {
 				if wErr := foll.WriteColdBlockChunk(blk.Filename, off, buf[:n]); wErr != nil {
 					t.Fatalf("WriteColdBlockChunk: %v", wErr)
@@ -2205,7 +2205,7 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 				break
 			}
 			if rErr != nil {
-				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				t.Fatalf("readColdBlockChunk: %v", rErr)
 			}
 		}
 		if err := foll.FinalizeColdBlock(blk.Filename); err != nil {
@@ -2270,13 +2270,13 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		data := make([]byte, blk.Size)
 		var off int64
 		for off < blk.Size {
-			n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, data[off:])
+			n, rErr := prim.ReadColdBlockChunkForTest(blk.Filename, off, data[off:])
 			off += int64(n)
 			if errors.Is(rErr, io.EOF) {
 				break
 			}
 			if rErr != nil {
-				t.Fatalf("ReadColdBlockChunk %s: %v", blk.Filename, rErr)
+				t.Fatalf("readColdBlockChunk %s: %v", blk.Filename, rErr)
 			}
 		}
 		expectedBlocks[blk.Filename] = data
@@ -2888,9 +2888,9 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 		var off int64
 		for off < blk.Size {
 			want := min(int64(len(buf)), blk.Size-off)
-			n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf[:want])
+			n, rErr := prim.ReadColdBlockChunkForTest(blk.Filename, off, buf[:want])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				t.Fatalf("readColdBlockChunk: %v", rErr)
 			}
 			if n == 0 {
 				break
@@ -3213,9 +3213,9 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 		var off int64
 		for off < b.Size {
 			want := min(int64(len(buf)), b.Size-off)
-			n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+			n, rErr := prim.ReadColdBlockChunkForTest(b.Filename, off, buf[:want])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				t.Fatalf("readColdBlockChunk: %v", rErr)
 			}
 			if n == 0 {
 				break
@@ -3701,9 +3701,9 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		var off int64
 		for off < b.Size {
 			want := min(int64(len(buf)), b.Size-off)
-			n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+			n, rErr := prim.ReadColdBlockChunkForTest(b.Filename, off, buf[:want])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				t.Fatalf("readColdBlockChunk: %v", rErr)
 			}
 			if n == 0 {
 				break
@@ -5223,7 +5223,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		for _, blk := range snap.ColdBlocks {
 			var off int64
 			for off < blk.Size {
-				n, rErr := prim.ReadColdBlockChunk(blk.Filename, off, buf)
+				n, rErr := prim.ReadColdBlockChunkForTest(blk.Filename, off, buf)
 				if n > 0 {
 					if wErr := foll.WriteColdBlockChunk(blk.Filename, off, buf[:n]); wErr != nil {
 						t.Fatalf("WriteColdBlockChunk: %v", wErr)
@@ -5234,7 +5234,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 					break
 				}
 				if rErr != nil {
-					t.Fatalf("ReadColdBlockChunk: %v", rErr)
+					t.Fatalf("readColdBlockChunk: %v", rErr)
 				}
 			}
 			if err := foll.FinalizeColdBlock(blk.Filename); err != nil {

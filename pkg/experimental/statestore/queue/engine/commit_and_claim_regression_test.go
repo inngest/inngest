@@ -906,26 +906,30 @@ func TestAuditWave2_PebbleColdIndexQuarantineEACCESBoundedTermination(t *testing
 		_, _ = f2.Write([]byte("2"))
 		_ = f2.Close()
 
-		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
-			Dir:           "/idx2",
-			FS:            baseFS,
-			MemTableBytes: 1 << 20,
-		})
-		if err != nil {
-			t.Fatalf("OpenPebbleColdIndex: %v", err)
-		}
-		defer func() { _ = idx.Close() }()
-
-		// Swap in wrapper with large fakeFileSize for the old quarantine entries
-		// (so total + sz > QuarantineMaxBytes for both old entries) and EACCES on
-		// removing idx2-2-200.
+		// Pass the fault-injecting VFS directly into OpenPebbleColdIndex so
+		// pebblesnap.Manager.Quarantine executes against it (matching only
+		// /idx2.quarantine/... leaves OpenPebbleColdIndex on /idx2 unaffected).
 		inj := &errInjectVFS{
 			FS:             baseFS,
 			removeAllMatch: "idx2-2-200",
 			removeAllErr:   os.ErrPermission,
 			fakeFileSize:   sys.QuarantineMaxBytes,
 		}
-		idx.fs = &selectiveQuarSizeVFS{errInjectVFS: inj, quarPrefix: "/idx2.quarantine/idx2-1-100/", quarPrefix2: "/idx2.quarantine/idx2-2-200/"}
+		selFS := &selectiveQuarSizeVFS{
+			errInjectVFS: inj,
+			quarPrefix:   "/idx2.quarantine/idx2-1-100/",
+			quarPrefix2:  "/idx2.quarantine/idx2-2-200/",
+		}
+
+		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/idx2",
+			FS:            selFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+		defer func() { _ = idx.Close() }()
 
 		if err := idx.Quarantine(3, time.Unix(1_700_000_300, 0), slog.LevelInfo); err != nil {
 			t.Fatalf("Quarantine with RemoveAll EACCES: %v", err)

@@ -308,6 +308,7 @@ type CheckpointData struct {
 type SnapshotFile struct {
 	Name       string
 	Size       int64
+	Checksum   uint32
 	BlockID    uint32
 	BlockType  BlockType
 	BlockEpoch uint64
@@ -366,16 +367,17 @@ type ColdQueueStore interface {
 	DefragStep(ctx context.Context, nowMS int64, isDead ItemTombstoneCheck) (blocksReclaimed int, err error)
 	Recover(ctx context.Context) error
 
-	// Catchup Snapshot (PinnedSnapshotStore-aligned)
+	// Catchup Snapshot (FileSnapshotStore-aligned)
 	SnapshotEngineTag() string
 	NeedsCatchup() bool
 	HasInstallMarker() bool
+	HasInstallMarkerErr() (bool, error)
 	WriteInstallMarker() error
 	PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
 	ReadSnapshotChunkForPin(pinID uint64, name string, off int64, buf []byte) (int, error)
 	WipeForInstall() error
 	WriteSnapshotChunk(name string, off int64, data []byte) error
-	FinalizeSnapshotFile(name string) error
+	FinalizeSnapshotFile(name string, expectedChecksum uint32) error
 	ResetFromSnapshot(ctx context.Context) error
 	AbortSnapshotInstall() error
 
@@ -386,7 +388,7 @@ type ColdQueueStore interface {
 
 // InstallPhasedColdStore lets a queue shard reload snapshot files before
 // writing the matching WAL reset to disk.  the shard calls
-// CompleteSnapshotInstall to remove coldqueue.install.inprogress after the
+// CompleteSnapshotInstall to remove install.inprogress after the
 // reset is durable.  if the process crashes earlier, the marker forces
 // catchup on restart so the shard does not open the new snapshot files with
 // the old WAL state.
@@ -402,6 +404,18 @@ type InstallPhasedColdStore interface {
 // so cold storage matches the exact checkpoint cut restored by the caller.
 type CheckpointCutPruner interface {
 	PruneToCheckpoint(ctx context.Context, vshard VShardID) error
+}
+
+// TwoPhaseSnapshotStore is an optional extension interface implemented by
+// ODirectFIFOWheelStore that splits snapshot pinning into a fast locked phase
+// (BeginPinSnapshot, which seals/pins immutable blocks without reading or
+// checksumming block files) and an off-lock phase (FinishPinSnapshot, which
+// stats and CRC32C-checksums the pinned blocks after the caller releases
+// coldGateMu and reclaim locks).
+type TwoPhaseSnapshotStore interface {
+	BeginPinSnapshot(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, err error)
+	FinishPinSnapshot(pinID uint64) (files []SnapshotFile, unpin func(), err error)
+	AbortPendingPin(pinID uint64)
 }
 
 // ColdInspectionStore is an optional extension interface implemented by

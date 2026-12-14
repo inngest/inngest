@@ -765,8 +765,9 @@ func (m *MemColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFile,
 
 	files := []ColdIndexSnapshotFile{
 		{
-			Name: memColdIndexSnapFilename,
-			Size: int64(len(blob)),
+			Name:     memColdIndexSnapFilename,
+			Size:     int64(len(blob)),
+			Checksum: crc32.Checksum(blob, memColdIndexCRC32Table),
 		},
 	}
 	var once sync.Once
@@ -869,9 +870,11 @@ func (m *MemColdIndex) WriteSnapshotChunk(name string, off int64, data []byte) e
 	return nil
 }
 
-// FinalizeSnapshotFile marks file name as finalized, creating an empty entry
-// when name received no WriteSnapshotChunk calls.
-func (m *MemColdIndex) FinalizeSnapshotFile(name string) error {
+// FinalizeSnapshotFile unconditionally verifies the Castagnoli CRC32C of file
+// name against expectedChecksum (discarding corrupt data; 0 matches only
+// empty files) and marks file name as finalized, creating an empty entry when
+// name received no WriteSnapshotChunk calls.
+func (m *MemColdIndex) FinalizeSnapshotFile(name string, expectedChecksum uint32) error {
 	if !validColdIndexSnapshotFilename(name) {
 		return fmt.Errorf("statestore/queue: invalid cold index snapshot filename %q: %w", name, ErrColdIndexInvalidArg)
 	}
@@ -884,8 +887,17 @@ func (m *MemColdIndex) FinalizeSnapshotFile(name string) error {
 	if !m.installing {
 		return ErrColdIndexInstallNotActive
 	}
-	if _, ok := m.incoming[name]; !ok {
-		m.incoming[name] = []byte{}
+	data, ok := m.incoming[name]
+	if !ok {
+		data = []byte{}
+		m.incoming[name] = data
+	}
+	gotCRC := crc32.Checksum(data, memColdIndexCRC32Table)
+	if gotCRC != expectedChecksum {
+		delete(m.incoming, name)
+		delete(m.finalized, name)
+		return fmt.Errorf("%w: mem cold index file %q CRC mismatch (got 0x%08x, want 0x%08x)",
+			coldqueue.ErrCorruptData, name, gotCRC, expectedChecksum)
 	}
 	m.finalized[name] = true
 	return nil

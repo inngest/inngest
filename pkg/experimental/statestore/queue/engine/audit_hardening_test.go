@@ -516,7 +516,7 @@ func TestQuarantine_DoubleCrashAndMidInstallNoFalseQuarantine(t *testing.T) {
 		idxFS := vfs.NewMem()
 
 		// Create blocks on coldFS representing a partial snapshot install whose
-		// checkpoint LSN (4) > WAL DurableLSN (0), with ONLY coldqueue.install.inprogress
+		// checkpoint LSN (4) > WAL DurableLSN (0), with ONLY install.inprogress
 		// present (NO coldqueue.quarantine.inprogress!).
 		w1, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		if err != nil {

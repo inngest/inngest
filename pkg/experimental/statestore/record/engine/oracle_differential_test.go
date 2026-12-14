@@ -974,7 +974,7 @@ func (h *oracleEngineHarness) snapshot() {
 	for _, blk := range snap.ColdBlocks {
 		name := blk.Filename
 		if err := copyFile(blk.Size, func(off int64, b []byte) (int, error) {
-			return e.ReadColdBlockChunk(name, off, b)
+			return e.readColdBlockChunk(name, off, b)
 		}, func(off int64, b []byte) error {
 			return fresh.WriteColdBlockChunk(name, off, b)
 		}); err != nil {

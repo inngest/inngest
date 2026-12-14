@@ -864,13 +864,13 @@ func TestSnapshotCatchupTransferAndOverlappingPins(t *testing.T) {
 			}
 			aoff += int64(n)
 		}
-		if err := receiver.FinalizeSnapshotFile(sf.Name); err != nil {
+		if err := receiver.FinalizeSnapshotFile(sf.Name, sf.Checksum); err != nil {
 			t.Fatalf("FinalizeSnapshotFile %s: %v", sf.Name, err)
 		}
 	}
 
 	// Also verify zero-byte snapshot file finalize edge case (no WriteSnapshotChunk call).
-	if err := receiver.FinalizeSnapshotFile("qblk-999999.dat"); err != nil {
+	if err := receiver.FinalizeSnapshotFile("qblk-999999.dat", 0); err != nil {
 		t.Fatalf("FinalizeSnapshotFile zero-byte: %v", err)
 	}
 
