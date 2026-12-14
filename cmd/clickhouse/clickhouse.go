@@ -27,20 +27,47 @@ func watchCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "watch",
 		Hidden: true,
-		Usage:  "Internal helper: terminate a managed ClickHouse subprocess if its parent exits uncleanly",
+		Usage:  "Internal supervisor: own and terminate a managed ClickHouse subprocess on stop or parent exit",
 		Flags: []cli.Flag{
-			&cli.IntFlag{
-				Name:     "pid",
+			&cli.StringFlag{
+				Name:     "bin",
 				Required: true,
-				Usage:    "PID of the managed ClickHouse subprocess to terminate on parent death",
+				Usage:    "Path to the clickhouse binary",
 			},
 			&cli.StringFlag{
-				Name:  "ephemeral-dir",
-				Usage: "Optional ephemeral ClickHouse data directory to remove after termination",
+				Name:     "config",
+				Required: true,
+				Usage:    "Path to the generated clickhouse config.xml",
+			},
+			&cli.StringFlag{
+				Name:  "pidfile",
+				Usage: "Path to the clickhouse pidfile",
+			},
+			&cli.StringFlag{
+				Name:  "data-dir",
+				Usage: "Managed ClickHouse data directory",
+			},
+			&cli.BoolFlag{
+				Name:  "ephemeral",
+				Usage: "Remove data-dir after confirmed ClickHouse termination",
+			},
+			&cli.IntFlag{
+				Name:  "lock-fd",
+				Usage: "Inherited file descriptor holding the data-dir flock",
 			},
 		},
 		Action: func(_ context.Context, cmd *cli.Command) error {
-			chdriver.RunParentDeathWatcher(int(cmd.Int("pid")), cmd.String("ephemeral-dir"))
+			code := chdriver.RunSubprocessSupervisor(chdriver.SupervisorConfig{
+				BinPath:    cmd.String("bin"),
+				ConfigPath: cmd.String("config"),
+				PIDPath:    cmd.String("pidfile"),
+				DataDir:    cmd.String("data-dir"),
+				Ephemeral:  cmd.Bool("ephemeral"),
+				LockFD:     int(cmd.Int("lock-fd")),
+			})
+			if code != 0 {
+				os.Exit(code)
+			}
 			return nil
 		},
 	}

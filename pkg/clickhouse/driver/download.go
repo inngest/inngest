@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -260,12 +261,24 @@ func assetNameFor(goos, goarch string) (string, error) {
 	return "", fmt.Errorf("clickhouse: no known release asset for GOOS=%s GOARCH=%s", goos, goarch)
 }
 
+var downloadHTTPClient = &http.Client{
+	Timeout: 15 * time.Minute,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	},
+}
+
 func downloadToFile(ctx context.Context, url string, dst *os.File) (int64, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
 		return 0, "", err
 	}

@@ -73,9 +73,8 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 	}
 
 	var (
-		dataDir      string
-		ephemeralDir string
-		lockFile     *os.File
+		dataDir  string
+		lockFile *os.File
 	)
 	if opts.Persist {
 		if opts.StateDir == "" {
@@ -96,7 +95,6 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		if err != nil {
 			return nil, fmt.Errorf("clickhouse: creating ephemeral data dir: %w", err)
 		}
-		ephemeralDir = dataDir
 		lockFile, err = acquireDataDirLock(dataDir)
 		if err != nil {
 			_ = os.RemoveAll(dataDir)
@@ -105,11 +103,11 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 	}
 
 	cleanupDir := func() {
-		releaseDataDirLock(lockFile)
-		lockFile = nil
 		if !opts.Persist {
 			_ = os.RemoveAll(dataDir)
 		}
+		releaseDataDirLock(lockFile)
+		lockFile = nil
 	}
 
 	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs", "access"} {
@@ -163,6 +161,16 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		startErr error
 	)
 	for attempt := 0; attempt < subprocessMaxPortAttempts; attempt++ {
+		// If a previous attempt handed lockFile to a supervisor that exited on
+		// a port-bind race, re-acquire the lock before retrying.
+		if lockFile == nil {
+			lockFile, err = acquireDataDirLock(dataDir)
+			if err != nil {
+				cleanupDir()
+				return nil, err
+			}
+		}
+
 		tcpPort, httpPort, err = allocateFreePorts()
 		if err != nil {
 			cleanupDir()
@@ -195,7 +203,14 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		}
 
 		pidPath := filepath.Join(dataDir, "clickhouse.pid")
-		proc, startErr = startManagedProcess(ctx, binPath, cfgPath, pidPath, errLogPath, ephemeralDir, httpPort, opts.StartupTimeout)
+		var lockTransferred bool
+		proc, lockTransferred, startErr = startManagedProcess(ctx, binPath, cfgPath, pidPath, errLogPath, dataDir, !opts.Persist, lockFile, httpPort, opts.StartupTimeout)
+		if lockTransferred {
+			// Close our duplicate FD without LOCK_UN so the supervisor holds
+			// the flock continuously until ClickHouse exits and cleanup ends.
+			_ = lockFile.Close()
+			lockFile = nil
+		}
 		if startErr == nil {
 			break
 		}
@@ -286,14 +301,14 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		Database: dbName,
 		Mode:     ModeSubprocess,
 		Caps: Capabilities{
-			UseAsyncInsert:      false,
-			FlushInterval:       200 * time.Millisecond,
-			IsLocal:             true,
-			ReadOnlyViaSettings: false,
+			UseAsyncInsert: false,
+			FlushInterval:  200 * time.Millisecond,
+			IsLocal:        true,
 		},
 		TCPAddr:  tcpAddr,
 		HTTPAddr: httpAddr,
 		DataDir:  dataDir,
+		aliveFn:  proc.alive,
 		closeFn: func(closeCtx context.Context) error {
 			err := proc.stop(closeCtx)
 			cleanupDir()
@@ -348,48 +363,109 @@ func bootstrapSubprocess(ctx context.Context, tcpAddr, dbName, adminPass, rwPass
 }
 
 type managedProcess struct {
-	cmd           *exec.Cmd
-	stderr        *tailBuffer
-	exitCh        chan struct{}
-	disarmWatcher func()
+	cmd      *exec.Cmd
+	stderr   *tailBuffer
+	exitCh   chan struct{}
+	ctrlPipe *os.File // non-nil when running under the detached supervisor
 
-	exitMu  sync.Mutex
-	exitErr error
+	stopOnce sync.Once
+	exitMu   sync.Mutex
+	exitErr  error
 }
 
-func startManagedProcess(ctx context.Context, binPath, cfgPath, pidPath, errLogPath, ephemeralDir string, httpPort int, timeout time.Duration) (*managedProcess, error) {
-	cmd := exec.Command(binPath, "server", "--config-file="+cfgPath, "--pidfile="+pidPath)
-	configureSubprocessPlatform(cmd)
-	cmd.Env = withEnvOverride(os.Environ(), "CLICKHOUSE_WATCHDOG_ENABLE", "0")
-	stderr := newTailBuffer(subprocessStderrTailBytes)
-	cmd.Stderr = stderr
+func (p *managedProcess) alive() bool {
+	if p == nil || p.exitCh == nil {
+		return false
+	}
+	select {
+	case <-p.exitCh:
+		return false
+	default:
+		return true
+	}
+}
 
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("clickhouse: starting server subprocess: %w", err)
+func startManagedProcess(ctx context.Context, binPath, cfgPath, pidPath, errLogPath, dataDir string, ephemeral bool, lockFile *os.File, httpPort int, timeout time.Duration) (*managedProcess, bool, error) {
+	stderr := newTailBuffer(subprocessStderrTailBytes)
+
+	var (
+		cmd             *exec.Cmd
+		ctrlPipeW       *os.File
+		ctrlPipeR       *os.File
+		lockTransferred bool
+	)
+
+	if buildSupervisor := getSupervisorCommand(); buildSupervisor != nil {
+		cfg := SupervisorConfig{
+			BinPath:    binPath,
+			ConfigPath: cfgPath,
+			PIDPath:    pidPath,
+			DataDir:    dataDir,
+			Ephemeral:  ephemeral,
+		}
+		if lockFile != nil {
+			cfg.LockFD = 3
+		}
+		supCmd, err := buildSupervisor(cfg)
+		if err != nil {
+			return nil, false, fmt.Errorf("clickhouse: building supervisor command: %w", err)
+		}
+		pipeR, pipeW, err := os.Pipe()
+		if err != nil {
+			return nil, false, fmt.Errorf("clickhouse: creating supervisor control pipe: %w", err)
+		}
+		configureSubprocessPlatform(supCmd)
+		supCmd.Stdin = pipeR
+		supCmd.Stderr = stderr
+		if lockFile != nil {
+			supCmd.ExtraFiles = []*os.File{lockFile}
+		}
+		cmd = supCmd
+		ctrlPipeR = pipeR
+		ctrlPipeW = pipeW
+	} else {
+		cmd = exec.Command(binPath, "server", "--config-file="+cfgPath, "--pidfile="+pidPath)
+		configureSubprocessPlatform(cmd)
+		cmd.Env = withEnvOverride(os.Environ(), "CLICKHOUSE_WATCHDOG_ENABLE", "0")
+		cmd.Stderr = stderr
 	}
 
-	disarm := startParentDeathWatcher(cmd.Process.Pid, ephemeralDir)
+	if err := cmd.Start(); err != nil {
+		if ctrlPipeR != nil {
+			_ = ctrlPipeR.Close()
+		}
+		if ctrlPipeW != nil {
+			_ = ctrlPipeW.Close()
+		}
+		return nil, false, fmt.Errorf("clickhouse: starting server subprocess: %w", err)
+	}
+	if ctrlPipeR != nil {
+		_ = ctrlPipeR.Close()
+		lockTransferred = lockFile != nil
+	}
 
 	mp := &managedProcess{
-		cmd:           cmd,
-		stderr:        stderr,
-		exitCh:        make(chan struct{}),
-		disarmWatcher: disarm,
+		cmd:      cmd,
+		stderr:   stderr,
+		exitCh:   make(chan struct{}),
+		ctrlPipe: ctrlPipeW,
 	}
 	go func() {
 		err := cmd.Wait()
 		mp.exitMu.Lock()
 		mp.exitErr = err
 		mp.exitMu.Unlock()
-		disarm()
+		if mp.ctrlPipe != nil {
+			mp.stopOnce.Do(func() { _ = mp.ctrlPipe.Close() })
+		}
 		close(mp.exitCh)
 	}()
 
 	if err := mp.waitReady(ctx, httpPort, errLogPath, timeout); err != nil {
 		_ = mp.stop(context.Background())
-		return nil, err
+		return nil, lockTransferred, err
 	}
-	return mp, nil
+	return mp, lockTransferred, nil
 }
 
 func (p *managedProcess) waitReady(ctx context.Context, httpPort int, errLogPath string, timeout time.Duration) error {
@@ -444,9 +520,6 @@ func (p *managedProcess) stop(ctx context.Context) error {
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
-	if p.disarmWatcher != nil {
-		p.disarmWatcher()
-	}
 
 	select {
 	case <-p.exitCh:
@@ -454,9 +527,30 @@ func (p *managedProcess) stop(ctx context.Context) error {
 	default:
 	}
 
-	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-
 	waitDur := shutdownWaitDuration(ctx)
+
+	if p.ctrlPipe != nil {
+		// Signal the supervisor to perform graceful SIGTERM -> SIGKILL -> cleanup.
+		// Even if this process is SIGKILL'd mid-shutdown, the supervisor finishes
+		// stopping ClickHouse and cleaning up the ephemeral directory.
+		p.stopOnce.Do(func() {
+			_, _ = p.ctrlPipe.WriteString("stop\n")
+			_ = p.ctrlPipe.Close()
+		})
+		timer := time.NewTimer(waitDur + 2*time.Second)
+		defer timer.Stop()
+		select {
+		case <-p.exitCh:
+			return nil
+		case <-timer.C:
+			killProcessGroup(p.cmd.Process.Pid)
+			_ = p.cmd.Process.Signal(syscall.SIGKILL)
+			<-p.exitCh
+			return nil
+		}
+	}
+
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
 
 	timer := time.NewTimer(waitDur)
 	defer timer.Stop()

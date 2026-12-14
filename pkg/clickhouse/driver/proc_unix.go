@@ -17,44 +17,76 @@ import (
 )
 
 const (
-	// watcherChildPIDArg / watcherEphemeralDirArg mirror the `inngest clickhouse watch`
-	// hidden subcommand flags.
-	watcherSubcommand      = "clickhouse"
-	watcherWatchAction     = "watch"
-	watcherChildPIDFlag    = "--pid"
-	watcherEphemeralFlag   = "--ephemeral-dir"
+	watcherSubcommand    = "clickhouse"
+	watcherWatchAction   = "watch"
+	watcherBinFlag       = "--bin"
+	watcherConfigFlag    = "--config"
+	watcherPIDFileFlag   = "--pidfile"
+	watcherDataDirFlag   = "--data-dir"
+	watcherEphemeralFlag = "--ephemeral"
+	watcherLockFDFlag    = "--lock-fd"
 )
+
+// SupervisorConfig configures the detached `inngest clickhouse watch`
+// supervisor process that owns the data-directory lock, spawns and waits on
+// ClickHouse directly, and cleans up on graceful stop or parent death.
+type SupervisorConfig struct {
+	BinPath    string
+	ConfigPath string
+	PIDPath    string
+	DataDir    string
+	Ephemeral  bool
+	LockFD     int
+}
 
 var (
-	watcherCmdMu sync.RWMutex
-	watcherCmdFn func(childPID int, ephemeralDir string) (*exec.Cmd, error)
+	supervisorCmdMu sync.RWMutex
+	supervisorCmdFn func(cfg SupervisorConfig) (*exec.Cmd, error)
 )
 
-// EnableCLIWatcher configures the subprocess driver to spawn a detached
-// `<self> clickhouse watch` process that terminates ClickHouse and removes
-// ephemeral data directories if the parent exits uncleanly (e.g. SIGKILL).
+// EnableCLIWatcher configures the subprocess driver to run ClickHouse under a
+// detached `<self> clickhouse watch` supervisor process that owns the data-dir
+// lock, launches and waits on ClickHouse directly, and terminates ClickHouse
+// (plus removes ephemeral data directories after confirmed exit) if the parent
+// exits cleanly or uncleanly (e.g. SIGKILL).
 //
 // Called by the `inngest` CLI entrypoint; omitted by default so library and
 // `go test` callers whose executable does not implement `clickhouse watch`
 // never spawn a mismatched self re-exec.
 func EnableCLIWatcher() {
-	setWatcherCommand(defaultCLIWatcherCommand)
+	setSupervisorCommand(defaultCLISupervisorCommand)
 }
 
-func setWatcherCommand(fn func(childPID int, ephemeralDir string) (*exec.Cmd, error)) {
-	watcherCmdMu.Lock()
-	watcherCmdFn = fn
-	watcherCmdMu.Unlock()
+func setSupervisorCommand(fn func(cfg SupervisorConfig) (*exec.Cmd, error)) {
+	supervisorCmdMu.Lock()
+	supervisorCmdFn = fn
+	supervisorCmdMu.Unlock()
 }
 
-func defaultCLIWatcherCommand(childPID int, ephemeralDir string) (*exec.Cmd, error) {
+func getSupervisorCommand() func(cfg SupervisorConfig) (*exec.Cmd, error) {
+	supervisorCmdMu.RLock()
+	defer supervisorCmdMu.RUnlock()
+	return supervisorCmdFn
+}
+
+func defaultCLISupervisorCommand(cfg SupervisorConfig) (*exec.Cmd, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	args := []string{watcherSubcommand, watcherWatchAction, watcherChildPIDFlag, strconv.Itoa(childPID)}
-	if ephemeralDir != "" {
-		args = append(args, watcherEphemeralFlag, ephemeralDir)
+	args := []string{
+		watcherSubcommand,
+		watcherWatchAction,
+		watcherBinFlag, cfg.BinPath,
+		watcherConfigFlag, cfg.ConfigPath,
+		watcherPIDFileFlag, cfg.PIDPath,
+		watcherDataDirFlag, cfg.DataDir,
+	}
+	if cfg.Ephemeral {
+		args = append(args, watcherEphemeralFlag)
+	}
+	if cfg.LockFD > 0 {
+		args = append(args, watcherLockFDFlag, strconv.Itoa(cfg.LockFD))
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Env = []string{"GOMAXPROCS=1"}
@@ -74,85 +106,82 @@ func killProcessGroup(pid int) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 
-// startParentDeathWatcher spawns a detached watcher process (configured via
-// EnableCLIWatcher) whose stdin is the read end of a pipe whose write end is
-// owned by this process. On normal shutdown, calling the returned disarm func
-// writes "ok\n" and closes the pipe so the watcher exits cleanly without
-// touching childPID. If this process dies uncleanly (e.g. SIGKILL on macOS or
-// Linux), the kernel closes the pipe, causing the watcher to receive EOF,
-// terminate childPID (SIGTERM then SIGKILL to its process group), and remove
-// ephemeralDir when non-empty.
-//
-// Unlike Linux's PR_SET_PDEATHSIG (which is tied to the spawning OS thread and
-// can fire prematurely when the Go runtime exits an OS thread), a pipe FD is
-// process-scoped and works identically on macOS and Linux.
-func startParentDeathWatcher(childPID int, ephemeralDir string) func() {
-	if childPID <= 0 {
-		return func() {}
+// RunSubprocessSupervisor runs the detached supervisor lifecycle:
+//   - Holds the inherited data-dir flock (when cfg.LockFD > 0) across the full
+//     child lifetime and ephemeral directory cleanup.
+//   - Verifies stdin is a parent control pipe (os.ModeNamedPipe).
+//   - Launches ClickHouse in its own process group, forwarding stderr to parent.
+//   - On parent "stop\n" (graceful) or EOF (parent SIGKILL), terminates
+//     ClickHouse (SIGTERM -> grace -> SIGKILL process group), waits for child
+//     exit confirmation, then removes cfg.DataDir when cfg.Ephemeral is set.
+//   - If ClickHouse exits on its own, returns ClickHouse's exit code directly.
+func RunSubprocessSupervisor(cfg SupervisorConfig) int {
+	if cfg.LockFD > 0 {
+		if lf := os.NewFile(uintptr(cfg.LockFD), "data-dir-lock"); lf != nil {
+			defer func() { _ = lf.Close() }()
+		}
 	}
-	watcherCmdMu.RLock()
-	buildCmd := watcherCmdFn
-	watcherCmdMu.RUnlock()
-	if buildCmd == nil {
-		return func() {}
-	}
-	watcher, err := buildCmd(childPID, ephemeralDir)
-	if err != nil || watcher == nil {
-		return func() {}
-	}
-	pipeR, pipeW, err := os.Pipe()
-	if err != nil {
-		return func() {}
-	}
-
-	watcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	watcher.Stdin = pipeR
-
-	if err := watcher.Start(); err != nil {
-		_ = pipeR.Close()
-		_ = pipeW.Close()
-		return func() {}
-	}
-	// Close our copy of the read end immediately so only the watcher holds it.
-	_ = pipeR.Close()
-
-	// Reap the watcher when it exits on clean shutdown so it never lingers as a zombie.
-	go func() {
-		_ = watcher.Wait()
-	}()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_, _ = pipeW.WriteString("ok\n")
-			_ = pipeW.Close()
-		})
-	}
-}
-
-// RunParentDeathWatcher blocks reading stdin (a pipe whose write end is owned
-// by the parent process). When the parent disarms it by writing "ok\n" and
-// closing the pipe, this returns without touching childPID. If the parent
-// exits uncleanly (e.g. SIGKILL), the kernel closes the pipe with empty EOF
-// and this terminates childPID and removes ephemeralDir (when non-empty and
-// prefixed with "inngest-clickhouse-").
-func RunParentDeathWatcher(childPID int, ephemeralDir string) {
-	if childPID <= 0 || childPID == os.Getpid() {
-		return
+	if cfg.BinPath == "" || cfg.ConfigPath == "" {
+		return 1
 	}
 	fi, err := os.Stdin.Stat()
 	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
-		return
+		return 1
 	}
 
-	data, err := io.ReadAll(io.LimitReader(os.Stdin, 16))
-	if err != nil || strings.TrimSpace(string(data)) == "ok" {
-		return
+	cmd := exec.Command(cfg.BinPath, "server", "--config-file="+cfg.ConfigPath, "--pidfile="+cfg.PIDPath)
+	configureSubprocessPlatform(cmd)
+	cmd.Env = withEnvOverride(os.Environ(), "CLICKHOUSE_WATCHDOG_ENABLE", "0")
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "clickhouse supervisor: starting server: %v\n", err)
+		return 1
 	}
 
-	terminatePID(childPID, 2*time.Second)
-	if ephemeralDir != "" && strings.HasPrefix(filepath.Base(ephemeralDir), "inngest-clickhouse-") {
-		_ = os.RemoveAll(ephemeralDir)
+	childDone := make(chan error, 1)
+	go func() {
+		childDone <- cmd.Wait()
+	}()
+
+	parentCtrl := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(io.LimitReader(os.Stdin, 16))
+		parentCtrl <- strings.TrimSpace(string(data))
+	}()
+
+	select {
+	case waitErr := <-childDone:
+		if waitErr == nil {
+			return 0
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() > 0 {
+			return exitErr.ExitCode()
+		}
+		return 1
+
+	case msg := <-parentCtrl:
+		grace := subprocessCancelledShutdownTimeout
+		if msg == "stop" {
+			grace = subprocessShutdownTimeout
+		}
+
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		timer := time.NewTimer(grace)
+		select {
+		case <-childDone:
+			timer.Stop()
+		case <-timer.C:
+			killProcessGroup(cmd.Process.Pid)
+			_ = cmd.Process.Signal(syscall.SIGKILL)
+			<-childDone
+		}
+
+		if cfg.Ephemeral && cfg.DataDir != "" && strings.HasPrefix(filepath.Base(cfg.DataDir), "inngest-clickhouse-") {
+			_ = os.RemoveAll(cfg.DataDir)
+		}
+		return 0
 	}
 }
 
@@ -160,7 +189,7 @@ const staleEphemeralDirMinAge = 2 * time.Minute
 
 // sweepStaleEphemeralDirs removes leftover inngest-clickhouse-* temp dirs from
 // prior hard crashes whose .lock can be acquired non-blockingly (guaranteeing
-// no live devserver owns them).
+// no live devserver or supervisor owns them).
 func sweepStaleEphemeralDirs() {
 	tmpDir := os.TempDir()
 	entries, err := os.ReadDir(tmpDir)
@@ -179,12 +208,12 @@ func sweepStaleEphemeralDirs() {
 		dir := filepath.Join(tmpDir, entry.Name())
 		lockFile, err := acquireDataDirLock(dir)
 		if err != nil {
-			// Locked by a live ClickHouse process; leave untouched.
+			// Locked by a live ClickHouse process or supervisor; leave untouched.
 			continue
 		}
 		reapStalePIDFile(filepath.Join(dir, "clickhouse.pid"))
-		releaseDataDirLock(lockFile)
 		_ = os.RemoveAll(dir)
+		releaseDataDirLock(lockFile)
 	}
 }
 
@@ -213,8 +242,8 @@ func releaseDataDirLock(f *os.File) {
 }
 
 // reapStalePIDFile checks whether pidPath references an orphaned ClickHouse
-// process left behind after a prior crash (for example, SIGKILL of the parent)
-// and terminates it cleanly before removing the stale pidfile.
+// process left behind after a prior crash and terminates it cleanly before
+// removing the stale pidfile.
 func reapStalePIDFile(pidPath string) {
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
