@@ -1,0 +1,1541 @@
+--------------------------- MODULE ShardInstall ---------------------------
+(*
+ * Install, recovery, and WAL reclaim for the shared statestore shard runtime
+ * (Stage 1.1).
+ *
+ * Models:
+ *   - N9:  Release WAL floor (durable install marker before needs-catch-up
+ *          latch and coordinator ForgetShard).
+ *   - N10: Reclaim (capture resetGen, off-lock engine checkpoint with
+ *          CheckpointResult.Deferred on partial apply without latching
+ *          health, fence/resetGen recheck, publish floor F and wal.ckpt R).
+ *   - N11: Recovery with durable coverage check and every zero case
+ *          (K > D quarantine, D = 0 with engine data quarantine, R > K + 1 /
+ *          resetAnchor > K / missing WAL prefix reset empty, R = 0 no ckpt,
+ *          K = 0 empty start, K = 0 replay from start with R = 1, clean
+ *          K = D, replay (K, C] keeping uncommitted suffix (C, D] staged).
+ *   - N12: Snapshot send (commit/flush, WAL pin lowering F, unpin).
+ *   - N13: Snapshot install (latch, marker, stop apply, wipe, multi-family
+ *          write/commit, cut check + snapshot LSN check before WAL reset and
+ *          marker removal, RecShardReset before coordinator checkpoint reset,
+ *          remove marker, set watermarks, register WAL, unfence; concurrent
+ *          reclaim during install).
+ *
+ * Writes, commit advance, and apply progress are environment actions.  they
+ * take facts from ShardCommit and ShardApply only through the named Assume*
+ * predicates, which TestSpecAssumptionsAreProved checks against the owning
+ * module's invariants.
+ *
+ * the positive config checks for deadlock.  the only legal end state is
+ * Finished.  the shard waits for a snapshot install, the resetGen bound forbids
+ * InstallStart, and the crash bound forbids CrashClean.
+ *)
+EXTENDS Naturals, Sequences, FiniteSets, ShardLSN
+
+CONSTANTS
+    LSNLimit,
+    MaxResetGen,
+    MaxCrashes,
+    BugForgetBeforeMarker,
+    BugFloorAboveCheckpoint,
+    BugReclaimIgnoresFenceOrGen,
+    BugCheckpointPassesPartialApply,
+    BugDeferredFailsReclaim,
+    BugQuarantineSkipsMarkerFirst,
+    BugRecoverWithMissingPrefix,
+    BugRecoverUsesFloorNotReplayStart,
+    BugRecoverAppliesUncommittedSuffix,
+    BugRemoveMarkerBeforeWALReset,
+    BugCoordResetBeforeWALReset,
+    BugInstallSkipsLSNCheck,
+    BugRemoveMarkerBeforeCutVerify,
+    BugRegisterMissingAfterInstall
+
+VARIABLES
+    phase,                  \* "running" | "crashed" | "quarantine_move"
+    lsnK,                   \* Engine checkpoint watermark K
+    lsnP,                   \* Persisted commit watermark P
+    lsnC,                   \* Store commit point C
+    lsnD,                   \* Durable WAL tail D (equals S in Install's view)
+    lsnA,                   \* Applied watermark A
+    lsnR,                   \* Durable WAL replay start R (wal.ckpt)
+    lsnF,                   \* In-memory WAL reclaim floor F
+    walMinLSN,              \* Lowest LSN still present in WAL segments
+    wal,                    \* Sequence of WAL ops [key |-> k, val |-> v] up to lsnD
+    engineMap,              \* Bounded KV map state of the engine (at lsnA)
+    ckptMap,                \* Durable checkpoint KV map state on disk (at lsnK)
+    resetGen,               \* Monotonic reset generation (bumped on RecShardReset)
+    resetAnchor,            \* Durable RecShardReset LSN anchor in WAL
+    fenced,                 \* Whether the shard is fenced
+    needsCatchup,           \* Latched needs-catch-up flag
+    installMarker,          \* Durable install marker on disk
+    quarantineMarker,       \* Durable quarantine marker on disk
+    walRegistered,          \* Whether shard is registered with WAL coordinator
+    engineHasData,          \* TRUE iff durable engine files contain non-empty data
+    stagedCount,            \* Number of staged (unapplied) records in (A, D]
+    partialApplyLSN,        \* 0 or LSN of partly applied record
+    resumePos,              \* 0 or 1: resume cursor for partly applied record
+    healthLatched,          \* TRUE iff health was latched unhealthy
+    diskAnomaly,            \* TRUE while crashed state holds an exogenous WAL anomaly
+    crashes,                \* Number of crashes so far (bounded by MaxCrashes)
+    releaseFloorPC,         \* N9: "idle" | "marker_written" | "latched"
+    reclaimPC,              \* N10: "idle" | "started" | "ckpt_done"
+    reclaimSnapGen,         \* resetGen captured at ReclaimStart
+    reclaimTargetK,         \* K checkpointed by in-flight reclaim
+    snapSendPC,             \* N12: "idle" | "pinned"
+    snapSendLSN,            \* Snapshot LSN being sent (0 when idle)
+    snapSendMap,            \* Snapshot KV map captured at SnapshotSendStart
+    livePin,                \* Active WAL pin LSN (0 when no pin)
+    installPC,              \* N13: "idle"|"wiped"|"verify"|"wal_reset"|"coord_reset"|"remove_marker"|"set_watermarks"|"register_wal"
+    installSnapLSN,         \* Target snapshot LSN for active install
+    installSrcWAL,          \* Source committed WAL prefix for active snapshot install
+    installSnapMap,         \* Snapshot KV map committed to disk for active install
+    installCutValid,        \* Multi-family cut consistency of staged snapshot files
+    installLSNValid,        \* Snapshot file LSN matches installSnapLSN
+    installCutVerified,     \* TRUE once multi-family cut check passed
+    installLSNVerified,     \* TRUE once snapshot LSN check passed
+    installWALResetDone,    \* TRUE once RecShardReset appended for this install
+    installCoordResetDone,  \* TRUE once coordinator checkpoint reset for this install
+    recoveredValid,         \* TRUE after a non-catchup recovery completed
+    recoveredCommit,        \* Expected initial commit point from last recovery
+    recoveredLSN,           \* Applied LSN produced by last recovery
+    recoveredMap,           \* KV map produced by last recovery replay
+    installedValid,         \* TRUE after a snapshot install completed
+    recoveryMissingPrefix,  \* TRUE if recovery replayed despite missing WAL prefix
+    installedLSNMismatch    \* TRUE if install completed with mismatched snapshot LSN
+
+vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+          engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
+          installMarker, quarantineMarker, walRegistered, engineHasData,
+          stagedCount, partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+          crashes, releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+          snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+          installSnapLSN, installSrcWAL, installSnapMap, installCutValid,
+          installLSNValid, installCutVerified, installLSNVerified,
+          installWALResetDone, installCoordResetDone, recoveredValid,
+          recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+          recoveryMissingPrefix, installedLSNMismatch>>
+
+Keys == {1, 2}
+Vals == {1, 2}
+EmptyMap == [k \in Keys |-> 0]
+AllOps == [key : Keys, val : Vals]
+
+\* Independent ground-truth fold over committed records log[1..upto].
+RECURSIVE FoldRange(_, _, _, _)
+FoldRange(log, base, lo, hi) ==
+    IF lo > hi THEN base
+    ELSE FoldRange(log, [base EXCEPT ![log[lo].key] = log[lo].val], lo + 1, hi)
+
+FoldCommitted(log, upto) ==
+    FoldRange(log, EmptyMap, 1, upto)
+
+Init ==
+    /\ phase = "running"
+    /\ lsnK = 0
+    /\ lsnP = 0
+    /\ lsnC = 0
+    /\ lsnD = 0
+    /\ lsnA = 0
+    /\ lsnR = 0
+    /\ lsnF = 0
+    /\ walMinLSN = 1
+    /\ wal = <<>>
+    /\ engineMap = EmptyMap
+    /\ ckptMap = EmptyMap
+    /\ resetGen = 1
+    /\ resetAnchor = 0
+    /\ fenced = FALSE
+    /\ needsCatchup = FALSE
+    /\ installMarker = FALSE
+    /\ quarantineMarker = FALSE
+    /\ walRegistered = TRUE
+    /\ engineHasData = FALSE
+    /\ stagedCount = 0
+    /\ partialApplyLSN = 0
+    /\ resumePos = 0
+    /\ healthLatched = FALSE
+    /\ diskAnomaly = FALSE
+    /\ crashes = 0
+    /\ releaseFloorPC = "idle"
+    /\ reclaimPC = "idle"
+    /\ reclaimSnapGen = 0
+    /\ reclaimTargetK = 0
+    /\ snapSendPC = "idle"
+    /\ snapSendLSN = 0
+    /\ snapSendMap = EmptyMap
+    /\ livePin = 0
+    /\ installPC = "idle"
+    /\ installSnapLSN = 0
+    /\ installSrcWAL = <<>>
+    /\ installSnapMap = EmptyMap
+    /\ installCutValid = FALSE
+    /\ installLSNValid = FALSE
+    /\ installCutVerified = FALSE
+    /\ installLSNVerified = FALSE
+    /\ installWALResetDone = FALSE
+    /\ installCoordResetDone = FALSE
+    /\ recoveredValid = FALSE
+    /\ recoveredCommit = 0
+    /\ recoveredLSN = 0
+    /\ recoveredMap = EmptyMap
+    /\ installedValid = FALSE
+    /\ recoveryMissingPrefix = FALSE
+    /\ installedLSNMismatch = FALSE
+
+-----------------------------------------------------------------------------
+\* Named assumptions (proved in ShardCommit and ShardApply).  each environment
+\* action picks its next values from a wide set and the assumption filters
+\* them, so an assumption weakened to TRUE breaks an invariant here.
+
+\* Proved in ShardCommit (FenceKeepsStagedRecords): a fence drops no staged records.
+AssumeFenceKeepsStagedRecords(nextStagedCount) ==
+    nextStagedCount = stagedCount
+
+\* Proved in ShardCommit (LSNOrderInv): watermark ordering K <= P <= C <= D and A <= C.
+AssumeLSNOrderInv(nextP, nextC) ==
+    /\ lsnK <= nextP
+    /\ nextP <= nextC
+    /\ nextC <= lsnD
+    /\ lsnA <= nextC
+
+\* Proved in ShardApply (AppliedIsCompletePrefix): A advances strictly <= C.
+AssumeAppliedIsCompletePrefix(targetA) ==
+    /\ targetA > lsnA
+    /\ targetA <= lsnC
+
+-----------------------------------------------------------------------------
+\* Environment actions (guarded ONLY by named assumptions + local state + bounds).
+
+EnvStageAndSync ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ walRegistered
+    /\ lsnD < LSNLimit
+    /\ \E op \in AllOps :
+        wal' = Append(wal, op)
+    /\ lsnD' = lsnD + 1
+    /\ stagedCount' = stagedCount + 1
+    /\ recoveredValid' = FALSE
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnA, lsnR, lsnF, walMinLSN,
+                   engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredCommit, recoveredLSN,
+                   recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvAdvanceCommit ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ \E nextC \in (lsnC + 1)..LSNLimit :
+        /\ AssumeLSNOrderInv(lsnP, nextC)
+        /\ lsnC' = nextC
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvPersistCommit ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ \E nextP \in (lsnP + 1)..LSNLimit :
+        /\ AssumeLSNOrderInv(nextP, lsnC)
+        /\ lsnP' = nextP
+    /\ UNCHANGED <<phase, lsnK, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvApplyComplete ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ partialApplyLSN = 0
+    /\ stagedCount > 0
+    /\ LET nextA == lsnA + 1
+           op    == wal[nextA]
+       IN
+       /\ lsnA' = nextA
+       /\ AssumeAppliedIsCompletePrefix(lsnA')
+       /\ engineMap' = [engineMap EXCEPT ![op.key] = op.val]
+       /\ stagedCount' = stagedCount - 1
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
+                   wal, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvApplyStartPartial ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ partialApplyLSN = 0
+    /\ stagedCount > 0
+    /\ AssumeAppliedIsCompletePrefix(lsnA + 1)
+    /\ partialApplyLSN' = lsnA + 1
+    /\ resumePos' = 1
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   healthLatched, diskAnomaly, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvApplyFinishPartial ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ partialApplyLSN > 0
+    /\ stagedCount > 0
+    /\ LET op == wal[partialApplyLSN] IN
+       /\ lsnA' = partialApplyLSN
+       /\ AssumeAppliedIsCompletePrefix(lsnA')
+       /\ engineMap' = [engineMap EXCEPT ![op.key] = op.val]
+       /\ stagedCount' = stagedCount - 1
+       /\ partialApplyLSN' = 0
+       /\ resumePos' = 0
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
+                   wal, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData,
+                   healthLatched, diskAnomaly, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+EnvFence ==
+    /\ phase = "running"
+    /\ ~fenced
+    /\ installPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ fenced' = TRUE
+    /\ \E nextCount \in 0..stagedCount :
+        /\ AssumeFenceKeepsStagedRecords(nextCount)
+        /\ stagedCount' = nextCount
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+-----------------------------------------------------------------------------
+\* N9: Release WAL floor (durable marker BEFORE latch and ForgetShard).
+
+ReleaseFloorWriteMarker ==
+    /\ phase = "running"
+    /\ fenced
+    /\ ~needsCatchup
+    /\ installPC = "idle"
+    /\ reclaimPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ walRegistered
+    /\ IF BugForgetBeforeMarker THEN
+           /\ walRegistered' = FALSE
+           /\ needsCatchup' = TRUE
+           /\ lsnF' = 0
+           /\ UNCHANGED <<installMarker, releaseFloorPC>>
+       ELSE
+           /\ installMarker' = TRUE
+           /\ releaseFloorPC' = "marker_written"
+           /\ UNCHANGED <<walRegistered, needsCatchup, lsnF>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, quarantineMarker,
+                   engineHasData, stagedCount, partialApplyLSN, resumePos,
+                   healthLatched, diskAnomaly, crashes, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+ReleaseFloorLatchNeedsCatchup ==
+    /\ phase = "running"
+    /\ releaseFloorPC = "marker_written"
+    /\ needsCatchup' = TRUE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ releaseFloorPC' = "latched"
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, installMarker,
+                   quarantineMarker, walRegistered, engineHasData,
+                   healthLatched, diskAnomaly, crashes, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+ReleaseFloorForgetShard ==
+    /\ phase = "running"
+    /\ releaseFloorPC = "latched"
+    /\ walRegistered' = FALSE
+    /\ lsnF' = 0
+    /\ releaseFloorPC' = "idle"
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+-----------------------------------------------------------------------------
+\* N10: Reclaim (capture resetGen, off-lock checkpoint, recheck, publish F & R).
+
+ReclaimStart ==
+    /\ phase = "running"
+    /\ ~fenced
+    /\ ~needsCatchup
+    /\ installPC = "idle"
+    /\ reclaimPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ walRegistered
+    /\ ~healthLatched
+    /\ reclaimPC' = "started"
+    /\ reclaimSnapGen' = resetGen
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+\* the checkpoint here copies the committed WAL prefix, not engine memory, so a
+\* partial apply cannot reach ckptMap in this model.  ShardApply.tla checks
+\* CheckpointNeverPassesPartialApply against engine memory.
+ReclaimCheckpointComplete ==
+    /\ phase = "running"
+    /\ reclaimPC = "started"
+    /\ installPC = "idle"
+    /\ ~needsCatchup
+    /\ IF BugCheckpointPassesPartialApply /\ partialApplyLSN > 0 THEN
+           /\ lsnK' = partialApplyLSN
+           /\ ckptMap' = FoldRange(wal, ckptMap, lsnK + 1, partialApplyLSN)
+           /\ engineHasData' = TRUE
+           /\ reclaimTargetK' = partialApplyLSN
+           /\ reclaimPC' = "ckpt_done"
+       ELSE
+           /\ LET target == MinLSN(lsnA, lsnP)
+              IN
+              /\ (target > lsnK \/ (lsnK = 0 /\ lsnR = 0 /\ target = 0))
+              /\ lsnK' = target
+              /\ ckptMap' = FoldRange(wal, ckptMap, lsnK + 1, target)
+              /\ engineHasData' = IF target > 0 THEN TRUE ELSE engineHasData
+              /\ reclaimTargetK' = target
+              /\ reclaimPC' = "ckpt_done"
+    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimSnapGen, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+\* CheckpointResult.Deferred is NOT an error and must never latch health.
+ReclaimCheckpointDeferred ==
+    /\ phase = "running"
+    /\ reclaimPC = "started"
+    /\ partialApplyLSN > 0
+    /\ reclaimPC' = "idle"
+    /\ reclaimSnapGen' = 0
+    /\ reclaimTargetK' = 0
+    /\ healthLatched' = IF BugDeferredFailsReclaim THEN TRUE ELSE healthLatched
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, diskAnomaly, crashes,
+                   releaseFloorPC, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+ReclaimPublishFloor ==
+    /\ phase = "running"
+    /\ walRegistered
+    /\ IF BugFloorAboveCheckpoint /\ reclaimPC = "started" /\ lsnC > lsnK THEN
+           /\ lsnF' = lsnC + 1
+           /\ reclaimPC' = "idle"
+           /\ reclaimSnapGen' = 0
+           /\ reclaimTargetK' = 0
+           /\ UNCHANGED <<lsnR, walMinLSN>>
+       ELSE
+           /\ reclaimPC = "ckpt_done"
+           /\ (BugReclaimIgnoresFenceOrGen \/
+               (~fenced /\ ~needsCatchup /\ installPC = "idle" /\ resetGen = reclaimSnapGen))
+           /\ LET rawFloor == reclaimTargetK + 1
+                  effFloor == IF livePin > 0 THEN MinLSN(rawFloor, livePin) ELSE rawFloor
+              IN
+              /\ lsnF' = effFloor
+              /\ lsnR' = MaxLSN(lsnR, effFloor)
+              /\ walMinLSN' = MaxLSN(walMinLSN, effFloor)
+              /\ reclaimPC' = "idle"
+              /\ reclaimSnapGen' = 0
+              /\ reclaimTargetK' = 0
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, wal, engineMap, ckptMap,
+                   resetGen, resetAnchor,
+                   fenced, needsCatchup, installMarker, quarantineMarker,
+                   walRegistered, engineHasData, stagedCount, partialApplyLSN,
+                   resumePos, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Clean abort of an in-flight reclaim when fence, install, or resetGen changed.
+ReclaimAbortStale ==
+    /\ phase = "running"
+    /\ reclaimPC \in {"started", "ckpt_done"}
+    /\ (fenced \/ needsCatchup \/ installPC /= "idle" \/ resetGen /= reclaimSnapGen)
+    /\ reclaimPC' = "idle"
+    /\ reclaimSnapGen' = 0
+    /\ reclaimTargetK' = 0
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, snapSendPC, snapSendLSN, snapSendMap,
+                   livePin, installPC, installSnapLSN, installSrcWAL,
+                   installSnapMap, installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+-----------------------------------------------------------------------------
+\* N12: Snapshot send (commit/flush, pin WAL, read chunks, unpin).
+
+SnapshotSendStart ==
+    /\ phase = "running"
+    /\ ~fenced
+    /\ ~needsCatchup
+    /\ installPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ walRegistered
+    /\ lsnK > 0
+    /\ lsnK = lsnC
+    /\ partialApplyLSN = 0
+    /\ snapSendPC' = "pinned"
+    /\ snapSendLSN' = lsnK
+    /\ snapSendMap' = ckptMap
+    /\ livePin' = lsnK + 1
+    /\ lsnF' = IF lsnF > 0 THEN MinLSN(lsnF, lsnK + 1) ELSE lsnF
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, installPC, installSnapLSN, installSrcWAL,
+                   installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+SnapshotSendFinish ==
+    /\ phase = "running"
+    /\ snapSendPC = "pinned"
+    /\ snapSendPC' = "idle"
+    /\ snapSendLSN' = 0
+    /\ snapSendMap' = EmptyMap
+    /\ livePin' = 0
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, installPC, installSnapLSN, installSrcWAL,
+                   installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+-----------------------------------------------------------------------------
+\* N13: Snapshot install (reclaim may be concurrently in-flight!).
+
+InstallStart ==
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ resetGen < MaxResetGen
+    /\ (fenced \/ needsCatchup)
+    /\ \E targetLSN \in 1..LSNLimit :
+        \E srcWAL \in [1..targetLSN -> AllOps] :
+            /\ installSnapLSN' = targetLSN
+            /\ installSrcWAL' = srcWAL
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ installMarker' = TRUE
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ installSnapMap' = EmptyMap
+    /\ installedValid' = FALSE
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ recoveredValid' = FALSE
+    /\ installPC' = "wiped"
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<phase, lsnD, lsnR, lsnF, walMinLSN, wal, resetGen, resetAnchor,
+                   quarantineMarker, walRegistered, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   recoveredCommit, recoveredLSN, recoveredMap,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallCommitFiles ==
+    /\ phase = "running"
+    /\ installPC = "wiped"
+    /\ \E pair \in {<<TRUE, TRUE>>, <<FALSE, TRUE>>, <<TRUE, FALSE>>} :
+        /\ installCutValid' = pair[1]
+        /\ installLSNValid' = pair[2]
+        /\ lsnK' = IF pair[1] THEN installSnapLSN ELSE 0
+        /\ installSnapMap' =
+               IF pair[1] /\ pair[2] THEN FoldCommitted(installSrcWAL, installSnapLSN)
+               ELSE IF pair[1] /\ ~pair[2] THEN FoldCommitted(installSrcWAL, installSnapLSN - 1)
+               ELSE EmptyMap
+        /\ ckptMap' =
+               IF pair[1] /\ pair[2] THEN FoldCommitted(installSrcWAL, installSnapLSN)
+               ELSE IF pair[1] /\ ~pair[2] THEN FoldCommitted(installSrcWAL, installSnapLSN - 1)
+               ELSE EmptyMap
+        /\ engineHasData' = pair[1]
+    /\ installPC' = "verify"
+    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installSnapLSN, installSrcWAL, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallVerifyCutAndLSN ==
+    /\ phase = "running"
+    /\ installPC = "verify"
+    /\ (installCutValid \/ BugRemoveMarkerBeforeCutVerify)
+    /\ (installLSNValid \/ BugInstallSkipsLSNCheck)
+    /\ installCutVerified' = installCutValid
+    /\ installLSNVerified' = installLSNValid
+    /\ installPC' = "wal_reset"
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallAbortBadCut ==
+    /\ phase = "running"
+    /\ installPC = "verify"
+    /\ ~installCutValid
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallAbortBadLSN ==
+    /\ phase = "running"
+    /\ installPC = "verify"
+    /\ installCutValid
+    /\ ~installLSNValid
+    /\ lsnK' = 0
+    /\ ckptMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallAppendWALReset ==
+    /\ phase = "running"
+    /\ installPC = "wal_reset"
+    /\ IF BugRemoveMarkerBeforeWALReset /\ installMarker THEN
+           /\ installMarker' = FALSE
+           /\ UNCHANGED <<installWALResetDone, resetGen, resetAnchor, wal, lsnD,
+                          lsnP, lsnC, walMinLSN, stagedCount, partialApplyLSN,
+                          resumePos, installPC>>
+       ELSE
+           /\ installWALResetDone' = TRUE
+           /\ resetGen' = resetGen + 1
+           /\ resetAnchor' = installSnapLSN
+           /\ wal' = installSrcWAL
+           /\ lsnD' = installSnapLSN
+           /\ walMinLSN' = installSnapLSN + 1
+           /\ stagedCount' = 0
+           /\ partialApplyLSN' = 0
+           /\ resumePos' = 0
+           /\ IF installCoordResetDone THEN
+                  /\ lsnP' = installSnapLSN
+                  /\ lsnC' = installSnapLSN
+                  /\ installPC' = "remove_marker"
+              ELSE
+                  /\ UNCHANGED <<lsnP, lsnC>>
+                  /\ installPC' = "coord_reset"
+           /\ UNCHANGED installMarker
+    /\ UNCHANGED <<phase, lsnK, lsnA, lsnR, lsnF, engineMap, ckptMap, fenced,
+                   needsCatchup, quarantineMarker, walRegistered,
+                   engineHasData, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallResetCoordinator ==
+    /\ phase = "running"
+    /\ IF BugCoordResetBeforeWALReset /\ installPC = "wal_reset" /\ ~installCoordResetDone THEN
+           /\ lsnR' = installSnapLSN + 1
+           /\ lsnF' = installSnapLSN + 1
+           /\ walMinLSN' = MaxLSN(walMinLSN, installSnapLSN + 1)
+           /\ installCoordResetDone' = TRUE
+           /\ UNCHANGED <<lsnP, lsnC, installPC>>
+       ELSE
+           /\ installPC = "coord_reset"
+           /\ installWALResetDone
+           /\ lsnR' = installSnapLSN + 1
+           /\ lsnF' = installSnapLSN + 1
+           /\ lsnP' = installSnapLSN
+           /\ lsnC' = installSnapLSN
+           /\ installCoordResetDone' = TRUE
+           /\ installPC' = "remove_marker"
+           /\ UNCHANGED walMinLSN
+    /\ UNCHANGED <<phase, lsnK, lsnD, lsnA, wal, engineMap, ckptMap,
+                   resetGen, resetAnchor,
+                   fenced, needsCatchup, installMarker, quarantineMarker,
+                   walRegistered, engineHasData, stagedCount, partialApplyLSN,
+                   resumePos, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallRemoveMarker ==
+    /\ phase = "running"
+    /\ installPC = "remove_marker"
+    /\ installMarker' = FALSE
+    /\ installPC' = "set_watermarks"
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+InstallSetWatermarks ==
+    /\ phase = "running"
+    /\ installPC = "set_watermarks"
+    /\ lsnK' = installSnapLSN
+    /\ lsnA' = installSnapLSN
+    /\ engineMap' = ckptMap
+    /\ installedValid' = TRUE
+    /\ engineHasData' = TRUE
+    /\ installedLSNMismatch' = (installedLSNMismatch \/ ~installLSNVerified)
+    /\ installPC' = "register_wal"
+    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN, wal, ckptMap,
+                   resetGen,
+                   resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, recoveryMissingPrefix>>
+
+InstallRegisterAndUnfence ==
+    /\ phase = "running"
+    /\ installPC = "register_wal"
+    /\ walRegistered' = IF BugRegisterMissingAfterInstall THEN walRegistered ELSE TRUE
+    /\ fenced' = FALSE
+    /\ needsCatchup' = FALSE
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, installMarker, quarantineMarker,
+                   engineHasData, stagedCount, partialApplyLSN, resumePos,
+                   healthLatched, diskAnomaly, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+-----------------------------------------------------------------------------
+\* N11: Crash and Recovery (with distinct action labels for every disjunct).
+
+DropVolatileOnCrash ==
+    /\ lsnF' = 0
+    /\ lsnA' = lsnK
+    /\ engineMap' = ckptMap
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ fenced' = TRUE
+    /\ needsCatchup' = FALSE
+    /\ walRegistered' = FALSE
+    /\ releaseFloorPC' = "idle"
+    /\ reclaimPC' = "idle"
+    /\ reclaimSnapGen' = 0
+    /\ reclaimTargetK' = 0
+    /\ snapSendPC' = "idle"
+    /\ snapSendLSN' = 0
+    /\ snapSendMap' = EmptyMap
+    /\ livePin' = 0
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ recoveredValid' = FALSE
+    /\ installedValid' = FALSE
+
+CrashClean ==
+    /\ \/ (phase = "running" /\ crashes < MaxCrashes)
+       \/ (phase = "quarantine_move" /\ quarantineMarker /\ crashes <= MaxCrashes)
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ lsnC' = lsnP
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
+                   resetGen, resetAnchor,
+                   installMarker, quarantineMarker,
+                   engineHasData, healthLatched, diskAnomaly, recoveredCommit,
+                   recoveredLSN, recoveredMap, recoveryMissingPrefix,
+                   installedLSNMismatch>>
+
+\* Disk anomaly discovered on restart: engine checkpoint K > WAL durable D > 0.
+CrashAnomalyKAheadOfD ==
+    /\ phase = "running"
+    /\ ~installMarker
+    /\ lsnK = LSNLimit
+    /\ LSNLimit >= 2
+    /\ crashes < MaxCrashes
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ diskAnomaly' = TRUE
+    /\ wal' = SubSeq(wal, 1, lsnK - 1)
+    /\ lsnD' = lsnK - 1
+    /\ lsnP' = MinLSN(lsnP, lsnK - 1)
+    /\ lsnC' = MinLSN(lsnP, lsnK - 1)
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, lsnR, walMinLSN, ckptMap, resetGen, resetAnchor,
+                   installMarker, quarantineMarker,
+                   engineHasData, healthLatched, recoveredCommit, recoveredLSN,
+                   recoveredMap, recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Disk anomaly discovered on restart: WAL empty (D = 0) while engine has data.
+CrashAnomalyWALEmptyWithData ==
+    /\ phase = "running"
+    /\ ~installMarker
+    /\ engineHasData
+    /\ lsnK > 0
+    /\ crashes < MaxCrashes
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ diskAnomaly' = TRUE
+    /\ wal' = <<>>
+    /\ lsnD' = 0
+    /\ lsnP' = 0
+    /\ lsnC' = 0
+    /\ lsnR' = 0
+    /\ walMinLSN' = 1
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, ckptMap, resetGen, resetAnchor,
+                   installMarker, quarantineMarker, engineHasData,
+                   healthLatched, recoveredCommit, recoveredLSN, recoveredMap,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Disk anomaly missing-prefix cause 1: ONLY R > K + 1 (walMinLSN <= K + 1, resetAnchor <= K).
+CrashAnomalyReplayStartGap ==
+    /\ phase = "running"
+    /\ ~installMarker
+    /\ lsnK = 0
+    /\ lsnD = LSNLimit
+    /\ resetAnchor = 0
+    /\ walMinLSN = 1
+    /\ LSNLimit >= 2
+    /\ crashes < MaxCrashes
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ diskAnomaly' = TRUE
+    /\ lsnR' = 2
+    /\ lsnC' = lsnP
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, walMinLSN, wal, ckptMap,
+                   resetGen, resetAnchor,
+                   installMarker, quarantineMarker,
+                   engineHasData, healthLatched, recoveredCommit, recoveredLSN,
+                   recoveredMap, recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Disk anomaly missing-prefix cause 2: ONLY resetAnchor > K (R <= K + 1, walMinLSN <= K + 1).
+CrashAnomalyResetAnchorAhead ==
+    /\ phase = "running"
+    /\ ~installMarker
+    /\ lsnK = 0
+    /\ lsnD = LSNLimit
+    /\ lsnR <= 1
+    /\ walMinLSN = 1
+    /\ LSNLimit >= 2
+    /\ crashes < MaxCrashes
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ diskAnomaly' = TRUE
+    /\ resetAnchor' = 1
+    /\ lsnC' = lsnP
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
+                   resetGen,
+                   installMarker, quarantineMarker,
+                   engineHasData, healthLatched, recoveredCommit, recoveredLSN,
+                   recoveredMap, recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Disk anomaly missing-prefix cause 3: ONLY first available WAL LSN > K + 1 (R <= K + 1, resetAnchor <= K).
+CrashAnomalyFirstWALPastK ==
+    /\ phase = "running"
+    /\ ~installMarker
+    /\ lsnK = 0
+    /\ lsnD = LSNLimit
+    /\ lsnR <= 1
+    /\ resetAnchor = 0
+    /\ LSNLimit >= 2
+    /\ crashes < MaxCrashes
+    /\ phase' = "crashed"
+    /\ crashes' = crashes + 1
+    /\ diskAnomaly' = TRUE
+    /\ walMinLSN' = 2
+    /\ lsnC' = lsnP
+    /\ DropVolatileOnCrash
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, wal, ckptMap,
+                   resetGen, resetAnchor,
+                   installMarker, quarantineMarker,
+                   engineHasData, healthLatched, recoveredCommit, recoveredLSN,
+                   recoveredMap, recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Coverage predicate helpers.
+TrueMissingPrefix ==
+    \/ lsnR > lsnK + 1
+    \/ resetAnchor > lsnK
+    \/ (lsnK < lsnD /\ walMinLSN > lsnK + 1)
+
+DetectedReplayStartGap ==
+    /\ ~BugRecoverWithMissingPrefix
+    /\ (IF BugRecoverUsesFloorNotReplayStart THEN lsnF ELSE lsnR) > lsnK + 1
+
+DetectedResetAnchorAhead ==
+    /\ ~BugRecoverWithMissingPrefix
+    /\ resetAnchor > lsnK
+
+DetectedFirstWALPastK ==
+    /\ ~BugRecoverWithMissingPrefix
+    /\ lsnK < lsnD
+    /\ walMinLSN > lsnK + 1
+
+DetectedMissingPrefix ==
+    \/ DetectedReplayStartGap
+    \/ DetectedResetAnchorAhead
+    \/ DetectedFirstWALPastK
+
+RecoveryCoverageOK ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ ~(lsnK > lsnD)
+    /\ ~(lsnD = 0 /\ engineHasData)
+    /\ ~DetectedMissingPrefix
+
+CompleteRecoveryReplay ==
+    LET initC       == InitialRecoveryCommit(lsnP, lsnP, lsnK, lsnR, lsnD)
+        newA        == IF BugRecoverAppliesUncommittedSuffix THEN lsnD ELSE initC
+        replayStart == MaxLSN(lsnK + 1, walMinLSN)
+        replayedMap == FoldRange(wal, ckptMap, replayStart, newA)
+    IN
+    /\ lsnC' = initC
+    /\ lsnA' = newA
+    /\ engineMap' = replayedMap
+    /\ stagedCount' = IF BugRecoverAppliesUncommittedSuffix THEN 0 ELSE lsnD - initC
+    /\ lsnF' = IF lsnK = 0 /\ lsnR = 0 THEN 0 ELSE lsnK + 1
+    /\ walRegistered' = TRUE
+    /\ recoveredValid' = TRUE
+    /\ recoveredCommit' = initC
+    /\ recoveredLSN' = newA
+    /\ recoveredMap' = replayedMap
+    /\ recoveryMissingPrefix' = (recoveryMissingPrefix \/ TrueMissingPrefix)
+    /\ diskAnomaly' = FALSE
+    /\ fenced' = FALSE
+    /\ phase' = "running"
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
+                   resetGen, resetAnchor,
+                   needsCatchup, installMarker, quarantineMarker,
+                   engineHasData, partialApplyLSN, resumePos, healthLatched,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, installedValid, installedLSNMismatch>>
+
+\* Recovery disjunct 1a: durable install marker present -> needsCatchup.
+RecoverInstallMarker ==
+    /\ phase = "crashed"
+    /\ installMarker
+    /\ ~quarantineMarker
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ recoveredMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ installMarker' = TRUE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ walRegistered' = FALSE
+    /\ diskAnomaly' = FALSE
+    /\ phase' = "running"
+    /\ UNCHANGED <<lsnD, lsnR, lsnF, walMinLSN, wal, resetGen, resetAnchor,
+                   quarantineMarker, healthLatched, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, installedValid, recoveryMissingPrefix,
+                   installedLSNMismatch>>
+
+\* Recovery disjunct 1b: durable quarantine marker present (crash during quarantine_move)
+\* -> complete quarantine wipe, write install marker, and latch needsCatchup.
+RecoverQuarantineMarker ==
+    /\ phase = "crashed"
+    /\ quarantineMarker
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ lsnR' = 0
+    /\ lsnF' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ recoveredMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ installMarker' = TRUE
+    /\ quarantineMarker' = FALSE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ walRegistered' = FALSE
+    /\ diskAnomaly' = FALSE
+    /\ phase' = "running"
+    /\ UNCHANGED <<lsnD, walMinLSN, wal, resetGen, resetAnchor,
+                   healthLatched, crashes, releaseFloorPC, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, installedValid, recoveryMissingPrefix,
+                   installedLSNMismatch>>
+
+\* Recovery disjunct 2: K > D (with D > 0) -> quarantine (marker before move!).
+RecoverQuarantineKAheadOfD ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ lsnK > lsnD
+    /\ lsnD > 0
+    /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
+    /\ phase' = "quarantine_move"
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   walRegistered, engineHasData, stagedCount, partialApplyLSN,
+                   resumePos, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+\* Recovery disjunct 3: D = 0 and engine has data -> quarantine (marker first!).
+RecoverQuarantineWALEmptyWithData ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ lsnD = 0
+    /\ engineHasData
+    /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
+    /\ phase' = "quarantine_move"
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   walRegistered, engineHasData, stagedCount, partialApplyLSN,
+                   resumePos, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch>>
+
+QuarantineMoveFilesAndFinish ==
+    /\ phase = "quarantine_move"
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ lsnR' = 0
+    /\ lsnF' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ recoveredMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ installMarker' = TRUE
+    /\ quarantineMarker' = FALSE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ walRegistered' = FALSE
+    /\ diskAnomaly' = FALSE
+    /\ phase' = "running"
+    /\ UNCHANGED <<lsnD, walMinLSN, wal, resetGen, resetAnchor, healthLatched,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, installedValid, recoveryMissingPrefix,
+                   installedLSNMismatch>>
+
+FinishMissingPrefixResetEmpty ==
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ lsnR' = 0
+    /\ lsnF' = 0
+    /\ resetAnchor' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ recoveredMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ installMarker' = TRUE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ walRegistered' = FALSE
+    /\ diskAnomaly' = FALSE
+    /\ phase' = "running"
+    /\ UNCHANGED <<lsnD, walMinLSN, wal, resetGen, quarantineMarker, healthLatched,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, installedValid, recoveryMissingPrefix,
+                   installedLSNMismatch>>
+
+\* Recovery disjunct 4a: missing prefix due to R > K + 1.
+RecoverMissingPrefixReplayStartGap ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ ~(lsnK > lsnD)
+    /\ ~(lsnD = 0 /\ engineHasData)
+    /\ DetectedReplayStartGap
+    /\ FinishMissingPrefixResetEmpty
+
+\* Recovery disjunct 4b: missing prefix due to resetAnchor > K.
+RecoverMissingPrefixResetAnchorAhead ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ ~(lsnK > lsnD)
+    /\ ~(lsnD = 0 /\ engineHasData)
+    /\ ~DetectedReplayStartGap
+    /\ DetectedResetAnchorAhead
+    /\ FinishMissingPrefixResetEmpty
+
+\* Recovery disjunct 4c: missing prefix due to first available WAL LSN > K + 1.
+RecoverMissingPrefixFirstWALPastK ==
+    /\ phase = "crashed"
+    /\ ~installMarker
+    /\ ~quarantineMarker
+    /\ ~(lsnK > lsnD)
+    /\ ~(lsnD = 0 /\ engineHasData)
+    /\ ~DetectedReplayStartGap
+    /\ ~DetectedResetAnchorAhead
+    /\ DetectedFirstWALPastK
+    /\ FinishMissingPrefixResetEmpty
+
+\* Recovery disjunct 5 (zero case): K = 0, empty engine, D = 0, R <= 1.
+RecoverZeroEmpty ==
+    /\ RecoveryCoverageOK
+    /\ lsnK = 0
+    /\ ~engineHasData
+    /\ lsnD = 0
+    /\ CompleteRecoveryReplay
+
+\* Recovery disjunct 6 (zero case): R = 0 (no wal.ckpt written yet), D > 0.
+RecoverZeroRNoCkpt ==
+    /\ RecoveryCoverageOK
+    /\ lsnR = 0
+    /\ lsnD > 0
+    /\ CompleteRecoveryReplay
+
+\* Recovery disjunct 7 (zero case): K = 0, empty engine, R = 1, replay from start.
+RecoverZeroKFromStart ==
+    /\ RecoveryCoverageOK
+    /\ lsnR = 1
+    /\ lsnK = 0
+    /\ ~engineHasData
+    /\ lsnD > 0
+    /\ CompleteRecoveryReplay
+
+\* Recovery disjunct 8 (clean): R > 0, K = D > 0, engine already up to date.
+RecoverCleanUpToDate ==
+    /\ RecoveryCoverageOK
+    /\ lsnR > 0
+    /\ lsnK = lsnD
+    /\ lsnD > 0
+    /\ CompleteRecoveryReplay
+
+\* Recovery disjunct 9 (replay): R > 0, K < D, replay (K, C] and stage (C, D].
+RecoverReplayFromCheckpoint ==
+    /\ RecoveryCoverageOK
+    /\ lsnR > 0
+    /\ lsnK < lsnD
+    /\ ~(lsnR = 1 /\ lsnK = 0 /\ ~engineHasData)
+    /\ CompleteRecoveryReplay
+
+-----------------------------------------------------------------------------
+Next ==
+    \/ EnvStageAndSync
+    \/ EnvAdvanceCommit
+    \/ EnvPersistCommit
+    \/ EnvApplyComplete
+    \/ EnvApplyStartPartial
+    \/ EnvApplyFinishPartial
+    \/ EnvFence
+    \/ ReleaseFloorWriteMarker
+    \/ ReleaseFloorLatchNeedsCatchup
+    \/ ReleaseFloorForgetShard
+    \/ ReclaimStart
+    \/ ReclaimCheckpointComplete
+    \/ ReclaimCheckpointDeferred
+    \/ ReclaimPublishFloor
+    \/ ReclaimAbortStale
+    \/ SnapshotSendStart
+    \/ SnapshotSendFinish
+    \/ InstallStart
+    \/ InstallCommitFiles
+    \/ InstallVerifyCutAndLSN
+    \/ InstallAbortBadCut
+    \/ InstallAbortBadLSN
+    \/ InstallAppendWALReset
+    \/ InstallResetCoordinator
+    \/ InstallRemoveMarker
+    \/ InstallSetWatermarks
+    \/ InstallRegisterAndUnfence
+    \/ CrashClean
+    \/ CrashAnomalyKAheadOfD
+    \/ CrashAnomalyWALEmptyWithData
+    \/ CrashAnomalyReplayStartGap
+    \/ CrashAnomalyResetAnchorAhead
+    \/ CrashAnomalyFirstWALPastK
+    \/ RecoverInstallMarker
+    \/ RecoverQuarantineMarker
+    \/ RecoverQuarantineKAheadOfD
+    \/ RecoverQuarantineWALEmptyWithData
+    \/ QuarantineMoveFilesAndFinish
+    \/ RecoverMissingPrefixReplayStartGap
+    \/ RecoverMissingPrefixResetAnchorAhead
+    \/ RecoverMissingPrefixFirstWALPastK
+    \/ RecoverZeroEmpty
+    \/ RecoverZeroRNoCkpt
+    \/ RecoverZeroKFromStart
+    \/ RecoverCleanUpToDate
+    \/ RecoverReplayFromCheckpoint
+
+\* BoundsExhausted is TRUE when resetGen is at MaxResetGen and the crash count
+\* is at MaxCrashes.  InstallStart and CrashClean then cannot run.
+BoundsExhausted ==
+    /\ resetGen = MaxResetGen
+    /\ crashes >= MaxCrashes
+
+\* Quiescent is TRUE when the shard released its WAL floor and waits for a
+\* snapshot install.  no install, reclaim, floor release or snapshot send is in
+\* flight.
+Quiescent ==
+    /\ phase = "running"
+    /\ needsCatchup
+    /\ fenced
+    /\ installMarker
+    /\ ~walRegistered
+    /\ installPC = "idle"
+    /\ reclaimPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ snapSendPC = "idle"
+
+Finished ==
+    /\ BoundsExhausted
+    /\ Quiescent
+
+\* Done is the only step in a Finished state and changes no variable.  a state
+\* with no enabled step that is not Finished fails the deadlock check.  Next
+\* lists protocol steps only, so Done is not in Next.
+Done ==
+    /\ Finished
+    /\ UNCHANGED vars
+
+Spec == Init /\ [][Next \/ Done]_vars
+
+-----------------------------------------------------------------------------
+\* Invariants.
+
+\* DoneOnlyWhenStuck fails when Done is enabled in a state where another step
+\* can change a variable.  if Finished is weakened to TRUE, Done hides every
+\* deadlock and this invariant fails in the initial state.
+DoneOnlyWhenStuck ==
+    ENABLED Done => ~ENABLED (Next /\ vars' /= vars)
+
+LSNOrderInv ==
+    (phase = "running" /\ ~installMarker /\ ~diskAnomaly /\ installPC = "idle") =>
+        LSNOrder(lsnK, lsnP, lsnC, lsnD, lsnD, lsnA, lsnR, lsnF)
+
+RecoveredEqualsCommittedPrefix ==
+    recoveredValid =>
+        /\ recoveredLSN = recoveredCommit
+        /\ recoveredMap = FoldCommitted(wal, recoveredCommit)
+        /\ engineMap = FoldCommitted(wal, lsnA)
+
+RecoveryRequiresCoverage ==
+    ~recoveryMissingPrefix
+
+UncommittedSuffixStaysStaged ==
+    (phase = "running" /\ ~needsCatchup /\ installPC = "idle") =>
+        /\ lsnA <= lsnC
+        /\ stagedCount = lsnD - lsnA
+
+SnapshotEqualsCommittedPrefix ==
+    /\ (snapSendPC = "pinned" =>
+            /\ snapSendLSN <= lsnC
+            /\ (partialApplyLSN = 0 \/ snapSendLSN < partialApplyLSN)
+            /\ snapSendMap = FoldCommitted(wal, snapSendLSN))
+    /\ ~installedLSNMismatch
+    /\ (installedValid =>
+            /\ engineMap = FoldCommitted(wal, lsnA)
+            /\ ckptMap = FoldCommitted(wal, lsnK))
+
+InstallMarkerSurvivesCrash ==
+    /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => installMarker
+    /\ (installPC \in {"wiped", "verify", "wal_reset", "coord_reset"}) => installMarker
+    /\ (phase = "quarantine_move") => quarantineMarker
+
+MarkerOutlivesCutVerify ==
+    /\ (installWALResetDone => installCutVerified)
+    /\ ((installPC \in {"wal_reset", "coord_reset", "remove_marker", "set_watermarks", "register_wal"}) => installCutVerified)
+    /\ ((installPC /= "idle" /\ ~installMarker) => installCutVerified)
+
+FloorNeverAboveCheckpoint ==
+    /\ ((phase = "running" /\ ~installMarker /\ installPC = "idle" /\ walRegistered) => lsnF <= lsnK + 1)
+    /\ (livePin > 0 => lsnF <= livePin)
+
+ReplayStartNeverAboveCheckpoint ==
+    /\ ((phase = "running" /\ ~installMarker /\ ~diskAnomaly /\ installPC = "idle") => lsnR <= lsnK + 1)
+    /\ ((phase = "running" /\ ~diskAnomaly /\ (~installMarker \/ resetAnchor = 0)) => lsnR <= lsnD + 1)
+
+ResetClearsStagedAndResume ==
+    /\ (installPC /= "idle" => (stagedCount = 0 /\ resumePos = 0 /\ partialApplyLSN = 0))
+    /\ (needsCatchup => (stagedCount = 0 /\ resumePos = 0 /\ partialApplyLSN = 0))
+    /\ (lsnD = resetAnchor /\ resetAnchor > 0 => (stagedCount = 0 /\ resumePos = 0 /\ partialApplyLSN = 0))
+
+DeferredNeverLatchesHealth ==
+    ~healthLatched
+
+=============================================================================

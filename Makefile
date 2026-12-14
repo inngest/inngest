@@ -125,8 +125,12 @@ clean: ## Remove build artifacts
 
 EVERYSTATE ?= everystate
 TLA_WORKERS ?= auto
+ifndef SHARD_TLA_WORKERS
+SHARD_TLA_WORKERS := $(shell n=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); w=$$((n - 4)); if [ $$w -lt 1 ]; then echo 1; else echo $$w; fi)
+endif
 STATESTORE_SPEC_DIR := pkg/experimental/statestore/cluster/spec
 STATESTORE_QUEUE_SPEC_DIR := pkg/experimental/statestore/queue/spec
+STATESTORE_SHARD_SPEC_DIR := pkg/experimental/statestore/shard/spec
 STATESTORE_CHAOS_SEEDS ?= 5
 STATESTORE_TLA_SIM_NUM ?= 2000
 
@@ -252,29 +256,56 @@ statestore-tla-known: ## Verify each statestore TLA+ known-limitation cfg still 
 	done; \
 	exit $$failed
 
+# statestore-tla-shard runs the shard specs with the deadlock check on.  each
+# spec has a Done step that is enabled only in its Finished state, so a stuck
+# state inside the model bounds fails the run.
+.PHONY: statestore-tla-shard
+statestore-tla-shard: ## Model-check the shared shard runtime TLA+ specs (ShardCommit/Apply/Install + overlay, commit liveness, and quiesce liveness)
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_SHARD_SPEC_DIR); \
+	for pair in \
+		"ShardCommit.cfg:ShardCommit.tla" \
+		"ShardCommit_Overlay.cfg:ShardCommit.tla" \
+		"ShardCommit_Liveness.cfg:ShardCommit.tla" \
+		"ShardApply.cfg:ShardApply.tla" \
+		"ShardApply_Liveness.cfg:ShardApply.tla" \
+		"ShardInstall.cfg:ShardInstall.tla"; do \
+		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
+		echo "==> Checking $$cfg ($$spec) [workers=$(SHARD_TLA_WORKERS)]"; \
+		$(EVERYSTATE) -workers $(SHARD_TLA_WORKERS) -config "$$cfg" "$$spec"; \
+	done
+
 .PHONY: statestore-tla-bugs
 statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with the violation on their EXPECT line
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	@set -e; cd $(STATESTORE_SPEC_DIR); \
-	failed=0; \
+	@set -e; failed=0; \
+	cd $(CURDIR)/$(STATESTORE_SPEC_DIR); \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
 		flags=""; case "$$cfg" in RaftMembership_*) flags="-lncheck final";; esac; \
 		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" -deadlock $$flags || failed=1; \
 	done; \
-	exit $$failed
-	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
-	failed=0; \
+	cd $(CURDIR)/$(STATESTORE_QUEUE_SPEC_DIR); \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
 		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" -deadlock || failed=1; \
 	done; \
+	cd $(CURDIR)/$(STATESTORE_SHARD_SPEC_DIR); \
+	for cfg in Shard*_Bug*.cfg; do \
+		spec="$${cfg%%_Bug*}.tla"; \
+		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(SHARD_TLA_WORKERS) "$$cfg" "$$spec" || failed=1; \
+	done; \
 	exit $$failed
 
-.PHONY: statestore-tla-conform
-statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
+.PHONY: statestore-tla-coverage
+statestore-tla-coverage: ## Verify shard spec assume-guarantee links and TLA+ model action coverage
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform' ./pkg/experimental/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 ./pkg/experimental/statestore/cluster -run 'TestSpecAssumptionsAreProved|TestShardModelActionCoverage'
+
+.PHONY: statestore-tla-conform
+statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard & queue TLA+ specs
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-tla-conform-chaos
@@ -284,8 +315,11 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 	CGO_ENABLED=0 go test -v -count=1 -run TestActorConformChaos ./pkg/experimental/statestore/cluster -statestore.actor.conform.chaos=$(STATESTORE_CHAOS_SEEDS)
 	CGO_ENABLED=0 go test -v -count=1 -run TestKVPipelineClusterConformChaos ./pkg/experimental/statestore/cluster -statestore.kv.conform.chaos=$(STATESTORE_CHAOS_SEEDS)
 
+# statestore-tla-all runs every target with SHARD_TLA_WORKERS (ncpu - 4) in
+# place of TLA_WORKERS, so four cores stay free for the rest of the machine.
 .PHONY: statestore-tla-all
-statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
+statestore-tla-all: ## Run all statestore TLA+ model checks, shard specs, bug checks, action coverage, and trace conformance
+	$(MAKE) TLA_WORKERS=$(SHARD_TLA_WORKERS) SHARD_TLA_WORKERS=$(SHARD_TLA_WORKERS) statestore-tla statestore-tla-shard statestore-tla-bugs statestore-tla-coverage statestore-tla-conform
 
 .PHONY: statestore-queue-oracles-long
 statestore-queue-oracles-long: ## Run the three randomized queue oracles for seeds 1 to 40 at 1000 steps each, with the coldqueue placement points on

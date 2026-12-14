@@ -53,6 +53,10 @@ type kvClusterRawObs struct {
 	snap            kvSpecSnap
 	installMarker   bool
 	needsCatchup    bool
+	// installing marks a sample taken between KVShard.WipeForInstall and
+	// KVShard.ResetFromSnapshot.  it contains only fenced, installMarker and
+	// needsCatchup.
+	installing bool
 }
 
 type kvNodePipelineTrace struct {
@@ -490,6 +494,25 @@ func (r *kvClusterTraceRecorder) captureLocked(
 		return
 	}
 
+	// WipeForInstall empties the engine and sets the commit point and lastLSN
+	// to 0 before it emits KV.BeginInstall, and the WAL stays until
+	// ResetFromSnapshot.  KVPipeline.tla has no state for this, so the sample
+	// contains only the fields that BeginInstall sets, as observeBeginInstall
+	// does in kv_pipeline_conformance_test.go.
+	if sh.installing.Load() {
+		marked, err := sh.backend.HasInstallMarker()
+		if err != nil {
+			return
+		}
+		r.appendObsLocked(tr, kvClusterRawObs{
+			fenced:        sh.IsFenced(),
+			installMarker: marked,
+			needsCatchup:  sh.NeedsCatchup(),
+			installing:    true,
+		})
+		return
+	}
+
 	// Read downstream-to-upstream so concurrent forward progress on another
 	// goroutine never creates a torn snapshot (walCkpt <= engDisk+1 <= engMem+1
 	// <= persistedCommit+1 <= commitLSN+1 <= quorumCommit+1 <= len(wal)+1).
@@ -618,6 +641,10 @@ func (r *kvClusterTraceRecorder) captureLocked(
 		needsCatchup:    needsCatchup,
 	}
 
+	r.appendObsLocked(tr, obs)
+}
+
+func (r *kvClusterTraceRecorder) appendObsLocked(tr *kvNodePipelineTrace, obs kvClusterRawObs) {
 	// Deduplicate consecutive identical states (e.g. no-op PersistCommit ticks).
 	b, _ := json.Marshal(obs.toPipelineObs(max(kvConformMaxLSN, tr.peakLSN)).State)
 	if js := string(b); js == tr.lastStateJS {
@@ -629,6 +656,16 @@ func (r *kvClusterTraceRecorder) captureLocked(
 }
 
 func (o kvClusterRawObs) toPipelineObs(maxLSN int) kvPipelineObs {
+	if o.installing {
+		return kvPipelineObs{
+			Action: o.action,
+			State: map[string]any{
+				"fenced":        o.fenced,
+				"installMarker": o.installMarker,
+				"needsCatchup":  o.needsCatchup,
+			},
+		}
+	}
 	st := map[string]any{
 		"wal":             o.wal,
 		"walCkpt":         o.walCkpt,
@@ -678,12 +715,34 @@ func (r *kvClusterTraceRecorder) exportTrace(nodeID string) ([]kvPipelineObs, in
 
 func runKVPipelineConformWithMaxLSN(t *testing.T, everystateBin, tracePath string, maxLSN, hidden int) (string, error) {
 	t.Helper()
+	cmd := exec.Command(everystateBin, append([]string{"conform"}, kvPipelineConformArgs(t, tracePath, maxLSN, hidden)...)...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// kvPipelineConformArgs returns the everystate conform arguments after the
+// subcommand for the KVPipeline spec with MaxLSN set to maxLSN.
+func kvPipelineConformArgs(t *testing.T, tracePath string, maxLSN, hidden int) []string {
+	t.Helper()
 	specDir := kvPipelineSpecDir(t)
 	tmpDir := t.TempDir()
-	specBytes, err := os.ReadFile(filepath.Join(specDir, "KVPipeline.tla"))
+	// Copy KVPipeline.tla and all shared/symlinked *.tla modules (e.g. ShardLSN.tla,
+	// ShardCommit.tla, ShardApply.tla, ShardInstall.tla) into tmpDir because
+	// everystate resolves EXTENDS/INSTANCE modules relative to the spec directory.
+	entries, err := os.ReadDir(specDir)
 	require.NoError(t, err)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".tla") {
+			continue
+		}
+		data, rErr := os.ReadFile(filepath.Join(specDir, name))
+		require.NoError(t, rErr)
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, name), data, 0o600))
+	}
 	specPath := filepath.Join(tmpDir, "KVPipeline.tla")
-	require.NoError(t, os.WriteFile(specPath, specBytes, 0o600))
+	_, err = os.Stat(specPath)
+	require.NoError(t, err)
 
 	cfgBytes, err := os.ReadFile(filepath.Join(specDir, "KVPipeline_Conformance.cfg"))
 	require.NoError(t, err)
@@ -691,17 +750,13 @@ func runKVPipelineConformWithMaxLSN(t *testing.T, everystateBin, tracePath strin
 	cfgPath := filepath.Join(tmpDir, "KVPipeline_Conformance.cfg")
 	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgStr), 0o600))
 
-	cmd := exec.Command(
-		everystateBin,
-		"conform",
+	return []string{
 		"-stutter",
 		"-hidden", fmt.Sprint(hidden),
 		"-config", cfgPath,
 		"-trace", tracePath,
 		specPath,
-	)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	}
 }
 
 func requireKVPipelineConformDynamic(t *testing.T, everystateBin, name string, obs []kvPipelineObs, maxLSN, hidden int) {
@@ -716,17 +771,18 @@ func requireKVPipelineConformDynamic(t *testing.T, everystateBin, name string, o
 	t.Logf("%s (%d observations, maxLSN=%d): %s", name, len(obs), maxLSN, strings.TrimSpace(out))
 }
 
-func requireKVPipelineRejectedDynamic(t *testing.T, everystateBin, name string, obs []kvPipelineObs, maxLSN, hidden int) {
+// requireKVPipelineRejectedDynamic fails unless everystate rejects the
+// corrupt trace for the reason that want names.  every line may bundle hidden
+// steps, so a mismatch is checked by line and action only.
+func requireKVPipelineRejectedDynamic(t *testing.T, everystateBin, name string, obs []kvPipelineObs, maxLSN, hidden int, want shardConformRejection) {
 	t.Helper()
 	tracePath := writeKVPipelineTrace(t, name, obs)
-	out, err := runKVPipelineConformWithMaxLSN(t, everystateBin, tracePath, maxLSN, hidden)
-	if err == nil {
-		t.Fatalf("expected mutated trace %s to be REJECTED by everystate conform, but it conformed:\n%s", name, out)
+	verdict, raw := runShardEverystateVerdict(t, everystateBin, kvPipelineConformArgs(t, tracePath, maxLSN, hidden))
+	if verdict.Status == "ok" {
+		t.Fatalf("corrupt trace %s conformed:\n%s", name, raw)
 	}
-	var exitErr *exec.ExitError
-	require.Truef(t, errors.As(err, &exitErr) && (exitErr.ExitCode() == 12 || exitErr.ExitCode() == 20),
-		"expected everystate exit 12 or 20 for mutated trace %s, got err=%v:\n%s", name, err, out)
-	t.Logf("mutated cluster trace %s rejected as expected (exit %d)", name, exitErr.ExitCode())
+	requireShardVerdictRejects(t, name, verdict, raw, want, hidden > 0)
+	t.Logf("mutated cluster trace %s rejected at line %d: %s", name, verdict.Line, verdict.Message)
 }
 
 // TestKVPipelineClusterEverystateConform drives production-shaped 3-node
@@ -1163,6 +1219,14 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 			require.Positive(t, r.totalHookCount("KV.TruncateWAL"), "expected KV.TruncateWAL hook during suffix truncation")
 			require.Positive(t, r.totalHookCount("KV.TruncateOverlay"), "expected KV.TruncateOverlay hook during suffix truncation")
 
+			// the restarted p0 rejoins in one of two ways.  a truncate from the new
+			// primary removes its LSN 3, or a catchup that starts first finds the
+			// diverged LSN 3 and installs a full snapshot.
+			p0Truncated := r.hookCount(p0, "KV.TruncateWAL") > 0
+			p0Installed := r.hookCount(p0, "KV.BeginInstall") > 0 && r.hookCount(p0, "KV.CompleteCatchupRestore") > 0
+			require.True(t, p0Truncated || p0Installed, "p0 must truncate LSN 3 or install a snapshot")
+			t.Logf("p0 rejoin truncated=%v installed=%v", p0Truncated, p0Installed)
+
 			for _, nid := range []string{p0, fLow, fHigh} {
 				obs, maxLSN := r.exportTrace(nid)
 				require.GreaterOrEqual(t, len(obs), 6, "replica %s trace too short", nid)
@@ -1324,10 +1388,13 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 		t.Run("engine_marker_above_persisted_commit", func(t *testing.T) {
 			mut := cloneObs(obs)
 			idx := len(mut) - 1
+			require.Empty(t, mut[idx].Action, "cluster traces carry no action names")
 			engMem := mut[idx].State["engMem"].(kvSpecEng)
 			engMem.Marker = mut[idx].State["persistedCommit"].(int) + 1
 			mut[idx].State["engMem"] = engMem
-			requireKVPipelineRejectedDynamic(t, everystateBin, "cluster_mut_eng_above_persisted", mut, maxLSN, kvConformHiddenSteps)
+			requireKVPipelineRejectedDynamic(t, everystateBin, "cluster_mut_eng_above_persisted", mut, maxLSN, kvClusterConformHiddenSteps, shardConformRejection{
+				Line: len(mut),
+			})
 		})
 
 		t.Run("wal_ckpt_past_flushed_disk_marker", func(t *testing.T) {
@@ -1335,7 +1402,9 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 			idx := len(mut) - 1
 			engDisk := mut[idx].State["engDisk"].(kvSpecEng)
 			mut[idx].State["walCkpt"] = engDisk.Marker + 2
-			requireKVPipelineRejectedDynamic(t, everystateBin, "cluster_mut_ckpt_past_disk", mut, maxLSN, kvConformHiddenSteps)
+			requireKVPipelineRejectedDynamic(t, everystateBin, "cluster_mut_ckpt_past_disk", mut, maxLSN, kvClusterConformHiddenSteps, shardConformRejection{
+				Line: len(mut),
+			})
 		})
 	})
 }

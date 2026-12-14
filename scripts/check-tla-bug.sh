@@ -5,7 +5,10 @@
 #
 # usage: check-tla-bug.sh EVERYSTATE WORKERS CFG SPEC [everystate flags...]
 #
-# a cfg without an EXPECT line makes the gate fail.
+# a cfg with a "\* EXPECT_DEADLOCK" line must fail with a deadlock, so the
+# script removes -deadlock from the flags.  a cfg with a "\* DEADLOCK_CHECK_OFF"
+# line deadlocks before it reaches its EXPECT violation, so the script adds
+# -deadlock.
 set -u
 
 everystate="$1"
@@ -16,8 +19,34 @@ shift 4
 
 expect="$(sed -n 's/^\\\* EXPECT: *\([A-Za-z0-9_]*\).*/\1/p' "$cfg" | head -n 1)"
 
+if grep -Fxq '\* DEADLOCK_CHECK_OFF' "$cfg"; then
+	case " $* " in
+	*" -deadlock "*) ;;
+	*) set -- -deadlock "$@" ;;
+	esac
+fi
+
+if grep -Fxq '\* EXPECT_DEADLOCK' "$cfg"; then
+	expect=deadlock
+	for flag in "$@"; do
+		shift
+		if [ "$flag" != "-deadlock" ]; then
+			set -- "$@" "$flag"
+		fi
+	done
+fi
+
 out="$("$everystate" -workers "$workers" "$@" -config "$cfg" "$spec" 2>&1)"
 code=$?
+
+if [ "$expect" = deadlock ]; then
+	if [ "$code" -eq 11 ] && grep -Fxq 'Error: Deadlock reached.' <<< "$out"; then
+		echo "OK (deadlock, code=$code): $cfg"
+		exit 0
+	fi
+	echo "FAIL (expected deadlock, got code=$code): $cfg"
+	exit 1
+fi
 
 if [ -z "$expect" ]; then
 	echo "FAIL (no EXPECT line): $cfg"

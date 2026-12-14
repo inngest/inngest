@@ -5,15 +5,17 @@
 // shard runtime owns replication, WAL lifecycle, commit management, snapshot
 // lifecycle, and recovery.
 //
-// This package doc states the target contract that Stages 2 through 5 extract
-// and enforce across all four engines. Stage 0 exceptions in the current code
-// before those migrations complete:
+// This package doc states the target contract for all four engines.  the
+// current code differs from it in these ways.
 //
-//   - Run and idempotency primaries mutate hot state before commit today, so
-//     their Applied watermark (A) can exceed Committed (C) until Stages 4 and
-//     5 move them onto the staged-queue lifecycle.
-//   - Runs track checkpoint watermarks (K) per run rather than as a single
-//     shard-wide watermark today.
+//   - run and idempotency primaries change hot state before commit.  their
+//     Applied watermark (A) can be above Committed (C).
+//   - runs keep a checkpoint watermark (K) for each run, not one for the shard.
+//   - KVShard.TruncateUnappliedSuffix and KVShard.TruncateWAL increment
+//     stageGen but not resetGen.  code that compares resetGen to find a
+//     truncate does not see a KV truncate.
+//   - stageGen and resetGen are in memory only.  they start at 0 each time a
+//     shard opens.
 //
 // # Lifecycle Contract
 //
@@ -37,8 +39,10 @@
 //
 // Every engine and replica role uses the same LSN watermarks:
 //
-//   - S (Staged): Highest LSN the WAL assigned to the shard. A crash can lose
-//     it.
+//   - S (Staged): highest LSN that the WAL assigned to the shard.  a crash
+//     loses the staged records above D.  a truncation drops an uncommitted
+//     suffix.  a snapshot install sets S to the snapshot LSN with
+//     RecShardReset.
 //   - D (Durable): Highest LSN in a local fsync.
 //   - Q (Quorum commit): Highest LSN that the primary's replicator has
 //     committed (see Commit Rule). In implementation, distinguish Q_decided
@@ -46,7 +50,7 @@
 //     OnCommitted) from Q_published (Replicator.committedLSN, stored after
 //     OnCommitted publishes C and before commit waiters wake). Unless noted,
 //     Q in watermark orderings refers to Q_decided.
-//   - C (Committed): The commit point that the store holds. On a primary it
+//   - C (Committed): The commit point that the store keeps. On a primary it
 //     follows Q. On a follower it is min(leader commit, verified local
 //     durable).
 //   - A (Applied): Highest LSN for which engine application is complete. For
@@ -81,14 +85,15 @@
 //     and wakes commit waiters. Waiters therefore never wake before C covers
 //     Q_published, without violating C <= Q_decided <= D.
 //
-// Persisted commit P may be carried by a synced WAL batch. PersistCommittedLSN
+// A synced WAL batch can carry persisted commit P. PersistCommittedLSN
 // does no I/O when a synced batch or wal.ckpt already covers the target LSN;
 // the runtime never adds a wal.ckpt write where a synced batch already carries
 // the commit point.
 //
 // # Permitted Relationships
 //
-// For every engine and every replica role:
+// these relationships apply to every engine and every replica role, except
+// for the differences listed at the top of this file.
 //
 //	K <= P <= C <= D <= S        (and on a primary: C <= Q <= D)
 //	K <= A <= C
@@ -97,19 +102,20 @@
 // Engine-specific and role-specific constraints:
 //
 //   - KV: A <= P, because apply writes to Pebble, which lives outside the WAL.
-//   - Runs and queue: no cold block, spill, or checkpoint holds an LSN above P.
+//   - Runs and queue: no cold block, spill, or checkpoint contains an LSN above P.
 //   - Follower: C is never above the leader's Q, and never above the verified
 //     local durable LSN.
-//   - Fenced and truncation: a fence removes no staged record. Outside a crash
-//     (which loses un-fsynced S back to durable D) or a snapshot install
-//     (which resets S to the snapshot LSN via RecShardReset), S decreases only
-//     by truncation. The truncation anchor is never below committed C (nor
-//     below persisted commit P, applied A, checkpoint K, or
-//     MinNonTruncatableLSN(), enforced by follower/runtime checks and
-//     wal.ErrTruncateBelowCommitted). Truncation drops staged records above
-//     the anchor, lowers S/D (lastLSN) to the anchor, and only clamps any
-//     stale uncommitted in-memory watermarks above the anchor; it never
-//     discards committed records below C.
+//   - Fenced and truncation: a fence removes no staged record.  S decreases
+//     only by a crash, a snapshot install, or a truncation.  a crash loses the
+//     staged records above D.  a snapshot install sets the watermarks to the
+//     snapshot LSN with RecShardReset and increments stageGen and resetGen.
+//     the truncation anchor is at or above max(C, P, A, K).  the WAL refuses a
+//     truncate below the persisted commit with wal.ErrTruncateBelowCommitted.
+//     a truncation does not lower C, P, A, or K.  it drops only the staged
+//     records above the anchor, lowers S and D to the anchor, and clamps only
+//     uncommitted in-memory watermarks above the anchor.  it increments
+//     stageGen and resetGen, so a truncated StagedRecordID is never used
+//     again.  only a snapshot install resets committed watermarks.
 //
 // # Mutation Success Contract
 //
@@ -184,14 +190,14 @@
 // # Staging and Engine Rules
 //
 // On a primary, an engine stages through the runtime Log (Stage, Finish,
-// WaitCommitted). Engines may optionally hook stage and truncate events (for
+// WaitCommitted). An engine can hook stage and truncate events (for
 // example KV's uncommitted per-key version chains or run pre-stage intent
 // tracking).
 //
 // The runtime drives the engine's staged records through Staging (Admit, Add,
-// SetLastLSN, SetPersistedCommitLSN, MinNonTruncatableLSN, AdvanceCommit,
-// Apply, Truncate, Bytes) and Engine (Staging, SpillForHeadroom, Checkpoint,
-// Recover, WipeLocal, Close). Admit handles batches that interleave control
+// SetLastLSN, SetPersistedCommitLSN, AdvanceCommit, Apply, Truncate, Bytes)
+// and Engine (Staging, SpillForHeadroom, Checkpoint, Recover, WipeLocal,
+// Close). Admit handles batches that interleave control
 // records (reset, truncate) with engine records by splitting at control
 // boundaries or inspecting structured items so records dropped by an in-batch
 // truncate do not consume budget.
@@ -224,8 +230,8 @@
 //     returns Deferred (receiving a persistCommit callback so it can persist
 //     commit inside its checkpoint cut without calling the WAL directly), and
 //     the reclaim pass ends without an error and without latching health.
-//   - The runtime holds none of its locks while Apply runs. While waiting for
-//     apply to stop (close, snapshot install, truncate, reset), it holds no
+//   - The runtime keeps none of its locks while Apply runs. While it waits for
+//     apply to stop (close, snapshot install, truncate, reset), it owns no
 //     lock that Apply or a retry can acquire.
 //
 // # Error Classes
@@ -240,7 +246,8 @@
 //   - Transient (e.g. ErrColdIndexDraining, ErrArenaFull,
 //     errApplyColdCacheStale): bounded retry; never latch health. When the
 //     retry bound expires, report the shard as stalled (which is distinct from
-//     unhealthy).
+//     unhealthy).  CheckpointResult.Deferred is not in this class.  it is a
+//     normal control result, listed below.
 //   - Caller validation (e.g. ErrInvalidArg, ErrColdIndexInvalidArg): return
 //     to the caller; never latch health; never retry.
 //

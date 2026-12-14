@@ -11,9 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestShardSpecSharing verifies Stage 0.5 cross-directory TLA+ module sharing:
-//   - cluster/spec/ShardLSN.tla and queue/spec/ShardLSN.tla are relative
-//     symlinks pointing to ../../shard/spec/ShardLSN.tla (no generated copies).
+// TestShardSpecSharing verifies cross-directory TLA+ module sharing:
+//   - cluster/spec/ and queue/spec/ contain relative symlinks to ../../shard/spec/
+//     for ShardLSN.tla, ShardCommit.tla, ShardApply.tla, and ShardInstall.tla
+//     (no generated copies).
 //   - everystate can load ShardLSN via both EXTENDS and INSTANCE through both
 //     symlinks in both model-checking and trace-conformance modes.
 func TestShardSpecSharing(t *testing.T) {
@@ -21,8 +22,12 @@ func TestShardSpecSharing(t *testing.T) {
 	require.True(t, ok)
 	statestoreRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), ".."))
 
-	canonicalTarget, err := filepath.EvalSymlinks(filepath.Join(statestoreRoot, "shard", "spec", "ShardLSN.tla"))
-	require.NoError(t, err)
+	sharedSpecs := []string{
+		"ShardLSN.tla",
+		"ShardCommit.tla",
+		"ShardApply.tla",
+		"ShardInstall.tla",
+	}
 
 	specDirs := []struct {
 		name string
@@ -32,20 +37,25 @@ func TestShardSpecSharing(t *testing.T) {
 		{"queue_spec", filepath.Join(statestoreRoot, "queue", "spec")},
 	}
 
-	const wantRelTarget = "../../shard/spec/ShardLSN.tla"
-	for _, sd := range specDirs {
-		linkPath := filepath.Join(sd.dir, "ShardLSN.tla")
-		info, err := os.Lstat(linkPath)
-		require.NoError(t, err, "missing symlink %s", linkPath)
-		require.NotZero(t, info.Mode()&os.ModeSymlink, "%s must be a symlink, not a generated copy", linkPath)
+	for _, specFile := range sharedSpecs {
+		canonicalTarget, err := filepath.EvalSymlinks(filepath.Join(statestoreRoot, "shard", "spec", specFile))
+		require.NoError(t, err, "missing canonical shard spec %s", specFile)
+		wantRelTarget := "../../shard/spec/" + specFile
 
-		rawTarget, err := os.Readlink(linkPath)
-		require.NoError(t, err)
-		require.Equal(t, wantRelTarget, rawTarget, "%s symlink target must stay relative", linkPath)
+		for _, sd := range specDirs {
+			linkPath := filepath.Join(sd.dir, specFile)
+			info, err := os.Lstat(linkPath)
+			require.NoError(t, err, "missing symlink %s", linkPath)
+			require.NotZero(t, info.Mode()&os.ModeSymlink, "%s must be a symlink, not a generated copy", linkPath)
 
-		resolved, err := filepath.EvalSymlinks(linkPath)
-		require.NoError(t, err)
-		require.Equal(t, canonicalTarget, resolved, "%s must resolve to shard/spec/ShardLSN.tla", linkPath)
+			rawTarget, err := os.Readlink(linkPath)
+			require.NoError(t, err)
+			require.Equal(t, wantRelTarget, rawTarget, "%s symlink target must stay relative", linkPath)
+
+			resolved, err := filepath.EvalSymlinks(linkPath)
+			require.NoError(t, err)
+			require.Equal(t, canonicalTarget, resolved, "%s must resolve to shard/spec/%s", linkPath, specFile)
+		}
 	}
 
 	everystateBin := lookupEverystateBinary(t)
