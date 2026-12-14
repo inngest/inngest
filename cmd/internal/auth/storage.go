@@ -139,6 +139,16 @@ func (s *Store) Save(metadata Metadata, credential Credential, insecure bool) er
 	return nil
 }
 
+// CheckKeyring stores and removes a throwaway secret, so a login without an OS
+// credential store fails before the user approves it in the browser.
+func (s *Store) CheckKeyring() error {
+	if err := s.keyring.Set(keyringService, "probe", "probe"); err != nil {
+		return fmt.Errorf("store OAuth credential in the OS credential store: %w", err)
+	}
+	_ = s.keyring.Delete(keyringService, "probe")
+	return nil
+}
+
 func (s *Store) Metadata() (*Metadata, error) {
 	metadata := &Metadata{}
 	if err := readJSONFile(filepath.Join(s.dir, metadataFile), metadata, false); errors.Is(err, fs.ErrNotExist) {

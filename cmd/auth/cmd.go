@@ -129,8 +129,26 @@ func ComputeLogin(ctx context.Context, out io.Writer) error {
 // openBrowser is replaced in tests
 var openBrowser = cliauth.OpenBrowser
 
+// storageError says how to log in when the OS credential store is unavailable.
+func storageError(err error, opts loginOptions) error {
+	switch {
+	case opts.insecureStorage:
+		return err
+	case opts.intent == "compute":
+		// `inngest deploy` has no --insecure-storage flag
+		return fmt.Errorf("%w; on a trusted machine, run `inngest login --insecure-storage`, then deploy again", err)
+	default:
+		return fmt.Errorf("%w; retry with --insecure-storage only on a trusted machine", err)
+	}
+}
+
 // deviceLogin runs the device flow and saves the new login.
 func deviceLogin(ctx context.Context, manager *cliauth.Manager, issuer string, opts loginOptions) (*cliauth.Metadata, error) {
+	if !opts.insecureStorage {
+		if err := manager.Store().CheckKeyring(); err != nil {
+			return nil, storageError(err, opts)
+		}
+	}
 	resource := cliauth.Resource(issuer)
 	oauthConfig := cliauth.OAuthConfig(issuer)
 	ctx = manager.Context(ctx)
@@ -180,14 +198,7 @@ func deviceLogin(ctx context.Context, manager *cliauth.Manager, issuer string, o
 	if err := manager.Store().Save(*metadata, *credential, opts.insecureStorage); err != nil {
 		// do not leave an unusable server session behind
 		_ = manager.Revoke(ctx, metadata, credential)
-		if !opts.insecureStorage && opts.intent == "compute" {
-			// `inngest deploy` has no --insecure-storage flag
-			return nil, fmt.Errorf("%w; on a trusted machine, run `inngest login --insecure-storage`, then deploy again", err)
-		}
-		if !opts.insecureStorage {
-			return nil, fmt.Errorf("%w; retry with --insecure-storage only on a trusted machine", err)
-		}
-		return nil, err
+		return nil, storageError(err, opts)
 	}
 	if loadErr == nil && previousMetadata.SessionID != metadata.SessionID {
 		if err := manager.Revoke(ctx, previousMetadata, previousCredential); err != nil {

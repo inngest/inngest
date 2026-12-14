@@ -18,7 +18,14 @@ import (
 	cliauth "github.com/inngest/inngest/cmd/internal/auth"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+	"github.com/zalando/go-keyring"
 )
+
+// logins check the OS credential store first; keep tests off the real one
+func TestMain(m *testing.M) {
+	keyring.MockInit()
+	os.Exit(m.Run())
+}
 
 func TestLoginIgnoresCredentialsForAnotherHost(t *testing.T) {
 	dir := t.TempDir()
@@ -296,6 +303,28 @@ func TestComputeLoginReportsStartFailure(t *testing.T) {
 	err := ComputeLogin(context.Background(), &output)
 	require.ErrorContains(t, err, "start device login")
 	require.Equal(t, "Log in to deploy to Inngest Compute.\n", output.String())
+}
+
+// a missing credential store fails before the user is asked to approve
+func TestComputeLoginChecksCredentialStoreFirst(t *testing.T) {
+	keyring.MockInitWithError(errors.New("no credential store"))
+	t.Cleanup(keyring.MockInit)
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no device login starts without a credential store: %s", r.URL.Path)
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	openBrowser = func(string) error {
+		t.Fatal("no browser opens without a credential store")
+		return nil
+	}
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	err := ComputeLogin(context.Background(), &output)
+	require.EqualError(t, err, "store OAuth credential in the OS credential store: no credential store; on a trusted machine, run `inngest login --insecure-storage`, then deploy again")
+	require.NotContains(t, output.String(), "Authorize at")
 }
 
 // TestDeviceLoginNotApproved checks the errors people see when they cancel in
