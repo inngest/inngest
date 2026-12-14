@@ -107,11 +107,11 @@ export function DeployToCloudPopover() {
         align="end"
         sideOffset={8}
         collisionPadding={12}
-        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg p-4 text-xs leading-[18px] shadow-lg"
+        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg py-4 text-xs leading-[18px] shadow-lg"
         aria-labelledby={titleID}
         aria-describedby={descriptionID}
       >
-        <div className="space-y-2.5">
+        <div className="space-y-2.5 px-4">
           <h2
             id={titleID}
             className="text-basis text-xl font-normal leading-[18px]"
@@ -141,7 +141,7 @@ export function DeployToCloudPopover() {
             </Link>
           </p>
         </div>
-        <div className="border-subtle border-t pt-3">
+        <div className="border-subtle border-t px-4 pt-3">
           <Link
             className="inline text-xs"
             href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"
