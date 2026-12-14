@@ -212,7 +212,7 @@ function Consent({
             actions={actions}
           />
         ) : (
-          <div className="border-subtle bg-canvasSubtle rounded-lg border p-0.5">
+          <div className="bg-canvasSubtle rounded-lg p-0.5">
             {selected.length === 1 && levels.inngest_compute === 'write' ? (
               <div className="flex flex-col gap-1 p-4">
                 <h3 className="text-base">Inngest Compute</h3>
