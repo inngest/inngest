@@ -69,7 +69,7 @@ it('records a visible impression once and distinguishes actions from deployment 
   expect(buttons).toHaveLength(1);
   expect(buttons[0].querySelector('svg')).toBeTruthy();
   expect(screen.getByText('View deployment guide')).toBeTruthy();
-  expect(screen.getByText('View sync docs')).toBeTruthy();
+  expect(screen.getByText('View docs')).toBeTruthy();
   fireEvent.click(buttons[0]);
   fireEvent.click(screen.getByRole('button', { name: 'Sync app' }));
   expect(copy.mock.calls.flat()).toEqual(['npx inngest-cli@latest deploy']);
