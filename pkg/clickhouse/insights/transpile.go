@@ -21,6 +21,12 @@ const (
 	// future so dev-server runs queued with slight clock skew or scheduled ahead
 	// remain immediately visible.
 	defaultUpperBoundAhead = 24 * time.Hour
+
+	// Parser safety budgets to prevent excessive CPU/memory consumption on
+	// pathological or adversarial SQL inputs before query execution begins.
+	maxQueryBytes   = 64 << 10 // 64 KiB
+	maxQueryTokens  = 4096
+	maxNestingDepth = 32
 )
 
 const availableTablesList = "events, extended_trace_spans, metadata, runs, step_attempts, steps"
@@ -72,6 +78,7 @@ type TranspileResult struct {
 	Limited         bool
 	Start, End      Position
 	ColumnPathHints [][]PathHint
+	ColumnTypes     []ColumnType
 	Hints           [][]PathHint
 	Diagnostics     []Diagnostic
 
@@ -93,6 +100,15 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 		}
 	}
 
+	if len(sql) > maxQueryBytes {
+		return nil, &ValidationError{
+			Pos:     Position{Offset: 0, Line: 1, Column: 1},
+			End:     Position{Offset: maxQueryBytes, Line: 1, Column: 1},
+			Code:    "query-too-large",
+			Message: fmt.Sprintf("query exceeds maximum length of %d bytes", maxQueryBytes),
+		}
+	}
+
 	tokens, err := lexSQL(sql)
 	if err != nil {
 		return nil, err
@@ -104,6 +120,17 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 			Code:    "empty-query",
 			Message: "query is empty",
 		}
+	}
+	if len(tokens) > maxQueryTokens {
+		return nil, &ValidationError{
+			Pos:     tokens[0].Start,
+			End:     tokens[len(tokens)-1].End,
+			Code:    "query-too-complex",
+			Message: fmt.Sprintf("query exceeds maximum token limit of %d", maxQueryTokens),
+		}
+	}
+	if err := checkNestingBudget(tokens, maxNestingDepth); err != nil {
+		return nil, err
 	}
 
 	// Capture full query span before trimming any optional trailing semicolon.
@@ -206,6 +233,7 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 		Start:           fullStart,
 		End:             fullEnd,
 		ColumnPathHints: t.outerColumnPathHints,
+		ColumnTypes:     t.outerColumnTypes,
 		Hints:           t.outerColumnPathHints,
 		Diagnostics:     t.diagnostics,
 		wildcardTable:   t.outerWildcardTable,
@@ -308,6 +336,7 @@ type transpiler struct {
 	outerNeedsWrapForOffset bool
 	outerWildcardTable      string
 	outerColumnPathHints    [][]PathHint
+	outerColumnTypes        []ColumnType
 	cteTables               map[string]logicalTable
 	lastDerivedTable        logicalTable
 }
@@ -524,6 +553,7 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 	if isOuter {
 		if len(reconciled.columnOrder) > 0 {
 			t.outerColumnPathHints = logicalTablePathHints(reconciled)
+			t.outerColumnTypes = logicalTableColumnTypes(reconciled)
 		}
 		switch {
 		case len(branches) > 1:
