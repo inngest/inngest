@@ -45,10 +45,19 @@ afterEach(() => {
   Reflect.deleteProperty(navigator, 'clipboard');
 });
 
-it('shows both commands and tracks successful copies and external links', async () => {
+it('shows only deploy and tracks successful copies and external links', async () => {
   expect(
     screen.getByText('Compute is available to select accounts.'),
   ).toBeTruthy();
+  expect(screen.queryByText(/inngest-cli@latest login/)).toBeNull();
+  expect(
+    screen.getByText('Your app will appear in Apps on Inngest Cloud.'),
+  ).toBeTruthy();
+  expect(
+    screen
+      .getByRole('link', { name: 'Set up your Dockerfile and inngest.toml' })
+      .getAttribute('href'),
+  ).toContain('ref=dev-server-move-to-cloud#1-create-an-app');
   expect(screen.getByText(/New to Inngest Cloud/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Copy deploy command' }));
   await waitFor(() =>
