@@ -7,8 +7,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
-// WakeApplier non-blockingly notifies the background applier goroutine that
-// committed records or persisted commit watermarks are ready to drain.
+// WakeApplier signals pending work without blocking the replicator.  one wake
+// covers all commits the worker finds.
 func (r *Runtime) WakeApplier() {
 	if r.closed.Load() || r.closing.Load() || r.applyWakeCh == nil {
 		return
@@ -19,8 +19,8 @@ func (r *Runtime) WakeApplier() {
 	}
 }
 
-// NotifyPersistedCommit pushes the latest WAL-persisted commit watermark into
-// Staging and wakes the background applier.
+// NotifyPersistedCommit gives the engine the latest commit saved in the
+// WAL.  pending writes outside the WAL can then resume.
 func (r *Runtime) NotifyPersistedCommit() {
 	r.stageMu.RLock()
 	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
@@ -50,10 +50,9 @@ func (r *Runtime) NotifyPersistedCommit() {
 	r.WakeApplier()
 }
 
-// PauseAndDrainApply blocks new apply steps from starting and waits until any
-// in-flight apply step finishes. NEVER acquires applyMu or reclaimMu, so
-// callers holding Band 1 locks (Truncate, WipeForInstall, ResetFromSnapshot,
-// Close) cannot deadlock with an active Apply or headroom retry.
+// PauseAndDrainApply stops new apply calls and waits for active calls to
+// finish.  the worker must be able to finish without reclaimMu or applyMu
+// because the caller can hold either lock.
 func (r *Runtime) PauseAndDrainApply() {
 	r.applyPaused.Add(1)
 	r.applyStateMu.Lock()
@@ -64,8 +63,7 @@ func (r *Runtime) PauseAndDrainApply() {
 	r.applyStateMu.Unlock()
 }
 
-// ResumeApply releases one PauseAndDrainApply hold and wakes the background
-// applier if committed records remain unapplied.
+// ResumeApply restarts pending work after the last pause ends.
 func (r *Runtime) ResumeApply() {
 	r.applyStateMu.Lock()
 	if r.applyPauseCount > 0 {
@@ -143,6 +141,12 @@ func (r *Runtime) runApplier() {
 			r.applyStalled.Store(true)
 		}
 
+		// Discard any wake token buffered before or during the failed pass so
+		// it does not immediately cancel the backoff timer.
+		select {
+		case <-r.applyWakeCh:
+		default:
+		}
 		stopTimer()
 		delay := backoff
 		backoff = min(backoff*2, r.applierMaxBackoff)
@@ -155,8 +159,8 @@ func (r *Runtime) runApplier() {
 	}
 }
 
-// StepApply runs one bounded apply pass without holding applyMu or reclaimMu.
-// Useful for deterministic tests when DisableBackgroundApplier is true.
+// StepApply runs one pass and reports whether a transient failure needs a
+// retry.
 func (r *Runtime) StepApply(ctx context.Context) (progressed bool, needRetry bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -173,16 +177,14 @@ func (r *Runtime) StepApply(ctx context.Context) (progressed bool, needRetry boo
 	return progressed, needRetry, err
 }
 
-// StepApplyUpTo runs one bounded apply pass up to at most maxLSN (or all
-// committed records when maxLSN == 0), returning any engine error (fatal,
-// transient, or caller validation) directly while still enforcing the runtime's
-// single error classification and sticky fatal health latch.
+// StepApplyUpTo limits apply to maxLSN.  zero lets the pass reach the current
+// commit point.
 func (r *Runtime) StepApplyUpTo(ctx context.Context, maxLSN uint64) (progressed bool, needRetry bool, err error) {
 	return r.stepApplyUpTo(ctx, maxLSN, 0, false)
 }
 
-// StepApplyUpToWithGen behaves like StepApplyUpTo while aborting cleanly as a
-// no-op if the runtime's reset generation no longer matches expectedGen.
+// StepApplyUpToWithGen skips work from before a reset or truncation.  the same
+// LSN can now name a different record.
 func (r *Runtime) StepApplyUpToWithGen(ctx context.Context, maxLSN, expectedGen uint64) (progressed bool, needRetry bool, err error) {
 	return r.stepApplyUpTo(ctx, maxLSN, expectedGen, true)
 }
@@ -207,9 +209,8 @@ func (r *Runtime) stepApplyUpTo(ctx context.Context, maxLSN, expectedGen uint64,
 	return progressed, needRetry, lastErr
 }
 
-// DrainApply applies committed records until A covers C (or until fatal error,
-// stall/ctx cancellation, pause, or close). Never holds applyMu across apply or
-// backoff retries.
+// DrainApply waits for committed records to reach the engine while apply can
+// make progress.  a pause or a pending WAL sync can leave records staged.
 func (r *Runtime) DrainApply(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -246,8 +247,8 @@ func (r *Runtime) DrainApply(ctx context.Context) error {
 			if r.appliedLSN.Load() >= r.committedLSN.Load() {
 				return nil
 			}
-			// Stop cleanly if paused, waiting on external persist commit, or no
-			// further progress is possible so DrainApply never spins at 100% CPU.
+			// another pass must release the pause or persist the
+			// commit.  retrying here would spin.
 			if r.applyPaused.Load() > 0 || !progressed {
 				return nil
 			}
@@ -278,7 +279,6 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		return false, false, nil, nil
 	}
 	if err := r.UnhealthyError(); err != nil {
-		// FatalStopsApply: once fatal storage health is latched, never invoke Apply again.
 		return false, false, err, err
 	}
 
@@ -290,8 +290,6 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		}
 	}
 
-	// Acquire the non-blocking apply execution slot under RuntimeApplyState
-	// (strict leaf) without ever acquiring Band 1 locks.
 	r.applyStateMu.Lock()
 	for r.applyRunning && !r.closed.Load() && !r.closing.Load() && r.applyPauseCount == 0 && r.healthErr == nil {
 		r.applyCond.Wait()
@@ -302,10 +300,8 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		r.applyStateMu.Unlock()
 		return false, false, hErr, hErr
 	}
-	// Avoid retrying the exact same committed record as transient after a
-	// ClassCallerValidation error, while clearing the latch automatically once
-	// newer commits arrive, applied advances, or resetGen changes so subsequent
-	// valid writes are never permanently wedged.
+	// retrying the same invalid record cannot change its result.  a new
+	// commit, apply or reset invalidates the saved error.
 	if r.applyLastErr != nil && r.applyLastIsValidation {
 		if r.committedLSN.Load() == r.applyValidationCommittedLSN &&
 			r.appliedLSN.Load() == r.applyValidationAppliedLSN &&
@@ -428,7 +424,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		prevApplied := r.appliedLSN.Load()
 		res := staging.Apply(upTo)
 
-		// Advance A only up to AppliedThrough (never past a partially applied record).
+		// a partial record still needs its place in the WAL for replay.
 		if res.AppliedThrough > prevApplied {
 			bounded := min(res.AppliedThrough, upTo)
 			if r.advanceAppliedLSN(bounded) {
@@ -438,7 +434,6 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			}
 		}
 
-		// Handle headroom recovery (NeedPersistedCommit > 0, e.g. ErrArenaFull).
 		if res.NeedPersistedCommit > 0 {
 			r.emitTrace("shard.apply.need_persisted_commit", "ApplyNeedPersistedCommit", RecordID{
 				Term:     r.term.Load(),
@@ -502,9 +497,8 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 				StageGen: r.stageGen.Load(),
 			}, nil)
 
-			// Retry Apply immediately without popping head; if retry makes no progress
-			// and still needs headroom, back off cleanly (and unblock foreground
-			// waitVisible callers when retryRes.Err is non-nil).
+			// retry the same record after the spill.  a second failure
+			// without progress needs a delay to avoid a tight retry loop.
 			sim.BuggifyYield("shard.apply.before_retry_step")
 			if stop, lErr, fErr := stopApply(); stop {
 				return progressed, false, lErr, fErr
@@ -605,7 +599,6 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 				StageGen: r.stageGen.Load(),
 			}, nil)
 			r.assertLSNOrder()
-			// Continue draining the partial record in the next iteration unless paused.
 			if r.disableBackgroundApplier {
 				return progressed, false, nil, nil
 			}

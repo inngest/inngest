@@ -9,9 +9,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// Stage appends payload into the shard WAL under RuntimeStage (Band 2) without
-// waiting for disk fsync. Callers hold their engine ordering lock across Stage
-// so WAL LSN order matches staged overlay order without gaps.
+// Stage assigns the WAL record an LSN before the caller adds it to the
+// overlay.  the caller holds the engine ordering lock across both operations
+// so replay sees the same order.
 func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return Staged{}, ErrClosed
@@ -73,9 +73,8 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	}
 
 	forceSync := r.walCoord == nil || r.walCoord.IsAutoSync(r.shardID) || !r.hasHook.Load() || r.hookDetaching.Load()
-	// WAL.AppendStaged* synchronously copies Payload into the WAL buffer before
-	// returning, and Finish clones Payload before handing rec to ReplicationHook
-	// or TailPublisher, so avoid an extra full-payload copy on the staging hot path.
+	// the WAL copies the payload during append.  the caller keeps its buffer
+	// until Finish copies the record for replication.
 	rec := wal.Record{
 		Type:    r.recordType,
 		ShardID: r.shardID,
@@ -119,11 +118,9 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 	}, nil
 }
 
-// Finish waits for local WAL durability, runs any installed ReplicationHook,
-// waits for commit and visibility according to VisibilityMode, and verifies
-// definitive per-RecordID outcome delivery. Every error after staging is
-// wrapped in ErrMutationOutcomeUnknown unless the record is already committed
-// and visible in the same term and reset generation.
+// Finish waits for a committed result that later reads can see.  a failure
+// after Stage can leave the record in the WAL, so ErrMutationOutcomeUnknown
+// does not mean the write was discarded.
 func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -166,9 +163,10 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 		}
 		return wrapOutcomeUnknown(ErrFenced)
 	}
-	if err := ctx.Err(); err != nil {
-		return wrapOutcomeUnknown(contextCauseOrErr(ctx))
-	}
+	// Do not bail out on ctx.Err() before handing the staged record to the
+	// replication hook or tail publisher.  the record already occupies s.ID.LSN
+	// in the WAL; skipping handoff leaves a gap in Tail and stalls unrelated
+	// writes buffered behind it.
 
 	waitLocal := func() error {
 		if r.wal == nil {
@@ -238,6 +236,12 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 		}
 		return wrapOutcomeUnknown(ErrFenced)
 	}
+	if err := ctx.Err(); err != nil {
+		if known, outErr := outcomeKnown(); known {
+			return outErr
+		}
+		return wrapOutcomeUnknown(contextCauseOrErr(ctx))
+	}
 
 	if !r.commitTracking.Load() {
 		if err := r.finishCommitPrimary(s); err != nil {
@@ -255,7 +259,6 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 		}
 	}
 
-	// Ensure visibility according to the engine's VisibilityMode before ack.
 	if err := r.waitVisible(ctx, s.ID, startResetGen); err != nil {
 		if known, outErr := outcomeKnown(); known {
 			return outErr
@@ -288,9 +291,8 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 func (r *Runtime) finishCommitPrimary(s Staged) error {
 	sim.BuggifyYield("shard.finish.before_commit")
 
-	// Atomically validate fencing/stageGen/term AND publish C under a single
-	// stageMu.RLock() so a stale Finish interrupted by Fence + Truncate +
-	// replacement Stage at the same LSN can never commit the replacement record.
+	// hold stageMu across the check and commit.  otherwise an old Finish can
+	// commit a replacement record at the same LSN after truncation.
 	if err := r.advanceCommitGuarded(s.ID.LSN, true, true, s.ID.StageGen, s.ID.Term); err != nil {
 		return err
 	}
@@ -353,9 +355,8 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 	if r.visibilityMode == VisibilityCommitOverlay {
 		return nil
 	}
-	// VisibilityApplied: drive apply directly when background applier is
-	// disabled, otherwise wake the background applier and wait until A covers
-	// id.LSN (or an apply pass reports a non-nil error / health latch).
+	// without a worker, the caller must apply the record before it can return
+	// a visible result.
 	if r.disableBackgroundApplier {
 		for r.appliedLSN.Load() < id.LSN {
 			if err := r.UnhealthyError(); err != nil {
@@ -401,10 +402,8 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 	}
 
 	for {
-		// Capture the wait channel BEFORE checking exit/error latches so any
-		// concurrent latchHealthErr, WipeForInstall, EscalateStuckFenced,
-		// Close, Truncate, ResetFromSnapshot, or apply failure that broadcasts
-		// applyWaitCh after updating state can never cause a missed wakeup.
+		// get the channel before checking the result.  a concurrent apply or
+		// fence can wake the waiter between those operations.
 		r.commitWaitMu.Lock()
 		ch := r.applyWaitCh
 		r.commitWaitMu.Unlock()
@@ -437,9 +436,8 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 			}
 		}
 
-		// In case the applier went idle right before we registered, poke it again,
-		// but never queue a redundant wake while apply is running or backing off
-		// on a transient error (which would cancel runApplier's retry timer).
+		// a wake cancels the retry timer.  wake only an idle worker so
+		// waiting callers cannot bypass the retry delay.
 		if !applyRunning && !applyNeedRetry && (lastApplyErr == nil || ClassifyEngineOp(r.engine, lastApplyErr) == ClassTransient) {
 			r.WakeApplier()
 		}
@@ -452,8 +450,8 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 	}
 }
 
-// WaitCommitted blocks until lsn is committed on this shard, the shard is
-// fenced or closed, or ctx ends.
+// WaitCommitted waits for a commit or returns an error if the shard closes,
+// loses its role or the context ends.
 func (r *Runtime) WaitCommitted(ctx context.Context, lsn uint64) error {
 	return r.waitCommittedWithGen(ctx, lsn, false, 0, 0)
 }
@@ -543,8 +541,8 @@ func (r *Runtime) canBackgroundApply() bool {
 	return r.appliedLSN.Load() < r.committedLSN.Load() || r.applyStalled.Load()
 }
 
-// SetCommittedLSN monotonically advances the shard commit point up to
-// min(lsn, DurableLSN) without performing disk I/O or synchronous apply.
+// SetCommittedLSN publishes a commit without waiting for engine writes.  the
+// replicator holds its lock until this call returns.
 func (r *Runtime) SetCommittedLSN(lsn uint64) {
 	if lsn == 0 || r.closed.Load() || r.closing.Load() {
 		return
@@ -558,11 +556,9 @@ func (r *Runtime) SetCommittedLSN(lsn uint64) {
 	r.AdvanceCommit(lsn)
 }
 
-// AdvanceCommit caps verifiedCommitLSN at DurableLSN (or StagedLSN on a
-// buffered group-commit primary with T_wal > 0, RF >= 2, !IsAutoSync),
-// publishes C into Staging, records min(C, D) in WAL memory so P <= D always
-// holds, marks the shard dirty, wakes commit waiters, and wakes the background
-// applier. Performs zero disk I/O and zero synchronous Apply work.
+// AdvanceCommit limits a follower to its verified durable prefix.  a buffered
+// primary can commit through the staged LSN, but the local WAL can record only
+// the part already synced.
 func (r *Runtime) AdvanceCommit(verifiedCommitLSN uint64) {
 	_ = r.advanceCommitGuarded(verifiedCommitLSN, false, false, 0, 0)
 }
@@ -639,15 +635,15 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 	return nil
 }
 
-// PersistCommit durably persists the WAL commit watermark up to
-// min(lsn, C, D) and forwards the persisted watermark to Staging.
+// PersistCommit saves the commit point through the last locally durable
+// record.  the engine uses that limit for writes outside the WAL.
 func (r *Runtime) PersistCommit(lsn uint64) error {
 	return r.persistCommit(lsn, true)
 }
 
-// PersistCommitAndApply durably persists the WAL commit watermark up to
-// min(lsn, C, D) without racing with the background applier, then synchronously
-// drains committed records up to that persisted watermark.
+// PersistCommitAndApply saves the commit point and applies records until it
+// reaches that point or cannot make progress.  a caller that needs a specific
+// LSN must check AppliedLSN.
 func (r *Runtime) PersistCommitAndApply(ctx context.Context, lsn uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -724,10 +720,9 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	r.stageMu.RUnlock()
 	r.assertLSNOrder()
 
-	// Forward persisted commit to Staging AFTER releasing RuntimeStage so
-	// engines whose SetPersistedCommitLSN acquires higher-rank locks (e.g.
-	// QueueColdGate) never violate lockrank, while guarding against concurrent
-	// wipe/reset/close via generation and lifecycle checks.
+	// the queue can take cold storage locks in
+	// SetPersistedCommitLSN.  release stageMu first and check that the result
+	// still belongs to this shard.
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
@@ -746,7 +741,7 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	return nil
 }
 
-// FlushWAL forces an immediate Fdatasync of any buffered WAL records.
+// FlushWAL syncs buffered records so the shard can leave buffered mode.
 func (r *Runtime) FlushWAL() error {
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed

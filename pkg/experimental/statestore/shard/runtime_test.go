@@ -2830,3 +2830,93 @@ func TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedW
 	})
 }
 
+type recordingLocalSyncHook struct {
+	mu      sync.Mutex
+	records []wal.Record
+}
+
+func (h *recordingLocalSyncHook) OnMutation(ctx context.Context, rec wal.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, rec)
+	h.mu.Unlock()
+	return ctx.Err()
+}
+
+func (h *recordingLocalSyncHook) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	h.mu.Lock()
+	h.records = append(h.records, rec)
+	h.mu.Unlock()
+	if waitLocal != nil {
+		if err := waitLocal(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+type recordingTailPublisher struct {
+	mu      sync.Mutex
+	records []wal.Record
+}
+
+func (p *recordingTailPublisher) Publish(rec wal.Record) {
+	p.mu.Lock()
+	p.records = append(p.records, rec)
+	p.mu.Unlock()
+}
+
+// TestRuntimeFinishCanceledContextStillDeliversToHookAndTail verifies that a
+// context canceled after Stage but before Finish still hands the staged record
+// to the ReplicationHook (and TailPublisher when no hook is installed) so the
+// replication Tail never gets an LSN gap that stalls unrelated writes.
+func TestRuntimeFinishCanceledContextStillDeliversToHookAndTail(t *testing.T) {
+	t.Run("LocalSyncHookReceivesCanceledRecord", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 2051, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+		})
+		hook := &recordingLocalSyncHook{}
+		env.rt.SetReplicationHook(hook)
+
+		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), st.ID.LSN)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err = env.rt.Finish(canceledCtx, st)
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, context.Canceled)
+
+		hook.mu.Lock()
+		got := append([]wal.Record(nil), hook.records...)
+		hook.mu.Unlock()
+		require.Len(t, got, 1, "canceled Finish must still hand staged record to LocalSyncReplicationHook")
+		require.Equal(t, uint64(1), got[0].LSN)
+	})
+
+	t.Run("StandaloneTailReceivesCanceledRecord", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 2052, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+			c.CommitTracking = false
+		})
+		tail := &recordingTailPublisher{}
+		env.rt.SetTail(tail)
+
+		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err = env.rt.Finish(canceledCtx, st)
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, context.Canceled)
+
+		tail.mu.Lock()
+		got := append([]wal.Record(nil), tail.records...)
+		tail.mu.Unlock()
+		require.Len(t, got, 1, "canceled Finish must still publish staged record to TailPublisher")
+		require.Equal(t, uint64(1), got[0].LSN)
+	})
+}
+

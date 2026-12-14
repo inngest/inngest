@@ -41,9 +41,8 @@ type snapshotIndexTagger interface {
 	snapshotIndexTag() string
 }
 
-// maxApplierTransientColdIdxRetries is the number of transient cold index read
-// failures in a row after which ApplyStalled reports true. The applier keeps
-// retrying with backoff and never latches UnhealthyError.
+// maxApplierTransientColdIdxRetries sets when ApplyStalled reports repeated
+// index failures.  the worker keeps retrying while the index recovers.
 const maxApplierTransientColdIdxRetries = 50
 
 func mapShardErr(err error) error {
@@ -70,8 +69,8 @@ func (s *Shard) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
 // SetTerm updates the shard's current replication term.
 func (s *Shard) SetTerm(term uint64) { s.rt.SetTerm(term) }
 
-// SetCommittedLSN monotonically advances the shard's commit watermark with
-// ZERO synchronous Apply and ZERO disk I/O via shard.Runtime.
+// SetCommittedLSN publishes the commit point without applying records.  the
+// replicator holds its lock until the call returns.
 func (s *Shard) SetCommittedLSN(lsn uint64) { s.rt.SetCommittedLSN(lsn) }
 
 // EnableCommitTracking explicitly enables or disables committed-only visibility
@@ -84,9 +83,8 @@ func (s *Shard) SetReplicationHook(hook shard.ReplicationHook) {
 	s.rt.SetReplicationHook(hook)
 }
 
-// SetReadCommitWaiter installs or clears the waiter invoked when a reader or
-// writer waits for an uncommitted overlay record to commit. Installing a
-// non-nil waiter automatically enables commit tracking.
+// SetReadCommitWaiter enables commit tracking when a waiter is
+// installed.  removing the waiter leaves tracking enabled.
 func (s *Shard) SetReadCommitWaiter(w shard.ReadCommitWaiter) {
 	s.rt.SetReadCommitWaiter(w)
 }
@@ -116,9 +114,8 @@ func (s *Shard) Unfence(newTerm uint64) { _ = s.rt.Unfence(newTerm) }
 // writes blocked via shard.Runtime.
 func (s *Shard) UnfenceFollower(newTerm uint64) { _ = s.rt.UnfenceFollower(newTerm) }
 
-// EscalateStuckFenced transitions a fenced Shard pinning the shared WAL into
-// NeedsCatchup and forgets it from the WAL coordinator (clearing only F=0 and
-// preserving P/R) via shard.Runtime.
+// EscalateStuckFenced requires a snapshot before the shard can reopen.  this
+// lets healthy shards reclaim the shared WAL segments.
 func (s *Shard) EscalateStuckFenced() (bool, error) {
 	ok, err := s.rt.EscalateStuckFenced()
 	return ok, mapShardErr(err)
@@ -213,6 +210,15 @@ func (s *Shard) HasPendingApply() bool {
 // NotifyPersistedCommit pushes any WAL-persisted commit watermark into Staging
 // and wakes the background applier goroutine.
 func (s *Shard) NotifyPersistedCommit() { s.rt.NotifyPersistedCommit() }
+
+// HasUnpersistedCommit reports whether committed work on this shard is still
+// ahead of its durably persisted WAL commit watermark (including buffered
+// quorum commits waiting for local WAL durability).
+func (s *Shard) HasUnpersistedCommit() bool { return s.rt.HasUnpersistedCommit() }
+
+// SyncDurableCommitToWAL advances the WAL's in-memory commit watermark up to
+// min(C, D) without performing disk I/O.
+func (s *Shard) SyncDurableCommitToWAL() { s.rt.SyncDurableCommitToWAL() }
 
 // ApplyReplicated durably appends replicated WAL records for this shard and
 // advances the commit watermark.
@@ -318,8 +324,8 @@ func contextCauseOrErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// FlushPendingReplicatedContext drains committed overlay records into DRAM
-// while respecting ctx cancellation via single-flight deduplication.
+// FlushPendingReplicatedContext shares one flush across callers.  canceling
+// one wait must leave the flush available to the others.
 func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()

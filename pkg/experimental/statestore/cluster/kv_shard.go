@@ -103,7 +103,7 @@ func ValidateKVCacheBudget(cacheBytes, memTableBytes int64, replicasPerNode int,
 	return ValidateSharedPebbleCacheBudget(cacheBytes, minBlockCacheBytes, replicasPerNode, memTableBytes, 0, 0)
 }
 
-// KVShardConfig configures a KVShard lifecycle shell backing one KV shard.
+// KVShardConfig supplies the WAL, backing store and limits for one KV shard.
 type KVShardConfig struct {
 	ShardID         uint32
 	Clock           sys.Clock
@@ -116,26 +116,17 @@ type KVShardConfig struct {
 	CommitTracking  bool
 	StartFenced     bool
 
-	// DeferEngineApply keeps SetCommittedLSN and ApplyReplicatedWithCommit
-	// zero-I/O on the replication hot path by recording the commit watermark in
-	// memory (via WAL.RecordCommittedLSN) without writing wal.ckpt or calling
-	// Engine.Apply. A node-wide commit-persist loop later persists wal.ckpt and
-	// invokes NotifyPersistedCommit or ApplyPersisted to drain committed overlay
-	// records into the engine while preserving A <= P.
-	//
-	// When false (standalone mode), SetCommittedLSN, ApplyReplicatedWithCommit,
-	// and single-node Finish persist the commit watermark via
-	// WAL.PersistCommittedLSN and drain committed overlay records synchronously.
+	// DeferEngineApply lets the replicator publish the commit before the node
+	// saves it.  reads use the overlay until the node calls
+	// NotifyPersistedCommit and the engine catches up.  without it, the
+	// caller persists and applies committed writes.
 	DeferEngineApply bool
 
-	// OnOverlayPressure is invoked when DeferEngineApply is true and the
-	// table's overlay byte usage reaches OverlayPressureBytes, waking the
-	// node-wide commit-persist loop early.
+	// OnOverlayPressure wakes the node early so committed records can leave
+	// the overlay before it fills.
 	OnOverlayPressure func()
 
-	// OverlayPressureBytes is the overlay byte threshold that triggers
-	// OnOverlayPressure. Zero defaults to half of OverlayBytes (or half of
-	// kvstore.DefaultOverlayBytes when OverlayBytes is zero).
+	// OverlayPressureBytes defaults to half the overlay budget.
 	OverlayPressureBytes int64
 
 	// NodeID identifies the hosting node in KV.* trace events when TraceSink is set.
@@ -186,10 +177,8 @@ type bgErrorEngine interface {
 // whose primary writes are not fenced.
 var ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate")
 
-// KVShard connects a kvengine.Table and kvengine.Engine (kvpebble.Engine or
-// kvstore.MemEngine) to the shared shard.Runtime lifecycle (WAL, fencing,
-// replication, bounded background apply, WAL reclamation, quarantine, and
-// FileSnapshotStore catchup).
+// KVShard keeps committed writes visible in the overlay while the backing
+// store waits for the WAL to sync.
 type KVShard struct {
 	shardID          uint32
 	nodeID           string
@@ -206,7 +195,6 @@ type KVShard struct {
 	engAdapter *kvShardEngine
 	eng        kvengine.Engine
 
-	// Operational stats, hook accessors, and deduplicated foreground flush wait (strict leaf mutex).
 	statsMu         sync.Mutex
 	repHook         engine.ReplicationHook
 	readWaiter      engine.ReadCommitWaiter
@@ -240,10 +228,9 @@ var (
 	_ kvengine.Log                = (*kvShardLog)(nil)
 )
 
-// OpenKVShard opens a KVShard backed by shard.Runtime, checks for leftover
-// install markers or an engine ahead of the WAL (quarantining when needed),
-// replays durable WAL records above the engine's applied LSN, and registers
-// the shard with the shared WAL coordinator at its recovered reclaim floor.
+// OpenKVShard checks the backing store against the WAL before replay.  an
+// incomplete install or missing WAL prefix leaves the shard waiting for a
+// snapshot.
 func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 	if cfg.Backend == nil {
 		return nil, fmt.Errorf("cluster: KVShardConfig.Backend is required: %w", statestore.ErrInvalidArg)
@@ -327,8 +314,8 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		return nil, err
 	}
 	s.rt = rt
-	// Preserve pre-runtime behavior where a brand-new shard with no WAL records
-	// starts at term 0 until SetTerm, Unfence, or AppendTermBarrier sets a term.
+	// a shard with no recorded term starts at zero.  the first term comes
+	// from the replica or a WAL barrier.
 	if w == nil {
 		rt.SetTerm(0)
 	} else if st, ok := w.ShardState(cfg.ShardID); !ok || st.LastTerm == 0 {
@@ -341,7 +328,7 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 // Runtime returns the underlying shared shard.Runtime.
 func (s *KVShard) Runtime() *shard.Runtime { return s.rt }
 
-// Watermarks returns a consistent point-in-time snapshot of the shard's LSN watermarks.
+// Watermarks reports the shard's progress without stopping writes.
 func (s *KVShard) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 
 // ShardID returns this shard's identifier.
@@ -492,10 +479,9 @@ func (s *KVShard) AppliedLSN() uint64 {
 	return s.rt.AppliedLSN()
 }
 
-// SetCommittedLSN monotonically advances the shard's committed LSN watermark.
-// When DeferEngineApply is true, this performs zero disk I/O via
-// shard.Runtime.SetCommittedLSN. When DeferEngineApply is false, it persists
-// commit and applies committed overlay records synchronously.
+// SetCommittedLSN makes committed writes visible in the overlay.  with
+// DeferEngineApply the node saves the commit later so replication does not
+// wait for engine writes.
 func (s *KVShard) SetCommittedLSN(lsn uint64) {
 	if s.rt.Closed() || lsn == 0 {
 		return
@@ -552,9 +538,8 @@ func (s *KVShard) HealthStats() KVHealthStats {
 	return out
 }
 
-// HasSweepableData reports whether this KV shard has recorded any KV key/list
-// mutation (as opposed to only control records like RecTermBarrier) or
-// recovered non-empty engine state.
+// HasSweepableData keeps the expiry sweep active after writes stop.  a shard
+// with only a new term barrier has no keys to expire.
 func (s *KVShard) HasSweepableData() bool {
 	return s.hasKVData.Load()
 }
@@ -565,9 +550,8 @@ func (s *KVShard) HasPendingReclaim() bool {
 	return s.rt.HasPendingReclaim()
 }
 
-// HasPendingApply reports whether this shard has committed and durably
-// persisted records not yet applied to its backing engine, or a recorded
-// transient apply error awaiting retry.
+// HasPendingApply reports work the engine can retry or apply now.  a commit
+// that the WAL has yet to save cannot reach the backing store.
 func (s *KVShard) HasPendingApply() bool {
 	if s.rt.Closed() || s.rt.Installing() || s.rt.NeedsCatchup() {
 		return false
@@ -601,6 +585,19 @@ func (s *KVShard) NotifyPersistedCommit() {
 		return
 	}
 	s.rt.NotifyPersistedCommit()
+}
+
+// HasUnpersistedCommit reports whether committed work on this shard is still
+// ahead of its durably persisted WAL commit watermark (including buffered
+// quorum commits waiting for local WAL durability).
+func (s *KVShard) HasUnpersistedCommit() bool {
+	return s.rt.HasUnpersistedCommit()
+}
+
+// SyncDurableCommitToWAL advances the WAL's in-memory commit watermark up to
+// min(C, D) without performing disk I/O.
+func (s *KVShard) SyncDurableCommitToWAL() {
+	s.rt.SyncDurableCommitToWAL()
 }
 
 // ApplyPersisted applies committed overlay records up to
@@ -728,9 +725,9 @@ func contextCauseOrErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// FlushPendingReplicatedContext drains committed overlay records into the
-// underlying engine while respecting ctx cancellation so primary promotion
-// cannot hang indefinitely on a slow storage engine.
+// FlushPendingReplicatedContext waits for the engine to reach the commit point
+// seen on entry.  canceling a caller leaves the shared flush running for other
+// callers.
 func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -814,9 +811,8 @@ func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 			if needTarget == 0 || s.rt.AppliedLSN() >= needTarget {
 				return nil
 			}
-			// Apply did not reach needTarget yet (e.g. apply was paused by
-			// PinSnapshot/PauseAndDrainApply, or a transient retry occurred).
-			// Yield briefly while honoring ctx instead of reporting success early.
+			// a pause or retry can end a flush before it reaches the
+			// target.  wait before asking for another pass.
 			timer := time.NewTimer(time.Millisecond)
 			select {
 			case <-timer.C:
@@ -830,9 +826,9 @@ func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 	}
 }
 
-// TruncateUnappliedSuffix clamps the WAL checkpoint, appends a durable
-// RecShardTruncate at anchorLSN, bumps stageGen and resetGen, and drops
-// overlay records above anchorLSN.
+// TruncateUnappliedSuffix discards uncommitted writes above the anchor.  both
+// stageGen and resetGen change so a waiter cannot accept a new write at a
+// reused LSN.
 func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
 	err := s.rt.Truncate(anchorTerm, anchorLSN, anchorHash)
 	if err != nil {
@@ -1305,17 +1301,14 @@ func (s *KVShard) AbortSnapshotInstall() {
 	_ = s.rt.AbortSnapshotInstall()
 }
 
-// Close fences the shard, stops background workers before acquiring lifecycle
-// locks, drains in-flight operations, closes the backing engine and snapshotter,
-// and unregisters the shard from the WAL coordinator without closing the WAL.
+// Close waits for the engine to drain and leaves the shared WAL open for other
+// shards.
 func (s *KVShard) Close() error {
 	return s.rt.Close()
 }
 
-// -----------------------------------------------------------------------------
-// Trace bridge (legacy KVPipeline.tla KV.* events)
-// -----------------------------------------------------------------------------
-
+// emitKVTrace uses the event names in spec/KVPipeline.tla so the model can
+// check the commit and apply order for this shard.
 func (s *KVShard) emitKVTrace(action string, params []any, extra map[string]any) {
 	if s.traceSink == nil {
 		return
@@ -1537,8 +1530,8 @@ func (l *kvShardLog) Finish(ctx context.Context, st kvengine.Staged) error {
 	if !l.isCurrentTable() {
 		return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
 	}
-	// In standalone non-deferred mode, apply committed records synchronously so
-	// callers immediately see EngineAppliedLSN >= st.LSN.
+	// a local shard without a worker must apply the record before Finish
+	// returns.
 	if !l.shard.deferEngineApply && !l.shard.rt.CommitTracking() {
 		if err := l.shard.PersistAndApplyCommitted(); err != nil {
 			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
@@ -2106,9 +2099,11 @@ func (nopKVStaging) SetLastLSN(uint64)                     {}
 func (nopKVStaging) SetPersistedCommitLSN(uint64)          {}
 func (nopKVStaging) MinNonTruncatableLSN() uint64          { return 0 }
 func (nopKVStaging) AdvanceCommit(uint64)                  {}
-func (nopKVStaging) Apply(uint64) shard.ApplyResult        { return shard.ApplyResult{Err: engine.ErrEngineClosed} }
-func (nopKVStaging) Truncate(uint64)                       {}
-func (nopKVStaging) Bytes() int64                          { return 0 }
+func (nopKVStaging) Apply(uint64) shard.ApplyResult {
+	return shard.ApplyResult{Err: engine.ErrEngineClosed}
+}
+func (nopKVStaging) Truncate(uint64) {}
+func (nopKVStaging) Bytes() int64    { return 0 }
 
 // -----------------------------------------------------------------------------
 // kvReadObservingEngine: routes all Table engine read errors to rt.RecordReadError

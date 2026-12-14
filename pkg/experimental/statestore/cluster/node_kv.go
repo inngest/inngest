@@ -456,6 +456,8 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 type deferredApplyShard interface {
 	ShardID() uint32
 	HasPendingApply() bool
+	HasUnpersistedCommit() bool
+	SyncDurableCommitToWAL()
 	NotifyPersistedCommit()
 }
 
@@ -505,7 +507,7 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.kv.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		if ms.kv.HasPendingApply() || ms.kv.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
 			n.commitDirty.MarkDirty(sid)
 		}
 		if ms.kv.HasSweepableData() {
@@ -517,7 +519,7 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.queue.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
 			n.commitDirty.MarkDirty(sid)
 		}
 		if queueShardHasLeaderWork(ms.queue) {
@@ -580,15 +582,15 @@ func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persi
 	}
 	for _, sh := range shards {
 		sid := sh.ShardID()
-		if persistErr != nil || sh.HasPendingApply() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
 			n.commitDirty.MarkDirty(sid)
 		}
 	}
 }
 
-// hasUnpersistedCommit reports whether at least one dirty deferred-apply
-// shard (KV or Queue) has a committed LSN ahead of its durably persisted
-// commit watermark in the WAL.
+// hasUnpersistedCommit checks whether a WAL sync can save a newer commit point
+// for any selected shard.  it first pushes any buffered quorum commits whose
+// WAL records have since flushed into the WAL's in-memory commit map.
 func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
 	if n.walCoord == nil {
 		return false
@@ -597,19 +599,31 @@ func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
 	if w == nil {
 		return false
 	}
+	found := false
 	for _, sh := range shards {
+		sh.SyncDurableCommitToWAL()
 		sid := sh.ShardID()
 		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
+			found = true
+		}
+	}
+	return found
+}
+
+// hasBufferedUnpersistedCommit reports whether any selected shard still has a
+// committed LSN ahead of its persisted WAL commit watermark (for example,
+// waiting for local WAL durability to catch up to a buffered quorum commit).
+func (n *Node) hasBufferedUnpersistedCommit(shards []deferredApplyShard) bool {
+	for _, sh := range shards {
+		if sh.HasUnpersistedCommit() {
 			return true
 		}
 	}
 	return false
 }
 
-// hasUnpersistedCommitBlockingApply reports whether any dirty deferred-apply
-// shard has an unpersisted commit watermark and has already drained its
-// previously persisted records, so persisting wal.ckpt now will immediately
-// unblock apply or spill.
+// hasUnpersistedCommitBlockingApply identifies shards that need a commit sync
+// before apply or a spill can continue.
 func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bool {
 	if n.walCoord == nil {
 		return false
@@ -618,22 +632,26 @@ func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bo
 	if w == nil {
 		return false
 	}
+	found := false
 	for _, sh := range shards {
+		sh.SyncDurableCommitToWAL()
+		if found {
+			continue
+		}
 		sid := sh.ShardID()
 		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
-			// QueueShard cold spills are gated on persistedCommitLSN, so even
-			// when HasPendingApply() is true (e.g. follower apply blocked on
-			// ErrArenaFull waiting to spill), persisting wal.ckpt immediately
-			// unblocks spill and apply.
+			// a queue with pending work can still need a sync.  a full
+			// arena blocks apply until the queue can spill committed items.
 			if _, isQueue := sh.(*QueueShard); isQueue {
-				return true
+				found = true
+				continue
 			}
 			if !sh.HasPendingApply() {
-				return true
+				found = true
 			}
 		}
 	}
-	return false
+	return found
 }
 
 func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
@@ -680,19 +698,15 @@ func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
 	return persistErr
 }
 
-// PersistKVCommitsNow executes one synchronous node-wide commit-persistence
-// and apply-notification pass across dirty deferred-apply shards (KV and
-// Queue). When no such shards are dirty or none has an unpersisted commit
-// watermark, it skips wal.ckpt I/O completely and still wakes any dirty shard
-// with pending apply work.
+// PersistKVCommitsNow saves pending commits for marked KV and queue
+// shards.  records already synced with a WAL batch can reach the engine
+// without another write to wal.ckpt.
 func (n *Node) PersistKVCommitsNow() error {
 	return n.persistDeferredCommits(n.takeDirtyDeferredApplyShards())
 }
 
-// kvCommitPersistLoop runs a single node-wide commit-persister goroutine that
-// wakes KV apply workers periodically using WAL-piggybacked commit watermarks
-// and falls back to explicit wal.ckpt persistence when idle or under overlay
-// pressure.
+// kvCommitPersistLoop lets a WAL batch carry the commit point.  an idle WAL or
+// a full overlay needs a separate sync so apply can continue.
 func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	periodicCh := make(chan struct{}, 1)
 	earlyCh := make(chan struct{}, 1)
@@ -823,7 +837,13 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 				runPersistPass(shards)
 				return
 			}
-			lastCkptMono = now
+			if !n.hasBufferedUnpersistedCommit(shards) {
+				lastCkptMono = now
+			}
+		} else {
+			for _, sh := range shards {
+				sh.SyncDurableCommitToWAL()
+			}
 		}
 		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
 		n.persistVisitedShards.Add(uint64(len(shards)))
@@ -875,8 +895,8 @@ func kvSweepSeed(shardID uint32, bootID string, nowNano int64) uint64 {
 	return h.Sum64()
 }
 
-// kvSweepLoop periodically sweeps expired KV keys on every mounted KV shard
-// where this node is the open, unfenced primary.
+// kvSweepLoop expires keys on the primary.  followers apply the resulting WAL
+// records so clock differences cannot change which keys survive.
 func (n *Node) kvSweepLoop(ctx context.Context) {
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
@@ -985,15 +1005,13 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
 			delete(cursors, ms.shardID)
 			delete(initialized, ms.shardID)
-			// Re-mark primary shards with sweepable data so transient lease
-			// lapses or pre-lease promotions never starve TTL expiry.
+			// a lease can reopen without another write.  keep the mark so
+			// existing keys still expire.
 			if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.kv.HasSweepableData() {
 				n.sweepDirty.MarkDirty(ms.shardID)
 			}
 			continue
 		}
-		// Skip idle KV shards that have never recorded any KV data mutation
-		// (only control records such as RecTermBarrier).
 		if n.dirtyTrackingEnabled && !ms.kv.HasSweepableData() {
 			continue
 		}

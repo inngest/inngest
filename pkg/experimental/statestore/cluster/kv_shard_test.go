@@ -5733,3 +5733,146 @@ func TestFollowerSharedWALHaltDoesNotLatchNeedCatchup(t *testing.T) {
 	require.True(t, ack2.NeedCatchup, "shard-local fatal storage error must still set NeedCatchup=true")
 	require.True(t, fol2.NeedsCatchup(), "shard-local fatal storage error must still latch follower needsCatchup")
 }
+
+// TestKVShardCanceledWriteDoesNotStallTailOrSubsequentWrites verifies through
+// a real Replicator + Tail that canceling Writer 1's context after WAL staging
+// (before Finish) still hands LSN 1 to the Replicator/Tail so an unrelated
+// subsequent write at LSN 2 replicates and commits without stalling on a missing LSN.
+func TestKVShardCanceledWriteDoesNotStallTailOrSubsequentWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_770_000_000, 0))
+	pFS := sim.NewSimFS(sim.NewRand(9630))
+	fFS := sim.NewSimFS(sim.NewRand(9631))
+
+	primary, pCoord := openKVTestShard(t, clk, pFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.CommitTracking = true
+		c.DeferEngineApply = true
+		c.StartFenced = true
+	})
+	defer func() {
+		_ = primary.Close()
+		_ = pCoord.Close()
+	}()
+	follower, fCoord := openKVTestShard(t, clk, fFS, NewMemKVSnapshotter(nil), func(c *KVShardConfig) {
+		c.CommitTracking = true
+		c.DeferEngineApply = true
+		c.StartFenced = true
+	})
+	defer func() {
+		_ = follower.Close()
+		_ = fCoord.Close()
+	}()
+
+	bLSN, err := primary.AppendTermBarrier(1)
+	require.NoError(t, err)
+	primary.Unfence(1)
+	follower.UnfenceFollower(1)
+
+	fol := NewFollower(follower.ShardID(), follower, clk)
+	fol.SetWAL(fCoord.WAL())
+
+	mt := NewMemTransport(clk)
+	var gateMu sync.Mutex
+	gateCh := make(chan struct{})
+	close(gateCh) // open initially
+	mt.Register("n2:9000", func(reqCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		gateMu.Lock()
+		ch := gateCh
+		gateMu.Unlock()
+		select {
+		case <-ch:
+		case <-reqCtx.Done():
+			return 0, nil, reqCtx.Err()
+		}
+		require.Equal(t, MsgReplBatch, msgID)
+		batch, decErr := DecodeReplBatch(payload)
+		require.NoError(t, decErr)
+		ack := fol.HandleBatch(batch)
+		return MsgReplAck, EncodeReplAck(ack), nil
+	})
+
+	tail := NewTail(1<<20, 1024)
+	// Seed the term barrier record (LSN 1) into Tail just like Node promotion does.
+	var barrierCount int
+	err = pCoord.WAL().ReplayShardRange(primary.ShardID(), 1, bLSN, func(rec wal.Record) error {
+		tail.Append(rec)
+		barrierCount++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, barrierCount)
+
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:     primary.ShardID(),
+		NodeID:      "n1",
+		Epoch:       1,
+		Term:        1,
+		BarrierLSN:  bLSN,
+		Replicas:    []string{"n1", "n2"},
+		InSync:      []string{"n1", "n2"},
+		Clock:       clk,
+		Transport:   mt.Client("n1:9000"),
+		Tail:        tail,
+		WAL:         pCoord.WAL(),
+		ResolveAddr: func(id string) string { return id + ":9000" },
+		AckTimeout:  2 * time.Second,
+		OnCommitted: func(lsn uint64) {
+			primary.SetCommittedLSN(lsn)
+		},
+	})
+	defer rep.Stop()
+	rep.SetHeadLSN(bLSN)
+	primary.SetReplicationHook(rep)
+	primary.SetReadCommitWaiter(rep.WaitCommitted)
+
+	// Prove the primary -> Replicator -> Tail -> Follower pipeline is healthy before cancellation.
+	k0 := kvTestKey(t, kvstore.KindValue, "cancel-tail", "k0")
+	k1 := kvTestKey(t, kvstore.KindValue, "cancel-tail", "k1")
+	k2 := kvTestKey(t, kvstore.KindValue, "cancel-tail", "k2")
+
+	w0Ctx, w0Cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer w0Cancel()
+	_, err = primary.Table().Set(w0Ctx, kvstore.SetReq{Key: k0, Value: []byte("v0")})
+	require.NoError(t, err, "baseline write before cancellation must commit and replicate")
+	require.Equal(t, uint64(2), primary.CommittedLSN())
+	require.Equal(t, uint64(2), follower.DurableLSN())
+
+	// Cancel Writer 1's context after staging LSN 3 into the WAL, BEFORE Finish
+	// hands the record to the replication hook.
+	// Hold follower delivery while Writer 1 runs so Writer 1 deterministically
+	// observes context.Canceled in WaitCommitted (rather than racing ahead of
+	// a fast local MemTransport ack), while still testing that LSN 3 reaches Tail.
+	gateMu.Lock()
+	gateCh = make(chan struct{})
+	gateMu.Unlock()
+
+	var cancelOnce sync.Once
+	w1Ctx, w1Cancel := context.WithCancel(ctx)
+	sim.SetPointHook(func(point string) {
+		if point == "shard.stage.after_wal" {
+			cancelOnce.Do(w1Cancel)
+		}
+	})
+	defer sim.SetPointHook(nil)
+
+	_, err = primary.Table().Set(w1Ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Re-open follower delivery and issue an unrelated write at LSN 4 with a
+	// fresh context.  If LSN 3 was dropped before reaching Tail, Tail buffers
+	// LSN 4 waiting for LSN 3 and this write hangs until timeout.
+	sim.SetPointHook(nil)
+	gateMu.Lock()
+	close(gateCh)
+	gateMu.Unlock()
+
+	w2Ctx, w2Cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer w2Cancel()
+	_, err = primary.Table().Set(w2Ctx, kvstore.SetReq{Key: k2, Value: []byte("v2")})
+	require.NoError(t, err, "unrelated write after canceled write must not stall waiting on missing Tail LSN")
+	require.GreaterOrEqual(t, primary.CommittedLSN(), uint64(4))
+	require.GreaterOrEqual(t, follower.DurableLSN(), uint64(4))
+}

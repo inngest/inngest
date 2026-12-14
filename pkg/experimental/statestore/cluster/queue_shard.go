@@ -544,6 +544,15 @@ func (s *QueueShard) HasPendingReclaim() bool { return s.shard.Runtime().HasPend
 // and wakes the background applier goroutine.
 func (s *QueueShard) NotifyPersistedCommit() { s.shard.NotifyPersistedCommit() }
 
+// HasUnpersistedCommit reports whether committed work on this shard is still
+// ahead of its durably persisted WAL commit watermark (including buffered
+// quorum commits waiting for local WAL durability).
+func (s *QueueShard) HasUnpersistedCommit() bool { return s.shard.HasUnpersistedCommit() }
+
+// SyncDurableCommitToWAL advances the WAL's in-memory commit watermark up to
+// min(C, D) without performing disk I/O.
+func (s *QueueShard) SyncDurableCommitToWAL() { s.shard.SyncDurableCommitToWAL() }
+
 // MaintainCold runs one bounded step of cold storage maintenance using the
 // shard's store-side active snapshot pin watermark.
 func (s *QueueShard) MaintainCold(ctx context.Context, nowMS int64) (queueengine.ColdMaintStats, error) {

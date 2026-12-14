@@ -61,8 +61,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugFenceDropsStaged",
 			File:       "runtime_fence.go",
-			Anchor:     "// Drain in-flight primary stagers without dropping any staged records.\n\tr.stageMu.Lock()\n\tr.stageMu.Unlock()",
-			Replace:    "// Mutant: drop staged records on Fence.\n\tr.stageMu.Lock()\n\tr.engine.Staging().Truncate(0)\n\tr.stageMu.Unlock()",
+			Anchor:     "\tr.stageMu.Lock()\n\tr.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging",
+			Replace:    "\tr.stageMu.Lock()\n\tr.engine.Staging().Truncate(0)\n\tr.stageMu.Unlock()",
 			TargetTest: "^TestRuntimeOutcomeKnownAndFenceVsCommitOrdering/FenceBeforeCommitReturnsUnknownAndKeepsStaged$",
 		},
 		{
@@ -131,8 +131,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugDeferredFailsReclaim",
 			File:       "runtime_reclaim.go",
-			Anchor:     "if res.Deferred {\n\t\t// CheckpointResult.Deferred is a normal control result, NEVER an error\n\t\t// and NEVER latches health.",
-			Replace:    "if res.Deferred {\n\t\tr.latchHealthErr(ErrFenced)\n\t\treturn ErrFenced\n\t\t// unreachable:",
+			Anchor:     "\tif res.Deferred {\n\t\tr.emitTrace(\"shard.reclaim.deferred\", \"ReclaimCheckpointDeferred\", RecordID{",
+			Replace:    "\tif res.Deferred {\n\t\tr.latchHealthErr(ErrFenced)\n\t\treturn ErrFenced\n\t\tr.emitTrace(\"shard.reclaim.deferred\", \"ReclaimCheckpointDeferred\", RecordID{",
 			TargetTest: "^TestRuntimeApplyFiveBehaviors/PartialApplyDefersCheckpointWithoutHealthLatch$",
 		},
 		{
@@ -152,7 +152,7 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugForgetOnIndeterminateMarker",
 			File:       "runtime_fence.go",
-			Anchor:     "\t\tif errors.Is(err, ErrInstallMarkerIndeterminate) && !r.closed.Load() && !r.closing.Load() {\n\t\t\t// Indeterminate marker state: latch needsCatchup + fence unconditionally,\n\t\t\t// but do NOT call ForgetShard so shared WAL retains this shard's records.\n\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t}",
+			Anchor:     "\t\tif errors.Is(err, ErrInstallMarkerIndeterminate) && !r.closed.Load() && !r.closing.Load() {\n\t\t\t// the marker can exist on disk even though the write\n\t\t\t// failed.  keep both the fence and the WAL records.\n\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t}",
 			Replace:    "\t\tif errors.Is(err, ErrInstallMarkerIndeterminate) && !r.closed.Load() && !r.closing.Load() {\n\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\tr.walRegistered.Store(false)\n\t\t\tr.reclaimFloor.Store(0)\n\t\t}",
 			TargetTest: "^TestRuntimeFenceUnfenceEscalateAndWipeRaces/EscalateStuckFencedIndeterminateLatchesCatchupWithoutForgetShard$",
 		},
@@ -316,6 +316,13 @@ func TestShardRuntimeMutants(t *testing.T) {
 			Anchor:     "\tif r.applyLastErr != nil && r.applyLastIsValidation {\n\t\tif r.committedLSN.Load() == r.applyValidationCommittedLSN &&",
 			Replace:    "\tif r.applyLastErr != nil && r.applyLastIsValidation {\n\t\tif true || r.committedLSN.Load() == r.applyValidationCommittedLSN &&",
 			TargetTest: "^TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedWakeup/CallerValidationDoesNotSpinDrainApplyOrPermanentlyWedge$",
+		},
+		{
+			Name:       "BugFinishDropsCanceledRecordBeforeHandoff",
+			File:       "runtime_stage.go",
+			Anchor:     "\t// Do not bail out on ctx.Err() before handing the staged record to the\n\t// replication hook or tail publisher.  the record already occupies s.ID.LSN\n\t// in the WAL; skipping handoff leaves a gap in Tail and stalls unrelated\n\t// writes buffered behind it.\n",
+			Replace:    "\tif err := ctx.Err(); err != nil {\n\t\treturn wrapOutcomeUnknown(contextCauseOrErr(ctx))\n\t}\n",
+			TargetTest: "^TestRuntimeFinishCanceledContextStillDeliversToHookAndTail$",
 		},
 	}
 

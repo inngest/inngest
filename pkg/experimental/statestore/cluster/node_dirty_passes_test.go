@@ -479,3 +479,115 @@ func TestQueueShardHasMaintWorkDetectsAbortedColdIndexEpochs(t *testing.T) {
 	require.True(t, queueShardHasMaintWork(qs), "aborted ColdIndex epochs must keep shard in queueMaintDirty")
 }
 
+// TestNodeBufferedCommitDoesNotLosePersistenceWakeup verifies that when a
+// buffered RF>=2 primary KV shard advances C via quorum BEFORE its local WAL
+// fsync catches up (C > D), a persistence pass firing while D < C keeps the
+// shard in commitDirty so that once WAL durability catches up (D == C), the
+// next pass records C in WAL, persists wal.ckpt, and applies the record even
+// when the shard receives no further writes.
+func TestNodeBufferedCommitDoesNotLosePersistenceWakeup(t *testing.T) {
+	ctx := context.Background()
+	h := newScaleNode(t, scaleNodeConfig{
+		numKV: 1,
+		seed:  7705,
+	})
+	defer h.close()
+
+	node := h.node
+	var sid uint32
+	node.mu.RLock()
+	for id, ms := range node.replicas {
+		if ms.kv != nil {
+			sid = id
+			break
+		}
+	}
+	node.mu.RUnlock()
+	require.NotZero(t, sid)
+	kvs := node.KVShard(sid)
+	require.NotNil(t, kvs)
+
+	// Drain initial boot/unfence state until completely clean.
+	require.Eventually(t, func() bool {
+		require.NoError(t, node.PersistKVCommitsNow())
+		return !kvs.HasPendingApply() && node.commitDirty.Len() == 0 && node.runtimeDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	// Enable buffered WAL (WALDelay > 0, !IsAutoSync) with a mock ReplicationHook
+	// so isBufferedPrimaryWAL() == true and Stage uses forceSync=false.
+	w := node.walCoord.WAL()
+	require.NotNil(t, w)
+	w.SetWALDelay(50 * time.Millisecond)
+	node.walCoord.SetShardAutoSync(sid, false)
+	defer func() {
+		w.SetWALDelay(0)
+		node.walCoord.SetShardAutoSync(sid, true)
+	}()
+
+	kvs.SetReplicationHook(&bufferedQuorumMockHook{
+		onCommit: func(lsn uint64) {
+			kvs.SetCommittedLSN(lsn)
+		},
+	})
+	defer kvs.SetReplicationHook(nil)
+
+	baseLSN := kvs.CommittedLSN()
+	k := kvTestKey(t, kvstore.KindValue, "buffered-wakeup", "k1")
+	_, err := kvs.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v1")})
+	require.NoError(t, err)
+
+	targetLSN := baseLSN + 1
+	require.Equal(t, targetLSN, kvs.CommittedLSN(), "quorum commit must advance C to %d", targetLSN)
+	require.Less(t, kvs.DurableLSN(), targetLSN, "local WAL must still be buffered (D < C)")
+	require.Less(t, w.PersistedCommittedLSN(sid), targetLSN, "wal.ckpt must not persist above D")
+
+	// Simulate kvCommitPersistLoop running BEFORE the local WAL flush catches up.
+	// The shard must stay dirty in commitDirty because C > P even though WAL's
+	// capped CommittedLSN equals PersistedCommittedLSN.
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.Less(t, kvs.DurableLSN(), targetLSN, "WAL still buffered after pre-flush pass")
+
+	// Now let local WAL durability catch up with NO further writes on the shard.
+	require.NoError(t, w.Flush())
+	require.Equal(t, targetLSN, kvs.DurableLSN())
+
+	// Next persistence pass MUST visit the shard, push C into WAL, persist
+	// wal.ckpt (P == targetLSN), and wake apply so EngineAppliedLSN catches up.
+	node.persistVisitedShards.Store(0)
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.GreaterOrEqual(t, node.persistVisitedShards.Load(), uint64(1), "buffered shard must remain in commitDirty until P catches up to C")
+	require.Equal(t, targetLSN, w.PersistedCommittedLSN(sid), "PersistKVCommitsNow must persist C once WAL catches up")
+
+	require.Eventually(t, func() bool {
+		return kvs.EngineAppliedLSN() >= targetLSN
+	}, 2*time.Second, 5*time.Millisecond, "KV engine must apply buffered committed write without any additional writes")
+
+	// Once caught up and drained, an idle pass visits 0 shards again.
+	require.Eventually(t, func() bool {
+		require.NoError(t, node.PersistKVCommitsNow())
+		return node.commitDirty.Len() == 0 && node.runtimeDirty.Len() == 0
+	}, 2*time.Second, 5*time.Millisecond)
+	node.persistVisitedShards.Store(0)
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.Zero(t, node.persistVisitedShards.Load(), "clean shard must visit 0 shards on idle pass")
+}
+
+type bufferedQuorumMockHook struct {
+	onCommit func(lsn uint64)
+}
+
+func (h *bufferedQuorumMockHook) OnMutation(_ context.Context, rec wal.Record) error {
+	h.onCommit(rec.LSN)
+	return nil
+}
+
+func (h *bufferedQuorumMockHook) OnMutationWithLocalSync(_ context.Context, rec wal.Record, waitLocal func() error) error {
+	if waitLocal != nil {
+		if err := waitLocal(); err != nil {
+			return err
+		}
+	}
+	h.onCommit(rec.LSN)
+	return nil
+}
+

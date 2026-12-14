@@ -20,9 +20,9 @@ const (
 	defaultApplierMaxBackoff = 100 * time.Millisecond
 )
 
-// QuarantineMarkerStore is an optional Engine capability for engines that
-// persist a dedicated quarantine marker alongside the install marker and move
-// conflicting local files aside before wiping during recovery.
+// QuarantineMarkerStore preserves local files when the WAL cannot account for
+// their contents.  its marker lets the next process finish moving the files
+// after a crash.
 type QuarantineMarkerStore interface {
 	HasQuarantineMarker() (bool, error)
 	WriteQuarantineMarker() error
@@ -30,47 +30,37 @@ type QuarantineMarkerStore interface {
 	QuarantineLocal(markerLSN, walLSN uint64) error
 }
 
-// SnapshotInstallVerifier is an optional Engine capability invoked by
-// ResetFromSnapshot before appending RecShardReset or removing the durable
-// install marker. Implementations verify multi-family cut consistency and
-// confirm that the installed snapshot covers expectedLSN.
+// SnapshotInstallVerifier checks the installed snapshot against expectedLSN.
+// a mismatch must stop the install before the WAL reset.
 type SnapshotInstallVerifier interface {
 	VerifyInstalledSnapshot(ctx context.Context, expectedLSN uint64) (coveredLSN uint64, err error)
 }
 
-// SnapshotInstallAborter is an optional Engine capability invoked by
-// AbortSnapshotInstall under RuntimeReclaim and RuntimeApply to clean up
-// staged snapshot install state while preserving the durable install marker.
+// SnapshotInstallAborter discards incomplete files but keeps the install
+// marker so the next process rejects them.
 type SnapshotInstallAborter interface {
 	AbortSnapshotInstall() error
 }
 
-// OutcomeProvider is an optional Staging capability reporting definitive
-// per-RecordID apply outcomes so Log.Finish matches outcomes by full
-// (Term, LSN, StageGen) identity rather than LSN alone.
+// OutcomeProvider reports the result for a specific record.  truncation can
+// assign its LSN to another write.
 type OutcomeProvider interface {
 	OutcomeFor(id RecordID) (delivered bool, err error)
 }
 
-// TailPublisher is an optional replication tail sink attached to a Runtime
-// under RuntimeTail.
+// TailPublisher receives primary records for live replication.
 type TailPublisher interface {
 	Publish(rec wal.Record)
 }
 
-// RuntimeConfig configures a shard.Runtime instance owning the shared WAL,
-// commit, fencing, apply, reclaim, recovery, and snapshot install lifecycle
-// for one replicated storage shard.
+// RuntimeConfig supplies the engine, WAL and commit rules for one shard.
 type RuntimeConfig struct {
 	ShardID                   uint32
 	RecordType                wal.RecordType
 	VisibilityMode            VisibilityMode
 	ApplyNeedsPersistedCommit bool
-	// ExternalCommitPersist, when true alongside ApplyNeedsPersistedCommit,
-	// means the runtime never calls wal.PersistCommittedLSN on its own inside
-	// primary Finish or the background applier; instead, an external node-wide
-	// commit-persist loop (or explicit PersistCommit calls) persists P and
-	// wakes the applier via NotifyPersistedCommit.
+	// ExternalCommitPersist leaves commit persistence to the node.  it must
+	// call NotifyPersistedCommit to resume apply after a sync.
 	ExternalCommitPersist bool
 
 	Engine   Engine
@@ -82,45 +72,40 @@ type RuntimeConfig struct {
 
 	Term        uint64
 	StartFenced bool
-	// CommitTracking makes Log.Finish wait for external AdvanceCommit calls
-	// instead of auto-committing on local WAL durability.
+	// CommitTracking makes Finish wait for the replicator.  a local WAL sync
+	// alone cannot confirm a replicated write.
 	CommitTracking bool
-	// AutoPersist persists the commit watermark during standalone primary
-	// commits when CommitTracking is false.
+	// AutoPersist saves the commit point when Finish commits a local write.
 	AutoPersist bool
-	// AutoPersistInWAL commits standalone mutations directly inside their
-	// synced WAL batch (needed by clients/queue/local.go).
+	// AutoPersistInWAL puts the local commit in the record's WAL batch so one
+	// sync covers both.
 	AutoPersistInWAL bool
-	// DisableBackgroundApplier disables the background applier goroutine so
-	// deterministic tests can drive apply explicitly via StepApply/DrainApply.
+	// DisableBackgroundApplier leaves the caller responsible for applying
+	// committed records.
 	DisableBackgroundApplier bool
 
-	// OnStagingPressure is invoked non-blockingly when staged bytes reach
-	// StagingPressureBytes or when Staging.Admit rejects a replicated batch.
+	// OnStagingPressure signals the node to free overlay space early.  it
+	// must return without waiting for a WAL sync.
 	OnStagingPressure    func()
 	StagingPressureBytes int64
-	// ReplayDrainBytes, when > 0, drains committed records incrementally during
-	// startup WAL replay whenever Staging.Bytes() reaches ReplayDrainBytes so
-	// recovery stays within memory budget.
+	// ReplayDrainBytes limits how many committed bytes accumulate during
+	// replay.  zero disables incremental apply.
 	ReplayDrainBytes int64
 
-	// ApplierMinBackoff and ApplierMaxBackoff bound the clock-driven retry
-	// backoff on transient apply errors.
+	// ApplierMinBackoff and ApplierMaxBackoff bound the delay between
+	// retries.
 	ApplierMinBackoff time.Duration
 	ApplierMaxBackoff time.Duration
-	// StalledThreshold is the consecutive transient apply retry count after
-	// which ApplyStalled reports true. Values <= 1 report stalled on the first
-	// transient retry.
+	// StalledThreshold sets how many consecutive retries trigger
+	// ApplyStalled.  zero reports the first retry.
 	StalledThreshold int
 
-	// NodeID and TraceSink optionally record structured TraceEvent transitions
-	// directly from runtime lifecycle steps for everystate conform.
+	// NodeID identifies the source of events sent to TraceSink.
 	NodeID    string
 	TraceSink TraceSink
 
-	// BeforeBackgroundApply and AfterBackgroundApply are optional test hooks
-	// invoked by the background applier goroutine right before and after each
-	// apply pass (outside applyInFlight).
+	// BeforeBackgroundApply and AfterBackgroundApply run outside the interval
+	// that PauseAndDrainApply waits for.
 	BeforeBackgroundApply func()
 	AfterBackgroundApply  func()
 }
@@ -130,15 +115,9 @@ type walPinEntry struct {
 	unpin   func()
 }
 
-// Runtime is the shared shard runtime unifying primary/follower WAL lifecycle,
-// fencing, commit publication, bounded background apply, WAL reclamation,
-// startup recovery, and phased snapshot installation for all storage engines.
-//
-// Mutex acquisition strictly follows internal/lockrank/ranks.go:
-//   - Band 1 (above engine): reclaimMu (RuntimeReclaim) < applyMu (RuntimeApply)
-//   - Band 2 (inside engine Log.Stage): stageMu (RuntimeStage)
-//   - Band 3 (strict leaves): applyStateMu < commitWaitMu < unfenceMu < hookMu
-//     < waiterMu < tailMu < snapPinsMu
+// Runtime owns the WAL and the commit point for one
+// shard.  internal/lockrank/ranks.go defines the lock order shared with the
+// engines.
 type Runtime struct {
 	shardID                   uint32
 	recordType                wal.RecordType
@@ -162,20 +141,23 @@ type Runtime struct {
 	beforeBackgroundApply     func()
 	afterBackgroundApply      func()
 
-	// Band 1: above engine locks.
+	// take these locks before engine locks to keep checkpoint and install in
+	// the same order.
 	reclaimMu lockrank.Mutex[lockrank.RuntimeReclaim]
 	applyMu   lockrank.Mutex[lockrank.RuntimeApply]
 
-	// Band 2: inside engine Log.Stage calls; never acquires engine locks.
+	// Stage runs under the engine ordering lock.  taking that lock again
+	// under stageMu would deadlock.
 	stageMu lockrank.RWMutex[lockrank.RuntimeStage]
 
-	// Band 3: strict leaves; never held across engine/WAL/cold locks or disk fsync.
-	applyStateMu    lockrank.Mutex[lockrank.RuntimeApplyState]
-	applyCond       *sync.Cond
-	opPauseCount    int
-	opActive        int
-	applyPauseCount int
-	applyInFlight    int
+	// release the locks below before calling the engine or waiting for disk
+	// I/O.
+	applyStateMu                lockrank.Mutex[lockrank.RuntimeApplyState]
+	applyCond                   *sync.Cond
+	opPauseCount                int
+	opActive                    int
+	applyPauseCount             int
+	applyInFlight               int
 	applyRunning                bool
 	applyNeedRetry              bool
 	applyLastStalled            bool
@@ -207,10 +189,10 @@ type Runtime struct {
 	tail      TailPublisher
 	traceSink TraceSink
 
-	snapPinsMu  lockrank.Mutex[lockrank.RuntimeSnapPins]
-	nextPinID   uint64
-	snapPins    map[uint64]walPinEntry
-	minPinLSN   atomic.Uint64
+	snapPinsMu lockrank.Mutex[lockrank.RuntimeSnapPins]
+	nextPinID  uint64
+	snapPins   map[uint64]walPinEntry
+	minPinLSN  atomic.Uint64
 
 	applyWakeCh   chan struct{}
 	applyStopCh   chan struct{}
@@ -219,7 +201,6 @@ type Runtime struct {
 	applyPaused   atomic.Int32
 	flushWG       sync.WaitGroup
 
-	// Watermarks & generations.
 	term          atomic.Uint64
 	stageGen      atomic.Uint64
 	resetGen      atomic.Uint64
@@ -232,11 +213,11 @@ type Runtime struct {
 	walLastLSN    atomic.Uint64
 	unfenceFloor  atomic.Uint64
 
-	commitTracking atomic.Bool
-	autoPersist    atomic.Bool
-	fenced         atomic.Bool
-	replicaOnly    atomic.Bool
-	needsCatchup   atomic.Bool
+	commitTracking  atomic.Bool
+	autoPersist     atomic.Bool
+	fenced          atomic.Bool
+	replicaOnly     atomic.Bool
+	needsCatchup    atomic.Bool
 	walRegistered   atomic.Bool
 	installing      atomic.Bool
 	wiping          atomic.Bool
@@ -253,9 +234,8 @@ type Runtime struct {
 
 var _ Log = (*Runtime)(nil)
 
-// OpenRuntime constructs and recovers a shard.Runtime, registers it with the
-// shared WAL coordinator at its recovered reclaim floor F, and starts its
-// background applier goroutine unless DisableBackgroundApplier is set.
+// OpenRuntime recovers the shard before starting the apply worker so live
+// writes cannot overtake replay.
 func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -365,8 +345,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	return r, nil
 }
 
-// ResolveWAL returns w when non-nil, otherwise coord.WAL() when coord is
-// non-nil, keeping all *wal.NodeWALCoordinator access inside package shard.
+// ResolveWAL uses the coordinator's WAL when the caller supplies no WAL.
 func ResolveWAL(w *wal.WAL, coord *wal.NodeWALCoordinator) *wal.WAL {
 	if w != nil {
 		return w
@@ -395,11 +374,11 @@ func (r *Runtime) Term() uint64 { return r.term.Load() }
 // SetTerm updates the shard's current replication term.
 func (r *Runtime) SetTerm(term uint64) { r.term.Store(term) }
 
-// StageGen returns the current in-memory stage generation.
+// StageGen identifies writes that began before a fence, truncation or reset.
 func (r *Runtime) StageGen() uint64 { return r.stageGen.Load() }
 
-// ResetGen returns the current in-memory reset generation (bumped on both
-// Truncate and ResetFromSnapshot).
+// ResetGen changes on truncation and reset.  a fence alone leaves the staged
+// records intact.
 func (r *Runtime) ResetGen() uint64 { return r.resetGen.Load() }
 
 // CommittedLSN returns C.
@@ -411,9 +390,9 @@ func (r *Runtime) AppliedLSN() uint64 { return r.appliedLSN.Load() }
 // CheckpointLSN returns K.
 func (r *Runtime) CheckpointLSN() uint64 { return r.checkpointLSN.Load() }
 
-// HasPendingReclaim reports whether the shard still has WAL records,
-// uncheckpointed applies, active snapshot pins, a pending catchup WAL release,
-// or a fenced state that requires future ReclaimSharedWAL attention.
+// HasPendingReclaim keeps a shard in the reclaim pass while it still needs WAL
+// records or a fence check.  a fenced shard can hold segments used by other
+// shards.
 func (r *Runtime) HasPendingReclaim() bool {
 	if r.closed.Load() {
 		return false
@@ -461,9 +440,8 @@ func (r *Runtime) StagedLSN() uint64 {
 	return r.wal.ShardStagedLSN(r.shardID)
 }
 
-// PersistedCommittedLSN returns P from the WAL (preserved in reported
-// watermarks even after ForgetShard) or in-memory persistedLSN when no WAL is
-// attached or local state has been wiped for a snapshot install.
+// PersistedCommittedLSN returns the saved commit point.  during an install the
+// old WAL describes the previous files, so only the in-memory value applies.
 func (r *Runtime) PersistedCommittedLSN() uint64 {
 	mem := r.persistedLSN.Load()
 	if r.wal == nil || r.installing.Load() || r.wipedForInstall.Load() {
@@ -476,9 +454,9 @@ func (r *Runtime) PersistedCommittedLSN() uint64 {
 	return max(walP, mem)
 }
 
-// ReplayStartLSN returns R from wal.ckpt (preserved in reported watermarks
-// even after ForgetShard) or in-memory replayStart when no WAL is attached or
-// local state has been wiped for a snapshot install.
+// ReplayStartLSN returns the replay position from wal.ckpt or the local value
+// during installation.  a snapshot pin can lower the reclaim floor without
+// moving this position.
 func (r *Runtime) ReplayStartLSN() uint64 {
 	mem := r.replayStart.Load()
 	if r.wal == nil || r.installing.Load() || r.wipedForInstall.Load() {
@@ -521,8 +499,8 @@ func (r *Runtime) WALRegistered() bool { return r.walRegistered.Load() }
 // Closed reports whether Close has completed.
 func (r *Runtime) Closed() bool { return r.closed.Load() }
 
-// ApplyStalled reports whether the applier is currently stalled on transient
-// errors (distinct from UnhealthyError; cleared once apply succeeds).
+// ApplyStalled reports repeated transient failures.  the worker keeps retrying
+// because storage can still make progress.
 func (r *Runtime) ApplyStalled() bool { return r.applyStalled.Load() }
 
 // SetCommitTracking toggles external commit tracking mode.
@@ -535,9 +513,8 @@ func (r *Runtime) CommitTracking() bool {
 	return r.commitTracking.Load()
 }
 
-// isBufferedPrimaryWAL reports whether this primary uses buffered group-commit
-// WAL (T_wal > 0, RF >= 2, !IsAutoSync), matching wal.NodeWALCoordinator's
-// EffectiveWALDelay > 0 mode. Followers always return false.
+// isBufferedPrimaryWAL reports when follower syncs can commit a write before
+// the primary syncs its WAL.
 func (r *Runtime) isBufferedPrimaryWAL() bool {
 	return !r.replicaOnly.Load() &&
 		r.hasHook.Load() &&
@@ -547,9 +524,8 @@ func (r *Runtime) isBufferedPrimaryWAL() bool {
 		!r.walCoord.IsAutoSync(r.shardID)
 }
 
-// Watermarks captures a consistent point-in-time snapshot of all LSN watermarks
-// and role flags. Reads slowest-moving watermarks first so concurrent forward
-// progress preserves ordering invariants without blocking on Band 1/2 locks.
+// Watermarks reads the shard's progress without stopping writes.  the values
+// can advance during the read.
 func (r *Runtime) Watermarks() Watermarks {
 	return r.watermarksWithReplayStart(r.ReplayStartLSN())
 }
@@ -585,9 +561,8 @@ func (r *Runtime) watermarksWithReplayStart(rLSN uint64) Watermarks {
 	}
 }
 
-// assertLSNOrder verifies LSN ordering invariants under -tags invariants
-// without evaluating Watermarks in non-invariant builds or acquiring WAL.ckptMu
-// during hot-path commit/apply transitions.
+// assertLSNOrder uses the cached replay position so a commit never waits for
+// wal.ckpt to be written.
 func (r *Runtime) assertLSNOrder() {
 	if !InvariantsEnabled {
 		return
@@ -595,8 +570,8 @@ func (r *Runtime) assertLSNOrder() {
 	AssertLSNOrder(r.watermarksWithReplayStart(r.replayStart.Load()))
 }
 
-// visibleLSN returns the watermark gating mutation acknowledgment and primary
-// unfence readiness according to the engine's VisibilityMode.
+// visibleLSN limits which writes the primary can acknowledge.  queue reads
+// need the applied record while KV reads can use the committed overlay.
 func (r *Runtime) visibleLSN() uint64 {
 	if r.visibilityMode == VisibilityCommitOverlay {
 		return r.committedLSN.Load()
@@ -604,17 +579,16 @@ func (r *Runtime) visibleLSN() uint64 {
 	return r.appliedLSN.Load()
 }
 
-// clientWritesBlocked reads fenced before replicaOnly so UnfenceFollower
-// (which sets replicaOnly before clearing fenced) never opens a window for
-// primary writes on a follower.
+// clientWritesBlocked checks the fence first.  UnfenceFollower sets
+// replicaOnly before clearing the fence so both checks cannot pass during that
+// transition.
 func (r *Runtime) clientWritesBlocked() bool {
 	return r.fenced.Load() || r.replicaOnly.Load()
 }
 
-// SetReplicationHook installs or clears the primary ReplicationHook.
-// When clearing the hook on a buffered primary whose committed LSN exceeds its
-// locally durable WAL LSN (C > D), it flushes the WAL off-lock before clearing
-// hasHook so leaving BufferedPrimaryWAL never violates C <= D.
+// SetReplicationHook connects the primary to the replicator.  before
+// detaching, a buffered primary must sync the records that only followers have
+// saved.
 func (r *Runtime) SetReplicationHook(hook ReplicationHook) {
 	if hook != nil {
 		r.hookMu.Lock()
@@ -660,6 +634,37 @@ func (r *Runtime) recordDurableCommitInWAL() {
 	}
 }
 
+// SyncDurableCommitToWAL pushes min(C, D) into the WAL's in-memory commit map
+// once local WAL durability catches up to a buffered quorum commit.  it does
+// no disk I/O.
+func (r *Runtime) SyncDurableCommitToWAL() {
+	if r.wal == nil || r.closed.Load() || r.closing.Load() ||
+		r.needsCatchup.Load() || r.installing.Load() ||
+		r.UnhealthyError() != nil {
+		return
+	}
+	r.stageMu.RLock()
+	if !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() &&
+		!r.installing.Load() && !r.wipedForInstall.Load() && r.UnhealthyError() == nil {
+		r.recordDurableCommitInWAL()
+	}
+	r.stageMu.RUnlock()
+}
+
+// HasUnpersistedCommit reports whether committed work on this shard is still
+// ahead of the durably persisted WAL commit watermark.  unlike checking the
+// WAL's capped commit watermark alone, this stays true while a buffered
+// primary commit waits for local WAL durability (C > D >= P).
+func (r *Runtime) HasUnpersistedCommit() bool {
+	if r.wal == nil || r.closed.Load() || r.closing.Load() ||
+		r.needsCatchup.Load() || r.installing.Load() ||
+		r.UnhealthyError() != nil {
+		return false
+	}
+	persisted := r.wal.PersistedCommittedLSN(r.shardID)
+	return r.committedLSN.Load() > persisted || r.wal.CommittedLSN(r.shardID) > persisted
+}
+
 func (r *Runtime) getReplicationHook() ReplicationHook {
 	r.hookMu.RLock()
 	h := r.repHook
@@ -681,8 +686,8 @@ func (r *Runtime) getLifecycleObserver() LifecycleObserver {
 	return obs
 }
 
-// SetReadCommitWaiter installs or clears the ReadCommitWaiter. Installing a
-// non-nil waiter automatically enables CommitTracking.
+// SetReadCommitWaiter enables commit tracking when a waiter is
+// installed.  removing the waiter leaves tracking enabled.
 func (r *Runtime) SetReadCommitWaiter(w ReadCommitWaiter) {
 	r.waiterMu.Lock()
 	r.readWaiter = w
@@ -735,9 +740,8 @@ func (r *Runtime) getTraceSink() TraceSink {
 	return s
 }
 
-// emitTrace fires a deterministic BuggifyYield point before emitting a
-// TraceEvent to the installed TraceSink (if any). Never called while holding
-// Band 3 leaf locks.
+// emitTrace calls the trace sink without holding the lock that protects
+// it.  the sink can read the shard's watermarks.
 func (r *Runtime) emitTrace(buggifyPoint, action string, recID RecordID, extra map[string]any) {
 	if buggifyPoint != "" {
 		sim.BuggifyYield(buggifyPoint)
@@ -783,9 +787,8 @@ func (r *Runtime) UnhealthyError() error {
 	return nil
 }
 
-// RecordReadError classifies a read-path error using ClassifyRead. Per
-// shard/doc.go, reads only latch health when the error is explicitly
-// ClassFatalStorage; unrecognized errors default to ClassCallerValidation.
+// RecordReadError stops the shard only for a known storage failure.  an
+// invalid read must leave other requests available.
 func (r *Runtime) RecordReadError(err error) ErrorClass {
 	if err == nil {
 		return ClassNone
@@ -803,8 +806,8 @@ func (r *Runtime) RecordReadError(err error) ErrorClass {
 	return class
 }
 
-// RecordEngineOpError classifies an error from Apply, Checkpoint, or Recover
-// using ClassifyEngineOp and latches health ONLY on ClassFatalStorage.
+// RecordEngineOpError saves fatal engine errors so later calls cannot skip a
+// failed record.
 func (r *Runtime) RecordEngineOpError(err error) ErrorClass {
 	if err == nil {
 		return ClassNone
@@ -830,10 +833,9 @@ func (r *Runtime) latchHealthErr(err error) {
 	r.broadcastApplyWaiters()
 }
 
-// clearHealthErrOnInstallComplete clears ONLY the shard-local latched health
-// error at the very end of a completed snapshot install (strictly after cut
-// verification and install marker removal). Shared-WAL halt (wal.Halted()) is
-// checked live in UnhealthyError and is NEVER cleared by one shard's install.
+// clearHealthErrOnInstallComplete clears the shard error after marker
+// removal.  UnhealthyError still checks the shared WAL because a snapshot
+// cannot repair it.
 func (r *Runtime) clearHealthErrOnInstallComplete() {
 	r.applyStateMu.Lock()
 	r.healthErr = nil
@@ -878,11 +880,9 @@ func (r *Runtime) WithEngine(fn func(Engine) error) error {
 	return fn(r.engine)
 }
 
-// WithEnginePinned runs fn while pinning the engine open against concurrent
-// WipeForInstall, ResetFromSnapshot, and Close without rejecting fenced or
-// follower-only shards. When wait is true, it waits out any active
-// PauseAndDrainOps; when wait is false, it returns ErrFenced immediately if ops
-// are paused.
+// WithEnginePinned keeps the engine open for work on a fenced shard or
+// follower.  when wait is false, a pause returns ErrFenced so the caller can
+// retry without blocking installation.
 func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 	r.applyStateMu.Lock()
 	if wait {
@@ -916,25 +916,23 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 	return fn(r.engine)
 }
 
-// WithReclaim runs fn while holding RuntimeReclaim so engine-specific snapshot
-// pin/cut helpers serialize cleanly against ReclaimWAL, WipeForInstall,
-// ResetFromSnapshot, AbortSnapshotInstall, and Close.
+// WithReclaim protects a snapshot while the engine selects its files and pins
+// the WAL records needed for replay.
 func (r *Runtime) WithReclaim(fn func() error) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
 	return fn()
 }
 
-// AdvanceCheckpointLSN monotonically raises the runtime's published checkpoint
-// watermark K (used when a snapshot pin performs a fallback checkpoint cut
-// under WithReclaim).
+// AdvanceCheckpointLSN records the checkpoint saved while pinning a snapshot
+// under WithReclaim.
 func (r *Runtime) AdvanceCheckpointLSN(lsn uint64) {
 	r.advanceCheckpointLSN(lsn)
 }
 
-// PauseAndDrainOps blocks new WithEngine calls and waits for in-flight calls
-// to finish. Callers MUST invoke PauseAndDrainOps BEFORE acquiring reclaimMu
-// or applyMu so in-flight engine ops never deadlock on Band 1 locks.
+// PauseAndDrainOps waits for callers to release the engine.  call it before
+// taking reclaimMu or applyMu because an active operation can need either lock
+// to finish.
 func (r *Runtime) PauseAndDrainOps() {
 	r.applyStateMu.Lock()
 	r.opPauseCount++
@@ -956,8 +954,8 @@ func (r *Runtime) ResumeOps() {
 	r.applyStateMu.Unlock()
 }
 
-// PinWAL pins WAL retention at fromLSN (lowering the effective reclaim floor F
-// to at most fromLSN) until the returned idempotent unpin function is called.
+// PinWAL retains WAL records starting at fromLSN until the snapshot releases
+// its pin.  the caller can safely release the pin more than once.
 func (r *Runtime) PinWAL(fromLSN uint64) func() {
 	var coordUnpin func()
 	if r.walCoord != nil {
@@ -971,8 +969,8 @@ func (r *Runtime) PinWAL(fromLSN uint64) func() {
 		unpin:   coordUnpin,
 	}
 	r.recomputeMinPinLocked()
-	// Lower in-memory F under snapPinsMu so concurrent ReclaimWAL floor stores
-	// serialize with live pins and never overwrite a lower pin floor.
+	// ReclaimWAL uses the same lock so it cannot publish a floor above this
+	// pin.
 	if fromLSN > 0 {
 		for {
 			cur := r.reclaimFloor.Load()
@@ -1127,9 +1125,8 @@ func nextFloorLSN(k uint64) uint64 {
 	return k + 1
 }
 
-// TrackFlush spawns fn in a background goroutine tracked by Runtime.Close's
-// flushWG quiesce barrier. Returns false without spawning fn if Close has
-// already started.
+// TrackFlush starts a flush that Close must wait for.  it returns false once
+// shutdown starts.
 func (r *Runtime) TrackFlush(fn func()) bool {
 	r.applyStateMu.Lock()
 	if r.closing.Load() || r.closed.Load() {
@@ -1145,10 +1142,8 @@ func (r *Runtime) TrackFlush(fn func()) bool {
 	return true
 }
 
-// Close stops background workers BEFORE acquiring reclaimMu/applyMu (Queue's
-// deadlock-free order), fences the shard, drains in-flight ops, stages, and
-// apply calls, unpins active WAL pins, closes the engine, unregisters from
-// WALCoord (without closing the shared WAL), and invokes Observer.OnClosed.
+// Close drains this shard before closing its engine.  the WAL stays open
+// because other shards share it.
 func (r *Runtime) Close() error {
 	notifyClosed := false
 	defer func() {
@@ -1177,8 +1172,8 @@ func (r *Runtime) Close() error {
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 
-	// Stop background applier and any in-flight flush workers BEFORE acquiring
-	// reclaimMu/applyMu so a worker waiting on locks can never deadlock Close.
+	// wait for workers before taking reclaimMu or applyMu.  a flush can need
+	// either lock to finish.
 	sim.BuggifyYield("shard.close.before_stop")
 	r.emitTrace("shard.close.stop_workers", "QuiesceStart", RecordID{}, nil)
 	if r.applyStopCh != nil {
@@ -1189,16 +1184,14 @@ func (r *Runtime) Close() error {
 	}
 	r.flushWG.Wait()
 
-	// Drain in-flight WithEngine ops BEFORE acquiring reclaimMu/applyMu.
 	r.PauseAndDrainOps()
 	defer r.ResumeOps()
 
-	// Drain in-flight WAL stagers before closing engine.
 	r.stageMu.Lock()
 	r.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 
-	// Pause and drain any direct StepApply/DrainApply caller BEFORE locking
-	// reclaimMu/applyMu so Close never holds applyMu while waiting on apply.
+	// stopping the worker still leaves callers that run apply directly.  let
+	// them finish before closing the engine.
 	r.PauseAndDrainApply()
 	defer r.ResumeApply()
 
