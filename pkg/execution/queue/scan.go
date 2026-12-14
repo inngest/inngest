@@ -42,12 +42,13 @@ LOOP:
 			break LOOP
 
 		case <-tick.Chan():
-			if q.capacity() < minWorkersFree || q.partitionCapacity() == 0 {
+			if q.capacity() < q.minWorkersFree() || q.partitionCapacity() == 0 {
 				// Wait until we have more workers free.  This stops us from
 				// claiming a partition to work on a single job, ensuring we
-				// have capacity to run at least MinWorkersFree concurrent
-				// QueueItems.  This reduces latency of enqueued items when
-				// there are lots of enqueued and available jobs.
+				// have capacity to run at least minWorkersFree concurrent
+				// QueueItems (capped at the configured worker pool size).
+				// This reduces latency of enqueued items when there are lots
+				// of enqueued and available jobs.
 				l.Trace("all workers busy, early exiting scan", "worker_capacity", q.capacity(), "partition_capacity", q.partitionCapacity())
 				continue
 			}
@@ -74,6 +75,10 @@ LOOP:
 	}
 
 	return err
+}
+
+func (q *queueProcessor) minWorkersFree() int64 {
+	return max(1, min(int64(minWorkersFree), int64(q.numWorkers)))
 }
 
 func (q *queueProcessor) scan(ctx context.Context, dispatch DispatchFunc) error {
