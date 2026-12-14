@@ -49,7 +49,7 @@ describe('isActiveSandboxStatus', () => {
 
 describe('formatMemory', () => {
   it.each([
-    [512, '512 MiB'],
+    [512, `${(512).toLocaleString()} MiB`],
     [1024, '1 GiB'],
     [4096, '4 GiB'],
     [1536, `${(1536).toLocaleString()} MiB`],
