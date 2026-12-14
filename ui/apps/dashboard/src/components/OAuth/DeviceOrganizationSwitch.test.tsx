@@ -88,7 +88,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderApproval() {
+function renderApproval(url = approvalUrl) {
   const root = createRootRoute({ component: Outlet });
   const device = createRoute({
     getParentRoute: () => root,
@@ -104,7 +104,7 @@ function renderApproval() {
   });
   const router = createRouter({
     routeTree: root.addChildren([device, organizations]),
-    history: createMemoryHistory({ initialEntries: [approvalUrl] }),
+    history: createMemoryHistory({ initialEntries: [url] }),
   });
   render(<RouterProvider router={router} />);
   return router;
@@ -164,4 +164,15 @@ it('offers switching when the current organization has disabled CLI login', asyn
   expect(
     screen.getByRole('link', { name: 'Switch organization' }),
   ).toBeTruthy();
+});
+
+it('keeps real device requests on the normal approval page even with a preview parameter', async () => {
+  renderApproval(approvalUrl + '&preview=compute');
+  await screen.findByText('First org');
+  expect(screen.queryByText(/Preview only/)).toBeNull();
+});
+it('shows sample consent without loading a real request', async () => {
+  renderApproval('/oauth/device?preview=compute');
+  await screen.findByText(/Preview only/);
+  expect(fetchAuthorization).not.toHaveBeenCalled();
 });

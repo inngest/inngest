@@ -3,6 +3,7 @@ import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import type { Option } from '@inngest/components/Select/Select';
+import { ComputeConsentPreview } from '@/components/OAuth/ComputeConsentPreview';
 import { CredentialForm } from '@/components/OAuth/CredentialForm';
 import { useAuth, useOrganizationList } from '@clerk/tanstack-react-start';
 import {
@@ -26,6 +27,7 @@ import {
 } from '@/components/OAuth/permissionSelection';
 
 type Search = {
+  preview?: 'compute';
   request?: string;
   user_code?: string;
 };
@@ -52,6 +54,13 @@ type Boundary = 'single_env' | 'all_envs';
 export const Route = createFileRoute('/_authed/oauth/device/')({
   component: DeviceAuthorizationRoute,
   validateSearch: (search: Record<string, unknown>): Search => ({
+    preview:
+      (import.meta.env.DEV || import.meta.env.VITE_VERCEL_ENV === 'preview') &&
+      search.preview === 'compute' &&
+      search.request == null &&
+      search.user_code == null
+        ? 'compute'
+        : undefined,
     request: typeof search.request === 'string' ? search.request : undefined,
     user_code:
       typeof search.user_code === 'string' ? search.user_code : undefined,
@@ -61,6 +70,13 @@ export const Route = createFileRoute('/_authed/oauth/device/')({
 function DeviceAuthorizationRoute() {
   const search = Route.useSearch();
   const navigate = useNavigate();
+
+  if (search.preview === 'compute')
+    return (
+      <Page>
+        <ComputeConsentPreview />
+      </Page>
+    );
 
   return (
     <OAuthAuthorizationPage
