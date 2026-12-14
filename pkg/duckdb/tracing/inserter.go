@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,15 @@ import (
 	"github.com/inngest/inngest/pkg/duckdb/driver"
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
+
+var (
+	_ tracingv3.Inserter             = (*DuckDBInserter)(nil)
+	_ tracingv3.FlushErrorClassifier = (*DuckDBInserter)(nil)
+)
+
+// runsMaterializingSpanNames are the only span names runsInsertSQL promotes
+// into a row in inngest.runs.
+var runsMaterializingSpanNames = []string{"executor.run", "executor.run.queued", "executor.run.started"}
 
 // DuckDBInserter is the Inserter for the DuckDB dual-write: one literal
 // multi-row INSERT per batch into inngest.<table> (span batches also
@@ -103,7 +113,7 @@ func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []tracingv3.Span
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, script(insertRuns, drop)); err != nil {
-			return &partialFlushError{err: err, retry: func(ctx context.Context) error {
+			return &tracingv3.PartialFlushError{Err: err, Retry: func(ctx context.Context) error {
 				_, err := d.db.ExecContext(ctx, script(stage, insertRuns, drop), args...)
 				return err
 			}}
@@ -161,6 +171,70 @@ func (d *DuckDBInserter) InsertRunMetadata(ctx context.Context, entries []tracin
 // Close closes the db passed to NewDuckDBInserter.
 func (d *DuckDBInserter) Close() error {
 	return d.db.Close()
+}
+
+// IsRetryableFlushError implements tracingv3.FlushErrorClassifier.
+func (*DuckDBInserter) IsRetryableFlushError(err error) bool {
+	return retryableFlushError(err)
+}
+
+// IsDisabledFlushError implements tracingv3.FlushErrorClassifier.
+func (*DuckDBInserter) IsDisabledFlushError(err error) bool {
+	return errors.Is(err, driver.ErrDisabled)
+}
+
+// retryableFlushError reports whether a DuckDB flush error is safe to retry
+// without risking duplicate rows: only when DuckDB itself returned a statement
+// error (driver.ErrStatementFailed) indicating a transient concurrency conflict
+// where nothing committed.
+func retryableFlushError(err error) bool {
+	if err == nil || errors.Is(err, driver.ErrDisabled) || !errors.Is(err, driver.ErrStatementFailed) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"(conflict_409)",
+		"transaction conflict",
+		"write-write conflict",
+		"current transaction is aborted",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// runsInsertSQL is the INSERT that promotes run-level spans
+// (runsMaterializingSpanNames) from source into inngest.runs.
+func runsInsertSQL(source string) string {
+	return `INSERT INTO inngest.runs
+SELECT
+  account_id,
+  env_id,
+  run_id,
+  run_queued_at AS queued_at,
+  COALESCE(make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.scheduled_at"' AS BIGINT)), run_queued_at) AS scheduled_at,
+  make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.started_at"' AS BIGINT)) AS started_at,
+  make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.ended_at"' AS BIGINT)) AS ended_at,
+  app_id,
+  app_name,
+  function_id,
+  function_slug,
+  attributes->>'$."_inngest.dynamic.status"' AS status,
+  attributes,
+  input AS inputs,
+  output,
+  error,
+  COALESCE(TRY_CAST(attributes->'$."_inngest.event.ids"' AS VARCHAR[]), []::VARCHAR[]) AS event_ids,
+  COALESCE(TRY_CAST(attributes->'$."_inngest.event.sessions"' AS STRUCT(key VARCHAR, id VARCHAR)[]), []::STRUCT(key VARCHAR, id VARCHAR)[]) AS sessions,
+  attributes->>'$."_inngest.defer.parent_fn_slug"' IS NOT NULL AS is_deferred,
+  attributes->>'$."_inngest.defer.parent_fn_slug"' AS defer_parent_fn_slug,
+  COALESCE(TRY_CAST(attributes->'$."_inngest.defer.parent_run_ids"' AS VARCHAR[]), []::VARCHAR[]) AS defer_parent_run_ids,
+  trace_id,
+  bucket_at
+FROM ` + source + `
+WHERE name IN ('executor.run', 'executor.run.queued', 'executor.run.started');`
 }
 
 // insert writes rows (each in cols order) into table with one literal

@@ -307,10 +307,10 @@ func TestInsertSpansAtomicity(t *testing.T) {
 
 			// Once spans committed on their own, the error says so, and its
 			// retry doesn't insert them again.
-			var partial *partialFlushError
+			var partial *tracingv3.PartialFlushError
 			require.Equal(t, c.wantSpans > 0, errors.As(err, &partial))
 			if partial != nil {
-				require.ErrorIs(t, partial.retry(t.Context()), driver.ErrStatementFailed)
+				require.ErrorIs(t, partial.Retry(t.Context()), driver.ErrStatementFailed)
 				require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM inngest.run_trace_spans").Scan(&spans))
 				require.Equal(t, c.wantSpans, spans)
 			}
@@ -381,12 +381,12 @@ func TestInsertSpansPartialRetry(t *testing.T) {
 	_, err := db.ExecContext(t.Context(), "ALTER TABLE inngest.runs RENAME TO runs_moved")
 	require.NoError(t, err)
 	err = ins.InsertSpans(t.Context(), batch)
-	var partial *partialFlushError
+	var partial *tracingv3.PartialFlushError
 	require.ErrorAs(t, err, &partial)
 	_, err = db.ExecContext(t.Context(), "ALTER TABLE inngest.runs_moved RENAME TO runs")
 	require.NoError(t, err)
 
-	require.NoError(t, partial.retry(t.Context()))
+	require.NoError(t, partial.Retry(t.Context()))
 	var spans, runs int
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM inngest.run_trace_spans").Scan(&spans))
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM inngest.runs").Scan(&runs))

@@ -1,4 +1,4 @@
-package tracing
+package listener
 
 import (
 	"context"
@@ -16,10 +16,6 @@ import (
 	"github.com/oklog/ulid/v2"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
-
-// runsMaterializingSpanNames are the only span names runsInsertSQL
-// promotes into a row in inngest.runs.
-var runsMaterializingSpanNames = []string{"executor.run", "executor.run.queued", "executor.run.started"}
 
 // newListenerTracerProvider returns a tracingv3.TracerProvider private to
 // one listener: every hook in listener.go that creates a span goes through
@@ -297,47 +293,4 @@ func anyToJSONBytes(v any) []byte {
 func safeMetadata(md sv2.Metadata) *sv2.Metadata {
 	sv2.InitConfig(&md.Config)
 	return &md
-}
-
-// runsInsertSQL is the INSERT that promotes run-level spans (
-// runsMaterializingSpanNames) from source into inngest.runs. source holds
-// rows shaped exactly like inngest.run_trace_spans (same column types,
-// bucket_at included). DuckDBInserter.InsertSpans points it at its staged
-// copy of the batch (see spanBatchTable), so it only ever sees the batch's
-// own spans and never scans the lake.
-func runsInsertSQL(source string) string {
-	return `INSERT INTO inngest.runs
-SELECT
-  account_id,
-  env_id,
-  run_id,
-  run_queued_at AS queued_at,
-  -- Every run span carries the run's scheduled_at from its run state,
-  -- except for state written before scheduled_at was recorded: those fall
-  -- back to queued_at.
-  COALESCE(make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.scheduled_at"' AS BIGINT)), run_queued_at) AS scheduled_at,
-  make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.started_at"' AS BIGINT)) AS started_at,
-  make_timestamp_ms(TRY_CAST(attributes->>'$."_inngest.ended_at"' AS BIGINT)) AS ended_at,
-  app_id,
-  app_name,
-  function_id,
-  function_slug,
-  attributes->>'$."_inngest.dynamic.status"' AS status,
-  attributes,
-  input AS inputs,
-  output,
-  error,
-  -- Lists are [] (never NULL) when the attribute is missing, as the
-  -- ClickHouse buffer stores them, so a run reads the same in either tier.
-  -- The lists are read as JSON (->), which casts to a LIST/STRUCT list
-  -- element-wise; ->>'s text would go through list-literal parsing instead.
-  COALESCE(TRY_CAST(attributes->'$."_inngest.event.ids"' AS VARCHAR[]), []::VARCHAR[]) AS event_ids,
-  COALESCE(TRY_CAST(attributes->'$."_inngest.event.sessions"' AS STRUCT(key VARCHAR, id VARCHAR)[]), []::STRUCT(key VARCHAR, id VARCHAR)[]) AS sessions,
-  attributes->>'$."_inngest.defer.parent_fn_slug"' IS NOT NULL AS is_deferred,
-  attributes->>'$."_inngest.defer.parent_fn_slug"' AS defer_parent_fn_slug,
-  COALESCE(TRY_CAST(attributes->'$."_inngest.defer.parent_run_ids"' AS VARCHAR[]), []::VARCHAR[]) AS defer_parent_run_ids,
-  trace_id,
-  bucket_at
-FROM ` + source + `
-WHERE name IN ('executor.run', 'executor.run.queued', 'executor.run.started');`
 }
