@@ -100,7 +100,7 @@ function CellValueDisplay({
 }) {
   // A hinted value can be the column's own whole value (a bare scalar
   // cell, e.g. a plain-text run_id column, or a whole array --
-  // pkg/duckdb/insights/tables.go's event_ids/sessions comments -- whose
+  // pkg/clickhouse/insights/tables.go's event_ids/sessions comments -- whose
   // elements the hint describes) or a value found at some JSON sub-path
   // of it (e.g. an OTel attribute key inside `attributes`, or a field of
   // each element inside `inputs`). For a JSON column, content and

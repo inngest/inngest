@@ -14,7 +14,7 @@ import {
   type ResolvedPathSegment,
 } from './jsonSpans';
 
-// Structural mirror of pkg/duckdb/insights.PathSegment/PathHint (surfaced
+// Structural mirror of pkg/clickhouse/insights.PathSegment/PathHint (surfaced
 // via GQL as InsightsPathSegment/InsightsPathHint) -- generated.ts inlines
 // each query's own result shape rather than exporting standalone named
 // types for these, so callers pass whatever shape their query produced.
@@ -37,7 +37,7 @@ export type OffsetLink = {
 };
 
 // rootHint returns a column's own whole-value hint -- the pathHints entry
-// with an empty path, if any -- mirroring pkg/duckdb/insights' own
+// with an empty path, if any -- mirroring pkg/clickhouse/insights' own
 // Column.Hint()/knownColumn.hint(). There's no separate plain `hint`
 // field on InsightsQueryColumn any more; pathHints is the only source.
 export function rootHint(
@@ -49,8 +49,8 @@ export function rootHint(
 type PathMatch = { value: unknown; path: ResolvedPathSegment[] };
 
 // collectAtPath walks value along path (root to leaf, exactly like
-// pkg/duckdb/insights' own resolveSubPathHint/resolveArrayElementHint
-// read a PathHint's Path), returning every value found there together
+// pkg/clickhouse/insights' own sub-path hint resolution
+// reads a PathHint's Path), returning every value found there together
 // with the *concrete* path (real array indices/object keys, no
 // wildcards) that reached it -- a wildcard step fans out over an array
 // (one result per element), a key step reads that literal object field
@@ -117,8 +117,8 @@ function pushLink(
 }
 
 // sessionLinksForMatch handles HintSession's two distinct value shapes
-// (pkg/duckdb/insights/tables.go's own doc comments): one {key, id}
-// STRUCT (runs.sessions' array element -- collectAtPath's wildcard step
+// (pkg/clickhouse/insights/tables.go's own doc comments): one {key, id}
+// object (runs.sessions' array element -- collectAtPath's wildcard step
 // already isolated one element, so its own literal "key"/"id" fields are
 // linked directly), or the whole per-run/per-event sessions map
 // (events.meta.sessions / runs.inputs[*].meta.sessions -- a Go map has no
@@ -243,7 +243,7 @@ export function buildJsonCellRender(
 // can ever apply here (a sub-path hint only means something inside real
 // JSON structure), and the whole rendered text is the value, so there's
 // at most one link covering it entirely. Session has no scalar shape
-// (pkg/duckdb/insights/tables.go), so it never produces one here.
+// (pkg/clickhouse/insights/tables.go), so it never produces one here.
 export function buildScalarPathHintLink(
   pathHints: readonly PathHintLike[] | null | undefined,
   text: string,

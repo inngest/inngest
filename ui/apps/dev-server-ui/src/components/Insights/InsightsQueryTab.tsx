@@ -149,13 +149,13 @@ const DEFAULT_COLUMN_SIZE = 340;
 type ResultRow = { id: string; values: unknown[] };
 
 // A hinted ID column (event_ids, parent_run_ids) can carry a whole
-// VARCHAR[]/JSON array rather than a single ID -- the hint describes each
-// element (see pkg/duckdb/insights/tables.go's event_ids comment). Cap how
+// string/JSON array rather than a single ID -- the hint describes each
+// element (see pkg/clickhouse/insights/tables.go's event_ids comment). Cap how
 // many of those we link so one wide array can't blow out a row's height.
 const MAX_HINTED_LIST_ITEMS = 1;
 
 // App/function ID columns actually carry the app's name / function's slug
-// (see pkg/duckdb/insights/tables.go), so they render as a clickable badge
+// (see pkg/clickhouse/insights/tables.go), so they render as a clickable badge
 // linking to that app/function's page, matching the badges used elsewhere
 // (e.g. the Functions table's App column).
 function renderBadgeCell(
