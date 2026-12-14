@@ -150,6 +150,15 @@ func deviceLogin(ctx context.Context, manager *cliauth.Manager, issuer string, o
 	}
 	token, err := oauthConfig.DeviceAccessToken(ctx, device, oauth2.SetAuthURLParam("resource", resource))
 	if err != nil {
+		var retrieve *oauth2.RetrieveError
+		isRetrieve := errors.As(err, &retrieve)
+		switch {
+		case isRetrieve && retrieve.ErrorCode == "access_denied":
+			return nil, errors.New("login was cancelled in the browser")
+		// the device code's own deadline passed, not the caller's
+		case ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || isRetrieve && retrieve.ErrorCode == "expired_token"):
+			return nil, errors.New("login code expired before it was approved in the browser")
+		}
 		return nil, fmt.Errorf("complete device login: %w", err)
 	}
 	metadata, credential, err := cliauth.MetadataFromToken(issuer, resource, token)

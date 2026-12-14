@@ -298,6 +298,44 @@ func TestComputeLoginReportsStartFailure(t *testing.T) {
 	require.Equal(t, "Log in to deploy to Inngest Compute.\n", output.String())
 }
 
+// TestDeviceLoginNotApproved checks the errors people see when they cancel in
+// the browser or never approve.
+func TestDeviceLoginNotApproved(t *testing.T) {
+	for _, tc := range []struct {
+		name, tokenError string
+		expiresIn        int
+		want             string
+	}{
+		{"cancelled", "access_denied", 30, "login was cancelled in the browser"},
+		{"expired by the server", "expired_token", 30, "login code expired before it was approved in the browser"},
+		{"expired while waiting", "authorization_pending", 1, "login code expired before it was approved in the browser"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/oauth/device/code" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"device_code": "d", "user_code": "ABCD-EFGH",
+						"verification_uri": "https://app.example.com/oauth/device",
+						"expires_in":       tc.expiresIn, "interval": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": tc.tokenError})
+			}))
+			defer server.Close()
+			t.Setenv("INNGEST_API_HOST", server.URL)
+			command := &cli.Command{Name: "inngest", Writer: &bytes.Buffer{}, Commands: []*cli.Command{LoginCommand()}}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := command.Run(ctx, []string{"inngest", "login", "--no-browser"})
+			require.EqualError(t, err, tc.want)
+		})
+	}
+}
+
 func TestLogoutWaitsForRefresh(t *testing.T) {
 	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
