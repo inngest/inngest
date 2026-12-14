@@ -7,12 +7,8 @@ import {
   type ComputeTracking,
 } from './useComputeDiscovery';
 
-const guidePath =
-  '/docs/durable-execution/deploying-functions/inngest-compute/quick-start';
-const docsOrigin =
-  import.meta.env.VITE_VERCEL_ENV === 'preview'
-    ? 'https://website-git-docs-inngest-deploy-inngest.vercel.app'
-    : 'https://www.inngest.com';
+const guideHref =
+  'https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-apps-compute-card';
 
 export function ComputeHostingCard({
   dismissalKey,
@@ -60,7 +56,7 @@ export function ComputeHostingCard({
           icon={<RiExternalLinkLine />}
           iconSide="right"
           onClick={() => track('setup_guide_clicked')}
-          href={docsOrigin + guidePath}
+          href={guideHref}
           target="_blank"
           rel="noopener noreferrer"
         />

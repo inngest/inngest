@@ -3,7 +3,7 @@ import { Link } from '@inngest/components/Link';
 
 export function ComputeSetupInstructions({
   track,
-  guideHref = 'https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md',
+  guideHref = 'https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-apps-empty-state#2-create-an-app',
 }: {
   track: (action: string) => void;
   guideHref?: string;
