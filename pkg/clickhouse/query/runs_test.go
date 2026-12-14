@@ -624,3 +624,65 @@ func TestCountTraceRunsInGoScanCap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, cnt, "countTraceRunsInGo must respect maxCELCountScan cap")
 }
+
+func TestGetRunsSkippedAndInvalidCEL(t *testing.T) {
+	appID, fnID := uuid.New(), uuid.New()
+	fake := &fakeManager{
+		apps: map[string]*cqrs.App{
+			"skip-app": {ID: appID, Name: "skip-app"},
+		},
+		functions: []*cqrs.Function{
+			{ID: fnID, Slug: "skip-fn"},
+		},
+	}
+	m, ins := newTestManager(t, fake)
+	ctx := t.Context()
+
+	accountID, envID := uuid.New(), uuid.New()
+	now := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	ended := now.Add(10 * time.Millisecond)
+
+	skippedRunID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+	completedRunID := ulid.MustNew(ulid.Timestamp(now.Add(time.Millisecond)), rand.Reader)
+
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		AppName: "skip-app", FunctionSlug: "skip-fn",
+		RunID: skippedRunID, Name: tracingv3.SpanNameRun,
+		QueuedAt: now, EndedAt: &ended, Status: enums.StepStatusSkipped,
+	})
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		AppName: "skip-app", FunctionSlug: "skip-fn",
+		RunID: completedRunID, Name: tracingv3.SpanNameRun,
+		QueuedAt: now.Add(time.Millisecond), EndedAt: &ended, Status: enums.StepStatusCompleted,
+	})
+
+	baseFilter := cqrs.GetTraceRunFilter{
+		AccountID: accountID, WorkspaceID: envID,
+		AppName:      []string{"skip-app"},
+		FunctionSlug: []string{"skip-fn"},
+		TimeField:    enums.TraceRunTimeQueuedAt,
+		From:         now.Add(-time.Minute), Until: now.Add(time.Minute),
+	}
+
+	// GetRuns delegates to ClickHouse and supports RunStatusSkipped.
+	fSkip := baseFilter
+	fSkip.Status = []enums.RunStatus{enums.RunStatusSkipped}
+	got, err := m.GetRuns(ctx, cqrs.GetTraceRunOpt{Filter: fSkip, Items: 20})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, skippedRunID.String(), got[0].RunID)
+	require.Equal(t, enums.RunStatusSkipped, got[0].Status)
+
+	cnt, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: fSkip})
+	require.NoError(t, err)
+	require.Equal(t, 1, cnt)
+
+	// Invalid CEL errors must wrap cqrs.ErrInvalidRunExpression for REST v2.
+	fBadCEL := baseFilter
+	fBadCEL.CEL = "event.data.foo =="
+	_, err = m.GetRuns(ctx, cqrs.GetTraceRunOpt{Filter: fBadCEL, Items: 20})
+	require.Error(t, err)
+	require.ErrorIs(t, err, cqrs.ErrInvalidRunExpression)
+}

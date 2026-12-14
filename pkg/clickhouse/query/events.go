@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -81,6 +82,20 @@ func (m *Manager) GetEventsByExpressions(ctx context.Context, cel []string) ([]*
 		return nil, err
 	}
 	return out, nil
+}
+
+// GetEventByInternalID implements cqrs.EventReader.GetEventByInternalID (used
+// by REST v2 single-event lookups), returning sql.ErrNoRows when the event is
+// not found.
+func (m *Manager) GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*cqrs.Event, error) {
+	evts, err := m.GetEventsByInternalIDs(ctx, []ulid.ULID{internalID})
+	if err != nil {
+		return nil, err
+	}
+	if len(evts) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return evts[0], nil
 }
 
 // GetEventsByInternalIDs looks up events by internal ULID. It first resolves

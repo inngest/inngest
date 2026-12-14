@@ -50,6 +50,8 @@ func runStatusToStepStatusString(s enums.RunStatus) (string, bool) {
 		return enums.StepStatusFailed.String(), true
 	case enums.RunStatusCancelled:
 		return enums.StepStatusCancelled.String(), true
+	case enums.RunStatusSkipped:
+		return enums.StepStatusSkipped.String(), true
 	default:
 		return "", false
 	}
@@ -452,7 +454,7 @@ type runsQuery struct {
 func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQuery, error) {
 	expHandler, err := run.NewExpressionHandler(ctx, run.WithExpressionHandlerBlob(filter.CEL, "\n"))
 	if err != nil {
-		return runsQuery{}, fmt.Errorf("chquery: parsing CEL filter: %w", err)
+		return runsQuery{}, fmt.Errorf("%w: %v", cqrs.ErrInvalidRunExpression, err)
 	}
 
 	baseWhere, baseArgs, statusWhere, statusArgs, hasActiveStatus, tsField, noMatch := buildRunsBaseWhere(filter)
@@ -523,6 +525,12 @@ func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQue
 		includeOpenRuns: includeOpen,
 		matcher:         matcher,
 	}, nil
+}
+
+// GetRuns delegates to GetTraceRuns so REST v2 run list callers read from
+// ClickHouse instead of falling through to the embedded SQLite/Postgres manager.
+func (m *Manager) GetRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
+	return m.GetTraceRuns(ctx, opt)
 }
 
 // GetTraceRuns pages through runs in (TimeField, run_id) order. Without a
