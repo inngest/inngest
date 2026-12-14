@@ -82,4 +82,11 @@ func TestCommandRegistersDownloadSubcommand(t *testing.T) {
 	err := cmd.Run(context.Background(), []string{"clickhouse", "--help"})
 	require.NoError(t, err)
 	require.Contains(t, out.String(), "download")
+	require.NotContains(t, out.String(), "watch")
+}
+
+func TestWatchCommandExitsCleanlyWithoutPipeStdin(t *testing.T) {
+	cmd := Command()
+	err := cmd.Run(context.Background(), []string{"clickhouse", "watch", "--pid", "999999"})
+	require.NoError(t, err)
 }

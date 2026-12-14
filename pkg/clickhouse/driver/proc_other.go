@@ -11,6 +11,12 @@ func configureSubprocessPlatform(_ *exec.Cmd) {}
 
 func killProcessGroup(_ int) {}
 
+// EnableCLIWatcher is a no-op on non-Unix platforms.
+func EnableCLIWatcher() {}
+
+// RunParentDeathWatcher is a no-op on non-Unix platforms.
+func RunParentDeathWatcher(_ int, _ string) {}
+
 func startParentDeathWatcher(_ int, _ string) func() {
 	return func() {}
 }
