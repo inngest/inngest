@@ -3,6 +3,7 @@ package e2etest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"testing"
@@ -1364,6 +1365,20 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			var physicalDupCount uint64
 			require.NoError(t, h.Read.QueryRow(ctx, "SELECT count() FROM runs WHERE run_id = ?", runAID.String()).Scan(&physicalDupCount))
 			require.Equal(t, uint64(2), physicalDupCount)
+
+			// Insights `runs` view must also deduplicate duplicate terminal rows and
+			// report JSON column types for output/error.
+			dupInsightsTr, err := insights.Transpile(
+				fmt.Sprintf("SELECT id, output, error FROM runs WHERE id = '%s'", runAID.String()),
+				accountID,
+				envID,
+			)
+			require.NoError(t, err)
+			dupInsightsRes, err := insights.Execute(ctx, h.ReadOnly, h.CancelQuery, dupInsightsTr)
+			require.NoError(t, err)
+			require.Len(t, dupInsightsRes.Rows, 1, "insights_runs must deduplicate duplicate closed rows")
+			require.Equal(t, insights.ColumnTypeJSON, dupInsightsRes.Columns[1].Type, "runs.output must report JSON")
+			require.Equal(t, insights.ColumnTypeJSON, dupInsightsRes.Columns[2].Type, "runs.error must report JSON")
 
 			from := baseTime.Add(-time.Minute)
 			until := time.Now().UTC().Add(time.Minute)

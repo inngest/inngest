@@ -2,6 +2,7 @@ package query
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -63,6 +64,16 @@ func TestGetEventsByInternalIDs(t *testing.T) {
 	empty, err := m.GetEventsByInternalIDs(ctx, nil)
 	require.NoError(t, err)
 	require.Empty(t, empty)
+
+	// Single-ID lookup hit and sql.ErrNoRows miss.
+	single, err := m.GetEventByInternalID(ctx, id1)
+	require.NoError(t, err)
+	require.Equal(t, "test/one", single.EventName)
+	require.Equal(t, id1, single.GetInternalID())
+
+	missing := ulid.MustNew(ulid.Timestamp(now.Add(2*time.Millisecond)), rand.Reader)
+	_, err = m.GetEventByInternalID(ctx, missing)
+	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
 func TestGetEventsByInternalIDsErrorsOnNonObjectEventData(t *testing.T) {
