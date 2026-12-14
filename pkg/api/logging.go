@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/util"
 )
 
-// requestLogSamplePercent is the percentage of non-200 HTTP responses logged.
+// requestLogSamplePercent is the percentage of eligible HTTP responses logged.
 const requestLogSamplePercent = 5
 
 type LoggingMiddleware interface {
@@ -61,7 +61,7 @@ func (m loggingMiddleware) Middleware(next http.Handler) http.Handler {
 			// implies a 200.
 			status = http.StatusOK
 		}
-		if status == http.StatusOK {
+		if status == http.StatusOK || status == http.StatusTooManyRequests {
 			return
 		}
 		if m.samplePercent <= 0 || rand.Intn(100) >= m.samplePercent {

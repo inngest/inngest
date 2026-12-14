@@ -47,7 +47,7 @@ func TestLoggingMiddlewareLogsSampledNon200Responses(t *testing.T) {
 	require.Contains(t, log, `"auth_account_id":"acct-123"`)
 }
 
-func TestLoggingMiddlewareDoesNotLog200Responses(t *testing.T) {
+func TestLoggingMiddlewareSkipsOKAndTooManyRequests(t *testing.T) {
 	var buf bytes.Buffer
 	ctx := logger.WithStdlib(
 		context.Background(),
@@ -58,16 +58,20 @@ func TestLoggingMiddlewareDoesNotLog200Responses(t *testing.T) {
 		),
 	)
 
-	r := chi.NewRouter()
-	r.Use(NewLoggingMiddleware(WithLoggingSamplePercent(100)).Middleware)
-	r.Get("/ok", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
+	for _, status := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		r := chi.NewRouter()
+		r.Use(NewLoggingMiddleware(WithLoggingSamplePercent(100)).Middleware)
+		r.Get("/test", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+		})
 
-	req := httptest.NewRequest(http.MethodGet, "/ok", nil).WithContext(ctx)
-	r.ServeHTTP(httptest.NewRecorder(), req)
+		req := httptest.NewRequest(http.MethodGet, "/test", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
 
-	require.Empty(t, buf.String())
+		require.Equal(t, status, rec.Code)
+		require.Empty(t, buf.String(), "status %d", status)
+	}
 }
 
 func TestLoggingMiddlewareSanitizesRequestFields(t *testing.T) {
