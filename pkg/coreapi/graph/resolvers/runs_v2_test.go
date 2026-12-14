@@ -106,3 +106,39 @@ func TestMakeFunctionRunV2EndedAt(t *testing.T) {
 		})
 	}
 }
+
+type capturingRunsFilterManager struct {
+	cqrs.Manager
+	lastOpt cqrs.GetTraceRunOpt
+}
+
+func (m *capturingRunsFilterManager) GetTraceRuns(_ context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
+	m.lastOpt = opt
+	return nil, nil
+}
+
+func (m *capturingRunsFilterManager) GetTraceRunsCount(_ context.Context, _ cqrs.GetTraceRunOpt) (int, error) {
+	return 0, nil
+}
+
+func (m *capturingRunsFilterManager) GetEventsByInternalIDs(_ context.Context, _ []ulid.ULID) ([]*cqrs.Event, error) {
+	return nil, nil
+}
+
+func TestRunsFilterMapsSkippedStatus(t *testing.T) {
+	mgr := &capturingRunsFilterManager{}
+	r := &Resolver{Data: mgr}
+	qr := &queryResolver{r}
+
+	from := time.Now().Add(-time.Hour).UTC()
+	until := time.Now().UTC()
+	tf := models.RunsV2OrderByFieldQueuedAt
+	_, err := qr.Runs(context.Background(), 20, nil, nil, models.RunsFilterV2{
+		From:      from,
+		Until:     &until,
+		TimeField: &tf,
+		Status:    []models.FunctionRunStatus{models.FunctionRunStatusSkipped},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []enums.RunStatus{enums.RunStatusSkipped}, mgr.lastOpt.Filter.Status)
+}

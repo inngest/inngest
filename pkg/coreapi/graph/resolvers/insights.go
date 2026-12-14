@@ -277,6 +277,9 @@ func toGQLColumnHint(h insights.ColumnHint) *models.InsightsColumnHint {
 }
 
 func (qr *queryResolver) insightsClickHouse(ctx context.Context, sql string) (res *models.InsightsQueryResult, err error) {
+	if qr.ClickHouse.ReadOnly == nil {
+		return nil, fmt.Errorf("insights in remote/cloud ClickHouse mode requires --clickhouse-readonly-dsn pointing to a dedicated read-only user (e.g. inngest_insights)")
+	}
 	start := time.Now()
 
 	defer func() {
