@@ -171,6 +171,10 @@ func deviceLogin(ctx context.Context, manager *cliauth.Manager, issuer string, o
 	if err := manager.Store().Save(*metadata, *credential, opts.insecureStorage); err != nil {
 		// do not leave an unusable server session behind
 		_ = manager.Revoke(ctx, metadata, credential)
+		if !opts.insecureStorage && opts.intent == "compute" {
+			// `inngest deploy` has no --insecure-storage flag
+			return nil, fmt.Errorf("%w; on a trusted machine, run `inngest login --insecure-storage`, then deploy again", err)
+		}
 		if !opts.insecureStorage {
 			return nil, fmt.Errorf("%w; retry with --insecure-storage only on a trusted machine", err)
 		}
