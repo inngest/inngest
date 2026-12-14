@@ -614,8 +614,8 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
-	case KindLoopWake, KindLoopTick, KindLoopExpire, KindLoopInbox, KindLoopSubscriptionExpire:
-		p := &PayloadLoop{}
+	case KindObjectWake, KindObjectTick, KindObjectExpire, KindObjectInbox, KindObjectSubscriptionExpire:
+		p := &PayloadObject{}
 		if err := json.Unmarshal(payload, p); err != nil {
 			return nil, err
 		}
@@ -668,25 +668,25 @@ type PayloadPauseTimeout struct {
 	Pause state.Pause `json:"pause"`
 }
 
-// PayloadLoop names the loop instance and the input a timer item delivers.
+// PayloadObject names the object instance and the input a timer item delivers.
 // the item has no run id.  the run is created when the item is handled.
-type PayloadLoop struct {
+type PayloadObject struct {
 	// Scope is the optional sub-tenant scope the instance was opened with.
 	Scope string `json:"scope,omitempty"`
-	// Key is the loop key the instance was opened with.
+	// Key is the object key the instance was opened with.
 	Key string `json:"key"`
-	// Kind is one of the loops package input kinds.  it is empty for a
-	// KindLoopExpire item, which starts no run.
+	// Kind is one of the objects package input kinds.  it is empty for a
+	// KindObjectExpire item, which starts no run.
 	Kind string `json:"kind"`
 	// ID is the wake id or the inbox id.  it is empty for a tick.
 	ID string `json:"id,omitempty"`
-	// LoopID is the LoopID of the loop record the item was enqueued for.
-	// the item is dropped when the record in the store has another loop id,
+	// ObjectID is the ObjectID of the object record the item was enqueued for.
+	// the item is dropped when the record in the store has another object id,
 	// so a timer of an ended instance does not start a run on a new instance
 	// of the same key.  an item without it is dropped.
-	LoopID ulid.ULID `json:"loop_id"`
+	ObjectID ulid.ULID `json:"object_id"`
 	// PauseID is the pause id of the subscription a
-	// KindLoopSubscriptionExpire item was enqueued for.  the item does
+	// KindObjectSubscriptionExpire item was enqueued for.  the item does
 	// nothing when the subscription in the index has another pause id, so
 	// the item of a replaced subscription does not remove the new one.
 	PauseID uuid.UUID `json:"pause_id,omitempty"`

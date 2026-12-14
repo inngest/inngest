@@ -57,7 +57,6 @@
     "@tanstack/react-router-ssr-query": "^1.167.0",
     "@tanstack/react-start": "1.168.60",
     "@tanstack/react-table": "^8.21.3",
-    "@team-plain/typescript-sdk": "^3.0.1",
     "@unpic/react": "^1.0.1",
     "@urql/exchange-auth": "^2.1.6",
     "@urql/exchange-request-policy": "^1.0.2",

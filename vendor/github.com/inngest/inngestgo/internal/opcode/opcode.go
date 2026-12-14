@@ -82,30 +82,30 @@ type UserError struct {
 	Cause *UserError `json:"cause,omitempty"`
 }
 
-// LoopReturn is the data of an OpcodeLoopReturn.  durations in Wake.After
+// ObjectReturn is the data of an OpcodeObjectReturn.  durations in Wake.After
 // and Subscribe[].TTL are str2duration strings such as "30s".
-type LoopReturn struct {
-	// State is the loop state to commit.  it is always present.
+type ObjectReturn struct {
+	// State is the object state to commit.  it is always present.
 	State json.RawMessage `json:"state"`
-	// Version is copied unchanged from the request's loop block.
-	Version     int64           `json:"version"`
-	Wake        *LoopWake       `json:"wake,omitempty"`
-	End         bool            `json:"end"`
-	Subscribe   []LoopSubscribe `json:"subscribe,omitempty"`
-	Unsubscribe []string        `json:"unsubscribe,omitempty"`
+	// Version is copied unchanged from the request's object block.
+	Version     int64             `json:"version"`
+	Wake        *ObjectWake       `json:"wake,omitempty"`
+	End         bool              `json:"end"`
+	Subscribe   []ObjectSubscribe `json:"subscribe,omitempty"`
+	Unsubscribe []string          `json:"unsubscribe,omitempty"`
 	// Read lists the inbox event ids this run read, per inbox.  the
 	// server removes them from the inbox after it commits the state.
 	Read map[string][]string `json:"read,omitempty"`
 }
 
-// LoopWake schedules a wake of the run after the given duration.
-type LoopWake struct {
+// ObjectWake schedules a wake of the run after the given duration.
+type ObjectWake struct {
 	ID    string `json:"id"`
 	After string `json:"after"`
 }
 
-// LoopSubscribe waits for an event that matches If, for at most TTL.
-type LoopSubscribe struct {
+// ObjectSubscribe waits for an event that matches If, for at most TTL.
+type ObjectSubscribe struct {
 	ID    string `json:"id"`
 	Event string `json:"event"`
 	If    string `json:"if,omitempty"`

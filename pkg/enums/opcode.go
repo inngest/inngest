@@ -41,8 +41,8 @@ const (
 	// inbox's sources and ends the read waiting on it.
 	OpcodeSubscribeClose
 
-	// OpcodeLoopReturn is a RunComplete for a single loop iteration.
-	OpcodeLoopReturn
+	// OpcodeObjectReturn is a RunComplete for a single object iteration.
+	OpcodeObjectReturn
 )
 
 // opcodeSyncMap explicitly represents the sync opcodes that can be checkpointed.

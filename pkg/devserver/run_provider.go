@@ -257,8 +257,8 @@ func (p *runProvider) Rerun(ctx context.Context, runID ulid.ULID, opts apiv2.Rer
 	if err != nil {
 		return ulid.ULID{}, err
 	}
-	if fn.Loop != nil && opts.FromStep != nil {
-		return ulid.ULID{}, apiv2.ErrLoopRerunFromStep
+	if fn.Object != nil && opts.FromStep != nil {
+		return ulid.ULID{}, apiv2.ErrObjectRerunFromStep
 	}
 
 	evt, err := p.data.GetEventByInternalID(ctx, fnrun.EventID)

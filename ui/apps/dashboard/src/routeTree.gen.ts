@@ -25,7 +25,6 @@ import { Route as ApiChatValidateRouteImport } from './routes/api/chat-validate'
 import { Route as ApiCspReportRouteImport } from './routes/api/csp-report'
 import { Route as ApiInngestRouteImport } from './routes/api/inngest'
 import { Route as ApiSentryRouteImport } from './routes/api/sentry'
-import { Route as ApiSupportTicketsRouteImport } from './routes/api/support-tickets'
 import { Route as SupportIndexRouteImport } from './routes/support/index'
 import { Route as authOrganizationListSplatRouteImport } from './routes/(auth)/organization-list.$'
 import { Route as authSignInSplatRouteImport } from './routes/(auth)/sign-in.$'
@@ -193,11 +192,6 @@ const ApiInngestRoute = ApiInngestRouteImport.update({
 const ApiSentryRoute = ApiSentryRouteImport.update({
   id: '/api/sentry',
   path: '/api/sentry',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiSupportTicketsRoute = ApiSupportTicketsRouteImport.update({
-  id: '/api/support-tickets',
-  path: '/api/support-tickets',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SupportIndexRoute = SupportIndexRouteImport.update({
@@ -738,7 +732,6 @@ export interface FileRoutesByFullPath {
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/organization-list/$': typeof authOrganizationListSplatRoute
@@ -844,7 +837,6 @@ export interface FileRoutesByTo {
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support': typeof SupportIndexRoute
   '/organization-list/$': typeof authOrganizationListSplatRoute
   '/sign-in/$': typeof authSignInSplatRoute
@@ -941,7 +933,6 @@ export interface FileRoutesById {
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/_authed/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/(auth)/organization-list/$': typeof authOrganizationListSplatRoute
@@ -1050,7 +1041,6 @@ export interface FileRouteTypes {
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/env/$envSlug'
     | '/organization-list/$'
@@ -1156,7 +1146,6 @@ export interface FileRouteTypes {
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support'
     | '/organization-list/$'
     | '/sign-in/$'
@@ -1252,7 +1241,6 @@ export interface FileRouteTypes {
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/_authed/env/$envSlug'
     | '/(auth)/organization-list/$'
@@ -1357,7 +1345,6 @@ export interface RootRouteChildren {
   ApiCspReportRoute: typeof ApiCspReportRoute
   ApiInngestRoute: typeof ApiInngestRoute
   ApiSentryRoute: typeof ApiSentryRoute
-  ApiSupportTicketsRoute: typeof ApiSupportTicketsRoute
   SupportIndexRoute: typeof SupportIndexRoute
   authOrganizationListSplatRoute: typeof authOrganizationListSplatRoute
   authSignInSplatRoute: typeof authSignInSplatRoute
@@ -1478,13 +1465,6 @@ declare module '@tanstack/react-router' {
       path: '/api/sentry'
       fullPath: '/api/sentry'
       preLoaderRoute: typeof ApiSentryRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/support-tickets': {
-      id: '/api/support-tickets'
-      path: '/api/support-tickets'
-      fullPath: '/api/support-tickets'
-      preLoaderRoute: typeof ApiSupportTicketsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/support/': {
@@ -2541,7 +2521,6 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCspReportRoute: ApiCspReportRoute,
   ApiInngestRoute: ApiInngestRoute,
   ApiSentryRoute: ApiSentryRoute,
-  ApiSupportTicketsRoute: ApiSupportTicketsRoute,
   SupportIndexRoute: SupportIndexRoute,
   authOrganizationListSplatRoute: authOrganizationListSplatRoute,
   authSignInSplatRoute: authSignInSplatRoute,
