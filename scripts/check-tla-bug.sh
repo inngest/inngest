@@ -53,7 +53,7 @@ if [ -z "$expect" ]; then
 	exit 1
 fi
 
-if printf '%s\n' "$out" | grep -qE "^Error: (Invariant|Action property) $expect is violated"; then
+if printf '%s\n' "$out" | grep -qE "^Error: (Invariant|Action property) $expect is violated|^Error: Temporal property $expect was violated"; then
 	echo "OK ($expect violated, code=$code): $cfg"
 	exit 0
 fi

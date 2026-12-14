@@ -56,12 +56,13 @@ EXTENDS Naturals, Sequences, FiniteSets, ShardLSN
 CONSTANTS
     LSNBound,                              \* Maximum WAL length / LSN bound
     MaxTerm,                               \* Maximum replication term
-    MaxGen,                                \* Maximum stageGen / resetGen bound
+    MaxGen,                                \* Maximum stageGen / resetGen / snapshot-reset bound
     StagedBudget,                          \* Follower staged record budget (N3)
     VisibilityMode,                        \* "overlay" (KV) or "applied" (Queue/Idem/Runs)
     InitRoles,                             \* Subset of {"primary", "follower"} for Init
+    BufferedPrimaryWAL,                    \* TRUE on RF>=2 buffered primary (WALDelay > 0, !IsAutoSync); FALSE otherwise
     \* Bug injection switches (all FALSE in the intended design):
-    BugCommitAboveDurable,                 \* N1: Q_decided allows S instead of D
+    BugCommitAboveDurable,                 \* N1: Q_decided allows S instead of D (when ~BufferedPrimaryWAL)
     BugAckBeforeVisible,                   \* N1: ack before read visibility rule is met
     BugForwardCommitBeforeTermConfirm,     \* N1: C forwarded before term confirmation
     BugWakeWaitersBeforeStoreCommit,       \* N1: Q_published wakes waiters before C published
@@ -74,7 +75,10 @@ CONSTANTS
     BugBarrierWithoutFlush,                \* N5: term barrier appended before WAL flush
     BugFenceSkipsStagerDrain,              \* N6: fence completes while stagers still in flight
     BugFenceDropsStaged,                   \* N6: fence drops uncommitted staged records
-    BugUnfenceBeforeReplicaOnly            \* N7: follower unfence clears fenced before replicaOnly
+    BugUnfenceBeforeReplicaOnly,           \* N7: follower unfence clears fenced before replicaOnly
+    BugRecoverWrongInitialFloor,           \* Decision 2: recovery sets F = 0 (when R>0) or 1 (when R=0) instead of ExpectedRecoveryFloor(K, R)
+    BugForgetZeroesDiskFacts,              \* Decision 2: ForgetShard zeroes on-disk P
+    BugForgetZeroesReplayStart             \* Decision 2: ForgetShard zeroes on-disk R
 
 VARIABLES
     role,                    \* "primary" or "follower"
@@ -120,7 +124,12 @@ VARIABLES
     ackedDurable,            \* Set of StagedRecordID ever acked since last reset
     installMarker,           \* Durable install marker (managed by Install env actions)
     needsCatchup,            \* Catch-up latch blocking unfence until snapshot install
-    walRegistered            \* Whether shard is registered with NodeWALCoordinator
+    walRegistered,           \* Whether shard is registered with NodeWALCoordinator
+    persistedFloor,          \* On-disk P floor outside snapshot reset (Decision 2)
+    replayStartFloor,        \* On-disk R floor outside snapshot reset/truncate (Decision 2)
+    recoveredFloorBad,       \* TRUE iff CrashAndRecover set F /= ExpectedRecoveryFloor(K, R)
+    snapshotResets,          \* Total snapshot installs across crashes (bounded by MaxGen)
+    peerWAL                  \* Durable peer log prefix (populated only when BufferedPrimaryWAL = TRUE)
 
 vars == <<
     role, term, fenced, fenceState, replicaOnly, unfencePhase,
@@ -130,7 +139,8 @@ vars == <<
     termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
     leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
     truncTarget, commitBeforeTruncate, truncatedIDs,
-    acked, ackedDurable, installMarker, needsCatchup, walRegistered
+    acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+    persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
 >>
 
 -----------------------------------------------------------------------------
@@ -238,7 +248,7 @@ Init ==
     /\ P = 0
     /\ K = 0
     /\ R = 0
-    /\ F = 0
+    /\ F = 1
     /\ staged = EmptyStaged
     /\ peerDurable = 0
     /\ peerTerm = 0
@@ -262,6 +272,11 @@ Init ==
     /\ installMarker = FALSE
     /\ needsCatchup = FALSE
     /\ walRegistered = TRUE
+    /\ persistedFloor = 0
+    /\ replayStartFloor = 0
+    /\ recoveredFloorBad = FALSE
+    /\ snapshotResets = 0
+    /\ peerWAL = <<>>
 
 -----------------------------------------------------------------------------
 \* N1: Primary write lifecycle (stage -> local durable -> peer durable ->
@@ -284,7 +299,8 @@ PrimaryStartStage ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.2: Stager appends to WAL (raising S) and enqueues into Staging.
@@ -308,7 +324,8 @@ PrimaryFinishStage ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.3: Primary local WAL fsync advances D toward S.
@@ -327,7 +344,8 @@ PrimaryLocalFsync ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.4: In-sync peer durably persists replicated tail and acks primary.
@@ -338,6 +356,10 @@ PrimaryPeerDurableAck ==
        /\ \E nextPeer \in (effPeer + 1)..S :
            /\ peerDurable' = nextPeer
            /\ peerTerm' = term
+           /\ peerWAL' = IF BufferedPrimaryWAL
+                         THEN [l \in 1..MaxLSN(Len(peerWAL), nextPeer) |->
+                                 IF l <= nextPeer THEN wal[l].id ELSE peerWAL[l]]
+                         ELSE peerWAL
     /\ UNCHANGED <<
         role, term, fenced, fenceState, replicaOnly, unfencePhase,
         stageGen, resetGen, inFlightStagers, stagedWhileFenced,
@@ -346,7 +368,8 @@ PrimaryPeerDurableAck ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets
         >>
 
 \* Primary lease check can fail or recover; Q_decided does not move while lease is invalid.
@@ -362,17 +385,18 @@ PrimaryToggleLease ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.5: Replicator computes Q_decided under Replicator.mu.
-\* Respects local durable D (unless BugCommitAboveDurable), peer durable,
-\* lease validity, and termBarrierLSN floor.
+\* Respects local durable D (unless BufferedPrimaryWAL or BugCommitAboveDurable),
+\* peer durable, lease validity, and termBarrierLSN floor.
 PrimaryDecideQuorumCommit ==
     /\ OpenPrimary
     /\ leaseValid
     /\ peerTerm = term
-    /\ LET localBound  == IF BugCommitAboveDurable THEN S ELSE D
+    /\ LET localBound  == IF BugCommitAboveDurable \/ BufferedPrimaryWAL THEN S ELSE D
            quorumBound == MinLSN(localBound, peerDurable)
        IN
        /\ quorumBound > qDecided
@@ -388,7 +412,8 @@ PrimaryDecideQuorumCommit ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* the coordinator confirms the barrier after quorum.  forwarding before
@@ -407,7 +432,8 @@ PrimaryConfirmTermBarrier ==
         termBarrierLSN, termBarrierPrevDurable, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Promotion enables commit forwarding only after termConfirmed and pending drain.
@@ -426,7 +452,8 @@ PrimaryEnableCommitForward ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.6: Replicator publishes store commit point C (no I/O, no apply) before
@@ -449,7 +476,8 @@ PrimaryPublishStoreCommit ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.7: Replicator stores Q_published = Replicator.committedLSN and wakes
@@ -470,7 +498,8 @@ PrimaryWakeCommitWaiters ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N1.8: Primary acknowledges a committed, definitive, visible write to caller.
@@ -497,19 +526,24 @@ PrimaryAckWrite ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        installMarker, needsCatchup, walRegistered
+        installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
 \* N2: Commit persistence (P) and writes outside the WAL (K).
 
 \* Step N2.1: Persist commit point in a synced WAL batch or wal.ckpt.
+\* Bounded by MinLSN(C, D) so nothing persisted outside the WAL exceeds local D
+\* even when BufferedPrimaryWAL allows C > D.
 PersistCommit ==
     /\ ~needsCatchup
     /\ truncTarget = NoTruncate
-    /\ P < C
-    /\ \E nextP \in (P + 1)..C :
-        P' = nextP
+    /\ LET pLimit == MinLSN(C, D) IN
+       /\ P < pLimit
+       /\ \E nextP \in (P + 1)..pLimit :
+           /\ P' = nextP
+           /\ persistedFloor' = MaxLSN(persistedFloor, nextP)
     /\ UNCHANGED <<
         role, term, fenced, fenceState, replicaOnly, unfencePhase,
         stageGen, resetGen, inFlightStagers, stagedWhileFenced,
@@ -518,7 +552,8 @@ PersistCommit ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N2.2: Engine writes state outside the WAL (checkpoint, cold spill, Pebble
@@ -538,7 +573,8 @@ WriteOutsideWAL ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
@@ -569,7 +605,8 @@ LeaderCommitAdvance ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, verifiedTerm, verifiedLSN, followerAckedLSN,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Environment: leader moves to a newer term.
@@ -585,7 +622,8 @@ LeaderNewTerm ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N3.1: Follower AppendReplicated checks budget, appends to WAL (raising S),
@@ -610,7 +648,8 @@ FollowerAppendReplicated ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N3.2: Follower fsyncs local WAL (advancing D) and marks the verified
@@ -638,7 +677,8 @@ FollowerFsync ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, followerAckedLSN,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N3.3: Follower sends durable ack to leader (capped at D unless BugFollowerAckBeforeDurable).
@@ -656,7 +696,8 @@ FollowerAck ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N3.4: Follower calls AdvanceCommit(commitLimitLocked(batch)) on a non-rejected
@@ -680,7 +721,8 @@ FollowerAdvanceCommit ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N3.5: Follower AppendReplicated rejects a batch for budget (WAL and staged
@@ -712,7 +754,8 @@ FollowerBudgetReject ==
                termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
                leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
                truncTarget, commitBeforeTruncate, truncatedIDs,
-               acked, ackedDurable, installMarker, needsCatchup, walRegistered
+               acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+               persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
                >>
        ELSE
            \* Intended design: advance C strictly up to the verified prefix of leaderTerm.
@@ -727,7 +770,8 @@ FollowerBudgetReject ==
                termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
                leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
                truncTarget, commitBeforeTruncate, truncatedIDs,
-               acked, ackedDurable, installMarker, needsCatchup, walRegistered
+               acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+               persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
                >>
 
 -----------------------------------------------------------------------------
@@ -753,6 +797,9 @@ StartTruncate ==
                /\ qPublished' = MinLSN(qPublished, target)
                /\ peerDurable' = IF newTerm > term THEN C ELSE MinLSN(peerDurable, target)
                /\ peerTerm' = IF newTerm > term \/ MinLSN(peerDurable, target) <= C THEN 0 ELSE peerTerm
+               /\ peerWAL' = IF BufferedPrimaryWAL
+                             THEN SubSeq(peerWAL, 1, MinLSN(Len(peerWAL), target))
+                             ELSE peerWAL
                /\ verifiedLSN' = MinLSN(verifiedLSN, target)
                /\ followerAckedLSN' = MinLSN(followerAckedLSN, target)
                /\ maxVerifiedCommit' = MinLSN(maxVerifiedCommit, target)
@@ -767,6 +814,7 @@ StartTruncate ==
                   /\ truncatedIDs' = truncatedIDs \cup dropped
                /\ F' = MinLSN(F, target + 1)
                /\ R' = MinLSN(R, target + 1)
+               /\ replayStartFloor' = MinLSN(replayStartFloor, target + 1)
                /\ term' = newTerm
                /\ truncTarget' = target
                /\ commitBeforeTruncate' = C
@@ -778,7 +826,8 @@ StartTruncate ==
         staged, leaseValid,
         commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, recoveredFloorBad, snapshotResets
         >>
 
 \* Step N4.2: Drop staged records above truncTarget.
@@ -798,7 +847,8 @@ FinishTruncate ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
@@ -808,6 +858,7 @@ FinishTruncate ==
 FlushForBarrier ==
     /\ (fenceState = "fenced" \/ OpenPrimary)
     /\ ~needsCatchup
+    /\ (~BufferedPrimaryWAL \/ D >= Len(peerWAL))
     /\ truncTarget = NoTruncate
     /\ unfencePhase = "none"
     /\ ~barrierFlushed
@@ -824,14 +875,17 @@ FlushForBarrier ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N5.2: Append RecTermBarrier, set new term, bump stageGen, reset termConfirmed
 \* and commitForwardEnabled until the new term barrier commits on quorum.
 AppendTermBarrier ==
     /\ (fenceState = "fenced" \/ OpenPrimary)
+    /\ inFlightStagers = 0
     /\ ~needsCatchup
+    /\ (~BufferedPrimaryWAL \/ D >= Len(peerWAL))
     /\ truncTarget = NoTruncate
     /\ unfencePhase = "none"
     /\ term < MaxTerm
@@ -864,7 +918,8 @@ AppendTermBarrier ==
         leaseValid,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup
+        acked, ackedDurable, installMarker, needsCatchup,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
@@ -891,7 +946,8 @@ StartFence ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N6.2: Wait for in-flight stagers to drain (unless BugFenceSkipsStagerDrain),
@@ -912,7 +968,8 @@ CompleteFence ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
@@ -923,6 +980,7 @@ CompleteFence ==
 UnfencePrimary ==
     /\ fenceState = "fenced"
     /\ ~needsCatchup
+    /\ (~BufferedPrimaryWAL \/ D >= Len(peerWAL))
     /\ truncTarget = NoTruncate
     /\ unfencePhase = "none"
     /\ \E newTerm \in term..MaxTerm :
@@ -952,7 +1010,8 @@ UnfencePrimary ==
         termBarrierLSN, termBarrierPrevDurable,
         maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup
+        acked, ackedDurable, installMarker, needsCatchup,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N7.1 (follower): Check catch-up latch, register WAL, set replicaOnly
@@ -960,6 +1019,7 @@ UnfencePrimary ==
 StartUnfenceFollower ==
     /\ fenceState = "fenced"
     /\ ~needsCatchup
+    /\ (~BufferedPrimaryWAL \/ D >= Len(peerWAL))
     /\ truncTarget = NoTruncate
     /\ unfencePhase = "none"
     /\ \E newTerm \in term..MaxTerm :
@@ -984,7 +1044,8 @@ StartUnfenceFollower ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup
+        acked, ackedDurable, installMarker, needsCatchup,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Step N7.2 (follower): Complete unfence as follower (replicaOnly = TRUE, fenced = FALSE).
@@ -1016,7 +1077,8 @@ CompleteUnfenceFollower ==
         wal, D, C, committedFloor, A, P, K, R, F,
         staged, barrierFlushed,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        ackedDurable, installMarker, needsCatchup, walRegistered
+        ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 -----------------------------------------------------------------------------
@@ -1025,23 +1087,36 @@ CompleteUnfenceFollower ==
 
 CrashAndRecover ==
     /\ ~needsCatchup
-    /\ LET recC == InitialRecoveryCommit(P, P, K, R, D) IN
-       /\ wal' = SubSeq(wal, 1, D)
+    /\ LET recC  == InitialRecoveryCommit(P, P, K, R, D)
+           nextF == IF BugRecoverWrongInitialFloor
+                    THEN (IF R > 0 THEN 0 ELSE 1)
+                    ELSE ExpectedRecoveryFloor(K, R)
+       IN
+       \* Decision 3: stageGen and resetGen stay in memory (never reach disk/wire),
+       \* so crash recovery resets both to 0, clears truncatedIDs, and maps
+       \* surviving disk WAL records and surviving acked/ackedDurable/peerWAL
+       \* identities to stageGen = 0 while keeping full StagedRecordID checks.
+       /\ wal' = [l \in 1..D |-> [wal[l] EXCEPT !.id.stageGen = 0]]
        /\ C' = recC
        /\ committedFloor' = recC
        /\ A' = recC
-       /\ F' = R
+       \* Decision 2: on open, when R > 0 (with R <= K + 1), F = R; when R = 0, F = K + 1.
+       /\ F' = nextF
+       /\ recoveredFloorBad' = (recoveredFloorBad \/ (nextF /= ExpectedRecoveryFloor(K, R)))
        /\ staged' = [l \in LSNs |-> l > recC /\ l <= D]
        /\ fenced' = TRUE
        /\ fenceState' = "fenced"
        /\ unfencePhase' = "none"
+       /\ stageGen' = 0
+       /\ resetGen' = 0
        /\ inFlightStagers' = 0
        /\ truncTarget' = NoTruncate
        /\ commitBeforeTruncate' = 0
+       /\ truncatedIDs' = {}
        /\ barrierFlushed' = FALSE
        /\ leaseValid' = TRUE
        /\ qDecided' = IF role = "primary" THEN recC ELSE 0
-       /\ qPublished' = MinLSN(qPublished, recC)
+       /\ qPublished' = 0
        /\ peerDurable' = IF role = "primary" THEN recC ELSE 0
        /\ peerTerm' = 0
        /\ verifiedTerm' = 0
@@ -1050,14 +1125,16 @@ CrashAndRecover ==
        /\ maxVerifiedCommit' = MaxLSN(maxVerifiedCommit, recC)
        /\ termBarrierLSN' = IF termBarrierLSN > D THEN 0 ELSE termBarrierLSN
        /\ termBarrierPrevDurable' = IF termBarrierLSN > D THEN 0 ELSE termBarrierPrevDurable
-       /\ acked' = {id \in acked : id.lsn <= recC}
+       /\ acked' = {[id EXCEPT !.stageGen = 0] : id \in {a \in acked : a.lsn <= recC}}
+       /\ ackedDurable' = {[id EXCEPT !.stageGen = 0] : id \in ackedDurable}
+       /\ peerWAL' = [l \in 1..Len(peerWAL) |-> [peerWAL[l] EXCEPT !.stageGen = 0]]
     /\ UNCHANGED <<
-        role, term, replicaOnly, stageGen, resetGen, stagedWhileFenced,
+        role, term, replicaOnly, stagedWhileFenced,
         D, P, K, R,
         termConfirmed, commitForwardEnabled,
         leaderTerm, leaderCommit,
-        truncatedIDs,
-        ackedDurable, installMarker, needsCatchup, walRegistered
+        installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, snapshotResets
         >>
 
 -----------------------------------------------------------------------------
@@ -1080,7 +1157,8 @@ EnvApply ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Abstract WAL checkpoint / reclaim floor advance (owned by ShardInstall.tla).
@@ -1095,6 +1173,7 @@ EnvAdvanceFloor ==
         /\ AssumeReplayStartNeverAboveCheckpoint(nextR)
         /\ F' = nextF
         /\ R' = nextR
+        /\ replayStartFloor' = nextR
     /\ UNCHANGED <<
         role, term, fenced, fenceState, replicaOnly, unfencePhase,
         stageGen, resetGen, inFlightStagers, stagedWhileFenced,
@@ -1103,12 +1182,15 @@ EnvAdvanceFloor ==
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable, installMarker, needsCatchup, walRegistered
+        acked, ackedDurable, installMarker, needsCatchup, walRegistered,
+        persistedFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
-\* Abstract N9 WAL floor release (owned by ShardInstall.tla).  no invariant of
-\* this module reads installMarker, so this action takes no assumption.
-\* ShardInstall.tla proves the marker order in InstallMarkerSurvivesCrash.
+\* Abstract N9 WAL floor release (owned by ShardInstall.tla).  Decision 2:
+\* ForgetShard clears ONLY in-memory floor F = 0 and walRegistered = FALSE,
+\* preserving on-disk P and R so TruncateNeverBelowPersistedCommit remains
+\* non-trivial.  ShardInstall.tla proves the marker order in
+\* InstallMarkerSurvivesCrash.
 EnvReleaseWALFloor ==
     /\ fenceState = "fenced"
     /\ ~needsCatchup
@@ -1118,15 +1200,19 @@ EnvReleaseWALFloor ==
     /\ installMarker' = TRUE
     /\ needsCatchup' = TRUE
     /\ walRegistered' = FALSE
+    /\ F' = 0
+    /\ P' = IF BugForgetZeroesDiskFacts THEN 0 ELSE P
+    /\ R' = IF BugForgetZeroesReplayStart THEN 0 ELSE R
     /\ UNCHANGED <<
         role, term, fenced, fenceState, replicaOnly, unfencePhase,
         stageGen, resetGen, inFlightStagers, stagedWhileFenced,
-        wal, D, qDecided, qPublished, C, committedFloor, A, P, K, R, F,
+        wal, D, qDecided, qPublished, C, committedFloor, A, K,
         staged, peerDurable, peerTerm, leaseValid,
         termBarrierLSN, termBarrierPrevDurable, termConfirmed, commitForwardEnabled, barrierFlushed,
         leaderTerm, leaderCommit, verifiedTerm, verifiedLSN, followerAckedLSN, maxVerifiedCommit,
         truncTarget, commitBeforeTruncate, truncatedIDs,
-        acked, ackedDurable
+        acked, ackedDurable,
+        persistedFloor, replayStartFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
 \* Abstract N13 snapshot install completion (owned by ShardInstall.tla).
@@ -1137,6 +1223,7 @@ EnvSnapshotReset ==
     /\ truncTarget = NoTruncate
     /\ stageGen < MaxGen
     /\ resetGen < MaxGen
+    /\ snapshotResets < MaxGen
     /\ LET dropped == {wal[l].id : l \in 1..S} IN
        /\ wal' = <<>>
        /\ D' = 0
@@ -1174,10 +1261,14 @@ EnvSnapshotReset ==
        /\ stageGen' = stageGen + 1
        /\ resetGen' = resetGen + 1
        /\ leaseValid' = TRUE
+       /\ persistedFloor' = 0
+       /\ replayStartFloor' = 0
+       /\ snapshotResets' = snapshotResets + 1
+       /\ peerWAL' = <<>>
     /\ UNCHANGED <<
         role, term, leaderTerm, fenced, fenceState, replicaOnly, unfencePhase,
         inFlightStagers, stagedWhileFenced,
-        truncTarget
+        truncTarget, recoveredFloorBad
         >>
 
 -----------------------------------------------------------------------------
@@ -1219,10 +1310,10 @@ Next ==
     \/ EnvReleaseWALFloor
     \/ EnvSnapshotReset
 
-\* BoundsExhausted is TRUE when stageGen is at MaxGen.  EnvSnapshotReset,
-\* StartTruncate, StartFence and AppendTermBarrier then cannot run.
+\* BoundsExhausted is TRUE when stageGen or snapshotResets reaches MaxGen
+\* (so EnvSnapshotReset cannot run in a Quiescent state).
 BoundsExhausted ==
-    stageGen = MaxGen
+    stageGen = MaxGen \/ snapshotResets = MaxGen
 
 \* Quiescent is TRUE when the shard released its WAL floor and waits for a
 \* snapshot install.  no truncate, unfence or stager is in flight.
@@ -1274,10 +1365,15 @@ LivenessSpec ==
 DoneOnlyWhenStuck ==
     ENABLED Done => ~ENABLED (Next /\ vars' /= vars)
 
-\* 1. Permitted LSN ordering (ShardLSN.LSNOrder + PrimaryQuorumOrder + Q_published <= C).
+EffectiveBufferedPrimary ==
+    BufferedPrimaryWAL /\ role = "primary"
+
+\* 1. Permitted LSN ordering (ShardLSN.LSNOrderWithBuffered +
+\*    PrimaryQuorumOrderWithBuffered + Q_published <= C).
 LSNOrderInv ==
-    /\ LSNOrder(K, P, C, D, S, A, R, F)
-    /\ (role = "primary" => PrimaryQuorumOrder(C, qDecided, D))
+    /\ LSNOrderWithBuffered(K, P, C, D, S, A, R, F, EffectiveBufferedPrimary)
+    /\ (role = "primary" =>
+            PrimaryQuorumOrderWithBuffered(C, qDecided, D, S, peerDurable, BufferedPrimaryWAL))
     /\ (role = "primary" => qPublished <= C)
 
 \* 2. Store commit never exceeds quorum commit (primary) or verified leader commit (follower).
@@ -1288,13 +1384,18 @@ CommitNeverExceedsQuorum ==
 \* 3. Truncation never drops below MinNonTruncatableLSN (max(C, P, A, K)).
 TruncateNeverBelowPersistedCommit ==
     /\ S >= MinNonTruncatableLSN
-    /\ D >= MinNonTruncatableLSN
+    /\ D >= MaxLSN(P, K)
+    /\ (~EffectiveBufferedPrimary => D >= MinNonTruncatableLSN)
     /\ (truncTarget # NoTruncate => truncTarget >= MinNonTruncatableLSN)
 
 \* 4. Reads observe only committed, durable, quorum/verified state.
+\*    In BufferedPrimaryWAL mode, a primary read above local D is still
+\*    quorum-durable on the surviving peer (Len(peerWAL)).
 NoUncommittedRead ==
     /\ VisibleReadLSN <= C
-    /\ VisibleReadLSN <= D
+    /\ VisibleReadLSN <= S
+    /\ (EffectiveBufferedPrimary => VisibleReadLSN <= MaxLSN(D, Len(peerWAL)))
+    /\ (~EffectiveBufferedPrimary => VisibleReadLSN <= D)
     /\ (role = "primary" => VisibleReadLSN <= qDecided)
     /\ (role = "follower" => VisibleReadLSN <= maxVerifiedCommit)
 
@@ -1312,8 +1413,11 @@ StagedQueueContiguous ==
     truncTarget = NoTruncate =>
         \A l \in LSNs : staged[l] <=> (l > A /\ l <= S)
 
-\* 8. Every acknowledged mutation is committed, definitive by StagedRecordID, and
-\*    visible per VisibilityMode ("overlay" for KV, "applied" for Queue/Idem/Runs).
+\* 8. Every acknowledged mutation is committed, definitive by full StagedRecordID
+\*    (term, lsn, stageGen), and visible per VisibilityMode ("overlay" for KV,
+\*    "applied" for Queue/Idem/Runs).  In BufferedPrimaryWAL mode, every
+\*    acknowledged mutation is durable either locally (<= D) or on the quorum
+\*    peer (peerWAL), so primary crash before local fsync loses no acked write.
 AckImpliesCommittedDefinitiveVisible ==
     /\ \A id \in acked :
         /\ id.lsn <= C
@@ -1322,10 +1426,17 @@ AckImpliesCommittedDefinitiveVisible ==
         /\ id \notin truncatedIDs
         /\ IsVisible(id.lsn)
     /\ \A id \in ackedDurable :
-        /\ id.lsn <= D
-        /\ id.lsn <= S
-        /\ wal[id.lsn].id = id
         /\ id \notin truncatedIDs
+        /\ IF BufferedPrimaryWAL THEN
+               \/ (/\ id.lsn <= D
+                   /\ id.lsn <= S
+                   /\ wal[id.lsn].id = id)
+               \/ (/\ id.lsn <= Len(peerWAL)
+                   /\ peerWAL[id.lsn] = id)
+           ELSE
+               /\ id.lsn <= D
+               /\ id.lsn <= S
+               /\ wal[id.lsn].id = id
 
 \* 9. Nothing written outside the WAL (checkpoint, spill, Pebble) exceeds persisted commit P.
 NothingOutsideWALAbovePersistedCommit ==
@@ -1378,6 +1489,17 @@ PeerEvidenceMatchesLog ==
 \*     observes records of a term that the cluster table does not show.
 NoCommitPastUnconfirmedBarrier ==
     (role = "primary" /\ ~termConfirmed /\ termBarrierLSN > 0) => C < termBarrierLSN
+
+\* 18. Decision 2: ForgetShard clears ONLY in-memory floor F (F = 0, ~walRegistered)
+\*     and preserves on-disk P and R so TruncateNeverBelowPersistedCommit stays non-trivial.
+ForgottenShardPreservesDiskFacts ==
+    /\ (~walRegistered => F = 0)
+    /\ P >= persistedFloor
+    /\ R >= replayStartFloor
+
+\* 19. Decision 2: On open/recovery, F = R when R > 0 and F = K + 1 when R = 0.
+RecoveryFloorMatchesDisk ==
+    ~recoveredFloorBad
 
 -----------------------------------------------------------------------------
 \* Liveness properties (plan 011: follower budget drain, committed -> applied,

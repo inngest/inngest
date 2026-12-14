@@ -103,6 +103,20 @@
  *   KVPipeline.cfg            every Bug constant FALSE.
  *   KVPipeline_Bug<Name>.cfg  one Bug constant TRUE.  everystate must fail (exit 12).
  *
+ * Cross-directory sharing: `ShardLSN == INSTANCE ShardLSN` loads the shared
+ * LSN vocabulary and invariants (`LSNOrder`, `PrimaryQuorumOrder`,
+ * `InitialRecoveryCommit`, `MinLSN`, `MaxLSN`) through the relative symlink
+ * `cluster/spec/ShardLSN.tla -> ../../shard/spec/ShardLSN.tla` (no generated
+ * copies).  Shared shard runtime sequences (N1-N14, N16) live in ShardCommit,
+ * ShardApply, and ShardInstall; this spec keeps KV's engine-specific pipeline
+ * (N15: multi-LSN Pebble batching, key coalescing, committed overlay reads,
+ * and A <= P).
+ *
+ * ShardLSN watermark mapping:
+ *   K = engDisk.marker   P = persistedCommit   C = commitLSN
+ *   D = S = Len(wal)     A = engMem.marker     Q = quorumCommit
+ *   R = F = walCkpt
+ *
  * run model checks with everystate
  *   everystate -workers auto -deadlock -config KVPipeline.cfg KVPipeline.tla
  *   everystate -workers auto -deadlock -config KVPipeline_Bug<Name>.cfg KVPipeline.tla
@@ -111,6 +125,8 @@
  *   everystate conform -stutter -hidden 4 -config KVPipeline_Conformance.cfg -trace <trace.jsonl> KVPipeline.tla
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets
+
+ShardLSN == INSTANCE ShardLSN
 
 CONSTANTS
   MaxLSN,
@@ -156,9 +172,6 @@ vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
           kvReclaim, kvApply, snap, installMarker, needsCatchup, mustCatchup,
           quarPhase>>
 
-Max(a, b) == IF a > b THEN a ELSE b
-Min(a, b) == IF a < b THEN a ELSE b
-
 LSNs == 1..MaxLSN
 
 NoRec == [op |-> "none", ver |-> 0, val |-> 0, exp |-> 0]
@@ -185,7 +198,7 @@ Fold(f, i, n, e) ==
   IF i > n THEN e ELSE Fold(f, i + 1, n, ApplyRec(e, f[i]))
 
 \* deterministic evaluation of WAL prefix 1..n.
-Eval(log, n) == Fold(log, 1, Min(n, Len(log)), EmptyEntry)
+Eval(log, n) == Fold(log, 1, ShardLSN!MinLSN(n, Len(log)), EmptyEntry)
 
 \* what a read of the tracked key returns.  the overlay is newer than the engine.
 VisibleEntry == Fold(overlay, 1, MaxLSN, engMem.entry)
@@ -279,7 +292,7 @@ StageOther ==
 AdvanceCommit ==
   /\ Usable
   /\ quorumCommit < Len(wal)
-  /\ LET c == Max(commitLSN, quorumCommit + 1) IN
+  /\ LET c == ShardLSN!MaxLSN(commitLSN, quorumCommit + 1) IN
      /\ quorumCommit' = quorumCommit + 1
      /\ commitLSN' = c
      /\ overlay' = IF BugDropOverlayAtCommit
@@ -303,8 +316,8 @@ PersistCommit ==
 \* the lowest target that TruncateWAL accepts.
 ApplyLimit ==
   CASE BugApplyAboveCommit -> Len(wal)
-    [] BugApplyAbovePersistedCommit -> Min(commitLSN, Len(wal))
-    [] OTHER -> Min(persistedCommit, commitLSN)
+    [] BugApplyAbovePersistedCommit -> ShardLSN!MinLSN(commitLSN, Len(wal))
+    [] OTHER -> ShardLSN!MinLSN(persistedCommit, commitLSN)
 
 \* apply phase 1.  the apply worker reads the limit and chooses the last LSN
 \* of its batch.
@@ -378,8 +391,8 @@ FinishReclaim ==
        /\ kvReclaim' = IdleReclaim
        /\ UNCHANGED <<walCkpt, persistedCommit>>
      ELSE
-       /\ walCkpt' = Max(walCkpt, kvReclaim.lsn + 1)
-       /\ persistedCommit' = Max(persistedCommit, Min(Len(wal), commitLSN))
+       /\ walCkpt' = ShardLSN!MaxLSN(walCkpt, kvReclaim.lsn + 1)
+       /\ persistedCommit' = ShardLSN!MaxLSN(persistedCommit, ShardLSN!MinLSN(Len(wal), commitLSN))
        /\ kvReclaim' = IdleReclaim
   /\ UNCHANGED <<wal, quorumCommit, commitLSN, fenced, truncTarget,
                  justRecovered, lastLSN, overlay, engMem, engDisk, kvApply,
@@ -422,10 +435,10 @@ UnfenceStore ==
 TruncateWAL ==
   /\ fenced /\ Usable
   /\ \E target \in 0..Len(wal) :
-       /\ (target >= Max(persistedCommit, commitLSN) \/ BugTruncateBelowPersistedCommit)
+       /\ (target >= ShardLSN!MaxLSN(persistedCommit, commitLSN) \/ BugTruncateBelowPersistedCommit)
        /\ wal' = SubSeq(wal, 1, target)
-       /\ walCkpt' = Min(walCkpt, target + 1)
-       /\ quorumCommit' = Min(quorumCommit, target)
+       /\ walCkpt' = ShardLSN!MinLSN(walCkpt, target + 1)
+       /\ quorumCommit' = ShardLSN!MinLSN(quorumCommit, target)
        /\ truncTarget' = target
   /\ kvReclaim' = StaleIfActive(kvReclaim)
   /\ justRecovered' = FALSE
@@ -452,8 +465,8 @@ TruncateOverlay ==
      ELSE
        /\ overlay' = IF BugTruncateKeepsOverlay THEN overlay
                      ELSE [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
-       /\ commitLSN' = Min(commitLSN, target)
-       /\ lastLSN' = Min(lastLSN, target)
+       /\ commitLSN' = ShardLSN!MinLSN(commitLSN, target)
+       /\ lastLSN' = ShardLSN!MinLSN(lastLSN, target)
        /\ truncTarget' = -1
        /\ justRecovered' = TRUE
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, fenced,
@@ -489,9 +502,9 @@ CrashAndRecover ==
        /\ quarPhase' = "none"
      ELSE
        LET extAhead == engDisk.marker > Len(wal)
-           from == Max(engDisk.marker + 1, walCkpt)
-           upto == Min(persistedCommit, Len(wal))
-           newMarker == Max(engDisk.marker, upto)
+           from == ShardLSN!MaxLSN(engDisk.marker + 1, walCkpt)
+           upto == ShardLSN!InitialRecoveryCommit(0, persistedCommit, engDisk.marker, walCkpt, Len(wal))
+           newMarker == ShardLSN!MaxLSN(engDisk.marker, upto)
        IN
        IF extAhead THEN
          \* the engine is ahead of the WAL.  start the quarantine sequence.
@@ -509,7 +522,7 @@ CrashAndRecover ==
          /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                         engDisk, snap, installMarker>>
        ELSE
-         /\ commitLSN' = persistedCommit
+         /\ commitLSN' = upto
          /\ fenced' = TRUE
          /\ truncTarget' = -1
          /\ justRecovered' = TRUE
@@ -635,6 +648,23 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* invariants.
 
+\* 0. shared shard watermark ordering (ShardLSN!LSNOrder + PrimaryQuorumOrder):
+\*    K (engDisk.marker) <= P (persistedCommit) <= C (commitLSN) <= D = S (Len(wal)),
+\*    K <= A (engMem.marker) <= C, R = F (walCkpt) <= K + 1,
+\*    and C <= Q (quorumCommit) <= D.
+LSNOrderInv ==
+  ~mustCatchup =>
+    /\ ShardLSN!LSNOrder(
+         engDisk.marker,
+         persistedCommit,
+         commitLSN,
+         Len(wal),
+         Len(wal),
+         engMem.marker,
+         walCkpt,
+         walCkpt)
+    /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal))
+
 \* 1. the engine and the snapshot never contain a record above
 \*    persistedCommit or beyond the WAL tip.  the memtable counts, because
 \*    the engine can flush it at any time.
@@ -648,7 +678,7 @@ NothingOutsideWALAbovePersistedCommit ==
 \*    (outside the fenced TruncateWAL -> TruncateOverlay window).
 CommitNeverExceedsQuorum ==
   (~mustCatchup /\ truncTarget = -1) =>
-    /\ commitLSN <= quorumCommit
+    /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal))
     /\ persistedCommit <= quorumCommit
 
 \* 3. the WAL is never truncated below persistedCommit.

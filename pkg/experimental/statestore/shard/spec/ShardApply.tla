@@ -52,7 +52,8 @@ CONSTANTS
     BugDrainAfterEngineClose,
     BugFenceReleasesReservation,
     BugReleaseBudgetTwice,
-    BugReservationOutlivesRecord
+    BugReservationOutlivesRecord,
+    BugResetClearsHealthEarly
 
 VARIABLES
     lsnS,                   \* Staged (and durable in Apply's view) watermark
@@ -84,13 +85,15 @@ VARIABLES
     releasedWithoutOutcome, \* TRUE iff a staged record was released before outcome published
     waiter,                 \* Distinguished waiting caller tracking expected vs delivered ID
     validationErrSeen,      \* TRUE once a read validation error has been observed
-    ckptDeferredSeen        \* TRUE once CheckpointResult.Deferred has been observed
+    ckptDeferredSeen,       \* TRUE once CheckpointResult.Deferred has been observed
+    everFatal               \* History latch: TRUE once ApplyFatalError ran (never cleared by EnvReset)
 
 vars == <<lsnS, lsnC, lsnP, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen,
           fenced, staged, budgetUsed, pendingReserve, partialApplyLSN, resumePos,
           applyPC, applyActive, applyLockHolder, quiescePC, quiesceRequested,
           engineClosed, health, fatalSeen, appliedAfterFatal, appliedAfterClose,
-          releasedWithoutOutcome, waiter, validationErrSeen, ckptDeferredSeen>>
+          releasedWithoutOutcome, waiter, validationErrSeen, ckptDeferredSeen,
+          everFatal>>
 
 NoID == [term |-> 0, lsn |-> 0, stageGen |-> 0]
 
@@ -139,6 +142,7 @@ Init ==
     /\ waiter = [active |-> FALSE, expectedID |-> NoID, deliveredID |-> NoID]
     /\ validationErrSeen = FALSE
     /\ ckptDeferredSeen = FALSE
+    /\ everFatal = FALSE
 
 -----------------------------------------------------------------------------
 \* Named assumptions (proved in ShardCommit and ShardInstall).  each environment
@@ -217,7 +221,7 @@ ReserveBudget ==
                    applyLockHolder, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 StageRecord ==
     /\ ~engineClosed
@@ -239,7 +243,7 @@ StageRecord ==
                    partialApplyLSN, resumePos, applyPC, applyActive,
                    applyLockHolder, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
-                   releasedWithoutOutcome, validationErrSeen, ckptDeferredSeen>>
+                   releasedWithoutOutcome, validationErrSeen, ckptDeferredSeen, everFatal>>
 
 StageFailRelease ==
     /\ pendingReserve
@@ -250,7 +254,7 @@ StageFailRelease ==
                    applyLockHolder, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 \* Environment actions (guarded ONLY by named assumptions + finite bounds).
@@ -266,7 +270,7 @@ EnvAdvanceCommit ==
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 EnvPersistCommit ==
     /\ ~engineClosed
@@ -279,7 +283,7 @@ EnvPersistCommit ==
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 EnvFence ==
     /\ ~fenced
@@ -298,7 +302,7 @@ EnvFence ==
                    applyLockHolder, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 EnvUnfence ==
     /\ fenced
@@ -310,7 +314,7 @@ EnvUnfence ==
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 \* Truncate uncommitted tail above anchor >= max(C, P, A, K).  truncate can run
 \* while an apply call is in flight.  it never drops the record under apply,
@@ -347,10 +351,14 @@ EnvTruncate ==
                    applyActive, applyLockHolder, quiescePC, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterFatal,
                    appliedAfterClose, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Reset (environment action from ShardInstall: clears staged records & resume,
 \* bumps stageGen monotonically, and invalidates discarded pending waiters).
+\* Decision 1: EnvReset models the mid-install reset/wipe and NEVER clears
+\* health or fatalSeen; shard-local fatal health clears ONLY at install
+\* completion after cut verification and marker removal (ShardInstall.tla),
+\* and shared-WAL halt is never cleared by a shard install.
 \* the apply runtime waits for the apply call to return and for quiesce to be
 \* idle before a reset.  this wait is the runtime's own rule in shard/doc.go,
 \* not a fact from another module.  a reset during apply breaks LSNOrderInv.
@@ -383,11 +391,13 @@ EnvReset ==
                  THEN [active |-> FALSE, expectedID |-> NoID, deliveredID |-> NoID]
                  ELSE waiter
     /\ budgetUsed' = IF pendingReserve THEN 1 ELSE 0
+    /\ health' = IF BugResetClearsHealthEarly THEN "ok" ELSE health
+    /\ fatalSeen' = IF BugResetClearsHealthEarly THEN FALSE ELSE fatalSeen
     /\ UNCHANGED <<term, fenced, pendingReserve, applyPC, applyActive,
                    applyLockHolder, quiescePC, quiesceRequested, engineClosed,
-                   health, fatalSeen, appliedAfterFatal, appliedAfterClose,
+                   appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 \* N1 (apply portion): outcome publication, single/batch apply, partial apply,
@@ -414,7 +424,7 @@ ApplyPublishOutcome ==
                    applyPC, applyActive, applyLockHolder, quiescePC,
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterClose, releasedWithoutOutcome,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Complete and release the head record (either normal apply or deterministic
 \* apply reject — both advance A, publish outcome, and release budget).
@@ -440,7 +450,7 @@ ApplyCompleteHead ==
                    pendingReserve, partialApplyLSN, resumePos, applyPC,
                    applyActive, applyLockHolder, quiescePC, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterClose, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Apply a bounded committed prefix of 2 records in one batch (e.g. KV Pebble
 \* batch), publishing outcomes by identity and releasing both records.
@@ -470,7 +480,7 @@ ApplyCompleteBatch ==
                    applyActive, applyLockHolder, quiescePC, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterFatal,
                    appliedAfterClose, releasedWithoutOutcome,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Start or resume a partial multi-mutation apply on the head record.
 \* Head stays in staged; engineMap records partial mutation on the target key;
@@ -496,7 +506,7 @@ ApplyStartPartial ==
                    budgetUsed, pendingReserve, applyLockHolder, quiescePC,
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterClose, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 ApplyAcquireLock ==
     /\ applyPC = "wait_lock"
@@ -508,7 +518,7 @@ ApplyAcquireLock ==
                    applyActive, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 \* Finish the partially applied head record under applyLock, publishing its
 \* outcome before releasing it and clearing partialApplyLSN/resumePos.
@@ -535,7 +545,7 @@ ApplyFinishPartial ==
                    pendingReserve, quiescePC, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal,
                    releasedWithoutOutcome, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 \* Transient error during partial apply retry: head stays in staged (unless
 \* BugPopBeforeApply), resume state is preserved, and health is NOT latched
@@ -555,7 +565,7 @@ ApplyRetryTransient ==
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
                    quiescePC, quiesceRequested, engineClosed, fatalSeen,
                    appliedAfterFatal, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Apply returns NeedPersistedCommit (e.g. queue ErrArenaFull): head stays in
 \* staged while runtime persists commit and calls SpillForHeadroom.
@@ -573,7 +583,7 @@ ApplyNeedPersistedCommit ==
                    applyActive, applyLockHolder, quiescePC, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterFatal,
                    appliedAfterClose, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 RuntimePersistAndSpill ==
     /\ applyPC = "need_persist"
@@ -585,7 +595,7 @@ RuntimePersistAndSpill ==
                    applyActive, applyLockHolder, quiescePC, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterFatal,
                    appliedAfterClose, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 \* Fatal storage error during apply: latches UnhealthyError and stops apply.
 ApplyFatalError ==
@@ -597,6 +607,7 @@ ApplyFatalError ==
     /\ Head(staged).id.lsn <= lsnC
     /\ health' = "unhealthy"
     /\ fatalSeen' = TRUE
+    /\ everFatal' = TRUE
     /\ UNCHANGED <<lsnS, lsnC, lsnP, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
                    applyPC, applyActive, applyLockHolder, quiescePC,
@@ -615,7 +626,7 @@ ReadValidationError ==
                    applyPC, applyActive, applyLockHolder, quiescePC,
                    quiesceRequested, engineClosed, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
-                   releasedWithoutOutcome, waiter, ckptDeferredSeen>>
+                   releasedWithoutOutcome, waiter, ckptDeferredSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 \* Checkpoint interaction (CheckpointNeverPassesPartialApply, Deferred != error).
@@ -634,7 +645,7 @@ CheckpointComplete ==
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 CheckpointDeferred ==
     /\ ~engineClosed
@@ -647,7 +658,7 @@ CheckpointDeferred ==
                    applyPC, applyActive, applyLockHolder, quiescePC,
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
-                   releasedWithoutOutcome, waiter, validationErrSeen>>
+                   releasedWithoutOutcome, waiter, validationErrSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 \* N14: Quiesce and close.
@@ -671,7 +682,7 @@ QuiesceStart ==
                    applyPC, applyActive, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 QuiesceDrainDone ==
     /\ quiescePC = "quiescing"
@@ -683,7 +694,7 @@ QuiesceDrainDone ==
                    applyPC, applyActive, applyLockHolder, quiesceRequested,
                    engineClosed, health, fatalSeen, appliedAfterFatal,
                    appliedAfterClose, releasedWithoutOutcome, waiter,
-                   validationErrSeen, ckptDeferredSeen>>
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 QuiesceAcquireLock ==
     /\ quiescePC = "wait_lock"
@@ -696,7 +707,7 @@ QuiesceAcquireLock ==
                    applyPC, applyActive, quiesceRequested, engineClosed,
                    health, fatalSeen, appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 CloseEngine ==
     /\ ~engineClosed
@@ -724,7 +735,7 @@ CloseEngine ==
                    applyPC, applyActive, quiesceRequested, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen,
-                   ckptDeferredSeen>>
+                   ckptDeferredSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 Next ==
@@ -838,6 +849,11 @@ BudgetConservation ==
 
 HealthLatchOnlyOnFatal ==
     (health = "unhealthy") => fatalSeen
+
+\* Decision 1: Fatal health latch survives EnvReset and checkpoint/reclaim
+\* (clearing occurs only at install completion in ShardInstall.tla).
+FatalHealthSurvivesReset ==
+    everFatal => (health = "unhealthy" /\ fatalSeen)
 
 FatalStopsApply ==
     /\ ~appliedAfterFatal

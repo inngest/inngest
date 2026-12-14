@@ -171,6 +171,22 @@
  *   QueuePipeline_Follower.cfg   follower + failover, every Bug FALSE.
  *   QueuePipeline_Bug<Name>.cfg  one Bug constant TRUE.  everystate must fail (exit 12).
  *
+ * Cross-directory sharing: `ShardLSN == INSTANCE ShardLSN` loads the shared
+ * LSN vocabulary and invariants (`LSNOrder`, `PrimaryQuorumOrder`,
+ * `InitialRecoveryCommit`, `MinLSN`, `MaxLSN`) through the relative symlink
+ * `queue/spec/ShardLSN.tla -> ../../shard/spec/ShardLSN.tla` (no generated
+ * copies).  Shared shard runtime sequences (N1-N14, N16) live in ShardCommit,
+ * ShardApply, and ShardInstall; this spec keeps Queue's engine-specific
+ * pipeline (N15: cold spills, PopColdDetach/Publish, rotating 0x13 checkpoint,
+ * ColdIndex flush/commit, arena headroom, and QueuePipeline_Follower mode).
+ *
+ * ShardLSN watermark mapping:
+ *   Primary:  K = coldDisk.ckptLSN   P = persistedCommit   C = commitLSN
+ *             D = S = Len(wal)       A = primaryAppliedLSN Q = quorumCommit
+ *             R = F = walCkpt
+ *   Follower: K = fol.cold.ckptLSN   P = fol.persistedCommit C = fol.commitLSN
+ *             D = S = Len(fol.wal)   A = fol.appliedLSN    R = F = 1
+ *
  * run model checks with everystate
  *   everystate -workers auto -deadlock -config QueuePipeline.cfg QueuePipeline.tla
  *   everystate -workers auto -deadlock -config QueuePipeline_Follower.cfg QueuePipeline.tla
@@ -181,6 +197,8 @@
  *   everystate conform -stutter -hidden 4 -config QueuePipeline_Follower_Conformance.cfg -trace <trace.jsonl> QueuePipeline.tla
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets
+
+ShardLSN == INSTANCE ShardLSN
 
 CONSTANTS
   MaxLSN,
@@ -254,9 +272,6 @@ vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
           dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN, ckptCut,
           qReclaim, snap, installMarker, needsCatchup, mustCatchup, quarPhase,
           installPhase, fol, failoverCount, committedLog>>
-
-Max(a, b) == IF a > b THEN a ELSE b
-Min(a, b) == IF a < b THEN a ELSE b
 
 LSNs == 1..MaxLSN
 
@@ -379,7 +394,7 @@ FoldHotWithTransit(f, i, n, h, isInTransit) ==
 FoldHot(f, i, n, h) == FoldHotWithTransit(f, i, n, h, FALSE)
 
 \* deterministic evaluation of WAL prefix 1..n.
-Eval(log, n) == FoldHot(log, 1, Min(n, Len(log)), EmptyHot)
+Eval(log, n) == FoldHot(log, 1, ShardLSN!MinLSN(n, Len(log)), EmptyHot)
 
 \* visible item state (committed DRAM + uncommitted overlay).
 VisibleItem == FoldHotWithTransit(overlay, 1, MaxLSN, dramHot, inTransit)
@@ -551,10 +566,10 @@ StageOther ==
 
 AdvanceCommit ==
   /\ Usable
-  /\ (commitLSN < Min(quorumCommit, Len(wal)) \/ quorumCommit < Len(wal))
-  /\ LET localCatchup    == commitLSN < Min(quorumCommit, Len(wal))
+  /\ (commitLSN < ShardLSN!MinLSN(quorumCommit, Len(wal)) \/ quorumCommit < Len(wal))
+  /\ LET localCatchup    == commitLSN < ShardLSN!MinLSN(quorumCommit, Len(wal))
          nextQ           == IF localCatchup THEN quorumCommit ELSE quorumCommit + 1
-         c               == IF localCatchup THEN commitLSN + 1 ELSE Max(commitLSN, quorumCommit + 1)
+         c               == IF localCatchup THEN commitLSN + 1 ELSE ShardLSN!MaxLSN(commitLSN, quorumCommit + 1)
          nextHot         == FoldHotWithTransit(overlay, commitLSN + 1, c, dramHot, inTransit)
          coldDropCorrupt == /\ BugConcurrentColdDropCorruptsCheckpoint
                             /\ ckptCutActive
@@ -620,7 +635,7 @@ SpillToCold ==
                                   !.popWatermark     = FALSE,
                                   !.idxState         = "unflushed",
                                   !.idxAborted       = FALSE,
-                                  !.maxLSN           = Max(coldDisk.maxLSN, dramHot.lastMutLSN)]
+                                  !.maxLSN           = ShardLSN!MaxLSN(coldDisk.maxLSN, dramHot.lastMutLSN)]
   /\ dramHot' = [dramHot EXCEPT !.inCold = TRUE]
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
@@ -792,7 +807,7 @@ FinishWriteCheckpoint ==
                       !.ckptTombLSN      = IF resurrectBug THEN 0 ELSE ckptCut.tombLSN,
                       !.ckptPopped       = nextCkptPopped,
                       !.ckptAlreadyDec   = IF resurrectBug THEN FALSE ELSE ckptCut.alreadyDec,
-                      !.maxLSN           = Max(coldDisk.maxLSN, Max(ckptCutLSN, ckptCut.droppedLSN))]
+                      !.maxLSN           = ShardLSN!MaxLSN(coldDisk.maxLSN, ShardLSN!MaxLSN(ckptCutLSN, ckptCut.droppedLSN))]
   /\ AbortCkptCut
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
                  primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
@@ -825,8 +840,8 @@ FinishReclaim ==
        /\ qReclaim' = IdleReclaim
        /\ UNCHANGED <<walCkpt, persistedCommit>>
      ELSE
-       /\ walCkpt' = Max(walCkpt, qReclaim.lsn + 1)
-       /\ persistedCommit' = Max(persistedCommit, Min(Len(wal), commitLSN))
+       /\ walCkpt' = ShardLSN!MaxLSN(walCkpt, qReclaim.lsn + 1)
+       /\ persistedCommit' = ShardLSN!MaxLSN(persistedCommit, ShardLSN!MinLSN(Len(wal), commitLSN))
        /\ qReclaim' = IdleReclaim
   /\ UNCHANGED <<wal, quorumCommit, commitLSN, primaryAppliedLSN, fenced,
                  truncTarget, justRecovered, overlay, dramHot, inTransit,
@@ -890,12 +905,12 @@ UnfenceStore ==
 TruncateWAL ==
   /\ fenced /\ Usable
   /\ \E target \in 0..Len(wal) :
-       /\ (\/ (target >= Max(persistedCommit, commitLSN)
+       /\ (\/ (target >= ShardLSN!MaxLSN(persistedCommit, commitLSN)
                /\ (~EnableFollower \/ target >= quorumCommit))
            \/ BugTruncateBelowPersistedCommit)
        /\ wal' = SubSeq(wal, 1, target)
-       /\ walCkpt' = Min(walCkpt, target + 1)
-       /\ quorumCommit' = Min(quorumCommit, target)
+       /\ walCkpt' = ShardLSN!MinLSN(walCkpt, target + 1)
+       /\ quorumCommit' = ShardLSN!MinLSN(quorumCommit, target)
        /\ truncTarget' = target
   /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
@@ -929,8 +944,8 @@ TruncateOverlay ==
      ELSE
        /\ overlay' = IF BugTruncateKeepsOverlay THEN overlay
                      ELSE [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
-       /\ commitLSN' = Min(commitLSN, target)
-       /\ primaryAppliedLSN' = Min(primaryAppliedLSN, target)
+       /\ commitLSN' = ShardLSN!MinLSN(commitLSN, target)
+       /\ primaryAppliedLSN' = ShardLSN!MinLSN(primaryAppliedLSN, target)
        /\ truncTarget' = -1
        /\ justRecovered' = TRUE
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, fenced,
@@ -985,8 +1000,8 @@ CrashAndRecover ==
                               !.idxState         = recoveredIdx,
                               !.idxAborted       = coldDisk.idxAborted \/ abortedFlush,
                               !.maxLSN           = IF wasPostCkpt THEN coldDisk.ckptLSN ELSE coldDisk.maxLSN]
-           from         == Max(coldDisk.ckptLSN + 1, walCkpt)
-           upto         == Min(persistedCommit, Len(wal))
+           from         == ShardLSN!MaxLSN(coldDisk.ckptLSN + 1, walCkpt)
+           upto         == ShardLSN!InitialRecoveryCommit(0, persistedCommit, coldDisk.ckptLSN, walCkpt, Len(wal))
            replayed     == FoldHot(wal, from, upto, RecoverFromCold(prunedSeg))
        IN
        IF extAhead THEN
@@ -1220,7 +1235,7 @@ FollowerReplicate ==
   /\ fol.wal = SubSeq(wal, 1, Len(fol.wal))
   /\ LET k     == Len(fol.wal) + 1
          fWal  == Append(fol.wal, wal[k])
-         nextC == Max(fol.commitLSN, Min(commitLSN, k))
+         nextC == ShardLSN!MaxLSN(fol.commitLSN, ShardLSN!MinLSN(commitLSN, k))
      IN
      \E res \in FolApplyUpTo(fWal, nextC) :
        fol' = [fol EXCEPT
@@ -1240,8 +1255,8 @@ FollowerAdvanceCommit ==
   /\ EnableFollower
   /\ Usable /\ FolUsable
   /\ ~fol.fenced
-  /\ fol.commitLSN < Min(commitLSN, Len(fol.wal))
-  /\ LET nextC == Min(commitLSN, Len(fol.wal)) IN
+  /\ fol.commitLSN < ShardLSN!MinLSN(commitLSN, Len(fol.wal))
+  /\ LET nextC == ShardLSN!MinLSN(commitLSN, Len(fol.wal)) IN
      /\ SubSeq(fol.wal, 1, nextC) = SubSeq(wal, 1, nextC)
      /\ \E res \in FolApplyUpTo(fol.wal, nextC) :
           fol' = [fol EXCEPT
@@ -1258,8 +1273,8 @@ FollowerAdvanceCommit ==
 FollowerPersistCommit ==
   /\ EnableFollower
   /\ FolUsable
-  /\ fol.persistedCommit < Min(fol.commitLSN, Len(fol.wal))
-  /\ fol' = [fol EXCEPT !.persistedCommit = Min(fol.commitLSN, Len(fol.wal))]
+  /\ fol.persistedCommit < ShardLSN!MinLSN(fol.commitLSN, Len(fol.wal))
+  /\ fol' = [fol EXCEPT !.persistedCommit = ShardLSN!MinLSN(fol.commitLSN, Len(fol.wal))]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
 \* FollowerSpillToCold models an independent follower cold spill (giving the
@@ -1283,7 +1298,7 @@ FollowerSpillToCold ==
                            !.popWatermark     = FALSE,
                            !.idxState         = "unflushed",
                            !.idxAborted       = FALSE,
-                           !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)],
+                           !.maxLSN           = ShardLSN!MaxLSN(fol.cold.maxLSN, fol.dramHot.lastMutLSN)],
                !.dramHot = [fol.dramHot EXCEPT !.inCold = TRUE]]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
@@ -1299,7 +1314,7 @@ FollowerApplierRecover ==
   /\ (fol.arenaFull \/ fol.appliedLSN < fol.commitLSN)
   /\ LET nextPersist == IF BugFollowerSpillAbovePersistedCommit
                         THEN fol.persistedCommit
-                        ELSE Max(fol.persistedCommit, Min(fol.commitLSN, Len(fol.wal)))
+                        ELSE ShardLSN!MaxLSN(fol.persistedCommit, ShardLSN!MinLSN(fol.commitLSN, Len(fol.wal)))
          canSpill    == /\ fol.dramHot.status = "queued"
                         /\ ~fol.dramHot.inCold
                         /\ ~fol.cold.segHasItem
@@ -1315,7 +1330,7 @@ FollowerApplierRecover ==
                 !.popWatermark     = FALSE,
                 !.idxState         = "unflushed",
                 !.idxAborted       = FALSE,
-                !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
+                !.maxLSN           = ShardLSN!MaxLSN(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
            ELSE fol.cold
          afterSpillHot ==
            IF canSpill THEN [fol.dramHot EXCEPT !.inCold = TRUE]
@@ -1356,7 +1371,7 @@ FollowerCheckpoint ==
                            !.ckptTombLSN    = fol.dramHot.tombstoneLSN,
                            !.ckptPopped     = popped,
                            !.ckptAlreadyDec = fol.dramHot.alreadyDecremented,
-                           !.maxLSN         = Max(fol.cold.maxLSN, fol.appliedLSN)]]
+                           !.maxLSN         = ShardLSN!MaxLSN(fol.cold.maxLSN, fol.appliedLSN)]]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
 \* helper: cold state installed on follower from primary's exported 2-family snapshot.
@@ -1367,7 +1382,7 @@ FolInstalledColdFromSnap ==
   [EmptyCold EXCEPT
      !.segHasItem       = snap.hasSeg,
      !.segEnqLSN        = IF snap.hasSeg THEN snap.item.enqLSN ELSE 0,
-     !.segLastMutLSN    = IF snap.hasSeg THEN Min(snap.item.lastMutLSN, snap.lsn) ELSE 0,
+     !.segLastMutLSN    = IF snap.hasSeg THEN ShardLSN!MinLSN(snap.item.lastMutLSN, snap.lsn) ELSE 0,
      !.segPendingRetire = pendingRetire,
      !.popWatermark     = pendingRetire,
      !.idxState         = IF coldLive /\ snap.hasAux THEN "committed" ELSE "none",
@@ -1453,7 +1468,7 @@ FollowerFlushPending ==
   /\ (fol.arenaFull \/ fol.appliedLSN < fol.commitLSN)
   /\ LET nextPersist == IF BugFollowerSpillAbovePersistedCommit
                         THEN fol.persistedCommit
-                        ELSE Max(fol.persistedCommit, Min(fol.commitLSN, Len(fol.wal)))
+                        ELSE ShardLSN!MaxLSN(fol.persistedCommit, ShardLSN!MinLSN(fol.commitLSN, Len(fol.wal)))
          canSpill    == /\ fol.dramHot.status = "queued"
                         /\ ~fol.dramHot.inCold
                         /\ ~fol.cold.segHasItem
@@ -1469,7 +1484,7 @@ FollowerFlushPending ==
                 !.popWatermark     = FALSE,
                 !.idxState         = "unflushed",
                 !.idxAborted       = FALSE,
-                !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
+                !.maxLSN           = ShardLSN!MaxLSN(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
            ELSE fol.cold
          afterSpillHot ==
            IF canSpill THEN [fol.dramHot EXCEPT !.inCold = TRUE]
@@ -1489,7 +1504,12 @@ FollowerFlushPending ==
 FollowerTruncateUnapplied ==
   /\ EnableFollower
   /\ FolUsable
-  /\ LET minFloor == Max(fol.persistedCommit, Max(fol.commitLSN, Max(fol.appliedLSN, fol.cold.maxLSN))) IN
+  /\ LET minFloor == ShardLSN!MaxLSN(
+                       fol.persistedCommit,
+                       ShardLSN!MaxLSN(
+                         fol.commitLSN,
+                         ShardLSN!MaxLSN(fol.appliedLSN, fol.cold.maxLSN)))
+     IN
      /\ Len(fol.wal) > minFloor
      /\ \E target \in minFloor..(Len(fol.wal) - 1) :
           fol' = [fol EXCEPT !.wal = SubSeq(fol.wal, 1, target)]
@@ -1525,7 +1545,7 @@ FollowerCrashAndRecover ==
                               !.idxAborted       = fol.cold.idxAborted \/ abortedFlush,
                               !.maxLSN           = IF wasPostCkpt THEN fol.cold.ckptLSN ELSE fol.cold.maxLSN]
            from         == fol.cold.ckptLSN + 1
-           upto         == Min(fol.persistedCommit, Len(fol.wal))
+           upto         == ShardLSN!InitialRecoveryCommit(0, fol.persistedCommit, fol.cold.ckptLSN, 1, Len(fol.wal))
            replayed     == FoldHot(fol.wal, from, upto, RecoverFromColdDisk(fol.cold, prunedSeg))
        IN
        IF extAhead THEN
@@ -1634,7 +1654,7 @@ PromoteFollower ==
                     ELSE fol.dramHot
          nextQuorum == IF BugFollowerPromoteStalePrefix /\ Len(fol.wal) < quorumCommit
                        THEN quorumCommit
-                       ELSE Max(quorumCommit, targetC)
+                       ELSE ShardLSN!MaxLSN(quorumCommit, targetC)
          nextCommittedLog == IF targetC > Len(committedLog) /\ ~BugFollowerPromoteStalePrefix
                              THEN fol.wal
                              ELSE committedLog
@@ -1703,6 +1723,35 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* safety invariants.
 
+\* 0. shared shard watermark ordering (ShardLSN!LSNOrder + PrimaryQuorumOrder):
+\*    primary:  K (coldDisk.ckptLSN) <= P (persistedCommit) <= C (commitLSN)
+\*              <= D = S (Len(wal)), K <= A (primaryAppliedLSN) <= C,
+\*              R = F (walCkpt) <= K + 1, C <= Q (quorumCommit) <= D.
+\*    follower: K (fol.cold.ckptLSN) <= P (fol.persistedCommit) <= C (fol.commitLSN)
+\*              <= D = S (Len(fol.wal)), K <= A (fol.appliedLSN) <= C.
+LSNOrderInv ==
+  /\ (~mustCatchup =>
+        /\ ShardLSN!LSNOrder(
+             coldDisk.ckptLSN,
+             persistedCommit,
+             commitLSN,
+             Len(wal),
+             Len(wal),
+             primaryAppliedLSN,
+             walCkpt,
+             walCkpt)
+        /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal)))
+  /\ ((EnableFollower /\ ~fol.mustCatchup /\ fol.quarPhase = "none") =>
+        ShardLSN!LSNOrder(
+          fol.cold.ckptLSN,
+          fol.persistedCommit,
+          fol.commitLSN,
+          Len(fol.wal),
+          Len(fol.wal),
+          fol.appliedLSN,
+          1,
+          1))
+
 \* 1. uncommitted items are never claimable.
 NoUncommittedClaim ==
   ~mustCatchup =>
@@ -1741,7 +1790,7 @@ NoDoubleClaimOrAckedResurrection ==
 \*    fenced TruncateWAL -> TruncateOverlay window).
 CommitNeverExceedsQuorum ==
   (~mustCatchup /\ truncTarget = -1) =>
-    /\ commitLSN <= quorumCommit
+    /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal))
     /\ persistedCommit <= quorumCommit
 
 \* 6. WAL is never truncated below persistedCommit.
@@ -1825,9 +1874,15 @@ FollowerNothingOutsideWALAbovePersistedCommit ==
 \*     Eval(fol.wal, fol.appliedLSN) and watermarks stay ordered.
 FollowerAppliedEqualsLogPrefix ==
   (EnableFollower /\ ~fol.mustCatchup /\ fol.quarPhase = "none") =>
-    /\ fol.appliedLSN <= fol.commitLSN
-    /\ fol.commitLSN <= Len(fol.wal)
-    /\ fol.persistedCommit <= fol.commitLSN
+    /\ ShardLSN!LSNOrder(
+         fol.cold.ckptLSN,
+         fol.persistedCommit,
+         fol.commitLSN,
+         Len(fol.wal),
+         Len(fol.wal),
+         fol.appliedLSN,
+         1,
+         1)
     /\ ItemMatchesEval(fol.dramHot, Eval(fol.wal, fol.appliedLSN))
 
 \* 17. transient ErrArenaFull on the follower never marks the

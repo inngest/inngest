@@ -266,6 +266,7 @@ statestore-tla-shard: ## Model-check the shared shard runtime TLA+ specs (ShardC
 	for pair in \
 		"ShardCommit.cfg:ShardCommit.tla" \
 		"ShardCommit_Overlay.cfg:ShardCommit.tla" \
+		"ShardCommit_BufferedPrimary.cfg:ShardCommit.tla" \
 		"ShardCommit_Liveness.cfg:ShardCommit.tla" \
 		"ShardApply.cfg:ShardApply.tla" \
 		"ShardApply_Liveness.cfg:ShardApply.tla" \
@@ -306,6 +307,7 @@ statestore-tla-coverage: ## Verify shard spec assume-guarantee links and TLA+ mo
 statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-tla-conform-chaos
@@ -327,6 +329,6 @@ statestore-queue-oracles-long: ## Run the three randomized queue oracles for see
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/kvstore/engine/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/shard/... ./pkg/experimental/statestore/kvstore/engine/
 	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq' ./pkg/experimental/statestore/cluster/
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/queue/engine/cold/
