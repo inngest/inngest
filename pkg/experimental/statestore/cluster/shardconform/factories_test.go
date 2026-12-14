@@ -253,27 +253,28 @@ func (a runFileSnapshotAdapter) FlushForSnapshot(ctx context.Context, snapLSN ui
 	return a.FlushDirtyForSnapshot(ctx, snapLSN, maxBytesPerSec)
 }
 
-func (a runFileSnapshotAdapter) PinSnapshot(snapLSN uint64) (uint64, []cluster.SnapshotFile, func(), error) {
+func (a runFileSnapshotAdapter) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64, []cluster.SnapshotFile, func(), error) {
 	snap, err := a.PinCatchupSnapshotUpTo(snapLSN)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	files := make([]cluster.SnapshotFile, 0, len(snap.ColdBlocks))
 	for _, b := range snap.ColdBlocks {
 		files = append(files, cluster.SnapshotFile{
-			Family: cluster.SnapshotFamilyBlock,
-			Name:   b.Filename,
-			Size:   b.Size,
+			Family:   cluster.SnapshotFamilyBlock,
+			Name:     b.Filename,
+			Size:     b.Size,
+			Checksum: snap.Checksums[b.Filename],
 		})
 	}
-	return snapLSN, files, snap.Unpin, nil
+	return snap.PinID, snapLSN, files, snap.Unpin, nil
 }
 
-func (a runFileSnapshotAdapter) ReadSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+func (a runFileSnapshotAdapter) ReadSnapshotChunkForPin(pinID uint64, family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	if family != cluster.SnapshotFamilyBlock {
 		return 0, fmt.Errorf("run snapshot: unknown family %d", family)
 	}
-	return a.ReadColdBlockChunk(name, off, buf)
+	return a.Engine.ReadSnapshotChunkForPin(pinID, name, off, buf)
 }
 
 func (a runFileSnapshotAdapter) WipeForInstall() error { return a.WipeColdAndAuxForInstall() }
@@ -285,11 +286,11 @@ func (a runFileSnapshotAdapter) WriteSnapshotChunk(family cluster.SnapshotFileFa
 	return a.WriteColdBlockChunk(name, off, data)
 }
 
-func (a runFileSnapshotAdapter) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string) error {
+func (a runFileSnapshotAdapter) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string, expectedChecksum uint32) error {
 	if family != cluster.SnapshotFamilyBlock {
 		return fmt.Errorf("run snapshot: unknown family %d", family)
 	}
-	return a.FinalizeColdBlock(name)
+	return a.FinalizeColdBlockWithChecksum(name, expectedChecksum)
 }
 
 func (a runFileSnapshotAdapter) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
@@ -1176,19 +1177,27 @@ func (h *idemHarness) InjectFault(path FaultPath, class FaultClass, count int) (
 					Hits:  func() int { return h.walFS.writeFault.Hits() },
 				}, true
 			case FaultTransient:
-				// Fill the Pebble overlay to PebbleHardOverlayMaxItems using
-				// uncommitted claims (so the background overlay flusher cannot
-				// evict them) to trigger genuine cluster.ErrIdemOverlayFull
-				// without halting WAL.
-				// committed entries leave the overlay in the background.
-				// persist them first so that the overlay contains only
-				// uncommitted claims and stays at the hard cap.
+				// Stall background Pebble overlay flushing by holding reclaimMu
+				// (simulating a stalled Pebble flush) and fill the overlay to
+				// PebbleHardOverlayMaxItems (24 > PebbleOverlayMaxItems=16) so
+				// foreground Claims deterministically hit cluster.ErrIdemOverlayFull
+				// without halting the WAL.
 				if pErr := h.store.PersistCommitted(); pErr != nil {
 					h.t.Fatalf("idem-pebble persist before transient fill: %v", pErr)
 				}
-				h.store.SetReplicationHook(replicationHookFunc(func(_ context.Context, _ wal.Record) error {
-					return nil
-				}))
+				stallAcquired := make(chan struct{})
+				releaseStall := make(chan struct{})
+				stallDone := make(chan struct{})
+				go func() {
+					defer close(stallDone)
+					_ = h.store.Runtime().WithReclaim(func() error {
+						close(stallAcquired)
+						<-releaseStall
+						return nil
+					})
+				}()
+				<-stallAcquired
+
 				ctx := context.Background()
 				for i := 0; i < 64; i++ {
 					pErr := h.Put(ctx, fmt.Sprintf("idem-transient-fill-%d", i), "fill")
@@ -1202,18 +1211,14 @@ func (h *idemHarness) InjectFault(path FaultPath, class FaultClass, count int) (
 				clearFn := func() {
 					once.Do(func() {
 						h.transientActive.Store(false)
+						close(releaseStall)
+						<-stallDone
 						h.mu.Lock()
 						h.clearTransient = nil
 						h.mu.Unlock()
 						if h.closed || h.store == nil {
 							return
 						}
-						h.store.SetReplicationHook(replicationHookFunc(func(_ context.Context, rec wal.Record) error {
-							h.store.SetCommittedLSN(rec.LSN)
-							return nil
-						}))
-						_, dur, _, _ := h.store.WALState()
-						_ = h.AdvanceAndApply(context.Background(), dur)
 						_ = h.store.PersistCommitted()
 					})
 				}
@@ -1349,6 +1354,18 @@ func (h *idemHarness) ClearAllFaults() {
 	if h.pebbleFS != nil {
 		h.pebbleFS.clearAll()
 	}
+}
+
+func (h *idemHarness) SetApplyHook(fn func()) {
+	if fn == nil {
+		sim.SetPointHook(nil)
+		return
+	}
+	sim.SetPointHook(func(point string) {
+		if point == "shard.apply.before_step" {
+			fn()
+		}
+	})
 }
 
 func (h *idemHarness) SupportsMidBatchApplyFault() bool { return false }
@@ -1586,18 +1603,18 @@ func (b *faultKVSnapshotEngine) WipeLocal() error                { return b.inne
 func (b *faultKVSnapshotEngine) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
 	return b.inner.Quarantine(lsn, now, level, attrs...)
 }
-func (b *faultKVSnapshotEngine) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []cluster.SnapshotFile, func(), error) {
-	return b.inner.PinSnapshot(b.unwrap(eng), minSnapLSN)
+func (b *faultKVSnapshotEngine) PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []cluster.SnapshotFile, func(), error) {
+	return b.inner.PinSnapshotWithHandle(b.unwrap(eng), minSnapLSN)
 }
-func (b *faultKVSnapshotEngine) ReadSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	return b.inner.ReadSnapshotChunk(family, name, off, buf)
+func (b *faultKVSnapshotEngine) ReadSnapshotChunkForPin(pinID uint64, family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	return b.inner.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
 }
 func (b *faultKVSnapshotEngine) WipeForInstall() error { return b.inner.WipeForInstall() }
 func (b *faultKVSnapshotEngine) WriteSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, data []byte) error {
 	return b.inner.WriteSnapshotChunk(family, name, off, data)
 }
-func (b *faultKVSnapshotEngine) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string) error {
-	return b.inner.FinalizeSnapshotFile(family, name)
+func (b *faultKVSnapshotEngine) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string, expectedChecksum uint32) error {
+	return b.inner.FinalizeSnapshotFile(family, name, expectedChecksum)
 }
 func (b *faultKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
 	eng, err := b.inner.CommitInstall(snapLSN)
@@ -2666,7 +2683,7 @@ func verifyFileSnapshotReadRoundTrip(t *testing.T, h ShardHarness) {
 	}
 	ctx := context.Background()
 	require.NoError(t, fss.FlushForSnapshot(ctx, c, 0))
-	snapLSN, files, unpin, err := fss.PinSnapshot(c)
+	pinID, snapLSN, files, unpin, err := fss.PinSnapshotWithHandle(c)
 	require.NoError(t, err)
 	defer unpin()
 	require.GreaterOrEqual(t, snapLSN, c)
@@ -2676,9 +2693,9 @@ func verifyFileSnapshotReadRoundTrip(t *testing.T, h ShardHarness) {
 		if f.Size == 0 {
 			continue
 		}
-		n, rErr := fss.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+		n, rErr := fss.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, 0, buf)
 		if rErr != nil && !errors.Is(rErr, io.EOF) {
-			t.Fatalf("ReadSnapshotChunk(%d, %q): %v", f.Family, f.Name, rErr)
+			t.Fatalf("ReadSnapshotChunkForPin(%d, %d, %q): %v", pinID, f.Family, f.Name, rErr)
 		}
 		require.Greater(t, n, 0, "expected bytes from non-empty snapshot file %q", f.Name)
 		break

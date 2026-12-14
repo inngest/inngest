@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -33,7 +35,7 @@ type fatalProgress struct {
 // with an untyped/setup error, or fails with a different violationCode fails
 // the suite automatically via checkExpectation.
 var errorMatrixExpectedFailures = map[string]ExpectedFailure{
-	// --- Idempotency (idem-mem & idem-pebble): pre-Stage-4 runtime adoption ---
+	// --- Idempotency (idem-mem & idem-pebble): unsupported injection cells only ---
 	"errmatrix/idem-mem/Apply/Transient":                {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/Transient", Reason: "memory has no injectable storage operation on this path"},
 	"errmatrix/idem-mem/Apply/CallerValidation":         {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/CallerValidation", Reason: "memory has no injectable storage operation on this path"},
 	"errmatrix/idem-mem/Read/FatalStorage":              {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/FatalStorage", Reason: "memory has no injectable storage operation on this path"},
@@ -44,71 +46,6 @@ var errorMatrixExpectedFailures = map[string]ExpectedFailure{
 	"errmatrix/idem-pebble/Checkpoint/CallerValidation": {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Checkpoint/CallerValidation", Reason: "storage faults also halt this backend"},
 	"errmatrix/idem-pebble/Reclaim/Transient":           {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/Transient", Reason: "storage faults also halt this backend"},
 	"errmatrix/idem-pebble/Reclaim/CallerValidation":    {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/CallerValidation", Reason: "storage faults also halt this backend"},
-
-	"errmatrix/idem-mem/health-api": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolMissingHealthAPI,
-		ExpectedSubstring: "HealthCheckStore",
-		Reason:            "IdemStore has no UnhealthyError latch",
-	},
-	"errmatrix/idem-pebble/health-api": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolMissingHealthAPI,
-		ExpectedSubstring: "HealthCheckStore",
-		Reason:            "IdemStore has no UnhealthyError latch",
-	},
-	"errmatrix/idem-mem/midbatch": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolFaultInjectionUnsupported,
-		ExpectedSubstring: "no multi-record apply batch",
-		Reason:            "IdemStore applies each claim before commit",
-	},
-	"errmatrix/idem-pebble/midbatch": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolFaultInjectionUnsupported,
-		ExpectedSubstring: "no multi-record apply batch",
-		Reason:            "IdemStore applies each claim before commit",
-	},
-
-	"errmatrix/idem-mem/Checkpoint/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 4.4",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "IdemStore has no fatal latch and applies new claims after a fatal snapshot write error",
-	},
-	"errmatrix/idem-mem/Reclaim/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 4.4",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "IdemStore has no fatal latch and applies new claims after a fatal snapshot or WAL sync error",
-	},
-	"errmatrix/idem-mem/Checkpoint/FatalStorage/no-retry": fatalRetriedXfail("Stage 4.4",
-		"IdemStore.ReclaimWALContext writes the snapshot file again after a fatal write error"),
-	"errmatrix/idem-mem/Reclaim/FatalStorage/no-retry": fatalRetriedXfail("Stage 4.4",
-		"IdemStore.ReclaimWALContext writes the snapshot file again after a fatal write error"),
-	"errmatrix/idem-pebble/Read/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 4.4",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "IdemStore has no fatal latch and applies new claims after a fatal Pebble read error",
-	},
-	"errmatrix/idem-pebble/Checkpoint/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 4.4",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "IdemStore has no fatal latch and applies new claims after a fatal Pebble flush error",
-	},
-	"errmatrix/idem-pebble/Reclaim/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 4.4",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "IdemStore has no fatal latch and applies new claims after a fatal Pebble flush error",
-	},
 
 	// --- Run (record/engine.Engine): pre-Stage-5 runtime adoption ---
 	"errmatrix/run/Read/FatalStorage": {
@@ -219,7 +156,7 @@ func TestExpectedFailureEnforcement(t *testing.T) {
 
 	// 4. Same test directly against an xfailed run/idem cell in errorMatrixExpectedFailures:
 	// an unrelated fixture error MUST fail loudly!
-	for _, id := range []string{"errmatrix/run/Read/FatalStorage", "errmatrix/run/health-api", "errmatrix/idem-mem/Read/Transient", "errmatrix/idem-pebble/Checkpoint/FatalStorage"} {
+	for _, id := range []string{"errmatrix/run/Read/FatalStorage", "errmatrix/run/health-api", "errmatrix/idem-mem/Read/Transient", "errmatrix/run/Checkpoint/FatalStorage"} {
 		failMsg, _ = evalExpectation(errorMatrixExpectedFailures, id, fmt.Errorf("injected pre-fault fixture failure"))
 		require.Contains(t, failMsg, "MISMATCHED FAILURE", "xfailed cell %s must reject untyped fixture errors", id)
 	}
@@ -908,6 +845,10 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 		shardID := uint32(900 + idx)
 		t.Run(factory.Name, func(t *testing.T) {
 			h := openSeededPrimaryForMatrix(t, factory, shardID)
+			if factory.Kind == EngineIdem {
+				verifyIdemMidBatchPartialApply(t, ctx, h.(*idemHarness), shardID)
+				return
+			}
 			if !h.SupportsMidBatchApplyFault() {
 				checkExpectation(t, errorMatrixExpectedFailures,
 					fmt.Sprintf("errmatrix/%s/midbatch", factory.Name),
@@ -1160,4 +1101,153 @@ func verifyQueueMidBatchForegroundOutcomes(t *testing.T, ctx context.Context, fa
 		verifiedFG++
 	}
 	require.Equal(t, 3, verifiedFG, "all 3 foreground mid-batch items must be present after recovery")
+}
+
+// verifyIdemMidBatchPartialApply verifies the Stage 1.8 mid-batch apply
+// contract on IdemStore (both idem-mem and idem-pebble): when a transient
+// apply fault hits on record 2 of a 3-record committed batch, record 1 applies
+// and publishes its foreground Claim outcome, A stops strictly at record 1,
+// UnhealthyError stays nil, records 2..3 remain staged in ListStaging, and once
+// the fault clears all 3 records apply completely with exact values.
+func verifyIdemMidBatchPartialApply(t *testing.T, ctx context.Context, h *idemHarness, shardID uint32) {
+	t.Helper()
+	defer h.store.SetApplyHookForTest(nil)
+
+	h.store.EnableCommitTracking(true)
+
+	var (
+		hookMu   sync.Mutex
+		staged   []wal.Record
+		stagedCh = make(chan uint64, 3)
+		release  = make(chan struct{})
+	)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	h.store.SetReplicationHook(replicationHookFunc(func(_ context.Context, rec wal.Record) error {
+		hookMu.Lock()
+		staged = append(staged, cloneWALRecord(rec))
+		hookMu.Unlock()
+		stagedCh <- rec.LSN
+		<-release
+		return nil
+	}))
+
+	type fgRes struct {
+		out PutOutcome
+		err error
+	}
+	keys := [3]string{"midbatch-idem-1", "midbatch-idem-2", "midbatch-idem-3"}
+	vals := [3]string{"midbatch-val-1", "midbatch-val-2", "midbatch-val-3"}
+	resCh := [3]chan fgRes{
+		make(chan fgRes, 1),
+		make(chan fgRes, 1),
+		make(chan fgRes, 1),
+	}
+
+	// Stage 3 distinct Claims sequentially into ReplicationHook so LSN order is
+	// strictly keys[0] < keys[1] < keys[2] before commit is published.
+	var lsns [3]uint64
+	for i := range 3 {
+		i := i
+		go func() {
+			out, err := h.PutWithOutcome(ctx, keys[i], vals[i])
+			resCh[i] <- fgRes{out: out, err: err}
+		}()
+		select {
+		case lsns[i] = <-stagedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for idem Claim %d to stage", i+1)
+		}
+	}
+	require.Equal(t, lsns[0]+1, lsns[1])
+	require.Equal(t, lsns[1]+1, lsns[2])
+
+	// Arm sticky transient mid-batch apply fault on record 2 (lsns[1]).
+	var (
+		faultArmed atomic.Bool
+		faultHits  atomic.Int64
+	)
+	faultArmed.Store(true)
+	h.store.SetApplyHookForTest(func(rec wal.Record) error {
+		if faultArmed.Load() && rec.LSN == lsns[1] {
+			faultHits.Add(1)
+			return cluster.ErrIdemOverlayFull
+		}
+		return nil
+	})
+
+	targetLSN := lsns[2]
+	h.store.SetCommittedLSN(targetLSN)
+	require.NoError(t, h.WAL().PersistCommittedLSN(shardID, targetLSN))
+	unblock()
+
+	// Record 1 must apply cleanly and return its foreground outcome while
+	// record 2 fails with the transient error.
+	select {
+	case r0 := <-resCh[0]:
+		require.NoError(t, r0.err, "record 1 Claim must succeed before failing record 2")
+		require.True(t, r0.out.Applied)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for record 1 Claim to complete")
+	}
+
+	applyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	applyErr := h.AdvanceAndApply(applyCtx, targetLSN)
+	cancel()
+	require.ErrorIs(t, applyErr, cluster.ErrIdemOverlayFull)
+	require.Positive(t, faultHits.Load(), "mid-batch transient apply fault on record 2 must fire")
+
+	during := h.Watermarks()
+	require.Equal(t, lsns[0], during.A,
+		"A must stop at record 1 (%d) before failing record 2 (%d); got A=%d (%s)",
+		lsns[0], lsns[1], during.A, during)
+
+	// While record 2's transient apply fault is active, linearizable Lookup
+	// rejects with the transient apply error instead of exposing unapplied
+	// records 2..3, and UnhealthyError stays nil.
+	_, ok1, rErr := h.Read(ctx, keys[1])
+	require.ErrorIs(t, rErr, cluster.ErrIdemOverlayFull,
+		"idem primary read while mid-batch transient apply fault is active must surface transient error")
+	require.False(t, ok1)
+
+	uErr, hasHealth := h.UnhealthyError()
+	require.True(t, hasHealth)
+	require.NoError(t, uErr, "transient mid-batch apply fault must not latch UnhealthyError")
+
+	// Clear fault, advance clock past retry backoff, and verify records 2..3
+	// remained staged in ListStaging and now apply completely.
+	faultArmed.Store(false)
+	h.store.SetApplyHookForTest(nil)
+	h.Clock().Advance(200 * time.Millisecond)
+	require.NoError(t, h.AdvanceAndApply(ctx, targetLSN))
+
+	after := h.Watermarks()
+	require.Equal(t, targetLSN, after.A,
+		"after fault clears, staged records 2..3 must apply completely through %d; got A=%d",
+		targetLSN, after.A)
+	assertLSNOrder(t, "midbatch-recovered", h, RolePrimary)
+
+	for i := 1; i < 3; i++ {
+		select {
+		case r := <-resCh[i]:
+			// Foreground callers either waited cleanly for recovery or received
+			// ErrMutationOutcomeUnknown if stalled before fault cleared; both
+			// leave the committed record intact and readable after recovery.
+			if r.err != nil {
+				require.ErrorIs(t, r.err, engine.ErrMutationOutcomeUnknown)
+			} else {
+				require.True(t, r.out.Applied)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for idem Claim %d goroutine to exit", i+1)
+		}
+	}
+
+	for i := range 3 {
+		got, ok, err := h.Read(ctx, keys[i])
+		require.NoError(t, err, "read record %d key %q after recovery", i+1, keys[i])
+		require.True(t, ok, "record %d key %q missing after mid-batch recovery", i+1, keys[i])
+		require.Equal(t, vals[i], got, "record %d key %q value mismatch", i+1, keys[i])
+	}
 }

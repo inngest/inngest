@@ -27,18 +27,6 @@ var lifecycleExpectedFailures = map[string]ExpectedFailure{
 		ExpectedSubstring: "A(",
 		Reason:            "run primary mutates hot state before commit so Applied (A) exceeds Committed (C)",
 	},
-	"lifecycle/idem-mem/primary-lsn-order-before-commit": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolPrimaryApplyBeforeCommit,
-		ExpectedSubstring: "A(",
-		Reason:            "idempotency memory primary mutates stripe map before commit so Applied (A) exceeds Committed (C)",
-	},
-	"lifecycle/idem-pebble/primary-lsn-order-before-commit": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolPrimaryApplyBeforeCommit,
-		ExpectedSubstring: "A(",
-		Reason:            "idempotency Pebble primary mutates overlay before commit so Applied (A) exceeds Committed (C)",
-	},
 }
 
 // isAmbiguousWriteErr reports whether err is a genuine post-stage ambiguous
@@ -981,18 +969,6 @@ var n1FenceExpectedFailures = map[string]ExpectedFailure{
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "no apply step after commit",
 		Reason:            "record/engine.Engine applies each mutation before commit",
-	},
-	"n1fence/idem-mem/during-apply": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolFaultInjectionUnsupported,
-		ExpectedSubstring: "no apply step after commit",
-		Reason:            "IdemStore applies each claim before commit",
-	},
-	"n1fence/idem-pebble/during-apply": {
-		Stage:             "Stage 4.4",
-		ExpectedCode:      ViolFaultInjectionUnsupported,
-		ExpectedSubstring: "no apply step after commit",
-		Reason:            "IdemStore applies each claim before commit",
 	},
 }
 
