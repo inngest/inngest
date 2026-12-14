@@ -95,10 +95,10 @@ type StartOpts struct {
 	Persist bool `json:"persist"`
 
 	// RedisURI allows connecting to external Redis instead of in-memory Redis
-	RedisURI string `json:"redis_uri"`
+	RedisURI string `json:"-"`
 
 	// PostgresURI allows connecting to external Postgres instead of SQLite
-	PostgresURI             string `json:"postgres_uri"`
+	PostgresURI             string `json:"-"`
 	PostgresMaxIdleConns    int    `json:"postgres-max-idle-conns"`
 	PostgresMaxOpenConns    int    `json:"postgres-max-open-conns"`
 	PostgresConnMaxIdleTime int    `json:"postgres-conn-max-idle-time"`
@@ -143,11 +143,11 @@ type StartOpts struct {
 	// ClickHouseDSN connects to a remote ClickHouse server or ClickHouse Cloud
 	// (`--clickhouse-dsn` / INNGEST_CLICKHOUSE_DSN). Implies remote/cloud mode
 	// when ClickHouseMode is empty or "auto".
-	ClickHouseDSN string `json:"clickhouse_dsn,omitempty"`
+	ClickHouseDSN string `json:"-"`
 
 	// ClickHouseReadOnlyDSN optionally sets a dedicated read-only ClickHouse DSN
 	// for Insights queries (`--clickhouse-readonly-dsn` / INNGEST_CLICKHOUSE_READONLY_DSN).
-	ClickHouseReadOnlyDSN string `json:"clickhouse_readonly_dsn,omitempty"`
+	ClickHouseReadOnlyDSN string `json:"-"`
 
 	// ClickHouseDatabase overrides the target ClickHouse database name (defaults
 	// to "inngest" or the database in ClickHouseDSN).

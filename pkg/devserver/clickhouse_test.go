@@ -519,7 +519,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		require.NotNil(t, remH)
 		require.Equal(t, chdriver.ModeRemote, remH.Mode)
 		require.False(t, remH.Caps.IsLocal)
-		require.False(t, remH.Caps.ReadOnlyViaSettings)
+		require.NotNil(t, remH.ReadOnly)
 
 		evt := event.NewBaseTrackedEvent(event.Event{
 			ID:   "evt-ch-remote-1",
@@ -542,6 +542,35 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 
 		// Closing the remote handle must NOT stop the external ClickHouse server.
 		stopDualWrite(context.Background(), remL)
+		require.NoError(t, extH.Read.Ping(ctx))
+
+		// Remote mode without --clickhouse-readonly-dsn keeps dual-write and reads
+		// working while leaving ReadOnly nil (never falling back to RW creds).
+		remNoROL, remNoROH := setupClickHouseDualWrite(ctx, StartOpts{
+			EnableClickHouse:         true,
+			ClickHouseMode:           "remote",
+			ClickHouseDSN:            fmt.Sprintf("clickhouse://ext_rw:ext_rw_pw@%s/%s", extH.TCPAddr, extH.Database),
+			ClickHouseSkipMigrations: true,
+		})
+		require.NotNil(t, remNoROL)
+		require.NotNil(t, remNoROH)
+		require.Nil(t, remNoROH.ReadOnly)
+		require.True(t, remNoROH.Alive())
+
+		evt2 := event.NewBaseTrackedEvent(event.Event{
+			ID:   "evt-ch-remote-no-ro",
+			Name: "remote/no-ro-check",
+			Data: map[string]any{"ok": true},
+		}, nil)
+		remNoROL.OnEventReceived(ctx, evt2)
+
+		qmNoRO := chquery.Wrap(nil, remNoROH.Read)
+		require.Eventually(t, func() bool {
+			evts, err := qmNoRO.GetEventsByInternalIDs(ctx, []ulid.ULID{evt2.GetInternalID()})
+			return err == nil && len(evts) == 1
+		}, 10*time.Second, 50*time.Millisecond)
+
+		stopDualWrite(context.Background(), remNoROL)
 		require.NoError(t, extH.Read.Ping(ctx))
 	})
 }

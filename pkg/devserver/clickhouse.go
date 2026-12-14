@@ -158,8 +158,8 @@ func setupClickHouseDualWrite(ctx context.Context, opts StartOpts) (execution.Sy
 		return nil, nil
 	}
 
-	if h.Caps.ReadOnlyViaSettings {
-		l.Warn("ClickHouse remote/cloud mode running without --clickhouse-readonly-dsn; Insights queries will share primary credentials with readonly=2 settings instead of a dedicated read-only user",
+	if h.ReadOnly == nil {
+		l.Warn("ClickHouse remote/cloud mode running without --clickhouse-readonly-dsn; Insights queries are disabled until a dedicated read-only DSN (e.g. inngest_insights) is configured",
 			"mode", h.Mode.String(),
 		)
 	}
