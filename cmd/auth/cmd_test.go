@@ -274,6 +274,30 @@ func TestComputeLogin(t *testing.T) {
 	require.Equal(t, "session-id", metadata.SessionID)
 }
 
+// TestComputeLoginReportsStartFailure checks that `inngest deploy` says why
+// its login could not start, after telling the user it is logging in.
+func TestComputeLoginReportsStartFailure(t *testing.T) {
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/oauth/device/code", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"access_denied"}`))
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	openBrowser = func(string) error {
+		t.Fatal("no browser opens when the login cannot start")
+		return nil
+	}
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	err := ComputeLogin(context.Background(), &output)
+	require.ErrorContains(t, err, "start device login")
+	require.Equal(t, "Log in to deploy to Inngest Compute.\n", output.String())
+}
+
 func TestLogoutWaitsForRefresh(t *testing.T) {
 	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
