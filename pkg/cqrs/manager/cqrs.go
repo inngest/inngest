@@ -646,9 +646,10 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		}
 	}
 
-	// inferredStatus holds the spans whose status was taken from a child, as
-	// opposed to the one they report themselves.
-	inferredStatus := map[*cqrs.OtelSpan]bool{}
+	isRoot := func(span *cqrs.OtelSpan) bool {
+		return (span.Attributes.IsUserland == nil || !*span.Attributes.IsUserland) &&
+			(span.ParentSpanID == nil || *span.ParentSpanID == "" || *span.ParentSpanID == "0000000000000000")
+	}
 
 	for _, span := range spanMap.AllFromFront() {
 		// If we have an output reference for this span, set the appropriate
@@ -679,7 +680,7 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 			}
 		}
 
-		if (span.Attributes.IsUserland == nil || !*span.Attributes.IsUserland) && (span.ParentSpanID == nil || *span.ParentSpanID == "" || *span.ParentSpanID == "0000000000000000") {
+		if isRoot(span) {
 			root, _ = spanMap.Get(span.SpanID)
 			continue
 		}
@@ -689,12 +690,8 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		if parentDynID, ok := resolveDynamic(*span.ParentSpanID); ok {
 			parent, _ := spanMap.Get(parentDynID)
 
-			// This is wrong. Either do it properly in DB or infer it
-			// correctly here. e.g. if child failed but more attempts coming,
-			// still running
-			if span.Status != enums.StepStatusUnknown && span.Status != enums.StepStatusRunning && (parent.Status == enums.StepStatusUnknown || parent.Status == enums.StepStatusRunning) {
+			if !isRoot(parent) && span.Status != enums.StepStatusUnknown && span.Status != enums.StepStatusRunning && (parent.Status == enums.StepStatusUnknown || parent.Status == enums.StepStatusRunning) {
 				parent.Status = span.Status
-				inferredStatus[parent] = true
 			}
 
 			item, _ := spanMap.Get(span.SpanID)
@@ -760,9 +757,7 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 	}
 
 	rollupTicks(ticks, resolveDynamic, spanMap)
-	if !inferredStatus[root] {
-		endWaitingReads(root)
-	}
+	endWaitingReads(root)
 
 	// Fold order doesn't matter: the builder rounds the summed cost to
 	// extractors.RoundCost's granularity, absorbing float addition's order

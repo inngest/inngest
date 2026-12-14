@@ -10,7 +10,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
@@ -306,14 +306,14 @@ type CancellationCreator interface {
 	CreateCancellation(context.Context, inngest.DeployedFunction, CreateCancellationOpts) (*cqrs.Cancellation, error)
 }
 
-// LoopStateReader loads the record of one loop instance.  loops.Store
+// ObjectStateReader loads the record of one object instance.  objects.Store
 // satisfies it.
-type LoopStateReader interface {
-	Load(ctx context.Context, id loops.ID) (loops.Snapshot, error)
+type ObjectStateReader interface {
+	Load(ctx context.Context, id objects.ID) (objects.Snapshot, error)
 }
 
-// LoopInboxProvider reads the unread events from a loop inbox for a run.  it
+// ObjectInboxProvider reads the unread events from an object inbox for a run.  it
 // returns only events that were in the inbox at the run's first request.
-type LoopInboxProvider interface {
-	GetLoopInbox(ctx context.Context, runID ulid.ULID, inbox string, limit int) ([]loops.InboxEvent, error)
+type ObjectInboxProvider interface {
+	GetObjectInbox(ctx context.Context, runID ulid.ULID, inbox string, limit int) ([]objects.InboxEvent, error)
 }

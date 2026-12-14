@@ -20,7 +20,17 @@ jobs:
   goreleaser:
     runs-on: depot-ubuntu-22.04-4
     needs: [check-release-type]
+    outputs:
+      cask: ${{ steps.cask.outputs.cask }}
     steps:
+      - name: Check macOS signing certificate
+        env:
+          HAS_CERTIFICATE: ${{ secrets.MACOS_SIGN_P12 != '' }}
+        run: |
+          if [ "$HAS_CERTIFICATE" != "true" ]; then
+            echo "::error::Releases require a macOS signing certificate"
+            exit 1
+          fi
       - name: Login to Docker Hub
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
         with:
@@ -111,12 +121,94 @@ jobs:
           args: release --clean --verbose --release-notes=/tmp/RELEASE_NOTES.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+      - name: Export the generated Homebrew cask
+        id: cask
+        run: echo "cask=$(base64 -w 0 dist/homebrew/Casks/inngest.rb)" >> "$GITHUB_OUTPUT"
+
+  notarize:
+    needs: [goreleaser]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the published macOS archives against the cask
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CASK: ${{ needs.goreleaser.outputs.cask }}
+        run: |
+          : "${CASK:?Missing generated Homebrew cask}"
+          echo "$CASK" | base64 --decode > inngest.rb
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern 'inngest_*_darwin_*.tar.gz'
+          for arch in amd64 arm64; do
+            archive="inngest_${GITHUB_REF_NAME#v}_darwin_${arch}.tar.gz"
+            sha="$(shasum -a 256 "$archive" | cut -d ' ' -f1)"
+            if ! grep -Fq "sha256 \"$sha\"" inngest.rb; then
+              echo "::error::Checksum mismatch for $archive"
+              exit 1
+            fi
+            mkdir "$arch"
+            tar -xzf "$archive" -C "$arch" inngest
+            codesign --verify --strict "$arch/inngest"
+          done
+          zip -q macos.zip amd64/inngest arm64/inngest
+      - name: Notarize both macOS binaries
+        id: submit
+        shell: bash
+        env:
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$MACOS_NOTARY_KEY" | base64 --decode > "$key"
+          xcrun notarytool submit macos.zip --key "$key" --key-id "$MACOS_NOTARY_KEY_ID" \
+            --issuer "$MACOS_NOTARY_ISSUER_ID" --wait --timeout 20m --output-format json | tee result.json
+          jq -e '.status == "Accepted"' result.json
+      - name: Explain notarization failure
+        if: failure() && steps.submit.outcome == 'failure'
+        run: |
+          echo 'npm publishes independently. Re-run this job to retry notarization without republishing.' >> "$GITHUB_STEP_SUMMARY"
+
+  homebrew:
+    if: needs.check-release-type.outputs.prerelease == ''
+    needs: [goreleaser, check-release-type, notarize]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the Homebrew tap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: inngest/homebrew-tap
+          token: ${{ secrets.TAP_GITHUB_TOKEN }}
+      - name: Update the cask
+        env:
+          CASK: ${{ needs.goreleaser.outputs.cask }}
+        run: echo "${CASK:?Missing generated Homebrew cask}" | base64 --decode > Casks/inngest.rb
+      # We already verified Apple accepted these exact binaries in the notarize job, so
+      # push the cask straight to main.
+      - name: Push the cask to the Homebrew tap
+        run: |
+          # Only push a strictly newer version, so retrying an older release or
+          # re-running this one never touches the tap.
+          current="$(git show HEAD:Casks/inngest.rb | sed -n 's/^  version "\(.*\)"$/\1/p')"
+          incoming="${GITHUB_REF_NAME#v}"
+          : "${current:?Could not read the version from the tap cask}"
+          newest="$(printf '%s\n' "$current" "$incoming" | sort -V | tail -n 1)"
+          if [ "$incoming" = "$current" ] || [ "$newest" != "$incoming" ]; then
+            echo "Tap already has $current; skipping $incoming"
+            exit 0
+          fi
+          git config user.name inngest-release-bot
+          git config user.email 126702797+inngest-release-bot@users.noreply.github.com
+          git commit -am "Brew cask update for inngest version $GITHUB_REF_NAME"
+          git push
+
   npm:
     runs-on: ubuntu-22.04
     needs: [goreleaser, check-release-type]

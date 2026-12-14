@@ -280,15 +280,15 @@ type PauseSubscribe struct {
 	// when it fires.
 	Untimed bool `json:"untimed,omitempty"`
 
-	// LoopKey is set on the pause of a loop inbox.  the pause belongs to a loop
-	// instance and not to a run, and Identifier.RunID is the LoopID of that
-	// instance.  a matching event goes into the loop inbox store and not into
+	// ObjectKey is set on the pause of an object inbox.  the pause belongs to an object
+	// instance and not to a run, and Identifier.RunID is the ObjectID of that
+	// instance.  a matching event goes into the object inbox store and not into
 	// run state.
-	LoopKey string `json:"loopKey,omitempty"`
+	ObjectKey string `json:"objectKey,omitempty"`
 
-	// LoopScope is the optional sub-tenant scope of the loop instance that
+	// ObjectScope is the optional sub-tenant scope of the object instance that
 	// owns this inbox pause.
-	LoopScope string `json:"loopScope,omitempty"`
+	ObjectScope string `json:"objectScope,omitempty"`
 }
 
 // CreatedAfter reports whether this pause was created after the given

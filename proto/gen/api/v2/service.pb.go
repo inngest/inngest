@@ -11925,7 +11925,7 @@ func (x *FeedbackData) GetAccepted() bool {
 	return false
 }
 
-type GetLoopInboxRequest struct {
+type GetObjectInboxRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	Inbox         string                 `protobuf:"bytes,2,opt,name=inbox,proto3" json:"inbox,omitempty"`
@@ -11934,20 +11934,20 @@ type GetLoopInboxRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetLoopInboxRequest) Reset() {
-	*x = GetLoopInboxRequest{}
+func (x *GetObjectInboxRequest) Reset() {
+	*x = GetObjectInboxRequest{}
 	mi := &file_api_v2_service_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetLoopInboxRequest) String() string {
+func (x *GetObjectInboxRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetLoopInboxRequest) ProtoMessage() {}
+func (*GetObjectInboxRequest) ProtoMessage() {}
 
-func (x *GetLoopInboxRequest) ProtoReflect() protoreflect.Message {
+func (x *GetObjectInboxRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -11959,33 +11959,33 @@ func (x *GetLoopInboxRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetLoopInboxRequest.ProtoReflect.Descriptor instead.
-func (*GetLoopInboxRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetObjectInboxRequest.ProtoReflect.Descriptor instead.
+func (*GetObjectInboxRequest) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{180}
 }
 
-func (x *GetLoopInboxRequest) GetRunId() string {
+func (x *GetObjectInboxRequest) GetRunId() string {
 	if x != nil {
 		return x.RunId
 	}
 	return ""
 }
 
-func (x *GetLoopInboxRequest) GetInbox() string {
+func (x *GetObjectInboxRequest) GetInbox() string {
 	if x != nil {
 		return x.Inbox
 	}
 	return ""
 }
 
-func (x *GetLoopInboxRequest) GetLimit() int32 {
+func (x *GetObjectInboxRequest) GetLimit() int32 {
 	if x != nil && x.Limit != nil {
 		return *x.Limit
 	}
 	return 0
 }
 
-type LoopInboxEvent struct {
+type ObjectInboxEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Event         *structpb.Struct       `protobuf:"bytes,2,opt,name=event,proto3" json:"event,omitempty"`
@@ -11993,20 +11993,20 @@ type LoopInboxEvent struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *LoopInboxEvent) Reset() {
-	*x = LoopInboxEvent{}
+func (x *ObjectInboxEvent) Reset() {
+	*x = ObjectInboxEvent{}
 	mi := &file_api_v2_service_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *LoopInboxEvent) String() string {
+func (x *ObjectInboxEvent) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*LoopInboxEvent) ProtoMessage() {}
+func (*ObjectInboxEvent) ProtoMessage() {}
 
-func (x *LoopInboxEvent) ProtoReflect() protoreflect.Message {
+func (x *ObjectInboxEvent) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12018,47 +12018,47 @@ func (x *LoopInboxEvent) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use LoopInboxEvent.ProtoReflect.Descriptor instead.
-func (*LoopInboxEvent) Descriptor() ([]byte, []int) {
+// Deprecated: Use ObjectInboxEvent.ProtoReflect.Descriptor instead.
+func (*ObjectInboxEvent) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{181}
 }
 
-func (x *LoopInboxEvent) GetId() string {
+func (x *ObjectInboxEvent) GetId() string {
 	if x != nil {
 		return x.Id
 	}
 	return ""
 }
 
-func (x *LoopInboxEvent) GetEvent() *structpb.Struct {
+func (x *ObjectInboxEvent) GetEvent() *structpb.Struct {
 	if x != nil {
 		return x.Event
 	}
 	return nil
 }
 
-type GetLoopInboxResponse struct {
+type GetObjectInboxResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []*LoopInboxEvent      `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Data          []*ObjectInboxEvent    `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
 	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetLoopInboxResponse) Reset() {
-	*x = GetLoopInboxResponse{}
+func (x *GetObjectInboxResponse) Reset() {
+	*x = GetObjectInboxResponse{}
 	mi := &file_api_v2_service_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetLoopInboxResponse) String() string {
+func (x *GetObjectInboxResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetLoopInboxResponse) ProtoMessage() {}
+func (*GetObjectInboxResponse) ProtoMessage() {}
 
-func (x *GetLoopInboxResponse) ProtoReflect() protoreflect.Message {
+func (x *GetObjectInboxResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12070,26 +12070,26 @@ func (x *GetLoopInboxResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetLoopInboxResponse.ProtoReflect.Descriptor instead.
-func (*GetLoopInboxResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetObjectInboxResponse.ProtoReflect.Descriptor instead.
+func (*GetObjectInboxResponse) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{182}
 }
 
-func (x *GetLoopInboxResponse) GetData() []*LoopInboxEvent {
+func (x *GetObjectInboxResponse) GetData() []*ObjectInboxEvent {
 	if x != nil {
 		return x.Data
 	}
 	return nil
 }
 
-func (x *GetLoopInboxResponse) GetMetadata() *ResponseMetadata {
+func (x *GetObjectInboxResponse) GetMetadata() *ResponseMetadata {
 	if x != nil {
 		return x.Metadata
 	}
 	return nil
 }
 
-type GetLoopStateRequest struct {
+type GetObjectStateRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
 	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
@@ -12100,20 +12100,20 @@ type GetLoopStateRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetLoopStateRequest) Reset() {
-	*x = GetLoopStateRequest{}
+func (x *GetObjectStateRequest) Reset() {
+	*x = GetObjectStateRequest{}
 	mi := &file_api_v2_service_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetLoopStateRequest) String() string {
+func (x *GetObjectStateRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetLoopStateRequest) ProtoMessage() {}
+func (*GetObjectStateRequest) ProtoMessage() {}
 
-func (x *GetLoopStateRequest) ProtoReflect() protoreflect.Message {
+func (x *GetObjectStateRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12125,47 +12125,47 @@ func (x *GetLoopStateRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetLoopStateRequest.ProtoReflect.Descriptor instead.
-func (*GetLoopStateRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetObjectStateRequest.ProtoReflect.Descriptor instead.
+func (*GetObjectStateRequest) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{183}
 }
 
-func (x *GetLoopStateRequest) GetAppId() string {
+func (x *GetObjectStateRequest) GetAppId() string {
 	if x != nil {
 		return x.AppId
 	}
 	return ""
 }
 
-func (x *GetLoopStateRequest) GetFunctionId() string {
+func (x *GetObjectStateRequest) GetFunctionId() string {
 	if x != nil {
 		return x.FunctionId
 	}
 	return ""
 }
 
-func (x *GetLoopStateRequest) GetKey() string {
+func (x *GetObjectStateRequest) GetKey() string {
 	if x != nil {
 		return x.Key
 	}
 	return ""
 }
 
-func (x *GetLoopStateRequest) GetVersion() string {
+func (x *GetObjectStateRequest) GetVersion() string {
 	if x != nil && x.Version != nil {
 		return *x.Version
 	}
 	return ""
 }
 
-func (x *GetLoopStateRequest) GetScope() string {
+func (x *GetObjectStateRequest) GetScope() string {
 	if x != nil && x.Scope != nil {
 		return *x.Scope
 	}
 	return ""
 }
 
-type LoopState struct {
+type ObjectState struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	State         *structpb.Value        `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
 	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
@@ -12174,20 +12174,20 @@ type LoopState struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *LoopState) Reset() {
-	*x = LoopState{}
+func (x *ObjectState) Reset() {
+	*x = ObjectState{}
 	mi := &file_api_v2_service_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *LoopState) String() string {
+func (x *ObjectState) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*LoopState) ProtoMessage() {}
+func (*ObjectState) ProtoMessage() {}
 
-func (x *LoopState) ProtoReflect() protoreflect.Message {
+func (x *ObjectState) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12199,54 +12199,54 @@ func (x *LoopState) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use LoopState.ProtoReflect.Descriptor instead.
-func (*LoopState) Descriptor() ([]byte, []int) {
+// Deprecated: Use ObjectState.ProtoReflect.Descriptor instead.
+func (*ObjectState) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{184}
 }
 
-func (x *LoopState) GetState() *structpb.Value {
+func (x *ObjectState) GetState() *structpb.Value {
 	if x != nil {
 		return x.State
 	}
 	return nil
 }
 
-func (x *LoopState) GetVersion() string {
+func (x *ObjectState) GetVersion() string {
 	if x != nil {
 		return x.Version
 	}
 	return ""
 }
 
-func (x *LoopState) GetUnchanged() bool {
+func (x *ObjectState) GetUnchanged() bool {
 	if x != nil {
 		return x.Unchanged
 	}
 	return false
 }
 
-type GetLoopStateResponse struct {
+type GetObjectStateResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          *LoopState             `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Data          *ObjectState           `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
 	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetLoopStateResponse) Reset() {
-	*x = GetLoopStateResponse{}
+func (x *GetObjectStateResponse) Reset() {
+	*x = GetObjectStateResponse{}
 	mi := &file_api_v2_service_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetLoopStateResponse) String() string {
+func (x *GetObjectStateResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetLoopStateResponse) ProtoMessage() {}
+func (*GetObjectStateResponse) ProtoMessage() {}
 
-func (x *GetLoopStateResponse) ProtoReflect() protoreflect.Message {
+func (x *GetObjectStateResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_api_v2_service_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12258,19 +12258,19 @@ func (x *GetLoopStateResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetLoopStateResponse.ProtoReflect.Descriptor instead.
-func (*GetLoopStateResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetObjectStateResponse.ProtoReflect.Descriptor instead.
+func (*GetObjectStateResponse) Descriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{185}
 }
 
-func (x *GetLoopStateResponse) GetData() *LoopState {
+func (x *GetObjectStateResponse) GetData() *ObjectState {
 	if x != nil {
 		return x.Data
 	}
 	return nil
 }
 
-func (x *GetLoopStateResponse) GetMetadata() *ResponseMetadata {
+func (x *GetObjectStateResponse) GetMetadata() *ResponseMetadata {
 	if x != nil {
 		return x.Metadata
 	}
@@ -13319,34 +13319,34 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04data\x18\x01 \x01(\v2\x14.api.v2.FeedbackDataR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"`\n" +
 	"\fFeedbackData\x12P\n" +
-	"\baccepted\x18\x01 \x01(\bB4\x92A12/True only after the support ticket was created.R\baccepted\"\xcd\x01\n" +
-	"\x13GetLoopInboxRequest\x123\n" +
-	"\x06run_id\x18\x01 \x01(\tB\x1c\x92A\x162\x14ULID of the loop run\xe0A\x02R\x05runId\x123\n" +
+	"\baccepted\x18\x01 \x01(\bB4\x92A12/True only after the support ticket was created.R\baccepted\"\xd1\x01\n" +
+	"\x15GetObjectInboxRequest\x125\n" +
+	"\x06run_id\x18\x01 \x01(\tB\x1e\x92A\x182\x16ULID of the object run\xe0A\x02R\x05runId\x123\n" +
 	"\x05inbox\x18\x02 \x01(\tB\x1d\x92A\x172\x15Subscribed inbox name\xe0A\x02R\x05inbox\x12B\n" +
 	"\x05limit\x18\x03 \x01(\x05B'\x92A$2\"Maximum number of events to returnH\x00R\x05limit\x88\x01\x01B\b\n" +
-	"\x06_limit\"\xc9\x01\n" +
-	"\x0eLoopInboxEvent\x12\\\n" +
-	"\x02id\x18\x01 \x01(\tBL\x92AI2GInternal ULID of the event in the inbox, echoed back in LoopReturn.ReadR\x02id\x12Y\n" +
-	"\x05event\x18\x02 \x01(\v2\x17.google.protobuf.StructB*\x92A'2%Event payload as delivered to the SDKR\x05event\"x\n" +
-	"\x14GetLoopInboxResponse\x12*\n" +
-	"\x04data\x18\x01 \x03(\v2\x16.api.v2.LoopInboxEventR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xb1\x04\n" +
-	"\x13GetLoopStateRequest\x12:\n" +
-	"\x06app_id\x18\x01 \x01(\tB#\x92A\x1d2\x1bApp ID defined in user code\xe0A\x02R\x05appId\x12M\n" +
-	"\vfunction_id\x18\x02 \x01(\tB,\x92A&2$User-defined ID of the loop function\xe0A\x02R\n" +
-	"functionId\x122\n" +
-	"\x03key\x18\x03 \x01(\tB \x92A\x1a2\x18Key of the loop instance\xe0A\x02R\x03key\x12\xb2\x01\n" +
-	"\aversion\x18\x04 \x01(\tB\x92\x01\x92A\x8e\x012\x8b\x01Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is trueH\x00R\aversion\x88\x01\x01\x12\x8f\x01\n" +
-	"\x05scope\x18\x05 \x01(\tBt\x92Aq2oScope of the loop instance, for a loop function that sets a scope expression. Leave it out for an unscoped loopH\x01R\x05scope\x88\x01\x01B\n" +
+	"\x06_limit\"\xcd\x01\n" +
+	"\x10ObjectInboxEvent\x12^\n" +
+	"\x02id\x18\x01 \x01(\tBN\x92AK2IInternal ULID of the event in the inbox, echoed back in ObjectReturn.ReadR\x02id\x12Y\n" +
+	"\x05event\x18\x02 \x01(\v2\x17.google.protobuf.StructB*\x92A'2%Event payload as delivered to the SDKR\x05event\"|\n" +
+	"\x16GetObjectInboxResponse\x12,\n" +
+	"\x04data\x18\x01 \x03(\v2\x18.api.v2.ObjectInboxEventR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xbe\x04\n" +
+	"\x15GetObjectStateRequest\x12:\n" +
+	"\x06app_id\x18\x01 \x01(\tB#\x92A\x1d2\x1bApp ID defined in user code\xe0A\x02R\x05appId\x12O\n" +
+	"\vfunction_id\x18\x02 \x01(\tB.\x92A(2&User-defined ID of the object function\xe0A\x02R\n" +
+	"functionId\x124\n" +
+	"\x03key\x18\x03 \x01(\tB\"\x92A\x1c2\x1aKey of the object instance\xe0A\x02R\x03key\x12\xb2\x01\n" +
+	"\aversion\x18\x04 \x01(\tB\x92\x01\x92A\x8e\x012\x8b\x01Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is trueH\x00R\aversion\x88\x01\x01\x12\x96\x01\n" +
+	"\x05scope\x18\x05 \x01(\tB{\x92Ax2vScope of the object instance, for an object function that sets a scope expression. Leave it out for an unscoped objectH\x01R\x05scope\x88\x01\x01B\n" +
 	"\n" +
 	"\b_versionB\b\n" +
-	"\x06_scope\"\xb6\x03\n" +
-	"\tLoopState\x12\x90\x01\n" +
+	"\x06_scope\"\xb8\x03\n" +
+	"\vObjectState\x12\x90\x01\n" +
 	"\x05state\x18\x01 \x01(\v2\x16.google.protobuf.ValueBb\x92A_2]Committed state of the instance. Null when there is none, and left out when unchanged is trueR\x05state\x12\xbf\x01\n" +
 	"\aversion\x18\x02 \x01(\tB\xa4\x01\x92A\xa0\x012\x9d\x01Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committedR\aversion\x12T\n" +
-	"\tunchanged\x18\x03 \x01(\bB6\x92A321True when the caller's version is the current oneR\tunchanged\"s\n" +
-	"\x14GetLoopStateResponse\x12%\n" +
-	"\x04data\x18\x01 \x01(\v2\x11.api.v2.LoopStateR\x04data\x124\n" +
+	"\tunchanged\x18\x03 \x01(\bB6\x92A321True when the caller's version is the current oneR\tunchanged\"w\n" +
+	"\x16GetObjectStateResponse\x12'\n" +
+	"\x04data\x18\x01 \x01(\v2\x13.api.v2.ObjectStateR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata*\xc1\x02\n" +
 	"\x11FunctionRunStatus\x12#\n" +
 	"\x1fFUNCTION_RUN_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
@@ -13424,7 +13424,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xb0\xca\x02\n" +
+	"\x04INFO\x10\x032\xca\xca\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -14372,19 +14372,19 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\bFeedback\x12\x17Submit product feedback\x1a\xaf\x02Sends user-requested product feedback to Inngest support. Cloud only. Submit only feedback the user has asked to share; do not include credentials, secrets, or run payloads. Creates a support ticket, so retries may create duplicates. Requires feedback:write:create. No environment selection is required.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15feedback:write:create\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/feedback\x12\xda\x02\n" +
-	"\fGetLoopInbox\x12\x1b.api.v2.GetLoopInboxRequest\x1a\x1c.api.v2.GetLoopInboxResponse\"\x8e\x02\x92A\xc0\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15feedback:write:create\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/feedback\x12\xe7\x02\n" +
+	"\x0eGetObjectInbox\x12\x1d.api.v2.GetObjectInboxRequest\x1a\x1e.api.v2.GetObjectInboxResponse\"\x95\x02\x92A\xc5\x01\n" +
 	"\tExecution\n" +
-	"\x04Beta\x12\x15Get loop inbox events\x1a\x83\x01Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned.b\x10\n" +
+	"\x04Beta\x12\x17Get object inbox events\x1a\x86\x01Fetches the unread events from an object inbox for a run.  Only events that were in the inbox at the run's first request are returned.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x02/\x12-/execution/runs/{run_id}/loop/inboxes/{inbox}\x12\xe4\x04\n" +
-	"\fGetLoopState\x12\x1b.api.v2.GetLoopStateRequest\x1a\x1c.api.v2.GetLoopStateResponse\"\x98\x04\x92A\xc7\x03\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x021\x12//execution/runs/{run_id}/object/inboxes/{inbox}\x12\xf1\x04\n" +
+	"\x0eGetObjectState\x12\x1d.api.v2.GetObjectStateRequest\x1a\x1e.api.v2.GetObjectStateResponse\"\x9f\x04\x92A\xcc\x03\n" +
 	"\tExecution\n" +
-	"\x04Beta\x12\x0eGet loop state\x1a\x91\x03Fetches the committed state of the instance of a loop function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
+	"\x04Beta\x12\x10Get object state\x1a\x94\x03Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02-\x12+/apps/{app_id}/functions/{function_id}/loopB\xfd\a\x92A\xc6\a\x12\x9b\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02/\x12-/apps/{app_id}/functions/{function_id}/objectB\xfd\a\x92A\xc6\a\x12\x9b\x01\n" +
 	"\x13Inngest REST API v2\x12}The v2 API delivers a significantly improved developer experience with consistent design patterns and enhanced functionality.2\x052.0.0\x1a\x0fapi.inngest.com\"\x03/v2*\x01\x02ZX\n" +
 	"V\n" +
 	"\n" +
@@ -14614,12 +14614,12 @@ var file_api_v2_service_proto_goTypes = []any{
 	(*SubmitFeedbackRequest)(nil),                 // 189: api.v2.SubmitFeedbackRequest
 	(*SubmitFeedbackResponse)(nil),                // 190: api.v2.SubmitFeedbackResponse
 	(*FeedbackData)(nil),                          // 191: api.v2.FeedbackData
-	(*GetLoopInboxRequest)(nil),                   // 192: api.v2.GetLoopInboxRequest
-	(*LoopInboxEvent)(nil),                        // 193: api.v2.LoopInboxEvent
-	(*GetLoopInboxResponse)(nil),                  // 194: api.v2.GetLoopInboxResponse
-	(*GetLoopStateRequest)(nil),                   // 195: api.v2.GetLoopStateRequest
-	(*LoopState)(nil),                             // 196: api.v2.LoopState
-	(*GetLoopStateResponse)(nil),                  // 197: api.v2.GetLoopStateResponse
+	(*GetObjectInboxRequest)(nil),                 // 192: api.v2.GetObjectInboxRequest
+	(*ObjectInboxEvent)(nil),                      // 193: api.v2.ObjectInboxEvent
+	(*GetObjectInboxResponse)(nil),                // 194: api.v2.GetObjectInboxResponse
+	(*GetObjectStateRequest)(nil),                 // 195: api.v2.GetObjectStateRequest
+	(*ObjectState)(nil),                           // 196: api.v2.ObjectState
+	(*GetObjectStateResponse)(nil),                // 197: api.v2.GetObjectStateResponse
 	nil,                                           // 198: api.v2.TraceSpanMetadata.ValuesEntry
 	(*timestamppb.Timestamp)(nil),                 // 199: google.protobuf.Timestamp
 	(*structpb.Struct)(nil),                       // 200: google.protobuf.Struct
@@ -14946,12 +14946,12 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	199, // 258: api.v2.Cancellation.created_at:type_name -> google.protobuf.Timestamp
 	191, // 259: api.v2.SubmitFeedbackResponse.data:type_name -> api.v2.FeedbackData
 	18,  // 260: api.v2.SubmitFeedbackResponse.metadata:type_name -> api.v2.ResponseMetadata
-	200, // 261: api.v2.LoopInboxEvent.event:type_name -> google.protobuf.Struct
-	193, // 262: api.v2.GetLoopInboxResponse.data:type_name -> api.v2.LoopInboxEvent
-	18,  // 263: api.v2.GetLoopInboxResponse.metadata:type_name -> api.v2.ResponseMetadata
-	202, // 264: api.v2.LoopState.state:type_name -> google.protobuf.Value
-	196, // 265: api.v2.GetLoopStateResponse.data:type_name -> api.v2.LoopState
-	18,  // 266: api.v2.GetLoopStateResponse.metadata:type_name -> api.v2.ResponseMetadata
+	200, // 261: api.v2.ObjectInboxEvent.event:type_name -> google.protobuf.Struct
+	193, // 262: api.v2.GetObjectInboxResponse.data:type_name -> api.v2.ObjectInboxEvent
+	18,  // 263: api.v2.GetObjectInboxResponse.metadata:type_name -> api.v2.ResponseMetadata
+	202, // 264: api.v2.ObjectState.state:type_name -> google.protobuf.Value
+	196, // 265: api.v2.GetObjectStateResponse.data:type_name -> api.v2.ObjectState
+	18,  // 266: api.v2.GetObjectStateResponse.metadata:type_name -> api.v2.ResponseMetadata
 	12,  // 267: api.v2.V2.Health:input_type -> api.v2.HealthRequest
 	12,  // 268: api.v2.V2._SchemaOnly:input_type -> api.v2.HealthRequest
 	63,  // 269: api.v2.V2.CreatePartnerAccount:input_type -> api.v2.CreateAccountRequest
@@ -15035,8 +15035,8 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	150, // 347: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
 	153, // 348: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
 	189, // 349: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
-	192, // 350: api.v2.V2.GetLoopInbox:input_type -> api.v2.GetLoopInboxRequest
-	195, // 351: api.v2.V2.GetLoopState:input_type -> api.v2.GetLoopStateRequest
+	192, // 350: api.v2.V2.GetObjectInbox:input_type -> api.v2.GetObjectInboxRequest
+	195, // 351: api.v2.V2.GetObjectState:input_type -> api.v2.GetObjectStateRequest
 	14,  // 352: api.v2.V2.Health:output_type -> api.v2.HealthResponse
 	17,  // 353: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
 	64,  // 354: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
@@ -15120,8 +15120,8 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	151, // 432: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
 	154, // 433: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
 	190, // 434: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
-	194, // 435: api.v2.V2.GetLoopInbox:output_type -> api.v2.GetLoopInboxResponse
-	197, // 436: api.v2.V2.GetLoopState:output_type -> api.v2.GetLoopStateResponse
+	194, // 435: api.v2.V2.GetObjectInbox:output_type -> api.v2.GetObjectInboxResponse
+	197, // 436: api.v2.V2.GetObjectState:output_type -> api.v2.GetObjectStateResponse
 	352, // [352:437] is the sub-list for method output_type
 	267, // [267:352] is the sub-list for method input_type
 	267, // [267:267] is the sub-list for extension type_name

@@ -3352,36 +3352,36 @@ service V2 {
     };
   }
 
-  rpc GetLoopInbox(GetLoopInboxRequest) returns (GetLoopInboxResponse) {
+  rpc GetObjectInbox(GetObjectInboxRequest) returns (GetObjectInboxResponse) {
     option (google.api.http) = {
-      get: "/execution/runs/{run_id}/loop/inboxes/{inbox}"
+      get: "/execution/runs/{run_id}/object/inboxes/{inbox}"
     };
     option (authz) = {
       require_authz: true
       permission: "runs:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get loop inbox events"
+      summary: "Get object inbox events"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned."
+      description: "Fetches the unread events from an object inbox for a run.  Only events that were in the inbox at the run's first request are returned."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
 
-  rpc GetLoopState(GetLoopStateRequest) returns (GetLoopStateResponse) {
+  rpc GetObjectState(GetObjectStateRequest) returns (GetObjectStateResponse) {
     option (google.api.http) = {
-      get: "/apps/{app_id}/functions/{function_id}/loop"
+      get: "/apps/{app_id}/functions/{function_id}/object"
     };
     option (authz) = {
       require_authz: true
       permission: "functions:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get loop state"
+      summary: "Get object state"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the committed state of the instance of a loop function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      description: "Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -5677,11 +5677,11 @@ message FeedbackData {
   ];
 }
 
-message GetLoopInboxRequest {
+message GetObjectInboxRequest {
   string run_id = 1 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "ULID of the loop run"
+      description: "ULID of the object run"
     }
   ];
   string inbox = 2 [
@@ -5697,10 +5697,10 @@ message GetLoopInboxRequest {
   ];
 }
 
-message LoopInboxEvent {
+message ObjectInboxEvent {
   string id = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Internal ULID of the event in the inbox, echoed back in LoopReturn.Read"
+      description: "Internal ULID of the event in the inbox, echoed back in ObjectReturn.Read"
     }
   ];
   google.protobuf.Struct event = 2 [
@@ -5710,12 +5710,12 @@ message LoopInboxEvent {
   ];
 }
 
-message GetLoopInboxResponse {
-  repeated LoopInboxEvent data = 1;
+message GetObjectInboxResponse {
+  repeated ObjectInboxEvent data = 1;
   ResponseMetadata metadata = 2;
 }
 
-message GetLoopStateRequest {
+message GetObjectStateRequest {
   string app_id = 1 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -5725,13 +5725,13 @@ message GetLoopStateRequest {
   string function_id = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "User-defined ID of the loop function"
+      description: "User-defined ID of the object function"
     }
   ];
   string key = 3 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Key of the loop instance"
+      description: "Key of the object instance"
     }
   ];
   optional string version = 4 [
@@ -5741,12 +5741,12 @@ message GetLoopStateRequest {
   ];
   optional string scope = 5 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Scope of the loop instance, for a loop function that sets a scope expression. Leave it out for an unscoped loop"
+      description: "Scope of the object instance, for an object function that sets a scope expression. Leave it out for an unscoped object"
     }
   ];
 }
 
-message LoopState {
+message ObjectState {
   google.protobuf.Value state = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Committed state of the instance. Null when there is none, and left out when unchanged is true"
@@ -5764,7 +5764,7 @@ message LoopState {
   ];
 }
 
-message GetLoopStateResponse {
-  LoopState data = 1;
+message GetObjectStateResponse {
+  ObjectState data = 1;
   ResponseMetadata metadata = 2;
 }

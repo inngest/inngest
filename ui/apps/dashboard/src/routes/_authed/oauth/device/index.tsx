@@ -3,9 +3,15 @@ import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import type { Option } from '@inngest/components/Select/Select';
+import { ComputeConsentPreview } from '@/components/OAuth/ComputeConsentPreview';
 import { CredentialForm } from '@/components/OAuth/CredentialForm';
-import { useAuth } from '@clerk/tanstack-react-start';
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { useAuth, useOrganizationList } from '@clerk/tanstack-react-start';
+import {
+  createFileRoute,
+  Link,
+  useLocation,
+  useNavigate,
+} from '@tanstack/react-router';
 
 import {
   PermissionPicker,
@@ -21,6 +27,7 @@ import {
 } from '@/components/OAuth/permissionSelection';
 
 type Search = {
+  preview?: 'compute';
   request?: string;
   user_code?: string;
 };
@@ -47,6 +54,13 @@ type Boundary = 'single_env' | 'all_envs';
 export const Route = createFileRoute('/_authed/oauth/device/')({
   component: DeviceAuthorizationRoute,
   validateSearch: (search: Record<string, unknown>): Search => ({
+    preview:
+      (import.meta.env.DEV || import.meta.env.VITE_VERCEL_ENV === 'preview') &&
+      search.preview === 'compute' &&
+      search.request == null &&
+      search.user_code == null
+        ? 'compute'
+        : undefined,
     request: typeof search.request === 'string' ? search.request : undefined,
     user_code:
       typeof search.user_code === 'string' ? search.user_code : undefined,
@@ -56,6 +70,13 @@ export const Route = createFileRoute('/_authed/oauth/device/')({
 function DeviceAuthorizationRoute() {
   const search = Route.useSearch();
   const navigate = useNavigate();
+
+  if (search.preview === 'compute')
+    return (
+      <Page>
+        <ComputeConsentPreview />
+      </Page>
+    );
 
   return (
     <OAuthAuthorizationPage
@@ -353,6 +374,7 @@ function OAuthAuthorizationForm({
       <Page>
         <h1 className="text-basis text-2xl">This request is not available</h1>
         {error && <Alert severity="error">{error}</Alert>}
+        {allowCodeEntry && initialUserCode && <SwitchOrganizationLink />}
       </Page>
     );
   }
@@ -375,6 +397,9 @@ function OAuthAuthorizationForm({
           {details.flow === 'device' &&
             'Log out from the CLI to revoke this session.'}
         </p>
+        {details.flow === 'device' && (
+          <SwitchOrganizationLink disabled={submitting} />
+        )}
         {details.redirect_host && (
           <p className="text-subtle">
             You will return to {details.redirect_host}.
@@ -470,6 +495,27 @@ function OAuthAuthorizationForm({
         }
       />
     </Page>
+  );
+}
+
+function SwitchOrganizationLink({ disabled }: { disabled?: boolean }) {
+  const { userMemberships } = useOrganizationList({
+    userMemberships: { pageSize: 2 },
+  });
+  const returnUrl = useLocation({ select: (location) => location.href });
+
+  if ((userMemberships.count ?? 0) < 2) return null;
+
+  return (
+    <Link
+      to="/organization-list/$"
+      params={{ _splat: '' }}
+      search={{ redirect_url: returnUrl }}
+      disabled={disabled}
+      className="text-link w-fit text-sm underline"
+    >
+      Switch organization
+    </Link>
   );
 }
 

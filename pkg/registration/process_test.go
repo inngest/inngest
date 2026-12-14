@@ -212,19 +212,19 @@ func TestProcessFunctionsEmptyReturnsNonNilResult(t *testing.T) {
 	require.Len(t, result.Functions, 0)
 }
 
-func TestProcessFunctionsLoopCapability(t *testing.T) {
-	loopFn := func() sdk.SDKFunction {
+func TestProcessFunctionsObjectCapability(t *testing.T) {
+	objectFn := func() sdk.SDKFunction {
 		return sdk.SDKFunction{
-			Name: "loop",
+			Name: "object",
 			Triggers: []inngest.Trigger{
 				{
 					EventTrigger: &inngest.EventTrigger{
-						Event: "loop/start",
+						Event: "object/start",
 					},
 				},
 			},
-			Loop: &inngest.Loop{
-				Kind:    "loop",
+			Object: &inngest.Object{
+				Kind:    "object",
 				Key:     "event.data.id",
 				IdleTTL: time.Hour,
 			},
@@ -242,45 +242,45 @@ func TestProcessFunctionsLoopCapability(t *testing.T) {
 
 	t.Run("rejected without the capability", func(t *testing.T) {
 		req := sdk.RegisterRequest{
-			Functions: []sdk.SDKFunction{loopFn()},
+			Functions: []sdk.SDKFunction{objectFn()},
 		}
 		_, err := ProcessFunctions(context.Background(), req, ProcessOpts{})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "the SDK must declare the loop capability")
+		require.Contains(t, err.Error(), "the SDK must declare the object capability")
 	})
 
 	t.Run("rejected with an unknown capability version", func(t *testing.T) {
 		for _, v := range []string{"false", "v0", "v2"} {
 			req := sdk.RegisterRequest{
-				Functions: []sdk.SDKFunction{loopFn()},
+				Functions: []sdk.SDKFunction{objectFn()},
 				Capabilities: sdk.Capabilities{
-					Loop: v,
+					Object: v,
 				},
 			}
 			_, err := ProcessFunctions(context.Background(), req, ProcessOpts{})
 			require.Error(t, err, v)
-			require.Contains(t, err.Error(), "the SDK must declare the loop capability")
+			require.Contains(t, err.Error(), "the SDK must declare the object capability")
 		}
 	})
 
 	t.Run("accepted with the capability", func(t *testing.T) {
 		req := sdk.RegisterRequest{
-			Functions: []sdk.SDKFunction{loopFn()},
+			Functions: []sdk.SDKFunction{objectFn()},
 			Capabilities: sdk.Capabilities{
-				Loop: sdk.LoopV1,
+				Object: sdk.ObjectV1,
 			},
 		}
 		res, err := ProcessFunctions(context.Background(), req, ProcessOpts{})
 		require.NoError(t, err)
 		require.Len(t, res.Functions, 1)
-		require.NotNil(t, res.Functions[0].Function.Loop)
+		require.NotNil(t, res.Functions[0].Function.Object)
 	})
 
 	t.Run("gets a keyed function semaphore with limit 1", func(t *testing.T) {
 		req := sdk.RegisterRequest{
-			Functions: []sdk.SDKFunction{loopFn()},
+			Functions: []sdk.SDKFunction{objectFn()},
 			Capabilities: sdk.Capabilities{
-				Loop: sdk.LoopV1,
+				Object: sdk.ObjectV1,
 			},
 		}
 		res, err := ProcessFunctions(context.Background(), req, ProcessOpts{})
@@ -293,17 +293,17 @@ func TestProcessFunctionsLoopCapability(t *testing.T) {
 		require.Equal(t, 1, fc.Limit)
 		require.Equal(t, inngest.FnConcurrencyScopeFn, fc.EffectiveScope())
 		require.NotNil(t, fc.Key)
-		require.Equal(t, fn.Function.Loop.Key, *fc.Key)
+		require.Equal(t, fn.Function.Object.Key, *fc.Key)
 
 		sm := &capturingSemaphoreManager{}
 		res.SetSemaphoreCapacity(context.Background(), sm)
 		require.Len(t, sm.set, 1)
-		require.Equal(t, constraintapi.SemaphoreIDFnKey(fn.ID, fn.Function.Loop.Key), sm.set[0].name)
+		require.Equal(t, constraintapi.SemaphoreIDFnKey(fn.ID, fn.Function.Object.Key), sm.set[0].name)
 		require.Equal(t, int64(1), sm.set[0].capacity)
 	})
 
 	t.Run("user function concurrency fails sync", func(t *testing.T) {
-		fn := loopFn()
+		fn := objectFn()
 		fn.Concurrency = &inngest.ConcurrencyLimits{
 			Fn: []inngest.FnConcurrency{
 				{
@@ -314,17 +314,17 @@ func TestProcessFunctionsLoopCapability(t *testing.T) {
 		req := sdk.RegisterRequest{
 			Functions: []sdk.SDKFunction{fn},
 			Capabilities: sdk.Capabilities{
-				Loop: sdk.LoopV1,
+				Object: sdk.ObjectV1,
 			},
 		}
 		_, err := ProcessFunctions(context.Background(), req, ProcessOpts{})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "A loop cannot set function concurrency")
+		require.Contains(t, err.Error(), "An object cannot set function concurrency")
 	})
 
 	t.Run("a plain function needs no capability", func(t *testing.T) {
-		fn := loopFn()
-		fn.Loop = nil
+		fn := objectFn()
+		fn.Object = nil
 		req := sdk.RegisterRequest{
 			Functions: []sdk.SDKFunction{fn},
 		}
