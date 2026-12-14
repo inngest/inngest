@@ -118,10 +118,10 @@ export function DeployToCloudPopover() {
           >
             Deploy to Inngest Compute
           </h2>
-          <p id={descriptionID}>
+          <p id={descriptionID} className="text-sm">
             Open your app folder and start Docker.{' '}
             <Link
-              className="inline text-xs"
+              className="inline text-sm"
               href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud#1-create-an-app"
               onClick={() => track('setup_guide_clicked')}
             >
