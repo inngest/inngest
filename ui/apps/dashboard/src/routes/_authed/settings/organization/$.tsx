@@ -1,3 +1,5 @@
+import { RoleSettings } from '@/components/Roles/RoleSettings';
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
@@ -35,6 +37,13 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 
 function OrganizationSettingsPage() {
   const location = useLocation();
+  const { value: enabled } = useBooleanFlag('dashboard-rbac');
+  if (
+    enabled &&
+    location.pathname.replace(/\/$/, '') ===
+      '/settings/organization/organization-members'
+  )
+    return <RoleSettings />;
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||
     location.pathname === '/settings/organization/';
