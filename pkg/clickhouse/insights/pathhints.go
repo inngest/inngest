@@ -1,6 +1,7 @@
 package insights
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -209,13 +210,13 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 		return derived
 	}
 
-	addCol := func(name string, ph []PathHint) {
+	addCol := func(name string, ph []PathHint, ct ColumnType) {
 		lower := strings.ToLower(name)
 		if lower == "" {
 			lower = "__col_" + strconv.Itoa(len(derived.columnOrder))
 		}
 		derived.columnOrder = append(derived.columnOrder, lower)
-		derived.columns[lower] = knownColumn{pathHints: ph}
+		derived.columns[lower] = knownColumn{colType: ct, pathHints: ph}
 	}
 
 	// Fast-path lone bare `*` or `tbl.*` (with no column transformers) so
@@ -240,26 +241,28 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 		// Handle `*` and `t.*` with optional EXCEPT / REPLACE / APPLY column transformers.
 		if cols, handled := t.expandStarItem(s, e, scope); handled {
 			for _, c := range cols {
-				addCol(c.name, c.ph)
+				addCol(c.name, c.ph, c.colType)
 			}
 			continue
 		}
 
 		exprEnd, alias := stripSelectAliasWithName(t.tokens, s, e)
 		ph := t.resolveExprPathHints(s, exprEnd, scope)
+		ct := t.resolveExprColumnType(s, exprEnd, scope)
 		colName := alias
 		if colName == "" {
 			colName = inferSelectItemName(t.tokens, s, exprEnd)
 		}
-		addCol(colName, ph)
+		addCol(colName, ph, ct)
 	}
 
 	return derived
 }
 
 type expandedHintCol struct {
-	name string
-	ph   []PathHint
+	name    string
+	ph      []PathHint
+	colType ColumnType
 }
 
 // expandStarItem expands `*` or `t.*` (including ClickHouse `EXCEPT (...)` and
@@ -289,13 +292,14 @@ func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expande
 	var cols []expandedHintCol
 	for _, tbl := range tables {
 		for _, colName := range tbl.columnOrder {
-			ph := tbl.columns[colName].pathHints
+			kc := tbl.columns[colName]
+			ph := kc.pathHints
 			if scope.arrayJoinCols != nil {
 				if override, ok := scope.arrayJoinCols[strings.ToLower(colName)]; ok {
 					ph = override
 				}
 			}
-			cols = append(cols, expandedHintCol{name: colName, ph: ph})
+			cols = append(cols, expandedHintCol{name: colName, ph: ph, colType: kc.colType})
 		}
 	}
 
@@ -779,16 +783,17 @@ func reconcileUnionTables(branches []logicalTable) logicalTable {
 		colName := branches[0].columnOrder[i]
 		out.columnOrder[i] = colName
 		h := rootHintOf(branches[0].columns[colName].pathHints)
-		if h != HintNone {
-			for _, br := range branches[1:] {
-				brName := br.columnOrder[i]
-				if rootHintOf(br.columns[brName].pathHints) != h {
-					h = HintNone
-					break
-				}
+		ct := branches[0].columns[colName].colType
+		for _, br := range branches[1:] {
+			brName := br.columnOrder[i]
+			if h != HintNone && rootHintOf(br.columns[brName].pathHints) != h {
+				h = HintNone
+			}
+			if ct != ColumnTypeUnknown && br.columns[brName].colType != ct {
+				ct = ColumnTypeUnknown
 			}
 		}
-		out.columns[colName] = knownColumn{pathHints: rootHint(h)}
+		out.columns[colName] = knownColumn{colType: ct, pathHints: rootHint(h)}
 	}
 	return out
 }
@@ -802,6 +807,76 @@ func logicalTablePathHints(tbl logicalTable) [][]PathHint {
 		out[i] = tbl.columns[colName].pathHints
 	}
 	return out
+}
+
+func logicalTableColumnTypes(tbl logicalTable) []ColumnType {
+	if len(tbl.columnOrder) == 0 {
+		return nil
+	}
+	out := make([]ColumnType, len(tbl.columnOrder))
+	for i, colName := range tbl.columnOrder {
+		out[i] = tbl.columns[colName].colType
+	}
+	return out
+}
+
+// resolveExprColumnType resolves the declared schema ColumnType for direct
+// column references (col or tbl.col) so JSON-text ClickHouse columns (such as
+// events.data, runs.output, runs.error) preserve ColumnTypeJSON in query
+// results.
+func (t *transpiler) resolveExprColumnType(start, end int, scope *hintScope) ColumnType {
+	for start < end && t.tokens[start].Kind == tokLParen && t.matchParen[start] == end-1 {
+		start++
+		end--
+	}
+	if start >= end {
+		return ColumnTypeUnknown
+	}
+	if end-start == 1 && (t.tokens[start].Kind == tokIdent || t.tokens[start].Kind == tokQuotedIdent) {
+		colName := strings.ToLower(t.tokens[start].Value)
+		for _, tbl := range scope.order {
+			if col, ok := tbl.column(colName); ok {
+				return col.colType
+			}
+		}
+		return ColumnTypeUnknown
+	}
+	if end-start == 3 &&
+		(t.tokens[start].Kind == tokIdent || t.tokens[start].Kind == tokQuotedIdent) &&
+		t.tokens[start+1].Kind == tokDot &&
+		(t.tokens[start+2].Kind == tokIdent || t.tokens[start+2].Kind == tokQuotedIdent) {
+		tblName := strings.ToLower(t.tokens[start].Value)
+		colName := strings.ToLower(t.tokens[start+2].Value)
+		if tbl, ok := scope.tables[tblName]; ok {
+			if col, ok := tbl.column(colName); ok {
+				return col.colType
+			}
+		}
+	}
+	return ColumnTypeUnknown
+}
+
+func checkNestingBudget(tokens []token, maxDepth int) error {
+	depth := 0
+	for _, tok := range tokens {
+		switch tok.Kind {
+		case tokLParen, tokLBracket:
+			depth++
+			if depth > maxDepth {
+				return &ValidationError{
+					Pos:     tok.Start,
+					End:     tok.End,
+					Code:    "query-too-complex",
+					Message: fmt.Sprintf("query exceeds maximum nesting depth of %d", maxDepth),
+				}
+			}
+		case tokRParen, tokRBracket:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 func renameLogicalTableColumns(tbl logicalTable, colNames []string) logicalTable {

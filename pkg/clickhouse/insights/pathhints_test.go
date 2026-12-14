@@ -1,6 +1,7 @@
 package insights
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -171,5 +172,46 @@ func TestPathHintPropagation(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, trMismatch.ColumnPathHints, 1)
 		require.Nil(t, trMismatch.ColumnPathHints[0], "HintRunID vs HintEventID mismatch must clear to HintNone")
+	})
+
+	t.Run("declared JSON column types preserved on projection and CTE", func(t *testing.T) {
+		tr, err := Transpile(`SELECT id, output, error, status FROM runs`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeString, ColumnTypeJSON, ColumnTypeJSON, ColumnTypeString}, tr.ColumnTypes)
+
+		trEvt, err := Transpile(`SELECT data, name FROM events`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeJSON, ColumnTypeString}, trEvt.ColumnTypes)
+
+		trCTE, err := Transpile(`WITH e AS (SELECT data FROM events) SELECT data FROM e`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeJSON}, trCTE.ColumnTypes)
+	})
+}
+
+func TestTranspileBudgets(t *testing.T) {
+	t.Run("rejects query exceeding maxQueryBytes", func(t *testing.T) {
+		huge := "SELECT '" + strings.Repeat("a", maxQueryBytes+1) + "' FROM runs"
+		_, err := Transpile(huge, testAccountID, testEnvID)
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		require.Equal(t, "query-too-large", ve.Code)
+	})
+
+	t.Run("rejects query exceeding maxQueryTokens", func(t *testing.T) {
+		// > 4096 tokens while staying well below 64 KiB.
+		exprs := strings.Repeat("1+", maxQueryTokens/2+10) + "1"
+		_, err := Transpile("SELECT "+exprs+" FROM runs", testAccountID, testEnvID)
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		require.Equal(t, "query-too-complex", ve.Code)
+	})
+
+	t.Run("rejects query exceeding maxNestingDepth", func(t *testing.T) {
+		nested := strings.Repeat("(", maxNestingDepth+2) + "1" + strings.Repeat(")", maxNestingDepth+2)
+		_, err := Transpile("SELECT "+nested+" FROM runs", testAccountID, testEnvID)
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		require.Equal(t, "query-too-complex", ve.Code)
 	})
 }

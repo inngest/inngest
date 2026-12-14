@@ -215,18 +215,32 @@ func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) []C
 	}
 
 	for i, ct := range colTypes {
-		var pathHints []PathHint
+		var (
+			pathHints []PathHint
+			declared  ColumnType
+		)
 		if hasWildcardTbl {
 			if col, ok := wildcardTbl.column(ct.Name()); ok {
 				pathHints = col.pathHints
+				declared = col.colType
 			}
-		} else if i < len(tr.ColumnPathHints) {
-			pathHints = tr.ColumnPathHints[i]
+		} else {
+			if i < len(tr.ColumnPathHints) {
+				pathHints = tr.ColumnPathHints[i]
+			}
+			if i < len(tr.ColumnTypes) {
+				declared = tr.ColumnTypes[i]
+			}
+		}
+
+		colType := ClickHouseToColumnType(ct.DatabaseTypeName())
+		if colType == ColumnTypeString && declared == ColumnTypeJSON {
+			colType = ColumnTypeJSON
 		}
 
 		columns[i] = Column{
 			Name:      ct.Name(),
-			Type:      ClickHouseToColumnType(ct.DatabaseTypeName()),
+			Type:      colType,
 			PathHints: pathHints,
 		}
 	}
