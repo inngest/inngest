@@ -3,6 +3,7 @@ import { RequestConfirmation } from '@/components/ComputeAccess/RequestConfirmat
 import { VerificationLayout } from '@/components/ComputeVerification/ComputeVerification';
 import BottomBar from '@/components/Layout/BottomBar';
 import TopBar from '@/components/Layout/TopBar';
+import useOnboardingWidget from '@/components/Onboarding/useOnboardingWidget';
 
 export const Route = createFileRoute('/_authed/compute/request-confirmation')({
   beforeLoad: () => {
@@ -18,14 +19,11 @@ const authed = getRouteApi('/_authed');
 
 function RequestPreview() {
   const { profile } = authed.useLoaderData();
+  const { showWidget } = useOnboardingWidget();
   return (
     <VerificationLayout
       header={
-        <TopBar
-          focused
-          profile={profile}
-          showOnboardingWidget={() => window.location.assign('/')}
-        >
+        <TopBar focused profile={profile} showOnboardingWidget={showWidget}>
           <span className="text-muted text-xs">
             Preview only · No request submitted
           </span>
