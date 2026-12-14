@@ -107,40 +107,31 @@ export function DeployToCloudPopover() {
         align="end"
         sideOffset={8}
         collisionPadding={12}
-        className="border-subtle text-muted w-[400px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg py-4 text-xs leading-[18px] shadow-lg"
+        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg p-4 text-xs leading-[18px] shadow-lg"
         aria-labelledby={titleID}
         aria-describedby={descriptionID}
       >
-        <div className="border-subtle space-y-[5px] border-b px-4 pb-3">
-          <h2 id={titleID} className="text-basis text-lg font-medium leading-6">
-            Move to cloud
+        <div className="space-y-2.5">
+          <h2
+            id={titleID}
+            className="text-basis text-xl font-normal leading-[18px]"
+          >
+            Deploy to Inngest Compute
           </h2>
-          <p id={descriptionID} className="text-[13px]">
-            Compute is available to select accounts.
+          <p id={descriptionID}>
+            Open your app folder and start Docker.{' '}
+            <Link
+              className="inline text-xs"
+              href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud#1-create-an-app"
+              onClick={() => track('setup_guide_clicked')}
+            >
+              Set up your Dockerfile and inngest.toml
+            </Link>
+            .
           </p>
-        </div>
-        <div className="space-y-2 px-4">
-          <div className="space-y-[5px]">
-            <h3 className="text-basis text-[13px] font-medium">
-              Deploy to Inngest Compute
-            </h3>
-            <p>
-              Open your app folder and start Docker.{' '}
-              <Link
-                className="inline text-xs"
-                href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud#1-create-an-app"
-                onClick={() => track('setup_guide_clicked')}
-              >
-                Set up your Dockerfile and inngest.toml
-              </Link>
-            </p>
-          </div>
           <Command onCopied={() => track('deploy_copied')} />
-          <p>Your app will appear in Apps on Inngest Cloud.</p>
-        </div>
-        <div className="border-subtle flex flex-col items-start gap-2 border-t px-4 pt-3">
           <p>
-            New to Inngest Cloud?{' '}
+            Your app will appear in Apps on Inngest Cloud. New to Inngest Cloud?{' '}
             <Link
               className="inline text-xs"
               href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
@@ -149,6 +140,8 @@ export function DeployToCloudPopover() {
               Sign up
             </Link>
           </p>
+        </div>
+        <div className="border-subtle border-t pt-3">
           <Link
             className="inline text-xs"
             href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"

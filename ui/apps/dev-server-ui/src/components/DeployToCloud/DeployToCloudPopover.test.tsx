@@ -47,18 +47,19 @@ afterEach(() => {
 
 it('shows only deploy and tracks successful copies and external links', async () => {
   expect(
-    screen.getByText('Compute is available to select accounts.'),
+    screen.getByRole('dialog', { name: 'Deploy to Inngest Compute' }),
   ).toBeTruthy();
   expect(screen.queryByText(/inngest-cli@latest login/)).toBeNull();
   expect(
-    screen.getByText('Your app will appear in Apps on Inngest Cloud.'),
+    screen.getByText(
+      /Your app will appear in Apps on Inngest Cloud\. New to Inngest Cloud\?/,
+    ),
   ).toBeTruthy();
   expect(
     screen
       .getByRole('link', { name: 'Set up your Dockerfile and inngest.toml' })
       .getAttribute('href'),
   ).toContain('ref=dev-server-move-to-cloud#1-create-an-app');
-  expect(screen.getByText(/New to Inngest Cloud/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Copy deploy command' }));
   await waitFor(() =>
     expect(trackEvent).toHaveBeenCalledWith(
