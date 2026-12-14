@@ -3,7 +3,7 @@ import { Link } from '@inngest/components/Link';
 
 export function ComputeSetupInstructions({
   track,
-  guideHref = 'https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-apps-empty-state#2-create-an-app',
+  guideHref = 'https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-apps-empty-state#1-create-an-app',
 }: {
   track: (action: string) => void;
   guideHref?: string;
@@ -11,20 +11,10 @@ export function ComputeSetupInstructions({
   return (
     <>
       <div>
-        <h3 className="text-base leading-6">1. Log in</h3>
+        <h3 className="text-base leading-6">Deploy your app</h3>
         <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
-          Choose only Production in the browser.
-        </p>
-        <CodeLine
-          variant="outlined"
-          code="npx inngest-cli@latest login --force"
-          onCopyClick={() => track('login_copy_clicked')}
-        />
-      </div>
-      <div>
-        <h3 className="text-base leading-6">2. Deploy your app</h3>
-        <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
-          Start Docker and open your app folder.{' '}
+          Start Docker, open your app folder, and run this command. The first
+          time, it opens your browser so you can log in.{' '}
           <Link
             className="inline-block"
             href={guideHref}
