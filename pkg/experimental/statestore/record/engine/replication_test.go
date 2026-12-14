@@ -3332,9 +3332,17 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 	if !re.NeedsCatchup() {
 		t.Fatalf("expected NeedsCatchup() == true after recovering from crash mid-install")
 	}
+	re.Unfence(2)
+	if !re.IsFenced() {
+		t.Fatal("reopened shard with install.inprogress accepted Unfence")
+	}
+	if _, err := extCreate(ctx, re, makeRepCreateState(ids[0], "before-reset")); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("Create before snapshot reset = %v, want ErrFenced", err)
+	}
 	re.ClearNeedsCatchup()
-	if re.NeedsCatchup() {
-		t.Fatalf("expected ClearNeedsCatchup() to clear flag")
+	re.Unfence(2)
+	if !re.NeedsCatchup() || !re.IsFenced() {
+		t.Fatal("ClearNeedsCatchup allowed writes before snapshot reset")
 	}
 
 	// Completing a full install clears NeedsCatchup and removes install.inprogress.
@@ -3346,6 +3354,10 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 	}
 	if re.NeedsCatchup() {
 		t.Fatalf("expected NeedsCatchup() == false after ResetFromColdSnapshot")
+	}
+	re.Unfence(2)
+	if _, err := extCreate(ctx, re, makeRepCreateState(ids[0], "after-reset")); err != nil {
+		t.Fatalf("Create after snapshot reset = %v", err)
 	}
 }
 
@@ -5306,4 +5318,191 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	}
 	defer snapB.Unpin()
 	installAndCheck(snapB, snapTerm2, snapLSN2, snapHash2, id2, "flushing-step")
+}
+
+func TestWipeColdAndAuxForInstall_FencesAndResistsConcurrentUnfence(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unfenced_call", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_760_700_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9901))
+		coldFS := sim.NewSimFS(sim.NewRand(9902))
+
+		eng, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(11),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(128),
+			engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+			engine.WithKeyTTL(24*time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("new engine: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		id1 := makeRepRunID(9901)
+		if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "wipe-unfenced-1")); err != nil {
+			t.Fatalf("initial CreateRecord: %v", err)
+		}
+		if eng.IsFenced() {
+			t.Fatalf("expected engine to start unfenced")
+		}
+
+		// Calling WipeColdAndAuxForInstall directly while unfenced must still
+		// latch NeedsCatchup and fence the shard against further writes.
+		if err := eng.WipeColdAndAuxForInstall(); err != nil {
+			t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+		}
+		if !eng.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup() == true after WipeColdAndAuxForInstall")
+		}
+		if !eng.IsFenced() {
+			t.Fatalf("expected IsFenced() == true after WipeColdAndAuxForInstall")
+		}
+
+		eng.Unfence(2)
+		eng.UnfenceFollower(2)
+		if !eng.IsFenced() || !eng.NeedsCatchup() {
+			t.Fatalf("Unfence/UnfenceFollower must not reopen shard after WipeColdAndAuxForInstall: fenced=%v needsCatchup=%v",
+				eng.IsFenced(), eng.NeedsCatchup())
+		}
+
+		id2 := makeRepRunID(9902)
+		if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "wipe-unfenced-2")); !errors.Is(err, engine.ErrFenced) {
+			t.Fatalf("CreateRecord after WipeColdAndAuxForInstall = %v, want ErrFenced", err)
+		}
+	})
+
+	for _, startFenced := range []bool{false, true} {
+		name := "concurrent_unfence_from_unfenced"
+		if startFenced {
+			name = "concurrent_unfence_from_fenced"
+		}
+		t.Run(name, func(t *testing.T) {
+			clk := sim.NewSimClock(time.Unix(1_760_700_100, 0))
+			seedBase := uint64(9910)
+			if startFenced {
+				seedBase = 9920
+			}
+			walFS := sim.NewSimFS(sim.NewRand(seedBase))
+			rawColdFS := sim.NewSimFS(sim.NewRand(seedBase + 1))
+			coldFS := &blockingColdFS{
+				FileStore: rawColdFS,
+				entered:   make(chan struct{}),
+				release:   make(chan struct{}),
+			}
+
+			eng, err := engine.New(
+				engine.WithClock(clk),
+				engine.WithShardID(12),
+				engine.WithArenaBytes(4<<20),
+				engine.WithMaxRuns(128),
+				engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+				engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+				engine.WithKeyTTL(24*time.Hour),
+			)
+			if err != nil {
+				t.Fatalf("new engine: %v", err)
+			}
+			defer func() { _ = eng.Close() }()
+
+			id1 := makeRepRunID(seedBase)
+			if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "wipe-race-1")); err != nil {
+				t.Fatalf("initial CreateRecord: %v", err)
+			}
+			if startFenced {
+				if _, _, _, err := eng.Fence(); err != nil {
+					t.Fatalf("Fence: %v", err)
+				}
+			}
+
+			// Pause WipeColdAndAuxForInstall inside WriteInstallMarker's Pwrite
+			// while concurrent Unfence and UnfenceFollower calls race against it.
+			coldFS.arm.Store(true)
+			wipeDone := make(chan error, 1)
+			go func() {
+				wipeDone <- eng.WipeColdAndAuxForInstall()
+			}()
+
+			select {
+			case <-coldFS.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("WipeColdAndAuxForInstall did not reach install marker write")
+			}
+
+			stopRace := make(chan struct{})
+			var unfenceAttempts atomic.Int64
+			var raceWG sync.WaitGroup
+			for g := 0; g < 2; g++ {
+				raceWG.Add(1)
+				isFollower := g == 1
+				go func() {
+					defer raceWG.Done()
+					term := uint64(2)
+					for {
+						select {
+						case <-stopRace:
+							return
+						default:
+						}
+						if isFollower {
+							eng.UnfenceFollower(term)
+						} else {
+							eng.Unfence(term)
+						}
+						term++
+						unfenceAttempts.Add(1)
+						runtime.Gosched()
+					}
+				}()
+			}
+
+			waitStart := time.Now()
+			for unfenceAttempts.Load() < 50 && time.Since(waitStart) < 2*time.Second {
+				runtime.Gosched()
+			}
+			close(coldFS.release)
+
+			select {
+			case err := <-wipeDone:
+				if err != nil {
+					close(stopRace)
+					raceWG.Wait()
+					t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				close(stopRace)
+				raceWG.Wait()
+				t.Fatalf("WipeColdAndAuxForInstall did not return after barrier release")
+			}
+
+			afterTarget := unfenceAttempts.Load() + 50
+			waitAfter := time.Now()
+			for unfenceAttempts.Load() < afterTarget && time.Since(waitAfter) < 2*time.Second {
+				runtime.Gosched()
+			}
+			close(stopRace)
+			raceWG.Wait()
+
+			if !eng.NeedsCatchup() {
+				t.Fatalf("expected NeedsCatchup() == true after concurrent Unfence race")
+			}
+			if !eng.IsFenced() {
+				t.Fatalf("expected IsFenced() == true after concurrent Unfence race")
+			}
+
+			eng.Unfence(999)
+			eng.UnfenceFollower(999)
+			if !eng.IsFenced() || !eng.NeedsCatchup() {
+				t.Fatalf("post-race Unfence reopened shard: fenced=%v needsCatchup=%v", eng.IsFenced(), eng.NeedsCatchup())
+			}
+
+			id2 := makeRepRunID(seedBase + 1)
+			if _, err := extCreate(ctx, eng, makeRepCreateState(id2, "wipe-race-2")); !errors.Is(err, engine.ErrFenced) {
+				t.Fatalf("CreateRecord after WipeColdAndAuxForInstall race = %v, want ErrFenced", err)
+			}
+		})
+	}
 }

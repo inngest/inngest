@@ -1937,6 +1937,7 @@ func (e *Engine) recoverFromDisk() error {
 		e.term.Store(0)
 		e.committedLSN.Store(0)
 		e.appliedLSN.Store(0)
+		e.fenced.Store(true)
 		e.needsCatchup.Store(true)
 		e.releaseSharedWALForCatchup()
 		return nil

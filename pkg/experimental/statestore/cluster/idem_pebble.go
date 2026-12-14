@@ -751,29 +751,7 @@ func (p *idemPebbleBackend) hasInstallMarker() (bool, error) {
 }
 
 func (p *idemPebbleBackend) writeInstallMarker() error {
-	parent := p.parentDir()
-	if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, parent); err != nil {
-		return fmt.Errorf("cluster: mkdir for idem install marker: %w", err)
-	}
-	f, err := p.fs.Create(p.markerPath(), vfs.WriteCategoryUnspecified)
-	if err != nil {
-		return fmt.Errorf("cluster: create idem install marker: %w", err)
-	}
-	if _, err := f.Write([]byte("inprogress\n")); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("cluster: write idem install marker: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("cluster: sync idem install marker: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("cluster: close idem install marker: %w", err)
-	}
-	if err := syncParentDir(p.fs, parent); err != nil {
-		return fmt.Errorf("cluster: sync parent dir for idem install marker: %w", err)
-	}
-	return nil
+	return writePebbleInstallMarker(p.fs, p.parentDir(), p.markerPath(), "idem")
 }
 
 func (p *idemPebbleBackend) removeInstallMarker() error {
@@ -1872,10 +1850,9 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 	walSt, _ := s.wal.ShardState(s.shardID)
 
 	if memLSN > walSt.DurableLSN {
-		if err := p.writeInstallMarker(); err != nil {
+		if err := s.beginSnapshotInstall(); err != nil {
 			return err
 		}
-		s.latchNeedsCatchupAndFence()
 		p.writeMu.Lock()
 		closeErr := p.closeDBLocked()
 		p.writeMu.Unlock()
@@ -1898,10 +1875,9 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 	ckpt := s.wal.Checkpoint(s.shardID)
 	if (hasRst && rst.LSN > 0 && memLSN < rst.LSN) ||
 		(ckpt > 1 && memLSN+1 < ckpt) {
-		if err := p.writeInstallMarker(); err != nil {
+		if err := s.beginSnapshotInstall(); err != nil {
 			return err
 		}
-		s.latchNeedsCatchupAndFence()
 		p.writeMu.Lock()
 		closeErr := p.closeDBLocked()
 		p.writeMu.Unlock()
@@ -2009,10 +1985,9 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 // Caller must hold reclaimMu and applyMu.
 func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64) error {
 	p := s.pebble
-	if err := p.writeInstallMarker(); err != nil {
+	if err := s.beginSnapshotInstall(); err != nil {
 		return err
 	}
-	s.latchNeedsCatchupAndFence()
 
 	// Build, populate, and flush the replacement Pebble DB BEFORE publishing
 	// p.db so concurrent readers never observe a half-populated database.

@@ -2342,7 +2342,7 @@ func (s *KVShard) SetFenced(fenced bool) {
 // was released can never serve as primary before full snapshot catchup.
 func (s *KVShard) Unfence(newTerm uint64) {
 	s.unfenceMu.Lock()
-	if s.needsCatchup.Load() {
+	if s.needsCatchup.Load() || s.installing.Load() {
 		s.unfenceMu.Unlock()
 		return
 	}
@@ -2358,7 +2358,7 @@ func (s *KVShard) Unfence(newTerm uint64) {
 // primary writes blocked until the next Unfence.
 func (s *KVShard) UnfenceFollower(newTerm uint64) {
 	s.unfenceMu.Lock()
-	if !s.fenced.Load() || s.needsCatchup.Load() {
+	if !s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
 		s.unfenceMu.Unlock()
 		return
 	}
@@ -2477,11 +2477,11 @@ func (s *KVShard) ensureWALRegistered() {
 	}
 }
 
-// EscalateStuckFenced transitions a fenced KVShard that is pinning the shared
-// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
-// shards. It durably persists install.inprogress BEFORE latching needsCatchup
-// or calling ForgetShard so a crash always reopens in NeedsCatchup. It returns
-// (true, nil) only on the actual false -> true transition into NeedsCatchup.
+// EscalateStuckFenced moves a fenced KVShard that pins the shared WAL into
+// NeedsCatchup, so the WAL segments that healthy shards no longer need can be
+// deleted.  it syncs install.inprogress before it sets needsCatchup or calls
+// ForgetShard, so a crash always reopens in NeedsCatchup.  it returns true only
+// when this call sets needsCatchup.
 func (s *KVShard) EscalateStuckFenced() (bool, error) {
 	if s.closed.Load() || s.closing.Load() {
 		return false, engine.ErrEngineClosed
@@ -2507,6 +2507,14 @@ func (s *KVShard) EscalateStuckFenced() (bool, error) {
 		return false, nil
 	}
 	if err := s.backend.WriteInstallMarker(); err != nil {
+		if errors.Is(err, engine.ErrInstallMarkerIndeterminate) && !s.closed.Load() && !s.closing.Load() {
+			// a failed stat or cleanup leaves it unknown whether
+			// install.inprogress is on disk.  needsCatchup makes Unfence and
+			// UnfenceFollower refuse to serve, because the next open wipes
+			// local state when the marker is on disk.  ForgetShard is not
+			// called, so the shared WAL keeps the records of this shard.
+			s.needsCatchup.Store(true)
+		}
 		s.unfenceMu.Unlock()
 		return false, err
 	}
@@ -2931,11 +2939,20 @@ func (s *KVShard) WipeForInstall() error {
 	defer s.resumeApply()
 
 	if err := s.backend.WriteInstallMarker(); err != nil {
+		if errors.Is(err, engine.ErrInstallMarkerIndeterminate) {
+			s.unfenceMu.Lock()
+			s.needsCatchup.Store(true)
+			s.fenced.Store(true)
+			s.unfenceMu.Unlock()
+		}
 		return err
 	}
-	s.resetGen.Add(1)
+	s.unfenceMu.Lock()
 	s.needsCatchup.Store(true)
+	s.fenced.Store(true)
 	s.installing.Store(true)
+	s.unfenceMu.Unlock()
+	s.resetGen.Add(1)
 
 	s.applyStateMu.Lock()
 	oldEng := s.eng

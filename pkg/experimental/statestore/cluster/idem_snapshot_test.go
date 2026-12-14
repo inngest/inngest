@@ -606,6 +606,9 @@ func TestIdemStoreRestoreCrashAndTransientReadNeverSilentlyWipesKeys(t *testing.
 		f, coord := openIdemFollower(t, clk, walFS, crashFS)
 		err = f.Restore(blob, pTerm, pLSN, pHash)
 		require.Error(t, err)
+		require.True(t, f.NeedsCatchup())
+		f.Unfence(pTerm)
+		require.True(t, f.IsFenced())
 		_ = f.Close()
 		_ = coord.Close()
 

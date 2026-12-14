@@ -7,11 +7,13 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
@@ -1228,6 +1230,443 @@ func TestUncommittedReturnLocalWALSyncError(t *testing.T) {
 			t.Fatalf("LoadItemsByID(w1) = (%v, %v), want \"v1\"", items, err)
 		}
 	})
+
+	t.Run("local_wal_fence_during_sync_unblocks_after_unfence", func(t *testing.T) {
+		ctx := context.Background()
+		gfs := newGatedSyncFS(sim.NewSimFS(sim.NewRand(9417)))
+		eng, err := New(
+			WithWALStore(gfs, wal.WithPerShardLSN(true), wal.WithSegmentBytes(256<<10)),
+			WithWALDelay(0),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(128),
+			WithShardID(1),
+			WithKeyTTL(24*time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		id := makeFenceTestRunID(9418)
+		if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id, "local-fence")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+		if eng.CommittedLSN() != 1 || eng.DurableLSN() != 1 {
+			t.Fatalf("pre-fence watermarks: C=%d D=%d, want 1/1", eng.CommittedLSN(), eng.DurableLSN())
+		}
+
+		// Pause the next WAL Fdatasync so Fence() runs while WaitDurable is in flight.
+		entered, release := gfs.armNextSync(nil)
+		defer release()
+
+		appendDone := make(chan error, 1)
+		go func() {
+			_, aErr := engAppendItem(ctx, eng, id, "w1", []byte(`"v1"`), 0)
+			appendDone <- aErr
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for AppendItem WAL Fdatasync")
+		}
+
+		fenceDone := make(chan error, 1)
+		go func() {
+			_, _, _, fErr := eng.Fence()
+			fenceDone <- fErr
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for !eng.IsFenced() {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Fence() to set fenced=true")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Let Fdatasync succeed while fenced: WaitDurable succeeds (D=2),
+		// finishWAL sees fenced=true and returns ErrMutationOutcomeUnknown(ErrFenced)
+		// without advancing C past 1.
+		release()
+
+		select {
+		case fErr := <-fenceDone:
+			if fErr != nil {
+				t.Fatalf("Fence: %v", fErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Fence()")
+		}
+		select {
+		case aErr := <-appendDone:
+			if !errors.Is(aErr, ErrMutationOutcomeUnknown) || !errors.Is(aErr, ErrFenced) {
+				t.Fatalf("AppendItem during fence = %v, want ErrMutationOutcomeUnknown + ErrFenced", aErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for AppendItem")
+		}
+		if eng.DurableLSN() != 2 || eng.CommittedLSN() != 1 {
+			t.Fatalf("post-fence watermarks: C=%d D=%d, want C=1 D=2", eng.CommittedLSN(), eng.DurableLSN())
+		}
+
+		// Unfence must reconcile local-only committedLSN up to durableLSN (2)
+		// so subsequent reads and duplicate retries unblock immediately.
+		eng.Unfence(1)
+		if eng.CommittedLSN() != 2 {
+			t.Fatalf("post-unfence CommittedLSN = %d, want 2", eng.CommittedLSN())
+		}
+
+		readCtx, readCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer readCancel()
+		items, err := eng.LoadItemsByID(readCtx, id, []string{"w1"})
+		if err != nil || string(items["w1"]) != `"v1"` {
+			t.Fatalf("LoadItemsByID after Unfence = (%v, %v), want w1=\"v1\"", items, err)
+		}
+
+		retryCtx, retryCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer retryCancel()
+		if _, err := engAppendItem(retryCtx, eng, id, "w1", []byte(`"v1"`), 0); !errors.Is(err, record.ErrIdempotentItem) {
+			t.Fatalf("duplicate retry after Unfence = %v, want ErrIdempotentItem", err)
+		}
+	})
+
+	t.Run("replicated_commit_tracking_unfence_preserves_quorum", func(t *testing.T) {
+		ctx := context.Background()
+		m := newMarkerTestEngine(t, 9419)
+		id := makeFenceTestRunID(9419)
+		if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "rep-fence")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+		// Stage an uncommitted write (D=2, C=1) on a commit-tracked engine.
+		m.commit.Store(false)
+		_, err := engAppendItem(ctx, m.eng, id, "w1", []byte(`"v1"`), 0)
+		requireOutcomeUnknown(t, "AppendItem", err)
+		if m.eng.DurableLSN() != 2 || m.eng.CommittedLSN() != 1 {
+			t.Fatalf("before fence: C=%d D=%d, want C=1 D=2", m.eng.CommittedLSN(), m.eng.DurableLSN())
+		}
+		if _, _, _, err := m.eng.Fence(); err != nil {
+			t.Fatalf("Fence: %v", err)
+		}
+		m.eng.Unfence(2)
+		if m.eng.CommittedLSN() != 1 {
+			t.Fatalf("replicated Unfence wrongly advanced CommittedLSN to %d, want 1", m.eng.CommittedLSN())
+		}
+	})
+
+	t.Run("local_wal_halt_wakes_parked_commit_waiter", func(t *testing.T) {
+		ctx := context.Background()
+		gfs := newGatedSyncFS(sim.NewSimFS(sim.NewRand(9422)))
+		eng, err := New(
+			WithWALStore(gfs, wal.WithPerShardLSN(true), wal.WithSegmentBytes(256<<10)),
+			WithWALDelay(0),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(128),
+			WithShardID(1),
+			WithKeyTTL(24*time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		id := makeFenceTestRunID(9423)
+		if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id, "local-halt-wake")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+
+		// Gate the next Fdatasync and make it fail when released, halting the WAL.
+		entered, release := gfs.armNextSync(sim.ErrInjectedIO)
+		defer release()
+
+		appendDone := make(chan error, 1)
+		go func() {
+			_, aErr := engAppendItem(ctx, eng, id, "w1", []byte(`"v1"`), 0)
+			appendDone <- aErr
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for AppendItem WAL Fdatasync")
+		}
+
+		// Park a reader on waitCommittedLSN BEFORE the WAL halts so it blocks on
+		// commitWaitCh and depends on finishWAL's broadcastCommitWaiters().
+		readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer readCancel()
+		readDone := make(chan error, 1)
+		go func() {
+			_, rErr := eng.LoadItemsByID(readCtx, id, []string{"w1"})
+			readDone <- rErr
+		}()
+
+		parkDeadline := time.Now().Add(2 * time.Second)
+		for {
+			eng.commitWaitMu.Lock()
+			parked := eng.commitWaitCh != nil
+			eng.commitWaitMu.Unlock()
+			if parked {
+				break
+			}
+			select {
+			case rErr := <-readDone:
+				t.Fatalf("reader returned early (%v) before WAL sync failed", rErr)
+			default:
+			}
+			if time.Now().After(parkDeadline) {
+				t.Fatal("timed out waiting for reader to park in waitCommittedLSN")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Fail the gated sync: finishWAL must broadcastCommitWaiters() and wake
+		// the parked reader immediately with wal.ErrWALHalted.
+		release()
+
+		select {
+		case aErr := <-appendDone:
+			if !errors.Is(aErr, ErrMutationOutcomeUnknown) || !errors.Is(aErr, wal.ErrWALHalted) {
+				t.Fatalf("AppendItem err = %v, want ErrMutationOutcomeUnknown + wal.ErrWALHalted", aErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for AppendItem after WAL halt")
+		}
+
+		select {
+		case rErr := <-readDone:
+			if !errors.Is(rErr, wal.ErrWALHalted) {
+				t.Fatalf("parked reader woke with %v, want wal.ErrWALHalted", rErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("parked commit waiter did not wake after local WAL halt (missing broadcastCommitWaiters?)")
+		}
+	})
+}
+
+// TestWALHaltWakesCommitWaiterFromObserverPaths parks a reader on an
+// uncommitted LSN and then halts the WAL inside a MutationObserver.  the
+// reader must wake with wal.ErrWALHalted on each observer path, and it must
+// not wait for the observer to return or for its own context deadline.
+func TestWALHaltWakesCommitWaiterFromObserverPaths(t *testing.T) {
+	type observerMode int
+	const (
+		// the observer halts the WAL with FlushSync and returns an error.  it
+		// never calls waitWAL.
+		modeObserverError observerMode = iota
+		// the observer calls waitWAL, which fails, and returns only after the
+		// test sees the reader wake.
+		modeWaitLocalError
+	)
+	for _, tc := range []struct {
+		name string
+		mode observerMode
+	}{
+		{
+			name: "observer_error",
+			mode: modeObserverError,
+		},
+		{
+			name: "wait_local_error",
+			mode: modeWaitLocalError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			gfs := newGatedSyncFS(sim.NewSimFS(sim.NewRand(9431 + uint64(tc.mode))))
+			var (
+				eng         *Engine
+				armed       sync.Mutex
+				halt        bool
+				waitDone    = make(chan error, 1)
+				observerEnd = make(chan struct{})
+				endOnce     sync.Once
+			)
+			// endObserver lets a blocked observer return.  the deferred call
+			// runs before eng.Close, which waits for the append in the observer.
+			endObserver := func() {
+				endOnce.Do(func() { close(observerEnd) })
+			}
+			obs := func(rec wal.Record, waitWAL func() error) error {
+				armed.Lock()
+				h := halt
+				armed.Unlock()
+				if !h {
+					if err := waitWAL(); err != nil {
+						return err
+					}
+					eng.SetCommittedLSN(rec.LSN)
+					return nil
+				}
+				if tc.mode == modeObserverError {
+					if err := eng.wal.FlushSync(); err == nil {
+						return errors.New("FlushSync returned nil after an injected sync error")
+					}
+					return errors.New("replication failed after the WAL halted")
+				}
+				werr := waitWAL()
+				waitDone <- werr
+				<-observerEnd
+				return werr
+			}
+			var err error
+			eng, err = New(
+				WithWALStore(gfs, wal.WithPerShardLSN(true), wal.WithSegmentBytes(256<<10)),
+				WithWALDelay(0),
+				WithArenaBytes(8<<20),
+				WithMaxRuns(128),
+				WithShardID(1),
+				WithKeyTTL(24*time.Hour),
+				WithMutationObserver(obs),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = eng.Close() }()
+			defer endObserver()
+
+			id := makeFenceTestRunID(9432 + uint64(tc.mode))
+			if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id, "observer-halt-wake")); err != nil {
+				t.Fatalf("CreateRecord: %v", err)
+			}
+
+			entered, release := gfs.armNextSync(sim.ErrInjectedIO)
+			defer release()
+			armed.Lock()
+			halt = true
+			armed.Unlock()
+
+			appendDone := make(chan error, 1)
+			go func() {
+				_, aErr := engAppendItem(ctx, eng, id, "w1", []byte(`"v1"`), 0)
+				appendDone <- aErr
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the WAL Fdatasync of the append")
+			}
+
+			readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer readCancel()
+			readDone := make(chan error, 1)
+			go func() {
+				_, rErr := eng.LoadItemsByID(readCtx, id, []string{"w1"})
+				readDone <- rErr
+			}()
+			parkDeadline := time.Now().Add(5 * time.Second)
+			for {
+				eng.commitWaitMu.Lock()
+				parked := eng.commitWaitCh != nil
+				eng.commitWaitMu.Unlock()
+				if parked {
+					break
+				}
+				select {
+				case rErr := <-readDone:
+					t.Fatalf("reader returned (%v) before the WAL halted", rErr)
+				default:
+				}
+				if time.Now().After(parkDeadline) {
+					t.Fatal("timed out waiting for the reader to park in waitCommittedLSN")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			release()
+
+			if tc.mode == modeWaitLocalError {
+				select {
+				case werr := <-waitDone:
+					if !errors.Is(werr, wal.ErrWALHalted) {
+						t.Fatalf("waitWAL err = %v, want wal.ErrWALHalted", werr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for waitWAL to fail")
+				}
+			}
+			select {
+			case rErr := <-readDone:
+				if !errors.Is(rErr, wal.ErrWALHalted) {
+					t.Fatalf("parked reader woke with %v, want wal.ErrWALHalted", rErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("parked commit waiter did not wake after the WAL halted")
+			}
+			endObserver()
+
+			select {
+			case aErr := <-appendDone:
+				if !errors.Is(aErr, ErrMutationOutcomeUnknown) {
+					t.Fatalf("AppendItem err = %v, want ErrMutationOutcomeUnknown", aErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for AppendItem after the WAL halted")
+			}
+		})
+	}
+}
+
+type gatedSyncFS struct {
+	sys.FileStore
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+	failErr error
+}
+
+func newGatedSyncFS(inner sys.FileStore) *gatedSyncFS {
+	return &gatedSyncFS{FileStore: inner}
+}
+
+func (g *gatedSyncFS) armNextSync(failErr error) (entered <-chan struct{}, release func()) {
+	ent := make(chan struct{})
+	rel := make(chan struct{})
+	g.mu.Lock()
+	g.armed = true
+	g.entered = ent
+	g.release = rel
+	g.failErr = failErr
+	g.mu.Unlock()
+	var once sync.Once
+	return ent, func() { once.Do(func() { close(rel) }) }
+}
+
+func (g *gatedSyncFS) Open(name string) (sys.File, error) {
+	f, err := g.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedSyncFile{File: f, fs: g}, nil
+}
+
+type gatedSyncFile struct {
+	sys.File
+	fs *gatedSyncFS
+}
+
+func (f *gatedSyncFile) Fdatasync() error {
+	f.fs.mu.Lock()
+	armed := f.fs.armed
+	var entered, release chan struct{}
+	var failErr error
+	if armed {
+		f.fs.armed = false
+		entered = f.fs.entered
+		release = f.fs.release
+		failErr = f.fs.failErr
+	}
+	f.fs.mu.Unlock()
+
+	if armed {
+		close(entered)
+		<-release
+		if failErr != nil {
+			return failErr
+		}
+	}
+	return f.File.Fdatasync()
 }
 
 func TestUncommittedReturnPutSubRecordUint16Cap(t *testing.T) {

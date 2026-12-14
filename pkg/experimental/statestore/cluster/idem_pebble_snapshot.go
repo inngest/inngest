@@ -358,10 +358,9 @@ func (a idemPebbleFileSnap) WipeForInstall() error {
 	s.stageMu.Lock()
 	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 
-	if err := p.writeInstallMarker(); err != nil {
+	if err := s.beginSnapshotInstall(); err != nil {
 		return err
 	}
-	s.latchNeedsCatchupAndFence()
 	p.installing.Store(true)
 
 	p.writeMu.Lock()

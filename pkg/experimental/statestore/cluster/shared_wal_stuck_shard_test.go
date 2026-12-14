@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,9 @@ const (
 	stuckMarkerWriteFault
 	stuckMarkerSyncFault
 	stuckMarkerDirFault
+	stuckMarkerDirAndRemoveFault
+	stuckMarkerListFault
+	stuckMarkerReopenFault
 )
 
 var errStuckNodeMarkerFault = errors.New("injected install marker fault")
@@ -83,6 +87,14 @@ type stuckMarkerFS struct {
 }
 
 func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if fs.d.markerFault.Load() == stuckMarkerReopenFault && strings.HasSuffix(name, ".install.inprogress") {
+		// pebble removes an existing file before it retries Create.  if the
+		// retry fails the next process cannot see the install marker.
+		if err := fs.FS.Remove(name); err != nil {
+			return nil, err
+		}
+		return nil, syscall.ENOSPC
+	}
 	f, err := fs.FS.Create(name, category)
 	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
 		return f, err
@@ -93,10 +105,21 @@ func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs
 	}, nil
 }
 
+func (fs stuckMarkerFS) OpenReadWrite(name string, category vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	if fs.d.markerFault.Load() == stuckMarkerReopenFault && strings.HasSuffix(name, ".install.inprogress") {
+		return nil, syscall.ENOSPC
+	}
+	f, err := fs.FS.OpenReadWrite(name, category, opts...)
+	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
+		return f, err
+	}
+	return stuckMarkerFile{File: f, d: fs.d}, nil
+}
+
 // OpenDir reports a missing directory for a directory with an install marker
 // file in it, so the sync of that directory fails.
 func (fs stuckMarkerFS) OpenDir(name string) (vfs.File, error) {
-	if fs.d.markerFault.Load() == stuckMarkerDirFault {
+	if fault := fs.d.markerFault.Load(); fault == stuckMarkerDirFault || fault == stuckMarkerDirAndRemoveFault {
 		names, _ := fs.FS.List(name)
 		for _, n := range names {
 			if strings.HasSuffix(n, ".install.inprogress") {
@@ -105,6 +128,20 @@ func (fs stuckMarkerFS) OpenDir(name string) (vfs.File, error) {
 		}
 	}
 	return fs.FS.OpenDir(name)
+}
+
+func (fs stuckMarkerFS) Remove(name string) error {
+	if fs.d.markerFault.Load() == stuckMarkerDirAndRemoveFault && strings.HasSuffix(name, ".install.inprogress") {
+		return errStuckNodeMarkerFault
+	}
+	return fs.FS.Remove(name)
+}
+
+func (fs stuckMarkerFS) Stat(name string) (vfs.FileInfo, error) {
+	if fs.d.markerFault.Load() == stuckMarkerListFault && strings.HasSuffix(name, ".install.inprogress") {
+		return nil, errStuckNodeMarkerFault
+	}
+	return fs.FS.Stat(name)
 }
 
 type stuckMarkerFile struct {
@@ -145,7 +182,7 @@ func (fs stuckMarkerFileStore) Open(name string) (sys.File, error) {
 }
 
 func (fs stuckMarkerFileStore) SyncDir() error {
-	if fs.d.markerFault.Load() == stuckMarkerDirFault {
+	if fault := fs.d.markerFault.Load(); fault == stuckMarkerDirFault || fault == stuckMarkerDirAndRemoveFault {
 		names, _ := fs.FileStore.List()
 		for _, n := range names {
 			if strings.HasSuffix(n, "install.inprogress") {
@@ -154,6 +191,20 @@ func (fs stuckMarkerFileStore) SyncDir() error {
 		}
 	}
 	return fs.FileStore.SyncDir()
+}
+
+func (fs stuckMarkerFileStore) Remove(name string) error {
+	if fs.d.markerFault.Load() == stuckMarkerDirAndRemoveFault && strings.HasSuffix(name, "install.inprogress") {
+		return errStuckNodeMarkerFault
+	}
+	return fs.FileStore.Remove(name)
+}
+
+func (fs stuckMarkerFileStore) List() ([]string, error) {
+	if fs.d.markerFault.Load() == stuckMarkerListFault {
+		return nil, errStuckNodeMarkerFault
+	}
+	return fs.FileStore.List()
 }
 
 type stuckMarkerSysFile struct {
@@ -2772,6 +2823,29 @@ func (f *blockingMarkerSysFile) Pwrite(p []byte, off int64) (int, error) {
 	return f.File.Pwrite(p, off)
 }
 
+// cleanupQueueShardWithin closes qs at test cleanup and fails the test when
+// the close takes longer than d.  after a test failure it closes the engine
+// shard first.  this ends an Unfence call that a broken escalate path leaves
+// in a loop, so QueueShard.Close can lock resyncMu and the test fails fast.
+func cleanupQueueShardWithin(t *testing.T, qs *QueueShard, d time.Duration) {
+	t.Helper()
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if t.Failed() {
+				_ = qs.Shard().Close()
+			}
+			_ = qs.Close()
+		}()
+		select {
+		case <-done:
+		case <-time.After(d):
+			t.Errorf("QueueShard.Close did not return within %v", d)
+		}
+	})
+}
+
 // TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence verifies:
 //  1. A failed EscalateStuckFenced racing with concurrent Unfence or
 //     UnfenceFollower does NOT drop the unfence: Unfence/UnfenceFollower waits
@@ -2823,9 +2897,15 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 				DeferApply:     true,
 			})
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = qs.Close() })
+			cleanupQueueShardWithin(t, qs, 10*time.Second)
 
 			escDone := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseMarker := func() {
+				releaseOnce.Do(func() { close(blockFS.release) })
+			}
+			defer releaseMarker()
+
 			var escalated bool
 			var escErr error
 			go func() {
@@ -2833,7 +2913,11 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 				escalated, escErr = qs.EscalateStuckFenced()
 			}()
 
-			<-blockFS.entered
+			select {
+			case <-blockFS.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for EscalateStuckFenced to enter marker write")
+			}
 
 			unfenceDone := make(chan struct{})
 			go func() {
@@ -2849,13 +2933,26 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			// than returning early and dropping the unfence.
 			select {
 			case <-unfenceDone:
+				releaseMarker()
+				select {
+				case <-escDone:
+				case <-time.After(5 * time.Second):
+				}
 				t.Fatal("Unfence returned early while EscalateStuckFenced was still in flight")
 			case <-time.After(15 * time.Millisecond):
 			}
 
-			close(blockFS.release)
-			<-escDone
-			<-unfenceDone
+			releaseMarker()
+			select {
+			case <-escDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for EscalateStuckFenced to finish")
+			}
+			select {
+			case <-unfenceDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Unfence to finish")
+			}
 
 			require.False(t, escalated, "failed marker write must not escalate")
 			require.ErrorIs(t, escErr, errStuckNodeMarkerFault)
@@ -2863,6 +2960,113 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			require.False(t, qs.IsFenced(), "concurrent Unfence must not be lost after failed EscalateStuckFenced")
 			require.False(t, coldStore.HasInstallMarker(), "failed marker write must not leave install.inprogress behind")
 			require.False(t, w.IsShardForgotten(shardID), "failed escalation must not forget shard in wal.ckpt")
+		})
+	}
+
+	// Verify the converse: when an in-flight EscalateStuckFenced SUCCEEDS, a
+	// concurrent Unfence / UnfenceFollower waiting in waitEscalationLocked MUST
+	// re-check needsCatchup and remain fenced rather than clearing fenced=false.
+	for _, tc := range []struct {
+		name     string
+		follower bool
+	}{
+		{name: "succeeding_escalation_blocks_unfence_primary", follower: false},
+		{name: "succeeding_escalation_blocks_unfence_follower", follower: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 2, 0, 0, time.UTC))
+			rng := sim.NewRand(9403)
+			const shardID = uint32(13)
+			walFS := sim.NewSimFS(rng.Derive("wal"))
+			rawColdFS := sim.NewSimFS(rng.Derive("cold"))
+			blockFS := &blockingMarkerFileStore{
+				FileStore: rawColdFS,
+				entered:   make(chan struct{}),
+				release:   make(chan struct{}),
+			}
+
+			w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			coldStore, err := coldqueue.Open(coldqueue.Options{FS: blockFS, Clock: clk, SyncIO: true})
+			require.NoError(t, err)
+
+			qs, err := OpenQueueShard(QueueShardConfig{
+				ShardID:        shardID,
+				VShard:         coldqueue.VShardID(shardID),
+				Clock:          clk,
+				WALCoord:       walCoord,
+				WAL:            w,
+				ColdStore:      coldStore,
+				ColdIndex:      queueengine.NewMemColdIndex(),
+				StartFenced:    true,
+				CommitTracking: true,
+				DeferApply:     true,
+			})
+			require.NoError(t, err)
+			cleanupQueueShardWithin(t, qs, 10*time.Second)
+
+			var releaseOnce sync.Once
+			releaseMarker := func() {
+				releaseOnce.Do(func() { close(blockFS.release) })
+			}
+			defer releaseMarker()
+
+			escDone := make(chan struct{})
+			var escalated bool
+			var escErr error
+			go func() {
+				defer close(escDone)
+				escalated, escErr = qs.EscalateStuckFenced()
+			}()
+
+			select {
+			case <-blockFS.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for EscalateStuckFenced to enter marker write")
+			}
+
+			unfenceDone := make(chan struct{})
+			go func() {
+				defer close(unfenceDone)
+				if tc.follower {
+					qs.UnfenceFollower(2)
+				} else {
+					qs.Unfence(2)
+				}
+			}()
+
+			select {
+			case <-unfenceDone:
+				releaseMarker()
+				select {
+				case <-escDone:
+				case <-time.After(5 * time.Second):
+				}
+				t.Fatal("Unfence returned early while succeeding EscalateStuckFenced was still in flight")
+			case <-time.After(15 * time.Millisecond):
+			}
+
+			releaseMarker()
+			select {
+			case <-escDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for EscalateStuckFenced to finish")
+			}
+			select {
+			case <-unfenceDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for Unfence to finish")
+			}
+
+			require.NoError(t, escErr)
+			require.True(t, escalated, "marker write succeeded so escalation must succeed")
+			require.True(t, qs.NeedsCatchup(), "escalated shard must remain in NeedsCatchup")
+			require.True(t, qs.IsFenced(), "concurrent Unfence/UnfenceFollower must re-check needsCatchup after waitEscalationLocked and stay fenced")
+			require.True(t, coldStore.HasInstallMarker())
+			require.True(t, w.IsShardForgotten(shardID))
 		})
 	}
 
@@ -2899,7 +3103,13 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			DeferApply:     true,
 		})
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = qs.Close() })
+		cleanupQueueShardWithin(t, qs, 10*time.Second)
+
+		var releaseOnce sync.Once
+		releaseMarker := func() {
+			releaseOnce.Do(func() { close(blockFS.release) })
+		}
+		defer releaseMarker()
 
 		escDone := make(chan struct{})
 		var escalated bool
@@ -2909,7 +3119,11 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			escalated, escErr = qs.EscalateStuckFenced()
 		}()
 
-		<-blockFS.entered
+		select {
+		case <-blockFS.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for EscalateStuckFenced to enter marker write")
+		}
 
 		barrierDone := make(chan error, 1)
 		go func() {
@@ -2919,13 +3133,27 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 
 		select {
 		case bErr := <-barrierDone:
+			releaseMarker()
+			select {
+			case <-escDone:
+			case <-time.After(5 * time.Second):
+			}
 			t.Fatalf("AppendTermBarrier returned early (%v) while escalation was in flight", bErr)
 		case <-time.After(15 * time.Millisecond):
 		}
 
-		close(blockFS.release)
-		<-escDone
-		bErr := <-barrierDone
+		releaseMarker()
+		select {
+		case <-escDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for EscalateStuckFenced to finish")
+		}
+		var bErr error
+		select {
+		case bErr = <-barrierDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for AppendTermBarrier to finish")
+		}
 
 		require.NoError(t, escErr)
 		require.True(t, escalated, "escalation must succeed when marker write succeeds")
@@ -3166,6 +3394,369 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 	})
 }
 
+func TestNodeSharedWALPebbleReinstallKeepsMarkerAfterWALRelease(t *testing.T) {
+	for _, kind := range []ShardKind{ShardKindKV, ShardKindIdem} {
+		t.Run(kind.String(), func(t *testing.T) {
+			n := newStuckWALNode(t, 9435)
+			sid := n.kvs[0]
+			escalate := n.node.KVShard(sid).EscalateStuckFenced
+			hasMarker := n.node.KVShard(sid).backend.HasInstallMarker
+			if kind == ShardKindIdem {
+				sid = n.idems[0]
+				escalate = n.node.IdemStore(sid).EscalateStuckFenced
+				hasMarker = n.node.IdemStore(sid).pebble.hasInstallMarker
+			}
+			require.NoError(t, n.writeShard(sid, false))
+			ms := n.mounted(sid)
+			_, _, _, err := ms.mountedStore().Fence()
+			require.NoError(t, err)
+			ok, err := escalate()
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.True(t, n.wal().IsShardForgotten(sid))
+
+			n.disks.markerFault.Store(stuckMarkerReopenFault)
+			err = ms.snap.WipeForInstall()
+			require.ErrorIs(t, err, syscall.ENOSPC)
+			require.ErrorIs(t, err, engine.ErrInstallMarkerIndeterminate)
+			require.True(t, ms.snap.NeedsCatchup())
+			require.True(t, n.wal().IsShardForgotten(sid))
+			marked, err := hasMarker()
+			require.NoError(t, err)
+			require.True(t, marked)
+
+			// a process restart keeps an unsynced unlink visible.  a power
+			// loss can restore the old directory and hide the error.
+			n.disks.markerFault.Store(stuckMarkerNoFault)
+			require.NoError(t, n.node.Close())
+			n.node = nil
+			n.open(sid)
+			require.True(t, n.mounted(sid).snap.NeedsCatchup())
+			require.True(t, n.mounted(sid).mountedStore().IsFenced())
+		})
+	}
+}
+
+func TestNodeSharedWALCompoundMarkerCleanupFailureStaysFenced(t *testing.T) {
+	testIndeterminateInstallMarker(t, false)
+}
+
+func TestNodeSharedWALSnapshotMarkerCleanupFailureStaysFenced(t *testing.T) {
+	testIndeterminateInstallMarker(t, true)
+}
+
+func testIndeterminateInstallMarker(t *testing.T, install bool) {
+	markerError := func(t *testing.T, escalate func() (bool, error), wipe func() error) error {
+		t.Helper()
+		if install {
+			return wipe()
+		}
+		escalated, err := escalate()
+		require.False(t, escalated)
+		return err
+	}
+	faultCases := []struct {
+		name  string
+		fault int32
+	}{
+		{name: "dir_sync_and_remove_fail", fault: stuckMarkerDirAndRemoveFault},
+		{name: "pre_open_list_or_stat_fail", fault: stuckMarkerListFault},
+	}
+
+	for _, fc := range faultCases {
+		t.Run("queue/"+fc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 30, 0, 0, time.UTC))
+			rng := sim.NewRand(9431)
+			const shardID = uint32(41)
+			disks := newStuckNodeDisks(rng, []uint32{shardID})
+			coldFS, _, _, err := disks.shardFiles(shardID, ShardKindQueue)
+			require.NoError(t, err)
+
+			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			coldStore, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+			require.NoError(t, err)
+
+			qs, err := OpenQueueShard(QueueShardConfig{
+				ShardID:   shardID,
+				VShard:    coldqueue.VShardID(shardID),
+				Clock:     clk,
+				WALCoord:  walCoord,
+				WAL:       w,
+				ColdStore: coldStore,
+				ColdIndex: queueengine.NewMemColdIndex(),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = qs.Close() })
+
+			ptr := stqueue.PointerKey{
+				Scope:     stqueue.ScopePath{L1: [16]byte{4}, L2: [16]byte{1}},
+				BucketVer: 1,
+				BucketID:  41,
+				KeyHash:   41,
+			}
+			require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
+				_, enqErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  []byte("item-1"),
+					GroupID: [16]byte{1},
+					AtMS:    clk.NowMS(),
+					Payload: []byte("payload-1"),
+				})
+				return enqErr
+			}))
+			_, _, _, err = qs.Fence()
+			require.NoError(t, err)
+
+			disks.markerFault.Store(fc.fault)
+			markerErr := markerError(t, qs.EscalateStuckFenced, qs.WipeForInstall)
+			require.ErrorIs(t, markerErr, coldqueue.ErrInstallMarkerIndeterminate)
+			require.True(t, qs.IsFenced())
+			require.True(t, qs.NeedsCatchup())
+			require.True(t, coldStore.NeedsCatchup())
+			require.False(t, w.IsShardForgotten(shardID), "indeterminate marker failure must keep shared WAL pinned")
+
+			disks.markerFault.Store(stuckMarkerNoFault)
+			if fc.fault == stuckMarkerDirAndRemoveFault {
+				require.True(t, coldStore.HasInstallMarker(), "failed remove must leave install.inprogress on disk")
+			}
+
+			// Clearing the disk fault must NOT allow Unfence/UnfenceFollower or serving writes.
+			qs.Unfence(2)
+			require.True(t, qs.IsFenced(), "queue shard must refuse Unfence while indeterminate marker latch is active")
+			qs.UnfenceFollower(2)
+			require.True(t, qs.IsFenced(), "queue shard must refuse UnfenceFollower while indeterminate marker latch is active")
+			require.ErrorIs(t, qs.WithTable(func(*queueengine.Table) error { return nil }), stqueue.ErrFenced)
+			_, barrierErr := qs.AppendTermBarrier(2)
+			require.ErrorIs(t, barrierErr, ErrNeedCatchup)
+			require.False(t, w.IsShardForgotten(shardID), "shared WAL must remain pinned until clean catchup or durable marker")
+		})
+
+		t.Run("kv_pebble/"+fc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 35, 0, 0, time.UTC))
+			rng := sim.NewRand(9432)
+			const shardID = uint32(42)
+			disks := newStuckNodeDisks(rng, []uint32{shardID})
+			pebFS := disks.pebbleFS(disks.kvPebble)
+
+			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
+				Dir: "kv/shard-42",
+				FS:  pebFS,
+			})
+			require.NoError(t, err)
+			kv, err := OpenKVShard(KVShardConfig{
+				ShardID:  shardID,
+				Clock:    clk,
+				WALCoord: walCoord,
+				WAL:      w,
+				Backend:  snap,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = kv.Close() })
+
+			var tenant [32]byte
+			tenant[0] = 42
+			k1, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns", "k1")
+			require.NoError(t, err)
+			require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+				return setErr
+			}))
+			_, _, _, err = kv.Fence()
+			require.NoError(t, err)
+
+			disks.markerFault.Store(fc.fault)
+			markerErr := markerError(t, kv.EscalateStuckFenced, kv.WipeForInstall)
+			require.ErrorIs(t, markerErr, engine.ErrInstallMarkerIndeterminate)
+			require.True(t, kv.IsFenced())
+			require.True(t, kv.NeedsCatchup())
+			require.False(t, w.IsShardForgotten(shardID), "indeterminate KV marker failure must keep shared WAL pinned")
+
+			disks.markerFault.Store(stuckMarkerNoFault)
+			if fc.fault == stuckMarkerDirAndRemoveFault {
+				hasMarker, err := snap.HasInstallMarker()
+				require.NoError(t, err)
+				require.True(t, hasMarker, "failed remove must leave KV install.inprogress on disk")
+			}
+
+			kv.Unfence(2)
+			require.True(t, kv.IsFenced(), "KV shard must refuse Unfence while indeterminate marker latch is active")
+			kv.UnfenceFollower(2)
+			require.True(t, kv.IsFenced(), "KV shard must refuse UnfenceFollower while indeterminate marker latch is active")
+			err = kv.WithTable(func(tbl *kvengine.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v2"), TTL: time.Hour})
+				return setErr
+			})
+			require.ErrorIs(t, err, engine.ErrFenced)
+			require.False(t, w.IsShardForgotten(shardID))
+		})
+
+		t.Run("idem_pebble/"+fc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 40, 0, 0, time.UTC))
+			rng := sim.NewRand(9433)
+			const shardID = uint32(43)
+			disks := newStuckNodeDisks(rng, []uint32{shardID})
+			pebFS := disks.pebbleFS(disks.idPebble)
+
+			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			idem, err := NewIdemStore(IdemStoreConfig{
+				ShardID:    shardID,
+				Clock:      clk,
+				WALCoord:   walCoord,
+				WAL:        w,
+				DefaultTTL: time.Hour,
+				PebbleDir:  "idem/shard-43",
+				PebbleFS:   pebFS,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = idem.Close() })
+
+			_, _, err = idem.Claim(ctx, "acct-43", "key-1", ulid.ULID{1}, time.Hour)
+			require.NoError(t, err)
+			_, _, _, err = idem.Fence()
+			require.NoError(t, err)
+
+			disks.markerFault.Store(fc.fault)
+			markerErr := markerError(t, idem.EscalateStuckFenced, (idemPebbleFileSnap{s: idem}).WipeForInstall)
+			require.ErrorIs(t, markerErr, engine.ErrInstallMarkerIndeterminate)
+			require.True(t, idem.IsFenced())
+			require.True(t, idem.NeedsCatchup())
+			require.False(t, w.IsShardForgotten(shardID), "indeterminate idem marker failure must keep shared WAL pinned")
+
+			disks.markerFault.Store(stuckMarkerNoFault)
+			idem.Unfence(2)
+			require.True(t, idem.IsFenced(), "idem shard must refuse Unfence while indeterminate marker latch is active")
+			idem.UnfenceFollower(2)
+			require.True(t, idem.IsFenced(), "idem shard must refuse UnfenceFollower while indeterminate marker latch is active")
+			_, _, err = idem.Claim(ctx, "acct-43", "key-2", ulid.ULID{2}, time.Hour)
+			require.ErrorIs(t, err, engine.ErrFenced)
+			require.False(t, w.IsShardForgotten(shardID))
+		})
+
+		t.Run("idem_file/"+fc.name, func(t *testing.T) {
+			const sid = uint32(45)
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			disks := newStuckNodeDisks(sim.NewRand(9436), []uint32{sid})
+			fs := stuckMarkerFileStore{FileStore: disks.shardFS[sid][0], d: disks}
+			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			require.NoError(t, err)
+			coord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = coord.Close() })
+			idem, err := NewIdemStore(IdemStoreConfig{
+				ShardID: sid, Clock: clk, WALCoord: coord, WAL: w, DefaultTTL: time.Hour, SnapFS: fs,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = idem.Close() })
+			ctx := context.Background()
+			_, _, err = idem.Claim(ctx, "acct", "key-1", ulid.ULID{1}, time.Hour)
+			require.NoError(t, err)
+			_, _, _, err = idem.Fence()
+			require.NoError(t, err)
+
+			restore := func() error { return idem.Restore(nil, 2, 77, 0x5555) }
+			disks.markerFault.Store(fc.fault)
+			require.ErrorIs(t, markerError(t, idem.EscalateStuckFenced, restore), engine.ErrInstallMarkerIndeterminate)
+			disks.markerFault.Store(stuckMarkerNoFault)
+			marked, err := engine.HasInstallMarker(fs)
+			require.NoError(t, err)
+			require.Equal(t, fc.fault == stuckMarkerDirAndRemoveFault, marked)
+			require.True(t, idem.NeedsCatchup())
+			idem.Unfence(2)
+			require.True(t, idem.IsFenced())
+			idem.UnfenceFollower(2)
+			require.True(t, idem.IsFenced())
+			_, _, err = idem.Claim(ctx, "acct", "key-2", ulid.ULID{2}, time.Hour)
+			require.ErrorIs(t, err, engine.ErrFenced)
+			require.False(t, w.IsShardForgotten(sid))
+
+			require.NoError(t, restore())
+			marked, err = engine.HasInstallMarker(fs)
+			require.NoError(t, err)
+			require.False(t, marked)
+			require.False(t, idem.NeedsCatchup())
+			idem.Unfence(2)
+			_, _, err = idem.Claim(ctx, "acct", "key-2", ulid.ULID{2}, time.Hour)
+			require.NoError(t, err)
+		})
+
+		t.Run("run_engine/"+fc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 45, 0, 0, time.UTC))
+			rng := sim.NewRand(9434)
+			const shardID = uint32(44)
+			disks := newStuckNodeDisks(rng, []uint32{shardID})
+			coldFS := stuckMarkerFileStore{FileStore: disks.shardFS[shardID][0], d: disks}
+
+			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			eng, err := engine.New(
+				engine.WithClock(clk),
+				engine.WithShardID(shardID),
+				engine.WithSharedWAL(walCoord),
+				engine.WithColdStore(coldFS),
+				engine.WithArenaBytes(4<<20),
+				engine.WithMaxRuns(64),
+				engine.WithKeyTTL(time.Hour),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = eng.Close() })
+
+			var runID ulid.ULID
+			runID[15] = 44
+			_, err = eng.CreateRecord(ctx, record.CreateRecordReq{
+				ID:     runID,
+				Meta:   record.RecordMeta{ID: runID},
+				Events: [][]byte{[]byte(`{"ok":true}`)},
+			})
+			require.NoError(t, err)
+			_, _, _, err = eng.Fence()
+			require.NoError(t, err)
+
+			disks.markerFault.Store(fc.fault)
+			markerErr := markerError(t, eng.EscalateStuckFenced, eng.WipeColdAndAuxForInstall)
+			require.ErrorIs(t, markerErr, engine.ErrInstallMarkerIndeterminate)
+			require.True(t, eng.IsFenced())
+			require.True(t, eng.NeedsCatchup())
+			eng.ClearNeedsCatchup()
+			require.True(t, eng.NeedsCatchup())
+			require.False(t, w.IsShardForgotten(shardID), "indeterminate run marker failure must keep shared WAL pinned")
+
+			disks.markerFault.Store(stuckMarkerNoFault)
+			eng.Unfence(2)
+			require.True(t, eng.IsFenced(), "run shard must refuse Unfence while indeterminate marker latch is active")
+			eng.UnfenceFollower(2)
+			require.True(t, eng.IsFenced(), "run shard must refuse UnfenceFollower while indeterminate marker latch is active")
+			runID2 := runID
+			runID2[15] = 45
+			_, err = eng.CreateRecord(ctx, record.CreateRecordReq{
+				ID:     runID2,
+				Meta:   record.RecordMeta{ID: runID2},
+				Events: [][]byte{[]byte(`{"ok":true}`)},
+			})
+			require.ErrorIs(t, err, engine.ErrFenced)
+			require.False(t, w.IsShardForgotten(shardID))
+		})
+	}
+}
+
 type faultQueueColdIndex struct {
 	queueengine.ColdIndex
 	getItemErr atomic.Pointer[error]
@@ -3320,4 +3911,339 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 	require.True(t, ack.NeedCatchup, "fatal cold-index error during overlay-full commit advance must request catchup (errMsg=%q)", ack.ErrMsg)
 	require.True(t, f.ApplyDiverged(), "fatal cold-index error during overlay-full commit advance must latch ApplyDiverged")
 	require.ErrorIs(t, qs.UnhealthyError(), syscall.EIO, "fatal cold-index error must latch Shard.UnhealthyError")
+}
+
+type blockingMarkerVFS struct {
+	vfs.FS
+	arm     atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (fs *blockingMarkerVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if strings.HasSuffix(name, ".install.inprogress") && fs.arm.CompareAndSwap(true, false) {
+		close(fs.entered)
+		<-fs.release
+	}
+	return fs.FS.Create(name, category)
+}
+
+func TestNodeSharedWALKVWipeForInstallResistsConcurrentUnfence(t *testing.T) {
+	ctx := context.Background()
+
+	for _, startFenced := range []bool{true, false} {
+		name := "unfenced_before_wipe"
+		if startFenced {
+			name = "fenced_before_wipe"
+		}
+		t.Run(name, func(t *testing.T) {
+			clk := sim.NewSimClock(time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC))
+			rng := sim.NewRand(9451)
+			const shardID = uint32(51)
+			walFS := sim.NewSimFS(rng.Derive("wal"))
+			blockFS := &blockingMarkerVFS{
+				FS:      vfs.NewCrashableMem(),
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+
+			w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = walCoord.Close() })
+
+			snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
+				Dir: "kv/shard-51",
+				FS:  blockFS,
+			})
+			require.NoError(t, err)
+			kv, err := OpenKVShard(KVShardConfig{
+				ShardID:  shardID,
+				Clock:    clk,
+				WALCoord: walCoord,
+				WAL:      w,
+				Backend:  snap,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = kv.Close() })
+
+			var tenant [32]byte
+			tenant[0] = 51
+			k1, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns", "k1")
+			require.NoError(t, err)
+			require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+				return setErr
+			}))
+			if startFenced {
+				_, _, _, err = kv.Fence()
+				require.NoError(t, err)
+			}
+
+			blockFS.arm.Store(true)
+			wipeDone := make(chan error, 1)
+			go func() {
+				wipeDone <- kv.WipeForInstall()
+			}()
+
+			select {
+			case <-blockFS.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("KVShard.WipeForInstall did not reach VFS marker creation")
+			}
+
+			stopRace := make(chan struct{})
+			var unfenceAttempts atomic.Int64
+			var raceWG sync.WaitGroup
+			for g := 0; g < 2; g++ {
+				raceWG.Add(1)
+				isFollower := g == 1
+				go func() {
+					defer raceWG.Done()
+					term := uint64(2)
+					for {
+						select {
+						case <-stopRace:
+							return
+						default:
+						}
+						if isFollower {
+							kv.UnfenceFollower(term)
+						} else {
+							kv.Unfence(term)
+						}
+						term++
+						unfenceAttempts.Add(1)
+						runtime.Gosched()
+					}
+				}()
+			}
+
+			waitStart := time.Now()
+			for unfenceAttempts.Load() < 50 && time.Since(waitStart) < 2*time.Second {
+				runtime.Gosched()
+			}
+			close(blockFS.release)
+
+			var wipeErr error
+			select {
+			case wipeErr = <-wipeDone:
+			case <-time.After(5 * time.Second):
+				close(stopRace)
+				raceWG.Wait()
+				t.Fatalf("KVShard.WipeForInstall did not complete after releasing VFS barrier")
+			}
+
+			afterTarget := unfenceAttempts.Load() + 50
+			waitAfter := time.Now()
+			for unfenceAttempts.Load() < afterTarget && time.Since(waitAfter) < 2*time.Second {
+				runtime.Gosched()
+			}
+			close(stopRace)
+			raceWG.Wait()
+
+			require.NoError(t, wipeErr)
+			require.True(t, kv.NeedsCatchup(), "KVShard.WipeForInstall must latch NeedsCatchup")
+			require.True(t, kv.IsFenced(), "KVShard.WipeForInstall must remain fenced despite concurrent Unfence/UnfenceFollower")
+
+			kv.Unfence(999)
+			kv.UnfenceFollower(1000)
+			require.True(t, kv.IsFenced(), "subsequent Unfence/UnfenceFollower must not reopen KVShard")
+			require.True(t, kv.NeedsCatchup())
+
+			err = kv.WithTable(func(tbl *kvengine.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v2"), TTL: time.Hour})
+				return setErr
+			})
+			require.ErrorIs(t, err, engine.ErrFenced)
+
+			kv.AbortSnapshotInstall()
+			require.True(t, kv.NeedsCatchup())
+			require.True(t, kv.IsFenced())
+			kv.Unfence(1001)
+			require.True(t, kv.IsFenced())
+		})
+	}
+}
+
+type dirSyncEIOVFS struct {
+	vfs.FS
+	failDirSync atomic.Bool
+	openCalls   atomic.Int64
+}
+
+func (fs *dirSyncEIOVFS) OpenDir(name string) (vfs.File, error) {
+	f, err := fs.FS.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &dirSyncEIOFile{File: f, parent: fs}, nil
+}
+
+func (fs *dirSyncEIOVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if strings.HasSuffix(name, ".install.inprogress") {
+		fs.openCalls.Add(1)
+	}
+	return fs.FS.Create(name, category)
+}
+
+func (fs *dirSyncEIOVFS) OpenReadWrite(name string, category vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	if strings.HasSuffix(name, ".install.inprogress") {
+		fs.openCalls.Add(1)
+	}
+	return fs.FS.OpenReadWrite(name, category, opts...)
+}
+
+type dirSyncEIOFile struct {
+	vfs.File
+	parent *dirSyncEIOVFS
+}
+
+func (f *dirSyncEIOFile) Sync() error {
+	if f.parent.failDirSync.Load() {
+		return syscall.EIO
+	}
+	return f.File.Sync()
+}
+
+func TestNodeSharedWALPebbleMkdirSyncEIOWithExistingMarker(t *testing.T) {
+	t.Run("kv_pebble", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 14, 1, 10, 0, 0, time.UTC))
+		rng := sim.NewRand(9461)
+		const shardID = uint32(52)
+		walFS := sim.NewSimFS(rng.Derive("wal"))
+		eioFS := &dirSyncEIOVFS{FS: vfs.NewCrashableMem()}
+
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+		require.NoError(t, err)
+		walCoord := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = walCoord.Close() })
+
+		snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
+			Dir: "kv/shard-52",
+			FS:  eioFS,
+		})
+		require.NoError(t, err)
+		kv, err := OpenKVShard(KVShardConfig{
+			ShardID:  shardID,
+			Clock:    clk,
+			WALCoord: walCoord,
+			WAL:      w,
+			Backend:  snap,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = kv.Close() })
+
+		var tenant [32]byte
+		tenant[0] = 52
+		k1, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns", "k1")
+		require.NoError(t, err)
+		require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+			_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+			return setErr
+		}))
+		_, _, _, err = kv.Fence()
+		require.NoError(t, err)
+
+		// Pre-create install.inprogress on disk without latching NeedsCatchup on KVShard.
+		require.NoError(t, snap.WriteInstallMarker())
+		hasMarker, err := snap.HasInstallMarker()
+		require.NoError(t, err)
+		require.True(t, hasMarker)
+		require.False(t, kv.NeedsCatchup())
+		require.False(t, w.IsShardForgotten(shardID))
+
+		// Inject EIO on OpenDir().Sync() during sys.MkdirAllSynced.
+		eioFS.openCalls.Store(0)
+		eioFS.failDirSync.Store(true)
+		escalated, escErr := kv.EscalateStuckFenced()
+		eioFS.failDirSync.Store(false)
+
+		require.False(t, escalated)
+		require.ErrorIs(t, escErr, syscall.EIO)
+		require.ErrorIs(t, escErr, engine.ErrInstallMarkerIndeterminate)
+		require.Zero(t, eioFS.openCalls.Load(), "EIO must occur in MkdirAllSynced before opening marker file")
+		require.True(t, kv.IsFenced(), "KVShard must remain fenced after indeterminate MkdirAllSynced EIO")
+		require.True(t, kv.NeedsCatchup(), "KVShard must latch NeedsCatchup when existing marker hits MkdirAllSynced EIO")
+		require.False(t, w.IsShardForgotten(shardID), "indeterminate MkdirAllSynced EIO must keep shared WAL pinned")
+
+		hasMarker, err = snap.HasInstallMarker()
+		require.NoError(t, err)
+		require.True(t, hasMarker, "existing install.inprogress must remain on disk")
+
+		kv.Unfence(2)
+		kv.UnfenceFollower(2)
+		require.True(t, kv.IsFenced(), "KVShard must refuse Unfence/UnfenceFollower after indeterminate MkdirAllSynced EIO")
+		err = kv.WithTable(func(tbl *kvengine.Table) error {
+			_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v2"), TTL: time.Hour})
+			return setErr
+		})
+		require.ErrorIs(t, err, engine.ErrFenced)
+		require.False(t, w.IsShardForgotten(shardID))
+	})
+
+	t.Run("idem_pebble", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 14, 1, 15, 0, 0, time.UTC))
+		rng := sim.NewRand(9462)
+		const shardID = uint32(53)
+		walFS := sim.NewSimFS(rng.Derive("wal"))
+		eioFS := &dirSyncEIOVFS{FS: vfs.NewCrashableMem()}
+
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
+		require.NoError(t, err)
+		walCoord := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = walCoord.Close() })
+
+		idem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:    shardID,
+			Clock:      clk,
+			WALCoord:   walCoord,
+			WAL:        w,
+			DefaultTTL: time.Hour,
+			PebbleDir:  "idem/shard-53",
+			PebbleFS:   eioFS,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idem.Close() })
+
+		_, _, err = idem.Claim(ctx, "acct-53", "key-1", ulid.ULID{1}, time.Hour)
+		require.NoError(t, err)
+		_, _, _, err = idem.Fence()
+		require.NoError(t, err)
+
+		// Pre-create install.inprogress on disk without latching NeedsCatchup on IdemStore.
+		require.NoError(t, idem.pebble.writeInstallMarker())
+		hasMarker, err := idem.pebble.hasInstallMarker()
+		require.NoError(t, err)
+		require.True(t, hasMarker)
+		require.False(t, idem.NeedsCatchup())
+		require.False(t, w.IsShardForgotten(shardID))
+
+		// Inject EIO on OpenDir().Sync() during sys.MkdirAllSynced.
+		eioFS.openCalls.Store(0)
+		eioFS.failDirSync.Store(true)
+		escalated, escErr := idem.EscalateStuckFenced()
+		eioFS.failDirSync.Store(false)
+
+		require.False(t, escalated)
+		require.ErrorIs(t, escErr, syscall.EIO)
+		require.ErrorIs(t, escErr, engine.ErrInstallMarkerIndeterminate)
+		require.Zero(t, eioFS.openCalls.Load(), "EIO must occur in MkdirAllSynced before opening marker file")
+		require.True(t, idem.IsFenced(), "IdemStore must remain fenced after indeterminate MkdirAllSynced EIO")
+		require.True(t, idem.NeedsCatchup(), "IdemStore must latch NeedsCatchup when existing marker hits MkdirAllSynced EIO")
+		require.False(t, w.IsShardForgotten(shardID), "indeterminate MkdirAllSynced EIO must keep shared WAL pinned")
+
+		hasMarker, err = idem.pebble.hasInstallMarker()
+		require.NoError(t, err)
+		require.True(t, hasMarker, "existing install.inprogress must remain on disk")
+
+		idem.Unfence(2)
+		idem.UnfenceFollower(2)
+		require.True(t, idem.IsFenced(), "IdemStore must refuse Unfence/UnfenceFollower after indeterminate MkdirAllSynced EIO")
+		_, _, err = idem.Claim(ctx, "acct-53", "key-2", ulid.ULID{2}, time.Hour)
+		require.ErrorIs(t, err, engine.ErrFenced)
+		require.False(t, w.IsShardForgotten(shardID))
+	})
 }

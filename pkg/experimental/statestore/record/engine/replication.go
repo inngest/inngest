@@ -26,10 +26,11 @@ import (
 // been staged to the WAL so callers know non-idempotent operations must not be
 // blindly retried.
 var (
-	ErrFenced                 = errors.New("statestore/engine: shard fenced")
-	ErrMutationOutcomeUnknown = errors.New("statestore/engine: mutation outcome unknown")
-	ErrSuffixAlreadyApplied   = errors.New("statestore/engine: truncation anchor already applied to memory")
-	ErrNeedCatchup            = errors.New("statestore/engine: cold state exceeds rollback LSN; full catchup required")
+	ErrFenced                     = errors.New("statestore/engine: shard fenced")
+	ErrMutationOutcomeUnknown     = errors.New("statestore/engine: mutation outcome unknown")
+	ErrSuffixAlreadyApplied       = errors.New("statestore/engine: truncation anchor already applied to memory")
+	ErrNeedCatchup                = errors.New("statestore/engine: cold state exceeds rollback LSN; full catchup required")
+	ErrInstallMarkerIndeterminate = errors.New("statestore/engine: install marker state indeterminate")
 )
 
 // ReplicationHook is invoked by primary mutations after staging the record to
@@ -213,26 +214,42 @@ func (e *Engine) NeedsCatchup() bool {
 	return e.needsCatchup.Load()
 }
 
-// ClearNeedsCatchup clears the catchup-required flag and re-registers the
-// shard with any shared NodeWALCoordinator if needsCatchup had released its
-// shared WAL retention floor.
+// latchNeedsCatchupAndFence stops writes and wakes blocked callers.
+// Unfence uses the same lock so it cannot reopen a shard that needs a snapshot.
+func (e *Engine) latchNeedsCatchupAndFence() {
+	e.unfenceMu.Lock()
+	e.needsCatchup.Store(true)
+	e.fenced.Store(true)
+	e.unfenceMu.Unlock()
+	e.broadcastCommitWaiters()
+	e.notifySnapshotPauseChanged()
+}
+
+// ClearNeedsCatchup clears the flag only if the WAL is still registered
+// and install.inprogress is absent.  after a WAL release only a complete
+// snapshot can restore the missing records.
 func (e *Engine) ClearNeedsCatchup() {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	e.reclaimMu.Lock()
 	defer e.reclaimMu.Unlock()
-	e.needsCatchup.Store(false)
-	if !e.closed.Load() {
-		e.reregisterSharedWALAfterCatchup()
+	if !e.needsCatchup.Load() || e.closed.Load() || e.snapshotInstalling.Load() || e.walForgottenForCatchup.Load() {
+		return
 	}
+	if fs := e.installMarkerFS(); fs != nil {
+		// a failed directory sync can leave a removed marker on disk.
+		if marked, err := HasInstallMarker(fs); err != nil || marked || fs.SyncDir() != nil {
+			return
+		}
+	}
+	e.needsCatchup.Store(false)
 }
 
-// EscalateStuckFenced transitions a fenced engine that is pinning the shared
-// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
-// shards. It durably persists install.inprogress BEFORE latching needsCatchup
-// or calling ForgetShard so a crash always reopens in NeedsCatchup rather than
-// recovering against reclaimed WAL segments. It returns (true, nil) only on the
-// actual false -> true transition into NeedsCatchup.
+// EscalateStuckFenced moves a fenced Engine that pins the shared WAL into
+// NeedsCatchup, so the WAL segments that healthy shards no longer need can be
+// deleted.  it syncs install.inprogress before it sets needsCatchup or calls
+// ForgetShard, so a crash reopens in NeedsCatchup and does not replay deleted
+// WAL segments.  it returns true only when this call sets needsCatchup.
 func (e *Engine) EscalateStuckFenced() (bool, error) {
 	if e.closed.Load() {
 		return false, ErrEngineClosed
@@ -258,6 +275,14 @@ func (e *Engine) EscalateStuckFenced() (bool, error) {
 		return false, nil
 	}
 	if err := e.writeInstallMarker(); err != nil {
+		if errors.Is(err, ErrInstallMarkerIndeterminate) && !e.closed.Load() {
+			// a failed list or cleanup leaves it unknown whether
+			// install.inprogress is on disk.  needsCatchup makes Unfence and
+			// UnfenceFollower refuse to serve, because the next open wipes
+			// local state when the marker is on disk.  ForgetShard is not
+			// called, so the shared WAL keeps the records of this shard.
+			e.needsCatchup.Store(true)
+		}
 		e.unfenceMu.Unlock()
 		return false, err
 	}
@@ -639,11 +664,21 @@ func (e *Engine) Fence() (term, lastLSN, prefixHash uint64, err error) {
 func (e *Engine) Unfence(newTerm uint64) {
 	e.unfenceMu.Lock()
 	defer e.unfenceMu.Unlock()
-	if e.needsCatchup.Load() {
+	if e.needsCatchup.Load() || e.snapshotInstalling.Load() {
 		return
 	}
 	e.replicaOnly.Store(false)
 	e.term.Store(newTerm)
+	// In standalone local-only WAL mode (no replication/commit tracking), a
+	// mutation whose WaitDurable succeeded concurrently with Fence() leaves
+	// durableLSN > committedLSN and stalls subsequent reads/retries until the
+	// next unrelated write. Reconcile committedLSN up to the local durable tip
+	// before reopening while preserving quorum commit rules on replicated shards.
+	if e.wal != nil && !e.commitTrackingEnabled.Load() && !e.commitWaitEnabled.Load() {
+		if dur := e.shardDurableLSN(); dur > 0 {
+			e.advanceCommittedLSN(dur)
+		}
+	}
 	e.fenced.Store(false)
 	e.broadcastCommitWaiters()
 }
@@ -655,7 +690,7 @@ func (e *Engine) Unfence(newTerm uint64) {
 func (e *Engine) UnfenceFollower(newTerm uint64) {
 	e.unfenceMu.Lock()
 	defer e.unfenceMu.Unlock()
-	if !e.fenced.Load() || e.needsCatchup.Load() {
+	if !e.fenced.Load() || e.needsCatchup.Load() || e.snapshotInstalling.Load() {
 		return
 	}
 	e.replicaOnly.Store(true)
@@ -2477,23 +2512,43 @@ func WriteInstallMarker(fs sys.FileStore) error {
 	if fs == nil {
 		return nil
 	}
+	existed, existErr := HasInstallMarker(fs)
+	if existErr != nil {
+		return fmt.Errorf("engine: check install marker before write (%w): %w", ErrInstallMarkerIndeterminate, existErr)
+	}
+	cleanup := func(op string, opErr error) error {
+		if existed {
+			return fmt.Errorf("engine: %s install marker (%w): %w", op, ErrInstallMarkerIndeterminate, opErr)
+		}
+		if rmErr := fs.Remove(installInProgressMarker); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("engine: %s install marker (%w): %w (cleanup remove: %w)", op, ErrInstallMarkerIndeterminate, opErr, rmErr)
+		}
+		if syncErr := fs.SyncDir(); syncErr != nil {
+			return fmt.Errorf("engine: %s install marker (%w): %w (cleanup syncdir: %w)", op, ErrInstallMarkerIndeterminate, opErr, syncErr)
+		}
+		return fmt.Errorf("engine: %s install marker: %w", op, opErr)
+	}
+
 	f, err := fs.Open(installInProgressMarker)
 	if err != nil {
+		if existed {
+			return fmt.Errorf("engine: open install marker (%w): %w", ErrInstallMarkerIndeterminate, err)
+		}
 		return fmt.Errorf("engine: open install marker: %w", err)
 	}
 	if _, err := f.Pwrite([]byte("inprogress\n"), 0); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("engine: write install marker: %w", err)
+		return cleanup("write", err)
 	}
 	if err := f.Fdatasync(); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("engine: sync install marker: %w", err)
+		return cleanup("sync", err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("engine: close install marker: %w", err)
+		return cleanup("close", err)
 	}
 	if err := fs.SyncDir(); err != nil {
-		return fmt.Errorf("engine: sync dir for install marker: %w", err)
+		return cleanup("sync dir for", err)
 	}
 	return nil
 }
@@ -2529,11 +2584,10 @@ func (e *Engine) refuseRollbackLocked(maxLSN uint64, err error) error {
 	}
 	slog.Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup", "cause", "truncate", "fork", true,
 		"shard_id", e.shardID, "snapshot_lsn", e.coldMaxFlushedLSN.Load(), "wal_durable_lsn", e.shardDurableLSN())
+	e.latchNeedsCatchupAndFence()
 	if mErr := e.writeInstallMarker(); mErr != nil {
-		e.needsCatchup.Store(true)
 		return errors.Join(err, mErr)
 	}
-	e.needsCatchup.Store(true)
 	e.releaseSharedWALForCatchup()
 	return err
 }
@@ -2571,10 +2625,15 @@ func (e *Engine) WipeColdAndAuxForInstall() error {
 		return ErrEngineClosed
 	}
 	if err := e.writeInstallMarker(); err != nil {
+		if errors.Is(err, ErrInstallMarkerIndeterminate) {
+			// the next process can find install.inprogress and erase the
+			// cold blocks.  keep the WAL until the marker is durable.
+			e.latchNeedsCatchupAndFence()
+		}
 		e.snapshotInstalling.Store(false)
 		return err
 	}
-	e.needsCatchup.Store(true)
+	e.latchNeedsCatchupAndFence()
 	if e.cold != nil {
 		if err := e.cold.Wipe(); err != nil {
 			e.snapshotInstalling.Store(false)
@@ -2853,7 +2912,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 						"shard_id", e.shardID, "err", mErr)
 				}
 			}
-			e.needsCatchup.Store(true)
+			e.latchNeedsCatchupAndFence()
 		}
 	}()
 

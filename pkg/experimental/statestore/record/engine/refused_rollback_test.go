@@ -35,6 +35,10 @@ func TestRefusedRollbackLatchesNeedsCatchupDurably(t *testing.T) {
 	if !m.eng.NeedsCatchup() {
 		t.Fatalf("needs-catchup is not latched in memory after a refused rollback")
 	}
+	m.eng.Unfence(2)
+	if !m.eng.IsFenced() {
+		t.Fatal("refused rollback allowed Unfence before snapshot reset")
+	}
 	if ok, mErr := m.eng.hasInstallMarker(); mErr != nil || !ok {
 		t.Fatalf("install marker after a refused rollback: present=%v err=%v", ok, mErr)
 	}

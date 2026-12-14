@@ -1032,11 +1032,11 @@ func (s *IdemStore) ensureWALRegistered() {
 	}
 }
 
-// EscalateStuckFenced transitions a fenced IdemStore that is pinning the shared
-// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
-// shards. It durably persists the install marker BEFORE latching needsCatchup
-// or calling ForgetShard so a crash always reopens in NeedsCatchup. It returns
-// (true, nil) only on the actual false -> true transition into NeedsCatchup.
+// EscalateStuckFenced moves a fenced IdemStore that pins the shared WAL into
+// NeedsCatchup, so the WAL segments that healthy shards no longer need can be
+// deleted.  it syncs the install marker before it sets needsCatchup or calls
+// ForgetShard, so a crash always reopens in NeedsCatchup.  it returns true only
+// when this call sets needsCatchup.
 func (s *IdemStore) EscalateStuckFenced() (bool, error) {
 	if s.closed.Load() {
 		return false, engine.ErrEngineClosed
@@ -1068,6 +1068,14 @@ func (s *IdemStore) EscalateStuckFenced() (bool, error) {
 		return false, nil
 	}
 	if err != nil {
+		if errors.Is(err, engine.ErrInstallMarkerIndeterminate) && !s.closed.Load() {
+			// a failed stat or cleanup leaves it unknown whether the install
+			// marker is on disk.  needsCatchup makes Unfence and
+			// UnfenceFollower refuse to serve, because the next open wipes
+			// local state when the marker is on disk.  ForgetShard is not
+			// called, so the shared WAL keeps the records of this shard.
+			s.needsCatchup.Store(true)
+		}
 		s.unfenceMu.Unlock()
 		return false, err
 	}
@@ -2018,6 +2026,7 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		return err
 	}
 	if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
+		s.latchNeedsCatchupAndFence()
 		return err
 	}
 	s.needsCatchup.Store(false)
@@ -2026,7 +2035,7 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 
 // installSnapshotLocked makes items the shard's state at snapLSN in idem.snap,
 // in the WAL and in memory.  the caller locks reclaimMu and applyMu.
-func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64, reregisterWAL bool) error {
+func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64, reregisterWAL bool) (err error) {
 	if s.snapFS == nil && (len(items) > 0 || snapLSN > 0) {
 		return fmt.Errorf("cluster: cannot restore idem shard %d snapshot (lsn=%d entries=%d) without SnapFS", s.shardID, snapLSN, len(items))
 	}
@@ -2042,8 +2051,18 @@ func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, p
 			return err
 		}
 		if err := engine.WriteInstallMarker(s.snapFS); err != nil {
+			if errors.Is(err, engine.ErrInstallMarkerIndeterminate) {
+				s.latchNeedsCatchupAndFence()
+			}
 			return err
 		}
+		// a successful standalone restore keeps its original fence state.
+		// after an error the marker still blocks writes until the next restore.
+		defer func() {
+			if err != nil {
+				s.latchNeedsCatchupAndFence()
+			}
+		}()
 	}
 
 	sim.BuggifyYield("idem.restore.after_stage_before_wal_reset")
@@ -2324,6 +2343,21 @@ func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, 
 	return term, snapLSN, prefixHash, items, nil
 }
 
+// beginSnapshotInstall keeps the shard fenced if the marker can survive
+// a restart.  the next process discards local data when it finds the marker.
+func (s *IdemStore) beginSnapshotInstall() error {
+	var err error
+	if s.pebble != nil {
+		err = s.pebble.writeInstallMarker()
+	} else {
+		err = engine.WriteInstallMarker(s.snapFS)
+	}
+	if err == nil || errors.Is(err, engine.ErrInstallMarkerIndeterminate) {
+		s.latchNeedsCatchupAndFence()
+	}
+	return err
+}
+
 // latchNeedsCatchupAndFence atomically latches needsCatchup and fenced under
 // unfenceMu so a concurrent Unfence/UnfenceFollower cannot clear fenced after
 // quarantine or an incomplete snapshot install latches it.
@@ -2339,10 +2373,9 @@ func (s *IdemStore) latchNeedsCatchupAndFence() {
 // first, so after a crash at any step the next open reports NeedsCatchup and
 // never loads the moved idem.snap.  bounded is a rebuild after a truncate.
 func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) error {
-	if err := engine.WriteInstallMarker(s.snapFS); err != nil {
+	if err := s.beginSnapshotInstall(); err != nil {
 		return err
 	}
-	s.latchNeedsCatchupAndFence()
 	level, cause := slog.LevelError, "wal_lost_or_damaged"
 	if bounded {
 		cause = "truncate"
@@ -2363,10 +2396,9 @@ func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLS
 	if snapFound {
 		return s.quarantineSnapLocked(snapLSN, walLSN, bounded)
 	}
-	if err := engine.WriteInstallMarker(s.snapFS); err != nil {
+	if err := s.beginSnapshotInstall(); err != nil {
 		return err
 	}
-	s.latchNeedsCatchupAndFence()
 	return s.installSnapshotLocked(nil, 0, 0, 0, false)
 }
 

@@ -18,10 +18,14 @@ import (
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
+// isFollowerClosedErr reports a store or WAL that closed for a clean shutdown.
+// a record that is in the WAL and not applied is applied on replay after the
+// next open, so this error must never set the divergence flag.
 func isFollowerClosedErr(err error) bool {
 	return errors.Is(err, engine.ErrEngineClosed) ||
 		errors.Is(err, stqueue.ErrClosed) ||
-		errors.Is(err, ErrReplicaClosed)
+		errors.Is(err, ErrReplicaClosed) ||
+		errors.Is(err, wal.ErrWALClosed)
 }
 
 func isOverlayFullErr(err error) bool {
@@ -365,8 +369,37 @@ func (f *Follower) seedAnchorsFromWALLocked() {
 		}
 	}
 	if f.durableLSN > 0 {
-		f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
+		if f.prefixHash == 0 {
+			if hist, ok := f.recentHistory[f.durableLSN]; ok && hist.prefixHash != 0 {
+				f.prefixHash = hist.prefixHash
+			}
+		}
+		if f.prefixHash != 0 {
+			f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
+		} else if _, exists := f.recentHistory[f.durableLSN]; !exists {
+			f.recordDurableLocked(f.durableLSN, f.lastTerm, 0)
+		}
 	}
+}
+
+func (f *Follower) resolveDurablePrefixHashLocked(lsn uint64) uint64 {
+	if lsn == 0 || f.wal == nil {
+		return 0
+	}
+	var hash uint64
+	err := f.wal.ReplayShardRange(f.shardID, lsn, lsn, func(r wal.Record) error {
+		if r.LSN == lsn && r.PrefixHash != 0 {
+			hash = r.PrefixHash
+		}
+		return nil
+	})
+	if err == nil && hash != 0 {
+		return hash
+	}
+	if anchor, ok := walShardResetAnchor(f.wal, f.shardID); ok && anchor.LSN == lsn && anchor.PrefixHash != 0 {
+		return anchor.PrefixHash
+	}
+	return 0
 }
 
 func (f *Follower) trimHistoryAfterLocked(anchorLSN uint64) {
@@ -468,19 +501,19 @@ func (f *Follower) verifyLocalAnchorLocked(lsn, term, prefixHash uint64) bool {
 		if f.lastTerm != 0 && term != f.lastTerm {
 			return false
 		}
-		if prefixHash != 0 && f.prefixHash != 0 && prefixHash != f.prefixHash {
-			return false
+		if f.prefixHash != 0 {
+			return prefixHash == f.prefixHash
 		}
-		return true
+		// the cached hash of the durable tip is 0.  the check goes on to recentHistory and then to the WAL.
 	}
 	if hist, ok := f.recentHistory[lsn]; ok {
 		if hist.term != 0 && term != hist.term {
 			return false
 		}
-		if prefixHash != 0 && hist.prefixHash != 0 && prefixHash != hist.prefixHash {
-			return false
+		if hist.prefixHash != 0 {
+			return prefixHash == hist.prefixHash
 		}
-		return true
+		// the cached hash in recentHistory is 0.  the check goes on to the WAL.
 	}
 	if f.wal != nil {
 		found := false
@@ -496,19 +529,13 @@ func (f *Follower) verifyLocalAnchorLocked(lsn, term, prefixHash uint64) bool {
 			if walRec.Term != term {
 				return false
 			}
-			if prefixHash != 0 && walRec.PrefixHash != 0 && prefixHash != walRec.PrefixHash {
-				return false
-			}
-			return true
+			return walRec.PrefixHash != 0 && prefixHash == walRec.PrefixHash
 		}
 		if anchor, ok := walShardResetAnchor(f.wal, f.shardID); ok && anchor.LSN == lsn {
 			if anchor.Term != term {
 				return false
 			}
-			if prefixHash != 0 && anchor.PrefixHash != 0 && prefixHash != anchor.PrefixHash {
-				return false
-			}
-			return true
+			return anchor.PrefixHash != 0 && prefixHash == anchor.PrefixHash
 		}
 	}
 	return false
@@ -616,26 +643,38 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 		if rec.ShardID != f.shardID {
 			return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
 		}
-		if rec.LSN > 0 && rec.PrefixHash == 0 {
+		if rec.LSN == 0 {
+			if rec.PrefixHash != 0 {
+				return false, fmt.Sprintf("overlap record at lsn 0 has non-zero prefix hash 0x%x", rec.PrefixHash)
+			}
+			continue
+		}
+		if rec.PrefixHash == 0 {
 			return false, fmt.Sprintf("overlap record at lsn %d missing prefix hash", rec.LSN)
 		}
 		if rec.LSN == f.durableLSN {
 			if f.lastTerm != 0 && rec.Term != f.lastTerm {
 				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, f.lastTerm)
 			}
-			if rec.PrefixHash != 0 && f.prefixHash != 0 && rec.PrefixHash != f.prefixHash {
-				return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
+			if f.prefixHash != 0 {
+				if rec.PrefixHash != f.prefixHash {
+					return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
+				}
+				continue
 			}
-			continue
+			// the cached hash of the durable tip is 0.  the check goes on to recentHistory and then to the WAL.
 		}
 		if hist, ok := f.recentHistory[rec.LSN]; ok {
 			if hist.term != 0 && rec.Term != hist.term {
 				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, hist.term)
 			}
-			if rec.PrefixHash != 0 && hist.prefixHash != 0 && rec.PrefixHash != hist.prefixHash {
-				return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
+			if hist.prefixHash != 0 {
+				if rec.PrefixHash != hist.prefixHash {
+					return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
+				}
+				continue
 			}
-			continue
+			// the cached hash in recentHistory is 0.  the check goes on to the WAL.
 		}
 		if rec.Term > f.lastTerm {
 			return false, fmt.Sprintf("overlap term %d exceeds local last term %d at lsn %d", rec.Term, f.lastTerm, rec.LSN)
@@ -692,7 +731,10 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 				if meta.term != rec.Term {
 					return false, fmt.Sprintf("overlap wal term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, meta.term)
 				}
-				if rec.PrefixHash != 0 && meta.prefixHash != 0 && rec.PrefixHash != meta.prefixHash {
+				if meta.prefixHash == 0 {
+					return false, fmt.Sprintf("unable to verify overlapping record at lsn %d: local wal prefix hash is zero", rec.LSN)
+				}
+				if rec.PrefixHash != meta.prefixHash {
 					return false, fmt.Sprintf("overlap wal prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, meta.prefixHash)
 				}
 				continue
@@ -702,7 +744,10 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 			if resetAnchor.Term != rec.Term {
 				return false, fmt.Sprintf("overlap wal reset anchor term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, resetAnchor.Term)
 			}
-			if rec.PrefixHash != 0 && resetAnchor.PrefixHash != 0 && rec.PrefixHash != resetAnchor.PrefixHash {
+			if resetAnchor.PrefixHash == 0 {
+				return false, fmt.Sprintf("unable to verify overlapping record at lsn %d: local wal reset anchor prefix hash is zero", rec.LSN)
+			}
+			if rec.PrefixHash != resetAnchor.PrefixHash {
 				return false, fmt.Sprintf("overlap wal reset anchor prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, resetAnchor.PrefixHash)
 			}
 			continue
@@ -735,10 +780,12 @@ func (f *Follower) SyncFromStore() {
 	}
 	f.durableLSN = durableLSN
 	f.appliedLSN = applied
-	if stagedLSN == durableLSN {
+	if durableLSN == 0 {
+		f.prefixHash = 0
+	} else if stagedLSN == durableLSN && prefixHash != 0 {
 		f.prefixHash = prefixHash
 	} else {
-		f.prefixHash = 0
+		f.prefixHash = f.resolveDurablePrefixHashLocked(durableLSN)
 	}
 	f.needsCatchup = false
 	f.atomicStalled.Store(false)
@@ -786,6 +833,11 @@ func (f *Follower) prefixHashMatchesLocked(lsn, prefixHash uint64) bool {
 		}
 		return nil
 	})
+	if local == 0 {
+		if anchor, ok := walShardResetAnchor(f.wal, f.shardID); ok && anchor.LSN == lsn {
+			local = anchor.PrefixHash
+		}
+	}
 	return local != 0 && local == prefixHash
 }
 
@@ -1210,10 +1262,10 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				f.prefixHash = 0
 			} else {
 				f.lastTerm = stTerm
-				if stStaged == stDur {
+				if stStaged == stDur && stHash != 0 {
 					f.prefixHash = stHash
 				} else {
-					f.prefixHash = 0
+					f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
 				}
 			}
 			f.seedAnchorsFromWALLocked()
@@ -1223,10 +1275,14 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 			if stDur > 0 && stTerm > f.lastTerm {
 				f.lastTerm = stTerm
 			}
-			if stStaged == stDur {
+			if stDur == 0 {
+				f.prefixHash = 0
+			} else if stStaged == stDur && stHash != 0 {
 				f.prefixHash = stHash
+			} else if f.prefixHash == 0 {
+				f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
 			}
-			if f.durableLSN > 0 {
+			if f.durableLSN > 0 && f.prefixHash != 0 {
 				f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
 			}
 		}
@@ -1548,24 +1604,29 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	}
 
 	// Check exact prefix hash match when the batch starts right at durableLSN+1.
-	if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && batch.PrevPrefixHash != 0 && f.prefixHash != 0 && batch.PrevPrefixHash != f.prefixHash {
-		reason := fmt.Sprintf("prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", f.durableLSN, batch.PrevPrefixHash, f.prefixHash)
-		f.recordDivergenceLocked(ctx, "prefix_mismatch", reason)
-		if f.store != nil {
-			return f.needTruncateAckLocked(reason)
+	if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && batch.PrevPrefixHash != 0 {
+		if f.durableLSN > 0 && f.prefixHash == 0 {
+			f.prefixHash = f.resolveDurablePrefixHashLocked(f.durableLSN)
 		}
-		f.needsCatchup = true
-		return ReplAckMsg{
-			ShardID:     f.shardID,
-			Epoch:       f.epoch,
-			Term:        f.term,
-			OK:          false,
-			NeedCatchup: true,
-			LastTerm:    f.lastTerm,
-			DurableLSN:  f.durableLSN,
-			AppliedLSN:  f.appliedLSN,
-			PrefixHash:  f.prefixHash,
-			ErrMsg:      reason,
+		if f.prefixHash != 0 && batch.PrevPrefixHash != f.prefixHash {
+			reason := fmt.Sprintf("prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", f.durableLSN, batch.PrevPrefixHash, f.prefixHash)
+			f.recordDivergenceLocked(ctx, "prefix_mismatch", reason)
+			if f.store != nil {
+				return f.needTruncateAckLocked(reason)
+			}
+			f.needsCatchup = true
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      reason,
+			}
 		}
 	}
 
@@ -1712,6 +1773,22 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 			isWALConflict := errors.Is(err, wal.ErrPrefixHashMismatch) ||
 				errors.Is(err, wal.ErrNonMonotonicLSN) ||
 				errors.Is(err, wal.ErrInvalidTermBarrier)
+			if isFollowerClosedErr(err) {
+				// the store closed after the WAL append.  after the next open the
+				// follower reads the record from the WAL, and the record applies
+				// when the primary commits it.
+				return ReplAckMsg{
+					ShardID:    f.shardID,
+					Epoch:      f.epoch,
+					Term:       f.term,
+					OK:         false,
+					LastTerm:   f.lastTerm,
+					DurableLSN: f.durableLSN,
+					AppliedLSN: f.appliedLSN,
+					PrefixHash: f.prefixHash,
+					ErrMsg:     err.Error(),
+				}
+			}
 			_, stDur, stStaged, _ := f.store.WALState()
 			if isWALConflict && max(stDur, stStaged) <= f.durableLSN {
 				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())

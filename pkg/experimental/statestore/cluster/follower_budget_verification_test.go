@@ -1006,3 +1006,100 @@ func TestClassifyRPCErrorOverlayFullKVAndQueue(t *testing.T) {
 		require.True(t, isRej)
 	}
 }
+
+// TestFollowerZeroCachedHashRejectsConflictingPrefix verifies across both KV
+// and Queue (and both overlap and truncate paths) that:
+//  1. When stagedLSN > durableLSN and SyncFromStore runs, Follower resolves the
+//     durable tip's actual PrefixHash from the WAL instead of leaving
+//     f.prefixHash == 0, and rejects a conflicting record/anchor in a new term.
+//  2. Even if cached hashes (f.prefixHash / recentHistory) are forced to 0,
+//     verifyLocalAnchorLocked and verifyOverlapRecordsLocked fall through to
+//     the WAL and never treat a zero cached/WAL hash as matching a non-zero
+//     incoming hash (including when f.wal == nil).
+func TestFollowerZeroCachedHashRejectsConflictingPrefix(t *testing.T) {
+	for _, kind := range []string{"kv", "queue"} {
+		for _, mode := range []string{"overlap", "truncate"} {
+			t.Run(kind+"/"+mode+"/staged_ahead_of_durable", func(t *testing.T) {
+				fx := openFollowerBudgetFixture(t, kind, 16<<20)
+				r1 := fx.makeRec(1, 1, 0, "base")
+				ack := fx.follower.HandleBatch(ReplBatchMsg{
+					ShardID: fx.shardID,
+					Epoch:   1,
+					Term:    1,
+					Records: []wal.Record{r1},
+				})
+				require.True(t, ack.OK, ack.ErrMsg)
+				require.Zero(t, fx.committedLSN())
+
+				// Stage LSN 2 ahead of durable LSN 1, then SyncFromStore.
+				r2 := fx.makeRec(1, 2, r1.PrefixHash, "staged-only")
+				_, err := fx.wal.AppendStaged(r2, false)
+				require.NoError(t, err)
+				fx.follower.SyncFromStore()
+				require.Equal(t, r1.PrefixHash, fx.follower.prefixHash,
+					"SyncFromStore must resolve durable tip PrefixHash from WAL when stagedLSN > durableLSN")
+
+				other := fx.makeRec(1, 1, 0, "conflicting-different")
+				require.NotEqual(t, r1.PrefixHash, other.PrefixHash)
+
+				b := ReplBatchMsg{
+					ShardID:            fx.shardID,
+					Epoch:              2,
+					Term:               2,
+					LeaderCommittedLSN: 1,
+				}
+				if mode == "overlap" {
+					b.Records = []wal.Record{other}
+				} else {
+					b.TruncateToLSN = 1
+					b.TruncateToTerm = 1
+					b.TruncateToHash = other.PrefixHash
+				}
+
+				rej := fx.follower.HandleBatch(b)
+				require.False(t, rej.OK, "conflicting prefix must be rejected")
+				require.Zero(t, fx.committedLSN(), "conflicting prefix must never advance CommittedLSN")
+				require.Zero(t, fx.appliedLSN(), "conflicting prefix must never advance AppliedLSN")
+			})
+
+			t.Run(kind+"/"+mode+"/forced_zero_cache_defense", func(t *testing.T) {
+				fx := openFollowerBudgetFixture(t, kind, 16<<20)
+				r1 := fx.makeRec(1, 1, 0, "base")
+				ack := fx.follower.HandleBatch(ReplBatchMsg{
+					ShardID: fx.shardID,
+					Epoch:   1,
+					Term:    1,
+					Records: []wal.Record{r1},
+				})
+				require.True(t, ack.OK, ack.ErrMsg)
+				require.Zero(t, fx.committedLSN())
+
+				other := fx.makeRec(1, 1, 0, "conflicting-different")
+				require.NotEqual(t, r1.PrefixHash, other.PrefixHash)
+
+				// Force cached tip and history hashes to 0; WAL lookup must still reject.
+				fx.follower.mu.Lock()
+				fx.follower.prefixHash = 0
+				fx.follower.recentHistory[1] = appliedMeta{term: 1, prefixHash: 0}
+				require.False(t, fx.follower.verifyLocalAnchorLocked(1, 1, other.PrefixHash),
+					"verifyLocalAnchorLocked must reject conflicting hash via WAL fallback when cache is 0")
+				require.True(t, fx.follower.verifyLocalAnchorLocked(1, 1, r1.PrefixHash),
+					"verifyLocalAnchorLocked must accept matching hash via WAL fallback when cache is 0")
+				ok, _ := fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
+				require.False(t, ok, "verifyOverlapRecordsLocked must reject conflicting hash via WAL fallback when cache is 0")
+				ok, _ = fx.follower.verifyOverlapRecordsLocked([]wal.Record{r1}, false)
+				require.True(t, ok, "verifyOverlapRecordsLocked must accept matching hash via WAL fallback when cache is 0")
+
+				// Without WAL, zero cached hash must fail closed even for a non-zero incoming hash.
+				savedWAL := fx.follower.wal
+				fx.follower.wal = nil
+				require.False(t, fx.follower.verifyLocalAnchorLocked(1, 1, other.PrefixHash),
+					"verifyLocalAnchorLocked must fail closed when cached hash is 0 and WAL is nil")
+				ok, _ = fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
+				require.False(t, ok, "verifyOverlapRecordsLocked must fail closed when cached hash is 0 and WAL is nil")
+				fx.follower.wal = savedWAL
+				fx.follower.mu.Unlock()
+			})
+		}
+	}
+}
