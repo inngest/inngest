@@ -12,7 +12,7 @@ import (
 
 func FieldDescription(field protoreflect.FieldDescriptor) string {
 	description := string(field.JSONName())
-	if schema := openAPISchema(field); schema != nil && schema.GetDescription() != "" {
+	if schema := FieldSchema(field); schema != nil && schema.GetDescription() != "" {
 		description = schema.GetDescription()
 	}
 	if values := FieldEnum(field); len(values) > 0 {
@@ -22,14 +22,15 @@ func FieldDescription(field protoreflect.FieldDescriptor) string {
 }
 
 func FieldEnum(field protoreflect.FieldDescriptor) []string {
-	schema := openAPISchema(field)
+	schema := FieldSchema(field)
 	if schema == nil {
 		return nil
 	}
 	return append([]string(nil), schema.GetEnum()...)
 }
 
-func openAPISchema(field protoreflect.FieldDescriptor) *openapiv2.JSONSchema {
+// FieldSchema returns the OpenAPI field metadata shared by REST and MCP.
+func FieldSchema(field protoreflect.FieldDescriptor) *openapiv2.JSONSchema {
 	opts := field.Options()
 	if !proto.HasExtension(opts, openapiv2.E_Openapiv2Field) {
 		return nil
