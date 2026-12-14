@@ -84,3 +84,14 @@ it('selects only the concrete reads offered for a requested wildcard', () => {
     requestedPermissionLevels({ groups, scopes: ['insights:read:prompt'] }),
   ).toEqual({});
 });
+
+it('selects only the concrete writes offered for a requested wildcard', () => {
+  const write = ['apps:write:sync'];
+  const groups = [{ resource: 'apps', read: [], write }];
+  const levels = requestedPermissionLevels({
+    groups,
+    scopes: ['apps:write:*'],
+  });
+  expect(levels).toEqual({ apps: 'write' });
+  expect(selectedPermissionGrants(groups, levels)).toEqual(write);
+});
