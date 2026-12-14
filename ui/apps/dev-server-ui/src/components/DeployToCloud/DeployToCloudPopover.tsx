@@ -12,22 +12,13 @@ import { useTracking } from '@/hooks/useTracking';
 type Action =
   | 'viewed'
   | 'opened'
-  | 'login_copied'
   | 'deploy_copied'
   | 'signup_clicked'
   | 'setup_guide_clicked'
   | 'hosting_options_clicked';
 
-function Command({
-  command,
-  onCopied,
-}: {
-  command: 'login' | 'deploy';
-  onCopied: () => void;
-}) {
-  const code = `npx inngest-cli@latest ${
-    command === 'login' ? 'login --force' : command
-  }`;
+function DeployCommand({ onCopied }: { onCopied: () => void }) {
+  const code = 'npx inngest-cli@latest deploy';
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   useEffect(() => {
     if (state !== 'copied') return;
@@ -54,7 +45,7 @@ function Command({
           kind="secondary"
           appearance="outlined"
           size="small"
-          aria-label={`Copy ${command} command`}
+          aria-label="Copy deploy command"
           iconSide="left"
           icon={state === 'copied' ? <RiCheckLine /> : <RiFileCopy2Line />}
           label={state === 'copied' ? 'Copied!' : 'Copy'}
@@ -128,46 +119,35 @@ export function DeployToCloudPopover() {
             Compute is available to select accounts.
           </p>
         </div>
-        <div className="space-y-6 px-4">
-          <div className="space-y-3">
-            <div className="space-y-[5px]">
-              <h3 className="text-basis text-[13px] font-medium">1. Log in</h3>
-              <p>
-                Choose only Production in your browser.{' '}
-                <span className="inline-block">
-                  New to Inngest Cloud?{' '}
-                  <Link
-                    className="inline text-xs"
-                    href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
-                    onClick={() => track('signup_clicked')}
-                  >
-                    Sign up
-                  </Link>
-                </span>
-              </p>
-            </div>
-            <Command command="login" onCopied={() => track('login_copied')} />
+        <div className="space-y-3 px-4">
+          <div className="space-y-[5px]">
+            <h3 className="text-basis text-[13px] font-medium">
+              Deploy to Inngest Compute
+            </h3>
+            <p>
+              Open your app folder and start Docker.{' '}
+              <Link
+                className="inline text-xs"
+                href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
+                onClick={() => track('setup_guide_clicked')}
+              >
+                Set up your Dockerfile and inngest.toml
+              </Link>
+            </p>
           </div>
-          <div className="space-y-3">
-            <div className="space-y-[5px]">
-              <h3 className="text-basis text-[13px] font-medium">
-                2. Deploy to Inngest Compute
-              </h3>
-              <p>
-                Start Docker and open your app folder.{' '}
-                <Link
-                  className="inline text-xs"
-                  href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
-                  onClick={() => track('setup_guide_clicked')}
-                >
-                  View setup guide
-                </Link>
-              </p>
-            </div>
-            <Command command="deploy" onCopied={() => track('deploy_copied')} />
-          </div>
+          <DeployCommand onCopied={() => track('deploy_copied')} />
         </div>
-        <div className="border-subtle border-t px-4 pt-3">
+        <div className="border-subtle flex flex-col items-start gap-2 border-t px-4 pt-3">
+          <p>
+            New to Inngest Cloud?{' '}
+            <Link
+              className="inline text-xs"
+              href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
+              onClick={() => track('signup_clicked')}
+            >
+              Sign up
+            </Link>
+          </p>
           <Link
             className="inline text-xs"
             href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"
