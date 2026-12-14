@@ -9,20 +9,20 @@ import (
 	"github.com/google/uuid"
 	chtracing "github.com/inngest/inngest/pkg/clickhouse/tracing"
 	"github.com/inngest/inngest/pkg/cqrs"
-	duckdbtracing "github.com/inngest/inngest/pkg/duckdb/tracing"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	statev1 "github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	v3listener "github.com/inngest/inngest/pkg/tracing/v3/listener"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
 // TestDualWriteThenClickHouseQueryRoundTrip drives the real execution lifecycle
-// listener (duckdbtracing.NewListenerWithInserter wired to
+// listener (v3listener.NewWithInserter wired to
 // chtracing.NewClickHouseInserter) through a full scheduled->started->finished
-// run and one event, then reads them back through chquery.Wrap — proving the
+// run and one event, then reads them back through chquery.Wrap -- proving the
 // write and read sides agree end to end against real ClickHouse.
 func TestDualWriteThenClickHouseQueryRoundTrip(t *testing.T) {
 	h := requireClickHouse(t)
@@ -53,7 +53,12 @@ func TestDualWriteThenClickHouseQueryRoundTrip(t *testing.T) {
 	}
 
 	ins := chtracing.NewClickHouseInserter(h.Write)
-	l := duckdbtracing.NewListenerWithInserter(ins)
+	l := v3listener.NewWithInserter(ins, v3listener.WithBackendName("clickhouse"))
+	t.Cleanup(func() {
+		if c, ok := l.(v3listener.Closer); ok {
+			_ = c.Close(context.Background())
+		}
+	})
 	l.OnFunctionScheduled(ctx, md, queue.Item{}, nil)
 	l.OnFunctionStarted(ctx, md, queue.Item{}, nil)
 	l.OnFunctionFinished(ctx, md, queue.Item{}, nil, statev1.DriverResponse{
