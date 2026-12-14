@@ -12,9 +12,9 @@ import (
 	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	chtracing "github.com/inngest/inngest/pkg/clickhouse/tracing"
 	dbclickhouse "github.com/inngest/inngest/pkg/db/clickhouse"
-	duckdbtracing "github.com/inngest/inngest/pkg/duckdb/tracing"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/logger"
+	v3listener "github.com/inngest/inngest/pkg/tracing/v3/listener"
 	"github.com/inngest/inngest/pkg/util"
 )
 
@@ -178,12 +178,16 @@ func setupClickHouseDualWrite(ctx context.Context, opts StartOpts) (execution.Sy
 		}
 	}
 
-	ins := chtracing.NewClickHouseInserter(h.Write, chtracing.WithAsyncInsert(h.Caps.UseAsyncInsert))
-	var listenerOpts []duckdbtracing.Option
+	ins := chtracing.NewClickHouseInserter(
+		h.Write,
+		chtracing.WithAsyncInsert(h.Caps.UseAsyncInsert),
+		chtracing.WithAliveCheck(h.Alive),
+	)
+	listenerOpts := []v3listener.Option{v3listener.WithBackendName("clickhouse")}
 	if h.Caps.FlushInterval > 0 {
-		listenerOpts = append(listenerOpts, duckdbtracing.WithBatchInterval(h.Caps.FlushInterval))
+		listenerOpts = append(listenerOpts, v3listener.WithBatchInterval(h.Caps.FlushInterval))
 	}
-	baseListener := duckdbtracing.NewListenerWithInserter(ins, listenerOpts...)
+	baseListener := v3listener.NewWithInserter(ins, listenerOpts...)
 
 	return &clickHouseListener{
 		SyncLifecycleListener: baseListener,
@@ -191,7 +195,7 @@ func setupClickHouseDualWrite(ctx context.Context, opts StartOpts) (execution.Sy
 	}, h
 }
 
-var _ duckdbtracing.Closer = (*clickHouseListener)(nil)
+var _ v3listener.Closer = (*clickHouseListener)(nil)
 
 // clickHouseListener wraps the tracing v3 batching listener so Close flushes
 // pending batches and closes the ClickHouse driver handle (including stopping
@@ -203,7 +207,7 @@ type clickHouseListener struct {
 
 func (l *clickHouseListener) Close(ctx context.Context) error {
 	var err error
-	if c, ok := l.SyncLifecycleListener.(duckdbtracing.Closer); ok {
+	if c, ok := l.SyncLifecycleListener.(v3listener.Closer); ok {
 		err = c.Close(ctx)
 	}
 	return errors.Join(err, l.handle.Close(ctx))
