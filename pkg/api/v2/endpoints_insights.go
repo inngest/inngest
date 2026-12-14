@@ -373,6 +373,10 @@ func toInsightsTable(schema insights.TableSchema) *apiv2.InsightsTable {
 }
 
 func (s *Service) queryInsightsClickHouse(ctx context.Context, req *apiv2.QueryInsightsRequest) (resp *apiv2.QueryInsightsResponse, err error) {
+	if s.clickHouse.ReadOnly == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented,
+			"Insights in remote/cloud ClickHouse mode requires --clickhouse-readonly-dsn pointing to a dedicated read-only user (e.g. inngest_insights)")
+	}
 	start := time.Now()
 
 	defer func() {

@@ -349,6 +349,8 @@ func toRunsQueryOpt(
 				status = enums.RunStatusCancelled
 			case models.FunctionRunStatusFailed:
 				status = enums.RunStatusFailed
+			case models.FunctionRunStatusSkipped:
+				status = enums.RunStatusSkipped
 			default:
 				// unknown status
 				continue

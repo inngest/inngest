@@ -674,6 +674,41 @@ func TestDevEndpoint_ReturnsInfoInDevMode(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestDevEndpoint_RedactsConnectionDSNs(t *testing.T) {
+	ds := newTestDevServer(t)
+	ds.Opts = StartOpts{
+		Config: config.Config{
+			ServerKind: headers.ServerKindDev,
+		},
+		ClickHouseDSN:         "clickhouse://ch_user:super-secret-ch-rw@example.com:9440/inngest",
+		ClickHouseReadOnlyDSN: "clickhouse://ch_ro:super-secret-ch-ro@example.com:9440/inngest",
+		PostgresURI:           "postgres://pg_user:super-secret-pg@example.com:5432/inngest",
+		RedisURI:              "redis://:super-secret-redis@example.com:6379/0",
+	}
+
+	noAuthMiddleware := func(next http.Handler) http.Handler { return next }
+	api := NewDevAPI(ds, DevAPIOptions{AuthMiddleware: noAuthMiddleware})
+
+	req := httptest.NewRequest("GET", "/dev", nil)
+	w := httptest.NewRecorder()
+	api.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	for _, secret := range []string{
+		"super-secret-ch-rw",
+		"super-secret-ch-ro",
+		"super-secret-pg",
+		"super-secret-redis",
+		"clickhouse_dsn",
+		"clickhouse_readonly_dsn",
+		"postgres_uri",
+		"redis_uri",
+	} {
+		require.NotContains(t, body, secret, "/dev must never expose %q", secret)
+	}
+}
+
 func TestDevEndpoint_DuckdbInsightsFlagReflectsDuckDBConnection(t *testing.T) {
 	t.Run("false when DuckDB is nil", func(t *testing.T) {
 		ds := newTestDevServer(t)
