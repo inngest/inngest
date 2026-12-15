@@ -66,6 +66,14 @@ export const Route = createFileRoute('/api/csp-report')({
   server: {
     handlers: {
       POST: async ({ request }) => {
+        if (
+          process.env.NODE_ENV === 'development' &&
+          inngest.mode === 'cloud' &&
+          !inngest.eventKey
+        ) {
+          return new Response(null, { status: 204 });
+        }
+
         const body = await request.json();
         const normalizedBody = normalizeCspReport(body);
         await inngest.send(cspViolationEvent.create(normalizedBody));
