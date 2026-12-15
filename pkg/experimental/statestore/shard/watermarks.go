@@ -65,6 +65,11 @@ type Watermarks struct {
 	// BufferedPrimaryWAL allows C to pass D after follower syncs.  P must
 	// stay at or below D so recovery can find every saved commit.
 	BufferedPrimaryWAL bool
+	// PrimaryPreCommit is the Path B named exception for engines (Runs) that
+	// mutate hot slabs on the primary before WAL commit.  It relaxes ONLY
+	// A <= C to A <= S when Primary is true; followers (Primary == false)
+	// always enforce strict A <= C.
+	PrimaryPreCommit bool
 }
 
 // CheckLSNOrder reports the first violation of the ordering rules in
@@ -92,7 +97,11 @@ func (w Watermarks) CheckLSNOrder() error {
 	if w.K > w.A {
 		return fmt.Errorf("shard: LSNOrder violated: K=%d > A=%d (%+v)", w.K, w.A, w)
 	}
-	if w.A > w.C {
+	if w.PrimaryPreCommit && w.Primary {
+		if w.A > w.S {
+			return fmt.Errorf("shard: LSNOrder violated: A=%d > S=%d with PrimaryPreCommit (%+v)", w.A, w.S, w)
+		}
+	} else if w.A > w.C {
 		return fmt.Errorf("shard: LSNOrder violated: A=%d > C=%d (%+v)", w.A, w.C, w)
 	}
 	if w.ApplyNeedsPersistedCommit && w.A > w.P {

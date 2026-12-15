@@ -730,6 +730,45 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, coord.Close())
 	}
 
+	{
+		// 5. demoted primary rollback with TruncateWAL and RebuildFromWAL.
+		env := newTestRuntimeEnv(t, 1018, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		var anchor Staged
+		for i := 1; i <= 3; i++ {
+			st, sErr := env.rt.StageWithHook(encodeMapOps(mapOp{Key: fmt.Sprintf("b%d", i), Val: "v"}), func(id RecordID) error {
+				env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+				return nil
+			})
+			require.NoError(t, sErr)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+			if i == 1 {
+				anchor = st
+			}
+		}
+		env.rt.AdvanceCommit(1)
+		_, _, _, fErr := env.rt.Fence()
+		require.NoError(t, fErr)
+		var events []TraceEvent
+		env.rt.SetTraceSink(func(ev TraceEvent) {
+			events = append(events, ev)
+		})
+		require.NoError(t, env.rt.TruncateWAL(anchor.Record.Term, 1, anchor.Record.PrefixHash))
+		require.NoError(t, env.rt.RebuildFromWAL(ctx, 1, func([]wal.Record, uint64) error { return nil }))
+		env.rt.SetTraceSink(nil)
+		require.Len(t, events, 2)
+		require.Equal(t, "TruncateWAL", events[0].Action)
+		require.Equal(t, uint64(1), events[0].Watermarks.D)
+		require.Equal(t, "RebuildFromWAL", events[1].Action)
+		require.Equal(t, uint64(1), events[1].Watermarks.A)
+		require.NoError(t, events[1].Watermarks.CheckLSNOrder())
+	}
+
 	// Verify 100% of static "shard.*" Buggify points were hit dynamically!
 	hitMu.Lock()
 	var missing []string

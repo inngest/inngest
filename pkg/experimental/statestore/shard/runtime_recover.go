@@ -252,8 +252,11 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 						return err
 					}
 				}
-			default:
+			case wal.RecShardReset, wal.RecShardTruncate, wal.RecCheckpoint:
 				staging.SetLastLSN(rec.LSN)
+			default:
+				return fmt.Errorf("%w: shard %d unexpected WAL record type %s (expected %s) at lsn %d",
+					wal.ErrInvalidRecord, r.shardID, rec.Type, r.recordType, rec.LSN)
 			}
 			return nil
 		}); err != nil {

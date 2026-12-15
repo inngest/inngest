@@ -10,6 +10,13 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
+// installRollbackObserver is optionally implemented by engines that must clear
+// tentative verified-snapshot state when ResetFromSnapshot rolls back after
+// verification (for example, on WAL reset, checkpoint, or marker removal error).
+type installRollbackObserver interface {
+	OnInstallRollback()
+}
+
 // Wiping reports whether WipeForInstall is currently running.  Read entry
 // points check Wiping (directly or through WithEngine) to fail fast with a
 // transient error without waiting for the wipe to finish.
@@ -253,6 +260,9 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 		r.persistedLSN.Store(0)
 		r.committedLSN.Store(0)
 		r.quorumLSN.Store(0)
+		if obs, ok := r.engine.(installRollbackObserver); ok {
+			obs.OnInstallRollback()
+		}
 		r.broadcastCommitWaiters()
 		r.broadcastApplyWaiters()
 		r.assertLSNOrder()

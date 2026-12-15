@@ -59,6 +59,12 @@ type RuntimeConfig struct {
 	RecordType                wal.RecordType
 	VisibilityMode            VisibilityMode
 	ApplyNeedsPersistedCommit bool
+	// AllowPrimaryApplyBeforeCommit enables the Path B named exception for
+	// engines (Runs) that mutate hot slabs on the primary before WAL commit.
+	// On primaries (ReplicaOnly == false), A may advance up to S (A <= S) via
+	// AdvancePrimaryAppliedLSN while followers (ReplicaOnly == true) continue
+	// to enforce strict A <= C.
+	AllowPrimaryApplyBeforeCommit bool
 	// ExternalCommitPersist leaves commit persistence to the node.  it must
 	// call NotifyPersistedCommit to resume apply after a sync.
 	ExternalCommitPersist bool
@@ -66,12 +72,28 @@ type RuntimeConfig struct {
 	Engine   Engine
 	WAL      *wal.WAL
 	WALCoord *wal.NodeWALCoordinator
-	Clock    sys.Clock
-	DirtySet *DirtySet
-	Observer LifecycleObserver
+	// WALFS and WALOpts allow OpenRuntime to open and own a standalone private
+	// *wal.WAL when WAL and WALCoord are both nil. Runtime.Close closes an owned
+	// WAL (unless AbandonWALAfterCrash was called).
+	WALFS   sys.FileStore
+	WALOpts []wal.Option
+	// OnWALOpened is invoked after the WAL is resolved or opened and strictly
+	// before recoverOnOpen runs (allowing engines to inspect persisted WAL state
+	// before initializing off-heap indexes).
+	OnWALOpened func(w *wal.WAL) error
+	// OnRuntimeCreated is invoked once after *Runtime is constructed and before
+	// recoverOnOpen runs so engine callbacks invoked during recovery can inspect
+	// runtime state safely.
+	OnRuntimeCreated func(r *Runtime)
+	Clock       sys.Clock
+	DirtySet    *DirtySet
+	Observer    LifecycleObserver
 
-	Term        uint64
-	StartFenced bool
+	Term uint64
+	// AllowZeroInitialTerm keeps Term at 0 on a brand-new shard when cfg.Term == 0
+	// instead of defaulting to 1.
+	AllowZeroInitialTerm bool
+	StartFenced          bool
 	// CommitTracking makes Finish wait for the replicator.  a local WAL sync
 	// alone cannot confirm a replicated write.
 	CommitTracking bool
@@ -121,13 +143,16 @@ type walPinEntry struct {
 type Runtime struct {
 	shardID                   uint32
 	recordType                wal.RecordType
-	visibilityMode            VisibilityMode
-	applyNeedsPersistedCommit bool
-	externalCommitPersist     bool
+	visibilityMode                VisibilityMode
+	applyNeedsPersistedCommit     bool
+	allowPrimaryApplyBeforeCommit bool
+	externalCommitPersist         bool
 	engine                    Engine
 	bgErrChecker              BackgroundErrorChecker
 	wal                       *wal.WAL
 	walCoord                  *wal.NodeWALCoordinator
+	ownWAL                    bool
+	abandonedWAL              atomic.Bool
 	clock                     sys.Clock
 	dirtySet                  *DirtySet
 	onStagingPressure         func()
@@ -172,12 +197,19 @@ type Runtime struct {
 	commitWaitMu lockrank.Mutex[lockrank.RuntimeCommitWait]
 	commitWaitCh chan struct{}
 	applyWaitCh  chan struct{}
+	// commitWaitTaken and applyWaitTaken are true when a waiter has read the
+	// channel since the last broadcast.  a broadcast with no waiter keeps the
+	// channel, so a commit or apply with no waiter does not allocate.
+	commitWaitTaken bool
+	applyWaitTaken  bool
 
 	unfenceMu     lockrank.Mutex[lockrank.RuntimeUnfence]
 	fenceCh       chan struct{}
 	fenceChClosed bool
 	escalating    bool
 	escalateDone  chan struct{}
+	rebuilding    bool
+	rebuildDone   chan struct{}
 
 	// healthMu is a strict leaf lock guarding healthCh/healthChClosed; never
 	// acquire any other lock while holding healthMu.
@@ -238,8 +270,10 @@ type Runtime struct {
 	hasHealthErr    atomic.Bool
 	hasHook         atomic.Bool
 	hookDetaching   atomic.Bool
-	hasTraceSink    atomic.Bool
-	hasTail         atomic.Bool
+	hasTraceSink         atomic.Bool
+	hasTail              atomic.Bool
+	rebuildingFlag       atomic.Bool
+	followerRebuildDepth atomic.Int32
 }
 
 var _ Log = (*Runtime)(nil)
@@ -265,8 +299,25 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		clk = sys.NewRealClock()
 	}
 	w := cfg.WAL
+	ownWAL := false
 	if w == nil && cfg.WALCoord != nil {
 		w = cfg.WALCoord.WAL()
+	}
+	if w == nil && cfg.WALCoord == nil && cfg.WALFS != nil {
+		var err error
+		w, err = wal.Open(cfg.WALFS, cfg.WALOpts...)
+		if err != nil {
+			return nil, err
+		}
+		ownWAL = true
+	}
+	if cfg.OnWALOpened != nil {
+		if err := cfg.OnWALOpened(w); err != nil {
+			if ownWAL && w != nil {
+				_ = w.Close()
+			}
+			return nil, err
+		}
 	}
 	recType := cfg.RecordType
 	if recType == 0 {
@@ -299,13 +350,15 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	r := &Runtime{
 		shardID:                   cfg.ShardID,
 		recordType:                recType,
-		visibilityMode:            cfg.VisibilityMode,
-		applyNeedsPersistedCommit: cfg.ApplyNeedsPersistedCommit,
-		externalCommitPersist:     cfg.ExternalCommitPersist,
+		visibilityMode:                cfg.VisibilityMode,
+		applyNeedsPersistedCommit:     cfg.ApplyNeedsPersistedCommit,
+		allowPrimaryApplyBeforeCommit: cfg.AllowPrimaryApplyBeforeCommit,
+		externalCommitPersist:         cfg.ExternalCommitPersist,
 		engine:                    cfg.Engine,
 		bgErrChecker:              bgErrChecker,
 		wal:                       w,
 		walCoord:                  cfg.WALCoord,
+		ownWAL:                    ownWAL,
 		clock:                     clk,
 		dirtySet:                  cfg.DirtySet,
 		observer:                  cfg.Observer,
@@ -335,8 +388,12 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	r.fenced.Store(cfg.StartFenced)
 	if cfg.Term > 0 {
 		r.term.Store(cfg.Term)
-	} else {
+	} else if !cfg.AllowZeroInitialTerm {
 		r.term.Store(1)
+	}
+
+	if cfg.OnRuntimeCreated != nil {
+		cfg.OnRuntimeCreated(r)
 	}
 
 	if err := r.recoverOnOpen(ctx); err != nil {
@@ -344,6 +401,9 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 			r.walCoord.UnregisterShard(r.shardID)
 			r.walRegistered.Store(false)
 			r.reclaimFloor.Store(0)
+		}
+		if r.ownWAL && r.wal != nil {
+			_ = r.wal.Close()
 		}
 		return nil, err
 	}
@@ -372,6 +432,151 @@ func ResolveWAL(w *wal.WAL, coord *wal.NodeWALCoordinator) *wal.WAL {
 // WAL returns the resolved *wal.WAL attached to this runtime (may be nil).
 func (r *Runtime) WAL() *wal.WAL { return r.wal }
 
+// HasWAL reports whether a WAL is attached to this runtime.
+func (r *Runtime) HasWAL() bool { return r.wal != nil }
+
+// WALPerShardLSN reports whether the attached WAL uses per-shard monotonic LSNs.
+func (r *Runtime) WALPerShardLSN() bool {
+	if r.wal == nil {
+		return false
+	}
+	return r.wal.PerShardLSN()
+}
+
+// WALStats returns a point-in-time snapshot of WAL metrics (zero value if no WAL).
+func (r *Runtime) WALStats() wal.Stats {
+	if r.wal == nil {
+		return wal.Stats{}
+	}
+	return r.wal.Stats()
+}
+
+// WALExcessSealedMaxLSN returns the highest non-superseded LSN for this shard
+// in excess sealed WAL segments pushing total WAL bytes above keepBytes.
+func (r *Runtime) WALExcessSealedMaxLSN(keepBytes int64) uint64 {
+	if r.wal == nil {
+		return 0
+	}
+	return r.wal.ShardExcessSealedMaxLSN(r.shardID, keepBytes)
+}
+
+// WALRetainedBytes returns total on-disk WAL bytes currently attributed to this shard.
+func (r *Runtime) WALRetainedBytes() int64 {
+	if r.wal == nil {
+		return 0
+	}
+	return r.wal.ShardRetainedBytes(r.shardID)
+}
+
+// WALSealActiveSegment seals the active WAL segment so subsequent reclaim passes
+// can reclaim it once checkpoints advance.
+func (r *Runtime) WALSealActiveSegment() error {
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if r.wal == nil {
+		return nil
+	}
+	err := r.wal.SealActiveSegment()
+	if err != nil && Classify(err) == ClassFatalStorage {
+		r.latchHealthErr(err)
+	}
+	return err
+}
+
+// WALPinnedSegments returns the number of sealed WAL segments pinned at the last reclaim.
+func (r *Runtime) WALPinnedSegments() int {
+	if r.wal == nil {
+		return 0
+	}
+	return int(r.wal.PinnedSegments())
+}
+
+// WALHalted reports whether the attached WAL has permanently halted on an I/O error.
+func (r *Runtime) WALHalted() bool {
+	return r.wal != nil && r.wal.Halted()
+}
+
+// WALHaltErr returns the underlying halt error of the attached WAL, if any.
+func (r *Runtime) WALHaltErr() error {
+	if r.wal == nil {
+		return nil
+	}
+	return r.wal.HaltErr()
+}
+
+// WALMinRetainedLSN returns the lowest WAL LSN retained on disk for this shard.
+func (r *Runtime) WALMinRetainedLSN() uint64 {
+	if r.wal == nil {
+		return 0
+	}
+	return r.wal.ShardMinRetainedLSN(r.shardID)
+}
+
+// WALCheckpoint returns the raw wal.ckpt replay start LSN for this shard.
+func (r *Runtime) WALCheckpoint() uint64 {
+	if r.wal == nil {
+		return 0
+	}
+	return r.wal.Checkpoint(r.shardID)
+}
+
+// SetWALDelay live-updates the WAL group-commit delay and flushes when d == 0.
+func (r *Runtime) SetWALDelay(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	if r.closed.Load() || r.closing.Load() || r.wal == nil {
+		return
+	}
+	r.wal.SetWALDelay(d)
+	if d == 0 {
+		_ = r.wal.Flush()
+	}
+}
+
+// WALDelay returns the attached WAL's configured group-commit delay.
+func (r *Runtime) WALDelay() time.Duration {
+	if r.wal == nil {
+		return 0
+	}
+	return r.wal.WALDelay()
+}
+
+// AbandonWALAfterCrash marks the runtime closed and detaches its WAL handle
+// without flushing, syncing, or closing the WAL (for crash-simulation tests).
+func (r *Runtime) AbandonWALAfterCrash() {
+	r.abandonedWAL.Store(true)
+	r.closing.Store(true)
+	r.applyStateMu.Lock()
+	r.applyCond.Broadcast()
+	r.applyStateMu.Unlock()
+	r.unfenceMu.Lock()
+	r.fenced.Store(true)
+	r.stageGen.Add(1)
+	if !r.fenceChClosed {
+		close(r.fenceCh)
+		r.fenceChClosed = true
+	}
+	r.unfenceMu.Unlock()
+	r.closeHealthCh()
+	r.broadcastCommitWaiters()
+	r.broadcastApplyWaiters()
+	stopCh := r.applyStopCh
+	if stopCh != nil {
+		r.applyStopOnce.Do(func() { close(stopCh) })
+		<-r.applyDoneCh
+	}
+	r.flushWG.Wait()
+	r.closed.Store(true)
+	if r.dirtySet != nil {
+		r.dirtySet.Remove(r.shardID)
+	}
+}
+
+// AllowPrimaryApplyBeforeCommit reports whether Path B primary pre-commit apply is enabled.
+func (r *Runtime) AllowPrimaryApplyBeforeCommit() bool { return r.allowPrimaryApplyBeforeCommit }
+
 // ShardID returns this runtime's shard identifier.
 func (r *Runtime) ShardID() uint32 { return r.shardID }
 
@@ -384,8 +589,13 @@ func (r *Runtime) VisibilityMode() VisibilityMode { return r.visibilityMode }
 // Term returns the current replication term.
 func (r *Runtime) Term() uint64 { return r.term.Load() }
 
-// SetTerm updates the shard's current replication term.
-func (r *Runtime) SetTerm(term uint64) { r.term.Store(term) }
+// SetTerm updates the shard's current replication term and wakes commit waiters
+// so term-bound waits observe the transition promptly.
+func (r *Runtime) SetTerm(term uint64) {
+	if r.term.Swap(term) != term {
+		r.broadcastCommitWaiters()
+	}
+}
 
 // StageGen identifies writes that began before a fence, truncation or reset.
 func (r *Runtime) StageGen() uint64 { return r.stageGen.Load() }
@@ -446,11 +656,18 @@ func (r *Runtime) DurableLSN() uint64 {
 }
 
 // StagedLSN returns S from the WAL (or stagedLSN when no WAL is attached).
+// After a permanent WAL halt, wal.haltLocked rolls w.stagedShards back to
+// durableShards; retain r.stagedLSN as a monotonic floor so concurrent Path B
+// pre-commit apply watermarks never observe A > S.
 func (r *Runtime) StagedLSN() uint64 {
 	if r.wal == nil {
 		return r.stagedLSN.Load()
 	}
-	return r.wal.ShardStagedLSN(r.shardID)
+	s := r.wal.ShardStagedLSN(r.shardID)
+	if r.wal.Halted() {
+		s = max(s, r.stagedLSN.Load())
+	}
+	return s
 }
 
 // QuorumLSN returns Q, the replicator's decided quorum commit LSN.
@@ -528,6 +745,11 @@ func (r *Runtime) ApplyStalled() bool { return r.applyStalled.Load() }
 // SetCommitTracking toggles external commit tracking mode.
 func (r *Runtime) SetCommitTracking(enabled bool) {
 	r.commitTracking.Store(enabled)
+	if enabled && r.wal != nil {
+		if c := min(r.committedLSN.Load(), r.DurableLSN()); c > 0 {
+			r.wal.RecordCommittedLSN(r.shardID, c)
+		}
+	}
 }
 
 // CommitTracking reports whether external commit tracking mode is enabled.
@@ -535,15 +757,16 @@ func (r *Runtime) CommitTracking() bool {
 	return r.commitTracking.Load()
 }
 
-// isBufferedPrimaryWAL reports when follower syncs can commit a write before
-// the primary syncs its WAL.
+// isBufferedPrimaryWAL reports when follower syncs (or standalone Path B
+// group-commit buffering) can advance primary commit ahead of local WAL fsync.
 func (r *Runtime) isBufferedPrimaryWAL() bool {
-	return !r.replicaOnly.Load() &&
-		r.hasHook.Load() &&
-		r.wal != nil &&
-		r.wal.WALDelay() > 0 &&
-		r.walCoord != nil &&
-		!r.walCoord.IsAutoSync(r.shardID)
+	if r.replicaOnly.Load() || r.wal == nil || r.wal.WALDelay() <= 0 {
+		return false
+	}
+	if r.walCoord != nil {
+		return r.hasHook.Load() && !r.walCoord.IsAutoSync(r.shardID)
+	}
+	return r.allowPrimaryApplyBeforeCommit && !r.commitTracking.Load()
 }
 
 // Watermarks reads the shard's progress without stopping writes.  the values
@@ -566,6 +789,7 @@ func (r *Runtime) watermarksWithReplayStart(rLSN uint64) Watermarks {
 	q := r.quorumLSN.Load()
 	d := r.DurableLSN()
 	s := r.StagedLSN()
+	primary := !r.replicaOnly.Load()
 	return Watermarks{
 		S:                         s,
 		D:                         d,
@@ -577,10 +801,11 @@ func (r *Runtime) watermarksWithReplayStart(rLSN uint64) Watermarks {
 		R:                         rLSN,
 		F:                         f,
 		HasQ:                      hasQ,
-		Primary:                   !r.replicaOnly.Load(),
+		Primary:                   primary,
 		ApplyNeedsPersistedCommit: r.applyNeedsPersistedCommit,
 		WALRegistered:             registered,
 		BufferedPrimaryWAL:        r.isBufferedPrimaryWAL(),
+		PrimaryPreCommit:          r.allowPrimaryApplyBeforeCommit && primary,
 	}
 }
 
@@ -602,11 +827,26 @@ func (r *Runtime) visibleLSN() uint64 {
 	return r.appliedLSN.Load()
 }
 
-// clientWritesBlocked checks the fence first.  UnfenceFollower sets
-// replicaOnly before clearing the fence so both checks cannot pass during that
-// transition.
+// clientWritesBlocked checks the fence, follower, and rebuild flags.
+// UnfenceFollower sets replicaOnly before clearing the fence so both checks
+// cannot pass during that transition.
 func (r *Runtime) clientWritesBlocked() bool {
-	return r.fenced.Load() || r.replicaOnly.Load()
+	return r.fenced.Load() || r.replicaOnly.Load() || r.rebuildingFlag.Load()
+}
+
+// BeginFollowerDemotionRebuild scopes a Path B demotion RebuildFromWAL or
+// RebuildFromWALAll call to follower mode (replaying only committed records
+// <= C into DRAM and re-staging uncommitted records (C..D] into Staging so
+// AppliedLSN == CommittedLSN) without flipping ReplicaOnly while A > C.
+// Callers must invoke the returned cleanup function when the rebuild returns.
+func (r *Runtime) BeginFollowerDemotionRebuild() func() {
+	r.followerRebuildDepth.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.followerRebuildDepth.Add(-1)
+		})
+	}
 }
 
 // SetReplicationHook connects the primary to the replicator.  before
@@ -650,6 +890,9 @@ func (r *Runtime) SetReplicationHook(hook ReplicationHook) {
 
 func (r *Runtime) recordDurableCommitInWAL() {
 	if r.wal == nil || r.closed.Load() || r.installing.Load() || r.wipedForInstall.Load() {
+		return
+	}
+	if r.allowPrimaryApplyBeforeCommit && !r.commitTracking.Load() {
 		return
 	}
 	if target := min(r.committedLSN.Load(), r.DurableLSN()); target > 0 {
@@ -1005,6 +1248,38 @@ func (r *Runtime) AdvanceCheckpointLSN(lsn uint64) {
 	r.advanceCheckpointLSN(lsn)
 }
 
+// AdvancePrimaryAppliedLSN advances the applied watermark A on a Path B primary
+// (AllowPrimaryApplyBeforeCommit == true and ReplicaOnly == false) after hot
+// slabs have been mutated and staged at lsn.
+func (r *Runtime) AdvancePrimaryAppliedLSN(lsn uint64) {
+	if !r.allowPrimaryApplyBeforeCommit || r.replicaOnly.Load() {
+		if InvariantsEnabled {
+			panic(fmt.Sprintf("shard: AdvancePrimaryAppliedLSN(%d) invalid (allowPrimaryApplyBeforeCommit=%v replicaOnly=%v)",
+				lsn, r.allowPrimaryApplyBeforeCommit, r.replicaOnly.Load()))
+		}
+		return
+	}
+	if r.advanceAppliedLSN(lsn) {
+		r.broadcastApplyWaiters()
+		r.markDirty()
+		r.assertLSNOrder()
+	}
+}
+
+// SetPrimaryAppliedLSN resets the applied watermark A during a Path B
+// RebuildFromWAL rollback.  Callers must execute under reclaimMu and applyMu
+// (for example, inside Runtime.RebuildFromWAL's replay callback).
+func (r *Runtime) SetPrimaryAppliedLSN(lsn uint64) {
+	if !r.allowPrimaryApplyBeforeCommit {
+		if InvariantsEnabled {
+			panic(fmt.Sprintf("shard: SetPrimaryAppliedLSN(%d) requires AllowPrimaryApplyBeforeCommit", lsn))
+		}
+		return
+	}
+	r.appliedLSN.Store(lsn)
+	r.broadcastApplyWaiters()
+}
+
 // PauseAndDrainOps waits for callers to release the engine.  call it before
 // taking reclaimMu or applyMu because an active operation can need either lock
 // to finish.
@@ -1109,15 +1384,21 @@ func (r *Runtime) recomputeMinPinLocked() {
 
 func (r *Runtime) broadcastCommitWaiters() {
 	r.commitWaitMu.Lock()
-	close(r.commitWaitCh)
-	r.commitWaitCh = make(chan struct{})
+	if r.commitWaitTaken {
+		close(r.commitWaitCh)
+		r.commitWaitCh = make(chan struct{})
+		r.commitWaitTaken = false
+	}
 	r.commitWaitMu.Unlock()
 }
 
 func (r *Runtime) broadcastApplyWaiters() {
 	r.commitWaitMu.Lock()
-	close(r.applyWaitCh)
-	r.applyWaitCh = make(chan struct{})
+	if r.applyWaitTaken {
+		close(r.applyWaitCh)
+		r.applyWaitCh = make(chan struct{})
+		r.applyWaitTaken = false
+	}
 	r.commitWaitMu.Unlock()
 }
 
@@ -1346,9 +1627,20 @@ func (r *Runtime) Close() error {
 	closeErr := r.engine.Close()
 	r.emitTrace("shard.close.engine_closed", "CloseEngine", RecordID{}, nil)
 
-	if r.walCoord != nil && r.walRegistered.Swap(false) {
-		r.reclaimFloor.Store(0)
-		r.walCoord.UnregisterShard(r.shardID)
+	if r.ownWAL && r.wal != nil && !r.abandonedWAL.Load() {
+		if err := r.wal.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	} else if r.walCoord != nil {
+		if r.wal != nil && !r.wal.Halted() && !r.abandonedWAL.Load() {
+			if err := r.wal.Flush(); err != nil && !errors.Is(err, wal.ErrWALClosed) && closeErr == nil {
+				closeErr = err
+			}
+		}
+		if r.walRegistered.Swap(false) {
+			r.reclaimFloor.Store(0)
+			r.walCoord.UnregisterShard(r.shardID)
+		}
 	}
 	if r.dirtySet != nil {
 		r.dirtySet.Remove(r.shardID)

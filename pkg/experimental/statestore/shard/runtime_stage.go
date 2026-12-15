@@ -59,6 +59,9 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 // AppendShardReset, and RollbackOverlayOrCatchup all acquire stageMu.Lock(),
 // none of them can observe or advance past the newly appended LSN until
 // onStaged has registered it in engine staging and per-key serialization state.
+// a caller that passes onStaged gives payload to the runtime and must not
+// change it after the call.  Finish sends that buffer to replication without a
+// copy.
 func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return Staged{}, ErrClosed
@@ -74,7 +77,7 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 		r.stageMu.RUnlock()
 		return Staged{}, ErrClosed
 	}
-	if r.fenced.Load() {
+	if r.fenced.Load() || r.rebuildingFlag.Load() {
 		r.stageMu.RUnlock()
 		return Staged{}, ErrFenced
 	}
@@ -109,6 +112,9 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 				return Staged{}, hookErr
 			}
 		}
+		// without a WAL, D is the last LSN with a record.  a failed hook
+		// leaves no record, so D stays below its LSN and Fence does not
+		// report an LSN that no peer can receive.
 		r.advanceWALLastLSN(lsn)
 		r.stageMu.RUnlock()
 		recPayload := payload
@@ -125,15 +131,22 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 		r.markDirty()
 		r.emitTrace("shard.stage.after_wal", "PrimaryFinishStage", id, nil)
 		return Staged{
-			ID:       id,
-			ResetGen: resetGen,
-			Record:   rec,
+			ID:          id,
+			ResetGen:    resetGen,
+			Record:      rec,
+			ownsPayload: true,
 		}, nil
 	}
 
 	forceSync := r.walCoord == nil || r.walCoord.IsAutoSync(r.shardID) || !r.hasHook.Load() || r.hookDetaching.Load()
-	// the WAL copies the payload during append.  the caller keeps its buffer
-	// until Finish copies the record for replication.
+	// a replication hook calls waitLocal and then publishes the commit.  a
+	// buffered append makes waitLocal return before the record is in the WAL
+	// file, the commit stays below the record, and Finish does not return.
+	if r.walCoord == nil && r.wal.WALDelay() > 0 && !r.autoPersistInWAL && !r.hasHook.Load() && !r.hookDetaching.Load() {
+		forceSync = false
+	}
+	// the WAL copies the payload during append.  a caller of Stage keeps its
+	// buffer until Finish copies the record for replication.
 	rec := wal.Record{
 		Type:    r.recordType,
 		ShardID: r.shardID,
@@ -165,6 +178,7 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 		LSN:      sa.LSN,
 		StageGen: gen,
 	}
+	r.advanceWALLastLSN(sa.LSN)
 	if onStaged != nil {
 		sim.BuggifyYield("shard.stage.before_hook")
 		if hookErr := onStaged(id); hookErr != nil {
@@ -172,16 +186,16 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 			return Staged{}, hookErr
 		}
 	}
-	r.advanceWALLastLSN(sa.LSN)
 	r.stageMu.RUnlock()
 
 	r.markDirty()
 	r.emitTrace("shard.stage.after_wal", "PrimaryFinishStage", id, nil)
 	return Staged{
-		ID:       id,
-		ResetGen: resetGen,
-		Append:   sa,
-		Record:   rec,
+		ID:          id,
+		ResetGen:    resetGen,
+		Append:      sa,
+		Record:      rec,
+		ownsPayload: onStaged != nil,
 	}, nil
 }
 
@@ -195,6 +209,15 @@ func (r *Runtime) finishOutcomeKnown(s Staged) (bool, error) {
 	}
 	if r.resetGen.Load() != s.ResetGen || r.term.Load() != s.ID.Term {
 		return false, nil
+	}
+	if r.visibilityMode == VisibilityPrimaryPreCommit {
+		if r.UnhealthyError() != nil {
+			return false, nil
+		}
+		if r.committedLSN.Load() < s.ID.LSN {
+			return false, nil
+		}
+		return true, nil
 	}
 	if r.committedLSN.Load() < s.ID.LSN || r.visibleLSN() < s.ID.LSN {
 		return false, nil
@@ -261,11 +284,19 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	hook := r.getReplicationHook()
 	if hook != nil {
 		clonedRec = s.Record
-		clonedRec.Payload = bytes.Clone(s.Record.Payload)
+		if !s.ownsPayload {
+			clonedRec.Payload = bytes.Clone(s.Record.Payload)
+		}
 		cloned = true
 		if lsh, ok := hook.(LocalSyncReplicationHook); ok {
+			// the wait closure copies only s.ID and s.Append.  a closure over
+			// all of s moves s to the heap on every Finish call.
+			id, sa := s.ID, s.Append
 			if err := lsh.OnMutationWithLocalSync(ctx, clonedRec, func() error {
-				return r.finishWaitLocal(s)
+				return r.finishWaitLocal(Staged{
+					ID:     id,
+					Append: sa,
+				})
 			}); err != nil {
 				if known, outErr := r.finishOutcomeKnown(s); known {
 					return outErr
@@ -298,7 +329,9 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	if tail := r.getTail(); tail != nil {
 		if !cloned {
 			clonedRec = s.Record
-			clonedRec.Payload = bytes.Clone(s.Record.Payload)
+			if !s.ownsPayload {
+				clonedRec.Payload = bytes.Clone(s.Record.Payload)
+			}
 		}
 		tail.Publish(clonedRec)
 	}
@@ -333,11 +366,34 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 			return wrapOutcomeUnknown(err)
 		}
 	} else {
-		if err := r.waitCommittedWithGen(ctx, s.ID.LSN, true, s.ID.StageGen, s.ID.Term); err != nil {
+		needWaitCommit := r.visibilityMode != VisibilityPrimaryPreCommit ||
+			hook == nil ||
+			r.hookDetaching.Load() ||
+			!r.hasHook.Load() ||
+			r.getReplicationHook() == nil ||
+			r.walCoord != nil ||
+			(r.wal != nil && r.DurableLSN() < s.ID.LSN)
+		if needWaitCommit {
+			if r.visibilityMode == VisibilityPrimaryPreCommit && r.committedLSN.Load() < s.ID.LSN &&
+				(r.hookDetaching.Load() || !r.hasHook.Load() || r.getReplicationHook() == nil) {
+				if known, outErr := r.finishOutcomeKnown(s); known {
+					return outErr
+				}
+				return wrapOutcomeUnknown(ErrFenced)
+			}
+			if err := r.waitCommittedWithResetGen(ctx, s.ID.LSN, true, s.ID.StageGen, s.ID.Term, true, s.ResetGen); err != nil {
+				if known, outErr := r.finishOutcomeKnown(s); known {
+					return outErr
+				}
+				return wrapOutcomeUnknown(err)
+			}
+		} else if c := r.committedLSN.Load(); c < s.ID.LSN {
+			// the replication hook must publish the commit before it returns
+			// nil.  an ack here reports a write that a new primary can discard.
 			if known, outErr := r.finishOutcomeKnown(s); known {
 				return outErr
 			}
-			return wrapOutcomeUnknown(err)
+			return wrapOutcomeUnknown(fmt.Errorf("statestore/shard: shard %d replication hook returned before commit of lsn %d (commit %d)", r.shardID, s.ID.LSN, c))
 		}
 	}
 
@@ -356,12 +412,14 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 	}
 
 	var deterministicErr error
-	if op, ok := r.engine.Staging().(OutcomeProvider); ok {
-		delivered, outErr := op.OutcomeFor(s.ID)
-		if !delivered {
-			return wrapOutcomeUnknown(fmt.Errorf("statestore/shard: outcome not delivered for %s", s.ID))
+	if r.visibilityMode != VisibilityPrimaryPreCommit {
+		if op, ok := r.engine.Staging().(OutcomeProvider); ok {
+			delivered, outErr := op.OutcomeFor(s.ID)
+			if !delivered {
+				return wrapOutcomeUnknown(fmt.Errorf("statestore/shard: outcome not delivered for %s", s.ID))
+			}
+			deterministicErr = outErr
 		}
-		deterministicErr = outErr
 	}
 
 	sim.BuggifyYield("shard.finish.before_ack")
@@ -437,6 +495,21 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 	if r.visibilityMode == VisibilityCommitOverlay {
 		return nil
 	}
+	if r.visibilityMode == VisibilityPrimaryPreCommit {
+		if r.closed.Load() || r.closing.Load() {
+			return ErrClosed
+		}
+		if err := r.UnhealthyError(); err != nil {
+			return err
+		}
+		if r.needsCatchup.Load() || r.installing.Load() {
+			return ErrNeedsCatchup
+		}
+		if r.fenced.Load() || r.resetGen.Load() != startResetGen || r.term.Load() != id.Term {
+			return ErrFenced
+		}
+		return nil
+	}
 	// without a worker, the caller must apply the record before it can return
 	// a visible result.
 	if r.disableBackgroundApplier {
@@ -488,6 +561,7 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 		// fence can wake the waiter between those operations.
 		r.commitWaitMu.Lock()
 		ch := r.applyWaitCh
+		r.applyWaitTaken = true
 		r.commitWaitMu.Unlock()
 
 		if r.appliedLSN.Load() >= id.LSN {
@@ -533,9 +607,27 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 }
 
 // WaitCommitted waits for a commit or returns an error if the shard closes,
-// loses its role or the context ends.
+// fences, truncates/resets, or the context ends. Unlike primary Finish/read
+// waiters, WaitCommitted tracks resetGen rather than term so follower term
+// advances without truncation do not spuriously fail with ErrFenced.
 func (r *Runtime) WaitCommitted(ctx context.Context, lsn uint64) error {
-	return r.waitCommittedWithGen(ctx, lsn, false, 0, 0)
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if lsn == 0 || r.committedLSN.Load() >= lsn {
+		return nil
+	}
+	return r.waitCommittedWithResetGen(ctx, lsn, false, 0, 0, true, r.resetGen.Load())
+}
+
+// WaitCommittedSinceReset waits like WaitCommitted with a resetGen that the
+// caller read before it chose lsn.  a truncate or reset after that read returns
+// ErrFenced, because lsn can name a record that the truncate removed.
+func (r *Runtime) WaitCommittedSinceReset(ctx context.Context, lsn, resetGen uint64) error {
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	return r.waitCommittedWithResetGen(ctx, lsn, false, 0, 0, true, resetGen)
 }
 
 // WaitReadVisible confirms a read-only fast path against the installed
@@ -595,25 +687,32 @@ func (r *Runtime) WaitReadVisible(ctx context.Context, lsn uint64) error {
 }
 
 func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen, expectedTerm uint64) error {
+	return r.waitCommittedWithResetGen(ctx, lsn, checkGen, expectedGen, expectedTerm, true, r.resetGen.Load())
+}
+
+func (r *Runtime) waitCommittedWithResetGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen, expectedTerm uint64, checkResetGen bool, expectedResetGen uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stale := func() bool {
+	resetStale := func() bool {
+		return checkResetGen && r.resetGen.Load() != expectedResetGen
+	}
+	genStale := func() bool {
 		return checkGen && (r.stageGen.Load() != expectedGen || r.term.Load() != expectedTerm)
 	}
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
-	if stale() {
+	if resetStale() {
 		return ErrFenced
 	}
 	if lsn == 0 || r.committedLSN.Load() >= lsn {
-		if stale() {
+		if resetStale() || genStale() {
 			return ErrFenced
 		}
 		return nil
 	}
-	if r.fenced.Load() {
+	if genStale() || r.fenced.Load() {
 		return ErrFenced
 	}
 	if waiter := r.getReadCommitWaiter(); waiter != nil {
@@ -621,21 +720,21 @@ func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen
 			return err
 		}
 		if err := waiter.WaitCommitted(ctx, lsn); err != nil {
-			if !stale() && r.committedLSN.Load() >= lsn {
+			if !resetStale() && !genStale() && r.committedLSN.Load() >= lsn {
 				return nil
 			}
-			if stale() {
+			if resetStale() || genStale() {
 				return ErrFenced
 			}
 			return err
 		}
-		if stale() {
+		if resetStale() || genStale() {
 			return ErrFenced
 		}
 		if r.committedLSN.Load() < lsn {
 			r.SetCommittedLSN(lsn)
 		}
-		if stale() {
+		if resetStale() || genStale() {
 			return ErrFenced
 		}
 		if r.committedLSN.Load() < lsn {
@@ -657,15 +756,20 @@ func (r *Runtime) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen
 			r.commitWaitMu.Unlock()
 			return ErrClosed
 		}
-		if stale() || r.fenced.Load() {
+		if resetStale() {
 			r.commitWaitMu.Unlock()
 			return ErrFenced
 		}
-		if r.committedLSN.Load() >= lsn {
+		if r.committedLSN.Load() >= lsn && !genStale() {
 			r.commitWaitMu.Unlock()
 			return nil
 		}
+		if genStale() || r.fenced.Load() {
+			r.commitWaitMu.Unlock()
+			return ErrFenced
+		}
 		ch := r.commitWaitCh
+		r.commitWaitTaken = true
 		r.commitWaitMu.Unlock()
 
 		if healthErr := r.UnhealthyError(); healthErr != nil {
@@ -753,7 +857,7 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 		r.engine.Staging().AdvanceCommit(target)
 		r.advanceQuorumLSN(target)
 		raised = r.advanceCommittedLSN(target)
-		if r.wal != nil {
+		if r.wal != nil && (r.commitTracking.Load() || !r.allowPrimaryApplyBeforeCommit) {
 			if recTarget := min(target, durable); recTarget > 0 {
 				r.wal.RecordCommittedLSN(r.shardID, recTarget)
 			}

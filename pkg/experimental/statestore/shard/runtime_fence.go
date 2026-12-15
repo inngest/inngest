@@ -2,6 +2,7 @@ package shard
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -31,10 +32,13 @@ func (r *Runtime) latchNeedsCatchupAndFenceLocked() {
 }
 
 // waitEscalationLocked releases unfenceMu while it waits.  the writer needs
-// that lock to publish the result of the marker write.
+// that lock to publish the result of the marker write or WAL rebuild.
 func (r *Runtime) waitEscalationLocked() {
-	for r.escalating {
+	for r.escalating || r.rebuilding {
 		done := r.escalateDone
+		if r.rebuilding {
+			done = r.rebuildDone
+		}
 		r.unfenceMu.Unlock()
 		if done != nil {
 			<-done
@@ -164,7 +168,15 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 		if newTerm > 0 {
 			r.term.Store(newTerm)
 		}
-		r.unfenceFloor.Store(r.committedLSN.Load())
+		floor := r.committedLSN.Load()
+		if r.allowPrimaryApplyBeforeCommit && r.fenced.Load() {
+			// a Path B write moves A to its own LSN.  a record above C from
+			// replication or recovery is only in staging, so new writes wait
+			// until the applier puts it in memory.  without this, A passes the
+			// record and the applier never applies it.
+			floor = max(floor, r.walLastLSN.Load())
+		}
+		r.unfenceFloor.Store(floor)
 		if r.fenceChClosed {
 			r.fenceCh = make(chan struct{})
 			r.fenceChClosed = false
@@ -199,6 +211,13 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 		if r.needsCatchup.Load() || r.installing.Load() {
 			r.unfenceMu.Unlock()
 			return ErrNeedsCatchup
+		}
+		if r.allowPrimaryApplyBeforeCommit {
+			if applied, committed := r.appliedLSN.Load(), r.committedLSN.Load(); applied > committed {
+				r.unfenceMu.Unlock()
+				return fmt.Errorf("%w: shard %d cannot unfence follower with applied lsn %d > committed lsn %d",
+					ErrSuffixAlreadyApplied, r.shardID, applied, committed)
+			}
 		}
 		if r.wal != nil && !r.replicaOnly.Load() && r.committedLSN.Load() > r.DurableLSN() {
 			r.unfenceMu.Unlock()
@@ -236,6 +255,7 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 		term := r.term.Load()
 		r.unfenceMu.Unlock()
 
+		r.assertLSNOrder()
 		sim.BuggifyYield("shard.unfence.before_follower")
 		r.markDirty()
 		r.emitTrace("shard.unfence.follower", "CompleteUnfenceFollower", RecordID{

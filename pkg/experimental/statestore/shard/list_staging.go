@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -83,7 +84,7 @@ type ListStagingConfig struct {
 	// EntryCost computes the byte budget charge for a payload of length n.
 	// Defaults to int64(n) when nil.
 	EntryCost func(payloadLen int) int64
-	// Validate checks an engine WAL payload during Admit, Add, and AddStaged.
+	// Validate checks an engine WAL payload during Admit, AddStaged, and AddRecord.
 	// Called without holding ListStaging's internal mutex.
 	Validate func(payload []byte) error
 	// ApplyBatch applies a contiguous prefix of committed entries in LSN order.
@@ -150,6 +151,11 @@ type ListStaging struct {
 	outcomes       map[RecordID]*listOutcomeNode
 	outcomeHead    *listOutcomeNode
 	outcomeTail    *listOutcomeNode
+
+	// bytesSnap is a copy of bytes that Bytes reads without mu.  every engine
+	// write calls Bytes, and a shared mutex there makes parallel writes to
+	// different runs wait for each other.
+	bytesSnap atomic.Int64
 }
 
 var (
@@ -319,12 +325,10 @@ func (s *ListStaging) Admit(items []AdmitItem) (bool, error) {
 
 // Add stages a replicated or replayed WAL record at lsn with no waiting caller.
 // Budget enforcement belongs in Admit because Add records are already in the WAL.
+// Add does not call Validate.  Admit checked a replicated record before its WAL
+// append, and ApplyBatch decodes the payload again and returns a bad payload
+// as an apply error.
 func (s *ListStaging) Add(lsn uint64, payload []byte) error {
-	if s.validate != nil {
-		if err := s.validate(payload); err != nil {
-			return err
-		}
-	}
 	return s.appendEntry(lsn, RecordID{}, payload, true, false)
 }
 
@@ -430,6 +434,7 @@ func (s *ListStaging) appendEntry(lsn uint64, id RecordID, payload []byte, clone
 		hasWaiter: hasWaiter,
 	})
 	s.bytes += cost
+	s.bytesSnap.Store(s.bytes)
 	return nil
 }
 
@@ -584,6 +589,7 @@ func (s *ListStaging) completeThroughLocked(appliedLSN uint64, outcomes []ListOu
 		if s.bytes < 0 {
 			s.bytes = 0
 		}
+		s.bytesSnap.Store(s.bytes)
 		popped++
 	}
 
@@ -773,6 +779,7 @@ func (s *ListStaging) Truncate(afterLSN uint64) {
 		s.entries = s.entries[:s.head+keepCount]
 	}
 	s.bytes = keptBytes
+	s.bytesSnap.Store(s.bytes)
 	s.compactEntriesLocked()
 
 	if s.lastLSN > effective {
@@ -806,6 +813,7 @@ func (s *ListStaging) resetLocked(baseLSN uint64) {
 	s.entries = nil
 	s.head = 0
 	s.bytes = 0
+	s.bytesSnap.Store(0)
 	s.committedLSN = baseLSN
 	s.appliedLSN = baseLSN
 	s.persistedLSN = baseLSN
@@ -981,9 +989,7 @@ func (s *ListStaging) dropOutcomesAboveLocked(lsn uint64) {
 
 // Bytes returns the current staged payload memory usage in bytes.
 func (s *ListStaging) Bytes() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bytes
+	return s.bytesSnap.Load()
 }
 
 // Len returns the number of staged entries currently queued in the list.
@@ -1026,6 +1032,19 @@ func (s *ListStaging) OutcomeCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.waiterOutcomes) + len(s.outcomes)
+}
+
+// PendingEntries returns a shallow copy of the currently queued ListEntry
+// headers in LSN order. Payloads are immutable once staged.
+func (s *ListStaging) PendingEntries() []ListEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.head >= len(s.entries) {
+		return nil
+	}
+	out := make([]ListEntry, len(s.entries)-s.head)
+	copy(out, s.entries[s.head:])
+	return out
 }
 
 // HasPressure reports whether staged bytes or staged item count have reached

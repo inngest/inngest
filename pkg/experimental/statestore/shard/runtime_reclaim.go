@@ -2,6 +2,7 @@ package shard
 
 import (
 	"context"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
@@ -343,4 +344,51 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 		r.advanceCheckpointLSN(covered)
 	}
 	return r.checkpointLSN.Load(), nil
+}
+
+// ReclaimWALWithKeepReplay runs ReclaimWAL to advance the shard checkpoint and
+// WAL floor, and when the runtime opened its own WAL, deletes obsolete sealed
+// WAL segments while retaining at least keepReplayBytes of
+// newest sealed segments.
+func (r *Runtime) ReclaimWALWithKeepReplay(ctx context.Context, keepReplayBytes int64) (int, error) {
+	if err := r.ReclaimWAL(ctx); err != nil {
+		return 0, err
+	}
+	// a WAL that the runtime did not open can contain other shards.  the
+	// cutoff below covers only this shard, so deleting segments here drops
+	// records that the other shards need for recovery.
+	if !r.ownWAL || r.wal == nil {
+		return 0, nil
+	}
+	r.reclaimMu.Lock()
+	defer r.reclaimMu.Unlock()
+	if r.closed.Load() || r.closing.Load() {
+		return 0, ErrClosed
+	}
+	if r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() || r.UnhealthyError() != nil || !r.walRegistered.Load() {
+		return 0, nil
+	}
+	walResetGen := r.wal.ShardResetGen(r.shardID)
+	effFloor := r.reclaimFloor.Load()
+	if effFloor == 0 {
+		return 0, nil
+	}
+	expectedGens := map[uint32]uint64{r.shardID: walResetGen}
+	reclaimed, err := r.wal.ReclaimGuarded(func(shardID uint32) uint64 {
+		if shardID == r.shardID {
+			if r.closed.Load() || r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() {
+				return 0
+			}
+			cutoff := effFloor
+			if minPin := r.MinActivePinLSN(); minPin > 0 && minPin < cutoff {
+				cutoff = minPin
+			}
+			return cutoff
+		}
+		return math.MaxUint64
+	}, keepReplayBytes, expectedGens)
+	if err != nil && Classify(err) == ClassFatalStorage {
+		r.latchHealthErr(err)
+	}
+	return reclaimed, err
 }

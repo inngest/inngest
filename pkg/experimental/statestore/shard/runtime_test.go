@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3900,12 +3901,1314 @@ func TestRuntimeInstallMarkerFailureLogsWarning(t *testing.T) {
 	env.eng.mu.Unlock()
 	require.NoError(t, env.rt.WipeForInstall())
 	require.NoError(t, env.eng.StageSnapshotFiles(2, map[string]string{"k": "v"}, true))
+	removeErr := errors.New("disk-io-marker-remove")
 	env.eng.mu.Lock()
-	env.eng.removeMarkerErr = errors.New("disk-io-marker-remove")
+	env.eng.removeMarkerErr = removeErr
 	env.eng.mu.Unlock()
 
-	require.Error(t, env.rt.ResetFromSnapshot(ctx, 2, 2, 0x4242))
+	err := env.rt.ResetFromSnapshot(ctx, 2, 2, 0x4242)
+	require.ErrorIs(t, err, removeErr)
 	require.Greater(t, handler.countWithShardAndErr(env.shardID), beforeCount,
 		"failed RemoveInstallMarker in ResetFromSnapshot must emit slog.Warn")
 }
 
+func TestRuntimePathBWatermarkContract(t *testing.T) {
+	// 1. Primary with PrimaryPreCommit=true allows A > C up to A <= S.
+	validPrimary := Watermarks{
+		K: 2, P: 3, C: 4, Q: 4, D: 6, S: 8, A: 8,
+		R: 3, F: 3,
+		HasQ: true, Primary: true, WALRegistered: true, PrimaryPreCommit: true,
+	}
+	require.NoError(t, validPrimary.CheckLSNOrder())
+
+	validBufferedPrimary := Watermarks{
+		K: 2, P: 3, D: 5, C: 7, Q: 7, S: 9, A: 9,
+		R: 3, F: 3,
+		HasQ: true, Primary: true, WALRegistered: true, BufferedPrimaryWAL: true, PrimaryPreCommit: true,
+	}
+	require.NoError(t, validBufferedPrimary.CheckLSNOrder())
+
+	// 2. Follower (Primary=false) MUST STILL reject A > C even when PrimaryPreCommit=true!
+	followerViolation := Watermarks{
+		K: 2, P: 3, C: 4, D: 6, S: 8, A: 5,
+		R: 3, F: 3,
+		Primary: false, WALRegistered: true, PrimaryPreCommit: true,
+	}
+	err := followerViolation.CheckLSNOrder()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "A=5 > C=4")
+
+	// 3. All other watermark inequalities remain strictly enforced on PrimaryPreCommit primaries.
+	invalidPrimaryCases := []struct {
+		name    string
+		mutate  func(*Watermarks)
+		wantSub string
+	}{
+		{"A_gt_S", func(w *Watermarks) { w.A = 9 }, "A=9 > S=8"},
+		{"K_gt_P", func(w *Watermarks) { w.K = 4; w.R = 4; w.F = 4 }, "K=4 > P=3"},
+		{"P_gt_C", func(w *Watermarks) { w.P = 5 }, "P=5 > C=4"},
+		{"C_gt_D", func(w *Watermarks) { w.C = 7; w.Q = 7 }, "C=7 > D=6"},
+		{"D_gt_S", func(w *Watermarks) { w.D = 9; w.A = 9 }, "D=9 > S=8"},
+		{"K_gt_A", func(w *Watermarks) { w.A = 1 }, "K=2 > A=1"},
+		{"R_gt_K_plus_1", func(w *Watermarks) { w.R = 4 }, "R=4 > K+1"},
+		{"F_gt_K_plus_1", func(w *Watermarks) { w.F = 4 }, "F=4 > K+1"},
+	}
+	for _, tc := range invalidPrimaryCases {
+		t.Run("primary_strict/"+tc.name, func(t *testing.T) {
+			w := validPrimary
+			tc.mutate(&w)
+			wErr := w.CheckLSNOrder()
+			require.Error(t, wErr)
+			require.Contains(t, wErr.Error(), tc.wantSub)
+		})
+	}
+
+	// 4. Live Runtime with AllowPrimaryApplyBeforeCommit: primary advances A > C (A <= S),
+	//    while follower always has Watermarks().PrimaryPreCommit == false and rejects A > C.
+	env := newTestRuntimeEnv(t, 4301, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+	require.True(t, env.rt.AllowPrimaryApplyBeforeCommit())
+	require.True(t, env.rt.Watermarks().Primary)
+	require.True(t, env.rt.Watermarks().PrimaryPreCommit)
+
+	p1 := encodeMapOps(mapOp{Key: "r1", Val: "v1"})
+	st1, sErr := env.rt.StageWithHook(p1, func(id RecordID) error {
+		env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+		return nil
+	})
+	require.NoError(t, sErr)
+	require.NoError(t, env.w.WaitDurable(st1.Append))
+	require.Equal(t, uint64(1), env.rt.AppliedLSN())
+	require.Equal(t, uint64(0), env.rt.CommittedLSN())
+	require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+	// Commit LSN 1 so demotion to follower starts cleanly at A == C == 1.
+	env.rt.AdvanceCommit(1)
+	require.Equal(t, uint64(1), env.rt.CommittedLSN())
+
+	_, _, _, fErr := env.rt.Fence()
+	require.NoError(t, fErr)
+	require.NoError(t, env.rt.UnfenceFollower(2))
+
+	wmFol := env.rt.Watermarks()
+	require.False(t, wmFol.Primary)
+	require.False(t, wmFol.PrimaryPreCommit, "follower Watermarks must never expose PrimaryPreCommit=true")
+	require.NoError(t, wmFol.CheckLSNOrder())
+
+	// On follower, AdvancePrimaryAppliedLSN must be rejected (panics under -tags invariants).
+	if InvariantsEnabled {
+		require.Panics(t, func() {
+			env.rt.AdvancePrimaryAppliedLSN(2)
+		})
+	} else {
+		env.rt.AdvancePrimaryAppliedLSN(2)
+		require.Equal(t, uint64(1), env.rt.AppliedLSN())
+	}
+}
+
+func TestRuntimePathBVisibilityPrimaryPreCommitFinish(t *testing.T) {
+	ctx := context.Background()
+	require.Equal(t, "PrimaryPreCommit", VisibilityPrimaryPreCommit.String())
+
+	env := newTestRuntimeEnv(t, 4302, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	// Primary mutates hot slabs before Stage without queueing into follower Staging,
+	// advances primary applied LSN, and Finish returns nil as soon as committed.
+	p1 := encodeMapOps(mapOp{Key: "run1", Val: "ok"})
+	st1, err := env.rt.StageWithHook(p1, func(id RecordID) error {
+		env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st1.Append))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- env.rt.Finish(ctx, st1)
+	}()
+
+	env.rt.AdvanceCommit(st1.ID.LSN)
+	select {
+	case finErr := <-done:
+		require.NoError(t, finErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Finish with VisibilityPrimaryPreCommit blocked waiting for applier")
+	}
+
+	// Verify waitVisible still respects fenced, resetGen, term, UnhealthyError, and closed.
+	require.NoError(t, env.rt.waitVisible(ctx, st1.ID, st1.ResetGen))
+	require.ErrorIs(t, env.rt.waitVisible(ctx, st1.ID, st1.ResetGen+1), ErrFenced)
+	wrongTerm := st1.ID
+	wrongTerm.Term++
+	require.ErrorIs(t, env.rt.waitVisible(ctx, wrongTerm, st1.ResetGen), ErrFenced)
+
+	_, _, _, fErr := env.rt.Fence()
+	require.NoError(t, fErr)
+	require.ErrorIs(t, env.rt.waitVisible(ctx, st1.ID, st1.ResetGen), ErrFenced)
+	require.NoError(t, env.rt.Unfence(1))
+
+	// Stage a fresh record after Unfence, commit it, then latch fatal storage error:
+	// waitVisible must return it and Finish must not mask it as success.
+	st2, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "run2", Val: "ok"}), func(id RecordID) error {
+		env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st2.Append))
+	env.rt.AdvanceCommit(st2.ID.LSN)
+
+	env.rt.latchHealthErr(errMapFatalStorage)
+	require.ErrorIs(t, env.rt.waitVisible(ctx, st2.ID, st2.ResetGen), errMapFatalStorage)
+	finHealthErr := env.rt.Finish(ctx, st2)
+	require.ErrorIs(t, finHealthErr, errMapFatalStorage)
+
+	require.NoError(t, env.rt.Close())
+	require.ErrorIs(t, env.rt.waitVisible(ctx, st2.ID, st2.ResetGen), ErrClosed)
+}
+
+func TestRuntimePathBTruncateAndRebuildFromWAL(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("TruncateReturnsErrSuffixAlreadyAppliedOnDemotedPrimary", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4310, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+
+		var staged []Staged
+		for i := 1; i <= 4; i++ {
+			payload := encodeMapOps(mapOp{Key: fmt.Sprintf("k%d", i), Val: fmt.Sprintf("v%d", i)})
+			st, err := env.rt.StageWithHook(payload, func(id RecordID) error {
+				env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+				return nil
+			})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+			staged = append(staged, st)
+		}
+
+		// Commit and persist through LSN 2; LSNs 3..4 are pre-applied uncommitted primary writes.
+		env.rt.AdvanceCommit(2)
+		require.NoError(t, env.rt.PersistCommit(2))
+		require.Equal(t, uint64(4), env.rt.AppliedLSN())
+		require.Equal(t, uint64(2), env.rt.CommittedLSN())
+		require.Equal(t, uint64(2), env.rt.PersistedCommittedLSN())
+
+		// Fence on demotion: UnfenceFollower must refuse while A=4 > C=2 (staying fenced).
+		_, _, _, fErr := env.rt.Fence()
+		require.NoError(t, fErr)
+		require.ErrorIs(t, env.rt.UnfenceFollower(2), ErrSuffixAlreadyApplied)
+		require.True(t, env.rt.Fenced(), "refused UnfenceFollower must keep shard fenced")
+		require.False(t, env.rt.ReplicaOnly(), "refused UnfenceFollower must not flip ReplicaOnly while A > C")
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+		// Truncate to anchor 1 (below persisted commit 2) must return wal.ErrTruncateBelowCommitted.
+		errBelow := env.rt.Truncate(staged[0].Record.Term, 1, staged[0].Record.PrefixHash)
+		require.ErrorIs(t, errBelow, wal.ErrTruncateBelowCommitted)
+		require.False(t, errors.Is(errBelow, ErrSuffixAlreadyApplied))
+
+		// Truncate to anchor 2 (at persisted commit 2, below pre-applied 4) must return ErrSuffixAlreadyApplied.
+		prevStageGen := env.rt.StageGen()
+		prevResetGen := env.rt.ResetGen()
+		errApplied := env.rt.Truncate(staged[1].Record.Term, 2, staged[1].Record.PrefixHash)
+		require.ErrorIs(t, errApplied, ErrSuffixAlreadyApplied)
+		require.False(t, errors.Is(errApplied, wal.ErrTruncateBelowCommitted))
+		require.Equal(t, prevStageGen, env.rt.StageGen(), "ErrSuffixAlreadyApplied must not bump stageGen")
+		require.Equal(t, prevResetGen, env.rt.ResetGen(), "ErrSuffixAlreadyApplied must not bump resetGen")
+		require.Equal(t, uint64(4), env.rt.DurableLSN(), "ErrSuffixAlreadyApplied must not truncate WAL")
+
+		// Fallback path: Fence -> TruncateWAL -> RebuildFromWAL(2).
+		_, _, _, fErr = env.rt.Fence()
+		require.NoError(t, fErr)
+		require.NoError(t, env.rt.TruncateWAL(staged[1].Record.Term, 2, staged[1].Record.PrefixHash))
+		require.Equal(t, uint64(2), env.rt.DurableLSN())
+
+		var replayedLSNs []uint64
+		var gotTarget uint64
+		beforeStage := env.rt.StageGen()
+		beforeReset := env.rt.ResetGen()
+		require.NoError(t, env.rt.RebuildFromWAL(ctx, 2, func(recs []wal.Record, targetLSN uint64) error {
+			gotTarget = targetLSN
+			for _, rec := range recs {
+				replayedLSNs = append(replayedLSNs, rec.LSN)
+			}
+			return nil
+		}))
+		require.Equal(t, uint64(2), gotTarget)
+		require.Equal(t, []uint64{1, 2}, replayedLSNs)
+		require.Greater(t, env.rt.StageGen(), beforeStage)
+		require.Greater(t, env.rt.ResetGen(), beforeReset)
+		require.Equal(t, uint64(2), env.rt.AppliedLSN())
+		require.Equal(t, uint64(2), env.rt.CommittedLSN())
+		require.Equal(t, uint64(2), env.rt.DurableLSN())
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+		// Once reconciled to A == C == 2, UnfenceFollower succeeds and follower AppendReplicated works.
+		require.NoError(t, env.rt.UnfenceFollower(2))
+		require.False(t, env.rt.Fenced())
+		require.True(t, env.rt.ReplicaOnly())
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+		p3 := encodeMapOps(mapOp{Key: "k3-new", Val: "v3-new"})
+		h3 := wal.NextPrefixHash(staged[1].Record.PrefixHash, 2, 3, wal.RecRunOp, p3)
+		require.NoError(t, env.rt.AppendReplicated([]wal.Record{{
+			Type:       wal.RecRunOp,
+			ShardID:    env.shardID,
+			Term:       2,
+			LSN:        3,
+			PrefixHash: h3,
+			Payload:    p3,
+		}}))
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+	})
+
+	t.Run("RebuildFromWALDirectTruncatesReplaysAndRebuildAll", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4311, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+
+		for i := 1; i <= 4; i++ {
+			payload := encodeMapOps(mapOp{Key: fmt.Sprintf("d%d", i), Val: fmt.Sprintf("v%d", i)})
+			st, err := env.rt.StageWithHook(payload, func(id RecordID) error {
+				env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+				return nil
+			})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+		}
+		env.rt.AdvanceCommit(2)
+		require.NoError(t, env.rt.PersistCommit(2))
+
+		_, _, _, fErr := env.rt.Fence()
+		require.NoError(t, fErr)
+
+		// Direct RebuildFromWAL(2) without prior TruncateWAL reads [1..2], truncates WAL to 2,
+		// bumps stageGen+resetGen, and resets watermarks cleanly.
+		beforeStage := env.rt.StageGen()
+		beforeReset := env.rt.ResetGen()
+		var replayed []uint64
+		require.NoError(t, env.rt.RebuildFromWAL(ctx, 2, func(recs []wal.Record, targetLSN uint64) error {
+			require.Equal(t, uint64(2), targetLSN)
+			for _, rec := range recs {
+				replayed = append(replayed, rec.LSN)
+			}
+			env.rt.SetPrimaryAppliedLSN(targetLSN)
+			return nil
+		}))
+		require.Equal(t, []uint64{1, 2}, replayed)
+		require.Greater(t, env.rt.StageGen(), beforeStage)
+		require.Greater(t, env.rt.ResetGen(), beforeReset)
+		require.Equal(t, uint64(2), env.rt.DurableLSN())
+		require.Equal(t, uint64(2), env.rt.AppliedLSN())
+		require.Equal(t, uint64(2), env.rt.CommittedLSN())
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+		// RebuildFromWALAll replays all remaining retained records [1..2].
+		var allReplayed []uint64
+		require.NoError(t, env.rt.RebuildFromWALAll(ctx, func(recs []wal.Record, targetLSN uint64) error {
+			require.Equal(t, uint64(2), targetLSN)
+			for _, rec := range recs {
+				allReplayed = append(allReplayed, rec.LSN)
+			}
+			return nil
+		}))
+		require.Equal(t, []uint64{1, 2}, allReplayed)
+		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+	})
+
+	t.Run("RebuildFromWALRefusesBelowPersistedWritesMarkerAndForgetsShard", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4312, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+
+		for i := 1; i <= 3; i++ {
+			payload := encodeMapOps(mapOp{Key: fmt.Sprintf("p%d", i), Val: fmt.Sprintf("v%d", i)})
+			st, err := env.rt.StageWithHook(payload, func(id RecordID) error {
+				env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+				return nil
+			})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+		}
+		env.rt.AdvanceCommit(3)
+		require.NoError(t, env.rt.PersistCommit(3))
+		require.True(t, env.rt.WALRegistered())
+
+		callbackInvoked := false
+		err := env.rt.RebuildFromWAL(ctx, 2, func([]wal.Record, uint64) error {
+			callbackInvoked = true
+			return nil
+		})
+		require.ErrorIs(t, err, ErrNeedsCatchup)
+		require.False(t, callbackInvoked, "below-floor rollback must refuse before invoking replayFn")
+		require.True(t, env.rt.NeedsCatchup())
+		require.True(t, env.rt.Fenced())
+		hasMarker, mErr := env.eng.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.True(t, hasMarker, "refused rollback must write install.inprogress marker")
+		require.False(t, env.rt.WALRegistered(), "refused rollback with durable marker must forget shard")
+		require.Equal(t, uint64(0), env.rt.ReclaimFloor())
+	})
+
+	t.Run("RebuildFromWALRefusalKeepsWALPinnedOnMarkerWriteError", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4313, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+
+		payload := encodeMapOps(mapOp{Key: "p1", Val: "v1"})
+		st, err := env.rt.StageWithHook(payload, func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+		env.rt.AdvanceCommit(1)
+		require.NoError(t, env.rt.PersistCommit(1))
+
+		markerErr := errors.New("marker-io-fail")
+		env.eng.mu.Lock()
+		env.eng.writeMarkerErr = markerErr
+		env.eng.mu.Unlock()
+
+		err = env.rt.RebuildFromWAL(ctx, 0, nil)
+		require.ErrorIs(t, err, ErrNeedsCatchup)
+		require.ErrorIs(t, err, markerErr)
+		require.True(t, env.rt.NeedsCatchup())
+		require.True(t, env.rt.WALRegistered(), "must NOT forget shard when install marker write fails")
+	})
+}
+
+func TestRuntimeWALQueryHelpers(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Nil-WAL safety.
+	engNoWAL := newMapEngine(mapEngineConfig{Mode: VisibilityPrimaryPreCommit})
+	rtNoWAL, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                       4320,
+		RecordType:                    wal.RecRunOp,
+		VisibilityMode:                VisibilityPrimaryPreCommit,
+		AllowPrimaryApplyBeforeCommit: true,
+		Engine:                        engNoWAL,
+		DisableBackgroundApplier:      true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = rtNoWAL.Close() }()
+
+	require.False(t, rtNoWAL.HasWAL())
+	require.False(t, rtNoWAL.WALPerShardLSN())
+	require.Equal(t, wal.Stats{}, rtNoWAL.WALStats())
+	require.Equal(t, uint64(0), rtNoWAL.WALExcessSealedMaxLSN(1024))
+	require.Equal(t, int64(0), rtNoWAL.WALRetainedBytes())
+	require.NoError(t, rtNoWAL.WALSealActiveSegment())
+	require.Equal(t, 0, rtNoWAL.WALPinnedSegments())
+
+	// 2. WAL-backed queries and SealActiveSegment.
+	env := newTestRuntimeEnv(t, 4321, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = false
+		c.DisableBackgroundApplier = true
+	})
+	require.True(t, env.rt.HasWAL())
+	require.True(t, env.rt.WALPerShardLSN())
+
+	for i := 1; i <= 3; i++ {
+		st, sErr := env.rt.StageWithHook(encodeMapOps(mapOp{Key: fmt.Sprintf("w%d", i), Val: strings.Repeat("x", 128)}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, sErr)
+		require.NoError(t, env.rt.Finish(ctx, st))
+	}
+	require.Positive(t, env.rt.WALRetainedBytes())
+	require.NoError(t, env.rt.WALSealActiveSegment())
+	st := env.rt.WALStats()
+	require.GreaterOrEqual(t, st.SealedSegments, 1)
+	require.Equal(t, uint64(3), env.rt.WALExcessSealedMaxLSN(1))
+	require.GreaterOrEqual(t, env.rt.WALPinnedSegments(), 0)
+}
+
+type rollbackObserverMapEngine struct {
+	*mapEngine
+	rollbackCalls atomic.Int32
+}
+
+func (e *rollbackObserverMapEngine) OnInstallRollback() {
+	e.rollbackCalls.Add(1)
+}
+
+type listBackedPathBEngine struct {
+	mu       sync.Mutex
+	dram     map[string]string
+	staging  *ListStaging
+	ckptLSN  uint64
+	lastLSN  uint64
+}
+
+func newListBackedPathBEngine() *listBackedPathBEngine {
+	e := &listBackedPathBEngine{
+		dram: make(map[string]string),
+	}
+	e.staging = NewListStaging(ListStagingConfig{
+		ApplyBatch: func(entries []ListEntry) ListApplyResult {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			var applied uint64
+			for _, ent := range entries {
+				ops, err := decodeMapOps(ent.Payload)
+				if err != nil {
+					return ListApplyResult{AppliedThrough: applied, Err: err}
+				}
+				for _, op := range ops {
+					e.dram[op.Key] = op.Val
+				}
+				applied = ent.LSN
+				if ent.LSN > e.lastLSN {
+					e.lastLSN = ent.LSN
+				}
+			}
+			return ListApplyResult{AppliedThrough: applied}
+		},
+	})
+	return e
+}
+
+func (e *listBackedPathBEngine) Staging() Staging { return e.staging }
+func (e *listBackedPathBEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
+func (e *listBackedPathBEngine) Checkpoint(context.Context, uint64, func(uint64) (uint64, error)) CheckpointResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return CheckpointResult{CoveredLSN: e.ckptLSN}
+}
+func (e *listBackedPathBEngine) Recover(context.Context) (uint64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ckptLSN, nil
+}
+func (e *listBackedPathBEngine) WipeLocal() error {
+	e.mu.Lock()
+	clear(e.dram)
+	e.ckptLSN = 0
+	e.mu.Unlock()
+	return nil
+}
+func (e *listBackedPathBEngine) ClassifyError(error) (ErrorClass, bool) { return ClassNone, false }
+func (e *listBackedPathBEngine) Close() error                           { return nil }
+
+func (e *listBackedPathBEngine) resetAndReplay(recs []wal.Record) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	clear(e.dram)
+	for _, rec := range recs {
+		if rec.Type != wal.RecRunOp {
+			continue
+		}
+		ops, err := decodeMapOps(rec.Payload)
+		if err != nil {
+			return err
+		}
+		for _, op := range ops {
+			e.dram[op.Key] = op.Val
+		}
+	}
+	return nil
+}
+
+func (e *listBackedPathBEngine) getDRAM(key string) (string, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	v, ok := e.dram[key]
+	return v, ok
+}
+
+type localSyncHookFunc func(ctx context.Context, rec wal.Record, waitLocal func() error) error
+
+func (f localSyncHookFunc) OnMutation(ctx context.Context, rec wal.Record) error {
+	return f(ctx, rec, func() error { return nil })
+}
+
+func (f localSyncHookFunc) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	return f(ctx, rec, waitLocal)
+}
+
+// Regression for Code P0-2 / TLA P1-3: UnfenceFollower must refuse to flip a
+// Path B primary to follower mode while uncommitted pre-applied writes remain
+// in DRAM (A > C), keeping the shard fenced until reconciled.
+func TestRuntimeStage5_PathBUnfenceFollowerRefusesAppliedAheadOfCommitted(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4501, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	var staged []Staged
+	for i := 1; i <= 4; i++ {
+		payload := encodeMapOps(mapOp{Key: fmt.Sprintf("k%d", i), Val: fmt.Sprintf("v%d", i)})
+		st, err := env.rt.StageWithHook(payload, func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+		staged = append(staged, st)
+	}
+	env.rt.AdvanceCommit(2)
+	require.NoError(t, env.rt.PersistCommit(2))
+	require.Equal(t, uint64(4), env.rt.AppliedLSN())
+	require.Equal(t, uint64(2), env.rt.CommittedLSN())
+
+	_, _, _, err := env.rt.Fence()
+	require.NoError(t, err)
+
+	// UnfenceFollower while A=4 > C=2 must fail closed with ErrSuffixAlreadyApplied.
+	err = env.rt.UnfenceFollower(2)
+	require.ErrorIs(t, err, ErrSuffixAlreadyApplied)
+	require.True(t, env.rt.Fenced(), "refused UnfenceFollower must keep shard fenced")
+	require.False(t, env.rt.ReplicaOnly(), "refused UnfenceFollower must not set replicaOnly while A > C")
+	require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+	// Reconcile DRAM to C=2 while keeping WAL intact (A=2 == C=2 <= D=4) via BeginFollowerDemotionRebuild + RebuildFromWALAll.
+	endDemote := env.rt.BeginFollowerDemotionRebuild()
+	var replayed []uint64
+	err = env.rt.RebuildFromWALAll(ctx, func(recs []wal.Record, targetLSN uint64) error {
+		require.Equal(t, uint64(2), targetLSN)
+		for _, rec := range recs {
+			replayed = append(replayed, rec.LSN)
+		}
+		return nil
+	})
+	endDemote()
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 2}, replayed)
+	require.Equal(t, uint64(2), env.rt.AppliedLSN())
+	require.Equal(t, uint64(2), env.rt.CommittedLSN())
+	require.Equal(t, uint64(4), env.rt.DurableLSN(), "demotion rebuild must preserve durable WAL intact")
+
+	// Now UnfenceFollower succeeds and subsequent AppendReplicated + AdvanceCommit work without panicking.
+	require.NoError(t, env.rt.UnfenceFollower(2))
+	require.False(t, env.rt.Fenced())
+	require.True(t, env.rt.ReplicaOnly())
+	require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+
+	p5 := encodeMapOps(mapOp{Key: "k5", Val: "v5"})
+	h5 := wal.NextPrefixHash(staged[3].Record.PrefixHash, 2, 5, wal.RecRunOp, p5)
+	require.NoError(t, env.rt.AppendReplicated([]wal.Record{{
+		Type:       wal.RecRunOp,
+		ShardID:    env.shardID,
+		Term:       2,
+		LSN:        5,
+		PrefixHash: h5,
+		Payload:    p5,
+	}}))
+	require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+}
+
+// Regression for Code P0-3: RebuildFromWAL on a follower with maxLSN > C must
+// replay ONLY committed records [fromLSN..C] into DRAM and re-stage uncommitted
+// records (C..effectiveCap] in ListStaging.
+func TestRuntimeStage5_FollowerRebuildFromWALPreservesUncommittedStaging(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_300_000, 0))
+	wfs := sim.NewSimFS(sim.NewRand(4502))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	eng := newListBackedPathBEngine()
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                       4502,
+		RecordType:                    wal.RecRunOp,
+		VisibilityMode:                VisibilityPrimaryPreCommit,
+		AllowPrimaryApplyBeforeCommit: true,
+		Engine:                        eng,
+		WAL:                           w,
+		Clock:                         clk,
+		CommitTracking:                true,
+		StartFenced:                   true,
+		DisableBackgroundApplier:      true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+	require.NoError(t, rt.UnfenceFollower(1))
+
+	p1 := encodeMapOps(mapOp{Key: "k1", Val: "v1"})
+	p2 := encodeMapOps(mapOp{Key: "k2", Val: "v2"})
+	h1 := wal.NextPrefixHash(0, 1, 1, wal.RecRunOp, p1)
+	h2 := wal.NextPrefixHash(h1, 1, 2, wal.RecRunOp, p2)
+	require.NoError(t, rt.AppendReplicated([]wal.Record{
+		{Type: wal.RecRunOp, ShardID: 4502, Term: 1, LSN: 1, PrefixHash: h1, Payload: p1},
+		{Type: wal.RecRunOp, ShardID: 4502, Term: 1, LSN: 2, PrefixHash: h2, Payload: p2},
+	}))
+	rt.AdvanceCommit(1)
+	_, _, err = rt.StepApplyUpTo(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), rt.AppliedLSN())
+	require.Equal(t, uint64(1), rt.CommittedLSN())
+	require.Equal(t, uint64(2), rt.DurableLSN())
+	require.Greater(t, eng.staging.Bytes(), int64(0), "LSN 2 must be in ListStaging before rebuild")
+
+	// Rebuild follower up to maxLSN=2 while C=1.
+	var replayedLSNs []uint64
+	var gotTarget uint64
+	require.NoError(t, rt.RebuildFromWAL(ctx, 2, func(recs []wal.Record, targetLSN uint64) error {
+		gotTarget = targetLSN
+		for _, rec := range recs {
+			replayedLSNs = append(replayedLSNs, rec.LSN)
+		}
+		return eng.resetAndReplay(recs)
+	}))
+
+	require.Equal(t, uint64(1), gotTarget, "follower rebuild must pass targetLSN == C")
+	require.Equal(t, []uint64{1}, replayedLSNs, "follower rebuild must replay ONLY committed LSNs <= C into DRAM")
+	v1, ok1 := eng.getDRAM("k1")
+	require.True(t, ok1)
+	require.Equal(t, "v1", v1)
+	_, ok2 := eng.getDRAM("k2")
+	require.False(t, ok2, "uncommitted LSN 2 must NOT be applied into follower DRAM during RebuildFromWAL")
+	require.Greater(t, eng.staging.Bytes(), int64(0), "uncommitted LSN 2 must be re-staged into ListStaging")
+	require.Equal(t, uint64(1), rt.AppliedLSN())
+	require.Equal(t, uint64(1), rt.CommittedLSN())
+	require.Equal(t, uint64(2), rt.DurableLSN())
+	require.Equal(t, uint64(2), rt.StagedLSN())
+	require.NoError(t, rt.Watermarks().CheckLSNOrder())
+
+	// Truncate(1) must cleanly drop uncommitted LSN 2 from WAL and ListStaging without ErrSuffixAlreadyApplied.
+	require.NoError(t, rt.Truncate(1, 1, h1))
+	require.Equal(t, int64(0), eng.staging.Bytes(), "Truncate(1) must drop re-staged LSN 2 from ListStaging")
+	require.Equal(t, uint64(1), rt.DurableLSN())
+	require.Equal(t, uint64(1), rt.AppliedLSN())
+	_, ok2 = eng.getDRAM("k2")
+	require.False(t, ok2, "LSN 2 must remain absent from DRAM after Truncate(1)")
+	require.NoError(t, rt.Watermarks().CheckLSNOrder())
+
+	// Re-append LSN 2b, rebuild to 2 while C=1, then commit LSN 2b and verify ListStaging applies it!
+	p2b := encodeMapOps(mapOp{Key: "k2", Val: "v2b"})
+	h2b := wal.NextPrefixHash(h1, 2, 2, wal.RecRunOp, p2b)
+	require.NoError(t, rt.AppendReplicated([]wal.Record{
+		{Type: wal.RecRunOp, ShardID: 4502, Term: 2, LSN: 2, PrefixHash: h2b, Payload: p2b},
+	}))
+	require.NoError(t, rt.RebuildFromWAL(ctx, 2, func(recs []wal.Record, _ uint64) error {
+		return eng.resetAndReplay(recs)
+	}))
+	rt.AdvanceCommit(2)
+	_, _, err = rt.StepApplyUpTo(ctx, 2)
+	require.NoError(t, err)
+	v2b, ok2b := eng.getDRAM("k2")
+	require.True(t, ok2b, "re-staged uncommitted record must apply into DRAM once committed")
+	require.Equal(t, "v2b", v2b)
+	require.Equal(t, uint64(2), rt.AppliedLSN())
+	require.Equal(t, int64(0), eng.staging.Bytes())
+}
+
+// Regression for Code P0-4: RebuildFromWAL must block concurrent Stage, Unfence,
+// and UnfenceFollower across the entire replay window and recompute live WAL
+// truncation needs under stageMu.
+func TestRuntimeStage5_RebuildFromWALBlocksConcurrentUnfenceAndStage(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4503, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+	})
+
+	for i := 1; i <= 2; i++ {
+		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: fmt.Sprintf("r%d", i), Val: "v"}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+	}
+	env.rt.AdvanceCommit(1)
+	require.NoError(t, env.rt.PersistCommit(1))
+
+	_, _, _, err := env.rt.Fence()
+	require.NoError(t, err)
+
+	inReplay := make(chan struct{})
+	releaseReplay := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseReplay) }) }
+	defer release()
+	rebuildDone := make(chan error, 1)
+	go func() {
+		rebuildDone <- env.rt.RebuildFromWAL(ctx, 1, func(recs []wal.Record, targetLSN uint64) error {
+			close(inReplay)
+			<-releaseReplay
+			return nil
+		})
+	}()
+
+	<-inReplay
+
+	unfenceDone := make(chan error, 1)
+	go func() { unfenceDone <- env.rt.Unfence(2) }()
+	unfenceFollowerDone := make(chan error, 1)
+	go func() { unfenceFollowerDone <- env.rt.UnfenceFollower(2) }()
+
+	select {
+	case uErr := <-unfenceDone:
+		t.Fatalf("Unfence completed concurrently during RebuildFromWAL: %v", uErr)
+	case fErr := <-unfenceFollowerDone:
+		t.Fatalf("UnfenceFollower completed concurrently during RebuildFromWAL: %v", fErr)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	_, stageErr := env.rt.Stage(encodeMapOps(mapOp{Key: "slip", Val: "bad"}))
+	require.ErrorIs(t, stageErr, ErrFenced, "Stage must be blocked while RebuildFromWAL is running")
+
+	release()
+	require.NoError(t, <-rebuildDone)
+	require.NoError(t, <-unfenceDone)
+	require.NoError(t, <-unfenceFollowerDone)
+
+	// Even when invoked on an unfenced standalone shard, Stage must be blocked during replay.
+	require.NoError(t, env.rt.Unfence(3))
+	inReplay2 := make(chan struct{})
+	releaseReplay2 := make(chan struct{})
+	var releaseOnce2 sync.Once
+	release2 := func() { releaseOnce2.Do(func() { close(releaseReplay2) }) }
+	defer release2()
+	rebuildDone2 := make(chan error, 1)
+	go func() {
+		rebuildDone2 <- env.rt.RebuildFromWALAll(ctx, func([]wal.Record, uint64) error {
+			close(inReplay2)
+			<-releaseReplay2
+			return nil
+		})
+	}()
+	<-inReplay2
+	_, stageErr2 := env.rt.Stage(encodeMapOps(mapOp{Key: "slip2", Val: "bad"}))
+	require.ErrorIs(t, stageErr2, ErrFenced, "Stage must be rejected with ErrFenced while RebuildFromWALAll is active")
+	release2()
+	require.NoError(t, <-rebuildDone2)
+}
+
+// Regression for Code P0-5: follower WaitCommitted must succeed across term bumps
+// without spurious ErrFenced, SetTerm must wake commit waiters promptly, and
+// primary WaitCommitted must wake with ErrFenced across Fence+Truncate+Unfence.
+func TestRuntimeStage5_WaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FollowerWaitCommittedSucceedsAcrossTermBump", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4504, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			c.StartFenced = true
+		})
+		require.NoError(t, env.rt.UnfenceFollower(1))
+
+		p1 := encodeMapOps(mapOp{Key: "k1", Val: "v1"})
+		h1 := wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, p1)
+		require.NoError(t, env.rt.AppendReplicated([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: env.shardID, Term: 1, LSN: 1, PrefixHash: h1, Payload: p1},
+		}))
+
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- env.rt.WaitCommitted(ctx, 1)
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		// Leader changes term 1 -> 2 and replicates LSN 2 in term 2 without truncating LSN 1.
+		p2 := encodeMapOps(mapOp{Key: "k2", Val: "v2"})
+		h2 := wal.NextPrefixHash(h1, 2, 2, wal.RecKVOp, p2)
+		require.NoError(t, env.rt.AppendReplicated([]wal.Record{
+			{Type: wal.RecKVOp, ShardID: env.shardID, Term: 2, LSN: 2, PrefixHash: h2, Payload: p2},
+		}))
+		env.rt.SetTerm(3)
+
+		// Must NOT fail with spurious ErrFenced on follower term advance.
+		select {
+		case wErr := <-waitDone:
+			t.Fatalf("follower WaitCommitted(1) returned prematurely on term bump: %v", wErr)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Committing LSN 1 must complete WaitCommitted(1) cleanly.
+		env.rt.AdvanceCommit(1)
+		select {
+		case wErr := <-waitDone:
+			require.NoError(t, wErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("follower WaitCommitted(1) did not wake on AdvanceCommit")
+		}
+	})
+
+	t.Run("SetTermWakesFinishCommitWaiterPromptly", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4505, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		finDone := make(chan error, 1)
+		go func() {
+			finDone <- env.rt.Finish(waitCtx, st)
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		// Advancing term via SetTerm without Fence must wake Finish promptly (not stall until ctx timeout).
+		env.rt.SetTerm(2)
+		select {
+		case fErr := <-finDone:
+			require.ErrorIs(t, fErr, ErrMutationOutcomeUnknown)
+			require.ErrorIs(t, fErr, ErrFenced)
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("SetTerm did not wake commit waiter in Finish")
+		}
+	})
+
+	t.Run("PrimaryWaitCommittedWakesWithErrFencedOnFenceTruncateUnfence", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4506, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- env.rt.WaitCommitted(waitCtx, st.ID.LSN)
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		_, _, _, err = env.rt.Fence()
+		require.NoError(t, err)
+		require.NoError(t, env.rt.Truncate(1, 0, 0))
+		require.NoError(t, env.rt.Unfence(2))
+
+		select {
+		case wErr := <-waitDone:
+			require.ErrorIs(t, wErr, ErrFenced)
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("WaitCommitted did not wake with ErrFenced after Fence+Truncate+Unfence")
+		}
+	})
+}
+
+// Regression for Code P1-1: Runtime.Finish with VisibilityPrimaryPreCommit and
+// CommitTracking must never return nil when CommittedLSN < s.ID.LSN under
+// hookDetaching or WALCoord/buffered WAL.
+func TestRuntimeStage5_PrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("HookDetachingClampsAdvanceCommit", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_310_000, 0))
+		wfs := sim.NewSimFS(sim.NewRand(4507))
+		efs := sim.NewSimFS(sim.NewRand(4508))
+		w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(10*time.Second))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityPrimaryPreCommit})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:                       4507,
+			RecordType:                    wal.RecRunOp,
+			VisibilityMode:                VisibilityPrimaryPreCommit,
+			AllowPrimaryApplyBeforeCommit: true,
+			Engine:                        eng,
+			WALCoord:                      coord,
+			Clock:                         clk,
+			CommitTracking:                true,
+			DisableBackgroundApplier:      true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+		coord.SetShardAutoSync(4507, false)
+
+		detachDone := make(chan struct{})
+		rt.SetReplicationHook(localSyncHookFunc(func(_ context.Context, rec wal.Record, _ func() error) error {
+			// Concurrent SetReplicationHook(nil) sets hookDetaching=true before AdvanceCommit,
+			// so AdvanceCommit clamps to DurableLSN (0 < rec.LSN).
+			rt.SetReplicationHook(nil)
+			close(detachDone)
+			rt.AdvanceCommit(rec.LSN)
+			return nil
+		}))
+
+		st, err := rt.StageWithHook(encodeMapOps(mapOp{Key: "k1", Val: "v1"}), func(id RecordID) error {
+			rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, uint64(0), rt.DurableLSN())
+
+		finCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		err = rt.Finish(finCtx, st)
+		<-detachDone
+		require.Error(t, err, "Finish must never ACK an uncommitted Path B write after hookDetaching clamped AdvanceCommit")
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.Equal(t, uint64(0), rt.CommittedLSN())
+	})
+
+	t.Run("WALCoordHookReturningNilWithoutCommitWaitsAndFailsClosed", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_310_100, 0))
+		wfs := sim.NewSimFS(sim.NewRand(4509))
+		efs := sim.NewSimFS(sim.NewRand(4510))
+		w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityPrimaryPreCommit})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:                       4509,
+			RecordType:                    wal.RecRunOp,
+			VisibilityMode:                VisibilityPrimaryPreCommit,
+			AllowPrimaryApplyBeforeCommit: true,
+			Engine:                        eng,
+			WALCoord:                      coord,
+			Clock:                         clk,
+			CommitTracking:                true,
+			DisableBackgroundApplier:      true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+
+		rt.SetReplicationHook(noopReplicationHook{})
+		st, err := rt.StageWithHook(encodeMapOps(mapOp{Key: "k2", Val: "v2"}), func(id RecordID) error {
+			rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+
+		finCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		err = rt.Finish(finCtx, st)
+		require.Error(t, err, "Finish under WALCoord + CommitTracking must not ACK while CommittedLSN < staged LSN")
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	// without a hook nothing replicates the record, so Finish must not ack the
+	// record on local durability alone.
+	t.Run("NoHookNeverAcks", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4515, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			c.WALCoord = nil
+		})
+		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k4", Val: "v4"}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+
+		finCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		err = env.rt.Finish(finCtx, st)
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, ErrFenced, "Finish without a hook must fail as fenced, because no hook can commit the record")
+		require.Equal(t, uint64(0), env.rt.CommittedLSN())
+	})
+
+	// the replication hook must publish the commit before it returns nil.
+	// a hook that returns nil below the commit leaves the outcome unknown, so
+	// Finish must not ack a record that a new primary can discard.
+	t.Run("HookReturningNilWithoutCommitIsOutcomeUnknown", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4517, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+			c.WALCoord = nil
+		})
+		env.rt.SetReplicationHook(noopReplicationHook{})
+		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k6", Val: "v6"}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+
+		err = env.rt.Finish(ctx, st)
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.Equal(t, uint64(0), env.rt.CommittedLSN())
+	})
+
+	// a fence before the commit leaves the outcome unknown.  the record is in
+	// the WAL above C, so a later truncate can drop it.
+	t.Run("FenceBeforeCommitIsOutcomeUnknown", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 4516, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k5", Val: "v5"}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+		_, _, _, err = env.rt.Fence()
+		require.NoError(t, err)
+		err = env.rt.Finish(ctx, st)
+		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, err, ErrFenced)
+	})
+}
+
+// Regression for Code P2-1: rollbackInstall inside ResetFromSnapshot must invoke
+// optional OnInstallRollback() on the engine.
+func TestRuntimeStage5_ResetFromSnapshotInvokesOnInstallRollback(t *testing.T) {
+	ctx := context.Background()
+	var obsEng *rollbackObserverMapEngine
+	env := newTestRuntimeEnv(t, 4511, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+		obsEng = &rollbackObserverMapEngine{mapEngine: c.Engine.(*mapEngine)}
+		c.Engine = obsEng
+	})
+
+	require.NoError(t, env.rt.WipeForInstall())
+	require.NoError(t, env.eng.StageSnapshotFiles(4, map[string]string{"snap": "v"}, true))
+
+	removeErr := errors.New("injected-remove-marker-fail")
+	env.eng.mu.Lock()
+	env.eng.removeMarkerErr = removeErr
+	env.eng.mu.Unlock()
+
+	err := env.rt.ResetFromSnapshot(ctx, 2, 4, 0x9999)
+	require.ErrorIs(t, err, removeErr)
+	require.Equal(t, int32(1), obsEng.rollbackCalls.Load(),
+		"ResetFromSnapshot rollbackInstall must invoke engine OnInstallRollback() exactly once")
+}
+
+// Regression for Code P2-2: recoverOnOpen must reject unexpected non-control WAL
+// record types with wal.ErrInvalidRecord instead of silently dropping them.
+func TestRuntimeStage5_RecoverOnOpenRejectsUnexpectedRecordType(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_320_000, 0))
+	wfs := sim.NewSimFS(sim.NewRand(4512))
+	efs := sim.NewSimFS(sim.NewRand(4513))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	// Write a mismatched non-control record type (RecKVOp) to a shard that will be opened as RecRunOp.
+	sa, err := w.AppendStagedSync(wal.Record{
+		Type:    wal.RecKVOp,
+		ShardID: 4512,
+		Term:    1,
+		Payload: encodeMapOps(mapOp{Key: "legacy", Val: "data"}),
+	}, true)
+	require.NoError(t, err)
+	require.NoError(t, w.WaitDurable(sa))
+
+	eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityPrimaryPreCommit})
+	_, err = OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                       4512,
+		RecordType:                    wal.RecRunOp,
+		VisibilityMode:                VisibilityPrimaryPreCommit,
+		AllowPrimaryApplyBeforeCommit: true,
+		Engine:                        eng,
+		WAL:                           w,
+		Clock:                         clk,
+		DisableBackgroundApplier:      true,
+	})
+	require.ErrorIs(t, err, wal.ErrInvalidRecord,
+		"recoverOnOpen must reject unexpected non-control WAL record type with wal.ErrInvalidRecord")
+}
+
+
+// without a WAL, a failed stage hook leaves no record at its LSN.  D must
+// stay at the last staged record, because Fence reports D as the last LSN
+// that a peer must receive.
+func TestRuntimeNoWALFailedStageHookKeepsDurableLSN(t *testing.T) {
+	ctx := context.Background()
+	eng := newMapEngine(mapEngineConfig{Mode: VisibilityPrimaryPreCommit})
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:                       4517,
+		RecordType:                    wal.RecRunOp,
+		VisibilityMode:                VisibilityPrimaryPreCommit,
+		AllowPrimaryApplyBeforeCommit: true,
+		Engine:                        eng,
+		DisableBackgroundApplier:      true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	_, err = rt.StageWithHook(encodeMapOps(mapOp{Key: "a", Val: "1"}), func(id RecordID) error {
+		rt.AdvancePrimaryAppliedLSN(id.LSN)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), rt.DurableLSN())
+
+	hookErr := errors.New("injected stage hook failure")
+	_, err = rt.StageWithHook(encodeMapOps(mapOp{Key: "b", Val: "2"}), func(RecordID) error {
+		return hookErr
+	})
+	require.ErrorIs(t, err, hookErr)
+	require.Equal(t, uint64(1), rt.DurableLSN(), "a failed hook must not move D to an LSN with no record")
+
+	_, lastLSN, _, err := rt.Fence()
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), lastLSN)
+}
+
+// a Path B primary moves A to the LSN of each new write.  a record that the
+// node got as a follower and that is still only in staging must reach memory
+// before the first write after Unfence.  otherwise A passes it and the applier
+// never applies it.
+func TestRuntimePathBUnfenceWaitsForStagedReplicatedTail(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4518, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+		c.RecordType = wal.RecRunOp
+		c.VisibilityMode = VisibilityPrimaryPreCommit
+		c.AllowPrimaryApplyBeforeCommit = true
+		c.CommitTracking = true
+		c.DisableBackgroundApplier = true
+		c.StartFenced = true
+	})
+	require.NoError(t, env.rt.UnfenceFollower(1))
+
+	p1 := encodeMapOps(mapOp{Key: "f1", Val: "1"})
+	h1 := wal.NextPrefixHash(0, 1, 1, wal.RecRunOp, p1)
+	p2 := encodeMapOps(mapOp{Key: "f2", Val: "2"})
+	h2 := wal.NextPrefixHash(h1, 1, 2, wal.RecRunOp, p2)
+	require.NoError(t, env.rt.AppendReplicated([]wal.Record{
+		{
+			Type:       wal.RecRunOp,
+			ShardID:    env.shardID,
+			Term:       1,
+			LSN:        1,
+			PrefixHash: h1,
+			Payload:    p1,
+		},
+		{
+			Type:       wal.RecRunOp,
+			ShardID:    env.shardID,
+			Term:       1,
+			LSN:        2,
+			PrefixHash: h2,
+			Payload:    p2,
+		},
+	}))
+	env.rt.AdvanceCommit(1)
+	require.NoError(t, env.rt.DrainApply(ctx))
+	require.Equal(t, uint64(1), env.rt.AppliedLSN())
+
+	_, _, _, err := env.rt.Fence()
+	require.NoError(t, err)
+	require.NoError(t, env.rt.Unfence(1))
+
+	stage := func(key string) (Staged, error) {
+		return env.rt.StageWithHook(encodeMapOps(mapOp{Key: key, Val: "p"}), func(id RecordID) error {
+			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+			return nil
+		})
+	}
+	_, err = stage("p3")
+	require.ErrorIs(t, err, ErrFenced, "a write must wait until LSN 2 is in memory")
+	require.Equal(t, uint64(1), env.rt.AppliedLSN())
+
+	env.rt.AdvanceCommit(2)
+	require.NoError(t, env.rt.DrainApply(ctx))
+	_, ok := env.eng.Get("f2")
+	require.True(t, ok)
+	st, err := stage("p3")
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), st.ID.LSN)
+}
+
+// a runtime that does not own its WAL must not delete WAL segments.  the
+// other shards on that WAL still need their records for recovery.
+func TestRuntimeReclaimWithKeepReplaySkipsSharedWAL(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_330_000, 0))
+	w, err := wal.Open(sim.NewSimFS(sim.NewRand(4519)), wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(512))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	open := func(shardID uint32) (*Runtime, *mapEngine) {
+		eng := newMapEngine(mapEngineConfig{
+			FS:   sim.NewSimFS(sim.NewRand(uint64(shardID))),
+			Mode: VisibilityApplied,
+		})
+		rt, oErr := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			Engine:         eng,
+			WAL:            w,
+			Clock:          clk,
+			Term:           1,
+		})
+		require.NoError(t, oErr)
+		t.Cleanup(func() { _ = rt.Close() })
+		return rt, eng
+	}
+	rtA, engA := open(4519)
+	rtB, engB := open(4520)
+
+	big := strings.Repeat("x", 200)
+	for i := range 4 {
+		_, err = engB.Put(ctx, rtB, mapOp{Key: fmt.Sprintf("b%d", i), Val: big})
+		require.NoError(t, err)
+		_, err = engA.Put(ctx, rtA, mapOp{Key: fmt.Sprintf("a%d", i), Val: big})
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.SealActiveSegment())
+	_, err = rtA.Checkpoint(ctx, true)
+	require.NoError(t, err)
+
+	_, err = rtA.ReclaimWALWithKeepReplay(ctx, 0)
+	require.NoError(t, err)
+
+	var got []uint64
+	require.NoError(t, w.ReplayShardRange(4520, 1, 0, func(rec wal.Record) error {
+		got = append(got, rec.LSN)
+		return nil
+	}))
+	require.Equal(t, []uint64{1, 2, 3, 4}, got, "shard 4520 lost WAL records to another shard's reclaim")
+}

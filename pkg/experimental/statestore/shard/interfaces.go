@@ -18,6 +18,11 @@ const (
 	// VisibilityApplied waits for the engine to apply the record so a queue
 	// caller can see the result.
 	VisibilityApplied
+	// VisibilityPrimaryPreCommit is used by Path B engines (Runs) that mutate
+	// hot slabs on the primary before WAL commit.  Once committed, Finish does
+	// not wait for the background applier because the primary already applied
+	// the mutation; followers still apply strictly after commit (A <= C).
+	VisibilityPrimaryPreCommit
 )
 
 // String returns the human-readable name of m.
@@ -27,6 +32,8 @@ func (m VisibilityMode) String() string {
 		return "CommitOverlay"
 	case VisibilityApplied:
 		return "Applied"
+	case VisibilityPrimaryPreCommit:
+		return "PrimaryPreCommit"
 	default:
 		return fmt.Sprintf("VisibilityMode(%d)", uint8(m))
 	}
@@ -236,6 +243,10 @@ type Staged struct {
 	ResetGen uint64
 	Append   wal.StagedAppend
 	Record   wal.Record
+
+	// ownsPayload is true when the runtime owns Record.Payload.  Finish then
+	// gives that buffer to replication without a copy.
+	ownsPayload bool
 }
 
 // Log keeps primary writes in WAL order while letting the engine release its
