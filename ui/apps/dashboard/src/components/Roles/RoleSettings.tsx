@@ -22,6 +22,7 @@ import {
   type MemberChange,
 } from './MemberActions';
 import {
+  MembershipSyncError,
   useOrganizationActions,
   pendingInvitations,
   type Invitation,
@@ -86,7 +87,9 @@ function DirectoryEditor({
   const directory = useQuery({
     queryKey: ['dashboardRoles', orgId, userId],
     queryFn: async ({ signal }): Promise<Directory> => {
-      const response = await request(endpoint, { signal });
+      const response = await request(endpoint, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+      });
       if (!response.ok)
         throw new Error(
           'Could not load roles. Check your admin access and try again.',
@@ -99,12 +102,12 @@ function DirectoryEditor({
   const actions = useOrganizationActions(
     organization,
     userId,
-    directory.data?.members,
+    !!directory.data,
     directory.refetch,
   );
   const change = useMutation({
     mutationFn: async (input: Change | OrganizationAction) => {
-      if ('run' in input) return actions.apply(input);
+      if (!('method' in input)) return actions.apply(input);
       const { method, path, body } = input;
       const response = await request(endpoint + path, {
         method,
@@ -118,18 +121,22 @@ function DirectoryEditor({
     },
     onSuccess: () => setPanel(undefined),
     onSettled: async (_, __, input) => {
-      const refreshes: Promise<unknown>[] = [directory.refetch()];
-      if ('run' in input) {
-        if (!input.sync) refreshes.push(actions.invitations.refetch());
+      const refreshes: Promise<unknown>[] = [];
+      if (!('method' in input)) {
+        if (!input.sync)
+          refreshes.push(directory.refetch(), actions.invitations.refetch());
         if (!input.sync || input.sync.action === 'accept')
           refreshes.push(actions.requests.refetch());
-      } else if (input.path.startsWith('invitations')) {
-        refreshes.push(actions.invitations.refetch());
+      } else {
+        refreshes.push(directory.refetch());
+        if (input.path.startsWith('invitations'))
+          refreshes.push(actions.invitations.refetch());
       }
       await Promise.all(refreshes);
+      setConfirmation(undefined);
     },
   });
-  if (directory.error)
+  if (directory.error && !directory.data)
     return <Alert severity="error">{directory.error.message}</Alert>;
   if (!directory.data)
     return <p className="text-muted p-6">Loading members…</p>;
@@ -146,8 +153,22 @@ function DirectoryEditor({
     change.reset();
     setPanel(next);
   };
+  const retry =
+    change.error instanceof MembershipSyncError
+      ? change.error.change
+      : undefined;
   const error = change.error && (
-    <Alert severity="error">{change.error.message}</Alert>
+    <Alert severity="error">
+      {change.error.message}{' '}
+      {retry && (
+        <button
+          className="underline"
+          onClick={() => change.mutate({ sync: retry })}
+        >
+          Retry sync
+        </button>
+      )}
+    </Alert>
   );
 
   return (
@@ -183,12 +204,11 @@ function DirectoryEditor({
         )}
       </header>
       {!panel && error}
-      {actions.changes.length > 0 && (
-        <Alert severity="info">
-          Waiting for membership changes to sync for{' '}
-          {actions.changes.map((c) => c.email).join(', ')}.{' '}
+      {directory.error && !retry && (
+        <Alert severity="warning">
+          Could not refresh members.{' '}
           <button className="underline" onClick={() => directory.refetch()}>
-            Refresh
+            Retry
           </button>
         </Alert>
       )}
@@ -209,7 +229,6 @@ function DirectoryEditor({
       <MembersTable
         members={members}
         roles={roles}
-        changes={actions.changes}
         busy={busy}
         userId={userId}
         save={change.mutate}
@@ -425,6 +444,7 @@ function DirectoryEditor({
         ) && (
           <MemberConfirmation
             change={confirmation}
+            busy={busy}
             organization={organization}
             roles={roles}
             close={() => setConfirmation(undefined)}
@@ -481,7 +501,6 @@ function DirectoryEditor({
 const MembersTable = memo(function MembersTable({
   members,
   roles,
-  changes,
   busy,
   userId,
   save,
@@ -489,15 +508,12 @@ const MembersTable = memo(function MembersTable({
 }: {
   members: Member[];
   roles: Role[];
-  changes: { userId: string }[];
   busy: boolean;
   userId: string;
   save: (change: Change) => void;
   setConfirmation: (change: MemberChange) => void;
 }) {
   const [filter, setFilter] = useState('');
-  const waiting = new Set(changes.map((c) => c.userId));
-  const assignable = roles.filter((role) => role.id !== 'org:admin');
   const search = filter.trim().toLowerCase();
   const visibleMembers = members.filter((m) =>
     m.email.toLowerCase().includes(search),
@@ -554,11 +570,9 @@ const MembersTable = memo(function MembersTable({
               id: 'role',
               header: 'Role',
               cell: ({ row: { original: member } }) =>
-                member.clerkUserId && waiting.has(member.clerkUserId) ? (
-                  <span className="text-subtle px-3">Syncing…</span>
-                ) : member.role === 'org:admin' ||
-                  member.role === 'unknown' ||
-                  member.clerkUserId === userId ? (
+                (!member.clerkUserId && member.role === 'org:admin') ||
+                member.role === 'unknown' ||
+                member.clerkUserId === userId ? (
                   <span className="text-subtle flex h-8 items-center gap-2 px-3">
                     {roles.find((r) => r.id === member.role)?.name ??
                       'Unknown role'}
@@ -569,18 +583,25 @@ const MembersTable = memo(function MembersTable({
                   </span>
                 ) : (
                   <RoleSelect
-                    roles={assignable}
+                    roles={memberOptions(member, roles)}
                     label={'Role for ' + member.email}
                     placeholder="Needs assignment"
                     value={member.role}
                     disabled={busy}
-                    onChange={(role) =>
+                    onChange={(role) => {
+                      if (role === 'org:admin' || member.role === 'org:admin') {
+                        setConfirmation({
+                          member,
+                          action: role === 'org:admin' ? 'promote' : 'demote',
+                        });
+                        return;
+                      }
                       save({
                         method: 'PUT',
                         path: 'members/' + member.id,
                         body: { role, joined: member.joined },
-                      })
-                    }
+                      });
+                    }}
                   />
                 ),
             },
@@ -590,8 +611,7 @@ const MembersTable = memo(function MembersTable({
               cell: ({ row: { original: member } }) =>
                 member.clerkUserId &&
                 member.clerkUserId !== userId &&
-                member.role !== 'unknown' &&
-                !waiting.has(member.clerkUserId) ? (
+                member.role !== 'unknown' ? (
                   <MemberActions
                     member={member}
                     busy={busy}
@@ -615,6 +635,14 @@ function SectionTitle({ title, count }: { title: string; count: number }) {
   );
 }
 
+function memberOptions(member: Member, roles: Role[]) {
+  if (!member.clerkUserId) return roles.filter((r) => r.id !== 'org:admin');
+  if (member.role !== 'org:admin') return roles;
+  const admin = roles.filter((r) => r.id === 'org:admin');
+  const restored = roles.find((r) => r.id === member.roleAfterDemotion);
+  return [...admin, restored ?? { id: 'demote', name: 'Remove admin access' }];
+}
+
 function RoleSelect({
   roles,
   label,
@@ -623,7 +651,7 @@ function RoleSelect({
   disabled,
   onChange,
 }: {
-  roles: Role[];
+  roles: Pick<Role, 'id' | 'name'>[];
   label: string;
   value: string;
   placeholder: string;

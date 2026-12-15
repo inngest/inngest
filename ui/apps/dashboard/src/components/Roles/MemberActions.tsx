@@ -1,18 +1,6 @@
 import { Button } from '@inngest/components/Button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@inngest/components/DropdownMenu';
-import { menuDangerItemClassName } from '@inngest/components/DropdownMenu/menuStyles';
 import { AlertModal } from '@inngest/components/Modal';
-import {
-  RiMore2Line,
-  RiShieldUserLine,
-  RiUserUnfollowLine,
-} from '@remixicon/react';
+import { RiUserUnfollowLine } from '@remixicon/react';
 
 import type {
   Member,
@@ -35,38 +23,17 @@ export function MemberActions({
   busy: boolean;
   select: (change: MemberChange) => void;
 }) {
-  const admin = member.role === 'org:admin';
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          aria-label={'Actions for ' + member.email}
-          kind="secondary"
-          appearance="ghost"
-          size="small"
-          disabled={busy}
-          icon={<RiMore2Line />}
-        />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuItem
-          onSelect={() =>
-            select({ member, action: admin ? 'demote' : 'promote' })
-          }
-        >
-          <RiShieldUserLine className="h-4 w-4" />
-          {admin ? 'Remove admin access' : 'Make admin'}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          className={menuDangerItemClassName}
-          onSelect={() => select({ member, action: 'remove' })}
-        >
-          <RiUserUnfollowLine className="h-4 w-4" />
-          Remove member
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <Button
+      aria-label={'Remove ' + member.email}
+      tooltip="Remove member"
+      kind="danger"
+      appearance="ghost"
+      size="small"
+      disabled={busy}
+      icon={<RiUserUnfollowLine />}
+      onClick={() => select({ member, action: 'remove' })}
+    />
   );
 }
 
@@ -76,12 +43,14 @@ export function MemberConfirmation({
   roles,
   close,
   save,
+  busy,
 }: {
   change: MemberChange;
   organization: Organization;
   roles: Role[];
   close: () => void;
   save: (action: OrganizationAction) => void;
+  busy: boolean;
 }) {
   const { action, member } = change;
   const { clerkUserId: userId, email } = member;
@@ -102,13 +71,17 @@ export function MemberConfirmation({
   return (
     <AlertModal
       isOpen
+      autoClose={false}
+      isLoading={busy}
       className="w-full max-w-md [overflow-wrap:anywhere]"
       title={label + '?'}
       description={details[action]}
       cancelButtonLabel="Cancel"
       confirmButtonLabel={label}
       confirmButtonKind={action === 'promote' ? 'primary' : 'danger'}
-      onClose={close}
+      onClose={() => {
+        if (!busy) close();
+      }}
       onSubmit={() =>
         save({
           sync: { userId, email, action },

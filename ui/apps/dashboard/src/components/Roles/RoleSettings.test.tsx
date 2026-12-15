@@ -40,6 +40,7 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
 }));
 
 const request = vi.fn();
+let readerRole: string;
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
 }));
@@ -53,6 +54,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  readerRole = 'r1';
   const modals = document.createElement('div');
   modals.id = 'modals';
   document.body.appendChild(modals);
@@ -134,7 +136,7 @@ beforeEach(() => {
           id: 'm2',
           clerkUserId: 'u2',
           email: 'reader@example.com',
-          role: 'r1',
+          role: readerRole,
         },
       ],
       roles: [
@@ -273,36 +275,81 @@ it.each(['Accept', 'Decline'])('%s a join request in place', async (label) => {
   expect(clerk.updateMember).not.toHaveBeenCalled();
 });
 
-async function chooseAction(email: string, label: string) {
-  const button = await screen.findByRole('button', {
-    name: 'Actions for ' + email,
-  });
-  fireEvent.keyDown(button, { key: 'Enter' });
-  const item = await screen.findByRole('menuitem', { name: label });
-  fireEvent.click(item);
-  return screen.findByRole('button', { name: label });
+async function promote() {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for reader@example.com/ }),
+  );
+  fireEvent.click(screen.getByRole('option', { name: 'Admin' }));
+  return screen.findByRole('button', { name: 'Make admin' });
 }
 
-it('protects the current admin and confirms before granting full access', async () => {
-  const confirm = await chooseAction('reader@example.com', 'Make admin');
-  expect(screen.queryByLabelText('Actions for me@example.com')).toBeNull();
+const syncPath = '/dashboard/roles/members/sync';
+
+it('protects the current admin and waits for the saved role before closing', async () => {
+  const confirm = await promote();
+  expect(screen.queryByLabelText('Remove me@example.com')).toBeNull();
+  expect(screen.queryByLabelText('Role for me@example.com')).toBeNull();
   expect(clerk.updateMember).not.toHaveBeenCalled();
+  let finish!: (response: Response) => void;
+  request.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
   fireEvent.click(confirm);
   await waitFor(() =>
-    expect(clerk.updateMember).toHaveBeenCalledWith({
-      userId: 'u2',
-      role: 'org:admin',
-    }),
+    expect(request).toHaveBeenCalledWith(
+      syncPath,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ clerkUserId: 'u2' }),
+      }),
+    ),
   );
-  expect(await screen.findByText(/Waiting for membership/)).toBeTruthy();
-  expect(screen.queryByLabelText('Actions for reader@example.com')).toBeNull();
+  expect(clerk.updateMember).toHaveBeenCalledWith({
+    userId: 'u2',
+    role: 'org:admin',
+  });
+  expect(confirm.hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  readerRole = 'org:admin';
+  finish(new Response(null, { status: 204 }));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(
+    screen.getByRole('button', { name: /Role for reader@example.com/ })
+      .textContent,
+  ).toContain('Admin');
+  expect(screen.queryByText('Retry sync')).toBeNull();
 });
 
+it.each([204, 503])(
+  'retries only the sync when the role is unconfirmed (%s)',
+  async (status) => {
+    const confirm = await promote();
+    request.mockResolvedValueOnce(new Response(null, { status }));
+    fireEvent.click(confirm);
+    const retry = await screen.findByRole('button', { name: 'Retry sync' });
+    readerRole = 'org:admin';
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /Role for reader@example.com/ })
+          .textContent,
+      ).toContain('Admin'),
+    );
+    expect(request.mock.calls.filter(([url]) => url === syncPath)).toHaveLength(
+      2,
+    );
+    expect(clerk.updateMember).toHaveBeenCalledOnce();
+  },
+);
+
 it('shows the underlying role before removing admin access', async () => {
-  const confirm = await chooseAction(
-    'admin@example.com',
-    'Remove admin access',
-  );
+  await chooseReadOnly(/Role for admin@example.com/);
+  const confirm = await screen.findByRole('button', {
+    name: 'Remove admin access',
+  });
   expect(screen.getByText(/will have the Read only role/)).toBeTruthy();
   fireEvent.click(confirm);
   await waitFor(() =>
@@ -314,7 +361,10 @@ it('shows the underlying role before removing admin access', async () => {
 });
 
 it('removes by Clerk user ID only after confirmation', async () => {
-  const confirm = await chooseAction('user@example.com', 'Remove member');
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Remove user@example.com' }),
+  );
+  const confirm = await screen.findByRole('button', { name: 'Remove member' });
   expect(clerk.removeMember).not.toHaveBeenCalled();
   fireEvent.click(confirm);
   await waitFor(() => expect(clerk.removeMember).toHaveBeenCalledWith('u1'));
@@ -322,9 +372,9 @@ it('removes by Clerk user ID only after confirmation', async () => {
 
 it('keeps the current role when Clerk rejects the change', async () => {
   clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
-  fireEvent.click(await chooseAction('reader@example.com', 'Make admin'));
+  fireEvent.click(await promote());
   expect(await screen.findByText(/Could not confirm this change/)).toBeTruthy();
-  expect(screen.queryByText(/Waiting for membership/)).toBeNull();
+  expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
   expect(
     screen.getByRole('button', { name: /Role for reader@example.com/ })
       .textContent,

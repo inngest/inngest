@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
 import type { useOrganization } from '@clerk/tanstack-react-start';
 import { useReverification } from '@clerk/tanstack-react-start';
 import { useQuery } from '@tanstack/react-query';
+
+import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
 
 export type Organization = NonNullable<
   ReturnType<typeof useOrganization>['organization']
@@ -23,28 +24,38 @@ export type Invitation = {
   revoke?: () => Promise<unknown>;
 };
 
-type PendingChange = {
+type MembershipChange = {
   userId: string;
   email: string;
   action: 'promote' | 'demote' | 'remove' | 'accept';
 };
 
-export type OrganizationAction = {
-  run: () => Promise<unknown>;
-  sync?: PendingChange;
-};
+export type OrganizationAction =
+  | { run: () => Promise<unknown>; sync?: MembershipChange }
+  | { run?: never; sync: MembershipChange };
 
-function needsSync(change: PendingChange, members: Member[]) {
+export class MembershipSyncError extends Error {
+  constructor(readonly change: MembershipChange, cause?: unknown) {
+    super(
+      `Clerk saved the change for ${change.email}, but Inngest couldn't confirm it.`,
+      { cause },
+    );
+  }
+}
+
+function matches(change: MembershipChange, members: Member[]) {
   const member = members.find((m) => m.clerkUserId === change.userId);
   switch (change.action) {
     case 'promote':
-      return member?.role !== 'org:admin';
-    case 'demote':
       return member?.role === 'org:admin';
+    case 'demote':
+      return (
+        !!member && member.role !== 'org:admin' && member.role !== 'unknown'
+      );
     case 'remove':
-      return !!member;
-    case 'accept':
       return !member;
+    case 'accept':
+      return !!member;
   }
 }
 
@@ -66,13 +77,12 @@ async function allPages<T>(
 export function useOrganizationActions(
   organization: Organization,
   userId: string,
-  members: Member[] | undefined,
-  refresh: (options: { cancelRefetch: boolean }) => Promise<unknown>,
+  enabled: boolean,
+  refresh: () => Promise<{ data?: { members: Member[] }; isError: boolean }>,
 ) {
-  const [changes, setChanges] = useState<PendingChange[]>([]);
-  const [refreshUntil, setRefreshUntil] = useState(0);
+  const request = useInngestAPIFetch();
   const options = {
-    enabled: !!members,
+    enabled,
     gcTime: 0,
     retry: false,
     structuralSharing: false,
@@ -93,40 +103,37 @@ export function useOrganizationActions(
         organization.getMembershipRequests({ ...page, status: 'pending' }),
       ),
   });
-  const run = useReverification((action: OrganizationAction) => action.run());
-  const apply = async (action: OrganizationAction) => {
+  const run = useReverification((action: () => Promise<unknown>) => action());
+  const apply = async ({ run: update, sync }: OrganizationAction) => {
+    if (update) {
+      try {
+        await run(update);
+      } catch {
+        throw new Error(
+          'Could not confirm this change with Clerk. Refresh and try again.',
+        );
+      }
+    }
+    if (!sync) return;
+
     try {
-      await run(action);
-    } catch {
-      throw new Error(
-        'Could not confirm this change with Clerk. Refresh and try again.',
-      );
+      const response = await request('/dashboard/roles/members/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clerkUserId: sync.userId }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.ok) {
+        const { data, isError } = await refresh();
+        if (!isError && data && matches(sync, data.members)) return;
+      }
+    } catch (cause) {
+      throw new MembershipSyncError(sync, cause);
     }
-    const { sync } = action;
-    if (sync) {
-      setChanges((current) => [
-        ...current.filter((c) => c.userId !== sync.userId),
-        sync,
-      ]);
-      setRefreshUntil(Date.now() + 10000);
-    }
+    throw new MembershipSyncError(sync);
   };
 
-  useEffect(() => {
-    if (!changes.length || !members) return;
-    const waiting = changes.filter((c) => needsSync(c, members));
-    if (waiting.length !== changes.length) {
-      setChanges(waiting);
-      return;
-    }
-    if (Date.now() >= refreshUntil) return;
-    const timer = setInterval(() => {
-      if (Date.now() >= refreshUntil) clearInterval(timer);
-      else void refresh({ cancelRefetch: false });
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [changes, members, refresh, refreshUntil]);
-  return { changes, invitations, requests, apply };
+  return { invitations, requests, apply };
 }
 
 type ClerkInvitation = Awaited<
