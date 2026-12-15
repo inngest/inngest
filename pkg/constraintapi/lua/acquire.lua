@@ -180,7 +180,9 @@ if cacheEnabled then
 	for i = 1, #constraints do
 		local ck = ARGV[cacheKeyOffset + i - 1] or ""
 		constraintCacheKeys[i] = ck
-		if ck ~= "" then
+		local kind = constraints[i].k
+		-- A retry of an admitted item has already paid its throttle.
+		if ck ~= "" and not (requested == 1 and skipGCRA and (kind == 1 or kind == 3)) then
 			table.insert(mgetKeys, ck)
 			table.insert(mgetIndices, i)
 		end

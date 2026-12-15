@@ -1109,7 +1109,6 @@ func TestProtoConversionFieldCoverage(t *testing.T) {
 		covered: []string{
 			"LeaseID",
 			"IssuedAtMS",
-			"AppSemaphoreID",
 		},
 	})
 

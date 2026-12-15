@@ -304,12 +304,11 @@ func (x *Scope) GetFunctionId() string {
 }
 
 type CapacityLease struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId        string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
-	IssuedAtMs     int64                  `protobuf:"varint,2,opt,name=issued_at_ms,json=issuedAtMs,proto3" json:"issued_at_ms,omitempty"`
-	AppSemaphoreId string                 `protobuf:"bytes,3,opt,name=app_semaphore_id,json=appSemaphoreId,proto3" json:"app_semaphore_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId       string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	IssuedAtMs    int64                  `protobuf:"varint,2,opt,name=issued_at_ms,json=issuedAtMs,proto3" json:"issued_at_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CapacityLease) Reset() {
@@ -354,13 +353,6 @@ func (x *CapacityLease) GetIssuedAtMs() int64 {
 		return x.IssuedAtMs
 	}
 	return 0
-}
-
-func (x *CapacityLease) GetAppSemaphoreId() string {
-	if x != nil {
-		return x.AppSemaphoreId
-	}
-	return ""
 }
 
 type Item struct {
@@ -1109,12 +1101,11 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"account_id\x18\x02 \x01(\tR\taccountId\x12\x15\n" +
 	"\x06env_id\x18\x03 \x01(\tR\x05envId\x12\x1f\n" +
 	"\vfunction_id\x18\x04 \x01(\tR\n" +
-	"functionId\"v\n" +
+	"functionId\"L\n" +
 	"\rCapacityLease\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12 \n" +
 	"\fissued_at_ms\x18\x02 \x01(\x03R\n" +
-	"issuedAtMs\x12(\n" +
-	"\x10app_semaphore_id\x18\x03 \x01(\tR\x0eappSemaphoreId\"\xfd\x06\n" +
+	"issuedAtMs\"\xfd\x06\n" +
 	"\x04Item\x12\x1a\n" +
 	"\x06job_id\x18\x01 \x01(\tH\x00R\x05jobId\x88\x01\x01\x12\x19\n" +
 	"\bgroup_id\x18\x02 \x01(\tR\agroupId\x12!\n" +

@@ -3,6 +3,7 @@ package constraintapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 
@@ -21,11 +22,16 @@ type extendLeaseScriptResponse struct {
 	FunctionID              string                       `json:"f,omitempty"`
 	StoredConstraints       []SerializedConstraintItem   `json:"sc"`
 	ConstraintUsage         flexibleConstraintUsageArray `json:"cu"`
+	ExhaustedSemaphores     flexibleIntArray             `json:"es"`
 	OperationIdempotencyHit int                          `json:"oih"`
 }
 
 // ExtendLease implements CapacityManager.
 func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, errs.InternalError) {
+	return r.extendLease(ctx, req, nil)
+}
+
+func (r *redisCapacityManager) extendLease(ctx context.Context, req *CapacityExtendLeaseRequest, additions []SerializedSemaphoreConstraint) (*CapacityExtendLeaseResponse, errs.InternalError) {
 	l := logger.StdlibLogger(ctx)
 
 	// Validate request
@@ -48,8 +54,19 @@ func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExt
 		return nil, errs.Wrap(0, false, "failed to generate new lease ID: %w", err)
 	}
 
+	idempotencyKey := r.keyOperationIdempotency(req.AccountID, "ext", req.IdempotencyKey)
+	var additionData []byte
+	if len(additions) > 0 {
+		additionData, err = json.Marshal(additions)
+		if err != nil {
+			return nil, errs.Wrap(0, false, "invalid additional semaphores: %w", err)
+		}
+		idempotencyKey = r.keyOperationIdempotency(req.AccountID, "ext-sem",
+			fmt.Sprintf("%s:%s:%x", req.IdempotencyKey, req.LeaseID, sha256.Sum256(additionData)))
+	}
+
 	keys := []string{
-		r.keyOperationIdempotency(req.AccountID, "ext", req.IdempotencyKey),
+		idempotencyKey,
 		r.keyScavengerShard(),
 		r.keyAccountLeases(req.AccountID),
 		r.keyLeaseDetails(req.AccountID, req.LeaseID),
@@ -75,6 +92,9 @@ func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExt
 	})
 	if err != nil {
 		return nil, errs.Wrap(0, false, "invalid args: %w", err)
+	}
+	if len(additions) > 0 {
+		args = append(args, string(additionData))
 	}
 
 	l.Trace(
@@ -143,6 +163,8 @@ func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExt
 		l.Trace("capacity lease in extend call already cleaned up")
 
 		// TODO: Track status (1: cleaned up, 2: cleaned up or lease superseded, 3: lease expired)
+		return res, nil
+	case 6:
 		return res, nil
 	case 4:
 		if r.enableHighCardinalityInstrumentation != nil && r.enableHighCardinalityInstrumentation(ctx, req.AccountID, uuid.Nil, uuid.Nil) {

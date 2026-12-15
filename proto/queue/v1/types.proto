@@ -34,7 +34,6 @@ message Scope {
 message CapacityLease {
   string lease_id = 1;
   int64 issued_at_ms = 2;
-  string app_semaphore_id = 3;
 }
 
 message Item {

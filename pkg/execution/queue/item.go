@@ -141,8 +141,6 @@ type QueueItem struct {
 type CapacityLease struct {
 	LeaseID    ulid.ULID `json:"l,omitempty"`
 	IssuedAtMS int64     `json:"i,omitempty"`
-	// AppSemaphoreID records a keyless, weight-one Connect slot acquired by refill.
-	AppSemaphoreID string `json:"app,omitempty"`
 
 	// release is a handle to invoke the Constraint API.
 	// This is passed during item processing.

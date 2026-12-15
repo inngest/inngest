@@ -357,9 +357,8 @@ func CapacityLeaseToProto(lease *CapacityLease) *pb.CapacityLease {
 		return nil
 	}
 	return &pb.CapacityLease{
-		LeaseId:        lease.LeaseID.String(),
-		IssuedAtMs:     lease.IssuedAtMS,
-		AppSemaphoreId: lease.AppSemaphoreID,
+		LeaseId:    lease.LeaseID.String(),
+		IssuedAtMs: lease.IssuedAtMS,
 	}
 }
 
@@ -372,9 +371,8 @@ func CapacityLeaseFromProto(msg *pb.CapacityLease) (*CapacityLease, error) {
 		return nil, err
 	}
 	return &CapacityLease{
-		LeaseID:        leaseID,
-		IssuedAtMS:     msg.GetIssuedAtMs(),
-		AppSemaphoreID: msg.GetAppSemaphoreId(),
+		LeaseID:    leaseID,
+		IssuedAtMS: msg.GetIssuedAtMs(),
 	}, nil
 }
 
