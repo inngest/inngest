@@ -12,6 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -309,6 +310,7 @@ const (
 	rejOverloadBackpressure
 	rejOverloadArenaMemory
 	rejOverloadWALPending
+	rejOverloadDiskFull
 	rejLimitExceeded
 	rejIndexFull
 	rejIndexBudgetSoftLimit
@@ -329,6 +331,7 @@ var rejectionReasonNames = [rejectionReasonCount]string{
 	rejOverloadBackpressure:  "backpressure",
 	rejOverloadArenaMemory:   "arena_memory",
 	rejOverloadWALPending:    "wal_pending",
+	rejOverloadDiskFull:      "disk_full",
 	rejLimitExceeded:         "limit_exceeded",
 	rejIndexFull:             "index_full",
 	rejIndexBudgetSoftLimit:  "index_budget_soft_limit",
@@ -354,9 +357,15 @@ func overloadRejectionReason(reason shard.OverloadReason) rejectionReason {
 		return rejOverloadArenaMemory
 	case shard.OverloadWALPending:
 		return rejOverloadWALPending
+	case shard.OverloadDiskFull:
+		return rejOverloadDiskFull
 	default:
 		return rejOverloaded
 	}
+}
+
+func overloadReasonLabel(reason shard.OverloadReason) string {
+	return rejectionReasonNames[overloadRejectionReason(reason)]
 }
 
 func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejection bool) {
@@ -510,6 +519,10 @@ type nodeMetrics struct {
 	catchupPacingWaits   [shardKindCount]atomic.Int64
 	catchupPacingWaitDur [shardKindCount]storemetrics.Hist
 
+	// Cumulative real-time catchup stream byte counters updated per chunk/batch.
+	catchupStreamTXBytes atomic.Uint64
+	catchupStreamRXBytes atomic.Uint64
+
 	events storemetrics.Events
 
 	// Prepared histograms, lazily bound once on first FlushMetrics.
@@ -556,6 +569,10 @@ type nodeMetrics struct {
 	prevRunIndexSoftRejects      uint64
 	prevRunIndexReplayOverdrafts uint64
 	prevRunIndexReplicatedOvers  uint64
+	prevAdmissionDiskFull        map[uint32]uint64
+	prevAdmissionWALPending      map[uint32]uint64
+	prevCatchupStreamTXBytes     uint64
+	prevCatchupStreamRXBytes     uint64
 }
 
 func (m *nodeMetrics) prepare(ctx context.Context) {
@@ -714,6 +731,20 @@ func (m *nodeMetrics) recordCatchupStart(delta bool) {
 	m.catchupTransfers[kind][catchupStageStart][resOK].Add(1)
 }
 
+func (m *nodeMetrics) recordCatchupStreamTX(n uint64) {
+	if m == nil || n == 0 {
+		return
+	}
+	m.catchupStreamTXBytes.Add(n)
+}
+
+func (m *nodeMetrics) recordCatchupStreamRX(n uint64) {
+	if m == nil || n == 0 {
+		return
+	}
+	m.catchupStreamRXBytes.Add(n)
+}
+
 func (m *nodeMetrics) recordCatchupComplete(delta bool, result int, bytesTransferred, durMS int64) {
 	if m == nil {
 		return
@@ -826,6 +857,125 @@ func uint64Delta(cur, prev uint64) int64 {
 	return clampUint64ToInt64(cur)
 }
 
+func addUint64Sat(a, b uint64) uint64 {
+	if math.MaxUint64-a < b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+type pebbleCompactionStats struct {
+	estimatedDebtBytes uint64
+	inProgressBytes    int64
+	l0Files            int64
+	l0Sublevels        int32
+	l0Bytes            int64
+}
+
+type pebbleCompactionAggregate struct {
+	debtBytes       uint64
+	inProgressBytes int64
+	l0Files         int64
+	l0SublevelsMax  int64
+	l0Bytes         int64
+}
+
+func (a *pebbleCompactionAggregate) add(st pebbleCompactionStats) {
+	a.debtBytes = addUint64Sat(a.debtBytes, st.estimatedDebtBytes)
+	if st.inProgressBytes > 0 {
+		a.inProgressBytes += st.inProgressBytes
+	}
+	if st.l0Files > 0 {
+		a.l0Files += st.l0Files
+	}
+	if int64(st.l0Sublevels) > a.l0SublevelsMax {
+		a.l0SublevelsMax = int64(st.l0Sublevels)
+	}
+	if st.l0Bytes > 0 {
+		a.l0Bytes += st.l0Bytes
+	}
+}
+
+type pebbleCompactionStatsEngine interface {
+	CompactionStats() kvpebble.PebbleCompactionStats
+}
+
+func kvPebbleCompactionStats(s *KVShard) (pebbleCompactionStats, bool) {
+	if s == nil || s.engAdapter == nil {
+		return pebbleCompactionStats{}, false
+	}
+	if pe, ok := s.engAdapter.rawEngine().(pebbleCompactionStatsEngine); ok {
+		st := pe.CompactionStats()
+		return pebbleCompactionStats{
+			estimatedDebtBytes: st.EstimatedDebtBytes,
+			inProgressBytes:    st.InProgressBytes,
+			l0Files:            st.L0Files,
+			l0Sublevels:        st.L0Sublevels,
+			l0Bytes:            st.L0Bytes,
+		}, true
+	}
+	return pebbleCompactionStats{}, false
+}
+
+func idemPebbleCompactionStats(s *IdemStore) (pebbleCompactionStats, bool) {
+	if s == nil || s.pebble == nil {
+		return pebbleCompactionStats{}, false
+	}
+	p := s.pebble
+	p.dbMu.RLock()
+	defer p.dbMu.RUnlock()
+	if p.db == nil {
+		return pebbleCompactionStats{}, false
+	}
+	pm := p.db.Metrics()
+	return pebbleCompactionStats{
+		estimatedDebtBytes: pm.Compact.EstimatedDebt,
+		inProgressBytes:    pm.Compact.InProgressBytes,
+		l0Files:            pm.Levels[0].TablesCount,
+		l0Sublevels:        pm.Levels[0].Sublevels,
+		l0Bytes:            pm.Levels[0].TablesSize,
+	}, true
+}
+
+func queuePebbleCompactionStats(s *QueueShard) (pebbleCompactionStats, bool) {
+	if s == nil || s.shard == nil {
+		return pebbleCompactionStats{}, false
+	}
+	st, ok := s.shard.ColdIndexCompactionStats()
+	if !ok {
+		return pebbleCompactionStats{}, false
+	}
+	return pebbleCompactionStats{
+		estimatedDebtBytes: st.EstimatedDebtBytes,
+		inProgressBytes:    st.InProgressBytes,
+		l0Files:            st.L0Files,
+		l0Sublevels:        st.L0Sublevels,
+		l0Bytes:            st.L0Bytes,
+	}, true
+}
+
+func mountedShardRuntime(ms *mountedShard) *shard.Runtime {
+	if ms == nil {
+		return nil
+	}
+	if ms.eng != nil {
+		return ms.eng.Runtime()
+	}
+	if ms.idem != nil {
+		return ms.idem.Runtime()
+	}
+	if ms.kv != nil {
+		return ms.kv.Runtime()
+	}
+	if ms.queue != nil && ms.queue.shard != nil {
+		return ms.queue.shard.Runtime()
+	}
+	if ms.replica != nil {
+		return ms.replica.storeRuntime()
+	}
+	return nil
+}
+
 // FlushMetrics exports all accumulated lock-free counters, histograms, WAL,
 // transport, storage engine, replication health, and KV metrics to package
 // metrics. When open is false (during node shutdown), live gauges are emitted
@@ -917,6 +1067,29 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 	}
 	m.events.Flush(ctx)
 
+	// 2b. Real-time catchup stream bandwidth bytes and configured limit.
+	curCatchupTX := m.catchupStreamTXBytes.Load()
+	curCatchupRX := m.catchupStreamRXBytes.Load()
+	m.flushMu.Lock()
+	catchupTXDelta := uint64Delta(curCatchupTX, m.prevCatchupStreamTXBytes)
+	catchupRXDelta := uint64Delta(curCatchupRX, m.prevCatchupStreamRXBytes)
+	m.prevCatchupStreamTXBytes = curCatchupTX
+	m.prevCatchupStreamRXBytes = curCatchupRX
+	m.flushMu.Unlock()
+	counter(metrics.IncrStatestoreCatchupStreamBytes, catchupTXDelta, map[string]any{"direction": "tx"})
+	counter(metrics.IncrStatestoreCatchupStreamBytes, catchupRXDelta, map[string]any{"direction": "rx"})
+	var catchupBWLimit int64
+	if open {
+		if n.catchupLimiter != nil {
+			if rate := n.catchupLimiter.Rate(); rate > 0 {
+				catchupBWLimit = rate
+			}
+		} else if n.cfg.CatchupBandwidthBytesPerSec > 0 {
+			catchupBWLimit = n.cfg.CatchupBandwidthBytesPerSec
+		}
+	}
+	gauge(metrics.GaugeStatestoreCatchupBandwidthLimitBytesPerSec, catchupBWLimit, nil)
+
 	// 3. WAL metrics.
 	n.flushWALMetrics(ctx, open, gauge, counter)
 
@@ -942,12 +1115,16 @@ func (n *Node) flushWALMetrics(
 	m := &n.metrics
 	var (
 		walBytes        int64
+		walPendingBytes int64
+		walFsyncLastUS  int64
+		walFsyncMaxUS   int64
 		activeSegs      int64
 		sealedSegs      int64
 		walHalted       int64
 		walAutoSync     int64
 		diskFreeBytes   int64
 		diskTotalBytes  int64
+		diskFull        int64
 		rawDelta        int64
 		diskDelta       int64
 		lz4Delta        int64
@@ -960,14 +1137,23 @@ func (n *Node) flushWALMetrics(
 		reclaimErrDelta int64
 		forgetErrDelta  int64
 	)
+	var walDiskFree, walDiskTotal uint64
 	if n.walCoord != nil {
 		if open {
 			walAutoSync = int64(n.walCoord.AutoSyncCount())
+			var isDiskFull bool
+			walDiskFree, walDiskTotal, isDiskFull = n.walCoord.DiskSpaceSnapshot()
+			if isDiskFull {
+				diskFull = 1
+			}
 		}
 		if w := n.walCoord.WAL(); w != nil {
 			st := w.Stats()
 			if open {
 				walBytes = st.CurrentDiskBytes
+				walPendingBytes = int64(st.PendingBytes)
+				walFsyncLastUS = st.LastFsyncUS
+				walFsyncMaxUS = st.MaxFsyncUS
 				activeSegs = int64(st.ActiveSegments)
 				sealedSegs = int64(st.SealedSegments)
 				if st.Halted {
@@ -1012,20 +1198,31 @@ func (n *Node) flushWALMetrics(
 
 			buckets := w.DrainFsyncDurationBuckets()
 			flushWALFsyncBuckets(ctx, buckets, m.walFsyncPrep)
+		} else if open {
+			walPendingBytes = n.walCoord.WALPendingBytes()
 		}
 	}
-	if open && n.cfg.DataDir != "" {
-		free, total := diskSpaceForPath(n.cfg.DataDir)
-		diskFreeBytes = clampUint64ToInt64(free)
-		diskTotalBytes = clampUint64ToInt64(total)
+	if open {
+		if walDiskTotal > 0 {
+			diskFreeBytes = clampUint64ToInt64(walDiskFree)
+			diskTotalBytes = clampUint64ToInt64(walDiskTotal)
+		} else if n.cfg.DataDir != "" {
+			free, total := diskSpaceForPath(n.cfg.DataDir)
+			diskFreeBytes = clampUint64ToInt64(free)
+			diskTotalBytes = clampUint64ToInt64(total)
+		}
 	}
 	gauge(metrics.GaugeStatestoreWALBytes, walBytes, nil)
+	gauge(metrics.GaugeStatestoreWALPendingBytes, walPendingBytes, nil)
+	gauge(metrics.GaugeStatestoreWALFsyncLastUS, walFsyncLastUS, nil)
+	gauge(metrics.GaugeStatestoreWALFsyncMaxUS, walFsyncMaxUS, nil)
 	gauge(metrics.GaugeStatestoreWALSegments, activeSegs, map[string]any{"state": "active"})
 	gauge(metrics.GaugeStatestoreWALSegments, sealedSegs, map[string]any{"state": "sealed"})
 	gauge(metrics.GaugeStatestoreWALHalted, walHalted, nil)
 	gauge(metrics.GaugeStatestoreWALAutoSyncShards, walAutoSync, nil)
 	gauge(metrics.GaugeStatestoreDiskFreeBytes, diskFreeBytes, nil)
 	gauge(metrics.GaugeStatestoreDiskTotalBytes, diskTotalBytes, nil)
+	gauge(metrics.GaugeStatestoreDiskFull, diskFull, nil)
 	counter(metrics.IncrStatestoreWALBytesWrittenCounter, rawDelta, map[string]any{"kind": "raw"})
 	counter(metrics.IncrStatestoreWALBytesWrittenCounter, diskDelta, map[string]any{"kind": "disk"})
 	counter(metrics.IncrStatestoreWALBatchesCounter, lz4Delta, map[string]any{"compression": "lz4"})
@@ -1171,10 +1368,12 @@ func (n *Node) flushShardAndStorageMetrics(
 		lagLSNMax           [shardKindCount]int64
 		lagBytesMax         [shardKindCount]int64
 		catchupPacingActive [shardKindCount]int64
-		tombstoneDepth      int64
-		replBudgetUsed      int64
-		replBudgetLimit     int64
-		minLeaseRemainingMS int64
+		tombstoneDepth           int64
+		replBudgetUsed           int64
+		replBudgetLimit          int64
+		minLeaseRemainingMS      int64
+		admissionDiskFullDelta   int64
+		admissionWALPendingDelta int64
 	)
 
 	shardCounts := make(map[nodeShardGaugeKey]int64, len(baseNodeShardGaugeKeys))
@@ -1256,9 +1455,23 @@ func (n *Node) flushShardAndStorageMetrics(
 			coldStats          cold.StoreStats
 			earlyTombEvictions uint64
 		}
+		type admissionSnap struct {
+			shardID    uint32
+			diskFull   uint64
+			walPending uint64
+		}
 		runSnaps := make([]runShardSnap, 0, len(replicas))
+		admissionSnaps := make([]admissionSnap, 0, len(replicas))
 
 		for _, ms := range replicas {
+			if rt := mountedShardRuntime(ms); rt != nil {
+				df, wp := rt.AdmissionRejectCounts()
+				admissionSnaps = append(admissionSnaps, admissionSnap{
+					shardID:    ms.shardID,
+					diskFull:   df,
+					walPending: wp,
+				})
+			}
 			if ms.replica != nil {
 				if rep := ms.replica.Replicator(); rep != nil && open && rep.CatchupPacingStats().Active {
 					catchupPacingActive[shardKindIndex(ms.kind)]++
@@ -1438,6 +1651,32 @@ func (n *Node) flushShardAndStorageMetrics(
 				delete(m.prevEarlyTombEvictions, sid)
 			}
 		}
+		if m.prevAdmissionDiskFull == nil {
+			m.prevAdmissionDiskFull = make(map[uint32]uint64, len(admissionSnaps))
+			m.prevAdmissionWALPending = make(map[uint32]uint64, len(admissionSnaps))
+		}
+		mountedAdmissionIDs := make(map[uint32]struct{}, len(admissionSnaps))
+		for _, snap := range admissionSnaps {
+			mountedAdmissionIDs[snap.shardID] = struct{}{}
+			if prev, ok := m.prevAdmissionDiskFull[snap.shardID]; ok {
+				admissionDiskFullDelta += uint64Delta(snap.diskFull, prev)
+			} else {
+				admissionDiskFullDelta += clampUint64ToInt64(snap.diskFull)
+			}
+			if prev, ok := m.prevAdmissionWALPending[snap.shardID]; ok {
+				admissionWALPendingDelta += uint64Delta(snap.walPending, prev)
+			} else {
+				admissionWALPendingDelta += clampUint64ToInt64(snap.walPending)
+			}
+			m.prevAdmissionDiskFull[snap.shardID] = snap.diskFull
+			m.prevAdmissionWALPending[snap.shardID] = snap.walPending
+		}
+		for sid := range m.prevAdmissionDiskFull {
+			if _, ok := mountedAdmissionIDs[sid]; !ok {
+				delete(m.prevAdmissionDiskFull, sid)
+				delete(m.prevAdmissionWALPending, sid)
+			}
+		}
 		m.flushMu.Unlock()
 	}
 
@@ -1483,6 +1722,8 @@ func (n *Node) flushShardAndStorageMetrics(
 	gauge(metrics.GaugeStatestoreReplByteBudgetUsedBytes, replBudgetUsed, nil)
 	gauge(metrics.GaugeStatestoreReplByteBudgetLimitBytes, replBudgetLimit, nil)
 	gauge(metrics.GaugeStatestoreLeaseMinRemainingMS, minLeaseRemainingMS, nil)
+	counter(metrics.IncrStatestoreWriteAdmissionRejected, admissionDiskFullDelta, map[string]any{"reason": "disk_full"})
+	counter(metrics.IncrStatestoreWriteAdmissionRejected, admissionWALPendingDelta, map[string]any{"reason": "wal_pending"})
 
 	if n.runIndexBudget != nil {
 		if open && !closed {
@@ -1651,8 +1892,9 @@ func (n *Node) flushShardHealthMetrics(
 	n.mu.RLock()
 	closed := n.closed
 	var (
-		kvShards   []*KVShard
-		idemShards []*IdemStore
+		kvShards    []*KVShard
+		idemShards  []*IdemStore
+		queueShards []*QueueShard
 	)
 	if !closed {
 		for _, ms := range n.replicas {
@@ -1661,6 +1903,9 @@ func (n *Node) flushShardHealthMetrics(
 			}
 			if ms.idem != nil {
 				idemShards = append(idemShards, ms.idem)
+			}
+			if ms.queue != nil {
+				queueShards = append(queueShards, ms.queue)
 			}
 		}
 	}
@@ -1675,13 +1920,24 @@ func (n *Node) flushShardHealthMetrics(
 		hs      IdemHealthStats
 	}
 
+	var (
+		kvCompact    pebbleCompactionAggregate
+		idemCompact  pebbleCompactionAggregate
+		queueCompact pebbleCompactionAggregate
+	)
+
 	kvSnaps := make([]kvHealthSnap, 0, len(kvShards))
 	var kvWriteStallsActive int64
 	for _, kv := range kvShards {
 		hs := kv.HealthStats()
 		kvSnaps = append(kvSnaps, kvHealthSnap{shardID: kv.ShardID(), hs: hs})
-		if open && !closed && hs.Pebble.WriteStallsActive > 0 {
-			kvWriteStallsActive += int64(hs.Pebble.WriteStallsActive)
+		if open && !closed {
+			if hs.Pebble.WriteStallsActive > 0 {
+				kvWriteStallsActive += int64(hs.Pebble.WriteStallsActive)
+			}
+			if cs, ok := kvPebbleCompactionStats(kv); ok {
+				kvCompact.add(cs)
+			}
 		}
 	}
 
@@ -1690,8 +1946,21 @@ func (n *Node) flushShardHealthMetrics(
 	for _, idem := range idemShards {
 		hs := idem.HealthStats()
 		idemSnaps = append(idemSnaps, idemHealthSnap{shardID: idem.ShardID(), hs: hs})
-		if open && !closed && hs.OverlayItems > 0 {
-			idemOverlayItems += hs.OverlayItems
+		if open && !closed {
+			if hs.OverlayItems > 0 {
+				idemOverlayItems += hs.OverlayItems
+			}
+			if cs, ok := idemPebbleCompactionStats(idem); ok {
+				idemCompact.add(cs)
+			}
+		}
+	}
+
+	if open && !closed {
+		for _, qs := range queueShards {
+			if cs, ok := queuePebbleCompactionStats(qs); ok {
+				queueCompact.add(cs)
+			}
 		}
 	}
 
@@ -1786,4 +2055,16 @@ func (n *Node) flushShardHealthMetrics(
 	counter(metrics.IncrStatestoreIdemPebbleBgErrorsCounter, idemPebbleFlushDelta, map[string]any{"kind": "flush"})
 	counter(metrics.IncrStatestoreIdemPebbleBgErrorsCounter, idemOtherBgDelta, map[string]any{"kind": "other"})
 	counter(metrics.IncrStatestoreIdemPebbleWriteStallsCounter, idemWriteStallsDelta, nil)
+
+	emitPebbleCompaction := func(kind string, agg pebbleCompactionAggregate) {
+		tags := map[string]any{"shard_kind": kind}
+		gauge(metrics.GaugeStatestorePebbleCompactionDebtBytes, clampUint64ToInt64(agg.debtBytes), tags)
+		gauge(metrics.GaugeStatestorePebbleCompactionInProgressBytes, agg.inProgressBytes, tags)
+		gauge(metrics.GaugeStatestorePebbleL0Files, agg.l0Files, tags)
+		gauge(metrics.GaugeStatestorePebbleL0SublevelsMax, agg.l0SublevelsMax, tags)
+		gauge(metrics.GaugeStatestorePebbleL0Bytes, agg.l0Bytes, tags)
+	}
+	emitPebbleCompaction("kv", kvCompact)
+	emitPebbleCompaction("idem", idemCompact)
+	emitPebbleCompaction("queue", queueCompact)
 }

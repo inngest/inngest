@@ -801,3 +801,57 @@ func IncrStatestoreNodeRegisterAttemptsCounter(ctx context.Context, n int64, opt
 func IncrStatestoreRemoteCoordWatchErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "remote_coord_watch_errors_total", "Errors encountered while watching the remote cluster coordinator", "", opts)
 }
+
+// ========================
+//
+//	Admission, Compaction Debt & Catchup Bandwidth
+//
+// ========================
+
+func GaugeStatestoreWALPendingBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "wal_pending_bytes", "Unflushed WAL bytes currently queued awaiting group-commit sync", "By", opts)
+}
+
+func GaugeStatestoreWALFsyncLastUS(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "wal_fsync_last_us", "Duration of the most recent WAL fsync in microseconds", "us", opts)
+}
+
+func GaugeStatestoreWALFsyncMaxUS(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "wal_fsync_max_us", "Maximum observed WAL fsync duration in the reporting window in microseconds", "us", opts)
+}
+
+func GaugeStatestoreDiskFull(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "disk_full", "1 while the state store data volume is above the disk-full admission threshold, 0 otherwise", "", opts)
+}
+
+func IncrStatestoreWriteAdmissionRejected(ctx context.Context, delta int64, opts CounterOpt) {
+	statestoreCounter(ctx, delta, "write_admission_rejected_total", "Foreground write requests rejected by node write admission control, tagged by reason", "", opts)
+}
+
+func GaugeStatestorePebbleCompactionDebtBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_debt_bytes", "Estimated Pebble compaction debt in bytes across mounted shards, tagged by shard_kind", "By", opts)
+}
+
+func GaugeStatestorePebbleCompactionInProgressBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_in_progress_bytes", "Estimated Pebble compaction bytes currently in progress across mounted shards, tagged by shard_kind", "By", opts)
+}
+
+func GaugeStatestorePebbleL0Files(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_l0_files", "Total Pebble L0 SSTable files across mounted shards, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestorePebbleL0SublevelsMax(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_l0_sublevels_max", "Maximum Pebble L0 sublevel count observed across mounted shards, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestorePebbleL0Bytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_l0_bytes", "Total Pebble L0 bytes across mounted shards, tagged by shard_kind", "By", opts)
+}
+
+func IncrStatestoreCatchupStreamBytes(ctx context.Context, delta int64, opts CounterOpt) {
+	statestoreCounter(ctx, delta, "catchup_stream_bytes_total", "Real-time catchup stream bytes transferred, tagged by direction", "By", opts)
+}
+
+func GaugeStatestoreCatchupBandwidthLimitBytesPerSec(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "catchup_bandwidth_limit_bytes_per_sec", "Configured catchup streaming bandwidth limit in bytes per second", "By/s", opts)
+}

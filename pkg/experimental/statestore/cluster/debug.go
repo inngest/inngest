@@ -45,6 +45,11 @@ type NodeStatus struct {
 	WALAutoSyncShards          int                           `json:"wal_autosync_shards,omitempty"`
 	DiskFreeBytes              uint64                        `json:"disk_free_bytes,omitempty"`
 	DiskTotalBytes             uint64                        `json:"disk_total_bytes,omitempty"`
+	DiskFull                   bool                          `json:"disk_full,omitempty"`
+	PebbleCompactionDebtBytes  uint64                        `json:"pebble_compaction_debt_bytes,omitempty"`
+	PebbleL0Files              int64                         `json:"pebble_l0_files,omitempty"`
+	CatchupStreamTXBytes       uint64                        `json:"catchup_stream_tx_bytes,omitempty"`
+	CatchupStreamRXBytes       uint64                        `json:"catchup_stream_rx_bytes,omitempty"`
 	KV                         KVNodeMetrics                 `json:"kv"`
 	RunIndexBudgetBytes        int64                         `json:"run_index_budget_bytes,omitempty"`
 	RunIndexBudgetUsedBytes    int64                         `json:"run_index_budget_used_bytes,omitempty"`
@@ -187,6 +192,8 @@ func (n *Node) Status() NodeStatus {
 		PrimariesByKind:         make(map[string]int),
 		FollowersByKind:         make(map[string]int),
 		WALReclaimErrors:        n.walReclaimErrors.Load(),
+		CatchupStreamTXBytes:    n.metrics.catchupStreamTXBytes.Load(),
+		CatchupStreamRXBytes:    n.metrics.catchupStreamRXBytes.Load(),
 		KV:                      n.KVMetrics(),
 		TombstoneQueueDepth:     n.tombstoneQueueDepth(),
 		TombstoneDroppedTotal:   n.tombstoneDroppedTotal.Load(),
@@ -204,15 +211,13 @@ func (n *Node) Status() NodeStatus {
 	if msg := n.lastTombstoneErr.Load(); msg != nil {
 		out.LastTombstoneErr = *msg
 	}
-	if n.cfg.DataDir != "" {
-		out.DiskFreeBytes, out.DiskTotalBytes = diskSpaceForPath(n.cfg.DataDir)
-	}
 	if tbl != nil {
 		out.TableVersion = tbl.Version
 		out.MinFormatVersion = tbl.MinFormatVersion
 		out.TotalShards = len(tbl.Shards)
 	}
 
+	var pebbleCompact pebbleCompactionAggregate
 	for _, ms := range replicas {
 		kind := ms.kind.String()
 		isPrimary := false
@@ -231,7 +236,26 @@ func (n *Node) Status() NodeStatus {
 		if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.replica.IsOpen() {
 			out.OpenPrimaries++
 		}
+		if !closed {
+			if ms.kv != nil {
+				if cs, ok := kvPebbleCompactionStats(ms.kv); ok {
+					pebbleCompact.add(cs)
+				}
+			}
+			if ms.idem != nil {
+				if cs, ok := idemPebbleCompactionStats(ms.idem); ok {
+					pebbleCompact.add(cs)
+				}
+			}
+			if ms.queue != nil {
+				if cs, ok := queuePebbleCompactionStats(ms.queue); ok {
+					pebbleCompact.add(cs)
+				}
+			}
+		}
 	}
+	out.PebbleCompactionDebtBytes = pebbleCompact.debtBytes
+	out.PebbleL0Files = pebbleCompact.l0Files
 
 	if n.runIndexBudget != nil {
 		out.RunIndexBudgetBytes = n.runIndexBudget.LimitBytes()
@@ -248,9 +272,18 @@ func (n *Node) Status() NodeStatus {
 	}
 	if n.walCoord != nil {
 		out.WALAutoSyncShards = n.walCoord.AutoSyncCount()
+		free, total, diskFull := n.walCoord.DiskSpaceSnapshot()
+		out.DiskFull = diskFull
+		if total > 0 {
+			out.DiskFreeBytes = free
+			out.DiskTotalBytes = total
+		}
 		if w := n.walCoord.WAL(); w != nil {
 			out.WAL = w.Stats()
 		}
+	}
+	if out.DiskTotalBytes == 0 && n.cfg.DataDir != "" {
+		out.DiskFreeBytes, out.DiskTotalBytes = diskSpaceForPath(n.cfg.DataDir)
 	}
 	if tp, ok := n.transport.(transportMetricsProvider); ok {
 		snap := tp.MetricsSnapshot()

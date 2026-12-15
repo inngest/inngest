@@ -810,6 +810,11 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			r.catchupWarns().startReject.Succeed()
 			resp.DeltaMode = true
 			resp.DeltaRecords = deltas
+			var deltaBytes uint64
+			for i := range deltas {
+				deltaBytes += uint64(len(deltas[i].Payload))
+			}
+			r.cfg.metrics.recordCatchupStreamTX(deltaBytes)
 			return resp
 		}
 	}
@@ -1480,6 +1485,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			abortLiveStream(fmt.Errorf("%w: %s", ErrCatchupAborted, ack.ErrMsg), catchupFailLiveStream)
 			return
 		}
+		r.cfg.metrics.recordCatchupStreamTX(uint64(len(payload)))
 		nowMono := r.cfg.Clock.MonoNow()
 		sess.touch(nowMono)
 		sendDur := nowMono - sendStartMono
@@ -1794,6 +1800,10 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 			}
 		}
 		sess.mu.Unlock()
+	}
+
+	if n > 0 {
+		r.cfg.metrics.recordCatchupStreamTX(uint64(n))
 	}
 
 	return CatchupChunkRespMsg{
@@ -2235,6 +2245,11 @@ func (r *Replica) HandleCatchupLiveBatch(msg CatchupLiveBatchMsg) CatchupLiveAck
 			}
 		}
 		recv.lastLSN = toWrite[len(toWrite)-1].LSN
+		var liveBytes uint64
+		for i := range toWrite {
+			liveBytes += uint64(replRecordHeaderBytes + len(toWrite[i].Payload))
+		}
+		r.cfg.metrics.recordCatchupStreamRX(liveBytes)
 		recv.signalLocked()
 	}
 
@@ -2542,6 +2557,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		if deltaBytes > 0 {
 			transferredBytes.Add(deltaBytes)
+			r.cfg.metrics.recordCatchupStreamRX(uint64(deltaBytes))
 		}
 	}
 
@@ -3405,6 +3421,7 @@ func (r *Replica) copyOneSnapshotFile(
 			if transferredBytes != nil {
 				transferredBytes.Add(int64(len(chunkResp.Data)))
 			}
+			r.cfg.metrics.recordCatchupStreamRX(uint64(len(chunkResp.Data)))
 			offset += int64(len(chunkResp.Data))
 		}
 		if chunkResp.EOF {
