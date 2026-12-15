@@ -1,5 +1,10 @@
 import { Button } from '@inngest/components/Button';
 import { AlertModal } from '@inngest/components/Modal';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@inngest/components/Tooltip';
 import { RiUserUnfollowLine } from '@remixicon/react';
 
 import type {
@@ -24,16 +29,20 @@ export function MemberActions({
   select: (change: MemberChange) => void;
 }) {
   return (
-    <Button
-      aria-label={'Remove ' + member.email}
-      tooltip="Remove member"
-      kind="danger"
-      appearance="ghost"
-      size="small"
-      disabled={busy}
-      icon={<RiUserUnfollowLine />}
-      onClick={() => select({ member, action: 'remove' })}
-    />
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          aria-label={'Remove ' + member.email}
+          kind="danger"
+          appearance="ghost"
+          size="small"
+          disabled={busy}
+          icon={<RiUserUnfollowLine />}
+          onClick={() => select({ member, action: 'remove' })}
+        />
+      </TooltipTrigger>
+      <TooltipContent>Remove from organization</TooltipContent>
+    </Tooltip>
   );
 }
 

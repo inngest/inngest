@@ -62,6 +62,7 @@ beforeEach(() => {
     'ResizeObserver',
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
@@ -173,7 +174,7 @@ beforeEach(() => {
 
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <TooltipProvider>
+      <TooltipProvider delayDuration={0}>
         <RoleSettings />
       </TooltipProvider>
     </QueryClientProvider>,
@@ -361,9 +362,18 @@ it('shows the underlying role before removing admin access', async () => {
 });
 
 it('removes by Clerk user ID only after confirmation', async () => {
-  fireEvent.click(
-    await screen.findByRole('button', { name: 'Remove user@example.com' }),
+  const remove = await screen.findByRole('button', {
+    name: 'Remove user@example.com',
+  });
+  fireEvent.focus(remove);
+  expect(await screen.findByRole('tooltip')).toBeTruthy();
+  fireEvent.blur(remove);
+  await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+  fireEvent.pointerMove(remove, { pointerType: 'mouse' });
+  expect((await screen.findByRole('tooltip')).textContent).toContain(
+    'Remove from organization',
   );
+  fireEvent.click(remove);
   const confirm = await screen.findByRole('button', { name: 'Remove member' });
   expect(clerk.removeMember).not.toHaveBeenCalled();
   fireEvent.click(confirm);
