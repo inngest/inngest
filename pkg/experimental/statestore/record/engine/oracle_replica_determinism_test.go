@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,12 +97,17 @@ type detHarness struct {
 	term     uint64
 	long     bool
 	ops      int
-	stats    map[string]int
+	// logMu guards hist, stats, and opN writes when armInBatch runs on the
+	// background shard.Runtime applier goroutine.
+	logMu sync.Mutex
+	stats map[string]int
 
 	P *detNode
 	F []*detNode
-	// applying is the follower whose batch applies now.
-	applying *detNode
+	// applyHookMu guards applying and node inBatch fields because the
+	// background shard.Runtime applier goroutine invokes sim.BuggifyYield.
+	applyHookMu sync.Mutex
+	applying    *detNode
 
 	recs   map[uint64]wal.Record
 	tail   uint64
@@ -151,13 +157,20 @@ func newDetHarness(t *testing.T, seed uint64) *detHarness {
 	}
 	// the follower apply reaches this point after each record of a batch.
 	sim.SetPointHook(func(point string) {
-		n := h.applying
-		if point != "engine.apply.after_record" || n == nil || n.inBatch == nil {
+		if point != "engine.apply.after_record" {
 			return
 		}
-		if n.inBatchAt--; n.inBatchAt <= 0 {
-			fn := n.inBatch
-			n.inBatch = nil
+		h.applyHookMu.Lock()
+		n := h.applying
+		var fn func()
+		if n != nil && n.inBatch != nil {
+			if n.inBatchAt--; n.inBatchAt <= 0 {
+				fn = n.inBatch
+				n.inBatch = nil
+			}
+		}
+		h.applyHookMu.Unlock()
+		if fn != nil {
 			fn()
 		}
 	})
@@ -251,7 +264,15 @@ func (h *detHarness) waitCommit(_ context.Context, lsn uint64) error {
 }
 
 func (h *detHarness) note(format string, args ...any) {
+	h.logMu.Lock()
 	h.hist = append(h.hist, fmt.Sprintf("op=%d ", h.opN)+fmt.Sprintf(format, args...))
+	h.logMu.Unlock()
+}
+
+func (h *detHarness) incStat(key string) {
+	h.logMu.Lock()
+	h.stats[key]++
+	h.logMu.Unlock()
 }
 
 func (h *detHarness) rerun() string {
@@ -264,9 +285,13 @@ func (h *detHarness) rerun() string {
 
 func (h *detHarness) fail(format string, args ...any) {
 	h.t.Helper()
+	h.logMu.Lock()
 	start := max(0, len(h.hist)-60)
-	h.t.Fatalf("seed %d op %d: %s\n%s\nlast operations:\n  %s", h.seed, h.opN, fmt.Sprintf(format, args...),
-		h.rerun(), strings.Join(h.hist[start:], "\n  "))
+	tailHist := strings.Join(h.hist[start:], "\n  ")
+	opN := h.opN
+	h.logMu.Unlock()
+	h.t.Fatalf("seed %d op %d: %s\n%s\nlast operations:\n  %s", h.seed, opN, fmt.Sprintf(format, args...),
+		h.rerun(), tailHist)
 }
 
 // failDiverged reports a divergence with the history of the diverging keys
@@ -278,6 +303,7 @@ func (h *detHarness) failDiverged(n *detNode, keys []string, msg string) {
 		quoted = append(quoted, regexp.QuoteMeta(k))
 	}
 	re := regexp.MustCompile(`\b(` + strings.Join(quoted, "|") + `)\b`)
+	h.logMu.Lock()
 	var rel []string
 	for _, ln := range h.hist {
 		local := n != nil && strings.Contains(ln, " "+n.name+" ")
@@ -285,11 +311,13 @@ func (h *detHarness) failDiverged(n *detNode, keys []string, msg string) {
 			rel = append(rel, ln)
 		}
 	}
+	opN := h.opN
+	h.logMu.Unlock()
 	if len(rel) > 80 {
 		rel = rel[len(rel)-80:]
 	}
 	h.t.Fatalf("seed %d op %d: %s\n%s\nhistory of %s and the local events of the node:\n  %s",
-		h.seed, h.opN, msg, h.rerun(), strings.Join(keys, " "), strings.Join(rel, "\n  "))
+		h.seed, opN, msg, h.rerun(), strings.Join(keys, " "), strings.Join(rel, "\n  "))
 }
 
 // --- the oracle model ---
@@ -340,9 +368,11 @@ func (h *detHarness) endOp(desc string, apply func(*oracleState)) (uint64, bool)
 	}
 	lsn := h.opLSNs[0]
 	h.opLSNs = h.opLSNs[:0]
+	h.logMu.Lock()
 	if n := len(h.hist); n > 0 {
 		h.hist[n-1] += fmt.Sprintf(" @%d", lsn)
 	}
+	h.logMu.Unlock()
 	if apply != nil {
 		h.log = append(h.log, oracleEffect{
 			lsn:   lsn,
@@ -622,7 +652,7 @@ func (h *detHarness) clientDone(desc string, err error, allowed []error, apply f
 		h.fail("%s: unexpected error %v", desc, err)
 	}
 	_, wrote := h.endOp(desc, apply)
-	h.stats["client"]++
+	h.incStat("client")
 	return wrote
 }
 
@@ -688,10 +718,10 @@ func (h *detHarness) endFaults(n *detNode, action string) bool {
 	hits, crashed := n.plan.disarm()
 	if len(hits) > 0 {
 		h.note("%s faults in %s: %v", n.name, action, hits)
-		h.stats["fault"]++
+		h.incStat("fault")
 	}
 	if crashed {
-		h.stats["crash-point"]++
+		h.incStat("crash-point")
 		h.crashRestart(n, "crash point in "+action)
 	}
 	return crashed
@@ -701,7 +731,7 @@ func (h *detHarness) followerBackground(n *detNode) {
 	h.armFaults(n)
 	name, err := h.background(n)
 	h.note("%s %s = %v", n.name, name, err)
-	h.stats["bg"]++
+	h.incStat("bg")
 	if h.endFaults(n, name) {
 		return
 	}
@@ -754,11 +784,15 @@ func (h *detHarness) ship(n *detNode, all bool) {
 	if !all {
 		h.armFaults(n)
 	}
+	h.applyHookMu.Lock()
 	h.applying = n
+	h.applyHookMu.Unlock()
 	err := n.eng.ApplyReplicatedWithCommit(batch, commit)
+	h.applyHookMu.Lock()
 	h.applying = nil
+	h.applyHookMu.Unlock()
 	h.note("%s ship %d..%d commit %d = %v", n.name, n.sent+1, last, commit, err)
-	h.stats["ship"]++
+	h.incStat("ship")
 	if h.endFaults(n, "ApplyReplicatedWithCommit") {
 		return
 	}
@@ -802,6 +836,7 @@ func (h *detHarness) heartbeat(n *detNode) {
 // applies, after one of its first records.
 func (h *detHarness) armInBatch(n *detNode) {
 	which := h.rng.IntN(10)
+	h.applyHookMu.Lock()
 	n.inBatchAt = 1 + h.rng.IntN(4)
 	n.inBatch = func() {
 		var name string
@@ -814,8 +849,9 @@ func (h *detHarness) armInBatch(n *detNode) {
 			name = "FlushAgedRuns"
 		}
 		h.note("%s in-batch %s = %v", n.name, name, err)
-		h.stats["in-batch"]++
+		h.incStat("in-batch")
 	}
+	h.applyHookMu.Unlock()
 	h.note("%s arm in-batch action", n.name)
 }
 
@@ -840,7 +876,7 @@ func (h *detHarness) restart(n *detNode) {
 
 func (h *detHarness) crashRestart(n *detNode, why string) {
 	h.note("%s hard crash (%s)", n.name, why)
-	h.stats["crash"]++
+	h.incStat("crash")
 	hardCrash(h.t, n.eng, n.clk.processClock, n.walFS, n.coldFS, sim.PowerLossDropAll)
 	h.reopen(n, why)
 }
@@ -854,7 +890,7 @@ func (h *detHarness) reopen(n *detNode, why string) {
 	h.openNode(n)
 	_, durable, staged, _ := n.eng.WALState()
 	h.note("%s reopen (%s): durable %d staged %d committed %d persisted %d", n.name, why, durable, staged,
-		n.eng.CommittedLSN(), n.eng.wal.PersistedCommittedLSN(n.eng.shardID))
+		n.eng.CommittedLSN(), n.eng.rt.WAL().PersistedCommittedLSN(n.eng.shardID))
 	if n.primary {
 		if durable != h.tail {
 			h.fail("P after restart: WAL ends at %d, the hook saw records up to %d", durable, h.tail)
@@ -934,13 +970,14 @@ func (h *detHarness) snapshot(n *detNode) {
 		}
 	}
 	snap.Unpin()
+	fresh.CopyRunCutForTest(h.t, snap)
 	if err := fresh.ResetFromColdSnapshot(snapRec.Term, snapLSN, snapRec.PrefixHash); err != nil {
 		h.fail("ResetFromColdSnapshot(%d): %v", snapLSN, err)
 	}
 	n.sent, n.commit = snapLSN, snapLSN
 	fresh.UnfenceFollower(h.term)
 	h.note("%s snapshot install at %d (%d cold blocks), replay to %d", n.name, snapLSN, len(snap.ColdBlocks), upTo)
-	h.stats["snapshot"]++
+	h.incStat("snapshot")
 	h.syncNode(n)
 	h.compareNode(n, "after snapshot install")
 }
@@ -957,7 +994,7 @@ func (h *detHarness) setSkew(n *detNode) {
 	}
 	n.skew = time.Duration(h.rng.IntN(int(2*limit/time.Millisecond)+1))*time.Millisecond - limit
 	h.note("%s clock skew %v", n.name, n.skew)
-	h.stats["skew"]++
+	h.incStat("skew")
 }
 
 // --- checkpoints ---
@@ -1053,7 +1090,7 @@ func (h *detHarness) compareNode(n *detNode, where string) {
 func (h *detHarness) compareDump(n *detNode, where string, refMS int64, pOrder []string, pBlocks map[string]string) {
 	h.t.Helper()
 	order, blocks := h.dump(n, refMS)
-	h.stats["compare"]++
+	h.incStat("compare")
 	if detHash(order, blocks) == detHash(pOrder, pBlocks) {
 		h.note("%s compare ok at %d (%s)", n.name, h.tail, where)
 		return
@@ -1081,7 +1118,7 @@ func (h *detHarness) checkpoint(where string) {
 	for _, n := range h.F {
 		h.compareDump(n, where, refMS, pOrder, pBlocks)
 	}
-	h.stats["checkpoint"]++
+	h.incStat("checkpoint")
 }
 
 // checkModel compares the runs and steps of n with the model at lsn.
@@ -1131,7 +1168,7 @@ func (h *detHarness) checkModel(n *detNode, lsn uint64, where string) {
 			}
 		}
 	}
-	h.stats["model"]++
+	h.incStat("model")
 }
 
 // --- driver ---
@@ -1175,7 +1212,9 @@ func (h *detHarness) trace() {
 }
 
 func (h *detHarness) step() {
+	h.logMu.Lock()
 	h.opN++
+	h.logMu.Unlock()
 	defer h.trace()
 	h.advanceClock()
 	r := h.rng.IntN(1000)
@@ -1226,7 +1265,9 @@ func (h *detHarness) step() {
 }
 
 func (h *detHarness) finish() {
+	h.logMu.Lock()
 	h.opN++
+	h.logMu.Unlock()
 	h.checkpoint("final")
 	for _, n := range h.F {
 		h.restart(n)
@@ -1265,7 +1306,10 @@ func TestOracleReplicaDeterminism(t *testing.T) {
 			}
 			h.finish()
 			if testing.Verbose() {
-				t.Logf("seed %d: %d ops, %d followers, long=%v, stats %v", seed, h.ops, len(h.F), h.long, h.stats)
+				h.logMu.Lock()
+				statsCopy := maps.Clone(h.stats)
+				h.logMu.Unlock()
+				t.Logf("seed %d: %d ops, %d followers, long=%v, stats %v", seed, h.ops, len(h.F), h.long, statsCopy)
 			}
 		})
 	}
@@ -1301,11 +1345,13 @@ func TestOracleReplicaDeterminismTombstonePin(t *testing.T) {
 	h.opDelete(hot)
 	// the flush pass runs after the Delete of r applied and before the batch
 	// ends.
+	h.applyHookMu.Lock()
 	f.inBatchAt = 1
 	f.inBatch = func() {
 		err := f.eng.FlushTombstones()
 		h.note("%s in-batch FlushTombstones = %v", f.name, err)
 	}
+	h.applyHookMu.Unlock()
 	h.syncNode(f)
 	var fillers []ulid.ULID
 	for i := 0; i < 6; i++ {
@@ -1330,6 +1376,9 @@ func TestOracleReplicaDeterminismTombstonePin(t *testing.T) {
 	h.crashRestart(f, "power loss before the next tombstone flush")
 	h.checkpoint("after the crash")
 	if testing.Verbose() {
-		t.Logf("history:\n  %s", strings.Join(h.hist, "\n  "))
+		h.logMu.Lock()
+		histCopy := strings.Join(h.hist, "\n  ")
+		h.logMu.Unlock()
+		t.Logf("history:\n  %s", histCopy)
 	}
 }

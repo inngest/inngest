@@ -72,7 +72,7 @@ func TestDeleteColdRunReplayZeroColdReads(t *testing.T) {
 	createLSN := prim.DurableLSN()
 
 	var createRecs []wal.Record
-	if err := prim.wal.ReplayShard(1, 1, func(r wal.Record) error {
+	if err := prim.rt.WAL().ReplayShard(1, 1, func(r wal.Record) error {
 		createRecs = append(createRecs, cloneEngineWALRecord(r))
 		return nil
 	}); err != nil {
@@ -93,7 +93,7 @@ func TestDeleteColdRunReplayZeroColdReads(t *testing.T) {
 		t.Fatalf("primary DeleteRecord: %v", err)
 	}
 	var delRecs []wal.Record
-	if err := prim.wal.ReplayShard(1, createLSN+1, func(r wal.Record) error {
+	if err := prim.rt.WAL().ReplayShard(1, createLSN+1, func(r wal.Record) error {
 		delRecs = append(delRecs, cloneEngineWALRecord(r))
 		return nil
 	}); err != nil {
@@ -563,7 +563,7 @@ func TestApplyReplicatedBufferDoesNotAliasCallerPayload(t *testing.T) {
 	}
 
 	var recs []wal.Record
-	if err := prim.wal.ReplayShard(1, 1, func(r wal.Record) error {
+	if err := prim.rt.WAL().ReplayShard(1, 1, func(r wal.Record) error {
 		recs = append(recs, cloneEngineWALRecord(r))
 		return nil
 	}); err != nil {

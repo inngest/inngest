@@ -816,6 +816,7 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	snap.Unpin()
 
 	tReset := time.Now()
+	dst.CopyRunCutForTest(tb, snap)
 	if err := dst.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash); err != nil {
 		tb.Fatalf("ResetFromColdSnapshot: %v", err)
 	}

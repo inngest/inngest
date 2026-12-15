@@ -127,15 +127,16 @@ func TestCommitRuleRebuildKeepsCommitBelowAnchor(t *testing.T) {
 	}
 	_ = fol.Close()
 
-	// startup replays LSN 2 and 3, which are not committed.
+	// startup stages uncommitted LSN 2 and 3 in ListStaging without applying
+	// past the persisted commit watermark (strict A <= C on follower).
 	re := openCommitRuleFollower(t, clk, walFS, coldFS)
 	defer func() { _ = re.Close() }()
 	before := re.CommittedLSN()
 	if before >= 2 {
 		t.Fatalf("CommittedLSN after restart = %d, want below 2", before)
 	}
-	if got := re.AppliedLSN(); got != 3 {
-		t.Fatalf("AppliedLSN after restart = %d, want 3", got)
+	if got := re.AppliedLSN(); got > before {
+		t.Fatalf("AppliedLSN after restart = %d, want <= CommittedLSN %d", got, before)
 	}
 	anchor := recs[1]
 	if err := re.TruncateWAL(anchor.Term, anchor.LSN, anchor.PrefixHash); err != nil {

@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 )
 
@@ -18,16 +17,17 @@ func TestRefusedRollbackLatchesNeedsCatchupDurably(t *testing.T) {
 	if _, err := m.eng.CreateRecord(ctx, makeFenceTestCreateState(id, "rollback-latch")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	if err := m.eng.FlushRun(id); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
 	maxLSN := m.eng.shardDurableLSN()
 	if maxLSN == 0 {
 		t.Fatalf("the WAL has no durable record")
 	}
 
-	m.eng.applyMu.Lock()
-	m.eng.lifecycleMu.LockAll()
-	err := m.eng.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: test refusal", ErrNeedCatchup))
-	m.eng.lifecycleMu.UnlockAll()
-	m.eng.applyMu.Unlock()
+	// Refuse a bounded rebuild below coldMaxFlushedLSN: Runtime.RebuildFromWAL
+	// must write install.inprogress, latch NeedsCatchup + Fenced, and return ErrNeedCatchup.
+	err := m.eng.RebuildFromWAL(maxLSN - 1)
 
 	if !errors.Is(err, ErrNeedCatchup) {
 		t.Fatalf("refuseRollbackLocked = %v, want ErrNeedCatchup", err)

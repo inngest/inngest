@@ -407,6 +407,12 @@ func (h *oracleEngineHarness) opCreate() {
 	req.Meta.StartedAtSet = true
 	req.Meta.StartedAtMS = time.Unix(1_700_000_000, 0).UTC().UnixMilli()
 	var needsGrowth, full bool
+	if h.budget != nil {
+		// the runtime applier adds committed records to the index in the
+		// background.  a record that it applies after this check takes the
+		// slot that the check found empty.
+		_ = h.eng.Runtime().DrainApply(h.ctx)
+	}
 	soft := h.budget != nil && h.budget.SoftPressure()
 	if soft {
 		needsGrowth, full = admissionNeedsGrowth(h.eng, id)
@@ -742,7 +748,7 @@ func (h *oracleEngineHarness) crashOrClose() {
 // storeHalted reports whether the WAL or the cold store of e stopped after a
 // failed sync.  the process must restart.
 func storeHalted(e *Engine) bool {
-	return (e.wal != nil && e.wal.Halted()) || (e.cold != nil && e.cold.Halted())
+	return (e.hasWAL() && e.rt.WALHalted()) || (e.cold != nil && e.cold.Halted())
 }
 
 // closeEngineUnderWatchdog calls h.eng.Close() and fails if it blocks beyond 5s.
@@ -804,7 +810,7 @@ func (h *oracleEngineHarness) reopenAfterStop() {
 	if staged != h.tail || durable != h.tail {
 		h.fail("after restart the WAL ends at durable %d staged %d, the hook saw records up to %d", durable, staged, h.tail)
 	}
-	persisted := h.eng.wal.PersistedCommittedLSN(h.eng.shardID)
+	persisted := h.eng.rt.WAL().PersistedCommittedLSN(h.eng.shardID)
 	h.note("restart: committed %d persisted %d tail %d", h.eng.CommittedLSN(), persisted, h.tail)
 	if persisted > h.maxCommitted {
 		h.fail("persisted commit point %d is above every commit point the test gave (%d)", persisted, h.maxCommitted)
@@ -868,8 +874,8 @@ func (h *oracleEngineHarness) truncate(where string) {
 	}
 	// the WAL refuses a target below the commit point in wal.ckpt or in
 	// memory.  after a restart the two are the same.
-	persisted := e.wal.PersistedCommittedLSN(e.shardID)
-	floor := max(persisted, e.wal.CommittedLSN(e.shardID))
+	persisted := e.rt.WAL().PersistedCommittedLSN(e.shardID)
+	floor := max(persisted, e.rt.WAL().CommittedLSN(e.shardID))
 	if floor > h.tail {
 		h.fail("commit point %d (persisted %d) is above the WAL tail %d", floor, persisted, h.tail)
 	}
@@ -985,6 +991,7 @@ func (h *oracleEngineHarness) snapshot() {
 		}
 	}
 	snap.Unpin()
+	fresh.CopyRunCutForTest(h.t, snap)
 	if err := fresh.ResetFromColdSnapshot(snapRec.Term, snapLSN, snapRec.PrefixHash); err != nil {
 		h.fail("ResetFromColdSnapshot(%d): %v", snapLSN, err)
 	}

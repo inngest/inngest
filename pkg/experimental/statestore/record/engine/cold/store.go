@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -324,6 +325,10 @@ type Store struct {
 	haltErr    error
 	haltErrStr string
 
+	// wiped is set when a wipe starts to remove the block files and is cleared
+	// when a recovery loads the block files again.  see Wiped.
+	wiped atomic.Bool
+
 	readErrors   atomic.Uint64
 	writeErrors  atomic.Uint64
 	defragErrors atomic.Uint64
@@ -353,11 +358,11 @@ type Store struct {
 
 	// writeMu serializes active-block mutations, block allocation/recycling,
 	// and tombstone flushes while keeping mu unlocked across disk I/O.
-	writeMu       sync.Mutex
+	writeMu       lockrank.Mutex[lockrank.RunColdWrite]
 	nextWriteSeq  uint64
 	batchWriteBuf []byte
 
-	mu                sync.RWMutex
+	mu                lockrank.RWMutex[lockrank.RunColdMeta]
 	closed            bool
 	blocks            map[uint32]*blockSlot
 	largeRuns         map[ColdLoc]*largeRunAccounting
@@ -386,7 +391,7 @@ type Store struct {
 	recycleQueue    []*blockSlot
 	defraggedBlocks int64
 
-	handleMu       sync.Mutex
+	handleMu       lockrank.Mutex[lockrank.RunColdIO]
 	handlesClosed  bool
 	maxOpenHandles int
 	handles        map[uint32]*cachedHandle
@@ -607,6 +612,39 @@ func (s *Store) AbandonAfterCrash() {
 // Halted reports whether the store latched ErrColdHalted after a sync failure.
 func (s *Store) Halted() bool {
 	return s.halted.Load()
+}
+
+// Wiped reports whether a wipe removed the block files and no recovery has
+// loaded block files since.  a location that the engine index got before the
+// wipe names a file that is gone, so a read of it can never succeed.
+func (s *Store) Wiped() bool {
+	return s.wiped.Load()
+}
+
+// HaltErr returns the latched ErrColdHalted wrapped with its root I/O cause,
+// or nil when the store is healthy.
+func (s *Store) HaltErr() error {
+	if !s.halted.Load() {
+		return nil
+	}
+	s.haltMu.Lock()
+	cause := s.haltErr
+	s.haltMu.Unlock()
+	if cause != nil {
+		return fmt.Errorf("%w: %w", ErrColdHalted, cause)
+	}
+	return ErrColdHalted
+}
+
+// ClearHaltOnInstallComplete clears a cold-store halt latch strictly after a
+// verified snapshot install has finished replacing local cold files and removed
+// the install marker.
+func (s *Store) ClearHaltOnInstallComplete() {
+	s.haltMu.Lock()
+	s.haltErr = nil
+	s.haltErrStr = ""
+	s.halted.Store(false)
+	s.haltMu.Unlock()
 }
 
 // latchHalt records a fatal Fdatasync/SyncDir failure (Linux fsyncgate).
@@ -5155,12 +5193,34 @@ func (s *Store) RecoverInto(
 	onLive func(RecoveredRun) error,
 	onTomb func(ulid.ULID, uint32) error,
 ) (RecoverStats, error) {
-	stats, _, _, err := s.recoverInternal(false, nil, onLive, onTomb)
+	stats, _, _, err := s.recoverInternalWithOpts(false, false, nil, onLive, onTomb)
+	return stats, err
+}
+
+// RecoverInstalledSnapshotInto recovers freshly installed snapshot block files
+// even if the prior cold store latched ErrColdHalted. It does NOT clear the
+// halt latch; callers must call ClearHaltOnInstallComplete only after snapshot
+// cut verification and install marker removal succeed.
+func (s *Store) RecoverInstalledSnapshotInto(
+	onLive func(RecoveredRun) error,
+	onTomb func(ulid.ULID, uint32) error,
+) (RecoverStats, error) {
+	stats, _, _, err := s.recoverInternalWithOpts(false, true, nil, onLive, onTomb)
 	return stats, err
 }
 
 func (s *Store) recoverInternal(
 	collectTombTargets bool,
+	onLiveCount func(int),
+	onLive func(RecoveredRun) error,
+	onDeadTomb func(ulid.ULID, uint32) error,
+) (RecoverStats, map[ulid.ULID][]BlockRef, map[ulid.ULID]uint32, error) {
+	return s.recoverInternalWithOpts(collectTombTargets, false, onLiveCount, onLive, onDeadTomb)
+}
+
+func (s *Store) recoverInternalWithOpts(
+	collectTombTargets bool,
+	allowHalted bool,
 	onLiveCount func(int),
 	onLive func(RecoveredRun) error,
 	onDeadTomb func(ulid.ULID, uint32) error,
@@ -5200,7 +5260,7 @@ func (s *Store) recoverInternal(
 		if s.closed {
 			return ErrStoreClosed
 		}
-		if s.halted.Load() {
+		if !allowHalted && s.halted.Load() {
 			return ErrColdHalted
 		}
 
@@ -6029,5 +6089,6 @@ func (s *Store) recoverInternal(
 		}
 	}
 
+	s.wiped.Store(false)
 	return stats, tombTargets, tombstones, nil
 }

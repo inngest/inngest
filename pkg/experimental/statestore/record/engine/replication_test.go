@@ -720,11 +720,35 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	coldFS := sim.NewSimFS(sim.NewRand(9021))
 
 	var (
+		eng          *engine.Engine
 		reclaimMu    sync.Mutex
 		reclaimLSNs  []uint64
 		reclaimFns   []func()
 		lastStagedCh = make(chan uint64, 16)
 	)
+
+	// the hook sends the LSN of each record to the test and returns after the
+	// test commits that LSN, as the cluster replicator returns after quorum.
+	// each write runs in its own goroutine, and the test reads while the
+	// write waits in the hook.
+	hook := repHookFunc(func(hookCtx context.Context, rec wal.Record) error {
+		lastStagedCh <- rec.LSN
+		for eng.CommittedLSN() < rec.LSN {
+			select {
+			case <-hookCtx.Done():
+				return hookCtx.Err()
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+		return nil
+	})
+	goWrite := func(write func() error) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			done <- write()
+		}()
+		return done
+	}
 
 	eng, err := engine.New(
 		engine.WithClock(clk),
@@ -733,13 +757,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		engine.WithMaxRuns(256),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
-			if err := waitWAL(); err != nil {
-				return err
-			}
-			lastStagedCh <- rec.LSN
-			return nil
-		}),
+		engine.WithReplicationHook(hook),
 		engine.WithReclaimHookWithLSN(func(runID ulid.ULID, gen uint32, walLSN uint64, release func()) {
 			reclaimMu.Lock()
 			reclaimLSNs = append(reclaimLSNs, walLSN)
@@ -756,9 +774,10 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 
 	// 1. Create a run without advancing committedLSN.
 	id := makeRepRunID(201)
-	if _, err := extCreate(ctx, eng, makeRepCreateState(id, "vis-1")); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	createDone := goWrite(func() error {
+		_, err := extCreate(ctx, eng, makeRepCreateState(id, "vis-1"))
+		return err
+	})
 	createLSN := <-lastStagedCh
 
 	// Launch concurrent readers; they MUST block until SetCommittedLSN(createLSN)!
@@ -795,6 +814,9 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 			t.Fatalf("reader %d error: %v", i, err)
 		}
 	}
+	if err := <-createDone; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
 
 	// 2. Test custom WithReadCommitWaiter cancellation path on an uncommitted SaveStep.
 	var waiterCalled atomic.Uint64
@@ -803,9 +825,10 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		<-wctx.Done()
 		return wctx.Err()
 	})
-	if _, err := extAppendItem(ctx, eng, id, "s1", []byte(`"uncommitted"`), 0); err != nil {
-		t.Fatalf("SaveStep: %v", err)
-	}
+	stepDone := goWrite(func() error {
+		_, err := extAppendItem(ctx, eng, id, "s1", []byte(`"uncommitted"`), 0)
+		return err
+	})
 	stepLSN := <-lastStagedCh
 	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
@@ -817,6 +840,9 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	}
 	eng.SetReadCommitWaiter(nil)
 	eng.SetCommittedLSN(stepLSN)
+	if err := <-stepDone; err != nil {
+		t.Fatalf("SaveStep: %v", err)
+	}
 
 	// 3. Test cold tombstone clamping to committedLSN and ReclaimHookWithLSN!
 	// Flush id to cold, then SaveStep (making it TierColdWithHotDelta so it has both hot chunks and ColdLoc),
@@ -824,16 +850,35 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	if err := eng.FlushRun(id.RunID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
-	if _, err := extAppendItem(ctx, eng, id, "s2", []byte(`"delta"`), 0); err != nil {
-		t.Fatalf("SaveStep delta: %v", err)
-	}
+	deltaDone := goWrite(func() error {
+		_, err := extAppendItem(ctx, eng, id, "s2", []byte(`"delta"`), 0)
+		return err
+	})
 	deltaLSN := <-lastStagedCh
 	eng.SetCommittedLSN(deltaLSN)
+	if err := <-deltaDone; err != nil {
+		t.Fatalf("SaveStep delta: %v", err)
+	}
 
-	if err := extDelete(ctx, eng, id); err != nil {
+	deleteDone := goWrite(func() error {
+		return extDelete(ctx, eng, id)
+	})
+	delLSN := <-lastStagedCh
+
+	// Flushing cold tombstones while committedLSN < delLSN MUST NOT persist the uncommitted tombstone!
+	if err := eng.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones before commit: %v", err)
+	}
+	// Verify uncommitted cold delete is still pending (reopen cold store would still see the run).
+	if eng.CheckpointLSN() > delLSN {
+		t.Fatalf("expected CheckpointLSN (%d) <= delLSN (%d) while delete is uncommitted", eng.CheckpointLSN(), delLSN)
+	}
+
+	// commit delLSN.  the delete returns and calls ReclaimHookWithLSN.
+	eng.SetCommittedLSN(delLSN)
+	if err := <-deleteDone; err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	delLSN := <-lastStagedCh
 
 	// Verify ReclaimHookWithLSN received exact delLSN and chunks remain allocated until release().
 	reclaimMu.Lock()
@@ -847,17 +892,7 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		t.Fatalf("expected hot chunks to remain allocated until deferred release() is called")
 	}
 
-	// Flushing cold tombstones while committedLSN < delLSN MUST NOT persist the uncommitted tombstone!
-	if err := eng.FlushTombstones(); err != nil {
-		t.Fatalf("FlushTombstones before commit: %v", err)
-	}
-	// Verify uncommitted cold delete is still pending (reopen cold store would still see the run).
-	if eng.CheckpointLSN() > delLSN {
-		t.Fatalf("expected CheckpointLSN (%d) <= delLSN (%d) while delete is uncommitted", eng.CheckpointLSN(), delLSN)
-	}
-
-	// Commit delLSN and invoke release(); now cold tombstones flush and hot chunks drop to 0.
-	eng.SetCommittedLSN(delLSN)
+	// invoke release().  now cold tombstones flush and hot chunks drop to 0.
 	relFn()
 	if err := eng.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones after commit: %v", err)
@@ -937,9 +972,9 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	if err := prim.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot: %v", err)
 	}
-	snap, err := prim.PinCatchupSnapshot()
+	snap, err := prim.PinCatchupSnapshotUpTo(snapLSN)
 	if err != nil {
-		t.Fatalf("PinCatchupSnapshot: %v", err)
+		t.Fatalf("PinCatchupSnapshotUpTo: %v", err)
 	}
 	defer snap.Unpin()
 	if len(snap.ColdBlocks) == 0 {
@@ -1006,6 +1041,7 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	}
 	snap.Unpin()
 
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -1274,19 +1310,6 @@ func TestRebuildFromWAL_ZeroDropsAllUncommittedWrites(t *testing.T) {
 	if _, _, _, err := eng.Fence(); err != nil {
 		t.Fatalf("Fence: %v", err)
 	}
-	// RebuildFromWAL(0) MUST replay zero WAL records and leave committedLSN == 0.
-	if err := eng.RebuildFromWAL(0); err != nil {
-		t.Fatalf("RebuildFromWAL(0): %v", err)
-	}
-	if eng.CommittedLSN() != 0 {
-		t.Fatalf("CommittedLSN=%d, want 0", eng.CommittedLSN())
-	}
-	for i, id := range ids {
-		if exists, err := extExists(ctx, eng, id); err != nil || exists {
-			t.Fatalf("uncommitted run %d should be dropped by RebuildFromWAL(0): exists=%v err=%v", i, exists, err)
-		}
-	}
-
 	// RebuildFromWALAll() replays all retained records without an upper LSN cap.
 	if err := eng.RebuildFromWALAll(); err != nil {
 		t.Fatalf("RebuildFromWALAll: %v", err)
@@ -1299,6 +1322,27 @@ func TestRebuildFromWAL_ZeroDropsAllUncommittedWrites(t *testing.T) {
 			t.Fatalf("run %d missing after RebuildFromWALAll: exists=%v err=%v", i, exists, err)
 		}
 	}
+
+	// RebuildFromWAL(0) MUST durably truncate the WAL to 0, drop all
+	// uncommitted writes, and leave committedLSN == 0 (never resurrecting on a
+	// subsequent RebuildFromWALAll).
+	if err := eng.RebuildFromWAL(0); err != nil {
+		t.Fatalf("RebuildFromWAL(0): %v", err)
+	}
+	if eng.CommittedLSN() != 0 {
+		t.Fatalf("CommittedLSN=%d, want 0", eng.CommittedLSN())
+	}
+	for i, id := range ids {
+		if exists, err := extExists(ctx, eng, id); err != nil || exists {
+			t.Fatalf("uncommitted run %d should be dropped by RebuildFromWAL(0): exists=%v err=%v", i, exists, err)
+		}
+	}
+	if err := eng.RebuildFromWALAll(); err != nil {
+		t.Fatalf("RebuildFromWALAll after RebuildFromWAL(0): %v", err)
+	}
+	if eng.CommittedLSN() != 0 {
+		t.Fatalf("CommittedLSN after post-truncate RebuildFromWALAll=%d, want 0", eng.CommittedLSN())
+	}
 }
 
 func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *testing.T) {
@@ -1307,7 +1351,18 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	walFS := sim.NewSimFS(sim.NewRand(9103))
 	coldFS := sim.NewSimFS(sim.NewRand(9104))
 
-	noopHook := repHookFunc(func(_ context.Context, _ wal.Record) error { return nil })
+	// the hook commits each record, as the cluster replicator does, until
+	// noCommit is set.
+	var (
+		eng      *engine.Engine
+		noCommit atomic.Bool
+	)
+	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		if !noCommit.Load() {
+			eng.SetCommittedLSN(rec.LSN)
+		}
+		return nil
+	})
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
@@ -1315,7 +1370,7 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 		engine.WithMaxRuns(256),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithReplicationHook(noopHook),
+		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
 	)
@@ -1351,8 +1406,9 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	}
 
 	// Stage an uncommitted Delete of cold run id1 (LSN > committedLSN).
-	if err := extDelete(ctx, eng, id1); err != nil {
-		t.Fatalf("Delete id1: %v", err)
+	noCommit.Store(true)
+	if err := extDelete(ctx, eng, id1); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		t.Fatalf("Delete id1 err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 
 	// Simulate deposition: clear replication hook and Fence().
@@ -1511,6 +1567,7 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		}
 	}
 
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(0, snapLSN, snapHash); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -1741,11 +1798,15 @@ func TestDelete_CallerCtxCancelStillQueuesFencedColdTombstone(t *testing.T) {
 	walFS := sim.NewSimFS(sim.NewRand(9116))
 	coldFS := sim.NewSimFS(sim.NewRand(9117))
 
-	var cancelDelete atomic.Bool
+	var (
+		eng          *engine.Engine
+		cancelDelete atomic.Bool
+	)
 	hook := repHookFunc(func(callCtx context.Context, rec wal.Record) error {
-		if rec.Type == wal.RecDeleteRun && cancelDelete.Load() {
+		if engine.RunWALOpOf(rec) == engine.RunWALOpDeleteRun && cancelDelete.Load() {
 			return context.Canceled
 		}
+		eng.SetCommittedLSN(rec.LSN)
 		return nil
 	})
 
@@ -1860,7 +1921,18 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 	walFS := sim.NewSimFS(sim.NewRand(9202))
 	coldFS := sim.NewSimFS(sim.NewRand(9203))
 
-	hook := repHookFunc(func(_ context.Context, _ wal.Record) error { return nil })
+	// the hook commits each record, as the cluster replicator does, until
+	// noCommit is set.
+	var (
+		eng      *engine.Engine
+		noCommit atomic.Bool
+	)
+	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
+		if !noCommit.Load() {
+			eng.SetCommittedLSN(rec.LSN)
+		}
+		return nil
+	})
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
@@ -1885,8 +1957,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 	eng.SetCommittedLSN(lsnA)
 
 	idB := makeRepRunID(711)
-	if _, err := extCreate(ctx, eng, makeRepCreateState(idB, "flush-kB")); err != nil {
-		t.Fatalf("Create idB: %v", err)
+	noCommit.Store(true)
+	if _, err := extCreate(ctx, eng, makeRepCreateState(idB, "flush-kB")); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		t.Fatalf("Create idB err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 	_, lsnB, _, _ := eng.WALState()
 	if lsnB <= lsnA {
@@ -2090,13 +2163,18 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 	primWALFS := sim.NewSimFS(sim.NewRand(9210))
 	primColdFS := sim.NewSimFS(sim.NewRand(9211))
 
+	// the hook commits each record, as the cluster replicator does.  a delete
+	// waits in the hook until the test releases it, and the test commits it.
+	var prim *engine.Engine
 	delInHook := make(chan uint64, 1)
 	releaseDel := make(chan struct{})
 	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
-		if rec.Type == wal.RecDeleteRun {
+		if engine.RunWALOpOf(rec) == engine.RunWALOpDeleteRun {
 			delInHook <- rec.LSN
 			<-releaseDel
+			return nil
 		}
+		prim.SetCommittedLSN(rec.LSN)
 		return nil
 	})
 
@@ -2214,6 +2292,7 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 	}
 
 	term, _, _, ph := prim.WALState()
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(term, delLSN, ph); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -2375,6 +2454,7 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		}
 	}
 
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(term, snapLSN, ph); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -2689,12 +2769,14 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 	if safe2Before, ok := coord.EffectiveSafeLSN(2); !ok || safe2Before == 0 {
 		t.Fatalf("EffectiveSafeLSN(2) before rewind = (%d, %v), want (>0, true)", safe2Before, ok)
 	}
-	if err := eng2.RebuildFromWAL(0); err != nil {
-		t.Fatalf("shard 2 RebuildFromWAL(0): %v", err)
+	// Because ReclaimWAL already persisted checkpointLSN=2 in wal.ckpt,
+	// RebuildFromWAL(0) refuses rollback below the persisted floor with
+	// ErrNeedCatchup and forgets shard 2 from the shared WAL coordinator.
+	if err := eng2.RebuildFromWAL(0); !errors.Is(err, engine.ErrNeedCatchup) {
+		t.Fatalf("shard 2 RebuildFromWAL(0) below persisted checkpoint = %v, want ErrNeedCatchup", err)
 	}
-	safeAfter, ok := coord.EffectiveSafeLSN(2)
-	if !ok || safeAfter != 0 {
-		t.Fatalf("EffectiveSafeLSN(2) after RebuildFromWAL(0) = (%d, %v), want (0, true)", safeAfter, ok)
+	if safeAfter, ok := coord.EffectiveSafeLSN(2); ok || safeAfter != 0 {
+		t.Fatalf("EffectiveSafeLSN(2) after refused RebuildFromWAL(0) = (%d, %v), want (0, false)", safeAfter, ok)
 	}
 }
 
@@ -2919,6 +3001,7 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 	}
 	capMu.Unlock()
 
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -3097,6 +3180,7 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 	if n, err := instEng.ReclaimWAL(0); err != nil || n != 0 {
 		t.Fatalf("ReclaimWAL during install = (%d, %v), want (0, nil)", n, err)
 	}
+	instEng.WriteRunCutForTest(t, 0, 0)
 	if err := instEng.ResetFromColdSnapshot(0, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -3229,6 +3313,7 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 			t.Fatalf("FinalizeColdBlock: %v", err)
 		}
 	}
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(0, snapLSN, snapHash); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -3349,6 +3434,7 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 	if err := re.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("second WipeColdAndAuxForInstall: %v", err)
 	}
+	re.WriteRunCutForTest(t, 0, 0)
 	if err := re.ResetFromColdSnapshot(1, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -3494,34 +3580,6 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 	close(unblock)
 }
 
-type blockingWALFS struct {
-	sys.FileStore
-	arm   atomic.Bool
-	hit   chan struct{}
-	allow chan struct{}
-}
-
-func (b *blockingWALFS) Open(name string) (sys.File, error) {
-	f, err := b.FileStore.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &blockingWALFile{File: f, parent: b}, nil
-}
-
-type blockingWALFile struct {
-	sys.File
-	parent *blockingWALFS
-}
-
-func (f *blockingWALFile) Fdatasync() error {
-	if f.parent.arm.CompareAndSwap(true, false) {
-		close(f.parent.hit)
-		<-f.parent.allow
-	}
-	return f.File.Fdatasync()
-}
-
 func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -3567,17 +3625,12 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 		t.Fatalf("SaveStep A: %v", err)
 	}
 
-	bWALFS := &blockingWALFS{
-		FileStore: sim.NewSimFS(sim.NewRand(9473)),
-		hit:       make(chan struct{}),
-		allow:     make(chan struct{}),
-	}
 	foll, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithWALStore(bWALFS, wal.WithPerShardLSN(true)),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9473)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9474)), cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
 
@@ -3594,28 +3647,41 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 	}
 	clk.Advance(5 * time.Second)
 
-	// Start ApplyReplicated for SaveStep(A), blocking it inside Step 1 Fdatasync.
-	bWALFS.arm.Store(true)
+	// start ApplyReplicated for SaveStep(A) and stop it in the apply batch
+	// that marks run A, before the record changes run A.
+	var (
+		applyArm  atomic.Bool
+		applyHit  = make(chan struct{})
+		applyGate = make(chan struct{})
+	)
+	foll.SetApplyHookForTest(func(wal.Record) error {
+		if applyArm.CompareAndSwap(true, false) {
+			close(applyHit)
+			<-applyGate
+		}
+		return nil
+	})
+	applyArm.Store(true)
 	applyDone := make(chan error, 1)
 	go func() {
 		applyDone <- foll.ApplyReplicated(captured[2:3])
 	}()
-	<-bWALFS.hit
+	<-applyHit
 
 	// While run A is in an active ApplyReplicated batch, FlushAgedRuns must
 	// still flush unrelated run B to cold while skipping run A!
 	flushed, err := foll.FlushAgedRuns()
 	if err != nil {
-		close(bWALFS.allow)
+		close(applyGate)
 		t.Fatalf("FlushAgedRuns during ApplyReplicated: %v", err)
 	}
 	if flushed != 1 {
-		close(bWALFS.allow)
+		close(applyGate)
 		t.Fatalf("FlushAgedRuns flushed %d runs, want 1 (run B flushed, run A skipped)", flushed)
 	}
 
 	// Unblock ApplyReplicated for run A and verify both runs have full state.
-	close(bWALFS.allow)
+	close(applyGate)
 	if err := <-applyDone; err != nil {
 		t.Fatalf("ApplyReplicated SaveStep A: %v", err)
 	}
@@ -3717,6 +3783,7 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 			t.Fatalf("FinalizeColdBlock: %v", err)
 		}
 	}
+	foll.CopyRunCutForTest(t, snap)
 	if err := foll.ResetFromColdSnapshot(term, snapLSN, snapHash); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -3728,18 +3795,39 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 }
 
 func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
+	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9501))
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
-		engine.WithArenaBytes(1<<20),
-
+		engine.WithArenaBytes(4<<20),
+		engine.WithMaxRuns(512),
+		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
+		engine.WithCommitTracking(true),
+		engine.WithMutationObserver(func(_ wal.Record, waitLocal func() error) error {
+			return waitLocal()
+		}),
 		engine.WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
 	}
 	defer func() { _ = eng.Close() }()
+	eng.Unfence(1)
+
+	// Stage 350 records so DurableLSN >= 349 (shard.Runtime enforces C <= D).
+	// the observer does not commit, so each write returns
+	// ErrMutationOutcomeUnknown and leaves its record in the WAL.
+	for i := range 350 {
+		id := makeRepRunID(uint64(9500 + i))
+		if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("mc-%d", i))); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+			t.Fatalf("Create %d err=%v, want ErrMutationOutcomeUnknown", i, err)
+		}
+	}
+	if got := eng.CommittedLSN(); got != 0 {
+		t.Fatalf("CommittedLSN = %d before SetCommittedLSN, want 0", got)
+	}
 
 	eng.SetCommittedLSN(100)
 	if got := eng.CommittedLSN(); got != 100 {
@@ -4155,6 +4243,10 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		t.Fatalf("new fol: %v", err)
 	}
 	defer func() { _ = fol.Close() }()
+	if _, _, _, err := fol.Fence(); err != nil {
+		t.Fatalf("fol.Fence: %v", err)
+	}
+	fol.UnfenceFollower(1)
 
 	// Replicate LSN 1..3 with leaderCommittedLSN=1: LSN 2..3 must be durable in
 	// WAL yet completely invisible in memory, cold blocks, and auxSpill.
@@ -4192,9 +4284,9 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		t.Fatalf("fol.AppliedLSN() after maintenance = %d, want 1", got)
 	}
 
-	// Truncating below AppliedLSN (0 < 1) must fail with ErrSuffixAlreadyApplied.
-	if err := fol.TruncateUnappliedSuffix(0, 0, 0); !errors.Is(err, engine.ErrSuffixAlreadyApplied) {
-		t.Fatalf("TruncateUnappliedSuffix(0) = %v, want ErrSuffixAlreadyApplied", err)
+	// Truncating below AppliedLSN / CommittedLSN (0 < 1) must be rejected.
+	if err := fol.TruncateUnappliedSuffix(0, 0, 0); !errors.Is(err, engine.ErrSuffixAlreadyApplied) && !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+		t.Fatalf("TruncateUnappliedSuffix(0) = %v, want ErrSuffixAlreadyApplied or ErrTruncateBelowCommitted", err)
 	}
 
 	// Truncate unapplied suffix 2..3 back to anchor LSN 1 via WAL-only path.
@@ -4300,8 +4392,8 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		}
 	}
 
-	// Buffer LSN 5 (run4Prime) uncommitted, then verify FlushPendingReplicated()
-	// drains it cleanly into memory (promotion path).
+	// Buffer LSN 5 (run4Prime) uncommitted.  FlushPendingReplicated applies it
+	// only after the commit reaches LSN 5 (promotion path).
 	if err := fol.ApplyReplicatedWithCommit(term2Recs[2:3], 4); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit(LSN 5, commit=4): %v", err)
 	}
@@ -4311,6 +4403,13 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 	if ex, _ := extExists(ctx, fol, run4Prime); ex {
 		t.Fatalf("run4Prime should not be visible before FlushPendingReplicated")
 	}
+	if err := fol.FlushPendingReplicated(); err != nil {
+		t.Fatalf("FlushPendingReplicated: %v", err)
+	}
+	if fol.AppliedLSN() != 4 || fol.CommittedLSN() != 4 {
+		t.Fatalf("flush above commit: applied=%d committed=%d, want (4,4)", fol.AppliedLSN(), fol.CommittedLSN())
+	}
+	fol.SetCommittedLSN(5)
 	if err := fol.FlushPendingReplicated(); err != nil {
 		t.Fatalf("FlushPendingReplicated: %v", err)
 	}
@@ -4422,6 +4521,10 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 	}
 
 	fol := openFollower()
+	if _, _, _, err := fol.Fence(); err != nil {
+		t.Fatalf("fol.Fence: %v", err)
+	}
+	fol.UnfenceFollower(1)
 	// Apply LSN 1..2 first and flush run2 to cold so LSN 3 (Delete run2) creates
 	// a pending cold tombstone that must also be flushed before RecShardReset.
 	if err := fol.ApplyReplicatedWithCommit(recs[:2], 2); err != nil {
@@ -4526,6 +4629,10 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		return eng
 	}
 	walOnlyFol := openWALOnly()
+	if _, _, _, err := walOnlyFol.Fence(); err != nil {
+		t.Fatalf("walOnlyFol.Fence: %v", err)
+	}
+	walOnlyFol.UnfenceFollower(1)
 	if err := walOnlyFol.ApplyReplicatedWithCommit(recs[:2], 1); err != nil {
 		t.Fatalf("walOnlyFol ApplyReplicatedWithCommit: %v", err)
 	}
@@ -4792,7 +4899,8 @@ func waitParkedInCommitWait(t *testing.T, done <-chan error) {
 		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
 			header, _, _ := strings.Cut(g, "\n")
 			parked := strings.Contains(header, "[select") || strings.Contains(header, "[chan receive")
-			if parked && strings.Contains(g, "(*Engine).waitCommittedLSN(") {
+			inWait := strings.Contains(g, "(*Engine).waitCommittedLSN(") || strings.Contains(g, "(*Engine).waitSlotLSNCommitted(")
+			if parked && inWait {
 				return
 			}
 		}
@@ -4890,20 +4998,19 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 	if got := fol.AppliedLSN(); got > 3 {
 		t.Fatalf("AppliedLSN advanced past pendingReplicated[0]-1: got %d, want <= 3", got)
 	}
-	if got := fol.CheckpointLSN(); got > 3 {
-		t.Fatalf("CheckpointLSN advanced past pendingReplicated[0]-1: got %d, want <= 3", got)
+	// CheckpointLSN is the first LSN retained for replay (K+1): <= 4 keeps LSN 4..5.
+	if got := fol.CheckpointLSN(); got > 4 {
+		t.Fatalf("CheckpointLSN advanced past pendingReplicated[0]: got %d, want <= 4", got)
 	}
 
-	// ReclaimWAL must NEVER reclaim WAL segments holding LSN 4..5 or advance
-	// checkpoint past 3.
+	// ReclaimWAL may drain committed staged records (LSN 4..5) into hot DRAM,
+	// and must NEVER reclaim WAL segments holding unflushed LSN 4..5 or advance
+	// checkpoint past 4.
 	if _, err := fol.ReclaimWAL(0); err != nil {
 		t.Fatalf("ReclaimWAL: %v", err)
 	}
-	if got := fol.AppliedLSN(); got > 3 {
-		t.Fatalf("AppliedLSN after ReclaimWAL = %d, want <= 3", got)
-	}
-	if got := fol.CheckpointLSN(); got > 3 {
-		t.Fatalf("CheckpointLSN after ReclaimWAL = %d, want <= 3", got)
+	if got := fol.CheckpointLSN(); got > 4 {
+		t.Fatalf("CheckpointLSN after ReclaimWAL = %d, want <= 4", got)
 	}
 
 	// Verify draining pendingReplicated still applies runs 4 and 5 cleanly.
@@ -5000,11 +5107,15 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		hookMu.Unlock()
 	}
 
+	// the hook commits each record, as the cluster replicator does.  a gated
+	// step waits in the hook until the test commits and releases it.
+	var prim *engine.Engine
 	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
 		hookMu.Lock()
-		shouldGate := gateStep && rec.Type == wal.RecSaveStep
+		shouldGate := gateStep && engine.RunWALOpOf(rec) == engine.RunWALOpSaveStep
 		hookMu.Unlock()
 		if !shouldGate {
+			prim.SetCommittedLSN(rec.LSN)
 			return nil
 		}
 		rel := getReleaseCh(rec.LSN)
@@ -5019,7 +5130,6 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	// for each value, so a slow FlushDirtyForSnapshot goroutine cannot fall
 	// behind the steps.
 	commitWaits := make(chan uint64, 1)
-	var prim *engine.Engine
 	commitWaiter := func(waitCtx context.Context, lsn uint64) error {
 		select {
 		case commitWaits <- lsn:
@@ -5241,6 +5351,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 				t.Fatalf("FinalizeColdBlock: %v", err)
 			}
 		}
+		foll.CopyRunCutForTest(t, snap)
 		if err := foll.ResetFromColdSnapshot(term, lsn, hash); err != nil {
 			t.Fatalf("ResetFromColdSnapshot: %v", err)
 		}

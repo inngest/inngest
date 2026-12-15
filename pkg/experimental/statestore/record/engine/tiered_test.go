@@ -1779,7 +1779,7 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 	if got := eng2.DurableLSN(); got != barrierLSN {
 		t.Fatalf("recovered DurableLSN=%d, want %d", got, barrierLSN)
 	}
-	if gotTerm := eng2.term.Load(); gotTerm != 5 {
+	if gotTerm := eng2.Term(); gotTerm != 5 {
 		t.Fatalf("recovered term=%d, want 5", gotTerm)
 	}
 	if ex, err := eng2.RecordExists(ctx, id.RunID); err != nil || !ex {
@@ -2719,7 +2719,13 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	hookFS.targetName = fmt.Sprintf("blk-%06d.dat", r1BlockID)
 	hookFS.targetOff = int64(r1PageOff) * cold.PageSize
 	hookFS.afterPread = func() {
-		deleteErr = engDelete(ctx, eng1, r1.RunID)
+		// Run DeleteRecord on a separate goroutine to model a real concurrent
+		// writer rather than re-entering Engine.lifecycleMu from inside Pread.
+		done := make(chan error, 1)
+		go func() {
+			done <- engDelete(ctx, eng1, r1.RunID)
+		}()
+		deleteErr = <-done
 	}
 	hookFS.mu.Unlock()
 
@@ -3713,8 +3719,8 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	eng2 := openEng(0, 2*time.Millisecond)
 	defer func() { _ = eng2.Close() }()
 
-	if eng2.wal.Stripes() != 1 {
-		t.Fatalf("expected unified single-stream WAL on reopen, got stripes=%d", eng2.wal.Stripes())
+	if eng2.rt.WAL().Stripes() != 1 {
+		t.Fatalf("expected unified single-stream WAL on reopen, got stripes=%d", eng2.rt.WAL().Stripes())
 	}
 
 	// Verify 100% of live runs and all their steps survived intact.
@@ -5376,7 +5382,7 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	// concurrent T_wal>0 Delete/Migrate stages WAL and queues into cold before WAL
 	// sync completes), then invoke both FlushTombstones() and SealActiveColdBlock()
 	// WITHOUT advancing T_wal (passing DurableLSN() as the fence).
-	durableBefore := eng1.wal.DurableLSN()
+	durableBefore := eng1.rt.WAL().DurableLSN()
 	entA, okA := eng1.index.Lookup(idA.RunID)
 	entB, okB := eng1.index.Lookup(idB.RunID)
 	if !okA || !okB || entA.ColdLoc() == 0 || entB.ColdLoc() == 0 {

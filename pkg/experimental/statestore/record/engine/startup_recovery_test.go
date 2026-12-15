@@ -18,7 +18,7 @@ import (
 // records at or above from.
 func countWALRecords(t *testing.T, eng *Engine, from uint64) (all, above int64) {
 	t.Helper()
-	if err := eng.wal.ReplayShard(eng.shardID, 0, func(r wal.Record) error {
+	if err := eng.rt.WAL().ReplayShard(eng.shardID, 0, func(r wal.Record) error {
 		all++
 		if r.LSN >= from {
 			above++
@@ -59,7 +59,7 @@ func TestReplayStartsAtCheckpoint(t *testing.T) {
 	if err := h.eng.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones: %v", err)
 	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
+	if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if _, err := h.eng.ReclaimWAL(1 << 40); err != nil {
@@ -74,10 +74,10 @@ func TestReplayStartsAtCheckpoint(t *testing.T) {
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
 
-	ckpt := h.eng.wal.Checkpoint(h.eng.shardID)
-	if ckpt == 0 || h.eng.wal.OldestRetainedLSN() >= ckpt {
+	ckpt := h.eng.rt.WAL().Checkpoint(h.eng.shardID)
+	if ckpt == 0 || h.eng.rt.WAL().OldestRetainedLSN() >= ckpt {
 		t.Fatalf("checkpoint %d, oldest retained LSN %d: want kept records below the checkpoint",
-			ckpt, h.eng.wal.OldestRetainedLSN())
+			ckpt, h.eng.rt.WAL().OldestRetainedLSN())
 	}
 	all, above := countWALRecords(t, h.eng, ckpt)
 	if got := h.eng.recovery.walRecords; got != above {
@@ -146,7 +146,7 @@ func TestReplayDoesNotRebuildDeletedRuns(t *testing.T) {
 			t.Fatalf("DefragStep: %v", err)
 		}
 	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
+	if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if _, err := h.eng.ReclaimWAL(1 << 40); err != nil {
@@ -211,7 +211,7 @@ func TestSecondEngineOnDataDirFailsAtNew(t *testing.T) {
 			if err := first.FlushRun(id); err != nil {
 				t.Fatalf("FlushRun: %v", err)
 			}
-			if err := first.wal.SealActiveSegment(); err != nil {
+			if err := first.rt.WAL().SealActiveSegment(); err != nil {
 				t.Fatalf("SealActiveSegment: %v", err)
 			}
 			if _, err := first.ReclaimWAL(0); err != nil {
@@ -291,7 +291,7 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
+	if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if _, err := h.eng.ReclaimWAL(0); err != nil {
@@ -364,13 +364,13 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		if wantMaxFlushed == 0 {
 			t.Fatal("expected coldMaxFlushedLSN > 0 after FlushRun")
 		}
-		if err := h.eng.wal.SealActiveSegment(); err != nil {
+		if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
 		if _, err := h.eng.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL: %v", err)
 		}
-		if got := h.eng.wal.ShardMinRetainedLSN(h.eng.shardID); got != 0 {
+		if got := h.eng.rt.WAL().ShardMinRetainedLSN(h.eng.shardID); got != 0 {
 			t.Fatalf("ShardMinRetainedLSN after full reclaim = %d, want 0", got)
 		}
 
@@ -399,7 +399,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		// records with walMinLSN > wantMaxFlushed: coldFlushedLSN must still be empty.
 		hotID := h.newID()
 		h.create(hotID, "", []byte(`"hot"`))
-		if got := h.eng.wal.ShardMinRetainedLSN(h.eng.shardID); got <= wantMaxFlushed {
+		if got := h.eng.rt.WAL().ShardMinRetainedLSN(h.eng.shardID); got <= wantMaxFlushed {
 			t.Fatalf("ShardMinRetainedLSN = %d, want > %d", got, wantMaxFlushed)
 		}
 
@@ -449,7 +449,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		if err := h.eng.FlushRun(oldID); err != nil {
 			t.Fatalf("FlushRun oldID: %v", err)
 		}
-		if err := h.eng.wal.SealActiveSegment(); err != nil {
+		if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
 		if _, err := h.eng.ReclaimWAL(0); err != nil {
@@ -590,7 +590,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 				t.Fatalf("divergent flush %d: %v", i, err)
 			}
 		}
-		if err := foll.wal.SealActiveSegment(); err != nil {
+		if err := foll.rt.WAL().SealActiveSegment(); err != nil {
 			t.Fatalf("foll SealActiveSegment: %v", err)
 		}
 		if _, err := foll.ReclaimWAL(0); err != nil {
@@ -625,6 +625,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 			}
 		}
 
+		foll.CopyRunCutForTest(t, snap)
 		if err := foll.ResetFromColdSnapshot(0, snapLSN, snapHash); err != nil {
 			t.Fatalf("ResetFromColdSnapshot: %v", err)
 		}
@@ -651,7 +652,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		}
 
 		var postRecs []wal.Record
-		if err := prim.wal.ReplayShard(1, snapLSN+1, func(r wal.Record) error {
+		if err := prim.rt.WAL().ReplayShard(1, snapLSN+1, func(r wal.Record) error {
 			cp := r
 			cp.Payload = append([]byte(nil), r.Payload...)
 			postRecs = append(postRecs, cp)
@@ -692,7 +693,7 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		if err := h.eng.FlushRun(id2); err != nil {
 			t.Fatalf("FlushRun id2: %v", err)
 		}
-		if err := h.eng.wal.SealActiveSegment(); err != nil {
+		if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
 		if _, err := h.eng.ReclaimWAL(0); err != nil {

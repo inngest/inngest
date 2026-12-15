@@ -313,6 +313,7 @@ func TestRunEngineResetFromColdSnapshotCanonicalN13Order(t *testing.T) {
 	}
 
 	// 1. Zero prefixHash at snapLSN > 0 MUST fail BEFORE RecShardReset and keep install marker.
+	dst.WriteRunCutForTest(t, snapLSN, src.coldMaxFlushedLSN.Load())
 	err = dst.ResetFromColdSnapshot(snapTerm, snapLSN, 0)
 	require.ErrorIs(t, err, wal.ErrPrefixHashMismatch)
 	_, hasReset := dstWAL.ShardResetAnchor(73)
@@ -463,7 +464,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 			}
 			durableTip := eng.DurableLSN()
 			require.Greater(t, durableTip, snapLSN)
-			require.NoError(t, eng.wal.SealActiveSegment())
+			require.NoError(t, eng.rt.WAL().SealActiveSegment())
 
 			// Arm pause during cold-block CRC32C read inside PinCatchupSnapshotUpTo.
 			armPreadPause.Store(true)
@@ -503,7 +504,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 
 			// Verify tail WAL record snapLSN+1..durableTip is STILL intact!
 			var replayed []uint64
-			require.NoError(t, eng.wal.ReplayShardRange(74, snapLSN+1, durableTip, func(rec wal.Record) error {
+			require.NoError(t, eng.rt.WAL().ReplayShardRange(74, snapLSN+1, durableTip, func(rec wal.Record) error {
 				replayed = append(replayed, rec.LSN)
 				return nil
 			}))
@@ -513,7 +514,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 
 			// Release pin -> ReclaimWAL now advances past snapLSN+1!
 			res.snap.Unpin()
-			require.NoError(t, eng.wal.SealActiveSegment())
+			require.NoError(t, eng.rt.WAL().SealActiveSegment())
 			_, err = eng.ReclaimWAL(0)
 			require.NoError(t, err)
 			if coord != nil {
@@ -523,7 +524,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 				require.True(t, ok)
 				require.Greater(t, safeAfter, snapLSN+1)
 			} else {
-				require.Greater(t, eng.wal.Checkpoint(74), snapLSN+1)
+				require.Greater(t, eng.rt.WAL().Checkpoint(74), snapLSN+1)
 			}
 		})
 	}
@@ -581,7 +582,7 @@ func TestRunEngineActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 			}
 			durableTip := eng.DurableLSN()
 			require.Greater(t, durableTip, uint64(1))
-			require.NoError(t, eng.wal.SealActiveSegment())
+			require.NoError(t, eng.rt.WAL().SealActiveSegment())
 
 			_, err = eng.ReclaimWAL(0)
 			require.NoError(t, err)
@@ -592,12 +593,12 @@ func TestRunEngineActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 				require.True(t, ok)
 				require.LessOrEqual(t, safe, uint64(1), "snapLSN==0 pin must clamp EffectiveSafeLSN <= 1")
 			} else {
-				require.LessOrEqual(t, eng.wal.Checkpoint(75), uint64(1), "snapLSN==0 pin must clamp wal checkpoint <= 1")
+				require.LessOrEqual(t, eng.rt.WAL().Checkpoint(75), uint64(1), "snapLSN==0 pin must clamp wal checkpoint <= 1")
 			}
 
 			// WAL record at LSN 1 MUST still be readable while snap0 is pinned!
 			var replayed []uint64
-			require.NoError(t, eng.wal.ReplayShardRange(75, 1, durableTip, func(rec wal.Record) error {
+			require.NoError(t, eng.rt.WAL().ReplayShardRange(75, 1, durableTip, func(rec wal.Record) error {
 				replayed = append(replayed, rec.LSN)
 				return nil
 			}))
@@ -606,7 +607,7 @@ func TestRunEngineActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 
 			// Release snap0 pin -> ReclaimWAL now advances past 1!
 			snap0.Unpin()
-			require.NoError(t, eng.wal.SealActiveSegment())
+			require.NoError(t, eng.rt.WAL().SealActiveSegment())
 			_, err = eng.ReclaimWAL(0)
 			require.NoError(t, err)
 			if coord != nil {
@@ -616,7 +617,7 @@ func TestRunEngineActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 				require.True(t, ok)
 				require.Greater(t, safeAfter, uint64(1))
 			} else {
-				require.Greater(t, eng.wal.Checkpoint(75), uint64(1))
+				require.Greater(t, eng.rt.WAL().Checkpoint(75), uint64(1))
 			}
 		})
 	}
@@ -678,6 +679,7 @@ func TestRunEngineWipeReleasesActiveSnapshotPinsAndResetRequiresActiveInstall(t 
 
 	// Fresh WipeColdAndAuxForInstall + ResetFromColdSnapshot succeeds cleanly.
 	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	eng.WriteRunCutForTest(t, 0, 0)
 	require.NoError(t, eng.ResetFromColdSnapshot(1, 0, 0))
 }
 
@@ -762,6 +764,7 @@ func TestRunEngineStep5RemoveInstallMarkerFailureRollsBackWatermarksAndIndex(t *
 	// Inject Step 5 RemoveInstallMarker failure -> rollbackInstall() MUST reset
 	// index, coldMaxFlushedLSN, committedLSN, and appliedLSN to 0!
 	failMarkerRemove.Store(true)
+	dst.CopyRunCutForTest(t, snap)
 	err = dst.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash)
 	require.ErrorIs(t, err, markerRemoveErr)
 	require.Zero(t, dst.CommittedLSN(), "rollbackInstall must reset committedLSN to 0")
@@ -1022,7 +1025,7 @@ func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing
 		marked, mErr := HasInstallMarker(coldFS)
 		require.NoError(t, mErr)
 		require.True(t, marked, "install.inprogress must remain on disk after cut verification failure")
-		_, hasReset := dst.wal.ShardResetAnchor(81)
+		_, hasReset := dst.rt.WAL().ShardResetAnchor(81)
 		require.False(t, hasReset, "RecShardReset must not be appended when cut verification fails")
 	})
 
@@ -1097,7 +1100,7 @@ func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing
 		marked, mErr := HasInstallMarker(dstColdFS)
 		require.NoError(t, mErr)
 		require.True(t, marked)
-		_, hasReset := dst.wal.ShardResetAnchor(82)
+		_, hasReset := dst.rt.WAL().ShardResetAnchor(82)
 		require.False(t, hasReset)
 	})
 }

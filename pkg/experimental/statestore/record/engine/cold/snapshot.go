@@ -161,6 +161,18 @@ func (s *Store) ReadBlockChunk(filename string, off int64, buf []byte) (int, err
 // files in the same directory (such as lock files or aux spill segments) are
 // preserved.
 func (s *Store) Wipe() error {
+	return s.wipeInternal(false)
+}
+
+// WipeForInstall wipes local cold block files to prepare for snapshot
+// installation even when the store previously latched ErrColdHalted. The halt
+// latch remains intact until ClearHaltOnInstallComplete is called on install
+// completion.
+func (s *Store) WipeForInstall() error {
+	return s.wipeInternal(true)
+}
+
+func (s *Store) wipeInternal(allowHalted bool) error {
 	if err := s.beginOp(); err != nil {
 		return err
 	}
@@ -169,10 +181,18 @@ func (s *Store) Wipe() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if err := s.checkWritable(); err != nil {
+	if allowHalted {
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed {
+			return ErrStoreClosed
+		}
+	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
 
+	s.wiped.Store(true)
 	_ = s.closeAllHandles(false)
 
 	names, err := s.fs.List()
@@ -223,6 +243,16 @@ func (s *Store) Wipe() error {
 // have been written, followed by a single SyncColdDir once all blocks are
 // finalized.
 func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
+	return s.writeBlockFileInternal(filename, off, data, false)
+}
+
+// WriteBlockFileForInstall writes a raw snapshot block chunk during snapshot
+// installation even if the prior cold store latched ErrColdHalted.
+func (s *Store) WriteBlockFileForInstall(filename string, off int64, data []byte) error {
+	return s.writeBlockFileInternal(filename, off, data, true)
+}
+
+func (s *Store) writeBlockFileInternal(filename string, off int64, data []byte, allowHalted bool) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
 		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
@@ -235,7 +265,14 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	}
 	defer s.endOp()
 
-	if err := s.checkWritable(); err != nil {
+	if allowHalted {
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed {
+			return ErrStoreClosed
+		}
+	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
 	h, err := s.acquireHandle(blockID)
@@ -255,6 +292,16 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 // SyncColdDir once after finalizing all snapshot blocks (Reload and
 // ResetAndRecover also sync the directory once before returning).
 func (s *Store) FinalizeBlockFile(filename string) error {
+	return s.finalizeBlockFileInternal(filename, false)
+}
+
+// FinalizeBlockFileForInstall durably syncs a transferred snapshot block file
+// during snapshot installation even if the prior cold store latched ErrColdHalted.
+func (s *Store) FinalizeBlockFileForInstall(filename string) error {
+	return s.finalizeBlockFileInternal(filename, true)
+}
+
+func (s *Store) finalizeBlockFileInternal(filename string, allowHalted bool) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
 		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
@@ -264,7 +311,14 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 	}
 	defer s.endOp()
 
-	if err := s.checkWritable(); err != nil {
+	if allowHalted {
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed {
+			return ErrStoreClosed
+		}
+	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
 	h, err := s.acquireHandle(blockID)

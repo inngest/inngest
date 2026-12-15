@@ -494,7 +494,7 @@ func TestCommitTrackingGuardSymmetry(t *testing.T) {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 	// Commit tracking is disabled by default; WAL must not have a recorded commit LSN yet.
-	if got := eng.wal.CommittedLSN(3); got != 0 {
+	if got := eng.rt.WAL().CommittedLSN(3); got != 0 {
 		t.Fatalf("WAL CommittedLSN before EnableCommitTracking = %d, want 0", got)
 	}
 
@@ -502,7 +502,7 @@ func TestCommitTrackingGuardSymmetry(t *testing.T) {
 	if err := eng.RebuildFromWALAll(); err != nil {
 		t.Fatalf("RebuildFromWALAll: %v", err)
 	}
-	if got := eng.wal.CommittedLSN(3); got != 0 {
+	if got := eng.rt.WAL().CommittedLSN(3); got != 0 {
 		t.Fatalf("WAL CommittedLSN after RebuildFromWALAll (tracking disabled) = %d, want 0", got)
 	}
 
@@ -512,7 +512,7 @@ func TestCommitTrackingGuardSymmetry(t *testing.T) {
 		t.Fatal("expected non-zero engine CommittedLSN")
 	}
 	eng.EnableCommitTracking(true)
-	if got := eng.wal.CommittedLSN(3); got != wantLSN {
+	if got := eng.rt.WAL().CommittedLSN(3); got != wantLSN {
 		t.Fatalf("WAL CommittedLSN after EnableCommitTracking(true) = %d, want %d", got, wantLSN)
 	}
 }
@@ -703,7 +703,15 @@ func TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll(t *testing.T) 
 			select {
 			case err := <-mutDone:
 				if err != nil {
-					t.Fatalf("Create B failed: %v", err)
+					if !errors.Is(err, ErrMutationOutcomeUnknown) {
+						t.Fatalf("Create B failed with unexpected error: %v", err)
+					}
+					if tc.close && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, ErrArenaClosed) {
+						t.Fatalf("Create B during Close failed with unexpected error: %v", err)
+					}
+					if !tc.close && !errors.Is(err, ErrFenced) {
+						t.Fatalf("Create B during RebuildFromWALAll failed with unexpected error: %v", err)
+					}
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatalf("DEADLOCK: inline release() during OnMutationWithLocalSync blocked against %s", tc.name)

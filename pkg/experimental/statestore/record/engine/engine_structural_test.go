@@ -468,6 +468,7 @@ func TestNeedsCatchupShardDoesNotPinSharedWAL(t *testing.T) {
 	if err := engA.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("engA.WipeColdAndAuxForInstall (retry): %v", err)
 	}
+	engA.WriteRunCutForTest(t, 100, 0)
 	if err := engA.ResetFromColdSnapshot(2, 100, 0x1234); err != nil {
 		t.Fatalf("engA.ResetFromColdSnapshot: %v", err)
 	}
@@ -733,7 +734,7 @@ func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
 		}
 
 		// Simulate needsCatchup latched with NO install.inprogress on disk.
-		engA.needsCatchup.Store(true)
+		engA.AbortSnapshotInstall()
 		hasBefore, err := HasInstallMarker(coldFSA)
 		if err != nil || hasBefore {
 			t.Fatalf("expected no marker before ReclaimWAL: has=%v err=%v", hasBefore, err)
@@ -880,9 +881,9 @@ func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
 			t.Fatalf("engB CreateRecord next: %v", err)
 		}
 
-		// Arm marker write failure, latch needsCatchup with no marker on disk.
+		// Latch needsCatchup with no marker on disk, then arm marker write failure.
+		engA.AbortSnapshotInstall()
 		failColdFSA.failOpen.Store(true)
-		engA.needsCatchup.Store(true)
 
 		if _, err := engA.ReclaimWAL(0); err != nil {
 			t.Fatalf("engA.ReclaimWAL: %v", err)
@@ -965,7 +966,7 @@ func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
 
-		engNoCold.needsCatchup.Store(true)
+		engNoCold.AbortSnapshotInstall()
 		if _, err := engNoCold.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL: %v", err)
 		}

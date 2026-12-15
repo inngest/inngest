@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/oklog/ulid/v2"
 )
@@ -567,7 +568,7 @@ func isHotTier(tier uint8) bool {
 
 // indexSprig is a lock-striped partition inside a RunIndex.
 type indexSprig struct {
-	mu                 sync.RWMutex
+	mu                 lockrank.RWMutex[lockrank.RunSprig]
 	owner              *RunIndex
 	region             []byte                  // per-sprig anonymous mmap [entries | buckets]
 	entries            []RunIndexEntry         // slice into region
@@ -1081,8 +1082,6 @@ func (idx *RunIndex) Close() error {
 		sprigs := *spPtr
 		for i := range sprigs {
 			sprigs[i].mu.Lock()
-		}
-		for i := range sprigs {
 			if err := munmapAnon(sprigs[i].region); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -1096,8 +1095,6 @@ func (idx *RunIndex) Close() error {
 			sprigs[i].liveCount.Store(0)
 			sprigs[i].tombCount.Store(0)
 			sprigs[i].hotCount.Store(0)
-		}
-		for i := range sprigs {
 			sprigs[i].mu.Unlock()
 		}
 	}
@@ -1127,14 +1124,6 @@ func (idx *RunIndex) Reset() error {
 		return ErrEngineClosed
 	}
 	sprigs := *spPtr
-	for i := range sprigs {
-		sprigs[i].mu.Lock()
-	}
-	defer func() {
-		for i := range sprigs {
-			sprigs[i].mu.Unlock()
-		}
-	}()
 
 	type mappedInit struct {
 		region     []byte
@@ -1146,10 +1135,15 @@ func (idx *RunIndex) Reset() error {
 	var netDelta int64
 	for i := range sprigs {
 		sp := &sprigs[i]
-		if uint32(len(sp.entries)) == sp.initialCap && len(sp.region) > 0 {
+		sp.mu.Lock()
+		needRemap := uint32(len(sp.entries)) != sp.initialCap || len(sp.region) == 0
+		initCap := sp.initialCap
+		oldLen := int64(len(sp.region))
+		sp.mu.Unlock()
+		if !needRemap {
 			continue
 		}
-		region, entries, buckets, numBuckets, err := mapSprigRegion(int(sp.initialCap))
+		region, entries, buckets, numBuckets, err := mapSprigRegion(int(initCap))
 		if err != nil {
 			for _, m := range replacements {
 				_ = munmapAnon(m.region)
@@ -1165,7 +1159,7 @@ func (idx *RunIndex) Reset() error {
 			buckets:    buckets,
 			numBuckets: numBuckets,
 		}
-		netDelta += int64(len(region)) - int64(len(sp.region))
+		netDelta += int64(len(region)) - oldLen
 	}
 
 	if netDelta > 0 && idx.budget != nil {
@@ -1179,6 +1173,7 @@ func (idx *RunIndex) Reset() error {
 
 	for i := range sprigs {
 		sp := &sprigs[i]
+		sp.mu.Lock()
 		if repl, ok := replacements[i]; ok {
 			oldRegion := sp.region
 			sp.region = repl.region
@@ -1204,6 +1199,7 @@ func (idx *RunIndex) Reset() error {
 		sp.hotCount.Store(0)
 		sp.earlyTombEvictions.Store(0)
 		sp.earlyTombEvicted.Store(false)
+		sp.mu.Unlock()
 	}
 
 	if netDelta != 0 {

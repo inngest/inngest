@@ -1137,7 +1137,7 @@ func TestUncommittedReturnLocalWALSyncError(t *testing.T) {
 		}
 
 		eng := openLocal()
-		if eng.commitWaitEnabled.Load() || eng.commitTrackingEnabled.Load() {
+		if eng.commitWaitEnabled.Load() || eng.isCommitTracking() {
 			_ = eng.Close()
 			t.Fatalf("expected local WAL mode with commitWaitEnabled=false commitTrackingEnabled=false")
 		}
@@ -1403,9 +1403,7 @@ func TestUncommittedReturnLocalWALSyncError(t *testing.T) {
 
 		parkDeadline := time.Now().Add(2 * time.Second)
 		for {
-			eng.commitWaitMu.Lock()
-			parked := eng.commitWaitCh != nil
-			eng.commitWaitMu.Unlock()
+			parked := eng.commitWaiters.Load() > 0
 			if parked {
 				break
 			}
@@ -1499,7 +1497,7 @@ func TestWALHaltWakesCommitWaiterFromObserverPaths(t *testing.T) {
 					return nil
 				}
 				if tc.mode == modeObserverError {
-					if err := eng.wal.FlushSync(); err == nil {
+					if err := eng.rt.WAL().FlushSync(); err == nil {
 						return errors.New("FlushSync returned nil after an injected sync error")
 					}
 					return errors.New("replication failed after the WAL halted")
@@ -1556,9 +1554,7 @@ func TestWALHaltWakesCommitWaiterFromObserverPaths(t *testing.T) {
 			}()
 			parkDeadline := time.Now().Add(5 * time.Second)
 			for {
-				eng.commitWaitMu.Lock()
-				parked := eng.commitWaitCh != nil
-				eng.commitWaitMu.Unlock()
+				parked := eng.commitWaiters.Load() > 0
 				if parked {
 					break
 				}

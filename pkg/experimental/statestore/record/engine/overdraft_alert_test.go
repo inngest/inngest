@@ -39,6 +39,7 @@ func overdraftTestEngine(t *testing.T, clk *sim.SimClock, shardID uint32, budget
 // 4 KiB more run index.
 func applyReplicatedCreates(t *testing.T, eng *Engine, seq *uint64, n int) {
 	t.Helper()
+	_, _, _, prevHash := eng.WALState()
 	recs := make([]wal.Record, 0, n)
 	for i := 0; i < n; i++ {
 		id := nextIDForSprig(eng.index, seq, 0)
@@ -46,10 +47,15 @@ func applyReplicatedCreates(t *testing.T, eng *Engine, seq *uint64, n int) {
 		if err != nil {
 			t.Fatalf("makeReplicatedCreateWALRecord: %v", err)
 		}
+		rec.PrefixHash = wal.NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+		prevHash = rec.PrefixHash
 		recs = append(recs, rec)
 	}
 	if err := eng.ApplyReplicatedWithCommit(recs, uint64(n)); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit: %v", err)
+	}
+	if err := eng.rt.WAL().PersistCommittedLSN(eng.shardID, uint64(n)); err != nil {
+		t.Fatalf("PersistCommittedLSN: %v", err)
 	}
 }
 

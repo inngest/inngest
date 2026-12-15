@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -195,7 +196,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	defer func() { _ = eng.Close() }()
 
 	eng.EnableCommitTracking(true)
-	if !eng.commitTrackingEnabled.Load() {
+	if !eng.isCommitTracking() {
 		t.Fatal("expected commitTrackingEnabled=true")
 	}
 
@@ -203,10 +204,11 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	if err := eng.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
 	}
+	eng.WriteRunCutForTest(t, 5, 0)
 	if err := eng.ResetFromColdSnapshot(2, 5, 0xABCD); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
-	if !eng.commitTrackingEnabled.Load() {
+	if !eng.isCommitTracking() {
 		t.Fatal("ResetFromColdSnapshot cleared commitTrackingEnabled to false")
 	}
 
@@ -220,7 +222,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 			t.Fatalf("encodeWALSaveStep: %v", err)
 		}
 		recs = append(recs, wal.Record{
-			Type:    wal.RecSaveStep,
+			Type:    wal.RecRunOp,
 			ShardID: 1,
 			Term:    2,
 			LSN:     uint64(6 + i),
@@ -236,7 +238,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	if err := eng.ApplyReplicated(recs); err != nil {
 		t.Fatalf("ApplyReplicated: %v", err)
 	}
-	if err := eng.wal.SealActiveSegment(); err != nil {
+	if err := eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 
@@ -253,7 +255,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 	if err := eng.RebuildFromWAL(durBefore); err != nil {
 		t.Fatalf("RebuildFromWAL: %v", err)
 	}
-	if !eng.commitTrackingEnabled.Load() {
+	if !eng.isCommitTracking() {
 		t.Fatal("RebuildFromWAL cleared commitTrackingEnabled to false")
 	}
 	if _, err := eng.ReclaimWAL(0); err != nil {
@@ -305,19 +307,27 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		t.Fatalf("FlushRun: %v", err)
 	}
 
-	// Part A: Pre-check rejects RebuildFromWAL(lsn1) with ErrNeedCatchup
-	// without wiping memory when coldMaxFlushedLSN == lsn3 > lsn1.
+	// Part A: Pre-check rejects RebuildFromWAL(lsn1) with ErrNeedCatchup,
+	// writes install.inprogress, and latches NeedsCatchup without wiping
+	// in-memory state when coldMaxFlushedLSN == lsn3 > lsn1.
 	if err := eng.RebuildFromWAL(lsn1); !errors.Is(err, ErrNeedCatchup) {
 		t.Fatalf("RebuildFromWAL(%d) with cold flushed at %d = %v, want ErrNeedCatchup", lsn1, lsn3, err)
+	}
+	if !eng.NeedsCatchup() {
+		t.Fatal("expected NeedsCatchup() == true after refused RebuildFromWAL")
 	}
 	if ex, err := eng.RecordExists(ctx, id1); err != nil || !ex {
 		t.Fatalf("in-memory state should remain intact when pre-check rejects: exists=%v err=%v", ex, err)
 	}
 
-	// Part B: Reopen from disk; coldMaxFlushedLSN is recovered from cold blocks
-	// and RebuildFromWAL(lsn1) still rejects with ErrNeedCatchup.
+	// Part B: Reopen from disk (clearing Part A's refusal marker so startup
+	// recovers cold blocks instead of wiping into catchup); coldMaxFlushedLSN
+	// is recovered from cold blocks and RebuildFromWAL(lsn1) still rejects.
 	if err := eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if err := installmarker.Remove(coldFS); err != nil {
+		t.Fatalf("Remove install marker before Part B reopen: %v", err)
 	}
 	eng2, err := New(
 		WithClock(clk),
@@ -337,19 +347,37 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 	if err := eng2.RebuildFromWAL(lsn1); !errors.Is(err, ErrNeedCatchup) {
 		t.Fatalf("reopened RebuildFromWAL(%d) = %v, want ErrNeedCatchup", lsn1, err)
 	}
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("Close eng2: %v", err)
+	}
 
-	// Part C: If coldMaxFlushedLSN was not set (simulating a post-wipe error
-	// discovered only during recoverFromCold), RebuildFromWAL must STILL reject
-	// with ErrNeedCatchup AND latch NeedsCatchup() == true so the engine never
-	// stays half-wiped.
-	eng2.coldMaxFlushedLSN.Store(0)
-	if eng2.NeedsCatchup() {
+	// Part C: Reopen a third time cleanly and clear coldMaxFlushedLSN to
+	// simulate a post-wipe error discovered only during recoverFromCold;
+	// RebuildFromWAL must STILL reject with ErrNeedCatchup AND latch NeedsCatchup.
+	if err := installmarker.Remove(coldFS); err != nil {
+		t.Fatalf("Remove install marker before Part C reopen: %v", err)
+	}
+	eng3, err := New(
+		WithClock(clk),
+		WithShardID(1),
+		WithArenaBytes(4<<20),
+		WithMaxRuns(256),
+		WithWALStore(walFS, wal.WithPerShardLSN(true)),
+		WithColdStore(coldFS, cold.WithSyncIO(true)),
+		WithKeyTTL(24*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("Reopen Part C: %v", err)
+	}
+	defer func() { _ = eng3.Close() }()
+	eng3.coldMaxFlushedLSN.Store(0)
+	if eng3.NeedsCatchup() {
 		t.Fatal("expected NeedsCatchup() == false before post-wipe failure")
 	}
-	if err := eng2.RebuildFromWAL(lsn1); !errors.Is(err, ErrNeedCatchup) {
+	if err := eng3.RebuildFromWAL(lsn1); !errors.Is(err, ErrNeedCatchup) {
 		t.Fatalf("post-wipe RebuildFromWAL(%d) = %v, want ErrNeedCatchup", lsn1, err)
 	}
-	if !eng2.NeedsCatchup() {
+	if !eng3.NeedsCatchup() {
 		t.Fatal("expected NeedsCatchup() == true latched after post-wipe RebuildFromWAL failure")
 	}
 }
@@ -429,15 +457,15 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 		t.Fatalf("FlushRun: %v", err)
 	}
 	_, committedAnchorLSN, _, committedAnchorHash := eng1.WALState()
-	if err := eng1.wal.SetCheckpoint(1, committedAnchorLSN+1); err != nil {
+	if err := eng1.rt.WAL().SetCheckpoint(1, committedAnchorLSN+1); err != nil {
 		t.Fatalf("SetCheckpoint: %v", err)
 	}
 
 	// Append an uncommitted RecDeleteRun for the cold run directly to the WAL
 	// (above checkpoint), then crash without committing.
 	uncommittedDelPayload := encodeWALDeleteRun(clk.NowMS(), runID, false, 2, nil, record.GlobalKeyRef{}, 0, nil)
-	if _, err := eng1.wal.AppendSync(wal.Record{
-		Type:    wal.RecDeleteRun,
+	if _, err := eng1.rt.WAL().AppendSync(wal.Record{
+		Type:    wal.RecRunOp,
 		ShardID: 1,
 		Term:    1,
 		Payload: uncommittedDelPayload,
@@ -554,30 +582,32 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if err := eng1.FlushRun(runB); err != nil {
 		t.Fatalf("FlushRun runB: %v", err)
 	}
-	if got := eng1.wal.PersistedCommittedLSN(1); got < 500 {
+	if got := eng1.rt.WAL().PersistedCommittedLSN(1); got < 500 {
 		t.Fatalf("PersistedCommittedLSN after FlushRun(runB@500) = %d, want >= 500", got)
 	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
 		t.Fatalf("ReclaimWAL: %v", err)
 	}
-	if got := eng1.wal.Checkpoint(1); got > 1 {
+	if got := eng1.rt.WAL().Checkpoint(1); got > 1 {
 		t.Fatalf("expected Run A at LSN=1 to pin wal.Checkpoint <= 1, got %d", got)
 	}
 
 	// Now stage uncommitted LSN 501..503 (commitEnabled=false so committedLSN stays 500).
+	// the hook returns with no commit, so each write returns
+	// ErrMutationOutcomeUnknown and leaves its record in the WAL.
 	commitEnabled = false
 	runC := makeFenceTestRunID(203)
 	// LSN 501: uncommitted Create (hot run).
-	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runC, "uncommitted-run-c")); err != nil {
-		t.Fatalf("Create runC (LSN 501): %v", err)
+	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runC, "uncommitted-run-c")); !errors.Is(err, ErrMutationOutcomeUnknown) {
+		t.Fatalf("Create runC (LSN 501) err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 	// LSN 502: uncommitted SaveStep on Run C.
-	if _, err := engAppendItem(ctx, eng1, runC, "s-uncommitted", []byte(`"draft"`), 0); err != nil {
-		t.Fatalf("AppendItem runC (LSN 502): %v", err)
+	if _, err := engAppendItem(ctx, eng1, runC, "s-uncommitted", []byte(`"draft"`), 0); !errors.Is(err, ErrMutationOutcomeUnknown) {
+		t.Fatalf("AppendItem runC (LSN 502) err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 	// LSN 503: uncommitted Delete of cold Run B (queues pending cold tombstone).
-	if err := engDelete(ctx, eng1, runB); err != nil {
-		t.Fatalf("Delete runB (LSN 503): %v", err)
+	if err := engDelete(ctx, eng1, runB); !errors.Is(err, ErrMutationOutcomeUnknown) {
+		t.Fatalf("Delete runB (LSN 503) err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 
 	_, durAfterUncommitted, _, _ := eng1.WALState()
@@ -587,7 +617,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if got := eng1.CommittedLSN(); got != 500 {
 		t.Fatalf("eng1 CommittedLSN = %d, want 500", got)
 	}
-	if got := eng1.wal.PersistedCommittedLSN(1); got != 500 {
+	if got := eng1.rt.WAL().PersistedCommittedLSN(1); got != 500 {
 		t.Fatalf("eng1 PersistedCommittedLSN = %d, want 500", got)
 	}
 	if err := eng1.Close(); err != nil {
@@ -618,17 +648,18 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		if got := engN.DurableLSN(); got != 503 {
 			t.Fatalf("boot %d: DurableLSN() = %d, want 503", boot, got)
 		}
-		if got := engN.wal.Checkpoint(1); got > 1 {
+		if got := engN.rt.WAL().Checkpoint(1); got > 1 {
 			t.Fatalf("boot %d: wal.Checkpoint(1) = %d, want <= 1", boot, got)
 		}
-		if got := engN.wal.PersistedCommittedLSN(1); got != 500 {
+		if got := engN.rt.WAL().PersistedCommittedLSN(1); got != 500 {
 			t.Fatalf("boot %d: PersistedCommittedLSN(1) = %d, want 500", boot, got)
 		}
 
 		// Advance clock past flushAge and exercise flush / tombstone paths.
-		// Uncommitted 501..503 must never persist.
+		// Uncommitted 501..503 stay staged in ListStaging (never applied to DRAM
+		// or flushed to cold/tombstones).
 		clk.Advance(time.Minute)
-		if err := engN.FlushRun(runC); err != nil {
+		if err := engN.FlushRun(runC); err != nil && !errors.Is(err, record.ErrNotFound) {
 			t.Fatalf("boot %d FlushRun(runC): %v", boot, err)
 		}
 		if err := engN.FlushTombstones(); err != nil {
@@ -647,8 +678,14 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		if got := engN.CommittedLSN(); got != 500 {
 			t.Fatalf("boot %d after maintenance: CommittedLSN() = %d, want 500", boot, got)
 		}
-		if ent, ok := engN.IndexLookup(runC); !ok || ent.TierState() != TierHot {
-			t.Fatalf("boot %d: uncommitted runC must remain TierHot (ok=%v tier=%v)", boot, ok, ent.TierState())
+		if got := engN.AppliedLSN(); got != 500 {
+			t.Fatalf("boot %d after maintenance: AppliedLSN() = %d, want 500", boot, got)
+		}
+		if engN.StagedBytes() <= 0 {
+			t.Fatalf("boot %d: uncommitted tail 501..503 must remain staged in ListStaging", boot)
+		}
+		if ent, ok := engN.IndexLookup(runC); ok && ent.TierState() != TierHot {
+			t.Fatalf("boot %d: uncommitted runC must never move to cold (tier=%v)", boot, ent.TierState())
 		}
 		if got := engN.coldMaxFlushedLSN.Load(); got > 500 {
 			t.Fatalf("boot %d: coldMaxFlushedLSN = %d > 500 (uncommitted state leaked to cold)", boot, got)
@@ -656,12 +693,16 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 
 		if boot == 3 {
 			// Roll back uncommitted suffix 501..503 to persisted commit point 500.
+			if _, _, _, err := engN.Fence(); err != nil {
+				t.Fatalf("boot 3 Fence: %v", err)
+			}
 			if err := engN.TruncateWAL(1, 500, hashAt500); err != nil {
 				t.Fatalf("boot 3 TruncateWAL(500): %v", err)
 			}
 			if err := engN.RebuildFromWAL(500); err != nil {
 				t.Fatalf("boot 3 RebuildFromWAL(500): %v", err)
 			}
+			engN.Unfence(1)
 			if ex, err := engN.RecordExists(ctx, runA); err != nil || !ex {
 				t.Fatalf("boot 3 after rollback: runA missing: exists=%v err=%v", ex, err)
 			}

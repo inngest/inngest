@@ -67,7 +67,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL: %v", err)
 	}
-	if err := eng.wal.SealActiveSegment(); err != nil {
+	if err := eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	walStatsBefore := eng.WALStats()
@@ -84,7 +84,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 
 	// ApplyReplicatedWithCommit must reject while snapshotInstalling is true.
-	if err := eng.ApplyReplicatedWithCommit(nil, eng.wal.ShardDurableLSN(1)); !errors.Is(err, ErrFenced) {
+	if err := eng.ApplyReplicatedWithCommit(nil, eng.rt.WAL().ShardDurableLSN(1)); !errors.Is(err, ErrFenced) {
 		t.Fatalf("ApplyReplicatedWithCommit during snapshot install err = %v, want ErrFenced", err)
 	}
 
@@ -171,6 +171,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	if err := eng.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("second WipeColdAndAuxForInstall: %v", err)
 	}
+	eng.WriteRunCutForTest(t, 0, 0)
 	if err := eng.ResetFromColdSnapshot(1, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -325,7 +326,7 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		t.Fatalf("primary FlushWAL: %v", err)
 	}
 	var primRecs []wal.Record
-	if err := prim.wal.ReplayShard(1, 0, func(rec wal.Record) error {
+	if err := prim.rt.WAL().ReplayShard(1, 0, func(rec wal.Record) error {
 		primRecs = append(primRecs, cloneEngineWALRecord(rec))
 		return nil
 	}); err != nil {
@@ -353,14 +354,14 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		ShardID:    1,
 		Term:       validRec.Term,
 		LSN:        validRec.LSN + 1,
-		Type:       wal.RecCreateRun,
+		Type:       wal.RecRunOp,
 		Payload:    corruptPayload,
-		PrefixHash: wal.NextPrefixHash(validRec.PrefixHash, validRec.Term, validRec.LSN+1, wal.RecCreateRun, corruptPayload),
+		PrefixHash: wal.NextPrefixHash(validRec.PrefixHash, validRec.Term, validRec.LSN+1, wal.RecRunOp, corruptPayload),
 	}
 	if err := foll.ApplyReplicatedWithCommit([]wal.Record{validRec, corruptRec}, corruptRec.LSN); err == nil {
 		t.Fatal("expected error for batch containing corrupt RecCreateRun payload, got nil")
 	}
-	if dur := foll.wal.ShardDurableLSN(1); dur != 0 {
+	if dur := foll.rt.WAL().ShardDurableLSN(1); dur != 0 {
 		t.Fatalf("corrupt payload batch poisoned follower WAL: ShardDurableLSN = %d, want 0", dur)
 	}
 	if got := foll.AppliedLSN(); got != 0 {
@@ -379,17 +380,17 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		ShardID:    1,
 		Term:       2,
 		LSN:        11,
-		Type:       wal.RecCreateRun,
+		Type:       wal.RecRunOp,
 		Payload:    validRec.Payload,
-		PrefixHash: wal.NextPrefixHash(resetRec.PrefixHash, 2, 11, wal.RecCreateRun, validRec.Payload),
+		PrefixHash: wal.NextPrefixHash(resetRec.PrefixHash, 2, 11, wal.RecRunOp, validRec.Payload),
 	}
-	resetGenBefore := foll.wal.ShardResetGen(1)
+	resetGenBefore := foll.rt.WAL().ShardResetGen(1)
 	if err := foll.ApplyReplicatedWithCommit([]wal.Record{resetRec, trailingRec}, trailingRec.LSN); !errors.Is(err, wal.ErrInvalidRecord) {
 		t.Fatalf("trailing record after RecShardReset err = %v, want ErrInvalidRecord", err)
 	}
-	if foll.wal.ShardResetGen(1) != resetGenBefore || foll.wal.ShardDurableLSN(1) != 0 {
+	if foll.rt.WAL().ShardResetGen(1) != resetGenBefore || foll.rt.WAL().ShardDurableLSN(1) != 0 {
 		t.Fatalf("trailing-after-reset batch mutated WAL: resetGen=%d (want %d) dur=%d",
-			foll.wal.ShardResetGen(1), resetGenBefore, foll.wal.ShardDurableLSN(1))
+			foll.rt.WAL().ShardResetGen(1), resetGenBefore, foll.rt.WAL().ShardDurableLSN(1))
 	}
 
 	// Case 3: Valid rec1 followed by rec2 with a mismatched PrefixHash must reject whole batch pre-WAL.
@@ -397,14 +398,14 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		ShardID:    1,
 		Term:       validRec.Term,
 		LSN:        validRec.LSN + 1,
-		Type:       wal.RecCreateRun,
+		Type:       wal.RecRunOp,
 		Payload:    validRec.Payload,
 		PrefixHash: 0x123456789abcdef0,
 	}
 	if err := foll.ApplyReplicatedWithCommit([]wal.Record{validRec, badHashRec}, badHashRec.LSN); !errors.Is(err, wal.ErrPrefixHashMismatch) {
 		t.Fatalf("bad PrefixHash batch err = %v, want ErrPrefixHashMismatch", err)
 	}
-	if dur := foll.wal.ShardDurableLSN(1); dur != 0 {
+	if dur := foll.rt.WAL().ShardDurableLSN(1); dur != 0 {
 		t.Fatalf("bad-chain batch partially appended to WAL: ShardDurableLSN = %d, want 0", dur)
 	}
 
@@ -465,16 +466,16 @@ func TestCreateRecordReuseTombstonePreservesFirstUnflushedLSNOnUncommittedReplay
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(LSN 1): %v", err)
 	}
-	create1LSN := eng.wal.ShardDurableLSN(1)
-	if err := eng.wal.PersistCommittedLSN(1, create1LSN); err != nil {
+	create1LSN := eng.rt.WAL().ShardDurableLSN(1)
+	if err := eng.rt.WAL().PersistCommittedLSN(1, create1LSN); err != nil {
 		t.Fatalf("PersistCommittedLSN: %v", err)
 	}
 
 	// Capture the encoded RecCreateRun payload so we can append an uncommitted recreate
 	// for the same run ID at LSN 3 after an uncommitted delete at LSN 2.
 	var createPayload []byte
-	if err := eng.wal.ReplayShard(1, 0, func(rec wal.Record) error {
-		if rec.LSN == create1LSN && rec.Type == wal.RecCreateRun {
+	if err := eng.rt.WAL().ReplayShard(1, 0, func(rec wal.Record) error {
+		if rec.LSN == create1LSN && runWALOpOf(rec) == runWALOpCreate {
 			createPayload = append([]byte(nil), rec.Payload...)
 		}
 		return nil
@@ -493,26 +494,26 @@ func TestCreateRecordReuseTombstonePreservesFirstUnflushedLSNOnUncommittedReplay
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(LSN 2): %v", err)
 	}
-	delLSN := eng.wal.ShardDurableLSN(1)
+	delLSN := eng.rt.WAL().ShardDurableLSN(1)
 	if delLSN <= create1LSN {
 		t.Fatalf("expected delLSN (%d) > create1LSN (%d)", delLSN, create1LSN)
 	}
 
 	// LSN 3 (uncommitted): Recreate the exact same run ID in WAL (triggers tombstone reuseSlot on replay).
-	stBefore, _ := eng.wal.ShardState(1)
+	stBefore, _ := eng.rt.WAL().ShardState(1)
 	recreateLSN := delLSN + 1
-	sa, err := eng.wal.AppendStagedSync(wal.Record{
+	sa, err := eng.rt.WAL().AppendStagedSync(wal.Record{
 		ShardID:    1,
 		Term:       stBefore.LastTerm,
 		LSN:        recreateLSN,
-		Type:       wal.RecCreateRun,
+		Type:       wal.RecRunOp,
 		Payload:    createPayload,
-		PrefixHash: wal.NextPrefixHash(stBefore.PrefixHash, stBefore.LastTerm, recreateLSN, wal.RecCreateRun, createPayload),
+		PrefixHash: wal.NextPrefixHash(stBefore.PrefixHash, stBefore.LastTerm, recreateLSN, wal.RecRunOp, createPayload),
 	}, true)
 	if err != nil {
 		t.Fatalf("AppendStagedSync(recreate LSN 3): %v", err)
 	}
-	if err := eng.wal.WaitDurable(sa); err != nil {
+	if err := eng.rt.WAL().WaitDurable(sa); err != nil {
 		t.Fatalf("WaitDurable(recreate LSN 3): %v", err)
 	}
 
@@ -603,7 +604,7 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(A): %v", err)
 	}
-	lsnA := eng.wal.ShardDurableLSN(1)
+	lsnA := eng.rt.WAL().ShardDurableLSN(1)
 	if snap, err := eng.PinCatchupSnapshotUpTo(lsnA); !errors.Is(err, ErrFenced) {
 		if snap != nil {
 			snap.Unpin()
@@ -627,7 +628,7 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(AppendItem A): %v", err)
 	}
-	eng.SetCommittedLSN(eng.wal.ShardDurableLSN(1))
+	eng.SetCommittedLSN(eng.rt.WAL().ShardDurableLSN(1))
 	if err := eng.FlushRun(idA); err != nil {
 		t.Fatalf("FlushRun(A): %v", err)
 	}
@@ -643,7 +644,7 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(B): %v", err)
 	}
-	eng.SetCommittedLSN(eng.wal.ShardDurableLSN(1))
+	eng.SetCommittedLSN(eng.rt.WAL().ShardDurableLSN(1))
 	if err := eng.FlushRun(idB); err != nil {
 		t.Fatalf("FlushRun(B): %v", err)
 	}
@@ -656,9 +657,9 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(Delete A): %v", err)
 	}
-	delALSN := eng.wal.ShardDurableLSN(1)
+	delALSN := eng.rt.WAL().ShardDurableLSN(1)
 	eng.SetCommittedLSN(delALSN)
-	if err := eng.wal.PersistCommittedLSN(1, delALSN); err != nil {
+	if err := eng.rt.WAL().PersistCommittedLSN(1, delALSN); err != nil {
 		t.Fatalf("PersistCommittedLSN(delALSN): %v", err)
 	}
 	if err := eng.queueCommittedColdDeletesLocked(); err != nil {
@@ -692,9 +693,9 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL(Delete B): %v", err)
 	}
-	delBLSN := eng.wal.ShardDurableLSN(1)
+	delBLSN := eng.rt.WAL().ShardDurableLSN(1)
 	eng.SetCommittedLSN(delBLSN)
-	if err := eng.wal.PersistCommittedLSN(1, delBLSN); err != nil {
+	if err := eng.rt.WAL().PersistCommittedLSN(1, delBLSN); err != nil {
 		t.Fatalf("PersistCommittedLSN(delBLSN): %v", err)
 	}
 	if err := eng.queueCommittedColdDeletesLocked(); err != nil {
@@ -713,7 +714,7 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 
 	// Seal active WAL segment and verify ReclaimWAL reclaims sealed segments cleanly
 	// (no leaked cold-delete pins blocking checkpoint advancement).
-	if err := eng.wal.SealActiveSegment(); err != nil {
+	if err := eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if eng.WALStats().SealedSegments == 0 {

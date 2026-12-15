@@ -877,6 +877,7 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 	logs.reset()
 
 	// ResetFromColdSnapshot MUST succeed cleanly despite tight 12 KiB budget (24 KiB needed).
+	foll.WriteRunCutForTest(t, snapLSN, ^uint64(0))
 	if err := foll.ResetFromColdSnapshot(1, snapLSN, 0x1234); err != nil {
 		t.Fatalf("ResetFromColdSnapshot under tight budget: %v", err)
 	}
@@ -1093,7 +1094,7 @@ func makeReplicatedMigrateWALRecord(eng *Engine, id ulid.ULID, lsn uint64) (wal.
 		LSN:     lsn,
 		Term:    eng.Term(),
 		ShardID: eng.shardID,
-		Type:    wal.RecMigrateRun,
+		Type:    wal.RecRunOp,
 		Payload: payload,
 	}, nil
 }
@@ -1135,12 +1136,15 @@ func TestApplyReplicatedAndFlushPendingOverdraftUnderTightBudget(t *testing.T) {
 	createIDs := make([]ulid.ULID, 0, 70)
 	createRecs := make([]wal.Record, 0, 70)
 	var nextLSN uint64 = 1
+	_, _, _, prevHash := foll.WALState()
 	for i := 0; i < 70; i++ {
 		id := nextIDForSprig(foll.index, &seq, 0)
 		rec, err := makeReplicatedCreateWALRecord(foll, id, nextLSN)
 		if err != nil {
 			t.Fatalf("makeReplicatedCreateWALRecord: %v", err)
 		}
+		rec.PrefixHash = wal.NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+		prevHash = rec.PrefixHash
 		createIDs = append(createIDs, id)
 		createRecs = append(createRecs, rec)
 		nextLSN++
@@ -1172,12 +1176,15 @@ func TestApplyReplicatedAndFlushPendingOverdraftUnderTightBudget(t *testing.T) {
 	// migrateInternal with rc != nil -> +4 KiB additional overdraft).
 	migIDs := make([]ulid.ULID, 0, 70)
 	migRecs := make([]wal.Record, 0, 70)
+	_, _, _, prevHash = foll.WALState()
 	for i := 0; i < 70; i++ {
 		id := nextIDForSprig(foll.index, &seq, 1)
 		rec, err := makeReplicatedMigrateWALRecord(foll, id, nextLSN)
 		if err != nil {
 			t.Fatalf("makeReplicatedMigrateWALRecord: %v", err)
 		}
+		rec.PrefixHash = wal.NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+		prevHash = rec.PrefixHash
 		migIDs = append(migIDs, id)
 		migRecs = append(migRecs, rec)
 		nextLSN++
@@ -1191,6 +1198,8 @@ func TestApplyReplicatedAndFlushPendingOverdraftUnderTightBudget(t *testing.T) {
 	// Advance clock past warning rate-limit window to verify FlushPendingReplicated warning tag.
 	clk.Advance(10 * time.Second)
 	logs.reset()
+	// FlushPendingReplicated applies only committed records.
+	foll.SetCommittedLSN(migRecs[len(migRecs)-1].LSN)
 	if err := foll.FlushPendingReplicated(); err != nil {
 		t.Fatalf("FlushPendingReplicated(migrate) under tight budget: %v", err)
 	}

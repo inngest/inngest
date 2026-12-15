@@ -12,6 +12,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -894,11 +896,17 @@ func (e *Engine) notifyFlushDone() {
 // cold store, freeing its hot DRAM slab chunks and clearing FirstUnflushedLSN.
 // Calling FlushRun on an already-TierCold run is a no-op returning nil.
 func (e *Engine) FlushRun(runID ulid.ULID) error {
+	if err := e.UnhealthyError(); err != nil {
+		return err
+	}
 	hint := uint32(e.index.SprigFor(runID))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
 	if e.closed.Load() {
 		return ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return err
 	}
 	if e.persistencePaused() {
 		return nil
@@ -907,6 +915,9 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 		return ErrColdNotConfigured
 	}
 	_, err := e.flushRunWithOpts(runID, hint, false, 0, 0)
+	if err != nil {
+		e.recordEngineOpError(err)
+	}
 	return err
 }
 
@@ -952,8 +963,8 @@ func (e *Engine) flushRunWithOpts(
 
 		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
-		if e.commitTrackingEnabled.Load() {
-			commitPoint = e.committedLSN.Load()
+		if e.isCommitTracking() {
+			commitPoint = e.CommittedLSN()
 			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
 				return false, nil
@@ -991,7 +1002,7 @@ func (e *Engine) flushRunWithOpts(
 		}
 		coldVer := e.nextColdWriteVer(runID, minColdVer, gen)
 		var flushedLSN uint64
-		if e.wal != nil {
+		if e.hasWAL() {
 			flushedLSN = lastMutLSN
 		}
 
@@ -1026,15 +1037,16 @@ func (e *Engine) flushRunWithOpts(
 		// Ensure this run's flushedLSN is durable in the WAL and the commit
 		// point is durably persisted in wal.ckpt before writing to cold so cold
 		// state never overtakes WAL durability or the persisted commit point.
-		if writeErr == nil && e.wal != nil && flushedLSN > e.shardDurableLSN() {
-			writeErr = e.wal.Flush()
+		if writeErr == nil && e.hasWAL() && flushedLSN > e.shardDurableLSN() {
+			writeErr = e.rt.FlushWAL()
 		}
-		if writeErr == nil && e.wal != nil && commitPoint > 0 {
+		if writeErr == nil && e.hasWAL() && commitPoint > 0 {
 			writeErr = e.persistCommitPointForExternalWrite(min(commitPoint, e.shardDurableLSN()))
 		}
 
 		var newLoc cold.ColdLoc
 		if writeErr == nil {
+			advanceAtomicMax(&e.coldFlushIntentLSN, flushedLSN)
 			if prevTier == TierHot {
 				newLoc, writeErr = e.cold.WriteRun(runData)
 			} else {
@@ -1070,6 +1082,7 @@ func (e *Engine) flushRunWithOpts(
 		}
 
 		e.cold.UnpinBlocks(pinnedIDs)
+		sim.BuggifyYield("record.flush.after_cold_write")
 		if writeErr == nil && flushedLSN > 0 {
 			advanceAtomicMax(&e.coldMaxFlushedLSN, flushedLSN)
 		}
@@ -1173,6 +1186,9 @@ func (e *Engine) flushRunsBatch(
 	if e.persistencePaused() {
 		return 0, nil
 	}
+	if err := e.UnhealthyError(); err != nil {
+		return 0, err
+	}
 	type stagedItem struct {
 		runID      ulid.ULID
 		hint       uint32
@@ -1186,7 +1202,7 @@ func (e *Engine) flushRunsBatch(
 	batchPages := 0
 	flushed := 0
 	var walDurable uint64
-	if e.wal != nil {
+	if e.hasWAL() {
 		walDurable = e.shardDurableLSN()
 	}
 	chunkNeedsWALFlush := false
@@ -1248,8 +1264,8 @@ func (e *Engine) flushRunsBatch(
 			chunkCommitPoint = 0
 		}()
 
-		if chunkNeedsWALFlush && e.wal != nil {
-			if err := e.wal.Flush(); err != nil {
+		if chunkNeedsWALFlush && e.hasWAL() {
+			if err := e.rt.FlushWAL(); err != nil {
 				if cErr := commitRange(batch, nil); cErr != nil {
 					return cErr
 				}
@@ -1257,7 +1273,7 @@ func (e *Engine) flushRunsBatch(
 			}
 			walDurable = e.shardDurableLSN()
 		}
-		if e.wal != nil && chunkCommitPoint > 0 && e.commitTrackingEnabled.Load() {
+		if e.hasWAL() && chunkCommitPoint > 0 && e.isCommitTracking() {
 			if chunkCommitPoint > walDurable {
 				walDurable = e.shardDurableLSN()
 			}
@@ -1269,7 +1285,14 @@ func (e *Engine) flushRunsBatch(
 			}
 		}
 
+		for _, item := range batch {
+			advanceAtomicMax(&e.coldFlushIntentLSN, item.flushedLSN)
+		}
 		locs, writeErr := e.cold.WriteRunsBatch(datas)
+		if writeErr != nil {
+			e.recordEngineOpError(writeErr)
+		}
+		sim.BuggifyYield("record.flush.after_cold_write")
 		if cErr := commitRange(batch, locs); cErr != nil {
 			return cErr
 		}
@@ -1306,8 +1329,8 @@ func (e *Engine) flushRunsBatch(
 
 		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
-		if e.commitTrackingEnabled.Load() {
-			commitPoint = e.committedLSN.Load()
+		if e.isCommitTracking() {
+			commitPoint = e.CommittedLSN()
 			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
 				continue
@@ -1331,7 +1354,7 @@ func (e *Engine) flushRunsBatch(
 		gen := ent.Generation
 		coldVer := e.nextColdWriteVer(runID, 0, gen)
 		var flushedLSN uint64
-		if e.wal != nil {
+		if e.hasWAL() {
 			flushedLSN = lastMutLSN
 		}
 		e.setSlotColdBlockVerLocked(sp, slot, ent, coldVer, hint)
@@ -1370,7 +1393,7 @@ func (e *Engine) flushRunsBatch(
 				return flushed, err
 			}
 		}
-		if e.wal != nil && flushedLSN > walDurable {
+		if e.hasWAL() && flushedLSN > walDurable {
 			walDurable = e.shardDurableLSN()
 			if flushedLSN > walDurable {
 				chunkNeedsWALFlush = true
@@ -1529,10 +1552,10 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.cold == nil || e.walCheckpointBudget <= 0 || e.persistencePaused() {
+	if !e.hasWAL() || e.cold == nil || e.walCheckpointBudget <= 0 || e.persistencePaused() {
 		return 0, nil
 	}
-	wst := e.wal.Stats()
+	wst := e.rt.WALStats()
 	if e.walRetainedBytes(wst) <= e.walCheckpointBudget {
 		return 0, nil
 	}
@@ -1543,11 +1566,11 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 		// shared/local WAL over budget. Shards whose unflushed runs live only
 		// in newer tail segments within budget get cutoffLSN == 0 and exit
 		// without scanning RunIndex or flushing early.
-		cutoffLSN = e.wal.ShardExcessSealedMaxLSN(e.shardID, e.walCheckpointBudget)
+		cutoffLSN = e.rt.WALExcessSealedMaxLSN(e.walCheckpointBudget)
 		if cutoffLSN == 0 {
 			return 0, nil
 		}
-	} else if e.wal.PerShardLSN() && e.wal.ShardRetainedBytes(e.shardID) == 0 {
+	} else if e.rt.WALPerShardLSN() && e.rt.WALRetainedBytes() == 0 {
 		return 0, nil
 	}
 
@@ -1653,15 +1676,30 @@ func (e *Engine) maybeSealIdleColdBlock() error {
 // FlushTombstones persists all buffered cold-delete tombstones to the cold
 // store with Fdatasync and releases their WAL checkpoint pins.
 func (e *Engine) FlushTombstones() error {
+	if err := e.UnhealthyError(); err != nil {
+		return err
+	}
+	if e.rt != nil && !e.persistencePaused() && e.replayActive.Load() == 0 && e.rt.AppliedLSN() < e.rt.CommittedLSN() {
+		if err := e.rt.DrainApply(context.Background()); err != nil && !errors.Is(err, shard.ErrFenced) {
+			return mapRunShardErr(err)
+		}
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if err := e.UnhealthyError(); err != nil {
+		return err
+	}
 	if e.persistencePaused() {
 		return nil
 	}
-	return e.flushColdTombstonesUnlocked(true)
+	err := e.flushColdTombstonesUnlocked(true)
+	if err != nil {
+		e.recordEngineOpError(err)
+	}
+	return err
 }
 
 // flushColdTombstonesUnlocked writes the queued cold tombstones whose WAL
@@ -1678,9 +1716,9 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 		durableLSN uint64
 		hasWAL     bool
 	)
-	if e.wal != nil {
+	if e.hasWAL() {
 		if flushWAL {
-			if err := e.wal.Flush(); err != nil {
+			if err := e.rt.FlushWAL(); err != nil {
 				return err
 			}
 		}
@@ -1707,7 +1745,7 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 	}
 	e.tombMu.Unlock()
 
-	if hasWAL && e.commitTrackingEnabled.Load() && durableLSN > 0 && (len(queuedSnap) > 0 || e.cold.PendingTombstones() > 0) {
+	if hasWAL && e.isCommitTracking() && durableLSN > 0 && (len(queuedSnap) > 0 || e.cold.PendingTombstones() > 0) {
 		if err := e.persistCommitPointForExternalWrite(durableLSN); err != nil {
 			return err
 		}
@@ -1738,10 +1776,16 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 // SealActiveColdBlock seals the active standard cold write-block so it becomes
 // eligible for defragmentation when sparse.
 func (e *Engine) SealActiveColdBlock() error {
+	if err := e.UnhealthyError(); err != nil {
+		return err
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return err
 	}
 	if e.cold == nil {
 		return ErrColdNotConfigured
@@ -1750,12 +1794,19 @@ func (e *Engine) SealActiveColdBlock() error {
 		return nil
 	}
 	if err := e.flushColdTombstonesUnlocked(true); err != nil {
+		e.recordEngineOpError(err)
 		return err
 	}
-	if e.wal != nil {
-		return e.cold.SealActiveBlockUpTo(e.coldTombstoneDurableLSN())
+	var err error
+	if e.hasWAL() {
+		err = e.cold.SealActiveBlockUpTo(e.coldTombstoneDurableLSN())
+	} else {
+		err = e.cold.SealActiveBlock()
 	}
-	return e.cold.SealActiveBlock()
+	if err != nil {
+		e.recordEngineOpError(err)
+	}
+	return err
 }
 
 // tombFlushLoop writes queued cold tombstones in the background, so Delete and
@@ -1797,7 +1848,7 @@ func (e *Engine) tombFlushPass() {
 
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.persistencePaused() || e.fenced.Load() || e.cold == nil || e.cold.Halted() {
+	if e.closed.Load() || e.persistencePaused() || e.isFenced() || e.cold == nil || e.cold.Halted() || e.UnhealthyError() != nil {
 		return
 	}
 	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)
@@ -1821,10 +1872,13 @@ func (e *Engine) tombFlushPass() {
 func (e *Engine) recycleFreedColdBlocks() error {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.persistencePaused() || e.fenced.Load() || e.cold == nil || e.cold.Halted() {
+	if e.closed.Load() || e.persistencePaused() || e.isFenced() || e.cold == nil || e.cold.Halted() || e.UnhealthyError() != nil {
 		return nil
 	}
 	_, err := e.cold.RecycleFreedBlocks()
+	if err != nil {
+		e.recordEngineOpError(err)
+	}
 	return err
 }
 
@@ -1844,7 +1898,7 @@ func (e *Engine) queuedColdTombstone(rc *replayCtx) (bool, error) {
 		return false, nil
 	}
 	if rc != nil && rc.skipTombFlush {
-		if e.commitTrackingEnabled.Load() && rc.lsn > e.committedLSN.Load() {
+		if e.isCommitTracking() && rc.lsn > e.CommittedLSN() {
 			return false, nil
 		}
 		// the flusher starts after WAL replay.  replay locks the WAL, and the
@@ -1876,10 +1930,16 @@ func (e *Engine) waitTombFlushPass() {
 // CAS-updating relocated runs' ColdLoc in RunIndex without holding cold.Store
 // locks across sprig locks.
 func (e *Engine) DefragStep() (cold.DefragResult, error) {
+	if err := e.UnhealthyError(); err != nil {
+		return cold.DefragResult{}, err
+	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return cold.DefragResult{}, ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return cold.DefragResult{}, err
 	}
 	if e.cold == nil {
 		return cold.DefragResult{}, ErrColdNotConfigured
@@ -1926,7 +1986,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			// a crash rolls back a Delete or Migrate whose WAL record is not
 			// durable, and the run then needs its cold records again.
 			delLSN = max(delLSN, e.maxUnpersistedColdDeleteLSN(runID))
-			return e.wal != nil && delLSN > e.coldTombstoneDurableLSN()
+			return e.hasWAL() && delLSN > e.coldTombstoneDurableLSN()
 		},
 		LookupCurrentLoc: func(runID ulid.ULID) (cold.ColdLoc, uint32, bool) {
 			hint := uint32(e.index.SprigFor(runID))
@@ -1988,7 +2048,11 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			return needed
 		},
 	}
-	return e.cold.DefragOneBlock(cb)
+	res, err := e.cold.DefragOneBlock(cb)
+	if err != nil {
+		e.recordEngineOpError(err)
+	}
+	return res, err
 }
 
 // ColdStats returns a point-in-time snapshot of cold store block conservation
@@ -2063,8 +2127,8 @@ func (e *Engine) coldDeleteAwaitingCommitFor(runID ulid.ULID, loc cold.ColdLoc) 
 // runs, inFlightColdDeletes keeps FlushDirtyForSnapshot from sealing a
 // snapshot without these tombstones.
 func (e *Engine) queueCommittedColdDeletesLocked() error {
-	commitTracking := e.commitTrackingEnabled.Load()
-	committed := e.committedLSN.Load()
+	commitTracking := e.isCommitTracking()
+	committed := e.CommittedLSN()
 	type readyDelete struct {
 		runID ulid.ULID
 		del   coldDeleteAwaitingCommit
@@ -2146,6 +2210,13 @@ type runIdemInfo struct {
 func (e *Engine) hasUnpersistedColdDeletes() bool {
 	e.tombMu.Lock()
 	n := len(e.unpersistedColdDeletes)
+	e.tombMu.Unlock()
+	return n > 0
+}
+
+func (e *Engine) hasColdDeletesAwaitingCommit() bool {
+	e.tombMu.Lock()
+	n := len(e.coldDeletesAwaitingCommit)
 	e.tombMu.Unlock()
 	return n > 0
 }
@@ -2341,7 +2412,7 @@ func (e *Engine) canReclaimTombstone(slotIdx uint32, ent *RunIndexEntry) bool {
 
 	// until the Delete commits, this tombstone keeps the WAL from the run's
 	// FirstUnflushedLSN in checkpointLSNUnlocked.
-	if tm.FirstUnflushedLSN > 0 && tm.DeleteLSN > e.committedLSN.Load() {
+	if tm.FirstUnflushedLSN > 0 && tm.DeleteLSN > e.CommittedLSN() {
 		return false
 	}
 
@@ -2555,7 +2626,9 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 			rawMeta, rErr := e.coldReadMetadata(loc)
 			if rErr != nil {
 				if errors.Is(rErr, cold.ErrInvalidColdLoc) {
-					continue
+					if rErr = e.coldLocRetryErr(); rErr == nil {
+						continue
+					}
 				}
 				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, rErr
 			}
@@ -2568,7 +2641,9 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				deferBytes, rErr = e.coldReadDefers(loc)
 				if rErr != nil {
 					if errors.Is(rErr, cold.ErrInvalidColdLoc) {
-						continue
+						if rErr = e.coldLocRetryErr(); rErr == nil {
+							continue
+						}
 					}
 					return nil, NilSlot, nil, InvalidHandle, nil, 0, false, rErr
 				}

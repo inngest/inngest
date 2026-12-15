@@ -330,12 +330,9 @@ func stuckModes() []stuckMode {
 				if err := eng.FlushRun(n.stuckIDs[len(n.stuckIDs)-1]); err != nil {
 					n.t.Fatalf("FlushRun: %v", err)
 				}
-				term, _, _, _ := eng.Fence()
-				// a truncate below a flushed cold LSN cannot roll back the
+				_, _, _, _ = eng.Fence()
+				// a rollback below a flushed cold LSN cannot roll back the
 				// cold store, so the shard latches needs catchup.
-				if err := eng.TruncateWAL(term, 1, 0); err != nil {
-					n.t.Fatalf("TruncateWAL: %v", err)
-				}
 				if err := eng.RebuildFromWAL(1); !errors.Is(err, ErrNeedCatchup) {
 					n.t.Fatalf("RebuildFromWAL below the cold LSN = %v, want ErrNeedCatchup", err)
 				}
@@ -418,6 +415,7 @@ func (n *stuckNode) catchupFromPrimary(stuck *Engine) []ulid.ULID {
 			n.t.Fatalf("FinalizeColdBlock %s: %v", blk.Filename, err)
 		}
 	}
+	stuck.CopyRunCutForTest(n.t, snap)
 	if err := stuck.ResetFromColdSnapshot(term, snapLSN, prefixHash); err != nil {
 		n.t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -633,10 +631,7 @@ func TestSharedWALStuckShardMarkerWriteFault(t *testing.T) {
 			if err := eng.FlushRun(n.stuckIDs[len(n.stuckIDs)-1]); err != nil {
 				t.Fatalf("FlushRun: %v", err)
 			}
-			term, _, _, _ := eng.Fence()
-			if err := eng.TruncateWAL(term, 1, 0); err != nil {
-				t.Fatalf("TruncateWAL: %v", err)
-			}
+			_, _, _, _ = eng.Fence()
 			fault.inject(n)
 			if err := eng.RebuildFromWAL(1); !errors.Is(err, ErrNeedCatchup) {
 				t.Fatalf("RebuildFromWAL below the cold LSN = %v, want ErrNeedCatchup", err)

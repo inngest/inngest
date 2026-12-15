@@ -1,0 +1,531 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"hash/crc32"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+// CopyRunCutForTest copies the run.cut file of snap into e, as catchup does
+// with the SnapshotFamilyAux file.
+func (e *Engine) CopyRunCutForTest(t testing.TB, snap *CatchupSnapshot) {
+	t.Helper()
+	if err := e.WriteRunCutChunk(0, snap.Cut); err != nil {
+		t.Fatalf("WriteRunCutChunk: %v", err)
+	}
+	if err := e.FinalizeRunCut(snap.CutChecksum); err != nil {
+		t.Fatalf("FinalizeRunCut: %v", err)
+	}
+}
+
+// WriteRunCutForTest writes run.cut for an install that does not come from a
+// snapshot pin.  the block count is the number of block files in the cold
+// directory of e.
+func (e *Engine) WriteRunCutForTest(t testing.TB, snapLSN, maxFlushedLSN uint64) {
+	t.Helper()
+	n, err := countColdBlockFiles(e.coldFS)
+	if err != nil {
+		t.Fatalf("count cold block files: %v", err)
+	}
+	cut := encodeRunSnapshotCut(runSnapshotCut{
+		ShardID:       e.shardID,
+		SnapLSN:       snapLSN,
+		MaxFlushedLSN: maxFlushedLSN,
+		BlockCount:    uint32(n),
+	})
+	if err := e.WriteRunCutChunk(0, cut); err != nil {
+		t.Fatalf("WriteRunCutChunk: %v", err)
+	}
+	if err := e.FinalizeRunCut(crc32cForTest(cut)); err != nil {
+		t.Fatalf("FinalizeRunCut: %v", err)
+	}
+}
+
+func crc32cForTest(b []byte) uint32 {
+	return crc32.Checksum(b, runSnapCRC32Table)
+}
+
+func copySimFSForCutTest(t *testing.T, src *sim.SimFS, seed uint64, skip func(string) bool) *sim.SimFS {
+	t.Helper()
+	dst := sim.NewSimFS(sim.NewRand(seed))
+	for name, data := range src.DurableSnapshot() {
+		if strings.HasSuffix(name, ".lock") || (skip != nil && skip(name)) {
+			continue
+		}
+		f, err := dst.Open(name)
+		require.NoError(t, err)
+		_, err = f.Pwrite(data, 0)
+		require.NoError(t, err)
+		require.NoError(t, f.Fdatasync())
+		require.NoError(t, f.Close())
+	}
+	require.NoError(t, dst.SyncDir())
+	return dst
+}
+
+// newCutTestEngine opens a run engine with its own WAL and the given cold
+// directory.
+func newCutTestEngine(t *testing.T, clk *sim.SimClock, shardID uint32, walFS, coldFS *sim.SimFS) *Engine {
+	t.Helper()
+	eng, err := New(
+		WithShardID(shardID),
+		WithClock(clk),
+		WithWALStore(walFS),
+		WithColdStore(coldFS),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(4<<20),
+	)
+	require.NoError(t, err)
+	return eng
+}
+
+// copyColdBlocksForCutTest copies every block file of src into the cold
+// directory of dst through the install API.  it does not copy run.cut.
+func copyColdBlocksForCutTest(t *testing.T, srcCold *sim.SimFS, dst *Engine) {
+	t.Helper()
+	for name, data := range srcCold.DurableSnapshot() {
+		if !strings.HasPrefix(name, "blk-") || !strings.HasSuffix(name, ".dat") {
+			continue
+		}
+		require.NoError(t, dst.WriteColdBlockChunk(name, 0, data))
+		require.NoError(t, dst.FinalizeColdBlock(name))
+	}
+}
+
+// writeFlushedRunsForCutTest writes and flushes one run for each seed into a
+// new engine and returns its cold directory.  run i has flushed LSN i+1.
+func writeFlushedRunsForCutTest(t *testing.T, clk *sim.SimClock, shardID uint32, seeds []uint64) *sim.SimFS {
+	t.Helper()
+	ctx := context.Background()
+	coldFS := sim.NewSimFS(sim.NewRand(seeds[0] + 1))
+	a := newCutTestEngine(t, clk, shardID, sim.NewSimFS(sim.NewRand(seeds[0]+2)), coldFS)
+	for _, s := range seeds {
+		id := makeFenceTestRunID(s)
+		_, err := a.CreateRecord(ctx, makeFenceTestCreateState(id, "k"))
+		require.NoError(t, err)
+		require.NoError(t, a.FlushRun(id))
+	}
+	require.NoError(t, a.SealActiveColdBlock())
+	require.Equal(t, uint64(len(seeds)), a.DurableLSN())
+	require.NoError(t, a.Close())
+	return coldFS
+}
+
+// cold blocks with runs flushed at LSN 1..3 are installed for snapLSN 1.  the
+// install must fail without run.cut, and with a run.cut whose max flushed LSN
+// is under the flushed LSN of a block.  otherwise the follower keeps runs that
+// replay does not expect, from a different cut.
+func TestRunInstallRejectsColdBlocksOutsideCutFile(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
+	const shardID = 99
+	srcCold := writeFlushedRunsForCutTest(t, clk, shardID, []uint64{99001, 99002, 99003})
+
+	cases := []struct {
+		name    string
+		cut     func(t *testing.T, b *Engine)
+		wantErr bool
+	}{
+		{
+			name:    "missing",
+			cut:     func(*testing.T, *Engine) {},
+			wantErr: true,
+		},
+		{
+			name: "max_flushed_under_blocks",
+			cut: func(t *testing.T, b *Engine) {
+				b.WriteRunCutForTest(t, 1, 1)
+			},
+			wantErr: true,
+		},
+		{
+			name: "wrong_snap_lsn",
+			cut: func(t *testing.T, b *Engine) {
+				b.WriteRunCutForTest(t, 2, 3)
+			},
+			wantErr: true,
+		},
+		{
+			name: "wrong_block_count",
+			cut: func(t *testing.T, b *Engine) {
+				cut := encodeRunSnapshotCut(runSnapshotCut{
+					ShardID:       shardID,
+					SnapLSN:       1,
+					MaxFlushedLSN: 3,
+					BlockCount:    7,
+				})
+				require.NoError(t, b.WriteRunCutChunk(0, cut))
+				require.NoError(t, b.FinalizeRunCut(crc32cForTest(cut)))
+			},
+			wantErr: true,
+		},
+		{
+			name: "other_shard",
+			cut: func(t *testing.T, b *Engine) {
+				n, err := countColdBlockFiles(b.coldFS)
+				require.NoError(t, err)
+				cut := encodeRunSnapshotCut(runSnapshotCut{
+					ShardID:       shardID + 1,
+					SnapLSN:       1,
+					MaxFlushedLSN: 3,
+					BlockCount:    uint32(n),
+				})
+				require.NoError(t, b.WriteRunCutChunk(0, cut))
+				require.NoError(t, b.FinalizeRunCut(crc32cForTest(cut)))
+			},
+			wantErr: true,
+		},
+		{
+			name: "covers_blocks",
+			cut: func(t *testing.T, b *Engine) {
+				b.WriteRunCutForTest(t, 1, 3)
+			},
+			wantErr: false,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCutTestEngine(t, clk, shardID, sim.NewSimFS(sim.NewRand(9903+uint64(i))), sim.NewSimFS(sim.NewRand(9950+uint64(i))))
+			defer func() { _ = b.Close() }()
+			_, _, _, err := b.Fence()
+			require.NoError(t, err)
+			require.NoError(t, b.WipeColdAndAuxForInstall())
+			copyColdBlocksForCutTest(t, srcCold, b)
+			tc.cut(t, b)
+			err = b.ResetFromColdSnapshot(2, 1, 0x1234)
+			if !tc.wantErr {
+				require.NoError(t, err)
+				ok, _ := b.RecordExists(ctx, makeFenceTestRunID(99003))
+				require.True(t, ok)
+				return
+			}
+			require.Error(t, err)
+			require.True(t, b.NeedsCatchup())
+			ok, _ := b.RecordExists(ctx, makeFenceTestRunID(99003))
+			require.False(t, ok, "run flushed above the cut is readable after a rejected install")
+		})
+	}
+}
+
+// an empty snapshot at a high LSN installs only with a run.cut for that LSN.
+// a restart after the install keeps the shard and its durable LSN.
+func TestRunEmptyInstallAtHighLSNNeedsCutFile(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
+	const snapLSN = 1_000_000
+	cases := []struct {
+		name    string
+		cut     func(t *testing.T, e *Engine)
+		wantErr bool
+	}{
+		{
+			name:    "missing",
+			cut:     func(*testing.T, *Engine) {},
+			wantErr: true,
+		},
+		{
+			name: "previous_lsn",
+			cut: func(t *testing.T, e *Engine) {
+				e.WriteRunCutForTest(t, snapLSN-1, 0)
+			},
+			wantErr: true,
+		},
+		{
+			name: "exact",
+			cut: func(t *testing.T, e *Engine) {
+				e.WriteRunCutForTest(t, snapLSN, 0)
+			},
+			wantErr: false,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			walFS := sim.NewSimFS(sim.NewRand(7100 + uint64(i)))
+			coldFS := sim.NewSimFS(sim.NewRand(7200 + uint64(i)))
+			e := newCutTestEngine(t, clk, 71, walFS, coldFS)
+			_, _, _, err := e.Fence()
+			require.NoError(t, err)
+			require.NoError(t, e.WipeColdAndAuxForInstall())
+			tc.cut(t, e)
+			err = e.ResetFromColdSnapshot(1, snapLSN, 0x7100)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.True(t, e.NeedsCatchup())
+				require.NoError(t, e.Close())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, e.Close())
+
+			re := newCutTestEngine(t, clk, 71, walFS, coldFS)
+			defer func() { _ = re.Close() }()
+			require.False(t, re.NeedsCatchup())
+			require.Equal(t, uint64(snapLSN), re.DurableLSN())
+		})
+	}
+}
+
+// shard 0 at snapLSN 0 is the case where a zero run.cut matches every other
+// field.  only the presence check rejects an install with no run.cut.
+func TestRunEmptyInstallAtLSNZeroNeedsCutFile(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
+	e := newCutTestEngine(t, clk, 0, sim.NewSimFS(sim.NewRand(7401)), sim.NewSimFS(sim.NewRand(7402)))
+	defer func() { _ = e.Close() }()
+	_, _, _, err := e.Fence()
+	require.NoError(t, err)
+	require.NoError(t, e.WipeColdAndAuxForInstall())
+	require.Error(t, e.ResetFromColdSnapshot(1, 0, 0))
+	require.True(t, e.NeedsCatchup())
+
+	require.NoError(t, e.WipeColdAndAuxForInstall())
+	e.WriteRunCutForTest(t, 0, 0)
+	require.NoError(t, e.ResetFromColdSnapshot(1, 0, 0))
+	require.False(t, e.NeedsCatchup())
+
+	// the wipe of the next install deletes the run.cut of this install.
+	_, _, _, err = e.Fence()
+	require.NoError(t, err)
+	require.NoError(t, e.WipeColdAndAuxForInstall())
+	require.Error(t, e.ResetFromColdSnapshot(1, 0, 0))
+	require.True(t, e.NeedsCatchup())
+}
+
+// runWALLossAfterInstallForTest installs an empty snapshot at LSN 5 with the
+// given run.cut, writes four runs, and flushes them to cold.  it then reopens
+// the shard with a copy of the WAL taken after the first two runs.  the cold
+// files contain runs at LSN 8 and 9, which the reopened WAL does not contain.
+func runWALLossAfterInstallForTest(t *testing.T, seed uint64, cut func(t *testing.T, e *Engine), afterClose func(coldFS *sim.SimFS)) (*Engine, []uint64) {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_800_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	coldFS := sim.NewSimFS(sim.NewRand(seed + 1))
+
+	eng := newCutTestEngine(t, clk, 61, walFS, coldFS)
+	_, _, _, err := eng.Fence()
+	require.NoError(t, err)
+	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	const snapLSN = 5
+	cut(t, eng)
+	require.NoError(t, eng.ResetFromColdSnapshot(1, snapLSN, 0x6101))
+	require.False(t, eng.NeedsCatchup())
+	eng.Unfence(1)
+
+	runs := []uint64{6100, 6101, 6102, 6103}
+	for _, s := range runs[:2] {
+		_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(makeFenceTestRunID(s), "w"))
+		require.NoError(t, err)
+	}
+	walDur := eng.DurableLSN()
+	require.Equal(t, uint64(snapLSN+2), walDur)
+	lostWAL := copySimFSForCutTest(t, walFS, seed+2, nil)
+
+	for _, s := range runs[2:] {
+		_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(makeFenceTestRunID(s), "w"))
+		require.NoError(t, err)
+	}
+	for _, s := range runs {
+		require.NoError(t, eng.FlushRun(makeFenceTestRunID(s)))
+	}
+	require.NoError(t, eng.SealActiveColdBlock())
+	require.Greater(t, eng.coldMaxFlushedLSN.Load(), walDur)
+	require.NoError(t, eng.Close())
+	if afterClose != nil {
+		afterClose(coldFS)
+	}
+
+	reopened, err := New(
+		WithShardID(61),
+		WithClock(clk),
+		WithWALStore(lostWAL),
+		WithColdStore(coldFS),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(4<<20),
+	)
+	require.NoError(t, err)
+	return reopened, runs
+}
+
+// a node installs a snapshot, takes writes, and flushes runs to cold.  then
+// its WAL loses records that the cold files already contain.  the RecShardReset
+// record from the install is still in the WAL.  startup must quarantine the
+// cold files, because they are above the max flushed LSN in run.cut and the
+// WAL can no longer replay the history they contain.
+func TestRunWALLossAfterInstallQuarantinesColdAheadOfWAL(t *testing.T) {
+	ctx := context.Background()
+	reopened, runs := runWALLossAfterInstallForTest(t, 6101, func(t *testing.T, e *Engine) {
+		e.WriteRunCutForTest(t, 5, 0)
+	}, nil)
+	defer func() { _ = reopened.Close() }()
+	ok, _ := reopened.RecordExists(ctx, makeFenceTestRunID(runs[3]))
+	require.True(t, reopened.NeedsCatchup(), "cold files ahead of the WAL were kept")
+	require.False(t, ok)
+}
+
+// run.cut bounds the cold data that startup keeps above the WAL after an
+// install.  a damaged or missing run.cut quarantines the shard.  a valid
+// run.cut that covers the local flushes keeps them, which is the known
+// limitation at runShardAdapter.MaxPersistedLSN.
+func TestRunWALLossAfterInstallCutFileBoundsCap(t *testing.T) {
+	ctx := context.Background()
+	coverAll := func(t *testing.T, e *Engine) {
+		e.WriteRunCutForTest(t, 5, 100)
+	}
+	cases := []struct {
+		name           string
+		afterClose     func(coldFS *sim.SimFS)
+		wantQuarantine bool
+	}{
+		{
+			name: "damaged",
+			afterClose: func(coldFS *sim.SimFS) {
+				f, err := coldFS.Open(runCutFileName)
+				require.NoError(t, err)
+				_, err = f.Pwrite([]byte{0xff}, 12)
+				require.NoError(t, err)
+				require.NoError(t, f.Fdatasync())
+				require.NoError(t, f.Close())
+			},
+			wantQuarantine: true,
+		},
+		{
+			name: "missing",
+			afterClose: func(coldFS *sim.SimFS) {
+				require.NoError(t, coldFS.Remove(runCutFileName))
+				require.NoError(t, coldFS.SyncDir())
+			},
+			wantQuarantine: true,
+		},
+		{
+			name: "other_snap_lsn",
+			afterClose: func(coldFS *sim.SimFS) {
+				cut := encodeRunSnapshotCut(runSnapshotCut{
+					ShardID:       61,
+					SnapLSN:       4,
+					MaxFlushedLSN: 100,
+				})
+				f, err := coldFS.Open(runCutFileName)
+				require.NoError(t, err)
+				_, err = f.Pwrite(cut, 0)
+				require.NoError(t, err)
+				require.NoError(t, f.Fdatasync())
+				require.NoError(t, f.Close())
+			},
+			wantQuarantine: true,
+		},
+		{
+			name:           "valid_covers_flushes",
+			wantQuarantine: false,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reopened, runs := runWALLossAfterInstallForTest(t, 6200+uint64(i)*10, coverAll, tc.afterClose)
+			defer func() { _ = reopened.Close() }()
+			require.Equal(t, tc.wantQuarantine, reopened.NeedsCatchup())
+			ok, _ := reopened.RecordExists(ctx, makeFenceTestRunID(runs[3]))
+			require.Equal(t, !tc.wantQuarantine, ok)
+		})
+	}
+}
+
+// a run flush can write its block before the pin and advance
+// coldMaxFlushedLSN after the pin.  run.cut must still cover that run, or the
+// follower rejects the snapshot and catchup never completes.
+func TestRunSnapshotCutCoversFlushInProgressAtPin(t *testing.T) {
+	cases := []struct {
+		name  string
+		flush func(e *Engine, id ulid.ULID) error
+	}{
+		{
+			name: "single",
+			flush: func(e *Engine, id ulid.ULID) error {
+				return e.FlushRun(id)
+			},
+		},
+		{
+			name: "batch",
+			flush: func(e *Engine, _ ulid.ULID) error {
+				_, err := e.DrainBufferedHotRuns(context.Background(), nil)
+				return err
+			},
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
+			seed := 7300 + uint64(i)*10
+			prim := newCutTestEngine(t, clk, 72, sim.NewSimFS(sim.NewRand(seed+1)), sim.NewSimFS(sim.NewRand(seed+2)))
+			defer func() { _ = prim.Close() }()
+			ids := []ulid.ULID{makeFenceTestRunID(seed), makeFenceTestRunID(seed + 1)}
+			_, err := prim.CreateRecord(ctx, makeFenceTestCreateState(ids[0], "p"))
+			require.NoError(t, err)
+			require.NoError(t, prim.FlushRun(ids[0]))
+			_, err = prim.CreateRecord(ctx, makeFenceTestCreateState(ids[1], "p"))
+			require.NoError(t, err)
+			snapLSN := prim.DurableLSN()
+
+			var (
+				once sync.Once
+				snap *CatchupSnapshot
+				pErr error
+			)
+			sim.SetPointHook(func(point string) {
+				if point != "record.flush.after_cold_write" {
+					return
+				}
+				once.Do(func() {
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						snap, pErr = prim.PinCatchupSnapshotUpTo(snapLSN)
+					}()
+					<-done
+				})
+			})
+			err = tc.flush(prim, ids[1])
+			sim.SetPointHook(nil)
+			require.NoError(t, err)
+			require.NoError(t, pErr)
+			require.NotNil(t, snap)
+			defer snap.Unpin()
+			cut, err := decodeRunSnapshotCut(snap.Cut)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, cut.MaxFlushedLSN, uint64(2), "run.cut misses a run flushed before the pin")
+
+			foll := newCutTestEngine(t, clk, 72, sim.NewSimFS(sim.NewRand(seed+3)), sim.NewSimFS(sim.NewRand(seed+4)))
+			defer func() { _ = foll.Close() }()
+			_, _, _, err = foll.Fence()
+			require.NoError(t, err)
+			require.NoError(t, foll.WipeColdAndAuxForInstall())
+			for _, blk := range snap.ColdBlocks {
+				buf := make([]byte, blk.Size)
+				var off int64
+				for off < blk.Size {
+					n, rErr := prim.ReadSnapshotChunkForPin(snap.PinID, blk.Filename, off, buf[off:])
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						require.NoError(t, rErr)
+					}
+					if n == 0 {
+						break
+					}
+					off += int64(n)
+				}
+				require.NoError(t, foll.WriteColdBlockChunk(blk.Filename, 0, buf[:off]))
+				require.NoError(t, foll.FinalizeColdBlockWithChecksum(blk.Filename, snap.Checksums[blk.Filename]))
+			}
+			foll.CopyRunCutForTest(t, snap)
+			_, _, _, prefixHash := prim.WALState()
+			require.NoError(t, foll.ResetFromColdSnapshot(1, snapLSN, prefixHash))
+		})
+	}
+}

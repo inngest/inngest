@@ -613,12 +613,10 @@ func TestRunIndexSharedBudgetSoftWatermarkAndHardCap(t *testing.T) {
 		// 5. ApplyReplicated (replication path) MUST succeed under soft pressure!
 		seq++
 		repID := makeDeterministicULID(seq)
-		repRec, err := makeReplicatedCreateWALRecord(engines[1], repID, 1)
+		repRec, err := makeReplicatedCreateWALRecord(engines[1], repID, engines[1].WALStats().DurableLSN+1)
 		if err != nil {
 			t.Fatalf("makeReplicatedCreateWALRecord: %v", err)
 		}
-		// Advance LSN beyond engine 1's current durable LSN.
-		repRec.LSN = engines[1].WALStats().DurableLSN + 1
 		if err := engines[1].ApplyReplicated([]wal.Record{repRec}); err != nil {
 			t.Fatalf("ApplyReplicated under soft pressure: %v", err)
 		}
@@ -808,12 +806,15 @@ func makeReplicatedCreateWALRecord(eng *Engine, id ulid.ULID, lsn uint64) (wal.R
 	if err != nil {
 		return wal.Record{}, err
 	}
+	term := eng.Term()
+	_, _, _, prevHash := eng.WALState()
 	return wal.Record{
-		LSN:     lsn,
-		Term:    eng.Term(),
-		ShardID: eng.shardID,
-		Type:    wal.RecCreateRun,
-		Payload: payload,
+		LSN:        lsn,
+		Term:       term,
+		ShardID:    eng.shardID,
+		Type:       wal.RecRunOp,
+		PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecRunOp, payload),
+		Payload:    payload,
 	}, nil
 }
 
@@ -1018,15 +1019,15 @@ func TestShrinkIdleSprigsCompactionAndHysteresis(t *testing.T) {
 // checkpointLSNFullScanOracle computes the exact brute-force full-scan
 // equivalent of checkpointLSNUnlocked for equivalence testing.
 func checkpointLSNFullScanOracle(e *Engine) uint64 {
-	if e.wal == nil {
+	if !e.hasWAL() {
 		return 0
 	}
 	snapshotLSN := e.shardDurableLSN()
-	if applied := e.appliedLSN.Load(); applied < snapshotLSN {
+	if applied := e.AppliedLSN(); applied < snapshotLSN {
 		snapshotLSN = applied
 	}
-	if e.commitTrackingEnabled.Load() {
-		if committed := e.committedLSN.Load(); committed < snapshotLSN {
+	if e.isCommitTracking() {
+		if committed := e.CommittedLSN(); committed < snapshotLSN {
 			snapshotLSN = committed
 		}
 	}

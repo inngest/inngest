@@ -112,13 +112,13 @@ func (h *crashEnv) makeColdOnly(ids ...ulid.ULID) {
 	if err := h.eng.SealActiveColdBlock(); err != nil {
 		h.t.Fatalf("SealActiveColdBlock: %v", err)
 	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
+	if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 		h.t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if _, err := h.eng.ReclaimWAL(0); err != nil {
 		h.t.Fatalf("ReclaimWAL: %v", err)
 	}
-	if got, want := h.eng.wal.OldestRetainedLSN(), h.eng.wal.LastLSN(); got <= want {
+	if got, want := h.eng.rt.WAL().OldestRetainedLSN(), h.eng.rt.WAL().LastLSN(); got <= want {
 		h.t.Fatalf("OldestRetainedLSN=%d, want above LastLSN=%d", got, want)
 	}
 }
@@ -150,7 +150,7 @@ func TestTermSurvivesReclaimAndReopen(t *testing.T) {
 		if _, err := h.eng.AppendTermBarrier(term); !errors.Is(err, wal.ErrInvalidTermBarrier) {
 			t.Fatalf("AppendTermBarrier(%d) err = %v, want ErrInvalidTermBarrier", term, err)
 		}
-		if got := h.eng.term.Load(); got != 5 {
+		if got := h.eng.Term(); got != 5 {
 			t.Fatalf("term after rejected barrier %d = %d, want 5", term, got)
 		}
 	}
@@ -162,7 +162,7 @@ func TestTermSurvivesReclaimAndReopen(t *testing.T) {
 	}
 
 	h.open()
-	if got := h.eng.term.Load(); got != 5 {
+	if got := h.eng.Term(); got != 5 {
 		t.Fatalf("term after reopen = %d, want 5", got)
 	}
 	r3 := h.newID()
@@ -172,7 +172,7 @@ func TestTermSurvivesReclaimAndReopen(t *testing.T) {
 	}
 	h.crashAndReopen()
 	defer func() { _ = h.eng.Close() }()
-	if got := h.eng.term.Load(); got != 6 {
+	if got := h.eng.Term(); got != 6 {
 		t.Fatalf("term after crash = %d, want 6", got)
 	}
 	for _, id := range []ulid.ULID{r1, r2, r3} {
@@ -462,7 +462,7 @@ func TestDeleteLeavesTombstoneFlushToFlusher(t *testing.T) {
 		h.clock.Advance(coldTombFlushInterval)
 		time.Sleep(time.Millisecond)
 	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
+	if err := h.eng.rt.WAL().SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
 	if _, err := h.eng.ReclaimWAL(0); err != nil {

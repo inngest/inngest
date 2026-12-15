@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -328,7 +329,7 @@ type SlabAllocator struct {
 	poisonOnFree bool
 	closed       atomic.Bool
 
-	centralMu        sync.Mutex
+	centralMu        lockrank.Mutex[lockrank.RunSlab]
 	freeSlabHead     int32
 	freeSlabTail     int32
 	freeSlabCount    int

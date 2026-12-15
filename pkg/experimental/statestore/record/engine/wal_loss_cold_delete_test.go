@@ -75,6 +75,7 @@ func TestWALLostNeedsCatchupSurvivesRestarts(t *testing.T) {
 	if err := m.eng.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
 	}
+	m.eng.WriteRunCutForTest(t, 0, 0)
 	if err := m.eng.ResetFromColdSnapshot(1, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
@@ -417,7 +418,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 		// so finishWAL wraps it in ErrMutationOutcomeUnknown without committing.
 		quorumErr := errors.New("quorum timeout")
 		m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
-			if rec.Type == wal.RecDeleteRun {
+			if runWALOpOf(rec) == runWALOpDeleteRun {
 				return quorumErr
 			}
 			m.eng.SetCommittedLSN(rec.LSN)
@@ -471,7 +472,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 
 		quorumErr := errors.New("quorum timeout")
 		m.eng.SetReplicationHook(fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
-			if rec.Type == wal.RecMigrateRun {
+			if runWALOpOf(rec) == runWALOpMigrateRun {
 				return quorumErr
 			}
 			m.eng.SetCommittedLSN(rec.LSN)
@@ -542,15 +543,20 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 					t.Fatalf("expected cold run, found=%v loc=%x", found, uint64(oldLoc))
 				}
 
-				// Halt the cold store via an injected sync error on
-				// SealActiveColdBlock so DeleteRunWithLSN returns ErrColdHalted.
-				m.coldFS.InjectSyncError(sim.ErrInjectedIO, 1)
-				if err := m.eng.SealActiveColdBlock(); err == nil {
-					t.Fatalf("expected SealActiveColdBlock to fail under InjectSyncError")
-				}
-				if !m.eng.cold.Halted() {
-					t.Fatalf("expected cold store to be halted")
-				}
+				// Halt the cold store right after WAL durability + commit inside
+				// the replication hook so the write passes healthy entry checks
+				// and hits cold.ErrColdHalted specifically inside DeleteRunWithLSN.
+				m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
+					if err := waitLocal(); err != nil {
+						return err
+					}
+					m.eng.SetCommittedLSN(rec.LSN)
+					m.coldFS.InjectSyncError(sim.ErrInjectedIO, 1)
+					if err := m.eng.cold.SealActiveBlock(); err == nil {
+						t.Errorf("expected cold SealActiveBlock to fail under InjectSyncError")
+					}
+					return nil
+				}))
 
 				var opErr error
 				if isMigrate {
@@ -563,11 +569,17 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				if !errors.Is(opErr, cold.ErrColdHalted) {
 					t.Fatalf("%s err = %v, want cold.ErrColdHalted", name, opErr)
 				}
+				if !m.eng.cold.Halted() {
+					t.Fatalf("expected cold store to be halted")
+				}
+				if !errors.Is(m.eng.UnhealthyError(), cold.ErrColdHalted) {
+					t.Fatalf("expected UnhealthyError to latch cold.ErrColdHalted, got %v", m.eng.UnhealthyError())
+				}
 				_, opLSN, _, _ := m.eng.WALState()
 
 				// The WAL pin and deferred cold delete must stay retained so
-				// recovery/retry queues the tombstone instead of stranding
-				// coldTombPending or dropping the tombstone.
+				// recovery replays the committed delete/migrate cleanly instead
+				// of stranding coldTombPending or dropping the tombstone.
 				if got := m.eng.unpersistedColdDeleteLSN(id); got != opLSN {
 					t.Fatalf("unpersistedColdDeleteLSN = %d, want %d", got, opLSN)
 				}
@@ -575,19 +587,15 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 					t.Fatalf("expected failed DeleteRunWithLSN to retain entry in coldDeletesAwaitingCommit")
 				}
 
-				// Swap in a freshly reopened healthy cold store on the same
-				// coldFS to simulate recovery of the transient error and verify
-				// ReclaimWAL retries queueCommittedColdDeletesLocked cleanly.
-				oldCold := m.eng.cold
-				_ = oldCold.Close()
-				reopenedCold, err := cold.Open(m.coldFS,
-					cold.WithSyncIO(true),
-					cold.WithDurableLSN(m.eng.coldTombstoneDurableLSN),
-				)
-				if err != nil {
-					t.Fatalf("reopen cold store: %v", err)
+				// Persist commit point and restart cleanly on healthy disk to
+				// verify recovery + ReclaimWAL flushes the retained cold delete.
+				if err := m.eng.rt.WAL().PersistCommittedLSN(m.eng.shardID, opLSN); err != nil {
+					t.Fatalf("PersistCommittedLSN: %v", err)
 				}
-				m.eng.cold = reopenedCold
+				termBefore, _, _, _ := m.eng.WALState()
+				m.restart(t)
+				m.eng.SetCommittedLSN(opLSN)
+				m.eng.Unfence(termBefore)
 
 				if isMigrate {
 					if err := m.eng.FlushRun(id); err != nil {
@@ -604,7 +612,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 					t.Fatalf("CheckpointLSN = %d, want > opLSN %d", cp, opLSN)
 				}
 				if m.eng.cold.MaxTombstoneGen(id) == 0 {
-					t.Fatalf("expected cold tombstone after retry")
+					t.Fatalf("expected cold tombstone after recovery")
 				}
 			})
 		}
@@ -639,7 +647,7 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 	delStaged := make(chan uint64, 1)
 	delResume := make(chan struct{})
 	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
-		if rec.Type == wal.RecDeleteRun {
+		if runWALOpOf(rec) == runWALOpDeleteRun {
 			delStaged <- rec.LSN
 			<-delResume
 			// Return an ambiguous error BEFORE waitLocal() so delLSN >
@@ -660,18 +668,15 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 	}()
 	delLSN := <-delStaged
 
-	// Commit delLSN while Delete is still paused in finishWAL, then start
-	// FlushDirtyForSnapshot(delLSN). It passes its first
-	// queueCommittedColdDeletesLocked (empty) and blocks waiting on
-	// inFlightColdDeletes == 1.
-	m.eng.SetCommittedLSN(delLSN)
+	// Start FlushDirtyForSnapshot(delLSN) while Delete is paused in finishWAL
+	// (before waitLocal), so FlushDirtyForSnapshot blocks until Delete defers
+	// and WAL durability/commit catches up to delLSN.
 	snapDone := make(chan error, 1)
 	go func() {
 		snapDone <- m.eng.FlushDirtyForSnapshot(ctx, delLSN, 0)
 	}()
 
-	// Verify FlushDirtyForSnapshot blocks inside the inFlightColdDeletes wait
-	// loop (past its first queueCommittedColdDeletesLocked call).
+	// Verify FlushDirtyForSnapshot blocks before in-flight Delete finishes.
 	select {
 	case err := <-snapDone:
 		close(delResume)
@@ -679,12 +684,17 @@ func TestFlushDirtyForSnapshotQueuesDeferredColdDeleteAfterWait(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	// Let Delete defer its cold delete and decrement inFlightColdDeletes -> 0,
-	// waking FlushDirtyForSnapshot.
+	// Let Delete defer its cold delete (delLSN > shardDurableLSN()) and
+	// decrement inFlightColdDeletes -> 0, then flush WAL and commit delLSN so
+	// FlushDirtyForSnapshot queues and flushes the deferred cold tombstone.
 	close(delResume)
 	if err := <-delDone; !errors.Is(err, ErrMutationOutcomeUnknown) {
 		t.Fatalf("Delete err = %v, want ErrMutationOutcomeUnknown", err)
 	}
+	if err := m.eng.FlushWAL(); err != nil {
+		t.Fatalf("FlushWAL: %v", err)
+	}
+	m.eng.SetCommittedLSN(delLSN)
 	if err := <-snapDone; err != nil {
 		t.Fatalf("FlushDirtyForSnapshot(%d): %v", delLSN, err)
 	}
@@ -756,7 +766,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	var holdTargetDel atomic.Bool
 	holdTargetDel.Store(true)
 	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
-		if rec.Type == wal.RecDeleteRun && holdTargetDel.CompareAndSwap(true, false) {
+		if runWALOpOf(rec) == runWALOpDeleteRun && holdTargetDel.CompareAndSwap(true, false) {
 			delStaged <- rec.LSN
 			<-delResume
 			if err := waitLocal(); err != nil {
