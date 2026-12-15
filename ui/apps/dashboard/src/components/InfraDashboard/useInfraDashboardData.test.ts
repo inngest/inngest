@@ -59,7 +59,6 @@ it('only requests permitted overview panels and drops the full cache when access
     'functions:read:list',
     'functions:read:get',
     'apps:read:list',
-    'apps:read:get',
   );
   rerender();
   expect(queries.has('InfraDashboardEventsCount')).toBe(true);

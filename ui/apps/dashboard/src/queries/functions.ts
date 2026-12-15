@@ -165,6 +165,7 @@ const GetFunctionDocument = graphql(`
         slug
         isPaused
         isArchived
+        appExternalID @skip(if: $includeApp)
         app @include(if: $includeApp) {
           externalID
           name

@@ -11,14 +11,10 @@ export const Route = createFileRoute(
 function FunctionRunsComponent() {
   const { slug } = Route.useParams();
   const can = usePermissions();
-  if (
-    !can('runs:read:list') ||
-    !can('apps:read:get') ||
-    !can('apps:read:get_sync')
-  ) {
+  if (!can('runs:read:list')) {
     return (
       <div className="text-subtle p-5 text-sm">
-        You need access to runs and apps to see this function’s runs.
+        You need access to runs to see this function’s runs.
       </div>
     );
   }

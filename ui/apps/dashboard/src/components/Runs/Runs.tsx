@@ -70,6 +70,9 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
     pause: scope !== 'fn',
   });
 
+  const workflow = functionData?.workspace.workflow;
+  const functionAppID =
+    workflow?.app?.externalID ?? workflow?.appExternalID ?? undefined;
   const can = usePermissions();
   const canListApps = can('apps:read:list');
   const [appsRes, appsRefetch] = useQuery({
@@ -123,7 +126,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
       celQuery: search,
       isDeferred: excludeDeferred ? false : null,
       environmentSlug: environment.slug,
-      functionAppID: functionData?.workspace.workflow?.app?.externalID ?? null,
+      functionAppID: functionAppID ?? null,
     }),
     [
       appIDs,
@@ -137,7 +140,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
       search,
       excludeDeferred,
       environment.slug,
-      functionData?.workspace.workflow?.app?.externalID,
+      functionAppID,
     ],
   );
 
@@ -235,7 +238,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
           environmentSlug={environment.slug}
           environmentID={environment.id}
           apps={appsRes.data?.env?.apps}
-          functionAppID={functionData?.workspace.workflow?.app?.externalID}
+          functionAppID={functionAppID}
           functionSlug={
             scope === 'fn' ? functionData?.workspace.workflow?.slug : undefined
           }

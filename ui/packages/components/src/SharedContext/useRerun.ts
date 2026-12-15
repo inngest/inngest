@@ -2,9 +2,6 @@ import { useShared } from './SharedContext';
 
 export type RerunPayload = {
   runID: string;
-  //
-  // this is only required for the dashboard
-  // and is validated there
   fnID?: string;
   debugRunID?: string;
   debugSessionID?: string;
