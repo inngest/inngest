@@ -173,8 +173,9 @@ func deviceLogin(ctx context.Context, manager *cliauth.Manager, issuer string, o
 		switch {
 		case isRetrieve && retrieve.ErrorCode == "access_denied":
 			return nil, errors.New("login was cancelled in the browser")
-		// the device code's own deadline passed, not the caller's
-		case ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || isRetrieve && retrieve.ErrorCode == "expired_token"):
+		// an HTTP timeout is also DeadlineExceeded, so check the code's own expiry
+		case isRetrieve && retrieve.ErrorCode == "expired_token",
+			errors.Is(err, context.DeadlineExceeded) && !device.Expiry.IsZero() && !time.Now().Before(device.Expiry):
 			return nil, errors.New("login code expired before it was approved in the browser")
 		}
 		return nil, fmt.Errorf("complete device login: %w", err)

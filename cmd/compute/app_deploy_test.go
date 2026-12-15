@@ -386,6 +386,20 @@ func TestNewClientLogsIn(t *testing.T) {
 		require.Equal(t, "access-token", token)
 	})
 
+	t.Run("login changes during the deploy", func(t *testing.T) {
+		login(t, url)
+		c, err := newClient(context.Background(), nil)
+		require.NoError(t, err)
+		store, err := cliauth.NewStore()
+		require.NoError(t, err)
+		metadata, credential, err := store.Load()
+		require.NoError(t, err)
+		metadata.SessionID = "other-session"
+		require.NoError(t, store.Save(*metadata, *credential, true))
+		_, err = c.token(context.Background())
+		require.ErrorContains(t, err, "the Inngest login changed while deploying")
+	})
+
 	t.Run("already logged in", func(t *testing.T) {
 		login(t, url)
 		_, err := newClient(context.Background(), func(context.Context) error {

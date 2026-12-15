@@ -162,12 +162,23 @@ func newClient(ctx context.Context, login func(context.Context) error) (*client,
 		return nil, err
 	}
 	resource := cliauth.Resource(issuer)
+	// the session that authorized this deploy; a later login in another
+	// terminal must not move the upload to a different account
+	var sessionID string
 	token := func(ctx context.Context) (string, error) {
-		token, _, err := manager.AccessToken(ctx, resource)
+		token, metadata, err := manager.AccessToken(ctx, resource)
 		if errors.Is(err, cliauth.ErrNotLoggedIn) {
 			return "", errAuthRequired
 		}
-		return token, err
+		if err != nil {
+			return "", err
+		}
+		if sessionID == "" {
+			sessionID = metadata.SessionID
+		} else if metadata.SessionID != sessionID {
+			return "", errors.New("the Inngest login changed while deploying; run the command again to deploy with the new login")
+		}
+		return token, nil
 	}
 	_, err = token(ctx)
 	if errors.Is(err, errAuthRequired) && login != nil {
