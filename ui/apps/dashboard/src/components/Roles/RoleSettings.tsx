@@ -150,6 +150,12 @@ function DirectoryEditor({
           Each member has one role. Changes apply immediately to all
           environments, including production.
         </p>
+        {enabled && members.some((m) => !m.role) && (
+          <Alert severity="info">
+            Members marked “Needs assignment” can sign in. Assign a role to give
+            them access to your apps and data.
+          </Alert>
+        )}
         {!enabled && (
           <p className="text-subtle text-sm">
             After you first assign or invite someone to a custom role, new
@@ -251,7 +257,20 @@ function DirectoryEditor({
               data={invitations}
               cellClassName="py-3 text-sm [overflow-wrap:anywhere]"
               columns={[
-                { accessorKey: 'email', header: 'Email' },
+                {
+                  accessorKey: 'email',
+                  header: 'Email',
+                  cell: ({ row: { original: invite } }) => (
+                    <>
+                      {invite.email}
+                      {!invite.confirmed && (
+                        <p className="text-muted text-xs">
+                          Delivery unconfirmed. Revoke before inviting again.
+                        </p>
+                      )}
+                    </>
+                  ),
+                },
                 {
                   id: 'role',
                   header: 'Role',
@@ -264,26 +283,20 @@ function DirectoryEditor({
                   header: () => <span className="sr-only">Actions</span>,
                   cell: ({ row: { original: invite } }) => (
                     <div className="flex justify-end">
-                      {invite.confirmed ? (
-                        <Button
-                          label="Revoke"
-                          aria-label={'Revoke invitation for ' + invite.email}
-                          kind="secondary"
-                          appearance="outlined"
-                          size="small"
-                          disabled={busy}
-                          onClick={() =>
-                            change.mutate({
-                              method: 'DELETE',
-                              path: 'invitations/' + invite.id,
-                            })
-                          }
-                        />
-                      ) : (
-                        <span className="text-muted text-right text-xs">
-                          Awaiting confirmation
-                        </span>
-                      )}
+                      <Button
+                        label="Revoke"
+                        aria-label={'Revoke invitation for ' + invite.email}
+                        kind="secondary"
+                        appearance="outlined"
+                        size="small"
+                        disabled={busy}
+                        onClick={() =>
+                          change.mutate({
+                            method: 'DELETE',
+                            path: 'invitations/' + invite.id,
+                          })
+                        }
+                      />
                     </div>
                   ),
                 },

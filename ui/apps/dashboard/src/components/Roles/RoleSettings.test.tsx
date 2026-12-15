@@ -56,6 +56,7 @@ beforeEach(() => {
     Response.json({
       members: [
         member,
+        { ...member, id: 'm3', email: 'waiting@example.com', role: '' },
         { ...member, id: 'm2', email: 'reader@example.com', role: 'r1' },
       ],
       roles: [
@@ -71,7 +72,14 @@ beforeEach(() => {
         },
         { id: 'r1', name: 'Read only', grants: ['runs:read:get'] },
       ],
-      invitations: [],
+      invitations: [
+        {
+          id: 'i1',
+          email: 'pending@example.com',
+          role: 'r1',
+          confirmed: false,
+        },
+      ],
       groups: [
         {
           resource: 'runs',
@@ -89,6 +97,22 @@ beforeEach(() => {
         <RoleSettings onManageMembers={manageMembers} />
       </TooltipProvider>
     </QueryClientProvider>,
+  );
+});
+
+it('lets an admin revoke an unconfirmed invitation', async () => {
+  expect(await screen.findByText(/Delivery unconfirmed/)).toBeTruthy();
+  expect(screen.getByText(/Assign a role to give them access/)).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'Revoke invitation for pending@example.com',
+    }),
+  );
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/invitations/i1',
+      expect.objectContaining({ method: 'DELETE' }),
+    ),
   );
 });
 
