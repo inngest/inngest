@@ -1,3 +1,4 @@
+import { useUser } from '@clerk/tanstack-react-start';
 import { Button } from '@inngest/components/Button';
 import { AlertModal } from '@inngest/components/Modal';
 import {
@@ -9,22 +10,20 @@ import { RiUserUnfollowLine } from '@remixicon/react';
 
 import type {
   Member,
+  MemberChange,
   Organization,
   OrganizationAction,
 } from './useOrganizationActions';
 import type { Role } from './RoleEditor';
 
-export type MemberChange = {
-  member: Member;
-  action: 'remove' | 'promote' | 'demote';
-};
-
 export function MemberActions({
   member,
+  self,
   busy,
   select,
 }: {
   member: Member;
+  self: boolean;
   busy: boolean;
   select: (change: MemberChange) => void;
 }) {
@@ -32,16 +31,18 @@ export function MemberActions({
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
-          aria-label={'Remove ' + member.email}
+          aria-label={self ? 'Leave organization' : 'Remove ' + member.email}
           kind="danger"
           appearance="ghost"
           size="small"
           disabled={busy}
           icon={<RiUserUnfollowLine />}
-          onClick={() => select({ member, action: 'remove' })}
+          onClick={() => select({ member, action: self ? 'leave' : 'remove' })}
         />
       </TooltipTrigger>
-      <TooltipContent>Remove from organization</TooltipContent>
+      <TooltipContent>
+        {self ? 'Leave organization' : 'Remove from organization'}
+      </TooltipContent>
     </Tooltip>
   );
 }
@@ -63,21 +64,39 @@ export function MemberConfirmation({
   save: (action: OrganizationAction) => void;
   busy: boolean;
 }) {
+  const { user } = useUser();
   const { action, member } = change;
   const { clerkUserId: userId, email } = member;
-  if (!userId) return null;
-  const after = roles.find((r) => r.id === member.roleAfterDemotion);
+  const after =
+    change.action === 'demote'
+      ? roles.find((r) => r.id === change.role)
+      : undefined;
+  if (!userId || (action === 'demote' && !after)) return null;
   const label = {
+    leave: 'Leave organization',
     remove: 'Remove member',
     demote: self ? 'Give up admin access' : 'Remove admin access',
     promote: 'Make admin',
   }[action];
   const details = {
+    leave:
+      'You’ll lose access to all environments. An admin will need to invite you back.',
     remove: `${email} will lose access to this organization and all its environments.`,
     promote: `${email} will have full access to all environments, including production, and can manage members and roles.`,
-    demote: after
-      ? `${email} will have the ${after.name} role across all environments.`
-      : `${email} will need a role before they can access apps and data.`,
+    demote: self
+      ? `You’ll have the ${after?.name} role across all environments. Only another admin can restore your admin access.`
+      : `${email} will have the ${after?.name} role across all environments.`,
+  };
+  const run = async () => {
+    if (action === 'leave') {
+      if (user?.id !== userId) throw new Error('Session changed.');
+      return user.leaveOrganization(organization.id);
+    }
+    if (action === 'remove') return organization.removeMember(userId);
+    return organization.updateMember({
+      userId,
+      role: action === 'promote' ? 'org:admin' : 'org:member',
+    });
   };
   return (
     <AlertModal
@@ -86,33 +105,14 @@ export function MemberConfirmation({
       isLoading={busy}
       className="w-full max-w-md [overflow-wrap:anywhere]"
       title={label + '?'}
-      description={
-        self
-          ? `Only another admin can restore your admin access. ${
-              after
-                ? `You’ll have the ${after.name} role across all environments.`
-                : 'You’ll lose access to apps and data until another admin assigns you a role.'
-            }`
-          : details[action]
-      }
+      description={details[action]}
       cancelButtonLabel="Cancel"
       confirmButtonLabel={label}
       confirmButtonKind={action === 'promote' ? 'primary' : 'danger'}
       onClose={() => {
         if (!busy) close();
       }}
-      onSubmit={() =>
-        save({
-          sync: { userId, email, action },
-          run: () =>
-            action === 'remove'
-              ? organization.removeMember(userId)
-              : organization.updateMember({
-                  userId,
-                  role: action === 'promote' ? 'org:admin' : 'org:member',
-                }),
-        })
-      }
+      onSubmit={() => save({ sync: { ...change, userId, email }, run })}
     />
   );
 }

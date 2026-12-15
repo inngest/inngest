@@ -24,11 +24,15 @@ export type Invitation = {
   revoke?: () => Promise<unknown>;
 };
 
-type MembershipChange = {
-  userId: string;
-  email: string;
-  action: 'promote' | 'demote' | 'remove' | 'accept';
-};
+export type MemberChange = { member: Member } & (
+  | { action: 'remove' | 'leave' | 'promote' }
+  | { action: 'demote'; role: string }
+);
+
+type MembershipChange = { userId: string; email: string } & (
+  | MemberChange
+  | { action: 'accept' }
+);
 
 export type OrganizationAction =
   | { run: () => Promise<unknown>; sync?: MembershipChange }
@@ -49,9 +53,8 @@ function matches(change: MembershipChange, members: Member[]) {
     case 'promote':
       return member?.role === 'org:admin';
     case 'demote':
-      return (
-        !!member && member.role !== 'org:admin' && member.role !== 'unknown'
-      );
+      return member?.role === change.role;
+    case 'leave':
     case 'remove':
       return !member;
     case 'accept':
@@ -99,13 +102,13 @@ async function checkOtherAdmin(organization: Organization, userId: string) {
 export function useOrganizationActions(
   organization: Organization,
   userId: string,
-  enabled: boolean,
+  directory: { enabled: boolean } | undefined,
   refresh: () => Promise<{ data?: { members: Member[] }; isError: boolean }>,
 ) {
   const request = useInngestAPIFetch();
   const { getToken } = useAuth();
   const options = {
-    enabled,
+    enabled: !!directory,
     gcTime: 0,
     retry: false,
     structuralSharing: false,
@@ -129,11 +132,41 @@ export function useOrganizationActions(
   const run = useReverification((action: () => Promise<unknown>) => action());
   const apply = async ({ run: update, sync }: OrganizationAction) => {
     const steppingDown = sync?.userId === userId && sync.action === 'demote';
+    const leaving = sync?.action === 'leave';
     if (update) {
-      if (steppingDown) await checkOtherAdmin(organization, userId);
+      if (steppingDown || leaving) await checkOtherAdmin(organization, userId);
+      const prepare =
+        sync?.action === 'demote' &&
+        (directory?.enabled || sync.role !== 'org:member');
+      if (prepare) {
+        const response = await request(
+          `/dashboard/roles/members/${sync.member.id}/demotion`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              role: sync.role,
+              joined: sync.member.joined,
+            }),
+            signal: AbortSignal.timeout(8000),
+          },
+        );
+        if (!response.ok) {
+          await refresh();
+          throw new Error(
+            'Could not save the new role. Check the member list and try again.',
+          );
+        }
+      }
       try {
         await run(update);
       } catch {
+        if (prepare) {
+          await refresh();
+          throw new Error(
+            'Clerk didn’t confirm this change. The selected role is saved for when admin access ends.',
+          );
+        }
         throw new Error(
           'Could not confirm this change with Clerk. Refresh and try again.',
         );
@@ -141,19 +174,26 @@ export function useOrganizationActions(
     }
     if (!sync) return;
 
-    const endpoint = steppingDown
+    const endpoint = leaving
+      ? `/dashboard/roles/members/${sync.member.id}/sync-leave`
+      : steppingDown
       ? '/dashboard/roles/members/me/sync-demotion'
       : '/dashboard/roles/members/sync';
     try {
       const response = await request(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: steppingDown
-          ? undefined
-          : JSON.stringify({ clerkUserId: sync.userId }),
+        body:
+          steppingDown || leaving
+            ? undefined
+            : JSON.stringify({ clerkUserId: sync.userId }),
         signal: AbortSignal.timeout(8000),
       });
       if (response.ok) {
+        if (leaving) {
+          window.location.replace('/organization-list');
+          return;
+        }
         if (steppingDown) {
           await getToken({ skipCache: true });
           window.location.replace('/');

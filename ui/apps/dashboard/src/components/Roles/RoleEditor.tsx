@@ -101,8 +101,8 @@ export function RoleEditor({
       {restoredFor.length > 0 && (
         <p className="text-subtle text-sm [overflow-wrap:anywhere]">
           {restoredFor.map((m) => m.email).join(', ')} will return to this role
-          if they lose admin access. This role can’t be deleted while reserved
-          for an admin.
+          if they lose admin access outside the dashboard. This role can’t be
+          deleted while reserved for an admin.
         </p>
       )}
       <div className="border-subtle flex flex-wrap items-center justify-end gap-2 border-t pt-4">

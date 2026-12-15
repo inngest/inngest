@@ -19,6 +19,7 @@ const clerk = {
   getMemberships: vi.fn(),
   updateMember: vi.fn(),
   removeMember: vi.fn(),
+  leaveOrganization: vi.fn(),
   inviteMember: vi.fn(),
 };
 const getToken = vi.fn();
@@ -28,6 +29,9 @@ const revoke = vi.fn();
 
 vi.mock('@clerk/tanstack-react-start', () => ({
   useOrganization: () => ({ isLoaded: true, organization: clerk }),
+  useUser: () => ({
+    user: { id: 'user', leaveOrganization: clerk.leaveOrganization },
+  }),
   useReverification: (fn: unknown) => fn,
   useAuth: () => ({
     isLoaded: true,
@@ -297,7 +301,7 @@ async function promote() {
 
 const syncPath = '/dashboard/roles/members/sync';
 
-it('prevents self-removal and waits for the saved role before closing', async () => {
+it('waits for the saved role before closing', async () => {
   const confirm = await promote();
   expect(screen.queryByLabelText('Remove me@example.com')).toBeNull();
   expect(clerk.updateMember).not.toHaveBeenCalled();
@@ -356,13 +360,17 @@ it.each([204, 503])(
   },
 );
 
-it('shows the underlying role before removing admin access', async () => {
-  await chooseReadOnly(/Role for admin@example.com/);
+it('lets another admin choose Member instead of the previous custom role', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for admin@example.com/ }),
+  );
+  expect(screen.getByRole('option', { name: 'Read only' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('option', { name: 'Member' }));
   const confirm = await screen.findByRole('button', {
     name: 'Remove admin access',
   });
-  expect(screen.getByText(/will have the Read only role/)).toBeTruthy();
-  otherAdminRole = 'r1';
+  expect(screen.getByText(/will have the Member role/)).toBeTruthy();
+  otherAdminRole = 'org:member';
   fireEvent.click(confirm);
   await waitFor(() =>
     expect(clerk.updateMember).toHaveBeenCalledWith({
@@ -374,6 +382,16 @@ it('shows the underlying role before removing admin access', async () => {
     await screen.findByRole('button', { name: 'Why is my role locked?' }),
   ).toBeTruthy();
   expect(
+    screen.queryByRole('button', { name: 'Leave organization' }),
+  ).toBeNull();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/admin/demotion',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'org:member', joined: '2026-12-14' }),
+    }),
+  );
+  expect(
     screen.queryByRole('button', { name: /Role for me@example.com/ }),
   ).toBeNull();
 });
@@ -382,7 +400,8 @@ async function stepDown() {
   fireEvent.click(
     await screen.findByRole('button', { name: /Role for me@example.com/ }),
   );
-  fireEvent.click(screen.getByRole('option', { name: 'Remove admin access' }));
+  expect(screen.getByRole('option', { name: 'Member' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('option', { name: 'Read only' }));
   return screen.findByRole('button', { name: 'Give up admin access' });
 }
 
@@ -399,9 +418,11 @@ it('confirms giving up access and retries just the demotion sync before leaving 
   const replace = vi.fn();
   vi.stubGlobal('location', { ...window.location, replace });
   const confirm = await stepDown();
-  expect(screen.getByText(/lose access to apps and data/)).toBeTruthy();
+  expect(screen.getByText(/You’ll have the Read only role/)).toBeTruthy();
   expect(clerk.updateMember).not.toHaveBeenCalled();
-  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  request
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
   fireEvent.click(confirm);
   const retry = await screen.findByRole('button', { name: 'Retry sync' });
   expect(replace).not.toHaveBeenCalled();
@@ -417,9 +438,70 @@ it('confirms giving up access and retries just the demotion sync before leaving 
   await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
   expect(clerk.updateMember).toHaveBeenCalledOnce();
   expect(getToken).toHaveBeenCalledWith({ skipCache: true });
+  const path = '/dashboard/roles/members/self/demotion';
+  expect(request).toHaveBeenCalledWith(
+    path,
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+    }),
+  );
+  expect(request.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
   expect(
     request.mock.calls.filter(([url]) => url === '/dashboard/roles/'),
   ).toHaveLength(1);
+});
+
+it('saves the role even when it matches the last known assignment', async () => {
+  await chooseReadOnly(/Role for admin@example.com/);
+  const confirm = await screen.findByRole('button', {
+    name: 'Remove admin access',
+  });
+  clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/The selected role is saved/)).toBeTruthy();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/admin/demotion',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+    }),
+  );
+  expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
+});
+
+it('keeps admin access if the role could not be saved', async () => {
+  const confirm = await stepDown();
+  request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/Could not save the new role/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('leaves the organization after confirmation and retries only the departure check', async () => {
+  const replace = vi.fn();
+  vi.stubGlobal('location', { ...window.location, replace });
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Leave organization' }),
+  );
+  expect(await screen.findByText(/invite you back/)).toBeTruthy();
+  expect(clerk.leaveOrganization).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  fireEvent.click(screen.getByRole('button', { name: 'Leave organization' }));
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  expect(clerk.getMemberships).toHaveBeenCalledOnce();
+  expect(clerk.leaveOrganization).toHaveBeenCalledWith('org');
+  expect(clerk.removeMember).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/self/sync-leave',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(replace).toHaveBeenCalledWith('/organization-list'),
+  );
+  expect(clerk.leaveOrganization).toHaveBeenCalledOnce();
 });
 
 it('lets another admin remove an admin only after confirmation', async () => {

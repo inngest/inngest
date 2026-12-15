@@ -21,17 +21,14 @@ import { SettingsPanel } from '@/components/Settings/SettingsPanel';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
 
 import { isBuiltIn, RoleEditor, type Role, type Change } from './RoleEditor';
-import {
-  MemberActions,
-  MemberConfirmation,
-  type MemberChange,
-} from './MemberActions';
+import { MemberActions, MemberConfirmation } from './MemberActions';
 import {
   MembershipSyncError,
   useOrganizationActions,
   pendingInvitations,
   type Invitation,
   type Member,
+  type MemberChange,
   type Organization,
   type OrganizationAction,
 } from './useOrganizationActions';
@@ -107,7 +104,7 @@ function DirectoryEditor({
   const actions = useOrganizationActions(
     organization,
     userId,
-    !!directory.data,
+    directory.data,
     directory.refetch,
   );
   const change = useMutation({
@@ -618,17 +615,22 @@ const MembersTable = memo(function MembersTable({
                   </span>
                 ) : (
                   <RoleSelect
-                    roles={memberOptions(member, roles)}
+                    roles={
+                      member.clerkUserId
+                        ? roles
+                        : roles.filter((r) => r.id !== 'org:admin')
+                    }
                     label={'Role for ' + member.email}
                     placeholder="Needs assignment"
                     value={member.role}
                     disabled={busy}
                     onChange={(role) => {
                       if (role === 'org:admin' || member.role === 'org:admin') {
-                        setConfirmation({
-                          member,
-                          action: role === 'org:admin' ? 'promote' : 'demote',
-                        });
+                        setConfirmation(
+                          role === 'org:admin'
+                            ? { member, action: 'promote' }
+                            : { member, action: 'demote', role },
+                        );
                         return;
                       }
                       save({
@@ -645,9 +647,11 @@ const MembersTable = memo(function MembersTable({
               header: () => <span className="sr-only">Actions</span>,
               cell: ({ row: { original: member } }) =>
                 member.clerkUserId &&
-                member.clerkUserId !== userId &&
+                (member.clerkUserId !== userId ||
+                  (canStepDown && member.role === 'org:admin')) &&
                 member.role !== 'unknown' ? (
                   <MemberActions
+                    self={member.clerkUserId === userId}
                     member={member}
                     busy={busy}
                     select={setConfirmation}
@@ -668,14 +672,6 @@ function SectionTitle({ title, count }: { title: string; count: number }) {
       <Pill appearance="outlined">{count}</Pill>
     </h2>
   );
-}
-
-function memberOptions(member: Member, roles: Role[]) {
-  if (!member.clerkUserId) return roles.filter((r) => r.id !== 'org:admin');
-  if (member.role !== 'org:admin') return roles;
-  const admin = roles.filter((r) => r.id === 'org:admin');
-  const restored = roles.find((r) => r.id === member.roleAfterDemotion);
-  return [...admin, restored ?? { id: 'demote', name: 'Remove admin access' }];
 }
 
 function RoleSelect({
