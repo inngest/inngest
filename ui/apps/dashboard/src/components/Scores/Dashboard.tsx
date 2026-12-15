@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { useMemo } from 'react';
 import type { RangeChangeProps } from '@inngest/components/DatePicker/RangePicker';
 import { Error } from '@inngest/components/Error/Error';
@@ -25,7 +26,7 @@ import { useEnvironment } from '@/components/Environments/environment-context';
 import { lineColors } from '@/components/Metrics/utils';
 import { useCanQuery } from '@/queries/usePermissions';
 import { graphql } from '@/gql';
-import { GetHistoryLimitDocument, ScoreKind } from '@/gql/graphql';
+import { ScoreKind } from '@/gql/graphql';
 import { Legend } from './Legend';
 import { ScoreCard } from './ScoreCard';
 import { ScoresEmptyState } from './ScoresEmptyState';
@@ -95,10 +96,8 @@ export const ScoresDashboard = ({ envSlug }: { envSlug: string }) => {
       variables: { envSlug, page: 1, pageSize: 1000 },
     });
 
-  const [{ data: accountData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
-  const daysAgoMax = accountData?.account.historyLimit ?? 7;
+  const { data: accountData } = useAccountFeatures();
+  const daysAgoMax = accountData?.history ?? 7;
 
   const functions = lookupData?.envBySlug?.workflows.data ?? [];
 

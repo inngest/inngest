@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { useCallback, useMemo, useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { InlineCode } from '@inngest/components/Code';
@@ -20,7 +21,6 @@ import {
   RiRefreshLine,
   RiTrophyLine,
 } from '@remixicon/react';
-import { useQuery } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { ExperimentDetailToolbar } from '@/components/Experiments/ExperimentDetailToolbar';
@@ -36,7 +36,6 @@ import {
 } from '@/components/Experiments/useExperiments';
 import { useScoringConfig } from '@/components/Experiments/useScoringConfig';
 import { VariantsTable } from '@/components/Experiments/VariantsTable';
-import { GetHistoryLimitDocument } from '@/gql/graphql';
 import { insightsUrl } from '@/lib/experiments/insightsUrl';
 import { truncateCenter } from '@/lib/experiments/chart';
 import { scoreVariants } from '@/lib/experiments/score';
@@ -92,10 +91,8 @@ export function ExperimentDetailPage({
 }: Props) {
   const environment = useEnvironment();
 
-  const [{ data: accountData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
-  const daysAgoMax = accountData?.account.historyLimit ?? 7;
+  const { data: accountData } = useAccountFeatures();
+  const daysAgoMax = accountData?.history ?? 7;
   const rangeReady = hasTimeRangeSearch || accountData !== undefined;
   const timeRangeType = timeRange.type;
   const liveDurationMs =
