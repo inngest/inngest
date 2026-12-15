@@ -1,0 +1,120 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  isEventNotFoundError,
+  isULID,
+  withExternalEventIDFallback,
+} from './resolveEventID';
+
+describe('resolveEventID', () => {
+  it('recognizes valid ULIDs and rejects arbitrary external idempotency keys', () => {
+    expect(isULID('01M9XDC0TSDX8W5S7ABRWN9JV7')).toBe(true);
+    expect(isULID('01M9XDC0TSSQMRX33YFRFAX40H')).toBe(true);
+    expect(isULID('order-123')).toBe(false);
+    expect(isULID('')).toBe(false);
+    expect(isULID('81M9XDC0TSDX8W5S7ABRWN9JV7')).toBe(false);
+  });
+
+  it('detects event-not-found GraphQL errors', () => {
+    expect(
+      isEventNotFoundError(
+        new Error('event not found: 01M9XDC0TSSQMRX33YFRFAX40H'),
+      ),
+    ).toBe(true);
+    expect(
+      isEventNotFoundError({
+        response: { errors: [{ message: 'event not found: abc' }] },
+      }),
+    ).toBe(true);
+    expect(isEventNotFoundError(new Error('network error'))).toBe(false);
+  });
+
+  it('does not invoke fallback lookup when direct internal ID succeeds', async () => {
+    const resolveExternalID = vi.fn();
+    const onResolved = vi.fn();
+    const result = await withExternalEventIDFallback(
+      '01M9XDC0TSDX8W5S7ABRWN9JV7',
+      async (id) => ({ id }),
+      { resolveExternalID, onResolved },
+    );
+
+    expect(result).toEqual({ id: '01M9XDC0TSDX8W5S7ABRWN9JV7' });
+    expect(resolveExternalID).not.toHaveBeenCalled();
+    expect(onResolved).not.toHaveBeenCalled();
+  });
+
+  it('coalesces concurrent external ULID fallback lookups and retries with internal ID', async () => {
+    const externalID = '01M9XDC0TSSQMRX33YFRFAX40H';
+    const internalID = '01M9XDC0TSDX8W5S7ABRWN9JV7';
+
+    const resolveExternalID = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return internalID;
+    });
+    const onResolved = vi.fn();
+    const fetchByInternalID = vi.fn(async (id: string) => {
+      if (id === externalID) {
+        throw new Error(`event not found: ${id}`);
+      }
+      return { id };
+    });
+
+    const [a, b, c] = await Promise.all([
+      withExternalEventIDFallback(externalID, fetchByInternalID, {
+        resolveExternalID,
+        onResolved,
+      }),
+      withExternalEventIDFallback(externalID, fetchByInternalID, {
+        resolveExternalID,
+        onResolved,
+      }),
+      withExternalEventIDFallback(externalID, fetchByInternalID, {
+        resolveExternalID,
+        onResolved,
+      }),
+    ]);
+
+    expect([a, b, c]).toEqual([
+      { id: internalID },
+      { id: internalID },
+      { id: internalID },
+    ]);
+    expect(resolveExternalID).toHaveBeenCalledTimes(1);
+    expect(resolveExternalID).toHaveBeenCalledWith(externalID);
+    expect(onResolved).toHaveBeenCalledWith(internalID);
+  });
+
+  it('resolves non-ULID custom idempotency keys without calling direct ULID fetch first', async () => {
+    const internalID = '01M9XDC0TSDX8W5S7ABRWN9JV7';
+    const resolveExternalID = vi.fn(async () => internalID);
+    const onResolved = vi.fn();
+    const fetchByInternalID = vi.fn(async (id: string) => ({ id }));
+
+    const result = await withExternalEventIDFallback(
+      'order-123',
+      fetchByInternalID,
+      { resolveExternalID, onResolved },
+    );
+
+    expect(result).toEqual({ id: internalID });
+    expect(resolveExternalID).toHaveBeenCalledWith('order-123');
+    expect(fetchByInternalID).toHaveBeenCalledTimes(1);
+    expect(fetchByInternalID).toHaveBeenCalledWith(internalID);
+    expect(onResolved).toHaveBeenCalledWith(internalID);
+  });
+
+  it('rethrows original error when event does not exist by either ID', async () => {
+    const externalID = '01M9XDC0TSSQMRX33YFRFAX40H';
+    const resolveExternalID = vi.fn(async () => null);
+
+    await expect(
+      withExternalEventIDFallback(
+        externalID,
+        async () => {
+          throw new Error(`event not found: ${externalID}`);
+        },
+        { resolveExternalID },
+      ),
+    ).rejects.toThrow(`event not found: ${externalID}`);
+  });
+});

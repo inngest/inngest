@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
 import { EventDetails } from '@inngest/components/Events/EventDetails';
 import { useReplayModal } from '@inngest/components/Events/useReplayModal';
@@ -17,12 +18,25 @@ export const Route = createFileRoute('/_dashboard/event/')({
 
 function EventComponent() {
   const [eventID] = useSearchParam('eventID');
+  const navigate = Route.useNavigate();
   const { isModalVisible, selectedEvent, openModal, closeModal } =
     useReplayModal();
 
-  const getEventDetails = useEventDetails();
-  const getEventPayload = useEventPayload();
-  const getEventRuns = useEventRuns();
+  const handleResolvedEventID = useCallback(
+    (internalID: string) => {
+      if (internalID !== eventID) {
+        void navigate({
+          search: (prev) => ({ ...prev, eventID: internalID }),
+          replace: true,
+        });
+      }
+    },
+    [eventID, navigate],
+  );
+
+  const getEventDetails = useEventDetails(handleResolvedEventID);
+  const getEventPayload = useEventPayload(handleResolvedEventID);
+  const getEventRuns = useEventRuns(handleResolvedEventID);
 
   if (!eventID) {
     throw new Error('missing eventID in search params');
