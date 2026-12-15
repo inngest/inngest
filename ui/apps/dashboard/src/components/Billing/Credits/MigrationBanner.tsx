@@ -1,13 +1,14 @@
 import { Banner } from '@inngest/components/Banner';
 
+import { BillingModel } from '@/gql/graphql';
+
 const LEARN_MORE_URL = 'https://www.inngest.com/pricing';
 
-// The move from an allowance plan to a credit plan that the account's Stripe
-// subscription schedule makes. The backend stops reporting it when the
-// schedule releases the subscription, a billing period after the move.
-export type CreditMigration = {
-  startsAt: string;
-  plan: { amount: number };
+// The next plan change the account's Stripe subscription schedule will make.
+// The backend returns only changes that haven't happened yet.
+export type UpcomingPlanChange = {
+  effectiveAt: string;
+  plan: { amount: number; billingModel: BillingModel };
 };
 
 // Phases start at midnight UTC, so the date is shown in UTC; in a timezone
@@ -30,13 +31,13 @@ export function formatPlanAmount(cents: number): string {
 }
 
 export function preSwitchDetail(
-  migration: CreditMigration,
+  change: UpcomingPlanChange,
   executionLimit: number | null,
 ): string {
   const usage = `${formatPlanAmount(
-    migration.plan.amount,
+    change.plan.amount,
   )} of usage, which you can spend on any mix of executions and compute.`;
-  const date = dayMonth.format(new Date(migration.startsAt));
+  const date = dayMonth.format(new Date(change.effectiveAt));
   if (executionLimit === null) {
     return `From ${date} your plan includes ${usage}`;
   }
@@ -45,67 +46,26 @@ export function preSwitchDetail(
   )} executions. From ${date} it includes ${usage}`;
 }
 
-const hasStarted = (migration: CreditMigration) =>
-  new Date(migration.startsAt).getTime() <= Date.now();
-
-// PreSwitchBanner goes on the allowance Overview and shows until the move.
+// PreSwitchBanner goes on the allowance Overview, so the current plan is an
+// allowance plan. It shows only when the account is scheduled to move to a
+// credit plan.
 export function PreSwitchBanner({
-  migration,
+  change,
   executionLimit,
   className,
 }: {
-  migration: CreditMigration | null | undefined;
+  change: UpcomingPlanChange | null | undefined;
   executionLimit: number | null;
   className?: string;
 }) {
-  if (!migration || hasStarted(migration)) return null;
-  return (
-    <MigrationBanner
-      className={className}
-      title={`Plans become usage based on ${dayMonth.format(
-        new Date(migration.startsAt),
-      )}`}
-    >
-      {preSwitchDetail(migration, executionLimit)}
-    </MigrationBanner>
-  );
-}
-
-// PostSwitchBanner goes on the credits Overview and shows after the move.
-// Accounts that signed up on a credit plan have no migration, so they never
-// see it.
-export function PostSwitchBanner({
-  migration,
-  className,
-}: {
-  migration: CreditMigration | null | undefined;
-  className?: string;
-}) {
-  if (!migration || !hasStarted(migration)) return null;
-  return (
-    <MigrationBanner
-      className={className}
-      title="Your plan is now usage based."
-    >
-      Your {formatPlanAmount(migration.plan.amount)} covers any mix of
-      executions and compute instead of each having its own allowance.
-    </MigrationBanner>
-  );
-}
-
-function MigrationBanner({
-  title,
-  children,
-  className,
-}: {
-  title: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
+  if (change?.plan.billingModel !== BillingModel.Credits) return null;
   return (
     <Banner severity="info" showIcon={false} className={className}>
-      <p className="font-medium">{title}</p>
-      <p>{children}</p>
+      <p className="font-medium">
+        Plans become usage based on{' '}
+        {dayMonth.format(new Date(change.effectiveAt))}
+      </p>
+      <p>{preSwitchDetail(change, executionLimit)}</p>
       <Banner.Link severity="info" href={LEARN_MORE_URL} className="w-fit">
         Learn more
       </Banner.Link>

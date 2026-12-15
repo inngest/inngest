@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { BillingModel } from '@/gql/graphql';
 import { preSwitchDetail } from './MigrationBanner';
 
 describe('preSwitchDetail', () => {
@@ -23,7 +24,10 @@ describe('preSwitchDetail', () => {
     ],
   ])('%i cents, %s executions', (amount, executionLimit, want) => {
     // Midnight UTC: 31 January in America/Los_Angeles.
-    const migration = { startsAt: '2027-02-01T00:00:00Z', plan: { amount } };
-    expect(preSwitchDetail(migration, executionLimit)).toBe(want);
+    const change = {
+      effectiveAt: '2027-02-01T00:00:00Z',
+      plan: { amount, billingModel: BillingModel.Credits },
+    };
+    expect(preSwitchDetail(change, executionLimit)).toBe(want);
   });
 });
