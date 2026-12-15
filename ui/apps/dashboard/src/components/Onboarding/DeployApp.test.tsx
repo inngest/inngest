@@ -86,7 +86,7 @@ it('shows Compute first, records exposure, and goes directly to manual sync', ()
   expect(screen.getByRole('tab', { selected: true }).textContent).toContain(
     'Inngest Compute',
   );
-  expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(2);
+  expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(1);
   expect(mocks.send.mock.calls[0][0]).toMatchObject({
     name: 'app/compute.discovery.viewed',
     data: {

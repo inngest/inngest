@@ -66,19 +66,13 @@ it('records a visible impression once and distinguishes actions from deployment 
   intersect([{ isIntersecting: true }]);
   expect(screen.getByText(/An app is a group/).closest('a')).toBeNull();
   const buttons = screen.getAllByRole('button', { name: 'Copy' });
+  expect(buttons).toHaveLength(1);
   expect(buttons[0].querySelector('svg')).toBeTruthy();
-  expect(
-    screen.getByText('Choose only Production in the browser.'),
-  ).toBeTruthy();
   expect(screen.getByText('View deployment guide')).toBeTruthy();
-  expect(screen.getByText('View sync docs')).toBeTruthy();
+  expect(screen.getByText('View docs')).toBeTruthy();
   fireEvent.click(buttons[0]);
-  fireEvent.click(buttons[1]);
   fireEvent.click(screen.getByRole('button', { name: 'Sync app' }));
-  expect(copy.mock.calls.flat()).toEqual([
-    'npx inngest-cli@latest login --force',
-    'npx inngest-cli@latest deploy',
-  ]);
+  expect(copy.mock.calls.flat()).toEqual(['npx inngest-cli@latest deploy']);
   expect(navigate).toHaveBeenCalledWith({
     to: '/env/production/apps/sync-new',
     search: { entry: 'external_host', preview: undefined },
@@ -91,11 +85,7 @@ it('records a visible impression once and distinguishes actions from deployment 
     events
       .filter((event) => event.name === 'app/compute.discovery.action')
       .map((event) => event.data.action),
-  ).toEqual([
-    'login_copy_clicked',
-    'deploy_copy_clicked',
-    'sync_button_clicked',
-  ]);
+  ).toEqual(['deploy_copy_clicked', 'sync_button_clicked']);
   expect(
     events.every(
       (event) =>

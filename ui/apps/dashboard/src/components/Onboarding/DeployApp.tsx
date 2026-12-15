@@ -184,7 +184,7 @@ function DeploymentMethods({
           <TabCards.Content value="compute" className="space-y-5">
             <ComputeSetupInstructions
               track={track}
-              guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=app-onboarding-deploy-app#2-create-an-app"
+              guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=app-onboarding-deploy-app#1-create-an-app"
             />
             <p className="text-subtle text-sm">
               Once your app syncs, continue to invoke your function.
