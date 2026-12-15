@@ -733,8 +733,13 @@ func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
 			t.Fatalf("SealActiveSegment: %v", err)
 		}
 
-		// Simulate needsCatchup latched with NO install.inprogress on disk.
+		// Simulate needsCatchup latched with NO install.inprogress on disk
+		// (AbortSnapshotInstall writes install.inprogress by default, so remove
+		// it afterward to verify ReclaimWAL recreates a missing durable marker).
 		engA.AbortSnapshotInstall()
+		if err := RemoveInstallMarker(coldFSA); err != nil {
+			t.Fatalf("RemoveInstallMarker: %v", err)
+		}
 		hasBefore, err := HasInstallMarker(coldFSA)
 		if err != nil || hasBefore {
 			t.Fatalf("expected no marker before ReclaimWAL: has=%v err=%v", hasBefore, err)
@@ -883,6 +888,9 @@ func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
 
 		// Latch needsCatchup with no marker on disk, then arm marker write failure.
 		engA.AbortSnapshotInstall()
+		if err := RemoveInstallMarker(baseColdFSA); err != nil {
+			t.Fatalf("RemoveInstallMarker: %v", err)
+		}
 		failColdFSA.failOpen.Store(true)
 
 		if _, err := engA.ReclaimWAL(0); err != nil {

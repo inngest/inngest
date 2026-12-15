@@ -914,7 +914,7 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
-	_, err := e.flushRunWithOpts(runID, hint, false, 0, 0)
+	_, _, err := e.flushRunWithOpts(runID, hint, false, 0, 0)
 	if err != nil {
 		e.recordEngineOpError(err)
 	}
@@ -927,30 +927,30 @@ func (e *Engine) flushRunWithOpts(
 	checkAge bool,
 	nowSec uint32,
 	minAgeSec uint32,
-) (bool, error) {
+) (didFlush bool, dirtyFlush bool, err error) {
 	for {
 		if e.isClosing() {
-			return false, ErrEngineClosed
+			return false, false, ErrEngineClosed
 		}
 		if e.persistencePaused() || e.isRunInApplyingBatch(runID) {
-			return false, nil
+			return false, false, nil
 		}
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
-			return false, ErrEngineClosed
+			return false, false, ErrEngineClosed
 		}
 		if e.isRunInApplyingBatch(runID) {
 			sp.mu.Unlock()
-			return false, nil
+			return false, false, nil
 		}
 		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() {
 			sp.mu.Unlock()
-			return false, record.ErrNotFound
+			return false, false, record.ErrNotFound
 		}
 		if ent.TierState() == TierCold {
 			sp.mu.Unlock()
-			return false, nil
+			return false, false, nil
 		}
 		if ent.TierState() == TierFlushing {
 			epoch := e.flushEpoch.Load()
@@ -961,7 +961,7 @@ func (e *Engine) flushRunWithOpts(
 		lastTouchSec := e.slotLastTouchSecLocked(sp, slot, ent, hint)
 		if checkAge && (nowSec < lastTouchSec || nowSec-lastTouchSec < minAgeSec) {
 			sp.mu.Unlock()
-			return false, nil
+			return false, false, nil
 		}
 
 		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
@@ -970,11 +970,16 @@ func (e *Engine) flushRunWithOpts(
 			commitPoint = e.CommittedLSN()
 			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
-				return false, nil
+				return false, false, nil
 			}
 		}
 
 		prevTier := ent.TierState()
+		// A TierColdWithHotDelta run with FirstUnflushedLSN == 0 under WAL has
+		// no unflushed mutations (e.g., it was materialized by lockForMutation
+		// before an OOM failure). Re-evicting it does not represent net spill
+		// progress for OOM escalation tracking.
+		hasDirtyData := !e.hasWAL() || prevTier == TierHot || e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint) > 0
 		oldColdLoc := e.slotColdLocLocked(ent, hint)
 
 		// Atomically pin oldColdLoc's Manifest/NormalRun block AND every
@@ -990,7 +995,7 @@ func (e *Engine) flushRunWithOpts(
 					runtime.Gosched()
 					continue
 				}
-				return false, pinErr
+				return false, false, pinErr
 			}
 		}
 
@@ -1017,13 +1022,14 @@ func (e *Engine) flushRunWithOpts(
 		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
 			e.cold.UnpinBlocks(pinnedIDs)
-			return false, ErrCorruptFrame
+			return false, false, ErrCorruptFrame
 		}
 
 		// Record the local cold record version in the HeadChunk without mutating
 		// ent.Generation so local cold flushes never drift logical run generations.
 		e.setSlotColdBlockVerLocked(sp, slot, ent, coldVer, hint)
 		ent.SetTierState(TierFlushing)
+		e.inFlightColdFlushes.Add(1)
 		sp.mu.Unlock()
 
 		var (
@@ -1093,8 +1099,9 @@ func (e *Engine) flushRunWithOpts(
 		// Re-acquire sprig lock to commit TierFlushing -> TierCold (or revert on error).
 		sp, bi, ok = e.index.tryLockSprig(runID)
 		if !ok {
+			e.inFlightColdFlushes.Add(-1)
 			e.notifyFlushDone()
-			return false, ErrEngineClosed
+			return false, false, ErrEngineClosed
 		}
 		slot, ent, found = sp.findLocked(bi, runID)
 		if writeErr != nil {
@@ -1103,12 +1110,13 @@ func (e *Engine) flushRunWithOpts(
 				e.setSlotColdBlockVerLocked(sp, slot, ent, oldColdVer, hint)
 			}
 			sp.mu.Unlock()
+			e.inFlightColdFlushes.Add(-1)
 			e.notifyFlushDone()
 			if errors.Is(writeErr, cold.ErrInvalidColdLoc) {
 				runtime.Gosched()
 				continue
 			}
-			return false, writeErr
+			return false, false, writeErr
 		}
 
 		var oldHotHandle SlabHandle
@@ -1125,9 +1133,16 @@ func (e *Engine) flushRunWithOpts(
 
 		if oldHotHandle != InvalidHandle {
 			freeRunChunks(e.alloc, oldHotHandle, hint)
+			if e.alloc.HasExhaustedClass() {
+				e.alloc.DrainLocalCaches()
+			}
 		}
+		if committed && hasDirtyData {
+			e.resetApplyOOM()
+		}
+		e.inFlightColdFlushes.Add(-1)
 		e.notifyFlushDone()
-		return committed, nil
+		return committed, committed && hasDirtyData, nil
 	}
 }
 
@@ -1192,7 +1207,8 @@ func (e *Engine) flushRunsBatch(
 			return e.alloc.AllocatedBytes() <= stopUnderBytes
 		}
 	}
-	return e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn)
+	flushed, _, err := e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn)
+	return flushed, err
 }
 
 func (e *Engine) flushRunsBatchWithStop(
@@ -1201,15 +1217,15 @@ func (e *Engine) flushRunsBatchWithStop(
 	minAgeSec uint32,
 	drainLocalCaches bool,
 	stopFn func() bool,
-) (int, error) {
+) (int, int, error) {
 	if e.isClosing() {
-		return 0, ErrEngineClosed
+		return 0, 0, ErrEngineClosed
 	}
 	if e.persistencePaused() {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if err := e.UnhealthyError(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	type stagedItem struct {
 		runID      ulid.ULID
@@ -1223,6 +1239,7 @@ func (e *Engine) flushRunsBatchWithStop(
 	datas := make([]*cold.ColdRunData, 0, min(len(candidates), coldFlushChunkMaxPages))
 	batchPages := 0
 	flushed := 0
+	dirtyFlushed := 0
 	var walDurable uint64
 	if e.hasWAL() {
 		walDurable = e.shardDurableLSN()
@@ -1258,6 +1275,7 @@ func (e *Engine) flushRunsBatchWithStop(
 					sp.unmarkHotLocked(slot)
 					sp.setColdVerOverrideLocked(slot, ent, item.coldVer)
 					flushed++
+					dirtyFlushed++
 				}
 			} else if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == 0 {
 				ent.SetTierState(TierHot)
@@ -1276,6 +1294,8 @@ func (e *Engine) flushRunsBatchWithStop(
 		if len(batch) == 0 {
 			return nil
 		}
+		batchLen := int32(len(batch))
+		flushedBefore := flushed
 		defer func() {
 			clear(batch)
 			clear(datas)
@@ -1284,6 +1304,10 @@ func (e *Engine) flushRunsBatchWithStop(
 			batchPages = 0
 			chunkNeedsWALFlush = false
 			chunkCommitPoint = 0
+			if flushed > flushedBefore {
+				e.resetApplyOOM()
+			}
+			e.inFlightColdFlushes.Add(-batchLen)
 		}()
 
 		if chunkNeedsWALFlush && e.hasWAL() {
@@ -1327,7 +1351,7 @@ func (e *Engine) flushRunsBatchWithStop(
 	for i := 0; i < len(candidates); i++ {
 		if e.isClosing() {
 			_ = flushChunk()
-			return flushed, ErrEngineClosed
+			return flushed, dirtyFlushed, ErrEngineClosed
 		}
 		if stopFn != nil && len(batch) == 0 && stopFn() {
 			break
@@ -1338,7 +1362,7 @@ func (e *Engine) flushRunsBatchWithStop(
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
 			_ = flushChunk()
-			return flushed, ErrEngineClosed
+			return flushed, dirtyFlushed, ErrEngineClosed
 		}
 		if e.isRunInApplyingBatch(runID) {
 			sp.mu.Unlock()
@@ -1378,7 +1402,7 @@ func (e *Engine) flushRunsBatchWithStop(
 		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
 			_ = flushChunk()
-			return flushed, ErrCorruptFrame
+			return flushed, dirtyFlushed, ErrCorruptFrame
 		}
 		gen := ent.Generation
 		coldVer := e.nextColdWriteVer(runID, 0, gen)
@@ -1388,6 +1412,7 @@ func (e *Engine) flushRunsBatchWithStop(
 		}
 		e.setSlotColdBlockVerLocked(sp, slot, ent, coldVer, hint)
 		ent.SetTierState(TierFlushing)
+		e.inFlightColdFlushes.Add(1)
 		sp.mu.Unlock()
 
 		item := stagedItem{
@@ -1406,6 +1431,7 @@ func (e *Engine) flushRunsBatchWithStop(
 				}
 				rsp.mu.Unlock()
 			}
+			e.inFlightColdFlushes.Add(-1)
 			e.notifyFlushDone()
 		}
 
@@ -1413,13 +1439,13 @@ func (e *Engine) flushRunsBatchWithStop(
 		if err != nil {
 			revertItem()
 			_ = flushChunk()
-			return flushed, err
+			return flushed, dirtyFlushed, err
 		}
 		estPages := estColdRunPages(runData)
 		if len(batch) > 0 && batchPages+estPages > coldFlushChunkMaxPages {
 			if err := flushChunk(); err != nil {
 				revertItem()
-				return flushed, err
+				return flushed, dirtyFlushed, err
 			}
 		}
 		if e.hasWAL() && flushedLSN > walDurable {
@@ -1437,7 +1463,7 @@ func (e *Engine) flushRunsBatchWithStop(
 
 		if batchPages >= coldFlushChunkMaxPages {
 			if err := flushChunk(); err != nil {
-				return flushed, err
+				return flushed, dirtyFlushed, err
 			}
 			if stopFn != nil && stopFn() {
 				break
@@ -1446,11 +1472,11 @@ func (e *Engine) flushRunsBatchWithStop(
 	}
 
 	if err := flushChunk(); err != nil {
-		return flushed, err
+		return flushed, dirtyFlushed, err
 	}
 	for _, runID := range deltaRuns {
 		if e.isClosing() {
-			return flushed, ErrEngineClosed
+			return flushed, dirtyFlushed, ErrEngineClosed
 		}
 		if e.isRunInApplyingBatch(runID) {
 			continue
@@ -1458,21 +1484,24 @@ func (e *Engine) flushRunsBatchWithStop(
 		if stopFn != nil && stopFn() {
 			break
 		}
-		didFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
+		didFlush, dirtyFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
 		if err != nil {
 			if errors.Is(err, record.ErrNotFound) {
 				continue
 			}
-			return flushed, err
+			return flushed, dirtyFlushed, err
 		}
 		if didFlush {
 			flushed++
+			if dirtyFlush {
+				dirtyFlushed++
+			}
 			if drainLocalCaches {
 				e.alloc.DrainLocalCaches()
 			}
 		}
 	}
-	return flushed, nil
+	return flushed, dirtyFlushed, nil
 }
 
 // FlushAgedRuns sweeps all sprigs and flushes every TierHot or
@@ -1572,6 +1601,13 @@ func (e *Engine) FlushForPressure() (int, error) {
 	overBytes := e.alloc.AllocatedBytes() > threshold
 	classExhausted := e.alloc.HasExhaustedClass()
 	if !overBytes && !classExhausted {
+		if e.applyOOMNeedSpill.CompareAndSwap(true, false) {
+			if e.inFlightColdFlushes.Load() > 0 {
+				e.resetApplyOOM()
+			} else {
+				e.applyOOMSpillEmpty.Store(true)
+			}
+		}
 		return 0, nil
 	}
 	if classExhausted {
@@ -1579,6 +1615,17 @@ func (e *Engine) FlushForPressure() (int, error) {
 		overBytes = e.alloc.AllocatedBytes() > threshold
 		classExhausted = e.alloc.HasExhaustedClass()
 		if !overBytes && !classExhausted {
+			// No runs were flushed to cold (DrainLocalCaches may have only
+			// reclaimed chunks rolled back by the failing record itself). If
+			// the post-spill retry succeeds, applyDecodedWALRecord resets the
+			// OOM streak; if it still OOMs, count this as an empty spill.
+			if e.applyOOMNeedSpill.CompareAndSwap(true, false) {
+				if e.inFlightColdFlushes.Load() > 0 {
+					e.resetApplyOOM()
+				} else {
+					e.applyOOMSpillEmpty.Store(true)
+				}
+			}
 			return 0, nil
 		}
 	}
@@ -1594,6 +1641,13 @@ func (e *Engine) FlushForPressure() (int, error) {
 
 	spPtr := e.index.sprigs.Load()
 	if spPtr == nil {
+		if e.applyOOMNeedSpill.CompareAndSwap(true, false) {
+			if e.inFlightColdFlushes.Load() > 0 {
+				e.resetApplyOOM()
+			} else {
+				e.applyOOMSpillEmpty.Store(true)
+			}
+		}
 		return 0, nil
 	}
 	sprigs := *spPtr
@@ -1645,9 +1699,16 @@ func (e *Engine) FlushForPressure() (int, error) {
 	stopFn := func() bool {
 		return e.alloc.AllocatedBytes() <= threshold && !e.alloc.HasExhaustedClass()
 	}
-	flushed, err := e.flushRunsBatchWithStop(ids, false, 0, classExhausted, stopFn)
+	flushed, dirtyFlushed, err := e.flushRunsBatchWithStop(ids, false, 0, classExhausted, stopFn)
 	if classExhausted && flushed > 0 {
 		e.alloc.DrainLocalCaches()
+	}
+	if err == nil {
+		if dirtyFlushed > 0 || e.inFlightColdFlushes.Load() > 0 {
+			e.resetApplyOOM()
+		} else if e.applyOOMNeedSpill.CompareAndSwap(true, false) {
+			e.applyOOMSpillEmpty.Store(true)
+		}
 	}
 	return flushed, err
 }

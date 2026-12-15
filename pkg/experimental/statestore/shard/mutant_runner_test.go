@@ -635,8 +635,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugInstallRollbackSkipsObserverHook",
 			File:       "runtime_install.go",
-			Anchor:     "\t\tif obs, ok := r.engine.(installRollbackObserver); ok {\n\t\t\tobs.OnInstallRollback()\n\t\t}",
-			Replace:    "\t\tif obs, ok := r.engine.(installRollbackObserver); false && ok {\n\t\t\tobs.OnInstallRollback()\n\t\t}",
+			Anchor:     "\t\tr.quorumLSN.Store(0)\n\t\tif obs, ok := r.engine.(installRollbackObserver); ok {\n\t\t\tobs.OnInstallRollback()\n\t\t}\n\t\tr.broadcastCommitWaiters()",
+			Replace:    "\t\tr.quorumLSN.Store(0)\n\t\tif obs, ok := r.engine.(installRollbackObserver); false && ok {\n\t\t\tobs.OnInstallRollback()\n\t\t}\n\t\tr.broadcastCommitWaiters()",
 			TargetTest: "^TestRuntimeStage5_ResetFromSnapshotInvokesOnInstallRollback$",
 		},
 		{

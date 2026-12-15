@@ -1102,15 +1102,51 @@ func (e *Engine) applyWALRecord(
 
 // maxApplyOOMRetries caps consecutive zero-progress ErrOutOfMemory failures on
 // the same replicated WAL LSN before follower apply fails closed and escalates
-// to NeedsCatchup instead of spinning indefinitely.
-const maxApplyOOMRetries int32 = 4
+// to NeedsCatchup instead of spinning indefinitely. Escalation additionally
+// requires minApplyOOMEscalationWindow of monotonic elapsed time with empty
+// spills and zero in-flight cold flushes so normal cold Fdatasync latency never
+// triggers a spurious snapshot catchup.
+const (
+	maxApplyOOMRetries          int32 = 4
+	minApplyOOMEscalationWindow       = time.Second
+)
 
-func (e *Engine) recordApplyOOM(lsn uint64) int32 {
-	if e.applyOOMLSN.Swap(lsn) != lsn {
-		e.applyOOMCount.Store(1)
-		return 1
+func (e *Engine) resetApplyOOM() {
+	e.applyOOMLSN.Store(0)
+	e.applyOOMCount.Store(0)
+	e.applyOOMStartNS.Store(0)
+	e.applyOOMNeedSpill.Store(false)
+	e.applyOOMSpillEmpty.Store(false)
+}
+
+func (e *Engine) recordApplyOOM(lsn uint64) (int32, time.Duration) {
+	nowNS := int64(e.clock.MonoNow())
+	if nowNS < 0 {
+		nowNS = 0
 	}
-	return e.applyOOMCount.Add(1)
+	if e.applyOOMLSN.Swap(lsn) != lsn {
+		// Store nowNS+1 so 0 remains the unset sentinel even when SimClock starts at MonoNow()==0.
+		e.applyOOMStartNS.Store(nowNS + 1)
+		e.applyOOMCount.Store(1)
+		return 1, 0
+	}
+	startTok := e.applyOOMStartNS.Load()
+	if startTok == 0 {
+		if e.applyOOMStartNS.CompareAndSwap(0, nowNS+1) {
+			startTok = nowNS + 1
+		} else {
+			startTok = e.applyOOMStartNS.Load()
+		}
+	}
+	attempts := e.applyOOMCount.Add(1)
+	if startTok == 0 {
+		return attempts, 0
+	}
+	elapsed := time.Duration(nowNS - (startTok - 1))
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return attempts, elapsed
 }
 
 func (e *Engine) applyDecodedWALRecord(
@@ -1122,19 +1158,37 @@ func (e *Engine) applyDecodedWALRecord(
 ) error {
 	err := e.applyDecodedWALRecordInner(baseCtx, d, coldFlushedLSN, skipTombFlush, holdLifecycle)
 	if err == nil {
-		if e.applyOOMLSN.Load() != 0 {
-			e.applyOOMLSN.Store(0)
-			e.applyOOMCount.Store(0)
+		if e.applyOOMLSN.Load() != 0 || e.applyOOMNeedSpill.Load() || e.applyOOMSpillEmpty.Load() {
+			e.resetApplyOOM()
 		}
 		return nil
 	}
 	if errors.Is(err, ErrOutOfMemory) && !holdLifecycle && !e.inWALRecovery.Load() && d.rec.LSN > 0 {
-		attempts := e.recordApplyOOM(d.rec.LSN)
-		if attempts >= maxApplyOOMRetries {
+		// Never escalate while acting as primary / during promotion catch-up,
+		// or while any cold flush is actively in flight (e.g. cold Fdatasync).
+		if e.rt == nil || !e.rt.ReplicaOnly() || e.inFlightColdFlushes.Load() > 0 {
+			e.resetApplyOOM()
+			return err
+		}
+		if e.cold != nil {
+			// Only count a strike on the post-spill retry after SpillForHeadroom
+			// ran FlushForPressure and found 0 runs to flush with 0 in-flight
+			// cold flushes.
+			if !e.applyOOMSpillEmpty.Swap(false) {
+				e.applyOOMNeedSpill.Store(true)
+				return err
+			}
+			if e.inFlightColdFlushes.Load() > 0 {
+				e.resetApplyOOM()
+				return err
+			}
+		}
+		attempts, elapsed := e.recordApplyOOM(d.rec.LSN)
+		if attempts >= maxApplyOOMRetries && elapsed >= minApplyOOMEscalationWindow {
 			return shard.WrapClass(
 				shard.ClassFatalStorage,
-				fmt.Errorf("engine: unrecoverable slab OOM applying lsn %d after %d attempts: %w: %w",
-					d.rec.LSN, attempts, ErrOutOfMemory, shard.ErrNeedsCatchup),
+				fmt.Errorf("engine: unrecoverable slab OOM applying lsn %d after %d empty-spill attempts over %s: %w: %w",
+					d.rec.LSN, attempts, elapsed, ErrOutOfMemory, shard.ErrNeedsCatchup),
 			)
 		}
 	}
@@ -2397,8 +2451,7 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 
 	e.catchupColdFlushedLSN = nil
 	e.catchupColdMaxFlushedLSN = 0
-	e.applyOOMLSN.Store(0)
-	e.applyOOMCount.Store(0)
+	e.resetApplyOOM()
 
 	if oldAlloc != nil {
 		_ = oldAlloc.Close()
@@ -3323,8 +3376,7 @@ func (e *Engine) retainCatchupColdDedup(
 ) {
 	e.catchupColdFlushedLSN = nil
 	e.catchupColdMaxFlushedLSN = 0
-	e.applyOOMLSN.Store(0)
-	e.applyOOMCount.Store(0)
+	e.resetApplyOOM()
 
 	var maxFlushed uint64
 	if len(coldFlushedLSN) > 0 {

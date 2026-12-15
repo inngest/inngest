@@ -449,6 +449,10 @@ type Engine struct {
 	beforeWaitStagedTailCommitForTest atomic.Pointer[func()]
 	applyOOMLSN                       atomic.Uint64
 	applyOOMCount                     atomic.Int32
+	applyOOMStartNS                   atomic.Int64
+	applyOOMNeedSpill                 atomic.Bool
+	applyOOMSpillEmpty                atomic.Bool
+	inFlightColdFlushes               atomic.Int32
 	replayActive                      atomic.Int32
 	inWALRecovery      atomic.Bool
 	recentDelMu        sync.Mutex

@@ -467,8 +467,10 @@ func (r *Runtime) AbortSnapshotInstall() error {
 	// and failed after RecShardReset(snapLSN) was appended, wiping snapshot
 	// files without restoring the marker would make recovery reopen an empty
 	// shard at snapLSN with NeedsCatchup == false.
+	hasMarkerStore := false
 	markerOK := true
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
+		hasMarkerStore = true
 		if markerErr := markerStore.WriteInstallMarker(); markerErr != nil {
 			slog.Warn("shard: write install marker failed during abort; preserving installed snapshot data",
 				"shard_id", r.shardID, "err", markerErr)
@@ -487,7 +489,8 @@ func (r *Runtime) AbortSnapshotInstall() error {
 		// staged snapshot files have been removed, release any WAL floor (> 1)
 		// pinned during an earlier ResetFromSnapshot marker-restore failure
 		// (matching WipeForInstall and ShardInstall.tla InstallAbortRestoreMarkerAndWipe).
-		if r.walRegistered.Load() && r.reclaimFloor.Load() > 1 {
+		// WAL-only engines without an InstallMarkerStore must never ForgetShard.
+		if hasMarkerStore && markerOK && r.walRegistered.Load() && r.reclaimFloor.Load() > 1 {
 			if r.walRegistered.Swap(false) {
 				r.reclaimFloor.Store(0)
 				if r.walCoord != nil {

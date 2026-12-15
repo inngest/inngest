@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -171,7 +173,7 @@ func TestOOMFollowerApplyUnflushableFailsClosedAndLatchesCatchup(t *testing.T) {
 		_ = follower.ApplyReplicatedWithCommit(all, lastLSN)
 
 		require.Eventually(t, func() bool {
-			clk.Advance(25 * time.Millisecond)
+			clk.Advance(100 * time.Millisecond)
 			return follower.UnhealthyError() != nil && follower.NeedsCatchup()
 		}, 2*time.Second, 2*time.Millisecond,
 			"unflushable OOM without cold store must latch UnhealthyError and NeedsCatchup instead of spinning forever")
@@ -232,7 +234,7 @@ func TestOOMFollowerApplyUnflushableFailsClosedAndLatchesCatchup(t *testing.T) {
 		_ = follower.ApplyReplicatedWithCommit(all, lastLSN)
 
 		require.Eventually(t, func() bool {
-			clk.Advance(25 * time.Millisecond)
+			clk.Advance(100 * time.Millisecond)
 			return follower.UnhealthyError() != nil && follower.NeedsCatchup()
 		}, 2*time.Second, 2*time.Millisecond,
 			"unresolvable OOM with cold store must fail closed and latch UnhealthyError + NeedsCatchup")
@@ -516,6 +518,294 @@ func TestOOMSlabExhaustionDetectorsAndOverflowCapFlush(t *testing.T) {
 		require.False(t, alloc.ClassNeedsFlush(2), "ClassNeedsFlush must self-heal stale bit when free slabs exist")
 		require.Zero(t, alloc.ExhaustedClassMask(), "stale bit must be cleared")
 		require.False(t, alloc.HasExhaustedClass())
+	})
+}
+
+type oomColdSyncGate struct {
+	sys.FileStore
+	mu        sync.Mutex
+	armed     bool
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+}
+
+func newOOMColdSyncGate(base sys.FileStore) *oomColdSyncGate {
+	return &oomColdSyncGate{
+		FileStore: base,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+}
+
+func (g *oomColdSyncGate) arm() {
+	g.mu.Lock()
+	g.armed = true
+	g.mu.Unlock()
+}
+
+func (g *oomColdSyncGate) unpark() {
+	g.mu.Lock()
+	g.armed = false
+	rel := g.release
+	g.mu.Unlock()
+	select {
+	case <-rel:
+	default:
+		close(rel)
+	}
+}
+
+func (g *oomColdSyncGate) Open(name string) (sys.File, error) {
+	f, err := g.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &oomColdSyncGateFile{File: f, gate: g}, nil
+}
+
+type oomColdSyncGateFile struct {
+	sys.File
+	gate *oomColdSyncGate
+}
+
+func (f *oomColdSyncGateFile) Fdatasync() error {
+	f.gate.mu.Lock()
+	armed, release := f.gate.armed, f.gate.release
+	f.gate.mu.Unlock()
+	if armed {
+		f.gate.enterOnce.Do(func() { close(f.gate.entered) })
+		<-release
+	}
+	return f.File.Fdatasync()
+}
+
+// TestOOMFollowerApplyEscalationGating verifies Decision 1:
+//   - An in-flight cold flush during follower apply OOM never prematurely
+//     escalates to NeedsCatchup, and apply succeeds once the flush completes.
+//   - 4+ empty-spill OOM retries within < 1s monotonic time never prematurely
+//     escalate until both empty spills and >= 1s monotonic window have elapsed.
+//   - Promotion / primary catch-up (!ReplicaOnly) never escalates to NeedsCatchup.
+func TestOOMFollowerApplyEscalationGating(t *testing.T) {
+	t.Run("InFlightColdFlushPreventsPrematureEscalation", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
+		primary, recs := newCapturingPrimary(t, 67, clk, 6701, 64<<20)
+
+		walFS := sim.NewSimFS(sim.NewRand(6702))
+		coldGate := newOOMColdSyncGate(sim.NewSimFS(sim.NewRand(6703)))
+		follower, err := New(
+			WithShardID(67),
+			WithClock(clk),
+			WithWALStore(walFS),
+			WithColdStore(coldGate, cold.WithSyncIO(true)),
+			WithCommitTracking(true),
+			WithHighWaterMark(0.75),
+			WithKeyTTL(time.Hour),
+			// 2 slabs (8 MiB): run 0 occupies Slab 0 (Class 0) + Slab 1 (Class 1).
+			WithArenaBytes(8<<20),
+		)
+		require.NoError(t, err)
+		defer func() {
+			coldGate.unpark()
+			_ = follower.Close()
+		}()
+		_, _, _, err = follower.Fence()
+		require.NoError(t, err)
+		follower.UnfenceFollower(1)
+
+		// Replicate id0 occupying both slabs (Class 0 HeadChunk + Class 1 12 KiB step).
+		id0 := makeFenceTestRunID(67000)
+		_, err = primary.CreateRecord(ctx, makeFenceTestCreateState(id0, "inflight-0"))
+		require.NoError(t, err)
+		_, err = primary.AppendItem(ctx, record.AppendItemReq{
+			ID:     id0,
+			ItemID: "s-12k",
+			Data:   bytes.Repeat([]byte("f"), 12<<10),
+		})
+		require.NoError(t, err)
+
+		batch1 := recs()
+		require.NoError(t, follower.ApplyReplicatedWithCommit(batch1, batch1[len(batch1)-1].LSN))
+		require.Equal(t, batch1[len(batch1)-1].LSN, follower.AppliedLSN())
+		require.Equal(t, 0, follower.SlabStats().FreeSlabs)
+
+		// Hold FlushRun(id0) inside cold Fdatasync so id0 stays in TierFlushing
+		// with inFlightColdFlushes > 0 and SpillForHeadroom finds 0 other runs.
+		coldGate.arm()
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- follower.FlushRun(id0)
+		}()
+		select {
+		case <-coldGate.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FlushRun(id0) to enter cold Fdatasync")
+		}
+		require.Greater(t, follower.inFlightColdFlushes.Load(), int32(0))
+
+		// Replicate id1 as a single CreateRecord needing Class 2 (40 KiB event).
+		id1 := makeFenceTestRunID(67001)
+		ev40K := bytes.Repeat([]byte("e"), 40<<10)
+		req1 := makeFenceTestCreateState(id1, "inflight-1")
+		req1.Events = [][]byte{ev40K}
+		_, err = primary.CreateRecord(ctx, req1)
+		require.NoError(t, err)
+
+		all := recs()
+		batch2 := all[len(batch1):]
+		lastLSN := all[len(all)-1].LSN
+		require.NoError(t, follower.ApplyReplicatedWithCommit(batch2, lastLSN))
+
+		// Drive >= 10 OOM retries over 2 seconds of virtual time while the cold
+		// Fdatasync is still in flight. Must NEVER escalate to NeedsCatchup.
+		for i := 0; i < 10; i++ {
+			clk.Advance(200 * time.Millisecond)
+			_, _, stepErr := follower.Runtime().StepApplyUpTo(ctx, lastLSN)
+			if stepErr != nil {
+				require.ErrorIs(t, stepErr, ErrOutOfMemory)
+				require.NotErrorIs(t, stepErr, shard.ErrNeedsCatchup)
+			}
+			require.NoError(t, follower.UnhealthyError())
+			require.False(t, follower.NeedsCatchup())
+			require.False(t, follower.IsFenced())
+		}
+
+		// Release cold Fdatasync; id0 frees its slabs and id1 must apply cleanly.
+		coldGate.unpark()
+		select {
+		case fErr := <-flushErrCh:
+			require.NoError(t, fErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FlushRun(id0) to complete")
+		}
+
+		require.Eventually(t, func() bool {
+			clk.Advance(25 * time.Millisecond)
+			return follower.AppliedLSN() == lastLSN
+		}, 2*time.Second, 2*time.Millisecond,
+			"follower failed to apply id1 after in-flight cold flush completed: applied=%d committed=%d unhealthy=%v catchup=%v",
+			follower.AppliedLSN(), follower.CommittedLSN(), follower.UnhealthyError(), follower.NeedsCatchup())
+
+		require.NoError(t, follower.UnhealthyError())
+		require.False(t, follower.NeedsCatchup())
+		require.False(t, follower.IsFenced())
+
+		sec1, err := follower.LoadSections(ctx, id1, record.SectionEvents)
+		require.NoError(t, err)
+		require.Len(t, sec1.Events, 1)
+		require.Equal(t, ev40K, sec1.Events[0])
+	})
+
+	t.Run("EscalationRequiresEmptySpillsAndMonotonicWindow", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_910_000, 0))
+		primary, recs := newCapturingPrimary(t, 68, clk, 6801, 64<<20)
+
+		follower, err := New(
+			WithShardID(68),
+			WithClock(clk),
+			WithWALStore(sim.NewSimFS(sim.NewRand(6802))),
+			WithColdStore(sim.NewSimFS(sim.NewRand(6803)), cold.WithSyncIO(true)),
+			WithCommitTracking(true),
+			WithKeyTTL(time.Hour),
+			// Single 4 MiB slab: unresolvable OOM once id0 is flushed to cold.
+			WithArenaBytes(4<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = follower.Close() }()
+		_, _, _, err = follower.Fence()
+		require.NoError(t, err)
+		follower.UnfenceFollower(1)
+
+		id0 := makeFenceTestRunID(68000)
+		_, err = primary.CreateRecord(ctx, makeFenceTestCreateState(id0, "window-0"))
+		require.NoError(t, err)
+		_, err = primary.AppendItem(ctx, record.AppendItemReq{
+			ID:     id0,
+			ItemID: "s-12k",
+			Data:   bytes.Repeat([]byte("w"), 12<<10),
+		})
+		require.NoError(t, err)
+
+		all := recs()
+		lastLSN := all[len(all)-1].LSN
+		require.NoError(t, follower.ApplyReplicatedWithCommit(all, lastLSN))
+
+		// Drive 10 retries over 500ms (< 1s minApplyOOMEscalationWindow).
+		// Must hit >= maxApplyOOMRetries empty spills yet NOT escalate early.
+		for i := 0; i < 10; i++ {
+			clk.Advance(50 * time.Millisecond)
+			_, _, _ = follower.Runtime().StepApplyUpTo(ctx, lastLSN)
+			require.NoError(t, follower.UnhealthyError(), "premature escalation at step %d (%s)", i, clk.MonoNow())
+			require.False(t, follower.NeedsCatchup(), "premature NeedsCatchup at step %d (%s)", i, clk.MonoNow())
+		}
+		require.GreaterOrEqual(t, follower.applyOOMCount.Load(), maxApplyOOMRetries,
+			"expected at least maxApplyOOMRetries empty-spill strikes before 1s floor")
+
+		// Once monotonic clock crosses 1s since first empty-spill OOM, escalation triggers.
+		clk.Advance(600 * time.Millisecond)
+		require.Eventually(t, func() bool {
+			clk.Advance(100 * time.Millisecond)
+			_, _, _ = follower.Runtime().StepApplyUpTo(ctx, lastLSN)
+			return follower.UnhealthyError() != nil && follower.NeedsCatchup()
+		}, 2*time.Second, 2*time.Millisecond)
+
+		require.ErrorIs(t, follower.UnhealthyError(), ErrOutOfMemory)
+		require.True(t, follower.NeedsCatchup())
+		require.True(t, follower.IsFenced())
+	})
+
+	t.Run("PrimaryNeverEscalatesDuringPromotionCatchup", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_920_000, 0))
+		primary, recs := newCapturingPrimary(t, 69, clk, 6901, 64<<20)
+
+		node, err := New(
+			WithShardID(69),
+			WithClock(clk),
+			WithWALStore(sim.NewSimFS(sim.NewRand(6902))),
+			WithCommitTracking(true),
+			WithKeyTTL(time.Hour),
+			WithArenaBytes(4<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = node.Close() }()
+		_, _, _, err = node.Fence()
+		require.NoError(t, err)
+		node.UnfenceFollower(1)
+
+		id0 := makeFenceTestRunID(69000)
+		_, err = primary.CreateRecord(ctx, makeFenceTestCreateState(id0, "promo-0"))
+		require.NoError(t, err)
+		_, err = primary.AppendItem(ctx, record.AppendItemReq{
+			ID:     id0,
+			ItemID: "s-12k",
+			Data:   bytes.Repeat([]byte("p"), 12<<10),
+		})
+		require.NoError(t, err)
+
+		all := recs()
+		lastLSN := all[len(all)-1].LSN
+		require.NoError(t, node.ApplyReplicatedWithCommit(all, lastLSN))
+
+		// Promote to primary (!ReplicaOnly()) while the OOMing record is staged.
+		node.Unfence(2)
+		require.False(t, node.Runtime().ReplicaOnly())
+
+		// Drive 10 retries across 2s of monotonic time: primary must NEVER
+		// escalate to NeedsCatchup or latch UnhealthyError.
+		for i := 0; i < 10; i++ {
+			clk.Advance(200 * time.Millisecond)
+			_, _, stepErr := node.Runtime().StepApplyUpTo(ctx, lastLSN)
+			if stepErr != nil {
+				require.ErrorIs(t, stepErr, ErrOutOfMemory)
+				require.NotErrorIs(t, stepErr, shard.ErrNeedsCatchup)
+			}
+			require.NoError(t, node.UnhealthyError())
+			require.False(t, node.NeedsCatchup())
+			require.False(t, node.IsFenced())
+		}
 	})
 }
 
