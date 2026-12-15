@@ -32,8 +32,10 @@ export default function KeysNavItem({
   const keysPath = pathCreator.keys({ envSlug: activeEnv.slug });
   const signingPath = pathCreator.signingKeys({ envSlug: activeEnv.slug });
   const onKeysPage = location.href.startsWith(keysPath);
+  const secretsPath = pathCreator.secrets({ envSlug: activeEnv.slug });
   const onSigningPage = location.href.startsWith(signingPath);
-  const active = onKeysPage || onSigningPage;
+  const onSecretsPage = location.href.startsWith(secretsPath);
+  const active = onKeysPage || onSigningPage || onSecretsPage;
 
   // Collapsed: keep the existing popover-to-the-right behavior.
   if (collapsed) {
@@ -84,6 +86,18 @@ export default function KeysNavItem({
               </div>
             </Link>
           </PopoverClose>
+          <PopoverClose asChild>
+            <Link to={secretsPath} className="block">
+              <div
+                className={cn(
+                  menuItemClassName,
+                  'hover:bg-canvasSubtle cursor-pointer',
+                )}
+              >
+                Secrets
+              </div>
+            </Link>
+          </PopoverClose>
         </PopoverContent>
       </Popover>
     );
@@ -94,8 +108,10 @@ export default function KeysNavItem({
       active={active}
       keysPath={keysPath}
       signingPath={signingPath}
+      secretsPath={secretsPath}
       onKeysPage={onKeysPage}
       onSigningPage={onSigningPage}
+      onSecretsPage={onSecretsPage}
     />
   );
 }
@@ -104,14 +120,18 @@ function KeysAccordion({
   active,
   keysPath,
   signingPath,
+  secretsPath,
   onKeysPage,
   onSigningPage,
+  onSecretsPage,
 }: {
   active: boolean;
   keysPath: string;
   signingPath: string;
+  secretsPath: string;
   onKeysPage: boolean;
   onSigningPage: boolean;
+  onSecretsPage: boolean;
 }) {
   // Default to open when a child page is active, so the user lands with the
   // current selection already visible.
@@ -163,6 +183,17 @@ function KeysAccordion({
             )}
           >
             Event key
+          </Link>
+          <Link
+            to={secretsPath}
+            className={cn(
+              'my-0.5 flex h-7 items-center rounded px-1 text-sm leading-tight',
+              onSecretsPage
+                ? 'bg-canvasSubtle text-basis'
+                : 'hover:bg-canvasSubtle text-muted',
+            )}
+          >
+            Secrets
           </Link>
         </div>
       )}

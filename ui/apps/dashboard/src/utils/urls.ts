@@ -332,6 +332,9 @@ export const pathCreator = {
   signingKeys({ envSlug }: { envSlug: string }) {
     return `/env/${envSlug}/manage/signing-key`;
   },
+  secrets({ envSlug }: { envSlug: string }) {
+    return `/env/${envSlug}/manage/secrets`;
+  },
   support({ ref }: { ref?: string } = {}) {
     return `https://support.inngest.com/${ref ? `?ref=${ref}` : ''}`;
   },
