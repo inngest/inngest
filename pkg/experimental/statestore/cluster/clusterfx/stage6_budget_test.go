@@ -1,0 +1,332 @@
+package clusterfx
+
+import (
+	"context"
+	"runtime/debug"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStage6ClusterFXConfigValidateAndDefaults(t *testing.T) {
+	fourEngineBase := func() Config {
+		return Config{
+			NodeID:               "stage6-node-1",
+			BindAddr:             "127.0.0.1:9001",
+			RaftAddr:             "127.0.0.1:9002",
+			DataDir:              t.TempDir(),
+			ShardCount:           16,
+			IdemShardCount:       4,
+			KVShardCount:         4,
+			QueueShardCount:      4,
+			ReplicationFactor:    1,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 16 << 30,
+		}
+	}
+
+	t.Run("default_four_engine_config_validates_and_populates_defaults", func(t *testing.T) {
+		cfg := fourEngineBase()
+		require.NoError(t, cfg.Validate())
+
+		def := cfg.withDefaults()
+		require.Equal(t, int64(128<<20), def.IdemPebbleCacheBytes)
+		require.Equal(t, queueengine.DefaultQueueArenaMaxBytes, def.QueueArenaMaxBytes)
+		require.Equal(t, queueengine.DefaultReadyHubMaxEntries, def.QueueReadyHubMaxEntries)
+		require.Equal(t, queueengine.DefaultReadyHubMaxEntriesPerScope, def.QueueReadyHubMaxEntriesPerScope)
+		require.Equal(t, cluster.DefaultWALMaxPendingBytes, def.WALMaxPendingBytes)
+		require.Equal(t, cluster.DefaultMinFreeDiskBytes, def.MinFreeDiskBytes)
+		require.Equal(t, cluster.DefaultDiskRejectUsedPct, def.DiskRejectUsedPct)
+		require.Equal(t, cluster.DefaultDiskRecoverUsedPct, def.DiskRecoverUsedPct)
+		require.Equal(t, cluster.DefaultDiskProbeInterval, def.DiskProbeInterval)
+		require.GreaterOrEqual(t, def.RunIndexBudgetBytes, cluster.MinAutoRunIndexBudgetBytes)
+
+		// Large WALSegmentBytes raises default MinFreeDiskBytes to 2*WALSegmentBytes.
+		bigSeg := fourEngineBase()
+		bigSeg.WALSegmentBytes = 2 << 30
+		require.Equal(t, uint64(4<<30), bigSeg.withDefaults().MinFreeDiskBytes)
+
+		// Negative QueueArenaMaxBytes / WALMaxPendingBytes remain explicitly disabled.
+		unlim := fourEngineBase()
+		unlim.QueueArenaMaxBytes = -1
+		unlim.WALMaxPendingBytes = -1
+		require.NoError(t, unlim.Validate())
+		unlimDef := unlim.withDefaults()
+		require.Equal(t, int64(-1), unlimDef.QueueArenaMaxBytes)
+		require.Equal(t, int64(-1), unlimDef.WALMaxPendingBytes)
+	})
+
+	t.Run("rejects_undersized_idem_pebble_cache", func(t *testing.T) {
+		cfg := fourEngineBase()
+		// 4 idem replicas * 2 * 8 MiB + 32 MiB min block cache = 96 MiB required.
+		cfg.IdemPebbleCacheBytes = 64 << 20
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble idem cache")
+
+		cfg.IdemPebbleCacheBytes = 96 << 20
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("rejects_oversized_off_heap_budget", func(t *testing.T) {
+		cfg := fourEngineBase()
+		cfg.NodeRunArenaBudgetBytes = 12 << 30 // 75% of 16 GiB > 65%
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "off-heap")
+
+		cfg2 := fourEngineBase()
+		cfg2.RunIndexBudgetBytes = 12 << 30 // explicit oversized RunIndex > 65%
+		err = cfg2.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "off-heap")
+	})
+
+	t.Run("rejects_invalid_disk_and_queue_readyhub_options", func(t *testing.T) {
+		cfg := fourEngineBase()
+		cfg.DiskRejectUsedPct = 1
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.DiskRejectUsedPct = 2
+		require.NoError(t, cfg.Validate())
+		def := cfg.withDefaults()
+		require.Equal(t, 2, def.DiskRejectUsedPct)
+		require.Equal(t, 1, def.DiskRecoverUsedPct)
+
+		cfg = fourEngineBase()
+		cfg.DiskRejectUsedPct = 100
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.DiskRejectUsedPct = 85
+		cfg.DiskRecoverUsedPct = 85
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.DiskProbeInterval = -time.Millisecond
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.QueueReadyHubMaxEntries = -1
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.QueueReadyHubMaxEntriesPerScope = -1
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+	})
+}
+
+func TestStage6ClusterFXStartupAppliesGoMemLimit(t *testing.T) {
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevGC := debug.SetGCPercent(-1)
+	debug.SetGCPercent(prevGC)
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(prevLimit)
+		debug.SetGCPercent(prevGC)
+	})
+
+	newCfg := func(t *testing.T) Config {
+		return Config{
+			NodeID:               "node-gomemlimit",
+			AZ:                   "az-a",
+			BindAddr:             "127.0.0.1:0",
+			RaftAddr:             reserveTCPAddr(t),
+			DataDir:              t.TempDir(),
+			ShardCount:           2,
+			IdemShardCount:       1,
+			ReplicationFactor:    1,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 16 << 30,
+			DisableDiskAdmission: true,
+			Metrics:              MetricsNone,
+			ReportInterval:       50 * time.Millisecond,
+			StepInterval:         100 * time.Millisecond,
+			EngineOpts:           testEngineOpts(),
+			TuneRaft:             fastTestRaft,
+			Logger:               logger.VoidLogger(),
+		}
+	}
+
+	t.Run("default_library_store_does_not_mutate_process_gomemlimit", func(t *testing.T) {
+		const sentinel int64 = 654 << 20
+		debug.SetMemoryLimit(sentinel)
+		t.Setenv("GOMEMLIMIT", "")
+
+		cfg := newCfg(t)
+		require.False(t, cfg.ApplyProcessGoMemLimit)
+		s, err := New(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+
+		require.Equal(t, sentinel, debug.SetMemoryLimit(-1), "default library Store.Start must not mutate process-wide GOMEMLIMIT")
+	})
+
+	t.Run("applies_when_enabled_and_env_unset_without_touching_gogc", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		cfg := newCfg(t)
+		cfg.ApplyProcessGoMemLimit = true
+		s, err := New(cfg)
+		require.NoError(t, err)
+		wantPlan, _, err := s.cfg.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Positive(t, wantPlan.RecommendedGoMemLimit)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+
+		require.Equal(t, wantPlan.RecommendedGoMemLimit, debug.SetMemoryLimit(-1))
+		curGC := debug.SetGCPercent(-1)
+		debug.SetGCPercent(curGC)
+		require.Equal(t, prevGC, curGC, "startup must never modify GOGC")
+	})
+
+	t.Run("skips_when_enabled_and_GOMEMLIMIT_env_set", func(t *testing.T) {
+		const sentinel int64 = 777 << 20
+		debug.SetMemoryLimit(sentinel)
+		t.Setenv("GOMEMLIMIT", "8GiB")
+
+		cfg := newCfg(t)
+		cfg.ApplyProcessGoMemLimit = true
+		s, err := New(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+
+		require.Equal(t, sentinel, debug.SetMemoryLimit(-1), "explicit GOMEMLIMIT env must not be overridden")
+	})
+}
+
+func TestStage6ClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
+	t.Run("default_zero_node_budgets_forward_derived_values_for_rebalancing", func(t *testing.T) {
+		cfg := Config{
+			NodeID:               "node-derived-budgets",
+			AZ:                   "az-a",
+			BindAddr:             "127.0.0.1:0",
+			RaftAddr:             reserveTCPAddr(t),
+			DataDir:              t.TempDir(),
+			ShardCount:           2,
+			IdemShardCount:       1,
+			QueueShardCount:      2,
+			QueueUseMemCold:      true,
+			QueueUseMemColdIndex: true,
+			ReplicationFactor:    1,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 8 << 30, // 8 GiB -> tail=800MiB/5=128MiB(clamped); queue=min(1.2GiB, 512MiB)=512MiB/2=256MiB
+			DisableDiskAdmission: true,
+			Metrics:              MetricsNone,
+			ReportInterval:       50 * time.Millisecond,
+			StepInterval:         100 * time.Millisecond,
+			EngineOpts:           testEngineOpts(),
+			TuneRaft:             fastTestRaft,
+			Logger:               logger.VoidLogger(),
+		}
+		// Explicitly tighten per-shard queue max to 64 MiB and tail to confirm
+		// dynamic rebalancing visibly changes live shard caps from defaults.
+		cfg.QueueArenaMaxBytes = 64 << 20
+		cfg.NodeMemoryTotalBytes = 4 << 30 // 4 GiB -> queue budget=min(600MiB,128MiB)=128MiB (64MiB/shard), tail=400MiB/5=80MiB (<128MiB default!)
+
+		s, err := New(cfg)
+		require.NoError(t, err)
+		wantPlan, _, err := s.cfg.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Positive(t, wantPlan.NodeRunArenaBudgetBytes)
+		require.Positive(t, wantPlan.NodeQueueArenaBudgetBytes)
+		require.Positive(t, wantPlan.NodeTailBudgetBytes)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+		require.NoError(t, s.WaitReady(ctx))
+
+		tbl := s.Coordinator().Table()
+		require.NotNil(t, tbl)
+		require.Len(t, tbl.QueueShardIDs, 2)
+		require.Len(t, tbl.RunShardIDs, 2)
+
+		node := s.Node()
+		require.NotNil(t, node)
+		for _, qid := range tbl.QueueShardIDs {
+			qs := node.QueueShard(qid)
+			require.NotNil(t, qs)
+			require.Equal(t, wantPlan.PerShardQueueArenaBytes, qs.ArenaMaxBytes())
+		}
+		for _, sid := range tbl.RunShardIDs {
+			rep := node.Replica(sid)
+			require.NotNil(t, rep)
+			require.Equal(t, int(wantPlan.PerShardTailMaxBytes), rep.Tail().MaxBytes())
+		}
+	})
+
+	t.Run("explicit_unlimited_queue_arena_is_preserved", func(t *testing.T) {
+		cfg := Config{
+			NodeID:               "node-unlim-queue",
+			AZ:                   "az-a",
+			BindAddr:             "127.0.0.1:0",
+			RaftAddr:             reserveTCPAddr(t),
+			DataDir:              t.TempDir(),
+			QueueShardCount:      2,
+			QueueUseMemCold:      true,
+			QueueUseMemColdIndex: true,
+			QueueArenaMaxBytes:   -1,
+			ReplicationFactor:    1,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 4 << 30,
+			DisableDiskAdmission: true,
+			Metrics:              MetricsNone,
+			ReportInterval:       50 * time.Millisecond,
+			StepInterval:         100 * time.Millisecond,
+			TuneRaft:             fastTestRaft,
+			Logger:               logger.VoidLogger(),
+		}
+
+		s, err := New(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+		require.NoError(t, s.WaitReady(ctx))
+
+		tbl := s.Coordinator().Table()
+		require.NotNil(t, tbl)
+		require.Len(t, tbl.QueueShardIDs, 2)
+		node := s.Node()
+		for _, qid := range tbl.QueueShardIDs {
+			qs := node.QueueShard(qid)
+			require.NotNil(t, qs)
+			require.Zero(t, qs.ArenaMaxBytes(), "explicit QueueArenaMaxBytes < 0 must keep queue arena unlimited")
+		}
+	})
+}

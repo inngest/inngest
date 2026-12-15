@@ -696,13 +696,13 @@ func (*idemGateFactory) ShardIDs(tbl *cluster.Table) []uint32 { return tbl.IdemS
 func (*idemGateFactory) ConfigureNode(opts *gateClusterOpts, numShards int) {
 	opts.numIdemShards = numShards
 	opts.idemPebble = true
-	opts.idemPebbleCacheBytes = 16 << 20
+	opts.idemPebbleCacheBytes = 128 << 20
 }
 
 func (*idemGateFactory) TinyLimitsConfig(opts *gateClusterOpts) {
 	opts.numIdemShards = 1
 	opts.idemPebble = true
-	opts.idemPebbleCacheBytes = 16 << 20
+	opts.idemPebbleCacheBytes = 128 << 20
 }
 
 // applyIdemTinyOverlay lowers an IdemStore's Pebble overlay hard cap to a few
@@ -4833,7 +4833,9 @@ func runGateContinuousWriterChaosCatchupForFactory(t *testing.T, f gateEngineFac
 			ReportInterval:              reportInterval,
 			AckTimeout:                  250 * time.Millisecond,
 			KeyTTL:                      24 * time.Hour,
-			IdemPebbleCacheBytes:        16 << 20,
+			IdemPebbleCacheBytes:        32 << 20,
+			IdemPebbleMemTableBytes:     2 << 20,
+			IdemMinBlockCacheBytes:      4 << 20,
 			IdemPebbleFS:                idemFS,
 			KVPebbleFS:                  kvFS,
 			KVCacheBytes:                32 << 20,

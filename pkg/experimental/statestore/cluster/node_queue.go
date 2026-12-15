@@ -275,6 +275,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		OnOverlayPressure:                n.signalCommitPersist,
 		OverlayBytes:                     n.cfg.QueueOverlayBytes,
 		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
+		ArenaMaxBytes:                    max(int64(0), n.cfg.QueueArenaMaxBytes),
 		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
 		DisableColdRunEviction:           n.cfg.QueueDisableColdRunEviction,
 		ColdRunEvictBatchSize:            n.cfg.QueueColdRunEvictBatchSize,

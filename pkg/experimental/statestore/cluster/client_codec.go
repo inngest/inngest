@@ -11,6 +11,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -150,6 +151,10 @@ const (
 	// durability I/O error.  without it the client sees a generic error and
 	// cannot tell a fatal storage fault from a transient one.
 	WireErrWALHalted
+
+	// WireErrOverloaded preserves typed *shard.OverloadError rejections across
+	// RPC boundaries, carrying the 1-byte shard.OverloadReason in WireError.Data.
+	WireErrOverloaded
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -218,9 +223,30 @@ func EncodeWireError(err error) WireError {
 		}
 	}
 
-	switch {
-	case errors.Is(err, wal.ErrWALHalted):
+	if errors.Is(err, wal.ErrWALHalted) {
 		return WireError{Code: WireErrWALHalted, Msg: err.Error()}
+	}
+	if oe, ok := shard.IsOverload(err); ok &&
+		!errors.Is(err, kvstore.ErrOverlayFull) &&
+		!errors.Is(err, stqueue.ErrOverlayFull) &&
+		!errors.Is(err, stqueue.ErrArenaFull) &&
+		!errors.Is(err, ErrIdemOverlayFull) {
+		detail := oe.Detail
+		if oe.Err != nil {
+			if detail != "" {
+				detail += ": " + oe.Err.Error()
+			} else {
+				detail = oe.Err.Error()
+			}
+		}
+		return WireError{
+			Code: WireErrOverloaded,
+			Msg:  detail,
+			Data: []byte{byte(oe.Reason)},
+		}
+	}
+
+	switch {
 	case errors.Is(err, statestore.ErrNotFound):
 		return WireError{Code: WireErrNotFound, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrAlreadyExists):
@@ -386,6 +412,15 @@ func DecodeWireError(we WireError) error {
 
 	case WireErrWALHalted:
 		return wrapSentinel(wal.ErrWALHalted, we.Msg)
+	case WireErrOverloaded:
+		reason := shard.OverloadUnknown
+		if len(we.Data) >= 1 {
+			reason = shard.OverloadReason(we.Data[0])
+		}
+		return &shard.OverloadError{
+			Reason: reason,
+			Detail: we.Msg,
+		}
 	case WireErrNotFound:
 		return wrapSentinel(statestore.ErrNotFound, we.Msg)
 	case WireErrRecordAlreadyExists:

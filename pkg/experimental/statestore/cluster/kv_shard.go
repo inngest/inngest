@@ -1433,11 +1433,14 @@ func mapKVShardErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := shard.IsOverload(err); ok {
-		if errors.Is(err, kvstore.ErrOverlayFull) {
-			return err
+	if oe, ok := shard.IsOverload(err); ok {
+		if oe.Reason == shard.OverloadOverlayBudget {
+			if errors.Is(err, kvstore.ErrOverlayFull) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", kvstore.ErrOverlayFull, err)
 		}
-		return fmt.Errorf("%w: %w", kvstore.ErrOverlayFull, err)
+		return err
 	}
 	if errors.Is(err, kvstore.ErrOverlayFull) {
 		return &shard.OverloadError{Reason: shard.OverloadOverlayBudget, Err: err}

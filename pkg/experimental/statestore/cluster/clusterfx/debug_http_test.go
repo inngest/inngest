@@ -55,11 +55,12 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 		ClaimTTL:          24 * time.Hour,
 		ReportInterval:    50 * time.Millisecond,
 		StepInterval:      100 * time.Millisecond,
-		Metrics:           MetricsNone,
-		TopKSampleRate:    1,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Metrics:              MetricsNone,
+		DisableDiskAdmission: true,
+		TopKSampleRate:       1,
+		EngineOpts:           testEngineOpts(),
+		TuneRaft:             fastTestRaft,
+		Logger:               logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)

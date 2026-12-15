@@ -95,7 +95,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--bootstrap-expect", "3",
 		"--shards", "64",
 		"--idem-shards", "8",
-		"--idem-pebble-cache-bytes", "134217728",
+		"--idem-pebble-cache-bytes", "201326592",
 		"--rf", "3",
 		"--key-ttl", "48h",
 		"--claim-ttl", "12h",
@@ -140,7 +140,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 3, cfg.BootstrapExpect)
 	require.Equal(t, 64, cfg.ShardCount)
 	require.Equal(t, 8, cfg.IdemShardCount)
-	require.Equal(t, int64(134217728), cfg.IdemPebbleCacheBytes)
+	require.Equal(t, int64(201326592), cfg.IdemPebbleCacheBytes)
 	require.Equal(t, 3, cfg.ReplicationFactor)
 	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
 	require.Equal(t, 12*time.Hour, cfg.ClaimTTL)
@@ -613,7 +613,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"RUN_HIGH_WATERMARK", "0.8")
 	t.Setenv(envPrefix+"RUN_MAINT_INTERVAL", "-1s")
 	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
-	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "33554432")
+	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "100663296")
 	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
 	t.Setenv(envPrefix+"MOUNT_CONCURRENCY", "5")
 
@@ -632,7 +632,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, 0.8, cfg.RunHighWaterMark)
 	require.Equal(t, -time.Second, cfg.RunMaintInterval)
 	require.Equal(t, int64(536870912), cfg.RunIndexBudgetBytes)
-	require.Equal(t, int64(33554432), cfg.IdemPebbleCacheBytes)
+	require.Equal(t, int64(100663296), cfg.IdemPebbleCacheBytes)
 	require.Equal(t, 8, cfg.MaxConcurrentCatchups)
 	require.Equal(t, 5, cfg.MountConcurrency)
 }

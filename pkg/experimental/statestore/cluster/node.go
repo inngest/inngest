@@ -62,8 +62,25 @@ const (
 	DefaultRunMaintInterval = 5 * time.Second
 
 	// DefaultIdemPebbleCacheBytes is the default shared Pebble block cache size
-	// across disk-backed IdemStore shards on a node (64 MiB).
-	DefaultIdemPebbleCacheBytes int64 = 64 << 20
+	// across disk-backed IdemStore shards on a node (128 MiB, covering 4 default
+	// Idem shards * 2 * 8 MiB memtables plus 64 MiB block cache).
+	DefaultIdemPebbleCacheBytes int64 = 128 << 20
+
+	// DefaultDiskRejectUsedPct is the default disk usage percentage threshold at
+	// which primary client writes are rejected with OverloadDiskFull.
+	DefaultDiskRejectUsedPct = 90
+
+	// DefaultDiskRecoverUsedPct is the default disk usage percentage threshold
+	// below which disk-full rejection clears (hysteresis below reject).
+	DefaultDiskRecoverUsedPct = 85
+
+	// DefaultDiskProbeInterval is the default cadence for background disk space
+	// probes feeding NodeWALCoordinator's lock-free disk-full latch.
+	DefaultDiskProbeInterval = 500 * time.Millisecond
+
+	// DefaultMinFreeDiskBytes is the default minimum free disk headroom floor
+	// enforced in production (clusterfx) configurations (2 GiB).
+	DefaultMinFreeDiskBytes uint64 = 2 << 30
 
 	// DefaultMaxConcurrentCatchups is the default node-wide limit on
 	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
@@ -173,6 +190,39 @@ type NodeConfig struct {
 	WALSegmentBytes    int64
 	WALDelay           time.Duration
 	WALKeepReplayBytes int64
+	// WALMaxPendingBytes caps buffered, unflushed shared WAL bytes before
+	// primary client writes reject with OverloadWALPending. Zero defaults to
+	// DefaultWALMaxPendingBytes (64 MiB); negative disables the cap.
+	WALMaxPendingBytes int64
+	// MinFreeDiskBytes configures the minimum free disk headroom floor in bytes
+	// for disk-space write admission. On direct NodeConfig, disk-space admission
+	// is enabled whenever MinFreeDiskBytes > 0 or DiskRejectUsedPct > 0.
+	MinFreeDiskBytes uint64
+	// DiskRejectUsedPct configures the disk usage percentage [2..99] at which
+	// primary client writes reject with OverloadDiskFull. Zero leaves disk
+	// admission disabled on direct NodeConfig unless MinFreeDiskBytes > 0 (in
+	// which case it defaults to DefaultDiskRejectUsedPct = 90).
+	DiskRejectUsedPct int
+	// DiskRecoverUsedPct configures the hysteresis recovery percentage
+	// (< DiskRejectUsedPct) below which OverloadDiskFull clears. Zero defaults
+	// to min(DefaultDiskRecoverUsedPct, max(1, rejectPct-5)) when enabled.
+	DiskRecoverUsedPct int
+	// DiskProbeInterval controls how often the background disk probe loop
+	// refreshes NodeWALCoordinator's lock-free disk-space snapshot. Zero
+	// defaults to DefaultDiskProbeInterval (500ms).
+	DiskProbeInterval time.Duration
+
+	// Node-wide memory planning and dynamic per-shard cap rebalancing budgets.
+	// Zero leaves each dimension unconfigured on direct NodeConfig.
+	// NodeRunArenaBudgetBytes, NodeQueueArenaBudgetBytes, and
+	// NodeTailBudgetBytes drive live per-shard cap rebalancing on mount/unmount;
+	// NodeStagingBudgetBytes is reserved against Go heap for startup memory-fit
+	// validation.
+	NodeMemoryTotalBytes      int64
+	NodeRunArenaBudgetBytes   int64
+	NodeQueueArenaBudgetBytes int64
+	NodeTailBudgetBytes       int64
+	NodeStagingBudgetBytes    int64
 	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
 	// before it needs catchup, or reports Stuck while in InSync.  a follower
 	// outside InSync needs catchup at this limit also when it has not heard
@@ -215,8 +265,16 @@ type NodeConfig struct {
 
 	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes across
 	// disk-backed ShardKindIdem shards mounted on this node. Zero defaults to
-	// DefaultIdemPebbleCacheBytes (64 MiB).
+	// DefaultIdemPebbleCacheBytes (128 MiB).
 	IdemPebbleCacheBytes int64
+	// IdemPebbleMemTableBytes is the per-shard Pebble memtable size in bytes for
+	// mounted disk-backed Idem shards. Zero defaults to
+	// DefaultIdemPebbleMemTableBytes (8 MiB).
+	IdemPebbleMemTableBytes int64
+	// IdemMinBlockCacheBytes is the minimum block cache headroom reserved for
+	// Idem Pebble SST index/filter/data blocks after accounting for memtables.
+	// Zero defaults to DefaultMinIdemBlockCacheBytes (32 MiB).
+	IdemMinBlockCacheBytes int64
 	// IdemPebbleFS optionally overrides the Pebble VFS for ShardKindIdem shards.
 	IdemPebbleFS vfs.FS
 
@@ -238,8 +296,12 @@ type NodeConfig struct {
 	QueueUseMemColdIndex        bool
 	QueueColdIndexMemTableBytes int
 	QueuePebbleFS               vfs.FS
-	QueueOverlayBytes           int64
-	QueueOverlayPressureBytes   int64
+	QueueOverlayBytes         int64
+	QueueOverlayPressureBytes int64
+	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
+	// arena in bytes (0 = default/unbounded on direct NodeConfig unless
+	// NodeQueueArenaBudgetBytes > 0; < 0 = explicit unlimited).
+	QueueArenaMaxBytes int64
 	// QueueFinalizePoolMaxBytes caps each mounted queue shard's dedicated
 	// 64-byte off-heap finalize slab pool (0 = 16 MiB default, < 0 = unlimited).
 	QueueFinalizePoolMaxBytes             int64
@@ -326,6 +388,12 @@ func (c NodeConfig) validateRunConfig() error {
 	if c.IdemPebbleCacheBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
 	}
+	if c.IdemPebbleMemTableBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.IdemPebbleMemTableBytes must be >= 0 (got %d): %w", c.IdemPebbleMemTableBytes, statestore.ErrInvalidArg)
+	}
+	if c.IdemMinBlockCacheBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.IdemMinBlockCacheBytes must be >= 0 (got %d): %w", c.IdemMinBlockCacheBytes, statestore.ErrInvalidArg)
+	}
 	if c.ShardKinds.Accepts(ShardKindRun) {
 		maxRuns, initialRuns, numSprigs, arenaBytes := c.effectiveRunSizing()
 		if c.RunIndexBudgetBytes > 0 {
@@ -367,6 +435,57 @@ func (c NodeConfig) validateRunConfig() error {
 	return nil
 }
 
+func (c NodeConfig) validateBudgetAndAdmissionConfig() error {
+	if c.NodeMemoryTotalBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeMemoryTotalBytes must be >= 0 (got %d): %w", c.NodeMemoryTotalBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeRunArenaBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeRunArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeRunArenaBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeQueueArenaBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeTailBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeTailBudgetBytes must be >= 0 (got %d): %w", c.NodeTailBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeStagingBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeStagingBudgetBytes must be >= 0 (got %d): %w", c.NodeStagingBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.DiskRejectUsedPct < 0 || c.DiskRejectUsedPct == 1 || c.DiskRejectUsedPct >= 100 {
+		return fmt.Errorf("cluster: NodeConfig.DiskRejectUsedPct must be 0 or in [2, 99] (got %d): %w", c.DiskRejectUsedPct, statestore.ErrInvalidArg)
+	}
+	if c.DiskRecoverUsedPct < 0 || c.DiskRecoverUsedPct >= 100 {
+		return fmt.Errorf("cluster: NodeConfig.DiskRecoverUsedPct must be in [0, 99] (got %d): %w", c.DiskRecoverUsedPct, statestore.ErrInvalidArg)
+	}
+	effReject := c.DiskRejectUsedPct
+	if effReject == 0 {
+		effReject = DefaultDiskRejectUsedPct
+	}
+	if c.DiskRecoverUsedPct > 0 && c.DiskRecoverUsedPct >= effReject {
+		return fmt.Errorf("cluster: NodeConfig.DiskRecoverUsedPct (%d) must be < DiskRejectUsedPct (%d): %w", c.DiskRecoverUsedPct, effReject, statestore.ErrInvalidArg)
+	}
+	if c.DiskProbeInterval < 0 {
+		return fmt.Errorf("cluster: NodeConfig.DiskProbeInterval must be >= 0 (got %v): %w", c.DiskProbeInterval, statestore.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (c NodeConfig) diskAdmissionEnabled() bool {
+	return c.DiskRejectUsedPct > 0 || c.MinFreeDiskBytes > 0
+}
+
+func (c NodeConfig) effectiveDiskLimits() (minFreeBytes uint64, rejectUsedPct, recoverUsedPct int) {
+	rejectUsedPct = c.DiskRejectUsedPct
+	if rejectUsedPct == 0 {
+		rejectUsedPct = DefaultDiskRejectUsedPct
+	}
+	recoverUsedPct = c.DiskRecoverUsedPct
+	if recoverUsedPct == 0 {
+		recoverUsedPct = min(DefaultDiskRecoverUsedPct, max(1, rejectUsedPct-5))
+	}
+	return c.MinFreeDiskBytes, rejectUsedPct, recoverUsedPct
+}
+
 func (c NodeConfig) withDefaults() NodeConfig {
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -382,6 +501,18 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.IdemPebbleCacheBytes == 0 {
 		c.IdemPebbleCacheBytes = DefaultIdemPebbleCacheBytes
+	}
+	if c.IdemPebbleMemTableBytes == 0 {
+		c.IdemPebbleMemTableBytes = DefaultIdemPebbleMemTableBytes
+	}
+	if c.IdemMinBlockCacheBytes == 0 {
+		c.IdemMinBlockCacheBytes = DefaultMinIdemBlockCacheBytes
+	}
+	if c.WALMaxPendingBytes == 0 {
+		c.WALMaxPendingBytes = DefaultWALMaxPendingBytes
+	}
+	if c.DiskProbeInterval == 0 {
+		c.DiskProbeInterval = DefaultDiskProbeInterval
 	}
 	if c.MaxConcurrentCatchups == 0 {
 		c.MaxConcurrentCatchups = DefaultMaxConcurrentCatchups
@@ -455,6 +586,7 @@ type mountedShard struct {
 	kind          ShardKind
 	eng           *engine.Engine
 	idem          *IdemStore
+	idemPebble    bool
 	kv            *KVShard
 	kvPebble      bool
 	kvBulkReadSem chan struct{}
@@ -650,8 +782,9 @@ type Node struct {
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
 
-	adminDebugHandler atomic.Pointer[Handler]
-	metrics           nodeMetrics
+	adminDebugHandler         atomic.Pointer[Handler]
+	metrics                   nodeMetrics
+	lastPerShardRunArenaBytes atomic.Int64
 
 	bgWG sync.WaitGroup
 }
@@ -696,6 +829,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("cluster: NodeConfig.ReplNodeByteBudgetBytes must be >= 0 (got %d): %w", cfg.ReplNodeByteBudgetBytes, statestore.ErrInvalidArg)
 	}
 	if err := cfg.validateRunConfig(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateBudgetAndAdmissionConfig(); err != nil {
 		return nil, err
 	}
 	if err := cfg.validateKVConfig(); err != nil {
@@ -752,6 +888,16 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 			return nil, fmt.Errorf("cluster: open node wal: %w", err)
 		}
 		walCoord = wal.NewNodeWALCoordinator(w, cfg.Clock)
+		if cfg.WALMaxPendingBytes > 0 {
+			walCoord.SetMaxWALPendingBytes(cfg.WALMaxPendingBytes)
+		} else {
+			walCoord.SetMaxWALPendingBytes(0)
+		}
+		if cfg.diskAdmissionEnabled() {
+			minFree, rejectPct, recoverPct := cfg.effectiveDiskLimits()
+			walCoord.SetDiskSpaceLimits(minFree, rejectPct, recoverPct)
+			walCoord.RefreshDiskSpace()
+		}
 	}
 
 	var catchupLimiter *wal.DrainLimiter
@@ -980,7 +1126,62 @@ func (n *Node) Start(ctx context.Context) error {
 	if !n.startBGGoroutine(func() { n.queueMaintLoop(n.nodeCtx) }) {
 		return ErrReplicaClosed
 	}
+	if n.walCoord != nil && n.cfg.diskAdmissionEnabled() {
+		n.walCoord.RefreshDiskSpace()
+		if !n.startBGGoroutine(func() { n.diskProbeLoop(n.nodeCtx) }) {
+			return ErrReplicaClosed
+		}
+	}
 	return nil
+}
+
+// diskProbeLoop periodically refreshes NodeWALCoordinator's lock-free
+// disk-space snapshot off the write path using the injected sys.Clock.
+func (n *Node) diskProbeLoop(ctx context.Context) {
+	if n.walCoord == nil {
+		return
+	}
+	interval := n.cfg.DiskProbeInterval
+	if interval <= 0 {
+		interval = DefaultDiskProbeInterval
+	}
+	tickCh := make(chan struct{}, 1)
+	var timerMu sync.Mutex
+	stopped := false
+	var timer sys.Timer
+
+	scheduleNext := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if stopped {
+			return
+		}
+		timer = n.clock.AfterFunc(interval, func() {
+			select {
+			case tickCh <- struct{}{}:
+			default:
+			}
+		})
+	}
+	scheduleNext()
+	defer func() {
+		timerMu.Lock()
+		stopped = true
+		if timer != nil {
+			timer.Stop()
+		}
+		timerMu.Unlock()
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tickCh:
+			n.walCoord.RefreshDiskSpace()
+			scheduleNext()
+		}
+	}
 }
 
 func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) {
@@ -2054,7 +2255,12 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	n.mu.RUnlock()
 
 	var diskFree, diskTotal uint64
-	if n.cfg.DataDir != "" {
+	if n.walCoord != nil && n.cfg.diskAdmissionEnabled() {
+		if free, total, _, ok := n.walCoord.RefreshDiskSpace(); ok {
+			diskFree, diskTotal = free, total
+		}
+	}
+	if diskFree == 0 && diskTotal == 0 && n.cfg.DataDir != "" {
 		diskFree, diskTotal = diskSpaceForPath(n.cfg.DataDir)
 	}
 
@@ -2335,11 +2541,13 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 	}
 
 	// Unmount replicas no longer assigned to this node.
+	unmountedAny := false
 	for shardID, ms := range existing {
 		if _, keep := assignedSet[shardID]; keep {
 			continue
 		}
 		n.unmountShard(ms, true)
+		unmountedAny = true
 	}
 
 	// Collect newly assigned shards (assigned is already in deterministic
@@ -2364,6 +2572,9 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		for sid, ms := range newlyMounted {
 			existing[sid] = ms
 		}
+	}
+	if unmountedAny || len(newlyMounted) > 0 {
+		n.rebalancePerShardMemoryCaps()
 	}
 
 	// Reconcile all assigned shards in deterministic ShardID order.
@@ -2553,6 +2764,147 @@ func (n *Node) mountedRunCount() int {
 	return count
 }
 
+func (n *Node) usesPebbleIdem() bool {
+	return !n.cfg.InMemory && ((n.cfg.ShardFSFactory == nil && n.cfg.DataDir != "") || n.cfg.IdemPebbleFS != nil)
+}
+
+func (n *Node) mountedPebbleIdemCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	count := 0
+	for _, ms := range n.replicas {
+		if ms.idem != nil && ms.idemPebble {
+			count++
+		}
+	}
+	return count
+}
+
+func (n *Node) validatePebbleIdemShardMount(sr ShardRow, targetIdemCount int) error {
+	if err := ValidateIdemPebbleCacheBudget(
+		n.cfg.IdemPebbleCacheBytes,
+		n.cfg.IdemMinBlockCacheBytes,
+		targetIdemCount,
+		n.cfg.IdemPebbleMemTableBytes,
+	); err != nil {
+		return fmt.Errorf("cluster: mount idem shard %d: %w", sr.ShardID, err)
+	}
+	return nil
+}
+
+// rebalancePerShardMemoryCaps dynamically adjusts mounted Run arena, Queue
+// arena, Queue ReadyHub, and replication Tail caps whenever shards mount or
+// unmount and node-level budgets are configured.
+func (n *Node) rebalancePerShardMemoryCaps() {
+	hasRunBudget := n.cfg.NodeRunArenaBudgetBytes > 0
+	hasQueueBudget := n.cfg.NodeQueueArenaBudgetBytes > 0 && n.cfg.QueueArenaMaxBytes >= 0
+	hasTailBudget := n.cfg.NodeTailBudgetBytes > 0
+	hasReadyHubBudget := n.cfg.QueueReadyHubMaxEntries > 0
+	if !hasRunBudget && !hasQueueBudget && !hasTailBudget && !hasReadyHubBudget {
+		return
+	}
+
+	n.mu.RLock()
+	if n.closed {
+		n.mu.RUnlock()
+		return
+	}
+	var (
+		runCount, queueCount, kvCount, idemCount int
+		runEngines                               []*engine.Engine
+		queueShards                              []*QueueShard
+		replicas                                 []*Replica
+	)
+	for _, ms := range n.replicas {
+		if ms == nil {
+			continue
+		}
+		switch ms.kind {
+		case ShardKindRun:
+			if ms.eng != nil {
+				runCount++
+				runEngines = append(runEngines, ms.eng)
+			}
+		case ShardKindQueue:
+			if ms.queue != nil {
+				queueCount++
+				queueShards = append(queueShards, ms.queue)
+			}
+		case ShardKindKV:
+			if ms.kv != nil {
+				kvCount++
+			}
+		case ShardKindIdem:
+			if ms.idem != nil {
+				idemCount++
+			}
+		}
+		if ms.replica != nil {
+			replicas = append(replicas, ms.replica)
+		}
+	}
+	n.mu.RUnlock()
+
+	totalShards := runCount + queueCount + kvCount + idemCount
+	if totalShards == 0 {
+		return
+	}
+
+	perShardMaxRun := int64(n.cfg.RunArenaBytes)
+	if perShardMaxRun <= 0 {
+		perShardMaxRun = DefaultPerShardMaxRunArenaBytes
+	}
+	perShardMaxQueue := n.cfg.QueueArenaMaxBytes
+	if perShardMaxQueue <= 0 {
+		perShardMaxQueue = DefaultPerShardMaxQueueArenaBytes
+	}
+
+	var runBudget, queueBudget, tailBudget int64
+	if hasRunBudget {
+		runBudget = n.cfg.NodeRunArenaBudgetBytes
+	}
+	if hasQueueBudget {
+		queueBudget = n.cfg.NodeQueueArenaBudgetBytes
+	}
+	if hasTailBudget {
+		tailBudget = n.cfg.NodeTailBudgetBytes
+	}
+	perShardRun, perShardQueue, perShardTail := DerivePerShardMemoryCaps(
+		runBudget, queueBudget, tailBudget,
+		perShardMaxRun, perShardMaxQueue,
+		runCount, queueCount, totalShards,
+	)
+
+	if hasRunBudget && perShardRun > 0 {
+		n.lastPerShardRunArenaBytes.Store(perShardRun)
+		for _, eng := range runEngines {
+			eng.SetMaxActiveArenaBytes(perShardRun)
+		}
+	}
+	if hasQueueBudget && perShardQueue > 0 {
+		for _, qs := range queueShards {
+			qs.SetArenaMaxBytes(perShardQueue)
+		}
+	}
+	if hasReadyHubBudget && queueCount > 0 {
+		perShardEntries := max(1, n.cfg.QueueReadyHubMaxEntries/queueCount)
+		perScopeEntries := n.cfg.QueueReadyHubMaxEntriesPerScope
+		if perScopeEntries > perShardEntries {
+			perScopeEntries = perShardEntries
+		}
+		for _, qs := range queueShards {
+			if hub := qs.ReadyHub(); hub != nil {
+				hub.SetLimits(perShardEntries, perScopeEntries)
+			}
+		}
+	}
+	if hasTailBudget && perShardTail > 0 {
+		for _, rep := range replicas {
+			rep.SetTailMaxBytes(perShardTail)
+		}
+	}
+}
+
 func (n *Node) isClosed() bool {
 	n.mu.RLock()
 	closed := n.closed
@@ -2613,11 +2965,14 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 	// so parallel mounts cannot bypass RunIndex or KV cache budget caps.
 	existingRun := n.mountedRunCount()
 	existingPebbleKV, existingPebbleQueue := n.mountedPebbleCounts()
+	existingPebbleIdem := n.mountedPebbleIdemCount()
 	usesPebbleKV := n.usesPebbleKV()
 	usesPebbleQueue := n.usesPebbleQueue()
+	usesPebbleIdem := n.usesPebbleIdem()
 	plannedRun := 0
 	plannedPebbleKV := 0
 	plannedPebbleQueue := 0
+	plannedPebbleIdem := 0
 
 	mountErrs = make(map[uint32]error)
 	tasks := make([]ShardRow, 0, len(toMount))
@@ -2629,6 +2984,14 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 				continue
 			}
 			plannedRun++
+		case ShardKindIdem:
+			if usesPebbleIdem {
+				if err := n.validatePebbleIdemShardMount(sr, existingPebbleIdem+plannedPebbleIdem+1); err != nil {
+					mountErrs[sr.ShardID] = err
+					continue
+				}
+				plannedPebbleIdem++
+			}
 		case ShardKindKV:
 			if usesPebbleKV {
 				if err := n.validatePebbleKVShardMount(sr, existingPebbleKV+plannedPebbleKV+1, existingPebbleQueue+plannedPebbleQueue); err != nil {
@@ -2955,7 +3318,8 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			CommitTracking: true,
 			StartFenced:    true,
 		}
-		if !n.cfg.InMemory && ((n.cfg.ShardFSFactory == nil && n.cfg.DataDir != "") || n.cfg.IdemPebbleFS != nil) {
+		isPebbleIdem := false
+		if n.usesPebbleIdem() {
 			if n.cfg.DataDir != "" {
 				idemCfg.PebbleDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", sr.ShardID), "idem")
 			} else {
@@ -2963,14 +3327,17 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			}
 			idemCfg.PebbleSharedCache = n.getOrCreateIdemCache()
 			idemCfg.PebbleCacheBytes = n.cfg.IdemPebbleCacheBytes
+			idemCfg.PebbleMemTableBytes = n.cfg.IdemPebbleMemTableBytes
 			idemCfg.PebbleFS = n.cfg.IdemPebbleFS
 			idemCfg.SnapFS = nil
+			isPebbleIdem = true
 		}
 		idem, err := NewIdemStore(idemCfg)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open idem store shard %d: %w", sr.ShardID, err)
 		}
 		ms.idem = idem
+		ms.idemPebble = isPebbleIdem
 		ms.store = idem
 		ms.snap = idem.FileSnapshotStore()
 		repCfg.IdemStore = idem

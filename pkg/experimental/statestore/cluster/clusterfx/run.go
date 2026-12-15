@@ -25,6 +25,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	cfg = cfg.withDefaults()
+	cfg.ApplyProcessGoMemLimit = true
 	if shutdown, err := setupMeter(cfg.Metrics); err != nil {
 		return err
 	} else if shutdown != nil {

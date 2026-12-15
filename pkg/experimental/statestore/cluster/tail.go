@@ -698,6 +698,53 @@ func (t *Tail) MaxBytes() int {
 	return t.maxBytes
 }
 
+// SetMaxBytes dynamically updates the maximum byte capacity of the tail ring,
+// clamping non-positive values to 1, and immediately evicts oldest entries beyond
+// the new limit so shrinking a shard's tail budget releases Go heap promptly.
+func (t *Tail) SetMaxBytes(maxBytes int64) {
+	if maxBytes < 1 {
+		maxBytes = 1
+	}
+	if maxBytes > int64(math.MaxInt) {
+		maxBytes = int64(math.MaxInt)
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.maxBytes = int(maxBytes)
+	for _, sub := range t.subscribers {
+		sub.maxBytes = maxBytes
+	}
+	t.evictLocked()
+
+	// Release oversized backing ring arrays when shrinking sharply reduces occupancy.
+	if len(t.ring) > 256 && t.count <= len(t.ring)/4 {
+		if t.count == 0 {
+			t.ring = nil
+			t.ringCumStart = nil
+			t.head = 0
+		} else {
+			newCap := max(64, t.count*2)
+			if newCap > t.maxRecords {
+				newCap = t.maxRecords
+			}
+			if newCap < len(t.ring) {
+				shrunk := make([]wal.Record, newCap)
+				shrunkCum := make([]uint64, newCap)
+				for i := range t.count {
+					src := (t.head + i) % len(t.ring)
+					shrunk[i] = t.ring[src]
+					shrunkCum[i] = t.ringCumStart[src]
+				}
+				t.ring = shrunk
+				t.ringCumStart = shrunkCum
+				t.head = 0
+			}
+		}
+	}
+}
+
 // MaxRecords returns the configured maximum record capacity of the tail ring.
 func (t *Tail) MaxRecords() int {
 	t.mu.Lock()

@@ -2,11 +2,15 @@ package cluster
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore"
 )
 
 const (
@@ -16,6 +20,83 @@ const (
 	MinAutoRunIndexBudgetBytes int64 = 64 << 20 // 64 MiB
 
 	defaultAutoRunIndexBudgetPercent = 40
+
+	// DefaultMinIdemBlockCacheBytes is the minimum block cache headroom
+	// reserved for Idem Pebble SST index, Bloom filter, and hot data blocks
+	// after accounting for active and recycled memtables across all mounted
+	// Idem replicas on a node.
+	DefaultMinIdemBlockCacheBytes int64 = 32 << 20 // 32 MiB
+
+	// DefaultIdemPebbleMemTableBytes is the default per-replica Pebble
+	// memtable size for disk-backed Idem shards (8 MiB).
+	DefaultIdemPebbleMemTableBytes int64 = 8 << 20 // 8 MiB
+
+	// MinGoMemLimitBytes is the lowest GOMEMLIMIT value recommended by
+	// PlanNodeMemoryBudget when node memory is known.
+	MinGoMemLimitBytes int64 = 64 << 20 // 64 MiB
+
+	// DefaultPerShardMaxRunArenaBytes caps any single Run shard's slab arena
+	// when deriving per-shard caps from the node-wide Run arena budget.
+	DefaultPerShardMaxRunArenaBytes int64 = 512 << 20 // 512 MiB
+
+	// DefaultPerShardMaxQueueArenaBytes caps any single Queue shard's arena
+	// when deriving per-shard caps from the node-wide Queue arena budget.
+	DefaultPerShardMaxQueueArenaBytes int64 = 256 << 20 // 256 MiB
+
+	// DefaultWALMaxPendingBytes is the default node-wide WAL pending write
+	// buffer budget accounted against Go heap reservations.
+	DefaultWALMaxPendingBytes int64 = 64 << 20 // 64 MiB
+
+	// DefaultQueueFinalizePoolPerShardBytes is the nominal per-Queue-replica
+	// off-heap finalize pool reservation before capping to the node share.
+	DefaultQueueFinalizePoolPerShardBytes int64 = 16 << 20 // 16 MiB
+
+	// MinPerShardArenaBytes is the lower bound for derived per-shard Run and
+	// Queue arena sizes (and the Run arena alignment granularity).
+	MinPerShardArenaBytes int64 = 4 << 20 // 4 MiB
+
+	// MinPerShardTailBytes and MaxPerShardTailBytes bound the derived per-shard
+	// replication tail ring byte cap.
+	MinPerShardTailBytes int64 = 1 << 20   // 1 MiB
+	MaxPerShardTailBytes int64 = 128 << 20 // 128 MiB
+
+	// MinPerShardStagingBytes and MaxPerShardStagingBytes bound the derived
+	// per-shard WAL staging byte cap.
+	MinPerShardStagingBytes int64 = 1 << 20   // 1 MiB
+	MaxPerShardStagingBytes int64 = 128 << 20 // 128 MiB
+
+	// MinNodeTailBudgetBytes and MaxNodeTailBudgetBytes clamp the default
+	// node-wide replication tail budget (10% of node RAM).
+	MinNodeTailBudgetBytes int64 = 16 << 20 // 16 MiB
+	MaxNodeTailBudgetBytes int64 = 2 << 30  // 2 GiB
+
+	// MinNodeStagingBudgetBytes and MaxNodeStagingBudgetBytes clamp the default
+	// node-wide staging budget (10% of node RAM).
+	MinNodeStagingBudgetBytes int64 = 16 << 20 // 16 MiB
+	MaxNodeStagingBudgetBytes int64 = 2 << 30  // 2 GiB
+
+	// GoroutineReservePerPebbleShardBytes accounts for goroutine stacks of
+	// Pebble-backed shards (KV, Queue, Idem; ~21 goroutines per shard).
+	GoroutineReservePerPebbleShardBytes int64 = 256 << 10 // 256 KiB
+
+	// GoroutineReservePerRunShardBytes accounts for goroutine stacks of a Run
+	// shard.
+	GoroutineReservePerRunShardBytes int64 = 64 << 10 // 64 KiB
+
+	defaultNodeRunArenaBudgetPercent      = 25
+	defaultNodeQueueArenaBudgetPercent    = 15
+	defaultNodeQueueFinalizeBudgetPercent = 5
+	defaultNodeTailBudgetPercent          = 10
+	defaultNodeStagingBudgetPercent       = 10
+	maxOffHeapReservePercent              = 65
+	maxTotalReservePercent                = 90
+	goMemLimitHeadroomPercent             = 85
+
+	fallbackNodeRunArenaBytes       int64 = 4 << 30
+	fallbackNodeQueueArenaBytes     int64 = 2 << 30
+	fallbackNodeQueueFinalizeBytes  int64 = 512 << 20
+	fallbackNodeTailBudgetBytes     int64 = 128 << 20
+	fallbackNodeStagingBudgetBytes  int64 = 128 << 20
 
 	// cgroupV1UnlimitedSentinel filters out the Linux cgroup v1 "no limit"
 	// sentinel values (typically ~PAGE_ALIGN(LLONG_MAX) ≈ 9.2e18).
@@ -132,6 +213,468 @@ func perPeerReplMaxInFlightBytesForMemory(memBytes int64, totalShards int) int {
 		return maxPerPeer
 	}
 	return int(perPeer)
+}
+
+// ValidateIdemPebbleCacheBudget verifies that a node's shared Idem Pebble cache
+// is large enough to hold two memtables (active plus recycled) for every
+// mounted Idem replica while retaining at least minBlockCacheBytes for index,
+// filter, and hot data blocks.
+func ValidateIdemPebbleCacheBudget(
+	cacheBytes, minBlockCacheBytes int64,
+	idemReplicas int,
+	memTableBytes int64,
+) error {
+	if cacheBytes <= 0 || minBlockCacheBytes < 0 || idemReplicas < 0 || memTableBytes < 0 {
+		return fmt.Errorf(
+			"cluster: shared pebble idem cache budget arguments invalid (cache=%d minBlock=%d idemReplicas=%d idemMem=%d): %w",
+			cacheBytes, minBlockCacheBytes, idemReplicas, memTableBytes, statestore.ErrInvalidArg,
+		)
+	}
+	var idemBudget int64
+	if idemReplicas > 0 {
+		if memTableBytes <= 0 {
+			return fmt.Errorf("cluster: idem memtable size must be > 0 when idemReplicas=%d: %w",
+				idemReplicas, statestore.ErrInvalidArg)
+		}
+		if memTableBytes > math.MaxInt64/2 {
+			return fmt.Errorf("cluster: shared pebble idem cache budget overflow for memTableBytes=%d: %w",
+				memTableBytes, statestore.ErrInvalidArg)
+		}
+		perIdem := 2 * memTableBytes
+		if int64(idemReplicas) > math.MaxInt64/perIdem {
+			return fmt.Errorf("cluster: shared pebble idem cache budget overflow for idemReplicas=%d memTableBytes=%d: %w",
+				idemReplicas, memTableBytes, statestore.ErrInvalidArg)
+		}
+		idemBudget = int64(idemReplicas) * perIdem
+	}
+	if idemBudget > math.MaxInt64-minBlockCacheBytes {
+		return fmt.Errorf("cluster: shared pebble idem cache budget overflow combining memtables (%d) and minBlockCache (%d): %w",
+			idemBudget, minBlockCacheBytes, statestore.ErrInvalidArg)
+	}
+	required := idemBudget + minBlockCacheBytes
+	if cacheBytes < required {
+		return fmt.Errorf(
+			"cluster: shared pebble idem cache %d bytes < required %d bytes (%d idem replicas * 2 * %d + %d min block cache): %w",
+			cacheBytes, required, idemReplicas, memTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
+		)
+	}
+	return nil
+}
+
+// NodeMemoryBudgetConfig configures node-level off-heap, Go-heap, and per-shard
+// memory planning. Zero-valued fields are derived from NodeTotalBytes (or
+// DetectSystemMemoryBytes() when NodeTotalBytes == 0) and replica counts.
+type NodeMemoryBudgetConfig struct {
+	NodeTotalBytes int64 // 0 -> DetectSystemMemoryBytes()
+
+	RunReplicas   int
+	QueueReplicas int
+	KVReplicas    int
+	IdemReplicas  int
+
+	NodeRunArenaBudgetBytes   int64
+	RunIndexBudgetBytes       int64
+	NodeQueueArenaBudgetBytes int64
+	QueueFinalizePoolMaxBytes int64
+	KVCacheBytes              int64
+	IdemPebbleCacheBytes      int64
+
+	NodeTailBudgetBytes     int64
+	NodeStagingBudgetBytes  int64
+	WALMaxPendingBytes      int64
+	ReplNodeByteBudgetBytes int64
+	BulkRecvBudgetBytes     int64
+
+	PerShardMaxRunArenaBytes   int64
+	PerShardMaxQueueArenaBytes int64
+}
+
+// NodeMemoryPlan summarizes node-level off-heap and Go-heap reservations,
+// recommended GOMEMLIMIT, effective node-wide budgets, and derived per-shard
+// memory caps.
+type NodeMemoryPlan struct {
+	NodeTotalBytes        int64
+	OffHeapReservedBytes  int64
+	GoHeapReservedBytes   int64
+	RecommendedGoMemLimit int64
+
+	// Effective node-wide budgets after deriving defaults and enforcing
+	// per-shard minimums. NodeRunArenaBudgetBytes, NodeQueueArenaBudgetBytes,
+	// and NodeTailBudgetBytes govern dynamic per-shard cap rebalancing;
+	// NodeStagingBudgetBytes is reserved against Go heap for WAL staging fit
+	// checks at startup.
+	NodeRunArenaBudgetBytes   int64
+	NodeQueueArenaBudgetBytes int64
+	NodeTailBudgetBytes       int64
+	NodeStagingBudgetBytes    int64
+
+	PerShardRunArenaBytes   int64
+	PerShardQueueArenaBytes int64
+	PerShardTailMaxBytes    int64
+	PerShardStagingMaxBytes int64
+}
+
+// DerivePerShardMemoryCaps divides node-level Run arena, Queue arena, and
+// replication tail budgets across the currently mounted shard counts, honoring
+// per-shard minimums, maximums, and 4 MiB Run slab alignment.
+func DerivePerShardMemoryCaps(
+	runBudget, queueBudget, tailBudget, maxRun, maxQueue int64,
+	runCount, queueCount, totalCount int,
+) (perShardRun, perShardQueue, perShardTail int64) {
+	if maxRun <= 0 {
+		maxRun = DefaultPerShardMaxRunArenaBytes
+	}
+	if maxQueue <= 0 {
+		maxQueue = DefaultPerShardMaxQueueArenaBytes
+	}
+	if runCount > 0 && runBudget > 0 {
+		perShard := floorTo4MiB(min(maxRun, runBudget/int64(runCount)))
+		if perShard < MinPerShardArenaBytes {
+			perShard = MinPerShardArenaBytes
+		}
+		perShardRun = perShard
+	}
+	if queueCount > 0 && queueBudget > 0 {
+		perShard := min(maxQueue, queueBudget/int64(queueCount))
+		if perShard < MinPerShardArenaBytes {
+			perShard = MinPerShardArenaBytes
+		}
+		perShardQueue = perShard
+	}
+	if tailBudget > 0 {
+		denom := max(int64(1), int64(totalCount))
+		perShardTail = clampInt64(tailBudget/denom, MinPerShardTailBytes, MaxPerShardTailBytes)
+	}
+	return perShardRun, perShardQueue, perShardTail
+}
+
+// PlanNodeMemoryBudget computes and validates a CGO-aware node memory budget
+// plan from cfg.
+func PlanNodeMemoryBudget(cfg NodeMemoryBudgetConfig) (NodeMemoryPlan, error) {
+	return planNodeMemoryBudget(cfg, pebbleUsesOffHeapCGO)
+}
+
+func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeMemoryPlan, error) {
+	if cfg.NodeTotalBytes < 0 ||
+		cfg.RunReplicas < 0 || cfg.QueueReplicas < 0 || cfg.KVReplicas < 0 || cfg.IdemReplicas < 0 ||
+		cfg.NodeRunArenaBudgetBytes < 0 || cfg.RunIndexBudgetBytes < 0 ||
+		cfg.NodeQueueArenaBudgetBytes < 0 || cfg.QueueFinalizePoolMaxBytes < 0 ||
+		cfg.KVCacheBytes < 0 || cfg.IdemPebbleCacheBytes < 0 ||
+		cfg.NodeTailBudgetBytes < 0 || cfg.NodeStagingBudgetBytes < 0 ||
+		cfg.WALMaxPendingBytes < 0 || cfg.ReplNodeByteBudgetBytes < 0 || cfg.BulkRecvBudgetBytes < 0 ||
+		cfg.PerShardMaxRunArenaBytes < 0 || cfg.PerShardMaxQueueArenaBytes < 0 {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: node memory budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
+	}
+
+	nodeTotal := cfg.NodeTotalBytes
+	if nodeTotal == 0 {
+		nodeTotal = DetectSystemMemoryBytes()
+	}
+
+	perShardMaxRunArena := cfg.PerShardMaxRunArenaBytes
+	if perShardMaxRunArena == 0 {
+		perShardMaxRunArena = DefaultPerShardMaxRunArenaBytes
+	}
+	perShardMaxQueueArena := cfg.PerShardMaxQueueArenaBytes
+	if perShardMaxQueueArena == 0 {
+		perShardMaxQueueArena = DefaultPerShardMaxQueueArenaBytes
+	}
+
+	// Derive node-level Run arena budget (default 25% of node RAM when
+	// RunReplicas > 0, capped at RunReplicas * perShardMaxRunArena so sparse
+	// nodes do not over-reserve unused arena bytes).
+	nodeRunArena := cfg.NodeRunArenaBudgetBytes
+	if nodeRunArena == 0 && cfg.RunReplicas > 0 {
+		maxUseful, ok := mulCheckedInt64(int64(cfg.RunReplicas), perShardMaxRunArena)
+		if !ok {
+			maxUseful = math.MaxInt64
+		}
+		if nodeTotal > 0 {
+			nodeRunArena = min(percentOf(nodeTotal, defaultNodeRunArenaBudgetPercent), maxUseful)
+		} else {
+			nodeRunArena = min(fallbackNodeRunArenaBytes, maxUseful)
+		}
+	}
+
+	// Derive node-level Queue arena budget (default 15% of node RAM when
+	// QueueReplicas > 0, capped at QueueReplicas * perShardMaxQueueArena).
+	nodeQueueArena := cfg.NodeQueueArenaBudgetBytes
+	if nodeQueueArena == 0 && cfg.QueueReplicas > 0 {
+		maxUseful, ok := mulCheckedInt64(int64(cfg.QueueReplicas), perShardMaxQueueArena)
+		if !ok {
+			maxUseful = math.MaxInt64
+		}
+		if nodeTotal > 0 {
+			nodeQueueArena = min(percentOf(nodeTotal, defaultNodeQueueArenaBudgetPercent), maxUseful)
+		} else {
+			nodeQueueArena = min(fallbackNodeQueueArenaBytes, maxUseful)
+		}
+	}
+
+	// Derive Queue finalize pool budget (default 16 MiB * QueueReplicas, capped
+	// at 5% of node RAM so high shard densities remain feasible).
+	queueFinalizePool := cfg.QueueFinalizePoolMaxBytes
+	if queueFinalizePool == 0 && cfg.QueueReplicas > 0 {
+		raw, ok := mulCheckedInt64(int64(cfg.QueueReplicas), DefaultQueueFinalizePoolPerShardBytes)
+		if !ok {
+			raw = math.MaxInt64
+		}
+		if nodeTotal > 0 {
+			queueFinalizePool = min(raw, percentOf(nodeTotal, defaultNodeQueueFinalizeBudgetPercent))
+		} else {
+			queueFinalizePool = min(raw, fallbackNodeQueueFinalizeBytes)
+		}
+	}
+
+	nodeTail := cfg.NodeTailBudgetBytes
+	if nodeTail == 0 {
+		if nodeTotal > 0 {
+			nodeTail = clampInt64(percentOf(nodeTotal, defaultNodeTailBudgetPercent), MinNodeTailBudgetBytes, MaxNodeTailBudgetBytes)
+		} else {
+			nodeTail = fallbackNodeTailBudgetBytes
+		}
+	}
+
+	nodeStaging := cfg.NodeStagingBudgetBytes
+	if nodeStaging == 0 {
+		if nodeTotal > 0 {
+			nodeStaging = clampInt64(percentOf(nodeTotal, defaultNodeStagingBudgetPercent), MinNodeStagingBudgetBytes, MaxNodeStagingBudgetBytes)
+		} else {
+			nodeStaging = fallbackNodeStagingBudgetBytes
+		}
+	}
+
+	walMaxPending := cfg.WALMaxPendingBytes
+	if walMaxPending == 0 {
+		walMaxPending = DefaultWALMaxPendingBytes
+	}
+
+	replByteBudget := cfg.ReplNodeByteBudgetBytes
+	if replByteBudget == 0 {
+		replByteBudget = replNodeByteBudgetForMemory(nodeTotal)
+	}
+
+	bulkRecvBudget := cfg.BulkRecvBudgetBytes
+	if bulkRecvBudget == 0 {
+		bulkRecvBudget = nodeBulkRecvBudgetForMemory(nodeTotal)
+	}
+
+	// Account for goroutine stacks: 256 KiB per Pebble-backed shard
+	// (KV/Queue/Idem, ~21 goroutines each) + 64 KiB per Run shard.
+	pebbleShards, ok := addCheckedInt64(int64(cfg.KVReplicas), int64(cfg.QueueReplicas))
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: replica count overflow: %w", statestore.ErrInvalidArg)
+	}
+	pebbleShards, ok = addCheckedInt64(pebbleShards, int64(cfg.IdemReplicas))
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: replica count overflow: %w", statestore.ErrInvalidArg)
+	}
+	pebbleGoroutineBytes, ok := mulCheckedInt64(pebbleShards, GoroutineReservePerPebbleShardBytes)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: pebble goroutine stack reserve overflow: %w", statestore.ErrInvalidArg)
+	}
+	runGoroutineBytes, ok := mulCheckedInt64(int64(cfg.RunReplicas), GoroutineReservePerRunShardBytes)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: run goroutine stack reserve overflow: %w", statestore.ErrInvalidArg)
+	}
+	goroutineReserve, ok := addCheckedInt64(pebbleGoroutineBytes, runGoroutineBytes)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: goroutine stack reserve overflow: %w", statestore.ErrInvalidArg)
+	}
+
+	totalShards, ok := addCheckedInt64(pebbleShards, int64(cfg.RunReplicas))
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: total shard count overflow: %w", statestore.ErrInvalidArg)
+	}
+
+	// Enforce per-shard minimum floors BEFORE validating the node-level 65%
+	// off-heap and 90% combined ceilings so high shard densities on small RAM
+	// (where clamped per-shard minimums exceed node RAM) are rejected honestly.
+	effNodeRunArena := nodeRunArena
+	if cfg.RunReplicas > 0 {
+		minRunTotal, ok := mulCheckedInt64(int64(cfg.RunReplicas), MinPerShardArenaBytes)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: minimum run arena reservation overflow: %w", statestore.ErrInvalidArg)
+		}
+		effNodeRunArena = max(effNodeRunArena, minRunTotal)
+	}
+	effNodeQueueArena := nodeQueueArena
+	if cfg.QueueReplicas > 0 {
+		minQueueTotal, ok := mulCheckedInt64(int64(cfg.QueueReplicas), MinPerShardArenaBytes)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: minimum queue arena reservation overflow: %w", statestore.ErrInvalidArg)
+		}
+		effNodeQueueArena = max(effNodeQueueArena, minQueueTotal)
+	}
+	effNodeTail := nodeTail
+	effNodeStaging := nodeStaging
+	if totalShards > 0 {
+		minTailTotal, ok := mulCheckedInt64(totalShards, MinPerShardTailBytes)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: minimum tail reservation overflow: %w", statestore.ErrInvalidArg)
+		}
+		effNodeTail = max(effNodeTail, minTailTotal)
+
+		minStagingTotal, ok := mulCheckedInt64(totalShards, MinPerShardStagingBytes)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: minimum staging reservation overflow: %w", statestore.ErrInvalidArg)
+		}
+		effNodeStaging = max(effNodeStaging, minStagingTotal)
+	}
+
+	pebbleCaches, ok := addCheckedInt64(cfg.KVCacheBytes, cfg.IdemPebbleCacheBytes)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: pebble cache budget overflow: %w", statestore.ErrInvalidArg)
+	}
+
+	offHeap, ok := sumCheckedInt64(effNodeRunArena, cfg.RunIndexBudgetBytes, effNodeQueueArena, queueFinalizePool)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+	}
+	goHeap, ok := sumCheckedInt64(effNodeTail, effNodeStaging, walMaxPending, replByteBudget, bulkRecvBudget, goroutineReserve)
+	if !ok {
+		return NodeMemoryPlan{}, fmt.Errorf("cluster: go-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+	}
+	if pebbleOffHeap {
+		offHeap, ok = addCheckedInt64(offHeap, pebbleCaches)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow with pebble caches: %w", statestore.ErrInvalidArg)
+		}
+	} else {
+		goHeap, ok = addCheckedInt64(goHeap, pebbleCaches)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: go-heap memory budget overflow with pebble caches: %w", statestore.ErrInvalidArg)
+		}
+	}
+
+	var recommendedGoMemLimit int64
+	if nodeTotal > 0 {
+		maxOffHeap := percentOf(nodeTotal, maxOffHeapReservePercent)
+		if offHeap > maxOffHeap {
+			return NodeMemoryPlan{}, fmt.Errorf(
+				"cluster: off-heap memory reservation %d bytes exceeds %d%% of node RAM (%d / %d bytes): %w",
+				offHeap, maxOffHeapReservePercent, maxOffHeap, nodeTotal, statestore.ErrInvalidArg,
+			)
+		}
+		totalReserved, ok := addCheckedInt64(offHeap, goHeap)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: total memory reservation overflow: %w", statestore.ErrInvalidArg)
+		}
+		maxTotal := percentOf(nodeTotal, maxTotalReservePercent)
+		if totalReserved > maxTotal {
+			return NodeMemoryPlan{}, fmt.Errorf(
+				"cluster: total memory reservation %d bytes (offHeap=%d + goHeap=%d) exceeds %d%% of node RAM (%d / %d bytes): %w",
+				totalReserved, offHeap, goHeap, maxTotalReservePercent, maxTotal, nodeTotal, statestore.ErrInvalidArg,
+			)
+		}
+		availForGo := nodeTotal - offHeap
+		if availForGo < MinGoMemLimitBytes {
+			return NodeMemoryPlan{}, fmt.Errorf(
+				"cluster: available memory for Go runtime %d bytes (nodeTotal=%d - offHeap=%d) is below minimum GOMEMLIMIT %d bytes: %w",
+				availForGo, nodeTotal, offHeap, MinGoMemLimitBytes, statestore.ErrInvalidArg,
+			)
+		}
+		recommendedGoMemLimit = min(availForGo, max(MinGoMemLimitBytes, percentOf(availForGo, goMemLimitHeadroomPercent)))
+		if goHeap > recommendedGoMemLimit {
+			return NodeMemoryPlan{}, fmt.Errorf(
+				"cluster: Go heap reservation %d bytes exceeds recommended GOMEMLIMIT %d bytes (availForGo=%d): %w",
+				goHeap, recommendedGoMemLimit, availForGo, statestore.ErrInvalidArg,
+			)
+		}
+	}
+
+	perShardRun, perShardQueue, perShardTail := DerivePerShardMemoryCaps(
+		effNodeRunArena, effNodeQueueArena, effNodeTail,
+		perShardMaxRunArena, perShardMaxQueueArena,
+		cfg.RunReplicas, cfg.QueueReplicas, int(totalShards),
+	)
+	denom := max(int64(1), totalShards)
+	perShardStaging := clampInt64(effNodeStaging/denom, MinPerShardStagingBytes, MaxPerShardStagingBytes)
+
+	return NodeMemoryPlan{
+		NodeTotalBytes:            nodeTotal,
+		OffHeapReservedBytes:      offHeap,
+		GoHeapReservedBytes:       goHeap,
+		RecommendedGoMemLimit:     recommendedGoMemLimit,
+		NodeRunArenaBudgetBytes:   effNodeRunArena,
+		NodeQueueArenaBudgetBytes: effNodeQueueArena,
+		NodeTailBudgetBytes:       effNodeTail,
+		NodeStagingBudgetBytes:    effNodeStaging,
+		PerShardRunArenaBytes:     perShardRun,
+		PerShardQueueArenaBytes:   perShardQueue,
+		PerShardTailMaxBytes:      perShardTail,
+		PerShardStagingMaxBytes:   perShardStaging,
+	}, nil
+}
+
+// ApplyGoMemLimit configures the Go runtime soft memory limit to limitBytes
+// unless the operator explicitly set the GOMEMLIMIT environment variable. It
+// intentionally leaves GOGC unchanged so GC pacing stays healthy near the limit.
+func ApplyGoMemLimit(limitBytes int64) (applied int64, skippedBecauseEnv bool) {
+	if val, ok := os.LookupEnv("GOMEMLIMIT"); ok && strings.TrimSpace(val) != "" {
+		return 0, true
+	}
+	if limitBytes <= 0 {
+		return 0, false
+	}
+	debug.SetMemoryLimit(limitBytes)
+	return limitBytes, false
+}
+
+func percentOf(total, pct int64) int64 {
+	if total <= 0 || pct <= 0 {
+		return 0
+	}
+	return (total/100)*pct + ((total%100)*pct)/100
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func floorTo4MiB(v int64) int64 {
+	if v <= 0 {
+		return 0
+	}
+	return (v / MinPerShardArenaBytes) * MinPerShardArenaBytes
+}
+
+func addCheckedInt64(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func mulCheckedInt64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxInt64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+func sumCheckedInt64(vals ...int64) (int64, bool) {
+	var total int64
+	for _, v := range vals {
+		var ok bool
+		total, ok = addCheckedInt64(total, v)
+		if !ok {
+			return 0, false
+		}
+	}
+	return total, true
 }
 
 // parseCgroupV2MemoryMax parses Linux cgroup v2 /sys/fs/cgroup/memory.max.

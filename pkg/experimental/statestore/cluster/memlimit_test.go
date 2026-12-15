@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"testing"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -203,5 +205,324 @@ func TestDetectCgroupMemoryFromFS(t *testing.T) {
 
 		got := detectCgroupMemoryFromFS(procCgroup, cgRoot, hostRAM)
 		require.Equal(t, hostRAM, got)
+	})
+}
+
+func TestValidateIdemPebbleCacheBudget(t *testing.T) {
+	const MiB = int64(1 << 20)
+
+	// 4 shards * 2 * 8 MiB memtables + 32 MiB min block cache = 96 MiB required.
+	require.NoError(t, ValidateIdemPebbleCacheBudget(128*MiB, DefaultMinIdemBlockCacheBytes, 4, DefaultIdemPebbleMemTableBytes))
+	require.NoError(t, ValidateIdemPebbleCacheBudget(96*MiB, DefaultMinIdemBlockCacheBytes, 4, DefaultIdemPebbleMemTableBytes))
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(96*MiB-1, DefaultMinIdemBlockCacheBytes, 4, DefaultIdemPebbleMemTableBytes), statestore.ErrInvalidArg)
+
+	// 64 MiB for 4 shards leaves 0 block cache -> rejected.
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(64*MiB, DefaultMinIdemBlockCacheBytes, 4, DefaultIdemPebbleMemTableBytes), statestore.ErrInvalidArg)
+
+	// Zero replicas still enforces minBlockCacheBytes.
+	require.NoError(t, ValidateIdemPebbleCacheBudget(32*MiB, DefaultMinIdemBlockCacheBytes, 0, 0))
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(32*MiB-1, DefaultMinIdemBlockCacheBytes, 0, 0), statestore.ErrInvalidArg)
+
+	// Invalid / negative / overflow arguments.
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(0, 0, 0, 0), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(-1, 0, 0, 0), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(128*MiB, -1, 0, 0), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(128*MiB, 0, -1, 8*MiB), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(128*MiB, 0, 1, 0), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(128*MiB, 0, 1, -1), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(math.MaxInt64, 0, 1, math.MaxInt64), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(math.MaxInt64, 0, 4, math.MaxInt64/4), statestore.ErrInvalidArg)
+	require.ErrorIs(t, ValidateIdemPebbleCacheBudget(math.MaxInt64, math.MaxInt64, 1, 8*MiB), statestore.ErrInvalidArg)
+}
+
+func TestNodeMemoryBudgetScalingAndValidation(t *testing.T) {
+	const (
+		MiB = int64(1 << 20)
+		GiB = int64(1 << 30)
+	)
+
+	type ramShardsCase struct {
+		ram         int64
+		shardCounts []int
+	}
+	matrix := []ramShardsCase{
+		{ram: 16 * GiB, shardCounts: []int{1, 16, 256}},
+		{ram: 64 * GiB, shardCounts: []int{1, 16, 256, 4096}},
+		{ram: 256 * GiB, shardCounts: []int{1, 16, 256, 4096}},
+	}
+
+	for _, tc := range matrix {
+		ram := tc.ram
+		for _, total := range tc.shardCounts {
+			// Distribute shards across all 4 kinds (for total=1, mount 1 Run shard).
+			var runR, queueR, kvR, idemR int
+			if total == 1 {
+				runR = 1
+			} else {
+				runR = total / 4
+				queueR = total / 4
+				kvR = total / 4
+				idemR = total - runR - queueR - kvR
+			}
+
+			for _, pebbleOffHeap := range []bool{true, false} {
+				cfg := NodeMemoryBudgetConfig{
+					NodeTotalBytes: ram,
+					RunReplicas:    runR,
+					QueueReplicas:  queueR,
+					KVReplicas:     kvR,
+					IdemReplicas:   idemR,
+				}
+				plan, err := planNodeMemoryBudget(cfg, pebbleOffHeap)
+				require.NoError(t, err, "ram=%dGiB shards=%d pebbleOffHeap=%v", ram/GiB, total, pebbleOffHeap)
+				require.Equal(t, ram, plan.NodeTotalBytes)
+				require.GreaterOrEqual(t, plan.RecommendedGoMemLimit, MinGoMemLimitBytes)
+				require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.RecommendedGoMemLimit, ram)
+				require.LessOrEqual(t, plan.GoHeapReservedBytes, plan.RecommendedGoMemLimit)
+				require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(ram, maxOffHeapReservePercent))
+				require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.GoHeapReservedBytes, percentOf(ram, maxTotalReservePercent))
+				require.Greater(t, plan.NodeTailBudgetBytes, int64(0))
+				require.Greater(t, plan.NodeStagingBudgetBytes, int64(0))
+
+				if runR > 0 {
+					require.GreaterOrEqual(t, plan.NodeRunArenaBudgetBytes, int64(runR)*MinPerShardArenaBytes)
+					require.GreaterOrEqual(t, plan.PerShardRunArenaBytes, MinPerShardArenaBytes)
+					require.LessOrEqual(t, plan.PerShardRunArenaBytes, DefaultPerShardMaxRunArenaBytes)
+					require.Zero(t, plan.PerShardRunArenaBytes%MinPerShardArenaBytes, "Run arena cap must be 4 MiB aligned")
+				} else {
+					require.Zero(t, plan.NodeRunArenaBudgetBytes)
+					require.Zero(t, plan.PerShardRunArenaBytes)
+				}
+				if queueR > 0 {
+					require.GreaterOrEqual(t, plan.NodeQueueArenaBudgetBytes, int64(queueR)*MinPerShardArenaBytes)
+					require.GreaterOrEqual(t, plan.PerShardQueueArenaBytes, MinPerShardArenaBytes)
+					require.LessOrEqual(t, plan.PerShardQueueArenaBytes, DefaultPerShardMaxQueueArenaBytes)
+				} else {
+					require.Zero(t, plan.NodeQueueArenaBudgetBytes)
+					require.Zero(t, plan.PerShardQueueArenaBytes)
+				}
+				require.GreaterOrEqual(t, plan.PerShardTailMaxBytes, MinPerShardTailBytes)
+				require.LessOrEqual(t, plan.PerShardTailMaxBytes, MaxPerShardTailBytes)
+				require.GreaterOrEqual(t, plan.PerShardStagingMaxBytes, MinPerShardStagingBytes)
+				require.LessOrEqual(t, plan.PerShardStagingMaxBytes, MaxPerShardStagingBytes)
+			}
+		}
+	}
+
+	t.Run("rejects_4096_shards_on_small_ram_post_clamp", func(t *testing.T) {
+		for _, ram := range []int64{4 * GiB, 16 * GiB} {
+			cfg := NodeMemoryBudgetConfig{
+				NodeTotalBytes: ram,
+				RunReplicas:    1024,
+				QueueReplicas:  1024,
+				KVReplicas:     1024,
+				IdemReplicas:   1024,
+			}
+			_, err := PlanNodeMemoryBudget(cfg)
+			require.ErrorIs(t, err, statestore.ErrInvalidArg, "ram=%dGiB with 4096 shards must be rejected", ram/GiB)
+		}
+	})
+
+	t.Run("rejects_tiny_100MiB_container_never_exceeds_total_with_gomemlimit", func(t *testing.T) {
+		// Default budgets on 100 MiB exceed total RAM.
+		_, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes: 100 * MiB,
+			RunReplicas:    1,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+
+		// Even with tiny explicit budgets fitting under 65% off-heap and 90% total,
+		// availForGo = 100 - 60 = 40 MiB < MinGoMemLimitBytes (64 MiB) must be rejected
+		// instead of returning offHeap + RecommendedGoMemLimit > nodeTotal.
+		_, err = PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:          100 * MiB,
+			RunReplicas:             1,
+			NodeRunArenaBudgetBytes: 60 * MiB,
+			NodeTailBudgetBytes:     1 * MiB,
+			NodeStagingBudgetBytes:  1 * MiB,
+			WALMaxPendingBytes:      1 * MiB,
+			ReplNodeByteBudgetBytes: 1 * MiB,
+			BulkRecvBudgetBytes:     1 * MiB,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "minimum GOMEMLIMIT")
+	})
+
+	t.Run("rejects_go_heap_exceeding_recommended_gomemlimit", func(t *testing.T) {
+		// offHeap = 0, totalReserved = goHeap = 14 GiB (87.5% <= 90%), but
+		// recommendedGoMemLimit = 85% of 16 GiB = 13.6 GiB < 14 GiB -> must reject.
+		_, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:          16 * GiB,
+			NodeTailBudgetBytes:     7 * GiB,
+			NodeStagingBudgetBytes:  6 * GiB,
+			WALMaxPendingBytes:      64 * MiB,
+			ReplNodeByteBudgetBytes: 512 * MiB,
+			BulkRecvBudgetBytes:     512 * MiB,
+		}, true)
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "exceeds recommended GOMEMLIMIT")
+
+		// Under CGO=0 (pebbleOffHeap=false), Pebble caches count against Go heap and
+		// must also be rejected if they push GoHeapReservedBytes above RecommendedGoMemLimit.
+		_, err = planNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:          16 * GiB,
+			KVReplicas:              4,
+			KVCacheBytes:            12 * GiB,
+			NodeTailBudgetBytes:     1 * GiB,
+			NodeStagingBudgetBytes:  1 * GiB,
+			WALMaxPendingBytes:      64 * MiB,
+			ReplNodeByteBudgetBytes: 64 * MiB,
+			BulkRecvBudgetBytes:     64 * MiB,
+		}, false)
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "exceeds recommended GOMEMLIMIT")
+	})
+
+	t.Run("derive_per_shard_memory_caps_helper", func(t *testing.T) {
+		runCap, qCap, tailCap := DerivePerShardMemoryCaps(
+			30*MiB, 30*MiB, 16*MiB,
+			16*MiB, 16*MiB,
+			4, 4, 8,
+		)
+		// 30 MiB / 4 = 7.5 MiB -> Run floors to 4 MiB alignment, Queue keeps 7.5 MiB.
+		require.Equal(t, int64(4*MiB), runCap)
+		require.Equal(t, int64(30*MiB/4), qCap)
+		require.Equal(t, int64(2*MiB), tailCap)
+
+		// Zero budgets yield zero caps without panicking.
+		r0, q0, t0 := DerivePerShardMemoryCaps(0, 0, 0, 0, 0, 4, 4, 8)
+		require.Zero(t, r0)
+		require.Zero(t, q0)
+		require.Zero(t, t0)
+	})
+
+	t.Run("cgo_vs_nocgo_pebble_cache_accounting", func(t *testing.T) {
+		cfg := NodeMemoryBudgetConfig{
+			NodeTotalBytes:       16 * GiB,
+			RunReplicas:          4,
+			QueueReplicas:        4,
+			KVReplicas:           4,
+			IdemReplicas:         4,
+			KVCacheBytes:         1 * GiB,
+			IdemPebbleCacheBytes: 128 * MiB,
+		}
+		cgoPlan, err := planNodeMemoryBudget(cfg, true)
+		require.NoError(t, err)
+		noCgoPlan, err := planNodeMemoryBudget(cfg, false)
+		require.NoError(t, err)
+
+		cacheTotal := cfg.KVCacheBytes + cfg.IdemPebbleCacheBytes
+		require.Equal(t, cacheTotal, cgoPlan.OffHeapReservedBytes-noCgoPlan.OffHeapReservedBytes)
+		require.Equal(t, cacheTotal, noCgoPlan.GoHeapReservedBytes-cgoPlan.GoHeapReservedBytes)
+		require.Equal(t, cgoPlan.OffHeapReservedBytes+cgoPlan.GoHeapReservedBytes, noCgoPlan.OffHeapReservedBytes+noCgoPlan.GoHeapReservedBytes)
+		require.Greater(t, noCgoPlan.RecommendedGoMemLimit, cgoPlan.RecommendedGoMemLimit)
+	})
+
+	t.Run("goroutine_stack_reserve_matches_shard_kinds", func(t *testing.T) {
+		baseCfg := NodeMemoryBudgetConfig{
+			NodeTotalBytes: 64 * GiB,
+		}
+		basePlan, err := PlanNodeMemoryBudget(baseCfg)
+		require.NoError(t, err)
+
+		withShards := baseCfg
+		withShards.RunReplicas = 10
+		withShards.KVReplicas = 20
+		withShards.QueueReplicas = 30
+		withShards.IdemReplicas = 40
+		shardPlan, err := PlanNodeMemoryBudget(withShards)
+		require.NoError(t, err)
+
+		wantDelta := int64(20+30+40)*GoroutineReservePerPebbleShardBytes + int64(10)*GoroutineReservePerRunShardBytes
+		require.Equal(t, wantDelta, shardPlan.GoHeapReservedBytes-basePlan.GoHeapReservedBytes)
+	})
+
+	t.Run("rejects_impossible_off_heap_budget_over_65_percent", func(t *testing.T) {
+		cfg := NodeMemoryBudgetConfig{
+			NodeTotalBytes:          16 * GiB,
+			RunReplicas:             16,
+			NodeRunArenaBudgetBytes: 11 * GiB, // 68.75% > 65%
+		}
+		_, err := PlanNodeMemoryBudget(cfg)
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "off-heap")
+	})
+
+	t.Run("rejects_impossible_combined_budget_over_90_percent", func(t *testing.T) {
+		cfg := NodeMemoryBudgetConfig{
+			NodeTotalBytes:          16 * GiB,
+			RunReplicas:             16,
+			NodeRunArenaBudgetBytes: 10 * GiB, // 62.5% <= 65%
+			NodeTailBudgetBytes:     3 * GiB,
+			NodeStagingBudgetBytes:  3 * GiB, // combined > 100% > 90%
+		}
+		_, err := PlanNodeMemoryBudget(cfg)
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "total memory reservation")
+	})
+
+	t.Run("rejects_negative_and_overflow_args", func(t *testing.T) {
+		_, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{NodeTotalBytes: -1})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+
+		_, err = PlanNodeMemoryBudget(NodeMemoryBudgetConfig{NodeTotalBytes: 16 * GiB, RunReplicas: -1})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+
+		_, err = PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:          16 * GiB,
+			NodeRunArenaBudgetBytes: math.MaxInt64,
+			RunIndexBudgetBytes:     1,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	})
+}
+
+func TestApplyGoMemLimit(t *testing.T) {
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevGC := debug.SetGCPercent(-1)
+	debug.SetGCPercent(prevGC)
+	t.Cleanup(func() {
+		debug.SetMemoryLimit(prevLimit)
+		debug.SetGCPercent(prevGC)
+	})
+
+	t.Run("respects_explicit_GOMEMLIMIT_env", func(t *testing.T) {
+		const baseline int64 = 512 << 20
+		debug.SetMemoryLimit(baseline)
+		t.Setenv("GOMEMLIMIT", "4GiB")
+
+		applied, skipped := ApplyGoMemLimit(256 << 20)
+		require.True(t, skipped)
+		require.Zero(t, applied)
+		require.Equal(t, baseline, debug.SetMemoryLimit(-1))
+
+		curGC := debug.SetGCPercent(-1)
+		debug.SetGCPercent(curGC)
+		require.Equal(t, prevGC, curGC, "ApplyGoMemLimit must never modify GOGC")
+	})
+
+	t.Run("applies_when_env_unset_without_touching_GOGC", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		const target int64 = 384 << 20
+
+		applied, skipped := ApplyGoMemLimit(target)
+		require.False(t, skipped)
+		require.Equal(t, target, applied)
+		require.Equal(t, target, debug.SetMemoryLimit(-1))
+
+		curGC := debug.SetGCPercent(-1)
+		debug.SetGCPercent(curGC)
+		require.Equal(t, prevGC, curGC, "ApplyGoMemLimit must never modify GOGC")
+	})
+
+	t.Run("non_positive_limit_is_noop", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		const baseline int64 = 512 << 20
+		debug.SetMemoryLimit(baseline)
+
+		applied, skipped := ApplyGoMemLimit(0)
+		require.False(t, skipped)
+		require.Zero(t, applied)
+		require.Equal(t, baseline, debug.SetMemoryLimit(-1))
 	})
 }

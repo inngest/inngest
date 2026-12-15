@@ -1108,6 +1108,14 @@ func (r *Replica) IdemStore() *IdemStore { return r.idem }
 // Tail returns the shard's bounded DRAM replication tail.
 func (r *Replica) Tail() *Tail { return r.tail }
 
+// SetTailMaxBytes dynamically updates the replication tail ring's byte cap.
+func (r *Replica) SetTailMaxBytes(maxBytes int64) {
+	if r == nil || r.tail == nil {
+		return
+	}
+	r.tail.SetMaxBytes(maxBytes)
+}
+
 // Follower returns the shard's follower receiver.
 func (r *Replica) Follower() *Follower { return r.follower }
 

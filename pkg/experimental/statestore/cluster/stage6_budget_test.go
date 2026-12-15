@@ -1,0 +1,336 @@
+package cluster
+
+import (
+	"context"
+	"encoding/binary"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+func makeStage6SimShardFSFactory(seed uint64) ShardFSFactory {
+	var seq atomic.Uint64
+	return func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+		s := seq.Add(1)
+		base := seed + uint64(shardID)*100 + s*10
+		return sim.NewSimFS(sim.NewRand(base + 1)),
+			sim.NewSimFS(sim.NewRand(base + 2)),
+			sim.NewSimFS(sim.NewRand(base + 3)),
+			nil
+	}
+}
+
+func TestStage6MountTimeIdemPebbleCacheValidation(t *testing.T) {
+	require.Equal(t, int64(128<<20), DefaultIdemPebbleCacheBytes,
+		"default Idem Pebble cache must cover 4 default Idem shards * 2 * 8 MiB + 64 MiB block cache")
+	require.NoError(t, ValidateIdemPebbleCacheBudget(
+		DefaultIdemPebbleCacheBytes,
+		DefaultMinIdemBlockCacheBytes,
+		4,
+		DefaultIdemPebbleMemTableBytes,
+	))
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	ctx := context.Background()
+
+	_, err := coord.Propose(ctx, Command{
+		Type: CmdRegisterNode,
+		Node: NodeRow{
+			ID:            "n1",
+			Addr:          "127.0.0.1:19001",
+			AZ:            "az-a",
+			BootID:        "n1-boot-1",
+			Voter:         true,
+			FormatVersion: CurrentFormatVersion,
+		},
+	})
+	require.NoError(t, err)
+
+	// 64 MiB cache with 32 MiB min block cache and 8 MiB memtables fits 2 Idem
+	// replicas (2 * 2 * 8 + 32 = 64 MiB), and rejects the 3rd (80 MiB > 64 MiB).
+	node, err := NewNode(NodeConfig{
+		NodeID:                  "n1",
+		Addr:                    "127.0.0.1:19001",
+		AZ:                      "az-a",
+		BootID:                  "n1-boot-1",
+		Voter:                   true,
+		RF:                      1,
+		Clock:                   clk,
+		Coordinator:             coord,
+		WALFS:                   sim.NewSimFS(sim.NewRand(6001)),
+		IdemPebbleFS:            vfs.NewMem(),
+		IdemPebbleCacheBytes:    64 << 20,
+		IdemMinBlockCacheBytes:  32 << 20,
+		IdemPebbleMemTableBytes: 8 << 20,
+		KeyTTL:                  24 * time.Hour,
+		MountConcurrency:        2,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	tbl, err := coord.Propose(ctx, Command{
+		Type:          CmdInit,
+		RF:            1,
+		NumIdemShards: 3,
+	})
+	require.NoError(t, err)
+	require.Len(t, tbl.IdemShardIDs, 3)
+
+	err = node.ReconcileTable(ctx, tbl)
+	require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	require.ErrorContains(t, err, "shared pebble idem cache")
+
+	// First 2 Idem shards mounted cleanly in deterministic ShardID order; 3rd rejected.
+	require.NotNil(t, node.IdemStore(tbl.IdemShardIDs[0]))
+	require.NotNil(t, node.IdemStore(tbl.IdemShardIDs[1]))
+	require.Nil(t, node.IdemStore(tbl.IdemShardIDs[2]))
+}
+
+func TestStage6NodeConfigBudgetAndDiskValidation(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	baseCfg := func() NodeConfig {
+		return NodeConfig{
+			NodeID:   "n1",
+			InMemory: true,
+			Clock:    clk,
+			KeyTTL:   time.Hour,
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*NodeConfig)
+		substr string
+	}{
+		{name: "negative_node_mem", mutate: func(c *NodeConfig) { c.NodeMemoryTotalBytes = -1 }, substr: "NodeMemoryTotalBytes"},
+		{name: "negative_run_arena_budget", mutate: func(c *NodeConfig) { c.NodeRunArenaBudgetBytes = -1 }, substr: "NodeRunArenaBudgetBytes"},
+		{name: "negative_queue_arena_budget", mutate: func(c *NodeConfig) { c.NodeQueueArenaBudgetBytes = -1 }, substr: "NodeQueueArenaBudgetBytes"},
+		{name: "negative_tail_budget", mutate: func(c *NodeConfig) { c.NodeTailBudgetBytes = -1 }, substr: "NodeTailBudgetBytes"},
+		{name: "negative_staging_budget", mutate: func(c *NodeConfig) { c.NodeStagingBudgetBytes = -1 }, substr: "NodeStagingBudgetBytes"},
+		{name: "negative_idem_memtable", mutate: func(c *NodeConfig) { c.IdemPebbleMemTableBytes = -1 }, substr: "IdemPebbleMemTableBytes"},
+		{name: "negative_idem_min_block", mutate: func(c *NodeConfig) { c.IdemMinBlockCacheBytes = -1 }, substr: "IdemMinBlockCacheBytes"},
+		{name: "invalid_disk_reject_1", mutate: func(c *NodeConfig) { c.DiskRejectUsedPct = 1 }, substr: "DiskRejectUsedPct"},
+		{name: "invalid_disk_reject_100", mutate: func(c *NodeConfig) { c.DiskRejectUsedPct = 100 }, substr: "DiskRejectUsedPct"},
+		{name: "invalid_disk_recover_ge_reject", mutate: func(c *NodeConfig) { c.DiskRejectUsedPct = 85; c.DiskRecoverUsedPct = 85 }, substr: "DiskRecoverUsedPct"},
+		{name: "negative_disk_probe_interval", mutate: func(c *NodeConfig) { c.DiskProbeInterval = -time.Second }, substr: "DiskProbeInterval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			tc.mutate(&cfg)
+			_, err := NewNode(cfg)
+			require.ErrorIs(t, err, statestore.ErrInvalidArg)
+			require.ErrorContains(t, err, tc.substr)
+		})
+	}
+
+	t.Run("disk_reject_pct_2_accepted_with_hysteresis", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.DiskRejectUsedPct = 2
+		node, err := NewNode(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = node.Close() })
+		_, rej, rec := cfg.effectiveDiskLimits()
+		require.Equal(t, 2, rej)
+		require.Equal(t, 1, rec)
+	})
+}
+
+func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+	const addr = "127.0.0.1:19101"
+
+	node, err := NewNode(NodeConfig{
+		NodeID:                          "n1",
+		Addr:                            addr,
+		AZ:                              "az-a",
+		BootID:                          "n1-boot-1",
+		Voter:                           true,
+		RF:                              1,
+		Clock:                           clk,
+		Coordinator:                     coord,
+		Transport:                       mt.Client(addr),
+		WALFS:                           sim.NewSimFS(sim.NewRand(6101)),
+		ShardFSFactory:                  makeStage6SimShardFSFactory(6200),
+		KeyTTL:                          24 * time.Hour,
+		RunArenaBytes:                   16 << 20,
+		RunMaxRuns:                      512,
+		RunIndexSprigs:                  4,
+		RunHighWaterMark:                0.75,
+		RunMaintInterval:                -1,
+		QueueUseMemColdIndex:            true,
+		QueueArenaMaxBytes:              32 << 20,
+		QueueReadyHubMaxEntries:         400,
+		QueueReadyHubMaxEntriesPerScope: 150,
+		NodeMemoryTotalBytes:            16 << 30,
+		NodeRunArenaBudgetBytes:         16 << 20, // 1->16MiB, 2->8MiB, 4->4MiB
+		NodeQueueArenaBudgetBytes:       16 << 20, // 1->16MiB, 2->8MiB, 4->4MiB
+		NodeTailBudgetBytes:             8 << 20,  // 2->4MiB, 4->2MiB, 8->1MiB
+		EngineOpts:                      []engine.Option{engine.WithMaxOverflowBytes(8 << 20)},
+	})
+	require.NoError(t, err)
+	mt.Register(addr, node.HandleRPC)
+	t.Cleanup(func() { _ = node.Close() })
+
+	// Seed term-1 barriers in the shared WAL for all shards used across phases
+	// so ReconcileTable can open them as primary without a coordinator round-trip.
+	appendTermOneBarriers(t, node, 1, 2, 3, 4, 101, 102, 103, 104)
+
+	buildTable := func(version uint64, runIDs, queueIDs []uint32) *Table {
+		tbl := NewTable()
+		tbl.Version = version
+		tbl.RF = 1
+		tbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: addr, BootID: "n1-boot-1", Voter: true}
+		for _, id := range runIDs {
+			tbl.Shards[id] = ShardRow{
+				ShardID:          id,
+				Kind:             ShardKindRun,
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+				Primary:          "n1",
+				PrimaryBootID:    "n1-boot-1",
+				Term:             1,
+				MinCommittedTerm: 1,
+				Epoch:            1,
+			}
+			tbl.RunShardIDs = append(tbl.RunShardIDs, id)
+		}
+		for _, id := range queueIDs {
+			tbl.Shards[id] = ShardRow{
+				ShardID:          id,
+				Kind:             ShardKindQueue,
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+				Primary:          "n1",
+				PrimaryBootID:    "n1-boot-1",
+				Term:             1,
+				MinCommittedTerm: 1,
+				Epoch:            1,
+			}
+			tbl.QueueShardIDs = append(tbl.QueueShardIDs, id)
+		}
+		return tbl
+	}
+
+	// Phase 1: 1 Run shard + 1 Queue shard (2 total).
+	tbl1 := buildTable(1, []uint32{1}, []uint32{101})
+	require.NoError(t, node.ReconcileTable(ctx, tbl1))
+	require.Equal(t, int64(16<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
+	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
+	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
+
+	// Phase 2: mount 2nd Run + 2nd Queue shard (4 total) -> caps halve dynamically.
+	tbl2 := buildTable(2, []uint32{1, 2}, []uint32{101, 102})
+	require.NoError(t, node.ReconcileTable(ctx, tbl2))
+	require.Equal(t, int64(8<<20), node.lastPerShardRunArenaBytes.Load())
+	for _, qid := range []uint32{101, 102} {
+		require.Equal(t, int64(8<<20), node.QueueShard(qid).ArenaMaxBytes())
+	}
+	for _, sid := range []uint32{1, 2, 101, 102} {
+		require.Equal(t, 2<<20, node.Replica(sid).Tail().MaxBytes())
+	}
+
+	// Phase 3: mount 4 Run + 4 Queue shards (8 total) -> caps tighten further.
+	tbl3 := buildTable(3, []uint32{1, 2, 3, 4}, []uint32{101, 102, 103, 104})
+	require.NoError(t, node.ReconcileTable(ctx, tbl3))
+	require.Equal(t, int64(4<<20), node.lastPerShardRunArenaBytes.Load())
+	for _, qid := range []uint32{101, 102, 103, 104} {
+		require.Equal(t, int64(4<<20), node.QueueShard(qid).ArenaMaxBytes())
+		// ReadyHub per-shard cap = 400 / 4 = 100 (and per-scope clamped to 100).
+		hub := node.QueueShard(qid).ReadyHub()
+		require.Equal(t, 100, hub.MaxEntries())
+		require.Equal(t, 100, hub.MaxEntriesPerScope())
+	}
+	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
+		require.Equal(t, 1<<20, node.Replica(sid).Tail().MaxBytes())
+	}
+
+	// Open primary leases for all 8 shards and verify real writes, flushes, and reads succeed.
+	nowMono := clk.MonoNow()
+	nowMS := clk.NowMS()
+	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
+		rep := node.Replica(sid)
+		require.NotNil(t, rep)
+		rep.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
+		require.True(t, rep.IsOpen(), "shard %d should be open", sid)
+	}
+
+	// Write, flush to cold, and read back on a tightened Run shard.
+	eng := node.Engine(1)
+	require.NotNil(t, eng)
+	runID := ulid.MustNew(uint64(nowMS), nil)
+	_, err = eng.CreateRecord(ctx, record.CreateRecordReq{
+		ID:     runID,
+		Meta:   record.RecordMeta{ID: runID},
+		Events: [][]byte{[]byte("initial-run-payload")},
+	})
+	require.NoError(t, err)
+	_, err = eng.AppendItem(ctx, record.AppendItemReq{
+		ID:     runID,
+		ItemID: "step-1",
+		Data:   []byte("step-1-data"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, eng.FlushRun(runID))
+	secs, err := eng.LoadSections(ctx, runID, record.SectionMeta|record.SectionEvents)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("initial-run-payload")}, secs.Events)
+
+	// Enqueue and inspect on a tightened Queue shard.
+	qs := node.QueueShard(101)
+	require.NotNil(t, qs)
+	var groupScope [16]byte
+	binary.BigEndian.PutUint64(groupScope[8:], 42)
+	var groupID [16]byte
+	groupID[15] = 7
+	ptr := stqueue.PointerKey{
+		Scope:     stqueue.ScopePath{L4: groupScope},
+		BucketVer: 1,
+		BucketID:  1,
+	}
+	var enqLSN uint64
+	err = qs.WithTable(func(qtbl *queueengine.Table) error {
+		resp, enqErr := qtbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("item-tight-1"),
+			GroupID: groupID,
+			AtMS:    nowMS,
+			Payload: []byte("tight-queue-payload"),
+		})
+		if enqErr != nil {
+			return enqErr
+		}
+		enqLSN = resp.LSN
+		return nil
+	})
+	require.NoError(t, err)
+	require.Positive(t, enqLSN)
+
+	// Phase 5: unmount back down to 1 Run + 1 Queue shard -> caps expand cleanly.
+	tbl4 := buildTable(4, []uint32{1}, []uint32{101})
+	require.NoError(t, node.ReconcileTable(ctx, tbl4))
+	require.Equal(t, int64(16<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
+	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
+	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
+	hub := node.QueueShard(101).ReadyHub()
+	require.Equal(t, 400, hub.MaxEntries())
+	require.Equal(t, 150, hub.MaxEntriesPerScope())
+}

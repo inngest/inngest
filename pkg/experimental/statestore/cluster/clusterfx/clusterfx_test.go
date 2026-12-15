@@ -1097,8 +1097,9 @@ func TestThreeNodeKVOnlyClusterAutoBootstrap(t *testing.T) {
 			ReportInterval:    50 * time.Millisecond,
 			StepInterval:      100 * time.Millisecond,
 			DrainTimeout:      5 * time.Second,
-			Metrics:           MetricsNone,
-			LoopbackOnly:      true,
+			Metrics:              MetricsNone,
+			DisableDiskAdmission: true,
+			LoopbackOnly:         true,
 			TuneRaft:          fastTestRaft,
 			Logger:            logger.VoidLogger(),
 		}

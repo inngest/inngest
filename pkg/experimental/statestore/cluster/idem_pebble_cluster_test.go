@@ -126,7 +126,9 @@ func TestIdemPebbleClusterEndToEnd(t *testing.T) {
 			ReportInterval:       100 * time.Millisecond,
 			AckTimeout:           400 * time.Millisecond,
 			KeyTTL:               24 * time.Hour,
-			IdemPebbleCacheBytes: 16 << 20,
+			IdemPebbleCacheBytes:    32 << 20,
+			IdemPebbleMemTableBytes: 2 << 20,
+			IdemMinBlockCacheBytes:  8 << 20,
 		})
 		require.NoError(t, err)
 		handlerMu.Lock()

@@ -244,6 +244,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 			DrainTimeout:         5 * time.Second,
 			Metrics:              MetricsPrometheus,
 			MetricsInterval:      time.Hour,
+			DisableDiskAdmission: true,
 			LoopbackOnly:         true,
 			TuneRaft:             fastTestRaft,
 			Logger:               logger.VoidLogger(),

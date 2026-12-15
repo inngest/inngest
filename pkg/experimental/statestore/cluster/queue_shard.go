@@ -498,6 +498,23 @@ func (s *QueueShard) Shard() *queueengine.Shard { return s.shard }
 // Table returns the underlying shard's active *queueengine.Table.
 func (s *QueueShard) Table() *queueengine.Table { return s.shard.Table() }
 
+// ArenaMaxBytes returns the shard's current off-heap user-data arena cap in
+// bytes (0 = unbounded).
+func (s *QueueShard) ArenaMaxBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	return s.shard.ArenaMaxBytes()
+}
+
+// SetArenaMaxBytes dynamically updates the shard's off-heap user-data arena cap.
+func (s *QueueShard) SetArenaMaxBytes(maxBytes int64) {
+	if s == nil || s.shard == nil {
+		return
+	}
+	s.shard.SetArenaMaxBytes(maxBytes)
+}
+
 // HasMaterializablePendingFinalizes reports whether the active Table has
 // pending finalize jobs ready to materialize.
 func (s *QueueShard) HasMaterializablePendingFinalizes() bool {

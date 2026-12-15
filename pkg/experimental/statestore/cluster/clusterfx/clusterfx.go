@@ -26,6 +26,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/logger"
@@ -151,7 +152,7 @@ type Config struct {
 	IdemShardCount int
 	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes
 	// across disk-backed idempotency shards mounted on this node. Zero defaults
-	// to cluster.DefaultIdemPebbleCacheBytes (64 MiB).
+	// to cluster.DefaultIdemPebbleCacheBytes (128 MiB).
 	IdemPebbleCacheBytes int64
 	// KVShardCount is the number of KV shards to initialize on cluster
 	// bootstrap. Zero disables KV shards.
@@ -179,6 +180,18 @@ type Config struct {
 	// QueueUseMemCold mounts queue shards with an in-memory cold store instead
 	// of disk-backed files (intended for tests and deterministic simulation).
 	QueueUseMemCold bool
+	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
+	// arena in bytes. Zero defaults to queueengine.DefaultQueueArenaMaxBytes
+	// (256 MiB); negative explicitly disables the cap (unlimited).
+	QueueArenaMaxBytes int64
+	// QueueReadyHubMaxEntries caps ready+deferred entries across mounted queue
+	// shards' ReadyHubs. Zero defaults to queueengine.DefaultReadyHubMaxEntries
+	// (100,000).
+	QueueReadyHubMaxEntries int
+	// QueueReadyHubMaxEntriesPerScope caps ready+deferred entries per L4 scope
+	// in each mounted queue shard's ReadyHub. Zero defaults to
+	// queueengine.DefaultReadyHubMaxEntriesPerScope (10,000).
+	QueueReadyHubMaxEntriesPerScope int
 	// ClaimWorkLimit is the node-wide cap on concurrent ClaimWork long-poll
 	// RPCs. Zero defaults to cluster.DefaultClaimWorkLimit (512).
 	ClaimWorkLimit int
@@ -209,6 +222,35 @@ type Config struct {
 	RunHighWaterMark    float64
 	RunMaintInterval    time.Duration
 	RunIndexBudgetBytes int64
+
+	// Node-wide memory planning and dynamic per-shard cap rebalancing budgets.
+	// Zero values derive safe defaults from NodeMemoryTotalBytes (or
+	// cluster.DetectSystemMemoryBytes() when NodeMemoryTotalBytes == 0).
+	// NodeStagingBudgetBytes is accounted against Go heap reservations for
+	// startup memory-fit validation.
+	NodeMemoryTotalBytes      int64
+	NodeRunArenaBudgetBytes   int64
+	NodeQueueArenaBudgetBytes int64
+	NodeTailBudgetBytes       int64
+	NodeStagingBudgetBytes    int64
+	// ApplyProcessGoMemLimit applies the planned GOMEMLIMIT process-wide via
+	// debug.SetMemoryLimit on Start (unless the GOMEMLIMIT env var is set).
+	// Defaults to false for embedded/library Store instances so tests and
+	// multi-node harnesses do not mutate process-wide runtime limits; enabled
+	// automatically by clusterfx.Run().
+	ApplyProcessGoMemLimit bool
+
+	// Shared WAL pending-byte and disk-headroom admission controls.
+	// WALMaxPendingBytes defaults to cluster.DefaultWALMaxPendingBytes (64 MiB);
+	// negative disables the WAL pending-byte cap. Disk admission defaults to ON
+	// (MinFreeDiskBytes = max(2 GiB, 2*WALSegmentBytes), 90% reject / 85%
+	// recover, 500ms probe interval) unless DisableDiskAdmission is set.
+	WALMaxPendingBytes   int64
+	DisableDiskAdmission bool
+	MinFreeDiskBytes     uint64
+	DiskRejectUsedPct    int
+	DiskRecoverUsedPct   int
+	DiskProbeInterval    time.Duration
 
 	// Tuning options forwarded to the underlying node, controller, and Raft
 	// coordinator. Zero values use package defaults.
@@ -294,6 +336,43 @@ func (c Config) Validate() error {
 	if c.RunIndexBudgetBytes < 0 {
 		return fmt.Errorf("clusterfx: RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
+	if c.NodeMemoryTotalBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeMemoryTotalBytes must be >= 0 (got %d): %w", c.NodeMemoryTotalBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeRunArenaBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeRunArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeRunArenaBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeQueueArenaBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeTailBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeTailBudgetBytes must be >= 0 (got %d): %w", c.NodeTailBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.NodeStagingBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeStagingBudgetBytes must be >= 0 (got %d): %w", c.NodeStagingBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadyHubMaxEntries < 0 {
+		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntries must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntries, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadyHubMaxEntriesPerScope < 0 {
+		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
+	}
+	if c.DiskRejectUsedPct < 0 || c.DiskRejectUsedPct == 1 || c.DiskRejectUsedPct >= 100 {
+		return fmt.Errorf("clusterfx: DiskRejectUsedPct must be 0 or in [2, 99] (got %d): %w", c.DiskRejectUsedPct, statestore.ErrInvalidArg)
+	}
+	if c.DiskRecoverUsedPct < 0 || c.DiskRecoverUsedPct >= 100 {
+		return fmt.Errorf("clusterfx: DiskRecoverUsedPct must be in [0, 99] (got %d): %w", c.DiskRecoverUsedPct, statestore.ErrInvalidArg)
+	}
+	effRejectPct := c.DiskRejectUsedPct
+	if effRejectPct == 0 {
+		effRejectPct = cluster.DefaultDiskRejectUsedPct
+	}
+	if c.DiskRecoverUsedPct > 0 && c.DiskRecoverUsedPct >= effRejectPct {
+		return fmt.Errorf("clusterfx: DiskRecoverUsedPct (%d) must be < DiskRejectUsedPct (%d): %w", c.DiskRecoverUsedPct, effRejectPct, statestore.ErrInvalidArg)
+	}
+	if c.DiskProbeInterval < 0 {
+		return fmt.Errorf("clusterfx: DiskProbeInterval must be >= 0 (got %v): %w", c.DiskProbeInterval, statestore.ErrInvalidArg)
+	}
 	switch c.Metrics {
 	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
 	default:
@@ -363,8 +442,27 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
 	}
+	if c.ShardKinds.Accepts(cluster.ShardKindIdem) && (c.IdemShardCount > 0 || c.IdemPebbleCacheBytes > 0) {
+		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
+		idemCacheBytes := c.IdemPebbleCacheBytes
+		if idemCacheBytes == 0 {
+			idemCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		}
+		if err := cluster.ValidateIdemPebbleCacheBudget(
+			idemCacheBytes,
+			cluster.DefaultMinIdemBlockCacheBytes,
+			idemReplicas,
+			cluster.DefaultIdemPebbleMemTableBytes,
+		); err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
+		}
+	}
+	_, resolvedRunIndexBudget, err := c.planNodeMemoryBudget()
+	if err != nil {
+		return fmt.Errorf("clusterfx: %w", err)
+	}
 	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		effectiveBudget := c.RunIndexBudgetBytes
+		effectiveBudget := resolvedRunIndexBudget
 		if effectiveBudget == 0 {
 			effectiveBudget = cluster.DefaultAutoRunIndexBudgetBytes()
 		}
@@ -623,6 +721,140 @@ func (c Config) estimateQueueReplicasPerNode() int {
 	return c.estimateReplicasPerNode(c.QueueShardCount)
 }
 
+func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
+	var runReplicas, queueReplicas, kvReplicas, idemReplicas int
+	if c.ShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		runReplicas = c.estimateRunReplicasPerNode()
+	}
+	if c.QueueShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		queueReplicas = c.estimateReplicasPerNode(c.QueueShardCount)
+	}
+	if c.KVShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+		kvReplicas = c.estimateKVReplicasPerNode()
+	}
+	if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
+		idemReplicas = c.estimateReplicasPerNode(c.IdemShardCount)
+	}
+
+	var kvPebbleReplicas, queuePebbleReplicas int
+	if kvReplicas > 0 && !c.KVUseMemEngine {
+		kvPebbleReplicas = kvReplicas
+	}
+	if queueReplicas > 0 && !c.QueueUseMemColdIndex {
+		queuePebbleReplicas = queueReplicas
+	}
+
+	var kvCacheBytes int64
+	if kvPebbleReplicas > 0 || queuePebbleReplicas > 0 ||
+		(!c.hasBootstrapShards() && ((!c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)) || (!c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)))) {
+		kvCacheBytes = c.KVCacheBytes
+		if kvCacheBytes == 0 {
+			kvCacheBytes = cluster.DefaultKVCacheBytes
+		}
+	}
+
+	var idemCacheBytes int64
+	if idemReplicas > 0 || (!c.hasBootstrapShards() && c.ShardKinds.Accepts(cluster.ShardKindIdem)) {
+		idemCacheBytes = c.IdemPebbleCacheBytes
+		if idemCacheBytes == 0 {
+			idemCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		}
+	}
+
+	walMaxPending := c.WALMaxPendingBytes
+	if walMaxPending < 0 {
+		walMaxPending = 0
+	} else if walMaxPending == 0 {
+		walMaxPending = cluster.DefaultWALMaxPendingBytes
+	}
+
+	perShardMaxQueue := c.QueueArenaMaxBytes
+	if perShardMaxQueue < 0 {
+		perShardMaxQueue = 0
+	}
+
+	budgetCfg := cluster.NodeMemoryBudgetConfig{
+		NodeTotalBytes:             c.NodeMemoryTotalBytes,
+		RunReplicas:                runReplicas,
+		QueueReplicas:              queueReplicas,
+		KVReplicas:                 kvReplicas,
+		IdemReplicas:               idemReplicas,
+		NodeRunArenaBudgetBytes:    c.NodeRunArenaBudgetBytes,
+		NodeQueueArenaBudgetBytes:  c.NodeQueueArenaBudgetBytes,
+		KVCacheBytes:               kvCacheBytes,
+		IdemPebbleCacheBytes:       idemCacheBytes,
+		NodeTailBudgetBytes:        c.NodeTailBudgetBytes,
+		NodeStagingBudgetBytes:     c.NodeStagingBudgetBytes,
+		WALMaxPendingBytes:         walMaxPending,
+		PerShardMaxRunArenaBytes:   int64(c.RunArenaBytes),
+		PerShardMaxQueueArenaBytes: perShardMaxQueue,
+	}
+
+	if !c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
+		return plan, 0, err
+	}
+	if c.RunIndexBudgetBytes > 0 {
+		budgetCfg.RunIndexBudgetBytes = c.RunIndexBudgetBytes
+		plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
+		return plan, c.RunIndexBudgetBytes, err
+	}
+
+	// Auto-derive RunIndexBudgetBytes when not explicitly configured, clamping
+	// to remaining off-heap/total headroom (down to MinAutoRunIndexBudgetBytes)
+	// so default 4-engine configs fit cleanly while truly undersized RAM still
+	// fails validation.
+	basePlan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
+	if err != nil {
+		return cluster.NodeMemoryPlan{}, 0, err
+	}
+	var autoRunIdx int64
+	if c.NodeMemoryTotalBytes == 0 {
+		autoRunIdx = cluster.DefaultAutoRunIndexBudgetBytes()
+	} else {
+		autoRunIdx = (basePlan.NodeTotalBytes/100)*40 + ((basePlan.NodeTotalBytes%100)*40)/100
+		if autoRunIdx < cluster.MinAutoRunIndexBudgetBytes {
+			autoRunIdx = cluster.MinAutoRunIndexBudgetBytes
+		}
+	}
+	if basePlan.NodeTotalBytes > 0 {
+		maxOffHeap := (basePlan.NodeTotalBytes/100)*65 + ((basePlan.NodeTotalBytes%100)*65)/100
+		maxTotal := (basePlan.NodeTotalBytes/100)*90 + ((basePlan.NodeTotalBytes%100)*90)/100
+		offHeapRoom := maxOffHeap - basePlan.OffHeapReservedBytes
+		totalRoom := maxTotal - (basePlan.OffHeapReservedBytes + basePlan.GoHeapReservedBytes)
+		room := min(offHeapRoom, totalRoom)
+		// Also keep enough remaining RAM for Go so 85% of availForGo stays >= GoHeapReservedBytes
+		// and availForGo >= MinGoMemLimitBytes.
+		minAvailForGo := max(cluster.MinGoMemLimitBytes, ceilPercentInverse(basePlan.GoHeapReservedBytes, 85))
+		goLimitRoom := (basePlan.NodeTotalBytes - basePlan.OffHeapReservedBytes) - minAvailForGo
+		room = min(room, goLimitRoom)
+		if autoRunIdx > room {
+			autoRunIdx = room
+		}
+		if autoRunIdx < cluster.MinAutoRunIndexBudgetBytes {
+			autoRunIdx = cluster.MinAutoRunIndexBudgetBytes
+		}
+	}
+	budgetCfg.RunIndexBudgetBytes = autoRunIdx
+	plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
+	return plan, autoRunIdx, err
+}
+
+func ceilPercentInverse(v, pct int64) int64 {
+	if v <= 0 || pct <= 0 {
+		return 0
+	}
+	q, r := v/pct, v%pct
+	if q > math.MaxInt64/100 {
+		return math.MaxInt64
+	}
+	rem := (r*100 + pct - 1) / pct
+	if q*100 > math.MaxInt64-rem {
+		return math.MaxInt64
+	}
+	return q*100 + rem
+}
+
 func (c Config) transportConfig(logr logger.Logger) tcp.Config {
 	totalShards := c.ShardCount + c.IdemShardCount + c.KVShardCount + c.QueueShardCount
 	tcpCfg := tcp.Config{
@@ -663,9 +895,6 @@ func (c Config) withDefaults() Config {
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = defaultDrainTimeout
 	}
-	if c.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		c.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
-	}
 	if c.IdemPebbleCacheBytes == 0 {
 		c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
 	}
@@ -677,6 +906,45 @@ func (c Config) withDefaults() Config {
 	}
 	if c.QueueColdIndexMemTableBytes == 0 {
 		c.QueueColdIndexMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
+	}
+	if c.QueueArenaMaxBytes == 0 {
+		c.QueueArenaMaxBytes = queueengine.DefaultQueueArenaMaxBytes
+	}
+	if c.QueueReadyHubMaxEntries == 0 {
+		c.QueueReadyHubMaxEntries = queueengine.DefaultReadyHubMaxEntries
+	}
+	if c.QueueReadyHubMaxEntriesPerScope == 0 {
+		c.QueueReadyHubMaxEntriesPerScope = queueengine.DefaultReadyHubMaxEntriesPerScope
+	}
+	if c.WALMaxPendingBytes == 0 {
+		c.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
+	}
+	if c.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		if _, resolved, err := c.planNodeMemoryBudget(); err == nil && resolved > 0 {
+			c.RunIndexBudgetBytes = resolved
+		} else {
+			c.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
+		}
+	}
+	if !c.DisableDiskAdmission {
+		if c.MinFreeDiskBytes == 0 {
+			minFree := cluster.DefaultMinFreeDiskBytes
+			if c.WALSegmentBytes > 0 {
+				if twoSegs := uint64(c.WALSegmentBytes) * 2; twoSegs > minFree {
+					minFree = twoSegs
+				}
+			}
+			c.MinFreeDiskBytes = minFree
+		}
+		if c.DiskRejectUsedPct == 0 {
+			c.DiskRejectUsedPct = cluster.DefaultDiskRejectUsedPct
+		}
+		if c.DiskRecoverUsedPct == 0 {
+			c.DiskRecoverUsedPct = min(cluster.DefaultDiskRecoverUsedPct, max(1, c.DiskRejectUsedPct-5))
+		}
+		if c.DiskProbeInterval == 0 {
+			c.DiskProbeInterval = cluster.DefaultDiskProbeInterval
+		}
 	}
 	if c.ClaimWorkLimit == 0 {
 		c.ClaimWorkLimit = cluster.DefaultClaimWorkLimit
@@ -912,6 +1180,27 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	cfg := s.cfg
+	memPlan, _, err := cfg.planNodeMemoryBudget()
+	if err != nil {
+		return fmt.Errorf("clusterfx: plan node memory budget: %w", err)
+	}
+	var (
+		appliedGoMemLimit    int64
+		skippedGoMemLimitEnv bool
+	)
+	if cfg.ApplyProcessGoMemLimit {
+		appliedGoMemLimit, skippedGoMemLimitEnv = cluster.ApplyGoMemLimit(memPlan.RecommendedGoMemLimit)
+	}
+	s.logr.Info("configured node memory budget",
+		"node_id", cfg.NodeID,
+		"node_total", memPlan.NodeTotalBytes,
+		"off_heap_reserved", memPlan.OffHeapReservedBytes,
+		"go_mem_limit", appliedGoMemLimit,
+		"recommended_go_mem_limit", memPlan.RecommendedGoMemLimit,
+		"apply_process_go_mem_limit", cfg.ApplyProcessGoMemLimit,
+		"skipped_env", skippedGoMemLimitEnv,
+	)
+
 	if cfg.DataDir != "" {
 		if _, err := cluster.EnsureDataDirFormat(cfg.DataDir); err != nil {
 			return fmt.Errorf("clusterfx: validate data dir format: %w", err)
@@ -1049,6 +1338,23 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if cfg.ReplicationFactor == 2 || cfg.ReplicationFactor == 3 {
 		nodeRF = cfg.ReplicationFactor
 	}
+	nodeRunArenaBudget := cfg.NodeRunArenaBudgetBytes
+	if nodeRunArenaBudget == 0 {
+		nodeRunArenaBudget = memPlan.NodeRunArenaBudgetBytes
+	}
+	nodeQueueArenaBudget := cfg.NodeQueueArenaBudgetBytes
+	if nodeQueueArenaBudget == 0 && cfg.QueueArenaMaxBytes >= 0 {
+		nodeQueueArenaBudget = memPlan.NodeQueueArenaBudgetBytes
+	}
+	nodeTailBudget := cfg.NodeTailBudgetBytes
+	if nodeTailBudget == 0 {
+		nodeTailBudget = memPlan.NodeTailBudgetBytes
+	}
+	nodeStagingBudget := cfg.NodeStagingBudgetBytes
+	if nodeStagingBudget == 0 {
+		nodeStagingBudget = memPlan.NodeStagingBudgetBytes
+	}
+
 	nodeCfg := cluster.NodeConfig{
 		NodeID:                      cfg.NodeID,
 		Addr:                        advertiseAddr,
@@ -1063,38 +1369,53 @@ func (s *Store) startLocked(ctx context.Context) error {
 		Coordinator:                 s.coord,
 		Controller:                  s.ctrl,
 		Transport:                   tr,
-		WALSegmentBytes:             cfg.WALSegmentBytes,
-		WALDelay:                    cfg.WALDelay,
-		StuckFenceEscalateBytes:     cfg.StuckFenceEscalateBytes,
-		StuckFenceEscalateAfter:     cfg.StuckFenceEscalateAfter,
-		DisableLZ4WAL:               cfg.DisableLZ4WAL,
-		ReportInterval:              cfg.ReportInterval,
-		KeyTTL:                      cfg.KeyTTL,
-		ClaimTTL:                    cfg.ClaimTTL,
-		RunMaxRuns:                  cfg.RunMaxRuns,
-		RunIndexSprigs:              cfg.RunIndexSprigs,
-		RunArenaBytes:               cfg.RunArenaBytes,
-		RunFlushAge:                 cfg.RunFlushAge,
-		RunHighWaterMark:            cfg.RunHighWaterMark,
-		RunMaintInterval:            cfg.RunMaintInterval,
-		RunIndexBudgetBytes:         cfg.RunIndexBudgetBytes,
-		EngineOpts:                  cfg.EngineOpts,
-		IdemPebbleCacheBytes:        cfg.IdemPebbleCacheBytes,
-		KVUseMemEngine:              cfg.KVUseMemEngine,
-		KVCacheBytes:                cfg.KVCacheBytes,
-		KVMemTableBytes:             cfg.KVMemTableBytes,
-		QueueUseMemCold:             cfg.QueueUseMemCold,
-		QueueUseMemColdIndex:        cfg.QueueUseMemColdIndex,
-		QueueColdIndexMemTableBytes: cfg.QueueColdIndexMemTableBytes,
-		ClaimWorkLimit:              cfg.ClaimWorkLimit,
-		MaxConcurrentCatchups:       cfg.MaxConcurrentCatchups,
-		MountConcurrency:            cfg.MountConcurrency,
-		AckTimeout:                  cfg.AckTimeout,
-		TopKSampleRate:              cfg.TopKSampleRate,
-		ReplMaxInFlightBatches:      cfg.ReplMaxInFlightBatches,
-		ReplMaxInFlightBulkBatches:  cfg.ReplMaxInFlightBulkBatches,
-		ReplMaxInFlightBytes:        cfg.ReplMaxInFlightBytes,
-		ReplMaxBulkBatchBytes:       cfg.ReplMaxBulkBatchBytes,
+		WALSegmentBytes:                 cfg.WALSegmentBytes,
+		WALDelay:                        cfg.WALDelay,
+		WALMaxPendingBytes:              cfg.WALMaxPendingBytes,
+		NodeMemoryTotalBytes:            cfg.NodeMemoryTotalBytes,
+		NodeRunArenaBudgetBytes:         nodeRunArenaBudget,
+		NodeQueueArenaBudgetBytes:       nodeQueueArenaBudget,
+		NodeTailBudgetBytes:             nodeTailBudget,
+		NodeStagingBudgetBytes:          nodeStagingBudget,
+		StuckFenceEscalateBytes:         cfg.StuckFenceEscalateBytes,
+		StuckFenceEscalateAfter:         cfg.StuckFenceEscalateAfter,
+		DisableLZ4WAL:                   cfg.DisableLZ4WAL,
+		ReportInterval:                  cfg.ReportInterval,
+		KeyTTL:                          cfg.KeyTTL,
+		ClaimTTL:                        cfg.ClaimTTL,
+		RunMaxRuns:                      cfg.RunMaxRuns,
+		RunIndexSprigs:                  cfg.RunIndexSprigs,
+		RunArenaBytes:                   cfg.RunArenaBytes,
+		RunFlushAge:                     cfg.RunFlushAge,
+		RunHighWaterMark:                cfg.RunHighWaterMark,
+		RunMaintInterval:                cfg.RunMaintInterval,
+		RunIndexBudgetBytes:             cfg.RunIndexBudgetBytes,
+		EngineOpts:                      cfg.EngineOpts,
+		IdemPebbleCacheBytes:            cfg.IdemPebbleCacheBytes,
+		KVUseMemEngine:                  cfg.KVUseMemEngine,
+		KVCacheBytes:                    cfg.KVCacheBytes,
+		KVMemTableBytes:                 cfg.KVMemTableBytes,
+		QueueUseMemCold:                 cfg.QueueUseMemCold,
+		QueueUseMemColdIndex:            cfg.QueueUseMemColdIndex,
+		QueueColdIndexMemTableBytes:     cfg.QueueColdIndexMemTableBytes,
+		QueueArenaMaxBytes:              cfg.QueueArenaMaxBytes,
+		QueueReadyHubMaxEntries:         cfg.QueueReadyHubMaxEntries,
+		QueueReadyHubMaxEntriesPerScope: cfg.QueueReadyHubMaxEntriesPerScope,
+		ClaimWorkLimit:                  cfg.ClaimWorkLimit,
+		MaxConcurrentCatchups:           cfg.MaxConcurrentCatchups,
+		MountConcurrency:                cfg.MountConcurrency,
+		AckTimeout:                      cfg.AckTimeout,
+		TopKSampleRate:                  cfg.TopKSampleRate,
+		ReplMaxInFlightBatches:          cfg.ReplMaxInFlightBatches,
+		ReplMaxInFlightBulkBatches:      cfg.ReplMaxInFlightBulkBatches,
+		ReplMaxInFlightBytes:            cfg.ReplMaxInFlightBytes,
+		ReplMaxBulkBatchBytes:           cfg.ReplMaxBulkBatchBytes,
+	}
+	if !cfg.DisableDiskAdmission {
+		nodeCfg.MinFreeDiskBytes = cfg.MinFreeDiskBytes
+		nodeCfg.DiskRejectUsedPct = cfg.DiskRejectUsedPct
+		nodeCfg.DiskRecoverUsedPct = cfg.DiskRecoverUsedPct
+		nodeCfg.DiskProbeInterval = cfg.DiskProbeInterval
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {
