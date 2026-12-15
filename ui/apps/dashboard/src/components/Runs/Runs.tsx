@@ -17,7 +17,11 @@ import { usePermissions } from '@/queries/usePermissions';
 import { useFunction } from '@/queries/functions';
 import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { RunAIAssist } from './AIAssist/RunAIAssist';
-import { AppFilterDocument, CountRunsDocument } from './queries';
+import {
+  AppFilterDocument,
+  CountRunsDocument,
+  FunctionRunFilterDocument,
+} from './queries';
 import { decodeRunsFrontier, getRestAppIDs, RunsAPIError } from './restRuns';
 import { runsInsightsHref } from './runsInsights';
 import { useRunsPagination } from './useRunsPagination';
@@ -62,24 +66,33 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
 ) {
   const env = useEnvironment();
 
-  const [
-    { data: functionData, error: functionError, fetching: isFunctionLoading },
-    functionRefetch,
-  ] = useFunction({
+  const can = usePermissions();
+  const needsFilter =
+    scope === 'fn' && !(can('apps:read:get') && can('apps:read:get_sync'));
+  const fullFunction = useFunction({
     functionSlug: functionSlug ?? '',
-    pause: scope !== 'fn',
+    pause: scope !== 'fn' || needsFilter,
   });
 
-  const workflow = functionData?.workspace.workflow;
-  const functionAppID =
-    workflow?.app?.externalID ?? workflow?.appExternalID ?? undefined;
-  const can = usePermissions();
   const canListApps = can('apps:read:list');
   const [appsRes, appsRefetch] = useQuery({
     pause: scope === 'fn' || !canListApps,
     query: AppFilterDocument,
     variables: { envSlug: env.slug },
   });
+
+  const filter = useQuery({
+    pause: !needsFilter,
+    query: FunctionRunFilterDocument,
+    variables: { environmentID: env.id, slug: functionSlug ?? '' },
+  });
+  const [
+    { data: functionData, error: functionError, fetching: isFunctionLoading },
+    functionRefetch,
+  ] = needsFilter ? filter : fullFunction;
+  const functionAppID = needsFilter
+    ? filter[0].data?.workspace.workflow?.appExternalID ?? undefined
+    : fullFunction[0].data?.workspace.workflow?.app?.externalID;
 
   const [filterApp] = useStringArraySearchParam('filterApp');
   const appIDs = canListApps ? filterApp : undefined;

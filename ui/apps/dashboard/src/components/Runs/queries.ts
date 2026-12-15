@@ -43,3 +43,17 @@ export const AppFilterDocument = graphql(`
     }
   }
 `);
+
+export const FunctionRunFilterDocument = graphql(`
+  query FunctionRunFilter($environmentID: ID!, $slug: String!) {
+    workspace(id: $environmentID) {
+      id
+      workflow: workflowBySlug(slug: $slug) {
+        id
+        slug
+        isPaused
+        appExternalID
+      }
+    }
+  }
+`);
