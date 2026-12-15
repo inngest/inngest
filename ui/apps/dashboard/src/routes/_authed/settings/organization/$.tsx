@@ -1,6 +1,6 @@
 import { RoleSettings } from '@/components/Roles/RoleSettings';
 import { useMembersView } from '@/components/Settings/useMembersView';
-import { usePermissions } from '@/queries/usePermissions';
+import { useCanQuery, usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   OrganizationProfile,
@@ -37,6 +37,7 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 
 function OrganizationSettingsPage() {
   const location = useLocation();
+  const canReadEmail = useCanQuery('accounts:read:security_email');
   const membersView = useMembersView();
   if (membersView === 'loading') return null;
   if (membersView === 'roles') return <RoleSettings />;
@@ -62,7 +63,7 @@ function OrganizationSettingsPage() {
           },
         }}
       />
-      {isBaseOrganizationPage && <SecurityEmailSettings />}
+      {isBaseOrganizationPage && canReadEmail && <SecurityEmailSettings />}
     </div>
   );
 }

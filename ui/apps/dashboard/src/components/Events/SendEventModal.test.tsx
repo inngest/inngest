@@ -8,18 +8,28 @@ import { SendEventModal } from './SendEventModal';
 const mocks = vi.hoisted(() => ({
   useQuery: vi.fn(),
   canSend: true,
+  withKey: true,
+  api: vi.fn(),
   post: vi.fn(),
   config: undefined as SendEventConfig | undefined,
 }));
 
 vi.mock('@/queries/usePermissions', () => ({
   useCanSendEvent: () => mocks.canSend,
+  usePermissions: () => () => mocks.withKey,
+}));
+vi.mock('@/queries/useInngestAPIFetch', () => ({
+  useInngestAPIFetch: () => mocks.api,
 }));
 vi.mock('urql', () => ({ useQuery: mocks.useQuery }));
 vi.mock('ky', () => ({ default: { post: mocks.post } }));
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({}) }));
 vi.mock('@/components/Environments/environment-context', () => ({
-  useEnvironment: () => ({ id: 'environment-id', name: 'Production' }),
+  useEnvironment: () => ({
+    id: 'environment-id',
+    name: 'Production',
+    slug: 'production',
+  }),
 }));
 vi.mock('@inngest/components/SendEvent/SendEventModal', () => ({
   SendEventModal: ({ config }: { config: SendEventConfig }) => {
@@ -34,10 +44,27 @@ const renderModal = () =>
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.canSend = true;
+  mocks.withKey = true;
   mocks.config = undefined;
 });
 
 describe('event replay key selection', () => {
+  it('uses the session without requesting keys or offering snippets for a custom writer', async () => {
+    mocks.withKey = false;
+    mocks.useQuery.mockReturnValue([{ data: undefined }]);
+    mocks.api.mockResolvedValue(new Response(null, { status: 403 }));
+    renderModal();
+    expect(mocks.useQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ pause: true }),
+    );
+    expect(mocks.config?.ui?.hideSnippets).toBe(true);
+    await expect(mocks.config!.sendEvent({ name: 'demo' })).rejects.toThrow(
+      '403',
+    );
+    expect(mocks.api).toHaveBeenCalledOnce();
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
   it('requests only ordinary event keys from the API', () => {
     mocks.useQuery.mockReturnValue([{ data: undefined }]);
     renderModal();

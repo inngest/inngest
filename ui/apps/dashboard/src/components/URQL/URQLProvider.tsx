@@ -53,6 +53,11 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
   const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac');
 
+  const permissionErrors = useRef(showPermissionErrors);
+  useEffect(() => {
+    permissionErrors.current = showPermissionErrors;
+  }, [showPermissionErrors]);
+
   const client = useMemo(() => {
     return createClient({
       url: `${import.meta.env.VITE_API_URL}/gql`,
@@ -73,7 +78,7 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         mapExchange({
           onError(error, operation) {
             if (
-              showPermissionErrors &&
+              permissionErrors.current &&
               handleForbiddenGraphQL(error, operation)
             ) {
               return;
@@ -116,7 +121,7 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         fetchExchange,
       ],
     });
-  }, [getToken, navigate, signOut, showPermissionErrors]);
+  }, [getToken, navigate, signOut]);
 
   return <Provider value={client}>{children}</Provider>;
 }
