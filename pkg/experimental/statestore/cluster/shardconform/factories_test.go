@@ -244,60 +244,6 @@ var (
 // 1. Run Engine Factory (record/engine.Engine)
 // =============================================================================
 
-type runFileSnapshotAdapter struct {
-	*engine.Engine
-}
-
-func (a runFileSnapshotAdapter) SnapshotEngineTag() string { return "run-engine/1" }
-
-func (a runFileSnapshotAdapter) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error {
-	return a.FlushDirtyForSnapshot(ctx, snapLSN, maxBytesPerSec)
-}
-
-func (a runFileSnapshotAdapter) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64, []cluster.SnapshotFile, func(), error) {
-	snap, err := a.PinCatchupSnapshotUpTo(snapLSN)
-	if err != nil {
-		return 0, 0, nil, nil, err
-	}
-	files := make([]cluster.SnapshotFile, 0, len(snap.ColdBlocks))
-	for _, b := range snap.ColdBlocks {
-		files = append(files, cluster.SnapshotFile{
-			Family:   cluster.SnapshotFamilyBlock,
-			Name:     b.Filename,
-			Size:     b.Size,
-			Checksum: snap.Checksums[b.Filename],
-		})
-	}
-	return snap.PinID, snapLSN, files, snap.Unpin, nil
-}
-
-func (a runFileSnapshotAdapter) ReadSnapshotChunkForPin(pinID uint64, family cluster.SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
-	if family != cluster.SnapshotFamilyBlock {
-		return 0, fmt.Errorf("run snapshot: unknown family %d", family)
-	}
-	return a.Engine.ReadSnapshotChunkForPin(pinID, name, off, buf)
-}
-
-func (a runFileSnapshotAdapter) WipeForInstall() error { return a.WipeColdAndAuxForInstall() }
-
-func (a runFileSnapshotAdapter) WriteSnapshotChunk(family cluster.SnapshotFileFamily, name string, off int64, data []byte) error {
-	if family != cluster.SnapshotFamilyBlock {
-		return fmt.Errorf("run snapshot: unknown family %d", family)
-	}
-	return a.WriteColdBlockChunk(name, off, data)
-}
-
-func (a runFileSnapshotAdapter) FinalizeSnapshotFile(family cluster.SnapshotFileFamily, name string, expectedChecksum uint32) error {
-	if family != cluster.SnapshotFamilyBlock {
-		return fmt.Errorf("run snapshot: unknown family %d", family)
-	}
-	return a.FinalizeColdBlockWithChecksum(name, expectedChecksum)
-}
-
-func (a runFileSnapshotAdapter) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
-	return a.ResetFromColdSnapshot(term, snapLSN, prefixHash)
-}
-
 type runHarness struct {
 	t      *testing.T
 	opts   HarnessOptions
@@ -391,13 +337,15 @@ func (h *runHarness) open() error {
 	return nil
 }
 
-func (h *runHarness) FactoryName() string                     { return "run" }
-func (h *runHarness) EngineKind() EngineKind                  { return EngineRun }
-func (h *runHarness) Store() ShardStore                       { return h.eng }
-func (h *runHarness) FileSnapshot() cluster.FileSnapshotStore { return runFileSnapshotAdapter{h.eng} }
-func (h *runHarness) WAL() *wal.WAL                           { return h.w }
-func (h *runHarness) WALCoord() *wal.NodeWALCoordinator       { return h.coord }
-func (h *runHarness) Clock() *sim.SimClock                    { return h.opts.Clock }
+func (h *runHarness) FactoryName() string    { return "run" }
+func (h *runHarness) EngineKind() EngineKind { return EngineRun }
+func (h *runHarness) Store() ShardStore      { return h.eng }
+func (h *runHarness) FileSnapshot() cluster.FileSnapshotStore {
+	return cluster.NewRunEngineSnapshot(h.eng)
+}
+func (h *runHarness) WAL() *wal.WAL                     { return h.w }
+func (h *runHarness) WALCoord() *wal.NodeWALCoordinator { return h.coord }
+func (h *runHarness) Clock() *sim.SimClock              { return h.opts.Clock }
 
 func (h *runHarness) AttachReplicator(rep *cluster.Replicator) {
 	h.rep.Store(rep)
@@ -2840,5 +2788,72 @@ func verifyFileSnapshotReadRoundTrip(t *testing.T, h ShardHarness) {
 		}
 		require.Greater(t, n, 0, "expected bytes from non-empty snapshot file %q", f.Name)
 		break
+	}
+}
+
+// verifyFileSnapshotInstallRoundTrip pins a snapshot on src and installs every
+// file of it on a new fenced replica, in the order cluster.Replica uses for a
+// catchup install.  every acked key must then read back on the new replica.  a
+// snapshot that leaves out a file the follower needs fails here, because
+// ResetFromSnapshot rejects it or the keys are missing.
+func verifyFileSnapshotInstallRoundTrip(
+	t *testing.T,
+	ctx context.Context,
+	factory Factory,
+	src ShardHarness,
+	opts HarnessOptions,
+	model *threeSetRefModel,
+) {
+	t.Helper()
+	srcFSS := src.FileSnapshot()
+	if srcFSS == nil {
+		return
+	}
+	c := src.Store().CommittedLSN()
+	require.NotZero(t, c)
+	require.NoError(t, srcFSS.FlushForSnapshot(ctx, c, 0))
+	term, durable, _, prefixHash := src.Store().WALState()
+	require.Equal(t, c, durable, "the source must have no uncommitted WAL records")
+	pinID, snapLSN, files, unpin, err := srcFSS.PinSnapshotWithHandle(c)
+	require.NoError(t, err)
+	defer unpin()
+	require.Equal(t, c, snapLSN)
+
+	dst := factory.New(t, opts)
+	defer func() { _ = dst.Close() }()
+	dstFSS := dst.FileSnapshot()
+	require.NotNil(t, dstFSS)
+	require.Equal(t, srcFSS.SnapshotEngineTag(), dstFSS.SnapshotEngineTag())
+
+	_, _, _, _ = dst.Store().Fence()
+	require.NoError(t, dstFSS.WipeForInstall())
+	buf := make([]byte, 32<<10)
+	for _, f := range files {
+		for off := int64(0); off < f.Size; {
+			n, rErr := srcFSS.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr, "read snapshot file %q", f.Name)
+			}
+			if n > 0 {
+				require.NoError(t, dstFSS.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+				off += int64(n)
+			}
+			if errors.Is(rErr, io.EOF) || n == 0 {
+				break
+			}
+		}
+		require.NoError(t, dstFSS.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum), "finalize snapshot file %q", f.Name)
+	}
+	require.NoError(t, dstFSS.ResetFromSnapshot(term, snapLSN, prefixHash), "install snapshot of %s on a new replica", factory.Name)
+	require.False(t, dstFSS.NeedsCatchup())
+	dst.Store().UnfenceFollower(term)
+	dst.Store().SetCommittedLSN(snapLSN)
+	require.NoError(t, dst.AdvanceAndApply(ctx, snapLSN))
+
+	for _, op := range model.acked {
+		got, ok, rErr := dst.Read(ctx, op.key)
+		require.NoError(t, rErr, "read acked key %q on the installed replica", op.key)
+		require.True(t, ok, "acked key %q (lsn=%d) missing on the installed replica (%s)", op.key, op.id.lsn, dst.Watermarks())
+		require.Equal(t, op.val, got, "acked key %q value on the installed replica", op.key)
 	}
 }

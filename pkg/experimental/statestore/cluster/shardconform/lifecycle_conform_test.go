@@ -916,6 +916,13 @@ func runLifecycleConformForFactory(t *testing.T, factory Factory, shardID uint32
 
 	verifyFileSnapshotReadRoundTrip(t, newPrimary)
 	assertLSNOrder(t, "after-snapshot-read-primary", newPrimary, RolePrimary)
+	verifyFileSnapshotInstallRoundTrip(t, ctx, factory, newPrimary, HarnessOptions{
+		ShardID:        shardID,
+		Clock:          clk,
+		Seed:           uint64(shardID*10 + 7),
+		StartFenced:    true,
+		CommitTracking: true,
+	}, model)
 
 	// Step 11: Close and Reopen both replicas on the exact same storage, then
 	// verify LSNOrder and full 3-set reference model (including that committed
