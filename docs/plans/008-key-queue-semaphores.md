@@ -21,9 +21,16 @@ lose its concurrency slot while still running.
 - Keep each lease independent of its siblings from the same refill batch.
   When the refill lease has expired or is missing, acquire all applicable
   capacity in a single dispatch request.
-- Introduce an optional capacity manager capability. The direct Redis manager
-  implements it. Cloud transport and other backends use their existing dispatch
-  path until they implement the capability.
+- Use `AddLeaseConstraints` with the existing `ConstraintItem` type. Accept
+  semaphores today and reject other kinds before updating capacity. Keep
+  `ExtendLease` for renewal.
+- Carry the request over the Cloud capacity-manager RPC and support it in Redis
+  and the replicated capacity store. The replica log records the new constraint
+  set and lease ID together. A retry after failover can recover the same lease.
+- Keep legacy dispatch available during rollout when the backend explicitly
+  reports that it cannot add constraints. Transport failures are retried as
+  errors because the new lease may already exist. The replicated store enables
+  the operation when every node supports protocol version 2.
 - Verify denied admission, successful dispatch, retries, release, renewal past
   the original deadline, and abandonment before dispatch.
 

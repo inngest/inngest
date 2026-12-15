@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExtendLeaseWithSemaphoresPreservesSiblingLease(t *testing.T) {
+func TestAddLeaseConstraintsPreservesSiblingLease(t *testing.T) {
 	ctx := t.Context()
 	cm, _, rc, clock := newSemaphoreTestEnv(t)
 	accountID, fnID := uuid.New(), uuid.New()
@@ -32,11 +32,11 @@ func TestExtendLeaseWithSemaphoresPreservesSiblingLease(t *testing.T) {
 	require.Len(t, refill.Leases, 2)
 
 	request := &CapacityExtendLeaseRequest{AccountID: accountID, LeaseID: refill.Leases[0].LeaseID, IdempotencyKey: "dispatch", Duration: 30 * time.Second}
-	first, exhausted, err := cm.ExtendLeaseWithSemaphores(ctx, request, []SemaphoreConstraint{app})
+	first, exhausted, err := cm.AddLeaseConstraints(ctx, request, []ConstraintItem{{Kind: ConstraintKindSemaphore, Semaphore: &app}})
 	require.NoError(t, err)
 	require.Empty(t, exhausted)
 	require.NotNil(t, first.LeaseID)
-	replayed, exhausted, err := cm.ExtendLeaseWithSemaphores(ctx, request, []SemaphoreConstraint{app})
+	replayed, exhausted, err := cm.AddLeaseConstraints(ctx, request, []ConstraintItem{{Kind: ConstraintKindSemaphore, Semaphore: &app}})
 	require.NoError(t, err)
 	require.Empty(t, exhausted)
 	require.Equal(t, first.LeaseID, replayed.LeaseID)

@@ -28,10 +28,10 @@ type extendLeaseScriptResponse struct {
 
 // ExtendLease implements CapacityManager.
 func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, errs.InternalError) {
-	return r.extendLease(ctx, req, nil)
+	return r.updateLease(ctx, req, nil)
 }
 
-func (r *redisCapacityManager) extendLease(ctx context.Context, req *CapacityExtendLeaseRequest, additions []SerializedSemaphoreConstraint) (*CapacityExtendLeaseResponse, errs.InternalError) {
+func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExtendLeaseRequest, additions []SerializedSemaphoreConstraint) (*CapacityExtendLeaseResponse, errs.InternalError) {
 	l := logger.StdlibLogger(ctx)
 
 	// Validate request

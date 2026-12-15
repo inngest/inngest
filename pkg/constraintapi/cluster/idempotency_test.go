@@ -270,3 +270,57 @@ func TestRejoinedFollowerWaitsForOldIdempotencyRecords(t *testing.T) {
 	require.Equal(t, *extended.LeaseID, *again.LeaseID)
 	require.EqualValues(t, 1, s.usage(t))
 }
+
+func TestAddLeaseConstraintsAcrossFailover(t *testing.T) {
+	s := newOneSlot(t)
+	refill, err := s.cl.Acquire(s.ctx, s.acquire("refill", time.Minute))
+	require.NoError(t, err)
+	require.Len(t, refill.Leases, 1)
+	req := s.extend("dispatch", refill.Leases[0].LeaseID)
+	appID := constraintapi.SemaphoreIDApp(uuid.New())
+	additions := []constraintapi.ConstraintItem{{
+		Kind: constraintapi.ConstraintKindSemaphore,
+		Semaphore: &constraintapi.SemaphoreConstraint{
+			ID: appID, Weight: 1, Release: constraintapi.SemaphoreReleaseAuto,
+		},
+	}}
+
+	_, _, err = s.cl.AddLeaseConstraints(s.ctx, req, additions)
+	require.ErrorIs(t, err, constraintapi.ErrAddLeaseConstraintsUnsupported)
+	require.NoError(t, s.c.co.Node("harness").Propose(s.ctx, SetProtocol{Version: leaseConstraintsProtocol}))
+	require.Eventually(t, func() bool {
+		tbl := s.cl.table.Load()
+		return tbl != nil && tbl.ActiveProtocol() == leaseConstraintsProtocol
+	}, 5*time.Second, 10*time.Millisecond)
+
+	denied, exhausted, err := s.cl.AddLeaseConstraints(s.ctx, req, additions)
+	require.NoError(t, err)
+	require.Nil(t, denied.LeaseID)
+	require.Equal(t, additions, exhausted)
+
+	_, semErr := s.cl.SetCapacity(s.ctx, s.account, appID, "worker-online", 1)
+	require.NoError(t, semErr)
+	updated, exhausted, err := s.cl.AddLeaseConstraints(s.ctx, req, additions)
+	require.NoError(t, err)
+	require.Empty(t, exhausted)
+	require.NotNil(t, updated.LeaseID)
+
+	s.killOld(t)
+	replayed, exhausted, err := s.cl.AddLeaseConstraints(s.ctx, req, additions)
+	require.NoError(t, err)
+	require.Empty(t, exhausted)
+	require.True(t, replayed.OperationIdempotencyHit)
+	require.Equal(t, updated.LeaseID, replayed.LeaseID)
+
+	_, used, semErr := s.cl.GetCapacity(s.ctx, s.account, appID, "")
+	require.NoError(t, semErr)
+	require.EqualValues(t, 1, used)
+	_, err = s.cl.Release(s.ctx, &constraintapi.CapacityReleaseRequest{
+		AccountID: s.account, LeaseID: *replayed.LeaseID, IdempotencyKey: "done",
+	})
+	require.NoError(t, err)
+	_, used, semErr = s.cl.GetCapacity(s.ctx, s.account, appID, "")
+	require.NoError(t, semErr)
+	require.Zero(t, used)
+	require.EqualValues(t, 1, s.usage(t), "normal cleanup keeps the manual slot")
+}
