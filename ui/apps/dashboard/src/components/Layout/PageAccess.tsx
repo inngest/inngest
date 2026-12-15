@@ -1,9 +1,9 @@
 import { Button } from '@inngest/components/Button';
-import { useMatches, useRouter } from '@tanstack/react-router';
+import { useMatches, useParams, useRouter } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import type { FileRouteTypes } from '@/routeTree.gen';
-import { usePageAccess } from '@/queries/usePermissions';
+import { usePageAccess, usePermissions } from '@/queries/usePermissions';
 import { PageLoading } from './PageLoading';
 
 const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
@@ -12,6 +12,13 @@ const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/env/$envSlug/apps/$externalID': 'apps:read:get',
   '/_authed/env/$envSlug/functions/': 'functions:read:list',
   '/_authed/env/$envSlug/functions/$slug': 'functions:read:get',
+  '/_authed/env/$envSlug/functions/$slug/runs/': 'runs:read:list',
+  '/_authed/env/$envSlug/functions/$slug/replays/': 'replays:read:get',
+  '/_authed/env/$envSlug/functions/$slug/replays/$replayID/':
+    'replays:read:get',
+  '/_authed/env/$envSlug/functions/$slug/cancellations/':
+    'cancellations:read:list',
+  '/_authed/env/$envSlug/functions/$slug/ai/': 'insights:read:query',
   '/_authed/env/$envSlug/runs/': 'runs:read:list',
   '/_authed/env/$envSlug/runs/$runID/': 'runs:read:get',
   '/_authed/env/$envSlug/event-types/': 'events:read:list',
@@ -36,13 +43,60 @@ const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/billing': 'billing:read:get',
 };
 
+const destinations = [
+  ['Apps', 'apps', 'apps:read:list'],
+  ['Functions', 'functions', 'functions:read:list'],
+  ['Runs', 'runs', 'runs:read:list'],
+  ['Events', 'events', 'events:read:list'],
+  ['Experiments', 'experiments', 'experiments:read:list'],
+  ['Insights', 'insights', 'insights:read:query'],
+] as const;
+
+function EnvironmentHome() {
+  const can = usePermissions();
+  const { envSlug: slug } = useParams({ strict: false });
+  const links = destinations.filter(([, , permission]) => can(permission));
+  return (
+    <div className="p-6">
+      <h2 className="text-basis font-medium">
+        {links.length ? 'Available in this environment' : 'No pages available'}
+      </h2>
+      <p className="text-muted mt-1 text-sm">
+        {links.length
+          ? 'Your role doesn’t include overview metrics. Choose a page below.'
+          : 'Ask an organization admin to check your role and permissions.'}
+      </p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        {links.map(([label, path]) => (
+          <Button
+            key={path}
+            label={label}
+            kind="secondary"
+            appearance="outlined"
+            to={`/env/${slug}/${path}`}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function PageAccess({ children }: { children: ReactNode }) {
   const router = useRouter();
   const required = useMatches({
     select: (matches) =>
-      matches.map((match) => permissions[match.routeId]).find(Boolean),
+      matches.flatMap(({ routeId }) => {
+        const permission = routeId.startsWith('/_authed/settings/integrations/')
+          ? 'integrations:read:get'
+          : permissions[routeId];
+        return permission ? [permission] : [];
+      }),
   });
-  const access = usePageAccess(required);
+  const home = useMatches({
+    select: (matches) => matches.at(-1)?.routeId === '/_authed/env/$envSlug/',
+  });
+  const access = usePageAccess(...required);
+  if (access === 'denied' && home) return <EnvironmentHome />;
   if (access === 'allowed') return children;
   if (access === 'loading') return <PageLoading />;
 

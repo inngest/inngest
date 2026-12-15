@@ -10,13 +10,35 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { RoleEditor } from './RoleEditor';
 import { RoleSettings } from './RoleSettings';
 
+const clerk = {
+  id: 'org',
+  getInvitations: vi.fn(),
+  getMembershipRequests: vi.fn(),
+  getMemberships: vi.fn(),
+  updateMember: vi.fn(),
+  removeMember: vi.fn(),
+  leaveOrganization: vi.fn(),
+  inviteMember: vi.fn(),
+};
+const getToken = vi.fn();
+const accept = vi.fn();
+const reject = vi.fn();
+const revoke = vi.fn();
+
 vi.mock('@clerk/tanstack-react-start', () => ({
+  useOrganization: () => ({ isLoaded: true, organization: clerk }),
+  useUser: () => ({
+    user: { id: 'user', leaveOrganization: clerk.leaveOrganization },
+  }),
+  useReverification: (fn: unknown) => fn,
   useAuth: () => ({
     isLoaded: true,
     orgId: 'org',
     userId: 'user',
+    getToken,
     orgRole: 'org:admin',
   }),
 }));
@@ -25,28 +47,76 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
   useBooleanFlag: () => ({ value: true, isReady: true }),
 }));
 
-const manageMembers = vi.fn();
 const request = vi.fn();
+let readerRole: string;
+let otherAdminRole: string;
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
 }));
 
 afterEach(() => {
   cleanup();
+  document.getElementById('modals')?.remove();
   vi.unstubAllGlobals();
   request.mockReset();
-  manageMembers.mockClear();
+  vi.clearAllMocks();
 });
 
 beforeEach(() => {
+  readerRole = 'r1';
+  otherAdminRole = 'org:admin';
+  clerk.getMemberships.mockResolvedValue({
+    data: ['user', 'admin123'].map((userId) => ({
+      role: 'org:admin',
+      publicUserData: { userId },
+    })),
+  });
+  const modals = document.createElement('div');
+  modals.id = 'modals';
+  document.body.appendChild(modals);
   vi.stubGlobal(
     'ResizeObserver',
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
+  clerk.getMembershipRequests.mockResolvedValue({
+    data: [
+      {
+        id: 'req',
+        publicUserData: { identifier: 'request@example.com', userId: 'u4' },
+        accept,
+        reject,
+      },
+    ],
+    total_count: 1,
+  });
+  clerk.getInvitations.mockImplementation(async ({ initialPage }) => ({
+    data:
+      initialPage === 1
+        ? [
+            {
+              id: 'matching',
+              emailAddress: 'pending@example.com',
+              role: 'org:member',
+              publicMetadata: { inngestRoleInvitation: 'i1' },
+              revoke,
+            },
+          ]
+        : [
+            {
+              id: 'legacy',
+              emailAddress: 'legacy@example.com',
+              role: 'org:admin',
+              revoke,
+            },
+          ],
+    total_count: 2,
+  }));
   const member = {
+    clerkUserId: 'u1',
     id: 'm1',
     email: 'user@example.com',
     joined: '2026-12-14',
@@ -56,8 +126,35 @@ beforeEach(() => {
     Response.json({
       members: [
         member,
-        { ...member, id: 'm3', email: 'waiting@example.com', role: '' },
-        { ...member, id: 'm2', email: 'reader@example.com', role: 'r1' },
+        {
+          ...member,
+          id: 'self',
+          clerkUserId: 'user',
+          email: 'me@example.com',
+          role: 'org:admin',
+        },
+        {
+          ...member,
+          id: 'admin',
+          clerkUserId: 'admin123',
+          email: 'admin@example.com',
+          role: otherAdminRole,
+          roleAfterDemotion: 'r1',
+        },
+        {
+          ...member,
+          id: 'm3',
+          clerkUserId: 'u3',
+          email: 'waiting@example.com',
+          role: '',
+        },
+        {
+          ...member,
+          id: 'm2',
+          clerkUserId: 'u2',
+          email: 'reader@example.com',
+          role: readerRole,
+        },
       ],
       roles: [
         {
@@ -93,8 +190,8 @@ beforeEach(() => {
 
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <TooltipProvider>
-        <RoleSettings onManageMembers={manageMembers} />
+      <TooltipProvider delayDuration={0}>
+        <RoleSettings />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -118,7 +215,6 @@ it('lets an admin revoke an unconfirmed invitation', async () => {
 
 async function chooseReadOnly(name: RegExp) {
   fireEvent.click(await screen.findByRole('button', { name }));
-  expect(screen.queryByRole('option', { name: 'Admin' })).toBeNull();
   fireEvent.click(screen.getByRole('option', { name: 'Read only' }));
 }
 
@@ -156,13 +252,289 @@ it('requires an explicit role before sending an invitation', async () => {
   );
 });
 
-it('keeps Clerk membership controls within reach for admins', async () => {
-  fireEvent.click(
-    await screen.findByRole('button', {
-      name: 'Manage admins and remove members',
+it('combines older and role invitations and revokes each through its owner', async () => {
+  const button = await screen.findByRole('button', {
+    name: 'Revoke invitation for legacy@example.com',
+  });
+  expect(screen.getAllByText('pending@example.com')).toHaveLength(1);
+  fireEvent.click(button);
+  await waitFor(() => expect(revoke).toHaveBeenCalledOnce());
+  expect(request.mock.calls.some(([_, init]) => init.method === 'DELETE')).toBe(
+    false,
+  );
+});
+
+it('invites an admin through Clerk', async () => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Invite member' }));
+  fireEvent.change(await screen.findByLabelText('Email address'), {
+    target: { value: 'newadmin@example.com' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: /Invitation role/ }));
+  fireEvent.click(screen.getByRole('option', { name: 'Admin' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Send invitation' }));
+  await waitFor(() =>
+    expect(clerk.inviteMember).toHaveBeenCalledWith({
+      role: 'org:admin',
+      emailAddress: 'newadmin@example.com',
     }),
   );
-  expect(manageMembers).toHaveBeenCalledOnce();
+});
+
+it.each(['Accept', 'Decline'])('%s a join request in place', async (label) => {
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: label + ' request from request@example.com',
+    }),
+  );
+  await waitFor(() =>
+    expect(label === 'Accept' ? accept : reject).toHaveBeenCalledOnce(),
+  );
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+async function promote() {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for reader@example.com/ }),
+  );
+  fireEvent.click(screen.getByRole('option', { name: 'Admin' }));
+  return screen.findByRole('button', { name: 'Make admin' });
+}
+
+const syncPath = '/dashboard/roles/members/sync';
+
+it('waits for the saved role before closing', async () => {
+  const confirm = await promote();
+  expect(screen.queryByLabelText('Remove me@example.com')).toBeNull();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+  let finish!: (response: Response) => void;
+  request.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      syncPath,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ clerkUserId: 'u2' }),
+      }),
+    ),
+  );
+  expect(clerk.updateMember).toHaveBeenCalledWith({
+    userId: 'u2',
+    role: 'org:admin',
+  });
+  expect(confirm.hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  readerRole = 'org:admin';
+  finish(new Response(null, { status: 204 }));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(
+    screen.getByRole('button', { name: /Role for reader@example.com/ })
+      .textContent,
+  ).toContain('Admin');
+  expect(screen.queryByText('Retry sync')).toBeNull();
+});
+
+it.each([204, 503])(
+  'retries only the sync when the role is unconfirmed (%s)',
+  async (status) => {
+    const confirm = await promote();
+    request.mockResolvedValueOnce(new Response(null, { status }));
+    fireEvent.click(confirm);
+    const retry = await screen.findByRole('button', { name: 'Retry sync' });
+    readerRole = 'org:admin';
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /Role for reader@example.com/ })
+          .textContent,
+      ).toContain('Admin'),
+    );
+    expect(request.mock.calls.filter(([url]) => url === syncPath)).toHaveLength(
+      2,
+    );
+    expect(clerk.updateMember).toHaveBeenCalledOnce();
+  },
+);
+
+it('lets another admin choose Member instead of the previous custom role', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for admin@example.com/ }),
+  );
+  expect(screen.getByRole('option', { name: 'Read only' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('option', { name: 'Member' }));
+  const confirm = await screen.findByRole('button', {
+    name: 'Remove admin access',
+  });
+  expect(screen.getByText(/will have the Member role/)).toBeTruthy();
+  otherAdminRole = 'org:member';
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(clerk.updateMember).toHaveBeenCalledWith({
+      userId: 'admin123',
+      role: 'org:member',
+    }),
+  );
+  expect(
+    await screen.findByRole('button', { name: 'Why is my role locked?' }),
+  ).toBeTruthy();
+  expect(
+    screen.queryByRole('button', { name: 'Leave organization' }),
+  ).toBeNull();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/admin/demotion',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'org:member', joined: '2026-12-14' }),
+    }),
+  );
+  expect(
+    screen.queryByRole('button', { name: /Role for me@example.com/ }),
+  ).toBeNull();
+});
+
+async function stepDown() {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for me@example.com/ }),
+  );
+  expect(screen.getByRole('option', { name: 'Member' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('option', { name: 'Read only' }));
+  return screen.findByRole('button', { name: 'Give up admin access' });
+}
+
+it('blocks self-demotion when the other admin has left Clerk', async () => {
+  clerk.getMemberships.mockResolvedValueOnce({
+    data: [{ role: 'org:admin', publicUserData: { userId: 'user' } }],
+  });
+  fireEvent.click(await stepDown());
+  expect(await screen.findByText(/Make another member an admin/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('confirms giving up access and retries just the demotion sync before leaving the admin page', async () => {
+  const replace = vi.fn();
+  vi.stubGlobal('location', { ...window.location, replace });
+  const confirm = await stepDown();
+  expect(screen.getByText(/You’ll have the Read only role/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+  request
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  fireEvent.click(confirm);
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  expect(replace).not.toHaveBeenCalled();
+  expect(clerk.updateMember).toHaveBeenCalledWith({
+    userId: 'user',
+    role: 'org:member',
+  });
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/me/sync-demotion',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  fireEvent.click(retry);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
+  expect(clerk.updateMember).toHaveBeenCalledOnce();
+  expect(getToken).toHaveBeenCalledWith({ skipCache: true });
+  const path = '/dashboard/roles/members/self/demotion';
+  expect(request).toHaveBeenCalledWith(
+    path,
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+    }),
+  );
+  expect(request.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+  expect(
+    request.mock.calls.filter(([url]) => url === '/dashboard/roles/'),
+  ).toHaveLength(1);
+});
+
+it('saves the role even when it matches the last known assignment', async () => {
+  await chooseReadOnly(/Role for admin@example.com/);
+  const confirm = await screen.findByRole('button', {
+    name: 'Remove admin access',
+  });
+  clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/The selected role is saved/)).toBeTruthy();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/admin/demotion',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+    }),
+  );
+  expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
+});
+
+it('keeps admin access if the role could not be saved', async () => {
+  const confirm = await stepDown();
+  request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/Could not save the new role/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('leaves the organization after confirmation and retries only the departure check', async () => {
+  const replace = vi.fn();
+  vi.stubGlobal('location', { ...window.location, replace });
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Leave organization' }),
+  );
+  expect(await screen.findByText(/invite you back/)).toBeTruthy();
+  expect(clerk.leaveOrganization).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  fireEvent.click(screen.getByRole('button', { name: 'Leave organization' }));
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  expect(clerk.getMemberships).toHaveBeenCalledOnce();
+  expect(clerk.leaveOrganization).toHaveBeenCalledWith('org');
+  expect(clerk.removeMember).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/self/sync-leave',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(replace).toHaveBeenCalledWith('/organization-list'),
+  );
+  expect(clerk.leaveOrganization).toHaveBeenCalledOnce();
+});
+
+it('lets another admin remove an admin only after confirmation', async () => {
+  const remove = await screen.findByRole('button', {
+    name: 'Remove admin@example.com',
+  });
+  fireEvent.focus(remove);
+  expect(await screen.findByRole('tooltip')).toBeTruthy();
+  fireEvent.blur(remove);
+  await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+  fireEvent.pointerMove(remove, { pointerType: 'mouse' });
+  expect((await screen.findByRole('tooltip')).textContent).toContain(
+    'Remove from organization',
+  );
+  fireEvent.click(remove);
+  const confirm = await screen.findByRole('button', { name: 'Remove member' });
+  expect(clerk.removeMember).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(clerk.removeMember).toHaveBeenCalledWith('admin123'),
+  );
+});
+
+it('keeps the current role when Clerk rejects the change', async () => {
+  clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
+  fireEvent.click(await promote());
+  expect(await screen.findByText(/Could not confirm this change/)).toBeTruthy();
+  expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
+  expect(
+    screen.getByRole('button', { name: /Role for reader@example.com/ })
+      .textContent,
+  ).toContain('Read only');
 });
 
 it('creates a role with just the selected grants', async () => {
@@ -193,6 +565,9 @@ it('updates grants but prevents deleting an assigned role', async () => {
   ).toBe(true);
   expect(screen.queryByRole('button', { name: 'Delete role' })).toBeNull();
   expect(
+    screen.getByText(/admin@example.com will return to this role/),
+  ).toBeTruthy();
+  expect(
     screen.getByText(/Saving changes affects reader@example.com/),
   ).toBeTruthy();
   fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
@@ -209,4 +584,70 @@ it('updates grants but prevents deleting an assigned role', async () => {
       }),
     ),
   );
+});
+
+it('clears the reserved role without demoting the admin', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Edit Read only role' }),
+  );
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Clear reserved role' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm clear' }));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/members/admin/demotion',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+      }),
+    ),
+  );
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('keeps older grants on rename and asks before expanding them', async () => {
+  const save = vi.fn();
+  const old = ['runs:read:get'];
+  render(
+    <TooltipProvider delayDuration={0}>
+      <RoleEditor
+        busy={false}
+        role={{ name: 'Legacy', id: 'old', grants: old }}
+        groups={[
+          {
+            resource: 'runs',
+            read: [...old, 'runs:read:get_trace'],
+            write: ['runs:write:cancel'],
+          },
+          { resource: 'insights', read: ['insights:read:query'], write: [] },
+        ]}
+        assigned={[]}
+        restoredFor={[]}
+        close={vi.fn()}
+        save={save}
+      />
+    </TooltipProvider>,
+  );
+  const button = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Save changes',
+  });
+  fireEvent.change(screen.getByDisplayValue('Legacy'), {
+    target: { value: 'Renamed' },
+  });
+  fireEvent.click(button);
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({ body: { name: 'Renamed', grants: old } }),
+  );
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
+  expect(button.disabled).toBe(true);
+  fireEvent.click(
+    screen.getByRole('checkbox', { name: /Include runs:read:get_trace/ }),
+  );
+  expect(button.disabled).toBe(false);
+  fireEvent.click(screen.getByRole('radio', { name: 'Insights: Read' }));
+  expect(button.disabled).toBe(true);
+  expect(
+    screen.getByText(/Select Read or Write for both Events and Runs/),
+  ).toBeTruthy();
 });

@@ -1,6 +1,8 @@
 import { useLocation } from '@tanstack/react-router';
 import { Header, type BreadCrumbType } from '@inngest/components/Header/Header';
 
+import { useMembersView } from './useMembersView';
+
 //
 // In the new IA, all the settings pages
 // are their own top level pages with their own breadcrumb
@@ -44,7 +46,11 @@ const userTabs = [
 
 export const SettingsHeader = () => {
   const location = useLocation();
-  const breadcrumb: BreadCrumbType[] = getBreadCrumbs(location.pathname);
+  const membersView = useMembersView();
+  const breadcrumb =
+    membersView === 'roles'
+      ? [{ text: 'Members and roles' }]
+      : getBreadCrumbs(location.pathname);
   const isProfilePage = location.pathname.includes('settings/user');
 
   return (

@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => ({
   query: vi.fn(),
 }));
 vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: string }) => <a>{children}</a>,
+  useParams: () => ({ envSlug: 'production' }),
   useRouter: () => ({ history: { canGoBack: () => true } }),
   useMatches: ({
     select,
@@ -163,7 +165,7 @@ it('waits for the flag and all required grants before optional reads', () => {
     );
   mocks.ready = false;
   mocks.enabled = false;
-  expect(read()).toBe('skip');
+  expect(read()).toContain('aria-label="Loading"');
   mocks.ready = true;
   expect(read()).toBe('load');
   mocks.enabled = true;
@@ -334,6 +336,23 @@ it('allows metrics readers to open Overview without granting billing access', ()
   };
   expect(render('/_authed/env/$envSlug/')).toContain('page content');
   expect(render('/_authed/billing')).not.toContain('page content');
+  mocks.permissions = ['events:read:list'];
+  expect(render('/_authed/env/$envSlug/')).toContain('Events');
+  expect(
+    render('/_authed/env/$envSlug/functions/$slug/replays/'),
+  ).not.toContain('page content');
+  expect(render('/_authed/settings/integrations/vercel/')).not.toContain(
+    'page content',
+  );
   mocks.permissions = [];
   expect(render('/_authed/env/$envSlug/')).not.toContain('page content');
+});
+
+it('refreshes once for concurrent permission denials', () => {
+  render(<KeysPage />);
+  act(() => {
+    window.dispatchEvent(new Event('inngest:permission-denied'));
+    window.dispatchEvent(new Event('inngest:permission-denied'));
+  });
+  expect(mocks.refresh).toHaveBeenCalledOnce();
 });

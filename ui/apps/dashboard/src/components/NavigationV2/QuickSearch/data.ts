@@ -1,3 +1,4 @@
+import { useCanQuery } from '@/queries/usePermissions';
 import { useQuery } from '@tanstack/react-query';
 import { useClient } from 'urql';
 
@@ -38,9 +39,10 @@ export function useQuickSearch({
   envSlug: string;
   term: string;
 }) {
+  const allowed = useCanQuery('accounts:read:get');
   const client = useClient();
 
-  return useQuery({
+  const result = useQuery({
     queryKey: ['quick-search', term, envSlug],
     queryFn: async () => {
       const res = await client.query(quickSearchQuery, {
@@ -55,7 +57,7 @@ export function useQuickSearch({
       }
       return res.data.account.quickSearch;
     },
-    enabled: Boolean(term),
-    // gcTime: 0,
+    enabled: allowed && Boolean(term),
   });
+  return allowed ? result : { ...result, data: undefined };
 }

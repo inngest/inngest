@@ -1,3 +1,4 @@
+import { useCanQuery } from '@/queries/usePermissions';
 import { Alert } from '@inngest/components/Alert';
 import { FunctionList } from '@inngest/components/Apps/FunctionList';
 import { Button } from '@inngest/components/Button';
@@ -25,6 +26,7 @@ export const Route = createFileRoute('/_authed/env/$envSlug/apps/$externalID/')(
 function AppPage() {
   const { externalID, envSlug } = Route.useParams();
   const navigate = useNavigate();
+  const canReadWorkers = useCanQuery('workers:read:list');
   const getWorkerCount = useWorkersCount();
 
   const env = useEnvironment();
@@ -87,10 +89,12 @@ function AppPage() {
           app={appRes.data}
           sync={appRes.data.latestSync}
           workerCounter={
-            <WorkerCounter
-              appID={appRes.data.id}
-              getWorkerCount={getWorkerCount}
-            />
+            canReadWorkers && (
+              <WorkerCounter
+                appID={appRes.data.id}
+                getWorkerCount={getWorkerCount}
+              />
+            )
           }
         />
 
@@ -98,7 +102,7 @@ function AppPage() {
           <AppGitCard className="mb-4" sync={appRes.data.latestSync} />
         )}
 
-        {appRes.data.method === methodTypes.Connect && (
+        {canReadWorkers && appRes.data.method === methodTypes.Connect && (
           <WorkersSection appID={appRes.data.id} />
         )}
 

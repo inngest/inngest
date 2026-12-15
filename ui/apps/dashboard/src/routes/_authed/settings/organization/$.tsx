@@ -1,6 +1,6 @@
 import { RoleSettings } from '@/components/Roles/RoleSettings';
-import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { usePermissions } from '@/queries/usePermissions';
+import { useMembersView } from '@/components/Settings/useMembersView';
+import { useCanQuery, usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   OrganizationProfile,
@@ -37,33 +37,17 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 
 function OrganizationSettingsPage() {
   const location = useLocation();
-  const { value: enabled } = useBooleanFlag('dashboard-rbac');
-  const [manageMembers, setManageMembers] = useState(false);
-  const membersPage =
-    enabled &&
-    location.pathname.replace(/\/$/, '') ===
-      '/settings/organization/organization-members';
-  if (membersPage && !manageMembers)
-    return <RoleSettings onManageMembers={() => setManageMembers(true)} />;
+  const canReadEmail = useCanQuery('accounts:read:security_email');
+  const membersView = useMembersView();
+  if (membersView === 'loading') return null;
+  if (membersView === 'roles') return <RoleSettings />;
+
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||
     location.pathname === '/settings/organization/';
 
   return (
     <div className="flex w-full flex-col justify-start">
-      {membersPage && (
-        <div className="mb-4 flex flex-wrap items-center gap-4">
-          <Button
-            kind="secondary"
-            appearance="outlined"
-            label="Back to members and roles"
-            onClick={() => setManageMembers(false)}
-          />
-          <p className="text-subtle text-sm">
-            Use Members and roles to invite someone with a custom role.
-          </p>
-        </div>
-      )}
       <OrganizationProfile
         key={location.pathname}
         routing="path"
@@ -79,7 +63,7 @@ function OrganizationSettingsPage() {
           },
         }}
       />
-      {isBaseOrganizationPage && <SecurityEmailSettings />}
+      {isBaseOrganizationPage && canReadEmail && <SecurityEmailSettings />}
     </div>
   );
 }

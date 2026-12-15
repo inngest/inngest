@@ -27,6 +27,7 @@ type EditorProps = {
   groups: PermissionGroup[];
   busy: boolean;
   assigned: Array<{ email: string }>;
+  restoredFor: Array<{ id: string; joined: string; email: string }>;
   close: () => void;
   save: (change: Change) => void;
 };
@@ -36,6 +37,7 @@ export function RoleEditor({
   groups,
   busy,
   assigned,
+  restoredFor,
   close,
   save,
 }: EditorProps) {
@@ -44,6 +46,8 @@ export function RoleEditor({
     requestedPermissionLevels({ groups, scopes: role.grants }),
   );
   const [deleting, setDeleting] = useState(false);
+  const [clearing, setClearing] = useState<string>();
+  const [acceptAdditions, setAcceptAdditions] = useState(false);
   if (isBuiltIn(role.id)) {
     return (
       <div className="flex flex-col gap-6">
@@ -55,6 +59,22 @@ export function RoleEditor({
     );
   }
 
+  const original = requestedPermissionLevels({ groups, scopes: role.grants });
+  const changed = groups.some(
+    ({ resource }) =>
+      (original[resource] ?? 'none') !== (levels[resource] ?? 'none'),
+  );
+  const additions = selectedPermissionGrants(groups, original).filter(
+    (id) => !role.grants.includes(id),
+  );
+  const next = selectedPermissionGrants(groups, levels);
+  const expanded = additions.filter((id) => next.includes(id));
+  const needsReads =
+    next.some((id) => id.startsWith('insights:')) &&
+    (!next.includes('events:read:get') ||
+      !next.includes('runs:read:get_trace') ||
+      !next.includes('runs:read:get'));
+  const needsConfirmation = changed && expanded.length > 0 && !acceptAdditions;
   const selected = Object.values(levels).filter(
     (level) => level !== 'none',
   ).length;
@@ -80,12 +100,40 @@ export function RoleEditor({
         <p className="text-subtle text-sm">
           Everyone can open the dashboard and choose an environment. Run access
           includes payloads and traces. Custom roles can’t view keys or manage
-          roles.
+          roles. Insights requires read access to Events and Runs. App health
+          checks require Apps write access.
         </p>
+        {needsReads && (
+          <p role="alert" className="text-error text-sm">
+            Select Read or Write for both Events and Runs to use Insights.
+          </p>
+        )}
+        {expanded.length > 0 && (
+          <div className="text-subtle text-sm">
+            <p>
+              New permissions are available for the selected resources. Renaming
+              alone keeps existing access.
+            </p>
+            <label className="mt-2 flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={acceptAdditions}
+                disabled={busy}
+                onChange={(e) => setAcceptAdditions(e.target.checked)}
+              />
+              <span className="break-words">
+                Include {expanded.join(', ')} when saving.
+              </span>
+            </label>
+          </div>
+        )}
         <PermissionPicker
           groups={groups}
           levels={levels}
-          onChange={setLevels}
+          onChange={(nextLevels) => {
+            setLevels(nextLevels);
+            setAcceptAdditions(false);
+          }}
           disabled={busy}
         />
       </section>
@@ -96,8 +144,39 @@ export function RoleEditor({
           role.
         </p>
       )}
+      {restoredFor.map((member) => (
+        <div
+          key={member.id}
+          className="text-subtle text-sm [overflow-wrap:anywhere]"
+        >
+          <p>
+            {member.email} will return to this role if they lose admin access
+            outside the dashboard. Clearing it keeps them an admin. They’ll need
+            a role if demoted outside the dashboard.
+          </p>
+          <Button
+            className="mt-2"
+            kind="secondary"
+            appearance="outlined"
+            size="small"
+            disabled={busy}
+            label={
+              clearing === member.id ? 'Confirm clear' : 'Clear reserved role'
+            }
+            onClick={() =>
+              clearing === member.id
+                ? save({
+                    method: 'DELETE',
+                    path: `members/${member.id}/demotion`,
+                    body: { role: role.id, joined: member.joined },
+                  })
+                : setClearing(member.id)
+            }
+          />
+        </div>
+      ))}
       <div className="border-subtle flex flex-wrap items-center justify-end gap-2 border-t pt-4">
-        {role.id && assigned.length === 0 && (
+        {role.id && assigned.length === 0 && restoredFor.length === 0 && (
           <Button
             className="mr-auto"
             kind="danger"
@@ -120,14 +199,15 @@ export function RoleEditor({
         />
         <Button
           label={role.id ? 'Save changes' : 'Save role'}
-          disabled={!name.trim() || busy}
+          disabled={!name.trim() || busy || needsReads || needsConfirmation}
           onClick={() =>
             save({
               method: role.id ? 'PUT' : 'POST',
               path: role.id,
               body: {
                 name: name.trim(),
-                grants: selectedPermissionGrants(groups, levels),
+                grants:
+                  role.id && !changed && !acceptAdditions ? role.grants : next,
               },
             })
           }
