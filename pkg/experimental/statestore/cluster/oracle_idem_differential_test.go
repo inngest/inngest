@@ -350,7 +350,7 @@ func (h *oracleIdemHarness) compareStore(s *IdemStore, lsn uint64, where string)
 	}
 }
 
-// checkSnapFile checks that idem.snap holds the oracle state at its own LSN
+// checkSnapFile checks that idem.snap contains the oracle state at its own LSN
 // and that its LSN is not above the persisted commit point.
 func (h *oracleIdemHarness) checkSnapFile(where string) {
 	h.t.Helper()

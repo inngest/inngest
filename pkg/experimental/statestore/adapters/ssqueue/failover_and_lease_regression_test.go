@@ -356,7 +356,7 @@ func TestDequeueFallbackNeverDeletesReLeasedItem(t *testing.T) {
 	// and MUST NOT delete Worker B's actively leased item!
 	err = sh.Dequeue(ctx, qiWorkerA)
 	require.ErrorIs(t, err, queue.ErrQueueItemLeaseMismatch,
-		"stale worker Dequeue fallback must fail with ErrQueueItemLeaseMismatch when another worker holds the lease")
+		"stale worker Dequeue fallback must fail with ErrQueueItemLeaseMismatch when another worker owns the lease")
 
 	// Verify Worker B's item is still intact and in-progress, and singleton lock is still held!
 	exists, err := sh.ItemExists(ctx, scope, qi.ID)
@@ -555,9 +555,9 @@ func TestKVErrorFailsClosedOnMigrationLock(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, lb.Close()) })
 
 		var (
-			mu         sync.Mutex
-			gotScopes  [][16]byte
-			zeroScope  [16]byte
+			mu        sync.Mutex
+			gotScopes [][16]byte
+			zeroScope [16]byte
 		)
 		hook := &scannerFaultHookClient{
 			QueueClient: lb,

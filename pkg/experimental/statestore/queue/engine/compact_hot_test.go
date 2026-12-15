@@ -21,10 +21,10 @@ func TestArenaSizeClassesAndSlabBoundaries(t *testing.T) {
 		defer func() { _ = a.Close() }()
 
 		cases := []struct {
-			name        string
-			payloadLen  int
-			wantClass   int
-			wantBytes   int64
+			name          string
+			payloadLen    int
+			wantClass     int
+			wantBytes     int64
 			useMaxPayload bool
 		}{
 			{name: "zero_payload", payloadLen: 0, wantClass: 0, wantBytes: 256},
@@ -726,9 +726,9 @@ func TestHeadWindowDifferentialOracle(t *testing.T) {
 func TestL0WheelTenThousandPointersZeroInnerMapsAndCompact(t *testing.T) {
 	w := newL0Wheel(DefaultL0SlotMaxBytes, DefaultMaxParkTTLMS)
 	const (
-		totalPtrs   = 10_000
-		drainCount  = 9_000
-		baseMS      = int64(1_700_000_000_000)
+		totalPtrs  = 10_000
+		drainCount = 9_000
+		baseMS     = int64(1_700_000_000_000)
 	)
 
 	ptrs := make([]queue.PointerKey, totalPtrs)
@@ -750,7 +750,7 @@ func TestL0WheelTenThousandPointersZeroInnerMapsAndCompact(t *testing.T) {
 	assertL0WheelInvariants(t, w)
 
 	// Verify 0 allocations on addLocked + removeLocked for distinct pointers once
-	// slab/maps are sized (holding w.mu outside AllocsPerRun so -tags lockrank
+	// slab/maps are sized (owning w.mu outside AllocsPerRun so -tags lockrank
 	// mutex instrumentation does not distort the allocation count).
 	probePtr := makePtr(99, 1, 1)
 	probeKey := testL0ItemKey(999_999)

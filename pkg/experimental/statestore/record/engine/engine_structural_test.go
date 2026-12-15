@@ -154,7 +154,7 @@ func TestColdDefragSustainsMultiBlockChurn(t *testing.T) {
 		}
 		defer func() { _ = eng.Close() }()
 
-		// Build 6 sparse sealed 4 MiB cold blocks: each block holds ~6 runs of
+		// build 6 sparse sealed 4 MiB cold blocks: each block contains ~6 runs of
 		// ~512 KiB (~3 MiB total), then we delete 5 of the 6 runs (~17% live).
 		payload := bytes.Repeat([]byte("D"), 512<<10)
 		var liveIDs []ulid.ULID
@@ -566,7 +566,7 @@ func TestTombFlushPassReleasesWaitersBeforeRecycleFreedBlocks(t *testing.T) {
 	case <-waitDone:
 		// Foreground waiter was unblocked BEFORE Truncate/RecycleFreedBlocks finished!
 	case <-time.After(2 * time.Second):
-		t.Fatal("waitTombFlushPass remained blocked while RecycleFreedBlocks was parked in Truncate (P2-4 regression)")
+		t.Fatal("waitTombFlushPass remained blocked while RecycleFreedBlocks was parked in Truncate")
 	}
 
 	gate.unpark()
@@ -658,7 +658,7 @@ func (f *failInstallMarkerFS) Open(name string) (sys.File, error) {
 //   - If needsCatchup is latched while install.inprogress is missing,
 //     releaseSharedWALForCatchup creates the durable marker first before
 //     forgetting the shard.
-//   - If writing install.inprogress fails (or no coldFS exists to hold a
+//   - If writing install.inprogress fails (or no coldFS exists to store a
 //     durable marker), releaseSharedWALForCatchup MUST refuse to ForgetShard so
 //     the shared WAL remains pinned and crash-restart can never silently replay
 //     a truncated WAL prefix.

@@ -286,7 +286,7 @@ PromoteWALOK(p) ==
        /\ LastLSN(durableLog[p]) >= commitLSN[p]
 
 \* the checks of Table.applyTransferPrimary.  the table cannot see the local
-\* state of the proposer, so a delayed copy of m applies whenever these hold.
+\* state of the proposer, so a delayed copy of m applies whenever these conditions are true.
 \* the spec has no degraded, draining or removed flags on the target.
 TransferCmdApplies(m) ==
     /\ m.term = term
@@ -907,7 +907,7 @@ ShrinkInSync(p, f) ==
 \* a follower f outside InSync installs a catchup from the open primary p
 \* (Replica.runCatchup).  p waits until it committed the snapshot LSN, so the
 \* snapshot is a committed prefix of the log of p.  the install writes
-\* RecShardReset, after which the WAL of f holds that prefix and f starts at
+\* RecShardReset, after which the WAL of f contains that prefix and f starts at
 \* its end as the commit point.  the spec takes the snapshot at the commit
 \* point of p.  a delta catchup ends with the same log and commit point.  a
 \* follower that latched NeedsCatchup runs a catchup also while it is in
@@ -1257,7 +1257,7 @@ ProposeTransfer(from) ==
 
 \* the table applies one copy of a CmdTransferPrimary from the network.  it
 \* checks only the command and the table, so a delayed or duplicated copy
-\* applies whenever TransferCmdApplies holds.
+\* applies whenever TransferCmdApplies is true.
 CommitTransferPrimary(from, to) ==
     /\ term < MaxTerm
     /\ epoch < MaxEpoch

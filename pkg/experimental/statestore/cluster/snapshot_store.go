@@ -18,7 +18,7 @@ const (
 )
 
 // SnapshotFile is one file of a pinned snapshot.  Name is unique in its
-// family.  Checksum holds the file's Castagnoli CRC32C (0 for 0-byte files).
+// family.  Checksum contains the file's Castagnoli CRC32C (0 for 0-byte files).
 type SnapshotFile struct {
 	Family   SnapshotFileFamily
 	Name     string

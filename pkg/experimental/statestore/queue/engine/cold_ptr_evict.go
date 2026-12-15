@@ -176,7 +176,7 @@ func (t *Table) clearPendingEvictedDecsLocked(ptrHash coldqueue.PointerHash) {
 
 // drainPendingWheelDecsUnderColdGateLocked retries all retained wheel removal
 // deltas exactly-once. Entries are deleted only after decEvictedWheelCount
-// succeeds. Caller locks coldGateMu (and MUST NOT hold cmu).
+// succeeds.  Caller locks coldGateMu (and must not own cmu).
 func (t *Table) drainPendingWheelDecsUnderColdGateLocked(events *[]queue.ReadyEvent) error {
 	if len(t.pendingEvictedWheelDecs) == 0 {
 		t.pendingWheelDecCount.Store(0)
@@ -256,7 +256,7 @@ func (t *Table) applyConsumedWheelRemovalUnderColdGateLocked(ptrHash coldqueue.P
 
 // resolvePointerKey resolves ptrHash -> PointerKey via hot ptrReg first, then
 // falls back to ColdIndex 'h' when evicted pointers may exist.
-// Caller MUST NOT hold cmu, st.mu, or trackerMu.
+// the caller must not own cmu, st.mu, or trackerMu.
 func (t *Table) resolvePointerKey(ptrHash coldqueue.PointerHash) (queue.PointerKey, bool, error) {
 	if ptr, ok := t.ptrReg.Lookup(ptrHash); ok {
 		return ptr, true, nil
@@ -550,7 +550,7 @@ func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
 //  4. On match, publish stagedEpoch and move ownership + gauges in one critical
 //     section (without emitting ReadyEventEmpty); on mismatch, abort stagedEpoch.
 //
-// Caller locks coldGateMu (and MUST NOT hold cmu or st.mu).
+// caller locks coldGateMu (and must not own cmu or st.mu).
 func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, error) {
 	if !t.coldPtrEvictionEnabled || t.coldIdx == nil {
 		return false, nil
@@ -669,7 +669,7 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 
 // hasLiveColdItemForPointer checks whether ptr has at least one non-dead
 // (non-tombstoned, non-superseded, non-retired) item in cold storage across
-// shallow 'q', ODirect FIFO, and Cold Wheel. Caller MUST NOT hold cmu or st.mu.
+// shallow 'q', ODirect FIFO, and Cold Wheel.  the caller must not own cmu or st.mu.
 func (t *Table) hasLiveColdItemForPointer(
 	ptr queue.PointerKey,
 	tier ColdStorageTier,
@@ -767,7 +767,7 @@ func (t *Table) hasLiveColdItemForPointer(
 //     evicted gauges, merge cold metadata (preserving newer DRAM fields and
 //     restoring ShallowTombSafeLSN), update readiness, and emit ReadyEvents.
 //
-// Caller locks coldGateMu (and MUST NOT hold cmu or st.mu).
+// caller locks coldGateMu (and must not own cmu or st.mu).
 func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, error) {
 	if t.coldIdx == nil {
 		st := t.stripeOf(ptr)
@@ -889,7 +889,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	}
 
 	// Check evictedCancelPending under st.mu so we serialize cleanly with
-	// applyCancelPointerLocked (which also holds st.mu when setting it).
+	// applyCancelPointerLocked (which also owns st.mu when setting it).
 	cancelLSN, hasPendingCancel := t.peekEvictedPtrCancelPending(ptrHash)
 
 	t.publishStagedEpochLocked(stageEp)
@@ -1069,7 +1069,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 // pinResidentPointer ensures ptr is hydrated (if evicted or an unhydrated DRAM
 // delta) and increments ps.evictPinCount under st.mu so concurrent background
 // eviction or pruning cannot remove st.ptrs[ptr] across unlocked L0 promotion,
-// cold refill, and claim staging. Callers MUST NOT hold coldGateMu, cmu, or
+// cold refill, and claim staging.  Callers must not own coldGateMu, cmu, or
 // st.mu, and MUST invoke the returned unpin func (when non-nil) via defer.
 func (t *Table) pinResidentPointer(ptr queue.PointerKey, restoreGen uint64) (*pointerState, func(), error) {
 	st := t.stripeOf(ptr)
@@ -1923,7 +1923,7 @@ type applyColdSeqView struct {
 
 var errApplyColdCacheStale = errors.New("statestore/queue: apply cold cache stale")
 
-// applyColdCache holds cold item and evicted-pointer lookups pre-resolved
+// applyColdCache contains cold item and evicted-pointer lookups pre-resolved
 // strictly outside cmu, st.mu, and trackerMu before applyRecordLocked runs.
 type applyColdCache struct {
 	maxValid       uint64
@@ -2328,4 +2328,3 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPtrs []qu
 	}
 	return cache, nil
 }
-

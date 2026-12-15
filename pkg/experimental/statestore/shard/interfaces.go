@@ -18,10 +18,9 @@ const (
 	// VisibilityApplied waits for the engine to apply the record so a queue
 	// caller can see the result.
 	VisibilityApplied
-	// VisibilityPrimaryPreCommit is used by Path B engines (Runs) that mutate
-	// hot slabs on the primary before WAL commit.  Once committed, Finish does
-	// not wait for the background applier because the primary already applied
-	// the mutation; followers still apply strictly after commit (A <= C).
+	// VisibilityPrimaryPreCommit makes Finish wait for commit on the run primary.
+	// the primary already changed the hot slab, so Finish need not wait for the
+	// background applier.  followers apply only committed records (A <= C).
 	VisibilityPrimaryPreCommit
 )
 

@@ -161,7 +161,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		var appendDone atomic.Bool
 		var wg sync.WaitGroup
 
-		// Producer: appends items to ptr=42 in small waves.
+		// producer: appends items to ptr=42 in small batches.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

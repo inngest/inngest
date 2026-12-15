@@ -18,7 +18,7 @@ type BlockFileInfo struct {
 	BlockEpoch uint32
 }
 
-// RawBlockData holds a complete raw cold block file image for bulk snapshot
+// RawBlockData contains a complete raw cold block file image for bulk snapshot
 // installation.
 type RawBlockData struct {
 	Filename string
@@ -35,7 +35,7 @@ func (s *Store) SnapshotBlocks() ([]BlockFileInfo, func(), error) {
 
 // SnapshotBlocksUpTo flushes eligible pending tombstones (limited to
 // WALlsn <= maxWALlsn when maxWALlsn > 0, or unfenced when maxWALlsn == 0),
-// seals the active write block while holding writeMu, pins every live standard
+// seals the active write block with writeMu locked, pins every live standard
 // and Jumbo block before releasing writeMu, and returns their descriptors along
 // with an idempotent unpin function.
 func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), error) {

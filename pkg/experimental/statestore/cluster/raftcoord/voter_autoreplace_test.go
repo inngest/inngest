@@ -930,7 +930,7 @@ func TestAutoVoterReplacePrunesRemovedNonvoter(t *testing.T) {
 	ac.reportAllAlive(ctx)
 	lead := ac.waitLeader()
 
-	// Dynamically join a non-voter (holding 0 shards, matching a drained scale-down node).
+	// dynamically join a non-voter (hosting 0 shards, matching a drained scale-down node).
 	_, nvTrans := NewInmemTransport("raft-nv-d")
 	allTrans := make([]*raft.InmemTransport, 0, len(ac.nodes)+1)
 	for _, n := range ac.nodes {
@@ -989,7 +989,7 @@ func TestAutoVoterReplacePrunesRemovedNonvoter(t *testing.T) {
 // voterOpMu serializes ReplaceVoter against voterAutoReplaceLoop's
 // degraded-2-voter promotion so even when ReplaceVoter pauses at the 2-voter
 // window ("old_removed") and autoReplaceWake fires repeatedly, voter count
-// NEVER exceeds 3 (never creates a 4-voter quorum) and Election Safety holds.
+// NEVER exceeds 3 (never creates a 4-voter quorum) and each term has at most one leader.
 func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1067,8 +1067,8 @@ func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.
 		t.Fatal("timed out waiting for ReplaceVoter to reach old_removed")
 	}
 
-	// While ReplaceVoter is paused in the transient 2-voter window holding
-	// voterOpMu, repeatedly wake voterAutoReplaceLoop and verify it cannot
+	// while ReplaceVoter is paused in the transient 2-voter window with
+	// voterOpMu locked, repeatedly wake voterAutoReplaceLoop and verify it cannot
 	// interleave a concurrent promotion (voter count stays 2, never jumps to 3
 	// before ReplaceVoter promotes nv-b -> which would overshoot to 4).
 	for range 12 {

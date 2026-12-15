@@ -1,7 +1,7 @@
 --------------------------- MODULE ShardInstall ---------------------------
 (*
  * Install, recovery, and WAL reclaim for the shared statestore shard runtime
- * (Stage 1.1).
+ *.
  *
  * Models:
  *   - N9:  Release WAL floor (durable install marker before needs-catch-up
@@ -85,7 +85,7 @@ VARIABLES
     partialApplyLSN,        \* 0 or LSN of partly applied record
     resumePos,              \* 0 or 1: resume cursor for partly applied record
     healthLatched,          \* TRUE iff health was latched unhealthy
-    diskAnomaly,            \* TRUE while crashed state holds an exogenous WAL anomaly
+    diskAnomaly,            \* TRUE while crashed state contains an exogenous WAL anomaly
     crashes,                \* Number of crashes so far (bounded by MaxCrashes)
     releaseFloorPC,         \* N9: "idle" | "marker_written" | "latched"
     reclaimPC,              \* N10: "idle" | "started" | "ckpt_done"
@@ -115,8 +115,8 @@ VARIABLES
     healthLatchActive,      \* TRUE while shard-local fatal health must stay latched until install finishes
     walHalted,              \* Shared-WAL halt latch (never cleared by one shard's install)
     walHaltLatched,         \* TRUE once shared-WAL halt occurred in this process incarnation
-    persistedFloor,         \* On-disk lsnP floor outside wipe/anomaly (Decision 2)
-    replayStartFloor,       \* On-disk lsnR floor outside wipe/anomaly (Decision 2)
+    persistedFloor,         \* On-disk lsnP floor outside wipe/anomaly
+    replayStartFloor,       \* On-disk lsnR floor outside wipe/anomaly
     recoveredFloorBad       \* TRUE iff recovery set lsnF /= (lsnR if lsnR>0 else lsnK+1)
 
 vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
@@ -444,7 +444,7 @@ EnvUnfence ==
                    walHaltLatched, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
-\* Decision 1 environment actions: shard-local fatal health latch and node-wide
+\* environment actions: shard-local fatal health latch and node-wide
 \* shared-WAL halt.  Shard-local health clears ONLY at install completion
 \* (InstallComplete, after cut verify and marker removal).  Shared-WAL halt is
 \* NEVER cleared by one shard's snapshot install.
@@ -1071,8 +1071,8 @@ InstallRemoveMarker ==
                    walHaltLatched, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
-\* P0 fault: RemoveInstallMarker unlinks install.inprogress on disk and then
-\* fails SyncDir (ErrInstallMarkerIndeterminate) while WAL already holds
+\* RemoveInstallMarker unlinks install.inprogress on disk and then
+\* fails SyncDir (ErrInstallMarkerIndeterminate) while WAL already contains
 \* RecShardReset(installSnapLSN) and coordinator reset R = installSnapLSN + 1.
 InstallRemoveMarkerIndeterminate ==
     /\ phase = "running"
@@ -1096,7 +1096,7 @@ InstallRemoveMarkerIndeterminate ==
                    walHaltLatched, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
-\* P0 recovery path 1: ResetFromSnapshot rollback or AbortSnapshotInstall
+\* ResetFromSnapshot rollback or AbortSnapshotInstall
 \* restores durable installMarker BEFORE wiping installed snapshot files, then
 \* forgets the shard safely (matching shard/runtime_install.go).
 InstallAbortRestoreMarkerAndWipe ==
@@ -1139,12 +1139,12 @@ InstallAbortRestoreMarkerAndWipe ==
                    walHaltLatched,
                    recoveredFloorBad>>
 
-\* P0 recovery path 2: WriteInstallMarker fails persistently after indeterminate
+\* WriteInstallMarker fails persistently after indeterminate
 \* marker removal.  AbortSnapshotInstall MUST NOT wipe the verified snapshot
 \* files (ckptMap/lsnK) and MUST NOT forget the shard without a durable marker;
 \* it leaves the verified snapshot intact on disk so a crash recovers cleanly
 \* at installSnapLSN with zero silent data loss, and ReleaseFloorWriteMarker
-\* can later write the marker.  BugAbortWipesWithoutMarker models the P0 bug
+\* can later write the marker.  BugAbortWipesWithoutMarker models the missing marker
 \* where abort wipes ckptMap and forgets the shard without restoring the marker.
 InstallAbortMarkerUnavailable ==
     /\ phase = "running"
@@ -1221,7 +1221,7 @@ InstallComplete ==
     /\ walRegistered' = IF BugRegisterMissingAfterInstall THEN walRegistered ELSE TRUE
     /\ lsnF' = IF BugRegisterMissingAfterInstall THEN lsnF ELSE installSnapLSN + 1
     /\ needsCatchup' = FALSE
-    \* Decision 1: Shard-local fatal health clears ONLY at install completion
+    \* Shard-local fatal health clears ONLY at install completion
     \* (strictly after cut verification and marker removal).  Shared-WAL halt
     \* (walHalted) is NEVER cleared by one shard's snapshot install.
     \* Note: fenced remains TRUE until the cluster layer explicitly unfences
@@ -1255,7 +1255,7 @@ InstallComplete ==
 \* N11: Crash and Recovery (with distinct action labels for every disjunct).
 
 DropVolatileOnCrash ==
-    \* Decision 3: in-memory resetGen resets to 0 on crash, and EVERY in-flight
+    \* in-memory resetGen resets to 0 on crash, and EVERY in-flight
     \* guarded checkpoint/reclaim write, snapshot pin, and in-memory health latch
     \* is simultaneously cleared so pre-crash operations cannot compare against
     \* post-crash generations.
@@ -1464,7 +1464,7 @@ CompleteRecoveryReplay ==
         newA        == IF BugRecoverAppliesUncommittedSuffix THEN lsnD ELSE initC
         replayStart == MaxLSN(lsnK + 1, walMinLSN)
         replayedMap == FoldRange(wal, ckptMap, replayStart, newA)
-        \* Decision 2: on open, when R > 0 (with R <= K + 1 enforced by
+        \* on open, when R > 0 (with R <= K + 1 enforced by
         \* RecoveryCoverageOK; never hidden with Min(K + 1, R)), set F = R;
         \* when R = 0, set F = K + 1.
         nextF       == IF BugRecoverWrongInitialFloor
@@ -1921,7 +1921,7 @@ InstallMarkerSurvivesCrash ==
     /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => installMarker
     /\ (installPC \in {"wiped", "verify", "wal_reset", "coord_reset"}) => installMarker
     /\ (phase = "quarantine_move") => quarantineMarker
-    \* P0: After RecShardReset is in WAL, if installMarker is absent on disk,
+    \* After RecShardReset is in WAL, if installMarker is absent on disk,
     \* the verified snapshot files on disk must never have been wiped.
     /\ (phase = "running" /\ ~installMarker /\ ~diskAnomaly /\ installPC = "idle" /\ resetAnchor > 0) =>
          (lsnK >= resetAnchor /\ ckptMap = FoldCommitted(wal, lsnK))
@@ -1950,32 +1950,32 @@ ResetClearsStagedAndResume ==
 DeferredNeverLatchesHealth ==
     (phase = "running" /\ ~healthLatchActive) => ~healthLatched
 
-\* Decision 1: Shard-local fatal health survives wipe/reset steps (InstallStart
+\* Shard-local fatal health survives wipe/reset steps (InstallStart
 \* through InstallResetCoordinator) and clears ONLY at install completion.
 FatalHealthSurvivesReset ==
     (phase = "running" /\ healthLatchActive /\ installPC \in {"wiped", "verify", "wal_reset", "coord_reset"}) =>
         healthLatched
 
-\* Decision 1: Shard-local fatal health clears ONLY at install completion
+\* Shard-local fatal health clears ONLY at install completion
 \* (after cut verify and marker removal), never mid-install and never on reclaim.
 HealthClearsOnlyAtInstallComplete ==
     (phase = "running" /\ healthLatchActive) => healthLatched
 
-\* Decision 1: Shared-WAL halt is NEVER cleared by one shard's snapshot install.
+\* Shared-WAL halt is NEVER cleared by one shard's snapshot install.
 WALHaltNeverClearedByShardInstall ==
     (phase = "running" /\ walHaltLatched) => walHalted
 
-\* Decision 2: On open/recovery, F = R when R > 0 and F = K + 1 when R = 0.
+\* On open/recovery, F = R when R > 0 and F = K + 1 when R = 0.
 RecoveryFloorMatchesDisk ==
     ~recoveredFloorBad
 
-\* Decision 2: ForgetShard clears ONLY F = 0 and walRegistered = FALSE,
+\* ForgetShard clears ONLY F = 0 and walRegistered = FALSE,
 \* preserving on-disk P and R so TruncateNeverBelowPersistedCommit stays non-trivial.
 ForgottenShardPreservesDiskFacts ==
     /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => lsnF = 0
     /\ (phase = "running" /\ ~diskAnomaly) => (lsnP >= persistedFloor /\ lsnR >= replayStartFloor)
 
-\* Decision 3: Crash resets in-memory resetGen = 0 and simultaneously clears
+\* Crash resets in-memory resetGen = 0 and simultaneously clears
 \* every in-flight guarded checkpoint write and snapshot pin.
 CrashClearsGuardedWrites ==
     phase = "crashed" =>

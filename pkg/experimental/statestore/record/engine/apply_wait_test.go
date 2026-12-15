@@ -196,7 +196,7 @@ func TestWaitStagedTailAppliedDoesNotHangOnConcurrentTruncate(t *testing.T) {
 }
 
 // TestFlushPendingReplicatedDoesNotSleepWhenApplierAlreadyApplied verifies the
-// cross-track P1 fix: when the background applier finishes applying need right
+// when the background applier finishes applying need right
 // before StepApplyUpTo runs (so StepApplyUpTo returns progressed=false, err=nil
 // while AppliedLSN >= need), FlushPendingReplicatedContext returns immediately
 // instead of sleeping waitApplyRetry.
@@ -224,7 +224,7 @@ func TestFlushPendingReplicatedDoesNotSleepWhenApplierAlreadyApplied(t *testing.
 	all := recs()
 	require.Len(t, all, 1)
 
-	// Hold apply paused while committing so AppliedLSN < CommittedLSN on entry
+	// keep apply paused while committing so AppliedLSN < CommittedLSN on entry
 	// to FlushPendingReplicatedContext, then let StepApply race with the
 	// background applier by resuming right before StepApply runs.
 	foll.Runtime().PauseAndDrainApply()
@@ -242,4 +242,3 @@ func TestFlushPendingReplicatedDoesNotSleepWhenApplierAlreadyApplied(t *testing.
 	require.NoError(t, foll.FlushPendingReplicatedContext(ctx))
 	require.Less(t, time.Since(start), 5*time.Millisecond)
 }
-

@@ -30,7 +30,7 @@ import (
 )
 
 // ============================================================================
-// Stage 0.1: Open-Loop RF=3 TCP Replicated Load Harness
+// open-Loop RF=3 TCP Replicated Load Harness
 //
 // Exercises Runs, Queue, KV, and Idempotency over a real 3-node RF=3 loopback
 // TCP cluster with real OS WAL (group commit T_wal=2ms, LZ4).
@@ -1116,7 +1116,7 @@ func offeredRPSInt(v float64) int64 { return int64(v + 0.5) }
 
 func formatLoadReportsMarkdown(reports []openLoopReport) string {
 	var sb strings.Builder
-	sb.WriteString("\n### Stage 0.1 Open-Loop RF=3 TCP Load Harness Results\n")
+	sb.WriteString("\n### Open-Loop RF=3 TCP Load Harness Results\n")
 	sb.WriteString("| Engine | Offered (ops/s) | Op | Achieved (ops/s) | p50 (ms) | p99 (ms) | p999 (ms) | Reject (cnt/tot %) | Reject Reasons | C-A (min/p99/max) | C-P (p99/max) |\n")
 	sb.WriteString("|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|\n")
 	for _, r := range reports {
@@ -1247,7 +1247,7 @@ func parseEnvDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
-// TestOpenLoopRF3LoadHarness runs the Stage 0.1 open-loop RF=3 TCP load harness
+// TestOpenLoopRF3LoadHarness runs the open-loop RF=3 TCP load harness
 // across all four storage engines (Runs, Queue, KV, Idempotency).
 //
 // Under `go test -short` it executes a fast smoke pass (250ms @ 150 ops/s per
@@ -1255,7 +1255,7 @@ func parseEnvDuration(key string, def time.Duration) time.Duration {
 // "200,500,1000") and STATESTORE_LOAD_DURATION (e.g. "3s") for full rate sweeps.
 func TestOpenLoopRF3LoadHarness(t *testing.T) {
 	if os.Getenv("STATESTORE_RUN_BENCH_TESTS") != "1" {
-		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run Stage 0.1 RF=3 open-loop load harness")
+		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run RF=3 open-loop load harness")
 	}
 	defaultRates := []float64{200, 500}
 	defaultDur := 2 * time.Second
@@ -1302,7 +1302,7 @@ func TestOpenLoopRF3LoadHarness(t *testing.T) {
 	}
 }
 
-// BenchmarkOpenLoopRF3Load exposes the Stage 0.1 open-loop RF=3 TCP load
+// BenchmarkOpenLoopRF3Load exposes the open-loop RF=3 TCP load
 // harness under `go test -bench` for each engine kind.
 func BenchmarkOpenLoopRF3Load(b *testing.B) {
 	rate := 300.0

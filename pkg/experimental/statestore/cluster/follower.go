@@ -119,7 +119,7 @@ type Follower struct {
 	verifiedTerm uint64
 	verifiedLSN  uint64
 
-	// Lock-free mirrors published while holding mu so BuildReport and hot-path
+	// lock-free mirrors published with mu locked so BuildReport and hot-path
 	// queries never contend with HandleBatch or suffix truncation.
 	atomicLastTerm      atomic.Uint64
 	atomicDurableLSN    atomic.Uint64

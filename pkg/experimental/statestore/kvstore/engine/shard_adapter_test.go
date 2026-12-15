@@ -118,7 +118,7 @@ func TestShardStagingMultiLSNBatchAndCoalescing(t *testing.T) {
 	k1 := valueKey(t, 1, "alpha")
 	k2 := valueKey(t, 1, "beta")
 
-	// Stage 5 LSNs: 3 overwrites on k1 and 2 overwrites on k2.
+	// stage exactly 5 LSNs: 3 overwrites on k1 and 2 overwrites on k2.
 	payloads := []struct {
 		lsn uint64
 		key kvstore.Key

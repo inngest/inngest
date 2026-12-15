@@ -709,7 +709,7 @@ func (s *protocolModelState) checkInvariants(numNodes int) error {
 			servingCount, s.traceString())
 	}
 
-	// 2. LeaderCompleteness: authoritative table primary holds every committed
+	// 2.  LeaderCompleteness: authoritative table primary contains every committed
 	// record in contiguous prefix order.
 	if !isLogPrefix(s.committed, s.replicas[pIdx].durable) {
 		return fmt.Errorf("LeaderCompleteness violated on table primary %s: committed=%+v is not a contiguous prefix of durable=%+v\ntrace:\n  %s",
@@ -1252,7 +1252,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				}
 
 				// 5a. StartRecoverTruncate(p, f): ModeRecovering single-task-slot
-				// WAL-first suffix truncation when f holds a conflicting suffix.
+				// WAL-first suffix truncation when f contains a conflicting suffix.
 				for i := range tc.numNodes {
 					p := cur.replicas[i]
 					pid := modelNodeIDs[i]
@@ -1312,7 +1312,7 @@ func TestProtocolBoundedModelChecker(t *testing.T) {
 				}
 
 				// 6. ReplicateRecord(p, f) and AckPeer(p, f).  f appends the next
-				// record of p, or f already holds the whole log of p.  f then acks
+				// record of p, or f already contains the whole log of p.  f then acks
 				// its log length to p.  a higher-term batch also deposes f.
 				for i := range tc.numNodes {
 					p := cur.replicas[i]

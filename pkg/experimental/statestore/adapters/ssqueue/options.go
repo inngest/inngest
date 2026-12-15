@@ -67,8 +67,8 @@ func (b BucketKey) PointerKey() stqueue.PointerKey {
 }
 
 // BucketCountFunc returns the number of key-queue buckets for an item based on
-// tenant scope (L1..L4) or item metadata (e.g. 4 for Free, 16 for $99, 64 for
-// $499, 1<<16..1<<21 for Enterprise).
+// tenant scope (L1..L4) or item metadata (e.g. 2 for Free, 8 for $99, 16 for
+// $499, 1<<16..1<<22 for Enterprise).
 //
 // Returning 0 uses the exact 64-bit KeyHash (unbounded per-key buckets).
 // Returning N > 0 maps keyed items into N logical buckets (KeyHash = rawKeyHash % N)

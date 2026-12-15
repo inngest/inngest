@@ -49,7 +49,7 @@ type recordMetaBody struct {
 	Semaphores            *[]constraintapi.Semaphore   `json:"sm,omitempty"`
 }
 
-// ExecutionState holds the composite subset of run state requested by
+// ExecutionState contains the composite subset of run state requested by
 // LoadExecutionState alongside the shard WAL LSN observed at read time.
 type ExecutionState struct {
 	RunLSN         uint64

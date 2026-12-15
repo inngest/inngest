@@ -309,7 +309,7 @@ func TestStopWaitsForLateReplyGoroutine(t *testing.T) {
 // a failed truncate latches needs catchup on the follower.  when a deposition
 // waited for that task, the end of the wait syncs the follower from the store.
 // the sync must keep the latch, or the follower takes batches over a
-// truncated WAL and memory that still holds the discarded suffix.
+// truncated WAL and memory that still contains the discarded suffix.
 func TestDepositionWaitKeepsNeedsCatchupLatch(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_769_700_000, 0))

@@ -56,7 +56,7 @@ func makeBenchCreateReq(id ulid.ULID, acct, fn uuid.UUID, key string, events [][
 //     keeps Go's runtime.MemStats.HeapAlloc tiny.
 //  2. Running 50,000 Create + AcquireLease + Delete cycles (mix of explicit
 //     and implicit idempotency keys) grows Go's HeapAlloc by < 2 MiB, proving
-//     idemStore and claimStore hold zero per-entry Go heap pointers.
+//     idemStore and claimStore contain zero per-entry Go heap pointers.
 func TestOffHeapGCProof(t *testing.T) {
 	t.Run("LiveRunsOffHeap", func(t *testing.T) {
 		clock := sim.NewSimClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))

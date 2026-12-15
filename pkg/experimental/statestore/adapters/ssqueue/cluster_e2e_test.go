@@ -424,7 +424,7 @@ func TestD11_AtomicSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		}
 	}
 
-	t.Run("committed_item_holds_singleton_and_retry_is_idempotent", func(t *testing.T) {
+	t.Run("committed_item_owns_singleton_and_retry_is_idempotent", func(t *testing.T) {
 		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lb.Close() })
@@ -1049,11 +1049,11 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 	// (nodeOrder[0]) so the coordinator leader stays alive to process both
 	// failover election and sibling-shard timeout shrinks over real TCP.
 	failoverShardID := shardIDs[0]
-	holdFn := fnA
+	leasedFn := fnA
 	otherFn := fnB
 	if sr0, ok := tc.coord.Table().Shard(shardIDs[0]); ok && sr0.Primary == tc.nodeOrder[0] {
 		failoverShardID = shardIDs[1]
-		holdFn = fnB
+		leasedFn = fnB
 		otherFn = fnA
 	}
 
@@ -1063,25 +1063,24 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 	)
 	now := time.Now().Add(-100 * time.Millisecond)
 
-	// Enqueue one "hold" item on holdFn (failoverShardID) first so we can hold its
-	// active lease across a primary kill of failoverShardID, plus remaining backlog on both shards.
-	holdJobID := "e2e-failover-hold"
-	holdQI, err := shard.EnqueueItem(ctx, queue.QueueItem{
-		ID:          holdJobID,
-		FunctionID:  holdFn,
+	// keep one lease active across failover so ExtendLease reaches the new primary.
+	leasedJobID := "e2e-failover-leased"
+	leasedQI, err := shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          leasedJobID,
+		FunctionID:  leasedFn,
 		WorkspaceID: envID,
-		Data:        makeItem(acctID, envID, holdFn, ulid.Make(), holdJobID, queue.KindStart),
+		Data:        makeItem(acctID, envID, leasedFn, ulid.Make(), leasedJobID, queue.KindStart),
 	}, now, queue.EnqueueOpts{})
 	require.NoError(t, err)
-	holdStoredID := holdQI.ID
+	leasedStoredID := leasedQI.ID
 
 	for i := range itemsPerShard - 1 {
 		idA := fmt.Sprintf("e2e-scan-A-%02d", i)
 		_, err := shard.EnqueueItem(ctx, queue.QueueItem{
 			ID:          idA,
-			FunctionID:  holdFn,
+			FunctionID:  leasedFn,
 			WorkspaceID: envID,
-			Data:        makeItem(acctID, envID, holdFn, ulid.Make(), idA, queue.KindStart),
+			Data:        makeItem(acctID, envID, leasedFn, ulid.Make(), idA, queue.KindStart),
 		}, now.Add(time.Duration(i+1)*time.Millisecond), queue.EnqueueOpts{})
 		require.NoError(t, err)
 	}
@@ -1097,15 +1096,15 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 	}
 
 	var (
-		mu            sync.Mutex
-		completed     = make(map[string]int)
-		holdStarted   = make(chan struct{})
-		holdStartOnce sync.Once
-		releaseHold   = make(chan struct{})
-		allDone       = make(chan struct{})
-		allDoneOnce   sync.Once
-		holdExtendErr atomic.Value
-		workerWG      sync.WaitGroup
+		mu              sync.Mutex
+		completed       = make(map[string]int)
+		leasedStarted   = make(chan struct{})
+		leasedStartOnce sync.Once
+		resumeJob       = make(chan struct{})
+		allDone         = make(chan struct{})
+		allDoneOnce     sync.Once
+		leasedExtendErr atomic.Value
+		workerWG        sync.WaitGroup
 	)
 
 	sem := util.NewTrackingSemaphore(8)
@@ -1122,24 +1121,24 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 
 				// Every cluster-dispatched item MUST have a confirmed LeaseID with a valid expiry.
 				if qi.LeaseID == nil || qi.LeaseID.Timestamp().Before(time.Now()) {
-					holdExtendErr.Store(fmt.Errorf("item %s missing valid confirmed LeaseID", qi.ID))
+					leasedExtendErr.Store(fmt.Errorf("item %s missing valid confirmed LeaseID", qi.ID))
 					return
 				}
 
-				if qi.ID == holdStoredID {
-					holdStartOnce.Do(func() { close(holdStarted) })
-					<-releaseHold
+				if qi.ID == leasedStoredID {
+					leasedStartOnce.Do(func() { close(leasedStarted) })
+					<-resumeJob
 					// ExtendLease on the NEW primary after shard 0 failover!
 					newLid, extErr := shard.ExtendLease(ctx, qi, *qi.LeaseID, 15*time.Second)
 					if extErr != nil {
-						holdExtendErr.Store(fmt.Errorf("ExtendLease after failover failed: %w", extErr))
+						leasedExtendErr.Store(fmt.Errorf("ExtendLease after failover failed: %w", extErr))
 						return
 					}
 					qi.LeaseID = newLid
 				}
 
 				if deqErr := shard.Dequeue(ctx, qi); deqErr != nil {
-					holdExtendErr.Store(fmt.Errorf("Dequeue %s failed: %w", qi.ID, deqErr))
+					leasedExtendErr.Store(fmt.Errorf("Dequeue %s failed: %w", qi.ID, deqErr))
 					return
 				}
 
@@ -1162,9 +1161,9 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 
 	// Wait for the held item on shard 0 to be actively leased and executing.
 	select {
-	case <-holdStarted:
+	case <-leasedStarted:
 	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for hold job %s to start executing", holdJobID)
+		t.Fatalf("timed out waiting for leased job %s to start executing", leasedJobID)
 	}
 
 	// Start a Controller on the coordinator leader node to perform crash failover election.
@@ -1206,7 +1205,7 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 	})
 
 	// Release the held worker so it extends its active lease and dequeues on the new primary.
-	close(releaseHold)
+	close(resumeJob)
 
 	select {
 	case <-allDone:
@@ -1216,14 +1215,14 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 		mu.Unlock()
 		st, stErr := shard.Client().Stats(ctx)
 		t.Fatalf("timed out draining backlog across failover: got %d/%d items (err=%v, semCount=%d, stats=%+v/%v)",
-			got, totalJobs, holdExtendErr.Load(), sem.Count(), st, stErr)
+			got, totalJobs, leasedExtendErr.Load(), sem.Count(), st, stErr)
 	}
 
 	scanCancel()
 	require.NoError(t, <-scanDone)
 	workerWG.Wait()
 
-	if v := holdExtendErr.Load(); v != nil {
+	if v := leasedExtendErr.Load(); v != nil {
 		t.Fatalf("worker error during failover drain: %v", v)
 	}
 

@@ -913,7 +913,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			leader := cc.waitStableLeader()
 			cc.recordVoterCount(leader)
 
-			// Phase 1: Initialize routing table on the Raft leader.
+			// initialize routing table on the Raft leader.
 			initNodes := make([]cluster.NodeRow, 0, len(cc.nodes))
 			for i, n := range cc.nodes {
 				initNodes = append(initNodes, cluster.NodeRow{
@@ -935,7 +935,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			cc.maxCommittedVer = initTbl.Version
 			cc.waitLiveCaughtUp(ctx, 1)
 
-			// Phase 2: Seeded packet drops & delays while exercising all 6 command types
+			// seeded packet drops & delays while exercising all 6 command types
 			// plus extra randomized commands.
 			cc.net.SetFaults(0.05, 4*time.Millisecond)
 			perm := cc.rng.Perm(len(allCmdTypes))
@@ -946,7 +946,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 				cc.proposeStrict(ctx, allCmdTypes[cc.rng.IntN(len(allCmdTypes))])
 			}
 
-			// Phase 3: Asymmetric one-way partition while proposing commands.
+			// asymmetric one-way partition while proposing commands.
 			leader = cc.waitLeader(nil)
 			var follower *chaosNode
 			for _, n := range cc.nodes {
@@ -966,7 +966,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			}
 			cc.net.HealAll()
 
-			// Phase 4: Isolate active leader and assert zero split-brain Report()
+			// isolate active leader and assert zero split-brain Report()
 			// lease grants (VerifyLeader rejects stale leader with ErrNotLeader).
 			oldLeader, okReply := cc.reportOnLeader(ctx, nil, cluster.NodeReport{})
 			require.Greater(t, okReply.LeaseTTL, time.Duration(0))
@@ -1006,7 +1006,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			cc.net.Heal(oldLeader.raddr)
 			cc.waitLiveCaughtUp(ctx, cc.maxCommittedVer)
 
-			// Phase 5: Forced Snapshot() on leader plus additional chaos proposals.
+			// forced Snapshot() on leader plus additional chaos proposals.
 			_ = cc.waitStableLeader()
 			cc.proposeStrict(ctx, cluster.CmdRegisterNode)
 			leader = cc.waitStableLeader()
@@ -1018,7 +1018,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			}
 			cc.net.HealAll()
 
-			// Phase 6: Leader shutdown + persistent restart from the same DataDir.
+			// leader shutdown + persistent restart from the same DataDir.
 			killed := cc.waitStableLeader()
 			cc.net.Isolate(killed.raddr)
 			killed.down = true
@@ -1051,7 +1051,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			cc.net.Heal(killed.raddr)
 			cc.waitLiveCaughtUp(ctx, cc.maxCommittedVer)
 
-			// Phase 7: Safe ReplaceVoter (AddNonvoter -> caught up -> RemoveServer -> AddVoter)
+			// safe ReplaceVoter (AddNonvoter -> caught up -> RemoveServer -> AddVoter)
 			// never exceeding 3 voters.
 			leader = cc.waitStableLeader()
 			var followers []*chaosNode
@@ -1121,7 +1121,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 				n.coord.SetPeerAddr(n4Node.id, n4Node.addr)
 			}
 
-			// Phase 8: Quiescence, final proposal, exact byte-for-byte FSM agreement,
+			// quiescence, final proposal, exact byte-for-byte FSM agreement,
 			// and clean shutdown.
 			cc.net.HealAll()
 			_ = cc.waitStableLeader()

@@ -11,7 +11,7 @@ import (
 )
 
 // a truncate task that fails after its op was replaced still latches catchup.
-// the WAL can already be truncated while memory holds the discarded suffix.
+// the WAL can already be truncated while memory contains the discarded suffix.
 func TestFailedTruncateLatchesCatchupForStaleOp(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(5501)), wal.WithPerShardLSN(true), wal.WithClock(clk))

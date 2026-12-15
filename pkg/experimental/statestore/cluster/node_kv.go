@@ -1120,7 +1120,7 @@ func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite 
 }
 
 // acquireKVBulkReadSem claims a per-shard bulk read slot without blocking so a
-// stalled shard cannot hold node-wide transport bulk handler slots above its
+// stalled shard cannot use node-wide transport bulk handler slots above its
 // per-shard cap and starve healthy shards or run RPCs.
 func acquireKVBulkReadSem(ctx context.Context, ms *mountedShard) (func(), error) {
 	if ms.kvBulkReadSem == nil {

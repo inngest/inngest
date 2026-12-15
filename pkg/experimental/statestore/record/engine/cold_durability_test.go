@@ -414,7 +414,7 @@ func (h *crashEnv) createColdRuns(n int) []ulid.ULID {
 }
 
 // TestDeleteLeavesTombstoneFlushToFlusher parks every cold Fdatasync and
-// deletes more cold runs than one tombstone page holds.  each Delete must
+// deletes more cold runs than one tombstone page contains.  each Delete must
 // return while the background flusher waits in Fdatasync, and the flusher
 // must make the tombstones durable once the disk continues.
 func TestDeleteLeavesTombstoneFlushToFlusher(t *testing.T) {

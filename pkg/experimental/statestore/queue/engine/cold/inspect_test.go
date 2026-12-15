@@ -177,17 +177,17 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// batch 1: unflushed 0x10 dedicated RAM buffer (multi-page + partial open page).
-		var wave1 []ColdItem
+		var firstBatch []ColdItem
 		for i := 0; i < 6; i++ {
-			wave1 = append(wave1, makeTestItem(uint64(10+i), ptr, now+int64(10+i), now, uint64(10+i), 3000))
+			firstBatch = append(firstBatch, makeTestItem(uint64(10+i), ptr, now+int64(10+i), now, uint64(10+i), 3000))
 		}
-		hints1, err := s.AppendFIFO(1, ptr, LaneNormal, false, wave1)
+		hints1, err := s.AppendFIFO(1, ptr, LaneNormal, false, firstBatch)
 		if err != nil {
-			t.Fatalf("wave1 AppendFIFO: %v", err)
+			t.Fatalf("firstBatch AppendFIFO: %v", err)
 		}
 		for i, h := range hints1 {
 			if !h.Valid || h.BlockType != BlockTypeFIFODedicated {
-				t.Fatalf("wave1[%d] expected 0x10 hint, got %+v", i, h)
+				t.Fatalf("firstBatch[%d] expected 0x10 hint, got %+v", i, h)
 			}
 		}
 
@@ -200,7 +200,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 		s.mu.Unlock()
 
-		for i, want := range wave1 {
+		for i, want := range firstBatch {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints1[i])
 			if err != nil || !ok {
 				t.Fatalf("unflushed 0x10 ReadItemAt[%d]: ok=%v err=%v", i, ok, err)
@@ -210,7 +210,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 
 		// Partially flush batch 1 (incremental 4 KiB pages, NOT sealed).
 		if err := s.FlushUpTo(ctx, 1, 100); err != nil {
-			t.Fatalf("FlushUpTo wave1: %v", err)
+			t.Fatalf("FlushUpTo firstBatch: %v", err)
 		}
 		s.mu.Lock()
 		st = s.fifos[ptrLaneKey{vshard: 1, ptr: ptr, lane: LaneNormal}]
@@ -221,7 +221,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		s.mu.Unlock()
 
 		// Read batch 1 immediately after partial flush (curPageOff == 0).
-		for i, want := range wave1 {
+		for i, want := range firstBatch {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints1[i])
 			if err != nil || !ok {
 				t.Fatalf("post-partial-flush 0x10 ReadItemAt[%d]: ok=%v err=%v", i, ok, err)
@@ -230,30 +230,30 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// batch 2: append more unflushed items onto the SAME partially flushed 0x10 dedicated RAM buffer.
-		var wave2 []ColdItem
+		var secondBatch []ColdItem
 		for i := 0; i < 5; i++ {
-			wave2 = append(wave2, makeTestItem(uint64(20+i), ptr, now+int64(20+i), now, uint64(20+i), 2500))
+			secondBatch = append(secondBatch, makeTestItem(uint64(20+i), ptr, now+int64(20+i), now, uint64(20+i), 2500))
 		}
-		hints2, err := s.AppendFIFO(1, ptr, LaneNormal, false, wave2)
+		hints2, err := s.AppendFIFO(1, ptr, LaneNormal, false, secondBatch)
 		if err != nil {
-			t.Fatalf("wave2 AppendFIFO: %v", err)
+			t.Fatalf("secondBatch AppendFIFO: %v", err)
 		}
 		if hints2[0].BlockID != hints1[0].BlockID {
-			t.Fatalf("expected wave2 in same 0x10 block %d, got %d", hints1[0].BlockID, hints2[0].BlockID)
+			t.Fatalf("expected secondBatch in same 0x10 block %d, got %d", hints1[0].BlockID, hints2[0].BlockID)
 		}
 
 		// Verify BOTH flushed-page items (batch 1) and unflushed-page items (batch 2) read cleanly.
-		for i, want := range wave1 {
+		for i, want := range firstBatch {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints1[i])
 			if err != nil || !ok {
-				t.Fatalf("partially-flushed wave1[%d]: ok=%v err=%v", i, ok, err)
+				t.Fatalf("partially-flushed firstBatch[%d]: ok=%v err=%v", i, ok, err)
 			}
 			assertItemsEqual(t, got, want)
 		}
-		for i, want := range wave2 {
+		for i, want := range secondBatch {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints2[i])
 			if err != nil || !ok {
-				t.Fatalf("partially-flushed wave2[%d]: ok=%v err=%v", i, ok, err)
+				t.Fatalf("partially-flushed secondBatch[%d]: ok=%v err=%v", i, ok, err)
 			}
 			assertItemsEqual(t, got, want)
 		}

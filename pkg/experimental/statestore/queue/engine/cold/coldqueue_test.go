@@ -180,7 +180,7 @@ func TestTier2DedicatedPromotionAndIncrementalFlush(t *testing.T) {
 	ctx := context.Background()
 	now := clk.NowMS()
 
-	// Append 6 MiB worth of items (> 1 full 4 MiB dedicated block) in incremental waves with FlushUpTo.
+	// append 6 MiB worth of items (> 1 full 4 MiB dedicated block) in incremental batches with FlushUpTo.
 	const totalItems = 1500
 	const payloadSize = 4000
 	sent := make([]ColdItem, 0, totalItems)

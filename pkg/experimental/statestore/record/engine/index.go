@@ -487,7 +487,7 @@ func (e *RunIndexEntry) SetHasColdVerOverride(v bool) {
 	}
 }
 
-// HotHandle returns Loc when the entry holds a hot HeadChunk (TierHot,
+// HotHandle returns Loc when the entry contains a hot HeadChunk (TierHot,
 // TierColdWithHotDelta, or TierFlushing), and 0 otherwise.
 func (e RunIndexEntry) HotHandle() uint64 {
 	switch e.TierState() {
@@ -1851,7 +1851,7 @@ func (sp *indexSprig) evictWithinTTLLocked(maxEvict int, fullScan bool) int {
 // growTargetLocked returns the slot capacity that the next growLocked maps
 // and the RunIndexBudget bytes that it reserves, which are 0 when the growth
 // fits in the current 4 KiB pages.  ok is false when the sprig cannot grow.
-// the caller must lock sp.mu.
+// the caller must own sp.mu.
 func (sp *indexSprig) growTargetLocked() (newCap int, deltaBytes int64, ok bool) {
 	curCap := uint32(len(sp.entries))
 	if curCap == 0 || curCap >= sp.maxCap {
@@ -2119,7 +2119,7 @@ func (sp *indexSprig) shrinkLocked() (int64, bool) {
 
 // canAllocWithoutGrowLocked reports whether sp has an already-allocated slot
 // available on freeHead or below bumpSlot so allocating a slot requires zero
-// additional off-heap RunIndexBudget bytes. Caller MUST hold sp.mu.Lock().
+// additional off-heap RunIndexBudget bytes.  the caller locks sp.mu.
 func (sp *indexSprig) canAllocWithoutGrowLocked() bool {
 	return sp.freeHead != NilSlot || sp.bumpSlot < uint32(len(sp.entries))
 }

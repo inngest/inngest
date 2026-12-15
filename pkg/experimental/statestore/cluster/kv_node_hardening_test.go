@@ -351,7 +351,7 @@ func TestKVNodeHardeningBulkLaneIsolation300StalledReads(t *testing.T) {
 	kvA := node.KVShard(shardA)
 	require.NotNil(t, kvA)
 
-	// Hold an uncommitted write on keyA so KVGet(keyA) blocks in ReadCommitWaiter.
+	// leave a write uncommitted on keyA so KVGet(keyA) blocks in ReadCommitWaiter.
 	origHook := kvA.getReplicationHook()
 	origWaiter := kvA.getReadCommitWaiter()
 	writeStaged := make(chan struct{})
@@ -512,7 +512,7 @@ func TestKVNodeHardeningOrphanShardWALCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tbl.KVShardIDs, 2)
 
-	// Force both KV shards onto n1 for phase 1.
+	// force both KV shards onto n1 before the crash.
 	tbl1 := tbl.Clone()
 	tbl1.Version++
 	s1 := tbl1.KVShardIDs[0]

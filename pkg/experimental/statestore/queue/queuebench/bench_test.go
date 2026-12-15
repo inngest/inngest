@@ -432,7 +432,7 @@ func runB2BurstAndDrain(tb testing.TB, p b2Params) b2Result {
 
 	memBefore := CaptureMemStats(true)
 
-	// Phase 1: Heavy single-pointer burst triggering Tier-1 -> Tier-2 0x10 dedicated 4 MiB blocks.
+	// heavy single-pointer burst triggering Tier-1 -> Tier-2 0x10 dedicated 4 MiB blocks.
 	ingestStart := time.Now()
 	for i := 1; i <= p.numItems; i++ {
 		pl := pool.Slice(p.payloadSize, uint64(i))
@@ -462,7 +462,7 @@ func runB2BurstAndDrain(tb testing.TB, p b2Params) b2Result {
 		tb.Fatalf("B2 expected CheckpointBlocks == 1 (0x13), got %d", csMid.CheckpointBlocks)
 	}
 
-	// Phase 2: Full sequential drain.
+	// full sequential drain.
 	drainStart := time.Now()
 	drained := 0
 	for {
@@ -582,7 +582,7 @@ func runB3ManyMediumPointers(tb testing.TB, p b3Params) b3Result {
 
 	memBefore := CaptureMemStats(true)
 
-	// Phase 1: Interleaved ingest across all pointers so HeadWindow overflows into
+	// interleaved ingest across all pointers so HeadWindow overflows into
 	// Tier-1 64 KiB staging slabs and LRU-flushes into 0x11 shared blocks.
 	ingestStart := time.Now()
 	for i := 0; i < p.numPointers; i++ {
@@ -631,7 +631,7 @@ func runB3ManyMediumPointers(tb testing.TB, p b3Params) b3Result {
 		tb.Fatalf("B3 expected DedicatedBlocks == 0 for medium pointers, got %d", cs.DedicatedBlocks)
 	}
 
-	// Phase 2: Random drain order across all pointers.
+	// random drain order across all pointers.
 	rng := rand.New(rand.NewPCG(p.seed^0x3333, p.seed^0x4444))
 	order := make([]int, p.numPointers)
 	for i := range order {
@@ -765,7 +765,7 @@ func runB4MidnightCronStorm(tb testing.TB, p b4Params) b4Result {
 	var logicalBytes int64
 	gid := MakeGroupID(nowMS, 404)
 
-	// Phase 1: Schedule thousands of far-future jobs at T0 (+ jitter) and spill to 0x12 wheel blocks.
+	// schedule thousands of far-future jobs at T0 (+ jitter) and spill to 0x12 wheel blocks.
 	for i := 1; i <= p.numJobs; i++ {
 		at := stormT
 		if i%2 == 0 {
@@ -794,7 +794,7 @@ func runB4MidnightCronStorm(tb testing.TB, p b4Params) b4Result {
 		tb.Fatalf("B4 expected WheelBlocks > 0 (0x12), got stats=%+v", csWheel)
 	}
 
-	// Phase 2: Advance clock into L2 pre-cascade window (triggers zero-copy fast-forward)
+	// advance clock into L2 pre-cascade window (triggers zero-copy fast-forward)
 	// then past T0 (triggers storm streaming promotion).
 	sc := h.SimClock()
 	promoStart := time.Now()
@@ -832,7 +832,7 @@ func runB4MidnightCronStorm(tb testing.TB, p b4Params) b4Result {
 	peakMem := CaptureMemStats(false)
 	peakHeapMB := float64(peakMem.HeapAllocBytes) / (1024.0 * 1024.0)
 
-	// Phase 3: Drain all promoted jobs across all pointers.
+	// drain all promoted jobs across all pointers.
 	drainStart := time.Now()
 	drained := drainAllPointers(tb, ctx, h.Table, ptrs, 128)
 	drainDur := time.Since(drainStart)
@@ -926,7 +926,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 	}
 	var singleCancelTargets []itemRef
 
-	// Phase 1: Enqueue cold backlog across numGroups with distinct ULID timestamp bands:
+	// enqueue cold backlog across numGroups with distinct ULID timestamp bands:
 	//   [0, bulkGroups):                 tsBase + [0..999]        -> BulkCancel
 	//   [bulkGroups, 2*qGroups):         tsBase + [5000..5999]    -> CancelGroup
 	//   [2*qGroups, numGroups):          tsBase + [10000..10999]  -> live (minus singleCancels)
@@ -974,7 +974,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 	h.ResetMetrics()
 	memBefore := CaptureMemStats(true)
 
-	// Phase 2A: O(1) BulkCancel covering first 25% of groups.
+	// O(1) BulkCancel covering first 25% of groups.
 	t0 := time.Now()
 	if err := h.Table.BulkCancel(ctx, queue.BulkCancelReq{
 		GroupScope: ptr.Scope.L4,
@@ -985,7 +985,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 	}
 	h.Hist.Record(OpBulkCancel, time.Since(t0))
 
-	// Phase 2B: CancelGroup covering second 25% of groups (50% total group+bulk canceled).
+	// CancelGroup covering second 25% of groups (50% total group+bulk canceled).
 	for g := bulkGroups; g < bulkGroups+groupCancelGroups; g++ {
 		t1 := time.Now()
 		if err := h.Table.CancelGroup(ctx, queue.CancelGroupReq{GroupID: groupIDs[g]}); err != nil {
@@ -994,7 +994,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 		h.Hist.Record(OpCancelGroup, time.Since(t1))
 	}
 
-	// Phase 2C: Single-item cancels via CancelItem.
+	// single-item cancels via CancelItem.
 	for _, tgt := range singleCancelTargets {
 		t1 := time.Now()
 		if err := h.Table.CancelItem(ctx, queue.CancelItemReq{
@@ -1012,7 +1012,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 		tb.Fatalf("B5 post-cancel BacklogSize=%d below expectedLive=%d (stats=%+v)", qs.BacklogSize, expectedLive, qs)
 	}
 
-	// Phase 3: Drain remaining live items.
+	// drain remaining live items.
 	drainStart := time.Now()
 	drained := 0
 	for {

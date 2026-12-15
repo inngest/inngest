@@ -1196,7 +1196,7 @@ func TestKVClusterPrimaryFailoverAndClientRedirect(t *testing.T) {
 			return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary
 		})
 
-		// Client still holds stale table pointing to crashedPrimary; KVGet hits
+		// client still uses stale table pointing to crashedPrimary; KVGet hits
 		// ErrPeerUnavailable, refreshes from surviving seeds, and redirects!
 		gotMetaB, gotValB, err := c.KVGet(ctx, keysB[0])
 		require.NoError(t, err)

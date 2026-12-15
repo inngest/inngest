@@ -63,5 +63,5 @@ func TestFinishedPromotionReleasesOpCancel(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "promotion did not finish")
 		time.Sleep(time.Millisecond)
 	}
-	require.Nil(t, rep.opCancel, "the task slot still holds the cancel function of the finished promotion")
+	require.Nil(t, rep.opCancel, "the task slot still contains the cancel function of the finished promotion")
 }

@@ -1217,7 +1217,7 @@ func measureColdGetsAfterRestart(t *testing.T, bc *benchPebbleCluster, w *Worklo
 	ctx := context.Background()
 	nKeys := w.LoopCount()
 
-	// Phase 1: Idle cold Get after full cluster restart with empty Pebble caches.
+	// idle cold Get after full cluster restart with empty Pebble caches.
 	restartAllNodesColdCache(t, bc, "cold-idle", 512<<20)
 	bc.resetVFSStats()
 
@@ -1233,7 +1233,7 @@ func measureColdGetsAfterRestart(t *testing.T, bc *benchPebbleCluster, w *Worklo
 	}
 	idleVFS := bc.totalVFSStats()
 
-	// Phase 2: Cold Get under concurrent write + compaction/blob-rewrite load.
+	// cold Get under concurrent write + compaction/blob-rewrite load.
 	restartAllNodesColdCache(t, bc, "cold-load", 256<<20)
 	bc.resetVFSStats()
 
@@ -1398,10 +1398,10 @@ func measureSharedNodeIdemInterference(t *testing.T) idemInterferenceReport {
 		return merged.Summary(), elapsed, over100ms.Load()
 	}
 
-	// Phase 1: Baseline IdemClaim with zero KV traffic.
+	// baseline IdemClaim with zero KV traffic.
 	baseLat, baseElapsed, baseOver100 := runIdemBatch("base")
 
-	// Phase 2: Concurrent 8 MiB KV loop writes hammering all 3 shared nodes/WALs.
+	// concurrent 8 MiB KV loop writes hammering all 3 shared nodes/WALs.
 	runner := NewClusterRunner(bc.client, true)
 	pool := NewPayloadPool(505, 8<<20)
 	kvKeys := make([]kvstore.Key, 24)

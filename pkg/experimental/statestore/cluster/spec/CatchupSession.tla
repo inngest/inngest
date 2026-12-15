@@ -28,10 +28,10 @@
  *     behind.  the primary sends the missing records in the start reply.
  *     a full session copies the snapshot in CopySteps steps.
  *   - live batches go to catchupWAL while the session runs.
- *   - phase 3a replays catchupWAL while the live stream stays open.  it
+ *   - live replays catchupWAL while the live stream stays open.  it
  *     stops after MaxPasses passes, or when a later pass finds at most
  *     Converged records left.
- *   - phase 3b sets the receiver to closing, replays the rest of catchupWAL
+ *   - final replay sets the receiver to closing, replays the rest of catchupWAL
  *     and sends CatchupDone.
  *   - a failed session makes the follower start a new one.
  *
@@ -45,8 +45,8 @@
  * the catchupWAL backlog smaller.
  *
  * when write pacing is enabled, the primary measures the gap as
- * head - applied (= appliedLag) and phase 3a keeps the live stream open
- * until appliedLag <= CloseAt (clause a).  when Budget3a replay steps run
+ * head - applied (= appliedLag) and live replay keeps the live stream open
+ * until appliedLag <= CloseAt (clause a).  when ReplayBudget replay steps run
  * without converging, pacing starts instead of closing (clause b).  a session
  * that follows need_catchup (Tail eviction in ExpandSend) starts paced
  * (clause c).  pacing stays active until InSync or abort/reject/need_catchup
@@ -72,7 +72,7 @@
  *   - CatchupSession_BugCloseBeforeReplay.cfg must fail EventuallyInSync.
  *   - CatchupSession_WritePacing.cfg adds write pacing at slow replay
  *     rates.  it passes.
- *   - CatchupSession_PaceOnReplayBudgetExpiry.cfg has a smaller Budget3a.
+ *   - CatchupSession_PaceOnReplayBudgetExpiry.cfg has a smaller ReplayBudget.
  *     budget expiry activates write pacing, which keeps the live stream open so
  *     it passes EventuallyInSync.
  *   - CatchupSession_ReplayFasterThanWrites.cfg verifies NoPacingWhenReplayFaster
@@ -123,16 +123,16 @@ CONSTANTS
     ReplayBatch,                  \* records that one replay step applies
     CopySteps,                    \* follower steps of a full snapshot copy
     DeltaCap,                     \* largest lag that a delta session accepts
-    MaxPasses,                    \* phase 3a passes, catchupPreCloseMaxPasses
+    MaxPasses,                    \* live replay passes, catchupPreCloseMaxPasses
     Converged,                    \* catchupPreCloseConvergedRecords
     MaxRejects,                   \* CatchupDone rejects for a stall or a lost role
     MaxStalls,                    \* follower pauses that give the client MaxBurst writes
     LagCap,                       \* lags at or above LagCap are stored as LagCap
     BugNoUnsubscribeOnClosing,    \* the stream stops on closing and keeps the subscriber
-    BugCloseBeforeReplay,         \* phase 3b starts with no phase 3a replay
-    DesignA3,                     \* enable the close rule based on the gap and write pacing
+    BugCloseBeforeReplay,         \* final replay starts with no live replay
+    PaceWrites,                     \* enable the close rule based on the gap and write pacing
     CloseAt,                      \* the primary closes when primary gap (head - applied) <= CloseAt
-    Budget3a,                     \* the primary starts pacing after this many phase 3a replay steps
+    ReplayBudget,                     \* the primary starts pacing after this many live replay steps
     PaceAfter,                    \* the primary paces after this many passes with no smaller gap
     PacedBurst,                   \* client writes per follower work step while paced
     ReplayCreditByRecords,        \* a replay step of fewer records gives fewer writes
@@ -159,10 +159,10 @@ ASSUME
     /\ MaxBursts \in Nat
     /\ MaxBurst \in Nat \ {0}
     /\ ReplayBatch \in Nat \ {0}
-    /\ DesignA3 \/ MaxBurst < ReplayBatch
-    /\ DesignA3 \in BOOLEAN
+    /\ PaceWrites \/ MaxBurst < ReplayBatch
+    /\ PaceWrites \in BOOLEAN
     /\ CloseAt \in Nat
-    /\ Budget3a \in Nat \ {0}
+    /\ ReplayBudget \in Nat \ {0}
     /\ PaceAfter \in Nat \ {0}
     /\ PacedBurst \in 1..MaxBurst
     /\ PacedBurst < ReplayBatch
@@ -201,8 +201,8 @@ VARIABLES
     walLag,       \* head minus the last LSN in catchupWAL
     targetLag,    \* head minus the last LSN that the current replay pass applies
     sentLag,      \* head minus the last LSN that the replicator sent
-    replaying,    \* a phase 3a pass is in progress
-    passes,       \* phase 3a passes done
+    replaying,    \* a live replay pass is in progress
+    passes,       \* live replay passes done
     copyLeft,     \* copy steps left in a full session
     recvClosing,  \* the follower receiver refuses live batches
     sub,          \* the Tail subscriber of the session
@@ -214,7 +214,7 @@ VARIABLES
     rejects,      \* CatchupDone rejects for a stall or a lost role
     stalls,       \* follower pauses so far
     gap,          \* the follower applied a record past one that it did not get
-    steps3a,      \* phase 3a replay steps in this session
+    liveReplaySteps,      \* live replay steps in this session
     prevGap,      \* primary gap (head - applied) at the previous pass
     noShrink,     \* consecutive passes with no smaller primary gap
     paced,        \* the primary paces the client writes of the shard
@@ -224,7 +224,7 @@ VARIABLES
     \* N12 (Primary Snapshot Send) & N13 (Follower Snapshot Install) state
     \* (constant defaults when EnableSnapshotProtocol = FALSE).
     snapSendPhase,          \* "idle" | "need_flush" | "flushed" | "pinned"
-    walPinned,              \* TRUE while primary holds PinWAL(actualSnapLSN)
+    walPinned,              \* TRUE while primary uses PinWAL(actualSnapLSN)
     walRetainedLag,         \* lag of oldest primary WAL record still retained
     sessionPinCut,          \* cut ID bound to this session's pinID (0 when unpinned, 1..2 when pinned)
     latestCut,              \* newest snapshot cut ID on primary (1..2; flipped by overlapping catchup)
@@ -260,7 +260,7 @@ snapVars == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut
 vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
-          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed,
+          liveReplaySteps, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed,
           snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
           recvChunkCut, installPhase, installFaults, fInstallMarker, fFenced,
           fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
@@ -268,7 +268,7 @@ vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, target
           fHealthLatched, fHealthLatchedAtInstallStart, fSharedWALHalted,
           fSharedWALHaltEver, abortedInstall, readFastFailed, readObservedWipe>>
 
-a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
+pacingVars == <<liveReplaySteps, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
 
 SnapSendPhases == {"idle", "need_flush", "flushed", "pinned"}
 InstallPhases == {"idle", "need_marker", "marker_written", "wiped", "chunks_done",
@@ -312,7 +312,7 @@ TypeOK ==
     /\ rejects \in 0..MaxRejects
     /\ stalls \in 0..MaxStalls
     /\ gap \in BOOLEAN
-    /\ steps3a \in 0..Budget3a
+    /\ liveReplaySteps \in 0..ReplayBudget
     /\ prevGap \in Lags
     /\ noShrink \in 0..PaceAfter
     /\ paced \in BOOLEAN
@@ -373,7 +373,7 @@ Init ==
     /\ rejects = 0
     /\ stalls = 0
     /\ gap = FALSE
-    /\ steps3a = 0
+    /\ liveReplaySteps = 0
     /\ prevGap = LagCap
     /\ noShrink = 0
     /\ paced = FALSE
@@ -429,7 +429,7 @@ ClearSnapshotSession ==
 
 \* reset replay counters when the session starts or the stream closes.
 ResetReplayState ==
-    /\ steps3a' = 0
+    /\ liveReplaySteps' = 0
     /\ prevGap' = LagCap
     /\ noShrink' = 0
 
@@ -444,7 +444,7 @@ ReplayRefill(k) ==
       THEN (k * Refill + ReplayBatch - 1) \div ReplayBatch
       ELSE Refill
 
-\* clears stream and replay state when a session's Phase 1-3 ends.
+\* clears stream and replay state when a session ends.
 ClearStream ==
     /\ sub' = "none"
     /\ buf' = 0
@@ -497,7 +497,7 @@ Write ==
          ELSE UNCHANGED <<sub, buf>>
     /\ UNCHANGED <<fPhase, replaying, passes, copyLeft, recvClosing, streamOn,
                    inflight, aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ walRetainedLag' = IF EnableSnapshotProtocol /\ fPhase = "copy"
                            THEN Inc(walRetainedLag)
                            ELSE walRetainedLag
@@ -529,7 +529,7 @@ Send ==
                    sentLag, replaying, passes, copyLeft, recvClosing, sub,
                    streamOn, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* the follower answers a live batch.  an open receiver appends it to
@@ -552,7 +552,7 @@ Answer ==
                    sentLag, replaying, passes, copyLeft, recvClosing,
                    inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* the stream finds its channel closed by an overflow and aborts the session
@@ -571,7 +571,7 @@ StreamSeesOverflow ==
                    targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, inflight, inflightLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, prewarmed>>
+    /\ UNCHANGED <<liveReplaySteps, prevGap, noShrink, pacedEver, prewarmed>>
     /\ UNCHANGED snapVars
 
 \* HandleCatchupDone.  it rejects on an overflow mark, on an abort, on a
@@ -591,7 +591,7 @@ HandleDone ==
                           \/ (streamOn /\ sub = "overflowed")
                           \/ other
             IN /\ fPhase' = IF reject THEN "idle" ELSE "expanding"
-               /\ paced' = IF reject \/ ~DesignA3 THEN FALSE ELSE paced
+               /\ paced' = IF reject \/ ~PaceWrites THEN FALSE ELSE paced
                /\ needCatchup' = IF PrewarmOnOverflow /\ sub = "overflowed" THEN TRUE ELSE needCatchup
                /\ gap' = IF ~reject /\ sub = "skipped" /\ appliedLag > 0 THEN TRUE ELSE gap
     /\ ClearStream
@@ -609,12 +609,12 @@ ExpandSend ==
     /\ IF appliedLag > MaxTail
          THEN /\ fPhase' = "idle"
               /\ paced' = FALSE
-              /\ needCatchup' = (DesignA3 \/ PrewarmOnOverflow)
-              /\ UNCHANGED <<sentLag, gap, steps3a, prevGap, noShrink, pacedEver, prewarmed>>
+              /\ needCatchup' = (PaceWrites \/ PrewarmOnOverflow)
+              /\ UNCHANGED <<sentLag, gap, liveReplaySteps, prevGap, noShrink, pacedEver, prewarmed>>
          ELSE /\ fPhase' = "acking"
               /\ sentLag' = 0
               /\ gap' = (gap \/ appliedLag > MaxTail)
-              /\ UNCHANGED a3vars
+              /\ UNCHANGED pacingVars
     /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, targetLag,
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects>>
@@ -628,7 +628,7 @@ ExpandSend ==
 \* records at once.  a full session copies the snapshot of the head.  with
 \* write pacing enabled, a session following need_catchup starts paced.
 Start ==
-    LET startPaced == (DesignA3 \/ PrewarmOnOverflow) /\ needCatchup
+    LET startPaced == (PaceWrites \/ PrewarmOnOverflow) /\ needCatchup
         fullSteps == IF PrewarmOnOverflow /\ prewarmed /\ copyLeft > 0 THEN copyLeft ELSE CopySteps
     IN
     /\ fPhase = "idle"
@@ -744,7 +744,7 @@ PrewarmCopyStep ==
                    sentLag, replaying, passes, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* prewarm finishes and closes its copy-only session (Abort=true) with
@@ -777,7 +777,7 @@ PrewarmFinish ==
                    recvClosing, buf, streamOn, inflight,
                    inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, needCatchup>>
+    /\ UNCHANGED <<liveReplaySteps, prevGap, noShrink, pacedEver, needCatchup>>
     /\ UNCHANGED snapVars
 
 CopyStep ==
@@ -790,7 +790,7 @@ CopyStep ==
                    sentLag, replaying, passes, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* the installed snapshot puts the applied LSN at snapLSN (abstract mode).
@@ -805,7 +805,7 @@ Install ==
                    passes, copyLeft, recvClosing, sub, buf, streamOn,
                    inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 -----------------------------------------------------------------------------
@@ -823,7 +823,7 @@ PrimaryFlushForSnapshot ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<walPinned, walRetainedLag, sessionPinCut, latestCut,
                    recvChunkCut, installPhase, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -850,7 +850,7 @@ PrimaryPinSnapshot ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<walRetainedLag, latestCut, installPhase, installFaults,
                    fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
                    fWALRegistered, fileCorrupted, blockCutID, auxCutID, prefixHashValid,
@@ -874,7 +874,7 @@ PrimaryWALReclaim ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, sessionPinCut, latestCut,
                    recvChunkCut, installPhase, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -896,7 +896,7 @@ PrimaryOverlappingPin ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    recvChunkCut, installPhase, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -920,7 +920,7 @@ FollowerWriteInstallMarker ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fFenced,
                    fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
@@ -974,7 +974,7 @@ FollowerWipeForInstall ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fileCorrupted, blockCutID, auxCutID, prefixHashValid, cutVerified,
@@ -1002,7 +1002,7 @@ FollowerClientRead ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installPhase, installFaults,
                    fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
@@ -1041,7 +1041,7 @@ ReadSnapshotChunkForPin ==
                    targetLag, sentLag, replaying, passes, recvClosing, sub,
                    buf, streamOn, inflight, inflightLag, aborted, rejects,
                    stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, fInstallMarker, fFenced, fReadsFailFast,
                    fNeedsCatchup, fWALRegistered, blockCutID, auxCutID, prefixHashValid,
@@ -1082,7 +1082,7 @@ FollowerFinalizeFile ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, fInstallMarker, fFenced,
                    fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
@@ -1106,7 +1106,7 @@ FollowerVerifyCut ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -1131,7 +1131,7 @@ FollowerVerifyPrefixHash ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -1154,7 +1154,7 @@ FollowerAppendShardReset ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -1176,7 +1176,7 @@ FollowerResetCoordinator ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -1198,7 +1198,7 @@ FollowerPersistCommit ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fInstallMarker,
                    fFenced, fReadsFailFast, fNeedsCatchup, fWALRegistered,
@@ -1220,7 +1220,7 @@ FollowerRemoveInstallMarker ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installFaults, fFenced,
                    fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
@@ -1230,7 +1230,7 @@ FollowerRemoveInstallMarker ==
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
 
-\* P0 fault: RemoveInstallMarker unlinks install.inprogress and fails SyncDir
+\* RemoveInstallMarker unlinks install.inprogress and fails SyncDir
 \* (ErrInstallMarkerIndeterminate) after RecShardReset/commit_persisted.
 \* FollowerAbortInstall must restore fInstallMarker before wiping and returning
 \* to idle.
@@ -1246,7 +1246,7 @@ FollowerRemoveInstallMarkerIndeterminate ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, fFenced, fReadsFailFast,
                    fNeedsCatchup, fWALRegistered, fileCorrupted, blockCutID,
@@ -1277,7 +1277,7 @@ FollowerCompleteInstall ==
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects, stalls,
                    gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
                    fSharedWALHaltEver, readObservedWipe>>
 
@@ -1353,7 +1353,7 @@ FollowerLatchFatalHealth ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installPhase, fInstallMarker,
                    fFenced, fReadsFailFast, fWALRegistered, fileCorrupted,
@@ -1376,7 +1376,7 @@ FollowerSharedWALHalt ==
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, sub, buf, streamOn, inflight, inflightLag,
                    aborted, rejects, stalls, gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installPhase, installFaults,
                    fInstallMarker, fFenced, fReadsFailFast, fNeedsCatchup,
@@ -1385,12 +1385,12 @@ FollowerSharedWALHalt ==
                    fHealthLatchedAtInstallStart, abortedInstall,
                    readFastFailed, readObservedWipe>>
 
-\* the start of a phase 3a pass.  without write pacing it closes the receiver when
+\* the start of a live replay pass.  without write pacing it closes the receiver when
 \* catchupWAL has nothing new, when a later pass finds at most Converged
 \* records, or after MaxPasses passes.  with write pacing:
 \*   (a) primary measures gap = head - applied (= appliedLag) and closes only
 \*       when appliedLag <= CloseAt.
-\*   (b) Budget3a expiry activates pacing instead of closing.
+\*   (b) ReplayBudget expiry activates pacing instead of closing.
 \*   (e) pacing activates when appliedLag has not shrunk for PaceAfter passes
 \*       while the follower kept replaying (passes > 0).
 PassStart ==
@@ -1398,16 +1398,16 @@ PassStart ==
         codeClose == \/ backlog = 0
                      \/ (passes > 0 /\ backlog <= Converged)
                      \/ passes = MaxPasses
-        a3Close == appliedLag <= CloseAt
+        gapSmallEnough == appliedLag <= CloseAt
         close == \/ BugCloseBeforeReplay
-                 \/ IF DesignA3 THEN a3Close ELSE codeClose
+                 \/ IF PaceWrites THEN gapSmallEnough ELSE codeClose
         shrunk == passes = 0 \/ appliedLag < prevGap
         nextNoShrink == IF shrunk THEN 0 ELSE Min(noShrink + 1, PaceAfter)
-        nextPaced == paced \/ steps3a >= Budget3a \/ (~shrunk /\ nextNoShrink >= PaceAfter)
+        nextPaced == paced \/ liveReplaySteps >= ReplayBudget \/ (~shrunk /\ nextNoShrink >= PaceAfter)
     IN
     /\ fPhase = "pre"
     /\ ~replaying
-    /\ DesignA3 => (close \/ backlog >= Min(ReplayBatch, appliedLag))
+    /\ PaceWrites => (close \/ backlog >= Min(ReplayBatch, appliedLag))
     /\ targetLag' = walLag
     /\ IF close
          THEN /\ recvClosing' = TRUE
@@ -1415,7 +1415,7 @@ PassStart ==
               /\ UNCHANGED <<replaying, prevGap, noShrink, paced, pacedEver>>
          ELSE /\ replaying' = TRUE
               /\ UNCHANGED <<recvClosing, fPhase>>
-              /\ IF DesignA3
+              /\ IF PaceWrites
                    THEN /\ prevGap' = appliedLag
                         /\ noShrink' = nextNoShrink
                         /\ paced' = nextPaced
@@ -1423,14 +1423,14 @@ PassStart ==
                    ELSE UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
     /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, sentLag,
                    passes, copyLeft, sub, buf, streamOn, inflight,
-                   inflightLag, aborted, rejects, gap, steps3a, needCatchup, prewarmed>>
+                   inflightLag, aborted, rejects, gap, liveReplaySteps, needCatchup, prewarmed>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED snapVars
 
 ReplayStep ==
     LET k == Min(ReplayBatch, appliedLag - targetLag)
-        nextSteps == IF DesignA3 THEN Min(steps3a + 1, Budget3a) ELSE steps3a
-        budgetPaced == DesignA3 /\ nextSteps >= Budget3a /\ (appliedLag - k) > CloseAt
+        nextSteps == IF PaceWrites THEN Min(liveReplaySteps + 1, ReplayBudget) ELSE liveReplaySteps
+        budgetPaced == PaceWrites /\ nextSteps >= ReplayBudget /\ (appliedLag - k) > CloseAt
         nextPaced == paced \/ budgetPaced
         stepRefill == IF nextPaced THEN PacedBurst ELSE MaxBurst
         stepCredit == IF ReplayCreditByRecords
@@ -1442,7 +1442,7 @@ ReplayStep ==
     /\ appliedLag' = appliedLag - k
     /\ gap' = (gap \/ appliedLag - k < walLag)
     /\ credit' = stepCredit
-    /\ steps3a' = nextSteps
+    /\ liveReplaySteps' = nextSteps
     /\ paced' = nextPaced
     /\ pacedEver' = (pacedEver \/ nextPaced)
     /\ IF appliedLag - k = targetLag
@@ -1456,7 +1456,7 @@ ReplayStep ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED snapVars
 
-\* phase 3b replays catchupWAL up to the close point.
+\* final replay replays catchupWAL up to the close point.
 PostReplayStep ==
     LET k == Min(ReplayBatch, appliedLag - targetLag)
     IN
@@ -1469,7 +1469,7 @@ PostReplayStep ==
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 SendDone ==
@@ -1481,7 +1481,7 @@ SendDone ==
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* the follower applies the replicator batch and acks it.  the follower is
@@ -1499,7 +1499,7 @@ ExpandAck ==
                    passes, copyLeft, recvClosing, sub, buf, streamOn,
                    inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver>>
+    /\ UNCHANGED <<liveReplaySteps, prevGap, noShrink, pacedEver>>
     /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
                    latestCut, recvChunkCut, installPhase, installFaults,
                    fInstallMarker, fReadsFailFast, fNeedsCatchup,
@@ -1519,7 +1519,7 @@ Stall ==
                    targetLag, sentLag, replaying, passes, copyLeft, recvClosing,
                    sub, buf, streamOn, inflight, inflightLag, aborted, rejects,
                    gap>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 \* an InSync follower applies each batch, so the client keeps writing.
@@ -1531,7 +1531,7 @@ SteadyApply ==
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
 
 -----------------------------------------------------------------------------

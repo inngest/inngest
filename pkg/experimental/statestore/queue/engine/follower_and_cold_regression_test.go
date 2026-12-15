@@ -20,7 +20,7 @@ import (
 // 1. [N1 — Queue side] Follower full overlay advances commit & drains cleanly
 // ============================================================================
 
-func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
+func TestFollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 	ctx := context.Background()
 
 	makeRec := func(shardID uint32, term, lsn, prevHash uint64, ptr queue.PointerKey, gid [16]byte, nowMS int64, payloadBytes []byte) wal.Record {
@@ -257,7 +257,7 @@ func TestAuditWave3_FollowerFullOverlayAdvancesCommitAndDrains(t *testing.T) {
 // 2. [N3(b)] Table.ItemsByGroup never under-counts during cold refill / inTransitCold
 // ============================================================================
 
-func TestAuditWave3_ItemsByGroupIncludesInTransitColdDuringRefill(t *testing.T) {
+func TestItemsByGroupIncludesInTransitColdDuringRefill(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(3201)), wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -314,7 +314,7 @@ func TestAuditWave3_ItemsByGroupIncludesInTransitColdDuringRefill(t *testing.T) 
 		t.Fatalf("expected cold items before test, got %+v", st)
 	}
 
-	// Phase A: hold items in inTransitCold mid-refill using the deterministic
+	// keep items in inTransitCold mid-refill using the deterministic
 	// queue.pop.after_detach hook and assert ItemsByGroup sees ALL 8 items!
 	enteredYield := make(chan struct{})
 	releaseYield := make(chan struct{})
@@ -358,7 +358,7 @@ func TestAuditWave3_ItemsByGroupIncludesInTransitColdDuringRefill(t *testing.T) 
 	}
 	sim.SetPointHook(nil)
 
-	// Phase B: high-concurrency spill <-> refill loop while 4 reader goroutines
+	// high-concurrency spill <-> refill loop while 4 reader goroutines
 	// hammer ItemsByGroup; NEVER allowed to observe fewer than 8 items!
 	var underCount atomic.Int64
 	var minObserved atomic.Int64
@@ -420,7 +420,7 @@ func TestAuditWave3_ItemsByGroupIncludesInTransitColdDuringRefill(t *testing.T) 
 // 3. [N4] Zero false ErrNotFound in GetItemByReq / InspectItemByReq under Requeue
 // ============================================================================
 
-func TestAuditWave3_GetAndInspectItemZeroFalseNotFoundDuringRequeue(t *testing.T) {
+func TestGetAndInspectItemZeroFalseNotFoundDuringRequeue(t *testing.T) {
 	ctx := context.Background()
 	tbl, _, clk, _, _ := newTestTable(t)
 	defer func() { _ = tbl.Close() }()
@@ -543,7 +543,7 @@ func TestAuditWave3_GetAndInspectItemZeroFalseNotFoundDuringRequeue(t *testing.T
 // 4. [Major] Table.UnparkExpired chunking across multiple WAL records
 // ============================================================================
 
-func TestAuditWave3_UnparkExpiredChunking(t *testing.T) {
+func TestUnparkExpiredChunking(t *testing.T) {
 	ctx := context.Background()
 	tbl, log, clk, _, _ := newTestTable(t)
 	defer func() { _ = tbl.Close() }()
@@ -657,7 +657,7 @@ func (m *maintFaultColdStore) PopFIFO(
 	return m.ODirectFIFOWheelStore.PopFIFO(ctx, vshard, ptr, lane, maxItems, maxBytes, isDead, dst)
 }
 
-func TestAuditWave3_ColdMaintErrorsSeparatedFromFatalUnhealthy(t *testing.T) {
+func TestColdMaintErrorsSeparatedFromFatalUnhealthy(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(3501)), wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -796,7 +796,7 @@ func (p *panicFaultColdStore) AppendFIFO(
 	return p.ODirectFIFOWheelStore.AppendFIFO(vshard, ptr, lane, parked, items)
 }
 
-func TestAuditWave3_InTransitColdCleanupOnFaultAndPanic(t *testing.T) {
+func TestInTransitColdCleanupOnFaultAndPanic(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("spill_panic_cleans_inTransitCold_and_rolls_back", func(t *testing.T) {
@@ -1034,7 +1034,7 @@ func TestAuditWave3_InTransitColdCleanupOnFaultAndPanic(t *testing.T) {
 //    PinSnapshotWithHandle gen check, applier non-fatal lifecycle errors
 // ============================================================================
 
-func TestAuditWave3_Minors(t *testing.T) {
+func TestQueueEdgeCases(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("PeekPointer_propagates_arena_read_error", func(t *testing.T) {

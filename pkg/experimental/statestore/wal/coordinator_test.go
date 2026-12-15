@@ -1379,7 +1379,7 @@ func TestNodeWALCoordinator_ForgetShardPersistsAcrossRestartAndRemount(t *testin
 		return w, wal.NewNodeWALCoordinator(w, clk)
 	}
 
-	// Phase 1: Shard 1 and Shard 2 write records into segment 1; seal segment 1.
+	// Shard 1 and Shard 2 write records into segment 1; seal segment 1.
 	w1, coord1 := openPair()
 	coord1.RegisterShard(1)
 	coord1.RegisterShard(2)
@@ -1420,7 +1420,7 @@ func TestNodeWALCoordinator_ForgetShardPersistsAcrossRestartAndRemount(t *testin
 	nilCoord := wal.NewNodeWALCoordinator(nil, clk)
 	nilCoord.ForgetShard(99)
 
-	// Phase 2: Reopen WAL + fresh NodeWALCoordinator. Only active Shard 1 is
+	// reopen WAL + fresh NodeWALCoordinator.  Only active Shard 1 is
 	// mounted; Shard 2 is never registered again.
 	w2, coord2 := openPair()
 	if !w2.IsShardForgotten(2) {
@@ -1446,7 +1446,7 @@ func TestNodeWALCoordinator_ForgetShardPersistsAcrossRestartAndRemount(t *testin
 		t.Fatalf("reclaimed = %d, want 1 (segment 1 must not be pinned by forgotten shard 2)", reclaimed)
 	}
 
-	// Phase 3: Shard 2 moves BACK to this node (re-mounted via RegisterShard).
+	// Shard 2 moves BACK to this node (re-mounted via RegisterShard).
 	coord2.RegisterShard(2)
 	if w2.IsShardForgotten(2) {
 		t.Fatalf("RegisterShard(2) must clear forgotten marker on WAL")
@@ -1476,7 +1476,7 @@ func TestNodeWALCoordinator_ForgetShardPersistsAcrossRestartAndRemount(t *testin
 		t.Fatalf("Close 2: %v", err)
 	}
 
-	// Phase 4: Reopen again. Un-forgetting shard 2 must have persisted across
+	// reopen again.  Un-forgetting shard 2 must have persisted across
 	// restart, so if shard 2 is not registered yet, segment 2 stays pinned!
 	w3, coord3 := openPair()
 	defer func() { _ = coord3.Close() }()

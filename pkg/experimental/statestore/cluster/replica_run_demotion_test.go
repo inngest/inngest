@@ -167,7 +167,7 @@ func TestReplicaRunDemotionReconcilesAppliedAheadOfCommitted(t *testing.T) {
 
 		// Replica must reconcile DRAM back to C, keep WAL intact at commitLSN+2,
 		// re-stage uncommitted records in ListStaging, and unfence cleanly as follower.
-		require.False(t, eng.IsFenced(), "demoted Path B follower must reconcile A > C and unfence cleanly")
+		require.False(t, eng.IsFenced(), "demoted run follower must reconcile A > C and unfence cleanly")
 		require.True(t, eng.Runtime().ReplicaOnly())
 		require.Equal(t, commitLSN, eng.AppliedLSN())
 		require.Equal(t, commitLSN, eng.CommittedLSN())

@@ -33,7 +33,7 @@ var flagChaosConform = flag.Bool("statestore.chaos.conform", false, "check each 
 // conformHiddenSteps is the number of spec steps that everystate may insert
 // before each observation.  the real system takes steps that no trace event
 // reports, such as report acks, lease expiry, replication and commits.  the
-// transport observer records intermediate WAL and commit milestones so each
+// transport observer records changes to the WAL and commit LSN so each
 // hop stays within 3 unlogged steps.
 const conformHiddenSteps = 3
 
@@ -101,7 +101,7 @@ type protocolTraceRecorder struct {
 	lastCommit map[string]int
 	crashed    map[string]bool
 	// lastObsLog and lastObsCommit track the store state of the most recent
-	// recorded observation so transport-hook milestones skip duplicates.
+	// recorded observation so the transport observer skips duplicates.
 	lastObsLog    map[string][]conformLogRec
 	lastObsCommit map[string]int
 	hasObsCommit  map[string]bool
@@ -433,9 +433,9 @@ func (r *protocolTraceRecorder) addStoresLocked(st map[string]any, primary strin
 	st["commitLSN"] = commits
 }
 
-// onStoreMilestone records a real WAL/commit observation when a replication or
-// catchup RPC sees durableLog or commitLSN advance since the last observation.
-func (r *protocolTraceRecorder) onStoreMilestone() {
+// recordStoreProgress records changes to durableLog or commitLSN during
+// replication and catchup so the trace includes intermediate writes.
+func (r *protocolTraceRecorder) recordStoreProgress() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.active || r.lastTable == nil {
@@ -456,13 +456,13 @@ func (r *protocolTraceRecorder) onStoreMilestone() {
 }
 
 // installTransportObserver attaches a read-only drop hook on gc.mt that records
-// real WAL/commit milestones on replication and catchup RPCs without dropping
+// WAL and commit LSN changes on replication and catchup RPCs without dropping
 // or mutating any message.
 func (r *protocolTraceRecorder) installTransportObserver(t *testing.T, gc *gateCluster) {
 	t.Helper()
 	gc.mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
 		if msgID == cluster.MsgReplBatch || msgID == cluster.MsgCatchupDoneReq {
-			r.onStoreMilestone()
+			r.recordStoreProgress()
 		}
 		return nil
 	})
@@ -514,7 +514,7 @@ func (r *protocolTraceRecorder) addEventNodeLocked(st map[string]any, nodeID str
 	st["plannedTransfer"] = onlyNode(nodeID, planned)
 	// Follower.HandleBatch appends higher-term records on the RPC goroutine
 	// before Replica.eventLoop updates r.term; omit stale r.term when the WAL
-	// already holds a higher term (except term 0 right after crash/restart).
+	// already has a higher term (except term 0 right after crash/restart).
 	if lastT := lastWALTermInState(st, nodeID); term == 0 || int(term) >= lastT {
 		st["nodeTerm"] = onlyNode(nodeID, int(term))
 	}

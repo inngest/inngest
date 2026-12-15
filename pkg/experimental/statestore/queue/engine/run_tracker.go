@@ -263,7 +263,7 @@ func (q *pendingFinalizeQueue) Snapshot() []PendingFinalizeEntry {
 }
 
 // SnapshotPage returns up to limit entries starting immediately after afterGID
-// (or from head when !hasCursor or afterGID was already popped). Holds mu only
+// (or from head when !hasCursor or afterGID was already popped).  locks mu only
 // for at most limit nodes.
 func (q *pendingFinalizeQueue) SnapshotPage(afterGID [16]byte, hasCursor bool, limit int) (entries []PendingFinalizeEntry, nextGID [16]byte, hasMore bool) {
 	if q.count.Load() == 0 {
@@ -305,8 +305,8 @@ func (q *pendingFinalizeQueue) SnapshotPage(afterGID [16]byte, hasCursor bool, l
 // SnapshotPageFrom returns up to limit entries starting inclusively at startGID
 // (or from head when !hasStart or startGID is no longer in the queue), together
 // with the GroupID of the first entry immediately following the returned page
-// (so popping entries from this page does not invalidate nextStartGID). Holds
-// mu only for at most limit nodes.
+// (so popping entries from this page does not invalidate nextStartGID).  the scan
+// locks mu for at most limit nodes.
 func (q *pendingFinalizeQueue) SnapshotPageFrom(startGID [16]byte, hasStart bool, limit int) (entries []PendingFinalizeEntry, nextStartGID [16]byte, hasMore bool) {
 	if q.count.Load() == 0 {
 		return nil, [16]byte{}, false
@@ -349,7 +349,7 @@ func (q *pendingFinalizeQueue) SnapshotPageFrom(startGID [16]byte, hasStart bool
 
 // SnapshotPointerPage returns up to limit entries belonging to ptr starting
 // immediately after afterGID (or from the pointer list head when !hasCursor or
-// afterGID is no longer on ptr). Holds mu only for at most limit nodes.
+// afterGID is no longer on ptr).  locks mu only for at most limit nodes.
 func (q *pendingFinalizeQueue) SnapshotPointerPage(ptr queue.PointerKey, afterGID [16]byte, hasCursor bool, limit int) (entries []PendingFinalizeEntry, nextGID [16]byte, hasMore bool) {
 	if q.count.Load() == 0 {
 		return nil, [16]byte{}, false
@@ -612,7 +612,7 @@ type runTracker struct {
 	pendingFinalizeCount uint32
 
 	// digest is the sum of one hash per resident tracked run and one hash per
-	// resident counted job. evictedDigest holds the exact sum for runs evicted
+	// resident counted job.  evictedDigest contains the exact sum for runs evicted
 	// into ColdIndex ('t'). totalDigestLocked() = digest + evictedDigest depends
 	// only on logical tracked state and not on slab layout or eviction placement.
 	digest        trackerDigest
@@ -2572,7 +2572,7 @@ const coldRunSampleMaxSlotsPerLock = 1024
 // sampleEvictableRunRefs steps a resumable cursor over resident runs under
 // r.mu.RLock() alone, stopping as soon as maxCandidates eligible runs are
 // sampled or maxSlotsToScan (clamped to coldRunSampleMaxSlotsPerLock) slab
-// slots have been examined so checkpoint sweeps never hold r.mu.RLock() across
+// slots have been examined so checkpoint sweeps never keep r.mu read-locked across
 // unbounded resident slabs.
 func (r *runTracker) sampleEvictableRunRefs(maxCandidates, maxSlotsToScan int) (refs []coldRunCandidateRef, slotsScanned int, totalSlots int) {
 	if maxCandidates <= 0 {

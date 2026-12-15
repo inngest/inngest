@@ -2035,21 +2035,21 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 		r.verify(t, writers)
 	}
 
-	// Phase 1: concurrent mixed-size load + Truncate + SnapshotInstall -> full power-loss crash.
-	runPhase("phase1")
+	// concurrent mixed-size load + Truncate + SnapshotInstall -> full power-loss crash.
+	runPhase("before_crash")
 	require.Positive(t, r.stagedWrites.Load())
 	require.Positive(t, r.largeValueWrites.Load(), "expected large (>=64 KiB) values to commit")
 	require.Positive(t, r.overlayFullErrs.Load(), "expected tight overlay budget to exercise ErrOverlayFull")
 	probe1 := writeUnflushedLargeProbe("crash1")
 	crashAndReopen(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}, probe1)
 
-	// Phase 2: continue concurrent load on the crash-recovered shard -> partial power-loss crash.
+	// continue concurrent load on the crash-recovered shard -> partial power-loss crash.
 	r.term++
 	_, err = r.sh.AppendTermBarrier(r.term)
 	require.NoError(t, err)
-	phase1Writes := r.stagedWrites.Load()
-	runPhase("phase2")
-	require.Greater(t, r.stagedWrites.Load(), phase1Writes, "expected phase 2 to commit additional writes")
+	writesBeforeCrash := r.stagedWrites.Load()
+	runPhase("after_reopen")
+	require.Greater(t, r.stagedWrites.Load(), writesBeforeCrash, "expected reopened shard to commit additional writes")
 	for i := range steps {
 		if !steps[i].skip(r) {
 			require.Positive(t, r.stepCounts[i].Load(), "lifecycle step %s did not run across phases", steps[i].name)

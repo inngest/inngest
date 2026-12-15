@@ -705,7 +705,7 @@ func (p *PebbleColdIndex) checkKeyAbsentLocked(key []byte, spillEpoch uint64) er
 
 // stageRunBatchLocked validates, fences against RunView, checks same-epoch DB
 // collisions, and stages all 't'/'l'/'u'/'v'/'w'/'f'/'k' mutations into b.
-// Caller holds p.mu.Lock(). On any error, the caller discards b so no mutations occur.
+// the caller locks p.mu.  On any error, the caller discards b so no mutations occur.
 func (p *PebbleColdIndex) stageRunBatchLocked(b *pebble.Batch, spillEpoch uint64, batch *ColdSpillBatch, checkExistingSameEpoch bool) error {
 	if len(batch.Runs) == 0 && len(batch.UpdateRuns) == 0 && len(batch.RetireRuns) == 0 &&
 		len(batch.PendingFinalizes) == 0 && len(batch.RetirePendingFinalizes) == 0 {
@@ -2672,7 +2672,7 @@ func scrubPebbleRunPhase(
 	var curGroupPrefix [64]byte
 	hasCurGroup := false
 	sawValidInRange := false
-	var holdingDelMarker []byte
+	var retainedDeleteMarker []byte
 	var olderDeletes [][]byte
 
 	flushDeletes := func(includeMarker bool) error {
@@ -2683,13 +2683,13 @@ func scrubPebbleRunPhase(
 			deleted++
 		}
 		olderDeletes = olderDeletes[:0]
-		if includeMarker && len(holdingDelMarker) > 0 {
-			if err := b.Delete(holdingDelMarker, nil); err != nil {
+		if includeMarker && len(retainedDeleteMarker) > 0 {
+			if err := b.Delete(retainedDeleteMarker, nil); err != nil {
 				return err
 			}
 			deleted++
 		}
-		holdingDelMarker = nil
+		retainedDeleteMarker = nil
 		hasCurGroup = false
 		sawValidInRange = false
 		return nil
@@ -2764,7 +2764,7 @@ func scrubPebbleRunPhase(
 			copy(curGroupPrefix[:groupPreLen], pk[:groupPreLen])
 			hasCurGroup = true
 			sawValidInRange = false
-			holdingDelMarker = nil
+			retainedDeleteMarker = nil
 			olderDeletes = olderDeletes[:0]
 		}
 
@@ -2804,14 +2804,14 @@ func scrubPebbleRunPhase(
 			} else {
 				sawValidInRange = true
 				if isDel {
-					holdingDelMarker = bytes.Clone(pk)
+					retainedDeleteMarker = bytes.Clone(pk)
 				}
 			}
 		}
 
 		// Mid-group bounded stop: only stop once at least one older/aborted
 		// version is queued for deletion so even maxKeys == 1 makes strict
-		// forward progress while keeping holdingDelMarker intact on disk.
+		// forward progress while keeping retainedDeleteMarker intact on disk.
 		if stats.Scanned >= maxKeys && len(olderDeletes) > 0 {
 			ok = it.Next()
 			if err := it.Error(); err != nil {
@@ -2824,7 +2824,7 @@ func scrubPebbleRunPhase(
 				}
 				if bytes.Equal(nextPK[:groupPreLen], curGroupPrefix[:groupPreLen]) {
 					// More older versions remain in this group: delete only
-					// olderDeletes, RETAIN holdingDelMarker, and resume at G + ^maxEpoch.
+					// olderDeletes, RETAIN retainedDeleteMarker, and resume at G + ^maxEpoch.
 					nk := makeGroupMaxEpochKey()
 					if err := flushDeletes(false); err != nil {
 						return false, nil, 0, err
@@ -2835,7 +2835,7 @@ func scrubPebbleRunPhase(
 					}
 					return true, nk, deleted, nil
 				}
-				// Group is complete: delete olderDeletes AND holdingDelMarker atomically.
+				// Group is complete: delete olderDeletes AND retainedDeleteMarker atomically.
 				nk := bytes.Clone(nextPK[:groupPreLen])
 				if err := flushDeletes(true); err != nil {
 					return false, nil, 0, err
@@ -2846,7 +2846,7 @@ func scrubPebbleRunPhase(
 				}
 				return true, nk, deleted, nil
 			}
-			// End of prefix: delete olderDeletes AND holdingDelMarker atomically.
+			// End of prefix: delete olderDeletes AND retainedDeleteMarker atomically.
 			if err := flushDeletes(true); err != nil {
 				return false, nil, 0, err
 			}

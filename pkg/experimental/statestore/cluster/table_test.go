@@ -773,7 +773,7 @@ func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 	fNode, ok := tbl.Node(follower)
 	require.True(t, ok)
 
-	// Re-register the InSync follower as run-only while it still holds a KV replica.
+	// re-register the InSync follower as run-only while it still hosts a KV replica.
 	fNode.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
 	tbl, err = tbl.Apply(cluster.Command{
 		Type: cluster.CmdRegisterNode,

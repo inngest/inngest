@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -901,7 +901,7 @@ func TestCatchupLivenessGapAboveDeltaCapConverges(t *testing.T) {
 // TestCatchupLivenessReplayPaceAboveHalf writes one 1 MiB record and its
 // delete (2 WAL records) for each three records that the follower replays, so
 // each replay pass shrinks the backlog by one third only. With write pacing
-// (revised), Phase 3a keeps Stream 0 open until the primary measures
+// (revised), live replay keeps Stream 0 open until the primary measures
 // (head - applied) <= CloseAt, so the follower converges to InSync with a
 // single full snapshot.
 func TestCatchupLivenessReplayPaceAboveHalf(t *testing.T) {

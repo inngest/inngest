@@ -486,10 +486,10 @@ func TestWALDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 					}
 					if m.forgotten {
 						if got := w.Checkpoint(sid); got != m.ckpt {
-							failf("%s: forgotten shard %d Checkpoint=%d, want %d (Decision 2 preserves R)", stage, sid, got, m.ckpt)
+							failf("%s: forgotten shard %d Checkpoint=%d, want %d (ForgetShard preserves R)", stage, sid, got, m.ckpt)
 						}
 						if got := w.PersistedCommittedLSN(sid); got != m.committed {
-							failf("%s: forgotten shard %d PersistedCommittedLSN=%d, want %d (Decision 2 preserves P)", stage, sid, got, m.committed)
+							failf("%s: forgotten shard %d PersistedCommittedLSN=%d, want %d (ForgetShard preserves P)", stage, sid, got, m.committed)
 						}
 						continue
 					}
@@ -630,7 +630,7 @@ func TestWALDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 				}
 			}
 
-			// Phase 1 -> Crash #1 -> Reopen #1 -> Verify.
+			// crash #1 -> Reopen #1 -> Verify.
 			w1 := openWAL()
 			runPhase(w1, "p1", 35+rng.IntN(25))
 			mode1 := crashModes[rng.IntN(len(crashModes))]
@@ -640,7 +640,7 @@ func TestWALDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 			w2 := openWAL()
 			verify(w2, "after-crash-1")
 
-			// Phase 2 -> Crash #2 -> Reopen #2 -> Verify.
+			// crash #2 -> Reopen #2 -> Verify.
 			runPhase(w2, "p2", 35+rng.IntN(25))
 			mode2 := crashModes[rng.IntN(len(crashModes))]
 			note("CRASH #2 mode=%d", mode2)

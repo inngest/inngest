@@ -19,7 +19,7 @@ func jitteredKVRetryBackoff(clk sys.Clock, backoff time.Duration) time.Duration 
 	// Preserve deterministic backoff under SimClock/custom clocks while adding
 	// equal jitter [backoff/2, backoff) under RealClock so transient
 	// ErrOverlayFull / ErrKVBulkReadLimit bursts desynchronize instead of
-	// creating thundering-herd retry waves.
+	// creating simultaneous retries.
 	if _, isReal := clk.(*sys.RealClock); !isReal {
 		return backoff
 	}

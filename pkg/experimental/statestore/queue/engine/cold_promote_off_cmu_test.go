@@ -60,11 +60,11 @@ func (f *hookPreadFile) Pread(p []byte, off int64) (int, error) {
 // deterministic hooks on PutFuture, AppendFIFO, and AdvanceWheelWithStats.
 type hookColdStore struct {
 	*coldqueue.ODirectFIFOWheelStore
-	mu              sync.Mutex
-	onPutFuture     func(items []coldqueue.ColdItem) error
-	onAppendFIFO    func(ptr coldqueue.PointerHash, lane coldqueue.LaneID, items []coldqueue.ColdItem) error
-	onBeforeOnDue   func(batch []coldqueue.ColdItem, stormMode bool)
-	forceStormMode  bool
+	mu             sync.Mutex
+	onPutFuture    func(items []coldqueue.ColdItem) error
+	onAppendFIFO   func(ptr coldqueue.PointerHash, lane coldqueue.LaneID, items []coldqueue.ColdItem) error
+	onBeforeOnDue  func(batch []coldqueue.ColdItem, stormMode bool)
+	forceStormMode bool
 }
 
 func (h *hookColdStore) PutFuture(vshard coldqueue.VShardID, items []coldqueue.ColdItem) ([]coldqueue.ColdLocHint, error) {
@@ -476,7 +476,7 @@ func TestColdPromoteOffCMU_NonStormConcurrentMutationsAndSyncReadyHub(t *testing
 	}
 
 	// Race CancelItem, CancelPointer, MutateItemByID(Delete), and
-	// MutateItemByID(Reschedule) while PromoteDue holds coldGateMu (off t.cmu).
+	// MutateItemByID(Reschedule) while PromoteDue owns coldGateMu (off t.cmu).
 	if err := tbl.CancelItem(ctx, queue.CancelItemReq{
 		Pointer:    ptrCancelItem,
 		ItemIDHash: queue.HashItemID([]byte("ns-ci-dead")),
@@ -654,7 +654,7 @@ func TestColdPromoteOffCMU_StormModeConcurrentMutationsAndSyncReadyHub(t *testin
 		MutateDelete: true,
 	}
 
-	// Block inside storm-mode Phase 1 AppendFIFO (strictly OFF t.cmu).
+	// Block inside storm-mode AppendFIFO (strictly OFF t.cmu).
 	inAppend := make(chan struct{})
 	releaseAppend := make(chan struct{})
 	var hooked atomic.Bool
@@ -694,10 +694,10 @@ func TestColdPromoteOffCMU_StormModeConcurrentMutationsAndSyncReadyHub(t *testin
 		t.Fatalf("foreground Enqueue blocked during storm-mode AppendFIFO: %v", err)
 	}
 
-	// 2. Concurrent CancelPointer on ptrCancelPtr during Phase 1.
+	// 2.  Concurrent CancelPointer on ptrCancelPtr during the FIFO write.
 	if err := tbl.CancelPointer(ctx, ptrCancelPtr); err != nil {
 		close(releaseAppend)
-		t.Fatalf("concurrent CancelPointer in storm Phase 1: %v", err)
+		t.Fatalf("concurrent CancelPointer in storm %v", err)
 	}
 
 	// 3. Concurrent CancelItem on BOTH a hotSlice item (st-mix-0) AND a coldSlice item (st-mix-4).
@@ -708,7 +708,7 @@ func TestColdPromoteOffCMU_StormModeConcurrentMutationsAndSyncReadyHub(t *testin
 			GroupID:    gid,
 		}); err != nil {
 			close(releaseAppend)
-			t.Fatalf("concurrent CancelItem(%s) in storm Phase 1: %v", id, err)
+			t.Fatalf("concurrent CancelItem(%s) in storm %v", id, err)
 		}
 	}
 
@@ -719,7 +719,7 @@ func TestColdPromoteOffCMU_StormModeConcurrentMutationsAndSyncReadyHub(t *testin
 	commitMutateOp(t, ctx, tbl, mutReschedHot)
 	commitMutateOp(t, ctx, tbl, mutReschedCold)
 
-	// 5. Concurrent SyncReadyHub hammer while Phase 2 commits under t.cmu.
+	// 5.  Concurrent SyncReadyHub hammer while the table commits under t.cmu.
 	stopSync := make(chan struct{})
 	var syncWG sync.WaitGroup
 	syncWG.Add(1)
@@ -1071,7 +1071,7 @@ func TestColdPromoteOffCMU_SpillFutureConcurrentCancelAndMutate(t *testing.T) {
 }
 
 // TestColdPromoteOffCMU_SpillFutureClampsStalePersistedLSNAndRestoreGen
-// verifies Finding #1: spillFutureUpTo/spillFutureBatch never spills unpersisted
+// verifies spillFutureUpTo/spillFutureBatch never spills unpersisted
 // L0 items even if invoked with a stale persistedLSN from before a
 // RestoreFromCheckpoint rollback, and aborts cleanly if restoreGen advances
 // between 256-item batches.
@@ -1193,7 +1193,7 @@ func TestColdPromoteOffCMU_SpillFutureClampsStalePersistedLSNAndRestoreGen(t *te
 }
 
 // TestColdPromoteOffCMU_CloseRacingBetweenL0AndColdDoesNotDropWheelItems
-// verifies Finding #2: if Table.Close() runs between L0 promotion and acquiring
+// verifies if Table.Close() runs between L0 promotion and acquiring
 // coldGateMu in PromoteDue while the shared ColdQueueStore is still open,
 // PromoteDue returns queue.ErrClosed and does NOT skip/retire live cold-wheel
 // segments on disk.
@@ -1266,8 +1266,7 @@ func TestColdPromoteOffCMU_CloseRacingBetweenL0AndColdDoesNotDropWheelItems(t *t
 	}
 }
 
-// TestColdPromoteOffCMU_StormModePartialAppendFIFOFailureAndRetry verifies
-// Finding #5 & #7: when storm-mode Phase 1 AppendFIFO succeeds on pointer A and
+// when storm-mode AppendFIFO succeeds on pointer A and
 // fails on pointer B, commitWrittenColdPlan safely accounts pointer A off cmu,
 // retrying PromoteDue completes cleanly without duplicating or losing items,
 // and pendingIdxRetired masks coalesce without duplicate entries.
@@ -1305,7 +1304,7 @@ func TestColdPromoteOffCMU_StormModePartialAppendFIFOFailureAndRetry(t *testing.
 
 	clk.Advance(190 * time.Second)
 
-	injectedErr := fmt.Errorf("injected storm Phase 1 AppendFIFO failure on 2nd pointer: %w", ErrColdIndexDraining)
+	injectedErr := fmt.Errorf("injected storm AppendFIFO failure on 2nd pointer: %w", ErrColdIndexDraining)
 	var appendCalls atomic.Int32
 	hc.mu.Lock()
 	hc.forceStormMode = true
@@ -1375,7 +1374,7 @@ func TestColdPromoteOffCMU_StormModePartialAppendFIFOFailureAndRetry(t *testing.
 	}
 }
 
-// TestL0WheelPutBackInTransitUsesLiveEntry verifies Finding #4: PutBackInTransit
+// TestL0WheelPutBackInTransitUsesLiveEntry verifies PutBackInTransit
 // restores the live entry stored in w.inTransit rather than the caller's stale
 // copy.
 func TestL0WheelPutBackInTransitUsesLiveEntry(t *testing.T) {

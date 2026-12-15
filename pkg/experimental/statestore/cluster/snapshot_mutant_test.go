@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSnapshotStage3GoMutants proves that our Stage 3 snapshot transfer,
+// TestSnapshotTransferMutants proves that our snapshot transfer,
 // WAL-pinning, pinID-isolation, and abort-during-pin tests genuinely kill
 // high-value behavioral mutants via `go test -overlay`.
 //
@@ -19,7 +19,7 @@ import (
 //  1. Every source anchor matches EXACTLY ONCE (stale anchors fail loudly).
 //  2. The mutated package compiles cleanly (no "[build failed]" or "[setup failed]").
 //  3. The targeted test fails cleanly with "--- FAIL:" (never timing out).
-func TestSnapshotStage3GoMutants(t *testing.T) {
+func TestSnapshotTransferMutants(t *testing.T) {
 	clusterDir := idemClusterPkgDir(t)
 	statestoreRoot := filepath.Dir(clusterDir)
 
@@ -38,7 +38,7 @@ func TestSnapshotStage3GoMutants(t *testing.T) {
 					Replace: "\t\t\t_ = pinLSN\n\t\t\twalUnpin = func() {}",
 				},
 			},
-			TargetTest: "^TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend/DirectPinAndUnpinAll7Factories/kv_pebble$",
+			TargetTest: "^TestSnapshotWALPinProtectsTailDuringSnapshotSend/DirectPinAndUnpinAll7Factories/kv_pebble$",
 		},
 		{
 			Name: "BugCatchupReuseCacheIgnoresChecksum",
@@ -49,7 +49,7 @@ func TestSnapshotStage3GoMutants(t *testing.T) {
 					Replace: "\treturn ok && entry.size == task.size",
 				},
 			},
-			TargetTest: "^TestSnapshotStage3_CatchupReuseCacheChecksFamilySizeAndChecksum$",
+			TargetTest: "^TestSnapshotCatchupReuseCacheChecksFamilySizeAndChecksum$",
 		},
 		{
 			Name: "BugRunSnapshotMissingPinIDBinding",
@@ -60,7 +60,7 @@ func TestSnapshotStage3GoMutants(t *testing.T) {
 					Replace: "\tpin := e.snapPins[pinID]\n\tif pin == nil || pin.released || pin.pending {\n\t\te.snapPinMu.Unlock()\n\t\treturn e.readColdBlockChunk(filename, off, buf)\n\t}",
 				},
 			},
-			TargetTest: "^TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation/run$",
+			TargetTest: "^TestSnapshotOverlappingPinsStrictPinIDIsolation/run$",
 		},
 		{
 			Name: "BugAbortDuringPinLeaksUnpin",
@@ -71,7 +71,7 @@ func TestSnapshotStage3GoMutants(t *testing.T) {
 					Replace: "\t\tif sess.aborted || sess.closed {\n\t\t\tabortErr := sess.abortErr\n\t\t\tsess.mu.Unlock()\n\t\t\t_ = unpin",
 				},
 			},
-			TargetTest: "^TestSnapshotStage3_AbortDuringPinReleasesSnapshotAndWALPin/abort_via_CatchupDone$",
+			TargetTest: "^TestSnapshotAbortDuringPinReleasesSnapshotAndWALPin/abort_via_CatchupDone$",
 		},
 	}
 

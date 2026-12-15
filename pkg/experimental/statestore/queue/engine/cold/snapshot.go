@@ -220,7 +220,7 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName string) error {
 // BeginPinSnapshot flushes all buffered slabs/pages, seals active blocks so
 // pinned files remain immutable under concurrent writes, pins every live
 // immutable block under a unique pinID, and returns immediately WITHOUT reading
-// or CRC32C-checksumming any block files. Callers holding outer locks (such as
+// or CRC32C-checksumming any block files.  callers with outer locks (such as
 // coldGateMu and RuntimeReclaim) release those locks and then call
 // FinishPinSnapshot(pinID) off-lock (or AbortPendingPin(pinID) on error).
 func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uint64, error) {

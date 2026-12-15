@@ -929,16 +929,16 @@ func TestColdRunEviction_AllWALOpcodesAgainstEvictedState(t *testing.T) {
 
 	// (f) Follower-style OpClaim(F) directly targeting spilled 'f'/'k' hydrates & claims it!
 	claimFMut := Mutation{
-		Op:         OpClaim,
-		Pointer:    fPtr,
-		GroupID:    runSpilledF,
-		ItemID:     queue.FinalizeItemID(runSpilledF),
-		ItemIDHash: fKey,
-		Flags:      queue.ItemFlagFinalize,
-		LeaseToken:       987654321,
+		Op:             OpClaim,
+		Pointer:        fPtr,
+		GroupID:        runSpilledF,
+		ItemID:         queue.FinalizeItemID(runSpilledF),
+		ItemIDHash:     fKey,
+		Flags:          queue.ItemFlagFinalize,
+		LeaseToken:     987654321,
 		LeaseExpiresAt: clk.NowMS() + 5000,
-		NowMS:            clk.NowMS(),
-		ClientID:         []byte("follower-claim-f"),
+		NowMS:          clk.NowMS(),
+		ClientID:       []byte("follower-claim-f"),
 	}
 	fRec, err := tbl.prepareOverlayRec([]Mutation{claimFMut}, true)
 	require.NoError(t, err)
@@ -1242,7 +1242,7 @@ func TestColdRunEviction_ScaleAndSlimCheckpoint(t *testing.T) {
 		ptrs[i] = makeColdRunPtr(uint64(20+i), uint64(1000+i))
 	}
 
-	// Stage 50,000 tracked runs (singleton + FOE) in batches of 500 mutations,
+	// stage a total of 50,000 tracked runs (singleton + FOE) in batches of 500 mutations,
 	// spilling to cold periodically so hot DRAM stays tiny.
 	t0 := time.Now()
 	const batchSize = 500
@@ -2670,11 +2670,11 @@ func TestColdRunEviction_PartialScopeReplicaParity(t *testing.T) {
 	ctx := context.Background()
 
 	type testCase struct {
-		name           string
-		evictOnLeader  bool
-		useBulkCancel  bool
-		ckptMidway     bool
-		selfEnrichG1   bool
+		name          string
+		evictOnLeader bool
+		useBulkCancel bool
+		ckptMidway    bool
+		selfEnrichG1  bool
 	}
 	cases := []testCase{
 		{name: "evict_follower_cancel_ptr", evictOnLeader: false, useBulkCancel: false, ckptMidway: false, selfEnrichG1: false},
@@ -3306,8 +3306,8 @@ type coldRunObserverFunc struct {
 }
 
 func (o *coldRunObserverFunc) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int64) {}
-func (o *coldRunObserverFunc) OnPointerEmpty(ptr queue.PointerKey)                           {}
-func (o *coldRunObserverFunc) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64)          {}
+func (o *coldRunObserverFunc) OnPointerEmpty(ptr queue.PointerKey)                             {}
+func (o *coldRunObserverFunc) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64)            {}
 func (o *coldRunObserverFunc) OnReadyEvent(ev queue.ReadyEvent) {
 	if o.onReady != nil {
 		o.onReady(ev)

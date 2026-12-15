@@ -611,7 +611,7 @@ func TestRaftPartitionedLeaderReportFailsVerifyLeader(t *testing.T) {
 			oldLeader.trans.Disconnect(n.trans.LocalAddr())
 		}
 	}
-	require.True(t, oldLeader.coord.IsLeader(), "partitioned leader should still hold local lease immediately after isolation")
+	require.True(t, oldLeader.coord.IsLeader(), "partitioned leader should still have a valid local lease immediately after isolation")
 
 	// Report on the partitioned old leader MUST fail with ErrNotLeader via
 	// VerifyLeader rather than returning a stale lease while local lease state

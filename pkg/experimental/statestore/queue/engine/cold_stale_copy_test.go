@@ -630,7 +630,7 @@ func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 }
 
 // Two far-future wheel items share one 0x11 shared wheel block (separate from
-// the 0x11 shared FIFO block holding a cold FIFO item). When PromoteDue
+// the 0x11 shared FIFO block containing a cold FIFO item).  When PromoteDue
 // cascades the earlier wheel item to L0 (still future, not yet due), the
 // shared wheel block must retain its far-future blockmate slot, and canceling
 // the cascaded wheel item later must not free the shared wheel block out from

@@ -1222,7 +1222,7 @@ func TestColdShallowFIFO_CancelPointerRaceWithPostCancelSpillAndRefill(t *testin
 		t.Fatalf("SpillAndCheckpoint pre: wrote=%v err=%v", wrote, err)
 	}
 
-	// Hold coldGateMu while applying CancelPointer so the 5 pre-cancel 'q'
+	// lock coldGateMu while applying CancelPointer so the 5 pre-cancel 'q'
 	// records remain in Pebble 'q' (un-drained coldOpDropPtr), then write 2
 	// post-cancel items (EnqueueLSN > cancelLSN) directly into 'q' and set
 	// ps.coldCount = 2. Verify popShallowFIFOForRefillUnderColdGateLocked

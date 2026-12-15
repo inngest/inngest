@@ -813,7 +813,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	// deterministically within the single tick.
 	sweepNode.sweepMountedKVShards(ctx, map[uint32][]byte{60: nil}, map[uint32]bool{60: true})
 	sm := sweepNode.KVMetrics()
-	require.Greater(t, sm.SweepPasses, uint64(1), "adaptive sweep must run multiple bounded passes on heavy expiration wave")
+	require.Greater(t, sm.SweepPasses, uint64(1), "adaptive sweep must run multiple bounded passes on a large batch of expired keys")
 	require.LessOrEqual(t, sm.SweepPasses, uint64(maxAdaptiveSweepPasses))
 	require.Greater(t, sm.SweepKeysDeleted, uint64(50), "adaptive sweep must delete > 1 batchLimit in one tick")
 }

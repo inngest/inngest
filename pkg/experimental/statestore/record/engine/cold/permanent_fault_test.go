@@ -513,7 +513,7 @@ func TestColdDoubleCrashLifecycleFuzz(t *testing.T) {
 				}
 			}
 
-			// Phase 1 -> Crash #1 -> Recover #1 -> Verify.
+			// crash #1 -> Recover #1 -> Verify.
 			st1, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
 			if err != nil {
 				t.Fatalf("cold.Open initial: %v", err)
@@ -528,7 +528,7 @@ func TestColdDoubleCrashLifecycleFuzz(t *testing.T) {
 			}
 			verifyRecovered(st2, rec1, "after-crash-1")
 
-			// Phase 2 -> Crash #2 -> Recover #2 -> Verify.
+			// crash #2 -> Recover #2 -> Verify.
 			runPhase(st2, "p2", 30+rng.IntN(20))
 			fs.Crash(crashModes[rng.IntN(len(crashModes))])
 

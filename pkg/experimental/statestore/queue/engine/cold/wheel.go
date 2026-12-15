@@ -465,7 +465,7 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 	var cascadedItems int
 	var cascadedBytes int64
 
-	// Phase 1: Cascade L3 -> L2 (with 15m pre-cascade lead time).
+	// cascade L3 -> L2 (with 15m pre-cascade lead time).
 	var cascadeBudgetHit bool
 	var err error
 	cascadedItems, cascadedBytes, cascadeBudgetHit, err = s.cascadeLevel(
@@ -478,8 +478,8 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 		return stats, err
 	}
 
-	// Phase 2: Cascade L2 -> L1 (with 5m pre-cascade lead time).
-	// Phase 1+2 share a cascade budget separate from Phase 3 so large L3/L2
+	// cascade L2 -> L1 (with 5m pre-cascade lead time).
+	// L3 and L2 use a separate budget for cascades so large L3/L2
 	// pre-cascades hitting CascadeBudget never starve already-due L1/L0 items.
 	if !cascadeBudgetHit {
 		_, _, _, err = s.cascadeLevel(
@@ -493,7 +493,7 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 		}
 	}
 
-	// Phase 3: Stream due L1 and L0 buckets one block/slot at a time to onDue.
+	// stream due L1 and L0 buckets one block/slot at a time to onDue.
 	for _, level := range []uint8{WheelLevelL1, WheelLevelL0} {
 		pBytes, byteCapHit, err := s.promoteDueLevel(
 			ctx, vshard, level, deadlineMS, deadlineSec,

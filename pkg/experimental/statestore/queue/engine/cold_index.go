@@ -148,17 +148,17 @@ func ColdPointerKeyRefOf(ptr queue.PointerKey) ColdPointerKeyRef {
 // ColdPointerMeta stores MVCC-versioned cold metadata for one evicted or
 // cold-backed pointer ('p' + 'h').
 type ColdPointerMeta struct {
-	Pointer           queue.PointerKey
-	PointerHash       coldqueue.PointerHash // optional on write (derived from Pointer if zero; validated if non-zero)
-	ColdCount         int64
-	ColdWheelCount    int64
-	ColdFloorMS       int64
-	ColdTailMaxAtMS   int64
-	ColdWheelMinAtMS  int64
-	Parked            bool
-	WakeAtMS          int64
-	LastUnparkedAtMS  int64
-	Sequential        bool
+	Pointer            queue.PointerKey
+	PointerHash        coldqueue.PointerHash // optional on write (derived from Pointer if zero; validated if non-zero)
+	ColdCount          int64
+	ColdWheelCount     int64
+	ColdFloorMS        int64
+	ColdTailMaxAtMS    int64
+	ColdWheelMinAtMS   int64
+	Parked             bool
+	WakeAtMS           int64
+	LastUnparkedAtMS   int64
+	Sequential         bool
 	StorageTier        ColdStorageTier
 	ShallowFIFOBytes   int64 // logically live item bytes stored in 'q'
 	NormPoppedMaxAtMS  int64
@@ -209,7 +209,7 @@ type ColdReadyPtrListOptions struct {
 	MaxPhysicalKeys  int
 }
 
-// ColdReadyPtrListResult holds the output and budget state of one
+// ColdReadyPtrListResult contains the output and budget state of one
 // ScanReadyPointersByScope call.
 type ColdReadyPtrListResult struct {
 	Entries              []ColdReadyPtrEntry
@@ -267,7 +267,7 @@ type ColdReadyCandidate struct {
 	SpillEpoch  uint64
 }
 
-// ColdReadyScanResult holds the output, cursor, wake hint, and budget state of
+// ColdReadyScanResult contains the output, cursor, wake hint, and budget state of
 // one ScanReadyCandidates call.
 type ColdReadyScanResult struct {
 	Candidates           []ColdReadyCandidate
@@ -507,7 +507,7 @@ type ColdRunByPointerEntry struct {
 	SpillEpoch  uint64
 }
 
-// ColdRunByPointerListResult holds the output, view-bound cursor, and physical
+// ColdRunByPointerListResult contains the output, view-bound cursor, and physical
 // budget state of one ListColdRunsByPointer call.
 type ColdRunByPointerListResult struct {
 	Entries              []ColdRunByPointerEntry
@@ -551,7 +551,7 @@ type ColdRunByScopeTSEntry struct {
 	SpillEpoch uint64
 }
 
-// ColdRunByScopeTSListResult holds the output, view-bound cursor, and physical
+// ColdRunByScopeTSListResult contains the output, view-bound cursor, and physical
 // budget state of one ListColdRunsByScopeTS call.
 type ColdRunByScopeTSListResult struct {
 	Entries              []ColdRunByScopeTSEntry
@@ -581,7 +581,7 @@ type ColdRunListAllOptions struct {
 	MaxPhysicalKeys int // <= 0 means unlimited
 }
 
-// ColdRunListAllResult holds the output, view-bound cursor, and physical
+// ColdRunListAllResult contains the output, view-bound cursor, and physical
 // budget state of one ListColdRunsAll call.
 type ColdRunListAllResult struct {
 	Runs                 []ColdRunMeta
@@ -640,7 +640,7 @@ type ColdPendingFinalizeScopeListOptions struct {
 	MaxPhysicalKeys int // <= 0 means unlimited
 }
 
-// ColdPendingFinalizeListResult holds the output, view-bound cursor, and
+// ColdPendingFinalizeListResult contains the output, view-bound cursor, and
 // physical budget state of one ListColdPendingFinalizes or
 // ListColdPendingFinalizesByScope call.
 type ColdPendingFinalizeListResult struct {
@@ -1757,7 +1757,7 @@ func comparePendingFinScopeSlot(aAt int64, aItem queue.ItemKey, aLSN uint64, bAt
 	return 0
 }
 
-// coldRunBatchPlan holds the validated, resolved, collision-free writes and
+// coldRunBatchPlan contains the validated, resolved, collision-free writes and
 // retirements across the seven run/pending-finalize key families ('t', 'l',
 // 'u', 'v', 'w', 'f', 'k') for one WriteSpillBatch call.
 type coldRunBatchPlan struct {
@@ -1872,15 +1872,15 @@ func validateColdRunUpdateShrinkOnly(old *ColdRunMeta, next *ColdRunMeta) (
 }
 
 type coldRunViewLookup struct {
-	getRun                func(groupID [16]byte) (ColdRunMeta, bool, error)
-	getLock               func(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
-	getRunByItem          func(itemKey queue.ItemKey) ([16]byte, bool, error)
-	getFinByItem          func(itemKey queue.ItemKey) (ColdPendingFinalize, bool, error)
-	hasInterveningRun     func(groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningLock    func(key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningItem    func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningPtr     func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
-	hasInterveningScopeTS func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	getRun                 func(groupID [16]byte) (ColdRunMeta, bool, error)
+	getLock                func(scopeL4, keyHash [16]byte) ([16]byte, bool, error)
+	getRunByItem           func(itemKey queue.ItemKey) ([16]byte, bool, error)
+	getFinByItem           func(itemKey queue.ItemKey) (ColdPendingFinalize, bool, error)
+	hasInterveningRun      func(groupID [16]byte, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningLock     func(key ColdSingletonLockKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningItem     func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningPtr      func(key ColdRunPtrKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
+	hasInterveningScopeTS  func(key ColdRunScopeTSKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 	hasInterveningFin      func(key coldPendingFinSlotKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 	hasInterveningFinItem  func(itemKey queue.ItemKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)
 	hasInterveningFinScope func(key coldPendingFinScopeKey, afterEpoch, beforeEpoch uint64, aborted []EpochRange) (bool, error)

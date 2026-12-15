@@ -283,7 +283,7 @@ func (c *MemCoordinator) LatestReports() map[string]NodeReportState {
 	return c.leases.LatestReports()
 }
 
-// IsLeader reports whether this coordinator instance currently holds leadership.
+// IsLeader reports whether this coordinator instance currently is the leader.
 func (c *MemCoordinator) IsLeader() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -160,10 +160,8 @@ var clusterFileWALMethodAllowlist = map[string]fileWALMethodAllowlist{
 	},
 }
 
-// TestWALLifecycleGuard enforces Plan 2.11: once KV and Queue are migrated onto
-// shard.Runtime, zero non-test files in kvstore, queue, or any non-allowlisted
-// cluster/*.go file may reference WAL write/commit/control mutations or any
-// method on *wal.NodeWALCoordinator directly.
+// TestWALLifecycleGuard checks that only the shard runtime and the listed
+// cluster files can change the WAL or call wal.NodeWALCoordinator directly.
 func TestWALLifecycleGuard(t *testing.T) {
 	// Verify every allowlisted cluster file actually exists so stale exemptions
 	// cannot silently accumulate.

@@ -492,7 +492,7 @@ func TestPrimaryRebalanceSafetyGatesPreserved(t *testing.T) {
 			}
 		}
 
-		// Phase 1: h0 Degraded -> zero transfers.
+		// h0 Degraded -> zero transfers.
 		_, err := coord.Propose(ctx, cluster.Command{
 			Type:     cluster.CmdSetNodeDegraded,
 			NodeID:   "h0",
@@ -506,7 +506,7 @@ func TestPrimaryRebalanceSafetyGatesPreserved(t *testing.T) {
 		}
 		require.Empty(t, targets, "must not transfer onto Degraded node")
 
-		// Phase 2: h0 un-degraded but Draining -> zero transfers.
+		// h0 un-degraded but Draining -> zero transfers.
 		_, err = coord.Propose(ctx, cluster.Command{
 			Type:     cluster.CmdSetNodeDegraded,
 			NodeID:   "h0",
@@ -521,7 +521,7 @@ func TestPrimaryRebalanceSafetyGatesPreserved(t *testing.T) {
 		}
 		require.Empty(t, targets, "must not transfer onto Draining node")
 
-		// Phase 3: h0 not draining, but re-registered with a new BootID while its
+		// h0 not draining, but re-registered with a new BootID while its
 		// reports still carry the old BootID -> zero transfers.
 		_, err = coord.Propose(ctx, cluster.Command{
 			Type:   cluster.CmdSetNodeDegraded,
@@ -545,7 +545,7 @@ func TestPrimaryRebalanceSafetyGatesPreserved(t *testing.T) {
 		}
 		require.Empty(t, targets, "must not transfer onto node with stale BootID")
 
-		// Phase 4: h0 healthy and boot-current -> converges cleanly to 4/4/4.
+		// h0 healthy and boot-current -> converges cleanly to 4/4/4.
 		for range 20 {
 			clk.Advance(time.Second)
 			reportWithH0Boot("bh0-v2")

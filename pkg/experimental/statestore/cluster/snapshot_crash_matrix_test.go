@@ -36,13 +36,13 @@ import (
 )
 
 // ============================================================================
-// Stage 1.5: Unified Snapshot Crash Matrix over all 7 engine factories
+// unified Snapshot Crash Matrix over all 7 engine factories
 // ============================================================================
 
 var (
-	errStage3ReadBlockedDuringWipe = errors.New("concurrent read blocked across WipeForInstall instead of failing fast with transient error")
-	errStage3ReadAllowedDuringWipe = errors.New("read succeeded during active wipe instead of failing fast with transient error")
-	errStage3RunColdLoadLivelock   = errors.New("run LoadItemsByID livelocked retrying ErrInvalidColdLoc after WipeForInstall")
+	errReadBlockedDuringWipe = errors.New("concurrent read blocked across WipeForInstall instead of failing fast with transient error")
+	errReadAllowedDuringWipe = errors.New("read succeeded during active wipe instead of failing fast with transient error")
+	errRunColdLoadLivelock   = errors.New("run LoadItemsByID livelocked retrying ErrInvalidColdLoc after WipeForInstall")
 )
 
 var errMatrixSimulatedCrash = errors.New("snapshot matrix: simulated power-loss crash")
@@ -333,7 +333,7 @@ type snapMatrixNodeOpts struct {
 	queueForceEvict bool // use MaxKHot=1, MinKHot=1 so items spill into ColdIndex
 }
 
-// snapMatrixNode holds one replica's WAL, storage filesystems, and opened
+// snapMatrixNode contains one replica's WAL, storage filesystems, and opened
 // shard store, supporting deterministic writes, reads, snapshot pin/install,
 // abrupt power-loss crash, and reopen across all 7 engine factories.
 type snapMatrixNode struct {
@@ -2224,7 +2224,7 @@ func runMatrixScenario3SenderConcurrency(t *testing.T, f snapMatrixFactory, seed
 			require.NoError(t, cl.primaryNode.write(ctx, i))
 		}
 
-		// Start and hold a live pinned catch-up session so every concurrent
+		// start and keep a live pinned catch-up session so every concurrent
 		// operation (writes, checkpoint/reclaim, chunk read, and demotion)
 		// is deterministically synchronized while ActiveCatchupSessions() > 0.
 		startResp := cl.primaryRep.HandleCatchupStart(ctx, CatchupStartReqMsg{
@@ -2384,7 +2384,7 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 	require.NoError(t, err)
 	// Write in two flushed batches so Pebble snapshots contain at least two SSTs
 	// (an older user-key SST and a newer metadata SST). Flipping a data-block bit
-	// in the older SST tests Stage 3.5 per-file manifest checksums without hitting
+	// in the older SST tests per-file manifest checksums without hitting
 	// Pebble's default DataCorruption Fatalf/os.Exit during openDB meta reads.
 	for i := range 3 {
 		require.NoError(t, sender.write(ctx, i))
@@ -2412,13 +2412,8 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 
 	flipped := false
 	{
-		// For Pebble checkpoints (idem_pebble, kv_pebble, queue_pebble_cold),
-		// flip 1 bit in a numeric option value inside OPTIONS-* (e.g., after
-		// "bytes_per_sync=" — toggling '0'<->'1', '8'<->'9' keeps valid INI syntax).
-		// Before Stage 3.5 per-file manifest checksums, FinalizeSnapshotFile and
-		// pebble.Open silently accept it without triggering Pebble's default
-		// DataCorruption Fatalf/os.Exit during background compaction; once Stage 3.5
-		// lands, per-file checksum verification at FinalizeSnapshotFile rejects it.
+		// change one digit in OPTIONS-* so Pebble can still parse the file.
+		// FinalizeSnapshotFile must detect the change from the manifest checksum.
 		targetIdx := -1
 		flipPos := -1
 		for i, fp := range corrupt.files {
@@ -2475,7 +2470,7 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 
 	installErr := recv.installCapturedSnapshot(corrupt, 0)
 
-	// Stage 3.5: EVERY factory must reject the flipped payload bit via
+	// EVERY factory must reject the flipped payload bit via
 	// per-file Castagnoli CRC32C verification at FinalizeSnapshotFile BEFORE
 	// ResetFromSnapshot!
 	require.Error(t, installErr, "factory %s must reject bit-flipped snapshot file at FinalizeSnapshotFile", f.id)
@@ -2988,7 +2983,7 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 }
 
 // ============================================================================
-// Scenario 10: Concurrent reads during WipeForInstall (Stage 3.1b)
+// scenario 10: Concurrent reads during WipeForInstall
 // ============================================================================
 
 func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFactory, seed uint64) {
@@ -3069,12 +3064,8 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		t.Fatal("timed out waiting for WipeForInstall to enter disk wipe")
 	}
 
-	// Issue a concurrent read while WipeForInstall is paused mid-wipe.
-	// Note for run engine: LoadItemsByID on a TierCold run spins forever retrying
-	// cold.ErrInvalidColdLoc after e.cold.Wipe() leaves stale TierCold entries in
-	// e.index (deadlocking Close() on lifecycleMu.LockAll() until Stage 3.1b adds
-	// a fast-fail installing/needsCatchup guard on run reads). Use RecordExists
-	// here so we observe the Stage 3.1b blocking behavior without hanging Close().
+	// use RecordExists during the wipe.  retrying a stale cold location
+	// in LoadItemsByID can block Close on lifecycleMu.
 	type readResult struct {
 		found bool
 		err   error
@@ -3108,7 +3099,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 	case res := <-readDone:
 		close(releaseWipe)
 		if res.err == nil {
-			fastFailErr = fmt.Errorf("%w (found=%v)", errStage3ReadAllowedDuringWipe, res.found)
+			fastFailErr = fmt.Errorf("%w (found=%v)", errReadAllowedDuringWipe, res.found)
 		} else if !errors.Is(res.err, engine.ErrFenced) {
 			fastFailErr = fmt.Errorf("read during wipe returned an unexpected error: %w", res.err)
 		}
@@ -3121,7 +3112,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		case <-time.After(5 * time.Second):
 			t.Fatal("DEADLOCK: concurrent read did not unblock after WipeForInstall completed")
 		}
-		fastFailErr = errStage3ReadBlockedDuringWipe
+		fastFailErr = errReadBlockedDuringWipe
 	}
 
 	select {
@@ -3301,7 +3292,7 @@ func TestSnapshotCrashMatrixRunLoadItemsByIDLivelockHelper(t *testing.T) {
 }
 
 // probeRunLoadItemsByIDLivelockInSubprocess runs the helper and returns
-// errStage3RunColdLoadLivelock only when the helper counted the retry loop.
+// errRunColdLoadLivelock only when the helper counted the retry loop.
 // a slow child, a blocked call or a crash returns a different error.
 func probeRunLoadItemsByIDLivelockInSubprocess(t *testing.T) error {
 	t.Helper()
@@ -3357,7 +3348,7 @@ func probeRunLoadItemsByIDLivelockInSubprocess(t *testing.T) error {
 				}
 			case strings.HasPrefix(line, loadLivelocked):
 				_ = kill()
-				return fmt.Errorf("%w (%s)", errStage3RunColdLoadLivelock, line)
+				return fmt.Errorf("%w (%s)", errRunColdLoadLivelock, line)
 			case strings.HasPrefix(line, loadStalled):
 				return failed("with LoadItemsByID blocked and not looping", kill())
 			}

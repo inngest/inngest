@@ -1,11 +1,9 @@
 ---------------------------- MODULE RunPipeline ----------------------------
 (*
- * Stage 5.5 Run shard pipeline on the shared shard runtime LSN vocabulary
+ * Run shard pipeline on the shared shard runtime LSN vocabulary
  * (ShardLSN.tla).
  *
- * Replaces EnginePipeline.tla (which combined runs, obsolete finalization
- * claims, and already-migrated idempotency).  Models Runs moving onto
- * shard.Runtime under Path B:
+ * the run primary changes the index before commit.  followers wait for commit.
  *   - Shared runtime controls (N4-N14, follower ListStaging, fatal shard
  *     health latch vs shared-WAL halt latch).
  *   - Two tracked runs (Runs == {1, 2}): Run 1 exercises the full lifecycle
@@ -13,12 +11,11 @@
  *     deletes), while Run 2 enables concurrent multi-run state inside a fuzzy
  *     snapshot cut (e.g., Run 1 installed cold above snapLSN while Run 2 is
  *     applied/flushed inside cutFile.maxFlushed).
- *   - Explicit Path B Primary Pre-Commit Exception: on the primary
- *     (~replicaOnly), StageCreate / StageUpdate / StageMigrate / StageDelete
+ *   - on the primary (~replicaOnly), StageCreate / StageUpdate / StageMigrate / StageDelete
  *     mutate the in-memory run index immediately (recording inFlight,
  *     firstUnflushed, coldDelAwait), advancing primary A <= S while
  *     preserving K <= P <= C <= D <= S, K <= A, and NoUncommittedRead via
- *     Stage 0.7 commit waits (inFlight <= C).
+ *     commit waits (inFlight <= C).
  *   - On followers (replicaOnly), FollowerAppend stages into ListStaging
  *     without mutating the run index (A_follower <= C strictly), and
  *     FollowerApplyCommitted applies the committed prefix.
@@ -309,8 +306,8 @@ Init ==
   /\ installedLog = <<>>
 
 -----------------------------------------------------------------------------
-\* Primary Path B pre-commit mutations (apply-before-commit exception: A <= S,
-\* protected from uncommitted reads by inFlight <= C Stage 0.7 commit waits).
+\* Primary pre-commit mutations (apply-before-commit exception: A <= S,
+\* protected from uncommitted reads by inFlight <= C commit waits).
 \* Canonical creation order: Run 2 is created only once Len(wal) >= 1 (after
 \* Run 1 has started), avoiding trivial 1 <-> 2 symmetry while preserving
 \* multi-run interleavings inside fuzzy snapshot cuts.
@@ -920,7 +917,7 @@ RecoveryColdLSN(w) ==
 
 \* Crash and restart aligned with Go shard.Runtime.recoverOnOpen + ListStaging:
 \* computes durable coverage purely from durable disk state (never volatile K),
-\* replays committed prefix 1..initC into run, and holds uncommitted tail
+\* replays committed prefix 1..initC into run, and keeps the uncommitted tail
 \* (initC, Len(w)] in staging regardless of role.  w is the WAL that the
 \* restart finds on disk.
 CrashRecoverWith(w) ==
@@ -1410,7 +1407,7 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* Invariants.
 
-\* 1. Shared shard runtime LSN ordering from ShardLSN.tla with Path B's named
+\* 1. Shared shard runtime LSN ordering from ShardLSN.tla with the primary
 \*    primary pre-commit exception (replicaOnly => A <= C; ~replicaOnly => A <= S).
 RunLSNOrderInv ==
   (~mustCatchup /\ ~needsCatchup /\ quarPhase = "none" /\ truncTarget = -1 /\ installState.phase = "idle") =>
@@ -1488,7 +1485,7 @@ SnapshotEqualsCommittedPrefix ==
             /\ SubSeq(snap.log, 1, Len(wal)) = wal
        ELSE SubSeq(wal, 1, Len(snap.log)) = snap.log
 
-\* 7. Stage 0.7 commit waits: an unfenced primary read (inFlight <= commitLSN)
+\* 7. commit waits: an unfenced primary read (inFlight <= commitLSN)
 \*    never observes uncommitted state; a follower read sees committed state
 \*    only (matching installedLog for installed fuzzy cold runs ahead of A).
 NoUncommittedRead ==
@@ -1518,7 +1515,7 @@ SnapshotWALPinRespected ==
 
 \* 10. N13: Go VerifyCut contract (no corrupt/unsealed cold blocks, snapLSN = 0
 \*     has no cold data or flushed LSN, LiveRuns > 0 => coldMaxFlushedLSN > 0)
-\*     must hold before AppendInstallReset and in durable installed cold state.
+\*     must be true before AppendInstallReset and in durable installed cold state.
 InstallCutVerifiedBeforeReset ==
   /\ ~coldCorrupt
   /\ (\A r \in Runs : coldRun[r].present => coldRun[r].lsn > 0 /\ coldMaxLSN >= coldRun[r].lsn)

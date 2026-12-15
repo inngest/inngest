@@ -52,7 +52,7 @@ func (c *transferTestCoord) Table() *cluster.Table {
 }
 
 // newTransferPair starts a primary P and a follower F for shard 1.  P has
-// confirmed its term barrier, holds a lease and has one committed run.
+// confirmed its term barrier, has a lease and has one committed run.
 func newTransferPair(t *testing.T, seed uint64) (*sim.SimClock, *transferTestCoord, *testReplicaNode, *testReplicaNode, cluster.ShardRow) {
 	t.Helper()
 	ctx := context.Background()

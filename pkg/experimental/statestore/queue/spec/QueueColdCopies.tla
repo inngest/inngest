@@ -4,7 +4,7 @@
  * leaf-locked tombstones + coldSuperseded, and MVCC-epoch ColdIndex.
  *
  * Architecture modeled (Commit 4/5):
- *   1. DRAM groupJobTracker holds Hot/L0/InProg items ONLY; cold items are NOT
+ *   1. DRAM groupJobTracker contains Hot/L0/InProg items ONLY; cold items are NOT
  *      in the DRAM tracker (coldLive and DecrementBlockLiveItems do not exist).
  *   2. Cold copy liveness is determined solely by tombstones + coldSuperseded
  *      (copy.MutLSN <= sup[i] => dead / lazy-skip).

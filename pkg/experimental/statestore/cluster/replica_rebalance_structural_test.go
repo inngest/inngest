@@ -1220,7 +1220,7 @@ func TestReplicaRebalanceBlockedPrimaryMoveAborts(t *testing.T) {
 }
 
 // TestRegisterReplicaMovePreventsFallbackEviction verifies that when an admin
-// MoveShard adds a replica onto a node that already holds more shards than the
+// MoveShard adds a replica onto a node that already hosts more shards than the
 // minimum-count peer, registering the move on the leader Controller stops
 // rebalanceReplicas from mistaking the catching-up target for an already-shrunk
 // excess replica and removing it mid-catchup.

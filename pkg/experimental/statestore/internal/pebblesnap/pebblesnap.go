@@ -407,7 +407,7 @@ func (m *Manager) WipeLocal() error {
 // BeginPin creates a hard-linked Pebble checkpoint directory using
 // checkpointFn(ckptDir) without reading or checksumming any files, registers
 // pinID in pendingPins so CleanupLeftoverCheckpoints protects it, and returns
-// immediately. Callers holding engine/reclaim locks should invoke BeginPin
+// immediately.  callers with engine/reclaim locks should invoke BeginPin
 // under lock, release their locks, and then invoke FinishPin(pinID) off-lock
 // (or AbortPendingPin(pinID) if an intervening error occurs).
 func (m *Manager) BeginPin(checkpointFn func(destDir string) error) (uint64, error) {

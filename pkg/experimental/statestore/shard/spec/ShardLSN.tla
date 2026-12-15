@@ -93,7 +93,7 @@ InitialRecoveryCommit(walCommit, P, K, R, D) ==
         m2     == MaxLSN(K, rBound)
     IN  MinLSN(MaxLSN(m1, m2), D)
 
-\* Recovery initial reclaim floor formula (Decision 2, matches InitialFloor in
+\* Recovery initial reclaim floor formula (matches InitialFloor in
 \* shard/watermarks.go):
 \*   R > 0 -> R
 \*   R = 0 -> K + 1

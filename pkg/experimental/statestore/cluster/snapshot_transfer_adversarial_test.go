@@ -20,9 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var stage3CRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+var snapshotTestCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
 
-func stage3HasInstallMarker(t *testing.T, n *snapMatrixNode) bool {
+func snapshotTestHasInstallMarker(t *testing.T, n *snapMatrixNode) bool {
 	t.Helper()
 	switch n.factory.id {
 	case snapFactoryRun, snapFactoryIdemMem, snapFactoryKVMem:
@@ -47,7 +47,7 @@ func stage3HasInstallMarker(t *testing.T, n *snapMatrixNode) bool {
 	}
 }
 
-func stage3ReclaimWAL(t *testing.T, n *snapMatrixNode) (int, error) {
+func snapshotTestReclaimWAL(t *testing.T, n *snapMatrixNode) (int, error) {
 	t.Helper()
 	var err error
 	switch n.factory.id {
@@ -68,7 +68,7 @@ func stage3ReclaimWAL(t *testing.T, n *snapMatrixNode) (int, error) {
 	return n.walCoord.Reclaim(0)
 }
 
-func stage3AssertStagedFileRemoved(t *testing.T, n *snapMatrixNode, family SnapshotFileFamily, name string) {
+func snapshotTestAssertStagedFileRemoved(t *testing.T, n *snapMatrixNode, family SnapshotFileFamily, name string) {
 	t.Helper()
 	switch n.factory.id {
 	case snapFactoryRun:
@@ -96,7 +96,7 @@ func stage3AssertStagedFileRemoved(t *testing.T, n *snapMatrixNode, family Snaps
 	}
 }
 
-func stage3ReadPinnedFile(t *testing.T, snap FileSnapshotStore, pinID uint64, sf SnapshotFile) ([]byte, error) {
+func snapshotTestReadPinnedFile(t *testing.T, snap FileSnapshotStore, pinID uint64, sf SnapshotFile) ([]byte, error) {
 	t.Helper()
 	if sf.Size == 0 {
 		return nil, nil
@@ -119,7 +119,6 @@ func stage3ReadPinnedFile(t *testing.T, snap FileSnapshotStore, pinID uint64, sf
 	return out, nil
 }
 
-// TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset verifies Stage 3.5/3.8:
 //  1. Every pinned non-empty snapshot file carries an exact Castagnoli CRC32C checksum.
 //  2. Flipping a single bit in a transferred chunk causes FinalizeSnapshotFile to fail
 //     STRICTLY BEFORE ResetFromSnapshot across all 7 engine factories (run, idem mem/pebble,
@@ -128,7 +127,7 @@ func stage3ReadPinnedFile(t *testing.T, snap FileSnapshotStore, pinID uint64, sf
 //     on disk, NeedsCatchup() == true, and a subsequent clean retry succeeds completely.
 //  4. End-to-end wire catchup over CatchupStartRespMsg + MsgCatchupBlockChunkResp catches
 //     in-flight chunk bit corruption via the manifest checksum before ResetFromSnapshot.
-func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
+func TestSnapshotCorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 	t.Run("DirectFinalizeAll7Factories", func(t *testing.T) {
 		for idx, f := range allSnapMatrixFactories {
 			t.Run(string(f.id), func(t *testing.T) {
@@ -155,7 +154,7 @@ func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 				// Every non-empty file must expose its exact Castagnoli CRC32C.
 				targetIdx := -1
 				for i, fp := range snap.files {
-					wantCRC := crc32.Checksum(fp.data, stage3CRC32CTable)
+					wantCRC := crc32.Checksum(fp.data, snapshotTestCRC32CTable)
 					require.Equal(t, wantCRC, fp.file.Checksum, "file %s checksum mismatch", fp.file.Name)
 					if len(fp.data) > 0 && targetIdx == -1 {
 						targetIdx = i
@@ -173,7 +172,7 @@ func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 
 				require.NoError(t, recv.snap.WipeForInstall())
 				require.True(t, recv.needsCatchup())
-				require.True(t, stage3HasInstallMarker(t, recv))
+				require.True(t, snapshotTestHasInstallMarker(t, recv))
 
 				corruptFile := snap.files[targetIdx]
 				corruptData := bytes.Clone(corruptFile.data)
@@ -182,22 +181,22 @@ func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(corruptFile.file.Family, corruptFile.file.Name, 0, corruptData))
 				finErr := recv.snap.FinalizeSnapshotFile(corruptFile.file.Family, corruptFile.file.Name, corruptFile.file.Checksum)
 				require.Error(t, finErr, "FinalizeSnapshotFile must reject corrupted chunk via CRC32C")
-				stage3AssertStagedFileRemoved(t, recv, corruptFile.file.Family, corruptFile.file.Name)
+				snapshotTestAssertStagedFileRemoved(t, recv, corruptFile.file.Family, corruptFile.file.Name)
 
-				// Marker, NeedsCatchup, and absence of RecShardReset must hold BEFORE ResetFromSnapshot.
+				// marker, NeedsCatchup, and absence of RecShardReset must be verified before ResetFromSnapshot.
 				_, hasReset := recv.wal.ShardResetAnchor(recv.opts.shardID)
 				require.False(t, hasReset, "RecShardReset must never be appended after FinalizeSnapshotFile failure")
-				require.True(t, stage3HasInstallMarker(t, recv), "install marker must stay durable on disk")
+				require.True(t, snapshotTestHasInstallMarker(t, recv), "install marker must stay durable on disk")
 				require.True(t, recv.needsCatchup(), "NeedsCatchup must remain true")
 
 				recv.snap.AbortSnapshotInstall()
-				require.True(t, stage3HasInstallMarker(t, recv), "install marker must survive AbortSnapshotInstall")
+				require.True(t, snapshotTestHasInstallMarker(t, recv), "install marker must survive AbortSnapshotInstall")
 				require.True(t, recv.needsCatchup())
 
 				// Retry with clean snapshot must succeed and restore exact sender data.
 				require.NoError(t, recv.installCapturedSnapshot(snap, 0))
 				require.False(t, recv.needsCatchup())
-				require.False(t, stage3HasInstallMarker(t, recv))
+				require.False(t, snapshotTestHasInstallMarker(t, recv))
 				recv.store.Unfence(snap.term)
 				recv.verifyCommittedPrefix(t, ctx, numItems)
 			})
@@ -242,7 +241,7 @@ func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 				require.True(t, corruptedOnce.Load(), "interceptor must have flipped a bit in a wire chunk")
 				require.Error(t, catchupErr, "wire chunk bit-flip must fail catchup via manifest CRC32C")
 				require.True(t, cl.followerNode.needsCatchup(), "follower must remain NeedsCatchup after corrupt wire chunk")
-				require.True(t, stage3HasInstallMarker(t, cl.followerNode), "install marker must stay on disk")
+				require.True(t, snapshotTestHasInstallMarker(t, cl.followerNode), "install marker must stay on disk")
 
 				row, _ := cl.coord.Table().Shard(cl.shardID)
 				require.False(t, slices.Contains(row.InSync, cl.followerID), "corrupted follower must not enter InSync")
@@ -251,20 +250,19 @@ func TestSnapshotStage3_CorruptedChunkFailsAtFinalizeBeforeReset(t *testing.T) {
 				corruptEnabled.Store(false)
 				require.NoError(t, cl.followerRep.RunFullCatchup(ctx, cl.primaryAddr, sim.NewSimFS(sim.NewRand(seed+901))))
 				require.False(t, cl.followerNode.needsCatchup())
-				require.False(t, stage3HasInstallMarker(t, cl.followerNode))
+				require.False(t, snapshotTestHasInstallMarker(t, cl.followerNode))
 				cl.followerNode.verifyCommittedPrefix(t, ctx, numItems)
 			})
 		}
 	})
 }
 
-// TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation verifies Stage 3.4/3.8:
 //  1. Overlapping pins (pinID 1 vs pinID 2) receive distinct pinIDs and return strictly
 //     their own snapshot cut bytes via ReadSnapshotChunkForPin.
 //  2. Releasing pinID 1 does NOT break reads from active pinID 2.
 //  3. Reading from released pinID 1 fails immediately (never falls back to pinID 2).
-//  4. Installing from active pinID 2 after pinID 1 is released restores wave 2 cleanly.
-func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
+//  4. Installing from active pinID 2 after pinID 1 is released restores batch 2 cleanly.
+func TestSnapshotOverlappingPinsStrictPinIDIsolation(t *testing.T) {
 	for idx, f := range allSnapMatrixFactories {
 		t.Run(string(f.id), func(t *testing.T) {
 			ctx := context.Background()
@@ -279,7 +277,7 @@ func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
 			})
 			defer primary.closeHandles()
 
-			// Wave 1: items 0..2.
+			// items 0..2.
 			for i := range 3 {
 				require.NoError(t, primary.seedWrite(ctx, i))
 			}
@@ -296,13 +294,13 @@ func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
 			// Capture baseline bytes for every file in pinID 1.
 			pin1Ref := make(map[string][]byte, len(files1))
 			for _, sf := range files1 {
-				data, rErr := stage3ReadPinnedFile(t, primary.snap, pinID1, sf)
+				data, rErr := snapshotTestReadPinnedFile(t, primary.snap, pinID1, sf)
 				require.NoError(t, rErr)
-				require.Equal(t, sf.Checksum, crc32.Checksum(data, stage3CRC32CTable))
+				require.Equal(t, sf.Checksum, crc32.Checksum(data, snapshotTestCRC32CTable))
 				pin1Ref[sf.Name] = data
 			}
 
-			// Wave 2: items 3..7 while pinID 1 is STILL ACTIVE.
+			// items 3..7 while pinID 1 is STILL ACTIVE.
 			for i := 3; i < 8; i++ {
 				require.NoError(t, primary.seedWrite(ctx, i))
 			}
@@ -320,7 +318,7 @@ func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
 
 			// Re-read EVERY file from pinID 1 while pinID 2 is open: bytes MUST stay bit-identical.
 			for _, sf := range files1 {
-				got, rErr := stage3ReadPinnedFile(t, primary.snap, pinID1, sf)
+				got, rErr := snapshotTestReadPinnedFile(t, primary.snap, pinID1, sf)
 				require.NoError(t, rErr)
 				require.Equal(t, pin1Ref[sf.Name], got, "pinID 1 file %s mutated while pinID 2 active", sf.Name)
 			}
@@ -347,9 +345,9 @@ func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
 
 			payloads2 := make([]snapFilePayload, 0, len(files2))
 			for _, sf := range files2 {
-				data, rErr := stage3ReadPinnedFile(t, primary.snap, pinID2, sf)
+				data, rErr := snapshotTestReadPinnedFile(t, primary.snap, pinID2, sf)
 				require.NoError(t, rErr)
-				require.Equal(t, sf.Checksum, crc32.Checksum(data, stage3CRC32CTable))
+				require.Equal(t, sf.Checksum, crc32.Checksum(data, snapshotTestCRC32CTable))
 				payloads2 = append(payloads2, snapFilePayload{file: sf, data: data})
 			}
 
@@ -385,13 +383,12 @@ func TestSnapshotStage3_OverlappingPinsStrictPinIDIsolation(t *testing.T) {
 	}
 }
 
-// TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend verifies Stage 3.5/3.8:
 //  1. Pinning a snapshot via PinSnapshotWithHandle pins the WAL at actualSnapLSN+1 so
 //     concurrent ReclaimWAL() + NodeWALCoordinator.Reclaim(0) CANNOT drop WAL records
 //     above actualSnapLSN even after newer writes flush and seal WAL segments.
 //  2. Releasing the pin (both direct unpin and CatchupDoneReq{Abort: true} on a live
 //     Replica catchup session) allows subsequent ReclaimWAL() to advance and reclaim.
-func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
+func TestSnapshotWALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 	t.Run("DirectPinAndUnpinAll7Factories", func(t *testing.T) {
 		for idx, f := range allSnapMatrixFactories {
 			t.Run(string(f.id), func(t *testing.T) {
@@ -431,7 +428,7 @@ func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 				require.Greater(t, durableAfterBatch2, actualSnapLSN)
 
 				// Trigger WAL reclamation while snapshot pin is active.
-				_, err = stage3ReclaimWAL(t, node)
+				_, err = snapshotTestReclaimWAL(t, node)
 				require.NoError(t, err)
 
 				// EffectiveSafeLSN MUST be clamped at or below actualSnapLSN+1.
@@ -454,7 +451,7 @@ func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 				unpin()
 				require.NoError(t, node.flushAndCheckpoint(ctx))
 				require.NoError(t, node.wal.SealActiveSegment())
-				reclaimed, err := stage3ReclaimWAL(t, node)
+				reclaimed, err := snapshotTestReclaimWAL(t, node)
 				require.NoError(t, err)
 
 				safeAfterUnpin, registered := node.walCoord.EffectiveSafeLSN(node.opts.shardID)
@@ -501,7 +498,7 @@ func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 				}
 				require.NoError(t, cl.primaryNode.flushAndCheckpoint(ctx))
 				require.NoError(t, cl.primaryNode.wal.SealActiveSegment())
-				_, err := stage3ReclaimWAL(t, cl.primaryNode)
+				_, err := snapshotTestReclaimWAL(t, cl.primaryNode)
 				require.NoError(t, err)
 
 				safePinned, ok := cl.primaryNode.walCoord.EffectiveSafeLSN(cl.shardID)
@@ -521,7 +518,7 @@ func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 
 				require.NoError(t, cl.primaryNode.flushAndCheckpoint(ctx))
 				require.NoError(t, cl.primaryNode.wal.SealActiveSegment())
-				_, err = stage3ReclaimWAL(t, cl.primaryNode)
+				_, err = snapshotTestReclaimWAL(t, cl.primaryNode)
 				require.NoError(t, err)
 
 				safeAfterAbort, ok := cl.primaryNode.walCoord.EffectiveSafeLSN(cl.shardID)
@@ -533,14 +530,13 @@ func TestSnapshotStage3_WALPinProtectsTailDuringSnapshotSend(t *testing.T) {
 	})
 }
 
-// TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval verifies Stage 3.5/3.8:
 //  1. ResetFromSnapshot(term, snapLSN > 0, prefixHash == 0) is rejected with
 //     wal.ErrPrefixHashMismatch STRICTLY BEFORE RecShardReset or install-marker removal
 //     across all 7 engine factories.
 //  2. For Idem (mem + pebble), a non-zero mismatched PrefixHash against the snapshot
 //     header is also rejected with wal.ErrPrefixHashMismatch before RecShardReset.
 //  3. After abort + clean retry with the real PrefixHash, install succeeds completely.
-func TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing.T) {
+func TestSnapshotPrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing.T) {
 	for idx, f := range allSnapMatrixFactories {
 		t.Run(string(f.id), func(t *testing.T) {
 			ctx := context.Background()
@@ -588,7 +584,7 @@ func TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing
 			require.ErrorIs(t, zeroErr, wal.ErrPrefixHashMismatch)
 			_, hasReset := recv.wal.ShardResetAnchor(recv.opts.shardID)
 			require.False(t, hasReset, "RecShardReset must not be written when PrefixHash == 0")
-			require.True(t, stage3HasInstallMarker(t, recv), "install marker must stay on disk")
+			require.True(t, snapshotTestHasInstallMarker(t, recv), "install marker must stay on disk")
 			require.True(t, recv.needsCatchup(), "NeedsCatchup must stay true")
 			recv.snap.AbortSnapshotInstall()
 
@@ -600,7 +596,7 @@ func TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing
 				require.ErrorIs(t, mismatchErr, wal.ErrPrefixHashMismatch)
 				_, hasReset = recv.wal.ShardResetAnchor(recv.opts.shardID)
 				require.False(t, hasReset, "RecShardReset must not be written on PrefixHash mismatch")
-				require.True(t, stage3HasInstallMarker(t, recv), "install marker must stay on disk")
+				require.True(t, snapshotTestHasInstallMarker(t, recv), "install marker must stay on disk")
 				require.True(t, recv.needsCatchup(), "NeedsCatchup must stay true")
 				recv.snap.AbortSnapshotInstall()
 			}
@@ -608,7 +604,7 @@ func TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing
 			// 3. Clean install with the true PrefixHash succeeds and restores exact data.
 			require.NoError(t, recv.installCapturedSnapshot(snap, 0))
 			require.False(t, recv.needsCatchup())
-			require.False(t, stage3HasInstallMarker(t, recv))
+			require.False(t, snapshotTestHasInstallMarker(t, recv))
 			anc, hasReset := recv.wal.ShardResetAnchor(recv.opts.shardID)
 			require.True(t, hasReset)
 			require.Equal(t, snap.snapLSN, anc.LSN)
@@ -619,11 +615,10 @@ func TestSnapshotStage3_PrefixHashRejectedBeforeResetAndMarkerRemoval(t *testing
 	}
 }
 
-// TestSnapshotStage3_ZeroChecksumRejectedOnNonEmptyFile verifies P0 #1:
 // passing expectedChecksum == 0 to FinalizeSnapshotFile MUST NEVER skip CRC32C
 // verification on non-empty files across KV (mem/pebble), Queue (mem/pebble,
 // both Block and Aux), and Run, and MUST remove the corrupt file from disk/staging.
-func TestSnapshotStage3_ZeroChecksumRejectedOnNonEmptyFile(t *testing.T) {
+func TestSnapshotZeroChecksumRejectedOnNonEmptyFile(t *testing.T) {
 	factories := []snapMatrixFactory{}
 	for _, f := range allSnapMatrixFactories {
 		switch f.id {
@@ -673,7 +668,7 @@ func TestSnapshotStage3_ZeroChecksumRejectedOnNonEmptyFile(t *testing.T) {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(fp.file.Family, fp.file.Name, 0, fp.data))
 				err := recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, 0)
 				require.Error(t, err, "expectedChecksum==0 must fail on non-empty %v file %q", fp.file.Family, fp.file.Name)
-				stage3AssertStagedFileRemoved(t, recv, fp.file.Family, fp.file.Name)
+				snapshotTestAssertStagedFileRemoved(t, recv, fp.file.Family, fp.file.Name)
 			}
 			require.True(t, testedFamilies[SnapshotFamilyBlock], "must have tested SnapshotFamilyBlock")
 			if f.id == snapFactoryQueueMem || f.id == snapFactoryQueuePeb {
@@ -685,11 +680,11 @@ func TestSnapshotStage3_ZeroChecksumRejectedOnNonEmptyFile(t *testing.T) {
 	}
 }
 
-// TestSnapshotStage3_CorruptAuxFileRejectedDirectAndWire verifies that
+// TestSnapshotCorruptAuxFileRejectedDirectAndWire verifies that
 // corrupting a SnapshotFamilyAux file is caught at FinalizeSnapshotFile (direct)
 // and over MsgCatchupAuxChunkReq/Resp (wire) strictly before ResetFromSnapshot,
 // deleting the corrupt file from staging and allowing clean retry.
-func TestSnapshotStage3_CorruptAuxFileRejectedDirectAndWire(t *testing.T) {
+func TestSnapshotCorruptAuxFileRejectedDirectAndWire(t *testing.T) {
 	queueFactories := []snapMatrixFactory{}
 	for _, f := range allSnapMatrixFactories {
 		if f.id == snapFactoryQueueMem || f.id == snapFactoryQueuePeb {
@@ -745,17 +740,17 @@ func TestSnapshotStage3_CorruptAuxFileRejectedDirectAndWire(t *testing.T) {
 				require.NoError(t, recv.snap.WriteSnapshotChunk(SnapshotFamilyAux, auxFile.file.Name, 0, corruptData))
 				err := recv.snap.FinalizeSnapshotFile(SnapshotFamilyAux, auxFile.file.Name, auxFile.file.Checksum)
 				require.Error(t, err, "FinalizeSnapshotFile must reject corrupted Aux file")
-				stage3AssertStagedFileRemoved(t, recv, SnapshotFamilyAux, auxFile.file.Name)
+				snapshotTestAssertStagedFileRemoved(t, recv, SnapshotFamilyAux, auxFile.file.Name)
 
 				_, hasReset := recv.wal.ShardResetAnchor(recv.opts.shardID)
 				require.False(t, hasReset)
-				require.True(t, stage3HasInstallMarker(t, recv))
+				require.True(t, snapshotTestHasInstallMarker(t, recv))
 				require.True(t, recv.needsCatchup())
 				recv.snap.AbortSnapshotInstall()
 
 				require.NoError(t, recv.installCapturedSnapshot(snap, 0))
 				require.False(t, recv.needsCatchup())
-				require.False(t, stage3HasInstallMarker(t, recv))
+				require.False(t, snapshotTestHasInstallMarker(t, recv))
 				recv.store.Unfence(snap.term)
 				recv.verifyCommittedPrefix(t, ctx, numItems)
 			})
@@ -800,7 +795,7 @@ func TestSnapshotStage3_CorruptAuxFileRejectedDirectAndWire(t *testing.T) {
 				require.True(t, corruptedAuxOnce.Load(), "interceptor must have corrupted a wire Aux chunk")
 				require.Error(t, catchupErr, "wire Aux chunk bit-flip must fail catchup via manifest CRC32C")
 				require.True(t, cl.followerNode.needsCatchup())
-				require.True(t, stage3HasInstallMarker(t, cl.followerNode))
+				require.True(t, snapshotTestHasInstallMarker(t, cl.followerNode))
 
 				row, _ := cl.coord.Table().Shard(cl.shardID)
 				require.False(t, slices.Contains(row.InSync, cl.followerID))
@@ -808,7 +803,7 @@ func TestSnapshotStage3_CorruptAuxFileRejectedDirectAndWire(t *testing.T) {
 				corruptEnabled.Store(false)
 				require.NoError(t, cl.followerRep.RunFullCatchup(ctx, cl.primaryAddr, sim.NewSimFS(sim.NewRand(seed+901))))
 				require.False(t, cl.followerNode.needsCatchup())
-				require.False(t, stage3HasInstallMarker(t, cl.followerNode))
+				require.False(t, snapshotTestHasInstallMarker(t, cl.followerNode))
 				cl.followerNode.verifyCommittedPrefix(t, ctx, numItems)
 			})
 		}
@@ -823,10 +818,9 @@ func (fakeReusableSnapshotStore) IsImmutableSnapshotFile(_ SnapshotFileFamily, n
 }
 func (fakeReusableSnapshotStore) PruneSnapshotInstall(_ map[string]struct{}) error { return nil }
 
-// TestSnapshotStage3_CatchupReuseCacheChecksFamilySizeAndChecksum verifies P1 #8:
 // catchupReuseCache.canSkip MUST verify family, name, size, AND checksum so a
 // file with identical size but different checksum or different family is NEVER skipped.
-func TestSnapshotStage3_CatchupReuseCacheChecksFamilySizeAndChecksum(t *testing.T) {
+func TestSnapshotCatchupReuseCacheChecksFamilySizeAndChecksum(t *testing.T) {
 	cache := &catchupReuseCache{
 		store:      fakeReusableSnapshotStore{},
 		instanceID: 42,
@@ -860,11 +854,10 @@ func TestSnapshotStage3_CatchupReuseCacheChecksFamilySizeAndChecksum(t *testing.
 	require.False(t, cache.canSkip(diffFamily), "family mismatch must force re-download")
 }
 
-// TestSnapshotStage3_ActualSnapLSNZeroPinsWALAtLSN1 verifies P1 #5:
 // pinning a snapshot whose actualSnapLSN == 0 MUST still pin the WAL at LSN 1
 // across KV (mem/pebble), Queue (mem/pebble), and Run so concurrent ReclaimWAL
 // cannot drop LSN 1 while the snapshot is active.
-func TestSnapshotStage3_ActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
+func TestSnapshotActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 	factories := []snapMatrixFactory{}
 	for _, f := range allSnapMatrixFactories {
 		switch f.id {
@@ -902,7 +895,7 @@ func TestSnapshotStage3_ActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 			_, durableTip, _, _ := node.store.WALState()
 			require.Greater(t, durableTip, uint64(1))
 
-			_, err = stage3ReclaimWAL(t, node)
+			_, err = snapshotTestReclaimWAL(t, node)
 			require.NoError(t, err)
 
 			// EffectiveSafeLSN MUST be clamped <= 1 while the snapLSN == 0 pin is held!
@@ -923,7 +916,7 @@ func TestSnapshotStage3_ActualSnapLSNZeroPinsWALAtLSN1(t *testing.T) {
 			unpin()
 			require.NoError(t, node.flushAndCheckpoint(ctx))
 			require.NoError(t, node.wal.SealActiveSegment())
-			_, err = stage3ReclaimWAL(t, node)
+			_, err = snapshotTestReclaimWAL(t, node)
 			require.NoError(t, err)
 
 			safeAfterUnpin, registered := node.walCoord.EffectiveSafeLSN(node.opts.shardID)
@@ -961,12 +954,11 @@ func (p *pausingPinSnapshotStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint
 	return pinID, actualLSN, files, wrappedUnpin, nil
 }
 
-// TestSnapshotStage3_AbortDuringPinReleasesSnapshotAndWALPin verifies U22:
 // when a catchup session is aborted (via HandleCatchupDone{Abort: true} or
 // Replica.Stop) WHILE HandleCatchupStart is paused inside PinSnapshotWithHandle,
 // HandleCatchupStart MUST invoke unpin() on return so neither the snapshot pin
 // nor the WAL pin leaks.
-func TestSnapshotStage3_AbortDuringPinReleasesSnapshotAndWALPin(t *testing.T) {
+func TestSnapshotAbortDuringPinReleasesSnapshotAndWALPin(t *testing.T) {
 	for _, mode := range []string{"abort_via_CatchupDone", "abort_via_ReplicaStop"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
@@ -1048,7 +1040,7 @@ func TestSnapshotStage3_AbortDuringPinReleasesSnapshotAndWALPin(t *testing.T) {
 				}
 				require.NoError(t, cl.primaryNode.flushAndCheckpoint(ctx))
 				require.NoError(t, cl.primaryNode.wal.SealActiveSegment())
-				_, err := stage3ReclaimWAL(t, cl.primaryNode)
+				_, err := snapshotTestReclaimWAL(t, cl.primaryNode)
 				require.NoError(t, err)
 
 				safeAfterAbort, ok := cl.primaryNode.walCoord.EffectiveSafeLSN(cl.shardID)

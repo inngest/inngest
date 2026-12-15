@@ -59,13 +59,13 @@
  *   everystate -workers auto -deadlock -config QueueApplyLifecycle_BugTruncateDropsPartialApply.cfg QueueApplyLifecycle.tla
  *   everystate -workers auto -deadlock -config QueueApplyLifecycle_BugStaleOutcomeErrOnRetry.cfg QueueApplyLifecycle.tla
  *   everystate -workers auto -deadlock -config QueueApplyLifecycle_BugCheckpointIgnoresClose.cfg QueueApplyLifecycle.tla
- *   everystate -workers auto -config QueueApplyLifecycle_BugLifecycleHoldsColdGateWhileQuiescing.cfg QueueApplyLifecycle.tla
+ *   everystate -workers auto -config QueueApplyLifecycle_BugLifecycleLocksColdGateBeforeDrain.cfg QueueApplyLifecycle.tla
  *)
 EXTENDS Naturals
 
 CONSTANTS
   BugCheckpointIgnoresPartialApply,        \* checkpoint omits partialApplyLSN = 0 guard
-  BugLifecycleHoldsColdGateWhileQuiescing, \* Close/Restore locks coldGateMu before waiting for ~applyDraining
+  BugLifecycleLocksColdGateBeforeDrain, \* Close/Restore locks coldGateMu before waiting for ~applyDraining
   BugTruncateDropsPartialApply,            \* Truncate omits partialApplyLSN from floor and clears it
   BugStaleOutcomeErrOnRetry,               \* partial retry aliases r.partialOut into r.outcome and retains stale err
   BugCheckpointIgnoresClose                \* SpillAndCheckpoint fails to re-check closed after acquiring coldGateMu
@@ -77,7 +77,7 @@ VARIABLES
   overlayPending,        \* TRUE iff LSN 2 record is on overlayHead awaiting drain
   overlayResumeIdx,      \* 0 or 1: persisted r.resumeIdx on overlayHead
   partialApplyLSN,       \* 0 or 2: Table.partialApplyLSN (guarded by cmu)
-  partialOutErr,         \* TRUE iff mutable r.partialOut.err holds a stale transient error
+  partialOutErr,         \* TRUE iff mutable r.partialOut.err contains a stale transient error
   publishedOutcome,      \* "none" | "transient_err" | "ok" | "stale_err"
   outcomeAliased,        \* TRUE iff r.outcome currently aliases mutable r.partialOut
   applyDraining,         \* Table.applyDraining (guarded by cmu)
@@ -92,7 +92,7 @@ VARIABLES
   ckptCapturedM0,        \* dramM0 captured into last 0x13 checkpoint
   ckptCapturedM1,        \* dramM1 captured into last 0x13 checkpoint
   lifecycleKind,         \* "none" | "close" | "restore"
-  lifecyclePC,           \* "idle" | "quiescing" | "wait_coldgate" | "holding_coldgate" | "done"
+  lifecyclePC,           \* "idle" | "quiescing" | "wait_coldgate" | "coldgate_locked" | "done"
   closed                 \* Table.closed atomic flag
 
 vars == <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
@@ -347,18 +347,18 @@ CkptAttemptAndRelease ==
 \* Start Close or RestoreFromCheckpoint.
 \* Clean protocol: increment applyQuiesceWaiters under cmu strictly OFF
 \* coldGateMu and wait for ~applyDraining before acquiring coldGateMu.
-\* BugLifecycleHoldsColdGateWhileQuiescing: acquire coldGateMu FIRST and then
-\* wait for ~applyDraining while holding coldGateMu.
+\* BugLifecycleLocksColdGateBeforeDrain: acquire coldGateMu FIRST and then
+\* wait for ~applyDraining while using coldGateMu.
 LifecycleStart(kind) ==
   /\ kind \in {"close", "restore"}
   /\ lifecyclePC = "idle"
   /\ ~closed
-  /\ IF BugLifecycleHoldsColdGateWhileQuiescing THEN
+  /\ IF BugLifecycleLocksColdGateBeforeDrain THEN
        /\ coldGateHolder = "none"
        /\ coldGateHolder' = "lifecycle"
        /\ closed' = IF kind = "close" THEN TRUE ELSE closed
        /\ lifecycleKind' = kind
-       /\ lifecyclePC' = "holding_coldgate"
+       /\ lifecyclePC' = "coldgate_locked"
        /\ UNCHANGED applyQuiesceWaiters
      ELSE
        /\ closed' = IF kind = "close" THEN TRUE ELSE closed
@@ -375,7 +375,7 @@ LifecycleStart(kind) ==
 \* Clean protocol step 2: once applyDraining = FALSE, release cmu and wait for
 \* coldGateMu (applyQuiesceWaiters = 1 prevents any new drain from starting).
 LifecycleQuiesceDone ==
-  /\ ~BugLifecycleHoldsColdGateWhileQuiescing
+  /\ ~BugLifecycleLocksColdGateBeforeDrain
   /\ lifecyclePC = "quiescing"
   /\ ~applyDraining
   /\ lifecyclePC' = "wait_coldgate"
@@ -389,7 +389,7 @@ LifecycleQuiesceDone ==
 \* Clean protocol step 3: acquire coldGateMu -> cmu, reset/close DRAM, clear
 \* partialApplyLSN, release coldGateMu, and decrement applyQuiesceWaiters.
 LifecycleAcquireColdGateAndFinish ==
-  /\ ~BugLifecycleHoldsColdGateWhileQuiescing
+  /\ ~BugLifecycleLocksColdGateBeforeDrain
   /\ lifecyclePC = "wait_coldgate"
   /\ coldGateHolder = "none"
   /\ ~applyDraining
@@ -409,12 +409,12 @@ LifecycleAcquireColdGateAndFinish ==
                  ckptWritten, ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
                  ckptCapturedM1, closed>>
 
-\* Buggy protocol step 2: while holding coldGateMu, block until ~applyDraining.
+\* Buggy protocol step 2: with coldGateMu locked, block until ~applyDraining.
 \* Deadlocks whenever applyPC = "wait_coldgate" (applyDraining = TRUE and apply
 \* needs coldGateMu to finish!).
 LifecycleBugFinishUnderColdGate ==
-  /\ BugLifecycleHoldsColdGateWhileQuiescing
-  /\ lifecyclePC = "holding_coldgate"
+  /\ BugLifecycleLocksColdGateBeforeDrain
+  /\ lifecyclePC = "coldgate_locked"
   /\ coldGateHolder = "lifecycle"
   /\ ~applyDraining
   /\ appliedLSN' = 1
@@ -489,7 +489,7 @@ TypeOK ==
   /\ ckptCapturedM0 \in BOOLEAN
   /\ ckptCapturedM1 \in BOOLEAN
   /\ lifecycleKind \in {"none", "close", "restore"}
-  /\ lifecyclePC \in {"idle", "quiescing", "wait_coldgate", "holding_coldgate", "done"}
+  /\ lifecyclePC \in {"idle", "quiescing", "wait_coldgate", "coldgate_locked", "done"}
   /\ closed \in BOOLEAN
 
 \* A 0x13 checkpoint written at ckptLSN must match the exact prefix <= ckptLSN:

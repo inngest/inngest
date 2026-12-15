@@ -389,7 +389,7 @@ func TestBucketTelemetry_BurndownAndInspectItem_HotColdInProgL0(t *testing.T) {
 	}
 
 	// Flush coldqueue + checkpoint so early cold segments are sealed on disk (0x11)
-	// and enqueue another wave so a second segment exists!
+	// and enqueue another batch so a second segment exists!
 	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("FlushAndCheckpoint 1: %v", err)
 	}

@@ -172,7 +172,7 @@ func TestZeroMinKHot_TightArenaRefillAndClaim(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			// Arena holds exactly 2 Class-0 chunks.
+			// Arena contains exactly 2 Class-0 chunks.
 			oneChunk := int64(arenaClassSizes[0])
 			tbl, clk, _, _, lockIdx, _ := openEvictableReadyStack(t, 2001, true, func(o *TableOptions) {
 				o.ArenaMaxBytes = 2 * oneChunk
@@ -564,7 +564,7 @@ func TestEvictableReady_UnhydratedDeltaOverlapAndParkPreservation(t *testing.T) 
 		require.NotEqual(t, queue.ReadyEventEmpty, ev.Kind, "evicting a ready pointer must not emit ReadyEventEmpty")
 	}
 
-	// Verify ReadyHub still holds p at minAtMS == baseMS+200.
+	// verify ReadyHub still contains p at minAtMS == baseMS+200.
 	hub.mu.Lock()
 	require.Contains(t, hub.ready, p)
 	require.Equal(t, baseMS+200, hub.ready[p].minAtMS)
@@ -1593,7 +1593,7 @@ func TestReadyPointers_MergeDeltaEvicted_PeekAndFollowerClaim(t *testing.T) {
 			// marked pointer dirty, and recorded superseded LSN!
 			require.Equal(t, int64(1), follower.Stats().InProgCount)
 			_, validLease := follower.inProg.Validate(ci.ItemIDHash, ci.LeaseToken)
-			require.True(t, validLease, "follower must hold active lease after replaying OpClaim on evicted FIFO pointer")
+			require.True(t, validLease, "follower must have an active lease after replaying OpClaim on evicted FIFO pointer")
 			require.Equal(t, int64(1), follower.unhydratedDeltaCount.Load())
 
 			// Call MaintainCold DIRECTLY while follower still has the unhydrated delta (BEFORE
@@ -1631,11 +1631,11 @@ func TestCheckpointV5_RoundTripAndRestoreValidation(t *testing.T) {
 
 	// 1. Codec backward compatibility: v1-v4 encoding preserved when v5 fields are zero.
 	v4Snap := ckptSnapshot{
-		NextLeaseToken:       10,
-		EvictedColdPtrCount:  1,
-		EvictedColdItemCount: 2,
+		NextLeaseToken:        10,
+		EvictedColdPtrCount:   1,
+		EvictedColdItemCount:  2,
 		EvictedColdWheelCount: 2,
-		ColdIdxCutID:         [16]byte{1, 2, 3, 4},
+		ColdIdxCutID:          [16]byte{1, 2, 3, 4},
 	}
 	rawV4 := encodeCheckpointPayload(&v4Snap)
 	require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(rawV4[4:6]))
@@ -2009,7 +2009,7 @@ func TestEvictableReady_PendingFIFODecsClearedOnCancelAndReconciledOnHydrate(t *
 	t.Run("HydrateReconcilesPendingDecsImmediately", func(t *testing.T) {
 		tbl, _, _, p, _ := setupFaultedBulkCancel(t, 9202)
 
-		// Hydrate p while pendingEvictedFIFODecs[p] holds the 1 dropped item.
+		// hydrate p while pendingEvictedFIFODecs[p] contains the 1 dropped item.
 		tbl.coldGateMu.Lock()
 		hyd, err := tbl.hydratePointerUnderColdGateLocked(p)
 		tbl.coldGateMu.Unlock()
@@ -2874,7 +2874,7 @@ func TestReadyPointers_LargeSingleScopeExceeds256OnMemAndPebble(t *testing.T) {
 // space becomes available.
 func TestZeroMinKHot_ArenaPressurePreservesSequentialClaimOrder(t *testing.T) {
 	ctx := context.Background()
-	// Arena holds exactly 2 Class-0 chunks.
+	// Arena contains exactly 2 Class-0 chunks.
 	tbl, clk, _, _, lockIdx, lLog := openEvictableReadyStack(t, 10201, true, func(o *TableOptions) {
 		o.ArenaMaxBytes = 2 * int64(arenaClassSizes[0])
 		o.MaxHotDRAMBytes = 64 << 20
@@ -2932,7 +2932,7 @@ func TestZeroMinKHot_ArenaPressurePreservesSequentialClaimOrder(t *testing.T) {
 	require.ErrorIs(t, err, queue.ErrArenaFull, "sequential ClaimBatch must not lease unspillable newer hot item ahead of older cold item under Arena pressure")
 
 	// Once seq-newer-200 is persisted, self-tail spill frees chunk 2 (even while
-	// pBlocker still holds chunk 1) so sequential ClaimBatch claims 100 then 200.
+	// pBlocker still contains chunk 1) so sequential ClaimBatch claims 100 then 200.
 	lLog.mu.Lock()
 	lLog.AutoPersist = true
 	lLog.mu.Unlock()
@@ -4019,7 +4019,7 @@ func TestEvictableReady_CancelFilterStatsAndV5DecodeCutID(t *testing.T) {
 	// Stats().ReadyPointerCount must include evicted ready pointers!
 	require.Equal(t, int64(1), tbl.Stats().ReadyPointerCount)
 
-	// Hold coldGateMu in a background goroutine (simulating a concurrent
+	// lock coldGateMu in a background goroutine (simulating a concurrent
 	// checkpoint or MaintainCold) so CancelPointer leaves coldOpDropPtr queued
 	// and evictedCancelPending remains set during the read-API assertions.
 	gateHeld := make(chan struct{})

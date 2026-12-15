@@ -145,7 +145,7 @@ func (s *Store) DefragMaxBytesPerSec() int64 {
 
 // ReadDurationBoundsUS lists the 15 explicit upper bounds (in microseconds)
 // for cold read duration buckets, matching metrics.StatestoreLatencyBoundaries.
-// Bucket 15 holds overflow observations (> 5_000_000 us).
+// bucket 15 contains overflow observations (> 5_000_000 us).
 var ReadDurationBoundsUS = [15]int64{
 	25, 50, 100, 250, 500,
 	1_000, 2_500, 5_000, 10_000, 25_000, 50_000,
@@ -154,7 +154,7 @@ var ReadDurationBoundsUS = [15]int64{
 
 // MaintDurationBoundsMS lists the 13 explicit upper bounds (in milliseconds)
 // for cold flush and defrag duration buckets, matching
-// metrics.StatestoreMaintenanceDurationBoundaries. Bucket 13 holds overflow
+// metrics.StatestoreMaintenanceDurationBoundaries.  Bucket 13 contains overflow
 // observations (> 30_000 ms).
 var MaintDurationBoundsMS = [13]int64{
 	1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 30_000,
@@ -178,7 +178,7 @@ func maintDurationBucket(ms int64) int {
 	return len(MaintDurationBoundsMS)
 }
 
-// OpDurationBuckets holds drained lock-free duration histogram deltas for
+// OpDurationBuckets contains drained lock-free duration histogram deltas for
 // cold-tier operations:
 //   - ReadOK / ReadErr: 16 buckets matching metrics.StatestoreLatencyBoundaries (us)
 //   - Flush / Defrag:   14 buckets matching metrics.StatestoreMaintenanceDurationBoundaries (ms)
@@ -1164,7 +1164,7 @@ func (s *Store) unpinBlocksForRead(slots []*blockSlot) {
 // waitBlockReadUnpinned waits until all concurrent off-lock readers have
 // finished Preading slot.
 //
-// Caller MUST NOT hold s.mu (to avoid stalling unrelated reads while waiting
+// the caller must not own s.mu (to avoid stalling unrelated reads while waiting
 // for a slow Pread). Caller MUST have already set slot.recycling = true under
 // s.mu.Lock() and unlocked s.mu so no new readers can increment slot.readPins.
 func (s *Store) waitBlockReadUnpinned(slot *blockSlot) {
@@ -1241,7 +1241,7 @@ func (s *Store) ResourceStats() sys.ResourceStats {
 }
 
 // allocateBlockLocked reserves a blockID using FIFO reuse on freeBlocks so
-// block epochs wear evenly across the pool. Caller must hold s.mu.Lock().
+// block epochs wear evenly across the pool.  the caller locks s.mu.
 func (s *Store) allocateBlockLocked(state BlockState) (*blockSlot, error) {
 	for len(s.freeBlocks) > 0 {
 		id := s.freeBlocks[0]
@@ -1299,7 +1299,7 @@ func (s *Store) retireBlockCommitLocked(meta *blockSlot, oldEpoch uint64, pruneR
 
 // retireBlockLocked permanently retires a block whose BlockEpoch reached
 // MaxBlockGen so its 23-bit BlockGen tag in ColdLoc can never wrap around.
-// Used during Recover while holding writeMu + s.mu.Lock() on empty/Jumbo blocks
+// used during Recover with writeMu locked + s.mu.Lock() on empty/Jumbo blocks
 // that have no entries in runBlockIdx or tombBlockIdx.
 func (s *Store) retireBlockLocked(meta *blockSlot, oldEpoch uint64) error {
 	if err := s.retireBlockIO(meta.BlockID); err != nil {
@@ -1312,7 +1312,7 @@ func (s *Store) retireBlockLocked(meta *blockSlot, oldEpoch uint64) error {
 // returnUnusedBlockWriteLocked reverts an uncommitted allocation after a
 // Pwrite/Fdatasync error. Preserves meta.DirSynced so a subsequent reuse still
 // calls SyncDir if the file was never directory-synced.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) returnUnusedBlockWriteLocked(meta *blockSlot) {
 	if meta == nil {
 		return
@@ -1345,7 +1345,7 @@ func (s *Store) returnUnusedBlockWriteLocked(meta *blockSlot) {
 
 // initStandardBlockWriteLocked allocates and initializes a fresh active
 // standard write-block, performing all disk I/O off s.mu.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) initStandardBlockWriteLocked() error {
 	s.mu.Lock()
 	meta, err := s.allocateBlockLocked(BlockActive)
@@ -1503,7 +1503,7 @@ func (s *Store) sealBlockIO(
 }
 
 // sealActiveBlockWriteLocked seals the current active block performing all
-// disk I/O off s.mu. Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// disk I/O off s.mu.  the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) sealActiveBlockWriteLocked() error {
 	s.mu.Lock()
 	if s.activeBlockID == 0 {
@@ -1547,7 +1547,7 @@ func (s *Store) sealActiveBlockWriteLocked() error {
 	return nil
 }
 
-// sealActiveBlockLocked is used exclusively during Recover while holding
+// sealActiveBlockLocked is used exclusively during Recover while using
 // writeMu + s.mu.Lock().
 func (s *Store) sealActiveBlockLocked() error {
 	if s.activeBlockID == 0 {
@@ -1598,7 +1598,7 @@ type batchRecordResult struct {
 
 // appendStandardRecordWriteLocked writes one 4 KiB-aligned record into the
 // active standard write-block (sealing & rolling if needed) with all disk I/O
-// performed off s.mu. Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// performed off s.mu.  the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) appendStandardRecordWriteLocked(
 	recType RecordType,
 	runID ulid.ULID,
@@ -1707,7 +1707,7 @@ func (s *Store) appendStandardRecordWriteLocked(
 // fit in the current active block) in a single coalesced Pwrite + single
 // Fdatasync off s.mu, stamping RecordHeader.Reserved with (startPage<<16)|count
 // so crash recovery distinguishes torn uncommitted batches from mid-block bit-rot.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) flushStandardBatchChunkWriteLocked(
 	specs []batchRecordSpec,
 	onCommitLocked func(blockID uint32, blockEpoch uint64, results []batchRecordResult) error,
@@ -1823,9 +1823,9 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 }
 
 // writeJumboBlockWriteLocked allocates and persists a single 4 MiB Jumbo block
-// holding payload (len <= JumboUsableBytes) starting at offset PageSize,
+// containing payload (len <= JumboUsableBytes) starting at offset PageSize,
 // performing all disk I/O off s.mu.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) writeJumboBlockWriteLocked(
 	runID ulid.ULID,
 	gen uint32,
@@ -2093,7 +2093,7 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot, pruneRunIDs, pruneTombRunID
 	return newEpoch, nil
 }
 
-// recycleBlockLocked is used exclusively during Recover while holding
+// recycleBlockLocked is used exclusively during Recover while using
 // writeMu + s.mu.Lock() on empty unsealed blocks or orphan Jumbo blocks
 // (neither of which have entries in runBlockIdx or tombBlockIdx).
 func (s *Store) recycleBlockLocked(meta *blockSlot) (uint64, error) {
@@ -3484,7 +3484,7 @@ func (s *Store) readMetadataBatchBlock(blockID uint32, items []batchMetaItem, re
 
 // ReadStepsWithIDs reads only the requested step IDs by probing StepDir and
 // issuing targeted 4 KiB-aligned Preads for only those step byte ranges
-// without holding s.mu across disk I/O.
+// without locking s.mu across disk I/O.
 func (s *Store) ReadStepsWithIDs(loc ColdLoc, stepIDs []string) (_ []ColdStep, retErr error) {
 	if len(stepIDs) == 0 && !loc.IsZero() {
 		if err := s.beginOp(); err != nil {
@@ -3699,7 +3699,7 @@ func (s *Store) ReadStepsWithIDs(loc ColdLoc, stepIDs []string) (_ []ColdStep, r
 }
 
 // ReadRun reads and CRC32C-verifies the complete ColdRunData at loc without
-// holding s.mu across disk I/O.
+// owning s.mu across disk I/O.
 func (s *Store) ReadRun(loc ColdLoc) (_ *ColdRunData, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordReadOp(start, retErr) }()
@@ -3756,7 +3756,7 @@ func (s *Store) ReadRun(loc ColdLoc) (_ *ColdRunData, retErr error) {
 }
 
 // ReadDefers reads only the DeferBytes section for the run at loc without
-// touching any Jumbo blocks or holding s.mu across disk I/O.
+// touching any Jumbo blocks or owning s.mu across disk I/O.
 func (s *Store) ReadDefers(loc ColdLoc) (_ []byte, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordReadOp(start, retErr) }()
@@ -3803,7 +3803,7 @@ func (s *Store) ReadDefers(loc ColdLoc) (_ []byte, retErr error) {
 }
 
 // ReadStack reads only the StackIDs slice for the run at loc without touching
-// any Jumbo blocks, decoding step payloads, or holding s.mu across disk I/O.
+// any Jumbo blocks, decoding step payloads, or owning s.mu across disk I/O.
 func (s *Store) ReadStack(loc ColdLoc) (_ []string, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordReadOp(start, retErr) }()
@@ -3850,7 +3850,7 @@ func (s *Store) ReadStack(loc ColdLoc) (_ []string, retErr error) {
 }
 
 // ReadStepInputs reads only the StepInBytes section for the run at loc without
-// touching any Jumbo blocks, decoding step payloads, or holding s.mu across I/O.
+// touching any Jumbo blocks, decoding step payloads, or owning s.mu across I/O.
 func (s *Store) ReadStepInputs(loc ColdLoc) (_ []byte, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordReadOp(start, retErr) }()
@@ -3965,7 +3965,7 @@ type segRange struct {
 // validateSegmentRangeLocked checks segment bounds, BlockState matching
 // SegFlagJumbo vs SegFlagDelta, BlockEpoch, span continuity, and capacity,
 // appending any newly seen *blockSlot to *pins (when pins != nil).
-// Caller must hold s.mu.RLock() or s.mu.Lock().
+// the caller locks s.mu for reading or writing.
 func (s *Store) validateSegmentRangeLocked(
 	segments []SegmentEntry,
 	r segRange,
@@ -4196,7 +4196,7 @@ func (s *Store) readManifestRunWriteLocked(m *parsedManifest) (*ColdRunData, err
 // DeleteRun accounts for deleting a cold run at loc:
 //   - NormalRun: decrements BlockTable[blockID].LiveBytes, enqueues TOMBSTONE,
 //     returns deduplicated BlockRefs covering loc plus all on-disk blocks
-//     holding any version of runID.
+//     containing any version of runID.
 //   - Manifest run: queues owned unreferenced Jumbo blocks onto
 //     pendingFreeJumbos (freed only after FlushTombstones makes the tombstone
 //     Fdatasync-durable), decrements LiveBytes on the Manifest and unshared
@@ -4338,7 +4338,7 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 		}
 	}
 
-	// Include every non-recycled standard block holding ANY version of runID
+	// include every non-recycled standard block containing ANY version of runID
 	// (including superseded generations and concurrent defrag copies).
 	var bidStack [8]uint32
 	if bids := s.runBlockIdx.blockIDs(runID, bidStack[:0]); len(bids) > 0 {
@@ -4508,7 +4508,7 @@ func (s *Store) pruneBlockRunsLocked(blockID uint32, runIDs []ulid.ULID) {
 }
 
 // HasOnDiskBlocks reports whether any non-recycled standard block currently
-// holds any version (RecNormalRun, RecManifest, or RecDeltaSegment) of runID.
+// contains any version (RecNormalRun, RecManifest, or RecDeltaSegment) of runID.
 func (s *Store) HasOnDiskBlocks(runID ulid.ULID) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -4516,7 +4516,7 @@ func (s *Store) HasOnDiskBlocks(runID ulid.ULID) bool {
 }
 
 // RunBlockRefs returns a sorted copy of all non-recycled standard BlockRefs
-// currently holding any version of runID.
+// currently containing any version of runID.
 func (s *Store) RunBlockRefs(runID ulid.ULID) []BlockRef {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -4618,7 +4618,7 @@ func (s *Store) removePendingTombstonesLocked(committed []TombstoneEntry) {
 // writeTombstonePagesWriteLocked writes entries as coalesced 1-page
 // RecTombstoneBatch records into the active block off s.mu, calling
 // onCommittedLocked atomically under s.mu.Lock() for each durable chunk.
-// Caller must hold writeMu.Lock() and must NOT hold s.mu.
+// the caller locks writeMu and leaves s.mu unlocked.
 func (s *Store) writeTombstonePagesWriteLocked(
 	entries []TombstoneEntry,
 	onCommittedLocked func(blockID uint32, blockEpoch uint64, committed []TombstoneEntry),
@@ -4846,7 +4846,7 @@ func (sc *recoverScanScratch) init() {
 	}
 }
 
-// scanBlockFileForRecover performs the read-only Phase 1 scan of a single cold
+// scanBlockFileForRecover performs the read-only scan of a single cold
 // block file without touching Store locks or the shared LRU handle cache. It
 // opens the file directly, advises POSIX_FADV_DONTNEED before closing, and
 // returns a compact parsed result consumed in deterministic blockID order.
@@ -4868,7 +4868,7 @@ func (s *Store) scanBlockFileForRecover(blockID uint32, name string, sc *recover
 	}
 	if size < PageSize {
 		// Uncommitted brand-new block file (0-byte or partial header before
-		// Page 0 was durable); reset cleanly in Phase 2 unless referenced.
+		// page 0 was durable); reset cleanly in recovery unless referenced.
 		return blockScanResult{blockID: blockID, kind: scanUncommittedOrFree}
 	}
 
@@ -4915,7 +4915,7 @@ func (s *Store) scanBlockFileForRecover(blockID uint32, name string, sc *recover
 				}
 			}
 		}
-		// Non-recordMagic data pages with torn/corrupt Page 0: park for Phase 2 Manifest cross-check.
+		// non-recordMagic data pages with torn/corrupt Page 0: park for manifest cross-check.
 		return blockScanResult{blockID: blockID, kind: scanCorruptJumbo, corruptEpoch: 0}
 	}
 
@@ -5368,10 +5368,10 @@ func (s *Store) recoverInternalWithOpts(
 			return nil
 		}
 
-		// Phase 1: Scan all block files (with bounded-QD parallelism when
+		// scan all block files (with bounded-QD parallelism when
 		// recoverConcurrency > 1), consuming results in deterministic blockID
 		// order while deferring torn/corrupt Jumbo candidates and <PageSize
-		// uncommitted files to Phase 2 so we only fail closed if a committed
+		// uncommitted files to recovery so we only fail closed if a committed
 		// RecManifest actually references them.
 		consumeBlockScan := func(fileIdx int, res blockScanResult) error {
 			blockID := res.blockID
@@ -5736,7 +5736,7 @@ func (s *Store) recoverInternalWithOpts(
 			return rc.writeSeq, nil
 		}
 
-		// Phase 2: Reconcile tombstones, resolve rare same-generation ties
+		// reconcile tombstones, resolve rare same-generation ties
 		// (e.g. concurrent defrag copies), reconstruct LiveBytes, largeRuns,
 		// and referenced Jumbo blocks.
 		referencedJumbos := make(map[uint32]bool, len(jumboBlocks))

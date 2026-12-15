@@ -26,7 +26,7 @@ import (
 )
 
 // TestIdemAdversarialConcurrentSameKeyClaimCancelKeepsKeyGate proves the core
-// Stage 4.1 per-key gate invariant under sim.SetPointHook:
+// per-key gate invariant under sim.SetPointHook:
 //  1. When caller 1 cancels its ctx AFTER WAL stage before commit, the per-key
 //     gate MUST remain held until the staged record is applied OR truncated.
 //     A concurrent caller 2 on the same key must wait on the gate (never staging
@@ -237,8 +237,7 @@ func TestIdemAdversarialConcurrentSameKeyClaimCancelKeepsKeyGate(t *testing.T) {
 
 type ulidBytes [16]byte
 
-// TestIdemAdversarialTombstoneNeverExtendsExpiryAndRejectsWrongOwner proves
-// Stage 4.6 tombstone invariants across both in-memory and Pebble backends:
+// tombstone invariants across both in-memory and Pebble backends:
 //   - Wrong owner TombstoneWithRunID is a pure no-op (stages 0 WAL records,
 //     preserves active claim and original expiry).
 //   - Matching owner TombstoneWithRunID NEVER extends an existing entry's
@@ -353,7 +352,7 @@ func TestIdemAdversarialTruncateLSNReuseNeverDeliversStaleOutcome(t *testing.T) 
 			require.NoError(t, s.FlushPendingReplicated())
 			s.Unfence(1)
 
-			// Stage record 1 at (Term=1, LSN=2, StageGen=gen1) and hold before commit.
+			// Stage record 1 at (Term=1, LSN=2, StageGen=gen1) and pause before commit.
 			gen1 := s.rt.StageGen()
 			staged1 := make(chan wal.Record, 1)
 			s.SetReplicationHook(idemRecordHook(func(ctx context.Context, rec wal.Record) error {
@@ -643,7 +642,7 @@ func installPebbleSnapshotBetween(t *testing.T, src, dst *IdemStore) {
 	require.NoError(t, dstFSS.ResetFromSnapshot(srcTerm, actualLSN, srcHash))
 }
 
-// TestIdemAdversarialFatalPebbleLatchAndInstallClear proves Stage 4.6 fatal
+// TestIdemAdversarialFatalPebbleLatchAndInstallClear proves fatal
 // health-latch invariants:
 //  1. Fatal Pebble read or checkpoint error latches UnhealthyError() and stops
 //     apply, checkpoint, and reclaim permanently — ReclaimWAL NEVER clears it.
@@ -879,7 +878,7 @@ func TestIdemAdversarialFatalPebbleLatchAndInstallClear(t *testing.T) {
 }
 
 // BenchmarkIdemClaimSingleKeyContention measures claim throughput, allocations,
-// and WAL bytes per claim under single-key contention (Stage 4.5).
+// and WAL bytes per claim under single-key contention.
 func BenchmarkIdemClaimSingleKeyContention(b *testing.B) {
 	for _, mode := range []struct {
 		name   string
@@ -965,7 +964,7 @@ func totalDirBytes(fs sys.FileStore) int64 {
 }
 
 // BenchmarkIdemClaimDistinctKeys measures unique-key claim allocations and WAL
-// bytes per claim across mem and pebble backends (Stage 4.5).
+// bytes per claim across mem and pebble backends.
 func BenchmarkIdemClaimDistinctKeys(b *testing.B) {
 	for _, mode := range []struct {
 		name   string
@@ -1021,7 +1020,6 @@ func BenchmarkIdemClaimDistinctKeys(b *testing.B) {
 	}
 }
 
-// TestIdemAdversarialStandaloneCancelNeverDeadlocksKeyGate proves 4-P0 #1:
 // in standalone (CommitTracking == false) mode, canceling caller 1's context
 // after local WAL Stage (before Finish commits) MUST still advance CommittedLSN
 // and apply the durable record so caller 2 on the same key wakes cleanly and
@@ -1100,7 +1098,6 @@ func TestIdemAdversarialStandaloneCancelNeverDeadlocksKeyGate(t *testing.T) {
 	}
 }
 
-// TestIdemAdversarialFatalHealthWakesParkedKeyGateWaiter proves 4-P0 #3:
 // when caller 2 is parked in acquirePrimaryKeyGate waiting for caller 1's
 // staged mutation and a fatal storage error latches on the shard, caller 2
 // MUST wake immediately via HealthCh() and return the fatal error.
@@ -1182,7 +1179,7 @@ func TestIdemAdversarialFatalHealthWakesParkedKeyGateWaiter(t *testing.T) {
 				s, _ := newTestIdemStoreForMode(t, mode, clk, coord, false, false, 64)
 				defer func() { _ = s.Close() }()
 
-				// Pause caller 1 while holding the primary per-key gate (before bind).
+				// pause caller 1 while using the primary per-key gate (before bind).
 				atBeforeWAL := make(chan struct{})
 				releaseBeforeWAL := make(chan struct{})
 				adversarialPointHookMu.Lock()
@@ -1246,7 +1243,6 @@ func TestIdemAdversarialFatalHealthWakesParkedKeyGateWaiter(t *testing.T) {
 	}
 }
 
-// TestIdemAdversarialRollbackVolatileCommitReleasesKeyGate proves 4-P0 #2:
 // RebuildFromWAL(maxLSN) drops volatile committed-but-unapplied/unpersisted
 // staged entries in ListStaging, invokes OnTruncate to release their per-key
 // gates, and lets subsequent mutations reuse maxLSN+1 cleanly.
@@ -1322,7 +1318,6 @@ func TestIdemAdversarialRollbackVolatileCommitReleasesKeyGate(t *testing.T) {
 }
 
 // TestIdemAdversarialBgFatalPreservedAcrossFailedInstallAndCutVerifiedBeforeCommit
-// proves 4-P1 #1 and 4-P2 #10:
 //  1. Pebble bgFatalErr is NOT cleared by openDB() during failed VerifyCut or
 //     AbortSnapshotInstall; it clears ONLY when a verified snapshot install completes.
 //  2. VerifyCut inspects the staged Pebble snapshot directory read-only BEFORE
@@ -1425,7 +1420,6 @@ func TestIdemAdversarialBgFatalPreservedAcrossFailedInstallAndCutVerifiedBeforeC
 	require.NoError(t, dst.UnhealthyError(), "completed install must clear UnhealthyError")
 }
 
-// TestIdemAdversarialPrefixHashRejectsZeroMetaHash proves 4-P1 #2 / 3-P1 #10:
 // when manifest.SnapLSN > 0, manifest.PrefixHash != 0, and s.wal != nil, an
 // installed snapshot whose embedded metaHash is 0 MUST be rejected with
 // wal.ErrPrefixHashMismatch (for both in-memory and Pebble backends).
@@ -1457,8 +1451,6 @@ func TestIdemAdversarialPrefixHashRejectsZeroMetaHash(t *testing.T) {
 	}
 }
 
-// TestIdemAdversarialMemSnapCRCAndZeroLSNPin proves 3-P0 #1, 3-P0 #3, 3-P1 #5,
-// and 3-P2 #14:
 //  1. FinalizeSnapshotFile rejects expectedChecksum == 0 when file CRC != 0 and
 //     resets wroteAny/finalized so a retry succeeds cleanly.
 //  2. PinSnapshotWithHandle(0) at LSN 0 still pins the WAL at LSN 1 for both
@@ -1504,8 +1496,7 @@ func TestIdemAdversarialMemSnapCRCAndZeroLSNPin(t *testing.T) {
 	}
 }
 
-// TestIdemAdversarialStandaloneLookupDuringWipePauseFastFails proves 4-P1 #3 /
-// 3-P1 #6: on a standalone (CommitTracking == false) IdemStore, when
+// TestIdemAdversarialStandaloneLookupDuringWipePauseFastFails checks that on a standalone (CommitTracking == false) IdemStore, when
 // WipeForInstall has latched NeedsCatchup + Wiping and is paused waiting for an
 // active op before Installing becomes true, LookupContext MUST fast-fail with
 // engine.ErrFenced rather than falling through to readFn().
@@ -1527,7 +1518,7 @@ func TestIdemAdversarialStandaloneLookupDuringWipePauseFastFails(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, IdemClaimCreated, st)
 
-			// Hold an active WithEngine op so WipeForInstall finishes WriteInstallMarker,
+			// keep a WithEngine call active so WipeForInstall finishes WriteInstallMarker,
 			// sets needsCatchup=true + wiping=true, and pauses in PauseAndDrainOps
 			// BEFORE installing becomes true.
 			opStarted := make(chan struct{})
@@ -1568,8 +1559,6 @@ func TestIdemAdversarialStandaloneLookupDuringWipePauseFastFails(t *testing.T) {
 	}
 }
 
-// TestIdemAdversarialSweepClearsHasDataAndReadFastPathChecksWaiter proves
-// 4-P2 #9 and 4-P2 #11:
 //  1. SweepExpired clears HasSweepableData() once all overlay + Pebble entries
 //     expire and are swept.
 //  2. In CommitTracking mode, read-only fast paths in Claim (Exists/Tombstone)
@@ -1633,7 +1622,6 @@ func TestIdemAdversarialSweepClearsHasDataAndReadFastPathChecksWaiter(t *testing
 	}
 }
 
-// TestIdemAdversarialRejectsOverlayMaxGreaterThanHardMax verifies U26:
 // NewIdemStore validates PebbleOverlayMaxItems <= PebbleHardOverlayMaxItems
 // when both are > 0, returning statestore.ErrInvalidArg.
 func TestIdemAdversarialRejectsOverlayMaxGreaterThanHardMax(t *testing.T) {
@@ -1701,19 +1689,19 @@ func TestIdemAdversarialTruncateRejectsBelowCommitted(t *testing.T) {
 		"TruncateUnappliedSuffix must reject truncating below committed LSN 2")
 }
 
-// TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim reproduces the
-// exact 5-step U0 (P0) race sequence via sim.SetPointHook:
+// TestIdemAdversarialFenceAndBarrierDuringStageNeverDropsClaim reproduces the
+// exact 5-step race sequence via sim.SetPointHook:
 //  1. Primary Claim calls StageWithHook and appends LSN 2 to the WAL, pausing
 //     at "shard.stage.before_hook" BEFORE AddStaged / key-gate bind.
 //  2. Concurrently, Fence() + AppendTermBarrier(2) (LSN 3) + SetCommittedLSN(3)
 //     + FlushPendingReplicated() fire.
-//  3. Because StageWithHook holds Runtime.stageMu.RLock() across the onStaged
+//  3. Because StageWithHook keeps Runtime.stageMu read-locked across the onStaged
 //     hook, Fence() and AppendTermBarrier(2) MUST wait until LSN 2 is already
 //     in ListStaging and bound on the key gate.
 //  4. After releasing the hook, LSN 2 MUST be applied on the primary (matching
 //     WAL replay / followers), and a subsequent Claim on that key MUST return
 //     (run1, IdemClaimExists, nil) immediately instead of hanging forever.
-func TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim(t *testing.T) {
+func TestIdemAdversarialFenceAndBarrierDuringStageNeverDropsClaim(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_768_800_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(90401))
@@ -1798,7 +1786,7 @@ func TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim(t *testing.T
 	case fErr := <-fenceDone:
 		close(releaseBeforeHook)
 		<-c1Done
-		t.Fatalf("U0 regression: Fence+AppendTermBarrier+Apply completed BEFORE StageWithHook finished (fErr=%v, b2=%d, applied=%d)",
+		t.Fatalf("Fence+AppendTermBarrier+Apply completed BEFORE StageWithHook finished (fErr=%v, b2=%d, applied=%d)",
 			fErr, b2LSN.Load(), s.AppliedLSN())
 	case <-time.After(40 * time.Millisecond):
 	}
@@ -1861,7 +1849,6 @@ func TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim(t *testing.T
 	require.Equal(t, gotID, repID)
 }
 
-// TestIdemAdversarial5000ConcurrentClaimsOneBatchNeverDropOutcomes verifies U33:
 // 5,000 concurrent Claims staged and committed in a single batch MUST ALL
 // receive their exact IdemClaimCreated outcome with 0 ErrMutationOutcomeUnknown
 // errors, and OutcomeCount() MUST return to 0 once all 5,000 callers exit.
@@ -1945,7 +1932,6 @@ func TestIdemAdversarial5000ConcurrentClaimsOneBatchNeverDropOutcomes(t *testing
 	require.Equal(t, 0, s.engAdapter.staging.OutcomeCount(), "OutcomeCount must be 0 after all 5,000 callers return")
 }
 
-// TestIdemAdversarialReplicatedKeyGatePreventsConflictingClaim verifies U36 #1:
 // an uncommitted replicated WAL record MUST bind the per-key gate so a promoted
 // primary cannot stage a conflicting Claim for the same key before the
 // replicated record commits and applies. Bounded to 2s so any mutant fails fast.
@@ -2025,7 +2011,6 @@ func TestIdemAdversarialReplicatedKeyGatePreventsConflictingClaim(t *testing.T) 
 	require.Zero(t, stagedCount.Load(), "no conflicting primary Claim should be staged")
 }
 
-// TestIdemAdversarialTruncateReleasesKeyGate verifies U36 #2:
 // TruncateWAL MUST release per-key gates for truncated uncommitted LSNs so a
 // subsequent Claim on that key succeeds immediately (bounded 500ms timeout so
 // removing gate release on Truncate fails cleanly instead of hanging).
@@ -2091,7 +2076,6 @@ func TestIdemAdversarialTruncateReleasesKeyGate(t *testing.T) {
 	require.Equal(t, run2, got)
 }
 
-// TestIdemAdversarialFollowerStagingBudgetOverload verifies U37:
 // IdemStore configures bounded default ListStaging budgets and returns
 // *shard.OverloadError when a follower's uncommitted staging cap (StagingMaxItems
 // or StagingMaxBytes) is exceeded, leaving the WAL intact so retries succeed

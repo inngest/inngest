@@ -70,20 +70,20 @@ func runCrashLoopForSeed(t *testing.T, seed uint64, mode sim.PowerLossMode) {
 			durableExpected[ptr] = make(map[ItemKey]ColdItem)
 		}
 
-		// 1. Append a durable wave (flushed via FlushUpTo) covering both 0x11 and 0x10.
+		// 1.  Append a durable batch (flushed via FlushUpTo) covering both 0x11 and 0x10.
 		count := 15 + rng.IntN(25)
-		wave := make([]ColdItem, count)
+		batch := make([]ColdItem, count)
 		for i := 0; i < count; i++ {
 			lsn++
-			wave[i] = makeTestItem(lsn, ptr, clk.NowMS()+int64(lsn), clk.NowMS(), lsn, 1500+rng.IntN(2000))
+			batch[i] = makeTestItem(lsn, ptr, clk.NowMS()+int64(lsn), clk.NowMS(), lsn, 1500+rng.IntN(2000))
 		}
-		if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, wave); err != nil {
+		if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, batch); err != nil {
 			t.Fatalf("seed=%d round=%d AppendFIFO durable: %v", seed, round, err)
 		}
 		if err := s.FlushUpTo(ctx, 1, lsn); err != nil {
 			t.Fatalf("seed=%d round=%d FlushUpTo: %v", seed, round, err)
 		}
-		for _, it := range wave {
+		for _, it := range batch {
 			durableExpected[ptr][it.ItemIDHash] = it
 		}
 
@@ -109,7 +109,7 @@ func runCrashLoopForSeed(t *testing.T, seed uint64, mode sim.PowerLossMode) {
 			}
 		}
 
-		// 3. Append an UNFLUSHED wave (may trigger un-fdatasynced 0x11 slot writes) then CRASH!
+		// 3.  Append an UNFLUSHED batch (may trigger un-fdatasynced 0x11 slot writes) then CRASH!
 		unflushedCount := 10 + rng.IntN(30)
 		unflushed := make([]ColdItem, unflushedCount)
 		for i := 0; i < unflushedCount; i++ {

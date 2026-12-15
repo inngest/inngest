@@ -139,7 +139,7 @@ func abaRunCreateReq(id ulid.ULID, stepVal string) record.CreateRecordReq {
 // TestReadTermABA_RecheckReadDirect verifies CheckPrimaryReadTerm and
 // recheckRead directly across:
 //  1. Term 1 -> Term 2 -> Term 3 ABA (must reject with *NotPrimaryError even
-//     though Term 3 holds a fresh valid lease and !IsFenced()).
+//     though Term 3 has a fresh valid lease and !IsFenced()).
 //  2. Same-term epoch bump (term=1, epoch=1 -> term=1, epoch=2 during a safe
 //     same-primary membership change; must PASS recheckRead).
 //  3. Follower, expired-lease, and closed-primary rejections from
@@ -445,7 +445,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			return eng1.DurableLSN() >= eng2.CommittedLSN()
 		})
 
-		// 5. Transfer primary p2 -> p1 (Term 3) so p1 holds a fresh valid Term-3
+		// 5.  Transfer primary p2 -> p1 (Term 3) so p1 has a fresh valid Term-3
 		// lease and !IsFenced() while the 4 Term-1 reads are still parked.
 		sr3 := abaTransferAndWaitOpen(t, ctx, tc, sid, p1, 3)
 		require.NoError(t, tc.nodes[p1].Replica(sid).CheckPrimaryRead())
@@ -600,7 +600,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			return idem1.DurableLSN() >= idem2.CommittedLSN()
 		})
 
-		// Transfer p2 -> p1 (Term 3) so p1 holds a fresh valid Term-3 lease.
+		// Transfer p2 -> p1 (Term 3) so p1 has a fresh valid Term-3 lease.
 		sr3 := abaTransferAndWaitOpen(t, ctx, tc, sid, p1, 3)
 		require.NoError(t, tc.nodes[p1].Replica(sid).CheckPrimaryRead())
 		require.False(t, idem1.IsFenced())
@@ -788,7 +788,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			return kv1.DurableLSN() >= kv2.CommittedLSN()
 		})
 
-		// Transfer p2 -> p1 (Term 3) so p1 holds a fresh valid Term-3 lease.
+		// Transfer p2 -> p1 (Term 3) so p1 has a fresh valid Term-3 lease.
 		sr3 := abaTransferAndWaitOpen(t, ctx, tc, sid, p1, 3)
 		require.NoError(t, tc.nodes[p1].Replica(sid).CheckPrimaryRead())
 		require.False(t, kv1.IsFenced())

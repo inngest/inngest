@@ -164,7 +164,7 @@ func TestTableExpandNeedsBeginExpand(t *testing.T) {
 	require.Contains(t, srDone.InSync, nonReplica)
 }
 
-func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbortsDeadPeer(t *testing.T) {
+func TestTableDrivenExpandingPausesCommitsAcrossAmbiguousErrorAndEpochBumpAndAbortsDeadPeer(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_765_000_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
@@ -285,7 +285,7 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 
 	// Deliver an UNRELATED Epoch bump (CmdAddReplica adding spare) via ApplyTable.
 	// ShardRow.Expanding stays durable in Raft across the unrelated Epoch bump so
-	// commits STILL hold on joining.
+	// commits STILL wait for joining.
 	sr, _ = coord.Table().Shard(1)
 	tblBumped, err := coord.Propose(ctx, cluster.Command{
 		Type:          cluster.CmdAddReplica,
@@ -303,7 +303,7 @@ func TestTableDrivenExpandingHoldsCommitsAcrossAmbiguousErrorAndEpochBumpAndAbor
 	mt.Partition("n1:9000", joining.addr)
 	writeErrCh := make(chan error, 1)
 	go func() {
-		_, wErr := extCreate(ctx, n1Eng, makeClusterCreateState(makeClusterRunID(9410), "hold-across-epoch-bump"))
+		_, wErr := extCreate(ctx, n1Eng, makeClusterCreateState(makeClusterRunID(9410), "wait-across-epoch-bump"))
 		writeErrCh <- wErr
 	}()
 
@@ -518,7 +518,7 @@ func TestReplicatorResetGenDiscardsStalePreCatchupAck(t *testing.T) {
 	require.Equal(t, []string{"f1:fresh-post-catchup-boot"}, got, "stale pre-catchup ack must be discarded by resetGen")
 }
 
-func TestCatchupLiveBatchCodecRoundTripAndPromotionHoldsCommittedLSN(t *testing.T) {
+func TestCatchupLiveBatchCodecRoundTripAndPromotionDefersCommittedLSN(t *testing.T) {
 	// 1. CatchupLiveBatchMsg round-trips LeaderCommittedLSN.
 	orig := cluster.CatchupLiveBatchMsg{
 		ShardID:            7,
@@ -537,7 +537,7 @@ func TestCatchupLiveBatchCodecRoundTripAndPromotionHoldsCommittedLSN(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, orig, decoded)
 
-	// 2. Promotion holds store.SetCommittedLSN during ModeInit until
+	// 2.  promotion delays store.SetCommittedLSN during ModeInit until
 	// CmdConfirmTermBarrier succeeds and FlushPendingReplicated runs, and
 	// seedTailFromWAL seeds retained WAL records even when checkpoint > walPrevLSN.
 	ctx := context.Background()

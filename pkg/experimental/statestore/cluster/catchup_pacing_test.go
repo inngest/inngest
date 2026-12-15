@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -284,7 +284,7 @@ func TestCatchupPacingSlowReplayConvergesWithoutLivelock(t *testing.T) {
 	sim.SetPointHook(func(point string) {
 		switch point {
 		case "replica.catchup.before_install":
-			// Build an initial backlog larger than TailMaxRecords so Phase 3a
+			// build an initial backlog larger than TailMaxRecords so live replay
 			// enters with gap >> CloseAt.
 			for range 2 * tailMax {
 				if err := cl.writeOne(cl.ctx); err != nil {
@@ -557,7 +557,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 			}
 		}
 
-		// Baseline + 3 non-shrinking Phase 3a passes with advancing appliedLSN
+		// baseline + 3 non-shrinking live replay passes with advancing appliedLSN
 		// activate pacing on the primary.
 		applied := startResp.SnapLSN
 		checkProgress := func(lsn uint64) CatchupChunkRespMsg {
@@ -565,13 +565,13 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 				ShardID:   cl.shardID,
 				SessionID: startResp.SessionID,
 				Offset:    int64(lsn),
-				Length:    catchupPhase3aCheckLen,
+				Length:    catchupGapCheckLen,
 			})
 		}
 		if resp := checkProgress(applied); !resp.OK || resp.EOF {
 			t.Fatalf("baseline check: want OK=true EOF=false, got %+v", resp)
 		}
-		for pass := range catchupPhase3aPaceAfterNoShrink {
+		for pass := range catchupLiveReplayPaceAfterNoShrink {
 			cl.clk.Advance(10 * time.Millisecond)
 			applied += 2
 			// Write 3 more records so gap grows (no shrink!).
@@ -586,7 +586,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 			}
 		}
 		if !cl.primary.replica.CatchupPacingStats().Active {
-			t.Fatalf("expected pacing active after %d non-shrinking passes", catchupPhase3aPaceAfterNoShrink)
+			t.Fatalf("expected pacing active after %d non-shrinking passes", catchupLiveReplayPaceAfterNoShrink)
 		}
 
 		// Prime pacingNextMono with one write, then launch a second write that
@@ -875,7 +875,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 		t.Fatalf("HandleCatchupStart failed: %s", startResp.ErrMsg)
 	}
 
-	// Build a gap larger than CloseAt (8) + catchupPhase3aUnpacedPassBudget (16).
+	// build a gap larger than CloseAt (8) + catchupLiveReplayUnpacedPassBudget (16).
 	const initialGap = 40
 	for range initialGap {
 		if err := cl.writeOne(cl.ctx); err != nil {
@@ -889,7 +889,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(lsn),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		})
 	}
 
@@ -900,7 +900,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 
 	// Shrink gap strictly by 1 record per pass (noShrinkPasses stays 0!) until
 	// the pass budget expires.
-	for pass := 1; pass <= catchupPhase3aUnpacedPassBudget; pass++ {
+	for pass := 1; pass <= catchupLiveReplayUnpacedPassBudget; pass++ {
 		cl.clk.Advance(time.Millisecond)
 		applied++
 		resp := check(applied)
@@ -910,13 +910,13 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 		if resp.EOF {
 			t.Fatalf("pass %d closed early with gap > CloseAt", pass)
 		}
-		if pass < catchupPhase3aUnpacedPassBudget && cl.primary.replica.CatchupPacingStats().Active {
+		if pass < catchupLiveReplayUnpacedPassBudget && cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatalf("pacing activated prematurely at pass %d before budget expiry", pass)
 		}
 	}
 
 	if !cl.primary.replica.CatchupPacingStats().Active {
-		t.Fatal("expected pacing to activate on Phase 3a pass budget expiry instead of closing")
+		t.Fatal("expected pacing to activate on live replay pass budget expiry instead of closing")
 	}
 
 	// Once follower drains to gap <= CloseAt, primary signals EOF=true (safe to close).
@@ -928,7 +928,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 	}
 	// Pacing stays active until CatchupDone/InSync or abort (clause d).
 	if !cl.primary.replica.CatchupPacingStats().Active {
-		t.Fatal("expected pacing to remain active through Phase 3b until CatchupDone/InSync or abort")
+		t.Fatal("expected pacing to remain active through final replay until CatchupDone/InSync or abort")
 	}
 
 	// Aborting the session via CatchupDone(Abort=true) releases pacing immediately.
@@ -947,7 +947,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 }
 
 // TestCatchupPacingAbortVsSetNoStuckPacing is a -race regression test verifying
-// that racing activateCatchupSessionPacing, handleCatchupPhase3aCheck, and
+// that racing activateCatchupSessionPacing, handleCatchupGapCheck, and
 // keepalive pacing activation against abortCatchupSession can never leave a
 // permanently stuck session entry in Replicator.pacingSessions.
 func TestCatchupPacingAbortVsSetNoStuckPacing(t *testing.T) {
@@ -983,17 +983,17 @@ func TestCatchupPacingAbortVsSetNoStuckPacing(t *testing.T) {
 		if sess == nil {
 			t.Fatalf("iter %d missing session", iter)
 		}
-		// Mark snapshot files served so the session is in Phase 3 (4x watchdog
+		// mark snapshot files served so the session is in replay (4x watchdog
 		// window while unpaced) before advancing past the 1x time budget.
 		sess.markAllFilesServed(cl.clk.MonoNow())
 
-		// Prime Phase 3a start and advance past timeBudget so both keepalive
-		// and Phase 3a checks will attempt to enable pacing.
+		// prime live replay start and advance past timeBudget so both keepalive
+		// and live replay checks will attempt to enable pacing.
 		cl.primary.replica.HandleCatchupBlockChunk(CatchupChunkReqMsg{
 			ShardID:   cl.shardID,
 			SessionID: sid,
 			Offset:    int64(startResp.SnapLSN),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		})
 		cl.clk.Advance(250 * time.Millisecond)
 
@@ -1022,7 +1022,7 @@ func TestCatchupPacingAbortVsSetNoStuckPacing(t *testing.T) {
 				ShardID:   cl.shardID,
 				SessionID: sid,
 				Offset:    int64(startResp.SnapLSN + 2),
-				Length:    catchupPhase3aCheckLen,
+				Length:    catchupGapCheckLen,
 			})
 		}()
 		go func() {
@@ -1040,9 +1040,9 @@ func TestCatchupPacingAbortVsSetNoStuckPacing(t *testing.T) {
 	}
 }
 
-// TestCatchupPacingMonoNowZeroTimeBudget verifies that Phase 3a starting at
+// TestCatchupPacingMonoNowZeroTimeBudget verifies that live replay starting at
 // SimClock.MonoNow() == 0 activates time-budget pacing identically to
-// MonoNow() > 0 (both via Phase 3a check and via replay keepalive) and computes
+// MonoNow() > 0 (both via live replay check and via replay keepalive) and computes
 // dt from prevProgressMono == 0 instead of falling back to default interval.
 func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 	t.Run("keepalive_at_mono_zero", func(t *testing.T) {
@@ -1077,13 +1077,13 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 			}
 		}
 
-		// Baseline Phase 3a check at MonoNow() == 0 records hasPhase3aStart=true,
-		// phase3aStartMono=0, hasPrevGap=true, prevProgressMono=0.
+		// baseline live replay check at MonoNow() == 0 records hasLiveReplayStart=true,
+		// liveReplayStartMono=0, hasPrevGap=true, prevProgressMono=0.
 		resp := cl.primary.replica.HandleCatchupBlockChunk(CatchupChunkReqMsg{
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(startResp.SnapLSN),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		})
 		if !resp.OK || resp.EOF {
 			t.Fatalf("baseline check: want OK=true EOF=false, got %+v", resp)
@@ -1105,7 +1105,7 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 		}
 		stats := cl.primary.replica.CatchupPacingStats()
 		if !stats.Active {
-			t.Fatalf("expected keepalive time-budget pacing active when Phase 3a started at MonoNow()==0, stats=%+v", stats)
+			t.Fatalf("expected keepalive time-budget pacing active when live replay started at MonoNow()==0, stats=%+v", stats)
 		}
 		wantInterval := cl.primary.replica.catchupMaxPaceInterval()
 		if stats.Interval != wantInterval {
@@ -1113,7 +1113,7 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("phase3a_check_at_mono_zero", func(t *testing.T) {
+	t.Run("gap_check_at_mono_zero", func(t *testing.T) {
 		const stallTimeout = 200 * time.Millisecond
 		cl := newPacingCluster(t, 32, 128, stallTimeout)
 		cl.seedCold(2)
@@ -1149,7 +1149,7 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(startResp.SnapLSN),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		}); !resp.OK || resp.EOF {
 			t.Fatalf("baseline check: %+v", resp)
 		}
@@ -1160,12 +1160,12 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(startResp.SnapLSN + 2),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		}); !resp.OK || resp.EOF {
 			t.Fatalf("second check: %+v", resp)
 		}
 		if !cl.primary.replica.CatchupPacingStats().Active {
-			t.Fatal("expected Phase 3a time-budget pacing active when started at MonoNow()==0")
+			t.Fatal("expected live replay time-budget pacing active when started at MonoNow()==0")
 		}
 	})
 }
@@ -1452,7 +1452,7 @@ func TestCatchupPacingEndsAtBudget(t *testing.T) {
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(applied),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		})
 	}
 	if resp := check(); !resp.OK || resp.EOF {
@@ -1612,14 +1612,14 @@ func TestCatchupPacingIntervalFollowsReplayRateAndRetryLatchSurvivesAbort(t *tes
 			ShardID:   cl.shardID,
 			SessionID: startResp.SessionID,
 			Offset:    int64(lsn),
-			Length:    catchupPhase3aCheckLen,
+			Length:    catchupGapCheckLen,
 		})
 	}
 	if resp := check(applied); !resp.OK || resp.EOF {
 		t.Fatalf("baseline: %+v", resp)
 	}
 	// Trigger pacing with slow non-shrinking passes (dt=20ms, dRecs=1 -> 40ms).
-	for range catchupPhase3aPaceAfterNoShrink {
+	for range catchupLiveReplayPaceAfterNoShrink {
 		cl.clk.Advance(20 * time.Millisecond)
 		applied++
 		if err := cl.writeOne(cl.ctx); err != nil {
@@ -1698,11 +1698,11 @@ func TestCatchupPacingIntervalFollowsReplayRateAndRetryLatchSurvivesAbort(t *tes
 	}
 }
 
-// TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized verifies that full
-// catchup always queries the primary's Phase 3a gap check on pass 0 even when
+// TestCatchupPacingGapChecksGapWhenStream0NotInitialized verifies that full
+// catchup always queries the primary's replay gap check on pass 0 even when
 // the first Stream 0 batch has not yet arrived (!recv.initialized), preventing
 // premature Stream 0 closure into a Tail miss on an active shard.
-func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
+func TestCatchupPacingGapChecksGapWhenStream0NotInitialized(t *testing.T) {
 	const (
 		tailMax   = 16
 		liveBuf   = 128
@@ -1715,11 +1715,11 @@ func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
 		sawCheckBeforeInit atomic.Bool
 		releaseOnce        sync.Once
 		releaseLive        = make(chan struct{})
-		holdOnce           sync.Once
+		pauseLiveOnce      sync.Once
 	)
 	cl.mt.Register(cl.follower.addr, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == MsgCatchupLiveBatch {
-			holdOnce.Do(func() {
+			pauseLiveOnce.Do(func() {
 				select {
 				case <-releaseLive:
 				case <-ctx.Done():
@@ -1730,7 +1730,7 @@ func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
 	})
 	cl.mt.Register(cl.primary.addr, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == MsgCatchupBlockChunkReq {
-			if req, err := DecodeCatchupChunkReq(payload); err == nil && req.Filename == "" && req.Length == catchupPhase3aCheckLen {
+			if req, err := DecodeCatchupChunkReq(payload); err == nil && req.Filename == "" && req.Length == catchupGapCheckLen {
 				cl.follower.replica.catchupRecvMu.Lock()
 				recv := cl.follower.replica.catchupRecv
 				cl.follower.replica.catchupRecvMu.Unlock()
@@ -1751,7 +1751,7 @@ func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
 	sim.SetPointHook(func(point string) {
 		if point == "replica.catchup.before_install" {
 			// Write > CloseAt (4) records while the first Stream 0 batch is held
-			// in flight so !recv.initialized on entry to Phase 3a.
+			// in flight so !recv.initialized on entry to live replay.
 			for range 12 {
 				_ = cl.writeOne(cl.ctx)
 			}
@@ -1764,7 +1764,7 @@ func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
 		t.Fatalf("RunFullCatchup: %v", err)
 	}
 	if !sawCheckBeforeInit.Load() {
-		t.Fatal("expected Phase 3a check RPC on pass 0 even while !recv.initialized")
+		t.Fatal("expected live replay check RPC on pass 0 even while !recv.initialized")
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for !cl.followerInSync() && time.Now().Before(deadline) {
@@ -1807,7 +1807,7 @@ func TestCatchupChunkRejectsNegativeLength(t *testing.T) {
 	if resp := req("", 0); !resp.OK {
 		t.Fatalf("keepalive refused: %s", resp.ErrMsg)
 	}
-	if resp := req("", catchupPhase3aCheckLen); !resp.OK {
+	if resp := req("", catchupGapCheckLen); !resp.OK {
 		t.Fatalf("gap check refused: %s", resp.ErrMsg)
 	}
 	for _, length := range []int32{-2, -1 << 31} {
@@ -1815,8 +1815,8 @@ func TestCatchupChunkRejectsNegativeLength(t *testing.T) {
 			t.Fatalf("Length %d with no Filename was accepted: %+v", length, resp)
 		}
 	}
-	if resp := req("block-0", catchupPhase3aCheckLen); resp.OK {
-		t.Fatalf("Length %d with a Filename was accepted: %+v", catchupPhase3aCheckLen, resp)
+	if resp := req("block-0", catchupGapCheckLen); resp.OK {
+		t.Fatalf("Length %d with a Filename was accepted: %+v", catchupGapCheckLen, resp)
 	}
 }
 

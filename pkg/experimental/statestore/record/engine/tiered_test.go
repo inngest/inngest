@@ -1037,7 +1037,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		t.Fatalf("Close(1): %v", err)
 	}
 
-	// Verify separate cold and WAL directories actually hold their respective files.
+	// verify separate cold and WAL directories actually contain their respective files.
 	coldEntries, err := os.ReadDir(dataDir)
 	if err != nil {
 		t.Fatalf("ReadDir(dataDir): %v", err)
@@ -1498,7 +1498,7 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 		t.Fatalf("after defrag #1 + restart: Exists(victim) = (%v, %v), want (false, nil)", ex, err)
 	}
 
-	// Seal the new block holding the preserved tombstone and defrag AGAIN after
+	// seal the new block containing the preserved tombstone and defrag AGAIN after
 	// recovery to verify cold.HasOnDiskBlocks(victimID) survives restart!
 	if err := eng2.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock Block 3: %v", err)
@@ -1922,8 +1922,8 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 		t.Fatalf("SealActiveColdBlock(C): %v", err)
 	}
 
-	// Block B (0% live) and Block C (0% live, holds r1's tombstone) are sparsest
-	// and will be defragged before Block A (which still holds live r2).
+	// Block B (0% live) and Block C (0% live, contains r1's tombstone) are sparsest
+	// and will be defragged before Block A (which still contains live r2).
 	// Run two DefragSteps to recycle Block B and defrag Block C while Block A
 	// remains unrecycled!
 	for step := 0; step < 2; step++ {
@@ -2536,7 +2536,7 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	}
 
 	// Hot Delete(r1): oldColdLoc is zero so tombTargetBlocks[r1] is empty, while
-	// supersededColdBlocks[r1] still holds Block 1!
+	// supersededColdBlocks[r1] still contains Block 1!
 	if err := engDelete(ctx, eng, r1.RunID); err != nil {
 		t.Fatalf("Delete(r1): %v", err)
 	}
@@ -2559,7 +2559,7 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	// Advance past 5m tombstone TTL.
 	clock.Advance(10 * time.Minute)
 
-	// While Block 1 (holding anchor and superseded r1) is NOT recycled,
+	// while Block 1 (containing anchor and superseded r1) is NOT recycled,
 	// cold.HasOnDiskBlocks(r1) MUST remain true so cold defrag preserves r1's
 	// tombstone, while RunIndex's slot stays unpinned.
 	if !eng.cold.HasOnDiskBlocks(r1.RunID) {
@@ -2746,7 +2746,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 		t.Fatalf("DefragStep recycled block %d, want Block 1 (%d)", defragRes.BlockID, r1BlockID)
 	}
 
-	// Block 1 is now recycled, YET Block 2 holds the orphaned copy of r1!
+	// Block 1 is now recycled, YET Block 2 contains the orphaned copy of r1!
 	if !eng1.cold.HasOnDiskBlocks(r1.RunID) {
 		t.Fatalf("expected cold.HasOnDiskBlocks(r1) == true for orphaned copy in Block 2")
 	}
@@ -2782,7 +2782,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 		t.Fatalf("expected sleepers to fill and auto-seal Block 2 (%d)", block2ID)
 	}
 	// Delete the single sleeper that landed in Block 3 so Block 3 becomes 0% live
-	// once sealed, holding r1's tombstone.
+	// once sealed, containing r1's tombstone.
 	if err := engDelete(ctx, eng1, block3Sleeper.RunID); err != nil {
 		t.Fatalf("Delete(block3Sleeper): %v", err)
 	}
@@ -2808,7 +2808,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	}
 
 	// Defrag Block 3 (tombstone block): MUST preserve r1's tombstone because
-	// Block 2 still holds the orphaned copy of r1!
+	// Block 2 still contains the orphaned copy of r1!
 	tombDefrag, err := eng1.DefragStep()
 	if err != nil {
 		t.Fatalf("DefragStep(Block 3): %v", err)
@@ -2820,7 +2820,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	// Advance clock > 5m tombstone TTL: cold.HasOnDiskBlocks(r1) MUST still be true!
 	clock.Advance(10 * time.Minute)
 	if !eng1.cold.HasOnDiskBlocks(r1.RunID) {
-		t.Fatalf("expected cold.HasOnDiskBlocks(r1)==true while Block 2 still holds orphaned copy")
+		t.Fatalf("expected cold.HasOnDiskBlocks(r1)==true while Block 2 still contains orphaned copy")
 	}
 
 	// Hard crash and reopen: r1 MUST NOT resurrect!
@@ -2976,7 +2976,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 	if preserved < 1 {
 		_ = eng2.Close()
-		t.Fatalf("expected r1's tombstone preserved when defragging Block 3 while Block 1 holds gen=1, got preserved=%d", preserved)
+		t.Fatalf("expected r1's tombstone preserved when defragging Block 3 while Block 1 contains gen=1, got preserved=%d", preserved)
 	}
 	if !eng2.cold.HasOnDiskBlocks(r1.RunID) {
 		_ = eng2.Close()
@@ -3478,7 +3478,7 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 // TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime verifies that
 // TestTieredStripedWALHardCrashAndReclaim exercises an 8-stripe WAL with
 // T_wal = 2ms under concurrent Create, SaveStep, Delete, Migrate, and
-// ClaimFinalization, followed by FlushAgedRuns, ReclaimWAL, a second hot wave,
+// ClaimFinalization, followed by FlushAgedRuns, ReclaimWAL, a second hot batch,
 // SetWALDelay(0) drain across all 8 stripes, true hardCrash(PowerLossDropAll),
 // and reopen (including auto-detection without WithWALStripes).
 func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
@@ -3616,7 +3616,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("wave 1 worker failed: %v", err)
+		t.Fatalf("batch 1 worker failed: %v", err)
 	}
 
 	if err := eng1.FlushWAL(); err != nil {
@@ -3667,20 +3667,20 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 	// drained via SetWALDelay(0) right before hardCrash.
 	for i := 0; i < 16; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
-		stepPayload := []byte(fmt.Sprintf(`{"wave":2,"iter":%d}`, i))
-		w2Req := tieredCreateReq(id, 1, fmt.Sprintf("wave2-%d", i), []byte(`{"name":"striped/wave2"}`))
+		stepPayload := []byte(fmt.Sprintf(`{"batch":2,"iter":%d}`, i))
+		w2Req := tieredCreateReq(id, 1, fmt.Sprintf("secondBatch-%d", i), []byte(`{"name":"striped/secondBatch"}`))
 		w2Req.Meta.AuxVersion = 2
 		if _, err := eng1.CreateRecord(ctx, w2Req); err != nil {
-			t.Fatalf("wave 2 Create %d: %v", i, err)
+			t.Fatalf("batch 2 Create %d: %v", i, err)
 		}
 		if _, err := engAppendItem(ctx, eng1, id.RunID, "w2-s1", stepPayload, 0); err != nil {
-			t.Fatalf("wave 2 SaveStep %d: %v", i, err)
+			t.Fatalf("batch 2 SaveStep %d: %v", i, err)
 		}
 		if i%3 == 0 {
 			if err := engDelete(ctx, eng1, id.RunID); err != nil {
-				t.Fatalf("wave 2 Delete %d: %v", i, err)
+				t.Fatalf("batch 2 Delete %d: %v", i, err)
 			}
-			expectedDel[id.RunID] = expectedDeleted{id: id, idemKey: fmt.Sprintf("wave2-%d", i)}
+			expectedDel[id.RunID] = expectedDeleted{id: id, idemKey: fmt.Sprintf("secondBatch-%d", i)}
 		} else {
 			expectedLive[id.RunID] = &expectedRun{
 				id:    id,
@@ -3933,41 +3933,41 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 
 	// Create, flush to cold, and delete 2x maxRuns = 128 runs across cold blocks
-	// across 4 waves (reopening between waves with the exact same WithMaxRuns=64
-	// while keeping 1 live anchor per wave so all 128 cold tombstones remain
+	// across 4 batches (reopening between batches with the exact same WithMaxRuns=64
+	// while keeping 1 live anchor per batch so all 128 cold tombstones remain
 	// live on disk across multiple cold blocks).
 	var deletedIDs []tieredID
 	var liveIDs []tieredID
-	for wave := 0; wave < 4; wave++ {
-		var waveIDs []tieredID
+	for batch := 0; batch < 4; batch++ {
+		var batchIDs []tieredID
 		for i := 0; i < 32; i++ {
 			id := makeTieredID(rng, clock, acct, env, app, fn)
 			if _, err := tieredCreate(ctx, eng1, id, 1, "", []byte(`{"name":"cold-tomb-churn"}`)); err != nil {
-				t.Fatalf("wave %d Create %d: %v", wave, i, err)
+				t.Fatalf("batch %d Create %d: %v", batch, i, err)
 			}
-			waveIDs = append(waveIDs, id)
+			batchIDs = append(batchIDs, id)
 		}
-		for _, id := range waveIDs {
+		for _, id := range batchIDs {
 			if err := eng1.FlushRun(id.RunID); err != nil {
-				t.Fatalf("wave %d FlushRun: %v", wave, err)
+				t.Fatalf("batch %d FlushRun: %v", batch, err)
 			}
 		}
-		for _, id := range waveIDs {
+		for _, id := range batchIDs {
 			if err := engDelete(ctx, eng1, id.RunID); err != nil {
-				t.Fatalf("wave %d Delete: %v", wave, err)
+				t.Fatalf("batch %d Delete: %v", batch, err)
 			}
 			deletedIDs = append(deletedIDs, id)
 		}
 		if err := eng1.FlushTombstones(); err != nil {
-			t.Fatalf("wave %d FlushTombstones: %v", wave, err)
+			t.Fatalf("batch %d FlushTombstones: %v", batch, err)
 		}
 		if err := eng1.SealActiveColdBlock(); err != nil {
-			t.Fatalf("wave %d SealActiveColdBlock: %v", wave, err)
+			t.Fatalf("batch %d SealActiveColdBlock: %v", batch, err)
 		}
 		if err := eng1.FlushWAL(); err != nil {
-			t.Fatalf("wave %d FlushWAL: %v", wave, err)
+			t.Fatalf("batch %d FlushWAL: %v", batch, err)
 		}
-		// Restart between waves with the exact same WithMaxRuns(64) so cold
+		// restart between batches with the exact same WithMaxRuns(64) so cold
 		// tombstones accumulate to 2x maxRuns (128) on disk across 4 cold blocks!
 		hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
 		eng1 = openEng()
@@ -4318,9 +4318,9 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 			unsyncedCreated := make(map[ulid.ULID]tieredID)
 			unsyncedDeleted := make(map[ulid.ULID]struct{})
 
-			// Phase 1: Create normal runs + >256 KiB Jumbo runs, flush via FlushAgedRuns
+			// create normal runs + >256 KiB Jumbo runs, flush via FlushAgedRuns
 			// (WriteRunsBatch), delete enough to make blocks sparse, Seal + DefragStep (block recycle).
-			var phase1IDs []tieredID
+			var initialIDs []tieredID
 			for i := 0; i < 18; i++ {
 				id := makeTieredID(rng, clock, acct, env, app, fn)
 				if _, err := tieredCreate(ctx, eng1, id, 1, fmt.Sprintf("fz-%d-%d", seedIdx, i), []byte(`{"name":"fuzz-p1"}`)); err != nil {
@@ -4339,18 +4339,18 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 					id:    id,
 					steps: map[string][]byte{"s1": payload},
 				}
-				phase1IDs = append(phase1IDs, id)
+				initialIDs = append(initialIDs, id)
 			}
 
 			// Batch flush all 18 runs via FlushAgedRuns (WriteRunsBatch + Jumbo).
 			clock.Advance(5 * time.Second)
-			if n, err := eng1.FlushAgedRuns(); err != nil || n != len(phase1IDs) {
-				t.Fatalf("FlushAgedRuns = (%d, %v), want %d", n, err, len(phase1IDs))
+			if n, err := eng1.FlushAgedRuns(); err != nil || n != len(initialIDs) {
+				t.Fatalf("FlushAgedRuns = (%d, %v), want %d", n, err, len(initialIDs))
 			}
 
 			// Delete ~65% of runs (including some Jumbo runs), flush tombstones,
 			// seal active block, and run DefragStep to exercise block recycling!
-			for i, id := range phase1IDs {
+			for i, id := range initialIDs {
 				if i%3 == 0 {
 					continue
 				}
@@ -4370,7 +4370,7 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 				t.Fatalf("DefragStep: %v", err)
 			}
 
-			// Phase 2: Wake up surviving cold runs with a durable delta step, then flush
+			// wake up surviving cold runs with a durable delta step, then flush
 			// one more batch and leave unsynced WAL + cold writes in flight right before crash!
 			for _, tr := range durableLive {
 				delta := makeJSONString(4<<10, 'd')
@@ -4380,12 +4380,12 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 				tr.steps["s-delta"] = delta
 			}
 
-			// Ensure all Phase 1 & Phase 2 mutations are 100% durable before starting unsynced writes.
+			// ensure all mutations from both batches are 100% durable before starting unsynced writes.
 			if err := eng1.FlushWAL(); err != nil {
 				t.Fatalf("FlushWAL baseline: %v", err)
 			}
 
-			// Phase 3: Switch to T_wal = 500ms so subsequent writes are buffered/in-flight
+			// switch to T_wal = 500ms so subsequent writes are buffered/in-flight
 			// AND also inject unsynced cold Pwrites (simulating mid-op torn writes on coldFS
 			// & walFS during power loss).
 			eng1.SetWALDelay(500 * time.Millisecond)
@@ -4882,32 +4882,32 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 	evt := [][]byte{[]byte(`{"name":"maint-25h"}`)}
 	stepPayload := makeJSONString(2048, 'm')
 
-	// Churn for 25 simulated hours (50 waves x 30m = 25h), 16 runs per wave = 800 total runs
+	// churn for 25 simulated hours (50 batches x 30m = 25h), 16 runs per batch = 800 total runs
 	// inside a tiny WithMaxRuns(64) index!
-	for wave := 0; wave < 50; wave++ {
-		waveIDs := make([]tieredID, 16)
+	for batch := 0; batch < 50; batch++ {
+		batchIDs := make([]tieredID, 16)
 		for i := 0; i < 16; i++ {
 			id := makeTieredID(rng, clock, acct, env, app, fn)
-			waveIDs[i] = id
-			if _, err := tieredCreate(ctx, eng, id, 1, fmt.Sprintf("w%d-r%d", wave, i), evt...); err != nil {
-				t.Fatalf("wave %d Create %d failed: %v", wave, i, err)
+			batchIDs[i] = id
+			if _, err := tieredCreate(ctx, eng, id, 1, fmt.Sprintf("w%d-r%d", batch, i), evt...); err != nil {
+				t.Fatalf("batch %d Create %d failed: %v", batch, i, err)
 			}
 			if _, err := engAppendItem(ctx, eng, id.RunID, "s1", stepPayload, 0); err != nil {
-				t.Fatalf("wave %d SaveStep %d failed: %v", wave, i, err)
+				t.Fatalf("batch %d SaveStep %d failed: %v", batch, i, err)
 			}
 		}
 		// Advance past flushAgeSec so maintenance flushes runs to cold and sees active block.
 		clock.Advance(15 * time.Second)
 		eng.runMaintenanceOnce()
 
-		// Delete all 16 cold runs in this wave.
-		for _, id := range waveIDs {
+		// delete all 16 cold runs in this batch.
+		for _, id := range batchIDs {
 			if err := engDelete(ctx, eng, id.RunID); err != nil {
-				t.Fatalf("wave %d Delete failed: %v", wave, err)
+				t.Fatalf("batch %d Delete failed: %v", batch, err)
 			}
 		}
 
-		// Advance 29m45s (total 30m/wave) and run maintenance passes so idle active
+		// advance 29m45s (total 30m/batch) and run maintenance passes so idle active
 		// cold block seals, defrag reclaims it, aux spills/prunes, and WAL reclaims.
 		clock.Advance(15 * time.Minute)
 		eng.runMaintenanceOnce()

@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -216,12 +216,12 @@ func setupRF1PrimaryAndCatchupFollower(
 	return primary, follower
 }
 
-// TestCatchupPhase3DoesNotSelfAbortOnLiveWrites checks that the primary detaches
+// TestCatchupReplayDoesNotSelfAbortOnLiveWrites checks that the primary detaches
 // the tail subscriber when the follower closes Stream 0 for final replay and
 // returns catchupClosingReason.  a burst of more than 500 writes with an
 // 8-record live buffer causes no tail overflows or aborts.  the follower
 // reaches InSync.
-func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
+func TestCatchupReplayDoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	coord := NewMemCoordinator(clk)
@@ -237,7 +237,7 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	defer primary.close()
 	defer follower.close()
 
-	// Seed cold blocks so full 3-phase catchup runs.
+	// seed cold blocks so full catchup runs.
 	for i := uint64(1); i <= 6; i++ {
 		id, err := structuralCreateRun(ctx, primary.eng, 100+i, fmt.Sprintf("seed-%d", i))
 		if err != nil {
@@ -280,7 +280,7 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 			}
 			// Now burst 550 writes >> CatchupLiveBufSize(8) while follower has not sent CatchupDone yet!
 			for i := range 550 {
-				if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("phase3-burst-%d", i)); err != nil {
+				if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("replay-burst-%d", i)); err != nil {
 					burstErr.Store(err)
 					return
 				}
@@ -291,7 +291,7 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 
 	catchupFS := sim.NewSimFS(sim.NewRand(12001))
 	if err := follower.replica.RunFullCatchup(ctx, primary.addr, catchupFS); err != nil {
-		t.Fatalf("RunFullCatchup failed (P0-1 regression): %v", err)
+		t.Fatalf("RunFullCatchup failed: %v", err)
 	}
 	if v := burstErr.Load(); v != nil {
 		t.Fatalf("primary burst write failed: %v", v)
@@ -310,7 +310,7 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	})
 
 	_, pLSN, _, pHash := primary.eng.WALState()
-	waitStructuralCondition(t, 5*time.Second, "follower WAL parity after 550+ Phase 3 writes", func() bool {
+	waitStructuralCondition(t, 5*time.Second, "follower WAL parity after 550+ replay writes", func() bool {
 		_, fLSN, _, _ := follower.eng.WALState()
 		return fLSN >= pLSN
 	})
@@ -359,30 +359,30 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 	}
 
 	var (
-		phase2BurstOnce sync.Once
-		inPhase3Replay  atomic.Bool
-		phase3Writes    atomic.Int32
-		writeErr        atomic.Value
-		nextID          atomic.Uint64
+		snapshotBurstOnce sync.Once
+		inReplay          atomic.Bool
+		replayWrites      atomic.Int32
+		writeErr          atomic.Value
+		nextID            atomic.Uint64
 	)
 	nextID.Store(2000)
 
-	// 1) During Phase 2 (before_install), burst 120 live writes (> TailMaxRecords=64)
-	//    so catchupWAL holds a large backlog.
+	// 1) During snapshot transfer (before_install), burst 120 live writes (> TailMaxRecords=64)
+	//    so catchupWAL contains a large backlog.
 	// 2. during replay, each replayed record triggers a primary write, up to
 	//    90 writes.  the follower must replay while Stream 0 is open or those
 	//    writes evict appliedLSN+1 from the 64-record Tail before CatchupDone.
 	sim.SetPointHook(func(point string) {
 		switch point {
 		case "replica.catchup.before_install":
-			phase2BurstOnce.Do(func() {
+			snapshotBurstOnce.Do(func() {
 				for i := range 120 {
-					if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("p2-live-%d", i)); err != nil {
+					if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("copy-live-%d", i)); err != nil {
 						writeErr.Store(err)
 						return
 					}
 				}
-				// Wait for Stream 0 to deliver the Phase 2 backlog into catchupWAL.
+				// wait for Stream 0 to deliver the backlog from the snapshot transfer into catchupWAL.
 				_, pLSN, _, _ := primary.eng.WALState()
 				deadline := time.Now().Add(2 * time.Second)
 				for time.Now().Before(deadline) {
@@ -401,19 +401,19 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 				}
 			})
 		case "replica.catchup.before_replay_live":
-			inPhase3Replay.Store(true)
+			inReplay.Store(true)
 		case "engine.apply.after_record":
-			if !inPhase3Replay.Load() {
+			if !inReplay.Load() {
 				return
 			}
-			n := phase3Writes.Add(1)
+			n := replayWrites.Add(1)
 			if n <= 90 {
-				if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("p3-live-%d", n)); err != nil {
+				if _, err := structuralCreateRun(ctx, primary.eng, nextID.Add(1), fmt.Sprintf("replay-live-%d", n)); err != nil {
 					writeErr.Store(err)
 				}
 			}
 		case "replica.catchup.before_done_rpc":
-			inPhase3Replay.Store(false)
+			inReplay.Store(false)
 		}
 	})
 	defer sim.SetPointHook(nil)
@@ -425,8 +425,8 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 	if v := writeErr.Load(); v != nil {
 		t.Fatalf("concurrent write failed: %v", v)
 	}
-	if got := phase3Writes.Load(); got < 90 {
-		t.Fatalf("expected >= 90 primary writes during Phase 3 replay, got %d", got)
+	if got := replayWrites.Load(); got < 90 {
+		t.Fatalf("expected >= 90 primary writes during replay, got %d", got)
 	}
 
 	waitStructuralCondition(t, 5*time.Second, "follower expanded into InSync on first try", func() bool {
@@ -435,7 +435,7 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 	})
 
 	if got := needCatchupCount.Load(); got != 0 {
-		t.Fatalf("primary saw %d NeedCatchup retries after CatchupDone (Tail evicted appliedLSN+1; P0-2 regression)", got)
+		t.Fatalf("primary saw %d NeedCatchup retries after CatchupDone (Tail evicted appliedLSN+1)", got)
 	}
 
 	_, pLSN, _, pHash := primary.eng.WALState()

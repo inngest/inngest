@@ -230,7 +230,7 @@ func (s *Shard) runClusterShardLoop(
 			return
 		}
 
-		// Never hold WorkerSemaphore slots across parked ClaimWork RPCs: idle
+		// never reserve WorkerSemaphore slots across parked ClaimWork RPCs: idle
 		// shards would otherwise starve hot shards when freeSlots < numShards.
 		// When saturated, block cleanly on Acquire+Release to wake as soon as a
 		// worker finishes without busy-spinning, then claim provisionally with

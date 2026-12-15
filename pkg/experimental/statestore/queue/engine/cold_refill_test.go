@@ -161,13 +161,13 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 			ItemID:  []byte(fmt.Sprintf("w1-%d", i)),
 			GroupID: gid,
 			AtMS:    now + int64(i*10),
-			Payload: []byte("wave1"),
+			Payload: []byte("firstBatch"),
 		}); err != nil {
 			t.Fatalf("Enqueue w1-%d: %v", i, err)
 		}
 	}
 	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
-		t.Fatalf("FlushAndCheckpoint wave 1: %v", err)
+		t.Fatalf("FlushAndCheckpoint %v", err)
 	}
 	env.clk.Advance(time.Second)
 	for i := 0; i < 5; i++ {
@@ -191,16 +191,16 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 			ItemID:  []byte(fmt.Sprintf("w2-%d", i)),
 			GroupID: gid,
 			AtMS:    now2 + int64(i*10),
-			Payload: []byte(fmt.Sprintf("wave2-%d", i)),
+			Payload: []byte(fmt.Sprintf("secondBatch-%d", i)),
 		}); err != nil {
 			t.Fatalf("Enqueue w2-%d: %v", i, err)
 		}
 	}
 	if tbl.Stats().ColdItemCount != 4 {
-		t.Fatalf("expected 4 cold items in wave 2, got %d", tbl.Stats().ColdItemCount)
+		t.Fatalf("expected 4 cold items in batch 2, got %d", tbl.Stats().ColdItemCount)
 	}
 	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
-		t.Fatalf("FlushAndCheckpoint wave 2: %v", err)
+		t.Fatalf("FlushAndCheckpoint %v", err)
 	}
 
 	env.crashAndReopen(ctx)
@@ -211,25 +211,25 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 	for len(got) < 5 {
 		resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1})
 		if err != nil {
-			t.Fatalf("ClaimBatch wave 2 post-crash: %v", err)
+			t.Fatalf("ClaimBatch batch 2 post-crash: %v", err)
 		}
 		if len(resp.Items) == 0 {
-			t.Fatalf("wave 2 items lost after drained-lane reappend recovery: got %v", got)
+			t.Fatalf("batch 2 items lost after drained-lane reappend recovery: got %v", got)
 		}
 		it := resp.Items[0]
 		got = append(got, string(it.ItemID))
 		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
-			t.Fatalf("Ack wave 2: %v", err)
+			t.Fatalf("Ack %v", err)
 		}
 	}
 	for i := 1; i <= 5; i++ {
 		want := fmt.Sprintf("w2-%d", i)
 		if got[i-1] != want {
-			t.Fatalf("wave 2 item[%d]=%s, want %s (all=%v)", i-1, got[i-1], want, got)
+			t.Fatalf("batch 2 item[%d]=%s, want %s (all=%v)", i-1, got[i-1], want, got)
 		}
 	}
 	if resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 5}); err != nil || len(resp.Items) != 0 {
-		t.Fatalf("drained wave 1 resurrected or extra items present: %+v err=%v", resp.Items, err)
+		t.Fatalf("drained batch 1 resurrected or extra items present: %+v err=%v", resp.Items, err)
 	}
 }
 

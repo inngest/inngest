@@ -17,7 +17,7 @@ import (
 )
 
 // markerSyncFaultFS wraps *sim.SimFS to inject EIO on SyncDir/marker writes
-// after an unlink of install.inprogress, simulating the exact P0 crash/EIO
+// after an unlink of install.inprogress, simulating the crash/EIO
 // window where installmarker.Remove unlinks the file and then fails SyncDir.
 type markerSyncFaultFS struct {
 	*sim.SimFS
@@ -138,12 +138,12 @@ func (e *abortWipingMapEngine) abortCalls() int {
 	return e.abortCallCount
 }
 
-// TestRuntimeInstallP0MarkerRemoveFailureThenAbort verifies that when
+// TestRuntimeInstallMarkerRemoveFailureThenAbort verifies that when
 // RemoveInstallMarker fails AFTER unlinking install.inprogress (e.g., SyncDir
-// returns EIO while WAL already holds RecShardReset(snapLSN)), a subsequent
+// returns EIO while WAL already contains RecShardReset(snapLSN)), a subsequent
 // AbortSnapshotInstall NEVER deletes the installed snapshot data without a
 // durable install marker on disk.
-func TestRuntimeInstallP0MarkerRemoveFailureThenAbort(t *testing.T) {
+func TestRuntimeInstallMarkerRemoveFailureThenAbort(t *testing.T) {
 	const (
 		shardID    uint32 = 42
 		snapTerm   uint64 = 3

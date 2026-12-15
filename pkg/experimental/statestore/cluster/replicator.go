@@ -2131,7 +2131,7 @@ func (r *Replicator) recordPeerRecovered(p *peerState, ackedLSN uint64) {
 }
 
 // CanShrinkPeer reports whether shrinking peerID out of InSync preserves at
-// least one durable or in-sync replica holding every record up to committedLSN.
+// least one durable or in-sync replica containing every record up to committedLSN.
 // If another in-sync follower remains, at least one remaining in-sync follower
 // must have acknowledged committedLSN. If shrinking drops the shard to RF=1,
 // the primary's own WAL is flushed and verified durable up to committedLSN.
@@ -3417,7 +3417,7 @@ func (r *Replicator) spawnDataBatchRPC(
 				*bp = payload[:0]
 				releaseBinBuf(bp)
 			}
-			// Hold physical/node byte reservations strictly until bp is released
+			// keep physical/node byte reservations strictly until bp is released
 			// (surviving clearInFlightLocked resets).
 			res.release()
 		}
@@ -3884,7 +3884,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 				return false, false
 			}
 			// No common ancestor found in primary Tail or WAL (or repeated
-			// truncation failures); fall back cleanly to 3-phase catchup.
+			// truncation failures); fall back cleanly to catchup.
 			r.recordReplBatchError(p, "need_truncate", fmt.Errorf("truncate schedule failed (%s); falling back to catchup", ack.ErrMsg), true, "first_lsn", firstSentLSN)
 			truncFailed = true
 			ack.NeedCatchup = true

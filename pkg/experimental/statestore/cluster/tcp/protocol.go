@@ -343,7 +343,7 @@ func isPriorityControlMsg(msgID uint8) bool {
 }
 
 // msgIDWatchTableReq is the wire message ID for long-polling
-// cluster.MsgWatchTableReq. Long-polling watches hold their handler slot for
+// cluster.MsgWatchTableReq.  Long-polling watches use their handler slot for
 // seconds waiting on routing table updates, so they stay on the high-capacity
 // controlHandlerSem rather than sharing the bounded short-RPC coordHandlerSem
 // with lease/heartbeat RPCs.

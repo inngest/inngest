@@ -214,7 +214,7 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 				keys[i] = fmt.Sprintf("k%02d", i)
 			}
 
-			// committedOracle holds the authoritative committed idempotency map.
+			// committedOracle contains the authoritative committed idempotency map.
 			committedOracle := make(map[string]oracleIdemVal)
 			// pendingRestoreOracle is set when a Restore was attempted with an injected
 			// mid-flight fault so recovery may land on either pre-restore state,
@@ -540,7 +540,7 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 						}
 					default:
 						// Exercise AppendShardReset ahead of idem.snap right before crash on a
-						// subset of seeds (Phase 1 only) to verify zero silent empty boot.
+						// subset of seeds (before the first crash) to verify zero silent empty boot.
 						if phase == "p1" && i >= ops-4 && len(committedOracle) > 0 && rng.IntN(3) == 0 {
 							_, durLSN, _, _ := s.WALState()
 							term++
@@ -556,7 +556,7 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 				}
 			}
 
-			// Phase 1 -> Crash #1 -> Reopen #1 -> Verify.
+			// crash #1 -> Reopen #1 -> Verify.
 			s1, coord1, w1 := openStore()
 			if _, err := s1.AppendTermBarrier(term); err != nil {
 				failf("AppendTermBarrier: %v", err)
@@ -570,7 +570,7 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 			s2, coord2, w2 := openStore()
 			verifyRecovered(s2, "after-crash-1")
 
-			// Phase 2 -> Crash #2 -> Reopen #2 -> Verify.
+			// crash #2 -> Reopen #2 -> Verify.
 			runPhase(s2, coord2, w2, "p2", 25+rng.IntN(20))
 			mode2 := crashModes[rng.IntN(len(crashModes))]
 			note("CRASH #2 mode=%d", mode2)

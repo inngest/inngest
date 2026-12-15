@@ -12,7 +12,7 @@
  * PopFIFO lazy skips).
  *
  * Storage architecture (scale-ready cold tier):
- *   - DRAM groupJobTracker (inTracker) holds ONLY Hot, L0, and InProg items.
+ *   - DRAM groupJobTracker (inTracker) contains ONLY Hot, L0, and InProg items.
  *   - Cold items live in coldqueue + ColdIndex (inColdIdx), masked by leaf-
  *     locked tombstones + coldSuperseded (supersededLSN).
  *   - Cold mutations and claims record supersededLSN and promote/delete off
@@ -335,11 +335,11 @@ StageMutateReplacePayload(i) ==
   /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 -----------------------------------------------------------------------------
-\* Replica-local tier movement: SpillHotToCold, 2-phase Refill (Begin/Finish),
+\* Replica-local tier movement: SpillHotToCold, Refill (Begin/Finish),
 \* and dead cold copy reclamation (TrimDeadCold).
 
 \* SpillHotToCold is node-local and NOT replicated via WAL. Leader and Follower
-\* can hold the same logical item in completely different physical tiers.
+\* can store the same logical item in completely different physical tiers.
 \* Removes the item from DRAM groupJobTracker (inTracker = FALSE) and indexes
 \* it in ColdIndex (inColdIdx = TRUE).
 SpillHotToCold(r, i) ==
@@ -681,7 +681,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Safety Invariants (ALL MUST HOLD in clean QueueWorkConservation.cfg).
+\* Safety Invariants (ALL must be true in clean QueueWorkConservation.cfg).
 
 \* 1. Every item committed as live in the applied WAL prefix MUST remain in a
 \*    live tier — tracked in DRAM groupJobTracker if Hot/L0/InProg, or indexed
@@ -700,8 +700,8 @@ InvNoDroppedWork ==
                  /\ rep[r][i].mutLSN > rep[r][i].supersededLSN)
 
 \* 2. No deleted/acked item may ever be resurrected or orphaned in Hot/L0/Cold/
-\*    InProg; DRAM tracker holds Hot+L0+InProg ONLY (zero cold items); ColdIndex
-\*    + inTransitCold hold Cold ONLY; and coldCount obeys the single-accounting-
+\*    InProg; DRAM tracker contains Hot+L0+InProg ONLY (zero cold items); ColdIndex
+\*    + inTransitCold track Cold ONLY; and coldCount obeys the single-accounting-
 \*    point invariant (upper bound >= |live Cold|, exact once deadColdCount = 0).
 InvNoSkippedOrOrphanedWork ==
   \A r \in Replicas :
@@ -731,7 +731,7 @@ InvReplicaLogicalEquivalence ==
             /\ sL.atMS = sF.atMS
             /\ sL.attempt = sF.attempt)
 
-\* 4. Arena handle integrity: every live item in Hot, L0, or InProg MUST hold
+\* 4. Arena handle integrity: every live item in Hot, L0, or InProg must have
 \*    a valid arena handle (never InvalidArenaHandle even under arena pressure).
 InvLiveArenaHandleValid ==
   \A r \in Replicas :

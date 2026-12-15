@@ -29,51 +29,51 @@ import (
 const finalizeArenaChunkBytes int64 = 64 // Dedicated finalize slab chunk size for payload-free F
 
 type finalizeProdCluster struct {
-	t                 *testing.T
-	clk               sys.Clock
-	coord             *MemCoordinator
-	ctrl              *Controller
-	nodeIDs           []string
-	azs               map[string]string
-	dataDirs          map[string]string
-	bootSeq           map[string]int
-	addrs             map[string]string
-	rawTransports     map[string]*tcp.Transport
-	spyTransports     map[string]*catchupStartSpyTransport
-	nodes             map[string]*Node
-	handlerMu         sync.RWMutex
-	handlers          map[string]Handler
-	closedMu          sync.Mutex
-	closedNodes       map[string]bool
-	clientTr          *tcp.Transport
-	client            *Client
-	leaderNodeID      string
-	sid0              uint32
-	sid1              uint32
-	origPrimary       string
-	survivingFollower string
+	t                    *testing.T
+	clk                  sys.Clock
+	coord                *MemCoordinator
+	ctrl                 *Controller
+	nodeIDs              []string
+	azs                  map[string]string
+	dataDirs             map[string]string
+	bootSeq              map[string]int
+	addrs                map[string]string
+	rawTransports        map[string]*tcp.Transport
+	spyTransports        map[string]*catchupStartSpyTransport
+	nodes                map[string]*Node
+	handlerMu            sync.RWMutex
+	handlers             map[string]Handler
+	closedMu             sync.Mutex
+	closedNodes          map[string]bool
+	clientTr             *tcp.Transport
+	client               *Client
+	leaderNodeID         string
+	sid0                 uint32
+	sid1                 uint32
+	origPrimary          string
+	survivingFollower    string
 	arenaMaxBytes        int64
 	finalizePoolMaxBytes int64
 	maxKHot              int
-	minKHot           int
-	l0SlotMaxBytes    int64
-	queueLeaderIntv   time.Duration
-	queueMaintIntv    time.Duration
-	kvPersistIntv     time.Duration
-	kvPersistMinIntv  time.Duration
-	handlerWrap       func(id string, h Handler) Handler
-	ctx               context.Context
-	cancel            context.CancelFunc
+	minKHot              int
+	l0SlotMaxBytes       int64
+	queueLeaderIntv      time.Duration
+	queueMaintIntv       time.Duration
+	kvPersistIntv        time.Duration
+	kvPersistMinIntv     time.Duration
+	handlerWrap          func(id string, h Handler) Handler
+	ctx                  context.Context
+	cancel               context.CancelFunc
 }
 
 type finalizeProdClusterOpts struct {
 	arenaMaxBytes        int64
 	finalizePoolMaxBytes int64
 	maxKHot              int
-	minKHot         int
-	l0SlotMaxBytes  int64
-	queueLeaderIntv time.Duration
-	queueMaintIntv  time.Duration
+	minKHot              int
+	l0SlotMaxBytes       int64
+	queueLeaderIntv      time.Duration
+	queueMaintIntv       time.Duration
 	// kvPersistIntv and kvPersistMinIntv set how often a follower applies
 	// committed queue records.  a longer interval leaves a deferred-apply
 	// backlog on the follower.
@@ -126,29 +126,29 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 	ctx, cancel := context.WithTimeout(context.Background(), opts.ctxTimeout)
 	clk := sys.NewRealClock()
 	fc := &finalizeProdCluster{
-		t:                t,
-		clk:              clk,
-		nodeIDs:          []string{"fin1", "fin2", "fin3"},
-		azs:              map[string]string{"fin1": "az-a", "fin2": "az-b", "fin3": "az-c"},
-		dataDirs:         make(map[string]string, numNodes),
-		bootSeq:          make(map[string]int, numNodes),
-		addrs:            make(map[string]string, numNodes),
-		rawTransports:    make(map[string]*tcp.Transport, numNodes),
-		spyTransports:    make(map[string]*catchupStartSpyTransport, numNodes),
-		nodes:            make(map[string]*Node, numNodes),
-		handlers:         make(map[string]Handler, numNodes),
-		closedNodes:      make(map[string]bool, numNodes),
+		t:                    t,
+		clk:                  clk,
+		nodeIDs:              []string{"fin1", "fin2", "fin3"},
+		azs:                  map[string]string{"fin1": "az-a", "fin2": "az-b", "fin3": "az-c"},
+		dataDirs:             make(map[string]string, numNodes),
+		bootSeq:              make(map[string]int, numNodes),
+		addrs:                make(map[string]string, numNodes),
+		rawTransports:        make(map[string]*tcp.Transport, numNodes),
+		spyTransports:        make(map[string]*catchupStartSpyTransport, numNodes),
+		nodes:                make(map[string]*Node, numNodes),
+		handlers:             make(map[string]Handler, numNodes),
+		closedNodes:          make(map[string]bool, numNodes),
 		arenaMaxBytes:        opts.arenaMaxBytes,
 		finalizePoolMaxBytes: opts.finalizePoolMaxBytes,
 		maxKHot:              opts.maxKHot,
-		minKHot:          opts.minKHot,
-		l0SlotMaxBytes:   opts.l0SlotMaxBytes,
-		queueLeaderIntv:  opts.queueLeaderIntv,
-		queueMaintIntv:   opts.queueMaintIntv,
-		kvPersistIntv:    opts.kvPersistIntv,
-		kvPersistMinIntv: opts.kvPersistMinIntv,
-		ctx:              ctx,
-		cancel:           cancel,
+		minKHot:              opts.minKHot,
+		l0SlotMaxBytes:       opts.l0SlotMaxBytes,
+		queueLeaderIntv:      opts.queueLeaderIntv,
+		queueMaintIntv:       opts.queueMaintIntv,
+		kvPersistIntv:        opts.kvPersistIntv,
+		kvPersistMinIntv:     opts.kvPersistMinIntv,
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 
 	for _, id := range fc.nodeIDs {
@@ -859,7 +859,7 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	}
 	rng.Shuffle(len(kinds), func(i, j int) { kinds[i], kinds[j] = kinds[j], kinds[i] })
 
-	// Pin two scavenge-drop runs to predictable wave positions (batch 0 and batch 4) so
+	// pin two scavenge-drop runs to predictable batch positions (batch 0 and batch 4) so
 	// both pre-failover and post-failover scavenge drops are exercised deterministically.
 	scavIndices := []int{}
 	for i, k := range kinds {
@@ -1106,9 +1106,9 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		r.startDropped = true
 	}
 
-	// enqueueWave enqueues Start jobs for runs[startIdx:endIdx] (except scavenge-drop
+	// enqueueBatch enqueues Start jobs for runs[startIdx:endIdx] (except scavenge-drop
 	// runs, which are handled explicitly via driveScavengeDrop).
-	enqueueWave := func(startIdx, endIdx int) {
+	enqueueBatch := func(startIdx, endIdx int) {
 		nowMS := fc.clk.NowMS()
 		for i := startIdx; i < endIdx; i++ {
 			r := runs[i]
@@ -1133,11 +1133,11 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		}
 	}
 
-	// drainWave processes all queued jobs (Starts, follow-up steps via CommitLease
+	// drainBatch processes all queued jobs (Starts, follow-up steps via CommitLease
 	// or Enqueue+Ack, and F jobs with simulated F handler failure + QueueInspectRun)
 	// until every run in runs[startIdx:endIdx] has completed.
-	drainWave := func(startIdx, endIdx int) {
-		waveDone := func() bool {
+	drainBatch := func(startIdx, endIdx int) {
+		batchDone := func() bool {
 			for i := startIdx; i < endIdx; i++ {
 				r := runs[i]
 				if r.kind == kindPlainNoFinalize {
@@ -1154,8 +1154,8 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		}
 
 		deadline := time.Now().Add(45 * time.Second)
-		for !waveDone() {
-			require.True(t, time.Now().Before(deadline), "drainWave[%d:%d] timed out", startIdx, endIdx)
+		for !batchDone() {
+			require.True(t, time.Now().Before(deadline), "drainBatch[%d:%d] timed out", startIdx, endIdx)
 			progressed := false
 
 			for _, sid := range shardIDs {
@@ -1294,15 +1294,15 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		}
 	}
 
-	// --- Phase 1: batch 0 (runs 0..11) including pre-failover scavenge-drop run 2 ---
-	enqueueWave(0, 12)
+	// --- batch 0 (runs 0..11) including pre-failover scavenge-drop run 2 ---
+	enqueueBatch(0, 12)
 	driveScavengeDrop(runs[2])
-	drainWave(0, 12)
-	fc.assertReplicaRunTrackerParity(fc.sid0, 2, "after_wave_0_sid0")
-	fc.assertReplicaRunTrackerParity(fc.sid1, 2, "after_wave_0_sid1")
+	drainBatch(0, 12)
+	fc.assertReplicaRunTrackerParity(fc.sid0, 2, "after_batch_0_sid0")
+	fc.assertReplicaRunTrackerParity(fc.sid1, 2, "after_batch_0_sid1")
 
-	// --- Phase 2: batch 1 (runs 12..19) + mid-run primary kill & PacificA failover ---
-	enqueueWave(12, 20)
+	// --- batch 1 (runs 12..19) + mid-run primary kill & PacificA failover ---
+	enqueueBatch(12, 20)
 	// Confirm a few Starts on sid0 so active tracked FinalizeOnEmpty runs exist right
 	// across the primary crash and failover!
 	confirmedAcrossFailover := 0
@@ -1372,13 +1372,13 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	})
 
 	// Finish draining batch 1 on the new primary!
-	drainWave(12, 20)
+	drainBatch(12, 20)
 
-	// --- Phase 3: Advance WAL & create active tracked state, then wipe & restart origPrimary
+	// --- Advance WAL & create active tracked state, then wipe & restart origPrimary
 	//              for a real 2-family (Block + Pebble Aux) TCP snapshot catchup! ---
 	// Enqueue batch 2 (runs 20..27) and confirm a few runs so RunTrackerSnapshot is NON-EMPTY
 	// when the wiped follower catches up via 2-family snapshot!
-	enqueueWave(20, 28)
+	enqueueBatch(20, 28)
 	// Also pump enough WAL bytes on new primary of sid0 to roll past segment 1.
 	newPrimaryNode := fc.nodes[fc.survivingFollower]
 	newPrimaryQS := newPrimaryNode.QueueShard(fc.sid0)
@@ -1434,12 +1434,12 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	fc.assertReplicaRunTrackerParity(fc.sid0, 2, "mid_run_post_2family_catchup_sid0")
 
 	// Drain batch 2 (runs 20..27).
-	drainWave(20, 28)
+	drainBatch(20, 28)
 
-	// --- Phase 4: batch 3 (runs 28..35) including post-failover scavenge-drop run 30 ---
-	enqueueWave(28, totalRuns)
+	// --- batch 3 (runs 28..35) including post-failover scavenge-drop run 30 ---
+	enqueueBatch(28, totalRuns)
 	driveScavengeDrop(runs[30])
-	drainWave(28, totalRuns)
+	drainBatch(28, totalRuns)
 
 	// --- Quiescence Verification ---
 	// 1. Verify all 4 fault-injection categories fired.

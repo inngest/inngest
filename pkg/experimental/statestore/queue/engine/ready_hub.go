@@ -1592,7 +1592,7 @@ func (h *ReadyHub) TakeProbeCursors() (dramProbeCursor, coldProbeCursor, uint64)
 
 // CommitProbeCursors persists updated DRAM and cold probe cursors and clears
 // overflow flags once a full scan finishes with no intervening cap evictions
-// and ReadyHub holds at least tableResidentReadyCount entries.
+// and ReadyHub contains at least tableResidentReadyCount entries.
 func (h *ReadyHub) CommitProbeCursors(
 	dramCursor dramProbeCursor,
 	dramScanned bool,

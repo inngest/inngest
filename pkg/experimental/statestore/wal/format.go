@@ -375,7 +375,7 @@ func decodeCheckpointV3(buf []byte) (ckpts, committed, forgotten []checkpointEnt
 //
 // Shard states (StateLen/28 entries, sorted ascending by ShardID) are the
 // durable ShardState of every shard at BaseLSN.  Without them, a shard's term
-// floor and hash chain are lost when Reclaim deletes every segment that holds
+// floor and hash chain are lost when Reclaim deletes every segment that contains
 // its records.
 //
 //	[0..4)   ShardID    uint32 LE
@@ -425,7 +425,7 @@ func headerStateLen(fixed []byte) int64 {
 	return int64(binary.LittleEndian.Uint32(fixed[36:40]))
 }
 
-// decodeSegmentHeader decodes buf, which must hold the 48-byte header and
+// decodeSegmentHeader decodes buf, which must contain the 48-byte header and
 // exactly StateLen bytes of shard states.
 func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	if len(buf) < SegmentHeaderSize {
@@ -1051,7 +1051,7 @@ func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
 
 // decodeSegmentFooter decodes the footer of a segment salted with
 // (segID, sealNonce) whose batch frames begin at dataOff.  A sealed segment
-// always holds at least one record, so a footer with no spans is rejected.
+// always contains at least one record, so a footer with no spans is rejected.
 func decodeSegmentFooter(segID, sealNonce uint64, dataOff int64, footerBytes []byte, trBytes []byte, tr segmentTrailer) (segmentFooter, error) {
 	if len(footerBytes) < footerHeaderSize {
 		return segmentFooter{}, errors.New("short footer")

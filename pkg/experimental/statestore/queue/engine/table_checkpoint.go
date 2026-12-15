@@ -191,7 +191,7 @@ func (t *Table) hasPendingColdOpsUpToLocked(lsn uint64) bool {
 }
 
 // checkpointCutUnderColdGateLocked cuts a single consistent 0x13 checkpoint at
-// the current appliedLSN while the caller ALREADY holds reclaimMu (rank 15) and
+// the current appliedLSN while the caller ALREADY owns reclaimMu (rank 15) and
 // coldGateMu (rank 17). When appliedLSN > persistedCommitLSN and persistFn is
 // non-nil, persistFn is invoked while cmu (rank 18) is locked so appliedLSN
 // cannot advance ahead of the persisted barrier before snapshot capture.
@@ -244,7 +244,7 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 		}
 		if t.partialApplyLSN != 0 {
 			// A multi-mutation record has already mutated DRAM ahead of
-			// appliedLSN. Defer capture immediately (caller holds coldGateMu,
+			// appliedLSN.  Defer capture immediately (caller owns coldGateMu,
 			// which apply retry may need to complete).
 			t.cmu.Unlock()
 			return coldqueue.CheckpointData{}, false, nil
@@ -296,7 +296,7 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 // captureAndWriteCheckpointUnderColdGateLocked captures a deep copy of DRAM
 // state, unlocks cmu (rank 18), flushes ColdQueueStore and ColdIndex, writes
 // the 0x13 checkpoint, and drains deferred post-checkpoint deletes/ops.
-// Caller MUST hold reclaimMu (15), coldGateMu (17), and cmu (18) on entry;
+// the caller locks reclaimMu (15), coldGateMu (17), and cmu (18) on entry;
 // on return cmu is unlocked and coldGateMu remains locked.
 func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
 	cutEpoch := t.currentSpillEpoch.Load()

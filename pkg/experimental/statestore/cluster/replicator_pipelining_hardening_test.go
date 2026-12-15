@@ -411,7 +411,7 @@ func TestReplicatorBulkCoalescingCapsAndReservationLifetime(t *testing.T) {
 		}
 	})
 
-	t.Run("pipeline reset holds physical and node reservations until canceled RPC releases bp", func(t *testing.T) {
+	t.Run("pipeline reset keeps physical and node reservations until canceled RPC releases bp", func(t *testing.T) {
 		clk := sys.NewRealClock()
 		mt := NewMemTransport(clk)
 		const shardID = uint32(23)
@@ -469,7 +469,7 @@ func TestReplicatorBulkCoalescingCapsAndReservationLifetime(t *testing.T) {
 		}
 
 		// Force a pipeline reset (RegisterExpanding bumps resetGen, triggering
-		// clearInFlightLocked while the blocked RPC still holds bp).
+		// clearInFlightLocked while the blocked RPC still uses bp).
 		rep.RegisterExpanding("node-2", "", 1)
 		time.Sleep(25 * time.Millisecond)
 
@@ -832,7 +832,7 @@ func TestReplicatorTightBudgetNoLivelockAndImmediateWakeup(t *testing.T) {
 		mu.Unlock()
 
 		// Case B: Bulk writes with NodeByteBudget.limit (512 KiB) < MaxBulkBatchBytes (4 MiB)
-		// and another shard holding 350 KiB so multi-record batches cannot fit,
+		// and another shard using 350 KiB so multi-record batches cannot fit,
 		// exercising both sliceDataBatch node-limit capping and single-record fallback.
 		const shardB = uint32(42)
 		followerB := NewFollower(shardB, nil, clk)
@@ -854,10 +854,10 @@ func TestReplicatorTightBudgetNoLivelockAndImmediateWakeup(t *testing.T) {
 			tailB.Append(rec)
 		}
 		budgetB := NewReplByteBudget(512<<10, 1)
-		// Hold 350 KiB as another shard so only 162 KiB remains (< 300 KiB single record),
+		// reserve 350 KiB as another shard so only 162 KiB remains (< 300 KiB single record),
 		// verifying single-record fallback still makes progress via oversized slot.
 		if !budgetB.TryAcquireNormal(350 << 10) {
-			t.Fatal("failed to pre-hold 350 KiB on budgetB")
+			t.Fatal("failed to reserve 350 KiB on budgetB")
 		}
 		defer budgetB.ReleaseNormal(350 << 10)
 

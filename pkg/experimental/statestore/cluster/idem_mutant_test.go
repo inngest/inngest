@@ -37,7 +37,7 @@ func idemClusterPkgDir(t testing.TB) string {
 	return filepath.Dir(file)
 }
 
-// TestIdemStoreGoMutants proves that our Stage 4 adversarial test suite
+// TestIdemStoreGoMutants proves that our adversarial test suite
 // genuinely kills high-value behavioral mutants in IdemStore, Pebble/mem
 // snapshots, and shared shard.Runtime integration using `go test -overlay`.
 //
@@ -234,7 +234,7 @@ func TestIdemStoreGoMutants(t *testing.T) {
 					Replace: "\tif lsn <= s.appliedLSN {\n\t\treturn nil\n\t}",
 				},
 			},
-			TargetTest: "^TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim$",
+			TargetTest: "^TestIdemAdversarialFenceAndBarrierDuringStageNeverDropsClaim$",
 		},
 		{
 			Name: "BugIdemU0StageWithHookUnlocksEarly",
@@ -245,7 +245,7 @@ func TestIdemStoreGoMutants(t *testing.T) {
 					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
 				},
 			},
-			TargetTest: "^TestIdemAdversarialU0FenceAndBarrierDuringStageNeverDropsClaim$",
+			TargetTest: "^TestIdemAdversarialFenceAndBarrierDuringStageNeverDropsClaim$",
 		},
 		{
 			Name: "BugIdemReplicatedSkipsKeyGate",

@@ -40,7 +40,7 @@ type (
 	// QueueCommit serializes overlay commit and truncation drains.
 	QueueCommit [10]struct{}
 	// QueueStripe is one of the 256 per-pointer stripe locks in queueengine.Table.
-	// A goroutine never holds two QueueStripe locks simultaneously.
+	// A goroutine never owns two QueueStripe locks simultaneously.
 	QueueStripe [11]struct{}
 	// QueueInProg protects active lease maps and the 100ms in-progress wheel.
 	QueueInProg [12]struct{}

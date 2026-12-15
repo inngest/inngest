@@ -21,26 +21,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ============================================================================
-// Stage 1.10: Scoped Adversarial Harness
-//
-// Two reusable harnesses designed to stay small, fast, and deterministic for
-// Stage 1 verification and Stages 2-5 runtime extraction commits:
-//
-//  1. sim.SetPointHook adversarial driver (`runAdversarialPointInterleaving`):
-//     deterministically pauses a goroutine
-//     at a target `sim.BuggifyYield` point, executes a concurrent operation
-//     (fence, truncate, demote, read, reclaim, snapshot wipe, close) and
-//     optional error-class fault injection while suspended, releases the
-//     paused goroutine, and asserts safety invariants + LSNOrder + no deadlock
-//     within a bounded timeout.
-//  2. Two-replica replay comparison harness (`runTwoReplicaReplayComparison`):
-//     drives identical committed WAL record streams into two replicas of the
-//     same engine — Replica A applies each record in one attempt, while
-//     Replica B experiences injected retries, transient faults, partial-apply,
-//     or budget pauses — and asserts identical logical state, identical
-//     outcomes, and valid watermark order (`LSNOrder`).
-// ============================================================================
+// runAdversarialPointInterleaving pauses a shard at a yield point so a second
+// operation can run there.  runTwoReplicaReplayComparison checks that retries
+// and partial writes give both replicas the same state for the same WAL.
 
 // adversarialErrorClass enumerates the three error classes defined in
 // pkg/experimental/statestore/shard/doc.go plus a no-fault baseline.
@@ -74,7 +57,7 @@ var (
 	errAdversarialTransientQueueColdIdx = fmt.Errorf("adversarial: injected transient queue cold index fault: %w", queueengine.ErrColdIndexDraining)
 )
 
-// adversarialWatermarks holds a point-in-time snapshot of a shard's LSN
+// adversarialWatermarks contains a point-in-time snapshot of a shard's LSN
 // watermarks matching pkg/experimental/statestore/shard/doc.go:
 //
 //	K <= P <= C <= D <= S
@@ -796,7 +779,7 @@ func runTwoReplicaReplayComparison(t *testing.T, spec twoReplicaReplaySpec) twoR
 }
 
 // ============================================================================
-// Fault-Injecting KV Backend Wrapper (reusable by Stage 2+ KV adversarial tests)
+// fault-Injecting KV Backend Wrapper
 // ============================================================================
 
 type adversarialKVEngine struct {
@@ -1434,13 +1417,13 @@ func discoverAdversarialPoints(t *testing.T, op func() error) []string {
 var queueAdvReadWaitsAt = map[string]string{
 	"queue.enqueue.before_stage": "Enqueue keeps the stripe lock from before_stripe through staging, " +
 		"and PeekPointer takes the same stripe lock",
-	"enqueue/shard.stage.before_wal": "Enqueue calls log.Stage while holding the stripe lock, " +
+	"enqueue/shard.stage.before_wal": "Enqueue calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
-	"enqueue/shard.stage.after_wal": "Enqueue calls log.Stage while holding the stripe lock, " +
+	"enqueue/shard.stage.after_wal": "Enqueue calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
-	"claim/shard.stage.before_wal": "ClaimBatch calls log.Stage while holding the stripe lock, " +
+	"claim/shard.stage.before_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
-	"claim/shard.stage.after_wal": "ClaimBatch calls log.Stage while holding the stripe lock, " +
+	"claim/shard.stage.after_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
 	"queue.checkpoint.after_capture": "the checkpoint keeps coldGateMu locked through the cold block flush, " +
 		"and PeekPointer on a pointer with cold items takes coldGateMu",
@@ -1700,9 +1683,8 @@ func TestAdversarialPointHookDriverKV(t *testing.T) {
 	})
 }
 
-// kvAdvFixture is one follower KV shard whose engine has the wrapper yield
-// points.  stage 0 replicates key k at LSN 1, stage 1 also applies it and
-// stage 2 also reclaims the WAL, so the next Get reads the engine.
+// kvAdvFixture tests reads of key k after replication, apply, and WAL reclaim.
+// after reclaim, Get must read the value from the engine.
 type kvAdvFixture struct {
 	sh   *KVShard
 	w    *wal.WAL

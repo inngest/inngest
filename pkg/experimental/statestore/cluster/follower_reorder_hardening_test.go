@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -306,7 +306,7 @@ func TestFollowerReorderWaitHardeningAndAdmissionToken(t *testing.T) {
 		}()
 		<-st.enteredB1
 
-		// Launch B2 while B1 holds f.mu inside ApplyReplicatedWithCommit.
+		// launch B2 while B1 owns f.mu inside ApplyReplicatedWithCommit.
 		ack2Ch := make(chan ReplAckMsg, 1)
 		go func() {
 			ack2Ch <- f.HandleBatchWithToken(context.Background(), ReplBatchMsg{
@@ -360,7 +360,7 @@ func TestFollowerReorderWaitHardeningAndAdmissionToken(t *testing.T) {
 		}()
 		<-st.enteredB1
 
-		// Launch B2 with Pipelined=false while B1 holds f.mu (simulating a
+		// launch B2 with Pipelined=false while B1 owns f.mu (simulating a
 		// legacy primary that expects no trailing QueueWaitLatencyUS bytes).
 		ack2Ch := make(chan ReplAckMsg, 1)
 		go func() {

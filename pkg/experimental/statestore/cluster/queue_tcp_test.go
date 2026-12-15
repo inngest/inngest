@@ -626,7 +626,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary
 	})
 
-	// Client still holds stale routing to oldPrimary; QueueExtendLease must
+	// client still uses stale routing to oldPrimary; QueueExtendLease must
 	// transparently fail over, refresh the table, and succeed on survivingFollower!
 	afterKillExp, err := c.QueueExtendLease(ctx, stqueue.ExtendLeaseReq{
 		ItemIDHash:    liveLease.ItemIDHash,

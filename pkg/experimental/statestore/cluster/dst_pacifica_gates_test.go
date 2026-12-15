@@ -40,7 +40,7 @@ func assertEventually(timeout, interval time.Duration, fn func() bool) bool {
 // uncommitted suffix divergence across cluster.Node, cluster.Controller, and
 // cluster.Client:
 //  1. Baseline runs commit across all 3 replicas in Term 1.
-//  2. Primary is partitioned from F2 while holding a valid lease, writes
+//  2. Primary is partitioned from F2 while using a valid lease, writes
 //     uncommitted mutations that reach F1's WAL only (F2 never sees them).
 //  3. Primary is isolated and its lease expires; F2 is elected at Term 2 with
 //     non-shrinking NewInSync = [F2, F1].
@@ -954,7 +954,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	runShardID := initTbl.RunShardIDs[0]
 	idemShardID := initTbl.IdemShardIDs[0]
 
-	// Phase A: Write 75 runs with 48 KiB incompressible step payloads +
+	// write 75 runs with 48 KiB incompressible step payloads +
 	// idempotency keys + ClaimFinalization so arena exceeds 25% of 2 MiB and
 	// rolls sealed cold blocks + auxSpill claim segments + multiple WAL segments.
 	rng := sim.NewRand(778899)
@@ -1026,7 +1026,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		return true
 	})
 
-	// Phase B: With background maintenance actively ticking, inject uncommitted
+	// with background maintenance actively ticking, inject uncommitted
 	// suffix divergence on f1 (primary partitioned from f2), tick maintenance
 	// repeatedly + reclaim idem.snap, then elect f2 at Term 2 with [f2, f1] and
 	// verify uncommitted writes NEVER leak to cold, auxSpill, or idem.snap!
@@ -1041,7 +1041,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 	f1Eng := gc.nodes[f1].Engine(runShardID)
 	f2Eng := gc.nodes[f2].Engine(runShardID)
 	baselineLSN := primEng.CommittedLSN()
-	waitUntil(t, 5*time.Second, "followers apply Phase A committed LSN", func() bool {
+	waitUntil(t, 5*time.Second, "followers apply initial committed LSN", func() bool {
 		return f1Eng.AppliedLSN() >= baselineLSN && f2Eng.AppliedLSN() >= baselineLSN
 	})
 
@@ -1146,7 +1146,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		}
 	}
 
-	// Phase C: Delete 65 of the 75 Phase A runs (~87%) so sealed cold blocks
+	// delete 65 of the 75 initial runs (~87%) so sealed cold blocks
 	// become sparse and background maintenance automatically flushes tombstones
 	// and defrags sealed cold blocks!
 	for i := range 65 {
@@ -1172,7 +1172,7 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		return gc.nodes[sr.Primary].Engine(runShardID).ColdStats().DefraggedBlocks > 0
 	})
 
-	// Phase D: Planned TransferPrimary + primary crash/restart with cold blocks
+	// planned TransferPrimary + primary crash/restart with cold blocks
 	// and auxSpill segments on disk!
 	srBeforeTx, _ := gc.coord.Table().Shard(runShardID)
 	var txTarget string

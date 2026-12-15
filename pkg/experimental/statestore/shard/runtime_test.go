@@ -19,14 +19,14 @@ import (
 )
 
 type testRuntimeEnv struct {
-	clk    *sim.SimClock
-	walFS  *sim.SimFS
-	engFS  *sim.SimFS
-	w      *wal.WAL
-	coord  *wal.NodeWALCoordinator
-	dirty  *DirtySet
-	eng    *mapEngine
-	rt     *Runtime
+	clk     *sim.SimClock
+	walFS   *sim.SimFS
+	engFS   *sim.SimFS
+	w       *wal.WAL
+	coord   *wal.NodeWALCoordinator
+	dirty   *DirtySet
+	eng     *mapEngine
+	rt      *Runtime
 	shardID uint32
 }
 
@@ -123,7 +123,7 @@ func TestRuntimePrimaryKVVisibilityAndPersistedApply(t *testing.T) {
 	require.True(t, ok, "KV committed overlay must make committed write visible before Apply")
 	require.Equal(t, "v1", val)
 
-	// StepApply in KV mode persists commit P first so A <= P always holds.
+	// StepApply in KV mode persists commit P first so A <= P remains true.
 	progressed, needRetry, err := env.rt.StepApply(context.Background())
 	require.NoError(t, err)
 	require.True(t, progressed)
@@ -277,7 +277,7 @@ func TestRuntimeFollowerAppendReplicatedAndBudgetReject(t *testing.T) {
 	p1 := encodeMapOps(mapOp{Key: "k1", Val: "v1"})
 	p2 := encodeMapOps(mapOp{Key: "k2", Val: "v2"})
 
-	// Budget holds exactly 1 record (len(p1) + 4 bytes).
+	// Budget contains exactly 1 record (len(p1) + 4 bytes).
 	env := newTestRuntimeEnv(t, 6, mapEngineConfig{
 		Mode:        VisibilityApplied,
 		BudgetBytes: int64(len(p1) + 4),
@@ -381,7 +381,7 @@ func TestRuntimeTruncateOrderingsAndPartialApply(t *testing.T) {
 		c.CommitTracking = true
 	})
 
-	// Stage 2 records: LSN 1 has 2 ops (will partially apply), LSN 2 uncommitted.
+	// stage two records: LSN 1 has 2 ops (will partially apply), LSN 2 uncommitted.
 	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "a"}, mapOp{Key: "k2", Val: "b"})
 	require.NoError(t, err)
 	require.NoError(t, env.w.WaitDurable(st1.Append))
@@ -817,7 +817,7 @@ func TestRuntimeReclaimGuardsAndPins(t *testing.T) {
 	unpin := env.rt.PinWAL(1)
 	require.NoError(t, env.rt.ReclaimWAL(context.Background()))
 	require.Equal(t, uint64(2), env.rt.CheckpointLSN())
-	require.Equal(t, uint64(1), env.rt.ReclaimFloor(), "live pin must hold F <= pinLSN")
+	require.Equal(t, uint64(1), env.rt.ReclaimFloor(), "live pin must keep F <= pinLSN")
 	unpin()
 
 	// Without pin, ReclaimWAL advances F to K + 1 = 3.
@@ -869,7 +869,7 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 		require.True(t, reg)
 		require.Equal(t, uint64(1), safe)
 
-		// Stage 2 records: commit & persist LSN 1, leave LSN 2 uncommitted!
+		// stage two records: commit & persist LSN 1, leave LSN 2 uncommitted!
 		s1, err := eng.StageOnly(rt, mapOp{Key: "committed", Val: "yes"})
 		require.NoError(t, err)
 		s2, err := eng.StageOnly(rt, mapOp{Key: "uncommitted", Val: "no"})
@@ -1214,7 +1214,7 @@ func TestRuntimeCloseWhileActive(t *testing.T) {
 	require.NoError(t, env.w.WaitDurable(st.Append))
 	env.rt.AdvanceCommit(1)
 
-	// Hold an active WithEngine call briefly while Close starts.
+	// keep a WithEngine call active while Close starts.
 	inOp := make(chan struct{})
 	releaseOp := make(chan struct{})
 	opDone := make(chan error, 1)
@@ -1372,11 +1372,6 @@ func TestRuntimeCrashAtEveryBuggifyPoint(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// Phase 2G regression tests (P0/P1 #1, P1 #3, P1 #4, P1 #5, P2 #7–#10, and
-// mutant-killing ordering guards)
-// -----------------------------------------------------------------------------
-
 type noOutcomeStaging struct {
 	inner Staging
 }
@@ -1430,7 +1425,7 @@ func (e *persistentHeadroomEngine) Apply(upTo uint64) ApplyResult {
 
 func (e *persistentHeadroomEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
 
-// Regression for P0/P1 #1: WipeForInstall must block concurrent Unfence,
+// WipeForInstall must block concurrent Unfence,
 // UnfenceFollower, and AppendTermBarrier across WriteInstallMarker(), bump
 // stageGen + drain stagers before wiping, and keep Watermarks().CheckLSNOrder()
 // valid immediately after WipeForInstall() even on a checkpointed shard (K > 0).
@@ -1515,7 +1510,7 @@ func TestRuntimeWipeForInstallGatesConcurrentOpsAndKeepsLSNOrderValid(t *testing
 	require.Equal(t, uint64(0), wm.F)
 }
 
-// Regression for P1 #3: PersistCommit and NotifyPersistedCommit racing with
+// PersistCommit and NotifyPersistedCommit racing with
 // WipeForInstall (both orderings) must never violate LSNOrder or leak stale P.
 func TestRuntimePersistCommitRaceWithWipeForInstall(t *testing.T) {
 	ctx := context.Background()
@@ -1584,7 +1579,7 @@ func TestRuntimePersistCommitRaceWithWipeForInstall(t *testing.T) {
 	})
 }
 
-// Regression for P1 #4: Finish MUST NOT return nil while CommittedLSN < stagedLSN
+// finish MUST NOT return nil while CommittedLSN < stagedLSN
 // even when CommitTracking == true, hook != nil, readWaiter == nil, and Staging
 // does not implement OutcomeProvider.
 func TestRuntimeFinishNeverAcksUncommittedWithHookAndNoReadWaiter(t *testing.T) {
@@ -1643,7 +1638,7 @@ func TestRuntimeFinishNeverAcksUncommittedWithHookAndNoReadWaiter(t *testing.T) 
 	require.NoError(t, <-finDone)
 }
 
-// Regression for P1 #5: waitVisible must wait across a recoverable ClassTransient
+// waitVisible must wait across a recoverable ClassTransient
 // apply error and return nil once runApplier's SimClock backoff retry succeeds.
 func TestRuntimeFinishWaitVisibleSurvivesTransientApplyError(t *testing.T) {
 	ctx := context.Background()
@@ -1694,7 +1689,7 @@ func TestRuntimeFinishWaitVisibleSurvivesTransientApplyError(t *testing.T) {
 	require.Equal(t, "ok", v)
 }
 
-// Regression for P2 #7: applyReplayCommittedLocked must NOT silently advance A
+// applyReplayCommittedLocked must NOT silently advance A
 // past a committed record when Staging.Apply returns Stalled: true.
 func TestRuntimeRecoveryFailsOnStalledReplayApply(t *testing.T) {
 	ctx := context.Background()
@@ -1735,7 +1730,7 @@ func TestRuntimeRecoveryFailsOnStalledReplayApply(t *testing.T) {
 	require.False(t, ok)
 }
 
-// Regression for P2 #8: repeated NeedPersistedCommit headroom retries making no
+// repeated NeedPersistedCommit headroom retries making no
 // progress must increment transientRetries so ApplyStalled() reports true.
 func TestRuntimeHeadroomRetryNoProgressSetsApplyStalled(t *testing.T) {
 	ctx := context.Background()
@@ -1776,7 +1771,7 @@ func TestRuntimeHeadroomRetryNoProgressSetsApplyStalled(t *testing.T) {
 	require.True(t, rt.ApplyStalled(), "no-progress NeedPersistedCommit retry must mark ApplyStalled")
 }
 
-// Regression for P2 #9: ResetFromSnapshot failing at RemoveInstallMarker must
+// ResetFromSnapshot failing at RemoveInstallMarker must
 // keep CheckLSNOrder() valid, keep healthErr latched, keep NeedsCatchup true,
 // and never leave the failed shard registered in WALCoord.
 func TestRuntimeResetFromSnapshotRemoveMarkerFailureRollsBackCleanly(t *testing.T) {
@@ -1803,7 +1798,7 @@ func TestRuntimeResetFromSnapshotRemoveMarkerFailureRollsBackCleanly(t *testing.
 	require.ErrorIs(t, err, removeErr)
 
 	wm := env.rt.Watermarks()
-	require.NoError(t, wm.CheckLSNOrder(), "CheckLSNOrder must hold after RemoveInstallMarker failure: %+v", wm)
+	require.NoError(t, wm.CheckLSNOrder(), "CheckLSNOrder must pass after RemoveInstallMarker failure: %+v", wm)
 	require.False(t, env.rt.WALRegistered(), "failed install must not leave shard registered in WALCoord")
 	require.Equal(t, uint64(0), env.rt.ReclaimFloor())
 	require.ErrorIs(t, env.rt.UnhealthyError(), errMapFatalStorage, "healthErr must NOT clear before RemoveInstallMarker succeeds")
@@ -1811,7 +1806,7 @@ func TestRuntimeResetFromSnapshotRemoveMarkerFailureRollsBackCleanly(t *testing.
 	require.True(t, env.rt.Installing())
 }
 
-// Regression for P2 #10: concurrent PinWAL during ReclaimWAL must never be
+// concurrent PinWAL during ReclaimWAL must never be
 // overwritten by a higher effFloor in reclaimFloor or standalone wal.ckpt.
 func TestRuntimeReclaimWALNeverOverwritesConcurrentPinWAL(t *testing.T) {
 	ctx := context.Background()
@@ -1982,7 +1977,7 @@ func TestRuntimeCloseStopsWorkersBeforeAcquiringLifecycleLocks(t *testing.T) {
 
 // TestRuntimeAdvanceCommitDoesNotBlockBehindApply verifies that publishing a
 // commit point via AdvanceCommit / SetCommittedLSN never blocks behind an
-// in-flight Apply holding applyMu (Plan 011: "Commit does not wait for apply").
+// in-flight Apply owning applyMu.
 func TestRuntimeAdvanceCommitDoesNotBlockBehindApply(t *testing.T) {
 	env := newTestRuntimeEnv(t, 2016, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
@@ -2023,7 +2018,7 @@ func TestRuntimeAdvanceCommitDoesNotBlockBehindApply(t *testing.T) {
 		t.Fatal("timed out waiting for StepApply to enter applyMu")
 	}
 
-	// While StepApply holds applyMu, AdvanceCommit(2) MUST complete immediately
+	// while StepApply owns applyMu, AdvanceCommit(2) MUST complete immediately
 	// and publish C = 2 while A stays at 0.
 	advDone := make(chan struct{})
 	go func() {
@@ -2046,7 +2041,7 @@ func TestRuntimeAdvanceCommitDoesNotBlockBehindApply(t *testing.T) {
 	close(releaseApply)
 	require.NoError(t, <-applyDone)
 	<-advDone
-	require.False(t, blocked, "AdvanceCommit must not block behind in-flight Apply holding applyMu")
+	require.False(t, blocked, "AdvanceCommit must not block behind in-flight Apply owning applyMu")
 
 	require.NoError(t, env.rt.DrainApply(context.Background()))
 	require.Equal(t, uint64(2), env.rt.AppliedLSN())
@@ -2140,7 +2135,7 @@ func TestRuntimeAdvanceCommitDoesNotBlockBehindPersistCommittedAll(t *testing.T)
 		t.Fatal("timed out waiting for PersistCommittedAll to enter wal.ckpt.tmp Fdatasync")
 	}
 
-	// While PersistCommittedAll holds wal.ckptMu across Fdatasync, AdvanceCommit(2)
+	// while PersistCommittedAll owns wal.ckptMu across Fdatasync, AdvanceCommit(2)
 	// and StepApply MUST both complete without waiting for wal.ckpt.
 	advDone := make(chan struct{})
 	go func() {
@@ -2181,18 +2176,14 @@ func TestRuntimeAdvanceCommitDoesNotBlockBehindPersistCommittedAll(t *testing.T)
 	require.NoError(t, <-persistDone)
 	<-advDone
 
-	require.False(t, advBlocked, "AdvanceCommit must not block behind PersistCommittedAll holding wal.ckptMu")
-	require.False(t, applyBlocked, "StepApply must not block behind PersistCommittedAll holding wal.ckptMu")
+	require.False(t, advBlocked, "AdvanceCommit must not block behind PersistCommittedAll owning wal.ckptMu")
+	require.False(t, applyBlocked, "StepApply must not block behind PersistCommittedAll owning wal.ckptMu")
 	require.NoError(t, applyErr)
 	require.Equal(t, uint64(2), rt.CommittedLSN())
 	require.GreaterOrEqual(t, rt.AppliedLSN(), uint64(1))
 	require.NoError(t, rt.DrainApply(context.Background()))
 	require.Equal(t, uint64(2), rt.AppliedLSN())
 }
-
-// -----------------------------------------------------------------------------
-// Stage 2 Track A adversarial regression tests
-// -----------------------------------------------------------------------------
 
 func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersist(t *testing.T) {
 	t.Run("BufferedPrimaryPersistCommittedAllNeverExceedsD", func(t *testing.T) {
@@ -2400,7 +2391,7 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 		require.NoError(t, env.w.WaitDurable(st2.Append))
 		require.Equal(t, uint64(2), env.w.PersistedCommittedLSN(4004), "precondition: WAL batch persisted commit=2")
 
-		// CheckLSNOrder MUST hold before Finish publishes C!
+		// CheckLSNOrder must pass before Finish publishes C!
 		require.NoError(t, env.rt.Watermarks().CheckLSNOrder(), "P must not exceed C before Finish commits")
 
 		// Finishing st1 first raises C=1 while WAL already has persistedCommitted=2;
@@ -2465,7 +2456,7 @@ func TestRuntimeTrackA_ResetFromSnapshotPinnedAgainstReclaimAndWipeDeadlock(t *t
 			t.Fatal("timed out waiting for shard.install.before_remove_marker")
 		}
 
-		// Seal active segment (holding the fresh RecShardReset anchor) and write
+		// seal active segment (containing the fresh RecShardReset anchor) and write
 		// a record for another shard in the next segment, then run coord.Reclaim(0)!
 		require.NoError(t, env.w.SealActiveSegment())
 		_, err = env.w.Append(wal.Record{
@@ -3207,7 +3198,7 @@ func TestRuntimeHealthChPinWALAfterCloseAndMarkerAlias(t *testing.T) {
 	unpin()
 }
 
-// Regression for U2: advanceCommitGuarded must raise C before calling
+// advanceCommitGuarded must raise C before calling
 // wal.RecordCommittedLSN so a concurrent PersistCommittedAll can never observe
 // the WAL commit and advance P past C.
 func TestRuntimeAdvanceCommitRaisesCBeforeWALRecordCommit(t *testing.T) {
@@ -3216,7 +3207,7 @@ func TestRuntimeAdvanceCommitRaisesCBeforeWALRecordCommit(t *testing.T) {
 		c.DisableBackgroundApplier = true
 	})
 
-	// Stage 1000 durable records in a single batch so AdvanceCommit can step
+	// stage exactly 1000 durable records in a single batch so AdvanceCommit can step
 	// through 1000 commit raises with minimal setup time.
 	const total = 1000
 	p := encodeMapOps(mapOp{Key: "k", Val: "v"})
@@ -3318,7 +3309,7 @@ func (e *countingBgErrEngine) BackgroundError() error {
 	return nil
 }
 
-// Regression for U5: waitCommittedWithGen must return nil for an
+// waitCommittedWithGen must return nil for an
 // already-committed LSN even when unhealthy, wake promptly via HealthCh for an
 // uncommitted LSN when unhealthy is latched, and call UnhealthyError at most
 // once per wait-loop iteration.
@@ -3421,7 +3412,7 @@ type countingValidationEngine struct {
 
 func (e *countingValidationEngine) Staging() Staging { return e.st }
 
-// Regression for U6 (A4): persistent ClassCallerValidation errors on apply must
+// persistent ClassCallerValidation errors on apply must
 // set ApplyStalled() == true without latching health or spinning, and must clear
 // ApplyStalled() == false once apply advances.
 func TestRuntimePersistentCallerValidationReportsApplyStalledWithoutSpinning(t *testing.T) {
@@ -3502,7 +3493,7 @@ func TestRuntimePersistentCallerValidationReportsApplyStalledWithoutSpinning(t *
 	}, 2*time.Second, time.Millisecond, "ApplyStalled must clear once apply advances")
 }
 
-// Regression for U12 (A7): AdvanceCommit must wake the applier strictly BEFORE
+// AdvanceCommit must wake the applier strictly BEFORE
 // broadcasting commit waiters.
 func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
 	ctx := context.Background()
@@ -3555,7 +3546,7 @@ func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
 	default:
 	}
 
-	// Hold commitWaitMu so broadcastCommitWaiters blocks on entering its lock.
+	// lock commitWaitMu so broadcastCommitWaiters blocks on entering its lock.
 	// Because WakeApplier must execute strictly BEFORE broadcastCommitWaiters,
 	// applyWakeCh MUST receive a wake token while commitWaitMu is still held.
 	rt.commitWaitMu.Lock()
@@ -3576,7 +3567,7 @@ func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
 	}
 }
 
-// Regression for U12 (B5): AbortSnapshotInstall must bump resetGen (and stageGen)
+// AbortSnapshotInstall must bump resetGen (and stageGen)
 // so any pre-abort apply/visibility generation is invalidated.
 func TestRuntimeAbortSnapshotInstallBumpsResetGen(t *testing.T) {
 	ctx := context.Background()
@@ -3601,8 +3592,8 @@ func TestRuntimeAbortSnapshotInstallBumpsResetGen(t *testing.T) {
 	require.False(t, retry)
 }
 
-// Regression for U16 & U17: ResetFromSnapshot must run coordinator reset BEFORE
-// PersistCommittedLSN, and must raise K before publishing R so R <= K+1 holds
+// ResetFromSnapshot must run coordinator reset BEFORE
+// PersistCommittedLSN, and must raise K before publishing R so R <= K+1 remains true
 // at every intermediate instant and in every emitted trace event.
 func TestRuntimeInstallTailOrderAndRNeverExceedsKPlus1(t *testing.T) {
 	ctx := context.Background()
@@ -3616,13 +3607,13 @@ func TestRuntimeInstallTailOrderAndRNeverExceedsKPlus1(t *testing.T) {
 
 	coordGenBefore := env.coord.ShardResetGen(env.shardID)
 	var (
-		mu                      sync.Mutex
-		persistedAtBeforeCoord  uint64
-		sawBeforeCoord          bool
-		events                  []TraceEvent
-		persistedAtWALReset     uint64
-		persistedAtCoordReset   uint64
-		coordGenAtCoordReset    uint64
+		mu                     sync.Mutex
+		persistedAtBeforeCoord uint64
+		sawBeforeCoord         bool
+		events                 []TraceEvent
+		persistedAtWALReset    uint64
+		persistedAtCoordReset  uint64
+		coordGenAtCoordReset   uint64
 	)
 
 	sim.SetPointHook(func(name string) {
@@ -3654,24 +3645,24 @@ func TestRuntimeInstallTailOrderAndRNeverExceedsKPlus1(t *testing.T) {
 	defer mu.Unlock()
 	require.True(t, sawBeforeCoord)
 	require.Equal(t, uint64(0), persistedAtWALReset,
-		"U16: PersistCommittedLSN must NOT run before coordinator reset (InstallAppendWALReset)")
+		"PersistCommittedLSN must NOT run before coordinator reset (InstallAppendWALReset)")
 	require.Equal(t, uint64(0), persistedAtBeforeCoord,
-		"U16: PersistCommittedLSN must NOT run before shard.install.before_coord_reset")
+		"PersistCommittedLSN must NOT run before shard.install.before_coord_reset")
 	require.Greater(t, coordGenAtCoordReset, coordGenBefore,
-		"U16: coordinator reset must complete by InstallResetCoordinator")
+		"coordinator reset must complete by InstallResetCoordinator")
 	require.Equal(t, uint64(5), persistedAtCoordReset,
-		"U16: PersistCommittedLSN must complete after coordinator reset")
+		"PersistCommittedLSN must complete after coordinator reset")
 
 	for _, ev := range events {
 		wm := ev.Watermarks
 		if wm.R > 0 {
 			require.LessOrEqual(t, wm.R-1, wm.K,
-				"U17: emitted trace event %q violated R <= K+1 (R=%d, K=%d)", ev.Action, wm.R, wm.K)
+				"emitted trace event %q violated R <= K+1 (R=%d, K=%d)", ev.Action, wm.R, wm.K)
 		}
 	}
 }
 
-// Regression for U18 (A8): verify HasQ (C <= Q <= D), WAL-less S tracking
+// verify HasQ (C <= Q <= D), WAL-less S tracking
 // (never silently masking D > S), and assertLSNOrder on P/K raises.
 func TestRuntimeLSNOrderQuorumWALlessAndPersistAssert(t *testing.T) {
 	ctx := context.Background()
@@ -3788,7 +3779,7 @@ func (h *captureHook) OnMutation(_ context.Context, rec wal.Record) error {
 	return nil
 }
 
-// Regression for U19 (A11): Finish must clone s.Record.Payload at most once
+// finish must clone s.Record.Payload at most once
 // even when both a ReplicationHook and a TailPublisher are attached.
 func TestRuntimeFinishClonesPayloadAtMostOnce(t *testing.T) {
 	ctx := context.Background()
@@ -3870,7 +3861,7 @@ func (h *warnCaptureHandler) countWithShardAndErr(shardID uint32) int {
 	return n
 }
 
-// Regression for U21 (B9): failed WriteInstallMarker and RemoveInstallMarker
+// failed WriteInstallMarker and RemoveInstallMarker
 // calls must always emit slog.Warn with shard_id and err (never silently dropped).
 func TestRuntimeInstallMarkerFailureLogsWarning(t *testing.T) {
 	ctx := context.Background()
@@ -3912,7 +3903,7 @@ func TestRuntimeInstallMarkerFailureLogsWarning(t *testing.T) {
 		"failed RemoveInstallMarker in ResetFromSnapshot must emit slog.Warn")
 }
 
-func TestRuntimePathBWatermarkContract(t *testing.T) {
+func TestRuntimePreCommitWatermarkContract(t *testing.T) {
 	// 1. Primary with PrimaryPreCommit=true allows A > C up to A <= S.
 	validPrimary := Watermarks{
 		K: 2, P: 3, C: 4, Q: 4, D: 6, S: 8, A: 8,
@@ -4011,7 +4002,7 @@ func TestRuntimePathBWatermarkContract(t *testing.T) {
 	}
 }
 
-func TestRuntimePathBVisibilityPrimaryPreCommitFinish(t *testing.T) {
+func TestRuntimeFinishWaitsForPrimaryCommit(t *testing.T) {
 	ctx := context.Background()
 	require.Equal(t, "PrimaryPreCommit", VisibilityPrimaryPreCommit.String())
 
@@ -4077,7 +4068,7 @@ func TestRuntimePathBVisibilityPrimaryPreCommitFinish(t *testing.T) {
 	require.ErrorIs(t, env.rt.waitVisible(ctx, st2.ID, st2.ResetGen), ErrClosed)
 }
 
-func TestRuntimePathBTruncateAndRebuildFromWAL(t *testing.T) {
+func TestRuntimePreCommitTruncateAndRebuildFromWAL(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("TruncateReturnsErrSuffixAlreadyAppliedOnDemotedPrimary", func(t *testing.T) {
@@ -4364,16 +4355,16 @@ func (e *rollbackObserverMapEngine) OnInstallRollback() {
 	e.rollbackCalls.Add(1)
 }
 
-type listBackedPathBEngine struct {
-	mu       sync.Mutex
-	dram     map[string]string
-	staging  *ListStaging
-	ckptLSN  uint64
-	lastLSN  uint64
+type listBackedPreCommitEngine struct {
+	mu      sync.Mutex
+	dram    map[string]string
+	staging *ListStaging
+	ckptLSN uint64
+	lastLSN uint64
 }
 
-func newListBackedPathBEngine() *listBackedPathBEngine {
-	e := &listBackedPathBEngine{
+func newListBackedPreCommitEngine() *listBackedPreCommitEngine {
+	e := &listBackedPreCommitEngine{
 		dram: make(map[string]string),
 	}
 	e.staging = NewListStaging(ListStagingConfig{
@@ -4400,29 +4391,29 @@ func newListBackedPathBEngine() *listBackedPathBEngine {
 	return e
 }
 
-func (e *listBackedPathBEngine) Staging() Staging { return e.staging }
-func (e *listBackedPathBEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
-func (e *listBackedPathBEngine) Checkpoint(context.Context, uint64, func(uint64) (uint64, error)) CheckpointResult {
+func (e *listBackedPreCommitEngine) Staging() Staging                               { return e.staging }
+func (e *listBackedPreCommitEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
+func (e *listBackedPreCommitEngine) Checkpoint(context.Context, uint64, func(uint64) (uint64, error)) CheckpointResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return CheckpointResult{CoveredLSN: e.ckptLSN}
 }
-func (e *listBackedPathBEngine) Recover(context.Context) (uint64, error) {
+func (e *listBackedPreCommitEngine) Recover(context.Context) (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.ckptLSN, nil
 }
-func (e *listBackedPathBEngine) WipeLocal() error {
+func (e *listBackedPreCommitEngine) WipeLocal() error {
 	e.mu.Lock()
 	clear(e.dram)
 	e.ckptLSN = 0
 	e.mu.Unlock()
 	return nil
 }
-func (e *listBackedPathBEngine) ClassifyError(error) (ErrorClass, bool) { return ClassNone, false }
-func (e *listBackedPathBEngine) Close() error                           { return nil }
+func (e *listBackedPreCommitEngine) ClassifyError(error) (ErrorClass, bool) { return ClassNone, false }
+func (e *listBackedPreCommitEngine) Close() error                           { return nil }
 
-func (e *listBackedPathBEngine) resetAndReplay(recs []wal.Record) error {
+func (e *listBackedPreCommitEngine) resetAndReplay(recs []wal.Record) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	clear(e.dram)
@@ -4441,7 +4432,7 @@ func (e *listBackedPathBEngine) resetAndReplay(recs []wal.Record) error {
 	return nil
 }
 
-func (e *listBackedPathBEngine) getDRAM(key string) (string, bool) {
+func (e *listBackedPreCommitEngine) getDRAM(key string) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	v, ok := e.dram[key]
@@ -4458,10 +4449,10 @@ func (f localSyncHookFunc) OnMutationWithLocalSync(ctx context.Context, rec wal.
 	return f(ctx, rec, waitLocal)
 }
 
-// Regression for Code P0-2 / TLA P1-3: UnfenceFollower must refuse to flip a
-// Path B primary to follower mode while uncommitted pre-applied writes remain
+// UnfenceFollower must refuse to flip a
+// run primary to follower mode while uncommitted pre-applied writes remain
 // in DRAM (A > C), keeping the shard fenced until reconciled.
-func TestRuntimeStage5_PathBUnfenceFollowerRefusesAppliedAheadOfCommitted(t *testing.T) {
+func TestRuntimePreCommitUnfenceFollowerRefusesAppliedAheadOfCommitted(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4501, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
 		c.RecordType = wal.RecRunOp
@@ -4533,10 +4524,10 @@ func TestRuntimeStage5_PathBUnfenceFollowerRefusesAppliedAheadOfCommitted(t *tes
 	require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
 }
 
-// Regression for Code P0-3: RebuildFromWAL on a follower with maxLSN > C must
+// RebuildFromWAL on a follower with maxLSN > C must
 // replay ONLY committed records [fromLSN..C] into DRAM and re-stage uncommitted
 // records (C..effectiveCap] in ListStaging.
-func TestRuntimeStage5_FollowerRebuildFromWALPreservesUncommittedStaging(t *testing.T) {
+func TestRuntimeFollowerRebuildFromWALPreservesUncommittedStaging(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_300_000, 0))
 	wfs := sim.NewSimFS(sim.NewRand(4502))
@@ -4544,7 +4535,7 @@ func TestRuntimeStage5_FollowerRebuildFromWALPreservesUncommittedStaging(t *test
 	require.NoError(t, err)
 	defer func() { _ = w.Close() }()
 
-	eng := newListBackedPathBEngine()
+	eng := newListBackedPreCommitEngine()
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
 		ShardID:                       4502,
 		RecordType:                    wal.RecRunOp,
@@ -4630,10 +4621,10 @@ func TestRuntimeStage5_FollowerRebuildFromWALPreservesUncommittedStaging(t *test
 	require.Equal(t, int64(0), eng.staging.Bytes())
 }
 
-// Regression for Code P0-4: RebuildFromWAL must block concurrent Stage, Unfence,
+// RebuildFromWAL must block concurrent Stage, Unfence,
 // and UnfenceFollower across the entire replay window and recompute live WAL
 // truncation needs under stageMu.
-func TestRuntimeStage5_RebuildFromWALBlocksConcurrentUnfenceAndStage(t *testing.T) {
+func TestRuntimeRebuildFromWALBlocksConcurrentUnfenceAndStage(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4503, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
 		c.RecordType = wal.RecRunOp
@@ -4716,10 +4707,10 @@ func TestRuntimeStage5_RebuildFromWALBlocksConcurrentUnfenceAndStage(t *testing.
 	require.NoError(t, <-rebuildDone2)
 }
 
-// Regression for Code P0-5: follower WaitCommitted must succeed across term bumps
+// follower WaitCommitted must succeed across term bumps
 // without spurious ErrFenced, SetTerm must wake commit waiters promptly, and
 // primary WaitCommitted must wake with ErrFenced across Fence+Truncate+Unfence.
-func TestRuntimeStage5_WaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
+func TestRuntimeWaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("FollowerWaitCommittedSucceedsAcrossTermBump", func(t *testing.T) {
@@ -4826,10 +4817,10 @@ func TestRuntimeStage5_WaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testin
 	})
 }
 
-// Regression for Code P1-1: Runtime.Finish with VisibilityPrimaryPreCommit and
+// Runtime.Finish with VisibilityPrimaryPreCommit and
 // CommitTracking must never return nil when CommittedLSN < s.ID.LSN under
 // hookDetaching or WALCoord/buffered WAL.
-func TestRuntimeStage5_PrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered(t *testing.T) {
+func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("HookDetachingClampsAdvanceCommit", func(t *testing.T) {
@@ -4878,7 +4869,7 @@ func TestRuntimeStage5_PrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrB
 		defer cancel()
 		err = rt.Finish(finCtx, st)
 		<-detachDone
-		require.Error(t, err, "Finish must never ACK an uncommitted Path B write after hookDetaching clamped AdvanceCommit")
+		require.Error(t, err, "Finish must never ACK an uncommitted pre-commit write after hookDetaching clamped AdvanceCommit")
 		require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
 		require.Equal(t, uint64(0), rt.CommittedLSN())
 	})
@@ -4997,9 +4988,9 @@ func TestRuntimeStage5_PrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrB
 	})
 }
 
-// Regression for Code P2-1: rollbackInstall inside ResetFromSnapshot must invoke
+// rollbackInstall inside ResetFromSnapshot must invoke
 // optional OnInstallRollback() on the engine.
-func TestRuntimeStage5_ResetFromSnapshotInvokesOnInstallRollback(t *testing.T) {
+func TestRuntimeResetFromSnapshotInvokesOnInstallRollback(t *testing.T) {
 	ctx := context.Background()
 	var obsEng *rollbackObserverMapEngine
 	env := newTestRuntimeEnv(t, 4511, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
@@ -5023,9 +5014,9 @@ func TestRuntimeStage5_ResetFromSnapshotInvokesOnInstallRollback(t *testing.T) {
 		"ResetFromSnapshot rollbackInstall must invoke engine OnInstallRollback() exactly once")
 }
 
-// Regression for Code P2-2: recoverOnOpen must reject unexpected non-control WAL
+// recoverOnOpen must reject unexpected non-control WAL
 // record types with wal.ErrInvalidRecord instead of silently dropping them.
-func TestRuntimeStage5_RecoverOnOpenRejectsUnexpectedRecordType(t *testing.T) {
+func TestRuntimeRecoverOnOpenRejectsUnexpectedRecordType(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_320_000, 0))
 	wfs := sim.NewSimFS(sim.NewRand(4512))
@@ -5058,7 +5049,6 @@ func TestRuntimeStage5_RecoverOnOpenRejectsUnexpectedRecordType(t *testing.T) {
 	require.ErrorIs(t, err, wal.ErrInvalidRecord,
 		"recoverOnOpen must reject unexpected non-control WAL record type with wal.ErrInvalidRecord")
 }
-
 
 // without a WAL, a failed stage hook leaves no record at its LSN.  D must
 // stay at the last staged record, because Fence reports D as the last LSN
@@ -5096,11 +5086,11 @@ func TestRuntimeNoWALFailedStageHookKeepsDurableLSN(t *testing.T) {
 	require.Equal(t, uint64(1), lastLSN)
 }
 
-// a Path B primary moves A to the LSN of each new write.  a record that the
+// a run primary moves A to the LSN of each new write.  a record that the
 // node got as a follower and that is still only in staging must reach memory
 // before the first write after Unfence.  otherwise A passes it and the applier
 // never applies it.
-func TestRuntimePathBUnfenceWaitsForStagedReplicatedTail(t *testing.T) {
+func TestRuntimePreCommitUnfenceWaitsForStagedReplicatedTail(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4518, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
 		c.RecordType = wal.RecRunOp
@@ -5355,7 +5345,7 @@ func TestRuntimeBufferedPrimaryCommitCapAndStageMuLowering(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
 
-		// Stage 2 durable records (LSN 1 and LSN 2), commit only LSN 1, and apply LSN 1.
+		// stage two durable records (LSN 1 and LSN 2), commit only LSN 1, and apply LSN 1.
 		st1, err := rt.StageWithHook(encodeMapOps(mapOp{Key: "k1", Val: "v1"}), func(id RecordID) error {
 			rt.AdvancePrimaryAppliedLSN(id.LSN)
 			return nil

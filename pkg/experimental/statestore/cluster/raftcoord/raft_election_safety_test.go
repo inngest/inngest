@@ -209,7 +209,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	require.NotNil(t, victim)
 
 	// Launch a ReplaceVoter targeting an unreachable learner so waitLearnerCaughtUp
-	// holds voterOpSem until canceled or the coordinator is closed.
+	// owns voterOpSem until canceled or the coordinator is closed.
 	replaceCtx, replaceCancel := context.WithCancel(ctx)
 	defer replaceCancel()
 	replaceErrCh := make(chan error, 1)
@@ -220,7 +220,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	// Wait until ReplaceVoter has acquired voterOpSem.
 	require.Eventually(t, func() bool {
 		return len(lead.coord.voterOpSem) == 1
-	}, 5*time.Second, 10*time.Millisecond, "expected ReplaceVoter to hold voterOpSem")
+	}, 5*time.Second, 10*time.Millisecond, "expected ReplaceVoter to acquire voterOpSem")
 
 	// HandleJoin with a short timeout MUST return promptly instead of blocking.
 	joinStart := time.Now()
@@ -244,7 +244,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	require.ErrorIs(t, rmErr, context.DeadlineExceeded)
 	require.Less(t, time.Since(rmStart), time.Second, "RemoveServer must honor context timeout while voterOpSem is held")
 
-	// Close() MUST exit promptly even while ReplaceVoter is still holding voterOpSem.
+	// Close() MUST exit promptly even while ReplaceVoter is still using voterOpSem.
 	closeDone := make(chan error, 1)
 	go func() {
 		closeDone <- lead.coord.Close()

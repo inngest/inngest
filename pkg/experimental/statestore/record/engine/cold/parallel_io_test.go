@@ -17,13 +17,13 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-func wave2TestRunData(rng *sim.Rand, tsMS uint64, gen uint32, stepSize int) *ColdRunData {
+func parallelIOTestRunData(rng *sim.Rand, tsMS uint64, gen uint32, stepSize int) *ColdRunData {
 	id := rng.NewULID(tsMS)
 	return &ColdRunData{
 		RunID:       id,
 		Generation:  gen,
 		MetaBytes:   []byte(`{"id":"` + id.String() + `"}`),
-		EventsBytes: []byte(`[{"name":"wave2/test"}]`),
+		EventsBytes: []byte(`[{"name":"secondBatch/test"}]`),
 		StackIDs:    []string{"step-1"},
 		Steps: []ColdStep{
 			{
@@ -97,7 +97,7 @@ func cloneSimFS(t *testing.T, src *sim.SimFS, seed uint64) *sim.SimFS {
 // RecoverConcurrency(1) vs RecoverConcurrency(16) and asserts bit-for-bit
 // identical RecoveredState, StoreStats, HasOnDiskBlocks, MaxTombstoneGen, and
 // post-recovery disk snapshots.
-func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
+func TestParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 	rng := sim.NewRand(202601)
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC))
 	srcFS := sim.NewSimFS(rng.Derive("src"))
@@ -116,7 +116,7 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 	// 1. Create 110 sealed standard blocks with runs, overwrites, and tombstones.
 	for b := 0; b < 110; b++ {
 		ts++
-		r1 := wave2TestRunData(rng, ts, 1, 8<<10)
+		r1 := parallelIOTestRunData(rng, ts, 1, 8<<10)
 		loc1, err := st.WriteRun(r1)
 		if err != nil {
 			t.Fatalf("WriteRun b=%d r1: %v", b, err)
@@ -125,7 +125,7 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 		locs[r1.RunID] = loc1
 
 		ts++
-		r2 := wave2TestRunData(rng, ts, 1, 8<<10)
+		r2 := parallelIOTestRunData(rng, ts, 1, 8<<10)
 		loc2, err := st.WriteRun(r2)
 		if err != nil {
 			t.Fatalf("WriteRun b=%d r2: %v", b, err)
@@ -135,7 +135,7 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 
 		// Overwrite r1 with generation 2 on every 5th block.
 		if b%5 == 0 {
-			r1v2 := wave2TestRunData(rng, ts+100000, 2, 12<<10)
+			r1v2 := parallelIOTestRunData(rng, ts+100000, 2, 12<<10)
 			r1v2.RunID = r1.RunID
 			loc1v2, err := st.WriteRun(r1v2)
 			if err != nil {
@@ -162,7 +162,7 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 	// 2. Write 3 live Jumbo runs (> 256 KiB).
 	for j := 0; j < 3; j++ {
 		ts++
-		rj := wave2TestRunData(rng, ts, 1, 512<<10)
+		rj := parallelIOTestRunData(rng, ts, 1, 512<<10)
 		locJ, err := st.WriteRun(rj)
 		if err != nil {
 			t.Fatalf("WriteRun jumbo %d: %v", j, err)
@@ -176,7 +176,7 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 
 	// 3. Write one more run and leave its block unsealed (activeBlock).
 	ts++
-	activeRun := wave2TestRunData(rng, ts, 1, 16<<10)
+	activeRun := parallelIOTestRunData(rng, ts, 1, 16<<10)
 	activeLoc, err := st.WriteRun(activeRun)
 	if err != nil {
 		t.Fatalf("WriteRun active: %v", err)
@@ -416,7 +416,7 @@ func (f *delayedReadFile) Pread(p []byte, off int64) (int, error) {
 	return f.File.Pread(p, off)
 }
 
-func TestWave2_ParallelRecoverySpeedupUnderLatency(t *testing.T) {
+func TestParallelRecoverySpeedupUnderLatency(t *testing.T) {
 	rng := sim.NewRand(202603)
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC))
 	baseFS := sim.NewSimFS(rng.Derive("disk"))
@@ -429,7 +429,7 @@ func TestWave2_ParallelRecoverySpeedupUnderLatency(t *testing.T) {
 	ts := uint64(clk.NowMS())
 	for i := 0; i < numBlocks; i++ {
 		ts++
-		if _, err := st.WriteRun(wave2TestRunData(rng, ts, 1, 4<<10)); err != nil {
+		if _, err := st.WriteRun(parallelIOTestRunData(rng, ts, 1, 4<<10)); err != nil {
 			t.Fatalf("WriteRun %d: %v", i, err)
 		}
 		if err := st.SealActiveBlock(); err != nil {
@@ -538,7 +538,7 @@ func (g *gatingOpenFS) Rename(oldName, newName string) error { return g.inner.Re
 func (g *gatingOpenFS) List() ([]string, error)              { return g.inner.List() }
 func (g *gatingOpenFS) SyncDir() error                       { return g.inner.SyncDir() }
 
-func TestWave2_LRUHandleCacheEvictionSingleflightAndCloseRace(t *testing.T) {
+func TestLRUHandleCacheEvictionSingleflightAndCloseRace(t *testing.T) {
 	t.Run("O1IdleHeadEvictionOrder", func(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(202610))
 		gfs := newGatingOpenFS(fs)
@@ -829,7 +829,7 @@ func (f *advisingSpyFile) AdviseDontNeed(off, length int64) error {
 	return nil
 }
 
-func TestWave2_ConcurrentWriteBlockFileBatchedSyncDirAndAdviseSpy(t *testing.T) {
+func TestConcurrentWriteBlockFileBatchedSyncDirAndAdviseSpy(t *testing.T) {
 	rng := sim.NewRand(202620)
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC))
 
@@ -848,7 +848,7 @@ func TestWave2_ConcurrentWriteBlockFileBatchedSyncDirAndAdviseSpy(t *testing.T) 
 	ts := uint64(clk.NowMS())
 	for i := 0; i < numStdBlocks; i++ {
 		ts++
-		r := wave2TestRunData(rng, ts, 1, 8<<10)
+		r := parallelIOTestRunData(rng, ts, 1, 8<<10)
 		loc, err := src.WriteRun(r)
 		if err != nil {
 			t.Fatalf("WriteRun %d: %v", i, err)
@@ -874,7 +874,7 @@ func TestWave2_ConcurrentWriteBlockFileBatchedSyncDirAndAdviseSpy(t *testing.T) 
 	// Write a Jumbo run and verify AdviseDontNeed(0, 0) on the Jumbo block.
 	srcSpy.resetAdvise()
 	ts++
-	jumboRun := wave2TestRunData(rng, ts, 1, 512<<10)
+	jumboRun := parallelIOTestRunData(rng, ts, 1, 512<<10)
 	jumboLoc, err := src.WriteRun(jumboRun)
 	if err != nil {
 		t.Fatalf("WriteRun jumbo: %v", err)
@@ -1077,7 +1077,7 @@ func TestWave2_ConcurrentWriteBlockFileBatchedSyncDirAndAdviseSpy(t *testing.T) 
 	}
 }
 
-func BenchmarkWave2_LRUHandleCacheHit256(b *testing.B) {
+func BenchmarkLRUHandleCacheHit256(b *testing.B) {
 	fs := sim.NewSimFS(sim.NewRand(202630))
 	st, err := Open(fs, WithMaxOpenHandles(256), WithSyncIO(true))
 	if err != nil {

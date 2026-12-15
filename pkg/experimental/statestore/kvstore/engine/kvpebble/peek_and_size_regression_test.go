@@ -127,7 +127,7 @@ func TestPebblePeekZeroRetriesUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("seed Commit: %v", err)
 	}
 
-	// Stage 1 overlay item (committed, not yet applied to Pebble) so Peek takes
+	// stage one overlay item (committed, not yet applied to Pebble) so Peek takes
 	// the overlay + Pebble snapshot merge path.
 	if _, err := tbl.Push(ctx, kvstore.PushReq{
 		Key:  listKey,

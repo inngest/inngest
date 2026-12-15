@@ -275,7 +275,7 @@ func TestNodeWALCoordinator_ReclaimConcurrentResetNeverWritesStaleCheckpoint(t *
 			t.Fatalf("SetCheckpoint(1, 20): %v", err)
 		}
 
-		// Hold w.ckptMu via a blocked SetCheckpoint(2, 5) so coord.Reclaim snapshots
+		// lock w.ckptMu with a blocked SetCheckpoint(2, 5) so coord.Reclaim snapshots
 		// shard 1's pre-reset checkpoint (51), releases c.mu.RLock(), and blocks on w.ckptMu.
 		inCkpt := make(chan struct{})
 		releaseCkpt := make(chan struct{})
@@ -607,7 +607,7 @@ func TestLoadCheckpoint_PersistsClampedStaleCheckpointOnOpen(t *testing.T) {
 			}
 			_ = w.Close()
 
-			// Confirm wal.ckpt on disk still holds the stale pre-reset value (50).
+			// confirm wal.ckpt on disk still contains the stale pre-reset value (50).
 			if got := readWALCkptBytes(t, fs.SimFS); !bytes.Equal(got, staleCkptBytes) {
 				t.Fatalf("expected stale wal.ckpt bytes to remain untouched after injected crash")
 			}
@@ -1614,7 +1614,7 @@ func TestCommitWatermarkPiggyback_ReclaimFlushesCkptBeforeDeletingSegment(t *tes
 		t.Fatalf("append seg2: %v", err)
 	}
 
-	// Reclaim segment 1. Because segment 1 holds commit watermark 8 and wal.ckpt
+	// reclaim segment 1.  Because segment 1 contains commit watermark 8 and wal.ckpt
 	// has not persisted it yet, Reclaim MUST persist wal.ckpt BEFORE removing segment 1.
 	reclaimed, err := w.Reclaim(func(uint32) uint64 { return 10 }, 0)
 	if err != nil {
@@ -1624,7 +1624,7 @@ func TestCommitWatermarkPiggyback_ReclaimFlushesCkptBeforeDeletingSegment(t *tes
 		t.Fatalf("reclaimed = %d, want 1", reclaimed)
 	}
 	if !hasWALCkptFile(t, fs.SimFS) {
-		t.Fatalf("expected Reclaim to persist wal.ckpt before deleting segment holding commit watermark")
+		t.Fatalf("expected Reclaim to persist wal.ckpt before deleting segment containing commit watermark")
 	}
 
 	fs.SimFS.Crash(sim.PowerLossDropAll)
@@ -2289,7 +2289,7 @@ func TestReclaimGuardedProtectsFirstEverShardReset(t *testing.T) {
 		}
 
 		// ReclaimGuarded with stale pre-reset cutoff (51) and nil expectedGens
-		// MUST refuse to delete segment 1 holding RecShardReset + post-reset records.
+		// MUST refuse to delete segment 1 containing RecShardReset + post-reset records.
 		reclaimed, err := w.ReclaimGuarded(func(sid uint32) uint64 {
 			if sid == 1 {
 				return 51
@@ -2494,7 +2494,7 @@ func TestForgetThenResetLowerLSNTwoCrashDoesNotResurrectForgotten(t *testing.T) 
 		fs.mu.Unlock()
 
 		// AppendShardReset clears forgotten in wal.ckpt BEFORE persisting
-		// RecShardReset(20); with Decision 2 preserving R=50 and P=100 across
+		// RecShardReset(20); with the WAL preserving R=50 and P=100 across
 		// ForgetShard, the post-reset wal.ckpt clamp hits the injected crash
 		// failure on wal.ckpt.tmp right after RecShardReset(20) Fdatasyncs.
 		if err := w.AppendShardReset(1, 2, 20, 0xBEEF); err == nil {

@@ -622,18 +622,18 @@ func TestSim_WheelPartialConsumedIdxCrashRecovery(t *testing.T) {
 
 		// Claim and ack ALL 4,096 promoted items (normal ack -> no tombstones!).
 		log.AutoPersist = true
-		ackedWave1 := make(map[string]struct{}, promoted1)
-		for len(ackedWave1) < promoted1 {
+		ackedFirstBatch := make(map[string]struct{}, promoted1)
+		for len(ackedFirstBatch) < promoted1 {
 			resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 256, ClientID: "w-b1"})
 			if err != nil {
-				t.Fatalf("ClaimBatch wave1: %v", err)
+				t.Fatalf("ClaimBatch firstBatch: %v", err)
 			}
 			if len(resp.Items) == 0 {
-				t.Fatalf("wave1 stalled after %d/%d items", len(ackedWave1), promoted1)
+				t.Fatalf("firstBatch stalled after %d/%d items", len(ackedFirstBatch), promoted1)
 			}
 			ackMuts := make([]Mutation, len(resp.Items))
 			for i, it := range resp.Items {
-				ackedWave1[string(it.ItemID)] = struct{}{}
+				ackedFirstBatch[string(it.ItemID)] = struct{}{}
 				ackMuts[i] = Mutation{
 					Op:         OpAckLease,
 					ItemIDHash: it.ItemIDHash,
@@ -716,34 +716,34 @@ func TestSim_WheelPartialConsumedIdxCrashRecovery(t *testing.T) {
 			t.Fatalf("post-crash PromoteDue promoted=%d, want %d (resurrection or loss!)", promoted2, wantRem)
 		}
 
-		ackedWave2 := make(map[string]struct{}, wantRem)
+		ackedSecondBatch := make(map[string]struct{}, wantRem)
 		for {
 			resp, err := tbl2.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 256, ClientID: "w-b2"})
 			if err != nil {
-				t.Fatalf("ClaimBatch wave2: %v", err)
+				t.Fatalf("ClaimBatch secondBatch: %v", err)
 			}
 			if len(resp.Items) == 0 {
 				break
 			}
 			for _, it := range resp.Items {
 				id := string(it.ItemID)
-				if _, resurrected := ackedWave1[id]; resurrected {
+				if _, resurrected := ackedFirstBatch[id]; resurrected {
 					t.Fatalf("already-acked item %s was resurrected after crash!", id)
 				}
-				if _, dup := ackedWave2[id]; dup {
-					t.Fatalf("item %s claimed twice in wave2!", id)
+				if _, dup := ackedSecondBatch[id]; dup {
+					t.Fatalf("item %s claimed twice in secondBatch!", id)
 				}
-				ackedWave2[id] = struct{}{}
+				ackedSecondBatch[id] = struct{}{}
 				if err := tbl2.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
 					t.Fatalf("AckLease(%s): %v", id, err)
 				}
 			}
 		}
-		if len(ackedWave2) != wantRem {
-			t.Fatalf("wave2 drained %d items, want %d", len(ackedWave2), wantRem)
+		if len(ackedSecondBatch) != wantRem {
+			t.Fatalf("secondBatch drained %d items, want %d", len(ackedSecondBatch), wantRem)
 		}
-		if len(ackedWave1)+len(ackedWave2) != totalItems {
-			t.Fatalf("total drained %d != %d", len(ackedWave1)+len(ackedWave2), totalItems)
+		if len(ackedFirstBatch)+len(ackedSecondBatch) != totalItems {
+			t.Fatalf("total drained %d != %d", len(ackedFirstBatch)+len(ackedSecondBatch), totalItems)
 		}
 		if wheelCnt, ok := pointerColdWheelCount(tbl2, ptr); ok && wheelCnt != 0 {
 			t.Fatalf("expected ColdWheelCount==0, got %d", wheelCnt)
@@ -1211,11 +1211,11 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 	log.AutoPersist = true
 	// Tight 12 KiB arena = exactly 3 Class-0 (4 KiB) chunks.
 	tbl, err := NewTable(TableOptions{
-		VShard:        1,
-		Log:           log,
-		Clock:         clk,
-		Cold:          cold,
-		ColdIndex:     coldIdx,
+		VShard:                 1,
+		Log:                    log,
+		Clock:                  clk,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
 		MaxKHot:                1,
 		MinKHot:                1,
 		ArenaMaxBytes:          3 * int64(arenaClassSizes[0]),
@@ -1296,7 +1296,7 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 	mutatedAtMS3 := now + 1500 // stays within L0ImmediateHorizonMS (> ra-01 AtMS) so it spills cleanly
 
 	// Hook the arena-full LanePriority re-append inside refillPointerFromCold:
-	// while refillPointerFromCold holds coldGateMu right after AppendFIFO wrote
+	// while refillPointerFromCold owns coldGateMu right after AppendFIFO wrote
 	// [ra-02..ra-05] to LanePriority and BEFORE PutBatch / inTransitCold cleanup,
 	// run a synchronized goroutine that:
 	//   1. Cancels blocker-1 (freeing 1 arena chunk so MutateItemByID doesn't hit spillForArenaHeadroom),
@@ -1416,7 +1416,7 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 		t.Fatalf("canceled ra-02 still visible via GetItem: err=%v, want ErrNotFound", err)
 	}
 
-	// Phase 2: concurrent goroutines with deterministic buggify running
+	// concurrent goroutines with deterministic buggify running
 	// ClaimBatch/refill, CancelItem, and MutateItemByID under tight arena.
 	cleanupBuggify := sim.EnableBuggify(7302)
 	defer cleanupBuggify()
@@ -1556,9 +1556,9 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 		log.AutoCommit = true
 		log.AutoPersist = true
 		tbl, err := NewTable(TableOptions{
-			VShard:    1,
-			Log:       log,
-			Clock:     clk,
+			VShard:                 1,
+			Log:                    log,
+			Clock:                  clk,
 			Cold:                   cold,
 			ColdIndex:              coldIdx,
 			MaxKHot:                2,
@@ -1726,7 +1726,7 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 			t.Fatalf("expected partial AppendFIFO failure (call1=%v call2=%v)", sawFirstSuccess.Load(), sawSecondFail.Load())
 		}
 
-		// CRITICAL INVARIANT: ZERO items entered HeadWindow before Phase 2,
+		// CRITICAL INVARIANT: ZERO items entered HeadWindow before recovery,
 		// and ZERO arena handles were leaked!
 		if st := tbl.Stats(); st.HotItemCount != 0 || st.AllocatedHotChunks != 0 {
 			t.Fatalf("partial AppendFIFO failure leaked items into HeadWindow/Arena: hot=%d chunks=%d",
@@ -1819,9 +1819,9 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 		log.AutoCommit = true
 		log.AutoPersist = true
 		tbl, err := NewTable(TableOptions{
-			VShard:    1,
-			Log:       log,
-			Clock:     clk,
+			VShard:                 1,
+			Log:                    log,
+			Clock:                  clk,
 			Cold:                   cold,
 			ColdIndex:              coldIdx,
 			MaxKHot:                2,
@@ -1902,7 +1902,7 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 		if firstPtr == ptrB.PointerHash() {
 			writtenPtr = ptrB
 		}
-		ackedWave1 := make(map[string]struct{}, 10)
+		ackedFirstBatch := make(map[string]struct{}, 10)
 		for {
 			resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: writtenPtr, MaxItems: 16, ClientID: "w-early"})
 			if err != nil {
@@ -1912,14 +1912,14 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 				break
 			}
 			for _, it := range resp.Items {
-				ackedWave1[string(it.ItemID)] = struct{}{}
+				ackedFirstBatch[string(it.ItemID)] = struct{}{}
 				if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
 					t.Fatalf("AckLease(%s): %v", it.ItemID, err)
 				}
 			}
 		}
-		if len(ackedWave1) != 10 {
-			t.Fatalf("expected 10 written ColdFIFO items claimed+acked before retry, got %d", len(ackedWave1))
+		if len(ackedFirstBatch) != 10 {
+			t.Fatalf("expected 10 written ColdFIFO items claimed+acked before retry, got %d", len(ackedFirstBatch))
 		}
 		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
 			t.Fatalf("SpillAndCheckpoint after early ack: wrote=%v err=%v", wrote, err)
@@ -1933,7 +1933,7 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 			t.Fatalf("retry PromoteDue: %v", err)
 		}
 
-		ackedWave2 := make(map[string]struct{}, 14)
+		ackedSecondBatch := make(map[string]struct{}, 14)
 		for _, ptr := range []queue.PointerKey{ptrA, ptrB} {
 			for {
 				resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 16, ClientID: "w-retry"})
@@ -1945,26 +1945,26 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 				}
 				for _, it := range resp.Items {
 					id := string(it.ItemID)
-					if _, res := ackedWave1[id]; res {
+					if _, res := ackedFirstBatch[id]; res {
 						t.Fatalf("already-acked item %s was resurrected by storm PromoteDue retry!", id)
 					}
-					if _, dup := ackedWave2[id]; dup {
+					if _, dup := ackedSecondBatch[id]; dup {
 						t.Fatalf("duplicate claim of item %s after storm PromoteDue retry!", id)
 					}
-					ackedWave2[id] = struct{}{}
+					ackedSecondBatch[id] = struct{}{}
 					if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
 						t.Fatalf("AckLease(%s): %v", id, err)
 					}
 				}
 			}
 		}
-		if len(ackedWave1)+len(ackedWave2) != len(expected) {
-			t.Fatalf("total claimed %d != %d (wave1=%d wave2=%d)",
-				len(ackedWave1)+len(ackedWave2), len(expected), len(ackedWave1), len(ackedWave2))
+		if len(ackedFirstBatch)+len(ackedSecondBatch) != len(expected) {
+			t.Fatalf("total claimed %d != %d (firstBatch=%d secondBatch=%d)",
+				len(ackedFirstBatch)+len(ackedSecondBatch), len(expected), len(ackedFirstBatch), len(ackedSecondBatch))
 		}
 		for id := range expected {
-			_, in1 := ackedWave1[id]
-			_, in2 := ackedWave2[id]
+			_, in1 := ackedFirstBatch[id]
+			_, in2 := ackedSecondBatch[id]
 			if !in1 && !in2 {
 				t.Fatalf("expected item %s was lost!", id)
 			}
@@ -2012,9 +2012,9 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 		log.AutoCommit = true
 		log.AutoPersist = true
 		tbl, err := NewTable(TableOptions{
-			VShard:    1,
-			Log:       log,
-			Clock:     clk,
+			VShard:                 1,
+			Log:                    log,
+			Clock:                  clk,
 			Cold:                   cold,
 			ColdIndex:              fIdx,
 			MaxKHot:                2,
@@ -2388,7 +2388,7 @@ func TestSim_ClusterSnapshotPinAndWipeAdvanceCommitSafety(t *testing.T) {
 		// (AFTER Shard.PinSnapshotWithHandle validated MaxPersistedLSN <= ckptLSN
 		// and BEFORE cold.PinSnapshotWithHandle flushes staging slabs), spawn a
 		// goroutine that enqueues 5 new items (LSN > ckptLSN) and invokes
-		// maybeSpillPointer. Because Shard.PinSnapshotWithHandle holds
+		// maybeSpillPointer.  Because Shard.PinSnapshotWithHandle locks
 		// tbl.coldGateMu, maybeSpillPointer MUST NOT sneak a staging slab into
 		// cold and raise MaxPersistedLSN past ckptLSN.
 		var hookFired atomic.Bool
@@ -2654,9 +2654,9 @@ func TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock(t *testing.T) {
 	log.AutoCommit = true
 	log.AutoPersist = true
 	tbl, err := NewTable(TableOptions{
-		VShard:    vshard,
-		Log:       log,
-		Clock:     clk,
+		VShard:                 vshard,
+		Log:                    log,
+		Clock:                  clk,
 		Cold:                   cold,
 		ColdIndex:              countingIdx,
 		MaxKHot:                2,
@@ -2834,17 +2834,17 @@ func (c *cappedScrubColdIndex) ScrubStepWithPtrMeta(
 
 // TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC proves
 // end-to-end on deterministic SimFS + PebbleColdIndex that:
-//  1. CancelPointer(P1) + BulkCancel(P_bulk) raise unscrubbedDropLSN while P2
+//  1. CancelPointer(pointer 1) + BulkCancel(P_bulk) raise unscrubbedDropLSN while pointer 2
 //     stays LIVE in cold so cold is never empty.
 //  2. After checkpoint + SimFS.Crash + restart, bounded multi-tick MaintainCold
-//     scrub passes physically delete all P1 and P_bulk 'i' and 'g' keys from
+//     scrub passes physically delete all pointer 1 and P_bulk 'i' and 'g' keys from
 //     Pebble (verified by direct raw Pebble scan), Flush Pebble durably, and
-//     clear unscrubbedDropLSN to 0 while P2 remains LIVE in cold.
-//  3. PointerTombstone(P1) and BulkCancelRule are then GC'd by GCTombstones
+//     clear unscrubbedDropLSN to 0 while pointer 2 remains LIVE in cold.
+//  3. PointerTombstone(pointer 1) and BulkCancelRule are then GC'd by GCTombstones
 //     once live cold segments and WAL advance past the cancel LSN, still while
-//     P2 remains LIVE in cold.
-//  4. A second SimFS.Crash + restart + re-enqueue on P1 & P_bulk exhibits ZERO
-//     resurrection of canceled items, and P2 drains 100% intact.
+//     pointer 2 remains LIVE in cold.
+//  4. A second SimFS.Crash + restart + re-enqueue on pointer 1 & P_bulk exhibits ZERO
+//     resurrection of canceled items, and pointer 2 drains 100% intact.
 func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
@@ -2884,9 +2884,9 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 	log1.AutoCommit = true
 	log1.AutoPersist = true
 	tbl1, err := NewTable(TableOptions{
-		VShard:    vshard,
-		Log:       log1,
-		Clock:     clk,
+		VShard:                 vshard,
+		Log:                    log1,
+		Clock:                  clk,
 		Cold:                   cold1,
 		ColdIndex:              coldIdx1,
 		MaxKHot:                2,
@@ -2964,8 +2964,8 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("expected spilled cold items before cancel: tbl=%d cold=%d", tbl1.Stats().ColdItemCount, cold1.Stats().LiveItems)
 	}
 
-	// Cancel P1 (DropPointerFIFO) + BulkCancel P_bulk (DropBlocksInGroupTSRange)
-	// while P2 stays LIVE in cold.
+	// cancel pointer 1 (DropPointerFIFO) + BulkCancel P_bulk (DropBlocksInGroupTSRange)
+	// while pointer 2 stays LIVE in cold.
 	if err := tbl1.CancelPointer(ctx, ptr1); err != nil {
 		t.Fatalf("CancelPointer(ptr1): %v", err)
 	}
@@ -2987,7 +2987,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("expected unscrubbedDropLSN > 0 after CancelPointer + BulkCancel")
 	}
 	if tbl1.Stats().ColdItemCount == 0 || cold1.Stats().LiveItems == 0 {
-		t.Fatalf("expected P2 to remain live in cold after canceling P1 and P_bulk")
+		t.Fatalf("expected pointer 2 to remain live in cold after canceling pointer 1 and P_bulk")
 	}
 
 	// Write an uncommitted pre-crash spill epoch into PebbleColdIndex (and flush
@@ -3095,15 +3095,15 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("expected multi-tick bounded cursor scrub, got ticks=%d scrubCalls=%d", ticks, coldIdx2.scrubCalls.Load())
 	}
 	if totalScrubbed == 0 {
-		t.Fatalf("expected ScrubStep to physically delete dead P1/P_bulk keys, got totalScrubbed=0")
+		t.Fatalf("expected ScrubStep to physically delete dead pointer 1/P_bulk keys, got totalScrubbed=0")
 	}
 
-	// unscrubbedDropLSN MUST be cleared to 0 while P2 is STILL LIVE in cold!
+	// unscrubbedDropLSN MUST be cleared to 0 while pointer 2 is STILL LIVE in cold!
 	if got := tbl2.unscrubbedDropLSN.Load(); got != 0 {
 		t.Fatalf("expected unscrubbedDropLSN == 0 after scrub pass, got %d", got)
 	}
 	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
-		t.Fatalf("expected P2 to remain LIVE in cold when unscrubbedDropLSN cleared: tbl=%d cold=%d",
+		t.Fatalf("expected pointer 2 to remain LIVE in cold when unscrubbedDropLSN cleared: tbl=%d cold=%d",
 			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
 	}
 	// Aborted range [uncommittedEp, uncommittedEp] is > committedSpillEpoch at ckpt2,
@@ -3112,8 +3112,8 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("aborted epoch %d (> coldScrubMaxEpoch) was prematurely pruned: got %+v", uncommittedEp, abortedAfterPass1)
 	}
 
-	// Direct raw Pebble scan MUST find ZERO 'i' or 'g' keys for P1 or P_bulk,
-	// and live 'i' and 'g' keys for P2!
+	// direct raw Pebble scan MUST find ZERO 'i' or 'g' keys for pointer 1 or P_bulk,
+	// and live 'i' and 'g' keys for pointer 2!
 	countRawKeys := func(pidx *PebbleColdIndex) (p1I, p1G, pBulkI, pBulkG, p2I, p2G int) {
 		pidx.mu.RLock()
 		defer pidx.mu.RUnlock()
@@ -3154,14 +3154,14 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 	}
 	p1I, p1G, pBulkI, pBulkG, p2I, p2G := countRawKeys(coldIdx2Raw)
 	if p1I != 0 || p1G != 0 || pBulkI != 0 || pBulkG != 0 {
-		t.Fatalf("raw Pebble still holds dead canceled keys after scrub: p1=(i:%d,g:%d) pBulk=(i:%d,g:%d)",
+		t.Fatalf("raw Pebble still contains dead canceled keys after scrub: p1=(i:%d,g:%d) pBulk=(i:%d,g:%d)",
 			p1I, p1G, pBulkI, pBulkG)
 	}
 	if p2I == 0 || p2G == 0 || p2I != p2G {
-		t.Fatalf("expected intact P2 keys in raw Pebble after scrub, got p2=(i:%d,g:%d)", p2I, p2G)
+		t.Fatalf("expected intact pointer 2 keys in raw Pebble after scrub, got p2=(i:%d,g:%d)", p2I, p2G)
 	}
 
-	// Enqueue + spill P2 batch B (LSN > cancelDoneLSN) and drain P2 batch A so
+	// enqueue + spill pointer 2 batch B (LSN > cancelDoneLSN) and drain pointer 2 batch A so
 	// cold is NEVER empty while MinLiveSegmentLSN advances past cancelDoneLSN.
 	const batchBCount = 14
 	p2BatchBWant := make(map[string]struct{}, batchBCount)
@@ -3182,7 +3182,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("SpillAndCheckpoint(batchB): wrote=%v err=%v", wrote, err)
 	}
 
-	// Drain only P2 batch A items (AtMS < nowMS + 1000); batch B stays live in cold!
+	// drain only pointer 2 batch A items (AtMS < nowMS + 1000); batch B stays live in cold!
 	clk.Advance(2 * time.Second)
 	drainedA := 0
 	for drainedA < perPtr {
@@ -3201,7 +3201,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		}
 	}
 	if drainedA != perPtr {
-		t.Fatalf("expected to drain %d P2 batch A items, drained %d", perPtr, drainedA)
+		t.Fatalf("expected to drain %d pointer 2 batch A items, drained %d", perPtr, drainedA)
 	}
 
 	// Checkpoint so deferred ColdIndex deletes for batch A drain and cold segment
@@ -3210,7 +3210,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("SpillAndCheckpoint(after drainA): wrote=%v err=%v", wrote, err)
 	}
 	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
-		t.Fatalf("expected P2 batch B to remain LIVE in cold: tbl=%d cold=%d",
+		t.Fatalf("expected pointer 2 batch B to remain LIVE in cold: tbl=%d cold=%d",
 			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
 	}
 
@@ -3230,7 +3230,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 	}
 	_, _, ptrTombsAfterGC, rulesAfterGC, _ := tbl2.tombstones.Counts()
 	if ptrTombsAfterGC != 0 || rulesAfterGC != 0 {
-		t.Fatalf("expected PointerTombstone(P1) and BulkCancelRule GC'd while P2 stays live in cold: ptrTombs=%d rules=%d minLiveSeg=%d cancelLSN=%d unscrubbed=%d",
+		t.Fatalf("expected PointerTombstone(pointer 1) and BulkCancelRule GC'd while pointer 2 stays live in cold: ptrTombs=%d rules=%d minLiveSeg=%d cancelLSN=%d unscrubbed=%d",
 			ptrTombsAfterGC, rulesAfterGC, cold2.MinLiveSegmentLSN(vshard), cancelDoneLSN, tbl2.unscrubbedDropLSN.Load())
 	}
 	if _, ab := tbl2.coldIdxReadState(); len(ab) != 0 {
@@ -3240,7 +3240,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("aborted pre-crash key was not physically deleted before pruning abortedEpochs: found=%v err=%v", foundAborted, err)
 	}
 	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
-		t.Fatalf("P2 batch B must STILL be live in cold after tombstone GC: tbl=%d cold=%d",
+		t.Fatalf("pointer 2 batch B must STILL be live in cold after tombstone GC: tbl=%d cold=%d",
 			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
 	}
 
@@ -3300,7 +3300,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("RestoreFromCheckpoint(3): %v", err)
 	}
 
-	// Re-enqueue fresh items on P1 and P_bulk (re-registering both pointers in ptrReg):
+	// re-enqueue fresh items on pointer 1 and P_bulk (re-registering both pointers in ptrReg):
 	// ZERO previously canceled items may resurrect!
 	freshP1, err := tbl3.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr1,
@@ -3310,7 +3310,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		Payload: []byte("fresh-p1"),
 	})
 	if err != nil {
-		t.Fatalf("re-enqueue P1: %v", err)
+		t.Fatalf("re-enqueue pointer 1: %v", err)
 	}
 	freshBulk, err := tbl3.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptrBulk,
@@ -3325,7 +3325,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 
 	for _, k := range p1Keys {
 		if _, err := tbl3.GetItem(ctx, k); !errors.Is(err, queue.ErrNotFound) {
-			t.Fatalf("canceled P1 item resurrected after restart+re-enqueue: err=%v", err)
+			t.Fatalf("canceled pointer 1 item resurrected after restart+re-enqueue: err=%v", err)
 		}
 	}
 	for _, k := range pBulkKeys {
@@ -3334,13 +3334,13 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		}
 	}
 	if grp1, err := tbl3.ItemsByGroup(ctx, gid1); err != nil || len(grp1.Items) != 1 || grp1.Items[0].ItemIDHash != freshP1.ItemIDHash {
-		t.Fatalf("ItemsByGroup(gid1) resurrected old P1 items: len=%d err=%v", len(grp1.Items), err)
+		t.Fatalf("ItemsByGroup(gid1) resurrected old pointer 1 items: len=%d err=%v", len(grp1.Items), err)
 	}
 	if grpB, err := tbl3.ItemsByGroup(ctx, gidBulk); err != nil || len(grpB.Items) != 1 || grpB.Items[0].ItemIDHash != freshBulk.ItemIDHash {
 		t.Fatalf("ItemsByGroup(gidBulk) resurrected old P_bulk items: len=%d err=%v", len(grpB.Items), err)
 	}
 
-	// Drain all remaining P2 batch B items and confirm 100% intact.
+	// drain all remaining pointer 2 batch B items and confirm 100% intact.
 	clk.Advance(30 * time.Second)
 	gotBatchB := make(map[string]struct{}, batchBCount)
 	for {
@@ -3354,10 +3354,10 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		for _, it := range resp.Items {
 			id := string(it.ItemID)
 			if _, ok := p2BatchBWant[id]; !ok {
-				t.Fatalf("unexpected P2 item drained: %q", id)
+				t.Fatalf("unexpected pointer 2 item drained: %q", id)
 			}
 			if _, dup := gotBatchB[id]; dup {
-				t.Fatalf("duplicate P2 item drained: %q", id)
+				t.Fatalf("duplicate pointer 2 item drained: %q", id)
 			}
 			if !bytes.Equal(it.Payload, payload) {
 				t.Fatalf("corrupted payload for %q", id)
@@ -3369,7 +3369,7 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		}
 	}
 	if len(gotBatchB) != len(p2BatchBWant) {
-		t.Fatalf("P2 batch B drained %d/%d items", len(gotBatchB), len(p2BatchBWant))
+		t.Fatalf("pointer 2 batch B drained %d/%d items", len(gotBatchB), len(p2BatchBWant))
 	}
 }
 
@@ -3528,10 +3528,10 @@ func TestSim_AgeBasedDefragUnblocksTombstoneGCWithOldL3Wheel(t *testing.T) {
 //     post-checkpoint MutateItemByID on a cold item X is never stripped from
 //     PebbleColdIndex before the next 0x13 checkpoint commits; on power loss
 //     before C2, WAL replay of Mutate(X) finds X in Pebble and succeeds.
-//   - Part B: After BulkCancel prunes P1 and checkpoint C2 commits, continuous
-//     foreground traffic on P2 (appliedLSN > ckptLSN) must NOT livelock
-//     ScrubStep: P1's dead Pebble keys are deleted via ckptLiveColdPtrs and
-//     unscrubbedDropLSN clears to 0 while P2 stays live in cold.
+//   - Part B: After BulkCancel prunes pointer 1 and checkpoint C2 commits, continuous
+//     foreground traffic on pointer 2 (appliedLSN > ckptLSN) must NOT livelock
+//     ScrubStep: pointer 1's dead Pebble keys are deleted via ckptLiveColdPtrs and
+//     unscrubbedDropLSN clears to 0 while pointer 2 stays live in cold.
 func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t *testing.T) {
 	t.Run("PartA_PostCkptMutatePreservedAcrossScrubAndCrash", func(t *testing.T) {
 		ctx := context.Background()
@@ -3781,9 +3781,9 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 		ll.AutoCommit = true
 		ll.AutoPersist = true
 		tbl, err := NewTable(TableOptions{
-			VShard:    vshard,
-			Log:       ll,
-			Clock:     clk,
+			VShard:                 vshard,
+			Log:                    ll,
+			Clock:                  clk,
 			Cold:                   cold,
 			ColdIndex:              cappedIdx,
 			MaxKHot:                2,
@@ -3815,7 +3815,7 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 				Payload: payload,
 			})
 			if err != nil {
-				t.Fatalf("Enqueue P1[%d]: %v", i, err)
+				t.Fatalf("Enqueue pointer 1[%d]: %v", i, err)
 			}
 			p1Set[r1.ItemIDHash] = struct{}{}
 
@@ -3827,38 +3827,38 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 				Payload: payload,
 			})
 			if err != nil {
-				t.Fatalf("Enqueue P2[%d]: %v", i, err)
+				t.Fatalf("Enqueue pointer 2[%d]: %v", i, err)
 			}
 			p2Set[r2.ItemIDHash] = struct{}{}
 		}
 
-		// C1 spills both P1 and P2 into cold + PebbleColdIndex.
+		// C1 spills both pointer 1 and pointer 2 into cold + PebbleColdIndex.
 		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN()); err != nil || !wrote {
 			t.Fatalf("SpillAndCheckpoint(C1): wrote=%v err=%v", wrote, err)
 		}
 
-		// BulkCancel prunes P1 from ptrReg and raises unscrubbedDropLSN.
+		// BulkCancel prunes pointer 1 from ptrReg and raises unscrubbedDropLSN.
 		if err := tbl.BulkCancel(ctx, queue.BulkCancelReq{
 			GroupScope: ptr1.Scope.L4,
 			StartMS:    nowMS - 25_000,
 			EndMS:      nowMS - 15_000,
 		}); err != nil {
-			t.Fatalf("BulkCancel(P1): %v", err)
+			t.Fatalf("BulkCancel(pointer 1): %v", err)
 		}
-		// C2 commits after BulkCancel so P1 has 0 cold items at C2 while P2 stays live.
+		// C2 commits after BulkCancel so pointer 1 has 0 cold items at C2 while pointer 2 stays live.
 		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN()); err != nil || !wrote {
 			t.Fatalf("SpillAndCheckpoint(C2): wrote=%v err=%v", wrote, err)
 		}
 		if _, registered := tbl.ptrReg.Lookup(ptr1.PointerHash()); registered {
-			t.Fatalf("expected BulkCancel + C2 to prune P1 from ptrReg")
+			t.Fatalf("expected BulkCancel + C2 to prune pointer 1 from ptrReg")
 		}
 		if tbl.unscrubbedDropLSN.Load() == 0 {
 			t.Fatalf("expected unscrubbedDropLSN > 0 after BulkCancel")
 		}
 		c2LSN := tbl.CheckpointLSN()
 
-		// Continuously enqueue new traffic on P2 (appliedLSN > ckptLSN on every tick)
-		// while running MaintainCold: ScrubStep must still delete P1's dead Pebble
+		// continuously enqueue new traffic on pointer 2 (appliedLSN > ckptLSN on every tick)
+		// while running MaintainCold: ScrubStep must still delete pointer 1's dead Pebble
 		// keys and clear unscrubbedDropLSN == 0 with zero livelock.
 		totalPasses := 0
 		totalDeleted := 0
@@ -3866,11 +3866,11 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr2,
 				GroupID: gid2,
-				ItemID:  []byte(fmt.Sprintf("p2-live-load-%02d", tick)),
+				ItemID:  []byte(fmt.Sprintf("copy-live-load-%02d", tick)),
 				AtMS:    nowMS + 10_000 + int64(tick),
 				Payload: payload,
 			}); err != nil {
-				t.Fatalf("Enqueue continuous P2[%d]: %v", tick, err)
+				t.Fatalf("Enqueue continuous pointer 2[%d]: %v", tick, err)
 			}
 			if tbl.appliedLSN.Load() <= c2LSN {
 				t.Fatalf("expected appliedLSN (%d) > C2 (%d) under continuous load", tbl.appliedLSN.Load(), c2LSN)
@@ -3890,7 +3890,7 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 			t.Fatalf("expected 1 completed scrub pass under continuous load, got %d", totalPasses)
 		}
 		if totalDeleted == 0 {
-			t.Fatalf("expected ScrubStep to delete P1's dead Pebble keys, got 0")
+			t.Fatalf("expected ScrubStep to delete pointer 1's dead Pebble keys, got 0")
 		}
 		if got := tbl.unscrubbedDropLSN.Load(); got != 0 {
 			t.Fatalf("expected unscrubbedDropLSN == 0 under continuous load, got %d", got)
@@ -3899,10 +3899,10 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 			t.Fatalf("expected appliedLSN (%d) > ckptLSN (%d) throughout scrub", tbl.appliedLSN.Load(), c2LSN)
 		}
 		if tbl.Stats().ColdItemCount == 0 {
-			t.Fatalf("expected P2 to remain live in cold after scrubbing P1")
+			t.Fatalf("expected pointer 2 to remain live in cold after scrubbing pointer 1")
 		}
 
-		// Verify via raw Pebble scan that ZERO P1 'i' or 'g' keys remain while P2's remain intact.
+		// verify via raw Pebble scan that ZERO pointer 1 'i' or 'g' keys remain while pointer 2's remain intact.
 		rawIdx.mu.RLock()
 		it, err := rawIdx.db.NewIter(nil)
 		if err != nil {
@@ -3938,10 +3938,10 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 			t.Fatalf("raw pebble iter error: %v", iterErr)
 		}
 		if p1I != 0 || p1G != 0 {
-			t.Fatalf("raw Pebble still contains dead BulkCanceled P1 keys under continuous load: i=%d g=%d", p1I, p1G)
+			t.Fatalf("raw Pebble still contains dead BulkCanceled pointer 1 keys under continuous load: i=%d g=%d", p1I, p1G)
 		}
 		if p2I == 0 || p2G == 0 || p2I != p2G {
-			t.Fatalf("expected P2 cold keys intact in raw Pebble, got i=%d g=%d", p2I, p2G)
+			t.Fatalf("expected pointer 2 cold keys intact in raw Pebble, got i=%d g=%d", p2I, p2G)
 		}
 	})
 }

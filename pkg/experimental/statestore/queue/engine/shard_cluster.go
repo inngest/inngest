@@ -75,7 +75,7 @@ func (s *Shard) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
 func (s *Shard) SetTerm(term uint64) { s.rt.SetTerm(term) }
 
 // SetCommittedLSN publishes the commit point without applying records.  the
-// replicator holds its lock until the call returns.
+// replicator owns its lock until the call returns.
 func (s *Shard) SetCommittedLSN(lsn uint64) { s.rt.SetCommittedLSN(lsn) }
 
 // EnableCommitTracking explicitly enables or disables committed-only visibility

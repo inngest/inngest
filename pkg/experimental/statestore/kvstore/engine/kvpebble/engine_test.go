@@ -1072,7 +1072,7 @@ func TestFlushContextTimeoutAndRecovery(t *testing.T) {
 
 	// Wait until Pebble actually reached the stalled Create call, then verify a
 	// second FlushContext respects ctx.Done() even if another Flush is blocked
-	// holding flush serialization.
+	// serializing flushes.
 	select {
 	case <-fs.entered:
 	case <-time.After(2 * time.Second):

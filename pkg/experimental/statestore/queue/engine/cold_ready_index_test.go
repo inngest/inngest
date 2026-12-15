@@ -490,7 +490,7 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 		var baseline ColdReadyScanResult
 		for i, idx := range idxs {
 			skip := func(s queue.ScopePath) bool {
-				// Re-enter ColdIndex inside SkipScope to verify MemColdIndex does not hold m.mu.
+				// re-enter ColdIndex inside SkipScope to verify MemColdIndex leaves m.mu unlocked.
 				_, _, gErr := idx.GetCheckpointCut(1)
 				require.NoError(t, gErr)
 				return s.L1 == pausedL1 || s.L2 == pausedL2 || s.L3 == pausedL3 || s.L4 == pausedL4a || s.L4 == pausedL4b

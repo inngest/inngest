@@ -102,7 +102,7 @@ const (
 	payloadSlopBytes = 64 << 10
 )
 
-// PayloadPool holds pre-generated semi-compressible JSON-like payload templates
+// PayloadPool contains pre-generated semi-compressible JSON-like payload templates
 // per size bucket so hot-path workload execution allocates zero bytes for values.
 type PayloadPool struct {
 	mu    sync.RWMutex

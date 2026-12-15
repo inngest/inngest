@@ -510,7 +510,7 @@ func TestForceElectAllowDataLossOpensStaleReplica(t *testing.T) {
 	require.NoError(t, err, "the new primary must take a write")
 }
 
-// Decision 1 regression: after Force && AllowDataLoss, PreBarrierInSync must
+// after Force && AllowDataLoss, PreBarrierInSync must
 // contain only the force-elected candidate (never the old ISR). If that new
 // primary dies before confirming its barrier and an old member restarts on an
 // empty disk, failover must not be able to pick that old empty member even
@@ -583,7 +583,7 @@ func TestForceElectAllowDataLossScopesPreBarrierInSync(t *testing.T) {
 	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 }
 
-// Decision 6 regression: ForceElectAllowDataLoss on an already-booted
+// ForceElectAllowDataLoss on an already-booted
 // empty-disk replica must clear its empty-disk latch and promote to primary
 // without requiring a node restart.
 func TestForceElectAllowDataLossOpensAlreadyBootedEmptyDiskReplica(t *testing.T) {
@@ -827,7 +827,7 @@ func TestTransferTargetReportIneligibleUniformChecks(t *testing.T) {
 	require.True(t, ok, "healthy target must be accepted by PlanMoveShard")
 	require.Equal(t, cluster.CmdTransferPrimary, cmd.Type)
 
-	// Re-register third with a new boot while LatestReports still holds the old BootID.
+	// re-register third with a new boot while LatestReports still contains the old BootID.
 	newNode := coord.Table().Nodes[third]
 	newNode.BootID = third + "-boot-2"
 	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdRegisterNode, Node: newNode})

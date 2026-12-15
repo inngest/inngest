@@ -20,8 +20,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -1263,7 +1263,7 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 	_, lastLSN, _, _ := eng.WALState()
 	beforeRebuildHooks := hookCalls.Load()
 
-	// RebuildFromWAL replays RecDeleteRun and RecMigrateRun while holding
+	// RebuildFromWAL replays RecDeleteRun and RecMigrateRun while using
 	// lifecycleMu.LockAll(); it MUST NOT invoke the reclaim hook or deadlock.
 	if err := eng.RebuildFromWAL(lastLSN); err != nil {
 		t.Fatalf("RebuildFromWAL: %v", err)
@@ -3816,7 +3816,7 @@ func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 	eng.Unfence(1)
 
-	// Stage 350 records so DurableLSN >= 349 (shard.Runtime enforces C <= D).
+	// stage exactly 350 records so DurableLSN >= 349 (shard.Runtime enforces C <= D).
 	// the observer does not commit, so each write returns
 	// ErrMutationOutcomeUnknown and leaves its record in the WAL.
 	for i := range 350 {
@@ -5004,7 +5004,7 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 	}
 
 	// ReclaimWAL may drain committed staged records (LSN 4..5) into hot DRAM,
-	// and must NEVER reclaim WAL segments holding unflushed LSN 4..5 or advance
+	// and must NEVER reclaim WAL segments containing unflushed LSN 4..5 or advance
 	// checkpoint past 4.
 	if _, err := fol.ReclaimWAL(0); err != nil {
 		t.Fatalf("ReclaimWAL: %v", err)
@@ -5190,7 +5190,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		return stepOp{errCh: ch}
 	}
 
-	// Hold SaveStep #1 inside ReplicationHook so id1 has FirstUnflushedLSN <=
+	// pause SaveStep #1 inside ReplicationHook so id1 has FirstUnflushedLSN <=
 	// snapLSN and InFlightLSN > committedLSN before FlushDirtyForSnapshot starts.
 	// waitBound limits each receive, so a regression fails with what the test
 	// waited for and does not stop until the go test timeout.
@@ -5371,7 +5371,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	}
 	installAndCheck(snapA, snapTerm, snapLSN, snapHash, id1, "s1")
 
-	// Part B: Deterministically hold a run in TierFlushing during
+	// part B: Deterministically keep a run in TierFlushing during
 	// FlushDirtyForSnapshot and verify FlushDirtyForSnapshot waits on
 	// flushEpoch until TierFlushing transitions to TierCold.
 	hookMu.Lock()

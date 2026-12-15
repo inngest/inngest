@@ -1,7 +1,7 @@
 ----------------------------- MODULE ShardCommit -----------------------------
 (*
  * Commit, replication, truncation, term barrier, fencing, and unfencing model
- * for the shared statestore shard runtime (Stage 1.1).
+ * for the shared statestore shard runtime.
  *
  * Covers non-atomic sequences N1 (primary write up to ack), N2 (commit
  * persistence and writes outside the WAL), N3 (follower batch AppendReplicated
@@ -76,9 +76,9 @@ CONSTANTS
     BugFenceSkipsStagerDrain,              \* N6: fence completes while stagers still in flight
     BugFenceDropsStaged,                   \* N6: fence drops uncommitted staged records
     BugUnfenceBeforeReplicaOnly,           \* N7: follower unfence clears fenced before replicaOnly
-    BugRecoverWrongInitialFloor,           \* Decision 2: recovery sets F = 0 (when R>0) or 1 (when R=0) instead of ExpectedRecoveryFloor(K, R)
-    BugForgetZeroesDiskFacts,              \* Decision 2: ForgetShard zeroes on-disk P
-    BugForgetZeroesReplayStart             \* Decision 2: ForgetShard zeroes on-disk R
+    BugRecoverWrongInitialFloor,           \* recovery sets F = 0 (when R>0) or 1 (when R=0) instead of ExpectedRecoveryFloor(K, R)
+    BugForgetZeroesDiskFacts,              \* ForgetShard zeroes on-disk P
+    BugForgetZeroesReplayStart             \* ForgetShard zeroes on-disk R
 
 VARIABLES
     role,                    \* "primary" or "follower"
@@ -125,8 +125,8 @@ VARIABLES
     installMarker,           \* Durable install marker (managed by Install env actions)
     needsCatchup,            \* Catch-up latch blocking unfence until snapshot install
     walRegistered,           \* Whether shard is registered with NodeWALCoordinator
-    persistedFloor,          \* On-disk P floor outside snapshot reset (Decision 2)
-    replayStartFloor,        \* On-disk R floor outside snapshot reset/truncate (Decision 2)
+    persistedFloor,          \* On-disk P floor outside snapshot reset
+    replayStartFloor,        \* On-disk R floor outside snapshot reset/truncate
     recoveredFloorBad,       \* TRUE iff CrashAndRecover set F /= ExpectedRecoveryFloor(K, R)
     snapshotResets,          \* Total snapshot installs across crashes (bounded by MaxGen)
     peerWAL                  \* Durable peer log prefix (populated only when BufferedPrimaryWAL = TRUE)
@@ -1092,7 +1092,7 @@ CrashAndRecover ==
                     THEN (IF R > 0 THEN 0 ELSE 1)
                     ELSE ExpectedRecoveryFloor(K, R)
        IN
-       \* Decision 3: stageGen and resetGen stay in memory (never reach disk/wire),
+       \* stageGen and resetGen stay in memory (never reach disk/wire),
        \* so crash recovery resets both to 0, clears truncatedIDs, and maps
        \* surviving disk WAL records and surviving acked/ackedDurable/peerWAL
        \* identities to stageGen = 0 while keeping full StagedRecordID checks.
@@ -1100,7 +1100,7 @@ CrashAndRecover ==
        /\ C' = recC
        /\ committedFloor' = recC
        /\ A' = recC
-       \* Decision 2: on open, when R > 0 (with R <= K + 1), F = R; when R = 0, F = K + 1.
+       \* on open, when R > 0 (with R <= K + 1), F = R; when R = 0, F = K + 1.
        /\ F' = nextF
        /\ recoveredFloorBad' = (recoveredFloorBad \/ (nextF /= ExpectedRecoveryFloor(K, R)))
        /\ staged' = [l \in LSNs |-> l > recC /\ l <= D]
@@ -1186,7 +1186,7 @@ EnvAdvanceFloor ==
         persistedFloor, recoveredFloorBad, snapshotResets, peerWAL
         >>
 
-\* Abstract N9 WAL floor release (owned by ShardInstall.tla).  Decision 2:
+\* Abstract N9 WAL floor release (owned by ShardInstall.tla).
 \* ForgetShard clears ONLY in-memory floor F = 0 and walRegistered = FALSE,
 \* preserving on-disk P and R so TruncateNeverBelowPersistedCommit remains
 \* non-trivial.  ShardInstall.tla proves the marker order in
@@ -1408,7 +1408,7 @@ FenceKeepsStagedRecords ==
     (fenceState \in {"draining", "fenced"} /\ truncTarget = NoTruncate) =>
         \A l \in (A + 1)..S : staged[l]
 
-\* 7. Outside an in-progress truncate, Staging holds exactly the contiguous suffix (A+1)..S.
+\* 7. Outside an in-progress truncate, Staging contains exactly the contiguous suffix (A+1)..S.
 StagedQueueContiguous ==
     truncTarget = NoTruncate =>
         \A l \in LSNs : staged[l] <=> (l > A /\ l <= S)
@@ -1490,19 +1490,19 @@ PeerEvidenceMatchesLog ==
 NoCommitPastUnconfirmedBarrier ==
     (role = "primary" /\ ~termConfirmed /\ termBarrierLSN > 0) => C < termBarrierLSN
 
-\* 18. Decision 2: ForgetShard clears ONLY in-memory floor F (F = 0, ~walRegistered)
+\* 18. ForgetShard clears ONLY in-memory floor F (F = 0, ~walRegistered)
 \*     and preserves on-disk P and R so TruncateNeverBelowPersistedCommit stays non-trivial.
 ForgottenShardPreservesDiskFacts ==
     /\ (~walRegistered => F = 0)
     /\ P >= persistedFloor
     /\ R >= replayStartFloor
 
-\* 19. Decision 2: On open/recovery, F = R when R > 0 and F = K + 1 when R = 0.
+\* 19. On open/recovery, F = R when R > 0 and F = K + 1 when R = 0.
 RecoveryFloorMatchesDisk ==
     ~recoveredFloorBad
 
 -----------------------------------------------------------------------------
-\* Liveness properties (plan 011: follower budget drain, committed -> applied,
+\* Liveness properties ( follower budget drain, committed -> applied,
 \* staged -> committed or truncated, permanently fenced -> release WAL floor).
 
 \* reset can reuse an LSN and register the WAL again.  an earlier commit

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -154,7 +154,7 @@ func TestCommitRuleRebuildKeepsCommitBelowAnchor(t *testing.T) {
 }
 
 // a truncate below the commit point that wal.ckpt persisted is refused and
-// writes nothing.  cold storage already holds state up to that point.
+// writes nothing.  cold storage already contains state up to that point.
 func TestCommitRuleTruncateBelowPersistedCommitRefused(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_760_400_000, 0))

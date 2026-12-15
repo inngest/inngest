@@ -86,7 +86,7 @@ func coldIndexRegionLayout(capacity int, entrySize int) (capU32, numBuckets uint
 // Layout inside region: [entries (cap * 24 B) | buckets (numBuckets * 4 B)],
 // rounded up to the OS page size. Zero-value is valid and allocates lazily on
 // the first add (or eagerly via init / reset). Callers must serialize access
-// externally (Store holds s.mu).
+// externally (Store owns s.mu).
 type coldRunBlockIndex struct {
 	region     []byte
 	entries    []coldRunBlockEntry
@@ -308,7 +308,7 @@ func (idx *coldRunBlockIndex) close() error {
 // Layout inside region: [entries (cap * 28 B) | buckets (numBuckets * 4 B)],
 // rounded up to the OS page size. Zero-value is valid and allocates lazily on
 // the first upsert (or eagerly via init / reset). Callers must serialize access
-// externally (Store holds s.mu).
+// externally (Store owns s.mu).
 type coldTombBlockIndex struct {
 	region     []byte
 	entries    []coldTombBlockEntry
@@ -589,7 +589,7 @@ func (idx *coldTombBlockIndex) close() error {
 	return err
 }
 
-// recCand holds a candidate live run record discovered during startup recovery
+// recCand contains a candidate live run record discovered during startup recovery
 // (always RecNormalRun or RecManifest).
 type recCand struct {
 	blockID    uint32

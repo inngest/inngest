@@ -37,7 +37,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Create run A and flush it to cold so RunIndex holds a ColdLoc in blk-000001.dat.
+	// create run A and flush it to cold so RunIndex contains a ColdLoc in blk-000001.dat.
 	idA := makeFenceTestRunID(1)
 	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(idA, "abort-k-a")); err != nil {
 		t.Fatalf("CreateRecord(A): %v", err)

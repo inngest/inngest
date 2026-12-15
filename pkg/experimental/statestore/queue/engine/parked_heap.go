@@ -20,7 +20,7 @@ type parkedEntry struct {
 //     O(1) zero-alloc idle expiry checks and O(K log K) earliest-K collection,
 //   - byScopeL4 for O(scope's parked pointers) WakeGroup lookup.
 //
-// Callers must hold l0Wheel.mu.
+// callers must own l0Wheel.mu.
 type parkedIndex struct {
 	byPtr     map[queue.PointerKey]*parkedEntry
 	heap      []*parkedEntry

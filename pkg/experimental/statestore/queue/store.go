@@ -77,7 +77,7 @@ type EnqueueReq struct {
 	// (Pointer.Scope.L4, SingletonKeyHash) -> GroupID inside the WAL apply.
 	HasSingletonKey bool
 	// TrackSingleton marks non-system items so follow-up steps of a
-	// lock-holding GroupID are tracked until all live items complete/cancel.
+	// GroupID that owns the lock are tracked until all live items complete/cancel.
 	TrackSingleton bool
 	// FinalizeOnEmpty marks a Start job.  when the lease of this job is
 	// confirmed, the queue tracks its run and atomically enqueues a finalize

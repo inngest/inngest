@@ -57,14 +57,14 @@ func (t *Table) truncatePendingColdOpsLocked(keepLSN uint64) {
 }
 
 // drainPendingColdOpsUnderGateLocked executes all deferred cold ops whose LSN
-// is <= persistedCommitLSN. Caller MUST lock coldGateMu and MUST NOT lock cmu.
+// is <= persistedCommitLSN.  the caller locks coldGateMu and must not own cmu.
 func (t *Table) drainPendingColdOpsUnderGateLocked() {
 	t.drainPendingColdOpsUpToImpl(0, t.readODirectWatermarks)
 }
 
 // drainPendingColdOpsUpToUnderGateLocked executes all deferred cold ops whose
 // LSN is <= min(persistedCommitLSN, maxLSN) (when maxLSN > 0).
-// Caller MUST lock coldGateMu and MUST NOT lock cmu.
+// the caller locks coldGateMu and must not own cmu.
 func (t *Table) drainPendingColdOpsUpToUnderGateLocked(maxLSN uint64) {
 	t.drainPendingColdOpsUpToImpl(maxLSN, t.readODirectWatermarks)
 }
@@ -327,7 +327,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, readWMFn func(coldque
 // tryDrainPendingColdOps attempts a non-blocking drain of persisted pending
 // cold ops. If a checkpoint currently has coldGateMu locked, it returns immediately
 // without blocking foreground commits; the checkpoint drains them after
-// WriteCheckpoint finishes. Caller MUST NOT lock cmu or coldGateMu.
+// WriteCheckpoint finishes.  the caller must not own cmu or coldGateMu.
 func (t *Table) tryDrainPendingColdOps() {
 	if t.cold == nil || !t.hasPendingColdOps.Load() || t.closed.Load() {
 		return
@@ -459,7 +459,7 @@ func (t *Table) promoteDueForPointer(ptr queue.PointerKey, horizonMS int64) int 
 }
 
 // insertPromotedL0Batch groups detached L0 entries by stripe and promotes them
-// in bounded chunks (<= maxL0PromoteStripeChunk) per QueueCommit hold. If ctx
+// in bounded chunks (<= maxL0PromoteStripeChunk) each time the worker locks QueueCommit.  If ctx
 // cancels between chunks, any remaining unclaimed in-transit entries are
 // returned to L0 so nothing is stranded.
 func (t *Table) insertPromotedL0Batch(ctx context.Context, due []l0Entry) (int, error) {
@@ -756,7 +756,7 @@ func (t *Table) retirePendingIdxMasksLocked(keys []ColdIndexDeleteKey) {
 //
 // In non-storm mode, returning ErrArenaFull before any mutation ensures
 // ColdQueueStore.AdvanceWheel does NOT consume or retire the wheel segment.
-// Caller locks coldGateMu (QueueColdGate) and MUST NOT lock cmu (QueueCommit).
+// caller locks coldGateMu (QueueColdGate) and must not own cmu (QueueCommit).
 func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bool, delKeys *[]ColdIndexDeleteKey) (int, error) {
 	type livePromo struct {
 		ptr    queue.PointerKey
@@ -1247,7 +1247,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			return putErr
 		}
 
-		// Phase 1 (strictly OFF cmu): execute ALL Cold FIFO writes (shallow
+		// execute ALL Cold FIFO writes (shallow
 		// Pebble 'q', atomic Pebble->ODirect promotion, or direct ODirect
 		// AppendFIFO) across ALL pointers.
 		stormShallowPinned := false
@@ -1399,7 +1399,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			}
 		}
 
-		// Phase 2 (under cmu, fast RAM commit ONLY): all ColdFIFO and ColdIndex
+		// all ColdFIFO and ColdIndex
 		// writes succeeded — commit HeadWindow insertions, wheel->FIFO
 		// accounting, dead item cleanup, and ReadyEvent emission atomically.
 		t.cmu.Lock()
@@ -1539,7 +1539,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 					psCur.stateRev++
 					promoted += liveCold
 				} else {
-					// Pointer was canceled/pruned concurrently during Phase 1;
+					// Pointer was canceled/pruned concurrently during the FIFO write;
 					// do not resurrect ps — mark dirty so coldOpDropPtr drops
 					// the newly appended FIFO blocks.
 					hadDead = true

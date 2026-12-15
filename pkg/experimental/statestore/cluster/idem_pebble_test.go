@@ -1456,7 +1456,7 @@ func TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply(t *testing.T) {
 	}
 	recs := idemPrimaryRecords(t, clk, claims, nil)
 
-	// Hold the runtime reclaim lock to simulate an in-flight ReclaimWAL/flush.
+	// take the runtime reclaim lock to simulate an in-flight ReclaimWAL/flush.
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	reclaimHeld := make(chan struct{})
@@ -1659,7 +1659,7 @@ func TestIdemPebblePropagatesErrorsOnClosedDB(t *testing.T) {
 
 // TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes verifies that an
 // in-flight persistCommitted / ReclaimWAL paused on Pebble's writeMu never
-// holds applyMu or stripe locks, so follower ApplyReplicatedWithCommit and
+// owns applyMu or stripe locks, so follower ApplyReplicatedWithCommit and
 // stripe lookups/writes continue unimpeded during Pebble writes and flushes.
 func TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes(t *testing.T) {
 	ctx := context.Background()
@@ -1703,7 +1703,7 @@ func TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes(t *testing.T) {
 	concRecs := allRecs[initialKeys:]
 	require.NoError(t, s.ApplyReplicatedWithCommit(initRecs, initRecs[len(initRecs)-1].LSN))
 
-	// Hold p.writeMu so ReclaimWAL -> persistCommitted blocks right before
+	// lock p.writeMu so ReclaimWAL -> persistCommitted blocks right before
 	// applying the first stripe chunk to Pebble.
 	s.pebble.writeMu.Lock()
 	reclaimEntered := make(chan struct{})

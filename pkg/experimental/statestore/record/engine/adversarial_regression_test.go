@@ -590,7 +590,7 @@ func (h *inlineReleaseSyncHook) OnMutationWithLocalSync(ctx context.Context, rec
 
 // TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll reproduces the
 // deadlock between an inline deferred slab release() inside
-// OnMutationWithLocalSync (called from finishWAL while holding a stripe of
+// OnMutationWithLocalSync (called from finishWAL while locking a stripe of
 // e.lifecycleMu.RLock) and a concurrent e.lifecycleMu.LockAll() caller
 // (Close or RebuildFromWALAll).
 func TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll(t *testing.T) {
@@ -656,7 +656,7 @@ func TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll(t *testing.T) 
 			}
 
 			// Install a LocalSyncReplicationHook that simulates Replicator.OnMutationWithLocalSync:
-			// pause while holding the mutation's lifecycleMu.RLock stripe so Close/Rebuild
+			// pause while using the mutation's lifecycleMu.RLock stripe so Close/Rebuild
 			// blocks inside lifecycleMu.LockAll, then invoke releaseA() inline.
 			enteredHook := make(chan struct{})
 			proceedInlineRelease := make(chan struct{})

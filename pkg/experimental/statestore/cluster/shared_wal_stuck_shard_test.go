@@ -1980,7 +1980,7 @@ func TestNodeParallelMountPreReservesRunIndexBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, perShardInit, int64(0))
 
-	// Budget holds all 4 shards' initial allocations PLUS room for only 1 sprig
+	// Budget contains all 4 shards' initial allocations PLUS room for only 1 sprig
 	// doubling (~perShardInit). Without upfront pre-reservation, Shard 1
 	// recovering >100 runs would grow its sprigs to consume >3*perShardInit,
 	// starving Shards 2..4 of their initial perShardInit allocation!
@@ -2109,7 +2109,7 @@ func TestNodeParallelMountPreReservesRunIndexBudget(t *testing.T) {
 			require.Equal(t, sumAllocated, reopened.RunIndexBudget().UsedBytes(),
 				"RunIndexBudget.UsedBytes must equal mounted engines' allocated bytes (zero leak)")
 
-			// Verify Phase 2A RunIndex overdraft debug fields and metrics export cleanly.
+			// verify RunIndex overdraft debug fields and metrics export cleanly.
 			status := reopened.Status()
 			require.Equal(t, reopened.RunIndexBudget().ReplayOverdrafts(), status.RunIndexReplayOverdrafts)
 			require.Equal(t, reopened.RunIndexBudget().OverdraftBytes(), status.RunIndexOverdraftBytes)
@@ -2120,13 +2120,8 @@ func TestNodeParallelMountPreReservesRunIndexBudget(t *testing.T) {
 	}
 }
 
-// TestNodeSharedWALNonPebbleIdemEscalateSurvivesCrashRestart is a regression
-// test for HIGH 2C #3 and MEDIUM 2C #5: a non-Pebble (SnapFS-backed) IdemStore
-// escalated via EscalateStuckFenced must persist install.inprogress, stay
-// forgotten across a crash-restart even when an earlier idem.snap matches the
-// WAL reset anchor, never clear install.inprogress on reopen, refuse Unfence
-// while NeedsCatchup is latched, and return (true, nil) only on the first
-// escalation transition.
+// EscalateStuckFenced writes install.inprogress so a restart cannot reopen
+// the shard from an old idem.snap that matches the WAL reset record.
 func TestNodeSharedWALNonPebbleIdemEscalateSurvivesCrashRestart(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 7, 5, 0, 0, 0, time.UTC))
@@ -2223,15 +2218,8 @@ func TestNodeSharedWALNonPebbleIdemEscalateSurvivesCrashRestart(t *testing.T) {
 	require.True(t, idem2.IsFenced(), "Unfence must still refuse on reopened escalated IdemStore")
 }
 
-// TestNodeSharedWALEscalateRaceWithPromotionAndCatchup is a regression test for
-// CRITICAL 2C #1 and #2:
-//   - Promoting primaries (IsPromoting == true) are excluded from assessFencedShard.
-//   - Concurrent EscalateStuckFenced vs Unfence / completePromotion can never
-//     produce a serving primary (ModePrimary or !IsFenced) that is simultaneously
-//     NeedsCatchup or forgotten in the shared WAL.
-//   - Concurrent EscalateStuckFenced vs handleCatchupFinish / active catchup can
-//     never transition a forgotten/NeedsCatchup follower into ModeFollower, and
-//     escalateStuckFencedShard cancels an active catchup goroutine cleanly.
+// a shard that needs catchup cannot serve writes.  promotion and catchup
+// must not reopen it after EscalateStuckFenced removes it from WAL retention.
 func TestNodeSharedWALEscalateRaceWithPromotionAndCatchup(t *testing.T) {
 	t.Run("race_with_promotion", func(t *testing.T) {
 		ctx := context.Background()

@@ -16,15 +16,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lifecycleExpectedFailures lists named Path B architectural exceptions in the
+// lifecycleExpectedFailures lists named pre-commit architectural exceptions in the
 // lifecycle conformance suite. Every entry MUST fail with its exact typed
 // violationCode; any unexpected pass fails the suite loudly.
 var lifecycleExpectedFailures = map[string]ExpectedFailure{
 	"lifecycle/run/primary-lsn-order-before-commit": {
-		Stage:             "Stage 5.2 Path B",
+		Scope:             "run primary",
 		ExpectedCode:      ViolPrimaryApplyBeforeCommit,
 		ExpectedSubstring: "A(",
-		Reason:            "Stage 5.2 Path B named exception: Run primary mutates off-heap hot slabs before commit (A <= S on primary; followers strictly enforce A <= C via ListStaging)",
+		Reason:            "the run primary mutates off-heap hot slabs before commit (A <= S on primary; followers strictly enforce A <= C via ListStaging)",
 	},
 }
 
@@ -114,7 +114,7 @@ type opEntry struct {
 	id  recordID
 }
 
-// threeSetRefModel implements the plan's three-set conformance oracle:
+// threeSetRefModel tracks three possible write outcomes.
 //   - acked: client received success; MUST be present on every replica with A >= lsn
 //   - failedBeforeStage: rejected before WAL stage; MUST NOT be present
 //   - ambiguous: fenced/timeout/lost-reply; committed WAL records (matched by
@@ -152,7 +152,7 @@ func (m *threeSetRefModel) recordAmbiguous(key, val string, rec wal.Record) {
 	m.ambiguous[key] = opEntry{key: key, val: val, id: recordID{term: rec.Term, lsn: rec.LSN, hash: rec.PrefixHash}}
 }
 
-// walGroundTruth holds the exact committed WAL record identities and the
+// walGroundTruth contains the exact committed WAL record identities and the
 // checkpointed prefix floor below which committed records were already
 // checkpointed into engine storage and reclaimed from WAL.
 type walGroundTruth struct {
@@ -470,7 +470,7 @@ func verifyKVNoUncommittedReadLeak(
 	assertLSNOrder(t, "kv-uncommitted-isolation-follower", follower, RoleFollower)
 }
 
-// TestShardLifecycleConformance runs the Stage 1.2 lifecycle conformance script
+// TestShardLifecycleConformance runs the lifecycle conformance script
 // and 3-set reference model across all 7 engine factories.
 func TestShardLifecycleConformance(t *testing.T) {
 	for idx, factory := range allFactories() {
@@ -561,7 +561,7 @@ func runLifecycleConformForFactory(t *testing.T, factory Factory, shardID uint32
 	// Step 4: Stage -> (mid-N1 check) -> Replicate -> Commit -> Apply (normal acked path).
 	// During the ReplicationHook, the record has been staged on the primary WAL
 	// but NOT yet committed. Check LSNOrder here to verify the pre-commit watermark
-	// contract (catching the known Stage 0 A > C violations on runs and idem).
+	// contract (catching the known A > C violations on runs and idem).
 	var (
 		capturedMu       sync.Mutex
 		capturedRecs     []wal.Record
@@ -967,14 +967,14 @@ var allN1FencePoints = []n1FencePoint{
 	fenceAfterOutcome,
 }
 
-// n1FenceExpectedFailures lists named Path B exceptions where the primary has
+// n1FenceExpectedFailures lists named pre-commit exceptions where the primary has
 // no post-commit apply step.
 var n1FenceExpectedFailures = map[string]ExpectedFailure{
 	"n1fence/run/during-apply": {
-		Stage:             "Stage 5.2 Path B",
+		Scope:             "run primary",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "no apply step after commit",
-		Reason:            "Stage 5.2 Path B named exception: Run primary mutates hot slabs before commit so there is no post-commit primary apply step to fence",
+		Reason:            "the run primary mutates hot slabs before commit so there is no post-commit primary apply step to fence",
 	},
 }
 

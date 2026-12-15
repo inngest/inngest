@@ -22,24 +22,18 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// these benchmarks measure the stage 5.1a workloads of
-// docs/plans/011-statestore-shard-runtime.md.  each round sends k requests
-// at the same time to one run, so all k requests fall in one 2 ms WAL group
-// commit.  they use only the public engine API, so the same file also runs
-// on the tree before stage 5.
+const runBenchPayloadBytes = 256
 
-const s5bPayloadBytes = 256
-
-type s5bMode struct {
+type runBenchMode struct {
 	name string
 	hook bool
 }
 
-// s5bModes lists the two ways a primary acknowledges a write.  Buffered2ms
+// runBenchModes lists the two ways a primary acknowledges a write.  Buffered2ms
 // returns before the WAL sync, and the WAL syncs every 2 ms.  HookSync waits
 // inside a LocalSyncReplicationHook for the WAL sync that contains its record,
 // which is the shape of a replicated write.
-var s5bModes = []s5bMode{
+var runBenchModes = []runBenchMode{
 	{
 		name: "Buffered2ms",
 		hook: false,
@@ -50,7 +44,7 @@ var s5bModes = []s5bMode{
 	},
 }
 
-type s5bEnv struct {
+type runBenchEnv struct {
 	eng   *Engine
 	clock *atomicBenchClock
 	acct  uuid.UUID
@@ -59,46 +53,46 @@ type s5bEnv struct {
 	rng   *sim.Rand
 	data  []byte
 	// created lists the runs made since the last batch of rounds.
-	// s5bRounds deletes them between batches so the slab arena stays
+	// runBenchRounds deletes them between batches so the slab arena stays
 	// bounded for any b.N.
 	created []ulid.ULID
 }
 
-// s5bCountingFS counts the Pread calls on cold block files.
-type s5bCountingFS struct {
+// runBenchCountingFS counts the Pread calls on cold block files.
+type runBenchCountingFS struct {
 	sys.FileStore
 	preads atomic.Int64
 }
 
-func (c *s5bCountingFS) Lock(name string) (io.Closer, error) {
+func (c *runBenchCountingFS) Lock(name string) (io.Closer, error) {
 	if l, ok := c.FileStore.(sys.Locker); ok {
 		return l.Lock(name)
 	}
 	return nopCloser{}, nil
 }
 
-func (c *s5bCountingFS) Open(name string) (sys.File, error) {
+func (c *runBenchCountingFS) Open(name string) (sys.File, error) {
 	f, err := c.FileStore.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	return &s5bCountingFile{
+	return &runBenchCountingFile{
 		File: f,
 		c:    c,
 	}, nil
 }
 
-type s5bCountingFile struct {
+type runBenchCountingFile struct {
 	sys.File
-	c *s5bCountingFS
+	c *runBenchCountingFS
 }
 
-func (f *s5bCountingFile) Pread(p []byte, off int64) (int, error) {
+func (f *runBenchCountingFile) Pread(p []byte, off int64) (int, error) {
 	f.c.preads.Add(1)
 	return f.File.Pread(p, off)
 }
 
-func newS5BEnv(tb testing.TB, mode s5bMode, sprigs int, coldFS sys.FileStore) *s5bEnv {
+func newS5BEnv(tb testing.TB, mode runBenchMode, sprigs int, coldFS sys.FileStore) *runBenchEnv {
 	tb.Helper()
 	root := tb.TempDir()
 	walFS, err := sys.NewOSFileStore(filepath.Join(root, "wal"))
@@ -150,20 +144,20 @@ func newS5BEnv(tb testing.TB, mode s5bMode, sprigs int, coldFS sys.FileStore) *s
 	}
 	tb.Cleanup(func() { _ = eng.Close() })
 	rng := sim.NewRand(51_000)
-	data := bytes.Repeat([]byte("s"), s5bPayloadBytes)
+	data := bytes.Repeat([]byte("s"), runBenchPayloadBytes)
 	data[0], data[len(data)-1] = '"', '"'
-	return &s5bEnv{
+	return &runBenchEnv{
 		eng:   eng,
 		clock: clock,
 		acct:  rng.NewUUID(),
 		fn:    rng.NewUUID(),
-		evt:   [][]byte{[]byte(`{"name":"bench/stage5"}`)},
+		evt:   [][]byte{[]byte(`{"name":"bench/writes"}`)},
 		rng:   rng,
 		data:  data,
 	}
 }
 
-func (env *s5bEnv) newRunID() ulid.ULID {
+func (env *runBenchEnv) newRunID() ulid.ULID {
 	id := env.rng.NewULID(uint64(env.clock.NowMS()))
 	env.created = append(env.created, id)
 	return id
@@ -171,7 +165,7 @@ func (env *s5bEnv) newRunID() ulid.ULID {
 
 // deleteCreated deletes every run made since the last call.  a run that a
 // round already deleted returns ErrNotFound.
-func (env *s5bEnv) deleteCreated(tb testing.TB) {
+func (env *runBenchEnv) deleteCreated(tb testing.TB) {
 	tb.Helper()
 	ctx := context.Background()
 	for _, id := range env.created {
@@ -183,7 +177,7 @@ func (env *s5bEnv) deleteCreated(tb testing.TB) {
 	env.created = env.created[:0]
 }
 
-func (env *s5bEnv) createRun(tb testing.TB) ulid.ULID {
+func (env *runBenchEnv) createRun(tb testing.TB) ulid.ULID {
 	tb.Helper()
 	id := env.newRunID()
 	if _, err := env.eng.CreateRecord(context.Background(), makeBenchCreateReq(id, env.acct, env.fn, "", env.evt)); err != nil {
@@ -192,7 +186,7 @@ func (env *s5bEnv) createRun(tb testing.TB) ulid.ULID {
 	return id
 }
 
-func (env *s5bEnv) walMark(tb testing.TB) (records, rawBytes int64) {
+func (env *runBenchEnv) walMark(tb testing.TB) (records, rawBytes int64) {
 	tb.Helper()
 	if err := env.eng.FlushWAL(); err != nil {
 		tb.Fatalf("FlushWAL: %v", err)
@@ -201,16 +195,14 @@ func (env *s5bEnv) walMark(tb testing.TB) (records, rawBytes int64) {
 	return st.RecordsWritten, st.RawBytesWritten
 }
 
-// s5bOutcome is what one request in a round returned.  applied is true when
+// runBenchOutcome is what one request in a round returned.  applied is true when
 // the request changed the run and so must have a WAL record.
-type s5bOutcome struct {
+type runBenchOutcome struct {
 	applied bool
 	err     error
 }
 
-// s5bResult collects the latency of every request and the counters that the
-// stage 5.2 decision reads.
-type s5bResult struct {
+type runBenchResult struct {
 	samples   []int64
 	requests  int64
 	applied   int64
@@ -224,7 +216,7 @@ type s5bResult struct {
 	elapsedNS int64
 }
 
-func (r *s5bResult) report(b *testing.B) {
+func (r *runBenchResult) report(b *testing.B) {
 	b.Helper()
 	p50, p99, p999, maxUS := computePercentilesUS(r.samples)
 	reportPercentileUS(b, p50, "p50_us")
@@ -253,32 +245,32 @@ func (r *s5bResult) report(b *testing.B) {
 	}
 }
 
-// s5bBatchRounds is the most rounds that s5bRounds prepares at one time.
+// runBenchBatchRounds is the most rounds that runBenchRounds prepares at one time.
 // without a limit, a large b.N fills the slab arena and the benchmark fails
 // with ErrOutOfMemory.
-const s5bBatchRounds = 512
+const runBenchBatchRounds = 512
 
-// s5bRounds runs b.N rounds in batches of at most s5bBatchRounds.  in each
+// runBenchRounds runs b.N rounds in batches of at most runBenchBatchRounds.  in each
 // round k workers send one request each at the same time.  prepare runs
 // before each batch with the timer stopped and makes the state of every
 // round in the batch.  op returns the outcome of request w in round r of the
 // batch.  verify checks the outcomes of one round against the outcome of the
 // same requests run one at a time.  the runs of a batch are deleted after it,
 // and that work is not in the latency, allocation or WAL counts.
-func s5bRounds(
+func runBenchRounds(
 	b *testing.B,
-	env *s5bEnv,
+	env *runBenchEnv,
 	k int,
 	prepare func(rounds int),
-	op func(r, w int) s5bOutcome,
-	verify func(r int, out []s5bOutcome) error,
+	op func(r, w int) runBenchOutcome,
+	verify func(r int, out []runBenchOutcome) error,
 ) {
 	b.Helper()
 	start := make([]chan int, k)
 	for i := range start {
 		start[i] = make(chan int, 1)
 	}
-	out := make([]s5bOutcome, k)
+	out := make([]runBenchOutcome, k)
 	lat := make([][]int64, k)
 	for i := range lat {
 		lat[i] = make([]int64, 0, b.N)
@@ -309,13 +301,13 @@ func s5bRounds(
 		}(w)
 	}
 
-	var res s5bResult
+	var res runBenchResult
 	var ms0, ms1 runtime.MemStats
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.StopTimer()
 	for done := 0; done < b.N; {
-		n := min(s5bBatchRounds, b.N-done)
+		n := min(runBenchBatchRounds, b.N-done)
 		env.deleteCreated(b)
 		prepare(n)
 		walRecs0, walBytes0 := env.walMark(b)
@@ -361,7 +353,7 @@ func s5bRounds(
 	res.report(b)
 }
 
-func s5bAllApplied(_ int, out []s5bOutcome) error {
+func runBenchAllApplied(_ int, out []runBenchOutcome) error {
 	for w, o := range out {
 		if o.err != nil {
 			return fmt.Errorf("worker %d: %w", w, o.err)
@@ -373,12 +365,11 @@ func s5bAllApplied(_ int, out []s5bOutcome) error {
 	return nil
 }
 
-// BenchmarkStage5AppendItemContention sends k AppendItem requests with
+// BenchmarkAppendItemContention sends k AppendItem requests with
 // different step IDs to one run in each round.  DiffRuns sends the same k
-// requests to k different runs.  stage 5.2 needs the SameRun p99 within 5%
-// of the DiffRuns p99.
-func BenchmarkStage5AppendItemContention(b *testing.B) {
-	for _, mode := range s5bModes {
+// requests to k different runs.
+func BenchmarkAppendItemContention(b *testing.B) {
+	for _, mode := range runBenchModes {
 		b.Run(mode.name, func(b *testing.B) {
 			for _, layout := range []string{"SameRun", "DiffRuns"} {
 				b.Run(layout, func(b *testing.B) {
@@ -411,7 +402,7 @@ func BenchmarkStage5AppendItemContention(b *testing.B) {
 									stepIDs[i][w] = fmt.Sprintf("r%04d-w%02d", i, w)
 								}
 							}
-							op := func(r, w int) s5bOutcome {
+							op := func(r, w int) runBenchOutcome {
 								g := runs[r/roundsPerRun]
 								id := g[0]
 								if layout == "DiffRuns" {
@@ -422,12 +413,12 @@ func BenchmarkStage5AppendItemContention(b *testing.B) {
 									ItemID: stepIDs[r%roundsPerRun][w],
 									Data:   env.data,
 								})
-								return s5bOutcome{
+								return runBenchOutcome{
 									applied: err == nil,
 									err:     err,
 								}
 							}
-							s5bRounds(b, env, k, prepare, op, s5bAllApplied)
+							runBenchRounds(b, env, k, prepare, op, runBenchAllApplied)
 						})
 					}
 				})
@@ -436,11 +427,11 @@ func BenchmarkStage5AppendItemContention(b *testing.B) {
 	}
 }
 
-// BenchmarkStage5Conflicts sends two requests that conflict to one run in
+// BenchmarkConflicts sends two requests that conflict to one run in
 // each round.  the result reports how many WAL records were written for
 // requests that did not change the run.
-func BenchmarkStage5Conflicts(b *testing.B) {
-	for _, mode := range s5bModes {
+func BenchmarkConflicts(b *testing.B) {
+	for _, mode := range runBenchModes {
 		b.Run(mode.name, func(b *testing.B) {
 			b.Run("SameStepIDSameBytes", func(b *testing.B) { benchS5BSameStep(b, mode, true) })
 			b.Run("SameStepIDDiffBytes", func(b *testing.B) { benchS5BSameStep(b, mode, false) })
@@ -454,7 +445,7 @@ func BenchmarkStage5Conflicts(b *testing.B) {
 // benchS5BSameStep sends one step ID twice.  run one at a time, the first
 // request saves the step.  the second returns ErrIdempotentItem with the same
 // bytes and ErrDuplicateItem with different bytes.
-func benchS5BSameStep(b *testing.B, mode s5bMode, sameBytes bool) {
+func benchS5BSameStep(b *testing.B, mode runBenchMode, sameBytes bool) {
 	env := newS5BEnv(b, mode, 128, nil)
 	ctx := context.Background()
 	other := bytes.Clone(env.data)
@@ -466,7 +457,7 @@ func benchS5BSameStep(b *testing.B, mode s5bMode, sameBytes bool) {
 			runs[i] = env.createRun(b)
 		}
 	}
-	op := func(r, w int) s5bOutcome {
+	op := func(r, w int) runBenchOutcome {
 		data := env.data
 		if !sameBytes && w == 1 {
 			data = other
@@ -477,14 +468,14 @@ func benchS5BSameStep(b *testing.B, mode s5bMode, sameBytes bool) {
 			Data:   data,
 		})
 		if errors.Is(err, record.ErrDuplicateItem) || errors.Is(err, record.ErrIdempotentItem) {
-			return s5bOutcome{}
+			return runBenchOutcome{}
 		}
-		return s5bOutcome{
+		return runBenchOutcome{
 			applied: err == nil,
 			err:     err,
 		}
 	}
-	verify := func(_ int, out []s5bOutcome) error {
+	verify := func(_ int, out []runBenchOutcome) error {
 		applied := 0
 		for w, o := range out {
 			if o.err != nil {
@@ -499,13 +490,13 @@ func benchS5BSameStep(b *testing.B, mode s5bMode, sameBytes bool) {
 		}
 		return nil
 	}
-	s5bRounds(b, env, 2, prepare, op, verify)
+	runBenchRounds(b, env, 2, prepare, op, verify)
 }
 
 // benchS5BAppendVsDelete sends AppendItem and DeleteRecord to one run.  run
 // one at a time, the delete always succeeds and the append succeeds only
 // when it comes first.
-func benchS5BAppendVsDelete(b *testing.B, mode s5bMode) {
+func benchS5BAppendVsDelete(b *testing.B, mode runBenchMode) {
 	env := newS5BEnv(b, mode, 128, nil)
 	ctx := context.Background()
 	var runs []ulid.ULID
@@ -515,10 +506,10 @@ func benchS5BAppendVsDelete(b *testing.B, mode s5bMode) {
 			runs[i] = env.createRun(b)
 		}
 	}
-	op := func(r, w int) s5bOutcome {
+	op := func(r, w int) runBenchOutcome {
 		if w == 0 {
 			err := env.eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: runs[r]})
-			return s5bOutcome{
+			return runBenchOutcome{
 				applied: err == nil,
 				err:     err,
 			}
@@ -529,14 +520,14 @@ func benchS5BAppendVsDelete(b *testing.B, mode s5bMode) {
 			Data:   env.data,
 		})
 		if errors.Is(err, record.ErrNotFound) {
-			return s5bOutcome{}
+			return runBenchOutcome{}
 		}
-		return s5bOutcome{
+		return runBenchOutcome{
 			applied: err == nil,
 			err:     err,
 		}
 	}
-	verify := func(_ int, out []s5bOutcome) error {
+	verify := func(_ int, out []runBenchOutcome) error {
 		for w, o := range out {
 			if o.err != nil {
 				return fmt.Errorf("worker %d: %w", w, o.err)
@@ -547,13 +538,13 @@ func benchS5BAppendVsDelete(b *testing.B, mode s5bMode) {
 		}
 		return nil
 	}
-	s5bRounds(b, env, 2, prepare, op, verify)
+	runBenchRounds(b, env, 2, prepare, op, verify)
 }
 
 // benchS5BDoubleCreate sends two CreateRecord requests with one run ID.  run
 // one at a time, the first creates the run and the second returns
 // ErrAlreadyExists.
-func benchS5BDoubleCreate(b *testing.B, mode s5bMode) {
+func benchS5BDoubleCreate(b *testing.B, mode runBenchMode) {
 	env := newS5BEnv(b, mode, 128, nil)
 	ctx := context.Background()
 	var reqs []record.CreateRecordReq
@@ -563,17 +554,17 @@ func benchS5BDoubleCreate(b *testing.B, mode s5bMode) {
 			reqs[i] = makeBenchCreateReq(env.newRunID(), env.acct, env.fn, "", env.evt)
 		}
 	}
-	op := func(r, _ int) s5bOutcome {
+	op := func(r, _ int) runBenchOutcome {
 		_, err := env.eng.CreateRecord(ctx, reqs[r])
 		if errors.Is(err, record.ErrAlreadyExists) {
-			return s5bOutcome{}
+			return runBenchOutcome{}
 		}
-		return s5bOutcome{
+		return runBenchOutcome{
 			applied: err == nil,
 			err:     err,
 		}
 	}
-	verify := func(_ int, out []s5bOutcome) error {
+	verify := func(_ int, out []runBenchOutcome) error {
 		applied := 0
 		for w, o := range out {
 			if o.err != nil {
@@ -588,13 +579,13 @@ func benchS5BDoubleCreate(b *testing.B, mode s5bMode) {
 		}
 		return nil
 	}
-	s5bRounds(b, env, 2, prepare, op, verify)
+	runBenchRounds(b, env, 2, prepare, op, verify)
 }
 
 // benchS5BMailbox sends a mailbox save and a mailbox wait to one run.  run
 // one at a time, both change the run.  the wait either registers or takes
 // the saved item, and the save either wakes the wait or only saves.
-func benchS5BMailbox(b *testing.B, mode s5bMode) {
+func benchS5BMailbox(b *testing.B, mode runBenchMode) {
 	env := newS5BEnv(b, mode, 128, nil)
 	ctx := context.Background()
 	var runs []ulid.ULID
@@ -605,7 +596,7 @@ func benchS5BMailbox(b *testing.B, mode s5bMode) {
 		}
 	}
 	var wakes atomic.Int64
-	op := func(r, w int) s5bOutcome {
+	op := func(r, w int) runBenchOutcome {
 		var (
 			wake *record.MailboxWake
 			err  error
@@ -626,31 +617,31 @@ func benchS5BMailbox(b *testing.B, mode s5bMode) {
 		if wake != nil {
 			wakes.Add(1)
 		}
-		return s5bOutcome{
+		return runBenchOutcome{
 			applied: err == nil,
 			err:     err,
 		}
 	}
-	verify := func(_ int, out []s5bOutcome) error {
-		return s5bAllApplied(0, out)
+	verify := func(_ int, out []runBenchOutcome) error {
+		return runBenchAllApplied(0, out)
 	}
-	s5bRounds(b, env, 2, prepare, op, verify)
+	runBenchRounds(b, env, 2, prepare, op, verify)
 	b.ReportMetric(float64(wakes.Load())/float64(b.N), "wakes/round")
 }
 
-// BenchmarkStage5MixedHotCold runs hot AppendItem writes across 128 sprigs
+// BenchmarkMixedHotCold runs hot AppendItem writes across 128 sprigs
 // while one request in eight reads a TierCold run from disk via LoadSections
 // (without promoting it to DRAM, so cold reads continue for any b.N without
 // depleting the cold set).  The hot p99 must not grow behind the cold reads.
-func BenchmarkStage5MixedHotCold(b *testing.B) {
-	for _, mode := range s5bModes {
+func BenchmarkMixedHotCold(b *testing.B) {
+	for _, mode := range runBenchModes {
 		b.Run(mode.name, func(b *testing.B) {
 			root := b.TempDir()
 			rawCold, err := sys.NewOSFileStore(filepath.Join(root, "cold"))
 			if err != nil {
 				b.Fatalf("NewOSFileStore(cold): %v", err)
 			}
-			counting := &s5bCountingFS{FileStore: rawCold}
+			counting := &runBenchCountingFS{FileStore: rawCold}
 			env := newS5BEnv(b, mode, 128, counting)
 			ctx := context.Background()
 
@@ -782,11 +773,11 @@ func BenchmarkStage5MixedHotCold(b *testing.B) {
 	}
 }
 
-// BenchmarkStage5FollowerApply measures how many run WAL records per second
+// BenchmarkFollowerApply measures how many run WAL records per second
 // one follower shard appends, syncs and applies.  a primary with a
 // MutationObserver produces the records before the timer starts.  each batch
 // is 256 records and carries a leader commit that covers the whole batch.
-func BenchmarkStage5FollowerApply(b *testing.B) {
+func BenchmarkFollowerApply(b *testing.B) {
 	for _, walKind := range []string{"OSWAL", "SimWAL"} {
 		b.Run(walKind, func(b *testing.B) {
 			ctx := context.Background()
@@ -853,11 +844,11 @@ func BenchmarkStage5FollowerApply(b *testing.B) {
 			follower.UnfenceFollower(1)
 
 			// each run gets one create, eight steps and one delete.  this is
-			// the mix of the stage 0 load harness with more steps per run.
+			// the mix of the load harness with more steps per run.
 			rng := sim.NewRand(63)
 			acct, fn := rng.NewUUID(), rng.NewUUID()
-			evt := [][]byte{[]byte(`{"name":"bench/stage5/apply"}`)}
-			data := bytes.Repeat([]byte("f"), s5bPayloadBytes)
+			evt := [][]byte{[]byte(`{"name":"bench/writes/apply"}`)}
+			data := bytes.Repeat([]byte("f"), runBenchPayloadBytes)
 			data[0], data[len(data)-1] = '"', '"'
 			for {
 				capMu.Lock()

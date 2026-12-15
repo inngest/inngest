@@ -53,7 +53,7 @@ func (r *Runtime) NotifyPersistedCommit() {
 
 // PauseAndDrainApply stops new apply calls and waits for active calls to
 // finish.  the worker must be able to finish without reclaimMu or applyMu
-// because the caller can hold either lock.
+// because the caller can own either lock.
 func (r *Runtime) PauseAndDrainApply() {
 	r.applyPaused.Add(1)
 	r.applyStateMu.Lock()

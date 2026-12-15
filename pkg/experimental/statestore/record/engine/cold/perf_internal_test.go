@@ -124,10 +124,10 @@ func TestColdRefCountMatchesLargeRuns(t *testing.T) {
 
 	// Only loc1 and its relocPeer loc2 reference jb/dr -> NOT referenced elsewhere.
 	if st.isJumboReferencedElsewhereLocked(jb, loc1) {
-		t.Fatal("expected jumbo NOT referenced elsewhere when only relocPeer holds it")
+		t.Fatal("expected jumbo NOT referenced elsewhere when only relocPeer references it")
 	}
 	if st.isDeltaReferencedElsewhereLocked(dr, loc1) {
-		t.Fatal("expected delta NOT referenced elsewhere when only relocPeer holds it")
+		t.Fatal("expected delta NOT referenced elsewhere when only relocPeer references it")
 	}
 
 	// Add an unrelated third manifest referencing jb/dr -> NOW referenced elsewhere.

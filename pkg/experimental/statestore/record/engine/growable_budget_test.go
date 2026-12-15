@@ -1458,7 +1458,7 @@ func TestResetInMemoryStateAtomicBudgetConcurrentGrowth(t *testing.T) {
 	}
 	defer func() { _ = engB.Close() }()
 
-	// Grow Shard A past 1 OS page (4096 B holds up to 64 slots; the 65th run
+	// grow Shard A past 1 OS page (4096 B contains up to 64 slots; the 65th run
 	// doubles to 128 slots = 8192 B = 2*estInit, bringing total budget to 3*estInit = 100%).
 	for i := 0; i < 80; i++ {
 		id := makeDeterministicULID(uint64(920000 + i))

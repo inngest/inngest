@@ -83,15 +83,15 @@ func TestScale_CheckpointSizeFlatAcrossColdDepth(t *testing.T) {
 	defer func() { _ = coldIdx.Close() }()
 
 	const (
-		vshard     coldqueue.VShardID = 1
-		numPtrs                       = 8
-		maxKHot                       = 4
-		hotPerWave                    = numPtrs * maxKHot // 32 hot items across 8 pointers
+		vshard      coldqueue.VShardID = 1
+		numPtrs                        = 8
+		maxKHot                        = 4
+		hotPerBatch                    = numPtrs * maxKHot // 32 hot items across 8 pointers
 	)
 
 	log := NewLocalLog()
 	log.AutoCommit = true
-	log.AutoPersist = false // batch spills per wave so 30K enqueues stay fast under -race
+	log.AutoPersist = false // batch spills per batch so 30K enqueues stay fast under -race
 	tbl, err := NewTable(TableOptions{
 		VShard:    vshard,
 		Log:       log,
@@ -118,7 +118,7 @@ func TestScale_CheckpointSizeFlatAcrossColdDepth(t *testing.T) {
 
 	spillToColdTarget := func(targetCold int) int {
 		t.Helper()
-		targetTotal := targetCold + hotPerWave
+		targetTotal := targetCold + hotPerBatch
 		const spillChunk = 10000
 		for enqueued < targetTotal {
 			batchEnd := min(enqueued+spillChunk, targetTotal)
@@ -250,7 +250,7 @@ func TestScale_CheckpointSizeFlatAcrossColdDepth(t *testing.T) {
 }
 
 // TestScale_TrackerDRAMBoundedToHotOnly verifies that groupJobTracker in DRAM
-// holds strictly Hot + L0 + InProg items (zero cold items) across 10K spilled
+// is enforced Hot + L0 + InProg items (zero cold items) across 10K spilled
 // items, while PebbleColdIndex serves cold point lookups, InspectItem,
 // ItemsByGroup, duplicate Enqueue rejection, and full checkpoint-only recovery
 // + drain with exact item conservation.
@@ -934,7 +934,7 @@ func TestScale_FollowerMaintainColdReclaimsWithoutClaim(t *testing.T) {
 	wheelAtBase := now + L0MaxHorizonMS + 30_000 // 90s in the future -> FarFuture -> cold wheel
 
 	var cancelItemKeys []queue.ItemKey
-	enqWave := func(ptr queue.PointerKey, gid [16]byte, tag string, recordKeys bool) {
+	enqBatch := func(ptr queue.PointerKey, gid [16]byte, tag string, recordKeys bool) {
 		t.Helper()
 		for i := 0; i < fifoPerPtr; i++ {
 			resp, err := leaderTbl.Enqueue(ctx, queue.EnqueueReq{
@@ -968,13 +968,13 @@ func TestScale_FollowerMaintainColdReclaimsWithoutClaim(t *testing.T) {
 		}
 	}
 
-	enqWave(ptrAck, gidAck, "ack", false)
-	enqWave(ptrCancelItem, gidCancelItem, "ci", true)
-	enqWave(ptrCancelGroup, gidCancelGroup, "cg", false)
-	enqWave(ptrCancelPtr, gidCancelPtr, "cp", false)
+	enqBatch(ptrAck, gidAck, "ack", false)
+	enqBatch(ptrCancelItem, gidCancelItem, "ci", true)
+	enqBatch(ptrCancelGroup, gidCancelGroup, "cg", false)
+	enqBatch(ptrCancelPtr, gidCancelPtr, "cp", false)
 
 	// Replicate all enqueues to follower and force spill + checkpoint on BOTH
-	// leader and follower so follower physically holds both FIFO and wheel blocks.
+	// leader and follower so follower physically contains both FIFO and wheel blocks.
 	if _, wrote, err := leaderTbl.SpillAndCheckpoint(ctx, leaderLog.LastLSN()); err != nil || !wrote {
 		t.Fatalf("leader SpillAndCheckpoint(1): wrote=%v err=%v", wrote, err)
 	}
@@ -1902,9 +1902,9 @@ func TestAdversarial_UnscrubbedDropLSNPersistsAcrossRestart(t *testing.T) {
 	log.AutoCommit = true
 	log.AutoPersist = true
 	tbl, err := NewTable(TableOptions{
-		VShard:    vshard,
-		Log:       log,
-		Clock:     clk,
+		VShard:                 vshard,
+		Log:                    log,
+		Clock:                  clk,
 		Cold:                   cold,
 		ColdIndex:              coldIdx,
 		MaxKHot:                1,
@@ -2022,7 +2022,7 @@ func TestAdversarial_UnscrubbedDropLSNPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("unscrubbedDropLSN lost across restart: got=%d want=%d", got, dropLSNBefore)
 	}
 
-	// GCTombstones while ptrB still holds live cold items MUST preserve ptrA's
+	// GCTombstones while ptrB still contains live cold items MUST preserve ptrA's
 	// pointer tombstone so ptrA's unscrubbed ColdIndex records cannot resurrect!
 	_ = tbl2.GCTombstones(0, recCkpt.CheckpointLSN+100, 0)
 	if _, _, ptrTombs, _, _ := tbl2.tombstones.Counts(); ptrTombs == 0 {
@@ -2110,9 +2110,9 @@ func TestAdversarial_MaintainColdRespectsPersistedCommitLSN(t *testing.T) {
 	log.AutoCommit = true
 	log.AutoPersist = false // control persistedCommitLSN explicitly
 	tbl, err := NewTable(TableOptions{
-		VShard:    22,
-		Log:       log,
-		Clock:     clk,
+		VShard:                 22,
+		Log:                    log,
+		Clock:                  clk,
 		Cold:                   cold,
 		ColdIndex:              coldIdx,
 		MaxKHot:                1,
@@ -2359,34 +2359,34 @@ func TestAdversarial_MutateDeleteConcurrentSpillNoResurrection(t *testing.T) {
 	ptr := perfTestPtr(24, 1, 1, 4, 1)
 	gid := makeGroupIDWithTS(now, 401)
 
-	const totalWaves = 8
-	const perWave = 40
+	const totalBatches = 8
+	const perBatch = 40
 	deletedSet := make(map[string]struct{})
 	expectedLive := make(map[string]struct{})
 	var mu sync.Mutex
 
-	for wave := 0; wave < totalWaves; wave++ {
+	for batch := 0; batch < totalBatches; batch++ {
 		type rec struct {
 			id  string
 			key queue.ItemKey
 		}
-		waveRecs := make([]rec, 0, perWave)
-		// Temporarily pause AutoPersist while staging the wave so items build up
+		batchRecs := make([]rec, 0, perBatch)
+		// temporarily pause AutoPersist while staging the batch so items build up
 		// in HeadWindow before concurrent spill + delete race on them.
 		log.AutoPersist = false
-		for i := 0; i < perWave; i++ {
-			id := fmt.Sprintf("delrace-w%02d-i%02d", wave, i)
+		for i := 0; i < perBatch; i++ {
+			id := fmt.Sprintf("delrace-w%02d-i%02d", batch, i)
 			r, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(id),
-				AtMS:    now + int64(wave*1000+i+1),
+				AtMS:    now + int64(batch*1000+i+1),
 				Payload: []byte("del-spill-race"),
 			})
 			if err != nil {
 				t.Fatalf("Enqueue %s: %v", id, err)
 			}
-			waveRecs = append(waveRecs, rec{id: id, key: r.ItemIDHash})
+			batchRecs = append(batchRecs, rec{id: id, key: r.ItemIDHash})
 		}
 		log.AutoPersist = true
 		tbl.SetPersistedCommitLSN(tbl.Stats().AppliedLSN)
@@ -2411,8 +2411,8 @@ func TestAdversarial_MutateDeleteConcurrentSpillNoResurrection(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			for i := 0; i < len(waveRecs); i += 2 {
-				r := waveRecs[i]
+			for i := 0; i < len(batchRecs); i += 2 {
+				r := batchRecs[i]
 				if err := tbl.MutateItemByID(ctx, queue.MutateItemByIDReq{
 					ItemIDHash: r.key,
 					Delete:     true,
@@ -2429,8 +2429,8 @@ func TestAdversarial_MutateDeleteConcurrentSpillNoResurrection(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		for i := 1; i < len(waveRecs); i += 2 {
-			expectedLive[waveRecs[i].id] = struct{}{}
+		for i := 1; i < len(batchRecs); i += 2 {
+			expectedLive[batchRecs[i].id] = struct{}{}
 		}
 	}
 

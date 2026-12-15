@@ -33,13 +33,13 @@ import (
 type markerFaultFileStore struct {
 	*sim.SimFS
 
-	mu                         sync.Mutex
-	armOnMarkerRemove          bool
-	failSyncDirAfterRemove     int
-	failAllSyncDir             bool
-	failNextMarkerWrites       int
-	failAllMarkerWrites        bool
-	markerUnlinked             bool
+	mu                     sync.Mutex
+	armOnMarkerRemove      bool
+	failSyncDirAfterRemove int
+	failAllSyncDir         bool
+	failNextMarkerWrites   int
+	failAllMarkerWrites    bool
+	markerUnlinked         bool
 }
 
 func (f *markerFaultFileStore) arm(failNextWrites int, failAll bool) {
@@ -273,11 +273,11 @@ func transferAllSnapshotFiles(t *testing.T, src, dst FileSnapshotStore, minSnapL
 	return actualLSN
 }
 
-// TestInstallMarkerAbortP0AllEngines verifies the P0 invariant across ALL FOUR
+// TestInstallMarkerAbortAllEngines verifies the marker invariant across ALL FOUR
 // engines (KV Mem+FS, KV Pebble, Idem Mem+SnapFS, Idem Pebble, Queue Cold, Run Cold):
 //
 // When RemoveInstallMarker fails AFTER unlinking install.inprogress (e.g. SyncDir
-// returns EIO) while WAL already holds RecShardReset(snapLSN), and the caller
+// returns EIO) while WAL already contains RecShardReset(snapLSN), and the caller
 // subsequently invokes AbortSnapshotInstall:
 //   - Case 1 (rewrite succeeds during AbortSnapshotInstall): install.inprogress is
 //     durably restored BEFORE wiping snapshot data -> reopen latches NeedsCatchup=true.
@@ -286,7 +286,7 @@ func transferAllSnapshotFiles(t *testing.T, src, dst FileSnapshotStore, minSnapL
 //     NeedsCatchup==true OR the full snapshot data at snapLSN is intact and readable.
 //
 // In NO case may a shard reopen empty at snapLSN with NeedsCatchup==false.
-func TestInstallMarkerAbortP0AllEngines(t *testing.T) {
+func TestInstallMarkerAbortAllEngines(t *testing.T) {
 	ctx := context.Background()
 	modes := []struct {
 		name           string

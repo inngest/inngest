@@ -74,11 +74,10 @@ type RuntimeConfig struct {
 	RecordType                wal.RecordType
 	VisibilityMode            VisibilityMode
 	ApplyNeedsPersistedCommit bool
-	// AllowPrimaryApplyBeforeCommit enables the Path B named exception for
-	// engines (Runs) that mutate hot slabs on the primary before WAL commit.
-	// On primaries (ReplicaOnly == false), A may advance up to S (A <= S) via
-	// AdvancePrimaryAppliedLSN while followers (ReplicaOnly == true) continue
-	// to enforce strict A <= C.
+	// AllowPrimaryApplyBeforeCommit lets the run primary change hot slabs before WAL commit.
+	// when ReplicaOnly == false, AdvancePrimaryAppliedLSN can advance the applied LSN
+	// past the committed LSN up to the staged LSN (A <= S).  followers (ReplicaOnly == true)
+	// must keep A <= C so they never apply an uncommitted record.
 	AllowPrimaryApplyBeforeCommit bool
 	// ExternalCommitPersist leaves commit persistence to the node.  it must
 	// call NotifyPersistedCommit to resume apply after a sync.
@@ -100,9 +99,9 @@ type RuntimeConfig struct {
 	// recoverOnOpen runs so engine callbacks invoked during recovery can inspect
 	// runtime state safely.
 	OnRuntimeCreated func(r *Runtime)
-	Clock       sys.Clock
-	DirtySet    *DirtySet
-	Observer    LifecycleObserver
+	Clock            sys.Clock
+	DirtySet         *DirtySet
+	Observer         LifecycleObserver
 
 	Term uint64
 	// AllowZeroInitialTerm keeps Term at 0 on a brand-new shard when cfg.Term == 0
@@ -167,31 +166,31 @@ type walPinEntry struct {
 // shard.  internal/lockrank/ranks.go defines the lock order shared with the
 // engines.
 type Runtime struct {
-	shardID                   uint32
-	recordType                wal.RecordType
+	shardID                       uint32
+	recordType                    wal.RecordType
 	visibilityMode                VisibilityMode
 	applyNeedsPersistedCommit     bool
 	allowPrimaryApplyBeforeCommit bool
 	externalCommitPersist         bool
-	engine                    Engine
-	bgErrChecker              BackgroundErrorChecker
-	wal                       *wal.WAL
-	walCoord                  *wal.NodeWALCoordinator
-	ownWAL                    bool
-	abandonedWAL              atomic.Bool
-	clock                     sys.Clock
-	dirtySet                  *DirtySet
-	onStagingPressure         func()
-	stagingPressureBytes      int64
-	replayDrainBytes          int64
-	applierMinBackoff         time.Duration
-	applierMaxBackoff         time.Duration
-	stalledThreshold          int
-	autoPersistInWAL          bool
-	disableBackgroundApplier  bool
-	nodeID                    string
-	beforeBackgroundApply     func()
-	afterBackgroundApply      func()
+	engine                        Engine
+	bgErrChecker                  BackgroundErrorChecker
+	wal                           *wal.WAL
+	walCoord                      *wal.NodeWALCoordinator
+	ownWAL                        bool
+	abandonedWAL                  atomic.Bool
+	clock                         sys.Clock
+	dirtySet                      *DirtySet
+	onStagingPressure             func()
+	stagingPressureBytes          int64
+	replayDrainBytes              int64
+	applierMinBackoff             time.Duration
+	applierMaxBackoff             time.Duration
+	stalledThreshold              int
+	autoPersistInWAL              bool
+	disableBackgroundApplier      bool
+	nodeID                        string
+	beforeBackgroundApply         func()
+	afterBackgroundApply          func()
 
 	// Lock-free write admission controls and counters.
 	diskFull                    *atomic.Bool
@@ -247,7 +246,7 @@ type Runtime struct {
 	rebuildDone   chan struct{}
 
 	// healthMu is a strict leaf lock guarding healthCh/healthChClosed; never
-	// acquire any other lock while holding healthMu.
+	// acquire any other lock while using healthMu.
 	healthMu       lockrank.Mutex[lockrank.RuntimeHealth]
 	healthCh       chan struct{}
 	healthChClosed bool
@@ -289,22 +288,22 @@ type Runtime struct {
 	walLastLSN    atomic.Uint64
 	unfenceFloor  atomic.Uint64
 
-	commitTracking  atomic.Bool
-	hasQuorumLSN    atomic.Bool
-	autoPersist     atomic.Bool
-	fenced          atomic.Bool
-	replicaOnly     atomic.Bool
-	needsCatchup    atomic.Bool
-	walRegistered   atomic.Bool
-	installing      atomic.Bool
-	wiping          atomic.Bool
-	wipedForInstall atomic.Bool
-	closing         atomic.Bool
-	closed          atomic.Bool
-	applyStalled    atomic.Bool
-	hasHealthErr    atomic.Bool
-	hasHook         atomic.Bool
-	hookDetaching   atomic.Bool
+	commitTracking       atomic.Bool
+	hasQuorumLSN         atomic.Bool
+	autoPersist          atomic.Bool
+	fenced               atomic.Bool
+	replicaOnly          atomic.Bool
+	needsCatchup         atomic.Bool
+	walRegistered        atomic.Bool
+	installing           atomic.Bool
+	wiping               atomic.Bool
+	wipedForInstall      atomic.Bool
+	closing              atomic.Bool
+	closed               atomic.Bool
+	applyStalled         atomic.Bool
+	hasHealthErr         atomic.Bool
+	hasHook              atomic.Bool
+	hookDetaching        atomic.Bool
 	hasTraceSink         atomic.Bool
 	hasTail              atomic.Bool
 	rebuildingFlag       atomic.Bool
@@ -383,41 +382,41 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 
 	bgErrChecker, _ := cfg.Engine.(BackgroundErrorChecker)
 	r := &Runtime{
-		shardID:                   cfg.ShardID,
-		recordType:                recType,
+		shardID:                       cfg.ShardID,
+		recordType:                    recType,
 		visibilityMode:                cfg.VisibilityMode,
 		applyNeedsPersistedCommit:     cfg.ApplyNeedsPersistedCommit,
 		allowPrimaryApplyBeforeCommit: cfg.AllowPrimaryApplyBeforeCommit,
 		externalCommitPersist:         cfg.ExternalCommitPersist,
-		engine:                    cfg.Engine,
-		bgErrChecker:              bgErrChecker,
-		wal:                       w,
-		walCoord:                  cfg.WALCoord,
-		ownWAL:                    ownWAL,
-		clock:                     clk,
-		dirtySet:                  cfg.DirtySet,
-		observer:                  cfg.Observer,
-		onStagingPressure:         cfg.OnStagingPressure,
-		stagingPressureBytes:      cfg.StagingPressureBytes,
-		replayDrainBytes:          cfg.ReplayDrainBytes,
-		applierMinBackoff:         minBackoff,
-		applierMaxBackoff:         maxBackoff,
-		stalledThreshold:          stalledThreshold,
-		autoPersistInWAL:          cfg.AutoPersistInWAL,
-		disableBackgroundApplier:  cfg.DisableBackgroundApplier,
-		nodeID:                    cfg.NodeID,
-		beforeBackgroundApply:     cfg.BeforeBackgroundApply,
-		afterBackgroundApply:      cfg.AfterBackgroundApply,
-		diskFull:                  cfg.DiskFull,
-		maxWALPendingBytes:        cfg.MaxWALPendingBytes,
-		admissionWALPendingFn:     cfg.AdmissionWALPendingFn,
-		traceSink:                 cfg.TraceSink,
-		commitWaitCh:              make(chan struct{}),
-		applyWaitCh:               make(chan struct{}),
-		fenceCh:                   fenceCh,
-		fenceChClosed:             fenceChClosed,
-		healthCh:                  make(chan struct{}),
-		snapPins:                  make(map[uint64]walPinEntry),
+		engine:                        cfg.Engine,
+		bgErrChecker:                  bgErrChecker,
+		wal:                           w,
+		walCoord:                      cfg.WALCoord,
+		ownWAL:                        ownWAL,
+		clock:                         clk,
+		dirtySet:                      cfg.DirtySet,
+		observer:                      cfg.Observer,
+		onStagingPressure:             cfg.OnStagingPressure,
+		stagingPressureBytes:          cfg.StagingPressureBytes,
+		replayDrainBytes:              cfg.ReplayDrainBytes,
+		applierMinBackoff:             minBackoff,
+		applierMaxBackoff:             maxBackoff,
+		stalledThreshold:              stalledThreshold,
+		autoPersistInWAL:              cfg.AutoPersistInWAL,
+		disableBackgroundApplier:      cfg.DisableBackgroundApplier,
+		nodeID:                        cfg.NodeID,
+		beforeBackgroundApply:         cfg.BeforeBackgroundApply,
+		afterBackgroundApply:          cfg.AfterBackgroundApply,
+		diskFull:                      cfg.DiskFull,
+		maxWALPendingBytes:            cfg.MaxWALPendingBytes,
+		admissionWALPendingFn:         cfg.AdmissionWALPendingFn,
+		traceSink:                     cfg.TraceSink,
+		commitWaitCh:                  make(chan struct{}),
+		applyWaitCh:                   make(chan struct{}),
+		fenceCh:                       fenceCh,
+		fenceChClosed:                 fenceChClosed,
+		healthCh:                      make(chan struct{}),
+		snapPins:                      make(map[uint64]walPinEntry),
 	}
 	r.applyCond = sync.NewCond(&r.applyStateMu)
 	if cfg.WALCoord != nil {
@@ -628,7 +627,7 @@ func (r *Runtime) AbandonWALAfterCrash() {
 	}
 }
 
-// AllowPrimaryApplyBeforeCommit reports whether Path B primary pre-commit apply is enabled.
+// AllowPrimaryApplyBeforeCommit reports whether the primary can apply writes before commit.
 func (r *Runtime) AllowPrimaryApplyBeforeCommit() bool { return r.allowPrimaryApplyBeforeCommit }
 
 // ShardID returns this runtime's shard identifier.
@@ -669,7 +668,7 @@ func (r *Runtime) AppliedLSN() uint64 { return r.appliedLSN.Load() }
 func (r *Runtime) CheckpointLSN() uint64 { return r.checkpointLSN.Load() }
 
 // HasPendingReclaim keeps a shard in the reclaim pass while it still needs WAL
-// records or a fence check.  a fenced shard can hold segments used by other
+// records or a fence check.  a fenced shard can prevent reclamation of segments used by other
 // shards.
 func (r *Runtime) HasPendingReclaim() bool {
 	if r.closed.Load() {
@@ -710,10 +709,9 @@ func (r *Runtime) DurableLSN() uint64 {
 	return r.wal.ShardDurableLSN(r.shardID)
 }
 
-// StagedLSN returns S from the WAL (or stagedLSN when no WAL is attached).
-// After a permanent WAL halt, wal.haltLocked rolls w.stagedShards back to
-// durableShards; retain r.stagedLSN as a monotonic floor so concurrent Path B
-// pre-commit apply watermarks never observe A > S.
+// StagedLSN returns S, with r.stagedLSN as the lower bound even without a WAL.
+// on a permanent halt, wal.haltLocked resets w.stagedShards to durableShards.
+// the lower bound preserves A <= S for writes already applied to hot slabs.
 func (r *Runtime) StagedLSN() uint64 {
 	if r.wal == nil {
 		return r.stagedLSN.Load()
@@ -812,7 +810,7 @@ func (r *Runtime) CommitTracking() bool {
 	return r.commitTracking.Load()
 }
 
-// isBufferedPrimaryWAL reports when follower syncs (or standalone Path B
+// isBufferedPrimaryWAL reports when follower syncs (or standalone pre-commit
 // group-commit buffering) can advance primary commit ahead of local WAL fsync.
 func (r *Runtime) isBufferedPrimaryWAL() bool {
 	if r.replicaOnly.Load() || r.wal == nil || r.wal.WALDelay() <= 0 {
@@ -889,11 +887,10 @@ func (r *Runtime) clientWritesBlocked() bool {
 	return r.fenced.Load() || r.replicaOnly.Load() || r.rebuildingFlag.Load()
 }
 
-// BeginFollowerDemotionRebuild scopes a Path B demotion RebuildFromWAL or
-// RebuildFromWALAll call to follower mode (replaying only committed records
-// <= C into DRAM and re-staging uncommitted records (C..D] into Staging so
-// AppliedLSN == CommittedLSN) without flipping ReplicaOnly while A > C.
-// Callers must invoke the returned cleanup function when the rebuild returns.
+// BeginFollowerDemotionRebuild makes RebuildFromWAL and RebuildFromWALAll
+// replay only records through C into memory and stage the suffix (C, D].
+// this restores A == C before ReplicaOnly changes because a follower cannot
+// serve with A > C.  call the returned function when the rebuild ends.
 func (r *Runtime) BeginFollowerDemotionRebuild() func() {
 	r.followerRebuildDepth.Add(1)
 	var once sync.Once
@@ -1061,7 +1058,7 @@ func (r *Runtime) getTraceSink() TraceSink {
 	return s
 }
 
-// emitTrace calls the trace sink without holding the lock that protects
+// emitTrace calls the trace sink without taking the lock that protects
 // it.  the sink can read the shard's watermarks.
 func (r *Runtime) emitTrace(buggifyPoint, action string, recID RecordID, extra map[string]any) {
 	if buggifyPoint != "" {
@@ -1303,7 +1300,7 @@ func (r *Runtime) AdvanceCheckpointLSN(lsn uint64) {
 	r.advanceCheckpointLSN(lsn)
 }
 
-// AdvancePrimaryAppliedLSN advances the applied watermark A on a Path B primary
+// AdvancePrimaryAppliedLSN advances the applied watermark A on a run primary
 // (AllowPrimaryApplyBeforeCommit == true and ReplicaOnly == false) after hot
 // slabs have been mutated and staged at lsn.
 func (r *Runtime) AdvancePrimaryAppliedLSN(lsn uint64) {
@@ -1321,7 +1318,7 @@ func (r *Runtime) AdvancePrimaryAppliedLSN(lsn uint64) {
 	}
 }
 
-// SetPrimaryAppliedLSN resets the applied watermark A during a Path B
+// SetPrimaryAppliedLSN resets the applied watermark A during a pre-commit
 // RebuildFromWAL rollback.  Callers must execute under reclaimMu and applyMu
 // (for example, inside Runtime.RebuildFromWAL's replay callback).
 func (r *Runtime) SetPrimaryAppliedLSN(lsn uint64) {
@@ -1347,7 +1344,7 @@ func (r *Runtime) PauseAndDrainOps() {
 	r.applyStateMu.Unlock()
 }
 
-// ResumeOps releases one PauseAndDrainOps hold.
+// ResumeOps releases one pause requested by PauseAndDrainOps.
 func (r *Runtime) ResumeOps() {
 	r.applyStateMu.Lock()
 	if r.opPauseCount > 0 {

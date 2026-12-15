@@ -55,7 +55,7 @@ func (f *countingColdFile) Fdatasync() error {
 }
 
 // gatingColdFS wraps a sys.FileStore and pauses the first Remove matching
-// cold block files so tests can deterministically hold cold.WipeForInstall()
+// cold block files so tests can deterministically pause cold.WipeForInstall()
 // open without global hooks.
 type gatingColdFS struct {
 	sys.FileStore
@@ -93,14 +93,14 @@ func (g *gatingColdFS) Remove(name string) error {
 	return g.FileStore.Remove(name)
 }
 
-// TestStage5FatalColdReadLatchesHealthUntilInstall verifies:
+// TestFatalColdReadLatchesHealthUntilInstall verifies:
 //  1. A fatal cold read error (syscall.EIO) latches UnhealthyError().
 //  2. While latched, subsequent primary writes, follower applies, FlushRun, and
 //     ReclaimWAL fail fast without retrying or clearing the latch.
 //  3. WipeColdAndAuxForInstall and AbortSnapshotInstall do NOT clear the latch;
 //     only a completed ResetFromColdSnapshot clears a local fatal error.
 //  4. A shared-WAL halt is NEVER cleared by a completed snapshot install.
-func TestStage5FatalColdReadLatchesHealthUntilInstall(t *testing.T) {
+func TestFatalColdReadLatchesHealthUntilInstall(t *testing.T) {
 	t.Run("LocalColdReadErrorLatchesUntilCompletedInstall", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_100_000, 0))
@@ -248,10 +248,10 @@ func TestStage5FatalColdReadLatchesHealthUntilInstall(t *testing.T) {
 	})
 }
 
-// TestStage5FatalCheckpointAndReclaimLatchHealthNoRetry verifies that a fatal
+// TestFatalCheckpointAndReclaimLatchHealthNoRetry verifies that a fatal
 // cold-storage write error on FlushRun latches UnhealthyError and prevents any
 // subsequent FlushRun or ReclaimWAL calls from retrying storage I/O.
-func TestStage5FatalCheckpointAndReclaimLatchHealthNoRetry(t *testing.T) {
+func TestFatalCheckpointAndReclaimLatchHealthNoRetry(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5201))
@@ -310,11 +310,11 @@ func TestStage5FatalCheckpointAndReclaimLatchHealthNoRetry(t *testing.T) {
 	require.NoError(t, eng.FlushRun(run2), "cold store halt must clear after completed snapshot install")
 }
 
-// TestStage5FollowerListStagingEnforcesALessOrEqualC verifies that a Run
+// TestFollowerListStagingEnforcesALessOrEqualC verifies that a Run
 // follower stages replicated wal.RecRunOp records in ListStaging and NEVER
 // applies records past leaderCommittedLSN (strict A <= C invariant on follower),
 // and that TruncateUnappliedSuffix cleanly drops uncommitted staged records.
-func TestStage5FollowerListStagingEnforcesALessOrEqualC(t *testing.T) {
+func TestFollowerListStagingEnforcesALessOrEqualC(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_300_000, 0))
 	pWALFS := sim.NewSimFS(sim.NewRand(5301))
@@ -408,13 +408,13 @@ func TestStage5FollowerListStagingEnforcesALessOrEqualC(t *testing.T) {
 	require.True(t, ok1)
 }
 
-// TestStage5DemotedPrimaryTruncateAndRebuild verifies Path B demoted-primary
+// TestDemotedPrimaryTruncateAndRebuild verifies pre-commit demoted-primary
 // rollback semantics:
 //  1. TruncateUnappliedSuffix below AppliedLSN returns ErrSuffixAlreadyApplied.
 //  2. TruncateWAL + RebuildFromWAL(C) restores exact [1..C] DRAM state.
 //  3. RebuildFromWAL below persisted commit/cold writes install.inprogress,
 //     latches NeedsCatchup, and returns ErrNeedCatchup.
-func TestStage5DemotedPrimaryTruncateAndRebuild(t *testing.T) {
+func TestDemotedPrimaryTruncateAndRebuild(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_400_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5401))
@@ -472,7 +472,7 @@ func TestStage5DemotedPrimaryTruncateAndRebuild(t *testing.T) {
 	_, err = eng.ReclaimWAL(0)
 	require.NoError(t, err)
 
-	// Apply runs 2 & 3 on Path B primary WITHOUT advancing commit (A == 3 > C == 1).
+	// Apply runs 2 & 3 on run primary WITHOUT advancing commit (A == 3 > C == 1).
 	// each write returns ErrMutationOutcomeUnknown and leaves its record in
 	// the WAL.
 	noCommit.Store(true)
@@ -519,10 +519,10 @@ func TestStage5DemotedPrimaryTruncateAndRebuild(t *testing.T) {
 	require.True(t, hasMarker, "refused rollback below persisted floor must write install.inprogress")
 }
 
-// TestStage5WipeForInstallFastFailsConcurrentReads verifies that
+// TestWipeForInstallFastFailsConcurrentReads verifies that
 // WipeColdAndAuxForInstall fast-fails concurrent reads with ErrFenced and
 // releases lifecycleMu before blocking on disk cold.WipeForInstall().
-func TestStage5WipeForInstallFastFailsConcurrentReads(t *testing.T) {
+func TestWipeForInstallFastFailsConcurrentReads(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5501))
@@ -598,10 +598,10 @@ func TestStage5WipeForInstallFastFailsConcurrentReads(t *testing.T) {
 	require.False(t, eng.Wiping())
 }
 
-// TestStage5VerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval verifies
+// TestVerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval verifies
 // that VerifyCut rejects a missing PrefixHash or an unsealed/corrupt cold block
 // strictly BEFORE appending RecShardReset or removing install.inprogress.
-func TestStage5VerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval(t *testing.T) {
+func TestVerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_600_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5601))
@@ -668,12 +668,11 @@ func TestStage5VerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval(t *testing
 	require.Equal(t, origDur, eng.DurableLSN(), "RecShardReset must NOT be appended on corrupt snapshot")
 }
 
-// TestStage5DeleteReclaimHookAcrossRebuildNoCorruption verifies Code P0-1:
 // if RebuildFromWAL replaces e.alloc while DeleteRecord or migrateInternal
 // (CreateRecord with ReplaceIfExists) is paused in finishWAL, invokeReclaimHook
 // must NOT bind the stale oldHandle to the new live SlabAllocator (which would
 // free a live run's handle in the new allocator and corrupt DRAM).
-func TestStage5DeleteReclaimHookAcrossRebuildNoCorruption(t *testing.T) {
+func TestDeleteReclaimHookAcrossRebuildNoCorruption(t *testing.T) {
 	runCase := func(t *testing.T, op string) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
@@ -757,9 +756,9 @@ func TestStage5DeleteReclaimHookAcrossRebuildNoCorruption(t *testing.T) {
 		// invoking any leaked reclaim callback.
 		eng.Unfence(2)
 		chunksBefore := eng.SlabStats().AllocatedChunks
-		require.Greater(t, chunksBefore, int64(0), "rebuilt allocator must hold live chunks for run1")
+		require.Greater(t, chunksBefore, int64(0), "rebuilt allocator must retain live chunks for run1")
 
-		// Execute any captured release() callbacks. With the P0-1 bug, a stale
+		// execute any captured release() callbacks.  a stale
 		// reclaim hook bound to the NEW allocator frees run1's live handle!
 		reclaimMu.Lock()
 		gotReleases := append([]func(){}, releases...)
@@ -796,11 +795,10 @@ func TestStage5DeleteReclaimHookAcrossRebuildNoCorruption(t *testing.T) {
 	t.Run("MigrateReplaceIfExists", func(t *testing.T) { runCase(t, "migrate") })
 }
 
-// TestStage5UncommittedColdDeleteDeferredInDeleteAndMigrate verifies Code P1-1:
 // when commit tracking is enabled and a primary DeleteRecord or migrateInternal
 // finishes with waitErr == nil while delLSN > CommittedLSN(), the cold delete
 // MUST be deferred to coldDeletesAwaitingCommit and NOT written to e.cold.
-func TestStage5UncommittedColdDeleteDeferredInDeleteAndMigrate(t *testing.T) {
+func TestUncommittedColdDeleteDeferredInDeleteAndMigrate(t *testing.T) {
 	runCase := func(t *testing.T, op string) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_800_000, 0))
@@ -888,11 +886,11 @@ func TestStage5UncommittedColdDeleteDeferredInDeleteAndMigrate(t *testing.T) {
 	t.Run("MigrateReplaceIfExists", func(t *testing.T) { runCase(t, "migrate") })
 }
 
-// TestStage5SecondUncommittedColdDeleteStaysDeferred checks that a cold delete
+// TestSecondUncommittedColdDeleteStaysDeferred checks that a cold delete
 // waits for its WAL record to commit also when an earlier cold delete of the
 // same run still waits in coldDeletesAwaitingCommit.  without this the cold
 // store gets a tombstone that a truncate of the Delete record cannot undo.
-func TestStage5SecondUncommittedColdDeleteStaysDeferred(t *testing.T) {
+func TestSecondUncommittedColdDeleteStaysDeferred(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 5910)
 	id := makeFenceTestRunID(5911)
@@ -939,11 +937,11 @@ func TestStage5SecondUncommittedColdDeleteStaysDeferred(t *testing.T) {
 	require.Equal(t, uint64(0), m.eng.unpersistedColdDeleteLSN(id))
 }
 
-// TestStage5RebuiltUncommittedSuffixBlocksReads checks that a primary
+// TestRebuiltUncommittedSuffixBlocksReads checks that a primary
 // RebuildFromWAL that replays a record above the commit point into DRAM marks
 // the run in flight.  a read of the run then waits until that record commits,
 // and does not return state that a later truncate can remove.
-func TestStage5RebuiltUncommittedSuffixBlocksReads(t *testing.T) {
+func TestRebuiltUncommittedSuffixBlocksReads(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 5920)
 	id := makeFenceTestRunID(5921)
@@ -975,11 +973,11 @@ func TestStage5RebuiltUncommittedSuffixBlocksReads(t *testing.T) {
 	require.Equal(t, int64(77), md.AuxVersion)
 }
 
-// TestStage5InstallMarkerSurvivesSecondCrash checks that a restart with
+// TestInstallMarkerSurvivesSecondCrash checks that a restart with
 // install.inprogress in the cold directory keeps the marker.  a second crash
 // before a snapshot install completes must open the shard empty and in
 // catchup again, and not as a shard that has lost its data.
-func TestStage5InstallMarkerSurvivesSecondCrash(t *testing.T) {
+func TestInstallMarkerSurvivesSecondCrash(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5901))
@@ -1025,11 +1023,10 @@ func TestStage5InstallMarkerSurvivesSecondCrash(t *testing.T) {
 	}
 }
 
-// TestStage5PromotedFollowerDrainsStagedTailBeforePrimaryWrite verifies Code P1-2:
 // when a follower stages records in ListStaging after startup (recoveryStagedMaxLSN == 0)
 // and is promoted via Fence()+Unfence(), primary writes must NOT bypass
 // waitStagedTailApplied and advance AppliedLSN past unapplied ListStaging entries.
-func TestStage5PromotedFollowerDrainsStagedTailBeforePrimaryWrite(t *testing.T) {
+func TestPromotedFollowerDrainsStagedTailBeforePrimaryWrite(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
 	pWALFS := sim.NewSimFS(sim.NewRand(5901))
@@ -1154,11 +1151,10 @@ func TestStage5PromotedFollowerDrainsStagedTailBeforePrimaryWrite(t *testing.T) 
 	}
 }
 
-// TestStage5ColdFatalErrorsLatchHealthAndRejectSnapshotDrain verifies Code P1-3:
 // fatal cold-store errors in reportMaintErr, ReadSnapshotChunkForPin, and
 // deleteInternal latch Runtime health, and unhealthy shards are rejected by
 // FlushDirtyForSnapshot, PinCatchupSnapshotUpTo, and DrainBufferedHotRuns.
-func TestStage5ColdFatalErrorsLatchHealthAndRejectSnapshotDrain(t *testing.T) {
+func TestColdFatalErrorsLatchHealthAndRejectSnapshotDrain(t *testing.T) {
 	t.Run("ReportMaintErrLatchesHealthAndRejectsSnapshotDrain", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_950_000, 0))
@@ -1268,12 +1264,11 @@ func TestStage5ColdFatalErrorsLatchHealthAndRejectSnapshotDrain(t *testing.T) {
 	})
 }
 
-// TestStage5InstallRollbackAndVerifiedButUncommittedGuards verifies Code P2-1:
 // while verifiedButUncommitted is true (after VerifyCut and before
 // OnInstallComplete), HasLocalData and MaxPersistedLSN do not leak uncommitted
 // snapshot state, and OnInstallRollback cleans up verifiedButUncommitted,
 // pendingSnapLSN, in-memory state, and coldMaxFlushedLSN.
-func TestStage5InstallRollbackAndVerifiedButUncommittedGuards(t *testing.T) {
+func TestInstallRollbackAndVerifiedButUncommittedGuards(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_980_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5981))
@@ -1344,10 +1339,10 @@ func TestStage5InstallRollbackAndVerifiedButUncommittedGuards(t *testing.T) {
 	require.False(t, exists, "OnInstallRollback must reset in-memory index")
 }
 
-// TestStage5PinCatchupSnapshotPinsWAL verifies that PinCatchupSnapshotUpTo pins
+// TestPinCatchupSnapshotPinsWAL verifies that PinCatchupSnapshotUpTo pins
 // the WAL via Runtime.PinWAL so WAL reclamation cannot drop segments needed for
 // post-snapshot catchup replay until Unpin is called.
-func TestStage5PinCatchupSnapshotPinsWAL(t *testing.T) {
+func TestPinCatchupSnapshotPinsWAL(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_970_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(5971))
@@ -1416,12 +1411,12 @@ func TestStage5PinCatchupSnapshotPinsWAL(t *testing.T) {
 		"Unpin must release the Runtime WAL pin")
 }
 
-// TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut checks a restart after
+// TestRestartAfterFuzzyInstallKeepsColdInsideCut checks a restart after
 // an install whose cold blocks contain runs flushed above the snapshot LSN.
 // the WAL ends at the RecShardReset record because the catchup tail has not
 // arrived.  run.cut bounds the blocks, so the restart keeps them and serves
 // the runs without a second snapshot.
-func TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut(t *testing.T) {
+func TestRestartAfterFuzzyInstallKeepsColdInsideCut(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
 	const (
@@ -1509,11 +1504,11 @@ func simFSFromDiskForTest(t *testing.T, disk map[string][]byte, seed uint64) *si
 	return fs
 }
 
-// TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker checks the order of
+// TestQuarantineCrashAfterColdWipeKeepsInstallMarker checks the order of
 // the quarantine at startup.  install.inprogress must be durable before the
 // cold blocks are removed.  a crash right after the wipe must restart the
 // shard in catchup, and not as an empty shard that has lost its runs.
-func TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker(t *testing.T) {
+func TestQuarantineCrashAfterColdWipeKeepsInstallMarker(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
 	const shardID = 64
@@ -1570,10 +1565,10 @@ func (c *countingErrCtx) Err() error {
 	return c.Context.Err()
 }
 
-// TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause verifies that
+// TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause verifies that
 // waitStagedTailApplied sleeps between idle passes via waitApplyRetry during an
 // apply pause instead of busy-spinning.
-func TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
+func TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
 	ctx := context.Background()
 	m, _, tailLSN := stagedTailForApplyWaitTest(t, 9260)
 	m.eng.Runtime().PauseAndDrainApply()
@@ -1593,10 +1588,10 @@ func TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
 	require.Equal(t, int64(0), m.eng.StagedBytes())
 }
 
-// TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause verifies that
+// TestFlushPendingReplicatedDoesNotSpinDuringApplyPause verifies that
 // FlushPendingReplicatedContext sleeps via waitApplyRetry during an apply pause
 // instead of busy-spinning on StepApplyUpTo.
-func TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause(t *testing.T) {
+func TestFlushPendingReplicatedDoesNotSpinDuringApplyPause(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_210_000, 0))
 	var recs []wal.Record
@@ -1653,10 +1648,10 @@ func TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause(t *testing.T) {
 	require.Equal(t, recs[0].LSN, foll.AppliedLSN())
 }
 
-// TestStage5InstallChunkWriteRejectsHaltedWAL verifies that cold block install
+// TestInstallChunkWriteRejectsHaltedWAL verifies that cold block install
 // chunk writes/finalizations fail with shard.ErrWALHalted when the underlying
 // WAL has permanently halted, even while Installing() is true.
-func TestStage5InstallChunkWriteRejectsHaltedWAL(t *testing.T) {
+func TestInstallChunkWriteRejectsHaltedWAL(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_220_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(6601))
@@ -1683,10 +1678,10 @@ func TestStage5InstallChunkWriteRejectsHaltedWAL(t *testing.T) {
 	_ = ctx
 }
 
-// TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut verifies that
+// TestPinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut verifies that
 // PinCatchupSnapshotUpTo(0) records MaxFlushedLSN == 0 in run.cut even when the
 // primary has already flushed runs at higher LSNs.
-func TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut(t *testing.T) {
+func TestPinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_230_000, 0))
 	prim := newCutTestEngine(t, clk, 67, sim.NewSimFS(sim.NewRand(6701)), sim.NewSimFS(sim.NewRand(6702)))

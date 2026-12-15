@@ -24,9 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// ErrorClass is one of the three error classes in the "Error classes" section
-// of docs/plans/011-statestore-shard-runtime.md.  Classify(err) maps every
-// engine error to one of them.
+// ErrorClass identifies how the shard must handle an engine error.
 type ErrorClass string
 
 const (
@@ -198,7 +196,7 @@ var controlFlowSentinels = map[string]string{
 	"shard.ErrMutationOutcomeUnknown":         "the runtime cannot tell the caller if the write committed",
 	"shard.ErrMissingWALPrefix":               "the retained WAL no longer covers K+1",
 	"shard.ErrWALBehindEngine":                "durable engine state exceeds the WAL durable tip",
-	"shard.ErrSuffixAlreadyApplied":           "Path B primary already applied mutations past the truncation anchor into hot slabs",
+	"shard.ErrSuffixAlreadyApplied":           "run primary already applied mutations past the truncation anchor into hot slabs",
 	"wal.ErrWALClosed":                        "the WAL is closed",
 	"wal.ErrStaleTerm":                        "the writer is a deposed primary and steps down",
 	"record/engine.ErrEngineClosed":           "the engine is closed",
@@ -207,7 +205,7 @@ var controlFlowSentinels = map[string]string{
 	"record/engine.ErrFenced":                 "the runtime fenced the shard",
 	"record/engine.ErrMutationOutcomeUnknown": "the runtime cannot tell the caller if the write committed",
 	"record/engine.ErrNeedCatchup":            "the shard starts a full catchup",
-	"record/engine.ErrSuffixAlreadyApplied":   "Path B primary already applied mutations past the truncation anchor into hot slabs",
+	"record/engine.ErrSuffixAlreadyApplied":   "run primary already applied mutations past the truncation anchor into hot slabs",
 	"record/engine/cold.ErrStoreClosed":       "the cold store is closed",
 	"record/engine/cold.ErrNoEligibleBlock":   "the defrag loop has no block to compact and stops",
 	"queue.ErrClosed":                         "the queue store is closed",
@@ -228,7 +226,7 @@ var controlFlowSentinels = map[string]string{
 }
 
 // ErrorTypeClass documents how an exported concrete error type implementing
-// Error() string is classified by Stage 2.6a Classify(err).
+// Error() string is classified by Classify(err).
 type ErrorTypeClass struct {
 	Class      ErrorClass // Direct class, or "" when WrapsInner is true.
 	WrapsInner bool       // True for transparent wrapper types whose Unwrap() error is classified directly.
@@ -462,7 +460,7 @@ func TestErrorClassesComplete(t *testing.T) {
 
 	if len(unclassifiedTypes) > 0 {
 		sort.Strings(unclassifiedTypes)
-		t.Errorf("unclassified exported concrete error types (add to classifiedEngineErrorTypes and Stage 2.6a Classify):\n  %s",
+		t.Errorf("unclassified exported concrete error types (add to classifiedEngineErrorTypes and Classify):\n  %s",
 			strings.Join(unclassifiedTypes, "\n  "))
 	}
 
@@ -482,10 +480,10 @@ func TestErrorClassesComplete(t *testing.T) {
 		len(discovered), len(controlFlowSentinels), len(discoveredTypes), len(engineErrorPackages))
 }
 
-// runtimeMigratedPackages lists every package migrated onto shard.Runtime
+// runtimePackages lists the packages that use shard.Runtime
 // whose exported Err* sentinels must be recognized by production
 // shard.Classify(err) with the exact class recorded in this test file.
-var runtimeMigratedPackages = []string{
+var runtimePackages = []string{
 	"shard",
 	"wal",
 	"kvstore",
@@ -499,7 +497,7 @@ var runtimeMigratedPackages = []string{
 }
 
 // runtimeSentinelValues binds every exported Err* sentinel in
-// runtimeMigratedPackages to its runtime value so TestShardClassifyMatchesTable
+// runtimePackages to its runtime value so TestShardClassifyMatchesTable
 // cross-checks production shard.Classify(err) against classifiedEngineErrors
 // and controlFlowSentinels. Importing kvengine, queueengine, and record/engine
 // also guarantees their init()-registered shard error classifiers are active.
@@ -652,7 +650,7 @@ func expectedShardErrorClass(t *testing.T, key string) shard.ErrorClass {
 
 // TestShardClassifyMatchesTable cross-checks production shard.Classify(err)
 // against the authoritative table for every exported Err* sentinel in all
-// runtime-migrated packages (shard, wal, kvstore, kvstore/engine, queue,
+// packages that use shard.Runtime (shard, wal, kvstore, kvstore/engine, queue,
 // queue/engine, queue/engine/cold, record, record/engine, record/engine/cold),
 // both directly and when wrapped.
 func TestShardClassifyMatchesTable(t *testing.T) {
@@ -660,7 +658,7 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 	discovered := make(map[string]bool)
 	var missing []string
 
-	for _, relPkg := range runtimeMigratedPackages {
+	for _, relPkg := range runtimePackages {
 		dir := filepath.Join(root, filepath.FromSlash(relPkg))
 		for _, errName := range discoverExportedErrors(t, dir) {
 			key := fmt.Sprintf("%s.%s", relPkg, errName)
@@ -723,5 +721,5 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 	}
 
 	t.Logf("cross-checked production shard.Classify(err) on %d runtime-migrated sentinels across %d packages",
-		len(discovered), len(runtimeMigratedPackages))
+		len(discovered), len(runtimePackages))
 }

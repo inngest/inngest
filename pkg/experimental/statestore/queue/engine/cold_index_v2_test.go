@@ -1233,28 +1233,20 @@ func TestColdIndexV2_ShardTwoFamilySnapshotInstall(t *testing.T) {
 	require.Equal(t, []byte("twofam-shallow"), gotQ[0].Item.Payload)
 }
 
-// TestColdIndexV2_AdversarialRegressions covers all findings and edge cases
-// surfaced by adversarial review:
-//   - Finding 1: Concurrent ScrubStep vs Flush / PinSnapshot / WriteSpillBatch / Reads
-//   - Finding 2: PutBatch/MarkDeleted same-epoch collisions & MarkDeleted retry fence merge
-//   - Finding 3: 'q' scrub must never resurrect older shadowed version when isDead kills newest
-//   - Finding 4: DeleteKeys with finite MaxMutLSN preserves delete-all / broader markers
-//   - Finding 5: scrubSealedEpoch persists across Pebble reopen AND snapshot install
-//   - Edge cases: effectiveMutLSN with MaxMutLSN < EnqueueLSN, CursorAfter==all-0xFF,
-//     ScopeLevel L1..L3 filtering, hasMore==false with trailing dead/filtered rows,
-//     LanePriority boundary, Quarantine v2 reset, and corrupt 'm' / Mem v2 snapshots.
+// TestColdIndexV2_AdversarialRegressions checks that cleanup preserves live
+// records and deletion markers across concurrent writes and restarts.
 func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 	sharedCache := pebble.NewCache(4 << 20)
 	defer sharedCache.Unref()
 
-	// Findings 2, 3, 4 + effectiveMutLSN + Quarantine + List/Scan edge cases across all 3 backends.
+	// effectiveMutLSN + Quarantine + List/Scan edge cases across all 3 backends.
 	for _, b := range coldIndexBackends(sharedCache) {
 		t.Run(b.name, func(t *testing.T) {
 			idx := b.open(t)
 			ptr := makeTestPointerKey(10, 20, 30, 999, 1, 1, 1)
 			ptrHash := ptr.PointerHash()
 
-			// --- Finding 2: PutBatch & MarkDeleted same-epoch collisions + retry fence merge ---
+			// --- PutBatch & MarkDeleted same-epoch collisions + retry fence merge ---
 			eV1 := makeTestColdEntry("f2-item", 1, 1, 1000, 10, 10, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
 			eV2 := makeTestColdEntry("f2-item", 1, 1, 1000, 10, 30, 1, 2, 0, coldqueue.BlockTypeFIFODedicated, true, false)
 			require.NoError(t, idx.PutBatch(1, []ColdIndexEntry{eV1}))
@@ -1275,7 +1267,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, ok, "narrow MarkDeleted retry must not resurrect item masked by delete-all")
 
-			// --- Finding 4: DeleteKeys with finite MaxMutLSN=15 must NOT strip ep=3 delete-all marker ---
+			// --- DeleteKeys with finite MaxMutLSN=15 must NOT strip ep=3 delete-all marker ---
 			require.NoError(t, idx.DeleteKeys(3, []ColdIndexDeleteKey{{ItemIDHash: eV2.ItemIDHash, GroupID: eV2.GroupID, MaxMutLSN: 15}}))
 			// ep=2 (MutLSN=30) still exists under aborted=[3..3], while ep=3 delete-all marker still hides it at ep=3!
 			_, ok, err = idx.GetItem(eV2.ItemIDHash, 3, nil)
@@ -1304,7 +1296,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, gotPrioEmpty)
 
-			// --- Finding 3: 'q' scrub must NOT resurrect older shadowed live copy when isDead kills newest ---
+			// --- 'q' scrub must NOT resurrect older shadowed live copy when isDead kills newest ---
 			qShadowV1 := makeTestShallowItem(ptr, coldqueue.LanePriority, "shadow-q", 3, 500, 10, 10, "stale-v1")
 			qShadowV2 := makeTestShallowItem(ptr, coldqueue.LanePriority, "shadow-q", 3, 500, 10, 40, "dead-v2")
 			require.NoError(t, idx.PutShallowFIFO(6, []ShallowFIFOItem{qShadowV1}))
@@ -1326,7 +1318,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, gotAfterShadowScrub, "stale shadowed V1 must NOT be resurrected when isDead kills newest V2")
 
-			// --- Finding 5: scrubSealedEpoch persists across snapshot install ---
+			// --- scrubSealedEpoch persists across snapshot install ---
 			pinID, snapFiles, unpin, err := idx.PinSnapshotWithHandle()
 			require.NoError(t, err)
 			defer unpin()
@@ -1384,7 +1376,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		})
 	}
 
-	// Finding 5: PebbleDisk scrubSealedEpoch persists across Flush + Close + Reopen!
+	// PebbleDisk scrubSealedEpoch persists across Flush + Close + Reopen!
 	t.Run("PebbleDisk_ScrubSealedEpochPersistsAcrossReopen", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "sealed-reopen")
 		idx1, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
@@ -1411,7 +1403,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		require.NoError(t, idx2.PutPointerMeta(5, []ColdPointerMeta{{Pointer: ptr, ColdCount: 1}}))
 	})
 
-	// Finding 1: Concurrent ScrubStep + WriteSpillBatch + Flush + PinSnapshotWithHandle + Reads under -race.
+	// concurrent ScrubStep + WriteSpillBatch + Flush + PinSnapshotWithHandle + Reads under -race.
 	t.Run("PebbleMemFS_ConcurrentScrubFlushPinAndWrites", func(t *testing.T) {
 		ctx := context.Background()
 		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
@@ -1523,7 +1515,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		require.Equal(t, uint64(0), idx.MaxWrittenEpoch())
 	})
 
-	// P1 #1: Scrub must preserve an older 'q' version with strictly higher effMut
+	// scrub must preserve an older 'q' version with strictly higher effMut
 	// that a later finite retirement fence can expose (exact equivalence with unscrubbed DB).
 	t.Run("ScrubPreservesHigherMutLSNForLaterFence", func(t *testing.T) {
 		for _, b := range coldIndexBackends(sharedCache) {
@@ -1564,7 +1556,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		}
 	})
 
-	// P2 #3: Mismatched ScopeL4 with includeHash=true must be rejected before
+	// mismatched ScopeL4 with includeHash=true must be rejected before
 	// retiring or deleting either 'p' or 'h', preventing orphaned live 'p' records.
 	t.Run("MismatchedScopeL4CannotOrphanHashOnRetireOrPurge", func(t *testing.T) {
 		for _, b := range coldIndexBackends(sharedCache) {
@@ -1691,7 +1683,7 @@ func TestColdIndexV2_AdversarialRegressions(t *testing.T) {
 		}
 	})
 
-	// Regression: WipeForInstall draining while ScrubStep holds activeIO and its
+	// regression: WipeForInstall draining while ScrubStep owns activeIO and its
 	// isDead callback reads the index (GetItem / GetPointerKey) must fail fast
 	// with ErrColdIndexDraining instead of deadlocking.
 	t.Run("PebbleMemFS_WipeForInstallDuringScrubCallbackReadDoesNotDeadlock", func(t *testing.T) {

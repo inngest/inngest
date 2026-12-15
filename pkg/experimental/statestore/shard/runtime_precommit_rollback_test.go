@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newPathBRollbackEnv(t *testing.T, shardID uint32) *testRuntimeEnv {
+func newPreCommitRollbackEnv(t *testing.T, shardID uint32) *testRuntimeEnv {
 	t.Helper()
 	return newTestRuntimeEnv(t, shardID, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
 		c.RecordType = wal.RecRunOp
@@ -24,7 +24,7 @@ func newPathBRollbackEnv(t *testing.T, shardID uint32) *testRuntimeEnv {
 	})
 }
 
-func stagePathB(t *testing.T, rt *Runtime, w *wal.WAL, n int) []Staged {
+func stagePreCommit(t *testing.T, rt *Runtime, w *wal.WAL, n int) []Staged {
 	t.Helper()
 	var out []Staged
 	for i := range n {
@@ -41,9 +41,9 @@ func stagePathB(t *testing.T, rt *Runtime, w *wal.WAL, n int) []Staged {
 
 // TruncateWAL below the commit point must refuse before it changes anything.
 // a truncate there drops committed records from the WAL.
-func TestRuntimePathBTruncateWALRefusesBelowFloor(t *testing.T) {
-	env := newPathBRollbackEnv(t, 4601)
-	staged := stagePathB(t, env.rt, env.w, 3)
+func TestRuntimePreCommitTruncateWALRefusesBelowFloor(t *testing.T) {
+	env := newPreCommitRollbackEnv(t, 4601)
+	staged := stagePreCommit(t, env.rt, env.w, 3)
 	env.rt.AdvanceCommit(2)
 	require.NoError(t, env.rt.PersistCommit(2))
 	_, _, _, err := env.rt.Fence()
@@ -59,10 +59,10 @@ func TestRuntimePathBTruncateWALRefusesBelowFloor(t *testing.T) {
 
 // TruncateWAL changes stageGen and resetGen.  a Finish for a record above the
 // target must not report success for a record that the WAL no longer has.
-func TestRuntimePathBTruncateWALBumpsGens(t *testing.T) {
+func TestRuntimePreCommitTruncateWALBumpsGens(t *testing.T) {
 	ctx := context.Background()
-	env := newPathBRollbackEnv(t, 4602)
-	staged := stagePathB(t, env.rt, env.w, 3)
+	env := newPreCommitRollbackEnv(t, 4602)
+	staged := stagePreCommit(t, env.rt, env.w, 3)
 	env.rt.AdvanceCommit(1)
 	_, _, _, err := env.rt.Fence()
 	require.NoError(t, err)
@@ -78,10 +78,10 @@ func TestRuntimePathBTruncateWALBumpsGens(t *testing.T) {
 
 // RebuildFromWAL above the durable tip must stop at the tip.  watermarks
 // above D name records that do not exist.
-func TestRuntimePathBRebuildStopsAtDurableTip(t *testing.T) {
+func TestRuntimePreCommitRebuildStopsAtDurableTip(t *testing.T) {
 	ctx := context.Background()
-	env := newPathBRollbackEnv(t, 4603)
-	stagePathB(t, env.rt, env.w, 2)
+	env := newPreCommitRollbackEnv(t, 4603)
+	stagePreCommit(t, env.rt, env.w, 2)
 	env.rt.AdvanceCommit(2)
 	_, _, _, err := env.rt.Fence()
 	require.NoError(t, err)
@@ -97,10 +97,10 @@ func TestRuntimePathBRebuildStopsAtDurableTip(t *testing.T) {
 // a replay callback error leaves the engine memory unknown.  the shard must
 // latch NeedsCatchup and stay fenced, so it neither serves reads nor accepts
 // writes from that memory.
-func TestRuntimePathBRebuildCallbackErrorLatchesNeedsCatchup(t *testing.T) {
+func TestRuntimePreCommitRebuildCallbackErrorLatchesNeedsCatchup(t *testing.T) {
 	ctx := context.Background()
-	env := newPathBRollbackEnv(t, 4604)
-	stagePathB(t, env.rt, env.w, 2)
+	env := newPreCommitRollbackEnv(t, 4604)
+	stagePreCommit(t, env.rt, env.w, 2)
 	env.rt.AdvanceCommit(2)
 	_, _, _, err := env.rt.Fence()
 	require.NoError(t, err)
@@ -117,7 +117,7 @@ func TestRuntimePathBRebuildCallbackErrorLatchesNeedsCatchup(t *testing.T) {
 // rollback LSN for the truncate anchor.  when reclaim deleted it, the rebuild
 // must refuse.  a truncate without the anchor term and hash breaks the WAL
 // prefix hash chain.
-func TestRuntimePathBRebuildRefusesWithoutAnchor(t *testing.T) {
+func TestRuntimePreCommitRebuildRefusesWithoutAnchor(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_340_000, 0))
 	eng := newMapEngine(mapEngineConfig{
@@ -156,7 +156,7 @@ func TestRuntimePathBRebuildRefusesWithoutAnchor(t *testing.T) {
 	rt.AdvanceCommit(2)
 	require.NoError(t, rt.PersistCommit(2))
 	// the hook above moves only the runtime A.  the map engine checkpoints
-	// what it applied, so mark the Path B records as applied in the engine.
+	// what it applied, so mark the pre-commit records as applied in the engine.
 	eng.mu.Lock()
 	eng.appliedLSN = 4
 	eng.mu.Unlock()
@@ -187,12 +187,12 @@ func TestRuntimePathBRebuildRefusesWithoutAnchor(t *testing.T) {
 // AdvancePrimaryAppliedLSN wakes apply waiters and checks the watermark
 // order.  without the check, A can pass S and a checkpoint can cover records
 // that the WAL does not have.
-func TestRuntimePathBAdvancePrimaryAppliedLSNChecksOrder(t *testing.T) {
+func TestRuntimePreCommitAdvancePrimaryAppliedLSNChecksOrder(t *testing.T) {
 	if !InvariantsEnabled {
 		t.Skip("needs -tags invariants")
 	}
-	env := newPathBRollbackEnv(t, 4607)
-	stagePathB(t, env.rt, env.w, 1)
+	env := newPreCommitRollbackEnv(t, 4607)
+	stagePreCommit(t, env.rt, env.w, 1)
 	require.Panics(t, func() {
 		env.rt.AdvancePrimaryAppliedLSN(5)
 	})

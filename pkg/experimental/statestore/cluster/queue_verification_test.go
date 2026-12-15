@@ -804,7 +804,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 		itemOrder = append(itemOrder, id)
 	}
 
-	// Phase 1: Seed 80 items across all 6 groups & 2 shards.
+	// seed 80 items across all 6 groups & 2 shards.
 	for i := range 80 {
 		delay := int64(-50)
 		if i%5 == 0 {
@@ -830,7 +830,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 		return false
 	})
 
-	// Phase 2: Randomized operations before mid-flight primary kill.
+	// randomized operations before mid-flight primary kill.
 	requeuedCount := 0
 	canceledItemsCount := 0
 
@@ -1010,7 +1010,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 		}
 	}
 
-	// Ensure we hold at least 2 confirmed active leases on sid0 before crashing origPrimary.
+	// ensure we have at least 2 confirmed active leases on sid0 before crashing origPrimary.
 	for countSid0Active := func() int {
 		n := 0
 		for _, it := range activeLeases {
@@ -1073,10 +1073,10 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 		}
 	}
 
-	// Phase 3a: Uncommitted-tail truncation fault injection!
+	// uncommitted-tail truncation fault injection!
 	// Partition survivingFollower from origPrimary's MsgReplBatch so origPrimary
 	// stages an uncommitted WAL record above survivingFollower's durable tip,
-	// then kill origPrimary BEFORE that record can commit. Also hold off
+	// then kill origPrimary BEFORE that record can commit.  Also delay
 	// MsgLeaderTimeoutShrinkReq during this brief injection window so slow
 	// scheduling under -race cannot shrink survivingFollower out of InSync
 	// before origPrimary is killed.
@@ -1260,7 +1260,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 		return false
 	})
 
-	// Phase 4: Drain all remaining items across both shards.
+	// drain all remaining items across both shards.
 	queueTCPWaitUntil(t, 15*time.Second, "all remaining oracle items drained", func() bool {
 		for _, sid := range shardIDs {
 			for range 8 {
@@ -1337,7 +1337,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	require.GreaterOrEqual(t, dropConf, 1, "expected dropped ConfirmLease outcome-unknown recoveries")
 	require.GreaterOrEqual(t, dropAck, 1, "expected dropped AckLease outcome-unknown recoveries")
 
-	// Phase 5: Full replica state convergence across ALL live replicas of every shard!
+	// full replica state convergence across ALL live replicas of every shard!
 	queueTCPWaitUntil(t, 10*time.Second, "all live replicas converged on identical QueueStats", func() bool {
 		curTbl := tc.coord.Table()
 		for _, sid := range shardIDs {
@@ -1565,13 +1565,13 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 	require.NoError(t, err)
 	defer rep2.Stop()
 
-	var holdCommitAt atomic.Uint64
+	var commitLimit atomic.Uint64
 	mt.Register("n1:9000", func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		return rep1.HandleRPC(hctx, msgID, payload)
 	})
 	mt.Register("n2:9000", func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == MsgReplBatch {
-			if capLSN := holdCommitAt.Load(); capLSN > 0 {
+			if capLSN := commitLimit.Load(); capLSN > 0 {
 				if b, decErr := DecodeReplBatch(payload); decErr == nil && b.LeaderCommittedLSN > capLSN {
 					b.LeaderCommittedLSN = capLSN
 					payload = EncodeReplBatch(b)
@@ -1596,7 +1596,7 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 	// Pin n2's LeaderCommittedLSN at baseCommit so all subsequent replicated
 	// writes (> 32 KiB) sit durably in n2's WAL & overlay as an UNCOMMITTED suffix.
 	baseCommit := qs1.CommittedLSN()
-	holdCommitAt.Store(baseCommit)
+	commitLimit.Store(baseCommit)
 
 	g0 := findQueueGroupForShard(t, curTbl, sid, 4040)
 	ptr0 := makeQueuePointerForGroup(g0, 1, 901)
@@ -2639,7 +2639,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 	followerStatsBefore := followerQS.Table().Stats()
 	followerColdWheelBefore := sumColdWheel(followerQS)
 	require.Greater(t, followerStatsBefore.ColdItemCount, int64(0),
-		"follower must hold spilled items in cold storage before failover")
+		"follower must store spilled items in cold storage before failover")
 	require.Equal(t, int64(totalItems), followerColdWheelBefore,
 		"expected all %d future items spilled to follower's cold wheel (stats=%+v)", totalItems, followerStatsBefore)
 

@@ -1,7 +1,7 @@
 ---------------------------- MODULE ShardApply ----------------------------
 (*
  * Admission, budget reservation, apply lifecycle, error classification,
- * quiesce, and close for the shared statestore shard runtime (Stage 1.1).
+ * quiesce, and close for the shared statestore shard runtime.
  *
  * Models:
  *   - N16: budget reservation lifecycle (reserve, stage, release on apply /
@@ -15,7 +15,7 @@
  *   - Error classes: fatal storage error latches health and stops apply;
  *     transient apply error retries without latching; caller validation error
  *     on read never latches; CheckpointResult.Deferred is not an error.
- *   - N14: quiesce and close without holding any lock that apply needs, and
+ *   - N14: quiesce and close without locking any lock that apply needs, and
  *     draining apply before closing the engine.
  *
  * Environment actions (commit advance, persist commit, fence, unfence,
@@ -48,7 +48,7 @@ CONSTANTS
     BugTransientLatchesHealth,
     BugValidationLatchesHealth,
     BugFatalRetried,
-    BugQuiesceHoldsApplyLock,
+    BugQuiesceLocksApplyBeforeDrain,
     BugDrainAfterEngineClose,
     BugFenceReleasesReservation,
     BugReleaseBudgetTwice,
@@ -69,13 +69,13 @@ VARIABLES
     fenced,                 \* Whether a fence has completed
     staged,                 \* Sequence of [id |-> StagedRecordID, outcomePublished |-> BOOLEAN]
     budgetUsed,             \* Active budget reservations (INTEGER; bugs may under/overflow)
-    pendingReserve,         \* TRUE while a caller holds 1 pre-stage reservation
+    pendingReserve,         \* TRUE while a caller has 1 pre-stage reservation
     partialApplyLSN,        \* 0 or LSN of head record currently partly applied
     resumePos,              \* 0 or 1: non-zero resume cursor for partialApplyLSN
-    applyPC,                \* "idle" | "wait_lock" | "holding_lock" | "need_persist"
+    applyPC,                \* "idle" | "wait_lock" | "locked" | "need_persist"
     applyActive,            \* TRUE while an apply invocation is in flight
     applyLockHolder,        \* "none" | "apply" | "quiesce"
-    quiescePC,              \* "idle" | "quiescing" | "wait_lock" | "holding_lock" | "done"
+    quiescePC,              \* "idle" | "quiescing" | "wait_lock" | "locked" | "done"
     quiesceRequested,       \* TRUE once quiesce/close has requested apply to stop
     engineClosed,           \* TRUE once Engine.Close() has run
     health,                 \* "ok" | "unhealthy"
@@ -355,7 +355,7 @@ EnvTruncate ==
 
 \* Reset (environment action from ShardInstall: clears staged records & resume,
 \* bumps stageGen monotonically, and invalidates discarded pending waiters).
-\* Decision 1: EnvReset models the mid-install reset/wipe and NEVER clears
+\* EnvReset models the mid-install reset/wipe and NEVER clears
 \* health or fatalSeen; shard-local fatal health clears ONLY at install
 \* completion after cut verification and marker removal (ShardInstall.tla),
 \* and shared-WAL halt is never cleared by a shard install.
@@ -512,7 +512,7 @@ ApplyAcquireLock ==
     /\ applyPC = "wait_lock"
     /\ applyLockHolder = "none"
     /\ applyLockHolder' = "apply"
-    /\ applyPC' = "holding_lock"
+    /\ applyPC' = "locked"
     /\ UNCHANGED <<lsnS, lsnC, lsnP, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
                    applyActive, quiescePC, quiesceRequested, engineClosed,
@@ -523,7 +523,7 @@ ApplyAcquireLock ==
 \* Finish the partially applied head record under applyLock, publishing its
 \* outcome before releasing it and clearing partialApplyLSN/resumePos.
 ApplyFinishPartial ==
-    /\ applyPC = "holding_lock"
+    /\ applyPC = "locked"
     /\ applyLockHolder = "apply"
     /\ (~engineClosed \/ BugDrainAfterEngineClose)
     /\ Len(staged) > 0
@@ -551,7 +551,7 @@ ApplyFinishPartial ==
 \* BugPopBeforeApply), resume state is preserved, and health is NOT latched
 \* (unless BugTransientLatchesHealth).
 ApplyRetryTransient ==
-    /\ applyPC = "holding_lock"
+    /\ applyPC = "locked"
     /\ applyLockHolder = "apply"
     /\ (~engineClosed \/ BugDrainAfterEngineClose)
     /\ Len(staged) > 0
@@ -664,15 +664,15 @@ CheckpointDeferred ==
 \* N14: Quiesce and close.
 
 \* Clean quiesce requests apply to stop WITHOUT acquiring applyLock first.
-\* BugQuiesceHoldsApplyLock grabs applyLock first and then waits for ~applyActive.
+\* BugQuiesceLocksApplyBeforeDrain grabs applyLock first and then waits for ~applyActive.
 QuiesceStart ==
     /\ quiescePC = "idle"
     /\ ~engineClosed
-    /\ IF BugQuiesceHoldsApplyLock THEN
+    /\ IF BugQuiesceLocksApplyBeforeDrain THEN
            /\ applyLockHolder = "none"
            /\ applyLockHolder' = "quiesce"
            /\ quiesceRequested' = TRUE
-           /\ quiescePC' = "holding_lock"
+           /\ quiescePC' = "locked"
        ELSE
            /\ quiesceRequested' = TRUE
            /\ quiescePC' = "quiescing"
@@ -701,7 +701,7 @@ QuiesceAcquireLock ==
     /\ applyLockHolder = "none"
     /\ ~engineClosed
     /\ applyLockHolder' = "quiesce"
-    /\ quiescePC' = "holding_lock"
+    /\ quiescePC' = "locked"
     /\ UNCHANGED <<lsnS, lsnC, lsnP, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
                    applyPC, applyActive, quiesceRequested, engineClosed,
@@ -711,20 +711,20 @@ QuiesceAcquireLock ==
 
 CloseEngine ==
     /\ ~engineClosed
-    /\ IF BugQuiesceHoldsApplyLock THEN
-           /\ quiescePC = "holding_lock"
+    /\ IF BugQuiesceLocksApplyBeforeDrain THEN
+           /\ quiescePC = "locked"
            /\ applyLockHolder = "quiesce"
            /\ ~applyActive
            /\ applyLockHolder' = "none"
            /\ engineClosed' = TRUE
            /\ quiescePC' = "done"
        ELSE IF BugDrainAfterEngineClose THEN
-           /\ quiescePC \in {"quiescing", "wait_lock", "holding_lock"}
+           /\ quiescePC \in {"quiescing", "wait_lock", "locked"}
            /\ engineClosed' = TRUE
            /\ quiescePC' = "done"
            /\ applyLockHolder' = IF applyLockHolder = "quiesce" THEN "none" ELSE applyLockHolder
        ELSE
-           /\ quiescePC = "holding_lock"
+           /\ quiescePC = "locked"
            /\ applyLockHolder = "quiesce"
            /\ ~applyActive
            /\ applyLockHolder' = "none"
@@ -850,7 +850,7 @@ BudgetConservation ==
 HealthLatchOnlyOnFatal ==
     (health = "unhealthy") => fatalSeen
 
-\* Decision 1: Fatal health latch survives EnvReset and checkpoint/reclaim
+\* Fatal health latch survives EnvReset and checkpoint/reclaim
 \* (clearing occurs only at install completion in ShardInstall.tla).
 FatalHealthSurvivesReset ==
     everFatal => (health = "unhealthy" /\ fatalSeen)

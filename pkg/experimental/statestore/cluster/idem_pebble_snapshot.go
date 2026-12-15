@@ -203,7 +203,7 @@ func (a idemPebbleFileSnap) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, ui
 		return 0, 0, nil, nil, mapIdemShardErr(pinErr)
 	}
 
-	// Phase 2: stat and CRC32C-checksum the immutable hard-linked files
+	// stat and CRC32C-checksum the immutable hard-linked files
 	// completely off writeMu, dbMu, reclaim, and engine pin locks.
 	fileInfos, mgrUnpin, finishErr := p.mgr.FinishPin(pinID)
 	if finishErr != nil {

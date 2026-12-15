@@ -13,7 +13,7 @@
  *
  * post-deadline ack contract (Option A: monotonic LeaseToken fencing until
  * Scavenge commits):
- *   an executor holding the active LeaseToken may still Ack, ConfirmLease,
+ *   an executor using the active LeaseToken may still Ack, ConfirmLease,
  *   ExtendLease, or Unclaim even after now >= expiresAt until ApplyScavenge
  *   commits.  once ApplyScavenge commits, it removes the lease and clears the
  *   active token (subsequent claims allocate strictly higher monotonic tokens),
@@ -47,7 +47,7 @@
  *                          done, and canceled (loc, at, priority, tombstoned,
  *                          canceledInFlight, inColdSeg, alreadyDec, provisional,
  *                          token, expiresAt, owner, confirmedClaims,
- *                          confirmedScavenges, attempt); DRAM tracker holds
+ *                          confirmedScavenges, attempt); DRAM tracker contains
  *                          Hot + L0 + InProg ONLY (InTrackerSet \cap ColdSet = {})
  *   execLease              per-executor held lease handle (item, token, paused)
  *                          modeling live workers and paused/crashed zombies
@@ -98,7 +98,7 @@
  *   UnclaimAndPark         QueueShard.Unclaim (requeues to headWindow, parks
  *                          pointer capped at now + MaxParkTTL)
  *   ParkPointer            QueueShard.ParkPointer (bounded park <= now + MaxParkTTL)
- *   ExecutorDieOrPause     executor crash or GC pause (holds stale lease handle)
+ *   ExecutorDieOrPause     executor crash or GC pause (retains a stale lease handle)
  *   StaleZombieAck         paused/dead zombie attempts Ack with stale leaseToken
  *   StaleZombieExtend      paused/dead zombie attempts Extend with stale token
  *   StaleZombieUnclaim     paused/dead zombie attempts Unclaim with stale token
@@ -1161,7 +1161,7 @@ UnleasedDelete ==
                  claimedWhilePaused, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
-\* TakeCheckpoint models Table.SpillAndCheckpoint.  the checkpoint holds the
+\* TakeCheckpoint models Table.SpillAndCheckpoint.  the checkpoint contains the
 \* seen ring in memory, and the WAL before it is truncated.  durableSeen is the
 \* set of seen ring entries that the checkpoint plus the WAL tail can rebuild.
 TakeCheckpoint ==
@@ -1180,7 +1180,7 @@ TakeCheckpoint ==
 
 \* CrashRestart models a process restart that rebuilds the Table from the last
 \* checkpoint and then replays the WAL tail.  the seen ring after the restart
-\* holds only the entries in durableSeen.
+\* contains only the entries in durableSeen.
 CrashRestart ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
@@ -1197,7 +1197,7 @@ CrashRestart ==
 
 \* RetryDuplicateEnqueue models a retry Enqueue of an item that was acked or
 \* deleted without a lease.  Table.Enqueue rejects the item when the seen ring
-\* holds it.  otherwise the duplicate goes into the queue again.
+\* contains it.  otherwise the duplicate goes into the queue again.
 RetryDuplicateEnqueue ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
@@ -1590,7 +1590,7 @@ SglAdmits(j) == IsSglStart(j) => LockOwner \in {"none", JRun(j)}
 
 \* the executor enqueues a Start or a system job at any time.  it enqueues a
 \* successor while a confirmed lease of the run runs, or late, while F is
-\* live, which breaks the ordering contract of plan 4.1.
+\* live, which breaks the ordering contract.
 EnqueueWanted(j) ==
   \/ IsStart(j)
   \/ IsSystem(j)
@@ -1601,7 +1601,7 @@ OptInNeeded(j) == IsFOEStart(j) /\ ~run[JRun(j)].foe
 
 \* tracker updates of one WAL apply.  AddTo counts the jobs that the apply adds
 \* and sets saw when F is live.  RemoveFrom drops the removed jobs and runs
-\* step 1 of plan 3.4 when the run reaches no normal jobs, or when the cancel
+\* when the run reaches no normal jobs, or when the cancel
 \* record walks the run (force).
 Added(rb, r, A) ==
   IF rb[r].tracked THEN {j \in A : CountsAt(r, j, HomePtr(j))} ELSE {}
@@ -2024,7 +2024,7 @@ TrkFinObserve(r) ==
   /\ UNCHANGED <<job, run, reserved, tPaused, staged, applyDiverged, optedIn, fSeen>>
   /\ TrkUnchangedTombs
 
-\* AckLease of F, plan 3.4 steps 2 and 3.  when a job was added while F was
+\* AckLease of F.  when a job was added while F was
 \* live and the run has no jobs again, the apply enqueues a new F in place.
 TrkFinAck(r) ==
   /\ UNCHANGED <<envSteps, pvars>>
@@ -2306,7 +2306,7 @@ NoRequeueAtScavengeDropLimit ==
   \A i \in Items :
     item[i].loc \in {"head", "cold", "inprog"} => item[i].confirmedScavenges < ScavengeDropLimit
 -----------------------------------------------------------------------------
-\* FinSpec invariants and properties (plan 4.3).
+\* FinSpec invariants and properties.
 
 \* the tracker matches the table.  a tracked run counts exactly its live jobs
 \* under its L4, never F and never a system job.  an untracked run has no

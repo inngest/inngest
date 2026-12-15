@@ -63,7 +63,7 @@ func TestSnapshotBlocks_PinsAgainstDefragAndTransfersToDestination(t *testing.T)
 	}
 
 	// Write a Jumbo run (> 256 KiB, uses Layout 2 Manifest + Jumbo block) and leave
-	// an unsealed active block holding its Manifest to verify SnapshotBlocks seals it!
+	// an unsealed active block containing its Manifest to verify SnapshotBlocks seals it!
 	jumboID := ulid.MustNew(uint64(1_700_000_010_000), nil)
 	jumboLoc, err := src.WriteRun(makeTestRunData(jumboID, 1, 512<<10))
 	if err != nil {

@@ -561,7 +561,7 @@ type reassemblyEntry struct {
 	poolClass int
 }
 
-// streamBase holds framing, coalesced write buffering, and multi-chunk
+// streamBase contains framing, coalesced write buffering, and multi-chunk
 // reassembly shared by client and server streams.
 type streamBase struct {
 	conn           net.Conn
@@ -1606,7 +1606,7 @@ func (cs *clientStream) cancelPending(reqID uint64, w *pendingCall) bool {
 		return true
 	}
 	cs.pendingMu.Unlock()
-	// readLoop already delivered into w.ch while holding pendingMu; recycle
+	// readLoop already delivered into w.ch with pendingMu locked; recycle
 	// any pooled bulk receive buffer since this caller is abandoning the call.
 	select {
 	case res := <-w.ch:

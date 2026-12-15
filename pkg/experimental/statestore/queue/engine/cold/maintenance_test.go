@@ -533,14 +533,14 @@ func TestPeekWheel_AllLevelsAndRangeAndOrdering(t *testing.T) {
 	now := clk.NowMS()
 
 	// Insert items for ptr=42 (and distractor ptr=99) across L0, L1, L2, L3!
-	l0 := makeTestItem(1, PointerHashFromUint64(42), now+10*1000, now, 1, 128)             // L0 (+10s)
-	l1 := makeTestItem(2, PointerHashFromUint64(42), now+5*60*1000, now, 2, 128)           // L1 (+5m)
-	l2 := makeTestItem(3, PointerHashFromUint64(42), now+2*3600*1000, now, 3, 128)         // L2 (+2h)
-	l3 := makeTestItem(4, PointerHashFromUint64(42), now+2*86400*1000, now, 4, 128)        // L3 (+2d)
-	other := makeTestItem(5, PointerHashFromUint64(99), now+10*1000, now, 5, 128)          // different ptr
-	canceled := makeTestItem(6, PointerHashFromUint64(42), now+20*1000, now, 6, 128)       // L0 canceled
-	l0TieA := makeTestItem(7, PointerHashFromUint64(42), now+10*1000, now, 7, 128)         // tie AtMS with l0 (ItemIDHash 7 > 1)
-	l0Ram := makeTestItem(8, PointerHashFromUint64(42), now+30*1000, now, 8, 128)          // stays in RAM staging
+	l0 := makeTestItem(1, PointerHashFromUint64(42), now+10*1000, now, 1, 128)       // L0 (+10s)
+	l1 := makeTestItem(2, PointerHashFromUint64(42), now+5*60*1000, now, 2, 128)     // L1 (+5m)
+	l2 := makeTestItem(3, PointerHashFromUint64(42), now+2*3600*1000, now, 3, 128)   // L2 (+2h)
+	l3 := makeTestItem(4, PointerHashFromUint64(42), now+2*86400*1000, now, 4, 128)  // L3 (+2d)
+	other := makeTestItem(5, PointerHashFromUint64(99), now+10*1000, now, 5, 128)    // different ptr
+	canceled := makeTestItem(6, PointerHashFromUint64(42), now+20*1000, now, 6, 128) // L0 canceled
+	l0TieA := makeTestItem(7, PointerHashFromUint64(42), now+10*1000, now, 7, 128)   // tie AtMS with l0 (ItemIDHash 7 > 1)
+	l0Ram := makeTestItem(8, PointerHashFromUint64(42), now+30*1000, now, 8, 128)    // stays in RAM staging
 
 	if _, err := s.PutFuture(1, []ColdItem{l3, l2, l1, l0, other, canceled, l0TieA}); err != nil {
 		t.Fatalf("PutFuture disk: %v", err)
@@ -806,7 +806,7 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 
 	// 3. Crash-recovery safety after watermark prune:
 	//    Re-append to ptr=1 (reusing seqNum=1 at a higher BlockEpoch) and crash
-	//    BEFORE writing a new checkpoint! The prior checkpoint still holds
+	//    BEFORE writing a new checkpoint! The prior checkpoint still contains
 	//    PopOffset{ptr=1, BlockEpoch: oldEpoch, SeqNum: 1, ConsumedIdx: MaxUint32},
 	//    which MUST NOT retire our newer post-prune segment on Recover()!
 	freshItem := makeTestItem(9001, PointerHashFromUint64(1), now+5000, now, 3001, 256)

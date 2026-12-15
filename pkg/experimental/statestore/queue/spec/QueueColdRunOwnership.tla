@@ -32,7 +32,7 @@ MaxEpoch == 7
 MaxCrashes == 1
 
 \* Deterministic integer digest per run state (including full ScopePath) so
-\* additive multiset conservation holds across resident DRAM and evicted
+\* additive multiset conservation applies across resident DRAM and evicted
 \* ColdIndex partitions and catches any scope divergence.
 RunWeight(r) == IF r = "r1" THEN 17 ELSE 31
 
@@ -1507,7 +1507,7 @@ TypeOK ==
 InvSingleOwner ==
   \A r \in Runs : ~(dramOwner[r] /\ VisibleColdRun(r).present)
 
-\* 2. Singleton lock exclusivity holds across DRAM and ColdIndex combined.
+\* 2. Singleton lock exclusivity applies across DRAM and ColdIndex combined.
 InvSingletonExclusivity ==
   Cardinality({r \in Runs :
     (dramOwner[r] /\ dramSingleton[r]) \/

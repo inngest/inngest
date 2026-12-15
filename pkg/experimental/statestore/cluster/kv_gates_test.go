@@ -1757,7 +1757,7 @@ func (h *kvListHistory) observeLastSeqSince(seq, minSeq uint64) error {
 }
 
 // verifyPeek checks invariants on a KVListPeek(32) slice without comparing its
-// tail item seq against Stat.LastSeq: removing the newest item or holding >32
+// tail item seq against Stat.LastSeq: removing the newest item or keeping >32
 // items legitimately leaves items[last].Seq < Stat.LastSeq.
 func (h *kvListHistory) verifyPeek(items []kvstore.Item, genBefore uint64) error {
 	var prevSeq uint64

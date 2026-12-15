@@ -376,7 +376,7 @@ func TestKVCatchupLiveOverflowDuringColdCopyPrewarmsAndConverges(t *testing.T) {
 	require.NoError(t, follower.replica.ApplyTable(ctx, tbl))
 
 	// While Round 1 is mid-way through copying its first SST, write a burst of
-	// large 512 KiB KV loop updates while the slow link holds Round 1's first
+	// large 512 KiB KV loop updates while the slow link delays round 1's first
 	// live batch -> deterministically overflows sub.ch / sub.maxBytes!
 	go func() {
 		defer close(burstDone)

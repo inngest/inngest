@@ -249,7 +249,7 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 		eng := openEng(budget1)
 
 		var seq uint64 = 10_000
-		// Phase 1: fill sprig 0 past 128 runs so sprig 0 grows 64 -> 128 -> 256 (12 KiB; total 16 KiB).
+		// fill sprig 0 past 128 runs so sprig 0 grows 64 -> 128 -> 256 (12 KiB; total 16 KiB).
 		sprig0IDs := make([]ulid.ULID, 0, 130)
 		for i := 0; i < 130; i++ {
 			id := nextIDForSprig(eng.index, &seq, 0)
@@ -262,7 +262,7 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 			t.Fatalf("after sprig 0 burst: budget used = %d, want %d", got, budgetLimit)
 		}
 
-		// Phase 2: delete all runs in sprig 0, expire tombstones, and shrink sprig 0 back to 64 slots.
+		// delete all runs in sprig 0, expire tombstones, and shrink sprig 0 back to 64 slots.
 		clk.Advance(time.Second)
 		for _, id := range sprig0IDs {
 			if err := engDelete(ctx, eng, id); err != nil {
@@ -280,7 +280,7 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 			t.Fatalf("after shrinking sprig 0: budget used = %d, want %d", got, 8<<10)
 		}
 
-		// Phase 3: fill sprig 1 with 130 runs so sprig 1 grows 64 -> 128 -> 256 (12 KiB; total 16 KiB).
+		// fill sprig 1 with 130 runs so sprig 1 grows 64 -> 128 -> 256 (12 KiB; total 16 KiB).
 		sprig1IDs := make([]ulid.ULID, 0, 130)
 		for i := 0; i < 130; i++ {
 			id := nextIDForSprig(eng.index, &seq, 1)
@@ -296,7 +296,7 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 			t.Fatalf("FlushWAL: %v", err)
 		}
 
-		// Phase 4: crash & reopen with the SAME 16 KiB budget.
+		// crash & reopen with the SAME 16 KiB budget.
 		hardCrash(t, eng, nil, walFS, coldFS, sim.PowerLossDropAll)
 
 		budget2 := NewRunIndexBudget(budgetLimit)
@@ -353,7 +353,7 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 			t.Fatalf("client create moved UsedBytes from %d to %d under soft pressure", budgetLimit, got)
 		}
 
-		// Phase 5: delete all live runs in sprig 1, advance TTL, shrink back below budget & soft watermark.
+		// delete all live runs in sprig 1, advance TTL, shrink back below budget & soft watermark.
 		for _, id := range append(sprig1IDs, extraIDs...) {
 			if err := engDelete(ctx, eng2, id); err != nil {
 				t.Fatalf("Delete sprig 1 after reopen: %v", err)
@@ -924,7 +924,7 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 }
 
 // TestRebuildFromWALUnderTightBudget verifies that RebuildFromWALAll / RebuildFromWAL
-// succeeds cleanly when a peer shard holds the shared budget full, recording
+// succeeds cleanly when a peer shard uses the remaining shared budget, recording
 // overdraft telemetry and preserving exact byte accounting on Close().
 func TestRebuildFromWALUnderTightBudget(t *testing.T) {
 	ctx := context.Background()
@@ -965,15 +965,15 @@ func TestRebuildFromWALUnderTightBudget(t *testing.T) {
 	// Simulate another shard consuming the remaining 16 KiB so budget is at 32/32 KiB.
 	// During RebuildFromWALAll, eng.index.Reset() releases 8 KiB (to 24/32 KiB), then
 	// suppose peer fills another 8 KiB right before RebuildFromWALAll -> only 0 room!
-	peerHold := budget.LimitBytes() - eng.index.allocatedBytes.Load()
-	if !budget.Reserve(peerHold) {
-		t.Fatalf("peer Reserve(%d) failed", peerHold)
+	peerReservedBytes := budget.LimitBytes() - eng.index.allocatedBytes.Load()
+	if !budget.Reserve(peerReservedBytes) {
+		t.Fatalf("peer Reserve(%d) failed", peerReservedBytes)
 	}
 	// Add an additional peer reservation via ReserveAllowOverdraft to make budget strictly tight
 	// even after Reset() drops eng back to 8 KiB.
 	extraPeer := int64(8 << 10)
 	budget.ReserveAllowOverdraft(extraPeer)
-	totalPeer := peerHold + extraPeer
+	totalPeer := peerReservedBytes + extraPeer
 	logs.reset()
 	beforeOverdrafts := budget.ReplayOverdrafts()
 
@@ -1131,7 +1131,7 @@ func TestApplyReplicatedAndFlushPendingOverdraftUnderTightBudget(t *testing.T) {
 	foll.stopMaintenance()
 
 	var seq uint64 = 80_000
-	// Phase 1: ApplyReplicatedWithCommit applies 70 RecCreateRun records into
+	// ApplyReplicatedWithCommit applies 70 RecCreateRun records into
 	// sprig 0, forcing sprig 0 to double 64 -> 128 (+4 KiB overdraft).
 	createIDs := make([]ulid.ULID, 0, 70)
 	createRecs := make([]wal.Record, 0, 70)
@@ -1170,7 +1170,7 @@ func TestApplyReplicatedAndFlushPendingOverdraftUnderTightBudget(t *testing.T) {
 		}
 	}
 
-	// Phase 2: Buffer 70 RecMigrateRun records for sprig 1 above
+	// buffer 70 RecMigrateRun records for sprig 1 above
 	// leaderCommittedLSN so they remain in pendingReplicated, then drain them
 	// via FlushPendingReplicated() (forcing sprig 1 to double 64 -> 128 via
 	// migrateInternal with rc != nil -> +4 KiB additional overdraft).
@@ -1399,7 +1399,7 @@ func TestPreReservedRunIndexBytesHandoffAndRollback(t *testing.T) {
 	t.Run("PreReservedLessThanInitDeltaAndFailureBeforeAdoption", func(t *testing.T) {
 		budget := NewRunIndexBudget(8 << 10)
 		disarm, release, disarmed := makePreReserve(t, budget, 4<<10)
-		// Peer holds the remaining 4 KiB so the 4 KiB delta cannot fit.
+		// peer reserves the remaining 4 KiB so the 4 KiB delta cannot fit.
 		if !budget.Reserve(4 << 10) {
 			t.Fatalf("peer Reserve failed")
 		}
@@ -1419,10 +1419,10 @@ func TestPreReservedRunIndexBytesHandoffAndRollback(t *testing.T) {
 		// Caller rollback releases its 4 KiB cleanly.
 		release()
 		if got := budget.UsedBytes(); got != 4<<10 {
-			t.Fatalf("UsedBytes after caller rollback = %d, want %d (peer hold only)", got, 4<<10)
+			t.Fatalf("UsedBytes after caller rollback = %d, want %d (peer reservation only)", got, 4<<10)
 		}
 
-		// Free peer hold and verify delta reservation + adoption succeeds.
+		// Free peer reservation and verify delta reservation + adoption succeeds.
 		budget.Release(4 << 10)
 		disarm2, release2, disarmed2 := makePreReserve(t, budget, 4<<10)
 		defer release2()

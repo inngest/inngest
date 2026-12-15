@@ -247,7 +247,7 @@ func TestClaimWorkNonceReplayAndExpiry(t *testing.T) {
 		t.Fatalf("LeaseExpiresAtMS = %d, want %d", origExpMS, clk.NowMS()+queue.DefaultProvisionalTTLMS)
 	}
 
-	// Mutate caller's slice to ensure replay cache holds an independent copy.
+	// mutate caller's slice to ensure replay cache contains an independent copy.
 	first.Items[0].Payload[0] = 'X'
 	first.Items[0].LeaseToken = 0
 

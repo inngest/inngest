@@ -26,7 +26,7 @@ func TestBufferedPrimaryFinishDoesNotWaitOnWALLock(t *testing.T) {
 	if shard.InvariantsEnabled {
 		t.Skip("an invariants build reads the WAL watermarks on every commit")
 	}
-	env := newS5BEnv(t, s5bModes[0], 128, nil)
+	env := newS5BEnv(t, runBenchModes[0], 128, nil)
 	ctx := context.Background()
 
 	const (

@@ -1098,7 +1098,7 @@ func betterCandidate(
 		return replicaCounts[a.ID] < replicaCounts[b.ID]
 	}
 	// For follower slots with tied replica counts, prefer nodes that already
-	// hold more primaries so nodes still owed a primary slot stay unburdened.
+	// host more primaries so nodes still owed a primary slot stay unburdened.
 	if !isPrimary && primaryCounts[a.ID] != primaryCounts[b.ID] {
 		return primaryCounts[a.ID] > primaryCounts[b.ID]
 	}

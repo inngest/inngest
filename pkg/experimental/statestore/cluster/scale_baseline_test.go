@@ -27,7 +27,7 @@ import (
 )
 
 // ============================================================================
-// Stage 0.1a: Scale Baselines
+// scale Baselines
 //
 // 1. Per-shard fixed idle cost: Go heap bytes, off-heap bytes, and goroutines
 //    for each shard kind (run, idem, kv, queue) in both lightweight SimFS/mem
@@ -471,12 +471,12 @@ func measureIdleShardCost(tb testing.TB, kind ShardKind, kindName string, diskMo
 	}
 }
 
-// TestScaleBaselineIdleCost implements the first half of Stage 0.1a:
+// TestScaleBaselineIdleCost implements the idle shard benchmark.
 // measures fixed per-shard idle Go heap bytes, off-heap bytes, RSS delta, and
 // goroutines for Run, Idem, KV, and Queue shards.
 func TestScaleBaselineIdleCost(t *testing.T) {
 	if os.Getenv("STATESTORE_RUN_BENCH_TESTS") != "1" {
-		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run Stage 0.1a idle shard cost baseline")
+		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run idle shard cost baseline")
 	}
 	simDelta := 32
 	diskDelta := 16
@@ -517,7 +517,7 @@ func TestScaleBaselineIdleCost(t *testing.T) {
 	}
 
 	var sb strings.Builder
-	sb.WriteString("\n### Stage 0.1a Per-Shard Fixed Idle Cost\n")
+	sb.WriteString("\n### Per-Shard Fixed Idle Cost\n")
 	sb.WriteString("_Note: each node is measured in its own child process after `runtime.GC()` + `debug.FreeOSMemory()`.  RSS includes off-heap memory such as Pebble caches.  RSS counts only pages that were written, so an arena that is allocated but not yet written shows in HeapInuse or OffHeap and not in RSS._\n\n")
 	sb.WriteString("| Mode | Kind | Delta Shards | Goroutines/Shard | HeapAlloc (KiB/Shard) | HeapInuse (KiB/Shard) | OffHeap (KiB/Shard) | RSS (KiB/Shard) |\n")
 	sb.WriteString("|---|---|---:|---:|---:|---:|---:|---:|\n")
@@ -922,13 +922,13 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	}
 }
 
-// TestScaleBaselineFullListPasses implements the Stage 0.1a full-list pass
+// TestScaleBaselineFullListPasses implements the full-list pass
 // benchmark at 16, 256, and 4,096 shards (configurable via
 // STATESTORE_SCALE_COUNTS; defaults to 16,256 for normal `go test` and 16,64
 // under `-short` so CI machines stay within modest RAM budgets).
 func TestScaleBaselineFullListPasses(t *testing.T) {
 	if os.Getenv("STATESTORE_RUN_BENCH_TESTS") != "1" {
-		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run Stage 0.1a full-list pass baseline")
+		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run full-list pass baseline")
 	}
 	defaultCounts := []int{16, 256}
 	if testing.Short() {
@@ -942,7 +942,7 @@ func TestScaleBaselineFullListPasses(t *testing.T) {
 	}
 
 	var sb strings.Builder
-	sb.WriteString("\n### Stage 0.1a Full-List Pass Tick Cost (1% active shards per kind, median of 5 ticks)\n")
+	sb.WriteString("\n### Full-List Pass Tick Cost (1% active shards per kind, median of 5 ticks)\n")
 	sb.WriteString("| Total Shards | Active/Kind | Mount | Goroutines | Heap (MiB) | ReclaimSharedWAL | PersistKVCommitsNow | kvSweepLoop pass | runQueueLeaderPass | queueMaintLoop pass |\n")
 	sb.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, r := range rows {

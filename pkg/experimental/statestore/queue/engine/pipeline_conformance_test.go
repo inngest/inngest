@@ -422,17 +422,17 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		t.Fatalf("OpenPebbleColdIndex: %v", err)
 	}
 	sh, err := OpenShard(ctx, ShardOptions{
-		ShardID:      queueConformShardID,
-		VShard:       queueConformVShard,
-		WAL:          w,
-		Cold:         cold,
-		ColdIndex:    coldIdx,
-		Clock:        clk,
-		RecordType:   DefaultQueueRecordType,
-		Term:           queueConformTerm,
-		CommitTracking: true,
-		MaxKHot:        4,
-		MinKHot:        1,
+		ShardID:                queueConformShardID,
+		VShard:                 queueConformVShard,
+		WAL:                    w,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
+		Clock:                  clk,
+		RecordType:             DefaultQueueRecordType,
+		Term:                   queueConformTerm,
+		CommitTracking:         true,
+		MaxKHot:                4,
+		MinKHot:                1,
 		MaxParkTTLMS:           5000,
 		PoisonOnFree:           true,
 		DisableShallowColdFIFO: true,
@@ -1081,14 +1081,14 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	h.coldIdx = coldIdx
 
 	sh, err := OpenShard(ctx, ShardOptions{
-		ShardID:      queueConformShardID,
-		VShard:       queueConformVShard,
-		WAL:          w,
-		Cold:         cold,
-		ColdIndex:    coldIdx,
-		Clock:        h.clk,
-		RecordType:   DefaultQueueRecordType,
-		Term:         queueConformTerm,
+		ShardID:                queueConformShardID,
+		VShard:                 queueConformVShard,
+		WAL:                    w,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
+		Clock:                  h.clk,
+		RecordType:             DefaultQueueRecordType,
+		Term:                   queueConformTerm,
 		StartFenced:            true,
 		CommitTracking:         true,
 		MaxKHot:                4,
@@ -1567,12 +1567,12 @@ func TestQueuePipelineConform(t *testing.T) {
 			t.Fatalf("open receiver cold index: %v", err)
 		}
 		recvSh, err := OpenShard(ctx, ShardOptions{
-			ShardID:    queueConformShardID,
-			VShard:     queueConformVShard,
-			WAL:        recvWAL,
-			Cold:       recvCold,
-			ColdIndex:  recvColdIdx,
-			Clock:      h.clk,
+			ShardID:        queueConformShardID,
+			VShard:         queueConformVShard,
+			WAL:            recvWAL,
+			Cold:           recvCold,
+			ColdIndex:      recvColdIdx,
+			Clock:          h.clk,
 			RecordType:     DefaultQueueRecordType,
 			Term:           queueConformTerm,
 			CommitTracking: true,
@@ -1904,14 +1904,14 @@ func TestQueuePipelineConform(t *testing.T) {
 		// OpenShard detects coldHighLSN > walSt.DurableLSN, writes the durable install
 		// marker FIRST (QuarantineStep1), then wipes cold blocks & enters catchup (QuarantineStep2)!
 		sh, err := OpenShard(ctx, ShardOptions{
-			ShardID:      queueConformShardID,
-			VShard:       queueConformVShard,
-			WAL:          h.w,
-			Cold:         h.cold,
-			ColdIndex:    h.coldIdx,
-			Clock:        h.clk,
-			RecordType:   DefaultQueueRecordType,
-			Term:         queueConformTerm,
+			ShardID:                queueConformShardID,
+			VShard:                 queueConformVShard,
+			WAL:                    h.w,
+			Cold:                   h.cold,
+			ColdIndex:              h.coldIdx,
+			Clock:                  h.clk,
+			RecordType:             DefaultQueueRecordType,
+			Term:                   queueConformTerm,
 			StartFenced:            true,
 			CommitTracking:         true,
 			MaxKHot:                4,
@@ -2330,12 +2330,12 @@ func TestQueuePipelineConform(t *testing.T) {
 			t.Fatalf("open receiver cold index: %v", err)
 		}
 		recvSh, err := OpenShard(ctx, ShardOptions{
-			ShardID:    queueConformShardID,
-			VShard:     queueConformVShard,
-			WAL:        recvWAL,
-			Cold:       recvCold,
-			ColdIndex:  recvColdIdx,
-			Clock:      h.clk,
+			ShardID:        queueConformShardID,
+			VShard:         queueConformVShard,
+			WAL:            recvWAL,
+			Cold:           recvCold,
+			ColdIndex:      recvColdIdx,
+			Clock:          h.clk,
 			RecordType:     DefaultQueueRecordType,
 			Term:           queueConformTerm,
 			CommitTracking: true,
@@ -2924,23 +2924,23 @@ func newQPFollowerNode(
 		t.Fatalf("OpenPebbleColdIndex: %v", err)
 	}
 	sh, err := OpenShard(ctx, ShardOptions{
-		ShardID:       queueConformShardID,
-		VShard:        queueConformVShard,
-		WAL:           w,
-		Cold:          cold,
-		ColdIndex:     coldIdx,
-		Clock:         clk,
-		RecordType:    DefaultQueueRecordType,
-		Term:          queueConformTerm,
-		StartFenced:    startFenced,
-		CommitTracking: true,
-		DeferApply:     deferApply,
+		ShardID:                queueConformShardID,
+		VShard:                 queueConformVShard,
+		WAL:                    w,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
+		Clock:                  clk,
+		RecordType:             DefaultQueueRecordType,
+		Term:                   queueConformTerm,
+		StartFenced:            startFenced,
+		CommitTracking:         true,
+		DeferApply:             deferApply,
 		ArenaMaxBytes:          arenaMaxBytes,
 		MaxKHot:                4,
 		MinKHot:                1,
 		MaxParkTTLMS:           5000,
 		DisableShallowColdFIFO: true,
-		PoisonOnFree:  true,
+		PoisonOnFree:           true,
 	})
 	if err != nil {
 		_ = coldIdx.Close()
@@ -3412,7 +3412,7 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.advancePrimaryCommit(3)
 		h.observe("AdvanceCommit")
 
-		// Hold the background applier paused across the ErrArenaFull heartbeat
+		// keep the background applier paused across the ErrArenaFull heartbeat
 		// and FlushPendingReplicatedContext so we deterministically observe
 		// arenaFull=true before promotion drain (Scenario F3 below exercises
 		// unpaused asynchronous runApplier recovery).
@@ -3611,14 +3611,14 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 
 		// OpenShard on follower writes installMarker FIRST then quarantines cold + coldIdx!
 		fsh, err := OpenShard(ctx, ShardOptions{
-			ShardID:      queueConformShardID,
-			VShard:       queueConformVShard,
-			WAL:          h.fol.w,
-			Cold:         h.fol.cold,
-			ColdIndex:    h.fol.coldIdx,
-			Clock:        h.clk,
-			RecordType:   DefaultQueueRecordType,
-			Term:         queueConformTerm,
+			ShardID:                queueConformShardID,
+			VShard:                 queueConformVShard,
+			WAL:                    h.fol.w,
+			Cold:                   h.fol.cold,
+			ColdIndex:              h.fol.coldIdx,
+			Clock:                  h.clk,
+			RecordType:             DefaultQueueRecordType,
+			Term:                   queueConformTerm,
 			StartFenced:            true,
 			CommitTracking:         true,
 			DeferApply:             true,
@@ -4047,8 +4047,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle.cfg", 0)
 	})
 
-	t.Run("QueueApplyLifecycle_BugLifecycleHoldsColdGateWhileQuiescing", func(t *testing.T) {
-		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugLifecycleHoldsColdGateWhileQuiescing.cfg", 11)
+	t.Run("QueueApplyLifecycle_BugLifecycleLocksColdGateBeforeDrain", func(t *testing.T) {
+		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugLifecycleLocksColdGateBeforeDrain.cfg", 11)
 	})
 
 	t.Run("QueueCutIdentity_clean", func(t *testing.T) {

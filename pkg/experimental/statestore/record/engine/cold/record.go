@@ -726,7 +726,7 @@ func decodeManifestHeader(src []byte) (ManifestHeader, error) {
 	return h, nil
 }
 
-// parsedManifest holds the decoded contents of a RecManifest payload.
+// parsedManifest contains the decoded contents of a RecManifest payload.
 type parsedManifest struct {
 	RunID        ulid.ULID
 	Generation   uint32

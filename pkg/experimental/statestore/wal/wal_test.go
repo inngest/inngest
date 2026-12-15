@@ -237,7 +237,7 @@ func TestWALPrefixHashContinuityAndTermBarrier(t *testing.T) {
 		expectedRecs = append(expectedRecs, rec)
 	}
 
-	// Stage 5 records under T_wal=5s (not durable yet).
+	// stage exactly 5 records under T_wal=5s (not durable yet).
 	for i := 0; i < 5; i++ {
 		shard := uint32(i % 3)
 		payload := []byte(fmt.Sprintf("buffered-payload-%d", i))
@@ -535,7 +535,7 @@ func TestWALDelayGroupCommitAndLiveSetWALDelay(t *testing.T) {
 		t.Fatalf("WALDelay=%v, want 20ms", w.WALDelay())
 	}
 
-	// Stage 2 small records before T_wal expires.
+	// stage two small records before T_wal expires.
 	if _, err := w.Append(wal.Record{Type: wal.RecCreateRun, ShardID: 1, Term: 1, Payload: []byte("r1")}); err != nil {
 		t.Fatalf("Append 1: %v", err)
 	}
@@ -1780,7 +1780,7 @@ func TestWALAppendSyncBypassesDelay(t *testing.T) {
 		t.Fatalf("expected 0 I/O on empty Flush, got fdatasync=%d bytesWritten=%d", st.FdatasyncCount, st.BytesWritten)
 	}
 
-	// Stage 2 records under 10s WALDelay (not durable yet).
+	// stage two records under 10s WALDelay (not durable yet).
 	for i := 0; i < 2; i++ {
 		if _, err := w.Append(wal.Record{
 			Type:    wal.RecSaveStep,
@@ -3505,7 +3505,7 @@ func TestWALRecoveryRedirtiesPagesBeforeFdatasync(t *testing.T) {
 		fs := sim.NewSimFS(sim.NewRand(6102))
 		clk := sim.NewSimClock(time.Time{})
 
-		// Force rotation to create an empty segment 2 that holds only its
+		// force rotation to create an empty segment 2 that contains only its
 		// header and the shard states after it.
 		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false), wal.WithSegmentBytes(128))
 		if err != nil {
@@ -4777,7 +4777,7 @@ func TestWALSealActiveSegmentEnablesReclaim(t *testing.T) {
 		t.Fatalf("expected 0 segments on empty WAL, got %+v", st)
 	}
 
-	// Stage 3 small records under T_wal > 0 (so they are still pending!).
+	// stage three small records under T_wal > 0 (so they are still pending!).
 	for i := 1; i <= 3; i++ {
 		lsn, err := w.Append(wal.Record{
 			Type:    wal.RecSaveStep,
@@ -5442,7 +5442,7 @@ func TestWALTermRules(t *testing.T) {
 	})
 }
 
-// TestWALShardStateSurvivesReclaim seals and reclaims every segment that holds
+// TestWALShardStateSurvivesReclaim seals and reclaims every segment that contains
 // a shard's records.  The header of the segment that remains keeps each shard's
 // term, last LSN and prefix hash, so a reopen still knows the term floor.
 func TestWALShardStateSurvivesReclaim(t *testing.T) {
@@ -5775,7 +5775,7 @@ func TestWALRepeatedInitialSegmentENOSPCRecovers(t *testing.T) {
 		}
 
 		// Now only the empty active segment wal-00000002.seg (>= 76 bytes,
-		// holding 48B header + 28B shard state) remains with durable BaseLSN
+		// containing 48B header + 28B shard state) remains with durable BaseLSN
 		// and shard term floor; bit-rot on its header must fail closed and
 		// must not delete the file.
 		if gotSize := len(fs.DurableSnapshot()["wal-00000002.seg"]); gotSize < wal.SegmentHeaderSize+28 {
@@ -6073,7 +6073,7 @@ func TestWALForgetShardPersistenceAndRemount(t *testing.T) {
 			t.Fatalf("append s1 seg2: %v", err)
 		}
 
-		// Forget shards 2 and 3; Decision 2 preserves on-disk checkpoint (R) and
+		// forget shards 2 and 3; ForgetShard preserves on-disk checkpoint (R) and
 		// persisted committed (P) watermarks for shard 2 while marking it forgotten.
 		if err := w.ForgetShard(2); err != nil {
 			t.Fatalf("ForgetShard(2): %v", err)
@@ -6082,10 +6082,10 @@ func TestWALForgetShardPersistenceAndRemount(t *testing.T) {
 			t.Fatalf("ForgetShard(3): %v", err)
 		}
 		if got := w.Checkpoint(2); got != 3 {
-			t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 3 (Decision 2 preserves R)", got)
+			t.Fatalf("Checkpoint(2) after ForgetShard = %d, want 3 (ForgetShard preserves R)", got)
 		}
 		if got := w.CommittedLSN(2); got != 3 || w.PersistedCommittedLSN(2) != 3 {
-			t.Fatalf("committed(2) after ForgetShard = (%d, %d), want (3, 3) (Decision 2 preserves P)", got, w.PersistedCommittedLSN(2))
+			t.Fatalf("committed(2) after ForgetShard = (%d, %d), want (3, 3) (ForgetShard preserves P)", got, w.PersistedCommittedLSN(2))
 		}
 
 		// Repeating ForgetShard on an already-forgotten shard must be a zero-I/O no-op.
@@ -6943,7 +6943,7 @@ func TestWALForgetShardPreservesDiskPAndRAcrossRestartAndReclaim(t *testing.T) {
 		t.Fatalf("append s1 seg2: %v", err)
 	}
 
-	// Decision 2: ForgetShard must preserve on-disk R (Checkpoint) and P (PersistedCommittedLSN).
+	// ForgetShard must preserve on-disk R (Checkpoint) and P (PersistedCommittedLSN).
 	if err := w.ForgetShard(2); err != nil {
 		t.Fatalf("ForgetShard(2): %v", err)
 	}

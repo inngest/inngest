@@ -907,12 +907,12 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 		}
 	}
 
-	// --- phase 1: runs 0 to 11 with faults, no failover ---
+	// --- runs 0 to 11 with faults, no failover ---
 	enqueueStarts(0, 12)
 	require.NoError(t, drain(0, 12, randv2.New(randv2.NewPCG(seed, 1))))
-	parity("after_wave_0")
+	parity("after_batch_0")
 
-	// --- phase 2: probe runs, in-flight load, primary kill during a backlog ---
+	// --- probe runs, in-flight load, primary kill during a backlog ---
 	type probeRun struct {
 		gid      [16]byte
 		startTok uint64
@@ -1216,7 +1216,7 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 		return true
 	})
 
-	// --- phase 3: the killed node rejoins with a wiped disk ---
+	// --- the killed node rejoins with a wiped disk ---
 	fc.wipeAndRestartNode(fc.origPrimary)
 	queueTCPWaitUntil(t, 40*time.Second, "both queue shards back to 2 in-sync replicas", func() bool {
 		for _, sid := range shardIDs {
@@ -1239,10 +1239,10 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 	})
 	parity("after_failover")
 
-	// --- phase 4: runs 30 to 35 on the new primaries ---
+	// --- runs 30 to 35 on the new primaries ---
 	enqueueStarts(30, totalRuns)
 	require.NoError(t, drain(30, totalRuns, randv2.New(randv2.NewPCG(seed, 3))))
-	parity("after_wave_2")
+	parity("after_batch_2")
 
 	// --- quiescence ---
 	resets := resetTr.Resets()

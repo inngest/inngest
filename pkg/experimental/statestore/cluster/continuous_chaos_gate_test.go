@@ -119,7 +119,7 @@ type runIdemChaosCluster struct {
 	nodeCancels map[string]context.CancelFunc
 	bootSeq     map[string]int
 
-	// Catchup RPC telemetry and optional Phase-2 chunk pacing so continuous
+	// Catchup RPC telemetry and optional snapshot chunk pacing so continuous
 	// writes deterministically overlap every catchup phase.
 	catchupStarts       atomic.Int64
 	catchupStartRejects atomic.Int64
@@ -289,31 +289,31 @@ func (c *runIdemChaosCluster) pickLiveNode() *cluster.Node {
 func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterval time.Duration) error {
 	disk := c.disks[id]
 	ncfg := cluster.NodeConfig{
-		NodeID:               id,
-		Addr:                 c.addrs[id],
-		AZ:                   c.azs[id],
-		BootID:               bootID,
-		Voter:                true,
-		RF:                   3,
-		Clock:                c.clk,
-		Coordinator:          &gatePartitionableCoord{inner: c.coord, nodeID: id, partitioned: c.nodePart[id]},
-		Controller:           c.ctrl,
-		Transport:            c.mt.Client(c.addrs[id]),
-		WALFS:                disk.walFS,
-		ShardFSFactory:       disk.shardFactory(),
-		WALSegmentBytes:      32 << 10,
-		DisableLZ4WAL:        true,
-		ReportInterval:       reportInterval,
-		AckTimeout:           250 * time.Millisecond,
-		KeyTTL:               24 * time.Hour,
+		NodeID:                  id,
+		Addr:                    c.addrs[id],
+		AZ:                      c.azs[id],
+		BootID:                  bootID,
+		Voter:                   true,
+		RF:                      3,
+		Clock:                   c.clk,
+		Coordinator:             &gatePartitionableCoord{inner: c.coord, nodeID: id, partitioned: c.nodePart[id]},
+		Controller:              c.ctrl,
+		Transport:               c.mt.Client(c.addrs[id]),
+		WALFS:                   disk.walFS,
+		ShardFSFactory:          disk.shardFactory(),
+		WALSegmentBytes:         32 << 10,
+		DisableLZ4WAL:           true,
+		ReportInterval:          reportInterval,
+		AckTimeout:              250 * time.Millisecond,
+		KeyTTL:                  24 * time.Hour,
 		IdemPebbleCacheBytes:    32 << 20,
 		IdemPebbleMemTableBytes: 2 << 20,
 		IdemMinBlockCacheBytes:  8 << 20,
-		IdemPebbleFS:         disk.currentIdemFS(),
-		RunMaxRuns:           8192,
-		RunArenaBytes:        8 << 20,
-		RunFlushAge:          100 * time.Millisecond,
-		RunMaintInterval:     50 * time.Millisecond,
+		IdemPebbleFS:            disk.currentIdemFS(),
+		RunMaxRuns:              8192,
+		RunArenaBytes:           8 << 20,
+		RunFlushAge:             100 * time.Millisecond,
+		RunMaintInterval:        50 * time.Millisecond,
 		EngineOpts: []engine.Option{
 			engine.WithMaxOverflowBytes(32 << 20),
 		},
@@ -1002,7 +1002,7 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 // linearizability, zero catchup livelock storms, and shared WAL reclamation
 // across all four shard kinds (run, idem, kv, queue) while a constant-rate
 // continuous writer runs concurrently through primary crash/failover, follower
-// disk wipe + full 3-phase snapshot catchup, and follower network partition +
+// disk wipe + full snapshot catchup, and follower network partition +
 // rejoin catchup under fault-amplifying tail limits.
 func TestGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	for _, f := range allGateEngineFactories() {
@@ -1045,7 +1045,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	writer := newContinuousRunIdemWriter(t, cl, seed, &inFaultWindow, &inCatchupWindow)
 
 	// Seed 36 initial runs with 12 KiB events + 4 KiB steps and flush them to
-	// cold blocks + Pebble SSTs so Phase 2 full snapshot catchup copies real
+	// cold blocks + Pebble SSTs so full snapshot catchup copies real
 	// multi-chunk cold and Pebble files.
 	seedCount := 36
 	if testing.Short() {
@@ -1153,7 +1153,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	}
 
 	// -------------------------------------------------------------------------
-	// Fault 2: Follower disk wipe + full 3-phase snapshot catchup under continuous writes
+	// fault 2: Follower disk wipe + full snapshot catchup under continuous writes
 	// -------------------------------------------------------------------------
 	wipeNode := pickPureFollower("")
 	{
@@ -1176,7 +1176,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		})
 
 		// Flush dirty runs & reclaim WAL on surviving nodes so wiped follower
-		// MUST execute full 3-phase chunked snapshot catchup on both shards.
+		// MUST execute full chunked snapshot catchup on both shards.
 		flushAndReclaimSurviving()
 		cl.wipeNodeDisk(wipeNode)
 
@@ -1186,7 +1186,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		writesBefore := writer.writesDuringCatchup.Load()
 
 		// Pace chunk transfers slightly (~25ms for up to 24 chunks) while keeping
-		// Stream 0 live batches unthrottled so Phase 1, Phase 2, Phase 3 replay,
+		// stream 0 live batches unthrottled so snapshot transfer, WAL replay,
 		// and RegisterExpanding genuinely overlap > 200 continuous writes under
 		// CatchupLiveBufSize=16 and TailMaxRecords=128.
 		cl.chunkDelayBudget.Store(24)
@@ -1194,7 +1194,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		inCatchupWindow.Store(true)
 
 		cl.restartNode(wipeNode)
-		cl.waitAllOpenAndInSync(15*time.Second, 3, "wiped follower completes full 3-phase catchup and rejoins RF=3")
+		cl.waitAllOpenAndInSync(15*time.Second, 3, "wiped follower completes full catchup and rejoins RF=3")
 
 		inCatchupWindow.Store(false)
 		cl.chunkDelayNS.Store(0)
@@ -1206,7 +1206,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		t.Logf("Fault 2 (follower wipe=%s): catchupWrites=%d catchupStarts=%d chunks=%d doneRejects=%d",
 			wipeNode, wipeCatchupWrites, wipeCatchupStarts, wipeChunks, cl.catchupDoneRejects.Load()-doneRejectsBefore)
 
-		require.Positive(t, wipeChunks, "wiped follower must transfer real snapshot chunks during Phase 2")
+		require.Positive(t, wipeChunks, "wiped follower must transfer real snapshot chunks during snapshot transfer")
 		require.Equal(t, doneRejectsBefore, cl.catchupDoneRejects.Load(),
 			"Fault 2 full catchup must have zero CatchupDone rejections")
 		require.Equal(t, int64(2), wipeCatchupStarts,
@@ -1326,7 +1326,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	require.Positive(t, writer.readOps.Load(), "expected concurrent LoadExecutionState reads")
 
 	// -------------------------------------------------------------------------
-	// Phase 4: Verify shared node WAL reclamation advances cleanly after catchup
+	// verify shared node WAL reclamation advances cleanly after catchup
 	// -------------------------------------------------------------------------
 	// Wait for all 3 replicas to converge on both Run and Idem shards.
 	waitUntil(t, 8*time.Second, "all replicas converge before WAL reclamation", func() bool {
@@ -1397,7 +1397,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 
 	// Transfer primary of BOTH Run and Idem shards to the wiped-and-caught-up
 	// follower so final 100% linearizability + GlobalKey dedup verification
-	// reads directly from the node that executed full 3-phase catchup under load!
+	// reads directly from the node that executed full catchup under load!
 	for _, sid := range []uint32{runShardID, idemShardID} {
 		sr, ok := cl.coord.Table().Shard(sid)
 		require.True(t, ok)

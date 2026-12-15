@@ -36,7 +36,7 @@ func (o *emptyPointerHookObserver) OnPointerEmpty(ptr queue.PointerKey) {
 }
 
 // spillSingleHotItemUnderColdGateLocked moves one hot item from ps.hw into
-// ColdQueueStore + ColdIndex and bumps coldSpillSeq while the caller holds
+// ColdQueueStore + ColdIndex and bumps coldSpillSeq while the caller owns
 // tbl.coldGateMu (off tbl.cmu).
 func spillSingleHotItemUnderColdGateLocked(
 	t *testing.T,
@@ -212,7 +212,7 @@ func TestCheckpoint_PartialApplyDefersCapture(t *testing.T) {
 	tbl.SetPersistedCommitLSN(claimLSN)
 
 	// Helper goroutine pauses Apply(3) mid-retry after claim 0 mutates DRAM:
-	// it spills item1 while holding reclaimMu -> coldGateMu, lets Apply(3) hit
+	// it spills item1 while locking reclaimMu -> coldGateMu, lets Apply(3) hit
 	// errApplyColdCacheStale and block on coldGateMu, verifies mid-retry
 	// checkpointCutUnderColdGateLocked defers capture, then injects a transient
 	// GetItem error before releasing coldGateMu so Apply(3) re-attaches with resumeIdx=1.
@@ -406,7 +406,7 @@ func TestCheckpoint_LifecycleQuiesceApplyRetryNoDeadlock(t *testing.T) {
 			go func() {
 				defer close(coordinatorDone)
 				<-triggerSpillCh
-				// Hold ONLY coldGateMu (not reclaimMu) so RestoreFromCheckpoint
+				// lock only coldGateMu (not reclaimMu) so RestoreFromCheckpoint
 				// enters reclaimMu and reaches quiesce under cmu while Apply(3)
 				// is blocked waiting to acquire coldGateMu.
 				tbl.coldGateMu.Lock()
@@ -1536,7 +1536,7 @@ func TestClose_RacesWithSpillAndCheckpointAndMaintainCold(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, wrote)
 
-		// Mark pointer dirty while holding coldGateMu so MaintainCold would drop
+		// mark pointer dirty with coldGateMu locked so MaintainCold would drop
 		// live FIFO data if it ran after Close cleared ptrReg.
 		st := tbl.stripeOf(ptr)
 		st.mu.Lock()
@@ -1606,8 +1606,8 @@ func TestColdIndex_ScrubPrunesSupersededCutBindings(t *testing.T) {
 	ctx := context.Background()
 
 	type idxCase struct {
-		name   string
-		open   func(t *testing.T) (idx ColdIndex, reopen func() ColdIndex, newDest func() ColdIndex)
+		name string
+		open func(t *testing.T) (idx ColdIndex, reopen func() ColdIndex, newDest func() ColdIndex)
 	}
 
 	cases := []idxCase{

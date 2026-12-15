@@ -2142,8 +2142,8 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 		hasCursorEp = false
 
 		sawValidInRange := false
-		hasHoldingDel := false
-		var holdingDelEp uint64
+		hasRetainedDelete := false
+		var retainedDeleteEpoch uint64
 		var olderDeletes []uint64
 		stoppedMidGroup := false
 
@@ -2165,12 +2165,12 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 			} else {
 				sawValidInRange = true
 				if v.deleted {
-					hasHoldingDel = true
-					holdingDelEp = v.epoch
+					hasRetainedDelete = true
+					retainedDeleteEpoch = v.epoch
 				}
 			}
 
-			// Mid-group bounded stop: retain holdingDelEp if older versions remain.
+			// Mid-group bounded stop: retain retainedDeleteEpoch if older versions remain.
 			if stats.Scanned >= maxKeys && len(olderDeletes) > 0 {
 				if vIt.Next() {
 					o.deleteEpochs(k, olderDeletes)
@@ -2183,9 +2183,9 @@ func scrubMemOrderedMVCCPhase[K comparable, V any](
 			hasVer = vIt.Next()
 		}
 
-		// Group complete: delete olderDeletes AND holdingDelEp together.
-		if hasHoldingDel {
-			olderDeletes = append(olderDeletes, holdingDelEp)
+		// Group complete: delete olderDeletes AND retainedDeleteEpoch together.
+		if hasRetainedDelete {
+			olderDeletes = append(olderDeletes, retainedDeleteEpoch)
 		}
 		removedEntireKey := false
 		if len(olderDeletes) > 0 {

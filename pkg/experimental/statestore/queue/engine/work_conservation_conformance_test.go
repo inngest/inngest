@@ -840,7 +840,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		defer h.close()
 
 		h.observe(ctx, "") // Init
-		it1 := h.registerItem(1, "p0-1-item")
+		it1 := h.registerItem(1, "stale-item")
 		if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: h.ptr,
 			ItemID:  it1.id,
@@ -944,7 +944,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		h := newWCReplicaHarness(t, 8202, 0)
 		defer h.close()
 
-		it1 := h.registerItem(1, "p0-2-item")
+		it1 := h.registerItem(1, "delete-item")
 		if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: h.ptr,
 			ItemID:  it1.id,
@@ -1047,7 +1047,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				defer h.close()
 
 				h.observe(ctx, "") // Init
-				it1 := h.registerItem(1, "p0-3-trace-item")
+				it1 := h.registerItem(1, "refill-trace-item")
 				if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 					Pointer: h.ptr,
 					ItemID:  it1.id,
@@ -1104,7 +1104,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				for i := 0; i < batchN; i++ {
 					resp, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 						Pointer: h.ptr,
-						ItemID:  []byte(fmt.Sprintf("p0-3a-%d-%d", iter, i)),
+						ItemID:  []byte(fmt.Sprintf("remove-%d-%d", iter, i)),
 						GroupID: makeGroupIDWithTS(h.clk.NowMS(), uint64(i+1)),
 						AtMS:    h.atMSForSpec(0),
 						Payload: bigPayload,
@@ -1193,7 +1193,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				for i := 0; i < batchN; i++ {
 					resp, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 						Pointer: h.ptr,
-						ItemID:  []byte(fmt.Sprintf("p0-3b-%d-%d", iter, i)),
+						ItemID:  []byte(fmt.Sprintf("reschedule-%d-%d", iter, i)),
 						GroupID: makeGroupIDWithTS(h.clk.NowMS(), uint64(i+1)),
 						AtMS:    h.atMSForSpec(0),
 						Payload: wcPayloadForVer(1),
@@ -1282,7 +1282,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		h := newWCReplicaHarness(t, 8504, 0)
 		defer h.close()
 
-		it1 := h.registerItem(1, "p0-4-item")
+		it1 := h.registerItem(1, "paused-item")
 		if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: h.ptr,
 			ItemID:  it1.id,
@@ -1324,7 +1324,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 
 		// Enqueue item 1 (fills 100% of arena), spill to Cold, enqueue item 2
 		// (fills 100% of arena so AllocatedBytes == maxBytes).
-		it1 := h.registerItem(1, "p0-5-cold")
+		it1 := h.registerItem(1, "replace-cold")
 		if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: h.ptr,
 			ItemID:  it1.id,
@@ -1336,7 +1336,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		h.spillReplicaToCold(ctx, "L", 0)
 
-		it2 := h.registerItem(2, "p0-5-hot")
+		it2 := h.registerItem(2, "replace-hot")
 		if _, err := h.leader.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: h.ptr,
 			ItemID:  it2.id,

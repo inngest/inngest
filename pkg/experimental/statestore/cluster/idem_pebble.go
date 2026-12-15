@@ -889,7 +889,7 @@ func (s *IdemStore) persistCommitted(allowFenced bool, updateWALCheckpoint bool,
 
 	// Non-flushing background overlay drain or allowFenced snapshot flush:
 	// persist committed watermark in wal.ckpt via shard.Runtime BEFORE writing
-	// records into Pebble so Pebble never holds entries above wal.CommittedLSN.
+	// records into Pebble so Pebble never contains entries above wal.CommittedLSN.
 	if s.wal != nil {
 		if target := min(s.rt.AppliedLSN(), s.rt.CommittedLSN(), s.rt.DurableLSN()); target > s.rt.PersistedCommittedLSN() {
 			if err := s.rt.PersistCommit(target); err != nil {
@@ -920,7 +920,7 @@ func (s *IdemStore) persistCommitted(allowFenced bool, updateWALCheckpoint bool,
 
 // drainOverlayToPebbleReclaimLocked drains committed overlay entries through
 // upTo into Pebble, optionally flushes SSTs to disk (syncFlush), and evicts
-// drained entries from the stripe overlay. Caller must hold Runtime.reclaimMu.
+// drained entries from the stripe overlay.  the caller locks Runtime.reclaimMu.
 func (s *IdemStore) drainOverlayToPebbleReclaimLocked(upTo uint64, allowFenced bool, syncFlush bool) (uint64, error) {
 	p := s.pebble
 	if s.rt.Closed() {
@@ -1220,7 +1220,7 @@ func applyOverlayBatchToDB(
 }
 
 // deleteKeysFromPebbleStripeLocked removes expired overlay keys from Pebble
-// while the caller holds st.mu.Lock() so an expired shortened tombstone cannot
+// while the caller owns st.mu so an expired shortened tombstone cannot
 // uncover an older longer-lived claim in Pebble.
 func (p *idemPebbleBackend) deleteKeysFromPebbleStripeLocked(keys []idemMapKey) error {
 	if len(keys) == 0 {
@@ -1275,7 +1275,7 @@ type idemExpiryCand struct {
 
 // sweepPebbleExpired range-scans Pebble's [0x01][..cutoffMS] expiry index in
 // O(expired) time, bounded by maxKeys scanned candidates, maxDur wall-clock
-// budget, and ctx cancellation. Caller holds Runtime.reclaimMu.
+// budget, and ctx cancellation.  the caller owns Runtime.reclaimMu.
 func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxKeys int, maxDur time.Duration) (int, error) {
 	removed, _, err := s.sweepPebbleExpiredWithRemaining(ctx, cutoffMS, maxKeys, maxDur)
 	return removed, err
@@ -1284,7 +1284,7 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 // sweepPebbleExpiredWithRemaining performs the bounded expiry-index sweep and
 // reports hasRemaining=true whenever the scan observed an unexpired expiry-index
 // entry or stopped early on a budget or time cap, so callers can avoid an extra
-// primary-key iterator walk over newly written tombstones. Caller holds
+// primary-key iterator walk over newly written tombstones.  the caller owns
 // Runtime.reclaimMu.
 func (s *IdemStore) sweepPebbleExpiredWithRemaining(ctx context.Context, cutoffMS int64, maxKeys int, maxDur time.Duration) (removed int, hasRemaining bool, err error) {
 	p := s.pebble
@@ -1550,7 +1550,7 @@ func (s *IdemStore) stagePebbleRestoreLocked(items []idemSnapItem, term, snapLSN
 }
 
 // wipeDiskSnapshotPebbleLocked handles WipeDiskSnapshot() when Pebble backend
-// is active. Caller holds Runtime.reclaimMu.
+// is active.  the caller owns Runtime.reclaimMu.
 func (s *IdemStore) wipeDiskSnapshotPebbleLocked(reopen bool) error {
 	p := s.pebble
 

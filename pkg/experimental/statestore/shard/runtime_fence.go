@@ -18,7 +18,7 @@ func (r *Runtime) FenceCh() <-chan struct{} {
 }
 
 // latchNeedsCatchupAndFenceLocked blocks writes until a snapshot restores the
-// shard.  the caller holds unfenceMu so a concurrent Unfence cannot reopen it.
+// shard.  the caller owns unfenceMu so a concurrent Unfence cannot reopen it.
 func (r *Runtime) latchNeedsCatchupAndFenceLocked() {
 	r.needsCatchup.Store(true)
 	if !r.fenced.Swap(true) {
@@ -181,7 +181,7 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 		wasOpenPrimary := !wasFollower && !r.fenced.Load()
 		floor := r.committedLSN.Load()
 		if r.allowPrimaryApplyBeforeCommit && (r.fenced.Load() || wasFollower) {
-			// a Path B write moves A to its own LSN.  a record above C from
+			// a pre-commit write moves A to its own LSN.  a record above C from
 			// replication or recovery is only in staging, so new writes wait
 			// until the applier puts it in memory.  without this, A passes the
 			// record and the applier never applies it.
@@ -415,7 +415,7 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 }
 
 // releaseWALForNeedsCatchupLocked keeps the WAL records until the install
-// marker is durable.  the caller holds reclaimMu and applyMu to exclude
+// marker is durable.  the caller owns reclaimMu and applyMu to exclude
 // snapshot installation.
 func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 	if r.closed.Load() || r.closing.Load() || !r.needsCatchup.Load() || !r.walRegistered.Load() {

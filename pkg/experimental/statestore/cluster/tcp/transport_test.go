@@ -926,7 +926,7 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 	// proxy so TCP send buffers and client writeCh (cap 8) fill completely.
 	blocker1Done := make(chan error, 1)
 	go func() {
-		_, _, err := cli.CallBulk(context.Background(), proxyAddr, 1, []byte("hold-1"))
+		_, _, err := cli.CallBulk(context.Background(), proxyAddr, 1, []byte("wait-1"))
 		blocker1Done <- err
 	}()
 	select {

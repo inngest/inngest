@@ -623,7 +623,7 @@ func TestKVCatchupFullSnapshotLargeLiveStreamExceedsOverlay(t *testing.T) {
 	require.NoError(t, follower.replica.ApplyTable(ctx, tbl))
 
 	// Run full catchup in background; once snapshot transfer begins, stream 20 x 1 MiB
-	// live writes on primary so all 20 land in catchup.wal for Phase 3 replay.
+	// live writes on primary so all 20 land in catchup.wal for replay.
 	catchupFS := sim.NewSimFS(sim.NewRand(777))
 	catchupErrCh := make(chan error, 1)
 	go func() {
@@ -646,7 +646,7 @@ func TestKVCatchupFullSnapshotLargeLiveStreamExceedsOverlay(t *testing.T) {
 		recordKVSetOnPrimary(t, ctx, primary.shard, makeKVTestKey("live", name), val)
 	}
 
-	// Release snapshot copy so Phase 3 replays all 20 MiB into the 4 MiB overlay.
+	// release snapshot copy so replays all 20 MiB into the 4 MiB overlay.
 	close(releaseChunk)
 
 	select {
@@ -753,7 +753,7 @@ func TestKVCatchupDeltaReplayExceedsOverlay(t *testing.T) {
 	require.NoError(t, n2.replica.ApplyTable(ctx, tbl))
 
 	// Seed follower directly with the matching base records (uncommitted so
-	// overlay holds them prior to delta catchup).
+	// overlay contains them prior to delta catchup).
 	require.NoError(t, n2.shard.ApplyReplicatedWithCommit(baseRecs, 0))
 	n2.replica.follower.SyncFromStore()
 	require.Equal(t, uint64(0), n2.shard.CommittedLSN())
@@ -862,7 +862,7 @@ func (e *slowApplyKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engi
 	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
 }
 
-func TestKVCatchupPhase3ReplayKeepalivePreventsStallTimeout(t *testing.T) {
+func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()
 	coord := NewMemCoordinator(clk)
@@ -871,7 +871,7 @@ func TestKVCatchupPhase3ReplayKeepalivePreventsStallTimeout(t *testing.T) {
 
 	const (
 		shardID              uint32 = 1
-		stallTimeout                = 80 * time.Millisecond // Phase 3 watchdog limit = 4 * 80ms = 320ms
+		stallTimeout                = 80 * time.Millisecond // replay watchdog limit = 4 * 80ms = 320ms
 		followerOverlayBytes int64  = 2 << 20               // 2 MiB tight overlay forces many drains
 		liveWriteCount              = 16
 		liveValueBytes              = 512 << 10             // 16 x 512 KiB = 8 MiB
@@ -1037,23 +1037,23 @@ func TestKVCatchupPhase3ReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		recordKVSetOnPrimary(t, ctx, n1.shard, makeKVTestKey("p3", name), val)
 	}
 
-	// Enable per-drain latency right before Phase 3 replay begins so multi-drain
+	// enable per-drain latency right before replay begins so multi-drain
 	// replay takes > 4 * CatchupStallTimeout (320ms).
 	slowBackend.delayEnabled.Store(true)
-	phase3Start := time.Now()
+	replayStart := time.Now()
 	close(releaseChunk)
 
 	select {
 	case err := <-catchupErrCh:
-		require.NoError(t, err, "active Phase 3 replay exceeding 4*CatchupStallTimeout must stay alive via progress keepalives")
+		require.NoError(t, err, "active replay exceeding 4*CatchupStallTimeout must stay alive via progress keepalives")
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for RunFullCatchup to finish")
 	}
-	phase3Elapsed := time.Since(phase3Start)
+	replayElapsed := time.Since(replayStart)
 	slowBackend.delayEnabled.Store(false)
 
-	require.Greater(t, phase3Elapsed, 4*stallTimeout, "expected Phase 3 replay duration (%v) to exceed 4*CatchupStallTimeout (%v)", phase3Elapsed, 4*stallTimeout)
-	require.GreaterOrEqual(t, slowBackend.applyCalls.Load(), int32(4), "expected multiple overlay drains during Phase 3 replay")
+	require.Greater(t, replayElapsed, 4*stallTimeout, "expected replay duration (%v) to exceed 4*CatchupStallTimeout (%v)", replayElapsed, 4*stallTimeout)
+	require.GreaterOrEqual(t, slowBackend.applyCalls.Load(), int32(4), "expected multiple overlay drains during replay")
 	require.GreaterOrEqual(t, keepalivesSeen.Load(), int32(2), "expected replay progress keepalives to refresh the primary watchdog")
 
 	primaryCommitted := n1.shard.CommittedLSN()

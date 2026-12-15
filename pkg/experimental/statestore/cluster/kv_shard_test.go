@@ -564,7 +564,7 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			require.Equal(t, uint64(3), safe)
 		})
 
-		t.Run("drops_pass_overlapping_reset_and_does_not_hold_applyMu", func(t *testing.T) {
+		t.Run("drops_pass_overlapping_reset_and_releases_applyMu", func(t *testing.T) {
 			h := newKVBackendHarness(t, kind, 42)
 			hookBackend := &flushHookBackend{KVSnapshotEngine: h.newBackend(t)}
 			f, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(43)), hookBackend, func(c *KVShardConfig) {
@@ -604,7 +604,7 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			hookBackend.mu.Unlock()
 
 			require.NoError(t, f.ReclaimWAL())
-			require.False(t, applyMuHeld, "ReclaimWAL must not hold applyMu during Engine.Flush")
+			require.False(t, applyMuHeld, "ReclaimWAL must release applyMu during Engine.Flush")
 			require.NoError(t, resetErr)
 
 			// Stale reclaim pass must NOT advance checkpoint past reset.
@@ -4457,7 +4457,7 @@ func TestKVShardTransientOpenErrorPreservesSurvivingPebbleData(t *testing.T) {
 		require.NoError(t, qErr)
 		require.Len(t, quarEntries, 1)
 
-		// Verify the quarantined Pebble DB still holds the surviving key.
+		// verify the quarantined Pebble DB still contains the surviving key.
 		qEng, qOpenErr := kvpebble.Open(kvpebble.Options{
 			Dir:           pfs.PathJoin(quarRoot, quarEntries[0]),
 			FS:            pfs,
@@ -4565,7 +4565,7 @@ func TestKVShardApplyReplicatedWithTruncateRespectsOverlayBudgetBeforeWAL(t *tes
 		require.Positive(t, oneCost)
 		require.NoError(t, probeEng.Close())
 
-		// Budget holds 6 records: 5 pre-filled + room for 1 more, NOT 2 more.
+		// Budget contains 6 records: 5 pre-filled + room for 1 more, NOT 2 more.
 		var pressureHits atomic.Int64
 		hf := newKVBackendHarness(t, kind, 9301)
 		f, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9300)), hf.newBackend(t), func(c *KVShardConfig) {
@@ -5354,11 +5354,8 @@ func TestKVShardCloseUnderPermanentPebbleAndWALFault(t *testing.T) {
 	})
 }
 
-// TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog is a regression test
-// for Bug B1: kvShardLog.Stage must serialize through rt.WithEngine so
-// PauseAndDrainOps (used by WipeForInstall/ResetFromSnapshot/Close) blocks and
-// drains every old-table Stage before swapping tables, and retiring the old
-// table log immediately rejects stale Stage calls without touching the WAL.
+// kvShardLog.Stage uses rt.WithEngine so PauseAndDrainOps can finish pending writes
+// before the table changes.  a retired table must reject writes before they reach the WAL.
 func TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -5438,10 +5435,7 @@ func TestKVShardStageRespectsPauseOpsAndRetiresOldTableLog(t *testing.T) {
 	require.Equal(t, uint64(0), staged, "stale table must never stage into replacement WAL")
 }
 
-// TestKVShardRejectedResetFromSnapshotPreservesHealthyEngine is a regression
-// test for Bug B2: calling ResetFromSnapshot when no install is active (or
-// when VerifyInstalledSnapshot is rejected) must NEVER close the healthy
-// active KV engine.
+// a rejected snapshot must leave the active KV engine open for reads.
 func TestKVShardRejectedResetFromSnapshotPreservesHealthyEngine(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -5483,10 +5477,8 @@ func TestKVShardRejectedResetFromSnapshotPreservesHealthyEngine(t *testing.T) {
 	require.Equal(t, []byte("alive"), got)
 }
 
-// TestKVShardFlushPendingReplicatedContextDoesNotReturnEarlyWhileApplyPaused is
-// a regression test for Bug B3: FlushPendingReplicatedContext must NEVER return
-// nil while AppliedLSN() < min(target, CommittedLSN()) (e.g. while Apply is
-// paused by PinSnapshot or PauseAndDrainApply).
+// FlushPendingReplicatedContext must wait for committed writes even when
+// PinSnapshot pauses apply.
 func TestKVShardFlushPendingReplicatedContextDoesNotReturnEarlyWhileApplyPaused(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -5588,7 +5580,6 @@ func (e *kvReadFaultEngine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, b
 	return e.Engine.Get(k)
 }
 
-// TestKVShardFatalStorageErrorsLatchHealth is a regression test for Bug B4 & P1 #16:
 //   - FlushForSnapshot fatal flush errors must latch UnhealthyError()
 //   - pebble.ErrCorruption on Get must classify as ClassFatalStorage and latch UnhealthyError()
 //   - wrapReadObservingEngine must preserve partial optional interfaces (e.g. ValueGetterWithMaxBytes
@@ -5849,7 +5840,7 @@ func TestKVShardCanceledWriteDoesNotStallTailOrSubsequentWrites(t *testing.T) {
 
 	// Cancel Writer 1's context after staging LSN 3 into the WAL, BEFORE Finish
 	// hands the record to the replication hook.
-	// Hold follower delivery while Writer 1 runs so Writer 1 deterministically
+	// pause follower delivery while Writer 1 runs so Writer 1 deterministically
 	// observes context.Canceled in WaitCommitted (rather than racing ahead of
 	// a fast local MemTransport ack), while still testing that LSN 3 reaches Tail.
 	gateMu.Lock()
@@ -6130,7 +6121,7 @@ func TestKVShardRunEngineFileSnapshotStoreContract(t *testing.T) {
 	unpin2()
 }
 
-// TestKVShardPebbleDecodeErrorLatchesUnhealthy verifies U20: on-disk kvpebble
+// TestKVShardPebbleDecodeErrorLatchesUnhealthy verifies on-disk kvpebble
 // decode/corruption errors (such as a malformed meta record) are classified as
 // shard.ClassFatalStorage and immediately latch KVShard.UnhealthyError().
 func TestKVShardPebbleDecodeErrorLatchesUnhealthy(t *testing.T) {
@@ -6152,10 +6143,10 @@ func TestKVShardPebbleDecodeErrorLatchesUnhealthy(t *testing.T) {
 	})
 	require.NoError(t, err)
 	sh1, err := OpenKVShard(KVShardConfig{
-		ShardID: 9301,
-		Clock:   clk,
+		ShardID:  9301,
+		Clock:    clk,
 		WALCoord: wc,
-		Backend: backend1,
+		Backend:  backend1,
 	})
 	require.NoError(t, err)
 

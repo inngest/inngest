@@ -227,11 +227,11 @@ type acceptCatchupStats struct {
 	// live keeps the follower and snapshot LSN of each accepted session,
 	// and the last LSN that its follower took from the live stream.
 	live map[acceptLiveKey]*acceptLiveSession
-	// phase3Starts counts the catchup replays that started while the slow
-	// replay fault was armed.  phase3Pending is the most records that the
+	// replayStarts counts the catchup replays that started while the slow
+	// replay fault was armed.  replayPending is the most records that the
 	// slow replay follower had to replay when one of them started.
-	phase3Starts  int
-	phase3Pending uint64
+	replayStarts  int
+	replayPending uint64
 	// closeGap is the most records that a primary wrote above the applied
 	// LSN of an accepted CatchupDone of the slow replay follower.  the
 	// primary Tail must still keep all of them to take the follower back
@@ -866,8 +866,8 @@ func (ac *acceptCluster) onCatchupPoint(point string) {
 	}
 	cs := ac.catchups
 	cs.mu.Lock()
-	cs.phase3Starts++
-	cs.phase3Pending = max(cs.phase3Pending, pending)
+	cs.replayStarts++
+	cs.replayPending = max(cs.replayPending, pending)
 	cs.mu.Unlock()
 	ac.hookMu.Lock()
 	if ac.replayDisk != nil {
@@ -1285,10 +1285,10 @@ func (ac *acceptCluster) replayPending() uint64 {
 	return most
 }
 
-func (ac *acceptCluster) catchupPhase3Starts() int {
+func (ac *acceptCluster) catchupReplayStarts() int {
 	ac.catchups.mu.Lock()
 	defer ac.catchups.mu.Unlock()
-	return ac.catchups.phase3Starts
+	return ac.catchups.replayStarts
 }
 
 // engineNeedsCatchup reports whether the run engine of shardID on node id
@@ -2253,7 +2253,7 @@ func (w *acceptWriter) checkBeforeDelete(r *acceptRun) {
 }
 
 // kvMismatch returns why a read of kv that found got does not match the
-// oracle, or "" when it matches.  the caller must not lock w.mu.
+// oracle, or "" when it matches.  the caller must not own w.mu.
 func (w *acceptWriter) kvMismatch(kv *acceptKV, found bool, got []byte) string {
 	w.mu.Lock()
 	acked, ackedOK, ackedAt, maybe, maybeDel := kv.acked, kv.ackedOK, kv.ackedAt, slices.Clone(kv.maybe), kv.maybeDeleted
@@ -3213,10 +3213,10 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 			ac.replaySlow = false
 			ac.replaySyncs = 0
 			ac.hookMu.Unlock()
-			starts := ac.catchupPhase3Starts()
+			starts := ac.catchupReplayStarts()
 			ac.restart(victim)
 			ac.waitSim("slow catchup replay: the follower starts its replay", ac.healBound(), func() bool {
-				return ac.catchupPhase3Starts() > starts
+				return ac.catchupReplayStarts() > starts
 			})
 			// the disk stays slow for one catchup stall timeout.  the victim
 			// starts a new catchup each time a session fails, so it replays
@@ -3540,7 +3540,7 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	kvFullDone, kvDeltaDone := cs.kvFullDone, cs.kvDeltaDone
 	maxBatch, batches := cs.maxLiveBatch, cs.liveBatches
 	doneRejected, startRejected := cs.doneRejected, cs.startRejected
-	phase3Starts, phase3Pending := cs.phase3Starts, cs.phase3Pending
+	replayStarts, replayPending := cs.replayStarts, cs.replayPending
 	closeGap, closeGapRejected, okWhileSlow := cs.closeGap, cs.closeGapRejected, cs.okWhileSlow
 	closeGapOverflow := cs.closeGapOverflow
 	defaultBuf := slices.Clone(cs.defaultBuf)
@@ -3557,7 +3557,7 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	t.Logf("seed %d: tailEvicted=%d tailByteBound=%d tailOverflowed=%d liveBatches=%d maxLiveBatch=%d walWritten=%d walAutoReclaimed=%d peakWAL=%d walCap=%d walPeakRatio=%.2f walSteadyRatio=%.2f d4WAL=%d newDiskWAL=%d d4Time=%s",
 		seed, evicted, ac.tailByteBound, overflowed, batches, maxBatch, written, autoReclaimed, ac.peakWALBytes, walCap, ac.walPeakRatio, ac.walSteadyRatio, d4WAL, newDiskWAL, d4Time)
 	t.Logf("seed %d: peak WAL %d bytes on %s", seed, ac.peakWALBytes, ac.peakWALAt)
-	t.Logf("seed %d: slow replay starts=%d pending=%d closeGap=%d closeGapRejected=%d closeGapOverflow=%d okWhileSlow=%d", seed, phase3Starts, phase3Pending, closeGap, closeGapRejected, closeGapOverflow, okWhileSlow)
+	t.Logf("seed %d: slow replay starts=%d pending=%d closeGap=%d closeGapRejected=%d closeGapOverflow=%d okWhileSlow=%d", seed, replayStarts, replayPending, closeGap, closeGapRejected, closeGapOverflow, okWhileSlow)
 	var kvPressureWakes, kvPersistCalls uint64
 	for _, n := range gc.nodes {
 		if n != nil {
@@ -3604,13 +3604,13 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	if !ac.softSeen.Load() {
 		t.Errorf("seed %d: reach: run index never reached the soft watermark", seed)
 	}
-	// The slow replay follower must enter Phase 3 with a real replay backlog
+	// the slow replay follower must enter replay with a real replay backlog
 	// above 2*acceptPreCloseRecords while its disk is slow; write pacing primary
 	// catchup pacing then intentionally bounds closeGap below the Tail window
 	// before CatchupDone rather than letting unpaced writes accumulate past
 	// acceptReplaySyncDelay/acceptOpInterval.
-	if minPending := max(uint64(acceptReplaySyncDelay/acceptOpInterval), 2*acceptPreCloseRecords+1); phase3Starts == 0 || phase3Pending < minPending {
-		t.Errorf("seed %d: reach: the slow replay follower started %d replays with peak pending %d records, want at least %d", seed, phase3Starts, phase3Pending, minPending)
+	if minPending := max(uint64(acceptReplaySyncDelay/acceptOpInterval), 2*acceptPreCloseRecords+1); replayStarts == 0 || replayPending < minPending {
+		t.Errorf("seed %d: reach: the slow replay follower started %d replays with peak pending %d records, want at least %d", seed, replayStarts, replayPending, minPending)
 	}
 	// a follower whose replay is slower than the writes must still finish a
 	// catchup while its disk stays slow.  a refusal after a subscriber

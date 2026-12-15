@@ -389,7 +389,7 @@ func BenchmarkColdDefragOneBlock(b *testing.B) {
 		deadBatch[i] = makeBenchColdRun(1, 512, 512, 2, 7168)
 	}
 
-	// Fill the current active block (already holding the 64 live runs) with 188
+	// fill the current active block (already containing the 64 live runs) with 188
 	// dead runs, seal it, and delete the dead runs so it sits at exact 1 MiB live (~25%).
 	prepareSparseSealedBlock := func() {
 		for i := 0; i < deadCount; i++ {

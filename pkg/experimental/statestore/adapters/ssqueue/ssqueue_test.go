@@ -884,7 +884,7 @@ func TestDurableCrashRecovery(t *testing.T) {
 	acctID, envID := uuid.New(), uuid.New()
 	fn1, fn2 := uuid.New(), uuid.New()
 
-	// Phase 1: open durable embedded shard, enqueue 8 items, checkpoint, enqueue
+	// open durable embedded shard, enqueue 8 items, checkpoint, enqueue
 	// 4 more WAL-only items, then close without processing any of them.
 	shard1, err := ssqueue.NewEmbedded(dir, ssqueue.WithName("durable-shard"))
 	require.NoError(t, err)
@@ -929,7 +929,7 @@ func TestDurableCrashRecovery(t *testing.T) {
 	}
 	require.NoError(t, shard1.Close())
 
-	// Phase 2: reopen in the same dir and run queueProcessor; all 12 items must
+	// reopen in the same dir and run queueProcessor; all 12 items must
 	// recover from 0x13 checkpoint + WAL replay and execute cleanly!
 	shard2, err := ssqueue.NewEmbedded(dir, ssqueue.WithName("durable-shard"))
 	require.NoError(t, err)
@@ -1920,7 +1920,7 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	require.Equal(t, uint32(42), vipStored.Pointer.BucketVer)
 	require.NoError(t, shard.DequeueByJobID(ctx, vipQI.ID))
 
-	// Phase 1: Free plan (4 buckets) — enqueue 20 distinct concurrency keys.
+	// Free plan (4 buckets) — enqueue 20 distinct concurrency keys.
 	const freeCount = 20
 	freeRawIDs := make([]string, freeCount)
 	freeItems := make([]queue.QueueItem, freeCount)
@@ -1947,7 +1947,7 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), parkedStats.ParkedCount)
 
-	// Phase 2a: Upgrade to $99 plan (16 buckets) and enqueue 4 distinct keys.
+	// upgrade to $99 plan (16 buckets) and enqueue 4 distinct keys.
 	tierBuckets.Store(16)
 	const proCount = 4
 	for i := range proCount {
@@ -1957,7 +1957,7 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	require.NoError(t, err)
 	require.LessOrEqual(t, proStats.PointerCount, freePtrCount+proCount)
 
-	// Phase 2b: Upgrade to Enterprise plan (2^21 = 2,097,152 buckets!) and enqueue 5 distinct keys.
+	// upgrade to Enterprise plan (2^21 = 2,097,152 buckets!) and enqueue 5 distinct keys.
 	tierBuckets.Store(1 << 21)
 	const entCount = 5
 	var lastEntItem queue.QueueItem
@@ -1981,7 +1981,7 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	require.NoError(t, err)
 	require.False(t, existsFree2)
 
-	// Phase 3: CapacityReleased called with an Enterprise-tier item MUST wake the
+	// CapacityReleased called with an Enterprise-tier item MUST wake the
 	// parked legacy Free-tier bucket immediately!
 	shard.CapacityReleased(ctx, lastEntItem)
 	unparkedStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)

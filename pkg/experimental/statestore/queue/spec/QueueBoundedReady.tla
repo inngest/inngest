@@ -32,7 +32,7 @@ VARIABLES
   hubSelectable,         \* SUBSET Ptrs: selectable entries in ReadyHub
   hubDeferred,           \* SUBSET Ptrs: deferred entries in ReadyHub
   rotationQueue,         \* Seq(Ptrs): bounded FIFO of entries in hubSelectable
-  dramOverflowed,        \* BOOLEAN: whether resident DRAM may hold pointers outside ReadyHub
+  dramOverflowed,        \* BOOLEAN: whether resident DRAM can contain pointers outside ReadyHub
   claimsSinceProbe,      \* 0..ProbeInterval
   dispatchesSinceRotate, \* 0..RotateDispatchInterval
   probeCursor,           \* 0..4 (last cold pointer scanned in rotation)
@@ -311,7 +311,7 @@ DeferredArriveAtCap ==
                  onReadyTried, probeSnapPtr, probeSnapSeq, probeSnapUsed,
                  waitRaceUsed, dramProbeRan, claimedCold, lostWake>>
 
-\* Incoming claimable entry p4 arrives while ReadyHub holds deferred entries.
+\* Incoming claimable entry p4 arrives while ReadyHub contains deferred entries.
 \* Clean hub evicts the latest-deadline deferred entry from hubDeferred (retaining it
 \* in authoritative tableDeferred) and admits p4 into hubSelectable;
 \* BugDeferredBlocksClaimable refuses to evict deferred entries and drops p4.
@@ -825,7 +825,7 @@ InvHubPerScopeCap ==
   \A s \in Scopes :
     Cardinality(ScopeEntries(hubSelectable, hubDeferred, s)) <= MaxEntriesPerScope
 
-\* When a claimable pointer arrives via OnReadyEvent against a hub holding
+\* When a claimable pointer arrives via OnReadyEvent against a hub containing
 \* deferred entries, deferred entries must never block its admission below
 \* EffectiveCap.
 InvClaimableNotBlockedByDeferred ==

@@ -351,21 +351,21 @@ func TestRunEngineResetFromColdSnapshotCanonicalN13Order(t *testing.T) {
 	require.True(t, exists)
 }
 
-type stage3HookFileStore struct {
+type snapshotTestHookFileStore struct {
 	sys.FileStore
 	onPread  func(name string)
 	onRemove func(name string) error
 }
 
-func (s *stage3HookFileStore) Open(name string) (sys.File, error) {
+func (s *snapshotTestHookFileStore) Open(name string) (sys.File, error) {
 	f, err := s.FileStore.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	return &stage3HookFile{File: f, name: name, store: s}, nil
+	return &snapshotTestHookFile{File: f, name: name, store: s}, nil
 }
 
-func (s *stage3HookFileStore) Remove(name string) error {
+func (s *snapshotTestHookFileStore) Remove(name string) error {
 	if s.onRemove != nil {
 		if err := s.onRemove(name); err != nil {
 			return err
@@ -374,13 +374,13 @@ func (s *stage3HookFileStore) Remove(name string) error {
 	return s.FileStore.Remove(name)
 }
 
-type stage3HookFile struct {
+type snapshotTestHookFile struct {
 	sys.File
 	name  string
-	store *stage3HookFileStore
+	store *snapshotTestHookFileStore
 }
 
-func (f *stage3HookFile) Pread(p []byte, off int64) (int, error) {
+func (f *snapshotTestHookFile) Pread(p []byte, off int64) (int, error) {
 	if f.store.onPread != nil {
 		f.store.onPread(f.name)
 	}
@@ -403,7 +403,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 			enteredPread := make(chan struct{})
 			releasePread := make(chan struct{})
 			var preadOnce sync.Once
-			coldFS := &stage3HookFileStore{
+			coldFS := &snapshotTestHookFileStore{
 				FileStore: baseColdFS,
 				onPread: func(fname string) {
 					if armPreadPause.Load() && strings.HasPrefix(fname, "blk-") {
@@ -442,9 +442,9 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 			require.NoError(t, err)
 			defer func() { _ = eng.Close() }()
 
-			// Wave 1: create and flush run 1 at snapLSN.
+			// create and flush run 1 at snapLSN.
 			run1 := makeFenceTestRunID(7401)
-			_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "wave1"))
+			_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "firstBatch"))
 			require.NoError(t, err)
 			_, err = engAppendItem(ctx, eng, run1, "s1", bytes.Repeat([]byte("A"), 512), 0)
 			require.NoError(t, err)
@@ -452,11 +452,11 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 			require.Greater(t, snapLSN, uint64(0))
 			require.NoError(t, eng.FlushDirtyForSnapshot(ctx, snapLSN, 0))
 
-			// Wave 2: write additional runs ABOVE snapLSN, flush them to cold, and seal
+			// write additional runs ABOVE snapLSN, flush them to cold, and seal
 			// the WAL segment so ReclaimWAL would advance past snapLSN+1 if unpinned!
 			for i := range 6 {
 				rid := makeFenceTestRunID(uint64(7410 + i))
-				_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(rid, "wave2"))
+				_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(rid, "secondBatch"))
 				require.NoError(t, err)
 				_, err = engAppendItem(ctx, eng, rid, "s2", bytes.Repeat([]byte("B"), 2048), 0)
 				require.NoError(t, err)
@@ -716,7 +716,7 @@ func TestRunEngineStep5RemoveInstallMarkerFailureRollsBackWatermarksAndIndex(t *
 	baseDstColdFS := sim.NewSimFS(sim.NewRand(7704))
 	var failMarkerRemove atomic.Bool
 	markerRemoveErr := errors.New("injected install marker remove error")
-	dstColdFS := &stage3HookFileStore{
+	dstColdFS := &snapshotTestHookFileStore{
 		FileStore: baseDstColdFS,
 		onRemove: func(name string) error {
 			if failMarkerRemove.Load() && name == installInProgressMarker {
@@ -884,9 +884,9 @@ func TestRunEngineWipeFastFailsStats(t *testing.T) {
 	require.NoError(t, <-wipeDone)
 }
 
-// stage3PauseRemoveFS wraps a sys.FileStore to pause inside Remove or SyncDir
+// snapshotTestPauseRemoveFS wraps a sys.FileStore to pause inside Remove or SyncDir
 // once armed, simulating slow disk I/O inside cold.Store.Wipe().
-type stage3PauseRemoveFS struct {
+type snapshotTestPauseRemoveFS struct {
 	sys.FileStore
 	armed   atomic.Bool
 	paused  chan struct{}
@@ -894,7 +894,7 @@ type stage3PauseRemoveFS struct {
 	once    sync.Once
 }
 
-func (f *stage3PauseRemoveFS) Remove(name string) error {
+func (f *snapshotTestPauseRemoveFS) Remove(name string) error {
 	if f.armed.Load() && strings.HasPrefix(name, "blk-") {
 		f.once.Do(func() {
 			close(f.paused)
@@ -904,7 +904,7 @@ func (f *stage3PauseRemoveFS) Remove(name string) error {
 	return f.FileStore.Remove(name)
 }
 
-// TestRunEngineInFlightReaderNeverWaitsOutColdWipe verifies U14: a reader that
+// TestRunEngineInFlightReaderNeverWaitsOutColdWipe verifies a reader that
 // already passed the pre-RLock wiping/snapshotInstalling check right before
 // WipeColdAndAuxForInstall started MUST NOT block waiting out slow disk
 // e.cold.Wipe(), because WipeColdAndAuxForInstall releases lifecycleMu.LockAll()
@@ -914,7 +914,7 @@ func TestRunEngineInFlightReaderNeverWaitsOutColdWipe(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7951))
 	baseColdFS := sim.NewSimFS(sim.NewRand(7952))
-	coldFS := &stage3PauseRemoveFS{
+	coldFS := &snapshotTestPauseRemoveFS{
 		FileStore: baseColdFS,
 		paused:    make(chan struct{}),
 		release:   make(chan struct{}),
@@ -992,7 +992,6 @@ func TestRunEngineInFlightReaderNeverWaitsOutColdWipe(t *testing.T) {
 	require.NoError(t, <-wipeDone)
 }
 
-// TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks verifies U15:
 // verifyColdSnapshotCutLocked rejects corrupt/truncated or unsealed cold block
 // files when snapLSN > 0 strictly before RecShardReset or marker removal.
 func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing.T) {

@@ -462,7 +462,7 @@ func (h *qsHarness) observe(action string) {
 				inCold = true
 			}
 		}
-		// DRAM groupJobTracker MUST hold Hot + L0 + InProg ONLY (zero cold items).
+		// DRAM groupJobTracker must track Hot + L0 + InProg ONLY (zero cold items).
 		if inCold && tracked {
 			h.t.Fatalf("DRAM tracker invariant violated: cold item %d is still in groupJobTracker", i+1)
 		}
@@ -1461,7 +1461,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 
 	// Scenario 7: Single-accounting-point cold cancel & O(1) CancelPointer.
 	// Verifies:
-	//   - DRAM tracker holds Hot + L0 + InProg only (zero cold items).
+	//   - DRAM tracker contains Hot + L0 + InProg only (zero cold items).
 	//   - CancelItem on a cold item does NOT decrement coldCount/BacklogSize
 	//     (stays an upper bound while the dead record sits in coldqueue).
 	//   - MaintainCold (TrimDeadHead) decrements coldCount/BacklogSize once,

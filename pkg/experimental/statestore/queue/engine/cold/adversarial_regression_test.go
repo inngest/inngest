@@ -861,7 +861,7 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 
 		const vshard VShardID = 1
 		ptr := PointerHashFromUint64(5002)
-		// Put staging-only items on LaneNormal, hold st.staging.popping = true via
+		// put staging-only items on LaneNormal, keep st.staging.popping = true via
 		// a PopFIFO callback, and verify DropPointerFIFO waits for popping to finish
 		// and cleanly drops staging before a subsequent FlushUpTo can materialize it.
 		it1 := makeTestItem(1, ptr, now+10, now+500, 1, 256)
@@ -966,7 +966,7 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 
 		const vshard VShardID = 1
 		ptr := PointerHashFromUint64(5003)
-		// Put a parked staging item on LaneNormal so PopFIFO holds LaneNormal's
+		// put a parked staging item on LaneNormal so PopFIFO keeps LaneNormal's
 		// st.staging.popping = true while DropPointerFIFO(dropAll) has already
 		// passed LanePriority and is blocked waiting on LaneNormal.
 		itNorm := makeTestItem(1, ptr, now+10, now+100, 1, 256)
@@ -1323,7 +1323,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 			// 10m before baseDay: inside L3 15m pre-cascade window, before L2 5m window.
 			preCascadeL3MS := baseDay - 10*60*1000
 			adv1, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
-				t.Fatalf("unexpected Phase 3 promotion during L3 pre-cascade: %d items", len(batch))
+				t.Fatalf("unexpected promotion during L3 pre-cascade: %d items", len(batch))
 				return nil
 			})
 			if err != nil {
@@ -1404,7 +1404,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 
 			// Call #2 on recovered store: cascades next 50 items (L3: 70->20, L2: 50->100).
 			if _, err := s2.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
-				t.Fatalf("unexpected Phase 3 promotion on call #2: %d items", len(batch))
+				t.Fatalf("unexpected promotion on call #2: %d items", len(batch))
 				return nil
 			}); err != nil {
 				t.Fatalf("AdvanceWheelWithStats #2: %v", err)
@@ -1415,7 +1415,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 
 			// Call #3 on recovered store: cascades remaining 20 items (L3: 20->0, L2: 100->120).
 			if _, err := s2.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
-				t.Fatalf("unexpected Phase 3 promotion on call #3: %d items", len(batch))
+				t.Fatalf("unexpected promotion on call #3: %d items", len(batch))
 				return nil
 			}); err != nil {
 				t.Fatalf("AdvanceWheelWithStats #3: %v", err)
@@ -1483,7 +1483,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 					t.Fatalf("L2->L1 MaxBytes cascade did not converge after %d calls", calls)
 				}
 				if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
-					t.Fatalf("unexpected Phase 3 promotion during L2 pre-cascade: %d items", len(batch))
+					t.Fatalf("unexpected promotion during L2 pre-cascade: %d items", len(batch))
 					return nil
 				}); err != nil {
 					t.Fatalf("AdvanceWheelWithStats call #%d: %v", calls, err)
@@ -1530,7 +1530,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 				}
 			}
 			if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
-				t.Fatalf("unexpected Phase 3 promotion for oversize item")
+				t.Fatalf("unexpected promotion for oversize item")
 				return nil
 			}); err != nil {
 				t.Fatalf("AdvanceWheelWithStats oversize #1: %v", err)
@@ -1539,7 +1539,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 				t.Fatalf("after oversize #1: L2=%d L1=%d, want 1/41", gotL2, gotL1)
 			}
 			if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
-				t.Fatalf("unexpected Phase 3 promotion for oversize item #2")
+				t.Fatalf("unexpected promotion for oversize item #2")
 				return nil
 			}); err != nil {
 				t.Fatalf("AdvanceWheelWithStats oversize #2: %v", err)
@@ -1567,7 +1567,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 		t.Run("RAMStagingSlab", func(t *testing.T) { runSub(t, false) })
 	})
 
-	t.Run("Phase1CascadeBudgetDoesNotStarvePhase3DueL1", func(t *testing.T) {
+	t.Run("CascadeBudgetDoesNotStarveDueL1", func(t *testing.T) {
 		s, _, clk := openMaintenanceTestStore(t, 4303, 1<<20)
 		defer s.Close()
 		now := clk.NowMS()
@@ -1604,8 +1604,8 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 		}
 
 		// Advance at baseDay - 10m with MaxItems=50:
-		// - Phase 1 (L3->L2) MUST hit CascadeBudget after 50 items (leaving 70 in L3, 50 in L2).
-		// - Phase 3 MUST STILL promote all 15 already-due L1 items without starvation!
+		// - L3 to L2 cascade MUST hit CascadeBudget after 50 items (leaving 70 in L3, 50 in L2).
+		// - the wheel must promote all 15 already-due L1 items without starvation!
 		var promotedL1 []ColdItem
 		adv, err := s.AdvanceWheelWithStats(ctx, vshard, baseDay-10*60*1000, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
 			promotedL1 = append(promotedL1, batch...)
@@ -1618,7 +1618,7 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 			t.Fatalf("after budgeted tick: L3=%d L2=%d, want 70/50", gotL3, gotL2)
 		}
 		if adv.Promoted != 15 {
-			t.Fatalf("Phase 3 starved by Phase 1 cascade budget: promoted=%d, want 15", adv.Promoted)
+			t.Fatalf("due items starved by L3 cascade budget: promoted=%d, want 15", adv.Promoted)
 		}
 		assertAllPromotedExact(t, promotedL1, l1Items)
 		if gotL1 := countWheelLevelItems(s, vshard, WheelLevelL1); gotL1 != 0 {

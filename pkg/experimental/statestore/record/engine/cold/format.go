@@ -527,7 +527,7 @@ type BlockTrailer struct {
 }
 
 // encodeFooterPages builds the contiguous FooterPageCount*PageSize buffer
-// holding all FooterEntries right before the 64-byte BlockTrailer at the end
+// containing all FooterEntries right before the 64-byte BlockTrailer at the end
 // of Page 1023.
 func encodeFooterPages(entries []FooterEntry, blockEpoch uint64, maxWriteSeq uint64) ([]byte, uint16) {
 	footerPages := footerPagesForEntries(len(entries))

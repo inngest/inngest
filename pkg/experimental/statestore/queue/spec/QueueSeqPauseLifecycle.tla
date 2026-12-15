@@ -905,7 +905,7 @@ InvEmptySeqPruned ==
   /\ (fOwner = "dram" /\ fHot = {} /\ fInProg = {} /\ fCold = {}) => FALSE
   /\ (fOwner = "none") => ~fSeq
 
-\* Invariant 3: Sequential exclusivity holds on both replicas.
+\* Invariant 3: Sequential exclusivity applies to both replicas.
 InvSequentialExclusivity ==
   /\ lSeq => Cardinality(lInProg) <= 1
   /\ fSeq => Cardinality(fInProg) <= 1

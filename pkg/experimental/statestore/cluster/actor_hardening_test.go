@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -95,7 +95,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 	_, err = extCreate(ctx, primNode.Engine(sid), makeClusterCreateState(id1, "conc-transfer-1"))
 	require.NoError(t, err)
 
-	// Hold the first transfer briefly inside FlushPeers by partitioning the
+	// pause the first transfer briefly inside FlushPeers by partitioning the
 	// follower while staging an unacked write, so the second concurrent
 	// transfer initiator deterministically hits ErrTransferInProgress.
 	mt.Partition(primNode.Addr(), folNode.Addr())
@@ -173,7 +173,7 @@ func TestConcurrentTransferInitiatorsNeverProduceDualServingPrimaries(t *testing
 }
 
 // TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite
-// verifies that a follower holding an acknowledged write W durably on disk
+// verifies that a follower storing an acknowledged write W durably on disk
 // whose local committedLSN still lags W never locally rolls back W when
 // deposed mid-promotion, so if re-elected it preserves W intact.
 func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *testing.T) {
@@ -236,7 +236,7 @@ func TestDeposedPromotingReplicaWithLaggingCommitDoesNotTruncateAckedWrite(t *te
 	_, err = extCreate(ctx, prim.eng, makeClusterCreateState(idW, "lagging-commit-acked-W"))
 	require.NoError(t, err)
 	require.Equal(t, lsnW, prim.eng.CommittedLSN())
-	require.Equal(t, lsnW, folB.eng.DurableLSN(), "folB must hold W durably on disk")
+	require.Equal(t, lsnW, folB.eng.DurableLSN(), "folB must store W durably on disk")
 	require.Equal(t, lsnW-1, folB.eng.CommittedLSN(), "folB must not know that W committed")
 
 	// Partition prim and folC from folB while folB's local CommittedLSN may lag lsnW.

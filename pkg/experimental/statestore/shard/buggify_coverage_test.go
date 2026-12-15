@@ -334,12 +334,8 @@ func collectShardBuggifyPointsStatic(t *testing.T, dir string) ([]string, []stri
 	return out, violations
 }
 
-// TestShardBuggifyCoverage enforces Plan 2.11:
-//  1. Static AST check across all non-test shard/*.go files verifying every
-//     emitTrace site has a preceding sim.BuggifyYield("shard....") in its own
-//     enclosing block/statement chain and collecting all "shard.*" point names.
-//  2. Dynamic seeded run across all shard.Runtime lifecycle operations
-//     asserting 100% of static "shard.*" Buggify points are hit.
+// TestShardBuggifyCoverage checks that each emitTrace call has a yield point.
+// the simulation must reach each point to exercise concurrent operations there.
 func TestShardBuggifyCoverage(t *testing.T) {
 	pkgDir := shardPkgDir(t)
 	expectedPoints, violations := collectShardBuggifyPointsStatic(t, pkgDir)

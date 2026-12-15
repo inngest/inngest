@@ -26,7 +26,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	mt := cluster.NewMemTransport(clk)
 
 	// Start with RF=2 on node-1 and node-2; we will add node-3 as a fresh RF+1
-	// replica that executes 3-phase catchup while node-1 serves concurrent writes.
+	// replica that executes catchup while node-1 serves concurrent writes.
 	n1 := newTestReplicaNode(t, "node-1", 9001, clk, coord, mt, testNodeOpts{shardID: 1})
 	defer n1.close()
 	n2 := newTestReplicaNode(t, "node-2", 9002, clk, coord, mt, testNodeOpts{shardID: 1})
@@ -124,7 +124,7 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 		t.Fatalf("freshFollower ApplyTable tblRF3: %v", err)
 	}
 
-	// Launch concurrent writes on primary while freshFollower executes 3-phase catchup!
+	// launch concurrent writes on primary while freshFollower executes catchup!
 	const concurrentRuns = 30
 	concurrentIDs := make([]statev2.ID, concurrentRuns)
 	var writeWG sync.WaitGroup

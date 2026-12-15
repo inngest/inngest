@@ -561,7 +561,7 @@ func TestColdPtrEvict_CancelRacingHydrationAndPostCancelEnqueueAcrossCrashCuts(t
 			require.Equal(t, int64(2), tbl.coldEvictedPtrCount.Load())
 			require.Equal(t, int64(4), tbl.Stats().ColdItemCount)
 
-			// Hold coldGateMu on a separate goroutine while applying CancelPointer(ptr)
+			// lock coldGateMu on a separate goroutine while applying CancelPointer(ptr)
 			// + BulkCancel(ptrBulk) + immediate post-BulkCancel Enqueue on evicted
 			// ptrBulk (creating a delta on ptrBulk!) so tryDrainPendingColdOps does
 			// NOT drain automatically yet (and without violating lockrank RuntimeApply
@@ -701,11 +701,11 @@ func TestColdPtrEvict_CancelRacingHydrationAndPostCancelEnqueueAcrossCrashCuts(t
 	}
 }
 
-// Verifies a scrub pass started at E1 while pointer P1 is DRAM-owned, paused
-// mid-pass while checkpoint E2 evicts P1 to Pebble (removing P1 from
-// t.ckptLiveColdPtrs@E2 while 'p'@E1 also lacks P1), then resumed to completion
+// verifies a scrub pass started at E1 while pointer pointer 1 is DRAM-owned, paused
+// mid-pass while checkpoint E2 evicts pointer 1 to Pebble (removing pointer 1 from
+// t.ckptLiveColdPtrs@E2 while 'p'@E1 also lacks pointer 1), then resumed to completion
 // on both PebbleColdIndex and MemColdIndex (zero MemColdIndex deadlock, zero
-// false deletion of P1's live 'i'/'g' keys, and canScrubPtrVersions trigger).
+// false deletion of pointer 1's live 'i'/'g' keys, and canScrubPtrVersions trigger).
 func TestColdPtrEvict_ScrubResumedAcrossCheckpointMovingOwnership(t *testing.T) {
 	ctx := context.Background()
 
@@ -765,7 +765,7 @@ func TestColdPtrEvict_ScrubResumedAcrossCheckpointMovingOwnership(t *testing.T) 
 			pDrop := makeTestPointerKey(1, 2, 3, 501, 1, 1, 2)
 			farAt := clk.NowMS() + time.Hour.Milliseconds()
 
-			// Hold pMove in DRAM during E1 by keeping eviction disabled temporarily,
+			// keep pMove in DRAM during E1 by keeping eviction disabled temporarily,
 			// while spilling both pMove and pDrop to Cold Wheel, then canceling pDrop
 			// so MaintainCold has unscrubbedDropLSN > 0 to start a scrub pass at E1!
 			tbl.coldPtrEvictionEnabled = false
@@ -1049,7 +1049,7 @@ func TestColdPtrEvict_LockAwareColdIndexIOAndMergedReads(t *testing.T) {
 	lockIdx.armed.Store(false)
 	require.Greater(t, lockIdx.calls.Load(), int64(0), "lockAssertingColdIndex must have observed ColdIndex calls")
 	lockIdx.mu.Lock()
-	require.Empty(t, lockIdx.errs, "ZERO ColdIndex calls may execute while holding Table.cmu or stripe.mu")
+	require.Empty(t, lockIdx.errs, "ZERO ColdIndex calls may execute with Table.cmu locked or stripe.mu")
 	lockIdx.mu.Unlock()
 }
 
@@ -1271,14 +1271,14 @@ func TestColdPtrEvict_MaintainColdDropClearanceSafety(t *testing.T) {
 // injectableColdIndex allows deterministic per-method fault injection in cold eviction tests.
 type injectableColdIndex struct {
 	ColdIndex
-	mu               sync.Mutex
-	failGetPtrMeta   int
-	failGetPtrMetaE  error
-	failMarkPtrDel   int
-	failMarkPtrDelE  error
-	failListPtr      int
-	failListPtrE     error
-	alwaysFailListE  error
+	mu              sync.Mutex
+	failGetPtrMeta  int
+	failGetPtrMetaE error
+	failMarkPtrDel  int
+	failMarkPtrDelE error
+	failListPtr     int
+	failListPtrE    error
+	alwaysFailListE error
 }
 
 func (f *injectableColdIndex) GetPointerMeta(l4 [16]byte, ph coldqueue.PointerHash, maxValid uint64, aborted []EpochRange) (ColdPointerMeta, bool, error) {

@@ -266,7 +266,7 @@ func (n *SimNet) HealAll() {
 			delete(n.stalled, k)
 		}
 	}
-	// Re-schedule flushed packets while holding n.mu so concurrent Send calls
+	// re-schedule flushed packets with n.mu locked so concurrent Send calls
 	// cannot overtake buffered packets and break per-stream FIFO order.
 	for _, pkt := range toFlush {
 		_ = n.sendLocked(pkt.from, pkt.to, pkt.streamID, pkt.msg)
@@ -319,7 +319,7 @@ func (n *SimNet) UnstallLink(from, to string) {
 	n.linkLocked(from, to).stalled = false
 	pkts := n.stalled[k]
 	delete(n.stalled, k)
-	// Re-schedule stalled packets while holding n.mu so concurrent Send calls
+	// re-schedule stalled packets with n.mu locked so concurrent Send calls
 	// cannot overtake buffered packets and break per-stream FIFO order.
 	for _, pkt := range pkts {
 		_ = n.sendLocked(pkt.from, pkt.to, pkt.streamID, pkt.msg)

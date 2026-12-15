@@ -100,7 +100,7 @@ func TestPowerLossSingleSurvivorElection(t *testing.T) {
 
 // TestPreBarrierRebootedPeerWithHigherDurableLSNWinsElection verifies that a
 // rebooted InSync member is preserved in PreBarrierInSync across an unconfirmed
-// election and wins a subsequent election when it holds a higher durable LSN.
+// election and wins a subsequent election when it has a higher durable LSN.
 func TestPreBarrierRebootedPeerWithHigherDurableLSNWinsElection(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))

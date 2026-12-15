@@ -243,7 +243,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 					return addErr
 				}
 				// apply committed records in batches so the overlay need
-				// not hold the entire WAL.
+				// not prevent WAL reclamation.
 				if rec.LSN <= initC && r.replayDrainBytes > 0 && staging.Bytes() >= r.replayDrainBytes {
 					staging.AdvanceCommit(rec.LSN)
 					r.advanceQuorumLSN(rec.LSN)

@@ -488,7 +488,7 @@ func TestGateDeposedPrimaryRejectsStaleReads(t *testing.T) {
 	require.ErrorIs(t, fencedReadErr, cluster.ErrNotPrimary)
 }
 
-// TestGateFullCatchupLiveWritesRestartIdempotency forces a full 3-phase
+// TestGateFullCatchupLiveWritesRestartIdempotency forces a full
 // snapshot catchup on a follower for both the run shard and the idempotency
 // shard while live Create writes run concurrently, waits for the follower to
 // rejoin InSync, crashes and restarts the caught-up node (PowerLossDropAll),
@@ -1269,11 +1269,11 @@ func TestPromotionDoesNotAdvanceStoreCommittedLSNBeforeBarrierCommits(t *testing
 		"store CommittedLSN must not advance to unconfirmed baseLSN before RecTermBarrier commits")
 }
 
-// TestExpandInSyncAmbiguousErrorsPreserveCommitHold verifies that ambiguous
+// TestExpandInSyncAmbiguousErrorsKeepCommitsPaused verifies that ambiguous
 // Propose(CmdExpandInSync) failures (ErrNotLeader, DeadlineExceeded, and
 // ErrEpochMismatch before the committed Table proves Epoch > attemptEpoch
-// without peerID) never clear the expand commit hold.
-func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
+// without peerID) never clear the expand commit pause.
+func TestExpandInSyncAmbiguousErrorsKeepCommitsPaused(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_762_340_000, 0))
 	coord := cluster.NewMemCoordinator(clk)
@@ -1447,7 +1447,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 			// (a) While CmdExpandInSync outcome is uncertain and n2 is partitioned,
 			// a new write on n1 MUST remain held (not commit without n2), AND
 			// an unrelated Epoch bump (CmdAddReplica of n3) MUST keep n2 in
-			// shard.Expanding and preserve the commit hold!
+			// shard.Expanding and preserve the commit pause!
 			localMT.Partition("n1:9000", n2.addr)
 			assertWriteHeld := func(keySuffix string) {
 				writeDone := make(chan error, 1)
@@ -1459,7 +1459,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				}()
 				require.Error(t, <-writeDone, "write %s must stay held on ambiguous %s instead of committing without expanding peer", keySuffix, tc.name)
 			}
-			assertWriteHeld("hold-before-epoch-bump-" + tc.name)
+			assertWriteHeld("wait-before-epoch-bump-" + tc.name)
 
 			srBeforeBump, _ := localCoord.Table().Shard(1)
 			require.Contains(t, srBeforeBump.Expanding, "n2")
@@ -1476,10 +1476,10 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 			require.Contains(t, srAfterBump.Expanding, "n2", "unrelated Epoch bump must keep n2 in shard.Expanding")
 			require.NotContains(t, srAfterBump.InSync, "n2")
 			require.NoError(t, n1Rep.ApplyTable(ctx, tblBumped))
-			assertWriteHeld("hold-after-epoch-bump-" + tc.name)
+			assertWriteHeld("wait-after-epoch-bump-" + tc.name)
 
 			// (b) CmdAbortExpand removes n2 from shard.Expanding WITHOUT adding n2
-			// to InSync, and releases the commit hold cleanly even while n2 is
+			// to InSync, and releases the commit pause cleanly even while n2 is
 			// still partitioned!
 			tblAborted, err := localCoord.Propose(ctx, cluster.Command{
 				Type:           cluster.CmdAbortExpand,
@@ -1496,7 +1496,7 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 			require.NotContains(t, srAborted.InSync, "n2", "CmdAbortExpand must not add n2 to InSync")
 			require.NoError(t, n1Rep.ApplyTable(ctx, tblAborted))
 
-			waitUntil(t, 2*time.Second, "commit hold releases after CmdAbortExpand while n2 remains partitioned", func() bool {
+			waitUntil(t, 2*time.Second, "commit pause releases after CmdAbortExpand while n2 remains partitioned", func() bool {
 				clk.Advance(20 * time.Millisecond)
 				return n1Rep.Replicator().CommittedLSN() >= n1Eng.DurableLSN()
 			})
@@ -2093,7 +2093,7 @@ func TestStaleTermAndEpochMessagesAreRejected(t *testing.T) {
 	require.Zero(t, dur)
 
 	// 1b. Follower rejects MsgReplBatch when f.term < batch.Term < f.lastTerm
-	// (e.g. follower's WAL already durably holds term 6 while membership term
+	// (e.g.  follower's WAL already durably contains term 6 while membership term
 	// is still 2, and a stale term-4 batch arrives).
 	walFS := sim.NewSimFS(sim.NewRand(8191))
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))

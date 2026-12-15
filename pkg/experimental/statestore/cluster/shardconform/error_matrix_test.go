@@ -29,67 +29,52 @@ type fatalProgress struct {
 	Apply, Checkpoint, Reclaim bool
 }
 
-// errorMatrixExpectedFailures records every cell of the Stage 1.8 12-cell error
-// class matrix (plus mid-batch and Queue 50-retry escalation checks) that fails
-// on current pre-runtime code, together with the exact typed violationCode and
-// plan stage that removes it. An entry that unexpectedly starts passing, fails
-// with an untyped/setup error, or fails with a different violationCode fails
-// the suite automatically via checkExpectation.
+// errorMatrixExpectedFailures lists storage faults each backend cannot inject.
+// checkExpectation rejects a different error or an unexpected success.
 var errorMatrixExpectedFailures = map[string]ExpectedFailure{
 	// --- Idempotency (idem-mem & idem-pebble): unsupported injection cells only ---
-	"errmatrix/idem-mem/Apply/Transient":                {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/Transient", Reason: "memory has no injectable storage operation on this path"},
-	"errmatrix/idem-mem/Apply/CallerValidation":         {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/CallerValidation", Reason: "memory has no injectable storage operation on this path"},
-	"errmatrix/idem-mem/Read/FatalStorage":              {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/FatalStorage", Reason: "memory has no injectable storage operation on this path"},
-	"errmatrix/idem-mem/Read/Transient":                 {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/Transient", Reason: "memory has no injectable storage operation on this path"},
-	"errmatrix/idem-mem/Read/CallerValidation":          {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/CallerValidation", Reason: "memory has no injectable storage operation on this path"},
-	"errmatrix/idem-pebble/Apply/CallerValidation":      {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Apply/CallerValidation", Reason: "no validation fault after stage"},
-	"errmatrix/idem-pebble/Checkpoint/Transient":        {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Checkpoint/Transient", Reason: "storage faults also halt this backend"},
-	"errmatrix/idem-pebble/Checkpoint/CallerValidation": {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Checkpoint/CallerValidation", Reason: "storage faults also halt this backend"},
-	"errmatrix/idem-pebble/Reclaim/Transient":           {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/Transient", Reason: "storage faults also halt this backend"},
-	"errmatrix/idem-pebble/Reclaim/CallerValidation":    {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/CallerValidation", Reason: "storage faults also halt this backend"},
+	"errmatrix/idem-mem/Apply/Transient":                {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/Transient", Reason: "memory has no injectable storage operation on this path"},
+	"errmatrix/idem-mem/Apply/CallerValidation":         {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Apply/CallerValidation", Reason: "memory has no injectable storage operation on this path"},
+	"errmatrix/idem-mem/Read/FatalStorage":              {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/FatalStorage", Reason: "memory has no injectable storage operation on this path"},
+	"errmatrix/idem-mem/Read/Transient":                 {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/Transient", Reason: "memory has no injectable storage operation on this path"},
+	"errmatrix/idem-mem/Read/CallerValidation":          {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-mem/Read/CallerValidation", Reason: "memory has no injectable storage operation on this path"},
+	"errmatrix/idem-pebble/Apply/CallerValidation":      {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Apply/CallerValidation", Reason: "no validation fault after stage"},
+	"errmatrix/idem-pebble/Checkpoint/Transient":        {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Checkpoint/Transient", Reason: "storage faults also halt this backend"},
+	"errmatrix/idem-pebble/Checkpoint/CallerValidation": {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Checkpoint/CallerValidation", Reason: "storage faults also halt this backend"},
+	"errmatrix/idem-pebble/Reclaim/Transient":           {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/Transient", Reason: "storage faults also halt this backend"},
+	"errmatrix/idem-pebble/Reclaim/CallerValidation":    {Scope: "idempotency", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/CallerValidation", Reason: "storage faults also halt this backend"},
 
 	// --- Run (record/engine.Engine): cells with no fault to inject ---
 	"errmatrix/run/Apply/CallerValidation": {
-		Stage:             "n/a",
+		Scope:             "run",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "run/Apply/CallerValidation",
 		Reason:            "a run primary checks caller input before the WAL append and applies the record when it stages it, so no apply step after the append reads caller input.  errmatrix/run/midbatch covers follower apply errors",
 	},
 	"errmatrix/run/Checkpoint/Transient": {
-		Stage:             "n/a",
+		Scope:             "run",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "run/Checkpoint/Transient",
 		Reason:            "a checkpoint writes the cold store, and every cold store write or sync error halts the cold store, so this path has no transient error",
 	},
 	"errmatrix/run/Checkpoint/CallerValidation": {
-		Stage:             "n/a",
+		Scope:             "run",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "run/Checkpoint/CallerValidation",
 		Reason:            "a checkpoint reads no caller input, so this path has no caller validation error",
 	},
 	"errmatrix/run/Reclaim/Transient": {
-		Stage:             "n/a",
+		Scope:             "run",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "run/Reclaim/Transient",
 		Reason:            "a reclaim writes the cold store and wal.ckpt, and every write or sync error on them halts the cold store or the WAL, so this path has no transient error",
 	},
 	"errmatrix/run/Reclaim/CallerValidation": {
-		Stage:             "n/a",
+		Scope:             "run",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "run/Reclaim/CallerValidation",
 		Reason:            "a reclaim reads no caller input, so this path has no caller validation error",
 	},
-}
-
-// fatalRetriedXfail is the expected failure for a "/no-retry" check that
-// fails because the engine sends a failed operation to storage again.
-func fatalRetriedXfail(stage, reason string) ExpectedFailure {
-	return ExpectedFailure{
-		Stage:             stage,
-		ExpectedCode:      ViolFatalRetried,
-		ExpectedSubstring: "more times after the first failure",
-		Reason:            reason,
-	}
 }
 
 var allFaultPaths = []FaultPath{
@@ -105,7 +90,7 @@ var allFaultClasses = []FaultClass{
 	FaultCallerValidation,
 }
 
-// TestExpectedFailureEnforcement verifies the strict typed Stage 1.2 / 1.8 guard:
+// TestExpectedFailureEnforcement verifies the strict typed guard:
 //   - Only a matching typed *contractViolation passes an xfailed ID.
 //   - An expected failure that starts passing MUST fail with UNEXPECTED PASS.
 //   - An unrelated/untyped error (e.g. fixture/setup error before fault injection)
@@ -114,13 +99,13 @@ var allFaultClasses = []FaultClass{
 func TestExpectedFailureEnforcement(t *testing.T) {
 	xfails := map[string]ExpectedFailure{
 		"demo/known-bug": {
-			Stage:             "Stage 2.6a",
+			Scope:             "error classification",
 			ExpectedCode:      ViolLatchClearedOnRetry,
 			ExpectedSubstring: "cleared by post-fatal",
 			Reason:            "synthetic xfail",
 		},
 		"demo/missing-code": {
-			Stage:  "Stage 2.6a",
+			Scope:  "error classification",
 			Reason: "misconfigured empty ExpectedCode",
 		},
 	}
@@ -179,7 +164,7 @@ func TestExpectedFailureEnforcement(t *testing.T) {
 	require.Empty(t, logMsg)
 }
 
-// TestErrorClassMatrix runs the Stage 1.8 12-cell error class matrix
+// TestErrorClassMatrix runs the 12-cell error class matrix
 // ({FatalStorage, Transient, CallerValidation} x {Apply, Read, Checkpoint, Reclaim})
 // across all 7 engine factories.
 func TestErrorClassMatrix(t *testing.T) {
@@ -806,8 +791,6 @@ func runQueueTransientEscalation(t *testing.T, ctx context.Context, factory Fact
 			"transient apply error escalated to fatal UnhealthyError after %d retries (bgSteps=%d)", hits, bgRetries)
 	}
 
-	// Once Stage 2.6a removes the 50-retry fatal escalation, verify we drove >50
-	// background retries with UnhealthyError()==nil and then recover cleanly when cleared.
 	require.Greater(t, bgRetries, 50, "must drive strictly >50 consecutive background transient retries without latching fatal")
 	// each clock step wakes the applier once.  more calls than
 	// maxAttemptsPerTick in a step means the applier retries with no backoff.
@@ -828,7 +811,7 @@ func runQueueTransientEscalation(t *testing.T, ctx context.Context, factory Fact
 	return nil
 }
 
-// TestMidBatchPartialApplyRetainsStaged verifies the Stage 1.8 mid-batch apply
+// TestMidBatchPartialApplyRetainsStaged verifies the mid-batch apply
 // contract: when a fault hits in the middle of a multi-record committed batch,
 // unapplied records remain staged, A stops before the failing record, and once
 // the transient fault clears, ALL 3 records (1, 2, AND 3) apply completely with
@@ -927,7 +910,7 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 			}
 
 			// Check health latch during transient mid-batch fault (KV latches
-			// lastApplyErr on any non-canceled apply error until Stage 2.6a).
+			// lastApplyErr on any non-canceled apply error).
 			uErr, hasHealth := h.UnhealthyError()
 			require.True(t, hasHealth)
 			midBatchXfailID := fmt.Sprintf("errmatrix/%s/midbatch-transient-no-latch", factory.Name)
@@ -992,7 +975,7 @@ func verifyQueueMidBatchForegroundOutcomes(t *testing.T, ctx context.Context, fa
 	// Spill a cold item so coldItemCount > 0 and every Enqueue apply hits ColdIndex.GetItem.
 	require.NoError(t, h.PrepareForReadFault(ctx, "midbatch-fg-cold-seed", "cold-payload"))
 
-	// Hold all 3 staged writes inside ReplicationHook until all 3 are staged in
+	// pause all 3 staged writes inside ReplicationHook until all 3 are staged in
 	// WAL + overlay, so they form one 3-record committed batch when released.
 	h.Store().EnableCommitTracking(true)
 	var (
@@ -1121,7 +1104,7 @@ func verifyQueueMidBatchForegroundOutcomes(t *testing.T, ctx context.Context, fa
 	require.Equal(t, 3, verifiedFG, "all 3 foreground mid-batch items must be present after recovery")
 }
 
-// verifyIdemMidBatchPartialApply verifies the Stage 1.8 mid-batch apply
+// verifyIdemMidBatchPartialApply verifies the mid-batch apply
 // contract on IdemStore (both idem-mem and idem-pebble): when a transient
 // apply fault hits on record 2 of a 3-record committed batch, record 1 applies
 // and publishes its foreground Claim outcome, A stops strictly at record 1,
@@ -1163,7 +1146,7 @@ func verifyIdemMidBatchPartialApply(t *testing.T, ctx context.Context, h *idemHa
 		make(chan fgRes, 1),
 	}
 
-	// Stage 3 distinct Claims sequentially into ReplicationHook so LSN order is
+	// stage three distinct Claims sequentially into ReplicationHook so LSN order is
 	// strictly keys[0] < keys[1] < keys[2] before commit is published.
 	var lsns [3]uint64
 	for i := range 3 {

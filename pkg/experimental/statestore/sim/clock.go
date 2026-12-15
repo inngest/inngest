@@ -144,7 +144,7 @@ func (c *SimClock) scheduleForNode(node *NodeClock, d time.Duration, fn func()) 
 }
 
 // takeAdvanceHooksLocked snapshots hooks and returns the time delta since the
-// last notification, advancing lastHookMonoNS. Caller must hold c.mu.
+// last notification, advancing lastHookMonoNS.  the caller locks c.mu.
 func (c *SimClock) takeAdvanceHooksLocked() (time.Duration, []func(time.Duration)) {
 	delta := c.monoNS - c.lastHookMonoNS
 	if delta <= 0 {
@@ -352,7 +352,7 @@ func (n *NodeClock) IsPaused() bool {
 
 // pauseUntilAt reports whether this node is paused at parentMonoNS and returns
 // the SimClock instant when the pause ends. Acquires only n.mu so SimClock may
-// safely call it while holding c.mu.
+// safely call it while using c.mu.
 func (n *NodeClock) pauseUntilAt(parentMonoNS int64) (int64, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

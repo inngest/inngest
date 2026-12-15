@@ -28,19 +28,19 @@ func TestRuntimeBroadcastNoWaiterZeroAllocs(t *testing.T) {
 	require.Zero(t, allocs, "broadcast with no waiter allocated %.1f times per call", allocs)
 }
 
-type s5aCaptureHook struct {
+type captureReplicationHook struct {
 	mu  sync.Mutex
 	rec wal.Record
 }
 
-func (h *s5aCaptureHook) OnMutation(_ context.Context, rec wal.Record) error {
+func (h *captureReplicationHook) OnMutation(_ context.Context, rec wal.Record) error {
 	h.mu.Lock()
 	h.rec = rec
 	h.mu.Unlock()
 	return nil
 }
 
-func (h *s5aCaptureHook) OnMutationWithLocalSync(_ context.Context, rec wal.Record, waitLocal func() error) error {
+func (h *captureReplicationHook) OnMutationWithLocalSync(_ context.Context, rec wal.Record, waitLocal func() error) error {
 	if err := waitLocal(); err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func TestRuntimeFinishOwnedPayloadNoCopy(t *testing.T) {
 		c.DisableBackgroundApplier = true
 		c.CommitTracking = false
 	})
-	hook := &s5aCaptureHook{}
+	hook := &captureReplicationHook{}
 	env.rt.SetReplicationHook(hook)
 
 	stageAndFinish := func(key string, withHook bool) (sent, staged []byte) {

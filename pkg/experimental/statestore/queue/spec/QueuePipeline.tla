@@ -23,7 +23,7 @@
  * (with NO ColdRefs; cold liveness is rebuilt from coldqueue block metadata +
  * tombstones/coldSuperseded), and a cold-only Pebble ColdIndex flushed before
  * 0x13 commit (with abortedEpochs on crash before 0x13 and PruneToCheckpoint on
- * recovery).  cold files never hold any record above persistedCommit.
+ * recovery).  cold files never store any record above persistedCommit.
  * backlogCount obeys the single-accounting-point invariant: canceling an
  * unpopped cold item does NOT decrement backlogCount until PopColdPublish
  * consumes/skips it; canceling an in-transit item decrements once and sets
@@ -107,21 +107,21 @@
  *   PersistCommit                     WAL.PersistCommittedLSN / wal.ckpt write
  *   SpillToCold                       ColdQueueStore.Spill (0x10-0x12 write,
  *                                     lastMutLSN <= persistedCommit)
- *   PopColdDetach                     ColdQueueStore.Pop phase 1: detach cold
+ *   PopColdDetach                     ColdQueueStore.Pop detach cold
  *                                     item into inTransit while retaining
  *                                     physical cold segment on disk
- *   PopColdPublish                    ColdQueueStore.Pop phase 2: publish
+ *   PopColdPublish                    ColdQueueStore.Pop publish
  *                                     inTransit item into dramHot or cleanly
  *                                     discard if concurrently canceled
  *   RetireColdBlock                   ColdQueueStore.RetireBlock: physically
  *                                     remove 0x10-0x12 segment ONLY after a
  *                                     durable 0x13 checkpoint supersedes it
- *   BeginCheckpointCut                Table.spillAndCheckpointUnlocked phase 1:
+ *   BeginCheckpointCut                Table.spillAndCheckpointUnlocked
  *                                     captures hot+cold snapshot cut at
  *                                     ckptCutLSN <= persistedCommit under cmu,
  *                                     pins live cold blocks against concurrent
  *                                     cancel/drop, and releases cmu
- *   FinishWriteCheckpoint             Table.spillAndCheckpointUnlocked phase 2:
+ *   FinishWriteCheckpoint             Table.spillAndCheckpointUnlocked
  *                                     commits durable 0x13 checkpoint at
  *                                     ckptCutLSN, updates cold block pins, and
  *                                     recycles superseded PendingRecycle blocks
@@ -756,7 +756,7 @@ RetireColdBlock ==
                  snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
                  fol, failoverCount, committedLog>>
 
-\* BeginCheckpointCut (phase 1 of rotating 0x13 v1 checkpoint): captures an
+\* BeginCheckpointCut (rotating 0x13 v1 checkpoint): captures an
 \* in-flight hot+cold snapshot cut at commitLSN (<= persistedCommit), pins live
 \* cold blocks against concurrent cancel/drop, releases Table.cmu, and flushes
 \* coldqueue + ColdIndex BEFORE WriteCheckpoint(0x13) commits (unless
@@ -796,7 +796,7 @@ BeginCheckpointCut ==
                  snapColdIdxCutID, mountedMixedCut, fol, failoverCount,
                  committedLog>>
 
-\* FinishWriteCheckpoint (phase 2 of rotating 0x13 v1 checkpoint): commits the
+\* FinishWriteCheckpoint (rotating 0x13 v1 checkpoint): commits the
 \* durable 0x13 checkpoint at ckptCutLSN, clears ckptCutActive, advances
 \* ColdIndex committed epoch (or drains deferred deletes when cold is empty),
 \* updates cold block pins, and optionally recycles a superseded PendingRecycle
@@ -855,7 +855,7 @@ FinishWriteCheckpoint ==
 -----------------------------------------------------------------------------
 \* WAL reclaim and catchup snapshot export.
 
-\* reclaim phase 1: capture durable checkpoint LSN (or erroneously commitLSN).
+\* reclaim capture durable checkpoint LSN (or erroneously commitLSN).
 StartReclaim ==
   /\ ~qReclaim.active /\ ~ckptCutActive /\ ~needsCatchup /\ ~mustCatchup /\ quarPhase = "none"
   /\ (~fenced \/ BugReclaimIgnoresFenceOrGen)
@@ -870,7 +870,7 @@ StartReclaim ==
                  snapBlockCutID, snapColdIdxCutID, mountedMixedCut,
                  fol, failoverCount, committedLog>>
 
-\* reclaim phase 2: re-check fence and reset generation before advancing walCkpt
+\* reclaim re-check fence and reset generation before advancing walCkpt
 \* (clamped by any live snapshot WAL pin unless BugMissingWALPin).
 FinishReclaim ==
   /\ qReclaim.active
@@ -1116,7 +1116,7 @@ CrashAndRecover ==
                         committedLog>>
 
 \* fault: WAL is externally lost or reset while coldDisk has durable files.
-\* in cluster follower mode, single-fault model requires the follower to hold
+\* in cluster follower mode, single-fault model requires the follower to store
 \* the committed prefix (so failover preserves committedLog).
 WALExternalLoss ==
   /\ quarPhase = "none" /\ ~mustCatchup /\ ~installMarker /\ installPhase = "none"
@@ -1765,7 +1765,7 @@ FollowerQuarantineStep2 ==
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
 \* PromoteFollower models PacificA failover (Replica.completePromotion): the old
-\* primary is fenced, the follower holds the committed prefix, commits any
+\* primary is fenced, the follower contains the committed prefix, commits any
 \* uncommitted follower WAL suffix (fol.commitLSN < Len(fol.wal)) via the term
 \* barrier, persists/flushes pending apply so appliedLSN = Len(fol.wal) before
 \* unfencing (unless BugPromoteWithoutFlushPending /
@@ -1905,7 +1905,7 @@ NoUncommittedClaim ==
       (wal[i].op = "Claim" /\ i > quorumCommit) =>
         Eval(wal, quorumCommit).status = "queued"
 
-\* 2. coldDisk (0x10-0x13) and snapshots never hold or report an LSN above
+\* 2. coldDisk (0x10-0x13) and snapshots never store or report an LSN above
 \*    persistedCommit, above coldDisk.maxLSN (for snapshots), or beyond WAL tip.
 NothingOutsideWALAbovePersistedCommit ==
   ~mustCatchup =>
@@ -2005,7 +2005,7 @@ ColdIndexMatchesCommittedCold ==
    /\ coldDisk.segHasItem /\ ~coldDisk.ckptPopped) =>
     coldDisk.idxState = "committed"
 
-\* 15. follower cold segments and 0x13 checkpoints never hold
+\* 15. follower cold segments and 0x13 checkpoints never store
 \*     an LSN above follower's OWN persistedCommit or above follower's WAL tip
 \*     (ColdHighLSN <= DurableLSN after recovery/quarantine).
 FollowerNothingOutsideWALAbovePersistedCommit ==

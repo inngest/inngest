@@ -14,7 +14,7 @@
  *   - ArenaConsume / ArenaRelease fluctuates available arena slots (0..2)
  *
  * ApplyCommitLease must execute all-or-nothing: it succeeds ONLY when P still
- * holds the matching lease token AND all successor pre-checks and arena
+ * uses the matching lease token AND all successor pre-checks and arena
  * pre-allocations (2 slots) succeed; otherwise it aborts with zero partial
  * state mutations and zero leaked arena slots.
  *

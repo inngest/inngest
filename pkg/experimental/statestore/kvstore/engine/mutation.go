@@ -61,7 +61,7 @@ type Mutation struct {
 	// ItemSeq is the arrival number of a list item.  OpPutListItem and
 	// OpDeleteListItem use it.
 	ItemSeq uint64
-	// ItemIDLen and ItemID hold the item identifier for OpPutListItem and
+	// ItemIDLen and ItemID store the item identifier for OpPutListItem and
 	// OpDeleteListItem.  zero length means an item without an ID index entry.
 	ItemIDLen uint8
 	ItemID    [kvstore.MaxPartLen]byte

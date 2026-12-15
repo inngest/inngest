@@ -763,10 +763,10 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	// record is NOT durable yet (delLSN > shardDurableLSN()).
 	delStaged := make(chan uint64, 1)
 	delResume := make(chan struct{})
-	var holdTargetDel atomic.Bool
-	holdTargetDel.Store(true)
+	var pauseTargetDelete atomic.Bool
+	pauseTargetDelete.Store(true)
 	m.eng.SetReplicationHook(localSyncRepHookFunc(func(_ context.Context, rec wal.Record, waitLocal func() error) error {
-		if runWALOpOf(rec) == runWALOpDeleteRun && holdTargetDel.CompareAndSwap(true, false) {
+		if runWALOpOf(rec) == runWALOpDeleteRun && pauseTargetDelete.CompareAndSwap(true, false) {
 			delStaged <- rec.LSN
 			<-delResume
 			if err := waitLocal(); err != nil {

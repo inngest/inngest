@@ -2701,7 +2701,7 @@ func TestPeriodicPrimaryRebalancePacesAtIntervalAcrossConfirmWindow(t *testing.T
 	require.GreaterOrEqual(t, gapAfterStalledConfirm, 30*time.Second, "exceeding confirm grace must reset the 30s settle timer")
 }
 
-// Decision 5 regression: at default LeaseTTL, if failover bumps a previously
+// at default LeaseTTL, if failover bumps a previously
 // rebalanced shard's Term while waiting for its term barrier confirmation,
 // rebalancePrimaries must still reset settle timers for that shard kind.
 func TestPeriodicPrimaryRebalanceResetsSettleWhenFailoverBumpsTerm(t *testing.T) {

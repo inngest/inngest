@@ -172,7 +172,7 @@ func (b *CoordinatorLeaseBook) OnLoseLeadership() {
 
 // RecordReport validates rep against the committed routing table t, records
 // the heartbeat at leader monotonic time nowMono, and returns the conservative
-// upper bound until which the node may hold a lease, whether the report was
+// upper bound until which the node may use a lease, whether the report was
 // accepted, and the exact per-shard (shardID -> term) lease grants authorized
 // by t. Reports from unknown, removed, or superseded-BootID processes and
 // stale out-of-order reports are rejected without overwriting latest telemetry.
@@ -253,7 +253,7 @@ func (b *CoordinatorLeaseBook) LeaderGraceUntil() time.Duration {
 }
 
 // GraceState returns the active leader's grace deadline and true when this
-// lease book holds leadership. When not leader it fails closed by returning
+// lease book is the leader.  When not leader it fails closed by returning
 // (math.MaxInt64, false) so callers never mistake a cleared grace deadline for
 // an elapsed grace window.
 func (b *CoordinatorLeaseBook) GraceState() (time.Duration, bool) {

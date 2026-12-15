@@ -89,9 +89,9 @@ type pendingRename struct {
 }
 
 type simInode struct {
-	// durable holds bytes guaranteed persisted as of the last Fdatasync.
+	// durable contains bytes guaranteed persisted as of the last Fdatasync.
 	durable []byte
-	// live holds bytes visible to reads before crash (durable + pending).
+	// live contains bytes visible to reads before crash (durable + pending).
 	live []byte
 	// pending tracks writes and truncates since the last Fdatasync in order.
 	pending []pendingOp

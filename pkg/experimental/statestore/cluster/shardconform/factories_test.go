@@ -1266,7 +1266,7 @@ func (h *idemHarness) InjectFault(path FaultPath, class FaultClass, count int) (
 					Hits:  func() int { return h.walFS.writeFault.Hits() },
 				}, true
 			case FaultTransient:
-				// Stall background Pebble overlay flushing by holding reclaimMu
+				// stall background Pebble overlay flushing by locking reclaimMu
 				// (simulating a stalled Pebble flush) and fill the overlay to
 				// PebbleHardOverlayMaxItems (24 > PebbleOverlayMaxItems=16) so
 				// foreground Claims deterministically hit cluster.ErrIdemOverlayFull
@@ -2760,7 +2760,7 @@ func verifyFileSnapshotReadRoundTrip(t *testing.T, h ShardHarness) {
 	t.Helper()
 	fss := h.FileSnapshot()
 	if fss == nil {
-		// idem-mem uses byte Snapshot/Restore until Stage 3.6 converts it to FileSnapshotStore.
+		// idem-mem uses byte Snapshot/Restore.
 		return
 	}
 	require.NotEmpty(t, fss.SnapshotEngineTag())

@@ -133,7 +133,7 @@ func TestBoundedReadyHub_GlobalAndPerScopeCapsVerifyInvariants(t *testing.T) {
 	require.True(t, hub.IsAwaitingConfirm(p2a))
 	require.False(t, hub.IsAwaitingConfirm(p2b))
 
-	// Fill remaining global slots across scopes 3..5 and verify global cap 6 holds.
+	// fill remaining global slots across scopes 3..5 and verify global cap stays at 6.
 	for s := uint32(3); s <= 6; s++ {
 		for k := uint64(1); k <= 2; k++ {
 			hub.OnReadyEvent(queue.ReadyEvent{
@@ -1581,7 +1581,7 @@ func TestReadyHubBounded_ConcurrentOnReadyEventAtCapDoesNotEvictRotationQueue(t 
 	require.NoError(t, tbl.spillForArenaHeadroom())
 	require.Equal(t, int64(3), tbl.EvictedReadyPointerCount())
 
-	// Keep 64 hot scopes resident in DRAM, each holding >= 2 items so claiming 1 leaves hub full at cap!
+	// keep 64 hot scopes resident in DRAM, each with >= 2 items so claiming 1 leaves hub full at cap!
 	tbl.coldPtrEvictionEnabled = false
 	for s := uint32(1); s <= 64; s++ {
 		ptr := makeScopedPointer(s, 1, 1)
@@ -1729,7 +1729,7 @@ func TestReadyHubBounded_HotDRAMRotationDoesNotStarveColdScope(t *testing.T) {
 	require.Equal(t, int64(1), tbl.EvictedReadyPointerCount())
 
 	// Populate 20 hot DRAM scopes (exceeding MaxEntries=16 -> dramOverflowed=true),
-	// each holding >= 2 due items.
+	// each with >= 2 due items.
 	tbl.coldPtrEvictionEnabled = false
 	for s := uint32(1); s <= 20; s++ {
 		ptr := makeScopedPointer(s, 1, 1)

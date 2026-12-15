@@ -547,7 +547,7 @@ type evStop struct {
 func (evStop) isReplicaEvent() {}
 
 // Replica coordinates one shard's full lifecycle across engine/idem store,
-// bounded replication Tail, primary Replicator, Follower receiver, 3-phase
+// bounded replication Tail, primary Replicator, Follower receiver,
 // catchup, monotonic lease enforcement, primary-owned planned transfers, and
 // pure-PacificA deposition transitions.
 //
@@ -878,7 +878,7 @@ func (r *Replica) syncWALAutoSyncLocked() {
 		return
 	}
 	// When leaving buffered-primary mode (false -> true), flush primary WAL if
-	// committedLSN is ahead of DurableLSN so CheckLSNOrder (C <= D) holds.
+	// committedLSN is ahead of DurableLSN so CheckLSNOrder (C <= D) passes.
 	if autoSync && !r.cfg.WALCoord.IsAutoSync(r.shardID) {
 		if w := r.cfg.WALCoord.WAL(); w != nil && r.store != nil && r.store.CommittedLSN() > w.ShardDurableLSN(r.shardID) {
 			_ = w.Flush()
@@ -2610,22 +2610,22 @@ func (r *Replica) setupPromotionReplicator(
 		r.store.SetCommittedLSN(lastCommitted.Load())
 	}
 	rep := NewReplicator(ReplicatorConfig{
-		ShardID:                      r.shardID,
-		NodeID:                       r.nodeID,
-		Epoch:                        shard.Epoch,
-		Term:                         promotedTerm,
-		BaseLSN:                      commitBase,
-		BarrierLSN:                   repBarrierLSN,
-		TermConfirmed:                commitForwardEnabled.Load,
-		shardKind:                    r.kind,
-		metrics:                      r.cfg.metrics,
-		Replicas:                     shard.Replicas,
-		InSync:                       shard.InSync,
-		Expanding:                    shard.Expanding,
-		Clock:                        r.cfg.Clock,
-		Transport:                    r.cfg.Transport,
-		Tail:                         r.tail,
-		WAL: repWAL,
+		ShardID:       r.shardID,
+		NodeID:        r.nodeID,
+		Epoch:         shard.Epoch,
+		Term:          promotedTerm,
+		BaseLSN:       commitBase,
+		BarrierLSN:    repBarrierLSN,
+		TermConfirmed: commitForwardEnabled.Load,
+		shardKind:     r.kind,
+		metrics:       r.cfg.metrics,
+		Replicas:      shard.Replicas,
+		InSync:        shard.InSync,
+		Expanding:     shard.Expanding,
+		Clock:         r.cfg.Clock,
+		Transport:     r.cfg.Transport,
+		Tail:          r.tail,
+		WAL:           repWAL,
 		SetAutoSync: func(enabled bool) {
 			if r.cfg.WALCoord != nil {
 				r.cfg.WALCoord.SetShardAutoSync(r.shardID, enabled)
@@ -2901,7 +2901,7 @@ func (r *Replica) completePromotion(
 	// After SetCommittedLSN advances commit across the newly-committed
 	// uncommitted suffix and term barrier, drain again before posting
 	// evPromoteComplete / calling Unfence so PrimaryAppliedCoversCommitted
-	// (AppliedLSN >= CommittedLSN && LastApplyError == nil) holds prior to
+	// (AppliedLSN >= CommittedLSN && LastApplyError == nil) is true prior to
 	// unfencing.
 	needPostCommitDrain := advancedCommit || r.store.AppliedLSN() < r.store.CommittedLSN()
 	if !needPostCommitDrain {
@@ -4142,7 +4142,7 @@ func (r *Replica) runTruncateTask(opCtx context.Context, anchorLSN, anchorTerm, 
 
 	// Step 2: once WAL truncation is durable, always rebuild in-memory state up
 	// to anchorLSN before releasing the single task slot so any queued
-	// transition observes consistent WAL and memory state. On a Path B store,
+	// transition observes consistent WAL and memory state.  On a pre-commit store,
 	// rebuild in follower mode so DRAM stops at C and (C..anchorLSN] is
 	// re-staged into Staging, guaranteeing A <= C before UnfenceFollower.
 	sim.BuggifyYield("replica.truncate.before_rebuild")
@@ -4162,7 +4162,7 @@ func (r *Replica) runTruncateTask(opCtx context.Context, anchorLSN, anchorTerm, 
 
 func (r *Replica) handleTruncateDone(ev evTruncateDone) {
 	// a failed truncate task can leave the WAL truncated while memory still
-	// holds the discarded suffix.  the follower then refuses every batch until
+	// contains the discarded suffix.  the follower then refuses every batch until
 	// a full catchup replaces both, whatever the current mode or task is.
 	if ev.err != nil && !errors.Is(ev.err, ErrTermStale) {
 		r.follower.SetNeedsCatchup(true)
@@ -4254,7 +4254,7 @@ func (r *Replica) storeRuntime() *shard.Runtime {
 	return nil
 }
 
-// unfenceFollowerLocked reconciles a demoted Path B primary whose DRAM holds
+// unfenceFollowerLocked reconciles a demoted run primary whose DRAM contains
 // uncommitted pre-applied writes (A > C) back to C (re-staging (C..D] into
 // Staging without truncating the WAL) before calling UnfenceFollower.
 func (r *Replica) unfenceFollowerLocked(term uint64) {

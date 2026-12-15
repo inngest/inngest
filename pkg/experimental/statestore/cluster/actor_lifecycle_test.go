@@ -456,10 +456,10 @@ func TestBeginExpandDoesNotRestartCatchup(t *testing.T) {
 
 	var catchupStarts atomic.Int64
 	var begun atomic.Bool
-	hold := make(chan struct{})
-	var holdOnce sync.Once
-	releaseHold := func() { holdOnce.Do(func() { close(hold) }) }
-	defer releaseHold()
+	resume := make(chan struct{})
+	var resumeOnce sync.Once
+	resumeActor := func() { resumeOnce.Do(func() { close(resume) }) }
+	defer resumeActor()
 	gc.coord.SetOnApply(func(cmd cluster.Command, _, _ *cluster.Table) {
 		if cmd.Type == cluster.CmdBeginExpand && cmd.NodeID == x {
 			begun.Store(true)
@@ -475,7 +475,7 @@ func TestBeginExpandDoesNotRestartCatchup(t *testing.T) {
 			catchupStarts.Add(1)
 		}
 		if msgID == cluster.MsgReplBatch && to == xAddr && begun.Load() {
-			<-hold
+			<-resume
 		}
 		return nil
 	})
@@ -500,7 +500,7 @@ func TestBeginExpandDoesNotRestartCatchup(t *testing.T) {
 		return gc.nodes[x].Replica(sid).CurrentTerm() == cur.Term && slices.Contains(cur.Expanding, x)
 	})
 	time.Sleep(300 * time.Millisecond)
-	releaseHold()
+	resumeActor()
 	waitUntilSim(t, gc.clk, 60*time.Second, "the new replica joins InSync", func() bool {
 		gc.advanceClock(20 * time.Millisecond)
 		cur, _ := gc.coord.Table().Shard(sid)
@@ -606,10 +606,10 @@ func TestDegradedExpandingPeerIsAborted(t *testing.T) {
 	var begun atomic.Bool
 	var expanded atomic.Bool
 	var aborted atomic.Bool
-	hold := make(chan struct{})
-	var holdOnce sync.Once
-	releaseHold := func() { holdOnce.Do(func() { close(hold) }) }
-	defer releaseHold()
+	resume := make(chan struct{})
+	var resumeOnce sync.Once
+	resumeActor := func() { resumeOnce.Do(func() { close(resume) }) }
+	defer resumeActor()
 	gc.coord.SetOnApply(func(cmd cluster.Command, _, _ *cluster.Table) {
 		if cmd.NodeID != x {
 			return
@@ -627,7 +627,7 @@ func TestDegradedExpandingPeerIsAborted(t *testing.T) {
 	xAddr := x + ":9000"
 	gc.mt.SetDropHook(func(_, to string, msgID uint8, _ []byte, _ bool) error {
 		if msgID == cluster.MsgReplBatch && to == xAddr && begun.Load() {
-			<-hold
+			<-resume
 		}
 		return nil
 	})
@@ -654,7 +654,7 @@ func TestDegradedExpandingPeerIsAborted(t *testing.T) {
 		Degraded: &degraded,
 	})
 	require.NoError(t, err)
-	releaseHold()
+	resumeActor()
 	waitUntilSim(t, gc.clk, 30*time.Second, "the primary aborts the expand of the degraded replica", func() bool {
 		gc.advanceClock(20 * time.Millisecond)
 		return aborted.Load() || expanded.Load()

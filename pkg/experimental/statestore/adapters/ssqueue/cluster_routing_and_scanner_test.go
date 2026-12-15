@@ -71,7 +71,7 @@ func TestScannerClusterSkewedShardsZeroStarvation(t *testing.T) {
 		shardIDsFn: func() []uint32 { return shardIDs },
 		claimWorkFn: func(ctx context.Context, req ssqueue.ClaimWorkReq) (ssqueue.ClaimWorkResp, error) {
 			if req.ShardID != hotShardID {
-				// Idle shards park for the full 5s Timeout slice; they MUST hold
+				// idle shards park for the full 5s Timeout slice; they must use
 				// zero WorkerSemaphore slots while parked.
 				mu.Lock()
 				idleParked[req.ShardID] = true
@@ -96,7 +96,7 @@ func TestScannerClusterSkewedShardsZeroStarvation(t *testing.T) {
 
 			// Wait until all 15 idle shards are concurrently parked in ClaimWork
 			// before releasing items from the 1 hot shard, proving idle shards do
-			// not hold semaphore slots and never starve the hot shard.
+			// not use semaphore slots and never starve the hot shard.
 			select {
 			case <-allIdleParked:
 			case <-ctx.Done():

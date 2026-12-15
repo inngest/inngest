@@ -138,7 +138,7 @@ type TopKOptions struct {
 
 // TenantTrafficEntry is one tenant (scoped by ShardKind) in a rolling Top-K
 // traffic sketch. EstOps, EstWriteBytes, EstReadBytes, and EstErrors report
-// guaranteed observed counts (so EstOps == EstReads + EstWrites always holds),
+// guaranteed observed counts (so EstOps == EstReads + EstWrites is always true),
 // and the corresponding *Error fields report the Space-Saving upper-bound
 // error, so the true weight for the list's ranking dimension lies in
 // [Est, Est + EstError]. Samples is the raw sample count observed since the

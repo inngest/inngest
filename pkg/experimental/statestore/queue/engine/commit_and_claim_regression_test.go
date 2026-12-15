@@ -25,7 +25,7 @@ import (
 // 1. NotifyPersistedCommit & PersistCommit pin Table safely
 // ============================================================================
 
-func TestAuditWave2_NotifyAndPersistCommitPinTable(t *testing.T) {
+func TestNotifyAndPersistCommitPinTable(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(9101)), wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -146,7 +146,7 @@ func (f *failingColdStore) AdvanceWheel(
 	return f.ColdQueueStore.AdvanceWheel(ctx, vshard, nowMS, budget, isDead, onDue)
 }
 
-func TestAuditWave2_ColdPopAndAdvanceWheelLatchErrors(t *testing.T) {
+func TestColdPopAndAdvanceWheelLatchErrors(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 
@@ -253,7 +253,7 @@ func TestAuditWave2_ColdPopAndAdvanceWheelLatchErrors(t *testing.T) {
 // 4. drainCommittedLocked never skips undecodable replicated records
 // ============================================================================
 
-func TestAuditWave2_DrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
+func TestDrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	tbl, err := NewTable(TableOptions{
 		VShard: 14,
@@ -319,7 +319,7 @@ func TestAuditWave2_DrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
 // 5. Checkpoint fails on arena read error & restores sentinels
 // ============================================================================
 
-func TestAuditWave2_CheckpointFailsOnArenaReadErrorAndRestoresSentinels(t *testing.T) {
+func TestCheckpointFailsOnArenaReadErrorAndRestoresSentinels(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 
@@ -467,7 +467,7 @@ func TestAuditWave2_CheckpointFailsOnArenaReadErrorAndRestoresSentinels(t *testi
 // 6. [Minor] ReadyHub lost-wake baton pass (200 iterations) + ClaimWork singleflight
 // ============================================================================
 
-func TestAuditWave2_ReadyHubLostWakeBatonPass200Iters(t *testing.T) {
+func TestReadyHubLostWakeBatonPass200Iters(t *testing.T) {
 	clk := sys.NewRealClock()
 	hub := NewReadyHub(clk, 8, 4)
 	defer hub.Close()
@@ -538,7 +538,7 @@ func TestAuditWave2_ReadyHubLostWakeBatonPass200Iters(t *testing.T) {
 	}
 }
 
-func TestAuditWave2_ClaimWorkReplaySingleflightAnd32KCap(t *testing.T) {
+func TestClaimWorkReplaySingleflightAnd32KCap(t *testing.T) {
 	if queue.DefaultClaimWorkReplayMaxEntries != 32768 {
 		t.Fatalf("DefaultClaimWorkReplayMaxEntries = %d, want 32768", queue.DefaultClaimWorkReplayMaxEntries)
 	}
@@ -610,7 +610,7 @@ func TestAuditWave2_ClaimWorkReplaySingleflightAnd32KCap(t *testing.T) {
 		resp1, err1 = RunClaimWork(ctx, deps, req)
 	}()
 
-	// Wait until call 1 holds singleflight ownership and is inside ClaimBatch.
+	// wait until call 1 owns the request and is inside ClaimBatch.
 	<-enteredClaim
 
 	// Fire concurrent call 2 with the exact same (OwnerID, Seq) nonce!
@@ -664,7 +664,7 @@ func TestAuditWave2_ClaimWorkReplaySingleflightAnd32KCap(t *testing.T) {
 // 7. [Minor] 44-bit nextLeaseToken sequence overflow wraparound guard
 // ============================================================================
 
-func TestAuditWave2_LeaseToken44BitWraparoundGuard(t *testing.T) {
+func TestLeaseToken44BitWraparoundGuard(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	log := NewLocalLog()
@@ -725,7 +725,7 @@ func TestAuditWave2_LeaseToken44BitWraparoundGuard(t *testing.T) {
 // 8. Server-side NowMS clamping across reads, maint, and RunClaimWork
 // ============================================================================
 
-func TestAuditWave2_ServerNowMSClampingAcrossReadsMaintAndClaimWork(t *testing.T) {
+func TestServerNowMSClampingAcrossReadsMaintAndClaimWork(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.UnixMilli(1_700_000_000_000)
 	baseMS := baseTime.UnixMilli()
@@ -856,7 +856,7 @@ func (e *errInjectVFS) RemoveAll(name string) error {
 	return e.FS.RemoveAll(name)
 }
 
-func TestAuditWave2_PebbleColdIndexQuarantineEACCESBoundedTermination(t *testing.T) {
+func TestPebbleColdIndexQuarantineEACCESBoundedTermination(t *testing.T) {
 	t.Run("Stat_EACCES_returns_instead_of_infinite_loop", func(t *testing.T) {
 		baseFS := vfs.NewMem()
 		inj := &errInjectVFS{
@@ -979,7 +979,7 @@ func (c *transientGetItemColdIndex) GetItem(itemHash queue.ItemKey, maxValidEpoc
 	return c.ColdIndex.GetItem(itemHash, maxValidEpoch, abortedEpochs)
 }
 
-func TestAuditWave2_F1_TransientColdIdxReadInApplyRetriesWithoutFatalFence(t *testing.T) {
+func TestTransientColdIdxReadInApplyRetriesWithoutFatalFence(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(9191)), wal.WithClock(clk), wal.WithPerShardLSN(true))

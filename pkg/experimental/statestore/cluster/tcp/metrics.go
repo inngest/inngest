@@ -83,7 +83,7 @@ const (
 	dialResultCount
 )
 
-// byteCounter holds the bytes sent and received by a subset of streams on its
+// byteCounter contains the bytes sent and received by a subset of streams on its
 // own 64-byte cache line.
 type byteCounter struct {
 	sent     atomic.Int64
@@ -91,7 +91,7 @@ type byteCounter struct {
 	_        [48]byte
 }
 
-// transportStats holds per-Transport counters and striped byte accumulators.
+// transportStats contains per-Transport counters and striped byte accumulators.
 type transportStats struct {
 	bytes [byteStripes]byteCounter
 	next  atomic.Uint32
@@ -226,7 +226,7 @@ type TransportMetricsSnapshot struct {
 	BulkRecvBytesLimit     int64
 }
 
-// TransportMetricDeltas holds counter increments observed since the previous
+// TransportMetricDeltas contains counter increments observed since the previous
 // DrainMetricDeltas call. All fields are comparable value types.
 type TransportMetricDeltas struct {
 	SentBytes              int64

@@ -310,13 +310,13 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				}
 			}()
 
-			// Phase 1: Baseline writes & reads under buggify.
+			// baseline writes & reads under buggify.
 			for range 3 {
 				require.NoError(t, runOp(func() error { return recordCreate("base") }))
 				require.NoError(t, runOp(writeRegVersion))
 			}
 
-			// Phase 2: Planned TransferPrimary on runShard while concurrent traffic runs.
+			// planned TransferPrimary on runShard while concurrent traffic runs.
 			sr := waitShardHealthy(runSID, 3, "pre-transfer healthy")
 			var followers []string
 			for _, nid := range sr.InSync {
@@ -332,7 +332,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			require.Equal(t, xferTarget, sr.Primary)
 			require.NoError(t, runOp(writeRegVersion))
 
-			// Phase 3: Follower shrink + writes while shrunk + heal + catchup +
+			// Follower shrink + writes while shrunk + heal + catchup +
 			// CmdBeginExpand + CmdExpandInSync back to RF=3.
 			var shrinkTarget string
 			for _, nid := range sr.InSync {
@@ -365,7 +365,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			waitShardHealthy(idemSID, 3, "post-expand idem RF=3 healthy")
 			require.Contains(t, sr.InSync, shrinkTarget)
 
-			// Phase 4: Partition current primary, inject an uncommitted write on
+			// partition current primary, inject an uncommitted write on
 			// the partitioned primary, drive unplanned failover (WaitLeaseBeforeOpen
 			// + ConfirmTermBarrier), then heal old primary and verify reconciliation.
 			oldPrim := sr.Primary
@@ -395,7 +395,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			sr = waitShardHealthy(runSID, 3, "post-heal RF=3 healthy")
 			require.Contains(t, sr.InSync, oldPrim)
 
-			// Phase 5: Power-loss crash current primary, failover, restart, and
+			// power-loss crash current primary, failover, restart, and
 			// converge all 3 replicas back to RF=3.
 			crashPrim := sr.Primary
 			gc.crashNode(crashPrim, sim.PowerLossDropAll)
@@ -463,7 +463,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				}
 			}
 
-			// phase 6 is a transfer that the table rejects.  a staged write keeps
+			// the table rejects the transfer.  a staged write keeps
 			// the transfer in FlushPeers, and the target leaves the in-sync set
 			// before the transfer proposes.
 			xferPrim := sr.Primary
@@ -480,9 +480,9 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			rejBefore := stagedLSN(xferPrim)
 			_, recordRejStaged := stageWrite(xferPrim, "rej-staged")
 			rejLSN := waitStaged(xferPrim, rejBefore)
-			// the other follower holds the staged record, so the replicator
+			// the other follower contains the staged record, so the replicator
 			// has it and FlushPeers waits for the target.
-			waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: the other follower holds the staged record", seed), func() bool {
+			waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: the other follower contains the staged record", seed), func() bool {
 				return gc.nodes[rejOther].Engine(runSID).DurableLSN() >= rejLSN
 			})
 			xferDone := make(chan error, 1)
@@ -517,7 +517,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 			// restart, f power-loses and restarts with that uncommitted
 			// suffix before g truncates it.  without restart, f is elected
 			// again while g's barrier makes f truncate.  a step whose
-			// precondition does not hold skips the rest of the fault.
+			// precondition is false skips the rest of the fault.
 			divergentFollower := func(restart bool) {
 				row := waitShardHealthy(runSID, 3, "pre-divergence healthy")
 				p := row.Primary
@@ -541,7 +541,7 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				_, recordStaged := stageWrite(p, "diverge-staged")
 				divLSN := waitStaged(p, divBefore)
 				fEng := gc.nodes[f].Engine(runSID)
-				waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: f holds the staged record", seed), func() bool {
+				waitUntil(t, 20*time.Second, fmt.Sprintf("seed %d: f contains the staged record", seed), func() bool {
 					return fEng.DurableLSN() >= divLSN
 				})
 				isolate(p)
@@ -598,9 +598,9 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				waitShardHealthy(idemSID, 3, "post-divergence idem RF=3 healthy")
 			}
 
-			// in phase 7 a truncation on f overlaps the promotion of f.
+			// a truncation on f overlaps the promotion of f.
 			divergentFollower(false)
-			// in phase 8 f restarts with an uncommitted suffix and then truncates it.
+			// f restarts with an uncommitted suffix and then truncates it.
 			divergentFollower(true)
 
 			// Stop background traffic cleanly and drain.

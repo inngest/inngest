@@ -65,10 +65,9 @@ type Watermarks struct {
 	// BufferedPrimaryWAL allows C to pass D after follower syncs.  P must
 	// stay at or below D so recovery can find every saved commit.
 	BufferedPrimaryWAL bool
-	// PrimaryPreCommit is the Path B named exception for engines (Runs) that
-	// mutate hot slabs on the primary before WAL commit.  It relaxes ONLY
-	// A <= C to A <= S when Primary is true; followers (Primary == false)
-	// always enforce strict A <= C.
+	// PrimaryPreCommit changes only the upper bound on A because the run primary
+	// updates hot slabs before WAL commit.  CheckLSNOrder requires A <= S when
+	// PrimaryPreCommit && Primary and A <= C otherwise.
 	PrimaryPreCommit bool
 }
 

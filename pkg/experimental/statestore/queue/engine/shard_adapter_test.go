@@ -781,7 +781,7 @@ func TestQueueShardAdapterAdmitMixedResetAndTruncate(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok, "mid-batch truncate must drop earlier record cost")
 
-	// 3. Stage 1 record into overlay (filling budget).
+	// 3.  stage one record into overlay (filling budget).
 	require.NoError(t, env.rt.AppendReplicated([]wal.Record{r1}))
 	require.Equal(t, recCost, staging.Bytes())
 
@@ -1049,7 +1049,7 @@ func TestQueueShardAdapterCloseDeadlockFreedom(t *testing.T) {
 	}
 }
 
-// Regression for 2G-B P2 #1: ShardStaging.Admit must still enforce the overlay
+// ShardStaging.Admit must still enforce the overlay
 // budget on AdmitEngineRecord items appearing AFTER AdmitShardReset in a mixed
 // batch (resetting running cost to 0 at AdmitShardReset, then continuing to
 // enforce budget on subsequent records).
@@ -1108,8 +1108,7 @@ func TestQueueShardAdapterAdmitEnforcesBudgetAfterShardReset(t *testing.T) {
 	require.False(t, admitted, "oversized post-reset record must be rejected")
 }
 
-// TestQueueShardRunTrackerUndercountDoesNotLatchHealth is a regression test
-// for P0 #9: ErrRunTrackerUndercount returned from client reads (such as
+// ErrRunTrackerUndercount returned from client reads (such as
 // InspectTrackedRun via Shard.WithTable) is retryable (ClassTransient) and must
 // NEVER latch UnhealthyError() or brick subsequent Enqueue writes, while
 // genuine fatal storage errors on reads MUST still latch UnhealthyError().
@@ -1173,8 +1172,7 @@ func TestQueueShardRunTrackerUndercountDoesNotLatchHealth(t *testing.T) {
 	require.ErrorIs(t, err, ErrColdIndexCorrupt, "Enqueue must fail once fatal health error is latched")
 }
 
-// TestQueueApplyColdIndexInvalidArgDoesNotWedgeApplier is a regression test
-// for P1 #4 (Queue side): apply-side internal ColdIndex reads encountering
+// apply-side internal ColdIndex reads encountering
 // ErrColdIndexInvalidArg must be wrapped as errTransientColdIdxRead (ClassTransient)
 // rather than returned bare as ClassCallerValidation (which wedges the applier).
 func TestQueueApplyColdIndexInvalidArgDoesNotWedgeApplier(t *testing.T) {
@@ -1192,4 +1190,3 @@ func TestQueueApplyColdIndexInvalidArgDoesNotWedgeApplier(t *testing.T) {
 	require.Equal(t, shard.ClassTransient, shard.Classify(wrapped))
 	require.True(t, isTransientColdIndexReadErr(wrapped))
 }
-

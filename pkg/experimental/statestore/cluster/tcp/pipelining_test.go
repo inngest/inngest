@@ -340,7 +340,7 @@ func TestMidChunkCancelOverRealTCPPreservesSharedStream(t *testing.T) {
 		BulkChunkThreshold: 1 << 20,
 		BulkChunkSize:      1 << 20,
 	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
-		if msgID == 1 && string(payload) == "hold" {
+		if msgID == 1 && string(payload) == "paused" {
 			select {
 			case <-bulkBlocked:
 			default:
@@ -432,13 +432,13 @@ func TestMidChunkCancelOverRealTCPPreservesSharedStream(t *testing.T) {
 	cs1 := cli.peers[proxyAddr].bulk[0].stream.Load()
 	cli.peersMu.RUnlock()
 
-	holdDone := make(chan error, 1)
+	pausedDone := make(chan error, 1)
 	go func() {
-		_, resp, err := cli.CallBulkKeyed(context.Background(), proxyAddr, 1, 1, []byte("hold"))
+		_, resp, err := cli.CallBulkKeyed(context.Background(), proxyAddr, 1, 1, []byte("paused"))
 		if err == nil && string(resp) != "held-ok" {
-			err = errors.New("unexpected hold response")
+			err = errors.New("unexpected paused response")
 		}
-		holdDone <- err
+		pausedDone <- err
 	}()
 	<-bulkBlocked
 
@@ -456,9 +456,9 @@ func TestMidChunkCancelOverRealTCPPreservesSharedStream(t *testing.T) {
 	unpause()
 	close(releaseBulk)
 
-	// Shared stream must stay healthy and hold request must complete without ErrStreamBroken!
-	if holdErr := <-holdDone; holdErr != nil {
-		t.Fatalf("concurrent request on shared stream failed after mid-chunk cancel: %v", holdErr)
+	// shared stream must stay healthy and paused request must complete without ErrStreamBroken!
+	if pausedErr := <-pausedDone; pausedErr != nil {
+		t.Fatalf("concurrent request on shared stream failed after mid-chunk cancel: %v", pausedErr)
 	}
 	if cs1.isFailed() {
 		t.Fatal("shared bulk clientStream was unexpectedly failed on healthy mid-chunk cancel")
@@ -559,7 +559,7 @@ func TestNodeWideBulkRecvBudgetAcrossStreamsAndPeers(t *testing.T) {
 	defer func() { _ = cli1.Close() }()
 	defer func() { _ = cli2.Close() }()
 
-	// Peer 1 holds 4 MiB, Peer 2 holds 4 MiB -> 8 MiB total (fills node budget).
+	// peer 1 reserves 4 MiB, Peer 2 reserves 4 MiB -> 8 MiB total (fills node budget).
 	p4 := makePattern(4<<20, 5)
 	done1 := make(chan error, 1)
 	done2 := make(chan error, 1)

@@ -54,12 +54,12 @@ type shallowWriteResult struct {
 
 // writeShallowSpillUnderColdGateLocked atomically writes 'i'/'g' index records
 // and 'q' shallow FIFO records (in LaneNormal) at currentSpillEpoch.
-// When checkShadow is true (the pointer already holds shallow 'q' items), any
+// when checkShadow is true (the pointer already contains shallow 'q' items), any
 // existing visible 'q' slot at the exact same (PointerHash, LaneNormal, AtMS,
 // ItemIDHash) is counted in shadowedCount/shadowedBytes because the newer MVCC
 // version shadows the older version in ScanShallowFIFO; subtracting those counts
 // preserves exact single-accounting-point conservation on same-AtMS re-spills.
-// Caller locks coldGateMu (and MUST NOT hold cmu, st.mu, or trackerMu).
+// caller locks coldGateMu (and must not own cmu, st.mu, or trackerMu).
 func (t *Table) writeShallowSpillUnderColdGateLocked(ptrHash coldqueue.PointerHash, items []coldqueue.ColdItem, checkShadow bool) (shallowWriteResult, error) {
 	var res shallowWriteResult
 	if len(items) == 0 {
@@ -215,7 +215,7 @@ type shallowPromoteResult struct {
 //   - Crash after 0x13 checkpoint: ODirect flushed AppendFIFO and ColdIndex
 //     flushed retireEpoch with ODirect ColdLocHints and 'q' delete markers.
 //
-// Caller locks coldGateMu (and MUST NOT hold cmu, st.mu, or trackerMu).
+// caller locks coldGateMu (and must not own cmu, st.mu, or trackerMu).
 func (t *Table) promoteShallowAndAppendODirectUnderColdGateLocked(
 	ptr queue.PointerKey,
 	parked bool,
@@ -397,7 +397,7 @@ type shallowPopResult struct {
 // inTransitCold BEFORE calling commitShallowPopRetirementUnderColdGateLocked so
 // concurrent readers and apply preflights never observe a visibility gap
 // between ColdIndex and inTransitCold.
-// Caller locks coldGateMu (and MUST NOT hold cmu, st.mu, or trackerMu).
+// caller locks coldGateMu (and must not own cmu, st.mu, or trackerMu).
 func (t *Table) popShallowFIFOForRefillUnderColdGateLocked(
 	ptr queue.PointerKey,
 	rem int,
@@ -559,7 +559,7 @@ func (t *Table) commitShallowPopRetirementUnderColdGateLocked(res *shallowPopRes
 
 // readShallowFIFOItemUnderColdGateLocked looks up one live shallow cold FIFO
 // item in 'q' at its exact (PointerHash, LaneNormal, AtMS) slot.
-// Caller locks coldGateMu (and MUST NOT hold cmu, st.mu, or trackerMu).
+// caller locks coldGateMu (and must not own cmu, st.mu, or trackerMu).
 func (t *Table) readShallowFIFOItemUnderColdGateLocked(
 	ptrHash coldqueue.PointerHash,
 	itemIDHash queue.ItemKey,

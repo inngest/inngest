@@ -843,11 +843,10 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 	return nil
 }
 
-// TruncateWAL durably appends a RecShardTruncate record discarding WAL records
-// above targetLSN while primary writes are blocked.  Unlike Truncate, on a
-// Path B runtime (AllowPrimaryApplyBeforeCommit == true) TruncateWAL permits
-// targetLSN < AppliedLSN() so callers can run WAL-first truncation before
-// RebuildFromWAL rolls back pre-applied hot-slab state.
+// TruncateWAL durably appends RecShardTruncate to discard records above
+// targetLSN while primary writes are blocked.  with AllowPrimaryApplyBeforeCommit,
+// targetLSN can be below AppliedLSN because the primary already changed hot slabs.
+// call RebuildFromWAL after truncation to undo those changes in memory.
 func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -937,7 +936,7 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 		LSN:      targetLSN,
 		StageGen: r.stageGen.Load(),
 	}, nil)
-	// On a Path B demoted primary, AppliedLSN may temporarily exceed targetLSN
+	// on a demoted run primary, AppliedLSN may temporarily exceed targetLSN
 	// between WAL-first TruncateWAL and the immediately following RebuildFromWAL.
 	if !r.allowPrimaryApplyBeforeCommit || r.appliedLSN.Load() <= targetLSN {
 		r.assertLSNOrder()
@@ -945,12 +944,11 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	return nil
 }
 
-// RebuildFromWAL encapsulates the WAL-side half of Path B rollback: it checks
-// maxLSN >= max(persistedCommit, coldMaxPersisted, checkpointLSN) (refusing
-// below-floor rollback by writing the install marker, latching NeedsCatchup,
-// and forgetting the shard from WAL retention), reads retained WAL records in
-// [checkpoint..maxLSN], invokes replayFn, truncates any WAL suffix above
-// maxLSN, bumps stageGen and resetGen, and updates runtime watermarks.
+// RebuildFromWAL calls replayFn with retained records through maxLSN, removes
+// the WAL suffix, and advances stageGen and resetGen to invalidate pending writes.
+// maxLSN must cover PersistedCommittedLSN, CheckpointLSN, and the engine's
+// MaxPersistedLSN because replay cannot undo data on disk.  below this limit
+// the runtime fences the shard and requires catchup.
 func (r *Runtime) RebuildFromWAL(ctx context.Context, maxLSN uint64, replayFn func(recs []wal.Record, targetLSN uint64) error) error {
 	return r.rebuildFromWAL(ctx, maxLSN, true, replayFn)
 }
@@ -1342,7 +1340,7 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 	staging := r.engine.Staging()
 	if resetter, ok := staging.(StagingResetter); ok {
 		// Reset sets the staging commit and persisted floors to its LSN.  on a
-		// Path B primary newA is above newC, and a reset at newA makes the
+		// run primary newA is above newC, and a reset at newA makes the
 		// next TruncateWAL refuse to roll back the uncommitted records.
 		resetter.Reset(min(newA, newC))
 		staging.SetPersistedCommitLSN(r.PersistedCommittedLSN())

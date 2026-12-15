@@ -13,7 +13,7 @@ import (
 // follower that restarted on an empty disk reports no error and stays in
 // InSync, so without the check the controller picks it, and as primary it
 // loses the committed records.
-func TestTransferTargetMustHoldCommittedRecords(t *testing.T) {
+func TestTransferTargetMustStoreCommittedRecords(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_768_900_000, 0))
 	tbl, err := NewTable().Apply(Command{
 		Type: CmdInit,

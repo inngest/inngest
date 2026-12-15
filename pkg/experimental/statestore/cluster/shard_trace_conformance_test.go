@@ -73,17 +73,15 @@ type shardTraceObs struct {
 	State  map[string]any `json:"state,omitempty"`
 }
 
-// shardBundledSteps maps a 1-based JSONL trace line number to the exact set of
-// spec action names that a single current-code Go call genuinely bundles before
-// Stage 2 separates them or adds mid-call hooks. Any line NOT in this map must
-// match with 0 hidden steps.
+// shardBundledSteps lists model actions that share one Go call on each JSONL line.
+// all other lines must match without hidden actions.
 type shardBundledSteps map[int][]string
 
 // shardConformXFail lists the known differences between the engine and the
 // spec in one observation.  Line is the 1-based trace line of an earlier
 // difference.  the helper sets it for the last observation.
 type shardConformXFail struct {
-	Stage    string
+	Scope    string
 	Reason   string
 	Action   string
 	Observed map[string]any
@@ -95,7 +93,7 @@ type shardConformXFail struct {
 // XFail, an action covered in shard/runtime_trace_conform_test.go, or a
 // queue-only engine feature on KV).
 type shardActionGap struct {
-	Stage  string
+	Scope  string
 	Reason string
 }
 
@@ -153,11 +151,11 @@ func (c *shardActionCoverage) verify(t *testing.T, scope string, expectedGaps ma
 
 	for name, gap := range expectedGaps {
 		require.Truef(t, c.known[name], "%s (%s): expected gap %q is not an action of %s", c.model, scope, name, c.model)
-		require.NotEmptyf(t, gap.Stage, "%s (%s): expected gap %q missing Stage", c.model, scope, name)
+		require.NotEmptyf(t, gap.Scope, "%s (%s): expected gap %q missing Scope", c.model, scope, name)
 		require.NotEmptyf(t, gap.Reason, "%s (%s): expected gap %q missing Reason", c.model, scope, name)
 		if c.hits[name] > 0 {
 			t.Fatalf("%s (%s): expected gap %q (%s) was observed %d time(s); remove the stale gap entry",
-				c.model, scope, name, gap.Stage, c.hits[name])
+				c.model, scope, name, gap.Scope, c.hits[name])
 		}
 	}
 
@@ -568,7 +566,7 @@ func requireShardConformXFail(
 
 	rest := cloneShardTrace(t, obs)
 	for n, xf := range all {
-		require.NotEmpty(t, xf.Stage, "xfail %s/%s must declare Stage", model, name)
+		require.NotEmpty(t, xf.Scope, "xfail %s/%s must declare Scope", model, name)
 		require.NotEmpty(t, xf.Reason, "xfail %s/%s must declare Reason", model, name)
 		require.NotEmpty(t, xf.Observed)
 		require.Truef(t, xf.Line >= 1 && xf.Line <= len(obs), "xfail %s/%s line %d is not in the trace", model, name, xf.Line)
@@ -580,7 +578,7 @@ func requireShardConformXFail(
 		verdict, raw := verdictFor(fmt.Sprintf("%s_xfail%d", name, n), rest)
 		if verdict.Status == "ok" {
 			t.Fatalf("XFAIL UNEXPECTEDLY PASSED (%s/%s line %d, %s: %s).  the engine now matches the spec.  remove this XFail.\noutput:\n%s",
-				model, name, xf.Line, xf.Stage, xf.Reason, raw)
+				model, name, xf.Line, xf.Scope, xf.Reason, raw)
 		}
 		require.Equalf(t, "mismatch", verdict.Status, "%s/%s must fail trace matching:\n%s", model, name, raw)
 		require.Equalf(t, xf.Line, verdict.Line, "%s/%s must fail at %s on line %d:\n%s", model, name, xf.Action, xf.Line, raw)
@@ -616,7 +614,7 @@ func requireShardConformXFail(
 			delete(st, field)
 		}
 		t.Logf("conform XFAIL (%s) %s/%s line %d matched %s %v: %s",
-			xf.Stage, model, name, xf.Line, xf.Action, xf.Observed, xf.Reason)
+			xf.Scope, model, name, xf.Line, xf.Action, xf.Observed, xf.Reason)
 	}
 	requireShardConform(t, everystateBin, model, cfgReplacements, bundled, nil, name+"_remaining", rest)
 }
@@ -1059,7 +1057,7 @@ func readQueueDurableCheckpoint(t *testing.T, qh *queueTraceHarness, items []que
 		return 0, m
 	}
 	// the marker blocks item reads until the install finishes.  restoring a
-	// scratch table here also takes QueueReclaim while reset holds QueueApply.
+	// scratch table here also takes QueueReclaim while reset owns QueueApply.
 	if qh.coldStore.HasInstallMarker() {
 		return ckpt.CheckpointLSN, nil
 	}
@@ -1734,7 +1732,7 @@ type shardCommitWALRec struct {
 	ID   shardCommitRecID `json:"id"`
 }
 
-// shardCommitSample holds 100% live-sampled state for ShardCommit.tla.
+// shardCommitSample contains 100% live-sampled state for ShardCommit.tla.
 // Every watermark is read directly from the real shard, WAL, Replicator, or Follower.
 type shardCommitSample struct {
 	role                 string
@@ -2444,7 +2442,7 @@ func recordShardCommitKVPrimaryLifecycle(t *testing.T, kind kvBackendKind, seed 
 	require.GreaterOrEqual(t, traceRec.count("KV.Fence"), 1)
 	mu.Lock()
 	emit("CompleteFence", 0, nil)
-	// Single sh.Fence() call bundles StartFence + CompleteFence before Stage 2 mid-call hooks.
+	// single sh.Fence() call bundles StartFence + CompleteFence.
 	bundled[len(obs)] = []string{"StartFence"}
 	mu.Unlock()
 
@@ -2962,11 +2960,11 @@ func recordShardCommitKVFollowerRealBudget(t *testing.T, kind kvBackendKind, see
 }
 
 // =============================================================================
-// ShardCommit Stage 2.2 Truthful XFails (KV & Queue)
+// ShardCommit expected differences (KV & Queue)
 // =============================================================================
 
 // recordShardCommitKVTruncateResetGenXFail records REAL KVShard.TruncateUnappliedSuffix
-// with real sh.rt.ResetGen() (stays 0 instead of 1) — typed Stage 2.2 XFail!
+// with real sh.rt.ResetGen() (stays 0 instead of 1).
 func recordShardCommitKVTruncateResetGenXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
@@ -3034,7 +3032,7 @@ func recordShardCommitKVTruncateResetGenXFail(t *testing.T, kind kvBackendKind, 
 }
 
 // recordShardCommitKVCrashStageGenResetXFail proves that after Fence() bumps
-// stageGen=1, crash+reopen resets KVShard.stageGen to 0 (Stage 2.2 divergence).
+// stageGen=1, crash+reopen resets KVShard.stageGen to 0.
 func recordShardCommitKVCrashStageGenResetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
@@ -3077,7 +3075,7 @@ func recordShardCommitKVCrashStageGenResetXFail(t *testing.T, kind kvBackendKind
 	return obs, bundled
 }
 
-// recordShardCommitKVEscalateForgetXFail captures truthful F/P/R after real
+// recordShardCommitKVEscalateForgetXFail captures F/P/R after real
 // KVShard.EscalateStuckFenced() calls ForgetShard (which zeroes F/P/R).
 func recordShardCommitKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
@@ -3235,7 +3233,7 @@ func recordShardCommitKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, se
 	return obs, bundled
 }
 
-// recordShardCommitKVSnapshotResetMultiBumpXFail captures truthful stageGen &
+// recordShardCommitKVSnapshotResetMultiBumpXFail captures stageGen &
 // resetGen across real WipeForInstall + ResetFromSnapshot(1, 0, 0) on KVShard
 // (KV bumps stageGen +4 and resetGen +2 instead of +1/+1).
 func recordShardCommitKVSnapshotResetMultiBumpXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
@@ -4009,7 +4007,7 @@ func recordShardCommitQueueFollowerRealBudgetAndTruncate(t *testing.T, kind queu
 	return obs, bundled
 }
 
-// recordShardCommitQueueEscalateForgetXFail captures truthful F/P/R after real
+// recordShardCommitQueueEscalateForgetXFail captures F/P/R after real
 // QueueShard.EscalateStuckFenced() calls ForgetShard (zeroes F/P/R).
 func recordShardCommitQueueEscalateForgetXFail(t *testing.T, kind queueBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
@@ -5690,7 +5688,7 @@ func recordShardInstallKVReclaimAndSnapshotSend(t *testing.T, kind kvBackendKind
 }
 
 // recordShardInstallKVReclaimAbortStale pauses KV Flush(), fences concurrently,
-// releases Flush(), and observes truthful ReclaimCheckpointComplete (K=1) ->
+// releases Flush(), and observes ReclaimCheckpointComplete (K=1) ->
 // ReclaimAbortStale (F=0, R=0) with ZERO overrides!
 func recordShardInstallKVReclaimAbortStale(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
@@ -5834,12 +5832,12 @@ func recordShardInstallKVRecoveryZeroR(t *testing.T, kind kvBackendKind, seed ui
 }
 
 // =============================================================================
-// ShardInstall Stage 2.2 Truthful XFails on KV
+// ShardInstall expected differences on KV
 // =============================================================================
 
 // recordShardInstallKVRecoveryWithRFloorXFail exercises real RecoverZeroKFromStart,
 // RecoverCleanUpToDate, and RecoverReplayFromCheckpoint — asserting ALL real
-// recovered watermarks & maps in Go, and capturing truthful lsnF=0 (Stage 2.2 XFail).
+// recovered watermarks & maps in Go, and capturing lsnF=0 (XFail).
 func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
 	ctx := context.Background()
@@ -5902,7 +5900,7 @@ func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKin
 	return obs
 }
 
-// recordShardInstallKVEscalateForgetXFail captures truthful D/P/R after real
+// recordShardInstallKVEscalateForgetXFail captures D/P/R after real
 // KVShard.EscalateStuckFenced() calls ForgetShard (zeroing P/R).
 func recordShardInstallKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
@@ -6222,7 +6220,7 @@ type shardInstallXFailCase struct {
 // CrashAnomalyKAheadOfD keeps R.
 func kAheadOfDCrashXFail(line int) shardConformXFail {
 	return shardConformXFail{
-		Stage:    "spec",
+		Scope:    "spec",
 		Reason:   "the WAL directory from before the reclaim has R=0 in wal.ckpt, and CrashAnomalyKAheadOfD keeps the R of the reclaim",
 		Action:   "CrashAnomalyKAheadOfD",
 		Observed: map[string]any{"lsnR": 0},
@@ -6233,7 +6231,7 @@ func kAheadOfDCrashXFail(line int) shardConformXFail {
 // recordShardInstallKVAnomaliesXFail exercises ALL exogenous disk anomalies on
 // real KVShard separately (K > D quarantine, WAL empty with data quarantine,
 // and all 3 split missing-prefix causes: ReplayStartGap, ResetAnchorAhead,
-// FirstWALPastK), asserting real Go safety invariants and truthful XFails.
+// FirstWALPastK), asserting real Go safety invariants and XFails.
 func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed uint64) map[string]shardInstallXFailCase {
 	t.Helper()
 	ctx := context.Background()
@@ -6847,7 +6845,7 @@ func recordShardInstallQueueRecoveryZeroR(t *testing.T, kind queueBackendKind, s
 // recordShardInstallQueueSnapshotInstallFromEmpty exercises real QueueShard
 // snapshot install aborts (InstallAbortBadCut, InstallAbortBadLSN) and install
 // verification (InstallVerifyCutAndLSN) with maxHidden=1 via real ColdIndex /
-// ColdStore lifecycle hooks, and captures the truthful Stage 2.2 XFail where
+// ColdStore lifecycle hooks, and captures the XFail where
 // QueueShard.ResetFromSnapshot still has lsnC == 0 at InstallResetCoordinator
 // (updating committedLSN only after CompleteSnapshotInstall).
 func recordShardInstallQueueSnapshotInstallFromEmpty(
@@ -7205,7 +7203,7 @@ func recordShardInstallQueueQuarantineEmptyWAL(t *testing.T, kind queueBackendKi
 	return obs1, bundled1, obs2, bundled2
 }
 
-// recordShardInstallQueueXFails captures truthful Stage 2.2 XFails on QueueShard:
+// recordShardInstallQueueXFails captures XFails on QueueShard:
 // recovery with R>0 leaving F=0, EscalateStuckFenced zeroing P/R, K>D quarantine,
 // and all 3 split missing-prefix causes!
 func recordShardInstallQueueXFails(t *testing.T, kind queueBackendKind, seed uint64) map[string]struct {
@@ -7221,7 +7219,7 @@ func recordShardInstallQueueXFails(t *testing.T, kind queueBackendKind, seed uin
 		xfail   shardConformXFail
 	})
 
-	// 1. Recovery with R=1 restores lsnF=R=1 (formerly Stage 2.2 XFail, now conforms on shard.Runtime!).
+	// 1.  Recovery with R=1 restores lsnF=R=1.
 	{
 		qh := newQueueTraceHarness(t, kind, 40, seed+1, func(h *queueTraceHarness) {
 			h.deferApply = false
@@ -7277,7 +7275,7 @@ func recordShardInstallQueueXFails(t *testing.T, kind queueBackendKind, seed uin
 		}
 	}
 
-	// 2. EscalateStuckFenced preserves P/R and clears only F=0 / walRegistered=false (formerly Stage 2.2 XFail, now conforms on shard.Runtime!).
+	// 2.  EscalateStuckFenced preserves P/R and clears only F=0 / walRegistered=false.
 	{
 		qh := newQueueTraceHarness(t, kind, 41, seed+5, func(h *queueTraceHarness) {
 			h.deferApply = false
@@ -7474,96 +7472,96 @@ func cloneShardTrace(t *testing.T, src []shardTraceObs) []shardTraceObs {
 var (
 	shardCommitKVExpectedGaps = map[string]shardActionGap{
 		"EnvSnapshotReset": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: shard.Runtime WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2 whereas ShardCommit.EnvSnapshotReset models N13 as one abstract step (+1); exercised truthfully as typed XFail",
 		},
 	}
 
 	shardCommitQueueExpectedGaps = map[string]shardActionGap{
 		"EnvSnapshotReset": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: shard.Runtime WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2 whereas ShardCommit.EnvSnapshotReset models N13 as one abstract step (+1); exercised truthfully as typed XFail",
 		},
 	}
 
 	shardApplyKVExpectedGaps = map[string]shardActionGap{
 		"ApplyStartPartial": {
-			Stage:  "Stage 2.8 (queue-only)",
+			Scope:  "queue",
 			Reason: "KV applies whole records/batches atomically and never enters partialApplyLSN > 0",
 		},
 		"ApplyAcquireLock": {
-			Stage:  "Stage 2.8 (queue-only)",
+			Scope:  "queue",
 			Reason: "partial-apply lock acquisition path is queue-only",
 		},
 		"ApplyFinishPartial": {
-			Stage:  "Stage 2.8 (queue-only)",
+			Scope:  "queue",
 			Reason: "partial-apply completion path is queue-only",
 		},
 		"ApplyRetryTransient": {
-			Stage:  "Stage 2.8 (queue-only)",
+			Scope:  "queue",
 			Reason: "ShardApply models transient retry on the partial-apply lock path",
 		},
 		"CheckpointDeferred": {
-			Stage:  "Stage 2.8 (queue-only)",
+			Scope:  "queue",
 			Reason: "KV never has partialApplyLSN > 0 so Checkpoint never returns Deferred",
 		},
 		"EnvReset": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: KVShard.ResetFromSnapshot clears UnhealthyError (health -> ok) whereas ShardApply.EnvReset keeps health unchanged",
 		},
 		"CloseEngine": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: KVShard.Close fences the shard and bumps stageGen whereas ShardApply.CloseEngine keeps fenced and stageGen; apply_kv_close_fences_xfail records it",
 		},
 		"QuiesceStart": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: KVShard.Close runs quiesce inside CloseEngine; apply_kv_close_fences_xfail records it",
 		},
 		"QuiesceDrainDone": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: KVShard.Close runs quiesce inside CloseEngine; apply_kv_close_fences_xfail records it",
 		},
 		"QuiesceAcquireLock": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: KVShard.Close runs quiesce inside CloseEngine; apply_kv_close_fences_xfail records it",
 		},
 	}
 
 	shardApplyQueueExpectedGaps = map[string]shardActionGap{
 		"EnvReset": {
-			Stage:  "spec",
+			Scope:  "spec",
 			Reason: "spec-model delta: QueueShard.ResetFromSnapshot clears UnhealthyError (health -> ok) whereas ShardApply.EnvReset keeps health unchanged; exercised truthfully as typed XFail",
 		},
 	}
 
 	shardInstallKVExpectedGaps = map[string]shardActionGap{
-		"EnvApplyStartPartial":       {Stage: "Stage 2.8 (queue-only)", Reason: "KV never enters partialApplyLSN > 0"},
-		"EnvApplyFinishPartial":      {Stage: "Stage 2.8 (queue-only)", Reason: "partial-apply completion is queue-only"},
-		"ReclaimCheckpointDeferred":  {Stage: "Stage 2.8 (queue-only)", Reason: "KV never returns CheckpointResult.Deferred"},
-		"RecoverInstallMarker":       {Stage: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
-		"CrashAnomalyKAheadOfD":      {Stage: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R; typed XFail at the crash line"},
-		"RecoverQuarantineKAheadOfD": {Stage: "spec", Reason: "paired with CrashAnomalyKAheadOfD XFail"},
-		"RecoverQuarantineMarker":    {Stage: "kv", Reason: "KV quarantine marker recovery covered in kv_pipeline_conformance_test.go"},
-		"RecoverCleanUpToDate":       {Stage: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in kv_shard_test.go"},
-		"RecoverReplayFromCheckpoint": {Stage: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in kv_shard_test.go"},
-		"EnvLatchFatalHealth":               {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
-		"EnvWALHalt":                        {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
-		"InstallRemoveMarkerIndeterminate":  {Stage: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
-		"InstallAbortRestoreMarkerAndWipe":  {Stage: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
-		"InstallAbortMarkerUnavailable":     {Stage: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"EnvApplyStartPartial":             {Scope: "queue", Reason: "KV never enters partialApplyLSN > 0"},
+		"EnvApplyFinishPartial":            {Scope: "queue", Reason: "partial-apply completion is queue-only"},
+		"ReclaimCheckpointDeferred":        {Scope: "queue", Reason: "KV never returns CheckpointResult.Deferred"},
+		"RecoverInstallMarker":             {Scope: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
+		"CrashAnomalyKAheadOfD":            {Scope: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R; typed XFail at the crash line"},
+		"RecoverQuarantineKAheadOfD":       {Scope: "spec", Reason: "paired with CrashAnomalyKAheadOfD XFail"},
+		"RecoverQuarantineMarker":          {Scope: "kv", Reason: "KV quarantine marker recovery covered in kv_pipeline_conformance_test.go"},
+		"RecoverCleanUpToDate":             {Scope: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in kv_shard_test.go"},
+		"RecoverReplayFromCheckpoint":      {Scope: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in kv_shard_test.go"},
+		"EnvLatchFatalHealth":              {Scope: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
+		"EnvWALHalt":                       {Scope: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"InstallRemoveMarkerIndeterminate": {Scope: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 	}
 
 	shardInstallQueueExpectedGaps = map[string]shardActionGap{
-		"RecoverInstallMarker":              {Stage: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
-		"CrashAnomalyKAheadOfD":             {Stage: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R"},
-		"RecoverQuarantineKAheadOfD":        {Stage: "spec", Reason: "paired with CrashAnomalyKAheadOfD"},
-		"RecoverCleanUpToDate":              {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in queue_shard_test.go"},
-		"RecoverReplayFromCheckpoint":       {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in queue_shard_test.go"},
-		"EnvLatchFatalHealth":               {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
-		"EnvWALHalt":                        {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
-		"InstallRemoveMarkerIndeterminate":  {Stage: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
-		"InstallAbortRestoreMarkerAndWipe":  {Stage: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
-		"InstallAbortMarkerUnavailable":     {Stage: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"RecoverInstallMarker":             {Scope: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
+		"CrashAnomalyKAheadOfD":            {Scope: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R"},
+		"RecoverQuarantineKAheadOfD":       {Scope: "spec", Reason: "paired with CrashAnomalyKAheadOfD"},
+		"RecoverCleanUpToDate":             {Scope: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in queue_shard_test.go"},
+		"RecoverReplayFromCheckpoint":      {Scope: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in queue_shard_test.go"},
+		"EnvLatchFatalHealth":              {Scope: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
+		"EnvWALHalt":                       {Scope: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"InstallRemoveMarkerIndeterminate": {Scope: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 	}
 )
 
@@ -7604,7 +7602,6 @@ func TestShardEverystateConform(t *testing.T) {
 				obsFollower, bFollower := recordShardCommitKVFollowerRealBudget(t, kind, 11101)
 				requireShardConform(t, everystateBin, "ShardCommit", nil, bFollower, kvCov, "commit_kv_follower_budget_"+string(kind), obsFollower)
 
-				// Formerly Stage 2.2 XFails — now all conform on shard.Runtime!
 				obsTrunc, bTrunc := recordShardCommitKVTruncateResetGenXFail(t, kind, 11151)
 				requireShardConform(t, everystateBin, "ShardCommit", nil, bTrunc, kvCov, "commit_kv_truncate_resetgen_"+string(kind), obsTrunc)
 
@@ -7619,7 +7616,7 @@ func TestShardEverystateConform(t *testing.T) {
 					// Intentional spec-model delta: shard.Runtime WipeForInstall bumps stageGen
 					// before wiping (+1) and ResetFromSnapshot bumps stageGen again (+1, total +2),
 					// whereas ShardCommit.EnvSnapshotReset models N13 as one abstract step (+1).
-					Stage:    "spec",
+					Scope:    "spec",
 					Reason:   "spec-model delta: WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2, whereas ShardCommit.EnvSnapshotReset models N13 as one step (+1)",
 					Action:   "EnvSnapshotReset",
 					Observed: map[string]any{"stageGen": 3},
@@ -7632,7 +7629,6 @@ func TestShardEverystateConform(t *testing.T) {
 				obsPrimary, bPrimary := recordShardCommitQueuePrimaryLifecycle(t, kind, 12001)
 				requireShardConform(t, everystateBin, "ShardCommit", nil, bPrimary, queueCov, "commit_queue_primary_"+string(kind), obsPrimary)
 
-				// Formerly Stage 2.2 XFails — now all conform on shard.Runtime!
 				obsCrash, bCrash := recordShardCommitQueueCrashClean(t, kind, 12051)
 				requireShardConform(t, everystateBin, "ShardCommit", nil, bCrash, queueCov, "commit_queue_crash_clean_"+string(kind), obsCrash)
 
@@ -7646,7 +7642,7 @@ func TestShardEverystateConform(t *testing.T) {
 					// Intentional spec-model delta: shard.Runtime WipeForInstall bumps stageGen
 					// before wiping (+1) and ResetFromSnapshot bumps stageGen again (+1, total +2),
 					// whereas ShardCommit.EnvSnapshotReset models N13 as one abstract step (+1).
-					Stage:    "spec",
+					Scope:    "spec",
 					Reason:   "spec-model delta: WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2, whereas ShardCommit.EnvSnapshotReset models N13 as one step (+1)",
 					Action:   "EnvSnapshotReset",
 					Observed: map[string]any{"stageGen": 3},
@@ -7664,8 +7660,8 @@ func TestShardEverystateConform(t *testing.T) {
 		})
 
 		t.Run("Run", func(t *testing.T) {
-			// Run primary CreateRecord/DeleteRecord mutations use Path B's
-			// apply-before-commit exception (A <= S, modeled by RunPipeline.tla),
+			// Run primary CreateRecord/DeleteRecord mutations can take effect before
+			// commit (A <= S, modeled by RunPipeline.tla),
 			// whereas follower ListStaging replication and primary fence/barrier/
 			// escalate lifecycle paths strictly preserve ShardCommit.tla's A <= C.
 			obsFollower, bFollower := recordShardCommitRunFollowerTrace(t, 14001)
@@ -7700,7 +7696,7 @@ func TestShardEverystateConform(t *testing.T) {
 					// Intentional spec-model delta: KVShard.Close fences the shard and bumps
 					// stageGen so in-flight writers observe fence immediately; ShardApply.CloseEngine
 					// leaves fenced and stageGen unchanged.
-					Stage:  "spec",
+					Scope:  "spec",
 					Reason: "spec-model delta: KVShard.Close fences the shard, so IsFenced is true and stageGen goes up by one, whereas ShardApply.CloseEngine keeps fenced and stageGen",
 					Action: "CloseEngine",
 					Observed: map[string]any{
@@ -7720,7 +7716,7 @@ func TestShardEverystateConform(t *testing.T) {
 						// UnhealthyError on clean snapshot reset (health -> ok), and
 						// WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2 (2 -> 4),
 						// whereas ShardApply.EnvReset leaves health unchanged and bumps stageGen +1 (2 -> 3).
-						Stage:  "spec",
+						Scope:  "spec",
 						Reason: "spec-model delta: KVShard.ResetFromSnapshot clears UnhealthyError (health -> ok) and WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2, whereas ShardApply.EnvReset keeps health unchanged and bumps stageGen +1",
 						Action: "EnvReset", Observed: map[string]any{"fatalSeen": false, "health": "ok", "stageGen": 4},
 					})
@@ -7746,7 +7742,7 @@ func TestShardEverystateConform(t *testing.T) {
 						// UnhealthyError on clean snapshot reset (health -> ok), and
 						// WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2 (2 -> 4),
 						// whereas ShardApply.EnvReset leaves health unchanged and bumps stageGen +1 (2 -> 3).
-						Stage:  "spec",
+						Scope:  "spec",
 						Reason: "spec-model delta: QueueShard.ResetFromSnapshot clears UnhealthyError (health -> ok) and WipeForInstall (+1) + ResetFromSnapshot (+1) bumps stageGen +2, whereas ShardApply.EnvReset keeps health unchanged and bumps stageGen +1",
 						Action: "EnvReset", Observed: map[string]any{"fatalSeen": false, "health": "ok", "stageGen": 4},
 					})
@@ -7794,7 +7790,6 @@ func TestShardEverystateConform(t *testing.T) {
 				obsRecZero := recordShardInstallKVRecoveryZeroR(t, kind, 31201)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, nil, kvCov, "install_kv_recovery_zero_r_"+string(kind), obsRecZero)
 
-				// Formerly Stage 2.2 XFails — now conform on shard.Runtime!
 				obsRecR := recordShardInstallKVRecoveryWithRFloorXFail(t, kind, 31251)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, nil, kvCov, "install_kv_recovery_with_r_floor_"+string(kind), obsRecR)
 
@@ -7817,7 +7812,7 @@ func TestShardEverystateConform(t *testing.T) {
 
 		t.Run("Queue", func(t *testing.T) {
 			forEachQueueBackend(t, func(t *testing.T, kind queueBackendKind) {
-				// Formerly Stage 2.2 XFails — now conform on shard.Runtime!
+
 				obsReclaim, bReclaim := recordShardInstallQueueReclaimAndSnapshotSend(t, kind, 32001)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, bReclaim, queueCov, "install_queue_reclaim_snapsend_"+string(kind), obsReclaim)
 
@@ -7872,7 +7867,7 @@ func TestShardEverystateConform(t *testing.T) {
 }
 
 // =============================================================================
-// U9: IdemStore shard.Runtime TraceSink Conformance (ShardCommit, ShardApply, ShardInstall)
+// IdemStore shard.Runtime TraceSink Conformance (ShardCommit, ShardApply, ShardInstall)
 // =============================================================================
 
 type idemRecordedRuntimeEvent struct {
@@ -8527,7 +8522,7 @@ func recordShardInstallIdemTrace(t *testing.T, mode idemBackendMode, seed uint64
 }
 
 // =============================================================================
-// Stage 5: Run Engine shard.Runtime TraceSink Conformance
+// Run Engine shard.Runtime TraceSink Conformance
 // (ShardCommit, ShardApply, ShardInstall)
 // =============================================================================
 
@@ -8809,7 +8804,7 @@ func recordShardCommitRunFollowerTrace(t *testing.T, seed uint64) ([]shardTraceO
 
 // recordShardCommitRunPrimaryLifecycleTrace drives bounded primary lifecycle
 // transitions (Fence, Unfence, AppendTermBarrier, EscalateStuckFenced) on a
-// real *record/engine.Engine where A <= C <= D <= S holds strictly.
+// real *record/engine.Engine where A <= C <= D <= S is enforced.
 func recordShardCommitRunPrimaryLifecycleTrace(t *testing.T, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	const shardID uint32 = 1

@@ -1392,9 +1392,7 @@ func setTestStageOnly(sh *Shard, enabled bool) {
 	sh.EnableCommitTracking(enabled)
 }
 
-// TestQueueShardDuplicateEnqueueRespectsPausedFencedUnhealthy is a regression
-// test for Bug B5: duplicate Enqueue must NOT bypass paused ops, fenced state,
-// or fatal unhealthy state by returning ErrDuplicateItem early.
+// an early ErrDuplicateItem would hide a paused, fenced, or unhealthy shard.
 func TestQueueShardDuplicateEnqueueRespectsPausedFencedUnhealthy(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
@@ -1459,9 +1457,8 @@ func TestQueueShardDuplicateEnqueueRespectsPausedFencedUnhealthy(t *testing.T) {
 	}
 }
 
-// TestQueueShardFlushPendingReplicatedContextCloseRace is a -race stress test
-// for Bug B6: FlushPendingReplicatedContext must route through rt.TrackFlush so
-// concurrent Shard.Close never races WaitGroup.Add vs WaitGroup.Wait.
+// FlushPendingReplicatedContext uses rt.TrackFlush so Close cannot finish
+// while a flush is starting.
 func TestQueueShardFlushPendingReplicatedContextCloseRace(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
@@ -1519,7 +1516,7 @@ func TestQueueShardFlushPendingReplicatedContextCloseRace(t *testing.T) {
 }
 
 // TestQueueShardStageRejectsWhenLastApplyErrorSet is a regression test for
-// P1 #7: Shard.Stage must reject staging with queue.ErrFenced when the active
+// Shard.Stage must reject staging with queue.ErrFenced when the active
 // Table has a non-validation LastApplyError set, without appending to the WAL.
 func TestQueueShardStageRejectsWhenLastApplyErrorSet(t *testing.T) {
 	ctx := context.Background()
@@ -1562,7 +1559,7 @@ func TestQueueShardStageRejectsWhenLastApplyErrorSet(t *testing.T) {
 }
 
 // TestQueueTableCommitAndWaitPendingEnqueueRespectRuntimePauseAndHealth is a
-// regression test for P1 #8: Table.Commit and Table.waitPendingEnqueue must
+// Table.Commit and Table.waitPendingEnqueue must
 // route apply through shard.Runtime so PauseAndDrainApply and fatal health
 // latch block ALL caller-side applies.
 func TestQueueTableCommitAndWaitPendingEnqueueRespectRuntimePauseAndHealth(t *testing.T) {
@@ -1632,7 +1629,7 @@ func TestQueueTableCommitAndWaitPendingEnqueueRespectRuntimePauseAndHealth(t *te
 }
 
 // TestQueueFollowerDeferApplyFalseAppliesSynchronously is a regression test for
-// P1 #9: a queue follower with DeferApply=false has no background applier, so
+// a queue follower with DeferApply=false has no background applier, so
 // ApplyReplicatedWithCommit must synchronously drain committed records into DRAM.
 func TestQueueFollowerDeferApplyFalseAppliesSynchronously(t *testing.T) {
 	ctx := context.Background()

@@ -1858,7 +1858,7 @@ func snapshotDedicatedRAMChunkLocked(
 		return ramDedicatedChunk{}, fmt.Errorf("%w: invalid RAM startPage %d FirstRecOff=%d ValidBytes=%d", ErrCorruptData, startPage, startFirst, startValid)
 	}
 
-	// Phase 1: Walk page headers in O(batchPages) to select [startPage .. endPage].
+	// walk page headers in O(batchPages) to select [startPage ..  endPage].
 	endPage := startPage
 	var itemsInWindow uint32
 	var bytesAfterSkip int64
@@ -1905,7 +1905,7 @@ func snapshotDedicatedRAMChunkLocked(
 		}
 	}
 
-	// Phase 2: Include continuation bytes of any record that started in
+	// include continuation bytes of any record that started in
 	// [startPage .. endPage] and spills into subsequent page(s).
 	tailPage := uint16(0)
 	tailBytes := 0
@@ -1946,7 +1946,7 @@ func snapshotDedicatedRAMChunkLocked(
 
 	reachedEnd := nextP > lastPage || (!hasTailAnchor && nextP >= lastPage)
 
-	// Phase 3: Copy selected payload bytes into a single contiguous buffer.
+	// copy selected payload bytes into a single contiguous buffer.
 	stream := make([]byte, 0, totalCopyBytes)
 	anchors := make([]ramPageAnchor, 0, int(endPage-startPage)+2)
 	for p := startPage; p <= endPage; p++ {

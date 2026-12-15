@@ -155,7 +155,7 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 // batchSize <= 0, sweeps all currently allocated run slots once in bounded
 // chunks of t.coldRunEvictBatchSize (used prior to 0x13 capture) so hot runs
 // ahead of cold runs never block eviction.
-// Caller locks coldGateMu (and MUST NOT lock cmu, st.mu, trackerMu, or runs.mu).
+// caller locks coldGateMu (and must not own cmu, st.mu, trackerMu, or runs.mu).
 func (t *Table) evictEligibleColdRunsUnderColdGateLocked(batchSize int) (int, error) {
 	if !t.coldRunEvictionEnabled || t.coldIdx == nil || t.closed.Load() || t.partialApplyLSNAtomic.Load() != 0 {
 		return 0, nil
@@ -317,7 +317,7 @@ func (t *Table) evictOneColdRunBatchUnderColdGateLocked(limit, maxSlotScan int) 
 
 // hydrateColdRunsUnderColdGateLocked atomically moves target evicted runs ('t')
 // and/or pending finalizes ('f'/'k') from ColdIndex back into DRAM t.runs and
-// t.pendingFinalizes. Caller locks coldGateMu (and MUST NOT lock cmu, st.mu,
+// t.pendingFinalizes.  Caller locks coldGateMu (and must not own cmu, st.mu,
 // trackerMu, or runs.mu).
 func (t *Table) hydrateColdRunsUnderColdGateLocked(runGIDs [][16]byte, pendingFinItemKeys []queue.ItemKey) (int, error) {
 	if t.coldIdx == nil || (len(runGIDs) == 0 && len(pendingFinItemKeys) == 0) {
@@ -480,7 +480,7 @@ func (t *Table) hydrateColdRunsUnderColdGateLocked(runGIDs [][16]byte, pendingFi
 // When maxBatch > 0, spills up to maxBatch entries within a bounded traversal
 // using a resumable cursor across calls so an ineligible head never starves
 // later entries. When maxBatch <= 0, sweeps the current queue from head to tail
-// once in bounded chunks. Caller locks coldGateMu (and MUST NOT lock cmu).
+// once in bounded chunks.  Caller locks coldGateMu (and must not own cmu).
 func (t *Table) spillPendingFinalizesUnderColdGateLocked(maxBatch int) (int, error) {
 	if !t.coldRunEvictionEnabled || t.coldIdx == nil || t.closed.Load() || t.partialApplyLSNAtomic.Load() != 0 {
 		return 0, nil
@@ -654,7 +654,7 @@ func (t *Table) spillOnePendingFinalizeBatchUnderColdGateLocked(startGID [16]byt
 // entries from ColdIndex ('f'/'k'), atomically hydrating their evicted 't' runs
 // and inserting each F into FinalizePointer.hw. Supports the 1-slot
 // anti-starvation progress rule when all materialized F slots are sleeping.
-// Caller MUST NOT hold coldGateMu or cmu.
+// the caller must not own coldGateMu or cmu.
 func (t *Table) materializeColdPendingFinalizes(maxBatch int, nowMS int64, antiStarvation bool) (int, error) {
 	if t.coldIdx == nil || t.closed.Load() || t.evictedPendingFinCount.Load() == 0 || t.partialApplyLSNAtomic.Load() != 0 || t.stagedRunCancelEpochLoad() != 0 {
 		return 0, nil
@@ -1009,7 +1009,7 @@ scanLoop:
 
 // beginRunOwnerSeqLocked transitions runOwnerSeq from even to odd to fence
 // lock-free readers across a run/pending-finalize ownership transfer. Callers
-// MUST hold t.cmu. Re-entrant: if runOwnerSeq is already odd (for example,
+// must own t.cmu.  Re-entrant: if runOwnerSeq is already odd (for example,
 // inside an enclosing wide cold cancel), it returns false so nested ownership
 // transfers do not invert the parity bit back to even prematurely.
 func (t *Table) beginRunOwnerSeqLocked() bool {
@@ -1240,7 +1240,7 @@ func (t *Table) lookupColdPendingFinalizeByItemKeyWithSeqlock(itemKey queue.Item
 
 // checkCanAcquireWithCold performs the fast-fail singleton lock check across
 // DRAM t.runs and ColdIndex ('l'/'t') using odd/even runOwnerSeq retries.
-// Caller MUST NOT hold cmu, st.mu, trackerMu, or runs.mu.
+// the caller must not own cmu, st.mu, trackerMu, or runs.mu.
 func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) error {
 	if t.coldIdx == nil {
 		return t.runs.CheckCanAcquire(lk, groupID)
@@ -1822,7 +1822,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 // and 'k' references off-cmu under coldGateMu, hydrates all target evicted
 // runs + pending finalizes into DRAM, and records any 'k' presence hits for
 // CancelItem / MutateItemByID(Delete) in coldCache.
-// Caller locks coldGateMu (and MUST NOT lock cmu).
+// caller locks coldGateMu (and must not own cmu).
 func (t *Table) resolveAndHydrateApplyColdRunsUnderColdGateLocked(needs applyColdRunNeeds, coldCache *applyColdCache) error {
 	if needs.isEmpty() || t.coldIdx == nil {
 		return nil

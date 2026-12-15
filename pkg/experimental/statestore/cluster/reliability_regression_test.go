@@ -437,7 +437,7 @@ func TestControllerDefaultWiringAndLeaseDrainProtection(t *testing.T) {
 // TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN verifies:
 //  1. Under durable-only acks, election ranks DurableLSN ahead of AppliedLSN so
 //     the follower with the highest durable log wins.
-//  2. Replicator.CanShrinkPeer refuses to eject the sole follower holding
+//  2. Replicator.CanShrinkPeer refuses to eject the sole follower storing
 //     committedLSN while another in-sync follower lags, and flushes primary WAL
 //     when dropping to RF=1.
 func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testing.T) {
@@ -498,7 +498,7 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 	elected, _ := coord.Table().Shard(s.ShardID)
 	require.Equal(t, fA, elected.Primary, "must elect follower with highest DurableLSN ahead of AppliedLSN")
 
-	// 2. Replicator.CanShrinkPeer protects the sole follower holding committedLSN.
+	// 2.  Replicator.CanShrinkPeer protects the sole follower at committedLSN.
 	mt := cluster.NewMemTransport(clk)
 	var blockF2 atomic.Bool
 	blockF2.Store(true)
@@ -558,7 +558,7 @@ func TestRF3ElectsHighestDurableLSNAndCanShrinkPeerProtectsCommittedLSN(t *testi
 
 	// Shrinking f1 MUST be forbidden (f2 lags behind committedLSN=1), whereas
 	// shrinking lagging f2 is allowed because f1 covers committedLSN=1.
-	require.False(t, rep.CanShrinkPeer("f1"), "must not shrink sole follower holding committedLSN while f2 lags")
+	require.False(t, rep.CanShrinkPeer("f1"), "must not shrink sole follower at committedLSN while f2 lags")
 	require.True(t, rep.CanShrinkPeer("f2"), "shrinking lagging f2 is safe because f1 covers committedLSN")
 
 	// Shrink f2 out of InSync (leaving only f1). Dropping to RF=1 by shrinking
@@ -662,7 +662,7 @@ func TestConcurrentRF3CatchupDistinctSessionsAndAbortCleanup(t *testing.T) {
 	require.NoError(t, errs[1])
 	require.Equal(t, 0, primary.replica.ActiveCatchupSessions(), "no pinned catchup sessions may leak")
 
-	// Both followers must hold every run.
+	// both followers must store every run.
 	for _, id := range ids {
 		ok1, err := f1.eng.RecordExists(ctx, id.RunID)
 		require.NoError(t, err)
@@ -1261,9 +1261,9 @@ func TestPostTermBarrierPrimaryCrashAndRebootRecoversShard(t *testing.T) {
 			return sr.Primary == newP && sr.Term == 2 && sr.MinCommittedTerm == 2 && rep != nil && rep.IsOpen()
 		})
 
-		// Verify oldP already holds Term 2 durably on disk right after confirm.
+		// verify oldP already contains Term 2 durably on disk right after confirm.
 		oldTerm, _, _, _ := gc.nodes[oldP].Engine(sid).WALState()
-		require.GreaterOrEqual(t, oldTerm, uint64(2), "surviving in-sync follower must hold durable RecTermBarrier(2) before confirm")
+		require.GreaterOrEqual(t, oldTerm, uint64(2), "surviving in-sync follower must store durable RecTermBarrier(2) before confirm")
 
 		// Crash newP immediately after barrier confirmation (and optionally oldP too).
 		gc.crashNode(newP, sim.PowerLossDropAll)
@@ -1713,7 +1713,7 @@ func TestCatchupSessionReapedAfterAllFilesServedWithoutDone(t *testing.T) {
 		}
 	}
 
-	// Advance SimClock past the bounded Phase-3 inactivity window (4 * 500ms = 2s).
+	// advance SimClock past the bounded replay inactivity window (4 * 500ms = 2s).
 	for range 6 {
 		clk.Advance(500 * time.Millisecond)
 		time.Sleep(5 * time.Millisecond)
@@ -2093,7 +2093,7 @@ func TestIdemStoreUncommittedOverwriteReclaimAndExpiredTombstone(t *testing.T) {
 	store.EnableCommitTracking(true)
 	store.Unfence(1)
 
-	// Commit LSN 1 immediately; hold LSN 2 uncommitted so we can verify
+	// Commit LSN 1 immediately; leave LSN 2 uncommitted so we can verify
 	// ReclaimWAL (snapFS == nil) and Snapshot preserve the prior committed entry.
 	blockCh := make(chan struct{})
 	stagedLSN2 := make(chan struct{})

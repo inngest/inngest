@@ -110,7 +110,7 @@ func TestDecodeWALMigrateRunBoundsCounts(t *testing.T) {
 	}
 }
 
-// TestDecodeWALDeleteRunBoundsPrevGlobalKeys verifies Code P2-3: stomping the
+// TestDecodeWALDeleteRunBoundsPrevGlobalKeys verifies stomping the
 // trailing nPrev count in a RecDeleteRun payload to 65535 must return
 // ErrCorruptFrame without allocating a slice sized from the untrusted count.
 func TestDecodeWALDeleteRunBoundsPrevGlobalKeys(t *testing.T) {

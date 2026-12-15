@@ -330,7 +330,7 @@ ApplyLimit ==
     [] BugApplyAbovePersistedCommit -> ShardLSN!MinLSN(commitLSN, Len(wal))
     [] OTHER -> ShardLSN!MinLSN(persistedCommit, commitLSN)
 
-\* apply phase 1.  the apply worker reads the limit and chooses the last LSN
+\* apply.  the apply worker reads the limit and chooses the last LSN
 \* of its batch.
 StartApply ==
   /\ Usable
@@ -342,7 +342,7 @@ StartApply ==
                  kvReclaim, snap, snapPinActive, installMarker, needsCatchup,
                  mustCatchup, quarPhase, installPhase>>
 
-\* apply phase 2.  the batch comes from the overlay and the marker moves in
+\* apply.  the batch comes from the overlay and the marker moves in
 \* the same batch.  a worker that started before the shard was reset for an
 \* install must not write to the engine of the new shard.
 FinishApply ==
@@ -381,7 +381,7 @@ FlushEngine ==
                  kvReclaim, kvApply, snap, snapPinActive, installMarker,
                  needsCatchup, mustCatchup, quarPhase, installPhase>>
 
-\* reclaim phase 1.  read the applied LSN, then flush the engine.
+\* reclaim.  read the applied LSN, then flush the engine.
 StartReclaim ==
   /\ ~kvReclaim.active /\ ~needsCatchup /\ ~mustCatchup /\ quarPhase = "none"
   /\ (~fenced \/ BugReclaimIgnoresFenceOrGen)
@@ -393,7 +393,7 @@ StartReclaim ==
                  snap, snapPinActive, installMarker, needsCatchup, mustCatchup,
                  quarPhase, installPhase>>
 
-\* reclaim phase 2.  check the fence and the WAL reset again, then move the
+\* reclaim.  check the fence and the WAL reset again, then move the
 \* checkpoint (clamped by any live snapshot WAL pin).  the checkpoint write
 \* also persists the commit point.
 FinishReclaim ==

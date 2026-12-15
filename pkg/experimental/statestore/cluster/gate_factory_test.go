@@ -2675,7 +2675,7 @@ func (w *queueGateWorkload) ExerciseTinyLimits(t *testing.T, ctx context.Context
 	)
 	for i := range 2 {
 		seq := uint64(i + 1)
-		key := fmt.Sprintf("q-tiny-hold-%d", seq)
+		key := fmt.Sprintf("q-tiny-lease-%d", seq)
 		inKeys[i] = key
 		ptr, gid := w.makePointer(seq)
 		payload := gateDeterministicPayload(w.seed, seq, 2200)
@@ -4010,7 +4010,7 @@ func runGateUncommittedSuffixDivergenceUnderPartitionForFactory(t *testing.T, f 
 		return f2Node.HandleRPC(c, msgID, payload)
 	})
 
-	// 3. Partition prim <-> f2 while keeping prim <-> f1 connected. Stage 2
+	// 3.  Partition prim <-> f2 while keeping prim <-> f1 connected.  stage two
 	// uncommitted writes directly on prim so they replicate durably into f1's
 	// WAL only while blocking on f2.
 	primAddr := gc.nodeSpecs[prim].Addr
@@ -5411,9 +5411,9 @@ func runGateContinuousWriterChaosCatchupForFactory(t *testing.T, f gateEngineFac
 	require.Positive(t, ackedDuringCatchup.Load(), "expected acked continuous writes during catchup windows")
 	require.Positive(t, readOps.Load(), "expected concurrent reads")
 
-	// Phase 4: Convergence (durableLSN, CommittedLSN, AppliedLSN) + shared WAL reclaim
+	// convergence (durableLSN, CommittedLSN, AppliedLSN) + shared WAL reclaim
 	// + transfer primary to wiped follower.
-	waitAllDurableCommittedApplied("phase4_before_reclaim")
+	waitAllDurableCommittedApplied("before_reclaim")
 
 	for _, id := range nodeOrder {
 		n := getNode(id)

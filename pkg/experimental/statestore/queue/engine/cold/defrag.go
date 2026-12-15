@@ -89,7 +89,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 	}
 
 	// Age-based rewrite may need to seal low-traffic active 0x11 shared blocks
-	// or active 0x10/0x12 dedicated buffers holding old segments so they enter
+	// or active 0x10/0x12 dedicated buffers containing old segments so they enter
 	// the normal sealed-block defrag rewrite path and advance MinLiveSegmentLSN.
 	if isDead != nil && opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 {
 		if err := s.sealAgedActiveWritersLocked(opts.MinAgeRewriteLSN, opts.ScrubBarrierLSN, maxScrub); err != nil {
@@ -1166,9 +1166,9 @@ func (s *ODirectFIFOWheelStore) replaceSegLocked(orig, replacement *coldSegRef) 
 }
 
 // sealAgedActiveWritersLocked seals up to limit low-traffic active 0x11 shared
-// writers and active 0x10/0x12 dedicated buffers holding segments older than
+// writers and active 0x10/0x12 dedicated buffers containing segments older than
 // minAgeRewriteLSN (and below scrubBarrierLSN) so DefragStepItems can rewrite
-// them with ScrubBarrierLSN and advance MinLiveSegmentLSN. Caller holds s.mu.
+// them with ScrubBarrierLSN and advance MinLiveSegmentLSN.  the caller owns s.mu.
 func (s *ODirectFIFOWheelStore) sealAgedActiveWritersLocked(minAgeRewriteLSN, scrubBarrierLSN uint64, limit int) error {
 	if limit <= 0 {
 		return nil

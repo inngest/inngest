@@ -823,11 +823,11 @@ func TestFinalizeStructural_CancelItemNoColdIndexReadInApply(t *testing.T) {
 	stepPtr := makeRunTestPtr(sc, 2)
 	now := clk.NowMS()
 	runID := makeGroupIDWithTS(now, 1)
-	startKey, startToken := confirmedFinalizeStart(t, leader.tbl, clk, startPtr, runID, "m3-start")
+	startKey, startToken := confirmedFinalizeStart(t, leader.tbl, clk, startPtr, runID, "replay-start")
 
 	if _, err := leader.tbl.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: stepPtr,
-		ItemID:  []byte("m3-filler"),
+		ItemID:  []byte("replay-filler"),
 		GroupID: makeGroupIDWithTS(now, 9),
 		AtMS:    now,
 	}); err != nil {
@@ -835,7 +835,7 @@ func TestFinalizeStructural_CancelItemNoColdIndexReadInApply(t *testing.T) {
 	}
 	step, err := leader.tbl.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: stepPtr,
-		ItemID:  []byte("m3-step"),
+		ItemID:  []byte("replay-step"),
 		GroupID: runID,
 		AtMS:    now + 10,
 	})
@@ -910,7 +910,7 @@ func TestFinalizeStructural_ReplayFlushThresholdExcludesFinalizePool(t *testing.
 	sc := makeFullScope(47, 1, 1, 4701)
 	ptr := makeRunTestPtr(sc, 1)
 	for i := 0; i < 3; i++ {
-		key, tok := confirmedFinalizeStart(t, tbl, clk, ptr, makeGroupIDWithTS(clk.NowMS(), uint64(i+1)), "m4-start-"+string(rune('a'+i)))
+		key, tok := confirmedFinalizeStart(t, tbl, clk, ptr, makeGroupIDWithTS(clk.NowMS(), uint64(i+1)), "pool-start-"+string(rune('a'+i)))
 		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: key, LeaseToken: tok, ClientID: "w1"}); err != nil {
 			t.Fatalf("AckLease %d: %v", i, err)
 		}
@@ -938,7 +938,7 @@ func TestFinalizeStructural_RequeueAcrossL4RejectedForCountedJob(t *testing.T) {
 	ptr := makeRunTestPtr(sc, 1)
 	otherPtr := makeRunTestPtr(otherSc, 1)
 	runID := makeGroupIDWithTS(clk.NowMS(), 1)
-	key, token := confirmedFinalizeStart(t, tbl, clk, ptr, runID, "m5-start")
+	key, token := confirmedFinalizeStart(t, tbl, clk, ptr, runID, "retry-start")
 
 	// staging rejects the move, so no WAL record is written.
 	appliedBefore := tbl.AppliedLSN()
@@ -971,7 +971,7 @@ func TestFinalizeStructural_RequeueAcrossL4RejectedForCountedJob(t *testing.T) {
 	free := makeGroupIDWithTS(clk.NowMS(), 2)
 	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr,
-		ItemID:  []byte("m5-free"),
+		ItemID:  []byte("retry-free"),
 		GroupID: free,
 		AtMS:    clk.NowMS() - 1,
 	}); err != nil {

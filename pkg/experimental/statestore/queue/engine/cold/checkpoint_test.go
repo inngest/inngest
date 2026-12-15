@@ -158,35 +158,35 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 		}
 
 		// 1. Append batch 1 to ptr=10 and flush.
-		wave1 := []ColdItem{
+		firstBatch := []ColdItem{
 			makeTestItem(10, PointerHashFromUint64(10), now+1, now, 10, 512),
 			makeTestItem(11, PointerHashFromUint64(10), now+2, now, 11, 512),
 		}
-		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, wave1); err != nil {
-			t.Fatalf("AppendFIFO wave1: %v", err)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, firstBatch); err != nil {
+			t.Fatalf("AppendFIFO firstBatch: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
-			t.Fatalf("FlushUpTo wave1: %v", err)
+			t.Fatalf("FlushUpTo firstBatch: %v", err)
 		}
 
 		// 2. Drain batch 1 completely.
 		var drained1 []ColdItem
 		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &drained1)
-		if err != nil || !ps.ColdEmpty || len(drained1) != len(wave1) {
-			t.Fatalf("PopFIFO wave1: len=%d empty=%v err=%v", len(drained1), ps.ColdEmpty, err)
+		if err != nil || !ps.ColdEmpty || len(drained1) != len(firstBatch) {
+			t.Fatalf("PopFIFO firstBatch: len=%d empty=%v err=%v", len(drained1), ps.ColdEmpty, err)
 		}
 
 		// 3. Re-append batch 2 to the SAME ptr=10, flush, and checkpoint!
-		wave2 := []ColdItem{
+		secondBatch := []ColdItem{
 			makeTestItem(20, PointerHashFromUint64(10), now+10, now, 20, 512),
 			makeTestItem(21, PointerHashFromUint64(10), now+11, now, 21, 512),
 			makeTestItem(22, PointerHashFromUint64(10), now+12, now, 22, 512),
 		}
-		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, wave2); err != nil {
-			t.Fatalf("AppendFIFO wave2: %v", err)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, secondBatch); err != nil {
+			t.Fatalf("AppendFIFO secondBatch: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
-			t.Fatalf("FlushUpTo wave2: %v", err)
+			t.Fatalf("FlushUpTo secondBatch: %v", err)
 		}
 		if err := s.WriteCheckpoint(ctx, 1, CheckpointData{
 			CheckpointLSN:      22,
@@ -219,11 +219,11 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 				break
 			}
 		}
-		if len(got) != len(wave2) {
-			t.Fatalf("recovered %d items, want %d (wave2)", len(got), len(wave2))
+		if len(got) != len(secondBatch) {
+			t.Fatalf("recovered %d items, want %d (secondBatch)", len(got), len(secondBatch))
 		}
-		for i := range wave2 {
-			assertItemsEqual(t, got[i], wave2[i])
+		for i := range secondBatch {
+			assertItemsEqual(t, got[i], secondBatch[i])
 		}
 	}
 

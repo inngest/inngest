@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -340,7 +340,7 @@ func TestNewPrimaryKeepsPreBarrierTailUncommitted(t *testing.T) {
 		defer cancel()
 		_, _ = extSvc(p.eng).SaveStep(wctx, id, "s1", []byte(`"unacked"`))
 	}()
-	waitUntil(t, 3*time.Second, "a holds the unacked record", func() bool {
+	waitUntil(t, 3*time.Second, "a contains the unacked record", func() bool {
 		_, dur, _, _ := a.eng.WALState()
 		return dur > aTipBefore
 	})

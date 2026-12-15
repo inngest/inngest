@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
-	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -397,13 +397,13 @@ func TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99(t *testing.T) {
 		return replicas[primaryID].Mode() == ModeFollower && replicas[newPrimaryID].IsOpen()
 	}, 3*time.Second, 5*time.Millisecond, "old primary must demote to follower and new primary must open")
 
-	// Primary engine telemetry still holds the old 60ms apply + cold-read samples,
+	// Primary engine telemetry still contains the old 60ms apply + cold-read samples,
 	// yet the demoted follower's BuildReport MUST report follower-only latency
 	// and never carry over DiskReadP99US or QueueDepth.
 	require.GreaterOrEqual(t, engines[primaryID].Telemetry().LocalApplyP99US, uint64(50_000),
-		"engine telemetry should still hold the recent primary sample to prove no carryover")
+		"engine telemetry should still contain the recent primary sample to prove no carryover")
 	require.GreaterOrEqual(t, engines[primaryID].Telemetry().DiskReadP99US, uint64(50_000),
-		"engine telemetry should still hold the recent cold-read sample to prove no carryover")
+		"engine telemetry should still contain the recent cold-read sample to prove no carryover")
 	demotedRep := replicas[primaryID].BuildReport()
 	require.Equal(t, ModeFollower.String(), demotedRep.Role)
 	require.Equal(t, uint64(0), demotedRep.LocalApplyP99US,

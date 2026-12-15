@@ -37,12 +37,12 @@ func TestDataDirFormatLifecycleAndRollbackFloor(t *testing.T) {
 	t.Run("two_phase_upgrade_and_safe_rollback_then_floor_bump_blocks_old_binary", func(t *testing.T) {
 		dir := t.TempDir()
 
-		// Phase 0: initial v1 launch creates {format_version: 1, min_reader_version: 1}.
+		// initial v1 launch creates {format_version: 1, min_reader_version: 1}.
 		meta, err := ensureDataDirFormatWithVersions(dir, 1, 1)
 		require.NoError(t, err)
 		require.Equal(t, DataDirFormat{FormatVersion: 1, MinReaderVersion: 1}, meta)
 
-		// Phase 1: v2 binary compatible with v1 readers raises format_version to 2
+		// v2 binary compatible with v1 readers raises format_version to 2
 		// while keeping min_reader_version at 1 so rollback to v1 remains allowed.
 		meta, err = ensureDataDirFormatWithVersions(dir, 2, 1)
 		require.NoError(t, err)
@@ -53,7 +53,7 @@ func TestDataDirFormatLifecycleAndRollbackFloor(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, DataDirFormat{FormatVersion: 2, MinReaderVersion: 1}, meta)
 
-		// Phase 2: v2 binary with min_reader_version=2 raises the floor.
+		// v2 binary with min_reader_version=2 raises the floor.
 		meta, err = ensureDataDirFormatWithVersions(dir, 2, 2)
 		require.NoError(t, err)
 		require.Equal(t, DataDirFormat{FormatVersion: 2, MinReaderVersion: 2}, meta)

@@ -1856,15 +1856,15 @@ func TestColdDeleteRunStaleManifestLocDoesNotFreeLiveJumbos(t *testing.T) {
 	}
 	assertRunDataEqual(t, gotL2, runV2)
 
-	// Subcase B: AppendDelta chains M1 -> M2 sharing the same Jumbo block.
-	// Calling DeleteRun + FlushTombstones on stale M1 MUST NOT free M2's shared Jumbo block!
+	// subcase B: AppendDelta chains manifest 1 -> manifest 2 sharing the same Jumbo block.
+	// calling DeleteRun + FlushTombstones on stale manifest 1 MUST NOT free manifest 2's shared Jumbo block!
 	m2, err := st.AppendDelta(l2, 3, rng.Bytes(512), nil, []cold.ColdStep{{
 		ID:         "delta-step",
 		Data:       rng.Bytes(8192),
 		StackIndex: 1,
 	}}, cold.Summary{})
 	if err != nil {
-		t.Fatalf("AppendDelta(L2 -> M2): %v", err)
+		t.Fatalf("AppendDelta(L2 -> manifest 2): %v", err)
 	}
 	if _, _, err := st.DeleteRun(runV2.RunID, 2, l2); err != nil {
 		t.Fatalf("DeleteRun(stale L2): %v", err)
@@ -1878,10 +1878,10 @@ func TestColdDeleteRunStaleManifestLocDoesNotFreeLiveJumbos(t *testing.T) {
 	}
 	gotM2, err := st.ReadRun(m2)
 	if err != nil {
-		t.Fatalf("ReadRun(M2) after DeleteRun(stale L2): %v", err)
+		t.Fatalf("ReadRun(manifest 2) after DeleteRun(stale L2): %v", err)
 	}
 	if len(gotM2.Steps) != 2 || !bytes.Equal(gotM2.Steps[0].Data, runV2.Steps[0].Data) {
-		t.Fatalf("M2 data corrupted after DeleteRun(stale L2)")
+		t.Fatalf("manifest 2 data corrupted after DeleteRun(stale L2)")
 	}
 }
 
@@ -1928,7 +1928,7 @@ func TestColdSealedMaxWriteSeqSurvivesRecoverAndDeltaDefrag(t *testing.T) {
 
 	// Block 2 (sealed): AppendDelta (gen=2) writes a compact RecDeltaSegment +
 	// Manifest2 into Block 2. After Manifest3 supersedes Manifest2 in Block 3,
-	// Block 2 holds ONLY the live RecDeltaSegment (<50% live -> sparsest eligible block).
+	// Block 2 contains ONLY the live RecDeltaSegment (<50% live -> sparsest eligible block).
 	deltaStep := cold.ColdStep{
 		ID:         "delta-step-1",
 		Data:       rng.Bytes(8192),
@@ -2569,7 +2569,7 @@ func TestColdMaxTombstoneGenLifecycle(t *testing.T) {
 		t.Fatalf("MaxTombstoneGen after preserved defrag = %d, want 3", got)
 	}
 
-	// Seal the new block holding the preserved tombstone, then defrag it with
+	// seal the new block containing the preserved tombstone, then defrag it with
 	// IsTombstoneNeeded == false so the block is recycled without rewriting it.
 	if err := st2.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock(2): %v", err)
@@ -2733,7 +2733,7 @@ func TestColdDefragDeleteRacePreservesOnDiskBlockTracking(t *testing.T) {
 	}
 
 	// Even though oldLoc's block is recycled, newLoc's block STILL sits on disk
-	// holding a durable copy of run -> HasOnDiskBlocks MUST stay true!
+	// containing a durable copy of run -> HasOnDiskBlocks MUST stay true!
 	if !st.HasOnDiskBlocks(run.RunID) {
 		t.Fatalf("CRITICAL: HasOnDiskBlocks dropped to false while newLoc block %+v is still on disk!", newRef)
 	}
@@ -3148,7 +3148,7 @@ func TestColdAppendDeltaCompactsAt255Segments(t *testing.T) {
 }
 
 // blockingFileStore wraps a sys.FileStore to pause a single targeted Pread on
-// blockName until releaseCh is closed, proving cold reads do not hold s.mu.
+// blockName until releaseCh is closed, proving cold reads leave s.mu unlocked.
 type blockingFileStore struct {
 	inner     sys.FileStore
 	mu        sync.Mutex
@@ -3267,7 +3267,7 @@ func TestColdNonBlockingReadsConcurrentWithWritesAndDefrag(t *testing.T) {
 		case loc2 = <-writeDone:
 		case <-time.After(2 * time.Second):
 			close(releaseCh)
-			t.Fatalf("DEADLOCK: WriteRun stalled behind ReadRun holding s.mu across Pread!")
+			t.Fatalf("DEADLOCK: WriteRun stalled behind ReadRun owning s.mu across Pread!")
 		}
 
 		// Concurrent ReadMetadata on loc2 MUST ALSO succeed while ReadRun(loc1) is blocked!
@@ -3934,7 +3934,7 @@ func (f *interceptFile) Close() error         { return f.inner.Close() }
 func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T) {
 	st, fs, clk, rng := newTestEnv(t, 85_001)
 
-	// 1. Write large run R (gen 1 -> Jumbo block + Manifest M1 in Block 2).
+	// 1.  Write large run R (gen 1 -> Jumbo block + Manifest manifest 1 in Block 2).
 	runGen1 := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
 	loc1, err := st.WriteRun(runGen1)
 	if err != nil {
@@ -3944,12 +3944,12 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 		t.Fatalf("expected Manifest layout for runGen1")
 	}
 	if err := st.SealActiveBlock(); err != nil {
-		t.Fatalf("SealActiveBlock(M1): %v", err)
+		t.Fatalf("SealActiveBlock(manifest 1): %v", err)
 	}
 
 	// 2. Fill the next block to page 1022 (leaving exact room for 1-page
 	// DeltaSegment D1 + 1 footer page at 1023) so AppendDelta writes D1 at
-	// page 1022 of deltaBlockID, then seals deltaBlockID and writes Manifest M2
+	// page 1022 of deltaBlockID, then seals deltaBlockID and writes Manifest manifest 2
 	// (gen 2) into the next block!
 	var fillerIDs []ulid.ULID
 	var fillerLocs []cold.ColdLoc
@@ -3989,7 +3989,7 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 		curPage = int(floc.PageOff() + floc.PageCnt())
 	}
 
-	// AppendDelta writes D1 into deltaBlockID and M2 (gen 2) into the next block!
+	// AppendDelta writes D1 into deltaBlockID and manifest 2 (gen 2) into the next block!
 	newStep := cold.ColdStep{
 		ID:         "step-delta-01",
 		Data:       rng.Bytes(1024),
@@ -4000,10 +4000,10 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 		t.Fatalf("AppendDelta: %v", err)
 	}
 	if loc2.BlockID() == deltaBlockID {
-		t.Fatalf("setup invariant failed: expected M2 in a different block than D1 (both in block %d)", deltaBlockID)
+		t.Fatalf("setup invariant failed: expected manifest 2 in a different block than D1 (both in block %d)", deltaBlockID)
 	}
 	if err := st.SealActiveBlock(); err != nil {
-		t.Fatalf("SealActiveBlock(M2): %v", err)
+		t.Fatalf("SealActiveBlock(manifest 2): %v", err)
 	}
 
 	// 3. delete all filler runs in deltaBlockID so it is sparse and eligible.
@@ -4027,12 +4027,12 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 	}
 	defragDeltaBlock := func(st *cold.Store) (cold.DefragResult, error) {
 		t.Helper()
-		// pin the M1 and M2 blocks so defrag picks deltaBlockID.
+		// pin the manifest 1 and manifest 2 blocks so defrag picks deltaBlockID.
 		if err := st.PinBlock(loc1.BlockID()); err != nil {
-			t.Fatalf("PinBlock(M1): %v", err)
+			t.Fatalf("PinBlock(manifest 1): %v", err)
 		}
 		if err := st.PinBlock(loc2.BlockID()); err != nil {
-			t.Fatalf("PinBlock(M2): %v", err)
+			t.Fatalf("PinBlock(manifest 2): %v", err)
 		}
 		defer st.UnpinBlock(loc1.BlockID())
 		defer st.UnpinBlock(loc2.BlockID())
@@ -4063,10 +4063,10 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 	}
 	got, err := st2.ReadRun(rr.Loc)
 	if err != nil {
-		t.Fatalf("ReadRun(M2): %v", err)
+		t.Fatalf("ReadRun(manifest 2): %v", err)
 	}
 	if len(got.Steps) != 2 || got.Steps[1].ID != newStep.ID || !bytes.Equal(got.Steps[1].Data, newStep.Data) {
-		t.Fatalf("delta step of M2 lost after aborted defrag: got %d steps", len(got.Steps))
+		t.Fatalf("delta step of manifest 2 lost after aborted defrag: got %d steps", len(got.Steps))
 	}
 
 	// 5. a durable tombstone lets defrag drop D1, and R stays deleted.
@@ -5219,7 +5219,7 @@ func TestColdDefragDoesNotDropInFlightAppendDeltaSegment(t *testing.T) {
 
 	// 2. Fill block 2 to page 1022 with deletable filler runs so AppendDelta
 	// writes RecDeltaSegment D1 into page 1022 of deltaBlockID, seals
-	// deltaBlockID, and writes new RecManifest M2 (loc2, gen 2) into block 3.
+	// deltaBlockID, and writes new RecManifest manifest 2 (loc2, gen 2) into block 3.
 	var fillerIDs []ulid.ULID
 	var fillerLocs []cold.ColdLoc
 	var batch []*cold.ColdRunData
@@ -5266,7 +5266,7 @@ func TestColdDefragDoesNotDropInFlightAppendDeltaSegment(t *testing.T) {
 		t.Fatalf("AppendDelta: %v", err)
 	}
 	if loc2.BlockID() == deltaBlockID {
-		t.Fatalf("setup failed: expected M2 in a new block, got same block %d", deltaBlockID)
+		t.Fatalf("setup failed: expected manifest 2 in a new block, got same block %d", deltaBlockID)
 	}
 
 	// Delete all filler runs in deltaBlockID so deltaBlockID is sparse & eligible.
@@ -5445,7 +5445,7 @@ func TestColdRecycleWaitDoesNotBlockUnrelatedReads(t *testing.T) {
 	// Arm Pread gate on the Jumbo block file.
 	gate.targetName = jumboName
 
-	// Start Jumbo ReadRun in background; wait until it enters Pread (holding readPins=1).
+	// start Jumbo ReadRun in background; wait until it enters Pread (with readPins=1).
 	readErrCh := make(chan error, 1)
 	go func() {
 		_, rErr := st.ReadRun(jumboLoc)
@@ -5819,7 +5819,7 @@ func fillActiveBlockTo(t *testing.T, st *cold.Store, rng *sim.Rand, clk *sim.Sim
 	return runs, locs
 }
 
-// writeTwoGenerationRun writes generation 1 as Manifest M1 with Jumbo J1, then
+// writeTwoGenerationRun writes generation 1 as Manifest manifest 1 with Jumbo J1, then
 // AppendDelta adds generation 2 with a large step in a new Jumbo J2.  it
 // closes the store and returns the generation 2 data and the J2 block ID.
 func writeTwoGenerationRun(t *testing.T, st *cold.Store, rng *sim.Rand, clk *sim.SimClock) (*cold.ColdRunData, uint32) {
@@ -5954,9 +5954,9 @@ func TestColdRecoverFailsClosedWhenNewestGenerationIsUnusable(t *testing.T) {
 
 // TestColdRecoverPicksValidCopyOfSameGeneration verifies that Recover uses a
 // valid copy of the newest generation when a newer copy of the same
-// generation is invalid.  an aborted delta relocation writes copies M2' of
-// Manifest M2 that reference the relocated delta D', and a later defrag drops
-// D' because the live M2 does not reference it.
+// generation is invalid.  an aborted delta relocation writes copies manifest 2' of
+// Manifest manifest 2 that reference the relocated delta D', and a later defrag drops
+// D' because the live manifest 2 does not reference it.
 func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 	st, fs, clk, rng := newTestEnv(t, 99_201)
 
@@ -5966,10 +5966,10 @@ func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 		t.Fatalf("WriteRun(base): %v", err)
 	}
 	if err := st.SealActiveBlock(); err != nil {
-		t.Fatalf("SealActiveBlock(M1): %v", err)
+		t.Fatalf("SealActiveBlock(manifest 1): %v", err)
 	}
 
-	// D lands on page 1022 of block X, and M2 rolls into block Y.
+	// D lands on page 1022 of block X, and manifest 2 rolls into block Y.
 	fillersX, fillerLocsX := fillActiveBlockTo(t, st, rng, clk, 1022)
 	blockX := fillerLocsX[0].BlockID()
 	step := cold.ColdStep{
@@ -5983,10 +5983,10 @@ func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 		t.Fatalf("AppendDelta: %v", err)
 	}
 	if loc2.BlockID() == blockX {
-		t.Fatalf("setup: M2 is in block X %d, want a new block", blockX)
+		t.Fatalf("setup: manifest 2 is in block X %d, want a new block", blockX)
 	}
 	if err := st.SealActiveBlock(); err != nil {
-		t.Fatalf("SealActiveBlock(M2): %v", err)
+		t.Fatalf("SealActiveBlock(manifest 2): %v", err)
 	}
 	want := *base
 	want.Generation = 2
@@ -6003,7 +6003,7 @@ func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 		t.Fatalf("FlushTombstones(X): %v", err)
 	}
 
-	// D' lands on page 1022 of block A1, so each M2' rolls into block A2.
+	// D' lands on page 1022 of block A1, so each manifest 2' rolls into block A2.
 	fillersA1, fillerLocsA1 := fillActiveBlockTo(t, st, rng, clk, 1022)
 	blockA1 := fillerLocsA1[0].BlockID()
 
@@ -6040,7 +6040,7 @@ func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 		t.Fatalf("DefragOneBlock(X) err = %v, want ErrDefragAborted", err)
 	}
 	if meta, ok := st.BlockMetaCopy(blockA1); !ok || meta.State != cold.BlockSealed {
-		t.Fatalf("block A1 meta = (%+v, %v), want BlockSealed after M2' rolled", meta, ok)
+		t.Fatalf("block A1 meta = (%+v, %v), want BlockSealed after manifest 2' rolled", meta, ok)
 	}
 
 	for i, r := range fillersA1 {
@@ -6070,14 +6070,14 @@ func TestColdRecoverPicksValidCopyOfSameGeneration(t *testing.T) {
 	}
 	rr, ok := rec.LiveRuns[base.RunID]
 	if !ok || rr.Generation != 2 || rr.Loc != loc2 {
-		t.Fatalf("recovered run = (%+v, %v), want generation 2 at M2 %v", rr, ok, loc2)
+		t.Fatalf("recovered run = (%+v, %v), want generation 2 at manifest 2 %v", rr, ok, loc2)
 	}
 	if rec.OrphanJumboReclaimed != 0 {
 		t.Fatalf("OrphanJumboReclaimed = %d, want 0", rec.OrphanJumboReclaimed)
 	}
 	got, err := st2.ReadRun(rr.Loc)
 	if err != nil {
-		t.Fatalf("ReadRun(M2): %v", err)
+		t.Fatalf("ReadRun(manifest 2): %v", err)
 	}
 	assertRunDataEqual(t, got, &want)
 }
@@ -6500,25 +6500,25 @@ func TestColdFlushTombstonesCoalescesConcurrentCallers(t *testing.T) {
 // TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone verifies that
 // DefragOneBlock does not drop a delta segment (created at gen 2) and recycle
 // its block when a stale durable tombstone (runID, 2) exists on disk while a
-// newer Manifest M3 (gen 3) referencing that delta has only a pending unfenced
+// newer Manifest manifest 3 (gen 3) referencing that delta has only a pending unfenced
 // DeleteRunWithLSN tombstone (runID, 3).
 func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) {
 	st, fs, clk, rng := newTestEnv(t, 99_601, cold.WithDurableLSN(func() uint64 { return 50 }))
 
-	// M1 (gen 1) on block A.
+	// manifest 1 (gen 1) on block A.
 	base := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 128, 128, 512, []int{300 << 10})
 	loc1, err := st.WriteRun(base)
 	if err != nil {
-		t.Fatalf("WriteRun(M1): %v", err)
+		t.Fatalf("WriteRun(manifest 1): %v", err)
 	}
 	if !loc1.IsManifest() {
-		t.Fatalf("expected Manifest loc for M1, got %v", loc1)
+		t.Fatalf("expected Manifest loc for manifest 1, got %v", loc1)
 	}
 	if err := st.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock(A): %v", err)
 	}
 
-	// Delta D2 (e.Generation == 2) + M2 (gen 2) on block B.
+	// delta D2 (e.Generation == 2) + manifest 2 (gen 2) on block B.
 	step2 := cold.ColdStep{
 		ID:         "delta-step-2",
 		Data:       rng.Bytes(2048),
@@ -6527,17 +6527,17 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 	meta2 := rng.Bytes(512)
 	loc2, err := st.AppendDelta(loc1, 2, meta2, nil, []cold.ColdStep{step2}, cold.Summary{})
 	if err != nil {
-		t.Fatalf("AppendDelta(M2): %v", err)
+		t.Fatalf("AppendDelta(manifest 2): %v", err)
 	}
 	blockB := loc2.BlockID()
 	if blockB == loc1.BlockID() {
-		t.Fatalf("setup: expected M2/D2 on a new block, got block %d", blockB)
+		t.Fatalf("setup: expected manifest 2/D2 on a new block, got block %d", blockB)
 	}
 	if err := st.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock(B): %v", err)
 	}
 
-	// Delta D3 + M3 (gen 3) on block C, referencing D2 on block B.
+	// delta D3 + manifest 3 (gen 3) on block C, referencing D2 on block B.
 	step3 := cold.ColdStep{
 		ID:         "delta-step-3",
 		Data:       rng.Bytes(2048),
@@ -6546,10 +6546,10 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 	meta3 := rng.Bytes(512)
 	loc3, err := st.AppendDelta(loc2, 3, meta3, nil, []cold.ColdStep{step3}, cold.Summary{})
 	if err != nil {
-		t.Fatalf("AppendDelta(M3): %v", err)
+		t.Fatalf("AppendDelta(manifest 3): %v", err)
 	}
 	if loc3.BlockID() == blockB {
-		t.Fatalf("setup: expected M3 on a new block, got block %d", loc3.BlockID())
+		t.Fatalf("setup: expected manifest 3 on a new block, got block %d", loc3.BlockID())
 	}
 	if err := st.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock(C): %v", err)
@@ -6573,18 +6573,18 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 		t.Fatalf("FlushTombstones(stale gen 2) = %+v, want single (runID, 2)", flushed)
 	}
 
-	// Delete M3 with walLSN=100 > durable (50), so (runID, 3) remains pending.
+	// delete manifest 3 with walLSN=100 > durable (50), so (runID, 3) remains pending.
 	if _, _, err := st.DeleteRunWithLSN(base.RunID, 3, loc3, 100); err != nil {
-		t.Fatalf("DeleteRunWithLSN(M3): %v", err)
+		t.Fatalf("DeleteRunWithLSN(manifest 3): %v", err)
 	}
 	if flushed, err := st.FlushTombstones(); err != nil || len(flushed) != 0 {
-		t.Fatalf("FlushTombstones(M3 unfenced) = (%+v, %v), want nothing flushed", flushed, err)
+		t.Fatalf("FlushTombstones(manifest 3 unfenced) = (%+v, %v), want nothing flushed", flushed, err)
 	}
 	if got := st.PendingTombstones(); got != 1 {
 		t.Fatalf("PendingTombstones = %d, want 1", got)
 	}
 
-	// Pin blocks A and C so DefragOneBlock specifically targets block B (holding D2).
+	// pin blocks A and C so DefragOneBlock specifically targets block B (containing D2).
 	if err := st.PinBlock(loc1.BlockID()); err != nil {
 		t.Fatalf("PinBlock(A): %v", err)
 	}
@@ -6608,7 +6608,7 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 		t.Fatalf("block B meta = (%+v, %v), want BlockSealed", meta, ok)
 	}
 
-	// Crash without flushing tombstone (runID, 3); M3 must recover intact.
+	// crash without flushing tombstone (runID, 3); manifest 3 must recover intact.
 	fs.Crash(sim.PowerLossDropAll)
 
 	st2, rec, err := recoverFresh(t, fs, clk)
@@ -6617,11 +6617,11 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 	}
 	rr, ok := rec.LiveRuns[base.RunID]
 	if !ok || rr.Generation != 3 || rr.Loc != loc3 {
-		t.Fatalf("recovered run = (%+v, %v), want generation 3 at M3 %v", rr, ok, loc3)
+		t.Fatalf("recovered run = (%+v, %v), want generation 3 at manifest 3 %v", rr, ok, loc3)
 	}
 	got, err := st2.ReadRun(rr.Loc)
 	if err != nil {
-		t.Fatalf("ReadRun(M3): %v", err)
+		t.Fatalf("ReadRun(manifest 3): %v", err)
 	}
 	assertRunDataEqual(t, got, &want)
 }

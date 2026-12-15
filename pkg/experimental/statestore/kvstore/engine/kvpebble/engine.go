@@ -177,7 +177,7 @@ type Engine struct {
 
 	// memStopWritesBytes and l0StopWritesThreshold match the thresholds
 	// configured on db so runFlush can avoid calling db.AsyncFlush when Pebble
-	// would block inside a write stall while holding its commit mutex.
+	// would block inside a write stall with its commit mutex locked.
 	memStopWritesBytes    uint64
 	l0StopWritesThreshold int32
 

@@ -823,7 +823,6 @@ func TestQueueFinalizeSnapshotFileRejectsZeroChecksumOnNonEmpty(t *testing.T) {
 	})
 }
 
-// TestQueueSnapshotVerifyCutRejectsRealTwoCheckpointMixedCut verifies U1:
 // taking real checkpoint A (blocks A + cold index A), mutating/spilling again
 // to take real checkpoint B (blocks B + cold index B), and installing blocks
 // from A combined with the cold index from B (without editing any binding in
@@ -850,13 +849,13 @@ func TestQueueSnapshotVerifyCutRejectsRealTwoCheckpointMixedCut(t *testing.T) {
 	now := leader.clk.NowMS()
 	gid := makeGroupIDWithTS(now, 1)
 
-	// Wave A: enqueue items across pointers and take real checkpoint A.
+	// enqueue items across pointers and take real checkpoint A.
 	for p := uint64(1); p <= 2; p++ {
 		ptr := makePtr(1, 0, 2870+p)
 		for i := range 3 {
 			_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr,
-				ItemID:  []byte(fmt.Sprintf("waveA-p%d-j%d", p, i)),
+				ItemID:  []byte(fmt.Sprintf("batchA-p%d-j%d", p, i)),
 				GroupID: gid,
 				AtMS:    now + int64((i+1)*10),
 				Payload: []byte(fmt.Sprintf("payload-A-%d-%d", p, i)),
@@ -873,13 +872,13 @@ func TestQueueSnapshotVerifyCutRejectsRealTwoCheckpointMixedCut(t *testing.T) {
 	defer unpinA()
 	require.Equal(t, ckptA, lsnA)
 
-	// Wave B: perform additional mutations/spills and take real checkpoint B.
+	// perform additional mutations/spills and take real checkpoint B.
 	for p := uint64(3); p <= 4; p++ {
 		ptr := makePtr(1, 0, 2870+p)
 		for i := range 3 {
 			_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr,
-				ItemID:  []byte(fmt.Sprintf("waveB-p%d-j%d", p, i)),
+				ItemID:  []byte(fmt.Sprintf("batchB-p%d-j%d", p, i)),
 				GroupID: gid,
 				AtMS:    now + int64((i+10)*10),
 				Payload: []byte(fmt.Sprintf("payload-B-%d-%d", p, i)),
@@ -968,8 +967,8 @@ func TestQueueSnapshotVerifyCutRejectsRealTwoCheckpointMixedCut(t *testing.T) {
 	require.False(t, follower.cold.HasInstallMarker())
 	require.False(t, follower.sh.NeedsCatchup())
 
-	// Confirm wave B item is readable after restoring consistent checkpoint B.
-	got, err := follower.sh.GetItem(ctx, queue.HashItemID([]byte("waveB-p4-j2")))
+	// confirm item from checkpoint B is readable after restoring consistent checkpoint B.
+	got, err := follower.sh.GetItem(ctx, queue.HashItemID([]byte("batchB-p4-j2")))
 	require.NoError(t, err)
 	require.Equal(t, []byte("payload-B-4-2"), got.Payload)
 }
@@ -1006,7 +1005,7 @@ func (f *pauseOnCkptReadFile) ReadAt(b []byte, off int64) (int, error) {
 	return f.File.ReadAt(b, off)
 }
 
-// TestQueueSnapshotPinChecksummingRunsOffLock verifies U4 for Queue: while
+// TestQueueSnapshotPinChecksummingRunsOffLock checks that while
 // Shard.PinSnapshotWithHandle is computing CRC32C checksums of hard-linked
 // ColdIndex SST files in FinishPinSnapshot, coldGateMu and RuntimeReclaim have
 // ALREADY been released so foreground Enqueue, ClaimBatch, and ReclaimWAL run

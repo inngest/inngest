@@ -221,7 +221,7 @@ func setupColdIsolationEnv(tb testing.TB, numHotRuns int, walDelay time.Duration
 	}
 }
 
-// BenchmarkRunsBlockedColdReadIsolation implements the Stage 0.1 runs
+// BenchmarkRunsBlockedColdReadIsolation implements the runs
 // cold-read isolation baseline: it deliberately blocks the first cold disk
 // Pread on one sprig while measuring latency of unrelated hot AppendItem writes
 // on other sprigs across a 128-sprig engine in both buffered group-commit
@@ -523,7 +523,7 @@ func TestRunsBlockedColdReadIsolation(t *testing.T) {
 }
 
 // ============================================================================
-// Stage 0.2: 10M-run shard lifecycle harness (cold start, rebuild, snapshot send & install)
+// 10M-run shard lifecycle harness (cold start, rebuild, snapshot send & install)
 // ============================================================================
 
 type runShardScaleResult struct {
@@ -852,14 +852,14 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	}
 }
 
-// TestRunShardScaleLifecycle implements the Stage 0.2 parameterized run shard
+// TestRunShardScaleLifecycle implements the parameterized run shard
 // scale harness (cold start, rebuild, snapshot send, and snapshot install).
 // Under `go test -short` it defaults to 1,000 runs; set STATESTORE_BENCH_RUNS
 // (e.g. STATESTORE_BENCH_RUNS=100000 or STATESTORE_BENCH_RUNS=10000000) for
 // full-scale measurements.
 func TestRunShardScaleLifecycle(t *testing.T) {
 	if os.Getenv("STATESTORE_RUN_BENCH_TESTS") != "1" {
-		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run Stage 0.2 shard scale lifecycle harness")
+		t.Skip("set STATESTORE_RUN_BENCH_TESTS=1 to run shard scale lifecycle harness")
 	}
 	defaultRuns := 10_000
 	if testing.Short() {
@@ -868,7 +868,7 @@ func TestRunShardScaleLifecycle(t *testing.T) {
 	runs := envBenchRuns(t, defaultRuns)
 	res := runShardScaleLifecycle(t, runs)
 	snapMiB := float64(res.SnapshotBytes) / (1024.0 * 1024.0)
-	t.Logf("Stage 0.2 Run Shard Scale (runs=%d cold=%d hotTail=%d blocks=%d snap=%.2f MiB): "+
+	t.Logf("Run Shard Scale (runs=%d cold=%d hotTail=%d blocks=%d snap=%.2f MiB): "+
 		"populate=%s cold_start=%s rebuild=%s snap_send=%s (flush_pin=%s stream=%s) snap_install=%s (write=%s reset=%s)",
 		res.TotalRuns, res.ColdRuns, res.HotTailRuns, res.ColdBlockCount, snapMiB,
 		res.PopulateTime.Round(time.Millisecond),
@@ -883,7 +883,7 @@ func TestRunShardScaleLifecycle(t *testing.T) {
 	)
 }
 
-// BenchmarkRunShardScaleLifecycle runs the Stage 0.2 lifecycle harness as a
+// BenchmarkRunShardScaleLifecycle runs the lifecycle harness as a
 // Go benchmark reporting cold-start, rebuild, snapshot-send, and snapshot-install
 // milliseconds per run count (configurable via STATESTORE_BENCH_RUNS).
 func BenchmarkRunShardScaleLifecycle(b *testing.B) {

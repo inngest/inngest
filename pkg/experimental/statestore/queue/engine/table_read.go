@@ -25,7 +25,7 @@ func (t *Table) ResolvePriority(ptr queue.PointerKey) uint16 {
 	return t.scopeCtrl.ResolvePriority(ptr)
 }
 
-// GetSingletonRunID returns the GroupID currently holding the singleton lock
+// GetSingletonRunID returns the GroupID that owns the singleton lock
 // (scopeL4, keyHash) across resident t.runs and ColdIndex ('l'), or (zero, false, nil)
 // if not held. ColdIndex read errors are surfaced directly.
 func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
@@ -1364,7 +1364,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		}
 	}
 	if !consistent && isFinPtr {
-		// Escalate on sustained finalize ownership contention: hold coldGateMu
+		// escalate on sustained finalize ownership contention: lock coldGateMu
 		// for bounded scope-indexed ColdIndex reads (strictly OFF cmu), then
 		// acquire cmu briefly for DRAM hot/L0/pendingFinalizes so no concurrent
 		// materialization or spill can split the combined read.
@@ -1426,7 +1426,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		appendPendingToOut(pendingOut, pendingSeen)
 	} else if !consistent {
 		// Escalate on sustained pointer ownership contention or mid-restore
-		// seqlock hold: coldGateMu serializes with RestoreFromCheckpoint and
+		// seqlock contention.  coldGateMu serializes with RestoreFromCheckpoint and
 		// cold pointer eviction/hydration strictly off cmu.
 		t.coldGateMu.Lock()
 		seen = make(map[queue.ItemKey]struct{})
@@ -2520,7 +2520,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 // scanAllEvictedReadyCandidates paginates ColdIndex.ScanReadyCandidates across
 // all evicted ready scopes/pointers under a consistent (maxValid, aborted) read
 // view, retrying briefly on transient ErrColdIndexDraining before surfacing
-// persistent errors. Caller MUST NOT hold cmu, st.mu, or trackerMu.
+// persistent errors.  the caller must not own cmu, st.mu, or trackerMu.
 func (t *Table) scanAllEvictedReadyCandidates(applyPauseFilter bool) ([]ColdReadyCandidate, error) {
 	if t.coldIdx == nil {
 		return nil, nil
@@ -3117,7 +3117,7 @@ func (t *Table) scanColdOverflowPass(
 // NeedsRetry when budgets ran out before finding due items or a transient
 // ColdIndex read error occurred.
 //
-// Caller MUST NOT hold cmu, st.mu, trackerMu, or hub.mu.
+// the caller must not own cmu, st.mu, trackerMu, or hub.mu.
 func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, rotate bool) (OverflowProbeResult, error) {
 	var out OverflowProbeResult
 	if hub == nil || t.closed.Load() {
@@ -3484,7 +3484,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 // candidates observed (foundDue), the number newly inserted or moved earlier
 // in hub (seeded), and the earliest future evicted wake timestamp when seen.
 //
-// Caller MUST NOT hold cmu, st.mu, trackerMu, or hub.mu.
+// the caller must not own cmu, st.mu, trackerMu, or hub.mu.
 func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int) (foundDue int, seeded int, nextWakeAtMS int64, hasNextWake bool, err error) {
 	if hub == nil || t.closed.Load() || t.coldIdx == nil || t.evictedReadyPtrCount.Load() == 0 {
 		return 0, 0, 0, false, nil
@@ -3733,7 +3733,7 @@ func (t *Table) SyncReadyHub(hub *ReadyHub) {
 }
 
 // SyncReadyHubErr atomically snapshots ready pointers (DRAM + evicted ready
-// pointers) and seeds hub while holding coldGateMu [17] -> cmu [18] so no
+// pointers) and seeds hub with coldGateMu locked [17] -> cmu [18] so no
 // concurrent Table ready-event emission can race with SyncReady clearing hub's
 // ready set. When hub.MaxEntries() > 0, both the off-cmu ColdIndex scan and
 // the resident st.readyList scan execute under independent hard budgets and
@@ -4083,7 +4083,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 		}
 	}
 
-	// Hold QueueColdGate [17] across BOTH (tracker + inTransitCold) and ColdIndex
+	// lock QueueColdGate [17] across BOTH (tracker + inTransitCold) and ColdIndex
 	// scans so concurrent refillPointerFromCold (PopFIFO -> inTransitCold ->
 	// pendingIdxRetired) or spillPointerUpToLocked/spillFutureUpTo can NEVER move
 	// items across the tier boundary mid-scan and under-count the group.

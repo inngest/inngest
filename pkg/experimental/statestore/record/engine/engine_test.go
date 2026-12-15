@@ -1748,7 +1748,7 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 
 // TestEngineSqueezeBoxFuzz exercises RunIndex and SlabAllocator under tight
 // capacity limits, verifying capacity errors are atomic and quiescence
-// invariants hold with exact conservation.
+// invariants are satisfied with exact conservation.
 func TestEngineSqueezeBoxFuzz(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC))

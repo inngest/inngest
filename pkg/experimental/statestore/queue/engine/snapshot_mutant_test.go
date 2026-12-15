@@ -20,12 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQueueSnapshotPinHoldsWALFloorAcrossReclaim proves that
+// TestQueueSnapshotPinPreservesWALFloorAcrossReclaim proves that
 // Shard.PinSnapshotWithHandle registers shard.Runtime.PinWAL(actualSnapLSN+1)
 // so concurrent WAL reclamation cannot delete tail WAL segments required by a
 // follower after restoring the pinned snapshot. Once unpin() runs, reclamation
 // immediately frees the pinned WAL floor.
-func TestQueueSnapshotPinHoldsWALFloorAcrossReclaim(t *testing.T) {
+func TestQueueSnapshotPinPreservesWALFloorAcrossReclaim(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_769_700_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(2880))
@@ -155,9 +155,9 @@ func queueEnginePkgDir(t testing.TB) string {
 
 // TestQueueSnapshotGoMutants proves using `go test -overlay` that our Queue
 // snapshot and recovery tests genuinely kill high-value behavioral mutants:
-//   - QueuePipeline_BugMissingWALPin (U10): omitting PinWAL in Shard.PinSnapshotWithHandle
-//   - QueuePipeline_BugMixedCutSkipsCommittedEpochCheck (U1): accepting mixed cuts across checkpoints
-//   - PebbleColdIndex_BugQuarantineEACCESFailsRecovery (U3): failing Quarantine on old-entry EACCES
+//   - QueuePipeline_BugMissingWALPin: omitting PinWAL in Shard.PinSnapshotWithHandle
+//   - QueuePipeline_BugMixedCutSkipsCommittedEpochCheck: accepting mixed cuts across checkpoints
+//   - PebbleColdIndex_BugQuarantineEACCESFailsRecovery: failing Quarantine on old-entry EACCES
 func TestQueueSnapshotGoMutants(t *testing.T) {
 	engDir := queueEnginePkgDir(t)
 	statestoreRoot := filepath.Dir(filepath.Dir(engDir))
@@ -172,7 +172,7 @@ func TestQueueSnapshotGoMutants(t *testing.T) {
 					Replace: "\t\t_ = walPinLSN",
 				},
 			},
-			TargetTest: "^TestQueueSnapshotPinHoldsWALFloorAcrossReclaim$",
+			TargetTest: "^TestQueueSnapshotPinPreservesWALFloorAcrossReclaim$",
 		},
 		{
 			Name: "QueuePipeline_BugMixedCutSkipsCommittedEpochCheck",
@@ -222,7 +222,7 @@ func TestQueueSnapshotGoMutants(t *testing.T) {
 						"\t\t\t}",
 				},
 			},
-			TargetTest: "^TestAuditWave2_PebbleColdIndexQuarantineEACCESBoundedTermination$",
+			TargetTest: "^TestPebbleColdIndexQuarantineEACCESBoundedTermination$",
 		},
 	}
 

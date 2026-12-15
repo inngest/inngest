@@ -860,11 +860,11 @@ func (f *fakeColdQueueStore) Recover(_ context.Context) error {
 	}
 	return nil
 }
-func (f *fakeColdQueueStore) SnapshotEngineTag() string           { return coldqueue.SnapshotEngineTagODirect }
-func (f *fakeColdQueueStore) NeedsCatchup() bool                  { return false }
-func (f *fakeColdQueueStore) HasInstallMarker() bool              { return false }
-func (f *fakeColdQueueStore) HasInstallMarkerErr() (bool, error)  { return false, nil }
-func (f *fakeColdQueueStore) WriteInstallMarker() error           { return nil }
+func (f *fakeColdQueueStore) SnapshotEngineTag() string          { return coldqueue.SnapshotEngineTagODirect }
+func (f *fakeColdQueueStore) NeedsCatchup() bool                 { return false }
+func (f *fakeColdQueueStore) HasInstallMarker() bool             { return false }
+func (f *fakeColdQueueStore) HasInstallMarkerErr() (bool, error) { return false, nil }
+func (f *fakeColdQueueStore) WriteInstallMarker() error          { return nil }
 func (f *fakeColdQueueStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {
 	return 1, minSnapLSN, nil, func() {}, nil
 }
@@ -1773,7 +1773,7 @@ func TestOverlayUncommittedInvisibilityTruncateAndBackpressure(t *testing.T) {
 	ptr := makePtr(10, 1, 1000)
 	gid := makeGroupIDWithTS(now, 10)
 
-	// Stage 1 committed item manually.
+	// stage one committed item manually.
 	r1, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: ptr, ItemID: []byte("c-1"), GroupID: gid, AtMS: now, Payload: []byte("ok")})
 	if err != nil {
 		t.Fatalf("Enqueue c-1: %v", err)

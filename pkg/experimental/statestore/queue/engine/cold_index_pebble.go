@@ -31,74 +31,74 @@ const (
 	coldIdxIndexBlockBytes = 256 << 10
 	coldIdxBloomBitsPerKey = 10
 
-	coldIdxPrefixPendingFin     byte = 'f' // 0x66
-	coldIdxPrefixGroup          byte = 'g' // 0x67
-	coldIdxPrefixHash           byte = 'h' // 0x68
-	coldIdxPrefixItem           byte = 'i' // 0x69
-	coldIdxPrefixPendingFinItem byte = 'k' // 0x6B
-	coldIdxPrefixSingletonLock  byte = 'l' // 0x6C
-	coldIdxPrefixMeta           byte = 'm' // 0x6D
-	coldIdxPrefixPtr            byte = 'p' // 0x70
-	coldIdxPrefixQueue          byte = 'q' // 0x71
-	coldIdxPrefixReadyScope     byte = 'r' // 0x72
-	coldIdxPrefixReadyPtr       byte = 's' // 0x73
-	coldIdxPrefixRun            byte = 't' // 0x74
-	coldIdxPrefixRunItem        byte = 'u' // 0x75
+	coldIdxPrefixPendingFin      byte = 'f' // 0x66
+	coldIdxPrefixGroup           byte = 'g' // 0x67
+	coldIdxPrefixHash            byte = 'h' // 0x68
+	coldIdxPrefixItem            byte = 'i' // 0x69
+	coldIdxPrefixPendingFinItem  byte = 'k' // 0x6B
+	coldIdxPrefixSingletonLock   byte = 'l' // 0x6C
+	coldIdxPrefixMeta            byte = 'm' // 0x6D
+	coldIdxPrefixPtr             byte = 'p' // 0x70
+	coldIdxPrefixQueue           byte = 'q' // 0x71
+	coldIdxPrefixReadyScope      byte = 'r' // 0x72
+	coldIdxPrefixReadyPtr        byte = 's' // 0x73
+	coldIdxPrefixRun             byte = 't' // 0x74
+	coldIdxPrefixRunItem         byte = 'u' // 0x75
 	coldIdxPrefixRunPtr          byte = 'v' // 0x76
 	coldIdxPrefixRunScopeTS      byte = 'w' // 0x77
 	coldIdxPrefixPendingFinScope byte = 'x' // 0x78
 
-	coldIdxPrefixLen               = 1 + 16                  // 17 B: prefix byte + 16-byte hash/scope
-	coldIdxSingletonPrefixLen      = 1 + 16 + 16             // 33 B: 'l' + ScopeL4 + KeyHash
-	coldIdxItemKeyLen              = 1 + 16 + 8              // 25 B: 'i' + ItemKey + ^SpillEpoch
-	coldIdxGroupKeyLen             = 1 + 16 + 16 + 8         // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
-	coldIdxHashKeyLen              = 1 + 16 + 8              // 25 B: 'h' + PointerHash + ^SpillEpoch
-	coldIdxPtrKeyLen               = 1 + 16 + 16 + 8         // 41 B: 'p' + ScopeL4 + PointerHash + ^SpillEpoch
-	coldIdxQueueKeyLen             = 1 + 16 + 1 + 8 + 16 + 8 // 50 B: 'q' + PointerHash + Lane + orderInt64(AtMS) + ItemKey + ^SpillEpoch
-	coldIdxReadyPtrKeyLen          = 1 + 16 + 8 + 16 + 8     // 49 B: 's' + ScopeL4 + orderInt64(MinAtMS) + PointerHash + ^SpillEpoch
-	coldIdxReadyScopeKeyLen        = 1 + 8 + 16 + 8          // 33 B: 'r' + orderInt64(MinAtMS) + ScopeL4 + ^SpillEpoch
-	coldIdxRunKeyLen               = 1 + 16 + 8              // 25 B: 't' + GroupID + ^SpillEpoch
-	coldIdxSingletonLockKeyLen     = 1 + 16 + 16 + 8         // 41 B: 'l' + ScopeL4 + KeyHash + ^SpillEpoch
-	coldIdxRunItemKeyLen           = 1 + 16 + 8              // 25 B: 'u' + ItemIDHash + ^SpillEpoch
-	coldIdxRunPtrKeyLen            = 1 + 16 + 16 + 8         // 41 B: 'v' + PointerHash + GroupID + ^SpillEpoch
-	coldIdxRunScopeTSKeyLen        = 1 + 16 + 8 + 16 + 8     // 49 B: 'w' + ScopeL4 + orderInt64(GroupTS) + GroupID + ^SpillEpoch
+	coldIdxPrefixLen                = 1 + 16                  // 17 B: prefix byte + 16-byte hash/scope
+	coldIdxSingletonPrefixLen       = 1 + 16 + 16             // 33 B: 'l' + ScopeL4 + KeyHash
+	coldIdxItemKeyLen               = 1 + 16 + 8              // 25 B: 'i' + ItemKey + ^SpillEpoch
+	coldIdxGroupKeyLen              = 1 + 16 + 16 + 8         // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
+	coldIdxHashKeyLen               = 1 + 16 + 8              // 25 B: 'h' + PointerHash + ^SpillEpoch
+	coldIdxPtrKeyLen                = 1 + 16 + 16 + 8         // 41 B: 'p' + ScopeL4 + PointerHash + ^SpillEpoch
+	coldIdxQueueKeyLen              = 1 + 16 + 1 + 8 + 16 + 8 // 50 B: 'q' + PointerHash + Lane + orderInt64(AtMS) + ItemKey + ^SpillEpoch
+	coldIdxReadyPtrKeyLen           = 1 + 16 + 8 + 16 + 8     // 49 B: 's' + ScopeL4 + orderInt64(MinAtMS) + PointerHash + ^SpillEpoch
+	coldIdxReadyScopeKeyLen         = 1 + 8 + 16 + 8          // 33 B: 'r' + orderInt64(MinAtMS) + ScopeL4 + ^SpillEpoch
+	coldIdxRunKeyLen                = 1 + 16 + 8              // 25 B: 't' + GroupID + ^SpillEpoch
+	coldIdxSingletonLockKeyLen      = 1 + 16 + 16 + 8         // 41 B: 'l' + ScopeL4 + KeyHash + ^SpillEpoch
+	coldIdxRunItemKeyLen            = 1 + 16 + 8              // 25 B: 'u' + ItemIDHash + ^SpillEpoch
+	coldIdxRunPtrKeyLen             = 1 + 16 + 16 + 8         // 41 B: 'v' + PointerHash + GroupID + ^SpillEpoch
+	coldIdxRunScopeTSKeyLen         = 1 + 16 + 8 + 16 + 8     // 49 B: 'w' + ScopeL4 + orderInt64(GroupTS) + GroupID + ^SpillEpoch
 	coldIdxPendingFinKeyLen         = 1 + 8 + 16 + 8          // 33 B: 'f' + orderUint64(EnqueueLSN) + GroupID + ^SpillEpoch
 	coldIdxPendingFinItemKeyLen     = 1 + 16 + 8              // 25 B: 'k' + FinalizeItemKey + ^SpillEpoch
 	coldIdxPendingFinScopeKeyLen    = 1 + 16 + 8 + 16 + 8 + 8 // 57 B: 'x' + ScopeL4 + orderInt64(AtMS) + FinalizeItemKey + orderUint64(EnqueueLSN) + ^SpillEpoch
-	coldIdxItemValFixedLen         = 74                      // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
-	coldIdxItemValMutLSNOff        = 48
-	coldIdxGroupValLen             = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
-	coldIdxGroupValMutLSNOff       = 32
-	coldIdxHashLiveValLen          = 1 + queue.PointerKeyWireLen // 85 B: flags(1)+PointerKey(84)
-	coldIdxPtrLiveValLen           = 82                          // flags(1)+ver(1)+9*int64(72)+ShallowTombSafeLSN(8)
-	coldIdxPtrValVersion           = uint8(1)
-	coldIdxQueueDelValLen          = 9  // flags(1)+MaxMutLSN(8)
-	coldIdxQueueValFixedLen        = 57 // flags(1)+GroupID(16)+EnqLSN(8)+LastMutLSN(8)+ItemFlags(2)+Attempt(4)+Scav(4)+Prov(4)+IDLen(2)+CKLen(4)+PLLen(4)
-	coldIdxReadyPtrLiveValLen      = 9  // flags(1)+ColdCount(8)
-	coldIdxReadyScopeLiveValLen    = 49 // flags(1)+L1(16)+L2(16)+L3(16)
-	coldIdxRunValHeaderLen         = 98 // flags(1)+ver(1)+ScopePath(64)+SingletonKey(16)+PendingFinLSN(8)+NormalJobs(4)+ItemCount(4)
-	coldIdxRunValItemLen           = 32 // ItemIDHash(16)+PointerHash(16)
-	coldIdxRunValVersion           = uint8(1)
-	coldIdxSingletonLockLiveValLen = 17 // flags(1)+GroupID(16)
-	coldIdxRunItemLiveValLen       = 17 // flags(1)+GroupID(16)
-	coldIdxRunPtrLiveValLen        = 1  // flags(1)=0
-	coldIdxRunScopeTSLiveValLen    = 1  // flags(1)=0
-	coldIdxPendingFinLiveValLen    = 73 // flags(1)+ScopePath(64)+AtMS(8)
+	coldIdxItemValFixedLen          = 74                      // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
+	coldIdxItemValMutLSNOff         = 48
+	coldIdxGroupValLen              = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
+	coldIdxGroupValMutLSNOff        = 32
+	coldIdxHashLiveValLen           = 1 + queue.PointerKeyWireLen // 85 B: flags(1)+PointerKey(84)
+	coldIdxPtrLiveValLen            = 82                          // flags(1)+ver(1)+9*int64(72)+ShallowTombSafeLSN(8)
+	coldIdxPtrValVersion            = uint8(1)
+	coldIdxQueueDelValLen           = 9  // flags(1)+MaxMutLSN(8)
+	coldIdxQueueValFixedLen         = 57 // flags(1)+GroupID(16)+EnqLSN(8)+LastMutLSN(8)+ItemFlags(2)+Attempt(4)+Scav(4)+Prov(4)+IDLen(2)+CKLen(4)+PLLen(4)
+	coldIdxReadyPtrLiveValLen       = 9  // flags(1)+ColdCount(8)
+	coldIdxReadyScopeLiveValLen     = 49 // flags(1)+L1(16)+L2(16)+L3(16)
+	coldIdxRunValHeaderLen          = 98 // flags(1)+ver(1)+ScopePath(64)+SingletonKey(16)+PendingFinLSN(8)+NormalJobs(4)+ItemCount(4)
+	coldIdxRunValItemLen            = 32 // ItemIDHash(16)+PointerHash(16)
+	coldIdxRunValVersion            = uint8(1)
+	coldIdxSingletonLockLiveValLen  = 17 // flags(1)+GroupID(16)
+	coldIdxRunItemLiveValLen        = 17 // flags(1)+GroupID(16)
+	coldIdxRunPtrLiveValLen         = 1  // flags(1)=0
+	coldIdxRunScopeTSLiveValLen     = 1  // flags(1)=0
+	coldIdxPendingFinLiveValLen     = 73 // flags(1)+ScopePath(64)+AtMS(8)
 	coldIdxPendingFinItemLiveValLen = 97 // flags(1)+GroupID(16)+EnqueueLSN(8)+ScopePath(64)+AtMS(8)
-	coldIdxMetaValLen              = 25 // MaxWrittenEpoch(8)+CommittedEpoch(8)+FormatVersion(1)+ScrubSealedEpoch(8)
-	coldIdxFormatV1                = uint8(1)
+	coldIdxMetaValLen               = 25 // MaxWrittenEpoch(8)+CommittedEpoch(8)+FormatVersion(1)+ScrubSealedEpoch(8)
+	coldIdxFormatV1                 = uint8(1)
 
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
 	coldIdxFlagDeleted      uint8 = 1 << 2
 	coldIdxFlagIsShallow    uint8 = 1 << 3
 
-	coldIdxPtrFlagParked      uint8 = 1 << 0
-	coldIdxPtrFlagSequential  uint8 = 1 << 1
-	coldIdxPtrFlagDeleted     uint8 = coldIdxFlagDeleted
-	coldIdxPtrFlagTierShift         = 3
-	coldIdxPtrFlagTierMask    uint8 = 0x3 << coldIdxPtrFlagTierShift
-	coldIdxPtrLiveFlagsMask   uint8 = coldIdxPtrFlagParked | coldIdxPtrFlagSequential | coldIdxPtrFlagTierMask
+	coldIdxPtrFlagParked     uint8 = 1 << 0
+	coldIdxPtrFlagSequential uint8 = 1 << 1
+	coldIdxPtrFlagDeleted    uint8 = coldIdxFlagDeleted
+	coldIdxPtrFlagTierShift        = 3
+	coldIdxPtrFlagTierMask   uint8 = 0x3 << coldIdxPtrFlagTierShift
+	coldIdxPtrLiveFlagsMask  uint8 = coldIdxPtrFlagParked | coldIdxPtrFlagSequential | coldIdxPtrFlagTierMask
 
 	coldIdxRunFlagFinalizeOnEmpty           uint8 = 1 << 0
 	coldIdxRunFlagFinalizing                uint8 = 1 << 1
@@ -956,7 +956,7 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 // ('i') and group ('g') prefixes, deleting aborted-epoch records, dead live
 // records (masked by committed delete markers or where isDead returns true),
 // and committed delete markers in the same atomic batch as the older versions
-// they mask. Runs without holding p.mu across Pebble I/O.
+// they mask.  Runs without locking p.mu across Pebble I/O.
 func (p *PebbleColdIndex) ScrubStep(
 	ctx context.Context,
 	cursor *ColdIndexScrubCursor,
@@ -1527,7 +1527,7 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 
 // beginReadDrainLocked / endReadDrainLocked coordinate lifecycle drainers
 // (Quarantine, WipeForInstall, CommitSnapshotInstall, Close) with lock-free
-// concurrent readers tracked by activeReadIO. Caller must hold p.mu.Lock().
+// concurrent readers tracked by activeReadIO.  the caller locks p.mu.
 func (p *PebbleColdIndex) beginReadDrainLocked() {
 	p.readDrainers++
 	p.drainingReadIO.Store(true)
@@ -1558,7 +1558,7 @@ func (p *PebbleColdIndex) PauseReadsForDrain() (resume func()) {
 }
 
 // enterReadIO pins an activeReadIO lease and returns the current *pebble.DB
-// without holding p.mu across Pebble I/O so slow disk reads or scans never
+// without locking p.mu across Pebble I/O so slow disk reads or scans never
 // block writers (p.mu.Lock) or trigger Go sync.RWMutex reader convoys.
 //
 // While a lifecycle drain (WipeForInstall, Quarantine, CommitSnapshotInstall)
@@ -1877,9 +1877,9 @@ func (p *PebbleColdIndex) waitFlush(ctx context.Context, done <-chan struct{}, p
 
 // BeginPinSnapshot flushes and hardlink-checkpoints the Pebble database into a
 // dedicated pin directory WITHOUT reading or CRC32C-checksumming any files.
-// Callers holding outer locks (such as coldGateMu and RuntimeReclaim) should
+// callers with outer locks (such as coldGateMu and RuntimeReclaim) should
 // release those locks and then call FinishPinSnapshot(pinID) off-lock (or
-// AbortPendingPin(pinID) on error). Never holds p.mu across blocking flush or
+// AbortPendingPin(pinID) on error).  Never owns p.mu across blocking flush or
 // checkpoint I/O.
 func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 	// Bulk flush before taking the pin path so writers aren't stalled.
@@ -2043,7 +2043,7 @@ func (p *PebbleColdIndex) AbortPendingPin(pinID uint64) {
 
 // PinSnapshotWithHandle flushes and hardlink-checkpoints the Pebble database
 // into a dedicated pin directory so overlapping catchup sessions read their own
-// immutable file set. Never holds p.mu across blocking flush or checkpoint I/O.
+// immutable file set.  Never owns p.mu across blocking flush or checkpoint I/O.
 func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFile, func(), error) {
 	pinID, err := p.BeginPinSnapshot()
 	if err != nil {

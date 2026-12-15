@@ -23,12 +23,12 @@ import (
 
 type injectablePendingFinColdIndex struct {
 	ColdIndex
-	mu          sync.Mutex
-	err         error
-	remaining   int // <0: always fail, 0: disabled, >0: fail next N calls
-	listCalls   atomic.Int64
-	scopeCalls  atomic.Int64
-	scopePhys   atomic.Int64
+	mu         sync.Mutex
+	err        error
+	remaining  int // <0: always fail, 0: disabled, >0: fail next N calls
+	listCalls  atomic.Int64
+	scopeCalls atomic.Int64
+	scopePhys  atomic.Int64
 }
 
 func (w *injectablePendingFinColdIndex) setListErr(err error, remaining int) {
@@ -907,9 +907,8 @@ func TestColdRunEviction_ScopeIndexedFinalizePeekBoundsScanAcrossBackends(t *tes
 	}
 }
 
-// TestColdRunEviction_CheckpointEvictionBoundsRunTrackerRLockChunks verifies
-// that a full checkpoint eviction sweep over 50,000 ineligible runs never holds
-// runs.mu.RLock() for more than coldRunSampleMaxSlotsPerLock slots per lock
+// the checkpoint sweep over 50,000 ineligible runs never keeps
+// runs.mu read-locked for more than coldRunSampleMaxSlotsPerLock slots per lock
 // acquisition while still traversing all 50,000 slots and evicting eligible runs.
 func TestColdRunEviction_CheckpointEvictionBoundsRunTrackerRLockChunks(t *testing.T) {
 	tbl, _, clk, _, _ := newColdRunTestTable(t, coldRunBackendMem, func(o *TableOptions) {

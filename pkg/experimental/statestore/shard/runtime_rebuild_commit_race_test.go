@@ -26,13 +26,13 @@ func (s *resetHookStaging) Reset(lsn uint64) {
 }
 
 type resetHookEngine struct {
-	*listBackedPathBEngine
+	*listBackedPreCommitEngine
 	st *resetHookStaging
 }
 
 func (e *resetHookEngine) Staging() Staging { return e.st }
 
-// openRebuildRaceFollower returns a Path B follower with LSN 1..3 in the WAL,
+// openRebuildRaceFollower returns a run follower with LSN 1..3 in the WAL,
 // LSN 1 committed and applied, and LSN 2..3 staged.
 func openRebuildRaceFollower(t *testing.T, seed uint64) (*Runtime, *resetHookEngine) {
 	t.Helper()
@@ -41,9 +41,9 @@ func openRebuildRaceFollower(t *testing.T, seed uint64) (*Runtime, *resetHookEng
 	wfs := sim.NewSimFS(sim.NewRand(seed))
 	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
 	require.NoError(t, err)
-	inner := newListBackedPathBEngine()
+	inner := newListBackedPreCommitEngine()
 	eng := &resetHookEngine{
-		listBackedPathBEngine: inner,
+		listBackedPreCommitEngine: inner,
 		st: &resetHookStaging{
 			ListStaging: inner.staging,
 		},
@@ -132,7 +132,7 @@ func TestRebuildFromWALCommitBeforeStagingResetKeepsApplying(t *testing.T) {
 	require.Equal(t, uint64(3), rt.AppliedLSN(), "apply must reach the commit point")
 }
 
-func stageAppliedPathB(rt *Runtime) error {
+func stageAppliedPreCommit(rt *Runtime) error {
 	_, err := rt.StageWithHook(encodeMapOps(mapOp{Key: "p", Val: "v"}), func(id RecordID) error {
 		rt.AdvancePrimaryAppliedLSN(id.LSN)
 		return nil
@@ -148,7 +148,7 @@ func TestUnfenceFromFollowerWaitsForStagedRecords(t *testing.T) {
 	require.True(t, rt.ReplicaOnly())
 	require.False(t, rt.Fenced())
 	require.NoError(t, rt.Unfence(2))
-	require.Error(t, stageAppliedPathB(rt), "write accepted over staged LSN 2..3")
+	require.Error(t, stageAppliedPreCommit(rt), "write accepted over staged LSN 2..3")
 	require.Equal(t, uint64(1), rt.AppliedLSN())
 }
 
@@ -159,9 +159,9 @@ func TestRedundantUnfenceKeepsFloor(t *testing.T) {
 	_, _, _, err := rt.Fence()
 	require.NoError(t, err)
 	require.NoError(t, rt.Unfence(2))
-	require.Error(t, stageAppliedPathB(rt))
+	require.Error(t, stageAppliedPreCommit(rt))
 	require.NoError(t, rt.Unfence(2))
-	require.Error(t, stageAppliedPathB(rt), "second Unfence opened writes over staged LSN 2..3")
+	require.Error(t, stageAppliedPreCommit(rt), "second Unfence opened writes over staged LSN 2..3")
 	require.Equal(t, uint64(1), rt.AppliedLSN())
 }
 

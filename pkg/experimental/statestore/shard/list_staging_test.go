@@ -183,7 +183,7 @@ func TestListStaging_AdmitBudgetsAndMixedControlBatches(t *testing.T) {
 	require.False(t, ok)
 	require.Error(t, err)
 
-	// Stage 2 records (20 bytes, 2 items) -> hits item cap and byte pressure.
+	// stage two records (20 bytes, 2 items) -> hits item cap and byte pressure.
 	require.NoError(t, ls.Add(1, p10))
 	require.NoError(t, ls.Add(2, p10))
 	require.True(t, ls.HasPressure())
@@ -725,10 +725,10 @@ func (e *listTestEngine) Get(key string) (string, bool) {
 	return v, ok
 }
 
-func (e *listTestEngine) Staging() Staging                                    { return e.staging }
-func (e *listTestEngine) SpillForHeadroom(context.Context, uint64) error      { return nil }
-func (e *listTestEngine) Recover(context.Context) (uint64, error)             { return 0, nil }
-func (e *listTestEngine) Close() error                                        { return nil }
+func (e *listTestEngine) Staging() Staging                               { return e.staging }
+func (e *listTestEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
+func (e *listTestEngine) Recover(context.Context) (uint64, error)        { return 0, nil }
+func (e *listTestEngine) Close() error                                   { return nil }
 func (e *listTestEngine) Checkpoint(context.Context, uint64, func(uint64) (uint64, error)) CheckpointResult {
 	return CheckpointResult{CoveredLSN: e.staging.AppliedLSN()}
 }
@@ -1082,7 +1082,6 @@ func (f funcReplicationHook) OnMutation(ctx context.Context, rec wal.Record) err
 	return f(ctx, rec)
 }
 
-// TestListStaging5000ConcurrentWaitersNeverDropOutcomes verifies U33:
 // 5,000 active live waiters completing in a single batch MUST NEVER have their
 // outcomes evicted by MaxOutcomes (even when MaxOutcomes == 64), and releasing
 // or taking all outcomes leaves OutcomeCount() == 0 (including early
@@ -1146,7 +1145,7 @@ func TestListStaging5000ConcurrentWaitersNeverDropOutcomes(t *testing.T) {
 	require.Equal(t, 0, ls.OutcomeCount(), "OutcomeCount must return to 0 once all 5000 callers take their outcomes")
 }
 
-// TestListStagingAddStagedRejectsBehindApplied verifies the U0 defense-in-depth
+// TestListStagingAddStagedRejectsBehindApplied verifies the
 // guard: AddStaged / AddStagedWithWaiter MUST NEVER silently drop a primary
 // record with LSN <= appliedLSN (panicking under -tags invariants and returning
 // wal.ErrNonMonotonicLSN otherwise), while Add for replicated/replayed records

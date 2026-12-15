@@ -29,7 +29,7 @@ func recordPeakInt32(peak *atomic.Int32, cur int32) {
 	}
 }
 
-func TestWave2ParallelShardMounting(t *testing.T) {
+func TestParallelShardMounting(t *testing.T) {
 	t.Run("parallel mount of 12 mixed shards is concurrent, bounded, and deterministic", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sys.NewRealClock()
@@ -201,7 +201,7 @@ func TestWave2ParallelShardMounting(t *testing.T) {
 			closeErrCh <- node.Close()
 		}()
 
-		// Close must wait for ReconcileTable (holding reconcileMu) to finish.
+		// Close must wait for ReconcileTable (owning reconcileMu) to finish.
 		select {
 		case err := <-closeErrCh:
 			close(release)
@@ -343,7 +343,7 @@ func TestWave2ParallelShardMounting(t *testing.T) {
 	})
 }
 
-func TestWave2CatchupConcurrencySemaphore(t *testing.T) {
+func TestCatchupConcurrencySemaphore(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()
 	coord := NewMemCoordinator(clk)
@@ -557,7 +557,7 @@ func TestWave2CatchupConcurrencySemaphore(t *testing.T) {
 		require.NoError(t, mounted[sr.ShardID].replica.ApplyTable(ctx, tbl))
 	}
 
-	// Phase 1: Simultaneous full-snapshot catchup across all 8 shards with
+	// simultaneous full-snapshot catchup across all 8 shards with
 	// MaxConcurrentCatchups=2.
 	chunkDelay.Store(int64(35 * time.Millisecond))
 	var wg sync.WaitGroup
@@ -590,7 +590,7 @@ func TestWave2CatchupConcurrencySemaphore(t *testing.T) {
 		require.True(t, exists, "missing seeded run on follower shard %d", sid)
 	}
 
-	// Phase 2: Cancelling a queued catchup must not leak a semaphore slot.
+	// cancelling a queued catchup must not leak a semaphore slot.
 	gate := make(chan struct{})
 	entered := make(chan uint32, numRunShards)
 	blockStartMu.Lock()
@@ -677,7 +677,7 @@ func (s *slowResetKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engi
 	return s.MemKVSnapshotter.CommitInstall(snapLSN)
 }
 
-func TestWave2ResetFromSnapshotKeepalive(t *testing.T) {
+func TestResetFromSnapshotKeepalive(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()
 	coord := NewMemCoordinator(clk)
@@ -686,8 +686,8 @@ func TestWave2ResetFromSnapshotKeepalive(t *testing.T) {
 
 	const (
 		shardID      uint32 = 1
-		stallTimeout        = 100 * time.Millisecond // primary phase3Timeout = 4*100ms = 400ms
-		resetDelay          = 550 * time.Millisecond // 5.5x CatchupStallTimeout (> phase3Timeout!)
+		stallTimeout        = 100 * time.Millisecond // primary replayTimeout = 4*100ms = 400ms
+		resetDelay          = 550 * time.Millisecond // 5.5x CatchupStallTimeout (> replayTimeout!)
 	)
 
 	var (
@@ -820,7 +820,7 @@ func TestWave2ResetFromSnapshotKeepalive(t *testing.T) {
 	}()
 
 	// Wait until follower enters ResetFromSnapshot (CommitInstall), then write
-	// live mutations on primary n1 so Phase 3 tail replay is also exercised!
+	// live mutations on primary n1 so replay tail replay is also exercised!
 	select {
 	case <-resetBackend.resetEntered:
 	case err := <-catchupErrCh:
@@ -849,7 +849,7 @@ func TestWave2ResetFromSnapshotKeepalive(t *testing.T) {
 		keepalivesDuringReset.Load(), keepalivesTotal.Load())
 	require.Zero(t, n1Rep.ActiveCatchupSessions(), "primary must cleanly close and unpin catchup session after CatchupDone")
 
-	// Verify both snapshot keys and Phase 3 tail-replayed live keys on follower.
+	// verify both snapshot keys and replay tail-replayed live keys on follower.
 	n2Shard.SetCommittedLSN(n1Shard.CommittedLSN())
 	require.NoError(t, n2Shard.FlushPendingReplicated())
 	for name, want := range initialKeys {
@@ -859,7 +859,7 @@ func TestWave2ResetFromSnapshotKeepalive(t *testing.T) {
 	}
 	for name, want := range liveKeys {
 		_, got, getErr := n2Shard.Table().Get(ctx, makeKVTestKey("ka", name), nil)
-		require.NoError(t, getErr, "missing Phase 3 live key %s on follower", name)
-		require.True(t, bytes.Equal(want, got), "Phase 3 live key %s mismatch", name)
+		require.NoError(t, getErr, "missing replay live key %s on follower", name)
+		require.True(t, bytes.Equal(want, got), "replay live key %s mismatch", name)
 	}
 }

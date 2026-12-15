@@ -21,10 +21,10 @@ import (
 
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
-	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/logger"
 )
 
 const (
@@ -85,7 +85,7 @@ type Config struct {
 	// min(2s, ApplyTimeout) when zero.
 	DiscoveryTimeout time.Duration
 
-	// DataDir holds the BoltDB log/stable store and file snapshots when
+	// DataDir contains the BoltDB log/stable store and file snapshots when
 	// InMemory is false.
 	DataDir  string
 	InMemory bool
@@ -215,7 +215,7 @@ type RaftCoordinator struct {
 	// pruneRemovedNonvoters, addJoiningMember, and single-step membership
 	// calls) while honoring context cancellation and coordinator shutdown.
 	// Lock ordering: voterOpSem is always acquired at the outer boundary and
-	// NEVER while holding mu, leaderMu, or autoReplaceMu.
+	// NEVER with mu locked, leaderMu, or autoReplaceMu.
 	voterOpSem chan struct{}
 
 	onBeforeFSMApply atomic.Pointer[func(*raft.Log)]

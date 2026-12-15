@@ -140,7 +140,7 @@ func (w Watermarks) CheckLSNOrder(kind EngineKind, role ReplicaRole) []string {
 }
 
 // violationCode classifies the exact contract assertion violated by a known
-// pre-refactor engine defect. ExpectedFailure entries MUST match an exact
+// engine error. ExpectedFailure entries MUST match an exact
 // violationCode (and optional ExpectedSubstring); untyped errors, setup errors,
 // or mismatched codes are NEVER absorbed as expected failures.
 type violationCode string
@@ -197,12 +197,10 @@ func newViolationWrap(code violationCode, err error, format string, args ...any)
 	}
 }
 
-// ExpectedFailure documents a known pre-refactor contract violation tracked by
-// the conformance suite. An expected failure that starts passing, fails with
-// an untyped/setup error, or fails with a different violationCode MUST fail the
-// test loudly.
+// ExpectedFailure names the error a conformance check must report.
+// a different error or an unexpected success fails the test.
 type ExpectedFailure struct {
-	Stage              string        // Plan stage that removes this expected failure (e.g. "Stage 2.6a", "Stage 4.4", "Stage 5.6")
+	Scope              string
 	ExpectedCode       violationCode // Required exact typed violationCode that must be observed
 	ExpectedSubstring  string        // Optional substring that must appear in the violation message
 	Reason             string        // Concise description of the current behavior violating the contract
@@ -224,8 +222,8 @@ func evalExpectation(xfails map[string]ExpectedFailure, id string, checkErr erro
 		return fmt.Sprintf("MISCONFIGURED XFAIL [%s]: ExpectedCode must be non-empty", id), ""
 	}
 	if checkErr == nil {
-		return fmt.Sprintf("UNEXPECTED PASS: expected failure %q (code=%s, scheduled for removal in %s: %s) now passes; delete it from the expected-failure table",
-			id, xf.ExpectedCode, xf.Stage, xf.Reason), ""
+		return fmt.Sprintf("UNEXPECTED PASS: expected failure %q (code=%s, scope=%s: %s) now passes; delete it from the expected-failure table",
+			id, xf.ExpectedCode, xf.Scope, xf.Reason), ""
 	}
 	viol, ok := checkErr.(*contractViolation)
 	if !ok {
@@ -240,8 +238,8 @@ func evalExpectation(xfails map[string]ExpectedFailure, id string, checkErr erro
 		return fmt.Sprintf("MISMATCHED VIOLATION DETAIL [%s]: expected substring %q in %q",
 			id, xf.ExpectedSubstring, viol.Error()), ""
 	}
-	return "", fmt.Sprintf("EXPECTED FAILURE [%s] (code=%s, removed in %s): %s | observed: %v",
-		id, viol.Code, xf.Stage, xf.Reason, checkErr)
+	return "", fmt.Sprintf("EXPECTED FAILURE [%s] (code=%s, scope=%s): %s | observed: %v",
+		id, viol.Code, xf.Scope, xf.Reason, checkErr)
 }
 
 // checkExpectation enforces the strict typed xfail contract:
@@ -260,8 +258,7 @@ func checkExpectation(t *testing.T, xfails map[string]ExpectedFailure, id string
 	}
 }
 
-// FaultClass represents the three error classes in the shard runtime contract
-// (docs/plans/011-statestore-shard-runtime.md "Error classes").
+// FaultClass represents the three error classes in the shard runtime contract.
 type FaultClass string
 
 const (
@@ -303,7 +300,7 @@ type MidBatchEffect struct {
 	Val string
 }
 
-// MidBatchSpec holds the 3 WAL records and all 3 expected effects for
+// MidBatchSpec contains the 3 WAL records and all 3 expected effects for
 // TestMidBatchPartialApplyRetainsStaged.
 type MidBatchSpec struct {
 	Records []wal.Record
@@ -327,7 +324,7 @@ type ShardHarness interface {
 
 	Store() ShardStore
 	// FileSnapshot returns the FileSnapshotStore if supported by this backend,
-	// or nil for backends that still use legacy byte snapshots (idem-mem until Stage 3.6).
+	// or nil for backends that still use legacy byte snapshots.
 	FileSnapshot() cluster.FileSnapshotStore
 	WAL() *wal.WAL
 	WALCoord() *wal.NodeWALCoordinator

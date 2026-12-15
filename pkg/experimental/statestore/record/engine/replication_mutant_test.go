@@ -52,7 +52,7 @@ func runEnginePkgDir(t testing.TB) string {
 	return filepath.Dir(file)
 }
 
-// TestRunEngineStage5GoMutants verifies via `go test -overlay` that our Stage 5
+// TestRunEngineReplicationMutants verifies via `go test -overlay` that our
 // adversarial tests genuinely kill high-value behavioral regressions in the
 // *shard.Runtime-backed Run engine (health latch, follower ListStaging A<=C,
 // WipeForInstall non-blocking reads/lock release, and VerifyCut ordering).
@@ -65,7 +65,7 @@ func runEnginePkgDir(t testing.TB) string {
 // every cluster/spec/RunPipeline_Bug*.cfg must have a mutant here or an entry
 // in runPipelineBugCfgsCoveredElsewhere.  a model bug with no Go mutant shows
 // nothing about the Go code.
-func TestRunEngineStage5GoMutants(t *testing.T) {
+func TestRunEngineReplicationMutants(t *testing.T) {
 	pkgDir := runEnginePkgDir(t)
 
 	mutants := []runEngineMutant{
@@ -74,28 +74,28 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "replication.go",
 			Anchor:     "func (e *Engine) coldReadMetadata(loc cold.ColdLoc) (*cold.ColdMeta, error) {\n\tstart := e.clock.MonoNow()\n\tmeta, err := e.cold.ReadMetadata(loc)\n\te.recordDurationUS(&e.coldReadLatency, start)\n\tif err != nil {\n\t\te.recordReadError(err)\n\t}\n\treturn meta, err\n}",
 			Replace:    "func (e *Engine) coldReadMetadata(loc cold.ColdLoc) (*cold.ColdMeta, error) {\n\tstart := e.clock.MonoNow()\n\tmeta, err := e.cold.ReadMetadata(loc)\n\te.recordDurationUS(&e.coldReadLatency, start)\n\treturn meta, err\n}",
-			TargetTest: "^TestStage5FatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
+			TargetTest: "^TestFatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
 		},
 		{
 			Name:       "BugFlushRunIgnoresHealthLatch",
 			File:       "tiering.go",
 			Anchor:     "func (e *Engine) FlushRun(runID ulid.ULID) error {\n\tif err := e.UnhealthyError(); err != nil {\n\t\treturn err\n\t}\n\thint := uint32(e.index.SprigFor(runID))\n\te.lifecycleMu.RLock(hint)\n\tdefer e.lifecycleMu.RUnlock(hint)\n\tif e.closed.Load() {\n\t\treturn ErrEngineClosed\n\t}\n\tif err := e.UnhealthyError(); err != nil {\n\t\treturn err\n\t}",
 			Replace:    "func (e *Engine) FlushRun(runID ulid.ULID) error {\n\thint := uint32(e.index.SprigFor(runID))\n\te.lifecycleMu.RLock(hint)\n\tdefer e.lifecycleMu.RUnlock(hint)\n\tif e.closed.Load() {\n\t\treturn ErrEngineClosed\n\t}",
-			TargetTest: "^TestStage5FatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
+			TargetTest: "^TestFatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
 		},
 		{
 			Name:       "BugInstallCompleteDoesNotClearColdHalt",
 			File:       "shard_adapter.go",
 			Anchor:     "\tif e.cold != nil {\n\t\te.cold.ClearHaltOnInstallComplete()\n\t}",
 			Replace:    "\t// mutant: forget to clear local cold halt after completed install",
-			TargetTest: "^TestStage5FatalCheckpointAndReclaimLatchHealthNoRetry$",
+			TargetTest: "^TestFatalCheckpointAndReclaimLatchHealthNoRetry$",
 		},
 		{
 			Name:       "BugFollowerApplyIgnoresLeaderCommitCap",
 			File:       "replication.go",
 			Anchor:     "\tif leaderCommittedLSN > 0 {\n\t\ttarget := min(leaderCommittedLSN, e.rt.DurableLSN())",
 			Replace:    "\tif leaderCommittedLSN > 0 {\n\t\ttarget := e.rt.DurableLSN()",
-			TargetTest: "^TestStage5FollowerListStagingEnforcesALessOrEqualC$",
+			TargetTest: "^TestFollowerListStagingEnforcesALessOrEqualC$",
 			BugCfg:     "RunPipeline_BugFollowerApplyUncommitted.cfg",
 		},
 		{
@@ -103,7 +103,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "engine.go",
 			Anchor:     "func (e *Engine) isWipingOrInstalling() bool {\n\treturn e.rt != nil && (e.rt.Wiping() || e.rt.Installing())\n}",
 			Replace:    "func (e *Engine) isWipingOrInstalling() bool {\n\treturn false\n}",
-			TargetTest: "^TestStage5WipeForInstallFastFailsConcurrentReads$",
+			TargetTest: "^TestWipeForInstallFastFailsConcurrentReads$",
 			Also: []runEngineEdit{
 				{
 					Anchor:  "\tif e.isWipingOrInstalling() || (e.cold != nil && e.cold.Wiped()) {\n\t\treturn ErrFenced\n\t}\n\treturn nil\n}\n\nfunc (e *Engine) signalColdClosing() {",
@@ -112,25 +112,25 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			},
 		},
 		{
-			Name:       "BugWipeForInstallHoldsLifecycleLockAcrossColdWipe",
+			Name:       "BugWipeForInstallLocksLifecycleAcrossColdWipe",
 			File:       "shard_adapter.go",
 			Anchor:     "\te.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
 			Replace:    "\tdefer e.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
-			TargetTest: "^TestStage5WipeForInstallFastFailsConcurrentReads$",
+			TargetTest: "^TestWipeForInstallFastFailsConcurrentReads$",
 		},
 		{
 			Name:       "BugApplyReplicatedIgnoresHealthLatch",
 			File:       "replication.go",
 			Anchor:     "func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {\n\tif e.closed.Load() || e.rt == nil {\n\t\treturn ErrEngineClosed\n\t}\n\tif e.rt.Installing() {\n\t\treturn ErrFenced\n\t}\n\tif err := e.rt.UnhealthyError(); err != nil {\n\t\treturn err\n\t}",
 			Replace:    "func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {\n\tif e.closed.Load() || e.rt == nil {\n\t\treturn ErrEngineClosed\n\t}\n\tif e.rt.Installing() {\n\t\treturn ErrFenced\n\t}",
-			TargetTest: "^TestStage5FatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
+			TargetTest: "^TestFatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
 		},
 		{
 			Name:       "BugVerifyCutAllowsUnsealedColdBlocks",
 			File:       "replication.go",
 			Anchor:     "\tif stats.UncommittedOrFreeBlocks > 0 {\n\t\treturn fmt.Errorf(\"engine: installed cold snapshot contains %d corrupt or uncommitted block(s): %w\",\n\t\t\tstats.UncommittedOrFreeBlocks, cold.ErrCorruptData)\n\t}",
 			Replace:    "\tif false && stats.UncommittedOrFreeBlocks > 0 {\n\t\treturn fmt.Errorf(\"engine: installed cold snapshot contains %d corrupt or uncommitted block(s): %w\",\n\t\t\tstats.UncommittedOrFreeBlocks, cold.ErrCorruptData)\n\t}",
-			TargetTest: "^TestStage5VerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval$",
+			TargetTest: "^TestVerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval$",
 			BugCfg:     "RunPipeline_BugSkipInstallVerifyCut.cfg",
 		},
 		{
@@ -138,7 +138,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "replication.go",
 			Anchor:     "\tunpinWAL := e.rt.PinWAL(pinLSN)",
 			Replace:    "\t_ = pinLSN\n\tvar unpinWAL func()",
-			TargetTest: "^TestStage5PinCatchupSnapshotPinsWAL$",
+			TargetTest: "^TestPinCatchupSnapshotPinsWAL$",
 			BugCfg:     "RunPipeline_BugMissingWALPin.cfg",
 		},
 		{
@@ -146,7 +146,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "replication.go",
 			Anchor:     "\tif snapLSN > 0 && prefixHash == 0 {\n\t\treturn fmt.Errorf(\"engine: shard %d snapshot reset at lsn %d missing PrefixHash: %w\",\n\t\t\te.shardID, snapLSN, wal.ErrPrefixHashMismatch)\n\t}",
 			Replace:    "\tif false && snapLSN > 0 && prefixHash == 0 {\n\t\treturn fmt.Errorf(\"engine: shard %d snapshot reset at lsn %d missing PrefixHash: %w\",\n\t\t\te.shardID, snapLSN, wal.ErrPrefixHashMismatch)\n\t}",
-			TargetTest: "^TestStage5VerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval$",
+			TargetTest: "^TestVerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval$",
 			BugCfg:     "RunPipeline_BugSkipInstallPrefixHash.cfg",
 		},
 		{
@@ -154,14 +154,14 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "engine.go",
 			Anchor:     "\tif wasLive && oldHandle != InvalidHandle && hasHook && sameGeneration {\n\t\te.invokeReclaimHook(preFinishAlloc, hint, id, gen, delLSN, oldHandle)\n\t}",
 			Replace:    "\tif wasLive && oldHandle != InvalidHandle && hasHook {\n\t\te.invokeReclaimHook(e.alloc, hint, id, gen, delLSN, oldHandle)\n\t}",
-			TargetTest: "^TestStage5DeleteReclaimHookAcrossRebuildNoCorruption$",
+			TargetTest: "^TestDeleteReclaimHookAcrossRebuildNoCorruption$",
 		},
 		{
 			Name:       "BugPromotedFollowerSkipsStagedTailWait",
 			File:       "engine.go",
 			Anchor:     "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n",
 			Replace:    "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n\tif true {\n\t\treturn nil\n\t}\n",
-			TargetTest: "^TestStage5PromotedFollowerDrainsStagedTailBeforePrimaryWrite$",
+			TargetTest: "^TestPromotedFollowerDrainsStagedTailBeforePrimaryWrite$",
 		},
 		{
 			Name:       "BugFlushRunAboveCommit",
@@ -184,7 +184,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "wal_codec.go",
 			Anchor:     "func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {\n\tif lsn == 0 {",
 			Replace:    "func (e *Engine) recordInFlightLSNLocked(rc *replayCtx, sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {\n\tif lsn == 0 || rc != nil {",
-			TargetTest: "^TestStage5RebuiltUncommittedSuffixBlocksReads$",
+			TargetTest: "^TestRebuiltUncommittedSuffixBlocksReads$",
 			BugCfg:     "RunPipeline_BugReplaySkipsInFlight.cfg",
 		},
 		{
@@ -200,7 +200,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "engine.go",
 			Anchor:     "\t\tcase deferUntilCommit:\n\t\t\te.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)",
 			Replace:    "\t\tcase deferUntilCommit && func() bool {\n\t\t\te.tombMu.Lock()\n\t\t\tdefer e.tombMu.Unlock()\n\t\t\treturn len(e.coldDeletesAwaitingCommit[id]) == 0\n\t\t}():\n\t\t\te.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)",
-			TargetTest: "^TestStage5SecondUncommittedColdDeleteStaysDeferred$",
+			TargetTest: "^TestSecondUncommittedColdDeleteStaysDeferred$",
 			BugCfg:     "RunPipeline_BugDeferColdDeleteOverwrite.cfg",
 		},
 		{
@@ -224,7 +224,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "../../shard/runtime_recover.go",
 			Anchor:     "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n",
 			Replace:    "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t_ = markerStore.RemoveInstallMarker()\n",
-			TargetTest: "^TestStage5InstallMarkerSurvivesSecondCrash$",
+			TargetTest: "^TestInstallMarkerSurvivesSecondCrash$",
 			BugCfg:     "RunPipeline_BugDoubleCrashClearsMarker.cfg",
 		},
 		{
@@ -232,7 +232,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "../../shard/runtime.go",
 			Anchor:     "\tif r.wal != nil && r.wal.Halted() {",
 			Replace:    "\tif false && r.wal != nil && r.wal.Halted() {",
-			TargetTest: "^TestStage5FatalColdReadLatchesHealthUntilInstall/SharedWALHaltNeverClearedBySnapshotInstall$",
+			TargetTest: "^TestFatalColdReadLatchesHealthUntilInstall/SharedWALHaltNeverClearedBySnapshotInstall$",
 			BugCfg:     "RunPipeline_BugInstallClearsWALHalt.cfg",
 		},
 		{
@@ -275,7 +275,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "engine.go",
 			Anchor:     "\t\tdeferUntilCommit := (waitErr == nil && e.isCommitTracking() && delLSN > e.CommittedLSN()) ||\n\t\t\t(ambiguousWaitErr && (e.isFenced() || (e.isCommitTracking() && delLSN > e.CommittedLSN()) || delLSN > e.shardDurableLSN()))\n\t\tswitch {\n\t\tcase deferUntilCommit:\n\t\t\te.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)",
 			Replace:    "\t\tdeferUntilCommit := (waitErr == nil && e.isCommitTracking() && delLSN > e.CommittedLSN()) ||\n\t\t\t(ambiguousWaitErr && (e.isFenced() || delLSN > e.shardDurableLSN()))\n\t\tswitch {\n\t\tcase deferUntilCommit:\n\t\t\te.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)",
-			TargetTest: "^TestStage5UncommittedColdDeleteDeferredInDeleteAndMigrate/DeleteRecord$",
+			TargetTest: "^TestUncommittedColdDeleteDeferredInDeleteAndMigrate/DeleteRecord$",
 		},
 		{
 			Name:       "BugInstallIgnoresCutFile",
@@ -340,7 +340,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "shard_adapter.go",
 			Anchor:     "\tif a.eng.inWALRecovery.Load() && a.walResetInit > 0 && a.walDurInit >= a.walResetInit && m > a.walDurInit &&",
 			Replace:    "\tif false && a.eng.inWALRecovery.Load() && a.walResetInit > 0 && a.walDurInit >= a.walResetInit && m > a.walDurInit &&",
-			TargetTest: "^TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut$",
+			TargetTest: "^TestRestartAfterFuzzyInstallKeepsColdInsideCut$",
 			BugCfg:     "RunPipeline_BugRecoveryNoCutCap.cfg",
 		},
 		{
@@ -348,7 +348,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "../../shard/runtime_recover.go",
 			Anchor:     "\tif hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed during quarantine\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
 			Replace:    "",
-			TargetTest: "^TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker$",
+			TargetTest: "^TestQuarantineCrashAfterColdWipeKeepsInstallMarker$",
 			BugCfg:     "RunPipeline_BugQuarantineSkipsMarkerFirst.cfg",
 			Also: []runEngineEdit{
 				{
@@ -407,14 +407,14 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "engine.go",
 			Anchor:     "\t\tif idle {\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tidle = false\n\t\t\tcontinue\n\t\t}\n\t\ttarget := entries[len(entries)-1].LSN",
 			Replace:    "\t\t_ = idle\n\t\ttarget := entries[len(entries)-1].LSN",
-			TargetTest: "^TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause$",
+			TargetTest: "^TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause$",
 		},
 		{
 			Name:       "BugFlushPendingReplicatedSpinsOnApplyPause",
 			File:       "replication.go",
 			Anchor:     "\t\t\t// an apply pause or a transient apply failure ends the pass\n\t\t\t// before need.\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
 			Replace:    "\t\t\t_ = progressed",
-			TargetTest: "^TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause$",
+			TargetTest: "^TestFlushPendingReplicatedDoesNotSpinDuringApplyPause$",
 		},
 		{
 			Name:       "BugInstallChunkWriteAllowsOutsideInstall",
@@ -428,7 +428,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "replication.go",
 			Anchor:     "\tif e.rt.WALHalted() {\n\t\tif err := e.rt.WALHaltErr(); err != nil {\n\t\t\treturn fmt.Errorf(\"%w: %w\", shard.ErrWALHalted, err)\n\t\t}\n\t\treturn shard.ErrWALHalted\n\t}",
 			Replace:    "\tif false && e.rt.WALHalted() {\n\t\treturn shard.ErrWALHalted\n\t}",
-			TargetTest: "^TestStage5InstallChunkWriteRejectsHaltedWAL$",
+			TargetTest: "^TestInstallChunkWriteRejectsHaltedWAL$",
 		},
 		{
 			Name:       "BugPinSnapshotAtLSNZeroPinsColdBlocks",
@@ -442,7 +442,7 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			File:       "replication.go",
 			Anchor:     "\tvar maxFlushed uint64\n\tif snapLSN > 0 {\n\t\tmaxFlushed = max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())\n\t}",
 			Replace:    "\tmaxFlushed := max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())",
-			TargetTest: "^TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut$",
+			TargetTest: "^TestPinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut$",
 		},
 		{
 			Name:       "BugRecoverIgnoresCutReadIOError",
@@ -564,6 +564,6 @@ func checkRunPipelineBugCfgsHaveMutants(t *testing.T, pkgDir string, mutants []r
 		covered[cfg] = true
 	}
 	for cfg := range exists {
-		require.True(t, covered[cfg], "%s has no Go mutant in TestRunEngineStage5GoMutants", cfg)
+		require.True(t, covered[cfg], "%s has no Go mutant in TestRunEngineReplicationMutants", cfg)
 	}
 }

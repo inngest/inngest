@@ -638,7 +638,7 @@ func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
 	}
 	copySnapshotToStore(t, sender, pinID, files, rx1)
 
-	// Phase 1: ReloadSnapshotFiles recovers files & checkpoint but MUST keep
+	// ReloadSnapshotFiles recovers files & checkpoint but MUST keep
 	// install marker on disk and NeedsCatchup() == true!
 	if err := phased1.ReloadSnapshotFiles(ctx); err != nil {
 		t.Fatalf("ReloadSnapshotFiles: %v", err)

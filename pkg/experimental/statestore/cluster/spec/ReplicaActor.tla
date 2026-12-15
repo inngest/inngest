@@ -51,7 +51,7 @@ VARIABLES
   drain,    \* finishTaskLocked runs drainPendingTasksLocked as the next loop step
   tasks,    \* the task goroutines that run
   cg,       \* the runCatchup goroutine
-  rpc,      \* a HandleRPC MsgReplBatch call.  "apply" holds batchGate in read mode
+  rpc,      \* a HandleRPC MsgReplBatch call.  "apply" owns batchGate in read mode
   ackc,     \* an OnReportAckTagged call
   stops,    \* the two Replica.Stop callers
   tbl,      \* the table log in Raft order.  tbl[v] is the shard row of version v

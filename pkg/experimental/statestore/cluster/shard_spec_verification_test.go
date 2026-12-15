@@ -76,7 +76,7 @@ func queueSpecDir() string {
 	return filepath.Join("..", "queue", "spec")
 }
 
-// shardEverystateWorkers computes max(1, ncpu - 4) per Stage 1.9 / Open Decisions.
+// shardEverystateWorkers computes max(1, ncpu - 4).
 func shardEverystateWorkers() int {
 	n := runtime.NumCPU() - 4
 	if n < 1 {
@@ -1372,7 +1372,7 @@ type actionCoverageSpec struct {
 	knownUnhitActions map[string]string
 }
 
-// TestShardModelActionCoverage (Stage 1.9) verifies that every non-stutter
+// TestShardModelActionCoverage verifies that every non-stutter
 // disjunct of Next fires during model checking across:
 //   - All 3 shared shard runtime models (ShardCommit, ShardApply, ShardInstall):
 //     strict 100% coverage of every non-stutter disjunct, including all distinct
@@ -1581,9 +1581,9 @@ func TestShardModelActionCoverage(t *testing.T) {
 			spec:                 "QueuePipeline.tla",
 			useReachFallbackOnly: true,
 			knownUnhitActions: map[string]string{
-				"StageAck":     "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN cannot hold for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
-				"StageUnclaim": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN cannot hold for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
-				"StageRequeue": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN cannot hold for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
+				"StageAck":     "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
+				"StageUnclaim": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
+				"StageRequeue": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
 			},
 		},
 		{

@@ -44,7 +44,7 @@ type BlockMeta struct {
 
 // DefragCallbacks integrates Store defragmentation with the caller's RunIndex
 // (e.g., pkg/experimental/statestore/record/engine) to verify liveness and atomically relocate
-// ColdLoc pointers without holding Store locks across callbacks.
+// ColdLoc pointers without keeping Store locks across callbacks.
 type DefragCallbacks struct {
 	// IsLive reports whether (runID, gen, oldLoc) is still the live cold record
 	// for runID. If nil, all non-tombstoned records found are treated as live.
@@ -349,7 +349,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 			}
 
 			// Write decoded records in bounded coalesced chunks (up to 1 MiB or
-			// remaining active block space) holding only writeMu across disk I/O,
+			// remaining active block space) using only writeMu across disk I/O,
 			// releasing writeMu BEFORE invoking cb.Relocate.
 			for off := 0; off < len(decoded); {
 				s.writeMu.Lock()

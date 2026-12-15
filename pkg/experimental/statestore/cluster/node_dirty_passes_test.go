@@ -258,7 +258,7 @@ func TestNodeDirtySetPeriodicPassesSkipIdleShards(t *testing.T) {
 	require.Equal(t, uint64(2), node.queueMaintVisitedShards.Load(), "runQueueMaintPass must visit only the 2 active Queue shards")
 }
 
-// Regression for P1 #2 & P2 #11: transient lease lapse (replica.open = false -> true)
+// transient lease lapse (replica.open = false -> true)
 // across periodic ticks must NEVER starve KV TTL expiry or Queue L0 promotion,
 // and OnPrimaryOpen + snapshot unpin / ReclaimWAL advancement must re-mark
 // dirty sets so deferred work always runs once the primary re-opens.
@@ -387,7 +387,7 @@ func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
 	node.runQueueLeaderPass(ctx)
 	require.Zero(t, node.QueueShard(qSID).Table().Stats().L0ItemCount, "Queue L0 item must promote after transient lease lapse")
 
-	// Verify snapshot pin unpin marks runtimeDirty -> fans out to queueMaintDirty (P2 #11).
+	// verify snapshot pin unpin marks runtimeDirty -> fans out to queueMaintDirty.
 	node.runtimeDirty.TakeDirty(nil)
 	node.queueMaintDirty.TakeDirty(nil)
 	unpin := node.QueueShard(qSID).Runtime().PinWAL(1)
@@ -397,7 +397,7 @@ func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
 	require.Contains(t, maintIDs, qSID, "snapshot unpin must mark queueMaintDirty via runtimeDirty")
 }
 
-// Regression for P1 #17: runQueueLeaderPass must re-mark queueLeaderDirty when
+// runQueueLeaderPass must re-mark queueLeaderDirty when
 // a shard still has future (not-yet-due) leader work so a subsequent tick after
 // the clock advances promotes the item even with zero new client writes.
 func TestNodeQueueLeaderPassRemarkPromotesFutureDueItem(t *testing.T) {
@@ -469,7 +469,7 @@ func TestNodeQueueLeaderPassRemarkPromotesFutureDueItem(t *testing.T) {
 	require.Zero(t, node.QueueShard(qSID).Table().Stats().L0ItemCount, "future due L0 item must promote on tick 2 without new writes")
 }
 
-// Regression for P2 #7: queueShardHasMaintWork must return true when a shard
+// queueShardHasMaintWork must return true when a shard
 // has pending post-crash aborted ColdIndex epochs even with zero live cold
 // items and zero cold blocks.
 func TestQueueShardHasMaintWorkDetectsAbortedColdIndexEpochs(t *testing.T) {
@@ -866,4 +866,3 @@ func TestNodeQueuePiggybackedWALCommitNotifiesTableAndTrimsCold(t *testing.T) {
 	require.Equal(t, c2, qs.Table().Stats().PersistedCommitLSN, "MaintainCold defense-in-depth must advance Table.PersistedCommitLSN")
 	require.Zero(t, qs.Table().Stats().ColdItemCount, "MaintainCold must trim dead cold items via defense-in-depth notify")
 }
-

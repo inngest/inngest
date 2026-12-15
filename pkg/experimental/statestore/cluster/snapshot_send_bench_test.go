@@ -57,7 +57,7 @@ func percentileDuration(sorted []time.Duration, pct float64) time.Duration {
 
 // runForegroundP99DuringSnapshotSend measures real foreground write latency
 // (p50, p99, max in microseconds) while another goroutine executes the real
-// Stage 3 PinSnapshotWithHandle + full ReadSnapshotChunkForPin transfer loop
+// PinSnapshotWithHandle + full ReadSnapshotChunkForPin transfer loop
 // (including CRC32C verification on every file) and unpin.
 func runForegroundP99DuringSnapshotSend(
 	b *testing.B,
@@ -196,7 +196,7 @@ func runForegroundP99DuringSnapshotSend(
 	b.ReportMetric(float64(len(allLatencies))/float64(b.N), "fg-ops")
 }
 
-// BenchmarkForegroundP99DuringSnapshotSend measures real Stage 3 foreground
+// BenchmarkForegroundP99DuringSnapshotSend measures real foreground
 // write p50/p99/max latency during a real multi-MiB PinSnapshotWithHandle +
 // ReadSnapshotChunkForPin snapshot transfer across KV_Pebble, Queue, and
 // Idem_Pebble on real OS storage.
@@ -321,7 +321,7 @@ func BenchmarkForegroundP99DuringSnapshotSend(b *testing.B) {
 		gid[15] = 1
 		nowMS := clk.NowMS()
 
-		// Populate ~24 MiB of incompressible queue items across 6 flush waves so
+		// populate ~24 MiB of incompressible queue items across 6 flush batches so
 		// items spill cleanly into real cold blocks + Pebble ColdIndex SSTs.
 		rng := rand.New(rand.NewPCG(7102, 2))
 		payload := make([]byte, 16<<10)

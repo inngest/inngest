@@ -1114,7 +1114,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		require.NoError(t, <-scanDone)
 
 		require.Zero(t, getItemCalls.Load(), "deterministic ConfirmLease error must not call GetItem")
-		require.Equal(t, int32(1), unclaimCalls.Load(), "ErrArenaFull still holds lease and must unclaim promptly")
+		require.Equal(t, int32(1), unclaimCalls.Load(), "ErrArenaFull still has a lease and must unclaim promptly")
 		rels := cm.ReleaseCalls()
 		require.Len(t, rels, 1)
 		require.True(t, rels[0].ForceReleaseSemaphores)

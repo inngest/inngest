@@ -44,7 +44,7 @@ type claimWorkReplayEntry struct {
 // near-expired leases.
 //
 // Locking rule: ClaimWorkReplayCache.mu is a standalone leaf mutex and must
-// never be acquired while holding any Table, Shard, or ReadyHub lock.
+// never be acquired while using any Table, Shard, or ReadyHub lock.
 type ClaimWorkReplayCache struct {
 	mu             sync.Mutex
 	maxEntries     int

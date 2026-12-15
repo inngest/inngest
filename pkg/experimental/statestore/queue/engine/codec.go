@@ -540,7 +540,7 @@ func patchEnqueueDecision(payload []byte, opOff int, through uint64, canceled bo
 }
 
 // patchMoveDecision requires one OpRequeue with a pointer.  the last eight
-// bytes hold the LSN even when the destination has no tombstone.
+// bytes store the LSN even when the destination has no tombstone.
 func patchMoveDecision(payload []byte, through uint64, canceled bool) {
 	const flags = 1 + 16 + 8 + 8 + 8
 	binary.LittleEndian.PutUint64(payload[len(payload)-8:], through)

@@ -292,7 +292,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			t.Fatalf("decodeHotRunHeader: %v", err)
 		}
 		// Repack the existing MetaAux bytes across two small chunks so chunk0
-		// holds only part of the key section, forcing extractIdemInfoLocked to
+		// contains only part of the key section, forcing extractIdemInfoLocked to
 		// fall back to readBlobChain.
 		origAux, err := readBlobChain(eng.alloc, hdr.MetaAuxHandle, hint)
 		if err != nil {
@@ -376,7 +376,7 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 		t.Fatalf("CreateRecord R1: %v", err)
 	}
 
-	// 2. Replace R1 with (localB, globalB) -> prevKeys holds globalA.
+	// 2.  Replace R1 with (localB, globalB) -> prevKeys contains globalA.
 	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID:              r1,
 		Meta:            record.RecordMeta{ID: r1, Body: []byte(`{"step":2}`)},
@@ -387,7 +387,7 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 		t.Fatalf("Replace R1 -> B: %v", err)
 	}
 
-	// 3. Replace R1 with (localC, globalC) -> prevKeys holds [globalB, globalA].
+	// 3.  Replace R1 with (localC, globalC) -> prevKeys contains [globalB, globalA].
 	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID:              r1,
 		Meta:            record.RecordMeta{ID: r1, Body: []byte(`{"step":3}`)},

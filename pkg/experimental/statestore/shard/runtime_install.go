@@ -243,7 +243,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	}
 	r.emitTrace("shard.install.verified", "InstallVerifyCutAndLSN", RecordID{Term: term, LSN: snapLSN}, nil)
 
-	// protect the segment that holds RecShardReset from reclamation during
+	// protect the segment that contains RecShardReset from reclamation during
 	// installation.  a failed install leaves the marker in place so the shard
 	// can release the segment again.
 	rollbackInstall := func() {
@@ -315,7 +315,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 			return err
 		}
 	}
-	// Raise K/C/P before publishing R so R <= K+1 holds at every intermediate
+	// raise K/C/P before publishing R so R <= K+1 is true at every intermediate
 	// instant and in every emitted install trace event.
 	r.quorumLSN.Store(snapLSN)
 	r.committedLSN.Store(snapLSN)
@@ -330,14 +330,14 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 		if err := markerStore.RemoveInstallMarker(); err != nil {
 			slog.Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
 			// RemoveInstallMarker may have unlinked install.inprogress before
-			// SyncDir failed, while the WAL already holds RecShardReset(snapLSN).
+			// SyncDir failed, while the WAL already contains RecShardReset(snapLSN).
 			// Best-effort re-write the marker now so recovery and any subsequent
 			// AbortSnapshotInstall see a durable marker on disk.
 			if reWriteErr := markerStore.WriteInstallMarker(); reWriteErr != nil {
 				slog.Warn("shard: re-write install marker failed after remove error during snapshot reset",
 					"shard_id", r.shardID, "err", reWriteErr)
 				// Without a durable install marker on disk, forgetting the shard
-				// would allow another shard to reclaim the WAL segment holding
+				// would allow another shard to reclaim the WAL segment containing
 				// RecShardReset(snapLSN) while the verified snapshot remains on
 				// disk. Keep the shard registered at newFloor (matching
 				// ShardInstall.tla InstallAbortMarkerUnavailable) so crash

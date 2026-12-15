@@ -224,7 +224,7 @@ func routeIdemBucket(accountID uuid.UUID, key string) uint64 {
 
 // locateRun determines which backend currently owns id. It checks the preferred
 // backend first and falls back to the secondary backend if absent. When neither
-// store holds the run, found is false and the preferred backend is returned.
+// store contains the run, found is false and the preferred backend is returned.
 func (r *CanaryRouter) locateRun(ctx context.Context, id statev2.ID) (target statev2.RunService, backendName string, fallback bool, found bool, err error) {
 	primary, secondary, primaryName, secondaryName := r.backendsFor(ctx, id)
 
@@ -704,7 +704,7 @@ func (r *CanaryRouter) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox
 func (r *CanaryRouter) ClaimFinalization(ctx context.Context, md statev2.Metadata) (statev2.FinalizationClaim, error) {
 	primary, secondary, primaryName, secondaryName := r.backendsFor(ctx, md.ID)
 
-	// Prefer whichever backend holds the live run so concurrent finalizers
+	// prefer whichever backend contains the live run so concurrent finalizers
 	// serialize on the same store even across rollout percentage changes.
 	ok, err := primary.Exists(ctx, md.ID)
 	if err != nil {
@@ -728,7 +728,7 @@ func (r *CanaryRouter) ClaimFinalization(ctx context.Context, md statev2.Metadat
 		return claim, claimErr
 	}
 
-	// Neither store holds a live run. When an explicit idempotency key is set,
+	// neither store contains a live run.  When an explicit idempotency key is set,
 	// locate an existing idempotency/tombstone entry or hash on (AccountID, key)
 	// so distinct RunIDs sharing an explicit key serialize on the same backend.
 	if md.Config.Idempotency != "" {

@@ -206,7 +206,7 @@ func TestOOMFollowerApplyUnflushableFailsClosedAndLatchesCatchup(t *testing.T) {
 			WithColdStore(sim.NewSimFS(sim.NewRand(6303)), cold.WithSyncIO(true)),
 			WithCommitTracking(true),
 			WithKeyTTL(time.Hour),
-			// Single 4 MiB slab: a run cannot hold a Class 0 HeadChunk AND a
+			// single 4 MiB slab: a run cannot fit a Class 0 HeadChunk AND a
 			// Class 1 step chunk simultaneously even after flushing to cold.
 			WithArenaBytes(4<<20),
 		)
@@ -467,7 +467,7 @@ func TestOOMSlabExhaustionDetectorsAndOverflowCapFlush(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = eng.Close() }()
 
-		// Run 0 holds a 2 MiB step (Class 5 = 4 MiB overflow slab, hitting the
+		// Run 0 contains a 2 MiB step (Class 5 = 4 MiB overflow slab, hitting the
 		// 4 MiB MaxOverflowBytes cap while total arena use is ~25% << 75%).
 		id0 := makeFenceTestRunID(66000)
 		big2M := bytes.Repeat([]byte("o"), 2<<20)
@@ -580,7 +580,6 @@ func (f *oomColdSyncGateFile) Fdatasync() error {
 	return f.File.Fdatasync()
 }
 
-// TestOOMFollowerApplyEscalationGating verifies Decision 1:
 //   - An in-flight cold flush during follower apply OOM never prematurely
 //     escalates to NeedsCatchup, and apply succeeds once the flush completes.
 //   - 4+ empty-spill OOM retries within < 1s monotonic time never prematurely
@@ -630,7 +629,7 @@ func TestOOMFollowerApplyEscalationGating(t *testing.T) {
 		require.Equal(t, batch1[len(batch1)-1].LSN, follower.AppliedLSN())
 		require.Equal(t, 0, follower.SlabStats().FreeSlabs)
 
-		// Hold FlushRun(id0) inside cold Fdatasync so id0 stays in TierFlushing
+		// pause FlushRun(id0) inside cold Fdatasync so id0 stays in TierFlushing
 		// with inFlightColdFlushes > 0 and SpillForHeadroom finds 0 other runs.
 		coldGate.arm()
 		flushErrCh := make(chan error, 1)
@@ -808,4 +807,3 @@ func TestOOMFollowerApplyEscalationGating(t *testing.T) {
 		}
 	})
 }
-

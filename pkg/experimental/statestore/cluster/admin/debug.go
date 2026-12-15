@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 )
 
-// NodeStatusView holds one node's StatusResponse or the error encountered while
+// NodeStatusView contains one node's StatusResponse or the error encountered while
 // querying it during ClusterStatus fan-out.
 type NodeStatusView struct {
 	NodeID string          `json:"node_id"`

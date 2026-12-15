@@ -126,7 +126,7 @@ func (seg *coldSegRef) effectiveMinLSN() uint64 {
 
 const (
 	// SharedOwnerKind bitmask values for 0x11 shared blocks. A legacy/pre-split
-	// recovered block may hold both FIFO and Wheel slots and therefore have both
+	// recovered block can contain both FIFO and Wheel slots and therefore have both
 	// bits set so watermark pruning stays conservative for both pools.
 	sharedKindFIFO  uint8 = 1 << 0
 	sharedKindWheel uint8 = 1 << 1
@@ -820,7 +820,7 @@ func (s *ODirectFIFOWheelStore) preadFull(f sys.File, buf []byte, off int64) (in
 // BlockStateAllocating, releases s.mu while writing and syncing its write-once
 // Page 0 header via IOPool, and re-acquires s.mu to finalize BlockStateActive
 // (or roll back cleanly on I/O error or concurrent close).
-// Caller MUST lock s.mu on entry, and s.mu is still locked on return.
+// the caller locks s.mu on entry, and s.mu is still locked on return.
 func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta, error) {
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
@@ -1204,7 +1204,7 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 
 // pruneWatermarksLocked deletes drained FIFO popWatermarks and wheelSeqWatermarks
 // for vshard once the owner has no live state and no live/pending on-disk block
-// can still hold a segment at or below the recorded block epoch. Caller locks s.mu.
+// can still reference a segment at or below the recorded block epoch.  Caller locks s.mu.
 func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
 	if len(s.popWatermarks) == 0 && len(s.wheelSeqWatermarks) == 0 {
 		return

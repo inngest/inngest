@@ -1726,7 +1726,7 @@ func (m *MemColdIndex) scrubExtPhasesLocked(
 	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
 	stats *ColdIndexScrubStats,
 ) (uint8, []byte, error) {
-	// Phase 2: 'h'
+	// 'h'
 	if nextPhase == coldIdxScrubPhaseHash && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		var hashes []coldqueue.PointerHash
 		var keyBuf [1 + 16]byte
@@ -1795,7 +1795,7 @@ func (m *MemColdIndex) scrubExtPhasesLocked(
 		}
 	}
 
-	// Phase 3: 'p'
+	// 'p'
 	if nextPhase == coldIdxScrubPhasePtr && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		var refs []ColdPointerKeyRef
 		var keyBuf [1 + 16 + 16]byte
@@ -1877,7 +1877,7 @@ func (m *MemColdIndex) scrubExtPhasesLocked(
 		}
 	}
 
-	// Phase 4: 'q'
+	// 'q'
 	if nextPhase == coldIdxScrubPhaseQueue && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		var slots []shallowSlotKey
 		var keyBuf [42]byte

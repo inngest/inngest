@@ -36,7 +36,7 @@ import (
 var flagChaosSeeds = flag.Int("statestore.chaos.seeds", 20, "number of randomized seeds to run in TestGateAcknowledgedWriteDurabilityChaos")
 var flagLinSeeds = flag.Int("statestore.lin.seeds", 5, "number of randomized seeds to run in TestGateClusterLinearizabilityMultiSeed")
 
-// gateShardFS holds persistent SimFS directories for a single shard on a node
+// gateShardFS contains persistent SimFS directories for a single shard on a node
 // so simulated crashes and restarts preserve durable disk contents across reboots.
 type gateShardFS struct {
 	cold    *sim.SimFS
@@ -810,7 +810,7 @@ func (b replBatchInFlight) waitingForEarlierBatch() bool {
 	return false
 }
 
-// waitAdvanceLocked waits until no jump runs.  the caller must lock g.mu.
+// waitAdvanceLocked waits until no jump runs.  the caller must own g.mu.
 func (g *replClockGate) waitAdvanceLocked() {
 	for g.advancing != nil {
 		done := g.advancing
@@ -979,7 +979,7 @@ func TestReplClockGateDoesNotDeadlockOnClockWaiter(t *testing.T) {
 			gate.advance(gc.clk, 20*time.Millisecond)
 		}()
 
-		// Hold longer than the removed 50ms wall-clock cap to prove advance
+		// wait more than 50 ms to prove advance
 		// waits for active follower applies instead of timing out.
 		select {
 		case <-advDone:
@@ -1890,7 +1890,7 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 // shard with concurrent SaveStep, LoadSteps, LoadMetadata, and Delete goroutines
 // under engine.WithPoisonOnFree(true) while repeatedly triggering primary
 // deposition (HandleFence + catchup + failover) via both WAL
-// rebuild and full 3-phase catchup.
+// rebuild and full catchup.
 func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 	runCase := func(t *testing.T, forceCatchup bool) {
 		ctx := context.Background()
@@ -2168,7 +2168,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 			newP := nodes[newPID]
 
 			// In CatchupRejoin mode, elect newP with NewInSync=[newP] so oldP
-			// rejoins via 3-phase catchup while workers hammer newP. In
+			// rejoins via catchup while workers hammer newP.  In
 			// RebuildFromWAL mode, keep oldP in NewInSync=[newP, oldP] so newP
 			// reconciles any uncommitted suffix on oldP in-band via
 			// NeedTruncate -> ModeRecovering (TruncateWAL + RebuildFromWAL).
@@ -2359,7 +2359,7 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 //  1. Writing 1 dirty run on an idle shard while hammering 62 other shards
 //     rotates multiple WAL segments; ReplayShardRange on the idle shard reads
 //     only that shard's spans without scanning unrelated segments.
-//  2. A stalled 3-phase catchup on the 64th shard NEVER pins the shared node WAL
+//  2. A stalled catchup on the 64th shard NEVER pins the shared node WAL
 //     (sealed segments reclaim once shards flush) and aborts cleanly, releasing
 //     its pinned snapshot (ActiveCatchupSessions() == 0).
 func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
@@ -2424,7 +2424,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 		t.Fatalf("Create idle shard run: %v", err)
 	}
 
-	// Seed shard 64 with runs and flush them to cold blocks so Phase 2 catchup
+	// seed shard 64 with runs and flush them to cold blocks so snapshot transfer
 	// transfers real cold block chunks.
 	catchupRuns := make([]statev2.ID, 4)
 	for i := range catchupRuns {
@@ -2482,7 +2482,7 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 			idleShardID, deltaBytesRead, totalDurableBytes)
 	}
 
-	// 4. Start a 3-Phase Catchup on shard 64 whose cold block chunk transfer stalls
+	// 4.  Start a Catchup on shard 64 whose cold block chunk transfer stalls
 	// via MemTransport.SetDropHook.
 	chunkStalledCh := make(chan struct{}, 1)
 	releaseStallCh := make(chan struct{})

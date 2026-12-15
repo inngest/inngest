@@ -89,7 +89,7 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 	//    (1 * 10 < len(blockItems)), then run MaintainCold:
 	//    DefragStepItems scrubs oldBlockID, relocates blockItems[0] to a NEW block,
 	//    and frees & recycles oldBlockID onto the free list (while ColdIndex still
-	//    holds the stale ColdLocHint (oldBlockID, oldBlockEpoch) for blockItems[0]!).
+	//    contains the stale ColdLocHint (oldBlockID, oldBlockEpoch) for blockItems[0]!).
 	survivor := blockItems[0]
 	for _, s := range blockItems[1:] {
 		if err := tbl.CancelItem(ctx, queue.CancelItemReq{

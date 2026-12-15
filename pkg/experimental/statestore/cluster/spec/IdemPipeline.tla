@@ -1,6 +1,6 @@
 ---------------------------- MODULE IdemPipeline ----------------------------
 (*
- * Stage 4 Idempotency shard pipeline on the shared shard runtime LSN vocabulary
+ * Idempotency shard pipeline on the shared shard runtime LSN vocabulary
  * (ShardLSN.tla).
  *
  * Models the primary and follower lifecycle of one tracked idempotency key
@@ -8,16 +8,16 @@
  * entries only), durable checkpoint/snapshot, WAL reclamation, fencing,
  * truncation, crash recovery, and snapshot catchup install.
  *
- * Key Stage 4 semantics modeled here:
+ * Key semantics modeled here:
  *   1. Resolved WAL mutations: Claim and TombstoneWithRunID compute resolved
  *      (op, runID, exp) payloads on the primary and stage them in WAL +
  *      ListStaging. Apply is deterministic so every replica evaluating the same
  *      committed WAL prefix produces the identical stripe state (Eval).
- *   2. Committed-only stripes: stripes hold applied (committed) entries only;
+ *   2. Committed-only stripes: stripes contain applied (committed) entries only;
  *      uncommitted staged mutations stay in ListStaging until AdvanceCommit +
  *      ApplyCommitted.
  *   3. Per-key in-flight serialization gate on the primary: a primary write
- *      acquires keyGate before reading stripe state and holds keyGate until its
+ *      acquires keyGate before reading stripe state and owns keyGate until its
  *      staged record is applied (visible in stripes) or truncated — even if the
  *      caller cancels its context while waiting.
  *   4. Same-key decision rules (matching cluster/idem_shard.go):
@@ -153,10 +153,10 @@ Init ==
   /\ installState = IdleInstall
 
 -----------------------------------------------------------------------------
-\* Primary Claim and TombstoneWithRunID (Stage 4.1).
+\* Primary Claim and TombstoneWithRunID.
 
 \* Primary acquires keyGate, reads committed stripe state, stages a resolved
-\* Claim record into WAL + ListStaging, and holds keyGate until apply or truncate.
+\* Claim record into WAL + ListStaging, and owns keyGate until apply or truncate.
 PrimaryStageClaim ==
   /\ OpenPrimary
   /\ Len(wal) < MaxLSN
@@ -174,7 +174,7 @@ PrimaryStageClaim ==
 
 \* Primary acquires keyGate, reads committed stripe state, checks strict owner
 \* matching and non-extending expiry, stages a resolved Tombstone record, and
-\* holds keyGate until apply or truncate.
+\* owns keyGate until apply or truncate.
 PrimaryStageTombstone ==
   /\ OpenPrimary
   /\ Len(wal) < MaxLSN
@@ -283,7 +283,7 @@ ApplyCommitted ==
 \* Checkpoint, WAL reclaim, snapshot export, and wall clock.
 
 \* Durable checkpoint saves committed stripe state when appliedLSN <= persistedCommit
-\* so K <= P and K <= A always hold.
+\* so K <= P and K <= A are always true.
 Checkpoint ==
   /\ Usable
   /\ appliedLSN > ckptLSN
@@ -520,7 +520,7 @@ LSNOrderInv ==
       walCkpt,
       walCkpt)
 
-\* 2. Stripes hold committed applied entries only and match the deterministic
+\* 2. Stripes contain committed applied entries only and match the deterministic
 \*    evaluation of the committed WAL prefix; durable checkpoint matches ckptLSN.
 StripesContainCommittedOnly ==
   ~needsCatchup =>

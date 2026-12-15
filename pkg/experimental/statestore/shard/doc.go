@@ -3,7 +3,7 @@
 //
 // # commit and visibility
 //
-// the engine holds its ordering lock across [Log.Stage] and the insertion into
+// the engine owns its ordering lock across [Log.Stage] and the insertion into
 // its overlay.  otherwise the WAL and the overlay can put two writes in
 // different orders.  the engine releases the lock before [Log.Finish] waits
 // for replication.
@@ -32,7 +32,7 @@
 // the local WAL must contain the records it marks committed.
 //
 // A covers complete records applied to the engine.  K covers records in a
-// durable engine checkpoint.  a partial record holds back both A and K so
+// durable engine checkpoint.  a partial record limits both A and K so
 // replay can finish it.
 //
 //	K <= A <= C <= S

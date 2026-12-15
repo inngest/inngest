@@ -113,9 +113,8 @@ var (
 	ErrMissingWALPrefix = errors.New("statestore/shard: missing WAL prefix")
 	// ErrWALBehindEngine indicates durable engine state exceeds the WAL durable tip.
 	ErrWALBehindEngine = errors.New("statestore/shard: WAL behind engine")
-	// ErrSuffixAlreadyApplied indicates a Path B primary applied uncommitted
-	// mutations past the truncation anchor into hot slabs, so callers must
-	// fall back to TruncateWAL + RebuildFromWAL.
+	// ErrSuffixAlreadyApplied means the primary applied records past the cut
+	// to hot slabs.  call TruncateWAL and RebuildFromWAL to undo those writes.
 	ErrSuffixAlreadyApplied = errors.New("statestore/shard: suffix already applied")
 	// ErrInstallMarkerIndeterminate aliases installmarker.ErrIndeterminate so
 	// callers across packages share one sentinel.  keep the shard fenced and

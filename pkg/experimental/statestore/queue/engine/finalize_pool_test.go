@@ -3452,7 +3452,7 @@ func TestFinalizePool_MaterializeSurfacesInfraErrorAndClaimWorkSkipsWithTable(t 
 		t.Fatalf("AckLease: %v", err)
 	}
 
-	// 2. Stage 1 pending finalize while arena is closed: MaterializePendingFinalizes
+	// 2.  stage one pending finalize while arena is closed: MaterializePendingFinalizes
 	//    must surface errArenaClosed rather than silently returning (0, nil).
 	ptrStep := makeRunTestPtr(sc, 2)
 	tbl2, _, clk2, _ := newFinalizeTestTable(t, false, 1<<20)
