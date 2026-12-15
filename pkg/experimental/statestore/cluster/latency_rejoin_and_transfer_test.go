@@ -1086,14 +1086,18 @@ func makeLatencyTestCreateReq(n uint64, label string) record.CreateRecordReq {
 	}
 }
 
+// blockingReplHook waits until the test closes release and then commits the
+// record on eng, as the cluster replicator commits after quorum.
 type blockingReplHook struct {
+	eng     *engine.Engine
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (h *blockingReplHook) OnMutation(_ context.Context, _ wal.Record) error {
+func (h *blockingReplHook) OnMutation(_ context.Context, rec wal.Record) error {
 	close(h.entered)
 	<-h.release
+	h.eng.SetCommittedLSN(rec.LSN)
 	return nil
 }
 
@@ -1127,6 +1131,7 @@ func TestLatencyDemotedFollowerDoesNotCarryOverQueueDepth(t *testing.T) {
 	t.Cleanup(func() { _ = eng.Close() })
 
 	hook := &blockingReplHook{
+		eng:     eng,
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}

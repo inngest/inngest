@@ -303,8 +303,9 @@ type CheckpointData struct {
 	Payload            []byte
 }
 
-// SnapshotFile describes one pinned file belonging to a ColdQueueStore catchup
-// snapshot, aligned 1:1 with cluster.PinnedSnapshotStore.
+// SnapshotFile describes one pinned block file of a ColdQueueStore catchup
+// snapshot.  the queue shard copies each one into the engine.SnapshotFile list
+// that the primary sends to a follower.
 type SnapshotFile struct {
 	Name       string
 	Size       int64

@@ -548,6 +548,7 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		engine.WithSharedWAL(wcRestart),
 		engine.WithReclaimHookWithLSN(recRestart.Hook),
 		engine.WithCommitTracking(true),
+		engine.WithStartFenced(true),
 		engine.WithKeyTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
@@ -580,19 +581,21 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 	defer f1Restarted.close()
 	mt.Register(f1Restarted.addr, f1Restarted.replica.HandleRPC)
 
-	// Confirm restart replayed uncommitted LSN 4..5 into memory while keeping
-	// CommittedLSN at the persisted commit point (3) so uncommitted reads wait!
+	// recovery applies the WAL only up to the persisted commit point (3).  the
+	// uncommitted LSN 4..5 stay staged until replication commits or discards
+	// them, so memory does not contain run4.
 	require.Equal(t, uint64(5), f1Restarted.eng.DurableLSN())
-	require.Equal(t, uint64(5), f1Restarted.eng.AppliedLSN())
+	require.Equal(t, uint64(3), f1Restarted.eng.AppliedLSN())
 	require.Equal(t, uint64(3), f1Restarted.eng.CommittedLSN())
 	shortCtx, shortCancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, err = f1Restarted.eng.RecordExists(shortCtx, uncommRun4.RunID)
+	ex4, err := f1Restarted.eng.RecordExists(shortCtx, uncommRun4.RunID)
 	shortCancel()
-	require.ErrorIs(t, err, context.DeadlineExceeded, "restart WAL replay must have applied uncommitted LSN 4 to memory (and gated reads on commit)")
+	require.ErrorIs(t, err, engine.ErrFenced, "a fenced restarted shard must not serve reads")
+	require.False(t, ex4)
 
-	// Elect F2 at Term 2 with NewInSync = [F2, F1]. When F2 replicates Term 2
-	// barrier, restarted F1 hits ErrSuffixAlreadyApplied and cleanly truncates
-	// via RebuildFromWAL(3) + resetWALToWithAnchor without losing LSN 1..3!
+	// Elect F2 at Term 2 with NewInSync = [F2, F1].  restarted F1 must discard
+	// its staged LSN 4..5 when F2 replicates the Term 2 barrier, and keep
+	// LSN 1..3.
 	curRow, ok := coord.Table().Shard(1)
 	require.True(t, ok)
 	tbl2, err := coord.Propose(ctx, cluster.Command{

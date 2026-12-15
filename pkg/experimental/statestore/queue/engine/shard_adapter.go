@@ -40,6 +40,7 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		errors.Is(err, queue.ErrFenced) ||
 		errors.Is(err, queue.ErrMutationOutcomeUnknown) ||
 		errors.Is(err, queue.ErrNeedCatchup) ||
+		errors.Is(err, queue.ErrSuffixAlreadyApplied) ||
 		errors.Is(err, ErrColdIndexClosed) ||
 		errors.Is(err, ErrWaitAborted) ||
 		errors.Is(err, coldqueue.ErrStoreClosed) ||
@@ -68,7 +69,6 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		errors.Is(err, queue.ErrCanceled) ||
 		errors.Is(err, queue.ErrNotFenced) ||
 		errors.Is(err, queue.ErrTruncateBelowCommitted) ||
-		errors.Is(err, queue.ErrSuffixAlreadyApplied) ||
 		errors.Is(err, queue.ErrSingletonExists) ||
 		errors.Is(err, queue.ErrRunNotTracked) ||
 		errors.Is(err, ErrColdIndexInvalidArg) ||

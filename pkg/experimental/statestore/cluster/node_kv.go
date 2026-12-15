@@ -681,6 +681,9 @@ func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
 	persistedAny := false
 	if n.hasUnpersistedCommit(shards) {
 		if w := n.walCoord.WAL(); w != nil {
+			// one rewrite of wal.ckpt saves the commit point of every dirty
+			// shard on the node.  a shard.Runtime.PersistCommit call for each
+			// shard rewrites and syncs wal.ckpt once per shard.
 			start := n.clock.MonoNow()
 			err := w.PersistCommittedAll()
 			elapsedNS := (n.clock.MonoNow() - start).Nanoseconds()

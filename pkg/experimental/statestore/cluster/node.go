@@ -425,6 +425,9 @@ type contextReclaimableStore interface {
 var (
 	_ contextReclaimableStore = (*KVShard)(nil)
 	_ contextReclaimableStore = (*IdemStore)(nil)
+	_ contextReclaimableStore = (*engine.Engine)(nil)
+	_ healthCheckStore        = (*engine.Engine)(nil)
+	_ contextFlushPendingStore = (*engine.Engine)(nil)
 )
 
 // replayReclaimableStore is implemented by shard stores whose WAL reclamation
@@ -1878,7 +1881,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		}
 		replicas = make([]*mountedShard, 0, len(dirtyIDs)+len(n.nonRuntimeShards))
 		for _, id := range dirtyIDs {
-			if ms := n.replicas[id]; ms != nil && (ms.kv != nil || ms.queue != nil || ms.idem != nil) {
+			if ms := n.replicas[id]; ms != nil && (ms.kv != nil || ms.queue != nil || ms.idem != nil || ms.eng != nil) {
 				replicas = append(replicas, ms)
 			}
 		}
@@ -1920,13 +1923,6 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		n.reclaimVisitedShards.Add(1)
 		var shardErr error
 		switch s := ms.mountedStore().(type) {
-		case replayReclaimableStore:
-			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
-				shardErr = err
-				if firstErr == nil {
-					firstErr = err
-				}
-			}
 		case contextReclaimableStore:
 			var (
 				reclaimCtx context.Context
@@ -1953,6 +1949,13 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 					firstErr = err
 				}
 			}
+		case replayReclaimableStore:
+			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
+				shardErr = err
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
 		case reclaimableStore:
 			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
 				shardErr = err
@@ -1967,6 +1970,11 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.idem != nil && (shardErr != nil || ms.idem.HasPendingReclaim() || ms.idem.HasSweepableData()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
+		} else if ms.eng != nil {
+			rt := ms.eng.Runtime()
+			if shardErr != nil || (rt != nil && (rt.HasPendingReclaim() || rt.AppliedLSN() < rt.CommittedLSN())) {
+				n.reclaimDirty.MarkDirty(ms.shardID)
+			}
 		}
 	}
 	n.evaluateFencedWALPinning(replicas)
@@ -2747,7 +2755,9 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 		}
 		n.replicas[sr.ShardID] = out.ms
 		if out.ms.eng != nil {
-			n.nonRuntimeShards[sr.ShardID] = out.ms
+			if rt := out.ms.eng.Runtime(); rt != nil && (rt.HasPendingReclaim() || rt.AppliedLSN() < rt.CommittedLSN()) {
+				n.reclaimDirty.MarkDirty(sr.ShardID)
+			}
 		} else if out.ms.idem != nil {
 			if out.ms.idem.HasPendingReclaim() || out.ms.idem.HasSweepableData() {
 				n.reclaimDirty.MarkDirty(sr.ShardID)
@@ -2897,6 +2907,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		opts = append(opts,
 			engine.WithClock(n.clock),
 			engine.WithShardID(sr.ShardID),
+			engine.WithDirtySet(&n.runtimeDirty),
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),

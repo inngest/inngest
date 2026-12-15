@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"sync"
 
@@ -391,19 +392,15 @@ func (a idemMemFileSnap) FinalizeSnapshotFile(family SnapshotFileFamily, name st
 		gotCRC := crc32.Checksum(buf, idemSnapCRC32Table)
 		if gotCRC != expectedChecksum {
 			_ = f.Close()
-			_ = s.snapFS.Remove(idemSnapTmpFilename)
-			_ = s.snapFS.SyncDir()
 			m.wroteAny = false
 			m.finalized = false
-			return fmt.Errorf("%w: %s checksum mismatch (got 0x%08x, want 0x%08x)", ErrInvalidMessage, name, gotCRC, expectedChecksum)
+			return s.discardIdemSnapTmp(fmt.Errorf("%w: %s checksum mismatch (got 0x%08x, want 0x%08x)", ErrInvalidMessage, name, gotCRC, expectedChecksum))
 		}
 		if _, _, _, _, err := decodeIdemDiskSnapshot(buf, idemSnapTmpFilename); err != nil {
 			_ = f.Close()
-			_ = s.snapFS.Remove(idemSnapTmpFilename)
-			_ = s.snapFS.SyncDir()
 			m.wroteAny = false
 			m.finalized = false
-			return err
+			return s.discardIdemSnapTmp(err)
 		}
 		if err := f.Fdatasync(); err != nil {
 			_ = f.Close()
@@ -681,4 +678,18 @@ func (s *IdemStore) stageMemSnapshotRestoreLocked(term, snapLSN, prefixHash uint
 		return err
 	}
 	return snap.FinalizeSnapshotFile(SnapshotFamilyBlock, idemSnapFilename, crc32.Checksum(blob, idemSnapCRC32Table))
+}
+
+// discardIdemSnapTmp removes idem.snap.tmp after a failed finalize check and
+// returns cause joined with any remove or directory sync error.  without them
+// the caller does not know that the rejected file can still be on disk.
+func (s *IdemStore) discardIdemSnapTmp(cause error) error {
+	var rmErr, syncErr error
+	if err := s.snapFS.Remove(idemSnapTmpFilename); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		rmErr = fmt.Errorf("cluster: remove %s: %w", idemSnapTmpFilename, err)
+	}
+	if err := s.snapFS.SyncDir(); err != nil {
+		syncErr = fmt.Errorf("cluster: sync dir for %s: %w", idemSnapTmpFilename, err)
+	}
+	return errors.Join(cause, rmErr, syncErr)
 }

@@ -172,7 +172,7 @@ func TestQueueShardAdapterErrorClassificationComplete(t *testing.T) {
 		{"queue.ErrCanceled", queue.ErrCanceled, shard.ClassCallerValidation},
 		{"queue.ErrNotFenced", queue.ErrNotFenced, shard.ClassCallerValidation},
 		{"queue.ErrTruncateBelowCommitted", queue.ErrTruncateBelowCommitted, shard.ClassCallerValidation},
-		{"queue.ErrSuffixAlreadyApplied", queue.ErrSuffixAlreadyApplied, shard.ClassCallerValidation},
+		{"queue.ErrSuffixAlreadyApplied", queue.ErrSuffixAlreadyApplied, shard.ClassRuntimeControl},
 		{"queue.ErrSingletonExists", queue.ErrSingletonExists, shard.ClassCallerValidation},
 		{"queue.ErrRunNotTracked", queue.ErrRunNotTracked, shard.ClassCallerValidation},
 		{"queue.ErrClosed", queue.ErrClosed, shard.ClassRuntimeControl},

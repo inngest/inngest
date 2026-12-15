@@ -11,6 +11,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -144,6 +145,11 @@ const (
 	WireErrQueueFenced
 	WireErrQueueSingletonExists
 	WireErrQueueRunNotTracked
+
+	// WireErrWALHalted tells the client that the node WAL stopped after a
+	// durability I/O error.  without it the client sees a generic error and
+	// cannot tell a fatal storage fault from a transient one.
+	WireErrWALHalted
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -213,6 +219,8 @@ func EncodeWireError(err error) WireError {
 	}
 
 	switch {
+	case errors.Is(err, wal.ErrWALHalted):
+		return WireError{Code: WireErrWALHalted, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrNotFound):
 		return WireError{Code: WireErrNotFound, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrAlreadyExists):
@@ -376,6 +384,8 @@ func DecodeWireError(we WireError) error {
 			Reason:     we.Msg,
 		}
 
+	case WireErrWALHalted:
+		return wrapSentinel(wal.ErrWALHalted, we.Msg)
 	case WireErrNotFound:
 		return wrapSentinel(statestore.ErrNotFound, we.Msg)
 	case WireErrRecordAlreadyExists:

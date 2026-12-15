@@ -48,13 +48,13 @@ func (b *barrierShardStore) AppendTermBarrier(term uint64) (uint64, error) {
 	return b.shardStore.AppendTermBarrier(term)
 }
 
-// taskSlotNoCommitHook accepts each local write and never commits it.  the
-// records then stay above the commit point, like records that a follower
-// applied before the primary committed them.
+// taskSlotNoCommitHook fails each local write after the WAL append and never
+// commits it.  the records then stay in the WAL and in memory above the commit
+// point, like records that a demoted primary applied before a commit.
 type taskSlotNoCommitHook struct{}
 
 func (taskSlotNoCommitHook) OnMutation(context.Context, wal.Record) error {
-	return nil
+	return context.Canceled
 }
 
 // TestSingleTaskSlotSerializesTruncateAndPromotion pauses inside
@@ -141,7 +141,7 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 			ID:   runID,
 			Meta: record.RecordMeta{ID: runID},
 		})
-		require.NoError(t, cErr)
+		require.ErrorIs(t, cErr, engine.ErrMutationOutcomeUnknown)
 	}
 	require.NoError(t, eng.FlushWAL())
 	eng.SetReplicationHook(nil)
@@ -392,7 +392,7 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 			ID:   runID,
 			Meta: record.RecordMeta{ID: runID},
 		})
-		require.NoError(t, cErr)
+		require.ErrorIs(t, cErr, engine.ErrMutationOutcomeUnknown)
 	}
 	require.NoError(t, eng.FlushWAL())
 	eng.SetReplicationHook(nil)

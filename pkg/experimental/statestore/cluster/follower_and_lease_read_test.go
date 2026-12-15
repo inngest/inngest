@@ -147,9 +147,10 @@ func TestFollowerStaleSameTermTruncateKeepsRecords(t *testing.T) {
 	require.Equal(t, data[1].LSN, eng.CommittedLSN())
 }
 
-// a restarted follower has applied records above its persisted commit point.
-// a batch that verifies a prefix of those records raises the commit point to
-// the primary's committed LSN, capped at the verified prefix.
+// a restarted follower has records in its WAL above its persisted commit
+// point.  they stay staged and are not applied.  a batch that verifies a
+// prefix of those records raises the commit point to the primary's committed
+// LSN, capped at the verified prefix.
 func TestRestartedFollowerCommitsOnOverlapBatch(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
 	recs := primaryRunRecords(t, clk, makeClusterRunID(5212))
@@ -170,8 +171,9 @@ func TestRestartedFollowerCommitsOnOverlapBatch(t *testing.T) {
 
 	f, eng, closeFollower = openRestartableFollower(t, clk, walFS)
 	defer closeFollower()
-	require.Equal(t, recs[2].LSN, eng.AppliedLSN(), "the restart replays LSN 2..3 into memory")
+	require.Equal(t, recs[2].LSN, eng.DurableLSN(), "the restart lost LSN 1..3 from the WAL")
 	require.LessOrEqual(t, eng.CommittedLSN(), uint64(1))
+	require.Equal(t, eng.CommittedLSN(), eng.AppliedLSN(), "the restart applied records above the persisted commit point")
 
 	// the primary committed LSN 3 and resends LSN 1..2 only.
 	f.UpdateMembership(1, 1)

@@ -225,7 +225,7 @@ func TestIdemStoreGoMutants(t *testing.T) {
 			Edits: []idemMutantEdit{
 				{
 					RelPath: "shard/runtime_stage.go",
-					Anchor:  "\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()",
+					Anchor:  "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.stageMu.RUnlock()",
 					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
 				},
 				{
@@ -241,7 +241,7 @@ func TestIdemStoreGoMutants(t *testing.T) {
 			Edits: []idemMutantEdit{
 				{
 					RelPath: "shard/runtime_stage.go",
-					Anchor:  "\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()",
+					Anchor:  "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.stageMu.RUnlock()",
 					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
 				},
 			},

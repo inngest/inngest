@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -79,6 +80,18 @@ type contextFlushPendingStore interface {
 // engine).
 type healthCheckStore interface {
 	UnhealthyError() error
+}
+
+// runtimeProviderStore is optionally implemented by shard stores backed by
+// *shard.Runtime.
+type runtimeProviderStore interface {
+	Runtime() *shard.Runtime
+}
+
+// rebuildAllStore is optionally implemented by shard stores that support an
+// unbounded WAL rebuild without truncating the WAL.
+type rebuildAllStore interface {
+	RebuildFromWALAll() error
 }
 
 const defaultPromoteFlushTimeout = 10 * time.Second
@@ -1998,7 +2011,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 	}
 	if r.mode == ModeFollower && !r.NeedsCatchup() && r.store.IsFenced() && !r.taskRunning {
 		walTerm, _, _ := r.durableWALState()
-		r.store.UnfenceFollower(walTerm)
+		r.unfenceFollowerLocked(walTerm)
 	}
 	r.follower.UpdateMembership(shard.Epoch, shard.Term)
 	r.publishSnapshots()
@@ -3919,7 +3932,7 @@ func (r *Replica) handleTransferCommitted(ev evTransferCommitted) {
 			r.follower.UpdateMembership(sr.Epoch, sr.Term)
 			if !r.NeedsCatchup() && r.store.IsFenced() {
 				walTerm, _, _ := r.durableWALState()
-				r.store.UnfenceFollower(walTerm)
+				r.unfenceFollowerLocked(walTerm)
 			}
 			r.publishSnapshots()
 		}
@@ -4121,8 +4134,14 @@ func (r *Replica) runTruncateTask(opCtx context.Context, anchorLSN, anchorTerm, 
 
 	// Step 2: once WAL truncation is durable, always rebuild in-memory state up
 	// to anchorLSN before releasing the single task slot so any queued
-	// transition observes consistent WAL and memory state.
+	// transition observes consistent WAL and memory state. On a Path B store,
+	// rebuild in follower mode so DRAM stops at C and (C..anchorLSN] is
+	// re-staged into Staging, guaranteeing A <= C before UnfenceFollower.
 	sim.BuggifyYield("replica.truncate.before_rebuild")
+	if rt := r.storeRuntime(); rt != nil && rt.AllowPrimaryApplyBeforeCommit() {
+		end := rt.BeginFollowerDemotionRebuild()
+		defer end()
+	}
 	if err := r.store.RebuildFromWAL(anchorLSN); err != nil {
 		return err
 	}
@@ -4153,7 +4172,7 @@ func (r *Replica) handleTruncateDone(ev evTruncateDone) {
 		if ev.err == nil {
 			r.mode = ModeFollower
 			if !r.NeedsCatchup() {
-				r.store.UnfenceFollower(ev.anchorTerm)
+				r.unfenceFollowerLocked(ev.anchorTerm)
 			}
 			r.emitTrace("TruncateFollowerSuffix", []any{ev.anchorLSN, ev.anchorTerm}, nil)
 		} else {
@@ -4215,9 +4234,39 @@ func (r *Replica) handleDeposeStepDown(ev evDeposeStepDown) {
 		// a running task can still write to the store, so the store stays
 		// fenced until the task posts its completion.
 		walTerm, _, _ := r.durableWALState()
-		r.store.UnfenceFollower(walTerm)
+		r.unfenceFollowerLocked(walTerm)
 	}
 	ev.replyCh <- deposeStepDownReply{}
+}
+
+func (r *Replica) storeRuntime() *shard.Runtime {
+	if rp, ok := r.store.(runtimeProviderStore); ok {
+		return rp.Runtime()
+	}
+	return nil
+}
+
+// unfenceFollowerLocked reconciles a demoted Path B primary whose DRAM holds
+// uncommitted pre-applied writes (A > C) back to C (re-staging (C..D] into
+// Staging without truncating the WAL) before calling UnfenceFollower.
+func (r *Replica) unfenceFollowerLocked(term uint64) {
+	if rt := r.storeRuntime(); rt != nil && rt.AllowPrimaryApplyBeforeCommit() && rt.AppliedLSN() > rt.CommittedLSN() {
+		end := rt.BeginFollowerDemotionRebuild()
+		var err error
+		if ras, ok := r.store.(rebuildAllStore); ok {
+			err = ras.RebuildFromWALAll()
+		} else {
+			_, durLSN, _ := r.durableWALState()
+			err = r.store.RebuildFromWAL(durLSN)
+		}
+		end()
+		if err != nil {
+			r.follower.SetNeedsCatchup(true)
+			return
+		}
+		r.follower.SyncFromStore()
+	}
+	r.store.UnfenceFollower(term)
 }
 
 // ProposeShrinkMember verifies that this replica is currently the open primary
@@ -5131,7 +5180,7 @@ func (r *Replica) handleCatchupFinish(ev evCatchupFinish) {
 			ev.replyCh <- ErrCatchupAborted
 			return
 		}
-		r.store.UnfenceFollower(ev.term)
+		r.unfenceFollowerLocked(ev.term)
 		if r.storeNeedsCatchup() || r.store.IsFenced() {
 			// Store was concurrently escalated into NeedsCatchup (or remains
 			// fenced); reject catchup completion and stay in catchup state

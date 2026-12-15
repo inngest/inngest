@@ -10,8 +10,9 @@ import (
 const runEngineSnapshotTag = "run-engine/1"
 
 // runEngineSnapshot is the FileSnapshotStore of a run shard. Cold block files
-// are stored in SnapshotFamilyBlock. NeedsCatchup and AbortSnapshotInstall
-// come from the engine.
+// are stored in SnapshotFamilyBlock.  the run.cut file is the one
+// SnapshotFamilyAux file.  the follower rejects the blocks without it.
+// NeedsCatchup and AbortSnapshotInstall come from the engine.
 type runEngineSnapshot struct {
 	*engine.Engine
 }
@@ -31,7 +32,7 @@ func (s runEngineSnapshot) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
-	files := make([]SnapshotFile, 0, len(snap.ColdBlocks))
+	files := make([]SnapshotFile, 0, len(snap.ColdBlocks)+1)
 	for _, b := range snap.ColdBlocks {
 		files = append(files, SnapshotFile{
 			Family:   SnapshotFamilyBlock,
@@ -40,6 +41,12 @@ func (s runEngineSnapshot) PinSnapshotWithHandle(snapLSN uint64) (uint64, uint64
 			Checksum: snap.Checksums[b.Filename],
 		})
 	}
+	files = append(files, SnapshotFile{
+		Family:   SnapshotFamilyAux,
+		Name:     engine.RunCutFileName,
+		Size:     int64(len(snap.Cut)),
+		Checksum: snap.CutChecksum,
+	})
 	return snap.PinID, snapLSN, files, snap.Unpin, nil
 }
 
@@ -47,6 +54,10 @@ func (s runEngineSnapshot) ReadSnapshotChunkForPin(pinID uint64, family Snapshot
 	switch family {
 	case SnapshotFamilyBlock:
 		return s.Engine.ReadSnapshotChunkForPin(pinID, name, off, buf)
+	case SnapshotFamilyAux:
+		if name == engine.RunCutFileName {
+			return s.Engine.ReadRunCutChunkForPin(pinID, off, buf)
+		}
 	}
 	return 0, fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }
@@ -59,6 +70,10 @@ func (s runEngineSnapshot) WriteSnapshotChunk(family SnapshotFileFamily, name st
 	switch family {
 	case SnapshotFamilyBlock:
 		return s.WriteColdBlockChunk(name, off, data)
+	case SnapshotFamilyAux:
+		if name == engine.RunCutFileName {
+			return s.WriteRunCutChunk(off, data)
+		}
 	}
 	return fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }
@@ -67,6 +82,10 @@ func (s runEngineSnapshot) FinalizeSnapshotFile(family SnapshotFileFamily, name 
 	switch family {
 	case SnapshotFamilyBlock:
 		return s.FinalizeColdBlockWithChecksum(name, expectedChecksum)
+	case SnapshotFamilyAux:
+		if name == engine.RunCutFileName {
+			return s.FinalizeRunCut(expectedChecksum)
+		}
 	}
 	return fmt.Errorf("cluster: unknown snapshot file family %d", family)
 }
