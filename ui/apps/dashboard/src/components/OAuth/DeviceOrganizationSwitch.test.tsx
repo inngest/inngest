@@ -9,7 +9,7 @@ import {
   RouterProvider,
   useRouter,
 } from '@tanstack/react-router';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Route as OrganizationListRoute } from '@/routes/(auth)/organization-list.$';
 import { Route as DeviceRoute } from '@/routes/_authed/oauth/device';
 
@@ -57,7 +57,10 @@ vi.mock('@/components/Sandboxes/SandboxUpgradeNotice', () => ({
   SandboxUpgradeNotice: () => null,
 }));
 
+let permissionGroups: { resource: string; read: string[]; write: string[] }[];
 const fetchAuthorization = vi.fn(async (url: URL, init: RequestInit) => {
+  if (url.pathname === '/oauth/device/authorization/resolve')
+    return Response.json({ request: 'cli-request', user_code: 'ABCD-EFGH' });
   if (init.method === 'POST') return Response.json({ status: 'approved' });
   expect(url.pathname + url.search).toBe(
     '/oauth/authorization?request=cli-request&user_code=ABCD-EFGH',
@@ -69,13 +72,14 @@ const fetchAuthorization = vi.fn(async (url: URL, init: RequestInit) => {
     client_name: 'Inngest CLI',
     default_session_name: 'Inngest CLI',
     flow: 'device',
-    permission_groups: [{ resource: 'apps', read: ['apps:read:*'], write: [] }],
-    requested_scopes: ['apps:read:*'],
+    permission_groups: permissionGroups,
+    requested_scopes: permissionGroups.flatMap((g) => [...g.read, ...g.write]),
     user_code: 'ABCD-EFGH',
   });
 });
 
 beforeEach(() => {
+  permissionGroups = [{ resource: 'apps', read: ['apps:read:*'], write: [] }];
   membershipCount = 2;
   activeOrg = 'First org';
   vi.stubEnv('VITE_API_URL', 'https://api.example.test');
@@ -175,4 +179,109 @@ it('shows sample consent without loading a real request', async () => {
   renderApproval('/oauth/device?preview=compute');
   await screen.findByText(/Preview only/);
   expect(fetchAuthorization).not.toHaveBeenCalled();
+});
+
+describe('logins from inngest deploy', () => {
+  const computeUrl = approvalUrl + '&intent=compute';
+  const submissions = () =>
+    fetchAuthorization.mock.calls.filter(
+      ([url, init]) =>
+        init.method === 'POST' && url.pathname === '/oauth/authorization',
+    );
+  beforeEach(() => {
+    // the CLI asks for more than a deploy needs
+    permissionGroups = [
+      { resource: 'apps', read: ['apps:read:*'], write: ['apps:write:*'] },
+      {
+        resource: 'images',
+        read: ['images:read:*'],
+        write: ['images:write:*'],
+      },
+      { resource: 'runs', read: ['runs:read:*'], write: [] },
+    ];
+  });
+
+  it('approves everything the CLI asked for, for Production, in one click', async () => {
+    renderApproval(computeUrl);
+    await screen.findByRole('heading', { name: 'Inngest Compute' });
+    expect(
+      screen.getByText(/also gets the other access it asked for/),
+    ).toBeTruthy();
+    expect(screen.getByText('ABCD-EFGH')).toBeTruthy();
+    expect(screen.getByText('Production')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve access' }));
+    await screen.findByRole('heading', { name: 'Inngest CLI connected' });
+    expect(submissions()).toHaveLength(1);
+    expect(JSON.parse(String(submissions()[0][1].body))).toMatchObject({
+      request: 'cli-request',
+      permission_grants: [
+        'apps:read:*',
+        'apps:write:*',
+        'images:read:*',
+        'images:write:*',
+        'runs:read:*',
+      ],
+      resource_boundary_mode: 'single_env',
+      workspace_id: 'First org-prod',
+    });
+  });
+
+  it('opens the full form from the card and can go back', async () => {
+    renderApproval(computeUrl);
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Customize permissions' }),
+    );
+    expect(
+      screen.getByRole('radio', { name: 'Images: Write', checked: true }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('radio', { name: 'Runs: Read', checked: true }),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Reset to Compute preset' }),
+    );
+    await screen.findByRole('heading', { name: 'Inngest Compute' });
+    expect(submissions()).toHaveLength(0);
+  });
+
+  it('drops a name typed in the form when going back to the card', async () => {
+    renderApproval(computeUrl);
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Customize permissions' }),
+    );
+    fireEvent.change(screen.getByDisplayValue('Inngest CLI'), {
+      target: { value: 'x'.repeat(200) },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Reset to Compute preset' }),
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Approve access' }),
+    );
+    await screen.findByRole('heading', { name: 'Inngest CLI connected' });
+    expect(JSON.parse(String(submissions()[0][1].body))).toMatchObject({
+      session_name: 'Inngest CLI',
+    });
+  });
+
+  it('shows the full form when this user cannot grant a deploy', async () => {
+    permissionGroups = [
+      { resource: 'images', read: ['images:read:*'], write: [] },
+    ];
+    renderApproval(computeUrl);
+    await screen.findByRole('button', { name: 'Approve' });
+    expect(
+      screen.queryByRole('heading', { name: 'Inngest Compute' }),
+    ).toBeNull();
+  });
+
+  it('keeps the Compute card when the code is typed in', async () => {
+    const router = renderApproval('/oauth/device?intent=compute');
+    fireEvent.change(await screen.findByPlaceholderText('ABCD-EFGH'), {
+      target: { value: 'ABCD-EFGH' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', { name: 'Inngest Compute' });
+    expect(router.state.location.search).toMatchObject({ intent: 'compute' });
+  });
 });

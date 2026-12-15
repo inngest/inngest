@@ -3,6 +3,12 @@ import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import type { Option } from '@inngest/components/Select/Select';
+import {
+  AccessDetails,
+  COMPUTE_CARD_GRANTS,
+  ComputeAccessCard,
+  computeCardLevels,
+} from '@/components/OAuth/ComputeConsent';
 import { ComputeConsentPreview } from '@/components/OAuth/ComputeConsentPreview';
 import { CredentialForm } from '@/components/OAuth/CredentialForm';
 import { useAuth, useOrganizationList } from '@clerk/tanstack-react-start';
@@ -28,6 +34,8 @@ import {
 
 type Search = {
   preview?: 'compute';
+  // set by `inngest deploy`.  it only picks what the page shows first.
+  intent?: 'compute';
   request?: string;
   user_code?: string;
 };
@@ -51,6 +59,9 @@ type LoadedAuthorizationDetails = AuthorizationDetails & {
 
 type Boundary = 'single_env' | 'all_envs';
 
+// the Inngest Compute card always grants this duration
+const DEFAULT_DURATION_DAYS = 30;
+
 export const Route = createFileRoute('/_authed/oauth/device/')({
   component: DeviceAuthorizationRoute,
   validateSearch: (search: Record<string, unknown>): Search => ({
@@ -61,6 +72,7 @@ export const Route = createFileRoute('/_authed/oauth/device/')({
       search.user_code == null
         ? 'compute'
         : undefined,
+    intent: search.intent === 'compute' ? 'compute' : undefined,
     request: typeof search.request === 'string' ? search.request : undefined,
     user_code:
       typeof search.user_code === 'string' ? search.user_code : undefined,
@@ -82,11 +94,12 @@ function DeviceAuthorizationRoute() {
     <OAuthAuthorizationPage
       initialRequest={search.request}
       initialUserCode={search.user_code}
+      intent={search.intent}
       allowCodeEntry
       onResolve={(request, userCode) =>
         navigate({
           to: '/oauth/device',
-          search: { request, user_code: userCode },
+          search: { intent: search.intent, request, user_code: userCode },
         })
       }
     />
@@ -96,6 +109,7 @@ function DeviceAuthorizationRoute() {
 type OAuthAuthorizationProps = {
   initialRequest?: string;
   initialUserCode?: string;
+  intent?: 'compute';
   allowCodeEntry?: boolean;
   onResolve?: (request: string, userCode: string) => Promise<unknown>;
 };
@@ -119,6 +133,7 @@ export function OAuthAuthorizationPage(props: OAuthAuthorizationProps) {
 function OAuthAuthorizationForm({
   initialRequest,
   initialUserCode,
+  intent,
   allowCodeEntry = false,
   onResolve,
 }: OAuthAuthorizationProps) {
@@ -142,13 +157,15 @@ function OAuthAuthorizationForm({
   >({});
   const [boundary, setBoundary] = useState<Boundary>('single_env');
   const [workspace, setWorkspace] = useState<Option | null>(null);
-  const [durationDays, setDurationDays] = useState(30);
+  const [durationDays, setDurationDays] = useState(DEFAULT_DURATION_DAYS);
   const [sessionName, setSessionName] = useState('Inngest');
   const [loading, setLoading] = useState(
     Boolean(initialRequest && (!allowCodeEntry || initialUserCode)),
   );
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState<'approved' | 'denied' | null>(null);
+  const [canDeploy, setCanDeploy] = useState(false);
+  const [customized, setCustomized] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const environmentGroups = useMemo(
@@ -156,6 +173,21 @@ function OAuthAuthorizationForm({
     [environments],
   );
   const environmentOptions = environmentGroups.flatMap((group) => group.opts);
+  const production = environmentGroups.find(
+    (group) => group.label === 'Production',
+  )?.opts[0];
+
+  // the Inngest Compute card replaces the form for `inngest deploy`, unless
+  // this user cannot grant a deploy or there is no Production to deploy to
+  const computeLevels =
+    intent === 'compute' && details?.flow === 'device'
+      ? computeCardLevels(details.permission_groups, details.requested_scopes)
+      : null;
+  const showComputeCard =
+    computeLevels !== null &&
+    !customized &&
+    !environmentsError &&
+    (environmentsLoading || production !== undefined);
 
   const selectedPermissions = useMemo(() => {
     return selectedPermissionGrants(
@@ -269,6 +301,11 @@ function OAuthAuthorizationForm({
       setError('Select at least one permission.');
       return;
     }
+    setCanDeploy(
+      intent === 'compute' &&
+        boundary === 'single_env' &&
+        selectedPermissions.some((grant) => grant.startsWith('images:write:')),
+    );
     await submitAuthorization('approved', {
       request: details.request,
       permission_grants: selectedPermissions,
@@ -277,6 +314,31 @@ function OAuthAuthorizationForm({
       session_name: sessionName,
       session_duration_days: durationDays,
     });
+  }
+
+  async function approveCompute() {
+    if (!details || !computeLevels || !production) return;
+    setCanDeploy(true);
+    await submitAuthorization('approved', {
+      request: details.request,
+      permission_grants: selectedPermissionGrants(
+        details.permission_groups,
+        computeLevels,
+      ),
+      resource_boundary_mode: 'single_env',
+      workspace_id: production.id,
+      session_name: sessionName,
+      session_duration_days: durationDays,
+    });
+  }
+
+  // the full form starts from the card's choices
+  function customize() {
+    if (!computeLevels) return;
+    setPermissionLevels(computeLevels);
+    setBoundary('single_env');
+    setWorkspace(production ?? null);
+    setCustomized(true);
   }
 
   async function deny() {
@@ -314,13 +376,20 @@ function OAuthAuthorizationForm({
   }
 
   if (done) {
+    const deployNext = done === 'approved' && canDeploy;
     return (
       <Page>
         <h1 className="text-basis text-2xl">
-          {done === 'approved' ? 'Access approved' : 'Access denied'}
+          {deployNext
+            ? 'Inngest CLI connected'
+            : done === 'approved'
+            ? 'Access approved'
+            : 'Access denied'}
         </h1>
         <p className="text-subtle">
-          You can close this page and return to the CLI.
+          {deployNext
+            ? 'Return to your terminal to deploy your app to Inngest Compute.'
+            : 'You can close this page and return to the CLI.'}
         </p>
       </Page>
     );
@@ -379,6 +448,79 @@ function OAuthAuthorizationForm({
     );
   }
 
+  if (showComputeCard) {
+    return (
+      <Page>
+        <div className="flex flex-col gap-1.5">
+          <h1 className="text-basis text-2xl">Connect Inngest CLI</h1>
+          <p className="text-subtle text-sm">
+            Allow the CLI to deploy apps to Inngest Compute for{' '}
+            <strong className="text-basis font-medium">
+              {details.account_name.trim() || 'your Inngest account'}
+            </strong>
+            .
+          </p>
+          <SwitchOrganizationLink disabled={submitting} />
+        </div>
+        <div className="border-subtle bg-canvasSubtle flex flex-col gap-2 rounded-md border p-4">
+          <p className="text-subtle text-sm">
+            Check the code in your terminal. If it doesn’t match, cancel.
+          </p>
+          <code className="text-basis text-2xl tracking-widest">
+            {details.user_code}
+          </code>
+        </div>
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-basis text-base">Requested access</h2>
+            <Button
+              kind="primary"
+              appearance="outlined"
+              size="small"
+              label="Customize permissions"
+              onClick={customize}
+              // customize starts the form on Production, which needs the environments
+              disabled={submitting || environmentsLoading}
+            />
+          </div>
+          <div className="bg-canvasSubtle rounded-lg p-0.5">
+            <ComputeAccessCard />
+            {COMPUTE_CARD_GRANTS === 'requested' && (
+              <p className="text-subtle px-4 pb-4 text-sm">
+                The CLI also gets the other access it asked for, such as runs
+                and events. Customize permissions to see all of it.
+              </p>
+            )}
+            <AccessDetails
+              account={details.account_name.trim() || 'Your Inngest account'}
+              environment={production?.name ?? 'Production'}
+              expires={expirationName(durationDays)}
+            />
+          </div>
+        </div>
+        {error && <Alert severity="error">{error}</Alert>}
+        <div className="flex gap-2">
+          <Button
+            kind="primary"
+            size="large"
+            label="Approve access"
+            onClick={approveCompute}
+            loading={submitting}
+            disabled={submitting || !production}
+          />
+          <Button
+            kind="primary"
+            size="large"
+            appearance="outlined"
+            label="Cancel"
+            onClick={deny}
+            disabled={submitting}
+          />
+        </div>
+      </Page>
+    );
+  }
+
   return (
     <Page>
       <div className="flex flex-col gap-1">
@@ -420,6 +562,27 @@ function OAuthAuthorizationForm({
 
       {details.flow === 'device' && (
         <SandboxUpgradeNotice refSource="app-cli-login" />
+      )}
+
+      {computeLevels && customized && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-subtle text-sm">
+            To deploy, choose one environment and give Images write access.
+          </p>
+          <Button
+            kind="primary"
+            appearance="outlined"
+            size="small"
+            label="Reset to Compute preset"
+            onClick={() => {
+              // the card hides the name, so don't submit one typed here
+              setSessionName(details.default_session_name);
+              setDurationDays(DEFAULT_DURATION_DAYS);
+              setCustomized(false);
+            }}
+            disabled={submitting}
+          />
+        </div>
       )}
 
       <CredentialForm
