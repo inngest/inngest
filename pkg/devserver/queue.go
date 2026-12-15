@@ -144,6 +144,7 @@ func newQueue(p queueParams) (queueResult, error) {
 		queue.WithConditionalTracer(itrace.NewConditionalTracer(itrace.QueueTracer(), itrace.AlwaysTrace)),
 		queue.WithCapacityManager(p.Capacity),
 		queue.WithAcquireCapacityLeaseOnBacklogRefill(true),
+		queue.WithAcquireAppSemaphoreOnBacklogRefill(true),
 		queue.WithCapacityReleaseWakeEnabled(func(context.Context, uuid.UUID) bool {
 			return true
 		}),

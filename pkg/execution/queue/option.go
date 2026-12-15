@@ -626,6 +626,7 @@ type QueueOptions struct {
 	EnableCapacityLeaseInstrumentation  constraintapi.EnableHighCardinalityInstrumentation
 	CapacityLeaseExtendInterval         time.Duration
 	AcquireCapacityLeaseOnBacklogRefill bool
+	AcquireAppSemaphoreOnBacklogRefill  bool
 	DisableSemaphoreConstraintChecks    DisableSemaphoreConstraintChecks
 	BypassArchivedWorkspaceAppSemaphore BypassArchivedWorkspaceAppSemaphore
 	CapacityReleaseWakeEnabled          CapacityReleaseWakeEnabled
@@ -831,6 +832,14 @@ func WithCapacityLeaseInstrumentation(enable constraintapi.EnableHighCardinality
 func WithAcquireCapacityLeaseOnBacklogRefill(acquire bool) QueueOpt {
 	return func(q *QueueOptions) {
 		q.AcquireCapacityLeaseOnBacklogRefill = acquire
+	}
+}
+
+// WithAcquireAppSemaphoreOnBacklogRefill enables writing app semaphore coverage
+// once all consumers of the ready queue understand it.
+func WithAcquireAppSemaphoreOnBacklogRefill(acquire bool) QueueOpt {
+	return func(q *QueueOptions) {
+		q.AcquireAppSemaphoreOnBacklogRefill = acquire
 	}
 }
 

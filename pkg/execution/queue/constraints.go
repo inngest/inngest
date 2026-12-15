@@ -269,10 +269,14 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		}, nil
 	}
 
-	// Build constraint items and config.
-	// NOTE: Semaphores are NOT included in the batch Acquire... they come directly
-	// from queue items.
 	constraintsToCheck := constraintItemsFromBacklog(backlog, constraints)
+	config := ConstraintConfigFromConstraints(constraints)
+	appSemaphoreID := q.refillAppSemaphore(ctx, shadowPart, items)
+	if appSemaphoreID != "" {
+		sem := items[0].Data.Semaphores[0]
+		constraintsToCheck = append(constraintsToCheck, semaphoreConstraintItem(sem))
+		config.Semaphores = append(config.Semaphores, sem)
+	}
 	if len(constraintsToCheck) == 0 {
 		return &BacklogRefillConstraintCheckResult{
 			ItemsToRefill: itemIDs,
@@ -306,7 +310,7 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		// RequestTime:          earliestEnqueuedAt(items),
 		Duration:             QueueLeaseDuration,
 		Constraints:          constraintsToCheck,
-		Configuration:        ConstraintConfigFromConstraints(constraints),
+		Configuration:        config,
 		Amount:               len(items),
 		LeaseIdempotencyKeys: leaseIdempotencyKeys,
 		LeaseRunIDs:          itemRunIDs,
@@ -374,8 +378,9 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		}
 		itemsToRefill = append(itemsToRefill, itemID)
 		itemCapacityLeases = append(itemCapacityLeases, CapacityLease{
-			LeaseID:    l.LeaseID,
-			IssuedAtMS: now.UnixMilli(),
+			LeaseID:        l.LeaseID,
+			IssuedAtMS:     now.UnixMilli(),
+			AppSemaphoreID: appSemaphoreID,
 		})
 	}
 
@@ -384,6 +389,52 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		ItemCapacityLeases: itemCapacityLeases,
 		LimitingConstraint: constraint,
 	}, nil
+}
+
+// refillAppSemaphore returns the shared app constraint for a homogeneous batch.
+func (q *queueProcessor) refillAppSemaphore(ctx context.Context, part *QueueShadowPartition, items []*QueueItem) string {
+	if !q.AcquireAppSemaphoreOnBacklogRefill || len(items) == 0 {
+		return ""
+	}
+	id := itemAppSemaphore(items[0])
+	if id == "" {
+		return ""
+	}
+	for _, item := range items[1:] {
+		if itemAppSemaphore(item) != id {
+			return ""
+		}
+	}
+	if q.semaphoreConstraintChecksDisabled(ctx, *part.AccountID) ||
+		q.bypassArchivedWorkspaceAppSemaphore(ctx, *part.AccountID, *part.EnvID, items[0].Data.Semaphores) {
+		return ""
+	}
+	return id
+}
+
+func itemAppSemaphore(item *QueueItem) string {
+	appID := item.Data.Identifier.AppID
+	if appID == uuid.Nil || len(item.Data.Semaphores) != 1 {
+		return ""
+	}
+	sem := item.Data.Semaphores[0]
+	if sem.ID != constraintapi.SemaphoreIDApp(appID) || sem.EvaluatedKeyHash != "" ||
+		sem.Weight != 1 || sem.Release != constraintapi.SemaphoreReleaseAuto {
+		return ""
+	}
+	return sem.ID
+}
+
+func semaphoreConstraintItem(sem constraintapi.Semaphore) constraintapi.ConstraintItem {
+	return constraintapi.ConstraintItem{
+		Kind: constraintapi.ConstraintKindSemaphore,
+		Semaphore: &constraintapi.SemaphoreConstraint{
+			ID:               sem.ID,
+			EvaluatedKeyHash: sem.EvaluatedKeyHash,
+			Weight:           sem.Weight,
+			Release:          sem.Release,
+		},
+	}
 }
 
 // itemConstraintIdempotencyKey keeps repeated acquisitions within one execution
@@ -480,8 +531,9 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		}
 
 		item.CapacityLease = &CapacityLease{
-			LeaseID:    *res.LeaseID,
-			IssuedAtMS: currentLease.IssuedAtMS,
+			LeaseID:        *res.LeaseID,
+			IssuedAtMS:     currentLease.IssuedAtMS,
+			AppSemaphoreID: currentLease.AppSemaphoreID,
 		}
 	}
 
@@ -523,9 +575,10 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		})
 
 		if len(item.Data.Semaphores) == 0 ||
+			(item.CapacityLease.AppSemaphoreID != "" && item.CapacityLease.AppSemaphoreID == itemAppSemaphore(item)) ||
 			q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) ||
 			(bypassAppSemaphore && !hasNonAppSemaphore(item.Data.Semaphores)) {
-			// backlog lease covers everything, no semaphores — skip Acquire entirely.
+			// The refill lease already covers all required capacity.
 			span.SetAttributes(attribute.Bool("valid_lease", true))
 			result.CapacityLease = item.CapacityLease
 			return result, nil
@@ -541,7 +594,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			service.Go(func() {
 				_, err := q.CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
 					AccountID:      *shadowPart.AccountID,
-					IdempotencyKey: idempotencyKey,
+					IdempotencyKey: expiredLease.LeaseID.String(),
 					LeaseID:        expiredLease.LeaseID,
 					Source: constraintapi.LeaseSource{
 						Location:          constraintapi.CallerLocationItemLease,
@@ -570,15 +623,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		if bypassAppSemaphore && sem.Kind() == constraintapi.SemaphoreKindApp {
 			continue
 		}
-		constraintItems = append(constraintItems, constraintapi.ConstraintItem{
-			Kind: constraintapi.ConstraintKindSemaphore,
-			Semaphore: &constraintapi.SemaphoreConstraint{
-				ID:               sem.ID,
-				EvaluatedKeyHash: sem.EvaluatedKeyHash,
-				Weight:           sem.Weight,
-				Release:          sem.Release,
-			},
-		})
+		constraintItems = append(constraintItems, semaphoreConstraintItem(sem))
 		config.Semaphores = append(config.Semaphores, sem)
 	}
 
