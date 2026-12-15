@@ -484,13 +484,9 @@ function OAuthAuthorizationForm({
             />
           </div>
           <div className="bg-canvasSubtle rounded-lg p-0.5">
-            <ComputeAccessCard />
-            {COMPUTE_CARD_GRANTS === 'requested' && (
-              <p className="text-subtle px-4 pb-4 text-sm">
-                The CLI also gets the other access it asked for, such as runs
-                and events. Customize permissions to see all of it.
-              </p>
-            )}
+            <ComputeAccessCard
+              includeRequestedPermissions={COMPUTE_CARD_GRANTS === 'requested'}
+            />
             <AccessDetails
               account={details.account_name.trim() || 'Your Inngest account'}
               environment={production?.name ?? 'Production'}
