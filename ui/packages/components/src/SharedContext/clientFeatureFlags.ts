@@ -16,6 +16,7 @@ export const clientFeatureFlags = [
   'overdue-invoice-banner',
   'polling-disabled',
   'supabase-integration',
+  'usage-based-migration-banner',
   'webhook-failure-rows',
 ] as const;
 
