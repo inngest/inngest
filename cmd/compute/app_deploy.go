@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	authcmd "github.com/inngest/inngest/cmd/auth"
 	"github.com/inngest/inngest/cmd/compute/internal/docker"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/urfave/cli/v3"
@@ -41,7 +42,9 @@ Run ` + "`inngest deploy example-config`" + ` for a commented example.
 Arguments after -- go to docker build for every app, as in
 ` + "`inngest image build`" + `, such as ` + "`inngest deploy web worker -- --build-arg VERSION=1`" + `.
 
-Log in with ` + "`inngest login`" + ` first.  INNGEST_ENV selects the environment.`,
+Without a login, it opens your browser to log in first, and then deploys.
+Without a terminal, log in with ` + "`inngest login`" + ` first.  INNGEST_ENV
+selects the environment.`,
 		Commands: []*cli.Command{
 			{
 				Name:  "example-config",
@@ -100,7 +103,13 @@ func deployAppCommand(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	api, err := newClient(ctx)
+	// a person at a terminal logs in here.  without one, such as in CI, the
+	// device flow would wait minutes for nobody, so it fails instead.
+	var login func(context.Context) error
+	if isTerminal(stdin, stdout) {
+		login = func(ctx context.Context) error { return authcmd.ComputeLogin(ctx, stdout) }
+	}
+	api, err := newClient(ctx, login)
 	if err != nil {
 		return err
 	}
