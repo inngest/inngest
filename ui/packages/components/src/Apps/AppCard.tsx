@@ -72,6 +72,7 @@ export function AppCard({ kind, children }: React.PropsWithChildren<{ kind: Card
 type CardContentProps = {
   app: App;
   pill: React.ReactNode;
+  subtitleBadge?: React.ReactNode;
   actions: React.ReactNode;
   url?: string;
   workerCounter?: React.ReactNode;
@@ -101,7 +102,7 @@ function extendedTracesTooltip(reason?: number | null): React.ReactNode {
   return reason != null ? <FeatureReadinessTooltip kind="extendedTraces" /> : null;
 }
 
-export function AppCardContent({ url, app, pill, actions, workerCounter }: CardContentProps) {
+export function AppCardContent({ url, app, pill, subtitleBadge, actions, workerCounter }: CardContentProps) {
   const Wrapper = url ? 'a' : 'div';
   const aiMetadataReason = app.sdkFeatureReadiness?.aiMetadataExtraction?.reason;
   const extendedTracesReason = app.sdkFeatureReadiness?.extendedTraces?.reason;
@@ -118,6 +119,7 @@ export function AppCardContent({ url, app, pill, actions, workerCounter }: CardC
           </Wrapper>
           {actions}
         </div>
+        {subtitleBadge && <div className="mt-1 flex">{subtitleBadge}</div>}
         <p className="text-muted mt-0.5 truncate">
           {app.url ||
             (app.appVersion && (

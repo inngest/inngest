@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  h3@2.0.1-rc.20>srvx: 0.11.22
   elliptic@<6.6.0: '>=6.6.1'
   vite@>=4.4.0 <4.4.12: '>=4.4.12'
   vite@>=4.0.0 <=4.5.1: '>=4.5.2'
@@ -201,9 +202,6 @@ importers:
       '@tanstack/react-table':
         specifier: ^8.21.3
         version: 8.21.3(react-dom@18.2.0(react@18.2.0))(react@18.2.0)
-      '@team-plain/typescript-sdk':
-        specifier: ^3.0.1
-        version: 3.0.1
       '@unpic/react':
         specifier: ^1.0.1
         version: 1.0.1(next@15.5.28(@babel/core@7.29.7)(@opentelemetry/api@1.9.0)(@types/node@24.9.2)(react-dom@18.2.0(react@18.2.0))(react@18.2.0))(react-dom@18.2.0(react@18.2.0))(react@18.2.0)
@@ -24732,7 +24730,7 @@ snapshots:
   h3@2.0.1-rc.20(crossws@0.4.6(srvx@0.11.13)):
     dependencies:
       rou3: 0.8.1
-      srvx: 0.11.13
+      srvx: 0.11.22
     optionalDependencies:
       crossws: 0.4.6(srvx@0.11.13)
 

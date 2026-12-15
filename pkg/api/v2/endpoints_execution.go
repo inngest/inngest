@@ -10,14 +10,14 @@ import (
 
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
 	"github.com/inngest/inngest/pkg/domain"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func (s *Service) GetLoopInbox(ctx context.Context, req *apiv2.GetLoopInboxRequest) (*apiv2.GetLoopInboxResponse, error) {
+func (s *Service) GetObjectInbox(ctx context.Context, req *apiv2.GetObjectInboxRequest) (*apiv2.GetObjectInboxResponse, error) {
 	if req.RunId == "" {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Run ID is required")
 	}
@@ -25,12 +25,12 @@ func (s *Service) GetLoopInbox(ctx context.Context, req *apiv2.GetLoopInboxReque
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Inbox name is required")
 	}
 
-	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetLoopInbox_FullMethodName); result.Limited {
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetObjectInbox_FullMethodName); result.Limited {
 		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited, "API rate limit exceeded")
 	}
 
-	if s.loopInbox == nil {
-		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Get loop inbox is not implemented")
+	if s.objectInbox == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Get object inbox is not implemented")
 	}
 
 	runID, err := ulid.Parse(decodePathParam(req.RunId))
@@ -50,31 +50,31 @@ func (s *Service) GetLoopInbox(ctx context.Context, req *apiv2.GetLoopInboxReque
 		limit = int(*req.Limit)
 	}
 
-	events, err := s.loopInbox.GetLoopInbox(ctx, runID, inbox, limit)
+	events, err := s.objectInbox.GetObjectInbox(ctx, runID, inbox, limit)
 	switch {
-	case errors.Is(err, ErrLoopRunStateGone):
+	case errors.Is(err, ErrObjectRunStateGone):
 		return nil, s.base.NewError(http.StatusGone, apiv2base.ErrorNotFound, "Runtime state is no longer available for this run")
 	case err != nil:
-		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to read loop inbox")
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to read object inbox")
 	}
 
-	data := make([]*apiv2.LoopInboxEvent, 0, len(events))
+	data := make([]*apiv2.ObjectInboxEvent, 0, len(events))
 	for _, ev := range events {
 		var m map[string]any
 		if err := json.Unmarshal(ev.Event, &m); err != nil {
-			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to decode loop inbox event")
+			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to decode object inbox event")
 		}
 		st, err := structpb.NewStruct(m)
 		if err != nil {
-			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to encode loop inbox event")
+			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to encode object inbox event")
 		}
-		data = append(data, &apiv2.LoopInboxEvent{
+		data = append(data, &apiv2.ObjectInboxEvent{
 			Id:    ev.ID.String(),
 			Event: st,
 		})
 	}
 
-	return &apiv2.GetLoopInboxResponse{
+	return &apiv2.GetObjectInboxResponse{
 		Data: data,
 		Metadata: &apiv2.ResponseMetadata{
 			FetchedAt: timestamppb.New(time.Now()),
@@ -82,23 +82,23 @@ func (s *Service) GetLoopInbox(ctx context.Context, req *apiv2.GetLoopInboxReque
 	}, nil
 }
 
-// GetLoopState returns the committed state of the instance of a loop function
+// GetObjectState returns the committed state of the instance of an object function
 // for a key.  it reads only, so a caller sees whatever the last run for the
 // key committed.
-func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateRequest) (*apiv2.GetLoopStateResponse, error) {
+func (s *Service) GetObjectState(ctx context.Context, req *apiv2.GetObjectStateRequest) (*apiv2.GetObjectStateResponse, error) {
 	if req.AppId == "" || req.FunctionId == "" {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "App ID and function ID are required")
 	}
 	if req.Key == "" {
-		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "A loop key is required")
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "An object key is required")
 	}
 
-	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetLoopState_FullMethodName); result.Limited {
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetObjectState_FullMethodName); result.Limited {
 		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited, "API rate limit exceeded")
 	}
 
-	if s.loopStates == nil || s.functions == nil {
-		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Get loop state is not implemented")
+	if s.objectStates == nil || s.functions == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Get object state is not implemented")
 	}
 
 	fn, err := s.functions.GetFunctionByApp(ctx, decodePathParam(req.AppId), decodePathParam(req.FunctionId))
@@ -106,30 +106,30 @@ func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateReque
 		return nil, s.getFunctionError(err)
 	}
 
-	// a scoped loop has one instance per (scope, key), so the same key
+	// a scoped object has one instance per (scope, key), so the same key
 	// without its scope names another instance.
-	id := loops.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, req.GetScope(), req.Key)
+	id := objects.NewScopedID(domain.NewTenant(fn.AccountID, fn.EnvironmentID), fn.ID, req.GetScope(), req.Key)
 
-	snap, err := s.loopStates.Load(ctx, id)
-	if err != nil && !errors.Is(err, loops.ErrNotFound) {
-		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to load loop state")
+	snap, err := s.objectStates.Load(ctx, id)
+	if err != nil && !errors.Is(err, objects.ErrNotFound) {
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to load object state")
 	}
 
 	// an expired record stays in the store until its expiry item deletes
 	// it.  the instance is already gone.
 	if snap.IsExpired(time.Now()) {
-		snap = loops.Snapshot{}
+		snap = objects.Snapshot{}
 	}
 
 	metadata := &apiv2.ResponseMetadata{FetchedAt: timestamppb.New(time.Now())}
 
-	version := loopStateVersion(snap)
+	version := objectStateVersion(snap)
 
 	// a caller that says which version it has gets the state only when a
 	// later commit moved it.
 	if version != "" && req.Version != nil && *req.Version == version {
-		return &apiv2.GetLoopStateResponse{
-			Data:     &apiv2.LoopState{Version: version, Unchanged: true},
+		return &apiv2.GetObjectStateResponse{
+			Data:     &apiv2.ObjectState{Version: version, Unchanged: true},
 			Metadata: metadata,
 		}, nil
 	}
@@ -138,22 +138,22 @@ func (s *Service) GetLoopState(ctx context.Context, req *apiv2.GetLoopStateReque
 	if snap.State != nil {
 		state = &structpb.Value{}
 		if err := state.UnmarshalJSON(snap.State); err != nil {
-			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to decode loop state")
+			return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to decode object state")
 		}
 	}
 
-	return &apiv2.GetLoopStateResponse{
-		Data:     &apiv2.LoopState{State: state, Version: version},
+	return &apiv2.GetObjectStateResponse{
+		Data:     &apiv2.ObjectState{State: state, Version: version},
 		Metadata: metadata,
 	}, nil
 }
 
-// loopStateVersion names one commit of one instance.  the commit counter
+// objectStateVersion names one commit of one instance.  the commit counter
 // starts again at 0 each time a key is opened, so the counter alone repeats
 // across instances of a key.  it is empty until the first commit.
-func loopStateVersion(snap loops.Snapshot) string {
+func objectStateVersion(snap objects.Snapshot) string {
 	if snap.Counter == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%s:%d", snap.LoopID, snap.Counter)
+	return fmt.Sprintf("%s:%d", snap.ObjectID, snap.Counter)
 }

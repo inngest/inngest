@@ -445,11 +445,11 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 				)
 			}
 
-		case enums.OpcodeLoopReturn:
-			// a LoopReturn is only checked in the run response path.  a
+		case enums.OpcodeObjectReturn:
+			// an ObjectReturn is only checked in the run response path.  a
 			// checkpoint cannot carry one, since nothing here validates it
-			// before the loop state is written.
-			return fmt.Errorf("step %s: a LoopReturn cannot be checkpointed, it must be the run response", op.ID)
+			// before the object state is written.
+			return fmt.Errorf("step %s: an ObjectReturn cannot be checkpointed, it must be the run response", op.ID)
 
 		default:
 			// This is an async opcode (sleep, waitForEvent, invoke, etc.) that causes

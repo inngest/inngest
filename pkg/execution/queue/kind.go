@@ -19,9 +19,9 @@ const (
 	KindCron                   = "cron"                     // handles the actual cron workloads
 	KindCronHealthCheck        = "cron-health-check"        // reconciles cron queues with fn configs from DB
 	KindLatencyTrack           = "ltc"                      // latency tracking canary job
-	KindLoopWake               = "loop-wake"                // a loop wake timer.  the payload is PayloadLoop.
-	KindLoopTick               = "loop-tick"                // a loop tick timer.  the payload is PayloadLoop.
-	KindLoopExpire             = "loop-expire"              // expires and cleans up a loop instance.  the payload is PayloadLoop.
-	KindLoopInbox              = "loop-inbox"               // starts a loop run after an event goes into an inbox.  the payload is PayloadLoop.
-	KindLoopSubscriptionExpire = "loop-subscription-expire" // removes a loop subscription at its ttl and starts a loop run.  the payload is PayloadLoop.
+	KindObjectWake               = "object-wake"                // an object wake timer.  the payload is PayloadObject.
+	KindObjectTick               = "object-tick"                // an object tick timer.  the payload is PayloadObject.
+	KindObjectExpire             = "object-expire"              // expires and cleans up an object instance.  the payload is PayloadObject.
+	KindObjectInbox              = "object-inbox"               // starts an object run after an event goes into an inbox.  the payload is PayloadObject.
+	KindObjectSubscriptionExpire = "object-subscription-expire" // removes an object subscription at its ttl and starts an object run.  the payload is PayloadObject.
 )

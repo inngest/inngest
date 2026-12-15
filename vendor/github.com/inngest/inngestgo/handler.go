@@ -49,7 +49,7 @@ var (
 		InBandSync: types.InBandSyncV1,
 		TrustProbe: types.TrustProbeV1,
 		Connect:    types.ConnectV1,
-		Loop:       types.LoopV1,
+		Object:     types.ObjectV1,
 	}
 )
 
@@ -1338,13 +1338,13 @@ func invoke(
 	}
 	inputVal.FieldByName("InputCtx").Set(reflect.ValueOf(callCtx))
 
-	isLoop := sf.Config().Loop != nil
-	// stateVal is the *STATE a loop handler gets as its third argument.
+	isObject := sf.Config().Object != nil
+	// stateVal is the *STATE an object handler gets as its third argument.
 	// it is the zero Value for a normal function.
 	var stateVal reflect.Value
-	if isLoop {
+	if isObject {
 		var err error
-		stateVal, err = loopState(sf, fVal.Type().In(2).Elem(), inputVal, input)
+		stateVal, err = objectState(sf, fVal.Type().In(2).Elem(), inputVal, input)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1356,7 +1356,7 @@ func invoke(
 
 		// hijacked is set whenever the panic value is ControlHijack,
 		// whatever raised it.  a hijack that appended no op and set no
-		// error still ends a loop run without a LoopReturn.
+		// error still ends an object run without an ObjectReturn.
 		hijacked bool
 
 		// fnResponse is the actual response from the fn
@@ -1442,13 +1442,13 @@ func invoke(
 			reflect.ValueOf(fCtx),
 			inputVal,
 		}
-		if isLoop {
+		if isObject {
 			args = append(args, stateVal)
 		}
 		res = fVal.Call(args)
 
-		if isLoop {
-			// a loop handler returns one value, the error.  the state is
+		if isObject {
+			// an object handler returns one value, the error.  the state is
 			// read through stateVal after the call.
 			if len(res) >= 1 && !res[0].IsNil() {
 				fnError = res[0].Interface().(error)
@@ -1489,76 +1489,76 @@ func invoke(
 	}
 
 	ops := mgr.Ops()
-	if isLoop && fnError == nil && !hijacked {
+	if isObject && fnError == nil && !hijacked {
 		// the handler returned nil and no step hijacked the run.  checkpointed
 		// steps are already saved and are not in ops.  a step op left in ops
 		// is a step that was not sent yet.  it goes to the executor first and
-		// the LoopReturn goes last, so the executor saves the step and the
+		// the ObjectReturn goes last, so the executor saves the step and the
 		// next request does not run it again.
-		op, err := loopReturnOp(mgr, stateVal)
+		op, err := objectReturnOp(mgr, stateVal)
 		if err != nil {
 			return nil, nil, err
 		}
 		return nil, append(ops, op), nil
 	}
-	if isLoop && hijacked && len(ops) == 0 && fnError == nil {
+	if isObject && hijacked && len(ops) == 0 && fnError == nil {
 		// a hijack with no op and no error has no state to commit and no
 		// step for the executor to run.  the executor retries the run.
-		return nil, nil, fmt.Errorf("loop run ended without a LoopReturn")
+		return nil, nil, fmt.Errorf("object run ended without an ObjectReturn")
 	}
 
 	return fnResponse, ops, fnError
 }
 
-// loopState allocates a STATE from the request's loop block and fills the
-// Loop field of the LoopInput.  it returns the *STATE the handler gets as
+// objectState allocates a STATE from the request's object block and fills the
+// Object field of the ObjectInput.  it returns the *STATE the handler gets as
 // its third argument.  a null or absent state gets the function's initial
 // state.
-func loopState(sf ServableFunction, stateType reflect.Type, inputVal reflect.Value, input *sdkrequest.Request) (reflect.Value, error) {
-	if input.Loop == nil {
-		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("loop function %s was invoked without a loop block", sf.ID()))
+func objectState(sf ServableFunction, stateType reflect.Type, inputVal reflect.Value, input *sdkrequest.Request) (reflect.Value, error) {
+	if input.Object == nil {
+		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("object function %s was invoked without an object block", sf.ID()))
 	}
 
-	state := input.Loop.State
+	state := input.Object.State
 	if len(state) == 0 || string(state) == "null" {
 		stateful, ok := sf.(fn.StatefulFunction)
 		if !ok {
-			return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("loop function %s has no initial state", sf.ID()))
+			return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("object function %s has no initial state", sf.ID()))
 		}
 		state = stateful.InitialState()
 	}
 
 	stateVal := reflect.New(stateType)
 	if err := json.Unmarshal(state, stateVal.Interface()); err != nil {
-		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("error unmarshalling loop state for function %s: %w", sf.ID(), err))
+		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("error unmarshalling object state for function %s: %w", sf.ID(), err))
 	}
 
-	inputVal.FieldByName("Loop").Set(reflect.ValueOf(fn.LoopCtx{
-		Kind:    fn.LoopInputKind(input.Loop.Input.Kind),
-		ID:      input.Loop.Input.ID,
-		Key:     input.Loop.Key,
-		Version: input.Loop.Version,
+	inputVal.FieldByName("Object").Set(reflect.ValueOf(fn.ObjectCtx{
+		Kind:    fn.ObjectInputKind(input.Object.Input.Kind),
+		ID:      input.Object.Input.ID,
+		Key:     input.Object.Key,
+		Version: input.Object.Version,
 	}))
 	return stateVal, nil
 }
 
-// loopReturnOp marshals the handler's state pointer and wraps the
-// collector's result as the LoopReturn opcode.
-func loopReturnOp(mgr sdkrequest.InvocationManager, stateVal reflect.Value) (sdkrequest.GeneratorOpcode, error) {
+// objectReturnOp marshals the handler's state pointer and wraps the
+// collector's result as the ObjectReturn opcode.
+func objectReturnOp(mgr sdkrequest.InvocationManager, stateVal reflect.Value) (sdkrequest.GeneratorOpcode, error) {
 	// marshal the pointer so a pointer receiver MarshalJSON on STATE is
 	// used.
 	state, err := json.Marshal(stateVal.Interface())
 	if err != nil {
-		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling loop state: %w", err))
+		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling object state: %w", err))
 	}
-	data, err := json.Marshal(mgr.Loop().Result(state, mgr.Request().Loop.Version))
+	data, err := json.Marshal(mgr.Object().Result(state, mgr.Request().Object.Version))
 	if err != nil {
-		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling loop return: %w", err))
+		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling object return: %w", err))
 	}
 	return sdkrequest.GeneratorOpcode{
-		Op:   enums.OpcodeLoopReturn,
-		ID:   mgr.NewOp(enums.OpcodeLoopReturn, "loop").MustHash(),
-		Name: "loop",
+		Op:   enums.OpcodeObjectReturn,
+		ID:   mgr.NewOp(enums.OpcodeObjectReturn, "object").MustHash(),
+		Name: "object",
 		Data: data,
 	}, nil
 }

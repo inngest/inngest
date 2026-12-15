@@ -67,14 +67,14 @@ func TestQueueProducerSelectShardPassesKindForSystemQueue(t *testing.T) {
 	// No WithProducerKindToQueueMapping configured.
 	producer := &queueProducer{shards: registry}
 
-	queueName := KindLoopExpire
+	queueName := KindObjectExpire
 	shard, err := producer.selectShard(context.Background(), "", QueueItem{
 		QueueName: &queueName,
-		Data:      Item{Kind: KindLoopExpire},
+		Data:      Item{Kind: KindObjectExpire},
 	})
 	require.NoError(t, err)
 	require.Equal(t, systemShard, shard)
 	require.True(t, gotScope.IsSystem)
 	require.NotNil(t, gotKind)
-	require.Equal(t, KindLoopExpire, *gotKind)
+	require.Equal(t, KindObjectExpire, *gotKind)
 }

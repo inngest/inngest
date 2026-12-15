@@ -1,0 +1,157 @@
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { Button } from '@inngest/components/Button';
+import { Link } from '@inngest/components/Link';
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from '@inngest/components/Popover';
+import { RiCheckLine, RiCloudLine, RiFileCopy2Line } from '@remixicon/react';
+import { useTracking } from '@/hooks/useTracking';
+
+type Action =
+  | 'viewed'
+  | 'opened'
+  | 'deploy_copied'
+  | 'signup_clicked'
+  | 'setup_guide_clicked'
+  | 'hosting_options_clicked';
+
+function Command({ onCopied }: { onCopied: () => void }) {
+  const code = 'npx inngest-cli@latest deploy';
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  useEffect(() => {
+    if (state !== 'copied') return;
+    const timer = setTimeout(() => setState('idle'), 2000);
+    return () => clearTimeout(timer);
+  }, [state]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      setState('failed');
+      return;
+    }
+    setState('copied');
+    onCopied();
+  }
+
+  return (
+    <>
+      <div className="bg-codeEditor border-subtle text-basis flex items-center justify-between gap-2 rounded-md border py-[5px] pl-2.5 pr-[5px]">
+        <code className="min-w-0 select-all break-words">{code}</code>
+        <Button
+          kind="secondary"
+          appearance="outlined"
+          size="small"
+          aria-label="Copy deploy command"
+          iconSide="left"
+          icon={state === 'copied' ? <RiCheckLine /> : <RiFileCopy2Line />}
+          label={state === 'copied' ? 'Copied!' : 'Copy'}
+          onClick={copy}
+        />
+      </div>
+      {state === 'failed' && (
+        <p role="alert">Select the command and copy it manually.</p>
+      )}
+    </>
+  );
+}
+
+export function DeployToCloudPopover() {
+  const titleID = useId();
+  const descriptionID = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { trackEvent } = useTracking();
+  const track = useCallback(
+    (action: Action) => {
+      void trackEvent('cli/dev_ui.deploy_to_cloud.action', {
+        surface: 'dev_server',
+        action,
+      });
+    },
+    [trackEvent],
+  );
+
+  useEffect(() => {
+    const button = trigger.current;
+    if (!button) return;
+    const observer = new IntersectionObserver((entries, currentObserver) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        track('viewed');
+        currentObserver.disconnect();
+      }
+    });
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [track]);
+
+  return (
+    <Popover
+      onOpenChange={(open) => {
+        if (open) track('opened');
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button
+          ref={trigger}
+          kind="secondary"
+          appearance="outlined"
+          icon={<RiCloudLine />}
+          iconSide="left"
+          label="Move to cloud"
+        />
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        sideOffset={8}
+        collisionPadding={12}
+        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg py-4 text-xs leading-[18px] shadow-lg"
+        aria-labelledby={titleID}
+        aria-describedby={descriptionID}
+      >
+        <div className="space-y-2.5 px-4">
+          <h2
+            id={titleID}
+            className="text-basis text-xl font-normal leading-[18px]"
+          >
+            Deploy to Inngest Compute
+          </h2>
+          <p id={descriptionID} className="text-sm">
+            Compute is available to select accounts. Open your app folder and
+            start Docker.{' '}
+            <Link
+              className="inline text-sm"
+              href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud#1-create-an-app"
+              onClick={() => track('setup_guide_clicked')}
+            >
+              Set up your Dockerfile and inngest.toml
+            </Link>
+            .
+          </p>
+          <Command onCopied={() => track('deploy_copied')} />
+          <p className="text-sm">
+            Your app will appear in Apps on Inngest Cloud. New to Inngest Cloud?{' '}
+            <Link
+              className="inline text-sm"
+              href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
+              onClick={() => track('signup_clicked')}
+            >
+              Sign up
+            </Link>
+          </p>
+        </div>
+        <div className="border-subtle border-t px-4 pt-3">
+          <Link
+            className="inline text-sm"
+            href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"
+            onClick={() => track('hosting_options_clicked')}
+          >
+            Other hosting options
+          </Link>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}

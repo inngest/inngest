@@ -8,6 +8,7 @@ import InvokeFn from '@/components/Onboarding/InvokeFn';
 
 type OnboardingStepSearchParams = {
   nonVercel?: string;
+  preview?: 'compute';
 };
 
 export const Route = createFileRoute('/_authed/env/$envSlug/onboarding/$step/')(
@@ -16,18 +17,24 @@ export const Route = createFileRoute('/_authed/env/$envSlug/onboarding/$step/')(
     validateSearch: (
       search: Record<string, unknown>,
     ): OnboardingStepSearchParams => ({
+      preview:
+        import.meta.env.VITE_VERCEL_ENV === 'preview' &&
+        search.preview === 'compute'
+          ? 'compute'
+          : undefined,
       nonVercel: search.nonVercel as string | undefined,
     }),
   },
 );
 
 function OnboardingStepPage() {
-  const { step } = Route.useParams();
+  const { step, envSlug } = Route.useParams();
+  const { preview } = Route.useSearch();
 
   if (step === OnboardingSteps.CreateApp) {
     return <CreateApp />;
   } else if (step === OnboardingSteps.DeployApp) {
-    return <DeployApp />;
+    return <DeployApp envSlug={envSlug} preview={preview === 'compute'} />;
   } else if (step === OnboardingSteps.SyncApp) {
     return <SyncApp />;
   } else if (step === OnboardingSteps.InvokeFn) {

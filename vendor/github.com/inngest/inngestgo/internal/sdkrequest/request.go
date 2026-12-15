@@ -23,34 +23,34 @@ type Request struct {
 	//
 	// Deprecated: this is moved into CallCtx for V3+/non-TypeScript SDKs.
 	UseAPI bool `json:"use_api"`
-	// Loop is set for loop functions only.  a loop request without it
+	// Object is set for object functions only.  an object request without it
 	// fails the run with no retry.
-	Loop *LoopRequest `json:"loop,omitempty"`
+	Object *ObjectRequest `json:"object,omitempty"`
 }
 
-// LoopRequest carries the committed loop state and the input that woke
+// ObjectRequest carries the committed object state and the input that woke
 // the run.
-type LoopRequest struct {
+type ObjectRequest struct {
 	// State is null until the first commit.  the handler then gets the
 	// function's initial state.
 	State   json.RawMessage `json:"state"`
 	Version int64           `json:"version"`
 	Key     string          `json:"key"`
-	Input   LoopInput       `json:"input"`
+	Input   ObjectInput     `json:"input"`
 	// Inboxes has one entry per subscription with events for this run.
-	Inboxes map[string]LoopInbox `json:"inboxes,omitempty"`
+	Inboxes map[string]ObjectInbox `json:"inboxes,omitempty"`
 }
 
-// LoopInbox says how many events one inbox gives the run.  the SDK
+// ObjectInbox says how many events one inbox gives the run.  the SDK
 // fetches the events from the API only when Count is above zero.
-type LoopInbox struct {
+type ObjectInbox struct {
 	Count int `json:"count"`
 }
 
-// LoopInput says why the run was invoked.  Kind is one of "event",
+// ObjectInput says why the run was invoked.  Kind is one of "event",
 // "subscription", "wake", "tick", and "expired".  ID is the wake id or the
 // subscription id for those kinds and empty otherwise.
-type LoopInput struct {
+type ObjectInput struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
 }

@@ -1,76 +1,86 @@
 name: Auto-tag Release Commits
 
 on:
-  pull_request_target:
-    types:
-      - closed
+  pull_request:
+    branches: [main]
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged release PR number to recover
+        required: true
+        type: number
 
 permissions:
-  contents: write
-
-env:
-  # Use the release bot token so tag pushes trigger the Release workflow.
-  GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+  contents: read
+  pull-requests: read
 
 concurrency:
-  group: release-tag-${{ github.event.pull_request.number }}
+  group: release-tag-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
   tag-release:
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'release/next' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.pull_request.merged && github.event.pull_request.head.ref == 'release/next' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
-      - name: Validate release token
+      - name: Verify merged release PR
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "::error title=Missing RELEASE_TOKEN::Configure the release bot token as the RELEASE_TOKEN repository secret."
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .merged and .base.ref == "main" and
+            .head.repo.full_name == $repo and .head.ref == "release/next"
+          ' <<< "$pr" > /dev/null; then
+            echo "::error::PR #$PR_NUMBER must be merged from release/next in this repository into main"
             exit 1
           fi
+
+          title="$(jq -r '.title' <<< "$pr")"
+          if [[ ! "$title" =~ ^chore\(release\):\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::PR #$PR_NUMBER does not have a stable release title"
+            exit 1
+          fi
+          echo "tag=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          sha="$(jq -er '.merge_commit_sha' <<< "$pr")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout merged release commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          token: ${{ env.GH_TOKEN }}
+          ref: ${{ steps.release.outputs.sha }}
+          # The release bot's tag push triggers the Release workflow.
+          token: ${{ secrets.RELEASE_TOKEN }}
 
-      - name: Determine release tag
-        id: release
+      - name: Verify changelog and push tag
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
         run: |
-          git fetch --tags origin
+          version="$(awk '/^## / {print $2; exit}' CHANGELOG.md)"
+          case "$version" in
+            "$TAG_NAME"|"${TAG_NAME#v}"|"[$TAG_NAME]"|"[${TAG_NAME#v}]") ;;
+            *)
+              echo "::error::Expected $TAG_NAME at the top of CHANGELOG.md"
+              exit 1
+              ;;
+          esac
 
-          if ! printf '%s\n' "${PR_TITLE}" | grep -Eq '^chore\(release\): v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Release PR title is not a valid stable release title: ${PR_TITLE}"
-            exit 1
-          fi
-
-          tag_name="$(printf '%s\n' "${PR_TITLE}" | sed -E 's/^chore\(release\): (v[0-9]+\.[0-9]+\.[0-9]+)$/\1/')"
-
-          if ! grep -Eq "^## \[${tag_name}\]|^## \[${tag_name#v}\]|^## ${tag_name}$|^## ${tag_name#v}$" CHANGELOG.md; then
-            echo "Merged release commit does not contain changelog entry for ${tag_name}"
-            exit 1
-          fi
-
-          if git rev-parse "${tag_name}" >/dev/null 2>&1; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          ref="refs/tags/$TAG_NAME"
+          if git show-ref --verify --quiet "$ref"; then
+            if [ "$(git rev-parse "$ref^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::$TAG_NAME already points to another commit"
+              exit 1
+            fi
+            echo "$TAG_NAME already exists on the release commit"
             exit 0
           fi
-
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Create and push tag
-        if: steps.release.outputs.skip == 'false'
-        env:
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
-        run: |
-          if ! printf '%s\n' "${TAG_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Release tag output is invalid: ${TAG_NAME}"
-            exit 1
-          fi
-
-          git tag "${TAG_NAME}"
-          git push origin "${TAG_NAME}"
+          git push origin "HEAD:$ref"

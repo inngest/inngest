@@ -2,6 +2,8 @@ syntax = "proto3";
 package api.v2;
 
 import "google/protobuf/timestamp.proto";
+import "third_party/google/api/field_behavior.proto";
+import "third_party/protoc-gen-openapiv2/options/annotations.proto";
 option go_package = "github.com/inngest/inngest/proto/gen/api/v2;apiv2";
 
 message Deploy {
@@ -33,16 +35,47 @@ message DeploySync {
 
 // runtime config such as ENV and CMD comes from the image archive.
 message CreateDeployRequest {
-  // use a workspace-local name so the deploy stays in the selected workspace.
-  string name = 1;
-  string tag = 2;
-  string architecture = 3;
-  int64 upload_size_bytes = 4;
-  // use lowercase SHA256 of the uploaded archive bytes.  commit fails when the
-  // uploaded bytes have a different hash.
-  string upload_sha256 = 5;
-  // config is required and contains the workload settings from the selected apps entry.
-  DeployConfig config = 6;
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Workspace-local app or image name, without an account, registry, or inngest/ prefix."
+    }
+  ];
+  string tag = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Tag only, such as v1 or local; not hello-compute:local or a registry URL. Use 1-128 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit."
+      pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"
+    }
+  ];
+  string architecture = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Architecture of the single linux/amd64 image in the docker-save archive."
+      enum: "amd64"
+    }
+  ];
+  int64 upload_size_bytes = 4 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Size in bytes of the exact tar or tar.gz archive to upload, between 1 byte and 5 GiB (5368709120 bytes), inclusive."
+      minimum: 1
+      maximum: 5368709120
+    }
+  ];
+  string upload_sha256 = 5 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SHA256 of the exact archive bytes to upload: 64 lowercase hexadecimal characters without a sha256: prefix. Not the Docker image or published artifact digest. Do not modify the archive after hashing it."
+      pattern: "^[a-f0-9]{64}$"
+    }
+  ];
+  DeployConfig config = 6 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Workload settings from the selected apps entry in inngest.toml. Include exactly one of serve or connect."
+    }
+  ];
 }
 
 message DeployConfig {

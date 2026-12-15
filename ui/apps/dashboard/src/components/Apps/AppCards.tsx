@@ -6,6 +6,7 @@ import { Pill } from '@inngest/components/Pill';
 import WorkerCounter from '@inngest/components/Workers/ConnectedWorkersDescription';
 import { methodTypes } from '@inngest/components/types/app';
 
+import { ComputeDeploymentPill } from './ComputeDeploymentPill';
 import { ActionsMenu } from '@/components/Apps/ActionsMenu';
 import getAppCardContent from '@/components/Apps/AppCardContent';
 import { pathCreator } from '@/utils/urls';
@@ -77,6 +78,9 @@ export default function AppCards({
                   externalAppID: app.externalID,
                 })}
                 app={app}
+                subtitleBadge={
+                  app.isDeployedOnInngest ? <ComputeDeploymentPill /> : undefined
+                }
                 pill={
                   status && !isSyncStatusHiddenOnAppCard(app.status) ? (
                     <Pill appearance="outlined" kind={appKind}>

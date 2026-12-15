@@ -80,8 +80,8 @@ describe('infra dashboard formatters', () => {
   it('formats compact numbers and bytes', () => {
     expect(formatCompactNumber(42_800_000)).toBe('42.8M');
     expect(formatCompactNumber(312)).toBe('312');
-    expect(formatBytes(412 * 1024 ** 3)).toBe('412GB');
-    expect(formatBytes(1.4 * 1024 ** 4)).toBe('1.4TB');
+    expect(formatBytes(412 * 1024 ** 3)).toBe('412GiB');
+    expect(formatBytes(1.4 * 1024 ** 4)).toBe('1.4TiB');
     expect(formatCentsMonthly(7_500)).toBe('$75');
   });
 
