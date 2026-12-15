@@ -205,7 +205,10 @@ describe('logins from inngest deploy', () => {
     renderApproval(computeUrl);
     await screen.findByRole('heading', { name: 'Inngest Compute' });
     expect(
-      screen.getByText(/also gets the other access it asked for/),
+      screen.getByText(
+        'The CLI can manage builds and deployments, along with other resources such as runs and events. Customize permissions to review or change what the CLI can access.',
+        { selector: 'p' },
+      ),
     ).toBeTruthy();
     expect(screen.getByText('ABCD-EFGH')).toBeTruthy();
     expect(screen.getByText('Production')).toBeTruthy();

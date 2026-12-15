@@ -24,13 +24,22 @@ export function computeCardLevels(
     : computeLevels;
 }
 
-export function ComputeAccessCard({ approved }: { approved?: boolean }) {
+export function ComputeAccessCard({
+  approved,
+  includeRequestedPermissions = false,
+}: {
+  approved?: boolean;
+  includeRequestedPermissions?: boolean;
+}) {
   return (
     <div className="flex flex-col gap-1 p-4">
       <h3 className="text-base">Inngest Compute</h3>
       <p className="text-subtle text-sm">
-        {approved ? 'The CLI can manage' : 'Allow the CLI to manage'} builds and
-        deployments on Inngest Compute.
+        {approved
+          ? 'The CLI can manage builds and deployments on Inngest Compute.'
+          : includeRequestedPermissions
+          ? 'The CLI can manage builds and deployments, along with other resources such as runs and events. Customize permissions to review or change what the CLI can access.'
+          : 'Allow the CLI to manage builds and deployments on Inngest Compute.'}
       </p>
     </div>
   );
