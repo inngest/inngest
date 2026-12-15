@@ -205,6 +205,7 @@ type Documents = {
     "\n  mutation CompleteAWSMarketplaceSetup($input: AWSMarketplaceSetupInput!) {\n    completeAWSMarketplaceSetup(input: $input) {\n      message\n    }\n  }\n": typeof types.CompleteAwsMarketplaceSetupDocument,
     "\n  query SecurityEmailSettings {\n    account {\n      securityEmail\n    }\n  }\n": typeof types.SecurityEmailSettingsDocument,
     "\n  mutation UpdateSecurityEmail($input: UpdateAccount!) {\n    account: updateAccount(input: $input) {\n      securityEmail\n    }\n  }\n": typeof types.UpdateSecurityEmailDocument,
+    "\n  query GetAccountEntitlements {\n    account {\n      ents {\n        history {\n          limit\n        }\n      }\n    }\n  }\n": typeof types.GetAccountEntitlementsDocument,
     "\n  query GetHistoryLimit {\n    account {\n      historyLimit\n    }\n  }\n": typeof types.GetHistoryLimitDocument,
 };
 const documents: Documents = {
@@ -399,6 +400,7 @@ const documents: Documents = {
     "\n  mutation CompleteAWSMarketplaceSetup($input: AWSMarketplaceSetupInput!) {\n    completeAWSMarketplaceSetup(input: $input) {\n      message\n    }\n  }\n": types.CompleteAwsMarketplaceSetupDocument,
     "\n  query SecurityEmailSettings {\n    account {\n      securityEmail\n    }\n  }\n": types.SecurityEmailSettingsDocument,
     "\n  mutation UpdateSecurityEmail($input: UpdateAccount!) {\n    account: updateAccount(input: $input) {\n      securityEmail\n    }\n  }\n": types.UpdateSecurityEmailDocument,
+    "\n  query GetAccountEntitlements {\n    account {\n      ents {\n        history {\n          limit\n        }\n      }\n    }\n  }\n": types.GetAccountEntitlementsDocument,
     "\n  query GetHistoryLimit {\n    account {\n      historyLimit\n    }\n  }\n": types.GetHistoryLimitDocument,
 };
 
@@ -1180,6 +1182,10 @@ export function graphql(source: "\n  query SecurityEmailSettings {\n    account 
  * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
  */
 export function graphql(source: "\n  mutation UpdateSecurityEmail($input: UpdateAccount!) {\n    account: updateAccount(input: $input) {\n      securityEmail\n    }\n  }\n"): (typeof documents)["\n  mutation UpdateSecurityEmail($input: UpdateAccount!) {\n    account: updateAccount(input: $input) {\n      securityEmail\n    }\n  }\n"];
+/**
+ * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
+ */
+export function graphql(source: "\n  query GetAccountEntitlements {\n    account {\n      ents {\n        history {\n          limit\n        }\n      }\n    }\n  }\n"): (typeof documents)["\n  query GetAccountEntitlements {\n    account {\n      ents {\n        history {\n          limit\n        }\n      }\n    }\n  }\n"];
 /**
  * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
  */

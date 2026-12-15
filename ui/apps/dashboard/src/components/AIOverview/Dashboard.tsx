@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { useMemo, useState } from 'react';
 import type { RangeChangeProps } from '@inngest/components/DatePicker/RangePicker';
 import { Error } from '@inngest/components/Error/Error';
@@ -22,7 +23,6 @@ import { useQuery } from 'urql';
 import { formatCompactNumber } from '@/components/InfraDashboard/utils';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
-import { GetHistoryLimitDocument } from '@/gql/graphql';
 import { CHART_COLORS } from '../InsightsMetrics/colors';
 import { Section, SectionGroupHeading } from '../InsightsMetrics/Section';
 import { AIOverviewEmptyState } from './EmptyState';
@@ -148,10 +148,8 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
 
   const functionIDs = selectedFns?.length ? selectedFns : null;
 
-  const [{ data: accountData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
-  const daysAgoMax = accountData?.account.historyLimit ?? 7;
+  const { data: accountData } = useAccountFeatures();
+  const daysAgoMax = accountData?.history ?? 7;
 
   // One InsightsMetric request per widget (see InsightsMetrics/queries.ts) —
   // topFunctionsByRuns/topFunctionsByCost omit functionIDs since they're
