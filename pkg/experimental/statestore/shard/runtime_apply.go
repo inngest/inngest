@@ -2,6 +2,7 @@ package shard
 
 import (
 	"context"
+	"errors"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -139,6 +140,9 @@ func (r *Runtime) runApplier() {
 			continue
 		}
 
+		if r.closed.Load() || r.closing.Load() {
+			return
+		}
 		if transientRetries >= r.stalledThreshold {
 			r.applyStalled.Store(true)
 		}
@@ -242,6 +246,9 @@ func (r *Runtime) DrainApply(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if r.closed.Load() || r.closing.Load() {
+			return ErrClosed
+		}
 		if !needRetry {
 			if lastErr != nil {
 				return lastErr
@@ -261,6 +268,9 @@ func (r *Runtime) DrainApply(ctx context.Context) error {
 			backoff = r.applierMinBackoff
 			continue
 		}
+		if r.closed.Load() || r.closing.Load() {
+			return ErrClosed
+		}
 		if transientRetries >= r.stalledThreshold {
 			r.applyStalled.Store(true)
 		}
@@ -273,7 +283,29 @@ func (r *Runtime) DrainApply(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return contextCauseOrErr(ctx)
+		case <-r.applyStopCh:
+			timer.Stop()
+			return ErrClosed
+		case <-r.HealthCh():
+			timer.Stop()
+			if r.closed.Load() || r.closing.Load() {
+				return ErrClosed
+			}
+			if err := r.UnhealthyError(); err != nil {
+				return err
+			}
 		}
+	}
+}
+
+func (r *Runtime) latchFatalApplyErr(err error) {
+	r.latchHealthErr(err)
+	if errors.Is(err, ErrNeedsCatchup) {
+		r.unfenceMu.Lock()
+		r.latchNeedsCatchupAndFenceLocked()
+		r.unfenceMu.Unlock()
+		r.broadcastCommitWaiters()
+		r.broadcastApplyWaiters()
 	}
 }
 
@@ -474,7 +506,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			}
 		}
 
-		if res.NeedPersistedCommit > 0 {
+		if res.NeedPersistedCommit > 0 && (res.Err == nil || ClassifyEngineOp(r.engine, res.Err) != ClassFatalStorage) {
 			r.emitTrace("shard.apply.need_persisted_commit", "ApplyNeedPersistedCommit", RecordID{
 				Term:     r.term.Load(),
 				LSN:      res.NeedPersistedCommit,
@@ -518,7 +550,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			if sErr := r.engine.SpillForHeadroom(ctx, persisted); sErr != nil {
 				class := ClassifyEngineOp(r.engine, sErr)
 				if class == ClassFatalStorage {
-					r.latchHealthErr(sErr)
+					r.latchFatalApplyErr(sErr)
 					r.emitTrace("shard.apply.fatal", "ApplyFatalError", RecordID{}, map[string]any{"err": sErr.Error()})
 					return progressed, false, sErr, sErr
 				}
@@ -575,7 +607,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 				}
 				continue
 			}
-			if retryRes.NeedPersistedCommit > 0 {
+			if retryRes.NeedPersistedCommit > 0 && (retryRes.Err == nil || ClassifyEngineOp(r.engine, retryRes.Err) != ClassFatalStorage) {
 				if r.appliedLSN.Load() > beforeRetry {
 					continue
 				}
@@ -594,7 +626,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			class := ClassifyEngineOp(r.engine, res.Err)
 			switch class {
 			case ClassFatalStorage:
-				r.latchHealthErr(res.Err)
+				r.latchFatalApplyErr(res.Err)
 				r.emitTrace("shard.apply.fatal", "ApplyFatalError", RecordID{
 					Term:     r.term.Load(),
 					LSN:      r.appliedLSN.Load(),

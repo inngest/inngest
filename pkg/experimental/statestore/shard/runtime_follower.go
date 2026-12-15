@@ -146,6 +146,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
+			r.stageMu.Lock()
 			// the WAL reset already changed both counters when a WAL is
 			// present.
 			if r.wal == nil {
@@ -157,13 +158,8 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			newA := min(r.appliedLSN.Load(), rec.LSN)
 			newC := min(r.committedLSN.Load(), rec.LSN)
 			newP := min(r.PersistedCommittedLSN(), rec.LSN)
-			if resetter, ok := staging.(StagingResetter); ok && (rec.LSN == 0 || rec.LSN < r.appliedLSN.Load() || rec.LSN < r.PersistedCommittedLSN()) {
-				resetter.Reset(rec.LSN)
-			} else {
-				staging.Truncate(rec.LSN)
-			}
-			staging.SetLastLSN(rec.LSN)
-			staging.SetPersistedCommitLSN(newP)
+			prevA := r.appliedLSN.Load()
+			prevP := r.PersistedCommittedLSN()
 			r.checkpointLSN.Store(newK)
 			r.appliedLSN.Store(newA)
 			r.committedLSN.Store(newC)
@@ -181,12 +177,20 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			if r.unfenceFloor.Load() > rec.LSN {
 				r.unfenceFloor.Store(rec.LSN)
 			}
+			r.stageMu.Unlock()
+			if resetter, ok := staging.(StagingResetter); ok && (rec.LSN == 0 || rec.LSN < prevA || rec.LSN < prevP) {
+				resetter.Reset(rec.LSN)
+			} else {
+				staging.Truncate(rec.LSN)
+			}
+			staging.SetLastLSN(rec.LSN)
+			staging.SetPersistedCommitLSN(newP)
 			r.broadcastCommitWaiters()
 			r.broadcastApplyWaiters()
 		case wal.RecShardTruncate:
+			r.stageMu.Lock()
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
-			staging.Truncate(rec.LSN)
 			if r.walLastLSN.Load() > rec.LSN {
 				r.walLastLSN.Store(rec.LSN)
 			}
@@ -205,6 +209,8 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			if r.wal != nil {
 				r.replayStart.Store(r.wal.Checkpoint(r.shardID))
 			}
+			r.stageMu.Unlock()
+			staging.Truncate(rec.LSN)
 			r.applyStateMu.Lock()
 			r.applyLastErr = nil
 			r.applyLastIsValidation = false
@@ -245,6 +251,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 
 	if termUpdated {
 		r.broadcastCommitWaiters()
+		r.broadcastApplyWaiters()
 	}
 
 	r.emitTrace("shard.follower.after_wal", "FollowerAppendReplicated", RecordID{
@@ -332,6 +339,8 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 					r.reclaimFloor.Store(floor)
 				}
 				r.replayStart.Store(r.wal.Checkpoint(r.shardID))
+				r.walLastLSN.Store(rec.LSN)
+				r.stagedLSN.Store(rec.LSN)
 			}
 			r.stageMu.Unlock()
 			r.broadcastCommitWaiters()
@@ -422,9 +431,6 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 		}
 	}
 	r.term.Store(anchorTerm)
-	r.stageMu.Unlock()
-
-	r.engine.Staging().Truncate(anchorLSN)
 	if r.walLastLSN.Load() > anchorLSN {
 		r.walLastLSN.Store(anchorLSN)
 	}
@@ -440,6 +446,9 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	if curF := r.reclaimFloor.Load(); curF > nextFloorLSN(anchorLSN) {
 		r.reclaimFloor.Store(nextFloorLSN(anchorLSN))
 	}
+	r.stageMu.Unlock()
+
+	r.engine.Staging().Truncate(anchorLSN)
 	r.applyStateMu.Lock()
 	r.applyLastErr = nil
 	r.applyLastIsValidation = false
@@ -530,6 +539,7 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 			r.stageGen.Add(1)
 			r.stageMu.Unlock()
 			r.broadcastCommitWaiters()
+			r.broadcastApplyWaiters()
 			r.emitTrace("shard.barrier.after_append", "AppendTermBarrier", RecordID{Term: term, StageGen: r.stageGen.Load()}, nil)
 			return 0, nil
 		}
@@ -563,6 +573,7 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 		r.engine.Staging().SetLastLSN(lsn)
 		r.advanceWALLastLSN(lsn)
 		r.broadcastCommitWaiters()
+		r.broadcastApplyWaiters()
 		r.markDirty()
 		r.emitTrace("shard.barrier.after_append", "AppendTermBarrier", RecordID{Term: term, LSN: lsn, StageGen: r.stageGen.Load()}, nil)
 		return lsn, nil
@@ -602,9 +613,16 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
+			r.stageMu.Lock()
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
 			r.term.Store(rec.Term)
+			r.appliedLSN.Store(rec.LSN)
+			r.committedLSN.Store(rec.LSN)
+			r.quorumLSN.Store(rec.LSN)
+			r.walLastLSN.Store(rec.LSN)
+			r.stagedLSN.Store(rec.LSN)
+			r.stageMu.Unlock()
 			if resetter, ok := staging.(StagingResetter); ok {
 				resetter.Reset(rec.LSN)
 			} else {
@@ -614,17 +632,12 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 			if rec.LSN > 0 {
 				staging.AdvanceCommit(rec.LSN)
 			}
-			r.appliedLSN.Store(rec.LSN)
-			r.committedLSN.Store(rec.LSN)
-			r.quorumLSN.Store(rec.LSN)
-			r.walLastLSN.Store(rec.LSN)
-			r.stagedLSN.Store(rec.LSN)
 			r.broadcastCommitWaiters()
 			r.broadcastApplyWaiters()
 		case wal.RecShardTruncate:
+			r.stageMu.Lock()
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
-			staging.Truncate(rec.LSN)
 			if r.committedLSN.Load() > rec.LSN {
 				r.committedLSN.Store(rec.LSN)
 			}
@@ -640,6 +653,8 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 			if r.unfenceFloor.Load() > rec.LSN {
 				r.unfenceFloor.Store(rec.LSN)
 			}
+			r.stageMu.Unlock()
+			staging.Truncate(rec.LSN)
 			r.broadcastCommitWaiters()
 			r.broadcastApplyWaiters()
 		case wal.RecTermBarrier:
@@ -667,6 +682,7 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 	}
 	if termUpdated {
 		r.broadcastCommitWaiters()
+		r.broadcastApplyWaiters()
 	}
 	return nil
 }
@@ -716,6 +732,17 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 		r.replayStart.Store(r.wal.Checkpoint(r.shardID))
 	}
 	r.term.Store(term)
+	r.stagedLSN.Store(lsn)
+	r.walLastLSN.Store(lsn)
+	r.quorumLSN.Store(lsn)
+	r.committedLSN.Store(lsn)
+	r.persistedLSN.Store(lsn)
+	r.appliedLSN.Store(lsn)
+	r.checkpointLSN.Store(newK)
+	if r.walRegistered.Load() {
+		r.reclaimFloor.Store(resetCkpt)
+	}
+	r.unfenceFloor.Store(lsn)
 	r.stageMu.Unlock()
 
 	staging := r.engine.Staging()
@@ -729,17 +756,6 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	if lsn > 0 {
 		staging.AdvanceCommit(lsn)
 	}
-	r.stagedLSN.Store(lsn)
-	r.walLastLSN.Store(lsn)
-	r.quorumLSN.Store(lsn)
-	r.committedLSN.Store(lsn)
-	r.persistedLSN.Store(lsn)
-	r.appliedLSN.Store(lsn)
-	r.checkpointLSN.Store(newK)
-	if r.walRegistered.Load() {
-		r.reclaimFloor.Store(resetCkpt)
-	}
-	r.unfenceFloor.Store(lsn)
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 	r.assertLSNOrder()
@@ -882,9 +898,6 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 		}
 	}
 	r.term.Store(targetTerm)
-	r.stageMu.Unlock()
-
-	r.engine.Staging().Truncate(targetLSN)
 	if r.walLastLSN.Load() > targetLSN {
 		r.walLastLSN.Store(targetLSN)
 	}
@@ -903,6 +916,9 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	if r.wal != nil {
 		r.replayStart.Store(r.wal.Checkpoint(r.shardID))
 	}
+	r.stageMu.Unlock()
+
+	r.engine.Staging().Truncate(targetLSN)
 	r.applyStateMu.Lock()
 	r.applyLastErr = nil
 	r.applyLastIsValidation = false
@@ -1294,7 +1310,10 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		}
 	}
 	if followerMode {
-		newA = newC
+		// replayFn applied records only through replayTarget.  an AdvanceCommit
+		// during replay raises newC, and newA above replayTarget skips the
+		// re-staging below, so those committed records are lost from memory.
+		newA = min(newC, replayTarget)
 	} else {
 		newA = effectiveCap
 	}
@@ -1345,11 +1364,17 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 				staging.SetLastLSN(rec.LSN)
 			}
 		}
-		if newC > newA {
-			staging.AdvanceCommit(newC)
-		}
 	}
 	staging.SetLastLSN(effectiveCap)
+	// an AdvanceCommit after the stageMu.Unlock above can publish to staging
+	// before Reset, and Reset then lowers the staging commit point.  the
+	// exclusive lock waits for that AdvanceCommit to finish, so the commit
+	// point read here includes it.  without this the applier stops below C.
+	r.stageMu.Lock()
+	if c := r.committedLSN.Load(); c > min(newA, newC) {
+		staging.AdvanceCommit(c)
+	}
+	r.stageMu.Unlock()
 
 	r.applyStateMu.Lock()
 	r.applyLastErr = nil

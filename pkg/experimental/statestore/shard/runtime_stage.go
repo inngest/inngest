@@ -237,7 +237,14 @@ func (r *Runtime) finishWaitLocal(s Staged) error {
 		return nil
 	}
 	sim.BuggifyYield("shard.finish.before_durability")
-	beforeD := r.DurableLSN()
+	// DurableLSN takes the WAL lock, and only the trace and the crash point use
+	// it here.  a buffered primary reads it only with a trace sink, so its
+	// writes to different runs do not wait for each other behind WAL appends.
+	observed := r.getTraceSink() != nil || sim.BuggifyEnabled() || !r.isBufferedPrimaryWAL()
+	var beforeD uint64
+	if observed {
+		beforeD = r.DurableLSN()
+	}
 	err := r.wal.WaitDurable(s.Append)
 	if err != nil {
 		if Classify(err) == ClassFatalStorage {
@@ -245,7 +252,7 @@ func (r *Runtime) finishWaitLocal(s Staged) error {
 		}
 		return err
 	}
-	if r.DurableLSN() > beforeD {
+	if observed && r.DurableLSN() > beforeD {
 		r.emitTrace("shard.finish.after_local_fsync", "PrimaryLocalFsync", s.ID, nil)
 	}
 	return nil
@@ -371,6 +378,7 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 			r.hookDetaching.Load() ||
 			!r.hasHook.Load() ||
 			r.getReplicationHook() == nil ||
+			r.getReadCommitWaiter() != nil ||
 			r.walCoord != nil ||
 			(r.wal != nil && r.DurableLSN() < s.ID.LSN)
 		if needWaitCommit {
@@ -842,14 +850,23 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 		return ErrFenced
 	}
 
+	// DurableLSN and StagedLSN take the WAL lock.  a buffered primary commits
+	// through its staged LSN, and r.stagedLSN gives that bound without the
+	// lock.  a WAL lock read on every write makes writes to different runs
+	// wait for each other behind WAL appends.
 	target := verifiedCommitLSN
-	durable := r.DurableLSN()
-	capLSN := durable
-	if r.isBufferedPrimaryWAL() && !r.hookDetaching.Load() {
-		capLSN = max(capLSN, r.StagedLSN())
-	}
-	if target > capLSN {
-		target = capLSN
+	var (
+		durable     uint64
+		durableRead bool
+	)
+	buffered := r.isBufferedPrimaryWAL() && !r.hookDetaching.Load()
+	if !buffered || target > r.stagedLSN.Load() {
+		durable, durableRead = r.DurableLSN(), true
+		capLSN := durable
+		if buffered {
+			capLSN = max(capLSN, r.StagedLSN())
+		}
+		target = min(target, capLSN)
 	}
 
 	raised := false
@@ -858,6 +875,9 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 		r.advanceQuorumLSN(target)
 		raised = r.advanceCommittedLSN(target)
 		if r.wal != nil && (r.commitTracking.Load() || !r.allowPrimaryApplyBeforeCommit) {
+			if !durableRead {
+				durable = r.DurableLSN()
+			}
 			if recTarget := min(target, durable); recTarget > 0 {
 				r.wal.RecordCommittedLSN(r.shardID, recTarget)
 			}

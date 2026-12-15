@@ -329,8 +329,39 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		if err := markerStore.RemoveInstallMarker(); err != nil {
 			slog.Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
-			// the shard still needs a snapshot and must release its WAL
-			// segments.
+			// RemoveInstallMarker may have unlinked install.inprogress before
+			// SyncDir failed, while the WAL already holds RecShardReset(snapLSN).
+			// Best-effort re-write the marker now so recovery and any subsequent
+			// AbortSnapshotInstall see a durable marker on disk.
+			if reWriteErr := markerStore.WriteInstallMarker(); reWriteErr != nil {
+				slog.Warn("shard: re-write install marker failed after remove error during snapshot reset",
+					"shard_id", r.shardID, "err", reWriteErr)
+				// Without a durable install marker on disk, forgetting the shard
+				// would allow another shard to reclaim the WAL segment holding
+				// RecShardReset(snapLSN) while the verified snapshot remains on
+				// disk. Keep the shard registered at newFloor (matching
+				// ShardInstall.tla InstallAbortMarkerUnavailable) so crash
+				// recovery can reopen cleanly at snapLSN or a later reclaim pass
+				// can write the marker and release the floor.
+				if r.walCoord != nil {
+					r.walCoord.RegisterShard(r.shardID)
+					r.walCoord.ResetShardCheckpoint(r.shardID, newFloor)
+				} else if r.wal != nil {
+					_ = r.wal.UnforgetShard(r.shardID)
+				}
+				r.appliedLSN.Store(snapLSN)
+				r.stagedLSN.Store(snapLSN)
+				r.walLastLSN.Store(snapLSN)
+				r.reclaimFloor.Store(newFloor)
+				r.walRegistered.Store(true)
+				r.broadcastCommitWaiters()
+				r.broadcastApplyWaiters()
+				r.markDirty()
+				r.assertLSNOrder()
+				return err
+			}
+			// the marker is durably restored; the shard still needs a snapshot
+			// and can safely release its WAL segments.
 			rollbackInstall()
 			return err
 		}
@@ -431,8 +462,50 @@ func (r *Runtime) AbortSnapshotInstall() error {
 	r.applyLastStalled = false
 	r.applyStateMu.Unlock()
 	var abortErr error
-	if aborter, ok := r.engine.(SnapshotInstallAborter); ok {
-		abortErr = aborter.AbortSnapshotInstall()
+	// Never delete installed snapshot files unless install.inprogress is
+	// guaranteed durable on disk. If RemoveInstallMarker unlinked the marker
+	// and failed after RecShardReset(snapLSN) was appended, wiping snapshot
+	// files without restoring the marker would make recovery reopen an empty
+	// shard at snapLSN with NeedsCatchup == false.
+	markerOK := true
+	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
+		if markerErr := markerStore.WriteInstallMarker(); markerErr != nil {
+			slog.Warn("shard: write install marker failed during abort; preserving installed snapshot data",
+				"shard_id", r.shardID, "err", markerErr)
+			abortErr = markerErr
+			markerOK = false
+		}
+	}
+	if markerOK {
+		if aborter, ok := r.engine.(SnapshotInstallAborter); ok {
+			abortErr = aborter.AbortSnapshotInstall()
+		}
+		if obs, ok := r.engine.(installRollbackObserver); ok {
+			obs.OnInstallRollback()
+		}
+		// Now that the durable install marker is confirmed on disk and any
+		// staged snapshot files have been removed, release any WAL floor (> 1)
+		// pinned during an earlier ResetFromSnapshot marker-restore failure
+		// (matching WipeForInstall and ShardInstall.tla InstallAbortRestoreMarkerAndWipe).
+		if r.walRegistered.Load() && r.reclaimFloor.Load() > 1 {
+			if r.walRegistered.Swap(false) {
+				r.reclaimFloor.Store(0)
+				if r.walCoord != nil {
+					r.walCoord.ForgetShard(r.shardID)
+				} else if r.wal != nil {
+					_ = r.wal.ForgetShard(r.shardID)
+				}
+				r.replayStart.Store(0)
+				r.checkpointLSN.Store(0)
+				r.appliedLSN.Store(0)
+				r.persistedLSN.Store(0)
+				r.committedLSN.Store(0)
+				r.quorumLSN.Store(0)
+				r.walLastLSN.Store(0)
+				r.stagedLSN.Store(0)
+				r.unfenceFloor.Store(0)
+			}
+		}
 	}
 	r.installing.Store(false)
 	sim.BuggifyYield("shard.install.before_abort")

@@ -137,6 +137,12 @@ func (r *Runtime) SetFenced(fenced bool) {
 	_ = r.Unfence(0)
 }
 
+// primaryUnfenceGuard is an optional lock-free engine check invoked under
+// unfenceMu before Unfence opens a shard as primary.
+type primaryUnfenceGuard interface {
+	CanUnfencePrimary(walLastLSN uint64) error
+}
+
 // Unfence opens the shard as primary.  new writes must wait for the engine to
 // expose the records committed before promotion.
 func (r *Runtime) Unfence(newTerm uint64) error {
@@ -163,20 +169,38 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 			r.unfenceMu.Lock()
 			continue
 		}
-
-		r.replicaOnly.Store(false)
-		if newTerm > 0 {
-			r.term.Store(newTerm)
+		if guard, ok := r.engine.(primaryUnfenceGuard); ok {
+			if err := guard.CanUnfencePrimary(r.walLastLSN.Load()); err != nil {
+				r.unfenceMu.Unlock()
+				return err
+			}
 		}
+
+		prevTerm := r.term.Load()
+		wasFollower := r.replicaOnly.Load()
+		wasOpenPrimary := !wasFollower && !r.fenced.Load()
 		floor := r.committedLSN.Load()
-		if r.allowPrimaryApplyBeforeCommit && r.fenced.Load() {
+		if r.allowPrimaryApplyBeforeCommit && (r.fenced.Load() || wasFollower) {
 			// a Path B write moves A to its own LSN.  a record above C from
 			// replication or recovery is only in staging, so new writes wait
 			// until the applier puts it in memory.  without this, A passes the
 			// record and the applier never applies it.
 			floor = max(floor, r.walLastLSN.Load())
 		}
+		if wasOpenPrimary {
+			// a second Unfence must keep the floor that the first one set.
+			// a lower floor lets new writes move A past staged records.
+			floor = max(floor, r.unfenceFloor.Load())
+		}
+		// Publish term and unfenceFloor before clearing replicaOnly/fenced so a
+		// concurrent writer/reader cannot observe an open primary with stale
+		// term or floor.
+		if newTerm > 0 {
+			r.term.Store(newTerm)
+		}
 		r.unfenceFloor.Store(floor)
+		sim.BuggifyYield("shard.unfence.primary_before_clear_role")
+		r.replicaOnly.Store(false)
 		if r.fenceChClosed {
 			r.fenceCh = make(chan struct{})
 			r.fenceChClosed = false
@@ -184,6 +208,11 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 		r.fenced.Store(false)
 		term := r.term.Load()
 		r.unfenceMu.Unlock()
+
+		if newTerm > 0 && newTerm != prevTerm {
+			r.broadcastCommitWaiters()
+			r.broadcastApplyWaiters()
+		}
 
 		sim.BuggifyYield("shard.unfence.before_primary")
 		r.markDirty()
@@ -244,6 +273,7 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 			continue
 		}
 
+		prevTerm := r.term.Load()
 		// Stage checks fenced first.  set replicaOnly before clearing fenced
 		// so a follower cannot accept a primary write.
 		r.replicaOnly.Store(true)
@@ -254,6 +284,11 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 		r.fenced.Store(false)
 		term := r.term.Load()
 		r.unfenceMu.Unlock()
+
+		if newTerm > 0 && newTerm != prevTerm {
+			r.broadcastCommitWaiters()
+			r.broadcastApplyWaiters()
+		}
 
 		r.assertLSNOrder()
 		sim.BuggifyYield("shard.unfence.before_follower")

@@ -589,11 +589,12 @@ func (r *Runtime) VisibilityMode() VisibilityMode { return r.visibilityMode }
 // Term returns the current replication term.
 func (r *Runtime) Term() uint64 { return r.term.Load() }
 
-// SetTerm updates the shard's current replication term and wakes commit waiters
-// so term-bound waits observe the transition promptly.
+// SetTerm updates the shard's current replication term and wakes commit and
+// apply waiters so term-bound waits observe the transition promptly.
 func (r *Runtime) SetTerm(term uint64) {
 	if r.term.Swap(term) != term {
 		r.broadcastCommitWaiters()
+		r.broadcastApplyWaiters()
 	}
 }
 

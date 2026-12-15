@@ -101,3 +101,37 @@ func TestRuntimeFinishOwnedPayloadNoCopy(t *testing.T) {
 	require.Equal(t, raw, sent)
 	require.NotSame(t, &raw[0], &sent[0], "Finish must copy a payload that the Stage caller keeps")
 }
+
+// a follower decodes each run payload in Admit before the WAL append and
+// again when it applies the record.  a third decode in Add costs the
+// follower allocations on every replicated record.
+func TestListStagingAddDoesNotValidate(t *testing.T) {
+	var calls int
+	ls := NewListStaging(ListStagingConfig{
+		Validate: func(p []byte) error {
+			calls++
+			if len(p) == 0 || p[0] == '!' {
+				return errListTestMalformed
+			}
+			return nil
+		},
+	})
+	payload := []byte("ok")
+	ok, err := ls.Admit([]AdmitItem{{
+		Kind:    AdmitEngineRecord,
+		LSN:     1,
+		Payload: payload,
+	}})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, ls.Add(1, payload))
+	require.Equal(t, 1, calls, "Validate ran outside Admit")
+
+	ok, err = ls.Admit([]AdmitItem{{
+		Kind:    AdmitEngineRecord,
+		LSN:     2,
+		Payload: []byte("!bad"),
+	}})
+	require.ErrorIs(t, err, errListTestMalformed)
+	require.False(t, ok)
+}
