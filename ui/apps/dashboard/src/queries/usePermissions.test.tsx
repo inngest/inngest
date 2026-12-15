@@ -16,7 +16,8 @@ const mocks = vi.hoisted(() => ({
   ready: true,
   loading: false,
   routeId: '/_authed/env/$envSlug/manage/$ingestKeys',
-  error: false,
+  error: false as boolean | object,
+  refresh: vi.fn(),
   query: vi.fn(),
 }));
 vi.mock('@tanstack/react-router', () => ({
@@ -46,6 +47,7 @@ vi.mock('urql', () => ({
             },
         error: mocks.error,
       },
+      mocks.refresh,
     ];
   },
 }));
@@ -53,6 +55,7 @@ vi.mock('urql', () => ({
 beforeEach(() => {
   mocks.enabled = true;
   mocks.ready = true;
+  mocks.refresh.mockClear();
   mocks.routeId = '/_authed/env/$envSlug/manage/$ingestKeys';
   mocks.loading = false;
   mocks.error = false;
@@ -241,6 +244,60 @@ it('stops a stuck check without exposing the page or granting actions', () => {
   mocks.enabled = false;
   rerender(<KeysPage />);
   expect(screen.getByText(/keys list/)).toBeTruthy();
+});
+
+it('retries a timed out check on focus and uses the new grants', () => {
+  vi.useFakeTimers();
+  mocks.loading = true;
+  const { rerender } = render(<KeysPage />);
+  act(() => {
+    vi.advanceTimersByTime(10_000);
+  });
+  act(() => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(mocks.query).toHaveBeenLastCalledWith(
+    expect.objectContaining({ pause: false }),
+  );
+  mocks.loading = false;
+  mocks.permissions = ['event_keys:read:list'];
+  rerender(<KeysPage />);
+  expect(screen.getByText('keys list')).toBeTruthy();
+});
+
+it('keeps the page through a network error, disables writes and honors revocation', () => {
+  mocks.permissions = ['event_keys:read:list', 'billing:write:manage'];
+  const { rerender } = render(<KeysPage />);
+  expect(screen.getByText(/billing/)).toBeTruthy();
+  act(() => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(mocks.refresh).toHaveBeenCalledOnce();
+  mocks.error = { networkError: new Error('offline'), graphQLErrors: [] };
+  mocks.permissions = null;
+  rerender(<KeysPage />);
+  expect(screen.getByText('keys list')).toBeTruthy();
+  expect(screen.queryByText(/billing/)).toBeNull();
+  mocks.error = false;
+  mocks.permissions = [];
+  rerender(<KeysPage />);
+  expect(screen.queryByText('keys list')).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('admin');
+});
+
+it('discards prior access on authentication failure', () => {
+  mocks.permissions = ['event_keys:read:list'];
+  const { rerender } = render(<KeysPage />);
+  mocks.error = {
+    networkError: new Error('unauthorized'),
+    response: { status: 401 },
+    graphQLErrors: [],
+  };
+  rerender(<KeysPage />);
+  expect(screen.queryByText('keys list')).toBeNull();
+  mocks.error = { networkError: new Error('offline'), graphQLErrors: [] };
+  rerender(<KeysPage />);
+  expect(screen.queryByText('keys list')).toBeNull();
 });
 
 it('clears the timeout when permissions arrive', () => {

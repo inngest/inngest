@@ -29,6 +29,7 @@ const PermissionContext = createContext<{
 export function PermissionProvider({ children }: { children: ReactNode }) {
   const { value: enabled } = useBooleanFlag('dashboard-rbac');
   const [timedOut, setTimedOut] = useState(false);
+  const [lastReads, setLastReads] = useState<readonly string[]>();
   const pause = !enabled || timedOut;
   const [{ data, error, fetching }, refresh] = useQuery({
     query,
@@ -50,21 +51,48 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
   }, [enabled, fetching, timedOut]);
 
   useEffect(() => {
-    if (pause) return;
-    const onFocus = () => refresh({ requestPolicy: 'network-only' });
+    if (!enabled) return;
+    const onFocus = () => {
+      if (timedOut) {
+        setTimedOut(false);
+      } else if (!fetching) {
+        refresh({ requestPolicy: 'network-only' });
+      }
+    };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [pause, refresh]);
+  }, [enabled, fetching, refresh, timedOut]);
 
   const permissions = Array.isArray(data?.session?.permissions)
     ? data.session.permissions
     : undefined;
-  const failed = timedOut || Boolean(error) || (!fetching && !permissions);
+  const networkFailure =
+    error?.networkError &&
+    !error.graphQLErrors.length &&
+    (!error.response || error.response.status >= 500);
+  const transient = timedOut || Boolean(networkFailure);
+
+  // The parent remounts on identity changes. Only keep reads during an outage.
+  useEffect(() => {
+    if (!enabled) {
+      setLastReads(undefined);
+    } else if (!transient && !fetching) {
+      setLastReads(
+        error ? undefined : permissions?.filter((id) => id.includes(':read:')),
+      );
+    }
+  }, [enabled, transient, fetching, error, permissions]);
+
+  const current = transient
+    ? lastReads
+    : error
+    ? undefined
+    : permissions ?? (fetching ? lastReads : undefined);
   const access = enabled
     ? {
-        permissions: failed ? [] : permissions ?? [],
-        loading: fetching && !permissions,
-        failed,
+        permissions: current ?? [],
+        loading: !current && fetching && !timedOut,
+        failed: !current && (timedOut || !fetching),
       }
     : null;
   return (
