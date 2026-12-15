@@ -187,6 +187,30 @@ func TestPathHintPropagation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []ColumnType{ColumnTypeJSON}, trCTE.ColumnTypes)
 	})
+
+	t.Run("sessions, sessions.key, ARRAY JOIN sessions AS session, and _inngest.event.sessions hints", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT sessions, sessions.key, sessions.id, attributes['_inngest.event.sessions']
+			FROM runs
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 4)
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[0])
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[1])
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[2])
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[3])
+
+		trAJ, err := Transpile(`
+			SELECT session, session.key, session.id
+			FROM runs
+			ARRAY JOIN sessions AS session
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, trAJ.ColumnPathHints, 3)
+		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[2])
+	})
 }
 
 func TestTranspileBudgets(t *testing.T) {

@@ -304,3 +304,126 @@ func TestExecuteCancelErrorDoesNotPanic(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, called.Load())
 }
+
+func TestExecuteDecodesJSONColumns(t *testing.T) {
+	t.Run("runs wildcard decodes inputs, attributes, output, error", func(t *testing.T) {
+		tr, err := Transpile("SELECT * FROM runs", testAccountID, testEnvID)
+		require.NoError(t, err)
+
+		rows := &mockRows{
+			cols: []chdriver.ColumnType{
+				mockColumnType{name: "inputs", dbType: "Array(String)", scanType: reflect.TypeOf([]string{})},
+				mockColumnType{name: "output", dbType: "Nullable(String)", scanType: reflect.TypeOf((*string)(nil))},
+				mockColumnType{name: "error", dbType: "Nullable(String)", scanType: reflect.TypeOf((*string)(nil))},
+				mockColumnType{name: "attributes", dbType: "Map(String, String)", scanType: reflect.TypeOf(map[string]string{})},
+			},
+			rows: [][]any{
+				{
+					[]string{
+						`{"id":"01EVT1","name":"demo/run","data":{"count":42},"meta":{"sessions":{"conversation_id":"c1"}}}`,
+					},
+					ptrStr(`{"ok":true,"n":7}`),
+					ptrStr(`"boom"`),
+					map[string]string{
+						"_inngest.app.name":       "ts-express",
+						"_inngest.started_at":     "1797357063316",
+						"_inngest.event.ids":      `["01EVT1","01EVT2"]`,
+						"_inngest.event.sessions": `[{"key":"conversation_id","id":"c1"}]`,
+					},
+				},
+				{
+					[]string{`not-json`},
+					ptrStr(`null`),
+					(*string)(nil),
+					map[string]string{
+						"_inngest.event.ids": `[bad`,
+					},
+				},
+			},
+		}
+
+		conn := &mockConn{
+			queryFn: func(ctx context.Context, query string, args ...any) (chdriver.Rows, error) {
+				return rows, nil
+			},
+		}
+
+		res, err := Execute(context.Background(), conn, nil, tr)
+		require.NoError(t, err)
+		require.Len(t, res.Rows, 2)
+
+		// Row 0: inputs decoded into objects, output into map, error into unquoted string,
+		// attributes decoded for array/object JSON values while keeping strings & numeric strings intact.
+		require.Equal(t, []any{
+			map[string]any{
+				"id":   "01EVT1",
+				"name": "demo/run",
+				"data": map[string]any{"count": int64(42)},
+				"meta": map[string]any{"sessions": map[string]any{"conversation_id": "c1"}},
+			},
+		}, res.Rows[0][0])
+		require.Equal(t, map[string]any{"ok": true, "n": int64(7)}, res.Rows[0][1])
+		require.Equal(t, "boom", res.Rows[0][2])
+		require.Equal(t, map[string]any{
+			"_inngest.app.name":       "ts-express",
+			"_inngest.started_at":     "1797357063316",
+			"_inngest.event.ids":      []any{"01EVT1", "01EVT2"},
+			"_inngest.event.sessions": []any{map[string]any{"key": "conversation_id", "id": "c1"}},
+		}, res.Rows[0][3])
+
+		// Row 1: invalid JSON falls back verbatim, JSON null decodes to nil, SQL NULL stays nil.
+		require.Equal(t, []any{"not-json"}, res.Rows[1][0])
+		require.Nil(t, res.Rows[1][1])
+		require.Nil(t, res.Rows[1][2])
+		require.Equal(t, map[string]any{"_inngest.event.ids": "[bad"}, res.Rows[1][3])
+
+		// Column types preserved as JSON.
+		require.Equal(t, ColumnTypeJSON, res.Columns[0].Type)
+		require.Equal(t, ColumnTypeJSON, res.Columns[1].Type)
+		require.Equal(t, ColumnTypeJSON, res.Columns[2].Type)
+		require.Equal(t, ColumnTypeJSON, res.Columns[3].Type)
+	})
+
+	t.Run("explicit projections, ARRAY JOIN inputs, and subscripted attributes decode", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT inp, inputs[1] AS first_in, attributes['_inngest.event.ids'] AS ev_ids, attributes['_inngest.app.name'] AS app
+			FROM runs
+			ARRAY JOIN inputs AS inp
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+
+		rows := &mockRows{
+			cols: []chdriver.ColumnType{
+				mockColumnType{name: "inp", dbType: "String", scanType: reflect.TypeOf("")},
+				mockColumnType{name: "first_in", dbType: "String", scanType: reflect.TypeOf("")},
+				mockColumnType{name: "ev_ids", dbType: "String", scanType: reflect.TypeOf("")},
+				mockColumnType{name: "app", dbType: "String", scanType: reflect.TypeOf("")},
+			},
+			rows: [][]any{
+				{
+					`{"id":"01EVT1"}`,
+					`{"id":"01EVT1"}`,
+					`["01EVT1"]`,
+					`ts-express`,
+				},
+			},
+		}
+
+		conn := &mockConn{
+			queryFn: func(ctx context.Context, query string, args ...any) (chdriver.Rows, error) {
+				return rows, nil
+			},
+		}
+
+		res, err := Execute(context.Background(), conn, nil, tr)
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{"id": "01EVT1"}, res.Rows[0][0])
+		require.Equal(t, map[string]any{"id": "01EVT1"}, res.Rows[0][1])
+		require.Equal(t, []any{"01EVT1"}, res.Rows[0][2])
+		require.Equal(t, "ts-express", res.Rows[0][3])
+		require.Equal(t, ColumnTypeJSON, res.Columns[0].Type)
+		require.Equal(t, ColumnTypeJSON, res.Columns[1].Type)
+	})
+}
+
+func ptrStr(s string) *string { return &s }

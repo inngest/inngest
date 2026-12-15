@@ -63,13 +63,14 @@ func AttributesToMap(raw json.RawMessage, appName, functionSlug string) (map[str
 }
 
 // NullableJSONString converts a raw JSON payload (input, output, or error) into
-// a *string suitable for ClickHouse Nullable(String) columns. Nil, empty,
-// whitespace-only, or JSON null payloads return nil; any other payload is stored
+// a *string suitable for ClickHouse Nullable(String) columns. Nil, empty, or
+// whitespace-only payloads return nil; any other payload (including explicit
+// JSON "null", such as a step returning undefined via {"data":null}) is stored
 // verbatim (trimmed) without re-encoding so writes stay fast and dotted keys or
 // arbitrary payloads pass through untouched.
 func NullableJSONString(raw json.RawMessage) *string {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 {
 		return nil
 	}
 	s := string(trimmed)

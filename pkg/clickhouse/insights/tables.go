@@ -12,10 +12,31 @@ const (
 	TableEvents             = "events"
 )
 
+type jsonDecodeKind uint8
+
+const (
+	jsonDecodeNone jsonDecodeKind = iota
+	// jsonDecodeValue decodes a String/Nullable(String) holding any JSON value
+	// (events.data, runs/steps/step_attempts output & error, unnested inputs).
+	jsonDecodeValue
+	// jsonDecodeStringArray decodes each String element of an Array(String) as
+	// JSON (runs.inputs).
+	jsonDecodeStringArray
+	// jsonDecodeAttrMap decodes Map(String, String) values that are JSON objects
+	// or arrays ({...} / [...]) while leaving plain/numeric strings untouched
+	// (*.attributes).
+	jsonDecodeAttrMap
+	// jsonDecodeObjectOrArray decodes a String holding a JSON object or array
+	// ({...} / [...]), used for subscripted attribute values like
+	// attributes['_inngest.event.ids'].
+	jsonDecodeObjectOrArray
+)
+
 type knownColumn struct {
 	colType     ColumnType
 	description string
 	pathHints   []PathHint
+	jsonDecode  jsonDecodeKind
 }
 
 func (c knownColumn) hint() ColumnHint {
@@ -52,6 +73,7 @@ var spanAttrPathHints = []PathHint{
 	hint(HintEventID, seg("_inngest.step.invoke.finish.event.id")),
 	hint(HintFunctionID, seg("_inngest.step.invoke.function.id")),
 	hint(HintEventID, seg("_inngest.event.ids"), wc),
+	hint(HintSession, seg("_inngest.event.sessions"), wc),
 	hint(HintRunID, seg("_inngest.defer.parent_run_ids"), wc),
 }
 
@@ -112,16 +134,17 @@ var logicalTables = map[string]logicalTable{
 			"app_name":              {colType: ColumnTypeString, pathHints: rootHint(HintAppID), description: "The name of the app that owns this run's function."},
 			"function_slug":         {colType: ColumnTypeString, pathHints: rootHint(HintFunctionID), description: "The slug of the function that was run."},
 			"status":                {colType: ColumnTypeString, description: "The run's current status: Queued, Running, Completed, Failed, or Cancelled."},
-			"inputs":                {colType: ColumnTypeJSON, pathHints: runInputsHints, description: "The triggering event payload(s) passed to the function."},
-			"output":                {colType: ColumnTypeJSON, description: "The run's final output (JSON), once it completes successfully."},
-			"error":                 {colType: ColumnTypeJSON, description: "The error details (JSON) if the run failed."},
-			"attributes":            {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, description: "Additional span attributes recorded about the run."},
+			"inputs":                {colType: ColumnTypeJSON, pathHints: runInputsHints, jsonDecode: jsonDecodeStringArray, description: "The triggering event payload(s) passed to the function."},
+			"output":                {colType: ColumnTypeJSON, jsonDecode: jsonDecodeValue, description: "The run's final output (JSON), once it completes successfully."},
+			"error":                 {colType: ColumnTypeJSON, jsonDecode: jsonDecodeValue, description: "The error details (JSON) if the run failed."},
+			"attributes":            {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, jsonDecode: jsonDecodeAttrMap, description: "Additional span attributes recorded about the run."},
 			"event_ids":             {colType: ColumnTypeJSON, pathHints: []PathHint{hint(HintEventID, wc)}, description: "The IDs of the event(s) that triggered this run."},
 			"is_deferred":           {colType: ColumnTypeBoolean, description: "Whether this run was deferred from another parent run."},
 			"defer_parent_fn_slug":  {colType: ColumnTypeString, pathHints: rootHint(HintFunctionID), description: "The parent function slug that deferred to this run, if any."},
 			"defer_parent_run_ids":  {colType: ColumnTypeJSON, pathHints: []PathHint{hint(HintRunID, wc)}, description: "The parent run ID(s) that deferred to this run, if any."},
 			"trace_id":              {colType: ColumnTypeString, description: "The OpenTelemetry trace ID for this run."},
-			"sessions.key":          {colType: ColumnTypeJSON, description: "Session keys associated with this run's triggering event(s)."},
+			"sessions":              {colType: ColumnTypeJSON, pathHints: []PathHint{hint(HintSession, wc)}, description: "Session (key, id) pairs associated with this run's triggering event(s)."},
+			"sessions.key":          {colType: ColumnTypeJSON, pathHints: []PathHint{hint(HintSession, wc)}, description: "Session keys associated with this run's triggering event(s)."},
 			"sessions.id":           {colType: ColumnTypeJSON, pathHints: []PathHint{hint(HintSession, wc)}, description: "Session IDs associated with this run's triggering event(s)."},
 		},
 	},
@@ -184,7 +207,7 @@ var logicalTables = map[string]logicalTable{
 			"scope_name":     {colType: ColumnTypeString, description: "The OpenTelemetry instrumentation scope name."},
 			"scope_version":  {colType: ColumnTypeString, description: "The OpenTelemetry instrumentation scope version."},
 			"service_name":   {colType: ColumnTypeString, description: "The service name that emitted this span."},
-			"attributes":     {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, description: "Span attributes as a Map(String, String)."},
+			"attributes":     {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, jsonDecode: jsonDecodeAttrMap, description: "Span attributes as a Map(String, String)."},
 		},
 	},
 	TableMetadata: {
@@ -247,7 +270,7 @@ var logicalTables = map[string]logicalTable{
 		columns: map[string]knownColumn{
 			"id":             {colType: ColumnTypeString, pathHints: rootHint(HintEventID), description: "The unique ID of the event."},
 			"name":           {colType: ColumnTypeString, description: "The event's name."},
-			"data":           {colType: ColumnTypeJSON, pathHints: eventDataHints, description: "The event's JSON data payload."},
+			"data":           {colType: ColumnTypeJSON, pathHints: eventDataHints, jsonDecode: jsonDecodeValue, description: "The event's JSON data payload."},
 			"v":              {colType: ColumnTypeString, description: "The event's schema version, if set."},
 			"ts":             {colType: ColumnTypeNumber, description: "Event timestamp in milliseconds since Unix epoch."},
 			"ts_dt":          {colType: ColumnTypeDatetime, description: "Event timestamp as DateTime64."},
@@ -297,8 +320,8 @@ func stepColumns(latestOnly bool) map[string]knownColumn {
 		"loop_index":    {colType: ColumnTypeNumber, description: "Zero-based repetition index for steps executed in a loop."},
 		"attempt":       {colType: ColumnTypeNumber, description: "Zero-based attempt number for " + scope + "."},
 		"status":        {colType: ColumnTypeString, description: "The status of " + scope + "."},
-		"output":        {colType: ColumnTypeJSON, description: "The output (JSON) of " + scope + ", once completed."},
-		"error":         {colType: ColumnTypeJSON, description: "The error details (JSON) of " + scope + ", if failed."},
-		"attributes":    {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, description: "Additional span attributes recorded for " + scope + "."},
+		"output":        {colType: ColumnTypeJSON, jsonDecode: jsonDecodeValue, description: "The output (JSON) of " + scope + ", once completed."},
+		"error":         {colType: ColumnTypeJSON, jsonDecode: jsonDecodeValue, description: "The error details (JSON) of " + scope + ", if failed."},
+		"attributes":    {colType: ColumnTypeJSON, pathHints: spanAttrPathHints, jsonDecode: jsonDecodeAttrMap, description: "Additional span attributes recorded for " + scope + "."},
 	}
 }

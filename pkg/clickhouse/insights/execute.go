@@ -3,11 +3,14 @@ package insights
 import (
 	"context"
 	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,7 +149,7 @@ func Execute(
 	defer rows.Close()
 
 	colTypes := rows.ColumnTypes()
-	columns := buildResultColumns(colTypes, tr)
+	columns, colDecoders := buildResultColumns(colTypes, tr)
 
 	var (
 		out        [][]any
@@ -173,7 +176,7 @@ func Execute(
 
 		row := make([]any, len(colTypes))
 		for i, ptr := range destPtrs {
-			val := normalizeScannedValue(ptr)
+			val := decodeCellValue(normalizeScannedValue(ptr), colDecoders[i])
 			totalBytes += estimateValueBytes(val)
 			if maxResultBytes > 0 && totalBytes > maxResultBytes {
 				triggerCancel()
@@ -206,8 +209,9 @@ func Execute(
 	}, nil
 }
 
-func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) []Column {
+func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) ([]Column, []jsonDecodeKind) {
 	columns := make([]Column, len(colTypes))
+	decoders := make([]jsonDecodeKind, len(colTypes))
 	var wildcardTbl logicalTable
 	hasWildcardTbl := false
 	if tr.wildcardTable != "" {
@@ -218,11 +222,13 @@ func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) []C
 		var (
 			pathHints []PathHint
 			declared  ColumnType
+			decoder   jsonDecodeKind
 		)
 		if hasWildcardTbl {
 			if col, ok := wildcardTbl.column(ct.Name()); ok {
 				pathHints = col.pathHints
 				declared = col.colType
+				decoder = col.jsonDecode
 			}
 		} else {
 			if i < len(tr.ColumnPathHints) {
@@ -230,6 +236,9 @@ func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) []C
 			}
 			if i < len(tr.ColumnTypes) {
 				declared = tr.ColumnTypes[i]
+			}
+			if i < len(tr.columnDecoders) {
+				decoder = tr.columnDecoders[i]
 			}
 		}
 
@@ -243,8 +252,128 @@ func buildResultColumns(colTypes []chdriver.ColumnType, tr *TranspileResult) []C
 			Type:      colType,
 			PathHints: pathHints,
 		}
+		decoders[i] = decoder
 	}
-	return columns
+	return columns, decoders
+}
+
+// decodeCellValue parses JSON-encoded ClickHouse text columns (runs.inputs
+// Array(String), *.attributes Map(String, String), and scalar JSON string
+// columns such as events.data / *.output / *.error) into structured Go values
+// so downstream UI rendering and pathHints match structured JSON.
+func decodeCellValue(val any, kind jsonDecodeKind) any {
+	if val == nil || kind == jsonDecodeNone {
+		return val
+	}
+	switch kind {
+	case jsonDecodeValue:
+		s, ok := val.(string)
+		if !ok {
+			return val
+		}
+		if parsed, ok := decodeJSONString(s); ok {
+			return parsed
+		}
+		return val
+
+	case jsonDecodeObjectOrArray:
+		s, ok := val.(string)
+		if !ok {
+			return val
+		}
+		if parsed, ok := decodeJSONObjectOrArray(s); ok {
+			return parsed
+		}
+		return val
+
+	case jsonDecodeStringArray:
+		arr, ok := val.([]any)
+		if !ok {
+			return val
+		}
+		for i, elem := range arr {
+			s, ok := elem.(string)
+			if !ok {
+				continue
+			}
+			if parsed, ok := decodeJSONString(s); ok {
+				arr[i] = parsed
+			}
+		}
+		return arr
+
+	case jsonDecodeAttrMap:
+		m, ok := val.(map[string]any)
+		if !ok {
+			return val
+		}
+		for k, elem := range m {
+			s, ok := elem.(string)
+			if !ok {
+				continue
+			}
+			if parsed, ok := decodeJSONObjectOrArray(s); ok {
+				m[k] = parsed
+			}
+		}
+		return m
+	}
+	return val
+}
+
+func decodeJSONObjectOrArray(raw string) (any, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 {
+		return nil, false
+	}
+	if !((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
+		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+		return nil, false
+	}
+	return decodeJSONString(trimmed)
+}
+
+func decodeJSONString(raw string) (any, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return normalizeJSONDecoded(parsed), true
+}
+
+func normalizeJSONDecoded(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x.String()
+	case []any:
+		for i, elem := range x {
+			x[i] = normalizeJSONDecoded(elem)
+		}
+		return x
+	case map[string]any:
+		for k, elem := range x {
+			x[k] = normalizeJSONDecoded(elem)
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 func createScanDestPtrs(colTypes []chdriver.ColumnType) []any {

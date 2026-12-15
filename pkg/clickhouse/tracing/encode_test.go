@@ -84,17 +84,19 @@ func TestAttributesToMap(t *testing.T) {
 }
 
 func TestNullableJSONString(t *testing.T) {
-	t.Run("nil empty whitespace and null", func(t *testing.T) {
-		for _, raw := range []json.RawMessage{nil, {}, []byte("  \t\n "), []byte("null")} {
+	t.Run("nil empty and whitespace", func(t *testing.T) {
+		for _, raw := range []json.RawMessage{nil, {}, []byte("  \t\n ")} {
 			require.Nil(t, NullableJSONString(raw))
 		}
 	})
 
-	t.Run("preserves valid and raw JSON strings verbatim with dots intact", func(t *testing.T) {
+	t.Run("preserves explicit JSON null and other payloads verbatim with dots intact", func(t *testing.T) {
 		cases := []struct {
 			raw  string
 			want string
 		}{
+			{`null`, `null`},
+			{`  null  `, `null`},
 			{`  {"a.b":1,"nested":{"c.d":"v"}}  `, `{"a.b":1,"nested":{"c.d":"v"}}`},
 			{`[{"name":"order/created","data":{"id":1}}]`, `[{"name":"order/created","data":{"id":1}}]`},
 			{`"hello"`, `"hello"`},
