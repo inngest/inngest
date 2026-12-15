@@ -287,7 +287,7 @@ export const RunDetailsV4 = ({
         <div className="border-muted flex flex-row items-start justify-between border-b px-4 pb-4">
           <div className="flex flex-col gap-1">
             <StatusCell status={runData.status} />
-            <p className="text-basis text-2xl font-medium">{runData.fn.name}</p>
+            <p className="text-basis text-2xl font-medium">{runData.fn?.name ?? 'Run details'}</p>
             <p className="text-subtle font-mono">{runID}</p>
           </div>
         </div>
@@ -331,7 +331,7 @@ export const RunDetailsV4 = ({
                     runID={runID}
                     trace={runData.trace as unknown as Trace}
                     orgName={orgName}
-                    functionSlug={runData.fn.slug}
+                    functionSlug={runData.fn?.slug}
                   />
                 ) : null,
               },
@@ -369,7 +369,7 @@ export const RunDetailsV4 = ({
             />
           ) : (
             <TopInfo
-              slug={runData?.fn.slug}
+              slug={runData?.fn?.slug}
               getTrigger={getTrigger}
               runID={runID}
               result={resultData}

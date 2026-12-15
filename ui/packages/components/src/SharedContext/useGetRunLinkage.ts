@@ -5,6 +5,7 @@ import { useShared } from './SharedContext';
 
 export type GetRunLinkagePayload = {
   runID: string;
+  includeFunction: boolean;
 };
 
 export type RunDeferSummary = {
@@ -12,7 +13,7 @@ export type RunDeferSummary = {
   userlandDeferID: string;
   fnSlug: string;
   status: string;
-  function: { name: string; slug: string } | null;
+  function?: { name: string; slug: string } | null;
   run: {
     id: string;
     status: string;
@@ -21,7 +22,7 @@ export type RunDeferSummary = {
 
 export type RunDeferredFromSummary = {
   runID: string;
-  function: { name: string; slug: string } | null;
+  function?: { name: string; slug: string } | null;
   run: {
     id: string;
     status: string;
@@ -53,19 +54,20 @@ export const useGetRunLinkage = ({
   enabled = true,
 }: UseGetRunLinkageOptions) => {
   const shared = useShared();
+  const includeFunction = !shared.cloud || !!shared.can?.('functions:read:get');
 
   const queryResult = useQuery({
-    queryKey: ['run-linkage', runID],
+    queryKey: ['run-linkage', runID, includeFunction],
     queryFn: useCallback(async () => {
       if (!runID || !shared.getRunLinkage) {
         return undefined;
       }
-      const result = await shared.getRunLinkage({ runID });
+      const result = await shared.getRunLinkage({ runID, includeFunction });
       if (result.error) {
         throw result.error;
       }
       return result.data;
-    }, [shared.getRunLinkage, runID]),
+    }, [shared.getRunLinkage, runID, includeFunction]),
     refetchInterval,
     enabled: enabled && Boolean(shared.getRunLinkage),
   });
