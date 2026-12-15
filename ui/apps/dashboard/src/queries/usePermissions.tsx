@@ -2,12 +2,15 @@ import {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { useQuery } from 'urql';
 
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
+import { PageLoading } from '@/components/Layout/PageLoading';
+import { permissionDenied } from './permissionErrors';
 import { graphql } from '@/gql';
 
 const PERMISSIONS_TIMEOUT_MS = 10_000;
@@ -27,7 +30,9 @@ const PermissionContext = createContext<{
 } | null>(null);
 
 export function PermissionProvider({ children }: { children: ReactNode }) {
-  const { value: enabled } = useBooleanFlag('dashboard-rbac');
+  const { value, isReady } = useBooleanFlag('dashboard-rbac');
+  const enabled = isReady && value;
+  const lastDenial = useRef(0);
   const [timedOut, setTimedOut] = useState(false);
   const [lastReads, setLastReads] = useState<readonly string[]>();
   const pause = !enabled || timedOut;
@@ -59,8 +64,18 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
         refresh({ requestPolicy: 'network-only' });
       }
     };
+    const onDenied = () => {
+      const now = Date.now();
+      if (fetching || now - lastDenial.current < PERMISSIONS_TIMEOUT_MS) return;
+      lastDenial.current = now;
+      onFocus();
+    };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    window.addEventListener(permissionDenied, onDenied);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener(permissionDenied, onDenied);
+    };
   }, [enabled, fetching, refresh, timedOut]);
 
   const permissions = Array.isArray(data?.session?.permissions)
@@ -82,6 +97,8 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
       );
     }
   }, [enabled, transient, fetching, error, permissions]);
+
+  if (!isReady) return <PageLoading />;
 
   const current = transient
     ? lastReads
@@ -116,14 +133,15 @@ export function useCanQuery(...required: string[]) {
 
 export function useCanSendEvent() {
   const can = usePermissions();
-  // The dashboard sends events with the environment's event key.
-  return can('events:write:send') && can('event_keys:read:list');
+  return can('events:write:send');
 }
 
-export function usePageAccess(required?: string) {
+export function usePageAccess(...required: string[]) {
   const access = useContext(PermissionContext);
-  if (!required || !access) return 'allowed';
+  if (!required.length || !access) return 'allowed';
   if (access.failed) return 'error';
   if (access.loading) return 'loading';
-  return access.permissions.includes(required) ? 'allowed' : 'denied';
+  return required.every((id) => access.permissions.includes(id))
+    ? 'allowed'
+    : 'denied';
 }

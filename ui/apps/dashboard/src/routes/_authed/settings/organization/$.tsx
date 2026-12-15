@@ -1,4 +1,4 @@
-import { usePermissions } from '@/queries/usePermissions';
+import { useCanQuery, usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   OrganizationProfile,
@@ -35,6 +35,7 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 
 function OrganizationSettingsPage() {
   const location = useLocation();
+  const canReadEmail = useCanQuery('accounts:read:security_email');
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||
     location.pathname === '/settings/organization/';
@@ -56,7 +57,7 @@ function OrganizationSettingsPage() {
           },
         }}
       />
-      {isBaseOrganizationPage && <SecurityEmailSettings />}
+      {isBaseOrganizationPage && canReadEmail && <SecurityEmailSettings />}
     </div>
   );
 }

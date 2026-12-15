@@ -1,5 +1,5 @@
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { showForbiddenAction } from './permissionErrors';
+import { notifyForbidden, showForbiddenAction } from './permissionErrors';
 import { useMemo } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
 
@@ -45,6 +45,7 @@ export function createInngestAPIFetch(
     if (showPermissionErrors && response.status === 403) {
       const method = init.method?.toUpperCase() ?? 'GET';
       if (method === 'GET' || method === 'HEAD') {
+        notifyForbidden();
         console.warn('Dashboard read forbidden', {
           method,
           path: url.pathname,

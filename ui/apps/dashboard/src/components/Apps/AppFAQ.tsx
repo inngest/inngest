@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 
 import { AccordionList } from '@inngest/components/AccordionCard/AccordionList';
@@ -10,6 +11,7 @@ import { ValidateModal } from './ValidateButton/ValidateModal';
 import { Image } from '@unpic/react';
 
 export default function AppFAQ() {
+  const can = usePermissions();
   const [showValidate, setShowValidate] = useState(false);
 
   return (
@@ -54,6 +56,7 @@ export default function AppFAQ() {
                 </p>
                 <Button
                   appearance="outlined"
+                  disabled={!can('apps:read:check')}
                   onClick={() => setShowValidate(true)}
                   label="Check app health"
                   size="small"

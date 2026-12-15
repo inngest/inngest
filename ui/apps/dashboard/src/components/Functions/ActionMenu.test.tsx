@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/components/FeatureFlags/hooks', () => ({
-  useBooleanFlag: () => ({ value: mocks.enabled }),
+  useBooleanFlag: () => ({ value: mocks.enabled, isReady: true }),
 }));
 vi.mock('urql', () => ({
   useQuery: () => [

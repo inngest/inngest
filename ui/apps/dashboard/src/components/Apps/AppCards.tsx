@@ -1,3 +1,4 @@
+import { useCanQuery } from '@/queries/usePermissions';
 import { useMemo, useState } from 'react';
 
 import { AppCard } from '@inngest/components/Apps/AppCard';
@@ -25,6 +26,7 @@ export default function AppCards({
   apps: FlattenedApp[];
   envSlug: string;
 }) {
+  const canReadWorkers = useCanQuery('workers:read:list');
   const getWorkerCount = useWorkersCount();
   const navigate = useNavigate();
 
@@ -79,7 +81,9 @@ export default function AppCards({
                 })}
                 app={app}
                 subtitleBadge={
-                  app.isDeployedOnInngest ? <ComputeDeploymentPill /> : undefined
+                  app.isDeployedOnInngest ? (
+                    <ComputeDeploymentPill />
+                  ) : undefined
                 }
                 pill={
                   status && !isSyncStatusHiddenOnAppCard(app.status) ? (
@@ -117,10 +121,12 @@ export default function AppCards({
                   </div>
                 }
                 workerCounter={
-                  <WorkerCounter
-                    appID={app.id}
-                    getWorkerCount={getWorkerCount}
-                  />
+                  canReadWorkers && (
+                    <WorkerCounter
+                      appID={app.id}
+                      getWorkerCount={getWorkerCount}
+                    />
+                  )
                 }
               />
               <AppCard.Footer
