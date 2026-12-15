@@ -59,6 +59,9 @@ type LoadedAuthorizationDetails = AuthorizationDetails & {
 
 type Boundary = 'single_env' | 'all_envs';
 
+// the Inngest Compute card always grants this duration
+const DEFAULT_DURATION_DAYS = 30;
+
 export const Route = createFileRoute('/_authed/oauth/device/')({
   component: DeviceAuthorizationRoute,
   validateSearch: (search: Record<string, unknown>): Search => ({
@@ -154,7 +157,7 @@ function OAuthAuthorizationForm({
   >({});
   const [boundary, setBoundary] = useState<Boundary>('single_env');
   const [workspace, setWorkspace] = useState<Option | null>(null);
-  const [durationDays, setDurationDays] = useState(30);
+  const [durationDays, setDurationDays] = useState(DEFAULT_DURATION_DAYS);
   const [sessionName, setSessionName] = useState('Inngest');
   const [loading, setLoading] = useState(
     Boolean(initialRequest && (!allowCodeEntry || initialUserCode)),
@@ -476,7 +479,8 @@ function OAuthAuthorizationForm({
               size="small"
               label="Customize permissions"
               onClick={customize}
-              disabled={submitting}
+              // customize starts the form on Production, which needs the environments
+              disabled={submitting || environmentsLoading}
             />
           </div>
           <div className="bg-canvasSubtle rounded-lg p-0.5">
@@ -573,6 +577,7 @@ function OAuthAuthorizationForm({
             onClick={() => {
               // the card hides the name, so don't submit one typed here
               setSessionName(details.default_session_name);
+              setDurationDays(DEFAULT_DURATION_DAYS);
               setCustomized(false);
             }}
             disabled={submitting}
