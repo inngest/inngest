@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"testing"
@@ -15,12 +16,15 @@ import (
 
 // a run shard loses one WAL segment file from disk while its cold files keep
 // runs from that segment.  startup must not serve the cold runs, because the
-// WAL cannot replay the history around them.  the shard must ask for a
-// snapshot.
+// WAL cannot replay the history around them.  when the first or the last
+// segment is lost, the shard must ask for a snapshot.  when a segment between
+// two others is lost, New fails with wal.ErrCorruptSegment and the shard does
+// not open.
 func TestRunWALSegmentLossNeedsCatchup(t *testing.T) {
 	cases := []struct {
-		name string
-		lost func(segs []string) string
+		name      string
+		lost      func(segs []string) string
+		openFails bool
 	}{
 		{
 			name: "first_segment",
@@ -30,6 +34,11 @@ func TestRunWALSegmentLossNeedsCatchup(t *testing.T) {
 			name: "last_segment",
 			lost: func(segs []string) string { return segs[len(segs)-1] },
 		},
+		{
+			name:      "middle_segment",
+			lost:      func(segs []string) string { return segs[len(segs)/2] },
+			openFails: true,
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,8 +47,8 @@ func TestRunWALSegmentLossNeedsCatchup(t *testing.T) {
 			clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
 			walFS := sim.NewSimFS(sim.NewRand(seed))
 			coldFS := sim.NewSimFS(sim.NewRand(seed + 1))
-			open := func(w *sim.SimFS) *Engine {
-				eng, err := New(
+			tryOpen := func(w *sim.SimFS) (*Engine, error) {
+				return New(
 					WithShardID(73),
 					WithClock(clk),
 					WithWALStore(w, wal.WithSegmentBytes(4<<10)),
@@ -47,6 +56,9 @@ func TestRunWALSegmentLossNeedsCatchup(t *testing.T) {
 					WithKeyTTL(time.Hour),
 					WithArenaBytes(4<<20),
 				)
+			}
+			open := func(w *sim.SimFS) *Engine {
+				eng, err := tryOpen(w)
 				require.NoError(t, err)
 				return eng
 			}
@@ -76,6 +88,14 @@ func TestRunWALSegmentLossNeedsCatchup(t *testing.T) {
 			lost := tc.lost(segs)
 			lostWAL := copySimFSForCutTest(t, walFS, seed+2, func(name string) bool { return name == lost })
 
+			if tc.openFails {
+				eng, err := tryOpen(lostWAL)
+				if err == nil {
+					_ = eng.Close()
+				}
+				require.True(t, errors.Is(err, wal.ErrCorruptSegment), "open after WAL segment %s was lost returned %v", lost, err)
+				return
+			}
 			reopened := open(lostWAL)
 			defer func() { _ = reopened.Close() }()
 			require.True(t, reopened.NeedsCatchup(), "the shard kept cold runs after WAL segment %s was lost", lost)

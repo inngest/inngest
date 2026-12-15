@@ -7,7 +7,6 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -116,7 +115,9 @@ func readRunSnapshotCut(fs sys.FileStore) (runSnapshotCut, error) {
 	return decodeRunSnapshotCut(buf)
 }
 
-// countColdBlockFiles returns the number of cold block files in fs.
+// countColdBlockFiles returns the number of cold block files in fs.  it counts
+// only the names that the cold store opens and wipes, so a foreign blk-*.dat
+// file does not make every install fail the run.cut block count.
 func countColdBlockFiles(fs sys.FileStore) (int, error) {
 	if fs == nil {
 		return 0, nil
@@ -127,7 +128,7 @@ func countColdBlockFiles(fs sys.FileStore) (int, error) {
 	}
 	n := 0
 	for _, name := range names {
-		if strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".dat") {
+		if cold.IsBlockFileName(name) {
 			n++
 		}
 	}
@@ -169,16 +170,19 @@ func (e *Engine) ReadRunCutChunkForPin(pinID uint64, off int64, buf []byte) (int
 
 // WriteRunCutChunk writes a chunk of run.cut during a snapshot install.
 func (e *Engine) WriteRunCutChunk(off int64, data []byte) error {
-	if off < 0 || off+int64(len(data)) > runCutFileSize {
-		return fmt.Errorf("%w: run cut chunk at %d with %d bytes", cold.ErrInvalidColdLoc, off, len(data))
-	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if err := e.checkInstallChunkWrite(); err != nil {
+		return err
+	}
 	if e.coldFS == nil {
 		return ErrColdNotConfigured
+	}
+	if off < 0 || off > runCutFileSize || int64(len(data)) > runCutFileSize-off {
+		return fmt.Errorf("%w: run cut chunk at %d with %d bytes", cold.ErrInvalidColdLoc, off, len(data))
 	}
 	if len(data) == 0 {
 		return nil
@@ -202,41 +206,78 @@ func (e *Engine) WriteRunCutChunk(off int64, data []byte) error {
 	return f.Close()
 }
 
-// FinalizeRunCut checks the CRC32C of run.cut against expectedCRC32C and makes
-// the file durable.  a file with a different checksum is deleted, so the
-// install fails at VerifyCut.
+// FinalizeRunCut checks the size, full-page CRC32C, and header encoding of
+// run.cut against expectedCRC32C and makes the file durable.  a file that fails
+// validation or durability sync is deleted, so the install fails at VerifyCut.
 func (e *Engine) FinalizeRunCut(expectedCRC32C uint32) error {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if err := e.checkInstallChunkWrite(); err != nil {
+		return err
+	}
 	if e.coldFS == nil {
 		return ErrColdNotConfigured
 	}
+	cleanupRunCut := func(origErr error) error {
+		if rmErr := e.removeRunSnapshotCut(); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(origErr, rmErr)
+		}
+		return origErr
+	}
+
 	f, err := e.coldFS.Open(runCutFileName)
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, runCutFileSize)
-	n, rErr := f.Pread(buf, 0)
-	if rErr != nil && !errors.Is(rErr, io.EOF) {
+	sz, err := f.Size()
+	if err != nil {
 		_ = f.Close()
-		return rErr
+		return err
 	}
-	if got := crc32.Checksum(buf[:n], runSnapCRC32Table); got != expectedCRC32C {
+	if sz != runCutFileSize {
 		_ = f.Close()
-		if rmErr := e.removeRunSnapshotCut(); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return rmErr
+		return cleanupRunCut(fmt.Errorf("%w: run cut file is %d bytes, want %d", cold.ErrCorruptData, sz, runCutFileSize))
+	}
+	buf := make([]byte, runCutFileSize)
+	for off := 0; off < len(buf); {
+		n, rErr := f.Pread(buf[off:], int64(off))
+		off += n
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				if off == len(buf) {
+					break
+				}
+				_ = f.Close()
+				return cleanupRunCut(io.ErrUnexpectedEOF)
+			}
+			_ = f.Close()
+			return rErr
 		}
-		return fmt.Errorf("%w: run cut checksum 0x%08x != expected 0x%08x", cold.ErrCorruptData, got, expectedCRC32C)
+		if n == 0 && off < len(buf) {
+			_ = f.Close()
+			return cleanupRunCut(io.ErrUnexpectedEOF)
+		}
+	}
+	if got := crc32.Checksum(buf, runSnapCRC32Table); got != expectedCRC32C {
+		_ = f.Close()
+		return cleanupRunCut(fmt.Errorf("%w: run cut checksum 0x%08x != expected 0x%08x", cold.ErrCorruptData, got, expectedCRC32C))
+	}
+	if _, err := decodeRunSnapshotCut(buf); err != nil {
+		_ = f.Close()
+		return cleanupRunCut(err)
 	}
 	if err := f.Fdatasync(); err != nil {
 		_ = f.Close()
-		return err
+		return cleanupRunCut(err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return cleanupRunCut(err)
 	}
-	return e.coldFS.SyncDir()
+	if err := e.coldFS.SyncDir(); err != nil {
+		return cleanupRunCut(err)
+	}
+	return nil
 }

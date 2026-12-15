@@ -5,12 +5,18 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"math"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -422,6 +428,23 @@ func TestRunWALLossAfterInstallCutFileBoundsCap(t *testing.T) {
 			wantQuarantine: true,
 		},
 		{
+			name: "other_shard",
+			afterClose: func(coldFS *sim.SimFS) {
+				cut := encodeRunSnapshotCut(runSnapshotCut{
+					ShardID:       62,
+					SnapLSN:       5,
+					MaxFlushedLSN: 100,
+				})
+				f, err := coldFS.Open(runCutFileName)
+				require.NoError(t, err)
+				_, err = f.Pwrite(cut, 0)
+				require.NoError(t, err)
+				require.NoError(t, f.Fdatasync())
+				require.NoError(t, f.Close())
+			},
+			wantQuarantine: true,
+		},
+		{
 			name:           "valid_covers_flushes",
 			wantQuarantine: false,
 		},
@@ -528,4 +551,215 @@ func TestRunSnapshotCutCoversFlushInProgressAtPin(t *testing.T) {
 			require.NoError(t, foll.ResetFromColdSnapshot(1, snapLSN, prefixHash))
 		})
 	}
+}
+
+// shortPreadAndSyncFaultFS wraps *sim.SimFS to cap Pread chunk lengths on
+// run.cut and optionally inject Fdatasync or SyncDir errors on run.cut.
+type shortPreadAndSyncFaultFS struct {
+	*sim.SimFS
+	maxPread      int
+	failFdatasync error
+	failSyncDir   error
+	mu            sync.Mutex
+}
+
+func (fs *shortPreadAndSyncFaultFS) Open(name string) (sys.File, error) {
+	f, err := fs.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if name != runCutFileName {
+		return f, nil
+	}
+	return &shortPreadAndSyncFaultFile{File: f, parent: fs}, nil
+}
+
+func (fs *shortPreadAndSyncFaultFS) SyncDir() error {
+	fs.mu.Lock()
+	err := fs.failSyncDir
+	fs.failSyncDir = nil
+	fs.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return fs.SimFS.SyncDir()
+}
+
+type shortPreadAndSyncFaultFile struct {
+	sys.File
+	parent *shortPreadAndSyncFaultFS
+}
+
+func (f *shortPreadAndSyncFaultFile) Pread(p []byte, off int64) (int, error) {
+	f.parent.mu.Lock()
+	capN := f.parent.maxPread
+	f.parent.mu.Unlock()
+	if capN > 0 && len(p) > capN {
+		p = p[:capN]
+	}
+	return f.File.Pread(p, off)
+}
+
+func (f *shortPreadAndSyncFaultFile) Fdatasync() error {
+	f.parent.mu.Lock()
+	err := f.parent.failFdatasync
+	f.parent.failFdatasync = nil
+	f.parent.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.File.Fdatasync()
+}
+
+func TestRunSnapshotCutAbortDeletesCutAndZeroesIntent(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_950_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(7501))
+	coldFS := sim.NewSimFS(sim.NewRand(7502))
+	eng := newCutTestEngine(t, clk, 75, walFS, coldFS)
+	defer func() { _ = eng.Close() }()
+
+	_, _, _, err := eng.Fence()
+	require.NoError(t, err)
+	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	eng.WriteRunCutForTest(t, 10, 10)
+	// Simulate stale coldFlushIntentLSN remaining set before abort.
+	eng.coldFlushIntentLSN.Store(99)
+
+	hasCut, err := installmarker.HasNamed(coldFS, runCutFileName)
+	require.NoError(t, err)
+	require.True(t, hasCut, "run.cut must exist before AbortSnapshotInstall")
+
+	eng.AbortSnapshotInstall()
+
+	require.True(t, eng.NeedsCatchup())
+	require.Zero(t, eng.coldFlushIntentLSN.Load(), "AbortSnapshotInstall must zero coldFlushIntentLSN")
+	hasCut, err = installmarker.HasNamed(coldFS, runCutFileName)
+	require.NoError(t, err)
+	require.False(t, hasCut, "AbortSnapshotInstall must remove run.cut")
+	hasMarker, err := installmarker.Has(coldFS)
+	require.NoError(t, err)
+	require.True(t, hasMarker, "AbortSnapshotInstall must keep install.inprogress")
+}
+
+func TestRunSnapshotCutFinalizeShortPreadTruncatedAndCleanup(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_960_000, 0))
+
+	t.Run("offset_overflow_rejected", func(t *testing.T) {
+		eng := newCutTestEngine(t, clk, 77, sim.NewSimFS(sim.NewRand(7701)), sim.NewSimFS(sim.NewRand(7702)))
+		defer func() { _ = eng.Close() }()
+		_, _, _, err := eng.Fence()
+		require.NoError(t, err)
+		require.NoError(t, eng.WipeColdAndAuxForInstall())
+
+		err = eng.WriteRunCutChunk(math.MaxInt64, []byte("abcd"))
+		require.ErrorIs(t, err, cold.ErrInvalidColdLoc, "int64 overflow in WriteRunCutChunk must be rejected")
+		err = eng.WriteRunCutChunk(-1, []byte("a"))
+		require.ErrorIs(t, err, cold.ErrInvalidColdLoc)
+		err = eng.WriteRunCutChunk(runCutFileSize, []byte("a"))
+		require.ErrorIs(t, err, cold.ErrInvalidColdLoc)
+	})
+
+	t.Run("short_pread_succeeds_in_loop", func(t *testing.T) {
+		rawCold := sim.NewSimFS(sim.NewRand(7712))
+		faultCold := &shortPreadAndSyncFaultFS{SimFS: rawCold, maxPread: 128}
+		eng, err := New(
+			WithShardID(77),
+			WithClock(clk),
+			WithWALStore(sim.NewSimFS(sim.NewRand(7711))),
+			WithColdStore(faultCold),
+			WithKeyTTL(time.Hour),
+			WithArenaBytes(4<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		_, _, _, err = eng.Fence()
+		require.NoError(t, err)
+		require.NoError(t, eng.WipeColdAndAuxForInstall())
+
+		cut := encodeRunSnapshotCut(runSnapshotCut{ShardID: 77, SnapLSN: 5, MaxFlushedLSN: 5, BlockCount: 0})
+		require.NoError(t, eng.WriteRunCutChunk(0, cut))
+		require.NoError(t, eng.FinalizeRunCut(crc32cForTest(cut)), "FinalizeRunCut must read all 4096 bytes across short Preads")
+	})
+
+	t.Run("truncated_file_rejected_and_removed", func(t *testing.T) {
+		rawCold := sim.NewSimFS(sim.NewRand(7722))
+		eng := newCutTestEngine(t, clk, 77, sim.NewSimFS(sim.NewRand(7721)), rawCold)
+		defer func() { _ = eng.Close() }()
+		_, _, _, err := eng.Fence()
+		require.NoError(t, err)
+		require.NoError(t, eng.WipeColdAndAuxForInstall())
+
+		partial := encodeRunSnapshotCut(runSnapshotCut{ShardID: 77, SnapLSN: 5, MaxFlushedLSN: 5})[:512]
+		require.NoError(t, eng.WriteRunCutChunk(0, partial))
+		// Even if expectedCRC32C matches the truncated 512 bytes, FinalizeRunCut
+		// MUST reject non-4096 size and remove run.cut!
+		err = eng.FinalizeRunCut(crc32cForTest(partial))
+		require.ErrorIs(t, err, cold.ErrCorruptData, "truncated run.cut must fail FinalizeRunCut even with matching CRC")
+		hasCut, hErr := installmarker.HasNamed(rawCold, runCutFileName)
+		require.NoError(t, hErr)
+		require.False(t, hasCut, "truncated run.cut must be removed on rejection")
+	})
+
+	t.Run("corrupt_header_with_matching_crc_rejected_and_removed", func(t *testing.T) {
+		rawCold := sim.NewSimFS(sim.NewRand(7732))
+		eng := newCutTestEngine(t, clk, 77, sim.NewSimFS(sim.NewRand(7731)), rawCold)
+		defer func() { _ = eng.Close() }()
+		_, _, _, err := eng.Fence()
+		require.NoError(t, err)
+		require.NoError(t, eng.WipeColdAndAuxForInstall())
+
+		bad := make([]byte, runCutFileSize)
+		copy(bad[0:4], []byte("BAD!"))
+		require.NoError(t, eng.WriteRunCutChunk(0, bad))
+		err = eng.FinalizeRunCut(crc32cForTest(bad))
+		require.ErrorIs(t, err, cold.ErrCorruptData, "corrupt run.cut header must fail FinalizeRunCut")
+		hasCut, hErr := installmarker.HasNamed(rawCold, runCutFileName)
+		require.NoError(t, hErr)
+		require.False(t, hasCut, "corrupt run.cut must be removed on rejection")
+	})
+
+	t.Run("fdatasync_failure_removes_run_cut", func(t *testing.T) {
+		rawCold := sim.NewSimFS(sim.NewRand(7742))
+		faultCold := &shortPreadAndSyncFaultFS{SimFS: rawCold}
+		eng, err := New(
+			WithShardID(77),
+			WithClock(clk),
+			WithWALStore(sim.NewSimFS(sim.NewRand(7741))),
+			WithColdStore(faultCold),
+			WithKeyTTL(time.Hour),
+			WithArenaBytes(4<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+		_, _, _, err = eng.Fence()
+		require.NoError(t, err)
+		require.NoError(t, eng.WipeColdAndAuxForInstall())
+
+		cut := encodeRunSnapshotCut(runSnapshotCut{ShardID: 77, SnapLSN: 5, MaxFlushedLSN: 5})
+		require.NoError(t, eng.WriteRunCutChunk(0, cut))
+		faultCold.mu.Lock()
+		faultCold.failFdatasync = syscall.EIO
+		faultCold.mu.Unlock()
+
+		err = eng.FinalizeRunCut(crc32cForTest(cut))
+		require.ErrorIs(t, err, syscall.EIO)
+		hasCut, hErr := installmarker.HasNamed(rawCold, runCutFileName)
+		require.NoError(t, hErr)
+		require.False(t, hasCut, "run.cut must be removed when Fdatasync fails")
+	})
+}
+
+func TestRunSnapshotCutCanUnfencePrimary(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_970_000, 0))
+	eng := newCutTestEngine(t, clk, 79, sim.NewSimFS(sim.NewRand(7901)), sim.NewSimFS(sim.NewRand(7902)))
+	defer func() { _ = eng.Close() }()
+
+	adapter := &runShardAdapter{eng: eng}
+	require.NoError(t, (&runShardAdapter{}).CanUnfencePrimary(0))
+
+	eng.coldMaxFlushedLSN.Store(10)
+	require.NoError(t, adapter.CanUnfencePrimary(10))
+	require.NoError(t, adapter.CanUnfencePrimary(11))
+	err := adapter.CanUnfencePrimary(9)
+	require.ErrorIs(t, err, shard.ErrNeedsCatchup)
 }

@@ -243,9 +243,11 @@ type paddedSlabCounters struct {
 var _ [64]byte = [unsafe.Sizeof(paddedSlabCounters{})]byte{}
 
 type classPool struct {
-	mu          sync.Mutex
-	partialHead int32
-	_           [52]byte // pad to exact 64B cache-line boundary
+	mu            sync.Mutex
+	partialHead   int32
+	assignedSlabs atomic.Int32
+	hasPartial    atomic.Bool
+	_             [44]byte // pad to exact 64B cache-line boundary
 }
 
 // Compile-time assertion: classPool MUST be an exact multiple of 64 bytes.
@@ -336,8 +338,12 @@ type SlabAllocator struct {
 	releasedSlabs    int
 	overflowSlabs    int
 	maxOverflowBytes int64
-	reassignments    atomic.Int64
-	corruptSlabs     atomic.Int64
+	reassignments          atomic.Int64
+	corruptSlabs           atomic.Int64
+	freeSlabsAtomic        atomic.Int32
+	overflowSlabsAtomic    atomic.Int32
+	maxOverflowBytesAtomic atomic.Int64
+	exhaustedClassMask     atomic.Uint32
 
 	classes     [NumSizeClasses]classPool
 	localCaches [numCachedClasses][numLocalCaches]localClassCache
@@ -450,6 +456,8 @@ func NewSlabAllocatorWithConfig(cfg SlabConfig) (*SlabAllocator, error) {
 		freeSlabCount:    numSlabs,
 		maxOverflowBytes: maxOverflowBytes,
 	}
+	sa.freeSlabsAtomic.Store(int32(numSlabs))
+	sa.maxOverflowBytesAtomic.Store(maxOverflowBytes)
 	for i := range sa.classes {
 		sa.classes[i].partialHead = slabListNil
 	}
@@ -465,6 +473,13 @@ func (s *SlabAllocator) SetMaxOverflowBytes(maxBytes int64) {
 	}
 	s.centralMu.Lock()
 	s.maxOverflowBytes = maxBytes
+	s.maxOverflowBytesAtomic.Store(maxBytes)
+	if s.freeSlabCount > 0 && (maxBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= maxBytes) {
+		const overflowMask = uint32(((1 << NumSizeClasses) - 1) &^ ((1 << numCachedClasses) - 1))
+		if s.exhaustedClassMask.Load()&overflowMask != 0 {
+			s.exhaustedClassMask.And(^overflowMask)
+		}
+	}
 	s.centralMu.Unlock()
 }
 
@@ -615,6 +630,82 @@ func (s *SlabAllocator) ArenaBytes() int64 {
 	return int64(s.numSlabs) * SlabSize
 }
 
+// FreeSlabs returns a lock-free snapshot of completely free 4 MB slabs ready
+// for immediate assignment to any eligible size class.
+func (s *SlabAllocator) FreeSlabs() int {
+	return int(s.freeSlabsAtomic.Load())
+}
+
+// ExhaustedClassMask returns a lock-free bitmask of size classes [0..5] that
+// recently returned ErrOutOfMemory and still lack a free chunk or slab.
+func (s *SlabAllocator) ExhaustedClassMask() uint32 {
+	return s.exhaustedClassMask.Load()
+}
+
+// ClassNeedsFlush reports (lock-free) whether size class c currently cannot
+// allocate a chunk without flushing hot runs to free a slab or chunk.
+func (s *SlabAllocator) ClassNeedsFlush(class int) bool {
+	if class < 0 || class >= NumSizeClasses {
+		return false
+	}
+	bit := uint32(1) << uint(class)
+	canPopFree := s.freeSlabsAtomic.Load() > 0
+	if canPopFree && class >= numCachedClasses {
+		maxOv := s.maxOverflowBytesAtomic.Load()
+		if maxOv > 0 && int64(s.overflowSlabsAtomic.Load()+1)*int64(SlabSize) > maxOv {
+			canPopFree = false
+		}
+	}
+	hasCapacity := canPopFree || s.classes[class].hasPartial.Load()
+	if !hasCapacity && class < numCachedClasses {
+		for shard := range s.localCaches[class] {
+			if s.localCaches[class][shard].count.Load() > 0 {
+				hasCapacity = true
+				break
+			}
+		}
+	}
+	if hasCapacity {
+		// Self-heal any stale OOM bit left behind by an unlocked Or race or a
+		// local-cache Free that did not spill back to central.
+		if s.exhaustedClassMask.Load()&bit != 0 {
+			s.exhaustedClassMask.And(^bit)
+		}
+		return false
+	}
+	return true
+}
+
+// HasExhaustedClass reports (lock-free) whether any size class recently hit
+// ErrOutOfMemory without recovering or any active class has filled all of its
+// assigned slabs with no free slab available to grow into.
+func (s *SlabAllocator) HasExhaustedClass() bool {
+	mask := s.exhaustedClassMask.Load()
+	for class := 0; class < NumSizeClasses; class++ {
+		if mask&(uint32(1)<<uint(class)) != 0 || s.classes[class].assignedSlabs.Load() > 0 {
+			if s.ClassNeedsFlush(class) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NeedsPressureFlush reports (lock-free) whether total slab utilization exceeds
+// highWaterMark or any size class is exhausted and requires slab reclamation.
+func (s *SlabAllocator) NeedsPressureFlush(highWaterMark float64) bool {
+	if s.HasExhaustedClass() {
+		return true
+	}
+	if highWaterMark > 0 {
+		threshold := int64(float64(s.ArenaBytes()) * highWaterMark)
+		if s.AllocatedBytes() > threshold {
+			return true
+		}
+	}
+	return false
+}
+
 // Stats returns a non-destructive snapshot of arena utilization without
 // draining per-class local caches.
 func (s *SlabAllocator) Stats() SlabStats {
@@ -733,6 +824,9 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 				n, err = s.popBatchFromCentral(class, batch[:])
 			}
 			if err != nil {
+				if errors.Is(err, ErrOutOfMemory) {
+					s.exhaustedClassMask.Or(uint32(1) << uint(class))
+				}
 				return InvalidHandle, nil, err
 			}
 			item = batch[0]
@@ -748,6 +842,9 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 			_, err = s.popBatchFromCentral(class, one[:])
 		}
 		if err != nil {
+			if errors.Is(err, ErrOutOfMemory) {
+				s.exhaustedClassMask.Or(uint32(1) << uint(class))
+			}
 			return InvalidHandle, nil, err
 		}
 		item = one[0]
@@ -790,6 +887,10 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 	c := &s.counters[hint&lifecycleStripeMask]
 	c.chunks.Add(1)
 	c.bytes.Add(int64(chunkSize))
+
+	if bit := uint32(1) << uint(class); s.exhaustedClassMask.Load()&bit != 0 {
+		s.exhaustedClassMask.And(^bit)
+	}
 
 	return encodeHandle(class, item.slabIdx, item.chunkIdx, gen), chunk, nil
 }
@@ -1060,6 +1161,7 @@ func (s *SlabAllocator) quarantineSlabLocked(cp *classPool, slabIdx int32) {
 	sd.freeHead = freeListNil
 	if !sd.quarantined.Swap(true) {
 		s.corruptSlabs.Add(1)
+		cp.assignedSlabs.Add(-1)
 	}
 }
 
@@ -1104,6 +1206,8 @@ func (s *SlabAllocator) popBatchFromCentral(class int, dst []cachedChunk) (int, 
 		sd.inPartial = true
 		sd.class.Store(int32(class))
 		cp.partialHead = slabIdx
+		cp.hasPartial.Store(true)
+		cp.assignedSlabs.Add(1)
 	}
 
 	sd := &s.slabs[slabIdx]
@@ -1218,6 +1322,7 @@ func (s *SlabAllocator) returnBatchToCentral(class int, items []cachedChunk, ens
 
 	cp := &s.classes[class]
 	cp.mu.Lock()
+	returnedToPartial := false
 	for _, item := range items {
 		slabIdx := int32(item.slabIdx)
 		sd := &s.slabs[slabIdx]
@@ -1245,12 +1350,21 @@ func (s *SlabAllocator) returnBatchToCentral(class int, items []cachedChunk, ens
 			sd.freeHead = freeListNil
 			sd.lastClass = int8(class)
 			sd.class.Store(-1)
+			cp.assignedSlabs.Add(-1)
 			emptied = append(emptied, emptiedSlab{slabIdx: slabIdx, oldBump: oldBump})
-		} else if !sd.inPartial {
-			s.linkPartialLocked(cp, slabIdx)
+		} else {
+			if !sd.inPartial {
+				s.linkPartialLocked(cp, slabIdx)
+			}
+			returnedToPartial = true
 		}
 	}
 	cp.mu.Unlock()
+	if returnedToPartial {
+		if bit := uint32(1) << uint(class); s.exhaustedClassMask.Load()&bit != 0 {
+			s.exhaustedClassMask.And(^bit)
+		}
+	}
 
 	for _, es := range emptied {
 		sd := &s.slabs[es.slabIdx]
@@ -1305,6 +1419,7 @@ func (s *SlabAllocator) unlinkFreeSlabLocked(idx int32) {
 	sd.prevSlab = slabListNil
 	sd.nextSlab = slabListNil
 	s.freeSlabCount--
+	s.freeSlabsAtomic.Store(int32(s.freeSlabCount))
 }
 
 func (s *SlabAllocator) pushFreeSlabHeadLocked(idx int32) {
@@ -1318,6 +1433,7 @@ func (s *SlabAllocator) pushFreeSlabHeadLocked(idx int32) {
 	}
 	s.freeSlabHead = idx
 	s.freeSlabCount++
+	s.freeSlabsAtomic.Store(int32(s.freeSlabCount))
 }
 
 func (s *SlabAllocator) pushFreeSlabTailLocked(idx int32) {
@@ -1331,6 +1447,7 @@ func (s *SlabAllocator) pushFreeSlabTailLocked(idx int32) {
 	}
 	s.freeSlabTail = idx
 	s.freeSlabCount++
+	s.freeSlabsAtomic.Store(int32(s.freeSlabCount))
 }
 
 func (s *SlabAllocator) popFreeSlab(class int) (int32, bool) {
@@ -1354,6 +1471,7 @@ func (s *SlabAllocator) popFreeSlab(class int) (int32, bool) {
 	}
 	if class >= numCachedClasses {
 		s.overflowSlabs++
+		s.overflowSlabsAtomic.Store(int32(s.overflowSlabs))
 	}
 	return idx, true
 }
@@ -1362,8 +1480,16 @@ func (s *SlabAllocator) pushFreeSlab(idx int32, fromClass int) {
 	s.centralMu.Lock()
 	if fromClass >= numCachedClasses && s.overflowSlabs > 0 {
 		s.overflowSlabs--
+		s.overflowSlabsAtomic.Store(int32(s.overflowSlabs))
 	}
 	s.pushFreeSlabHeadLocked(idx)
+	clearMask := uint32((1 << numCachedClasses) - 1)
+	if s.maxOverflowBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= s.maxOverflowBytes {
+		clearMask = uint32((1 << NumSizeClasses) - 1)
+	}
+	if s.exhaustedClassMask.Load()&clearMask != 0 {
+		s.exhaustedClassMask.And(^clearMask)
+	}
 	s.centralMu.Unlock()
 }
 
@@ -1375,6 +1501,7 @@ func (s *SlabAllocator) linkPartialLocked(cp *classPool, idx int32) {
 		s.slabs[cp.partialHead].prevSlab = idx
 	}
 	cp.partialHead = idx
+	cp.hasPartial.Store(true)
 	sd.inPartial = true
 }
 
@@ -1384,6 +1511,7 @@ func (s *SlabAllocator) unlinkPartialLocked(cp *classPool, idx int32) {
 		s.slabs[sd.prevSlab].nextSlab = sd.nextSlab
 	} else {
 		cp.partialHead = sd.nextSlab
+		cp.hasPartial.Store(cp.partialHead != slabListNil)
 	}
 	if sd.nextSlab != slabListNil {
 		s.slabs[sd.nextSlab].prevSlab = sd.prevSlab

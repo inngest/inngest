@@ -870,11 +870,11 @@ func (e *Engine) waitFlushEpochCtx(ctx context.Context, epoch uint64) error {
 		defer close(stop)
 	}
 	e.flushMu.Lock()
-	for e.flushEpoch.Load() == epoch && !e.closed.Load() && (ctx == nil || ctx.Err() == nil) {
+	for e.flushEpoch.Load() == epoch && !e.isClosing() && (ctx == nil || ctx.Err() == nil) {
 		e.flushCond.Wait()
 	}
 	e.flushMu.Unlock()
-	if e.closed.Load() {
+	if e.isClosing() {
 		return ErrEngineClosed
 	}
 	if ctx != nil {
@@ -929,6 +929,9 @@ func (e *Engine) flushRunWithOpts(
 	minAgeSec uint32,
 ) (bool, error) {
 	for {
+		if e.isClosing() {
+			return false, ErrEngineClosed
+		}
 		if e.persistencePaused() || e.isRunInApplyingBatch(runID) {
 			return false, nil
 		}
@@ -1183,6 +1186,25 @@ func (e *Engine) flushRunsBatch(
 	minAgeSec uint32,
 	stopUnderBytes int64,
 ) (int, error) {
+	var stopFn func() bool
+	if stopUnderBytes > 0 {
+		stopFn = func() bool {
+			return e.alloc.AllocatedBytes() <= stopUnderBytes
+		}
+	}
+	return e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn)
+}
+
+func (e *Engine) flushRunsBatchWithStop(
+	candidates []ulid.ULID,
+	checkAge bool,
+	minAgeSec uint32,
+	drainLocalCaches bool,
+	stopFn func() bool,
+) (int, error) {
+	if e.isClosing() {
+		return 0, ErrEngineClosed
+	}
 	if e.persistencePaused() {
 		return 0, nil
 	}
@@ -1296,11 +1318,18 @@ func (e *Engine) flushRunsBatch(
 		if cErr := commitRange(batch, locs); cErr != nil {
 			return cErr
 		}
+		if drainLocalCaches {
+			e.alloc.DrainLocalCaches()
+		}
 		return writeErr
 	}
 
 	for i := 0; i < len(candidates); i++ {
-		if stopUnderBytes > 0 && len(batch) == 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
+		if e.isClosing() {
+			_ = flushChunk()
+			return flushed, ErrEngineClosed
+		}
+		if stopFn != nil && len(batch) == 0 && stopFn() {
 			break
 		}
 
@@ -1410,7 +1439,7 @@ func (e *Engine) flushRunsBatch(
 			if err := flushChunk(); err != nil {
 				return flushed, err
 			}
-			if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
+			if stopFn != nil && stopFn() {
 				break
 			}
 		}
@@ -1420,10 +1449,13 @@ func (e *Engine) flushRunsBatch(
 		return flushed, err
 	}
 	for _, runID := range deltaRuns {
+		if e.isClosing() {
+			return flushed, ErrEngineClosed
+		}
 		if e.isRunInApplyingBatch(runID) {
 			continue
 		}
-		if stopUnderBytes > 0 && e.alloc.AllocatedBytes() <= stopUnderBytes {
+		if stopFn != nil && stopFn() {
 			break
 		}
 		didFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
@@ -1435,6 +1467,9 @@ func (e *Engine) flushRunsBatch(
 		}
 		if didFlush {
 			flushed++
+			if drainLocalCaches {
+				e.alloc.DrainLocalCaches()
+			}
 		}
 	}
 	return flushed, nil
@@ -1445,7 +1480,7 @@ func (e *Engine) flushRunsBatch(
 func (e *Engine) FlushAgedRuns() (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.isClosing() {
 		return 0, ErrEngineClosed
 	}
 	if e.cold == nil || e.persistencePaused() {
@@ -1482,20 +1517,79 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 	return e.flushRunsBatch(candidates, true, e.flushAgeSec, 0)
 }
 
+// hotRunClassMaskLocked returns a bitmask of slab size classes [0..5] directly
+// referenced by a live hot or cold-with-hot-delta run's head chunk and header
+// handles so FlushForPressure can prioritize runs holding exhausted classes.
+func (e *Engine) hotRunClassMaskLocked(ent *RunIndexEntry, hint uint32) uint32 {
+	var mask uint32
+	if c := SlabHandle(ent.HotHandle()).Class(); c >= 0 {
+		mask |= uint32(1) << uint(c)
+	}
+	headChunk := e.slotHeadChunkLocked(ent, hint)
+	if headChunk == nil {
+		return mask
+	}
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		return mask
+	}
+	for _, h := range [11]SlabHandle{
+		hdr.MetaAuxHandle,
+		hdr.EventsHandle,
+		hdr.StepInputsHandle,
+		hdr.StepHeadHandle,
+		hdr.StepTailHandle,
+		hdr.StepDirHandle,
+		hdr.StackHeadHandle,
+		hdr.StackTailHandle,
+		hdr.PendingHandle,
+		hdr.DefersHandle,
+		hdr.InboxHandle,
+	} {
+		if c := h.Class(); c >= 0 {
+			mask |= uint32(1) << uint(c)
+		}
+	}
+	if int(hdr.StateSize) >= SizeClasses[numCachedClasses] || int(hdr.EventSize) >= SizeClasses[numCachedClasses] {
+		mask |= uint32(1) << uint(numCachedClasses)
+	}
+	return mask
+}
+
 // FlushForPressure flushes oldest hot/delta runs to cold while allocated slab
-// DRAM exceeds highWaterMark * ArenaBytes.
+// DRAM exceeds highWaterMark * ArenaBytes or while any slab size class is
+// exhausted (even when total arena utilization is below highWaterMark).
 func (e *Engine) FlushForPressure() (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.isClosing() {
 		return 0, ErrEngineClosed
 	}
 	if e.cold == nil || e.persistencePaused() {
 		return 0, nil
 	}
 	threshold := int64(float64(e.alloc.ArenaBytes()) * e.highWaterMark)
-	if e.alloc.AllocatedBytes() <= threshold {
+	overBytes := e.alloc.AllocatedBytes() > threshold
+	classExhausted := e.alloc.HasExhaustedClass()
+	if !overBytes && !classExhausted {
 		return 0, nil
+	}
+	if classExhausted {
+		e.alloc.DrainLocalCaches()
+		overBytes = e.alloc.AllocatedBytes() > threshold
+		classExhausted = e.alloc.HasExhaustedClass()
+		if !overBytes && !classExhausted {
+			return 0, nil
+		}
+	}
+
+	targetClassMask := e.alloc.ExhaustedClassMask()
+	if classExhausted {
+		for class := 0; class < NumSizeClasses; class++ {
+			if e.alloc.ClassNeedsFlush(class) {
+				targetClassMask |= uint32(1) << uint(class)
+			}
+		}
 	}
 
 	spPtr := e.index.sprigs.Load()
@@ -1507,6 +1601,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 	type hotCand struct {
 		runID        ulid.ULID
 		lastTouchSec uint32
+		matchesClass bool
 	}
 	var cands []hotCand
 	for i := range sprigs {
@@ -1519,9 +1614,14 @@ func (e *Engine) FlushForPressure() (int, error) {
 			ent := &sp.entries[slot]
 			tier := ent.TierState()
 			if tier == TierHot || tier == TierColdWithHotDelta {
+				matches := false
+				if targetClassMask != 0 {
+					matches = e.hotRunClassMaskLocked(ent, uint32(i))&targetClassMask != 0
+				}
 				cands = append(cands, hotCand{
 					runID:        ent.RunID,
 					lastTouchSec: e.slotLastTouchSecLocked(sp, slot, ent, uint32(i)),
+					matchesClass: matches,
 				})
 			}
 		}
@@ -1529,6 +1629,9 @@ func (e *Engine) FlushForPressure() (int, error) {
 	}
 
 	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].matchesClass != cands[j].matchesClass {
+			return cands[i].matchesClass
+		}
 		if cands[i].lastTouchSec != cands[j].lastTouchSec {
 			return cands[i].lastTouchSec < cands[j].lastTouchSec
 		}
@@ -1539,7 +1642,14 @@ func (e *Engine) FlushForPressure() (int, error) {
 	for i, c := range cands {
 		ids[i] = c.runID
 	}
-	return e.flushRunsBatch(ids, false, 0, threshold)
+	stopFn := func() bool {
+		return e.alloc.AllocatedBytes() <= threshold && !e.alloc.HasExhaustedClass()
+	}
+	flushed, err := e.flushRunsBatchWithStop(ids, false, 0, classExhausted, stopFn)
+	if classExhausted && flushed > 0 {
+		e.alloc.DrainLocalCaches()
+	}
+	return flushed, err
 }
 
 // FlushForWALBudget flushes hot/delta runs with the oldest FirstUnflushedLSN to
@@ -1549,7 +1659,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 func (e *Engine) FlushForWALBudget() (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.isClosing() {
 		return 0, ErrEngineClosed
 	}
 	if !e.hasWAL() || e.cold == nil || e.walCheckpointBudget <= 0 || e.persistencePaused() {
@@ -1676,17 +1786,30 @@ func (e *Engine) maybeSealIdleColdBlock() error {
 // FlushTombstones persists all buffered cold-delete tombstones to the cold
 // store with Fdatasync and releases their WAL checkpoint pins.
 func (e *Engine) FlushTombstones() error {
+	return e.flushTombstonesContext(e.closeCtx)
+}
+
+func (e *Engine) flushTombstonesContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.isClosing() {
+		return ErrEngineClosed
+	}
 	if err := e.UnhealthyError(); err != nil {
 		return err
 	}
 	if e.rt != nil && !e.persistencePaused() && e.replayActive.Load() == 0 && e.rt.AppliedLSN() < e.rt.CommittedLSN() {
-		if err := e.rt.DrainApply(context.Background()); err != nil && !errors.Is(err, shard.ErrFenced) {
+		if err := e.rt.DrainApply(ctx); err != nil && !errors.Is(err, shard.ErrFenced) {
+			if e.isClosing() {
+				return ErrEngineClosed
+			}
 			return mapRunShardErr(err)
 		}
 	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
+	if e.isClosing() {
 		return ErrEngineClosed
 	}
 	if err := e.UnhealthyError(); err != nil {
@@ -1848,7 +1971,7 @@ func (e *Engine) tombFlushPass() {
 
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() || e.persistencePaused() || e.isFenced() || e.cold == nil || e.cold.Halted() || e.UnhealthyError() != nil {
+	if e.isClosing() || e.persistencePaused() || e.isFenced() || e.cold == nil || e.cold.Halted() || e.UnhealthyError() != nil {
 		return
 	}
 	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)

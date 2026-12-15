@@ -372,10 +372,11 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 		sp.mu.RUnlock()
 		return false, ErrFenced
 	}
+	resetGen := e.rt.ResetGen()
 	if stagedLSN := e.stagedTailLSNForRun(runID); stagedLSN > 0 {
 		sp.mu.RUnlock()
 		e.lifecycleMu.RUnlock(hint)
-		err := e.waitStagedTailLSNApplied(ctx, stagedLSN)
+		err := e.waitStagedTailLSNApplied(ctx, stagedLSN, resetGen)
 		e.lifecycleMu.RLock(hint)
 		if err != nil {
 			return true, err
@@ -396,7 +397,7 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 	if inFlight <= e.CommittedLSN() {
 		return false, nil
 	}
-	resetGen := e.rt.ResetGen()
+	resetGen = e.rt.ResetGen()
 	sp.mu.RUnlock()
 	e.lifecycleMu.RUnlock(hint)
 	err := e.waitSlotLSNCommitted(ctx, inFlight, resetGen)
@@ -863,7 +864,7 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 				// background applier retries a transient failure and sets
 				// ApplyStalled.  an error here makes cluster/follower.go request
 				// a snapshot.
-				if class, _ := classifyRunError(err); class == shard.ClassTransient {
+				if shard.ClassifyEngineOp(e.adapter, err) == shard.ClassTransient {
 					e.rt.WakeApplier()
 					return nil
 				}
@@ -881,26 +882,56 @@ func (e *Engine) FlushPendingReplicated() error {
 }
 
 // FlushPendingReplicatedContext applies the committed records in ListStaging
-// and stops when ctx is canceled.  it never raises CommittedLSN.  a follower
-// that commits its durable tip can commit records the leader never committed,
-// and a later truncate to the leader commit then fails.
+// up to the CommittedLSN seen on entry, and stops when ctx is canceled.  it
+// never raises CommittedLSN.  a follower that commits its durable tip can
+// commit records the leader never committed, and a later truncate to the
+// leader commit then fails.
 func (e *Engine) FlushPendingReplicatedContext(ctx context.Context) error {
-	if e.closed.Load() || e.rt == nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.isClosing() || e.rt == nil {
 		return ErrEngineClosed
 	}
-	if e.rt.Installing() {
-		return ErrFenced
-	}
-	if err := e.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if e.rt.AppliedLSN() < e.rt.CommittedLSN() {
-		_, _, err := e.rt.StepApplyUpTo(ctx, e.rt.CommittedLSN())
+	target := e.rt.CommittedLSN()
+	for {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		if e.isClosing() || e.rt.Closed() {
+			return ErrEngineClosed
+		}
+		if e.rt.Installing() {
+			return ErrFenced
+		}
+		if err := e.rt.UnhealthyError(); err != nil {
+			return err
+		}
+		if e.rt.NeedsCatchup() {
+			return ErrNeedCatchup
+		}
+		need := min(target, e.rt.CommittedLSN())
+		if e.rt.AppliedLSN() >= need {
+			return nil
+		}
+		progressed, _, err := e.rt.StepApplyUpTo(ctx, need)
 		if err != nil {
 			return mapRunShardErr(err)
 		}
+		if e.rt.AppliedLSN() >= need {
+			return nil
+		}
+		if !progressed {
+			if e.isClosing() || e.rt.Closed() {
+				return ErrEngineClosed
+			}
+			// an apply pause or a transient apply failure ends the pass
+			// before need.
+			if err := e.waitApplyRetry(ctx); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
 }
 
 // TruncateUnappliedSuffix appends a durable RecShardTruncate(shardID,
@@ -1069,7 +1100,48 @@ func (e *Engine) applyWALRecord(
 	return e.applyDecodedWALRecord(baseCtx, &d, coldFlushedLSN, skipTombFlush, holdLifecycle)
 }
 
+// maxApplyOOMRetries caps consecutive zero-progress ErrOutOfMemory failures on
+// the same replicated WAL LSN before follower apply fails closed and escalates
+// to NeedsCatchup instead of spinning indefinitely.
+const maxApplyOOMRetries int32 = 4
+
+func (e *Engine) recordApplyOOM(lsn uint64) int32 {
+	if e.applyOOMLSN.Swap(lsn) != lsn {
+		e.applyOOMCount.Store(1)
+		return 1
+	}
+	return e.applyOOMCount.Add(1)
+}
+
 func (e *Engine) applyDecodedWALRecord(
+	baseCtx context.Context,
+	d *decodedWALRecord,
+	coldFlushedLSN map[ulid.ULID]uint64,
+	skipTombFlush bool,
+	holdLifecycle bool,
+) error {
+	err := e.applyDecodedWALRecordInner(baseCtx, d, coldFlushedLSN, skipTombFlush, holdLifecycle)
+	if err == nil {
+		if e.applyOOMLSN.Load() != 0 {
+			e.applyOOMLSN.Store(0)
+			e.applyOOMCount.Store(0)
+		}
+		return nil
+	}
+	if errors.Is(err, ErrOutOfMemory) && !holdLifecycle && !e.inWALRecovery.Load() && d.rec.LSN > 0 {
+		attempts := e.recordApplyOOM(d.rec.LSN)
+		if attempts >= maxApplyOOMRetries {
+			return shard.WrapClass(
+				shard.ClassFatalStorage,
+				fmt.Errorf("engine: unrecoverable slab OOM applying lsn %d after %d attempts: %w: %w",
+					d.rec.LSN, attempts, ErrOutOfMemory, shard.ErrNeedsCatchup),
+			)
+		}
+	}
+	return err
+}
+
+func (e *Engine) applyDecodedWALRecordInner(
 	baseCtx context.Context,
 	d *decodedWALRecord,
 	coldFlushedLSN map[ulid.ULID]uint64,
@@ -1813,17 +1885,16 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 	return nil
 }
 
-// PinCatchupSnapshot seals the active cold block and pins all live cold block
-// files so they can be streamed cleanly without races against defragmentation
-// or jumbo recycling.
+// PinCatchupSnapshot pins a snapshot at snapLSN 0.  it contains no cold blocks.
 func (e *Engine) PinCatchupSnapshot() (*CatchupSnapshot, error) {
 	return e.PinCatchupSnapshotUpTo(0)
 }
 
-// PinCatchupSnapshotUpTo flushes eligible pending cold tombstones up to snapLSN
-// (or unfenced when snapLSN == 0), seals the active cold block, computes per-file
-// CRC32C checksums, pins all live cold block files under a unique monotonic
-// pinID, and returns a CatchupSnapshot handle for raw catchup transfer.
+// PinCatchupSnapshotUpTo flushes eligible pending cold tombstones up to snapLSN,
+// seals the active cold block, computes per-file CRC32C checksums, pins all
+// live cold block files under a unique monotonic pinID, and returns a
+// CatchupSnapshot handle for raw catchup transfer.  at snapLSN 0 it pins no
+// cold blocks, and the follower replays every record from the WAL.
 func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error) {
 	if e.closed.Load() || e.rt == nil {
 		return nil, ErrEngineClosed
@@ -1902,7 +1973,9 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 		unpinCold func()
 		err       error
 	)
-	if e.cold != nil {
+	// the state at snapLSN 0 is empty.  a block flushed after the caller chose
+	// snapLSN 0 contains runs above it, and the follower rejects the install.
+	if e.cold != nil && snapLSN > 0 {
 		blocks, unpinCold, err = e.cold.SnapshotBlocksUpTo(snapLSN)
 		if err != nil {
 			e.recordEngineOpError(err)
@@ -1932,10 +2005,14 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 	// the block set is fixed under the cold write lock before this read, and
 	// each run write raises coldFlushIntentLSN before it takes that lock.  so
 	// the bound is at or above the flushed LSN of every run in the blocks.
+	var maxFlushed uint64
+	if snapLSN > 0 {
+		maxFlushed = max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())
+	}
 	cut := encodeRunSnapshotCut(runSnapshotCut{
 		ShardID:       e.shardID,
 		SnapLSN:       snapLSN,
-		MaxFlushedLSN: max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load()),
+		MaxFlushedLSN: maxFlushed,
 		BlockCount:    uint32(len(blocks)),
 	})
 	cutChecksum := crc32.Checksum(cut, runSnapCRC32Table)
@@ -2174,6 +2251,27 @@ func (e *Engine) AbortSnapshotInstall() {
 	_ = e.rt.AbortSnapshotInstall()
 }
 
+// errRunInstallNotActive tells that a cold block chunk arrived when no snapshot
+// install is in progress.
+var errRunInstallNotActive = errors.New("engine: run snapshot install is not active")
+
+// checkInstallChunkWrite lets cold block chunks in only during a snapshot
+// install.  a latched cold read error does not stop them, because only a
+// completed install clears that error.  a halted WAL stops them, because the
+// install cannot write its reset record to the WAL.
+func (e *Engine) checkInstallChunkWrite() error {
+	if e.rt == nil || !e.rt.Installing() {
+		return errRunInstallNotActive
+	}
+	if e.rt.WALHalted() {
+		if err := e.rt.WALHaltErr(); err != nil {
+			return fmt.Errorf("%w: %w", shard.ErrWALHalted, err)
+		}
+		return shard.ErrWALHalted
+	}
+	return nil
+}
+
 // WriteColdBlockChunk writes a raw chunk of a cold block file during snapshot
 // installation.
 func (e *Engine) WriteColdBlockChunk(filename string, off int64, data []byte) error {
@@ -2182,7 +2280,7 @@ func (e *Engine) WriteColdBlockChunk(filename string, off int64, data []byte) er
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.UnhealthyError(); err != nil {
+	if err := e.checkInstallChunkWrite(); err != nil {
 		return err
 	}
 	if e.cold == nil {
@@ -2199,7 +2297,7 @@ func (e *Engine) FinalizeColdBlock(filename string) error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.UnhealthyError(); err != nil {
+	if err := e.checkInstallChunkWrite(); err != nil {
 		return err
 	}
 	if e.cold == nil {
@@ -2217,7 +2315,7 @@ func (e *Engine) FinalizeColdBlockWithChecksum(filename string, expectedCRC32C u
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.UnhealthyError(); err != nil {
+	if err := e.checkInstallChunkWrite(); err != nil {
 		return err
 	}
 	if e.cold == nil {
@@ -2299,6 +2397,8 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 
 	e.catchupColdFlushedLSN = nil
 	e.catchupColdMaxFlushedLSN = 0
+	e.applyOOMLSN.Store(0)
+	e.applyOOMCount.Store(0)
 
 	if oldAlloc != nil {
 		_ = oldAlloc.Close()
@@ -3223,6 +3323,8 @@ func (e *Engine) retainCatchupColdDedup(
 ) {
 	e.catchupColdFlushedLSN = nil
 	e.catchupColdMaxFlushedLSN = 0
+	e.applyOOMLSN.Store(0)
+	e.applyOOMCount.Store(0)
 
 	var maxFlushed uint64
 	if len(coldFlushedLSN) > 0 {

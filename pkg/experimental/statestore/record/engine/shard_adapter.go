@@ -379,8 +379,15 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 		hasColdTombs   bool
 	)
 	a.cut = runSnapshotCut{}
-	if cut, err := readRunSnapshotCut(e.coldFS); err == nil {
+	// a missing or damaged run.cut gives no bound, and cold data above the WAL
+	// quarantines the shard.  any other read error fails the open, so a
+	// transient disk error does not discard cold data that run.cut covers.
+	switch cut, err := readRunSnapshotCut(e.coldFS); {
+	case err == nil:
 		a.cut = cut
+	case errors.Is(err, errRunCutMissing), errors.Is(err, cold.ErrCorruptData):
+	default:
+		return 0, fmt.Errorf("engine: read %s: %w", runCutFileName, err)
 	}
 	if e.cold != nil {
 		var err error
@@ -459,10 +466,23 @@ func (a *runShardAdapter) MaxPersistedLSN() uint64 {
 	// quarantined.  this stays true while the RecShardReset record of that
 	// install is the reset anchor in the WAL.
 	if a.eng.inWALRecovery.Load() && a.walResetInit > 0 && a.walDurInit >= a.walResetInit && m > a.walDurInit &&
-		a.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {
+		a.cut.ShardID == a.eng.shardID && a.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {
 		return a.walDurInit
 	}
 	return m
+}
+
+// CanUnfencePrimary rejects primary unfence when cold-flushed run state is
+// ahead of walLastLSN. Purely lock-free (single atomic load) so Runtime.Unfence
+// can invoke it safely under unfenceMu.
+func (a *runShardAdapter) CanUnfencePrimary(walLastLSN uint64) error {
+	if a.eng == nil {
+		return nil
+	}
+	if coldMax := a.eng.coldMaxFlushedLSN.Load(); coldMax > walLastLSN {
+		return fmt.Errorf("engine: cold flushed lsn %d exceeds wal lsn %d: %w", coldMax, walLastLSN, shard.ErrNeedsCatchup)
+	}
+	return nil
 }
 
 func (a *runShardAdapter) BackgroundError() error {
@@ -517,8 +537,14 @@ func (a *runShardAdapter) AbortSnapshotInstall() error {
 	}
 	e.releaseAllSnapshotPins()
 	e.coldMaxFlushedLSN.Store(0)
+	e.coldFlushIntentLSN.Store(0)
 	e.lifecycleMu.UnlockAll()
 
+	if err := e.removeRunSnapshotCut(); err != nil {
+		slog.Error("statestore: failed to remove run cut during aborted snapshot install",
+			"shard_id", e.shardID, "err", err)
+		return err
+	}
 	if e.cold != nil {
 		if err := e.cold.WipeForInstall(); err != nil {
 			slog.Error("statestore: failed to wipe cold store during aborted snapshot install",

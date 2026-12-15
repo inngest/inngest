@@ -1728,7 +1728,11 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if e.rt == nil {
 		return 0, nil
 	}
-	n, err := e.rt.ReclaimWALWithKeepReplay(context.Background(), keepReplayBytes)
+	ctx := e.closeCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	n, err := e.rt.ReclaimWALWithKeepReplay(ctx, keepReplayBytes)
 	return n, mapRunShardErr(err)
 }
 

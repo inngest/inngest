@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -416,7 +415,10 @@ type Engine struct {
 	alloc       *SlabAllocator
 	index       *RunIndex
 	reclaimHook ReclaimFunc
+	closing     atomic.Bool
 	closed      atomic.Bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 
 	// Cold tier and WAL configuration (WAL lifecycle is owned by rt).
 	shardID             uint32
@@ -442,9 +444,12 @@ type Engine struct {
 	mutObserver        MutationObserver
 	readCommitWaiter   ReadCommitWaiter
 	reclaimHookWithLSN ReclaimWithLSNFunc
-	applyHookMu        sync.RWMutex
-	applyHook          func(wal.Record) error
-	replayActive       atomic.Int32
+	applyHookMu                       sync.RWMutex
+	applyHook                         func(wal.Record) error
+	beforeWaitStagedTailCommitForTest atomic.Pointer[func()]
+	applyOOMLSN                       atomic.Uint64
+	applyOOMCount                     atomic.Int32
+	replayActive                      atomic.Int32
 	inWALRecovery      atomic.Bool
 	recentDelMu        sync.Mutex
 	recentDeletes      recentDeleteRing
@@ -762,10 +767,13 @@ func New(opts ...Option) (*Engine, error) {
 		return nil, err
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		clock:                  cfg.clock,
 		initCfg:                cfg,
 		alloc:                  alloc,
+		closeCtx:               closeCtx,
+		closeCancel:            closeCancel,
 		reclaimHook:            cfg.reclaimHook,
 		reclaimHookWithLSN:     cfg.reclaimHookWithLSN,
 		repHook:                cfg.repHook,
@@ -1013,10 +1021,58 @@ func (e *Engine) checkPrimaryWriteEntry(rc *replayCtx) error {
 	return nil
 }
 
+// applyRetryWait is the wait after an apply pass that made no progress.  an
+// apply pause or a transient apply failure ends without a signal to the
+// caller, so the caller checks again after this wait.
+const applyRetryWait = time.Millisecond
+
+// waitApplyRetry waits applyRetryWait or until ctx or engine shutdown ends.
+// without it a caller that waits for apply spins on the CPU for the full apply
+// pause.
+func (e *Engine) waitApplyRetry(ctx context.Context) error {
+	timer := time.NewTimer(applyRetryWait)
+	defer timer.Stop()
+	var closeDone <-chan struct{}
+	if e != nil && e.closeCtx != nil {
+		closeDone = e.closeCtx.Done()
+	}
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-closeDone:
+		return ErrEngineClosed
+	}
+}
+
+// isClosing reports whether Close or AbandonAfterCrash has started or finished.
+func (e *Engine) isClosing() bool {
+	return e.closed.Load() || e.closing.Load()
+}
+
+// signalClosing marks the engine as shutting down and cancels closeCtx + cond
+// waiters BEFORE stopMaintenance so background maintenance (e.g. FlushTombstones
+// -> DrainApply) aborts immediately instead of blocking Engine.Close.
+func (e *Engine) signalClosing() {
+	e.closing.Store(true)
+	if e.closeCancel != nil {
+		e.closeCancel()
+	}
+	e.notifySnapshotPauseChanged()
+	e.notifyFlushDone()
+	e.notifyColdDeleteDone()
+	e.notifyApplyBatchDone()
+}
+
 // waitStagedTailLSNApplied blocks until target (if still unapplied in
-// ListStaging on a primary) commits and finishes applying to DRAM.
+// ListStaging on a primary) commits and finishes applying to DRAM.  resetGen
+// is the shard.Runtime ResetGen read before target was chosen.  a truncate or
+// reset after that read returns ErrFenced, because target can then name a
+// record that only a later write commits.
 // Caller MUST NOT hold lifecycleMu or any sprig lock.
-func (e *Engine) waitStagedTailLSNApplied(ctx context.Context, target uint64) error {
+func (e *Engine) waitStagedTailLSNApplied(ctx context.Context, target, resetGen uint64) error {
+	idle := false
 	for e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&
 		e.adapter.staging.Bytes() > 0 {
 		entries := e.adapter.staging.PendingEntries()
@@ -1026,7 +1082,7 @@ func (e *Engine) waitStagedTailLSNApplied(ctx context.Context, target uint64) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.closed.Load() {
+		if e.isClosing() {
 			return ErrEngineClosed
 		}
 		if e.isWipingOrInstalling() {
@@ -1038,24 +1094,41 @@ func (e *Engine) waitStagedTailLSNApplied(ctx context.Context, target uint64) er
 		if err := e.rt.UnhealthyError(); err != nil {
 			return err
 		}
+		if e.rt.ResetGen() != resetGen {
+			return ErrFenced
+		}
+		if idle {
+			if err := e.waitApplyRetry(ctx); err != nil {
+				return err
+			}
+			idle = false
+			continue
+		}
 		if target > e.rt.CommittedLSN() {
-			if err := e.waitCommittedLSN(ctx, target); err != nil {
+			if err := e.waitSlotLSNCommitted(ctx, target, resetGen); err != nil {
 				return err
 			}
 		}
 		stepTarget := min(target, e.rt.CommittedLSN())
+		progressed := false
 		if stepTarget >= entries[0].LSN {
-			if _, _, err := e.rt.StepApplyUpTo(ctx, stepTarget); err != nil {
+			var err error
+			if progressed, _, err = e.rt.StepApplyUpToWithGen(ctx, stepTarget, resetGen); err != nil {
 				return mapRunShardErr(err)
 			}
+		}
+		if e.rt.ResetGen() != resetGen {
+			return ErrFenced
 		}
 		if e.rt.StagedLSN() < target {
 			// Tail was truncated below target while waiting.
 			return nil
 		}
-		if e.adapter.staging.Bytes() > 0 {
-			runtime.Gosched()
+		if e.rt.AppliedLSN() >= target {
+			idle = false
+			continue
 		}
+		idle = !progressed
 	}
 	return nil
 }
@@ -1097,8 +1170,10 @@ func (e *Engine) stagedTailLSNForRun(runID ulid.ULID) uint64 {
 // Fast-paths in O(1) when no staged tail remains.
 // Caller MUST NOT hold lifecycleMu or any sprig lock.
 func (e *Engine) waitStagedTailApplied(ctx context.Context) error {
+	idle := false
 	for e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&
 		e.adapter.staging.Bytes() > 0 {
+		resetGen := e.rt.ResetGen()
 		entries := e.adapter.staging.PendingEntries()
 		if len(entries) == 0 {
 			return nil
@@ -1106,7 +1181,7 @@ func (e *Engine) waitStagedTailApplied(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.closed.Load() {
+		if e.isClosing() {
 			return ErrEngineClosed
 		}
 		if e.isWipingOrInstalling() {
@@ -1118,21 +1193,41 @@ func (e *Engine) waitStagedTailApplied(ctx context.Context) error {
 		if err := e.rt.UnhealthyError(); err != nil {
 			return err
 		}
+		if e.rt.ResetGen() != resetGen {
+			return ErrFenced
+		}
+		if idle {
+			if err := e.waitApplyRetry(ctx); err != nil {
+				return err
+			}
+			idle = false
+			continue
+		}
 		target := entries[len(entries)-1].LSN
+		if fn := e.beforeWaitStagedTailCommitForTest.Load(); fn != nil && *fn != nil {
+			(*fn)()
+		}
 		if target > e.rt.CommittedLSN() {
-			if err := e.waitCommittedLSN(ctx, target); err != nil {
+			if err := e.waitSlotLSNCommitted(ctx, target, resetGen); err != nil {
 				return err
 			}
 		}
 		stepTarget := min(target, e.rt.CommittedLSN())
+		progressed := false
 		if stepTarget >= entries[0].LSN {
-			if _, _, err := e.rt.StepApplyUpTo(ctx, stepTarget); err != nil {
+			var err error
+			if progressed, _, err = e.rt.StepApplyUpToWithGen(ctx, stepTarget, resetGen); err != nil {
 				return mapRunShardErr(err)
 			}
 		}
-		if e.adapter.staging.Bytes() > 0 {
-			runtime.Gosched()
+		if e.rt.ResetGen() != resetGen {
+			return ErrFenced
 		}
+		if e.rt.AppliedLSN() >= target {
+			idle = false
+			continue
+		}
+		idle = !progressed
 	}
 	return nil
 }
@@ -1284,13 +1379,14 @@ func (e *Engine) reportMaintErr(stage string, err error) {
 }
 
 func (e *Engine) maybeKickPressureMaint() {
-	if e.maintKick == nil || e.cold == nil || e.pressureThresholdBytes <= 0 {
+	if e.maintKick == nil || e.cold == nil {
 		return
 	}
-	if e.alloc.AllocatedBytes() <= e.pressureThresholdBytes {
+	overBytes := e.pressureThresholdBytes > 0 && e.alloc.AllocatedBytes() > e.pressureThresholdBytes
+	if !overBytes && !e.alloc.HasExhaustedClass() {
 		return
 	}
-	if e.isFenced() || e.persistencePaused() || e.closed.Load() {
+	if e.isFenced() || e.persistencePaused() || e.isClosing() {
 		return
 	}
 	now := int64(e.clock.MonoNow())
@@ -1359,7 +1455,7 @@ func (e *Engine) releaseIdleSlabs() {
 
 func (e *Engine) runMaintenanceOnce() {
 	maintStopped := func() bool {
-		if e.closed.Load() || e.persistencePaused() {
+		if e.isClosing() || e.persistencePaused() {
 			return true
 		}
 		if e.maintStop == nil {
@@ -1377,9 +1473,9 @@ func (e *Engine) runMaintenanceOnce() {
 	}
 	if e.NeedsCatchup() {
 		if e.rt != nil && e.rt.HasWAL() {
-			_ = e.rt.ReclaimWAL(context.Background())
+			_ = e.rt.ReclaimWAL(e.closeCtx)
 		}
-		if !e.closed.Load() {
+		if !e.isClosing() {
 			e.releaseIdleSlabs()
 			_, _ = e.ShrinkIdleSprigs()
 		}
@@ -1475,6 +1571,7 @@ func (e *Engine) runMaintenanceOnce() {
 // shard.Runtime. Stopping maintenance before rt.Close prevents any Band 1 vs
 // RunLifecycle deadlock with maintenanceLoop calling ReclaimWAL.
 func (e *Engine) Close() error {
+	e.signalClosing()
 	e.signalColdClosing()
 	e.stopMaintenance()
 	e.notifySnapshotPauseChanged()
@@ -1490,6 +1587,7 @@ func (e *Engine) Close() error {
 // so crash-recovery tests do not leak virtual memory mappings while preserving
 // true post-crash disk state.
 func (e *Engine) AbandonAfterCrash() {
+	e.signalClosing()
 	e.signalColdClosing()
 	e.stopMaintenance()
 	e.notifySnapshotPauseChanged()

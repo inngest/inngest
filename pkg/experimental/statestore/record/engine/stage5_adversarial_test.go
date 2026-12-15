@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1298,8 +1299,25 @@ func TestStage5InstallRollbackAndVerifiedButUncommittedGuards(t *testing.T) {
 
 	// Open and verify snapshot cut directly through runShardAdapter (simulating
 	// Runtime.ResetFromSnapshot between VerifyCut and AppendShardReset).
+	// Write run.cut directly onto coldFS because this unit test invokes the
+	// internal adapter hooks without running WipeForInstall (which would wipe
+	// the local cold block).
 	manifest := shard.SnapshotCutManifest{Term: 2, SnapLSN: snapLSN, PrefixHash: 0x59859859}
-	eng.WriteRunCutForTest(t, snapLSN, snapLSN)
+	nBlocks, err := countColdBlockFiles(coldFS)
+	require.NoError(t, err)
+	cutBytes := encodeRunSnapshotCut(runSnapshotCut{
+		ShardID:       eng.shardID,
+		SnapLSN:       snapLSN,
+		MaxFlushedLSN: snapLSN,
+		BlockCount:    uint32(nBlocks),
+	})
+	cutFile, err := coldFS.Open(RunCutFileName)
+	require.NoError(t, err)
+	_, err = cutFile.Pwrite(cutBytes, 0)
+	require.NoError(t, err)
+	require.NoError(t, cutFile.Fdatasync())
+	require.NoError(t, cutFile.Close())
+	require.NoError(t, coldFS.SyncDir())
 	opened, err := eng.adapter.OpenInstalledSnapshot(ctx, manifest)
 	require.NoError(t, err)
 	covered, err := eng.adapter.VerifyCut(ctx, manifest, opened)
@@ -1396,4 +1414,299 @@ func TestStage5PinCatchupSnapshotPinsWAL(t *testing.T) {
 	snap.Unpin()
 	require.Equal(t, uint64(0), eng.Runtime().MinActivePinLSN(),
 		"Unpin must release the Runtime WAL pin")
+}
+
+// TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut checks a restart after
+// an install whose cold blocks contain runs flushed above the snapshot LSN.
+// the WAL ends at the RecShardReset record because the catchup tail has not
+// arrived.  run.cut bounds the blocks, so the restart keeps them and serves
+// the runs without a second snapshot.
+func TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
+	const (
+		shardID = 63
+		snapLSN = 1
+	)
+	seeds := []uint64{6301, 6302, 6303}
+	srcCold := writeFlushedRunsForCutTest(t, clk, shardID, seeds)
+	walFS := sim.NewSimFS(sim.NewRand(6311))
+	coldFS := sim.NewSimFS(sim.NewRand(6312))
+
+	eng := newCutTestEngine(t, clk, shardID, walFS, coldFS)
+	_, _, _, err := eng.Fence()
+	require.NoError(t, err)
+	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	copyColdBlocksForCutTest(t, srcCold, eng)
+	eng.WriteRunCutForTest(t, snapLSN, uint64(len(seeds)))
+	require.NoError(t, eng.ResetFromColdSnapshot(1, snapLSN, 0x6301))
+	require.Equal(t, uint64(snapLSN), eng.DurableLSN())
+	require.Greater(t, eng.coldMaxFlushedLSN.Load(), uint64(snapLSN))
+	eng.AbandonAfterCrash()
+	walFS.Crash(sim.PowerLossDropAll)
+	coldFS.Crash(sim.PowerLossDropAll)
+
+	re := newCutTestEngine(t, clk, shardID, walFS, coldFS)
+	defer func() { _ = re.Close() }()
+	require.False(t, re.NeedsCatchup(), "restart quarantined cold blocks inside the run.cut bound")
+	require.Equal(t, uint64(snapLSN), re.DurableLSN())
+	for _, s := range seeds {
+		ok, err := re.RecordExists(ctx, makeFenceTestRunID(s))
+		require.NoError(t, err)
+		require.True(t, ok, "run %d of the installed blocks is missing after restart", s)
+	}
+}
+
+// crashAfterColdWipeFS keeps the durable files of the WAL and cold
+// directories at the first cold directory sync after a block file is removed.
+// these are the disks that a crash right after the cold wipe leaves.
+type crashAfterColdWipeFS struct {
+	*sim.SimFS
+	walFS *sim.SimFS
+
+	mu       sync.Mutex
+	removed  bool
+	walDisk  map[string][]byte
+	coldDisk map[string][]byte
+}
+
+func (f *crashAfterColdWipeFS) Remove(name string) error {
+	err := f.SimFS.Remove(name)
+	if strings.HasPrefix(name, "blk-") {
+		f.mu.Lock()
+		f.removed = true
+		f.mu.Unlock()
+	}
+	return err
+}
+
+func (f *crashAfterColdWipeFS) SyncDir() error {
+	err := f.SimFS.SyncDir()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && f.removed && f.coldDisk == nil {
+		f.walDisk = f.walFS.DurableSnapshot()
+		f.coldDisk = f.SimFS.DurableSnapshot()
+	}
+	return err
+}
+
+func simFSFromDiskForTest(t *testing.T, disk map[string][]byte, seed uint64) *sim.SimFS {
+	t.Helper()
+	fs := sim.NewSimFS(sim.NewRand(seed))
+	for name, data := range disk {
+		if strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		f, err := fs.Open(name)
+		require.NoError(t, err)
+		_, err = f.Pwrite(data, 0)
+		require.NoError(t, err)
+		require.NoError(t, f.Fdatasync())
+		require.NoError(t, f.Close())
+	}
+	require.NoError(t, fs.SyncDir())
+	return fs
+}
+
+// TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker checks the order of
+// the quarantine at startup.  install.inprogress must be durable before the
+// cold blocks are removed.  a crash right after the wipe must restart the
+// shard in catchup, and not as an empty shard that has lost its runs.
+func TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
+	const shardID = 64
+	walFS := sim.NewSimFS(sim.NewRand(6401))
+	coldFS := sim.NewSimFS(sim.NewRand(6402))
+	eng := newCutTestEngine(t, clk, shardID, walFS, coldFS)
+	runID := makeFenceTestRunID(6401)
+	_, err := eng.CreateRecord(ctx, makeFenceTestCreateState(runID, "quarantine-run"))
+	require.NoError(t, err)
+	require.NoError(t, eng.FlushRun(runID))
+	require.NoError(t, eng.SealActiveColdBlock())
+	require.NoError(t, eng.Close())
+
+	// the WAL is lost.  startup finds cold blocks and no WAL, so it
+	// quarantines the shard.
+	lostWAL := sim.NewSimFS(sim.NewRand(6403))
+	cold := &crashAfterColdWipeFS{
+		SimFS: coldFS,
+		walFS: lostWAL,
+	}
+	q, err := New(
+		WithShardID(shardID),
+		WithClock(clk),
+		WithWALStore(lostWAL),
+		WithColdStore(cold),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(4<<20),
+	)
+	require.NoError(t, err)
+	require.True(t, q.NeedsCatchup())
+	q.AbandonAfterCrash()
+	cold.mu.Lock()
+	walDisk, coldDisk := cold.walDisk, cold.coldDisk
+	cold.mu.Unlock()
+	require.NotNil(t, coldDisk, "startup did not remove the cold blocks")
+
+	re := newCutTestEngine(t, clk, shardID, simFSFromDiskForTest(t, walDisk, 6404), simFSFromDiskForTest(t, coldDisk, 6405))
+	defer func() { _ = re.Close() }()
+	require.True(t, re.NeedsCatchup(), "restart after the cold wipe opened the shard without its runs")
+	ok, _ := re.RecordExists(ctx, runID)
+	require.False(t, ok)
+}
+
+// countingErrCtx counts ctx.Err() polls so wait loops can be tested for busy
+// spinning deterministically without depending on allocation counts or CPU
+// timing.
+type countingErrCtx struct {
+	context.Context
+	polls atomic.Int64
+}
+
+func (c *countingErrCtx) Err() error {
+	c.polls.Add(1)
+	return c.Context.Err()
+}
+
+// TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause verifies that
+// waitStagedTailApplied sleeps between idle passes via waitApplyRetry during an
+// apply pause instead of busy-spinning.
+func TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
+	ctx := context.Background()
+	m, _, tailLSN := stagedTailForApplyWaitTest(t, 9260)
+	m.eng.Runtime().PauseAndDrainApply()
+	m.eng.SetCommittedLSN(tailLSN)
+
+	baseCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	cctx := &countingErrCtx{Context: baseCtx}
+
+	err := m.eng.waitStagedTailApplied(cctx)
+	m.eng.Runtime().ResumeApply()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, cctx.polls.Load(), int64(500),
+		"waitStagedTailApplied must sleep via waitApplyRetry during an apply pause instead of spinning (polls=%d)", cctx.polls.Load())
+
+	require.NoError(t, m.eng.waitStagedTailApplied(ctx))
+	require.Equal(t, int64(0), m.eng.StagedBytes())
+}
+
+// TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause verifies that
+// FlushPendingReplicatedContext sleeps via waitApplyRetry during an apply pause
+// instead of busy-spinning on StepApplyUpTo.
+func TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_210_000, 0))
+	var recs []wal.Record
+	prim, err := New(
+		WithShardID(65),
+		WithClock(clk),
+		WithWALStore(sim.NewSimFS(sim.NewRand(6501))),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(4<<20),
+		WithMutationObserver(func(rec wal.Record, waitLocal func() error) error {
+			if err := waitLocal(); err != nil {
+				return err
+			}
+			recs = append(recs, rec)
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { _ = prim.Close() }()
+
+	id := makeFenceTestRunID(6502)
+	_, err = prim.CreateRecord(ctx, makeFenceTestCreateState(id, "flush-no-spin"))
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+
+	foll, err := New(
+		WithShardID(65),
+		WithClock(clk),
+		WithWALStore(sim.NewSimFS(sim.NewRand(6503))),
+		WithCommitTracking(true),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(4<<20),
+	)
+	require.NoError(t, err)
+	defer func() { _ = foll.Close() }()
+	_, _, _, err = foll.Fence()
+	require.NoError(t, err)
+	foll.UnfenceFollower(1)
+
+	foll.Runtime().PauseAndDrainApply()
+	require.NoError(t, foll.ApplyReplicatedWithCommit(recs, recs[0].LSN))
+
+	baseCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	cctx := &countingErrCtx{Context: baseCtx}
+
+	err = foll.FlushPendingReplicatedContext(cctx)
+	foll.Runtime().ResumeApply()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, cctx.polls.Load(), int64(500),
+		"FlushPendingReplicatedContext must sleep via waitApplyRetry during an apply pause instead of spinning (polls=%d)", cctx.polls.Load())
+
+	require.NoError(t, foll.FlushPendingReplicatedContext(ctx))
+	require.Equal(t, recs[0].LSN, foll.AppliedLSN())
+}
+
+// TestStage5InstallChunkWriteRejectsHaltedWAL verifies that cold block install
+// chunk writes/finalizations fail with shard.ErrWALHalted when the underlying
+// WAL has permanently halted, even while Installing() is true.
+func TestStage5InstallChunkWriteRejectsHaltedWAL(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_220_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(6601))
+	coldFS := sim.NewSimFS(sim.NewRand(6602))
+	eng := newCutTestEngine(t, clk, 66, walFS, coldFS)
+	defer func() { _ = eng.Close() }()
+
+	_, _, _, err := eng.Fence()
+	require.NoError(t, err)
+	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	require.True(t, eng.Runtime().Installing())
+
+	// Halt the WAL via permanent write+sync errors on a valid WAL append.
+	walFS.InjectPermanentWriteError(syscall.EIO)
+	walFS.InjectPermanentSyncError(syscall.EIO)
+	prev, _ := eng.Runtime().WAL().ShardState(66)
+	_, err = eng.Runtime().WAL().AppendTermBarrier(66, prev.LastTerm+1, prev.LastTerm, prev.DurableLSN)
+	require.Error(t, err)
+	require.True(t, eng.Runtime().WALHalted(), "expected WAL to be permanently halted")
+
+	require.ErrorIs(t, eng.WriteColdBlockChunk("blk-000001.dat", 0, []byte("x")), shard.ErrWALHalted)
+	require.ErrorIs(t, eng.FinalizeColdBlock("blk-000001.dat"), shard.ErrWALHalted)
+	require.ErrorIs(t, eng.FinalizeColdBlockWithChecksum("blk-000001.dat", 0), shard.ErrWALHalted)
+	_ = ctx
+}
+
+// TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut verifies that
+// PinCatchupSnapshotUpTo(0) records MaxFlushedLSN == 0 in run.cut even when the
+// primary has already flushed runs at higher LSNs.
+func TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_230_000, 0))
+	prim := newCutTestEngine(t, clk, 67, sim.NewSimFS(sim.NewRand(6701)), sim.NewSimFS(sim.NewRand(6702)))
+	defer func() { _ = prim.Close() }()
+
+	id := makeFenceTestRunID(6703)
+	_, err := prim.CreateRecord(ctx, makeFenceTestCreateState(id, "cut-zero"))
+	require.NoError(t, err)
+	require.NoError(t, prim.FlushRun(id))
+	require.NoError(t, prim.SealActiveColdBlock())
+	require.Greater(t, prim.coldMaxFlushedLSN.Load(), uint64(0))
+
+	snap, err := prim.PinCatchupSnapshotUpTo(0)
+	require.NoError(t, err)
+	defer snap.Unpin()
+	require.Empty(t, snap.ColdBlocks)
+
+	cut, err := decodeRunSnapshotCut(snap.Cut)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), cut.SnapLSN)
+	require.Equal(t, uint32(0), cut.BlockCount)
+	require.Equal(t, uint64(0), cut.MaxFlushedLSN, "snapLSN 0 cut must record MaxFlushedLSN=0")
 }

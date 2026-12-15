@@ -37,12 +37,9 @@ type runEngineEdit struct {
 }
 
 // runPipelineBugCfgsCoveredElsewhere lists RunPipeline Bug cfgs whose Go
-// mutant is in shard/mutant_runner_test.go.  the quarantine steps that the bug
-// reorders are in shard/runtime_recover.go, and the shard test that kills the
-// mutant stops recovery between them.
-var runPipelineBugCfgsCoveredElsewhere = map[string]string{
-	"RunPipeline_BugQuarantineSkipsMarkerFirst.cfg": "shard BugQuarantineRemovesMarkerBeforeCatchup",
-}
+// mutant is in the mutant runner of another package.  the value names that
+// mutant.
+var runPipelineBugCfgsCoveredElsewhere = map[string]string{}
 
 type runEngineGoOverlay struct {
 	Replace map[string]string `json:"Replace"`
@@ -162,8 +159,8 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 		{
 			Name:       "BugPromotedFollowerSkipsStagedTailWait",
 			File:       "engine.go",
-			Anchor:     "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n\tfor e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&\n\t\te.adapter.staging.Bytes() > 0 {",
-			Replace:    "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n\tif true {\n\t\treturn nil\n\t}\n\tfor e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&\n\t\te.adapter.staging.Bytes() > 0 {",
+			Anchor:     "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n",
+			Replace:    "func (e *Engine) waitStagedTailApplied(ctx context.Context) error {\n\tif true {\n\t\treturn nil\n\t}\n",
 			TargetTest: "^TestStage5PromotedFollowerDrainsStagedTailBeforePrimaryWrite$",
 		},
 		{
@@ -333,16 +330,42 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 		{
 			Name:       "BugRecoveryCapIgnoresCutBound",
 			File:       "shard_adapter.go",
-			Anchor:     " &&\n\t\ta.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {",
+			Anchor:     " &&\n\t\ta.cut.ShardID == a.eng.shardID && a.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {",
 			Replace:    " {",
 			TargetTest: "^TestRunWALLossAfterInstallQuarantinesColdAheadOfWAL$",
 			BugCfg:     "RunPipeline_BugRecoveryCapIgnoresCutBound.cfg",
 		},
 		{
+			Name:       "BugRecoveryNoCutCap",
+			File:       "shard_adapter.go",
+			Anchor:     "\tif a.eng.inWALRecovery.Load() && a.walResetInit > 0 && a.walDurInit >= a.walResetInit && m > a.walDurInit &&",
+			Replace:    "\tif false && a.eng.inWALRecovery.Load() && a.walResetInit > 0 && a.walDurInit >= a.walResetInit && m > a.walDurInit &&",
+			TargetTest: "^TestStage5RestartAfterFuzzyInstallKeepsColdInsideCut$",
+			BugCfg:     "RunPipeline_BugRecoveryNoCutCap.cfg",
+		},
+		{
+			Name:       "BugQuarantineWipesBeforeInstallMarker",
+			File:       "../../shard/runtime_recover.go",
+			Anchor:     "\tif hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed during quarantine\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+			Replace:    "",
+			TargetTest: "^TestStage5QuarantineCrashAfterColdWipeKeepsInstallMarker$",
+			BugCfg:     "RunPipeline_BugQuarantineSkipsMarkerFirst.cfg",
+			Also: []runEngineEdit{
+				{
+					Anchor:  "\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+					Replace: "",
+				},
+				{
+					Anchor:  "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n",
+					Replace: "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+				},
+			},
+		},
+		{
 			Name:       "BugRecoveryCapIgnoresCutSnapLSN",
 			File:       "shard_adapter.go",
-			Anchor:     "\t\ta.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {",
-			Replace:    "\t\tm <= a.cut.MaxFlushedLSN {",
+			Anchor:     "\t\ta.cut.ShardID == a.eng.shardID && a.cut.SnapLSN == a.walResetInit && m <= a.cut.MaxFlushedLSN {",
+			Replace:    "\t\ta.cut.ShardID == a.eng.shardID && m <= a.cut.MaxFlushedLSN {",
 			TargetTest: "^TestRunWALLossAfterInstallCutFileBoundsCap/other_snap_lsn$",
 		},
 		{
@@ -358,6 +381,82 @@ func TestRunEngineStage5GoMutants(t *testing.T) {
 			Anchor:     "\t\t\tadvanceAtomicMax(&e.coldFlushIntentLSN, item.flushedLSN)\n",
 			Replace:    "\t\t\t_ = item\n",
 			TargetTest: "^TestRunSnapshotCutCoversFlushInProgressAtPin/batch$",
+		},
+		{
+			Name:       "BugStagedTailLSNWaitSkipsResetGenCheck",
+			File:       "engine.go",
+			Anchor:     "\t\tif e.rt.ResetGen() != resetGen {\n\t\t\treturn ErrFenced\n\t\t}\n\t\tif idle {\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tidle = false\n\t\t\tcontinue\n\t\t}\n\t\tif target > e.rt.CommittedLSN() {\n\t\t\tif err := e.waitSlotLSNCommitted(ctx, target, resetGen); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}",
+			Replace:    "\t\tif idle {\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tidle = false\n\t\t\tcontinue\n\t\t}\n\t\tif target > e.rt.CommittedLSN() {\n\t\t\tif err := e.waitCommittedLSN(ctx, target); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}",
+			TargetTest: "^TestStagedTailWaitFailsAfterReset$",
+			Also: []runEngineEdit{
+				{
+					Anchor:  "\t\tif e.rt.ResetGen() != resetGen {\n\t\t\treturn ErrFenced\n\t\t}\n\t\tif e.rt.StagedLSN() < target {",
+					Replace: "\t\tif e.rt.StagedLSN() < target {",
+				},
+			},
+		},
+		{
+			Name:       "BugStagedTailLSNWaitSpinsOnApplyPause",
+			File:       "engine.go",
+			Anchor:     "\t\tif idle {\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tidle = false\n\t\t\tcontinue\n\t\t}\n\t\tif target > e.rt.CommittedLSN() {",
+			Replace:    "\t\t_ = idle\n\t\tif target > e.rt.CommittedLSN() {",
+			TargetTest: "^TestStagedTailWaitDoesNotSpinDuringApplyPause$",
+		},
+		{
+			Name:       "BugWaitStagedTailAppliedSpinsOnApplyPause",
+			File:       "engine.go",
+			Anchor:     "\t\tif idle {\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tidle = false\n\t\t\tcontinue\n\t\t}\n\t\ttarget := entries[len(entries)-1].LSN",
+			Replace:    "\t\t_ = idle\n\t\ttarget := entries[len(entries)-1].LSN",
+			TargetTest: "^TestStage5WaitStagedTailAppliedDoesNotSpinDuringApplyPause$",
+		},
+		{
+			Name:       "BugFlushPendingReplicatedSpinsOnApplyPause",
+			File:       "replication.go",
+			Anchor:     "\t\t\t// an apply pause or a transient apply failure ends the pass\n\t\t\t// before need.\n\t\t\tif err := e.waitApplyRetry(ctx); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
+			Replace:    "\t\t\t_ = progressed",
+			TargetTest: "^TestStage5FlushPendingReplicatedDoesNotSpinDuringApplyPause$",
+		},
+		{
+			Name:       "BugInstallChunkWriteAllowsOutsideInstall",
+			File:       "replication.go",
+			Anchor:     "\tif e.rt == nil || !e.rt.Installing() {\n\t\treturn errRunInstallNotActive\n\t}",
+			Replace:    "\tif e.rt == nil {\n\t\treturn errRunInstallNotActive\n\t}",
+			TargetTest: "^TestRunColdBlockChunkNeedsInstall$",
+		},
+		{
+			Name:       "BugInstallChunkWriteIgnoresWALHalt",
+			File:       "replication.go",
+			Anchor:     "\tif e.rt.WALHalted() {\n\t\tif err := e.rt.WALHaltErr(); err != nil {\n\t\t\treturn fmt.Errorf(\"%w: %w\", shard.ErrWALHalted, err)\n\t\t}\n\t\treturn shard.ErrWALHalted\n\t}",
+			Replace:    "\tif false && e.rt.WALHalted() {\n\t\treturn shard.ErrWALHalted\n\t}",
+			TargetTest: "^TestStage5InstallChunkWriteRejectsHaltedWAL$",
+		},
+		{
+			Name:       "BugPinSnapshotAtLSNZeroPinsColdBlocks",
+			File:       "replication.go",
+			Anchor:     "\tif e.cold != nil && snapLSN > 0 {",
+			Replace:    "\tif e.cold != nil {",
+			TargetTest: "^TestRunSnapshotAtLSNZeroPinsNoBlocks$",
+		},
+		{
+			Name:       "BugPinSnapshotAtLSNZeroLeaksMaxFlushed",
+			File:       "replication.go",
+			Anchor:     "\tvar maxFlushed uint64\n\tif snapLSN > 0 {\n\t\tmaxFlushed = max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())\n\t}",
+			Replace:    "\tmaxFlushed := max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())",
+			TargetTest: "^TestStage5PinSnapshotAtLSNZeroWritesZeroMaxFlushedInCut$",
+		},
+		{
+			Name:       "BugRecoverIgnoresCutReadIOError",
+			File:       "shard_adapter.go",
+			Anchor:     "\tcase errors.Is(err, errRunCutMissing), errors.Is(err, cold.ErrCorruptData):\n\tdefault:\n\t\treturn 0, fmt.Errorf(\"engine: read %s: %w\", runCutFileName, err)",
+			Replace:    "\tdefault:",
+			TargetTest: "^TestRunCutReadErrorFailsOpen$",
+		},
+		{
+			Name:       "BugCountColdBlockFilesMatchesForeignPrefix",
+			File:       "snapshot_cut.go",
+			Anchor:     "\t\tif cold.IsBlockFileName(name) {",
+			Replace:    "\t\tif len(name) >= 8 && name[:4] == \"blk-\" && name[len(name)-4:] == \".dat\" {",
+			TargetTest: "^TestRunInstallIgnoresForeignBlockLikeFile$",
 		},
 	}
 

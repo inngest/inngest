@@ -638,10 +638,10 @@ func benchS5BMailbox(b *testing.B, mode s5bMode) {
 	b.ReportMetric(float64(wakes.Load())/float64(b.N), "wakes/round")
 }
 
-// BenchmarkStage5MixedHotCold runs AppendItem on 128 sprigs.  one request in
-// eight goes to a run whose data is only in cold storage, so the write reads
-// cold blocks from disk while the hot writes on the other sprigs go on.  the
-// hot p99 must not grow behind the cold reads.
+// BenchmarkStage5MixedHotCold runs hot AppendItem writes across 128 sprigs
+// while one request in eight reads a TierCold run from disk via LoadSections
+// (without promoting it to DRAM, so cold reads continue for any b.N without
+// depleting the cold set).  The hot p99 must not grow behind the cold reads.
 func BenchmarkStage5MixedHotCold(b *testing.B) {
 	for _, mode := range s5bModes {
 		b.Run(mode.name, func(b *testing.B) {
@@ -686,11 +686,6 @@ func BenchmarkStage5MixedHotCold(b *testing.B) {
 			for i := range hot {
 				hot[i].id = env.createRun(b)
 			}
-			type coldSlot struct {
-				mu    sync.Mutex
-				steps int
-			}
-			coldSlots := make([]coldSlot, numCold)
 
 			var (
 				seq     atomic.Uint64
@@ -698,6 +693,15 @@ func BenchmarkStage5MixedHotCold(b *testing.B) {
 				hotLat  []int64
 				coldLat []int64
 			)
+			// env.rng and env.created are not safe for concurrent use.  the
+			// RunParallel workers make each new run ID under mu.
+			newHotRun := func() (ulid.ULID, error) {
+				mu.Lock()
+				id := env.newRunID()
+				mu.Unlock()
+				_, err := env.eng.CreateRecord(ctx, makeBenchCreateReq(id, env.acct, env.fn, "", env.evt))
+				return id, err
+			}
 			preads0 := counting.preads.Load()
 			var ms0, ms1 runtime.MemStats
 			runtime.ReadMemStats(&ms0)
@@ -712,20 +716,11 @@ func BenchmarkStage5MixedHotCold(b *testing.B) {
 					n := seq.Add(1)
 					if n%8 == 0 {
 						c := int((n / 8) % numCold)
-						cs := &coldSlots[c]
-						cs.mu.Lock()
-						cs.steps++
-						step := fmt.Sprintf("c%06d", cs.steps)
 						t := time.Now()
-						_, err := env.eng.AppendItem(ctx, record.AppendItemReq{
-							ID:     coldIDs[c],
-							ItemID: step,
-							Data:   env.data,
-						})
+						_, err := env.eng.LoadSections(ctx, coldIDs[c], record.SectionMeta|record.SectionEvents|record.SectionItems)
 						localCold = append(localCold, time.Since(t).Nanoseconds())
-						cs.mu.Unlock()
 						if err != nil {
-							b.Errorf("cold AppendItem: %v", err)
+							b.Errorf("cold LoadSections: %v", err)
 							return
 						}
 						continue
@@ -738,7 +733,13 @@ func BenchmarkStage5MixedHotCold(b *testing.B) {
 							b.Errorf("hot rotate Delete: %v", err)
 							return
 						}
-						hs.id = env.createRun(b)
+						id, err := newHotRun()
+						if err != nil {
+							hs.mu.Unlock()
+							b.Errorf("hot rotate CreateRecord: %v", err)
+							return
+						}
+						hs.id = id
 						hs.steps = 0
 					}
 					hs.steps++
