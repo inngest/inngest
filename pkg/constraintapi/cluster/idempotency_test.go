@@ -290,7 +290,13 @@ func TestAddLeaseConstraintsAcrossFailover(t *testing.T) {
 	require.NoError(t, s.c.co.Node("harness").Propose(s.ctx, SetProtocol{Version: leaseConstraintsProtocol}))
 	require.Eventually(t, func() bool {
 		tbl := s.cl.table.Load()
-		return tbl != nil && tbl.ActiveProtocol() == leaseConstraintsProtocol
+		if tbl != nil && tbl.ActiveProtocol() == leaseConstraintsProtocol {
+			return true
+		}
+		if tbl != nil {
+			s.cl.refresh(s.ctx, "", "", tbl.Version)
+		}
+		return false
 	}, 5*time.Second, 10*time.Millisecond)
 
 	denied, exhausted, err := s.cl.AddLeaseConstraints(s.ctx, req, additions)
