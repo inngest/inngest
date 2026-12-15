@@ -44,10 +44,39 @@ const endpoint = '/dashboard/roles/';
 const directoryTable =
   'border-subtle rounded-md border [&_table]:table-fixed max-sm:[&_td]:px-2 max-sm:[&_th]:px-2';
 
+type OwnSync = {
+  userId: string;
+  orgId: string;
+  leaving: boolean;
+  message: string;
+  retry: () => Promise<void>;
+};
+
 export function RoleSettings() {
   const { orgId, userId, orgRole, isLoaded } = useAuth();
   const { organization, isLoaded: orgLoaded } = useOrganization();
+  // Clerk can revoke admin access before we finish syncing our own change.
+  const [pending, setPending] = useState<OwnSync>();
+  const retry = useMutation({ mutationFn: (sync: OwnSync) => sync.retry() });
   if (!isLoaded || !orgLoaded) return null;
+  if (
+    pending &&
+    pending.userId === userId &&
+    (pending.leaving || pending.orgId === orgId)
+  ) {
+    return (
+      <Alert severity="error">
+        {pending.message}{' '}
+        <button
+          className="underline"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate(pending)}
+        >
+          {retry.isPending ? 'Syncing…' : 'Retry sync'}
+        </button>
+      </Alert>
+    );
+  }
   if (
     !orgId ||
     organization?.id !== orgId ||
@@ -56,13 +85,15 @@ export function RoleSettings() {
   ) {
     return (
       <p className="text-muted p-6">
-        Only organization admins can manage roles.
+        Only organization admins can manage roles. Ask an admin to change your
+        access.
       </p>
     );
   }
   return (
     <DirectoryEditor
       key={orgId + userId}
+      onOwnSyncError={setPending}
       organization={organization}
       userId={userId}
     />
@@ -76,9 +107,11 @@ function panelTitle(panel: Role | 'invite') {
 }
 
 function DirectoryEditor({
+  onOwnSyncError,
   organization,
   userId,
 }: {
+  onOwnSyncError: (sync: OwnSync) => void;
   organization: Organization;
   userId: string;
 }) {
@@ -94,7 +127,9 @@ function DirectoryEditor({
       });
       if (!response.ok)
         throw new Error(
-          'Could not load roles. Check your admin access and try again.',
+          response.status === 404
+            ? 'Role management is unavailable for this organization. Refresh the page or try again later.'
+            : 'Could not load roles. Check your admin access and try again.',
         );
       return response.json();
     },
@@ -121,6 +156,22 @@ function DirectoryEditor({
         throw new Error(
           (await response.text()).trim() || 'Could not save the change.',
         );
+    },
+    onError: (error) => {
+      if (!(error instanceof MembershipSyncError)) return;
+      const sync = error.change;
+      if (
+        sync.userId !== userId ||
+        (sync.action !== 'demote' && sync.action !== 'leave')
+      )
+        return;
+      onOwnSyncError({
+        userId,
+        orgId,
+        leaving: sync.action === 'leave',
+        message: error.message,
+        retry: () => actions.apply({ sync }),
+      });
     },
     onSuccess: () => setPanel(undefined),
     onSettled: async (_, __, input) => {

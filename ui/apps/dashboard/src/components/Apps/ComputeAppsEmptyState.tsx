@@ -62,7 +62,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking, preview }: Props) {
             href="https://www.inngest.com/docs/platform-and-operations/apps-and-syncs#sync-an-app"
             onClick={() => track('sync_docs_clicked')}
           >
-            View sync docs
+            View docs
           </Link>
           <Button
             kind="primary"

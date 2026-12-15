@@ -36,7 +36,7 @@ import {
 } from '@/components/Experiments/useExperiments';
 import { useScoringConfig } from '@/components/Experiments/useScoringConfig';
 import { VariantsTable } from '@/components/Experiments/VariantsTable';
-import { GetAccountEntitlementsDocument } from '@/gql/graphql';
+import { GetHistoryLimitDocument } from '@/gql/graphql';
 import { insightsUrl } from '@/lib/experiments/insightsUrl';
 import { truncateCenter } from '@/lib/experiments/chart';
 import { scoreVariants } from '@/lib/experiments/score';
@@ -93,9 +93,9 @@ export function ExperimentDetailPage({
   const environment = useEnvironment();
 
   const [{ data: accountData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
+    query: GetHistoryLimitDocument,
   });
-  const daysAgoMax = accountData?.account.entitlements.history.limit ?? 7;
+  const daysAgoMax = accountData?.account.historyLimit ?? 7;
   const rangeReady = hasTimeRangeSearch || accountData !== undefined;
   const timeRangeType = timeRange.type;
   const liveDurationMs =

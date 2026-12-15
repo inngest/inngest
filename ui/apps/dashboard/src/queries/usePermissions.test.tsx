@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ActionsMenu } from '@/components/Functions/ActionMenu';
@@ -279,6 +285,11 @@ it('keeps the page through a network error, disables writes and honors revocatio
   mocks.permissions = null;
   rerender(<KeysPage />);
   expect(screen.getByText('keys list')).toBeTruthy();
+  expect(screen.getByRole('status').textContent).toContain(
+    'Changes are disabled',
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(mocks.refresh).toHaveBeenCalledWith({ requestPolicy: 'network-only' });
   expect(screen.queryByText(/billing/)).toBeNull();
   mocks.error = false;
   mocks.permissions = [];

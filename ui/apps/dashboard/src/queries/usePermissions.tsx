@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useRef,
@@ -55,15 +56,14 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [enabled, fetching, timedOut]);
 
+  const retry = useCallback(() => {
+    if (timedOut) setTimedOut(false);
+    else if (!fetching) refresh({ requestPolicy: 'network-only' });
+  }, [timedOut, fetching, refresh]);
+
   useEffect(() => {
     if (!enabled) return;
-    const onFocus = () => {
-      if (timedOut) {
-        setTimedOut(false);
-      } else if (!fetching) {
-        refresh({ requestPolicy: 'network-only' });
-      }
-    };
+    const onFocus = retry;
     const onDenied = () => {
       const now = Date.now();
       if (fetching || now - lastDenial.current < PERMISSIONS_TIMEOUT_MS) return;
@@ -76,7 +76,7 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener(permissionDenied, onDenied);
     };
-  }, [enabled, fetching, refresh, timedOut]);
+  }, [enabled, fetching, retry]);
 
   const permissions = Array.isArray(data?.session?.permissions)
     ? data.session.permissions
@@ -114,6 +114,17 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
     : null;
   return (
     <PermissionContext.Provider value={access}>
+      {enabled && transient && lastReads && (
+        <div
+          role="status"
+          className="bg-canvasSubtle text-muted px-4 py-2 text-sm"
+        >
+          Couldn’t refresh permissions. Changes are disabled.{' '}
+          <button type="button" className="text-link underline" onClick={retry}>
+            Retry
+          </button>
+        </div>
+      )}
       {children}
     </PermissionContext.Provider>
   );

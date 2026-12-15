@@ -22,4 +22,4 @@ Replace `my-app` with your app name and match the port and path to your server. 
 npx inngest-cli@latest deploy example-config
 ```
 
-Run `npx inngest-cli@latest login --force` to log in to the account that has Compute access, select only Production, and run `npx inngest-cli@latest deploy` in the same directory. If the CLI prompts for verification, follow its instructions. After your app syncs, open it in Production Apps and invoke a function to check your deployment.
+Run `npx inngest-cli@latest deploy` in the same directory. The first time, it opens your browser so you can log in to the account that has Compute access. If the CLI prompts for verification, follow its instructions. After your app syncs, open it in Production Apps and invoke a function to check your deployment.
