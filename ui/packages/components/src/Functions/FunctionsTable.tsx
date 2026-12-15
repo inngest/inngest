@@ -20,6 +20,7 @@ type RouterTo = NonNullable<LinkComponentProps['to']> | string;
 
 export function FunctionsTable({
   getFunctions,
+  includeApp = true,
   getFunctionVolume,
   pathCreator,
   emptyActions,
@@ -42,7 +43,8 @@ export function FunctionsTable({
     appIDs: string[] | null;
     archived: boolean;
   }) => Promise<{ functions: Omit<Function, 'usage'>[]; pageInfo: PageInfo }>;
-  getFunctionVolume: ({
+  includeApp?: boolean;
+  getFunctionVolume?: ({
     functionID,
   }: {
     functionID: string;
@@ -116,7 +118,7 @@ export function FunctionsTable({
     refetch,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ['functions', { archived, nameSearch, appIDs: filteredApp }],
+    queryKey: ['functions', { archived, nameSearch, appIDs: filteredApp, includeApp }],
     queryFn: ({ pageParam = 1 }: { pageParam: number }) =>
       getFunctions({
         cursor: pageParam,

@@ -93,7 +93,9 @@ export function EventsTable({
   const { pathCreator } = usePathCreator();
   const { cloud } = useShared();
   const searchEnabled = celSearchEnabled ?? cloud;
-  const columns = useColumns({ pathCreator, singleEventTypePage });
+  const columns = useColumns({ pathCreator, singleEventTypePage }).filter(
+    (column) => !cloud || !!getEventRuns || column.id !== 'runs'
+  );
   const [showSearch, setShowSearch] = useState(false);
   const [lastDays] = useSearchParam('last');
   const [startTime] = useSearchParam('start');

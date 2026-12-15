@@ -13,6 +13,7 @@ import {
   useFunctions,
 } from '@/components/Functions/useFunctions';
 import { AppFilterDocument } from '@/components/Runs/queries';
+import { useCanQuery } from '@/queries/usePermissions';
 import { pathCreator } from '@/utils/urls';
 import { ClientOnly, createFileRoute, useRouter } from '@tanstack/react-router';
 
@@ -44,12 +45,16 @@ function FunctionPage() {
         }),
     };
   }, [envSlug]);
-  const getFunctions = useFunctions();
+  const includeApp = useCanQuery('apps:read:get');
+  const canFilterApps = useCanQuery('apps:read:list');
+  const canReadMetrics = useCanQuery('metrics:read:get');
+  const getFunctions = useFunctions(includeApp);
   const getFunctionVolume = useFunctionVolume();
 
   const env = useEnvironment();
   const [appsRes] = useQuery({
     query: AppFilterDocument,
+    pause: !canFilterApps,
     variables: { envSlug: env.slug },
   });
   const apps = useMemo(
@@ -58,7 +63,7 @@ function FunctionPage() {
         id: app.id,
         name: app.externalID,
       })),
-    [appsRes.data]
+    [appsRes.data],
   );
 
   return (
@@ -72,8 +77,9 @@ function FunctionPage() {
           key={envSlug}
           pathCreator={internalPathCreator}
           getFunctions={getFunctions}
-          getFunctionVolume={getFunctionVolume}
-          apps={apps}
+          getFunctionVolume={canReadMetrics ? getFunctionVolume : undefined}
+          includeApp={includeApp}
+          apps={canFilterApps ? apps : undefined}
           emptyActions={
             <>
               <Button

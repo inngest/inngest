@@ -62,6 +62,9 @@ it('only requests permitted overview panels and drops the full cache when access
   );
   rerender();
   expect(queries.has('InfraDashboardEventsCount')).toBe(true);
+  expect(queries.has('GetFunctionsUsage')).toBe(false);
+  grant('apps:read:get');
+  rerender();
   expect(queries.has('GetFunctionsUsage')).toBe(true);
   expect(queries.has('GetCurrentPlan')).toBe(false);
   expect(queries.has('GetPlans')).toBe(false);

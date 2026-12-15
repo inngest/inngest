@@ -123,7 +123,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
       celQuery: search,
       isDeferred: excludeDeferred ? false : null,
       environmentSlug: environment.slug,
-      functionAppID: functionData?.workspace.workflow?.app.externalID ?? null,
+      functionAppID: functionData?.workspace.workflow?.app?.externalID ?? null,
     }),
     [
       appIDs,
@@ -137,7 +137,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
       search,
       excludeDeferred,
       environment.slug,
-      functionData?.workspace.workflow?.app.externalID,
+      functionData?.workspace.workflow?.app?.externalID,
     ],
   );
 
@@ -235,7 +235,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
           environmentSlug={environment.slug}
           environmentID={environment.id}
           apps={appsRes.data?.env?.apps}
-          functionAppID={functionData?.workspace.workflow?.app.externalID}
+          functionAppID={functionData?.workspace.workflow?.app?.externalID}
           functionSlug={
             scope === 'fn' ? functionData?.workspace.workflow?.slug : undefined
           }

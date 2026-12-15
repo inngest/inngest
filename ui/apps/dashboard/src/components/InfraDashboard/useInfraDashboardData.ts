@@ -211,7 +211,8 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
     functions:
       can('functions:read:list') &&
       can('functions:read:get') &&
-      can('apps:read:list'),
+      can('apps:read:list') &&
+      can('apps:read:get'),
   };
   // This cache holds the full dashboard, including plan details, across sign-ins.
   const canUseCache =
@@ -239,6 +240,7 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
     pause: !access.functions,
     variables: {
       appIDs: null,
+      includeApp: access.functions,
       archived: false,
       environmentID: env.id,
       page: 1,

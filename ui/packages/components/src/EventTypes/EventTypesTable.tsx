@@ -52,7 +52,9 @@ export function EventTypesTable({
   }) => Promise<Pick<EventType, 'volume' | 'name'>>;
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, eventTypeActions, getEventTypeVolume });
+  const columns = useColumns({ pathCreator, eventTypeActions, getEventTypeVolume }).filter(
+    (column) => includeFunctions || column.id !== 'functions'
+  );
   const [sorting] = useState<SortingState>([
     {
       id: 'name',
