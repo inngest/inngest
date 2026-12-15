@@ -1464,7 +1464,8 @@ func (s *IdemStore) quarantinePebbleLocked(markerLSN, walLSN uint64, bounded boo
 			level, cause = slog.LevelInfo, "reset"
 		}
 	}
-	return s.pebble.quarantine(markerLSN, s.clock.Now(), level,
+	_, now := s.pebble.clockTimes()
+	return s.pebble.quarantine(markerLSN, now, level,
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", markerLSN, "wal_durable_lsn", walLSN)
 }
 

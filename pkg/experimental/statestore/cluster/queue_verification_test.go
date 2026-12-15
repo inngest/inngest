@@ -1076,16 +1076,29 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	// Phase 3a: Uncommitted-tail truncation fault injection!
 	// Partition survivingFollower from origPrimary's MsgReplBatch so origPrimary
 	// stages an uncommitted WAL record above survivingFollower's durable tip,
-	// then kill origPrimary BEFORE that record can commit.
+	// then kill origPrimary BEFORE that record can commit. Also hold off
+	// MsgLeaderTimeoutShrinkReq during this brief injection window so slow
+	// scheduling under -race cannot shrink survivingFollower out of InSync
+	// before origPrimary is killed.
 	var blockReplToFollower atomic.Bool
 	blockReplToFollower.Store(true)
 	tc.handlerMu.Lock()
 	origFollowerHandler := tc.handlers[survivingFollower]
 	tc.handlers[survivingFollower] = func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
-		if msgID == MsgReplBatch && blockReplToFollower.Load() {
+		if (msgID == MsgReplBatch || msgID == MsgLeaderTimeoutShrinkReq) && blockReplToFollower.Load() {
 			return 0, nil, ErrPeerUnavailable
 		}
 		return origFollowerHandler(hctx, msgID, payload)
+	}
+	var origLeaderHandler Handler
+	if leaderNodeID != survivingFollower {
+		origLeaderHandler = tc.handlers[leaderNodeID]
+		tc.handlers[leaderNodeID] = func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == MsgLeaderTimeoutShrinkReq && blockReplToFollower.Load() {
+				return 0, nil, ErrPeerUnavailable
+			}
+			return origLeaderHandler(hctx, msgID, payload)
+		}
 	}
 	tc.handlerMu.Unlock()
 
@@ -1100,7 +1113,6 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	uncommittedHash := stqueue.HashItemID([]byte(uncommittedItemID))
 	pQBeforeCrash := tc.nodes[origPrimary].QueueShard(sid0)
 	fQBeforeCrash := tc.nodes[survivingFollower].QueueShard(sid0)
-	baseFollowerDur := fQBeforeCrash.DurableLSN()
 
 	uncommCtx, uncommCancel := context.WithCancel(ctx)
 	uncommDone := make(chan error, 1)
@@ -1116,10 +1128,13 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	}()
 
 	// Wait until origPrimary durably staged the uncommitted record in its local
-	// WAL while survivingFollower remains strictly behind it.
-	queueTCPWaitUntil(t, 3*time.Second, "origPrimary staged uncommitted tail above follower", func() bool {
+	// WAL while survivingFollower remains strictly behind it. Compare against
+	// fQBeforeCrash.DurableLSN() dynamically so an already-in-flight batch that
+	// landed right as blockReplToFollower turned on does not cause a false timeout.
+	queueTCPWaitUntil(t, 5*time.Second, "origPrimary staged uncommitted tail above follower", func() bool {
 		_, pDur, pStaged, _ := pQBeforeCrash.WALState()
-		return max(pDur, pStaged) > baseFollowerDur && fQBeforeCrash.DurableLSN() == baseFollowerDur
+		fDur := fQBeforeCrash.DurableLSN()
+		return max(pDur, pStaged) > fDur && pQBeforeCrash.CommittedLSN() <= fDur
 	})
 
 	// Cancel the client call and immediately kill origPrimary while the tail
@@ -1131,6 +1146,9 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	blockReplToFollower.Store(false)
 	tc.handlerMu.Lock()
 	tc.handlers[survivingFollower] = origFollowerHandler
+	if leaderNodeID != survivingFollower {
+		tc.handlers[leaderNodeID] = origLeaderHandler
+	}
 	tc.handlerMu.Unlock()
 
 	queueTCPWaitUntil(t, 10*time.Second, "all shards with dead origPrimary as primary failed over and opened", func() bool {

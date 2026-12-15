@@ -19,6 +19,12 @@ type runEngineSnapshot struct {
 
 var _ FileSnapshotStore = runEngineSnapshot{}
 
+// NewRunEngineSnapshot returns the FileSnapshotStore that a run shard replica
+// uses to send and install snapshots of eng.
+func NewRunEngineSnapshot(eng *engine.Engine) FileSnapshotStore {
+	return runEngineSnapshot{Engine: eng}
+}
+
 func (s runEngineSnapshot) SnapshotEngineTag() string {
 	return runEngineSnapshotTag
 }

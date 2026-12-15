@@ -262,11 +262,12 @@ type idemStripe struct {
 // all WAL staging, commit, apply, fencing, truncation, reclaim, recovery, and
 // snapshot-install lifecycle runs on the shared *shard.Runtime.
 type IdemStore struct {
-	shardID    uint32
-	clock      sys.Clock
-	wal        *wal.WAL
-	snapFS     sys.FileStore
-	defaultTTL time.Duration
+	shardID       uint32
+	clock         sys.Clock
+	quarantineNow func() time.Time // wall-clock suffix for local-only quarantine filenames; never reaches replicated state
+	wal           *wal.WAL
+	snapFS        sys.FileStore
+	defaultTTL    time.Duration
 
 	stripes       [idemStripeCount]idemStripe
 	nextGateToken atomic.Uint64
@@ -379,11 +380,12 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 	w := shard.ResolveWAL(cfg.WAL, cfg.WALCoord)
 
 	s := &IdemStore{
-		shardID:    cfg.ShardID,
-		clock:      clk,
-		wal:        w,
-		snapFS:     cfg.SnapFS,
-		defaultTTL: cfg.DefaultTTL,
+		shardID:       cfg.ShardID,
+		clock:         clk,
+		quarantineNow: clk.Now,
+		wal:           w,
+		snapFS:        cfg.SnapFS,
+		defaultTTL:    cfg.DefaultTTL,
 	}
 	for i := range s.stripes {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)
@@ -2748,7 +2750,7 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 			level, cause = slog.LevelInfo, "reset"
 		}
 	}
-	return sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), level,
+	return sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.quarantineNow(), level,
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", snapLSN, "wal_durable_lsn", walLSN)
 }
 

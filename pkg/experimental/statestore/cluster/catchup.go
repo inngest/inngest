@@ -579,7 +579,11 @@ func (r *Replica) nextUniqueCatchupSessionID(followerID string) uint64 {
 	if seq == 0 {
 		seq = r.nextCatchupSessionID.Add(1) & 0xffffffff
 	}
-	sid := (xxhash.Sum64String(followerID) << 32) | seq
+	seed := followerID
+	if r.cfg.BootID != "" {
+		seed = followerID + "\x00" + r.cfg.BootID
+	}
+	sid := (xxhash.Sum64String(seed) << 32) | seq
 	if sid == 0 {
 		sid = 1
 	}
@@ -1259,7 +1263,7 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 				if r.addBG() {
 					go func() {
 						defer r.bgWG.Done()
-						r.abortCatchupSession(sess.sessionID, ErrCatchupStalled)
+						r.abortCatchupSessionPtr(sess, ErrCatchupStalled)
 					}()
 				}
 				return
@@ -1328,7 +1332,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 		if r.addBG() {
 			go func() {
 				defer r.bgWG.Done()
-				r.abortCatchupSession(sess.sessionID, cause)
+				r.abortCatchupSessionPtr(sess, cause)
 			}()
 		}
 	}
@@ -1510,6 +1514,28 @@ func (r *Replica) abortCatchupSession(sessionID uint64, cause error) {
 		if isCatchupLiveOverflowErr(cause) || (!sess.skipLiveStream && r.tail != nil && r.tail.IsOverflowed(sess.subID)) {
 			r.recordOverflowSessionLocked(sessionID)
 		}
+	}
+	r.catchupMu.Unlock()
+	if ok {
+		sess.closeAndUnpin(true, cause)
+		r.clearCatchupSessionPacing(sessionID)
+	}
+}
+
+func (r *Replica) abortCatchupSessionPtr(target *primaryCatchupSession, cause error) {
+	if target == nil {
+		return
+	}
+	sessionID := target.sessionID
+	r.catchupMu.Lock()
+	sess, ok := r.catchupSessions[sessionID]
+	if ok && sess == target {
+		delete(r.catchupSessions, sessionID)
+		if isCatchupLiveOverflowErr(cause) || (!sess.skipLiveStream && r.tail != nil && r.tail.IsOverflowed(sess.subID)) {
+			r.recordOverflowSessionLocked(sessionID)
+		}
+	} else {
+		ok = false
 	}
 	r.catchupMu.Unlock()
 	if ok {

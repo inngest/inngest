@@ -83,11 +83,13 @@ func TestIdemClaimAckWaitsForCommit(t *testing.T) {
 			}
 
 			s.SetCommittedLSN(claimLSN)
-			for _, ch := range []<-chan claimResult{first, dup} {
+			for i, ch := range []<-chan claimResult{first, dup} {
+				want := []IdemClaimStatus{IdemClaimCreated, IdemClaimExists}[i]
 				select {
 				case r := <-ch:
 					require.NoError(t, r.err)
 					require.Equal(t, idemTestRun(1), r.run)
+					require.Equal(t, want, r.st)
 					require.GreaterOrEqual(t, r.committed, claimLSN)
 				case <-time.After(10 * time.Second):
 					t.Fatal("claim did not return after the commit LSN reached its record")

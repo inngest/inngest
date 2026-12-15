@@ -794,17 +794,20 @@ type replBatchInFlight struct {
 
 // waitingForEarlierBatch reports whether the follower can only reorder-wait
 // or reject b, and does no apply.  an empty batch or a batch it cannot decode
-// counts as an apply.
+// counts as an apply unless the replica is no longer in follower mode.
 func (b replBatchInFlight) waitingForEarlierBatch() bool {
-	if b.firstLSN == 0 {
+	if b.shardID != 0 && b.node != nil {
+		rep := b.node.Replica(b.shardID)
+		if rep == nil || rep.Follower() == nil || rep.Mode() != cluster.ModeFollower {
+			return true
+		}
+		if b.firstLSN > 0 {
+			_, durable, _, _ := rep.Follower().State()
+			return b.firstLSN > durable+1
+		}
 		return false
 	}
-	rep := b.node.Replica(b.shardID)
-	if rep == nil || rep.Follower() == nil {
-		return true
-	}
-	_, durable, _, _ := rep.Follower().State()
-	return b.firstLSN > durable+1
+	return false
 }
 
 // waitAdvanceLocked waits until no jump runs.  the caller must lock g.mu.
@@ -823,9 +826,11 @@ func (g *replClockGate) enter(node *cluster.Node, payload []byte) func() {
 	b := replBatchInFlight{
 		node: node,
 	}
-	if batch, err := cluster.DecodeReplBatch(payload); err == nil && batch.TruncateToLSN == 0 && len(batch.Records) > 0 {
+	if batch, err := cluster.DecodeReplBatch(payload); err == nil {
 		b.shardID = batch.ShardID
-		b.firstLSN = batch.Records[0].LSN
+		if batch.TruncateToLSN == 0 && len(batch.Records) > 0 {
+			b.firstLSN = batch.Records[0].LSN
+		}
 	}
 	g.mu.Lock()
 	g.waitAdvanceLocked()
@@ -843,20 +848,32 @@ func (g *replClockGate) enter(node *cluster.Node, payload []byte) func() {
 	}
 }
 
+// replClockGateMaxWait caps how long advance waits for in-flight MsgReplBatch
+// handlers before jumping SimClock anyway.  A handler blocked behind
+// batchGate.RLock() (waiting on a reorder-waiter holding RLock during a role
+// transition), unfenceFollowerOnLoop, or a SimClock-driven WAL/FS timer can
+// only unblock once SimClock advances.
+const replClockGateMaxWait = 50 * time.Millisecond
+
 // advance moves clk forward by d after each MsgReplBatch in flight finished
 // or waits for an earlier batch.  new batches wait until the jump ends.
 func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
+	if d <= 0 {
+		clk.Advance(d)
+		return
+	}
 	g.mu.Lock()
 	g.waitAdvanceLocked()
 	done := make(chan struct{})
 	g.advancing = done
+	deadline := time.Now().Add(replClockGateMaxWait)
 	for {
 		inflight := slices.Collect(maps.Values(g.inflight))
 		g.mu.Unlock()
 		busy := slices.ContainsFunc(inflight, func(b replBatchInFlight) bool {
 			return !b.waitingForEarlierBatch()
 		})
-		if !busy {
+		if !busy || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(50 * time.Microsecond)
@@ -867,6 +884,49 @@ func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
 	g.advancing = nil
 	close(done)
 	g.mu.Unlock()
+}
+
+// TestReplClockGateDoesNotDeadlockOnClockWaiter verifies that replClockGate.advance
+// never deadlocks when an in-flight MsgReplBatch handler (e.g., an empty commit
+// batch or a batch blocked on batchGate/WAL timer) can only finish after SimClock
+// advances.
+func TestReplClockGateDoesNotDeadlockOnClockWaiter(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	var gate replClockGate
+
+	// Simulate an empty commit-only MsgReplBatch (firstLSN == 0) whose handler
+	// is blocked waiting on a SimClock timer.
+	payload := cluster.EncodeReplBatch(cluster.ReplBatchMsg{ShardID: 1})
+	entered := make(chan struct{})
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		leave := gate.enter(nil, payload)
+		defer leave()
+		close(entered)
+		ch := make(chan struct{})
+		tm := clk.AfterFunc(10*time.Millisecond, func() { close(ch) })
+		defer tm.Stop()
+		<-ch
+	}()
+	<-entered
+
+	advDone := make(chan struct{})
+	go func() {
+		defer close(advDone)
+		gate.advance(clk, 20*time.Millisecond)
+	}()
+
+	select {
+	case <-advDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replClockGate.advance deadlocked waiting on handler blocked on SimClock")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not unblock after replClockGate.advance moved SimClock")
+	}
 }
 
 // simWaitWallLimit stops a sim-time wait whose condition never advances the

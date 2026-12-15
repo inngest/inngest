@@ -1218,3 +1218,95 @@ func TestReplicaRebalanceBlockedPrimaryMoveAborts(t *testing.T) {
 		})
 	}
 }
+
+// TestRegisterReplicaMovePreventsFallbackEviction verifies that when an admin
+// MoveShard adds a replica onto a node that already holds more shards than the
+// minimum-count peer, registering the move on the leader Controller stops
+// rebalanceReplicas from mistaking the catching-up target for an already-shrunk
+// excess replica and removing it mid-catchup.
+func TestRegisterReplicaMovePreventsFallbackEviction(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	t.Cleanup(func() { _ = coord.Close() })
+
+	nodes := []NodeRow{
+		{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	_, err := coord.Propose(ctx, Command{
+		Type:         CmdInit,
+		Nodes:        nodes,
+		RF:           2,
+		NumRunShards: 1,
+		NumKVShards:  4,
+	})
+	require.NoError(t, err)
+	confirmAllShardBarriers(t, coord)
+
+	// Find a KV shard whose missing 3rd node (toNode) already has strictly more
+	// KV shards than one of the existing replicas, so pickFallbackReplicaMove's
+	// isAlreadyShrunk heuristic would have evicted toNode without registration.
+	tbl := coord.Table()
+	counts := map[string]int{}
+	for _, sid := range tbl.KVShardIDs {
+		for _, rid := range tbl.Shards[sid].Replicas {
+			counts[rid]++
+		}
+	}
+	var targetSID uint32
+	var fromNode, toNode string
+	for _, sid := range tbl.KVShardIDs {
+		sh := tbl.Shards[sid]
+		for _, n := range nodes {
+			if slices.Contains(sh.Replicas, n.ID) {
+				continue
+			}
+			// After CmdAddReplica(toNode), counts[n.ID]+1 > minCount.
+			for _, existing := range sh.Replicas {
+				if existing != sh.Primary && counts[n.ID]+1 > counts[existing] {
+					targetSID = sid
+					fromNode = existing
+					toNode = n.ID
+					break
+				}
+			}
+			if targetSID != 0 {
+				break
+			}
+		}
+		if targetSID != 0 {
+			break
+		}
+	}
+	require.NotZero(t, targetSID, "expected a KV shard whose missing node has >= count of an existing follower")
+
+	ctrl := NewController(coord, ControllerConfig{
+		Clock:                   clk,
+		DisablePrimaryRebalance: true,
+		ReplicaMoveTimeout:      time.Minute,
+	})
+
+	// Register the admin move BEFORE proposing CmdAddReplica (same order as
+	// Node.executeMoveShard), then step Controller multiple times while toNode
+	// is still catching up (not yet in InSync).
+	ctrl.RegisterReplicaMove(targetSID, fromNode, toNode)
+	sh := coord.Table().Shards[targetSID]
+	_, err = coord.Propose(ctx, Command{
+		Type:          CmdAddReplica,
+		ShardID:       targetSID,
+		ExpectedEpoch: sh.Epoch,
+		NodeID:        toNode,
+	})
+	require.NoError(t, err)
+
+	for range 5 {
+		clk.Advance(100 * time.Millisecond)
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, ctrl.Step(ctx))
+		cur := coord.Table().Shards[targetSID]
+		require.Contains(t, cur.Replicas, toNode, "controller must not evict catching-up admin MoveShard target")
+		require.Len(t, cur.Replicas, 3, "shard must stay at RF+1 while admin target catches up")
+	}
+}

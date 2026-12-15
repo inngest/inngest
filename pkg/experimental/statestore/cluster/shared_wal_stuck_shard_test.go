@@ -1877,6 +1877,7 @@ func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
 	allShards := slices.Sorted(maps.Keys(tbl.Shards))
 	disks := newStuckNodeDisks(rng, allShards)
 
+	runSID := tbl.RunShardIDs[0]
 	openAndStart := func(bootSeq int) *Node {
 		bootID := fmt.Sprintf("n1-boot-%d", bootSeq)
 		nd, err := NewNode(NodeConfig{
@@ -1913,10 +1914,18 @@ func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
 			_ = nd.ReconcileTable(ctx, coord.Table())
 			_, _ = nd.SendReport(ctx)
 		}
+		// Wait for any asynchronous WaitLeaseBeforeOpen promotion goroutine to
+		// complete and receive its lease grant without advancing SimClock any
+		// further (keeping total elapsed sim time well below the 30s ticker).
+		require.Eventually(t, func() bool {
+			_, _ = nd.SendReport(ctx)
+			_ = nd.ReconcileTable(ctx, coord.Table())
+			rep := nd.Replica(runSID)
+			return rep != nil && rep.IsOpen()
+		}, 5*time.Second, 5*time.Millisecond, "boot %d: primary failed to open after lease wait", bootSeq)
 		return nd
 	}
 
-	runSID := tbl.RunShardIDs[0]
 	for restart := 1; restart <= 3; restart++ {
 		nd := openAndStart(restart)
 		require.Eventually(t, func() bool {

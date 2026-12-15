@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -43,13 +42,9 @@ var (
 	fallbackSnapshotInstIDSeq atomic.Uint64
 )
 
+// nextSnapshotInstanceID returns a non-zero monotonically increasing local
+// snapshot cache token without touching crypto/rand on open/replay paths.
 func nextSnapshotInstanceID() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		if v := binary.LittleEndian.Uint64(b[:]); v != 0 {
-			return v
-		}
-	}
 	v := fallbackSnapshotInstIDSeq.Add(1)
 	if v == 0 {
 		v = fallbackSnapshotInstIDSeq.Add(1)

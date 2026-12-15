@@ -798,7 +798,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	if n.coord != nil {
 		if tbl := n.coord.Table(); tbl != nil && tbl.Version > 0 {
-			if err := n.ReconcileTable(nodeCtx, tbl); err != nil {
+			// Defer background catchup until Start / ReconcileTable so callers
+			// can register n.HandleRPC on the transport after NewNode returns
+			// before outbound MsgCatchupStartReq triggers inbound live batches.
+			if err := n.reconcileTable(nodeCtx, tbl, false); err != nil {
 				_ = n.Close()
 				return nil, err
 			}
@@ -2286,6 +2289,10 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 // auto-sync WAL), starts background 3-phase catchup for out-of-sync followers,
 // and unmounts replicas removed from tbl.
 func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
+	return n.reconcileTable(ctx, tbl, true)
+}
+
+func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool) error {
 	if tbl == nil {
 		return nil
 	}
@@ -2449,7 +2456,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		// a follower that needs catchup or is not in InSync starts a background
 		// catchup from the current primary.  without it the follower never
 		// rejoins InSync.
-		if sr.Primary != "" && sr.Primary != n.cfg.NodeID && (ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID)) {
+		if allowCatchup && sr.Primary != "" && sr.Primary != n.cfg.NodeID && (ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID)) {
 			n.maybeStartCatchup(ms, sr)
 		}
 	}
@@ -5431,6 +5438,13 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 		}
 		if !slices.Contains(shard.Replicas, fromNodeID) {
 			return fmt.Errorf("%w: source node %q is not a replica of shard %d", ErrInvalidCommand, fromNodeID, shardID)
+		}
+
+		// Register the admin move direction with the local leader controller
+		// before adding toNodeID so rebalanceReplicas never mistakes the
+		// catching-up target for an already-shrunk excess replica.
+		if n.cfg.Controller != nil {
+			n.cfg.Controller.RegisterReplicaMove(shardID, fromNodeID, toNodeID)
 		}
 
 		// Add replacement replica first to create a temporary RF+1 replica set.

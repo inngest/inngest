@@ -2952,6 +2952,35 @@ func (c *Controller) pickFallbackReplicaMove(
 	return fromNode, toNode
 }
 
+// RegisterReplicaMove records an externally initiated (admin) RF+1 replica
+// move so rebalanceReplicas respects its (fromNode -> toNode) direction
+// instead of using pickFallbackReplicaMove heuristics that can evict toNode
+// while it is still catching up.
+func (c *Controller) RegisterReplicaMove(shardID uint32, fromNode, toNode string) {
+	if fromNode == "" || toNode == "" || fromNode == toNode {
+		return
+	}
+	nowMono := c.cfg.Clock.MonoNow()
+	c.mu.Lock()
+	if c.activeReplicaMoves == nil {
+		c.activeReplicaMoves = map[uint32]replicaMovePlan{}
+	}
+	if existing, ok := c.activeReplicaMoves[shardID]; ok &&
+		existing.fromNode == fromNode &&
+		existing.toNode == toNode &&
+		existing.hasStartedAt {
+		c.mu.Unlock()
+		return
+	}
+	c.activeReplicaMoves[shardID] = replicaMovePlan{
+		fromNode:     fromNode,
+		toNode:       toNode,
+		startedAt:    nowMono,
+		hasStartedAt: true,
+	}
+	c.mu.Unlock()
+}
+
 // rebalanceReplicas performs paced, AZ-aware, zero-RF-dip voluntary replica
 // rebalancing independently per ShardKind using PlanMoveShard.
 func (c *Controller) rebalanceReplicas(
@@ -2978,8 +3007,11 @@ func (c *Controller) rebalanceReplicas(
 
 	c.mu.Lock()
 	if c.replicaRebalanceTerm != leaderTerm {
+		prevTerm := c.replicaRebalanceTerm
 		c.replicaRebalanceTerm = leaderTerm
-		clear(c.activeReplicaMoves)
+		if prevTerm != 0 {
+			clear(c.activeReplicaMoves)
+		}
 		clear(c.abortedReplicaMoveCooldown)
 		clear(c.replicaPoolHealthySince)
 		clear(c.replicaPoolEligibleKey)

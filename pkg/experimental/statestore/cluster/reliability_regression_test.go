@@ -1913,15 +1913,29 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	w, err := wal.Open(sim.NewSimFS(sim.NewRand(1913)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = wc.Close() }()
+
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
+		engine.WithSharedWAL(wc),
 		engine.WithArenaBytes(1<<20),
-
 		engine.WithKeyTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
+
+	// Seed 5 durable WAL records before attaching the Replica so shard.Runtime's
+	// C <= D invariant allows CommittedLSN to reach 5.
+	for i := range 5 {
+		id := gateRunID(uint64(clk.NowMS()), uint64(i+1))
+		_, err := extCreate(ctx, eng, gateCreateState(id, "", 32))
+		require.NoError(t, err)
+	}
+	require.Equal(t, uint64(5), eng.DurableLSN())
 
 	rep, err := cluster.NewReplica(cluster.ReplicaConfig{
 		ShardID: 1,
@@ -1934,6 +1948,7 @@ func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 	defer rep.Stop()
 
 	eng.SetCommittedLSN(5)
+	require.Equal(t, uint64(5), eng.CommittedLSN())
 	require.NoError(t, rep.WaitCommitted(ctx, 5))
 	require.ErrorIs(t, rep.WaitCommitted(ctx, 6), cluster.ErrNotPrimary)
 }
