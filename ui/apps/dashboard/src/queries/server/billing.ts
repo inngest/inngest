@@ -403,6 +403,12 @@ export const currentPlanDocument = graphql(`
         nextInvoiceDate
         currentPeriodStart
         currentPeriodEnd
+        creditMigration {
+          startsAt
+          plan {
+            amount
+          }
+        }
       }
     }
   }

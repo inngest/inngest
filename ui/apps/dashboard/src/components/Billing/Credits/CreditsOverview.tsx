@@ -5,15 +5,16 @@ import { useOrganization } from '@clerk/tanstack-react-start';
 import { displayPlanName } from '@/components/Billing/Plans/utils';
 import { pathCreator } from '@/utils/urls';
 import { CurrentBill } from './CurrentBill';
-import { PostSwitchBanner } from './MigrationBanner';
+import { PostSwitchBanner, type CreditMigration } from './MigrationBanner';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Props = {
-  plan: { name: string; amount: number };
+  plan: { name: string };
   subscription: {
     currentPeriodStart: string | null;
     currentPeriodEnd: string | null;
+    creditMigration?: CreditMigration | null;
   } | null;
 } & Pick<React.ComponentProps<typeof CurrentBill>, 'invoice' | 'paymentMethod'>;
 
@@ -32,7 +33,10 @@ export function CreditsOverview({
 
   return (
     <div className="mx-auto max-w-[1128px] pt-9">
-      <PostSwitchBanner className="mb-9" amountCents={plan.amount} />
+      <PostSwitchBanner
+        className="mb-9"
+        migration={subscription?.creditMigration}
+      />
       <div className="mb-10 flex items-start justify-between">
         <div>
           <h2 className="text-basis text-2xl">

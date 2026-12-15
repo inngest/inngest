@@ -1,15 +1,17 @@
 import { Banner } from '@inngest/components/Banner';
 
-import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-
-// The M1 cohort moves from allowance plans to credit plans on this date. The
-// migration only records the switch once it happens, so the cohort is the
-// LaunchDarkly flag's targeted accounts and the date lives here. See "Usage-Based
-// Billing M1 Migration" in Notion.
-const SWITCH_DATE = new Date('2027-02-01T00:00:00Z');
-
 const LEARN_MORE_URL = 'https://www.inngest.com/pricing';
 
+// The move from an allowance plan to a credit plan that the account's Stripe
+// subscription schedule makes. The backend stops reporting it when the
+// schedule releases the subscription, a billing period after the move.
+export type CreditMigration = {
+  startsAt: string;
+  plan: { amount: number };
+};
+
+// Phases start at midnight UTC, so the date is shown in UTC; in a timezone
+// behind UTC, 1 February would read as 31 January.
 const dayMonth = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
   month: 'long',
@@ -28,13 +30,13 @@ export function formatPlanAmount(cents: number): string {
 }
 
 export function preSwitchDetail(
-  amountCents: number,
+  migration: CreditMigration,
   executionLimit: number | null,
 ): string {
   const usage = `${formatPlanAmount(
-    amountCents,
+    migration.plan.amount,
   )} of usage, which you can spend on any mix of executions and compute.`;
-  const date = dayMonth.format(SWITCH_DATE);
+  const date = dayMonth.format(new Date(migration.startsAt));
   if (executionLimit === null) {
     return `From ${date} your plan includes ${usage}`;
   }
@@ -43,52 +45,50 @@ export function preSwitchDetail(
   )} executions. From ${date} it includes ${usage}`;
 }
 
-// Shows only to accounts in the M1 migration cohort, which the flag targets.
-// Accounts on credit plans from the start never had an allowance, so neither
-// banner applies to them. Both stop when the flag is turned off after the
-// cohort's first credit-based invoice.
-function useInCohort(): boolean {
-  return useBooleanFlag('usage-based-migration-banner').value;
-}
+const hasStarted = (migration: CreditMigration) =>
+  new Date(migration.startsAt).getTime() <= Date.now();
 
-// PreSwitchBanner goes on the allowance Overview. A migrated account sees the
-// credits Overview instead, so it stops showing once the account switches.
+// PreSwitchBanner goes on the allowance Overview and shows until the move.
 export function PreSwitchBanner({
-  amountCents,
+  migration,
   executionLimit,
   className,
 }: {
-  amountCents: number;
+  migration: CreditMigration | null | undefined;
   executionLimit: number | null;
   className?: string;
 }) {
-  if (!useInCohort()) return null;
+  if (!migration || hasStarted(migration)) return null;
   return (
     <MigrationBanner
       className={className}
-      title={`Plans become usage based on ${dayMonth.format(SWITCH_DATE)}`}
+      title={`Plans become usage based on ${dayMonth.format(
+        new Date(migration.startsAt),
+      )}`}
     >
-      {preSwitchDetail(amountCents, executionLimit)}
+      {preSwitchDetail(migration, executionLimit)}
     </MigrationBanner>
   );
 }
 
-// PostSwitchBanner goes on the credits Overview.
+// PostSwitchBanner goes on the credits Overview and shows after the move.
+// Accounts that signed up on a credit plan have no migration, so they never
+// see it.
 export function PostSwitchBanner({
-  amountCents,
+  migration,
   className,
 }: {
-  amountCents: number;
+  migration: CreditMigration | null | undefined;
   className?: string;
 }) {
-  if (!useInCohort()) return null;
+  if (!migration || !hasStarted(migration)) return null;
   return (
     <MigrationBanner
       className={className}
       title="Your plan is now usage based."
     >
-      Your {formatPlanAmount(amountCents)} covers any mix of executions and
-      compute instead of each having its own allowance.
+      Your {formatPlanAmount(migration.plan.amount)} covers any mix of
+      executions and compute instead of each having its own allowance.
     </MigrationBanner>
   );
 }

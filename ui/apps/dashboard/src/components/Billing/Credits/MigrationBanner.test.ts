@@ -21,7 +21,9 @@ describe('preSwitchDetail', () => {
       null,
       'From 1 February your plan includes $99 of usage, which you can spend on any mix of executions and compute.',
     ],
-  ])('%i cents, %s executions', (amountCents, executionLimit, want) => {
-    expect(preSwitchDetail(amountCents, executionLimit)).toBe(want);
+  ])('%i cents, %s executions', (amount, executionLimit, want) => {
+    // Midnight UTC: 31 January in America/Los_Angeles.
+    const migration = { startsAt: '2027-02-01T00:00:00Z', plan: { amount } };
+    expect(preSwitchDetail(migration, executionLimit)).toBe(want);
   });
 });

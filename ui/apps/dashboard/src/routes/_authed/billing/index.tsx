@@ -249,7 +249,7 @@ function AllowanceOverview({
       <BillingPaymentStatusBanner canManageBilling={canManageBilling} />
       <PreSwitchBanner
         className="mb-4"
-        amountCents={currentPlan.amount}
+        migration={currentSubscription?.creditMigration}
         executionLimit={executions?.limit ?? null}
       />
       <div className="grid grid-cols-3 gap-4">
