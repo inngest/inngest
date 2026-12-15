@@ -53,6 +53,21 @@ type TailPublisher interface {
 	Publish(rec wal.Record)
 }
 
+// walAdmissionSource is optionally implemented by *wal.NodeWALCoordinator to
+// expose lock-free node disk-full and WAL-pending admission state without
+// allocating or type-asserting on the write hot path.
+type walAdmissionSource interface {
+	DiskFull() bool
+	MaxWALPendingBytes() int64
+	WALPendingBytes() int64
+}
+
+// walPendingBytesSource is optionally implemented by *wal.WAL to expose
+// lock-free pending WAL bytes for standalone shards without WALCoord.
+type walPendingBytesSource interface {
+	PendingBytes() int64
+}
+
 // RuntimeConfig supplies the engine, WAL and commit rules for one shard.
 type RuntimeConfig struct {
 	ShardID                   uint32
@@ -130,6 +145,17 @@ type RuntimeConfig struct {
 	// that PauseAndDrainApply waits for.
 	BeforeBackgroundApply func()
 	AfterBackgroundApply  func()
+
+	// DiskFull optionally signals node-level disk headroom exhaustion for
+	// standalone shards without a WALCoord.
+	DiskFull *atomic.Bool
+	// MaxWALPendingBytes optionally caps pending WAL bytes before primary
+	// writes are rejected with OverloadWALPending. Zero falls back to
+	// WALCoord.MaxWALPendingBytes() when available.
+	MaxWALPendingBytes int64
+	// AdmissionWALPendingFn optionally supplies pending WAL bytes for
+	// standalone shards or tests when WALCoord is nil.
+	AdmissionWALPendingFn func() int64
 }
 
 type walPinEntry struct {
@@ -166,6 +192,15 @@ type Runtime struct {
 	nodeID                    string
 	beforeBackgroundApply     func()
 	afterBackgroundApply      func()
+
+	// Lock-free write admission controls and counters.
+	diskFull                    *atomic.Bool
+	maxWALPendingBytes          int64
+	admissionWALPendingFn       func() int64
+	admissionSrc                walAdmissionSource
+	walPendingSrc               walPendingBytesSource
+	admissionRejectedDiskFull   atomic.Uint64
+	admissionRejectedWALPending atomic.Uint64
 
 	// take these locks before engine locks to keep checkpoint and install in
 	// the same order.
@@ -373,6 +408,9 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		nodeID:                    cfg.NodeID,
 		beforeBackgroundApply:     cfg.BeforeBackgroundApply,
 		afterBackgroundApply:      cfg.AfterBackgroundApply,
+		diskFull:                  cfg.DiskFull,
+		maxWALPendingBytes:        cfg.MaxWALPendingBytes,
+		admissionWALPendingFn:     cfg.AdmissionWALPendingFn,
 		traceSink:                 cfg.TraceSink,
 		commitWaitCh:              make(chan struct{}),
 		applyWaitCh:               make(chan struct{}),
@@ -382,6 +420,16 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		snapPins:                  make(map[uint64]walPinEntry),
 	}
 	r.applyCond = sync.NewCond(&r.applyStateMu)
+	if cfg.WALCoord != nil {
+		if src, ok := any(cfg.WALCoord).(walAdmissionSource); ok {
+			r.admissionSrc = src
+		}
+	}
+	if w != nil {
+		if src, ok := any(w).(walPendingBytesSource); ok {
+			r.walPendingSrc = src
+		}
+	}
 	r.hasTraceSink.Store(cfg.TraceSink != nil)
 	r.commitTracking.Store(cfg.CommitTracking)
 	r.autoPersist.Store(cfg.AutoPersist || cfg.AutoPersistInWAL)
@@ -434,6 +482,12 @@ func (r *Runtime) WAL() *wal.WAL { return r.wal }
 
 // HasWAL reports whether a WAL is attached to this runtime.
 func (r *Runtime) HasWAL() bool { return r.wal != nil }
+
+// AdmissionRejectCounts returns cumulative primary-write admission rejections
+// caused by node disk-full and WAL-pending backpressure, respectively.
+func (r *Runtime) AdmissionRejectCounts() (diskFull, walPending uint64) {
+	return r.admissionRejectedDiskFull.Load(), r.admissionRejectedWALPending.Load()
+}
 
 // WALPerShardLSN reports whether the attached WAL uses per-shard monotonic LSNs.
 func (r *Runtime) WALPerShardLSN() bool {

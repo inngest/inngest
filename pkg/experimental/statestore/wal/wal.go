@@ -439,6 +439,7 @@ type WAL struct {
 	pendingArena        []byte
 	pendingPooled       []*[]byte
 	pendingBytes        int
+	pendingBytesAtomic  atomic.Int64
 	pendingDone         chan struct{}
 	pendingAutoCommits  map[uint32]uint64
 	pendingLeaderWaiter bool
@@ -1885,6 +1886,7 @@ func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, ch
 		w.pendingPooled = append(w.pendingPooled, pooledBuf)
 	}
 	w.pendingBytes += sz
+	w.pendingBytesAtomic.Store(int64(w.pendingBytes))
 	w.stagedSeq++
 	mySeq := w.stagedSeq
 	if w.perShardLSN || r.Type == RecShardReset {
@@ -2744,6 +2746,7 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 		}
 	}
 	w.pendingBytes += addedBytes
+	w.pendingBytesAtomic.Store(int64(w.pendingBytes))
 	w.stagedSeq += uint64(len(prepared))
 	mySeq := w.stagedSeq
 	if w.perShardLSN {
@@ -3031,6 +3034,7 @@ func (w *WAL) leadFlushLocked() error {
 	w.recycleArena = nil
 	w.recyclePooled = nil
 	w.pendingBytes = 0
+	w.pendingBytesAtomic.Store(0)
 	w.firstPendingMono = 0
 
 	activeFile := w.active.file
@@ -5062,6 +5066,8 @@ func (w *WAL) Close() error {
 	w.pending = nil
 	w.pendingArena = nil
 	w.pendingPooled = nil
+	w.pendingBytes = 0
+	w.pendingBytesAtomic.Store(0)
 	w.recyclePending = nil
 	w.recycleArena = nil
 	w.recyclePooled = nil
@@ -5080,6 +5086,36 @@ func (w *WAL) Close() error {
 // DurableLSN returns the highest LSN guaranteed Fdatasync'd to disk.
 func (w *WAL) DurableLSN() uint64 {
 	return w.durableLSNAtomic.Load()
+}
+
+// PendingBytes returns the current number of buffered, unflushed WAL bytes
+// without acquiring the WAL mutex.
+func (w *WAL) PendingBytes() int64 {
+	if w == nil {
+		return 0
+	}
+	return w.pendingBytesAtomic.Load()
+}
+
+// FileStore returns the backing sys.FileStore for this WAL.
+func (w *WAL) FileStore() sys.FileStore {
+	if w == nil {
+		return nil
+	}
+	return w.fs
+}
+
+// DiskSpace reports available and total disk space from the WAL's backing
+// FileStore if it implements sys.DiskSpaceProvider.
+func (w *WAL) DiskSpace() (freeBytes, totalBytes uint64, ok bool) {
+	if w == nil || w.fs == nil {
+		return 0, 0, false
+	}
+	p, ok := w.fs.(sys.DiskSpaceProvider)
+	if !ok {
+		return 0, 0, false
+	}
+	return p.DiskSpace()
 }
 
 // StagedLSN returns the highest LSN accepted into the WAL (including buffered

@@ -151,6 +151,23 @@ func (s *SimFS) SetCapacityLimit(maxBytes int64) {
 	s.maxTotalBytes = maxBytes
 }
 
+// DiskSpace reports simulated available and total disk space when a capacity
+// limit is configured via SetCapacityLimit. When unlimited (maxTotalBytes <= 0),
+// it returns (0, 0, false).
+func (s *SimFS) DiskSpace() (freeBytes, totalBytes uint64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxTotalBytes <= 0 {
+		return 0, 0, false
+	}
+	live := s.totalLiveBytesLocked()
+	free := s.maxTotalBytes - live
+	if free < 0 {
+		free = 0
+	}
+	return uint64(free), uint64(s.maxTotalBytes), true
+}
+
 // SetRequireAlignedIO enforces O_DIRECT-style alignment on Pread and Pwrite.
 // When align > 0, both offset and buffer length must be multiples of align or
 // ErrUnalignedIO is returned. Setting align <= 0 disables the check.
@@ -347,7 +364,10 @@ func (s *SimFS) Open(name string) (File, error) {
 	return &simFileHandle{fs: s, data: ino, epoch: s.crashEpoch}, nil
 }
 
-var _ sys.Locker = (*SimFS)(nil)
+var (
+	_ sys.Locker            = (*SimFS)(nil)
+	_ sys.DiskSpaceProvider = (*SimFS)(nil)
+)
 
 // simLock is one owner's exclusive lock on a name in SimFS.
 type simLock struct {

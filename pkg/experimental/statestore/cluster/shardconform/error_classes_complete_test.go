@@ -703,8 +703,20 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 			strings.Join(stale, "\n  "))
 	}
 
-	if got := shard.Classify(&shard.OverloadError{Reason: shard.OverloadBackpressure}); got != shard.ClassTransient {
-		t.Errorf("shard.Classify(&shard.OverloadError{}) = %s, want %s", got, shard.ClassTransient)
+	for _, reason := range []shard.OverloadReason{
+		shard.OverloadOverlayBudget,
+		shard.OverloadStagedRecords,
+		shard.OverloadBackpressure,
+		shard.OverloadArenaMemory,
+		shard.OverloadWALPending,
+		shard.OverloadDiskFull,
+	} {
+		if got := shard.Classify(&shard.OverloadError{Reason: reason}); got != shard.ClassTransient {
+			t.Errorf("shard.Classify(&shard.OverloadError{Reason: %s}) = %s, want %s", reason, got, shard.ClassTransient)
+		}
+	}
+	if got := shard.OverloadDiskFull.String(); got != "disk_full" {
+		t.Errorf("shard.OverloadDiskFull.String() = %q, want %q", got, "disk_full")
 	}
 	if got := shard.Classify(shard.WrapClass(shard.ClassTransient, kvstore.ErrNotFound)); got != shard.ClassTransient {
 		t.Errorf("shard.Classify(WrapClass(Transient, ...)) = %s, want %s", got, shard.ClassTransient)

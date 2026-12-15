@@ -47,6 +47,36 @@ func (r *Runtime) EndEngineOp() {
 	r.applyStateMu.Unlock()
 }
 
+// CheckWriteAdmission performs a lock-free, zero-allocation admission check
+// for primary client writes against node disk-full and WAL-pending limits.
+// Reads, follower replication, barriers, truncation, snapshot installs,
+// checkpoints, and WAL reclamation must never call CheckWriteAdmission.
+func (r *Runtime) CheckWriteAdmission() error {
+	if (r.diskFull != nil && r.diskFull.Load()) || (r.admissionSrc != nil && r.admissionSrc.DiskFull()) {
+		r.admissionRejectedDiskFull.Add(1)
+		return errOverloadDiskFull
+	}
+	maxPending := r.maxWALPendingBytes
+	if maxPending <= 0 && r.admissionSrc != nil {
+		maxPending = r.admissionSrc.MaxWALPendingBytes()
+	}
+	if maxPending > 0 {
+		var pending int64
+		if r.admissionWALPendingFn != nil {
+			pending = r.admissionWALPendingFn()
+		} else if r.admissionSrc != nil {
+			pending = r.admissionSrc.WALPendingBytes()
+		} else if r.walPendingSrc != nil {
+			pending = r.walPendingSrc.PendingBytes()
+		}
+		if pending >= maxPending {
+			r.admissionRejectedWALPending.Add(1)
+			return errOverloadWALPending
+		}
+	}
+	return nil
+}
+
 // Stage assigns the WAL record an LSN before the caller adds it to the
 // overlay.  the caller holds the engine ordering lock across both operations
 // so replay sees the same order.
@@ -67,6 +97,9 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 		return Staged{}, ErrClosed
 	}
 	if err := r.UnhealthyError(); err != nil {
+		return Staged{}, err
+	}
+	if err := r.CheckWriteAdmission(); err != nil {
 		return Staged{}, err
 	}
 

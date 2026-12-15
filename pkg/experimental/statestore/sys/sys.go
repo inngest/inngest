@@ -135,6 +135,12 @@ type Locker interface {
 	Lock(name string) (io.Closer, error)
 }
 
+// DiskSpaceProvider is optionally implemented by a FileStore that can
+// report available and total disk space for its backing directory.
+type DiskSpaceProvider interface {
+	DiskSpace() (freeBytes, totalBytes uint64, ok bool)
+}
+
 // OSFileStore is the production FileStore backed by the real OS filesystem.
 // On unix platforms with flock and on Windows (LockFileEx) it also implements
 // Locker. On other platforms it does not, and stores open without a directory
@@ -287,8 +293,9 @@ func (o *osFile) Size() (int64, error) {
 }
 
 var (
-	_ Preallocator     = (*osFile)(nil)
-	_ PageCacheAdviser = (*osFile)(nil)
+	_ DiskSpaceProvider = (*OSFileStore)(nil)
+	_ Preallocator      = (*osFile)(nil)
+	_ PageCacheAdviser  = (*osFile)(nil)
 )
 
 // PauseDeleteRecorder observes pause deletions triggered by RunService.Delete

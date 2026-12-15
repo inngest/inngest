@@ -4,10 +4,17 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"math/bits"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+)
+
+const (
+	defaultDiskRejectUsedPct  = 90
+	defaultDiskRecoverUsedPct = 85
 )
 
 // DefaultDrainBytesPerSec is the default node-wide drain bandwidth cap
@@ -168,6 +175,18 @@ type NodeWALCoordinator struct {
 	resetGen       map[uint32]uint64
 	forgotten      map[uint32]struct{}
 	autoSyncShards map[uint32]struct{}
+
+	// Lock-free disk-full and WAL-pending admission state. diskMu serializes
+	// SetDiskSpaceLimits and UpdateDiskSpace transitions so concurrent updates
+	// never observe torn threshold sets while hot-path readers stay lock-free.
+	diskMu sync.Mutex
+	diskFull           atomic.Bool
+	freeDiskBytes      atomic.Uint64
+	totalDiskBytes     atomic.Uint64
+	minFreeDiskBytes   atomic.Uint64
+	rejectUsedPct      atomic.Int32
+	recoverUsedPct     atomic.Int32
+	maxWALPendingBytes atomic.Int64
 }
 
 // NewNodeWALCoordinator creates a coordinator around shared WAL w.
@@ -185,7 +204,7 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 			forgotten[sid] = struct{}{}
 		}
 	}
-	return &NodeWALCoordinator{
+	c := &NodeWALCoordinator{
 		wal:            w,
 		clock:          clock,
 		drain:          NewDrainLimiter(DefaultDrainBytesPerSec, clock),
@@ -194,6 +213,9 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 		forgotten:      forgotten,
 		autoSyncShards: make(map[uint32]struct{}),
 	}
+	c.rejectUsedPct.Store(defaultDiskRejectUsedPct)
+	c.recoverUsedPct.Store(defaultDiskRecoverUsedPct)
+	return c
 }
 
 // WAL returns the underlying shared *WAL.
@@ -582,4 +604,136 @@ func (c *NodeWALCoordinator) Close() error {
 		return nil
 	}
 	return c.wal.Close()
+}
+
+func normalizeDiskUsedPct(rejectUsedPct, recoverUsedPct int) (int, int) {
+	if rejectUsedPct <= 0 || rejectUsedPct >= 100 {
+		rejectUsedPct = defaultDiskRejectUsedPct
+	} else if rejectUsedPct < 2 {
+		rejectUsedPct = 2
+	}
+	if recoverUsedPct <= 0 || recoverUsedPct >= rejectUsedPct {
+		recoverUsedPct = max(1, rejectUsedPct-5)
+	}
+	return rejectUsedPct, recoverUsedPct
+}
+
+// mul64LE reports whether a*b <= c*d using exact 128-bit unsigned products.
+func mul64LE(a, b, c, d uint64) bool {
+	ahi, alo := bits.Mul64(a, b)
+	chi, clo := bits.Mul64(c, d)
+	return ahi < chi || (ahi == chi && alo <= clo)
+}
+
+// mul64GE reports whether a*b >= c*d using exact 128-bit unsigned products.
+func mul64GE(a, b, c, d uint64) bool {
+	ahi, alo := bits.Mul64(a, b)
+	chi, clo := bits.Mul64(c, d)
+	return ahi > chi || (ahi == chi && alo >= clo)
+}
+
+// SetDiskSpaceLimits configures the disk-full admission thresholds. Out-of-range
+// rejectUsedPct values (<= 0 or >= 100) default to 90, rejectUsedPct == 1 is
+// clamped to 2 to preserve strict hysteresis, and invalid recoverUsedPct values
+// default to max(1, rejectUsedPct-5).
+func (c *NodeWALCoordinator) SetDiskSpaceLimits(minFreeBytes uint64, rejectUsedPct, recoverUsedPct int) {
+	rejectUsedPct, recoverUsedPct = normalizeDiskUsedPct(rejectUsedPct, recoverUsedPct)
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+	c.minFreeDiskBytes.Store(minFreeBytes)
+	c.rejectUsedPct.Store(int32(rejectUsedPct))
+	c.recoverUsedPct.Store(int32(recoverUsedPct))
+}
+
+// SetMaxWALPendingBytes configures the admission cap on buffered, unflushed WAL
+// bytes (0 disables the cap).
+func (c *NodeWALCoordinator) SetMaxWALPendingBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	c.maxWALPendingBytes.Store(maxBytes)
+}
+
+// DiskFull reports whether the coordinator's disk-full admission latch is
+// currently tripped. Lock-free for hot write paths.
+func (c *NodeWALCoordinator) DiskFull() bool {
+	return c.diskFull.Load()
+}
+
+// MaxWALPendingBytes returns the configured WAL pending-bytes admission cap
+// (0 = disabled). Lock-free.
+func (c *NodeWALCoordinator) MaxWALPendingBytes() int64 {
+	return c.maxWALPendingBytes.Load()
+}
+
+// WALPendingBytes returns the underlying WAL's current buffered, unflushed
+// byte count. Lock-free.
+func (c *NodeWALCoordinator) WALPendingBytes() int64 {
+	if c.wal == nil {
+		return 0
+	}
+	return c.wal.PendingBytes()
+}
+
+// DiskSpaceSnapshot returns the most recently observed free bytes, total bytes,
+// and disk-full latch state. Lock-free.
+func (c *NodeWALCoordinator) DiskSpaceSnapshot() (freeBytes, totalBytes uint64, diskFull bool) {
+	return c.freeDiskBytes.Load(), c.totalDiskBytes.Load(), c.diskFull.Load()
+}
+
+// UpdateDiskSpace records a new disk space sample and updates the disk-full
+// latch using hysteresis on both the used-percentage ceiling and the free-byte
+// floor (1.5x recovery floor, capped at totalBytes when minFreeBytes <= totalBytes).
+func (c *NodeWALCoordinator) UpdateDiskSpace(freeBytes, totalBytes uint64) bool {
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+
+	minFree := c.minFreeDiskBytes.Load()
+	rejectPct, recoverPct := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
+
+	pctTripped := totalBytes > 0 && mul64LE(freeBytes, 100, totalBytes, uint64(100-rejectPct))
+	bytesTripped := minFree > 0 && freeBytes < minFree
+	tripped := pctTripped || bytesTripped
+
+	var nextFull bool
+	if c.diskFull.Load() {
+		pctRecovered := totalBytes == 0 || mul64GE(freeBytes, 100, totalBytes, uint64(100-recoverPct))
+		bytesRecovered := true
+		if minFree > 0 {
+			recoverMinFree := minFree
+			if half := minFree / 2; recoverMinFree > math.MaxUint64-half {
+				recoverMinFree = math.MaxUint64
+			} else {
+				recoverMinFree += half
+			}
+			if totalBytes > 0 && minFree <= totalBytes && recoverMinFree > totalBytes {
+				recoverMinFree = totalBytes
+			}
+			bytesRecovered = freeBytes >= recoverMinFree
+		}
+		nextFull = tripped || !pctRecovered || !bytesRecovered
+	} else {
+		nextFull = tripped
+	}
+
+	c.freeDiskBytes.Store(freeBytes)
+	c.totalDiskBytes.Store(totalBytes)
+	c.diskFull.Store(nextFull)
+	return nextFull
+}
+
+// RefreshDiskSpace probes the underlying WAL's backing FileStore for disk space
+// and feeds the sample into UpdateDiskSpace. If the backing FileStore does not
+// report disk space (e.g., unlimited SimFS), it returns ok=false without
+// altering the disk-full latch.
+func (c *NodeWALCoordinator) RefreshDiskSpace() (freeBytes, totalBytes uint64, diskFull bool, ok bool) {
+	if c.wal == nil {
+		return 0, 0, c.diskFull.Load(), false
+	}
+	free, total, ok := c.wal.DiskSpace()
+	if !ok {
+		return 0, 0, c.diskFull.Load(), false
+	}
+	full := c.UpdateDiskSpace(free, total)
+	return free, total, full, true
 }

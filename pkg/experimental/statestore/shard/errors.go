@@ -136,6 +136,7 @@ const (
 	OverloadBackpressure
 	OverloadArenaMemory
 	OverloadWALPending
+	OverloadDiskFull
 )
 
 // String returns the canonical wire/metric label for r.
@@ -153,10 +154,17 @@ func (r OverloadReason) String() string {
 		return "arena_memory"
 	case OverloadWALPending:
 		return "wal_pending"
+	case OverloadDiskFull:
+		return "disk_full"
 	default:
 		return fmt.Sprintf("overload_reason(%d)", uint8(r))
 	}
 }
+
+var (
+	errOverloadDiskFull   = &OverloadError{Reason: OverloadDiskFull, Detail: "node disk headroom below reserve"}
+	errOverloadWALPending = &OverloadError{Reason: OverloadWALPending, Detail: "wal pending bytes exceeded limit"}
+)
 
 // OverloadError is a typed retryable overload error shared by client writes and
 // follower replication acks.
