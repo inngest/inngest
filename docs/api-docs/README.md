@@ -54,7 +54,7 @@ production commands are equivalent to:
 ```sh
 make docs
 cd docs/api-docs
-vercel pull --yes --environment=production
+vercel pull --yes --scope inngest --environment=production
 vercel build --prod
 vercel deploy --prebuilt --prod
 ```

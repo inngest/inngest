@@ -54,7 +54,7 @@ jobs:
 
       - name: Pull Vercel project settings
         working-directory: docs/api-docs
-        run: vercel pull --yes --environment="${{ inputs.environment }}"
+        run: vercel pull --yes --scope inngest --environment="${{ inputs.environment }}"
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
 
