@@ -10,6 +10,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { RoleEditor } from './RoleEditor';
 import { RoleSettings } from './RoleSettings';
 
 const clerk = {
@@ -583,4 +584,70 @@ it('updates grants but prevents deleting an assigned role', async () => {
       }),
     ),
   );
+});
+
+it('clears the reserved role without demoting the admin', async () => {
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Edit Read only role' }),
+  );
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Clear reserved role' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm clear' }));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/members/admin/demotion',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+      }),
+    ),
+  );
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('keeps older grants on rename and asks before expanding them', async () => {
+  const save = vi.fn();
+  const old = ['runs:read:get'];
+  render(
+    <TooltipProvider delayDuration={0}>
+      <RoleEditor
+        busy={false}
+        role={{ name: 'Legacy', id: 'old', grants: old }}
+        groups={[
+          {
+            resource: 'runs',
+            read: [...old, 'runs:read:get_trace'],
+            write: ['runs:write:cancel'],
+          },
+          { resource: 'insights', read: ['insights:read:query'], write: [] },
+        ]}
+        assigned={[]}
+        restoredFor={[]}
+        close={vi.fn()}
+        save={save}
+      />
+    </TooltipProvider>,
+  );
+  const button = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Save changes',
+  });
+  fireEvent.change(screen.getByDisplayValue('Legacy'), {
+    target: { value: 'Renamed' },
+  });
+  fireEvent.click(button);
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({ body: { name: 'Renamed', grants: old } }),
+  );
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
+  expect(button.disabled).toBe(true);
+  fireEvent.click(
+    screen.getByRole('checkbox', { name: /Include runs:read:get_trace/ }),
+  );
+  expect(button.disabled).toBe(false);
+  fireEvent.click(screen.getByRole('radio', { name: 'Insights: Read' }));
+  expect(button.disabled).toBe(true);
+  expect(
+    screen.getByText(/Select Read or Write for both Events and Runs/),
+  ).toBeTruthy();
 });

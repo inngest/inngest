@@ -115,6 +115,7 @@ function DirectoryEditor({
         method,
         headers: { 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(10000),
       });
       if (!response.ok)
         throw new Error(
@@ -139,7 +140,18 @@ function DirectoryEditor({
     },
   });
   if (directory.error && !directory.data)
-    return <Alert severity="error">{directory.error.message}</Alert>;
+    return (
+      <Alert severity="error">
+        {directory.error.message}{' '}
+        <button
+          className="underline"
+          disabled={directory.isFetching}
+          onClick={() => directory.refetch()}
+        >
+          Retry
+        </button>
+      </Alert>
+    );
   if (!directory.data)
     return <p className="text-muted p-6">Loading members…</p>;
 
@@ -467,6 +479,7 @@ function DirectoryEditor({
         >
           {panel === 'invite' ? (
             <InviteMember
+              enabled={enabled}
               roles={roles}
               inviteAdmin={(emailAddress) =>
                 change.mutate({
@@ -722,6 +735,7 @@ function RoleSelect({
 }
 
 function InviteMember({
+  enabled,
   inviteAdmin,
   roles,
   busy,
@@ -732,6 +746,7 @@ function InviteMember({
   busy: boolean;
   close: () => void;
   save: (change: Change) => void;
+  enabled: boolean;
   inviteAdmin: (email: string) => void;
 }) {
   const [email, setEmail] = useState('');
@@ -777,6 +792,10 @@ function InviteMember({
           {role === 'org:admin'
             ? 'Admins have full access to all environments and can manage members and roles.'
             : 'This role applies to all environments, including production.'}
+          {!enabled &&
+            role &&
+            !isBuiltIn(role) &&
+            ' Preparing this invitation turns on custom roles, even if delivery fails. New members will need a role. Current members keep their access.'}
         </p>
       </div>
       <div className="border-subtle flex justify-end gap-2 border-t pt-4">
