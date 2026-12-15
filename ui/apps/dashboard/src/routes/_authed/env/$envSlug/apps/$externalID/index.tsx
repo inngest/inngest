@@ -102,19 +102,25 @@ function AppPage() {
           <WorkersSection appID={appRes.data.id} />
         )}
 
-        <div>
-          <h4 className="text-subtle mb-4 text-xl">
-            Functions ({appRes.data.functions.length})
-          </h4>
-          <FunctionList
-            envSlug={envSlug}
-            functions={appRes.data.functions}
-            pathCreator={{
-              function: pathCreator.function,
-              eventType: pathCreator.eventType,
-            }}
-          />
-        </div>
+        {appRes.data.functions ? (
+          <div>
+            <h4 className="text-subtle mb-4 text-xl">
+              Functions ({appRes.data.functions.length})
+            </h4>
+            <FunctionList
+              envSlug={envSlug}
+              functions={appRes.data.functions}
+              pathCreator={{
+                function: pathCreator.function,
+                eventType: pathCreator.eventType,
+              }}
+            />
+          </div>
+        ) : (
+          <p className="text-subtle text-sm">
+            You need access to functions to see this list.
+          </p>
+        )}
       </div>
     </div>
   );

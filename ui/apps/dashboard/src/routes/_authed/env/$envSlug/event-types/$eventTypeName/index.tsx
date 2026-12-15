@@ -59,32 +59,38 @@ function EventTypeDashboard() {
       </main>
       <aside className="border-subtle bg-canvasSubtle overflow-y-auto border border-t-0 px-6 py-4">
         <Block title="Triggered Functions">
-          {eventType && eventType.functions.length > 0
-            ? eventType.functions.map((f) => (
-                <Link
-                  to={pathCreator.function({
-                    envSlug,
-                    functionSlug: encodeURIComponent(f.slug),
-                  })}
-                  key={f.id}
-                  className="border-subtle bg-canvasBase hover:bg-canvasMuted mb-4 block overflow-hidden rounded border p-4"
-                >
-                  <div className="flex min-w-0 items-center">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex min-w-0 items-center">
-                        <FunctionsIcon className="h-5 w-5 pr-2" />
-                        <p className="truncate font-medium">{f.name}</p>
-                      </div>
+          {eventType && !eventType.functions ? (
+            <p className="text-subtle text-sm">
+              You need access to functions to see this list.
+            </p>
+          ) : eventType?.functions?.length ? (
+            eventType.functions.map((f) => (
+              <Link
+                to={pathCreator.function({
+                  envSlug,
+                  functionSlug: encodeURIComponent(f.slug),
+                })}
+                key={f.id}
+                className="border-subtle bg-canvasBase hover:bg-canvasMuted mb-4 block overflow-hidden rounded border p-4"
+              >
+                <div className="flex min-w-0 items-center">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center">
+                      <FunctionsIcon className="h-5 w-5 pr-2" />
+                      <p className="truncate font-medium">{f.name}</p>
                     </div>
-                    <RiArrowRightSLine className="h-5" />
                   </div>
-                </Link>
-              ))
-            : !isLoading && (
-                <p className="my-4 text-sm leading-6">
-                  No functions triggered by this event.
-                </p>
-              )}
+                  <RiArrowRightSLine className="h-5" />
+                </div>
+              </Link>
+            ))
+          ) : (
+            !isLoading && (
+              <p className="my-4 text-sm leading-6">
+                No functions triggered by this event.
+              </p>
+            )
+          )}
         </Block>
       </aside>
     </div>

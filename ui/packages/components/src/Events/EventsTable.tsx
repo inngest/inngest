@@ -136,6 +136,7 @@ export function EventsTable({
     queryKey: [
       'events',
       {
+        includeRuns: !!getEventRuns,
         eventNames: filteredEvent || eventNames || null,
         source,
         startTime: calculatedStartTime.toISOString(),

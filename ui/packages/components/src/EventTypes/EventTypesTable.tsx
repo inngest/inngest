@@ -22,12 +22,14 @@ import EventTypesStatusFilter from './EventTypesStatusFilter';
 import { useColumns } from './columns';
 
 export function EventTypesTable({
+  includeFunctions = true,
   getEventTypes,
   getEventTypeVolume,
   pathCreator,
   emptyActions,
   eventTypeActions,
 }: {
+  includeFunctions?: boolean;
   emptyActions: React.ReactNode;
   eventTypeActions: (props: Row<EventType>) => React.ReactElement;
   pathCreator: {
@@ -114,7 +116,7 @@ export function EventTypesTable({
     refetch,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ['event-types', { orderBy, archived, nameSearch }],
+    queryKey: ['event-types', { orderBy, archived, nameSearch, includeFunctions }],
     queryFn: ({ pageParam }: { pageParam: string | null }) =>
       getEventTypes({ orderBy, cursor: pageParam, archived, nameSearch }),
     refetchOnWindowFocus: false,

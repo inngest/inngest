@@ -9,6 +9,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useClient } from 'urql';
 
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 import { type AppsQuery } from '@/gql/graphql';
 
 export type FlattenedApp = Omit<
@@ -26,11 +27,11 @@ export type FlattenedApp = Omit<
   sdkVersion?: string;
   status?: string;
   url?: string | null;
-  functions: Function[];
+  functions?: Function[];
 };
 
 const query = graphql(`
-  query Apps($envID: ID!, $filter: AppsFilter!) {
+  query Apps($envID: ID!, $filter: AppsFilter!, $includeFunctions: Boolean!) {
     environment: workspace(id: $envID) {
       apps(filter: $filter) {
         id
@@ -61,7 +62,7 @@ const query = graphql(`
           status
           url
         }
-        functions {
+        functions @include(if: $includeFunctions) {
           id
           name
           slug
@@ -85,14 +86,18 @@ export function useApps({
   userId: string | null | undefined;
 }) {
   const client = useClient();
+  const includeFunctions = useCanQuery(
+    'functions:read:list',
+    'functions:read:get',
+  );
 
   return useQuery({
-    queryKey: ['apps', envID, isArchived, userId],
+    queryKey: ['apps', envID, isArchived, userId, includeFunctions],
     queryFn: async () => {
       const result = await client
         .query(
           query,
-          { envID, filter: { archived: isArchived } },
+          { envID, filter: { archived: isArchived }, includeFunctions },
           { requestPolicy: 'network-only' },
         )
         .toPromise();
@@ -145,7 +150,7 @@ export function useApps({
               // method. Hosted connect apps report CONNECT, like self-hosted
               // ones, so they don't get the pill yet.
               isDeployedOnInngest: app.method === methodTypes.InngestServe,
-              functions: functions.map((fn) => ({
+              functions: functions?.map((fn) => ({
                 ...fn,
                 triggers: fn.triggers,
               })),
