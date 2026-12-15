@@ -256,6 +256,18 @@ func fieldSchema(field protoreflect.FieldDescriptor, seen map[protoreflect.FullN
 		}
 		target["enum"] = values
 	}
+	if options := apiv2endpoint.FieldSchema(field); options != nil {
+		if pattern := options.GetPattern(); pattern != "" {
+			schema["pattern"] = pattern
+		}
+		// OpenAPI's proto3 numeric bounds have no presence; zero is unset.
+		if minimum := options.GetMinimum(); minimum != 0 {
+			schema["minimum"] = minimum
+		}
+		if maximum := options.GetMaximum(); maximum != 0 {
+			schema["maximum"] = maximum
+		}
+	}
 	if description := apiv2endpoint.FieldDescription(field); description != "" {
 		schema["description"] = description
 	}
