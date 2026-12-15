@@ -18,22 +18,10 @@ import { useMutation, useQuery } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
-import { ReplayRunStatus } from '@/gql/graphql';
+import { GetHistoryLimitDocument, ReplayRunStatus } from '@/gql/graphql';
 import { pathCreator } from '@/utils/urls';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { useNavigate } from '@tanstack/react-router';
-
-const GetAccountEntitlementsDocument = graphql(`
-  query GetAccountEntitlements {
-    account {
-      entitlements: ents {
-        history {
-          limit
-        }
-      }
-    }
-  }
-`);
 
 const GetReplayRunCountsDocument = graphql(`
   query GetReplayRunCounts($environmentID: ID!, $functionSlug: String!, $from: Time!, $to: Time!) {
@@ -121,10 +109,10 @@ export default function NewReplayModal({
   const environment = useEnvironment();
 
   const [{ data: planData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
+    query: GetHistoryLimitDocument,
   });
 
-  const logRetention = planData?.account.entitlements.history.limit || 7;
+  const logRetention = planData?.account.historyLimit || 7;
   const upgradeCutoff = subtractDuration(new Date(), { days: logRetention });
 
   const {

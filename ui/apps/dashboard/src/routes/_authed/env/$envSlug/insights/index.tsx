@@ -1,4 +1,4 @@
-import { GetAccountEntitlementsDocument } from '@/gql/graphql';
+import { GetHistoryLimitDocument } from '@/gql/graphql';
 import { useQuery } from 'urql';
 
 import { createFileRoute } from '@tanstack/react-router';
@@ -51,9 +51,9 @@ function InsightsComponent() {
     useState(true);
 
   const [{ data: entitlementsData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
+    query: GetHistoryLimitDocument,
   });
-  const historyWindow = entitlementsData?.account.entitlements.history.limit;
+  const historyWindow = entitlementsData?.account.historyLimit;
 
   const search = Route.useSearch();
   const deepLinkQueryId =

@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.57.0] - 2026-12-15
+
+### 🚀 Features
+
+- *(cli)* Log in from inngest deploy when there is no login (#5452)
+
+### 🐛 Bug Fixes
+
+- Prevent root span from inheriting child status in dev server (#5433) (#5435)
+- *(mcp)* Clarify compute image upload requirements (#5429)
+- *(dashboard)* Some local dev hygiene for the dashboard (#5425)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Push homebrew cask to tap directly after notarization (#5441)
+
 ## [v1.56.0] - 2026-12-13
 
 ### 🚀 Features
@@ -20,6 +36,7 @@ All notable changes to this project will be documented in this file.
 
 - *(loops)* Rename to objects (#5424)
 - *(release)* Allow release of un-notarized npm (#5439)
+- *(release)* V1.56.0 (#5422)
 
 ## [v1.55.0] - 2026-12-10
 

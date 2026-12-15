@@ -5,19 +5,15 @@ import { useCanQuery } from '@/queries/usePermissions';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const query = graphql(`
-  query GetAccountEntitlements {
+  query GetHistoryLimit {
     account {
-      entitlements: ents {
-        history {
-          limit
-        }
-      }
+      historyLimit
     }
   }
 `);
 
 export function useAccountFeatures() {
-  const allowed = useCanQuery('accounts:read:get');
+  const allowed = useCanQuery('accounts:read:profile');
   const res = useSkippableGraphQLQuery({
     query,
     variables: {},
@@ -26,7 +22,7 @@ export function useAccountFeatures() {
 
   if (res.data) {
     const features: Features = {
-      history: res.data.account.entitlements.history.limit || 7,
+      history: res.data.account.historyLimit || 7,
     };
 
     return {

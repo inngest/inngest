@@ -22,7 +22,7 @@ import { useQuery } from 'urql';
 import { formatCompactNumber } from '@/components/InfraDashboard/utils';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
-import { GetAccountEntitlementsDocument } from '@/gql/graphql';
+import { GetHistoryLimitDocument } from '@/gql/graphql';
 import { CHART_COLORS } from '../InsightsMetrics/colors';
 import { Section, SectionGroupHeading } from '../InsightsMetrics/Section';
 import { AIOverviewEmptyState } from './EmptyState';
@@ -52,7 +52,10 @@ import { RankedTable } from '../InsightsMetrics/RankedTable';
 import { ViewToggle, type ViewMode } from '../InsightsMetrics/ViewToggle';
 import { TrendChart } from '../InsightsMetrics/TrendChart';
 import { TREND_BUCKET_LIMIT } from '../InsightsMetrics/queries';
-import { sortingToOrderBy, useInsightsMetric } from '../InsightsMetrics/useInsightsMetric';
+import {
+  sortingToOrderBy,
+  useInsightsMetric,
+} from '../InsightsMetrics/useInsightsMetric';
 import {
   sumValues,
   toListItems,
@@ -70,8 +73,18 @@ const formatRuns = (value: number) => `${formatCompactNumber(value)} runs`;
 // alongside it in the same row (see InsightsMetrics/queries.ts), so the
 // tooltip can show token counts without adding a visual series for them.
 const TOKEN_TOOLTIP_EXTRAS: TooltipExtra[] = [
-  { valueName: 'input_tokens', label: 'Input tokens', format: formatCompactNumber, defaultValue: 0 },
-  { valueName: 'output_tokens', label: 'Output tokens', format: formatCompactNumber, defaultValue: 0 },
+  {
+    valueName: 'input_tokens',
+    label: 'Input tokens',
+    format: formatCompactNumber,
+    defaultValue: 0,
+  },
+  {
+    valueName: 'output_tokens',
+    label: 'Output tokens',
+    format: formatCompactNumber,
+    defaultValue: 0,
+  },
 ];
 
 const FunctionLookupDocument = graphql(`
@@ -97,13 +110,18 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
   const [duration] = useSearchParam('duration');
   const batchUpdate = useBatchedSearchParams();
   const [selectedFns, setFns, removeFns] = useStringArraySearchParam('fns');
-  const [latencyByModelView, setLatencyByModelView] = useState<ViewMode>('chart');
-  const [latencyByFunctionView, setLatencyByFunctionView] = useState<ViewMode>('chart');
+  const [latencyByModelView, setLatencyByModelView] =
+    useState<ViewMode>('chart');
+  const [latencyByFunctionView, setLatencyByFunctionView] =
+    useState<ViewMode>('chart');
   // Changing these re-issues the ai_latency_by_model/ai_latency_by_function
   // queries with a new orderBy (see useInsightsMetric below) — sorting the
   // table re-sorts the chart's rows too, since both views share one query.
-  const [latencyByModelSort, setLatencyByModelSort] = useState<SortingState>([]);
-  const [latencyByFunctionSort, setLatencyByFunctionSort] = useState<SortingState>([]);
+  const [latencyByModelSort, setLatencyByModelSort] = useState<SortingState>(
+    [],
+  );
+  const [latencyByFunctionSort, setLatencyByFunctionSort] =
+    useState<SortingState>([]);
 
   const parsedDuration = duration ? parseDuration(duration) : '';
   const parsedStart = toDate(start);
@@ -131,15 +149,19 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
   const functionIDs = selectedFns?.length ? selectedFns : null;
 
   const [{ data: accountData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
+    query: GetHistoryLimitDocument,
   });
-  const daysAgoMax = accountData?.account.entitlements.history.limit ?? 7;
+  const daysAgoMax = accountData?.account.historyLimit ?? 7;
 
   // One InsightsMetric request per widget (see InsightsMetrics/queries.ts) —
   // topFunctionsByRuns/topFunctionsByCost omit functionIDs since they're
   // env-wide rankings, so they don't refetch when the function filter
   // changes.
-  const headline = useInsightsMetric('ai_headline', { workspaceID, functionIDs, range: timeRange });
+  const headline = useInsightsMetric('ai_headline', {
+    workspaceID,
+    functionIDs,
+    range: timeRange,
+  });
   const tokenTrend = useInsightsMetric('ai_token_trend', {
     workspaceID,
     functionIDs,
@@ -196,12 +218,15 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
     range: timeRange,
     limit: 10,
   });
-  const mostExpensiveSessions = useInsightsMetric('ai_most_expensive_sessions', {
-    workspaceID,
-    functionIDs,
-    range: timeRange,
-    limit: 10,
-  });
+  const mostExpensiveSessions = useInsightsMetric(
+    'ai_most_expensive_sessions',
+    {
+      workspaceID,
+      functionIDs,
+      range: timeRange,
+      limit: 10,
+    },
+  );
   const costPerRunTrend = useInsightsMetric('ai_avg_cost_per_run_trend', {
     workspaceID,
     functionIDs,
@@ -254,7 +279,11 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
     (v) => v.name === 'calls' && v.value > 0,
   );
   const showEmptyState =
-    isDefaultView && !headline.fetching && !headline.error && headline.data && !hasAnyCalls;
+    isDefaultView &&
+    !headline.fetching &&
+    !headline.error &&
+    headline.data &&
+    !hasAnyCalls;
 
   const defaultRange =
     parsedStart && parsedEnd
@@ -268,7 +297,9 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
     <div className="bg-canvasBase no-scrollbar min-h-0 w-full flex-1 overflow-y-auto [&::-webkit-scrollbar]:hidden">
       <div className="mx-auto w-full max-w-[1500px] px-6 pb-6">
         {showEmptyState && <AIOverviewEmptyState compact className="mt-3" />}
-        {error && <Error message="There was an error loading the AI Overview." />}
+        {error && (
+          <Error message="There was an error loading the AI Overview." />
+        )}
 
         <div className="bg-canvasBase flex flex-row items-center gap-1.5 pb-3 pt-6">
           <SelectGroup>
@@ -281,7 +312,8 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               defaultValue={defaultRange}
               onDaysChange={(r: RangeChangeProps) => {
                 batchUpdate({
-                  duration: r.type === 'relative' ? durationToString(r.duration) : null,
+                  duration:
+                    r.type === 'relative' ? durationToString(r.duration) : null,
                   start: r.type === 'absolute' ? r.start.toISOString() : null,
                   end: r.type === 'absolute' ? r.end.toISOString() : null,
                 });
@@ -300,7 +332,11 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
             values={withTotalTokens(toScalarValues(headline.data))}
             isLoading={headline.fetching && !headline.data}
             tiles={[
-              { valueName: 'runs', label: 'AI runs', format: formatCompactNumber },
+              {
+                valueName: 'runs',
+                label: 'AI runs',
+                format: formatCompactNumber,
+              },
               {
                 valueName: 'cost',
                 label: 'Estimated Cost',
@@ -368,7 +404,14 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
                   color: CHART_COLORS[0],
                 },
               ]}
-              tooltipExtras={[{ valueName: 'cost', label: 'Cost', format: formatCost, defaultValue: 0 }]}
+              tooltipExtras={[
+                {
+                  valueName: 'cost',
+                  label: 'Cost',
+                  format: formatCost,
+                  defaultValue: 0,
+                },
+              ]}
               defaultValue={0}
             />
           </Section>
@@ -381,7 +424,9 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
             <div className="flex flex-col gap-4 lg:flex-row">
               <CategoricalChart
                 items={toListItems(topFunctionsByRuns.data)}
-                isLoading={topFunctionsByRuns.fetching && !topFunctionsByRuns.data}
+                isLoading={
+                  topFunctionsByRuns.fetching && !topFunctionsByRuns.data
+                }
                 valueName="runs"
                 valueLabel="Runs"
                 colors={CHART_COLORS}
@@ -392,16 +437,24 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               />
               <ChartLegend
                 items={toListItems(topFunctionsByRuns.data)}
-                isLoading={topFunctionsByRuns.fetching && !topFunctionsByRuns.data}
+                isLoading={
+                  topFunctionsByRuns.fetching && !topFunctionsByRuns.data
+                }
                 valueName="runs"
                 colors={CHART_COLORS}
                 format={formatRuns}
-                renderIdentifier={(id) => renderFunctionLink(id, envSlug, functionsBySlug)}
+                renderIdentifier={(id) =>
+                  renderFunctionLink(id, envSlug, functionsBySlug)
+                }
                 className="w-full lg:w-1/3"
               />
             </div>
           </Section>
-          <Section title="Runs by model" query={runsByModel.data?.query} queryName="AI runs by model">
+          <Section
+            title="Runs by model"
+            query={runsByModel.data?.query}
+            queryName="AI runs by model"
+          >
             <CategoricalChart
               items={toListItems(runsByModel.data)}
               isLoading={runsByModel.fetching && !runsByModel.data}
@@ -437,7 +490,14 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               format={formatCompactNumber}
               showYAxisLine={false}
               showValueLabels
-              tooltipExtras={[{ valueName: 'cost', label: 'Cost', format: formatCost, defaultValue: 0 }]}
+              tooltipExtras={[
+                {
+                  valueName: 'cost',
+                  label: 'Cost',
+                  format: formatCost,
+                  defaultValue: 0,
+                },
+              ]}
             />
           </Section>
         </div>
@@ -482,7 +542,13 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               format={formatCost}
               axisFormat={formatCostAxis}
               allowDecimals
-              series={[{ valueName: 'avg_cost_per_run', label: 'Cost per run', color: CHART_COLORS[0] }]}
+              series={[
+                {
+                  valueName: 'avg_cost_per_run',
+                  label: 'Cost per run',
+                  color: CHART_COLORS[0],
+                },
+              ]}
               defaultValue={0}
             />
           </Section>
@@ -513,7 +579,9 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
           >
             <CategoricalChart
               items={toListItems(topFunctionsByCost.data)}
-              isLoading={topFunctionsByCost.fetching && !topFunctionsByCost.data}
+              isLoading={
+                topFunctionsByCost.fetching && !topFunctionsByCost.data
+              }
               valueName="cost"
               colors={CHART_COLORS}
               format={formatCost}
@@ -540,11 +608,17 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               renderIdentifier={(id) => renderRunLink(id, envSlug)}
               functionColumn={{
                 label: 'Function',
-                render: (id) => renderFunctionLink(id, envSlug, functionsBySlug),
+                render: (id) =>
+                  renderFunctionLink(id, envSlug, functionsBySlug),
               }}
               columns={[
                 { valueName: 'cost', label: 'Cost', format: formatCost },
-                { valueName: (item) => sumValues(item, ['input_tokens', 'output_tokens']), label: 'Tokens used', format: formatCompactNumber },
+                {
+                  valueName: (item) =>
+                    sumValues(item, ['input_tokens', 'output_tokens']),
+                  label: 'Tokens used',
+                  format: formatCompactNumber,
+                },
               ]}
             />
           </Section>
@@ -558,15 +632,23 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               headerStyle="subtle"
               density="compact"
               items={toListItems(mostExpensiveSteps.data)}
-              isLoading={mostExpensiveSteps.fetching && !mostExpensiveSteps.data}
+              isLoading={
+                mostExpensiveSteps.fetching && !mostExpensiveSteps.data
+              }
               identifierLabel="Step"
               functionColumn={{
                 label: 'Function',
-                render: (id) => renderFunctionLink(id, envSlug, functionsBySlug),
+                render: (id) =>
+                  renderFunctionLink(id, envSlug, functionsBySlug),
               }}
               columns={[
                 { valueName: 'cost', label: 'Total cost', format: formatCost },
-                { valueName: (item) => sumValues(item, ['input_tokens', 'output_tokens']), label: 'Tokens used', format: formatCompactNumber },
+                {
+                  valueName: (item) =>
+                    sumValues(item, ['input_tokens', 'output_tokens']),
+                  label: 'Tokens used',
+                  format: formatCompactNumber,
+                },
               ]}
             />
           </Section>
@@ -581,17 +663,30 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               headerStyle="subtle"
               density="compact"
               items={toListItems(mostExpensiveSessions.data)}
-              isLoading={mostExpensiveSessions.fetching && !mostExpensiveSessions.data}
+              isLoading={
+                mostExpensiveSessions.fetching && !mostExpensiveSessions.data
+              }
               identifierLabel="Session"
-              renderIdentifier={(id, item) => renderSessionLink(id, item.sessionKey ?? '', envSlug)}
+              renderIdentifier={(id, item) =>
+                renderSessionLink(id, item.sessionKey ?? '', envSlug)
+              }
               sessionKeyColumn={{
                 label: 'Session key',
                 render: (key) => renderSessionKeyLink(key, envSlug),
               }}
               columns={[
                 { valueName: 'cost', label: 'Cost', format: formatCost },
-                { valueName: (item) => sumValues(item, ['input_tokens', 'output_tokens']), label: 'Tokens used', format: formatCompactNumber },
-                { valueName: 'runs', label: 'Runs', format: formatCompactNumber },
+                {
+                  valueName: (item) =>
+                    sumValues(item, ['input_tokens', 'output_tokens']),
+                  label: 'Tokens used',
+                  format: formatCompactNumber,
+                },
+                {
+                  valueName: 'runs',
+                  label: 'Runs',
+                  format: formatCompactNumber,
+                },
               ]}
             />
           </Section>
@@ -604,11 +699,16 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
             query={latencyByFunction.data?.query}
             queryName="AI Call Latency by function"
           >
-            <ViewToggle mode={latencyByFunctionView} onChange={setLatencyByFunctionView} />
+            <ViewToggle
+              mode={latencyByFunctionView}
+              onChange={setLatencyByFunctionView}
+            />
             {latencyByFunctionView === 'chart' ? (
               <RangePlot
                 items={toListItems(latencyByFunction.data)}
-                isLoading={latencyByFunction.fetching && !latencyByFunction.data}
+                isLoading={
+                  latencyByFunction.fetching && !latencyByFunction.data
+                }
                 format={formatSeconds}
                 axisFormat={formatSecondsAxis}
                 colors={CHART_COLORS}
@@ -620,18 +720,42 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
                 headerStyle="subtle"
                 density="compact"
                 items={toListItems(latencyByFunction.data)}
-                isLoading={latencyByFunction.fetching && !latencyByFunction.data}
+                isLoading={
+                  latencyByFunction.fetching && !latencyByFunction.data
+                }
                 identifierLabel="Function"
                 sortable
                 sorting={latencyByFunctionSort}
                 onSortingChange={setLatencyByFunctionSort}
-                renderIdentifier={(id) => renderFunctionLink(id, envSlug, functionsBySlug)}
+                renderIdentifier={(id) =>
+                  renderFunctionLink(id, envSlug, functionsBySlug)
+                }
                 columns={[
-                  { valueName: 'min', label: 'Min', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p50', label: 'p50', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p95', label: 'p95', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p99', label: 'p99', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'max', label: 'Max', format: (v) => formatSeconds(v / 1000) },
+                  {
+                    valueName: 'min',
+                    label: 'Min',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p50',
+                    label: 'p50',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p95',
+                    label: 'p95',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p99',
+                    label: 'p99',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'max',
+                    label: 'Max',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
                 ]}
               />
             )}
@@ -641,7 +765,10 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
             query={latencyByModel.data?.query}
             queryName="AI Call Latency by model"
           >
-            <ViewToggle mode={latencyByModelView} onChange={setLatencyByModelView} />
+            <ViewToggle
+              mode={latencyByModelView}
+              onChange={setLatencyByModelView}
+            />
             {latencyByModelView === 'chart' ? (
               <RangePlot
                 items={toListItems(latencyByModel.data)}
@@ -662,11 +789,31 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
                 sorting={latencyByModelSort}
                 onSortingChange={setLatencyByModelSort}
                 columns={[
-                  { valueName: 'min', label: 'Min', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p50', label: 'p50', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p95', label: 'p95', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'p99', label: 'p99', format: (v) => formatSeconds(v / 1000) },
-                  { valueName: 'max', label: 'Max', format: (v) => formatSeconds(v / 1000) },
+                  {
+                    valueName: 'min',
+                    label: 'Min',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p50',
+                    label: 'p50',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p95',
+                    label: 'p95',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'p99',
+                    label: 'p99',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
+                  {
+                    valueName: 'max',
+                    label: 'Max',
+                    format: (v) => formatSeconds(v / 1000),
+                  },
                 ]}
               />
             )}
@@ -686,11 +833,21 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               renderIdentifier={(id) => renderRunLink(id, envSlug)}
               functionColumn={{
                 label: 'Function',
-                render: (id) => renderFunctionLink(id, envSlug, functionsBySlug),
+                render: (id) =>
+                  renderFunctionLink(id, envSlug, functionsBySlug),
               }}
               columns={[
-                { valueName: 'latency_ms', label: 'Total AI latency', format: formatMs },
-                { valueName: (item) => sumValues(item, ['input_tokens', 'output_tokens']), label: 'Tokens used', format: formatCompactNumber },
+                {
+                  valueName: 'latency_ms',
+                  label: 'Total AI latency',
+                  format: formatMs,
+                },
+                {
+                  valueName: (item) =>
+                    sumValues(item, ['input_tokens', 'output_tokens']),
+                  label: 'Tokens used',
+                  format: formatCompactNumber,
+                },
               ]}
             />
           </Section>
