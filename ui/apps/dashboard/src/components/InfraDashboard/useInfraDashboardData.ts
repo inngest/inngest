@@ -211,7 +211,8 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
     functions:
       can('functions:read:list') &&
       can('functions:read:get') &&
-      can('apps:read:list'),
+      can('apps:read:list') &&
+      can('apps:read:get'),
   };
   // This cache holds the full dashboard, including plan details, across sign-ins.
   const canUseCache =
@@ -231,7 +232,14 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
   const [lookups] = useQuery({
     query: MetricsLookupsDocument,
     pause: !access.functions,
-    variables: { envSlug: env.slug, page: 1, pageSize: 1000 },
+    variables: {
+      envSlug: env.slug,
+      page: 1,
+      pageSize: 1000,
+      withApps: true,
+      withFunctions: true,
+      withAppDetails: true,
+    },
   });
 
   const [functions] = useQuery({
@@ -315,7 +323,7 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
 
   const liveData = useMemo<InfraDashboardData>(() => {
     const activeApps =
-      lookups.data?.envBySlug?.apps.filter((app) => !app.isArchived) ?? [];
+      lookups.data?.envBySlug?.apps?.filter((app) => !app.isArchived) ?? [];
     const workflowPage = functions.data?.workspace.workflows.page;
     const usageRows = functionUsage.data?.workspace.workflows.data;
     const functionsRan =
@@ -375,7 +383,7 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
         : runsEnded + stepsRan,
       functionsCount:
         workflowPage?.totalItems ??
-        lookups.data?.envBySlug?.workflows.data.length ??
+        lookups.data?.envBySlug?.workflows?.data.length ??
         0,
       functionsRan: functionsRan || runsEnded,
       hobbyPlan: selfServePlans.hobby,
@@ -423,7 +431,7 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
     functionUsage.data?.workspace.workflows.data,
     functions.data?.workspace.workflows.page,
     lookups.data?.envBySlug?.apps,
-    lookups.data?.envBySlug?.workflows.data.length,
+    lookups.data?.envBySlug?.workflows?.data.length,
     volume.data?.workspace.backlog.metrics,
     volume.data?.workspace.runsThroughput.metrics,
     volume.data?.workspace.sdkThroughputEnded.metrics,
