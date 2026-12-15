@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { RoleEditor } from './RoleEditor';
 import { RoleSettings } from './RoleSettings';
 
+const identity = { orgId: 'org', orgRole: 'org:admin' };
 const clerk = {
   id: 'org',
   getInvitations: vi.fn(),
@@ -36,10 +37,9 @@ vi.mock('@clerk/tanstack-react-start', () => ({
   useReverification: (fn: unknown) => fn,
   useAuth: () => ({
     isLoaded: true,
-    orgId: 'org',
+    ...identity,
     userId: 'user',
     getToken,
-    orgRole: 'org:admin',
   }),
 }));
 
@@ -63,6 +63,8 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  identity.orgId = 'org';
+  identity.orgRole = 'org:admin';
   readerRole = 'r1';
   otherAdminRole = 'org:admin';
   clerk.getMemberships.mockResolvedValue({
@@ -419,6 +421,9 @@ it('confirms giving up access and retries just the demotion sync before leaving 
   const replace = vi.fn();
   vi.stubGlobal('location', { ...window.location, replace });
   const confirm = await stepDown();
+  clerk.updateMember.mockImplementationOnce(async () => {
+    identity.orgRole = 'org:member';
+  });
   expect(screen.getByText(/You’ll have the Read only role/)).toBeTruthy();
   expect(clerk.updateMember).not.toHaveBeenCalled();
   request
@@ -427,6 +432,7 @@ it('confirms giving up access and retries just the demotion sync before leaving 
   fireEvent.click(confirm);
   const retry = await screen.findByRole('button', { name: 'Retry sync' });
   expect(replace).not.toHaveBeenCalled();
+  expect(screen.queryByText('pending@example.com')).toBeNull();
   expect(clerk.updateMember).toHaveBeenCalledWith({
     userId: 'user',
     role: 'org:member',
@@ -487,6 +493,9 @@ it('leaves the organization after confirmation and retries only the departure ch
   );
   expect(await screen.findByText(/invite you back/)).toBeTruthy();
   expect(clerk.leaveOrganization).not.toHaveBeenCalled();
+  clerk.leaveOrganization.mockImplementationOnce(async () => {
+    identity.orgId = 'another';
+  });
   request.mockResolvedValueOnce(new Response(null, { status: 503 }));
   fireEvent.click(screen.getByRole('button', { name: 'Leave organization' }));
   const retry = await screen.findByRole('button', { name: 'Retry sync' });
