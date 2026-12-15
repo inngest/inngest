@@ -82,7 +82,8 @@ type TranspileResult struct {
 	Hints           [][]PathHint
 	Diagnostics     []Diagnostic
 
-	wildcardTable string
+	wildcardTable  string
+	columnDecoders []jsonDecodeKind
 }
 
 // Transpile validates user-supplied ClickHouse SQL against the Insights
@@ -237,6 +238,7 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 		Hints:           t.outerColumnPathHints,
 		Diagnostics:     t.diagnostics,
 		wildcardTable:   t.outerWildcardTable,
+		columnDecoders:  t.outerColumnDecoders,
 	}, nil
 }
 
@@ -337,6 +339,7 @@ type transpiler struct {
 	outerWildcardTable      string
 	outerColumnPathHints    [][]PathHint
 	outerColumnTypes        []ColumnType
+	outerColumnDecoders     []jsonDecodeKind
 	cteTables               map[string]logicalTable
 	lastDerivedTable        logicalTable
 }
@@ -554,6 +557,7 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 		if len(reconciled.columnOrder) > 0 {
 			t.outerColumnPathHints = logicalTablePathHints(reconciled)
 			t.outerColumnTypes = logicalTableColumnTypes(reconciled)
+			t.outerColumnDecoders = logicalTableColumnDecoders(reconciled)
 		}
 		switch {
 		case len(branches) > 1:
@@ -968,9 +972,11 @@ func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isO
 	clauses = append(clauses, clause{kind: curKind, start: curStart, end: end})
 
 	// Process FROM first so we know the scope tables and ARRAY JOIN overlays when deriving SELECT hints.
-	scopeTables := make(map[string]logicalTable)
-	var scopeOrder []logicalTable
-	arrayJoinCols := make(map[string][]PathHint)
+	hs := &hintScope{
+		tables:            make(map[string]logicalTable),
+		arrayJoinCols:     make(map[string][]PathHint),
+		arrayJoinDecoders: make(map[string]jsonDecodeKind),
+	}
 	var selectClause *clause
 
 	for idx := range clauses {
@@ -979,16 +985,19 @@ func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isO
 			selectClause = cl
 		}
 		if cl.kind == "FROM" {
-			tablesInFrom, ordered, ajCols, err := t.parseFromClause(cl.start, cl.end, ctes)
+			fromScope, err := t.parseFromClause(cl.start, cl.end, ctes)
 			if err != nil {
 				return err
 			}
-			for k, v := range tablesInFrom {
-				scopeTables[k] = v
+			for k, v := range fromScope.tables {
+				hs.tables[k] = v
 			}
-			scopeOrder = append(scopeOrder, ordered...)
-			for k, v := range ajCols {
-				arrayJoinCols[k] = v
+			hs.order = append(hs.order, fromScope.order...)
+			for k, v := range fromScope.arrayJoinCols {
+				hs.arrayJoinCols[k] = v
+			}
+			for k, v := range fromScope.arrayJoinDecoders {
+				hs.arrayJoinDecoders[k] = v
 			}
 		}
 	}
@@ -1018,11 +1027,6 @@ func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isO
 	}
 
 	if selectClause != nil {
-		hs := &hintScope{
-			tables:        scopeTables,
-			order:         scopeOrder,
-			arrayJoinCols: arrayJoinCols,
-		}
 		t.lastDerivedTable = t.deriveSelectTable(selectClause.start, selectClause.end, hs, trackOuterHints)
 	} else {
 		t.lastDerivedTable = logicalTable{}
@@ -1393,21 +1397,23 @@ func parseNonNegIntToken(tok token) (int64, error) {
 // parseFromClause resolves every table reference in FROM / JOINs, handles
 // ClickHouse ARRAY JOIN expressions, rejects database-qualified names and
 // table functions, and rewrites logical tables to parameterized view calls.
-func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (map[string]logicalTable, []logicalTable, map[string][]PathHint, error) {
-	scope := make(map[string]logicalTable)
-	var ordered []logicalTable
-	arrayJoinCols := make(map[string][]PathHint)
+func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (*hintScope, error) {
+	hs := &hintScope{
+		tables:            make(map[string]logicalTable),
+		arrayJoinCols:     make(map[string][]PathHint),
+		arrayJoinDecoders: make(map[string]jsonDecodeKind),
+	}
 
 	if start >= end {
-		return scope, ordered, arrayJoinCols, nil
+		return hs, nil
 	}
 
 	i := start
 	for i < end {
 		// Parse one table factor.
-		nextIdx, err := t.parseTableFactor(i, end, ctes, scope, &ordered)
+		nextIdx, err := t.parseTableFactor(i, end, ctes, hs.tables, &hs.order)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 		i = nextIdx
 
@@ -1429,22 +1435,18 @@ func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (map[
 				exprStart := i
 				exprEnd := t.findNextFromBoundary(i, end, false)
 				if err := t.validateExprRange(exprStart, exprEnd, ctes); err != nil {
-					return nil, nil, nil, err
+					return nil, err
 				}
-				t.bindArrayJoinHints(exprStart, exprEnd, &hintScope{
-					tables:        scope,
-					order:         ordered,
-					arrayJoinCols: arrayJoinCols,
-				})
+				t.bindArrayJoinHints(exprStart, exprEnd, hs)
 				i = exprEnd
 				continue
 			}
 
 			// Regular JOIN ([GLOBAL] [ANY|ALL|ASOF] [INNER|LEFT|RIGHT|FULL|CROSS|PASTE] [OUTER|SEMI|ANTI] JOIN)
 			if joinAfter, ok := matchJoinKeywords(t.tokens, i, end); ok {
-				nextFactor, err := t.parseTableFactor(joinAfter, end, ctes, scope, &ordered)
+				nextFactor, err := t.parseTableFactor(joinAfter, end, ctes, hs.tables, &hs.order)
 				if err != nil {
-					return nil, nil, nil, err
+					return nil, err
 				}
 				i = nextFactor
 
@@ -1453,21 +1455,21 @@ func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (map[
 					onStart := i + 1
 					onEnd := t.findNextFromBoundary(onStart, end, true)
 					if err := t.validateExprRange(onStart, onEnd, ctes); err != nil {
-						return nil, nil, nil, err
+						return nil, err
 					}
 					i = onEnd
 				} else if i < end && t.tokens[i].isKeyword("USING") {
 					usingStart := i + 1
 					usingEnd := t.findNextFromBoundary(usingStart, end, true)
 					if err := t.validateExprRange(usingStart, usingEnd, ctes); err != nil {
-						return nil, nil, nil, err
+						return nil, err
 					}
 					i = usingEnd
 				}
 				continue
 			}
 
-			return nil, nil, nil, &ValidationError{
+			return nil, &ValidationError{
 				Pos:     tok.Start,
 				End:     tok.End,
 				Code:    "syntax-error",
@@ -1476,7 +1478,7 @@ func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (map[
 		}
 	}
 
-	return scope, ordered, arrayJoinCols, nil
+	return hs, nil
 }
 
 func (t *transpiler) parseTableFactor(i, end int, ctes map[string]bool, scope map[string]logicalTable, ordered *[]logicalTable) (int, error) {
@@ -1523,14 +1525,14 @@ func (t *transpiler) parseTableFactor(i, end int, ctes map[string]bool, scope ma
 			}
 			return next, nil
 		}
-		subScope, subOrdered, _, err := t.parseFromClause(i+1, closeIdx, ctes)
+		subScope, err := t.parseFromClause(i+1, closeIdx, ctes)
 		if err != nil {
 			return 0, err
 		}
-		for k, v := range subScope {
+		for k, v := range subScope.tables {
 			scope[k] = v
 		}
-		*ordered = append(*ordered, subOrdered...)
+		*ordered = append(*ordered, subScope.order...)
 		next := closeIdx + 1
 		next = t.consumeTableSuffixes(next, end)
 		return next, nil
