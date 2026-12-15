@@ -919,14 +919,15 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			snap.NextLeaseToken&queue.LeaseTokenShardMask, t.leaseTokenPrefix, errBadCheckpoint)
 	}
 
-	// Pre-validate item bounds, runTracker/pendingFinalizes invariants, and
-	// user-data arena capacity BEFORE clearing existing state or advancing ANY
-	// LSN watermark! Finalize items (ItemFlagFinalize) allocate from the
-	// dedicated decoupled 64-byte finalize pool and do not count against
-	// user-data Arena.maxBytes.
-	var totalArenaNeeded int64
+	// Pre-validate item bounds and runTracker/pendingFinalizes invariants
+	// BEFORE clearing existing state or advancing ANY LSN watermark. User-data
+	// items allocate via AllocPackedItemForce during restore so dynamically
+	// shrinking ArenaMaxBytes below a checkpoint's hot footprint never blocks
+	// crash recovery or follower snapshot install; excess live bytes drain
+	// naturally via spill/ack. Finalize items (ItemFlagFinalize) allocate from
+	// the dedicated decoupled 64-byte finalize pool.
 	var matFinGIDs map[[16]byte]struct{}
-	validateAndCount := func(ptr queue.PointerKey, flags uint16, gid [16]byte, itemIDHash queue.ItemKey, itemID, ck, pl []byte) error {
+	validateItem := func(ptr queue.PointerKey, flags uint16, gid [16]byte, itemIDHash queue.ItemKey, itemID, ck, pl []byte) error {
 		if len(itemID) > queue.MaxItemIDBytes || len(ck) > queue.MaxConstraintKeysBytes || len(pl) > queue.MaxItemPayloadBytes {
 			return errBadCheckpoint
 		}
@@ -953,24 +954,23 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		if queue.IsFinalizePointer(ptr) || queue.IsFinalizeItemID(itemID) || queue.IsFinalizeItemKey(gid, itemIDHash) {
 			return fmt.Errorf("statestore/queue: non-finalize item uses finalize pointer or item ID: %w", errBadCheckpoint)
 		}
-		totalArenaNeeded += arenaChunkBytes(packedItemSize(itemID, ck, pl))
 		return nil
 	}
 	for i := range snap.HeadItems {
 		it := &snap.HeadItems[i]
-		if err := validateAndCount(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
+		if err := validateItem(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
 			return err
 		}
 	}
 	for i := range snap.L0Items {
 		it := &snap.L0Items[i]
-		if err := validateAndCount(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
+		if err := validateItem(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
 			return err
 		}
 	}
 	for i := range snap.InProgItems {
 		ip := &snap.InProgItems[i]
-		if err := validateAndCount(ip.Pointer, ip.Flags, ip.GroupID, ip.ItemIDHash, ip.ItemID, ip.ConstraintKeys, ip.Payload); err != nil {
+		if err := validateItem(ip.Pointer, ip.Flags, ip.GroupID, ip.ItemIDHash, ip.ItemID, ip.ConstraintKeys, ip.Payload); err != nil {
 			return err
 		}
 	}
@@ -1006,9 +1006,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 				}
 			}
 		}
-	}
-	if t.arena.maxBytes > 0 && totalArenaNeeded > t.arena.maxBytes {
-		return queue.ErrArenaFull
 	}
 
 	t.restoreGen.Add(1)
@@ -1176,7 +1173,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		if flags&queue.ItemFlagFinalize != 0 {
 			return t.arena.AllocPackedFinalizeItemForce(itemID)
 		}
-		return t.arena.AllocPackedItem(itemID, ck, pl)
+		return t.arena.AllocPackedItemForce(itemID, ck, pl)
 	}
 	// Allocate active InProg leases FIRST, then L0 items (requeued/future with
 	// retry metadata), then HeadItems. Unmodified unleased HeadItems finalize
@@ -1232,7 +1229,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 				}
 			}
 		} else {
-			h, encLen, err = t.arena.AllocPackedItem(it.ItemID, it.ConstraintKeys, it.Payload)
+			h, encLen, err = t.arena.AllocPackedItemForce(it.ItemID, it.ConstraintKeys, it.Payload)
 		}
 		if err != nil {
 			freeAllPreAlloc()

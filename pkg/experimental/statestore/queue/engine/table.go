@@ -32,6 +32,12 @@ const (
 	// DefaultColdRunEvictBatchSize is the default batch size for evicting idle
 	// cold-only tracked runs and spilling pending finalizes into ColdIndex.
 	DefaultColdRunEvictBatchSize = 256
+	// DefaultReadyHubMaxEntries is the default global cap on ready+deferred
+	// pointer entries retained in a bounded ReadyHub.
+	DefaultReadyHubMaxEntries = 100_000
+	// DefaultReadyHubMaxEntriesPerScope is the default per-L4 scope cap on
+	// ready+deferred pointer entries retained in a bounded ReadyHub.
+	DefaultReadyHubMaxEntriesPerScope = 10_000
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
@@ -1043,7 +1049,26 @@ func (t *Table) OverlayBytes() int64 {
 
 // ArenaMaxBytes returns the configured off-heap arena capacity limit in bytes (0 = unbounded).
 func (t *Table) ArenaMaxBytes() int64 {
-	return t.arena.maxBytes
+	return t.arena.MaxBytes()
+}
+
+// MaxHotDRAMBytes returns the current hot DRAM budget used for adaptive K_hot sizing.
+func (t *Table) MaxHotDRAMBytes() int64 {
+	return atomic.LoadInt64(&t.maxHotDRAMBytes)
+}
+
+// SetArenaMaxBytes dynamically updates the off-heap user-data arena cap and
+// (when maxBytes > 0) updates the adaptive K_hot hot DRAM budget to match.
+// Existing live slabs and allocations are untouched and drain naturally via
+// spill and ack while new non-forced allocations enforce the updated cap.
+func (t *Table) SetArenaMaxBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	t.arena.SetMaxBytes(maxBytes)
+	if maxBytes > 0 {
+		atomic.StoreInt64(&t.maxHotDRAMBytes, maxBytes)
+	}
 }
 
 // ArenaAllocatedBytes returns the exact off-heap chunk bytes currently allocated in the arena.
@@ -1536,7 +1561,7 @@ func (t *Table) reserveArenaBytes(needed int64) (int64, error) {
 // user-data DRAM pressure (independent of armed FinalizeOnEmpty runs and the
 // dedicated finalize slab pool).
 func (t *Table) AdaptiveKHot() int {
-	return computeAdaptiveKHot(t.arena.AllocatedBytes(), t.maxHotDRAMBytes, t.minKHot, t.maxKHot)
+	return computeAdaptiveKHot(t.arena.AllocatedBytes(), atomic.LoadInt64(&t.maxHotDRAMBytes), t.minKHot, t.maxKHot)
 }
 
 func (t *Table) stripeOf(ptr queue.PointerKey) *stripe {

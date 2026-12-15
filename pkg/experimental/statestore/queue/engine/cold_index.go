@@ -689,6 +689,23 @@ type ColdIndexScrubStats struct {
 	Done    bool
 }
 
+// ColdIndexCompactionStats reports Pebble LSM compaction backlog and L0 table
+// pressure metrics for a ColdIndex backed by Pebble.
+type ColdIndexCompactionStats struct {
+	EstimatedDebtBytes uint64
+	InProgressBytes    int64
+	NumInProgress      int64
+	L0Files            int64
+	L0Sublevels        int32
+	L0Bytes            int64
+}
+
+// CompactionStatsProvider is an optional interface implemented by ColdIndex
+// implementations backed by an LSM engine (such as PebbleColdIndex).
+type CompactionStatsProvider interface {
+	CompactionStats() ColdIndexCompactionStats
+}
+
 // ColdCheckpointCutBinding binds a durable 0x13 checkpoint cut to the exact
 // ColdIndex state flushed for that cut so slim/shallow restores verify Aux
 // compatibility beyond an epoch high-water mark.

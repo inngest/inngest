@@ -110,6 +110,17 @@ type PebbleHealthStats struct {
 	LastBgErr         string
 }
 
+// PebbleCompactionStats reports Pebble LSM compaction backlog and L0 table
+// pressure metrics for a kvpebble Engine.
+type PebbleCompactionStats struct {
+	EstimatedDebtBytes uint64
+	InProgressBytes    int64
+	NumInProgress      int64
+	L0Files            int64
+	L0Sublevels        int32
+	L0Bytes            int64
+}
+
 const pebbleEventLogInterval = 5 * time.Second
 
 type eventLogLimiter struct {
@@ -592,6 +603,33 @@ func (e *Engine) HealthStats() PebbleHealthStats {
 		WriteStallCount:   e.writeStallTotal.Load(),
 		WriteStallsActive: e.writeStallCount.Load(),
 		LastBgErr:         lastErr,
+	}
+}
+
+// CompactionStats returns a snapshot of Pebble LSM compaction backlog and L0
+// table metrics, synchronizing with Close via flushMu and snapWG so
+// db.Metrics cannot race with db.Close. Returns the zero value once closed.
+func (e *Engine) CompactionStats() PebbleCompactionStats {
+	if e == nil {
+		return PebbleCompactionStats{}
+	}
+	e.flushMu.Lock()
+	if e.isClosed || e.db == nil {
+		e.flushMu.Unlock()
+		return PebbleCompactionStats{}
+	}
+	e.snapWG.Add(1)
+	e.flushMu.Unlock()
+	defer e.snapWG.Done()
+
+	m := e.db.Metrics()
+	return PebbleCompactionStats{
+		EstimatedDebtBytes: m.Compact.EstimatedDebt,
+		InProgressBytes:    m.Compact.InProgressBytes,
+		NumInProgress:      m.Compact.NumInProgress,
+		L0Files:            m.Levels[0].TablesCount,
+		L0Sublevels:        m.Levels[0].Sublevels,
+		L0Bytes:            m.Levels[0].TablesSize,
 	}
 }
 

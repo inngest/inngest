@@ -119,6 +119,8 @@ type engineConfig struct {
 	reclaimHookWithLSN ReclaimWithLSNFunc
 	commitTracking     bool
 	startFenced        bool
+	diskFullFlag       *atomic.Bool
+	maxWALPendingBytes int64
 }
 
 // WithClock injects a deterministic or real Clock (defaults to sys.NewRealClock()).
@@ -392,6 +394,18 @@ func WithDirtySet(ds *shard.DirtySet) Option {
 	return func(c *engineConfig) { c.dirtySet = ds }
 }
 
+// WithDiskFullFlag attaches an external disk-full flag forwarded to the shard
+// runtime's write admission check.
+func WithDiskFullFlag(flag *atomic.Bool) Option {
+	return func(c *engineConfig) { c.diskFullFlag = flag }
+}
+
+// WithMaxWALPendingBytes configures the pending WAL byte threshold forwarded
+// to the shard runtime's write admission check.
+func WithMaxWALPendingBytes(maxBytes int64) Option {
+	return func(c *engineConfig) { c.maxWALPendingBytes = maxBytes }
+}
+
 // Engine is the single-shard off-heap tiered storage engine.
 // It stores its 32-byte RunIndex entries and hot record payload chunks in
 // anonymous mmap arenas with zero Go GC pointers per record, optionally
@@ -485,7 +499,7 @@ type Engine struct {
 	maintStopOnce          sync.Once
 	maintWG                sync.WaitGroup
 	maintKick              chan struct{}
-	pressureThresholdBytes int64
+	pressureThresholdBytes atomic.Int64
 	pressureKickCooldown   time.Duration
 	lastPressureKickNS     atomic.Int64
 	coldActiveMu           sync.Mutex
@@ -804,7 +818,7 @@ func New(opts ...Option) (*Engine, error) {
 	e.walDelayNS.Store(int64(cfg.walDelay))
 	e.lastPressureKickNS.Store(-1)
 	if cfg.highWaterMark > 0 {
-		e.pressureThresholdBytes = int64(float64(alloc.ArenaBytes()) * cfg.highWaterMark)
+		e.pressureThresholdBytes.Store(int64(float64(alloc.MaxActiveBytes()) * cfg.highWaterMark))
 	}
 	if cfg.maintInterval > 0 {
 		e.pressureKickCooldown = min(defaultPressureMaintKickCooldown, max(cfg.maintInterval/4, time.Millisecond))
@@ -882,6 +896,8 @@ func New(opts ...Option) (*Engine, error) {
 		StartFenced:          cfg.startFenced,
 		CommitTracking:       commitTracking,
 		AutoPersist:          false,
+		DiskFull:             cfg.diskFullFlag,
+		MaxWALPendingBytes:   cfg.maxWALPendingBytes,
 	})
 	e.inWALRecovery.Store(false)
 	if err != nil {
@@ -1021,8 +1037,27 @@ func (e *Engine) checkPrimaryWriteEntry(rc *replayCtx) error {
 		if err := e.rt.UnhealthyError(); err != nil {
 			return err
 		}
+		if err := e.rt.CheckWriteAdmission(); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// SetMaxActiveArenaBytes dynamically updates the active slab cap for this
+// shard's off-heap arena without remapping virtual address space and triggers
+// background pressure maintenance when live usage exceeds the new limit.
+func (e *Engine) SetMaxActiveArenaBytes(maxBytes int64) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.alloc == nil {
+		return
+	}
+	e.alloc.SetMaxActiveBytes(maxBytes)
+	if e.highWaterMark > 0 {
+		e.pressureThresholdBytes.Store(int64(float64(e.alloc.MaxActiveBytes()) * e.highWaterMark))
+	}
+	e.maybeKickPressureMaint()
 }
 
 // applyRetryWait is the wait after an apply pass that made no progress.  an
@@ -1386,8 +1421,10 @@ func (e *Engine) maybeKickPressureMaint() {
 	if e.maintKick == nil || e.cold == nil {
 		return
 	}
-	overBytes := e.pressureThresholdBytes > 0 && e.alloc.AllocatedBytes() > e.pressureThresholdBytes
-	if !overBytes && !e.alloc.HasExhaustedClass() {
+	threshold := e.pressureThresholdBytes.Load()
+	overBytes := threshold > 0 && e.alloc.AllocatedBytes() > threshold
+	overSlabs := e.alloc.activeSlabs() > e.alloc.maxActiveSlabs.Load()
+	if !overBytes && !overSlabs && !e.alloc.HasExhaustedClass() {
 		return
 	}
 	if e.isFenced() || e.persistencePaused() || e.isClosing() {
@@ -1453,7 +1490,11 @@ func (e *Engine) releaseIdleSlabs() {
 		return
 	}
 	st := e.alloc.Stats()
+	maxSlabs := int(e.alloc.maxActiveSlabs.Load())
 	keepFree := max(st.TotalSlabs/4, 4)
+	if maxSlabs < st.TotalSlabs {
+		keepFree = max(maxSlabs/4, 1)
+	}
 	e.alloc.ReleaseIdleSlabs(keepFree)
 }
 

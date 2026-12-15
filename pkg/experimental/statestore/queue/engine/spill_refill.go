@@ -76,7 +76,7 @@ func (t *Table) spillForArenaHeadroomAtKHotForBytes(kHot int, exclude queue.Poin
 		return nil
 	}
 
-	maxBytes := t.arena.maxBytes
+	maxBytes := t.arena.MaxBytes()
 	availBefore := t.arena.AvailableBytes()
 	var headroomTarget int64
 	if maxBytes > 0 {
@@ -922,7 +922,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 	// pointers first, then (if Arena is still tight) spilling ptr's own newer
 	// persisted hot tail strictly after the cold floor while evictPinCount
 	// keeps ptr resident.
-	if t.arena.maxBytes > 0 {
+	if t.arena.MaxBytes() > 0 {
 		minHeadroom := int64(min(need, 16)) * int64(arenaClassSizes[0])
 		if t.arena.AvailableBytes() < minHeadroom {
 			_ = t.spillForArenaHeadroomExcluding(ptr, true)
@@ -1235,7 +1235,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		n, full, earlier, uninserted := insertBatch(pendingInTransit, true)
 		insertedTotal += n
 		coldEarlierThanTarget = earlier
-		if full && len(uninserted) > 0 && t.arena.maxBytes > 0 {
+		if full && len(uninserted) > 0 && t.arena.MaxBytes() > 0 {
 			_ = t.spillForArenaHeadroomExcluding(ptr, true)
 			n2, full2, earlier2, uninserted2 := insertBatch(uninserted, true)
 			insertedTotal += n2
@@ -1575,7 +1575,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		n, full, earlier, uninserted := insertBatch(validPopped, true)
 		insertedTotal += n
 		coldEarlierThanTarget = earlier
-		if full && len(uninserted) > 0 && popErr == nil && t.arena.maxBytes > 0 {
+		if full && len(uninserted) > 0 && popErr == nil && t.arena.MaxBytes() > 0 {
 			_ = t.spillForArenaHeadroomExcluding(ptr, true)
 			n2, full2, earlier2, uninserted2 := insertBatch(uninserted, true)
 			insertedTotal += n2

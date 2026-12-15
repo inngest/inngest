@@ -1586,8 +1586,9 @@ func (e *Engine) hotRunClassMaskLocked(ent *RunIndexEntry, hint uint32) uint32 {
 }
 
 // FlushForPressure flushes oldest hot/delta runs to cold while allocated slab
-// DRAM exceeds highWaterMark * ArenaBytes or while any slab size class is
-// exhausted (even when total arena utilization is below highWaterMark).
+// DRAM exceeds highWaterMark * MaxActiveBytes(), active slabs exceed the
+// dynamic active-slab cap, or any slab size class is exhausted (even when total
+// arena utilization is below highWaterMark).
 func (e *Engine) FlushForPressure() (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
@@ -1597,10 +1598,11 @@ func (e *Engine) FlushForPressure() (int, error) {
 	if e.cold == nil || e.persistencePaused() {
 		return 0, nil
 	}
-	threshold := int64(float64(e.alloc.ArenaBytes()) * e.highWaterMark)
+	threshold := int64(float64(e.alloc.MaxActiveBytes()) * e.highWaterMark)
 	overBytes := e.alloc.AllocatedBytes() > threshold
+	overSlabs := e.alloc.activeSlabs() > e.alloc.maxActiveSlabs.Load()
 	classExhausted := e.alloc.HasExhaustedClass()
-	if !overBytes && !classExhausted {
+	if !overBytes && !overSlabs && !classExhausted {
 		if e.applyOOMNeedSpill.CompareAndSwap(true, false) {
 			if e.inFlightColdFlushes.Load() > 0 {
 				e.resetApplyOOM()
@@ -1610,11 +1612,12 @@ func (e *Engine) FlushForPressure() (int, error) {
 		}
 		return 0, nil
 	}
-	if classExhausted {
+	if classExhausted || overSlabs {
 		e.alloc.DrainLocalCaches()
 		overBytes = e.alloc.AllocatedBytes() > threshold
+		overSlabs = e.alloc.activeSlabs() > e.alloc.maxActiveSlabs.Load()
 		classExhausted = e.alloc.HasExhaustedClass()
-		if !overBytes && !classExhausted {
+		if !overBytes && !overSlabs && !classExhausted {
 			// No runs were flushed to cold (DrainLocalCaches may have only
 			// reclaimed chunks rolled back by the failing record itself). If
 			// the post-spill retry succeeds, applyDecodedWALRecord resets the
@@ -1697,10 +1700,13 @@ func (e *Engine) FlushForPressure() (int, error) {
 		ids[i] = c.runID
 	}
 	stopFn := func() bool {
-		return e.alloc.AllocatedBytes() <= threshold && !e.alloc.HasExhaustedClass()
+		return e.alloc.AllocatedBytes() <= threshold &&
+			!e.alloc.HasExhaustedClass() &&
+			e.alloc.activeSlabs() <= e.alloc.maxActiveSlabs.Load()
 	}
-	flushed, dirtyFlushed, err := e.flushRunsBatchWithStop(ids, false, 0, classExhausted, stopFn)
-	if classExhausted && flushed > 0 {
+	drainAfterFlush := classExhausted || overSlabs
+	flushed, dirtyFlushed, err := e.flushRunsBatchWithStop(ids, false, 0, drainAfterFlush, stopFn)
+	if drainAfterFlush && flushed > 0 {
 		e.alloc.DrainLocalCaches()
 	}
 	if err == nil {

@@ -185,7 +185,7 @@ func TestTightArenaConcurrentEnqueueNoSilentDropAndCommitLeaseDuplicateSuccessor
 		}
 	})
 
-	t.Run("restore_checkpoint_arena_full_does_not_advance_watermarks", func(t *testing.T) {
+	t.Run("restore_checkpoint_exceeding_arena_cap_forces_and_bad_ckpt_preserves_watermarks", func(t *testing.T) {
 		src, _, clk, _, _ := newTestTable(t)
 		ptr := makePtr(6, 0, 6004)
 		now := clk.NowMS()
@@ -204,14 +204,35 @@ func TestTightArenaConcurrentEnqueueNoSilentDropAndCommitLeaseDuplicateSuccessor
 
 		dst, _, _, _, _ := newTestTable(t, func(o *TableOptions) {
 			o.Cold = nil
-			o.ArenaMaxBytes = int64(arenaClassSizes[0]) // only 1 chunk -> cannot fit 2 items
+			o.ArenaMaxBytes = int64(arenaClassSizes[0]) // only 1 chunk -> checkpoint has 2 items
 		})
-		if err := dst.RestoreFromCheckpoint(ckpt); !errors.Is(err, queue.ErrArenaFull) {
-			t.Fatalf("expected ErrArenaFull on RestoreFromCheckpoint, got %v", err)
+
+		// Corrupt checkpoint must fail pre-validation without advancing watermarks or leaking chunks.
+		badCkpt := ckpt
+		badCkpt.Payload = append([]byte(nil), ckpt.Payload...)
+		badCkpt.Payload[len(badCkpt.Payload)-1] ^= 0xFF
+		if err := dst.RestoreFromCheckpoint(badCkpt); err == nil {
+			t.Fatalf("expected error on corrupt RestoreFromCheckpoint")
 		}
 		st := dst.Stats()
 		if st.CheckpointLSN != 0 || st.AppliedLSN != 0 || st.CommittedLSN != 0 || st.PersistedCommitLSN != 0 || st.AllocatedHotChunks != 0 {
 			t.Fatalf("failed RestoreFromCheckpoint advanced watermarks or leaked chunks: %+v", st)
+		}
+
+		// Valid checkpoint exceeding ArenaMaxBytes MUST succeed (forced allocation)
+		// so dynamic ArenaMaxBytes shrinking never blocks recovery or snapshot install.
+		if err := dst.RestoreFromCheckpoint(ckpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint exceeding ArenaMaxBytes must succeed, got %v", err)
+		}
+		st = dst.Stats()
+		if st.BacklogSize != 2 || st.AllocatedHotChunks != 2 {
+			t.Fatalf("restored table missing items: %+v", st)
+		}
+		// Subsequent non-forced Enqueue without Cold store still enforces ArenaMaxBytes.
+		if _, err := dst.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("ck-over-cap"), GroupID: gid, AtMS: now, Payload: []byte("p"),
+		}); !errors.Is(err, queue.ErrArenaFull) {
+			t.Fatalf("expected ErrArenaFull on post-restore Enqueue above cap, got %v", err)
 		}
 	})
 }

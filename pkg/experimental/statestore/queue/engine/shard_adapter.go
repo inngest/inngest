@@ -844,6 +844,9 @@ type ShardEngineAdapter struct {
 	table     atomic.Pointer[Table]
 	tableGen  atomic.Uint64
 
+	arenaMaxOverride    atomic.Int64
+	hasArenaMaxOverride atomic.Bool
+
 	needsPruneBeforeReplay atomic.Bool
 	closed                 atomic.Bool
 }
@@ -922,6 +925,27 @@ func (a *ShardEngineAdapter) Table() *Table {
 	return a.table.Load()
 }
 
+func (a *ShardEngineAdapter) setArenaMaxBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	a.arenaMaxOverride.Store(maxBytes)
+	a.hasArenaMaxOverride.Store(true)
+	if tbl := a.table.Load(); tbl != nil {
+		tbl.SetArenaMaxBytes(maxBytes)
+	}
+}
+
+func (a *ShardEngineAdapter) arenaMaxBytes() int64 {
+	if tbl := a.table.Load(); tbl != nil {
+		return tbl.ArenaMaxBytes()
+	}
+	if a.hasArenaMaxOverride.Load() {
+		return a.arenaMaxOverride.Load()
+	}
+	return a.baseOpts.ArenaMaxBytes
+}
+
 // Cold returns the configured ColdQueueStore, if any.
 func (a *ShardEngineAdapter) Cold() coldqueue.ColdQueueStore {
 	return a.cold
@@ -998,6 +1022,13 @@ func (a *ShardEngineAdapter) wrapObserver(gen uint64, obs queue.ReadyObserver) q
 
 func (a *ShardEngineAdapter) newTable() (*Table, error) {
 	opts := a.baseOpts
+	if a.hasArenaMaxOverride.Load() {
+		ov := a.arenaMaxOverride.Load()
+		opts.ArenaMaxBytes = ov
+		if ov > 0 {
+			opts.MaxHotDRAMBytes = ov
+		}
+	}
 	if opts.Observer != nil {
 		gen := a.tableGen.Add(1)
 		opts.Observer = a.wrapObserver(gen, opts.Observer)
@@ -1008,6 +1039,9 @@ func (a *ShardEngineAdapter) newTable() (*Table, error) {
 func (a *ShardEngineAdapter) swapTable(next *Table) {
 	if old := a.table.Swap(next); old != nil && old != next {
 		_ = old.Close()
+	}
+	if next != nil && a.hasArenaMaxOverride.Load() {
+		next.SetArenaMaxBytes(a.arenaMaxOverride.Load())
 	}
 }
 

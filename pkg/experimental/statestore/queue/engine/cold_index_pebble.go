@@ -244,7 +244,10 @@ type PebbleColdIndex struct {
 	lastCompactionErr atomic.Pointer[error]
 }
 
-var _ ColdIndex = (*PebbleColdIndex)(nil)
+var (
+	_ ColdIndex               = (*PebbleColdIndex)(nil)
+	_ CompactionStatsProvider = (*PebbleColdIndex)(nil)
+)
 
 // OpenPebbleColdIndex opens or creates a PebbleColdIndex at opts.Dir.
 func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) {
@@ -2330,6 +2333,29 @@ func (p *PebbleColdIndex) closeDBLocked() error {
 		p.db = nil
 	}
 	return firstErr
+}
+
+// CompactionStats returns a snapshot of Pebble LSM compaction backlog and L0
+// table metrics under p.mu.RLock, returning the zero value when closed or
+// uninitialized.
+func (p *PebbleColdIndex) CompactionStats() ColdIndexCompactionStats {
+	if p == nil {
+		return ColdIndexCompactionStats{}
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed || p.db == nil {
+		return ColdIndexCompactionStats{}
+	}
+	m := p.db.Metrics()
+	return ColdIndexCompactionStats{
+		EstimatedDebtBytes: m.Compact.EstimatedDebt,
+		InProgressBytes:    m.Compact.InProgressBytes,
+		NumInProgress:      m.Compact.NumInProgress,
+		L0Files:            m.Levels[0].TablesCount,
+		L0Sublevels:        m.Levels[0].Sublevels,
+		L0Bytes:            m.Levels[0].TablesSize,
+	}
 }
 
 // Close closes the Pebble database and cleans up any active checkpoint pins or

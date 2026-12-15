@@ -302,6 +302,39 @@ func (s *Shard) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 // Table returns the shard's active *Table.
 func (s *Shard) Table() *Table { return s.adapter.Table() }
 
+// ArenaMaxBytes returns the shard's current off-heap user-data arena cap in
+// bytes (0 = unbounded).
+func (s *Shard) ArenaMaxBytes() int64 {
+	if s == nil || s.adapter == nil {
+		return 0
+	}
+	return s.adapter.arenaMaxBytes()
+}
+
+// SetArenaMaxBytes dynamically updates the active Table's off-heap user-data
+// arena cap (and adaptive hot DRAM budget when maxBytes > 0), persisting the
+// override across any subsequent Table replacement (such as snapshot restore).
+func (s *Shard) SetArenaMaxBytes(maxBytes int64) {
+	if s == nil || s.adapter == nil {
+		return
+	}
+	s.adapter.setArenaMaxBytes(maxBytes)
+}
+
+// ColdIndexCompactionStats returns Pebble LSM compaction backlog and L0 table
+// pressure metrics from the shard's ColdIndex when it implements
+// CompactionStatsProvider.
+func (s *Shard) ColdIndexCompactionStats() (ColdIndexCompactionStats, bool) {
+	if s == nil || s.coldIdx == nil {
+		return ColdIndexCompactionStats{}, false
+	}
+	provider, ok := s.coldIdx.(CompactionStatsProvider)
+	if !ok {
+		return ColdIndexCompactionStats{}, false
+	}
+	return provider.CompactionStats(), true
+}
+
 // HasMaterializablePendingFinalizes reports whether the active Table has
 // pending finalize jobs ready to materialize while pinning the Table against
 // concurrent snapshot installs and Close without blocking on paused ops.

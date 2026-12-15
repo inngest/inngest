@@ -335,9 +335,11 @@ type SlabAllocator struct {
 	freeSlabHead     int32
 	freeSlabTail     int32
 	freeSlabCount    int
-	releasedSlabs    int
-	overflowSlabs    int
-	maxOverflowBytes int64
+	releasedSlabs          int
+	overflowSlabs          int
+	maxOverflowBytes       int64
+	autoOverflowCap        bool
+	maxActiveSlabs         atomic.Int64
 	reassignments          atomic.Int64
 	corruptSlabs           atomic.Int64
 	freeSlabsAtomic        atomic.Int32
@@ -398,6 +400,7 @@ func NewSlabAllocatorWithConfig(cfg SlabConfig) (*SlabAllocator, error) {
 	alignedBytes := numSlabs * SlabSize
 
 	var maxOverflowBytes int64
+	autoOverflowCap := false
 	switch {
 	case cfg.MaxOverflowBytes < 0:
 		// Explicitly unlimited.
@@ -405,6 +408,7 @@ func NewSlabAllocatorWithConfig(cfg SlabConfig) (*SlabAllocator, error) {
 	case cfg.MaxOverflowBytes == 0:
 		// Default to 50% cap on arenas >= 16 MiB (at least 4 slabs) so 1 MB / 4 MB
 		// overflow classes cannot starve small classes; tiny arenas stay unlimited.
+		autoOverflowCap = true
 		if alignedBytes >= 16<<20 {
 			maxOverflowBytes = int64(alignedBytes) / 2
 		}
@@ -455,13 +459,62 @@ func NewSlabAllocatorWithConfig(cfg SlabConfig) (*SlabAllocator, error) {
 		freeSlabTail:     int32(numSlabs - 1),
 		freeSlabCount:    numSlabs,
 		maxOverflowBytes: maxOverflowBytes,
+		autoOverflowCap:  autoOverflowCap,
 	}
+	sa.maxActiveSlabs.Store(int64(numSlabs))
 	sa.freeSlabsAtomic.Store(int32(numSlabs))
 	sa.maxOverflowBytesAtomic.Store(maxOverflowBytes)
 	for i := range sa.classes {
 		sa.classes[i].partialHead = slabListNil
 	}
 	return sa, nil
+}
+
+// SetMaxActiveBytes dynamically adjusts the active slab budget without
+// remapping the virtual arena. maxBytes is rounded down to a multiple of
+// SlabSize and clamped to [SlabSize, ArenaBytes()]; values <= 0 reset the cap
+// to the full arena capacity. When overflow limits are auto-derived, the
+// overflow cap is scaled to stay <= 50% of active bytes.
+func (s *SlabAllocator) SetMaxActiveBytes(maxBytes int64) {
+	var targetSlabs int64
+	if maxBytes <= 0 {
+		targetSlabs = int64(s.numSlabs)
+	} else {
+		targetSlabs = maxBytes / int64(SlabSize)
+		if targetSlabs < 1 {
+			targetSlabs = 1
+		}
+		if targetSlabs > int64(s.numSlabs) {
+			targetSlabs = int64(s.numSlabs)
+		}
+	}
+	activeBytes := targetSlabs * int64(SlabSize)
+
+	s.centralMu.Lock()
+	s.maxActiveSlabs.Store(targetSlabs)
+	if s.autoOverflowCap {
+		var newMaxOv int64
+		if activeBytes >= 2*int64(SlabSize) {
+			newMaxOv = activeBytes / 2
+		}
+		s.maxOverflowBytes = newMaxOv
+		s.maxOverflowBytesAtomic.Store(newMaxOv)
+	}
+	if s.freeSlabCount > 0 && int64(s.activeSlabsLocked()) < targetSlabs {
+		clearMask := uint32((1 << numCachedClasses) - 1)
+		if s.maxOverflowBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= s.maxOverflowBytes {
+			clearMask = uint32((1 << NumSizeClasses) - 1)
+		}
+		if s.exhaustedClassMask.Load()&clearMask != 0 {
+			s.exhaustedClassMask.And(^clearMask)
+		}
+	}
+	s.centralMu.Unlock()
+}
+
+// MaxActiveBytes returns the current active slab cap in bytes.
+func (s *SlabAllocator) MaxActiveBytes() int64 {
+	return s.maxActiveSlabs.Load() * int64(SlabSize)
 }
 
 // SetMaxOverflowBytes bounds the total slab bytes that may be assigned to
@@ -472,9 +525,11 @@ func (s *SlabAllocator) SetMaxOverflowBytes(maxBytes int64) {
 		maxBytes = 0
 	}
 	s.centralMu.Lock()
+	s.autoOverflowCap = false
 	s.maxOverflowBytes = maxBytes
 	s.maxOverflowBytesAtomic.Store(maxBytes)
-	if s.freeSlabCount > 0 && (maxBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= maxBytes) {
+	if s.freeSlabCount > 0 && int64(s.activeSlabsLocked()) < s.maxActiveSlabs.Load() &&
+		(maxBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= maxBytes) {
 		const overflowMask = uint32(((1 << NumSizeClasses) - 1) &^ ((1 << numCachedClasses) - 1))
 		if s.exhaustedClassMask.Load()&overflowMask != 0 {
 			s.exhaustedClassMask.And(^overflowMask)
@@ -649,7 +704,9 @@ func (s *SlabAllocator) ClassNeedsFlush(class int) bool {
 		return false
 	}
 	bit := uint32(1) << uint(class)
-	canPopFree := s.freeSlabsAtomic.Load() > 0
+	freeSlabs := int(s.freeSlabsAtomic.Load())
+	activeSlabs := int64(s.numSlabs - freeSlabs)
+	canPopFree := freeSlabs > 0 && activeSlabs < s.maxActiveSlabs.Load()
 	if canPopFree && class >= numCachedClasses {
 		maxOv := s.maxOverflowBytesAtomic.Load()
 		if maxOv > 0 && int64(s.overflowSlabsAtomic.Load()+1)*int64(SlabSize) > maxOv {
@@ -692,13 +749,14 @@ func (s *SlabAllocator) HasExhaustedClass() bool {
 }
 
 // NeedsPressureFlush reports (lock-free) whether total slab utilization exceeds
-// highWaterMark or any size class is exhausted and requires slab reclamation.
+// highWaterMark * MaxActiveBytes(), active slabs exceed maxActiveSlabs, or any
+// size class is exhausted and requires slab reclamation.
 func (s *SlabAllocator) NeedsPressureFlush(highWaterMark float64) bool {
-	if s.HasExhaustedClass() {
+	if s.HasExhaustedClass() || s.activeSlabs() > s.maxActiveSlabs.Load() {
 		return true
 	}
 	if highWaterMark > 0 {
-		threshold := int64(float64(s.ArenaBytes()) * highWaterMark)
+		threshold := int64(float64(s.MaxActiveBytes()) * highWaterMark)
 		if s.AllocatedBytes() > threshold {
 			return true
 		}
@@ -1450,9 +1508,24 @@ func (s *SlabAllocator) pushFreeSlabTailLocked(idx int32) {
 	s.freeSlabsAtomic.Store(int32(s.freeSlabCount))
 }
 
+func (s *SlabAllocator) activeSlabsLocked() int {
+	return s.numSlabs - s.freeSlabCount
+}
+
+func (s *SlabAllocator) activeSlabs() int64 {
+	return int64(s.numSlabs) - int64(s.freeSlabsAtomic.Load())
+}
+
 func (s *SlabAllocator) popFreeSlab(class int) (int32, bool) {
 	s.centralMu.Lock()
 	defer s.centralMu.Unlock()
+	return s.popFreeSlabLocked(class)
+}
+
+func (s *SlabAllocator) popFreeSlabLocked(class int) (int32, bool) {
+	if int64(s.activeSlabsLocked()) >= s.maxActiveSlabs.Load() {
+		return slabListNil, false
+	}
 	if class >= numCachedClasses && s.maxOverflowBytes > 0 {
 		if int64(s.overflowSlabs+1)*int64(SlabSize) > s.maxOverflowBytes {
 			return slabListNil, false
@@ -1483,12 +1556,14 @@ func (s *SlabAllocator) pushFreeSlab(idx int32, fromClass int) {
 		s.overflowSlabsAtomic.Store(int32(s.overflowSlabs))
 	}
 	s.pushFreeSlabHeadLocked(idx)
-	clearMask := uint32((1 << numCachedClasses) - 1)
-	if s.maxOverflowBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= s.maxOverflowBytes {
-		clearMask = uint32((1 << NumSizeClasses) - 1)
-	}
-	if s.exhaustedClassMask.Load()&clearMask != 0 {
-		s.exhaustedClassMask.And(^clearMask)
+	if int64(s.activeSlabsLocked()) < s.maxActiveSlabs.Load() {
+		clearMask := uint32((1 << numCachedClasses) - 1)
+		if s.maxOverflowBytes == 0 || int64(s.overflowSlabs+1)*int64(SlabSize) <= s.maxOverflowBytes {
+			clearMask = uint32((1 << NumSizeClasses) - 1)
+		}
+		if s.exhaustedClassMask.Load()&clearMask != 0 {
+			s.exhaustedClassMask.And(^clearMask)
+		}
 	}
 	s.centralMu.Unlock()
 }
