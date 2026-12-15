@@ -1,5 +1,4 @@
-import { GetHistoryLimitDocument } from '@/gql/graphql';
-import { useQuery } from 'urql';
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 
 import { createFileRoute } from '@tanstack/react-router';
 import { useRef, useState } from 'react';
@@ -50,10 +49,8 @@ function InsightsComponent() {
   const [isQueryHelperPanelVisible, setIsQueryHelperPanelVisible] =
     useState(true);
 
-  const [{ data: entitlementsData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
-  const historyWindow = entitlementsData?.account.historyLimit;
+  const { data: entitlementsData } = useAccountFeatures();
+  const historyWindow = entitlementsData?.history;
 
   const search = Route.useSearch();
   const deepLinkQueryId =

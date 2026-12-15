@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import type { RangeChangeProps } from '@inngest/components/DatePicker/RangePicker';
 import { Error } from '@inngest/components/Error/Error';
 import EntityFilter from '@inngest/components/Filter/EntityFilter';
@@ -20,7 +21,7 @@ import { useQuery } from 'urql';
 import { useCanQuery } from '@/queries/usePermissions';
 
 import { graphql } from '@/gql';
-import { GetHistoryLimitDocument, MetricsScope } from '@/gql/graphql';
+import { MetricsScope } from '@/gql/graphql';
 import { MetricsOverview } from './Overview';
 import { MetricsVolume } from './Volume';
 import { convertLookup } from './utils';
@@ -149,9 +150,7 @@ export const Dashboard = ({ envSlug }: { envSlug: string }) => {
     },
   });
 
-  const [{ data: accountData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
+  const { data: accountData } = useAccountFeatures();
 
   const [{ data: accountConcurrencyLimitRes }] = useQuery({
     query: AccountConcurrencyLookupDocument,
@@ -174,7 +173,7 @@ export const Dashboard = ({ envSlug }: { envSlug: string }) => {
     })),
   );
 
-  const logRetention = accountData?.account.historyLimit || 7;
+  const logRetention = accountData?.history || 7;
   const concurrencyLimit =
     accountConcurrencyLimitRes?.account.entitlements.concurrency.limit;
   const isMarketplace = Boolean(

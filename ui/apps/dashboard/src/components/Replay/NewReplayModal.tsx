@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import React, { useState } from 'react';
 
 import { Alert } from '@inngest/components/Alert';
@@ -14,11 +15,11 @@ import * as ToggleGroup from '@radix-ui/react-toggle-group';
 import { RiInformationLine } from '@remixicon/react';
 import { toast } from 'sonner';
 import { ulid } from 'ulid';
-import { useMutation, useQuery } from 'urql';
+import { useMutation } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
-import { GetHistoryLimitDocument, ReplayRunStatus } from '@/gql/graphql';
+import { ReplayRunStatus } from '@/gql/graphql';
 import { pathCreator } from '@/utils/urls';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { useNavigate } from '@tanstack/react-router';
@@ -108,11 +109,9 @@ export default function NewReplayModal({
   >([ReplayRunStatus.Failed]);
   const environment = useEnvironment();
 
-  const [{ data: planData }] = useQuery({
-    query: GetHistoryLimitDocument,
-  });
+  const { data: planData } = useAccountFeatures();
 
-  const logRetention = planData?.account.historyLimit || 7;
+  const logRetention = planData?.history || 7;
   const upgradeCutoff = subtractDuration(new Date(), { days: logRetention });
 
   const {
