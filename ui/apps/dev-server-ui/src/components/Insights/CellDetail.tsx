@@ -20,6 +20,7 @@ import { InsightsColumnType } from '@/store/generated';
 import {
   buildJsonCellRender,
   buildScalarPathHintLink,
+  type CorrelatedSessionContext,
   type PathHintLike,
 } from './pathHints';
 
@@ -28,6 +29,7 @@ export type CellDetailData = {
   columnId: string;
   columnType: InsightsColumnType;
   columnPathHints: readonly PathHintLike[] | null | undefined;
+  correlatedSession?: CorrelatedSessionContext;
   value: unknown;
 };
 
@@ -66,6 +68,7 @@ export function CellDetail({
         <CellValueDisplay
           columnType={selectedCell.columnType}
           columnPathHints={selectedCell.columnPathHints}
+          correlatedSession={selectedCell.correlatedSession}
           value={selectedCell.value}
           pathCreator={pathCreator}
         />
@@ -90,11 +93,13 @@ export function CellDetail({
 function CellValueDisplay({
   columnType,
   columnPathHints,
+  correlatedSession,
   value,
   pathCreator,
 }: {
   columnType: InsightsColumnType;
   columnPathHints: readonly PathHintLike[] | null | undefined;
+  correlatedSession?: CorrelatedSessionContext;
   value: unknown;
   pathCreator: PathCreator;
 }) {
@@ -129,7 +134,12 @@ function CellValueDisplay({
       (columnType === InsightsColumnType.Json && typeof value !== 'string') ||
       typeof value === 'object'
     ) {
-      const rendered = buildJsonCellRender(columnPathHints, value, pathCreator);
+      const rendered = buildJsonCellRender(
+        columnPathHints,
+        value,
+        pathCreator,
+        correlatedSession,
+      );
       return { ...rendered, language: 'json' };
     }
 
@@ -138,9 +148,14 @@ function CellValueDisplay({
     return {
       content: text,
       language: 'plaintext',
-      monacoLinks: buildScalarPathHintLink(columnPathHints, text, pathCreator),
+      monacoLinks: buildScalarPathHintLink(
+        columnPathHints,
+        text,
+        pathCreator,
+        correlatedSession,
+      ),
     };
-  }, [columnType, value, columnPathHints, pathCreator]);
+  }, [columnType, value, columnPathHints, correlatedSession, pathCreator]);
 
   if (columnType === InsightsColumnType.Datetime && value != null) {
     return <DateDisplay value={value} />;
