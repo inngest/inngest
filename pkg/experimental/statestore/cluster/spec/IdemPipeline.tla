@@ -83,15 +83,26 @@ Exps == 2..(MaxTime + 1)
 NoRec == [op |-> "none", runID |-> 0, exp |-> 0, now |-> 0]
 EmptyEntry == [present |-> FALSE, runID |-> 0, exp |-> 0, tomb |-> FALSE, lsn |-> 0]
 EmptyDisk == [lsn |-> 0, entry |-> EmptyEntry]
-EmptySnap == [valid |-> FALSE, lsn |-> 0, prefixHash |-> 0, entry |-> EmptyEntry, log |-> <<>>]
+\* PrefixHash(log) is the WAL prefix hash of the records in log.  the spec
+\* uses the record sequence as the hash, so two histories that differ in any
+\* record have different hashes.  <<>> is the zero hash (no PrefixHash).
+PrefixHash(log) == log
+
+\* ForkedPrefixHash(h) is the hash of a history that has the same length as h
+\* but a different last record: the same op by the other run ID, as written by
+\* a deposed primary at the same LSN.
+ForkedPrefixHash(h) ==
+  [h EXCEPT ![Len(h)] = [@ EXCEPT !.runID = 3 - @]]
+
+EmptySnap == [valid |-> FALSE, lsn |-> 0, prefixHash |-> PrefixHash(<<>>), entry |-> EmptyEntry, log |-> <<>>]
 EmptyStaging == [i \in LSNs |-> NoRec]
 IdleGate == [held |-> FALSE, lsn |-> 0, canceled |-> FALSE]
 IdleInstall == [
   phase              |-> "idle",
   manifestLSN        |-> 0,
-  manifestPrefixHash |-> 0,
+  manifestPrefixHash |-> PrefixHash(<<>>),
   snapLSN            |-> 0,
-  snapPrefixHash     |-> 0,
+  snapPrefixHash     |-> PrefixHash(<<>>),
   cutVerified        |-> FALSE,
   prefixHashVerified |-> FALSE
 ]
@@ -101,7 +112,7 @@ InstallCutMatches ==
 
 InstallPrefixHashMatches ==
   installState.manifestLSN = 0
-  \/ (installState.manifestPrefixHash # 0
+  \/ (installState.manifestPrefixHash # PrefixHash(<<>>)
       /\ installState.snapPrefixHash = installState.manifestPrefixHash)
 
 \* Deterministic apply of one resolved WAL record at lsn onto stripe entry e.
@@ -293,7 +304,7 @@ ExportSnapshot ==
   /\ ~fenced /\ Usable
   /\ ckptLSN > 0
   /\ (~snap.valid \/ snap.lsn < ckptLSN)
-  /\ snap' = [valid |-> TRUE, lsn |-> ckptLSN, prefixHash |-> ckptLSN,
+  /\ snap' = [valid |-> TRUE, lsn |-> ckptLSN, prefixHash |-> PrefixHash(SubSeq(wal, 1, ckptLSN)),
               entry |-> disk.entry, log |-> SubSeq(wal, 1, ckptLSN)]
   /\ UNCHANGED <<wal, staging, commitLSN, persistedCommit, appliedLSN, ckptLSN,
                  walCkpt, stripe, disk, now, fenced, role, needsCatchup, keyGate,
@@ -386,19 +397,19 @@ BeginInstall ==
 \* StageInstallFiles opens installed snapshot files against the manifest
 \* (manifestLSN = snap.lsn, manifestPrefixHash).  For non-empty snapshots, a
 \* bounded fault may deliver a mismatched snapshot LSN, a missing PrefixHash
-\* (manifestPrefixHash = 0), or a mismatched PrefixHash, which VerifyInstallCut
-\* must reject.
+\* (manifestPrefixHash = <<>>), or files from a forked history with a
+\* different PrefixHash, which VerifyInstallCut must reject.
 StageInstallFiles ==
   /\ needsCatchup
   /\ installState.phase = "idle"
   /\ LET choices ==
            IF snap.lsn = 0 THEN
-             {<<0, 0, 0>>}
+             {<<0, PrefixHash(<<>>), PrefixHash(<<>>)>>}
            ELSE
              {<<snap.lsn, snap.prefixHash, snap.prefixHash>>,
               <<snap.lsn - 1, snap.prefixHash, snap.prefixHash>>,
-              <<snap.lsn, 0, snap.prefixHash>>,
-              <<snap.lsn, snap.prefixHash, snap.prefixHash + 1>>}
+              <<snap.lsn, PrefixHash(<<>>), snap.prefixHash>>,
+              <<snap.lsn, snap.prefixHash, ForkedPrefixHash(snap.prefixHash)>>}
      IN
      \E triple \in choices :
        installState' = [
@@ -442,13 +453,15 @@ AbortBadInstall ==
                  walCkpt, stripe, disk, snap, now, fenced, role, needsCatchup,
                  keyGate>>
 
-\* CompleteInstall installs the verified snapshot state (snap.lsn / snap.entry /
-\* committed prefix snap.log; empty LSN 0 when ~snap.valid) and resets watermarks
-\* to snap.lsn with walCkpt = snap.lsn + 1.
+\* CompleteInstall installs the verified snapshot state (snap.lsn / snap.entry;
+\* empty LSN 0 when ~snap.valid) and resets watermarks to snap.lsn with
+\* walCkpt = snap.lsn + 1.  the WAL becomes the history that the PrefixHash of
+\* the installed files names.  in Go the RecShardReset record carries that
+\* hash and the next records chain onto it.
 CompleteInstall ==
   /\ needsCatchup
   /\ installState.phase = "verified"
-  /\ wal' = snap.log
+  /\ wal' = installState.snapPrefixHash
   /\ staging' = EmptyStaging
   /\ commitLSN' = snap.lsn
   /\ persistedCommit' = snap.lsn

@@ -820,6 +820,10 @@ InstallStart ==
     /\ lsnC' = 0
     /\ lsnP' = 0
     /\ persistedFloor' = 0
+    \* WipeForInstall sets the replay start to 0 (shard/runtime_install.go).
+    \* the install marker protects recovery until the WAL reset sets it again.
+    /\ lsnR' = 0
+    /\ replayStartFloor' = 0
     /\ engineMap' = EmptyMap
     /\ ckptMap' = EmptyMap
     /\ installSnapMap' = EmptyMap
@@ -837,14 +841,14 @@ InstallStart ==
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
     /\ healthLatched' = IF BugResetClearsHealthEarly THEN FALSE ELSE healthLatched
-    /\ UNCHANGED <<phase, lsnD, lsnR, lsnF, walMinLSN, wal, resetGen, resetAnchor,
+    /\ UNCHANGED <<phase, lsnD, lsnF, walMinLSN, wal, resetGen, resetAnchor,
                    quarantineMarker, walRegistered, diskAnomaly,
                    crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
                    reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
                    recoveredCommit, recoveredLSN, recoveredMap,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, replayStartFloor, recoveredFloorBad>>
+                   walHaltLatched, recoveredFloorBad>>
 
 InstallCommitFiles ==
     /\ phase = "running"

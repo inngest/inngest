@@ -151,7 +151,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_ExpandContinuousWrites.cfg:ReplicatorPeer.tla" \
-		"EnginePipeline.cfg:EnginePipeline.tla" \
+		"RunPipeline.cfg:RunPipeline.tla" \
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"IdemPipeline.cfg:IdemPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \
@@ -330,7 +330,7 @@ statestore-queue-oracles-long: ## Run the three randomized queue oracles for see
 	QUEUE_ORACLE_LONG=1 QUEUE_PLACEMENT_BUGGIFY=1 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestConformanceDifferentialOracleAndQuiescence|TestConformanceRealColdOracleExactOrderAndCounters|TestEndToEndSimFSFaultAndQuiescence|TestColdCopyPlacement_' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-lockrank
-statestore-lockrank: ## Run the statestore KV, queue & idem tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
+statestore-lockrank: ## Run the statestore KV, queue, idem & run tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/shard/... ./pkg/experimental/statestore/kvstore/engine/
-	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq|TestIdem' ./pkg/experimental/statestore/cluster/
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/queue/engine/cold/
+	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq|TestIdem|TestRun' ./pkg/experimental/statestore/cluster/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/queue/engine/cold/ ./pkg/experimental/statestore/record/engine/ ./pkg/experimental/statestore/record/engine/cold/

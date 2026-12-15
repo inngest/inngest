@@ -1305,16 +1305,21 @@ FollowerCrashAndRecover ==
 
 \* N13.5b (fault): Shard-local fatal engine error latches fHealthLatched,
 \* requiring a full snapshot install to clear (never cleared on abort or
-\* mid-install).  Bounded by MaxInstallFaults.
+\* mid-install).  the error can occur at any install step before the marker
+\* is removed, also after the wipe.  Bounded by MaxInstallFaults.
 FollowerLatchFatalHealth ==
     /\ EnableSnapshotProtocol
     /\ ~fHealthLatched
     /\ installFaults < MaxInstallFaults
     /\ \/ fPhase = "idle"
-       \/ (fPhase = "copy" /\ installPhase \in {"need_marker", "marker_written"})
+       \/ (fPhase = "copy" /\ installPhase \in {"need_marker", "marker_written",
+                                               "wiped", "chunks_done", "finalized",
+                                               "cut_verified", "verified", "wal_reset",
+                                               "coord_reset", "commit_persisted"})
     /\ installFaults' = installFaults + 1
     /\ fHealthLatched' = TRUE
-    /\ fHealthLatchedAtInstallStart' = (fHealthLatchedAtInstallStart \/ installPhase = "marker_written")
+    /\ fHealthLatchedAtInstallStart' = (fHealthLatchedAtInstallStart \/
+                                         installPhase \notin {"idle", "need_marker"})
     /\ fNeedsCatchup' = TRUE
     /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
                    walLag, targetLag, sentLag, replaying, passes, copyLeft,

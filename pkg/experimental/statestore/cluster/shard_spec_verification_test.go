@@ -1378,7 +1378,7 @@ type actionCoverageSpec struct {
 //     strict 100% coverage of every non-stutter disjunct, including all distinct
 //     recovery branches.  every listed branch of an action with several cases,
 //     such as each truncate case, must also fire.
-//   - Existing pipeline models (EnginePipeline, KVPipeline, QueuePipeline,
+//   - Existing pipeline models (RunPipeline, KVPipeline, IdemPipeline, QueuePipeline,
 //     QueuePipeline_Follower and QueueColdRunOwnership via reach-config
 //     invariant fallback, and QueueApplyLifecycle): every non-stutter,
 //     non-config-gated action is verified and exact hit counts are reported.
@@ -1486,12 +1486,42 @@ func TestShardModelActionCoverage(t *testing.T) {
 			},
 		},
 		{
-			name: "EnginePipeline",
-			dir:  clusterSpecDir(),
-			cfg:  "EnginePipeline.cfg",
-			spec: "EnginePipeline.tla",
-			knownUnhitActions: map[string]string{
-				"CompleteCatchupRestore": "EnginePipeline.tla:954-956 guards with needsCatchup /\\ Init (unprimed Init requires needsCatchup = FALSE, making the action unsatisfiable); EnginePipeline.tla is retired in Stage 5.5",
+			name:                "RunPipeline",
+			dir:                 clusterSpecDir(),
+			cfg:                 "RunPipeline.cfg",
+			spec:                "RunPipeline.tla",
+			requireFullCoverage: true,
+			branches: []actionBranch{
+				{label: "StageDelete[fromHot]", expr: `StageDelete /\ run.tier = "hot"`},
+				{label: "StageDelete[fromColdDefers]", expr: `StageDelete /\ run.tier = "cold" /\ coldDelAwait' # coldDelAwait`},
+				{label: "FollowerApplyCommitted[onFollower]", expr: `FollowerApplyCommitted /\ replicaOnly`},
+				{label: "FollowerApplyCommitted[postRecoveryFencedPrimary]", expr: `FollowerApplyCommitted /\ ~replicaOnly /\ fenced`},
+				{label: "ReclaimWAL[pinned]", expr: `ReclaimWAL /\ snapPinActive /\ snap.valid`},
+				{label: "ReclaimWAL[unpinned]", expr: `ReclaimWAL /\ ~snapPinActive`},
+				{label: "RebuildFromWAL[primaryRollbackUncommitted]", expr: `RebuildFromWAL /\ ~replicaOnly /\ truncTarget > commitLSN /\ appliedLSN' = truncTarget /\ run'.inFlight > commitLSN'`},
+				{label: "RebuildFromWAL[primaryDemotedRollback]", expr: `RebuildFromWAL /\ ~replicaOnly /\ truncTarget < appliedLSN`},
+				{label: "RebuildFromWAL[followerKeepsStaged]", expr: `RebuildFromWAL /\ replicaOnly /\ truncTarget > commitLSN /\ appliedLSN' = commitLSN'`},
+				{label: "CrashAndRecover[installMarkerWipesAndLatches]", expr: `CrashAndRecover /\ installMarker /\ needsCatchup'`},
+				{label: "CrashAndRecover[normalCleanPrefix]", expr: `CrashAndRecover /\ ~installMarker /\ quarPhase = "none" /\ appliedLSN' = Len(wal)`},
+				{label: "CrashAndRecover[uncommittedTailStaged]", expr: `CrashAndRecover /\ ~installMarker /\ quarPhase = "none" /\ appliedLSN' < Len(wal) /\ staging'[appliedLSN' + 1] # "none"`},
+				{label: "StageInstallFiles[validNonEmpty]", expr: `StageInstallFiles /\ installState'.manifestLSN > 0 /\ installState'.blocksClean /\ installState'.manifestPrefixHash # 0 /\ (~installState'.hasData \/ installState'.coldFlushedLSN > 0)`},
+				{label: "StageInstallFiles[badCorruptBlock]", expr: `StageInstallFiles /\ ~installState'.blocksClean`},
+				{label: "StageInstallFiles[badZeroLSNNonEmpty]", expr: `StageInstallFiles /\ installState'.manifestLSN = 0 /\ installState'.hasData`},
+				{label: "StageInstallFiles[badMissingFlushedLSN]", expr: `StageInstallFiles /\ installState'.manifestLSN > 0 /\ installState'.hasData /\ installState'.coldFlushedLSN = 0`},
+				{label: "StageInstallFiles[badZeroPrefixHash]", expr: `StageInstallFiles /\ installState'.manifestLSN > 0 /\ installState'.manifestPrefixHash = 0`},
+				{label: "ExportSnapshot[fuzzyColdAboveSnapLSN]", expr: `ExportSnapshot /\ snap'.coldLSN > snap'.lsn`},
+				{label: "StageInstallFiles[badMissingCutFile]", expr: `StageInstallFiles /\ ~cutFile'.present`},
+				{label: "StageInstallFiles[badCutSnapLSN]", expr: `StageInstallFiles /\ cutFile'.present /\ cutFile'.snapLSN # installState'.manifestLSN`},
+				{label: "StageInstallFiles[badBlocksAboveCut]", expr: `StageInstallFiles /\ installState'.coldFlushedLSN > cutFile'.maxFlushed`},
+				{label: "VerifyInstallCut[fuzzyColdAboveSnapLSN]", expr: `VerifyInstallCut /\ installState.coldFlushedLSN > installState.manifestLSN`},
+				{label: "WALTailLoss[quarantinesColdAboveWAL]", expr: `WALTailLoss /\ quarPhase' = "pending"`},
+				{label: "WALTailLoss[keepsWALCoveredState]", expr: `WALTailLoss /\ quarPhase' = "none"`},
+				{label: "AbortBadInstall[badCut]", expr: `AbortBadInstall /\ ~InstallCutValid`},
+				{label: "AbortBadInstall[badPrefixHash]", expr: `AbortBadInstall /\ InstallCutValid /\ ~InstallPrefixHashValid`},
+				{label: "LatchWALHalt[fencedIdle]", expr: `LatchWALHalt /\ installState.phase = "idle"`},
+				{label: "LatchWALHalt[beforeCompleteInstall]", expr: `LatchWALHalt /\ installState.phase = "marker_removed"`},
+				{label: "CompleteInstall[clearsShardHealth]", expr: `CompleteInstall /\ healthLatched /\ ~healthLatched'`},
+				{label: "CompleteInstall[preservesWALHalt]", expr: `CompleteInstall /\ walHalted /\ walHalted' /\ fenced'`},
 			},
 		},
 		{
@@ -1515,6 +1545,12 @@ func TestShardModelActionCoverage(t *testing.T) {
 				"CopyStep": "CatchupSession_Install.cfg sets EnableSnapshotProtocol=TRUE, replacing coarse CopyStep (~EnableSnapshotProtocol) with fine-grained N12/N13 chunk transfer actions",
 				"Install":  "CatchupSession_Install.cfg sets EnableSnapshotProtocol=TRUE, replacing coarse Install (~EnableSnapshotProtocol) with fine-grained N13 install actions",
 				"Stall":    "CatchupSession_Install.cfg sets MaxStalls=0 to bound state space while checking N12/N13 install faults (covered by CatchupSession.cfg)",
+			},
+			branches: []actionBranch{
+				{
+					label: "FollowerLatchFatalHealth[afterWipe]",
+					expr:  `FollowerLatchFatalHealth /\ installPhase \in {"wiped", "chunks_done", "finalized", "cut_verified", "verified", "wal_reset", "coord_reset", "commit_persisted"}`,
+				},
 			},
 		},
 		{
