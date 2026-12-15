@@ -17,6 +17,7 @@ import (
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	runcold "github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -47,45 +48,37 @@ var errorMatrixExpectedFailures = map[string]ExpectedFailure{
 	"errmatrix/idem-pebble/Reclaim/Transient":           {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/Transient", Reason: "storage faults also halt this backend"},
 	"errmatrix/idem-pebble/Reclaim/CallerValidation":    {Stage: "Stage 4.4", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "idem-pebble/Reclaim/CallerValidation", Reason: "storage faults also halt this backend"},
 
-	// --- Run (record/engine.Engine): pre-Stage-5 runtime adoption ---
-	"errmatrix/run/Read/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true, Reclaim: true},
-		Stage:              "Stage 5.6",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "record/engine.Engine has no fatal latch and applies new writes after a fatal cold read error",
-	},
-	"errmatrix/run/Checkpoint/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true},
-		Stage:              "Stage 5.6",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "record/engine.Engine halts the cold store but applies new writes after a fatal cold write error",
-	},
-	"errmatrix/run/Reclaim/FatalStorage": {
-		ProgressAfterFatal: fatalProgress{Apply: true},
-		Stage:              "Stage 5.6",
-		ExpectedCode:       ViolFatalDidNotStopApply,
-		ExpectedSubstring:  "apply A advanced",
-		Reason:             "record/engine.Engine halts the cold store but applies new writes after a fatal cold write error",
-	},
-	"errmatrix/run/health-api": {
-		Stage:             "Stage 5.6",
-		ExpectedCode:      ViolMissingHealthAPI,
-		ExpectedSubstring: "HealthCheckStore",
-		Reason:            "record/engine.Engine has no UnhealthyError latch",
-	},
-	"errmatrix/run/midbatch": {
-		Stage:             "Stage 5.6",
+	// --- Run (record/engine.Engine): cells with no fault to inject ---
+	"errmatrix/run/Apply/CallerValidation": {
+		Stage:             "n/a",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
-		ExpectedSubstring: "no multi-record apply batch",
-		Reason:            "record/engine.Engine applies each mutation before commit",
+		ExpectedSubstring: "run/Apply/CallerValidation",
+		Reason:            "a run primary checks caller input before the WAL append and applies the record when it stages it, so no apply step after the append reads caller input.  errmatrix/run/midbatch covers follower apply errors",
 	},
-	"errmatrix/run/Apply/CallerValidation":      {Stage: "Stage 5.6", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "run/Apply/CallerValidation", Reason: "no validation fault after stage"},
-	"errmatrix/run/Checkpoint/Transient":        {Stage: "Stage 5.6", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "run/Checkpoint/Transient", Reason: "storage faults also halt this backend"},
-	"errmatrix/run/Checkpoint/CallerValidation": {Stage: "Stage 5.6", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "run/Checkpoint/CallerValidation", Reason: "storage faults also halt this backend"},
-	"errmatrix/run/Reclaim/Transient":           {Stage: "Stage 5.6", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "run/Reclaim/Transient", Reason: "storage faults also halt this backend"},
-	"errmatrix/run/Reclaim/CallerValidation":    {Stage: "Stage 5.6", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "run/Reclaim/CallerValidation", Reason: "storage faults also halt this backend"},
+	"errmatrix/run/Checkpoint/Transient": {
+		Stage:             "n/a",
+		ExpectedCode:      ViolFaultInjectionUnsupported,
+		ExpectedSubstring: "run/Checkpoint/Transient",
+		Reason:            "a checkpoint writes the cold store, and every cold store write or sync error halts the cold store, so this path has no transient error",
+	},
+	"errmatrix/run/Checkpoint/CallerValidation": {
+		Stage:             "n/a",
+		ExpectedCode:      ViolFaultInjectionUnsupported,
+		ExpectedSubstring: "run/Checkpoint/CallerValidation",
+		Reason:            "a checkpoint reads no caller input, so this path has no caller validation error",
+	},
+	"errmatrix/run/Reclaim/Transient": {
+		Stage:             "n/a",
+		ExpectedCode:      ViolFaultInjectionUnsupported,
+		ExpectedSubstring: "run/Reclaim/Transient",
+		Reason:            "a reclaim writes the cold store and wal.ckpt, and every write or sync error on them halts the cold store or the WAL, so this path has no transient error",
+	},
+	"errmatrix/run/Reclaim/CallerValidation": {
+		Stage:             "n/a",
+		ExpectedCode:      ViolFaultInjectionUnsupported,
+		ExpectedSubstring: "run/Reclaim/CallerValidation",
+		Reason:            "a reclaim reads no caller input, so this path has no caller validation error",
+	},
 }
 
 // fatalRetriedXfail is the expected failure for a "/no-retry" check that
@@ -154,9 +147,9 @@ func TestExpectedFailureEnforcement(t *testing.T) {
 	failMsg, _ = evalExpectation(xfails, "demo/known-bug", fmt.Errorf("unrelated fixture error before fault injection"))
 	require.Contains(t, failMsg, "MISMATCHED FAILURE")
 
-	// 4. Same test directly against an xfailed run/idem cell in errorMatrixExpectedFailures:
+	// 4. Same test directly against remaining xfailed run/idem cells in errorMatrixExpectedFailures:
 	// an unrelated fixture error MUST fail loudly!
-	for _, id := range []string{"errmatrix/run/Read/FatalStorage", "errmatrix/run/health-api", "errmatrix/idem-mem/Read/Transient", "errmatrix/run/Checkpoint/FatalStorage"} {
+	for _, id := range []string{"errmatrix/run/Apply/CallerValidation", "errmatrix/run/Checkpoint/Transient", "errmatrix/idem-mem/Read/Transient", "errmatrix/idem-pebble/Checkpoint/Transient"} {
 		failMsg, _ = evalExpectation(errorMatrixExpectedFailures, id, fmt.Errorf("injected pre-fault fixture failure"))
 		require.Contains(t, failMsg, "MISMATCHED FAILURE", "xfailed cell %s must reject untyped fixture errors", id)
 	}
@@ -653,12 +646,14 @@ func runCallerValidationCell(t *testing.T, ctx context.Context, h ShardHarness, 
 	if path == PathApply {
 		_, invalidErr := h.PutInvalid(ctx)
 		want := map[EngineKind]error{
-			EngineRun:   engine.ErrOutOfMemory,
+			EngineRun:   engine.ErrChunkTooLarge,
 			EngineIdem:  statestore.ErrInvalidArg,
 			EngineKV:    kvstore.ErrInvalidKey,
 			EngineQueue: stqueue.ErrInvalidArg,
 		}
 		require.ErrorIs(t, invalidErr, want[h.EngineKind()])
+		require.Equal(t, shard.ClassCallerValidation, shard.Classify(invalidErr),
+			"PutInvalid error for %s must classify as ClassCallerValidation (got %v)", h.FactoryName(), invalidErr)
 		require.Equal(t, before, h.Watermarks(), "invalid input changed the shard before staging")
 	}
 
@@ -870,7 +865,13 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 			defer fault.Clear()
 
 			targetLSN := spec.Records[2].LSN
-			require.NoError(t, h.Store().ApplyReplicatedWithCommit(spec.Records, targetLSN))
+			commitOnAppend := targetLSN
+			if factory.Kind == EngineRun {
+				// Run ApplyReplicatedWithCommit drains committed entries synchronously;
+				// stage uncommitted first so AdvanceAndApply below drives the mid-batch fault.
+				commitOnAppend = 0
+			}
+			require.NoError(t, h.Store().ApplyReplicatedWithCommit(spec.Records, commitOnAppend))
 			require.NoError(t, h.WAL().PersistCommittedLSN(shardID, targetLSN))
 
 			// Trigger apply while record 2 fails with a transient error.
@@ -904,6 +905,23 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 					_, ok, rErr := h.Read(ctx, eff.Key)
 					require.ErrorIs(t, rErr, engine.ErrFenced,
 						"queue primary read while mid-batch apply error active must reject with ErrFenced")
+					require.False(t, ok)
+				}
+			}
+			// On Run, verify record 1 is applied and readable, MidBatchAppliedLSNs()
+			// recorded ONLY record 1, and unapplied records 2..3 are NOT visible
+			// during the active transient fault.
+			if factory.Kind == EngineRun {
+				got1, ok1, rErr := h.Read(ctx, spec.Effects[0].Key)
+				require.NoError(t, rErr)
+				require.True(t, ok1, "record 1 key %q must be readable once applied", spec.Effects[0].Key)
+				require.Equal(t, spec.Effects[0].Val, got1)
+				require.Equal(t, []uint64{spec.Records[0].LSN}, h.MidBatchAppliedLSNs(),
+					"Run engine must have applied only record 1 before fault clears")
+				for _, eff := range spec.Effects[1:] {
+					_, ok, rErr := h.Read(ctx, eff.Key)
+					require.ErrorIs(t, rErr, engine.ErrIndexFull,
+						"run primary read of staged unapplied record %q during transient fault must surface transient error", eff.Key)
 					require.False(t, ok)
 				}
 			}
@@ -947,11 +965,11 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 			}
 			require.Equal(t, 3, verifiedEffects, "all 3 mid-batch record effects must be verified")
 
-			// Verify exact per-record engine apply outcome count on KV (all 3 LSNs applied!).
-			if factory.Kind == EngineKV {
+			// Verify exact per-record engine apply outcome count on KV and Run (all 3 LSNs applied!).
+			if factory.Kind == EngineKV || factory.Kind == EngineRun {
 				wantLSNs := []uint64{spec.Records[0].LSN, spec.Records[1].LSN, spec.Records[2].LSN}
 				require.Equal(t, wantLSNs, h.MidBatchAppliedLSNs(),
-					"KV engine must publish all 3 apply outcomes in exact LSN order (dropping record 2 fails)")
+					"%s engine must publish all 3 apply outcomes in exact LSN order (dropping record 2 fails)", factory.Name)
 			}
 
 			// On Queue, ALSO verify foreground client outcome publication across a

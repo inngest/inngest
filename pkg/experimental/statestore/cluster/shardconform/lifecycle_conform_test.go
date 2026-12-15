@@ -16,16 +16,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lifecycleExpectedFailures lists the known pre-Stage-4/5 contract violations
-// in the lifecycle conformance suite. Every entry MUST fail with its exact
-// typed violationCode; when a later stage fixes it, the suite fails until the
-// entry is deleted.
+// lifecycleExpectedFailures lists named Path B architectural exceptions in the
+// lifecycle conformance suite. Every entry MUST fail with its exact typed
+// violationCode; any unexpected pass fails the suite loudly.
 var lifecycleExpectedFailures = map[string]ExpectedFailure{
 	"lifecycle/run/primary-lsn-order-before-commit": {
-		Stage:             "Stage 5.6",
+		Stage:             "Stage 5.2 Path B",
 		ExpectedCode:      ViolPrimaryApplyBeforeCommit,
 		ExpectedSubstring: "A(",
-		Reason:            "run primary mutates hot state before commit so Applied (A) exceeds Committed (C)",
+		Reason:            "Stage 5.2 Path B named exception: Run primary mutates off-heap hot slabs before commit (A <= S on primary; followers strictly enforce A <= C via ListStaging)",
 	},
 }
 
@@ -961,14 +960,14 @@ var allN1FencePoints = []n1FencePoint{
 	fenceAfterOutcome,
 }
 
-// n1FenceExpectedFailures lists the fence points that a factory cannot reach
-// before its runtime stage.
+// n1FenceExpectedFailures lists named Path B exceptions where the primary has
+// no post-commit apply step.
 var n1FenceExpectedFailures = map[string]ExpectedFailure{
 	"n1fence/run/during-apply": {
-		Stage:             "Stage 5.6",
+		Stage:             "Stage 5.2 Path B",
 		ExpectedCode:      ViolFaultInjectionUnsupported,
 		ExpectedSubstring: "no apply step after commit",
-		Reason:            "record/engine.Engine applies each mutation before commit",
+		Reason:            "Stage 5.2 Path B named exception: Run primary mutates hot slabs before commit so there is no post-commit primary apply step to fence",
 	},
 }
 

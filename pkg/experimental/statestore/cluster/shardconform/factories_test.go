@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -316,6 +317,14 @@ type runHarness struct {
 	clearTransient  func()
 	transientActive atomic.Bool
 	transientHits   atomic.Int64
+
+	midMu          sync.Mutex
+	midErr         error
+	midFailAfter   int
+	midCount       int
+	midSeen        int
+	midHits        int
+	midAppliedLSNs []uint64
 }
 
 func newRunHarness(t *testing.T, opts HarnessOptions) ShardHarness {
@@ -407,7 +416,7 @@ func (h *runHarness) Watermarks() Watermarks {
 		q = rep.CommittedLSN()
 		hasQ = true
 	}
-	// Runs track checkpoint LSNs per run (not a single shard-wide K) until Stage 5.
+	k := h.eng.Runtime().CheckpointLSN()
 	return Watermarks{
 		S:    staged,
 		D:    dur,
@@ -415,10 +424,11 @@ func (h *runHarness) Watermarks() Watermarks {
 		C:    c,
 		A:    a,
 		P:    p,
+		K:    k,
 		R:    r,
 		F:    f,
 		HasQ: hasQ,
-		HasK: false,
+		HasK: true,
 		HasF: hasF,
 	}
 }
@@ -490,17 +500,18 @@ func (h *runHarness) PutWithOutcome(ctx context.Context, key, val string) (PutOu
 }
 
 func (h *runHarness) PutInvalid(ctx context.Context) (string, error) {
-	// Exceeding the 4 MiB slab chunk limit fails caller validation before stage.
+	// Exceeding the uint32 EventSize limit fails caller validation
+	// (engine.ErrChunkTooLarge, ClassCallerValidation) strictly before WAL stage.
 	const invalidKey = "invalid-before-stage"
 	id := deterministicULID("run", invalidKey)
-	oversize := make([]byte, (4<<20)+64)
 	_, err := h.eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID: id,
 		Meta: record.RecordMeta{
 			ID:   id,
-			Body: oversize,
+			Body: []byte("oversize-event-size"),
 		},
-		Events: [][]byte{[]byte(`{}`)},
+		Events:    [][]byte{[]byte(`{}`)},
+		EventSize: int(uint64(math.MaxUint32) + 1),
 		Keys: record.RecordKeys{
 			LocalKeys: []record.Key128{h.runKey128(invalidKey)},
 		},
@@ -526,11 +537,17 @@ func (h *runHarness) AdvanceAndApply(_ context.Context, targetLSN uint64) error 
 		if err := h.w.PersistCommittedLSN(h.opts.ShardID, targetLSN); err != nil {
 			return err
 		}
+		if err := h.eng.ApplyReplicatedWithCommit(nil, targetLSN); err != nil {
+			return err
+		}
+		// ApplyReplicatedWithCommit returns nil on a transient apply error and
+		// leaves the retry to the background applier.  FlushPendingReplicated
+		// below returns that error to the caller.
 	}
 	return h.eng.FlushPendingReplicated()
 }
 
-func (h *runHarness) Checkpoint(_ context.Context) (uint64, error) {
+func (h *runHarness) Checkpoint(ctx context.Context) (uint64, error) {
 	h.mu.Lock()
 	ids := make([]ulid.ULID, 0, len(h.liveRuns))
 	for _, id := range h.liveRuns {
@@ -539,18 +556,17 @@ func (h *runHarness) Checkpoint(_ context.Context) (uint64, error) {
 	h.mu.Unlock()
 	for _, id := range ids {
 		if err := h.eng.FlushRun(id); err != nil && !errors.Is(err, statestore.ErrNotFound) {
-			return h.eng.CheckpointLSN(), err
+			return h.eng.Runtime().CheckpointLSN(), err
 		}
 	}
-	return h.eng.CheckpointLSN(), nil
+	return h.eng.Runtime().Checkpoint(ctx, true)
 }
 
 func (h *runHarness) Reclaim(ctx context.Context) error {
 	if _, err := h.Checkpoint(ctx); err != nil {
 		return err
 	}
-	_, err := h.eng.ReclaimWAL(0)
-	return err
+	return h.eng.ReclaimWALContext(ctx)
 }
 
 func (h *runHarness) UnhealthyError() (error, bool) {
@@ -585,8 +601,77 @@ func (h *runHarness) PrepareForApplyFault(ctx context.Context) (func(context.Con
 	}, nil
 }
 
-func (h *runHarness) PrepareMidBatchApply(_ context.Context) (MidBatchSpec, error) {
-	return MidBatchSpec{}, nil
+func (h *runHarness) PrepareMidBatchApply(ctx context.Context) (MidBatchSpec, error) {
+	term, baseLSN, _, prevHash := h.eng.WALState()
+	if term == 0 {
+		term = 1
+	}
+
+	// Capture 3 valid wal.RecRunOp payloads from an ephemeral source engine so
+	// the follower batch exercises real Run WAL decoding and slab mutations.
+	var payloads [][]byte
+	srcEng, err := engine.New(
+		engine.WithClock(h.opts.Clock),
+		engine.WithShardID(h.opts.ShardID),
+		engine.WithArenaBytes(4<<20),
+		engine.WithNumSprigs(1),
+		engine.WithMaxRuns(16),
+		engine.WithWALStore(sim.NewSimFS(sim.NewRand(h.opts.Seed*97+7)), wal.WithPerShardLSN(true)),
+		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
+			if err := waitWAL(); err != nil {
+				return err
+			}
+			cp := make([]byte, len(rec.Payload))
+			copy(cp, rec.Payload)
+			payloads = append(payloads, cp)
+			return nil
+		}),
+		engine.WithKeyTTL(24*time.Hour),
+	)
+	if err != nil {
+		return MidBatchSpec{}, err
+	}
+	defer func() { _ = srcEng.Close() }()
+
+	recs := make([]wal.Record, 0, 3)
+	effects := make([]MidBatchEffect, 0, 3)
+	hash := prevHash
+	lsn := baseLSN
+	for i := 1; i <= 3; i++ {
+		k := fmt.Sprintf("midbatch-run-%d", i)
+		v := fmt.Sprintf("midbatch-val-%d", i)
+		id := deterministicULID("run", k)
+		_, cErr := srcEng.CreateRecord(ctx, record.CreateRecordReq{
+			ID: id,
+			Meta: record.RecordMeta{
+				ID:           id,
+				Body:         []byte(v),
+				AuxVersion:   1,
+				StartedAtSet: true,
+				StartedAtMS:  h.opts.Clock.NowMS(),
+			},
+			Events: [][]byte{[]byte(`{"k":"midbatch"}`)},
+			Keys: record.RecordKeys{
+				LocalKeys: []record.Key128{h.runKey128(k)},
+			},
+		})
+		if cErr != nil {
+			return MidBatchSpec{}, cErr
+		}
+		payload := payloads[len(payloads)-1]
+		lsn++
+		hash = wal.NextPrefixHash(hash, term, lsn, wal.RecRunOp, payload)
+		recs = append(recs, wal.Record{
+			Type:       wal.RecRunOp,
+			ShardID:    h.opts.ShardID,
+			Term:       term,
+			LSN:        lsn,
+			PrefixHash: hash,
+			Payload:    payload,
+		})
+		effects = append(effects, MidBatchEffect{LSN: lsn, Key: k, Val: v})
+	}
+	return MidBatchSpec{Records: recs, Effects: effects}, nil
 }
 
 func (h *runHarness) InjectFault(path FaultPath, class FaultClass, count int) (FaultHandle, bool) {
@@ -714,15 +799,71 @@ func (h *runHarness) ClearAllFaults() {
 	}
 	h.walFS.ClearFaults()
 	h.coldFS.ClearFaults()
+	if h.eng != nil {
+		h.eng.SetApplyHookForTest(nil)
+	}
 }
 
-func (h *runHarness) SupportsMidBatchApplyFault() bool { return false }
-func (h *runHarness) InjectMidBatchApplyFault(_ FaultClass, _ int, _ int) FaultHandle {
-	return noopFaultHandle()
+func (h *runHarness) SupportsMidBatchApplyFault() bool { return true }
+
+func (h *runHarness) InjectMidBatchApplyFault(class FaultClass, failAfterRecords int, count int) FaultHandle {
+	err := faultErrorForClass(EngineRun, class)
+	if class == FaultTransient {
+		err = engine.ErrIndexFull
+	}
+	h.midMu.Lock()
+	h.midErr = err
+	h.midFailAfter = failAfterRecords
+	h.midCount = count
+	h.midSeen = 0
+	h.midHits = 0
+	h.midMu.Unlock()
+
+	h.eng.SetApplyHookForTest(func(rec wal.Record) error {
+		h.midMu.Lock()
+		defer h.midMu.Unlock()
+		if h.midErr != nil && h.midSeen >= h.midFailAfter {
+			if h.midCount < 0 || h.midHits < h.midCount {
+				h.midHits++
+				return h.midErr
+			}
+		}
+		h.midSeen++
+		h.midAppliedLSNs = append(h.midAppliedLSNs, rec.LSN)
+		return nil
+	})
+	return FaultHandle{
+		Clear: func() {
+			h.midMu.Lock()
+			h.midErr = nil
+			h.midMu.Unlock()
+		},
+		Hits: func() int {
+			h.midMu.Lock()
+			defer h.midMu.Unlock()
+			return h.midHits
+		},
+	}
 }
-func (h *runHarness) ResetMidBatchTracking()        {}
-func (h *runHarness) MidBatchAppliedLSNs() []uint64 { return nil }
-func (h *runHarness) MidBatchOverlayEmpty() bool    { return true }
+
+func (h *runHarness) ResetMidBatchTracking() {
+	h.midMu.Lock()
+	h.midAppliedLSNs = nil
+	h.midSeen = 0
+	h.midMu.Unlock()
+}
+
+func (h *runHarness) MidBatchAppliedLSNs() []uint64 {
+	h.midMu.Lock()
+	defer h.midMu.Unlock()
+	out := make([]uint64, len(h.midAppliedLSNs))
+	copy(out, h.midAppliedLSNs)
+	return out
+}
+
+func (h *runHarness) MidBatchOverlayEmpty() bool {
+	return h.eng.StagedBytes() == 0
+}
 
 func (h *runHarness) Close() error {
 	if h.closed {

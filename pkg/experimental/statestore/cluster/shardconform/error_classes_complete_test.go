@@ -17,6 +17,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	runcold "github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -94,7 +97,6 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"record/engine.ErrCorruptFrame":               ClassFatalStorage,
 	"record/engine.ErrIndexFull":                  ClassTransient,
 	"record/engine.ErrIndexBudgetSoftLimit":       ClassTransient,
-	"record/engine.ErrSuffixAlreadyApplied":       ClassCallerValidation,
 	"record/engine.ErrInstallMarkerIndeterminate": ClassFatalStorage,
 	"record/engine.ErrOutOfMemory":                ClassTransient,
 	"record/engine.ErrChunkTooLarge":              ClassCallerValidation,
@@ -137,7 +139,6 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"queue.ErrCanceled":               ClassCallerValidation,
 	"queue.ErrNotFenced":              ClassCallerValidation,
 	"queue.ErrTruncateBelowCommitted": ClassCallerValidation,
-	"queue.ErrSuffixAlreadyApplied":   ClassCallerValidation,
 	"queue.ErrSingletonExists":        ClassCallerValidation,
 	"queue.ErrRunNotTracked":          ClassCallerValidation,
 
@@ -197,6 +198,7 @@ var controlFlowSentinels = map[string]string{
 	"shard.ErrMutationOutcomeUnknown":         "the runtime cannot tell the caller if the write committed",
 	"shard.ErrMissingWALPrefix":               "the retained WAL no longer covers K+1",
 	"shard.ErrWALBehindEngine":                "durable engine state exceeds the WAL durable tip",
+	"shard.ErrSuffixAlreadyApplied":           "Path B primary already applied mutations past the truncation anchor into hot slabs",
 	"wal.ErrWALClosed":                        "the WAL is closed",
 	"wal.ErrStaleTerm":                        "the writer is a deposed primary and steps down",
 	"record/engine.ErrEngineClosed":           "the engine is closed",
@@ -205,12 +207,14 @@ var controlFlowSentinels = map[string]string{
 	"record/engine.ErrFenced":                 "the runtime fenced the shard",
 	"record/engine.ErrMutationOutcomeUnknown": "the runtime cannot tell the caller if the write committed",
 	"record/engine.ErrNeedCatchup":            "the shard starts a full catchup",
+	"record/engine.ErrSuffixAlreadyApplied":   "Path B primary already applied mutations past the truncation anchor into hot slabs",
 	"record/engine/cold.ErrStoreClosed":       "the cold store is closed",
 	"record/engine/cold.ErrNoEligibleBlock":   "the defrag loop has no block to compact and stops",
 	"queue.ErrClosed":                         "the queue store is closed",
 	"queue.ErrFenced":                         "the runtime fenced the shard",
 	"queue.ErrMutationOutcomeUnknown":         "the runtime cannot tell the caller if the write committed",
 	"queue.ErrNeedCatchup":                    "the shard starts a full catchup",
+	"queue.ErrSuffixAlreadyApplied":           "truncation anchor already applied",
 	"queue/engine.ErrColdIndexClosed":         "the cold index is closed",
 	"queue/engine.ErrWaitAborted":             "a fence closed the abort channel of the ready wait",
 	"queue/engine/cold.ErrStoreClosed":        "the cold queue store is closed",
@@ -478,10 +482,10 @@ func TestErrorClassesComplete(t *testing.T) {
 		len(discovered), len(controlFlowSentinels), len(discoveredTypes), len(engineErrorPackages))
 }
 
-// stage2MigratedPackages lists every package migrated onto shard.Runtime in
-// Stage 2 whose exported Err* sentinels must be recognized by production
+// runtimeMigratedPackages lists every package migrated onto shard.Runtime
+// whose exported Err* sentinels must be recognized by production
 // shard.Classify(err) with the exact class recorded in this test file.
-var stage2MigratedPackages = []string{
+var runtimeMigratedPackages = []string{
 	"shard",
 	"wal",
 	"kvstore",
@@ -489,14 +493,17 @@ var stage2MigratedPackages = []string{
 	"queue",
 	"queue/engine",
 	"queue/engine/cold",
+	"record",
+	"record/engine",
+	"record/engine/cold",
 }
 
-// stage2SentinelValues binds every exported Err* sentinel in
-// stage2MigratedPackages to its runtime value so TestShardClassifyMatchesTable
+// runtimeSentinelValues binds every exported Err* sentinel in
+// runtimeMigratedPackages to its runtime value so TestShardClassifyMatchesTable
 // cross-checks production shard.Classify(err) against classifiedEngineErrors
-// and controlFlowSentinels. Importing kvengine and queueengine also guarantees
-// their init()-registered shard error classifiers are active.
-var stage2SentinelValues = map[string]error{
+// and controlFlowSentinels. Importing kvengine, queueengine, and record/engine
+// also guarantees their init()-registered shard error classifiers are active.
+var runtimeSentinelValues = map[string]error{
 	// shard
 	"shard.ErrFenced":                     shard.ErrFenced,
 	"shard.ErrNotPrimary":                 shard.ErrNotPrimary,
@@ -505,6 +512,7 @@ var stage2SentinelValues = map[string]error{
 	"shard.ErrMutationOutcomeUnknown":     shard.ErrMutationOutcomeUnknown,
 	"shard.ErrMissingWALPrefix":           shard.ErrMissingWALPrefix,
 	"shard.ErrWALBehindEngine":            shard.ErrWALBehindEngine,
+	"shard.ErrSuffixAlreadyApplied":       shard.ErrSuffixAlreadyApplied,
 	"shard.ErrInstallMarkerIndeterminate": shard.ErrInstallMarkerIndeterminate,
 	"shard.ErrWALHalted":                  shard.ErrWALHalted,
 
@@ -575,6 +583,49 @@ var stage2SentinelValues = map[string]error{
 	"queue/engine/cold.ErrSnapshotTooNew":             coldqueue.ErrSnapshotTooNew,
 	"queue/engine/cold.ErrStoreClosed":                coldqueue.ErrStoreClosed,
 	"queue/engine/cold.ErrNeedsCatchup":               coldqueue.ErrNeedsCatchup,
+
+	// record
+	"record.ErrNotFound":          record.ErrNotFound,
+	"record.ErrAlreadyExists":     record.ErrAlreadyExists,
+	"record.ErrTombstoned":        record.ErrTombstoned,
+	"record.ErrDuplicateItem":     record.ErrDuplicateItem,
+	"record.ErrIdempotentItem":    record.ErrIdempotentItem,
+	"record.ErrLimitExceeded":     record.ErrLimitExceeded,
+	"record.ErrAggregateExceeded": record.ErrAggregateExceeded,
+	"record.ErrSubRecordNotFound": record.ErrSubRecordNotFound,
+	"record.ErrMailboxClosed":     record.ErrMailboxClosed,
+	"record.ErrInvalidArg":        record.ErrInvalidArg,
+
+	// record/engine
+	"record/engine.ErrCorruptFrame":               engine.ErrCorruptFrame,
+	"record/engine.ErrIndexFull":                  engine.ErrIndexFull,
+	"record/engine.ErrIndexBudgetSoftLimit":       engine.ErrIndexBudgetSoftLimit,
+	"record/engine.ErrSuffixAlreadyApplied":       engine.ErrSuffixAlreadyApplied,
+	"record/engine.ErrInstallMarkerIndeterminate": engine.ErrInstallMarkerIndeterminate,
+	"record/engine.ErrOutOfMemory":                engine.ErrOutOfMemory,
+	"record/engine.ErrChunkTooLarge":              engine.ErrChunkTooLarge,
+	"record/engine.ErrInvalidSize":                engine.ErrInvalidSize,
+	"record/engine.ErrInvalidHandle":              engine.ErrInvalidHandle,
+	"record/engine.ErrCorruptFreeChunk":           engine.ErrCorruptFreeChunk,
+	"record/engine.ErrColdNotConfigured":          engine.ErrColdNotConfigured,
+	"record/engine.ErrEngineClosed":               engine.ErrEngineClosed,
+	"record/engine.ErrIndexClosed":                engine.ErrIndexClosed,
+	"record/engine.ErrArenaClosed":                engine.ErrArenaClosed,
+	"record/engine.ErrFenced":                     engine.ErrFenced,
+	"record/engine.ErrMutationOutcomeUnknown":     engine.ErrMutationOutcomeUnknown,
+	"record/engine.ErrNeedCatchup":                engine.ErrNeedCatchup,
+
+	// record/engine/cold
+	"record/engine/cold.ErrColdHalted":        runcold.ErrColdHalted,
+	"record/engine/cold.ErrInvalidColdLoc":    runcold.ErrInvalidColdLoc,
+	"record/engine/cold.ErrBlockDefragging":   runcold.ErrBlockDefragging,
+	"record/engine/cold.ErrDefragAborted":     runcold.ErrDefragAborted,
+	"record/engine/cold.ErrCorruptData":       runcold.ErrCorruptData,
+	"record/engine/cold.ErrStepTooLarge":      runcold.ErrStepTooLarge,
+	"record/engine/cold.ErrRunTooLarge":       runcold.ErrRunTooLarge,
+	"record/engine/cold.ErrBlockLimitReached": runcold.ErrBlockLimitReached,
+	"record/engine/cold.ErrStoreClosed":       runcold.ErrStoreClosed,
+	"record/engine/cold.ErrNoEligibleBlock":   runcold.ErrNoEligibleBlock,
 }
 
 func expectedShardErrorClass(t *testing.T, key string) shard.ErrorClass {
@@ -601,25 +652,26 @@ func expectedShardErrorClass(t *testing.T, key string) shard.ErrorClass {
 
 // TestShardClassifyMatchesTable cross-checks production shard.Classify(err)
 // against the authoritative table for every exported Err* sentinel in all
-// Stage-2-migrated packages (shard, wal, kvstore, kvstore/engine, queue,
-// queue/engine, queue/engine/cold), both directly and when wrapped.
+// runtime-migrated packages (shard, wal, kvstore, kvstore/engine, queue,
+// queue/engine, queue/engine/cold, record, record/engine, record/engine/cold),
+// both directly and when wrapped.
 func TestShardClassifyMatchesTable(t *testing.T) {
 	root := statestoreRootDir(t)
 	discovered := make(map[string]bool)
 	var missing []string
 
-	for _, relPkg := range stage2MigratedPackages {
+	for _, relPkg := range runtimeMigratedPackages {
 		dir := filepath.Join(root, filepath.FromSlash(relPkg))
 		for _, errName := range discoverExportedErrors(t, dir) {
 			key := fmt.Sprintf("%s.%s", relPkg, errName)
 			discovered[key] = true
-			errVal, ok := stage2SentinelValues[key]
+			errVal, ok := runtimeSentinelValues[key]
 			if !ok {
 				missing = append(missing, key)
 				continue
 			}
 			if errVal == nil {
-				t.Errorf("stage2SentinelValues[%q] is nil", key)
+				t.Errorf("runtimeSentinelValues[%q] is nil", key)
 				continue
 			}
 			want := expectedShardErrorClass(t, key)
@@ -635,19 +687,19 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		t.Errorf("exported Stage 2 sentinels missing from stage2SentinelValues:\n  %s",
+		t.Errorf("exported runtime-migrated sentinels missing from runtimeSentinelValues:\n  %s",
 			strings.Join(missing, "\n  "))
 	}
 
 	var stale []string
-	for key := range stage2SentinelValues {
+	for key := range runtimeSentinelValues {
 		if !discovered[key] {
 			stale = append(stale, key)
 		}
 	}
 	if len(stale) > 0 {
 		sort.Strings(stale)
-		t.Errorf("stale entries in stage2SentinelValues not found in AST:\n  %s",
+		t.Errorf("stale entries in runtimeSentinelValues not found in AST:\n  %s",
 			strings.Join(stale, "\n  "))
 	}
 
@@ -658,6 +710,6 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 		t.Errorf("shard.Classify(WrapClass(Transient, ...)) = %s, want %s", got, shard.ClassTransient)
 	}
 
-	t.Logf("cross-checked production shard.Classify(err) on %d Stage 2 sentinels across %d packages",
-		len(discovered), len(stage2MigratedPackages))
+	t.Logf("cross-checked production shard.Classify(err) on %d runtime-migrated sentinels across %d packages",
+		len(discovered), len(runtimeMigratedPackages))
 }
