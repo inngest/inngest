@@ -13,6 +13,8 @@ import (
 var clusterApplyPurityAllow = map[string]string{
 	"clock * f.clock.MonoNow()":                            "times the apply for the follower latency metric",
 	"clock Follower.recordDivergenceLocked f.clock.Now()":  "timestamps rate-limited divergence warning logs",
+	"clock IdemStore.quarantinePebbleLocked s.clock.Now()": "timestamps local-only Pebble quarantine directory names; never reaches replicated state",
+	"clock IdemStore.quarantineSnapLocked s.clock.Now()":   "timestamps local-only idem.snap quarantine filenames; never reaches replicated state",
 	"clock idemPebbleBackend.clockTimes p.clock.MonoNow()": "timestamps rate-limited Pebble background warning logs",
 	"clock idemPebbleBackend.clockTimes p.clock.Now()":     "timestamps rate-limited Pebble background warning logs",
 }

@@ -848,13 +848,6 @@ func (g *replClockGate) enter(node *cluster.Node, payload []byte) func() {
 	}
 }
 
-// replClockGateMaxWait caps how long advance waits for in-flight MsgReplBatch
-// handlers before jumping SimClock anyway.  A handler blocked behind
-// batchGate.RLock() (waiting on a reorder-waiter holding RLock during a role
-// transition), unfenceFollowerOnLoop, or a SimClock-driven WAL/FS timer can
-// only unblock once SimClock advances.
-const replClockGateMaxWait = 50 * time.Millisecond
-
 // advance moves clk forward by d after each MsgReplBatch in flight finished
 // or waits for an earlier batch.  new batches wait until the jump ends.
 func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
@@ -866,14 +859,13 @@ func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
 	g.waitAdvanceLocked()
 	done := make(chan struct{})
 	g.advancing = done
-	deadline := time.Now().Add(replClockGateMaxWait)
 	for {
 		inflight := slices.Collect(maps.Values(g.inflight))
 		g.mu.Unlock()
 		busy := slices.ContainsFunc(inflight, func(b replBatchInFlight) bool {
 			return !b.waitingForEarlierBatch()
 		})
-		if !busy || time.Now().After(deadline) {
+		if !busy {
 			break
 		}
 		time.Sleep(50 * time.Microsecond)
@@ -887,46 +879,122 @@ func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
 }
 
 // TestReplClockGateDoesNotDeadlockOnClockWaiter verifies that replClockGate.advance
-// never deadlocks when an in-flight MsgReplBatch handler (e.g., an empty commit
-// batch or a batch blocked on batchGate/WAL timer) can only finish after SimClock
-// advances.
+// returns immediately without any wall-clock timeout when an in-flight
+// MsgReplBatch targets an unmounted shard, a non-follower (primary) replica, or
+// a follower reorder-waiting for an earlier missing batch, while still blocking
+// clock jumps during an active follower apply.
 func TestReplClockGateDoesNotDeadlockOnClockWaiter(t *testing.T) {
-	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
-	var gate replClockGate
+	gc := newGateCluster(t, gateClusterOpts{
+		nodes: []gateNodeSpec{
+			{ID: "n1", AZ: "az-a"},
+			{ID: "n2", AZ: "az-b"},
+		},
+		rf:           2,
+		numRunShards: 1,
+	})
+	gc.waitAllShardsOpen(10 * time.Second)
 
-	// Simulate an empty commit-only MsgReplBatch (firstLSN == 0) whose handler
-	// is blocked waiting on a SimClock timer.
-	payload := cluster.EncodeReplBatch(cluster.ReplBatchMsg{ShardID: 1})
-	entered := make(chan struct{})
-	handlerDone := make(chan struct{})
-	go func() {
-		defer close(handlerDone)
-		leave := gate.enter(nil, payload)
-		defer leave()
-		close(entered)
-		ch := make(chan struct{})
-		tm := clk.AfterFunc(10*time.Millisecond, func() { close(ch) })
-		defer tm.Stop()
-		<-ch
-	}()
-	<-entered
-
-	advDone := make(chan struct{})
-	go func() {
-		defer close(advDone)
-		gate.advance(clk, 20*time.Millisecond)
-	}()
-
-	select {
-	case <-advDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("replClockGate.advance deadlocked waiting on handler blocked on SimClock")
+	tbl := gc.coord.Table()
+	sid := tbl.RunShardIDs[0]
+	sh := tbl.Shards[sid]
+	primaryNode := gc.nodes[sh.Primary]
+	var followerNode *cluster.Node
+	for _, id := range sh.Replicas {
+		if id != sh.Primary {
+			followerNode = gc.nodes[id]
+			break
+		}
 	}
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not unblock after replClockGate.advance moved SimClock")
+	if primaryNode == nil || followerNode == nil {
+		t.Fatalf("expected primary and follower nodes for shard %d", sid)
 	}
+	if rep := primaryNode.Replica(sid); rep == nil || rep.Mode() != cluster.ModePrimary {
+		t.Fatalf("expected shard %d mounted in ModePrimary on %s", sid, sh.Primary)
+	}
+	fRep := followerNode.Replica(sid)
+	if fRep == nil || fRep.Follower() == nil || fRep.Mode() != cluster.ModeFollower {
+		t.Fatalf("expected shard %d mounted in ModeFollower on follower", sid)
+	}
+	_, durableLSN, _, _ := fRep.Follower().State()
+
+	runNonBlockingCase := func(t *testing.T, node *cluster.Node, msg cluster.ReplBatchMsg) {
+		t.Helper()
+		var gate replClockGate
+		payload := cluster.EncodeReplBatch(msg)
+		entered := make(chan struct{})
+		handlerDone := make(chan struct{})
+		go func() {
+			defer close(handlerDone)
+			leave := gate.enter(node, payload)
+			defer leave()
+			close(entered)
+			ch := make(chan struct{})
+			tm := gc.clk.AfterFunc(10*time.Millisecond, func() { close(ch) })
+			defer tm.Stop()
+			<-ch
+		}()
+		<-entered
+
+		advDone := make(chan struct{})
+		go func() {
+			defer close(advDone)
+			gate.advance(gc.clk, 20*time.Millisecond)
+		}()
+
+		select {
+		case <-advDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("replClockGate.advance deadlocked waiting on non-applying handler")
+		}
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not unblock after replClockGate.advance moved SimClock")
+		}
+	}
+
+	t.Run("unmounted_shard", func(t *testing.T) {
+		runNonBlockingCase(t, primaryNode, cluster.ReplBatchMsg{ShardID: 999})
+	})
+
+	t.Run("primary_replica", func(t *testing.T) {
+		runNonBlockingCase(t, primaryNode, cluster.ReplBatchMsg{ShardID: sid})
+	})
+
+	t.Run("follower_reorder_waiter", func(t *testing.T) {
+		runNonBlockingCase(t, followerNode, cluster.ReplBatchMsg{
+			ShardID: sid,
+			Records: []wal.Record{{ShardID: sid, Term: sh.Term, LSN: durableLSN + 5}},
+		})
+	})
+
+	t.Run("active_follower_apply_blocks_clock_jump", func(t *testing.T) {
+		var gate replClockGate
+		payload := cluster.EncodeReplBatch(cluster.ReplBatchMsg{ShardID: sid})
+		leave := gate.enter(followerNode, payload)
+
+		advDone := make(chan struct{})
+		go func() {
+			defer close(advDone)
+			gate.advance(gc.clk, 20*time.Millisecond)
+		}()
+
+		// Hold longer than the removed 50ms wall-clock cap to prove advance
+		// waits for active follower applies instead of timing out.
+		select {
+		case <-advDone:
+			leave()
+			t.Fatal("replClockGate.advance jumped SimClock during an active follower apply")
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		leave()
+		select {
+		case <-advDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("replClockGate.advance did not finish after follower apply exited")
+		}
+	})
 }
 
 // simWaitWallLimit stops a sim-time wait whose condition never advances the

@@ -1310,3 +1310,185 @@ func TestRegisterReplicaMovePreventsFallbackEviction(t *testing.T) {
 		require.Len(t, cur.Replicas, 3, "shard must stay at RF+1 while admin target catches up")
 	}
 }
+
+// TestRegisterReplicaMoveSurvivesLeaderGraceReset verifies that an in-progress
+// admin MoveShard survives a controller leader grace window reset without
+// losing its registered (fromNode -> toNode) direction or its original
+// startedAt timeout timestamp, and that Node.executeMoveShard's wait loop
+// re-registers the move while waiting for toNode to join InSync.
+func TestRegisterReplicaMoveSurvivesLeaderGraceReset(t *testing.T) {
+	setupSkewedKVCluster := func(t *testing.T) (*sim.SimClock, *MemCoordinator, []NodeRow, uint32, string, string) {
+		t.Helper()
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+		coord := NewMemCoordinator(clk)
+		t.Cleanup(func() { _ = coord.Close() })
+
+		nodes := []NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+		}
+		_, err := coord.Propose(ctx, Command{
+			Type:         CmdInit,
+			Nodes:        nodes,
+			RF:           2,
+			NumRunShards: 1,
+			NumKVShards:  4,
+		})
+		require.NoError(t, err)
+		confirmAllShardBarriers(t, coord)
+
+		tbl := coord.Table()
+		counts := map[string]int{}
+		for _, sid := range tbl.KVShardIDs {
+			for _, rid := range tbl.Shards[sid].Replicas {
+				counts[rid]++
+			}
+		}
+		var targetSID uint32
+		var fromNode, toNode string
+		for _, sid := range tbl.KVShardIDs {
+			sh := tbl.Shards[sid]
+			for _, n := range nodes {
+				if slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				for _, existing := range sh.Replicas {
+					if existing != sh.Primary && counts[n.ID]+1 > counts[existing] {
+						targetSID = sid
+						fromNode = existing
+						toNode = n.ID
+						break
+					}
+				}
+				if targetSID != 0 {
+					break
+				}
+			}
+			if targetSID != 0 {
+				break
+			}
+		}
+		require.NotZero(t, targetSID)
+		return clk, coord, nodes, targetSID, fromNode, toNode
+	}
+
+	t.Run("controller_grace_window_preserves_admin_move_and_timeout", func(t *testing.T) {
+		ctx := context.Background()
+		clk, coord, nodes, targetSID, fromNode, toNode := setupSkewedKVCluster(t)
+
+		const moveTimeout = 30 * time.Second
+		ctrl := NewController(coord, ControllerConfig{
+			Clock:                   clk,
+			DisablePrimaryRebalance: true,
+			ReplicaMoveTimeout:      moveTimeout,
+		})
+
+		initialMono := clk.MonoNow()
+		ctrl.RegisterReplicaMove(targetSID, fromNode, toNode)
+		sh := coord.Table().Shards[targetSID]
+		_, err := coord.Propose(ctx, Command{
+			Type:          CmdAddReplica,
+			ShardID:       targetSID,
+			ExpectedEpoch: sh.Epoch,
+			NodeID:        toNode,
+		})
+		require.NoError(t, err)
+
+		// Enter a leader grace window and step the controller during grace.
+		coord.LeaseBook().OnBecomeLeader(clk.MonoNow())
+		graceUntil := coord.LeaderGraceUntil()
+		require.Greater(t, graceUntil, clk.MonoNow())
+
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, ctrl.Step(ctx))
+
+		// Advance just past the grace window and step immediately.
+		clk.Advance(graceUntil - clk.MonoNow() + 10*time.Millisecond)
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, ctrl.Step(ctx))
+
+		cur := coord.Table().Shards[targetSID]
+		require.Contains(t, cur.Replicas, toNode, "controller must not evict admin target immediately after leader grace window")
+		require.Len(t, cur.Replicas, 3)
+
+		// Re-registering the active move must be idempotent and preserve the
+		// original startedAt so ReplicaMoveTimeout is not extended.
+		clk.Advance(2 * time.Second)
+		ctrl.RegisterReplicaMove(targetSID, fromNode, toNode)
+		ctrl.mu.Lock()
+		plan, ok := ctrl.activeReplicaMoves[targetSID]
+		ctrl.mu.Unlock()
+		require.True(t, ok)
+		require.Equal(t, initialMono, plan.startedAt, "re-registering must preserve original startedAt")
+
+		// Advancing past ReplicaMoveTimeout from initialMono must still abort
+		// a genuinely stuck admin move cleanly back to RF.
+		remaining := moveTimeout - (clk.MonoNow() - initialMono) + time.Second
+		require.Positive(t, remaining)
+		clk.Advance(remaining)
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, ctrl.Step(ctx))
+
+		aborted := coord.Table().Shards[targetSID]
+		require.Len(t, aborted.Replicas, 2, "stalled admin move must still abort at ReplicaMoveTimeout")
+		require.NotContains(t, aborted.Replicas, toNode)
+	})
+
+	t.Run("executeMoveShard_wait_loop_reregisters_active_move", func(t *testing.T) {
+		ctx := context.Background()
+		clk, coord, nodes, targetSID, fromNode, toNode := setupSkewedKVCluster(t)
+
+		ctrl := NewController(coord, ControllerConfig{
+			Clock:                   clk,
+			DisablePrimaryRebalance: true,
+			ReplicaMoveTimeout:      time.Minute,
+		})
+		node := &Node{
+			coord: coord,
+			clock: clk,
+			cfg:   NodeConfig{Controller: ctrl},
+		}
+
+		moveCtx, moveCancel := context.WithCancel(ctx)
+		moveErrCh := make(chan error, 1)
+		go func() {
+			moveErrCh <- node.executeMoveShard(moveCtx, targetSID, fromNode, toNode)
+		}()
+		t.Cleanup(func() {
+			moveCancel()
+			<-moveErrCh
+		})
+
+		// Wait for executeMoveShard to propose CmdAddReplica and enter its
+		// watchWhileLeader wait loop while toNode is still catching up.
+		require.Eventually(t, func() bool {
+			return slices.Contains(coord.Table().Shards[targetSID].Replicas, toNode)
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Simulate activeReplicaMoves being cleared while executeMoveShard is
+		// blocked in watchWhileLeader (e.g. a rebalance health reset).
+		ctrl.clearRebalanceHealth()
+		ctrl.mu.Lock()
+		_, existsAfterClear := ctrl.activeReplicaMoves[targetSID]
+		ctrl.mu.Unlock()
+		require.False(t, existsAfterClear)
+
+		// Advance past watchWhileLeader's 250ms tick so executeMoveShard
+		// re-registers the active move before the controller steps.
+		require.Eventually(t, func() bool {
+			clk.Advance(300 * time.Millisecond)
+			ctrl.mu.Lock()
+			plan, ok := ctrl.activeReplicaMoves[targetSID]
+			ctrl.mu.Unlock()
+			return ok && plan.fromNode == fromNode && plan.toNode == toNode
+		}, 2*time.Second, 10*time.Millisecond, "executeMoveShard wait loop must re-register active move")
+
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, ctrl.Step(ctx))
+		cur := coord.Table().Shards[targetSID]
+		require.Contains(t, cur.Replicas, toNode, "controller must not evict catching-up admin MoveShard target after re-registration")
+		require.Len(t, cur.Replicas, 3)
+	})
+}

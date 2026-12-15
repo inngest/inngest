@@ -5402,6 +5402,9 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 			if !n.coord.IsLeader() {
 				return &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
 			}
+			if n.cfg.Controller != nil {
+				n.cfg.Controller.RegisterReplicaMove(shardID, fromNodeID, toNodeID)
+			}
 			watchCtx, cancel := withClockTimeout(ctx, n.clock, 250*time.Millisecond)
 			_, err := n.coord.Watch(watchCtx, afterVer)
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(watchCtx), context.DeadlineExceeded)

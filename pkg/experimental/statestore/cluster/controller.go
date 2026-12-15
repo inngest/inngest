@@ -271,6 +271,11 @@ type replicaMovePlan struct {
 	toNode       string
 	startedAt    time.Duration
 	hasStartedAt bool
+	// admin marks externally initiated (admin MoveShard) plans registered via
+	// RegisterReplicaMove so leader grace resets preserve them for the same
+	// leader term without resetting startedAt.
+	admin          bool
+	registeredTerm uint64
 	// blockedSince is the time when the move first found no healthy InSync
 	// peer to take the primary from fromNode.  the controller aborts a move
 	// that stays blocked for ReplicaMoveTimeout.
@@ -737,7 +742,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	// mutating ownership or shrinking replicas so live nodes have time to
 	// report and prior-leader leases expire safely.
 	if nowMono < graceUntil {
-		c.clearRebalanceHealth()
+		c.clearRebalanceHealthDuringGrace(leaderTerm)
 		for _, shardID := range sortedShardIDs(t) {
 			shard := t.Shards[shardID]
 			if shard.Primary == "" || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) {
@@ -2739,9 +2744,25 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 }
 
 func (c *Controller) clearRebalanceHealth() {
+	c.clearRebalanceHealthMode(false, 0)
+}
+
+func (c *Controller) clearRebalanceHealthDuringGrace(leaderTerm uint64) {
+	c.clearRebalanceHealthMode(true, leaderTerm)
+}
+
+func (c *Controller) clearRebalanceHealthMode(preserveAdminMoves bool, leaderTerm uint64) {
 	c.mu.Lock()
 	clear(c.shardHealthySince)
-	clear(c.activeReplicaMoves)
+	if !preserveAdminMoves {
+		clear(c.activeReplicaMoves)
+	} else {
+		for sid, plan := range c.activeReplicaMoves {
+			if !plan.admin || (leaderTerm != 0 && plan.registeredTerm != leaderTerm) {
+				delete(c.activeReplicaMoves, sid)
+			}
+		}
+	}
 	clear(c.abortedReplicaMoveCooldown)
 	clear(c.replicaPoolHealthySince)
 	clear(c.replicaPoolEligibleKey)
@@ -2955,10 +2976,17 @@ func (c *Controller) pickFallbackReplicaMove(
 // RegisterReplicaMove records an externally initiated (admin) RF+1 replica
 // move so rebalanceReplicas respects its (fromNode -> toNode) direction
 // instead of using pickFallbackReplicaMove heuristics that can evict toNode
-// while it is still catching up.
+// while it is still catching up. Re-registering an already-present move with
+// the same direction is idempotent and preserves its original startedAt.
 func (c *Controller) RegisterReplicaMove(shardID uint32, fromNode, toNode string) {
 	if fromNode == "" || toNode == "" || fromNode == toNode {
 		return
+	}
+	var leaderTerm uint64
+	if tfc, isFenced := c.coord.(termFencedCoordinator); isFenced {
+		if term, _, _, ok := tfc.LeaderSnapshot(); ok {
+			leaderTerm = term
+		}
 	}
 	nowMono := c.cfg.Clock.MonoNow()
 	c.mu.Lock()
@@ -2969,14 +2997,21 @@ func (c *Controller) RegisterReplicaMove(shardID uint32, fromNode, toNode string
 		existing.fromNode == fromNode &&
 		existing.toNode == toNode &&
 		existing.hasStartedAt {
+		if !existing.admin || existing.registeredTerm != leaderTerm {
+			existing.admin = true
+			existing.registeredTerm = leaderTerm
+			c.activeReplicaMoves[shardID] = existing
+		}
 		c.mu.Unlock()
 		return
 	}
 	c.activeReplicaMoves[shardID] = replicaMovePlan{
-		fromNode:     fromNode,
-		toNode:       toNode,
-		startedAt:    nowMono,
-		hasStartedAt: true,
+		fromNode:       fromNode,
+		toNode:         toNode,
+		startedAt:      nowMono,
+		hasStartedAt:   true,
+		admin:          true,
+		registeredTerm: leaderTerm,
 	}
 	c.mu.Unlock()
 }
@@ -2997,8 +3032,11 @@ func (c *Controller) rebalanceReplicas(
 	if c.cfg.DisableReplicaRebalance || t == nil || len(t.Shards) == 0 || t.RF <= 0 {
 		return t, nil
 	}
-	if graceUntil, isLeader := c.coordGraceState(); !isLeader || nowMono < graceUntil {
+	if graceUntil, isLeader := c.coordGraceState(); !isLeader {
 		c.clearRebalanceHealth()
+		return t, nil
+	} else if nowMono < graceUntil {
+		c.clearRebalanceHealthDuringGrace(leaderTerm)
 		return t, nil
 	}
 	if syncBudgetExceeded() {
@@ -3010,7 +3048,11 @@ func (c *Controller) rebalanceReplicas(
 		prevTerm := c.replicaRebalanceTerm
 		c.replicaRebalanceTerm = leaderTerm
 		if prevTerm != 0 {
-			clear(c.activeReplicaMoves)
+			for sid, plan := range c.activeReplicaMoves {
+				if !plan.admin || plan.registeredTerm != leaderTerm {
+					delete(c.activeReplicaMoves, sid)
+				}
+			}
 		}
 		clear(c.abortedReplicaMoveCooldown)
 		clear(c.replicaPoolHealthySince)
