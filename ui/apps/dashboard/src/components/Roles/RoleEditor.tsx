@@ -27,6 +27,7 @@ type EditorProps = {
   groups: PermissionGroup[];
   busy: boolean;
   assigned: Array<{ email: string }>;
+  restoredFor: Array<{ email: string }>;
   close: () => void;
   save: (change: Change) => void;
 };
@@ -36,6 +37,7 @@ export function RoleEditor({
   groups,
   busy,
   assigned,
+  restoredFor,
   close,
   save,
 }: EditorProps) {
@@ -96,8 +98,15 @@ export function RoleEditor({
           role.
         </p>
       )}
+      {restoredFor.length > 0 && (
+        <p className="text-subtle text-sm [overflow-wrap:anywhere]">
+          {restoredFor.map((m) => m.email).join(', ')} will return to this role
+          if they lose admin access. This role can’t be deleted while reserved
+          for an admin.
+        </p>
+      )}
       <div className="border-subtle flex flex-wrap items-center justify-end gap-2 border-t pt-4">
-        {role.id && assigned.length === 0 && (
+        {role.id && assigned.length === 0 && restoredFor.length === 0 && (
           <Button
             className="mr-auto"
             kind="danger"

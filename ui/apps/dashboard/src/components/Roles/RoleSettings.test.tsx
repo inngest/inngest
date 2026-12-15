@@ -12,7 +12,21 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { RoleSettings } from './RoleSettings';
 
+const clerk = {
+  id: 'org',
+  getInvitations: vi.fn(),
+  getMembershipRequests: vi.fn(),
+  updateMember: vi.fn(),
+  removeMember: vi.fn(),
+  inviteMember: vi.fn(),
+};
+const accept = vi.fn();
+const reject = vi.fn();
+const revoke = vi.fn();
+
 vi.mock('@clerk/tanstack-react-start', () => ({
+  useOrganization: () => ({ isLoaded: true, organization: clerk }),
+  useReverification: (fn: unknown) => fn,
   useAuth: () => ({
     isLoaded: true,
     orgId: 'org',
@@ -25,7 +39,6 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
   useBooleanFlag: () => ({ value: true, isReady: true }),
 }));
 
-const manageMembers = vi.fn();
 const request = vi.fn();
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
@@ -33,12 +46,16 @@ vi.mock('@/queries/useInngestAPIFetch', () => ({
 
 afterEach(() => {
   cleanup();
+  document.getElementById('modals')?.remove();
   vi.unstubAllGlobals();
   request.mockReset();
-  manageMembers.mockClear();
+  vi.clearAllMocks();
 });
 
 beforeEach(() => {
+  const modals = document.createElement('div');
+  modals.id = 'modals';
+  document.body.appendChild(modals);
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -46,7 +63,41 @@ beforeEach(() => {
       disconnect() {}
     },
   );
+  clerk.getMembershipRequests.mockResolvedValue({
+    data: [
+      {
+        id: 'req',
+        publicUserData: { identifier: 'request@example.com', userId: 'u4' },
+        accept,
+        reject,
+      },
+    ],
+    total_count: 1,
+  });
+  clerk.getInvitations.mockImplementation(async ({ initialPage }) => ({
+    data:
+      initialPage === 1
+        ? [
+            {
+              id: 'matching',
+              emailAddress: 'pending@example.com',
+              role: 'org:member',
+              publicMetadata: { inngestRoleInvitation: 'i1' },
+              revoke,
+            },
+          ]
+        : [
+            {
+              id: 'legacy',
+              emailAddress: 'legacy@example.com',
+              role: 'org:admin',
+              revoke,
+            },
+          ],
+    total_count: 2,
+  }));
   const member = {
+    clerkUserId: 'u1',
     id: 'm1',
     email: 'user@example.com',
     joined: '2026-12-14',
@@ -56,8 +107,35 @@ beforeEach(() => {
     Response.json({
       members: [
         member,
-        { ...member, id: 'm3', email: 'waiting@example.com', role: '' },
-        { ...member, id: 'm2', email: 'reader@example.com', role: 'r1' },
+        {
+          ...member,
+          id: 'self',
+          clerkUserId: 'user',
+          email: 'me@example.com',
+          role: 'org:admin',
+        },
+        {
+          ...member,
+          id: 'admin',
+          clerkUserId: 'admin123',
+          email: 'admin@example.com',
+          role: 'org:admin',
+          roleAfterDemotion: 'r1',
+        },
+        {
+          ...member,
+          id: 'm3',
+          clerkUserId: 'u3',
+          email: 'waiting@example.com',
+          role: '',
+        },
+        {
+          ...member,
+          id: 'm2',
+          clerkUserId: 'u2',
+          email: 'reader@example.com',
+          role: 'r1',
+        },
       ],
       roles: [
         {
@@ -94,7 +172,7 @@ beforeEach(() => {
   render(
     <QueryClientProvider client={new QueryClient()}>
       <TooltipProvider>
-        <RoleSettings onManageMembers={manageMembers} />
+        <RoleSettings />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -118,7 +196,6 @@ it('lets an admin revoke an unconfirmed invitation', async () => {
 
 async function chooseReadOnly(name: RegExp) {
   fireEvent.click(await screen.findByRole('button', { name }));
-  expect(screen.queryByRole('option', { name: 'Admin' })).toBeNull();
   fireEvent.click(screen.getByRole('option', { name: 'Read only' }));
 }
 
@@ -156,13 +233,102 @@ it('requires an explicit role before sending an invitation', async () => {
   );
 });
 
-it('keeps Clerk membership controls within reach for admins', async () => {
-  fireEvent.click(
-    await screen.findByRole('button', {
-      name: 'Manage admins and remove members',
+it('combines older and role invitations and revokes each through its owner', async () => {
+  const button = await screen.findByRole('button', {
+    name: 'Revoke invitation for legacy@example.com',
+  });
+  expect(screen.getAllByText('pending@example.com')).toHaveLength(1);
+  fireEvent.click(button);
+  await waitFor(() => expect(revoke).toHaveBeenCalledOnce());
+  expect(request.mock.calls.some(([_, init]) => init.method === 'DELETE')).toBe(
+    false,
+  );
+});
+
+it('invites an admin through Clerk', async () => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Invite member' }));
+  fireEvent.change(await screen.findByLabelText('Email address'), {
+    target: { value: 'newadmin@example.com' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: /Invitation role/ }));
+  fireEvent.click(screen.getByRole('option', { name: 'Admin' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Send invitation' }));
+  await waitFor(() =>
+    expect(clerk.inviteMember).toHaveBeenCalledWith({
+      role: 'org:admin',
+      emailAddress: 'newadmin@example.com',
     }),
   );
-  expect(manageMembers).toHaveBeenCalledOnce();
+});
+
+it.each(['Accept', 'Decline'])('%s a join request in place', async (label) => {
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: label + ' request from request@example.com',
+    }),
+  );
+  await waitFor(() =>
+    expect(label === 'Accept' ? accept : reject).toHaveBeenCalledOnce(),
+  );
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+async function chooseAction(email: string, label: string) {
+  const button = await screen.findByRole('button', {
+    name: 'Actions for ' + email,
+  });
+  fireEvent.keyDown(button, { key: 'Enter' });
+  const item = await screen.findByRole('menuitem', { name: label });
+  fireEvent.click(item);
+  return screen.findByRole('button', { name: label });
+}
+
+it('protects the current admin and confirms before granting full access', async () => {
+  const confirm = await chooseAction('reader@example.com', 'Make admin');
+  expect(screen.queryByLabelText('Actions for me@example.com')).toBeNull();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(clerk.updateMember).toHaveBeenCalledWith({
+      userId: 'u2',
+      role: 'org:admin',
+    }),
+  );
+  expect(await screen.findByText(/Waiting for membership/)).toBeTruthy();
+  expect(screen.queryByLabelText('Actions for reader@example.com')).toBeNull();
+});
+
+it('shows the underlying role before removing admin access', async () => {
+  const confirm = await chooseAction(
+    'admin@example.com',
+    'Remove admin access',
+  );
+  expect(screen.getByText(/will have the Read only role/)).toBeTruthy();
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(clerk.updateMember).toHaveBeenCalledWith({
+      userId: 'admin123',
+      role: 'org:member',
+    }),
+  );
+});
+
+it('removes by Clerk user ID only after confirmation', async () => {
+  const confirm = await chooseAction('user@example.com', 'Remove member');
+  expect(clerk.removeMember).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  await waitFor(() => expect(clerk.removeMember).toHaveBeenCalledWith('u1'));
+});
+
+it('keeps the current role when Clerk rejects the change', async () => {
+  clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
+  fireEvent.click(await chooseAction('reader@example.com', 'Make admin'));
+  expect(await screen.findByText(/Could not confirm this change/)).toBeTruthy();
+  expect(screen.queryByText(/Waiting for membership/)).toBeNull();
+  expect(
+    screen.getByRole('button', { name: /Role for reader@example.com/ })
+      .textContent,
+  ).toContain('Read only');
 });
 
 it('creates a role with just the selected grants', async () => {
@@ -192,6 +358,9 @@ it('updates grants but prevents deleting an assigned role', async () => {
       .checked,
   ).toBe(true);
   expect(screen.queryByRole('button', { name: 'Delete role' })).toBeNull();
+  expect(
+    screen.getByText(/admin@example.com will return to this role/),
+  ).toBeTruthy();
   expect(
     screen.getByText(/Saving changes affects reader@example.com/),
   ).toBeTruthy();

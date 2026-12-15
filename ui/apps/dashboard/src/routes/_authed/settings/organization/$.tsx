@@ -33,21 +33,13 @@ const UpdateSecurityEmailDocument = graphql(`
 
 export const Route = createFileRoute('/_authed/settings/organization/$')({
   component: OrganizationSettingsPage,
-  validateSearch: (search): { manageMembers?: boolean } =>
-    search.manageMembers === true ? { manageMembers: true } : {},
 });
 
 function OrganizationSettingsPage() {
   const location = useLocation();
-  const navigate = Route.useNavigate();
   const membersView = useMembersView();
-  if (membersView === 'roles') {
-    return (
-      <RoleSettings
-        onManageMembers={() => navigate({ search: { manageMembers: true } })}
-      />
-    );
-  }
+  if (membersView === 'loading') return null;
+  if (membersView === 'roles') return <RoleSettings />;
 
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||

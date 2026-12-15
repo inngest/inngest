@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useAuth } from '@clerk/tanstack-react-start';
+import { memo, useState } from 'react';
+import { useAuth, useOrganization } from '@clerk/tanstack-react-start';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
@@ -16,14 +16,20 @@ import { SettingsPanel } from '@/components/Settings/SettingsPanel';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
 
 import { isBuiltIn, RoleEditor, type Role, type Change } from './RoleEditor';
+import {
+  MemberActions,
+  MemberConfirmation,
+  type MemberChange,
+} from './MemberActions';
+import {
+  useOrganizationActions,
+  pendingInvitations,
+  type Invitation,
+  type Member,
+  type Organization,
+  type OrganizationAction,
+} from './useOrganizationActions';
 
-type Member = { id: string; joined: string; email: string; role: string };
-type Invitation = {
-  id: string;
-  role: string;
-  email: string;
-  confirmed: boolean;
-};
 type Directory = {
   invitations: Invitation[];
   enabled: boolean;
@@ -35,12 +41,16 @@ const endpoint = '/dashboard/roles/';
 const directoryTable =
   'border-subtle rounded-md border [&_table]:table-fixed max-sm:[&_td]:px-2 max-sm:[&_th]:px-2';
 
-type RoleSettingsProps = { onManageMembers: () => void };
-
-export function RoleSettings({ onManageMembers }: RoleSettingsProps) {
+export function RoleSettings() {
   const { orgId, userId, orgRole, isLoaded } = useAuth();
-  if (!isLoaded) return null;
-  if (!orgId || !userId || orgRole !== 'org:admin') {
+  const { organization, isLoaded: orgLoaded } = useOrganization();
+  if (!isLoaded || !orgLoaded) return null;
+  if (
+    !orgId ||
+    organization?.id !== orgId ||
+    !userId ||
+    orgRole !== 'org:admin'
+  ) {
     return (
       <p className="text-muted p-6">
         Only organization admins can manage roles.
@@ -50,9 +60,8 @@ export function RoleSettings({ onManageMembers }: RoleSettingsProps) {
   return (
     <DirectoryEditor
       key={orgId + userId}
-      orgId={orgId}
+      organization={organization}
       userId={userId}
-      onManageMembers={onManageMembers}
     />
   );
 }
@@ -64,13 +73,16 @@ function panelTitle(panel: Role | 'invite') {
 }
 
 function DirectoryEditor({
-  orgId,
+  organization,
   userId,
-  onManageMembers,
-}: RoleSettingsProps & { orgId: string; userId: string }) {
+}: {
+  organization: Organization;
+  userId: string;
+}) {
+  const orgId = organization.id;
   const request = useInngestAPIFetch();
   const [panel, setPanel] = useState<Role | 'invite'>();
-  const [filter, setFilter] = useState('');
+  const [confirmation, setConfirmation] = useState<MemberChange>();
   const directory = useQuery({
     queryKey: ['dashboardRoles', orgId, userId],
     queryFn: async ({ signal }): Promise<Directory> => {
@@ -84,8 +96,16 @@ function DirectoryEditor({
     retry: false,
     gcTime: 0,
   });
+  const actions = useOrganizationActions(
+    organization,
+    userId,
+    directory.data?.members,
+    directory.refetch,
+  );
   const change = useMutation({
-    mutationFn: async ({ method, path, body }: Change) => {
+    mutationFn: async (input: Change | OrganizationAction) => {
+      if ('run' in input) return actions.apply(input);
+      const { method, path, body } = input;
       const response = await request(endpoint + path, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -96,10 +116,17 @@ function DirectoryEditor({
           (await response.text()).trim() || 'Could not save the change.',
         );
     },
-    onError: () => directory.refetch(),
-    onSuccess: async () => {
-      setPanel(undefined);
-      await directory.refetch();
+    onSuccess: () => setPanel(undefined),
+    onSettled: async (_, __, input) => {
+      const refreshes: Promise<unknown>[] = [directory.refetch()];
+      if ('run' in input) {
+        if (!input.sync) refreshes.push(actions.invitations.refetch());
+        if (!input.sync || input.sync.action === 'accept')
+          refreshes.push(actions.requests.refetch());
+      } else if (input.path.startsWith('invitations')) {
+        refreshes.push(actions.invitations.refetch());
+      }
+      await Promise.all(refreshes);
     },
   });
   if (directory.error)
@@ -107,13 +134,14 @@ function DirectoryEditor({
   if (!directory.data)
     return <p className="text-muted p-6">Loading members…</p>;
 
-  const { roles, groups, members, invitations, enabled } = directory.data;
-  const busy = change.isPending;
-  const assignable = roles.filter((role) => role.id !== 'org:admin');
-  const search = filter.trim().toLowerCase();
-  const visibleMembers = members.filter((m) =>
-    m.email.toLowerCase().includes(search),
+  const { roles, groups, members, enabled } = directory.data;
+  const invitations = pendingInvitations(
+    directory.data.invitations,
+    actions.invitations.data ?? [],
+    enabled,
   );
+  const requests = actions.requests.data ?? [];
+  const busy = change.isPending;
   const edit = (next?: Role | 'invite') => {
     change.reset();
     setPanel(next);
@@ -129,31 +157,22 @@ function DirectoryEditor({
           <h1 className="text-basis text-lg font-medium sm:text-xl">
             Members and roles
           </h1>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              kind="secondary"
-              appearance="outlined"
-              label="Manage admins and remove members"
-              disabled={busy}
-              onClick={onManageMembers}
-            />
-            <Button
-              label="Invite member"
-              icon={<RiUserAddLine />}
-              iconSide="left"
-              disabled={busy}
-              onClick={() => edit('invite')}
-            />
-          </div>
+          <Button
+            label="Invite member"
+            icon={<RiUserAddLine />}
+            iconSide="left"
+            disabled={busy}
+            onClick={() => edit('invite')}
+          />
         </div>
         <p className="text-subtle text-sm">
-          Each member has one role. Changes apply immediately to all
-          environments, including production.
+          Each member has one role across all environments, including
+          production.
         </p>
         {enabled && members.some((m) => !m.role) && (
           <Alert severity="info">
-            Members marked “Needs assignment” can sign in. Assign a role to give
-            them access to your apps and data.
+            Members marked <strong>Needs assignment</strong> can sign in. Assign
+            a role to give them access to your apps and data.
           </Alert>
         )}
         {!enabled && (
@@ -164,83 +183,92 @@ function DirectoryEditor({
         )}
       </header>
       {!panel && error}
-      <section className="flex flex-col gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <SectionTitle title="Members" count={members.length} />
-          <div className="w-full sm:w-60">
-            <Search
-              name="memberFilter"
-              aria-label="Find a member"
-              placeholder="Search by email"
-              inngestSize="base"
-              value={filter}
-              onUpdate={setFilter}
-            />
+      {actions.changes.length > 0 && (
+        <Alert severity="info">
+          Waiting for membership changes to sync for{' '}
+          {actions.changes.map((c) => c.email).join(', ')}.{' '}
+          <button className="underline" onClick={() => directory.refetch()}>
+            Refresh
+          </button>
+        </Alert>
+      )}
+      {(actions.invitations.error || actions.requests.error) && (
+        <Alert severity="warning">
+          Some invitations or join requests could not be loaded.{' '}
+          <button
+            className="underline"
+            onClick={() => {
+              void actions.invitations.refetch();
+              void actions.requests.refetch();
+            }}
+          >
+            Retry
+          </button>
+        </Alert>
+      )}
+      <MembersTable
+        members={members}
+        roles={roles}
+        changes={actions.changes}
+        busy={busy}
+        userId={userId}
+        save={change.mutate}
+        setConfirmation={setConfirmation}
+      />
+      {requests.length > 0 && (
+        <section className="flex flex-col gap-4">
+          <SectionTitle title="Join requests" count={requests.length} />
+          <p className="text-subtle text-sm">
+            {enabled
+              ? 'After accepting a request, assign a role in Members to grant access.'
+              : 'Anyone you accept joins as a Member.'}
+          </p>
+          <div className="border-subtle divide-subtle divide-y rounded-md border">
+            {requests.map((r) => (
+              <div
+                key={r.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm"
+              >
+                <span className="[overflow-wrap:anywhere]">
+                  {r.publicUserData.identifier}
+                </span>
+                <div className="flex gap-2">
+                  <Button
+                    label="Decline"
+                    kind="secondary"
+                    appearance="outlined"
+                    size="small"
+                    disabled={busy}
+                    aria-label={
+                      'Decline request from ' + r.publicUserData.identifier
+                    }
+                    onClick={() => {
+                      change.mutate({ run: () => r.reject() });
+                    }}
+                  />
+                  <Button
+                    label="Accept"
+                    size="small"
+                    disabled={busy}
+                    aria-label={
+                      'Accept request from ' + r.publicUserData.identifier
+                    }
+                    onClick={() => {
+                      const { userId, identifier } = r.publicUserData;
+                      change.mutate({
+                        run: () => r.accept(),
+                        sync: userId
+                          ? { userId, email: identifier, action: 'accept' }
+                          : undefined,
+                      });
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
           </div>
-        </div>
-        <div
-          className={cn(
-            directoryTable,
-            '[&_th:last-child]:w-[46%] sm:[&_th:last-child]:w-56 [&_th:last-child]:pl-7 max-sm:[&_th:last-child]:pl-5',
-          )}
-        >
-          <Table<Member>
-            data={visibleMembers}
-            blankState={
-              search ? 'No members match this search.' : 'No members yet.'
-            }
-            cellClassName="py-2.5 text-sm"
-            columns={[
-              {
-                accessorKey: 'email',
-                header: 'Email address',
-                cell: ({ row }) => (
-                  <div className="flex items-center gap-3">
-                    <span
-                      aria-hidden="true"
-                      className="bg-canvasMuted text-subtle hidden h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-medium uppercase sm:flex"
-                    >
-                      {row.original.email[0]}
-                    </span>
-                    <span className="text-basis [overflow-wrap:anywhere]">
-                      {row.original.email}
-                    </span>
-                  </div>
-                ),
-              },
-              {
-                id: 'role',
-                header: 'Role',
-                cell: ({ row: { original: member } }) =>
-                  member.role === 'org:admin' || member.role === 'unknown' ? (
-                    <span className="text-subtle flex h-8 items-center gap-2 px-3">
-                      {member.role === 'org:admin' ? 'Admin' : 'Unknown role'}
-                      <RiLockLine
-                        className="text-muted h-3.5 w-3.5 shrink-0"
-                        aria-hidden="true"
-                      />
-                    </span>
-                  ) : (
-                    <RoleSelect
-                      roles={assignable}
-                      label={'Role for ' + member.email}
-                      placeholder="Needs assignment"
-                      value={member.role}
-                      disabled={busy}
-                      onChange={(role) =>
-                        change.mutate({
-                          method: 'PUT',
-                          path: 'members/' + member.id,
-                          body: { role, joined: member.joined },
-                        })
-                      }
-                    />
-                  ),
-              },
-            ]}
-          />
-        </div>
-      </section>
+        </section>
+      )}
       {invitations.length > 0 && (
         <section className="flex flex-col gap-4">
           <SectionTitle
@@ -250,7 +278,7 @@ function DirectoryEditor({
           <div
             className={cn(
               directoryTable,
-              'overflow-hidden [&_th:last-child]:w-20 sm:[&_th:last-child]:w-28 [&_th:nth-child(2)]:w-20 sm:[&_th:nth-child(2)]:w-48',
+              'overflow-hidden [&_th:last-child]:w-20 sm:[&_th:last-child]:w-28 [&_th:nth-child(2)]:w-20 sm:[&_th:nth-child(2)]:w-44 sm:[&_th:nth-child(2)]:pl-7 sm:[&_td:nth-child(2)]:pl-7',
             )}
           >
             <Table<Invitation>
@@ -275,8 +303,10 @@ function DirectoryEditor({
                   id: 'role',
                   header: 'Role',
                   cell: ({ row }) =>
-                    roles.find((role) => role.id === row.original.role)?.name ??
-                    'Unknown role',
+                    row.original.role
+                      ? roles.find((role) => role.id === row.original.role)
+                          ?.name ?? 'Unknown role'
+                      : 'Needs assignment',
                 },
                 {
                   id: 'action',
@@ -290,12 +320,16 @@ function DirectoryEditor({
                         appearance="outlined"
                         size="small"
                         disabled={busy}
-                        onClick={() =>
-                          change.mutate({
-                            method: 'DELETE',
-                            path: 'invitations/' + invite.id,
-                          })
-                        }
+                        onClick={() => {
+                          if (invite.revoke) {
+                            change.mutate({ run: invite.revoke });
+                          } else {
+                            change.mutate({
+                              method: 'DELETE',
+                              path: 'invitations/' + invite.id,
+                            });
+                          }
+                        }}
                       />
                     </div>
                   ),
@@ -380,6 +414,23 @@ function DirectoryEditor({
           />
         </div>
       </section>
+      {confirmation &&
+        members.some(
+          (m) =>
+            m.id === confirmation.member.id &&
+            m.joined === confirmation.member.joined &&
+            m.role === confirmation.member.role &&
+            m.clerkUserId === confirmation.member.clerkUserId &&
+            m.roleAfterDemotion === confirmation.member.roleAfterDemotion,
+        ) && (
+          <MemberConfirmation
+            change={confirmation}
+            organization={organization}
+            roles={roles}
+            close={() => setConfirmation(undefined)}
+            save={change.mutate}
+          />
+        )}
       {panel && (
         <SettingsPanel
           title={panelTitle(panel)}
@@ -391,7 +442,16 @@ function DirectoryEditor({
         >
           {panel === 'invite' ? (
             <InviteMember
-              roles={assignable}
+              roles={roles}
+              inviteAdmin={(emailAddress) =>
+                change.mutate({
+                  run: () =>
+                    organization.inviteMember({
+                      emailAddress,
+                      role: 'org:admin',
+                    }),
+                })
+              }
               busy={busy}
               close={() => edit()}
               save={change.mutate}
@@ -404,6 +464,9 @@ function DirectoryEditor({
               assigned={[...members, ...invitations].filter(
                 (m) => panel.id && m.role === panel.id,
               )}
+              restoredFor={members.filter(
+                (m) => panel.id && m.roleAfterDemotion === panel.id,
+              )}
               close={() => edit()}
               save={change.mutate}
             />
@@ -414,6 +477,134 @@ function DirectoryEditor({
     </div>
   );
 }
+
+const MembersTable = memo(function MembersTable({
+  members,
+  roles,
+  changes,
+  busy,
+  userId,
+  save,
+  setConfirmation,
+}: {
+  members: Member[];
+  roles: Role[];
+  changes: { userId: string }[];
+  busy: boolean;
+  userId: string;
+  save: (change: Change) => void;
+  setConfirmation: (change: MemberChange) => void;
+}) {
+  const [filter, setFilter] = useState('');
+  const waiting = new Set(changes.map((c) => c.userId));
+  const assignable = roles.filter((role) => role.id !== 'org:admin');
+  const search = filter.trim().toLowerCase();
+  const visibleMembers = members.filter((m) =>
+    m.email.toLowerCase().includes(search),
+  );
+  return (
+    <section className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SectionTitle title="Members" count={members.length} />
+        <div className="w-full sm:w-60">
+          <Search
+            name="memberFilter"
+            aria-label="Find a member"
+            placeholder="Search by email"
+            inngestSize="base"
+            value={filter}
+            onUpdate={setFilter}
+          />
+        </div>
+      </div>
+      <div
+        className={cn(
+          directoryTable,
+          '[&_th:last-child]:w-12 sm:[&_th:last-child]:w-16 [&_th:nth-child(2)]:w-[44%] sm:[&_th:nth-child(2)]:w-56 [&_th:nth-child(2)]:pl-7 max-sm:[&_th:nth-child(2)]:pl-5',
+        )}
+      >
+        <Table<Member>
+          data={visibleMembers}
+          blankState={
+            search ? 'No members match this search.' : 'No members yet.'
+          }
+          cellClassName="py-2.5 text-sm"
+          columns={[
+            {
+              accessorKey: 'email',
+              header: 'Email address',
+              cell: ({ row }) => (
+                <div className="flex items-center gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="bg-canvasMuted text-subtle hidden h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-medium uppercase sm:flex"
+                  >
+                    {row.original.email[0]}
+                  </span>
+                  <span className="text-basis [overflow-wrap:anywhere]">
+                    {row.original.email}
+                  </span>
+                  {row.original.clerkUserId === userId && (
+                    <Pill appearance="outlined">You</Pill>
+                  )}
+                </div>
+              ),
+            },
+            {
+              id: 'role',
+              header: 'Role',
+              cell: ({ row: { original: member } }) =>
+                member.clerkUserId && waiting.has(member.clerkUserId) ? (
+                  <span className="text-subtle px-3">Syncing…</span>
+                ) : member.role === 'org:admin' ||
+                  member.role === 'unknown' ||
+                  member.clerkUserId === userId ? (
+                  <span className="text-subtle flex h-8 items-center gap-2 px-3">
+                    {roles.find((r) => r.id === member.role)?.name ??
+                      'Unknown role'}
+                    <RiLockLine
+                      className="text-muted h-3.5 w-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  </span>
+                ) : (
+                  <RoleSelect
+                    roles={assignable}
+                    label={'Role for ' + member.email}
+                    placeholder="Needs assignment"
+                    value={member.role}
+                    disabled={busy}
+                    onChange={(role) =>
+                      save({
+                        method: 'PUT',
+                        path: 'members/' + member.id,
+                        body: { role, joined: member.joined },
+                      })
+                    }
+                  />
+                ),
+            },
+            {
+              id: 'actions',
+              header: () => <span className="sr-only">Actions</span>,
+              cell: ({ row: { original: member } }) =>
+                member.clerkUserId &&
+                member.clerkUserId !== userId &&
+                member.role !== 'unknown' &&
+                !waiting.has(member.clerkUserId) ? (
+                  <MemberActions
+                    member={member}
+                    busy={busy}
+                    select={setConfirmation}
+                  />
+                ) : null,
+            },
+          ]}
+        />
+      </div>
+    </section>
+  );
+});
 
 function SectionTitle({ title, count }: { title: string; count: number }) {
   return (
@@ -472,6 +663,7 @@ function RoleSelect({
 }
 
 function InviteMember({
+  inviteAdmin,
   roles,
   busy,
   close,
@@ -481,6 +673,7 @@ function InviteMember({
   busy: boolean;
   close: () => void;
   save: (change: Change) => void;
+  inviteAdmin: (email: string) => void;
 }) {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState('');
@@ -491,12 +684,13 @@ function InviteMember({
       className="flex flex-col gap-6"
       onSubmit={(e) => {
         e.preventDefault();
-        if (ready)
-          save({
-            method: 'POST',
-            path: 'invitations',
-            body: { email: email.trim(), role },
-          });
+        if (!ready) return;
+        if (role === 'org:admin') return inviteAdmin(email.trim());
+        save({
+          method: 'POST',
+          path: 'invitations',
+          body: { email: email.trim(), role },
+        });
       }}
     >
       <Input
@@ -521,7 +715,9 @@ function InviteMember({
           onChange={setRole}
         />
         <p className="text-subtle mt-1 text-sm">
-          This role applies to all environments, including production.
+          {role === 'org:admin'
+            ? 'Admins have full access to all environments and can manage members and roles.'
+            : 'This role applies to all environments, including production.'}
         </p>
       </div>
       <div className="border-subtle flex justify-end gap-2 border-t pt-4">
