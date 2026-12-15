@@ -611,7 +611,9 @@ func runShardScaleLifecycle(tb testing.TB, totalRuns int) runShardScaleResult {
 	}()
 	evt := [][]byte{[]byte(`{"name":"scale/run","v":1}`)}
 	workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
-	const batchSize = 16384
+	// Keep each populate batch at 75% of the 64 MiB (16,384 x 4 KiB) arena so
+	// concurrent workers' local slab refill batches have headroom before FlushAgedRuns.
+	const batchSize = 12288
 
 	popStart := time.Now()
 	populateBatch := func(count int, seedBase uint64) {
