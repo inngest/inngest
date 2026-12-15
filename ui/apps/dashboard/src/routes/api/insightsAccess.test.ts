@@ -8,11 +8,15 @@ import { Route as token } from './realtime/token';
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
+  variation: vi.fn(async () => true),
   request: vi.fn(),
   send: vi.fn(),
   mint: vi.fn(),
 }));
 vi.mock('@clerk/tanstack-react-start/server', () => ({ auth: mocks.auth }));
+vi.mock('@/components/FeatureFlags/ServerLaunchDarkly', () => ({
+  getLaunchDarklyClient: async () => ({ variation: mocks.variation }),
+}));
 vi.mock('graphql-request', async (original) => ({
   ...(await original<typeof import('graphql-request')>()),
   request: mocks.request,
@@ -52,6 +56,7 @@ describe.each([
   ] as const)('rejects %s before any side effects', async (_, orgId, token) => {
     mocks.auth.mockResolvedValue({
       userId: 'user',
+      sessionClaims: { accountID: 'account' },
       orgId,
       getToken: async () => token,
     });
@@ -63,9 +68,25 @@ describe.each([
     expect(mocks.send).not.toHaveBeenCalled();
     expect(mocks.mint).not.toHaveBeenCalled();
   });
+  it('keeps the legacy path independent of the permissions query', async () => {
+    mocks.auth.mockResolvedValue({
+      userId: 'user',
+      orgId: 'org',
+      sessionClaims: { accountID: 'account' },
+    });
+    mocks.variation.mockResolvedValueOnce(false);
+    await run();
+    expect(mocks.variation).toHaveBeenCalledWith(
+      'dashboard-rbac-enforcement',
+      { kind: 'account', key: 'account' },
+      false,
+    );
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
   it('reports denied GraphQL reads as forbidden', async () => {
     mocks.auth.mockResolvedValue({
       userId: 'user',
+      sessionClaims: { accountID: 'account' },
       orgId: 'org',
       getToken: async () => 'token',
     });
@@ -88,6 +109,7 @@ describe.each([
   it('fails closed when the API is unavailable', async () => {
     mocks.auth.mockResolvedValue({
       userId: 'user',
+      sessionClaims: { accountID: 'account' },
       orgId: 'org',
       getToken: async () => 'token',
     });
@@ -102,6 +124,7 @@ describe.each([
     it('forwards validation for the signed-in member', async () => {
       mocks.auth.mockResolvedValue({
         userId: 'user',
+        sessionClaims: { accountID: 'account' },
         orgId: 'org',
         getToken: async () => 'token',
       });

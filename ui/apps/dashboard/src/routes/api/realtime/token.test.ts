@@ -8,6 +8,9 @@ const mocks = vi.hoisted(() => ({
   getClientSubscriptionToken: vi.fn(),
 }));
 
+vi.mock('@/components/FeatureFlags/ServerLaunchDarkly', () => ({
+  getLaunchDarklyClient: async () => ({ variation: async () => true }),
+}));
 vi.mock('graphql-request', () => ({ request: mocks.request }));
 
 vi.mock('@clerk/tanstack-react-start/server', () => ({
@@ -43,6 +46,7 @@ describe('POST /api/realtime/token', () => {
     mocks.auth.mockResolvedValue({
       userId: 'user_authenticated',
       orgId: 'org',
+      sessionClaims: { accountID: 'account' },
       getToken: async () => 'clerk',
     });
     mocks.request.mockResolvedValue({

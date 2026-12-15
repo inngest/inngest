@@ -1,13 +1,39 @@
 import { auth } from '@clerk/tanstack-react-start/server';
 import { ClientError, request } from 'graphql-request';
 
+import { getLaunchDarklyClient } from '@/components/FeatureFlags/ServerLaunchDarkly';
+
+const enforceDashboardPermissions = async (accountID: string) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const client = await Promise.race([
+      getLaunchDarklyClient(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 2000);
+      }),
+    ]);
+    if (!client) return false;
+    return await client.variation(
+      'dashboard-rbac-enforcement',
+      { kind: 'account', key: accountID },
+      false,
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const forbidden = () => Response.json({ error: 'Forbidden' }, { status: 403 });
 
 export const requireInsightsPrompt = async () => {
-  const { userId, orgId, getToken } = await auth();
+  const { userId, orgId, sessionClaims, getToken } = await auth();
   if (!userId)
     return Response.json({ error: 'Please sign in' }, { status: 401 });
-  if (!orgId) return forbidden();
+  const accountID = sessionClaims?.accountID;
+  if (!orgId || typeof accountID !== 'string' || !accountID) return forbidden();
+  if (!(await enforceDashboardPermissions(accountID))) return { userId };
 
   try {
     // Only use the Clerk identity that owns the chat channel. The shared client can fall back to a JWT cookie.
