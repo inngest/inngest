@@ -744,18 +744,29 @@ func TestClickHouseEndToEnd(t *testing.T) {
 		// 2a. All 6 logical tables
 		t.Run("runs", func(t *testing.T) {
 			res := runInsights(t, "runs",
-				"SELECT id, status, app_name, function_slug, output, inputs, sessions.key, sessions.id FROM runs ORDER BY id ASC")
+				"SELECT id, status, app_name, function_slug, output, inputs, sessions.key, sessions.id, attributes FROM runs ORDER BY id ASC")
 			require.Len(t, res.Rows, 2, "must return closed Run A and open Run B, hiding other tenant")
 			// Row 0: Run A (closed)
 			require.Equal(t, runAID.String(), res.Rows[0][0])
 			require.Equal(t, "Completed", res.Rows[0][1])
 			require.Equal(t, appName, res.Rows[0][2])
 			require.Equal(t, fnASlug, res.Rows[0][3])
-			require.NotNil(t, res.Rows[0][4], "Run A output should be non-nil JSON string")
-			require.Contains(t, res.Rows[0][4], "ord-100")
-			require.NotEmpty(t, res.Rows[0][5], "Run A inputs should be non-empty")
+			outMap, ok := res.Rows[0][4].(map[string]any)
+			require.True(t, ok, "Run A output should be decoded JSON object, got %T", res.Rows[0][4])
+			require.Equal(t, "ord-100", outMap["order_id"])
+			inArr, ok := res.Rows[0][5].([]any)
+			require.True(t, ok, "Run A inputs should be decoded array, got %T", res.Rows[0][5])
+			require.NotEmpty(t, inArr)
+			_, elemIsObj := inArr[0].(map[string]any)
+			require.True(t, elemIsObj, "Run A inputs[0] should be decoded object, got %T", inArr[0])
 			require.Equal(t, []any{"user", "org"}, res.Rows[0][6])
 			require.Equal(t, []any{"user-alpha", "org-1"}, res.Rows[0][7])
+			attrsMap, ok := res.Rows[0][8].(map[string]any)
+			require.True(t, ok, "Run A attributes should be map, got %T", res.Rows[0][8])
+			_, evIDsDecoded := attrsMap["_inngest.event.ids"].([]any)
+			require.True(t, evIDsDecoded, "attributes._inngest.event.ids should decode to array, got %T", attrsMap["_inngest.event.ids"])
+			_, sessDecoded := attrsMap["_inngest.event.sessions"].([]any)
+			require.True(t, sessDecoded, "attributes._inngest.event.sessions should decode to array, got %T", attrsMap["_inngest.event.sessions"])
 			// Row 1: Run B (open)
 			require.Equal(t, runBID.String(), res.Rows[1][0])
 			require.Equal(t, "Running", res.Rows[1][1])
@@ -774,7 +785,9 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			require.Equal(t, stepID, res.Rows[0][1])
 			require.Equal(t, uint8(1), res.Rows[0][2])
 			require.Equal(t, "Completed", res.Rows[0][3])
-			require.Contains(t, res.Rows[0][4], "rcpt-999")
+			stepOut, ok := res.Rows[0][4].(map[string]any)
+			require.True(t, ok, "step output should be decoded JSON object, got %T", res.Rows[0][4])
+			require.Equal(t, "rcpt-999", stepOut["receipt_id"])
 		})
 
 		t.Run("step_attempts", func(t *testing.T) {
@@ -823,7 +836,9 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			require.Len(t, res.Rows, 2, "must hide other tenant's secret/event")
 			require.Equal(t, "evt-order-100", res.Rows[0][0])
 			require.Equal(t, "order/created", res.Rows[0][1])
-			require.Contains(t, res.Rows[0][2], "hello-order")
+			evtData, ok := res.Rows[0][2].(map[string]any)
+			require.True(t, ok, "event data should be decoded JSON object, got %T", res.Rows[0][2])
+			require.Equal(t, "hello-order", evtData["key"])
 			require.Equal(t, "evt-ledger-200", res.Rows[1][0])
 			require.Equal(t, "ledger/sync", res.Rows[1][1])
 		})
@@ -1316,13 +1331,11 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			require.NoError(t, err, "Execute SQL=%s", tr.SQL)
 			require.Len(t, res.Rows, 1)
 
-			outStr, ok := res.Rows[0][0].(string)
-			require.True(t, ok, "output should be a JSON string, got %T", res.Rows[0][0])
-			var decoded map[string]any
-			require.NoError(t, json.Unmarshal([]byte(outStr), &decoded))
-			require.Equal(t, float64(1), decoded["a.b"], "dotted key must round-trip as 'a.b', got %s", outStr)
+			decoded, ok := res.Rows[0][0].(map[string]any)
+			require.True(t, ok, "output should be a decoded JSON object, got %T", res.Rows[0][0])
+			require.Equal(t, int64(1), decoded["a.b"], "dotted key must round-trip as 'a.b', got %#v", decoded)
 			_, hasEscaped := decoded["a%2Eb"]
-			require.False(t, hasEscaped, "dotted key must not be percent-escaped as 'a%%2Eb': %s", outStr)
+			require.False(t, hasEscaped, "dotted key must not be percent-escaped as 'a%%2Eb': %#v", decoded)
 		})
 
 		// 4d. Duplicate executor.run span must NOT duplicate rows in dashboards.ListSessionRuns
