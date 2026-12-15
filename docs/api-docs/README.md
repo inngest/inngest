@@ -47,14 +47,19 @@ output to Vercel. Prereleases do not update the production site.
 The `API Docs deploy` workflow remains manually dispatchable with either the
 preview or production environment for operational overrides.
 
-The release job expects a `VERCEL_TOKEN` Actions secret. `vercel pull` uses it
-to find and link this directory to the existing `inngest/api-docs` project. Its
-production commands are equivalent to:
+The release job expects these Actions secrets:
+
+- `VERCEL_API_DOCS_TOKEN`: a Vercel token limited to the `inngest/api-docs` project
+- `VERCEL_API_DOCS_PROJECT_ID`: the `api-docs` project ID
+- `VERCEL_ORG_ID`: the `inngest` team ID
+
+A project-limited token can't look up the team, so `vercel pull` needs the IDs to
+link this directory to the project. The production commands are equivalent to:
 
 ```sh
 make docs
 cd docs/api-docs
-vercel pull --yes --scope inngest --environment=production
+vercel pull --yes --environment=production
 vercel build --prod
 vercel deploy --prebuilt --prod
 ```
