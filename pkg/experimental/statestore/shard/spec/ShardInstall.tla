@@ -841,9 +841,14 @@ InstallStart ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
+    /\ IF walRegistered /\ lsnF > 1 THEN
+           /\ walRegistered' = FALSE
+           /\ lsnF' = 0
+       ELSE
+           /\ UNCHANGED <<walRegistered, lsnF>>
     /\ healthLatched' = IF BugResetClearsHealthEarly THEN FALSE ELSE healthLatched
-    /\ UNCHANGED <<phase, lsnD, lsnF, walMinLSN, wal, resetGen, resetAnchor,
-                   quarantineMarker, walRegistered, diskAnomaly,
+    /\ UNCHANGED <<phase, lsnD, walMinLSN, wal, resetGen, resetAnchor,
+                   quarantineMarker, diskAnomaly,
                    crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
                    reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
                    recoveredCommit, recoveredLSN, recoveredMap,
@@ -1099,6 +1104,13 @@ InstallAbortRestoreMarkerAndWipe ==
     /\ installPC = "marker_remove_failed"
     /\ installMarker' = TRUE
     /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ persistedFloor' = 0
+    /\ lsnR' = 0
+    /\ replayStartFloor' = 0
+    /\ engineMap' = EmptyMap
     /\ ckptMap' = EmptyMap
     /\ engineHasData' = FALSE
     /\ walRegistered' = FALSE
@@ -1113,8 +1125,8 @@ InstallAbortRestoreMarkerAndWipe ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
-    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
-                   wal, engineMap,
+    /\ UNCHANGED <<phase, lsnD, walMinLSN,
+                   wal,
                    resetGen, resetAnchor, fenced, needsCatchup,
                    quarantineMarker, stagedCount,
                    partialApplyLSN, resumePos, healthLatched, diskAnomaly,
@@ -1124,7 +1136,7 @@ InstallAbortRestoreMarkerAndWipe ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched,
                    recoveredFloorBad>>
 
 \* P0 recovery path 2: WriteInstallMarker fails persistently after indeterminate
@@ -1142,8 +1154,11 @@ InstallAbortMarkerUnavailable ==
            /\ engineHasData' = FALSE
            /\ walRegistered' = FALSE
            /\ lsnF' = 0
+           /\ UNCHANGED <<lsnA, engineMap>>
        ELSE
            /\ UNCHANGED <<ckptMap, engineHasData>>
+           /\ lsnA' = installSnapLSN
+           /\ engineMap' = ckptMap
            /\ walRegistered' = TRUE
            /\ lsnF' = installSnapLSN + 1
     /\ installPC' = "idle"
@@ -1156,8 +1171,8 @@ InstallAbortMarkerUnavailable ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
-    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
-                   wal, engineMap,
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, walMinLSN,
+                   wal,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
                    quarantineMarker, stagedCount,
                    partialApplyLSN, resumePos, healthLatched, diskAnomaly,
@@ -1875,7 +1890,7 @@ DoneOnlyWhenStuck ==
     ENABLED Done => ~ENABLED (Next /\ vars' /= vars)
 
 LSNOrderInv ==
-    (phase = "running" /\ ~installMarker /\ ~needsCatchup /\ ~diskAnomaly /\ installPC = "idle") =>
+    (phase = "running" /\ ~diskAnomaly /\ installPC = "idle") =>
         LSNOrder(lsnK, lsnP, lsnC, lsnD, lsnD, lsnA, lsnR, lsnF)
 
 RecoveredEqualsCommittedPrefix ==

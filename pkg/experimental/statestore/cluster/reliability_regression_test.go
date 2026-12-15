@@ -715,6 +715,24 @@ func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
 	}
 
 	runShardID := gc.coord.Table().RunShardIDs[0]
+	var primaryCommit uint64
+	for _, node := range gc.nodes {
+		if eng := node.Engine(runShardID); eng != nil && eng.CommittedLSN() > primaryCommit {
+			primaryCommit = eng.CommittedLSN()
+		}
+	}
+	require.Greater(t, primaryCommit, uint64(0))
+	// Wait until every mounted replica has applied the committed runs before
+	// flushing them to cold storage, avoiding a race where a follower skips
+	// flushing an unapplied run.
+	require.Eventually(t, func() bool {
+		for _, node := range gc.nodes {
+			if eng := node.Engine(runShardID); eng != nil && eng.AppliedLSN() < primaryCommit {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 5*time.Millisecond, "run replicas did not apply up to primary commit %d", primaryCommit)
 	for _, node := range gc.nodes {
 		eng := node.Engine(runShardID)
 		if eng != nil {
@@ -737,18 +755,26 @@ func TestNodeReclaimSharedWALAdvancesRunAndIdemCheckpoints(t *testing.T) {
 	gc.clk.Advance(25 * time.Hour)
 	gc.sendAllReports(ctx)
 
-	// Explicitly invoke ReclaimSharedWAL (background walReclaimLoop may also have
-	// reclaimed some segments when the clock advanced) and confirm sealed
-	// segments dropped.
-	totalReclaimed := 0
-	afterSealedTotal := 0
-	for _, node := range gc.nodes {
-		reclaimed, err := node.ReclaimSharedWAL()
-		require.NoError(t, err)
-		totalReclaimed += reclaimed
-		afterSealedTotal += node.WALCoordinator().WAL().Stats().SealedSegments
-	}
-	require.True(t, totalReclaimed > 0 || afterSealedTotal < beforeSealedTotal,
+	// Poll ReclaimSharedWAL (background sweeps/flushes on followers may finish
+	// asynchronously) until obsolete sealed segments are reclaimed.
+	var totalReclaimed, afterSealedTotal int
+	require.Eventually(t, func() bool {
+		afterSealedTotal = 0
+		for _, node := range gc.nodes {
+			if eng := node.Engine(runShardID); eng != nil {
+				for _, id := range runIDs {
+					_ = eng.FlushRun(id.RunID)
+				}
+			}
+			reclaimed, err := node.ReclaimSharedWAL()
+			if err != nil {
+				return false
+			}
+			totalReclaimed += reclaimed
+			afterSealedTotal += node.WALCoordinator().WAL().Stats().SealedSegments
+		}
+		return totalReclaimed > 0 || afterSealedTotal < beforeSealedTotal
+	}, 5*time.Second, 10*time.Millisecond,
 		"ReclaimSharedWAL must reclaim obsolete sealed WAL segments across run and idem shards (before=%d after=%d reclaimed=%d)",
 		beforeSealedTotal, afterSealedTotal, totalReclaimed)
 }

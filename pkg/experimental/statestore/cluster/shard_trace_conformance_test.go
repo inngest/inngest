@@ -7546,18 +7546,24 @@ var (
 		"RecoverQuarantineMarker":    {Stage: "kv", Reason: "KV quarantine marker recovery covered in kv_pipeline_conformance_test.go"},
 		"RecoverCleanUpToDate":       {Stage: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in kv_shard_test.go"},
 		"RecoverReplayFromCheckpoint": {Stage: "kv", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in kv_shard_test.go"},
-		"EnvLatchFatalHealth":        {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
-		"EnvWALHalt":                 {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"EnvLatchFatalHealth":               {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
+		"EnvWALHalt":                        {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"InstallRemoveMarkerIndeterminate":  {Stage: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"InstallAbortRestoreMarkerAndWipe":  {Stage: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"InstallAbortMarkerUnavailable":     {Stage: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
 	}
 
 	shardInstallQueueExpectedGaps = map[string]shardActionGap{
-		"RecoverInstallMarker":        {Stage: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
-		"CrashAnomalyKAheadOfD":       {Stage: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R"},
-		"RecoverQuarantineKAheadOfD":  {Stage: "spec", Reason: "paired with CrashAnomalyKAheadOfD"},
-		"RecoverCleanUpToDate":        {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in queue_shard_test.go"},
-		"RecoverReplayFromCheckpoint": {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in queue_shard_test.go"},
-		"EnvLatchFatalHealth":         {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
-		"EnvWALHalt":                  {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"RecoverInstallMarker":              {Stage: "runtime", Reason: "covered directly in shard/runtime_trace_conform_test.go (ShardInstall_RecoverInstallMarker)"},
+		"CrashAnomalyKAheadOfD":             {Stage: "spec", Reason: "wal.ckpt stores D with R on disk, so rolling back the WAL directory also rolls back R"},
+		"RecoverQuarantineKAheadOfD":        {Stage: "spec", Reason: "paired with CrashAnomalyKAheadOfD"},
+		"RecoverCleanUpToDate":              {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverCleanUpToDate covered in queue_shard_test.go"},
+		"RecoverReplayFromCheckpoint":       {Stage: "queue", Reason: "RecoverZeroKFromStart covers R>0 floor restoration; RecoverReplayFromCheckpoint covered in queue_shard_test.go"},
+		"EnvLatchFatalHealth":               {Stage: "runtime", Reason: "health latch & install-completion clear covered in shard/runtime_trace_conform_test.go (ShardInstall_ReclaimEscalateAndSnapshotInstall) and shardconform/error_matrix_test.go"},
+		"EnvWALHalt":                        {Stage: "runtime", Reason: "shared-WAL halt non-clearing during shard install covered in shard/runtime_test.go"},
+		"InstallRemoveMarkerIndeterminate":  {Stage: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"InstallAbortRestoreMarkerAndWipe":  {Stage: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
+		"InstallAbortMarkerUnavailable":     {Stage: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_p0_test.go and shard/runtime_install_p0_test.go"},
 	}
 )
 
