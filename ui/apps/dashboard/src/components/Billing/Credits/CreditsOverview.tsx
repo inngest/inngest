@@ -5,6 +5,7 @@ import { useOrganization } from '@clerk/tanstack-react-start';
 import { displayPlanName } from '@/components/Billing/Plans/utils';
 import { pathCreator } from '@/utils/urls';
 import { CurrentBill } from './CurrentBill';
+import { OrganizationUsage } from './OrganizationUsage';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -57,7 +58,9 @@ export function CreditsOverview({
       {/* Two columns, so the bill's height doesn't push add-ons down. */}
       <div className="grid grid-cols-3 items-start gap-6">
         <div className="col-span-2 flex flex-col gap-6">
-          <Section title="Organization usage" />
+          <Section title="Organization usage">
+            <OrganizationUsage invoice={invoice} />
+          </Section>
           <Section title="Platform add-ons" />
         </div>
         <Section title="Current bill">
