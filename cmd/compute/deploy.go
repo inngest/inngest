@@ -37,7 +37,7 @@ func deploy(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 
-	api, err := newClient(ctx)
+	api, err := newClient(ctx, nil)
 	if err != nil {
 		return err
 	}

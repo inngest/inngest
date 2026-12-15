@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import type { Option } from '@inngest/components/Select/Select';
+import { AccessDetails, ComputeAccessCard } from './ComputeConsent';
 import { CredentialForm } from './CredentialForm';
 import { PermissionPicker, type PermissionLevel } from './PermissionPicker';
 import { permissionResourceCopy } from './permissionResourceCopy';
@@ -214,13 +215,7 @@ function Consent({
         ) : (
           <div className="bg-canvasSubtle rounded-lg p-0.5">
             {selected.length === 1 && levels.inngest_compute === 'write' ? (
-              <div className="flex flex-col gap-1 p-4">
-                <h3 className="text-base">Inngest Compute</h3>
-                <p className="text-subtle text-sm">
-                  {approved ? 'The CLI can manage' : 'Allow the CLI to manage'}{' '}
-                  builds and deployments on Inngest Compute.
-                </p>
-              </div>
+              <ComputeAccessCard approved={approved} />
             ) : (
               <ul className="space-y-2 p-4 text-sm">
                 {selected.map(([resource, level]) => (
@@ -231,21 +226,11 @@ function Consent({
                 ))}
               </ul>
             )}
-            <dl className="bg-canvasBase border-subtle rounded-md border text-sm">
-              {Object.entries({
-                Account: account,
-                Environment: all ? 'All environments' : environment.name,
-                'Access expires': 'In ' + duration.name,
-              }).map(([label, value]) => (
-                <div
-                  key={label}
-                  className="border-light flex justify-between gap-3 border-t px-4 py-3 first:border-t-0"
-                >
-                  <dt className="text-subtle">{label}</dt>
-                  <dd>{value}</dd>
-                </div>
-              ))}
-            </dl>
+            <AccessDetails
+              account={account}
+              environment={all ? 'All environments' : environment.name}
+              expires={duration.name}
+            />
           </div>
         )}
       </div>
