@@ -7,6 +7,11 @@ import { Search } from '@inngest/components/Forms/Search';
 import { Pill } from '@inngest/components/Pill';
 import { Select } from '@inngest/components/Select/Select';
 import { Table } from '@inngest/components/Table';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@inngest/components/Tooltip';
 import { cn } from '@inngest/components/utils/classNames';
 import { RiAddLine, RiLockLine, RiUserAddLine } from '@remixicon/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
@@ -434,6 +439,8 @@ function DirectoryEditor({
         </div>
       </section>
       {confirmation &&
+        (confirmation.member.clerkUserId !== userId ||
+          hasOtherAdmin(members, userId)) &&
         members.some(
           (m) =>
             m.id === confirmation.member.id &&
@@ -444,6 +451,7 @@ function DirectoryEditor({
         ) && (
           <MemberConfirmation
             change={confirmation}
+            self={confirmation.member.clerkUserId === userId}
             busy={busy}
             organization={organization}
             roles={roles}
@@ -498,6 +506,15 @@ function DirectoryEditor({
   );
 }
 
+function hasOtherAdmin(members: Member[], userId: string) {
+  return members.some(
+    (member) =>
+      member.role === 'org:admin' &&
+      !!member.clerkUserId &&
+      member.clerkUserId !== userId,
+  );
+}
+
 const MembersTable = memo(function MembersTable({
   members,
   roles,
@@ -514,6 +531,7 @@ const MembersTable = memo(function MembersTable({
   setConfirmation: (change: MemberChange) => void;
 }) {
   const [filter, setFilter] = useState('');
+  const canStepDown = hasOtherAdmin(members, userId);
   const search = filter.trim().toLowerCase();
   const visibleMembers = members.filter((m) =>
     m.email.toLowerCase().includes(search),
@@ -572,14 +590,31 @@ const MembersTable = memo(function MembersTable({
               cell: ({ row: { original: member } }) =>
                 (!member.clerkUserId && member.role === 'org:admin') ||
                 member.role === 'unknown' ||
-                member.clerkUserId === userId ? (
+                (member.clerkUserId === userId &&
+                  (!canStepDown || member.role !== 'org:admin')) ? (
                   <span className="text-subtle flex h-8 items-center gap-2 px-3">
                     {roles.find((r) => r.id === member.role)?.name ??
                       'Unknown role'}
-                    <RiLockLine
-                      className="text-muted h-3.5 w-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
+                    {member.clerkUserId === userId &&
+                    member.role === 'org:admin' ? (
+                      <Tooltip>
+                        <TooltipTrigger aria-label="Why is my role locked?">
+                          <RiLockLine
+                            className="text-muted h-3.5 w-3.5"
+                            aria-hidden="true"
+                          />
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          Make another member an admin before giving up admin
+                          access.
+                        </TooltipContent>
+                      </Tooltip>
+                    ) : (
+                      <RiLockLine
+                        className="text-muted h-3.5 w-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
                   </span>
                 ) : (
                   <RoleSelect

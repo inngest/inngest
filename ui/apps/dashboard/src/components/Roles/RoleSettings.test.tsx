@@ -16,10 +16,12 @@ const clerk = {
   id: 'org',
   getInvitations: vi.fn(),
   getMembershipRequests: vi.fn(),
+  getMemberships: vi.fn(),
   updateMember: vi.fn(),
   removeMember: vi.fn(),
   inviteMember: vi.fn(),
 };
+const getToken = vi.fn();
 const accept = vi.fn();
 const reject = vi.fn();
 const revoke = vi.fn();
@@ -31,6 +33,7 @@ vi.mock('@clerk/tanstack-react-start', () => ({
     isLoaded: true,
     orgId: 'org',
     userId: 'user',
+    getToken,
     orgRole: 'org:admin',
   }),
 }));
@@ -41,6 +44,7 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
 
 const request = vi.fn();
 let readerRole: string;
+let otherAdminRole: string;
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
 }));
@@ -55,6 +59,13 @@ afterEach(() => {
 
 beforeEach(() => {
   readerRole = 'r1';
+  otherAdminRole = 'org:admin';
+  clerk.getMemberships.mockResolvedValue({
+    data: ['user', 'admin123'].map((userId) => ({
+      role: 'org:admin',
+      publicUserData: { userId },
+    })),
+  });
   const modals = document.createElement('div');
   modals.id = 'modals';
   document.body.appendChild(modals);
@@ -122,7 +133,7 @@ beforeEach(() => {
           id: 'admin',
           clerkUserId: 'admin123',
           email: 'admin@example.com',
-          role: 'org:admin',
+          role: otherAdminRole,
           roleAfterDemotion: 'r1',
         },
         {
@@ -286,10 +297,9 @@ async function promote() {
 
 const syncPath = '/dashboard/roles/members/sync';
 
-it('protects the current admin and waits for the saved role before closing', async () => {
+it('prevents self-removal and waits for the saved role before closing', async () => {
   const confirm = await promote();
   expect(screen.queryByLabelText('Remove me@example.com')).toBeNull();
-  expect(screen.queryByLabelText('Role for me@example.com')).toBeNull();
   expect(clerk.updateMember).not.toHaveBeenCalled();
   let finish!: (response: Response) => void;
   request.mockImplementationOnce(
@@ -352,6 +362,7 @@ it('shows the underlying role before removing admin access', async () => {
     name: 'Remove admin access',
   });
   expect(screen.getByText(/will have the Read only role/)).toBeTruthy();
+  otherAdminRole = 'r1';
   fireEvent.click(confirm);
   await waitFor(() =>
     expect(clerk.updateMember).toHaveBeenCalledWith({
@@ -359,11 +370,61 @@ it('shows the underlying role before removing admin access', async () => {
       role: 'org:member',
     }),
   );
+  expect(
+    await screen.findByRole('button', { name: 'Why is my role locked?' }),
+  ).toBeTruthy();
+  expect(
+    screen.queryByRole('button', { name: /Role for me@example.com/ }),
+  ).toBeNull();
 });
 
-it('removes by Clerk user ID only after confirmation', async () => {
+async function stepDown() {
+  fireEvent.click(
+    await screen.findByRole('button', { name: /Role for me@example.com/ }),
+  );
+  fireEvent.click(screen.getByRole('option', { name: 'Remove admin access' }));
+  return screen.findByRole('button', { name: 'Give up admin access' });
+}
+
+it('blocks self-demotion when the other admin has left Clerk', async () => {
+  clerk.getMemberships.mockResolvedValueOnce({
+    data: [{ role: 'org:admin', publicUserData: { userId: 'user' } }],
+  });
+  fireEvent.click(await stepDown());
+  expect(await screen.findByText(/Make another member an admin/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+});
+
+it('confirms giving up access and retries just the demotion sync before leaving the admin page', async () => {
+  const replace = vi.fn();
+  vi.stubGlobal('location', { ...window.location, replace });
+  const confirm = await stepDown();
+  expect(screen.getByText(/lose access to apps and data/)).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  fireEvent.click(confirm);
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  expect(replace).not.toHaveBeenCalled();
+  expect(clerk.updateMember).toHaveBeenCalledWith({
+    userId: 'user',
+    role: 'org:member',
+  });
+  expect(request).toHaveBeenCalledWith(
+    '/dashboard/roles/members/me/sync-demotion',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  fireEvent.click(retry);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
+  expect(clerk.updateMember).toHaveBeenCalledOnce();
+  expect(getToken).toHaveBeenCalledWith({ skipCache: true });
+  expect(
+    request.mock.calls.filter(([url]) => url === '/dashboard/roles/'),
+  ).toHaveLength(1);
+});
+
+it('lets another admin remove an admin only after confirmation', async () => {
   const remove = await screen.findByRole('button', {
-    name: 'Remove user@example.com',
+    name: 'Remove admin@example.com',
   });
   fireEvent.focus(remove);
   expect(await screen.findByRole('tooltip')).toBeTruthy();
@@ -377,7 +438,9 @@ it('removes by Clerk user ID only after confirmation', async () => {
   const confirm = await screen.findByRole('button', { name: 'Remove member' });
   expect(clerk.removeMember).not.toHaveBeenCalled();
   fireEvent.click(confirm);
-  await waitFor(() => expect(clerk.removeMember).toHaveBeenCalledWith('u1'));
+  await waitFor(() =>
+    expect(clerk.removeMember).toHaveBeenCalledWith('admin123'),
+  );
 });
 
 it('keeps the current role when Clerk rejects the change', async () => {

@@ -48,6 +48,7 @@ export function MemberActions({
 
 export function MemberConfirmation({
   change,
+  self,
   organization,
   roles,
   close,
@@ -55,6 +56,7 @@ export function MemberConfirmation({
   busy,
 }: {
   change: MemberChange;
+  self: boolean;
   organization: Organization;
   roles: Role[];
   close: () => void;
@@ -67,7 +69,7 @@ export function MemberConfirmation({
   const after = roles.find((r) => r.id === member.roleAfterDemotion);
   const label = {
     remove: 'Remove member',
-    demote: 'Remove admin access',
+    demote: self ? 'Give up admin access' : 'Remove admin access',
     promote: 'Make admin',
   }[action];
   const details = {
@@ -84,7 +86,15 @@ export function MemberConfirmation({
       isLoading={busy}
       className="w-full max-w-md [overflow-wrap:anywhere]"
       title={label + '?'}
-      description={details[action]}
+      description={
+        self
+          ? `Only another admin can restore your admin access. ${
+              after
+                ? `You’ll have the ${after.name} role across all environments.`
+                : 'You’ll lose access to apps and data until another admin assigns you a role.'
+            }`
+          : details[action]
+      }
       cancelButtonLabel="Cancel"
       confirmButtonLabel={label}
       confirmButtonKind={action === 'promote' ? 'primary' : 'danger'}

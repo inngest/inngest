@@ -1,5 +1,5 @@
 import type { useOrganization } from '@clerk/tanstack-react-start';
-import { useReverification } from '@clerk/tanstack-react-start';
+import { useAuth, useReverification } from '@clerk/tanstack-react-start';
 import { useQuery } from '@tanstack/react-query';
 
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
@@ -74,6 +74,28 @@ async function allPages<T>(
   }
 }
 
+async function checkOtherAdmin(organization: Organization, userId: string) {
+  const { data } = await organization
+    .getMemberships({
+      role: ['org:admin'],
+      pageSize: 2,
+    })
+    .catch(() => {
+      throw new Error('Could not verify the other admins. Try again.');
+    });
+  const otherAdmin = data.some(
+    ({ role, publicUserData }) =>
+      role === 'org:admin' &&
+      publicUserData?.userId &&
+      publicUserData.userId !== userId,
+  );
+  if (!otherAdmin) {
+    throw new Error(
+      'Make another member an admin before giving up admin access.',
+    );
+  }
+}
+
 export function useOrganizationActions(
   organization: Organization,
   userId: string,
@@ -81,6 +103,7 @@ export function useOrganizationActions(
   refresh: () => Promise<{ data?: { members: Member[] }; isError: boolean }>,
 ) {
   const request = useInngestAPIFetch();
+  const { getToken } = useAuth();
   const options = {
     enabled,
     gcTime: 0,
@@ -105,7 +128,9 @@ export function useOrganizationActions(
   });
   const run = useReverification((action: () => Promise<unknown>) => action());
   const apply = async ({ run: update, sync }: OrganizationAction) => {
+    const steppingDown = sync?.userId === userId && sync.action === 'demote';
     if (update) {
+      if (steppingDown) await checkOtherAdmin(organization, userId);
       try {
         await run(update);
       } catch {
@@ -116,14 +141,24 @@ export function useOrganizationActions(
     }
     if (!sync) return;
 
+    const endpoint = steppingDown
+      ? '/dashboard/roles/members/me/sync-demotion'
+      : '/dashboard/roles/members/sync';
     try {
-      const response = await request('/dashboard/roles/members/sync', {
+      const response = await request(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clerkUserId: sync.userId }),
+        body: steppingDown
+          ? undefined
+          : JSON.stringify({ clerkUserId: sync.userId }),
         signal: AbortSignal.timeout(8000),
       });
       if (response.ok) {
+        if (steppingDown) {
+          await getToken({ skipCache: true });
+          window.location.replace('/');
+          return;
+        }
         const { data, isError } = await refresh();
         if (!isError && data && matches(sync, data.members)) return;
       }
