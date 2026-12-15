@@ -273,7 +273,8 @@ a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed
 SnapSendPhases == {"idle", "need_flush", "flushed", "pinned"}
 InstallPhases == {"idle", "need_marker", "marker_written", "wiped", "chunks_done",
                   "finalized", "cut_verified", "verified", "wal_reset",
-                  "coord_reset", "commit_persisted", "marker_removed"}
+                  "coord_reset", "commit_persisted", "marker_removed",
+                  "marker_remove_failed"}
 
 \* Multi-family cut consistency: both SnapshotFamilyBlock and SnapshotFamilyAux
 \* were opened from the same non-zero snapshot cut ID.
@@ -1229,6 +1230,31 @@ FollowerRemoveInstallMarker ==
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
 
+\* P0 fault: RemoveInstallMarker unlinks install.inprogress and fails SyncDir
+\* (ErrInstallMarkerIndeterminate) after RecShardReset/commit_persisted.
+\* FollowerAbortInstall must restore fInstallMarker before wiping and returning
+\* to idle.
+FollowerRemoveInstallMarkerIndeterminate ==
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "copy"
+    /\ installPhase = "commit_persisted"
+    /\ installFaults < MaxInstallFaults
+    /\ installFaults' = installFaults + 1
+    /\ fInstallMarker' = FALSE
+    /\ installPhase' = "marker_remove_failed"
+    /\ UNCHANGED <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag,
+                   walLag, targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, sub, buf, streamOn, inflight, inflightLag,
+                   aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, fFenced, fReadsFailFast,
+                   fNeedsCatchup, fWALRegistered, fileCorrupted, blockCutID,
+                   auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
+                   fHealthLatched, fHealthLatchedAtInstallStart,
+                   fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
+                   readFastFailed, readObservedWipe>>
+
 \* N13.5d + N12.4: Register WAL, advance follower appliedLag to snapLag,
 \* clear shard-local health latch ONLY here (never clearing shared-WAL halt
 \* unless BugInstallClearsSharedWALHalt), clear needsCatchup, and unpin
@@ -1266,14 +1292,16 @@ FollowerAbortInstall ==
        \/ (installPhase = "finalized" /\ ~CutConsistent /\ ~BugSkipVerifyCut)
        \/ (installPhase = "cut_verified" /\ ~prefixHashValid /\ ~BugSkipPrefixHashVerify)
        \/ (installPhase = "verified" /\ fSharedWALHalted)
+       \/ (installPhase = "marker_remove_failed")
     /\ fPhase' = "idle"
     /\ credit' = Refill
     /\ EndSession
     /\ ClearSnapshotSession
+    /\ fInstallMarker' = TRUE
     /\ fNeedsCatchup' = TRUE
     /\ abortedInstall' = TRUE
     /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
-    /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
+    /\ UNCHANGED <<latestCut, installFaults, fFenced,
                    fWALRegistered, fHealthLatched, fSharedWALHalted,
                    fSharedWALHaltEver, readObservedWipe>>
 
@@ -1537,6 +1565,7 @@ Next ==
     \/ FollowerResetCoordinator
     \/ FollowerPersistCommit
     \/ FollowerRemoveInstallMarker
+    \/ FollowerRemoveInstallMarkerIndeterminate
     \/ FollowerCompleteInstall
     \/ FollowerAbortInstall
     \/ FollowerCrashAndRecover
@@ -1668,7 +1697,8 @@ WipeFencesAndFailsReadsFast ==
         /\ ~readObservedWipe
         /\ (installPhase \in {"wiped", "chunks_done", "finalized", "cut_verified",
                               "verified", "wal_reset", "coord_reset",
-                              "commit_persisted", "marker_removed"} =>
+                              "commit_persisted", "marker_removed",
+                              "marker_remove_failed"} =>
                 (fFenced /\ fReadsFailFast /\ fNeedsCatchup /\ ~fWALRegistered))
 
 \* N13.3: FinalizeSnapshotFile rejects corrupted files via per-file checksum
@@ -1676,7 +1706,8 @@ WipeFencesAndFailsReadsFast ==
 NoCorruptedFileInstalled ==
     EnableSnapshotProtocol =>
         (installPhase \in {"finalized", "cut_verified", "verified", "wal_reset",
-                           "coord_reset", "commit_persisted", "marker_removed"} =>
+                           "coord_reset", "commit_persisted", "marker_removed",
+                           "marker_remove_failed"} =>
             ~fileCorrupted)
 
 \* N13.4a: VerifyCut(manifest, opened) succeeds across all file families
@@ -1685,7 +1716,8 @@ NoCorruptedFileInstalled ==
 CutVerifiedBeforeResetAndMarkerRemoval ==
     EnableSnapshotProtocol =>
         (installPhase \in {"cut_verified", "verified", "wal_reset", "coord_reset",
-                           "commit_persisted", "marker_removed"} =>
+                           "commit_persisted", "marker_removed",
+                           "marker_remove_failed"} =>
             (cutVerified /\ CutConsistent))
 
 \* N13.4b: PrefixHash verification succeeds at install strictly before
@@ -1693,7 +1725,8 @@ CutVerifiedBeforeResetAndMarkerRemoval ==
 PrefixHashVerifiedBeforeReset ==
     EnableSnapshotProtocol =>
         (installPhase \in {"verified", "wal_reset", "coord_reset",
-                           "commit_persisted", "marker_removed"} =>
+                           "commit_persisted", "marker_removed",
+                           "marker_remove_failed"} =>
             (prefixHashVerified /\ prefixHashValid))
 
 \* N13.5a: Install tail preserves strict ordering (marker stays on disk through
@@ -1710,7 +1743,8 @@ HealthLatchOnlyClearedAtComplete ==
     EnableSnapshotProtocol =>
         (installPhase \in {"marker_written", "wiped", "chunks_done",
                            "finalized", "cut_verified", "verified", "wal_reset",
-                           "coord_reset", "commit_persisted", "marker_removed"} =>
+                           "coord_reset", "commit_persisted", "marker_removed",
+                           "marker_remove_failed"} =>
             (fHealthLatchedAtInstallStart => fHealthLatched))
 
 \* N13.5c: Shared-WAL halt is NEVER cleared by one shard's snapshot install.
@@ -1729,5 +1763,6 @@ InstallMarkerSurvivesCrash ==
     EnableSnapshotProtocol =>
         /\ (fInstallMarker => fNeedsCatchup)
         /\ ((fPhase = "idle" /\ fInstallMarker) => (fNeedsCatchup /\ fFenced /\ ~fWALRegistered))
+        /\ ((abortedInstall /\ fPhase = "idle") => fInstallMarker)
 
 =============================================================================

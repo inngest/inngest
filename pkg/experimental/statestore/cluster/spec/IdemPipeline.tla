@@ -453,14 +453,18 @@ AbortBadInstall ==
                  walCkpt, stripe, disk, snap, now, fenced, role, needsCatchup,
                  keyGate>>
 
-\* CompleteInstall installs the verified snapshot state (snap.lsn / snap.entry;
-\* empty LSN 0 when ~snap.valid) and resets watermarks to snap.lsn with
-\* walCkpt = snap.lsn + 1.  the WAL becomes the history that the PrefixHash of
-\* the installed files names.  in Go the RecShardReset record carries that
-\* hash and the next records chain onto it.
+\* CompleteInstall installs the entry of the installed files, which is the
+\* entry at installState.snapLSN.  it resets the watermarks to the manifest
+\* snap.lsn with walCkpt = snap.lsn + 1 (empty LSN 0 when ~snap.valid).  the
+\* WAL becomes the history that the PrefixHash of the installed files names.
+\* in Go the RecShardReset record carries that hash and the next records
+\* chain onto it.
 CompleteInstall ==
   /\ needsCatchup
   /\ installState.phase = "verified"
+  /\ LET entry == Eval(snap.log, installState.snapLSN) IN
+     /\ stripe' = entry
+     /\ disk' = [lsn |-> snap.lsn, entry |-> entry]
   /\ wal' = installState.snapPrefixHash
   /\ staging' = EmptyStaging
   /\ commitLSN' = snap.lsn
@@ -468,8 +472,6 @@ CompleteInstall ==
   /\ appliedLSN' = snap.lsn
   /\ ckptLSN' = snap.lsn
   /\ walCkpt' = snap.lsn + 1
-  /\ stripe' = snap.entry
-  /\ disk' = [lsn |-> snap.lsn, entry |-> snap.entry]
   /\ fenced' = FALSE
   /\ role' = "follower"
   /\ needsCatchup' = FALSE

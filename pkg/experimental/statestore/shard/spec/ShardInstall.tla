@@ -57,7 +57,8 @@ CONSTANTS
     BugRecoverWrongInitialFloor,
     BugForgetZeroesDiskFacts,
     BugForgetZeroesReplayStart,
-    BugCrashKeepsGuardedWrite
+    BugCrashKeepsGuardedWrite,
+    BugAbortWipesWithoutMarker
 
 VARIABLES
     phase,                  \* "running" | "crashed" | "quarantine_move"
@@ -94,7 +95,7 @@ VARIABLES
     snapSendLSN,            \* Snapshot LSN being sent (0 when idle)
     snapSendMap,            \* Snapshot KV map captured at SnapshotSendStart
     livePin,                \* Active WAL pin LSN (0 when no pin)
-    installPC,              \* N13: "idle"|"wiped"|"verify"|"wal_reset"|"coord_reset"|"remove_marker"|"set_watermarks"|"register_wal"
+    installPC,              \* N13: "idle"|"wiped"|"verify"|"wal_reset"|"coord_reset"|"remove_marker"|"marker_remove_failed"|"set_watermarks"|"register_wal"
     installSnapLSN,         \* Target snapshot LSN for active install
     installSrcWAL,          \* Source committed WAL prefix for active snapshot install
     installSnapMap,         \* Snapshot KV map committed to disk for active install
@@ -1065,6 +1066,110 @@ InstallRemoveMarker ==
                    walHaltLatched, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
+\* P0 fault: RemoveInstallMarker unlinks install.inprogress on disk and then
+\* fails SyncDir (ErrInstallMarkerIndeterminate) while WAL already holds
+\* RecShardReset(installSnapLSN) and coordinator reset R = installSnapLSN + 1.
+InstallRemoveMarkerIndeterminate ==
+    /\ phase = "running"
+    /\ installPC = "remove_marker"
+    /\ installMarker' = FALSE
+    /\ installPC' = "marker_remove_failed"
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted,
+                   walHaltLatched, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
+\* P0 recovery path 1: ResetFromSnapshot rollback or AbortSnapshotInstall
+\* restores durable installMarker BEFORE wiping installed snapshot files, then
+\* forgets the shard safely (matching shard/runtime_install.go).
+InstallAbortRestoreMarkerAndWipe ==
+    /\ phase = "running"
+    /\ installPC = "marker_remove_failed"
+    /\ installMarker' = TRUE
+    /\ lsnK' = 0
+    /\ ckptMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ walRegistered' = FALSE
+    /\ lsnF' = 0
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap,
+                   resetGen, resetAnchor, fenced, needsCatchup,
+                   quarantineMarker, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted,
+                   walHaltLatched, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
+\* P0 recovery path 2: WriteInstallMarker fails persistently after indeterminate
+\* marker removal.  AbortSnapshotInstall MUST NOT wipe the verified snapshot
+\* files (ckptMap/lsnK) and MUST NOT forget the shard without a durable marker;
+\* it leaves the verified snapshot intact on disk so a crash recovers cleanly
+\* at installSnapLSN with zero silent data loss, and ReleaseFloorWriteMarker
+\* can later write the marker.  BugAbortWipesWithoutMarker models the P0 bug
+\* where abort wipes ckptMap and forgets the shard without restoring the marker.
+InstallAbortMarkerUnavailable ==
+    /\ phase = "running"
+    /\ installPC = "marker_remove_failed"
+    /\ IF BugAbortWipesWithoutMarker THEN
+           /\ ckptMap' = EmptyMap
+           /\ engineHasData' = FALSE
+           /\ walRegistered' = FALSE
+           /\ lsnF' = 0
+       ELSE
+           /\ UNCHANGED <<ckptMap, engineHasData>>
+           /\ walRegistered' = TRUE
+           /\ lsnF' = installSnapLSN + 1
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted,
+                   walHaltLatched, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
 InstallSetWatermarks ==
     /\ phase = "running"
     /\ installPC = "set_watermarks"
@@ -1702,6 +1807,9 @@ Next ==
     \/ InstallAppendWALReset
     \/ InstallResetCoordinator
     \/ InstallRemoveMarker
+    \/ InstallRemoveMarkerIndeterminate
+    \/ InstallAbortRestoreMarkerAndWipe
+    \/ InstallAbortMarkerUnavailable
     \/ InstallSetWatermarks
     \/ InstallComplete
     \/ CrashClean
@@ -1767,7 +1875,7 @@ DoneOnlyWhenStuck ==
     ENABLED Done => ~ENABLED (Next /\ vars' /= vars)
 
 LSNOrderInv ==
-    (phase = "running" /\ ~installMarker /\ ~diskAnomaly /\ installPC = "idle") =>
+    (phase = "running" /\ ~installMarker /\ ~needsCatchup /\ ~diskAnomaly /\ installPC = "idle") =>
         LSNOrder(lsnK, lsnP, lsnC, lsnD, lsnD, lsnA, lsnR, lsnF)
 
 RecoveredEqualsCommittedPrefix ==
@@ -1798,6 +1906,10 @@ InstallMarkerSurvivesCrash ==
     /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => installMarker
     /\ (installPC \in {"wiped", "verify", "wal_reset", "coord_reset"}) => installMarker
     /\ (phase = "quarantine_move") => quarantineMarker
+    \* P0: After RecShardReset is in WAL, if installMarker is absent on disk,
+    \* the verified snapshot files on disk must never have been wiped.
+    /\ (phase = "running" /\ ~installMarker /\ ~diskAnomaly /\ installPC = "idle" /\ resetAnchor > 0) =>
+         (lsnK >= resetAnchor /\ ckptMap = FoldCommitted(wal, lsnK))
 
 MarkerOutlivesCutVerify ==
     /\ (installWALResetDone => installCutVerified)
