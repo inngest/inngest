@@ -26,6 +26,13 @@ type Log interface {
 	WaitCommitted(ctx context.Context, lsn uint64) error
 }
 
+// bypassAdmissionLog is optionally implemented by Log implementations that
+// distinguish client growth writes from drain/cleanup/control writes under
+// node admission shedding.
+type bypassAdmissionLog interface {
+	StageBypassAdmission(payload []byte) (Staged, error)
+}
+
 // Staged identifies one WAL record returned by Log.Stage.
 type Staged struct {
 	LSN      uint64
@@ -211,7 +218,7 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 	}
 	bufSize, class := overlayBufSizeAndClass(wireLen)
 	cost := int64(overlayRecCost) + int64(bufSize)
-	if t.overlayUsed.Add(cost) > t.overlayBudget {
+	if t.overlayUsed.Add(cost) > atomic.LoadInt64(&t.overlayBudget) {
 		t.overlayUsed.Add(-cost)
 		return nil, queue.ErrOverlayFull
 	}
@@ -278,15 +285,36 @@ func (t *Table) enqueueOverlayLocked(r *overlayRec) {
 	t.SetLastLSN(r.lsn)
 }
 
+func (t *Table) stageRecord(payload []byte, bypassAdmission bool) (Staged, error) {
+	if bypassAdmission {
+		if bl, ok := t.log.(bypassAdmissionLog); ok {
+			return bl.StageBypassAdmission(payload)
+		}
+	}
+	return t.log.Stage(payload)
+}
+
 func (t *Table) stagePreparedLocked(r *overlayRec) (Staged, error) {
+	return t.stagePreparedWithAdmissionLocked(r, false)
+}
+
+func (t *Table) stagePreparedBypassLocked(r *overlayRec) (Staged, error) {
+	return t.stagePreparedWithAdmissionLocked(r, true)
+}
+
+func (t *Table) stagePreparedWithAdmissionLocked(r *overlayRec, bypassAdmission bool) (Staged, error) {
 	t.qmu.Lock()
 	defer t.qmu.Unlock()
-	return t.stageOrdered(r)
+	return t.stageOrderedWithAdmission(r, bypassAdmission)
 }
 
 // stageOrdered requires qmu so the overlay and WAL have the same order.
 func (t *Table) stageOrdered(r *overlayRec) (Staged, error) {
-	s, err := t.log.Stage(r.payload)
+	return t.stageOrderedWithAdmission(r, false)
+}
+
+func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool) (Staged, error) {
+	s, err := t.stageRecord(r.payload, bypassAdmission)
 	if err != nil {
 		r.refs = 1
 		t.releaseOverlayRec(r)
@@ -336,7 +364,8 @@ func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
 		}
 		total += cost
 	}
-	return total <= t.overlayBudget && t.overlayUsed.Load() <= t.overlayBudget-total, nil
+	budget := atomic.LoadInt64(&t.overlayBudget)
+	return total <= budget && t.overlayUsed.Load() <= budget-total, nil
 }
 
 func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
@@ -357,7 +386,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	bufSize, class := overlayBufSizeAndClass(len(payload))
 	cost := int64(overlayRecCost) + int64(bufSize)
 	if bounded {
-		if t.overlayUsed.Add(cost) > t.overlayBudget {
+		if t.overlayUsed.Add(cost) > atomic.LoadInt64(&t.overlayBudget) {
 			t.overlayUsed.Add(-cost)
 			return queue.ErrOverlayFull
 		}
@@ -444,22 +473,61 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 	t.tryDrainPendingColdOps()
 }
 
+type applyForceMode uint8
+
+const (
+	// applyForceNormal enforces ArenaMaxBytes during apply except for records
+	// covered by arenaShrinkBarrierLSN (staged prior to a dynamic cap shrink).
+	applyForceNormal applyForceMode = iota
+	// applyForceAll forces arena allocations for all committed records up to
+	// target (used for WAL replay and follower apply without cold storage).
+	applyForceAll
+	// applyForceOne forces arena allocations for the single head committed
+	// record up to target (used after SpillForHeadroom finds no spillable
+	// items, so follower/replay apply always makes progress while keeping
+	// subsequent records eligible for normal spilling).
+	applyForceOne
+)
+
 // Apply drains committed overlay records up to min(lsn, committed) into
 // volatile DRAM and advances appliedLSN to target (handling trailing non-queue
 // WAL records cleanly). If any committed record fails arena allocation, Apply
 // returns the error without advancing appliedLSN so the WAL remains 100%
 // replayable.
 func (t *Table) Apply(lsn uint64) error {
+	return t.applyWithMode(lsn, applyForceNormal)
+}
+
+// ApplyForce drains committed overlay records up to min(lsn, committed) with
+// forced arena allocations (ignoring ArenaMaxBytes) so WAL replay and follower
+// apply never stall on a local soft limit.
+func (t *Table) ApplyForce(lsn uint64) error {
+	return t.applyWithMode(lsn, applyForceAll)
+}
+
+// ApplyForceOne applies the single head committed overlay record <= min(lsn,
+// committed) with forced arena allocations (ignoring ArenaMaxBytes). If no
+// overlay record is pending <= target, appliedLSN advances to target (handling
+// trailing non-queue WAL records).
+func (t *Table) ApplyForceOne(lsn uint64) error {
+	return t.applyWithMode(lsn, applyForceOne)
+}
+
+func (t *Table) applyWithMode(lsn uint64, mode applyForceMode) error {
 	t.cmu.Lock()
 
 	restoreGenBefore := t.restoreGen.Load()
+	var appliedAny bool
 	for {
 		target := min(lsn, t.committed.Load())
 		if target == 0 {
 			t.unlockCommit()
 			return nil
 		}
-		err := t.drainCommittedLocked(target)
+		applied, err := t.drainCommittedWithModeLocked(target, mode)
+		if applied {
+			appliedAny = true
+		}
 		if errors.Is(err, errApplyQuiesced) {
 			for t.applyQuiesceWaiters > 0 && !t.closed.Load() {
 				t.applyCond.Wait()
@@ -481,7 +549,7 @@ func (t *Table) Apply(lsn uint64) error {
 	}
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
 		target := min(lsn, t.committed.Load())
-		if t.appliedLSN.Load() < target {
+		if (mode != applyForceOne || !appliedAny) && t.appliedLSN.Load() < target {
 			t.appliedLSN.Store(target)
 			t.SetLastLSN(target)
 		}
@@ -732,31 +800,40 @@ func (t *Table) SetPersistedCommitLSN(lsn uint64) {
 // head of the overlay list and appliedLSN is NOT advanced, preserving 100% WAL
 // replayability.
 func (t *Table) drainCommittedLocked(target uint64) error {
+	_, err := t.drainCommittedWithModeLocked(target, applyForceNormal)
+	return err
+}
+
+func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode) (bool, error) {
 	for t.applyDraining || t.applyQuiesceWaiters > 0 {
 		if t.closed.Load() {
-			return queue.ErrClosed
+			return false, queue.ErrClosed
 		}
 		t.applyCond.Wait()
 	}
 	if t.closed.Load() {
-		return queue.ErrClosed
+		return false, queue.ErrClosed
 	}
 	t.applyDraining = true
 	defer func() {
+		t.applyForceArena = false
 		t.applyDraining = false
 		t.applyCond.Broadcast()
 	}()
 
+	appliedAny := false
 	for {
 		t.qmu.Lock()
 		if t.overlayHead == nil || t.overlayHead.lsn > target {
 			t.qmu.Unlock()
-			return nil
+			return appliedAny, nil
 		}
 		first := t.overlayHead
 		last := first
-		for last.next != nil && last.next.lsn <= target {
-			last = last.next
+		if mode != applyForceOne {
+			for last.next != nil && last.next.lsn <= target {
+				last = last.next
+			}
 		}
 		t.overlayHead = last.next
 		if t.overlayHead == nil {
@@ -792,9 +869,10 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				// never advances past it.
 				r.next = next
 				reattach(r)
-				return decErr
+				return appliedAny, decErr
 			}
 			t.applyDecode = muts
+			t.applyForceArena = mode == applyForceAll || mode == applyForceOne || r.lsn <= t.arenaShrinkBarrierLSN.Load()
 
 			// Pre-resolve any ColdIndex lookups strictly OFF cmu, st.mu, and
 			// trackerMu, then revalidate epoch/ownership/spill consistency under
@@ -1010,6 +1088,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				}
 			}
 			clear(muts)
+			t.applyForceArena = false
 			if quiesced {
 				r.resumeIdx = resumeIdx
 				if resumeIdx > 0 {
@@ -1021,7 +1100,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				}
 				r.next = next
 				reattach(r)
-				return errApplyQuiesced
+				return appliedAny, errApplyQuiesced
 			}
 			if applyErr != nil {
 				r.resumeIdx = resumeIdx
@@ -1042,7 +1121,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				// Apply / AdvanceCommit retries them in exact LSN order.
 				r.next = next
 				reattach(r)
-				return applyErr
+				return appliedAny, applyErr
 			}
 			r.resumeIdx = 0
 			r.partialOut = nil
@@ -1057,8 +1136,12 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			if r.lsn > t.appliedLSN.Load() {
 				t.appliedLSN.Store(r.lsn)
 			}
+			appliedAny = true
 			t.releaseOverlayReserved(r)
 			t.releaseOverlayRec(r)
+			if mode == applyForceOne {
+				return true, nil
+			}
 			r = next
 		}
 	}

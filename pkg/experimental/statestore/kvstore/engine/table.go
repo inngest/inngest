@@ -68,7 +68,7 @@ type Table struct {
 	eng        Engine
 	log        Log
 	clock      sys.Clock
-	budget     int64
+	budget     atomic.Int64
 	batchBytes int
 
 	stripes [stripeCount]stripe
@@ -135,9 +135,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		eng:        o.Engine,
 		log:        o.Log,
 		clock:      o.Clock,
-		budget:     o.OverlayBytes,
 		batchBytes: o.ApplyBatchBytes,
 	}
+	t.budget.Store(o.OverlayBytes)
 	t.lastLSN.Store(o.Engine.AppliedLSN())
 	for i := range t.stripes {
 		t.stripes[i].recs = make(map[kvstore.Key]*rec)
@@ -172,7 +172,16 @@ func (t *Table) OverlayBytes() int64 {
 
 // OverlayBudget returns the configured overlay memory budget in bytes.
 func (t *Table) OverlayBudget() int64 {
-	return t.budget
+	return t.budget.Load()
+}
+
+// SetOverlayBudget dynamically updates the overlay memory budget in bytes.
+// Values <= 0 reset the budget to DefaultOverlayBytes.
+func (t *Table) SetOverlayBudget(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultOverlayBytes
+	}
+	t.budget.Store(maxBytes)
 }
 
 // stripeOf returns the lock of a key.  a shard owns a subset of the routing
@@ -497,7 +506,7 @@ func (t *Table) Set(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, erro
 			return kvstore.Meta{}, err
 		}
 		r.payload = append(r.payload, req.Value...)
-		if err := t.stageAndWait(ctx, st, r); err != nil {
+		if err := t.stageAndWait(ctx, st, r, false); err != nil {
 			return kvstore.Meta{}, err
 		}
 		return meta, nil
@@ -541,7 +550,7 @@ func (t *Table) Delete(ctx context.Context, req kvstore.DeleteReq) error {
 			}
 			return nil
 		}
-		return t.stageSmall(ctx, st, OpDelete, k, &kvstore.Meta{})
+		return t.stageSmall(ctx, st, OpDelete, k, &kvstore.Meta{}, true)
 	}
 }
 
@@ -583,26 +592,26 @@ func (t *Table) Extend(ctx context.Context, k kvstore.Key, expiresAtMS int64) er
 			return nil
 		}
 		cur.ExpiresAtMS = expiresAtMS
-		return t.stageSmall(ctx, st, OpSetMeta, &k, &cur)
+		return t.stageSmall(ctx, st, OpSetMeta, &k, &cur, false)
 	}
 }
 
 // stageSmall stages one record with no value, unlocks the stripe, and
 // waits for the commit.  the caller has the stripe lock.
-func (t *Table) stageSmall(ctx context.Context, st *stripe, op Op, k *kvstore.Key, meta *kvstore.Meta) error {
+func (t *Table) stageSmall(ctx context.Context, st *stripe, op Op, k *kvstore.Key, meta *kvstore.Meta, bypassAdmission bool) error {
 	r, err := t.newRec(op, k, meta, 0)
 	if err != nil {
 		st.mu.Unlock()
 		return err
 	}
-	return t.stageAndWait(ctx, st, r)
+	return t.stageAndWait(ctx, st, r, bypassAdmission)
 }
 
 // stageAndWait stages r, unlocks the stripe, and waits for the commit.  the
 // caller has the stripe lock.  the wait runs without a lock, so a slow
 // commit does not stop other writes to the stripe.
-func (t *Table) stageAndWait(ctx context.Context, st *stripe, r *rec) error {
-	s, err := t.stageLocked(st, r)
+func (t *Table) stageAndWait(ctx context.Context, st *stripe, r *rec, bypassAdmission bool) error {
+	s, err := t.stageLocked(st, r, bypassAdmission)
 	st.mu.Unlock()
 	if err != nil {
 		return err

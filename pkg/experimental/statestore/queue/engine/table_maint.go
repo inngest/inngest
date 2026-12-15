@@ -112,7 +112,7 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	if err != nil {
 		return queue.ScavengeResp{}, err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return queue.ScavengeResp{}, err
 	}
@@ -224,7 +224,7 @@ func (t *Table) UnparkExpiredLimit(ctx context.Context, nowMS int64, maxPointers
 		if err != nil {
 			return unparked, err
 		}
-		s, err := t.stagePreparedLocked(rec)
+		s, err := t.stagePreparedBypassLocked(rec)
 		if err != nil {
 			return unparked, err
 		}

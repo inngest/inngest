@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -49,12 +50,111 @@ func isKVPebbleDecodeError(err error) bool {
 		strings.Contains(msg, "statestore/kvpebble: invalid list item")
 }
 
+// ShardLogAdapter adapts a *shard.Runtime to the Log and BypassAdmissionLog
+// interfaces. Growth writes call Stage (enforcing write admission), while
+// deletes and expiry sweeps call StageBypassAdmission so space-reclaiming
+// writes proceed even under disk-full or WAL-pending load shedding.
+type ShardLogAdapter struct {
+	rt *shard.Runtime
+}
+
+var (
+	_ Log                = (*ShardLogAdapter)(nil)
+	_ BypassAdmissionLog = (*ShardLogAdapter)(nil)
+)
+
+// NewShardLogAdapter returns a ShardLogAdapter backed by rt.
+func NewShardLogAdapter(rt *shard.Runtime) *ShardLogAdapter {
+	return &ShardLogAdapter{rt: rt}
+}
+
+// Stage appends payload via rt.Stage (enforcing primary ownership, fencing,
+// health, and write admission).
+func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
+	return a.stageWithHook(payload, nil, false)
+}
+
+// StageBypassAdmission appends payload via rt.StageBypassAdmission (enforcing
+// primary ownership, fencing, and health while bypassing write-admission
+// overload checks).
+func (a *ShardLogAdapter) StageBypassAdmission(payload []byte) (Staged, error) {
+	return a.stageWithHook(payload, nil, true)
+}
+
+// StageWithHook appends payload via rt.StageWithHook.
+func (a *ShardLogAdapter) StageWithHook(payload []byte, onStaged func(id shard.RecordID) error) (Staged, error) {
+	return a.stageWithHook(payload, onStaged, false)
+}
+
+// StageWithHookBypassAdmission appends payload via rt.StageWithHookBypassAdmission.
+func (a *ShardLogAdapter) StageWithHookBypassAdmission(payload []byte, onStaged func(id shard.RecordID) error) (Staged, error) {
+	return a.stageWithHook(payload, onStaged, true)
+}
+
+func (a *ShardLogAdapter) stageWithHook(payload []byte, onStaged func(id shard.RecordID) error, bypassAdmission bool) (Staged, error) {
+	if a == nil || a.rt == nil {
+		return Staged{}, shard.ErrClosed
+	}
+	var (
+		st  shard.Staged
+		err error
+	)
+	switch {
+	case onStaged != nil && bypassAdmission:
+		st, err = a.rt.StageWithHookBypassAdmission(payload, onStaged)
+	case onStaged != nil:
+		st, err = a.rt.StageWithHook(payload, onStaged)
+	case bypassAdmission:
+		st, err = a.rt.StageBypassAdmission(payload)
+	default:
+		st, err = a.rt.Stage(payload)
+	}
+	if err != nil {
+		return Staged{}, err
+	}
+	return Staged{
+		LSN:    st.ID.LSN,
+		Gen:    (st.ID.StageGen << 32) | (st.ResetGen & 0xffffffff),
+		Append: st.Append,
+		Record: st.Record,
+	}, nil
+}
+
+// Finish waits for st to commit via rt.Finish.
+func (a *ShardLogAdapter) Finish(ctx context.Context, st Staged) error {
+	if st.LSN == 0 {
+		return nil
+	}
+	if a == nil || a.rt == nil {
+		return shard.ErrClosed
+	}
+	shardStaged := shard.Staged{
+		ID: shard.RecordID{
+			Term:     st.Record.Term,
+			LSN:      st.LSN,
+			StageGen: st.Gen >> 32,
+		},
+		ResetGen: st.Gen & 0xffffffff,
+		Append:   st.Append,
+		Record:   st.Record,
+	}
+	return a.rt.Finish(ctx, shardStaged)
+}
+
+// WaitCommitted waits until lsn is committed via rt.WaitCommitted.
+func (a *ShardLogAdapter) WaitCommitted(ctx context.Context, lsn uint64) error {
+	if a == nil || a.rt == nil {
+		return shard.ErrClosed
+	}
+	return a.rt.WaitCommitted(ctx, lsn)
+}
+
 // ShardStaging keeps committed writes visible in the KV overlay until the
 // engine applies them.
 type ShardStaging struct {
 	tbl                *Table
 	eng                Engine
-	maxOverlayBytes    int64
+	maxOverlayBytes    atomic.Int64
 	persistedCommitLSN atomic.Uint64
 }
 
@@ -70,11 +170,34 @@ func NewShardStaging(tbl *Table, eng Engine, maxOverlayBytes int64) shard.Stagin
 	if maxOverlayBytes == 0 && tbl != nil {
 		maxOverlayBytes = tbl.OverlayBudget()
 	}
-	return &ShardStaging{
-		tbl:             tbl,
-		eng:             eng,
-		maxOverlayBytes: maxOverlayBytes,
+	s := &ShardStaging{
+		tbl: tbl,
+		eng: eng,
 	}
+	s.maxOverlayBytes.Store(maxOverlayBytes)
+	return s
+}
+
+// SetMaxOverlayBytes dynamically updates the overlay byte cap enforced by
+// Admit. Zero selects the table's overlay budget when available; negative
+// values disable the byte cap while still validating records.
+func (s *ShardStaging) SetMaxOverlayBytes(maxBytes int64) {
+	if s == nil {
+		return
+	}
+	if maxBytes == 0 && s.tbl != nil {
+		maxBytes = s.tbl.OverlayBudget()
+	}
+	s.maxOverlayBytes.Store(maxBytes)
+}
+
+// MaxOverlayBytes returns the current overlay byte cap enforced by Admit
+// (negative means unbounded).
+func (s *ShardStaging) MaxOverlayBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.maxOverlayBytes.Load()
 }
 
 // Admit checks the budget in WAL order.  a truncate in the batch can free
@@ -115,11 +238,12 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if s.maxOverlayBytes < 0 {
+		budget := s.maxOverlayBytes.Load()
+		if budget < 0 {
 			return true, nil
 		}
 		used := s.tbl.OverlayBytes()
-		return cost <= s.maxOverlayBytes && used <= s.maxOverlayBytes-cost, nil
+		return cost <= budget && used <= budget-cost, nil
 	}
 
 	type batchOverlayItem struct {
@@ -128,7 +252,7 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	}
 	var (
 		baseUsed    = s.tbl.OverlayBytes()
-		budget      = s.maxOverlayBytes
+		budget      = s.maxOverlayBytes.Load()
 		inBatchBuf  [32]batchOverlayItem
 		inBatch     = inBatchBuf[:0]
 		inBatchCost int64

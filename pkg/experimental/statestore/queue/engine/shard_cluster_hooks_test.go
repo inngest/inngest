@@ -243,7 +243,6 @@ func TestQueueShard_FollowerOverlayFullRefusesBeforeWALAppend(t *testing.T) {
 
 	var pressureCalls atomic.Int32
 	const shardID uint32 = 12
-	// Cold: nil so ErrArenaFull cannot spill; records stay stuck in overlay until ErrOverlayFull triggers.
 	sh, err := OpenShard(ctx, ShardOptions{
 		ShardID:       shardID,
 		VShard:        coldqueue.VShardID(shardID),
@@ -263,6 +262,11 @@ func TestQueueShard_FollowerOverlayFullRefusesBeforeWALAppend(t *testing.T) {
 	defer func() { _ = sh.Close() }()
 
 	sh.UnfenceFollower(2)
+	// Pause background apply so replicated records accumulate in the overlay
+	// until ErrOverlayFull refuses admission BEFORE WAL append (without relying
+	// on follower apply stalling on ArenaMaxBytes).
+	sh.Runtime().PauseAndDrainApply()
+	defer sh.Runtime().ResumeApply()
 
 	ptr := makePtr(1, 0, 12)
 	now := clk.NowMS()

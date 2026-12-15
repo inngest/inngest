@@ -177,9 +177,18 @@ type NodeWALCoordinator struct {
 	autoSyncShards map[uint32]struct{}
 
 	// Lock-free disk-full and WAL-pending admission state. diskMu serializes
-	// SetDiskSpaceLimits and UpdateDiskSpace transitions so concurrent updates
-	// never observe torn threshold sets while hot-path readers stay lock-free.
-	diskMu sync.Mutex
+	// SetDiskSpaceLimits, UpdateDiskSpace, and UpdateDataDiskSpace transitions
+	// so concurrent updates never observe torn threshold sets while hot-path
+	// readers stay lock-free.
+	diskMu             sync.Mutex
+	hasWALDisk         bool
+	walFreeBytes       uint64
+	walTotalBytes      uint64
+	walDiskFull        bool
+	hasDataDisk        bool
+	dataFreeBytes      uint64
+	dataTotalBytes     uint64
+	dataDiskFull       bool
 	diskFull           atomic.Bool
 	freeDiskBytes      atomic.Uint64
 	totalDiskBytes     atomic.Uint64
@@ -632,6 +641,87 @@ func mul64GE(a, b, c, d uint64) bool {
 	return ahi > chi || (ahi == chi && alo >= clo)
 }
 
+// evalDiskFull evaluates one volume's disk-full hysteresis state against the
+// configured byte floor and used-percentage limits. When totalBytes >= 20, the
+// effective byte floor is capped at 5% of totalBytes so small volumes are not
+// wedged by a large default byte floor, and the 1.5x recovery floor is clamped
+// to at most the midpoint between the floor and totalBytes so recovery remains
+// reachable without emptying the volume.
+func evalDiskFull(wasFull bool, freeBytes, totalBytes, minFree uint64, rejectPct, recoverPct int) bool {
+	effMinFree := minFree
+	if effMinFree > 0 && totalBytes >= 20 {
+		if capBytes := totalBytes / 20; effMinFree > capBytes {
+			effMinFree = capBytes
+		}
+	}
+
+	pctTripped := totalBytes > 0 && mul64LE(freeBytes, 100, totalBytes, uint64(100-rejectPct))
+	bytesTripped := effMinFree > 0 && freeBytes < effMinFree
+	tripped := pctTripped || bytesTripped
+	if !wasFull {
+		return tripped
+	}
+
+	pctRecovered := totalBytes == 0 || mul64GE(freeBytes, 100, totalBytes, uint64(100-recoverPct))
+	bytesRecovered := true
+	if effMinFree > 0 {
+		recoverMinFree := effMinFree
+		if half := effMinFree / 2; recoverMinFree > math.MaxUint64-half {
+			recoverMinFree = math.MaxUint64
+		} else {
+			recoverMinFree += half
+		}
+		if totalBytes > 0 && effMinFree < totalBytes {
+			maxRecover := effMinFree + (totalBytes-effMinFree)/2
+			if recoverMinFree > maxRecover {
+				recoverMinFree = maxRecover
+			}
+		} else if totalBytes > 0 && effMinFree == totalBytes && recoverMinFree > totalBytes {
+			recoverMinFree = totalBytes
+		}
+		bytesRecovered = freeBytes >= recoverMinFree
+	}
+	return tripped || !pctRecovered || !bytesRecovered
+}
+
+// dataVolumeMoreConstrainedLocked reports whether the data volume should be
+// surfaced as the more-constrained volume in DiskSpaceSnapshot.
+func (c *NodeWALCoordinator) dataVolumeMoreConstrainedLocked() bool {
+	if !c.hasDataDisk {
+		return false
+	}
+	if !c.hasWALDisk {
+		return true
+	}
+	if c.dataDiskFull != c.walDiskFull {
+		return c.dataDiskFull
+	}
+	if c.dataTotalBytes > 0 && c.walTotalBytes > 0 {
+		dhi, dlo := bits.Mul64(c.dataFreeBytes, c.walTotalBytes)
+		whi, wlo := bits.Mul64(c.walFreeBytes, c.dataTotalBytes)
+		if dhi != whi || dlo != wlo {
+			return dhi < whi || (dhi == whi && dlo < wlo)
+		}
+	}
+	return c.dataFreeBytes < c.walFreeBytes
+}
+
+func (c *NodeWALCoordinator) publishDiskStateLocked() bool {
+	combined := c.walDiskFull || c.dataDiskFull
+	var snapFree, snapTotal uint64
+	if c.dataVolumeMoreConstrainedLocked() {
+		snapFree = c.dataFreeBytes
+		snapTotal = c.dataTotalBytes
+	} else if c.hasWALDisk {
+		snapFree = c.walFreeBytes
+		snapTotal = c.walTotalBytes
+	}
+	c.freeDiskBytes.Store(snapFree)
+	c.totalDiskBytes.Store(snapTotal)
+	c.diskFull.Store(combined)
+	return combined
+}
+
 // SetDiskSpaceLimits configures the disk-full admission thresholds. Out-of-range
 // rejectUsedPct values (<= 0 or >= 100) default to 90, rejectUsedPct == 1 is
 // clamped to 2 to preserve strict hysteresis, and invalid recoverUsedPct values
@@ -643,6 +733,15 @@ func (c *NodeWALCoordinator) SetDiskSpaceLimits(minFreeBytes uint64, rejectUsedP
 	c.minFreeDiskBytes.Store(minFreeBytes)
 	c.rejectUsedPct.Store(int32(rejectUsedPct))
 	c.recoverUsedPct.Store(int32(recoverUsedPct))
+	if c.hasWALDisk {
+		c.walDiskFull = evalDiskFull(c.walDiskFull, c.walFreeBytes, c.walTotalBytes, minFreeBytes, rejectUsedPct, recoverUsedPct)
+	}
+	if c.hasDataDisk {
+		c.dataDiskFull = evalDiskFull(c.dataDiskFull, c.dataFreeBytes, c.dataTotalBytes, minFreeBytes, rejectUsedPct, recoverUsedPct)
+	}
+	if c.hasWALDisk || c.hasDataDisk {
+		c.publishDiskStateLocked()
+	}
 }
 
 // SetMaxWALPendingBytes configures the admission cap on buffered, unflushed WAL
@@ -675,15 +774,24 @@ func (c *NodeWALCoordinator) WALPendingBytes() int64 {
 	return c.wal.PendingBytes()
 }
 
-// DiskSpaceSnapshot returns the most recently observed free bytes, total bytes,
-// and disk-full latch state. Lock-free.
+// DiskSpaceSnapshot returns the most-constrained volume's free bytes, total
+// bytes, and the combined disk-full latch state across WAL and data volumes.
+// Lock-free.
 func (c *NodeWALCoordinator) DiskSpaceSnapshot() (freeBytes, totalBytes uint64, diskFull bool) {
 	return c.freeDiskBytes.Load(), c.totalDiskBytes.Load(), c.diskFull.Load()
 }
 
-// UpdateDiskSpace records a new disk space sample and updates the disk-full
-// latch using hysteresis on both the used-percentage ceiling and the free-byte
-// floor (1.5x recovery floor, capped at totalBytes when minFreeBytes <= totalBytes).
+// DataDiskSpaceSnapshot returns the data volume's most recently observed free
+// bytes, total bytes, and independent disk-full latch state.
+func (c *NodeWALCoordinator) DataDiskSpaceSnapshot() (freeBytes, totalBytes uint64, diskFull bool) {
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+	return c.dataFreeBytes, c.dataTotalBytes, c.dataDiskFull
+}
+
+// UpdateDiskSpace records a new WAL volume disk space sample, updates the WAL
+// volume's hysteresis state, and recomputes the combined disk-full latch and
+// most-constrained volume snapshot.
 func (c *NodeWALCoordinator) UpdateDiskSpace(freeBytes, totalBytes uint64) bool {
 	c.diskMu.Lock()
 	defer c.diskMu.Unlock()
@@ -691,35 +799,28 @@ func (c *NodeWALCoordinator) UpdateDiskSpace(freeBytes, totalBytes uint64) bool 
 	minFree := c.minFreeDiskBytes.Load()
 	rejectPct, recoverPct := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
 
-	pctTripped := totalBytes > 0 && mul64LE(freeBytes, 100, totalBytes, uint64(100-rejectPct))
-	bytesTripped := minFree > 0 && freeBytes < minFree
-	tripped := pctTripped || bytesTripped
+	c.hasWALDisk = true
+	c.walFreeBytes = freeBytes
+	c.walTotalBytes = totalBytes
+	c.walDiskFull = evalDiskFull(c.walDiskFull, freeBytes, totalBytes, minFree, rejectPct, recoverPct)
+	return c.publishDiskStateLocked()
+}
 
-	var nextFull bool
-	if c.diskFull.Load() {
-		pctRecovered := totalBytes == 0 || mul64GE(freeBytes, 100, totalBytes, uint64(100-recoverPct))
-		bytesRecovered := true
-		if minFree > 0 {
-			recoverMinFree := minFree
-			if half := minFree / 2; recoverMinFree > math.MaxUint64-half {
-				recoverMinFree = math.MaxUint64
-			} else {
-				recoverMinFree += half
-			}
-			if totalBytes > 0 && minFree <= totalBytes && recoverMinFree > totalBytes {
-				recoverMinFree = totalBytes
-			}
-			bytesRecovered = freeBytes >= recoverMinFree
-		}
-		nextFull = tripped || !pctRecovered || !bytesRecovered
-	} else {
-		nextFull = tripped
-	}
+// UpdateDataDiskSpace records a new data volume disk space sample, updates the
+// data volume's independent hysteresis state, and recomputes the combined
+// disk-full latch and most-constrained volume snapshot.
+func (c *NodeWALCoordinator) UpdateDataDiskSpace(freeBytes, totalBytes uint64) bool {
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
 
-	c.freeDiskBytes.Store(freeBytes)
-	c.totalDiskBytes.Store(totalBytes)
-	c.diskFull.Store(nextFull)
-	return nextFull
+	minFree := c.minFreeDiskBytes.Load()
+	rejectPct, recoverPct := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
+
+	c.hasDataDisk = true
+	c.dataFreeBytes = freeBytes
+	c.dataTotalBytes = totalBytes
+	c.dataDiskFull = evalDiskFull(c.dataDiskFull, freeBytes, totalBytes, minFree, rejectPct, recoverPct)
+	return c.publishDiskStateLocked()
 }
 
 // RefreshDiskSpace probes the underlying WAL's backing FileStore for disk space

@@ -261,7 +261,7 @@ retry:
 		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 	}
 	if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
-		// Never perform ColdIndex I/O while holding a stripe mutex.
+		// never perform ColdIndex I/O with a stripe locked.
 		st.mu.Unlock()
 		ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
 		if coldErr != nil {
@@ -836,7 +836,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	sim.BuggifyYield("queue.claim.before_stage")
 
 	st.mu.Lock()
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		st.mu.Unlock()
 		return queue.ClaimBatchResp{}, err
@@ -991,7 +991,7 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 	if err != nil {
 		return 0, err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return 0, err
 	}
@@ -1047,7 +1047,7 @@ func (t *Table) AckLease(ctx context.Context, req queue.AckLeaseReq) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return err
 	}
@@ -1385,7 +1385,7 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return err
 	}
@@ -1507,11 +1507,12 @@ func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
 		return err
 	}
 	rec.reservedArenaBytes.Store(reservedArena)
+	bypassAdmission := !req.ReplacePayload
 	var s Staged
 	if mut.HasPointer && mut.Pointer != cur.Pointer {
-		s, err = t.stageMove(rec, &mut, &cur)
+		s, err = t.stageMove(rec, &mut, &cur, bypassAdmission)
 	} else {
-		s, err = t.stagePreparedLocked(rec)
+		s, err = t.stagePreparedWithAdmissionLocked(rec, bypassAdmission)
 	}
 	if err != nil {
 		return err
@@ -1682,7 +1683,7 @@ func (t *Table) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return err
 	}
@@ -1721,7 +1722,7 @@ func (t *Table) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return err
 	}
@@ -1931,7 +1932,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req queue.MutateItemByIDReq)
 			return err
 		}
 		rec.reservedArenaBytes.Store(reservedArena)
-		s, err := t.stagePreparedLocked(rec)
+		s, err := t.stagePreparedWithAdmissionLocked(rec, req.Delete)
 		if err != nil {
 			return err
 		}
@@ -1972,7 +1973,7 @@ func (t *Table) ReleaseSingleton(ctx context.Context, req queue.ReleaseSingleton
 	if err != nil {
 		return [16]byte{}, false, err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return [16]byte{}, false, err
 	}

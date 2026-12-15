@@ -220,6 +220,10 @@ func GaugeStatestoreHotSlabFreeSlabs(ctx context.Context, val int64, opts GaugeO
 	statestoreGauge(ctx, val, "hot_slab_free_slabs", "Free slabs available in the hot slab allocator pool", "", opts)
 }
 
+func GaugeStatestoreArenaOverLimitBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "arena_over_limit_bytes", "Off-heap arena bytes currently allocated above the node-derived soft per-shard limit by follower apply, WAL replay, catch-up, or snapshot install, tagged by kind", "By", opts)
+}
+
 func GaugeStatestoreRunIndexEntries(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "run_index_entries", "Entries in the off-heap RunIndex, tagged by state", "", opts)
 }

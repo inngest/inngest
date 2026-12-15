@@ -68,8 +68,8 @@ func TestNewTableOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)
 	}
-	if tbl.budget != DefaultOverlayBytes || tbl.batchBytes != DefaultApplyBatchBytes {
-		t.Fatalf("defaults are %d and %d", tbl.budget, tbl.batchBytes)
+	if tbl.OverlayBudget() != DefaultOverlayBytes || tbl.batchBytes != DefaultApplyBatchBytes {
+		t.Fatalf("defaults are %d and %d", tbl.OverlayBudget(), tbl.batchBytes)
 	}
 }
 
@@ -995,7 +995,7 @@ func TestSweepErrors(t *testing.T) {
 	log.stalled = false
 
 	// the overlay has room for 2 of the 8 deletes.
-	fill := tbl.budget - tbl.OverlayBytes() - 2*recCost
+	fill := tbl.OverlayBudget() - tbl.OverlayBytes() - 2*recCost
 	tbl.used.Add(fill)
 	_, n, err = tbl.Sweep(bg, nil, 100)
 	if !errors.Is(err, kvstore.ErrOverlayFull) || n != 2 {

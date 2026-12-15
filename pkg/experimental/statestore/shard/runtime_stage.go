@@ -78,14 +78,21 @@ func (r *Runtime) CheckWriteAdmission() error {
 }
 
 // Stage assigns the WAL record an LSN before the caller adds it to the
-// overlay.  the caller holds the engine ordering lock across both operations
+// overlay.  the caller owns the engine ordering lock across both operations
 // so replay sees the same order.
 func (r *Runtime) Stage(payload []byte) (Staged, error) {
-	return r.StageWithHook(payload, nil)
+	return r.stageWithHook(payload, nil, true)
+}
+
+// StageBypassAdmission is like Stage but skips CheckWriteAdmission. It is
+// reserved for internal maintenance or cleanup writes that must proceed even
+// when client write admission is shedding load.
+func (r *Runtime) StageBypassAdmission(payload []byte) (Staged, error) {
+	return r.stageWithHook(payload, nil, false)
 }
 
 // StageWithHook assigns the WAL record an LSN and invokes onStaged(id) while
-// still holding stageMu.RLock().  Because Fence, AppendTermBarrier, Truncate,
+// with stageMu still read-locked.  Because Fence, AppendTermBarrier, Truncate,
 // AppendShardReset, and RollbackOverlayOrCatchup all acquire stageMu.Lock(),
 // none of them can observe or advance past the newly appended LSN until
 // onStaged has registered it in engine staging and per-key serialization state.
@@ -93,13 +100,21 @@ func (r *Runtime) Stage(payload []byte) (Staged, error) {
 // change it after the call.  Finish sends that buffer to replication without a
 // copy.
 func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
+	return r.stageWithHook(payload, onStaged, true)
+}
+
+// StageWithHookBypassAdmission is like StageWithHook but skips
+// CheckWriteAdmission for internal maintenance or cleanup writes that must
+// proceed even when client write admission is shedding load.
+func (r *Runtime) StageWithHookBypassAdmission(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
+	return r.stageWithHook(payload, onStaged, false)
+}
+
+func (r *Runtime) stageWithHook(payload []byte, onStaged func(id RecordID) error, checkAdmission bool) (Staged, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return Staged{}, ErrClosed
 	}
 	if err := r.UnhealthyError(); err != nil {
-		return Staged{}, err
-	}
-	if err := r.CheckWriteAdmission(); err != nil {
 		return Staged{}, err
 	}
 
@@ -129,6 +144,15 @@ func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error
 	if err := r.UnhealthyError(); err != nil {
 		r.stageMu.RUnlock()
 		return Staged{}, err
+	}
+	// Check write admission only after confirming primary ownership, fence
+	// state, and health under stageMu.RLock so demoted or fenced shards never
+	// mask ErrNotPrimary/ErrFenced behind OverloadDiskFull.
+	if checkAdmission {
+		if err := r.CheckWriteAdmission(); err != nil {
+			r.stageMu.RUnlock()
+			return Staged{}, err
+		}
 	}
 
 	gen := r.stageGen.Load()
@@ -472,7 +496,7 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 func (r *Runtime) finishCommitPrimary(s Staged) error {
 	sim.BuggifyYield("shard.finish.before_commit")
 
-	// hold stageMu across the check and commit.  otherwise an old Finish can
+	// lock stageMu across the check and commit.  otherwise an old Finish can
 	// commit a replacement record at the same LSN after truncation.
 	if err := r.advanceCommitGuarded(s.ID.LSN, true, true, s.ID.StageGen, s.ID.Term); err != nil {
 		return err
@@ -834,7 +858,7 @@ func (r *Runtime) canBackgroundApply() bool {
 }
 
 // SetCommittedLSN publishes a commit without waiting for engine writes.  the
-// replicator holds its lock until this call returns.
+// replicator owns its lock until this call returns.
 func (r *Runtime) SetCommittedLSN(lsn uint64) {
 	if lsn == 0 || r.closed.Load() || r.closing.Load() {
 		return

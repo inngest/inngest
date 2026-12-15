@@ -312,7 +312,7 @@ func nodeCommand() *cli.Command {
 			&cli.Int64Flag{
 				Name:    "node-staging-budget-bytes",
 				Sources: env("NODE_STAGING_BUDGET_BYTES"),
-				Usage:   "Node-wide WAL staging budget in bytes accounted in node memory planning (0 auto-derives).",
+				Usage:   "Node-wide WAL staging/overlay budget in bytes dynamically divided across mounted shards (0 auto-derives).",
 			},
 			&cli.Int64Flag{
 				Name:    "wal-max-pending-bytes",
@@ -332,7 +332,7 @@ func nodeCommand() *cli.Command {
 			&cli.IntFlag{
 				Name:    "disk-reject-used-pct",
 				Sources: env("DISK_REJECT_USED_PCT"),
-				Usage:   "Disk usage percentage [1..99] at which primary writes reject with OverloadDiskFull (0 defaults to 90).",
+				Usage:   "Disk usage percentage [2..99] at which primary writes reject with OverloadDiskFull (0 defaults to 90).",
 			},
 			&cli.IntFlag{
 				Name:    "disk-recover-used-pct",

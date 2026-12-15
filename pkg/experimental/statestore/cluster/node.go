@@ -211,18 +211,24 @@ type NodeConfig struct {
 	// refreshes NodeWALCoordinator's lock-free disk-space snapshot. Zero
 	// defaults to DefaultDiskProbeInterval (500ms).
 	DiskProbeInterval time.Duration
+	// DataDirDiskSpaceFn optionally overrides probing free/total disk space
+	// for DataDir (used by tests to simulate independent WAL and DataDir
+	// volumes). When nil, production probing uses diskSpaceForPath(DataDir)
+	// whenever DataDir may reside on a separate mount from the shared WAL.
+	DataDirDiskSpaceFn func() (freeBytes, totalBytes uint64, ok bool)
 
 	// Node-wide memory planning and dynamic per-shard cap rebalancing budgets.
 	// Zero leaves each dimension unconfigured on direct NodeConfig.
-	// NodeRunArenaBudgetBytes, NodeQueueArenaBudgetBytes, and
-	// NodeTailBudgetBytes drive live per-shard cap rebalancing on mount/unmount;
-	// NodeStagingBudgetBytes is reserved against Go heap for startup memory-fit
-	// validation.
-	NodeMemoryTotalBytes      int64
-	NodeRunArenaBudgetBytes   int64
-	NodeQueueArenaBudgetBytes int64
-	NodeTailBudgetBytes       int64
-	NodeStagingBudgetBytes    int64
+	// NodeRunArenaBudgetBytes, NodeQueueArenaBudgetBytes,
+	// NodeQueueFinalizeBudgetBytes, NodeTailBudgetBytes, and
+	// NodeStagingBudgetBytes drive live per-shard cap rebalancing on
+	// mount/unmount.
+	NodeMemoryTotalBytes         int64
+	NodeRunArenaBudgetBytes      int64
+	NodeQueueArenaBudgetBytes    int64
+	NodeQueueFinalizeBudgetBytes int64
+	NodeTailBudgetBytes          int64
+	NodeStagingBudgetBytes       int64
 	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
 	// before it needs catchup, or reports Stuck while in InSync.  a follower
 	// outside InSync needs catchup at this limit also when it has not heard
@@ -296,8 +302,8 @@ type NodeConfig struct {
 	QueueUseMemColdIndex        bool
 	QueueColdIndexMemTableBytes int
 	QueuePebbleFS               vfs.FS
-	QueueOverlayBytes         int64
-	QueueOverlayPressureBytes int64
+	QueueOverlayBytes           int64
+	QueueOverlayPressureBytes   int64
 	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
 	// arena in bytes (0 = default/unbounded on direct NodeConfig unless
 	// NodeQueueArenaBudgetBytes > 0; < 0 = explicit unlimited).
@@ -445,6 +451,9 @@ func (c NodeConfig) validateBudgetAndAdmissionConfig() error {
 	if c.NodeQueueArenaBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
 	}
+	if c.NodeQueueFinalizeBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.NodeQueueFinalizeBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueFinalizeBudgetBytes, statestore.ErrInvalidArg)
+	}
 	if c.NodeTailBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.NodeTailBudgetBytes must be >= 0 (got %d): %w", c.NodeTailBudgetBytes, statestore.ErrInvalidArg)
 	}
@@ -554,10 +563,10 @@ type contextReclaimableStore interface {
 }
 
 var (
-	_ contextReclaimableStore = (*KVShard)(nil)
-	_ contextReclaimableStore = (*IdemStore)(nil)
-	_ contextReclaimableStore = (*engine.Engine)(nil)
-	_ healthCheckStore        = (*engine.Engine)(nil)
+	_ contextReclaimableStore  = (*KVShard)(nil)
+	_ contextReclaimableStore  = (*IdemStore)(nil)
+	_ contextReclaimableStore  = (*engine.Engine)(nil)
+	_ healthCheckStore         = (*engine.Engine)(nil)
 	_ contextFlushPendingStore = (*engine.Engine)(nil)
 )
 
@@ -764,7 +773,7 @@ type Node struct {
 	tombstoneExhaustedTotal atomic.Uint64
 	lastTombstoneErr        atomic.Pointer[string]
 
-	// idemReemitPending holds the Idem shards that got a new primary or term
+	// idemReemitPending contains the Idem shards that got a new primary or term
 	// since idemRecoveryReemitLoop last ran.  advanceTable adds to it and must
 	// not take n.mu, because ReconcileTable calls it with n.mu locked.
 	idemReemitMu      sync.Mutex
@@ -1049,7 +1058,7 @@ func (n *Node) IdemStore(shardID uint32) *IdemStore {
 }
 
 // startBGGoroutine registers and launches a tracked background goroutine while
-// holding n.mu so Close cannot race n.bgWG.Wait with concurrent n.bgWG.Add calls.
+// owning n.mu so Close cannot race n.bgWG.Wait with concurrent n.bgWG.Add calls.
 func (n *Node) startBGGoroutine(fn func()) bool {
 	n.mu.Lock()
 	if n.closed {
@@ -1127,12 +1136,34 @@ func (n *Node) Start(ctx context.Context) error {
 		return ErrReplicaClosed
 	}
 	if n.walCoord != nil && n.cfg.diskAdmissionEnabled() {
-		n.walCoord.RefreshDiskSpace()
+		n.refreshDiskSpace()
 		if !n.startBGGoroutine(func() { n.diskProbeLoop(n.nodeCtx) }) {
 			return ErrReplicaClosed
 		}
 	}
 	return nil
+}
+
+// refreshDiskSpace probes the shared WAL filesystem and, when DataDir may
+// reside on a separate volume (or a test probe hook is injected), also probes
+// DataDir so NodeWALCoordinator tracks the most-constrained volume across both
+// mounts.
+func (n *Node) refreshDiskSpace() {
+	if n.walCoord == nil {
+		return
+	}
+	n.walCoord.RefreshDiskSpace()
+	if n.cfg.DataDirDiskSpaceFn != nil {
+		if free, total, ok := n.cfg.DataDirDiskSpaceFn(); ok && total > 0 {
+			n.walCoord.UpdateDataDiskSpace(free, total)
+		}
+		return
+	}
+	if n.cfg.DataDir != "" && (n.cfg.WALDir != "" || n.cfg.WALFS != nil) {
+		if free, total := diskSpaceForPath(n.cfg.DataDir); total > 0 {
+			n.walCoord.UpdateDataDiskSpace(free, total)
+		}
+	}
 }
 
 // diskProbeLoop periodically refreshes NodeWALCoordinator's lock-free
@@ -1178,7 +1209,7 @@ func (n *Node) diskProbeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tickCh:
-			n.walCoord.RefreshDiskSpace()
+			n.refreshDiskSpace()
 			scheduleNext()
 		}
 	}
@@ -2256,9 +2287,8 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 
 	var diskFree, diskTotal uint64
 	if n.walCoord != nil && n.cfg.diskAdmissionEnabled() {
-		if free, total, _, ok := n.walCoord.RefreshDiskSpace(); ok {
-			diskFree, diskTotal = free, total
-		}
+		n.refreshDiskSpace()
+		diskFree, diskTotal, _ = n.walCoord.DiskSpaceSnapshot()
 	}
 	if diskFree == 0 && diskTotal == 0 && n.cfg.DataDir != "" {
 		diskFree, diskTotal = diskSpaceForPath(n.cfg.DataDir)
@@ -2492,7 +2522,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 
 // ReconcileTable mounts newly assigned shard replicas, updates existing
 // replicas (handling leadership promotion, demotion, ISR changes, and RF=1
-// auto-sync WAL), starts background 3-phase catchup for out-of-sync followers,
+// auto-sync WAL), starts background catchup for out-of-sync followers,
 // and unmounts replicas removed from tbl.
 func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	return n.reconcileTable(ctx, tbl, true)
@@ -2793,14 +2823,17 @@ func (n *Node) validatePebbleIdemShardMount(sr ShardRow, targetIdemCount int) er
 }
 
 // rebalancePerShardMemoryCaps dynamically adjusts mounted Run arena, Queue
-// arena, Queue ReadyHub, and replication Tail caps whenever shards mount or
-// unmount and node-level budgets are configured.
+// arena, Queue finalize pool, Queue ReadyHub, replication Tail, and WAL
+// staging/overlay caps whenever shards mount or unmount and node-level budgets
+// are configured.
 func (n *Node) rebalancePerShardMemoryCaps() {
 	hasRunBudget := n.cfg.NodeRunArenaBudgetBytes > 0
 	hasQueueBudget := n.cfg.NodeQueueArenaBudgetBytes > 0 && n.cfg.QueueArenaMaxBytes >= 0
+	hasFinalizeBudget := n.cfg.NodeQueueFinalizeBudgetBytes > 0 && n.cfg.QueueFinalizePoolMaxBytes >= 0
 	hasTailBudget := n.cfg.NodeTailBudgetBytes > 0
+	hasStagingBudget := n.cfg.NodeStagingBudgetBytes > 0
 	hasReadyHubBudget := n.cfg.QueueReadyHubMaxEntries > 0
-	if !hasRunBudget && !hasQueueBudget && !hasTailBudget && !hasReadyHubBudget {
+	if !hasRunBudget && !hasQueueBudget && !hasFinalizeBudget && !hasTailBudget && !hasStagingBudget && !hasReadyHubBudget {
 		return
 	}
 
@@ -2813,6 +2846,8 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		runCount, queueCount, kvCount, idemCount int
 		runEngines                               []*engine.Engine
 		queueShards                              []*QueueShard
+		kvShards                                 []*KVShard
+		idemStores                               []*IdemStore
 		replicas                                 []*Replica
 	)
 	for _, ms := range n.replicas {
@@ -2833,10 +2868,12 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		case ShardKindKV:
 			if ms.kv != nil {
 				kvCount++
+				kvShards = append(kvShards, ms.kv)
 			}
 		case ShardKindIdem:
 			if ms.idem != nil {
 				idemCount++
+				idemStores = append(idemStores, ms.idem)
 			}
 		}
 		if ms.replica != nil {
@@ -2858,21 +2895,35 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	if perShardMaxQueue <= 0 {
 		perShardMaxQueue = DefaultPerShardMaxQueueArenaBytes
 	}
+	perShardMaxFinalize := n.cfg.QueueFinalizePoolMaxBytes
+	if perShardMaxFinalize <= 0 {
+		perShardMaxFinalize = DefaultQueueFinalizePoolPerShardBytes
+	}
 
-	var runBudget, queueBudget, tailBudget int64
+	var runBudget, queueBudget, finalizeBudget, tailBudget, stagingBudget int64
 	if hasRunBudget {
 		runBudget = n.cfg.NodeRunArenaBudgetBytes
 	}
 	if hasQueueBudget {
 		queueBudget = n.cfg.NodeQueueArenaBudgetBytes
 	}
+	if hasFinalizeBudget {
+		finalizeBudget = n.cfg.NodeQueueFinalizeBudgetBytes
+	}
 	if hasTailBudget {
 		tailBudget = n.cfg.NodeTailBudgetBytes
+	}
+	if hasStagingBudget {
+		stagingBudget = n.cfg.NodeStagingBudgetBytes
 	}
 	perShardRun, perShardQueue, perShardTail := DerivePerShardMemoryCaps(
 		runBudget, queueBudget, tailBudget,
 		perShardMaxRun, perShardMaxQueue,
 		runCount, queueCount, totalShards,
+	)
+	perShardFinalize, perShardStaging := DerivePerShardFinalizeAndStagingCaps(
+		finalizeBudget, stagingBudget, perShardMaxFinalize,
+		queueCount, totalShards,
 	)
 
 	if hasRunBudget && perShardRun > 0 {
@@ -2886,11 +2937,17 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 			qs.SetArenaMaxBytes(perShardQueue)
 		}
 	}
+	if hasFinalizeBudget && perShardFinalize > 0 {
+		for _, qs := range queueShards {
+			qs.SetFinalizePoolMaxBytes(perShardFinalize)
+		}
+	}
 	if hasReadyHubBudget && queueCount > 0 {
 		perShardEntries := max(1, n.cfg.QueueReadyHubMaxEntries/queueCount)
 		perScopeEntries := n.cfg.QueueReadyHubMaxEntriesPerScope
-		if perScopeEntries > perShardEntries {
-			perScopeEntries = perShardEntries
+		if perScopeEntries > 0 {
+			scaledScope := int(max(int64(1), (int64(perShardEntries)*int64(perScopeEntries))/int64(n.cfg.QueueReadyHubMaxEntries)))
+			perScopeEntries = min(perScopeEntries, min(perShardEntries, scaledScope))
 		}
 		for _, qs := range queueShards {
 			if hub := qs.ReadyHub(); hub != nil {
@@ -2901,6 +2958,20 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	if hasTailBudget && perShardTail > 0 {
 		for _, rep := range replicas {
 			rep.SetTailMaxBytes(perShardTail)
+		}
+	}
+	if hasStagingBudget && perShardStaging > 0 {
+		for _, eng := range runEngines {
+			eng.SetMaxFollowerStagingBytes(perShardStaging)
+		}
+		for _, qs := range queueShards {
+			qs.SetMaxOverlayBytes(perShardStaging)
+		}
+		for _, kv := range kvShards {
+			kv.SetMaxOverlayBytes(perShardStaging)
+		}
+		for _, idem := range idemStores {
+			idem.SetMaxStagingBytes(perShardStaging)
 		}
 	}
 }

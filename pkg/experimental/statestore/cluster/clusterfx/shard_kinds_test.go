@@ -40,15 +40,20 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.KVCacheBytes = 128 << 20
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
+	// Auto-sized KVCacheBytes == 0 covers 24 replicas (1216 MiB), whereas an
+	// explicit 1 GiB cache is rejected (24*2*20 MiB + 256 MiB = 1216 MiB > 1 GiB).
 	cfg.KVCacheBytes = 0
 	cfg.KVShardCount = 24
-	// 24 replicas on 1 node require 24*2*20 MiB + 256 MiB = 1216 MiB > default 1 GiB.
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, int64(1216<<20), cfg.withDefaults().KVCacheBytes)
+
+	cfg.KVCacheBytes = cluster.DefaultKVCacheBytes
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
 	cfg.KVCacheBytes = 2 << 30
 	require.NoError(t, cfg.Validate())
 
-	cfg.KVCacheBytes = 0
+	cfg.KVCacheBytes = cluster.DefaultKVCacheBytes
 	cfg.BootstrapExpect = 3
 	cfg.Join = []string{"127.0.0.1:9001"}
 	cfg.ReplicationFactor = 2

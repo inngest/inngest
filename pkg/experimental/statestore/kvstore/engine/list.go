@@ -165,7 +165,7 @@ func (t *Table) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {
 		}
 		n++
 
-		if err := t.stageBatchAndWait(ctx, st, muts[:n]); err != nil {
+		if err := t.stageBatchAndWait(ctx, st, muts[:n], false); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -249,7 +249,7 @@ func (t *Table) PeekRangeBoundedWithMeta(ctx context.Context, k kvstore.Key, lim
 		}
 
 		// copy staged mutations under the stripe lock so the engine scan runs
-		// without holding the lock and never touches a released overlay rec.
+		// without taking the lock and never touches a released overlay rec.
 		rLSN := r.lsn
 		meta := r.meta
 		snap := snapshotOverlayLocked(r, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
@@ -745,7 +745,7 @@ func (t *Table) Remove(ctx context.Context, req kvstore.RemoveReq) error {
 				},
 			}
 		}
-		return t.stageBatchAndWait(ctx, st, muts)
+		return t.stageBatchAndWait(ctx, st, muts, true)
 	}
 }
 
@@ -780,7 +780,7 @@ func (t *Table) Clear(ctx context.Context, k kvstore.Key) error {
 			{Op: OpDeleteListItems, Key: k},
 			{Op: OpDelete, Key: k},
 		}
-		return t.stageBatchAndWait(ctx, st, muts[:])
+		return t.stageBatchAndWait(ctx, st, muts[:], true)
 	}
 }
 

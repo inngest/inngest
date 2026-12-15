@@ -444,9 +444,9 @@ func (c Config) Validate() error {
 	}
 	if c.ShardKinds.Accepts(cluster.ShardKindIdem) && (c.IdemShardCount > 0 || c.IdemPebbleCacheBytes > 0) {
 		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
-		idemCacheBytes := c.IdemPebbleCacheBytes
-		if idemCacheBytes == 0 {
-			idemCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		idemCacheBytes, err := c.resolvedIdemPebbleCacheBytes()
+		if err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
 		}
 		if err := cluster.ValidateIdemPebbleCacheBudget(
 			idemCacheBytes,
@@ -522,9 +522,9 @@ func (c Config) Validate() error {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvReplicas > 0 || queueReplicas > 0 {
-		cacheBytes := c.KVCacheBytes
-		if cacheBytes == 0 {
-			cacheBytes = cluster.DefaultKVCacheBytes
+		cacheBytes, err := c.resolvedKVCacheBytes()
+		if err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
 		}
 		kvMemTableBytes := c.KVMemTableBytes
 		if kvMemTableBytes == 0 {
@@ -721,19 +721,94 @@ func (c Config) estimateQueueReplicasPerNode() int {
 	return c.estimateReplicasPerNode(c.QueueShardCount)
 }
 
-func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
-	var runReplicas, queueReplicas, kvReplicas, idemReplicas int
-	if c.ShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		runReplicas = c.estimateRunReplicasPerNode()
-	}
-	if c.QueueShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
-		queueReplicas = c.estimateReplicasPerNode(c.QueueShardCount)
-	}
-	if c.KVShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindKV) {
-		kvReplicas = c.estimateKVReplicasPerNode()
+func (c Config) isJoiningUnknownClusterSize() bool {
+	return (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0
+}
+
+func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
+	if c.IdemPebbleCacheBytes > 0 {
+		return c.IdemPebbleCacheBytes, nil
 	}
 	if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
-		idemReplicas = c.estimateReplicasPerNode(c.IdemShardCount)
+		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
+		req, err := cluster.RequiredIdemPebbleCacheBytes(
+			cluster.DefaultMinIdemBlockCacheBytes,
+			idemReplicas,
+			cluster.DefaultIdemPebbleMemTableBytes,
+		)
+		if err != nil {
+			return 0, err
+		}
+		return max(cluster.DefaultIdemPebbleCacheBytes, req), nil
+	}
+	return cluster.DefaultIdemPebbleCacheBytes, nil
+}
+
+func (c Config) resolvedKVCacheBytes() (int64, error) {
+	if c.KVCacheBytes > 0 {
+		return c.KVCacheBytes, nil
+	}
+	var kvReplicas, queueReplicas int
+	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+		kvReplicas = c.estimateKVReplicasPerNode()
+	}
+	if c.QueueShardCount > 0 && !c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		queueReplicas = c.estimateQueueReplicasPerNode()
+	}
+	if kvReplicas == 0 && queueReplicas == 0 {
+		return cluster.DefaultKVCacheBytes, nil
+	}
+	kvMemTableBytes := c.KVMemTableBytes
+	if kvMemTableBytes == 0 {
+		kvMemTableBytes = cluster.DefaultKVMemTableBytes
+	}
+	queueMemTableBytes := c.QueueColdIndexMemTableBytes
+	if queueMemTableBytes == 0 {
+		queueMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
+	}
+	req, err := cluster.RequiredSharedPebbleCacheBytes(
+		cluster.DefaultMinKVBlockCacheBytes,
+		kvReplicas,
+		int64(kvMemTableBytes),
+		queueReplicas,
+		int64(queueMemTableBytes),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return max(cluster.DefaultKVCacheBytes, req), nil
+}
+
+func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
+	isJoiningUnknown := c.isJoiningUnknownClusterSize()
+
+	var runReplicas, queueReplicas, kvReplicas, idemReplicas int
+	if isJoiningUnknown {
+		if c.ShardKinds.Accepts(cluster.ShardKindRun) {
+			runReplicas = 1
+		}
+		if c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+			queueReplicas = 1
+		}
+		if c.ShardKinds.Accepts(cluster.ShardKindKV) {
+			kvReplicas = 1
+		}
+		if c.ShardKinds.Accepts(cluster.ShardKindIdem) {
+			idemReplicas = 1
+		}
+	} else {
+		if c.ShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+			runReplicas = c.estimateRunReplicasPerNode()
+		}
+		if c.QueueShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+			queueReplicas = c.estimateReplicasPerNode(c.QueueShardCount)
+		}
+		if c.KVShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+			kvReplicas = c.estimateKVReplicasPerNode()
+		}
+		if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
+			idemReplicas = c.estimateReplicasPerNode(c.IdemShardCount)
+		}
 	}
 
 	var kvPebbleReplicas, queuePebbleReplicas int
@@ -747,18 +822,20 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 	var kvCacheBytes int64
 	if kvPebbleReplicas > 0 || queuePebbleReplicas > 0 ||
 		(!c.hasBootstrapShards() && ((!c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)) || (!c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)))) {
-		kvCacheBytes = c.KVCacheBytes
-		if kvCacheBytes == 0 {
-			kvCacheBytes = cluster.DefaultKVCacheBytes
+		resolved, err := c.resolvedKVCacheBytes()
+		if err != nil {
+			return cluster.NodeMemoryPlan{}, 0, err
 		}
+		kvCacheBytes = resolved
 	}
 
 	var idemCacheBytes int64
 	if idemReplicas > 0 || (!c.hasBootstrapShards() && c.ShardKinds.Accepts(cluster.ShardKindIdem)) {
-		idemCacheBytes = c.IdemPebbleCacheBytes
-		if idemCacheBytes == 0 {
-			idemCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		resolved, err := c.resolvedIdemPebbleCacheBytes()
+		if err != nil {
+			return cluster.NodeMemoryPlan{}, 0, err
 		}
+		idemCacheBytes = resolved
 	}
 
 	walMaxPending := c.WALMaxPendingBytes
@@ -788,6 +865,7 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		WALMaxPendingBytes:         walMaxPending,
 		PerShardMaxRunArenaBytes:   int64(c.RunArenaBytes),
 		PerShardMaxQueueArenaBytes: perShardMaxQueue,
+		UnknownReplicaCounts:       isJoiningUnknown,
 	}
 
 	if !c.ShardKinds.Accepts(cluster.ShardKindRun) {
@@ -801,22 +879,50 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 	}
 
 	// Auto-derive RunIndexBudgetBytes when not explicitly configured, clamping
-	// to remaining off-heap/total headroom (down to MinAutoRunIndexBudgetBytes)
-	// so default 4-engine configs fit cleanly while truly undersized RAM still
-	// fails validation.
+	// to remaining off-heap/total headroom (down to MinAutoRunIndexBudgetBytes
+	// or initial RunIndex layout needs) so default 4-engine configs fit cleanly
+	// while truly undersized RAM still fails validation.
 	basePlan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
 	if err != nil {
 		return cluster.NodeMemoryPlan{}, 0, err
 	}
-	var autoRunIdx int64
-	if c.NodeMemoryTotalBytes == 0 {
-		autoRunIdx = cluster.DefaultAutoRunIndexBudgetBytes()
-	} else {
-		autoRunIdx = (basePlan.NodeTotalBytes/100)*40 + ((basePlan.NodeTotalBytes%100)*40)/100
-		if autoRunIdx < cluster.MinAutoRunIndexBudgetBytes {
-			autoRunIdx = cluster.MinAutoRunIndexBudgetBytes
+	minRequiredRunIdx := cluster.MinAutoRunIndexBudgetBytes
+	if runReplicas > 0 {
+		opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
+		opts = append(opts, c.EngineOpts...)
+		opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(cluster.MinAutoRunIndexBudgetBytes)))
+		if c.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+		}
+		if c.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+		}
+		if c.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+		}
+		maxRuns, initialRuns, numSprigs, _ := engine.ResolveRunIndexSizing(opts...)
+		if perReplica, estErr := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); estErr == nil && perReplica > 0 {
+			if int64(runReplicas) <= math.MaxInt64/perReplica {
+				initTotal := perReplica * int64(runReplicas)
+				// Match ValidateRunIndexBudgetWithInitial's 85% soft watermark.
+				need := ceilPercentInverse(initTotal, 85)
+				if need > minRequiredRunIdx {
+					minRequiredRunIdx = need
+				}
+			}
 		}
 	}
+
+	var defaultAutoRunIdx int64
+	if c.NodeMemoryTotalBytes == 0 {
+		defaultAutoRunIdx = cluster.DefaultAutoRunIndexBudgetBytes()
+	} else {
+		defaultAutoRunIdx = (basePlan.NodeTotalBytes/100)*40 + ((basePlan.NodeTotalBytes%100)*40)/100
+		if defaultAutoRunIdx < cluster.MinAutoRunIndexBudgetBytes {
+			defaultAutoRunIdx = cluster.MinAutoRunIndexBudgetBytes
+		}
+	}
+	autoRunIdx := defaultAutoRunIdx
 	if basePlan.NodeTotalBytes > 0 {
 		maxOffHeap := (basePlan.NodeTotalBytes/100)*65 + ((basePlan.NodeTotalBytes%100)*65)/100
 		maxTotal := (basePlan.NodeTotalBytes/100)*90 + ((basePlan.NodeTotalBytes%100)*90)/100
@@ -828,8 +934,23 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		minAvailForGo := max(cluster.MinGoMemLimitBytes, ceilPercentInverse(basePlan.GoHeapReservedBytes, 85))
 		goLimitRoom := (basePlan.NodeTotalBytes - basePlan.OffHeapReservedBytes) - minAvailForGo
 		room = min(room, goLimitRoom)
-		if autoRunIdx > room {
-			autoRunIdx = room
+		if room >= minRequiredRunIdx {
+			if autoRunIdx > room {
+				autoRunIdx = room
+			}
+		} else {
+			// Dense multi-engine nodes (e.g. 256x4 on 64 GiB) where Pebble
+			// caches + default auto arenas filled 65% still need a healthy
+			// RunIndex reservation; PlanNodeMemoryBudget will proportionally
+			// scale the auto-derived off-heap arenas to accommodate it and
+			// reject startup if any per-shard floor is breached.
+			fivePct := (basePlan.NodeTotalBytes/100)*5 + ((basePlan.NodeTotalBytes%100)*5)/100
+			target := max(minRequiredRunIdx, min(defaultAutoRunIdx, fivePct))
+			budgetCfg.RunIndexBudgetBytes = target
+			if plan, planErr := cluster.PlanNodeMemoryBudget(budgetCfg); planErr == nil {
+				return plan, target, nil
+			}
+			autoRunIdx = minRequiredRunIdx
 		}
 		if autoRunIdx < cluster.MinAutoRunIndexBudgetBytes {
 			autoRunIdx = cluster.MinAutoRunIndexBudgetBytes
@@ -896,10 +1017,18 @@ func (c Config) withDefaults() Config {
 		c.DrainTimeout = defaultDrainTimeout
 	}
 	if c.IdemPebbleCacheBytes == 0 {
-		c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		if resolved, err := c.resolvedIdemPebbleCacheBytes(); err == nil && resolved > 0 {
+			c.IdemPebbleCacheBytes = resolved
+		} else {
+			c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+		}
 	}
 	if c.KVCacheBytes == 0 {
-		c.KVCacheBytes = cluster.DefaultKVCacheBytes
+		if resolved, err := c.resolvedKVCacheBytes(); err == nil && resolved > 0 {
+			c.KVCacheBytes = resolved
+		} else {
+			c.KVCacheBytes = cluster.DefaultKVCacheBytes
+		}
 	}
 	if c.KVMemTableBytes == 0 {
 		c.KVMemTableBytes = cluster.DefaultKVMemTableBytes
@@ -1346,6 +1475,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if nodeQueueArenaBudget == 0 && cfg.QueueArenaMaxBytes >= 0 {
 		nodeQueueArenaBudget = memPlan.NodeQueueArenaBudgetBytes
 	}
+	nodeQueueFinalizeBudget := memPlan.NodeQueueFinalizeBudgetBytes
 	nodeTailBudget := cfg.NodeTailBudgetBytes
 	if nodeTailBudget == 0 {
 		nodeTailBudget = memPlan.NodeTailBudgetBytes
@@ -1375,6 +1505,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		NodeMemoryTotalBytes:            cfg.NodeMemoryTotalBytes,
 		NodeRunArenaBudgetBytes:         nodeRunArenaBudget,
 		NodeQueueArenaBudgetBytes:       nodeQueueArenaBudget,
+		NodeQueueFinalizeBudgetBytes:    nodeQueueFinalizeBudget,
 		NodeTailBudgetBytes:             nodeTailBudget,
 		NodeStagingBudgetBytes:          nodeStagingBudget,
 		StuckFenceEscalateBytes:         cfg.StuckFenceEscalateBytes,

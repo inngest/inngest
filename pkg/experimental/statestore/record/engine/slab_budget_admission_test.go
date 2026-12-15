@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
 
-func TestStage6SlabSetMaxActiveBytes(t *testing.T) {
+func TestSlabSetMaxActiveBytes(t *testing.T) {
 	sa, err := NewSlabAllocatorWithConfig(SlabConfig{
 		ArenaBytes: 32 << 20, // 8 slabs
 	})
@@ -98,9 +99,240 @@ func TestStage6SlabSetMaxActiveBytes(t *testing.T) {
 	_ = sa.Free(h0)
 	_ = sa.Free(h1)
 	_ = sa.Free(h2)
+	sa.DrainLocalCaches()
+
+	// shrinking active slabs to 16 MiB (4 slabs)
+	// must auto-scale MaxOverflowBytes to activeBytes/2 = 8 MiB (2 slabs) and
+	// actually reject Class 4 (1 MiB) and Class 5 (4 MiB) allocations beyond
+	// 2 overflow slabs even while activeSlabs (2) < maxActiveSlabs (4).
+	sa.SetMaxActiveBytes(16 << 20)
+	if got := sa.MaxOverflowBytes(); got != 8<<20 {
+		t.Fatalf("4-slab auto MaxOverflowBytes = %d, want %d", got, 8<<20)
+	}
+	var ovHandles []SlabHandle
+	for i := 0; i < 4; i++ {
+		h, _, err := sa.AllocClass(4) // 4 x 1 MiB = 1 overflow slab
+		if err != nil {
+			t.Fatalf("AllocClass(4) #%d within 8 MiB overflow cap: %v", i, err)
+		}
+		ovHandles = append(ovHandles, h)
+	}
+	hOv5, _, err := sa.AllocClass(5) // 1 x 4 MiB = 2nd overflow slab (8 MiB == cap)
+	if err != nil {
+		t.Fatalf("AllocClass(5) #1 within 8 MiB overflow cap: %v", err)
+	}
+	ovHandles = append(ovHandles, hOv5)
+
+	if _, _, err := sa.AllocClass(4); !errors.Is(err, ErrOutOfMemory) {
+		t.Fatalf("AllocClass(4) above shrunk 8 MiB overflow cap = %v, want ErrOutOfMemory", err)
+	}
+	if _, _, err := sa.AllocClass(5); !errors.Is(err, ErrOutOfMemory) {
+		t.Fatalf("AllocClass(5) above shrunk 8 MiB overflow cap = %v, want ErrOutOfMemory", err)
+	}
+	// Non-overflow class still succeeds (activeSlabs=2 -> 3 < maxActiveSlabs=4).
+	hSmall, _, err := sa.AllocClass(0)
+	if err != nil {
+		t.Fatalf("AllocClass(0) while overflow capped at 8 MiB: %v", err)
+	}
+	// AllocForce bypasses BOTH maxOverflowBytes and maxActiveSlabs and reports OverLimitBytes().
+	hForceOv, _, err := sa.AllocClassForce(5) // activeSlabs=4 == maxActiveSlabs, overflowSlabs=3 > 2
+	if err != nil {
+		t.Fatalf("AllocClassForce(5) over overflow cap: %v", err)
+	}
+	if got := sa.OverLimitBytes(); got != 0 {
+		t.Fatalf("OverLimitBytes at exact maxActiveSlabs = %d, want 0", got)
+	}
+	hForceOver, _, err := sa.AllocForce(64 << 10) // activeSlabs=5 > maxActiveSlabs=4
+	if err != nil {
+		t.Fatalf("AllocForce(64 KiB) over maxActiveSlabs: %v", err)
+	}
+	if got := sa.OverLimitBytes(); got != SlabSize {
+		t.Fatalf("OverLimitBytes with 1 slab over cap = %d, want %d", got, SlabSize)
+	}
+
+	_ = sa.Free(hSmall)
+	_ = sa.Free(hForceOv)
+	_ = sa.Free(hForceOver)
+	for _, h := range ovHandles {
+		_ = sa.Free(h)
+	}
+	sa.DrainLocalCaches()
+	if got := sa.OverLimitBytes(); got != 0 {
+		t.Fatalf("OverLimitBytes after freeing all chunks = %d, want 0", got)
+	}
 }
 
-func TestStage6TinyLimitAndDynamicShrink(t *testing.T) {
+func TestResetInMemoryPreservesMaxActiveArenaBytes(t *testing.T) {
+	ctx := context.Background()
+	rng := sim.NewRand(607)
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	walFS, coldFS := newTieredSimFS(rng)
+
+	eng, err := New(
+		WithClock(clk),
+		WithShardID(11),
+		WithArenaBytes(64<<20),
+		WithMaxRuns(512),
+		WithKeyTTL(24*time.Hour),
+		WithWALStore(walFS),
+		WithColdStore(coldFS, cold.WithSyncIO(true)),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	const wantArenaCap = int64(32 << 20)
+	const wantStagingCap = int64(8 << 20)
+	eng.SetMaxActiveArenaBytes(wantArenaCap)
+	eng.SetMaxFollowerStagingBytes(wantStagingCap)
+	if got := eng.MaxActiveArenaBytes(); got != wantArenaCap {
+		t.Fatalf("MaxActiveArenaBytes = %d, want %d", got, wantArenaCap)
+	}
+	if got := eng.MaxFollowerStagingBytes(); got != wantStagingCap {
+		t.Fatalf("MaxFollowerStagingBytes = %d, want %d", got, wantStagingCap)
+	}
+
+	id := rng.NewULID(uint64(clk.NowMS()))
+	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
+		ID:     id,
+		Meta:   record.RecordMeta{ID: id, Body: []byte(`{"p1_4":true}`)},
+		Events: [][]byte{[]byte(`{"e":1}`)},
+	}); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+
+	// 1. WAL rebuild calls resetInMemoryStateAllLocked -> must preserve 32 MiB cap.
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if err := eng.RebuildFromWAL(eng.CommittedLSN()); err != nil {
+		t.Fatalf("RebuildFromWAL: %v", err)
+	}
+	if got := eng.MaxActiveArenaBytes(); got != wantArenaCap {
+		t.Fatalf("MaxActiveArenaBytes after RebuildFromWAL = %d, want %d", got, wantArenaCap)
+	}
+	if got := eng.MaxFollowerStagingBytes(); got != wantStagingCap {
+		t.Fatalf("MaxFollowerStagingBytes after RebuildFromWAL = %d, want %d", got, wantStagingCap)
+	}
+
+	// 2. Direct snapshot-install memory reset (resetInMemoryStateAllLocked) -> must preserve 32 MiB cap.
+	eng.lifecycleMu.LockAll()
+	resetErr := eng.resetInMemoryStateAllLocked()
+	eng.lifecycleMu.UnlockAll()
+	if resetErr != nil {
+		t.Fatalf("resetInMemoryStateAllLocked: %v", resetErr)
+	}
+	if got := eng.MaxActiveArenaBytes(); got != wantArenaCap {
+		t.Fatalf("MaxActiveArenaBytes after resetInMemoryStateAllLocked = %d, want %d", got, wantArenaCap)
+	}
+	if eng.highWaterMark > 0 {
+		wantThreshold := int64(float64(wantArenaCap) * eng.highWaterMark)
+		if got := eng.pressureThresholdBytes.Load(); got != wantThreshold {
+			t.Fatalf("pressureThresholdBytes after reset = %d, want %d", got, wantThreshold)
+		}
+	}
+}
+
+func TestFollowerAndReplayForceAllocateOverSoftLimit(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	primary, recs := newCapturingPrimary(t, 62, clk, 6201, 64<<20)
+
+	// Write records spanning Class 0 (4 KiB), Class 1 (16 KiB), Class 2 (64 KiB),
+	// and Class 3 (256 KiB) — requiring at least 4 distinct 4 MiB slabs.
+	id0 := makeFenceTestRunID(62000)
+	step12K := bytes.Repeat([]byte("1"), 12<<10)   // Class 1 (16 KiB)
+	step48K := bytes.Repeat([]byte("2"), 48<<10)   // Class 2 (64 KiB)
+	step200K := bytes.Repeat([]byte("3"), 200<<10) // Class 3 (256 KiB)
+	if _, err := primary.CreateRecord(ctx, makeFenceTestCreateState(id0, "d1-r0")); err != nil {
+		t.Fatalf("primary CreateRecord(id0): %v", err)
+	}
+	if _, err := primary.AppendItem(ctx, record.AppendItemReq{ID: id0, ItemID: "s-12k", Data: step12K}); err != nil {
+		t.Fatalf("primary AppendItem(s-12k): %v", err)
+	}
+	if _, err := primary.AppendItem(ctx, record.AppendItemReq{ID: id0, ItemID: "s-48k", Data: step48K}); err != nil {
+		t.Fatalf("primary AppendItem(s-48k): %v", err)
+	}
+	if _, err := primary.AppendItem(ctx, record.AppendItemReq{ID: id0, ItemID: "s-200k", Data: step200K}); err != nil {
+		t.Fatalf("primary AppendItem(s-200k): %v", err)
+	}
+
+	allRecs := recs()
+	lastLSN := allRecs[len(allRecs)-1].LSN
+
+	// Follower has a 32 MiB mapped arena shrunk to a 1-slab (4 MiB) soft cap.
+	// Without a cold store, any soft-cap OOM would stall or latch NeedsCatchup.
+	follWALFS := sim.NewSimFS(sim.NewRand(6202))
+	follower, err := New(
+		WithShardID(62),
+		WithClock(clk),
+		WithWALStore(follWALFS),
+		WithCommitTracking(true),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(32<<20),
+	)
+	if err != nil {
+		t.Fatalf("New follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+	follower.SetMaxActiveArenaBytes(SlabSize) // 1 slab (4 MiB) soft limit!
+
+	if _, _, _, err := follower.Fence(); err != nil {
+		t.Fatalf("follower Fence: %v", err)
+	}
+	follower.UnfenceFollower(1)
+
+	if err := follower.ApplyReplicatedWithCommit(allRecs, lastLSN); err != nil {
+		t.Fatalf("follower ApplyReplicatedWithCommit over 4 MiB soft limit: %v", err)
+	}
+	if follower.AppliedLSN() != lastLSN {
+		t.Fatalf("follower AppliedLSN = %d, want %d", follower.AppliedLSN(), lastLSN)
+	}
+	if follower.NeedsCatchup() {
+		t.Fatal("follower must NOT enter NeedsCatchup when force-allocating over soft limit")
+	}
+	if err := follower.UnhealthyError(); err != nil {
+		t.Fatalf("follower UnhealthyError = %v, want nil", err)
+	}
+	if got := follower.ArenaOverLimitBytes(); got <= 0 {
+		t.Fatalf("follower ArenaOverLimitBytes = %d, want > 0", got)
+	}
+	sec, err := follower.LoadSections(ctx, id0, record.SectionItems)
+	if err != nil {
+		t.Fatalf("follower LoadSections: %v", err)
+	}
+	if !bytes.Equal(sec.Items["s-12k"], step12K) ||
+		!bytes.Equal(sec.Items["s-48k"], step48K) ||
+		!bytes.Equal(sec.Items["s-200k"], step200K) {
+		t.Fatal("follower applied item payload mismatch")
+	}
+
+	// WAL replay (RebuildFromWAL) under the same tight 4 MiB soft cap must also
+	// force-allocate cleanly without OOM and preserve the 4 MiB soft cap.
+	if _, _, _, err := follower.Fence(); err != nil {
+		t.Fatalf("follower Fence before RebuildFromWAL: %v", err)
+	}
+	if err := follower.RebuildFromWAL(lastLSN); err != nil {
+		t.Fatalf("follower RebuildFromWAL under 4 MiB soft limit: %v", err)
+	}
+	if got := follower.MaxActiveArenaBytes(); got != SlabSize {
+		t.Fatalf("MaxActiveArenaBytes after RebuildFromWAL = %d, want %d", got, SlabSize)
+	}
+	if got := follower.ArenaOverLimitBytes(); got <= 0 {
+		t.Fatalf("ArenaOverLimitBytes after RebuildFromWAL = %d, want > 0", got)
+	}
+	follower.UnfenceFollower(follower.Term() + 1)
+	secAfterReplay, err := follower.LoadSections(ctx, id0, record.SectionItems)
+	if err != nil {
+		t.Fatalf("LoadSections after RebuildFromWAL: %v", err)
+	}
+	if !bytes.Equal(secAfterReplay.Items["s-200k"], step200K) {
+		t.Fatal("payload mismatch after RebuildFromWAL under tight soft limit")
+	}
+}
+
+func TestTinyLimitAndDynamicShrink(t *testing.T) {
 	t.Run("TinyOneSlabArena", func(t *testing.T) {
 		rng := sim.NewRand(605)
 		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
@@ -123,7 +355,7 @@ func TestStage6TinyLimitAndDynamicShrink(t *testing.T) {
 
 		ctx := context.Background()
 		// Keep events inline inside the 4 KiB Class 0 head chunk so a 1-slab (4 MiB)
-		// arena can hold up to 1024 runs without needing a second size class.
+		// arena has space for up to 1024 runs without needing a second size class.
 		payload := bytes.Repeat([]byte("a"), 1024)
 		var runIDs []ulid.ULID
 		totalFlushed := 0
@@ -284,7 +516,7 @@ func TestStage6TinyLimitAndDynamicShrink(t *testing.T) {
 	})
 }
 
-func TestStage7PreMutationAdmissionCheck(t *testing.T) {
+func TestPreMutationAdmissionCheck(t *testing.T) {
 	rng := sim.NewRand(701)
 	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	walFS, coldFS := newTieredSimFS(rng)
@@ -325,9 +557,28 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AppendItem(step-1): %v", err)
 	}
+	if err := eng.PutSubRecord(ctx, seedID, record.PutSubRecordReq{
+		Record: record.SubRecord{
+			Label:   "defer",
+			Key:     "sub-1",
+			Status:  1,
+			Payload: []byte(`{"defer":1}`),
+		},
+	}); err != nil {
+		t.Fatalf("PutSubRecord(sub-1): %v", err)
+	}
+	if _, err := eng.RecordMailboxWait(ctx, seedID, record.MailboxWait{
+		Mailbox: "inbox-1",
+		WaitID:  "wait-1",
+	}); err != nil {
+		t.Fatalf("RecordMailboxWait(wait-1): %v", err)
+	}
 
-	// Capture exact pre-overload state.
+	// Capture exact pre-overload state (including SlabStats so any transient
+	// slab class assignment inside CreateRecord/AppendItem before stageWAL is
+	// immediately caught even without DrainLocalCaches).
 	eng.alloc.DrainLocalCaches()
+	slabStatsBefore := eng.SlabStats()
 	chunksBefore := eng.alloc.AllocatedChunks()
 	bytesBefore := eng.alloc.AllocatedBytes()
 	liveRunsBefore := eng.index.Stats().LiveRuns
@@ -366,7 +617,28 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 		t.Fatalf("AppendItem under diskFull = %v, want *shard.OverloadError{OverloadDiskFull}", err)
 	}
 
-	// Verify ZERO slab allocations, ZERO index mutations, and ZERO WAL records.
+	// 3. PutSubRecord must fail pre-mutation with OverloadDiskFull.
+	err = eng.PutSubRecord(ctx, seedID, record.PutSubRecordReq{
+		Record: record.SubRecord{
+			Label:   "defer",
+			Key:     "sub-blocked",
+			Status:  1,
+			Payload: bytes.Repeat([]byte("z"), 64<<10),
+		},
+	})
+	oe, ok = shard.IsOverload(err)
+	if !ok || oe.Reason != shard.OverloadDiskFull {
+		t.Fatalf("PutSubRecord under diskFull = %v, want *shard.OverloadError{OverloadDiskFull}", err)
+	}
+
+	// Verify ZERO transient slab class assignments, ZERO slab allocations,
+	// ZERO index mutations, and ZERO WAL records (kills any mutant removing
+	// CheckWriteAdmission from checkPrimaryWriteEntry!).
+	slabStatsAfter := eng.SlabStats()
+	if slabStatsAfter.FreeSlabs != slabStatsBefore.FreeSlabs || slabStatsAfter.ClassSlabs != slabStatsBefore.ClassSlabs {
+		t.Fatalf("SlabStats mutated transiently under diskFull (checkPrimaryWriteEntry bypassed!): before=(free=%d classes=%v) after=(free=%d classes=%v)",
+			slabStatsBefore.FreeSlabs, slabStatsBefore.ClassSlabs, slabStatsAfter.FreeSlabs, slabStatsAfter.ClassSlabs)
+	}
 	if got := eng.alloc.AllocatedChunks(); got != chunksBefore {
 		t.Fatalf("AllocatedChunks mutated under diskFull: got %d, want %d", got, chunksBefore)
 	}
@@ -383,8 +655,8 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 		t.Fatalf("DurableLSN advanced under diskFull: got %d, want %d", got, durableBefore)
 	}
 	dfRejects, wpRejects := eng.rt.AdmissionRejectCounts()
-	if dfRejects != 2 || wpRejects != 0 {
-		t.Fatalf("AdmissionRejectCounts = (%d, %d), want (2, 0)", dfRejects, wpRejects)
+	if dfRejects != 3 || wpRejects != 0 {
+		t.Fatalf("AdmissionRejectCounts = (%d, %d), want (3, 0)", dfRejects, wpRejects)
 	}
 
 	// Blocked run must not exist in index.
@@ -392,13 +664,21 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 		t.Fatalf("LoadSections(blockedID) = %v, want record.ErrNotFound", err)
 	}
 
-	// 3. Reads, FlushRun, and ReclaimWAL MUST STILL SUCCEED while diskFull == true!
+	// 4.  Reads, FlushRun, ReclaimWAL, and delete/shrink writes
+	// (SetSubRecordStatus(dropPayload=true), DeleteMailboxWait, DeleteRecord)
+	// MUST STILL SUCCEED while diskFull == true!
 	sec, err := eng.LoadSections(ctx, seedID, record.SectionEvents|record.SectionItems)
 	if err != nil {
 		t.Fatalf("LoadSections(seedID) under diskFull: %v", err)
 	}
 	if len(sec.Items) != 1 || string(sec.Items["step-1"]) != `{"out":1}` {
 		t.Fatalf("seedID items unexpectedly mutated under diskFull: %+v", sec.Items)
+	}
+	if err := eng.SetSubRecordStatus(ctx, seedID, "sub-1", 2, true); err != nil {
+		t.Fatalf("SetSubRecordStatus(dropPayload=true) under diskFull must succeed: %v", err)
+	}
+	if err := eng.DeleteMailboxWait(ctx, seedID, "inbox-1", "wait-1"); err != nil {
+		t.Fatalf("DeleteMailboxWait under diskFull must succeed: %v", err)
 	}
 	if err := eng.FlushRun(seedID); err != nil {
 		t.Fatalf("FlushRun(seedID) under diskFull must succeed: %v", err)
@@ -414,8 +694,49 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 	if len(secCold.Items) != 1 || string(secCold.Items["step-1"]) != `{"out":1}` {
 		t.Fatalf("cold seedID items mismatch: %+v", secCold.Items)
 	}
+	if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: seedID}); err != nil {
+		t.Fatalf("DeleteRecord(seedID) under diskFull must succeed: %v", err)
+	}
+	if exists, err := eng.RecordExists(ctx, seedID); err != nil || exists {
+		t.Fatalf("RecordExists(seedID) after DeleteRecord = (%v, %v), want (false, nil)", exists, err)
+	}
 
-	// 4. Clearing diskFull allows writes to resume cleanly.
+	// 5.  Fenced / ReplicaOnly MUST take priority over OverloadDiskFull!
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
+		ID:     blockedID,
+		Meta:   record.RecordMeta{ID: blockedID, Body: []byte(`{"fenced":true}`)},
+		Events: [][]byte{[]byte(`{"ok":true}`)},
+	}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("CreateRecord while fenced + diskFull = %v, want ErrFenced", err)
+	}
+	if _, err := eng.AppendItem(ctx, record.AppendItemReq{
+		ID:     seedID,
+		ItemID: "step-fenced",
+		Data:   []byte(`{"fenced":1}`),
+	}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("AppendItem while fenced + diskFull = %v, want ErrFenced", err)
+	}
+	if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: seedID}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("DeleteRecord while fenced + diskFull = %v, want ErrFenced", err)
+	}
+
+	eng.UnfenceFollower(eng.Term() + 1)
+	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
+		ID:     blockedID,
+		Meta:   record.RecordMeta{ID: blockedID, Body: []byte(`{"replica":true}`)},
+		Events: [][]byte{[]byte(`{"ok":true}`)},
+	}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("CreateRecord while replicaOnly + diskFull = %v, want ErrFenced", err)
+	}
+	if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: seedID}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("DeleteRecord while replicaOnly + diskFull = %v, want ErrFenced", err)
+	}
+
+	// 6. Unfencing as primary and clearing diskFull allows writes to resume cleanly.
+	eng.Unfence(eng.Term() + 1)
 	diskFull.Store(false)
 	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID: blockedID,
@@ -428,7 +749,7 @@ func TestStage7PreMutationAdmissionCheck(t *testing.T) {
 		t.Fatalf("CreateRecord after diskFull cleared: %v", err)
 	}
 	if _, err := eng.AppendItem(ctx, record.AppendItemReq{
-		ID:     seedID,
+		ID:     blockedID,
 		ItemID: "step-2",
 		Data:   []byte(`{"out":2}`),
 	}); err != nil {

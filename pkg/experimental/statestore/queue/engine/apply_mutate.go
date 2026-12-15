@@ -373,13 +373,20 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 				idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
 				finPtr := queue.FinalizePointer(pe.Scope)
-				h, encLen, aErr := t.arena.AllocPackedFinalizeItem(idBuf[:])
-				if errors.Is(aErr, errArenaOutOfMemory) {
-					if t.spillOneHotFinalizeLocked(finPtr, pe.GroupID) {
-						h, encLen, aErr = t.arena.AllocPackedFinalizeItem(idBuf[:])
-					}
+				var h ArenaHandle
+				var encLen uint32
+				var aErr error
+				if t.applyForceArena {
+					h, encLen, aErr = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+				} else {
+					h, encLen, aErr = t.arena.AllocPackedFinalizeItem(idBuf[:])
 					if errors.Is(aErr, errArenaOutOfMemory) {
-						h, encLen, aErr = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+						if t.spillOneHotFinalizeLocked(finPtr, pe.GroupID) {
+							h, encLen, aErr = t.arena.AllocPackedFinalizeItem(idBuf[:])
+						}
+						if errors.Is(aErr, errArenaOutOfMemory) {
+							h, encLen, aErr = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+						}
 					}
 				}
 				if aErr != nil {
@@ -514,7 +521,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 
 			// Pre-allocate arena chunk BEFORE mutating any state so ErrArenaFull
 			// aborts cleanly without partial mutations.
-			h, encLen, aErr := t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
+			h, encLen, aErr := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
 			if aErr != nil {
 				if errors.Is(aErr, errArenaOutOfMemory) {
 					aErr = queue.ErrArenaFull

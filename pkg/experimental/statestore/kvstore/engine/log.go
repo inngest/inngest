@@ -26,6 +26,13 @@ type Log interface {
 	WaitCommitted(ctx context.Context, lsn uint64) error
 }
 
+// BypassAdmissionLog is an optional extension to Log implemented by logs whose
+// backing shard.Runtime supports bypassing write-admission overload checks
+// (disk-full / WAL-pending) for delete and expiry-sweep writes.
+type BypassAdmissionLog interface {
+	StageBypassAdmission(payload []byte) (Staged, error)
+}
+
 // Staged is one record that Stage wrote and Finish has not completed.
 type Staged struct {
 	LSN    uint64

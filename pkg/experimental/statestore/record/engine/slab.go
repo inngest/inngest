@@ -18,7 +18,7 @@ const (
 	SlabSize = 4 << 20 // 4 MiB
 
 	// DefaultArenaBytes is the default slab arena size (512 MiB virtual anonymous
-	// mmap, demand-paged with zero physical RSS until touched, sized to hold
+	// mmap, demand-paged with zero physical RSS until touched, sized to store
 	// DefaultMaxRuns = 131,072 small runs).
 	DefaultArenaBytes = 512 << 20
 
@@ -157,7 +157,7 @@ func (h SlabHandle) Size() int {
 	return SizeClasses[c]
 }
 
-// ClassForSize returns the smallest size class index that can hold size bytes,
+// ClassForSize returns the smallest size class index that can fit size bytes,
 // or -1 if size < 0 or size > SlabSize.
 func ClassForSize(size int) int {
 	if size < 0 {
@@ -253,7 +253,7 @@ type classPool struct {
 // Compile-time assertion: classPool MUST be an exact multiple of 64 bytes.
 var _ [0]byte = [unsafe.Sizeof(classPool{}) % 64]byte{}
 
-// cachedChunk holds an unallocated chunk reserved by a sharded localClassCache.
+// cachedChunk contains an unallocated chunk reserved by a sharded localClassCache.
 // Its slab's liveCount includes cached chunks so the slab cannot be reassigned
 // while any of its chunks reside in a local cache; allocatedChunks does NOT
 // include cached chunks so utilization counters remain exact.
@@ -331,10 +331,10 @@ type SlabAllocator struct {
 	poisonOnFree bool
 	closed       atomic.Bool
 
-	centralMu        lockrank.Mutex[lockrank.RunSlab]
-	freeSlabHead     int32
-	freeSlabTail     int32
-	freeSlabCount    int
+	centralMu              lockrank.Mutex[lockrank.RunSlab]
+	freeSlabHead           int32
+	freeSlabTail           int32
+	freeSlabCount          int
 	releasedSlabs          int
 	overflowSlabs          int
 	maxOverflowBytes       int64
@@ -515,6 +515,21 @@ func (s *SlabAllocator) SetMaxActiveBytes(maxBytes int64) {
 // MaxActiveBytes returns the current active slab cap in bytes.
 func (s *SlabAllocator) MaxActiveBytes() int64 {
 	return s.maxActiveSlabs.Load() * int64(SlabSize)
+}
+
+// MaxOverflowBytes returns the current overflow slab cap in bytes (0 = unlimited).
+func (s *SlabAllocator) MaxOverflowBytes() int64 {
+	return s.maxOverflowBytesAtomic.Load()
+}
+
+// OverLimitBytes returns the active slab bytes currently above MaxActiveBytes()
+// (0 when active slabs are at or below the soft cap).
+func (s *SlabAllocator) OverLimitBytes() int64 {
+	over := s.activeSlabs() - s.maxActiveSlabs.Load()
+	if over <= 0 {
+		return 0
+	}
+	return over * int64(SlabSize)
 }
 
 // SetMaxOverflowBytes bounds the total slab bytes that may be assigned to
@@ -799,7 +814,7 @@ func (s *SlabAllocator) Stats() SlabStats {
 	return st
 }
 
-// Alloc allocates a chunk large enough to hold size bytes and returns its
+// alloc allocates a chunk large enough to fit size bytes and returns its
 // generational handle along with a writable slice backed by the mmap arena.
 // size == 0 allocates a Class 0 (4 KB) chunk; negative sizes return ErrInvalidSize.
 func (s *SlabAllocator) Alloc(size int) (SlabHandle, []byte, error) {
@@ -813,7 +828,22 @@ func (s *SlabAllocator) Alloc(size int) (SlabHandle, []byte, error) {
 	return s.AllocClass(class)
 }
 
-// AllocHint allocates a chunk large enough to hold size bytes, routing both
+// AllocForce allocates a chunk large enough to fit size bytes, bypassing the
+// soft maxActiveSlabs and maxOverflowBytes caps so follower apply, WAL replay,
+// catch-up, and snapshot install can consume any remaining mapped slab in the
+// arena instead of stalling with ErrOutOfMemory.
+func (s *SlabAllocator) AllocForce(size int) (SlabHandle, []byte, error) {
+	if size < 0 {
+		return InvalidHandle, nil, ErrInvalidSize
+	}
+	class := ClassForSize(size)
+	if class < 0 {
+		return InvalidHandle, nil, ErrChunkTooLarge
+	}
+	return s.AllocClassForce(class)
+}
+
+// AllocHint allocates a chunk large enough to fit size bytes, routing both
 // lifecycle stripe locking and per-class local cache sharding directly via hint
 // (e.g. RunIndex sprig index) to eliminate cross-core cache-line bouncing.
 func (s *SlabAllocator) AllocHint(size int, hint uint32) (SlabHandle, []byte, error) {
@@ -827,6 +857,19 @@ func (s *SlabAllocator) AllocHint(size int, hint uint32) (SlabHandle, []byte, er
 	return s.AllocClassHint(class, hint)
 }
 
+// AllocHintForce behaves like AllocHint while bypassing the soft maxActiveSlabs
+// and maxOverflowBytes limits (up to mapped arena capacity).
+func (s *SlabAllocator) AllocHintForce(size int, hint uint32) (SlabHandle, []byte, error) {
+	if size < 0 {
+		return InvalidHandle, nil, ErrInvalidSize
+	}
+	class := ClassForSize(size)
+	if class < 0 {
+		return InvalidHandle, nil, ErrChunkTooLarge
+	}
+	return s.AllocClassHintForce(class, hint)
+}
+
 // AllocClass allocates a chunk of the specified size class [0..5].
 func (s *SlabAllocator) AllocClass(class int) (SlabHandle, []byte, error) {
 	if class < 0 || class >= NumSizeClasses {
@@ -834,9 +877,22 @@ func (s *SlabAllocator) AllocClass(class int) (SlabHandle, []byte, error) {
 	}
 	if class < numCachedClasses {
 		hint := s.shardHint[class].v.Load()
-		return s.allocClassInternal(class, hint, true)
+		return s.allocClassInternal(class, hint, true, false)
 	}
-	return s.allocClassInternal(class, uint32(class), false)
+	return s.allocClassInternal(class, uint32(class), false, false)
+}
+
+// AllocClassForce behaves like AllocClass while bypassing the soft
+// maxActiveSlabs and maxOverflowBytes limits (up to mapped arena capacity).
+func (s *SlabAllocator) AllocClassForce(class int) (SlabHandle, []byte, error) {
+	if class < 0 || class >= NumSizeClasses {
+		return InvalidHandle, nil, ErrChunkTooLarge
+	}
+	if class < numCachedClasses {
+		hint := s.shardHint[class].v.Load()
+		return s.allocClassInternal(class, hint, true, true)
+	}
+	return s.allocClassInternal(class, uint32(class), false, true)
 }
 
 // AllocClassHint allocates a chunk of the specified size class [0..5], routing
@@ -846,10 +902,19 @@ func (s *SlabAllocator) AllocClassHint(class int, hint uint32) (SlabHandle, []by
 	if class < 0 || class >= NumSizeClasses {
 		return InvalidHandle, nil, ErrChunkTooLarge
 	}
-	return s.allocClassInternal(class, hint, false)
+	return s.allocClassInternal(class, hint, false, false)
 }
 
-func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bool) (SlabHandle, []byte, error) {
+// AllocClassHintForce behaves like AllocClassHint while bypassing the soft
+// maxActiveSlabs and maxOverflowBytes limits (up to mapped arena capacity).
+func (s *SlabAllocator) AllocClassHintForce(class int, hint uint32) (SlabHandle, []byte, error) {
+	if class < 0 || class >= NumSizeClasses {
+		return InvalidHandle, nil, ErrChunkTooLarge
+	}
+	return s.allocClassInternal(class, hint, false, true)
+}
+
+func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bool, force bool) (SlabHandle, []byte, error) {
 	s.lifecycleMu.RLock(hint)
 	defer s.lifecycleMu.RUnlock(hint)
 	if s.closed.Load() {
@@ -875,11 +940,11 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 		}
 		if !ok {
 			var batch [localCacheBatch]cachedChunk
-			n, err := s.popBatchFromCentral(class, batch[:])
+			n, err := s.popBatchFromCentral(class, batch[:], force)
 			if errors.Is(err, ErrOutOfMemory) {
 				// Reclaim any chunks stranded in local caches across all classes before failing.
 				s.drainLocalCachesLocked()
-				n, err = s.popBatchFromCentral(class, batch[:])
+				n, err = s.popBatchFromCentral(class, batch[:], force)
 			}
 			if err != nil {
 				if errors.Is(err, ErrOutOfMemory) {
@@ -894,10 +959,10 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 		}
 	} else {
 		var one [1]cachedChunk
-		_, err := s.popBatchFromCentral(class, one[:])
+		_, err := s.popBatchFromCentral(class, one[:], force)
 		if errors.Is(err, ErrOutOfMemory) {
 			s.drainLocalCachesLocked()
-			_, err = s.popBatchFromCentral(class, one[:])
+			_, err = s.popBatchFromCentral(class, one[:], force)
 		}
 		if err != nil {
 			if errors.Is(err, ErrOutOfMemory) {
@@ -946,15 +1011,17 @@ func (s *SlabAllocator) allocClassInternal(class int, hint uint32, updateHint bo
 	c.chunks.Add(1)
 	c.bytes.Add(int64(chunkSize))
 
-	if bit := uint32(1) << uint(class); s.exhaustedClassMask.Load()&bit != 0 {
-		s.exhaustedClassMask.And(^bit)
+	if !force {
+		if bit := uint32(1) << uint(class); s.exhaustedClassMask.Load()&bit != 0 {
+			s.exhaustedClassMask.And(^bit)
+		}
 	}
 
 	return encodeHandle(class, item.slabIdx, item.chunkIdx, gen), chunk, nil
 }
 
 // Slice resolves a live SlabHandle to its underlying mmap slice without
-// acquiring per-class locks or allocating on the Go heap. Callers holding the
+// acquiring per-class locks or allocating on the Go heap.  Callers owning the
 // returned slice across concurrent Close() should coordinate via a higher-level
 // lifecycle lock (such as Engine.lifecycleMu).
 func (s *SlabAllocator) Slice(h SlabHandle) ([]byte, error) {
@@ -970,7 +1037,7 @@ func (s *SlabAllocator) SliceHint(h SlabHandle, hint uint32) ([]byte, error) {
 	return s.sliceHintLocked(h)
 }
 
-// sliceHintLocked resolves h while the caller already holds s.lifecycleMu.RLock.
+// sliceHintLocked resolves h while the caller already owns s.lifecycleMu.RLock.
 func (s *SlabAllocator) sliceHintLocked(h SlabHandle) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, ErrArenaClosed
@@ -1016,7 +1083,7 @@ func (s *SlabAllocator) freeInternal(h SlabHandle, hint uint32, updateHint bool)
 	return s.freeInternalLocked(h, hint, updateHint)
 }
 
-// freeInternalLocked returns h to the allocator while the caller already holds
+// freeInternalLocked returns h to the allocator while the caller already owns
 // s.lifecycleMu.RLock(hint).
 func (s *SlabAllocator) freeInternalLocked(h SlabHandle, hint uint32, updateHint bool) error {
 	if s.closed.Load() {
@@ -1031,7 +1098,7 @@ func (s *SlabAllocator) freeInternalLocked(h SlabHandle, hint uint32, updateHint
 	}
 
 	// Atomically claim exclusive ownership of this chunk (catches concurrent
-	// double-free without holding cp.mu). Keeping gen intact ensures the next
+	// double-free without locking cp.mu).  Keeping gen intact ensures the next
 	// allocation bumps it monotonically.
 	metaIdx := int(slabIdx)*MaxChunksPerSlab + int(chunkIdx)
 	if !s.chunkMeta[metaIdx].CompareAndSwap(chunkMetaAllocBit|gen, gen) {
@@ -1240,14 +1307,14 @@ func (s *SlabAllocator) dropQuarantinedChunk(class int, slabIdx int32) {
 // corrupt slab is permanently quarantined (unlinked from cp.partialHead), and
 // ErrCorruptFreeChunk is returned so the next allocation moves on immediately
 // to a healthy slab. Full payload poison verification happens outside cp.mu.
-func (s *SlabAllocator) popBatchFromCentral(class int, dst []cachedChunk) (int, error) {
+func (s *SlabAllocator) popBatchFromCentral(class int, dst []cachedChunk, force bool) (int, error) {
 	cp := &s.classes[class]
 	cp.mu.Lock()
 
 	slabIdx := cp.partialHead
 	if slabIdx == slabListNil {
 		var ok bool
-		slabIdx, ok = s.popFreeSlab(class)
+		slabIdx, ok = s.popFreeSlab(class, force)
 		if !ok {
 			cp.mu.Unlock()
 			return 0, ErrOutOfMemory
@@ -1516,19 +1583,21 @@ func (s *SlabAllocator) activeSlabs() int64 {
 	return int64(s.numSlabs) - int64(s.freeSlabsAtomic.Load())
 }
 
-func (s *SlabAllocator) popFreeSlab(class int) (int32, bool) {
+func (s *SlabAllocator) popFreeSlab(class int, force bool) (int32, bool) {
 	s.centralMu.Lock()
 	defer s.centralMu.Unlock()
-	return s.popFreeSlabLocked(class)
+	return s.popFreeSlabLocked(class, force)
 }
 
-func (s *SlabAllocator) popFreeSlabLocked(class int) (int32, bool) {
-	if int64(s.activeSlabsLocked()) >= s.maxActiveSlabs.Load() {
-		return slabListNil, false
-	}
-	if class >= numCachedClasses && s.maxOverflowBytes > 0 {
-		if int64(s.overflowSlabs+1)*int64(SlabSize) > s.maxOverflowBytes {
+func (s *SlabAllocator) popFreeSlabLocked(class int, force bool) (int32, bool) {
+	if !force {
+		if int64(s.activeSlabsLocked()) >= s.maxActiveSlabs.Load() {
 			return slabListNil, false
+		}
+		if class >= numCachedClasses && s.maxOverflowBytes > 0 {
+			if int64(s.overflowSlabs+1)*int64(SlabSize) > s.maxOverflowBytes {
+				return slabListNil, false
+			}
 		}
 	}
 	if s.freeSlabHead == slabListNil {

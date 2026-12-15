@@ -81,9 +81,9 @@ func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byt
 					{Op: OpDeleteListItems, Key: *k},
 					{Op: OpDelete, Key: *k},
 				}
-				r, s, serr = t.stageBatchLocked(st, muts[:])
+				r, s, serr = t.stageBatchLocked(st, muts[:], true)
 			} else if r, serr = t.newRec(OpDelete, k, &kvstore.Meta{}, 0); serr == nil {
-				s, serr = t.stageLocked(st, r)
+				s, serr = t.stageLocked(st, r, true)
 			}
 			if serr == nil {
 				t.sweepStaged = append(t.sweepStaged, sweepStaged{

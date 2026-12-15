@@ -515,6 +515,50 @@ func (s *QueueShard) SetArenaMaxBytes(maxBytes int64) {
 	s.shard.SetArenaMaxBytes(maxBytes)
 }
 
+// ArenaOverLimitBytes returns the shard's off-heap user-data arena bytes
+// currently allocated above ArenaMaxBytes (0 when unbounded or within cap).
+func (s *QueueShard) ArenaOverLimitBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	return s.shard.ArenaOverLimitBytes()
+}
+
+// FinalizePoolMaxBytes returns the shard's configured cap in bytes for the
+// dedicated 64-byte finalize slab pool (0 = unlimited).
+func (s *QueueShard) FinalizePoolMaxBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	return s.shard.FinalizePoolMaxBytes()
+}
+
+// SetFinalizePoolMaxBytes dynamically updates the shard's cap in bytes for the
+// dedicated 64-byte finalize slab pool.
+func (s *QueueShard) SetFinalizePoolMaxBytes(maxBytes int64) {
+	if s == nil || s.shard == nil {
+		return
+	}
+	s.shard.SetFinalizePoolMaxBytes(maxBytes)
+}
+
+// MaxOverlayBytes returns the shard's effective overlay memory budget in bytes.
+func (s *QueueShard) MaxOverlayBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	return s.shard.MaxOverlayBytes()
+}
+
+// SetMaxOverlayBytes dynamically updates the shard's overlay memory budget in
+// bytes across both primary staging and follower batch admission.
+func (s *QueueShard) SetMaxOverlayBytes(maxBytes int64) {
+	if s == nil || s.shard == nil {
+		return
+	}
+	s.shard.SetMaxOverlayBytes(maxBytes)
+}
+
 // HasMaterializablePendingFinalizes reports whether the active Table has
 // pending finalize jobs ready to materialize.
 func (s *QueueShard) HasMaterializablePendingFinalizes() bool {

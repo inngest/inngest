@@ -85,15 +85,15 @@ type ListStagingConfig struct {
 	// Defaults to int64(n) when nil.
 	EntryCost func(payloadLen int) int64
 	// Validate checks an engine WAL payload during Admit, AddStaged, and AddRecord.
-	// Called without holding ListStaging's internal mutex.
+	// called without locking ListStaging's internal mutex.
 	Validate func(payload []byte) error
 	// ApplyBatch applies a contiguous prefix of committed entries in LSN order.
-	// Called without holding ListStaging's internal mutex so the engine may
+	// called without locking ListStaging's internal mutex so the engine may
 	// acquire higher-rank locks freely.
 	ApplyBatch func(entries []ListEntry) ListApplyResult
 	// ApplyMarker advances engine state across trailing non-engine WAL records
 	// (such as RecTermBarrier) when no staged engine entries remain <= upTo.
-	// Called without holding ListStaging's internal mutex.
+	// called without locking ListStaging's internal mutex.
 	ApplyMarker func(upTo uint64) error
 	// OnAdvanceCommit is notified outside ListStaging's mutex when committedLSN
 	// rises. Must remain non-blocking (runs under the replicator lock).
@@ -119,19 +119,20 @@ type listOutcomeNode struct {
 // pool, enforces byte and item budgets across mixed control/engine batches, and
 // matches per-record caller outcomes strictly by full RecordID{Term, LSN, StageGen}.
 type ListStaging struct {
-	maxBytes        int64
-	maxItems        int
-	pressureBytes   int64
-	pressureItems   int
-	maxOutcomes     int
-	applyLimit      int
-	entryCost       func(int) int64
-	validate        func([]byte) error
-	applyBatch      func([]ListEntry) ListApplyResult
-	applyMarker     func(uint64) error
-	onAdvanceCommit func(uint64)
-	onTruncate      func(uint64)
-	onReset         func(uint64)
+	maxBytes              atomic.Int64
+	maxItems              int
+	explicitPressureBytes bool
+	pressureBytes         int64
+	pressureItems         int
+	maxOutcomes           int
+	applyLimit            int
+	entryCost             func(int) int64
+	validate              func([]byte) error
+	applyBatch            func([]ListEntry) ListApplyResult
+	applyMarker           func(uint64) error
+	onAdvanceCommit       func(uint64)
+	onTruncate            func(uint64)
+	onReset               func(uint64)
 
 	// mu is a strict leaf mutex: no callbacks or Runtime methods are invoked
 	// while mu is held.
@@ -169,31 +170,63 @@ func NewListStaging(cfg ListStagingConfig) *ListStaging {
 	if maxOutcomes <= 0 {
 		maxOutcomes = defaultListMaxOutcomes
 	}
+	maxBytes := cfg.MaxBytes
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	explicitPressureBytes := cfg.PressureBytes > 0
 	pressureBytes := cfg.PressureBytes
-	if pressureBytes <= 0 && cfg.MaxBytes > 0 {
-		pressureBytes = max(1, (cfg.MaxBytes*3)/4)
+	if pressureBytes <= 0 && maxBytes > 0 {
+		pressureBytes = max(1, (maxBytes*3)/4)
 	}
 	pressureItems := cfg.PressureItems
 	if pressureItems <= 0 && cfg.MaxItems > 0 {
 		pressureItems = max(1, (cfg.MaxItems*3)/4)
 	}
-	return &ListStaging{
-		maxBytes:        cfg.MaxBytes,
-		maxItems:        cfg.MaxItems,
-		pressureBytes:   pressureBytes,
-		pressureItems:   pressureItems,
-		maxOutcomes:     maxOutcomes,
-		applyLimit:      cfg.ApplyLimit,
-		entryCost:       cfg.EntryCost,
-		validate:        cfg.Validate,
-		applyBatch:      cfg.ApplyBatch,
-		applyMarker:     cfg.ApplyMarker,
-		onAdvanceCommit: cfg.OnAdvanceCommit,
-		onTruncate:      cfg.OnTruncate,
-		onReset:         cfg.OnReset,
-		waiterOutcomes:  make(map[RecordID]listOutcomeValue),
-		outcomes:        make(map[RecordID]*listOutcomeNode),
+	s := &ListStaging{
+		maxItems:              cfg.MaxItems,
+		explicitPressureBytes: explicitPressureBytes,
+		pressureBytes:         pressureBytes,
+		pressureItems:         pressureItems,
+		maxOutcomes:           maxOutcomes,
+		applyLimit:            cfg.ApplyLimit,
+		entryCost:             cfg.EntryCost,
+		validate:              cfg.Validate,
+		applyBatch:            cfg.ApplyBatch,
+		applyMarker:           cfg.ApplyMarker,
+		onAdvanceCommit:       cfg.OnAdvanceCommit,
+		onTruncate:            cfg.OnTruncate,
+		onReset:               cfg.OnReset,
+		waiterOutcomes:        make(map[RecordID]listOutcomeValue),
+		outcomes:              make(map[RecordID]*listOutcomeNode),
 	}
+	s.maxBytes.Store(maxBytes)
+	return s
+}
+
+// SetMaxBytes dynamically updates the staged payload byte cap enforced by
+// Admit. Values <= 0 disable the byte cap (clamped to 0). If PressureBytes was
+// not explicitly configured, the byte pressure threshold is adjusted to 75% of
+// the new cap.
+func (s *ListStaging) SetMaxBytes(maxBytes int64) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	s.mu.Lock()
+	s.maxBytes.Store(maxBytes)
+	if !s.explicitPressureBytes {
+		if maxBytes > 0 {
+			s.pressureBytes = max(1, (maxBytes*3)/4)
+		} else {
+			s.pressureBytes = 0
+		}
+	}
+	s.mu.Unlock()
+}
+
+// MaxBytes returns the current staged payload byte cap (0 = unbounded).
+func (s *ListStaging) MaxBytes() int64 {
+	return s.maxBytes.Load()
 }
 
 func (s *ListStaging) costOf(payloadLen int) int64 {
@@ -242,7 +275,8 @@ func (s *ListStaging) Admit(items []AdmitItem) (bool, error) {
 		}
 	}
 
-	if s.maxBytes <= 0 && s.maxItems <= 0 {
+	maxBytes := s.maxBytes.Load()
+	if maxBytes <= 0 && s.maxItems <= 0 {
 		return true, nil
 	}
 
@@ -252,6 +286,11 @@ func (s *ListStaging) Admit(items []AdmitItem) (bool, error) {
 	}
 
 	s.mu.Lock()
+	maxBytes = s.maxBytes.Load()
+	if maxBytes <= 0 && s.maxItems <= 0 {
+		s.mu.Unlock()
+		return true, nil
+	}
 	active := s.entries[s.head:]
 	simEntries := make([]simEntry, len(active))
 	for i, e := range active {
@@ -310,7 +349,7 @@ func (s *ListStaging) Admit(items []AdmitItem) (bool, error) {
 				continue
 			}
 			cost := s.costOf(len(it.Payload))
-			if s.maxBytes > 0 && (cost > s.maxBytes || simBytes > s.maxBytes-cost) {
+			if maxBytes > 0 && (cost > maxBytes || simBytes > maxBytes-cost) {
 				return false, nil
 			}
 			if s.maxItems > 0 && len(simEntries)+1 > s.maxItems {

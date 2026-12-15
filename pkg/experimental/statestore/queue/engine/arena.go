@@ -198,11 +198,12 @@ type arenaJumbo struct {
 // and an independent 64-byte slab pool for payload-free finalize jobs. Stored
 // item bytes live entirely outside the Go heap (zero GC scanning).
 type Arena struct {
-	mu               sync.RWMutex
-	maxBytes         int64
-	finalizeMaxBytes int64
-	poisonOnFree     bool
-	closed           bool
+	mu                   sync.RWMutex
+	maxBytes             int64
+	reservedApplyCeiling int64 // guarded by mu: temporary ceiling covering pre-shrink reserved bytes
+	finalizeMaxBytes     int64
+	poisonOnFree         bool
+	closed               bool
 
 	slabs        [arenaNumClasses][]*arenaSlab
 	nonEmpty     [arenaNumClasses][]int    // slab indices with >= 1 free chunk
@@ -266,7 +267,21 @@ func (a *Arena) MappedBytes() int64 {
 
 // FinalizeMaxBytes returns the configured finalize pool cap in bytes (0 = unlimited).
 func (a *Arena) FinalizeMaxBytes() int64 {
-	return a.finalizeMaxBytes
+	return atomic.LoadInt64(&a.finalizeMaxBytes)
+}
+
+// SetFinalizeMaxBytes dynamically updates the dedicated 64-byte finalize pool
+// cap in bytes (<= 0 disables the cap; positive values below
+// arenaFinalizeChunkSize clamp to arenaFinalizeChunkSize).
+func (a *Arena) SetFinalizeMaxBytes(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = 0
+	} else if maxBytes < arenaFinalizeChunkSize {
+		maxBytes = arenaFinalizeChunkSize
+	}
+	a.mu.Lock()
+	atomic.StoreInt64(&a.finalizeMaxBytes, maxBytes)
+	a.mu.Unlock()
 }
 
 // FinalizeAllocatedChunks returns the exact number of currently live finalize chunks.
@@ -283,14 +298,15 @@ func (a *Arena) FinalizeAllocatedBytes() int64 {
 // FinalizeAvailableBytes returns the remaining finalize pool bytes available
 // below finalizeMaxBytes (or math.MaxInt64 when unlimited).
 func (a *Arena) FinalizeAvailableBytes() int64 {
-	if a.finalizeMaxBytes <= 0 {
+	maxBytes := atomic.LoadInt64(&a.finalizeMaxBytes)
+	if maxBytes <= 0 {
 		return math.MaxInt64
 	}
 	used := a.finalizeAllocated.Load()
-	if used >= a.finalizeMaxBytes {
+	if used >= maxBytes {
 		return 0
 	}
-	return a.finalizeMaxBytes - used
+	return maxBytes - used
 }
 
 // arenaChunkBytes returns the exact off-heap capacity bytes consumed by one
@@ -318,17 +334,60 @@ func (a *Arena) MaxBytes() int64 {
 	return atomic.LoadInt64(&a.maxBytes)
 }
 
+// OverLimitBytes returns the number of currently allocated off-heap user-data
+// bytes exceeding maxBytes, or 0 when unbounded or within cap.
+func (a *Arena) OverLimitBytes() int64 {
+	if a == nil {
+		return 0
+	}
+	maxBytes := atomic.LoadInt64(&a.maxBytes)
+	if maxBytes <= 0 {
+		return 0
+	}
+	over := a.allocBytes.Load() - maxBytes
+	if over <= 0 {
+		return 0
+	}
+	return over
+}
+
 // SetMaxBytes dynamically updates the off-heap user-data capacity cap in bytes
 // (<= 0 disables the cap). Existing live slabs and allocations are untouched
-// and drain naturally via spill/ack while new non-forced allocations and
-// reservations enforce the updated cap.
+// and drain naturally via spill/ack while new reservations and
+// AllocPackedItemRespectingReserved enforce the updated cap immediately.
+// Any already-reserved bytes from in-flight primary writes retain a temporary
+// apply ceiling until all reservations drain so committed WAL records never
+// fail apply with ErrArenaFull after a dynamic shrink.
 func (a *Arena) SetMaxBytes(maxBytes int64) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
 	a.mu.Lock()
+	if maxBytes == 0 {
+		a.reservedApplyCeiling = 0
+	} else if reserved := a.reservedBytes.Load(); reserved > 0 {
+		if need := a.allocBytes.Load() + reserved; need > maxBytes && need > a.reservedApplyCeiling {
+			a.reservedApplyCeiling = need
+		}
+	} else {
+		a.reservedApplyCeiling = 0
+	}
 	atomic.StoreInt64(&a.maxBytes, maxBytes)
 	a.mu.Unlock()
+}
+
+// effectiveApplyMaxBytesLocked returns the effective user-data cap for
+// non-forced apply allocations (respectReserved == false), honoring any
+// pre-shrink reservation ceiling while reserved bytes remain in flight.
+func (a *Arena) effectiveApplyMaxBytesLocked() int64 {
+	maxBytes := atomic.LoadInt64(&a.maxBytes)
+	if maxBytes <= 0 {
+		return 0
+	}
+	if a.reservedBytes.Load() > 0 && a.reservedApplyCeiling > maxBytes {
+		return a.reservedApplyCeiling
+	}
+	return maxBytes
 }
 
 // AvailableBytes returns the remaining off-heap user-data capacity bytes
@@ -385,7 +444,13 @@ func (a *Arena) ReleaseReserved(n int64) {
 	if n <= 0 {
 		return
 	}
-	a.reservedBytes.Add(-n)
+	if a.reservedBytes.Add(-n) <= 0 {
+		a.mu.Lock()
+		if a.reservedBytes.Load() <= 0 {
+			a.reservedApplyCeiling = 0
+		}
+		a.mu.Unlock()
+	}
 }
 
 // Alloc reserves a chunk of at least size bytes and returns its handle and a
@@ -427,10 +492,13 @@ func (a *Arena) allocClassLocked(class, size int, respectReserved, force bool) (
 	chunkSize := chunkSizeForClass(class)
 	if !force {
 		used := a.allocBytes.Load()
+		var maxBytes int64
 		if respectReserved {
 			used += a.reservedBytes.Load()
+			maxBytes = atomic.LoadInt64(&a.maxBytes)
+		} else {
+			maxBytes = a.effectiveApplyMaxBytesLocked()
 		}
-		maxBytes := atomic.LoadInt64(&a.maxBytes)
 		if maxBytes > 0 && used+int64(chunkSize) > maxBytes {
 			return InvalidArenaHandle, nil, errArenaOutOfMemory
 		}
@@ -449,7 +517,8 @@ func (a *Arena) allocFinalizeLocked(size int, force bool) (ArenaHandle, []byte, 
 	if size > chunkSize {
 		return InvalidArenaHandle, nil, errArenaTooLarge
 	}
-	if !force && a.finalizeMaxBytes > 0 && a.finalizeAllocated.Load()+int64(chunkSize) > a.finalizeMaxBytes {
+	finalizeMaxBytes := atomic.LoadInt64(&a.finalizeMaxBytes)
+	if !force && finalizeMaxBytes > 0 && a.finalizeAllocated.Load()+int64(chunkSize) > finalizeMaxBytes {
 		return InvalidArenaHandle, nil, errArenaOutOfMemory
 	}
 	h, buf, err := a.allocSlabChunkLocked(arenaFinalizeClass, size)
@@ -559,10 +628,13 @@ func (a *Arena) allocJumboLocked(size int, respectReserved, force bool) (ArenaHa
 	mapped := (size + 4095) &^ 4095
 	if !force {
 		used := a.allocBytes.Load()
+		var maxBytes int64
 		if respectReserved {
 			used += a.reservedBytes.Load()
+			maxBytes = atomic.LoadInt64(&a.maxBytes)
+		} else {
+			maxBytes = a.effectiveApplyMaxBytesLocked()
 		}
-		maxBytes := atomic.LoadInt64(&a.maxBytes)
 		if maxBytes > 0 && used+int64(mapped) > maxBytes {
 			return InvalidArenaHandle, nil, errArenaOutOfMemory
 		}
@@ -835,7 +907,19 @@ func (a *Arena) ensureSlabChunkLocked(class int) error {
 // No concurrent goroutine can steal the freed chunk, and if capacity is still
 // insufficient (or any error occurs), oldHandle is NEVER freed and remains
 // 100% valid.
-func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, oldEncodedLen uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+	return a.reallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload, false)
+}
+
+// ReallocPackedItemForce atomically replaces oldHandle with a newly packed
+// (itemID, constraintKeys, payload) chunk ignoring maxBytes. Used by forced
+// follower/replay/post-shrink apply paths so committed payload replacements
+// never stall behind a smaller local arena cap.
+func (a *Arena) ReallocPackedItemForce(oldHandle ArenaHandle, oldEncodedLen uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+	return a.reallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload, true)
+}
+
+func (a *Arena) reallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, constraintKeys, payload []byte, force bool) (ArenaHandle, uint32, error) {
 	total := packedItemHeaderLen + len(itemID) + len(constraintKeys) + len(payload)
 	maxAllowed := queue.MaxItemPayloadBytes + queue.MaxConstraintKeysBytes + queue.MaxItemIDBytes + packedItemHeaderLen
 	if total > maxAllowed {
@@ -883,9 +967,9 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 	var dst []byte
 	var err error
 	if newClass == arenaJumboClass {
-		nh, dst, err = a.allocJumboLocked(allocSize, false, false)
+		nh, dst, err = a.allocJumboLocked(allocSize, false, force)
 	} else {
-		nh, dst, err = a.allocClassLocked(newClass, allocSize, false, false)
+		nh, dst, err = a.allocClassLocked(newClass, allocSize, false, force)
 	}
 	if err == nil {
 		packInto(dst)
@@ -900,11 +984,16 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 
 	// Atomic in-place capacity reuse under a.mu: verify freeing oldHandle
 	// yields enough headroom and pre-allocate any backing mmap BEFORE freeing
-	// oldHandle so failure leaves oldHandle 100% intact.
+	// oldHandle so failure leaves oldHandle 100% intact. Non-growing
+	// replacements (newChunkBytes <= oldChunkBytes) never increase live bytes
+	// and are always permitted even if maxBytes was dynamically shrunk below
+	// current live allocations.
 	newChunkBytes := arenaChunkBytes(allocSize)
-	maxBytes := atomic.LoadInt64(&a.maxBytes)
-	if maxBytes > 0 && a.allocBytes.Load()-oldChunkBytes+newChunkBytes > maxBytes {
-		return InvalidArenaHandle, 0, errArenaOutOfMemory
+	if !force && newChunkBytes > oldChunkBytes {
+		effectiveMax := a.effectiveApplyMaxBytesLocked()
+		if effectiveMax > 0 && a.allocBytes.Load()-oldChunkBytes+newChunkBytes > effectiveMax {
+			return InvalidArenaHandle, 0, errArenaOutOfMemory
+		}
 	}
 
 	if newClass == arenaJumboClass {
@@ -945,7 +1034,7 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 		}
 	}
 	_ = a.freeLocked(oldHandle)
-	nh, dst, err = a.allocClassLocked(newClass, allocSize, false, false)
+	nh, dst, err = a.allocClassLocked(newClass, allocSize, false, force || newChunkBytes <= oldChunkBytes)
 	if err != nil {
 		return InvalidArenaHandle, 0, err
 	}
@@ -1144,6 +1233,7 @@ func (a *Arena) Close() error {
 	a.allocChunks.Store(0)
 	a.allocBytes.Store(0)
 	a.reservedBytes.Store(0)
+	a.reservedApplyCeiling = 0
 	a.finalizeChunks.Store(0)
 	a.finalizeAllocated.Store(0)
 	a.mappedBytes.Store(0)

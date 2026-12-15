@@ -133,6 +133,7 @@ type ShardLogAdapter struct {
 
 var (
 	_ Log                = (*ShardLogAdapter)(nil)
+	_ bypassAdmissionLog = (*ShardLogAdapter)(nil)
 	_ runtimeWriteGate   = (*ShardLogAdapter)(nil)
 	_ runtimeApplyDriver = (*ShardLogAdapter)(nil)
 )
@@ -176,6 +177,17 @@ func mapShardLogErr(err error, postStage bool) error {
 
 // Stage implements Log by delegating to the bound shard.Log.
 func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
+	return a.stage(payload, false)
+}
+
+// StageBypassAdmission implements bypassAdmissionLog by delegating to
+// shard.Runtime.StageBypassAdmission inside WithEngine so non-growth drain,
+// ack, cancel, delete, and maintenance writes proceed under admission shedding.
+func (a *ShardLogAdapter) StageBypassAdmission(payload []byte) (Staged, error) {
+	return a.stage(payload, true)
+}
+
+func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool) (Staged, error) {
 	lp := a.log.Load()
 	if lp == nil || *lp == nil {
 		return Staged{}, queue.ErrFenced
@@ -205,7 +217,11 @@ func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
 				}
 			}
 			var stageErr error
-			st, stageErr = rt.Stage(payload)
+			if bypassAdmission {
+				st, stageErr = rt.StageBypassAdmission(payload)
+			} else {
+				st, stageErr = rt.Stage(payload)
+			}
 			return stageErr
 		})
 		if err != nil {
@@ -218,6 +234,23 @@ func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
 			Append:   st.Append,
 			Record:   st.Record,
 		}, nil
+	}
+	if bypassAdmission {
+		if b, ok := (*lp).(interface {
+			StageBypassAdmission(payload []byte) (shard.Staged, error)
+		}); ok {
+			st, err := b.StageBypassAdmission(payload)
+			if err != nil {
+				return Staged{}, mapShardLogErr(err, false)
+			}
+			return Staged{
+				LSN:      st.ID.LSN,
+				Seq:      st.ID.StageGen,
+				ResetGen: st.ResetGen,
+				Append:   st.Append,
+				Record:   st.Record,
+			}, nil
+		}
 	}
 	st, err := (*lp).Stage(payload)
 	if err != nil {
@@ -443,7 +476,10 @@ type ShardStaging struct {
 	staticTbl       *Table
 	dynamicTbl      *atomic.Pointer[Table]
 	cold            coldqueue.ColdQueueStore
-	maxOverlayBytes int64
+	maxOverlayBytes atomic.Int64
+	forceNextApply  atomic.Bool
+	inRecovery      atomic.Bool
+	isReplicaOnly   func() bool
 	onBeforeReplay  func()
 }
 
@@ -459,25 +495,29 @@ func NewShardStaging(tbl *Table, cold coldqueue.ColdQueueStore, maxOverlayBytes 
 	if maxOverlayBytes == 0 && tbl != nil {
 		maxOverlayBytes = tbl.OverlayBudget()
 	}
-	return &ShardStaging{
-		staticTbl:       tbl,
-		cold:            cold,
-		maxOverlayBytes: maxOverlayBytes,
+	s := &ShardStaging{
+		staticTbl: tbl,
+		cold:      cold,
 	}
+	s.maxOverlayBytes.Store(maxOverlayBytes)
+	return s
 }
 
 func newDynamicShardStaging(
 	tablePtr *atomic.Pointer[Table],
 	cold coldqueue.ColdQueueStore,
 	maxOverlayBytes int64,
+	isReplicaOnly func() bool,
 	onBeforeReplay func(),
 ) *ShardStaging {
-	return &ShardStaging{
-		dynamicTbl:      tablePtr,
-		cold:            cold,
-		maxOverlayBytes: maxOverlayBytes,
-		onBeforeReplay:  onBeforeReplay,
+	s := &ShardStaging{
+		dynamicTbl:     tablePtr,
+		cold:           cold,
+		isReplicaOnly:  isReplicaOnly,
+		onBeforeReplay: onBeforeReplay,
 	}
+	s.maxOverlayBytes.Store(maxOverlayBytes)
+	return s
 }
 
 func (s *ShardStaging) table() *Table {
@@ -488,8 +528,8 @@ func (s *ShardStaging) table() *Table {
 }
 
 func (s *ShardStaging) effectiveBudget(tbl *Table) int64 {
-	if s.maxOverlayBytes != 0 {
-		return s.maxOverlayBytes
+	if b := s.maxOverlayBytes.Load(); b != 0 {
+		return b
 	}
 	if tbl != nil {
 		return tbl.OverlayBudget()
@@ -728,7 +768,7 @@ func (s *ShardStaging) MinNonTruncatableLSN() uint64 {
 }
 
 // AdvanceCommit publishes the commit point without running apply.  the
-// replicator holds its lock until this call returns.
+// replicator owns its lock until this call returns.
 func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	if lsn == 0 {
 		return
@@ -757,7 +797,22 @@ func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 		return shard.ApplyResult{Err: queue.ErrClosed}
 	}
 
-	err := tbl.Apply(upTo)
+	hasCold := s.activeCold(tbl) != nil
+	var err error
+	switch {
+	case !hasCold && (s.inRecovery.Load() || (s.isReplicaOnly != nil && s.isReplicaOnly())):
+		// WAL replay and follower apply without cold storage
+		// always allocate with force and never stall on ArenaMaxBytes.
+		s.forceNextApply.Store(false)
+		err = tbl.ApplyForce(upTo)
+	case s.forceNextApply.Swap(false):
+		// SpillForHeadroom found no spillable headroom (e.g. all items leased
+		// or cap smaller than one record): force the head committed record so
+		// apply always progresses and excess surfaces in ArenaOverLimitBytes.
+		err = tbl.ApplyForceOne(upTo)
+	default:
+		err = tbl.Apply(upTo)
+	}
 	res := shard.ApplyResult{
 		AppliedThrough: tbl.AppliedLSN(),
 		Partial:        tbl.PartialApplyLSN() != 0,
@@ -844,8 +899,12 @@ type ShardEngineAdapter struct {
 	table     atomic.Pointer[Table]
 	tableGen  atomic.Uint64
 
-	arenaMaxOverride    atomic.Int64
-	hasArenaMaxOverride atomic.Bool
+	arenaMaxOverride       atomic.Int64
+	hasArenaMaxOverride    atomic.Bool
+	finalizeMaxOverride    atomic.Int64
+	hasFinalizeMaxOverride atomic.Bool
+	maxOverlayOverride     atomic.Int64
+	hasMaxOverlayOverride  atomic.Bool
 
 	needsPruneBeforeReplay atomic.Bool
 	closed                 atomic.Bool
@@ -911,13 +970,25 @@ func NewShardEngineAdapter(cfg ShardEngineAdapterConfig) *ShardEngineAdapter {
 		logBridge:       bridge,
 	}
 	bridge.tablePtr = &a.table
-	a.staging = newDynamicShardStaging(&a.table, cold, cfg.MaxOverlayBytes, a.pruneColdOnceBeforeReplay)
+	a.staging = newDynamicShardStaging(
+		&a.table,
+		cold,
+		cfg.MaxOverlayBytes,
+		func() bool {
+			rt := bridge.runtime()
+			return rt != nil && rt.ReplicaOnly()
+		},
+		a.pruneColdOnceBeforeReplay,
+	)
 	return a
 }
 
 // AttachLog connects the recovered table to the primary WAL.
 func (a *ShardEngineAdapter) AttachLog(log shard.Log) {
 	a.logBridge.SetLog(log)
+	if log != nil {
+		a.staging.inRecovery.Store(false)
+	}
 }
 
 // Table returns the adapter's currently active *Table (nil before Recover or after Close).
@@ -944,6 +1015,65 @@ func (a *ShardEngineAdapter) arenaMaxBytes() int64 {
 		return a.arenaMaxOverride.Load()
 	}
 	return a.baseOpts.ArenaMaxBytes
+}
+
+func (a *ShardEngineAdapter) setFinalizePoolMaxBytes(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = 0
+	} else if maxBytes < arenaFinalizeChunkSize {
+		maxBytes = arenaFinalizeChunkSize
+	}
+	a.finalizeMaxOverride.Store(maxBytes)
+	a.hasFinalizeMaxOverride.Store(true)
+	if tbl := a.table.Load(); tbl != nil {
+		tbl.SetFinalizePoolMaxBytes(maxBytes)
+	}
+}
+
+func (a *ShardEngineAdapter) finalizePoolMaxBytes() int64 {
+	if tbl := a.table.Load(); tbl != nil {
+		return tbl.FinalizePoolMaxBytes()
+	}
+	if a.hasFinalizeMaxOverride.Load() {
+		return a.finalizeMaxOverride.Load()
+	}
+	if a.baseOpts.FinalizePoolMaxBytes == 0 {
+		return DefaultFinalizePoolMaxBytes
+	}
+	if a.baseOpts.FinalizePoolMaxBytes < 0 {
+		return 0
+	}
+	return a.baseOpts.FinalizePoolMaxBytes
+}
+
+func (a *ShardEngineAdapter) setMaxOverlayBytes(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultOverlayBytes
+	}
+	a.maxOverlayOverride.Store(maxBytes)
+	a.hasMaxOverlayOverride.Store(true)
+	if a.staging != nil {
+		a.staging.maxOverlayBytes.Store(maxBytes)
+	}
+	if tbl := a.table.Load(); tbl != nil {
+		tbl.SetOverlayBudget(maxBytes)
+	}
+}
+
+func (a *ShardEngineAdapter) maxOverlayBytes() int64 {
+	if a.staging != nil {
+		return a.staging.effectiveBudget(a.table.Load())
+	}
+	if a.hasMaxOverlayOverride.Load() {
+		return a.maxOverlayOverride.Load()
+	}
+	if tbl := a.table.Load(); tbl != nil {
+		return tbl.OverlayBudget()
+	}
+	if a.baseOpts.OverlayBytes > 0 {
+		return a.baseOpts.OverlayBytes
+	}
+	return DefaultOverlayBytes
 }
 
 // Cold returns the configured ColdQueueStore, if any.
@@ -1029,6 +1159,17 @@ func (a *ShardEngineAdapter) newTable() (*Table, error) {
 			opts.MaxHotDRAMBytes = ov
 		}
 	}
+	if a.hasFinalizeMaxOverride.Load() {
+		ov := a.finalizeMaxOverride.Load()
+		if ov == 0 {
+			opts.FinalizePoolMaxBytes = -1 // unlimited
+		} else {
+			opts.FinalizePoolMaxBytes = ov
+		}
+	}
+	if a.hasMaxOverlayOverride.Load() {
+		opts.OverlayBytes = a.maxOverlayOverride.Load()
+	}
 	if opts.Observer != nil {
 		gen := a.tableGen.Add(1)
 		opts.Observer = a.wrapObserver(gen, opts.Observer)
@@ -1040,8 +1181,16 @@ func (a *ShardEngineAdapter) swapTable(next *Table) {
 	if old := a.table.Swap(next); old != nil && old != next {
 		_ = old.Close()
 	}
-	if next != nil && a.hasArenaMaxOverride.Load() {
-		next.SetArenaMaxBytes(a.arenaMaxOverride.Load())
+	if next != nil {
+		if a.hasArenaMaxOverride.Load() {
+			next.SetArenaMaxBytes(a.arenaMaxOverride.Load())
+		}
+		if a.hasFinalizeMaxOverride.Load() {
+			next.SetFinalizePoolMaxBytes(a.finalizeMaxOverride.Load())
+		}
+		if a.hasMaxOverlayOverride.Load() {
+			next.SetOverlayBudget(a.maxOverlayOverride.Load())
+		}
 	}
 }
 
@@ -1091,7 +1240,19 @@ func (a *ShardEngineAdapter) SpillForHeadroom(ctx context.Context, persistedLSN 
 	if persistedLSN > 0 {
 		tbl.SetPersistedCommitLSN(persistedLSN)
 	}
-	return tbl.spillForArenaHeadroomForApply()
+	allocBefore := tbl.arena.AllocatedBytes()
+	if err := tbl.spillForArenaHeadroomForApply(); err != nil {
+		return err
+	}
+	allocAfter := tbl.arena.AllocatedBytes()
+	maxBytes := tbl.arena.MaxBytes()
+	if allocAfter >= allocBefore || allocAfter == 0 || (maxBytes > 0 && allocAfter >= maxBytes) || a.staging.inRecovery.Load() {
+		// Nothing spillable (e.g. all items leased or record larger than cap),
+		// still at/over cap after spilling, or during WAL recovery: force the
+		// head committed record on the immediate retry so apply never stalls.
+		a.staging.forceNextApply.Store(true)
+	}
+	return nil
 }
 
 // Checkpoint saves the table and cold index at the same LSN.  a partial record
@@ -1212,6 +1373,8 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 		tbl.reconcileColdIndexOnOpenLocked(0, nil)
 	}
 
+	a.staging.inRecovery.Store(true)
+	a.staging.forceNextApply.Store(false)
 	a.swapTable(tbl)
 	if _, ok := a.cold.(coldqueue.CheckpointCutPruner); ok {
 		a.needsPruneBeforeReplay.Store(true)
@@ -1223,6 +1386,7 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 // index would leave references to discarded blocks.
 func (a *ShardEngineAdapter) WipeLocal() error {
 	a.needsPruneBeforeReplay.Store(false)
+	a.staging.forceNextApply.Store(false)
 	if a.cold != nil {
 		if err := a.cold.WipeForInstall(); err != nil {
 			return err
@@ -1717,6 +1881,7 @@ func (a *ShardEngineAdapter) VerifyCut(ctx context.Context, manifest shard.Snaps
 
 	verified = true
 	a.needsPruneBeforeReplay.Store(false)
+	a.staging.forceNextApply.Store(false)
 	a.swapTable(tbl)
 	return expectedLSN, nil
 }

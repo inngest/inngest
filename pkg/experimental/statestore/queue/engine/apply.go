@@ -9,6 +9,20 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
+func (t *Table) applyAllocPackedItemLocked(itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+	if t.applyForceArena {
+		return t.arena.AllocPackedItemForce(itemID, constraintKeys, payload)
+	}
+	return t.arena.AllocPackedItem(itemID, constraintKeys, payload)
+}
+
+func (t *Table) applyReallocPackedItemLocked(oldHandle ArenaHandle, oldEncodedLen uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
+	if t.applyForceArena {
+		return t.arena.ReallocPackedItemForce(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
+	}
+	return t.arena.ReallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
+}
+
 // applyRecordLocked deterministically applies all mutations in one committed
 // WAL record without reading any clock or RNG. Caller locks cmu (QueueCommit).
 //
@@ -176,7 +190,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 			}
 			st.mu.Unlock()
 			if needColdAlloc {
-				h, encLen, err := t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
+				h, encLen, err := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
 				if err != nil {
 					for _, pa := range preClaimHandles {
 						_ = t.arena.Free(pa.handle)
@@ -382,7 +396,7 @@ func (t *Table) recordRunTrackerAnomaly(kind uint8, groupID [16]byte, err error)
 // FinalizePointer.hw whenever the dedicated 64-byte finalize pool has headroom,
 // and durably stages any overflow into t.pendingFinalizes so apply never stalls
 // with ErrArenaFull even when a wide cancel exceeds FinalizePoolMaxBytes.
-// The caller locks cmu and must not lock any QueueStripe or QueueTracker.
+// the caller locks cmu and must not own any QueueStripe or QueueTracker.
 func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec) {
 	if len(specs) == 0 {
 		return
@@ -441,7 +455,7 @@ func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []Final
 // afterFinalizeSlotFreedLocked refills DRAM pending finalizes after a 64-byte
 // finalize slot is freed while reserving at least one slot for cold pending
 // finalizes whenever resident arrivals have reached the fairness streak cap.
-// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+// caller locks cmu and must not own any QueueStripe or QueueTracker.
 func (t *Table) afterFinalizeSlotFreedLocked(maxInline int) {
 	slotBytes := finalizeArenaAllocBytes()
 	hasCold := t.evictedPendingFinCount.Load() > 0 &&
@@ -567,7 +581,7 @@ func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 // errArenaOutOfMemory cleanly stops the batch and returns (materialized, nil);
 // infrastructure errors (e.g. closed arena or tracker capacity failure) are
 // surfaced to the caller.
-// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+// caller locks cmu and must not own any QueueStripe or QueueTracker.
 func (t *Table) materializePendingFinalizesLocked(maxBatch int, reserveForCold bool) (int, error) {
 	if maxBatch <= 0 {
 		maxBatch = 256
@@ -624,7 +638,7 @@ func (t *Table) materializePendingFinalizesLocked(maxBatch int, reserveForCold b
 // materializeOnePendingFinalizeForceLocked materializes the front pending
 // finalize entry via AllocPackedFinalizeItemForce for the anti-starvation
 // progress slot when all finalize pool slots are pinned by sleeping retries.
-// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+// caller locks cmu and must not own any QueueStripe or QueueTracker.
 func (t *Table) materializeOnePendingFinalizeForceLocked() (int, error) {
 	pe, ok := t.pendingFinalizes.PeekFront()
 	if !ok {
@@ -669,7 +683,7 @@ const maxSpillHotFinalizeProbes = 64
 // 64-byte finalize pool slot for a committed follower OpClaim(F). Probes are
 // capped at maxSpillHotFinalizeProbes total entries examined across stripes; on
 // exhaustion callers fall back immediately to AllocPackedFinalizeItemForce.
-// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+// caller locks cmu and must not own any QueueStripe or QueueTracker.
 func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, excludeGID [16]byte) bool {
 	probes := 0
 	spillFromPSLocked := func(st *stripe, ptr queue.PointerKey, ps *pointerState) bool {
@@ -1115,7 +1129,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	encLens := make([]uint32, len(succs))
 	for i := range succs {
 		s := &succs[i]
-		h, encLen, err := t.arena.AllocPackedItem(s.ItemID, s.ConstraintKeys, s.Payload)
+		h, encLen, err := t.applyAllocPackedItemLocked(s.ItemID, s.ConstraintKeys, s.Payload)
 		if err != nil {
 			for j := 0; j < i; j++ {
 				_ = t.arena.Free(handles[j])
@@ -1539,7 +1553,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 	}
 
-	h, encLen, err := t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
+	h, encLen, err := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
 	if err != nil {
 		st.mu.Unlock()
 		if errors.Is(err, errArenaOutOfMemory) {

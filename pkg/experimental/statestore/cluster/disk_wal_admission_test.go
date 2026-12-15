@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func assertOverloadReason(t *testing.T, err error, want shard.OverloadReason, la
 	}
 }
 
-func newStage7FourEngineNode(
+func newFourEngineNode(
 	t *testing.T,
 	ctx context.Context,
 	clk *sim.SimClock,
@@ -115,7 +116,7 @@ func newStage7FourEngineNode(
 		Coordinator:                coord,
 		Transport:                  mt.Client(addr),
 		WALFS:                      walFS,
-		ShardFSFactory:             makeStage6SimShardFSFactory(7100),
+		ShardFSFactory:             makeSimShardFSFactory(7100),
 		WALSegmentBytes:            64 << 10,
 		WALDelay:                   walDelay,
 		WALMaxPendingBytes:         walMaxPending,
@@ -205,7 +206,7 @@ func callIdemClaimRPC(ctx context.Context, node *Node, tbl *Table, idemSID uint3
 	return nil
 }
 
-func TestStage7DiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
+func TestDiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -217,7 +218,7 @@ func TestStage7DiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 	walFS := sim.NewSimFS(sim.NewRand(7001))
 	walFS.SetCapacityLimit(walCapBytes)
 
-	node, client, _, tbl, runSID, idemSID, kvSID, queueSID := newStage7FourEngineNode(
+	node, client, _, tbl, runSID, idemSID, kvSID, queueSID := newFourEngineNode(
 		t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 90, 85, probeInterval,
 	)
 
@@ -233,7 +234,7 @@ func TestStage7DiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 	}
 
 	makeKVKey := func(name string) kvstore.Key {
-		k, err := kvstore.NewKey(tenant, kvstore.KindValue, "stage7", name)
+		k, err := kvstore.NewKey(tenant, kvstore.KindValue, "admission", name)
 		require.NoError(t, err)
 		return k
 	}
@@ -431,7 +432,7 @@ func TestStage7DiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 	require.NoError(t, err, "Queue Enqueue must recover after disk drops below 85%")
 }
 
-func TestStage7WALPendingBytesCapAllFourEngines(t *testing.T) {
+func TestWALPendingBytesCapAllFourEngines(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -441,13 +442,13 @@ func TestStage7WALPendingBytesCapAllFourEngines(t *testing.T) {
 	// Tiny WALMaxPendingBytes (4 KiB) with long WALDelay so buffered writes stay
 	// pending until explicitly flushed.
 	const maxPending int64 = 4 << 10
-	node, client, _, tbl, runSID, idemSID, kvSID, queueSID := newStage7FourEngineNode(
+	node, client, _, tbl, runSID, idemSID, kvSID, queueSID := newFourEngineNode(
 		t, ctx, clk, walFS, 10*time.Second, maxPending, 0, 0, 500*time.Millisecond,
 	)
 	require.Equal(t, maxPending, node.WALCoordinator().MaxWALPendingBytes())
 
 	// Pause WAL flush by appending a buffered record > maxPending on an unused
-	// shard ID (auto-sync off) while WALDelay=10s holds it in the WAL buffer.
+	// shard ID (auto-sync off) while WALDelay=10s keeps it in the WAL buffer.
 	_, err := node.WALCoordinator().WAL().Append(wal.Record{
 		Type:    wal.RecSaveStep,
 		ShardID: 9999,
@@ -467,7 +468,7 @@ func TestStage7WALPendingBytesCapAllFourEngines(t *testing.T) {
 		BucketVer: 1,
 		BucketID:  1,
 	}
-	kvKey, err := kvstore.NewKey(tenant, kvstore.KindValue, "stage7-wal", "k1")
+	kvKey, err := kvstore.NewKey(tenant, kvstore.KindValue, "admission-wal", "k1")
 	require.NoError(t, err)
 	rid := ulid.MustNew(uint64(clk.NowMS())+1, nil)
 
@@ -527,7 +528,7 @@ func TestStage7WALPendingBytesCapAllFourEngines(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestStage7ENOSPCStillHaltsWALCleanly(t *testing.T) {
+func TestENOSPCStillHaltsWALCleanly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -536,7 +537,7 @@ func TestStage7ENOSPCStillHaltsWALCleanly(t *testing.T) {
 	walFS := sim.NewSimFS(sim.NewRand(7301))
 	walFS.SetCapacityLimit(walCapBytes)
 
-	node, client, _, _, _, _, _, _ := newStage7FourEngineNode(
+	node, client, _, _, _, _, _, _ := newFourEngineNode(
 		t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 90, 85, 500*time.Millisecond,
 	)
 	require.False(t, node.WALCoordinator().DiskFull())
@@ -566,4 +567,313 @@ func TestStage7ENOSPCStillHaltsWALCleanly(t *testing.T) {
 		Payload: []byte("after-halt"),
 	})
 	require.ErrorIs(t, err2, wal.ErrWALHalted)
+}
+
+func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
+	t.Run("isIgnorableQueueLoopErr_ignores_overload_errors_only", func(t *testing.T) {
+		for _, reason := range []shard.OverloadReason{
+			shard.OverloadDiskFull,
+			shard.OverloadWALPending,
+			shard.OverloadArenaMemory,
+			shard.OverloadOverlayBudget,
+			shard.OverloadStagedRecords,
+			shard.OverloadBackpressure,
+		} {
+			oe := &shard.OverloadError{Reason: reason, Detail: "test"}
+			require.True(t, isIgnorableQueueLoopErr(oe), "reason=%s must be ignorable", reason)
+			require.True(t, isIgnorableQueueLoopErr(fmt.Errorf("wrapped: %w", oe)), "wrapped reason=%s must be ignorable", reason)
+		}
+		require.False(t, isIgnorableQueueLoopErr(errors.New("unexpected io corruption")))
+		require.False(t, isIgnorableQueueLoopErr(&shard.OverloadError{Reason: shard.OverloadDiskFull, Err: wal.ErrWALHalted}))
+	})
+
+	t.Run("growth_writes_reject_while_deletes_acks_tombstones_sweeps_scavenge_succeed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		const walCapBytes int64 = 1 << 20
+		const fillerFile = "sim_growth_only_filler.bin"
+		const probeInterval = 500 * time.Millisecond
+
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(7401))
+		walFS.SetCapacityLimit(walCapBytes)
+
+		node, client, _, _, runSID, idemSID, kvSID, queueSID := newFourEngineNode(
+			t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 90, 85, probeInterval,
+		)
+
+		var tenant [32]byte
+		tenant[0] = 9
+		makeKVKey := func(name string) kvstore.Key {
+			k, err := kvstore.NewKey(tenant, kvstore.KindValue, "growth", name)
+			require.NoError(t, err)
+			return k
+		}
+		var groupScope, groupID [16]byte
+		binary.BigEndian.PutUint64(groupScope[8:], 99)
+		groupID[15] = 4
+		ptr := stqueue.PointerKey{
+			Scope:     stqueue.ScopePath{L4: groupScope},
+			BucketVer: 1,
+			BucketID:  1,
+		}
+
+		// Seed live state across all 4 engines BEFORE disk-full trips.
+		seedRunID := ulid.MustNew(uint64(clk.NowMS()), nil)
+		_, err := node.Engine(runSID).CreateRecord(ctx, record.CreateRecordReq{
+			ID:     seedRunID,
+			Meta:   record.RecordMeta{ID: seedRunID},
+			Events: [][]byte{[]byte("seed-run")},
+		})
+		require.NoError(t, err)
+
+		origExpMS := clk.NowMS() + int64(time.Hour/time.Millisecond)
+		_, st, err := node.IdemStore(idemSID).Claim(ctx, "acct-g", "idem-tomb", seedRunID, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, IdemClaimCreated, st)
+
+		kvDelKey := makeKVKey("kv-to-delete")
+		kvExpKey := makeKVKey("kv-to-expire")
+		require.NoError(t, node.KVShard(kvSID).WithTable(func(kt *kvengine.Table) error {
+			if _, sErr := kt.Set(ctx, kvstore.SetReq{Key: kvDelKey, Value: []byte("del-me"), TTL: time.Hour}); sErr != nil {
+				return sErr
+			}
+			_, sErr := kt.Set(ctx, kvstore.SetReq{Key: kvExpKey, Value: []byte("exp-me"), TTL: 100 * time.Millisecond})
+			return sErr
+		}))
+
+		// Seed 2 queue items: claim both (one for AckLease, one with short lease for Scavenge).
+		var ackItemHash stqueue.ItemKey
+		var ackLeaseToken uint64
+		require.NoError(t, node.QueueShard(queueSID).WithTable(func(qt *queueengine.Table) error {
+			if _, eErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte("q-ack"),
+				GroupID: groupID,
+				AtMS:    clk.NowMS(),
+				Payload: []byte("p-ack"),
+			}); eErr != nil {
+				return eErr
+			}
+			if _, eErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte("q-scav"),
+				GroupID: groupID,
+				AtMS:    clk.NowMS(),
+				Payload: []byte("p-scav"),
+			}); eErr != nil {
+				return eErr
+			}
+			c1, cErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   1,
+				OwnerID:    [16]byte{1},
+				LeaseTTLMS: 60_000,
+			})
+			if cErr != nil {
+				return cErr
+			}
+			require.Len(t, c1.Items, 1)
+			ackItemHash = c1.Items[0].ItemIDHash
+			ackLeaseToken = c1.Items[0].LeaseToken
+
+			c2, cErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   1,
+				OwnerID:    [16]byte{2},
+				LeaseTTLMS: 100, // expires after 100ms
+			})
+			if cErr != nil {
+				return cErr
+			}
+			require.Len(t, c2.Items, 1)
+			return nil
+		}))
+
+		// Trip diskFull (>90%) and advance past short TTLs (500ms >= 100ms).
+		setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*93)/100)
+		clk.Advance(probeInterval)
+		require.Eventually(t, func() bool {
+			return node.WALCoordinator().DiskFull()
+		}, 2*time.Second, 2*time.Millisecond)
+
+		// 1. Growth writes on ALL 4 engines MUST reject with OverloadDiskFull.
+		newRunID := ulid.MustNew(uint64(clk.NowMS())+1, nil)
+		_, runErr := client.CreateRecord(ctx, record.CreateRecordReq{
+			ID:     newRunID,
+			Meta:   record.RecordMeta{ID: newRunID},
+			Events: [][]byte{[]byte("grow-run")},
+		})
+		assertOverloadReason(t, runErr, shard.OverloadDiskFull, "growth run")
+
+		_, _, idemErr := node.IdemStore(idemSID).Claim(ctx, "acct-g", "idem-grow", newRunID, time.Hour)
+		assertOverloadReason(t, idemErr, shard.OverloadDiskFull, "growth idem")
+
+		_, kvErr := client.KVSet(ctx, kvstore.SetReq{Key: makeKVKey("kv-grow"), Value: []byte("grow"), TTL: time.Hour})
+		assertOverloadReason(t, kvErr, shard.OverloadDiskFull, "growth kv")
+
+		_, qErr := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("q-grow"),
+			GroupID: groupID,
+			AtMS:    clk.NowMS(),
+			Payload: []byte("grow"),
+		})
+		assertOverloadReason(t, qErr, shard.OverloadDiskFull, "growth queue")
+
+		// 2. Deletes, idempotency tombstones, KV sweeps, queue acks, and queue scavenge MUST SUCCEED!
+		require.NoError(t, node.Engine(runSID).DeleteRecord(ctx, record.DeleteRecordReq{ID: seedRunID}),
+			"Run DeleteRecord must bypass disk-full admission")
+
+		require.NoError(t, node.IdemStore(idemSID).TombstoneWithRunID(ctx, "acct-g", "idem-tomb", seedRunID, origExpMS),
+			"Idem TombstoneWithRunID must bypass disk-full admission")
+		_, tombStatus := node.IdemStore(idemSID).Lookup("acct-g", "idem-tomb")
+		require.Equal(t, IdemClaimTombstone, tombStatus)
+
+		require.NoError(t, node.KVShard(kvSID).WithTable(func(kt *kvengine.Table) error {
+			if dErr := kt.Delete(ctx, kvstore.DeleteReq{Key: kvDelKey}); dErr != nil {
+				return dErr
+			}
+			_, _, sErr := kt.Sweep(ctx, nil, 16)
+			return sErr
+		}), "KV Delete and Sweep must bypass disk-full admission")
+
+		require.NoError(t, node.QueueShard(queueSID).WithTable(func(qt *queueengine.Table) error {
+			if aErr := qt.AckLease(ctx, stqueue.AckLeaseReq{ItemIDHash: ackItemHash, LeaseToken: ackLeaseToken}); aErr != nil {
+				return aErr
+			}
+			_, scErr := qt.Scavenge(ctx, stqueue.ScavengeReq{})
+			return scErr
+		}), "Queue AckLease and Scavenge must bypass disk-full admission")
+	})
+
+	t.Run("dual_volume_wal_and_datadir_probing", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		const (
+			walCapBytes   int64  = 1 << 20
+			dataCapBytes  uint64 = 10 << 30 // 10 GiB simulated DataDir volume
+			probeInterval        = 500 * time.Millisecond
+		)
+
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(7501))
+		walFS.SetCapacityLimit(walCapBytes)
+		// Keep WALFS comfortably at 10% used (90% free) throughout the test!
+		setSimFSUsedTarget(t, walFS, "wal_small.bin", walCapBytes, (walCapBytes*10)/100)
+
+		var dataFreeBytes atomic.Uint64
+		dataFreeBytes.Store((dataCapBytes * 80) / 100) // 20% used initially
+
+		coord := NewMemCoordinator(clk)
+		mt := NewMemTransport(clk)
+		const addr = "127.0.0.1:19255"
+
+		_, err := coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{
+				ID:            "n-dual",
+				Addr:          addr,
+				AZ:            "az-a",
+				BootID:        "n-dual-boot-1",
+				Voter:         true,
+				FormatVersion: CurrentFormatVersion,
+			},
+		})
+		require.NoError(t, err)
+		tbl, err := coord.Propose(ctx, Command{
+			Type:          CmdInit,
+			RF:            1,
+			LeaseTTLMS:    30_000,
+			NumIdemShards: 1,
+		})
+		require.NoError(t, err)
+		idemSID := tbl.IdemShardIDs[0]
+
+		node, err := NewNode(NodeConfig{
+			NodeID:             "n-dual",
+			Addr:               addr,
+			AZ:                 "az-a",
+			BootID:             "n-dual-boot-1",
+			Voter:              true,
+			RF:                 1,
+			Clock:              clk,
+			Coordinator:        coord,
+			Transport:          mt.Client(addr),
+			WALFS:              walFS,
+			ShardFSFactory:     makeSimShardFSFactory(7510),
+			WALSegmentBytes:    64 << 10,
+			DisableLZ4WAL:      true,
+			DiskRejectUsedPct:  90,
+			DiskRecoverUsedPct: 85,
+			DiskProbeInterval:  probeInterval,
+			ReportInterval:     10 * time.Second,
+			KeyTTL:             24 * time.Hour,
+			DataDirDiskSpaceFn: func() (uint64, uint64, bool) {
+				return dataFreeBytes.Load(), dataCapBytes, true
+			},
+		})
+		require.NoError(t, err)
+		mt.Register(addr, node.HandleRPC)
+		t.Cleanup(func() { _ = node.Close() })
+
+		require.NoError(t, node.Start(ctx))
+		require.Eventually(t, func() bool {
+			rep := node.Replica(idemSID)
+			return rep != nil && rep.IsOpen()
+		}, 5*time.Second, 5*time.Millisecond)
+
+		require.False(t, node.WALCoordinator().DiskFull())
+		rid0 := ulid.MustNew(uint64(clk.NowMS()), nil)
+		_, _, err = node.IdemStore(idemSID).Claim(ctx, "acct-d", "k0", rid0, time.Hour)
+		require.NoError(t, err)
+
+		// DataDir hits 93% used (7% free) while WAL still has 90% free!
+		dataFreeBytes.Store((dataCapBytes * 7) / 100)
+		clk.Advance(probeInterval)
+		require.Eventually(t, func() bool {
+			return node.WALCoordinator().DiskFull()
+		}, 2*time.Second, 2*time.Millisecond, "DataDir > 90%% used must trip DiskFull even when WAL is 90%% free")
+
+		// Verify DiskSpaceSnapshot reports the constrained DataDir volume.
+		snapFree, snapTotal, snapFull := node.WALCoordinator().DiskSpaceSnapshot()
+		require.True(t, snapFull)
+		require.Equal(t, dataCapBytes, snapTotal)
+		require.Equal(t, (dataCapBytes*7)/100, snapFree)
+
+		// Primary growth write rejects with OverloadDiskFull.
+		rid1 := ulid.MustNew(uint64(clk.NowMS())+1, nil)
+		_, _, err = node.IdemStore(idemSID).Claim(ctx, "acct-d", "k1", rid1, time.Hour)
+		assertOverloadReason(t, err, shard.OverloadDiskFull, "dual-volume datadir full")
+
+		// SendReport refreshes both volumes and publishes DataDir's constrained space.
+		_, err = node.SendReport(ctx)
+		require.NoError(t, err)
+		reps := coord.LatestReports()
+		st, ok := reps["n-dual"]
+		require.True(t, ok)
+		require.Equal(t, dataCapBytes, st.Report.DiskTotalBytes)
+		require.Equal(t, (dataCapBytes*7)/100, st.Report.DiskFreeBytes)
+
+		// Hysteresis: DataDir drops to 87% used (13% free) -> MUST stay diskFull!
+		dataFreeBytes.Store((dataCapBytes * 13) / 100)
+		clk.Advance(probeInterval)
+		require.Eventually(t, func() bool {
+			free, total, _ := node.WALCoordinator().DiskSpaceSnapshot()
+			return total == dataCapBytes && free == (dataCapBytes*13)/100
+		}, 2*time.Second, 2*time.Millisecond)
+		require.True(t, node.WALCoordinator().DiskFull())
+
+		// Recovery: DataDir drops to 70% used (30% free) -> DiskFull clears and writes succeed!
+		dataFreeBytes.Store((dataCapBytes * 30) / 100)
+		clk.Advance(probeInterval)
+		require.Eventually(t, func() bool {
+			return !node.WALCoordinator().DiskFull()
+		}, 2*time.Second, 2*time.Millisecond, "DataDir < 85%% used must clear DiskFull")
+
+		_, _, err = node.IdemStore(idemSID).Claim(ctx, "acct-d", "k1", rid1, time.Hour)
+		require.NoError(t, err)
+	})
 }

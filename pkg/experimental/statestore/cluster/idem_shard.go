@@ -139,7 +139,7 @@ type idemSnapItem struct {
 // dropped by Truncate/Reset/Close.
 //
 // Channels (ch, bound) are lazy-allocated only when a second caller contends on
-// the gate, and lsn0 holds the single bound LSN inline so uncontended Claims
+// the gate, and lsn0 contains the single bound LSN inline so uncontended Claims
 // perform zero heap allocations for gate tracking.
 type idemKeyGate struct {
 	ch          chan struct{}
@@ -246,7 +246,7 @@ type idemStripe struct {
 	entries map[idemMapKey]idemEntry
 	// pebbleDelGen increments whenever TombstoneWithRunID deletes an expired
 	// key from Pebble so drainOverlayToPebbleReclaimLocked can apply overlay
-	// batches without holding mu and never write a stale pre-delete copy.
+	// batches without locking mu and never write a stale pre-delete copy.
 	pebbleDelGen atomic.Uint64
 
 	// gateCount mirrors len(gates) so Claim's read-only fast path can verify
@@ -258,7 +258,7 @@ type idemStripe struct {
 }
 
 // IdemStore is a WAL-backed, 16-stripe idempotency store for 24-hour keys and
-// tombstones backing ShardKindIdem shards. Stripes hold committed entries only;
+// tombstones backing ShardKindIdem shards.  Stripes contain committed entries only;
 // all WAL staging, commit, apply, fencing, truncation, reclaim, recovery, and
 // snapshot-install lifecycle runs on the shared *shard.Runtime.
 type IdemStore struct {
@@ -460,6 +460,24 @@ func (s *IdemStore) Runtime() *shard.Runtime { return s.rt }
 // Watermarks reports the shard's current LSN watermarks without blocking writes.
 func (s *IdemStore) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 
+// SetMaxStagingBytes dynamically updates the ListStaging payload byte cap
+// enforced on follower replication admission. Values <= 0 disable the byte cap.
+func (s *IdemStore) SetMaxStagingBytes(maxBytes int64) {
+	if s == nil || s.engAdapter == nil || s.engAdapter.staging == nil {
+		return
+	}
+	s.engAdapter.staging.SetMaxBytes(maxBytes)
+}
+
+// MaxStagingBytes returns the current ListStaging payload byte cap
+// (0 = unbounded).
+func (s *IdemStore) MaxStagingBytes() int64 {
+	if s == nil || s.engAdapter == nil || s.engAdapter.staging == nil {
+		return 0
+	}
+	return s.engAdapter.staging.MaxBytes()
+}
+
 func idemStripeIndex(accountID, key string) int {
 	var d xxhash.Digest
 	_, _ = d.WriteString(accountID)
@@ -536,7 +554,7 @@ func (s *IdemStore) HasPendingReclaim() bool {
 	return s.rt.HasPendingReclaim()
 }
 
-// HasSweepableData reports whether the shard may hold live or expired
+// HasSweepableData reports whether the shard can contain live or expired
 // idempotency keys that need periodic expiry sweeping.
 func (s *IdemStore) HasSweepableData() bool {
 	return s.hasData.Load()
@@ -905,7 +923,7 @@ func (s *IdemStore) drainCommittedToApplied(ctx context.Context, targetLSN uint6
 //
 // Same-key decisions are serialized on the primary via a per-key gate held
 // until the staged WAL record is applied or truncated (even on caller context
-// cancellation). Stripes hold committed entries only.
+// cancellation).  Stripes contain committed entries only.
 func (s *IdemStore) Claim(
 	ctx context.Context,
 	accountID string,
@@ -1080,7 +1098,7 @@ func (s *IdemStore) Claim(
 	staged, stageErr := s.rt.StageWithHook(payload, func(id shard.RecordID) error {
 		// Runs while Runtime.stageMu.RLock() is STILL held so Fence,
 		// AppendTermBarrier, Truncate, and Reset cannot race ahead of
-		// staging enqueue or key-gate LSN binding (U0).
+		// staging enqueue or key-gate LSN binding.
 		s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
 		gateOwned = false
 		if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
@@ -1259,7 +1277,7 @@ func (s *IdemStore) TombstoneWithRunID(
 		payload := encodeIdemWALPayload(idemWALOpTombstone, accountID, key, runID, targetExp)
 
 		s.stageOrderMu.Lock()
-		stRes, stageErr := s.rt.StageWithHook(payload, func(id shard.RecordID) error {
+		stRes, stageErr := s.rt.StageWithHookBypassAdmission(payload, func(id shard.RecordID) error {
 			s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
 			gateOwned = false
 			if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
@@ -1592,7 +1610,7 @@ func (s *IdemStore) sweepExpiredReclaimLocked(ctx context.Context) (int, error) 
 			// Skip the secondary primary-key iterator probe when sweepPebbleExpired
 			// already observed remaining live keys (unexpired expiry entry or
 			// budget/time stop), or when no keys were removed and Pebble is already
-			// known to hold primary keys.
+			// known to contain primary keys.
 			if pebbleHasRemaining {
 				s.pebble.hasPrimaryKeys.Store(true)
 				canClear = false
@@ -1621,7 +1639,7 @@ func (s *IdemStore) sweepExpiredReclaimLocked(ctx context.Context) (int, error) 
 }
 
 // checkpointMemoryReclaimLocked implements Engine.Checkpoint for in-memory
-// IdemStore (with or without SnapFS). Caller holds Runtime.reclaimMu.
+// IdemStore (with or without SnapFS).  the caller owns Runtime.reclaimMu.
 func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint64) shard.CheckpointResult {
 	if err := ctx.Err(); err != nil {
 		return shard.CheckpointResult{Err: contextCauseOrErr(ctx)}

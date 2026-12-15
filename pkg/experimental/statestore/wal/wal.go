@@ -48,7 +48,7 @@ var (
 	ErrInvalidTermBarrier = errors.New("statestore/wal: invalid term barrier")
 	// ErrTruncateBelowCommitted is returned when AppendShardTruncate targets
 	// an LSN below the commit point persisted in wal.ckpt or recorded in
-	// memory.  cold blocks and aux segments can hold state up to that point,
+	// memory.  cold blocks and aux segments can store state up to that point,
 	// so the truncate is not written and the shard needs a full catchup.
 	ErrTruncateBelowCommitted = errors.New("statestore/wal: truncate below persisted commit point")
 )
@@ -198,7 +198,7 @@ type StagedAppend struct {
 // for Stats.FsyncDurationBuckets and WAL.DrainFsyncDurationBuckets, matching
 // metrics.StatestoreLatencyBoundaries. Bucket i counts observations with
 // duration <= FsyncDurationBoundsUS[i] (and > previous bound); bucket 15
-// holds overflow observations (> 5_000_000 us).
+// contains overflow observations (> 5_000_000 us).
 var FsyncDurationBoundsUS = [15]int64{
 	25, 50, 100, 250, 500,
 	1_000, 2_500, 5_000, 10_000, 25_000, 50_000,
@@ -274,7 +274,7 @@ type segmentMeta struct {
 
 	// committed tracks the highest per-shard commit watermark piggybacked onto
 	// batches in this segment (nil when none). Retained on sealed segments so
-	// Reclaim persists wal.ckpt before deleting any segment that holds a commit
+	// reclaim persists wal.ckpt before deleting any segment that contains a commit
 	// watermark above wal.ckpt.
 	committed map[uint32]uint64
 
@@ -385,7 +385,7 @@ const (
 	walPendingMaxCap = 4096
 	// walInlineArenaThreshold is the maximum payload size copied into the
 	// reusable pendingArena under w.mu. Payloads above this threshold are
-	// cloned and hashed before acquiring w.mu to keep the lock hold short and
+	// cloned and hashed before acquiring w.mu to keep the time under the lock short and
 	// prevent multi-MiB payloads from ballooning pendingArena.
 	walInlineArenaThreshold = 4 << 10
 )
@@ -468,6 +468,7 @@ type WAL struct {
 	fsyncBucketsDelta [16]atomic.Uint64
 	lastFsyncUS       atomic.Int64
 	maxFsyncUS        atomic.Int64
+	windowMaxFsyncUS  atomic.Int64
 
 	halted       bool
 	haltedAtomic atomic.Bool
@@ -671,7 +672,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		// SegmentHeaderSize + shardStateSize), so any sole segment with
 		// size <= SegmentHeaderSize is an incomplete initial-creation orphan
 		// (e.g. ENOSPC during header write). Any larger sole segment with a
-		// corrupt header holds BaseLSN and per-shard LastTerm floors and must
+		// corrupt header contains BaseLSN and per-shard LastTerm floors and must
 		// fail closed.
 		orphan := (hasPriorSegment && isLast && (size <= SegmentHeaderSize || !hasValidBatchAfter(f, sf.id, SegmentHeaderSize, size, w.durableLSN, w.perShardLSN))) ||
 			(!hasPriorSegment && isLast && size <= SegmentHeaderSize)
@@ -1717,7 +1718,7 @@ func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error)
 
 // AppendStaged atomically validates rec, assigns its monotonic LSN and
 // per-shard PrefixHash, and stages it into the in-memory pending batch without
-// blocking on disk Fdatasync. Callers holding shard/sprig locks should release
+// blocking on disk Fdatasync.  callers with shard/sprig locks should release
 // them before calling WaitDurable(sa).
 func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
 	return w.appendStaged(rec, forceSync, false)
@@ -2099,7 +2100,7 @@ type stagedLargePayload struct {
 // and per-shard PrefixHashes, and stages them into the in-memory pending batch
 // under a single w.mu.Lock() acquisition without blocking on disk Fdatasync
 // (unless w.pending must flush first to keep the batch within
-// maxDecodableBatchRawBytes). Callers holding shard/sprig locks should release
+// maxDecodableBatchRawBytes).  callers with shard/sprig locks should release
 // them before calling WaitDurable(sa).
 //
 // When recs is empty, AppendBatchStaged returns StagedAppend{LSN: StagedLSN()}
@@ -2253,7 +2254,7 @@ func (w *WAL) AppendSync(rec Record) (uint64, error) {
 func (w *WAL) AppendShardReset(shardID uint32, term, newLSN, prefixHash uint64) error {
 	targetCkpt := resetTargetCkpt(newLSN)
 
-	// Hold ckptMu across durable RecShardReset append and lowering wal.ckpt so
+	// lock ckptMu across durable RecShardReset append and lowering wal.ckpt so
 	// no concurrent WriteCheckpoints can race a stale pre-reset checkpoint onto
 	// disk, and so wal.ckpt is never lowered before RecShardReset is durable.
 	w.ckptMu.Lock()
@@ -2401,7 +2402,7 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 
 // clampCkptAndCommittedLocked clamps shardID's checkpoint to <= targetCkpt and
 // its committed LSN watermark to <= targetLSN, rewriting wal.ckpt if either
-// value was lowered. Caller must hold w.ckptMu.Lock() and must NOT hold w.mu.
+// value was lowered.  the caller locks w.ckptMu and leaves w.mu unlocked.
 func (w *WAL) clampCkptAndCommittedLocked(shardID uint32, targetCkpt, targetLSN uint64, commitAlreadyClamped bool) error {
 	var (
 		ckptChanged   bool
@@ -2924,7 +2925,7 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, 
 }
 
 // waitOrLeadFlushLocked ensures all records with seq <= targetSeq are durable
-// on disk via leader/follower group commit. Caller must hold w.mu.Lock(); on
+// on disk via leader/follower group commit.  the caller locks w.mu; on
 // return w.mu.Lock() is still held.
 func (w *WAL) waitOrLeadFlushLocked(targetSeq uint64) error {
 	for w.durableSeq < targetSeq {
@@ -2952,7 +2953,7 @@ func (w *WAL) waitOrLeadFlushLocked(targetSeq uint64) error {
 // flush leader, releasing w.mu across segment creation, encoding, Pwrite,
 // Fdatasync, and post-sync segment rotation so concurrent writers keep staging
 // into a recycled pending buffer.
-// Caller must hold w.mu.Lock() with !w.flushing && len(w.pending) > 0.
+// the caller locks w.mu with !w.flushing && len(w.pending) > 0.
 func (w *WAL) leadFlushLocked() error {
 	if w.halted {
 		return w.haltedErrLocked()
@@ -3412,7 +3413,7 @@ func sortedCommitsFromMap(m map[uint32]uint64) []checkpointEntry {
 
 // sealAndRotateOffLockLocked seals the active segment's footer and opens the
 // next active segment with all disk I/O executed off w.mu.
-// Caller must hold w.mu.Lock() with w.flushing == true and w.active != nil.
+// the caller locks w.mu with w.flushing == true and w.active != nil.
 func (w *WAL) sealAndRotateOffLockLocked() error {
 	seg := w.active
 	spans := sortedSpansFromMap(seg.shardSpans)
@@ -3439,7 +3440,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	// Release w.mu across footer write/Fdatasync and next-segment creation so
 	// concurrent writers keep staging into w.pending without blocking. Keep
 	// oldFile open until we re-acquire exclusive w.mu.Lock() so any concurrent
-	// Replay holding w.mu.RLock() never reads from a closed handle.
+	// replay with w.mu read-locked never reads from a closed handle.
 	w.mu.Unlock()
 
 	var sealErr error
@@ -3466,7 +3467,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	}
 
 	// Footer is durable; detach oldFile under exclusive w.mu.Lock(). If any
-	// off-lock replay holds a pin on this segment, defer closing oldFile until
+	// off-lock replay pins this segment, defer closing oldFile until
 	// the last reader unpins it.
 	seg.file = nil
 	seg.sealed = true
@@ -3538,7 +3539,7 @@ func (w *WAL) unpinReplayPlans(plans []replaySegPlan) {
 }
 
 // Replay replays all durable records with LSN >= fromLSN across all retained
-// segments in segment order without holding w.mu across disk I/O or callbacks.
+// segments in segment order without locking w.mu across disk I/O or callbacks.
 func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
 	w.mu.Lock()
 	if w.closed || w.closing {
@@ -3691,7 +3692,7 @@ func (s *segmentMeta) endOfBatches() int64 {
 }
 
 // replaySegmentPlan reads batch frames starting at plan.startOff without
-// holding w.mu. When filterShard is true, plan.endLimit is inclusive of the
+// owning w.mu.  When filterShard is true, plan.endLimit is inclusive of the
 // batch starting at plan.endLimit (ShardSpan.LastOff); otherwise plan.endLimit
 // is the exclusive end of batch data. When plan.skipBatchOff >= 0, records at
 // batch offset plan.skipBatchOff with index <= plan.skipUpToIdx are skipped.
@@ -3986,7 +3987,7 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 		}
 
 		// Before deleting any segment that carried piggybacked commit
-		// watermarks above what wal.ckpt currently holds, flush wal.ckpt so
+		// watermarks above what wal.ckpt currently contains, flush wal.ckpt so
 		// deleting segments never loses durable PersistedCommittedLSN state.
 		needCkptFlush := false
 		if eligibleCnt > 0 {
@@ -4163,7 +4164,7 @@ func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpo
 			clamped = true
 			continue
 		}
-		// a forgotten shard no longer holds sealed segments.  recovery still
+		// a forgotten shard no longer prevents reclamation of sealed segments.  recovery still
 		// needs its checkpoint and commit position from wal.ckpt.
 		w.forgotten[fe.ShardID] = fe.LSN
 	}
@@ -4490,7 +4491,7 @@ func (w *WAL) PersistedCommittedLSN(shardID uint32) uint64 {
 }
 
 // syncDirtyCommitLocked keeps dirtyCommitted synchronized with whether
-// committed[sid] > persistedCommitted[sid]. Caller must hold w.commitMu.Lock().
+// committed[sid] > persistedCommitted[sid].  the caller locks w.commitMu.
 func (w *WAL) syncDirtyCommitLocked(sid uint32) {
 	if w.committed[sid] > w.persistedCommitted[sid] {
 		w.dirtyCommitted[sid] = struct{}{}
@@ -4624,8 +4625,8 @@ func (w *WAL) PersistCommittedLSN(shardID uint32, lsn uint64) error {
 }
 
 // hasUnpersistedCommittedLocked reports whether any shard has a recorded
-// committed LSN above its last persisted watermark. Caller must hold
-// w.commitMu.RLock() or w.commitMu.Lock().
+// committed LSN above its last persisted watermark.  the caller locks
+// w.commitMu for reading or writing.
 func (w *WAL) hasUnpersistedCommittedLocked() bool {
 	return len(w.dirtyCommitted) > 0
 }
@@ -4714,8 +4715,8 @@ func (w *WAL) ShardResetGens() map[uint32]uint64 {
 }
 
 // persistCheckpointsLocked atomically writes w.ckpts, w.committed, and
-// w.forgotten to wal.ckpt and syncs the directory. Caller must hold
-// w.ckptMu.Lock() and must NOT hold w.mu. Any I/O failure halts the WAL to
+// w.forgotten to wal.ckpt and syncs the directory.  the caller locks
+// w.ckptMu and leaves w.mu unlocked.  Any I/O failure halts the WAL to
 // preserve fsyncgate halt semantics.
 func (w *WAL) persistCheckpointsLocked() error {
 	entries := make([]checkpointEntry, 0, len(w.ckpts))
@@ -4815,7 +4816,7 @@ func (w *WAL) WriteCheckpoints(ckpts map[uint32]uint64) error {
 // WriteCheckpointsGuarded atomically persists checkpoint LSNs like
 // WriteCheckpoints, but skips any shard whose WAL reset generation has changed
 // since expectedResetGen was snapshotted (via ShardResetGens) or whose optional
-// guard callback (invoked while holding ckptMu) rejects or lowers the candidate
+// guard callback (invoked with ckptMu locked) rejects or lowers the candidate
 // checkpoint.
 func (w *WAL) WriteCheckpointsGuarded(
 	ckpts map[uint32]uint64,
@@ -5251,7 +5252,7 @@ func (w *WAL) ShardSealedMaxLSN(shardID uint32) uint64 {
 // are excess, or when shardID has no non-superseded records in those excess
 // segments.
 //
-// In a shared multi-shard WAL, a quiet shard holding even one old record pins
+// in a shared multi-shard WAL, a quiet shard containing even one old record pins
 // the oldest sealed segment and blocks reclamation of all newer segments.
 // Targeting excess sealed segments ensures any pinning shard flushes the runs
 // blocking reclaim while non-pinning shards with hot runs only in recent tail
@@ -5364,11 +5365,24 @@ func (w *WAL) recordFsyncDuration(us int64) {
 			break
 		}
 	}
+	for {
+		cur := w.windowMaxFsyncUS.Load()
+		if us <= cur || w.windowMaxFsyncUS.CompareAndSwap(cur, us) {
+			break
+		}
+	}
+}
+
+// SwapWindowMaxFsyncUS atomically returns the maximum fsync duration in
+// microseconds observed since the previous swap and resets the window peak to
+// zero. Stats().MaxFsyncUS remains unaffected as the lifetime peak.
+func (w *WAL) SwapWindowMaxFsyncUS() int64 {
+	return w.windowMaxFsyncUS.Swap(0)
 }
 
 // DrainFsyncDurationBuckets atomically swaps each fsync duration delta bucket
 // to zero and returns the counts observed since the previous drain. Bucket i
-// corresponds to FsyncDurationBoundsUS[i] (<= bound), with bucket 15 holding
+// corresponds to FsyncDurationBoundsUS[i] (<= bound), with bucket 15 containing
 // overflow observations (> 5_000_000 us). Cumulative totals in Stats() are
 // unaffected.
 func (w *WAL) DrainFsyncDurationBuckets() [16]uint64 {

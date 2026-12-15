@@ -41,8 +41,8 @@ const (
 	// follower that do not make the gap smaller, or after 16 passes or one
 	// CatchupStallTimeout without a close.  a close with a large gap misses
 	// records that the tail no longer has.
-	catchupPhase3aPaceAfterNoShrink = 3
-	catchupPhase3aUnpacedPassBudget = 16
+	catchupLiveReplayPaceAfterNoShrink = 3
+	catchupLiveReplayUnpacedPassBudget = 16
 	// catchupLivePaceAfterHighBatches requires 3 consecutive slow live batches
 	// that leave the live subscriber buffer at >= 50% occupancy before enabling
 	// write pacing, avoiding false pacing on transient bursts or fast links.
@@ -54,11 +54,11 @@ const (
 	// writes 4 times faster than the replay for one unpaced period make a gap
 	// that the paced writes at half the replay rate close in 6 periods.
 	catchupPacingBudgetStalls = 8
-	// catchupPhase3aCheckLen is the CatchupChunkReqMsg.Length of a gap check
+	// catchupGapCheckLen is the CatchupChunkReqMsg.Length of a gap check
 	// at the end of a replay pass.  a request with no Filename and Length 0
 	// is a keepalive.  the primary refuses every other negative Length.
-	catchupPhase3aCheckLen = -1
-	catchupClosingReason   = "catchup receiver closing"
+	catchupGapCheckLen   = -1
+	catchupClosingReason = "catchup receiver closing"
 
 	maxRecentOverflowSessions = 32
 	maxCatchupOverflowRounds  = 8
@@ -191,18 +191,18 @@ type primaryCatchupSession struct {
 
 	// gap and write pacing state of the replay passes on the primary.  s.mu
 	// protects it.
-	phase3aPasses    int
-	hasPhase3aStart  bool
-	phase3aStartMono time.Duration
-	hasPrevGap       bool
-	prevGap          uint64
-	prevProgressLSN  uint64
-	prevProgressMono time.Duration
-	noShrinkPasses   int
-	pacingEnabled    bool
-	paceInterval     time.Duration
-	minPaceInterval  time.Duration
-	pacingStartMono  time.Duration
+	liveReplayPasses    int
+	hasLiveReplayStart  bool
+	liveReplayStartMono time.Duration
+	hasPrevGap          bool
+	prevGap             uint64
+	prevProgressLSN     uint64
+	prevProgressMono    time.Duration
+	noShrinkPasses      int
+	pacingEnabled       bool
+	paceInterval        time.Duration
+	minPaceInterval     time.Duration
+	pacingStartMono     time.Duration
 
 	failureRecorded  atomic.Bool
 	overflowRecorded atomic.Bool
@@ -343,7 +343,7 @@ func (recv *followerCatchupReceiver) signalLocked() {
 }
 
 var (
-	errCatchupPassSliceDone = errors.New("cluster: catchup phase 3a pass slice complete")
+	errCatchupPassSliceDone = errors.New("cluster: catchup live replay pass slice complete")
 	errCatchupPacingBudget  = fmt.Errorf("%w: catchup pacing budget expired", ErrCatchupStalled)
 	errCatchupLiveOverflow  = fmt.Errorf("%w: live buffer overflow", ErrCatchupStalled)
 )
@@ -534,7 +534,7 @@ func (r *Replica) catchupPacingExpiredLocked(sess *primaryCatchupSession, nowMon
 
 // abortCatchupPacingBudget aborts sess after its pacing budget.  the shard
 // writes are no longer paced, and the follower starts a snapshot catchup.
-// the caller must not lock sess.mu.
+// the caller must not own sess.mu.
 func (r *Replica) abortCatchupPacingBudget(sess *primaryCatchupSession) {
 	sess.markAborted(errCatchupPacingBudget)
 	r.clearCatchupSessionPacing(sess.sessionID)
@@ -590,7 +590,7 @@ func (r *Replica) nextUniqueCatchupSessionID(followerID string) uint64 {
 	return sid
 }
 
-// HandleCatchupStart handles a follower's 3-phase catchup initiation request on
+// HandleCatchupStart handles a follower's catchup initiation request on
 // the primary replica. It first attaches Stream 0 directly to the shard's live
 // DRAM tail before flushing dirty runs and pinning cold blocks + aux segments,
 // ensuring zero lost mutations and never pinning the shared node WAL.
@@ -1202,10 +1202,10 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 		timeout = defaultCatchupStallTimeout
 	}
 	// Once all cold/aux files have been downloaded, allow a wider bounded
-	// inactivity window for Phase 3 local replay and CatchupDone rather than
+	// inactivity window for local replay and CatchupDone rather than
 	// permanently disarming the watchdog (which would leak pinned blocks if the
 	// follower crashed after receiving the last chunk).
-	phase3Timeout := 4 * timeout
+	replayTimeout := 4 * timeout
 	var schedule func(wait time.Duration)
 	schedule = func(wait time.Duration) {
 		if wait <= 0 {
@@ -1236,7 +1236,7 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 			// a paced session gets one CatchupStallTimeout of idle time, so a
 			// stalled or dead follower cannot keep the shard paced.
 			if allFilesServed && !pacingEnabled {
-				limit = phase3Timeout
+				limit = replayTimeout
 			}
 			sess.mu.Unlock()
 			if pacingExpired {
@@ -1475,7 +1475,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 				// Follower finished copying cold files and is switching to
 				// replay/expanding mode; detach the live tail subscriber
 				// immediately before exiting so subsequent primary writes
-				// cannot overflow an unread channel during Phase 3 replay.
+				// cannot overflow an unread channel during replay.
 				// DetachSubscriber preserves any prior overflow mark so a real
 				// earlier overflow is never masked.
 				sess.markAllFilesServed(r.cfg.Clock.MonoNow())
@@ -1485,7 +1485,11 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			abortLiveStream(fmt.Errorf("%w: %s", ErrCatchupAborted, ack.ErrMsg), catchupFailLiveStream)
 			return
 		}
-		r.cfg.metrics.recordCatchupStreamTX(uint64(len(payload)))
+		var liveBytes uint64
+		for i := range batch {
+			liveBytes += uint64(len(batch[i].Payload))
+		}
+		r.cfg.metrics.recordCatchupStreamTX(liveBytes)
 		nowMono := r.cfg.Clock.MonoNow()
 		sess.touch(nowMono)
 		sendDur := nowMono - sendStartMono
@@ -1596,7 +1600,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 			ErrMsg:    fmt.Sprintf("wrong shard %d, expected %d", req.ShardID, r.shardID),
 		}
 	}
-	if req.Length < 0 && (req.Length != catchupPhase3aCheckLen || req.Filename != "") {
+	if req.Length < 0 && (req.Length != catchupGapCheckLen || req.Filename != "") {
 		return CatchupChunkRespMsg{
 			ShardID:   r.shardID,
 			SessionID: req.SessionID,
@@ -1658,11 +1662,11 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 
 	if req.Filename == "" && req.Length <= 0 {
-		if req.Length == catchupPhase3aCheckLen {
-			return r.handleCatchupPhase3aCheck(sess, req)
+		if req.Length == catchupGapCheckLen {
+			return r.handleCatchupGapCheck(sess, req)
 		}
 		// Lightweight progress/install keepalive:
-		//   - During Phase 3 WAL replay (once lastReplayLSN > snapLSN), refresh
+		//   - During WAL replay (once lastReplayLSN > snapLSN), refresh
 		//     the watchdog only when the follower reports strictly advancing LSN
 		//     progress so a wedged replay still trips ErrCatchupStalled.
 		//   - During snapshot install (ResetFromSnapshot / idem.Restore), replay
@@ -1694,7 +1698,7 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 			// a long replay pass that runs past the unpaced time budget with a
 			// gap above CloseAt starts pacing now.  it does not wait for the
 			// end of the pass.
-			if !sess.pacingEnabled && sess.hasPhase3aStart && timeBudget > 0 && nowMono-sess.phase3aStartMono >= timeBudget {
+			if !sess.pacingEnabled && sess.hasLiveReplayStart && timeBudget > 0 && nowMono-sess.liveReplayStartMono >= timeBudget {
 				applied := uint64(req.Offset)
 				if !r.catchupCanCloseLiveStream(applied, head) {
 					var dt time.Duration
@@ -1815,14 +1819,14 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 }
 
-// handleCatchupPhase3aCheck answers the gap check at the end of a replay
+// handleCatchupGapCheck answers the gap check at the end of a replay
 // pass.  the gap is the primary head LSN minus the applied LSN of the
 // follower.  EOF tells the follower to close the live stream, and the primary
 // sends it only when the gap is at most CloseAt.  otherwise the primary paces
 // the shard writes at half the measured replay rate after the unpaced budget,
 // or after 3 passes that do not make the gap smaller.  a session that stays
 // paced for the pacing budget is aborted.
-func (r *Replica) handleCatchupPhase3aCheck(sess *primaryCatchupSession, req CatchupChunkReqMsg) CatchupChunkRespMsg {
+func (r *Replica) handleCatchupGapCheck(sess *primaryCatchupSession, req CatchupChunkReqMsg) CatchupChunkRespMsg {
 	if sess.skipLiveStream {
 		return CatchupChunkRespMsg{
 			ShardID:   r.shardID,
@@ -1896,9 +1900,9 @@ func (r *Replica) handleCatchupPhase3aCheck(sess *primaryCatchupSession, req Cat
 		sess.lastActivityMono = nowMono
 	}
 
-	if !sess.hasPhase3aStart {
-		sess.hasPhase3aStart = true
-		sess.phase3aStartMono = nowMono
+	if !sess.hasLiveReplayStart {
+		sess.hasLiveReplayStart = true
+		sess.liveReplayStartMono = nowMono
 		sess.allFilesServed = true
 	}
 
@@ -1914,7 +1918,7 @@ func (r *Replica) handleCatchupPhase3aCheck(sess *primaryCatchupSession, req Cat
 			// the follower replayed records since the previous pass.
 			dRecs := appliedLSN - sess.prevProgressLSN
 			dt := nowMono - sess.prevProgressMono
-			sess.phase3aPasses++
+			sess.liveReplayPasses++
 			if gap < sess.prevGap {
 				sess.noShrinkPasses = 0
 			} else {
@@ -1926,13 +1930,13 @@ func (r *Replica) handleCatchupPhase3aCheck(sess *primaryCatchupSession, req Cat
 
 			measuredInterval := r.computeCatchupPaceInterval(dt, dRecs)
 			timeBudget := r.catchupRPCTimeout()
-			budgetExpired := sess.phase3aPasses >= catchupPhase3aUnpacedPassBudget ||
-				(timeBudget > 0 && nowMono-sess.phase3aStartMono >= timeBudget)
+			budgetExpired := sess.liveReplayPasses >= catchupLiveReplayUnpacedPassBudget ||
+				(timeBudget > 0 && nowMono-sess.liveReplayStartMono >= timeBudget)
 
 			// a paced session follows the measured replay rate, never dropping
 			// below minPaceInterval established by live-stream backpressure or
 			// prior overflow backoff.
-			if sess.pacingEnabled || sess.noShrinkPasses >= catchupPhase3aPaceAfterNoShrink || budgetExpired {
+			if sess.pacingEnabled || sess.noShrinkPasses >= catchupLiveReplayPaceAfterNoShrink || budgetExpired {
 				r.startCatchupPacingLocked(sess, nowMono, max(measuredInterval, sess.minPaceInterval))
 			}
 		}
@@ -2247,7 +2251,7 @@ func (r *Replica) HandleCatchupLiveBatch(msg CatchupLiveBatchMsg) CatchupLiveAck
 		recv.lastLSN = toWrite[len(toWrite)-1].LSN
 		var liveBytes uint64
 		for i := range toWrite {
-			liveBytes += uint64(replRecordHeaderBytes + len(toWrite[i].Payload))
+			liveBytes += uint64(len(toWrite[i].Payload))
 		}
 		r.cfg.metrics.recordCatchupStreamRX(liveBytes)
 		recv.signalLocked()
@@ -2263,12 +2267,12 @@ func (r *Replica) HandleCatchupLiveBatch(msg CatchupLiveBatchMsg) CatchupLiveAck
 
 // RunCatchup executes catchup on a follower, preferring fast WAL-index delta
 // rejoin when the follower's local WAL prefix matches the primary and falling
-// back to the 3-phase non-blocking cold snapshot transfer otherwise.
+// back to the non-blocking cold snapshot transfer otherwise.
 func (r *Replica) RunCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore) error {
 	return r.runCatchup(ctx, primaryAddr, catchupFS, false)
 }
 
-// RunFullCatchup executes a full 3-phase cold snapshot transfer on a follower,
+// RunFullCatchup executes a full cold snapshot transfer on a follower,
 // bypassing fast WAL delta rejoin.
 func (r *Replica) RunFullCatchup(ctx context.Context, primaryAddr string, catchupFS sys.FileStore) error {
 	return r.runCatchup(ctx, primaryAddr, catchupFS, true)
@@ -2520,7 +2524,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		LocalPrefixHash:   localHash,
 		NeedsFullSnapshot: needsFull,
 	})
-	// Match armCatchupWatchdog's wider 4x phase3Timeout for MsgCatchupStartReq
+	// match armCatchupWatchdog's wider 4x replayTimeout for MsgCatchupStartReq
 	// so legitimate dirty-run FlushForSnapshot or 36 MiB WAL delta scans do not
 	// falsely time out at a single per-chunk CatchupStallTimeout window.
 	startCtx, cancelStart := withClockTimeout(catchupCtx, r.cfg.Clock, 4*r.catchupRPCTimeout())
@@ -2956,14 +2960,14 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 		firstPass = false
 
-		canClose, err := r.sendCatchupPhase3aCheck(catchupCtx, primaryAddr, startResp.SessionID, appliedLSN)
+		canClose, err := r.sendCatchupGapCheck(catchupCtx, primaryAddr, startResp.SessionID, appliedLSN)
 		if err != nil {
 			if isCatchupLiveOverflowErr(err) {
 				failReason = catchupFailTailOverflow
 			} else {
 				failReason = catchupFailReplay
 			}
-			return fmt.Errorf("cluster: catchup phase 3a progress check: %w", err)
+			return fmt.Errorf("cluster: catchup live replay progress check: %w", err)
 		}
 		if canClose {
 			break
@@ -3022,7 +3026,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		}
 	}
 
-	// Phase 3b: Close Stream 0 now that catchupWAL is converged near the live
+	// Close Stream 0 now that catchupWAL is converged near the live
 	// tip, flush any last records, and replay only the tiny remaining suffix.
 	recv.mu.Lock()
 	recv.closing = true
@@ -3536,7 +3540,7 @@ func (r *Replica) catchupInstallKeepaliveInterval() time.Duration {
 // startCatchupInstallKeepalive spawns a lightweight background heartbeat while
 // ResetFromSnapshot or idem.Restore is rebuilding local state from the copied
 // snapshot. The returned stop function cancels and joins the goroutine and
-// must be called before Phase 3 replay or returning from runCatchup.
+// must be called before replay or returning from runCatchup.
 func (r *Replica) startCatchupInstallKeepalive(
 	parentCtx context.Context,
 	primaryAddr string,
@@ -3568,7 +3572,7 @@ func (r *Replica) startCatchupInstallKeepalive(
 	}
 }
 
-func (r *Replica) sendCatchupPhase3aCheck(ctx context.Context, primaryAddr string, sessionID, appliedLSN uint64) (bool, error) {
+func (r *Replica) sendCatchupGapCheck(ctx context.Context, primaryAddr string, sessionID, appliedLSN uint64) (bool, error) {
 	if r.cfg.Transport == nil || primaryAddr == "" {
 		return true, nil
 	}
@@ -3582,7 +3586,7 @@ func (r *Replica) sendCatchupPhase3aCheck(ctx context.Context, primaryAddr strin
 		ShardID:   r.shardID,
 		SessionID: sessionID,
 		Offset:    int64(appliedLSN),
-		Length:    catchupPhase3aCheckLen,
+		Length:    catchupGapCheckLen,
 	})
 	respID, respPayload, err := r.cfg.Transport.Call(callCtx, primaryAddr, MsgCatchupBlockChunkReq, payload)
 	err = clockTimeoutErr(callCtx, ctx, err)
@@ -3590,7 +3594,7 @@ func (r *Replica) sendCatchupPhase3aCheck(ctx context.Context, primaryAddr strin
 		return false, err
 	}
 	if respID != MsgCatchupBlockChunkResp {
-		return false, fmt.Errorf("%w: unexpected catchup phase 3a check response id %d", ErrInvalidMessage, respID)
+		return false, fmt.Errorf("%w: unexpected catchup live replay check response id %d", ErrInvalidMessage, respID)
 	}
 	resp, err := DecodeCatchupChunkResp(respPayload)
 	if err != nil {

@@ -364,6 +364,9 @@ func isIgnorableQueueLoopErr(err error) bool {
 	if err == nil {
 		return true
 	}
+	if _, ok := shard.IsOverload(err); ok && shard.Classify(err) != shard.ClassFatalStorage {
+		return true
+	}
 	return errors.Is(err, engine.ErrFenced) ||
 		errors.Is(err, stqueue.ErrFenced) ||
 		errors.Is(err, ErrNotPrimary) ||

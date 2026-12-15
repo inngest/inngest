@@ -82,7 +82,7 @@ func (t *Table) pendingCancelLocked(m *Mutation, from *InProgEntry) bool {
 func (t *Table) stageCancel(rec *overlayRec, m *Mutation) (Staged, error) {
 	t.qmu.Lock()
 	defer t.qmu.Unlock()
-	s, err := t.stageOrdered(rec)
+	s, err := t.stageOrderedWithAdmission(rec, true)
 	if err == nil {
 		t.rememberCancelLocked(s.LSN, m)
 	}
@@ -107,17 +107,19 @@ func (t *Table) stageEnqueues(rec *overlayRec, enqueues []Mutation, offset int) 
 		patchEnqueueDecision(rec.payload, offset, through, t.pendingCancelLocked(m, nil))
 		offset += mutationWireLen(m)
 	}
-	return t.stageOrdered(rec)
+	// CommitLease with 0 successors is a pure ack and bypasses admission;
+	// Enqueue and CommitLease with >= 1 successor are growth writes (gated).
+	return t.stageOrderedWithAdmission(rec, len(enqueues) == 0)
 }
 
 // stageMove checks the destination while the lease still belongs to the
 // source pointer.  the source cancellation check runs again during apply.
-func (t *Table) stageMove(rec *overlayRec, m *Mutation, from *InProgEntry) (Staged, error) {
+func (t *Table) stageMove(rec *overlayRec, m *Mutation, from *InProgEntry, bypassAdmission bool) (Staged, error) {
 	sim.BuggifyYield("queue.move.before_stage")
 	t.qmu.Lock()
 	defer t.qmu.Unlock()
 	t.pruneCancelsLocked()
 	drop := t.pendingCancelLocked(m, from) || t.tombstones.blocksMove(from, m.Pointer)
 	patchMoveDecision(rec.payload, t.lastLSN.Load(), drop)
-	return t.stageOrdered(rec)
+	return t.stageOrderedWithAdmission(rec, bypassAdmission)
 }

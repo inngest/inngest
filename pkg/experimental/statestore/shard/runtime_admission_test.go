@@ -2,6 +2,8 @@ package shard
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -336,4 +338,222 @@ func TestRuntimeAdmissionRecoveryNotBlocked(t *testing.T) {
 		require.Equal(t, "snap-v", val)
 		return nil
 	}))
+}
+
+func TestRuntimeAdmissionDemotionFenceAndHealthPrecedence(t *testing.T) {
+	var diskFull atomic.Bool
+	var pending atomic.Int64
+
+	env := newTestRuntimeEnv(t, 15, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+		c.DisableBackgroundApplier = true
+		c.CommitTracking = true
+		c.DiskFull = &diskFull
+		c.MaxWALPendingBytes = 1024
+		c.AdmissionWALPendingFn = pending.Load
+	})
+
+	// Engage overload conditions.
+	diskFull.Store(true)
+	pending.Store(2048)
+
+	// 1. Fenced shard + diskFull -> must return ErrFenced (NOT OverloadDiskFull).
+	_, _, _, err := env.rt.Fence()
+	require.NoError(t, err)
+
+	_, err = env.rt.Stage(encodeMapOps(mapOp{Key: "k-fenced", Val: "v"}))
+	require.ErrorIs(t, err, ErrFenced)
+	_, isOverload := IsOverload(err)
+	require.False(t, isOverload, "fenced shard must not return OverloadError")
+
+	// 2. Demoted (replicaOnly) shard + diskFull -> must return ErrNotPrimary (NOT OverloadDiskFull).
+	require.NoError(t, env.rt.UnfenceFollower(2))
+
+	_, err = env.rt.Stage(encodeMapOps(mapOp{Key: "k-replica", Val: "v"}))
+	require.ErrorIs(t, err, ErrNotPrimary)
+	_, isOverload = IsOverload(err)
+	require.False(t, isOverload, "replicaOnly shard must not return OverloadError")
+
+	_, err = env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k-replica-hook", Val: "v"}), func(RecordID) error {
+		t.Fatal("onStaged must not run on replicaOnly shard")
+		return nil
+	})
+	require.ErrorIs(t, err, ErrNotPrimary)
+
+	// Admission reject counters must not have incremented for fenced/replicaOnly calls.
+	dfCnt, wpCnt := env.rt.AdmissionRejectCounts()
+	require.Equal(t, uint64(0), dfCnt)
+	require.Equal(t, uint64(0), wpCnt)
+
+	// 3. Unhealthy primary shard + diskFull -> must return latched health error (NOT OverloadDiskFull).
+	require.NoError(t, env.rt.Unfence(3))
+	healthErr := errors.New("fatal storage failure")
+	env.rt.latchHealthErr(healthErr)
+
+	_, err = env.rt.Stage(encodeMapOps(mapOp{Key: "k-unhealthy", Val: "v"}))
+	require.ErrorIs(t, err, healthErr)
+	_, isOverload = IsOverload(err)
+	require.False(t, isOverload, "unhealthy shard must not return OverloadError")
+
+	dfCnt, wpCnt = env.rt.AdmissionRejectCounts()
+	require.Equal(t, uint64(0), dfCnt)
+	require.Equal(t, uint64(0), wpCnt)
+}
+
+func TestRuntimeStageBypassAdmission(t *testing.T) {
+	var diskFull atomic.Bool
+	var pending atomic.Int64
+
+	env := newTestRuntimeEnv(t, 16, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
+		c.DisableBackgroundApplier = true
+		c.CommitTracking = true
+		c.DiskFull = &diskFull
+		c.MaxWALPendingBytes = 1024
+		c.AdmissionWALPendingFn = pending.Load
+	})
+
+	// Case 1: diskFull == true.
+	diskFull.Store(true)
+	_, err := env.rt.Stage(encodeMapOps(mapOp{Key: "k-rej-df", Val: "v"}))
+	oe, ok := IsOverload(err)
+	require.True(t, ok)
+	require.Equal(t, OverloadDiskFull, oe.Reason)
+
+	_, err = env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k-rej-df-hook", Val: "v"}), func(RecordID) error {
+		t.Fatal("hook must not run when StageWithHook rejects")
+		return nil
+	})
+	oe, ok = IsOverload(err)
+	require.True(t, ok)
+	require.Equal(t, OverloadDiskFull, oe.Reason)
+
+	st1, err := env.rt.StageBypassAdmission(encodeMapOps(mapOp{Key: "k-bypass-df", Val: "v"}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), st1.ID.LSN)
+
+	hookID := RecordID{}
+	st2, err := env.rt.StageWithHookBypassAdmission(encodeMapOps(mapOp{Key: "k-bypass-df-hook", Val: "v"}), func(id RecordID) error {
+		hookID = id
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), st2.ID.LSN)
+	require.Equal(t, st2.ID, hookID)
+
+	// Case 2: walPending >= maxWALPending (with diskFull == false).
+	diskFull.Store(false)
+	pending.Store(2048)
+
+	_, err = env.rt.Stage(encodeMapOps(mapOp{Key: "k-rej-wp", Val: "v"}))
+	oe, ok = IsOverload(err)
+	require.True(t, ok)
+	require.Equal(t, OverloadWALPending, oe.Reason)
+
+	_, err = env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k-rej-wp-hook", Val: "v"}), func(RecordID) error {
+		t.Fatal("hook must not run when StageWithHook rejects on walPending")
+		return nil
+	})
+	oe, ok = IsOverload(err)
+	require.True(t, ok)
+	require.Equal(t, OverloadWALPending, oe.Reason)
+
+	st3, err := env.rt.StageBypassAdmission(encodeMapOps(mapOp{Key: "k-bypass-wp", Val: "v"}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), st3.ID.LSN)
+
+	hookID = RecordID{}
+	st4, err := env.rt.StageWithHookBypassAdmission(encodeMapOps(mapOp{Key: "k-bypass-wp-hook", Val: "v"}), func(id RecordID) error {
+		hookID = id
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), st4.ID.LSN)
+	require.Equal(t, st4.ID, hookID)
+
+	// Bypass methods must still respect fence / replicaOnly / health checks.
+	_, _, _, err = env.rt.Fence()
+	require.NoError(t, err)
+	_, err = env.rt.StageBypassAdmission(encodeMapOps(mapOp{Key: "k-fenced", Val: "v"}))
+	require.ErrorIs(t, err, ErrFenced)
+	require.NoError(t, env.rt.UnfenceFollower(2))
+	_, err = env.rt.StageWithHookBypassAdmission(encodeMapOps(mapOp{Key: "k-replica", Val: "v"}), nil)
+	require.ErrorIs(t, err, ErrNotPrimary)
+}
+
+func TestListStagingDynamicSetMaxBytes(t *testing.T) {
+	ls := NewListStaging(ListStagingConfig{MaxBytes: 100})
+	require.Equal(t, int64(100), ls.MaxBytes())
+
+	// Add 60 bytes staged.
+	require.NoError(t, ls.Add(1, make([]byte, 60)))
+	require.Equal(t, int64(60), ls.Bytes())
+	require.False(t, ls.HasPressure(), "60 < 75 pressure threshold")
+
+	// 40 more bytes fits within 100.
+	ok, err := ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: make([]byte, 40)}})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Tighten cap to 70 -> 40 bytes no longer fits, 10 bytes fits, pressure threshold becomes 52 (<= 60).
+	ls.SetMaxBytes(70)
+	require.Equal(t, int64(70), ls.MaxBytes())
+	require.True(t, ls.HasPressure(), "60 >= 75% of 70 (52)")
+
+	ok, err = ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: make([]byte, 40)}})
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	ok, err = ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: make([]byte, 10)}})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Loosen cap to 200 -> 100 more bytes fits, pressure drops (60 < 150).
+	ls.SetMaxBytes(200)
+	require.Equal(t, int64(200), ls.MaxBytes())
+	require.False(t, ls.HasPressure())
+
+	ok, err = ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: make([]byte, 100)}})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Negative values clamp to 0 (unbounded) and clear auto-derived pressure.
+	ls.SetMaxBytes(-50)
+	require.Equal(t, int64(0), ls.MaxBytes())
+	require.False(t, ls.HasPressure())
+
+	ok, err = ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: make([]byte, 10_000)}})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Concurrent SetMaxBytes + MaxBytes + Admit + HasPressure must be race-free.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := make([]byte, 30)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = ls.Admit([]AdmitItem{{Kind: AdmitEngineRecord, LSN: 2, Payload: payload}})
+					_ = ls.MaxBytes()
+					_ = ls.HasPressure()
+				}
+			}
+		}()
+	}
+	for i := range 1000 {
+		switch i % 3 {
+		case 0:
+			ls.SetMaxBytes(0)
+		case 1:
+			ls.SetMaxBytes(80)
+		case 2:
+			ls.SetMaxBytes(120)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }

@@ -202,61 +202,66 @@ func TestNodeWALCoordinatorDiskSpacePercentageHysteresis(t *testing.T) {
 func TestNodeWALCoordinatorDiskSpaceByteFloorHysteresis(t *testing.T) {
 	coord := wal.NewNodeWALCoordinator(nil, sim.NewSimClock(time.Unix(1_700_000_000, 0)))
 
-	// Total disk 100 GiB, minFree = 20 GiB (20% of disk) -> recoverMinFree = 30 GiB.
+	// Total disk 100 GiB, minFree = 4 GiB (4% <= 5% cap) -> effMinFree = 4 GiB, recoverMinFree = 6 GiB.
+	// Use reject=98%, recover=97% (2 GiB / 3 GiB free) so the byte floor is the active trigger.
 	const (
 		total   uint64 = 100 << 30
-		minFree uint64 = 20 << 30
+		minFree uint64 = 4 << 30
 	)
-	coord.SetDiskSpaceLimits(minFree, 90, 85)
+	coord.SetDiskSpaceLimits(minFree, 98, 97)
 
-	// At 20 GiB free (80% used, >= minFree) -> healthy.
+	// At 4 GiB free (96% used, >= effMinFree) -> healthy.
 	if full := coord.UpdateDiskSpace(minFree, total); full {
 		t.Fatalf("free == minFree: expected diskFull=false")
 	}
 
-	// Drop 1 byte below minFree -> trips even though used% is only ~80% (< 90%).
+	// Drop 1 byte below effMinFree -> trips even though used% is ~96% (< 98%).
 	if full := coord.UpdateDiskSpace(minFree-1, total); !full {
 		t.Fatalf("free == minFree-1: expected diskFull=true")
 	}
 
-	// Recovering to minFree (20 GiB) or 29 GiB (< 1.5x = 30 GiB) stays tripped.
+	// Recovering to minFree (4 GiB) or 6 GiB - 1 (< 1.5x = 6 GiB) stays tripped.
 	if full := coord.UpdateDiskSpace(minFree, total); !full {
 		t.Fatalf("free == minFree after trip: expected diskFull=true (1.5x hysteresis)")
 	}
-	if full := coord.UpdateDiskSpace((30<<30)-1, total); !full {
+	if full := coord.UpdateDiskSpace((6<<30)-1, total); !full {
 		t.Fatalf("free == 1.5*minFree-1: expected diskFull=true")
 	}
 
-	// At 1.5x minFree (30 GiB free, 70% used <= 85%) -> recovers.
-	if full := coord.UpdateDiskSpace(30<<30, total); full {
+	// At 1.5x minFree (6 GiB free, 94% used <= 97%) -> recovers.
+	if full := coord.UpdateDiskSpace(6<<30, total); full {
 		t.Fatalf("free == 1.5*minFree: expected diskFull=false (recovered)")
 	}
 
-	// Both percentage AND byte-floor recovery must hold to clear latch.
-	// Configure minFree = 10 GiB (recoverMinFree = 15 GiB) with reject=80%, recover=75% (25 GiB free).
-	coord.SetDiskSpaceLimits(10<<30, 80, 75)
-	if full := coord.UpdateDiskSpace(9<<30, total); !full {
-		t.Fatalf("expected trip at 9 GiB free")
+	// both percentage AND byte-floor recovery must be met to resume writes.
+	// Configure minFree = 4 GiB (recoverMinFree = 6 GiB) with reject=95%, recover=92% (8 GiB free).
+	coord.SetDiskSpaceLimits(4<<30, 95, 92)
+	if full := coord.UpdateDiskSpace(3<<30, total); !full {
+		t.Fatalf("expected trip at 3 GiB free")
 	}
-	// 20 GiB free satisfies 1.5x minFree (15 GiB), but used=80% > 75% recoverPct -> stays tripped!
-	if full := coord.UpdateDiskSpace(20<<30, total); !full {
-		t.Fatalf("20 GiB free (80%% used > 75%% recover): expected diskFull=true")
+	// 6 GiB free satisfies 1.5x minFree (6 GiB), but used=94% > 92% recoverPct -> stays tripped!
+	if full := coord.UpdateDiskSpace(6<<30, total); !full {
+		t.Fatalf("6 GiB free (94%% used > 92%% recover): expected diskFull=true")
 	}
-	// 25 GiB free satisfies both 1.5x minFree (15 GiB) and 75% used -> recovers!
-	if full := coord.UpdateDiskSpace(25<<30, total); full {
-		t.Fatalf("25 GiB free (75%% used): expected diskFull=false")
+	// 8 GiB free satisfies both 1.5x minFree (6 GiB) and 92% used -> recovers!
+	if full := coord.UpdateDiskSpace(8<<30, total); full {
+		t.Fatalf("8 GiB free (92%% used): expected diskFull=false")
 	}
 
-	// When minFree is close to totalBytes, 1.5*minFree is capped at totalBytes so recovery is possible.
-	coord.SetDiskSpaceLimits(800, 90, 85)
-	if full := coord.UpdateDiskSpace(799, 1000); !full {
-		t.Fatalf("expected trip when free=799 < minFree=800")
+	// When minFree exceeds 5% of totalBytes (e.g. minFree=800 on total=1000),
+	// effMinFree is capped at 5% (50) with recoverMinFree = 75.
+	coord.SetDiskSpaceLimits(800, 99, 98)
+	if full := coord.UpdateDiskSpace(50, 1000); full {
+		t.Fatalf("expected healthy when free=50 == capped effMinFree=50")
 	}
-	if full := coord.UpdateDiskSpace(999, 1000); !full {
-		t.Fatalf("expected stay tripped when free=999 < capped recoverMinFree=1000")
+	if full := coord.UpdateDiskSpace(49, 1000); !full {
+		t.Fatalf("expected trip when free=49 < capped effMinFree=50")
 	}
-	if full := coord.UpdateDiskSpace(1000, 1000); full {
-		t.Fatalf("expected recovery when free==total==1000 (capped recoverMinFree)")
+	if full := coord.UpdateDiskSpace(74, 1000); !full {
+		t.Fatalf("expected stay tripped when free=74 < recoverMinFree=75")
+	}
+	if full := coord.UpdateDiskSpace(75, 1000); full {
+		t.Fatalf("expected recovery when free=75 >= recoverMinFree=75")
 	}
 
 	// Normalization of invalid percentages: reject=0/100 defaults to 90; recover>=reject defaults to reject-5.
@@ -269,6 +274,227 @@ func TestNodeWALCoordinatorDiskSpaceByteFloorHysteresis(t *testing.T) {
 	}
 	if full := coord.UpdateDiskSpace(150, 1000); full {
 		t.Fatalf("normalized default recover=85: expected recover at 85%%")
+	}
+}
+
+func TestNodeWALCoordinatorSmallDiskByteFloorCap(t *testing.T) {
+	const defaultMinFree uint64 = 2 << 30 // 2 GiB
+
+	volumes := []struct {
+		name           string
+		total          uint64
+		wantEffMinFree uint64
+	}{
+		{name: "1GiB", total: 1 << 30, wantEffMinFree: (1 << 30) / 20},
+		{name: "2.5GiB", total: 2560 << 20, wantEffMinFree: (2560 << 20) / 20},
+		{name: "10GiB", total: 10 << 30, wantEffMinFree: (10 << 30) / 20},
+		{name: "100GiB", total: 100 << 30, wantEffMinFree: defaultMinFree},
+	}
+
+	// With default 90%/85% limits and 2 GiB byte floor, every volume size admits
+	// at 50% used, trips at 90% used, stays active at 86%, and recovers at 85%.
+	for _, tc := range volumes {
+		t.Run("pct90_85_"+tc.name, func(t *testing.T) {
+			coord := wal.NewNodeWALCoordinator(nil, sim.NewSimClock(time.Unix(1_700_000_000, 0)))
+			coord.SetDiskSpaceLimits(defaultMinFree, 90, 85)
+
+			// 50% used -> admitted.
+			if full := coord.UpdateDiskSpace(tc.total/2, tc.total); full {
+				t.Fatalf("%s at 50%% used: expected diskFull=false", tc.name)
+			}
+			// 90% used (10% free) -> trips.
+			if full := coord.UpdateDiskSpace(tc.total/10, tc.total); !full {
+				t.Fatalf("%s at 90%% used: expected diskFull=true", tc.name)
+			}
+			// 86% used (14% free) -> stays tripped (hysteresis).
+			if full := coord.UpdateDiskSpace((tc.total*14)/100, tc.total); !full {
+				t.Fatalf("%s at 86%% used: expected diskFull=true (hysteresis)", tc.name)
+			}
+			// 85% used (15% free, rounded up by 1 if indivisible) -> recovers.
+			free85 := (tc.total*15 + 99) / 100
+			if full := coord.UpdateDiskSpace(free85, tc.total); full {
+				t.Fatalf("%s at 85%% used (free=%d): expected diskFull=false (recovered)", tc.name, free85)
+			}
+		})
+	}
+
+	// With rejectPct=99, recoverPct=98, the effective byte floor min(2 GiB, 5% of total)
+	// is the active trigger and recovers cleanly at 1.5x effMinFree.
+	for _, tc := range volumes {
+		t.Run("floor99_98_"+tc.name, func(t *testing.T) {
+			coord := wal.NewNodeWALCoordinator(nil, sim.NewSimClock(time.Unix(1_700_000_000, 0)))
+			coord.SetDiskSpaceLimits(defaultMinFree, 99, 98)
+
+			effMin := tc.wantEffMinFree
+			recoverMin := effMin + effMin/2
+
+			// At effMin free -> healthy.
+			if full := coord.UpdateDiskSpace(effMin, tc.total); full {
+				t.Fatalf("%s at free=effMin (%d): expected diskFull=false", tc.name, effMin)
+			}
+			// 1 byte below effMin -> trips on byte floor (well below 99% used).
+			if full := coord.UpdateDiskSpace(effMin-1, tc.total); !full {
+				t.Fatalf("%s at free=effMin-1 (%d): expected diskFull=true", tc.name, effMin-1)
+			}
+			// Just below 1.5x effMin -> stays tripped.
+			if full := coord.UpdateDiskSpace(recoverMin-1, tc.total); !full {
+				t.Fatalf("%s at free=recoverMin-1 (%d): expected diskFull=true", tc.name, recoverMin-1)
+			}
+			// At 1.5x effMin -> recovers cleanly.
+			if full := coord.UpdateDiskSpace(recoverMin, tc.total); full {
+				t.Fatalf("%s at free=recoverMin (%d): expected diskFull=false (recovered)", tc.name, recoverMin)
+			}
+		})
+	}
+}
+
+func TestNodeWALCoordinatorDualVolumeIndependentHysteresis(t *testing.T) {
+	coord := wal.NewNodeWALCoordinator(nil, sim.NewSimClock(time.Unix(1_700_000_000, 0)))
+	coord.SetDiskSpaceLimits(0, 90, 85)
+
+	const (
+		walTotal  uint64 = 100 << 30
+		dataTotal uint64 = 50 << 30
+	)
+
+	// 1. WAL 90% free + DataDir 91% used (9% free) -> DiskFull() == true, snapshot reports DataDir.
+	if full := coord.UpdateDiskSpace((walTotal*90)/100, walTotal); full {
+		t.Fatalf("WAL 90%% free alone: expected diskFull=false")
+	}
+	dataFree9 := (dataTotal * 9) / 100
+	if full := coord.UpdateDataDiskSpace(dataFree9, dataTotal); !full {
+		t.Fatalf("DataDir 91%% used: expected combined diskFull=true")
+	}
+	if !coord.DiskFull() {
+		t.Fatalf("expected DiskFull() == true")
+	}
+	if free, tot, full := coord.DiskSpaceSnapshot(); free != dataFree9 || tot != dataTotal || !full {
+		t.Fatalf("DiskSpaceSnapshot = (%d, %d, %v), want DataDir (%d, %d, true)", free, tot, full, dataFree9, dataTotal)
+	}
+	if free, tot, full := coord.DataDiskSpaceSnapshot(); free != dataFree9 || tot != dataTotal || !full {
+		t.Fatalf("DataDiskSpaceSnapshot = (%d, %d, %v), want (%d, %d, true)", free, tot, full, dataFree9, dataTotal)
+	}
+
+	// Updating healthy WAL again must NOT clear DataDir's tripped state (no cross-flapping).
+	if full := coord.UpdateDiskSpace((walTotal*90)/100, walTotal); !full {
+		t.Fatalf("healthy WAL update must not clear tripped DataDir")
+	}
+	if free, tot, full := coord.DiskSpaceSnapshot(); free != dataFree9 || tot != dataTotal || !full {
+		t.Fatalf("DiskSpaceSnapshot after healthy WAL = (%d, %d, %v), want DataDir (%d, %d, true)", free, tot, full, dataFree9, dataTotal)
+	}
+
+	// DataDir improves to 87% used (13% free) -> still inside DataDir hysteresis band (> 85%).
+	dataFree13 := (dataTotal * 13) / 100
+	if full := coord.UpdateDataDiskSpace(dataFree13, dataTotal); !full {
+		t.Fatalf("DataDir 87%% used: expected combined diskFull=true (independent hysteresis)")
+	}
+
+	// DataDir recovers to 84% used (16% free) -> combined DiskFull() == false.
+	dataFree16 := (dataTotal * 16) / 100
+	if full := coord.UpdateDataDiskSpace(dataFree16, dataTotal); full {
+		t.Fatalf("DataDir 84%% used: expected combined diskFull=false")
+	}
+	if coord.DiskFull() {
+		t.Fatalf("expected DiskFull() == false after DataDir recovery")
+	}
+	if free, tot, full := coord.DataDiskSpaceSnapshot(); free != dataFree16 || tot != dataTotal || full {
+		t.Fatalf("DataDiskSpaceSnapshot after recovery = (%d, %d, %v), want (%d, %d, false)", free, tot, full, dataFree16, dataTotal)
+	}
+
+	// 2. WAL 91% used (9% free) + DataDir 90% free -> DiskFull() == true, snapshot reports WAL.
+	walFree9 := (walTotal * 9) / 100
+	dataFree90 := (dataTotal * 90) / 100
+	if full := coord.UpdateDataDiskSpace(dataFree90, dataTotal); full {
+		t.Fatalf("DataDir 90%% free: expected diskFull=false")
+	}
+	if full := coord.UpdateDiskSpace(walFree9, walTotal); !full {
+		t.Fatalf("WAL 91%% used: expected combined diskFull=true")
+	}
+	if free, tot, full := coord.DiskSpaceSnapshot(); free != walFree9 || tot != walTotal || !full {
+		t.Fatalf("DiskSpaceSnapshot = (%d, %d, %v), want WAL (%d, %d, true)", free, tot, full, walFree9, walTotal)
+	}
+
+	// Updating healthy DataDir must NOT clear WAL's tripped state.
+	if full := coord.UpdateDataDiskSpace(dataFree90, dataTotal); !full {
+		t.Fatalf("healthy DataDir update must not clear tripped WAL")
+	}
+
+	// Both trip simultaneously; recovering only WAL must keep DiskFull() == true until DataDir also recovers.
+	if full := coord.UpdateDataDiskSpace(dataFree9, dataTotal); !full {
+		t.Fatalf("both tripped: expected diskFull=true")
+	}
+	if full := coord.UpdateDiskSpace((walTotal*90)/100, walTotal); !full {
+		t.Fatalf("WAL recovered while DataDir still tripped: expected diskFull=true")
+	}
+	if full := coord.UpdateDataDiskSpace(dataFree16, dataTotal); full {
+		t.Fatalf("both recovered: expected diskFull=false")
+	}
+}
+
+func TestWALSwapWindowMaxFsyncUS(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	baseFS := sim.NewSimFS(sim.NewRand(8801))
+	fs := &clockAdvancingFS{FileStore: baseFS, clk: clk}
+
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithLZ4(false))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Initial window before any fsync is 0.
+	if got := w.SwapWindowMaxFsyncUS(); got != 0 {
+		t.Fatalf("initial SwapWindowMaxFsyncUS = %d, want 0", got)
+	}
+
+	// Window 1: fsyncs of 500 us, 3000 us, 200 us -> window peak = 3000 us, lifetime peak = 3000 us.
+	for _, us := range []int64{500, 3000, 200} {
+		fs.delayNS.Store(us * int64(time.Microsecond))
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("window1"),
+		}); err != nil {
+			t.Fatalf("Append(us=%d): %v", us, err)
+		}
+	}
+	if got := w.SwapWindowMaxFsyncUS(); got != 3000 {
+		t.Fatalf("window 1 SwapWindowMaxFsyncUS = %d, want 3000", got)
+	}
+	if got := w.Stats().MaxFsyncUS; got != 3000 {
+		t.Fatalf("Stats().MaxFsyncUS after window 1 = %d, want 3000", got)
+	}
+
+	// Idle window: returns 0 without altering lifetime MaxFsyncUS.
+	if got := w.SwapWindowMaxFsyncUS(); got != 0 {
+		t.Fatalf("idle window SwapWindowMaxFsyncUS = %d, want 0", got)
+	}
+	if got := w.Stats().MaxFsyncUS; got != 3000 {
+		t.Fatalf("Stats().MaxFsyncUS after idle window = %d, want 3000", got)
+	}
+
+	// Window 2: smaller fsyncs (150 us, 400 us, 100 us) -> returns lower peak 400 us,
+	// while lifetime Stats().MaxFsyncUS remains 3000 us.
+	for _, us := range []int64{150, 400, 100} {
+		fs.delayNS.Store(us * int64(time.Microsecond))
+		if _, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 1,
+			Term:    1,
+			Payload: []byte("window2"),
+		}); err != nil {
+			t.Fatalf("Append(us=%d): %v", us, err)
+		}
+	}
+	if got := w.SwapWindowMaxFsyncUS(); got != 400 {
+		t.Fatalf("window 2 SwapWindowMaxFsyncUS = %d, want 400", got)
+	}
+	if got := w.Stats().MaxFsyncUS; got != 3000 {
+		t.Fatalf("Stats().MaxFsyncUS after window 2 = %d, want 3000", got)
+	}
+	if got := w.SwapWindowMaxFsyncUS(); got != 0 {
+		t.Fatalf("post-window-2 idle SwapWindowMaxFsyncUS = %d, want 0", got)
 	}
 }
 
@@ -378,8 +604,8 @@ func TestNodeWALCoordinatorSetDiskSpaceLimitsHysteresisAndConcurrency(t *testing
 	// so recover < reject strictly and hysteresis never collapses.
 	const total uint64 = 1000
 	for _, tc := range []struct {
-		name           string
-		reject, recov  int
+		name          string
+		reject, recov int
 	}{
 		{"reject1_recover0", 1, 0},
 		{"reject1_recover1", 1, 1},
@@ -433,8 +659,11 @@ func TestNodeWALCoordinatorSetDiskSpaceLimitsHysteresisAndConcurrency(t *testing
 				default:
 					_ = coord.UpdateDiskSpace(150, total)
 					_ = coord.UpdateDiskSpace(900, total)
+					_ = coord.UpdateDataDiskSpace(150, total)
+					_ = coord.UpdateDataDiskSpace(900, total)
 					_ = coord.DiskFull()
 					_, _, _ = coord.DiskSpaceSnapshot()
+					_, _, _ = coord.DataDiskSpaceSnapshot()
 				}
 			}
 		}()

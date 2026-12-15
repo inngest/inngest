@@ -154,3 +154,49 @@ func TestTailSetMaxBytesConcurrent(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestTailSetMaxBytesDoesNotShrinkSubscriberBudget(t *testing.T) {
+	// Default Tail initializes both ring maxBytes and subscriberMaxBytes to 128 MiB.
+	tail := NewTail(0, 65536)
+	require.Equal(t, defaultTailMaxBytes, tail.MaxBytes())
+
+	// Subscribe BEFORE shrinking the tail ring to 1 MiB.
+	subBeforeID, subBeforeCh, _, unsubBefore := tail.Subscribe(0, 16)
+	defer unsubBefore()
+
+	tail.SetMaxBytes(1 << 20)
+	require.Equal(t, 1<<20, tail.MaxBytes())
+
+	// Subscribe AFTER shrinking the tail ring to 1 MiB.
+	subAfterID, subAfterCh, _, unsubAfter := tail.Subscribe(0, 16)
+	defer unsubAfter()
+
+	// Both existing and future subscribers must retain the 128 MiB byte budget,
+	// NOT the 1 MiB ring cap.
+	_, _, _, beforeMaxBytes, ok := tail.SubscriberPressure(subBeforeID)
+	require.True(t, ok)
+	require.Equal(t, int64(defaultTailMaxBytes), beforeMaxBytes)
+
+	_, _, _, afterMaxBytes, ok := tail.SubscriberPressure(subAfterID)
+	require.True(t, ok)
+	require.Equal(t, int64(defaultTailMaxBytes), afterMaxBytes)
+
+	// Commit a 2 MiB record (> 1 MiB ring cap) — both subscribers must receive it
+	// cleanly without overflowing.
+	rec := makeTailTestRecord(1, 2<<20)
+	tail.Append(rec)
+
+	require.False(t, tail.IsOverflowed(subBeforeID), "existing subscriber must not overflow on 2 MiB record after ring shrink to 1 MiB")
+	require.False(t, tail.IsOverflowed(subAfterID), "new subscriber must not overflow on 2 MiB record after ring shrink to 1 MiB")
+	require.Zero(t, tail.OverflowedSubscribers())
+
+	gotBefore, openBefore := <-subBeforeCh
+	require.True(t, openBefore)
+	require.Equal(t, uint64(1), gotBefore.LSN)
+	require.Len(t, gotBefore.Payload, 2<<20)
+
+	gotAfter, openAfter := <-subAfterCh
+	require.True(t, openAfter)
+	require.Equal(t, uint64(1), gotAfter.LSN)
+	require.Len(t, gotAfter.Payload, 2<<20)
+}

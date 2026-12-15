@@ -743,11 +743,13 @@ type Table struct {
 	// (guarded by cmu) coordinate drainCommittedLocked with lifecycle
 	// operations (Close / RestoreFromCheckpoint / Truncate) and checkpoints:
 	//  - applyQuiesceWaiters blocks new drains from starting while an in-flight
-	//    drain finishes without lifecycle ops holding coldGateMu.
+	//    drain finishes without lifecycle ops owning coldGateMu.
 	//  - partialApplyLSN is non-zero whenever a multi-mutation record has
 	//    already mutated live DRAM state ahead of appliedLSN (whether mid-retry
 	//    or re-attached to overlayHead awaiting retry), deferring checkpoints.
 	applyDraining             bool
+	applyForceArena           bool // guarded by cmu + applyDraining: forces arena allocs during current apply record
+	arenaShrinkBarrierLSN     atomic.Uint64
 	applyQuiesceWaiters       int
 	applyQuiesceWaitersAtomic atomic.Int32
 	partialApplyLSN           uint64
@@ -1039,7 +1041,16 @@ func (t *Table) setPartialApplyLSNLocked(lsn uint64) {
 
 // OverlayBudget returns the configured overlay memory budget in bytes.
 func (t *Table) OverlayBudget() int64 {
-	return t.overlayBudget
+	return atomic.LoadInt64(&t.overlayBudget)
+}
+
+// SetOverlayBudget dynamically updates the table's overlay memory budget in
+// bytes (<= 0 resets to DefaultOverlayBytes).
+func (t *Table) SetOverlayBudget(maxBytes int64) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultOverlayBytes
+	}
+	atomic.StoreInt64(&t.overlayBudget, maxBytes)
 }
 
 // OverlayBytes returns the overlay memory currently used in bytes.
@@ -1052,20 +1063,52 @@ func (t *Table) ArenaMaxBytes() int64 {
 	return t.arena.MaxBytes()
 }
 
+// ArenaOverLimitBytes returns the off-heap user-data arena bytes currently
+// allocated above ArenaMaxBytes (0 when unbounded or within cap).
+func (t *Table) ArenaOverLimitBytes() int64 {
+	if t == nil || t.arena == nil {
+		return 0
+	}
+	return t.arena.OverLimitBytes()
+}
+
 // MaxHotDRAMBytes returns the current hot DRAM budget used for adaptive K_hot sizing.
 func (t *Table) MaxHotDRAMBytes() int64 {
 	return atomic.LoadInt64(&t.maxHotDRAMBytes)
 }
 
+func (t *Table) raiseArenaShrinkBarrierLSN(lsn uint64) {
+	if lsn == 0 {
+		return
+	}
+	for {
+		cur := t.arenaShrinkBarrierLSN.Load()
+		if lsn <= cur || t.arenaShrinkBarrierLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 // SetArenaMaxBytes dynamically updates the off-heap user-data arena cap and
 // (when maxBytes > 0) updates the adaptive K_hot hot DRAM budget to match.
 // Existing live slabs and allocations are untouched and drain naturally via
-// spill and ack while new non-forced allocations enforce the updated cap.
+// spill and ack while new reservations enforce the updated cap immediately.
+// When shrinking the cap, records already staged (lsn <= lastLSN) are covered
+// by arenaShrinkBarrierLSN so committed WAL records always apply cleanly even
+// if a primary caller cancels post-stage.
 func (t *Table) SetArenaMaxBytes(maxBytes int64) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
+	prev := t.arena.MaxBytes()
+	shrinking := maxBytes > 0 && (prev <= 0 || maxBytes < prev)
+	if shrinking {
+		t.raiseArenaShrinkBarrierLSN(t.lastLSN.Load())
+	}
 	t.arena.SetMaxBytes(maxBytes)
+	if shrinking {
+		t.raiseArenaShrinkBarrierLSN(t.lastLSN.Load())
+	}
 	if maxBytes > 0 {
 		atomic.StoreInt64(&t.maxHotDRAMBytes, maxBytes)
 	}
@@ -1088,6 +1131,16 @@ func (t *Table) ReservedFinalizeBytes() int64 {
 // 64-byte finalize slab pool (0 = unlimited).
 func (t *Table) FinalizePoolMaxBytes() int64 {
 	return t.arena.FinalizeMaxBytes()
+}
+
+// SetFinalizePoolMaxBytes dynamically updates the cap in bytes for the
+// dedicated 64-byte finalize slab pool (<= 0 disables the cap; positive values
+// below arenaFinalizeChunkSize clamp to arenaFinalizeChunkSize).
+func (t *Table) SetFinalizePoolMaxBytes(maxBytes int64) {
+	if t == nil || t.arena == nil {
+		return
+	}
+	t.arena.SetFinalizeMaxBytes(maxBytes)
 }
 
 // FinalizePoolAllocatedBytes returns the exact off-heap bytes currently
@@ -1997,7 +2050,7 @@ var errTransientColdIdxRead = errors.New("queue: transient cold index read error
 // and filters through pendingIdxRetired, pointerRegistry (falling back to
 // ColdIndex 'h' for evicted pointers), and leaf-locked tombstones +
 // coldSuperseded, surfacing any ColdIndex storage error.
-// Caller MUST NOT hold cmu, st.mu, or trackerMu.
+// the caller must not own cmu, st.mu, or trackerMu.
 func (t *Table) lookupLiveColdItemErr(itemKey queue.ItemKey) (ColdIndexEntry, queue.PointerKey, bool, error) {
 	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
@@ -2404,7 +2457,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 		seq := t.readyGen.Add(1)
 		ps.readyEventSeq = seq
 		// Never emit ReadyEventEmpty for an unhydrated delta: its evicted cold
-		// base in 's'/'r' may still hold ready items.
+		// base in 's'/'r' may still contain ready items.
 		if t.observer != nil && ps.coldMetaLoaded {
 			*events = append(*events, queue.ReadyEvent{
 				Kind:     queue.ReadyEventEmpty,

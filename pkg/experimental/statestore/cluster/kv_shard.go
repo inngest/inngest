@@ -29,8 +29,69 @@ import (
 // recycled memtables across all KV replicas mounted on a node.
 const DefaultMinKVBlockCacheBytes int64 = 256 << 20
 
+// RequiredSharedPebbleCacheBytes returns the minimum shared Pebble cache size
+// in bytes needed to fit two memtables (active plus recycled) for every
+// mounted KV replica and every mounted Queue PebbleColdIndex replica while
+// retaining at least minBlockCacheBytes for index, filter, and hot data blocks.
+func RequiredSharedPebbleCacheBytes(
+	minBlockCacheBytes int64,
+	kvReplicas int, kvMemTableBytes int64,
+	queueReplicas int, queueMemTableBytes int64,
+) (int64, error) {
+	if minBlockCacheBytes < 0 || kvReplicas < 0 || kvMemTableBytes < 0 || queueReplicas < 0 || queueMemTableBytes < 0 {
+		return 0, fmt.Errorf(
+			"cluster: shared pebble cache budget arguments invalid (minBlock=%d kvReplicas=%d kvMem=%d queueReplicas=%d queueMem=%d): %w",
+			minBlockCacheBytes, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg,
+		)
+	}
+	var kvBudget int64
+	if kvReplicas > 0 {
+		if kvMemTableBytes <= 0 {
+			return 0, fmt.Errorf("cluster: kv memtable size must be > 0 when kvReplicas=%d: %w",
+				kvReplicas, statestore.ErrInvalidArg)
+		}
+		if kvMemTableBytes > math.MaxInt64/2 {
+			return 0, fmt.Errorf("cluster: shared pebble cache budget overflow for kvMemTableBytes=%d: %w",
+				kvMemTableBytes, statestore.ErrInvalidArg)
+		}
+		perKV := 2 * kvMemTableBytes
+		if int64(kvReplicas) > math.MaxInt64/perKV {
+			return 0, fmt.Errorf("cluster: shared pebble cache budget overflow for kvReplicas=%d kvMemTableBytes=%d: %w",
+				kvReplicas, kvMemTableBytes, statestore.ErrInvalidArg)
+		}
+		kvBudget = int64(kvReplicas) * perKV
+	}
+	var queueBudget int64
+	if queueReplicas > 0 {
+		if queueMemTableBytes <= 0 {
+			return 0, fmt.Errorf("cluster: queue cold index memtable size must be > 0 when queueReplicas=%d: %w",
+				queueReplicas, statestore.ErrInvalidArg)
+		}
+		if queueMemTableBytes > math.MaxInt64/2 {
+			return 0, fmt.Errorf("cluster: shared pebble cache budget overflow for queueMemTableBytes=%d: %w",
+				queueMemTableBytes, statestore.ErrInvalidArg)
+		}
+		perQueue := 2 * queueMemTableBytes
+		if int64(queueReplicas) > math.MaxInt64/perQueue {
+			return 0, fmt.Errorf("cluster: shared pebble cache budget overflow for queueReplicas=%d queueMemTableBytes=%d: %w",
+				queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg)
+		}
+		queueBudget = int64(queueReplicas) * perQueue
+	}
+	if kvBudget > math.MaxInt64-queueBudget {
+		return 0, fmt.Errorf("cluster: shared pebble cache budget overflow combining kv (%d) and queue (%d): %w",
+			kvBudget, queueBudget, statestore.ErrInvalidArg)
+	}
+	memTotal := kvBudget + queueBudget
+	if memTotal > math.MaxInt64-minBlockCacheBytes {
+		return 0, fmt.Errorf("cluster: shared pebble cache budget overflow combining memtables (%d) and minBlockCache (%d): %w",
+			memTotal, minBlockCacheBytes, statestore.ErrInvalidArg)
+	}
+	return memTotal + minBlockCacheBytes, nil
+}
+
 // ValidateSharedPebbleCacheBudget verifies that a node's shared Pebble cache is
-// large enough to hold two memtables (active plus recycled) for every mounted
+// large enough to fit two memtables (active plus recycled) for every mounted
 // KV replica and every mounted Queue PebbleColdIndex replica while retaining at
 // least minBlockCacheBytes for index, filter, and hot data blocks.
 func ValidateSharedPebbleCacheBudget(
@@ -44,50 +105,10 @@ func ValidateSharedPebbleCacheBudget(
 			cacheBytes, minBlockCacheBytes, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg,
 		)
 	}
-	var kvBudget int64
-	if kvReplicas > 0 {
-		if kvMemTableBytes <= 0 {
-			return fmt.Errorf("cluster: kv memtable size must be > 0 when kvReplicas=%d: %w",
-				kvReplicas, statestore.ErrInvalidArg)
-		}
-		if kvMemTableBytes > math.MaxInt64/2 {
-			return fmt.Errorf("cluster: shared pebble cache budget overflow for kvMemTableBytes=%d: %w",
-				kvMemTableBytes, statestore.ErrInvalidArg)
-		}
-		perKV := 2 * kvMemTableBytes
-		if int64(kvReplicas) > math.MaxInt64/perKV {
-			return fmt.Errorf("cluster: shared pebble cache budget overflow for kvReplicas=%d kvMemTableBytes=%d: %w",
-				kvReplicas, kvMemTableBytes, statestore.ErrInvalidArg)
-		}
-		kvBudget = int64(kvReplicas) * perKV
+	required, err := RequiredSharedPebbleCacheBytes(minBlockCacheBytes, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes)
+	if err != nil {
+		return err
 	}
-	var queueBudget int64
-	if queueReplicas > 0 {
-		if queueMemTableBytes <= 0 {
-			return fmt.Errorf("cluster: queue cold index memtable size must be > 0 when queueReplicas=%d: %w",
-				queueReplicas, statestore.ErrInvalidArg)
-		}
-		if queueMemTableBytes > math.MaxInt64/2 {
-			return fmt.Errorf("cluster: shared pebble cache budget overflow for queueMemTableBytes=%d: %w",
-				queueMemTableBytes, statestore.ErrInvalidArg)
-		}
-		perQueue := 2 * queueMemTableBytes
-		if int64(queueReplicas) > math.MaxInt64/perQueue {
-			return fmt.Errorf("cluster: shared pebble cache budget overflow for queueReplicas=%d queueMemTableBytes=%d: %w",
-				queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg)
-		}
-		queueBudget = int64(queueReplicas) * perQueue
-	}
-	if kvBudget > math.MaxInt64-queueBudget {
-		return fmt.Errorf("cluster: shared pebble cache budget overflow combining kv (%d) and queue (%d): %w",
-			kvBudget, queueBudget, statestore.ErrInvalidArg)
-	}
-	memTotal := kvBudget + queueBudget
-	if memTotal > math.MaxInt64-minBlockCacheBytes {
-		return fmt.Errorf("cluster: shared pebble cache budget overflow combining memtables (%d) and minBlockCache (%d): %w",
-			memTotal, minBlockCacheBytes, statestore.ErrInvalidArg)
-	}
-	required := memTotal + minBlockCacheBytes
 	if cacheBytes < required {
 		return fmt.Errorf(
 			"cluster: shared pebble kv cache %d bytes < required %d bytes (%d kv replicas * 2 * %d + %d queue replicas * 2 * %d + %d min block cache): %w",
@@ -98,7 +119,7 @@ func ValidateSharedPebbleCacheBudget(
 }
 
 // ValidateKVCacheBudget verifies that a node's shared Pebble cache is large
-// enough to hold two memtables (active plus recycled) per KV replica while
+// enough to fit two memtables (active plus recycled) per KV replica while
 // retaining at least minBlockCacheBytes for index, filter, and hot data blocks.
 func ValidateKVCacheBudget(cacheBytes, memTableBytes int64, replicasPerNode int, minBlockCacheBytes int64) error {
 	return ValidateSharedPebbleCacheBudget(cacheBytes, minBlockCacheBytes, replicasPerNode, memTableBytes, 0, 0)
@@ -181,16 +202,17 @@ var ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate"
 // KVShard keeps committed writes visible in the overlay while the backing
 // store waits for the WAL to sync.
 type KVShard struct {
-	shardID          uint32
-	nodeID           string
-	traceSink        func(TraceEvent)
-	clock            sys.Clock
-	walCoord         *wal.NodeWALCoordinator
-	wal              *wal.WAL
-	backend          KVSnapshotEngine
-	overlayBytes     int64
-	applyBatchBytes  int
-	deferEngineApply bool
+	shardID              uint32
+	nodeID               string
+	traceSink            func(TraceEvent)
+	clock                sys.Clock
+	walCoord             *wal.NodeWALCoordinator
+	wal                  *wal.WAL
+	backend              KVSnapshotEngine
+	overlayBytes         int64
+	overlayBytesOverride atomic.Int64
+	applyBatchBytes      int
+	deferEngineApply     bool
 
 	rt         *shard.Runtime
 	engAdapter *kvShardEngine
@@ -226,6 +248,7 @@ var (
 	_ FileSnapshotStore           = (*KVShard)(nil)
 	_ ReusableSnapshotStore       = (*KVShard)(nil)
 	_ kvengine.Log                = (*kvShardLog)(nil)
+	_ kvengine.BypassAdmissionLog = (*kvShardLog)(nil)
 )
 
 // OpenKVShard checks the backing store against the WAL before replay.  an
@@ -336,6 +359,61 @@ func (s *KVShard) ShardID() uint32 { return s.shardID }
 
 // Table returns the active kvengine.Table backed by this shard's engine and WAL.
 func (s *KVShard) Table() *kvengine.Table { return s.engAdapter.tbl.Load() }
+
+// SetMaxOverlayBytes dynamically updates the overlay memory budget on both the
+// active kvengine.Table and its follower ShardStaging adapter, persisting the
+// cap across subsequent Table replacements (such as snapshot installs). Values
+// <= 0 reset to kvengine.DefaultOverlayBytes.
+func (s *KVShard) SetMaxOverlayBytes(maxBytes int64) {
+	if s == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = kvengine.DefaultOverlayBytes
+	}
+	s.overlayBytesOverride.Store(maxBytes)
+	if s.engAdapter != nil {
+		if tbl := s.engAdapter.tbl.Load(); tbl != nil {
+			tbl.SetOverlayBudget(maxBytes)
+		}
+		if stPtr := s.engAdapter.stagingPtr.Load(); stPtr != nil && *stPtr != nil {
+			if wrap, ok := (*stPtr).(*kvStagingWrapper); ok {
+				if ss, ok := wrap.inner.(*kvengine.ShardStaging); ok && s.deferEngineApply {
+					ss.SetMaxOverlayBytes(maxBytes)
+				}
+			}
+		}
+	}
+}
+
+// MaxOverlayBytes returns the shard's current effective overlay memory budget
+// in bytes.
+func (s *KVShard) MaxOverlayBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	if s.engAdapter != nil {
+		if stPtr := s.engAdapter.stagingPtr.Load(); stPtr != nil && *stPtr != nil {
+			if wrap, ok := (*stPtr).(*kvStagingWrapper); ok {
+				if ss, ok := wrap.inner.(*kvengine.ShardStaging); ok {
+					if capBytes := ss.MaxOverlayBytes(); capBytes > 0 {
+						return capBytes
+					}
+				}
+			}
+		}
+		if tbl := s.engAdapter.tbl.Load(); tbl != nil {
+			return tbl.OverlayBudget()
+		}
+	}
+	if v := s.overlayBytesOverride.Load(); v > 0 {
+		return v
+	}
+	if s.overlayBytes > 0 {
+		return s.overlayBytes
+	}
+	return kvengine.DefaultOverlayBytes
+}
 
 // WithTable runs fn against the shard's active kvengine.Table while pinning the
 // underlying engine open so concurrent snapshot installs or Close wait for fn
@@ -1133,7 +1211,7 @@ func (s *KVShard) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 		// Only non-Pebble backends (such as MemKVSnapshotter, which scans
 		// MemEngine maps without an engine-internal apply lock) need apply
 		// paused during PinSnapshotWithHandle. PebbleKVSnapshotter uses
-		// kvpebble.Engine.Checkpoint, which holds its own applyMu strictly
+		// kvpebble.Engine.Checkpoint, which locks applyMu strictly
 		// across the brief hard-link step and checksums SSTs off-lock via
 		// TwoPhaseKVSnapshotEngine.
 		if _, isPebble := eng.(*kvpebble.Engine); !isPebble {
@@ -1510,6 +1588,14 @@ func (l *kvShardLog) isCurrentTable() bool {
 }
 
 func (l *kvShardLog) Stage(payload []byte) (kvengine.Staged, error) {
+	return l.stage(payload, false)
+}
+
+func (l *kvShardLog) StageBypassAdmission(payload []byte) (kvengine.Staged, error) {
+	return l.stage(payload, true)
+}
+
+func (l *kvShardLog) stage(payload []byte, bypassAdmission bool) (kvengine.Staged, error) {
 	if l.shard.rt.Closed() {
 		return kvengine.Staged{}, engine.ErrEngineClosed
 	}
@@ -1525,7 +1611,11 @@ func (l *kvShardLog) Stage(payload []byte) (kvengine.Staged, error) {
 			return engine.ErrFenced
 		}
 		var stageErr error
-		st, stageErr = l.shard.rt.Stage(payload)
+		if bypassAdmission {
+			st, stageErr = l.shard.rt.StageBypassAdmission(payload)
+		} else {
+			st, stageErr = l.shard.rt.Stage(payload)
+		}
 		return stageErr
 	})
 	if err != nil {
@@ -1635,11 +1725,15 @@ func (e *kvShardEngine) storeRawEngineLocked(rawEng kvengine.Engine) {
 func (e *kvShardEngine) newTable(rawEng kvengine.Engine) (*kvengine.Table, *kvShardLog, shard.Staging, error) {
 	log := &kvShardLog{shard: e.shard}
 	observedEng := wrapReadObservingEngine(rawEng, e.shard)
+	overlayBytes := e.shard.overlayBytesOverride.Load()
+	if overlayBytes <= 0 {
+		overlayBytes = e.shard.overlayBytes
+	}
 	tbl, err := kvengine.NewTable(kvengine.TableOptions{
 		Engine:          observedEng,
 		Log:             log,
 		Clock:           e.shard.clock,
-		OverlayBytes:    e.shard.overlayBytes,
+		OverlayBytes:    overlayBytes,
 		ApplyBatchBytes: e.shard.applyBatchBytes,
 	})
 	if err != nil {

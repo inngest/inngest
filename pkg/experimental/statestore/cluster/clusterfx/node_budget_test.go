@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStage6ClusterFXConfigValidateAndDefaults(t *testing.T) {
+func TestClusterFXConfigValidateAndDefaults(t *testing.T) {
 	fourEngineBase := func() Config {
 		return Config{
-			NodeID:               "stage6-node-1",
+			NodeID:               "budget-node-1",
 			BindAddr:             "127.0.0.1:9001",
 			RaftAddr:             "127.0.0.1:9002",
 			DataDir:              t.TempDir(),
@@ -122,7 +122,7 @@ func TestStage6ClusterFXConfigValidateAndDefaults(t *testing.T) {
 	})
 }
 
-func TestStage6ClusterFXStartupAppliesGoMemLimit(t *testing.T) {
+func TestClusterFXStartupAppliesGoMemLimit(t *testing.T) {
 	prevLimit := debug.SetMemoryLimit(-1)
 	prevGC := debug.SetGCPercent(-1)
 	debug.SetGCPercent(prevGC)
@@ -220,7 +220,7 @@ func TestStage6ClusterFXStartupAppliesGoMemLimit(t *testing.T) {
 	})
 }
 
-func TestStage6ClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
+func TestClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
 	t.Run("default_zero_node_budgets_forward_derived_values_for_rebalancing", func(t *testing.T) {
 		cfg := Config{
 			NodeID:               "node-derived-budgets",
@@ -328,5 +328,93 @@ func TestStage6ClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
 			require.NotNil(t, qs)
 			require.Zero(t, qs.ArenaMaxBytes(), "explicit QueueArenaMaxBytes < 0 must keep queue arena unlimited")
 		}
+	})
+}
+
+func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
+	base256 := func() Config {
+		return Config{
+			NodeID:               "n1",
+			BindAddr:             "127.0.0.1:0",
+			RaftAddr:             "127.0.0.1:0",
+			DataDir:              t.TempDir(),
+			Join:                 []string{"127.0.0.1:9001"},
+			ShardCount:           256,
+			QueueShardCount:      256,
+			KVShardCount:         256,
+			IdemShardCount:       256,
+			ReplicationFactor:    3,
+			BootstrapExpect:      3,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 64 << 30,
+		}
+	}
+
+	t.Run("default_256x4_on_64GiB_3_nodes_RF3_passes_and_auto_sizes_pebble_caches", func(t *testing.T) {
+		cfg := base256()
+		require.NoError(t, cfg.Validate())
+
+		plan, runIdxBudget, err := cfg.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Positive(t, runIdxBudget)
+		require.GreaterOrEqual(t, plan.PerShardRunArenaBytes, cluster.MinPerShardRunArenaBytes)
+		require.GreaterOrEqual(t, plan.PerShardQueueArenaBytes, cluster.MinPerShardQueueArenaBytes)
+		require.GreaterOrEqual(t, plan.PerShardQueueFinalizePoolBytes, cluster.MinPerShardQueueFinalizePoolBytes)
+		require.GreaterOrEqual(t, plan.PerShardTailMaxBytes, cluster.MinPerShardTailBytes)
+		require.GreaterOrEqual(t, plan.PerShardStagingMaxBytes, cluster.MinPerShardStagingBytes)
+		require.LessOrEqual(t, int64(256)*plan.PerShardQueueFinalizePoolBytes, plan.NodeQueueFinalizeBudgetBytes)
+
+		// Default zero Pebble caches auto-size to exact required memtable + block cache floors.
+		def := cfg.withDefaults()
+		wantKVCache := int64(256)*2*int64(cluster.DefaultKVMemTableBytes) +
+			int64(256)*2*int64(cluster.DefaultQueueColdIndexMemTableBytes) +
+			cluster.DefaultMinKVBlockCacheBytes
+		wantIdemCache := int64(256)*2*cluster.DefaultIdemPebbleMemTableBytes +
+			cluster.DefaultMinIdemBlockCacheBytes
+		require.Equal(t, wantKVCache, def.KVCacheBytes)
+		require.Equal(t, wantIdemCache, def.IdemPebbleCacheBytes)
+		require.NoError(t, def.Validate())
+	})
+
+	t.Run("explicit_too_small_caches_still_rejected", func(t *testing.T) {
+		smallKV := base256()
+		smallKV.KVCacheBytes = 1 << 30 // explicit 1 GiB << 12.25 GiB required
+		err := smallKV.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble kv cache")
+
+		smallIdem := base256()
+		smallIdem.IdemPebbleCacheBytes = 128 << 20 // explicit 128 MiB << 4.03 GiB required
+		err = smallIdem.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble idem cache")
+	})
+
+	t.Run("256x4_on_16GiB_still_rejected", func(t *testing.T) {
+		smallRAM := base256()
+		smallRAM.NodeMemoryTotalBytes = 16 << 30
+		err := smallRAM.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	})
+
+	t.Run("joining_node_on_64GiB_reserves_full_16GiB_run_arena_budget", func(t *testing.T) {
+		joinCfg := Config{
+			NodeID:               "join-1",
+			BindAddr:             "127.0.0.1:0",
+			RaftAddr:             "127.0.0.1:0",
+			DataDir:              t.TempDir(),
+			NoBootstrap:          true,
+			KeyTTL:               24 * time.Hour,
+			NodeMemoryTotalBytes: 64 << 30,
+		}
+		require.NoError(t, joinCfg.Validate())
+
+		plan, _, err := joinCfg.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, int64(16<<30), plan.NodeRunArenaBudgetBytes,
+			"joining node must reserve full 25%% (16 GiB) Run arena budget, not 512 MiB")
+		require.Greater(t, plan.NodeQueueArenaBudgetBytes, cluster.DefaultPerShardMaxQueueArenaBytes)
+		require.Greater(t, plan.NodeQueueFinalizeBudgetBytes, cluster.DefaultQueueFinalizePoolPerShardBytes)
+		require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.RecommendedGoMemLimit, int64(64<<30))
 	})
 }

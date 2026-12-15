@@ -497,7 +497,7 @@ var baseNodeShardGaugeKeys = []nodeShardGaugeKey{
 	{shardKind: "queue", role: "follower", mode: ModeFollower.String()},
 }
 
-// nodeMetrics holds lock-free atomic counters and bucketed histograms updated on
+// nodeMetrics contains lock-free atomic counters and bucketed histograms updated on
 // the request and replication paths. FlushMetrics drains them periodically into
 // package metrics.
 type nodeMetrics struct {
@@ -900,6 +900,33 @@ type pebbleCompactionStatsEngine interface {
 	CompactionStats() kvpebble.PebbleCompactionStats
 }
 
+type arenaOverLimitProvider interface {
+	ArenaOverLimitBytes() int64
+}
+
+func mountedShardArenaOverLimitBytes(ms *mountedShard) (runBytes, queueBytes int64) {
+	if ms == nil {
+		return 0, 0
+	}
+	if ms.eng != nil {
+		if p, ok := any(ms.eng).(arenaOverLimitProvider); ok {
+			if over := p.ArenaOverLimitBytes(); over > 0 {
+				runBytes = over
+			}
+		}
+	}
+	if ms.queue != nil {
+		if q := ms.queue.Shard(); q != nil {
+			if p, ok := any(q).(arenaOverLimitProvider); ok {
+				if over := p.ArenaOverLimitBytes(); over > 0 {
+					queueBytes = over
+				}
+			}
+		}
+	}
+	return runBytes, queueBytes
+}
+
 func kvPebbleCompactionStats(s *KVShard) (pebbleCompactionStats, bool) {
 	if s == nil || s.engAdapter == nil {
 		return pebbleCompactionStats{}, false
@@ -1153,7 +1180,7 @@ func (n *Node) flushWALMetrics(
 				walBytes = st.CurrentDiskBytes
 				walPendingBytes = int64(st.PendingBytes)
 				walFsyncLastUS = st.LastFsyncUS
-				walFsyncMaxUS = st.MaxFsyncUS
+				walFsyncMaxUS = w.SwapWindowMaxFsyncUS()
 				activeSegs = int64(st.ActiveSegments)
 				sealedSegs = int64(st.SealedSegments)
 				if st.Halted {
@@ -1312,7 +1339,7 @@ func (n *Node) flushShardAndStorageMetrics(
 ) {
 	m := &n.metrics
 
-	// Snapshot mounted shards without holding n.mu during engine/replica calls.
+	// Snapshot mounted shards without locking n.mu during engine/replica calls.
 	n.mu.RLock()
 	closed := n.closed
 	replicas := make([]*mountedShard, 0, len(n.replicas))
@@ -1342,6 +1369,8 @@ func (n *Node) flushShardAndStorageMetrics(
 		hotSlabBytes                  int64
 		hotSlabCapacityBytes          int64
 		hotSlabFreeSlabs              int64
+		runArenaOverLimitBytes        int64
+		queueArenaOverLimitBytes      int64
 		coldDiskBytes                 int64
 		jumboDiskBytes                int64
 		coldBlocksAlloc               int64
@@ -1360,14 +1389,14 @@ func (n *Node) flushShardAndStorageMetrics(
 		coldFlushBuckets              [14]uint64
 		coldDefragBuckets             [14]uint64
 
-		tableVersion        int64
-		degraded            bool
-		underReplicated     [shardKindCount]int64
-		singleCopy          [shardKindCount]int64
-		primariesNotOpen    [shardKindCount]int64
-		lagLSNMax           [shardKindCount]int64
-		lagBytesMax         [shardKindCount]int64
-		catchupPacingActive [shardKindCount]int64
+		tableVersion             int64
+		degraded                 bool
+		underReplicated          [shardKindCount]int64
+		singleCopy               [shardKindCount]int64
+		primariesNotOpen         [shardKindCount]int64
+		lagLSNMax                [shardKindCount]int64
+		lagBytesMax              [shardKindCount]int64
+		catchupPacingActive      [shardKindCount]int64
 		tombstoneDepth           int64
 		replBudgetUsed           int64
 		replBudgetLimit          int64
@@ -1477,6 +1506,11 @@ func (n *Node) flushShardAndStorageMetrics(
 					catchupPacingActive[shardKindIndex(ms.kind)]++
 				}
 			}
+			if open {
+				runOver, queueOver := mountedShardArenaOverLimitBytes(ms)
+				runArenaOverLimitBytes += runOver
+				queueArenaOverLimitBytes += queueOver
+			}
 			if ms.eng != nil {
 				cs := ms.eng.ColdStats()
 				ist := ms.eng.IndexStats()
@@ -1572,7 +1606,7 @@ func (n *Node) flushShardAndStorageMetrics(
 			}
 		}
 
-		// Hold flushMu only while computing and updating per-shard counter delta
+		// lock flushMu only while computing and updating per-shard counter delta
 		// baselines (never across engine stats, peer stats, or OTel recording).
 		// Runs even when open is false so final deltas flush on shutdown.
 		m.flushMu.Lock()
@@ -1771,6 +1805,8 @@ func (n *Node) flushShardAndStorageMetrics(
 	gauge(metrics.GaugeStatestoreHotSlabBytes, hotSlabBytes, map[string]any{"shard_kind": "run"})
 	gauge(metrics.GaugeStatestoreHotSlabCapacityBytes, hotSlabCapacityBytes, map[string]any{"shard_kind": "run"})
 	gauge(metrics.GaugeStatestoreHotSlabFreeSlabs, hotSlabFreeSlabs, nil)
+	gauge(metrics.GaugeStatestoreArenaOverLimitBytes, runArenaOverLimitBytes, map[string]any{"kind": "run"})
+	gauge(metrics.GaugeStatestoreArenaOverLimitBytes, queueArenaOverLimitBytes, map[string]any{"kind": "queue"})
 	gauge(metrics.GaugeStatestoreColdDiskBytes, coldDiskBytes, map[string]any{"block_kind": "cold"})
 	gauge(metrics.GaugeStatestoreColdDiskBytes, jumboDiskBytes, map[string]any{"block_kind": "jumbo"})
 	gauge(metrics.GaugeStatestoreColdBlocks, coldBlocksAlloc, map[string]any{"state": "allocated"})

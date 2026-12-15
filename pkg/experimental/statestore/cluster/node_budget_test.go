@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func makeStage6SimShardFSFactory(seed uint64) ShardFSFactory {
+func makeSimShardFSFactory(seed uint64) ShardFSFactory {
 	var seq atomic.Uint64
 	return func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
 		s := seq.Add(1)
@@ -31,7 +31,7 @@ func makeStage6SimShardFSFactory(seed uint64) ShardFSFactory {
 	}
 }
 
-func TestStage6MountTimeIdemPebbleCacheValidation(t *testing.T) {
+func TestMountTimeIdemPebbleCacheValidation(t *testing.T) {
 	require.Equal(t, int64(128<<20), DefaultIdemPebbleCacheBytes,
 		"default Idem Pebble cache must cover 4 default Idem shards * 2 * 8 MiB + 64 MiB block cache")
 	require.NoError(t, ValidateIdemPebbleCacheBudget(
@@ -98,7 +98,7 @@ func TestStage6MountTimeIdemPebbleCacheValidation(t *testing.T) {
 	require.Nil(t, node.IdemStore(tbl.IdemShardIDs[2]))
 }
 
-func TestStage6NodeConfigBudgetAndDiskValidation(t *testing.T) {
+func TestNodeConfigBudgetAndDiskValidation(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	baseCfg := func() NodeConfig {
 		return NodeConfig{
@@ -117,6 +117,7 @@ func TestStage6NodeConfigBudgetAndDiskValidation(t *testing.T) {
 		{name: "negative_node_mem", mutate: func(c *NodeConfig) { c.NodeMemoryTotalBytes = -1 }, substr: "NodeMemoryTotalBytes"},
 		{name: "negative_run_arena_budget", mutate: func(c *NodeConfig) { c.NodeRunArenaBudgetBytes = -1 }, substr: "NodeRunArenaBudgetBytes"},
 		{name: "negative_queue_arena_budget", mutate: func(c *NodeConfig) { c.NodeQueueArenaBudgetBytes = -1 }, substr: "NodeQueueArenaBudgetBytes"},
+		{name: "negative_queue_finalize_budget", mutate: func(c *NodeConfig) { c.NodeQueueFinalizeBudgetBytes = -1 }, substr: "NodeQueueFinalizeBudgetBytes"},
 		{name: "negative_tail_budget", mutate: func(c *NodeConfig) { c.NodeTailBudgetBytes = -1 }, substr: "NodeTailBudgetBytes"},
 		{name: "negative_staging_budget", mutate: func(c *NodeConfig) { c.NodeStagingBudgetBytes = -1 }, substr: "NodeStagingBudgetBytes"},
 		{name: "negative_idem_memtable", mutate: func(c *NodeConfig) { c.IdemPebbleMemTableBytes = -1 }, substr: "IdemPebbleMemTableBytes"},
@@ -147,7 +148,7 @@ func TestStage6NodeConfigBudgetAndDiskValidation(t *testing.T) {
 	})
 }
 
-func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
+func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -167,9 +168,9 @@ func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		Coordinator:                     coord,
 		Transport:                       mt.Client(addr),
 		WALFS:                           sim.NewSimFS(sim.NewRand(6101)),
-		ShardFSFactory:                  makeStage6SimShardFSFactory(6200),
+		ShardFSFactory:                  makeSimShardFSFactory(6200),
 		KeyTTL:                          24 * time.Hour,
-		RunArenaBytes:                   16 << 20,
+		RunArenaBytes:                   128 << 20,
 		RunMaxRuns:                      512,
 		RunIndexSprigs:                  4,
 		RunHighWaterMark:                0.75,
@@ -179,9 +180,9 @@ func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		QueueReadyHubMaxEntries:         400,
 		QueueReadyHubMaxEntriesPerScope: 150,
 		NodeMemoryTotalBytes:            16 << 30,
-		NodeRunArenaBudgetBytes:         16 << 20, // 1->16MiB, 2->8MiB, 4->4MiB
-		NodeQueueArenaBudgetBytes:       16 << 20, // 1->16MiB, 2->8MiB, 4->4MiB
-		NodeTailBudgetBytes:             8 << 20,  // 2->4MiB, 4->2MiB, 8->1MiB
+		NodeRunArenaBudgetBytes:         128 << 20, // 1->128MiB, 2->64MiB, 4->32MiB
+		NodeQueueArenaBudgetBytes:       16 << 20,  // 1->16MiB, 2->8MiB, 4->4MiB
+		NodeTailBudgetBytes:             8 << 20,   // 2->4MiB, 4->2MiB, 8->1MiB
 		EngineOpts:                      []engine.Option{engine.WithMaxOverflowBytes(8 << 20)},
 	})
 	require.NoError(t, err)
@@ -228,18 +229,18 @@ func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		return tbl
 	}
 
-	// Phase 1: 1 Run shard + 1 Queue shard (2 total).
+	// 1 Run shard + 1 Queue shard (2 total).
 	tbl1 := buildTable(1, []uint32{1}, []uint32{101})
 	require.NoError(t, node.ReconcileTable(ctx, tbl1))
-	require.Equal(t, int64(16<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(128<<20), node.lastPerShardRunArenaBytes.Load())
 	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
 	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
 	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
 
-	// Phase 2: mount 2nd Run + 2nd Queue shard (4 total) -> caps halve dynamically.
+	// mount 2nd Run + 2nd Queue shard (4 total) -> caps halve dynamically.
 	tbl2 := buildTable(2, []uint32{1, 2}, []uint32{101, 102})
 	require.NoError(t, node.ReconcileTable(ctx, tbl2))
-	require.Equal(t, int64(8<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(64<<20), node.lastPerShardRunArenaBytes.Load())
 	for _, qid := range []uint32{101, 102} {
 		require.Equal(t, int64(8<<20), node.QueueShard(qid).ArenaMaxBytes())
 	}
@@ -247,16 +248,16 @@ func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		require.Equal(t, 2<<20, node.Replica(sid).Tail().MaxBytes())
 	}
 
-	// Phase 3: mount 4 Run + 4 Queue shards (8 total) -> caps tighten further.
+	// mount 4 Run + 4 Queue shards (8 total) -> caps tighten further.
 	tbl3 := buildTable(3, []uint32{1, 2, 3, 4}, []uint32{101, 102, 103, 104})
 	require.NoError(t, node.ReconcileTable(ctx, tbl3))
-	require.Equal(t, int64(4<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(32<<20), node.lastPerShardRunArenaBytes.Load())
 	for _, qid := range []uint32{101, 102, 103, 104} {
 		require.Equal(t, int64(4<<20), node.QueueShard(qid).ArenaMaxBytes())
-		// ReadyHub per-shard cap = 400 / 4 = 100 (and per-scope clamped to 100).
+		// ReadyHub per-shard cap = 400 / 4 = 100; per-scope scales proportionally: (100 * 150) / 400 = 37.
 		hub := node.QueueShard(qid).ReadyHub()
 		require.Equal(t, 100, hub.MaxEntries())
-		require.Equal(t, 100, hub.MaxEntriesPerScope())
+		require.Equal(t, 37, hub.MaxEntriesPerScope())
 	}
 	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
 		require.Equal(t, 1<<20, node.Replica(sid).Tail().MaxBytes())
@@ -323,14 +324,174 @@ func TestStage6DynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, enqLSN)
 
-	// Phase 5: unmount back down to 1 Run + 1 Queue shard -> caps expand cleanly.
+	// unmount back down to 1 Run + 1 Queue shard -> caps expand cleanly.
 	tbl4 := buildTable(4, []uint32{1}, []uint32{101})
 	require.NoError(t, node.ReconcileTable(ctx, tbl4))
-	require.Equal(t, int64(16<<20), node.lastPerShardRunArenaBytes.Load())
+	require.Equal(t, int64(128<<20), node.lastPerShardRunArenaBytes.Load())
 	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
 	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
 	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
 	hub := node.QueueShard(101).ReadyHub()
 	require.Equal(t, 400, hub.MaxEntries())
 	require.Equal(t, 150, hub.MaxEntriesPerScope())
+}
+
+func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+	const addr = "127.0.0.1:19112"
+
+	const (
+		runBudget      int64 = 128 << 20 // 2 Run -> 64 MiB; 1 Run -> 128 MiB
+		queueBudget    int64 = 96 << 20  // 12 Queue -> 8 MiB; 1 Queue -> 96 MiB
+		finalizeBudget int64 = 48 << 20  // 12 Queue -> 4 MiB (< 16 MiB default!); 1 Queue -> 16 MiB
+		tailBudget     int64 = 32 << 20  // 16 total -> 2 MiB; 4 total -> 8 MiB
+		stagingBudget  int64 = 64 << 20  // 16 total -> 4 MiB; 4 total -> 16 MiB
+	)
+
+	node, err := NewNode(NodeConfig{
+		NodeID:                          "n1",
+		Addr:                            addr,
+		AZ:                              "az-a",
+		BootID:                          "n1-boot-1",
+		Voter:                           true,
+		RF:                              1,
+		Clock:                           clk,
+		Coordinator:                     coord,
+		Transport:                       mt.Client(addr),
+		WALFS:                           sim.NewSimFS(sim.NewRand(6301)),
+		ShardFSFactory:                  makeSimShardFSFactory(6400),
+		KeyTTL:                          24 * time.Hour,
+		RunArenaBytes:                   128 << 20,
+		RunMaxRuns:                      512,
+		RunIndexSprigs:                  4,
+		RunMaintInterval:                -1,
+		KVUseMemEngine:                  true,
+		QueueUseMemCold:                 true,
+		QueueUseMemColdIndex:            true,
+		QueueArenaMaxBytes:              128 << 20,
+		QueueReadyHubMaxEntries:         100_000,
+		QueueReadyHubMaxEntriesPerScope: 10_000,
+		NodeMemoryTotalBytes:            64 << 30,
+		NodeRunArenaBudgetBytes:         runBudget,
+		NodeQueueArenaBudgetBytes:       queueBudget,
+		NodeQueueFinalizeBudgetBytes:    finalizeBudget,
+		NodeTailBudgetBytes:             tailBudget,
+		NodeStagingBudgetBytes:          stagingBudget,
+		EngineOpts:                      []engine.Option{engine.WithMaxOverflowBytes(8 << 20)},
+	})
+	require.NoError(t, err)
+	mt.Register(addr, node.HandleRPC)
+	t.Cleanup(func() { _ = node.Close() })
+
+	runIDs := []uint32{1, 2}
+	kvIDs := []uint32{201}
+	idemIDs := []uint32{301}
+	queueIDs := make([]uint32, 12)
+	for i := range queueIDs {
+		queueIDs[i] = uint32(101 + i)
+	}
+	var allIDs []uint32
+	allIDs = append(allIDs, runIDs...)
+	allIDs = append(allIDs, kvIDs...)
+	allIDs = append(allIDs, idemIDs...)
+	allIDs = append(allIDs, queueIDs...)
+	appendTermOneBarriers(t, node, allIDs...)
+
+	buildTable := func(version uint64, runs, queues, kvs, idems []uint32) *Table {
+		tbl := NewTable()
+		tbl.Version = version
+		tbl.RF = 1
+		tbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: addr, BootID: "n1-boot-1", Voter: true}
+		addKind := func(ids []uint32, kind ShardKind, list *[]uint32) {
+			for _, id := range ids {
+				tbl.Shards[id] = ShardRow{
+					ShardID:          id,
+					Kind:             kind,
+					Replicas:         []string{"n1"},
+					InSync:           []string{"n1"},
+					Primary:          "n1",
+					PrimaryBootID:    "n1-boot-1",
+					Term:             1,
+					MinCommittedTerm: 1,
+					Epoch:            1,
+				}
+				*list = append(*list, id)
+			}
+		}
+		addKind(runs, ShardKindRun, &tbl.RunShardIDs)
+		addKind(queues, ShardKindQueue, &tbl.QueueShardIDs)
+		addKind(kvs, ShardKindKV, &tbl.KVShardIDs)
+		addKind(idems, ShardKindIdem, &tbl.IdemShardIDs)
+		return tbl
+	}
+
+	// 2 Run + 12 Queue + 1 KV + 1 Idem = 16 total shards.
+	require.NoError(t, node.ReconcileTable(ctx, buildTable(1, runIDs, queueIDs, kvIDs, idemIDs)))
+
+	// Run arena + follower staging caps.
+	for _, rid := range runIDs {
+		eng := node.Engine(rid)
+		require.NotNil(t, eng)
+		require.Equal(t, int64(64<<20), eng.MaxActiveArenaBytes())
+		require.Equal(t, int64(4<<20), eng.MaxFollowerStagingBytes())
+		require.Equal(t, 2<<20, node.Replica(rid).Tail().MaxBytes())
+	}
+
+	// Queue arena, finalize pool, overlay, tail, and ReadyHub per-scope scaling at 12 shards.
+	wantPerShardHub := 100_000 / 12                         // 8333
+	wantPerScopeHub := (wantPerShardHub * 10_000) / 100_000 // 833 (< 8333!)
+	require.Less(t, wantPerScopeHub, wantPerShardHub)
+	for _, qid := range queueIDs {
+		qs := node.QueueShard(qid)
+		require.NotNil(t, qs)
+		require.Equal(t, int64(8<<20), qs.ArenaMaxBytes())
+		require.Equal(t, int64(4<<20), qs.FinalizePoolMaxBytes())
+		require.Equal(t, int64(4<<20), qs.MaxOverlayBytes())
+		require.Equal(t, 2<<20, node.Replica(qid).Tail().MaxBytes())
+
+		hub := qs.ReadyHub()
+		require.NotNil(t, hub)
+		require.Equal(t, wantPerShardHub, hub.MaxEntries())
+		require.Equal(t, wantPerScopeHub, hub.MaxEntriesPerScope())
+	}
+
+	// KV overlay + tail caps.
+	kv := node.KVShard(kvIDs[0])
+	require.NotNil(t, kv)
+	require.Equal(t, int64(4<<20), kv.MaxOverlayBytes())
+	require.Equal(t, int64(4<<20), kv.Table().OverlayBudget())
+	require.Equal(t, 2<<20, node.Replica(kvIDs[0]).Tail().MaxBytes())
+
+	// Idem staging + tail caps.
+	idem := node.IdemStore(idemIDs[0])
+	require.NotNil(t, idem)
+	require.Equal(t, int64(4<<20), idem.MaxStagingBytes())
+	require.Equal(t, 2<<20, node.Replica(idemIDs[0]).Tail().MaxBytes())
+
+	// unmount down to 1 of each (4 total shards) -> all caps expand dynamically.
+	require.NoError(t, node.ReconcileTable(ctx, buildTable(2, runIDs[:1], queueIDs[:1], kvIDs, idemIDs)))
+
+	require.Equal(t, int64(128<<20), node.Engine(runIDs[0]).MaxActiveArenaBytes())
+	require.Equal(t, int64(16<<20), node.Engine(runIDs[0]).MaxFollowerStagingBytes())
+	require.Equal(t, 8<<20, node.Replica(runIDs[0]).Tail().MaxBytes())
+
+	qs0 := node.QueueShard(queueIDs[0])
+	require.Equal(t, int64(96<<20), qs0.ArenaMaxBytes())
+	require.Equal(t, DefaultQueueFinalizePoolPerShardBytes, qs0.FinalizePoolMaxBytes())
+	require.Equal(t, int64(16<<20), qs0.MaxOverlayBytes())
+	require.Equal(t, 8<<20, node.Replica(queueIDs[0]).Tail().MaxBytes())
+	require.Equal(t, 100_000, qs0.ReadyHub().MaxEntries())
+	require.Equal(t, 10_000, qs0.ReadyHub().MaxEntriesPerScope())
+
+	require.Equal(t, int64(16<<20), node.KVShard(kvIDs[0]).MaxOverlayBytes())
+	require.Equal(t, int64(16<<20), node.KVShard(kvIDs[0]).Table().OverlayBudget())
+	require.Equal(t, 8<<20, node.Replica(kvIDs[0]).Tail().MaxBytes())
+
+	require.Equal(t, int64(16<<20), node.IdemStore(idemIDs[0]).MaxStagingBytes())
+	require.Equal(t, 8<<20, node.Replica(idemIDs[0]).Tail().MaxBytes())
 }

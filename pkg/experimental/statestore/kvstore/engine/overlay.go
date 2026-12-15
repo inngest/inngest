@@ -175,7 +175,7 @@ func (t *Table) CanAdmitOverlay(payloadBytes int64) bool {
 	if payloadBytes < 0 {
 		return false
 	}
-	rem := t.budget - t.used.Load()
+	rem := t.budget.Load() - t.used.Load()
 	if rem < recCost {
 		return false
 	}
@@ -224,8 +224,9 @@ func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
 	if cost == 0 {
 		return true, nil
 	}
+	budget := t.budget.Load()
 	used := t.used.Load()
-	return cost <= t.budget && used <= t.budget-cost, nil
+	return cost <= budget && used <= budget-cost, nil
 }
 
 func mutationWireLen(m *Mutation) int {
@@ -258,7 +259,7 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 		bufSize, class = bufSizeAndClass(maxMutationHead + valLen)
 		cost += int64(bufSize)
 	}
-	if t.used.Add(cost) > t.budget {
+	if t.used.Add(cost) > t.budget.Load() {
 		t.used.Add(-cost)
 		return nil, kvstore.ErrOverlayFull
 	}
@@ -281,11 +282,20 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 	return r, nil
 }
 
+func (t *Table) stageLog(payload []byte, bypassAdmission bool) (Staged, error) {
+	if bypassAdmission {
+		if bl, ok := t.log.(BypassAdmissionLog); ok {
+			return bl.StageBypassAdmission(payload)
+		}
+	}
+	return t.log.Stage(payload)
+}
+
 // stageLocked gives the payload of r to the log and puts r in the overlay.
 // the caller has the stripe lock of the key, so the record is the newest of
 // its key and has the highest LSN of it.  on an error r is free and nothing
 // was written.
-func (t *Table) stageLocked(st *stripe, r *rec) (Staged, error) {
+func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool) (Staged, error) {
 	if len(r.payload) != r.headLen+r.valLen {
 		n := len(r.payload) - r.headLen
 		r.refs = 1
@@ -297,7 +307,7 @@ func (t *Table) stageLocked(st *stripe, r *rec) (Staged, error) {
 	}
 
 	t.qmu.Lock()
-	s, err := t.log.Stage(r.payload)
+	s, err := t.stageLog(r.payload, bypassAdmission)
 	if err != nil {
 		t.qmu.Unlock()
 		r.refs = 1
@@ -315,8 +325,8 @@ func (t *Table) stageLocked(st *stripe, r *rec) (Staged, error) {
 // stageBatchLocked encodes all mutations of muts (which must share the same
 // key guarded by st) into one atomic WAL record, stages it, and links all
 // resulting overlay records under st.  it returns the final rec (which owns
-// the payload buffer and holds the caller's reference) and the Staged handle.
-func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, error) {
+// the payload buffer and retains the caller's reference) and the Staged handle.
+func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bool) (*rec, Staged, error) {
 	payloadLen := 0
 	for i := range muts {
 		payloadLen += mutationWireLen(&muts[i])
@@ -327,7 +337,7 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, err
 	bufSize, class := bufSizeAndClass(payloadLen)
 	bufCost := int64(bufSize)
 	totalCost := int64(len(muts))*recCost + bufCost
-	if t.used.Add(totalCost) > t.budget {
+	if t.used.Add(totalCost) > t.budget.Load() {
 		t.used.Add(-totalCost)
 		return nil, Staged{}, kvstore.ErrOverlayFull
 	}
@@ -366,7 +376,7 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, err
 	last.refs = 2
 
 	t.qmu.Lock()
-	s, err := t.log.Stage(last.payload)
+	s, err := t.stageLog(last.payload, bypassAdmission)
 	if err != nil {
 		t.qmu.Unlock()
 		for r := first; r != nil; {
@@ -399,8 +409,8 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, err
 
 // stageBatchAndWait stages muts as one atomic WAL record, unlocks st, and
 // waits for the commit.  the caller has the stripe lock.
-func (t *Table) stageBatchAndWait(ctx context.Context, st *stripe, muts []Mutation) error {
-	last, s, err := t.stageBatchLocked(st, muts)
+func (t *Table) stageBatchAndWait(ctx context.Context, st *stripe, muts []Mutation, bypassAdmission bool) error {
+	last, s, err := t.stageBatchLocked(st, muts, bypassAdmission)
 	st.mu.Unlock()
 	if err != nil {
 		return err
@@ -437,7 +447,7 @@ func (t *Table) release(r *rec) {
 }
 
 // linkRecLocked prepends r as the newest overlay record for r.key.
-// the caller holds st.mu.
+// the caller owns st.mu.
 func linkRecLocked(st *stripe, r *rec) {
 	prev := st.recs[r.key]
 	r.older = prev
@@ -542,7 +552,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 
 	totalCost := mutationsOverlayCost(muts)
 	if bounded {
-		if t.used.Add(totalCost) > t.budget {
+		if t.used.Add(totalCost) > t.budget.Load() {
 			t.used.Add(-totalCost)
 			return kvstore.ErrOverlayFull
 		}
@@ -620,7 +630,7 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 
 // coalesceValueBatch merges redundant KindValue mutations for the same key
 // within muts in place and returns the compacted prefix.  KindList mutations
-// are preserved verbatim in their original order.  the caller holds cmu.
+// are preserved verbatim in their original order.  the caller owns cmu.
 func (t *Table) coalesceValueBatch(muts []Mutation) []Mutation {
 	if len(muts) <= 1 {
 		return muts
@@ -797,7 +807,7 @@ func (t *Table) Truncate(lsn uint64) {
 	if dropFirst != nil {
 		t.unlinkAndReleaseRange(dropFirst, dropLast)
 	}
-	// Advance truncateGen after unlinking while still holding cmu so any reader
+	// advance truncateGen after unlinking while using cmu so any reader
 	// that observed pre-truncate overlay or commit state sees a changed
 	// generation even if a subsequent re-commit restores the same committed LSN.
 	t.truncateGen.Add(1)

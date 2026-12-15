@@ -371,7 +371,21 @@ func setHotHeadColdBlockVer(headChunk []byte, ver uint32) {
 
 // --- Blob Chain helpers (arbitrary-size off-heap byte buffers) ---
 
-func writeBlobChain(alloc *SlabAllocator, data []byte, hint uint32) (SlabHandle, error) {
+func allocHint(alloc *SlabAllocator, size int, hint uint32, force bool) (SlabHandle, []byte, error) {
+	if force {
+		return alloc.AllocHintForce(size, hint)
+	}
+	return alloc.AllocHint(size, hint)
+}
+
+func allocClassHint(alloc *SlabAllocator, class int, hint uint32, force bool) (SlabHandle, []byte, error) {
+	if force {
+		return alloc.AllocClassHintForce(class, hint)
+	}
+	return alloc.AllocClassHint(class, hint)
+}
+
+func writeBlobChain(alloc *SlabAllocator, data []byte, hint uint32, force bool) (SlabHandle, error) {
 	if len(data) == 0 {
 		return InvalidHandle, nil
 	}
@@ -388,7 +402,7 @@ func writeBlobChain(alloc *SlabAllocator, data []byte, hint uint32) (SlabHandle,
 		if need > SlabSize {
 			need = SlabSize
 		}
-		h, chunk, err := alloc.AllocHint(need, hint)
+		h, chunk, err := allocHint(alloc, need, hint, force)
 		if err != nil {
 			freeChunkChain(alloc, head, hint)
 			return InvalidHandle, err
@@ -600,7 +614,7 @@ func decodeAndVerifyFrame(frame []byte) (stepID []byte, data []byte, err error) 
 // Automatic chunk-size growth is capped at Class 3 (256 KB); Class 4 (1 MB)
 // and Class 5 (4 MB) are used only when a single step frame itself requires them.
 // On error, hdr is left completely unmodified and zero chunks are leaked.
-func appendFramedStep(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, data []byte, hint uint32) (SlabHandle, uint32, uint32, error) {
+func appendFramedStep(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, data []byte, hint uint32, force bool) (SlabHandle, uint32, uint32, error) {
 	if len(stepID) > math.MaxUint16 {
 		return InvalidHandle, 0, 0, fmt.Errorf("engine: stepID length %d exceeds uint16", len(stepID))
 	}
@@ -649,7 +663,7 @@ func appendFramedStep(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, da
 				}
 			}
 		}
-		newH, newChunk, err := alloc.AllocClassHint(needClass, hint)
+		newH, newChunk, err := allocClassHint(alloc, needClass, hint, force)
 		if err != nil {
 			return InvalidHandle, 0, 0, err
 		}
@@ -682,7 +696,7 @@ func appendFramedStep(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, da
 	var prevChunk []byte
 	rem := frameBuf
 	for len(rem) > 0 {
-		h, chunk, err := alloc.AllocClassHint(NumSizeClasses-1, hint)
+		h, chunk, err := allocClassHint(alloc, NumSizeClasses-1, hint, force)
 		if err != nil {
 			freeChunkChain(alloc, spanHead, hint)
 			return InvalidHandle, 0, 0, err
@@ -846,7 +860,7 @@ func readInlineStack(headChunk []byte, hdr *hotRunHeader) ([]string, error) {
 // external StepHead, StepDir, and Stack chunks without modifying hdr or
 // headChunk. On error (including OOM), all newly allocated chunks are freed so
 // the caller's inline state stays 100% intact.
-func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeader, extraSteps int, hint uint32) (hotRunHeader, error) {
+func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeader, extraSteps int, hint uint32, force bool) (hotRunHeader, error) {
 	tmp := *hdr
 	tmp.InlineStepsLen = 0
 	tmp.StepHeadHandle = InvalidHandle
@@ -867,7 +881,7 @@ func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeade
 		freeChunkChain(alloc, tmp.StackHeadHandle, hint)
 	}
 
-	dirH, dirCap, _, _, err := prepareStepDirCapacity(alloc, &tmp, int(hdr.StackCount)+extraSteps, hint)
+	dirH, dirCap, _, _, err := prepareStepDirCapacity(alloc, &tmp, int(hdr.StackCount)+extraSteps, hint, force)
 	if err != nil {
 		return hotRunHeader{}, err
 	}
@@ -877,7 +891,7 @@ func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeade
 	if hdr.InlineStepsLen > 0 {
 		inlineBytes := inlineStepsSlice(headChunk, hdr)
 		// All inline steps fit in <= 3,840 bytes, guaranteed to fit in a single 4 KB chunk (4,080 B payload).
-		stepH, stepChunk, err := alloc.AllocClassHint(0, hint)
+		stepH, stepChunk, err := allocClassHint(alloc, 0, hint, force)
 		if err != nil {
 			cleanup()
 			return hotRunHeader{}, err
@@ -909,7 +923,7 @@ func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeade
 			}
 			sid := string(inlineBytes[off+2 : off+2+idLen])
 
-			if err := appendStackID(alloc, &tmp, sid, hint); err != nil {
+			if err := appendStackID(alloc, &tmp, sid, hint, force); err != nil {
 				cleanup()
 				return hotRunHeader{}, err
 			}
@@ -1149,7 +1163,7 @@ func stepDirLookup(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint 
 // entries WITHOUT mutating hdr or freeing hdr.StepDirHandle. If allocated is
 // true, the caller owns dirH and MUST either commit it (and free oldDirH) or
 // roll back by freeing dirH.
-func prepareStepDirCapacity(alloc *SlabAllocator, hdr *hotRunHeader, extra int, hint uint32) (dirH SlabHandle, dirCap uint32, oldDirH SlabHandle, allocated bool, err error) {
+func prepareStepDirCapacity(alloc *SlabAllocator, hdr *hotRunHeader, extra int, hint uint32, force bool) (dirH SlabHandle, dirCap uint32, oldDirH SlabHandle, allocated bool, err error) {
 	needCount := uint64(hdr.StepDirCount) + uint64(extra)
 	if hdr.StepDirHandle != InvalidHandle && hdr.StepDirCap > 0 && needCount*10 <= uint64(hdr.StepDirCap)*7 {
 		return hdr.StepDirHandle, hdr.StepDirCap, InvalidHandle, false, nil
@@ -1171,7 +1185,7 @@ func prepareStepDirCapacity(alloc *SlabAllocator, hdr *hotRunHeader, extra int, 
 	}
 	// Use the full capacity of the chosen size class (always a power of 2).
 	actualCap := uint32(SizeClasses[newClass] / stepDirSlotSize)
-	newH, newBuf, err := alloc.AllocClassHint(newClass, hint)
+	newH, newBuf, err := allocClassHint(alloc, newClass, hint, force)
 	if err != nil {
 		return InvalidHandle, 0, InvalidHandle, false, err
 	}
@@ -1234,7 +1248,7 @@ func stepDirInsertInto(alloc *SlabAllocator, dirH SlabHandle, dirCap uint32, e s
 
 // --- Off-Heap Stack Chain ---
 
-func appendStackID(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint uint32) error {
+func appendStackID(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint uint32, force bool) error {
 	if len(stepID) > math.MaxUint16 {
 		return fmt.Errorf("engine: stepID length %d exceeds uint16", len(stepID))
 	}
@@ -1279,7 +1293,7 @@ func appendStackID(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint 
 			}
 		}
 	}
-	newH, newChunk, err := alloc.AllocClassHint(needClass, hint)
+	newH, newChunk, err := allocClassHint(alloc, needClass, hint, force)
 	if err != nil {
 		return err
 	}

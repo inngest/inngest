@@ -555,12 +555,12 @@ func (e *Engine) UnfenceFollower(newTerm uint64) {
 // --- Thread-safe replay / follower apply context ---
 
 type replayCtx struct {
-	nowMS         int64
-	lsn           uint64
-	gen           uint32
-	idemExpMS     int64
-	skipTombFlush bool
-	holdLifecycle bool
+	nowMS           int64
+	lsn             uint64
+	gen             uint32
+	idemExpMS       int64
+	skipTombFlush   bool
+	lifecycleLocked bool
 }
 
 type replayCtxKey struct{}
@@ -594,10 +594,20 @@ func (sw stagedWAL) LSN() uint64 {
 }
 
 // stageWAL validates fencing/health and stages a wal.RecRunOp payload into
-// shard.Runtime while advancing Path B primary AppliedLSN under stageMu.
+// shard.Runtime while advancing run primary AppliedLSN under stageMu.
 // During replay / follower apply (rc != nil) it returns rc.lsn without writing
 // to WAL.
 func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, payload []byte) (stagedWAL, error) {
+	return e.stageWALOpt(rc, runID, payload, false)
+}
+
+// stageWALBypassAdmission behaves like stageWAL while bypassing write-admission
+// overload checks (disk-full / WAL-pending) for delete and shrink mutations.
+func (e *Engine) stageWALBypassAdmission(rc *replayCtx, runID ulid.ULID, payload []byte) (stagedWAL, error) {
+	return e.stageWALOpt(rc, runID, payload, true)
+}
+
+func (e *Engine) stageWALOpt(rc *replayCtx, runID ulid.ULID, payload []byte, bypassAdmission bool) (stagedWAL, error) {
 	if rc != nil {
 		return stagedWAL{st: shard.Staged{ID: shard.RecordID{LSN: rc.lsn}}}, nil
 	}
@@ -605,10 +615,19 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, payload []byte) (stage
 		return stagedWAL{}, ErrEngineClosed
 	}
 	stripe := uint32(e.index.SprigFor(runID))
-	st, err := e.rt.StageWithHook(payload, func(id shard.RecordID) error {
+	hook := func(id shard.RecordID) error {
 		e.rt.AdvancePrimaryAppliedLSN(id.LSN)
 		return nil
-	})
+	}
+	var (
+		st  shard.Staged
+		err error
+	)
+	if bypassAdmission {
+		st, err = e.rt.StageWithHookBypassAdmission(payload, hook)
+	} else {
+		st, err = e.rt.StageWithHook(payload, hook)
+	}
 	if err != nil {
 		return stagedWAL{}, mapRunShardErr(err)
 	}
@@ -617,8 +636,8 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, payload []byte) (stage
 
 // finishWAL waits for local WAL durability and any installed ReplicationHook or
 // MutationObserver after all sprig locks have been released. It temporarily
-// releases lifecycleMu across Runtime.Finish so replication hooks never hold
-// RunLifecycle while waiting on quorum or invoking in-process followers.
+// releases lifecycleMu across Runtime.Finish so replication hooks never keep
+// RunLifecycle locked while waiting on quorum or invoking in-process followers.
 func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut *mutationTelemetry) error {
 	if rc != nil {
 		return nil
@@ -791,7 +810,7 @@ func (e *Engine) ScanRecentDeletedTombstones(since time.Time) []DeletedTombstone
 
 // --- Thread-safe Follower ApplyReplicated & Shared WAL Record Applier ---
 
-// decodedWALRecord holds a decoded Run WAL record payload.
+// decodedWALRecord contains a decoded Run WAL record payload.
 type decodedWALRecord struct {
 	rec     wal.Record
 	subOp   uint8
@@ -809,11 +828,9 @@ func (e *Engine) ApplyReplicated(recs []wal.Record) error {
 	return e.ApplyReplicatedWithCommit(recs, math.MaxUint64)
 }
 
-// ApplyReplicatedWithCommit durably appends and Fdatasyncs all records in recs
-// into the local WAL through shard.Runtime, stages them into ListStaging, and
-// drains only committed records (LSN <= leaderCommittedLSN) into in-memory
-// engine state. Uncommitted records remain in ListStaging so A <= C strictly
-// holds on followers.
+// ApplyReplicatedWithCommit syncs the follower WAL through shard.Runtime.
+// only records with LSN <= leaderCommittedLSN reach the run index.  the rest
+// stay in ListStaging so the follower preserves A <= C.
 func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
 	if e.closed.Load() || e.rt == nil {
 		return ErrEngineClosed
@@ -948,7 +965,7 @@ func (e *Engine) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint6
 
 // TruncateWAL durably appends a RecShardTruncate record discarding WAL records
 // above targetLSN while preserving records <= targetLSN. Callers rolling back
-// pre-applied Path B hot-slab state invoke TruncateWAL first and
+// uncommitted hot-slab state invoke TruncateWAL first and
 // RebuildFromWAL(targetLSN) second.
 func (e *Engine) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	if e.closed.Load() || e.rt == nil {
@@ -1084,7 +1101,7 @@ func (e *Engine) applyWALRecord(
 	rec wal.Record,
 	coldFlushedLSN map[ulid.ULID]uint64,
 	skipTombFlush bool,
-	holdLifecycle bool,
+	lifecycleLocked bool,
 ) error {
 	if rec.ShardID != e.shardID {
 		return nil
@@ -1097,7 +1114,7 @@ func (e *Engine) applyWALRecord(
 	if err != nil {
 		return err
 	}
-	return e.applyDecodedWALRecord(baseCtx, &d, coldFlushedLSN, skipTombFlush, holdLifecycle)
+	return e.applyDecodedWALRecord(baseCtx, &d, coldFlushedLSN, skipTombFlush, lifecycleLocked)
 }
 
 // maxApplyOOMRetries caps consecutive zero-progress ErrOutOfMemory failures on
@@ -1154,16 +1171,16 @@ func (e *Engine) applyDecodedWALRecord(
 	d *decodedWALRecord,
 	coldFlushedLSN map[ulid.ULID]uint64,
 	skipTombFlush bool,
-	holdLifecycle bool,
+	lifecycleLocked bool,
 ) error {
-	err := e.applyDecodedWALRecordInner(baseCtx, d, coldFlushedLSN, skipTombFlush, holdLifecycle)
+	err := e.applyDecodedWALRecordInner(baseCtx, d, coldFlushedLSN, skipTombFlush, lifecycleLocked)
 	if err == nil {
 		if e.applyOOMLSN.Load() != 0 || e.applyOOMNeedSpill.Load() || e.applyOOMSpillEmpty.Load() {
 			e.resetApplyOOM()
 		}
 		return nil
 	}
-	if errors.Is(err, ErrOutOfMemory) && !holdLifecycle && !e.inWALRecovery.Load() && d.rec.LSN > 0 {
+	if errors.Is(err, ErrOutOfMemory) && !lifecycleLocked && !e.inWALRecovery.Load() && d.rec.LSN > 0 {
 		// Never escalate while acting as primary / during promotion catch-up,
 		// or while any cold flush is actively in flight (e.g. cold Fdatasync).
 		if e.rt == nil || !e.rt.ReplicaOnly() || e.inFlightColdFlushes.Load() > 0 {
@@ -1200,7 +1217,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 	d *decodedWALRecord,
 	coldFlushedLSN map[ulid.ULID]uint64,
 	skipTombFlush bool,
-	holdLifecycle bool,
+	lifecycleLocked bool,
 ) error {
 	rec := d.rec
 	if rec.ShardID != e.shardID {
@@ -1240,12 +1257,12 @@ func (e *Engine) applyDecodedWALRecordInner(
 				}
 			}
 			rc := replayCtx{
-				nowMS:         dec.NowMS,
-				lsn:           rec.LSN,
-				gen:           dec.Generation,
-				idemExpMS:     expiresAtMS,
-				skipTombFlush: skipTombFlush,
-				holdLifecycle: holdLifecycle,
+				nowMS:           dec.NowMS,
+				lsn:             rec.LSN,
+				gen:             dec.Generation,
+				idemExpMS:       expiresAtMS,
+				skipTombFlush:   skipTombFlush,
+				lifecycleLocked: lifecycleLocked,
 			}
 			_, err := e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
 			if err != nil && !errors.Is(err, record.ErrAlreadyExists) && !errors.Is(err, record.ErrTombstoned) {
@@ -1260,7 +1277,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			sctx := withReplayCtx(baseCtx, &rc)
 			_, err := e.AppendItem(sctx, record.AppendItemReq{
 				ID:            dec.ID,
@@ -1284,7 +1301,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			err := e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
 			if err != nil && !errors.Is(err, record.ErrNotFound) {
 				return err
@@ -1298,7 +1315,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			err := e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
 			if err != nil && !errors.Is(err, record.ErrNotFound) {
 				return err
@@ -1312,7 +1329,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			err := e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
 			if err != nil && !errors.Is(err, record.ErrNotFound) {
 				return err
@@ -1340,7 +1357,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 				}
 			}
 			var alreadyAbsentOrTomb bool
-			if !holdLifecycle {
+			if !lifecycleLocked {
 				e.lifecycleMu.RLock(uint32(e.index.SprigFor(dec.ID)))
 			}
 			if !e.closed.Load() {
@@ -1368,18 +1385,18 @@ func (e *Engine) applyDecodedWALRecordInner(
 					sp.mu.Unlock()
 				}
 			}
-			if !holdLifecycle {
+			if !lifecycleLocked {
 				e.lifecycleMu.RUnlock(uint32(e.index.SprigFor(dec.ID)))
 			}
 			if alreadyAbsentOrTomb {
 				return nil
 			}
 			rc := replayCtx{
-				nowMS:         dec.NowMS,
-				lsn:           rec.LSN,
-				gen:           dec.Generation,
-				skipTombFlush: skipTombFlush,
-				holdLifecycle: holdLifecycle,
+				nowMS:           dec.NowMS,
+				lsn:             rec.LSN,
+				gen:             dec.Generation,
+				skipTombFlush:   skipTombFlush,
+				lifecycleLocked: lifecycleLocked,
 			}
 			return e.DeleteRecord(withReplayCtx(baseCtx, &rc), record.DeleteRecordReq{
 				ID:         dec.ID,
@@ -1393,7 +1410,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			dctx := withReplayCtx(baseCtx, &rc)
 			switch dec.SubOp {
 			case subRecSubPut:
@@ -1419,7 +1436,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 					return nil
 				}
 			}
-			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
+			rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, lifecycleLocked: lifecycleLocked}
 			ictx := withReplayCtx(baseCtx, &rc)
 			switch dec.SubOp {
 			case mailboxSubSaveItem:
@@ -1464,11 +1481,11 @@ func (e *Engine) applyDecodedWALRecordInner(
 				}
 			}
 			rc := replayCtx{
-				nowMS:         dec.NowMS,
-				lsn:           rec.LSN,
-				gen:           dec.Generation,
-				skipTombFlush: skipTombFlush,
-				holdLifecycle: holdLifecycle,
+				nowMS:           dec.NowMS,
+				lsn:             rec.LSN,
+				gen:             dec.Generation,
+				skipTombFlush:   skipTombFlush,
+				lifecycleLocked: lifecycleLocked,
 			}
 			return e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.Req, dec.Idem)
 
@@ -1483,7 +1500,7 @@ func (e *Engine) applyDecodedWALRecordInner(
 
 // --- Catchup Snapshot, Raw Transfer, Deposition Reset, and Drain Hooks ---
 
-// CatchupSnapshot holds pinned cold block files for raw catchup transfer.
+// CatchupSnapshot contains pinned cold block files for raw catchup transfer.
 // Always call Unpin() when transfer completes or aborts.
 var runSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
 
@@ -2405,7 +2422,7 @@ func (e *Engine) FinalizeColdBlockWithChecksum(filename string, expectedCRC32C u
 
 // resetInMemoryStateAllLocked replaces the off-heap slab allocator and resets
 // the RunIndex in-place to its initial capacity floor while resetting transient
-// maps. Caller MUST hold e.lifecycleMu.LockAll().
+// maps.  the caller locks all stripes of e.lifecycleMu.
 func (e *Engine) resetInMemoryStateAllLocked() error {
 	alloc, err := NewSlabAllocatorWithConfig(SlabConfig{
 		ArenaBytes:       e.initCfg.arenaBytes,
@@ -2414,6 +2431,9 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	})
 	if err != nil {
 		return err
+	}
+	if e.hasMaxActiveArenaBytes.Load() {
+		alloc.SetMaxActiveBytes(e.maxActiveArenaBytes.Load())
 	}
 	if e.index != nil {
 		if err := e.index.Reset(); err != nil {
@@ -2439,6 +2459,9 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 
 	oldAlloc := e.alloc
 	e.alloc = alloc
+	if e.highWaterMark > 0 {
+		e.pressureThresholdBytes.Store(int64(float64(alloc.MaxActiveBytes()) * e.highWaterMark))
+	}
 
 	e.tombMu.Lock()
 	e.unpersistedColdDeletes = make(map[ulid.ULID][]unpersistedColdDelete)

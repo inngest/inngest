@@ -195,7 +195,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			freePreAlloc()
 		} else if isFinalizeClaim {
 			// Follower OpClaim(F) replay while F is still staged in
-			// t.pendingFinalizes: release st.mu (holding cmu) so we can safely
+			// t.pendingFinalizes: release st.mu (owning cmu) so we can safely
 			// spill an unleased hot F from any stripe if the finalize pool is
 			// at cap, falling back to AllocPackedFinalizeItemForce when every
 			// finalize pool slot is already leased inProg.
@@ -228,13 +228,20 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				return growErr
 			}
 			idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
-			h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
-			if errors.Is(err, errArenaOutOfMemory) {
-				if t.spillOneHotFinalizeLocked(m.Pointer, pe.GroupID) {
-					h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
-				}
+			var h ArenaHandle
+			var encLen uint32
+			var err error
+			if t.applyForceArena {
+				h, encLen, err = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+			} else {
+				h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
 				if errors.Is(err, errArenaOutOfMemory) {
-					h, encLen, err = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+					if t.spillOneHotFinalizeLocked(m.Pointer, pe.GroupID) {
+						h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
+					}
+					if errors.Is(err, errArenaOutOfMemory) {
+						h, encLen, err = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+					}
 				}
 			}
 			if err != nil {
@@ -335,7 +342,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			preAllocHandle = InvalidArenaHandle
 			if h == InvalidArenaHandle {
 				var err error
-				h, encLen, err = t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
+				h, encLen, err = t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
 				if err != nil {
 					st.mu.Unlock()
 					if errors.Is(err, errArenaOutOfMemory) {
@@ -719,7 +726,7 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		if !m.IsScavenge {
 			ps.recordAckLocked(m.NowMS, m.NowMS-removed.ClaimedAtMS)
 		}
-		// Automatic unpark on AckLease when pointer is parked (plan section 8).
+		// automatic unpark on AckLease when pointer is parked.
 		if ps.parked {
 			ps.parked = false
 			ps.wakeAtMS = 0
@@ -1000,7 +1007,7 @@ func (t *Table) reinsertFromInProgLocked(
 		// Atomic arena payload swap: keeps Arena.mu locked continuously so concurrent
 		// refills cannot steal the freed chunk, and if capacity is insufficient
 		// removed.ArenaHandle is NEVER freed and remains 100% valid!
-		nh, nl, aErr := t.arena.ReallocPackedItem(handle, encLen, idBytes, ckBytes, newPayload)
+		nh, nl, aErr := t.applyReallocPackedItemLocked(handle, encLen, idBytes, ckBytes, newPayload)
 		if aErr != nil {
 			t.inProg.Put(removed)
 			t.inProgCount.Add(1)

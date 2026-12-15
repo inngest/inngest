@@ -98,6 +98,9 @@ type ShardOptions struct {
 	OnOverlayPressure func()
 	// OverlayPressureBytes defaults to half the overlay budget.
 	OverlayPressureBytes int64
+	// DiskFull optionally signals node-level disk headroom exhaustion for
+	// primary growth-write admission gating.
+	DiskFull *atomic.Bool
 	// LeaseTokenPrefix reserves the upper 20 bits for routing.  zero selects
 	// the prefix derived from ShardID.
 	LeaseTokenPrefix uint64
@@ -278,6 +281,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		DisableBackgroundApplier:  !opts.DeferApply,
 		OnStagingPressure:         pressureFn,
 		StagingPressureBytes:      pressureThreshold,
+		DiskFull:                  opts.DiskFull,
 		ReplayDrainBytes:          replayDrainBytes,
 		StalledThreshold:          maxApplierTransientColdIdxRetries,
 	})
@@ -319,6 +323,57 @@ func (s *Shard) SetArenaMaxBytes(maxBytes int64) {
 		return
 	}
 	s.adapter.setArenaMaxBytes(maxBytes)
+}
+
+// ArenaOverLimitBytes returns the active Table's off-heap user-data arena
+// bytes currently allocated above ArenaMaxBytes (0 when unbounded or within
+// cap).
+func (s *Shard) ArenaOverLimitBytes() int64 {
+	if s == nil || s.adapter == nil {
+		return 0
+	}
+	if tbl := s.adapter.Table(); tbl != nil {
+		return tbl.ArenaOverLimitBytes()
+	}
+	return 0
+}
+
+// FinalizePoolMaxBytes returns the shard's configured cap in bytes for the
+// dedicated 64-byte finalize slab pool (0 = unlimited).
+func (s *Shard) FinalizePoolMaxBytes() int64 {
+	if s == nil || s.adapter == nil {
+		return 0
+	}
+	return s.adapter.finalizePoolMaxBytes()
+}
+
+// SetFinalizePoolMaxBytes dynamically updates the shard's cap in bytes for the
+// dedicated 64-byte finalize slab pool (<= 0 disables the cap; positive values
+// below arenaFinalizeChunkSize clamp to arenaFinalizeChunkSize), persisting
+// across any subsequent Table replacement.
+func (s *Shard) SetFinalizePoolMaxBytes(maxBytes int64) {
+	if s == nil || s.adapter == nil {
+		return
+	}
+	s.adapter.setFinalizePoolMaxBytes(maxBytes)
+}
+
+// MaxOverlayBytes returns the shard's effective overlay memory budget in bytes.
+func (s *Shard) MaxOverlayBytes() int64 {
+	if s == nil || s.adapter == nil {
+		return 0
+	}
+	return s.adapter.maxOverlayBytes()
+}
+
+// SetMaxOverlayBytes dynamically updates the shard's overlay memory budget in
+// bytes (<= 0 resets to DefaultOverlayBytes), race-freely across both primary
+// staging and follower batch admission, and persisting across Table swaps.
+func (s *Shard) SetMaxOverlayBytes(maxBytes int64) {
+	if s == nil || s.adapter == nil {
+		return
+	}
+	s.adapter.setMaxOverlayBytes(maxBytes)
 }
 
 // ColdIndexCompactionStats returns Pebble LSM compaction backlog and L0 table
@@ -457,6 +512,12 @@ func (s *Shard) PersistedCommittedLSN() uint64 { return s.rt.PersistedCommittedL
 // Stage delegates primary WAL staging to shard.Runtime via ShardLogAdapter.
 func (s *Shard) Stage(payload []byte) (Staged, error) {
 	return s.adapter.logBridge.Stage(payload)
+}
+
+// StageBypassAdmission delegates admission-bypassing primary WAL staging to
+// shard.Runtime via ShardLogAdapter.
+func (s *Shard) StageBypassAdmission(payload []byte) (Staged, error) {
+	return s.adapter.logBridge.StageBypassAdmission(payload)
 }
 
 // Finish delegates primary WAL finish/commit/visibility wait to shard.Runtime
@@ -703,7 +764,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 			return nil
 		}
 
-		// Phase 1 (locked): pin immutable cold block handles and hard-linked
+		// pin immutable cold block handles and hard-linked
 		// ColdIndex checkpoint without reading or checksumming any files.
 		if tp, ok := s.cold.(coldqueue.TwoPhaseSnapshotStore); ok {
 			var bErr error
@@ -812,7 +873,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		}
 	}
 
-	// Phase 2 (completely off-lock): stat and compute CRC32C checksums of both
+	// stat and compute CRC32C checksums of both
 	// pinned cold blocks and hard-linked ColdIndex files after coldGateMu and
 	// RuntimeReclaim have been released.
 	if coldPending {

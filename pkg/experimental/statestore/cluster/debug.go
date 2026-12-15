@@ -50,6 +50,7 @@ type NodeStatus struct {
 	PebbleL0Files              int64                         `json:"pebble_l0_files,omitempty"`
 	CatchupStreamTXBytes       uint64                        `json:"catchup_stream_tx_bytes,omitempty"`
 	CatchupStreamRXBytes       uint64                        `json:"catchup_stream_rx_bytes,omitempty"`
+	ArenaOverLimitBytes        int64                         `json:"arena_over_limit_bytes,omitempty"`
 	KV                         KVNodeMetrics                 `json:"kv"`
 	RunIndexBudgetBytes        int64                         `json:"run_index_budget_bytes,omitempty"`
 	RunIndexBudgetUsedBytes    int64                         `json:"run_index_budget_used_bytes,omitempty"`
@@ -252,6 +253,8 @@ func (n *Node) Status() NodeStatus {
 					pebbleCompact.add(cs)
 				}
 			}
+			runOver, queueOver := mountedShardArenaOverLimitBytes(ms)
+			out.ArenaOverLimitBytes += runOver + queueOver
 		}
 	}
 	out.PebbleCompactionDebtBytes = pebbleCompact.debtBytes

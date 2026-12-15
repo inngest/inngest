@@ -654,7 +654,7 @@ func runCreatedAtMS(runID ulid.ULID, lastTouchSec uint32) int64 {
 
 // buildColdRunDataOffLock builds a cold.ColdRunData referencing immutable
 // TierFlushing hot chunks directly (zero-copy for inline and single-chunk
-// blobs/steps) completely off sp.mu. Callers must hold lifecycleMu.RLock and
+// blobs/steps) completely off sp.mu.  Callers must own lifecycleMu.RLock and
 // keep the run in TierFlushing until cold.WriteRun / cold.WriteRunsBatch finishes.
 func (e *Engine) buildColdRunDataOffLock(
 	hotHandle SlabHandle,
@@ -1548,7 +1548,7 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 
 // hotRunClassMaskLocked returns a bitmask of slab size classes [0..5] directly
 // referenced by a live hot or cold-with-hot-delta run's head chunk and header
-// handles so FlushForPressure can prioritize runs holding exhausted classes.
+// handles so FlushForPressure can prioritize runs using exhausted classes.
 func (e *Engine) hotRunClassMaskLocked(ent *RunIndexEntry, hint uint32) uint32 {
 	var mask uint32
 	if c := SlabHandle(ent.HotHandle()).Class(); c >= 0 {
@@ -2117,7 +2117,7 @@ func (e *Engine) waitTombFlushPass() {
 }
 
 // DefragStep defragments the sparsest eligible sealed cold block, atomically
-// CAS-updating relocated runs' ColdLoc in RunIndex without holding cold.Store
+// CAS-updating relocated runs' ColdLoc in RunIndex without locking cold.Store
 // locks across sprig locks.
 func (e *Engine) DefragStep() (cold.DefragResult, error) {
 	if err := e.UnhealthyError(); err != nil {
@@ -2219,7 +2219,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 		},
 		IsTombstoneNeeded: func(runID ulid.ULID, gen uint32) bool {
 			// Authoritative check: never drop a tombstone while ANY non-recycled
-			// block on disk still holds ANY generation of runID (covers normal
+			// block on disk still contains ANY generation of runID (covers normal
 			// deletes, Defrag-vs-Delete races, partial defrag aborts, and
 			// superseded generations surviving restarts).
 			if e.cold.HasOnDiskBlocks(runID) {
@@ -2313,7 +2313,7 @@ func (e *Engine) coldDeleteAwaitingCommitFor(runID ulid.ULID, loc cold.ColdLoc) 
 }
 
 // queueCommittedColdDeletesLocked queues in the cold store each waiting cold
-// delete whose WAL record committed.  the caller holds lifecycleMu.  while it
+// delete whose WAL record committed.  the caller owns lifecycleMu.  while it
 // runs, inFlightColdDeletes keeps FlushDirtyForSnapshot from sealing a
 // snapshot without these tombstones.
 func (e *Engine) queueCommittedColdDeletesLocked() error {
@@ -2479,7 +2479,7 @@ func (e *Engine) nextColdWriteVer(runID ulid.ULID, minVer uint32, logicalVer uin
 }
 
 // recordUnpersistedColdDelete pins WAL reclamation back to lsn until a cold
-// tombstone for (runID, >=gen) is durably flushed. Safe to call while holding
+// tombstone for (runID, >=gen) is durably flushed.  Safe to call while using
 // sp.mu (canonical lock order sp.mu -> tombMu).
 func (e *Engine) recordUnpersistedColdDelete(runID ulid.ULID, lsn uint64, gen uint32) {
 	if lsn == 0 {
@@ -2611,8 +2611,8 @@ func (e *Engine) canReclaimTombstone(slotIdx uint32, ent *RunIndexEntry) bool {
 
 // --- Cold Wakeup (TierCold -> TierColdWithHotDelta) ---
 
-func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes []byte, coldLoc cold.ColdLoc, coldBlockVer uint32, hint uint32) (SlabHandle, []byte, error) {
-	headH, headChunk, err := e.alloc.AllocClassHint(0, hint)
+func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes []byte, coldLoc cold.ColdLoc, coldBlockVer uint32, hint uint32, force bool) (SlabHandle, []byte, error) {
+	headH, headChunk, err := allocClassHint(e.alloc, 0, hint, force)
 	if err != nil {
 		return InvalidHandle, nil, err
 	}
@@ -2651,7 +2651,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 			copy(headChunk[inlineOff:inlineOff+len(cm.MetaAux)], cm.MetaAux)
 			hdr.InlineMetaAuxLen = uint16(len(cm.MetaAux))
 		} else {
-			mh, err := writeBlobChain(e.alloc, cm.MetaAux, hint)
+			mh, err := writeBlobChain(e.alloc, cm.MetaAux, hint, force)
 			if err != nil {
 				return abort(err)
 			}
@@ -2664,7 +2664,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 			copy(headChunk[len(headChunk)-len(cm.Pending):], cm.Pending)
 			hdr.InlinePendingLen = uint16(len(cm.Pending))
 		} else {
-			ph, err := writeBlobChain(e.alloc, cm.Pending, hint)
+			ph, err := writeBlobChain(e.alloc, cm.Pending, hint, force)
 			if err != nil {
 				return abort(err)
 			}
@@ -2673,7 +2673,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 	}
 
 	if len(cm.Inbox) > 0 {
-		ih, err := writeBlobChain(e.alloc, cm.Inbox, hint)
+		ih, err := writeBlobChain(e.alloc, cm.Inbox, hint, force)
 		if err != nil {
 			return abort(err)
 		}
@@ -2691,7 +2691,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 			for _, cs := range coldSubs {
 				var pH SlabHandle
 				if len(cs.Payload) > 0 {
-					pH, err = writeBlobChain(e.alloc, cs.Payload, hint)
+					pH, err = writeBlobChain(e.alloc, cs.Payload, hint, force)
 					if err != nil {
 						for _, prev := range stored {
 							freeChunkChain(e.alloc, prev.PayloadHandle, hint)
@@ -2717,7 +2717,7 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 				}
 				return abort(err)
 			}
-			dh, err := writeBlobChain(e.alloc, encSubs, hint)
+			dh, err := writeBlobChain(e.alloc, encSubs, hint, force)
 			if err != nil {
 				for _, prev := range stored {
 					freeChunkChain(e.alloc, prev.PayloadHandle, hint)
@@ -2856,7 +2856,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				if oldColdVer == 0 {
 					oldColdVer = gen
 				}
-				headH, headChunk, err = e.materializeColdDeltaHeadLocked(cm, deferBytes, loc, oldColdVer, hint)
+				headH, headChunk, err = e.materializeColdDeltaHeadLocked(cm, deferBytes, loc, oldColdVer, hint, rc != nil)
 				if err != nil {
 					sp.mu.Unlock()
 					return nil, NilSlot, nil, InvalidHandle, nil, 0, false, err

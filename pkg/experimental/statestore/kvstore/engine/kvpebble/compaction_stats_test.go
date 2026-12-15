@@ -38,10 +38,13 @@ func TestCompactionStats(t *testing.T) {
 		}
 
 		var lsn uint64
-		for flushRound := 0; flushRound < 3; flushRound++ {
+		// Perform 2 overlapping flushes (< Pebble's default L0CompactionThreshold
+		// of 4 and well below LBaseMaxBytes) so flushed SSTs remain in L0 with
+		// deterministic non-zero L0Files, L0Bytes, and L0Sublevels.
+		for flushRound := 0; flushRound < 2; flushRound++ {
 			muts := make([]kvengine.Mutation, 0, 16)
 			for i := 0; i < 16; i++ {
-				k, kErr := kvstore.NewKey(tenant, kvstore.KindValue, "ns", fmt.Sprintf("k-%d-%d", flushRound, i))
+				k, kErr := kvstore.NewKey(tenant, kvstore.KindValue, "ns", fmt.Sprintf("k-%d", i))
 				require.NoError(t, kErr)
 				muts = append(muts, kvengine.Mutation{
 					Op:    kvengine.OpPut,
@@ -60,15 +63,9 @@ func TestCompactionStats(t *testing.T) {
 		after := eng.CompactionStats()
 		require.GreaterOrEqual(t, after.InProgressBytes, int64(0))
 		require.GreaterOrEqual(t, after.NumInProgress, int64(0))
-		require.GreaterOrEqual(t, after.L0Files, int64(0))
-		require.GreaterOrEqual(t, after.L0Sublevels, int32(0))
-		require.GreaterOrEqual(t, after.L0Bytes, int64(0))
-		// Flushed sstables should be reflected unless Pebble already compacted them
-		// out of L0; in either case L0Files and L0Bytes must stay consistent.
-		if after.L0Files > 0 {
-			require.Greater(t, after.L0Bytes, int64(0))
-			require.GreaterOrEqual(t, after.L0Sublevels, int32(1))
-		}
+		require.GreaterOrEqual(t, after.L0Files, int64(2), "2 overlapping flushes below L0CompactionThreshold must stay in L0")
+		require.GreaterOrEqual(t, after.L0Sublevels, int32(2), "overlapping L0 tables must form at least 2 sublevels")
+		require.Greater(t, after.L0Bytes, int64(0), "L0Bytes must reflect flushed SST bytes")
 
 		require.NoError(t, eng.Close())
 		require.Equal(t, PebbleCompactionStats{}, eng.CompactionStats())

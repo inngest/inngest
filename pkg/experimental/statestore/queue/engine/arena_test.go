@@ -399,3 +399,153 @@ func TestArenaReadPackedItemCopy_NoUAFUnderConcurrentFreeAndUnmap(t *testing.T) 
 		t.Fatal(firstErr)
 	}
 }
+
+func TestArenaSetMaxBytesReservedCeilingOverLimitAndFinalizeCap(t *testing.T) {
+	a := NewArena(64<<10, true)
+	defer func() { _ = a.Close() }()
+
+	// Initial cap: 64 KiB, over-limit = 0.
+	if got := a.OverLimitBytes(); got != 0 {
+		t.Fatalf("initial OverLimitBytes = %d, want 0", got)
+	}
+
+	// Allocate 16 KiB (one 16 KiB class-4 chunk).
+	pl14k := bytes.Repeat([]byte("a"), 14<<10)
+	h1, len1, err := a.AllocPackedItem([]byte("item-1"), nil, pl14k)
+	if err != nil {
+		t.Fatalf("AllocPackedItem item-1: %v", err)
+	}
+	if got := a.AllocatedBytes(); got != 16<<10 {
+		t.Fatalf("AllocatedBytes = %d, want %d", got, 16<<10)
+	}
+
+	// Pre-reserve another 16 KiB for an in-flight primary write.
+	res, ok := a.ReservePacked(packedItemSize([]byte("item-2"), nil, pl14k))
+	if !ok || res != 16<<10 {
+		t.Fatalf("ReservePacked = (%d, %v), want (%d, true)", res, ok, 16<<10)
+	}
+
+	// Lower maxBytes to 4 KiB while 16 KiB is allocated and 16 KiB is reserved.
+	a.SetMaxBytes(4 << 10)
+	if got := a.AvailableBytes(); got != 0 {
+		t.Fatalf("AvailableBytes after shrink = %d, want 0", got)
+	}
+	// New reservations and RespectingReserved allocations MUST enforce the new 4 KiB cap immediately.
+	if _, ok := a.ReserveBytes(256); ok {
+		t.Fatalf("ReserveBytes must reject immediately after SetMaxBytes(4 KiB)")
+	}
+	if _, _, err := a.AllocPackedItemRespectingReserved([]byte("refill"), nil, []byte("x")); !errors.Is(err, queue.ErrArenaFull) {
+		t.Fatalf("AllocPackedItemRespectingReserved = %v, want ErrArenaFull", err)
+	}
+
+	// Apply allocation for the already-reserved write MUST succeed under reservedApplyCeiling.
+	h2, len2, err := a.AllocPackedItem([]byte("item-2"), nil, pl14k)
+	if err != nil {
+		t.Fatalf("AllocPackedItem for pre-reserved write failed after shrink: %v", err)
+	}
+	if got := a.AllocatedBytes(); got != 32<<10 {
+		t.Fatalf("AllocatedBytes = %d, want %d", got, 32<<10)
+	}
+	if got := a.OverLimitBytes(); got != 28<<10 {
+		t.Fatalf("OverLimitBytes = %d, want %d", got, 28<<10)
+	}
+
+	// Releasing the last reservation clears reservedApplyCeiling.
+	a.ReleaseReserved(res)
+	if _, _, err := a.AllocPackedItem([]byte("item-3"), nil, []byte("x")); !errors.Is(err, queue.ErrArenaFull) {
+		t.Fatalf("AllocPackedItem after reservation drained = %v, want ErrArenaFull", err)
+	}
+
+	// Non-growing ReallocPackedItem (same class) still succeeds even while over cap.
+	pl14kB := bytes.Repeat([]byte("b"), 14<<10)
+	h2b, len2b, err := a.ReallocPackedItem(h2, len2, []byte("item-2"), nil, pl14kB)
+	if err != nil {
+		t.Fatalf("non-growing ReallocPackedItem while over cap failed: %v", err)
+	}
+	h2, len2 = h2b, len2b
+
+	// Growing ReallocPackedItem (16 KiB -> 64 KiB) fails without force, succeeds with ReallocPackedItemForce.
+	pl32k := bytes.Repeat([]byte("c"), 32<<10)
+	if _, _, err := a.ReallocPackedItem(h2, len2, []byte("item-2"), nil, pl32k); !errors.Is(err, queue.ErrArenaFull) {
+		t.Fatalf("growing ReallocPackedItem without force = %v, want ErrArenaFull", err)
+	}
+	h2c, len2c, err := a.ReallocPackedItemForce(h2, len2, []byte("item-2"), nil, pl32k)
+	if err != nil {
+		t.Fatalf("ReallocPackedItemForce failed: %v", err)
+	}
+	_, _, gotPl, err := a.ReadPackedItemCopy(h2c, len2c)
+	if err != nil || !bytes.Equal(gotPl, pl32k) {
+		t.Fatalf("ReadPackedItemCopy after ReallocPackedItemForce: err=%v len=%d", err, len(gotPl))
+	}
+	if got := a.OverLimitBytes(); got != (16<<10)+(64<<10)-(4<<10) {
+		t.Fatalf("OverLimitBytes after ReallocPackedItemForce = %d, want %d", got, (16<<10)+(64<<10)-(4<<10))
+	}
+
+	// Free everything -> OverLimitBytes returns to 0.
+	if err := a.Free(h1); err != nil {
+		t.Fatalf("Free h1: %v", err)
+	}
+	if err := a.Free(h2c); err != nil {
+		t.Fatalf("Free h2c: %v", err)
+	}
+	_ = len1
+	if got := a.OverLimitBytes(); got != 0 {
+		t.Fatalf("OverLimitBytes after free = %d, want 0", got)
+	}
+
+	// Unbounded maxBytes (0) reports OverLimitBytes == 0.
+	a.SetMaxBytes(0)
+	if got := a.OverLimitBytes(); got != 0 {
+		t.Fatalf("OverLimitBytes when unbounded = %d, want 0", got)
+	}
+
+	// Dynamic SetFinalizeMaxBytes: clamping, unlimited, enforcement, and race safety.
+	a.SetFinalizeMaxBytes(1) // clamps to arenaFinalizeChunkSize (64 B)
+	if got := a.FinalizeMaxBytes(); got != arenaFinalizeChunkSize {
+		t.Fatalf("FinalizeMaxBytes(1) = %d, want %d", got, arenaFinalizeChunkSize)
+	}
+	fh1, _, err := a.AllocPackedFinalizeItem([]byte("fin-1"))
+	if err != nil {
+		t.Fatalf("AllocPackedFinalizeItem fin-1: %v", err)
+	}
+	if _, _, err := a.AllocPackedFinalizeItem([]byte("fin-2")); !errors.Is(err, queue.ErrArenaFull) {
+		t.Fatalf("AllocPackedFinalizeItem at 1-slot cap = %v, want ErrArenaFull", err)
+	}
+	a.SetFinalizeMaxBytes(0) // disables cap
+	if got := a.FinalizeMaxBytes(); got != 0 {
+		t.Fatalf("FinalizeMaxBytes(0) = %d, want 0", got)
+	}
+	fh2, _, err := a.AllocPackedFinalizeItem([]byte("fin-2"))
+	if err != nil {
+		t.Fatalf("AllocPackedFinalizeItem unbounded fin-2: %v", err)
+	}
+
+	// Concurrent SetFinalizeMaxBytes + FinalizeAvailableBytes under -race.
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				a.SetFinalizeMaxBytes(arenaFinalizeChunkSize)
+				a.SetFinalizeMaxBytes(4 * arenaFinalizeChunkSize)
+				a.SetFinalizeMaxBytes(0)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = a.FinalizeMaxBytes()
+			_ = a.FinalizeAvailableBytes()
+		}
+		close(stopCh)
+	}()
+	wg.Wait()
+	_ = a.Free(fh1)
+	_ = a.Free(fh2)
+}

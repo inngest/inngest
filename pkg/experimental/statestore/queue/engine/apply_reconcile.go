@@ -1200,7 +1200,7 @@ func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, s
 		unlockStripe()
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	unlockStripe()
 	if err != nil {
 		return err
@@ -1527,7 +1527,7 @@ func (t *Table) stageReconcileRecord(ctx context.Context, m Mutation) error {
 	if err != nil {
 		return err
 	}
-	s, err := t.stagePreparedLocked(rec)
+	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
 		return err
 	}
@@ -1989,7 +1989,7 @@ func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []
 		}
 		return Staged{}, false, removed, nil
 	}
-	s, err := t.log.Stage(rec.payload)
+	s, err := t.stageRecord(rec.payload, true)
 	if err != nil {
 		t.qmu.Unlock()
 		rec.refs = 1

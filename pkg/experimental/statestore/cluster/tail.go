@@ -49,9 +49,10 @@ type tailSubscriber struct {
 // a follower that falls behind this window needs catchup to recover the
 // missing records.
 type Tail struct {
-	mu         sync.Mutex
-	maxBytes   int
-	maxRecords int
+	mu                 sync.Mutex
+	maxBytes           int
+	subscriberMaxBytes int64
+	maxRecords         int
 
 	// Circular buffer storage.
 	ring         []wal.Record
@@ -116,10 +117,11 @@ func NewTail(maxBytes int, maxRecords int) *Tail {
 		maxRecords = defaultTailMaxRecords
 	}
 	return &Tail{
-		maxBytes:    maxBytes,
-		maxRecords:  maxRecords,
-		subscribers: make(map[uint64]*tailSubscriber),
-		overflowed:  make(map[uint64]bool),
+		maxBytes:           maxBytes,
+		subscriberMaxBytes: int64(maxBytes),
+		maxRecords:         maxRecords,
+		subscribers:        make(map[uint64]*tailSubscriber),
+		overflowed:         make(map[uint64]bool),
 	}
 }
 
@@ -204,7 +206,7 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 	}
 
 	// Discontinuity beyond the reorder window: clear older entries so the tail
-	// always holds a strictly contiguous suffix starting at stored.LSN.
+	// always contains a strictly contiguous suffix starting at stored.LSN.
 	t.clearRingLocked()
 	clear(t.pending)
 	t.baseLSN = stored.LSN - 1
@@ -549,7 +551,7 @@ func (t *Tail) SubscribeWithState(
 		id:       subID,
 		snapLSN:  snapLSN,
 		ch:       make(chan wal.Record, bufSize),
-		maxBytes: int64(t.maxBytes),
+		maxBytes: t.subscriberMaxBytes,
 	}
 	t.subscribers[subID] = sub
 	t.mu.Unlock()
@@ -701,6 +703,9 @@ func (t *Tail) MaxBytes() int {
 // SetMaxBytes dynamically updates the maximum byte capacity of the tail ring,
 // clamping non-positive values to 1, and immediately evicts oldest entries beyond
 // the new limit so shrinking a shard's tail budget releases Go heap promptly.
+// Catch-up subscriber byte budgets are intentionally NOT shrunk here so large
+// single WAL records can still stream cleanly to followers even when a dense
+// node tightens its per-shard ring retention.
 func (t *Tail) SetMaxBytes(maxBytes int64) {
 	if maxBytes < 1 {
 		maxBytes = 1
@@ -713,9 +718,6 @@ func (t *Tail) SetMaxBytes(maxBytes int64) {
 	defer t.mu.Unlock()
 
 	t.maxBytes = int(maxBytes)
-	for _, sub := range t.subscribers {
-		sub.maxBytes = maxBytes
-	}
 	t.evictLocked()
 
 	// Release oversized backing ring arrays when shrinking sharply reduces occupancy.
