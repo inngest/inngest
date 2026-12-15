@@ -1,3 +1,5 @@
+import { GraphQLError } from 'graphql';
+import { ClientError } from 'graphql-request';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Route as chat } from './chat';
@@ -11,7 +13,10 @@ const mocks = vi.hoisted(() => ({
   mint: vi.fn(),
 }));
 vi.mock('@clerk/tanstack-react-start/server', () => ({ auth: mocks.auth }));
-vi.mock('graphql-request', () => ({ request: mocks.request }));
+vi.mock('graphql-request', async (original) => ({
+  ...(await original<typeof import('graphql-request')>()),
+  request: mocks.request,
+}));
 vi.mock('@tanstack/react-router', () => ({
   createFileRoute: () => (options: unknown) => ({ options }),
 }));
@@ -55,6 +60,28 @@ describe.each([
     });
     expect((await run()).status).toBe(403);
     expect(mocks.request).toHaveBeenCalledTimes(orgId && token ? 1 : 0);
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.mint).not.toHaveBeenCalled();
+  });
+  it('reports denied GraphQL reads as forbidden', async () => {
+    mocks.auth.mockResolvedValue({
+      userId: 'user',
+      orgId: 'org',
+      getToken: async () => 'token',
+    });
+    mocks.request.mockRejectedValue(
+      new ClientError(
+        {
+          status: 200,
+          headers: new Headers(),
+          errors: [
+            new GraphQLError('denied', { extensions: { code: 'FORBIDDEN' } }),
+          ],
+        },
+        { query: 'query InsightsAccess' },
+      ),
+    );
+    expect((await run()).status).toBe(403);
     expect(mocks.send).not.toHaveBeenCalled();
     expect(mocks.mint).not.toHaveBeenCalled();
   });

@@ -1,5 +1,5 @@
 import { auth } from '@clerk/tanstack-react-start/server';
-import { request } from 'graphql-request';
+import { ClientError, request } from 'graphql-request';
 
 const forbidden = () => Response.json({ error: 'Forbidden' }, { status: 403 });
 
@@ -24,7 +24,16 @@ export const requireInsightsPrompt = async () => {
     return session?.permissions.includes('insights:read:prompt')
       ? { userId }
       : forbidden();
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof ClientError &&
+      (error.response.status === 403 ||
+        error.response.errors?.some(
+          (e) =>
+            e.extensions?.code === 'FORBIDDEN' || e.message === 'forbidden',
+        ))
+    )
+      return forbidden();
     return Response.json(
       { error: 'Unable to check permissions' },
       { status: 503 },
