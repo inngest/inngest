@@ -4,6 +4,7 @@ package driver
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -333,5 +334,268 @@ func TestSupervisor_NonPipeStdinSafety(t *testing.T) {
 	})
 	if code == 0 {
 		t.Fatal("expected non-zero exit when stdin is not a pipe")
+	}
+}
+
+func TestParseSupervisorStopGrace(t *testing.T) {
+	if got := parseSupervisorStopGrace("stop"); got != subprocessShutdownTimeout {
+		t.Fatalf("stop = %v, want %v", got, subprocessShutdownTimeout)
+	}
+	if got := parseSupervisorStopGrace("stop 2000"); got != 2*time.Second {
+		t.Fatalf("stop 2000 = %v, want 2s", got)
+	}
+	if got := parseSupervisorStopGrace("stop 999999"); got != subprocessShutdownTimeout {
+		t.Fatalf("stop 999999 = %v, want clamped %v", got, subprocessShutdownTimeout)
+	}
+	if got := parseSupervisorStopGrace("stop 0"); got != 0 {
+		t.Fatalf("stop 0 = %v, want 0", got)
+	}
+	if got := parseSupervisorStopGrace(""); got != subprocessCancelledShutdownTimeout {
+		t.Fatalf("empty = %v, want %v", got, subprocessCancelledShutdownTimeout)
+	}
+}
+
+func TestSupervisor_CancelledShutdownKillsStubbornChildWithoutHanging(t *testing.T) {
+	binDir := t.TempDir()
+	stubbornBin := filepath.Join(binDir, "stubborn-clickhouse")
+	// Ignores SIGTERM and keeps running until SIGKILL, holding stderr open.
+	script := `#!/bin/sh
+trap '' TERM
+pidfile=""
+for arg in "$@"; do
+  case "$arg" in
+    --pidfile=*) pidfile="${arg#--pidfile=}" ;;
+  esac
+done
+if [ -n "$pidfile" ]; then
+  echo "$$" > "$pidfile"
+fi
+while true; do sleep 1; done
+`
+	if err := os.WriteFile(stubbornBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing stubborn script: %v", err)
+	}
+
+	ephemeralDir := filepath.Join(t.TempDir(), "inngest-clickhouse-stubborn")
+	if err := os.MkdirAll(ephemeralDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := writeManagedDirMarker(ephemeralDir); err != nil {
+		t.Fatalf("writeManagedDirMarker: %v", err)
+	}
+	cfgPath := filepath.Join(ephemeralDir, "config.xml")
+	pidPath := filepath.Join(ephemeralDir, "clickhouse.pid")
+
+	lockFile, err := acquireDataDirLock(ephemeralDir)
+	if err != nil {
+		t.Fatalf("acquireDataDirLock: %v", err)
+	}
+
+	supCmd, err := testSupervisorCommand(SupervisorConfig{
+		BinPath:    stubbornBin,
+		ConfigPath: cfgPath,
+		PIDPath:    pidPath,
+		DataDir:    ephemeralDir,
+		Ephemeral:  true,
+		LockFD:     3,
+	})
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("testSupervisorCommand: %v", err)
+	}
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	stderr := newTailBuffer(subprocessStderrTailBytes)
+	configureSubprocessPlatform(supCmd)
+	supCmd.Stdin = pipeR
+	supCmd.Stderr = stderr
+	supCmd.ExtraFiles = []*os.File{lockFile}
+	if err := supCmd.Start(); err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
+		releaseDataDirLock(lockFile)
+		t.Fatalf("supCmd.Start: %v", err)
+	}
+	_ = pipeR.Close()
+	_ = lockFile.Close()
+
+	mp := &managedProcess{
+		cmd:      supCmd,
+		stderr:   stderr,
+		exitCh:   make(chan struct{}),
+		ctrlPipe: pipeW,
+		cfgPath:  cfgPath,
+		pidPath:  pidPath,
+	}
+	go func() {
+		err := supCmd.Wait()
+		mp.exitMu.Lock()
+		mp.exitErr = err
+		mp.exitMu.Unlock()
+		mp.stopOnce.Do(func() { _ = mp.ctrlPipe.Close() })
+		close(mp.exitCh)
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidPath); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = mp.stop(context.Background())
+		t.Fatal("timed out waiting for stubborn child pidfile")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+
+	// Cancel ctx before calling stop(): supervisor must receive the 2s grace
+	// budget, escalate to SIGKILL on the stubborn child before parent's timer,
+	// and stop() must return promptly without hanging or leaking childPID.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_ = mp.stop(cancelledCtx)
+	elapsed := time.Since(start)
+	if elapsed > 8*time.Second {
+		t.Fatalf("stop(cancelledCtx) took too long: %v", elapsed)
+	}
+	if err := syscall.Kill(childPID, 0); err == nil {
+		t.Fatalf("stubborn child pid %d survived cancelled stop", childPID)
+	}
+	if _, err := os.Stat(ephemeralDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral dir %q to be removed, stat err=%v", ephemeralDir, err)
+	}
+}
+
+func TestSweepStaleEphemeralDirsRequiresManagedMarker(t *testing.T) {
+	base := t.TempDir()
+	oldTime := time.Now().Add(-10 * time.Minute)
+
+	unmarked := filepath.Join(base, "inngest-clickhouse-unmarked")
+	if err := os.MkdirAll(unmarked, 0o700); err != nil {
+		t.Fatalf("MkdirAll unmarked: %v", err)
+	}
+	if err := os.Chtimes(unmarked, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes unmarked: %v", err)
+	}
+
+	marked := filepath.Join(base, "inngest-clickhouse-marked")
+	if err := os.MkdirAll(marked, 0o700); err != nil {
+		t.Fatalf("MkdirAll marked: %v", err)
+	}
+	if err := writeManagedDirMarker(marked); err != nil {
+		t.Fatalf("writeManagedDirMarker: %v", err)
+	}
+	if err := os.Chtimes(marked, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes marked: %v", err)
+	}
+
+	sweepStaleEphemeralDirsIn(base, 2*time.Minute)
+
+	if _, err := os.Stat(unmarked); err != nil {
+		t.Fatalf("unmarked dir should not have been deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unmarked, ".lock")); !os.IsNotExist(err) {
+		t.Fatalf("sweep should not create .lock inside unmarked dir")
+	}
+	if _, err := os.Stat(marked); !os.IsNotExist(err) {
+		t.Fatalf("marked stale dir should have been removed, stat err=%v", err)
+	}
+}
+
+func TestReapStalePIDFileVerifiesCommandLine(t *testing.T) {
+	t.Run("does not kill unrelated live process", func(t *testing.T) {
+		dir := t.TempDir()
+		pidPath := filepath.Join(dir, "clickhouse.pid")
+		cfgPath := filepath.Join(dir, "config.xml")
+
+		unrelated := exec.Command("sleep", "60")
+		if err := unrelated.Start(); err != nil {
+			t.Fatalf("starting unrelated sleep: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = unrelated.Process.Kill()
+			_ = unrelated.Wait()
+		})
+
+		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(unrelated.Process.Pid)+"\n"), 0o600); err != nil {
+			t.Fatalf("writing pidfile: %v", err)
+		}
+
+		reapStalePIDFile(pidPath, cfgPath)
+
+		if err := syscall.Kill(unrelated.Process.Pid, 0); err != nil {
+			t.Fatalf("unrelated process was unexpectedly killed: %v", err)
+		}
+		if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+			t.Fatalf("expected stale pidfile to be removed")
+		}
+	})
+
+	t.Run("terminates orphaned server with matching config and pidfile args", func(t *testing.T) {
+		dir := t.TempDir()
+		pidPath := filepath.Join(dir, "clickhouse.pid")
+		cfgPath := filepath.Join(dir, "config.xml")
+
+		// Keep the sh process (with --config-file and --pidfile in its argv)
+		// alive instead of exec'ing sleep so ps -o args= carries our flags.
+		script := filepath.Join(dir, "fake-ch")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 60 &\nwait\n"), 0o755); err != nil {
+			t.Fatalf("writing script: %v", err)
+		}
+		orphan := exec.Command("/bin/sh", script, "server", "--config-file="+cfgPath, "--pidfile="+pidPath)
+		configureSubprocessPlatform(orphan)
+		if err := orphan.Start(); err != nil {
+			t.Fatalf("starting orphan: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			_ = orphan.Wait()
+			close(done)
+		}()
+		t.Cleanup(func() {
+			_ = syscall.Kill(-orphan.Process.Pid, syscall.SIGKILL)
+			_ = orphan.Process.Kill()
+			<-done
+		})
+
+		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(orphan.Process.Pid)+"\n"), 0o600); err != nil {
+			t.Fatalf("writing pidfile: %v", err)
+		}
+
+		reapStalePIDFile(pidPath, cfgPath)
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("expected matching orphan process %d to be terminated", orphan.Process.Pid)
+		}
+	})
+}
+
+func TestCmdlineMatchesManagedPaths(t *testing.T) {
+	cfg := "/tmp/inngest-clickhouse-123/config.xml"
+	pid := "/tmp/inngest-clickhouse-123/clickhouse.pid"
+
+	if !cmdlineMatchesManagedPaths("/usr/bin/clickhouse server --config-file="+cfg+" --pidfile="+pid, cfg, pid) {
+		t.Fatal("expected exact match")
+	}
+	if cmdlineMatchesManagedPaths("/usr/bin/clickhouse server --config-file="+cfg+"2", cfg, pid) {
+		t.Fatal("prefix suffix should not match")
+	}
+	if cmdlineMatchesManagedPaths("/usr/bin/clickhouse server --config-file=/etc/clickhouse-server/config.xml", cfg, pid) {
+		t.Fatal("unrelated clickhouse installation should not match")
 	}
 }
