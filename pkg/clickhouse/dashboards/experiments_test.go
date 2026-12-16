@@ -453,3 +453,40 @@ func TestExperiments_Nested(t *testing.T) {
 	}
 	require.Equal(t, map[string][]string{"inner": {"i1", "i2"}, "outer": {"o1", "o2"}}, variants)
 }
+
+func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) {
+	f := newExperimentFixture(t)
+	t1 := f.now.Add(-time.Hour)
+	f.run(t, "r-subms", f.checkoutFn, "app-checkout", t1)
+	emit := func(kind string, values any, offset time.Duration) {
+		f.md(t, testMetadata{
+			runID: "r-subms", queuedAt: t1, spanID: "r-subms-run",
+			scope: "run", kind: kind, values: values, createdAt: t1.Add(offset),
+		})
+	}
+
+	// Simulate two experiments scored with the SAME score key ("accuracy") and
+	// distinct keys within the same millisecond (microsecond-spaced).
+	emit("experiment", map[string]any{"name": "exp-a", "variant": "va"}, 0*time.Microsecond)
+	emit("score.accuracy", map[string]any{"value": 0.9}, 1*time.Microsecond)
+	emit("score.only_a", map[string]any{"value": 10}, 2*time.Microsecond)
+	emit("experiment", map[string]any{"name": "exp-b", "variant": "vb"}, 3*time.Microsecond)
+	emit("score.accuracy", map[string]any{"value": 0.2}, 4*time.Microsecond)
+	emit("score.only_b", map[string]any{"value": 20}, 5*time.Microsecond)
+
+	require.Equal(t, []dashboards.ExperimentVariant{{
+		Name: "va", RunCount: 1,
+		Metrics: []dashboards.ExperimentMetric{
+			{Key: "accuracy", Avg: 0.9, Min: 0.9, Max: 0.9},
+			{Key: "only_a", Avg: 10, Min: 10, Max: 10},
+		},
+	}}, f.get(t, "exp-a").Variants)
+
+	require.Equal(t, []dashboards.ExperimentVariant{{
+		Name: "vb", RunCount: 1,
+		Metrics: []dashboards.ExperimentMetric{
+			{Key: "accuracy", Avg: 0.2, Min: 0.2, Max: 0.2},
+			{Key: "only_b", Avg: 20, Min: 20, Max: 20},
+		},
+	}}, f.get(t, "exp-b").Variants)
+}
