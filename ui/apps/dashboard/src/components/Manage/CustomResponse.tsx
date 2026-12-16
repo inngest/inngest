@@ -1,4 +1,4 @@
-import { useContext, useState } from 'react';
+import { useContext, useRef, useState } from 'react';
 import { useLocation, ClientOnly } from '@tanstack/react-router';
 import { Button } from '@inngest/components/Button';
 import { CodeBlock } from '@inngest/components/CodeBlock';
@@ -18,7 +18,7 @@ export default function CustomResponse({
   metadata,
 }: CustomResponseProps) {
   const { save, state, fetching } = useContext(Context);
-  const currentMetadata = state?.metadata ?? metadata;
+  const currentMetadata = state ? state.metadata : metadata;
 
   const savedResponse =
     typeof currentMetadata?.response === 'string' &&
@@ -27,11 +27,11 @@ export default function CustomResponse({
       : undefined;
 
   const [isEditing, setIsEditing] = useState(Boolean(savedResponse));
-  const [responseCode, setResponseCode] = useState(
+  const [responseDraft, setResponseDraft] = useState(
     savedResponse ?? defaultResponse,
   );
-  const [editorKey, setEditorKey] = useState(0);
-  const [isDirty, setIsDirty] = useState(false);
+  const responseDraftRef = useRef(responseDraft);
+  responseDraftRef.current = responseDraft;
 
   const location = useLocation();
   const page = getManageKey(location.pathname);
@@ -40,40 +40,39 @@ export default function CustomResponse({
     return null;
   }
 
+  const trimmedDraft = responseDraft.trim();
+  const isDirty = trimmedDraft !== (savedResponse ?? '').trim();
+
   function handleCodeChange(code: string) {
-    const trimmed = code.trim();
-    setResponseCode(trimmed);
-    setIsDirty(trimmed !== (savedResponse ?? ''));
+    setResponseDraft(code);
   }
 
   function handleAdd() {
-    setResponseCode(defaultResponse);
-    setEditorKey((k) => k + 1);
+    setResponseDraft(defaultResponse);
     setIsEditing(true);
-    setIsDirty(true);
   }
 
   function handleCancel() {
-    setResponseCode(savedResponse ?? defaultResponse);
-    setEditorKey((k) => k + 1);
+    setResponseDraft(savedResponse ?? defaultResponse);
     setIsEditing(Boolean(savedResponse));
-    setIsDirty(false);
   }
 
   function handleRemove() {
-    save({
+    if (fetching) return;
+    const submittedDraft = responseDraftRef.current;
+    save((current) => ({
       id: keyID,
-      metadata: mergeIngestKeyMetadata(currentMetadata, 'response', undefined),
-    }).then((result) => {
+      metadata: mergeIngestKeyMetadata(current.metadata, 'response', undefined),
+    })).then((result) => {
       if (result.error) {
         toast.error(
           `Custom response could not be removed: ${result.error.message}`,
         );
       } else {
-        setResponseCode(defaultResponse);
-        setEditorKey((k) => k + 1);
-        setIsEditing(false);
-        setIsDirty(false);
+        if (responseDraftRef.current === submittedDraft) {
+          setResponseDraft(defaultResponse);
+          setIsEditing(false);
+        }
         toast.success('Custom response removed');
       }
     });
@@ -81,25 +80,25 @@ export default function CustomResponse({
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!isDirty) return;
-    const nextValue = responseCode.trim();
-    save({
+    if (!isDirty || fetching) return;
+    const nextValue = trimmedDraft;
+    save((current) => ({
       id: keyID,
       metadata: mergeIngestKeyMetadata(
-        currentMetadata,
+        current.metadata,
         'response',
         nextValue || undefined,
       ),
-    }).then((result) => {
+    })).then((result) => {
       if (result.error) {
         toast.error(
           `Custom response could not be updated: ${result.error.message}`,
         );
       } else {
-        if (!nextValue) {
+        if (!nextValue && responseDraftRef.current.trim() === '') {
+          setResponseDraft(defaultResponse);
           setIsEditing(false);
         }
-        setIsDirty(false);
         toast.success(
           nextValue ? 'Custom response updated' : 'Custom response removed',
         );
@@ -113,9 +112,9 @@ export default function CustomResponse({
         <div>
           <h2 className="pb-1 text-lg font-semibold">Custom Response</h2>
           <p className="text-subtle mb-6 text-sm">
-            An optional JavaScript function to customize HTTP responses for{' '}
-            <code>GET</code> and <code>POST</code> requests (for example,
-            provider webhook verification challenges).
+            An optional JavaScript function (up to 2 KB) to customize HTTP
+            responses for <code>GET</code> and <code>POST</code> requests (for
+            example, provider webhook verification challenges).
           </p>
         </div>
         <Button
@@ -134,6 +133,7 @@ export default function CustomResponse({
             type="button"
             kind="secondary"
             appearance="outlined"
+            disabled={fetching}
             label="Add custom response"
             onClick={handleAdd}
           />
@@ -143,12 +143,11 @@ export default function CustomResponse({
           <div className="mb-6">
             <ClientOnly fallback={<div>Loading...</div>}>
               <CodeBlock
-                key={editorKey}
                 header={{
                   title: 'Response Function',
                 }}
                 tab={{
-                  content: savedResponse ?? defaultResponse,
+                  content: responseDraft,
                   readOnly: false,
                   language: 'javascript',
                   handleChange: handleCodeChange,

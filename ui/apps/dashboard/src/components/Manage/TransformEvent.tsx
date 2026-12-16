@@ -79,17 +79,18 @@ export default function TransformEvents({
   keyID,
   metadata,
 }: FilterEventsProps) {
-  const { save, state } = useContext(Context);
-  const currentMetadata = state?.metadata ?? metadata;
+  const { save, state, fetching } = useContext(Context);
+  const currentMetadata = state ? state.metadata : metadata;
 
-  let rawTransform: string | undefined = undefined;
-  if (typeof currentMetadata?.transform === 'string') {
-    rawTransform = currentMetadata.transform;
-  }
+  const savedTransform =
+    typeof currentMetadata?.transform === 'string'
+      ? currentMetadata.transform
+      : undefined;
 
-  const [transform, setTransform] = useState(rawTransform);
+  const [transformDraft, setTransformDraft] = useState(
+    savedTransform ?? defaultTransform,
+  );
   const [incoming, setIncoming] = useState(defaultIncoming);
-  const [isDisabled, setDisabled] = useState(true);
   const [output, setOutput] = useState(defaultOutput);
   const [outputError, setOutputError] = useState<string | null>(null);
   const [transformWarningOnKey, setTransformWarningOnKey] = useState<
@@ -99,12 +100,19 @@ export default function TransformEvents({
   const pathname = location.pathname;
   const page = getManageKey(pathname);
 
+  const trimmedTransform = transformDraft.trim();
+  const savedTrimmed = (savedTransform ?? defaultTransform).trim();
+  const isDirty =
+    savedTransform !== undefined
+      ? trimmedTransform !== savedTransform.trim()
+      : trimmedTransform !== savedTrimmed;
+
   const compute = async () => {
-    if (!transform) {
+    if (!trimmedTransform) {
       return;
     }
 
-    const result = await preview(transform, incoming);
+    const result = await preview(trimmedTransform, incoming);
     if (result.startsWith('Error: ')) {
       setTransformWarningOnKey(null);
       setOutputError(result.replace('Error: ', ''));
@@ -131,47 +139,34 @@ export default function TransformEvents({
 
   useEffect(() => {
     compute();
-  }, [transform, incoming]);
+  }, [trimmedTransform, incoming]);
 
   if (page === 'keys') {
     return null;
   }
 
-  function validateSubmit(nextValue: {}) {
-    if (JSON.stringify(nextValue) === JSON.stringify(rawTransform)) {
-      setDisabled(true);
-    } else {
-      setDisabled(false);
-    }
-  }
-
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (isDisabled) return;
-    save({
+    if (!isDirty || fetching) return;
+    const nextTransform = trimmedTransform || undefined;
+    save((current) => ({
       id: keyID,
-      metadata: mergeIngestKeyMetadata(currentMetadata, 'transform', transform),
-    }).then((result) => {
+      metadata: mergeIngestKeyMetadata(
+        current.metadata,
+        'transform',
+        nextTransform,
+      ),
+    })).then((result) => {
       if (result.error) {
         toast.error(`Webhook could not be updated: ${result.error.message}`);
       } else {
-        setDisabled(true);
         toast.success('Webhook successfully updated');
       }
     });
   }
 
   function handleTransformCodeChange(code: string) {
-    const trimmedCode = code.trim();
-    const nextValueEmpty = '';
-    const nextValueFull = trimmedCode;
-    if (trimmedCode === '') {
-      setTransform(nextValueEmpty);
-      validateSubmit(nextValueEmpty);
-      return;
-    }
-    setTransform(nextValueFull);
-    validateSubmit(nextValueFull);
+    setTransformDraft(code);
   }
 
   function handleIncomingCodeChange(code: string) {
@@ -213,7 +208,7 @@ export default function TransformEvents({
               title: 'Transform Function',
             }}
             tab={{
-              content: rawTransform ?? defaultTransform,
+              content: transformDraft,
               readOnly: false,
               language: 'javascript',
               handleChange: handleTransformCodeChange,
@@ -281,7 +276,7 @@ export default function TransformEvents({
       <div className="mb-8 flex justify-end">
         <Button
           kind="primary"
-          disabled={isDisabled}
+          disabled={!isDirty || fetching}
           type="submit"
           label="Save transform changes"
           form="save-transform"

@@ -21,7 +21,7 @@ type FilterEventsProps = {
 export default function FilterEvents({ keyID, filter }: FilterEventsProps) {
   const [newFilter, setNewFilter] = useState(filter);
   const [isDisabled, setDisabled] = useState(true);
-  const { save } = useContext(Context);
+  const { save, fetching } = useContext(Context);
   const router = useRouter();
 
   function validateSubmit(nextValue: {}) {
@@ -129,7 +129,7 @@ export default function FilterEvents({ keyID, filter }: FilterEventsProps) {
       </div>
       <div className="flex justify-end">
         <Button
-          disabled={isDisabled}
+          disabled={isDisabled || fetching}
           type="submit"
           label="Save filter changes"
         />

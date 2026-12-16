@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { mergeIngestKeyMetadata } from './transformHelpers';
+import { defaultResponse, mergeIngestKeyMetadata } from './transformHelpers';
 
 describe('mergeIngestKeyMetadata', () => {
   it('preserves response and other keys when updating transform', () => {
@@ -54,10 +54,18 @@ describe('mergeIngestKeyMetadata', () => {
     });
   });
 
-  it('returns undefined when removing the last key', () => {
+  it('returns an empty object when removing the last key', () => {
     expect(
       mergeIngestKeyMetadata({ response: 'fn' }, 'response', undefined),
-    ).toBeUndefined();
-    expect(mergeIngestKeyMetadata(null, 'transform', '')).toBeUndefined();
+    ).toEqual({});
+    expect(mergeIngestKeyMetadata(null, 'transform', '')).toEqual({});
+  });
+});
+
+describe('defaultResponse', () => {
+  it('validates hub.verify_token and rejects unauthorized GET requests', () => {
+    expect(defaultResponse).toContain('hub.verify_token');
+    expect(defaultResponse).toContain('YOUR_VERIFY_TOKEN');
+    expect(defaultResponse).toContain('403');
   });
 });

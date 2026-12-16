@@ -12729,11 +12729,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x10\n" +
 	"\x03key\x18\x04 \x01(\tR\x03key\x128\n" +
-	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x90\x06\n" +
+	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x9c\b\n" +
 	"\x14CreateWebhookRequest\x12l\n" +
 	"\x04name\x18\x01 \x01(\tBX\x92AU25Descriptive name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"R\x04name\x12\xda\x01\n" +
-	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xa4\x02\n" +
-	"\bresponse\x18\x03 \x01(\tB\x82\x02\x92A\xfe\x012OOptional inline JS function which is called to respond to GET and POST requestsJ\xaa\x01\"function respond(body, headers, queryParams, method) { return { status: 200, headers: {}, body: method === 'GET' ? (queryParams['hub.challenge']?.[0] ?? '') : 'OK' }; }\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
+	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xb0\x04\n" +
+	"\bresponse\x18\x03 \x01(\tB\x8e\x04\x92A\x8a\x042OOptional inline JS function which is called to respond to GET and POST requestsJ\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
 	"\fevent_filter\x18\x04 \x01(\v2\x13.api.v2.EventFilterB+\x92A(2&Optional event filtering configurationH\x01R\veventFilter\x88\x01\x01B\v\n" +
 	"\t_responseB\x0f\n" +
 	"\r_event_filter\"r\n" +
@@ -12751,12 +12751,12 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14ListWebhooksResponse\x12#\n" +
 	"\x04data\x18\x01 \x03(\v2\x0f.api.v2.WebhookR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
-	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x83\x06\n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x8f\b\n" +
 	"\x14UpdateWebhookRequest\x124\n" +
 	"\x02id\x18\x01 \x01(\tB$\x92A!2\x1fThe ID of the webhook to updateR\x02id\x12i\n" +
 	"\x04name\x18\x02 \x01(\tBP\x92AM2-New name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"H\x00R\x04name\x88\x01\x01\x12\xdf\x01\n" +
-	"\ttransform\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x0124New inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"H\x01R\ttransform\x88\x01\x01\x12\xc3\x02\n" +
-	"\bresponse\x18\x04 \x01(\tB\xa1\x02\x92A\x9d\x022nNew inline JS response function for GET and POST requests. Pass an empty string to remove the custom response.J\xaa\x01\"function respond(body, headers, queryParams, method) { return { status: 200, headers: {}, body: method === 'GET' ? (queryParams['hub.challenge']?.[0] ?? '') : 'OK' }; }\"H\x02R\bresponse\x88\x01\x01B\a\n" +
+	"\ttransform\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x0124New inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"H\x01R\ttransform\x88\x01\x01\x12\xcf\x04\n" +
+	"\bresponse\x18\x04 \x01(\tB\xad\x04\x92A\xa9\x042nNew inline JS response function for GET and POST requests. Pass an empty string to remove the custom response.J\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x02R\bresponse\x88\x01\x01B\a\n" +
 	"\x05_nameB\f\n" +
 	"\n" +
 	"_transformB\v\n" +
