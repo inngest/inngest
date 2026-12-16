@@ -97,6 +97,10 @@ type coldWheelInspectionStore interface {
 		fromMS, untilMS int64, maxItems int, isCanceled func(item coldqueue.ColdItem) bool) ([]coldqueue.ColdItem, error)
 }
 
+type coldBatchReadStore interface {
+	ReadItemsBatch(ctx context.Context, vshard coldqueue.VShardID, reqs []coldqueue.ReadItemReq) ([]coldqueue.ReadItemResult, error)
+}
+
 // TableOptions configures a standalone per-shard queue Table.
 type TableOptions struct {
 	VShard coldqueue.VShardID
@@ -2419,12 +2423,25 @@ type readyExternalNotifier interface {
 	NotifyExternalReady()
 }
 
+type readyPriorityNotifier interface {
+	OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey)
+}
+
 func (t *Table) notifyExternalReady() {
 	if t.observer == nil {
 		return
 	}
 	if n, ok := t.observer.(readyExternalNotifier); ok {
 		n.NotifyExternalReady()
+	}
+}
+
+func (t *Table) notifyScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey) {
+	if t.observer == nil {
+		return
+	}
+	if n, ok := t.observer.(readyPriorityNotifier); ok {
+		n.OnScopePriorityChanged(level, scopeID, ptr)
 	}
 }
 

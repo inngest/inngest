@@ -7,7 +7,10 @@ import (
 	"sort"
 )
 
-var _ ColdInspectionStore = (*ODirectFIFOWheelStore)(nil)
+var (
+	_ ColdInspectionStore = (*ODirectFIFOWheelStore)(nil)
+	_ ColdBatchReadStore  = (*ODirectFIFOWheelStore)(nil)
+)
 
 func matchColdItem(it ColdItem, itemIDHash ItemKey, enqueueLSN uint64) bool {
 	if it.ItemIDHash != itemIDHash {
@@ -618,6 +621,439 @@ func (s *ODirectFIFOWheelStore) ReadItemAt(
 	}
 
 	return best, found, nil
+}
+
+// ReadItemsBatch looks up multiple items in cold storage, coalescing lookups
+// whose ColdLocHint points to the same physical 0x11 slot or 0x10/0x12 block
+// window (and coalescing FIFO fallback lookups by pointer) so a batch of
+// sequential cold claims issues far fewer O_DIRECT reads than N ReadItemAt calls.
+// Returns one ReadItemResult per request in reqs order. Never advances read
+// cursors or mutates block state.
+func (s *ODirectFIFOWheelStore) ReadItemsBatch(
+	ctx context.Context,
+	vshard VShardID,
+	reqs []ReadItemReq,
+) ([]ReadItemResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(reqs) == 1 {
+		r := reqs[0]
+		it, ok, err := s.ReadItemAt(ctx, vshard, r.Ptr, r.ItemIDHash, r.EnqueueLSN, r.MutLSN, r.AtMS, r.Hint)
+		if err != nil {
+			return nil, err
+		}
+		return []ReadItemResult{{Item: it, Found: ok}}, nil
+	}
+
+	results := make([]ReadItemResult, len(reqs))
+	done := make([]bool, len(reqs))
+	matchedHint := make([]bool, len(reqs))
+
+	type hintGroupKey struct {
+		blockID    uint32
+		blockEpoch uint64
+		blockType  BlockType
+		slotIdx    uint16 // set for 0x11 shared slabs; 0 for dedicated 0x10/0x12 blocks
+	}
+	var groupOrder []hintGroupKey
+	groups := make(map[hintGroupKey][]int)
+	for i, r := range reqs {
+		if !r.Hint.Valid {
+			continue
+		}
+		gk := hintGroupKey{
+			blockID:    r.Hint.BlockID,
+			blockEpoch: r.Hint.BlockEpoch,
+			blockType:  r.Hint.BlockType,
+		}
+		if r.Hint.BlockType == BlockTypeFIFOSharedSlab {
+			gk.slotIdx = r.Hint.SlotOrPage
+		}
+		if _, exists := groups[gk]; !exists {
+			groupOrder = append(groupOrder, gk)
+		}
+		groups[gk] = append(groups[gk], i)
+	}
+
+	applyItemsToGroup := func(items []ColdItem, byKey map[ItemKey][]int, remaining *int) bool {
+		for j := len(items) - 1; j >= 0; j-- {
+			it := items[j]
+			candIdxs := byKey[it.ItemIDHash]
+			if len(candIdxs) == 0 {
+				continue
+			}
+			eff := effectiveItemLSN(it)
+			for _, ci := range candIdxs {
+				if done[ci] {
+					continue
+				}
+				r := reqs[ci]
+				q := itemLookup{
+					itemIDHash: r.ItemIDHash,
+					enqueueLSN: r.EnqueueLSN,
+					mutLSN:     r.MutLSN,
+					atMS:       r.AtMS,
+				}
+				if !q.match(it) {
+					continue
+				}
+				if !results[ci].Found || eff > effectiveItemLSN(results[ci].Item) {
+					results[ci] = ReadItemResult{Item: it, Found: true}
+				}
+				if q.done(true) {
+					done[ci] = true
+					*remaining--
+				}
+			}
+			if *remaining == 0 {
+				return true
+			}
+		}
+		return *remaining == 0
+	}
+
+	// Phase 1: Coalesced direct O(1) lookups via ColdLocHint.
+	for _, gk := range groupOrder {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		idxs := groups[gk]
+		byKey := make(map[ItemKey][]int, len(idxs))
+		for _, ci := range idxs {
+			byKey[reqs[ci].ItemIDHash] = append(byKey[reqs[ci].ItemIDHash], ci)
+		}
+		remaining := len(idxs)
+
+		if gk.blockType == BlockTypeFIFOSharedSlab {
+			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, gk.slotIdx, gk.slotIdx, false,
+				func(items []ColdItem, _ bool) bool {
+					return applyItemsToGroup(items, byKey, &remaining)
+				})
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				for _, ci := range idxs {
+					matchedHint[ci] = true
+				}
+			}
+			continue
+		}
+
+		// Dedicated 0x10/0x12 (or unspecified blockType): sort by startPage so
+		// nearby items within one 64-page (256 KiB) O_DIRECT window resolve in
+		// a single read.
+		if len(idxs) > 1 {
+			sort.Slice(idxs, func(a, b int) bool {
+				return reqs[idxs[a]].Hint.SlotOrPage < reqs[idxs[b]].Hint.SlotOrPage
+			})
+		}
+		for pos := 0; pos < len(idxs) && remaining > 0; {
+			ci := idxs[pos]
+			if done[ci] {
+				pos++
+				continue
+			}
+			hintPage := reqs[ci].Hint.SlotOrPage
+			pageStart := pos
+			for pos < len(idxs) && reqs[idxs[pos]].Hint.SlotOrPage == hintPage {
+				pos++
+			}
+			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, hintPage, hintPage, false,
+				func(items []ColdItem, _ bool) bool {
+					return applyItemsToGroup(items, byKey, &remaining)
+				})
+			if err != nil {
+				return nil, err
+			}
+			if !matched {
+				break
+			}
+			if hintPage == 0 {
+				for _, idx := range idxs {
+					matchedHint[idx] = true
+				}
+				break
+			}
+			for p := pageStart; p < pos; p++ {
+				matchedHint[idxs[p]] = true
+			}
+		}
+	}
+
+	// Phase 2: Coalesced FIFO fallback grouped by Ptr for any items not found in Phase 1.
+	var ptrOrder []PointerHash
+	ptrGroups := make(map[PointerHash][]int)
+	for i := range reqs {
+		if results[i].Found {
+			continue
+		}
+		ptr := reqs[i].Ptr
+		if _, exists := ptrGroups[ptr]; !exists {
+			ptrOrder = append(ptrOrder, ptr)
+		}
+		ptrGroups[ptr] = append(ptrGroups[ptr], i)
+	}
+
+	for _, ptr := range ptrOrder {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		idxs := ptrGroups[ptr]
+		if err := s.readFallbackFIFOBatch(ctx, vshard, ptr, reqs, idxs, matchedHint, results, done); err != nil {
+			return nil, err
+		}
+	}
+
+	// Phase 3: Wheel fallback for any remaining unresolved (or mutLSN==0) items.
+	for _, ptr := range ptrOrder {
+		for _, ci := range ptrGroups[ptr] {
+			if done[ci] {
+				continue
+			}
+			r := reqs[ci]
+			if !r.Hint.Valid || r.Hint.BlockType == 0 || r.Hint.BlockType == BlockTypeWheelBucket || r.Hint.BlockType == BlockTypeFIFOSharedSlab {
+				var skipHint ColdLocHint
+				if matchedHint[ci] {
+					skipHint = r.Hint
+				}
+				q := itemLookup{
+					itemIDHash: r.ItemIDHash,
+					enqueueLSN: r.EnqueueLSN,
+					mutLSN:     r.MutLSN,
+					atMS:       r.AtMS,
+				}
+				best, found, err := s.readFallbackWheel(ctx, vshard, q, skipHint, results[ci].Item, results[ci].Found)
+				if err != nil {
+					return nil, err
+				}
+				results[ci] = ReadItemResult{Item: best, Found: found}
+			}
+		}
+	}
+
+	return results, nil
+}
+
+func (s *ODirectFIFOWheelStore) readFallbackFIFOBatch(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	reqs []ReadItemReq,
+	idxs []int,
+	matchedHint []bool,
+	results []ReadItemResult,
+	done []bool,
+) error {
+	if len(idxs) == 1 {
+		ci := idxs[0]
+		r := reqs[ci]
+		var skipHint ColdLocHint
+		if matchedHint[ci] {
+			skipHint = r.Hint
+		}
+		q := itemLookup{
+			itemIDHash: r.ItemIDHash,
+			enqueueLSN: r.EnqueueLSN,
+			mutLSN:     r.MutLSN,
+			atMS:       r.AtMS,
+		}
+		best, found, err := s.readFallbackFIFO(ctx, vshard, ptr, q, skipHint)
+		if err != nil {
+			return err
+		}
+		results[ci] = ReadItemResult{Item: best, Found: found}
+		if q.done(found) {
+			done[ci] = true
+		}
+		return nil
+	}
+
+	var ramSnaps []ramInspectSnap
+	var diskTargets []diskSegTarget
+
+	anyNeedsLSN := func(maxLSN uint64) bool {
+		for _, ci := range idxs {
+			r := reqs[ci]
+			q := itemLookup{itemIDHash: r.ItemIDHash, enqueueLSN: r.EnqueueLSN, mutLSN: r.MutLSN, atMS: r.AtMS}
+			if !q.prunes(maxLSN) {
+				return true
+			}
+		}
+		return false
+	}
+	allSkipSeg := func(seg *coldSegRef) bool {
+		for _, ci := range idxs {
+			if !matchedHint[ci] || !hintMatchesSeg(reqs[ci].Hint, seg) {
+				return false
+			}
+		}
+		return true
+	}
+
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	for _, lane := range [2]LaneID{LanePriority, LaneNormal} {
+		st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+		if st == nil {
+			continue
+		}
+		if st.staging != nil && !st.staging.detached && st.staging.consumedIdx < st.staging.itemCount {
+			if anyNeedsLSN(st.staging.maxEnqueueLSN) {
+				if raw, cidx := snapshotStagingRAMStreamLocked(st.staging); len(raw) > 0 {
+					ramSnaps = append(ramSnaps, ramInspectSnap{
+						stream:        raw,
+						consumedIdx:   cidx,
+						maxEnqueueLSN: st.staging.maxEnqueueLSN,
+					})
+				}
+			}
+		}
+		for _, seg := range st.segs {
+			if !seg.live || seg.consumedIdx >= seg.totalItems {
+				continue
+			}
+			if allSkipSeg(seg) || !anyNeedsLSN(seg.maxEnqueueLSN) {
+				continue
+			}
+			meta := s.blocks[seg.blockID]
+			if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+				(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+				continue
+			}
+			diskTargets = append(diskTargets, diskSegTarget{
+				loc:           makeSegRefLocator(seg),
+				maxEnqueueLSN: seg.maxEnqueueLSN,
+			})
+		}
+	}
+	s.mu.Unlock()
+
+	if len(ramSnaps) == 0 && len(diskTargets) == 0 {
+		return nil
+	}
+
+	byKey := make(map[ItemKey][]int, len(idxs))
+	allHaveMutLSN := true
+	for _, ci := range idxs {
+		byKey[reqs[ci].ItemIDHash] = append(byKey[reqs[ci].ItemIDHash], ci)
+		if reqs[ci].MutLSN == 0 {
+			allHaveMutLSN = false
+		}
+	}
+	remaining := len(idxs)
+
+	matchItems := func(items []ColdItem) bool {
+		for j := len(items) - 1; j >= 0; j-- {
+			it := items[j]
+			candIdxs := byKey[it.ItemIDHash]
+			if len(candIdxs) == 0 {
+				continue
+			}
+			eff := effectiveItemLSN(it)
+			for _, ci := range candIdxs {
+				if done[ci] {
+					continue
+				}
+				r := reqs[ci]
+				q := itemLookup{
+					itemIDHash: r.ItemIDHash,
+					enqueueLSN: r.EnqueueLSN,
+					mutLSN:     r.MutLSN,
+					atMS:       r.AtMS,
+				}
+				if !q.match(it) {
+					continue
+				}
+				if !results[ci].Found || eff > effectiveItemLSN(results[ci].Item) {
+					results[ci] = ReadItemResult{Item: it, Found: true}
+				}
+				if q.done(true) {
+					done[ci] = true
+					remaining--
+				}
+			}
+			if remaining == 0 {
+				return true
+			}
+		}
+		return remaining == 0
+	}
+
+	if len(ramSnaps) > 1 {
+		sort.Slice(ramSnaps, func(i, j int) bool {
+			return ramSnaps[i].maxEnqueueLSN > ramSnaps[j].maxEnqueueLSN
+		})
+	}
+	for _, snap := range ramSnaps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		items, err := decodeStagingSnap(snap.stream, snap.consumedIdx)
+		if err != nil {
+			return err
+		}
+		if matchItems(items) {
+			return nil
+		}
+	}
+
+	if len(diskTargets) > 1 {
+		sort.Slice(diskTargets, func(i, j int) bool {
+			a, b := diskTargets[i], diskTargets[j]
+			if allHaveMutLSN {
+				a, b = b, a
+			}
+			if a.maxEnqueueLSN != b.maxEnqueueLSN {
+				return a.maxEnqueueLSN > b.maxEnqueueLSN
+			}
+			return a.loc.seqNum > b.loc.seqNum
+		})
+	}
+	for _, tgt := range diskTargets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		needed := false
+		for _, ci := range idxs {
+			if done[ci] {
+				continue
+			}
+			r := reqs[ci]
+			q := itemLookup{itemIDHash: r.ItemIDHash, enqueueLSN: r.EnqueueLSN, mutLSN: r.MutLSN, atMS: r.AtMS}
+			if q.prunes(tgt.maxEnqueueLSN) {
+				continue
+			}
+			if results[ci].Found && tgt.maxEnqueueLSN != 0 && tgt.maxEnqueueLSN <= effectiveItemLSN(results[ci].Item) {
+				continue
+			}
+			needed = true
+			break
+		}
+		if !needed {
+			continue
+		}
+		_, err := s.readSegmentWithDefragRetry(tgt.loc, !allHaveMutLSN, func(items []ColdItem, _ bool) bool {
+			return matchItems(items)
+		})
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			return nil
+		}
+	}
+	return nil
 }
 
 func (s *ODirectFIFOWheelStore) readFallbackFIFO(

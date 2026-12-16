@@ -2,8 +2,11 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 func testReadyHubPtr(scopeByte byte, bucketID uint64) queue.PointerKey {
@@ -507,5 +511,668 @@ func TestReadyHub_TableSyncReadyHubConcurrent(t *testing.T) {
 		if _, ok := found[ptr]; !ok {
 			t.Fatalf("missing pointer %+v in ReadyHub after concurrent Enqueue+SyncReadyHub", ptr)
 		}
+	}
+}
+
+func testReadyHubPtrID(scopeID uint32, bucketID uint64) queue.PointerKey {
+	var l1, l2, l4 [16]byte
+	l1[0] = 1
+	l2[0] = 2
+	binary.BigEndian.PutUint32(l4[12:16], scopeID)
+	return queue.PointerKey{
+		Scope:    queue.ScopePath{L1: l1, L2: l2, L4: l4},
+		BucketID: bucketID,
+	}
+}
+
+func testReadyHubScopeIndex(l4 [16]byte) int {
+	return int(binary.BigEndian.Uint32(l4[12:16]))
+}
+
+func TestReadyHub_TenThousandScopesNoTopNStarvation(t *testing.T) {
+	const (
+		numScopes = 10_000
+		oldTopN   = 32
+		// 300k picks -> 225k weighted picks (22.5 expected weighted picks per scope;
+		// P(any scope gets 0 picks) = 10000 * e^-22.5 < 2e-6).
+		totalPicks = 300_000
+	)
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, oldTopN, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	for i := range numScopes {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(uint32(i), 1),
+			MinAtMS:  nowMS - int64(numScopes-i), // scope 0 earliest, scope 9999 latest
+			Count:    1,
+			Priority: 100,
+		})
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after seed: %v", err)
+	}
+
+	weightedCounts := make([]int, numScopes)
+	weightedTotal := 0
+	beyondOldTopNWeighted := 0
+	beyondDefaultTopNWeighted := 0
+
+	for pick := range totalPicks {
+		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatalf("pick %d: SelectNext returned ok=false", pick)
+		}
+		if pick == 0 {
+			// Exhaustively verify binary lifting boundaries across all 10,000 due scopes.
+			hub.mu.Lock()
+			for i := range numScopes {
+				lo := uint64(i) * 100
+				hi := lo + 99
+				if got := hub.dueTree.findByWeight(lo); got != hub.dueTree.groups[i] {
+					hub.mu.Unlock()
+					t.Fatalf("findByWeight(%d) returned dueIdx=%d, want %d", lo, got.dueIdx, i)
+				}
+				if got := hub.dueTree.findByWeight(hi); got != hub.dueTree.groups[i] {
+					hub.mu.Unlock()
+					t.Fatalf("findByWeight(%d) returned dueIdx=%d, want %d", hi, got.dueIdx, i)
+				}
+			}
+			hub.mu.Unlock()
+		}
+		if pick%queue.EarliestDuePickInterval == 0 {
+			if got := testReadyHubScopeIndex(ptr.Scope.L4); got != 0 {
+				t.Fatalf("pick %d (earliest-due lane): got scope %d, want 0", pick, got)
+			}
+			continue
+		}
+		idx := testReadyHubScopeIndex(ptr.Scope.L4)
+		weightedCounts[idx]++
+		weightedTotal++
+		if idx >= oldTopN {
+			beyondOldTopNWeighted++
+		}
+		if idx >= queue.DefaultReadySelectorTopN {
+			beyondDefaultTopNWeighted++
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after picks: %v", err)
+	}
+
+	unselected := 0
+	for i, c := range weightedCounts {
+		if c == 0 {
+			unselected++
+			if unselected <= 5 {
+				t.Errorf("scope %d received 0 weighted picks out of %d", i, weightedTotal)
+			}
+		}
+	}
+	if unselected > 0 {
+		t.Fatalf("%d/%d scopes starved (0 weighted picks)", unselected, numScopes)
+	}
+
+	// Verify scopes beyond oldTopN (99.68%) and DefaultReadySelectorTopN (98.72%)
+	// receive their proportional share of weighted picks instead of starving.
+	wantBeyondOld := float64(numScopes-oldTopN) / float64(numScopes)
+	gotBeyondOld := float64(beyondOldTopNWeighted) / float64(weightedTotal)
+	if math.Abs(gotBeyondOld-wantBeyondOld) > 0.005 {
+		t.Fatalf("beyond-old-TopN weighted share = %.4f, want %.4f (±0.005)", gotBeyondOld, wantBeyondOld)
+	}
+	wantBeyondDefault := float64(numScopes-queue.DefaultReadySelectorTopN) / float64(numScopes)
+	gotBeyondDefault := float64(beyondDefaultTopNWeighted) / float64(weightedTotal)
+	if math.Abs(gotBeyondDefault-wantBeyondDefault) > 0.005 {
+		t.Fatalf("beyond-DefaultTopN weighted share = %.4f, want %.4f (±0.005)", gotBeyondDefault, wantBeyondDefault)
+	}
+}
+
+func TestReadyHub_WeightedDistributionAcrossFullDueSet(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 16, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	// 500 scopes across 4 tiers; highest-weight tier sits at indices 400..499
+	// (strictly past DefaultReadySelectorTopN=128 and configured TopN=16).
+	// Total weight:
+	// - Tier 0 (0..99):   100 * (10 * 1) =  1,000 ( 3.33%)
+	// - Tier 1 (100..299): 200 * (20 * 1) =  4,000 (13.33%)
+	// - Tier 2 (300..399): 100 * (25 * 4) = 10,000 (33.33%, 6 ptrs capped at scopeCap=4)
+	// - Tier 3 (400..499): 100 * (150 * 1) = 15,000 (50.00%)
+	for i := range 100 {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(uint32(i), 1),
+			MinAtMS: nowMS - 10_000 + int64(i), Count: 1, Priority: 10,
+		})
+	}
+	for i := 100; i < 300; i++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(uint32(i), 1),
+			MinAtMS: nowMS - 10_000 + int64(i), Count: 1, Priority: 20,
+		})
+	}
+	for i := 300; i < 400; i++ {
+		for b := uint64(1); b <= 6; b++ {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(uint32(i), b),
+				MinAtMS: nowMS - 10_000 + int64(i), Count: 1, Priority: 25,
+			})
+		}
+	}
+	for i := 400; i < 500; i++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(uint32(i), 1),
+			MinAtMS: nowMS - 10_000 + int64(i), Count: 1, Priority: 150,
+		})
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+
+	const totalPicks = 40_000
+	var tierPicks [4]int
+	weightedTotal := 0
+	for pick := range totalPicks {
+		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatalf("pick %d: ok=false", pick)
+		}
+		if pick%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		weightedTotal++
+		idx := testReadyHubScopeIndex(ptr.Scope.L4)
+		switch {
+		case idx < 100:
+			tierPicks[0]++
+		case idx < 300:
+			tierPicks[1]++
+		case idx < 400:
+			tierPicks[2]++
+		default:
+			tierPicks[3]++
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after picks: %v", err)
+	}
+
+	wantShares := [4]float64{1.0 / 30.0, 4.0 / 30.0, 10.0 / 30.0, 15.0 / 30.0}
+	for tier, want := range wantShares {
+		got := float64(tierPicks[tier]) / float64(weightedTotal)
+		if math.Abs(got-want) > 0.015 {
+			t.Errorf("tier %d weighted share = %.4f (%d/%d), want %.4f (±0.015)",
+				tier, got, tierPicks[tier], weightedTotal, want)
+		}
+	}
+
+	// Verify out-of-band Table.SetScopePriority immediately updates due Fenwick
+	// weights for already-due scopes (L4, Pointer, and L1 levels).
+	ctx := context.Background()
+	ll := NewLocalLog()
+	tblHub := NewReadyHub(clk, 16, 4)
+	defer tblHub.Close()
+	tbl, err := NewTable(TableOptions{
+		VShard:   1,
+		Log:      ll,
+		Clock:    clk,
+		Observer: tblHub,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	ll.BindTable(tbl)
+	tblHub.SetPriorityResolver(tbl.ResolvePriority)
+
+	pA := testReadyHubPtrID(1, 1)
+	pB := testReadyHubPtrID(2, 1)
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: pA, ItemID: []byte("a"), AtMS: nowMS - 200, Payload: []byte("p")}); err != nil {
+		t.Fatalf("Enqueue A: %v", err)
+	}
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: pB, ItemID: []byte("b"), AtMS: nowMS - 100, Payload: []byte("p")}); err != nil {
+		t.Fatalf("Enqueue B: %v", err)
+	}
+	// Promote both into the due Fenwick tree.
+	if _, _, _, _, ok := tblHub.SelectNext(nowMS, 0); !ok {
+		t.Fatal("expected initial SelectNext ok=true")
+	}
+	if err := tblHub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants before SetScopePriority: %v", err)
+	}
+
+	// Boost pB via L4 priority AFTER it is already in dueTree.
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL4, ScopeID: pB.Scope.L4, Priority: 900, Version: 1, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4: %v", err)
+	}
+	if err := tblHub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after SetScopePriority L4: %v", err)
+	}
+
+	bWeighted := 0
+	totalWeighted := 0
+	for range 4000 {
+		seqBefore := tblHub.SelectSeq()
+		gotPtr, _, _, _, ok := tblHub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("expected SelectNext ok=true")
+		}
+		if seqBefore%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		totalWeighted++
+		if gotPtr == pB {
+			bWeighted++
+		}
+	}
+	// Expected pB share: 900 / (100 + 900) = 0.90.
+	gotBShare := float64(bWeighted) / float64(totalWeighted)
+	if math.Abs(gotBShare-0.90) > 0.03 {
+		t.Fatalf("pB weighted share after live SetScopePriority = %.4f (%d/%d), want ~0.90", gotBShare, bWeighted, totalWeighted)
+	}
+
+	// Update L1 priority (affects pA since pB has an L4 override) and verify invariants.
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL1, ScopeID: pA.Scope.L1, Priority: 900, Version: 1, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L1: %v", err)
+	}
+	if err := tblHub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after SetScopePriority L1: %v", err)
+	}
+}
+
+func TestReadyHub_FuturePromotionDemotionAndCutoffEdgeCases(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 16, 4)
+	defer hub.Close()
+
+	baseMS := clk.NowMS()
+	pMultiEarly := testReadyHubPtrID(1, 1)
+	pMultiLate := testReadyHubPtrID(1, 2)
+	p100 := testReadyHubPtrID(2, 1)
+	p200 := testReadyHubPtrID(3, 1)
+	p300 := testReadyHubPtrID(4, 1)
+	p500 := testReadyHubPtrID(5, 1)
+
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pMultiEarly, MinAtMS: baseMS + 50, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pMultiLate, MinAtMS: baseMS + 400, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p100, MinAtMS: baseMS + 100, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p200, MinAtMS: baseMS + 200, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p300, MinAtMS: baseMS + 300, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p500, MinAtMS: baseMS + 500, Count: 1, Priority: 100})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants initial: %v", err)
+	}
+
+	// 1. Nothing due at baseMS (lookahead=0): nextWakeMS = baseMS+50.
+	if hub.HasDueWork(baseMS, 0) {
+		t.Fatal("expected HasDueWork(baseMS, 0) = false")
+	}
+	if !hub.HasDueWork(baseMS, 50) {
+		t.Fatal("expected HasDueWork(baseMS, 50) = true")
+	}
+	_, _, wakeMS, _, ok := hub.SelectNext(baseMS, 0)
+	if ok || wakeMS != baseMS+50 {
+		t.Fatalf("SelectNext(baseMS, 0) = (ok=%v, wakeMS=%d), want (false, %d)", ok, wakeMS, baseMS+50)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after empty select: %v", err)
+	}
+
+	// 2. Lookahead=100 promotes ONLY pMultiEarly (+50) and p100 (+100).
+	// Future scopes (+200, +300, +500) and pMultiLate (+400) must NEVER be selected.
+	seen := make(map[queue.PointerKey]int)
+	for range 200 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS, 100)
+		if !ok {
+			t.Fatal("expected SelectNext(baseMS, 100) ok=true")
+		}
+		if ptr != pMultiEarly && ptr != p100 {
+			t.Fatalf("selected future pointer %+v at cutoff baseMS+100", ptr)
+		}
+		seen[ptr]++
+	}
+	if seen[pMultiEarly] == 0 || seen[p100] == 0 {
+		t.Fatalf("expected both due pointers to be selected, got %+v", seen)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after lookahead=100: %v", err)
+	}
+
+	// 3. Smaller lookahead (cutoffMS shrinks from baseMS+100 back to baseMS):
+	// previously promoted scopes must demote cleanly back to futureHeap.
+	_, _, wakeMS, _, ok = hub.SelectNext(baseMS, 0)
+	if ok || wakeMS != baseMS+50 {
+		t.Fatalf("SelectNext after cutoff shrink = (ok=%v, wakeMS=%d), want (false, %d)", ok, wakeMS, baseMS+50)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after cutoff shrink: %v", err)
+	}
+
+	// 4. Advance to baseMS+150: scope 1 (+50/+400) and scope 2 (+100) are due.
+	// Remove pMultiEarly -> scope 1's minAtMS jumps to baseMS+400 (> cutoff),
+	// so scope 1 MUST demote to futureHeap immediately!
+	if _, _, _, _, ok := hub.SelectNext(baseMS+150, 0); !ok {
+		t.Fatal("expected due work at baseMS+150")
+	}
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: pMultiEarly})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after scope 1 demotion: %v", err)
+	}
+	for range 50 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+150, 0)
+		if !ok || ptr != p100 {
+			t.Fatalf("SelectNext at baseMS+150 after pMultiEarly empty = (%+v, ok=%v), want p100", ptr, ok)
+		}
+	}
+
+	// 5. Move p100's minAtMS into the future via UpdateMinAtIfVersion -> demotes;
+	// next due becomes p200 (+200).
+	_, _, _, ver100, ok := hub.SelectNext(baseMS+150, 0)
+	if !ok {
+		t.Fatal("expected p100")
+	}
+	if !hub.UpdateMinAtIfVersion(p100, baseMS+600, 1, ver100) {
+		t.Fatal("UpdateMinAtIfVersion failed")
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after UpdateMinAtIfVersion demotion: %v", err)
+	}
+	_, _, wakeMS, _, ok = hub.SelectNext(baseMS+150, 0)
+	if ok || wakeMS != baseMS+200 {
+		t.Fatalf("SelectNext after p100 moved to +600 = (ok=%v, wakeMS=%d), want (false, %d)", ok, wakeMS, baseMS+200)
+	}
+	// With lookahead=25, wakeMS subtracts lookaheadMS -> baseMS+175.
+	_, _, wakeMS, _, ok = hub.SelectNext(baseMS+150, 25)
+	if ok || wakeMS != baseMS+175 {
+		t.Fatalf("SelectNext(baseMS+150, 25) = (ok=%v, wakeMS=%d), want (false, %d)", ok, wakeMS, baseMS+175)
+	}
+
+	// 6. Non-monotonic nowMS: advance to baseMS+350 (promotes p200 & p300),
+	// then step backwards to baseMS+250 (must demote p300, only pick p200).
+	for range 20 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+350, 0)
+		if !ok || (ptr != p200 && ptr != p300) {
+			t.Fatalf("unexpected select at baseMS+350: (%+v, ok=%v)", ptr, ok)
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at baseMS+350: %v", err)
+	}
+	for range 40 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+250, 0)
+		if !ok || ptr != p200 {
+			t.Fatalf("after clock step back to baseMS+250: got (%+v, ok=%v), want p200 only", ptr, ok)
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after clock step back: %v", err)
+	}
+	// HasDueWork with smaller cutoff than lastCutoffMS checks dueMinHeap[0] accurately.
+	if hub.HasDueWork(baseMS+199, 0) {
+		t.Fatal("HasDueWork(baseMS+199, 0) must be false when earliest due is baseMS+200")
+	}
+	if !hub.HasDueWork(baseMS+200, 0) {
+		t.Fatal("HasDueWork(baseMS+200, 0) must be true when earliest due is baseMS+200")
+	}
+}
+
+func TestReadyHub_FenwickDynamicMutationsAndSwapRemove(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 8, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+
+	// Seed 16 due scopes with distinct weights so every Fenwick cell is non-uniform.
+	const initialN = 16
+	for i := range initialN {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(uint32(i), 1),
+			MinAtMS:  nowMS - int64(initialN-i),
+			Count:    1,
+			Priority: uint16((i + 1) * 17),
+		})
+	}
+	// Promote all 16 into dueTree.
+	if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+		t.Fatal("expected SelectNext ok=true")
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants initial dueTree: %v", err)
+	}
+
+	// Explicit swap-remove edge cases: remove first (dueIdx=0), middle, last, then drain all.
+	removeAtDueIdx := func(targetIdx int) {
+		hub.mu.Lock()
+		ptr := hub.dueTree.groups[targetIdx].ptrs[0].ptr
+		hub.mu.Unlock()
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after removing dueIdx=%d: %v", targetIdx, err)
+		}
+	}
+	removeAtDueIdx(0)                // first element (swaps last -> 0)
+	removeAtDueIdx(7)                // middle element
+	removeAtDueIdx(initialN - 2 - 1) // last element (O(1) tail pop)
+	for hub.Len() > 0 {
+		removeAtDueIdx(0) // repeatedly swap-remove head down to empty
+	}
+	if hub.HasDueWork(nowMS, 0) {
+		t.Fatal("expected HasDueWork=false when empty")
+	}
+
+	// Re-insert and walk scopeCap boundary 1->5->0 while checking invariants every step.
+	for b := uint64(1); b <= 5; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(100, b),
+			MinAtMS: nowMS - int64(10-b), Count: 1, Priority: uint16(50 + b*10),
+		})
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after add bucket %d: %v", b, err)
+		}
+	}
+	for b := uint64(1); b <= 5; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: testReadyHubPtrID(100, b)})
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after remove bucket %d: %v", b, err)
+		}
+	}
+
+	// Deterministic randomized stress: mix inserts, updates, removals, deferrals,
+	// priority changes, cutoff advances & retreats, and SelectNext calls.
+	rng := rand.New(rand.NewPCG(0x1234abcd, 0x5678ef01))
+	const numScopes = 64
+	const bucketsPerScope = 5
+	for step := range 2000 {
+		scopeID := uint32(rng.IntN(numScopes))
+		bucketID := uint64(rng.IntN(bucketsPerScope) + 1)
+		ptr := testReadyHubPtrID(scopeID, bucketID)
+		op := rng.IntN(100)
+		switch {
+		case op < 35:
+			// Ready upsert (mix of due and future timestamps and priorities).
+			offset := int64(rng.IntN(400) - 200)
+			prio := uint16(rng.IntN(500) + 1)
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  ptr,
+				MinAtMS:  nowMS + offset,
+				Count:    int64(rng.IntN(10) + 1),
+				Priority: prio,
+			})
+		case op < 55:
+			// Remove.
+			hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
+		case op < 65:
+			// Transient defer.
+			hub.DeferTransient(ptr, nowMS+int64(rng.IntN(100)+1))
+		case op < 75:
+			// Release expired deferrals.
+			hub.ReleaseExpiredDeferrals(nowMS + int64(rng.IntN(150)))
+		default:
+			// SelectNext with varying nowMS/lookaheadMS (including backward jitter).
+			callNow := nowMS + int64(rng.IntN(300)-150)
+			lookahead := int64(rng.IntN(80))
+			gotPtr, _, _, _, ok := hub.SelectNext(callNow, lookahead)
+			if ok {
+				hub.mu.Lock()
+				e := hub.ready[gotPtr]
+				gotMin := e.minAtMS
+				hub.mu.Unlock()
+				if gotMin > callNow+lookahead {
+					t.Fatalf("step %d: selected pointer with minAtMS=%d > cutoff=%d", step, gotMin, callNow+lookahead)
+				}
+			}
+		}
+		if step%25 == 0 {
+			if err := hub.VerifyInvariants(); err != nil {
+				t.Fatalf("step %d: VerifyInvariants: %v", step, err)
+			}
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("final VerifyInvariants: %v", err)
+	}
+}
+
+func TestReadyHub_OpenShardLiveSetScopePriorityForwardsThroughAdapter(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC))
+	fs := sim.NewSimFS(sim.NewRand(0xBEEF))
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	hub := NewReadyHub(clk, 16, 4)
+	defer hub.Close()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:  1,
+		VShard:   1,
+		WAL:      w,
+		Clock:    clk,
+		Observer: hub,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	tbl := sh.Table()
+	if err := tbl.SyncReadyHubErr(hub); err != nil {
+		t.Fatalf("SyncReadyHubErr: %v", err)
+	}
+
+	nowMS := clk.NowMS()
+	pA := testReadyHubPtrID(1, 1)
+	pB := testReadyHubPtrID(2, 1)
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: pA,
+		ItemID:  []byte("shard-prio-a"),
+		AtMS:    nowMS - 200,
+		Payload: []byte("a"),
+	}); err != nil {
+		t.Fatalf("Enqueue A: %v", err)
+	}
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: pB,
+		ItemID:  []byte("shard-prio-b"),
+		AtMS:    nowMS - 100,
+		Payload: []byte("b"),
+	}); err != nil {
+		t.Fatalf("Enqueue B: %v", err)
+	}
+
+	// Promote both due scopes into dueTree.
+	if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+		t.Fatal("expected initial SelectNext ok=true")
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants before SetScopePriority: %v", err)
+	}
+
+	// Live SetScopePriority must forward through adapterTableObserver to ReadyHub.
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level:    queue.ScopeLevelL4,
+		ScopeID:  pB.Scope.L4,
+		Priority: 900,
+		Version:  1,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4: %v", err)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after live SetScopePriority: %v", err)
+	}
+
+	bWeighted := 0
+	totalWeighted := 0
+	for range 4000 {
+		seqBefore := hub.SelectSeq()
+		gotPtr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("expected SelectNext ok=true")
+		}
+		if seqBefore%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		totalWeighted++
+		if gotPtr == pB {
+			bWeighted++
+		}
+	}
+	// Expected pB share: 900 / (100 + 900) = 0.90.
+	gotBShare := float64(bWeighted) / float64(totalWeighted)
+	if math.Abs(gotBShare-0.90) > 0.03 {
+		t.Fatalf("OpenShard live SetScopePriority: pB weighted share = %.4f (%d/%d), want ~0.90", gotBShare, bWeighted, totalWeighted)
+	}
+}
+
+func BenchmarkReadyHubSelectNext(b *testing.B) {
+	for _, numScopes := range []int{100, 1_000, 10_000} {
+		b.Run(fmt.Sprintf("G=%d", numScopes), func(b *testing.B) {
+			baseTime := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+			clk := sim.NewSimClock(baseTime)
+			hub := NewReadyHub(clk, 0, 4)
+			defer hub.Close()
+
+			nowMS := clk.NowMS()
+			for i := range numScopes {
+				hub.OnReadyEvent(queue.ReadyEvent{
+					Kind:     queue.ReadyEventReady,
+					Pointer:  testReadyHubPtrID(uint32(i), 1),
+					MinAtMS:  nowMS - int64(numScopes-i),
+					Count:    1,
+					Priority: uint16(50 + (i % 200)),
+				})
+			}
+			// Warm up the due-now Fenwick tree before timing steady-state SelectNext.
+			if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+				b.Fatal("warmup SelectNext returned ok=false")
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _, _, _, ok := hub.SelectNext(nowMS, 0)
+				if !ok {
+					b.Fatal("SelectNext returned ok=false")
+				}
+			}
+		})
 	}
 }

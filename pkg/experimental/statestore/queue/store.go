@@ -39,6 +39,10 @@ const (
 	// payload (3 MiB), guaranteed to fit inside coldqueue.MaxColdItemRecordBytes
 	// even with maximum header, ItemID, and ConstraintKeys.
 	MaxItemPayloadBytes = 3 << 20
+	// MaxLeaseBatchItems bounds the number of items in a single
+	// ConfirmLeaseBatch or AckLeaseBatch request so both the encoded WAL record
+	// and wire RPC payload remain well below MaxSmallFrameBytes.
+	MaxLeaseBatchItems = 512
 )
 
 // EnqueueReq enqueues one opaque item onto Pointer at scheduled time AtMS.
@@ -173,6 +177,46 @@ type AckLeaseReq struct {
 	// atomically with the ack (capped at MaxSeenRingTTLMS) so post-ack retries
 	// fail deterministically with ErrIdempotentDuplicate.
 	IdempotencyTTLMS int64
+}
+
+// ConfirmLeaseBatchReq confirms multiple provisional leases in a single WAL
+// record per shard, returning per-item results preserving input order.
+type ConfirmLeaseBatchReq struct {
+	Items []ConfirmLeaseReq
+}
+
+// ConfirmLeaseItemResult reports the per-item outcome for ConfirmLeaseBatch.
+// When Err is nil, LeaseExpiresAtMS is the server-committed lease deadline.
+type ConfirmLeaseItemResult struct {
+	LeaseExpiresAtMS int64
+	Err              error
+}
+
+// ConfirmLeaseBatchResp is returned by ConfirmLeaseBatch.
+// On a nil top-level error, len(Results) == len(req.Items). On a multi-shard
+// partial RPC failure, the top-level error is non-nil while Results still
+// contains per-shard outcomes (including committed shards).
+type ConfirmLeaseBatchResp struct {
+	Results []ConfirmLeaseItemResult
+}
+
+// AckLeaseBatchReq acknowledges multiple active leases in a single WAL record
+// per shard, returning per-item results preserving input order.
+type AckLeaseBatchReq struct {
+	Items []AckLeaseReq
+}
+
+// AckLeaseItemResult reports the per-item outcome for AckLeaseBatch.
+type AckLeaseItemResult struct {
+	Err error
+}
+
+// AckLeaseBatchResp is returned by AckLeaseBatch.
+// On a nil top-level error, len(Results) == len(req.Items). On a multi-shard
+// partial RPC failure, the top-level error is non-nil while Results still
+// contains per-shard outcomes (including committed shards).
+type AckLeaseBatchResp struct {
+	Results []AckLeaseItemResult
 }
 
 // CommitLeaseReq acknowledges an active lease and enqueues zero or more
@@ -543,7 +587,9 @@ type QueueStore interface {
 	ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchResp, error)
 	ExtendLease(ctx context.Context, req ExtendLeaseReq) error
 	ConfirmLease(ctx context.Context, req ConfirmLeaseReq) error
+	ConfirmLeaseBatch(ctx context.Context, req ConfirmLeaseBatchReq) (ConfirmLeaseBatchResp, error)
 	AckLease(ctx context.Context, req AckLeaseReq) error
+	AckLeaseBatch(ctx context.Context, req AckLeaseBatchReq) (AckLeaseBatchResp, error)
 	CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueResp, error)
 	UnclaimAndPark(ctx context.Context, req UnclaimAndParkReq) error
 	Requeue(ctx context.Context, req RequeueReq) error

@@ -863,6 +863,339 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 	}
 }
 
+// TryClaimWorkResult is returned by TryClaimWorkOnce for one non-blocking claim
+// pass against a single shard.
+type TryClaimWorkResult struct {
+	Resp                 queue.ClaimWorkResp
+	NextWakeMS           int64 // earliest known future/deferral/probe wake timestamp (0 if none)
+	Resyncing            bool  // true when ReadyHub is resyncing and cannot be selected yet
+	ShouldRetryImmediate bool  // true when readiness changed during probe or transient spin cap hit
+}
+
+const maxTryClaimWorkSpins = 16
+
+// TryClaimWorkOnce executes a single non-blocking ClaimWork attempt against one
+// shard (never parking on ReadyHub or resync). It shares RunClaimWork's exact
+// promotion, single-flight overflow probing, pause enforcement, ClaimBatch,
+// version-gated ReadyHub fixup, replay-cache recording, and WakeOne chaining
+// semantics. Callers using ClaimWorkReplayCache handle cross-shard replay
+// lookup and nonce singleflight before calling TryClaimWorkOnce.
+func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkReq) (TryClaimWorkResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if deps.Hub == nil || deps.WithTable == nil {
+		return TryClaimWorkResult{}, queue.ErrInvalidArg
+	}
+	clk := deps.Clock
+	if clk == nil {
+		clk = deps.Hub.Clock()
+	}
+	if clk == nil {
+		clk = sys.NewRealClock()
+	}
+	nowMSFn := deps.NowMS
+	if nowMSFn == nil {
+		nowMSFn = clk.NowMS
+	}
+
+	if err := ctx.Err(); err != nil {
+		return TryClaimWorkResult{}, err
+	}
+	if deps.CheckPrimaryWrite != nil {
+		if err := deps.CheckPrimaryWrite(); err != nil {
+			return TryClaimWorkResult{}, err
+		}
+	}
+	if isClosedCh(deps.FenceCh) {
+		return TryClaimWorkResult{}, queue.ErrFenced
+	}
+	if deps.Hub.closed.Load() {
+		return TryClaimWorkResult{}, queue.ErrClosed
+	}
+	if deps.Hub.IsResyncing() {
+		return TryClaimWorkResult{Resyncing: true}, nil
+	}
+
+	if req.MaxItems <= 0 {
+		req.MaxItems = 1
+	}
+
+	var zeroOwner [16]byte
+	hasNonce := req.Seq != 0 && req.OwnerID != zeroOwner
+	nonceKey := ClaimWorkNonceKey{OwnerID: req.OwnerID, Seq: req.Seq}
+
+	const maxConsecutiveTransientMaterializeErrs = 4
+	var (
+		consecutiveTransientMatErrs int
+		lastMatTransientErr         error
+	)
+
+	for spin := 0; spin < maxTryClaimWorkSpins; spin++ {
+		if err := ctx.Err(); err != nil {
+			return TryClaimWorkResult{}, err
+		}
+		if deps.CheckPrimaryWrite != nil {
+			if err := deps.CheckPrimaryWrite(); err != nil {
+				return TryClaimWorkResult{}, err
+			}
+		}
+		if isClosedCh(deps.FenceCh) {
+			return TryClaimWorkResult{}, queue.ErrFenced
+		}
+		if deps.Hub.closed.Load() {
+			return TryClaimWorkResult{}, queue.ErrClosed
+		}
+		if deps.Hub.IsResyncing() {
+			return TryClaimWorkResult{Resyncing: true}, nil
+		}
+
+		nowMS := nowMSFn()
+		cutoffMS := nowMS + req.LookaheadMS
+		extGen := deps.Hub.ExternalGen()
+		var (
+			probedOverflow bool
+			probeRes       OverflowProbeResult
+			lastProbeErr   error
+			readyGenPtr    *atomic.Uint64
+			tableReadyGen  uint64
+			curReadyGenPtr *atomic.Uint64
+		)
+		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
+			out, skipped, err := runSingleflightExternalProbe(
+				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
+			)
+			if err != nil {
+				if errors.Is(err, ErrWaitAborted) {
+					return TryClaimWorkResult{}, nil
+				}
+				return TryClaimWorkResult{}, err
+			}
+			if !skipped {
+				if out.nowMS > nowMS {
+					nowMS = out.nowMS
+					cutoffMS = nowMS + req.LookaheadMS
+				}
+				extGen = out.extGen
+				readyGenPtr = out.readyGenPtr
+				tableReadyGen = out.tableReadyGen
+				probeRes = out.res
+				lastProbeErr = out.probeErr
+				if out.probeErr == nil && !out.res.NeedsRetry {
+					probedOverflow = true
+				}
+			}
+		}
+
+		triedMaterialize := false
+		if deps.HasMaterializablePendingFinalizes != nil && deps.HasMaterializablePendingFinalizes() {
+			triedMaterialize = true
+			if err := deps.WithTable(func(tbl *Table) error {
+				_, mErr := tbl.MaterializePendingFinalizes(256)
+				if mErr == nil {
+					consecutiveTransientMatErrs = 0
+					lastMatTransientErr = nil
+					return nil
+				}
+				if isTerminalPromoteError(mErr) {
+					return mErr
+				}
+				if isRetryableColdIdxErr(mErr) {
+					consecutiveTransientMatErrs++
+					lastMatTransientErr = mErr
+					if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
+						return mErr
+					}
+				}
+				return nil
+			}); err != nil {
+				return TryClaimWorkResult{}, err
+			}
+		}
+
+		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+		if !ok {
+			promoted := 0
+			err := deps.WithTable(func(tbl *Table) error {
+				curReadyGenPtr = &tbl.readyGen
+				if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
+					n, mErr := tbl.MaterializePendingFinalizes(256)
+					promoted += n
+					if mErr == nil {
+						consecutiveTransientMatErrs = 0
+						lastMatTransientErr = nil
+					} else if isTerminalPromoteError(mErr) {
+						return mErr
+					} else if isRetryableColdIdxErr(mErr) {
+						consecutiveTransientMatErrs++
+						lastMatTransientErr = mErr
+						if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
+							return mErr
+						}
+					}
+				}
+				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
+					n, pErr := tbl.PromoteDue(ctx, nowMS)
+					promoted += n
+					if isTerminalPromoteError(pErr) {
+						return pErr
+					}
+				}
+				if tbl.l0.ParkedCount() > 0 {
+					n, uErr := tbl.UnparkExpired(ctx, nowMS)
+					promoted += n
+					if isTerminalPromoteError(uErr) {
+						return uErr
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return TryClaimWorkResult{}, err
+			}
+			if promoted > 0 {
+				ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+			}
+		}
+
+		if !ok {
+			if !probedOverflow || deps.Hub.ExternalGen() != extGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
+				out, _, err := runSingleflightExternalProbe(
+					ctx, deps, nowMSFn, nowMS, req.LookaheadMS, false, curReadyGenPtr,
+				)
+				if err != nil {
+					if errors.Is(err, ErrWaitAborted) {
+						return TryClaimWorkResult{}, nil
+					}
+					return TryClaimWorkResult{}, err
+				}
+				if out.nowMS > nowMS {
+					nowMS = out.nowMS
+					cutoffMS = nowMS + req.LookaheadMS
+				}
+				extGen = out.extGen
+				readyGenPtr = out.readyGenPtr
+				tableReadyGen = out.tableReadyGen
+				probeRes = out.res
+				lastProbeErr = out.probeErr
+				if probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
+					ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+				}
+			}
+			if !ok {
+				if probeRes.HasNextItemWake && probeRes.NextItemWakeAtMS > 0 {
+					itemWakeAtMS := probeRes.NextItemWakeAtMS - req.LookaheadMS
+					if itemWakeAtMS <= 0 {
+						itemWakeAtMS = 1
+					}
+					if nextWakeMS == 0 || itemWakeAtMS < nextWakeMS {
+						nextWakeMS = itemWakeAtMS
+					}
+				}
+				if probeRes.HasNextConfirmWake && probeRes.NextConfirmWakeAtMS > 0 {
+					if nextWakeMS == 0 || probeRes.NextConfirmWakeAtMS < nextWakeMS {
+						nextWakeMS = probeRes.NextConfirmWakeAtMS
+					}
+				}
+				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil {
+					retryAtMS := nowMS + claimWorkOverflowRetryMS
+					if nextWakeMS == 0 || retryAtMS < nextWakeMS {
+						nextWakeMS = retryAtMS
+					}
+				}
+				changed := deps.Hub.ExternalGen() != extGen ||
+					(readyGenPtr != nil && readyGenPtr.Load() != tableReadyGen)
+				return TryClaimWorkResult{
+					NextWakeMS:           nextWakeMS,
+					ShouldRetryImmediate: changed,
+				}, nil
+			}
+		}
+
+		var (
+			pausedBefore bool
+			pausedAfter  bool
+			batchResp    queue.ClaimBatchResp
+		)
+		err := deps.WithTable(func(tbl *Table) error {
+			if isPointerPaused(tbl, ptr) {
+				pausedBefore = true
+				return nil
+			}
+			var claimErr error
+			batchResp, claimErr = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+				Pointer:     ptr,
+				MaxItems:    req.MaxItems,
+				LookaheadMS: req.LookaheadMS,
+				LeaseTTLMS:  req.LeaseTTLMS,
+				Provisional: req.Provisional,
+				OwnerID:     req.OwnerID,
+				ClientID:    req.ClientID,
+			})
+			if claimErr != nil {
+				return claimErr
+			}
+			if len(batchResp.Items) > 0 {
+				if (deps.Hub.IsOverflowed() || tbl.HasEvictedReadyPointers()) && deps.Hub.ShouldActiveClaimProbe() {
+					_, _ = tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, req.LookaheadMS, true)
+				}
+				return nil
+			}
+			if !batchResp.Parked &&
+				batchResp.RemainingCount > 0 && batchResp.NextAtMS > 0 &&
+				batchResp.NextAtMS <= cutoffMS {
+				pausedAfter = isPointerPaused(tbl, ptr)
+			}
+			return nil
+		})
+		if err != nil {
+			return TryClaimWorkResult{}, err
+		}
+
+		if pausedBefore {
+			deps.Hub.ParkIfVersion(ptr, 0, snapVer)
+			continue
+		}
+
+		if len(batchResp.Items) > 0 {
+			out := queue.ClaimWorkResp{
+				Pointer:        ptr,
+				Items:          batchResp.Items,
+				RemainingCount: batchResp.RemainingCount,
+				NextAtMS:       batchResp.NextAtMS,
+				Priority:       prio,
+			}
+			if hasNonce && deps.Replay != nil {
+				recordNowMS := nowMSFn()
+				deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
+			}
+			if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
+				(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
+				deps.Hub.HasDueWork(nowMS, req.LookaheadMS) {
+				deps.Hub.WakeOne()
+			}
+			return TryClaimWorkResult{Resp: out}, nil
+		}
+
+		if batchResp.Parked {
+			deps.Hub.ParkIfVersion(ptr, batchResp.WakeAtMS, snapVer)
+		} else if batchResp.RemainingCount == 0 || batchResp.NextAtMS == 0 {
+			deps.Hub.EvictIfVersion(ptr, snapVer)
+		} else if batchResp.NextAtMS > nowMS+req.LookaheadMS {
+			deps.Hub.UpdateMinAtIfVersion(ptr, batchResp.NextAtMS, batchResp.RemainingCount, snapVer)
+		} else if pausedAfter {
+			deps.Hub.ParkIfVersion(ptr, 0, snapVer)
+		} else {
+			deps.Hub.DeferTransientIfVersion(ptr, nowMS+claimWorkTransientDeferMS, snapVer)
+		}
+	}
+
+	return TryClaimWorkResult{
+		NextWakeMS:           nowMSFn() + claimWorkTransientDeferMS,
+		ShouldRetryImmediate: true,
+	}, nil
+}
+
 func isPointerPaused(tbl *Table, ptr queue.PointerKey) bool {
 	if queue.IsFinalizePointer(ptr) {
 		return false

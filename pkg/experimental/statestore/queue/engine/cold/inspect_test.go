@@ -2591,3 +2591,207 @@ func TestPeekFIFOStaleCopiesDoNotUseUpTheLimit(t *testing.T) {
 		assertItemsEqual(t, it, items[5+i])
 	}
 }
+
+func TestReadItemsBatch_CoalescesSharedSlabAndDedicatedBlock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("shared_slab_single_slot_read", func(t *testing.T) {
+		s, _, clk := openTestStore(t, 821, func(opts *Options) {
+			opts.PromoteThresholdBytes = 256 << 10
+		})
+		now := clk.NowMS()
+		ptr := PointerHashFromUint64(82101)
+		const n = 32
+		items := make([]ColdItem, n)
+		for i := range n {
+			items[i] = makeTestItem(uint64(i+1), ptr, now+int64(i), now, uint64(i+1), 1024)
+		}
+		hints, err := s.AppendFIFO(1, ptr, LaneNormal, false, items)
+		if err != nil {
+			t.Fatalf("AppendFIFO: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		// Refresh hints after flush by checking if staging flushed to 0x11:
+		// AppendFIFO returns Valid=false while staged; re-append a second small
+		// batch or directly push enough bytes to force a 0x11 slot flush so hints are valid.
+		// If the first batch was staged in RAM, flush puts it on disk (0x11); let's
+		// also test with >64 KiB across two slots or check Flush behavior!
+		reqs := make([]ReadItemReq, n)
+		for i := range n {
+			reqs[i] = ReadItemReq{
+				Ptr:        ptr,
+				ItemIDHash: items[i].ItemIDHash,
+				EnqueueLSN: items[i].EnqueueLSN,
+				MutLSN:     items[i].EnqueueLSN,
+				AtMS:       items[i].AtMS,
+				Hint:       hints[i],
+			}
+		}
+		before := s.Stats().BytesRead
+		res, err := s.ReadItemsBatch(ctx, 1, reqs)
+		if err != nil {
+			t.Fatalf("ReadItemsBatch: %v", err)
+		}
+		readBytes := s.Stats().BytesRead - before
+		if len(res) != n {
+			t.Fatalf("got %d results, want %d", len(res), n)
+		}
+		for i := range n {
+			if !res[i].Found {
+				t.Fatalf("item %d not found", i)
+			}
+			assertItemsEqual(t, res[i].Item, items[i])
+		}
+		// All 32 items fit in 1 × 64 KiB shared-slab slot -> 1 slot read (64 KiB),
+		// not 32 × 64 KiB = 2 MiB!
+		if readBytes == 0 || readBytes > SharedSlotSize {
+			t.Fatalf("shared-slab ReadItemsBatch read %d bytes, want 1..%d (1 slot read)", readBytes, SharedSlotSize)
+		}
+	})
+
+	t.Run("dedicated_block_single_window_read", func(t *testing.T) {
+		ptr := PointerHashFromUint64(82102)
+		s, items, hints := openDeepPointer(t, 822, ptr)
+
+		// 32 sequential items deep inside the dedicated 0x10 block (all within
+		// one 64-page / 256 KiB O_DIRECT read window).
+		const base = 5500
+		const n = 32
+		reqs := make([]ReadItemReq, n)
+		for i := range n {
+			it := items[base+i]
+			reqs[i] = ReadItemReq{
+				Ptr:        ptr,
+				ItemIDHash: it.ItemIDHash,
+				EnqueueLSN: it.EnqueueLSN,
+				MutLSN:     it.EnqueueLSN,
+				AtMS:       it.AtMS,
+				Hint:       hints[base+i],
+			}
+			if !reqs[i].Hint.Valid || reqs[i].Hint.BlockType != BlockTypeFIFODedicated {
+				t.Fatalf("item %d expected dedicated 0x10 hint, got %+v", base+i, reqs[i].Hint)
+			}
+		}
+
+		before := s.Stats().BytesRead
+		res, err := s.ReadItemsBatch(ctx, 1, reqs)
+		if err != nil {
+			t.Fatalf("ReadItemsBatch(dedicated): %v", err)
+		}
+		readBytes := s.Stats().BytesRead - before
+		for i := range n {
+			if !res[i].Found {
+				t.Fatalf("dedicated item %d not found", i)
+			}
+			assertItemsEqual(t, res[i].Item, items[base+i])
+		}
+		if readBytes == 0 || readBytes > oneWindowBytes {
+			t.Fatalf("dedicated ReadItemsBatch read %d bytes, want 1..%d (1 window read)", readBytes, oneWindowBytes)
+		}
+	})
+
+	t.Run("mixed_ram_stale_hint_wheel_and_missing", func(t *testing.T) {
+		s, _, clk := openTestStore(t, 823, nil)
+		now := clk.NowMS()
+		ptrDisk := PointerHashFromUint64(82301)
+		ptrRAM := PointerHashFromUint64(82302)
+		ptrWheel := PointerHashFromUint64(82303)
+
+		// 4 items flushed to disk, then requested with deliberately stale hints.
+		diskItems := make([]ColdItem, 4)
+		for i := range 4 {
+			diskItems[i] = makeTestItem(uint64(10+i), ptrDisk, now+int64(i), now, uint64(10+i), 512)
+		}
+		diskHints, err := s.AppendFIFO(1, ptrDisk, LaneNormal, false, diskItems)
+		if err != nil {
+			t.Fatalf("AppendFIFO(disk): %v", err)
+		}
+		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo(disk): %v", err)
+		}
+
+		// 3 items still in RAM staging (unflushed).
+		ramItems := make([]ColdItem, 3)
+		for i := range 3 {
+			ramItems[i] = makeTestItem(uint64(20+i), ptrRAM, now+int64(i), now, uint64(20+i), 256)
+		}
+		ramHints, err := s.AppendFIFO(1, ptrRAM, LaneNormal, false, ramItems)
+		if err != nil {
+			t.Fatalf("AppendFIFO(ram): %v", err)
+		}
+
+		// 2 items in wheel bucket.
+		wheelAt := now + 120_000
+		wheelItems := make([]ColdItem, 2)
+		for i := range 2 {
+			wheelItems[i] = makeTestItem(uint64(30+i), ptrWheel, wheelAt+int64(i), now, uint64(30+i), 384)
+		}
+		wheelHints, err := s.PutFuture(1, wheelItems)
+		if err != nil {
+			t.Fatalf("PutFuture: %v", err)
+		}
+
+		var reqs []ReadItemReq
+		for i, it := range diskItems {
+			stale := diskHints[i]
+			stale.Valid = true
+			stale.BlockEpoch += 99 // deliberately stale epoch -> coalesced FIFO fallback
+			reqs = append(reqs, ReadItemReq{
+				Ptr: ptrDisk, ItemIDHash: it.ItemIDHash, EnqueueLSN: it.EnqueueLSN, MutLSN: it.EnqueueLSN, AtMS: it.AtMS, Hint: stale,
+			})
+		}
+		for i, it := range ramItems {
+			reqs = append(reqs, ReadItemReq{
+				Ptr: ptrRAM, ItemIDHash: it.ItemIDHash, EnqueueLSN: it.EnqueueLSN, MutLSN: it.EnqueueLSN, AtMS: it.AtMS, Hint: ramHints[i],
+			})
+		}
+		for i, it := range wheelItems {
+			reqs = append(reqs, ReadItemReq{
+				Ptr: ptrWheel, ItemIDHash: it.ItemIDHash, EnqueueLSN: it.EnqueueLSN, MutLSN: it.EnqueueLSN, AtMS: it.AtMS, Hint: wheelHints[i],
+			})
+		}
+		// Plus one nonexistent item.
+		reqs = append(reqs, ReadItemReq{
+			Ptr: ptrDisk, ItemIDHash: ItemKeyFromUint64(0xDEADBEEF), EnqueueLSN: 999, MutLSN: 999, AtMS: now,
+		})
+
+		before := s.Stats().BytesRead
+		res, err := s.ReadItemsBatch(ctx, 1, reqs)
+		if err != nil {
+			t.Fatalf("ReadItemsBatch(mixed): %v", err)
+		}
+		readBytes := s.Stats().BytesRead - before
+		if len(res) != len(reqs) {
+			t.Fatalf("got %d results, want %d", len(res), len(reqs))
+		}
+		for i, it := range diskItems {
+			if !res[i].Found {
+				t.Fatalf("disk item %d not found", i)
+			}
+			assertItemsEqual(t, res[i].Item, it)
+		}
+		off := len(diskItems)
+		for i, it := range ramItems {
+			if !res[off+i].Found {
+				t.Fatalf("ram item %d not found", i)
+			}
+			assertItemsEqual(t, res[off+i].Item, it)
+		}
+		off += len(ramItems)
+		for i, it := range wheelItems {
+			if !res[off+i].Found {
+				t.Fatalf("wheel item %d not found", i)
+			}
+			assertItemsEqual(t, res[off+i].Item, it)
+		}
+		if res[len(res)-1].Found {
+			t.Fatal("nonexistent item unexpectedly found")
+		}
+		// All 4 stale-hint disk items share 1 slot -> coalesced FIFO fallback reads <= 1 slot.
+		if readBytes > SharedSlotSize {
+			t.Fatalf("stale-hint FIFO fallback read %d bytes, want <= %d", readBytes, SharedSlotSize)
+		}
+	})
+}

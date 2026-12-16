@@ -78,3 +78,34 @@ type ClaimWorkResp struct {
 	NextAtMS       int64
 	Priority       uint16
 }
+
+// ClaimWorkNodeReq long-polls a storage node across all (or a filtered subset
+// of) its local primary queue shards for ready work, returning claimed items
+// from whichever shard has due work or wakes first.
+type ClaimWorkNodeReq struct {
+	OwnerID     [16]byte
+	Seq         uint64        // request number per OwnerID for idempotent retries on ErrMutationOutcomeUnknown
+	ClientID    string        // opaque worker identifier forwarded to ClaimBatch
+	MaxItems    int           // batch size (defaults to 1 if <= 0)
+	LeaseTTLMS  int64         // provisional or direct lease TTL in ms
+	Provisional bool          // cluster claims always start with a provisional lease
+	LookaheadMS int64         // claim items due up to nowMS + LookaheadMS
+	MaxWait     time.Duration // requested park duration (capped by ctx deadline - margin and MaxClaimWorkParkSlice)
+	// ShardIDs optionally restricts watching/claiming to a subset of local
+	// primary queue shards on the target node. Empty watches all local primary
+	// queue shards hosted on the node.
+	ShardIDs []uint32
+}
+
+// ClaimWorkNodeResp is returned by node-level multi-shard ClaimWork.
+// When Resp.Items is non-empty, ShardID identifies the winning shard.
+// When Resp.Items is empty, ShardID is 0, NextWakeMS hints the earliest known
+// future wake timestamp across watched shards (0 if unknown/none), and
+// PrimaryShardCount reports how many matching local primary queue shards the
+// node currently hosts (0 lets clients quickly refresh routing on drain).
+type ClaimWorkNodeResp struct {
+	ShardID           uint32
+	Resp              ClaimWorkResp
+	NextWakeMS        int64
+	PrimaryShardCount uint32
+}

@@ -1649,7 +1649,7 @@ func TestScale_ItemKey128BitAndExactItemID(t *testing.T) {
 	applySynthetic := func(mut Mutation) (applyOutcome, int64) {
 		t.Helper()
 		var out applyOutcome
-		coldCache, rErr := tbl.resolveApplyColdOffLock([]queue.ItemKey{mut.ItemIDHash}, nil)
+		coldCache, rErr := tbl.resolveApplyColdOffLock([]queue.ItemKey{mut.ItemIDHash}, nil, nil)
 		if rErr != nil {
 			t.Fatalf("resolveApplyColdOffLock: %v", rErr)
 		}

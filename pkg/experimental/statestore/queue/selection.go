@@ -11,13 +11,10 @@ const (
 	// differentiation during bursts.
 	EarliestDuePickInterval = 4
 
-	// DefaultReadySelectorTopN bounds how many top L4 scopes ReadyHub samples on
-	// each weighted-priority pick (128). Chosen to widen multi-tenant fairness
-	// across high-cardinality workloads while keeping per-pick O(TopN) CPU small.
-	// Higher: fairer weighted sampling when >128 L4 scopes are simultaneously
-	// hot, at the cost of more linear heap-scan work per SelectNext call.
-	// Lower: faster per-pick selection, at the cost of starving hot scopes ranked
-	// outside the top N until higher-ranked scopes drain.
+	// DefaultReadySelectorTopN is retained for configuration and API
+	// compatibility (128). ReadyHub now indexes all due L4 scopes in a weight
+	// Fenwick tree so weighted-priority picks sample the entire due set in
+	// O(log G) without a TopN starvation cliff.
 	DefaultReadySelectorTopN = 128
 
 	// DefaultReadySelectorScopeCap caps how many ready pointers per L4 scope

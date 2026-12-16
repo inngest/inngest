@@ -1602,5 +1602,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	t.readyGen.Add(1)
 	t.emitEvents(events)
+	t.notifyScopePriorityChanged(0, [16]byte{}, queue.PointerKey{})
 	return nil
 }

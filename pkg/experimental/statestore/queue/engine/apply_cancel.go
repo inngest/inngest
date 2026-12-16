@@ -665,7 +665,9 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 }
 
 func (t *Table) applySetScopePriorityLocked(m *Mutation) {
-	t.scopeCtrl.ApplySetPriority(m.ScopeLevel, m.ScopeID, m.Pointer, m.Priority, m.PriorityVersion, m.Explicit)
+	if t.scopeCtrl.ApplySetPriority(m.ScopeLevel, m.ScopeID, m.Pointer, m.Priority, m.PriorityVersion, m.Explicit) {
+		t.notifyScopePriorityChanged(m.ScopeLevel, m.ScopeID, m.Pointer)
+	}
 }
 
 func (t *Table) applyPauseScopeLocked(m *Mutation) {

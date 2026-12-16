@@ -71,8 +71,16 @@ type obuf struct {
 // applyOutcome contains the authoritative committed result of one WAL record,
 // populated synchronously inside applyRecordLocked and published via
 // overlayRec.outcome before the overlay reference is released.
+//
+// err is reserved for record-level failures (infra errors, ErrClosed,
+// ErrMutationOutcomeUnknown, or legacy single-op errors). Per-item logical
+// errors from OpExtendLease / OpAckLease are stored in singleMutErr (len == 1,
+// zero-alloc) or mutErrs (len > 1) so record-level failures never collide with
+// per-item outcomes.
 type applyOutcome struct {
 	err                  error
+	singleMutErr         error
+	mutErrs              []error
 	existingGroupID      [16]byte
 	claimed              []queue.ClaimedItem
 	scavenged            int
@@ -84,6 +92,35 @@ type applyOutcome struct {
 	acked                bool
 	singletonPrevGroupID [16]byte
 	singletonReleased    bool
+}
+
+func (o *applyOutcome) setMutErr(total, idx int, err error) {
+	if o == nil || err == nil {
+		return
+	}
+	if total == 1 {
+		o.singleMutErr = err
+		return
+	}
+	if len(o.mutErrs) < total {
+		grown := make([]error, total)
+		copy(grown, o.mutErrs)
+		o.mutErrs = grown
+	}
+	o.mutErrs[idx] = err
+}
+
+func (o *applyOutcome) mutErrAt(total, idx int) error {
+	if o == nil {
+		return nil
+	}
+	if total == 1 {
+		return o.singleMutErr
+	}
+	if idx >= 0 && idx < len(o.mutErrs) {
+		return o.mutErrs[idx]
+	}
+	return nil
 }
 
 // enqueueObs carries non-replicated DRAM per-bucket key-observability sideband
@@ -944,21 +981,22 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 						spillSeqBefore := t.coldSpillSeq.Load()
 						ownerSeqBefore := t.ptrOwnerSeq.Load()
 						runOwnerSeqBefore := t.runOwnerSeq.Load()
-						needItems, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
+						needItems, needPayloads, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
 						runNeeds := t.collectApplyColdRunNeedsLocked(subMuts[resumeIdx:])
 						var coldCache applyColdCache
 						if len(needItems) == 0 && len(needPtrs) == 0 && runNeeds.isEmpty() {
 							coldCache = applyColdCache{
-								ownerSeq:    ownerSeqBefore,
-								runOwnerSeq: runOwnerSeqBefore,
-								spillSeq:    spillSeqBefore,
+								ownerSeq:      ownerSeqBefore,
+								runOwnerSeq:   runOwnerSeqBefore,
+								spillSeq:      spillSeqBefore,
+								underColdGate: true,
 							}
 						} else {
 							t.cmu.Unlock()
 							var resolved applyColdCache
 							var rErr error
 							if len(needItems) > 0 || len(needPtrs) > 0 {
-								resolved, rErr = t.resolveApplyColdOffLock(needItems, needPtrs)
+								resolved, rErr = t.resolveApplyColdOffLock(needItems, needPayloads, needPtrs)
 							} else {
 								maxValid, aborted := t.coldIdxReadState()
 								resolved = applyColdCache{
@@ -969,6 +1007,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 									spillSeq:    spillSeqBefore,
 								}
 							}
+							resolved.underColdGate = true
 							if rErr == nil && !runNeeds.isEmpty() {
 								rErr = t.resolveAndHydrateApplyColdRunsUnderColdGateLocked(runNeeds, &resolved)
 							}
@@ -1005,7 +1044,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 					spillSeqBefore := t.coldSpillSeq.Load()
 					ownerSeqBefore := t.ptrOwnerSeq.Load()
 					runOwnerSeqBefore := runOwnerSeqCheck
-					needItems, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
+					needItems, needPayloads, needPtrs := t.collectApplyColdNeedsLocked(subMuts[resumeIdx:])
 					runNeeds := t.collectApplyColdRunNeedsLocked(subMuts[resumeIdx:])
 					if len(needItems) == 0 && len(needPtrs) == 0 && runNeeds.isEmpty() {
 						coldCache = applyColdCache{
@@ -1018,7 +1057,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 						var resolved applyColdCache
 						var rErr error
 						if len(needItems) > 0 || len(needPtrs) > 0 {
-							resolved, rErr = t.resolveApplyColdOffLock(needItems, needPtrs)
+							resolved, rErr = t.resolveApplyColdOffLock(needItems, needPayloads, needPtrs)
 						} else {
 							maxValid, aborted := t.coldIdxReadState()
 							resolved = applyColdCache{

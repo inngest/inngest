@@ -747,8 +747,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		muts = append(muts, unparkMut)
 	}
 
-	// Exact fixed OpClaim wire overhead (excluding e.EncodedLen which equals
-	// idLen(2)+id+ckLen(4)+ck+plLen(4)+pl, and optional ExpectedMutLSN(8)).
+	// Exact fixed lean OpClaim wire overhead (excluding optional ExpectedMutLSN(8)).
 	cidLen := min(len(req.ClientID), queue.MaxClientIDBytes)
 	baseClaimFixed := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
 		16 + 8 + 8 + 2 + 4 + 4 + 4
@@ -756,30 +755,26 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		baseClaimFixed += 8
 	}
 
-	claimed := make([]queue.ClaimedItem, 0, len(due))
+	type stagedClaimRef struct {
+		itemIDHash queue.ItemKey
+		leaseToken uint64
+	}
+	stagedClaims := make([]stagedClaimRef, 0, len(due))
+	clientIDBytes := []byte(req.ClientID)
 	for _, e := range due {
-		estLen := baseClaimFixed + int(e.EncodedLen)
+		estLen := baseClaimFixed
 		if e.mutLSN() != 0 {
 			estLen += 8
 		}
-		if len(claimed) > 0 && batchWire+estLen > maxBatchWire {
+		if len(stagedClaims) > 0 && batchWire+estLen > maxBatchWire {
 			break
 		}
-		idBytes, ckBytes, plBytes, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
-		if err != nil {
-			st.mu.Unlock()
-			return queue.ClaimBatchResp{}, err
-		}
 		tok := t.allocLeaseToken()
-		sysLat, sojLat := computeClaimLatency(nowMS, e.AtMS, lastUnparked)
 		candMut := Mutation{
 			Op:                  OpClaim,
 			Pointer:             req.Pointer,
 			GroupID:             e.GroupID,
 			ItemIDHash:          e.ItemIDHash,
-			ItemID:              idBytes,
-			ConstraintKeys:      ckBytes,
-			Payload:             plBytes,
 			AtMS:                e.AtMS,
 			EnqueueLSN:          e.EnqueueLSN,
 			ExpectedMutLSN:      e.mutLSN(),
@@ -791,42 +786,26 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			LeaseToken:          tok,
 			LeaseExpiresAt:      leaseExpMS,
 			OwnerID:             req.OwnerID,
-			ClientID:            []byte(req.ClientID),
+			ClientID:            clientIDBytes,
 			Provisional:         req.Provisional,
 			Sequential:          seqMode,
 			NowMS:               nowMS,
 		}
 		mLen := mutationWireLen(&candMut)
-		if len(claimed) > 0 && batchWire+mLen > maxBatchWire {
+		if len(stagedClaims) > 0 && batchWire+mLen > maxBatchWire {
 			break
 		}
 		batchWire += mLen
 		muts = append(muts, candMut)
-		claimed = append(claimed, queue.ClaimedItem{
-			Pointer:             req.Pointer,
-			ItemID:              idBytes,
-			ItemIDHash:          e.ItemIDHash,
-			GroupID:             e.GroupID,
-			AtMS:                e.AtMS,
-			EnqueueLSN:          e.EnqueueLSN,
-			Flags:               e.Flags,
-			ConstraintKeys:      ckBytes,
-			Payload:             plBytes,
-			LeaseToken:          tok,
-			LeaseExpiresAtMS:    leaseExpMS,
-			ClientID:            req.ClientID,
-			Provisional:         req.Provisional,
-			Attempt:             e.Attempt,
-			ScavengeCount:       e.ScavengeCount,
-			ProvisionalExpiries: e.ProvisionalExpiries,
-			SystemLatencyMS:     sysLat,
-			SojournLatencyMS:    sojLat,
+		stagedClaims = append(stagedClaims, stagedClaimRef{
+			itemIDHash: e.ItemIDHash,
+			leaseToken: tok,
 		})
 	}
 
 	// Release QueueStripe BEFORE encoding the WAL batch and buggify yield so
-	// large payload serialization and concurrent ParkBucket/ClaimBatch never
-	// keep st.mu locked unnecessarily.
+	// serialization and concurrent ParkBucket/ClaimBatch never keep st.mu locked
+	// unnecessarily.
 	st.mu.Unlock()
 
 	rec, err := t.prepareOverlayRec(muts, true)
@@ -841,8 +820,8 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		st.mu.Unlock()
 		return queue.ClaimBatchResp{}, err
 	}
-	for _, c := range claimed {
-		st.pendingClaims[c.ItemIDHash] = s.LSN
+	for _, c := range stagedClaims {
+		st.pendingClaims[c.itemIDHash] = s.LSN
 	}
 	if seqMode {
 		st.pendingSeqClaim[req.Pointer] = s.LSN
@@ -852,9 +831,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	finErr := t.log.Finish(ctx, s)
 	if finErr != nil {
 		st.mu.Lock()
-		for _, c := range claimed {
-			if pLSN, ok := st.pendingClaims[c.ItemIDHash]; ok && pLSN == s.LSN {
-				delete(st.pendingClaims, c.ItemIDHash)
+		for _, c := range stagedClaims {
+			if pLSN, ok := st.pendingClaims[c.itemIDHash]; ok && pLSN == s.LSN {
+				delete(st.pendingClaims, c.itemIDHash)
 			}
 		}
 		if seqMode {
@@ -878,10 +857,34 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	if out != nil {
 		liveClaimed = out.claimed
 	} else {
-		liveClaimed = claimed[:0]
-		for _, c := range claimed {
-			if _, ok := t.inProg.Validate(c.ItemIDHash, c.LeaseToken); ok {
-				liveClaimed = append(liveClaimed, c)
+		liveClaimed = make([]queue.ClaimedItem, 0, len(stagedClaims))
+		for _, c := range stagedClaims {
+			if ip, ok := t.inProg.Validate(c.itemIDHash, c.leaseToken); ok {
+				idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
+				if readErr != nil {
+					return queue.ClaimBatchResp{}, readErr
+				}
+				sysLat, sojLat := computeClaimLatency(nowMS, ip.AtMS, lastUnparked)
+				liveClaimed = append(liveClaimed, queue.ClaimedItem{
+					Pointer:             ip.Pointer,
+					ItemID:              idBytes,
+					ItemIDHash:          ip.ItemIDHash,
+					GroupID:             ip.GroupID,
+					AtMS:                ip.AtMS,
+					EnqueueLSN:          ip.EnqueueLSN,
+					Flags:               ip.Flags,
+					ConstraintKeys:      ckBytes,
+					Payload:             plBytes,
+					LeaseToken:          ip.LeaseToken,
+					LeaseExpiresAtMS:    ip.LeaseExpiresAtMS,
+					ClientID:            ip.clientIDString(),
+					Provisional:         ip.Provisional,
+					Attempt:             ip.Attempt,
+					ScavengeCount:       ip.ScavengeCount,
+					ProvisionalExpiries: ip.ProvisionalExpiries,
+					SystemLatencyMS:     sysLat,
+					SojournLatencyMS:    sojLat,
+				})
 			}
 		}
 	}
@@ -935,6 +938,148 @@ func (t *Table) ConfirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLea
 		Confirm:       true,
 		ClientID:      req.ClientID,
 	})
+}
+
+// ConfirmLeaseBatch transitions multiple provisional leases (Provisional: true -> false)
+// and extends their deadlines in a single WAL record, preserving input order in
+// resp.Results. Invalid, expired, missing, canceled, or duplicate items within
+// the batch fail per-item without aborting valid items; if no items are valid,
+// no WAL record is written.
+func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBatchReq) (queue.ConfirmLeaseBatchResp, error) {
+	if t.closed.Load() {
+		return queue.ConfirmLeaseBatchResp{}, queue.ErrClosed
+	}
+	n := len(req.Items)
+	if n == 0 {
+		return queue.ConfirmLeaseBatchResp{}, nil
+	}
+	if n > queue.MaxLeaseBatchItems {
+		return queue.ConfirmLeaseBatchResp{}, queue.ErrInvalidArg
+	}
+
+	type stagedConfirm struct {
+		inputIdx       int
+		leaseExpiresAt int64
+		itemIDHash     queue.ItemKey
+		leaseToken     uint64
+		clientID       string
+		curClientID    string
+	}
+
+	nowMS := t.stampedNowMS()
+	results := make([]queue.ConfirmLeaseItemResult, n)
+	muts := make([]Mutation, 0, n)
+	staged := make([]stagedConfirm, 0, n)
+	seen := make(map[queue.ItemKey]struct{}, n)
+	hasTombstones := t.tombstones.HasAny()
+
+	for i := range req.Items {
+		item := &req.Items[i]
+		if _, dup := seen[item.ItemIDHash]; dup {
+			results[i].Err = queue.ErrInvalidArg
+			continue
+		}
+		seen[item.ItemIDHash] = struct{}{}
+		if item.LeaseToken == 0 {
+			results[i].Err = queue.ErrInvalidArg
+			continue
+		}
+		cur, ok := t.inProg.Get(item.ItemIDHash)
+		if !ok {
+			if hasTombstones {
+				if _, itemCanceled := t.tombstones.IsItemCanceled(item.ItemIDHash); itemCanceled {
+					results[i].Err = queue.ErrCanceled
+					continue
+				}
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, item.ClientID)
+			results[i].Err = queue.ErrInvalidLease
+			continue
+		}
+		if cur.LeaseToken != item.LeaseToken {
+			cid := item.ClientID
+			if cid == "" {
+				cid = cur.clientIDString()
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			results[i].Err = queue.ErrInvalidLease
+			continue
+		}
+		if cur.Flags&queue.ItemFlagFinalize == 0 && hasTombstones {
+			gLSN, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
+			iLSN, ic := t.tombstones.IsItemCanceled(item.ItemIDHash)
+			if (gc && cur.EnqueueLSN <= gLSN) || (ic && cur.EnqueueLSN <= iLSN) {
+				results[i].Err = queue.ErrCanceled
+				continue
+			}
+		}
+
+		ttl := item.LeaseTTLMS
+		if ttl <= 0 {
+			ttl = t.defaultLeaseTTL
+		}
+		leaseExpiresAt := nowMS + ttl
+		muts = append(muts, Mutation{
+			Op:             OpExtendLease,
+			ItemIDHash:     item.ItemIDHash,
+			LeaseToken:     item.LeaseToken,
+			LeaseExpiresAt: leaseExpiresAt,
+			Confirm:        true,
+		})
+		staged = append(staged, stagedConfirm{
+			inputIdx:       i,
+			leaseExpiresAt: leaseExpiresAt,
+			itemIDHash:     item.ItemIDHash,
+			leaseToken:     item.LeaseToken,
+			clientID:       item.ClientID,
+			curClientID:    cur.clientIDString(),
+		})
+	}
+
+	if len(muts) == 0 {
+		return queue.ConfirmLeaseBatchResp{Results: results}, nil
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		return queue.ConfirmLeaseBatchResp{}, err
+	}
+	s, err := t.stagePreparedBypassLocked(rec)
+	if err != nil {
+		return queue.ConfirmLeaseBatchResp{}, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return queue.ConfirmLeaseBatchResp{}, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return queue.ConfirmLeaseBatchResp{}, out.err
+	}
+
+	for mutIdx, st := range staged {
+		var opErr error
+		if out != nil {
+			opErr = out.mutErrAt(len(muts), mutIdx)
+		} else if _, ok := t.inProg.Validate(st.itemIDHash, st.leaseToken); !ok {
+			opErr = queue.ErrInvalidLease
+		}
+		if opErr != nil {
+			if errors.Is(opErr, queue.ErrInvalidLease) {
+				cid := st.clientID
+				if cid == "" {
+					cid = st.curClientID
+				}
+				t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			}
+			results[st.inputIdx].Err = opErr
+			continue
+		}
+		results[st.inputIdx].LeaseExpiresAtMS = st.leaseExpiresAt
+	}
+	return queue.ConfirmLeaseBatchResp{Results: results}, nil
 }
 
 // ExtendLease extends (and optionally confirms) an active lease.
@@ -1002,15 +1147,20 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 	}
 	out := t.waitOverlayOutcome(s.LSN, rec)
 	t.releaseOverlayRec(rec)
-	if out != nil && out.err != nil {
-		if errors.Is(out.err, queue.ErrInvalidLease) {
-			cid := req.ClientID
-			if cid == "" {
-				cid = cur.clientIDString()
-			}
-			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+	if out != nil {
+		if out.err != nil {
+			return 0, out.err
 		}
-		return 0, out.err
+		if opErr := out.mutErrAt(1, 0); opErr != nil {
+			if errors.Is(opErr, queue.ErrInvalidLease) {
+				cid := req.ClientID
+				if cid == "" {
+					cid = cur.clientIDString()
+				}
+				t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			}
+			return 0, opErr
+		}
 	}
 	return leaseExpiresAt, nil
 }
@@ -1058,21 +1208,140 @@ func (t *Table) AckLease(ctx context.Context, req queue.AckLeaseReq) error {
 	}
 	out := t.waitOverlayOutcome(s.LSN, rec)
 	t.releaseOverlayRec(rec)
-	if out != nil && out.err != nil {
-		if errors.Is(out.err, queue.ErrInvalidLease) {
-			cid := req.ClientID
-			if cid == "" {
-				cid = cur.clientIDString()
-			}
-			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+	if out != nil {
+		if out.err != nil {
+			return out.err
 		}
-		return out.err
+		if opErr := out.mutErrAt(1, 0); opErr != nil {
+			if errors.Is(opErr, queue.ErrInvalidLease) {
+				cid := req.ClientID
+				if cid == "" {
+					cid = cur.clientIDString()
+				}
+				t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			}
+			return opErr
+		}
 	}
 	if out == nil || out.acked {
 		execMS := nowMS - cur.ClaimedAtMS
 		t.telemetry.RecordAck(nowMS, cur.Pointer, execMS)
 	}
 	return nil
+}
+
+// AckLeaseBatch permanently acknowledges and removes multiple active leases in
+// a single WAL record, preserving input order in resp.Results. Invalid,
+// expired, missing, or duplicate items within the batch fail per-item without
+// aborting valid items; if no items are valid, no WAL record is written.
+func (t *Table) AckLeaseBatch(ctx context.Context, req queue.AckLeaseBatchReq) (queue.AckLeaseBatchResp, error) {
+	if t.closed.Load() {
+		return queue.AckLeaseBatchResp{}, queue.ErrClosed
+	}
+	n := len(req.Items)
+	if n == 0 {
+		return queue.AckLeaseBatchResp{}, nil
+	}
+	if n > queue.MaxLeaseBatchItems {
+		return queue.AckLeaseBatchResp{}, queue.ErrInvalidArg
+	}
+
+	type stagedAck struct {
+		inputIdx    int
+		pointer     queue.PointerKey
+		claimedAtMS int64
+		clientID    string
+		curClientID string
+	}
+
+	nowMS := t.stampedNowMS()
+	results := make([]queue.AckLeaseItemResult, n)
+	muts := make([]Mutation, 0, n)
+	staged := make([]stagedAck, 0, n)
+	seen := make(map[queue.ItemKey]struct{}, n)
+
+	for i := range req.Items {
+		item := &req.Items[i]
+		if _, dup := seen[item.ItemIDHash]; dup {
+			results[i].Err = queue.ErrInvalidArg
+			continue
+		}
+		seen[item.ItemIDHash] = struct{}{}
+		if item.LeaseToken == 0 || item.IdempotencyTTLMS < 0 {
+			results[i].Err = queue.ErrInvalidArg
+			continue
+		}
+		cur, ok := t.inProg.Validate(item.ItemIDHash, item.LeaseToken)
+		if !ok {
+			cid := item.ClientID
+			if cid == "" {
+				if existing, exists := t.inProg.Get(item.ItemIDHash); exists {
+					cid = existing.clientIDString()
+				}
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			results[i].Err = queue.ErrInvalidLease
+			continue
+		}
+		muts = append(muts, Mutation{
+			Op:               OpAckLease,
+			ItemIDHash:       item.ItemIDHash,
+			LeaseToken:       item.LeaseToken,
+			NowMS:            nowMS,
+			IdempotencyTTLMS: item.IdempotencyTTLMS,
+		})
+		staged = append(staged, stagedAck{
+			inputIdx:    i,
+			pointer:     cur.Pointer,
+			claimedAtMS: cur.ClaimedAtMS,
+			clientID:    item.ClientID,
+			curClientID: cur.clientIDString(),
+		})
+	}
+
+	if len(muts) == 0 {
+		return queue.AckLeaseBatchResp{Results: results}, nil
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		return queue.AckLeaseBatchResp{}, err
+	}
+	s, err := t.stagePreparedBypassLocked(rec)
+	if err != nil {
+		return queue.AckLeaseBatchResp{}, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return queue.AckLeaseBatchResp{}, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return queue.AckLeaseBatchResp{}, out.err
+	}
+
+	for mutIdx, st := range staged {
+		var opErr error
+		if out != nil {
+			opErr = out.mutErrAt(len(muts), mutIdx)
+		}
+		if opErr != nil {
+			if errors.Is(opErr, queue.ErrInvalidLease) {
+				cid := st.clientID
+				if cid == "" {
+					cid = st.curClientID
+				}
+				t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			}
+			results[st.inputIdx].Err = opErr
+			continue
+		}
+		execMS := nowMS - st.claimedAtMS
+		t.telemetry.RecordAck(nowMS, st.pointer, execMS)
+	}
+	return queue.AckLeaseBatchResp{Results: results}, nil
 }
 
 // CommitLease atomically acknowledges req.Ack and enqueues all req.Next items

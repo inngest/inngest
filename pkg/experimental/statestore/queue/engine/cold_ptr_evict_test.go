@@ -1488,11 +1488,12 @@ func TestColdPtrEvict_MultiClaimReplayResumesAfterConcurrentSpill(t *testing.T) 
 
 	// Now resolve muts[3:] via coldGateMu + resolveApplyColdOffLock and finish at resumeIdx=3.
 	tbl.cmu.Lock()
-	needItems, needPtrs := tbl.collectApplyColdNeedsLocked(muts[3:])
+	needItems, needPayloads, needPtrs := tbl.collectApplyColdNeedsLocked(muts[3:])
 	tbl.cmu.Unlock()
 	require.Contains(t, needItems, resps[3].ItemIDHash)
+	require.Contains(t, needPayloads, resps[3].ItemIDHash)
 
-	resolved, err := tbl.resolveApplyColdOffLock(needItems, needPtrs)
+	resolved, err := tbl.resolveApplyColdOffLock(needItems, needPayloads, needPtrs)
 	require.NoError(t, err)
 	tbl.cmu.Lock()
 	out, finalIdx, err := tbl.applyRecordLockedFrom(claimLSN, muts, 3, out, true, nil, &resolved)

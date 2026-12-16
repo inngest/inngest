@@ -143,7 +143,8 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 			st.mu.Lock()
 			ps := st.ptrs[m.Pointer]
 			needColdAlloc := false
-			if (ps == nil || !ps.hw.HasID(m.ItemIDHash)) && !t.l0.Has(m.ItemIDHash) {
+			var allocItemID, allocCK, allocPayload []byte
+			if (ps == nil || (!ps.parked && !ps.hw.HasID(m.ItemIDHash))) && !t.l0.Has(m.ItemIDHash) {
 				cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
 				t.trackerMu.Lock()
 				alreadyTracked := t.tracker.HasItem(m.ItemIDHash)
@@ -161,9 +162,12 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 							(m.ExpectedMutLSN == 0 || itMutLSN == m.ExpectedMutLSN) &&
 							it.Item.AtMS <= cutoffMS {
 							needColdAlloc = true
+							allocItemID = it.Item.ItemID
+							allocCK = it.Item.ConstraintKeys
+							allocPayload = it.Item.Payload
 						}
 					} else {
-						ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
+						cv, ok := coldCache.lookupLiveItemView(t, m.ItemIDHash)
 						if coldCache != nil && (t.coldSpillSeq.Load() != coldCache.spillSeq || (ps == nil && t.ptrOwnerSeq.Load() != coldCache.ownerSeq)) {
 							st.mu.Unlock()
 							for _, pa := range preClaimHandles {
@@ -179,17 +183,33 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 						}
 						if ok &&
 							!evictedParked &&
-							ptr == m.Pointer &&
-							(m.ExpectedMutLSN == 0 || ent.MutLSN == m.ExpectedMutLSN) &&
-							ent.AtMS <= cutoffMS {
+							cv.ptr == m.Pointer &&
+							(m.ExpectedMutLSN == 0 || cv.entry.MutLSN == m.ExpectedMutLSN) &&
+							cv.entry.AtMS <= cutoffMS {
+							if !cv.hasPayload {
+								st.mu.Unlock()
+								for _, pa := range preClaimHandles {
+									_ = t.arena.Free(pa.handle)
+								}
+								if coldCache != nil && (!coldCache.underColdGate || t.coldSpillSeq.Load() != coldCache.spillSeq) {
+									return out, startIdx, errApplyColdCacheStale
+								}
+								if out != nil {
+									out.err = errColdClaimPayloadMissing
+								}
+								return out, startIdx, errColdClaimPayloadMissing
+							}
 							needColdAlloc = true
+							allocItemID = cv.itemID
+							allocCK = cv.constraintKeys
+							allocPayload = cv.payload
 						}
 					}
 				}
 			}
 			st.mu.Unlock()
 			if needColdAlloc {
-				h, encLen, err := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
+				h, encLen, err := t.applyAllocPackedItemLocked(allocItemID, allocCK, allocPayload)
 				if err != nil {
 					for _, pa := range preClaimHandles {
 						_ = t.arena.Free(pa.handle)
@@ -257,8 +277,8 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 				return out, i, err
 			}
 		case OpExtendLease:
-			if err := t.applyExtendLeaseLocked(lsn, m, out); err != nil {
-				return out, i, err
+			if opErr := t.applyExtendLeaseLocked(lsn, m); opErr != nil {
+				out.setMutErr(len(muts), i, opErr)
 			}
 		case OpAckLease:
 			acked, _, _, _, err := t.applyAckLeaseLocked(lsn, m, false, false)
@@ -273,8 +293,8 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 					out.acked = true
 					out.droppedCanceled++
 					out.scavenged++
-				} else if !isScavengeBatch && len(muts) == 1 {
-					out.err = queue.ErrInvalidLease
+				} else if !isScavengeBatch {
+					out.setMutErr(len(muts), i, queue.ErrInvalidLease)
 				}
 			}
 		case OpUnclaim:
@@ -1582,6 +1602,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 
 	oldDepth := ps.backlog()
 	toL0 := m.AtMS > m.NowMS+L0ImmediateHorizonMS
+	var prioChanged bool
 	if toL0 {
 		farFuture := m.AtMS > m.NowMS+L0MaxHorizonMS
 		added, _ := t.l0.Add(m.Pointer, entry, farFuture)
@@ -1609,7 +1630,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		})
 		t.trackerMu.Unlock()
 		if prioMut != nil {
-			t.applySetScopePriorityLocked(prioMut)
+			prioChanged = t.scopeCtrl.ApplySetPriority(prioMut.ScopeLevel, prioMut.ScopeID, prioMut.Pointer, prioMut.Priority, prioMut.PriorityVersion, prioMut.Explicit)
 		}
 	} else {
 		if !ps.hw.Insert(entry) {
@@ -1635,7 +1656,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		})
 		t.trackerMu.Unlock()
 		if prioMut != nil {
-			t.applySetScopePriorityLocked(prioMut)
+			prioChanged = t.scopeCtrl.ApplySetPriority(prioMut.ScopeLevel, prioMut.ScopeID, prioMut.Pointer, prioMut.Priority, prioMut.PriorityVersion, prioMut.Explicit)
 		}
 		t.updatePointerReadinessLocked(ps, &events)
 	}
@@ -1656,6 +1677,9 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	newDepth := ps.backlog()
 	st.mu.Unlock()
 
+	if prioChanged {
+		t.notifyScopePriorityChanged(prioMut.ScopeLevel, prioMut.ScopeID, prioMut.Pointer)
+	}
 	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
 	return nil

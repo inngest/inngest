@@ -284,6 +284,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				freePreAlloc()
 				return nil
 			}
+			var coldView applyColdItemView
 			if inTransit {
 				itMutLSN := coldItemMutLSN(&it.Item)
 				if it.Pointer != m.Pointer ||
@@ -295,7 +296,8 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return nil
 				}
 			} else {
-				ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
+				var ok bool
+				coldView, ok = coldCache.lookupLiveItemView(t, m.ItemIDHash)
 				if !ok {
 					if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
 						st.mu.Unlock()
@@ -306,9 +308,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					freePreAlloc()
 					return nil
 				}
-				if ptr != m.Pointer ||
-					(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
-					ent.AtMS > cutoffMS {
+				if coldView.ptr != m.Pointer ||
+					(m.ExpectedMutLSN != 0 && coldView.entry.MutLSN != m.ExpectedMutLSN) ||
+					coldView.entry.AtMS > cutoffMS {
 					st.mu.Unlock()
 					freePreAlloc()
 					return nil
@@ -341,8 +343,28 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			encLen := preAllocLen
 			preAllocHandle = InvalidArenaHandle
 			if h == InvalidArenaHandle {
+				var allocItemID, allocCK, allocPayload []byte
+				if inTransit {
+					allocItemID = it.Item.ItemID
+					allocCK = it.Item.ConstraintKeys
+					allocPayload = it.Item.Payload
+				} else {
+					if !coldView.hasPayload {
+						st.mu.Unlock()
+						if coldCache != nil && (!coldCache.underColdGate || t.coldSpillSeq.Load() != coldCache.spillSeq) {
+							return errApplyColdCacheStale
+						}
+						if out != nil {
+							out.err = errColdClaimPayloadMissing
+						}
+						return errColdClaimPayloadMissing
+					}
+					allocItemID = coldView.itemID
+					allocCK = coldView.constraintKeys
+					allocPayload = coldView.payload
+				}
 				var err error
-				h, encLen, err = t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
+				h, encLen, err = t.applyAllocPackedItemLocked(allocItemID, allocCK, allocPayload)
 				if err != nil {
 					st.mu.Unlock()
 					if errors.Is(err, errArenaOutOfMemory) {
@@ -514,9 +536,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	if out != nil {
 		idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
 		if readErr != nil {
-			idBytes = cloneBytes(m.ItemID)
-			ckBytes = cloneBytes(m.ConstraintKeys)
-			plBytes = cloneBytes(m.Payload)
+			st.mu.Unlock()
+			out.err = readErr
+			return readErr
 		}
 		sysLat, sojLat := computeClaimLatency(m.NowMS, entry.AtMS, ps.lastUnparkedAtMS)
 		out.claimed = append(out.claimed, queue.ClaimedItem{
@@ -550,7 +572,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	return nil
 }
 
-func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
+func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation) error {
 	var cur InProgEntry
 	var hasCur bool
 	var curMatched bool
@@ -560,16 +582,12 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		curMatched = e.LeaseToken == m.LeaseToken
 	})
 	if !hasCur || !curMatched {
-		if out != nil {
-			if !hasCur && t.tombstones.HasAny() {
-				if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
-					out.err = queue.ErrCanceled
-					return nil
-				}
+		if !hasCur && t.tombstones.HasAny() {
+			if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
+				return queue.ErrCanceled
 			}
-			out.err = queue.ErrInvalidLease
 		}
-		return nil
+		return queue.ErrInvalidLease
 	}
 
 	needFinalizeOptIn := m.Confirm &&
@@ -622,17 +640,12 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		}
 		return nil
 	}
-	if out == nil {
-		return nil
-	}
 	if !found && t.tombstones.HasAny() {
 		if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
-			out.err = queue.ErrCanceled
-			return nil
+			return queue.ErrCanceled
 		}
 	}
-	out.err = queue.ErrInvalidLease
-	return nil
+	return queue.ErrInvalidLease
 }
 
 func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, queue.PointerKey, ArenaHandle, uint32, error) {

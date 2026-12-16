@@ -90,3 +90,110 @@ func TestCodec_OpRequeueWireFormat(t *testing.T) {
 		t.Fatal("DecodeMutations accepted unknown OpRequeue flag bit")
 	}
 }
+
+// TestCodec_OpClaimLeanWireFormat verifies that OpClaim unconditionally omits
+// ItemID, ConstraintKeys, and Payload from its WAL wire format while retaining
+// the 46-byte fixed metadata tail and optional ExpectedMutLSN / LookaheadMS.
+func TestCodec_OpClaimLeanWireFormat(t *testing.T) {
+	ptr := makePtr(3, 5, 12345)
+	bigPayload := bytes.Repeat([]byte("P"), 32<<10)
+	bigCK := bytes.Repeat([]byte("K"), 512)
+	cid := []byte("worker-client-42")
+	gid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	owner := [16]byte{0xAA, 0xBB, 0xCC}
+
+	full := Mutation{
+		Op:                  OpClaim,
+		Pointer:             ptr,
+		ItemIDHash:          coldqueue.ItemKeyFromUint64(0xCAFEBABE),
+		LeaseToken:          9999,
+		LeaseExpiresAt:      1_700_000_030_000,
+		OwnerID:             owner,
+		NowMS:               1_700_000_000_000,
+		Provisional:         true,
+		Sequential:          true,
+		ClientID:            cid,
+		GroupID:             gid,
+		AtMS:                1_699_999_999_000,
+		EnqueueLSN:          77,
+		Flags:               0x0013,
+		Attempt:             4,
+		ScavengeCount:       2,
+		ProvisionalExpiries: 1,
+		ExpectedMutLSN:      88,
+		LookaheadMS:         5000,
+		// Populated on input to prove the encoder unconditionally omits them.
+		ItemID:         []byte("should-not-be-on-wire"),
+		ConstraintKeys: bigCK,
+		Payload:        bigPayload,
+	}
+
+	enc := AppendMutation(nil, &full)
+	wantFixed := 1 + 84 + 16 + 8 + 8 + 16 + 8 + 1 + 1 + len(cid) + 46 + 8 + 8
+	if len(enc) != wantFixed {
+		t.Fatalf("lean OpClaim encoded len=%d, want %d (must not include 32 KiB payload)", len(enc), wantFixed)
+	}
+	if mutationWireLen(&full) != len(enc) {
+		t.Fatalf("mutationWireLen=%d != encoded len=%d", mutationWireLen(&full), len(enc))
+	}
+
+	dec, err := DecodeMutations(nil, enc)
+	if err != nil {
+		t.Fatalf("DecodeMutations(lean OpClaim): %v", err)
+	}
+	if len(dec) != 1 {
+		t.Fatalf("got %d mutations, want 1", len(dec))
+	}
+	m := dec[0]
+	if m.Op != OpClaim || m.Pointer != ptr || m.ItemIDHash != full.ItemIDHash ||
+		m.LeaseToken != full.LeaseToken || m.LeaseExpiresAt != full.LeaseExpiresAt ||
+		m.OwnerID != owner || m.NowMS != full.NowMS ||
+		!m.Provisional || !m.Sequential || !bytes.Equal(m.ClientID, cid) ||
+		m.GroupID != gid || m.AtMS != full.AtMS || m.EnqueueLSN != full.EnqueueLSN ||
+		m.Flags != full.Flags || m.Attempt != full.Attempt ||
+		m.ScavengeCount != full.ScavengeCount || m.ProvisionalExpiries != full.ProvisionalExpiries ||
+		m.ExpectedMutLSN != full.ExpectedMutLSN || m.LookaheadMS != full.LookaheadMS {
+		t.Fatalf("decoded lean OpClaim field mismatch:\ngot =%+v\nwant=%+v", m, full)
+	}
+	if m.ItemID != nil || m.ConstraintKeys != nil || m.Payload != nil {
+		t.Fatalf("decoded lean OpClaim must have nil ItemID/ConstraintKeys/Payload, got id=%d ck=%d pl=%d",
+			len(m.ItemID), len(m.ConstraintKeys), len(m.Payload))
+	}
+
+	// Minimal OpClaim without ClientID, ExpectedMutLSN, or LookaheadMS: 189 B.
+	minimal := full
+	minimal.ClientID = nil
+	minimal.ExpectedMutLSN = 0
+	minimal.LookaheadMS = 0
+	encMin := AppendMutation(nil, &minimal)
+	if len(encMin) != 189 || mutationWireLen(&minimal) != 189 {
+		t.Fatalf("minimal lean OpClaim len=%d wireLen=%d, want 189", len(encMin), mutationWireLen(&minimal))
+	}
+	decMin, err := DecodeMutations(nil, encMin)
+	if err != nil || len(decMin) != 1 || decMin[0].ExpectedMutLSN != 0 || decMin[0].LookaheadMS != 0 || len(decMin[0].ClientID) != 0 {
+		t.Fatalf("minimal lean OpClaim decode failed: dec=%+v err=%v", decMin, err)
+	}
+
+	// Truncation must fail cleanly.
+	for cut := 1; cut < len(enc); cut++ {
+		if _, err := DecodeMutations(nil, enc[:cut]); err == nil {
+			t.Fatalf("DecodeMutations accepted truncated lean OpClaim of len %d/%d", cut, len(enc))
+		}
+	}
+
+	// Zero LeaseToken must fail.
+	badTok := append([]byte(nil), encMin...)
+	for i := 1 + 84 + 16; i < 1+84+16+8; i++ {
+		badTok[i] = 0
+	}
+	if _, err := DecodeMutations(nil, badTok); err == nil {
+		t.Fatal("DecodeMutations accepted zero LeaseToken in OpClaim")
+	}
+
+	// Unknown flag bit must fail.
+	badBits := append([]byte(nil), encMin...)
+	badBits[1+84+16+8+8+16+8] |= 0x80
+	if _, err := DecodeMutations(nil, badBits); err == nil {
+		t.Fatal("DecodeMutations accepted unknown OpClaim flag bit")
+	}
+}

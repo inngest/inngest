@@ -461,6 +461,29 @@ type ColdInspectionStore interface {
 	) (ahead int64, exact bool, found bool, err error)
 }
 
+// ReadItemReq describes one point lookup inside ColdBatchReadStore.ReadItemsBatch.
+type ReadItemReq struct {
+	Ptr        PointerHash
+	ItemIDHash ItemKey
+	EnqueueLSN uint64
+	MutLSN     uint64
+	AtMS       int64
+	Hint       ColdLocHint
+}
+
+// ReadItemResult is the per-request result returned by ColdBatchReadStore.ReadItemsBatch.
+type ReadItemResult struct {
+	Item  ColdItem
+	Found bool
+}
+
+// ColdBatchReadStore is an optional extension interface implemented by
+// ODirectFIFOWheelStore that coalesces multiple cold item lookups targeting
+// the same physical block/slot or FIFO pointer into minimal O_DIRECT reads.
+type ColdBatchReadStore interface {
+	ReadItemsBatch(ctx context.Context, vshard VShardID, reqs []ReadItemReq) ([]ReadItemResult, error)
+}
+
 // ColdWheelInspectionStore is an optional extension interface implemented by
 // ODirectFIFOWheelStore for non-destructive timing-wheel inspection.
 type ColdWheelInspectionStore interface {

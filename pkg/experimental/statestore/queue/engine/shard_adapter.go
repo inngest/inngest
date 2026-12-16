@@ -1102,6 +1102,16 @@ func (o *adapterTableObserver) NotifyExternalReady() {
 	}
 }
 
+func (o *adapterTableObserver) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey) {
+	if o.active() {
+		if n, ok := o.obs.(readyPriorityNotifier); ok {
+			n.OnScopePriorityChanged(level, scopeID, ptr)
+		}
+	}
+}
+
+var _ readyPriorityNotifier = (*adapterTableObserver)(nil)
+
 type adapterTableEventObserver struct {
 	adapterTableObserver
 	ev queue.ReadyEventObserver

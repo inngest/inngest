@@ -3927,8 +3927,8 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 				})
 			}
 
-			hub.SetPriorityResolver(t.ResolvePriority)
 			hub.SyncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, coldNextWakeMS, nextConfirmWake)
+			hub.SetPriorityResolver(t.ResolvePriority)
 		} else {
 			var events []queue.ReadyEvent
 			if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
@@ -3967,8 +3967,8 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 				out, hotIdx := t.collectDRAMReadyAndDeltas()
 				events = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
 			}
-			hub.SetPriorityResolver(t.ResolvePriority)
 			hub.SyncReady(events)
+			hub.SetPriorityResolver(t.ResolvePriority)
 		}
 	}
 	t.cmu.Unlock()

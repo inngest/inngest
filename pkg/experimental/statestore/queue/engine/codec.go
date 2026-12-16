@@ -84,11 +84,10 @@ func mutationWireLen(m *Mutation) int {
 	case OpClaim:
 		// op(1) + ptr(84) + itemHash(16) + leaseToken(8) + leaseExp(8) + owner(16) + nowMS(8) + bits(1) + clientIDLen(1) + clientID
 		// + groupID(16) + atMS(8) + enqLSN(8) + flags(2) + attempt(4) + scavCount(4) + provExp(4)
-		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl
 		// + [expectedMutLSN(8) if ExpectedMutLSN != 0] + [lookaheadMS(8) if LookaheadMS != 0]
 		cidLen := min(len(m.ClientID), queue.MaxClientIDBytes)
 		n := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
-			16 + 8 + 8 + 2 + 4 + 4 + 4 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
+			16 + 8 + 8 + 2 + 4 + 4 + 4
 		if m.ExpectedMutLSN != 0 {
 			n += 8
 		}
@@ -292,12 +291,6 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
 		dst = binary.LittleEndian.AppendUint32(dst, m.ScavengeCount)
 		dst = binary.LittleEndian.AppendUint32(dst, m.ProvisionalExpiries)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.ItemID)))
-		dst = append(dst, m.ItemID...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.ConstraintKeys)))
-		dst = append(dst, m.ConstraintKeys...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
-		dst = append(dst, m.Payload...)
 		if m.ExpectedMutLSN != 0 {
 			dst = binary.LittleEndian.AppendUint64(dst, m.ExpectedMutLSN)
 		}
@@ -690,7 +683,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 			m.ClientID = p[off : off+cidLen : off+cidLen]
 			off += cidLen
 		}
-		const tailFixed = 16 + 8 + 8 + 2 + 4 + 4 + 4 + 2
+		const tailFixed = 16 + 8 + 8 + 2 + 4 + 4 + 4
 		if len(p)-off < tailFixed {
 			return 0, false
 		}
@@ -708,33 +701,6 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 4
 		m.ProvisionalExpiries = binary.LittleEndian.Uint32(p[off:])
 		off += 4
-		idLen := int(binary.LittleEndian.Uint16(p[off:]))
-		off += 2
-		if idLen > queue.MaxItemIDBytes || len(p)-off < idLen+4 {
-			return 0, false
-		}
-		if idLen > 0 {
-			m.ItemID = p[off : off+idLen : off+idLen]
-			off += idLen
-		}
-		ckLen := int(binary.LittleEndian.Uint32(p[off:]))
-		off += 4
-		if ckLen > queue.MaxConstraintKeysBytes || len(p)-off < ckLen+4 {
-			return 0, false
-		}
-		if ckLen > 0 {
-			m.ConstraintKeys = p[off : off+ckLen : off+ckLen]
-			off += ckLen
-		}
-		plLen := int(binary.LittleEndian.Uint32(p[off:]))
-		off += 4
-		if plLen > queue.MaxItemPayloadBytes || len(p)-off < plLen {
-			return 0, false
-		}
-		if plLen > 0 {
-			m.Payload = p[off : off+plLen : off+plLen]
-			off += plLen
-		}
 		if hasExpectedMutLSN {
 			if len(p)-off < 8 {
 				return 0, false
