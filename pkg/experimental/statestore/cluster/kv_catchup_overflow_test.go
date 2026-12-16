@@ -1352,6 +1352,7 @@ func TestIdemPebbleCatchupLiveOverflowDuringColdCopyPrewarmsAndConverges(t *test
 	unblockLive := func() { releaseOnce.Do(func() { close(releaseLive) }) }
 	defer unblockLive()
 
+	var pIdem *IdemStore
 	pIdem, pRep := openIdemNode("n1", "n1:9000", 9101,
 		func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error) {
 			switch msgID {
@@ -1368,6 +1369,15 @@ func TestIdemPebbleCatchupLiveOverflowDuringColdCopyPrewarmsAndConverges(t *test
 					mu.Unlock()
 					if req.SkipLiveStream {
 						prewarmSeen.Add(1)
+						// finish compaction before the prewarm snapshot.  if
+						// pebble replaces both SSTs between snapshots, the
+						// follower has no file to reuse.
+						if err := pIdem.FileSnapshotStore().FlushForSnapshot(ctx, pIdem.CommittedLSN(), 0); err != nil {
+							return 0, nil, err
+						}
+						if err := pIdem.pebble.db.Compact(ctx, nil, []byte{0xff}, false); err != nil {
+							return 0, nil, err
+						}
 					}
 					respID, respPayload, nextErr := next()
 					if nextErr == nil && respID == MsgCatchupStartResp {

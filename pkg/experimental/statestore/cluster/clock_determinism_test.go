@@ -491,7 +491,15 @@ func TestClockDeterminismNodeKVSweepTick(t *testing.T) {
 			61: {shardID: 61, kind: ShardKindKV, kv: kvShard, replica: rep},
 		},
 	}
-	nodeFrozen.sweepMountedKVShards(ctx, map[uint32][]byte{61: nil}, map[uint32]bool{61: true})
+	cursors := map[uint32][]byte{61: nil}
+	initialized := map[uint32]bool{61: true}
+	rep.Replicator().SetCatchupSessionPacing(42, "n2", time.Millisecond)
+	nodeFrozen.sweepMountedKVShards(ctx, cursors, initialized)
+	require.Zero(t, nodeFrozen.KVMetrics().SweepPasses)
+	require.Nil(t, cursors[61])
+	require.True(t, initialized[61])
+	rep.Replicator().ClearCatchupSessionPacing(42)
+	nodeFrozen.sweepMountedKVShards(ctx, cursors, initialized)
 	mFrozen := nodeFrozen.KVMetrics()
 	require.Equal(t, uint64(maxAdaptiveSweepPasses), mFrozen.SweepPasses, "frozen SimClock must execute all adaptive sweep passes")
 

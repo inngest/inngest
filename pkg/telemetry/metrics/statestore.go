@@ -642,18 +642,38 @@ func PrepareStatestoreCatchupTransferDuration(ctx context.Context, opts Histogra
 	return PrepareHistogram(ctx, statestoreCatchupTransferDurationOpt(opts))
 }
 
+func GaugeStatestoreCatchupPacingReservationHorizon(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "catchup_pacing_reservation_horizon", "Maximum time to the next reserved write slot across paced shards in microseconds", "us", opts)
+}
+
+func GaugeStatestoreCatchupPacingInterval(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "catchup_pacing_interval", "Maximum effective write pacing interval across shards in microseconds", "us", opts)
+}
+
+func GaugeStatestoreCatchupPacingMinInterval(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "catchup_pacing_min_interval", "Maximum pacing floor across active catchup sessions in microseconds", "us", opts)
+}
+
 func GaugeStatestoreCatchupPacingActiveShards(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "catchup_pacing_active_shards", "Shards currently executing paced catchup transfers on this node", "", opts)
 }
 
+func IncrStatestoreCatchupPacingReservationsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_pacing_reservations_total", "Primary write reservations during catchup including immediate slots", "", opts)
+}
+
+func IncrStatestoreCatchupPacingSaturatedCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_pacing_saturated_total", "Reservations that would extend the next slot past the catchup wait limit", "", opts)
+}
+
 func IncrStatestoreCatchupPacingWaitsCounter(ctx context.Context, n int64, opts CounterOpt) {
-	statestoreCounter(ctx, n, "catchup_pacing_waits_total", "Catchup pacing waits incurred while acquiring catchup concurrency slots or I/O tokens, tagged by reason", "", opts)
+	statestoreCounter(ctx, n, "catchup_pacing_waits_total", "Primary writes that waited after commit during catchup", "", opts)
 }
 
 func statestoreCatchupPacingWaitDurationOpt(opts HistogramOpt) HistogramOpt {
 	return statestoreHistogramOpt(
 		"catchup_pacing_wait_duration",
-		"Duration of catchup pacing waits in milliseconds, tagged by reason",
+		"Measured post-commit pacing waits in milliseconds",
 		"ms",
 		StatestoreMaintenanceDurationBoundaries,
 		opts,

@@ -292,24 +292,24 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	}
 
 	qCfg := QueueShardConfig{
-		ShardID:                          sr.ShardID,
-		VShard:                           coldqueue.VShardID(sr.ShardID),
-		Clock:                            n.clock,
-		WALCoord:                         n.walCoord,
-		WAL:                              w,
-		Logger:                           n.logger,
-		DirtySet:                         &n.runtimeDirty,
-		ColdStore:                        coldStore,
-		ColdIndex:                        coldIdx,
-		StartFenced:                      true,
-		CommitTracking:                   true,
-		DeferApply:                       true,
-		LeaseTokenPrefix:                 stqueue.LeaseTokenPrefixForShard(sr.ShardID),
-		OnOverlayPressure:                n.signalCommitPersist,
-		OverlayBytes:                     n.cfg.QueueOverlayBytes,
-		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
-		ArenaMaxBytes:                    max(int64(0), n.cfg.QueueArenaMaxBytes),
-		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
+		ShardID:              sr.ShardID,
+		VShard:               coldqueue.VShardID(sr.ShardID),
+		Clock:                n.clock,
+		WALCoord:             n.walCoord,
+		WAL:                  w,
+		Logger:               n.logger,
+		DirtySet:             &n.runtimeDirty,
+		ColdStore:            coldStore,
+		ColdIndex:            coldIdx,
+		StartFenced:          true,
+		CommitTracking:       true,
+		DeferApply:           true,
+		LeaseTokenPrefix:     stqueue.LeaseTokenPrefixForShard(sr.ShardID),
+		OnOverlayPressure:    n.signalCommitPersist,
+		OverlayBytes:         n.cfg.QueueOverlayBytes,
+		OverlayPressureBytes: n.cfg.QueueOverlayPressureBytes,
+		ArenaMaxBytes:        max(int64(0), n.cfg.QueueArenaMaxBytes),
+		FinalizePoolMaxBytes: n.cfg.QueueFinalizePoolMaxBytes,
 		// Cluster queue shards always mount a backing ColdStore and ColdIndex,
 		// so allow adaptive K_hot to shrink to 0 under DRAM pressure and evict
 		// idle ready pointers instead of pinning DefaultMinKHot items each.
@@ -613,7 +613,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			defer cancel()
 			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
 			hadErr := false
-			err := ms.queue.WithTable(func(tbl *queueengine.Table) error {
+			err := ms.queue.withMutation(shardCtx, func(shardCtx context.Context, tbl *queueengine.Table) error {
 				if tbl.HasMaterializablePendingFinalizes() {
 					if _, mErr := tbl.MaterializePendingFinalizes(256); mErr != nil && !isIgnorableQueueLoopErr(mErr) {
 						hadErr = true
@@ -898,6 +898,12 @@ func queueDecodeErrOutcome(err error) clientRPCOutcome {
 	}
 }
 
+func (s *QueueShard) withMutation(ctx context.Context, fn func(context.Context, *queueengine.Table) error) error {
+	ctx, finish := engine.WithDeferredPostCommitWait(ctx)
+	defer finish()
+	return s.WithTable(func(tbl *queueengine.Table) error { return fn(ctx, tbl) })
+}
+
 func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	var zero16 [16]byte
 	switch msgID {
@@ -920,7 +926,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		var res stqueue.EnqueueResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.Enqueue(ctx, req.Req)
 			return opErr
@@ -954,7 +960,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		var res stqueue.ClaimBatchResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.ClaimBatch(ctx, req.Req)
 			return opErr
@@ -998,7 +1004,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		var expMS int64
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			expMS, opErr = qTbl.ConfirmLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -1026,7 +1032,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		var expMS int64
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			expMS, opErr = qTbl.ExtendLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -1053,7 +1059,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.AckLease(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1092,7 +1098,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 				return msgID, b, out, encErr
 			}
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.Requeue(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1120,7 +1126,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.UnclaimAndPark(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1170,7 +1176,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			cwReq.ShardID = req.Header.ShardID
 		}
 
-		res, err := queueengine.RunClaimWork(ctx, queueengine.ClaimWorkDeps{
+		claimCtx, finish := engine.WithDeferredPostCommitWait(ctx)
+		defer finish()
+		res, err := queueengine.RunClaimWork(claimCtx, queueengine.ClaimWorkDeps{
 			Clock:                             n.clock,
 			Hub:                               ms.queue.ReadyHub(),
 			WithTable:                         ms.queue.WithTable,
@@ -1218,6 +1226,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		return msgID, b, out, encErr
 
 	case MsgQueueClaimWorkNode:
+		ctx, finish := engine.WithDeferredPostCommitWait(ctx)
+		defer finish()
 		return n.handleQueueClaimWorkNode(ctx, msgID, payload)
 
 	case MsgQueueCommitLease:
@@ -1252,7 +1262,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		var results []stqueue.EnqueueResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			results, opErr = qTbl.CommitLease(ctx, req.Req)
 			return opErr
@@ -1291,7 +1301,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.CancelItem(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1317,7 +1327,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.CancelPointer(ctx, req.Pointer)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1344,7 +1354,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.CancelGroup(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1371,7 +1381,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.BulkCancel(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1397,7 +1407,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.ParkBucket(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1432,7 +1442,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.WakeGroup(ctx, req.Req)
 		})
 		if err == nil {
@@ -1458,7 +1468,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		var res stqueue.ScavengeResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.Scavenge(ctx, req.Req)
 			return opErr
@@ -1770,7 +1780,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.SetScopePriority(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1797,7 +1807,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.PauseScope(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1824,7 +1834,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.UnpauseScope(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -2099,7 +2109,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.MutateItemByID(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -2168,7 +2178,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			prevGID  [16]byte
 			released bool
 		)
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var rErr error
 			prevGID, released, rErr = qTbl.ReleaseSingleton(ctx, req.Req)
 			return rErr
@@ -2280,7 +2290,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		var res stqueue.ConfirmLeaseBatchResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.ConfirmLeaseBatch(ctx, req.Req)
 			return opErr
@@ -2348,7 +2358,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		var res stqueue.AckLeaseBatchResp
-		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.AckLeaseBatch(ctx, req.Req)
 			return opErr

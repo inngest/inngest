@@ -1051,3 +1051,58 @@ func TestSnapshotAbortDuringPinReleasesSnapshotAndWALPin(t *testing.T) {
 		})
 	}
 }
+
+func TestIdemStalledSnapshotReleasesWALDespiteLiveAcks(t *testing.T) {
+	clk := sim.NewSimClock(time.Time{})
+	f := snapMatrixFactory{id: snapFactoryIdemPebble, shardKind: ShardKindIdem, hasFile: true}
+	cl := newMatrixPrimaryCluster(t, f, clk, 61023)
+	n, r := cl.primaryNode, cl.primaryRep
+	ctx := t.Context()
+	require.NoError(t, n.write(ctx, 0))
+	cl.mt.Register(cl.followerAddr, func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID != MsgCatchupLiveBatch {
+			return 0, nil, ErrPeerUnavailable
+		}
+		batch, err := DecodeCatchupLiveBatch(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		clk.Advance(time.Millisecond)
+		return MsgCatchupLiveAck, EncodeCatchupLiveAck(CatchupLiveAckMsg{
+			OK: true, ShardID: batch.ShardID, SessionID: batch.SessionID, LastLSN: batch.Records[len(batch.Records)-1].LSN,
+		}), nil
+	})
+	start := r.HandleCatchupStart(ctx, CatchupStartReqMsg{
+		ShardID: cl.shardID, Term: r.CurrentTerm(), FollowerID: cl.followerID, FollowerAddr: cl.followerAddr, NeedsFullSnapshot: true,
+	})
+	require.True(t, start.OK, start.ErrMsg)
+	require.NotEmpty(t, start.ColdBlocks)
+	r.catchupMu.Lock()
+	sess := r.catchupSessions[start.SessionID]
+	r.catchupMu.Unlock()
+	require.NotNil(t, sess)
+	clk.Advance(defaultCatchupStallTimeout / 2)
+	require.NoError(t, n.write(ctx, 1))
+	require.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.lastLiveInterval > 0
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, n.flushAndCheckpoint(ctx))
+	require.NoError(t, n.wal.SealActiveSegment())
+	require.NoError(t, n.write(ctx, 2))
+	_, err := snapshotTestReclaimWAL(t, n)
+	require.NoError(t, err)
+	blocker := n.wal.Stats().ReclaimBlockedBy
+	require.Equal(t, "floor", blocker.Reason)
+	require.Equal(t, cl.shardID, blocker.ShardID)
+	require.Equal(t, start.SnapLSN+1, blocker.SafeLSN)
+	clk.Advance(defaultCatchupStallTimeout / 2)
+	require.Eventually(t, func() bool {
+		return r.ActiveCatchupSessions() == 0 && n.idemSt.Runtime().MinActivePinLSN() == 0
+	}, 5*time.Second, time.Millisecond)
+	reclaimed, err := snapshotTestReclaimWAL(t, n)
+	require.NoError(t, err)
+	require.Positive(t, reclaimed)
+	require.Empty(t, n.wal.Stats().ReclaimBlockedBy)
+}

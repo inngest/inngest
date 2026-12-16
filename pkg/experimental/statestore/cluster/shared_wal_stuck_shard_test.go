@@ -2660,10 +2660,10 @@ func TestNodeStuckFenceDefaults(t *testing.T) {
 	freeBefore, _ := diskSpaceForPath(walDir)
 	got := dirNode.stuckFenceByteCap()
 	freeAfter, _ := diskSpaceForPath(walDir)
-	lo := max(int64(min(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes)
-	hi := max(int64(max(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes)
-	require.GreaterOrEqual(t, got, lo, "byte trigger must be the larger of 10%% of the WAL disk free space and 2 GiB")
-	require.LessOrEqual(t, got, hi, "byte trigger must be the larger of 10%% of the WAL disk free space and 2 GiB")
+	lo := min(max(int64(min(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
+	hi := min(max(int64(max(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
+	require.GreaterOrEqual(t, got, lo, "byte trigger must clamp 10%% of the WAL disk free space to [2 GiB, 16 GiB]")
+	require.LessOrEqual(t, got, hi, "byte trigger must clamp 10%% of the WAL disk free space to [2 GiB, 16 GiB]")
 }
 
 // TestNodeSharedWALInSyncByteTriggerWaitsForMinFence checks that a fenced

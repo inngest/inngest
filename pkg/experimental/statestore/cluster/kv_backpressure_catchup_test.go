@@ -13,6 +13,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -1069,4 +1072,230 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		require.NoError(t, err, "missing live key %s", name)
 		require.True(t, bytes.Equal(want, got), "live key %s mismatch", name)
 	}
+}
+
+func TestKVMutationReleasesTableBeforePacing(t *testing.T) {
+	s, _ := openBackpressureKVShard(t, 91, sys.NewRealClock(), 1<<20, false, false, nil)
+	s.Unfence(1)
+	waiting := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(resume) }) }
+	defer release()
+	s.SetReplicationHook(runRecordHookFunc(func(ctx context.Context, _ wal.Record) error {
+		if !engine.DeferPostCommitWait(ctx, func() {
+			close(waiting)
+			<-resume
+		}) {
+			return errors.New("missing deferred wait")
+		}
+		return nil
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.withMutation(ctx, func(ctx context.Context, tbl *kvengine.Table) error {
+			_, err := tbl.Set(ctx, kvstore.SetReq{Key: makeKVTestKey("pace", "key"), Value: []byte("value")})
+			return err
+		})
+	}()
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("mutation returned before pacing, err = %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("mutation never started pacing")
+	}
+	require.Zero(t, s.Table().OverlayBytes())
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("pacing blocked Close")
+	}
+	cancel()
+	release()
+	require.NoError(t, <-done)
+}
+
+func TestWithDeferredPostCommitWaitSafety(t *testing.T) {
+	// WithDeferredPostCommitWait(nil) must not panic and must produce a usable context.
+	ctx, finish := engine.WithDeferredPostCommitWait(nil) //nolint:staticcheck // intentionally testing nil-ctx safety
+	require.NotNil(t, ctx)
+
+	// Nil callbacks and nil contexts must be rejected cleanly.
+	require.False(t, engine.DeferPostCommitWait(ctx, nil))
+	require.False(t, engine.DeferPostCommitWaitContext(ctx, nil))
+	require.False(t, engine.DeferPostCommitWait(nil, func() {}))                       //nolint:staticcheck // intentionally testing nil-ctx safety
+	require.False(t, engine.DeferPostCommitWaitContext(nil, func(context.Context) {})) //nolint:staticcheck // intentionally testing nil-ctx safety
+
+	var (
+		plainCalls atomic.Int32
+		ctxCalls   atomic.Int32
+		ctxErr     atomic.Pointer[error]
+	)
+	require.True(t, engine.DeferPostCommitWait(ctx, func() {
+		plainCalls.Add(1)
+	}))
+	require.True(t, engine.DeferPostCommitWaitContext(ctx, func(waitCtx context.Context) {
+		ctxCalls.Add(1)
+		if waitCtx == nil {
+			err := errors.New("nil waitCtx")
+			ctxErr.Store(&err)
+			return
+		}
+		if err := waitCtx.Err(); err != nil {
+			ctxErr.Store(&err)
+		}
+	}))
+	require.Zero(t, plainCalls.Load())
+	require.Zero(t, ctxCalls.Load())
+
+	// Calling finish() twice must run deferred waits exactly once.
+	finish()
+	finish()
+	require.Equal(t, int32(1), plainCalls.Load())
+	require.Equal(t, int32(1), ctxCalls.Load())
+	require.Nil(t, ctxErr.Load())
+
+	// Deferring after finish() must return false and must not invoke the callback.
+	require.False(t, engine.DeferPostCommitWait(ctx, func() {
+		t.Fatal("late DeferPostCommitWait callback must not run")
+	}))
+	require.False(t, engine.DeferPostCommitWaitContext(ctx, func(context.Context) {
+		t.Fatal("late DeferPostCommitWaitContext callback must not run")
+	}))
+}
+
+func TestKVSweepBatchExecutesDeferredPacingWait(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	s, _ := openBackpressureKVShard(t, 92, clk, 1<<20, false, false, nil)
+	s.Unfence(1)
+
+	const numKeys = 4
+	ctx := t.Context()
+	for i := range numKeys {
+		_, err := s.Table().Set(ctx, kvstore.SetReq{
+			Key:   makeKVTestKey("sweep-pace", fmt.Sprintf("key-%d", i)),
+			Value: []byte("v"),
+			TTL:   time.Second,
+		})
+		require.NoError(t, err)
+	}
+	require.Zero(t, s.Table().OverlayBytes())
+
+	// Expire all seeded keys so SweepBatch enters the concurrent default:
+	// finishCtx, cancel := context.WithCancel(ctx); defer cancel() path.
+	clk.Advance(2 * time.Second)
+
+	var (
+		sweepReturned      atomic.Bool
+		hookCalls          atomic.Int32
+		waitCalls          atomic.Int32
+		earlyWaits         atomic.Int32
+		canceledWaitCtxs   atomic.Int32
+		uncanceledHookCtxs atomic.Int32
+	)
+	s.SetReplicationHook(runRecordHookFunc(func(hookCtx context.Context, _ wal.Record) error {
+		hookCalls.Add(1)
+		if !engine.DeferPostCommitWaitContext(hookCtx, func(waitCtx context.Context) {
+			waitCalls.Add(1)
+			if !sweepReturned.Load() {
+				earlyWaits.Add(1)
+			}
+			if waitCtx == nil || waitCtx.Err() != nil {
+				canceledWaitCtxs.Add(1)
+			}
+			if !errors.Is(hookCtx.Err(), context.Canceled) {
+				uncanceledHookCtxs.Add(1)
+			}
+		}) {
+			return errors.New("missing deferred wait")
+		}
+		return nil
+	}))
+
+	var scanned, deleted int
+	err := s.withMutation(ctx, func(mutCtx context.Context, tbl *kvengine.Table) error {
+		var sweepErr error
+		_, scanned, deleted, sweepErr = tbl.SweepBatch(mutCtx, nil, 100)
+		sweepReturned.Store(true)
+		return sweepErr
+	})
+	require.NoError(t, err)
+	require.Equal(t, numKeys, scanned)
+	require.Equal(t, numKeys, deleted)
+	require.Equal(t, int32(numKeys), hookCalls.Load())
+	require.Equal(t, int32(numKeys), waitCalls.Load())
+	require.Zero(t, earlyWaits.Load(), "deferred waits must execute after SweepBatch returns")
+	require.Zero(t, canceledWaitCtxs.Load(), "SweepBatch's defer cancel() must not cancel deferred waitCtx")
+	require.Zero(t, uncanceledHookCtxs.Load(), "expected SweepBatch concurrent path to cancel child finishCtx on return")
+}
+
+func TestQueueMutationReleasesTableBeforePacing(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	s, _, _ := openTestQueueShard(t, clk, 93, 93_001, false, func(c *QueueShardConfig) {
+		c.DeferApply = false
+		c.CommitTracking = false
+	})
+	s.Unfence(1)
+
+	waiting := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(resume) }) }
+	defer release()
+
+	s.SetReplicationHook(runRecordHookFunc(func(ctx context.Context, _ wal.Record) error {
+		if !engine.DeferPostCommitWaitContext(ctx, func(waitCtx context.Context) {
+			close(waiting)
+			select {
+			case <-resume:
+			case <-waitCtx.Done():
+			}
+		}) {
+			return errors.New("missing deferred wait")
+		}
+		return nil
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.withMutation(ctx, func(ctx context.Context, tbl *queueengine.Table) error {
+			_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+				Pointer: queueTestPtr(1, 10, 93),
+				GroupID: queueTestGroupID(93),
+				ItemID:  []byte("q-pace-1"),
+				AtMS:    clk.NowMS(),
+				Payload: []byte("value"),
+			})
+			return err
+		})
+	}()
+
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("queue mutation returned before pacing, err = %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queue mutation never started pacing")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queue pacing blocked Close")
+	}
+
+	cancel()
+	release()
+	require.NoError(t, <-done)
 }

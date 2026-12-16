@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
@@ -1871,5 +1872,377 @@ func TestCatchupPacingWaitMetricIsMeasured(t *testing.T) {
 	buckets := m.catchupPacingWaitDur[k].Snapshot(metrics.StatestoreMaintenanceDurationBoundaries)
 	if buckets[2] != 1 {
 		t.Fatalf("pacing wait buckets = %v, want one wait of 3ms in the bucket up to 5ms", buckets)
+	}
+}
+
+func TestCatchupPacingBoundedReservations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const writers = 384
+		clk := sim.NewSimClock(time.Now())
+		m := &nodeMetrics{}
+		rep := NewReplicator(ReplicatorConfig{
+			ShardID: 1, NodeID: "n1", Epoch: 1, Term: 1,
+			Replicas: []string{"n1"}, InSync: []string{"n1"},
+			Clock: clk, Tail: NewTail(1<<20, 1024), shardKind: ShardKindKV, metrics: m,
+		})
+		defer rep.Stop()
+		rep.SetCatchupSessionPacing(1, "f1", maxCatchupPaceInterval)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, writers)
+		for i := range writers {
+			go func() {
+				done <- rep.Replicate(ctx, wal.Record{ShardID: 1, Term: 1, LSN: uint64(i + 1)})
+			}()
+		}
+		synctest.Wait()
+		if got := rep.CommittedLSN(); got != writers {
+			t.Fatalf("committed LSN = %d, want %d", got, writers)
+		}
+		if stats := rep.CatchupPacingStats(); stats.WaitCount != writers-1 || stats.ReservationHorizon != 250*time.Millisecond {
+			t.Fatalf("unexpected pacing after burst %+v", stats)
+		}
+		k := shardKindIndex(ShardKindKV)
+		if got := m.catchupPacingReservations[k].Load(); got != writers {
+			t.Fatalf("reservations = %d, want %d", got, writers)
+		}
+		if got := m.catchupPacingSaturated[k].Load(); got != writers-2 {
+			t.Fatalf("saturated reservations = %d, want %d", got, writers-2)
+		}
+		cancel()
+		synctest.Wait()
+		for range writers {
+			if err := <-done; err != nil {
+				t.Fatalf("committed write returned %v after cancellation", err)
+			}
+		}
+		for range writers {
+			slot, _, ok := rep.takeCatchupPaceSlot()
+			if !ok || slot-clk.MonoNow() != maxCatchupPaceWait {
+				t.Fatalf("replacement slot = %v, waiting = %t", slot, ok)
+			}
+		}
+		rep.SetCatchupSessionPacing(1, "f1", 2*time.Millisecond)
+		if got := rep.CatchupPacingStats().ReservationHorizon; got != 5*time.Millisecond {
+			t.Fatalf("remaining wait after interval change = %v, want 5ms", got)
+		}
+		clk.Advance(5 * time.Millisecond)
+		if _, _, wait := rep.takeCatchupPaceSlot(); wait {
+			t.Fatal("expired reservations delayed a new write")
+		}
+		rep.ClearCatchupSessionPacing(1)
+		rep.SetCatchupSessionPacing(2, "f1", maxCatchupPaceInterval)
+		if _, _, wait := rep.takeCatchupPaceSlot(); wait {
+			t.Fatal("new session inherited a reservation")
+		}
+
+		short, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer stop()
+		go func() { done <- rep.waitCatchupPace(short) }()
+		synctest.Wait()
+		clk.Advance(9 * time.Millisecond)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("short deadline skipped pacing")
+		}
+		clk.Advance(time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("pacing used the time reserved for the reply")
+		}
+		if slot, _, ok := rep.takeCatchupPaceSlot(); !ok || slot-clk.MonoNow() != 190*time.Millisecond {
+			t.Fatalf("short deadline changed the shared schedule, slot = %v", slot)
+		}
+
+		expired, stopExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+		defer stopExpired()
+		if err := rep.waitCatchupPace(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired context returned %v, want context.DeadlineExceeded", err)
+		}
+
+		// Advancing SimClock ahead of wall time must not disable pacing for a
+		// context whose real deadline is still in the future.
+		clk.Advance(time.Hour)
+		if _, _, wait := rep.takeCatchupPaceSlot(); wait {
+			t.Fatal("expected immediate slot after advancing clock")
+		}
+		longCtx, stopLong := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stopLong()
+		go func() { done <- rep.waitCatchupPace(longCtx) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("SimClock ahead of wall clock bypassed pacing")
+		}
+		clk.Advance(maxCatchupPaceInterval)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("paced write did not wake at its slot")
+		}
+	})
+}
+
+func TestCatchupPacingFloorRecovery(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, 5*time.Second)
+	r := cl.primary.replica
+	for range 24 {
+		if err := cl.writeOne(cl.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, ch, head, unsubscribe := r.tail.Subscribe(0, 2)
+	defer unsubscribe()
+	sess := &primaryCatchupSession{sessionID: 42, followerID: cl.follower.id, subID: id}
+	cl.clk.Advance(time.Second)
+	r.activateCatchupSessionPacing(sess, 100*time.Millisecond)
+	start := sess.pacingStartMono
+	check := func(offset int64, want time.Duration) {
+		t.Helper()
+		cl.clk.Advance(time.Millisecond)
+		resp := r.handleCatchupGapCheck(sess, CatchupChunkReqMsg{SessionID: sess.sessionID, Offset: offset})
+		if !resp.OK || resp.EOF {
+			t.Fatalf("gap check at %d returned %+v", offset, resp)
+		}
+		if stats := r.CatchupPacingStats(); stats.Interval != want || stats.MinInterval != want {
+			t.Fatalf("offset %d got %+v, want interval and floor %v", offset, stats, want)
+		}
+		if sess.pacingStartMono != start {
+			t.Fatal("floor change restarted the pacing budget")
+		}
+	}
+	base := int64(head) - 24
+	check(base, 100*time.Millisecond)
+	check(base+1, 100*time.Millisecond)
+	if err := cl.writeOne(cl.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// the subscriber is half full.  the gap still shrinks by one record.
+	check(base+3, 100*time.Millisecond)
+	r.tail.AckSubscriberRecord(id, <-ch)
+	check(base+4, 100*time.Millisecond)
+	sess.setLastLiveInterval(100 * time.Millisecond)
+	check(base+5, 100*time.Millisecond)
+	sess.setLastLiveInterval(30 * time.Millisecond)
+	check(base+6, 100*time.Millisecond)
+	check(base+7, 50*time.Millisecond)
+	// An in-flight slow live send blocks decay even when the queue is empty
+	// and lastLiveInterval is fast.
+	sess.beginLiveSend(cl.clk.MonoNow()-40*time.Millisecond, 1)
+	check(base+8, 50*time.Millisecond)
+	check(base+9, 50*time.Millisecond)
+	sess.endLiveSend()
+	check(base+10, 50*time.Millisecond)
+	// An idle same-LSN poll while live pressure is low preserves
+	// healthyPacePasses so the next shrinking pass completes floor decay.
+	check(base+10, 50*time.Millisecond)
+	check(base+11, 30*time.Millisecond)
+
+	sess.setLastLiveInterval(10 * time.Millisecond)
+	check(base+12, 30*time.Millisecond)
+	// Advance past any queued pacing slot so the write is immediate and fills
+	// half of the 2-record subscriber buffer (queued*2 >= cap).
+	cl.clk.Advance(100 * time.Millisecond)
+	if err := cl.writeOne(cl.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// An idle same-LSN poll under high live pressure resets healthyPacePasses.
+	check(base+12, 30*time.Millisecond)
+	r.tail.AckSubscriberRecord(id, <-ch)
+	check(base+14, 30*time.Millisecond)
+	check(base+15, 15*time.Millisecond)
+}
+
+func TestCatchupPacingBudgetForcesOneUnpacedSnapshot(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, defaultCatchupStallTimeout)
+	cl.seedCold(2)
+	r := cl.primary.replica
+	rep := r.Replicator()
+	if budget := r.catchupPacingBudget(); budget != time.Minute {
+		t.Fatalf("default pacing budget = %v", budget)
+	}
+	term, lsn, hash := r.tail.HeadState()
+	req := CatchupStartReqMsg{ShardID: cl.shardID, FollowerID: cl.follower.id,
+		Term: r.CurrentTerm(), Epoch: 1, LocalTerm: term, LocalLSN: lsn, LocalPrefixHash: hash}
+	start := func(delta bool) *primaryCatchupSession {
+		t.Helper()
+		resp := r.HandleCatchupStart(cl.ctx, req)
+		if !resp.OK || resp.DeltaMode != delta {
+			t.Fatalf("expected delta = %t, got %+v", delta, resp)
+		}
+		r.catchupMu.Lock()
+		defer r.catchupMu.Unlock()
+		return r.catchupSessions[resp.SessionID]
+	}
+	rep.recordCatchupOverflow(cl.follower.id, time.Millisecond)
+	sess := start(true)
+	if !r.CatchupPacingStats().Active {
+		t.Fatal("overflow did not start pacing")
+	}
+	r.abortCatchupPacingBudget(sess)
+	if rep.IsPeerNeedCatchupPaced(cl.follower.id) || r.CatchupPacingStats().Active {
+		t.Fatal("budget abort retained pacing")
+	}
+	retry := start(false)
+	r.activateCatchupSessionPacing(retry, time.Millisecond)
+	if r.CatchupPacingStats().Active {
+		t.Fatal("live pressure paced the fallback snapshot")
+	}
+	r.abortCatchupSession(retry.sessionID, ErrCatchupAborted)
+	last := start(true)
+	r.abortCatchupSession(last.sessionID, ErrCatchupAborted)
+}
+
+func TestCatchupPacingFallbackSurvivesTransientStartFailure(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, defaultCatchupStallTimeout)
+	cl.seedCold(2)
+	r := cl.primary.replica
+	rep := r.Replicator()
+	term, lsn, hash := r.tail.HeadState()
+	req := CatchupStartReqMsg{
+		ShardID:         cl.shardID,
+		FollowerID:      cl.follower.id,
+		Term:            r.CurrentTerm(),
+		Epoch:           1,
+		LocalTerm:       term,
+		LocalLSN:        lsn,
+		LocalPrefixHash: hash,
+	}
+
+	rep.recordCatchupOverflow(cl.follower.id, time.Millisecond)
+	first := r.HandleCatchupStart(cl.ctx, req)
+	if !first.OK || !first.DeltaMode {
+		t.Fatalf("expected initial paced delta session, got %+v", first)
+	}
+	r.catchupMu.Lock()
+	sess := r.catchupSessions[first.SessionID]
+	r.catchupMu.Unlock()
+	r.abortCatchupPacingBudget(sess)
+	if !rep.isUnpacedSnapshot(cl.follower.id) {
+		t.Fatal("expected unpacedSnapshot flag latched after pacing budget abort")
+	}
+
+	// A transient HandleCatchupStart failure (canceled ctx during
+	// FlushForSnapshot) must leave the one-shot unpacedSnapshot flag intact.
+	canceledCtx, cancel := context.WithCancel(cl.ctx)
+	cancel()
+	failed := r.HandleCatchupStart(canceledCtx, req)
+	if failed.OK {
+		t.Fatalf("expected canceled HandleCatchupStart to fail, got %+v", failed)
+	}
+	if !rep.isUnpacedSnapshot(cl.follower.id) {
+		t.Fatal("transient HandleCatchupStart failure consumed unpacedSnapshot flag")
+	}
+
+	// The follower's retry must still force an unpaced full snapshot and
+	// consume the one-shot flag only once start succeeds.
+	retry := r.HandleCatchupStart(cl.ctx, req)
+	if !retry.OK || retry.DeltaMode {
+		t.Fatalf("expected unpaced full snapshot on retry after transient failure, got %+v", retry)
+	}
+	if rep.isUnpacedSnapshot(cl.follower.id) {
+		t.Fatal("successful unpaced snapshot start did not consume unpacedSnapshot flag")
+	}
+	r.catchupMu.Lock()
+	retrySess := r.catchupSessions[retry.SessionID]
+	r.catchupMu.Unlock()
+	r.activateCatchupSessionPacing(retrySess, time.Millisecond)
+	if r.CatchupPacingStats().Active {
+		t.Fatal("fallback retry snapshot unexpectedly activated pacing")
+	}
+	r.abortCatchupSession(retry.SessionID, ErrCatchupAborted)
+
+	// Subsequent start is no longer forced to a full snapshot.
+	next := r.HandleCatchupStart(cl.ctx, req)
+	if !next.OK || !next.DeltaMode {
+		t.Fatalf("expected delta mode after one-shot unpaced fallback was consumed, got %+v", next)
+	}
+	r.abortCatchupSession(next.SessionID, ErrCatchupAborted)
+}
+
+func TestCatchupPacingFallbackReleasesPinWhenGapStopsShrinking(t *testing.T) {
+	const stall = 200 * time.Millisecond
+	cl := newPacingCluster(t, 32, 128, stall)
+	cl.seedCold(2)
+	r := cl.primary.replica
+	rep := r.Replicator()
+	rep.SetCatchupSessionPacing(55, cl.follower.id, time.Millisecond)
+	rep.expireCatchupPacing(55, cl.follower.id)
+	start := r.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
+		ShardID: cl.shardID, FollowerID: cl.follower.id, Term: r.CurrentTerm(), Epoch: 1,
+	})
+	if !start.OK || start.DeltaMode {
+		t.Fatalf("fallback start failed %+v", start)
+	}
+	write := func() {
+		t.Helper()
+		if err := cl.writeOne(cl.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 20 {
+		write()
+	}
+	applied := start.SnapLSN
+	check := func() CatchupChunkRespMsg {
+		return r.HandleCatchupBlockChunk(CatchupChunkReqMsg{
+			ShardID: cl.shardID, SessionID: start.SessionID, Offset: int64(applied), Length: catchupGapCheckLen,
+		})
+	}
+	for pass := 0; pass <= 8; pass++ {
+		if resp := check(); !resp.OK || resp.EOF {
+			t.Fatalf("pass %d ended early %+v", pass, resp)
+		}
+		cl.renewLease()
+		cl.clk.Advance(stall / 2)
+		applied++
+		if pass > 0 {
+			write()
+		}
+	}
+	if resp := check(); resp.OK || r.CatchupPacingStats().Active {
+		t.Fatalf("fallback kept a constant gap for four stall timeouts %+v", resp)
+	}
+}
+
+func TestCatchupPacingExcludesStarvedPolls(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, 5*time.Second)
+	r := cl.primary.replica
+	for range 30 {
+		if err := cl.writeOne(cl.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess := &primaryCatchupSession{sessionID: 42, followerID: cl.follower.id}
+	r.activateCatchupSessionPacing(sess, time.Millisecond)
+	offset := int64(r.primaryCatchupHeadLSN()) - 30
+	check := func() {
+		t.Helper()
+		if resp := r.handleCatchupGapCheck(sess, CatchupChunkReqMsg{SessionID: sess.sessionID, Offset: offset}); !resp.OK || resp.EOF {
+			t.Fatalf("gap check failed %+v", resp)
+		}
+	}
+	check()
+	last := sess.lastActivityMono
+	for range 10 {
+		cl.clk.Advance(50 * time.Millisecond)
+		check()
+	}
+	if sess.lastActivityMono != last || sess.liveReplayPasses != 0 {
+		t.Fatal("idle polls counted as progress")
+	}
+	cl.clk.Advance(4 * time.Millisecond)
+	offset += 4
+	check()
+	if got := r.CatchupPacingStats().Interval; got != 2*time.Millisecond {
+		t.Fatalf("replay of 4 records in 4 ms set interval %v", got)
 	}
 }

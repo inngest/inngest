@@ -137,17 +137,24 @@ func (a idemPebbleFileSnap) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, ui
 				p.writeMu.Unlock()
 				return engine.ErrFenced
 			}
-			if err := p.db.Flush(); err != nil {
-				p.dbMu.RUnlock()
-				p.writeMu.Unlock()
-				s.rt.RecordEngineOpError(err)
-				return fmt.Errorf("cluster: flush idem pebble before checkpoint: %w", err)
+			flushed := false
+			if p.dirtyMem.Load() || p.appliedMemLSN.Load() > p.persistedLSN.Load() {
+				if err := p.db.Flush(); err != nil {
+					p.dbMu.RUnlock()
+					p.writeMu.Unlock()
+					s.rt.RecordEngineOpError(err)
+					return fmt.Errorf("cluster: flush idem pebble before checkpoint: %w", err)
+				}
+				flushed = true
 			}
 			if bgErr := p.backgroundError(); bgErr != nil {
 				p.dbMu.RUnlock()
 				p.writeMu.Unlock()
 				s.rt.RecordEngineOpError(bgErr)
 				return bgErr
+			}
+			if flushed {
+				p.dirtyMem.Store(false)
 			}
 			actualLSN = max(p.appliedMemLSN.Load(), p.persistedLSN.Load())
 			for {

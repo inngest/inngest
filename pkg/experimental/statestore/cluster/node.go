@@ -43,8 +43,8 @@ const (
 	defaultIdemTombstoneAttempts        = 20
 	defaultIdemTombstoneInitialBackoff  = 25 * time.Millisecond
 	defaultIdemTombstoneMaxBackoff      = 2 * time.Second
-	defaultIdemTombstoneWorkersPerShard = 2
-	defaultIdemTombstoneShardQueue      = 1024
+	defaultIdemTombstoneWorkersPerShard = 8
+	defaultIdemTombstoneShardQueue      = 4096
 	defaultIdemTombstoneMaxLanes        = 64
 	minTableRefreshInterval             = 250 * time.Millisecond
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
@@ -95,10 +95,15 @@ const (
 	DefaultStuckFenceEscalateAfter = 10 * time.Minute
 
 	// DefaultStuckFenceEscalateMinBytes is the lowest default byte trigger of a
-	// fenced follower.  the default trigger is the larger of this and 10% of
-	// the free space on the WAL disk.  the byte trigger escalates a follower
+	// fenced follower.  the default trigger is 10% of the free space on the WAL
+	// disk, clamped to [DefaultStuckFenceEscalateMinBytes,
+	// DefaultStuckFenceEscalateMaxBytes].  the byte trigger escalates a follower
 	// outside InSync also when its primary is silent.
 	DefaultStuckFenceEscalateMinBytes int64 = 2 << 30
+
+	// DefaultStuckFenceEscalateMaxBytes is the highest default byte trigger of a
+	// fenced follower (16 GiB).
+	DefaultStuckFenceEscalateMaxBytes int64 = 16 << 30
 )
 
 func defaultMountConcurrency() int {
@@ -233,9 +238,10 @@ type NodeConfig struct {
 	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
 	// before it needs catchup, or reports Stuck while in InSync.  a follower
 	// outside InSync needs catchup at this limit also when it has not heard
-	// from its primary, so the WAL disk does not fill.  zero uses the larger
-	// of 10% of the free WAL disk space and DefaultStuckFenceEscalateMinBytes.
-	// a negative value turns the byte trigger off.
+	// from its primary, so the WAL disk does not fill.  zero uses 10% of the
+	// free WAL disk space clamped to [DefaultStuckFenceEscalateMinBytes,
+	// DefaultStuckFenceEscalateMaxBytes].  a negative value turns the byte
+	// trigger off.
 	StuckFenceEscalateBytes int64
 	// StuckFenceEscalateAfter is the time a fenced follower can go without WAL
 	// checkpoint progress before it needs catchup, or reports Stuck while in
@@ -777,11 +783,11 @@ type Node struct {
 	// starve deliveries to healthy Idem shards.
 	tombstoneMu             sync.Mutex
 	tombstoneLanes          map[uint32]chan engine.DeletedTombstoneInfo
+	tombstoneSlots          [defaultIdemTombstoneMaxLanes]atomic.Int64
 	tombstoneQueued         atomic.Int64
 	tombstonePending        atomic.Int64
 	tombstoneDrainMu        sync.Mutex
 	tombstoneDrainCh        chan struct{}
-	tombstoneDropWarn       *storemetrics.WarnLimiter
 	tombstoneReemitWarn     *storemetrics.WarnLimiter
 	tombstoneDroppedTotal   atomic.Uint64
 	tombstoneExhaustedTotal atomic.Uint64
@@ -959,7 +965,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		reportWarn:           storemetrics.NewWarnLimiter(0),
 		registerWarn:         storemetrics.NewWarnLimiter(0),
 		walReclaimWarn:       storemetrics.NewWarnLimiter(0),
-		tombstoneDropWarn:    storemetrics.NewWarnLimiter(0),
 		tombstoneReemitWarn:  storemetrics.NewWarnLimiter(0),
 		nodeCtx:              nodeCtx,
 		nodeCancel:           nodeCancel,
@@ -1878,9 +1883,9 @@ func (n *Node) stuckFenceByteCap() int64 {
 	}
 	var diskFree uint64
 	if walPath != "" {
-		diskFree, _ = diskSpaceForPath(walPath)
+		diskFree, _ = n.probeDiskSpaceForPath(walPath)
 	}
-	return max(int64(min(diskFree/10, uint64(math.MaxInt64))), DefaultStuckFenceEscalateMinBytes)
+	return min(max(int64(min(diskFree/10, uint64(math.MaxInt64))), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
 }
 
 // stuckFenceMinBytesFence is the time an InSync follower must be fenced before
@@ -4718,11 +4723,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			out.wireErr = err
 			return msgID, EncodeErrorResp(err), out, nil
 		}
-		infos, err := ms.eng.DeleteRecordWithInfo(ctx, req.Req)
+		err = n.deleteWithOutbox(ctx, ms.eng, req.Req)
 		err = n.mapFencedError(req.Header.ShardID, err)
-		if err == nil && !req.Req.SkipOutbox && len(infos) > 0 {
-			n.enqueueDeletedIdemTombstones(infos)
-		}
 		out.wireErr = err
 		return msgID, EncodeErrorResp(err), out, nil
 
@@ -4976,15 +4978,20 @@ func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLook
 
 // --- Async IdemShard Tombstone Propagation ---
 
+// tombstoneQueueDepth returns total occupied tombstone outbox slots across all
+// lanes (pre-commit delete reservations plus queued keys).
 func (n *Node) tombstoneQueueDepth() int64 {
-	if d := n.tombstoneQueued.Load(); d > 0 {
-		return d
+	var total int64
+	for i := range n.tombstoneSlots {
+		if d := n.tombstoneSlots[i].Load(); d > 0 {
+			total += d
+		}
 	}
-	return 0
+	return total
 }
 
-func (n *Node) tombstoneLaneForItem(item engine.DeletedTombstoneInfo) uint32 {
-	if tbl := n.currentTable(); tbl != nil && len(tbl.IdemShardIDs) > 0 {
+func tombstoneLaneForItem(tbl *Table, item engine.DeletedTombstoneInfo) uint32 {
+	if tbl != nil && len(tbl.IdemShardIDs) > 0 {
 		if row, ok := tbl.RouteIdem(item.GlobalKey.Namespace, item.GlobalKey.Key); ok {
 			return row.ShardID % defaultIdemTombstoneMaxLanes
 		}
@@ -5004,7 +5011,7 @@ func (n *Node) getOrCreateTombstoneLane(laneID uint32) (chan engine.DeletedTombs
 	ch := make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneShardQueue)
 	startedAny := false
 	for range defaultIdemTombstoneWorkersPerShard {
-		if n.startBGGoroutine(func() { n.tombstoneWorkerLoop(ch) }) {
+		if n.startBGGoroutine(func() { n.tombstoneWorkerLoop(laneID, ch) }) {
 			startedAny = true
 		}
 	}
@@ -5018,7 +5025,7 @@ func (n *Node) getOrCreateTombstoneLane(laneID uint32) (chan engine.DeletedTombs
 	return ch, true
 }
 
-func (n *Node) tombstoneWorkerLoop(ch chan engine.DeletedTombstoneInfo) {
+func (n *Node) tombstoneWorkerLoop(laneID uint32, ch chan engine.DeletedTombstoneInfo) {
 	for {
 		if n.nodeCtx.Err() != nil {
 			return
@@ -5027,6 +5034,7 @@ func (n *Node) tombstoneWorkerLoop(ch chan engine.DeletedTombstoneInfo) {
 		case <-n.nodeCtx.Done():
 			return
 		case item := <-ch:
+			n.tombstoneSlots[laneID].Add(-1)
 			n.tombstoneQueued.Add(-1)
 			if n.nodeCtx.Err() != nil {
 				n.finishPendingTombstone()
@@ -5078,64 +5086,89 @@ func (n *Node) DrainTombstones(ctx context.Context) error {
 	}
 }
 
-func (n *Node) enqueueDeletedIdemTombstones(infos []engine.DeletedTombstoneInfo) {
-	for _, info := range infos {
-		if info.GlobalKey.Key != "" {
-			n.enqueueSingleTombstone(info)
-		}
-		for _, prevKey := range info.PrevGlobalKeys {
-			if prevKey.Key == "" || prevKey == info.GlobalKey {
-				continue
-			}
-			item := info
-			item.GlobalKey = prevKey
-			item.PrevGlobalKeys = nil
-			n.enqueueSingleTombstone(item)
-		}
-	}
+var errTombstoneOutboxFull = &shard.OverloadError{Reason: shard.OverloadBackpressure, Detail: "tombstone outbox full"}
+
+type tombstoneReservation struct {
+	lane uint32
+	item engine.DeletedTombstoneInfo
 }
 
-func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
-	if n.nodeCtx == nil || n.nodeCtx.Err() != nil {
-		return
+// deleteWithOutbox reserves space for every key before the delete enters
+// the WAL.  a full lane cannot block the record lock or leave a committed
+// delete without space for its tombstones.
+func (n *Node) deleteWithOutbox(ctx context.Context, eng *engine.Engine, req record.DeleteRecordReq) error {
+	if req.SkipOutbox {
+		return eng.DeleteRecord(ctx, req)
 	}
-	ch, ok := n.getOrCreateTombstoneLane(n.tombstoneLaneForItem(item))
-	if !ok {
-		return
+	tbl := n.currentTable()
+	var slots []tombstoneReservation
+	reserve := func(info engine.DeletedTombstoneInfo, key record.GlobalKeyRef) error {
+		if key.Key == "" {
+			return nil
+		}
+		info.GlobalKey = key
+		info.PrevGlobalKeys = nil
+		lane := tombstoneLaneForItem(tbl, info)
+		if !n.reserveTombstoneSlot(lane) {
+			return errTombstoneOutboxFull
+		}
+		slots = append(slots, tombstoneReservation{lane: lane, item: info})
+		return nil
+	}
+	err := eng.DeleteRecordWithAdmission(ctx, req, func(info engine.DeletedTombstoneInfo) error {
+		if err := reserve(info, info.GlobalKey); err != nil {
+			return err
+		}
+		for _, key := range info.PrevGlobalKeys {
+			if key != info.GlobalKey {
+				if err := reserve(info, key); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errTombstoneOutboxFull) {
+			n.metrics.recordTombstoneRetry("backpressure")
+		}
+		for _, slot := range slots {
+			n.tombstoneSlots[slot.lane].Add(-1)
+		}
+		return err
+	}
+	for i, slot := range slots {
+		if !n.enqueueReservedTombstone(slot) {
+			for _, unused := range slots[i:] {
+				n.tombstoneSlots[unused.lane].Add(-1)
+			}
+			n.tombstoneDroppedTotal.Add(uint64(len(slots) - i))
+			return fmt.Errorf("%w: node closed before tombstone enqueue", engine.ErrMutationOutcomeUnknown)
+		}
+	}
+	return nil
+}
+
+// reserveTombstoneSlot counts both queued keys and keys in pending deletes.
+// only a worker that took a key or a caller that did not send it frees a slot.
+func (n *Node) reserveTombstoneSlot(lane uint32) bool {
+	slots := &n.tombstoneSlots[lane]
+	if slots.Add(1) <= defaultIdemTombstoneShardQueue {
+		return true
+	}
+	slots.Add(-1)
+	return false
+}
+
+func (n *Node) enqueueReservedTombstone(slot tombstoneReservation) bool {
+	ch, ok := n.getOrCreateTombstoneLane(slot.lane)
+	if !ok || n.nodeCtx.Err() != nil {
+		return false
 	}
 	n.tombstonePending.Add(1)
 	n.tombstoneQueued.Add(1)
-	select {
-	case <-n.nodeCtx.Done():
-		n.tombstoneQueued.Add(-1)
-		n.finishPendingTombstone()
-		return
-	case ch <- item:
-	default:
-		n.tombstoneQueued.Add(-1)
-		n.finishPendingTombstone()
-		// Drop gracefully under extreme backlog; promotion rescan provides
-		// defense-in-depth re-emission.
-		n.metrics.recordTombstoneRetry("dropped")
-		dropped := n.tombstoneDroppedTotal.Add(1)
-		n.setLastTombstoneErr("tombstone outbox queue full")
-		metrics.IncrStatestoreTombstoneOutboxFailuresCounter(context.Background(), 1, metrics.CounterOpt{
-			PkgName: storemetrics.PkgName,
-			Tags:    map[string]any{"reason": "queue_full"},
-		})
-		if n.tombstoneDropWarn != nil {
-			mono, wall := n.clockTimes()
-			if shouldLog, consecutive, suppressed := n.tombstoneDropWarn.Fail(mono, wall, errors.New("tombstone outbox queue full")); shouldLog {
-				n.log().Warn("cluster: idem tombstone outbox queue full, dropping entry",
-					"node_id", n.cfg.NodeID,
-					"run_id", item.RunID,
-					"dropped_total", dropped,
-					"consecutive_errs", consecutive,
-					"suppressed", suppressed,
-				)
-			}
-		}
-	}
+	ch <- slot.item
+	return true
 }
 
 func (n *Node) onReemitIdemTombstone(ctx context.Context, info engine.DeletedTombstoneInfo) {

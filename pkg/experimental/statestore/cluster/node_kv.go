@@ -1055,15 +1055,31 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				stillPrimary = ms.replica != nil && ms.replica.Mode() == ModePrimary
 				break
 			}
-			var (
-				next    []byte
-				deleted int
-			)
-			err := ms.kv.WithTable(func(tbl *kvengine.Table) error {
-				var sweepErr error
-				next, deleted, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], batchLimit)
-				return sweepErr
-			})
+			if rep := ms.replica.Replicator(); rep != nil && rep.pacingActive.Load() {
+				break
+			}
+			next := cursors[ms.shardID]
+			var deleted int
+			var err error
+			for remaining := batchLimit; remaining > 0; {
+				var scanned, count int
+				err = ms.kv.withMutation(ctx, func(ctx context.Context, tbl *kvengine.Table) error {
+					var sweepErr error
+					next, scanned, count, sweepErr = tbl.SweepBatch(ctx, next, remaining)
+					return sweepErr
+				})
+				deleted += count
+				remaining -= scanned
+				if err != nil || next == nil || scanned == 0 || remaining <= 0 {
+					break
+				}
+				if rep := ms.replica.Replicator(); rep != nil && rep.pacingActive.Load() {
+					break
+				}
+				if clk.MonoNow()-shardStartMono >= maxAdaptiveSweepTimePerShard || ms.replica.CheckPrimaryWrite() != nil {
+					break
+				}
+			}
 			n.kvMetrics.sweepPasses.Add(1)
 			if deleted > 0 {
 				n.kvMetrics.sweepKeysDeleted.Add(uint64(deleted))
@@ -1146,6 +1162,12 @@ func kvOutcomeForKey(k kvstore.Key) clientRPCOutcome {
 		kvKey:     k,
 		hasKVKey:  true,
 	}
+}
+
+func (s *KVShard) withMutation(ctx context.Context, fn func(context.Context, *kvengine.Table) error) error {
+	ctx, finish := engine.WithDeferredPostCommitWait(ctx)
+	defer finish()
+	return s.WithTable(func(tbl *kvengine.Table) error { return fn(ctx, tbl) })
 }
 
 func (n *Node) handleKVClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -1241,7 +1263,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var meta kvstore.Meta
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			var setErr error
 			meta, setErr = kvTbl.Set(ctx, kvstore.SetReq{
 				Key:         req.Key,
@@ -1275,7 +1297,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Delete(ctx, kvstore.DeleteReq{
 				Key:                 req.Key,
 				Expected:            req.Expected,
@@ -1304,7 +1326,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVExtendResp(KVExtendResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1330,7 +1352,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var pushed bool
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			var pushErr error
 			pushed, pushErr = kvTbl.Push(ctx, kvstore.PushReq{
 				Key:         req.Key,
@@ -1428,7 +1450,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Remove(ctx, kvstore.RemoveReq{
 				Key:         req.Key,
 				IDs:         req.IDs,
@@ -1458,7 +1480,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVListClearResp(KVListClearResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Clear(ctx, req.Key)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)

@@ -754,8 +754,10 @@ type nodeMetrics struct {
 	stuckFencedEscalations atomic.Uint64
 	// catchupPacingWaits and catchupPacingWaitDur count the catchup pacing
 	// waits of primary writes and their measured time in milliseconds.
-	catchupPacingWaits   [shardKindCount]atomic.Int64
-	catchupPacingWaitDur [shardKindCount]storemetrics.Hist
+	catchupPacingWaits        [shardKindCount]atomic.Int64
+	catchupPacingReservations [shardKindCount]atomic.Int64
+	catchupPacingSaturated    [shardKindCount]atomic.Int64
+	catchupPacingWaitDur      [shardKindCount]storemetrics.Hist
 
 	// Cumulative real-time catchup stream byte counters updated per chunk/batch.
 	catchupStreamTXBytes atomic.Uint64
@@ -1676,6 +1678,9 @@ func (n *Node) flushShardAndStorageMetrics(
 		lagLSNMax                [shardKindCount]int64
 		lagBytesMax              [shardKindCount]int64
 		catchupPacingActive      [shardKindCount]int64
+		pacingHorizon            [shardKindCount]time.Duration
+		pacingInterval           [shardKindCount]time.Duration
+		pacingMinInterval        [shardKindCount]time.Duration
 		tombstoneDepth           int64
 		replBudgetUsed           int64
 		replBudgetLimit          int64
@@ -1780,9 +1785,13 @@ func (n *Node) flushShardAndStorageMetrics(
 					walPending: wp,
 				})
 			}
-			if ms.replica != nil {
-				if rep := ms.replica.Replicator(); rep != nil && open && rep.CatchupPacingStats().Active {
-					catchupPacingActive[shardKindIndex(ms.kind)]++
+			if open && ms.replica != nil {
+				if stats := ms.replica.CatchupPacingStats(); stats.Active {
+					k := shardKindIndex(ms.kind)
+					catchupPacingActive[k]++
+					pacingHorizon[k] = max(pacingHorizon[k], stats.ReservationHorizon)
+					pacingInterval[k] = max(pacingInterval[k], stats.Interval)
+					pacingMinInterval[k] = max(pacingMinInterval[k], stats.MinInterval)
 				}
 			}
 			if open {
@@ -2026,7 +2035,12 @@ func (n *Node) flushShardAndStorageMetrics(
 		gauge(metrics.GaugeStatestoreShardsApplyStalled, applyStalled[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagLSNMax, lagLSNMax[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagBytesMax, lagBytesMax[k], tags)
+		gauge(metrics.GaugeStatestoreCatchupPacingReservationHorizon, pacingHorizon[k].Microseconds(), tags)
+		gauge(metrics.GaugeStatestoreCatchupPacingInterval, pacingInterval[k].Microseconds(), tags)
+		gauge(metrics.GaugeStatestoreCatchupPacingMinInterval, pacingMinInterval[k].Microseconds(), tags)
 		gauge(metrics.GaugeStatestoreCatchupPacingActiveShards, catchupPacingActive[k], tags)
+		counter(metrics.IncrStatestoreCatchupPacingReservationsCounter, m.catchupPacingReservations[k].Swap(0), tags)
+		counter(metrics.IncrStatestoreCatchupPacingSaturatedCounter, m.catchupPacingSaturated[k].Swap(0), tags)
 		counter(metrics.IncrStatestoreCatchupPacingWaitsCounter, m.catchupPacingWaits[k].Swap(0), tags)
 	}
 	var degradedVal int64

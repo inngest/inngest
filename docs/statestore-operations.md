@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (168 Metrics)](#4-complete-metrics-reference-168-metrics)
+4. [Complete Metrics Reference (173 Metrics)](#4-complete-metrics-reference-173-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
@@ -42,7 +42,7 @@ The State Store separates **control-plane metadata** from **data-plane replicati
 ### Non-Negotiable Production Rules
 
 1. **Isolate KV pools from Run/Idem pools** (`--shard-kinds=kv` vs `--shard-kinds=run,idem`). Sharing a node-wide WAL with multi-MiB KV writes degrades `IdemClaim` / `Run` write `P99` latency by >1,000× under heavy large-value traffic.
-2. **Keep strict per-batch `Fdatasync` (`--wal-delay=0s`) on replicated clusters.** Replicas rely on committed records surviving host crash/reboot; never disable WAL sync.
+2. **Keep the production default of `--wal-delay=1ms`.** Primaries group concurrent writes before syncing the WAL.  Followers flush replicated batches immediately.  Setting `0s` forces immediate batch syncs and can saturate NVMe under load.  Both settings keep WAL sync enabled.
 3. **One process per NVMe drive on multi-NVMe hosts.** Each process uses one shared WAL; on `i8g.16xlarge` (4× 3.75 TB NVMe), run 4 processes with distinct `--data-dir`, `--bind-addr`, `--raft-addr`, and `--http-addr` to scale throughput ~3.8–3.9×.
 
 ---
@@ -134,7 +134,7 @@ Observed steady-state footprints across 5-hour & 2-hour soaks on `i8g.4xlarge` (
      - **Dedicated KV-only node (`--shard-kinds=kv`):** scales up to `50%` of RAM (`CGO=1`) / `40%` (`CGO=0`).
      - **Dedicated Queue-only node (`--shard-kinds=queue`):** `45%` Queue Arena + `5%` Finalize Pool + **`15%` ColdIndex Pebble cache** (`65%` off-heap total, e.g., `9.6 GiB` on `64 GiB` RAM / `19.2 GiB` on `128 GiB` RAM). Pebble shares one block cache across ColdIndex `'i'` 10-bit prefix Bloom filters (`~1.25 B/key`) and `'s'/'r'/'p'/'q'` SST data/index blocks; `15%` keeps multi-billion cold-item filter sets resident in DRAM without shrinking the Queue Arena, preventing cold scans from evicting `'i'` Bloom filters and turning negative `Enqueue` cold-dedup checks into NVMe reads. If per-node cold backlogs exceed ~4–5B keys and filter-block cache misses appear, raise `--kv-cache-bytes` explicitly or scale out Queue nodes.
 3. **Hot Slab Arena (`--run-arena-bytes`):** Default `512 MiB` per Run shard (4 MiB slabs). With 12 Run shards per host at `RF=3`, worst-case hot slab memory is `6 GiB/host`; pressure flush triggers at `75%` (`--run-high-watermark=0.75`) or `5m` age (`--run-flush-age=300s`).
-4. **Disk Budget:** Keep **>= 30% free NVMe** to leave headroom for: (a) cold block defragmentation (`50%` live threshold, `14d` sleeper threshold at `< 95%`), (b) full snapshot installs during node replacement (`~45–300 GB`), and (c) shared WAL buffering before A1 byte escalation triggers at `max(10% free, 2 GiB)`.
+4. **Disk Budget:** Keep **>= 30% free NVMe** to leave headroom for: (a) cold block defragmentation (`50%` live threshold, `14d` sleeper threshold at `< 95%`), (b) full snapshot installs during node replacement (`~45–300 GB`), and (c) shared WAL buffering before A1 byte escalation triggers at `clamp(10% free, 2 GiB, 16 GiB)`.
 
 ---
 
@@ -148,19 +148,19 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **Bootstrap** | `--bootstrap-expect`, `--peers`, `--join`, `--no-bootstrap`, `--rf` | `--rf 2` (if expect ≥ 2) | Set `--bootstrap-expect=3 --rf=3 --peers=id=raftAddr@rpcAddr@az,...` on initial 3 voters; set `--join=<seeds> --no-bootstrap` on scaling nodes `4..N` |
 | **Shard Pool** | `--shard-kinds`, `--shards`, `--idem-shards`, `--kv-shards`, `--queue-shards` | `16R / 4I / 0KV / 0Q` | Isolate pools: `--shard-kinds=run,idem` (`12–48` Run + `12–48` Idem) vs `--shard-kinds=kv` (`12–24` KV) |
 | **Security** | `--auth-token-file`, `--accepted-auth-tokens-file`, `--debug-auth-token-file`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-mtls` | disabled | Always enable TLS/mTLS + `--auth-token-file` in prod (use `--accepted-auth-tokens-file` for zero-downtime token rotation). When cluster auth is enabled without `--debug-auth-token-file`, plain-HTTP `/debug/*` fails closed (`403`); use `inngest statestore debug` over TLS RPC or configure a distinct `--debug-auth-token-file` for loopback-only plain-HTTP `/debug/*` (or configure `HTTPServerTLS`) |
-| **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `0s`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=0s` and LZ4 enabled; `WALKeepReplayBytes=0`; reclaim every `30s` + on startup (Bug E) |
-| **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `max(10% free, 2 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
+| **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `1ms`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=1ms` and LZ4 enabled.  With `WALKeepReplayBytes=0`, reclaim runs every `30s` and on startup. |
+| **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `clamp(10% free, 2 GiB, 16 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
 | **KV, Queue & Idem Caches** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`8%` mixed / `15%` Queue-only / `50%` KV-only) / `20 MiB` / auto (`>= 128 MiB`) | Queue-only nodes auto-size `45%` QueueArena + `5%` Finalize + `15%` ColdIndex Pebble (`9.6 GiB` on `64 GiB` RAM) to keep `'i'` 10-bit Bloom filters resident at billion-item cold scale; override `--kv-cache-bytes` upward for extreme cold backlogs |
 | **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` / `128 MiB/s` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
-| **A3 Pacing** | `catchupPhase3aPaceAfterNoShrink`, `defaultCatchupPaceInterval..max`, `catchupPacingBudgetStalls` | `3` passes (or `16` unpaced / `30s` stall), `2ms..100ms`, `240s` budget | Automatically paces primary writes only when Phase-3a replay fails to close; `10s` expand pace timeout |
+| **A3 Pacing** | `catchupLiveReplayPaceAfterNoShrink`, `maxCatchupPaceInterval`, `maxCatchupPaceWait`, `maxCatchupPacingBudget` | `3` passes, `100ms` maximum interval, `250ms` maximum reservation, `60s` maximum session budget | Delays primary write replies after commit during slow replay, live stream pressure or an overflow retry |
 | **Leases & Raft** | `--lease-ttl`, `--max-drift`, `--report-interval`, `TargetVoters`, `VoterDeadAfter`, `VoterReplaceAfter` | `1.5s` / `20ms` / `300ms` / `3` / `10s` / `5m` | Raft `Heartbeat=1s`, `Election=1s`, `LeaderLease=500ms`, `SnapshotThreshold=8192`, auto voter replace **enabled** |
 | **Controller SLA** | `SlowFollowerThresholdUS`, `SlowPrimaryThresholdUS`, `AntiFlapMaxShrinks` | Run/Idem: `50ms` (`5s`), healthy `25ms`; KV: `500ms` (`10s`), healthy `250ms`; `3` slow-shrink episodes in `10m` → `Degraded` (requires spare pool capacity $\ge \max(\lfloor N/2 \rfloor + 1, \text{RF})$) | `NodeDeadAfter=2s`, `ReplaceAfter=5m`, `MaxConcurrentReplicaMoves=1`/kind, `RF1CircuitBreakerRatio=0.10`, `CorrelatedAZBrownoutThreshold=2` |
 | **Lifecycle** | `--drain-timeout`, `--metrics`, `--metrics-interval`, `--pprof` | `30s` / `prometheus` / `1s` / `false` | First `SIGTERM` drains primaries for `--drain-timeout` (`+10s` close); second signal forces immediate exit |
 
 ---
 
-## 4. Complete Metrics Reference (168 Metrics)
+## 4. Complete Metrics Reference (173 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -191,7 +191,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_rpc_connections` | Gauge | — | Stable (`~4–12` streams × peers + client pool) |
 | `inngest_statestore_rpc_sent_bytes_total` | Counter (`By`) | — | Cluster + client transport egress bytes |
 | `inngest_statestore_rpc_received_bytes_total` | Counter (`By`) | — | Cluster + client transport ingress bytes |
-| `inngest_statestore_rejections_total` | Counter | `shard_kind`, `reason` | `0` in steady state; reasons: `overlay_full`, `limit_exceeded`, `index_full`, `index_budget_soft_limit`, `slab_oom`, `not_primary`, `wrong_shard`, `fenced`, `overloaded`, `invalid_arg`, `too_large`, `timeout` |
+| `inngest_statestore_rejections_total` | Counter | `shard_kind`, `reason` | `0` in steady state; reasons: `overlay_full`, `staged_records`, `backpressure`, `arena_memory`, `wal_pending`, `disk_full`, `limit_exceeded`, `index_full`, `index_budget_soft_limit`, `slab_oom`, `not_primary`, `wrong_shard`, `fenced`, `overloaded`, `invalid_arg`, `too_large`, `timeout` |
 | `inngest_statestore_payload_bytes_total` | Counter (`By`) | `shard_kind`, `direction` | Cumulative logical read/write payload bytes |
 | `inngest_statestore_payload_bytes` | Histogram (`By`) | `shard_kind`, `direction` | Payload size distribution (`read`/`write`) |
 | `inngest_statestore_transport_dials_total` | Counter | `result` | `ok` on startup/peer join; watch sustained `failed` or `auth_failed` |
@@ -279,7 +279,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_idem_pebble_bg_errors_total` | Counter | `kind` | **Must be `0`** (`compaction`, `flush`, `other`) |
 | `inngest_statestore_idem_pebble_write_stalls_total` | Counter | — | `0` in healthy steady state |
 
-### 4.5 Replication, Catchup, A1/A3, Leases & Controller (47 Metrics)
+### 4.5 Replication, Catchup, A1/A3, Leases & Controller (52 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -300,7 +300,12 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_catchup_transfer_bytes_total` | Counter (`By`) | `kind` | Bytes copied during `delta` / `full` catchups |
 | `inngest_statestore_catchup_transfer_duration` | Histogram (`ms`) | `kind`, `result` | Soak baselines: delta `6–14s`, full `20–70s` (up to `~200s` under extreme saturation) |
 | `inngest_statestore_catchup_pacing_active_shards` | Gauge | `shard_kind` | **Design A3:** `0` steady state; `> 0` during high-write catchup convergence |
-| `inngest_statestore_catchup_pacing_waits_total` | Counter | `shard_kind` | **Design A3:** primary writes briefly paced (`2–100ms`) so catching-up follower closes Phase 3a |
+| `inngest_statestore_catchup_pacing_reservations_total` | Counter | `shard_kind` | All pacing reservations, including immediate slots |
+| `inngest_statestore_catchup_pacing_saturated_total` | Counter | `shard_kind` | Reservations that would push the next slot past 250 ms |
+| `inngest_statestore_catchup_pacing_reservation_horizon` | Gauge (`us`) | `shard_kind` | Longest remaining time to the next slot across paced shards |
+| `inngest_statestore_catchup_pacing_interval` | Gauge (`us`) | `shard_kind` | Largest effective pacing interval across shards |
+| `inngest_statestore_catchup_pacing_min_interval` | Gauge (`us`) | `shard_kind` | Highest minimum interval set by live stream pressure or overflow across active sessions |
+| `inngest_statestore_catchup_pacing_waits_total` | Counter | `shard_kind` | Primary writes that waited after commit |
 | `inngest_statestore_catchup_pacing_wait_duration` | Histogram (`ms`) | `shard_kind` | **Design A3:** wait duration distribution (`~1.8 ms` mean in 1-AZ soak) |
 | `inngest_statestore_lease_renewals_total` | Counter | `result` | Periodic primary lease renewals (`ok` vs `err`) |
 | `inngest_statestore_lease_renewal_duration` | Histogram (`ms`) | `result` | Lease renewal RPC latency; healthy `< 5–20 ms` |
@@ -309,10 +314,10 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_quorum_commit_duration` | Histogram (`us`) | `shard_kind`, `result` | Append-to-quorum-commit latency |
 | `inngest_statestore_slow_follower_events_total` | Counter | `action` | `0` steady state; rises during network/NVMe brownouts |
 | `inngest_statestore_isr_changes_total` | Counter | `action`, `reason` | ISR shrinks/expands (`0` in steady state) |
-| `inngest_statestore_tombstone_outbox_depth` | Gauge | — | Pending cross-shard Idem tombstones (`0` steady state; cap `1024`) |
-| `inngest_statestore_tombstone_outbox_retries_total` | Counter | `result` | Retries delivering Idem tombstones |
+| `inngest_statestore_tombstone_outbox_depth` | Gauge | — | Queued tombstones across up to 64 lanes.  Each lane has 4,096 slots shared by pending deletes and queued keys, plus 8 delivery workers. |
+| `inngest_statestore_tombstone_outbox_retries_total` | Counter | `result` | Delivery retries and full lanes.  A full lane increments `result="backpressure"` and rejects new keyed deletes before they enter the WAL.  Retry the delete when capacity returns. |
 | `inngest_statestore_tombstone_outbox_delivered_total` | Counter | — | Delivered cross-shard tombstones |
-| `inngest_statestore_tombstone_outbox_failures_total` | Counter | `reason` | Watch `reason="queue_full"` or sustained exhaustion |
+| `inngest_statestore_tombstone_outbox_failures_total` | Counter | `reason` | Watch for exhausted retries.  The queue is in memory and shutdown can interrupt delivery. |
 | `inngest_statestore_tombstone_reemit_runs_total` | Counter | `result` | Recovery re-emission passes (`10m` window) |
 | `inngest_statestore_catchup_failures_total` | Counter | `shard_kind`, `kind`, `role`, `reason` | Reasons: `start_rpc`, `start_rejected`, `stall_timeout`, `tail_overflow`, `pacing_budget`, `live_stream`, `chunk_copy`, `install`, `replay`, `done_rpc`, `aborted`, `canceled`, `other` |
 | `inngest_statestore_catchup_retries_total` | Counter | `shard_kind` | Retries per shard kind (`1–14` total across 5h chaos soak) |
@@ -434,14 +439,14 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStoreWALPinned** | `inngest_statestore_wal_bytes > 2147483648` (2 GiB) | `5m` | Shared WAL growing past 2 GiB (normal `< 250 MiB`) → **[RB-5](#rb-5-shared-wal-disk-filling--stuck-fenced-shard)** |
 | **StateStoreStuckFencedEscalation** | `increase(inngest_statestore_stuck_fenced_escalations_total[10m]) > 0` | `0m` | Design A1 escalated a stuck fenced shard to protect WAL disk → **[RB-5](#rb-5-shared-wal-disk-filling--stuck-fenced-shard)** |
 | **StateStoreTailSubscriberOverflow** | `increase(inngest_statestore_tail_subscriber_overflows_total[5m]) > 0` | `0m` | Catchup tail overflowed despite A3 pacing → **[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)** |
-| **StateStoreCatchupPacingProlonged** | `sum(inngest_statestore_catchup_pacing_active_shards) > 0` | `3m` | A3 pacing actively throttling primary writes for >3m (session budget `4m`) → **[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)** |
+| **StateStoreCatchupPacingProlonged** | `sum(inngest_statestore_catchup_pacing_active_shards) > 0` | `3m` | Repeated or overlapping catchup sessions have paced primary writes for over 3 minutes → **[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)** |
 | **StateStoreRunIndexApproachingSoftLimit** | `(inngest_statestore_run_index_budget_used_bytes / inngest_statestore_run_index_budget_bytes) > 0.70` | `5m` | Plan scale-out before 85% soft shedding → **[RB-7](#rb-7-runindexbudget-soft-pressure-or-replay-overdraft)** |
 | **StateStoreRunIndexOverdraft** | `max(inngest_statestore_run_index_overdraft_bytes) > 0` | `2m` | Replay/replication exceeded budget → **[RB-7](#rb-7-runindexbudget-soft-pressure-or-replay-overdraft)** |
 | **StateStoreKVOverlayPressure** | `(inngest_statestore_kv_overlay_bytes / inngest_statestore_kv_overlay_budget_bytes) > 0.50` or `max(inngest_statestore_kv_pebble_write_stalls_active) > 0` | `2m` | KV write-bandwidth saturation → **[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)** |
 | **StateStoreTransportOverload** | `increase(inngest_statestore_transport_overloads_total[5m]) > 0` | `1m` | Transport bulk/pending budget saturated → check network & scale out |
-| **StateStoreRejectionsSustained** | `sum(rate(inngest_statestore_rejections_total{reason=~"limit_exceeded|overlay_full|slab_oom|index_full"}[2m])) > 1` | `2m` | Hot shard or node shedding client requests → check `/debug/topk` & **[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)** |
+| **StateStoreRejectionsSustained** | `sum(rate(inngest_statestore_rejections_total{reason=~"limit_exceeded|overlay_full|slab_oom|index_full|backpressure"}[2m])) > 1` | `2m` | Hot shard or node shedding client requests → check `/debug/topk` & **[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)** |
 | **StateStoreDiskWarning** | `inngest_statestore_disk_total_bytes > 0 and (inngest_statestore_disk_free_bytes / inngest_statestore_disk_total_bytes) < 0.25` | `10m` | Below 25% free NVMe on `volume="wal"` or `volume="data"` → inspect cold blocks & WAL |
-| **StateStoreTombstoneOutboxBacklog** | `max(inngest_statestore_tombstone_outbox_depth) > 256` or `increase(inngest_statestore_tombstone_outbox_failures_total[5m]) > 0` | `2m` | Cross-shard Idem tombstone delivery lagging (`cap=1024`) |
+| **StateStoreTombstoneOutboxBacklog** | `max(inngest_statestore_tombstone_outbox_depth) > 1024` or `increase(inngest_statestore_tombstone_outbox_retries_total{result="backpressure"}[5m]) > 0` or `increase(inngest_statestore_tombstone_outbox_failures_total[5m]) > 0` | `2m` | Cross-shard Idem tombstone delivery lagging or hitting backpressure (4,096 slots per lane) |
 | **StateStoreFailoverBlocked** | `increase(inngest_statestore_controller_failover_blocked_total[5m]) > 0` | `1m` | Safety breaker blocked failover (`RF1`, wiped primary, or correlated AZ brownout) |
 | **StateStoreLatencySLO** | Run Read `P99.9 > 15ms`; Run Write `P99.9 > 100ms`; KV Get `P99.9 > 30ms`; KV Set `P99.9 > 80ms` | `5m` | Sustained latency SLO breach → check host CPU, A3 pacing, primary skew ([RB-11](#rb-11-post-failover-primary-imbalance)) |
 
@@ -471,7 +476,7 @@ inngest statestore node \
   --shard-kinds=run,idem \
   --shards=12 \
   --idem-shards=12 \
-  --wal-delay=0s \
+  --wal-delay=1ms \
   --metrics=prometheus \
   --auth-token-file=/etc/statestore/auth.token \
   --tls-cert=/etc/statestore/tls.crt \
@@ -617,12 +622,12 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 **How Protection Works (Design A1 + Bug E):**
 - All shards on a node share one WAL; a single stuck/fenced follower can pin the oldest WAL checkpoint LSN.
 - **Time trigger (`10m`):** If an unprotected fenced follower has heard from its primary within `LeaseTTL`, A1 escalates it to `needs-catchup` (releasing its WAL pin).
-- **Byte trigger (`max(10% WAL disk free, 2 GiB)`):** Escalates unprotected fenced followers **even when the primary is unreachable** (e.g., long partition) so one partitioned shard can never ENOSPC the entire node. `InSync` followers wait a `1m` minimum fence window before byte escalation to avoid false triggers on normal term-change truncations.
+- **Byte trigger (`clamp(10% WAL disk free, 2 GiB, 16 GiB)`):** Escalates unprotected fenced followers **even when the primary is unreachable** (e.g., long partition) so one partitioned shard can never ENOSPC the entire node. `InSync` followers wait a `1m` minimum fence window before byte escalation to avoid false triggers on normal term-change truncations.
 - **Startup reclaim (Bug E):** Reclaims eligible sealed segments on boot so `<30s` crash-restart loops never accumulate WAL segments.
 
 **Operator Actions:**
-1. Inspect `/debug/shards` on the affected node: check shards with `fenced == true`, `needs_catchup == true`, lowest `applied_lsn` / `durable_lsn`, or non-empty `unhealthy_err`.
-2. Check `/debug/status` for `wal_reclaim_errors` and `wal.reclaim_blocked_by` / active checkpoints.
+1. Check `/debug/status` for `wal_reclaim_errors` and `wal.reclaim_blocked_by`.  The last reclaim pass reports the first retained segment that blocked deletion.  For `reason="floor"`, use its `shard_id`.  The segment stays until the safe LSN exceeds its maximum LSN for that shard.  A replay or concurrent reset can also hold a segment for one pass.
+2. Find that shard in `/debug/shards`.  Compare `checkpoint_lsn`, `min_active_pin_lsn`, `wal_registered`, `fenced` and `needs_catchup` across reclaim passes.  An active snapshot holds records after its cut.  For an Idem shard, correlate `active_catchup_sessions`, `last_catchup_err` and `idem_last_persist_err` with `catchup_failures_total{shard_kind="idem"}` on both peers.  A blocked checkpoint or fence can retain the same segment after the snapshot ends.
 3. If a shard is stuck because its primary is dead and unreachable across a partition, restore connectivity or confirm the shard is failing over on the Raft leader (`/debug/table`).
 4. If disk is `< 15%` free and a single non-primary shard is pinning the WAL, draining the node (`DrainNode`) or restarting it (if `RF=3` has 2 healthy peers elsewhere) lets catchup truncate and reclaim immediately.
 
@@ -633,8 +638,11 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 **Symptoms:** `inngest_statestore_catchup_pacing_active_shards > 0`, `catchup_pacing_waits_total` rising, elevated write `P99.9` (`100–350 ms`), or `tail_subscriber_overflows_total > 0`.
 
 **How Protection Works (Design A3):**
-- During catchup Phase 3a, if a hot shard's write rate prevents the catching-up follower from closing the gap for `3` consecutive non-shrinking passes (or `16` unpaced passes / `30s` stall), the primary enables gentle write pacing (`2 ms` up to `100 ms` per batch) so the follower converges without overflowing the 16,384-record replication tail buffer (`0` overflows in 2h/5h soaks).
-- A single catchup session has a **`4m` (`240s`) pacing budget** before aborting so a broken follower cannot throttle a primary indefinitely.
+- A3 delays replies after commit to slow primary writes during catchup. Each reservation extends the schedule by at most 100 ms. The schedule stops at 250 ms ahead of the current time. At that limit, multiple writes can share a slot and the write rate can exceed the replay target.
+- After two consecutive passes that shrink the gap, A3 can halve the session floor. Both live delivery and replay must support the faster rate. The slower of the two sets the lower bound. The live subscriber must stay below half its record and byte limits. A shorter effective interval reduces the remaining reservation time proportionally. Existing timers keep their wake times.
+- To measure saturation, divide `rate(inngest_statestore_catchup_pacing_saturated_total[1m])` by `rate(inngest_statestore_catchup_pacing_reservations_total[1m])` for the same node and shard kind during active pacing. Compare sustained saturation with replication lag, catchup failures and tail overflows. The three timing gauges export with the Prometheus suffix `_microseconds`. Each is an independent maximum and can come from a different shard.
+- A session can pace writes for at most 60 seconds or eight stall timeouts, whichever is shorter.  On expiry the primary clears the retry interval and forces one unpaced full snapshot for that follower.  Repeated polls at the same LSN do not count as replay work.  Live batch acknowledgments do not prove snapshot or replay progress.  During fallback replay the gap must reach a new minimum within four stall timeouts, or the primary ends the session and releases the WAL pin.
+- KV expiration pauses on paced shards.  Each batch stages at most 32 deletes.  KV replies wait for pacing after releasing the overlay records and the engine.  The timer leaves 10 ms for the reply when the context carries a deadline.
 
 **Operator Actions:**
 1. Short bursts (`< 60–90s`) during node replacement or disk wipe are **expected and healthy** — no action needed if `catchup_pacing_active_shards` returns to `0`.

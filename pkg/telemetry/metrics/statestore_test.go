@@ -82,6 +82,8 @@ func TestStatestoreMetrics(t *testing.T) {
 		"fences_total":                         {fn: IncrStatestoreFencesCounter},
 		"catchup_transfers_total":              {fn: IncrStatestoreCatchupTransfersCounter},
 		"catchup_transfer_bytes_total":         {fn: IncrStatestoreCatchupTransferBytesCounter, unit: "By"},
+		"catchup_pacing_reservations_total":    {fn: IncrStatestoreCatchupPacingReservationsCounter},
+		"catchup_pacing_saturated_total":       {fn: IncrStatestoreCatchupPacingSaturatedCounter},
 		"catchup_pacing_waits_total":           {fn: IncrStatestoreCatchupPacingWaitsCounter},
 		"catchup_failures_total":               {fn: IncrStatestoreCatchupFailuresCounter},
 		"catchup_retries_total":                {fn: IncrStatestoreCatchupRetriesCounter},
@@ -159,6 +161,9 @@ func TestStatestoreMetrics(t *testing.T) {
 		"repl_byte_budget_limit_bytes":      {fn: GaugeStatestoreReplByteBudgetLimitBytes, unit: "By"},
 		"lease_min_remaining_ms":            {fn: GaugeStatestoreLeaseMinRemainingMS, unit: "ms"},
 		"tombstone_outbox_depth":            {fn: GaugeStatestoreTombstoneOutboxDepth},
+		"catchup_pacing_reservation_horizon": {fn: GaugeStatestoreCatchupPacingReservationHorizon, unit: "us"},
+		"catchup_pacing_interval":           {fn: GaugeStatestoreCatchupPacingInterval, unit: "us"},
+		"catchup_pacing_min_interval":       {fn: GaugeStatestoreCatchupPacingMinInterval, unit: "us"},
 		"catchup_pacing_active_shards":      {fn: GaugeStatestoreCatchupPacingActiveShards},
 	}
 
@@ -447,6 +452,11 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreCatchupTransferBytesCounter(ctx, 65536, cOpt)
 	HistogramStatestoreCatchupTransferDuration(ctx, 100*time.Millisecond, hOpt)
 	GaugeStatestoreCatchupPacingActiveShards(ctx, 2, gOpt)
+	GaugeStatestoreCatchupPacingReservationHorizon(ctx, 250000, gOpt)
+	GaugeStatestoreCatchupPacingInterval(ctx, 2000, gOpt)
+	GaugeStatestoreCatchupPacingMinInterval(ctx, 1000, gOpt)
+	IncrStatestoreCatchupPacingReservationsCounter(ctx, 4, cOpt)
+	IncrStatestoreCatchupPacingSaturatedCounter(ctx, 2, cOpt)
 	IncrStatestoreCatchupPacingWaitsCounter(ctx, 1, cOpt)
 	HistogramStatestoreCatchupPacingWaitDuration(ctx, 25*time.Millisecond, hOpt)
 	IncrStatestoreLeaseRenewalsCounter(ctx, 1, cOpt)
@@ -482,12 +492,29 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (123 statestore metrics + target_info).
+	pacing := map[string]float64{
+		"inngest_statestore_catchup_pacing_reservation_horizon_microseconds": 250000,
+		"inngest_statestore_catchup_pacing_interval_microseconds":            2000,
+		"inngest_statestore_catchup_pacing_min_interval_microseconds":        1000,
+		"inngest_statestore_catchup_pacing_reservations_total":               4,
+		"inngest_statestore_catchup_pacing_saturated_total":                  2,
+	}
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
+		if want, ok := pacing[fam.GetName()]; ok {
+			require.Len(t, fam.Metric, 1)
+			m := fam.Metric[0]
+			if m.Gauge != nil {
+				require.Equal(t, want, m.Gauge.GetValue(), fam.GetName())
+			} else {
+				require.Equal(t, want, m.Counter.GetValue(), fam.GetName())
+			}
+			delete(pacing, fam.GetName())
+		}
 	}
-	require.Equal(t, 123, statestoreCount)
+	require.Empty(t, pacing)
+	require.Equal(t, 128, statestoreCount)
 }

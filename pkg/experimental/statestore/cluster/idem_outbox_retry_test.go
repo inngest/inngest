@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/stretchr/testify/require"
 )
 
 type captureSlogHandler struct {
@@ -609,9 +612,16 @@ func TestIdemOutboxPerShardLanesPreventCrossShardStarvation(t *testing.T) {
 	}
 	defer func() { _ = n.Close() }()
 
+	enqueue := func(item engine.DeletedTombstoneInfo) {
+		t.Helper()
+		lane := tombstoneLaneForItem(tbl, item)
+		require.True(t, n.reserveTombstoneSlot(lane))
+		require.True(t, n.enqueueReservedTombstone(tombstoneReservation{lane: lane, item: item}))
+	}
+
 	// Saturate the failing shard's workers on a frozen SimClock.
 	for i, k := range failingKeys {
-		n.enqueueSingleTombstone(engine.DeletedTombstoneInfo{
+		enqueue(engine.DeletedTombstoneInfo{
 			RunID:       rng.NewULID(uint64(clk.NowMS() + int64(i))),
 			GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: k},
 			ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
@@ -628,7 +638,7 @@ func TestIdemOutboxPerShardLanesPreventCrossShardStarvation(t *testing.T) {
 	// Now enqueue tombstones for the healthy shard WITHOUT advancing SimClock.
 	// If lanes were shared, all workers would be stuck sleeping on failingShardID.
 	for i, k := range healthyKeys {
-		n.enqueueSingleTombstone(engine.DeletedTombstoneInfo{
+		enqueue(engine.DeletedTombstoneInfo{
 			RunID:       rng.NewULID(uint64(clk.NowMS() + 100 + int64(i))),
 			GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: k},
 			ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
@@ -639,5 +649,140 @@ func TestIdemOutboxPerShardLanesPreventCrossShardStarvation(t *testing.T) {
 	case <-healthyDone:
 	case <-time.After(time.Second):
 		t.Fatalf("healthy shard starved by failing shard: acked=%d/%d", healthyAcked.Load(), len(healthyKeys))
+	}
+}
+
+func TestIdemOutboxBackpressure(t *testing.T) {
+	ctx := t.Context()
+	emb, err := NewEmbedded(ctx, EmbeddedConfig{
+		KeyTTL:     24 * time.Hour,
+		EngineOpts: []engine.Option{engine.WithArenaBytes(8 << 20), engine.WithMaxRuns(128)},
+	})
+	require.NoError(t, err)
+	defer emb.Close()
+	n, c := emb.Node(), emb.Client()
+	id := sim.NewRand(9006).NewULID(uint64(n.clock.NowMS()))
+	old := record.GlobalKeyRef{Namespace: "acct", Key: "old-key"}
+	key := record.GlobalKeyRef{Namespace: "acct", Key: "new-key"}
+	for _, k := range []record.GlobalKeyRef{old, key} {
+		_, err = c.CreateRecord(ctx, record.CreateRecordReq{
+			ID: id, Meta: record.RecordMeta{ID: id, Body: []byte(`{}`)},
+			Events: [][]byte{[]byte(`{}`)}, Keys: record.RecordKeys{GlobalKey: &k},
+			ReplaceIfExists: true,
+		})
+		require.NoError(t, err)
+	}
+	lane := tombstoneLaneForItem(n.currentTable(), engine.DeletedTombstoneInfo{GlobalKey: key})
+	// leave room for the new key only.  rejecting the old key must
+	// return the first slot and leave the run intact.
+	const reserved = defaultIdemTombstoneShardQueue - 1
+	for range reserved {
+		require.True(t, n.reserveTombstoneSlot(lane))
+	}
+	require.Equal(t, int64(reserved), n.tombstoneQueueDepth())
+	req := record.DeleteRecordReq{ID: id}
+	err = c.DeleteRecord(ctx, req)
+	overload, ok := shard.IsOverload(err)
+	require.True(t, ok, "got %v", err)
+	require.Equal(t, shard.OverloadBackpressure, overload.Reason)
+	exists, err := c.RecordExists(ctx, id)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, int64(reserved), n.tombstoneSlots[lane].Load())
+	require.Equal(t, int64(reserved), n.tombstoneQueueDepth())
+	require.Zero(t, n.tombstoneDroppedTotal.Load())
+	n.tombstoneSlots[lane].Add(-reserved)
+	require.NoError(t, c.DeleteRecord(ctx, req))
+	require.NoError(t, n.DrainTombstones(ctx))
+	require.Zero(t, n.tombstoneSlots[lane].Load())
+	require.Zero(t, n.tombstoneQueueDepth())
+	require.Zero(t, n.tombstonePending.Load())
+	for _, k := range []record.GlobalKeyRef{old, key} {
+		result, err := c.LookupKey(ctx, k, nil)
+		require.NoError(t, err)
+		require.Equal(t, record.TTLKeyTombstone, result.Status)
+	}
+}
+
+func TestStuckFenceByteCap(t *testing.T) {
+	const giB = uint64(1 << 30)
+
+	cases := []struct {
+		name      string
+		override  int64
+		walDir    string
+		diskFree  uint64
+		wantBytes int64
+	}{
+		{
+			name:      "no_path_uses_min",
+			wantBytes: DefaultStuckFenceEscalateMinBytes,
+		},
+		{
+			name:      "zero_free_clamps_to_min",
+			walDir:    "/fake/wal",
+			diskFree:  0,
+			wantBytes: DefaultStuckFenceEscalateMinBytes,
+		},
+		{
+			name:      "below_min_clamps_to_2GiB",
+			walDir:    "/fake/wal",
+			diskFree:  10 * giB, // 10% = 1 GiB
+			wantBytes: DefaultStuckFenceEscalateMinBytes,
+		},
+		{
+			name:      "within_range_uses_10pct",
+			walDir:    "/fake/wal",
+			diskFree:  80 * giB, // 10% = 8 GiB
+			wantBytes: int64(8 * giB),
+		},
+		{
+			name:      "above_max_clamps_to_16GiB",
+			walDir:    "/fake/wal",
+			diskFree:  500 * giB, // 10% = 50 GiB
+			wantBytes: DefaultStuckFenceEscalateMaxBytes,
+		},
+		{
+			name:      "max_uint64_clamps_to_16GiB",
+			walDir:    "/fake/wal",
+			diskFree:  math.MaxUint64,
+			wantBytes: DefaultStuckFenceEscalateMaxBytes,
+		},
+		{
+			name:      "explicit_positive_override_below_min",
+			override:  512 << 20,
+			walDir:    "/fake/wal",
+			diskFree:  80 * giB,
+			wantBytes: 512 << 20,
+		},
+		{
+			name:      "explicit_positive_override_above_max",
+			override:  32 << 30,
+			walDir:    "/fake/wal",
+			diskFree:  500 * giB,
+			wantBytes: 32 << 30,
+		},
+		{
+			name:      "explicit_negative_override_disables",
+			override:  -1,
+			walDir:    "/fake/wal",
+			diskFree:  80 * giB,
+			wantBytes: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &Node{
+				cfg: NodeConfig{
+					WALDir:                  tc.walDir,
+					StuckFenceEscalateBytes: tc.override,
+				},
+				diskSpaceProbe: func(string) (uint64, uint64) {
+					return tc.diskFree, tc.diskFree * 2
+				},
+			}
+			require.Equal(t, tc.wantBytes, n.stuckFenceByteCap())
+		})
 	}
 }
