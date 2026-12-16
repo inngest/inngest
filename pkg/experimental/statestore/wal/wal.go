@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -26,6 +27,8 @@ var (
 	ErrWALHalted = errors.New("statestore/wal: halted after durability I/O error")
 	// ErrWALClosed is returned when operating on a closed WAL.
 	ErrWALClosed = errors.New("statestore/wal: closed")
+	// ErrReplayLimit means the shard range exceeds the scan limits.  no segment is pinned or read.
+	ErrReplayLimit = errors.New("statestore/wal: shard replay exceeds scan limits")
 	// ErrNonMonotonicLSN is returned when a caller-assigned LSN is not strictly
 	// greater than the WAL's last assigned LSN.
 	ErrNonMonotonicLSN = errors.New("statestore/wal: non-monotonic LSN")
@@ -3632,7 +3635,7 @@ func (w *WAL) Replay(fromLSN uint64, fn func(Record) error) error {
 	defer w.unpinReplayPlans(plans)
 
 	for i := range plans {
-		if err := w.replaySegmentPlan(&plans[i], false, 0, fromLSN, 0, resetPosCopy, truncatesCopy, nil, fn); err != nil {
+		if err := w.replaySegmentPlan(context.Background(), &plans[i], false, 0, fromLSN, 0, resetPosCopy, truncatesCopy, nil, fn); err != nil {
 			return err
 		}
 	}
@@ -3656,6 +3659,22 @@ func (w *WAL) ReplayShard(shardID uint32, fromLSN uint64, fn func(Record) error)
 // completely off-lock so concurrent writers and readers on other shards are
 // never blocked by replay disk I/O or callbacks.
 func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(Record) error) error {
+	return w.ReplayShardRangeContext(context.Background(), shardID, fromLSN, maxLSN, ReplayLimits{}, fn)
+}
+
+// ReplayLimits bounds the number of matching segments and their byte spans.
+// a zero value leaves that limit off.
+type ReplayLimits struct {
+	MaxSegments int
+	MaxBytes    int64
+}
+
+// ReplayShardRangeContext checks the limits before it pins any segment.
+// cancellation stops the scan between reads and callbacks so reclaim can resume.
+func (w *WAL) ReplayShardRangeContext(ctx context.Context, shardID uint32, fromLSN, maxLSN uint64, limits ReplayLimits, fn func(Record) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w.mu.Lock()
 	if w.closed || w.closing {
 		w.mu.Unlock()
@@ -3670,7 +3689,12 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 	}
 
 	var plans []replaySegPlan
+	remaining := limits.MaxBytes
 	for _, seg := range w.segments {
+		if err := ctx.Err(); err != nil {
+			w.mu.Unlock()
+			return err
+		}
 		if seg.recordCount == 0 {
 			continue
 		}
@@ -3694,7 +3718,15 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 			skipBatchOff = resetLoc.batchOff
 			skipUpToIdx = resetLoc.recIdx
 		}
-		seg.pinCount++
+		// LastOff points to the start of the last batch.  use the end of
+		// the segment data to include that batch without reading its header.
+		dataEnd := seg.endOfBatches()
+		if (limits.MaxSegments > 0 && len(plans) >= limits.MaxSegments) ||
+			(limits.MaxBytes > 0 && dataEnd-startOff > remaining) {
+			w.mu.Unlock()
+			return ErrReplayLimit
+		}
+		remaining -= dataEnd - startOff
 		plans = append(plans, replaySegPlan{
 			seg:          seg,
 			segID:        seg.id,
@@ -3702,7 +3734,7 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 			file:         seg.file,
 			startOff:     startOff,
 			endLimit:     int64(span.LastOff),
-			dataEnd:      seg.endOfBatches(),
+			dataEnd:      dataEnd,
 			skipBatchOff: skipBatchOff,
 			skipUpToIdx:  skipUpToIdx,
 		})
@@ -3711,17 +3743,20 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 		w.mu.Unlock()
 		return nil
 	}
+	for i := range plans {
+		plans[i].seg.pinCount++
+	}
 	w.activeReplays++
 	w.mu.Unlock()
 
 	defer w.unpinReplayPlans(plans)
 
 	for i := range plans {
-		if err := w.replaySegmentPlan(&plans[i], true, shardID, fromLSN, maxLSN, nil, nil, shardTruncs, fn); err != nil {
+		if err := w.replaySegmentPlan(ctx, &plans[i], true, shardID, fromLSN, maxLSN, nil, nil, shardTruncs, fn); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *segmentMeta) endOfBatches() int64 {
@@ -3737,6 +3772,7 @@ func (s *segmentMeta) endOfBatches() int64 {
 // is the exclusive end of batch data. When plan.skipBatchOff >= 0, records at
 // batch offset plan.skipBatchOff with index <= plan.skipUpToIdx are skipped.
 func (w *WAL) replaySegmentPlan(
+	ctx context.Context,
 	plan *replaySegPlan,
 	filterShard bool,
 	shardID uint32,
@@ -3747,6 +3783,9 @@ func (w *WAL) replaySegmentPlan(
 	shardTruncs []shardTruncateRule,
 	fn func(Record) error,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var f sys.File
 	var closeAfter bool
 	if plan.file != nil {
@@ -3776,6 +3815,9 @@ func (w *WAL) replaySegmentPlan(
 
 	var compScratch []byte
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if filterShard {
 			if off > plan.endLimit || off >= dataEnd {
 				break
@@ -3807,6 +3849,9 @@ func (w *WAL) replaySegmentPlan(
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var payload []byte
 		if bhdr.Flags&batchFlagLZ4 != 0 {
 			// For LZ4 batches, compressed bytes are decompressed into a fresh
@@ -3824,6 +3869,9 @@ func (w *WAL) replaySegmentPlan(
 		}
 		if _, err := readFullAt(f, payload, off+BatchHeaderSize); err != nil {
 			return fmt.Errorf("statestore/wal: read batch payload %s@%d: %w", plan.segName, off, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		recs, _, _, err := decodeBatchPayloadWithCommitsInto(plan.segID, hdrRaw[:], bhdr, payload, nil, false, true)
 		if err != nil {
@@ -3878,6 +3926,9 @@ func (w *WAL) replaySegmentPlan(
 			}
 			if maxLSN > 0 && rec.LSN > maxLSN {
 				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if err := fn(rec); err != nil {
 				return err
