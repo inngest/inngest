@@ -426,3 +426,212 @@ func TestProvisionalLeaseTracking_CheckpointRestore(t *testing.T) {
 		t.Fatalf("restored pointer summary unexpected: %+v (want leaseUntil=%d)", list, wantLeaseUntil)
 	}
 }
+
+func TestProvisionalWindowAIMD_PipeliningAndResets(t *testing.T) {
+	ctx := context.Background()
+	var hub *ReadyHub
+	tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+		hub = NewReadyHub(o.Clock, 0, 16)
+		o.Observer = hub
+		o.MaxKHot = 512
+	})
+	defer func() {
+		_ = tbl.Close()
+		hub.Close()
+	}()
+
+	ptr := makeScopedPtr(11, 12, 13, 14, 1, 77)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	for i := range 400 {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("aimd-%d", i)),
+			GroupID: gid,
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	confirmBatch := func(items []queue.ClaimedItem) {
+		t.Helper()
+		reqs := make([]queue.ConfirmLeaseReq, len(items))
+		for i, it := range items {
+			reqs[i] = queue.ConfirmLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				LeaseTTLMS: 30_000,
+			}
+		}
+		resp, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{Items: reqs})
+		if err != nil {
+			t.Fatalf("ConfirmLeaseBatch: %v", err)
+		}
+		for i, r := range resp.Results {
+			if r.Err != nil {
+				t.Fatalf("ConfirmLeaseBatch[%d]: %v", i, r.Err)
+			}
+		}
+	}
+
+	// 1. Fresh bucket starts at provLimit = 1: first provisional batch immediately defers.
+	b1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 32, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || len(b1.Items) != 32 {
+		t.Fatalf("ClaimBatch b1: len=%d err=%v", len(b1.Items), err)
+	}
+	if !hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("fresh bucket must defer in ReadyHub on first provisional batch (provLimit=1)")
+	}
+	if _, _, _, _, ok := hub.SelectNext(clk.NowMS(), 0); ok {
+		t.Fatal("fresh bucket with active provisional batch must not be selectable")
+	}
+
+	// 2. Clean ConfirmLeaseBatch grows provLimit from 1 -> 33: next 32-item batch
+	//    stays selectable (provisionalCount 32 < 33) so a 2nd executor can pipeline!
+	confirmBatch(b1.Items)
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("bucket should be selectable immediately after confirming b1")
+	}
+
+	b2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 32, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || len(b2.Items) != 32 {
+		t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
+	}
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("after 32 clean confirms (provLimit=33), 32 in-flight provisional items must NOT defer bucket")
+	}
+	if gotPtr, _, _, _, ok := hub.SelectNext(clk.NowMS(), 0); !ok || gotPtr != ptr {
+		t.Fatalf("pipelined 2nd executor SelectNext=(%v, %v), want (%v, true)", gotPtr, ok, ptr)
+	}
+
+	// 3. Second concurrent batch pushes provisionalCount to 64 >= 33 -> now defers until confirms land.
+	b3, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 32, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || len(b3.Items) != 32 {
+		t.Fatalf("ClaimBatch b3: len=%d err=%v", len(b3.Items), err)
+	}
+	if !hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("provisionalCount=64 >= provLimit=33 must defer bucket")
+	}
+
+	// Confirming b2 drops provisionalCount 64 -> 32 and grows provLimit 33 -> 65 -> immediately un-defers!
+	confirmBatch(b2.Items)
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("after confirming b2 (provisionalCount=32 < provLimit=65), bucket must immediately un-defer")
+	}
+
+	// 4. OpUnclaim snaps provLimit immediately back to 1; since b3 still has 31
+	//    provisional items in flight, bucket immediately re-defers!
+	if err := tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer: ptr,
+		Items:   []queue.AckLeaseReq{{ItemIDHash: b3.Items[0].ItemIDHash, LeaseToken: b3.Items[0].LeaseToken}},
+	}); err != nil {
+		t.Fatalf("Unclaim b3[0]: %v", err)
+	}
+	if !hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("OpUnclaim must snap provLimit back to 1 and immediately defer while remaining provisional leases exist")
+	}
+
+	// Confirm remaining b3 items (31 items -> provLimit grows 1 -> 32), then test ParkBucket reset.
+	confirmBatch(b3.Items[1:])
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("bucket should be selectable after confirming remaining b3 items")
+	}
+
+	// 5. ParkBucket + UnparkBucket resets provLimit back to 1 so post-park probe is strict single-batch.
+	if err := tbl.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr, WakeAtMS: clk.NowMS() + 1_000}); err != nil {
+		t.Fatalf("ParkBucket: %v", err)
+	}
+	clk.Advance(2 * time.Second)
+	if _, err := tbl.PromoteDue(ctx, clk.NowMS()); err != nil {
+		t.Fatalf("PromoteDue: %v", err)
+	}
+	b4, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 2_000, Provisional: true})
+	if err != nil || len(b4.Items) != 1 {
+		t.Fatalf("ClaimBatch b4: len=%d err=%v", len(b4.Items), err)
+	}
+	if !hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("post-park bucket must reset provLimit=1 and defer on 1st provisional item")
+	}
+
+	// 6. Confirm b4 (provLimit 1 -> 2), claim 2 items, let 1 expire via Scavenge -> resets provLimit back to 1!
+	confirmBatch(b4.Items)
+	b5, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 1_000, Provisional: true})
+	if err != nil || len(b5.Items) != 1 {
+		t.Fatalf("ClaimBatch b5: len=%d err=%v", len(b5.Items), err)
+	}
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("with provLimit=2 and 1 provisional item, bucket should not defer")
+	}
+	clk.Advance(2 * time.Second)
+	if _, err := tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10}); err != nil {
+		t.Fatalf("Scavenge: %v", err)
+	}
+	// Next single provisional claim after provisional expiry scavenge must defer again (provLimit == 1).
+	b6, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || len(b6.Items) != 1 {
+		t.Fatalf("ClaimBatch b6: len=%d err=%v", len(b6.Items), err)
+	}
+	if !hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("provisional scavenge expiry must reset provLimit=1 so next provisional claim defers")
+	}
+
+	// 7. Verify cap at DefaultMaxProvisionalWindow (256).
+	confirmBatch(b6.Items)
+	for range 10 {
+		b, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 32, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil {
+			t.Fatalf("ClaimBatch ramp: %v", err)
+		}
+		if len(b.Items) == 0 {
+			break
+		}
+		confirmBatch(b.Items)
+	}
+	st := tbl.stripeOf(ptr)
+	st.mu.Lock()
+	gotLimit := st.ptrs[ptr].provLimit
+	st.mu.Unlock()
+	if gotLimit != DefaultMaxProvisionalWindow {
+		t.Fatalf("provLimit=%d, want cap %d", gotLimit, DefaultMaxProvisionalWindow)
+	}
+
+	// 8. FIFO sequential queues must NEVER grow provLimit > 1 or allow concurrent provisional claims.
+	seqPtr := makeScopedPtr(11, 12, 13, 14, 1, 78)
+	for i := range 5 {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:    seqPtr,
+			ItemID:     []byte(fmt.Sprintf("seq-aimd-%d", i)),
+			GroupID:    gid,
+			AtMS:       clk.NowMS(),
+			Sequential: true,
+		}); err != nil {
+			t.Fatalf("Enqueue seq %d: %v", i, err)
+		}
+	}
+	for i := range 3 {
+		sb, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(sb.Items) != 1 {
+			t.Fatalf("sequential ClaimBatch %d: len=%d err=%v (want 1)", i, len(sb.Items), err)
+		}
+		confirmBatch(sb.Items)
+		// Still in-progress (confirmed, not acked): sequential bucket must not yield a 2nd item.
+		sb2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(sb2.Items) != 0 {
+			t.Fatalf("sequential ClaimBatch while in-prog %d: len=%d err=%v (want 0)", i, len(sb2.Items), err)
+		}
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: sb.Items[0].ItemIDHash, LeaseToken: sb.Items[0].LeaseToken}); err != nil {
+			t.Fatalf("AckLease seq %d: %v", i, err)
+		}
+	}
+	seqSt := tbl.stripeOf(seqPtr)
+	seqSt.mu.Lock()
+	seqLimit := seqSt.ptrs[seqPtr].effectiveProvLimitLocked()
+	seqSt.mu.Unlock()
+	if seqLimit != 1 {
+		t.Fatalf("sequential bucket effectiveProvLimitLocked=%d, want 1", seqLimit)
+	}
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}

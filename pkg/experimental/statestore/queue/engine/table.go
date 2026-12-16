@@ -173,7 +173,14 @@ type pointerState struct {
 	inProgCount             int64
 	provisionalCount        int64 // subset of inProgCount with Provisional == true
 	provisionalLeaseUntilMS int64 // max LeaseExpiresAtMS across active provisional leases on ptr
-	normPoppedMaxAtMS       int64 // highest AtMS popped from monotonic LaneNormal since last empty
+	// provLimit is the primary-local AIMD provisional concurrency window (in
+	// items, effective value clamped to [1, DefaultMaxProvisionalWindow]). Starts
+	// at 1 (strict single-probe after cold start, failover, unclaim, park, or
+	// provisional expiry) and grows on clean ConfirmLease applies so healthy hot
+	// buckets can pipeline multiple provisional batches across executors without
+	// stalling on ConfirmLeaseBatch RTT.
+	provLimit         int64
+	normPoppedMaxAtMS int64 // highest AtMS popped from monotonic LaneNormal since last empty
 	parked                  bool
 	wakeAtMS                int64
 	lastUnparkedAtMS        int64
@@ -222,6 +229,51 @@ type pointerState struct {
 	ackWinCur  uint32
 	ackWinPrev uint32
 	lastAckMS  int64
+}
+
+// DefaultMaxProvisionalWindow caps the per-pointer AIMD provisional concurrency
+// window (256 items = 8 x 32-item claim batches). A fresh, cold, post-failover,
+// or recently parked/unclaimed bucket starts at provLimit = 1 so only one
+// executor probes it against CapacityManager / external constraints before
+// parking on rejection. Each clean ConfirmLease grows provLimit by 1 up to
+// DefaultMaxProvisionalWindow, allowing healthy hot buckets to pipeline up to
+// 8 concurrent provisional batches across executors instead of stalling on a
+// ConfirmLeaseBatch RTT. Any OpUnclaim, OpRequeue of a provisional lease,
+// OpParkBucket, or provisional scavenge expiry snaps provLimit back to 1 to
+// prevent constraint-check thundering herds.
+// Higher: more concurrent provisional batches pipelined on a single hot L5
+// bucket, at the cost of a wider blast radius if it suddenly hits a limit.
+// Lower (1 = strict single-probe): eliminates concurrent probes on sudden
+// throttling, at the cost of capping a single L5 bucket to
+// batchSize / (claimRTT + confirmRTT).
+const DefaultMaxProvisionalWindow int64 = 256
+
+func (ps *pointerState) effectiveProvLimitLocked() int64 {
+	if ps.sequential || ps.provLimit <= 1 {
+		return 1
+	}
+	return ps.provLimit
+}
+
+func (ps *pointerState) awaitingConfirmLocked() bool {
+	return ps.provisionalCount >= ps.effectiveProvLimitLocked()
+}
+
+func (ps *pointerState) onProvisionalConfirmedLocked() {
+	if ps.sequential {
+		ps.provLimit = 1
+		return
+	}
+	if ps.provLimit < 1 {
+		ps.provLimit = 1
+	}
+	if ps.provLimit < DefaultMaxProvisionalWindow {
+		ps.provLimit++
+	}
+}
+
+func (ps *pointerState) resetProvisionalWindowLocked() {
+	ps.provLimit = 1
 }
 
 func (ps *pointerState) addProvisionalLocked(expiresAtMS int64) {
@@ -2462,8 +2514,11 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 	}
 	if ps.canBeReady() {
 		if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
-			awaiting := ps.provisionalCount > 0
-			leaseUntil := ps.provisionalLeaseUntilMS
+			awaiting := ps.awaitingConfirmLocked()
+			var leaseUntil int64
+			if awaiting {
+				leaseUntil = ps.provisionalLeaseUntilMS
+			}
 			isDelta := !ps.coldMetaLoaded
 			if !ps.isReady {
 				ps.isReady = true

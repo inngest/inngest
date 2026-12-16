@@ -615,7 +615,8 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation) error {
 			if ps := st.ptrs[ptr]; ps != nil {
 				if !stillProvisional {
 					ps.decProvisionalLocked()
-					if !ps.coldMetaLoaded && ps.provisionalCount == 0 {
+					ps.onProvisionalConfirmedLocked()
+					if !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
 						ps.readyEventSeq = t.readyGen.Add(1)
 						notifyExternal = true
 					}
@@ -966,6 +967,12 @@ func (t *Table) reinsertFromInProgLocked(
 	t.releaseInProgCountsLocked(removed)
 	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 		psOld.releaseInProgLocked(removed)
+		if removed.Provisional {
+			// Returning any provisional lease without confirming (OpUnclaim,
+			// provisional requeue, or provisional scavenge expiry) snaps the
+			// AIMD provisional window back to 1 (strict single-probe).
+			psOld.resetProvisionalWindowLocked()
+		}
 	}
 	if movePtr {
 		if removed.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(newPtr) {

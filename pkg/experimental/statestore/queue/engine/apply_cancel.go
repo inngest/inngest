@@ -601,6 +601,7 @@ func (t *Table) applyParkBucketLocked(m *Mutation) {
 	ps.readyEventSeq = seq
 	ps.parked = true
 	ps.wakeAtMS = m.WakeAtMS
+	ps.resetProvisionalWindowLocked()
 	ps.stateRev++
 	t.l0.SetParked(m.Pointer, m.WakeAtMS)
 	if t.observer != nil {

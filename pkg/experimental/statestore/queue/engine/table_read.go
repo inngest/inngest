@@ -2585,6 +2585,7 @@ type readyHotEntryRec struct {
 	suppressed              bool // parked, paused, or sequential-busy in DRAM
 	deltaBacklog            int64
 	provisionalCount        int64
+	awaitingConfirm         bool
 	provisionalLeaseUntilMS int64
 }
 
@@ -2598,6 +2599,11 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 			paused := t.scopeCtrl.IsPointerPaused(ptr)
 			seqBusy := ps.sequential && ps.inProgCount > 0
 			suppressed := ps.parked || paused || seqBusy
+			awaiting := ps.awaitingConfirmLocked()
+			var leaseUntil int64
+			if awaiting {
+				leaseUntil = ps.provisionalLeaseUntilMS
+			}
 			if ps.isReady && !suppressed && ps.canBeReady() {
 				if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
 					idx := len(out)
@@ -2608,15 +2614,16 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 						Count:                   ps.backlog(),
 						Priority:                t.scopeCtrl.ResolvePriority(ptr),
 						ProvisionalCount:        ps.provisionalCount,
-						AwaitingConfirm:         ps.provisionalCount > 0,
-						ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+						AwaitingConfirm:         awaiting,
+						ProvisionalLeaseUntilMS: leaseUntil,
 					})
 					hotIdx[ptr] = readyHotEntryRec{
 						idx:                     idx,
 						coldMetaLoaded:          ps.coldMetaLoaded,
 						deltaBacklog:            ps.backlog(),
 						provisionalCount:        ps.provisionalCount,
-						provisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+						awaitingConfirm:         awaiting,
+						provisionalLeaseUntilMS: leaseUntil,
 					}
 					continue
 				}
@@ -2631,7 +2638,8 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 				suppressed:              suppressed,
 				deltaBacklog:            ps.backlog(),
 				provisionalCount:        ps.provisionalCount,
-				provisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+				awaitingConfirm:         awaiting,
+				provisionalLeaseUntilMS: leaseUntil,
 			}
 		}
 		st.mu.Unlock()
@@ -2663,7 +2671,7 @@ func (t *Table) mergeEvictedReadyCandidates(out []queue.ReadyEvent, hotIdx map[q
 				Count:                   rec.deltaBacklog + cand.ColdCount,
 				Priority:                t.scopeCtrl.ResolvePriority(cand.Pointer),
 				ProvisionalCount:        rec.provisionalCount,
-				AwaitingConfirm:         rec.provisionalCount > 0,
+				AwaitingConfirm:         rec.awaitingConfirm,
 				ProvisionalLeaseUntilMS: rec.provisionalLeaseUntilMS,
 			})
 			continue
@@ -2709,6 +2717,11 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 				if !hasMin {
 					continue
 				}
+				awaiting := ps.awaitingConfirmLocked()
+				var leaseUntil int64
+				if awaiting {
+					leaseUntil = ps.provisionalLeaseUntilMS
+				}
 				out = append(out, queue.ReadyEvent{
 					Kind:                    queue.ReadyEventReady,
 					Pointer:                 ptr,
@@ -2716,8 +2729,8 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 					Count:                   ps.backlog(),
 					Priority:                t.scopeCtrl.ResolvePriority(ptr),
 					ProvisionalCount:        ps.provisionalCount,
-					AwaitingConfirm:         ps.provisionalCount > 0,
-					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					AwaitingConfirm:         awaiting,
+					ProvisionalLeaseUntilMS: leaseUntil,
 				})
 			}
 			st.mu.Unlock()
@@ -2971,6 +2984,7 @@ func (t *Table) scanColdOverflowPass(
 			suppressed := false
 			alreadyLoaded := false
 			var provCount int64
+			var provAwaiting bool
 			var provUntilMS int64
 			var eventSeq uint64
 
@@ -2987,6 +3001,7 @@ func (t *Table) scanColdOverflowPass(
 						minAt = hotMin
 					}
 					provCount = ps.provisionalCount
+					provAwaiting = ps.awaitingConfirmLocked()
 					provUntilMS = ps.provisionalLeaseUntilMS
 					eventSeq = ps.readyEventSeq
 				}
@@ -2997,7 +3012,7 @@ func (t *Table) scanColdOverflowPass(
 			if suppressed || alreadyLoaded {
 				continue
 			}
-			if provCount > 0 && provUntilMS > nowMS {
+			if provAwaiting && provUntilMS > nowMS {
 				if !out.hasConfirmWake || provUntilMS < out.nextConfirmAt {
 					out.nextConfirmAt = provUntilMS
 					out.hasConfirmWake = true
@@ -3227,7 +3242,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 				if !hasMin {
 					continue
 				}
-				if ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS {
+				if ps.awaitingConfirmLocked() && ps.provisionalLeaseUntilMS > nowMS {
 					dramSkippedAny = true
 					out.foldConfirmWake(ps.provisionalLeaseUntilMS)
 					dramDeferred = append(dramDeferred, queue.ReadyEvent{
@@ -3550,6 +3565,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 				suppressed := false
 				alreadyLoaded := false
 				var provCount int64
+				var provAwaiting bool
 				var provUntilMS int64
 				var eventSeq uint64
 				st := t.stripeOf(cand.Pointer)
@@ -3565,6 +3581,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 							minAt = hotMin
 						}
 						provCount = ps.provisionalCount
+						provAwaiting = ps.awaitingConfirmLocked()
 						provUntilMS = ps.provisionalLeaseUntilMS
 						eventSeq = ps.readyEventSeq
 					}
@@ -3575,7 +3592,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 				if suppressed || alreadyLoaded {
 					continue
 				}
-				if provCount > 0 && provUntilMS > nowMS {
+				if provAwaiting && provUntilMS > nowMS {
 					deferredEvents = append(deferredEvents, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 cand.Pointer,
@@ -3813,7 +3830,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					if !hasMin {
 						continue
 					}
-					awaiting := ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS
+					awaiting := ps.awaitingConfirmLocked() && ps.provisionalLeaseUntilMS > nowMS
 					var leaseUntil int64
 					if awaiting {
 						leaseUntil = ps.provisionalLeaseUntilMS
@@ -3852,6 +3869,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					hotMinAt       int64
 					hasHotMin      bool
 					provCount      int64
+					provAwaiting   bool
 					provUntilMS    int64
 					eventSeq       uint64
 				)
@@ -3864,6 +3882,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					deltaBacklog = ps.backlog()
 					hotMinAt, hasHotMin = ps.minHotOrColdAtMS()
 					provCount = ps.provisionalCount
+					provAwaiting = ps.awaitingConfirmLocked()
 					provUntilMS = ps.provisionalLeaseUntilMS
 					eventSeq = ps.readyEventSeq
 				} else {
@@ -3875,7 +3894,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					if coldMetaLoaded || suppressed {
 						continue
 					}
-					awaiting := provCount > 0 && provUntilMS > nowMS
+					awaiting := provAwaiting && provUntilMS > nowMS
 					var leaseUntil int64
 					if awaiting {
 						leaseUntil = provUntilMS
@@ -3944,7 +3963,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 						if !hasMin {
 							continue
 						}
-						awaiting := ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS
+						awaiting := ps.awaitingConfirmLocked() && ps.provisionalLeaseUntilMS > nowMS
 						var leaseUntil int64
 						if awaiting {
 							leaseUntil = ps.provisionalLeaseUntilMS
