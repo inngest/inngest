@@ -5,7 +5,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
@@ -35,15 +37,16 @@ type rangeOverlayEntry struct {
 	op            Op
 	meta          kvstore.Meta
 	val           []byte
+	valRec        *rec
 	needEngineVal bool
 }
 
 // Range scans live KindValue entries in a single non-empty directory in
 // lexicographical Name order (ascending by default, or descending when
-// req.Reverse is true).  It is linearizable: if any key in the directory has an
-// uncommitted staged write, Range waits once for the highest uncommitted LSN in
-// the directory before capturing a consistent snapshot of the engine and
-// overlay under the directory's stripe lock.
+// req.Reverse is true).  It is linearizable: if any key intersecting the
+// requested range bounds has an uncommitted staged write, Range waits once for
+// the highest such uncommitted LSN before capturing a consistent snapshot of
+// the engine (off-lock) and overlay (with ref-pinned values cloned off-lock).
 func (t *Table) Range(ctx context.Context, req kvstore.RangeReq) (kvstore.RangeResp, error) {
 	return t.RangeWithWireLimit(ctx, req, 0)
 }
@@ -121,48 +124,132 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 	st := t.stripeOf(&dirKey)
 
 	var (
-		known   uint64
-		snap    RangeSnapshot
-		overlay []rangeOverlayEntry
+		known         uint64
+		knownTruncGen uint64
+		snap          RangeSnapshot
+		overlay       []rangeOverlayEntry
+		nowMS         int64
+		snapRetries   int
 	)
+	releaseEntry := func(ent *rangeOverlayEntry) {
+		if ent.valRec != nil {
+			t.release(ent.valRec)
+			ent.valRec = nil
+		}
+		ent.val = nil
+	}
+	releaseOverlay := func(entries []rangeOverlayEntry) {
+		for i := range entries {
+			releaseEntry(&entries[i])
+		}
+	}
+	defer func() {
+		releaseOverlay(overlay)
+	}()
+
 	for {
 		st.mu.Lock()
 		truncGen := t.truncateGen.Load()
+		if truncGen&1 != 0 {
+			// Truncate increments truncateGen before unlocking qmu (odd) and
+			// again after unlinking dropped records (even). Never establish or
+			// trust known or scan dirRecs while a Truncate is mid-unlink.
+			st.mu.Unlock()
+			known = 0
+			if err := ctx.Err(); err != nil {
+				return kvstore.RangeResp{}, err
+			}
+			runtime.Gosched()
+			continue
+		}
+		if known != 0 && truncGen != knownTruncGen {
+			// A Truncate occurred since known was established (e.g. while
+			// waiting in WaitCommitted or during a dirUnlinkGen retry). Drop
+			// known so reused post-truncate uncommitted LSNs cannot appear <= c.
+			known = 0
+		}
+		unlinkGen := st.dirUnlinkGen
 		committed := t.committed.Load()
 		c := max(known, committed)
 
-		if known == 0 {
-			var wait uint64
-			for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
-				if !sameDir(&head.key, &dirKey) {
-					continue
-				}
-				if head.lsn > c && head.lsn > wait {
-					wait = head.lsn
-				}
-			}
-			if wait != 0 {
-				st.mu.Unlock()
-				if err := t.log.WaitCommitted(ctx, wait); err != nil {
-					return kvstore.RangeResp{}, err
-				}
-				known = wait
+		var (
+			wait        uint64
+			hasInBounds bool
+		)
+		for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
+			if !sameDir(&head.key, &dirKey) {
 				continue
 			}
+			if !rangeNameInBounds(head.key.Name[:head.key.NameLen], lower, upper, req.After, req.Reverse) {
+				continue
+			}
+			hasInBounds = true
+			if known != 0 {
+				break
+			}
+			if head.lsn > c && head.lsn > wait {
+				wait = head.lsn
+			}
+		}
+		st.mu.Unlock()
+
+		if wait != 0 {
+			if err := t.log.WaitCommitted(ctx, wait); err != nil {
+				return kvstore.RangeResp{}, err
+			}
+			known = wait
+			knownTruncGen = truncGen
+			continue
 		}
 
+		// Capture the engine snapshot off-lock so stripe writers and Apply do
+		// not block behind Pebble/MemEngine snapshot creation.
 		snap, err = snapshotter.NewRangeSnapshot()
 		if err != nil {
-			st.mu.Unlock()
 			return kvstore.RangeResp{}, err
 		}
 
+		// Fast path: when no overlay record intersected the range before
+		// NewRangeSnapshot, every previously committed write in bounds was
+		// already applied to the engine and is present in snap.
+		if !hasInBounds {
+			nowMS = t.clock.NowMS()
+			break
+		}
+
+		st.mu.Lock()
+		if t.truncateGen.Load() != truncGen {
+			st.mu.Unlock()
+			_ = snap.Close()
+			known = 0
+			if err := ctx.Err(); err != nil {
+				return kvstore.RangeResp{}, err
+			}
+			continue
+		}
+		if st.dirUnlinkGen != unlinkGen {
+			st.mu.Unlock()
+			_ = snap.Close()
+			t.rangeSnapRetries.Add(1)
+			if err := ctx.Err(); err != nil {
+				return kvstore.RangeResp{}, err
+			}
+			snapRetries++
+			if snapRetries >= 2 {
+				// Yield before starting the next Phase 1 so an in-progress
+				// Apply batch can finish unlinking on this stripe.
+				runtime.Gosched()
+			}
+			continue
+		}
+
 		// Re-read committed after NewRangeSnapshot so c >= engineAppliedLSN(snap).
-		// Because st.mu blocks Apply's unlinkRun for this directory, every record
-		// applied to snap is still linked here unless it was unlinked before we
-		// acquired st.mu (in which case snap already contains it).
+		// Because dirUnlinkGen did not advance since Phase 1, every directory
+		// record unlinked before Phase 1 is already present in snap, and every
+		// record not yet unlinked is still linked in st.dirRecs.
 		committed = t.committed.Load()
 		c = max(known, committed)
+		nowMS = t.clock.NowMS()
 
 		overlay = overlay[:0]
 		var collectErr error
@@ -187,21 +274,34 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 				op:   r.op,
 				meta: r.meta,
 			}
+			isExpired := expired(ent.meta.ExpiresAtMS, nowMS)
 			switch r.op {
 			case OpPut:
-				if !req.KeysOnly && len(r.val) > 0 {
-					ent.val = bytes.Clone(r.val)
-				}
 				ent.meta.ValueLen = uint32(len(r.val))
+				if !req.KeysOnly && !isExpired && len(r.val) > 0 {
+					if r.buf != nil {
+						atomic.AddInt32(&r.refs, 1)
+						ent.val = r.val
+						ent.valRec = r
+					} else {
+						ent.val = bytes.Clone(r.val)
+					}
+				}
 			case OpSetMeta:
 				if !req.KeysOnly {
 					foundPut := false
 					for p := r.older; p != nil; p = p.older {
 						if p.op == OpPut {
-							if len(p.val) > 0 {
-								ent.val = bytes.Clone(p.val)
-							}
 							ent.meta.ValueLen = uint32(len(p.val))
+							if !isExpired && len(p.val) > 0 {
+								if p.buf != nil {
+									atomic.AddInt32(&p.refs, 1)
+									ent.val = p.val
+									ent.valRec = p
+								} else {
+									ent.val = bytes.Clone(p.val)
+								}
+							}
 							foundPut = true
 							break
 						}
@@ -242,8 +342,13 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		st.mu.Unlock()
 
 		if truncated {
+			releaseOverlay(overlay)
+			overlay = overlay[:0]
 			_ = snap.Close()
 			known = 0
+			if err := ctx.Err(); err != nil {
+				return kvstore.RangeResp{}, err
+			}
 			continue
 		}
 		if collectErr != nil {
@@ -260,7 +365,6 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		return cmp.Compare(a.name, b.name)
 	})
 
-	nowMS := t.clock.NowMS()
 	var (
 		entries          []kvstore.Entry
 		emittedBytes     int
@@ -376,6 +480,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 	}
 
 	visitOverlayOnly := func(ov *rangeOverlayEntry) bool {
+		defer releaseEntry(ov)
 		if ov.op == OpDelete {
 			return true
 		}
@@ -387,7 +492,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 			}
 			return visitLive(ov.name, ov.meta, nil, false, false)
 		}
-		return visitLive(ov.name, ov.meta, ov.val, false, false)
+		return visitLive(ov.name, ov.meta, ov.val, ov.valRec != nil, false)
 	}
 
 	oi := 0
@@ -452,6 +557,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		if oi < len(overlay) && overlay[oi].name == engName {
 			ov := &overlay[oi]
 			oi++
+			defer releaseEntry(ov)
 			if ov.op == OpDelete {
 				return true
 			}
@@ -463,9 +569,9 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 				if ov.needEngineVal {
 					return visitLive(ov.name, m, engVal, true, skipped)
 				}
-				return visitLive(ov.name, m, ov.val, false, false)
+				return visitLive(ov.name, m, ov.val, ov.valRec != nil, false)
 			}
-			return visitLive(ov.name, ov.meta, ov.val, false, false)
+			return visitLive(ov.name, ov.meta, ov.val, ov.valRec != nil, false)
 		}
 		return visitLive(engName, engMeta, engVal, true, skipped)
 	})
@@ -509,19 +615,20 @@ func sameDir(k, dirKey *kvstore.Key) bool {
 }
 
 func rangeNameInBounds(name []byte, lower, upper, after string, reverse bool) bool {
-	if lower != "" && string(name) < lower {
+	s := bytesAsString(name)
+	if lower != "" && s < lower {
 		return false
 	}
-	if upper != "" && string(name) >= upper {
+	if upper != "" && s >= upper {
 		return false
 	}
 	if after != "" {
 		if reverse {
-			if string(name) >= after {
+			if s >= after {
 				return false
 			}
 		} else {
-			if string(name) <= after {
+			if s <= after {
 				return false
 			}
 		}

@@ -982,3 +982,808 @@ func TestSweepAndScanMetaDirectoryKeys(t *testing.T) {
 		t.Fatalf("Range after sweep = %+v, want only dirValLive", resp.Entries)
 	}
 }
+
+func TestRangeUncommittedWaitScope(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	tenant := testTenant(1)
+	key := func(name string) kvstore.Key { return dirValKey(t, 1, "ns", "wscope", name) }
+
+	// Committed baseline keys across prefixes/ranges.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("a:1"), Value: []byte("v-a1"), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("b:1"), Value: []byte("v-b1"), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("d:1"), Value: []byte("v-d1"), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("e:1"), Value: []byte("v-e1"), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("m:1"), Value: []byte("v-m1"), TTL: time.Hour})
+	mustCommit(t, tbl, log.last())
+	// Also keep one committed key in the overlay so both fast and overlay paths are covered.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("a:2"), Value: []byte("v-a2"), TTL: time.Hour})
+	tbl.AdvanceCommit(log.last())
+
+	// Stall log and stage uncommitted writes:
+	// - "b:2" OpPut (inside [b:0, c:0) / Prefix "b:")
+	// - "z:9" OpPut (outside [a:0, m:0) and outside Prefix "a:" / "b:")
+	// - "c:0" OpPut (exact exclusive End of [b:0, c:0))
+	// - "d:1" OpDelete (uncommitted delete)
+	// - "e:1" OpSetMeta via Extend (uncommitted meta update)
+	log.mu.Lock()
+	log.stalled = true
+	log.mu.Unlock()
+	var b2LSN, d1DelLSN, e1ExtLSN uint64
+	for _, name := range []string{"b:2", "z:9", "c:0"} {
+		if _, err := tbl.Set(bg, kvstore.SetReq{Key: key(name), Value: []byte("uncommitted-" + name)}); !errors.Is(err, errLogStalled) {
+			t.Fatalf("Set(%s) = %v, want errLogStalled", name, err)
+		}
+		if name == "b:2" {
+			b2LSN = log.last()
+		}
+	}
+	if err := tbl.Delete(bg, kvstore.DeleteReq{Key: key("d:1")}); !errors.Is(err, errLogStalled) {
+		t.Fatalf("Delete(d:1) = %v, want errLogStalled", err)
+	}
+	d1DelLSN = log.last()
+	if err := tbl.Extend(bg, key("e:1"), clk.NowMS()+2*time.Hour.Milliseconds()); !errors.Is(err, errLogStalled) {
+		t.Fatalf("Extend(e:1) = %v, want errLogStalled", err)
+	}
+	e1ExtLSN = log.last()
+
+	var waitCalls atomic.Int32
+	var waitedLSN atomic.Uint64
+	log.mu.Lock()
+	log.onWait = func(lsn uint64) error {
+		waitCalls.Add(1)
+		waitedLSN.Store(lsn)
+		return errLogStalled
+	}
+	log.mu.Unlock()
+
+	noWaitCases := []struct {
+		name      string
+		req       kvstore.RangeReq
+		wantNames []string
+	}{
+		{
+			name: "prefix disjoint from uncommitted keys (with committed overlay)",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Prefix: "a:",
+			},
+			wantNames: []string{"a:1", "a:2"},
+		},
+		{
+			name: "start/end disjoint from uncommitted keys",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Start: "m:0", End: "n:0",
+			},
+			wantNames: []string{"m:1"},
+		},
+		{
+			name: "end boundary excludes uncommitted key at exact End",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Start: "a:0", End: "b:2",
+			},
+			wantNames: []string{"a:1", "a:2", "b:1"},
+		},
+		{
+			name: "forward after skips uncommitted key at or before After",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Start: "b:0", End: "c:0", After: "b:2",
+			},
+			wantNames: nil,
+		},
+		{
+			name: "reverse after skips uncommitted key at or after After",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Start: "a:0", End: "z:9", After: "b:2", Reverse: true,
+			},
+			wantNames: []string{"b:1", "a:2", "a:1"},
+		},
+	}
+
+	for _, tc := range noWaitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			waitCalls.Store(0)
+			waitedLSN.Store(0)
+			resp, err := tbl.Range(bg, tc.req)
+			if err != nil {
+				t.Fatalf("Range: unexpected err %v", err)
+			}
+			if waitCalls.Load() != 0 {
+				t.Fatalf("expected 0 WaitCommitted calls, got %d (lsn=%d)", waitCalls.Load(), waitedLSN.Load())
+			}
+			var got []string
+			for _, e := range resp.Entries {
+				got = append(got, e.Key.PartName())
+			}
+			if !slices.Equal(got, tc.wantNames) {
+				t.Fatalf("got %v, want %v", got, tc.wantNames)
+			}
+		})
+	}
+
+	// Ranges intersecting uncommitted OpPut ("b:2"), OpDelete ("d:1"), or
+	// OpSetMeta ("e:1") must wait ONLY on that intersecting key's LSN (never on
+	// higher out-of-bounds uncommitted LSNs).
+	for _, tc := range []struct {
+		name    string
+		req     kvstore.RangeReq
+		wantLSN uint64
+	}{
+		{
+			name: "in-bounds OpPut at exact Start",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Start: "b:2", End: "c:0",
+			},
+			wantLSN: b2LSN,
+		},
+		{
+			name: "in-bounds OpDelete",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Prefix: "d:",
+			},
+			wantLSN: d1DelLSN,
+		},
+		{
+			name: "in-bounds OpSetMeta",
+			req: kvstore.RangeReq{
+				Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "wscope",
+				Prefix: "e:",
+			},
+			wantLSN: e1ExtLSN,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waitCalls.Store(0)
+			waitedLSN.Store(0)
+			_, err := tbl.Range(bg, tc.req)
+			if !errors.Is(err, errLogStalled) {
+				t.Fatalf("got err %v, want errLogStalled", err)
+			}
+			if waitCalls.Load() != 1 || waitedLSN.Load() != tc.wantLSN {
+				t.Fatalf("WaitCommitted called %d times with lsn=%d, want 1 time with lsn=%d", waitCalls.Load(), waitedLSN.Load(), tc.wantLSN)
+			}
+		})
+	}
+}
+
+type hookRangeEngine struct {
+	*MemEngine
+	onNewSnap func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error)
+}
+
+func (e *hookRangeEngine) NewRangeSnapshot() (RangeSnapshot, error) {
+	if e.onNewSnap != nil {
+		return e.onNewSnap(e.MemEngine.NewRangeSnapshot)
+	}
+	return e.MemEngine.NewRangeSnapshot()
+}
+
+func TestRangeOffLockNewRangeSnapshot(t *testing.T) {
+	for _, withOverlay := range []bool{false, true} {
+		name := "engine_only"
+		if withOverlay {
+			name = "with_overlay"
+		}
+		t.Run(name, func(t *testing.T) {
+			clk := newFakeClock(1000)
+			base := NewMemEngine()
+			log := newFakeLog()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var hookOnce sync.Once
+			eng := &hookRangeEngine{
+				MemEngine: base,
+				onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+					hookOnce.Do(func() {
+						close(entered)
+						<-release
+					})
+					return inner()
+				},
+			}
+			tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+			if err != nil {
+				t.Fatalf("NewTable: %v", err)
+			}
+
+			k1 := dirValKey(t, 1, "ns", "offlock", "k1")
+			k2 := dirValKey(t, 1, "ns", "offlock", "k2")
+			mustSet(t, tbl, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+			if !withOverlay {
+				mustCommit(t, tbl, log.last())
+			} else {
+				tbl.AdvanceCommit(log.last())
+			}
+
+			rangeDone := make(chan error, 1)
+			go func() {
+				_, rErr := tbl.Range(bg, kvstore.RangeReq{
+					Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "offlock",
+				})
+				rangeDone <- rErr
+			}()
+
+			<-entered
+
+			// While Range is parked inside NewRangeSnapshot, concurrent Set and Get
+			// on the EXACT same directory (same stripe!) must complete without blocking.
+			opDone := make(chan error, 1)
+			go func() {
+				if _, sErr := tbl.Set(bg, kvstore.SetReq{Key: k2, Value: []byte("v2")}); sErr != nil {
+					opDone <- sErr
+					return
+				}
+				tbl.AdvanceCommit(log.last())
+				_, val, gErr := tbl.Get(bg, k2, nil)
+				if gErr != nil {
+					opDone <- gErr
+					return
+				}
+				if string(val) != "v2" {
+					opDone <- fmt.Errorf("Get(k2) = %q, want v2", val)
+					return
+				}
+				opDone <- nil
+			}()
+
+			select {
+			case err := <-opDone:
+				if err != nil {
+					close(release)
+					t.Fatalf("concurrent Set/Get on same stripe failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(release)
+				t.Fatal("concurrent Set/Get on same stripe deadlocked: st.mu was held across NewRangeSnapshot")
+			}
+
+			close(release)
+			if err := <-rangeDone; err != nil {
+				t.Fatalf("Range: %v", err)
+			}
+		})
+	}
+}
+
+func TestRangeOffLockSnapshotRetryOnApplyUnlink(t *testing.T) {
+	t.Run("committed_write_applied_and_unlinked_during_snapshot", func(t *testing.T) {
+		clk := newFakeClock(1000)
+		base := NewMemEngine()
+		log := newFakeLog()
+		var tbl *Table
+		var snapCalls atomic.Int32
+
+		k1 := dirValKey(t, 1, "ns", "retry", "k1")
+		k2 := dirValKey(t, 1, "ns", "retry", "k2")
+
+		eng := &hookRangeEngine{
+			MemEngine: base,
+			onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+				call := snapCalls.Add(1)
+				snap, err := inner()
+				if err != nil || call != 1 {
+					return snap, err
+				}
+				// After snap #1 is captured (missing k2), stage, commit, and
+				// Apply k2 so k2 is unlinked from st.dirRecs before Phase 2.
+				if _, sErr := tbl.Set(bg, kvstore.SetReq{Key: k2, Value: []byte("v2")}); sErr != nil {
+					_ = snap.Close()
+					return nil, sErr
+				}
+				if cErr := tbl.Commit(log.last()); cErr != nil {
+					_ = snap.Close()
+					return nil, cErr
+				}
+				return snap, nil
+			},
+		}
+		var err error
+		tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+
+		// Keep k1 committed in overlay so Range enters Phase 2.
+		mustSet(t, tbl, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		tbl.AdvanceCommit(log.last())
+
+		resp, err := tbl.Range(bg, kvstore.RangeReq{
+			Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "retry",
+		})
+		if err != nil {
+			t.Fatalf("Range: %v", err)
+		}
+		if tbl.rangeSnapRetries.Load() != 1 || snapCalls.Load() != 2 {
+			t.Fatalf("retries=%d snapCalls=%d, want 1 and 2", tbl.rangeSnapRetries.Load(), snapCalls.Load())
+		}
+		got := make([]string, len(resp.Entries))
+		for i, e := range resp.Entries {
+			got[i] = e.Key.PartName()
+		}
+		if !slices.Equal(got, []string{"k1", "k2"}) {
+			t.Fatalf("Range got %v, want [k1 k2]", got)
+		}
+	})
+
+	t.Run("op_put_under_op_set_meta_unlinked_during_snapshot", func(t *testing.T) {
+		clk := newFakeClock(1000)
+		base := NewMemEngine()
+		log := newFakeLog()
+		var tbl *Table
+		var snapCalls atomic.Int32
+		var putLSN uint64
+
+		k1 := dirValKey(t, 1, "ns", "retrymeta", "k1")
+
+		eng := &hookRangeEngine{
+			MemEngine: base,
+			onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+				call := snapCalls.Add(1)
+				snap, err := inner()
+				if err != nil || call != 1 {
+					return snap, err
+				}
+				// Apply ONLY the older OpPut (putLSN) after snap #1 was captured,
+				// unlinking OpPut from underneath OpSetMeta (r.newer != nil!).
+				if cErr := tbl.Commit(putLSN); cErr != nil {
+					_ = snap.Close()
+					return nil, cErr
+				}
+				return snap, nil
+			},
+		}
+		var err error
+		tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+
+		// Stage OpPut (LSN 1) and OpSetMeta (LSN 2) in overlay, both committed but unapplied.
+		mustSet(t, tbl, kvstore.SetReq{Key: k1, Value: []byte("v1-meta"), TTL: 10 * time.Second})
+		putLSN = log.last()
+		if err := tbl.Extend(bg, k1, clk.NowMS()+60_000); err != nil {
+			t.Fatalf("Extend: %v", err)
+		}
+		tbl.AdvanceCommit(log.last())
+
+		resp, err := tbl.Range(bg, kvstore.RangeReq{
+			Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "retrymeta",
+		})
+		if err != nil {
+			t.Fatalf("Range: %v", err)
+		}
+		if tbl.rangeSnapRetries.Load() != 1 || snapCalls.Load() != 2 {
+			t.Fatalf("retries=%d snapCalls=%d, want 1 and 2", tbl.rangeSnapRetries.Load(), snapCalls.Load())
+		}
+		if len(resp.Entries) != 1 || string(resp.Entries[0].Value) != "v1-meta" || resp.Entries[0].Meta.ExpiresAtMS != 61_000 {
+			t.Fatalf("Range got %+v, want k1=v1-meta exp=61000", resp.Entries)
+		}
+	})
+}
+
+func TestRangeOverlayRefPinNoLeakAndIsolation(t *testing.T) {
+	clk := newFakeClock(10_000)
+	base := NewMemEngine()
+	log := newFakeLog()
+	var tbl *Table
+	var triggerCommitMidScan atomic.Bool
+	var injectScanErr atomic.Bool
+	scanBoom := errors.New("injected scan error")
+
+	eng := &hookRangeEngine{
+		MemEngine: base,
+		onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+			snap, err := inner()
+			if err != nil {
+				return nil, err
+			}
+			return &midScanHookSnapshot{
+				RangeSnapshot: snap,
+				beforeScan: func() error {
+					if injectScanErr.Load() {
+						return scanBoom
+					}
+					if triggerCommitMidScan.Swap(false) {
+						return tbl.Commit(log.last())
+					}
+					return nil
+				},
+			}, nil
+		},
+	}
+
+	var err error
+	tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	tenant := testTenant(1)
+	key := func(name string) kvstore.Key { return dirValKey(t, 1, "ns", "pin", name) }
+	baseReq := kvstore.RangeReq{Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "pin"}
+
+	// Seed an engine entry for "k1" first so "k1" exercises the ScanRange
+	// overlay-shadowing callback while "k2"/"k3" exercise visitOverlayOnly.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k1"), Value: bytes.Repeat([]byte("0"), 4096), TTL: time.Hour})
+	mustCommit(t, tbl, log.last())
+
+	// Seed overlay entries: live values (k1 shadows engine), extended value, and expired value.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k1"), Value: bytes.Repeat([]byte("A"), 4096), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k2"), Value: bytes.Repeat([]byte("B"), 4096), TTL: time.Hour})
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k3"), Value: bytes.Repeat([]byte("C"), 4096), TTL: time.Hour})
+	if err := tbl.Extend(bg, key("k3"), clk.NowMS()+2*time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("Extend(k3): %v", err)
+	}
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k4-exp"), Value: bytes.Repeat([]byte("E"), 4096), TTL: time.Second})
+	tbl.AdvanceCommit(log.last())
+	clk.advance(5 * time.Second)
+
+	// 1. Limit=1 early stop + value mutation isolation.
+	limReq := baseReq
+	limReq.Limit = 1
+	resp, err := tbl.Range(bg, limReq)
+	if err != nil {
+		t.Fatalf("Range(Limit=1): %v", err)
+	}
+	if len(resp.Entries) != 1 || !bytes.Equal(resp.Entries[0].Value, bytes.Repeat([]byte("A"), 4096)) {
+		t.Fatalf("Range(Limit=1) unexpected entry")
+	}
+	// Mutating the returned slice must NOT corrupt the overlay record's buffer.
+	resp.Entries[0].Value[0] = 'X'
+	_, gotVal, err := tbl.Get(bg, key("k1"), nil)
+	if err != nil || gotVal[0] != 'A' {
+		t.Fatalf("overlay buffer corrupted by caller mutation: err=%v first=%q", err, gotVal[:1])
+	}
+
+	// 2. RangeWithWireLimit ErrTooLarge abort must not leak pinned refs.
+	if _, err := tbl.RangeWithWireLimit(bg, baseReq, 512); !errors.Is(err, kvstore.ErrTooLarge) {
+		t.Fatalf("RangeWithWireLimit(512): got %v, want ErrTooLarge", err)
+	}
+
+	// 3. ScanRange error must not leak pinned refs.
+	injectScanErr.Store(true)
+	if _, err := tbl.Range(bg, baseReq); !errors.Is(err, scanBoom) {
+		t.Fatalf("Range(scanErr): got %v, want scanBoom", err)
+	}
+	injectScanErr.Store(false)
+
+	// 4. Commit/unlink ALL overlay records mid-scan while Range holds pinned valRecs:
+	// Range must still return intact values AND release every ref so OverlayBytes()==0.
+	triggerCommitMidScan.Store(true)
+	resp, err = tbl.Range(bg, baseReq)
+	if err != nil {
+		t.Fatalf("Range(mid-scan commit): %v", err)
+	}
+	if len(resp.Entries) != 3 {
+		t.Fatalf("Range(mid-scan commit) len=%d, want 3", len(resp.Entries))
+	}
+	if !bytes.Equal(resp.Entries[0].Value, bytes.Repeat([]byte("A"), 4096)) ||
+		!bytes.Equal(resp.Entries[1].Value, bytes.Repeat([]byte("B"), 4096)) ||
+		!bytes.Equal(resp.Entries[2].Value, bytes.Repeat([]byte("C"), 4096)) {
+		t.Fatalf("Range(mid-scan commit) values corrupted")
+	}
+	if got := tbl.OverlayBytes(); got != 0 {
+		t.Fatalf("OverlayBytes() = %d after mid-scan Commit + Range, want 0 (ref leak!)", got)
+	}
+
+	// 5. collectErr (OpSetMeta on top of OpDelete) must release any pinned refs
+	// already collected in the same Phase 2 pass. Link live records both before
+	// and after bad1 so at least one record is visited and ref-pinned before
+	// bad1 triggers collectErr regardless of dirRecs list order (LIFO).
+	mustSet(t, tbl, kvstore.SetReq{Key: key("ok0"), Value: bytes.Repeat([]byte("O"), 4096), TTL: time.Hour})
+	badKey := key("bad1")
+	delPayload := AppendMutation(nil, Mutation{Op: OpDelete, Key: badKey})
+	metaPayload := AppendMutation(nil, Mutation{Op: OpSetMeta, Key: badKey, Meta: kvstore.Meta{Version: 99, ExpiresAtMS: clk.NowMS() + time.Hour.Milliseconds()}})
+	s1, err := log.Stage(delPayload)
+	if err != nil {
+		t.Fatalf("Stage delete: %v", err)
+	}
+	if err := tbl.AddReplicated(s1.LSN, delPayload); err != nil {
+		t.Fatalf("AddReplicated delete: %v", err)
+	}
+	s2, err := log.Stage(metaPayload)
+	if err != nil {
+		t.Fatalf("Stage meta: %v", err)
+	}
+	if err := tbl.AddReplicated(s2.LSN, metaPayload); err != nil {
+		t.Fatalf("AddReplicated meta: %v", err)
+	}
+	mustSet(t, tbl, kvstore.SetReq{Key: key("ok1"), Value: bytes.Repeat([]byte("P"), 4096), TTL: time.Hour})
+	tbl.AdvanceCommit(log.last())
+	if _, err := tbl.Range(bg, baseReq); !errors.Is(err, errOverlayState) {
+		t.Fatalf("Range(collectErr): got %v, want errOverlayState", err)
+	}
+	tbl.Truncate(s1.LSN - 1)
+	if err := tbl.Commit(s1.LSN - 1); err != nil {
+		t.Fatalf("Commit ok0: %v", err)
+	}
+	if got := tbl.OverlayBytes(); got != 0 {
+		t.Fatalf("OverlayBytes() = %d after collectErr cleanup, want 0 (ref leak!)", got)
+	}
+}
+
+func TestRangeTruncateInvalidatesKnownAcrossWaitCommitted(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	tenant := testTenant(1)
+	key := func(name string) kvstore.Key { return dirValKey(t, 1, "ns", "truncknown", name) }
+
+	// Commit k1 at LSN 1.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k1"), Value: []byte("committed-k1")})
+	mustCommit(t, tbl, log.last())
+	baseLSN := log.last()
+
+	// Stall log and stage uncommitted k2 at LSN 2..5 so wait=5 > baseLSN.
+	log.mu.Lock()
+	log.stalled = true
+	log.mu.Unlock()
+	for i := range 4 {
+		if _, err := tbl.Set(bg, kvstore.SetReq{Key: key(fmt.Sprintf("k%d", i+2)), Value: []byte("old-uncommitted")}); !errors.Is(err, errLogStalled) {
+			t.Fatalf("Set: %v", err)
+		}
+	}
+
+	// Simulate a Truncate(baseLSN) + reused uncommitted poison LSN occurring
+	// while Range is in WaitCommitted (finding #1 Trace A).
+	var calls atomic.Int32
+	log.mu.Lock()
+	log.onWait = func(lsn uint64) error {
+		if calls.Add(1) == 1 {
+			tbl.Truncate(baseLSN)
+			log.truncateTo(baseLSN)
+			// Stage a new uncommitted poison write at reused LSN baseLSN+1 (< old wait=5).
+			_, _ = tbl.Set(bg, kvstore.SetReq{Key: key("poison"), Value: []byte("uncommitted-poison")})
+			return nil
+		}
+		// Second wait is for the newly staged poison LSN; fail it so Range does not read it.
+		return errLogTruncated
+	}
+	log.mu.Unlock()
+
+	resp, err := tbl.Range(bg, kvstore.RangeReq{
+		Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "truncknown",
+	})
+	if !errors.Is(err, errLogTruncated) {
+		t.Fatalf("Range after Truncate+reused uncommitted LSN: got resp=%+v err=%v, want errLogTruncated (must NOT return uncommitted poison)", resp, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected Range to re-validate and wait on post-truncate LSN (2 calls), got %d", calls.Load())
+	}
+}
+
+func TestRangeTruncateInvalidatesKnownAcrossDirUnlinkRetry(t *testing.T) {
+	clk := newFakeClock(1000)
+	base := NewMemEngine()
+	log := newFakeLog()
+	var tbl *Table
+
+	tenant := testTenant(1)
+	key := func(name string) kvstore.Key { return dirValKey(t, 1, "ns", "truncretry", name) }
+
+	var snapCalls atomic.Int32
+	var applyLSN uint64
+	eng := &hookRangeEngine{
+		MemEngine: base,
+		onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+			snap, err := inner()
+			if err != nil {
+				return nil, err
+			}
+			if snapCalls.Add(1) != 1 {
+				return snap, nil
+			}
+			// Apply LSN 2 (k2) while keeping truncateGen unchanged so Phase 2
+			// specifically takes the dirUnlinkGen retry branch (keeping known=5).
+			if err := tbl.Apply(applyLSN); err != nil {
+				_ = snap.Close()
+				return nil, err
+			}
+			// Right after Phase 2 hits dirUnlinkGen mismatch and unlocks st.mu,
+			// it calls snap.Close() before retrying Phase 1. Run Truncate and
+			// stage a reused uncommitted poison LSN <= old known=5 here (Trace B).
+			return &midScanHookSnapshot{
+				RangeSnapshot: snap,
+				onClose: func() {
+					tbl.Truncate(applyLSN)
+					log.truncateTo(applyLSN)
+					_, _ = tbl.Set(bg, kvstore.SetReq{Key: key("poison"), Value: []byte("uncommitted-poison")})
+				},
+			}, nil
+		},
+	}
+
+	var err error
+	tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+
+	// Commit k1 at LSN 1.
+	mustSet(t, tbl, kvstore.SetReq{Key: key("k1"), Value: []byte("committed-k1")})
+	mustCommit(t, tbl, log.last())
+
+	// Stall log and stage uncommitted k2..k5 at LSNs 2..5.
+	log.mu.Lock()
+	log.stalled = true
+	log.mu.Unlock()
+	for i := range 4 {
+		if _, err := tbl.Set(bg, kvstore.SetReq{Key: key(fmt.Sprintf("k%d", i+2)), Value: []byte(fmt.Sprintf("v%d", i+2))}); !errors.Is(err, errLogStalled) {
+			t.Fatalf("Set: %v", err)
+		}
+		if i == 0 {
+			applyLSN = log.last() // LSN 2 (k2)
+		}
+	}
+
+	var waitCalls atomic.Int32
+	var secondWaitLSN atomic.Uint64
+	log.mu.Lock()
+	log.onWait = func(lsn uint64) error {
+		if waitCalls.Add(1) == 1 {
+			// Commit only up to applyLSN (2) without applying so k2 stays in
+			// overlay for tbl.Apply(applyLSN) during snap #1 while LSNs > 2
+			// remain truncatable, and return nil so Range establishes known=5.
+			log.mu.Lock()
+			log.committed = applyLSN
+			log.mu.Unlock()
+			tbl.AdvanceCommit(applyLSN)
+			return nil
+		}
+		secondWaitLSN.Store(lsn)
+		return errLogTruncated
+	}
+	log.mu.Unlock()
+
+	resp, err := tbl.Range(bg, kvstore.RangeReq{
+		Tenant: tenant, Kind: kvstore.KindValue, Namespace: "ns", Directory: "truncretry",
+	})
+	if !errors.Is(err, errLogTruncated) {
+		t.Fatalf("Range after dirUnlinkGen retry + Truncate + reused LSN: got resp=%+v err=%v, want errLogTruncated", resp, err)
+	}
+	if tbl.rangeSnapRetries.Load() != 1 {
+		t.Fatalf("rangeSnapRetries = %d, want 1", tbl.rangeSnapRetries.Load())
+	}
+	if waitCalls.Load() != 2 || secondWaitLSN.Load() != applyLSN+1 {
+		t.Fatalf("waitCalls=%d secondWaitLSN=%d, want 2 and %d", waitCalls.Load(), secondWaitLSN.Load(), applyLSN+1)
+	}
+}
+
+func TestRangeContextCancelDuringUnlinkRetry(t *testing.T) {
+	clk := newFakeClock(1000)
+	base := NewMemEngine()
+	log := newFakeLog()
+	var tbl *Table
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+
+	k1 := dirValKey(t, 1, "ns", "cancelretry", "k1")
+	k2 := dirValKey(t, 1, "ns", "cancelretry", "k2")
+
+	eng := &hookRangeEngine{
+		MemEngine: base,
+		onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+			snap, err := inner()
+			if err != nil {
+				return nil, err
+			}
+			// Trigger a dirUnlinkGen bump and cancel ctx before Phase 2 checks it.
+			if _, sErr := tbl.Set(bg, kvstore.SetReq{Key: k2, Value: []byte("v2")}); sErr != nil {
+				_ = snap.Close()
+				return nil, sErr
+			}
+			if cErr := tbl.Commit(log.last()); cErr != nil {
+				_ = snap.Close()
+				return nil, cErr
+			}
+			cancel()
+			return snap, nil
+		},
+	}
+	var err error
+	tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	mustSet(t, tbl, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	tbl.AdvanceCommit(log.last())
+
+	_, err = tbl.Range(ctx, kvstore.RangeReq{
+		Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "cancelretry",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Range with cancelled ctx during retry: got %v, want context.Canceled", err)
+	}
+	if tbl.rangeSnapRetries.Load() != 1 {
+		t.Fatalf("rangeSnapRetries = %d, want 1", tbl.rangeSnapRetries.Load())
+	}
+}
+
+func TestRangeContextCancelDuringTruncateRetry(t *testing.T) {
+	clk := newFakeClock(1000)
+	base := NewMemEngine()
+	log := newFakeLog()
+	var tbl *Table
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+
+	k1 := dirValKey(t, 1, "ns", "canceltrunc", "k1")
+
+	eng := &hookRangeEngine{
+		MemEngine: base,
+		onNewSnap: func(inner func() (RangeSnapshot, error)) (RangeSnapshot, error) {
+			snap, err := inner()
+			if err != nil {
+				return nil, err
+			}
+			// Trigger a truncateGen bump and cancel ctx before Phase 2 checks it.
+			tbl.Truncate(0)
+			cancel()
+			return snap, nil
+		},
+	}
+	var err error
+	tbl, err = NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	mustSet(t, tbl, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	tbl.AdvanceCommit(log.last())
+
+	_, err = tbl.Range(ctx, kvstore.RangeReq{
+		Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "canceltrunc",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Range with cancelled ctx during truncate retry: got %v, want context.Canceled", err)
+	}
+}
+
+type midScanHookSnapshot struct {
+	RangeSnapshot
+	beforeScan func() error
+	onClose    func()
+}
+
+func (s *midScanHookSnapshot) Close() error {
+	err := s.RangeSnapshot.Close()
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return err
+}
+
+func (s *midScanHookSnapshot) ScanRange(
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) error {
+	if s.beforeScan != nil {
+		if err := s.beforeScan(); err != nil {
+			return err
+		}
+	}
+	return s.RangeSnapshot.ScanRange(dirKey, lower, upper, lowerExclusive, keysOnly, reverse, wantValue, fn)
+}

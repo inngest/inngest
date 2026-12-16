@@ -563,3 +563,96 @@ func BenchmarkSetMetaBigValue(b *testing.B) {
 		})
 	}
 }
+
+func benchDirKeys(b *testing.B, dir string, n int) (kvstore.Key, []kvstore.Key) {
+	b.Helper()
+	var tenant [32]byte
+	tenant[0] = 1
+	dirKey, err := kvstore.DirRouteKey(tenant, kvstore.KindValue, "bench", dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	keys := make([]kvstore.Key, n)
+	for i := range keys {
+		k, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "bench", dir, fmt.Sprintf("k-%06d", i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		keys[i] = k
+	}
+	return dirKey, keys
+}
+
+// BenchmarkScanRange measures Pebble NewRangeSnapshot + ScanRange for a 50-key
+// page across memtable and compacted sstable states, comparing KeysOnly vs full
+// values (512 B and 64 KiB with value separation) and reporting blob reads/op.
+func BenchmarkScanRange(b *testing.B) {
+	const pageSize = 50
+	for _, c := range []struct {
+		name      string
+		size      int
+		totalKeys int
+		keysOnly  bool
+		reverse   bool
+	}{
+		// 512 * 64 KiB = 32 MiB fits cleanly inside MemTableBytes (64 MiB) so
+		// the memtable sub-benchmark does not spill to L0 SSTables.
+		{"KeysOnly/64KiB/Forward", 64 << 10, 512, true, false},
+		{"KeysOnly/64KiB/Reverse", 64 << 10, 512, true, true},
+		{"Values/512B/Forward", 512, 2000, false, false},
+		{"Values/512B/Reverse", 512, 2000, false, true},
+		{"Values/64KiB/Forward", 64 << 10, 512, false, false},
+	} {
+		for _, st := range benchStates[:2] { // memtable, sstable
+			b.Run(c.name+"/"+st.name, func(b *testing.B) {
+				e := benchEngine(b, true)
+				dirKey, keys := benchDirKeys(b, "range-dir", c.totalKeys)
+				st.prepare(b, e, keys, c.size)
+
+				// Warm the block cache with one untimed scan so sstable runs
+				// match BenchmarkGet's warm-cache convention.
+				warmSnap, err := e.NewRangeSnapshot()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := warmSnap.ScanRange(dirKey, "", "", false, c.keysOnly, c.reverse, nil, func(_ string, _ kvstore.Meta, _ []byte) bool {
+					return true
+				}); err != nil {
+					_ = warmSnap.Close()
+					b.Fatal(err)
+				}
+				if err := warmSnap.Close(); err != nil {
+					b.Fatal(err)
+				}
+
+				beforeReads := e.valueReads.Load()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					snap, err := e.NewRangeSnapshot()
+					if err != nil {
+						b.Fatal(err)
+					}
+					count := 0
+					err = snap.ScanRange(dirKey, "", "", false, c.keysOnly, c.reverse, nil, func(_ string, _ kvstore.Meta, _ []byte) bool {
+						count++
+						return count < pageSize
+					})
+					closeErr := snap.Close()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if closeErr != nil {
+						b.Fatal(closeErr)
+					}
+					if count != pageSize {
+						b.Fatalf("scanned %d entries, want %d", count, pageSize)
+					}
+				}
+				b.StopTimer()
+				reads := e.valueReads.Load() - beforeReads
+				b.ReportMetric(float64(reads)/float64(max(b.N, 1)), "val-reads/op")
+			})
+		}
+	}
+}

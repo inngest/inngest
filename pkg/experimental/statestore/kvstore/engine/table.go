@@ -60,6 +60,10 @@ type stripe struct {
 	// (dirPrev/dirNext) of newest overlay records whose key has DirLen > 0.
 	// Lazily initialized on first directory write so flat keys incur zero overhead.
 	dirRecs map[uint64]*rec
+	// dirUnlinkGen increments under mu whenever unlinkRun unlinks any KindValue
+	// directory record on this stripe so Range can capture NewRangeSnapshot
+	// off-lock and detect concurrent Apply/Truncate unlinks before reading dirRecs.
+	dirUnlinkGen uint64
 }
 
 func (st *stripe) getLocked(k *kvstore.Key) *rec {
@@ -250,6 +254,10 @@ type Table struct {
 	// discard and retry an engine scan (expected 0 when Engine implements
 	// ListSnapshotter).
 	peekScanRetries atomic.Int64
+	// rangeSnapRetries counts how many times RangeWithWireLimit discarded an
+	// off-lock RangeSnapshot and retried because a concurrent Apply/Truncate
+	// unlinked a directory KindValue record on the stripe before Phase 2.
+	rangeSnapRetries atomic.Int64
 }
 
 var (

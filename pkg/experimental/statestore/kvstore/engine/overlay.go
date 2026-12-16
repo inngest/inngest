@@ -472,6 +472,9 @@ func linkRecLocked(st *stripe, r *rec) {
 func (t *Table) unlinkRun(first, last *rec) {
 	st := t.stripeOf(&first.key)
 	st.mu.Lock()
+	if first.key.Kind == kvstore.KindValue && first.key.DirLen > 0 {
+		st.dirUnlinkGen++
+	}
 	for r := first; ; {
 		if r.newer != nil {
 			r.newer.older = r.older
@@ -806,12 +809,16 @@ func (t *Table) Truncate(lsn uint64) {
 			break
 		}
 	}
+	// Advance truncateGen before unlocking qmu so any post-truncate write staged
+	// at a reused LSN is guaranteed to observe a newer generation than readers
+	// that captured a pre-truncate known LSN.
+	t.truncateGen.Add(1)
 	t.qmu.Unlock()
 
 	if dropFirst != nil {
 		t.unlinkAndReleaseRange(dropFirst, dropLast)
 	}
-	// advance truncateGen after unlinking while using cmu so any reader
+	// Advance truncateGen again after unlinking while holding cmu so any reader
 	// that observed pre-truncate overlay or commit state sees a changed
 	// generation even if a subsequent re-commit restores the same committed LSN.
 	t.truncateGen.Add(1)
