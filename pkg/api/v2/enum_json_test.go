@@ -76,6 +76,21 @@ func TestResponseEnumMarshalerShortensTraceEnumPrefixes(t *testing.T) {
 	require.Equal(t, "WAITING", root["children"].([]any)[0].(map[string]any)["status"])
 }
 
+func TestResponseEnumMarshalerKeepsComputeLogLines(t *testing.T) {
+	marshaler := newResponseEnumMarshaler()
+	data, err := marshaler.Marshal(&apiv2.ListComputeLogsResponse{Data: []*apiv2.ComputeLogLine{{
+		Kind:   apiv2.ComputeLogKind_COMPUTE_LOG_KIND_APP,
+		Stream: apiv2.ComputeLogStream_COMPUTE_LOG_STREAM_STDOUT,
+		Body:   "SANDBOX_STATUS_RUNNING",
+	}}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":[{"kind":"COMPUTE_LOG_KIND_APP","stream":"COMPUTE_LOG_STREAM_STDOUT","body":"SANDBOX_STATUS_RUNNING","instanceId":"","partial":false}]}`, string(data))
+
+	data, err = marshaler.Marshal(&apiv2.ListComputeLogsResponse{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":[]}`, string(data))
+}
+
 func TestResponseEnumMarshalerLeavesNonProtoValuesUnchanged(t *testing.T) {
 	marshaler := newResponseEnumMarshaler()
 
