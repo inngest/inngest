@@ -864,17 +864,18 @@ func TestAckBatcher_PartialMultiShardErrorPreservesCommittedResults(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	clk := sys.NewSimClock(1_700_000_000_000)
-	lb, err := queueclient.NewLocalBackend(queueclient.LocalBackendConfig{
-		Clock: clk,
-	})
+	clk := sim.NewSimClock(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC))
+	lb, err := ssqueue.NewLocalBackend(ctx, "",
+		ssqueue.WithClock(clk),
+		ssqueue.WithMaintenanceInterval(time.Hour),
+	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = lb.Close() })
+	t.Cleanup(func() { require.NoError(t, lb.Close()) })
 
 	shard2Err := errors.New("shard 2 unavailable")
-	hook := &ackBatchHookClient{
+	hook := &ackBatchSpyClient{
 		QueueClient: lb,
-		ackBatchFn: func(callCtx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+		ackLeaseBatchFn: func(callCtx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
 			// Simulate QueueAckLeaseBatch returning BOTH a full per-item Results
 			// slice (first half succeeded on Shard 1, second half failed on Shard 2)
 			// AND a non-nil top-level joined error.
@@ -897,6 +898,7 @@ func TestAckBatcher_PartialMultiShardErrorPreservesCommittedResults(t *testing.T
 		ssqueue.WithAckBatchWindow(50*time.Millisecond),
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
 	items := enqueueAndLeaseItems(t, ctx, sh, clk.Now(), 4, "ack-partial-shard")
 	errs := make([]error, len(items))
