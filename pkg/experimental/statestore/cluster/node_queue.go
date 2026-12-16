@@ -392,10 +392,12 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	ms.snap = qShard
 	repCfg.Store = qShard
 	sid := sr.ShardID
+	ms.queueRotateTrigger = n.triggerRotateProbeFn(sid)
 	if hub := qShard.ReadyHub(); hub != nil && n.queueWakeHub != nil {
 		hub.SetWakeSink(func(wake int) {
 			n.queueWakeHub.SignalShard(sid, wake)
 		})
+		hub.SetExternalWaiterCheck(n.queueWakeHub.HasWaiters)
 	}
 	repCfg.OnPrimaryOpen = func() {
 		// a new primary can inherit pending work without receiving a
@@ -1208,7 +1210,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			Replay:                            ms.queue.ClaimWorkReplay(),
 			Margin:                            stqueue.DefaultClaimWorkMargin,
 			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
-			TriggerRotateProbe:                n.triggerRotateProbeFn(ms.shardID),
+			TriggerRotateProbe:                ms.queueRotateTrigger,
 		}, cwReq)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{

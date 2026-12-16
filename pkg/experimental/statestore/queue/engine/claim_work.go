@@ -569,14 +569,14 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		extGen := deps.Hub.ExternalGen()
 		var (
 			probedOverflow bool
+			probeEvictGen  uint64
 			probeRes       OverflowProbeResult
 			lastProbeErr   error
 			readyGenPtr    *atomic.Uint64
 			tableReadyGen  uint64
 			curReadyGenPtr *atomic.Uint64
 		)
-		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) &&
-			(deps.Hub.HasUrgentExternalProbe() || !deps.Hub.HasDueWork(nowMS, req.LookaheadMS)) {
+		if deps.Hub.HasUrgentExternalProbe() {
 			out, skipped, err := runSingleflightExternalProbe(
 				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
 			)
@@ -592,6 +592,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					cutoffMS = nowMS + req.LookaheadMS
 				}
 				extGen = out.extGen
+				probeEvictGen = out.evictGen
 				readyGenPtr = out.readyGenPtr
 				tableReadyGen = out.tableReadyGen
 				probeRes = out.res
@@ -679,7 +680,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			// ready pointers ('r'/'s') before parking so pointers dropped by
 			// ReadyHub bounds or paused/parked transitions are rediscovered and
 			// exact item/confirmation wake hints are carried into parking.
-			if !probedOverflow || deps.Hub.ExternalGen() != extGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
+			if !probedOverflow || deps.Hub.ExternalGen() != extGen || deps.Hub.OverflowEvictGen() != probeEvictGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
 				out, _, err := runSingleflightExternalProbe(
 					ctx, deps, nowMSFn, nowMS, req.LookaheadMS, false, curReadyGenPtr,
 				)
@@ -694,6 +695,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					cutoffMS = nowMS + req.LookaheadMS
 				}
 				extGen = out.extGen
+				probeEvictGen = out.evictGen
 				readyGenPtr = out.readyGenPtr
 				tableReadyGen = out.tableReadyGen
 				probeRes = out.res
@@ -793,7 +795,8 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				// with the same AtMS.
 				if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
 					(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
-					deps.Hub.HasDueWork(nowMS, req.LookaheadMS) {
+					deps.Hub.HasDueWork(nowMS, req.LookaheadMS) ||
+					deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
 					deps.Hub.WakeOne()
 				}
 				return out, nil
@@ -965,14 +968,14 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		extGen := deps.Hub.ExternalGen()
 		var (
 			probedOverflow bool
+			probeEvictGen  uint64
 			probeRes       OverflowProbeResult
 			lastProbeErr   error
 			readyGenPtr    *atomic.Uint64
 			tableReadyGen  uint64
 			curReadyGenPtr *atomic.Uint64
 		)
-		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) &&
-			(deps.Hub.HasUrgentExternalProbe() || !deps.Hub.HasDueWork(nowMS, req.LookaheadMS)) {
+		if deps.Hub.HasUrgentExternalProbe() {
 			out, skipped, err := runSingleflightExternalProbe(
 				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
 			)
@@ -988,6 +991,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 					cutoffMS = nowMS + req.LookaheadMS
 				}
 				extGen = out.extGen
+				probeEvictGen = out.evictGen
 				readyGenPtr = out.readyGenPtr
 				tableReadyGen = out.tableReadyGen
 				probeRes = out.res
@@ -1070,7 +1074,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		if !ok {
-			if !probedOverflow || deps.Hub.ExternalGen() != extGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
+			if !probedOverflow || deps.Hub.ExternalGen() != extGen || deps.Hub.OverflowEvictGen() != probeEvictGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
 				out, _, err := runSingleflightExternalProbe(
 					ctx, deps, nowMSFn, nowMS, req.LookaheadMS, false, curReadyGenPtr,
 				)
@@ -1085,6 +1089,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 					cutoffMS = nowMS + req.LookaheadMS
 				}
 				extGen = out.extGen
+				probeEvictGen = out.evictGen
 				readyGenPtr = out.readyGenPtr
 				tableReadyGen = out.tableReadyGen
 				probeRes = out.res
@@ -1115,6 +1120,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 					}
 				}
 				changed := deps.Hub.ExternalGen() != extGen ||
+					deps.Hub.OverflowEvictGen() != probeEvictGen ||
 					(readyGenPtr != nil && readyGenPtr.Load() != tableReadyGen)
 				return TryClaimWorkResult{
 					NextWakeMS:           nextWakeMS,
@@ -1182,7 +1188,8 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
 			if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
 				(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
-				deps.Hub.HasDueWork(nowMS, req.LookaheadMS) {
+				deps.Hub.HasDueWork(nowMS, req.LookaheadMS) ||
+				deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
 				deps.Hub.WakeOne()
 			}
 			return TryClaimWorkResult{Resp: out}, nil
@@ -1217,6 +1224,12 @@ func maybeTriggerRotateProbe(deps ClaimWorkDeps, hasEvictedReady bool, nowMS, lo
 		deps.TriggerRotateProbe(nowMS, lookaheadMS)
 		return
 	}
+	if isClosedCh(deps.FenceCh) || deps.Hub.IsClosed() || deps.Hub.IsResyncing() {
+		return
+	}
+	if deps.CheckPrimaryWrite != nil && deps.CheckPrimaryWrite() != nil {
+		return
+	}
 	if !deps.Hub.TryBeginInlineRotateProbe() {
 		return
 	}
@@ -1231,9 +1244,19 @@ func maybeTriggerRotateProbe(deps ClaimWorkDeps, hasEvictedReady bool, nowMS, lo
 		if !deps.Hub.IsOverflowed() && !tbl.HasEvictedReadyPointers() {
 			return nil
 		}
-		_, _ = tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, lookaheadMS, true)
+		_, sErr := tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, lookaheadMS, true)
+		if isTerminalPromoteError(sErr) {
+			return sErr
+		}
 		return nil
 	})
+}
+
+// IsTerminalPromoteError reports whether err is a fatal shard/storage or
+// cancellation error that should be propagated out of WithTable callbacks so
+// Shard.WithTable latches fatal cold storage corruption via RecordReadError.
+func IsTerminalPromoteError(err error) bool {
+	return isTerminalPromoteError(err)
 }
 
 func isPointerPaused(tbl *Table, ptr queue.PointerKey) bool {

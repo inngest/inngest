@@ -22,6 +22,7 @@ type externalProbeFlight struct {
 	extGen   uint64
 	evictGen uint64
 	pauseGen uint64
+	syncGen  uint64
 
 	// Result fields populated by the leader strictly before closing done.
 	res               OverflowProbeResult
@@ -36,6 +37,7 @@ type externalProbeOutcome struct {
 	res           OverflowProbeResult
 	probeErr      error
 	extGen        uint64
+	evictGen      uint64
 	nowMS         int64
 	readyGenPtr   *atomic.Uint64
 	tableReadyGen uint64
@@ -90,8 +92,7 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 		return h.extProbeFlight, false, false, false
 	}
 
-	if onlyIfPending && (!h.HasPendingExternalProbeAt(nowMS, lookaheadMS) ||
-		(!h.HasUrgentExternalProbe() && !h.closed.Load() && !h.resyncing.Load() && h.hasDueWorkLocked(cutoffMS))) {
+	if onlyIfPending && !h.HasUrgentExternalProbe() {
 		return nil, false, false, true
 	}
 
@@ -104,6 +105,7 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 			c.extGen == curExtGen &&
 			c.evictGen == h.overflowEvictGen &&
 			c.pauseGen == h.scopePauseGen &&
+			c.syncGen == h.syncGen &&
 			c.readyGenPtr == curReadyGenPtr &&
 			c.readyGenPtr.Load() == c.tableReadyGen &&
 			flightCoversCaller(c, nowMS, cutoffMS) {
@@ -118,6 +120,7 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 		extGen:   curExtGen,
 		evictGen: h.overflowEvictGen,
 		pauseGen: h.scopePauseGen,
+		syncGen:  h.syncGen,
 	}
 	h.extProbeFlight = f
 	return f, true, false, false
@@ -146,12 +149,13 @@ func (h *ReadyHub) finishExternalProbe(
 	flight.tableReadyGen = tableReadyGen
 
 	h.mu.Lock()
-	if terminalErr == nil && !retryForFollowers && probeErr == nil && !res.NeedsRetry {
+	if terminalErr == nil && !retryForFollowers && probeErr == nil && !res.NeedsRetry &&
+		!h.closed.Load() && !h.resyncing.Load() && h.syncGen == flight.syncGen {
 		if flight.extGen > h.probedExternalGen.Load() {
 			h.probedExternalGen.Store(flight.extGen)
 		}
 		if h.externalGen.Load() == flight.extGen {
-			if h.overflowEvictGen == flight.evictGen {
+			if h.overflowEvictGen == flight.evictGen && h.scopePauseGen == flight.pauseGen {
 				if res.HasNextItemWake && res.NextItemWakeAtMS > 0 {
 					h.nextExternalProbeAtMS.Store(res.NextItemWakeAtMS)
 				} else {
@@ -163,10 +167,9 @@ func (h *ReadyHub) finishExternalProbe(
 					h.nextExternalConfirmAtMS.Store(0)
 				}
 			} else {
-				// An intervening markOverflowedLocked (such as a cap-reject
-				// while already overflowed with due work) may have recorded an
-				// earlier wake hint without bumping externalGen; only fold
-				// earlier timestamps so we never raise or clear it.
+				// An intervening markOverflowedLocked or scope pause occurred
+				// without bumping externalGen; only fold strictly earlier wake
+				// hints so we never clobber a concurrent cap-reject wake hint.
 				if res.HasNextItemWake && res.NextItemWakeAtMS > 0 {
 					if cur := h.nextExternalProbeAtMS.Load(); cur == 0 || res.NextItemWakeAtMS < cur {
 						h.nextExternalProbeAtMS.Store(res.NextItemWakeAtMS)
@@ -180,8 +183,6 @@ func (h *ReadyHub) finishExternalProbe(
 			}
 		}
 		if res.FoundDue == 0 && res.Seeded == 0 &&
-			!h.closed.Load() &&
-			!h.resyncing.Load() &&
 			h.externalGen.Load() == flight.extGen &&
 			h.overflowEvictGen == flight.evictGen &&
 			h.scopePauseGen == flight.pauseGen &&
@@ -264,6 +265,7 @@ func runSingleflightExternalProbe(
 				res:           flight.res,
 				probeErr:      flight.probeErr,
 				extGen:        flight.extGen,
+				evictGen:      flight.evictGen,
 				nowMS:         myNowMS,
 				readyGenPtr:   flight.readyGenPtr,
 				tableReadyGen: flight.tableReadyGen,
@@ -322,6 +324,7 @@ func runSingleflightExternalProbe(
 				res:           res,
 				probeErr:      probeErr,
 				extGen:        flight.extGen,
+				evictGen:      flight.evictGen,
 				nowMS:         myNowMS,
 				readyGenPtr:   readyGenPtr,
 				tableReadyGen: tableReadyGen,
@@ -383,6 +386,7 @@ func runSingleflightExternalProbe(
 			res:           flight.res,
 			probeErr:      flight.probeErr,
 			extGen:        flight.extGen,
+			evictGen:      flight.evictGen,
 			nowMS:         afterNowMS,
 			readyGenPtr:   flight.readyGenPtr,
 			tableReadyGen: flight.tableReadyGen,

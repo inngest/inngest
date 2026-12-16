@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
@@ -56,9 +57,10 @@ type nodeQueueWakeHub struct {
 	topoSeq     uint64
 	shardSeq    map[uint32]uint64
 	lastHintSID uint32
-	waitHead    *nodeQueueWaiter
-	waitTail    *nodeQueueWaiter
-	waitCount   int
+	waitHead        *nodeQueueWaiter
+	waitTail        *nodeQueueWaiter
+	waitCount       int
+	waitCountAtomic atomic.Int64 // mirrors waitCount for lock-free HasWaiters
 
 	nonceMu       sync.Mutex
 	nonceInFlight map[queueengine.ClaimWorkNonceKey]chan struct{}
@@ -150,6 +152,12 @@ func (h *nodeQueueWakeHub) WaiterCount() int {
 	n := h.waitCount
 	h.mu.Unlock()
 	return n
+}
+
+// HasWaiters reports whether at least one ClaimWorkNode caller is currently
+// parked on this wake hub. Lock-free so ReadyHub can query it under ReadyHub.mu.
+func (h *nodeQueueWakeHub) HasWaiters() bool {
+	return h.waitCountAtomic.Load() > 0
 }
 
 // Close permanently closes the wake hub and unblocks every parked waiter.
@@ -339,6 +347,7 @@ func (h *nodeQueueWakeHub) enqueueWaiterLocked(w *nodeQueueWaiter) {
 	}
 	h.waitTail = w
 	h.waitCount++
+	h.waitCountAtomic.Store(int64(h.waitCount))
 }
 
 func (h *nodeQueueWakeHub) unlinkWaiterLocked(w *nodeQueueWaiter) {
@@ -359,6 +368,7 @@ func (h *nodeQueueWakeHub) unlinkWaiterLocked(w *nodeQueueWaiter) {
 	w.next = nil
 	w.linked = false
 	h.waitCount--
+	h.waitCountAtomic.Store(int64(h.waitCount))
 }
 
 func (h *nodeQueueWakeHub) wakeMatchingLocked(shardID uint32, limit int) {
@@ -678,7 +688,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				FenceCh:                           ms.queue.FenceCh(),
 				CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
 				Replay:                            ms.queue.ClaimWorkReplay(),
-				TriggerRotateProbe:                n.triggerRotateProbeFn(ms.shardID),
+				TriggerRotateProbe:                ms.queueRotateTrigger,
 			}, singleReq)
 			if tryErr != nil {
 				if ctx.Err() != nil {

@@ -874,11 +874,12 @@ type ReadyHub struct {
 	rotLenAtomic          atomic.Int32 // mirrors rotLen for lock-free NeedsRotateProbe
 	dispatchesSinceRotate uint64
 
-	waitHead        *readyWaiter
-	waitTail        *readyWaiter
-	waitCount       int
-	wakeSink        atomic.Pointer[func(wake int)]
-	pendingSinkWake int
+	waitHead            *readyWaiter
+	waitTail            *readyWaiter
+	waitCount           int
+	wakeSink            atomic.Pointer[func(wake int)]
+	externalWaiterCheck atomic.Pointer[func() bool]
+	pendingSinkWake     int
 
 	resolvePriority func(queue.PointerKey) uint16
 
@@ -891,6 +892,8 @@ type ReadyHub struct {
 	dramOverflowed    atomic.Bool
 	coldOverflowed    atomic.Bool
 	overflowEvictGen  uint64
+	syncGen           uint64 // bumped on SyncReadyBounded, SetResyncing(true), and Close
+	cursorGen         uint64 // bumped on SyncReadyBounded, SetResyncing(true), Close, and cursor commit
 	scopePauseGen     uint64
 	lastScopePauseSeq uint64
 	pausedScopes      map[readyHubScopeKey]uint64
@@ -984,6 +987,19 @@ func (h *ReadyHub) SetWakeSink(fn func(wake int)) {
 		return
 	}
 	h.wakeSink.Store(&fn)
+}
+
+// SetExternalWaiterCheck registers an optional lock-free callback reporting
+// whether an external waiter multiplexer (such as cluster's nodeQueueWakeHub)
+// has parked waiters. Used by cap-rejection to wake parked external waiters
+// without bumping externalGen when ReadyHub already holds due work. Pass nil
+// to clear.
+func (h *ReadyHub) SetExternalWaiterCheck(fn func() bool) {
+	if fn == nil {
+		h.externalWaiterCheck.Store(nil)
+		return
+	}
+	h.externalWaiterCheck.Store(&fn)
 }
 
 func (h *ReadyHub) unlockAndNotify() {
@@ -1119,6 +1135,9 @@ func (h *ReadyHub) SetResyncing(v bool) {
 	}
 	prev := h.resyncing.Swap(v)
 	if v && !prev {
+		h.syncGen++
+		h.cursorGen++
+		h.lastEmptyExtProbe = nil
 		h.resyncDone = make(chan struct{})
 	} else if !v && prev {
 		if h.resyncDone != nil {
@@ -1207,6 +1226,16 @@ func (h *ReadyHub) ScopePauseGen() uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.scopePauseGen
+}
+
+// SyncGen returns a monotonically increasing counter bumped on every
+// SyncReadyBounded, SetResyncing(true), and Close transition so in-flight
+// overflow probes can discard stale seeds and cursor commits across fence /
+// unfence / resync boundaries.
+func (h *ReadyHub) SyncGen() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.syncGen
 }
 
 type readyHubScopeKey struct {
@@ -1838,6 +1867,39 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 	return bestAny
 }
 
+func (h *ReadyHub) capRejectNotifyLocked(ev queue.ReadyEvent, wasOverflowed bool, notifyCapReject bool) {
+	if !notifyCapReject {
+		return
+	}
+	var hasDueNow bool
+	if h.clock != nil {
+		hasDueNow = h.hasDueWorkLocked(h.clock.NowMS())
+	} else {
+		hasDueNow = len(h.dueTree.groups) > 0
+	}
+	earlierThanResident := (len(h.dueMinHeap) > 0 && ev.MinAtMS < h.dueMinHeap[0].minAtMS) ||
+		(len(h.dueMinHeap) == 0 && len(h.futureHeap) > 0 && ev.MinAtMS < h.futureHeap[0].minAtMS)
+	// Only bump externalGen on the initial transition to overflowed, when a
+	// local waiter is parked, when no resident pointer is currently due at
+	// clock.NowMS(), or when the rejected entry is strictly earlier than every
+	// resident selectable entry.
+	if !wasOverflowed || h.waitCount > 0 || !hasDueNow || earlierThanResident {
+		h.externalGen.Add(1)
+		if !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
+		return
+	}
+	// If an external multiplexer (e.g. ClaimWorkNode's nodeQueueWakeHub) has
+	// parked waiters, wake one without bumping externalGen so parked waiters
+	// never miss a wakeup and active ClaimWork loops avoid a probe storm.
+	if !h.resyncing.Load() {
+		if check := h.externalWaiterCheck.Load(); check != nil && (*check)() {
+			h.wakeOneLocked()
+		}
+	}
+}
+
 // admitNewEntryLocked enforces MaxEntries and MaxEntriesPerScope for a pointer
 // not currently in h.ready, strictly favoring claimable entries over deferred
 // entries. Returns (entry, true) if admitted, or (nil, false) if rejected by
@@ -1901,17 +1963,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else {
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
-			// Only bump externalGen / wake on the initial transition to
-			// overflowed, when a waiter is parked, or when ReadyHub has no
-			// currently due groups. Avoiding externalGen bumps while ReadyHub
-			// is already overflowed and actively serving due work prevents a
-			// cap-reject probe storm on ClaimWork's pre-SelectNext hot path.
-			if notifyCapReject && (!wasOverflowed || h.waitCount > 0 || len(h.dueTree.groups) == 0) {
-				h.externalGen.Add(1)
-				if !h.resyncing.Load() {
-					h.wakeOneLocked()
-				}
-			}
+			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
 			return nil, false
 		}
 	} else if atGlobalCap {
@@ -1922,12 +1974,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else {
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
-			if notifyCapReject && (!wasOverflowed || h.waitCount > 0 || len(h.dueTree.groups) == 0) {
-				h.externalGen.Add(1)
-				if !h.resyncing.Load() {
-					h.wakeOneLocked()
-				}
-			}
+			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
 			return nil, false
 		}
 	}
@@ -2513,6 +2560,10 @@ func (h *ReadyHub) SyncReadyBounded(
 	h.selectableCount = 0
 	h.dispatchesSinceRotate = 0
 	h.claimsSinceProbe.Store(0)
+	h.syncGen++
+	h.cursorGen++
+	h.overflowEvictGen++
+	h.lastEmptyExtProbe = nil
 
 	if nextItemWakeAtMS > 0 {
 		h.nextExternalProbeAtMS.Store(nextItemWakeAtMS)
@@ -2583,12 +2634,31 @@ func (h *ReadyHub) SyncReadyBounded(
 	}
 }
 
+type probeCursorSnapshot struct {
+	dramCursor dramProbeCursor
+	coldCursor coldProbeCursor
+	evictGen   uint64
+	syncGen    uint64
+	cursorGen  uint64
+}
+
+func (h *ReadyHub) takeProbeCursorSnapshot() probeCursorSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return probeCursorSnapshot{
+		dramCursor: h.dramCursor,
+		coldCursor: cloneColdProbeCursor(h.coldCursor),
+		evictGen:   h.overflowEvictGen,
+		syncGen:    h.syncGen,
+		cursorGen:  h.cursorGen,
+	}
+}
+
 // TakeProbeCursors returns a consistent copy of the saved DRAM and cold
 // overflow cursors along with the current overflow eviction generation.
 func (h *ReadyHub) TakeProbeCursors() (dramProbeCursor, coldProbeCursor, uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.dramCursor, cloneColdProbeCursor(h.coldCursor), h.overflowEvictGen
+	snap := h.takeProbeCursorSnapshot()
+	return snap.dramCursor, snap.coldCursor, snap.evictGen
 }
 
 // CommitProbeCursors persists updated DRAM and cold probe cursors and clears
@@ -2604,19 +2674,57 @@ func (h *ReadyHub) CommitProbeCursors(
 	coldExhausted bool,
 	startEvictGen uint64,
 ) {
+	h.commitProbeCursors(
+		dramCursor, dramScanned, dramExhausted, tableResidentReadyCount,
+		coldCursor, coldScanned, coldExhausted, startEvictGen,
+		false, 0, false, 0,
+	)
+}
+
+func (h *ReadyHub) commitProbeCursors(
+	dramCursor dramProbeCursor,
+	dramScanned bool,
+	dramExhausted bool,
+	tableResidentReadyCount int64,
+	coldCursor coldProbeCursor,
+	coldScanned bool,
+	coldExhausted bool,
+	startEvictGen uint64,
+	checkSyncGen bool,
+	startSyncGen uint64,
+	checkCursorGen bool,
+	startCursorGen uint64,
+) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed.Load() || h.resyncing.Load() {
+		return
+	}
+	if checkSyncGen && h.syncGen != startSyncGen {
+		return
+	}
+	if checkCursorGen && h.cursorGen != startCursorGen {
+		// Another probe already advanced the saved cursors concurrently; never
+		// rewind dramCursor/coldCursor or clear overflow flags from a stale scan.
+		return
+	}
+	committed := false
 	if dramScanned {
 		h.dramCursor = dramCursor
+		committed = true
 		if dramExhausted && h.overflowEvictGen == startEvictGen && tableResidentReadyCount <= int64(len(h.ready)) {
 			h.dramOverflowed.Store(false)
 		}
 	}
 	if coldScanned {
 		h.coldCursor = cloneColdProbeCursor(coldCursor)
+		committed = true
 		if coldExhausted && h.overflowEvictGen == startEvictGen {
 			h.coldOverflowed.Store(false)
 		}
+	}
+	if committed {
+		h.cursorGen++
 	}
 	h.overflowed.Store(h.dramOverflowed.Load() || h.coldOverflowed.Load())
 }
@@ -3176,6 +3284,19 @@ func (h *ReadyHub) SeedOverflowReady(events []queue.ReadyEvent, rotateAdmit bool
 	return h.seedOverflowReady(events, rotateAdmit, cutoffMS, 0, false, 0)
 }
 
+type seedOverflowGuard struct {
+	rotateAdmit   bool
+	wakeOnFirst   bool
+	cutoffMS      int64
+	maxRotAdd     int
+	checkEvictGen bool
+	startEvictGen uint64
+	checkPauseGen bool
+	startPauseGen uint64
+	checkSyncGen  bool
+	startSyncGen  uint64
+}
+
 func (h *ReadyHub) seedOverflowReady(
 	events []queue.ReadyEvent,
 	rotateAdmit bool,
@@ -3184,18 +3305,19 @@ func (h *ReadyHub) seedOverflowReady(
 	checkEvictGen bool,
 	startEvictGen uint64,
 ) int {
-	return h.seedOverflowReadyGuarded(events, rotateAdmit, cutoffMS, maxRotAdd, checkEvictGen, startEvictGen, false, 0)
+	return h.seedOverflowReadyGuarded(events, seedOverflowGuard{
+		rotateAdmit:   rotateAdmit,
+		wakeOnFirst:   rotateAdmit,
+		cutoffMS:      cutoffMS,
+		maxRotAdd:     maxRotAdd,
+		checkEvictGen: checkEvictGen,
+		startEvictGen: startEvictGen,
+	})
 }
 
 func (h *ReadyHub) seedOverflowReadyGuarded(
 	events []queue.ReadyEvent,
-	rotateAdmit bool,
-	cutoffMS int64,
-	maxRotAdd int,
-	checkEvictGen bool,
-	startEvictGen uint64,
-	checkPauseGen bool,
-	startPauseGen uint64,
+	opts seedOverflowGuard,
 ) int {
 	if len(events) == 0 {
 		return 0
@@ -3205,15 +3327,19 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 	if h.closed.Load() || h.resyncing.Load() {
 		return 0
 	}
-	if checkPauseGen && h.scopePauseGen != startPauseGen {
+	if opts.checkSyncGen && h.syncGen != opts.startSyncGen {
+		return 0
+	}
+	if opts.checkPauseGen && h.scopePauseGen != opts.startPauseGen {
 		h.overflowed.Store(true)
 		return 0
 	}
 	rotCap := h.rotationQueueCap()
+	maxRotAdd := opts.maxRotAdd
 	if maxRotAdd <= 0 || maxRotAdd > rotCap {
 		maxRotAdd = rotCap
 	}
-	intervenedEvict := checkEvictGen && h.overflowEvictGen != startEvictGen
+	intervenedEvict := opts.checkEvictGen && h.overflowEvictGen != opts.startEvictGen
 	seeded := 0
 	rotAdded := 0
 	for _, ev := range events {
@@ -3326,8 +3452,8 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 			continue
 		}
 
-		canRotate := rotateAdmit && !ev.AwaitingConfirm && ev.MinAtMS <= cutoffMS && h.rotLen < rotCap && rotAdded < maxRotAdd
-		e, admitted := h.admitNewEntryLocked(ev, prio, canRotate, cutoffMS, false)
+		canRotate := opts.rotateAdmit && !ev.AwaitingConfirm && ev.MinAtMS <= opts.cutoffMS && h.rotLen < rotCap && rotAdded < maxRotAdd
+		e, admitted := h.admitNewEntryLocked(ev, prio, canRotate, opts.cutoffMS, false)
 		if !admitted {
 			continue
 		}
@@ -3339,7 +3465,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 			seeded++
 		}
 	}
-	if seeded > 1 || (rotateAdmit && seeded > 0) {
+	if seeded > 1 || (opts.wakeOnFirst && seeded > 0) {
 		h.wakeOneLocked()
 	}
 	return seeded
@@ -3670,6 +3796,9 @@ func (h *ReadyHub) Close() {
 	}
 	h.closed.Store(true)
 	h.resyncing.Store(false)
+	h.syncGen++
+	h.cursorGen++
+	h.lastEmptyExtProbe = nil
 	if h.resyncDone != nil {
 		close(h.resyncDone)
 		h.resyncDone = nil

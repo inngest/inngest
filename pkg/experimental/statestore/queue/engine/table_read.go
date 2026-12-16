@@ -2908,7 +2908,9 @@ func (t *Table) scanColdOverflowPass(
 	totalKeyBudget int,
 	pageKeyBudget int,
 	rotateAdmit bool,
+	wakeOnFirst bool,
 	maxRotAdd int,
+	startSyncGen uint64,
 ) (coldOverflowPassResult, error) {
 	var out coldOverflowPassResult
 	if t.coldIdx == nil || t.evictedReadyPtrCount.Load() == 0 || targetDue <= 0 || totalKeyBudget <= 0 {
@@ -3097,18 +3099,35 @@ func (t *Table) scanColdOverflowPass(
 
 	out.nextCursor = curCursor
 	if len(deferredEvents) > 0 {
-		hub.seedOverflowReadyGuarded(deferredEvents, false, cutoffMS, 0, true, passEvictGen, true, passPauseGen)
+		hub.seedOverflowReadyGuarded(deferredEvents, seedOverflowGuard{
+			cutoffMS:      cutoffMS,
+			checkEvictGen: true,
+			startEvictGen: passEvictGen,
+			checkPauseGen: true,
+			startPauseGen: passPauseGen,
+			checkSyncGen:  true,
+			startSyncGen:  startSyncGen,
+		})
 	}
 	if len(discovered) > 0 {
-		seeded := hub.seedOverflowReadyGuarded(discovered, rotateAdmit, cutoffMS, maxRotAdd, false, 0, true, passPauseGen)
-		if hub.ScopePauseGen() == passPauseGen {
+		seeded := hub.seedOverflowReadyGuarded(discovered, seedOverflowGuard{
+			rotateAdmit:   rotateAdmit,
+			wakeOnFirst:   wakeOnFirst,
+			cutoffMS:      cutoffMS,
+			maxRotAdd:     maxRotAdd,
+			checkPauseGen: true,
+			startPauseGen: passPauseGen,
+			checkSyncGen:  true,
+			startSyncGen:  startSyncGen,
+		})
+		if hub.ScopePauseGen() == passPauseGen && hub.SyncGen() == startSyncGen {
 			out.foundDue = len(discovered)
 			out.seeded = seeded
 		} else {
 			out.exhausted = false
 			out.hitBudget = true
 		}
-	} else if hub.ScopePauseGen() != passPauseGen {
+	} else if hub.ScopePauseGen() != passPauseGen || hub.SyncGen() != startSyncGen {
 		out.exhausted = false
 		out.hitBudget = true
 	}
@@ -3135,7 +3154,7 @@ func (t *Table) scanColdOverflowPass(
 // the caller must not own cmu, st.mu, trackerMu, or hub.mu.
 func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, rotate bool) (OverflowProbeResult, error) {
 	var out OverflowProbeResult
-	if hub == nil || t.closed.Load() {
+	if hub == nil || t.closed.Load() || hub.IsClosed() || hub.IsResyncing() {
 		return out, nil
 	}
 
@@ -3157,7 +3176,9 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		targetDue = 16
 	}
 
-	dramCur, coldCur, startEvictGen := hub.TakeProbeCursors()
+	cursorSnap := hub.takeProbeCursorSnapshot()
+	dramCur, coldCur, startEvictGen := cursorSnap.dramCursor, cursorSnap.coldCursor, cursorSnap.evictGen
+	startSyncGen, startCursorGen := cursorSnap.syncGen, cursorSnap.cursorGen
 	var (
 		dramScanned    bool
 		dramExhausted  bool
@@ -3318,18 +3339,35 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		nextDRAMCur = dramProbeCursor{stripe: curS, offset: curOff}
 
 		if len(dramDeferred) > 0 {
-			hub.seedOverflowReadyGuarded(dramDeferred, false, cutoffMS, 0, true, dramPassEvictGen, true, dramPassPauseGen)
+			hub.seedOverflowReadyGuarded(dramDeferred, seedOverflowGuard{
+				cutoffMS:      cutoffMS,
+				checkEvictGen: true,
+				startEvictGen: dramPassEvictGen,
+				checkPauseGen: true,
+				startPauseGen: dramPassPauseGen,
+				checkSyncGen:  true,
+				startSyncGen:  startSyncGen,
+			})
 		}
 		if len(dramDue) > 0 {
-			seeded := hub.seedOverflowReadyGuarded(dramDue, rotate, cutoffMS, maxRot, false, 0, true, dramPassPauseGen)
-			if hub.ScopePauseGen() == dramPassPauseGen {
+			seeded := hub.seedOverflowReadyGuarded(dramDue, seedOverflowGuard{
+				rotateAdmit:   rotate,
+				wakeOnFirst:   rotate,
+				cutoffMS:      cutoffMS,
+				maxRotAdd:     maxRot,
+				checkPauseGen: true,
+				startPauseGen: dramPassPauseGen,
+				checkSyncGen:  true,
+				startSyncGen:  startSyncGen,
+			})
+			if hub.ScopePauseGen() == dramPassPauseGen && hub.SyncGen() == startSyncGen {
 				out.FoundDue += len(dramDue)
 				out.Seeded += seeded
 			} else {
 				dramNeedsRetry = true
 			}
 		}
-		pauseClean := hub.ScopePauseGen() == dramPassPauseGen
+		pauseClean := hub.ScopePauseGen() == dramPassPauseGen && hub.SyncGen() == startSyncGen
 		if !pauseClean {
 			dramNeedsRetry = true
 		}
@@ -3356,7 +3394,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 			}
 			anchorRes, aErr := t.scanColdOverflowPass(
 				hub, nowMS, lookaheadMS, coldProbeCursor{}, min(4, targetDue), min(2, perScopeQuota),
-				anchorKeys, min(pageKeyBudget, anchorKeys), false, 0,
+				anchorKeys, min(pageKeyBudget, anchorKeys), false, true, 0, startSyncGen,
 			)
 			if aErr != nil {
 				coldReadErr = aErr
@@ -3378,7 +3416,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 			// discovered due pointers rotation dispatch turns.
 			rotRes, rErr := t.scanColdOverflowPass(
 				hub, nowMS, lookaheadMS, coldCur, targetDue, perScopeQuota,
-				remKeys, min(pageKeyBudget, remKeys), true, maxRot,
+				remKeys, min(pageKeyBudget, remKeys), true, true, maxRot, startSyncGen,
 			)
 			if rErr != nil {
 				coldReadErr = rErr
@@ -3404,7 +3442,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		startedMidway := coldCur.hasCursor
 		pass1, pErr := t.scanColdOverflowPass(
 			hub, nowMS, lookaheadMS, coldCur, targetDue, 0,
-			totalKeyBudget, pageKeyBudget, false, 0,
+			totalKeyBudget, pageKeyBudget, false, false, 0, startSyncGen,
 		)
 		if pErr != nil {
 			coldReadErr = pErr
@@ -3430,7 +3468,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 			} else {
 				pass2, p2Err := t.scanColdOverflowPass(
 					hub, nowMS, lookaheadMS, coldProbeCursor{}, targetDue, 0,
-					remKeys, min(pageKeyBudget, remKeys), false, 0,
+					remKeys, min(pageKeyBudget, remKeys), false, false, 0, startSyncGen,
 				)
 				if p2Err != nil {
 					coldReadErr = p2Err
@@ -3482,12 +3520,12 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 			return out, coldReadErr
 		}
 		// Persist any DRAM cursor progress without clobbering coldCursor.
-		hub.CommitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, coldCur, false, false, startEvictGen)
+		hub.commitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, coldCur, false, false, startEvictGen, true, startSyncGen, true, startCursorGen)
 		out.NeedsRetry = out.FoundDue == 0
 		return out, coldReadErr
 	}
 
-	hub.CommitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, nextColdCur, coldScanned, coldExhausted, startEvictGen)
+	hub.commitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, nextColdCur, coldScanned, coldExhausted, startEvictGen, true, startSyncGen, true, startCursorGen)
 	out.NeedsRetry = out.FoundDue == 0 && (dramNeedsRetry || coldNeedsRetry)
 	return out, nil
 }
@@ -3519,6 +3557,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 	for drainAttempt := 0; ; drainAttempt++ {
 		passEvictGen := hub.OverflowEvictGen()
 		passPauseGen := hub.ScopePauseGen()
+		passSyncGen := hub.SyncGen()
 		maxValid, aborted := t.coldIdxReadState()
 		opts := ColdReadyScanOptions{
 			HasCutoffMS:         true,
@@ -3636,9 +3675,22 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 		}
 		if scanErr == nil {
 			if len(deferredEvents) > 0 {
-				hub.seedOverflowReadyGuarded(deferredEvents, false, cutoffMS, 0, true, passEvictGen, true, passPauseGen)
+				hub.seedOverflowReadyGuarded(deferredEvents, seedOverflowGuard{
+					cutoffMS:      cutoffMS,
+					checkEvictGen: true,
+					startEvictGen: passEvictGen,
+					checkPauseGen: true,
+					startPauseGen: passPauseGen,
+					checkSyncGen:  true,
+					startSyncGen:  passSyncGen,
+				})
 			}
-			n := hub.seedOverflowReadyGuarded(discovered, false, 0, 0, false, 0, true, passPauseGen)
+			n := hub.seedOverflowReadyGuarded(discovered, seedOverflowGuard{
+				checkPauseGen: true,
+				startPauseGen: passPauseGen,
+				checkSyncGen:  true,
+				startSyncGen:  passSyncGen,
+			})
 			return len(discovered), n, wakeAt, hasWake, nil
 		}
 		if errors.Is(scanErr, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {

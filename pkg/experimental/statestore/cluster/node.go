@@ -610,9 +610,10 @@ type mountedShard struct {
 	kv            *KVShard
 	kvPebble      bool
 	kvBulkReadSem chan struct{}
-	queue         *QueueShard
-	queuePebble   bool
-	store         shardStore
+	queue              *QueueShard
+	queuePebble        bool
+	queueRotateTrigger func(nowMS, lookaheadMS int64)
+	store              shardStore
 	snap          FileSnapshotStore
 	reclaimer     *DeferredReclaimer
 	replica       *Replica
@@ -3562,8 +3563,13 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.sweepDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
-	if ms.queue != nil && n.queueWakeHub != nil {
-		n.queueWakeHub.NotifyTopologyChange(ms.shardID)
+	if ms.queue != nil {
+		if n.queueWakeHub != nil {
+			n.queueWakeHub.NotifyTopologyChange(ms.shardID)
+		}
+		if pool := n.queueRotateProbe.Load(); pool != nil {
+			pool.DropShard(ms.shardID)
+		}
 	}
 
 	ms.catchupMu.Lock()

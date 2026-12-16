@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -56,6 +57,7 @@ type queueRotateProbePool struct {
 	inQueue   map[uint32]struct{}
 	inFlight  map[uint32]struct{}
 	workers   int
+	executed  atomic.Uint64
 }
 
 func newQueueRotateProbePool(
@@ -196,7 +198,30 @@ func (p *queueRotateProbePool) finishShard(shardID uint32) {
 
 func (p *queueRotateProbePool) runOne(req queueRotateProbeReq) {
 	defer p.finishShard(req.shardID)
+	p.executed.Add(1)
 	p.runProbe(p.ctx, req)
+}
+
+// ExecutedCount returns the total number of rotating probe invocations started
+// by workers in this pool.
+func (p *queueRotateProbePool) ExecutedCount() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.executed.Load()
+}
+
+// DropShard removes any pending (not yet started) rotating probe request for
+// shardID so a stale request from an unmounted shard cannot execute against a
+// later remount of the same shardID.
+func (p *queueRotateProbePool) DropShard(shardID uint32) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.pending, shardID)
+	delete(p.inQueue, shardID)
+	p.mu.Unlock()
 }
 
 func (p *queueRotateProbePool) workerLoop() {
@@ -293,7 +318,10 @@ func (n *Node) runQueueRotateProbe(ctx context.Context, req queueRotateProbeReq)
 		if !hub.IsOverflowed() && !tbl.HasEvictedReadyPointers() {
 			return nil
 		}
-		_, _ = tbl.ProbeOverflowIntoHub(hub, nowMS, req.lookaheadMS, true)
+		_, sErr := tbl.ProbeOverflowIntoHub(hub, nowMS, req.lookaheadMS, true)
+		if queueengine.IsTerminalPromoteError(sErr) {
+			return sErr
+		}
 		return nil
 	})
 }
