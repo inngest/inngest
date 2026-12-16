@@ -960,11 +960,24 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
-		out.wireErr = err
 		b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
+		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			n.log().Warn("cluster: QueueClaimBatch response exceeded MaxQueueBulkResponseBytes",
+				"node_id", n.cfg.NodeID,
+				"shard_id", req.Header.ShardID,
+				"encoded_bytes", len(b),
+				"max_bytes", queueBulkResponseMaxBytes(),
+			)
+			err = fmt.Errorf("cluster: QueueClaimBatch response size %d exceeds max bulk response size %d: %w",
+				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
+			b, encErr = EncodeQueueClaimBatchResp(QueueClaimBatchResp{
+				Err: EncodeWireError(err),
+			})
+		}
+		out.wireErr = err
 		if err == nil && len(res.Items) > 0 {
 			out.readBytes = int64(len(b))
 		}

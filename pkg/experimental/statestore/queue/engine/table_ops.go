@@ -733,7 +733,15 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 
 	muts := make([]Mutation, 0, len(due)+1)
 	maxBatchWire := overlayMaxPayload / 2
+	// Even though Always-Lean OpClaim omits item payloads from the WAL record
+	// (~200 B/claim), ClaimBatchResp / ClaimWorkResp still returns full item
+	// payloads over RPC (MaxQueueBulkResponseBytes = 32 MiB, tcp.MaxBulkFrameBytes
+	// = 40 MiB). Cap cumulative response payload bytes at overlayMaxPayload/2
+	// (16 MiB) — always allowing at least 1 item — so committed leases can never
+	// be stranded by a post-commit oversized RPC response.
+	maxRespBytes := overlayMaxPayload / 2
 	batchWire := 0
+	respBytes := 0
 	if needUnpark {
 		unparkMut := Mutation{
 			Op:                  OpUnparkBucket,
@@ -754,6 +762,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	if req.LookaheadMS != 0 {
 		baseClaimFixed += 8
 	}
+	// Fixed ClaimedItem wire overhead in ClaimBatchResp / ClaimWorkResp
+	// (excluding e.EncodedLen which equals idLen(2)+id+ckLen(4)+ck+plLen(4)+pl).
+	baseRespFixed := baseClaimFixed + 16
 
 	type stagedClaimRef struct {
 		itemIDHash queue.ItemKey
@@ -766,7 +777,8 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		if e.mutLSN() != 0 {
 			estLen += 8
 		}
-		if len(stagedClaims) > 0 && batchWire+estLen > maxBatchWire {
+		itemRespBytes := baseRespFixed + int(e.EncodedLen)
+		if len(stagedClaims) > 0 && (batchWire+estLen > maxBatchWire || respBytes+itemRespBytes > maxRespBytes) {
 			break
 		}
 		tok := t.allocLeaseToken()
@@ -796,6 +808,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			break
 		}
 		batchWire += mLen
+		respBytes += itemRespBytes
 		muts = append(muts, candMut)
 		stagedClaims = append(stagedClaims, stagedClaimRef{
 			itemIDHash: e.ItemIDHash,

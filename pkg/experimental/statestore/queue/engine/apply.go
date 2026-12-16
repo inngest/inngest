@@ -144,7 +144,11 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 			ps := st.ptrs[m.Pointer]
 			needColdAlloc := false
 			var allocItemID, allocCK, allocPayload []byte
-			if (ps == nil || (!ps.parked && !ps.hw.HasID(m.ItemIDHash))) && !t.l0.Has(m.ItemIDHash) {
+			// If a leading OpUnparkBucket targets this pointer, ps.parked will
+			// be cleared before OpClaim executes; pre-allocate cold items so
+			// ErrArenaFull still aborts before OpUnparkBucket mutates state.
+			priorUnpark := startIdx == 0 && muts[0].Op == OpUnparkBucket && muts[0].HasPointer && muts[0].Pointer == m.Pointer
+			if (ps == nil || ((!ps.parked || priorUnpark) && !ps.hw.HasID(m.ItemIDHash))) && !t.l0.Has(m.ItemIDHash) {
 				cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
 				t.trackerMu.Lock()
 				alreadyTracked := t.tracker.HasItem(m.ItemIDHash)

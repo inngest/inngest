@@ -2794,4 +2794,79 @@ func TestReadItemsBatch_CoalescesSharedSlabAndDedicatedBlock(t *testing.T) {
 			t.Fatalf("stale-hint FIFO fallback read %d bytes, want <= %d", readBytes, SharedSlotSize)
 		}
 	})
+
+	t.Run("unspecified_blocktype_zero_shared_slab_multiple_slots", func(t *testing.T) {
+		// Regression test: when two items live in different slots (slot 0 and
+		// slot > 0) of the SAME 0x11 shared slab block and both carry
+		// Hint.BlockType == 0 (unspecified), ReadItemsBatch must read each
+		// slot independently instead of grouping them and marking slot > 0 as
+		// matchedHint during the slot 0 read.
+		s, _, clk := openTestStore(t, 829, func(opts *Options) {
+			opts.PromoteThresholdBytes = 256 << 10
+		})
+		now := clk.NowMS()
+		const numPtrs = 4
+		ptrs := make([]PointerHash, numPtrs)
+		items := make([]ColdItem, numPtrs)
+		hints := make([]ColdLocHint, numPtrs)
+		for i := range numPtrs {
+			ptrs[i] = PointerHashFromUint64(uint64(500 + i))
+			items[i] = makeTestItem(uint64(6000+i), ptrs[i], now+int64(i), now, uint64(6000+i), 256)
+			h, err := s.AppendFIFO(1, ptrs[i], LaneNormal, false, []ColdItem{items[i]})
+			if err != nil {
+				t.Fatalf("AppendFIFO ptr %d: %v", i, err)
+			}
+			hints[i] = h[0]
+		}
+		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+
+		// Re-resolve exact on-disk shared-slab block + slot for each pointer via
+		// internal state, then clear BlockType to 0 to exercise the unspecified
+		// BlockType path with slot 0 and slot > 0 in the same shared block.
+		s.mu.Lock()
+		for i := range numPtrs {
+			st := s.fifos[ptrLaneKey{vshard: 1, ptr: ptrs[i], lane: LaneNormal}]
+			if st == nil || len(st.segs) == 0 {
+				s.mu.Unlock()
+				t.Fatalf("ptr %d missing flushed shared segment", i)
+			}
+			seg := st.segs[0]
+			if seg.blockType != BlockTypeFIFOSharedSlab {
+				s.mu.Unlock()
+				t.Fatalf("ptr %d blockType=%x, want BlockTypeFIFOSharedSlab", i, seg.blockType)
+			}
+			hints[i] = ColdLocHint{
+				Valid:      true,
+				BlockID:    seg.blockID,
+				BlockEpoch: seg.blockEpoch,
+				BlockType:  0, // explicitly unspecified
+				SlotOrPage: seg.slotIdx,
+			}
+		}
+		s.mu.Unlock()
+
+		reqs := make([]ReadItemReq, numPtrs)
+		for i := range numPtrs {
+			reqs[i] = ReadItemReq{
+				Ptr:        ptrs[i],
+				ItemIDHash: items[i].ItemIDHash,
+				EnqueueLSN: items[i].EnqueueLSN,
+				MutLSN:     items[i].EnqueueLSN,
+				AtMS:       items[i].AtMS,
+				Hint:       hints[i],
+			}
+		}
+		res, err := s.ReadItemsBatch(ctx, 1, reqs)
+		if err != nil {
+			t.Fatalf("ReadItemsBatch: %v", err)
+		}
+		for i, want := range items {
+			if !res[i].Found {
+				t.Fatalf("item %d (slot=%d) returned Found=false with BlockType=0 hint", i, hints[i].SlotOrPage)
+			}
+			assertItemsEqual(t, res[i].Item, want)
+		}
+	})
 }

@@ -655,15 +655,33 @@ func TestClaimBatchPreCapsWireLen(t *testing.T) {
 		}
 	}
 
+	log.mu.Lock()
+	recsBefore := len(log.records)
+	log.mu.Unlock()
+
 	resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 8, LeaseTTLMS: 10_000})
 	if err != nil {
 		t.Fatalf("ClaimBatch failed: %v", err)
 	}
-	// 5 x 3 MiB = 15 MiB <= 16 MiB (overlayMaxPayload / 2); 6th would exceed 16 MiB.
+	// With Always-Lean OpClaim, payloads are omitted from the WAL record
+	// (~200 B/claim -> <4 KiB total), while ClaimBatch still caps cumulative
+	// response payload bytes at overlayMaxPayload/2 (16 MiB) so ClaimBatchResp /
+	// ClaimWorkResp never exceeds bulk RPC frame limits (5 x 3 MiB = 15 MiB).
 	if len(resp.Items) != 5 {
-		t.Fatalf("expected 5 claimed 3 MiB items within 16 MiB cap, got %d", len(resp.Items))
+		t.Fatalf("expected 5 claimed 3 MiB items (15 MiB <= 16 MiB response cap), got %d", len(resp.Items))
 	}
 	if resp.RemainingCount != 3 {
 		t.Fatalf("expected RemainingCount=3, got %d", resp.RemainingCount)
+	}
+	for i, it := range resp.Items {
+		if len(it.Payload) != len(bigPayload) {
+			t.Fatalf("claimed item %d payload len=%d, want %d", i, len(it.Payload), len(bigPayload))
+		}
+	}
+	log.mu.Lock()
+	claimRecLen := len(log.records[recsBefore].Payload)
+	log.mu.Unlock()
+	if claimRecLen >= 4<<10 {
+		t.Fatalf("lean 5-item ClaimBatch WAL record len=%d, want <4 KiB", claimRecLen)
 	}
 }

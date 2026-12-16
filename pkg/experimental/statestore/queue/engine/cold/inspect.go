@@ -673,7 +673,7 @@ func (s *ODirectFIFOWheelStore) ReadItemsBatch(
 			blockEpoch: r.Hint.BlockEpoch,
 			blockType:  r.Hint.BlockType,
 		}
-		if r.Hint.BlockType == BlockTypeFIFOSharedSlab {
+		if r.Hint.BlockType == BlockTypeFIFOSharedSlab || r.Hint.BlockType == 0 {
 			gk.slotIdx = r.Hint.SlotOrPage
 		}
 		if _, exists := groups[gk]; !exists {
@@ -731,7 +731,7 @@ func (s *ODirectFIFOWheelStore) ReadItemsBatch(
 		}
 		remaining := len(idxs)
 
-		if gk.blockType == BlockTypeFIFOSharedSlab {
+		if gk.blockType == BlockTypeFIFOSharedSlab || gk.blockType == 0 {
 			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, gk.slotIdx, gk.slotIdx, false,
 				func(items []ColdItem, _ bool) bool {
 					return applyItemsToGroup(items, byKey, &remaining)
@@ -747,9 +747,8 @@ func (s *ODirectFIFOWheelStore) ReadItemsBatch(
 			continue
 		}
 
-		// Dedicated 0x10/0x12 (or unspecified blockType): sort by startPage so
-		// nearby items within one 64-page (256 KiB) O_DIRECT window resolve in
-		// a single read.
+		// Dedicated 0x10/0x12 block: sort by startPage so nearby items within
+		// one 64-page (256 KiB) O_DIRECT window resolve in a single read.
 		if len(idxs) > 1 {
 			sort.Slice(idxs, func(a, b int) bool {
 				return reqs[idxs[a]].Hint.SlotOrPage < reqs[idxs[b]].Hint.SlotOrPage
