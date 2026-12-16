@@ -334,6 +334,60 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 		assertWireForwardCompat(t, "KVSetReq", wire, in, DecodeKVSetReq, true)
 	})
 
+	t.Run("kv_codec/KVRangeReq", func(t *testing.T) {
+		var tenant [32]byte
+		for i := range tenant {
+			tenant[i] = byte(0x30 + i)
+		}
+		in := KVRangeReq{
+			Header:    hdr,
+			Tenant:    tenant,
+			Kind:      kvstore.KindValue,
+			Namespace: "vol_ns",
+			Directory: "vol:01JTEST",
+			Prefix:    "p:",
+			Start:     "p:a",
+			End:       "p:z",
+			After:     "p:b",
+			Limit:     50,
+			MaxBytes:  1 << 20,
+			KeysOnly:  true,
+			Reverse:   true,
+		}
+		wire, err := EncodeKVRangeReq(in)
+		if err != nil {
+			t.Fatalf("EncodeKVRangeReq: %v", err)
+		}
+		assertWireForwardCompat(t, "KVRangeReq", wire, in, DecodeKVRangeReq, true)
+	})
+
+	t.Run("kv_codec/KVRangeResp", func(t *testing.T) {
+		var tenant [32]byte
+		for i := range tenant {
+			tenant[i] = byte(0x40 + i)
+		}
+		k, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "vol_ns", "vol:01JTEST", "item:01")
+		if err != nil {
+			t.Fatalf("NewDirKey: %v", err)
+		}
+		in := KVRangeResp{
+			Entries: []kvstore.Entry{
+				{
+					Key:   k,
+					Meta:  kvstore.Meta{Version: 7, ExpiresAtMS: 1700000000000, ValueLen: 5},
+					Value: []byte("hello"),
+				},
+			},
+			NextCursor: "item:01",
+			HasMore:    true,
+		}
+		wire, err := EncodeKVRangeResp(in)
+		if err != nil {
+			t.Fatalf("EncodeKVRangeResp: %v", err)
+		}
+		assertWireForwardCompat(t, "KVRangeResp", wire, in, DecodeKVRangeResp, true)
+	})
+
 	// --- queue_codec.go ---
 	t.Run("queue_codec/QueueConfirmLeaseReq", func(t *testing.T) {
 		in := QueueConfirmLeaseReq{

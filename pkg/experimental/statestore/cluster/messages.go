@@ -98,7 +98,8 @@ const (
 	MsgAdminDebugTenant       uint8 = 110
 	MsgAdminRemoveNode        uint8 = 111
 
-	// Extended State Store Client RPCs (128..191) — Queue shard RPCs.
+	// Extended State Store Client RPCs (128..191) — Queue shard RPCs and
+	// extended KV RPCs (KV Range).
 	MsgQueueEnqueue           uint8 = 128
 	MsgQueueClaimBatch        uint8 = 129
 	MsgQueueClaimWork         uint8 = 130
@@ -138,6 +139,7 @@ const (
 	MsgQueueConfirmLeaseBatch uint8 = 164
 	MsgQueueAckLeaseBatch     uint8 = 165
 	MsgQueueClaimWorkNode     uint8 = 166
+	MsgKVRange                uint8 = 167
 )
 
 const (

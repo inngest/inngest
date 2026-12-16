@@ -6,26 +6,28 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
 
 const (
 	kvClientHeaderSize = 20 // ShardID(4) + Epoch(8) + TableVersion(8)
-	kvKeyFixedSize     = 35 // Tenant(32) + Kind(1) + NSLen(1) + NameLen(1)
+	kvKeyFixedSize     = 36 // Tenant(32) + Kind(1) + NSLen(1) + DirLen(1) + NameLen(1)
 	kvMetaWireSize     = 40 // Version(8) + ExpiresAtMS(8) + ValueLen(4) + Count(4) + Bytes(8) + LastSeq(8)
 	kvListStatWireSize = 28 // Count(4) + Bytes(8) + LastSeq(8) + ExpiresAtMS(8)
 	kvItemMinWireSize  = KVListPeekItemWireOverhead
 )
 
 func validateKVKeyBounds(k kvstore.Key) error {
-	if k.NSLen > kvstore.MaxNamespaceLen || k.NameLen > kvstore.MaxNameLen {
-		return fmt.Errorf("%w: key part lengths ns=%d (max %d) name=%d (max %d)", kvstore.ErrInvalidKey, k.NSLen, kvstore.MaxNamespaceLen, k.NameLen, kvstore.MaxNameLen)
+	if k.NSLen > kvstore.MaxNamespaceLen || k.DirLen > kvstore.MaxDirectoryLen || k.NameLen > kvstore.MaxNameLen {
+		return fmt.Errorf("%w: key part lengths ns=%d (max %d) dir=%d (max %d) name=%d (max %d)",
+			kvstore.ErrInvalidKey, k.NSLen, kvstore.MaxNamespaceLen, k.DirLen, kvstore.MaxDirectoryLen, k.NameLen, kvstore.MaxNameLen)
 	}
 	return nil
 }
 
 func kvKeyWireSize(k kvstore.Key) int {
-	return kvKeyFixedSize + int(k.NSLen) + int(k.NameLen)
+	return kvKeyFixedSize + int(k.NSLen) + int(k.DirLen) + int(k.NameLen)
 }
 
 func wireErrHint(we WireError) int {
@@ -40,6 +42,8 @@ func (w *binWriter) putKVKey(k kvstore.Key) {
 	w.putUint8(uint8(k.Kind))
 	w.putUint8(k.NSLen)
 	w.buf = append(w.buf, k.NS[:k.NSLen]...)
+	w.putUint8(k.DirLen)
+	w.buf = append(w.buf, k.Dir[:k.DirLen]...)
 	w.putUint8(k.NameLen)
 	w.buf = append(w.buf, k.Name[:k.NameLen]...)
 }
@@ -71,6 +75,20 @@ func (r *binReader) getKVKey() (kvstore.Key, error) {
 	k.NSLen = nsLen
 	copy(k.NS[:nsLen], r.b[r.off:r.off+int(nsLen)])
 	r.off += int(nsLen)
+
+	dirLen, err := r.getUint8()
+	if err != nil {
+		return k, err
+	}
+	if dirLen > kvstore.MaxDirectoryLen {
+		return k, fmt.Errorf("%w: kv key dir len %d exceeds %d", ErrInvalidMessage, dirLen, kvstore.MaxDirectoryLen)
+	}
+	if r.remaining() < int(dirLen) {
+		return k, fmt.Errorf("%w: truncated kv key dir len=%d rem=%d", ErrInvalidMessage, dirLen, r.remaining())
+	}
+	k.DirLen = dirLen
+	copy(k.Dir[:dirLen], r.b[r.off:r.off+int(dirLen)])
+	r.off += int(dirLen)
 
 	nameLen, err := r.getUint8()
 	if err != nil {
@@ -1011,6 +1029,230 @@ func DecodeKVListStatResp(b []byte) (KVListStatResp, error) {
 	if resp.Err.Code == WireErrNone {
 		if resp.Stat, err = r.getKVListStat(); err != nil {
 			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- KVRange ---
+
+const (
+	kvRangeReqFlagKeysOnly uint8 = 1 << 0
+	kvRangeReqFlagReverse  uint8 = 1 << 1
+
+	kvRangeRespFlagHasMore uint8 = 1 << 0
+
+	kvRangeEntryMinWireSize = kvKeyFixedSize + kvMetaWireSize + 4
+)
+
+func (r *binReader) getBoundedString(maxLen int, field string) (string, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return "", err
+	}
+	if uint64(n) > uint64(maxLen) {
+		return "", fmt.Errorf("%w: %s len %d exceeds %d", ErrInvalidMessage, field, n, maxLen)
+	}
+	if uint64(n) > uint64(r.remaining()) {
+		return "", fmt.Errorf("%w: truncated %s len=%d rem=%d", ErrInvalidMessage, field, n, r.remaining())
+	}
+	if n == 0 {
+		return "", nil
+	}
+	s := string(r.b[r.off : r.off+int(n)])
+	r.off += int(n)
+	return s, nil
+}
+
+// EncodeKVRangeReq encodes KVRangeReq to compact binary form.
+func EncodeKVRangeReq(req KVRangeReq) ([]byte, error) {
+	return appendKVRangeReq(nil, req)
+}
+
+func appendKVRangeReq(dst []byte, req KVRangeReq) ([]byte, error) {
+	if len(req.Namespace) > kvstore.MaxNamespaceLen || len(req.Directory) > kvstore.MaxDirectoryLen {
+		return nil, fmt.Errorf("%w: kv range key part lengths ns=%d (max %d) dir=%d (max %d)",
+			kvstore.ErrInvalidKey, len(req.Namespace), kvstore.MaxNamespaceLen, len(req.Directory), kvstore.MaxDirectoryLen)
+	}
+	if len(req.Prefix) > kvstore.MaxNameLen || len(req.Start) > kvstore.MaxNameLen ||
+		len(req.End) > kvstore.MaxNameLen || len(req.After) > kvstore.MaxNameLen {
+		return nil, fmt.Errorf("%w: kv range bound exceeds max name len %d", kvstore.ErrInvalidArg, kvstore.MaxNameLen)
+	}
+	hint := kvClientHeaderSize + 32 + 1 +
+		4 + len(req.Namespace) +
+		4 + len(req.Directory) +
+		4 + len(req.Prefix) +
+		4 + len(req.Start) +
+		4 + len(req.End) +
+		4 + len(req.After) +
+		4 + 4 + 1
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.buf = append(w.buf, req.Tenant[:]...)
+	w.putUint8(uint8(req.Kind))
+	w.putString(req.Namespace)
+	w.putString(req.Directory)
+	w.putString(req.Prefix)
+	w.putString(req.Start)
+	w.putString(req.End)
+	w.putString(req.After)
+	w.putUint32(req.Limit)
+	w.putUint32(req.MaxBytes)
+	var flags uint8
+	if req.KeysOnly {
+		flags |= kvRangeReqFlagKeysOnly
+	}
+	if req.Reverse {
+		flags |= kvRangeReqFlagReverse
+	}
+	w.putUint8(flags)
+	return w.buf, nil
+}
+
+// DecodeKVRangeReq decodes KVRangeReq from binary bytes.
+func DecodeKVRangeReq(b []byte) (KVRangeReq, error) {
+	r := newBinReader(b)
+	var req KVRangeReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if r.remaining() < 32 {
+		return req, fmt.Errorf("%w: truncated kv range tenant", ErrInvalidMessage)
+	}
+	copy(req.Tenant[:], r.b[r.off:r.off+32])
+	r.off += 32
+
+	kind, err := r.getUint8()
+	if err != nil {
+		return req, err
+	}
+	req.Kind = kvstore.Kind(kind)
+
+	if req.Namespace, err = r.getBoundedString(kvstore.MaxNamespaceLen, "kv range ns"); err != nil {
+		return req, err
+	}
+	if req.Directory, err = r.getBoundedString(kvstore.MaxDirectoryLen, "kv range dir"); err != nil {
+		return req, err
+	}
+	if req.Prefix, err = r.getBoundedString(kvstore.MaxNameLen, "kv range prefix"); err != nil {
+		return req, err
+	}
+	if req.Start, err = r.getBoundedString(kvstore.MaxNameLen, "kv range start"); err != nil {
+		return req, err
+	}
+	if req.End, err = r.getBoundedString(kvstore.MaxNameLen, "kv range end"); err != nil {
+		return req, err
+	}
+	if req.After, err = r.getBoundedString(kvstore.MaxNameLen, "kv range after"); err != nil {
+		return req, err
+	}
+	if req.Limit, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if req.MaxBytes, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	flags, err := r.getUint8()
+	if err != nil {
+		return req, err
+	}
+	req.KeysOnly = (flags & kvRangeReqFlagKeysOnly) != 0
+	req.Reverse = (flags & kvRangeReqFlagReverse) != 0
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeKVRangeResp encodes KVRangeResp to compact binary form.
+func EncodeKVRangeResp(resp KVRangeResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if len(resp.NextCursor) > kvstore.MaxNameLen {
+		return nil, fmt.Errorf("%w: kv range next cursor len %d exceeds %d", ErrInvalidMessage, len(resp.NextCursor), kvstore.MaxNameLen)
+	}
+	if len(resp.Entries) > kvstore.MaxRangeLimit {
+		return nil, fmt.Errorf("%w: kv range entry count %d exceeds %d", ErrInvalidMessage, len(resp.Entries), kvstore.MaxRangeLimit)
+	}
+	total := uint64(wireErrHint(resp.Err)) + 1 + 4 + uint64(len(resp.NextCursor)) + 4
+	for i := range resp.Entries {
+		if err := validateKVKeyBounds(resp.Entries[i].Key); err != nil {
+			return nil, err
+		}
+		valLen := uint64(len(resp.Entries[i].Value))
+		if valLen > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: kv range entry value length %d exceeds uint32", ErrInvalidMessage, len(resp.Entries[i].Value))
+		}
+		entryBytes := uint64(kvKeyWireSize(resp.Entries[i].Key)) + uint64(kvMetaWireSize) + 4 + valLen
+		if entryBytes >= uint64(tcp.MaxBulkFrameBytes) || total >= uint64(tcp.MaxBulkFrameBytes)-entryBytes {
+			return nil, fmt.Errorf("%w: kv range response exceeds maximum frame size %d: %w", ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+		}
+		total += entryBytes
+	}
+	w := newBinWriter(int(total))
+	w.putWireError(resp.Err)
+	var flags uint8
+	if resp.HasMore {
+		flags |= kvRangeRespFlagHasMore
+	}
+	w.putUint8(flags)
+	w.putString(resp.NextCursor)
+	w.putUint32(uint32(len(resp.Entries)))
+	for i := range resp.Entries {
+		w.putKVKey(resp.Entries[i].Key)
+		w.putKVMeta(resp.Entries[i].Meta)
+		w.putBytes(resp.Entries[i].Value)
+	}
+	return w.buf, nil
+}
+
+// DecodeKVRangeResp decodes KVRangeResp from binary bytes.
+func DecodeKVRangeResp(b []byte) (KVRangeResp, error) {
+	r := newBinReader(b)
+	var resp KVRangeResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		flags, err := r.getUint8()
+		if err != nil {
+			return resp, err
+		}
+		resp.HasMore = (flags & kvRangeRespFlagHasMore) != 0
+		if resp.NextCursor, err = r.getBoundedString(kvstore.MaxNameLen, "kv range next cursor"); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if n > kvstore.MaxRangeLimit {
+			return resp, fmt.Errorf("%w: kv range entry count %d exceeds %d", ErrInvalidMessage, n, kvstore.MaxRangeLimit)
+		}
+		if uint64(n) > uint64(r.remaining()/kvRangeEntryMinWireSize) {
+			return resp, fmt.Errorf("%w: implausible kv range entry count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Entries = make([]kvstore.Entry, n)
+			for i := range n {
+				if resp.Entries[i].Key, err = r.getKVKey(); err != nil {
+					return resp, err
+				}
+				if resp.Entries[i].Meta, err = r.getKVMeta(); err != nil {
+					return resp, err
+				}
+				if resp.Entries[i].Value, err = r.getBytes(); err != nil {
+					return resp, err
+				}
+			}
 		}
 	}
 	if err := r.checkDone(); err != nil {

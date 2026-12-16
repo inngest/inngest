@@ -2292,47 +2292,123 @@ func wrapReadObservingEngine(inner kvengine.Engine, s *KVShard) kvengine.Engine 
 	vg, hasVG := inner.(kvengine.ValueGetterWithMaxBytes)
 	ls, hasLS := inner.(kvengine.ListSnapshotter)
 	lm, hasLM := inner.(kvengine.ListMetaScanner)
-	switch {
-	case hasVG && hasLS && hasLM:
+	rs, hasRS := inner.(kvengine.RangeSnapshotter)
+	const (
+		bitVG = 1 << iota
+		bitLS
+		bitLM
+		bitRS
+	)
+	var mask int
+	if hasVG {
+		mask |= bitVG
+	}
+	if hasLS {
+		mask |= bitLS
+	}
+	if hasLM {
+		mask |= bitLM
+	}
+	if hasRS {
+		mask |= bitRS
+	}
+	oVG := kvReadObservingVG{base, vg}
+	oLS := kvReadObservingLS{base, ls}
+	oLM := kvReadObservingLM{base, lm}
+	oRS := kvReadObservingRS{base, rs}
+	switch mask {
+	case bitVG | bitLS | bitLM | bitRS:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingVG
 			kvReadObservingLS
 			kvReadObservingLM
-		}{base, kvReadObservingVG{base, vg}, kvReadObservingLS{base, ls}, kvReadObservingLM{base, lm}}
-	case hasVG && hasLS:
+			kvReadObservingRS
+		}{base, oVG, oLS, oLM, oRS}
+	case bitVG | bitLS | bitLM:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingVG
 			kvReadObservingLS
-		}{base, kvReadObservingVG{base, vg}, kvReadObservingLS{base, ls}}
-	case hasVG && hasLM:
+			kvReadObservingLM
+		}{base, oVG, oLS, oLM}
+	case bitVG | bitLS | bitRS:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingVG
+			kvReadObservingLS
+			kvReadObservingRS
+		}{base, oVG, oLS, oRS}
+	case bitVG | bitLM | bitRS:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingVG
 			kvReadObservingLM
-		}{base, kvReadObservingVG{base, vg}, kvReadObservingLM{base, lm}}
-	case hasLS && hasLM:
+			kvReadObservingRS
+		}{base, oVG, oLM, oRS}
+	case bitLS | bitLM | bitRS:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingLS
 			kvReadObservingLM
-		}{base, kvReadObservingLS{base, ls}, kvReadObservingLM{base, lm}}
-	case hasVG:
+			kvReadObservingRS
+		}{base, oLS, oLM, oRS}
+	case bitVG | bitLS:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingVG
-		}{base, kvReadObservingVG{base, vg}}
-	case hasLS:
+			kvReadObservingLS
+		}{base, oVG, oLS}
+	case bitVG | bitLM:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingVG
+			kvReadObservingLM
+		}{base, oVG, oLM}
+	case bitVG | bitRS:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingVG
+			kvReadObservingRS
+		}{base, oVG, oRS}
+	case bitLS | bitLM:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingLS
-		}{base, kvReadObservingLS{base, ls}}
-	case hasLM:
+			kvReadObservingLM
+		}{base, oLS, oLM}
+	case bitLS | bitRS:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingLS
+			kvReadObservingRS
+		}{base, oLS, oRS}
+	case bitLM | bitRS:
 		return struct {
 			*kvReadObservingEngine
 			kvReadObservingLM
-		}{base, kvReadObservingLM{base, lm}}
+			kvReadObservingRS
+		}{base, oLM, oRS}
+	case bitVG:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingVG
+		}{base, oVG}
+	case bitLS:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingLS
+		}{base, oLS}
+	case bitLM:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingLM
+		}{base, oLM}
+	case bitRS:
+		return struct {
+			*kvReadObservingEngine
+			kvReadObservingRS
+		}{base, oRS}
 	default:
 		return base
 	}
@@ -2463,6 +2539,47 @@ func (s *kvReadObservingListSnapshot) ScanListItems(k kvstore.Key, minSeq, maxSe
 }
 
 func (s *kvReadObservingListSnapshot) Close() error {
+	err := s.inner.Close()
+	if err != nil {
+		s.obs.observeReadErr(err)
+	}
+	return err
+}
+
+type kvReadObservingRS struct {
+	obs *kvReadObservingEngine
+	rs  kvengine.RangeSnapshotter
+}
+
+func (e kvReadObservingRS) NewRangeSnapshot() (kvengine.RangeSnapshot, error) {
+	snap, err := e.rs.NewRangeSnapshot()
+	if err != nil {
+		e.obs.observeReadErr(err)
+		return nil, err
+	}
+	return &kvReadObservingRangeSnapshot{inner: snap, obs: e.obs}, nil
+}
+
+type kvReadObservingRangeSnapshot struct {
+	inner kvengine.RangeSnapshot
+	obs   *kvReadObservingEngine
+}
+
+func (s *kvReadObservingRangeSnapshot) ScanRange(
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) error {
+	err := s.inner.ScanRange(dirKey, lower, upper, lowerExclusive, keysOnly, reverse, wantValue, fn)
+	if err != nil {
+		s.obs.observeReadErr(err)
+	}
+	return err
+}
+
+func (s *kvReadObservingRangeSnapshot) Close() error {
 	err := s.inner.Close()
 	if err != nil {
 		s.obs.observeReadErr(err)

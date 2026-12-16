@@ -24,7 +24,7 @@ const (
 
 // Wire message payloads for the KV shard client RPCs (MsgKVGet, MsgKVSet,
 // MsgKVDelete, MsgKVExtend, MsgKVListPush, MsgKVListPeek, MsgKVListRemove,
-// MsgKVListClear, MsgKVListStat).
+// MsgKVListClear, MsgKVListStat, MsgKVRange).
 //
 // Binary codecs live in kv_codec.go with the exact function signatures:
 //   EncodeKV<Op>Req(KV<Op>Req) ([]byte, error)
@@ -142,4 +142,30 @@ type KVListStatReq struct {
 type KVListStatResp struct {
 	Err  WireError
 	Stat kvstore.ListStat
+}
+
+// KVRangeReq scans keys in a single non-empty directory in lexicographical
+// Name order (ascending by default, or descending when Reverse is true).
+type KVRangeReq struct {
+	Header    ClientHeader
+	Tenant    [32]byte
+	Kind      kvstore.Kind
+	Namespace string
+	Directory string
+	Prefix    string
+	Start     string
+	End       string
+	After     string
+	Limit     uint32
+	MaxBytes  uint32
+	KeysOnly  bool
+	Reverse   bool
+}
+
+// KVRangeResp returns one page of directory range entries.
+type KVRangeResp struct {
+	Err        WireError
+	Entries    []kvstore.Entry
+	NextCursor string
+	HasMore    bool
 }

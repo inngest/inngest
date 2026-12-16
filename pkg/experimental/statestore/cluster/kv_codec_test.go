@@ -619,6 +619,123 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 			assertTruncatedAndTrailing(t, "KVListStatResp", eb, DecodeKVListStatResp)
 		}
 	})
+
+	t.Run("KVRangeReq_and_Resp", func(t *testing.T) {
+		var tenant [32]byte
+		for i := range tenant {
+			tenant[i] = byte(0x50 + i)
+		}
+		dirKey1, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "vol_ns", "vol:01J9XYZ", "node:0001")
+		if err != nil {
+			t.Fatalf("NewDirKey: %v", err)
+		}
+		dirKey2, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "vol_ns", "vol:01J9XYZ", "node:0002")
+		if err != nil {
+			t.Fatalf("NewDirKey: %v", err)
+		}
+
+		reqCases := []struct {
+			name string
+			in   KVRangeReq
+		}{
+			{
+				name: "all_fields_and_flags",
+				in: KVRangeReq{
+					Header:    hdr,
+					Tenant:    tenant,
+					Kind:      kvstore.KindValue,
+					Namespace: "vol_ns",
+					Directory: "vol:01J9XYZ",
+					Prefix:    "node:",
+					Start:     "node:0001",
+					End:       "node:9999",
+					After:     "node:0000",
+					Limit:     250,
+					MaxBytes:  1 << 20,
+					KeysOnly:  true,
+					Reverse:   true,
+				},
+			},
+			{
+				name: "minimal_defaults",
+				in: KVRangeReq{
+					Header:    hdr,
+					Tenant:    tenant,
+					Kind:      kvstore.KindValue,
+					Namespace: "ns",
+					Directory: "dir:1",
+				},
+			},
+		}
+		for _, tc := range reqCases {
+			t.Run("req_"+tc.name, func(t *testing.T) {
+				rb, err := EncodeKVRangeReq(tc.in)
+				if err != nil {
+					t.Fatalf("EncodeKVRangeReq: %v", err)
+				}
+				gotReq, err := DecodeKVRangeReq(rb)
+				if err != nil {
+					t.Fatalf("DecodeKVRangeReq: %v", err)
+				}
+				if gotReq != tc.in {
+					t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", gotReq, tc.in)
+				}
+				assertTruncatedAndTrailing(t, "KVRangeReq/"+tc.name, rb, DecodeKVRangeReq)
+			})
+		}
+
+		respCases := []struct {
+			name string
+			in   KVRangeResp
+			want KVRangeResp
+		}{
+			{
+				name: "entries_with_more",
+				in: KVRangeResp{
+					Entries: []kvstore.Entry{
+						{Key: dirKey1, Meta: sampleMeta, Value: []byte("val-1")},
+						{Key: dirKey2, Meta: kvstore.Meta{Version: 9}, Value: nil},
+					},
+					NextCursor: "node:0002",
+					HasMore:    true,
+				},
+				want: KVRangeResp{
+					Entries: []kvstore.Entry{
+						{Key: dirKey1, Meta: sampleMeta, Value: []byte("val-1")},
+						{Key: dirKey2, Meta: kvstore.Meta{Version: 9}, Value: nil},
+					},
+					NextCursor: "node:0002",
+					HasMore:    true,
+				},
+			},
+			{
+				name: "empty_page",
+				in:   KVRangeResp{Entries: nil, NextCursor: "", HasMore: false},
+				want: KVRangeResp{Entries: nil, NextCursor: "", HasMore: false},
+			},
+			{
+				name: "err",
+				in:   KVRangeResp{Err: EncodeWireError(kvstore.ErrInvalidKey)},
+				want: KVRangeResp{Err: EncodeWireError(kvstore.ErrInvalidKey)},
+			},
+		}
+		for _, tc := range respCases {
+			t.Run("resp_"+tc.name, func(t *testing.T) {
+				eb, err := EncodeKVRangeResp(tc.in)
+				if err != nil {
+					t.Fatalf("EncodeKVRangeResp: %v", err)
+				}
+				gotResp, err := DecodeKVRangeResp(eb)
+				if err != nil {
+					t.Fatalf("DecodeKVRangeResp: %v", err)
+				}
+				if !reflect.DeepEqual(gotResp, tc.want) {
+					t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", gotResp, tc.want)
+				}
+				assertTruncatedAndTrailing(t, "KVRangeResp/"+tc.name, eb, DecodeKVRangeResp)
+			})
+		}
+	})
 }
 
 func TestKVCodecLarge8MiBValues(t *testing.T) {
@@ -711,10 +828,20 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	hdr := ClientHeader{ShardID: 1, Epoch: 1, TableVersion: 1}
 	validKey := testKVKey(t, kvstore.KindValue, 1, "ns", "name")
 
-	// Exact MaxNamespaceLen (32 bytes) on NS and MaxNameLen (128 bytes) on Name must encode and decode cleanly.
+	// Exact MaxNamespaceLen (32 bytes) on NS, MaxDirectoryLen (64 bytes) on Dir
+	// (including ':' separators), and MaxNameLen (128 bytes) on Name must encode
+	// and decode cleanly.
 	maxPartNS := strings.Repeat("a", kvstore.MaxNamespaceLen)
-	maxPartName := strings.Repeat("b", kvstore.MaxNameLen)
-	maxKey := testKVKey(t, kvstore.KindValue, 2, maxPartNS, maxPartName)
+	maxPartDir := "vol:" + strings.Repeat("d", kvstore.MaxDirectoryLen-4)
+	maxPartName := "key:" + strings.Repeat("b", kvstore.MaxNameLen-4)
+	var maxTenant [32]byte
+	for i := range maxTenant {
+		maxTenant[i] = byte(2 + i)
+	}
+	maxKey, err := kvstore.NewDirKey(maxTenant, kvstore.KindValue, maxPartNS, maxPartDir, maxPartName)
+	if err != nil {
+		t.Fatalf("NewDirKey(exact max lengths): %v", err)
+	}
 	maxWire, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: maxKey})
 	if err != nil {
 		t.Fatalf("EncodeKVGetReq(exact max lengths): %v", err)
@@ -727,12 +854,39 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 		t.Fatalf("exact max lengths key round-trip mismatch")
 	}
 
-	// Encode rejects NSLen > MaxNamespaceLen or NameLen > MaxNameLen across all request codecs.
+	// Exact max lengths in KVRangeReq (including ':' in dir and bounds) must round-trip.
+	maxRangeReq := KVRangeReq{
+		Header:    hdr,
+		Tenant:    maxTenant,
+		Kind:      kvstore.KindValue,
+		Namespace: maxPartNS,
+		Directory: maxPartDir,
+		Prefix:    maxPartName,
+		Start:     maxPartName,
+		End:       maxPartName,
+		After:     maxPartName,
+		Limit:     kvstore.MaxRangeLimit,
+		MaxBytes:  kvstore.MaxRangeWireBytes,
+		KeysOnly:  true,
+		Reverse:   true,
+	}
+	maxRangeWire, err := EncodeKVRangeReq(maxRangeReq)
+	if err != nil {
+		t.Fatalf("EncodeKVRangeReq(exact max lengths): %v", err)
+	}
+	gotMaxRange, err := DecodeKVRangeReq(maxRangeWire)
+	if err != nil || gotMaxRange != maxRangeReq {
+		t.Fatalf("DecodeKVRangeReq(exact max lengths): got=%+v err=%v", gotMaxRange, err)
+	}
+
+	// Encode rejects NSLen > MaxNamespaceLen, DirLen > MaxDirectoryLen, or NameLen > MaxNameLen across all request codecs.
 	badNS := validKey
 	badNS.NSLen = kvstore.MaxNamespaceLen + 1
+	badDir := validKey
+	badDir.DirLen = kvstore.MaxDirectoryLen + 1
 	badName := validKey
 	badName.NameLen = kvstore.MaxNameLen + 1
-	for _, k := range []kvstore.Key{badNS, badName} {
+	for _, k := range []kvstore.Key{badNS, badDir, badName} {
 		if _, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
 			t.Fatalf("EncodeKVGetReq(bad key): got %v, want ErrInvalidKey", err)
 		}
@@ -762,9 +916,31 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 		}
 	}
 
-	// Build complete non-truncated wire frames with 33-byte NS or 129-byte Name
-	// so decoding reaches and fails the max-length check rather than truncation.
-	buildRawKVGet := func(nsBytes, nameBytes []byte) []byte {
+	// EncodeKVRangeReq rejects 33-byte NS, 65-byte Dir, and 129-byte bounds.
+	if _, err := EncodeKVRangeReq(KVRangeReq{Header: hdr, Namespace: strings.Repeat("n", kvstore.MaxNamespaceLen+1), Directory: "d"}); !errors.Is(err, kvstore.ErrInvalidKey) {
+		t.Fatalf("EncodeKVRangeReq(33-byte NS): got %v, want ErrInvalidKey", err)
+	}
+	if _, err := EncodeKVRangeReq(KVRangeReq{Header: hdr, Namespace: "ns", Directory: strings.Repeat("d", kvstore.MaxDirectoryLen+1)}); !errors.Is(err, kvstore.ErrInvalidKey) {
+		t.Fatalf("EncodeKVRangeReq(65-byte Dir): got %v, want ErrInvalidKey", err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  KVRangeReq
+	}{
+		{"prefix", KVRangeReq{Header: hdr, Namespace: "ns", Directory: "d", Prefix: strings.Repeat("p", kvstore.MaxNameLen+1)}},
+		{"start", KVRangeReq{Header: hdr, Namespace: "ns", Directory: "d", Start: strings.Repeat("s", kvstore.MaxNameLen+1)}},
+		{"end", KVRangeReq{Header: hdr, Namespace: "ns", Directory: "d", End: strings.Repeat("e", kvstore.MaxNameLen+1)}},
+		{"after", KVRangeReq{Header: hdr, Namespace: "ns", Directory: "d", After: strings.Repeat("a", kvstore.MaxNameLen+1)}},
+	} {
+		if _, err := EncodeKVRangeReq(tc.req); !errors.Is(err, kvstore.ErrInvalidArg) {
+			t.Fatalf("EncodeKVRangeReq(129-byte %s): got %v, want ErrInvalidArg", tc.name, err)
+		}
+	}
+
+	// Build complete non-truncated wire frames with 33-byte NS, 65-byte Dir, or
+	// 129-byte Name so decoding reaches and fails the max-length check rather
+	// than truncation.
+	buildRawKVGet := func(nsBytes, dirBytes, nameBytes []byte) []byte {
 		var b []byte
 		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
 		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
@@ -773,19 +949,73 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 		b = append(b, uint8(validKey.Kind))
 		b = append(b, uint8(len(nsBytes)))
 		b = append(b, nsBytes...)
+		b = append(b, uint8(len(dirBytes)))
+		b = append(b, dirBytes...)
 		b = append(b, uint8(len(nameBytes)))
 		b = append(b, nameBytes...)
 		return b
 	}
 
-	corruptNS := buildRawKVGet(bytes.Repeat([]byte("n"), kvstore.MaxNamespaceLen+1), []byte("name"))
+	corruptNS := buildRawKVGet(bytes.Repeat([]byte("n"), kvstore.MaxNamespaceLen+1), nil, []byte("name"))
 	if _, err := DecodeKVGetReq(corruptNS); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("DecodeKVGetReq(33-byte NS): got %v, want ErrInvalidMessage exceeding MaxNamespaceLen", err)
 	}
 
-	corruptName := buildRawKVGet([]byte("ns"), bytes.Repeat([]byte("k"), kvstore.MaxNameLen+1))
+	corruptDir := buildRawKVGet([]byte("ns"), bytes.Repeat([]byte("d"), kvstore.MaxDirectoryLen+1), []byte("name"))
+	if _, err := DecodeKVGetReq(corruptDir); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeKVGetReq(65-byte Dir): got %v, want ErrInvalidMessage exceeding MaxDirectoryLen", err)
+	}
+
+	corruptName := buildRawKVGet([]byte("ns"), nil, bytes.Repeat([]byte("k"), kvstore.MaxNameLen+1))
 	if _, err := DecodeKVGetReq(corruptName); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("DecodeKVGetReq(129-byte Name): got %v, want ErrInvalidMessage exceeding MaxNameLen", err)
+	}
+
+	// DecodeKVRangeReq rejects 65-byte Dir on the wire without allocating.
+	var corruptRangeDir []byte
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, hdr.ShardID)
+	corruptRangeDir = binary.LittleEndian.AppendUint64(corruptRangeDir, hdr.Epoch)
+	corruptRangeDir = binary.LittleEndian.AppendUint64(corruptRangeDir, hdr.TableVersion)
+	corruptRangeDir = append(corruptRangeDir, validKey.Tenant[:]...)
+	corruptRangeDir = append(corruptRangeDir, uint8(kvstore.KindValue))
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 2)
+	corruptRangeDir = append(corruptRangeDir, "ns"...)
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, kvstore.MaxDirectoryLen+1)
+	corruptRangeDir = append(corruptRangeDir, bytes.Repeat([]byte("d"), kvstore.MaxDirectoryLen+1)...)
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 0) // prefix
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 0) // start
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 0) // end
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 0) // after
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 10)
+	corruptRangeDir = binary.LittleEndian.AppendUint32(corruptRangeDir, 0)
+	corruptRangeDir = append(corruptRangeDir, 0)
+	if _, err := DecodeKVRangeReq(corruptRangeDir); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeKVRangeReq(65-byte Dir): got %v, want ErrInvalidMessage exceeding MaxDirectoryLen", err)
+	}
+
+	// DecodeKVRangeResp rejects entry count > MaxRangeLimit without OOM.
+	var badRangeResp []byte
+	badRangeResp = binary.LittleEndian.AppendUint16(badRangeResp, uint16(WireErrNone))
+	badRangeResp = append(badRangeResp, 0)                                          // HasMore = false
+	badRangeResp = binary.LittleEndian.AppendUint32(badRangeResp, 0)                // empty NextCursor
+	badRangeResp = binary.LittleEndian.AppendUint32(badRangeResp, kvstore.MaxRangeLimit+1)
+	if _, err := DecodeKVRangeResp(badRangeResp); !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("DecodeKVRangeResp(MaxRangeLimit+1): got %v, want ErrInvalidMessage", err)
+	}
+
+	// EncodeKVRangeResp rejects oversized responses (>= tcp.MaxBulkFrameBytes)
+	// before allocating an oversized buffer.
+	sharedEightMiB := make([]byte, kvstore.MaxValueBytes)
+	oversizedEntries := make([]kvstore.Entry, 6) // 6 * 8 MiB = 48 MiB > 40 MiB MaxBulkFrameBytes
+	for i := range oversizedEntries {
+		oversizedEntries[i] = kvstore.Entry{
+			Key:   validKey,
+			Meta:  kvstore.Meta{Version: uint64(i + 1), ValueLen: uint32(len(sharedEightMiB))},
+			Value: sharedEightMiB,
+		}
+	}
+	if _, err := EncodeKVRangeResp(KVRangeResp{Entries: oversizedEntries}); !errors.Is(err, tcp.ErrFrameTooLarge) || !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("EncodeKVRangeResp(48 MiB): got %v, want tcp.ErrFrameTooLarge & ErrInvalidMessage", err)
 	}
 
 	// DecodeKVListPeekResp rejects implausible item count without OOM.
@@ -829,6 +1059,8 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	oversizedRem = append(oversizedRem, uint8(validKey.Kind))
 	oversizedRem = append(oversizedRem, validKey.NSLen)
 	oversizedRem = append(oversizedRem, validKey.NS[:validKey.NSLen]...)
+	oversizedRem = append(oversizedRem, validKey.DirLen)
+	oversizedRem = append(oversizedRem, validKey.Dir[:validKey.DirLen]...)
 	oversizedRem = append(oversizedRem, validKey.NameLen)
 	oversizedRem = append(oversizedRem, validKey.Name[:validKey.NameLen]...)
 	oversizedRem = append(oversizedRem, 1) // present = true
@@ -1157,6 +1389,8 @@ func TestKVCodecGoldenWireLayout(t *testing.T) {
 		b = append(b, uint8(k.Kind))
 		b = append(b, k.NSLen)
 		b = append(b, k.NS[:k.NSLen]...)
+		b = append(b, k.DirLen)
+		b = append(b, k.Dir[:k.DirLen]...)
 		b = append(b, k.NameLen)
 		b = append(b, k.Name[:k.NameLen]...)
 		return b

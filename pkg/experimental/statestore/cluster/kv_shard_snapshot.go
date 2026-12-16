@@ -34,7 +34,7 @@ const (
 	kvMemSnapFilename    = "kv.snap"
 	kvMemSnapTmpFilename = "kv.snap.tmp"
 	kvMemSnapMagic       = uint32(0x4B56534E) // "KVSN"
-	kvMemSnapVersion     = uint8(2)
+	kvMemSnapVersion     = uint8(3)
 )
 
 var (
@@ -811,6 +811,8 @@ func encodeMemEngineSnapshot(eng kvengine.Engine, appliedLSN uint64) ([]byte, er
 		w.putUint8(uint8(ent.key.Kind))
 		w.putUint8(ent.key.NSLen)
 		w.buf = append(w.buf, ent.key.NS[:ent.key.NSLen]...)
+		w.putUint8(ent.key.DirLen)
+		w.buf = append(w.buf, ent.key.Dir[:ent.key.DirLen]...)
 		w.putUint8(ent.key.NameLen)
 		w.buf = append(w.buf, ent.key.Name[:ent.key.NameLen]...)
 		w.putUint64(ent.meta.Version)
@@ -872,14 +874,14 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 	if err != nil {
 		return nil, err
 	}
-	const minEntryBytes = 32 + 1 + 1 + 1 + 8 + 8 + 4 + 8 + 8 + 4
+	const minEntryBytes = 32 + 1 + 1 + 1 + 1 + 8 + 8 + 4 + 8 + 8 + 4
 	if uint64(count) > uint64(r.remaining()/minEntryBytes) || count > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible kv mem snapshot entry count %d", ErrInvalidMessage, count)
 	}
 
 	muts := make([]kvengine.Mutation, 0, count)
 	for range count {
-		if r.remaining() < 32+1+1 {
+		if r.remaining() < 32+1+1+1+1 {
 			return nil, fmt.Errorf("%w: truncated kv mem snapshot key", ErrInvalidMessage)
 		}
 		var k kvstore.Key
@@ -894,12 +896,23 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 		if err != nil {
 			return nil, err
 		}
-		if nsLen > kvstore.MaxNamespaceLen || r.remaining() < int(nsLen)+1 {
+		if nsLen > kvstore.MaxNamespaceLen || r.remaining() < int(nsLen)+2 {
 			return nil, fmt.Errorf("%w: invalid kv mem snapshot namespace len %d", ErrInvalidMessage, nsLen)
 		}
 		k.NSLen = nsLen
 		copy(k.NS[:nsLen], r.b[r.off:r.off+int(nsLen)])
 		r.off += int(nsLen)
+
+		dirLen, err := r.getUint8()
+		if err != nil {
+			return nil, err
+		}
+		if dirLen > kvstore.MaxDirectoryLen || r.remaining() < int(dirLen)+1 {
+			return nil, fmt.Errorf("%w: invalid kv mem snapshot dir len %d", ErrInvalidMessage, dirLen)
+		}
+		k.DirLen = dirLen
+		copy(k.Dir[:dirLen], r.b[r.off:r.off+int(dirLen)])
+		r.off += int(dirLen)
 
 		nameLen, err := r.getUint8()
 		if err != nil {

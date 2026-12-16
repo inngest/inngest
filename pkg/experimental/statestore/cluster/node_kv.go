@@ -1502,6 +1502,92 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		return msgID, b, out, encErr
 
+	case MsgKVRange:
+		req, err := DecodeKVRangeReq(payload)
+		if err != nil {
+			b, encErr := EncodeKVRangeResp(KVRangeResp{Err: EncodeWireError(err)})
+			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
+		}
+		if req.Kind != kvstore.KindValue {
+			err := kvstore.ErrInvalidKey
+			b, encErr := EncodeKVRangeResp(KVRangeResp{Err: EncodeWireError(err)})
+			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
+		}
+		routeKey, err := kvstore.DirRouteKey(req.Tenant, req.Kind, req.Namespace, req.Directory)
+		if err != nil {
+			b, encErr := EncodeKVRangeResp(KVRangeResp{Err: EncodeWireError(err)})
+			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
+		}
+		out := kvOutcomeForKey(routeKey)
+		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, routeKey, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeKVRangeResp(KVRangeResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		release, err := acquireKVBulkReadSem(ctx, ms)
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeKVRangeResp(KVRangeResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		defer release()
+		limit := int(min(req.Limit, uint32(kvstore.MaxRangeLimit)))
+		maxBytes := int(min(req.MaxBytes, uint32(kvstore.MaxRangeWireBytes)))
+		maxResp := tcp.MaxResponseBytes(ctx)
+		var (
+			resp     kvstore.RangeResp
+			tooLarge bool
+		)
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+			var rangeErr error
+			resp, rangeErr = kvTbl.RangeWithWireLimit(ctx, kvstore.RangeReq{
+				Tenant:    req.Tenant,
+				Kind:      req.Kind,
+				Namespace: req.Namespace,
+				Directory: req.Directory,
+				Prefix:    req.Prefix,
+				Start:     req.Start,
+				End:       req.End,
+				After:     req.After,
+				Limit:     limit,
+				MaxBytes:  maxBytes,
+				KeysOnly:  req.KeysOnly,
+				Reverse:   req.Reverse,
+			}, maxResp)
+			if maxResp > 0 && errors.Is(rangeErr, kvstore.ErrTooLarge) {
+				tooLarge = true
+				return nil
+			}
+			return rangeErr
+		})
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			resp = kvstore.RangeResp{}
+			tooLarge = false
+		}
+		if tooLarge {
+			return msgID, nil, out, tcp.ErrFrameTooLarge
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b, encErr := EncodeKVRangeResp(KVRangeResp{
+			Err:        EncodeWireError(err),
+			Entries:    resp.Entries,
+			NextCursor: resp.NextCursor,
+			HasMore:    resp.HasMore,
+		})
+		if encErr != nil {
+			return msgID, nil, out, encErr
+		}
+		if maxResp > 0 && len(b) > maxResp {
+			return msgID, nil, out, tcp.ErrFrameTooLarge
+		}
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
+
 	default:
 		err := fmt.Errorf("%w: unsupported kv client msgID %d", ErrInvalidMessage, msgID)
 		return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, nil

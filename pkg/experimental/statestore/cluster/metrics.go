@@ -100,6 +100,7 @@ const (
 	opKVListRemove
 	opKVListClear
 	opKVListStat
+	opKVRange
 	opQueueEnqueue
 	opQueueClaimBatch
 	opQueueClaimWork
@@ -176,6 +177,7 @@ var opNames = [opCount]string{
 	opKVListRemove:           "kv_list_remove",
 	opKVListClear:            "kv_list_clear",
 	opKVListStat:             "kv_list_stat",
+	opKVRange:                "kv_range",
 	opQueueEnqueue:           "queue_enqueue",
 	opQueueClaimBatch:        "queue_claim_batch",
 	opQueueClaimWork:         "queue_claim_work",
@@ -251,6 +253,7 @@ var opShardKindIdx = [opCount]int{
 	opKVListRemove:           shardKindIdxKV,
 	opKVListClear:            shardKindIdxKV,
 	opKVListStat:             shardKindIdxKV,
+	opKVRange:                shardKindIdxKV,
 	opQueueEnqueue:           shardKindIdxQueue,
 	opQueueClaimBatch:        shardKindIdxQueue,
 	opQueueClaimWork:         shardKindIdxQueue,
@@ -404,6 +407,8 @@ func rpcOpForMsgID(msgID uint8) rpcOp {
 		return opKVListClear
 	case MsgKVListStat:
 		return opKVListStat
+	case MsgKVRange:
+		return opKVRange
 	case MsgQueueEnqueue:
 		return opQueueEnqueue
 	case MsgQueueClaimBatch:

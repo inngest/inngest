@@ -843,6 +843,180 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		require.NoError(t, DecodeWireError(freshStatResp.Err))
 		require.Equal(t, uint32(2), freshStatResp.Stat.Count)
 	})
+
+	t.Run("kv_range", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_771_350_000, 0))
+		tc := newKVTestCluster(t, kvClusterOpts{
+			numNodes:                2,
+			numRunShards:            1,
+			numIdemShards:           0,
+			numKVShards:             1,
+			rf:                      2,
+			useMemEngine:            true,
+			useMemTransport:         true,
+			clock:                   clk,
+			leaseTTL:                2 * time.Second,
+			maxDrift:                20 * time.Millisecond,
+			reportInterval:          50 * time.Millisecond,
+			kvCommitPersistInterval: 25 * time.Millisecond,
+		})
+
+		tbl1 := tc.coord.Table()
+		sid := tbl1.KVShardIDs[0]
+		sr1, ok := tbl1.Shard(sid)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), sr1.Term)
+		p1 := sr1.Primary
+		p2 := abaFollowerOf(t, sr1)
+		kv1 := tc.nodes[p1].KVShard(sid)
+		require.NotNil(t, kv1)
+
+		var tenant [32]byte
+		copy(tenant[:], "tenant-aba-range")
+		const (
+			ns  = "aba_range_ns"
+			dir = "vol:aba_range"
+		)
+		dirKey, err := kvstore.NewDirKey(tenant, kvstore.KindValue, ns, dir, "k:01")
+		require.NoError(t, err)
+		routed, ok := tbl1.RouteKVKey(dirKey)
+		require.True(t, ok)
+		require.Equal(t, sid, routed.ShardID)
+
+		// Partition p1 <-> p2 and stage an uncommitted directory write so MsgKVRange
+		// enters ReadCommitWaiter after capturing termBefore=1.
+		tc.mt.Partition(tc.addrs[p1], tc.addrs[p2])
+		origWaiter := tc.nodes[p1].Replica(sid).Replicator().WaitCommitted
+
+		entered := make(chan struct{})
+		committed := make(chan struct{})
+		resume := make(chan struct{})
+		var enterOnce, commitOnce, resumeOnce sync.Once
+		unblockRead := func() { resumeOnce.Do(func() { close(resume) }) }
+		defer unblockRead()
+
+		kv1.SetReadCommitWaiter(func(wctx context.Context, lsn uint64) error {
+			enterOnce.Do(func() { close(entered) })
+			err := origWaiter(wctx, lsn)
+			if err == nil {
+				commitOnce.Do(func() { close(committed) })
+				<-resume
+			}
+			return err
+		})
+
+		stageErrCh := make(chan error, 1)
+		go func() {
+			stageErrCh <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
+				_, err := kvTbl.Set(ctx, kvstore.SetReq{
+					Key:   dirKey,
+					Value: []byte("term1-secret-range-value"),
+					TTL:   time.Hour,
+				})
+				return err
+			})
+		}()
+		kvClusterWaitUntil(t, 5*time.Second, "term 1 KV range write staged", func() bool {
+			return kv1.DurableLSN() > kv1.CommittedLSN()
+		})
+
+		hdr1 := ClientHeader{ShardID: sid, Epoch: sr1.Epoch, TableVersion: tbl1.Version}
+		rangeReq1, err := EncodeKVRangeReq(KVRangeReq{
+			Header:    hdr1,
+			Tenant:    tenant,
+			Kind:      kvstore.KindValue,
+			Namespace: ns,
+			Directory: dir,
+			Limit:     10,
+		})
+		require.NoError(t, err)
+
+		type rpcRes struct {
+			body []byte
+			err  error
+		}
+		rangeCh := make(chan rpcRes, 1)
+		go func() {
+			_, b, err := tc.nodes[p1].HandleRPC(ctx, MsgKVRange, rangeReq1)
+			rangeCh <- rpcRes{body: b, err: err}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("MsgKVRange did not enter ReadCommitWaiter")
+		}
+
+		// Heal p1 <-> p2 so the Term-1 write commits and MsgKVRange parks at <-resume.
+		tc.mt.Heal(tc.addrs[p1], tc.addrs[p2])
+		kvClusterWaitUntil(t, 10*time.Second, "term 1 KV range write commits and read parks", func() bool {
+			abaAdvanceReports(ctx, tc, 5*time.Millisecond)
+			select {
+			case <-committed:
+				return true
+			default:
+				return false
+			}
+		})
+		require.NoError(t, <-stageErrCh)
+
+		// Transfer p1 -> p2 (Term 2) and commit a Term-2 directory overwrite on p2.
+		_ = abaTransferAndWaitOpen(t, ctx, tc, sid, p2, 2)
+		kv2 := tc.nodes[p2].KVShard(sid)
+		abaRunOp(t, ctx, tc, "commit term 2 KV range overwrite on p2", func() error {
+			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
+				_, err := kvTbl.Set(ctx, kvstore.SetReq{
+					Key:   dirKey,
+					Value: []byte("term2-committed-range-value"),
+					TTL:   time.Hour,
+				})
+				return err
+			})
+		})
+		kvClusterWaitUntil(t, 10*time.Second, "p1 replicates term 2 KV range write", func() bool {
+			abaAdvanceReports(ctx, tc, 5*time.Millisecond)
+			return kv1.DurableLSN() >= kv2.CommittedLSN()
+		})
+
+		// Transfer p2 -> p1 (Term 3) so p1 has a fresh valid Term-3 lease and !IsFenced().
+		sr3 := abaTransferAndWaitOpen(t, ctx, tc, sid, p1, 3)
+		require.NoError(t, tc.nodes[p1].Replica(sid).CheckPrimaryRead())
+		require.False(t, kv1.IsFenced())
+
+		unblockRead()
+
+		res := <-rangeCh
+		require.NoError(t, res.err)
+		rangeResp, decErr := DecodeKVRangeResp(res.body)
+		require.NoError(t, decErr)
+		abaAssertTermABANotPrimary(t, DecodeWireError(rangeResp.Err), sid, p1, 1, 3)
+		require.Empty(t, rangeResp.Entries, "MsgKVRange must return empty entries on Term-ABA rejection")
+		require.Empty(t, rangeResp.NextCursor, "MsgKVRange must return empty NextCursor on Term-ABA rejection")
+		require.False(t, rangeResp.HasMore, "MsgKVRange must return HasMore=false on Term-ABA rejection")
+		require.False(t, bytes.Contains(res.body, []byte("term1-secret")), "MsgKVRange leaked stale payload")
+		require.False(t, bytes.Contains(res.body, []byte("term2-committed")), "MsgKVRange leaked cross-term payload")
+
+		// Fresh Term-3 MsgKVRange succeeds and observes the Term-2 committed write.
+		hdr3 := ClientHeader{ShardID: sid, Epoch: sr3.Epoch, TableVersion: tc.coord.Table().Version}
+		freshRangeReq, err := EncodeKVRangeReq(KVRangeReq{
+			Header:    hdr3,
+			Tenant:    tenant,
+			Kind:      kvstore.KindValue,
+			Namespace: ns,
+			Directory: dir,
+			Limit:     10,
+		})
+		require.NoError(t, err)
+		_, freshRangeBody, err := tc.nodes[p1].HandleRPC(ctx, MsgKVRange, freshRangeReq)
+		require.NoError(t, err)
+		freshRangeResp, decErr := DecodeKVRangeResp(freshRangeBody)
+		require.NoError(t, decErr)
+		require.NoError(t, DecodeWireError(freshRangeResp.Err))
+		require.Len(t, freshRangeResp.Entries, 1)
+		require.Equal(t, "k:01", freshRangeResp.Entries[0].Key.PartName())
+		require.Equal(t, []byte("term2-committed-range-value"), freshRangeResp.Entries[0].Value)
+	})
 }
 
 // TestReadTermABA_UnplannedFailoverPartition verifies the Term-1 -> Term-2 ->

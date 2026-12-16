@@ -4340,7 +4340,15 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 	if out.hasKVKey {
 		tenant = topk.FormatTenantBytes(out.kvKey.Tenant)
 		namespace = string(out.kvKey.NS[:out.kvKey.NSLen])
-		key = string(out.kvKey.Name[:out.kvKey.NameLen])
+		if out.kvKey.DirLen > 0 {
+			if out.kvKey.NameLen > 0 {
+				key = string(out.kvKey.Dir[:out.kvKey.DirLen]) + "/" + string(out.kvKey.Name[:out.kvKey.NameLen])
+			} else {
+				key = string(out.kvKey.Dir[:out.kvKey.DirLen])
+			}
+		} else {
+			key = string(out.kvKey.Name[:out.kvKey.NameLen])
+		}
 	} else if out.hasQueueScope || out.hasQueueGroup {
 		if out.hasQueueScope && tenant == "" {
 			var tb [32]byte
@@ -4792,7 +4800,8 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		return n.dispatchIdemLookup(ctx, msgID, req)
 
 	case MsgKVGet, MsgKVSet, MsgKVDelete, MsgKVExtend,
-		MsgKVListPush, MsgKVListPeek, MsgKVListRemove, MsgKVListClear, MsgKVListStat:
+		MsgKVListPush, MsgKVListPeek, MsgKVListRemove, MsgKVListClear, MsgKVListStat,
+		MsgKVRange:
 		return n.dispatchKVClientRPC(ctx, msgID, payload)
 
 	default:

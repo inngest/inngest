@@ -463,3 +463,72 @@ func (c *Client) KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListSta
 	}
 	return resp.Stat, nil
 }
+
+// KVRange scans keys within a single non-empty directory on the owning KV
+// shard in lexicographical Name order (ascending by default, or descending when
+// req.Reverse is true). It starts on the control transport lane for low latency
+// on small pages and automatically retries on the bulk lane if the response
+// exceeds MaxSmallFrameBytes.
+func (c *Client) KVRange(ctx context.Context, req kvstore.RangeReq) (kvstore.RangeResp, error) {
+	if req.Kind != kvstore.KindValue {
+		return kvstore.RangeResp{}, kvstore.ErrInvalidKey
+	}
+	routeKey, err := kvstore.DirRouteKey(req.Tenant, req.Kind, req.Namespace, req.Directory)
+	if err != nil {
+		return kvstore.RangeResp{}, err
+	}
+	if req.Limit < 0 || req.MaxBytes < 0 ||
+		!kvstore.ValidRangeBound(req.Prefix) ||
+		!kvstore.ValidRangeBound(req.Start) ||
+		!kvstore.ValidRangeBound(req.End) ||
+		!kvstore.ValidRangeBound(req.After) {
+		return kvstore.RangeResp{}, kvstore.ErrInvalidArg
+	}
+	limit := uint32(min(req.Limit, kvstore.MaxRangeLimit))
+	maxBytes := uint32(min(req.MaxBytes, kvstore.MaxRangeWireBytes))
+
+	var resp KVRangeResp
+	err = c.callKV(
+		ctx,
+		routeKey,
+		MsgKVRange,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendKVRangeReq(dst, KVRangeReq{
+				Header:    hdr,
+				Tenant:    req.Tenant,
+				Kind:      req.Kind,
+				Namespace: req.Namespace,
+				Directory: req.Directory,
+				Prefix:    req.Prefix,
+				Start:     req.Start,
+				End:       req.End,
+				After:     req.After,
+				Limit:     limit,
+				MaxBytes:  maxBytes,
+				KeysOnly:  req.KeysOnly,
+				Reverse:   req.Reverse,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeKVRangeResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return kvstore.RangeResp{}, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return kvstore.RangeResp{}, wErr
+	}
+	return kvstore.RangeResp{
+		Entries:    resp.Entries,
+		NextCursor: resp.NextCursor,
+		HasMore:    resp.HasMore,
+	}, nil
+}
