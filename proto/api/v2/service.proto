@@ -993,7 +993,7 @@ service V2 {
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Update webhook"
-      description: "Updates a webhook's name or transform. Omitted fields are left unchanged."
+      description: "Updates a webhook's name, transform, or response. Omitted fields are left unchanged."
       tags: "Webhooks"
       parameters: {
         headers: {
@@ -4214,8 +4214,8 @@ message CreateWebhookRequest {
   ];
   optional string response = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Optional inline JS function which is called to respond to GET requests"
-      example: "\"function respond(body, headers) { return { status: 200, headers: {}, body: JSON.parse(body)?.challenge } };\""
+      description: "Optional inline JS function which is called to respond to GET and POST requests"
+      example: "\"function respond(body, headers, queryParams, method) { return { status: 200, headers: {}, body: method === 'GET' ? (queryParams['hub.challenge']?.[0] ?? '') : 'OK' }; }\""
     }
   ];
   optional EventFilter event_filter = 4 [
@@ -4285,6 +4285,12 @@ message UpdateWebhookRequest {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "New inline JS transform function for incoming events"
       example: "\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\""
+    }
+  ];
+  optional string response = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "New inline JS response function for GET and POST requests. Pass an empty string to remove the custom response."
+      example: "\"function respond(body, headers, queryParams, method) { return { status: 200, headers: {}, body: method === 'GET' ? (queryParams['hub.challenge']?.[0] ?? '') : 'OK' }; }\""
     }
   ];
 }
