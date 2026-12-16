@@ -83,6 +83,7 @@ type Tail struct {
 	// Optional shard metadata for structured overflow logs and metrics.
 	shardID   uint32
 	shardKind string
+	logger    *slog.Logger
 
 	// Telemetry counters.
 	evictedRecords        uint64
@@ -104,6 +105,14 @@ func (t *Tail) SetShardMeta(shardID uint32, kind ShardKind) {
 	t.mu.Lock()
 	t.shardID = shardID
 	t.shardKind = shardKindNames[shardKindIndex(kind)]
+	t.mu.Unlock()
+}
+
+// SetLogger injects a *slog.Logger for tail overflow logs (nil falls back to
+// slog.Default()).
+func (t *Tail) SetLogger(l *slog.Logger) {
+	t.mu.Lock()
+	t.logger = l
 	t.mu.Unlock()
 }
 
@@ -163,6 +172,7 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 		overflows []tailOverflowEvent
 		shardID   uint32
 		shardKind string
+		logger    *slog.Logger
 	)
 
 	if stored.LSN <= t.maxLSN {
@@ -186,9 +196,10 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 		if len(overflows) > 0 {
 			shardID = t.shardID
 			shardKind = t.shardKind
+			logger = t.logger
 		}
 		t.mu.Unlock()
-		emitTailOverflows(shardID, shardKind, overflows)
+		emitTailOverflows(logger, shardID, shardKind, overflows)
 		return maxLSN
 	}
 
@@ -217,13 +228,14 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 	if len(overflows) > 0 {
 		shardID = t.shardID
 		shardKind = t.shardKind
+		logger = t.logger
 	}
 	t.mu.Unlock()
-	emitTailOverflows(shardID, shardKind, overflows)
+	emitTailOverflows(logger, shardID, shardKind, overflows)
 	return maxLSN
 }
 
-func emitTailOverflows(shardID uint32, shardKind string, overflows []tailOverflowEvent) {
+func emitTailOverflows(logger *slog.Logger, shardID uint32, shardKind string, overflows []tailOverflowEvent) {
 	if len(overflows) == 0 {
 		return
 	}
@@ -231,6 +243,7 @@ func emitTailOverflows(shardID uint32, shardKind string, overflows []tailOverflo
 	if kind == "" {
 		kind = "unknown"
 	}
+	logr := defaultLogger(logger)
 	for _, ev := range overflows {
 		metrics.IncrStatestoreTailSubscriberOverflowsCounter(context.Background(), 1, metrics.CounterOpt{
 			PkgName: storemetrics.PkgName,
@@ -238,7 +251,7 @@ func emitTailOverflows(shardID uint32, shardKind string, overflows []tailOverflo
 				"shard_kind": kind,
 			},
 		})
-		slog.Warn("cluster: tail subscriber overflowed",
+		logr.Warn("cluster: tail subscriber overflowed",
 			"shard_id", shardID,
 			"shard_kind", kind,
 			"sub_id", ev.subID,

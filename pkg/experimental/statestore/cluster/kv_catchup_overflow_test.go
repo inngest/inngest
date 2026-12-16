@@ -192,22 +192,23 @@ func TestCatchupStartCodecRoundTripSkipLiveStreamAndInstanceID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, req, decReq)
 
-	// Legacy 0-trailing-byte encoding (SkipLiveStream=false, PacePrewarm=false).
-	reqLegacy := req
-	reqLegacy.SkipLiveStream = false
-	reqLegacy.PacePrewarm = false
-	legacyWire := EncodeCatchupStartReq(reqLegacy)
+	// Default booleans (SkipLiveStream=false, PacePrewarm=false) emit the same
+	// fixed wire length so future trailing extensions cannot be misparsed.
+	reqDefault := req
+	reqDefault.SkipLiveStream = false
+	reqDefault.PacePrewarm = false
+	defaultWire := EncodeCatchupStartReq(reqDefault)
 	fullWire := EncodeCatchupStartReq(req)
-	require.Equal(t, len(legacyWire)+2, len(fullWire), "expected 2 trailing bytes for SkipLiveStream + PacePrewarm")
-	decLegacy, err := DecodeCatchupStartReq(legacyWire)
+	require.Equal(t, len(defaultWire), len(fullWire), "expected fixed wire length regardless of SkipLiveStream/PacePrewarm")
+	decDefault, err := DecodeCatchupStartReq(defaultWire)
 	require.NoError(t, err)
-	require.Equal(t, reqLegacy, decLegacy)
+	require.Equal(t, reqDefault, decDefault)
 
-	// 1-trailing-byte encoding (SkipLiveStream=true, PacePrewarm=false).
+	// SkipLiveStream=true, PacePrewarm=false also emits fixed wire length.
 	reqSkipOnly := req
 	reqSkipOnly.PacePrewarm = false
 	skipOnlyWire := EncodeCatchupStartReq(reqSkipOnly)
-	require.Equal(t, len(legacyWire)+1, len(skipOnlyWire), "expected 1 trailing byte for SkipLiveStream only")
+	require.Equal(t, len(defaultWire), len(skipOnlyWire), "expected fixed wire length for SkipLiveStream=true, PacePrewarm=false")
 	decSkipOnly, err := DecodeCatchupStartReq(skipOnlyWire)
 	require.NoError(t, err)
 	require.Equal(t, reqSkipOnly, decSkipOnly)

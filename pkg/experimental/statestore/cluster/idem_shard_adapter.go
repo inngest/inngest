@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"slices"
 	"sync"
@@ -606,7 +605,7 @@ func (e *idemShardEngine) AbortSnapshotInstall() error {
 		_ = p.mgr.AbortInstall()
 		wipeErr := p.wipeLocal()
 		if wipeErr != nil {
-			slog.Error("statestore: failed to wipe local idem pebble dir during aborted snapshot install",
+			s.log().Error("statestore: failed to wipe local idem pebble dir during aborted snapshot install",
 				"shard_id", s.shardID, "err", wipeErr)
 		}
 		if wipeErr == nil && (s.rt == nil || !s.rt.Closed()) {

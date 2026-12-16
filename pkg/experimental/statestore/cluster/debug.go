@@ -46,6 +46,12 @@ type NodeStatus struct {
 	DiskFreeBytes              uint64                        `json:"disk_free_bytes,omitempty"`
 	DiskTotalBytes             uint64                        `json:"disk_total_bytes,omitempty"`
 	DiskFull                   bool                          `json:"disk_full,omitempty"`
+	WALDiskFreeBytes           uint64                        `json:"wal_disk_free_bytes,omitempty"`
+	WALDiskTotalBytes          uint64                        `json:"wal_disk_total_bytes,omitempty"`
+	WALDiskFull                bool                          `json:"wal_disk_full,omitempty"`
+	DataDiskFreeBytes          uint64                        `json:"data_disk_free_bytes,omitempty"`
+	DataDiskTotalBytes         uint64                        `json:"data_disk_total_bytes,omitempty"`
+	DataDiskFull               bool                          `json:"data_disk_full,omitempty"`
 	PebbleCompactionDebtBytes  uint64                        `json:"pebble_compaction_debt_bytes,omitempty"`
 	PebbleL0Files              int64                         `json:"pebble_l0_files,omitempty"`
 	CatchupStreamTXBytes       uint64                        `json:"catchup_stream_tx_bytes,omitempty"`
@@ -115,6 +121,7 @@ type ShardDebug struct {
 	LastProposalErr             string              `json:"last_proposal_err,omitempty"`
 	LeaseRemainingMS            int64               `json:"lease_remaining_ms,omitempty"`
 	UnhealthyErr                string              `json:"unhealthy_err,omitempty"`
+	ApplyStalled                bool                `json:"apply_stalled,omitempty"`
 	TailBytes                   int                 `json:"tail_bytes,omitempty"`
 	TailRecords                 int                 `json:"tail_records,omitempty"`
 	TailOverflowedSubscribers   uint64              `json:"tail_overflowed_subscribers,omitempty"`
@@ -273,6 +280,7 @@ func (n *Node) Status() NodeStatus {
 		out.ReplByteBudgetUsedBytes = n.replByteBudget.UsedBytes()
 		out.ReplByteBudgetLimitBytes = n.replByteBudget.Limit()
 	}
+	var walDiskKnown, dataDiskKnown bool
 	if n.walCoord != nil {
 		out.WALAutoSyncShards = n.walCoord.AutoSyncCount()
 		free, total, diskFull := n.walCoord.DiskSpaceSnapshot()
@@ -281,12 +289,36 @@ func (n *Node) Status() NodeStatus {
 			out.DiskFreeBytes = free
 			out.DiskTotalBytes = total
 		}
+		walVol, dataVol := n.walCoord.DiskSpaceByVolume()
+		if walVol.Known {
+			walDiskKnown = true
+			out.WALDiskFreeBytes = walVol.FreeBytes
+			out.WALDiskTotalBytes = walVol.TotalBytes
+			out.WALDiskFull = walVol.DiskFull
+		}
+		if dataVol.Known {
+			dataDiskKnown = true
+			out.DataDiskFreeBytes = dataVol.FreeBytes
+			out.DataDiskTotalBytes = dataVol.TotalBytes
+			out.DataDiskFull = dataVol.DiskFull
+		}
 		if w := n.walCoord.WAL(); w != nil {
 			out.WAL = w.Stats()
 		}
 	}
-	if out.DiskTotalBytes == 0 && n.cfg.DataDir != "" {
-		out.DiskFreeBytes, out.DiskTotalBytes = diskSpaceForPath(n.cfg.DataDir)
+	if (!dataDiskKnown || out.DiskTotalBytes == 0) && n.cfg.DataDir != "" {
+		dataFree, dataTotal := n.probeDiskSpaceForPath(n.cfg.DataDir)
+		if out.DiskTotalBytes == 0 {
+			out.DiskFreeBytes = dataFree
+			out.DiskTotalBytes = dataTotal
+		}
+		if !dataDiskKnown {
+			out.DataDiskFreeBytes = dataFree
+			out.DataDiskTotalBytes = dataTotal
+		}
+	}
+	if !walDiskKnown && n.cfg.WALFS == nil {
+		out.WALDiskFreeBytes, out.WALDiskTotalBytes = n.walDiskSpaceFallback()
 	}
 	if tp, ok := n.transport.(transportMetricsProvider); ok {
 		snap := tp.MetricsSnapshot()
@@ -384,6 +416,7 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		if err := rep.storeUnhealthy(); err != nil {
 			sd.UnhealthyErr = err.Error()
 		}
+		sd.ApplyStalled = rep.ApplyStalled()
 
 		report := rep.BuildReport()
 		sd.Term = report.Term

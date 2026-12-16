@@ -125,7 +125,7 @@ var (
 // NewPebbleKVSnapshotter constructs a KVSnapshotEngine backed by kvpebble.Engine
 // at opts.Dir on opts.FS (defaulting to vfs.Default when opts.FS is nil).
 func NewPebbleKVSnapshotter(opts kvpebble.Options) (*PebbleKVSnapshotter, error) {
-	mgr, err := pebblesnap.NewManager(opts.Dir, opts.FS)
+	mgr, err := pebblesnap.NewManagerWithLogger(opts.Dir, opts.FS, opts.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter %v: %w", err, statestore.ErrInvalidArg)
 	}
@@ -338,6 +338,7 @@ func (p *PebbleKVSnapshotter) Close() error {
 // sys.QuarantineFile.
 type MemKVSnapshotter struct {
 	metaFS sys.FileStore
+	logger *slog.Logger
 
 	mu         sync.Mutex
 	initialEng *kvengine.MemEngine
@@ -492,9 +493,17 @@ func (m *MemKVSnapshotter) WipeLocal() error {
 	return firstErr
 }
 
+// SetLogger configures the logger used for quarantine warnings on this snapshotter.
+func (m *MemKVSnapshotter) SetLogger(l *slog.Logger) {
+	m.mu.Lock()
+	m.logger = l
+	m.mu.Unlock()
+}
+
 func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
 	m.mu.Lock()
 	m.initialEng = nil
+	logr := m.logger
 	m.mu.Unlock()
 
 	if m.metaFS == nil {
@@ -507,7 +516,7 @@ func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Leve
 	if !slices.Contains(names, kvMemSnapFilename) {
 		return nil
 	}
-	return sys.QuarantineFile(m.metaFS, kvMemSnapFilename, lsn, now, level, attrs...)
+	return sys.QuarantineFileWithLogger(m.metaFS, kvMemSnapFilename, lsn, now, logr, level, attrs...)
 }
 
 func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
@@ -995,7 +1004,7 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 			return nil, fmt.Errorf("%w: unknown kv mem snapshot kind %d", ErrInvalidMessage, k.Kind)
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.checkExact(); err != nil {
 		return nil, err
 	}
 

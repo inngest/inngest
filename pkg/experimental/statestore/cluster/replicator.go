@@ -156,6 +156,8 @@ type ReplicatorConfig struct {
 	// that does not have those records.  nil counts as confirmed.
 	TermConfirmed func() bool
 
+	Logger *slog.Logger
+
 	shardKind ShardKind
 	metrics   *nodeMetrics
 }
@@ -607,7 +609,8 @@ func isOverloadAck(ack ReplAckMsg) bool {
 // every InSync and Expanding ack before commit, tracks follower P99 latency (excluding bulk writes over
 // 256 KiB), and releases deferred delete slab reclamations once committed.
 type Replicator struct {
-	cfg ReplicatorConfig
+	cfg    ReplicatorConfig
+	logger *slog.Logger
 
 	committedLSN atomic.Uint64
 	stopped      atomic.Bool
@@ -650,9 +653,11 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 	cfg = cfg.withDefaults()
 	if cfg.Tail == nil {
 		cfg.Tail = NewTail(0, 0)
+		cfg.Tail.SetLogger(cfg.Logger)
 	}
 	r := &Replicator{
 		cfg:                     cfg,
+		logger:                  cfg.Logger,
 		epoch:                   cfg.Epoch,
 		term:                    cfg.Term,
 		headLSN:                 cfg.BaseLSN,
@@ -2087,7 +2092,7 @@ func (r *Replicator) recordReplBatchError(p *peerState, reason string, err error
 			"suppressed_warns", suppressed,
 		)
 		attrs = append(attrs, extra...)
-		slog.Warn("replicator: peer batch error", attrs...)
+		defaultLogger(r.logger).Warn("replicator: peer batch error", attrs...)
 	}
 }
 
@@ -2110,7 +2115,7 @@ func (r *Replicator) recordPeerWarnOnly(p *peerState, reason string, err error, 
 			"suppressed_warns", suppressed,
 		)
 		attrs = append(attrs, extra...)
-		slog.Warn("replicator: peer replication warning", attrs...)
+		defaultLogger(r.logger).Warn("replicator: peer replication warning", attrs...)
 	}
 }
 
@@ -2119,7 +2124,7 @@ func (r *Replicator) recordPeerRecovered(p *peerState, ackedLSN uint64) {
 		return
 	}
 	if recovered, prevConsec, suppressed := p.warnLim.Succeed(); recovered {
-		slog.Info("replicator: peer replication recovered",
+		defaultLogger(r.logger).Info("replicator: peer replication recovered",
 			"shard_id", r.cfg.ShardID,
 			"shard_kind", r.shardKindLabel(),
 			"peer_id", p.peerID,

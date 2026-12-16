@@ -662,7 +662,7 @@ func decodeIdemDiskSnapshot(buf []byte, filename string) (term, snapLSN, prefixH
 			},
 		})
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.checkExact(); err != nil {
 		return 0, 0, 0, nil, err
 	}
 	return term, snapLSN, prefixHash, items, nil

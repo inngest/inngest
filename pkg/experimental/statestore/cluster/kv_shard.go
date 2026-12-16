@@ -157,6 +157,9 @@ type KVShardConfig struct {
 	// TraceSink, when non-nil, receives structured KV.* pipeline transition
 	// events for trace conformance checking against spec/KVPipeline.tla.
 	TraceSink func(TraceEvent)
+
+	// Logger is an optional *slog.Logger (defaults to slog.Default() when nil).
+	Logger *slog.Logger
 }
 
 // KVHealthStats reports operational apply, flush, and Pebble background error /
@@ -206,6 +209,7 @@ type KVShard struct {
 	nodeID               string
 	traceSink            func(TraceEvent)
 	clock                sys.Clock
+	logger               *slog.Logger
 	walCoord             *wal.NodeWALCoordinator
 	wal                  *wal.WAL
 	backend              KVSnapshotEngine
@@ -251,6 +255,10 @@ var (
 	_ kvengine.BypassAdmissionLog = (*kvShardLog)(nil)
 )
 
+func (s *KVShard) log() *slog.Logger {
+	return defaultLogger(s.logger)
+}
+
 // OpenKVShard checks the backing store against the WAL before replay.  an
 // incomplete install or missing WAL prefix leaves the shard waiting for a
 // snapshot.
@@ -280,6 +288,7 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		nodeID:           cfg.NodeID,
 		traceSink:        cfg.TraceSink,
 		clock:            clk,
+		logger:           cfg.Logger,
 		walCoord:         cfg.WALCoord,
 		wal:              w,
 		backend:          cfg.Backend,
@@ -311,6 +320,7 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		WAL:                       w,
 		WALCoord:                  cfg.WALCoord,
 		Clock:                     clk,
+		Logger:                    cfg.Logger,
 		DirtySet:                  cfg.DirtySet,
 		StartFenced:               cfg.StartFenced,
 		CommitTracking:            cfg.CommitTracking,
@@ -1871,7 +1881,7 @@ func (e *kvShardEngine) recordFlushStats(err error) {
 	msg := err.Error()
 	e.shard.lastFlushMsg.Store(&msg)
 	if shouldLog, consecutive, suppressed := e.shard.flushErrWarn.Fail(e.shard.clock.MonoNow(), e.shard.clock.Now(), err); shouldLog {
-		slog.Warn("cluster: kv flush failed",
+		e.shard.log().Warn("cluster: kv flush failed",
 			"shard_id", e.shard.shardID,
 			"err", err,
 			"consecutive", consecutive,
@@ -2049,7 +2059,7 @@ func (e *kvShardEngine) AbortSnapshotInstall() error {
 	e.closeActiveEngine()
 	e.shard.backend.AbortInstall()
 	if wipeErr := e.shard.backend.WipeLocal(); wipeErr != nil {
-		slog.Error("statestore: failed to wipe local kv engine during aborted snapshot install",
+		e.shard.log().Error("statestore: failed to wipe local kv engine during aborted snapshot install",
 			"shard_id", e.shard.shardID, "err", wipeErr)
 		return wipeErr
 	}
@@ -2238,7 +2248,7 @@ func (w *kvStagingWrapper) Apply(upTo uint64) shard.ApplyResult {
 		msg := res.Err.Error()
 		w.shard.lastApplyMsg.Store(&msg)
 		if shouldLog, consecutive, suppressed := w.shard.applyErrWarn.Fail(w.shard.clock.MonoNow(), w.shard.clock.Now(), res.Err); shouldLog {
-			slog.Warn("cluster: kv apply persisted failed",
+			w.shard.log().Warn("cluster: kv apply persisted failed",
 				"shard_id", w.shard.shardID,
 				"target_lsn", upTo,
 				"err", res.Err,

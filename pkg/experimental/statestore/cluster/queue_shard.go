@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -73,6 +74,7 @@ type QueueShardConfig struct {
 	ReadyHubMaxEntriesPerScope       int
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
+	Logger                           *slog.Logger
 }
 
 const (
@@ -193,6 +195,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		PoisonOnFree:            cfg.PoisonOnFree,
 		DisableColdRunEviction:  cfg.DisableColdRunEviction,
 		ColdRunEvictBatchSize:   cfg.ColdRunEvictBatchSize,
+		Logger:                  cfg.Logger,
 	})
 	if err != nil {
 		cancel()

@@ -122,6 +122,7 @@ type NodeRow struct {
 	Degraded       bool     `json:"degraded,omitempty"`
 	Removed        bool     `json:"removed,omitempty"`
 	Drain          bool     `json:"drain,omitempty"`
+	DrainBootID    string   `json:"drain_boot_id,omitempty"`
 	Weight         uint32   `json:"weight,omitempty"`
 	// ShardKinds limits the shards that placement puts on this node.  the
 	// node sends it in each CmdRegisterNode, and the zero value accepts
@@ -326,8 +327,9 @@ type Command struct {
 	SeenNodes []string `json:"seen_nodes,omitempty"`
 
 	// CmdSetNodeDegraded fields.
-	Degraded *bool `json:"degraded,omitempty"`
-	Drain    *bool `json:"drain,omitempty"`
+	Degraded    *bool  `json:"degraded,omitempty"`
+	Drain       *bool  `json:"drain,omitempty"`
+	DrainBootID string `json:"drain_boot_id,omitempty"`
 
 	// Operator override fields (CmdRemoveNode, CmdShrinkInSync, CmdElectPrimary).
 	Force         bool `json:"force,omitempty"`
@@ -1178,6 +1180,15 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 	if formatVersion == 0 && exists {
 		formatVersion = old.FormatVersion
 	}
+	drain := old.Drain
+	drainBootID := old.DrainBootID
+	if exists && old.Drain && old.DrainBootID != "" && cmd.Node.BootID != "" && old.DrainBootID != cmd.Node.BootID {
+		// Graceful-shutdown drain is scoped to the shutting-down boot
+		// incarnation; clear it once a different boot incarnation registers,
+		// including when old.BootID was initially empty.
+		drain = false
+		drainBootID = ""
+	}
 	t.Nodes[cmd.Node.ID] = NodeRow{
 		ID:             cmd.Node.ID,
 		Addr:           addr,
@@ -1187,7 +1198,8 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		RetiredBootIDs: retiredBootIDs,
 		Voter:          voter,
 		Degraded:       old.Degraded,
-		Drain:          old.Drain,
+		Drain:          drain,
+		DrainBootID:    drainBootID,
 		Removed:        false,
 		Weight:         weight,
 		// the set comes from the flags of the process that registers, so a
@@ -2020,11 +2032,27 @@ func (t *Table) applySetNodeDegraded(cmd Command) error {
 	if cmd.Degraded == nil && cmd.Drain == nil {
 		return fmt.Errorf("%w: at least one of Degraded or Drain must be specified", ErrInvalidCommand)
 	}
+	if cmd.Drain != nil && *cmd.Drain && cmd.DrainBootID != "" && node.BootID != "" && cmd.DrainBootID != node.BootID {
+		return fmt.Errorf("%w: node %q drain boot ID %q != current boot ID %q",
+			ErrInvalidCommand, cmd.NodeID, cmd.DrainBootID, node.BootID)
+	}
 	if cmd.Degraded != nil {
 		node.Degraded = *cmd.Degraded
 	}
 	if cmd.Drain != nil {
-		node.Drain = *cmd.Drain
+		if *cmd.Drain {
+			// Preserve an existing operator permanent drain (Drain=true,
+			// DrainBootID="") against a racing boot-scoped shutdown drain;
+			// an operator drain (DrainBootID=="") upgrades a boot-scoped
+			// drain to permanent.
+			if !(node.Drain && node.DrainBootID == "" && cmd.DrainBootID != "") {
+				node.DrainBootID = cmd.DrainBootID
+			}
+			node.Drain = true
+		} else {
+			node.Drain = false
+			node.DrainBootID = ""
+		}
 	}
 	t.Nodes[cmd.NodeID] = node
 	return nil

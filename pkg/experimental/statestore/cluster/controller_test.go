@@ -3561,3 +3561,405 @@ func TestAsyncRebalanceDoesNotBlockPlanElectInControllerLoop(t *testing.T) {
 	}
 	require.True(t, observedCancel.Load(), "Stop must cancel the in-flight rebalance context")
 }
+
+func TestBootScopedDrainDoesNotTriggerImmediateReplicaReplacement(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+		{ID: "n4", Addr: "n4:9000", AZ: "az-a", BootID: "b4", Voter: true},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 4,
+	})
+	require.NoError(t, err)
+
+	// Confirm term barriers on all shards.
+	for _, sid := range coord.Table().RunShardIDs {
+		sr := coord.Table().Shards[sid]
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sr.Epoch,
+			ExpectedTerm:   sr.Term,
+			NodeID:         sr.Primary,
+			ProposerNodeID: sr.Primary,
+			ProposerBootID: sr.PrimaryBootID,
+			Term:           sr.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	// Pick a node that hosts at least one replica.
+	var drainingNode string
+	var drainingBoot string
+	for _, n := range nodes {
+		if len(coord.Table().ShardsForNode(n.ID)) > 0 {
+			drainingNode = n.ID
+			drainingBoot = n.BootID
+			break
+		}
+	}
+	require.NotEmpty(t, drainingNode)
+
+	// Mark drainingNode with a boot-scoped graceful shutdown drain.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdSetNodeDegraded,
+		NodeID:      drainingNode,
+		Drain:       new(true),
+		DrainBootID: drainingBoot,
+	})
+	require.NoError(t, err)
+
+	reportNodes := func(skipNode string) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			if n.ID == skipNode {
+				continue
+			}
+			shards := map[uint32]cluster.ShardReport{}
+			for _, sr := range tbl.ShardsForNode(n.ID) {
+				role := "follower"
+				open := false
+				if sr.Primary == n.ID {
+					role = "primary"
+					open = true
+				}
+				shards[sr.ShardID] = cluster.ShardReport{
+					ShardID:            sr.ShardID,
+					Epoch:              sr.Epoch,
+					Term:               sr.Term,
+					LastTerm:           sr.Term,
+					DurableLSN:         10,
+					AppliedLSN:         10,
+					CommittedLSN:       10,
+					Role:               role,
+					Open:               open,
+					TermBarrierDurable: true,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID:   n.ID,
+				BootID:   n.BootID,
+				SentMono: clk.MonoNow(),
+				Shards:   shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	replaceAfter := 30 * time.Second
+	nodeDeadAfter := 5 * time.Second
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:         clk,
+		NodeDeadAfter: nodeDeadAfter,
+		ReplaceAfter:  replaceAfter,
+	})
+
+	// While drainingNode is live with boot-scoped Drain=true, Step must NOT
+	// start any RF+1 CmdAddReplica replacement storm.
+	for range 5 {
+		reportNodes("")
+		require.NoError(t, ctrl.Step(ctx))
+		clk.Advance(time.Second)
+	}
+	for _, sid := range coord.Table().RunShardIDs {
+		sr := coord.Table().Shards[sid]
+		require.Len(t, sr.Replicas, 3, "boot-scoped shutdown drain must not trigger RF+1 replacement on shard %d", sid)
+	}
+
+	// Simulate drainingNode stopping (no longer reporting), still within ReplaceAfter.
+	clk.Advance(nodeDeadAfter + time.Second)
+	reportNodes(drainingNode)
+	require.NoError(t, ctrl.Step(ctx)) // records nodeDeadSince
+	clk.Advance(replaceAfter / 2)
+	reportNodes(drainingNode)
+	require.NoError(t, ctrl.Step(ctx))
+	for _, sid := range coord.Table().RunShardIDs {
+		sr := coord.Table().Shards[sid]
+		require.Len(t, sr.Replicas, 3, "stopped node within ReplaceAfter must not trigger RF+1 replacement on shard %d", sid)
+	}
+
+	// If the node never returns past ReplaceAfter, normal dead-node replacement
+	// must kick in and add a 4th (RF+1) replica.
+	clk.Advance(replaceAfter)
+	reportNodes(drainingNode)
+	require.NoError(t, ctrl.Step(ctx))
+	replacedAny := false
+	for _, sid := range coord.Table().RunShardIDs {
+		sr := coord.Table().Shards[sid]
+		if slices.Contains(sr.Replicas, drainingNode) {
+			require.Len(t, sr.Replicas, 4, "node dead past ReplaceAfter must trigger RF+1 replacement on shard %d", sid)
+			replacedAny = true
+		}
+	}
+	require.True(t, replacedAny, "expected at least one shard on drainingNode to begin RF+1 replacement after ReplaceAfter")
+}
+
+func TestOperatorDrainWithEmptyBootIDStillEvictsReplicas(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+		{ID: "n4", Addr: "n4:9000", AZ: "az-a", BootID: "b4", Voter: true},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	var drainingNode string
+	for _, n := range nodes {
+		if len(coord.Table().ShardsForNode(n.ID)) > 0 {
+			drainingNode = n.ID
+			break
+		}
+	}
+	require.NotEmpty(t, drainingNode)
+
+	// Operator permanent drain: Drain=true with DrainBootID="".
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdSetNodeDegraded,
+		NodeID: drainingNode,
+		Drain:  new(true),
+	})
+	require.NoError(t, err)
+
+	for _, n := range nodes {
+		_, rErr := coord.Report(ctx, cluster.NodeReport{
+			NodeID:   n.ID,
+			BootID:   n.BootID,
+			SentMono: clk.MonoNow(),
+		})
+		require.NoError(t, rErr)
+	}
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:        clk,
+		ReplaceAfter: 10 * time.Minute,
+	})
+	require.NoError(t, ctrl.Step(ctx))
+
+	evictedAny := false
+	for _, sid := range coord.Table().RunShardIDs {
+		sr := coord.Table().Shards[sid]
+		if slices.Contains(sr.Replicas, drainingNode) {
+			require.Len(t, sr.Replicas, 4, "operator drain (empty DrainBootID) must immediately add RF+1 replica on shard %d", sid)
+			evictedAny = true
+		}
+	}
+	require.True(t, evictedAny)
+}
+
+func TestBootScopedDrainBlocksPrimaryElectionRebalanceAndPlacement(t *testing.T) {
+	t.Run("election_prefers_non_draining_peer_with_fallback", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		nodes := []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+
+		sid := coord.Table().RunShardIDs[0]
+		sr := coord.Table().Shards[sid]
+		require.Equal(t, "n1", sr.Primary)
+
+		// Mark n2 with a boot-scoped shutdown drain. Without drain avoidance,
+		// n2 would win tie-breaking over n3 ("n2" < "n3") and even with a
+		// higher uncommitted LSN on n2.
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:        cluster.CmdSetNodeDegraded,
+			NodeID:      "n2",
+			Drain:       new(true),
+			DrainBootID: "b2",
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+			Clock:         clk,
+			NodeDeadAfter: 5 * time.Second,
+		})
+
+		tbl := coord.Table()
+		sr = tbl.Shards[sid]
+		nowMono := clk.MonoNow()
+		reportsBoth := map[string]cluster.NodeReportState{
+			"n2": {
+				ReceivedMono: nowMono,
+				Report: cluster.NodeReport{
+					NodeID: "n2",
+					BootID: "b2",
+					Shards: map[uint32]cluster.ShardReport{
+						sid: {ShardID: sid, Epoch: sr.Epoch, Term: sr.Term, LastTerm: sr.Term, DurableLSN: 20, AppliedLSN: 20, Role: "follower"},
+					},
+				},
+			},
+			"n3": {
+				ReceivedMono: nowMono,
+				Report: cluster.NodeReport{
+					NodeID: "n3",
+					BootID: "b3",
+					Shards: map[uint32]cluster.ShardReport{
+						sid: {ShardID: sid, Epoch: sr.Epoch, Term: sr.Term, LastTerm: sr.Term, DurableLSN: 15, AppliedLSN: 15, Role: "follower"},
+					},
+				},
+			},
+		}
+		cand, ok := ctrl.SelectElectCandidate(tbl, sr, reportsBoth, nowMono)
+		require.True(t, ok)
+		require.Equal(t, "n3", cand.NodeID, "boot-scoped draining peer n2 must not be elected when healthy InSync peer n3 is available")
+
+		// Fallback: if n3 is also dead, draining peer n2 remains eligible so
+		// the shard does not lose availability.
+		reportsOnlyDraining := map[string]cluster.NodeReportState{
+			"n2": reportsBoth["n2"],
+		}
+		cand, ok = ctrl.SelectElectCandidate(tbl, sr, reportsOnlyDraining, nowMono)
+		require.True(t, ok)
+		require.Equal(t, "n2", cand.NodeID)
+	})
+
+	t.Run("rebalance_and_replacement_placement_block_boot_scoped_draining_node", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		nodes := []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+			{ID: "n4", Addr: "n4:9000", AZ: "az-a", BootID: "b4", Voter: true},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 3,
+		})
+		require.NoError(t, err)
+
+		for _, sid := range coord.Table().RunShardIDs {
+			sr := coord.Table().Shards[sid]
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sr.Epoch,
+				ExpectedTerm:   sr.Term,
+				NodeID:         sr.Primary,
+				ProposerNodeID: sr.Primary,
+				ProposerBootID: sr.PrimaryBootID,
+				Term:           sr.Term,
+			})
+			require.NoError(t, err)
+		}
+
+		// Find a node that is NOT a replica of shard 0 (spare node for shard 0).
+		sid0 := coord.Table().RunShardIDs[0]
+		sr0 := coord.Table().Shards[sid0]
+		var spareNode, spareBoot string
+		for _, n := range nodes {
+			if !slices.Contains(sr0.Replicas, n.ID) {
+				spareNode = n.ID
+				spareBoot = n.BootID
+				break
+			}
+		}
+		require.NotEmpty(t, spareNode)
+
+		// Mark spareNode as boot-scoped draining, and mark shard 0's primary
+		// as operator-drained. Controller must NOT place the replacement onto
+		// spareNode and must NOT transfer any primary onto spareNode.
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:        cluster.CmdSetNodeDegraded,
+			NodeID:      spareNode,
+			Drain:       new(true),
+			DrainBootID: spareBoot,
+		})
+		require.NoError(t, err)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:   cluster.CmdSetNodeDegraded,
+			NodeID: sr0.Primary,
+			Drain:  new(true),
+		})
+		require.NoError(t, err)
+
+		var transferredTo []string
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+			Clock:                   clk,
+			PrimaryRebalanceSettle:  time.Second,
+			PrimaryRebalanceInterval: time.Second,
+			TransferPrimaryFunc: func(_ context.Context, _ string, _ uint32, toNodeID string, _ uint64) error {
+				transferredTo = append(transferredTo, toNodeID)
+				return nil
+			},
+		})
+
+		for range 5 {
+			clk.Advance(time.Second)
+			tbl := coord.Table()
+			for _, n := range nodes {
+				shards := map[uint32]cluster.ShardReport{}
+				for _, sr := range tbl.ShardsForNode(n.ID) {
+					role := "follower"
+					open := false
+					if sr.Primary == n.ID {
+						role = "primary"
+						open = true
+					}
+					shards[sr.ShardID] = cluster.ShardReport{
+						ShardID:            sr.ShardID,
+						Epoch:              sr.Epoch,
+						Term:               sr.Term,
+						LastTerm:           sr.Term,
+						DurableLSN:         10,
+						AppliedLSN:         10,
+						CommittedLSN:       10,
+						Role:               role,
+						Open:               open,
+						TermBarrierDurable: true,
+					}
+				}
+				_, rErr := coord.Report(ctx, cluster.NodeReport{
+					NodeID:   n.ID,
+					BootID:   n.BootID,
+					SentMono: clk.MonoNow(),
+					Shards:   shards,
+				})
+				require.NoError(t, rErr)
+			}
+			require.NoError(t, ctrl.Step(ctx))
+		}
+
+		sr0After := coord.Table().Shards[sid0]
+		require.NotContains(t, sr0After.Replicas, spareNode, "boot-scoped draining node must not receive new replacement replicas")
+		require.NotContains(t, transferredTo, spareNode, "boot-scoped draining node must not receive primary transfers")
+	})
+}

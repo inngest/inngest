@@ -109,6 +109,9 @@ type IdemStoreConfig struct {
 	// ListStaging before follower AppendReplicated returns an OverloadError
 	// (defaults to max(131072, PebbleHardOverlayMaxItems) if <= 0).
 	StagingMaxItems int
+
+	// Logger is an optional *slog.Logger (defaults to slog.Default() when nil).
+	Logger *slog.Logger
 }
 
 type idemMapKey struct {
@@ -264,6 +267,7 @@ type idemStripe struct {
 type IdemStore struct {
 	shardID    uint32
 	clock      sys.Clock
+	logger     *slog.Logger
 	wal        *wal.WAL
 	snapFS     sys.FileStore
 	defaultTTL time.Duration
@@ -309,6 +313,10 @@ type IdemStore struct {
 	// applyHook is an optional test-only per-record fault injection hook
 	// invoked by applyRecordMemoryWithOutcome when non-nil.
 	applyHook atomic.Pointer[func(wal.Record) error]
+}
+
+func (s *IdemStore) log() *slog.Logger {
+	return defaultLogger(s.logger)
 }
 
 var (
@@ -381,6 +389,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 	s := &IdemStore{
 		shardID:    cfg.ShardID,
 		clock:      clk,
+		logger:     cfg.Logger,
 		wal:        w,
 		snapFS:     cfg.SnapFS,
 		defaultTTL: cfg.DefaultTTL,
@@ -413,6 +422,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		WAL:                       w,
 		WALCoord:                  cfg.WALCoord,
 		Clock:                     clk,
+		Logger:                    cfg.Logger,
 		DirtySet:                  cfg.DirtySet,
 		StartFenced:               cfg.StartFenced,
 		CommitTracking:            cfg.CommitTracking,
@@ -1078,7 +1088,7 @@ func (s *IdemStore) Claim(
 				Err:    baseErr,
 			}
 			if shouldLog, consecutive, suppressed := s.pebble.overlayFullWarn.Fail(s.clock.MonoNow(), s.clock.Now(), ovErr); shouldLog {
-				slog.Warn("cluster: idem overlay hard cap reached",
+				s.log().Warn("cluster: idem overlay hard cap reached",
 					"shard_id", s.shardID,
 					"overlay_items", count,
 					"hard_cap", s.pebble.hardOverlayMaxItems,
@@ -2601,7 +2611,7 @@ func decodeIdemWireSnapshot(data []byte) ([]idemSnapItem, error) {
 			},
 		})
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.checkExact(); err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -2766,7 +2776,7 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 			level, cause = slog.LevelInfo, "reset"
 		}
 	}
-	return sys.QuarantineFile(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), level,
+	return sys.QuarantineFileWithLogger(s.snapFS, idemSnapFilename, snapLSN, s.clock.Now(), s.log(), level,
 		"cause", cause, "fork", bounded, "shard_id", s.shardID, "snapshot_lsn", snapLSN, "wal_durable_lsn", walLSN)
 }
 
@@ -2842,7 +2852,7 @@ func decodeIdemWALPayload(b []byte) (op uint8, accountID, key string, runID ulid
 	r.off += 16
 	expiresAtMS = int64(binary.LittleEndian.Uint64(r.b[r.off : r.off+8]))
 	r.off += 8
-	if err := r.checkDone(); err != nil {
+	if err := r.checkExact(); err != nil {
 		return 0, "", "", ulid.ULID{}, 0, err
 	}
 	return op, accountID, key, runID, expiresAtMS, nil

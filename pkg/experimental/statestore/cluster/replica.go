@@ -230,6 +230,7 @@ type ReplicaConfig struct {
 	OnSlowFollower    func(peerID string, isHardTimeout bool, p99US uint64)
 	OnPeerNeedCatchup func(peerID string, ack ReplAckMsg)
 	TraceSink         func(TraceEvent)
+	Logger            *slog.Logger
 
 	metrics *nodeMetrics
 }
@@ -559,6 +560,7 @@ type Replica struct {
 	kind    ShardKind
 	nodeID  string
 	cfg     ReplicaConfig
+	logger  *slog.Logger
 
 	eng   *engine.Engine
 	idem  *IdemStore
@@ -568,6 +570,7 @@ type Replica struct {
 	snap          FileSnapshotStore
 	ctxFlushStore contextFlushPendingStore
 	healthStore   healthCheckStore
+	runtimeStore  runtimeProviderStore
 
 	tail     *Tail
 	follower *Follower
@@ -681,6 +684,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	store.EnableCommitTracking(true)
 
 	tail := NewTail(cfg.TailMaxBytes, cfg.TailMaxRecords)
+	tail.SetLogger(cfg.Logger)
 	stTerm, stDur, _, stHash := store.WALState()
 	if stDur > 0 {
 		tail.ResetWithState(stTerm, stDur, stHash)
@@ -688,6 +692,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 
 	ctxFlushStore, _ := store.(contextFlushPendingStore)
 	healthStore, _ := store.(healthCheckStore)
+	runtimeStore, _ := store.(runtimeProviderStore)
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	r := &Replica{
@@ -695,12 +700,14 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		kind:            cfg.Kind,
 		nodeID:          cfg.NodeID,
 		cfg:             cfg,
+		logger:          cfg.Logger,
 		eng:             cfg.Engine,
 		idem:            cfg.IdemStore,
 		store:           store,
 		snap:            snap,
 		ctxFlushStore:   ctxFlushStore,
 		healthStore:     healthStore,
+		runtimeStore:    runtimeStore,
 		tail:            tail,
 		follower:        NewFollower(cfg.ShardID, store, cfg.Clock),
 		lease:           NewLeaseTracker(),
@@ -713,6 +720,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		catchupSessions: make(map[uint64]*primaryCatchupSession),
 	}
 	r.follower.SetShardKind(cfg.Kind)
+	r.follower.SetLogger(cfg.Logger)
 	if cfg.WALCoord != nil && cfg.WALCoord.WAL() != nil {
 		r.follower.SetWAL(cfg.WALCoord.WAL())
 	}
@@ -720,6 +728,10 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	r.publishSnapshots()
 	go r.eventLoop()
 	return r, nil
+}
+
+func (r *Replica) log() *slog.Logger {
+	return defaultLogger(r.logger)
 }
 
 func (r *Replica) addBG() bool {
@@ -1151,7 +1163,7 @@ func (r *Replica) recordProposalResult(ctx context.Context, action, peerID strin
 	})
 	if err == nil {
 		if recovered, prevConsec, suppressed := r.proposalWarn.Succeed(); recovered {
-			slog.Info("replica: membership proposal recovered",
+			r.log().Info("replica: membership proposal recovered",
 				"node_id", r.nodeID,
 				"shard_id", r.shardID,
 				"shard_kind", kind,
@@ -1167,7 +1179,7 @@ func (r *Replica) recordProposalResult(ctx context.Context, action, peerID strin
 		return
 	}
 	if shouldLog, consec, suppressed := r.proposalWarn.Fail(r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err); shouldLog {
-		slog.Warn("replica: membership proposal failed",
+		r.log().Warn("replica: membership proposal failed",
 			"node_id", r.nodeID,
 			"shard_id", r.shardID,
 			"shard_kind", kind,
@@ -1350,6 +1362,25 @@ func (r *Replica) storeUnhealthy() error {
 		return nil
 	}
 	return r.healthStore.UnhealthyError()
+}
+
+// UnhealthyError returns the backing store's latched health error when the
+// replica's storage backend has entered an unhealthy state, or nil otherwise.
+func (r *Replica) UnhealthyError() error {
+	if r == nil {
+		return nil
+	}
+	return r.storeUnhealthy()
+}
+
+// ApplyStalled reports whether the replica's shard runtime apply loop is
+// currently stalled.
+func (r *Replica) ApplyStalled() bool {
+	if r == nil || r.runtimeStore == nil {
+		return false
+	}
+	rt := r.runtimeStore.Runtime()
+	return rt != nil && rt.ApplyStalled()
 }
 
 // walHalted reports whether the node WAL stopped after a durability error.
@@ -2617,6 +2648,7 @@ func (r *Replica) setupPromotionReplicator(
 		BaseLSN:       commitBase,
 		BarrierLSN:    repBarrierLSN,
 		TermConfirmed: commitForwardEnabled.Load,
+		Logger:        r.logger,
 		shardKind:     r.kind,
 		metrics:       r.cfg.metrics,
 		Replicas:      shard.Replicas,
@@ -4248,10 +4280,10 @@ func (r *Replica) handleDeposeStepDown(ev evDeposeStepDown) {
 }
 
 func (r *Replica) storeRuntime() *shard.Runtime {
-	if rp, ok := r.store.(runtimeProviderStore); ok {
-		return rp.Runtime()
+	if r == nil || r.runtimeStore == nil {
+		return nil
 	}
-	return nil
+	return r.runtimeStore.Runtime()
 }
 
 // unfenceFollowerLocked reconciles a demoted run primary whose DRAM contains

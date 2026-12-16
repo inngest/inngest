@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -99,80 +100,188 @@ const (
 	opKVListRemove
 	opKVListClear
 	opKVListStat
+	opQueueEnqueue
+	opQueueClaimBatch
+	opQueueClaimWork
+	opQueueConfirmLease
+	opQueueExtendLease
+	opQueueAckLease
+	opQueueRequeue
+	opQueueUnclaimAndPark
+	opQueueCommitLease
+	opQueueCancelItem
+	opQueueCancelPointer
+	opQueueCancelGroup
+	opQueueBulkCancel
+	opQueueParkBucket
+	opQueueWakeGroup
+	opQueueScavenge
+	opQueueItemsByGroup
+	opQueueStats
+	opQueueGroupSketches
+	opQueueTelemetrySnapshot
+	opQueueClientDeathStats
+	opQueueInspectBucket
+	opQueueInspectItem
+	opQueueSetScopePriority
+	opQueuePauseScope
+	opQueueUnpauseScope
+	opQueueIsScopePaused
+	opQueueGetItem
+	opQueuePeekPointer
+	opQueueScopeStats
+	opQueueListPointers
+	opQueueReadyPointers
+	opQueueMutateItemByID
+	opQueueGetSingleton
+	opQueueReleaseSingleton
+	opQueueInspectRun
 	opUnknown
 	opCount
 )
 
 var opNames = [opCount]string{
-	opCreateRun:             "create_run",
-	opLoadMetadata:          "load_metadata",
-	opLoadEvents:            "load_events",
-	opLoadSteps:             "load_steps",
-	opLoadStepInputs:        "load_step_inputs",
-	opLoadStepsWithIDs:      "load_steps_with_ids",
-	opLoadStack:             "load_stack",
-	opLoadPending:           "load_pending",
-	opLoadState:             "load_state",
-	opLoadExecutionState:    "load_execution_state",
-	opExists:                "exists",
-	opSaveStep:              "save_step",
-	opSavePending:           "save_pending",
-	opUpdateMetadata:        "update_metadata",
-	opUpdateStack:           "update_stack",
-	opDeleteRun:             "delete_run",
-	opMigrateRun:            "migrate_run",
-	opDeferOp:               "defer_op",
-	opInboxOp:               "inbox_op",
-	opFinalizationClaim:     "finalization_claim",
-	opIncrementMetadataSize: "increment_metadata_size",
-	opIdemClaim:             "idem_claim",
-	opIdemLookup:            "idem_lookup",
-	opKVGet:                 "kv_get",
-	opKVSet:                 "kv_set",
-	opKVDelete:              "kv_delete",
-	opKVExtend:              "kv_extend",
-	opKVListPush:            "kv_list_push",
-	opKVListPeek:            "kv_list_peek",
-	opKVListRemove:          "kv_list_remove",
-	opKVListClear:           "kv_list_clear",
-	opKVListStat:            "kv_list_stat",
-	opUnknown:               "unknown",
+	opCreateRun:              "create_run",
+	opLoadMetadata:           "load_metadata",
+	opLoadEvents:             "load_events",
+	opLoadSteps:              "load_steps",
+	opLoadStepInputs:         "load_step_inputs",
+	opLoadStepsWithIDs:       "load_steps_with_ids",
+	opLoadStack:              "load_stack",
+	opLoadPending:            "load_pending",
+	opLoadState:              "load_state",
+	opLoadExecutionState:     "load_execution_state",
+	opExists:                 "exists",
+	opSaveStep:               "save_step",
+	opSavePending:            "save_pending",
+	opUpdateMetadata:         "update_metadata",
+	opUpdateStack:            "update_stack",
+	opDeleteRun:              "delete_run",
+	opMigrateRun:             "migrate_run",
+	opDeferOp:                "defer_op",
+	opInboxOp:                "inbox_op",
+	opFinalizationClaim:      "finalization_claim",
+	opIncrementMetadataSize:  "increment_metadata_size",
+	opIdemClaim:              "idem_claim",
+	opIdemLookup:             "idem_lookup",
+	opKVGet:                  "kv_get",
+	opKVSet:                  "kv_set",
+	opKVDelete:               "kv_delete",
+	opKVExtend:               "kv_extend",
+	opKVListPush:             "kv_list_push",
+	opKVListPeek:             "kv_list_peek",
+	opKVListRemove:           "kv_list_remove",
+	opKVListClear:            "kv_list_clear",
+	opKVListStat:             "kv_list_stat",
+	opQueueEnqueue:           "queue_enqueue",
+	opQueueClaimBatch:        "queue_claim_batch",
+	opQueueClaimWork:         "queue_claim_work",
+	opQueueConfirmLease:      "queue_confirm_lease",
+	opQueueExtendLease:       "queue_extend_lease",
+	opQueueAckLease:          "queue_ack_lease",
+	opQueueRequeue:           "queue_requeue",
+	opQueueUnclaimAndPark:    "queue_unclaim_and_park",
+	opQueueCommitLease:       "queue_commit_lease",
+	opQueueCancelItem:        "queue_cancel_item",
+	opQueueCancelPointer:     "queue_cancel_pointer",
+	opQueueCancelGroup:       "queue_cancel_group",
+	opQueueBulkCancel:        "queue_bulk_cancel",
+	opQueueParkBucket:        "queue_park_bucket",
+	opQueueWakeGroup:         "queue_wake_group",
+	opQueueScavenge:          "queue_scavenge",
+	opQueueItemsByGroup:      "queue_items_by_group",
+	opQueueStats:             "queue_stats",
+	opQueueGroupSketches:     "queue_group_sketches",
+	opQueueTelemetrySnapshot: "queue_telemetry_snapshot",
+	opQueueClientDeathStats:  "queue_client_death_stats",
+	opQueueInspectBucket:     "queue_inspect_bucket",
+	opQueueInspectItem:       "queue_inspect_item",
+	opQueueSetScopePriority:  "queue_set_scope_priority",
+	opQueuePauseScope:        "queue_pause_scope",
+	opQueueUnpauseScope:      "queue_unpause_scope",
+	opQueueIsScopePaused:     "queue_is_scope_paused",
+	opQueueGetItem:           "queue_get_item",
+	opQueuePeekPointer:       "queue_peek_pointer",
+	opQueueScopeStats:        "queue_scope_stats",
+	opQueueListPointers:      "queue_list_pointers",
+	opQueueReadyPointers:     "queue_ready_pointers",
+	opQueueMutateItemByID:    "queue_mutate_item_by_id",
+	opQueueGetSingleton:      "queue_get_singleton",
+	opQueueReleaseSingleton:  "queue_release_singleton",
+	opQueueInspectRun:        "queue_inspect_run",
+	opUnknown:                "unknown",
 }
 
 var opShardKindIdx = [opCount]int{
-	opCreateRun:             shardKindIdxRun,
-	opLoadMetadata:          shardKindIdxRun,
-	opLoadEvents:            shardKindIdxRun,
-	opLoadSteps:             shardKindIdxRun,
-	opLoadStepInputs:        shardKindIdxRun,
-	opLoadStepsWithIDs:      shardKindIdxRun,
-	opLoadStack:             shardKindIdxRun,
-	opLoadPending:           shardKindIdxRun,
-	opLoadState:             shardKindIdxRun,
-	opLoadExecutionState:    shardKindIdxRun,
-	opExists:                shardKindIdxRun,
-	opSaveStep:              shardKindIdxRun,
-	opSavePending:           shardKindIdxRun,
-	opUpdateMetadata:        shardKindIdxRun,
-	opUpdateStack:           shardKindIdxRun,
-	opDeleteRun:             shardKindIdxRun,
-	opMigrateRun:            shardKindIdxRun,
-	opDeferOp:               shardKindIdxRun,
-	opInboxOp:               shardKindIdxRun,
-	opFinalizationClaim:     shardKindIdxRun,
-	opIncrementMetadataSize: shardKindIdxRun,
-	opIdemClaim:             shardKindIdxIdem,
-	opIdemLookup:            shardKindIdxIdem,
-	opKVGet:                 shardKindIdxKV,
-	opKVSet:                 shardKindIdxKV,
-	opKVDelete:              shardKindIdxKV,
-	opKVExtend:              shardKindIdxKV,
-	opKVListPush:            shardKindIdxKV,
-	opKVListPeek:            shardKindIdxKV,
-	opKVListRemove:          shardKindIdxKV,
-	opKVListClear:           shardKindIdxKV,
-	opKVListStat:            shardKindIdxKV,
-	opUnknown:               shardKindIdxRun,
+	opCreateRun:              shardKindIdxRun,
+	opLoadMetadata:           shardKindIdxRun,
+	opLoadEvents:             shardKindIdxRun,
+	opLoadSteps:              shardKindIdxRun,
+	opLoadStepInputs:         shardKindIdxRun,
+	opLoadStepsWithIDs:       shardKindIdxRun,
+	opLoadStack:              shardKindIdxRun,
+	opLoadPending:            shardKindIdxRun,
+	opLoadState:              shardKindIdxRun,
+	opLoadExecutionState:     shardKindIdxRun,
+	opExists:                 shardKindIdxRun,
+	opSaveStep:               shardKindIdxRun,
+	opSavePending:            shardKindIdxRun,
+	opUpdateMetadata:         shardKindIdxRun,
+	opUpdateStack:            shardKindIdxRun,
+	opDeleteRun:              shardKindIdxRun,
+	opMigrateRun:             shardKindIdxRun,
+	opDeferOp:                shardKindIdxRun,
+	opInboxOp:                shardKindIdxRun,
+	opFinalizationClaim:      shardKindIdxRun,
+	opIncrementMetadataSize:  shardKindIdxRun,
+	opIdemClaim:              shardKindIdxIdem,
+	opIdemLookup:             shardKindIdxIdem,
+	opKVGet:                  shardKindIdxKV,
+	opKVSet:                  shardKindIdxKV,
+	opKVDelete:               shardKindIdxKV,
+	opKVExtend:               shardKindIdxKV,
+	opKVListPush:             shardKindIdxKV,
+	opKVListPeek:             shardKindIdxKV,
+	opKVListRemove:           shardKindIdxKV,
+	opKVListClear:            shardKindIdxKV,
+	opKVListStat:             shardKindIdxKV,
+	opQueueEnqueue:           shardKindIdxQueue,
+	opQueueClaimBatch:        shardKindIdxQueue,
+	opQueueClaimWork:         shardKindIdxQueue,
+	opQueueConfirmLease:      shardKindIdxQueue,
+	opQueueExtendLease:       shardKindIdxQueue,
+	opQueueAckLease:          shardKindIdxQueue,
+	opQueueRequeue:           shardKindIdxQueue,
+	opQueueUnclaimAndPark:    shardKindIdxQueue,
+	opQueueCommitLease:       shardKindIdxQueue,
+	opQueueCancelItem:        shardKindIdxQueue,
+	opQueueCancelPointer:     shardKindIdxQueue,
+	opQueueCancelGroup:       shardKindIdxQueue,
+	opQueueBulkCancel:        shardKindIdxQueue,
+	opQueueParkBucket:        shardKindIdxQueue,
+	opQueueWakeGroup:         shardKindIdxQueue,
+	opQueueScavenge:          shardKindIdxQueue,
+	opQueueItemsByGroup:      shardKindIdxQueue,
+	opQueueStats:             shardKindIdxQueue,
+	opQueueGroupSketches:     shardKindIdxQueue,
+	opQueueTelemetrySnapshot: shardKindIdxQueue,
+	opQueueClientDeathStats:  shardKindIdxQueue,
+	opQueueInspectBucket:     shardKindIdxQueue,
+	opQueueInspectItem:       shardKindIdxQueue,
+	opQueueSetScopePriority:  shardKindIdxQueue,
+	opQueuePauseScope:        shardKindIdxQueue,
+	opQueueUnpauseScope:      shardKindIdxQueue,
+	opQueueIsScopePaused:     shardKindIdxQueue,
+	opQueueGetItem:           shardKindIdxQueue,
+	opQueuePeekPointer:       shardKindIdxQueue,
+	opQueueScopeStats:        shardKindIdxQueue,
+	opQueueListPointers:      shardKindIdxQueue,
+	opQueueReadyPointers:     shardKindIdxQueue,
+	opQueueMutateItemByID:    shardKindIdxQueue,
+	opQueueGetSingleton:      shardKindIdxQueue,
+	opQueueReleaseSingleton:  shardKindIdxQueue,
+	opQueueInspectRun:        shardKindIdxQueue,
+	opUnknown:                shardKindIdxRun,
 }
 
 var opIsWrite = [opCount]bool{
@@ -194,6 +303,27 @@ var opIsWrite = [opCount]bool{
 	opKVListPush:            true,
 	opKVListRemove:          true,
 	opKVListClear:           true,
+	opQueueEnqueue:          true,
+	opQueueClaimBatch:       true,
+	opQueueClaimWork:        true,
+	opQueueConfirmLease:     true,
+	opQueueExtendLease:      true,
+	opQueueAckLease:         true,
+	opQueueRequeue:          true,
+	opQueueUnclaimAndPark:   true,
+	opQueueCommitLease:      true,
+	opQueueCancelItem:       true,
+	opQueueCancelPointer:    true,
+	opQueueCancelGroup:      true,
+	opQueueBulkCancel:       true,
+	opQueueParkBucket:       true,
+	opQueueWakeGroup:        true,
+	opQueueScavenge:         true,
+	opQueueSetScopePriority: true,
+	opQueuePauseScope:       true,
+	opQueueUnpauseScope:     true,
+	opQueueMutateItemByID:   true,
+	opQueueReleaseSingleton: true,
 }
 
 func rpcOpForMsgID(msgID uint8) rpcOp {
@@ -262,6 +392,78 @@ func rpcOpForMsgID(msgID uint8) rpcOp {
 		return opKVListClear
 	case MsgKVListStat:
 		return opKVListStat
+	case MsgQueueEnqueue:
+		return opQueueEnqueue
+	case MsgQueueClaimBatch:
+		return opQueueClaimBatch
+	case MsgQueueClaimWork:
+		return opQueueClaimWork
+	case MsgQueueConfirmLease:
+		return opQueueConfirmLease
+	case MsgQueueExtendLease:
+		return opQueueExtendLease
+	case MsgQueueAckLease:
+		return opQueueAckLease
+	case MsgQueueRequeue:
+		return opQueueRequeue
+	case MsgQueueUnclaimAndPark:
+		return opQueueUnclaimAndPark
+	case MsgQueueCommitLease:
+		return opQueueCommitLease
+	case MsgQueueCancelItem:
+		return opQueueCancelItem
+	case MsgQueueCancelPointer:
+		return opQueueCancelPointer
+	case MsgQueueCancelGroup:
+		return opQueueCancelGroup
+	case MsgQueueBulkCancel:
+		return opQueueBulkCancel
+	case MsgQueueParkBucket:
+		return opQueueParkBucket
+	case MsgQueueWakeGroup:
+		return opQueueWakeGroup
+	case MsgQueueScavenge:
+		return opQueueScavenge
+	case MsgQueueItemsByGroup:
+		return opQueueItemsByGroup
+	case MsgQueueStats:
+		return opQueueStats
+	case MsgQueueGroupSketches:
+		return opQueueGroupSketches
+	case MsgQueueTelemetrySnapshot:
+		return opQueueTelemetrySnapshot
+	case MsgQueueClientDeathStats:
+		return opQueueClientDeathStats
+	case MsgQueueInspectBucket:
+		return opQueueInspectBucket
+	case MsgQueueInspectItem:
+		return opQueueInspectItem
+	case MsgQueueSetScopePriority:
+		return opQueueSetScopePriority
+	case MsgQueuePauseScope:
+		return opQueuePauseScope
+	case MsgQueueUnpauseScope:
+		return opQueueUnpauseScope
+	case MsgQueueIsScopePaused:
+		return opQueueIsScopePaused
+	case MsgQueueGetItem:
+		return opQueueGetItem
+	case MsgQueuePeekPointer:
+		return opQueuePeekPointer
+	case MsgQueueScopeStats:
+		return opQueueScopeStats
+	case MsgQueueListPointers:
+		return opQueueListPointers
+	case MsgQueueReadyPointers:
+		return opQueueReadyPointers
+	case MsgQueueMutateItemByID:
+		return opQueueMutateItemByID
+	case MsgQueueGetSingleton:
+		return opQueueGetSingleton
+	case MsgQueueReleaseSingleton:
+		return opQueueReleaseSingleton
+	case MsgQueueInspectRun:
+		return opQueueInspectRun
 	default:
 		return opUnknown
 	}
@@ -377,7 +579,9 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 	}
 	switch {
 	case errors.Is(err, statestore.ErrNotFound),
-		errors.Is(err, statestore.ErrSubRecordNotFound):
+		errors.Is(err, statestore.ErrSubRecordNotFound),
+		errors.Is(err, stqueue.ErrNotFound),
+		errors.Is(err, stqueue.ErrRunNotTracked):
 		return statusNotFound, 0, false
 	case errors.Is(err, kvstore.ErrConflict),
 		errors.Is(err, statestore.ErrAlreadyExists),
@@ -385,8 +589,15 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		errors.Is(err, statestore.ErrIdempotentItem),
 		errors.Is(err, statestore.ErrTombstoned),
 		errors.Is(err, ErrIdemTombstone),
-		errors.Is(err, ErrAlreadyExists):
+		errors.Is(err, ErrAlreadyExists),
+		errors.Is(err, stqueue.ErrDuplicateItem),
+		errors.Is(err, stqueue.ErrIdempotentDuplicate),
+		errors.Is(err, stqueue.ErrSingletonExists),
+		errors.Is(err, stqueue.ErrItemLeased),
+		errors.Is(err, stqueue.ErrCanceled):
 		return statusConflict, 0, false
+	// asOverloadError above already maps stqueue.ErrOverlayFull -> (statusOverlayFull, rejOverlayFull)
+	// and stqueue.ErrArenaFull -> (statusOverlayFull, rejOverloadArenaMemory), matching overload_routing_test.go.
 	case errors.Is(err, engine.ErrIndexFull):
 		return statusLimitExceeded, rejIndexFull, true
 	case errors.Is(err, engine.ErrIndexBudgetSoftLimit):
@@ -404,7 +615,9 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 	case errors.Is(err, ErrWrongShard),
 		errors.Is(err, ErrShardNotFound):
 		return statusWrongShard, rejWrongShard, true
-	case errors.Is(err, engine.ErrFenced):
+	case errors.Is(err, engine.ErrFenced),
+		errors.Is(err, stqueue.ErrFenced),
+		errors.Is(err, stqueue.ErrNotFenced):
 		return statusFenced, rejFenced, true
 	case errors.Is(err, kvstore.ErrTooLarge),
 		errors.Is(err, engine.ErrChunkTooLarge):
@@ -414,7 +627,9 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		errors.Is(err, ErrInvalidMessage),
 		errors.Is(err, ErrInvalidCommand),
 		errors.Is(err, engine.ErrInvalidSize),
-		errors.Is(err, ErrClockSkewTooHigh):
+		errors.Is(err, ErrClockSkewTooHigh),
+		errors.Is(err, stqueue.ErrInvalidArg),
+		errors.Is(err, stqueue.ErrInvalidLease):
 		return statusInvalidArg, rejInvalidArg, true
 	case errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, context.Canceled):
@@ -1147,31 +1362,46 @@ func (n *Node) flushWALMetrics(
 		walFsyncMaxUS   int64
 		activeSegs      int64
 		sealedSegs      int64
-		walHalted       int64
-		walAutoSync     int64
-		diskFreeBytes   int64
-		diskTotalBytes  int64
-		diskFull        int64
-		rawDelta        int64
-		diskDelta       int64
-		lz4Delta        int64
-		rawBatDelta     int64
-		reclaimedDelta  int64
-		fsyncErrDelta   int64
-		writeErrDelta   int64
-		rotateErrDelta  int64
-		ckptErrDelta    int64
-		reclaimErrDelta int64
-		forgetErrDelta  int64
+		walHalted          int64
+		walAutoSync        int64
+		walDiskFreeBytes   int64
+		walDiskTotalBytes  int64
+		walDiskFull        int64
+		dataDiskFreeBytes  int64
+		dataDiskTotalBytes int64
+		dataDiskFull       int64
+		rawDelta           int64
+		diskDelta          int64
+		lz4Delta           int64
+		rawBatDelta        int64
+		reclaimedDelta     int64
+		fsyncErrDelta      int64
+		writeErrDelta      int64
+		rotateErrDelta     int64
+		ckptErrDelta       int64
+		reclaimErrDelta    int64
+		forgetErrDelta     int64
 	)
-	var walDiskFree, walDiskTotal uint64
+	var walDiskKnown, dataDiskKnown bool
 	if n.walCoord != nil {
 		if open {
 			walAutoSync = int64(n.walCoord.AutoSyncCount())
-			var isDiskFull bool
-			walDiskFree, walDiskTotal, isDiskFull = n.walCoord.DiskSpaceSnapshot()
-			if isDiskFull {
-				diskFull = 1
+			walVol, dataVol := n.walCoord.DiskSpaceByVolume()
+			if walVol.Known {
+				walDiskKnown = true
+				walDiskFreeBytes = clampUint64ToInt64(walVol.FreeBytes)
+				walDiskTotalBytes = clampUint64ToInt64(walVol.TotalBytes)
+				if walVol.DiskFull {
+					walDiskFull = 1
+				}
+			}
+			if dataVol.Known {
+				dataDiskKnown = true
+				dataDiskFreeBytes = clampUint64ToInt64(dataVol.FreeBytes)
+				dataDiskTotalBytes = clampUint64ToInt64(dataVol.TotalBytes)
+				if dataVol.DiskFull {
+					dataDiskFull = 1
+				}
 			}
 		}
 		if w := n.walCoord.WAL(); w != nil {
@@ -1230,13 +1460,15 @@ func (n *Node) flushWALMetrics(
 		}
 	}
 	if open {
-		if walDiskTotal > 0 {
-			diskFreeBytes = clampUint64ToInt64(walDiskFree)
-			diskTotalBytes = clampUint64ToInt64(walDiskTotal)
-		} else if n.cfg.DataDir != "" {
-			free, total := diskSpaceForPath(n.cfg.DataDir)
-			diskFreeBytes = clampUint64ToInt64(free)
-			diskTotalBytes = clampUint64ToInt64(total)
+		if !dataDiskKnown && n.cfg.DataDir != "" {
+			dataFree, dataTotal := n.probeDiskSpaceForPath(n.cfg.DataDir)
+			dataDiskFreeBytes = clampUint64ToInt64(dataFree)
+			dataDiskTotalBytes = clampUint64ToInt64(dataTotal)
+		}
+		if !walDiskKnown && n.cfg.WALFS == nil {
+			free, total := n.walDiskSpaceFallback()
+			walDiskFreeBytes = clampUint64ToInt64(free)
+			walDiskTotalBytes = clampUint64ToInt64(total)
 		}
 	}
 	gauge(metrics.GaugeStatestoreWALBytes, walBytes, nil)
@@ -1247,9 +1479,14 @@ func (n *Node) flushWALMetrics(
 	gauge(metrics.GaugeStatestoreWALSegments, sealedSegs, map[string]any{"state": "sealed"})
 	gauge(metrics.GaugeStatestoreWALHalted, walHalted, nil)
 	gauge(metrics.GaugeStatestoreWALAutoSyncShards, walAutoSync, nil)
-	gauge(metrics.GaugeStatestoreDiskFreeBytes, diskFreeBytes, nil)
-	gauge(metrics.GaugeStatestoreDiskTotalBytes, diskTotalBytes, nil)
-	gauge(metrics.GaugeStatestoreDiskFull, diskFull, nil)
+	walTags := map[string]any{"volume": "wal"}
+	dataTags := map[string]any{"volume": "data"}
+	gauge(metrics.GaugeStatestoreDiskFreeBytes, walDiskFreeBytes, walTags)
+	gauge(metrics.GaugeStatestoreDiskTotalBytes, walDiskTotalBytes, walTags)
+	gauge(metrics.GaugeStatestoreDiskFull, walDiskFull, walTags)
+	gauge(metrics.GaugeStatestoreDiskFreeBytes, dataDiskFreeBytes, dataTags)
+	gauge(metrics.GaugeStatestoreDiskTotalBytes, dataDiskTotalBytes, dataTags)
+	gauge(metrics.GaugeStatestoreDiskFull, dataDiskFull, dataTags)
 	counter(metrics.IncrStatestoreWALBytesWrittenCounter, rawDelta, map[string]any{"kind": "raw"})
 	counter(metrics.IncrStatestoreWALBytesWrittenCounter, diskDelta, map[string]any{"kind": "disk"})
 	counter(metrics.IncrStatestoreWALBatchesCounter, lz4Delta, map[string]any{"compression": "lz4"})
@@ -1394,6 +1631,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		underReplicated          [shardKindCount]int64
 		singleCopy               [shardKindCount]int64
 		primariesNotOpen         [shardKindCount]int64
+		applyStalled             [shardKindCount]int64
 		lagLSNMax                [shardKindCount]int64
 		lagBytesMax              [shardKindCount]int64
 		catchupPacingActive      [shardKindCount]int64
@@ -1568,6 +1806,9 @@ func (n *Node) flushShardAndStorageMetrics(
 			if ms.replica != nil && ms.replica.storeUnhealthy() != nil {
 				degraded = true
 			}
+			if ms.replica != nil && ms.replica.ApplyStalled() {
+				applyStalled[shardKindIndex(ms.kind)]++
+			}
 
 			// Collect follower replication lag across shards led by this node.
 			if ms.replica != nil && ms.replica.Mode() == ModePrimary {
@@ -1741,6 +1982,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		gauge(metrics.GaugeStatestoreShardsUnderReplicated, underReplicated[k], tags)
 		gauge(metrics.GaugeStatestoreShardsSingleCopy, singleCopy[k], tags)
 		gauge(metrics.GaugeStatestorePrimariesNotOpen, primariesNotOpen[k], tags)
+		gauge(metrics.GaugeStatestoreShardsApplyStalled, applyStalled[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagLSNMax, lagLSNMax[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagBytesMax, lagBytesMax[k], tags)
 		gauge(metrics.GaugeStatestoreCatchupPacingActiveShards, catchupPacingActive[k], tags)

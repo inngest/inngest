@@ -163,6 +163,7 @@ type ControllerConfig struct {
 	TransferPrimaryFunc            TransferPrimaryFunc
 	PrimaryShrinkFunc              PrimaryShrinkFunc
 	AllowUnfencedTransferForTest   bool
+	Logger                         *slog.Logger
 }
 
 func (cfg ControllerConfig) withDefaults() ControllerConfig {
@@ -320,8 +321,9 @@ func makeAZPair(a, b string) azPair {
 // primaries/followers, anti-flap quarantine, and planned RF+1 replica moves.
 // It can be driven synchronously via Step(ctx) or asynchronously via Start(ctx).
 type Controller struct {
-	coord Coordinator
-	cfg   ControllerConfig
+	coord  Coordinator
+	cfg    ControllerConfig
+	logger *slog.Logger
 
 	mu                         sync.Mutex
 	slowPrimarySince           map[uint32]termTimer
@@ -374,9 +376,11 @@ type Controller struct {
 
 // NewController constructs a Controller backed by coord and cfg.
 func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
+	cfg = cfg.withDefaults()
 	return &Controller{
 		coord:                      coord,
-		cfg:                        cfg.withDefaults(),
+		cfg:                        cfg,
+		logger:                     cfg.Logger,
 		slowPrimarySince:           map[uint32]termTimer{},
 		initPrimarySince:           map[uint32]termTimer{},
 		unhealthyPrimarySince:      map[uint32]termTimer{},
@@ -393,6 +397,10 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		lastReplicaMoveStartedAt:   map[ShardKind]time.Duration{},
 		hasStartedReplicaMove:      map[ShardKind]bool{},
 	}
+}
+
+func (c *Controller) log() *slog.Logger {
+	return defaultLogger(c.logger)
 }
 
 // DebugSnapshot returns a read-only operational snapshot of the Controller's
@@ -481,7 +489,7 @@ func (c *Controller) recordStepOutcome(ctx context.Context, result string, err e
 	recordControllerStepMetric(ctx, result)
 	if result == "ok" {
 		if recovered, prevConsec, suppressed := c.warnStep.Succeed(); recovered {
-			slog.Info("controller: reconciliation step recovered",
+			c.log().Info("controller: reconciliation step recovered",
 				"prev_consecutive_errs", prevConsec,
 				"suppressed_warns", suppressed,
 			)
@@ -492,7 +500,7 @@ func (c *Controller) recordStepOutcome(ctx context.Context, result string, err e
 func (c *Controller) recordSyncBudgetCutoff(ctx context.Context, stage string, nowMono time.Duration) {
 	c.recordStepOutcome(ctx, "sync_budget_exceeded", nil)
 	if shouldLog, consec, suppressed := c.warnBudget.Fail(nowMono, c.cfg.Clock.Now(), errors.New(stage)); shouldLog {
-		slog.Warn("controller: sync RPC budget exceeded; deferring remaining actions",
+		c.log().Warn("controller: sync RPC budget exceeded; deferring remaining actions",
 			"stage", stage,
 			"consecutive", consec,
 			"suppressed_warns", suppressed,
@@ -503,7 +511,7 @@ func (c *Controller) recordSyncBudgetCutoff(ctx context.Context, stage string, n
 func (c *Controller) recordActionOK(ctx context.Context, action string) {
 	recordControllerActionMetric(ctx, action, "ok")
 	if recovered, prevConsec, suppressed := c.warnLimiterForAction(action).Succeed(); recovered {
-		slog.Info("controller: action recovered",
+		c.log().Info("controller: action recovered",
 			"action", action,
 			"prev_consecutive_errs", prevConsec,
 			"suppressed_warns", suppressed,
@@ -526,7 +534,7 @@ func (c *Controller) recordActionErr(ctx context.Context, action string, nowMono
 		logAttrs := make([]any, 0, len(attrs)+8)
 		logAttrs = append(logAttrs, "action", action, "err", err, "consecutive_errs", consec, "suppressed_warns", suppressed)
 		logAttrs = append(logAttrs, attrs...)
-		slog.Warn("controller: action failed", logAttrs...)
+		c.log().Warn("controller: action failed", logAttrs...)
 	}
 }
 
@@ -536,7 +544,7 @@ func (c *Controller) recordActionSkippedBudget(ctx context.Context, action strin
 		logAttrs := make([]any, 0, len(attrs)+6)
 		logAttrs = append(logAttrs, "action", action, "consecutive", consec, "suppressed_warns", suppressed)
 		logAttrs = append(logAttrs, attrs...)
-		slog.Warn("controller: action skipped due to sync budget or failed node", logAttrs...)
+		c.log().Warn("controller: action skipped due to sync budget or failed node", logAttrs...)
 	}
 }
 
@@ -546,7 +554,7 @@ func (c *Controller) recordActionCircuitBreaker(ctx context.Context, action stri
 		logAttrs := make([]any, 0, len(attrs)+6)
 		logAttrs = append(logAttrs, "action", action, "consecutive", consec, "suppressed_warns", suppressed)
 		logAttrs = append(logAttrs, attrs...)
-		slog.Warn("controller: action blocked by circuit breaker", logAttrs...)
+		c.log().Warn("controller: action blocked by circuit breaker", logAttrs...)
 	}
 }
 
@@ -559,7 +567,7 @@ func (c *Controller) recordFailoverBlocked(ctx context.Context, reason string, n
 		logAttrs := make([]any, 0, len(attrs)+6)
 		logAttrs = append(logAttrs, "reason", reason, "consecutive", consec, "suppressed_warns", suppressed)
 		logAttrs = append(logAttrs, attrs...)
-		slog.Warn("controller: shard failover blocked", logAttrs...)
+		c.log().Warn("controller: shard failover blocked", logAttrs...)
 	}
 }
 
@@ -658,7 +666,7 @@ func (c *Controller) loop(ctx context.Context, cancel context.CancelFunc, stopCh
 		case <-tickCh:
 			if err := c.step(ctx, true); err != nil && ctx.Err() == nil {
 				if shouldLog, consec, suppressed := c.warnStep.Fail(c.cfg.Clock.MonoNow(), c.cfg.Clock.Now(), err); shouldLog {
-					slog.Warn("controller: reconciliation step failed",
+					c.log().Warn("controller: reconciliation step failed",
 						"err", err,
 						"consecutive_errs", consec,
 						"suppressed_warns", suppressed,
@@ -1225,8 +1233,9 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		return nil
 	}
 
-	// Planned RF+1 replica moves for degraded, draining, removed, or long-dead
-	// nodes (past ReplaceAfter).
+	// Planned RF+1 replica moves for degraded, operator-draining, removed, or
+	// long-dead nodes (past ReplaceAfter). Boot-scoped shutdown drains do not
+	// trigger immediate replacement here.
 	for _, shardID := range sortedShardIDs(t) {
 		if syncBudgetExceeded() {
 			break
@@ -1640,7 +1649,7 @@ func (c *Controller) maybeLogWipedPrimaryNoCandidate(
 	c.wipedPrimaryLogAt[shard.ShardID] = nowMono
 	c.mu.Unlock()
 
-	slog.Error(
+	c.log().Error(
 		"cluster: shard cannot auto-failover; primary has wiped or stale WAL below MinCommittedTerm and no eligible ISR candidate",
 		"shard_id", shard.ShardID,
 		"shard_kind", shard.Kind.String(),
@@ -1781,6 +1790,14 @@ func (c *Controller) selectElectCandidate(
 	if len(shard.InSync) > 0 {
 		// Pass 1: prefer live InSync peers other than the current primary when
 		// failing over away from a dead, unhealthy, or rebooted primary.
+		// Prefer non-draining peers so draining nodes (both operator and
+		// boot-scoped shutdown drains) are not elected as primary while a
+		// healthy peer is available; fall back to draining peers only if no
+		// non-draining candidate is eligible.
+		var (
+			bestDraining  ElectCandidate
+			foundDraining bool
+		)
 		for _, n := range shard.InSync {
 			if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
@@ -1799,6 +1816,13 @@ func (c *Controller) selectElectCandidate(
 				DurableLSN: sr.DurableLSN,
 				InSync:     true,
 			}
+			if node, ok := t.Nodes[n]; ok && node.Drain {
+				if !foundDraining || BetterElectCandidate(cand, bestDraining) {
+					bestDraining = cand
+					foundDraining = true
+				}
+				continue
+			}
 			if !found || BetterElectCandidate(cand, best) {
 				best = cand
 				found = true
@@ -1806,6 +1830,9 @@ func (c *Controller) selectElectCandidate(
 		}
 		if found {
 			return best, true
+		}
+		if foundDraining {
+			return bestDraining, true
 		}
 
 		// Pass 2: evaluate all live InSync replicas (including a rebooted
@@ -1823,6 +1850,8 @@ func (c *Controller) selectElectCandidate(
 				}
 			}
 		}
+		bestDraining = ElectCandidate{}
+		foundDraining = false
 		for _, n := range eligible {
 			if !c.isNodeLive(t, reports, n, nowMono) || !c.reportBootMatches(t, reports, n) {
 				continue
@@ -1843,12 +1872,22 @@ func (c *Controller) selectElectCandidate(
 				InSync:               inSync,
 				AuthoritativeRestart: !inSync,
 			}
+			if node, ok := t.Nodes[n]; ok && node.Drain {
+				if !foundDraining || BetterElectCandidate(cand, bestDraining) {
+					bestDraining = cand
+					foundDraining = true
+				}
+				continue
+			}
 			if !found || BetterElectCandidate(cand, best) {
 				best = cand
 				found = true
 			}
 		}
-		return best, found
+		if found {
+			return best, true
+		}
+		return bestDraining, foundDraining
 	}
 
 	// Full empty-ISR recovery: only when len(shard.InSync) == 0, evaluate
@@ -3224,7 +3263,7 @@ func (c *Controller) rebalanceReplicas(
 					}
 					c.abortedReplicaMoveCooldown[shardNodeKey{shardID: sid, nodeID: toNode}] = nowMono
 					c.mu.Unlock()
-					slog.Warn("controller: aborting stalled voluntary replica move",
+					c.log().Warn("controller: aborting stalled voluntary replica move",
 						"shard_id", sh.ShardID,
 						"shard_kind", sh.Kind.String(),
 						"from_node", fromNode,
@@ -4303,13 +4342,24 @@ func (c *Controller) isNodeLive(t *Table, reports map[string]NodeReportState, no
 	return nowMono-rep.ReceivedMono <= c.cfg.NodeDeadAfter
 }
 
+// isOperatorDrain reports whether node has a persistent operator-initiated
+// drain (DrainBootID == ""), as opposed to a boot-scoped graceful shutdown
+// drain that clears automatically once the node restarts with a fresh BootID.
+func isOperatorDrain(node NodeRow) bool {
+	return node.Drain && node.DrainBootID == ""
+}
+
 func (c *Controller) replicasNeedingReplacement(t *Table, shard ShardRow, nowMono time.Duration) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []string
 	for _, id := range shard.Replicas {
 		node, ok := t.Nodes[id]
-		if !ok || node.Removed || node.Degraded || node.Drain {
+		// Operator drains (DrainBootID == "") trigger immediate RF+1 replica
+		// replacement. Boot-scoped shutdown drains (DrainBootID != "") only
+		// prevent primary/replica placement onto the stopping node during a
+		// rolling restart and rely on ReplaceAfter if the node does not return.
+		if !ok || node.Removed || node.Degraded || isOperatorDrain(node) {
 			out = append(out, id)
 			continue
 		}

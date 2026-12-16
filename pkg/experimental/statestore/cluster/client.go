@@ -76,7 +76,8 @@ type Client struct {
 	maxRetries   int
 	retryBackoff time.Duration
 
-	table atomic.Pointer[Table]
+	table   atomic.Pointer[Table]
+	refresh tableRefresh
 
 	leaderMu   sync.RWMutex
 	leaderAddr string
@@ -133,6 +134,17 @@ func (c *Client) Table() *Table {
 // RefreshTable fetches the latest routing table from Coordinator or seed nodes
 // and updates the client's atomic table cache.
 func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
+	return c.refresh.do(ctx, c.fetchTable)
+}
+
+func (c *Client) refreshAfter(ctx context.Context, version uint64) (*Table, error) {
+	if tbl := c.table.Load(); tbl != nil && tbl.Version > version {
+		return tbl, nil
+	}
+	return c.RefreshTable(ctx)
+}
+
+func (c *Client) fetchTable(ctx context.Context) (*Table, error) {
 	if c.coord != nil {
 		var (
 			tbl        *Table
@@ -179,7 +191,7 @@ func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
 			return nil, err
 		}
 		candCtx, candCancel := context.WithTimeout(ctx, defaultRefreshCandidateTimeout)
-		respID, respBytes, err := c.transport.Call(candCtx, addr, MsgGetTableReq, reqBytes)
+		respID, respBytes, err := c.transport.CallBulk(candCtx, addr, MsgGetTableReq, reqBytes)
 		candCancel()
 		if err != nil {
 			lastErr = err
@@ -443,7 +455,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 
 		shard, ok := route(tbl)
 		if !ok {
-			tbl, err = c.RefreshTable(ctx)
+			tbl, err = c.refreshAfter(ctx, tbl.Version)
 			if err != nil {
 				lastErr = err
 				if attempt < c.maxRetries {
@@ -471,7 +483,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		hintAddr = ""
 		if targetAddr == "" {
 			lastErr = &NotPrimaryError{ShardID: shard.ShardID, TableVersion: tbl.Version, Reason: "no primary assigned"}
-			_, _ = c.RefreshTable(ctx)
+			_, _ = c.refreshAfter(ctx, tbl.Version)
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "not_primary")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
@@ -560,7 +572,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			}
 			lastErr = rpcErr
 			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
-				_, _ = c.RefreshTable(ctx)
+				_, _ = c.refreshAfter(ctx, tbl.Version)
 			}
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "transport")
@@ -593,7 +605,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 
 		lastErr = wireErr
 		hintAddr = hint
-		_, _ = c.RefreshTable(ctx)
+		_, _ = c.refreshAfter(ctx, tbl.Version)
 
 		if attempt < c.maxRetries {
 			reason := "transport"

@@ -16,7 +16,7 @@ import (
 )
 
 func TestReplCodecPipelinedAndQueueWaitBackwardCompat(t *testing.T) {
-	t.Run("ReplBatchMsg Pipelined=false keeps exact legacy wire format", func(t *testing.T) {
+	t.Run("ReplBatchMsg emits fixed layout for Pipelined=false and Pipelined=true", func(t *testing.T) {
 		base := ReplBatchMsg{
 			ShardID:            7,
 			Epoch:              2,
@@ -41,11 +41,14 @@ func TestReplCodecPipelinedAndQueueWaitBackwardCompat(t *testing.T) {
 		pipelined := base
 		pipelined.Pipelined = true
 		encTrue := EncodeReplBatch(pipelined)
-		if len(encTrue) != len(encFalse)+1 {
-			t.Fatalf("expected Pipelined=true to add exactly 1 trailing byte: false=%d true=%d", len(encFalse), len(encTrue))
+		if len(encTrue) != len(encFalse) {
+			t.Fatalf("expected Pipelined=false and Pipelined=true to have equal wire length: false=%d true=%d", len(encFalse), len(encTrue))
 		}
-		if !bytes.Equal(encTrue[:len(encFalse)], encFalse) {
+		if !bytes.Equal(encTrue[:len(encTrue)-1], encFalse[:len(encFalse)-1]) {
 			t.Fatal("expected Pipelined=true prefix to be byte-identical to Pipelined=false")
+		}
+		if encFalse[len(encFalse)-1] != 0 || encTrue[len(encTrue)-1] != 1 {
+			t.Fatalf("expected trailing Pipelined byte 0 vs 1, got %d vs %d", encFalse[len(encFalse)-1], encTrue[len(encTrue)-1])
 		}
 		decTrue, err := DecodeReplBatch(encTrue)
 		if err != nil {
@@ -383,19 +386,20 @@ func TestFollowerReorderWaitHardeningAndAdmissionToken(t *testing.T) {
 			t.Fatalf("non-pipelined batch must omit QueueWaitLatencyUS for rolling-upgrade wire compat, got %d", ack2.QueueWaitLatencyUS)
 		}
 
-		// Verify wire encoding is byte-identical to legacy format (no trailing 8 bytes).
+		// Verify wire encoding matches zero QueueWaitLatencyUS with fixed layout
+		// (so future trailing extensions can be safely appended).
 		encActual := EncodeReplAck(ack2)
-		legacy := ack2
-		legacy.QueueWaitLatencyUS = 0
-		encLegacy := EncodeReplAck(legacy)
-		if !bytes.Equal(encActual, encLegacy) {
-			t.Fatalf("non-pipelined ack wire bytes diverged from legacy format: len=%d vs %d", len(encActual), len(encLegacy))
+		zeroWait := ack2
+		zeroWait.QueueWaitLatencyUS = 0
+		encZeroWait := EncodeReplAck(zeroWait)
+		if !bytes.Equal(encActual, encZeroWait) {
+			t.Fatalf("non-pipelined ack wire bytes diverged from zero-wait format: len=%d vs %d", len(encActual), len(encZeroWait))
 		}
 		withWait := ack2
 		withWait.QueueWaitLatencyUS = 7000
 		encWithWait := EncodeReplAck(withWait)
-		if len(encActual) >= len(encWithWait) {
-			t.Fatalf("expected legacy encoding (%d bytes) to be strictly shorter than with-wait encoding (%d bytes)", len(encActual), len(encWithWait))
+		if len(encActual) != len(encWithWait) {
+			t.Fatalf("expected fixed-layout encoding length (%d bytes) to equal with-wait encoding (%d bytes)", len(encActual), len(encWithWait))
 		}
 	})
 }

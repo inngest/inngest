@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -602,7 +601,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		if shouldLog, consecutive, suppressed := r.catchupWarns().startReject.Fail(
 			r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), errors.New(errMsg),
 		); shouldLog {
-			slog.Warn("cluster: catchup start rejected",
+			r.log().Warn("cluster: catchup start rejected",
 				"shard_id", r.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 				"node_id", r.nodeID,
@@ -1250,7 +1249,7 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 				if shouldLog, consecutive, suppressed := r.catchupWarns().watchdog.Fail(
 					nowMono, r.cfg.Clock.Now(), ErrCatchupStalled,
 				); shouldLog {
-					slog.Warn("cluster: primary catchup watchdog stall timeout",
+					r.log().Warn("cluster: primary catchup watchdog stall timeout",
 						"shard_id", r.shardID,
 						"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 						"node_id", r.nodeID,
@@ -1296,7 +1295,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 		if shouldLog, consecutive, suppressed := r.catchupWarns().overflow.Fail(
 			r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), errCatchupLiveOverflow,
 		); shouldLog {
-			slog.Warn("cluster: primary catchup live stream tail overflow",
+			r.log().Warn("cluster: primary catchup live stream tail overflow",
 				"shard_id", r.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 				"node_id", r.nodeID,
@@ -1321,7 +1320,7 @@ func (r *Replica) runCatchupLiveStream(sess *primaryCatchupSession, liveCh <-cha
 			if shouldLog, consecutive, suppressed := r.catchupWarns().liveAbort.Fail(
 				r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), cause,
 			); shouldLog {
-				slog.Warn("cluster: primary catchup live stream aborted",
+				r.log().Warn("cluster: primary catchup live stream aborted",
 					"shard_id", r.shardID,
 					"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 					"node_id", r.nodeID,
@@ -1972,7 +1971,7 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 		if shouldLog, consecutive, suppressed := r.catchupWarns().doneReject.Fail(
 			r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), errors.New(errMsg),
 		); shouldLog {
-			slog.Warn("cluster: catchup done rejected",
+			r.log().Warn("cluster: catchup done rejected",
 				"shard_id", r.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 				"node_id", r.nodeID,
@@ -2400,6 +2399,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	// per-batch fsync adds pure latency and amplifies Stream 0 backpressure.
 	catchupWAL, err := wal.Open(catchupFS,
 		wal.WithClock(r.cfg.Clock),
+		wal.WithLogger(r.logger),
 		wal.WithPerShardLSN(true),
 		wal.WithDisableSync(true),
 	)
@@ -2747,6 +2747,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			}
 			nextWAL, err := wal.Open(catchupFS,
 				wal.WithClock(r.cfg.Clock),
+				wal.WithLogger(r.logger),
 				wal.WithPerShardLSN(true),
 				wal.WithDisableSync(true),
 			)
@@ -2812,7 +2813,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				return copyErr
 			}
 			overflowRounds++
-			slog.Info("cluster: catchup live buffer overflowed during cold copy; prewarming immutable snapshot files",
+			r.log().Info("cluster: catchup live buffer overflowed during cold copy; prewarming immutable snapshot files",
 				"shard_id", r.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 				"node_id", r.nodeID,

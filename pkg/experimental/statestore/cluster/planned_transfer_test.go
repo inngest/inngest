@@ -439,6 +439,8 @@ func TestStaleWriteDoesNotStageOnFollower(t *testing.T) {
 	// must contain it before staged0 is read, or the barrier changes
 	// staged1 and the test fails without a stale write.
 	waitUntil(t, 3*time.Second, "P has the term barrier of F", func() bool {
+		// the idle heartbeat tells P that F has committed the barrier.
+		clk.Advance(10 * time.Millisecond)
 		_, _, fStaged, _ := f.eng.WALState()
 		_, _, pStaged, _ := p.eng.WALState()
 		return fStaged > 0 && pStaged == fStaged && p.eng.AppliedLSN() == pStaged

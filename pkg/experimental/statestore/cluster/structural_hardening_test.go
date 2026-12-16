@@ -800,9 +800,6 @@ func waitReportsQuiet(t *testing.T, cc *countingCoord, clk *sim.SimClock, timers
 	}
 }
 
-// TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError verifies that an idle
-// MsgWatchTableReq long-poll whose withClockTimeout expires returns the current
-// table with a nil wire error rather than surfacing context.Canceled.
 func TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_400_000, 0))
@@ -868,13 +865,22 @@ func TestWatchTableReqIdleTimeoutReturnsCleanlyWithNilError(t *testing.T) {
 	case res := <-resCh:
 		require.NoError(t, res.err)
 		require.Equal(t, cluster.MsgWatchTableResp, res.respID)
-		tbl, _, decErr := cluster.DecodeWatchTableResp(res.respBytes)
-		require.NoError(t, decErr, "idle MsgWatchTableReq timeout must return nil error")
-		require.NotNil(t, tbl)
-		require.Equal(t, curVer, tbl.Version)
+		tbl, leader, decErr := cluster.DecodeWatchTableResp(res.respBytes)
+		require.NoError(t, decErr)
+		require.Nil(t, tbl)
+		require.Equal(t, coord.LeaderAddr(), leader)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for idle MsgWatchTableReq to return")
 	}
+
+	_, payload, err := n1.HandleRPC(ctx, cluster.MsgWatchTableReq, cluster.EncodeWatchTableReq(cluster.WatchTableReq{
+		AfterVersion: curVer - 1,
+	}))
+	require.NoError(t, err)
+	tbl, _, err := cluster.DecodeWatchTableResp(payload)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	require.Equal(t, curVer, tbl.Version)
 }
 
 type laneSpyTransport struct {

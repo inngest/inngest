@@ -29,7 +29,8 @@ func TestReplAckOverloadReasonCodecRoundTrip(t *testing.T) {
 		PrefixHash: 0xdeadbeef,
 		ErrMsg:     "budget exceeded",
 	}
-	// Unknown (zero) OverloadReason adds zero bytes on the wire.
+	// Unknown (zero) OverloadReason uses the same fixed wire layout so future
+	// trailing extensions cannot be misparsed as OverloadReason.
 	encPlain := EncodeReplAck(base)
 	decPlain, err := DecodeReplAck(encPlain)
 	require.NoError(t, err)
@@ -45,7 +46,7 @@ func TestReplAckOverloadReasonCodecRoundTrip(t *testing.T) {
 		in := base
 		in.OverloadReason = reason
 		enc := EncodeReplAck(in)
-		require.Greater(t, len(enc), len(encPlain))
+		require.Equal(t, len(encPlain), len(enc))
 		out, err := DecodeReplAck(enc)
 		require.NoError(t, err)
 		require.Equal(t, reason, out.OverloadReason)

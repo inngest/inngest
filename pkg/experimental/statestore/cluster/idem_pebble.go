@@ -191,6 +191,7 @@ func decodeIdemMetaVal(raw []byte) (term, appliedLSN, prefixHash uint64, err err
 type idemPebbleBackend struct {
 	shardID             uint32
 	clock               sys.Clock
+	logger              *slog.Logger
 	dir                 string
 	fs                  vfs.FS
 	mgr                 *pebblesnap.Manager
@@ -251,7 +252,7 @@ type idemPebbleBackend struct {
 }
 
 func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBackend, error) {
-	mgr, err := pebblesnap.NewManager(cfg.PebbleDir, cfg.PebbleFS)
+	mgr, err := pebblesnap.NewManagerWithLogger(cfg.PebbleDir, cfg.PebbleFS, cfg.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: IdemStoreConfig.PebbleDir must be a non-root directory (got %q): %w", cfg.PebbleDir, statestore.ErrInvalidArg)
 	}
@@ -291,6 +292,7 @@ func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBacken
 	return &idemPebbleBackend{
 		shardID:             cfg.ShardID,
 		clock:               clk,
+		logger:              cfg.Logger,
 		dir:                 dir,
 		fs:                  fs,
 		mgr:                 mgr,
@@ -375,7 +377,7 @@ func (p *idemPebbleBackend) onBackgroundError(err error) {
 	p.setLastBgErrMsg(err)
 	mono, wall := p.clockTimes()
 	if shouldLog, consecutive, suppressed := p.otherBgErrLog.Fail(mono, wall, err); shouldLog {
-		slog.Error("cluster: idem pebble background error",
+		defaultLogger(p.logger).Error("cluster: idem pebble background error",
 			"shard_id", p.shardID,
 			"err", err,
 			"consecutive", consecutive,
@@ -398,7 +400,7 @@ func (p *idemPebbleBackend) onCompactionEnd(info pebble.CompactionInfo) {
 	p.setLastBgErrMsg(info.Err)
 	mono, wall := p.clockTimes()
 	if shouldLog, consecutive, suppressed := p.compactionErrLog.Fail(mono, wall, info.Err); shouldLog {
-		slog.Error("cluster: idem pebble compaction error",
+		defaultLogger(p.logger).Error("cluster: idem pebble compaction error",
 			"shard_id", p.shardID,
 			"job_id", info.JobID,
 			"err", info.Err,
@@ -420,7 +422,7 @@ func (p *idemPebbleBackend) onFlushEnd(info pebble.FlushInfo) {
 	p.setLastBgErrMsg(info.Err)
 	mono, wall := p.clockTimes()
 	if shouldLog, consecutive, suppressed := p.flushErrLog.Fail(mono, wall, info.Err); shouldLog {
-		slog.Error("cluster: idem pebble flush error",
+		defaultLogger(p.logger).Error("cluster: idem pebble flush error",
 			"shard_id", p.shardID,
 			"job_id", info.JobID,
 			"err", info.Err,
@@ -435,7 +437,7 @@ func (p *idemPebbleBackend) onWriteStallBegin(info pebble.WriteStallBeginInfo) {
 	p.writeStallTotal.Add(1)
 	mono, wall := p.clockTimes()
 	if shouldLog, consecutive, suppressed := p.writeStallLog.Fail(mono, wall, errors.New(info.Reason)); shouldLog {
-		slog.Warn("cluster: idem pebble write stall begin",
+		defaultLogger(p.logger).Warn("cluster: idem pebble write stall begin",
 			"shard_id", p.shardID,
 			"reason", info.Reason,
 			"active_stalls", active,
@@ -466,7 +468,7 @@ func (p *idemPebbleBackend) recordPersistErr(err error) {
 	p.lastPersistErrMsg.Store(&msg)
 	mono, wall := p.clockTimes()
 	if shouldLog, consecutive, suppressed := p.persistErrWarn.Fail(mono, wall, err); shouldLog {
-		slog.Warn("cluster: idem overlay persist failed",
+		defaultLogger(p.logger).Warn("cluster: idem overlay persist failed",
 			"shard_id", p.shardID,
 			"err", err,
 			"consecutive", consecutive,

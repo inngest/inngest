@@ -341,6 +341,27 @@ func TestObservabilityHardening_NodeStatusShardDebugAndFlushMetrics(t *testing.T
 	if st.DiskFreeBytes == 0 || st.DiskTotalBytes == 0 {
 		t.Fatalf("expected non-zero DiskFreeBytes/DiskTotalBytes, got free=%d total=%d", st.DiskFreeBytes, st.DiskTotalBytes)
 	}
+	if st.WALDiskFreeBytes == 0 || st.WALDiskTotalBytes == 0 {
+		t.Fatalf("expected non-zero WALDiskFreeBytes/WALDiskTotalBytes, got free=%d total=%d", st.WALDiskFreeBytes, st.WALDiskTotalBytes)
+	}
+	if st.DataDiskFreeBytes == 0 || st.DataDiskTotalBytes == 0 {
+		t.Fatalf("expected non-zero DataDiskFreeBytes/DataDiskTotalBytes, got free=%d total=%d", st.DataDiskFreeBytes, st.DataDiskTotalBytes)
+	}
+	if n1.WALHalted() {
+		t.Fatalf("expected healthy node WALHalted() == false")
+	}
+	if n1.DiskFull() {
+		t.Fatalf("expected healthy node DiskFull() == false")
+	}
+	for _, sid := range []uint32{runSID, idemSID, kvSID} {
+		rep := n1.Replica(sid)
+		if err := rep.UnhealthyError(); err != nil {
+			t.Fatalf("shard %d UnhealthyError() = %v, want nil", sid, err)
+		}
+		if rep.ApplyStalled() {
+			t.Fatalf("shard %d ApplyStalled() = true, want false", sid)
+		}
+	}
 	if st.ReplByteBudgetLimitBytes <= 0 {
 		t.Fatalf("NodeStatus.ReplByteBudgetLimitBytes = %d, want > 0", st.ReplByteBudgetLimitBytes)
 	}
@@ -401,11 +422,21 @@ func TestObservabilityHardening_NodeStatusShardDebugAndFlushMetrics(t *testing.T
 	// Flush metrics on live node and assert all new gauges & counters are exported.
 	n1.FlushMetrics(ctx, true)
 
-	if got, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", nil); !ok || got <= 0 {
-		t.Fatalf("inngest_statestore_disk_free_bytes = (%d, %v), want > 0", got, ok)
+	for _, vol := range []string{"wal", "data"} {
+		if got, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": vol}); !ok || got <= 0 {
+			t.Fatalf("inngest_statestore_disk_free_bytes{volume=%s} = (%d, %v), want > 0", vol, got, ok)
+		}
+		if got, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": vol}); !ok || got <= 0 {
+			t.Fatalf("inngest_statestore_disk_total_bytes{volume=%s} = (%d, %v), want > 0", vol, got, ok)
+		}
+		if got, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": vol}); !ok || got != 0 {
+			t.Fatalf("inngest_statestore_disk_full{volume=%s} = (%d, %v), want 0", vol, got, ok)
+		}
 	}
-	if got, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", nil); !ok || got <= 0 {
-		t.Fatalf("inngest_statestore_disk_total_bytes = (%d, %v), want > 0", got, ok)
+	for _, kind := range []string{"run", "idem", "kv", "queue"} {
+		if got, ok := clusterGaugeValue(t, "inngest_statestore_shards_apply_stalled", map[string]string{"shard_kind": kind}); !ok || got != 0 {
+			t.Fatalf("inngest_statestore_shards_apply_stalled{shard_kind=%s} = (%d, %v), want 0", kind, got, ok)
+		}
 	}
 	if got, ok := clusterGaugeValue(t, "inngest_statestore_repl_byte_budget_limit_bytes", nil); !ok || got <= 0 {
 		t.Fatalf("inngest_statestore_repl_byte_budget_limit_bytes = (%d, %v), want > 0", got, ok)
@@ -452,8 +483,6 @@ func TestObservabilityHardening_NodeStatusShardDebugAndFlushMetrics(t *testing.T
 	// Shutdown flush must zero live gauges cleanly.
 	n1.FlushMetrics(ctx, false)
 	for _, g := range []string{
-		"inngest_statestore_disk_free_bytes",
-		"inngest_statestore_disk_total_bytes",
 		"inngest_statestore_repl_byte_budget_limit_bytes",
 		"inngest_statestore_lease_min_remaining_ms",
 		"inngest_statestore_wal_halted",
@@ -461,6 +490,22 @@ func TestObservabilityHardening_NodeStatusShardDebugAndFlushMetrics(t *testing.T
 	} {
 		if got, ok := clusterGaugeValue(t, g, nil); !ok || got != 0 {
 			t.Fatalf("shutdown gauge %s = (%d, %v), want 0", g, got, ok)
+		}
+	}
+	for _, vol := range []string{"wal", "data"} {
+		for _, g := range []string{
+			"inngest_statestore_disk_free_bytes",
+			"inngest_statestore_disk_total_bytes",
+			"inngest_statestore_disk_full",
+		} {
+			if got, ok := clusterGaugeValue(t, g, map[string]string{"volume": vol}); !ok || got != 0 {
+				t.Fatalf("shutdown gauge %s{volume=%s} = (%d, %v), want 0", g, vol, got, ok)
+			}
+		}
+	}
+	for _, kind := range []string{"run", "idem", "kv", "queue"} {
+		if got, ok := clusterGaugeValue(t, "inngest_statestore_shards_apply_stalled", map[string]string{"shard_kind": kind}); !ok || got != 0 {
+			t.Fatalf("shutdown gauge inngest_statestore_shards_apply_stalled{shard_kind=%s} = (%d, %v), want 0", kind, got, ok)
 		}
 	}
 }
@@ -705,6 +750,10 @@ func TestObservabilityHardening_CatchupBackoffAndWarnRecovery(t *testing.T) {
 	backoffArmedMu.Unlock()
 	memTr.Register("n2", n2.HandleRPC)
 	defer func() { _ = n2.Close() }()
+	// start catchup after registration so n2 can receive batches from n1.
+	if err := n2.ReconcileTable(ctx, coord.Table()); err != nil {
+		t.Fatalf("n2.ReconcileTable: %v", err)
+	}
 
 	// Expected exponential backoff sequence under SimClock:
 	// 100ms, 200ms, 400ms, 800ms, 1600ms, 3200ms, 5000ms (capped at 5s!).
@@ -718,7 +767,6 @@ func TestObservabilityHardening_CatchupBackoffAndWarnRecovery(t *testing.T) {
 		5000 * time.Millisecond,
 	}
 
-	// Wait for attempt 1 (fires immediately on ReconcileTable inside NewNode).
 	waitAttempt := func(idx int) time.Duration {
 		t.Helper()
 		select {
@@ -732,25 +780,14 @@ func TestObservabilityHardening_CatchupBackoffAndWarnRecovery(t *testing.T) {
 
 	prevMono := waitAttempt(1)
 	for i, wantDelay := range expectedDelays {
-		// Wait until maybeStartCatchup has armed its sleepClock timer for attempt i+1.
-		// For attempt 1, the timer may have been armed before n2MS was assigned; wait for
-		// catchupAttempts >= i+1 and either the observed backoff or a brief settle.
-		var gotArmed time.Duration
+		// advancing the clock before the timer starts delays the next retry.
 		select {
-		case gotArmed = <-backoffCh:
-		case <-time.After(50 * time.Millisecond):
-			// Fallback if attempt 1 armed its timer during NewNode before n2MS was published.
-			deadlineWait := time.Now().Add(2 * time.Second)
-			for ms2.catchupAttempts.Load() < uint64(i+1) {
-				if time.Now().After(deadlineWait) {
-					t.Fatalf("timed out waiting for catchupAttempts >= %d", i+1)
-				}
-				time.Sleep(2 * time.Millisecond)
+		case gotArmed := <-backoffCh:
+			if gotArmed != wantDelay {
+				t.Fatalf("armed sleepClock backoff after attempt %d = %v, want %v", i+1, gotArmed, wantDelay)
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if gotArmed != 0 && gotArmed != wantDelay {
-			t.Fatalf("armed sleepClock backoff after attempt %d = %v, want %v", i+1, gotArmed, wantDelay)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for backoff timer after attempt %d", i+1)
 		}
 		// Advance clock just shy of wantDelay first and ensure no premature retry fires!
 		justShort := wantDelay - 10*time.Millisecond

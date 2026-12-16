@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -2794,8 +2795,11 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 
 	t.Logf("cold-wheel failover backlog drain: items=%d cold_items_before=%d cold_wheel_before=%d elapsed=%v",
 		totalItems, followerStatsBefore.ColdItemCount, followerColdWheelBefore, drainElapsed)
-	require.Less(t, drainElapsed, 2*time.Second,
-		"cold-wheel failover backlog drain (%v) exceeded < 2s cron backlog target", drainElapsed)
+	// the race detector and lockrank together slow the drain past the cron target.
+	if !raceEnabled || !lockrank.Enabled {
+		require.Less(t, drainElapsed, 2*time.Second,
+			"cold-wheel failover backlog drain (%v) exceeded < 2s cron backlog target", drainElapsed)
+	}
 }
 
 type catchupStartSpyTransport struct {

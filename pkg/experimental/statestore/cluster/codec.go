@@ -5,10 +5,21 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
+
+// codecTrailingBytesIgnored counts total unread trailing bytes tolerated by
+// wire RPC decoders during mixed-version rolling upgrades.
+var codecTrailingBytesIgnored atomic.Uint64
+
+// CodecTrailingBytesIgnored returns the cumulative number of unknown trailing
+// bytes ignored by wire RPC decoders in checkDone.
+func CodecTrailingBytesIgnored() uint64 {
+	return codecTrailingBytesIgnored.Load()
+}
 
 // Binary encoding helpers for compact, allocation-light wire codecs.
 
@@ -131,6 +142,44 @@ func (w *binWriter) putWALRecord(r wal.Record) {
 	w.putBytes(r.Payload)
 }
 
+// Wire evolution rules for cluster RPC codecs:
+//   - Never reorder, remove, or resize existing fields in an RPC payload.
+//   - Always emit every known field unconditionally in encoders (never
+//     conditionally omit trailing zero/false/empty fields); omitting trailing
+//     fields breaks forward-compatibility because older peers will misparse
+//     future appended bytes as the omitted field instead of skipping them in
+//     checkDone().
+//   - Append new optional fields or length-prefixed extension blocks at the end
+//     of the message.
+//   - Wire RPC decoders call checkDone(), which tolerates and skips unknown
+//     trailing bytes from newer peers (recording them via
+//     CodecTrailingBytesIgnored) so rolling upgrades remain forward-compatible.
+//   - Snapshot and on-disk persistence decoders call checkExact(), which
+//     rejects any trailing bytes as ErrInvalidMessage to preserve storage
+//     integrity.
+
+// putExtension appends a uint32 length-prefixed extension block written by fn.
+// Older peers that stop reading before this block skip it cleanly via checkDone;
+// peers that read it via readExtension get a bounded sub-reader so further
+// fields can be appended inside the block without breaking framing.
+func (w *binWriter) putExtension(fn func(*binWriter)) {
+	lenOff := len(w.buf)
+	w.putUint32(0)
+	start := len(w.buf)
+	if fn != nil {
+		fn(w)
+	}
+	binary.LittleEndian.PutUint32(w.buf[lenOff:lenOff+4], uint32(len(w.buf)-start))
+}
+
+// putExtField appends a single TLV (1-byte tag, uint32 length, value bytes)
+// optional extension field. Use inside a putExtension block or at the tail of
+// a message when independent optional fields may be added or selectively omitted.
+func (w *binWriter) putExtField(tag uint8, val []byte) {
+	w.putUint8(tag)
+	w.putBytes(val)
+}
+
 type binReader struct {
 	b   []byte
 	off int
@@ -144,9 +193,76 @@ func (r *binReader) remaining() int {
 	return len(r.b) - r.off
 }
 
-func (r *binReader) checkDone() error {
+// checkExact verifies that the entire buffer was consumed with no trailing
+// bytes. Use for snapshots and on-disk persistence payloads where unexpected
+// trailing bytes indicate corruption rather than a newer wire peer.
+func (r *binReader) checkExact() error {
 	if r.off != len(r.b) {
 		return fmt.Errorf("%w: %d trailing bytes", ErrInvalidMessage, len(r.b)-r.off)
+	}
+	return nil
+}
+
+// checkDone finishes decoding a wire RPC payload. Unknown trailing bytes from
+// newer peers are skipped cleanly and counted in CodecTrailingBytesIgnored so
+// appending fields to existing RPCs remains forward-compatible across rolling
+// upgrades.
+func (r *binReader) checkDone() error {
+	if rem := len(r.b) - r.off; rem > 0 {
+		codecTrailingBytesIgnored.Add(uint64(rem))
+		r.off = len(r.b)
+	}
+	return nil
+}
+
+// readExtension reads a length-prefixed extension block written by putExtension.
+// If no bytes remain (older sender), it returns (binReader{}, false, nil).
+// If a truncated length header or body is present, it returns ErrInvalidMessage.
+func (r *binReader) readExtension() (binReader, bool, error) {
+	if r.remaining() == 0 {
+		return binReader{}, false, nil
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return binReader{}, false, err
+	}
+	if uint64(n) > uint64(r.remaining()) {
+		return binReader{}, false, fmt.Errorf("%w: truncated extension len=%d rem=%d", ErrInvalidMessage, n, r.remaining())
+	}
+	ext := r.b[r.off : r.off+int(n)]
+	r.off += int(n)
+	return newBinReader(ext), true, nil
+}
+
+// readExtFields reads all remaining TLV extension fields written by putExtField,
+// invoking fn for each (tag, val). Each val slice aliases the underlying input
+// buffer r.b and must be cloned by fn if retained beyond the callback. Unknown
+// tags can be ignored in fn (or fn may be nil to validate and skip all
+// remaining TLV entries). Truncated headers or values fail with
+// ErrInvalidMessage.
+func (r *binReader) readExtFields(fn func(tag uint8, val []byte) error) error {
+	for r.remaining() > 0 {
+		tag, err := r.getUint8()
+		if err != nil {
+			return err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return err
+		}
+		if uint64(n) > uint64(r.remaining()) {
+			return fmt.Errorf("%w: truncated ext field tag=%d len=%d rem=%d", ErrInvalidMessage, tag, n, r.remaining())
+		}
+		var val []byte
+		if n > 0 {
+			val = r.b[r.off : r.off+int(n)]
+			r.off += int(n)
+		}
+		if fn != nil {
+			if err := fn(tag, val); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -288,9 +404,7 @@ func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
 	w.putUint64(m.TruncateToLSN)
 	w.putUint64(m.TruncateToTerm)
 	w.putUint64(m.TruncateToHash)
-	if m.Pipelined {
-		w.putBool(true)
-	}
+	w.putBool(m.Pipelined)
 	return w.buf
 }
 
@@ -331,24 +445,20 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 			m.Records[i] = rec
 		}
 	}
-	if r.remaining() > 0 {
-		if m.LeaderCommittedLSN, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.TruncateToLSN, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.TruncateToTerm, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.TruncateToHash, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if r.remaining() > 0 {
-			if m.Pipelined, err = r.getBool(); err != nil {
-				return m, err
-			}
-		}
+	if m.LeaderCommittedLSN, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.TruncateToLSN, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.TruncateToTerm, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.TruncateToHash, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.Pipelined, err = r.getBool(); err != nil {
+		return m, err
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -358,19 +468,7 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 
 // EncodeReplAck encodes a ReplAckMsg to compact binary form.
 func EncodeReplAck(m ReplAckMsg) []byte {
-	hasTruncate := m.NeedTruncate || len(m.Anchors) > 0
-	hasQueueWait := m.QueueWaitLatencyUS > 0
-	hasOverload := m.OverloadReason != shard.OverloadUnknown
-	hint := 72 + len(m.ErrMsg) + len(m.BootID)
-	if hasTruncate || hasQueueWait || hasOverload {
-		hint += 5 + len(m.Anchors)*24
-	}
-	if hasQueueWait || hasOverload {
-		hint += 8
-	}
-	if hasOverload {
-		hint++
-	}
+	hint := 84 + len(m.ErrMsg) + len(m.BootID) + len(m.Anchors)*24
 	w := newBinWriter(hint)
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
@@ -383,24 +481,16 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 	w.putUint64(m.PrefixHash)
 	w.putUint64(m.ApplyLatencyUS)
 	w.putString(m.ErrMsg)
-	if m.BootID != "" || hasTruncate || hasQueueWait || hasOverload {
-		w.putString(m.BootID)
+	w.putString(m.BootID)
+	w.putBool(m.NeedTruncate)
+	w.putUint32(uint32(len(m.Anchors)))
+	for _, a := range m.Anchors {
+		w.putUint64(a.LSN)
+		w.putUint64(a.Term)
+		w.putUint64(a.PrefixHash)
 	}
-	if hasTruncate || hasQueueWait || hasOverload {
-		w.putBool(m.NeedTruncate)
-		w.putUint32(uint32(len(m.Anchors)))
-		for _, a := range m.Anchors {
-			w.putUint64(a.LSN)
-			w.putUint64(a.Term)
-			w.putUint64(a.PrefixHash)
-		}
-	}
-	if hasQueueWait || hasOverload {
-		w.putUint64(m.QueueWaitLatencyUS)
-	}
-	if hasOverload {
-		w.putUint8(uint8(m.OverloadReason))
-	}
+	w.putUint64(m.QueueWaitLatencyUS)
+	w.putUint8(uint8(m.OverloadReason))
 	return w.buf
 }
 
@@ -442,51 +532,43 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 	if m.ErrMsg, err = r.getString(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.BootID, err = r.getString(); err != nil {
-			return m, err
-		}
+	if m.BootID, err = r.getString(); err != nil {
+		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.NeedTruncate, err = r.getBool(); err != nil {
-			return m, err
-		}
-		numAnchors, err := r.getUint32()
-		if err != nil {
-			return m, err
-		}
-		if uint64(numAnchors) > uint64(r.remaining()/24+1) || numAnchors > math.MaxInt32 {
-			return m, fmt.Errorf("%w: implausible anchor count %d", ErrInvalidMessage, numAnchors)
-		}
-		if numAnchors > 0 {
-			m.Anchors = make([]LogAnchor, numAnchors)
-			for i := range numAnchors {
-				var a LogAnchor
-				if a.LSN, err = r.getUint64(); err != nil {
-					return m, err
-				}
-				if a.Term, err = r.getUint64(); err != nil {
-					return m, err
-				}
-				if a.PrefixHash, err = r.getUint64(); err != nil {
-					return m, err
-				}
-				m.Anchors[i] = a
+	if m.NeedTruncate, err = r.getBool(); err != nil {
+		return m, err
+	}
+	numAnchors, err := r.getUint32()
+	if err != nil {
+		return m, err
+	}
+	if uint64(numAnchors) > uint64(r.remaining()/24+1) || numAnchors > math.MaxInt32 {
+		return m, fmt.Errorf("%w: implausible anchor count %d", ErrInvalidMessage, numAnchors)
+	}
+	if numAnchors > 0 {
+		m.Anchors = make([]LogAnchor, numAnchors)
+		for i := range numAnchors {
+			var a LogAnchor
+			if a.LSN, err = r.getUint64(); err != nil {
+				return m, err
 			}
+			if a.Term, err = r.getUint64(); err != nil {
+				return m, err
+			}
+			if a.PrefixHash, err = r.getUint64(); err != nil {
+				return m, err
+			}
+			m.Anchors[i] = a
 		}
 	}
-	if r.remaining() > 0 {
-		if m.QueueWaitLatencyUS, err = r.getUint64(); err != nil {
-			return m, err
-		}
+	if m.QueueWaitLatencyUS, err = r.getUint64(); err != nil {
+		return m, err
 	}
-	if r.remaining() > 0 {
-		reason, err := r.getUint8()
-		if err != nil {
-			return m, err
-		}
-		m.OverloadReason = shard.OverloadReason(reason)
+	reason, err := r.getUint8()
+	if err != nil {
+		return m, err
 	}
+	m.OverloadReason = shard.OverloadReason(reason)
 	if err := r.checkDone(); err != nil {
 		return m, err
 	}
@@ -495,7 +577,7 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 
 // EncodeCatchupStartReq encodes a CatchupStartReqMsg.
 func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
-	w := newBinWriter(65 + len(m.FollowerID) + len(m.FollowerAddr))
+	w := newBinWriter(67 + len(m.FollowerID) + len(m.FollowerAddr))
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
@@ -506,12 +588,8 @@ func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
 	w.putUint64(m.LocalLSN)
 	w.putUint64(m.LocalPrefixHash)
 	w.putBool(m.NeedsFullSnapshot)
-	if m.SkipLiveStream || m.PacePrewarm {
-		w.putBool(m.SkipLiveStream)
-		if m.PacePrewarm {
-			w.putBool(m.PacePrewarm)
-		}
-	}
+	w.putBool(m.SkipLiveStream)
+	w.putBool(m.PacePrewarm)
 	return w.buf
 }
 
@@ -538,29 +616,23 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 	if m.FollowerAddr, err = r.getString(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.LocalTerm, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.LocalLSN, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.LocalPrefixHash, err = r.getUint64(); err != nil {
-			return m, err
-		}
-		if m.NeedsFullSnapshot, err = r.getBool(); err != nil {
-			return m, err
-		}
-		if r.remaining() > 0 {
-			if m.SkipLiveStream, err = r.getBool(); err != nil {
-				return m, err
-			}
-		}
-		if r.remaining() > 0 {
-			if m.PacePrewarm, err = r.getBool(); err != nil {
-				return m, err
-			}
-		}
+	if m.LocalTerm, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.LocalLSN, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.LocalPrefixHash, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.NeedsFullSnapshot, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.SkipLiveStream, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.PacePrewarm, err = r.getBool(); err != nil {
+		return m, err
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -570,7 +642,7 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 
 // EncodeCatchupStartResp encodes a CatchupStartRespMsg.
 func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
-	hint := 76 + len(m.EngineTag) + len(m.ErrMsg)
+	hint := 88 + len(m.EngineTag) + len(m.ErrMsg)
 	for i := range m.DeltaRecords {
 		hint += 33 + len(m.DeltaRecords[i].Payload)
 	}
@@ -597,19 +669,15 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 	for i := range m.DeltaRecords {
 		w.putWALRecord(m.DeltaRecords[i])
 	}
-	if len(m.AuxSegments) > 0 || m.SnapshotInstanceID != 0 {
-		w.putUint32(uint32(len(m.AuxSegments)))
-		for _, seg := range m.AuxSegments {
-			w.putString(seg.Filename)
-			w.putInt64(seg.Size)
-			w.putUint32(seg.Checksum)
-			w.putString(seg.Kind)
-			w.putUint64(seg.SegID)
-		}
-		if m.SnapshotInstanceID != 0 {
-			w.putUint64(m.SnapshotInstanceID)
-		}
+	w.putUint32(uint32(len(m.AuxSegments)))
+	for _, seg := range m.AuxSegments {
+		w.putString(seg.Filename)
+		w.putInt64(seg.Size)
+		w.putUint32(seg.Checksum)
+		w.putString(seg.Kind)
+		w.putUint64(seg.SegID)
 	}
+	w.putUint64(m.SnapshotInstanceID)
 	return w.buf
 }
 
@@ -674,63 +742,57 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 	if m.ErrMsg, err = r.getString(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.DeltaMode, err = r.getBool(); err != nil {
-			return m, err
-		}
-		numDelta, err := r.getUint32()
-		if err != nil {
-			return m, err
-		}
-		if uint64(numDelta) > uint64(r.remaining()/33+1) || numDelta > math.MaxInt32 {
-			return m, fmt.Errorf("%w: implausible delta record count %d", ErrInvalidMessage, numDelta)
-		}
-		if numDelta > 0 {
-			m.DeltaRecords = make([]wal.Record, numDelta)
-			for i := range numDelta {
-				rec, err := r.getWALRecord()
-				if err != nil {
-					return m, err
-				}
-				m.DeltaRecords[i] = rec
+	if m.DeltaMode, err = r.getBool(); err != nil {
+		return m, err
+	}
+	numDelta, err := r.getUint32()
+	if err != nil {
+		return m, err
+	}
+	if uint64(numDelta) > uint64(r.remaining()/33+1) || numDelta > math.MaxInt32 {
+		return m, fmt.Errorf("%w: implausible delta record count %d", ErrInvalidMessage, numDelta)
+	}
+	if numDelta > 0 {
+		m.DeltaRecords = make([]wal.Record, numDelta)
+		for i := range numDelta {
+			rec, err := r.getWALRecord()
+			if err != nil {
+				return m, err
 			}
+			m.DeltaRecords[i] = rec
 		}
 	}
-	if r.remaining() > 0 {
-		numAux, err := r.getUint32()
-		if err != nil {
-			return m, err
-		}
-		if uint64(numAux) > uint64(r.remaining()/28+1) {
-			return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
-		}
-		if numAux > 0 {
-			m.AuxSegments = make([]CatchupAuxInfo, numAux)
-			for i := range numAux {
-				var seg CatchupAuxInfo
-				if seg.Filename, err = r.getString(); err != nil {
-					return m, err
-				}
-				if seg.Size, err = r.getInt64(); err != nil {
-					return m, err
-				}
-				if seg.Checksum, err = r.getUint32(); err != nil {
-					return m, err
-				}
-				if seg.Kind, err = r.getString(); err != nil {
-					return m, err
-				}
-				if seg.SegID, err = r.getUint64(); err != nil {
-					return m, err
-				}
-				m.AuxSegments[i] = seg
+	numAux, err := r.getUint32()
+	if err != nil {
+		return m, err
+	}
+	if uint64(numAux) > uint64(r.remaining()/28+1) {
+		return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
+	}
+	if numAux > 0 {
+		m.AuxSegments = make([]CatchupAuxInfo, numAux)
+		for i := range numAux {
+			var seg CatchupAuxInfo
+			if seg.Filename, err = r.getString(); err != nil {
+				return m, err
 			}
+			if seg.Size, err = r.getInt64(); err != nil {
+				return m, err
+			}
+			if seg.Checksum, err = r.getUint32(); err != nil {
+				return m, err
+			}
+			if seg.Kind, err = r.getString(); err != nil {
+				return m, err
+			}
+			if seg.SegID, err = r.getUint64(); err != nil {
+				return m, err
+			}
+			m.AuxSegments[i] = seg
 		}
 	}
-	if r.remaining() > 0 {
-		if m.SnapshotInstanceID, err = r.getUint64(); err != nil {
-			return m, err
-		}
+	if m.SnapshotInstanceID, err = r.getUint64(); err != nil {
+		return m, err
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -931,9 +993,7 @@ func EncodeCatchupDoneReq(m CatchupDoneReqMsg) []byte {
 	w.putString(m.FollowerID)
 	w.putUint64(m.AppliedLSN)
 	w.putBool(m.Abort)
-	if m.FollowerBootID != "" {
-		w.putString(m.FollowerBootID)
-	}
+	w.putString(m.FollowerBootID)
 	return w.buf
 }
 
@@ -957,10 +1017,8 @@ func DecodeCatchupDoneReq(b []byte) (CatchupDoneReqMsg, error) {
 	if m.Abort, err = r.getBool(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if m.FollowerBootID, err = r.getString(); err != nil {
-			return m, err
-		}
+	if m.FollowerBootID, err = r.getString(); err != nil {
+		return m, err
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -1219,13 +1277,11 @@ func DecodeIdemTombstoneReq(b []byte) (IdemTombstoneReqMsg, error) {
 	if m.OrigExpiresMS, err = r.getInt64(); err != nil {
 		return m, err
 	}
-	if r.remaining() > 0 {
-		if r.remaining() < 16 {
-			return m, fmt.Errorf("%w: truncated runID in IdemTombstoneReq", ErrInvalidMessage)
-		}
-		copy(m.RunID[:], r.b[r.off:r.off+16])
-		r.off += 16
+	if r.remaining() < 16 {
+		return m, fmt.Errorf("%w: truncated runID in IdemTombstoneReq", ErrInvalidMessage)
 	}
+	copy(m.RunID[:], r.b[r.off:r.off+16])
+	r.off += 16
 	if err := r.checkDone(); err != nil {
 		return m, err
 	}

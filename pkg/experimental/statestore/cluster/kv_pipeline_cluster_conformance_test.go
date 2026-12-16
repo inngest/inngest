@@ -786,6 +786,14 @@ func requireKVPipelineRejectedDynamic(t *testing.T, everystateBin, name string, 
 	t.Logf("mutated cluster trace %s rejected at line %d: %s", name, verdict.Line, verdict.Message)
 }
 
+// kvReadyForReclaim checks both applied LSNs.  the engine advances before
+// the apply trace returns.  reclaim uses the runtime LSN, which advances
+// after the trace returns.
+func kvReadyForReclaim(kv *KVShard, target uint64) bool {
+	return kv != nil && kv.CommittedLSN() >= target && kv.AppliedLSN() >= target &&
+		kv.EngineAppliedLSN() >= target && !kv.HasPendingApply()
+}
+
 // TestKVPipelineClusterEverystateConform drives production-shaped 3-node
 // simulated clusters (both real Pebble on crashable MemFS and MemEngine, with
 // live Node.kvCommitPersistLoop, KVShard.runApplyWorker, and Controller),
@@ -889,7 +897,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 							return false
 						}
 						kv := n.KVShard(kvSID)
-						if kv == nil || kv.CommittedLSN() < wantLSN || kv.EngineAppliedLSN() < wantLSN || kv.HasPendingApply() {
+						if !kvReadyForReclaim(kv, wantLSN) {
 							return false
 						}
 					}
@@ -1201,7 +1209,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 				simClk.Advance(10 * time.Millisecond)
 				for _, nid := range sc.nodeOrder {
 					kv := sc.node(nid).KVShard(kvSID)
-					if kv == nil || kv.CommittedLSN() < 4 || kv.EngineAppliedLSN() < 4 || kv.HasPendingApply() {
+					if !kvReadyForReclaim(kv, 4) {
 						return false
 					}
 				}
@@ -1339,7 +1347,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 			kvClusterWaitUntil(t, 10*time.Second, "LSN 5 applied on primary", func() bool {
 				simClk.Advance(10 * time.Millisecond)
 				kv := sc.node(p0).KVShard(kvSID)
-				return kv != nil && kv.EngineAppliedLSN() >= 5 && !kv.HasPendingApply()
+				return kvReadyForReclaim(kv, 5)
 			})
 			_, err = sc.node(p0).ReclaimSharedWAL()
 			require.NoError(t, err)
@@ -1503,7 +1511,7 @@ func runKVClusterConformChaosSeed(t *testing.T, everystateBin string, seed uint6
 					return false
 				}
 				kv := n.KVShard(kvSID)
-				if kv == nil || kv.IsFenced() || kv.CommittedLSN() < target || kv.EngineAppliedLSN() < target || kv.HasPendingApply() {
+				if !kvReadyForReclaim(kv, target) || kv.IsFenced() {
 					return false
 				}
 			}

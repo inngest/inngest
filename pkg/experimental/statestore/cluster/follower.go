@@ -87,6 +87,7 @@ type Follower struct {
 	store   followerStore
 
 	mu            sync.Mutex
+	logger        *slog.Logger
 	shardKind     ShardKind
 	wal           *wal.WAL
 	warnDiv       storemetrics.WarnLimiter
@@ -222,6 +223,14 @@ func (f *Follower) SetShardKind(kind ShardKind) {
 	f.mu.Unlock()
 }
 
+// SetLogger injects a *slog.Logger for follower logs (nil falls back to
+// slog.Default()).
+func (f *Follower) SetLogger(l *slog.Logger) {
+	f.mu.Lock()
+	f.logger = l
+	f.mu.Unlock()
+}
+
 func (f *Follower) shardKindLabelLocked() string {
 	return shardKindNames[shardKindIndex(f.shardKind)]
 }
@@ -239,7 +248,7 @@ func (f *Follower) recordDivergenceLocked(ctx context.Context, reason string, de
 		},
 	})
 	if shouldLog, consec, suppressed := f.warnDiv.Fail(f.clock.MonoNow(), f.clock.Now(), errors.New(detail)); shouldLog {
-		slog.Warn("follower: replication divergence detected",
+		defaultLogger(f.logger).Warn("follower: replication divergence detected",
 			"shard_id", f.shardID,
 			"shard_kind", kind,
 			"reason", reason,
@@ -268,7 +277,7 @@ func (f *Follower) recordApplyDivergedLocked(ctx context.Context, stage string, 
 			"reason":     "apply_diverged",
 		},
 	})
-	slog.Error("follower: fatal apply divergence latched; full catchup required",
+	defaultLogger(f.logger).Error("follower: fatal apply divergence latched; full catchup required",
 		"shard_id", f.shardID,
 		"shard_kind", kind,
 		"stage", stage,

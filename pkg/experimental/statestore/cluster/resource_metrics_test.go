@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -178,11 +179,15 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 	baseDiskFullRej, _ := clusterMetricValue(t, "inngest_statestore_write_admission_rejected_total", map[string]string{"reason": "disk_full"})
 	baseWALPendingRej, _ := clusterMetricValue(t, "inngest_statestore_write_admission_rejected_total", map[string]string{"reason": "wal_pending"})
 
-	// Verify initial disk_full == 0 (start of 0 -> 1 -> 0 transition), wal_pending_bytes > 0,
+	// Verify initial disk_full == 0 for both volumes (start of 0 -> 1 -> 0 transition), wal_pending_bytes > 0,
 	// exact non-zero window-1 fsync gauges, and arena_over_limit_bytes for run & queue.
-	gotDiskFullInit, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", nil)
-	require.True(t, ok)
-	require.Equal(t, int64(0), gotDiskFullInit)
+	for _, vol := range []string{"wal", "data"} {
+		gotDiskFullInit, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": vol})
+		require.True(t, ok, "expected inngest_statestore_disk_full{volume=%s}", vol)
+		require.Equal(t, int64(0), gotDiskFullInit, "volume=%s", vol)
+	}
+	require.False(t, n.DiskFull())
+	require.False(t, n.WALHalted())
 
 	gotPendingInit, ok := clusterGaugeValue(t, "inngest_statestore_wal_pending_bytes", nil)
 	require.True(t, ok)
@@ -217,6 +222,9 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 
 	stFull := n.Status()
 	require.True(t, stFull.DiskFull, "Node.Status().DiskFull must reflect tripped disk-full latch")
+	require.True(t, stFull.WALDiskFull, "Node.Status().WALDiskFull must reflect tripped WAL volume")
+	require.False(t, stFull.DataDiskFull, "Node.Status().DataDiskFull must remain false when only WAL tripped")
+	require.True(t, n.DiskFull(), "Node.DiskFull() must reflect tripped disk-full latch")
 
 	n.FlushMetrics(ctx, true)
 
@@ -232,9 +240,12 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(0), gotFsyncMaxIdle, "wal_fsync_max_us must drop to 0 on an idle reporting window (not lifetime peak)")
 
-	gotDiskFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", nil)
+	gotDiskFullWAL, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "wal"})
 	require.True(t, ok)
-	require.Equal(t, int64(1), gotDiskFull)
+	require.Equal(t, int64(1), gotDiskFullWAL)
+	gotDiskFullData, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "data"})
+	require.True(t, ok)
+	require.Equal(t, int64(0), gotDiskFullData)
 
 	gotBWLimit, ok := clusterGaugeValue(t, "inngest_statestore_catchup_bandwidth_limit_bytes_per_sec", nil)
 	require.True(t, ok)
@@ -264,9 +275,10 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 	n.catchupLimiter.SetRate(updatedBWLimit)
 
 	require.False(t, n.Status().DiskFull)
+	require.False(t, n.DiskFull())
 	n.FlushMetrics(ctx, true)
 
-	gotDiskFullAfter, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", nil)
+	gotDiskFullAfter, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "wal"})
 	require.True(t, ok)
 	require.Equal(t, int64(0), gotDiskFullAfter)
 
@@ -307,12 +319,22 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 		"inngest_statestore_wal_pending_bytes",
 		"inngest_statestore_wal_fsync_last_us",
 		"inngest_statestore_wal_fsync_max_us",
-		"inngest_statestore_disk_full",
 		"inngest_statestore_catchup_bandwidth_limit_bytes_per_sec",
 	} {
 		v, ok := clusterGaugeValue(t, name, nil)
 		require.True(t, ok, "expected gauge %s to be emitted on shutdown flush", name)
 		require.Equal(t, int64(0), v, "expected gauge %s == 0 on shutdown flush", name)
+	}
+	for _, vol := range []string{"wal", "data"} {
+		for _, name := range []string{
+			"inngest_statestore_disk_free_bytes",
+			"inngest_statestore_disk_total_bytes",
+			"inngest_statestore_disk_full",
+		} {
+			v, ok := clusterGaugeValue(t, name, map[string]string{"volume": vol})
+			require.True(t, ok, "expected %s{volume=%s} on shutdown flush", name, vol)
+			require.Equal(t, int64(0), v, "expected %s{volume=%s} == 0 on shutdown flush", name, vol)
+		}
 	}
 	for _, kind := range []string{"run", "queue"} {
 		v, ok := clusterGaugeValue(t, "inngest_statestore_arena_over_limit_bytes", map[string]string{"kind": kind})
@@ -871,19 +893,24 @@ func TestDiskSpaceConsistencyBetweenStatusAndMetrics(t *testing.T) {
 	t.Cleanup(func() { _ = n.Close() })
 
 	// Before WAL disk-space snapshot is populated (total == 0), both Status()
-	// and FlushMetrics() fall back to DataDir's filesystem stats.
+	// and FlushMetrics() fall back to DataDir's filesystem stats for the data volume.
 	stFallback := n.Status()
 	require.Greater(t, stFallback.DiskTotalBytes, uint64(0))
+	require.Greater(t, stFallback.DataDiskTotalBytes, uint64(0))
+	require.Equal(t, uint64(0), stFallback.WALDiskTotalBytes)
 	require.False(t, stFallback.DiskFull)
 
 	n.FlushMetrics(ctx, true)
-	gotTotalFallback, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", nil)
+	gotTotalFallback, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "data"})
 	require.True(t, ok)
 	require.Greater(t, gotTotalFallback, int64(0))
+	gotWALTotalInit, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "wal"})
+	require.True(t, ok)
+	require.Equal(t, int64(0), gotWALTotalInit)
 
 	// Simulate a split WAL volume that is 95% full (5 MiB free / 100 MiB total),
-	// distinct from DataDir's host filesystem. Both Status() and FlushMetrics()
-	// must report the WAL coordinator's snapshot consistently with disk_full=1.
+	// distinct from DataDir's host filesystem. Status() reports combined + per-volume
+	// snapshots, and FlushMetrics() reports volume="wal" tripped while volume="data" stays healthy.
 	const (
 		walFree  uint64 = 5 << 20
 		walTotal uint64 = 100 << 20
@@ -894,24 +921,33 @@ func TestDiskSpaceConsistencyBetweenStatusAndMetrics(t *testing.T) {
 	require.True(t, st.DiskFull)
 	require.Equal(t, walFree, st.DiskFreeBytes)
 	require.Equal(t, walTotal, st.DiskTotalBytes)
+	require.Equal(t, walFree, st.WALDiskFreeBytes)
+	require.Equal(t, walTotal, st.WALDiskTotalBytes)
+	require.True(t, st.WALDiskFull)
+	require.False(t, st.DataDiskFull)
+	require.Greater(t, st.DataDiskTotalBytes, uint64(0))
 
 	n.FlushMetrics(ctx, true)
-	gotFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", nil)
+	gotFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "wal"})
 	require.True(t, ok)
 	require.Equal(t, int64(walFree), gotFree)
 
-	gotTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", nil)
+	gotTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "wal"})
 	require.True(t, ok)
 	require.Equal(t, int64(walTotal), gotTotal)
 
-	gotDiskFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", nil)
+	gotDiskFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "wal"})
 	require.True(t, ok)
 	require.Equal(t, int64(1), gotDiskFull)
 
+	gotDataDiskFullInit, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "data"})
+	require.True(t, ok)
+	require.Equal(t, int64(0), gotDataDiskFullInit)
+
 	// Now recover the WAL volume (90 MiB free / 100 MiB total) while tripping
 	// the separate DataDir volume (10 MiB free / 200 MiB total -> 95% used).
-	// Both Status() and FlushMetrics() must surface the more-constrained DataDir
-	// snapshot and disk_full=1 consistently.
+	// Status() surfaces the more-constrained DataDir in combined fields plus both
+	// independent per-volume snapshots, and FlushMetrics() emits each volume independently.
 	const (
 		dataFree  uint64 = 10 << 20
 		dataTotal uint64 = 200 << 20
@@ -923,19 +959,220 @@ func TestDiskSpaceConsistencyBetweenStatusAndMetrics(t *testing.T) {
 	require.True(t, stData.DiskFull)
 	require.Equal(t, dataFree, stData.DiskFreeBytes)
 	require.Equal(t, dataTotal, stData.DiskTotalBytes)
+	require.Equal(t, uint64(90<<20), stData.WALDiskFreeBytes)
+	require.Equal(t, uint64(100<<20), stData.WALDiskTotalBytes)
+	require.False(t, stData.WALDiskFull)
+	require.Equal(t, dataFree, stData.DataDiskFreeBytes)
+	require.Equal(t, dataTotal, stData.DataDiskTotalBytes)
+	require.True(t, stData.DataDiskFull)
 
 	n.FlushMetrics(ctx, true)
-	gotDataFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", nil)
+	gotWALFreeRec, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "wal"})
+	require.True(t, ok)
+	require.Equal(t, int64(90<<20), gotWALFreeRec)
+	gotWALFullRec, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "wal"})
+	require.True(t, ok)
+	require.Equal(t, int64(0), gotWALFullRec)
+
+	gotDataFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "data"})
 	require.True(t, ok)
 	require.Equal(t, int64(dataFree), gotDataFree)
 
-	gotDataTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", nil)
+	gotDataTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "data"})
 	require.True(t, ok)
 	require.Equal(t, int64(dataTotal), gotDataTotal)
 
-	gotDataDiskFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", nil)
+	gotDataDiskFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "data"})
 	require.True(t, ok)
 	require.Equal(t, int64(1), gotDataDiskFull)
+}
+
+func TestDiskSpaceIndependentWALSubdirProbing(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_004_500, 0))
+
+	t.Run("refreshDiskSpace probes DataDir independently when WALDir is unset", func(t *testing.T) {
+		dataDir := t.TempDir()
+		n, err := NewNode(NodeConfig{
+			NodeID:            "n-split-mount-refresh",
+			Addr:              "n-split-mount-refresh:9000",
+			DataDir:           dataDir,
+			Clock:             clk,
+			DiskRejectUsedPct: 90,
+			KeyTTL:            time.Hour,
+			ClaimTTL:          time.Hour,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		// Simulate <DataDir> being on a nearly full mount (95% used) while
+		// <DataDir>/wal is on a separate healthy mount (backed by OSFileStore).
+		const (
+			dataFree  uint64 = 5 << 20
+			dataTotal uint64 = 100 << 20
+		)
+		var probedPaths []string
+		n.diskSpaceProbe = func(dir string) (uint64, uint64) {
+			probedPaths = append(probedPaths, dir)
+			if dir == dataDir {
+				return dataFree, dataTotal
+			}
+			return 0, 0
+		}
+
+		n.refreshDiskSpace()
+		require.Contains(t, probedPaths, dataDir, "refreshDiskSpace must probe DataDir instead of copying <DataDir>/wal stats")
+
+		st := n.Status()
+		require.True(t, st.DiskFull)
+		require.True(t, st.DataDiskFull)
+		require.False(t, st.WALDiskFull)
+		require.Equal(t, dataFree, st.DataDiskFreeBytes)
+		require.Equal(t, dataTotal, st.DataDiskTotalBytes)
+		require.Greater(t, st.WALDiskTotalBytes, uint64(0))
+		require.NotEqual(t, dataTotal, st.WALDiskTotalBytes)
+
+		n.FlushMetrics(ctx, true)
+		gotDataFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataFree), gotDataFree)
+		gotDataTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataTotal), gotDataTotal)
+		gotDataFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(1), gotDataFull)
+		gotWALFull, ok := clusterGaugeValue(t, "inngest_statestore_disk_full", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(0), gotWALFull)
+	})
+
+	t.Run("Status and FlushMetrics fallback probe DataDir/wal independently", func(t *testing.T) {
+		dataDir := t.TempDir()
+		walSubdir := filepath.Join(dataDir, "wal")
+
+		// Disk admission disabled -> walCoord has no cached disk snapshot (!walDiskKnown && !dataDiskKnown).
+		n, err := NewNode(NodeConfig{
+			NodeID:   "n-split-mount-fallback",
+			Addr:     "n-split-mount-fallback:9000",
+			DataDir:  dataDir,
+			Clock:    clk,
+			KeyTTL:   time.Hour,
+			ClaimTTL: time.Hour,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		const (
+			walFree   uint64 = 11 << 20
+			walTotal  uint64 = 50 << 20
+			dataFree  uint64 = 70 << 20
+			dataTotal uint64 = 200 << 20
+		)
+		walSubdirOK := true
+		n.diskSpaceProbe = func(dir string) (uint64, uint64) {
+			switch dir {
+			case walSubdir:
+				if walSubdirOK {
+					return walFree, walTotal
+				}
+				return 0, 0
+			case dataDir:
+				return dataFree, dataTotal
+			default:
+				return 0, 0
+			}
+		}
+
+		// When <DataDir>/wal probe succeeds, WAL and Data report independent values.
+		st := n.Status()
+		require.Equal(t, walFree, st.WALDiskFreeBytes)
+		require.Equal(t, walTotal, st.WALDiskTotalBytes)
+		require.Equal(t, dataFree, st.DataDiskFreeBytes)
+		require.Equal(t, dataTotal, st.DataDiskTotalBytes)
+
+		n.FlushMetrics(ctx, true)
+		gotWALFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(walFree), gotWALFree)
+		gotWALTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(walTotal), gotWALTotal)
+		gotDataFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataFree), gotDataFree)
+		gotDataTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataTotal), gotDataTotal)
+
+		// When <DataDir>/wal returns total == 0, WAL falls back to DataDir.
+		walSubdirOK = false
+		stFallback := n.Status()
+		require.Equal(t, dataFree, stFallback.WALDiskFreeBytes)
+		require.Equal(t, dataTotal, stFallback.WALDiskTotalBytes)
+
+		n.FlushMetrics(ctx, true)
+		gotWALFallbackFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataFree), gotWALFallbackFree)
+		gotWALFallbackTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataTotal), gotWALFallbackTotal)
+	})
+
+	t.Run("Status and FlushMetrics fallback probe explicit WALDir", func(t *testing.T) {
+		dataDir := t.TempDir()
+		walDir := t.TempDir()
+
+		n, err := NewNode(NodeConfig{
+			NodeID:   "n-explicit-waldir-fallback",
+			Addr:     "n-explicit-waldir-fallback:9000",
+			DataDir:  dataDir,
+			WALDir:   walDir,
+			Clock:    clk,
+			KeyTTL:   time.Hour,
+			ClaimTTL: time.Hour,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		const (
+			walFree   uint64 = 15 << 20
+			walTotal  uint64 = 60 << 20
+			dataFree  uint64 = 80 << 20
+			dataTotal uint64 = 240 << 20
+		)
+		n.diskSpaceProbe = func(dir string) (uint64, uint64) {
+			switch dir {
+			case walDir:
+				return walFree, walTotal
+			case dataDir:
+				return dataFree, dataTotal
+			default:
+				return 0, 0
+			}
+		}
+
+		st := n.Status()
+		require.Equal(t, walFree, st.WALDiskFreeBytes)
+		require.Equal(t, walTotal, st.WALDiskTotalBytes)
+		require.Equal(t, dataFree, st.DataDiskFreeBytes)
+		require.Equal(t, dataTotal, st.DataDiskTotalBytes)
+
+		n.FlushMetrics(ctx, true)
+		gotWALFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(walFree), gotWALFree)
+		gotWALTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "wal"})
+		require.True(t, ok)
+		require.Equal(t, int64(walTotal), gotWALTotal)
+		gotDataFree, ok := clusterGaugeValue(t, "inngest_statestore_disk_free_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataFree), gotDataFree)
+		gotDataTotal, ok := clusterGaugeValue(t, "inngest_statestore_disk_total_bytes", map[string]string{"volume": "data"})
+		require.True(t, ok)
+		require.Equal(t, int64(dataTotal), gotDataTotal)
+	})
 }
 
 func TestMetricsCatchupTXEqualsRXDeltaAndSnapshotLive(t *testing.T) {

@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -348,6 +349,10 @@ type NodeConfig struct {
 	// Top-K trackers (errors are always recorded 1-in-1). Values <= 0 default
 	// to 16; set to 1 to record every operation without sampling.
 	TopKSampleRate int64
+
+	// Logger receives structured operational logs for this node, its shared WAL,
+	// and all mounted shard replicas/engines. Defaults to slog.Default().
+	Logger *slog.Logger
 
 	TraceSink func(TraceEvent)
 }
@@ -696,6 +701,13 @@ type cachedShardLease struct {
 	leaseTTL time.Duration
 }
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
 // Node is a storage node server that manages a shared per-node WAL, mounts
 // local run and idempotency shard replicas according to the routing Table,
 // renews monotonic leases with the Coordinator, and serves replication, client,
@@ -703,6 +715,7 @@ type cachedShardLease struct {
 type Node struct {
 	cfg            NodeConfig
 	clock          sys.Clock
+	logger         *slog.Logger
 	coord          Coordinator
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
@@ -794,6 +807,7 @@ type Node struct {
 	adminDebugHandler         atomic.Pointer[Handler]
 	metrics                   nodeMetrics
 	lastPerShardRunArenaBytes atomic.Int64
+	diskSpaceProbe            func(dir string) (freeBytes, totalBytes uint64)
 
 	bgWG sync.WaitGroup
 }
@@ -884,6 +898,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		walOpts := []wal.Option{
 			wal.WithPerShardLSN(true),
 			wal.WithClock(cfg.Clock),
+			wal.WithLogger(cfg.Logger),
 			wal.WithLZ4(!cfg.DisableLZ4WAL),
 		}
 		if cfg.WALSegmentBytes > 0 {
@@ -925,6 +940,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	n := &Node{
 		cfg:                  cfg,
 		clock:                cfg.Clock,
+		logger:               cfg.Logger,
 		coord:                cfg.Coordinator,
 		transport:            cfg.Transport,
 		walCoord:             walCoord,
@@ -983,6 +999,10 @@ func (n *Node) SetAdminDebugHandler(fn Handler) {
 		return
 	}
 	n.adminDebugHandler.Store(&fn)
+}
+
+func (n *Node) log() *slog.Logger {
+	return defaultLogger(n.logger)
 }
 
 // WALCoordinator returns the node's shared WAL coordinator.
@@ -1144,10 +1164,49 @@ func (n *Node) Start(ctx context.Context) error {
 	return nil
 }
 
-// refreshDiskSpace probes the shared WAL filesystem and, when DataDir may
-// reside on a separate volume (or a test probe hook is injected), also probes
-// DataDir so NodeWALCoordinator tracks the most-constrained volume across both
-// mounts.
+// WALHalted reports whether the node's shared WAL has halted due to a fatal
+// durability I/O error. Lock-free.
+func (n *Node) WALHalted() bool {
+	return n != nil && n.walCoord != nil && n.walCoord.WAL() != nil && n.walCoord.WAL().Halted()
+}
+
+// DiskFull reports whether the node's disk-full admission latch is tripped on
+// either the WAL or data volume. Lock-free.
+func (n *Node) DiskFull() bool {
+	return n != nil && n.walCoord != nil && n.walCoord.DiskFull()
+}
+
+func (n *Node) probeDiskSpaceForPath(dir string) (freeBytes, totalBytes uint64) {
+	if n != nil && n.diskSpaceProbe != nil {
+		return n.diskSpaceProbe(dir)
+	}
+	return diskSpaceForPath(dir)
+}
+
+// walDiskSpaceFallback probes the WAL directory's filesystem when the WAL
+// coordinator has no cached disk-space snapshot yet. When WALDir is unset and
+// DataDir is set, it probes filepath.Join(DataDir, "wal") first because that
+// subdirectory may be a dedicated mount, falling back to DataDir only if that
+// probe returns total == 0.
+func (n *Node) walDiskSpaceFallback() (freeBytes, totalBytes uint64) {
+	if n == nil || n.cfg.WALFS != nil {
+		return 0, 0
+	}
+	if n.cfg.WALDir != "" {
+		return n.probeDiskSpaceForPath(n.cfg.WALDir)
+	}
+	if n.cfg.DataDir != "" {
+		if free, total := n.probeDiskSpaceForPath(filepath.Join(n.cfg.DataDir, "wal")); total > 0 {
+			return free, total
+		}
+		return n.probeDiskSpaceForPath(n.cfg.DataDir)
+	}
+	return 0, 0
+}
+
+// refreshDiskSpace probes the shared WAL filesystem and always updates the data
+// volume when DataDir is configured so NodeWALCoordinator tracks both volumes
+// independently (including when <DataDir>/wal is a separate mount with WALDir unset).
 func (n *Node) refreshDiskSpace() {
 	if n.walCoord == nil {
 		return
@@ -1159,8 +1218,8 @@ func (n *Node) refreshDiskSpace() {
 		}
 		return
 	}
-	if n.cfg.DataDir != "" && (n.cfg.WALDir != "" || n.cfg.WALFS != nil) {
-		if free, total := diskSpaceForPath(n.cfg.DataDir); total > 0 {
+	if n.cfg.DataDir != "" {
+		if free, total := n.probeDiskSpaceForPath(n.cfg.DataDir); total > 0 {
 			n.walCoord.UpdateDataDiskSpace(free, total)
 		}
 	}
@@ -1215,6 +1274,20 @@ func (n *Node) diskProbeLoop(ctx context.Context) {
 	}
 }
 
+// BootID returns this node incarnation's unique boot identifier.
+func (n *Node) BootID() string {
+	if n == nil {
+		return ""
+	}
+	return n.cfg.BootID
+}
+
+// ProposeForward proposes cmd to the local coordinator leader, or forwards it
+// over RPC to the current coordinator leader when this node is not leader.
+func (n *Node) ProposeForward(ctx context.Context, cmd Command) (*Table, error) {
+	return n.proposeForward(ctx, cmd)
+}
+
 func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) {
 	if n.coord == nil {
 		return nil, ErrNotLeader
@@ -1231,7 +1304,7 @@ func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) 
 			// leader that does not answer must not stop every table change on
 			// this node until the TCP read timeout.
 			callCtx, cancelCall := withClockTimeout(ctx, n.clock, n.currentTable().LeaseTTL()/3)
-			respID, respBytes, rpcErr := n.transport.Call(callCtx, leaderAddr, MsgProposeReq, reqBytes)
+			respID, respBytes, rpcErr := n.transport.CallBulk(callCtx, leaderAddr, MsgProposeReq, reqBytes)
 			cancelCall()
 			if rpcErr != nil {
 				return nil, rpcErr
@@ -1479,7 +1552,7 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 				if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
 					mono, wall := n.clockTimes()
 					if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
-						slog.Warn("cluster: node registration table refresh failed",
+						n.log().Warn("cluster: node registration table refresh failed",
 							"node_id", n.cfg.NodeID,
 							"consecutive_errs", consecutive,
 							"suppressed", suppressed,
@@ -1530,7 +1603,7 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
-				slog.Warn("cluster: node registration failed",
+				n.log().Warn("cluster: node registration failed",
 					"node_id", n.cfg.NodeID,
 					"consecutive_errs", consecutive,
 					"suppressed", suppressed,
@@ -1546,7 +1619,7 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	})
 	if n.registerWarn != nil {
 		if recovered, prevConsec, suppressed := n.registerWarn.Succeed(); recovered {
-			slog.Info("cluster: node registration recovered",
+			n.log().Info("cluster: node registration recovered",
 				"node_id", n.cfg.NodeID,
 				"prev_consecutive_errs", prevConsec,
 				"suppressed", suppressed,
@@ -1635,7 +1708,7 @@ func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
 		tbl, err := n.coord.Watch(ctx, seenVersion)
 		if err != nil {
 			if ctx.Err() == nil && !n.isClosed() {
-				slog.Warn("cluster: routing table watch loop exited with error",
+				n.log().Warn("cluster: routing table watch loop exited with error",
 					"node_id", n.cfg.NodeID,
 					"seen_version", seenVersion,
 					"err", err,
@@ -2023,7 +2096,7 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 	escalated, err := esc.EscalateStuckFenced()
 	if err != nil {
 		if !errors.Is(err, engine.ErrEngineClosed) {
-			slog.Warn("cluster: failed to escalate stuck fenced follower; keeping shared WAL pinned",
+			n.log().Warn("cluster: failed to escalate stuck fenced follower; keeping shared WAL pinned",
 				"node_id", n.cfg.NodeID,
 				"shard_id", ms.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(ms.kind)],
@@ -2042,7 +2115,7 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 	}
 	n.resetFencedTracking(ms)
 	n.metrics.recordStuckFencedEscalation(ms.kind, st.triggerReason)
-	slog.Warn("cluster: escalated stuck fenced follower to needs-catchup to reclaim shared WAL",
+	n.log().Warn("cluster: escalated stuck fenced follower to needs-catchup to reclaim shared WAL",
 		"node_id", n.cfg.NodeID,
 		"shard_id", ms.shardID,
 		"shard_kind", shardKindNames[shardKindIndex(ms.kind)],
@@ -2174,7 +2247,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 			if err != nil && !errors.Is(err, engine.ErrEngineClosed) {
 				shardErr = err
 				if errors.Is(err, context.DeadlineExceeded) {
-					slog.Warn("cluster: shard wal reclaim timed out",
+					n.log().Warn("cluster: shard wal reclaim timed out",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
 						"timeout", defaultShardReclaimTimeout,
@@ -2230,7 +2303,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		if parentCtx.Err() == nil && !n.isClosed() && n.walReclaimWarn != nil {
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := n.walReclaimWarn.Fail(mono, wall, firstErr); shouldLog {
-				slog.Warn("cluster: shared wal reclaim failed",
+				n.log().Warn("cluster: shared wal reclaim failed",
 					"node_id", n.cfg.NodeID,
 					"result", result,
 					"consecutive_errs", consecutive,
@@ -2246,7 +2319,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		})
 		if n.walReclaimWarn != nil {
 			if recovered, prevConsec, suppressed := n.walReclaimWarn.Succeed(); recovered {
-				slog.Info("cluster: shared wal reclaim recovered",
+				n.log().Info("cluster: shared wal reclaim recovered",
 					"node_id", n.cfg.NodeID,
 					"reclaimed_segments", reclaimed,
 					"prev_consecutive_errs", prevConsec,
@@ -2340,7 +2413,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 			reqBytes, encErr := EncodeReportReq(rep)
 			if encErr == nil {
 				callCtx, cancelCall := withClockTimeout(reportCtx, n.clock, leaseTTL/3)
-				respID, respBytes, rpcErr := n.transport.Call(callCtx, leaderAddr, MsgReportReq, reqBytes)
+				respID, respBytes, rpcErr := n.transport.CallBulk(callCtx, leaderAddr, MsgReportReq, reqBytes)
 				cancelCall()
 				if rpcErr == nil && respID == MsgReportResp {
 					reply, err = DecodeReportResp(respBytes)
@@ -2364,7 +2437,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 			}
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := n.reportWarn.Fail(mono, wall, logErr); shouldLog {
-				slog.Warn("cluster: node report / lease renewal failed",
+				n.log().Warn("cluster: node report / lease renewal failed",
 					"node_id", n.cfg.NodeID,
 					"reason", reason,
 					"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
@@ -2380,7 +2453,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	n.lastReportOKAt.Store(n.clock.NowMS())
 	if n.reportWarn != nil {
 		if recovered, prevConsec, suppressed := n.reportWarn.Succeed(); recovered {
-			slog.Info("cluster: node report / lease renewal recovered",
+			n.log().Info("cluster: node report / lease renewal recovered",
 				"node_id", n.cfg.NodeID,
 				"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
 				"prev_consecutive_errs", prevConsec,
@@ -2742,7 +2815,7 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		})
 		if n.reconcileWarn != nil {
 			if recovered, prevConsec, suppressed := n.reconcileWarn.Succeed(); recovered {
-				slog.Info("cluster: table reconciliation recovered",
+				n.log().Info("cluster: table reconciliation recovered",
 					"node_id", n.cfg.NodeID,
 					"table_version", tbl.Version,
 					"prev_consecutive_errs", prevConsec,
@@ -2758,7 +2831,7 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		if ctx.Err() == nil && !n.isClosed() && n.reconcileWarn != nil {
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := n.reconcileWarn.Fail(mono, wall, firstErr); shouldLog {
-				slog.Warn("cluster: table reconciliation failed",
+				n.log().Warn("cluster: table reconciliation failed",
 					"node_id", n.cfg.NodeID,
 					"table_version", tbl.Version,
 					"consecutive_errs", consecutive,
@@ -3281,6 +3354,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		},
 		OnReemitIdemTombstone: n.onReemitIdemTombstone,
 		TraceSink:             n.cfg.TraceSink,
+		Logger:                n.logger,
 		metrics:               &n.metrics,
 	}
 
@@ -3303,7 +3377,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			})
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := maintWarn.Fail(mono, wall, err); shouldLog {
-				slog.Warn("cluster: run engine maintenance error",
+				n.log().Warn("cluster: run engine maintenance error",
 					"node_id", nodeID,
 					"shard_id", shardID,
 					"stage", stage,
@@ -3347,6 +3421,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		}
 		opts = append(opts,
 			engine.WithClock(n.clock),
+			engine.WithLogger(n.logger),
 			engine.WithShardID(sr.ShardID),
 			engine.WithDirtySet(&n.runtimeDirty),
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
@@ -3382,6 +3457,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		idemCfg := IdemStoreConfig{
 			ShardID:        sr.ShardID,
 			Clock:          n.clock,
+			Logger:         n.logger,
 			WALCoord:       n.walCoord,
 			DirtySet:       &n.runtimeDirty,
 			SnapFS:         coldFS,
@@ -3469,7 +3545,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 		// forgotten. If the wipe wrote its install marker, the next start of
 		// the shard discards local files and catches up.
 		if err := snap.WipeForInstall(); err != nil {
-			slog.Warn("cluster: unmount shard wipe failed",
+			n.log().Warn("cluster: unmount shard wipe failed",
 				"node_id", n.cfg.NodeID,
 				"shard_id", ms.shardID,
 				"err", err,
@@ -3488,7 +3564,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 			// loses the keys in idem.snap. On an error the files stay as they
 			// are and the shard is not forgotten.
 			if err := w.AppendShardReset(ms.shardID, 0, 0, 0); err != nil {
-				slog.Warn("cluster: unmount shard wal reset failed",
+				n.log().Warn("cluster: unmount shard wal reset failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
 					"err", err,
@@ -3539,7 +3615,7 @@ func (n *Node) forgetOrphanWALShards(assignedSet map[uint32]ShardRow) {
 		}
 		n.walCoord.ForgetShard(shardID)
 		if !w.IsShardForgotten(shardID) {
-			slog.Warn("cluster: failed to forget orphan wal shard",
+			n.log().Warn("cluster: failed to forget orphan wal shard",
 				"node_id", n.cfg.NodeID,
 				"shard_id", shardID,
 				"wal_halt_err", w.HaltErr(),
@@ -3744,7 +3820,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				ms.catchupMu.Unlock()
 				if ms.catchupWarn != nil {
 					if recovered, prevConsec, suppressed := ms.catchupWarn.Succeed(); recovered {
-						slog.Info("cluster: shard catchup recovered",
+						n.log().Info("cluster: shard catchup recovered",
 							"node_id", n.cfg.NodeID,
 							"shard_id", ms.shardID,
 							"shard_kind", kindName,
@@ -3775,7 +3851,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			if ms.catchupWarn != nil {
 				mono, wall := n.clockTimes()
 				if shouldLog, consecutive, suppressed := ms.catchupWarn.Fail(mono, wall, err); shouldLog {
-					slog.Warn("cluster: shard catchup failed, retrying",
+					n.log().Warn("cluster: shard catchup failed, retrying",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
 						"shard_kind", kindName,
@@ -4208,18 +4284,22 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 }
 
 type clientRPCOutcome struct {
-	ms         *mountedShard
-	shardKind  ShardKind
-	wireErr    error
-	readBytes  int64
-	writeBytes int64
-	tenant     string
-	namespace  string
-	key        string
-	kvKey      kvstore.Key
-	hasKVKey   bool
-	runID      ulid.ULID
-	hasRunID   bool
+	ms            *mountedShard
+	shardKind     ShardKind
+	wireErr       error
+	readBytes     int64
+	writeBytes    int64
+	tenant        string
+	namespace     string
+	key           string
+	kvKey         kvstore.Key
+	hasKVKey      bool
+	runID         ulid.ULID
+	hasRunID      bool
+	queueScope    [16]byte
+	hasQueueScope bool
+	queueGroup    [16]byte
+	hasQueueGroup bool
 }
 
 func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, status rpcStatus, isError bool) {
@@ -4237,6 +4317,15 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 		tenant = topk.FormatTenantBytes(out.kvKey.Tenant)
 		namespace = string(out.kvKey.NS[:out.kvKey.NSLen])
 		key = string(out.kvKey.Name[:out.kvKey.NameLen])
+	} else if out.hasQueueScope || out.hasQueueGroup {
+		if out.hasQueueScope && tenant == "" {
+			var tb [32]byte
+			copy(tb[:16], out.queueScope[:])
+			tenant = topk.FormatTenantBytes(tb)
+		}
+		if out.hasQueueGroup && key == "" {
+			key = hex.EncodeToString(out.queueGroup[:])
+		}
 	} else if out.hasRunID && key == "" {
 		key = out.runID.String()
 	}
@@ -4259,9 +4348,6 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 }
 
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
-	if msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID {
-		return n.handleQueueClientRPC(ctx, msgID, payload)
-	}
 	op := rpcOpForMsgID(msgID)
 	defaultKindIdx := opShardKindIdx[op]
 	n.metrics.inFlight[defaultKindIdx].Add(1)
@@ -4686,6 +4772,9 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		return n.dispatchKVClientRPC(ctx, msgID, payload)
 
 	default:
+		if msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID {
+			return n.dispatchQueueClientRPC(ctx, msgID, payload)
+		}
 		err := fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)
 		return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
@@ -5001,7 +5090,7 @@ func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
 		if n.tombstoneDropWarn != nil {
 			mono, wall := n.clockTimes()
 			if shouldLog, consecutive, suppressed := n.tombstoneDropWarn.Fail(mono, wall, errors.New("tombstone outbox queue full")); shouldLog {
-				slog.Warn("cluster: idem tombstone outbox queue full, dropping entry",
+				n.log().Warn("cluster: idem tombstone outbox queue full, dropping entry",
 					"node_id", n.cfg.NodeID,
 					"run_id", item.RunID,
 					"dropped_total", dropped,
@@ -5232,7 +5321,7 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 	})
 	// the Idem shard keeps the key live for the deleted run, so a duplicate
 	// event can create the run again.
-	slog.Error("cluster: idem tombstone delivery failed",
+	n.log().Error("cluster: idem tombstone delivery failed",
 		"node_id", n.cfg.NodeID,
 		"run_id", info.RunID,
 		"namespace", info.GlobalKey.Namespace,
@@ -5342,7 +5431,7 @@ func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
 					if n.nodeCtx.Err() == nil && !n.isClosed() && n.tombstoneReemitWarn != nil {
 						mono, wall := n.clockTimes()
 						if shouldLog, consecutive, suppressed := n.tombstoneReemitWarn.Fail(mono, wall, errors.New("tombstone recovery reemit aborted")); shouldLog {
-							slog.Warn("cluster: idem tombstone recovery reemit aborted",
+							n.log().Warn("cluster: idem tombstone recovery reemit aborted",
 								"node_id", n.cfg.NodeID,
 								"idem_shard_id", idemShardID,
 								"run_id", item.RunID,
@@ -5363,7 +5452,7 @@ func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
 		})
 		if n.tombstoneReemitWarn != nil {
 			if recovered, prevConsec, suppressed := n.tombstoneReemitWarn.Succeed(); recovered {
-				slog.Info("cluster: idem tombstone recovery reemit recovered",
+				n.log().Info("cluster: idem tombstone recovery reemit recovered",
 					"node_id", n.cfg.NodeID,
 					"idem_shard_id", idemShardID,
 					"prev_consecutive_errs", prevConsec,
@@ -5459,11 +5548,14 @@ func (n *Node) handleCoordinatorRPC(ctx context.Context, msgID uint8, payload []
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(watchCtx), context.DeadlineExceeded)
 		cancel()
 		if err != nil && timedOut && ctx.Err() == nil {
-			tbl = n.coord.Table()
 			err = nil
 		}
-		if tbl == nil && err == nil {
+		if err == nil && tbl == nil {
+			// a new version can arrive as the watch timer expires.
 			tbl = n.coord.Table()
+		}
+		if tbl != nil && tbl.Version <= req.AfterVersion {
+			tbl = nil
 		}
 		b, encErr := EncodeWatchTableResp(tbl, n.coord.LeaderAddr(), err)
 		return MsgWatchTableResp, b, encErr

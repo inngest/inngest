@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"log/slog"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -347,11 +346,14 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		isPebble bool
 	)
 	if !n.usesPebbleKV() {
+		var memSnap *MemKVSnapshotter
 		if kvFS != nil {
-			backend = NewMemKVSnapshotterWithFS(nil, kvFS)
+			memSnap = NewMemKVSnapshotterWithFS(nil, kvFS)
 		} else {
-			backend = NewMemKVSnapshotter(nil)
+			memSnap = NewMemKVSnapshotter(nil)
 		}
+		memSnap.SetLogger(n.logger)
+		backend = memSnap
 	} else {
 		if !skipBudgetCheck {
 			kvCount, queueCount := n.mountedPebbleCounts()
@@ -389,6 +391,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 			FS:            pfs,
 			Cache:         sharedCache,
 			MemTableBytes: uint64(n.cfg.KVMemTableBytes),
+			Logger:        n.logger,
 		})
 		if err != nil {
 			return fmt.Errorf("cluster: create kv pebble snapshotter shard %d: %w", sr.ShardID, err)
@@ -415,6 +418,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		OverlayBytes:         n.cfg.KVOverlayBytes,
 		OverlayPressureBytes: n.cfg.KVOverlayPressureBytes,
 		OnOverlayPressure:    n.signalCommitPersist,
+		Logger:               n.logger,
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: open kv shard %d: %w", sr.ShardID, err)
@@ -804,7 +808,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		if err := n.persistDeferredCommits(shards); err != nil {
 			mono, wall := n.kvClockTimes()
 			if shouldLog, consecutive, suppressed := n.kvMetrics.persistErrWarn.Fail(mono, wall, err); shouldLog {
-				slog.Error("cluster: persist kv commits failed",
+				n.log().Error("cluster: persist kv commits failed",
 					"node_id", n.cfg.NodeID,
 					"err", err,
 					"consecutive", consecutive,
@@ -1081,7 +1085,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				n.kvMetrics.lastSweepErr.Store(&msg)
 				mono, wall := n.kvClockTimes()
 				if shouldLog, consecutive, suppressed := n.kvMetrics.sweepErrWarn.Fail(mono, wall, err); shouldLog {
-					slog.Warn("cluster: kv ttl sweep failed",
+					n.log().Warn("cluster: kv ttl sweep failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,
 						"err", err,

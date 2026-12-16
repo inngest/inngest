@@ -45,10 +45,24 @@ func assertTruncatedAndTrailing[T any](t *testing.T, name string, wire []byte, d
 		}
 	}
 
-	// Trailing unread byte must fail with ErrInvalidMessage.
-	withTrailing := append(append([]byte(nil), wire...), 0xAB)
-	if _, err := decode(withTrailing); !errors.Is(err, ErrInvalidMessage) {
-		t.Fatalf("%s: trailing byte: got err=%v, want ErrInvalidMessage", name, err)
+	// Trailing unknown bytes must be accepted and ignored for forward compatibility,
+	// producing an identical decoded value and incrementing CodecTrailingBytesIgnored.
+	want, err := decode(wire)
+	if err != nil {
+		t.Fatalf("%s: exact decode failed: %v", name, err)
+	}
+	before := CodecTrailingBytesIgnored()
+	trailing := []byte{0xAB, 0xCD, 0xEF}
+	withTrailing := append(append([]byte(nil), wire...), trailing...)
+	got, err := decode(withTrailing)
+	if err != nil {
+		t.Fatalf("%s: trailing bytes: got err=%v, want nil", name, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: trailing bytes decode mismatch:\ngot:  %+v\nwant: %+v", name, got, want)
+	}
+	if after := CodecTrailingBytesIgnored(); after < before+uint64(len(trailing)) {
+		t.Fatalf("%s: CodecTrailingBytesIgnored did not advance by at least %d: before=%d after=%d", name, len(trailing), before, after)
 	}
 }
 

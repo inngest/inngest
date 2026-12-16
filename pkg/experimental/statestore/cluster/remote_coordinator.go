@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -34,6 +35,7 @@ type RemoteCoordinatorConfig struct {
 	WatchTimeout time.Duration
 	RetryBackoff time.Duration
 	MaxAttempts  int
+	Logger       *slog.Logger
 }
 
 func (c RemoteCoordinatorConfig) withDefaults() RemoteCoordinatorConfig {
@@ -59,11 +61,13 @@ type RemoteCoordinator struct {
 	transport    RPCTransport
 	seeds        []string
 	clock        sys.Clock
+	logger       *slog.Logger
 	watchTimeout time.Duration
 	retryBackoff time.Duration
 	maxAttempts  int
 
-	table atomic.Pointer[Table]
+	table   atomic.Pointer[Table]
+	refresh tableRefresh
 
 	mu         sync.RWMutex
 	leaderAddr string
@@ -89,6 +93,7 @@ func NewRemoteCoordinator(cfg RemoteCoordinatorConfig) (*RemoteCoordinator, erro
 		transport:    cfg.Transport,
 		seeds:        slices.Clone(cfg.Seeds),
 		clock:        cfg.Clock,
+		logger:       cfg.Logger,
 		watchTimeout: cfg.WatchTimeout,
 		retryBackoff: cfg.RetryBackoff,
 		maxAttempts:  cfg.MaxAttempts,
@@ -96,6 +101,10 @@ func NewRemoteCoordinator(cfg RemoteCoordinatorConfig) (*RemoteCoordinator, erro
 	}
 	rc.table.Store(NewTable())
 	return rc, nil
+}
+
+func (rc *RemoteCoordinator) log() *slog.Logger {
+	return defaultLogger(rc.logger)
 }
 
 // Table returns the latest cached immutable routing table.
@@ -106,6 +115,10 @@ func (rc *RemoteCoordinator) Table() *Table {
 // RefreshTable fetches the latest routing table from a voter seed using
 // MsgGetTableReq and updates the local cache.
 func (rc *RemoteCoordinator) RefreshTable(ctx context.Context) (*Table, error) {
+	return rc.refresh.do(ctx, rc.fetchTable)
+}
+
+func (rc *RemoteCoordinator) fetchTable(ctx context.Context) (*Table, error) {
 	var knownVer uint64
 	if cur := rc.table.Load(); cur != nil {
 		knownVer = cur.Version
@@ -245,7 +258,7 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 			}
 			hadSuccess = true
 			if recovered, prevConsec, suppressed := rc.watchWarn.Succeed(); recovered {
-				slog.Info("remote_coordinator: watch reconnected",
+				rc.log().Info("remote_coordinator: watch reconnected",
 					"addr", addr,
 					"after_version", afterVersion,
 					"prev_consecutive_errs", prevConsec,
@@ -269,7 +282,7 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				lastErr = errors.New("no coordinator seeds available")
 			}
 			if shouldLog, consec, suppressed := rc.watchWarn.Fail(rc.clock.MonoNow(), rc.clock.Now(), lastErr); shouldLog {
-				slog.Warn("remote_coordinator: watch failed across all seeds",
+				rc.log().Warn("remote_coordinator: watch failed across all seeds",
 					"last_addr", lastAddr,
 					"seeds_tried", len(addrs),
 					"after_version", afterVersion,
@@ -316,6 +329,11 @@ func (rc *RemoteCoordinator) Propose(ctx context.Context, cmd Command) (*Table, 
 		for _, addr := range targets {
 			respID, respBytes, rpcErr := rc.call(ctx, addr, MsgProposeReq, reqBytes, 0)
 			if rpcErr != nil {
+				// the leader can commit the command before TCP rejects the reply.
+				// sending it to another seed can apply the same command twice.
+				if errors.Is(rpcErr, tcp.ErrFrameTooLarge) {
+					return nil, rpcErr
+				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -506,7 +524,8 @@ func (rc *RemoteCoordinator) storeTableIfNewer(tbl *Table) {
 func (rc *RemoteCoordinator) call(ctx context.Context, addr string, msgID uint8, req []byte, wait time.Duration) (uint8, []byte, error) {
 	callCtx, cancel := withClockTimeout(ctx, rc.clock, wait+rc.table.Load().LeaseTTL()/3)
 	defer cancel()
-	return rc.transport.Call(callCtx, addr, msgID, req)
+	// even a small request can return the entire routing table.
+	return rc.transport.CallBulk(callCtx, addr, msgID, req)
 }
 
 func (rc *RemoteCoordinator) candidateAddrs() []string {
