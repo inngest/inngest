@@ -177,7 +177,7 @@ func TestJoiningNodeBulkHandlers(t *testing.T) {
 		{"join", Config{Join: []string{"peer"}, BootstrapExpect: 3, Tuning: TuningConfig{ClaimWorkLimit: 700}}, 1212},
 		{"no bootstrap", Config{NoBootstrap: true, ShardCount: 16, IdemShardCount: 4}, cluster.DefaultClaimWorkLimit + 512},
 		{"run only", Config{Join: []string{"peer"}, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindRun)}, 256},
-		{"large cluster", Config{NoBootstrap: true, ShardCount: 300}, 1200},
+		{"large cluster", Config{NoBootstrap: true, ShardCount: 700}, 2800},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, tt.cfg.transportConfig(logger.VoidLogger()).MaxConcurrentBulkHandlers)

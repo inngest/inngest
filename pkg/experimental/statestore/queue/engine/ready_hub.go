@@ -19,14 +19,24 @@ import (
 )
 
 const (
-	// DefaultReadyHubOverflowProbeInterval is the default number of successful
-	// claims between active-claim overflow probes when ReadyHub is overflowed
-	// or evicted ready pointers exist.
-	DefaultReadyHubOverflowProbeInterval uint64 = 16
-	// DefaultReadyHubRotationDispatchInterval is the default number of
-	// SelectNext picks between guaranteed dispatch turns for queued rotation
-	// candidates.
-	DefaultReadyHubRotationDispatchInterval uint64 = 8
+	// DefaultReadyHubOverflowProbeInterval sets how many successful claims run
+	// between active-claim overflow probes when ReadyHub is overflowed or
+	// evicted ready pointers exist (8). Halved from 16 to discover overflowed
+	// and cold-evicted pointers twice as fast under high cardinality.
+	// Higher: lower probe scan CPU/IOPS on the claim hot path, at the cost of
+	// slower discovery and higher tail latency for overflowed pointers.
+	// Lower: faster overflow discovery, at the cost of more frequent DRAM/cold
+	// probe scans per claim.
+	DefaultReadyHubOverflowProbeInterval uint64 = 8
+	// DefaultReadyHubRotationDispatchInterval sets how many SelectNext picks run
+	// between guaranteed dispatch turns for queued overflow-rotation candidates
+	// (4). Halved from 8 to cut starvation tail latency when many tenants
+	// overflow a bounded ReadyHub.
+	// Higher: lets resident high-priority/earliest entries dominate longer, at
+	// the cost of slower draining for overflowed tenants.
+	// Lower: faster anti-starvation drain of rotated candidates, at the cost of
+	// giving a larger share of picks to overflowed buckets over top-priority ones.
+	DefaultReadyHubRotationDispatchInterval uint64 = 4
 )
 
 var (
@@ -53,8 +63,8 @@ type ReadyHubOptions struct {
 	ScopeCap                 int
 	MaxEntries               int    // 0 = unbounded total ready+deferred entries
 	MaxEntriesPerScope       int    // 0 = unbounded per-L4 ready+deferred entries
-	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (16)
-	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (8)
+	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (8)
+	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (4)
 }
 
 type dramProbeCursor struct {
@@ -684,7 +694,14 @@ func (h *ReadyHub) rotationQueueCapLocked() int {
 	if maxG == 1 {
 		return 1
 	}
-	return max(1, min(maxG/4, 8))
+	// Cap at 32 (matching the unbounded cap once maxG >= 128) so overflow
+	// probes can stage enough rotating candidates to keep multi-worker drain
+	// moving without evicting most of the bounded hub.
+	// Higher: deeper overflow-rotation buffer per probe, at the cost of more
+	// protected hub slots and O(rotCap log N) victim-skip work during eviction.
+	// Lower: fewer protected slots, at the cost of stalling multi-worker drain
+	// of overflowed tenants between probes.
+	return max(1, min(maxG/4, 32))
 }
 
 // RotationQueueCap returns the maximum number of selectable entries allowed in

@@ -20,9 +20,12 @@ const (
 	// within the 10-bit chunkIdx handle field.
 	arenaSlabSize = 4 << 20
 
-	// arenaMaxWarmEmptySlabsPerClass bounds the number of completely empty slabs
-	// retained per size class by ReclaimEmptySlabs to avoid mmap churn while
-	// releasing mappedBytes across workload size-class shifts.
+	// arenaMaxWarmEmptySlabsPerClass retains up to 4 empty slabs per size class
+	// during ReclaimEmptySlabs to amortize mmap/munmap syscalls while still
+	// releasing mapped memory when payload size distributions shift.
+	// Higher: fewer mmap page faults across traffic waves, at the cost of higher
+	// idle RSS per size class (up to 16 MiB/class for 4 MiB classes).
+	// Lower: quicker RSS return to the OS, at the cost of more mmap/munmap churn.
 	arenaMaxWarmEmptySlabsPerClass = 4
 
 	// arenaFinalizeSlabSize is the 64 KiB mmap granularity of the dedicated
@@ -35,13 +38,26 @@ const (
 	// accepted for FinalizePoolMaxBytes.
 	MinFinalizePoolMaxBytes int64 = arenaFinalizeChunkSize
 
-	// DefaultFinalizePoolMaxBytes is the default cap on off-heap finalize pool
-	// bytes (16 MiB = 262,144 concurrent live payload-free finalize jobs F).
+	// DefaultFinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize
+	// slab pool per shard (16 MiB = 262,144 concurrent live payload-free F jobs),
+	// isolated from ArenaMaxBytes so user payload pressure cannot starve run
+	// finalization; cluster nodes scale it within the 5% node finalize budget.
+	// Higher: absorbs larger wide-cancel finalize bursts in DRAM without
+	// spilling pending finalizes to ColdIndex, at the cost of more off-heap RAM.
+	// Lower: tighter off-heap finalize footprint, at the cost of earlier pending-
+	// finalize spills to ColdIndex during massive cancellations.
 	DefaultFinalizePoolMaxBytes int64 = 16 << 20
 
-	// DefaultQueueArenaMaxBytes is the default per-shard off-heap user-data
-	// arena cap (256 MiB) used by cluster node memory budgeting.
-	DefaultQueueArenaMaxBytes int64 = 256 << 20
+	// DefaultQueueArenaMaxBytes caps per-shard off-heap user-data arena memory
+	// (512 MiB), matching cluster.DefaultPerShardMaxQueueArenaBytes and
+	// DefaultPerShardMaxRunArenaBytes. Holds larger hot working sets before
+	// adaptive K_hot eviction kicks in on high-RAM nodes; cluster memory
+	// rebalancing still scales it down across dense shard counts.
+	// Higher: fewer cold spills and refills per shard, at the cost of higher
+	// per-shard off-heap mmap footprint.
+	// Lower: tighter per-shard off-heap RAM ceiling, at the cost of more
+	// frequent cold spills and read-back IOPS.
+	DefaultQueueArenaMaxBytes int64 = 512 << 20
 
 	// arenaNumUserClasses is the number of user-data size-classed off-heap slab
 	// pools: 256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB.

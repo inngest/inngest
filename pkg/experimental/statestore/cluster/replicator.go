@@ -25,31 +25,55 @@ const (
 	// defaultMaxInFlightBatches and defaultMaxInFlightBulkBatches stay at 1 in
 	// low-level ReplicatorConfig so direct SimClock / DST / MemTransport tests
 	// retain stop-and-wait determinism unless opted in. Production defaults
-	// (4 Control / 2 Bulk) are applied at NodeConfig / clusterfx / CLI.
+	// (8 Control / 2 Bulk) are applied at NodeConfig / clusterfx / CLI.
 	defaultMaxInFlightBatches     = 1
 	defaultMaxInFlightBulkBatches = 1
 
-	// DefaultNodeReplMaxInFlightBatches is the production Control-lane pipeline
-	// depth per (shard, peer) applied by NodeConfig / clusterfx / CLI.
-	DefaultNodeReplMaxInFlightBatches = 4
-	// DefaultNodeReplMaxInFlightBulkBatches is the production Bulk-lane pipeline
-	// depth per (shard, peer) applied by NodeConfig / clusterfx / CLI.
+	// DefaultNodeReplMaxInFlightBatches caps concurrent in-flight Control-lane
+	// replication batches per (shard, peer) in production (NodeConfig /
+	// clusterfx / CLI). 8 hides cross-AZ RTT on high-rate shards without
+	// flooding TCP control streams.
+	// Higher: higher single-shard throughput over high-RTT links, at the cost
+	// of more buffered reorder/retry state on followers and higher tail memory.
+	// Lower: tighter in-flight memory and simpler recovery, at the cost of
+	// RTT-bound throughput ceilings.
+	DefaultNodeReplMaxInFlightBatches = 8
+	// DefaultNodeReplMaxInFlightBulkBatches caps concurrent in-flight Bulk-lane
+	// replication batches per (shard, peer) in production. 2 pipelines multi-MiB
+	// transfers without saturating node bulk receive budgets.
+	// Higher: faster large-payload replication, at the cost of higher bulk RAM
+	// pressure and head-of-line contention with snapshots/reads.
+	// Lower: stricter bulk memory isolation, at the cost of stop-and-wait stalls.
 	DefaultNodeReplMaxInFlightBulkBatches = 2
-	// DefaultReplMaxInFlightBytes is the default per-peer in-flight byte cap (8 MiB).
-	DefaultReplMaxInFlightBytes = 8 << 20
-	// DefaultReplMaxBulkBatchBytes is the default bulk coalescing cap (4 MiB).
+	// DefaultReplMaxInFlightBytes caps unacknowledged replication bytes in
+	// flight per (shard, peer) (16 MiB). Sized to feed 8 pipelined Control
+	// batches and 2 Bulk batches alongside 512 KiB WAL batches.
+	// Higher: sustains burst replication over higher BDP links, at the cost of
+	// larger per-peer heap footprint across many shards.
+	// Lower: tighter per-peer memory bounds, at the cost of stalling the
+	// pipeline before MaxInFlightBatches is reached.
+	DefaultReplMaxInFlightBytes = 16 << 20
+	// DefaultReplMaxBulkBatchBytes caps coalesced Bulk-lane replication batches
+	// (4 MiB), matching TCP BulkChunkThreshold so bulk replication amortizes RPC
+	// overhead without hogging bulk receive buffers.
+	// Higher: fewer Bulk RPCs for large payloads, at the cost of higher peak
+	// bulk buffer RAM and longer per-batch tail latency.
+	// Lower: finer bulk interleaving, at the cost of more per-batch RPC overhead.
 	DefaultReplMaxBulkBatchBytes = 4 << 20
-	// DefaultNodeBulkCoalesceRecordBytes is the production per-record threshold
-	// (64 KiB) above which consecutive records whose single-record encoded frame
-	// exceeds 64 KiB (including exact 64 KiB and 128 KiB payloads) may coalesce
-	// past MaxSmallFrameBytes onto the Bulk TCP lane (up to MaxBulkBatchBytes).
-	// Smaller records (encoded <= 64 KiB, e.g., 1-32 KiB) always stay <=
-	// MaxSmallFrameBytes on Control.
+	// DefaultNodeBulkCoalesceRecordBytes sets the per-record encoded threshold
+	// (64 KiB) above which consecutive large records may coalesce past
+	// MaxSmallFrameBytes onto the Bulk TCP lane (up to MaxBulkBatchBytes);
+	// smaller records (<= 64 KiB) stay on Control to avoid bulk-lane queuing.
+	// Higher: keeps larger records on the low-latency Control lane, at the cost
+	// of smaller batch coalescing ratios; lower: offloads medium records to Bulk.
 	DefaultNodeBulkCoalesceRecordBytes = 64 << 10
-	// DefaultNodePipelineMinControlBatchBytes is the minimum pending byte size
-	// (32 KiB) required before launching an additional pipelined Control batch
-	// while a Control batch is already in flight. Idle peers always dispatch
-	// immediately regardless of size so low-load latency is unaffected.
+	// DefaultNodePipelineMinControlBatchBytes sets the minimum pending byte size
+	// (32 KiB) before launching an additional pipelined Control batch while one
+	// is already in flight (idle peers always dispatch immediately so low-load
+	// latency is unaffected).
+	// Higher: larger coalesced pipelined batches (fewer RPCs/sec), at the cost
+	// of slightly more batching wait before filling pipeline slots.
+	// Lower: faster pipeline slot fill, at the cost of smaller, chattier batches.
 	DefaultNodePipelineMinControlBatchBytes = 32 << 10
 	// DefaultSlowFollowerFloorBytesPerSec is the baseline network transfer rate
 	// (64 MiB/s) used for small-frame SLA wire-time normalization.

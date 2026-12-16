@@ -8,11 +8,22 @@ import (
 )
 
 const (
-	// L0ImmediateHorizonMS is the 5-second immediate horizon below which items
-	// go directly into HeadWindow rather than the L0 wheel.
+	// L0ImmediateHorizonMS is the 5-second lookahead threshold below which items
+	// enqueue directly into a pointer's HeadWindow instead of the L0 wheel,
+	// avoiding an extra L0->HeadWindow promotion hop for imminent work.
+	// Higher: fewer L0 promotions for short retries, at the cost of more
+	// non-due items sitting in HeadWindow and competing for K_hot slots.
+	// Lower: keeps HeadWindow tightly focused on due items, at the cost of more
+	// L0 wheel churn for 1-5s delayed retries.
 	L0ImmediateHorizonMS int64 = 5_000
 
-	// L0MaxHorizonMS is the 60-second horizon covered by the 60 x 1s DRAM L0 wheel.
+	// L0MaxHorizonMS is the 60-second horizon covered by the 60 × 1s DRAM L0
+	// timing wheel; items scheduled further ahead spill directly to the cold
+	// timing wheel once persisted-committed.
+	// Higher: avoids cold wheel writes for medium-delay timers, at the cost of
+	// higher DRAM arena consumption for non-imminent items.
+	// Lower: offloads delayed items to cold storage sooner, at the cost of extra
+	// cold wheel write/cascade IOPS for sub-minute retries.
 	L0MaxHorizonMS int64 = 60_000
 
 	// l0SlotCount is the number of 1-second buckets in the DRAM L0 timing wheel.
@@ -26,17 +37,32 @@ const (
 	// reclaims sparse backing storage.
 	l0CompactMinNodes = 4096
 
-	// DefaultL0SlotMaxBytes is the default per-1s-slot DRAM byte cap before L0
-	// spills overflow entries into ColdQueueStore.PutFuture.
+	// DefaultL0SlotMaxBytes caps DRAM bytes stored in any single 1-second L0
+	// wheel slot (4 MiB) before overflow entries route to ColdQueueStore.PutFuture.
+	// Prevents thundering-herd scheduled spikes targeting one timestamp from
+	// blowing out the hot arena (worst-case 60 slots × 4 MiB = 240 MiB).
+	// Higher: absorbs larger same-second scheduled spikes in DRAM without cold
+	// round-trips, at the cost of higher peak arena usage during spikes.
+	// Lower: spills scheduled bursts to cold sooner, at the cost of extra cold
+	// wheel write/read IOPS on bursty second boundaries.
 	DefaultL0SlotMaxBytes int64 = 4 << 20
 
-	// DefaultMaxL0PromoteBatch caps the number of L0 entries detached and
-	// promoted per Table.PromoteDue call so large timer bursts cannot stall
-	// maintenance ticks or foreground commits.
+	// DefaultMaxL0PromoteBatch caps how many due L0 entries one Table.PromoteDue
+	// call detaches and promotes (4,096) so massive timer bursts cannot stall
+	// leader maintenance ticks or foreground commits.
+	// Higher: drains giant same-second timer spikes in fewer leader ticks, at
+	// the cost of longer per-tick lock holds and tail-latency spikes.
+	// Lower: smoother foreground latency during timer storms, at the cost of
+	// taking more 50ms leader intervals to promote a large due spike.
 	DefaultMaxL0PromoteBatch = 4096
 
-	// DefaultMaxParkTTLMS is the hard safety cap on bucket parking duration so
-	// missed wakeups never strand a non-empty bucket.
+	// DefaultMaxParkTTLMS is the hard upper bound on bucket parking duration
+	// (5s) so missed wakeups or clock edge cases can never strand a non-empty
+	// parked pointer indefinitely.
+	// Higher: fewer periodic unpark checks for long-paused concurrency buckets,
+	// at the cost of longer recovery delay if an explicit wake is missed.
+	// Lower: faster safety-net re-checks, at the cost of more redundant unpark
+	// wakeups when buckets are legitimately rate-limited.
 	DefaultMaxParkTTLMS int64 = 5_000
 )
 

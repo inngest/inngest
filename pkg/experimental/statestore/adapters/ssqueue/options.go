@@ -21,22 +21,53 @@ const (
 	// DefaultShardName is the default shard name when WithName is omitted.
 	DefaultShardName = "statestore"
 
-	// DefaultIdempotencyTTL is the default post-dequeue idempotency window (30m).
+	// DefaultIdempotencyTTL retains post-dequeue item idempotency markers for
+	// 30m in the companion KV store to suppress duplicate re-enqueues.
+	// Higher: longer deduplication window, at the cost of larger KV footprint.
+	// Lower: less KV storage, at the cost of allowing duplicate re-enqueues sooner.
 	DefaultIdempotencyTTL = 30 * time.Minute
 
-	// DefaultPriorityWeight is the default scheduling weight when no scope or
-	// pointer priority override is configured.
+	// DefaultPriorityWeight assigns a baseline scheduling weight (100, out of
+	// 1..65535) to scopes without an explicit priority override, leaving ample
+	// headroom both above and below for relative prioritization.
 	DefaultPriorityWeight uint16 = 100
 
-	defaultClaimBatchSize              = 16
-	defaultClaimPollTimeout            = 100 * time.Millisecond
-	defaultProvisionalLeaseTTL         = stqueue.DefaultProvisionalLeaseTTL
-	defaultClusterClaimWorkParkSlice   = stqueue.MaxClaimWorkParkSlice
-	defaultClusterClosedRetryBackoff   = 50 * time.Millisecond
+	// defaultClaimBatchSize caps items requested per ClaimWork RPC (32). Doubled
+	// from 16 to amortize ClaimWork + ConfirmLease round-trips across larger
+	// worker batches while keeping per-claim payload and lease-confirm sizes bounded.
+	// Higher: fewer claim RPCs under steady backlog, at the cost of larger bulk
+	// responses and more items provisionally held if a worker rejects mid-batch.
+	// Lower: finer-grained work distribution across workers, at the cost of
+	// higher ClaimWork/ConfirmLease RPC rate.
+	defaultClaimBatchSize = 32
+	// defaultClaimPollTimeout bounds local/embedded ClaimWork long-poll waits
+	// (100ms) for responsive shutdown and SimClock tests without network RTT.
+	// Higher: fewer idle local poll loops, at the cost of slower non-cancel wakes.
+	// Lower: faster local polling, at the cost of higher idle CPU.
+	defaultClaimPollTimeout = 100 * time.Millisecond
+	// defaultProvisionalLeaseTTL inherits stqueue.DefaultProvisionalLeaseTTL (2s)
+	// for two-phase cluster claims before ConfirmLease.
+	defaultProvisionalLeaseTTL = stqueue.DefaultProvisionalLeaseTTL
+	// defaultClusterClaimWorkParkSlice inherits stqueue.MaxClaimWorkParkSlice
+	// (15s) to minimize idle long-poll RPC churn across cluster queue shards.
+	defaultClusterClaimWorkParkSlice = stqueue.MaxClaimWorkParkSlice
+	// defaultClusterClosedRetryBackoff throttles scanner retries (50ms) when a
+	// cluster shard or transport transiently closes so loops do not spin-burn CPU.
+	defaultClusterClosedRetryBackoff = 50 * time.Millisecond
+	// defaultClusterShardRefreshInterval controls how often cluster scanners
+	// poll for newly added/removed queue shards (1s).
+	// Higher: less table-check overhead, at the cost of slower discovery of new
+	// shards; lower: faster topology pickup, at the cost of more refresh checks.
 	defaultClusterShardRefreshInterval = time.Second
-	defaultReadySelectorTopN           = stqueue.DefaultReadySelectorTopN
-	defaultReadySelectorScopeCap       = stqueue.DefaultReadySelectorScopeCap
-	defaultMaintenanceInterval         = 50 * time.Millisecond
+	// defaultReadySelectorTopN and defaultReadySelectorScopeCap inherit
+	// stqueue.DefaultReadySelectorTopN (128) and DefaultReadySelectorScopeCap (4)
+	// for embedded ReadyHub selection parity with cluster shards.
+	defaultReadySelectorTopN     = stqueue.DefaultReadySelectorTopN
+	defaultReadySelectorScopeCap = stqueue.DefaultReadySelectorScopeCap
+	// defaultMaintenanceInterval sets the embedded local shard maintenance tick
+	// (50ms) matching cluster.DefaultQueueLeaderInterval for consistent L0
+	// promotion and lease-scavenge responsiveness.
+	defaultMaintenanceInterval = 50 * time.Millisecond
 )
 
 // PriorityWeightFunc optionally computes an enqueue-time scheduling weight

@@ -23,12 +23,33 @@ import (
 )
 
 const (
-	// DefaultColdIndexMemTableBytes is the default Pebble memtable budget for
-	// PebbleColdIndex (4 MiB).
+	// DefaultColdIndexMemTableBytes sets Pebble's write-buffer size per mounted
+	// PebbleColdIndex (4 MiB; Pebble budgets 2× per shard for active + recycled
+	// memtables). Kept at 4 MiB so dense 100-256 shard nodes fit within the
+	// shared Pebble cache budget alongside KV memtables and
+	// DefaultMinKVBlockCacheBytes (raising to 8 MiB breaks 64 GiB joining-node
+	// 100 KV + 100 Queue budget validation).
+	// Higher: absorbs heavier cold-index write bursts with fewer L0 flushes and
+	// lower write-amp, at the cost of 2× extra off-heap cache per queue shard.
+	// Lower: frees shared Pebble block cache for SST reads, at the cost of more
+	// frequent L0 flushes and compaction IOPS.
 	DefaultColdIndexMemTableBytes = 4 << 20
 
-	coldIdxDataBlockBytes  = 32 << 10
+	// coldIdxDataBlockBytes sets Pebble SST data block size (32 KiB) for
+	// ColdIndex tables, balancing prefix-scan sequential throughput (e.g., 'q'/
+	// 'r'/'s' scans) against single-key point-read amplification.
+	// Higher: better compression and fewer index entries, at the cost of larger
+	// read-amp on point lookups ('i'/'h'/'p') and coarser block-cache occupancy.
+	// Lower: cheaper point reads, at the cost of larger SST index blocks and
+	// slightly worse compression.
+	coldIdxDataBlockBytes = 32 << 10
+	// coldIdxIndexBlockBytes sets Pebble's two-level SST index block size
+	// (256 KiB) to bound index-cache churn on large cold indexes.
 	coldIdxIndexBlockBytes = 256 << 10
+	// coldIdxBloomBitsPerKey allocates 10 bits/key (~1% false-positive rate) for
+	// SST Bloom filters so point-lookup misses skip disk reads across L0-Ln.
+	// Higher: fewer false-positive SST reads, at the cost of more filter RAM/disk.
+	// Lower: smaller filters, at the cost of more wasted SST reads on misses.
 	coldIdxBloomBitsPerKey = 10
 
 	coldIdxPrefixPendingFin      byte = 'f' // 0x66

@@ -78,6 +78,9 @@ func defaultConfig() walConfig {
 		maxBatchBytes:    DefaultMaxBatchBytes,
 		lz4Enabled:       true,
 		lz4MaxBatchBytes: DefaultLZ4MaxBatchBytes,
+		// Keep WALDelay=0 by default (immediate per-batch fsync) so single-writer
+		// latency stays low, SimClock tests remain deterministic, and callers opt
+		// into group-commit batching explicitly via WithWALDelay.
 		walDelay:         0,
 	}
 }
@@ -129,7 +132,7 @@ func WithSegmentBytes(n int64) Option {
 }
 
 // WithMaxBatchBytes sets the pending buffer threshold (in raw record bytes)
-// that triggers an immediate flush when T_wal > 0. Defaults to 256 KiB.
+// that triggers an immediate flush when T_wal > 0. Defaults to 512 KiB.
 func WithMaxBatchBytes(n int) Option {
 	return func(cfg *walConfig) {
 		if n <= 0 {

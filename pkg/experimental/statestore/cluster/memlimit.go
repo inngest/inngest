@@ -41,9 +41,17 @@ const (
 	// when deriving per-shard caps from the node-wide Run arena budget.
 	DefaultPerShardMaxRunArenaBytes int64 = 512 << 20 // 512 MiB
 
-	// DefaultPerShardMaxQueueArenaBytes caps any single Queue shard's arena
-	// when deriving per-shard caps from the node-wide Queue arena budget.
-	DefaultPerShardMaxQueueArenaBytes int64 = 256 << 20 // 256 MiB
+	// DefaultPerShardMaxQueueArenaBytes caps any single Queue shard's off-heap
+	// user-data arena when deriving per-shard caps from the node-wide 15% Queue
+	// arena budget. Aligned with DefaultPerShardMaxRunArenaBytes (512 MiB) so
+	// dedicated or low-shard-count high-RAM nodes utilize their budgeted RAM
+	// without premature cold spills, while dense/small-RAM nodes remain bounded
+	// by NodeQueueArenaBudgetBytes.
+	// Higher: more hot items kept off-heap per shard on sparse nodes, at the
+	// cost of larger per-shard off-heap reservation.
+	// Lower: tighter per-shard off-heap ceiling, at the cost of earlier cold
+	// spills and underutilized node Queue arena budget on large hosts.
+	DefaultPerShardMaxQueueArenaBytes int64 = 512 << 20 // 512 MiB
 
 	// DefaultWALMaxPendingBytes is the default node-wide WAL pending write
 	// buffer budget accounted against Go heap reservations.
@@ -206,7 +214,8 @@ func nodeBulkRecvBudgetForMemory(memBytes int64) int64 {
 }
 
 // DefaultPerPeerReplMaxInFlightBytes returns the memory-scaled per-peer
-// in-flight replication byte cap: min(8 MiB, max(1 MiB, memBytes / (40 * max(1, totalShards)))).
+// in-flight replication byte cap:
+// min(DefaultReplMaxInFlightBytes, max(1 MiB, memBytes / (40 * max(1, totalShards)))).
 func DefaultPerPeerReplMaxInFlightBytes(totalShards int) int {
 	return perPeerReplMaxInFlightBytesForMemory(DetectSystemMemoryBytes(), totalShards)
 }
@@ -214,7 +223,7 @@ func DefaultPerPeerReplMaxInFlightBytes(totalShards int) int {
 func perPeerReplMaxInFlightBytesForMemory(memBytes int64, totalShards int) int {
 	const (
 		minPerPeer = 1 << 20
-		maxPerPeer = 8 << 20
+		maxPerPeer = DefaultReplMaxInFlightBytes
 	)
 	if memBytes <= 0 {
 		return maxPerPeer

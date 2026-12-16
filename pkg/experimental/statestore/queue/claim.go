@@ -3,32 +3,56 @@ package queue
 import "time"
 
 const (
-	// DefaultClaimWorkMargin is the safety margin subtracted from the caller's
-	// context deadline before stopping pointer selection / parking so the
-	// primary has time to finish an in-flight ClaimBatch and write the reply
-	// before the client times out.
+	// DefaultClaimWorkMargin is subtracted from the caller's deadline before
+	// stopping ClaimWork parking (25ms) so the primary has time to finish an
+	// in-flight ClaimBatch and write the reply before the client times out.
+	// Higher: fewer deadline-exceeded races under GC/network jitter, at the cost
+	// of slightly shorter effective park duration on tight deadlines.
+	// Lower: longer park utilization, at the cost of more ambiguous timeouts
+	// requiring replay-cache deduplication.
 	DefaultClaimWorkMargin = 25 * time.Millisecond
 
-	// MaxClaimWorkParkSlice caps a single server-side ClaimWork park slice so
-	// long-poll RPCs periodically refresh deadlines and leadership checks.
-	MaxClaimWorkParkSlice = 5 * time.Second
+	// MaxClaimWorkParkSlice caps one server-side ClaimWork long-poll park slice
+	// (15s) so idle RPCs still refresh deadlines and leadership checks. Tripled
+	// from 5s to cut idle long-poll RPC churn 3x while staying safely under half
+	// of TCP defaultReadTimeout (30s) including client attempt headroom (750ms).
+	// Higher: fewer idle re-polls, at the cost of risking TCP read-timeout
+	// collisions and slower recovery if cancel frames are lost.
+	// Lower: quicker periodic deadline refresh, at the cost of 2-3x more idle
+	// RPC/goroutine churn across idle shards.
+	MaxClaimWorkParkSlice = 15 * time.Second
 
-	// DefaultProvisionalLeaseTTL is the default provisional lease duration
-	// matching Table's DefaultProvisionalTTLMS of 2 seconds.
+	// DefaultProvisionalLeaseTTL mirrors DefaultProvisionalTTLMS (2s) as a
+	// time.Duration for ClaimWork callers omitting LeaseTTLMS.
 	DefaultProvisionalLeaseTTL = time.Duration(DefaultProvisionalTTLMS) * time.Millisecond
 
-	// DefaultClaimWorkReplayMaxEntries bounds memory usage of
-	// ClaimWorkReplayCache when no explicit cap is provided.
+	// DefaultClaimWorkReplayMaxEntries caps cached (OwnerID, Seq) entries in
+	// ClaimWorkReplayCache (32,768) for idempotent retry after
+	// ErrMutationOutcomeUnknown. Sized to hold ~2s of provisional claims across
+	// >10k claims/sec per shard before FIFO eviction.
+	// Higher: retains retry protection at extreme claim rates, at the cost of
+	// larger per-shard map/list Go heap overhead.
+	// Lower: tighter Go heap cap, at the cost of evicting live provisional
+	// nonces before clients can retry dropped replies.
 	DefaultClaimWorkReplayMaxEntries = 32768
 
-	// DefaultClaimWorkReplayMinRemainingMS is the minimum remaining provisional
-	// lease TTL required for a ClaimWorkReplayCache entry to be served on retry
-	// so workers never receive near-expired leases that fail ConfirmLease.
+	// DefaultClaimWorkReplayMinRemainingMS requires at least 200ms of remaining
+	// provisional TTL before serving a cached ClaimWorkReplayCache hit so
+	// retrying workers never receive near-expired leases that fail ConfirmLease.
+	// Higher: more headroom for ConfirmLease RTT, at the cost of treating more
+	// retries as cache misses (letting leases scavenge instead).
+	// Lower: higher replay-hit window, at the cost of futile ConfirmLease RPCs.
 	DefaultClaimWorkReplayMinRemainingMS int64 = 200
 
 	// DefaultClaimWorkReplayMaxBytes caps total estimated payload memory held
-	// in ClaimWorkReplayCache (16 MiB).
-	DefaultClaimWorkReplayMaxBytes int64 = 16 << 20
+	// per shard in ClaimWorkReplayCache (32 MiB). Doubled from 16 MiB to cover
+	// higher ClaimWork concurrency and 32-item batches without prematurely
+	// evicting active retry entries on ErrMutationOutcomeUnknown.
+	// Higher: preserves replay deduplication for larger payloads/batches under
+	// heavy concurrency, at the cost of more per-shard Go heap.
+	// Lower: bounds Go heap tighter, at the cost of evicting replay entries
+	// before ambiguous retries arrive (forcing wait for provisional expiry).
+	DefaultClaimWorkReplayMaxBytes int64 = 32 << 20
 )
 
 // ClaimWorkReq long-polls a queue shard for ready work from the highest-priority

@@ -13,12 +13,23 @@ import (
 )
 
 const (
-	// DefaultSegmentBytes is the default target size (64 MiB) at which an active
-	// WAL segment seals its per-shard index footer and rotates to the next segment.
+	// DefaultSegmentBytes is the target size (64 MiB) at which an active shared
+	// WAL segment seals its per-shard index footer and rotates. Balances
+	// segment-rotation overhead against timely disk reclamation once shards
+	// advance their checkpoints.
+	// Higher: fewer file rotations and creates/fsyncs, at the cost of coarser
+	// WAL GC granularity (more retained disk space per pinned shard).
+	// Lower: faster disk reclamation, at the cost of more frequent segment
+	// rotations and directory syncs.
 	DefaultSegmentBytes int64 = 64 << 20
-	// DefaultMaxBatchBytes is the default buffered batch size (256 KiB) that
-	// triggers an automatic flush even when T_wal > 0.
-	DefaultMaxBatchBytes int = 256 << 10
+	// DefaultMaxBatchBytes is the buffered WAL batch size (512 KiB) that
+	// triggers an automatic flush when WALDelay > 0. Chosen at 512 KiB to
+	// amortize write/fsync syscalls across concurrent shard writes while staying
+	// below DefaultLZ4MaxBatchBytes (1 MiB) so LZ4 compression stays active.
+	// Higher: fewer fsyncs and better sequential throughput, at the cost of
+	// higher tail flush latency and larger in-flight WAL memory.
+	// Lower: faster partial-batch flushes, at the cost of more fsync IOPS.
+	DefaultMaxBatchBytes int = 512 << 10
 
 	// SegmentHeaderSize is the fixed 48-byte header at offset 0 of every segment.
 	SegmentHeaderSize = 48
@@ -46,9 +57,13 @@ const (
 	// maxDecodableBatchRawBytes caps single-batch allocation during recovery so
 	// a corrupted RawLen header cannot trigger an OOM panic.
 	maxDecodableBatchRawBytes = 128 << 20
-	// DefaultLZ4MaxBatchBytes is the default upper bound (1 MiB) on raw batch
-	// size eligible for LZ4 compression so single-threaded LZ4 flush time stays
-	// bounded and does not stall sibling shards sharing a WAL.
+	// DefaultLZ4MaxBatchBytes caps raw batch size (1 MiB) eligible for LZ4
+	// compression so single-threaded WAL flush compression stays bounded and
+	// does not stall sibling shards sharing the WAL. Kept above
+	// DefaultMaxBatchBytes (512 KiB) so normal batches compress.
+	// Higher: compresses larger oversized batches (less WAL disk I/O), at the
+	// cost of longer single-flush CPU stalls on sibling shards.
+	// Lower: tighter flush CPU bound, at the cost of higher raw WAL write bytes.
 	DefaultLZ4MaxBatchBytes int = 1 << 20
 
 	// minLZ4BatchBytes skips LZ4 compression attempts on tiny batch frames

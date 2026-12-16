@@ -2277,7 +2277,7 @@ func TestBoundedReadyHub_PickSelectableVictimLargeHubScaling(t *testing.T) {
 	// Seed rotating candidates up to RotationQueueCap and interleave earlier OnReadyEvent
 	// arrivals + rotating probes across a full 4,096-entry hub.
 	rotCap := hub.RotationQueueCap()
-	require.Equal(t, 8, rotCap)
+	require.Equal(t, 32, rotCap)
 	rotPtrs := make([]queue.PointerKey, 0, rotCap)
 	for i := 0; i < rotCap; i++ {
 		p := makeScopedPointer(uint32(100_000+i), 1, 1)

@@ -54,8 +54,8 @@ func TestReplMemoryScalingHelpers(t *testing.T) {
 	if got := perPeerReplMaxInFlightBytesForMemory(2<<30, 128); got != 1<<20 {
 		t.Fatalf("2GiB/128 shards per-peer budget = %d, want min 1MiB", got)
 	}
-	if got := perPeerReplMaxInFlightBytesForMemory(128<<30, 16); got != 8<<20 {
-		t.Fatalf("128GiB/16 shards per-peer budget = %d, want max 8MiB", got)
+	if got := perPeerReplMaxInFlightBytesForMemory(128<<30, 16); got != DefaultReplMaxInFlightBytes {
+		t.Fatalf("128GiB/16 shards per-peer budget = %d, want max %d", got, DefaultReplMaxInFlightBytes)
 	}
 }
 

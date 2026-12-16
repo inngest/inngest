@@ -14,12 +14,50 @@ import (
 )
 
 const (
-	defaultMaxStagingBytes       int64 = 64 << 20 // 64 MiB (1024 × 64 KiB slabs)
-	defaultMaxDedicatedBuffers   int   = 32
+	// defaultMaxStagingBytes caps total buffered 64 KiB shared-slab staging
+	// memory per ODirectFIFOWheelStore (128 MiB = 2,048 slabs; allocated lazily).
+	// Doubled from 64 MiB to absorb concurrent cold-spill bursts across high
+	// pointer fan-out before LRU-flushing partial shared slabs to disk.
+	// Higher: better slab packing and fewer partial-slab write IOPS under burst
+	// spills, at the cost of higher peak staging RAM per active queue shard.
+	// Lower: tighter staging RAM ceiling, at the cost of more frequent partial
+	// slab flushes and higher disk write-amp.
+	defaultMaxStagingBytes int64 = 128 << 20
+	// defaultMaxDedicatedBuffers caps concurrent in-RAM 4 MiB dedicated block
+	// buffers (0x10/0x12) for promoted heavy-hitter FIFOs and wheel buckets (64;
+	// allocated lazily). Doubled from 32 to cut LRU seal-and-evict churn during
+	// high-fanout spills and multi-bucket wheel cascades.
+	// Higher: keeps more hot heavy-hitter streams unsealed in RAM (fewer partial
+	// 4 MiB seals), at the cost of up to 4 MiB extra peak RAM per active buffer.
+	// Lower: bounds worst-case dedicated buffer RAM tighter, at the cost of more
+	// frequent premature block seals and write-amp under wide bursts.
+	defaultMaxDedicatedBuffers int = 64
+	// defaultPromoteThresholdBytes (2 MiB = 32 × 64 KiB slots) and
+	// defaultPromoteThresholdSegs (32 segments) trigger promoting a pointer's
+	// cold FIFO from shared 64 KiB slabs (0x11) to dedicated 4 MiB blocks (0x10),
+	// trading per-pointer isolation against shared-slab fragmentation.
+	// Higher: fewer dedicated 4 MiB allocations for medium backlogs, at the cost
+	// of longer shared-slab chains and higher defrag/reclaim overhead.
+	// Lower: faster sequential pop I/O for heavy hitters, at the cost of more
+	// partially filled 4 MiB blocks and dedicated-buffer pressure.
 	defaultPromoteThresholdBytes int64 = 2 << 20 // 2 MiB (32 × 64 KiB slots)
 	defaultPromoteThresholdSegs  int   = 32
-	defaultMaxOpenHandles        int   = 256
-	defaultStormThresholdBytes   int64 = 16 << 20 // 16 MiB
+	// defaultMaxOpenHandles caps lazily cached open block file descriptors per
+	// store (2,048). Raised from 256 to eliminate open/close FD thrashing across
+	// deep cold FIFO and multi-level timing-wheel working sets.
+	// Higher: fewer open/close syscalls on cold reads, at the cost of higher
+	// per-process FD usage across many mounted queue shards (check ulimit -n).
+	// Lower: conserves OS file descriptors on dense nodes, at the cost of
+	// open/close syscall churn during deep cold pop/cascade workloads.
+	defaultMaxOpenHandles int = 2048
+	// defaultStormThresholdBytes (16 MiB) is the per-bucket pending byte
+	// threshold at which wheel writes bypass shared slabs directly into
+	// dedicated 4 MiB wheel blocks (0x12) to contain scheduled-job storms.
+	// Higher: keeps medium wheel buckets in shared slabs longer, at the cost of
+	// higher shared-slab pressure during scheduled spikes.
+	// Lower: isolates scheduled storms into dedicated blocks sooner, at the cost
+	// of consuming dedicated-buffer slots on moderate buckets.
+	defaultStormThresholdBytes int64 = 16 << 20 // 16 MiB
 )
 
 // Options configures ODirectFIFOWheelStore.

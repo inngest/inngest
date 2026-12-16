@@ -18,27 +18,59 @@ import (
 )
 
 const (
-	// DefaultOverlayBytes is the default overlay memory budget (64 MiB).
+	// DefaultOverlayBytes caps uncommitted in-flight WAL overlay memory per
+	// shard (64 MiB) before primary writes shed with ErrOverlayFull. Cluster
+	// nodes dynamically rebalance this from NodeStagingBudgetBytes.
+	// Higher: absorbs deeper enqueue/claim bursts during replication lag, at the
+	// cost of larger per-shard Go heap footprint and longer failover replay.
+	// Lower: tighter heap ceiling and earlier backpressure, at the cost of
+	// frequent ErrOverlayFull retries under bursty workloads.
 	DefaultOverlayBytes int64 = 64 << 20
-	// DefaultDefragAgeRewriteLSNWindow is the default LSN age threshold beyond
-	// which MaintainCold allows DefragStepItems to rewrite 100%-live old sealed
-	// blocks (e.g. long-lived L3 wheel segments) with ScrubBarrierLSN so they
-	// cannot pin MinLiveSegmentLSN and block tombstone GC indefinitely.
+	// DefaultDefragAgeRewriteLSNWindow is the LSN age threshold (100k LSNs)
+	// beyond which MaintainCold rewrites even 100%-live old sealed cold blocks
+	// (e.g., long-lived L3 wheel segments) with ScrubBarrierLSN so they cannot
+	// pin MinLiveSegmentLSN and block tombstone GC indefinitely.
+	// Higher: lower defrag write-amp on long-lived delayed jobs, at the cost of
+	// retaining cancel/ack tombstones longer in DRAM and ColdIndex.
+	// Lower: faster tombstone GC, at the cost of extra cold block rewrites.
 	DefaultDefragAgeRewriteLSNWindow uint64 = 100_000
-	// DefaultShallowColdMaxBytes is the per-pointer byte threshold below which
-	// cold FIFO backlogs live in ColdIndex ('q') instead of allocating ODirect
-	// FIFO blocks. Pointers whose cumulative cold FIFO bytes reach or exceed
-	// this threshold bypass 'q' or atomically promote to ODirectFIFOWheelStore.
+	// DefaultShallowColdMaxBytes sets the per-pointer byte threshold (32 KiB)
+	// below which cold FIFO backlogs live inline in ColdIndex ('q') instead of
+	// allocating ODirect FIFO blocks; pointers crossing this threshold promote
+	// to ODirectFIFOWheelStore. Avoids 64 KiB slab/block overhead for millions
+	// of shallow key-queue buckets.
+	// Higher: keeps more medium backlogs in Pebble without ODirect slab churn,
+	// at the cost of higher Pebble write-amp and LSM size.
+	// Lower: offloads backlogs to ODirect sooner (lower Pebble write-amp), at
+	// the cost of more ODirect shared-slab fragmentation for tiny pointers.
 	DefaultShallowColdMaxBytes int64 = 32 << 10
-	// DefaultColdRunEvictBatchSize is the default batch size for evicting idle
-	// cold-only tracked runs and spilling pending finalizes into ColdIndex.
+	// DefaultColdRunEvictBatchSize bounds how many idle cold-only tracked runs
+	// or pending finalizes are evicted/spilled into ColdIndex per maintenance
+	// pass (256), keeping each maintenance transaction latency-bounded.
+	// Higher: reclaims tracked-run DRAM faster during huge backlog spikes, at
+	// the cost of longer per-pass lock holds and larger Pebble commit batches.
+	// Lower: smoother foreground tail latency, at the cost of slower DRAM
+	// reclamation when millions of cold runs accumulate.
 	DefaultColdRunEvictBatchSize = 256
-	// DefaultReadyHubMaxEntries is the default global cap on ready+deferred
-	// pointer entries retained in a bounded ReadyHub.
-	DefaultReadyHubMaxEntries = 100_000
-	// DefaultReadyHubMaxEntriesPerScope is the default per-L4 scope cap on
-	// ready+deferred pointer entries retained in a bounded ReadyHub.
-	DefaultReadyHubMaxEntriesPerScope = 10_000
+	// DefaultReadyHubMaxEntries caps total ready+deferred pointer entries held
+	// in a bounded ReadyHub (500k; cluster nodes divide this across mounted
+	// queue shards). Raised from 100k to retain high-cardinality multi-tenant
+	// L4/L5 working sets in DRAM before spilling to overflow probes.
+	// Higher: fewer overflow probes under extreme pointer fan-out, at the cost
+	// of larger ReadyHub Go heap (~hundreds of bytes per entry) and slower resync.
+	// Lower: smaller Go heap footprint, at the cost of earlier overflow probing
+	// and rotation overhead.
+	DefaultReadyHubMaxEntries = 500_000
+	// DefaultReadyHubMaxEntriesPerScope caps ready+deferred pointer entries per
+	// L4 scope in a bounded ReadyHub (2,500 = 0.5% of DefaultReadyHubMaxEntries).
+	// Prevents a single noisy tenant from filling the hub while preserving
+	// healthy per-shard shares under rebalancePerShardMemoryCaps (156/shard at
+	// 16 shards/node, 39/shard at 64 shards/node).
+	// Higher: allows one wide L4 scope to keep more ready buckets resident, at
+	// the cost of crowding out smaller tenants when near the global cap.
+	// Lower: stronger tenant isolation, at the cost of more overflow probes for
+	// legitimate high-bucket-count functions.
+	DefaultReadyHubMaxEntriesPerScope = 2_500
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when

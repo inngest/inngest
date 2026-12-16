@@ -25,28 +25,60 @@ import (
 )
 
 const (
-	// DefaultQueueColdIndexMemTableBytes is the default Pebble memtable size
-	// for each mounted queue shard's PebbleColdIndex (4 MiB).
+	// DefaultQueueColdIndexMemTableBytes sizes each mounted queue shard's Pebble
+	// cold-index write buffer (4 MiB; Pebble reserves 2× per shard in the shared
+	// KVCacheBytes pool for active + recycled memtables). Kept at 4 MiB so dense
+	// 100-256 shard nodes fit inside shared Pebble cache budgets alongside KV
+	// memtables and DefaultMinKVBlockCacheBytes.
+	// Higher: fewer L0 flushes and lower write-amp under heavy cold-index churn,
+	// at the cost of 2× extra off-heap cache reservation per mounted queue shard.
+	// Lower: leaves more shared block cache for SST reads, at the cost of more
+	// frequent L0 flushes and compaction IOPS.
 	DefaultQueueColdIndexMemTableBytes int = queueengine.DefaultColdIndexMemTableBytes
-	// MinQueueColdIndexMemTableBytes is the minimum allowed per-shard queue
-	// PebbleColdIndex memtable size (1 MiB) when explicitly configured.
+	// MinQueueColdIndexMemTableBytes floors explicit per-shard cold-index
+	// memtables at 1 MiB to prevent degenerate tiny L0 SST storms when operators
+	// shrink memtables for very high shard counts.
 	MinQueueColdIndexMemTableBytes int64 = 1 << 20
-	// MaxQueueColdIndexMemTableBytes is the maximum allowed per-shard queue
-	// PebbleColdIndex memtable size (< 4 GiB).
+	// MaxQueueColdIndexMemTableBytes caps explicit per-shard cold-index
+	// memtables just below Pebble's 4 GiB uint32 memtable limit.
 	MaxQueueColdIndexMemTableBytes int64 = (4 << 30) - 1
-	// DefaultQueueOverlayBytes is the default per-shard queue overlay memory
-	// budget (64 MiB).
+	// DefaultQueueOverlayBytes caps uncommitted in-flight WAL overlay memory per
+	// queue shard (64 MiB) before primary writes reject with ErrOverlayFull;
+	// cluster node memory planning scales this dynamically from NodeStagingBudgetBytes.
+	// Higher: absorbs larger bursts while WAL/replication catches up, at the cost
+	// of higher per-shard heap footprint and longer failover replay.
+	// Lower: tighter heap bounds and faster backpressure, at the cost of earlier
+	// ErrOverlayFull retries under bursty enqueue/claim load.
 	DefaultQueueOverlayBytes int64 = queueengine.DefaultOverlayBytes
-	// DefaultQueueLeaderInterval is the default interval between primary queue
-	// promotion, unpark, scavenge, and ReadyHub deferral passes.
+	// DefaultQueueLeaderInterval sets how often primary shards run L0 promotion,
+	// unpark, lease scavenging, and ReadyHub deferral passes (50ms). Balances
+	// sub-100ms due-item and expired-lease responsiveness against background CPU.
+	// Higher: lower idle CPU across many shards, at the cost of coarser timer
+	// promotion and slower expired-lease recovery.
+	// Lower: tighter scheduling/scavenge precision, at the cost of higher lock
+	// contention and maintenance CPU across all mounted primaries.
 	DefaultQueueLeaderInterval = 50 * time.Millisecond
-	// DefaultQueueMaintInterval is the default interval between all-replica
-	// cold storage maintenance passes.
+	// DefaultQueueMaintInterval sets how often all replicas run cold-storage
+	// maintenance (spills, cold pointer/run eviction, defrag, and compaction) (1s).
+	// Higher: fewer periodic cold I/O passes and lower background IOPS, at the
+	// cost of slower DRAM reclamation and delayed cold tombstone/segment GC.
+	// Lower: faster arena pressure relief and cold reclamation, at the cost of
+	// higher Pebble/ODirect write-amp and maintenance lock churn.
 	DefaultQueueMaintInterval = 1 * time.Second
-	// DefaultClaimWorkLimit is the default node-wide concurrent ClaimWork
-	// long-poll admission limit.
-	DefaultClaimWorkLimit = 512
+	// DefaultClaimWorkLimit caps concurrent parked ClaimWork long-poll RPCs
+	// node-wide (2048). Sized for 100+ executors polling across ~16 primary
+	// queue shards/node (~1,600 parked RPCs) with burst headroom before shedding
+	// excess callers with ErrLimitExceeded. clusterfx sizes
+	// MaxConcurrentBulkHandlers >= ClaimWorkLimit + queueBulkHandlerHeadroom (512)
+	// so parked long-polls never starve snapshots or bulk reads.
+	// Higher: supports more concurrent executor polls per node, at the cost of
+	// more parked goroutines, waiter state, and bulk transport handler slots.
+	// Lower: caps node goroutine/transport footprint earlier, at the cost of
+	// ErrLimitExceeded backoff churn when executor or shard counts grow.
+	DefaultClaimWorkLimit = 2048
 
+	// queueLoopConcurrency bounds parallel shard ticks in the node's leader and
+	// maintenance loops (8) to utilize multiple cores without starving RPCs.
 	queueLoopConcurrency    = 8
 	queueLeaderShardTimeout = 2 * time.Second
 	queueMaintShardTimeout  = 10 * time.Second
@@ -280,6 +312,11 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
 		ArenaMaxBytes:                    max(int64(0), n.cfg.QueueArenaMaxBytes),
 		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
+		// Cluster queue shards always mount a backing ColdStore and ColdIndex,
+		// so allow adaptive K_hot to shrink to 0 under DRAM pressure and evict
+		// idle ready pointers instead of pinning DefaultMinKHot items each.
+		// Standalone queueengine.NewTable keeps AllowZeroMinKHot opt-in.
+		AllowZeroMinKHot:                 true,
 		DisableColdRunEviction:           n.cfg.QueueDisableColdRunEviction,
 		ColdRunEvictBatchSize:            n.cfg.QueueColdRunEvictBatchSize,
 		ReadyHubMaxEntries:               n.cfg.QueueReadyHubMaxEntries,
