@@ -22,12 +22,26 @@ const QuarantineDir = "quarantine"
 // store.  the oldest entries are deleted first to stay below it.
 const QuarantineMaxBytes int64 = 1 << 30
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
 // QuarantineFile moves name to quarantine/<name>-<lsn>-<unix seconds>, syncs
 // both directories and logs one line at level with attrs.  it keeps entries
 // from newest to oldest and deletes each entry that does not fit below
 // QuarantineMaxBytes.  a file that alone is above the cap is deleted instead
 // and logged at error level.
 func QuarantineFile(fs FileStore, name string, lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	return QuarantineFileWithLogger(fs, name, lsn, now, slog.Default(), level, attrs...)
+}
+
+// QuarantineFileWithLogger is like QuarantineFile but logs through logr
+// (defaulting to slog.Default() when nil).
+func QuarantineFileWithLogger(fs FileStore, name string, lsn uint64, now time.Time, logr *slog.Logger, level slog.Level, attrs ...any) error {
+	logr = defaultLogger(logr)
 	q, prefix := fs, QuarantineDir+"/"
 	if o, ok := fs.(*OSFileStore); ok {
 		var err error
@@ -39,7 +53,7 @@ func QuarantineFile(fs FileStore, name string, lsn uint64, now time.Time, level 
 	size := fileSize(fs, name)
 	attrs = append(attrs, "bytes", size)
 	if size > QuarantineMaxBytes {
-		slog.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", attrs...)
+		logr.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", attrs...)
 		return errors.Join(fs.Remove(name), fs.SyncDir())
 	}
 	entry := fmt.Sprintf("%s-%d-%d", name, lsn, now.Unix())
@@ -49,7 +63,7 @@ func QuarantineFile(fs FileStore, name string, lsn uint64, now time.Time, level 
 	if err := errors.Join(q.SyncDir(), fs.SyncDir()); err != nil {
 		return err
 	}
-	slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(attrs, "entry", entry)...)
+	logr.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(attrs, "entry", entry)...)
 
 	names, err := q.List()
 	if err != nil {
@@ -68,7 +82,7 @@ func QuarantineFile(fs FileStore, name string, lsn uint64, now time.Time, level 
 		sz := fileSize(q, n)
 		if total+sz > QuarantineMaxBytes {
 			if err := q.Remove(n); err != nil {
-				slog.Warn("statestore: failed to prune quarantine entry", append(attrs, "entry", n, "err", err)...)
+				logr.Warn("statestore: failed to prune quarantine entry", append(attrs, "entry", n, "err", err)...)
 			}
 			continue
 		}
@@ -94,9 +108,16 @@ func fileSize(fs FileStore, name string) int64 {
 // pushes the total above QuarantineMaxBytes. If the group alone exceeds
 // QuarantineMaxBytes, the files are deleted instead and logged at error level.
 func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	return QuarantineFilesWithLogger(fs, names, baseName, lsn, now, slog.Default(), level, attrs...)
+}
+
+// QuarantineFilesWithLogger is like QuarantineFiles but logs through logr
+// (defaulting to slog.Default() when nil).
+func QuarantineFilesWithLogger(fs FileStore, names []string, baseName string, lsn uint64, now time.Time, logr *slog.Logger, level slog.Level, attrs ...any) error {
 	if len(names) == 0 {
 		return nil
 	}
+	logr = defaultLogger(logr)
 	var totalSize int64
 	for _, name := range names {
 		totalSize += fileSize(fs, name)
@@ -105,7 +126,7 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 	logAttrs = append(logAttrs, attrs...)
 	logAttrs = append(logAttrs, "bytes", totalSize)
 	if totalSize > QuarantineMaxBytes {
-		slog.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", logAttrs...)
+		logr.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", logAttrs...)
 		errs := make([]error, 0, len(names)+1)
 		for _, name := range names {
 			errs = append(errs, fs.Remove(name))
@@ -142,7 +163,7 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 		if err := errors.Join(syncOSDir(entryDir), syncOSDir(quarRoot), o.SyncDir()); err != nil {
 			return err
 		}
-		slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
+		logr.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
 
 		dirEntries, err := os.ReadDir(quarRoot)
 		if err != nil {
@@ -159,7 +180,7 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 			sz := osEntrySize(full)
 			if total+sz > QuarantineMaxBytes {
 				if err := os.RemoveAll(full); err != nil {
-					slog.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", name, "err", err)...)
+					logr.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", name, "err", err)...)
 				}
 				continue
 			}
@@ -200,7 +221,7 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 	if err := fs.SyncDir(); err != nil {
 		return err
 	}
-	slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
+	logr.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
 
 	allNames, err := fs.List()
 	if err != nil {
@@ -241,7 +262,7 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 		if total+qe.size > QuarantineMaxBytes {
 			for _, f := range qe.files {
 				if err := fs.Remove(f); err != nil {
-					slog.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", qe.name, "file", f, "err", err)...)
+					logr.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", qe.name, "file", f, "err", err)...)
 				}
 			}
 			continue

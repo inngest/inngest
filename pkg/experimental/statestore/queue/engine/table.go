@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"runtime"
 	"sort"
@@ -69,6 +70,7 @@ type TableOptions struct {
 	VShard coldqueue.VShardID
 	Log    Log
 	Clock  sys.Clock
+	Logger *slog.Logger
 	// Cold is an optional pluggable ColdQueueStore for >K_hot backlogs and >60s
 	// future jobs. When nil, the Table runs purely in off-heap DRAM.
 	Cold coldqueue.ColdQueueStore
@@ -592,6 +594,7 @@ type Table struct {
 	vshard      coldqueue.VShardID
 	log         Log
 	clock       sys.Clock
+	logger      *slog.Logger
 	cold        coldqueue.ColdQueueStore
 	coldIdx     ColdIndex
 	ownsColdIdx bool
@@ -872,6 +875,17 @@ var (
 	_ Committer        = (*Table)(nil)
 )
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+func (t *Table) slogger() *slog.Logger {
+	return defaultLogger(t.logger)
+}
+
 // NewTable constructs a standalone per-shard queue Table.
 func NewTable(o TableOptions) (*Table, error) {
 	if o.Log == nil || o.Clock == nil {
@@ -947,6 +961,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		vshard:                    o.VShard,
 		log:                       o.Log,
 		clock:                     o.Clock,
+		logger:                    o.Logger,
 		cold:                      o.Cold,
 		coldIdx:                   coldIdx,
 		ownsColdIdx:               ownsColdIdx,

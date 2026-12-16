@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
@@ -382,7 +381,7 @@ func (t *Table) recordRunTrackerAnomaly(kind uint8, groupID [16]byte, err error)
 	}
 	n := t.recon.anomalies[kind].Add(1)
 	if n&(n-1) == 0 {
-		slog.Warn("statestore/queue: run tracker anomaly",
+		t.slogger().Warn("statestore/queue: run tracker anomaly",
 			"vshard", t.vshard,
 			"kind", runTrackerAnomalyName(kind),
 			"group_id", fmt.Sprintf("%x", groupID),

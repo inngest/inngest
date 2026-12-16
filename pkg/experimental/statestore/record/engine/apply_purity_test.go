@@ -11,7 +11,9 @@ import (
 // the key is the rule, the function, or "*" for any function, and the flagged
 // expression.
 var applyPurityAllow = map[string]string{
-	"clock * e.clock.MonoNow()":                                "monotonic time feeds latency metrics only",
+	"clock * e.clock.MonoNow()":                                "monotonic time measures local latency and OOM retries",
+	"clock Engine.recordApplyOOM nowNS < 0":                    "clamps the start time for local OOM retries",
+	"clock Engine.recordApplyOOM elapsed < 0":                  "only affects when this node stops retrying after OOM",
 	"clock Engine.recordDurationUS d < 0":                      "clamps a latency metric",
 	"generation bumpGeneration ent.Generation++":               "only called by replicated WAL mutations (never local flushes) and cold storage tracks its own coldBlockVer",
 	"generation indexSprig.markTombstoneLocked e.Generation++": "standalone RunIndex.Delete helper, unreachable from Engine apply/replay (deleteInternal uses markTombstoneWithGenLocked)",

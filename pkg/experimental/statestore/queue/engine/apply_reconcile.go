@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -774,7 +773,7 @@ func (t *Table) applyTrackerDigestLocked(lsn uint64, m *Mutation) {
 	}
 	n := t.recon.digestMismatches.Add(1)
 	if n&(n-1) == 0 {
-		slog.Error("statestore/queue: run tracker digest differs from the primary",
+		t.slogger().Error("statestore/queue: run tracker digest differs from the primary",
 			"vshard", t.vshard,
 			"digest_lsn", prevLSN,
 			"primary_digest", fmt.Sprintf("%016x%016x", want[0], want[1]),

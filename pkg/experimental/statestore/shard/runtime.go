@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -100,6 +101,7 @@ type RuntimeConfig struct {
 	// runtime state safely.
 	OnRuntimeCreated func(r *Runtime)
 	Clock            sys.Clock
+	Logger           *slog.Logger
 	DirtySet         *DirtySet
 	Observer         LifecycleObserver
 
@@ -179,6 +181,7 @@ type Runtime struct {
 	ownWAL                        bool
 	abandonedWAL                  atomic.Bool
 	clock                         sys.Clock
+	logger                        *slog.Logger
 	dirtySet                      *DirtySet
 	onStagingPressure             func()
 	stagingPressureBytes          int64
@@ -312,6 +315,17 @@ type Runtime struct {
 
 var _ Log = (*Runtime)(nil)
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+func (r *Runtime) log() *slog.Logger {
+	return defaultLogger(r.logger)
+}
+
 // OpenRuntime recovers the shard before starting the apply worker so live
 // writes cannot overtake replay.
 func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
@@ -338,8 +352,14 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		w = cfg.WALCoord.WAL()
 	}
 	if w == nil && cfg.WALCoord == nil && cfg.WALFS != nil {
+		walOpts := cfg.WALOpts
+		if cfg.Logger != nil {
+			walOpts = make([]wal.Option, 0, 1+len(cfg.WALOpts))
+			walOpts = append(walOpts, wal.WithLogger(cfg.Logger))
+			walOpts = append(walOpts, cfg.WALOpts...)
+		}
 		var err error
-		w, err = wal.Open(cfg.WALFS, cfg.WALOpts...)
+		w, err = wal.Open(cfg.WALFS, walOpts...)
 		if err != nil {
 			return nil, err
 		}
@@ -394,6 +414,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		walCoord:                      cfg.WALCoord,
 		ownWAL:                        ownWAL,
 		clock:                         clk,
+		logger:                        cfg.Logger,
 		dirtySet:                      cfg.DirtySet,
 		observer:                      cfg.Observer,
 		onStagingPressure:             cfg.OnStagingPressure,

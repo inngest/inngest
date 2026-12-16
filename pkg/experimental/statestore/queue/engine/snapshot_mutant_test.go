@@ -215,7 +215,7 @@ func TestQueueSnapshotGoMutants(t *testing.T) {
 				{
 					RelPath: "internal/pebblesnap/pebblesnap.go",
 					Anchor: "\t\t\tif rmErr := m.fs.RemoveAll(full); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {\n" +
-						"\t\t\t\tslog.Warn(\"statestore: failed to prune quarantine entry\", append(logAttrs, \"entry\", n, \"err\", rmErr)...)\n" +
+						"\t\t\t\tlogr.Warn(\"statestore: failed to prune quarantine entry\", append(logAttrs, \"entry\", n, \"err\", rmErr)...)\n" +
 						"\t\t\t}",
 					Replace: "\t\t\tif rmErr := m.fs.RemoveAll(full); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {\n" +
 						"\t\t\t\treturn rmErr\n" +

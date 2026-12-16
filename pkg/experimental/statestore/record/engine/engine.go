@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -70,6 +71,7 @@ const (
 
 type engineConfig struct {
 	clock                     sys.Clock
+	logger                    *slog.Logger
 	arenaBytes                int
 	maxRuns                   int
 	maxRunsSet                bool
@@ -126,6 +128,18 @@ type engineConfig struct {
 // WithClock injects a deterministic or real Clock (defaults to sys.NewRealClock()).
 func WithClock(clock sys.Clock) Option {
 	return func(c *engineConfig) { c.clock = clock }
+}
+
+// WithLogger injects a *slog.Logger (defaults to slog.Default() when nil).
+func WithLogger(l *slog.Logger) Option {
+	return func(c *engineConfig) { c.logger = l }
+}
+
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 // WithArenaBytes sets the contiguous anonymous mmap slab arena size (rounded up
@@ -425,6 +439,7 @@ type Engine struct {
 	rt          *shard.Runtime
 	adapter     *runShardAdapter
 	clock       sys.Clock
+	logger      *slog.Logger
 	initCfg     engineConfig
 	alloc       *SlabAllocator
 	index       *RunIndex
@@ -575,6 +590,10 @@ var (
 	_ sys.ConservationReporter = (*Engine)(nil)
 )
 
+func (e *Engine) log() *slog.Logger {
+	return defaultLogger(e.logger)
+}
+
 // recoveryStats counts the work that New did to recover.  New writes it, and
 // nothing changes it later.
 type recoveryStats struct {
@@ -722,12 +741,12 @@ func New(opts ...Option) (*Engine, error) {
 		engRef    atomic.Pointer[Engine]
 	)
 	if coldFS != nil {
-		cOpts := make([]cold.Option, 0, 3+len(cfg.coldOpts))
+		cOpts := make([]cold.Option, 0, 4+len(cfg.coldOpts))
 		// A cold tombstone persisted before its WAL record is durable (and
 		// committed when replication is active) could delete a run whose
 		// Delete was lost on crash or primary deposition. Lock-free read of
 		// Runtime watermarks avoids any Band 1/2 lock inversion from cold I/O.
-		cOpts = append(cOpts, cold.WithClock(cfg.clock), cold.WithDurableLSN(func() uint64 {
+		cOpts = append(cOpts, cold.WithClock(cfg.clock), cold.WithLogger(cfg.logger), cold.WithDurableLSN(func() uint64 {
 			if eng := engRef.Load(); eng != nil {
 				return eng.coldTombstoneDurableLSN()
 			}
@@ -761,8 +780,8 @@ func New(opts ...Option) (*Engine, error) {
 	)
 	if cfg.walCoord == nil && walFS != nil {
 		standaloneWALFS = walFS
-		standaloneWALOpts = make([]wal.Option, 0, 5+len(cfg.walOpts))
-		standaloneWALOpts = append(standaloneWALOpts, wal.WithClock(cfg.clock), wal.WithLZ4(cfg.lz4WAL), wal.WithWALDelay(cfg.walDelay))
+		standaloneWALOpts = make([]wal.Option, 0, 7+len(cfg.walOpts))
+		standaloneWALOpts = append(standaloneWALOpts, wal.WithClock(cfg.clock), wal.WithLogger(cfg.logger), wal.WithLZ4(cfg.lz4WAL), wal.WithWALDelay(cfg.walDelay))
 		standaloneWALOpts = append(standaloneWALOpts, cfg.walOpts...)
 		if cfg.lz4WALSet {
 			standaloneWALOpts = append(standaloneWALOpts, wal.WithLZ4(cfg.lz4WAL))
@@ -790,6 +809,7 @@ func New(opts ...Option) (*Engine, error) {
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		clock:                  cfg.clock,
+		logger:                 cfg.logger,
 		initCfg:                cfg,
 		alloc:                  alloc,
 		closeCtx:               closeCtx,
@@ -876,7 +896,7 @@ func New(opts ...Option) (*Engine, error) {
 			cfg.disarmPreReservedRunIndex = nil
 			e.initCfg = cfg
 			if cfg.runIndexBudget != nil && idx.initOverdraftBytes > 0 {
-				cfg.runIndexBudget.warnReplayOverdraft(cfg.clock.MonoNow(), "initial_reopen", cfg.shardID, idx.initDeltaBytes, idx.initOverdraftBytes)
+				cfg.runIndexBudget.warnReplayOverdraft(cfg.logger, cfg.clock.MonoNow(), "initial_reopen", cfg.shardID, idx.initDeltaBytes, idx.initOverdraftBytes)
 			}
 			if cfg.preFault {
 				idx.PreFault()
@@ -893,6 +913,7 @@ func New(opts ...Option) (*Engine, error) {
 			e.rt = r
 		},
 		Clock:                cfg.clock,
+		Logger:               cfg.logger,
 		DirtySet:             cfg.dirtySet,
 		AllowZeroInitialTerm: true,
 		StartFenced:          cfg.startFenced,
@@ -6975,10 +6996,10 @@ func (e *Engine) warnRunIndexOverdraft(deltaBytes, overdraftBytes int64) {
 	}
 	now := e.clock.MonoNow()
 	if e.inWALRecovery.Load() {
-		e.index.budget.warnReplayOverdraft(now, "wal_replay", e.shardID, deltaBytes, overdraftBytes)
+		e.index.budget.warnReplayOverdraft(e.logger, now, "wal_replay", e.shardID, deltaBytes, overdraftBytes)
 		return
 	}
-	e.index.budget.reportReplicatedApplyOverdraft(now, e.shardID, deltaBytes, overdraftBytes)
+	e.index.budget.reportReplicatedApplyOverdraft(e.logger, now, e.shardID, deltaBytes, overdraftBytes)
 }
 
 func cloneMailboxWait(w record.MailboxWait) record.MailboxWait {

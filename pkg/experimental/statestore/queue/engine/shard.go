@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -73,6 +74,7 @@ type ShardOptions struct {
 	Cold              coldqueue.ColdQueueStore
 	ColdIndex         ColdIndex
 	Clock             sys.Clock
+	Logger            *slog.Logger
 	DirtySet          *shard.DirtySet
 	Observer          queue.ReadyObserver
 	LifecycleObserver shard.LifecycleObserver
@@ -212,6 +214,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		ShardID:         opts.ShardID,
 		VShard:          opts.VShard,
 		Clock:           clk,
+		Logger:          opts.Logger,
 		Cold:            opts.Cold,
 		ColdIndex:       opts.ColdIndex,
 		MaxOverlayBytes: opts.OverlayBytes,
@@ -222,6 +225,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		TableOptions: TableOptions{
 			VShard:                     opts.VShard,
 			Clock:                      clk,
+			Logger:                     opts.Logger,
 			Cold:                       opts.Cold,
 			ColdIndex:                  opts.ColdIndex,
 			Observer:                   opts.Observer,
@@ -271,6 +275,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		WAL:                       w,
 		WALCoord:                  opts.WALCoord,
 		Clock:                     clk,
+		Logger:                    opts.Logger,
 		DirtySet:                  opts.DirtySet,
 		Observer:                  opts.LifecycleObserver,
 		Term:                      opts.Term,
@@ -306,45 +311,72 @@ func (s *Shard) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 // Table returns the shard's active *Table.
 func (s *Shard) Table() *Table { return s.adapter.Table() }
 
+// readBudget uses the configured limit while a snapshot install or close
+// prevents a table pin.  the caller must accept a nil table in that case.
+func (s *Shard) readBudget(read func(*Table) int64) int64 {
+	var value int64
+	if err := s.withTablePinned(false, func(tbl *Table) error {
+		value = read(tbl)
+		return nil
+	}); err != nil {
+		return read(nil)
+	}
+	return value
+}
+
 // ArenaMaxBytes returns the shard's current off-heap user-data arena cap in
 // bytes (0 = unbounded).
 func (s *Shard) ArenaMaxBytes() int64 {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return 0
 	}
-	return s.adapter.arenaMaxBytes()
+	return s.readBudget(s.adapter.arenaMaxBytes)
 }
 
 // SetArenaMaxBytes dynamically updates the active Table's off-heap user-data
 // arena cap (and adaptive hot DRAM budget when maxBytes > 0), persisting the
 // override across any subsequent Table replacement (such as snapshot restore).
 func (s *Shard) SetArenaMaxBytes(maxBytes int64) {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return
 	}
-	s.adapter.setArenaMaxBytes(maxBytes)
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	s.adapter.budgetMu.Lock()
+	s.adapter.arenaMaxOverride.Store(maxBytes)
+	s.adapter.hasArenaMaxOverride.Store(true)
+	s.adapter.budgetMu.Unlock()
+	_ = s.withTablePinnedForBudget(func(tbl *Table) error {
+		s.adapter.budgetMu.Lock()
+		tbl.SetArenaMaxBytes(s.adapter.arenaMaxOverride.Load())
+		s.adapter.budgetMu.Unlock()
+		return nil
+	})
 }
 
 // ArenaOverLimitBytes returns the active Table's off-heap user-data arena
 // bytes currently allocated above ArenaMaxBytes (0 when unbounded or within
 // cap).
 func (s *Shard) ArenaOverLimitBytes() int64 {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return 0
 	}
-	if tbl := s.adapter.Table(); tbl != nil {
+	return s.readBudget(func(tbl *Table) int64 {
+		if tbl == nil {
+			return 0
+		}
 		return tbl.ArenaOverLimitBytes()
-	}
-	return 0
+	})
 }
 
 // FinalizePoolMaxBytes returns the shard's configured cap in bytes for the
 // dedicated 64-byte finalize slab pool (0 = unlimited).
 func (s *Shard) FinalizePoolMaxBytes() int64 {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return 0
 	}
-	return s.adapter.finalizePoolMaxBytes()
+	return s.readBudget(s.adapter.finalizePoolMaxBytes)
 }
 
 // SetFinalizePoolMaxBytes dynamically updates the shard's cap in bytes for the
@@ -352,28 +384,57 @@ func (s *Shard) FinalizePoolMaxBytes() int64 {
 // below arenaFinalizeChunkSize clamp to arenaFinalizeChunkSize), persisting
 // across any subsequent Table replacement.
 func (s *Shard) SetFinalizePoolMaxBytes(maxBytes int64) {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return
 	}
-	s.adapter.setFinalizePoolMaxBytes(maxBytes)
+	if maxBytes <= 0 {
+		maxBytes = 0
+	} else if maxBytes < arenaFinalizeChunkSize {
+		maxBytes = arenaFinalizeChunkSize
+	}
+	s.adapter.budgetMu.Lock()
+	s.adapter.finalizeMaxOverride.Store(maxBytes)
+	s.adapter.hasFinalizeMaxOverride.Store(true)
+	s.adapter.budgetMu.Unlock()
+	_ = s.withTablePinnedForBudget(func(tbl *Table) error {
+		s.adapter.budgetMu.Lock()
+		tbl.SetFinalizePoolMaxBytes(s.adapter.finalizeMaxOverride.Load())
+		s.adapter.budgetMu.Unlock()
+		return nil
+	})
 }
 
 // MaxOverlayBytes returns the shard's effective overlay memory budget in bytes.
 func (s *Shard) MaxOverlayBytes() int64 {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return 0
 	}
-	return s.adapter.maxOverlayBytes()
+	return s.readBudget(s.adapter.maxOverlayBytes)
 }
 
 // SetMaxOverlayBytes dynamically updates the shard's overlay memory budget in
 // bytes (<= 0 resets to DefaultOverlayBytes), race-freely across both primary
 // staging and follower batch admission, and persisting across Table swaps.
 func (s *Shard) SetMaxOverlayBytes(maxBytes int64) {
-	if s == nil || s.adapter == nil {
+	if s == nil || s.adapter == nil || s.rt == nil {
 		return
 	}
-	s.adapter.setMaxOverlayBytes(maxBytes)
+	if maxBytes <= 0 {
+		maxBytes = DefaultOverlayBytes
+	}
+	s.adapter.budgetMu.Lock()
+	s.adapter.maxOverlayOverride.Store(maxBytes)
+	s.adapter.hasMaxOverlayOverride.Store(true)
+	if s.adapter.staging != nil {
+		s.adapter.staging.maxOverlayBytes.Store(maxBytes)
+	}
+	s.adapter.budgetMu.Unlock()
+	_ = s.withTablePinnedForBudget(func(tbl *Table) error {
+		s.adapter.budgetMu.Lock()
+		tbl.SetOverlayBudget(s.adapter.maxOverlayOverride.Load())
+		s.adapter.budgetMu.Unlock()
+		return nil
+	})
 }
 
 // ColdIndexCompactionStats returns Pebble LSM compaction backlog and L0 table

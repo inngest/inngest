@@ -3,7 +3,6 @@ package shard
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
@@ -359,7 +358,7 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	// unfenceMu.
 	err := markerStore.WriteInstallMarker()
 	if err != nil {
-		slog.Warn("shard: write install marker failed during stuck-fenced escalation", "shard_id", r.shardID, "err", err)
+		r.log().Warn("shard: write install marker failed during stuck-fenced escalation", "shard_id", r.shardID, "err", err)
 	} else {
 		r.emitTrace("shard.escalate.after_marker", "ReleaseFloorWriteMarker", RecordID{}, nil)
 	}
@@ -426,7 +425,7 @@ func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 		return
 	}
 	if err := markerStore.WriteInstallMarker(); err != nil {
-		slog.Warn("shard: write install marker failed during catchup WAL release", "shard_id", r.shardID, "err", err)
+		r.log().Warn("shard: write install marker failed during catchup WAL release", "shard_id", r.shardID, "err", err)
 		return
 	}
 	if r.walRegistered.Swap(false) {

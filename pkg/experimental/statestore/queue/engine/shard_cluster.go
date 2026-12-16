@@ -180,6 +180,20 @@ func (s *Shard) withTablePinned(wait bool, fn func(*Table) error) error {
 	return mapShardErr(err)
 }
 
+// withTablePinnedForBudget pins the active Table without fast-failing on
+// Wiping() so dynamic budget updates racing with a WipeForInstall that aborts
+// in WriteInstallMarker still apply to the surviving Table.
+func (s *Shard) withTablePinnedForBudget(fn func(*Table) error) error {
+	err := s.rt.WithEnginePinned(true, func(shard.Engine) error {
+		tbl := s.adapter.Table()
+		if tbl == nil {
+			return shard.ErrClosed
+		}
+		return fn(tbl)
+	})
+	return mapShardErr(err)
+}
+
 // UnhealthyError returns the latched fatal storage error or WAL halt, or nil.
 func (s *Shard) UnhealthyError() error { return s.rt.UnhealthyError() }
 

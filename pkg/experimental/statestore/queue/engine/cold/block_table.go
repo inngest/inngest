@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"sync"
@@ -25,6 +26,7 @@ const (
 type Options struct {
 	FS                    sys.FileStore
 	Clock                 sys.Clock
+	Logger                *slog.Logger
 	IOPool                *sys.IOPool
 	IOWorkers             int
 	SyncIO                bool
@@ -344,6 +346,7 @@ type pendingSnapshotPin struct {
 type ODirectFIFOWheelStore struct {
 	fs         sys.FileStore
 	clock      sys.Clock
+	logger     *slog.Logger
 	io         *sys.IOPool
 	ownsIOPool bool
 	dirLock    io.Closer
@@ -493,6 +496,7 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 	s := &ODirectFIFOWheelStore{
 		fs:                          opts.FS,
 		clock:                       opts.Clock,
+		logger:                      opts.Logger,
 		io:                          ioPool,
 		ownsIOPool:                  ownsPool,
 		dirLock:                     dirLock,

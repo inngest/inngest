@@ -374,6 +374,13 @@ func TestNodeWALCoordinatorDualVolumeIndependentHysteresis(t *testing.T) {
 	if free, tot, full := coord.DataDiskSpaceSnapshot(); free != dataFree9 || tot != dataTotal || !full {
 		t.Fatalf("DataDiskSpaceSnapshot = (%d, %d, %v), want (%d, %d, true)", free, tot, full, dataFree9, dataTotal)
 	}
+	walVol, dataVol := coord.DiskSpaceByVolume()
+	if !walVol.Known || walVol.FreeBytes != (walTotal*90)/100 || walVol.TotalBytes != walTotal || walVol.DiskFull {
+		t.Fatalf("DiskSpaceByVolume walVol = %+v, want known healthy WAL", walVol)
+	}
+	if !dataVol.Known || dataVol.FreeBytes != dataFree9 || dataVol.TotalBytes != dataTotal || !dataVol.DiskFull {
+		t.Fatalf("DiskSpaceByVolume dataVol = %+v, want known full data", dataVol)
+	}
 
 	// Updating healthy WAL again must NOT clear DataDir's tripped state (no cross-flapping).
 	if full := coord.UpdateDiskSpace((walTotal*90)/100, walTotal); !full {
@@ -664,6 +671,7 @@ func TestNodeWALCoordinatorSetDiskSpaceLimitsHysteresisAndConcurrency(t *testing
 					_ = coord.DiskFull()
 					_, _, _ = coord.DiskSpaceSnapshot()
 					_, _, _ = coord.DataDiskSpaceSnapshot()
+					_, _ = coord.DiskSpaceByVolume()
 				}
 			}
 		}()

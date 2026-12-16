@@ -982,7 +982,7 @@ func (s *ODirectFIFOWheelStore) Quarantine(lsn uint64, now time.Time, level slog
 			blockFiles = append(blockFiles, name)
 		}
 	}
-	if err := sys.QuarantineFiles(s.fs, blockFiles, "coldqueue", lsn, now, level, attrs...); err != nil {
+	if err := sys.QuarantineFilesWithLogger(s.fs, blockFiles, "coldqueue", lsn, now, s.logger, level, attrs...); err != nil {
 		return fmt.Errorf("coldqueue: quarantine blocks: %w", err)
 	}
 

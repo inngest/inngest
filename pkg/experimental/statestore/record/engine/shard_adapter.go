@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"sync/atomic"
 	"syscall"
@@ -407,7 +406,7 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 		coldBlocks = e.cold.Stats().AllocatedColdBlocks
 	}
 	if a.hasWALInit && a.walDurInit == 0 && (flsn > 0 || coldBlocks > 0 || hasColdTombs) {
-		slog.Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
+		e.log().Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
 			"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", uint64(0), "cold_blocks", coldBlocks)
 	}
 
@@ -541,13 +540,13 @@ func (a *runShardAdapter) AbortSnapshotInstall() error {
 	e.lifecycleMu.UnlockAll()
 
 	if err := e.removeRunSnapshotCut(); err != nil {
-		slog.Error("statestore: failed to remove run cut during aborted snapshot install",
+		e.log().Error("statestore: failed to remove run cut during aborted snapshot install",
 			"shard_id", e.shardID, "err", err)
 		return err
 	}
 	if e.cold != nil {
 		if err := e.cold.WipeForInstall(); err != nil {
-			slog.Error("statestore: failed to wipe cold store during aborted snapshot install",
+			e.log().Error("statestore: failed to wipe cold store during aborted snapshot install",
 				"shard_id", e.shardID, "err", err)
 			return err
 		}

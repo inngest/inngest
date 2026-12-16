@@ -95,8 +95,9 @@ type pendingPin struct {
 // Manager owns checkpoint pin directories, install staging, quarantine, and
 // sibling install markers for a single Pebble directory.
 type Manager struct {
-	dir string
-	fs  vfs.FS
+	dir    string
+	fs     vfs.FS
+	logger *slog.Logger
 
 	instanceID atomic.Uint64
 
@@ -114,9 +115,26 @@ type Manager struct {
 	activeInstallIO int
 }
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+func (m *Manager) log() *slog.Logger {
+	return defaultLogger(m.logger)
+}
+
 // NewManager constructs a Manager for Pebble directory dir on fs (defaulting to
 // vfs.Default when fs is nil). dir must be non-empty and non-root.
 func NewManager(dir string, fs vfs.FS) (*Manager, error) {
+	return NewManagerWithLogger(dir, fs, nil)
+}
+
+// NewManagerWithLogger constructs a Manager like NewManager using logger
+// (defaulting to slog.Default() when nil).
+func NewManagerWithLogger(dir string, fs vfs.FS, logger *slog.Logger) (*Manager, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("%w: empty dir", ErrInvalidArg)
 	}
@@ -131,6 +149,7 @@ func NewManager(dir string, fs vfs.FS) (*Manager, error) {
 	m := &Manager{
 		dir:         dir,
 		fs:          fs,
+		logger:      logger,
 		pinsByID:    make(map[uint64]*pinnedCheckpoint),
 		pendingPins: make(map[uint64]*pendingPin),
 	}
@@ -1166,9 +1185,10 @@ func (m *Manager) Quarantine(targetDir string, lsn uint64, now time.Time, level 
 	if err != nil {
 		return err
 	}
+	logr := m.log()
 	logAttrs := append(slices.Clone(attrs), "bytes", size)
 	if size > sys.QuarantineMaxBytes {
-		slog.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", logAttrs...)
+		logr.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", logAttrs...)
 		return errors.Join(m.fs.RemoveAll(targetDir), SyncParentDir(m.fs, parentDir))
 	}
 
@@ -1195,7 +1215,7 @@ func (m *Manager) Quarantine(targetDir string, lsn uint64, now time.Time, level 
 	if err := errors.Join(SyncDir(m.fs, quarRoot), SyncParentDir(m.fs, parentDir)); err != nil {
 		return err
 	}
-	slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
+	logr.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(logAttrs, "entry", entry)...)
 
 	names, err := m.fs.List(quarRoot)
 	if err != nil {
@@ -1207,12 +1227,12 @@ func (m *Manager) Quarantine(targetDir string, lsn uint64, now time.Time, level 
 		full := m.fs.PathJoin(quarRoot, n)
 		sz, szErr := m.dirTotalBytes(full)
 		if szErr != nil {
-			slog.Warn("statestore: failed to measure quarantine entry", append(logAttrs, "entry", n, "err", szErr)...)
+			logr.Warn("statestore: failed to measure quarantine entry", append(logAttrs, "entry", n, "err", szErr)...)
 			continue
 		}
 		if total+sz > sys.QuarantineMaxBytes {
 			if rmErr := m.fs.RemoveAll(full); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				slog.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", n, "err", rmErr)...)
+				logr.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", n, "err", rmErr)...)
 			}
 			continue
 		}

@@ -61,6 +61,7 @@ type Option func(*walConfig)
 
 type walConfig struct {
 	clock            sys.Clock
+	logger           *slog.Logger
 	segmentBytes     int64
 	maxBatchBytes    int
 	lz4Enabled       bool
@@ -88,6 +89,28 @@ func WithClock(c sys.Clock) Option {
 			cfg.clock = c
 		}
 	}
+}
+
+// WithLogger injects a *slog.Logger (defaults to slog.Default() when nil).
+func WithLogger(l *slog.Logger) Option {
+	return func(cfg *walConfig) {
+		cfg.logger = l
+	}
+}
+
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+// Logger returns the WAL's configured logger, falling back to slog.Default().
+func (w *WAL) Logger() *slog.Logger {
+	if w == nil {
+		return slog.Default()
+	}
+	return defaultLogger(w.logger)
 }
 
 // WithSegmentBytes sets the target byte size at which an active WAL segment
@@ -407,6 +430,7 @@ type WAL struct {
 	fs               sys.FileStore
 	lock             io.Closer // lockName on fs, nil when fs is not a sys.Locker
 	clock            sys.Clock
+	logger           *slog.Logger
 	segmentBytes     int64
 	maxBatchBytes    int
 	lz4Enabled       bool
@@ -563,6 +587,7 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 		fs:                 fs,
 		lock:               lock,
 		clock:              cfg.clock,
+		logger:             cfg.logger,
 		segmentBytes:       cfg.segmentBytes,
 		maxBatchBytes:      cfg.maxBatchBytes,
 		lz4Enabled:         cfg.lz4Enabled,
@@ -2814,7 +2839,7 @@ func (w *WAL) haltLocked(op string, cause error) error {
 			w.haltErrStr = cause.Error()
 		}
 		w.haltedAtomic.Store(true)
-		slog.Error("wal: permanently halted on I/O error", "op", op, "err", cause)
+		w.Logger().Error("wal: permanently halted on I/O error", "op", op, "err", cause)
 	}
 	w.stopFlushTimerLocked()
 	// a failed reset can leave the staged LSN below the last synced

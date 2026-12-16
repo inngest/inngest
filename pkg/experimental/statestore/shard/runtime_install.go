@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -66,7 +65,7 @@ func (r *Runtime) WipeForInstall() error {
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		markerErr = markerStore.WriteInstallMarker()
 		if markerErr != nil {
-			slog.Warn("shard: write install marker failed during wipe", "shard_id", r.shardID, "err", markerErr)
+			r.log().Warn("shard: write install marker failed during wipe", "shard_id", r.shardID, "err", markerErr)
 		}
 	}
 
@@ -328,13 +327,13 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	sim.BuggifyYield("shard.install.before_remove_marker")
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		if err := markerStore.RemoveInstallMarker(); err != nil {
-			slog.Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
+			r.log().Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
 			// RemoveInstallMarker may have unlinked install.inprogress before
 			// SyncDir failed, while the WAL already contains RecShardReset(snapLSN).
 			// Best-effort re-write the marker now so recovery and any subsequent
 			// AbortSnapshotInstall see a durable marker on disk.
 			if reWriteErr := markerStore.WriteInstallMarker(); reWriteErr != nil {
-				slog.Warn("shard: re-write install marker failed after remove error during snapshot reset",
+				r.log().Warn("shard: re-write install marker failed after remove error during snapshot reset",
 					"shard_id", r.shardID, "err", reWriteErr)
 				// Without a durable install marker on disk, forgetting the shard
 				// would allow another shard to reclaim the WAL segment containing
@@ -472,7 +471,7 @@ func (r *Runtime) AbortSnapshotInstall() error {
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
 		hasMarkerStore = true
 		if markerErr := markerStore.WriteInstallMarker(); markerErr != nil {
-			slog.Warn("shard: write install marker failed during abort; preserving installed snapshot data",
+			r.log().Warn("shard: write install marker failed during abort; preserving installed snapshot data",
 				"shard_id", r.shardID, "err", markerErr)
 			abortErr = markerErr
 			markerOK = false

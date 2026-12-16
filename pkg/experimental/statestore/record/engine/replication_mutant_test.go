@@ -166,8 +166,8 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 		{
 			Name:       "BugFlushRunAboveCommit",
 			File:       "tiering.go",
-			Anchor:     "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, nil\n\t\t\t}\n\t\t}",
-			Replace:    "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif false && (lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint) {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, nil\n\t\t\t}\n\t\t}",
+			Anchor:     "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
+			Replace:    "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif false && (lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint) {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
 			TargetTest: "^TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted$",
 			BugCfg:     "RunPipeline_BugFlushAboveCommit.cfg",
 		},
@@ -346,18 +346,18 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 		{
 			Name:       "BugQuarantineWipesBeforeInstallMarker",
 			File:       "../../shard/runtime_recover.go",
-			Anchor:     "\tif hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed during quarantine\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+			Anchor:     "\tif hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tr.log().Warn(\"shard: write install marker failed during quarantine\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
 			Replace:    "",
 			TargetTest: "^TestQuarantineCrashAfterColdWipeKeepsInstallMarker$",
 			BugCfg:     "RunPipeline_BugQuarantineSkipsMarkerFirst.cfg",
 			Also: []runEngineEdit{
 				{
-					Anchor:  "\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+					Anchor:  "\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tr.log().Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
 					Replace: "",
 				},
 				{
 					Anchor:  "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n",
-					Replace: "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tslog.Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+					Replace: "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tr.log().Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
 				},
 			},
 		},

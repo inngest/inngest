@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -873,6 +874,7 @@ type ShardEngineAdapterConfig struct {
 	ShardID         uint32
 	VShard          coldqueue.VShardID
 	Clock           sys.Clock
+	Logger          *slog.Logger
 	Cold            coldqueue.ColdQueueStore
 	ColdIndex       ColdIndex
 	TableOptions    TableOptions
@@ -899,6 +901,11 @@ type ShardEngineAdapter struct {
 	table     atomic.Pointer[Table]
 	tableGen  atomic.Uint64
 
+	// budgetMu is a leaf mutex serializing dynamic budget override updates,
+	// pinned Table.Set* applications, and swapTable override propagation.
+	// Never hold budgetMu across Runtime calls (such as WithEnginePinned) or
+	// Table.Close.
+	budgetMu               sync.Mutex
 	arenaMaxOverride       atomic.Int64
 	hasArenaMaxOverride    atomic.Bool
 	finalizeMaxOverride    atomic.Int64
@@ -950,6 +957,9 @@ func NewShardEngineAdapter(cfg ShardEngineAdapterConfig) *ShardEngineAdapter {
 	baseOpts := cfg.TableOptions
 	baseOpts.VShard = vshard
 	baseOpts.Clock = clk
+	if cfg.Logger != nil {
+		baseOpts.Logger = cfg.Logger
+	}
 	baseOpts.Cold = cold
 	baseOpts.ColdIndex = coldIdx
 	if baseOpts.LeaseTokenPrefix == 0 && cfg.ShardID > 0 && uint64(cfg.ShardID) <= queue.MaxLeaseTokenShardID {
@@ -996,19 +1006,8 @@ func (a *ShardEngineAdapter) Table() *Table {
 	return a.table.Load()
 }
 
-func (a *ShardEngineAdapter) setArenaMaxBytes(maxBytes int64) {
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
-	a.arenaMaxOverride.Store(maxBytes)
-	a.hasArenaMaxOverride.Store(true)
-	if tbl := a.table.Load(); tbl != nil {
-		tbl.SetArenaMaxBytes(maxBytes)
-	}
-}
-
-func (a *ShardEngineAdapter) arenaMaxBytes() int64 {
-	if tbl := a.table.Load(); tbl != nil {
+func (a *ShardEngineAdapter) arenaMaxBytes(tbl *Table) int64 {
+	if tbl != nil {
 		return tbl.ArenaMaxBytes()
 	}
 	if a.hasArenaMaxOverride.Load() {
@@ -1017,21 +1016,8 @@ func (a *ShardEngineAdapter) arenaMaxBytes() int64 {
 	return a.baseOpts.ArenaMaxBytes
 }
 
-func (a *ShardEngineAdapter) setFinalizePoolMaxBytes(maxBytes int64) {
-	if maxBytes <= 0 {
-		maxBytes = 0
-	} else if maxBytes < arenaFinalizeChunkSize {
-		maxBytes = arenaFinalizeChunkSize
-	}
-	a.finalizeMaxOverride.Store(maxBytes)
-	a.hasFinalizeMaxOverride.Store(true)
-	if tbl := a.table.Load(); tbl != nil {
-		tbl.SetFinalizePoolMaxBytes(maxBytes)
-	}
-}
-
-func (a *ShardEngineAdapter) finalizePoolMaxBytes() int64 {
-	if tbl := a.table.Load(); tbl != nil {
+func (a *ShardEngineAdapter) finalizePoolMaxBytes(tbl *Table) int64 {
+	if tbl != nil {
 		return tbl.FinalizePoolMaxBytes()
 	}
 	if a.hasFinalizeMaxOverride.Load() {
@@ -1046,29 +1032,17 @@ func (a *ShardEngineAdapter) finalizePoolMaxBytes() int64 {
 	return a.baseOpts.FinalizePoolMaxBytes
 }
 
-func (a *ShardEngineAdapter) setMaxOverlayBytes(maxBytes int64) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultOverlayBytes
-	}
-	a.maxOverlayOverride.Store(maxBytes)
-	a.hasMaxOverlayOverride.Store(true)
+func (a *ShardEngineAdapter) maxOverlayBytes(tbl *Table) int64 {
 	if a.staging != nil {
-		a.staging.maxOverlayBytes.Store(maxBytes)
+		if b := a.staging.maxOverlayBytes.Load(); b != 0 {
+			return b
+		}
 	}
-	if tbl := a.table.Load(); tbl != nil {
-		tbl.SetOverlayBudget(maxBytes)
-	}
-}
-
-func (a *ShardEngineAdapter) maxOverlayBytes() int64 {
-	if a.staging != nil {
-		return a.staging.effectiveBudget(a.table.Load())
+	if tbl != nil {
+		return tbl.OverlayBudget()
 	}
 	if a.hasMaxOverlayOverride.Load() {
 		return a.maxOverlayOverride.Load()
-	}
-	if tbl := a.table.Load(); tbl != nil {
-		return tbl.OverlayBudget()
 	}
 	if a.baseOpts.OverlayBytes > 0 {
 		return a.baseOpts.OverlayBytes
@@ -1152,6 +1126,7 @@ func (a *ShardEngineAdapter) wrapObserver(gen uint64, obs queue.ReadyObserver) q
 
 func (a *ShardEngineAdapter) newTable() (*Table, error) {
 	opts := a.baseOpts
+	a.budgetMu.Lock()
 	if a.hasArenaMaxOverride.Load() {
 		ov := a.arenaMaxOverride.Load()
 		opts.ArenaMaxBytes = ov
@@ -1170,6 +1145,7 @@ func (a *ShardEngineAdapter) newTable() (*Table, error) {
 	if a.hasMaxOverlayOverride.Load() {
 		opts.OverlayBytes = a.maxOverlayOverride.Load()
 	}
+	a.budgetMu.Unlock()
 	if opts.Observer != nil {
 		gen := a.tableGen.Add(1)
 		opts.Observer = a.wrapObserver(gen, opts.Observer)
@@ -1178,9 +1154,7 @@ func (a *ShardEngineAdapter) newTable() (*Table, error) {
 }
 
 func (a *ShardEngineAdapter) swapTable(next *Table) {
-	if old := a.table.Swap(next); old != nil && old != next {
-		_ = old.Close()
-	}
+	a.budgetMu.Lock()
 	if next != nil {
 		if a.hasArenaMaxOverride.Load() {
 			next.SetArenaMaxBytes(a.arenaMaxOverride.Load())
@@ -1191,6 +1165,11 @@ func (a *ShardEngineAdapter) swapTable(next *Table) {
 		if a.hasMaxOverlayOverride.Load() {
 			next.SetOverlayBudget(a.maxOverlayOverride.Load())
 		}
+	}
+	old := a.table.Swap(next)
+	a.budgetMu.Unlock()
+	if old != nil && old != next {
+		_ = old.Close()
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -425,7 +424,7 @@ func (r *Runtime) quarantineAndResetLocked(
 	}
 	if hasMarkerStore {
 		if err := markerStore.WriteInstallMarker(); err != nil {
-			slog.Warn("shard: write install marker failed during quarantine", "shard_id", r.shardID, "err", err)
+			r.log().Warn("shard: write install marker failed during quarantine", "shard_id", r.shardID, "err", err)
 			return err
 		}
 	}
@@ -469,7 +468,7 @@ func (r *Runtime) finishQuarantineStartupLocked(
 func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMarkerStore bool, writeMarker bool) error {
 	if writeMarker && hasMarkerStore {
 		if err := markerStore.WriteInstallMarker(); err != nil {
-			slog.Warn("shard: write install marker failed entering catchup", "shard_id", r.shardID, "err", err)
+			r.log().Warn("shard: write install marker failed entering catchup", "shard_id", r.shardID, "err", err)
 			return err
 		}
 	}

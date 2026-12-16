@@ -621,8 +621,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugRebuildCallbackErrorNoLatch",
 			File:       "runtime_follower.go",
-			Anchor:     "\t\t\tr.unfenceMu.Lock()\n\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\tr.unfenceMu.Unlock()\n\t\t\tr.broadcastCommitWaiters()\n\t\t\tr.broadcastApplyWaiters()\n\t\t\tif ms, ok := r.engine.(InstallMarkerStore); ok {\n\t\t\t\tif mErr := ms.WriteInstallMarker(); mErr != nil {\n\t\t\t\t\tslog.Warn(\"shard: write install marker failed after rebuild callback error\"",
-			Replace:    "\t\t\tif ms, ok := r.engine.(InstallMarkerStore); ok {\n\t\t\t\tif mErr := ms.WriteInstallMarker(); mErr != nil {\n\t\t\t\t\tslog.Warn(\"shard: write install marker failed after rebuild callback error\"",
+			Anchor:     "\t\t\tr.unfenceMu.Lock()\n\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\tr.unfenceMu.Unlock()\n\t\t\tr.broadcastCommitWaiters()\n\t\t\tr.broadcastApplyWaiters()\n\t\t\tif ms, ok := r.engine.(InstallMarkerStore); ok {\n\t\t\t\tif mErr := ms.WriteInstallMarker(); mErr != nil {\n\t\t\t\t\tr.log().Warn(\"shard: write install marker failed after rebuild callback error\"",
+			Replace:    "\t\t\tif ms, ok := r.engine.(InstallMarkerStore); ok {\n\t\t\t\tif mErr := ms.WriteInstallMarker(); mErr != nil {\n\t\t\t\t\tr.log().Warn(\"shard: write install marker failed after rebuild callback error\"",
 			TargetTest: "^TestRuntimePreCommitRebuildCallbackErrorLatchesNeedsCatchup$",
 		},
 		{

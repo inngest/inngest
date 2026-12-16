@@ -191,6 +191,8 @@ type PebbleColdIndexOptions struct {
 	// MemTableBytes is the Pebble memtable size. Zero defaults to
 	// DefaultColdIndexMemTableBytes (4 MiB).
 	MemTableBytes uint64
+	// Logger is an optional *slog.Logger (defaults to slog.Default() when nil).
+	Logger *slog.Logger
 }
 
 // PebbleColdIndex implements ColdIndex on top of an un-WALed Pebble v2 DB with
@@ -254,7 +256,7 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("statestore/queue: PebbleColdIndex requires non-empty Dir: %w", ErrColdIndexInvalidArg)
 	}
-	snap, err := pebblesnap.NewManager(opts.Dir, opts.FS)
+	snap, err := pebblesnap.NewManagerWithLogger(opts.Dir, opts.FS, opts.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("statestore/queue: PebbleColdIndex %v: %w", err, ErrColdIndexInvalidArg)
 	}

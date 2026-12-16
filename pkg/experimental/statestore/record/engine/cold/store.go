@@ -37,6 +37,7 @@ type Option func(*storeConfig)
 
 type storeConfig struct {
 	clock                 sys.Clock
+	logger                *slog.Logger
 	ioWorkers             int
 	syncIO                bool
 	syncIOSet             bool
@@ -86,6 +87,20 @@ func WithClock(c sys.Clock) Option {
 			cfg.clock = c
 		}
 	}
+}
+
+// WithLogger injects a *slog.Logger (defaults to slog.Default() when nil).
+func WithLogger(l *slog.Logger) Option {
+	return func(cfg *storeConfig) {
+		cfg.logger = l
+	}
+}
+
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 // WithIOWorkers configures the number of runtime.LockOSThread()-pinned I/O
@@ -311,6 +326,7 @@ type Store struct {
 	fs                   sys.FileStore
 	lock                 io.Closer // lockName on fs, nil when fs is not a sys.Locker
 	clock                sys.Clock
+	logger               *slog.Logger
 	io                   *sys.IOPool
 	defragMaxBytesPerSec int64
 	durableLSN           func() uint64
@@ -450,6 +466,7 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		fs:                   fs,
 		lock:                 lock,
 		clock:                cfg.clock,
+		logger:               cfg.logger,
 		io:                   sys.NewIOPool(cfg.ioWorkers, syncMode),
 		defragMaxBytesPerSec: cfg.defragMaxBytesPerSec,
 		durableLSN:           cfg.durableLSN,
@@ -661,7 +678,7 @@ func (s *Store) latchHalt(err error) error {
 	s.halted.Store(true)
 	s.haltMu.Unlock()
 	if firstHalt {
-		slog.Error("cold: permanently halted on I/O error", "err", err)
+		defaultLogger(s.logger).Error("cold: permanently halted on I/O error", "err", err)
 	}
 	return fmt.Errorf("%w: %v", ErrColdHalted, err)
 }

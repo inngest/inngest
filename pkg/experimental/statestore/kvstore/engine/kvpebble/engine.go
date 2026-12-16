@@ -86,6 +86,8 @@ type Options struct {
 	// it, a value of 16 KiB or more goes to a blob file and a compaction
 	// does not write it again.
 	DisableValueSeparation bool
+	// Logger is an optional *slog.Logger (defaults to slog.Default() when nil).
+	Logger *slog.Logger
 }
 
 type inFlightFlush struct {
@@ -145,7 +147,8 @@ func (l *eventLogLimiter) allow(interval time.Duration) (bool, uint64) {
 // Engine is a kvengine.Engine on one Pebble database.  no method can be
 // called after Close.
 type Engine struct {
-	db *pebble.DB
+	db     *pebble.DB
+	logger *slog.Logger
 
 	// applyMu makes Apply and the copy step of Checkpoint exclusive.  it
 	// also guards batch and the scratch buffers.
@@ -227,6 +230,17 @@ var (
 	_ kvengine.ValueGetterWithMaxBytes = (*Engine)(nil)
 )
 
+func defaultLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+func (e *Engine) log() *slog.Logger {
+	return defaultLogger(e.logger)
+}
+
 // Open opens the database in opts.Dir and creates it when it does not exist.
 func Open(opts Options) (*Engine, error) {
 	return open(opts, false)
@@ -238,6 +252,7 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		memTableSize = DefaultMemTableBytes
 	}
 	e := &Engine{
+		logger:                opts.Logger,
 		closed:                make(chan struct{}),
 		stallWake:             make(chan struct{}, 1),
 		bgErr:                 make(chan error, 1),
@@ -502,7 +517,7 @@ func (e *Engine) onBackgroundError(err error) {
 	e.otherBgErrors.Add(1)
 	e.setLastBgErrMsg(err)
 	if ok, suppressed := e.otherBgErrLog.allow(pebbleEventLogInterval); ok {
-		slog.Error("kvpebble: background error", "err", err, "suppressed", suppressed)
+		e.log().Error("kvpebble: background error", "err", err, "suppressed", suppressed)
 	}
 	select {
 	case e.bgErr <- err:
@@ -533,7 +548,7 @@ func (e *Engine) onCompactionEnd(info pebble.CompactionInfo) {
 		e.compactionErrors.Add(1)
 		e.setLastBgErrMsg(info.Err)
 		if allow, suppressed := e.compactionErrLog.allow(pebbleEventLogInterval); allow {
-			slog.Error("kvpebble: compaction error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
+			e.log().Error("kvpebble: compaction error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
 		}
 	}
 	e.signalStallWake()
@@ -561,7 +576,7 @@ func (e *Engine) onFlushEnd(info pebble.FlushInfo) {
 		e.flushErrors.Add(1)
 		e.setLastBgErrMsg(info.Err)
 		if allow, suppressed := e.flushErrLog.allow(pebbleEventLogInterval); allow {
-			slog.Error("kvpebble: flush error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
+			e.log().Error("kvpebble: flush error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
 		}
 		select {
 		case e.bgErr <- info.Err:
@@ -575,7 +590,7 @@ func (e *Engine) onWriteStallBegin(info pebble.WriteStallBeginInfo) {
 	active := e.writeStallCount.Add(1)
 	e.writeStallTotal.Add(1)
 	if allow, suppressed := e.writeStallLog.allow(pebbleEventLogInterval); allow {
-		slog.Warn("kvpebble: write stall begin", "reason", info.Reason, "active_stalls", active, "suppressed", suppressed)
+		e.log().Warn("kvpebble: write stall begin", "reason", info.Reason, "active_stalls", active, "suppressed", suppressed)
 	}
 }
 

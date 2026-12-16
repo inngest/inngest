@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -786,7 +785,7 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 		r.broadcastApplyWaiters()
 		if ms, ok := r.engine.(InstallMarkerStore); ok {
 			if mErr := ms.WriteInstallMarker(); mErr != nil {
-				slog.Warn("shard: write install marker failed during rollback escalation", "shard_id", r.shardID, "err", mErr)
+				r.log().Warn("shard: write install marker failed during rollback escalation", "shard_id", r.shardID, "err", mErr)
 				return fmt.Errorf("%w (floor=%d > maxLSN=%d): %w", ErrNeedsCatchup, floor, maxLSN, mErr)
 			}
 		}
@@ -1019,7 +1018,7 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		var markerErr error
 		if ms, ok := r.engine.(InstallMarkerStore); ok {
 			if mErr := ms.WriteInstallMarker(); mErr != nil {
-				slog.Warn("shard: write install marker failed during rebuild rollback refusal", "shard_id", r.shardID, "err", mErr)
+				r.log().Warn("shard: write install marker failed during rebuild rollback refusal", "shard_id", r.shardID, "err", mErr)
 				markerErr = mErr
 			}
 		}
@@ -1209,7 +1208,7 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 			r.broadcastApplyWaiters()
 			if ms, ok := r.engine.(InstallMarkerStore); ok {
 				if mErr := ms.WriteInstallMarker(); mErr != nil {
-					slog.Warn("shard: write install marker failed after rebuild callback error", "shard_id", r.shardID, "err", mErr)
+					r.log().Warn("shard: write install marker failed after rebuild callback error", "shard_id", r.shardID, "err", mErr)
 				}
 			}
 			return err

@@ -582,6 +582,13 @@ func TestCheckpointRestoreAndSnapshotInstallExceedingShrunkArenaCap(t *testing.T
 
 	// Install the primary's snapshot onto the shrunk receiver shard.
 	require.NoError(t, recv.WipeForInstall())
+	// the old table is gone.  the replacement must use limits set during the install.
+	recv.SetFinalizePoolMaxBytes(1 << 20)
+	recv.SetMaxOverlayBytes(8 << 20)
+	require.Equal(t, shrunkCap, recv.ArenaMaxBytes())
+	require.Zero(t, recv.ArenaOverLimitBytes())
+	require.Equal(t, int64(1<<20), recv.FinalizePoolMaxBytes())
+	require.Equal(t, int64(8<<20), recv.MaxOverlayBytes())
 	buf := make([]byte, 64<<10)
 	for _, f := range files {
 		for off := int64(0); off < f.Size; {
@@ -605,6 +612,9 @@ func TestCheckpointRestoreAndSnapshotInstallExceedingShrunkArenaCap(t *testing.T
 	recv.Unfence(0)
 
 	recvTbl := recv.Table()
+	require.Equal(t, shrunkCap, recvTbl.ArenaMaxBytes())
+	require.Equal(t, int64(1<<20), recvTbl.FinalizePoolMaxBytes())
+	require.Equal(t, int64(8<<20), recvTbl.OverlayBudget())
 	require.Equal(t, int64(numPtrs*itemsPerPtr), recvTbl.Stats().BacklogSize)
 	require.Greater(t, recvTbl.ArenaAllocatedBytes(), shrunkCap,
 		"restored hot state temporarily exceeds shrunk 1 MiB cap until spill/drain")
@@ -1577,4 +1587,265 @@ func TestTinyArenaLeasedItemsNoSpillAndPebbleL0Stats(t *testing.T) {
 	require.True(t, ok)
 	require.Greater(t, shCS.L0Files, int64(0))
 	require.Greater(t, shCS.L0Bytes, int64(0))
+}
+
+func TestConcurrentBudgetSettersRemainConsistent(t *testing.T) {
+	_, _, _, _, _, _, sh := openTestShardEnv(t, 6512, false, func(o *ShardOptions) {
+		o.ArenaMaxBytes = 8 << 20
+		o.FinalizePoolMaxBytes = 256 << 10
+		o.OverlayBytes = 4 << 20
+	})
+
+	tbl := sh.Table()
+	require.NotNil(t, tbl)
+
+	const (
+		rounds     = 16
+		writers    = 8
+		iterations = 80
+	)
+	for round := 0; round < rounds; round++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < writers; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < iterations; i++ {
+					seq := int64((round*writers+id)*iterations + i + 1)
+					sh.SetArenaMaxBytes((seq%64 + 1) << 16)
+					sh.SetFinalizePoolMaxBytes((seq%32 + 1) * arenaFinalizeChunkSize)
+					sh.SetMaxOverlayBytes((seq%64 + 1) << 15)
+				}
+			}(g)
+		}
+		for r := 0; r < 2; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < iterations; i++ {
+					_ = sh.ArenaMaxBytes()
+					_ = sh.FinalizePoolMaxBytes()
+					_ = sh.MaxOverlayBytes()
+					_ = tbl.ArenaMaxBytes()
+					_ = tbl.FinalizePoolMaxBytes()
+					_ = tbl.OverlayBudget()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		arenaOv := sh.adapter.arenaMaxOverride.Load()
+		require.True(t, sh.adapter.hasArenaMaxOverride.Load())
+		require.Equal(t, arenaOv, tbl.ArenaMaxBytes(), "round %d: arena override diverged from Table", round)
+		require.Equal(t, arenaOv, sh.ArenaMaxBytes(), "round %d: arena override diverged from Shard getter", round)
+		if arenaOv > 0 {
+			require.Equal(t, arenaOv, tbl.MaxHotDRAMBytes(), "round %d: arena override diverged from MaxHotDRAMBytes", round)
+		}
+
+		finOv := sh.adapter.finalizeMaxOverride.Load()
+		require.True(t, sh.adapter.hasFinalizeMaxOverride.Load())
+		require.Equal(t, finOv, tbl.FinalizePoolMaxBytes(), "round %d: finalize override diverged from Table", round)
+		require.Equal(t, finOv, sh.FinalizePoolMaxBytes(), "round %d: finalize override diverged from Shard getter", round)
+
+		ovlOv := sh.adapter.maxOverlayOverride.Load()
+		require.True(t, sh.adapter.hasMaxOverlayOverride.Load())
+		require.Equal(t, ovlOv, sh.adapter.staging.maxOverlayBytes.Load(), "round %d: overlay override diverged from staging", round)
+		require.Equal(t, ovlOv, tbl.OverlayBudget(), "round %d: overlay override diverged from Table", round)
+		require.Equal(t, ovlOv, sh.MaxOverlayBytes(), "round %d: overlay override diverged from Shard getter", round)
+	}
+
+	// Verify defensive nil-staging guard on ShardEngineAdapter.maxOverlayBytes and Shard.SetMaxOverlayBytes.
+	nilStagingAdapter := &ShardEngineAdapter{
+		baseOpts: TableOptions{OverlayBytes: 2 << 20},
+	}
+	require.Equal(t, int64(2<<20), nilStagingAdapter.maxOverlayBytes(nil))
+	nilStagingShard := &Shard{
+		adapter: nilStagingAdapter,
+		rt:      sh.Runtime(),
+	}
+	nilStagingShard.SetMaxOverlayBytes(5 << 20)
+	require.Equal(t, int64(5<<20), nilStagingAdapter.maxOverlayOverride.Load())
+	require.Equal(t, int64(5<<20), nilStagingAdapter.maxOverlayBytes(nil))
+}
+
+type blockingInstallMarkerColdStore struct {
+	coldqueue.ColdQueueStore
+	entered chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (b *blockingInstallMarkerColdStore) WriteInstallMarker() error {
+	close(b.entered)
+	<-b.release
+	return b.err
+}
+
+func TestBudgetSettersDuringAbortedWipeForInstallAndPausedOps(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("AbortedWipeForInstallUpdatesSurvivingTable", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(6513))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
+
+		coldFS := sim.NewSimFS(sim.NewRand(6514))
+		rawCold, err := coldqueue.Open(coldqueue.Options{
+			FS:     coldFS,
+			Clock:  clk,
+			SyncIO: true,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rawCold.Close() })
+
+		markerErr := errors.New("injected non-indeterminate install marker error")
+		cold := &blockingInstallMarkerColdStore{
+			ColdQueueStore: rawCold,
+			entered:        make(chan struct{}),
+			release:        make(chan struct{}),
+			err:            markerErr,
+		}
+
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:              69,
+			VShard:               69,
+			WAL:                  w,
+			Cold:                 cold,
+			Clock:                clk,
+			Term:                 1,
+			ArenaMaxBytes:        16 << 20,
+			MaxHotDRAMBytes:      16 << 20,
+			FinalizePoolMaxBytes: 1 << 20,
+			OverlayBytes:         12 << 20,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sh.Close() })
+
+		origTbl := sh.Table()
+		require.NotNil(t, origTbl)
+
+		wipeDone := make(chan error, 1)
+		go func() {
+			wipeDone <- sh.WipeForInstall()
+		}()
+
+		select {
+		case <-cold.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for WipeForInstall to enter WriteInstallMarker")
+		}
+		require.True(t, sh.Runtime().Wiping(), "Runtime.Wiping() must be true during WriteInstallMarker")
+
+		const (
+			wantArena    int64 = 3 << 20
+			wantFinalize int64 = 512 << 10
+			wantOverlay  int64 = 6 << 20
+		)
+		sh.SetArenaMaxBytes(wantArena)
+		sh.SetFinalizePoolMaxBytes(wantFinalize)
+		sh.SetMaxOverlayBytes(wantOverlay)
+
+		close(cold.release)
+		select {
+		case wErr := <-wipeDone:
+			require.ErrorIs(t, wErr, markerErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for aborted WipeForInstall to return")
+		}
+
+		require.False(t, sh.Runtime().Wiping())
+		require.False(t, sh.Runtime().NeedsCatchup())
+		require.Same(t, origTbl, sh.Table(), "aborted WipeForInstall must retain the original Table")
+
+		require.Equal(t, wantArena, origTbl.ArenaMaxBytes())
+		require.Equal(t, wantArena, origTbl.MaxHotDRAMBytes())
+		require.Equal(t, wantArena, sh.ArenaMaxBytes())
+		require.Equal(t, wantArena, sh.adapter.arenaMaxOverride.Load())
+
+		require.Equal(t, wantFinalize, origTbl.FinalizePoolMaxBytes())
+		require.Equal(t, wantFinalize, sh.FinalizePoolMaxBytes())
+		require.Equal(t, wantFinalize, sh.adapter.finalizeMaxOverride.Load())
+
+		require.Equal(t, wantOverlay, origTbl.OverlayBudget())
+		require.Equal(t, wantOverlay, sh.MaxOverlayBytes())
+		require.Equal(t, wantOverlay, sh.adapter.maxOverlayOverride.Load())
+		require.Equal(t, wantOverlay, sh.adapter.staging.maxOverlayBytes.Load())
+	})
+
+	t.Run("WaitsThroughPauseAndDrainOps", func(t *testing.T) {
+		_, _, _, _, _, _, sh := openTestShardEnv(t, 6515, false, func(o *ShardOptions) {
+			o.ArenaMaxBytes = 16 << 20
+			o.FinalizePoolMaxBytes = 1 << 20
+			o.OverlayBytes = 12 << 20
+		})
+		tbl := sh.Table()
+		require.NotNil(t, tbl)
+
+		const (
+			wantArena    int64 = 4 << 20
+			wantFinalize int64 = 256 << 10
+			wantOverlay  int64 = 7 << 20
+		)
+
+		sh.Runtime().PauseAndDrainOps()
+		resumed := false
+		defer func() {
+			if !resumed {
+				sh.Runtime().ResumeOps()
+			}
+		}()
+
+		done := make(chan struct{}, 3)
+		go func() {
+			sh.SetArenaMaxBytes(wantArena)
+			done <- struct{}{}
+		}()
+		go func() {
+			sh.SetFinalizePoolMaxBytes(wantFinalize)
+			done <- struct{}{}
+		}()
+		go func() {
+			sh.SetMaxOverlayBytes(wantOverlay)
+			done <- struct{}{}
+		}()
+
+		waitUntil(t, 2*time.Second, nil, func() bool {
+			return sh.adapter.hasArenaMaxOverride.Load() &&
+				sh.adapter.hasFinalizeMaxOverride.Load() &&
+				sh.adapter.hasMaxOverlayOverride.Load()
+		}, "wait for budget overrides to be stored while ops are paused")
+
+		// Non-waiting budget readers immediately reflect stored overrides while paused.
+		require.Equal(t, wantArena, sh.ArenaMaxBytes())
+		require.Equal(t, wantFinalize, sh.FinalizePoolMaxBytes())
+		require.Equal(t, wantOverlay, sh.MaxOverlayBytes())
+
+		select {
+		case <-done:
+			t.Fatal("budget setter returned while PauseAndDrainOps was still active")
+		default:
+		}
+
+		resumed = true
+		sh.Runtime().ResumeOps()
+
+		for range 3 {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for budget setter after ResumeOps")
+			}
+		}
+
+		require.Equal(t, wantArena, tbl.ArenaMaxBytes())
+		require.Equal(t, wantFinalize, tbl.FinalizePoolMaxBytes())
+		require.Equal(t, wantOverlay, tbl.OverlayBudget())
+		require.Equal(t, wantOverlay, sh.adapter.staging.maxOverlayBytes.Load())
+	})
 }

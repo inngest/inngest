@@ -163,9 +163,10 @@ type shardCoordState struct {
 // another still needs to restart or catch up.  an unregistered shard keeps
 // its segments until it registers or is explicitly forgotten.
 type NodeWALCoordinator struct {
-	wal   *WAL
-	clock sys.Clock
-	drain *DrainLimiter
+	wal    *WAL
+	clock  sys.Clock
+	drain  *DrainLimiter
+	logger atomic.Pointer[slog.Logger]
 
 	reclaimMu sync.Mutex // serializes Reclaim passes
 
@@ -222,9 +223,22 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 		forgotten:      forgotten,
 		autoSyncShards: make(map[uint32]struct{}),
 	}
+	if w != nil && w.logger != nil {
+		c.logger.Store(w.logger)
+	}
 	c.rejectUsedPct.Store(defaultDiskRejectUsedPct)
 	c.recoverUsedPct.Store(defaultDiskRecoverUsedPct)
 	return c
+}
+
+// SetLogger overrides the logger used by NodeWALCoordinator (nil falls back to
+// slog.Default()).
+func (c *NodeWALCoordinator) SetLogger(l *slog.Logger) {
+	c.logger.Store(l)
+}
+
+func (c *NodeWALCoordinator) log() *slog.Logger {
+	return defaultLogger(c.logger.Load())
 }
 
 // WAL returns the underlying shared *WAL.
@@ -271,7 +285,7 @@ func (c *NodeWALCoordinator) RegisterShard(shardID uint32) {
 			defer c.mu.RUnlock()
 			return c.resetGen[shardID] == gen
 		}); err != nil {
-			slog.Warn("wal: failed to unforget shard", "shard_id", shardID, "err", err)
+			c.log().Warn("wal: failed to unforget shard", "shard_id", shardID, "err", err)
 		}
 	}
 }
@@ -312,7 +326,7 @@ func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 			defer c.mu.RUnlock()
 			return c.resetGen[shardID] == gen
 		}); err != nil {
-			slog.Warn("wal: failed to forget shard", "shard_id", shardID, "err", err)
+			c.log().Warn("wal: failed to forget shard", "shard_id", shardID, "err", err)
 		}
 	}
 }
@@ -335,7 +349,7 @@ func (c *NodeWALCoordinator) UnforgetShard(shardID uint32) {
 			defer c.mu.RUnlock()
 			return c.resetGen[shardID] == gen
 		}); err != nil {
-			slog.Warn("wal: failed to unforget shard", "shard_id", shardID, "err", err)
+			c.log().Warn("wal: failed to unforget shard", "shard_id", shardID, "err", err)
 		}
 	}
 }
@@ -781,12 +795,41 @@ func (c *NodeWALCoordinator) DiskSpaceSnapshot() (freeBytes, totalBytes uint64, 
 	return c.freeDiskBytes.Load(), c.totalDiskBytes.Load(), c.diskFull.Load()
 }
 
+// VolumeDiskSpace is a point-in-time snapshot of one volume's observed disk
+// space and independent disk-full admission hysteresis state.
+type VolumeDiskSpace struct {
+	FreeBytes  uint64
+	TotalBytes uint64
+	DiskFull   bool
+	Known      bool
+}
+
 // DataDiskSpaceSnapshot returns the data volume's most recently observed free
 // bytes, total bytes, and independent disk-full latch state.
 func (c *NodeWALCoordinator) DataDiskSpaceSnapshot() (freeBytes, totalBytes uint64, diskFull bool) {
 	c.diskMu.Lock()
 	defer c.diskMu.Unlock()
 	return c.dataFreeBytes, c.dataTotalBytes, c.dataDiskFull
+}
+
+// DiskSpaceByVolume returns independent disk-space and disk-full snapshots for
+// the WAL volume and the data volume.
+func (c *NodeWALCoordinator) DiskSpaceByVolume() (walVol, dataVol VolumeDiskSpace) {
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+	walVol = VolumeDiskSpace{
+		FreeBytes:  c.walFreeBytes,
+		TotalBytes: c.walTotalBytes,
+		DiskFull:   c.walDiskFull,
+		Known:      c.hasWALDisk,
+	}
+	dataVol = VolumeDiskSpace{
+		FreeBytes:  c.dataFreeBytes,
+		TotalBytes: c.dataTotalBytes,
+		DiskFull:   c.dataDiskFull,
+		Known:      c.hasDataDisk,
+	}
+	return walVol, dataVol
 }
 
 // UpdateDiskSpace records a new WAL volume disk space sample, updates the WAL

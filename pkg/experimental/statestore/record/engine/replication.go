@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"log/slog"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -2606,7 +2605,7 @@ func (e *Engine) replayRebuildRecords(recs []wal.Record, targetLSN uint64, bound
 		}
 		if bounded {
 			if coldRecoveredMaxLSN := e.coldMaxFlushedLSN.Load(); coldRecoveredMaxLSN > maxLSN {
-				slog.Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup",
+				e.log().Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup",
 					"cause", "truncate", "fork", true,
 					"shard_id", e.shardID, "snapshot_lsn", coldRecoveredMaxLSN, "wal_durable_lsn", e.shardDurableLSN())
 				return fmt.Errorf("%w: recovered cold lsn %d exceeds rollback lsn %d", shard.ErrNeedsCatchup, coldRecoveredMaxLSN, maxLSN)

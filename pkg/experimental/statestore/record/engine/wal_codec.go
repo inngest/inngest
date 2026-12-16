@@ -1878,7 +1878,7 @@ func (e *Engine) recoverFromColdWithFn(
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 		if overdraftBytes > 0 {
-			e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), "cold_recovery", e.shardID, deltaBytes, overdraftBytes)
+			e.index.budget.warnReplayOverdraft(e.logger, e.clock.MonoNow(), "cold_recovery", e.shardID, deltaBytes, overdraftBytes)
 		}
 		if sum.flushedLSN > 0 {
 			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)

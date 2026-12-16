@@ -162,12 +162,12 @@ func TestRunIndexBudgetReserveAllowOverdraftUnit(t *testing.T) {
 
 	// Rate-limited warning emission and reset after draining back under limit.
 	logs := captureOverdraftWarns(t)
-	b.warnReplayOverdraft(10*time.Second, "wal_replay", 7, 350, 150)
-	b.warnReplayOverdraft(11*time.Second, "wal_replay", 7, 250, 400) // suppressed (< 5s)
+	b.warnReplayOverdraft(nil, 10*time.Second, "wal_replay", 7, 350, 150)
+	b.warnReplayOverdraft(nil, 11*time.Second, "wal_replay", 7, 250, 400) // suppressed (< 5s)
 	if got := len(logs.snapshot()); got != 1 {
 		t.Fatalf("expected 1 warning within rate-limit window, got %d", got)
 	}
-	b.warnReplayOverdraft(16*time.Second, "wal_replay", 7, 250, 400) // emitted with suppressed=1
+	b.warnReplayOverdraft(nil, 16*time.Second, "wal_replay", 7, 250, 400) // emitted with suppressed=1
 	recs := logs.snapshot()
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 warnings after rate-limit interval, got %d", len(recs))
@@ -184,7 +184,7 @@ func TestRunIndexBudgetReserveAllowOverdraftUnit(t *testing.T) {
 			b.UsedBytes(), b.OverdraftBytes(), b.PeakOverdraftBytes(), b.SoftPressure())
 	}
 	// Because Release brought used <= limit, a new overdraft warning emits immediately even < 5s later.
-	b.warnReplayOverdraft(17*time.Second, "cold_recovery", 7, 100, 100)
+	b.warnReplayOverdraft(nil, 17*time.Second, "cold_recovery", 7, 100, 100)
 	if got := len(logs.snapshot()); got != 3 {
 		t.Fatalf("expected immediate warning after recovering from prior overdraft streak, got %d", got)
 	}

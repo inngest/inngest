@@ -327,7 +327,7 @@ func (b *RunIndexBudget) PeakOverdraftBytes() int64 {
 	return b.peakOverdraftBytes.Load()
 }
 
-func (b *RunIndexBudget) warnReplayOverdraft(nowMono time.Duration, source string, shardID uint32, deltaBytes, overdraftBytes int64) {
+func (b *RunIndexBudget) warnReplayOverdraft(logr *slog.Logger, nowMono time.Duration, source string, shardID uint32, deltaBytes, overdraftBytes int64) {
 	if b == nil || overdraftBytes <= 0 {
 		return
 	}
@@ -335,7 +335,7 @@ func (b *RunIndexBudget) warnReplayOverdraft(nowMono time.Duration, source strin
 	if !shouldLog {
 		return
 	}
-	slog.Warn("statestore: run index budget exceeded during recovery/replay",
+	defaultLogger(logr).Warn("statestore: run index budget exceeded during recovery/replay",
 		"source", source,
 		"shard_id", shardID,
 		"delta_bytes", deltaBytes,
@@ -350,7 +350,7 @@ func (b *RunIndexBudget) warnReplayOverdraft(nowMono time.Duration, source strin
 // reportReplicatedApplyOverdraft counts a follower replicated apply that took
 // bytes above the limit and logs an error.  replicated apply has no ceiling,
 // so the run index of the node can grow until the process runs out of memory.
-func (b *RunIndexBudget) reportReplicatedApplyOverdraft(nowMono time.Duration, shardID uint32, deltaBytes, overdraftBytes int64) {
+func (b *RunIndexBudget) reportReplicatedApplyOverdraft(logr *slog.Logger, nowMono time.Duration, shardID uint32, deltaBytes, overdraftBytes int64) {
 	if b == nil || overdraftBytes <= 0 {
 		return
 	}
@@ -359,7 +359,7 @@ func (b *RunIndexBudget) reportReplicatedApplyOverdraft(nowMono time.Duration, s
 	if !shouldLog {
 		return
 	}
-	slog.Error("statestore: follower replicated apply took run index budget above the limit",
+	defaultLogger(logr).Error("statestore: follower replicated apply took run index budget above the limit",
 		"source", "replicated_apply",
 		"shard_id", shardID,
 		"delta_bytes", deltaBytes,
