@@ -673,20 +673,77 @@ func postCommitContext(ctx context.Context, mut *mutationTelemetry) context.Cont
 	return context.WithValue(ctx, postCommitKey{}, mut)
 }
 
-// DeferPostCommitWait gives wait to the engine mutation that called the
-// replication hook with ctx.  the engine runs wait after the mutation releases
-// its lifecycle lock, so Close, AppendTermBarrier and ResetFromColdSnapshot do
-// not wait behind it.  it returns false when ctx comes from no engine
-// mutation, and then the caller must run wait itself.
-func DeferPostCommitWait(ctx context.Context, wait func()) bool {
+// WithDeferredPostCommitWait collects waits from replication hooks.  call
+// finish once after all writes release their records and the engine lock.
+// otherwise a slow follower delays snapshot installs and engine shutdown.
+// deferred waits receive the outer ctx so child cancellations inside an
+// operation (such as SweepBatch's finishCtx) cannot cancel post-commit waits.
+func WithDeferredPostCommitWait(ctx context.Context) (context.Context, func()) {
 	if ctx == nil {
+		ctx = context.Background()
+	}
+	w := &postCommitWaits{ctx: ctx}
+	return context.WithValue(ctx, postCommitKey{}, w), w.finish
+}
+
+type postCommitWaits struct {
+	ctx   context.Context
+	mu    sync.Mutex
+	done  bool
+	waits []func(context.Context)
+}
+
+func (w *postCommitWaits) finish() {
+	w.mu.Lock()
+	if w.done {
+		w.mu.Unlock()
+		return
+	}
+	w.done = true
+	waits := w.waits
+	w.waits = nil
+	w.mu.Unlock()
+	for _, wait := range waits {
+		wait(w.ctx)
+	}
+}
+
+// DeferPostCommitWait gives wait to the caller that owns the engine lock.
+// if it returns false, the replication hook must run wait itself.
+func DeferPostCommitWait(ctx context.Context, wait func()) bool {
+	if wait == nil {
 		return false
 	}
-	mut, ok := ctx.Value(postCommitKey{}).(*mutationTelemetry)
-	if !ok || mut == nil || !mut.active {
+	return DeferPostCommitWaitContext(ctx, func(context.Context) { wait() })
+}
+
+// DeferPostCommitWaitContext is like DeferPostCommitWait, passing the outer
+// context registered with WithDeferredPostCommitWait (or the mutation's ctx)
+// to wait so child context cancellations inside the write do not skip pacing.
+func DeferPostCommitWaitContext(ctx context.Context, wait func(context.Context)) bool {
+	if ctx == nil || wait == nil {
 		return false
 	}
-	mut.postCommit = wait
+	switch v := ctx.Value(postCommitKey{}).(type) {
+	case *mutationTelemetry:
+		if v == nil || !v.active {
+			return false
+		}
+		v.postCommit = func() { wait(ctx) }
+	case *postCommitWaits:
+		if v == nil {
+			return false
+		}
+		v.mu.Lock()
+		if v.done {
+			v.mu.Unlock()
+			return false
+		}
+		v.waits = append(v.waits, wait)
+		v.mu.Unlock()
+	default:
+		return false
+	}
 	return true
 }
 

@@ -2656,13 +2656,25 @@ func (e *Engine) DeleteRecord(ctx context.Context, req record.DeleteRecordReq) e
 // outbox propagation.
 func (e *Engine) DeleteRecordWithInfo(ctx context.Context, req record.DeleteRecordReq) ([]DeletedTombstoneInfo, error) {
 	var out []DeletedTombstoneInfo
-	if err := e.deleteInternal(ctx, req.ID, req.SkipOutbox, &out); err != nil {
+	err := e.DeleteRecordWithAdmission(ctx, req, func(info DeletedTombstoneInfo) error {
+		out = append(out, info)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bool, outInfo *[]DeletedTombstoneInfo) error {
+// DeleteRecordWithAdmission calls reserve before staging a delete or when
+// a retry finds a committed delete.  reserve must not block because the
+// engine can hold the record lock.  publish only on success and release
+// reservations on error.
+func (e *Engine) DeleteRecordWithAdmission(ctx context.Context, req record.DeleteRecordReq, reserve func(DeletedTombstoneInfo) error) error {
+	return e.deleteInternal(ctx, req.ID, req.SkipOutbox, reserve)
+}
+
+func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bool, reserve func(DeletedTombstoneInfo) error) error {
 	rc := e.getReplayCtx(ctx)
 	var mut mutationTelemetry
 	if rc == nil {
@@ -2680,6 +2692,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		wasLive               bool
 		hasHook               bool
 		inFlightColdDel       bool
+		delInfo               DeletedTombstoneInfo
 		deletedGlobalKey      record.GlobalKeyRef
 		deletedPrevGlobalKeys []record.GlobalKeyRef
 		deletedIdemExp        int64
@@ -2835,6 +2848,23 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			deletedIdemExp = nowMS + e.keyTTL.Milliseconds()
 		}
 
+		if rc == nil && !skipOutbox {
+			delInfo = DeletedTombstoneInfo{
+				RunID:          id,
+				GlobalKey:      deletedGlobalKey,
+				PrevGlobalKeys: deletedPrevGlobalKeys,
+				ExpiresAtMS:    deletedIdemExp,
+				DeletedAtMS:    nowMS,
+			}
+			if reserve != nil {
+				if err := reserve(delInfo); err != nil {
+					sp.mu.Unlock()
+					unlockLifecycle()
+					return err
+				}
+			}
+		}
+
 		if e.hasWAL() || rc != nil {
 			if rc != nil {
 				delLSN = rc.lsn
@@ -2887,15 +2917,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		break
 	}
 
-	var delInfo DeletedTombstoneInfo
 	if wasLive && rc == nil && !skipOutbox {
-		delInfo = DeletedTombstoneInfo{
-			RunID:          id,
-			GlobalKey:      deletedGlobalKey,
-			PrevGlobalKeys: deletedPrevGlobalKeys,
-			ExpiresAtMS:    deletedIdemExp,
-			DeletedAtMS:    nowMS,
-		}
 		e.recordRecentDeletedTombstone(delInfo)
 	}
 
@@ -2977,15 +2999,12 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 	if coldDelErr != nil {
 		return coldDelErr
 	}
-	if outInfo != nil && wasLive && rc == nil && !skipOutbox {
-		*outInfo = append(*outInfo, delInfo)
-	}
-	if outInfo != nil && repeatDelete && !skipOutbox {
+	if reserve != nil && repeatDelete && !skipOutbox {
 		// the first Delete can fail after its WAL record is staged, and then it
 		// returns no tombstone info.  without this, the Idem shard never gets
 		// the global key tombstone for the run.
 		if info, ok := e.recentDeletedTombstone(id); ok {
-			*outInfo = append(*outInfo, info)
+			return reserve(info)
 		}
 	}
 	return nil
