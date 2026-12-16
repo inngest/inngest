@@ -43,10 +43,11 @@ const (
 
 	// DefaultPerShardMaxQueueArenaBytes caps any single Queue shard's off-heap
 	// user-data arena (1 GiB) when deriving per-shard caps from the node-wide
-	// Queue arena budget (15% of node RAM by default). Slabs are allocated lazily
-	// and PlanNodeMemoryBudget scales shards down automatically on dense or
-	// small-RAM hosts, while sparse high-RAM hosts get enough headroom to pair
-	// with DefaultMaxKHot (512) without premature cold spills.
+	// Queue arena budget (15% of node RAM on mixed 4-engine nodes, scaling up to
+	// 45% on dedicated Queue-only nodes via NodeOffHeapBudgetRatios). Slabs are
+	// allocated lazily and PlanNodeMemoryBudget scales shards down automatically
+	// on dense or small-RAM hosts, while sparse high-RAM hosts get enough
+	// headroom to pair with DefaultMaxKHot (512) without premature cold spills.
 	// Higher: more hot items kept off-heap per shard on sparse nodes, at the
 	// cost of larger per-shard off-heap reservation.
 	// Lower: tighter per-shard off-heap ceiling, at the cost of earlier cold
@@ -106,14 +107,250 @@ const (
 	// shard.
 	GoroutineReservePerRunShardBytes int64 = 64 << 10 // 64 KiB
 
-	defaultNodeRunArenaBudgetPercent      = 25
-	defaultNodeQueueArenaBudgetPercent    = 15
+	// Node-wide default memory budget percentages and admission ceilings used by
+	// PlanNodeMemoryBudget and NodeOffHeapBudgetRatios (all percentages of
+	// detected or configured node RAM unless noted otherwise).
+	//
+	// How the defaults fit together:
+	//   - On a mixed 4-engine node (Run + Queue + KV + Idem), baseline off-heap
+	//     weights sum exactly to maxOffHeapReservePercent (65%):
+	//       25% RunArena + 8% RunIndex headroom + 15% QueueArena
+	//       + 5% QueueFinalize + 8% KVCache + 4% IdemCache = 65%.
+	//   - On dedicated or partial-role nodes (e.g., Queue-only, Run-only, KV-only,
+	//     Idem-only, Queue+KV), NodeOffHeapBudgetRatios redistributes the unused
+	//     shard kinds' off-heap shares proportionally across the active pools up
+	//     to each pool's ceiling so single-role nodes actually use their RAM:
+	//       Queue-only: 45% QueueArena + 5% Finalize + 10% ColdIndex Pebble (60%)
+	//       Run-only:   40% RunArena + 25% RunIndex headroom (65%)
+	//       KV-only:    50% KV Pebble cache under CGO=1 (40% under CGO=0)
+	//       Idem-only:  50% Idem Pebble cache under CGO=1 (40% under CGO=0)
+	//       KV+Idem:    33% KV + 16% Idem under CGO=1 (26% + 13% under CGO=0)
+	//   - If fixed off-heap caches (e.g., dense Pebble memtables or explicit
+	//     RunIndex) need more room, only the auto-derived arenas scale down
+	//     proportionally.
+	//   - Default Go-heap ring/staging buffers: 10% replication tail + 10% WAL
+	//     staging/overlay = 20%, leaving room inside the 90% total cap for WAL
+	//     pending buffers, network replication/bulk-recv budgets, goroutine stacks,
+	//     and live Go allocations.
+	//   - Remaining 10% unreserved RAM plus the 85% GOMEMLIMIT headroom factor
+	//     protect against OS/kernel overhead, page cache, and soft-limit overshoot.
+
+	// defaultNodeRunArenaBudgetPercent is the baseline share of node RAM (25% on
+	// a mixed 4-engine node; scales up to maxNodeRunArenaBudgetPercent = 40% on
+	// dedicated Run-only nodes via NodeOffHeapBudgetRatios) reserved off-heap
+	// for all mounted Run shards' 4 MiB mmap slab arenas (NodeRunArenaBudgetBytes),
+	// divided across Run replicas (between 32 MiB and PerShardMaxRunArenaBytes,
+	// capped at RunReplicas * per-shard max when replica counts are known). Run
+	// arenas hold hot active run state; crossing HighWaterMark (75%) flushes
+	// oldest runs to cold disk storage. Set to 25% as the largest slice of the
+	// mixed-node off-heap pool because multi-step run state is typically the
+	// largest hot off-heap working set.
+	// Higher: keeps more active runs hot in DRAM with fewer cold flushes/reads,
+	// at the cost of less off-heap room for RunIndex, Queue arenas, and Pebble caches.
+	// Lower: frees off-heap RAM for other engines or Go heap, at the cost of
+	// earlier cold evictions, higher disk IOPS, or failing startup if per-shard
+	// shares drop below MinPerShardRunArenaBytes (32 MiB).
+	defaultNodeRunArenaBudgetPercent = 25
+
+	// defaultNodeRunIndexReservePercent is the baseline off-heap weight (8% on a
+	// mixed 4-engine node) held back in NodeOffHeapBudgetRatios for RunIndex when
+	// Run shards are active so Run/Queue arenas and Pebble caches do not crowd
+	// out RunIndex on joining or role-scoped nodes. clusterfx still expands
+	// RunIndex up to defaultAutoRunIndexBudgetPercent (40%) whenever other pools
+	// leave unused off-heap room under maxOffHeapReservePercent (65%).
+	// Higher: reserves a larger minimum RunIndex floor on mixed/Run nodes, at the
+	// cost of shrinking auto-derived Run/Queue arena targets.
+	// Lower: shifts more off-heap RAM to arenas and Pebble caches, at the cost of
+	// tighter RunIndex room on high-cardinality Run clusters.
+	defaultNodeRunIndexReservePercent = 8
+
+	// defaultNodeQueueArenaBudgetPercent is the baseline share of node RAM (15%
+	// on a mixed 4-engine node; scales up to maxNodeQueueArenaBudgetPercent = 45%
+	// on dedicated Queue-only nodes via NodeOffHeapBudgetRatios) reserved
+	// off-heap for all mounted Queue shards' user-data slab arenas
+	// (NodeQueueArenaBudgetBytes), divided across Queue replicas (between 4 MiB
+	// and PerShardMaxQueueArenaBytes, capped at QueueReplicas * per-shard max
+	// when replica counts are known). Queue arenas hold hot job payloads so
+	// ready/near-term items can be leased without reading cold storage. Set to
+	// 15% on mixed nodes (below Run's 25%) because queue items are generally
+	// smaller and spill cleanly to cold FIFO/wheel storage when full, while
+	// scaling up automatically when Run/KV/Idem shards are absent.
+	// Higher: keeps more queued items hot in DRAM with fewer cold spills and
+	// read-back IOPS, at the cost of consuming off-heap headroom from Run and
+	// Pebble caches.
+	// Lower: tighter off-heap queue footprint, at the cost of earlier cold
+	// spills, more disk I/O, or failing startup if per-shard shares drop below
+	// MinPerShardQueueArenaBytes (4 MiB).
+	defaultNodeQueueArenaBudgetPercent = 15
+
+	// defaultNodeQueueFinalizeBudgetPercent is the share of node RAM (5%)
+	// reserved off-heap for Queue shards' dedicated 64-byte finalize slab pools
+	// (NodeQueueFinalizeBudgetBytes), divided across Queue replicas (between
+	// 1 MiB and DefaultQueueFinalizePoolPerShardBytes = 16 MiB, capped at
+	// QueueReplicas * 16 MiB when replica counts are known). Isolates payload-free
+	// finalize jobs (F) from user-data arena pressure so payload spikes cannot
+	// starve run finalization. Kept fixed at 5% even on Queue-only nodes because
+	// finalize slots are tiny (64 B; 16 MiB = 262k concurrent jobs/shard), so 5%
+	// already funds full 16 MiB pools on ~200 shards on a 64 GiB host and freed
+	// off-heap shares are far more valuable in QueueArena.
+	// Higher: lets very dense nodes absorb larger wide-cancel finalize bursts in
+	// DRAM before spilling pending finalizes to ColdIndex, at the cost of
+	// reserving more off-heap RAM away from user-data arenas.
+	// Lower: reduces finalize reservations on dense nodes, at the cost of earlier
+	// ColdIndex spills during massive cancellations or failing startup if
+	// per-shard shares drop below MinPerShardQueueFinalizePoolBytes (1 MiB).
 	defaultNodeQueueFinalizeBudgetPercent = 5
-	defaultNodeTailBudgetPercent          = 10
-	defaultNodeStagingBudgetPercent       = 10
-	maxOffHeapReservePercent              = 65
-	maxTotalReservePercent                = 90
-	goMemLimitHeadroomPercent             = 85
+
+	// defaultNodeKVCacheBudgetPercent is the baseline off-heap weight (8% on a
+	// mixed 4-engine node; scales up to maxNodePebbleOnlyCachePercent = 50% on
+	// dedicated KV-only nodes) for the shared KV/Queue Pebble block+memtable
+	// cache when KV shards are active.
+	// Higher: improves Pebble read hit rates and accommodates denser KV shard
+	// memtables, at the cost of less off-heap RAM for arenas and RunIndex.
+	// Lower: frees off-heap RAM for arenas, at the cost of more NVMe reads on
+	// KV lookups or failing mount validation on high-shard-count nodes.
+	defaultNodeKVCacheBudgetPercent = 8
+
+	// defaultNodeQueueColdIndexCachePercent is the baseline off-heap weight (4%;
+	// scales up to maxNodeQueueColdIndexCachePercent = 10% on dedicated
+	// Queue-only nodes) for the shared Pebble cache when Queue shards are active
+	// without KV shards. Smaller than defaultNodeKVCacheBudgetPercent because
+	// Queue ColdIndex stores compact scheduling metadata keys rather than KV
+	// values.
+	// Higher: caches more ColdIndex SST blocks in DRAM for faster cold unparks
+	// and range scans, at the cost of shrinking QueueArena or Go heap headroom.
+	// Lower: shifts RAM toward QueueArena, at the cost of more disk reads during
+	// cold-tail promotion and delayed-job unparks.
+	defaultNodeQueueColdIndexCachePercent = 4
+
+	// defaultNodeIdemCacheBudgetPercent is the baseline off-heap weight (4% on a
+	// mixed 4-engine node; scales up to maxNodePebbleOnlyCachePercent = 50% on
+	// dedicated Idem-only nodes) for the shared Idem Pebble block+memtable cache
+	// when Idem shards are active.
+	// Higher: keeps more idempotency key SST blocks and Bloom filters resident in
+	// DRAM, at the cost of less off-heap RAM for other engines.
+	// Lower: frees off-heap RAM for arenas/KV, at the cost of higher disk read
+	// latency on idempotency checks or tighter memtable limits on dense nodes.
+	defaultNodeIdemCacheBudgetPercent = 4
+
+	// Per-pool ceilings applied by NodeOffHeapBudgetRatios when unused shard
+	// kinds' off-heap shares are redistributed on dedicated or partial-role nodes.
+	//
+	// maxNodeRunArenaBudgetPercent (40%) caps RunArena on Run-only nodes so at
+	// least 25% of RAM stays available for RunIndex under the 65% ceiling.
+	// Higher: more hot run payloads in DRAM, at the cost of a smaller RunIndex
+	// ceiling when Run shards fill their arena budget.
+	// Lower: preserves larger guaranteed RunIndex room, at the cost of earlier
+	// cold run evictions on dedicated Run nodes.
+	maxNodeRunArenaBudgetPercent = 40
+
+	// maxNodeQueueArenaBudgetPercent (45%) caps QueueArena on Queue-only nodes so
+	// 45% QueueArena + 5% QueueFinalize + up to 10% ColdIndex Pebble = 60%
+	// off-heap, leaving >= 40% of RAM for Go heap (ReadyHub, FIFO/wheel metadata,
+	// slot pointers, replication tail, and WAL staging) and OS overhead.
+	// Higher: keeps more hot queue payloads off-heap, at the cost of squeezing Go
+	// heap used by ReadyHub and high-cardinality key-queue metadata.
+	// Lower: gives Go heap more room, at the cost of earlier cold queue spills.
+	maxNodeQueueArenaBudgetPercent = 45
+
+	// maxNodeQueueColdIndexCachePercent (10%) caps the Pebble ColdIndex cache
+	// share when KV is absent (e.g., 6.4 GiB on 64 GiB), keeping most off-heap
+	// RAM in QueueArena and leaving Go heap headroom.
+	// Higher: larger ColdIndex block cache for cold-heavy backlogs, at the cost
+	// of reducing Go heap headroom on Queue-only nodes.
+	// Lower: leaves more RAM for Go heap, at the cost of more disk reads during
+	// cold-index scans and unparks.
+	maxNodeQueueColdIndexCachePercent = 10
+
+	// maxNodePebbleOnlyCachePercent (50%) caps combined KV/Idem Pebble caches on
+	// Pebble-only nodes (no Run or Queue arenas) when Pebble uses off-heap CGO
+	// caches (CGO=1), leaving 50% of RAM for Go heap, WAL/staging/tail buffers,
+	// and Linux page cache for SSTs/WAL.
+	//
+	// maxNodePebbleOnlyCachePercentNoCGO (40%) applies when CGO=0 so Pebble
+	// caches (which live on the Go heap without CGO) plus Go-heap tail (10%),
+	// staging (10%), WAL pending (64 MiB), repl/bulk-recv (6.25% each), and
+	// goroutine stacks still fit comfortably inside the 85% RecommendedGoMemLimit
+	// even on small 2-4 GiB nodes.
+	// Higher: larger Pebble block cache on dedicated KV/Idem nodes, at the cost
+	// of less OS page cache (CGO=1) or tighter GOMEMLIMIT headroom (CGO=0).
+	// Lower: wider Go heap and OS page cache margin, at the cost of lower Pebble
+	// block cache hit rates on dedicated KV/Idem hosts.
+	maxNodePebbleOnlyCachePercent      = 50
+	maxNodePebbleOnlyCachePercentNoCGO = 40
+
+	// defaultNodeTailBudgetPercent is the default share of node RAM (10%,
+	// clamped to [16 MiB, 2 GiB]) budgeted on the Go heap for per-shard
+	// in-memory replication tail rings (NodeTailBudgetBytes), divided across all
+	// mounted shards (clamped to [1 MiB, 128 MiB] per shard). Primaries keep
+	// recent WAL records in this ring to replicate and live-catchup followers
+	// from RAM without reading or pinning shared WAL segments. Set to 10% so
+	// committed replication tail and uncommitted staging (10%) share 20% of RAM
+	// evenly, leaving ample Go heap room under the 90% total cap.
+	// Higher: retains a longer recent-write window so lagging followers recover
+	// from RAM instead of falling back to disk/snapshot catchup, at the cost of
+	// higher Go heap reservations and GC overhead.
+	// Lower: reduces Go heap usage, at the cost of evicting tail records sooner
+	// (triggering more disk/snapshot catchups) or failing startup if per-shard
+	// shares fall below MinPerShardTailBytes (1 MiB).
+	defaultNodeTailBudgetPercent = 10
+
+	// defaultNodeStagingBudgetPercent is the default share of node RAM (10%,
+	// clamped to [16 MiB, 2 GiB]) budgeted on the Go heap for uncommitted WAL
+	// staging and write-overlay buffers (NodeStagingBudgetBytes), divided across
+	// all mounted shards (clamped to [1 MiB, 128 MiB] per shard; governs Run/Idem
+	// staging lists and Queue/KV overlays). Bounds in-flight uncommitted writes
+	// buffered in Go memory before primaries shed load (e.g., ErrOverlayFull).
+	// Set to 10% to mirror the replication tail budget (20% Go heap combined),
+	// absorbing normal replication bursts without squeezing Go heap headroom.
+	// Higher: absorbs deeper write bursts and transient replication lag without
+	// shedding writes, at the cost of larger Go heap reservations, heavier GC
+	// load, and longer failover replay.
+	// Lower: tighter Go heap ceiling and faster failover replay, at the cost of
+	// earlier write backpressure under bursts or failing startup if per-shard
+	// shares fall below MinPerShardStagingBytes (1 MiB).
+	defaultNodeStagingBudgetPercent = 10
+
+	// maxOffHeapReservePercent caps total off-heap reservations (65% of node
+	// RAM: Run arenas + RunIndex + Queue arenas + Queue finalize pools + CGO
+	// Pebble caches when CGO is enabled). Auto-derived arenas scale down to fit
+	// this cap, and PlanNodeMemoryBudget rejects startup if fixed/explicit
+	// off-heap reservations exceed it. Set to 65% to fit the 45% auto-arena
+	// defaults plus ~20% for RunIndex and Pebble caches while guaranteeing at
+	// least 35% of RAM stays available for the Go runtime and OS.
+	// Higher: permits larger off-heap arenas, RunIndex, or Pebble caches, at the
+	// cost of shrinking RAM available for Go (availForGo), increasing GC
+	// thrashing or OOM risk.
+	// Lower: preserves more RAM for Go heap and OS page cache, at the cost of
+	// shrinking auto-derived off-heap arenas or rejecting dense shard layouts.
+	maxOffHeapReservePercent = 65
+
+	// maxTotalReservePercent caps combined planned reservations (90% of node
+	// RAM: OffHeapReservedBytes + GoHeapReservedBytes). Auto-derived arenas
+	// scale down if needed to fit, and startup fails if explicit/fixed budgets
+	// exceed it. Set to 90% so at least 10% of host/cgroup RAM remains
+	// unreserved for the OS kernel, Linux page cache (WAL/cold reads), allocator
+	// fragmentation, and unbudgeted runtime spikes.
+	// Higher: allows packing more budgeted caches and arenas onto a node, at the
+	// cost of a thinner OOM safety margin in containerized cgroup environments.
+	// Lower: widens the OOM buffer and leaves more RAM for OS page cache, at the
+	// cost of smaller cache/arena budgets or rejecting denser shard layouts.
+	maxTotalReservePercent = 90
+
+	// goMemLimitHeadroomPercent sets RecommendedGoMemLimit to 85% of the RAM
+	// remaining after off-heap reservations (availForGo = nodeTotal - offHeap,
+	// floored at MinGoMemLimitBytes). Also enforces in reverse that Go heap
+	// reservations fit within that limit. Because GOMEMLIMIT is a soft limit
+	// (and GOGC is left unchanged), Go can transiently overshoot it during
+	// allocation bursts; 85% leaves a 15% buffer of availForGo for GC mark/sweep
+	// spikes, cgroup accounting, and kernel overhead before the OOM killer fires
+	// (e.g., at 65% off-heap, 85% of the remaining 35% gives a ~30% GOMEMLIMIT,
+	// keeping worst-case spikes around ~95% while planned reserves stay <= 90%).
+	// Higher: raises GOMEMLIMIT for less frequent GC and larger allowed Go heap
+	// reservations, at the cost of higher OOM risk during sudden allocation bursts.
+	// Lower: triggers GC earlier with a wider OOM safety margin, at the cost of
+	// higher GC CPU overhead and tighter caps on Go heap reservations.
+	goMemLimitHeadroomPercent = 85
 
 	fallbackNodeRunArenaBytes      int64 = 4 << 30
 	fallbackNodeQueueArenaBytes    int64 = 2 << 30
@@ -333,6 +570,14 @@ type NodeMemoryBudgetConfig struct {
 	PerShardMaxRunArenaBytes   int64
 	PerShardMaxQueueArenaBytes int64
 
+	// KVUsesMemEngine and QueueUsesMemColdIndex indicate that KV or Queue
+	// ColdIndex runs in-memory rather than on Pebble so NodeOffHeapBudgetRatios
+	// does not reserve Pebble cache weight for those engines while still
+	// accounting for their replicas in totalShards, goroutine reserves, tail,
+	// and staging budgets.
+	KVUsesMemEngine       bool
+	QueueUsesMemColdIndex bool
+
 	// UnknownReplicaCounts indicates that this node is joining an existing
 	// cluster without known shard/replica counts. When true, node-level Run
 	// arena, Queue arena, and Queue finalize budgets reserve their full default
@@ -423,6 +668,113 @@ func DerivePerShardFinalizeAndStagingCaps(
 	return perShardFinalize, perShardStaging
 }
 
+// NodeOffHeapRatios holds the startup off-heap RAM percentage targets for each
+// engine pool derived from which shard kinds are active on a node. The
+// percentages (plus remaining RunIndex headroom when Run is active) never
+// exceed maxOffHeapReservePercent (65%), leaving at least 35% of node RAM for
+// Go heap and OS/kernel overhead.
+type NodeOffHeapRatios struct {
+	RunArenaPercent      int64
+	QueueArenaPercent    int64
+	QueueFinalizePercent int64
+	KVCachePercent       int64
+	IdemCachePercent     int64
+}
+
+// PebbleUsesOffHeapCGO reports whether this binary was built with CGO enabled
+// so Pebble's shared block caches live off-heap rather than on the Go heap.
+func PebbleUsesOffHeapCGO() bool {
+	return pebbleUsesOffHeapCGO
+}
+
+// NodeOffHeapBudgetRatios computes startup off-heap RAM percentage targets for
+// the active shard kinds on a node. When all four kinds are active it returns
+// the exact mixed-node defaults (25% Run arena, 15% Queue arena, 5% Queue
+// finalize, 8% KV/Queue Pebble cache, 4% Idem Pebble cache, leaving 8% for
+// RunIndex = 65% total). When one or more shard kinds are absent (e.g., a
+// dedicated Queue-only, Run-only, KV-only, or Idem-only node), unused off-heap
+// shares are redistributed proportionally across the active pools up to each
+// pool's ceiling (capped at 50% on Pebble-only nodes under CGO=1 and 40% under
+// CGO=0 where Pebble caches reside on the Go heap).
+func NodeOffHeapBudgetRatios(hasRun, hasQueue, hasKV, hasIdem bool) NodeOffHeapRatios {
+	return nodeOffHeapBudgetRatios(hasRun, hasQueue, hasQueue, hasKV, hasIdem, pebbleUsesOffHeapCGO)
+}
+
+// NodeOffHeapBudgetRatiosWithEngines computes startup off-heap RAM percentage
+// targets like NodeOffHeapBudgetRatios while allowing callers to distinguish
+// Queue arenas from Pebble-backed Queue ColdIndex and KV Pebble caches (e.g.
+// when KVUseMemEngine or QueueUseMemColdIndex is enabled).
+func NodeOffHeapBudgetRatiosWithEngines(hasRun, hasQueue, hasQueueColdIndexPebble, hasKVPebble, hasIdem bool) NodeOffHeapRatios {
+	return nodeOffHeapBudgetRatios(hasRun, hasQueue, hasQueueColdIndexPebble, hasKVPebble, hasIdem, pebbleUsesOffHeapCGO)
+}
+
+func nodeOffHeapBudgetRatios(hasRun, hasQueue, hasQueueColdIndexPebble, hasKVPebble, hasIdem, pebbleOffHeap bool) NodeOffHeapRatios {
+	var out NodeOffHeapRatios
+	if !hasRun && !hasQueue && !hasKVPebble && !hasIdem {
+		return out
+	}
+
+	// Keep Queue finalize fixed at 5% when Queue is active; 64-byte finalize
+	// slots do not benefit from scaling past 5% (3.2 GiB on 64 GiB already
+	// funds 200 shards at 16 MiB each), so freed shares go to hot payload pools.
+	pool := int64(maxOffHeapReservePercent)
+	if hasQueue {
+		out.QueueFinalizePercent = defaultNodeQueueFinalizeBudgetPercent
+		pool -= out.QueueFinalizePercent
+	}
+
+	// Pebble-only nodes (no Run or Queue arenas) cap combined Pebble caches at
+	// maxNodePebbleOnlyCachePercent (50% under CGO=1) or
+	// maxNodePebbleOnlyCachePercentNoCGO (40% under CGO=0 where Pebble caches
+	// count against GoHeapReservedBytes and the 85% GOMEMLIMIT).
+	pebbleOnlyCap := int64(maxNodePebbleOnlyCachePercent)
+	if !pebbleOffHeap {
+		pebbleOnlyCap = maxNodePebbleOnlyCachePercentNoCGO
+	}
+	if !hasRun && !hasQueue {
+		pool = pebbleOnlyCap
+	}
+
+	var wRunArena, wRunIdx, wQueueArena, wKV, wIdem int64
+	if hasRun {
+		wRunArena = defaultNodeRunArenaBudgetPercent
+		wRunIdx = defaultNodeRunIndexReservePercent
+	}
+	if hasQueue {
+		wQueueArena = defaultNodeQueueArenaBudgetPercent
+	}
+	if hasKVPebble {
+		wKV = defaultNodeKVCacheBudgetPercent
+	} else if hasQueue && hasQueueColdIndexPebble {
+		wKV = defaultNodeQueueColdIndexCachePercent
+	}
+	if hasIdem {
+		wIdem = defaultNodeIdemCacheBudgetPercent
+	}
+
+	totalWeight := wRunArena + wRunIdx + wQueueArena + wKV + wIdem
+	if totalWeight <= 0 {
+		return out
+	}
+
+	if hasRun {
+		out.RunArenaPercent = min(maxNodeRunArenaBudgetPercent, (pool*wRunArena)/totalWeight)
+	}
+	if hasQueue {
+		out.QueueArenaPercent = min(maxNodeQueueArenaBudgetPercent, (pool*wQueueArena)/totalWeight)
+	}
+	if hasKVPebble {
+		out.KVCachePercent = min(pebbleOnlyCap, (pool*wKV)/totalWeight)
+	} else if hasQueue && hasQueueColdIndexPebble {
+		out.KVCachePercent = min(maxNodeQueueColdIndexCachePercent, (pool*wKV)/totalWeight)
+	}
+	if hasIdem {
+		out.IdemCachePercent = min(pebbleOnlyCap, (pool*wIdem)/totalWeight)
+	}
+
+	return out
+}
+
 // PlanNodeMemoryBudget computes and validates a CGO-aware node memory budget
 // plan from cfg.
 func PlanNodeMemoryBudget(cfg NodeMemoryBudgetConfig) (NodeMemoryPlan, error) {
@@ -455,18 +807,29 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		perShardMaxQueueArena = DefaultPerShardMaxQueueArenaBytes
 	}
 
-	// Derive node-level Run arena budget (default 25% of node RAM when
-	// RunReplicas > 0; capped at RunReplicas * perShardMaxRunArena when
-	// replica counts are known so sparse nodes do not over-reserve unused
-	// arena bytes, and kept at full 25% when UnknownReplicaCounts is set).
+	ratios := nodeOffHeapBudgetRatios(
+		cfg.RunReplicas > 0,
+		cfg.QueueReplicas > 0,
+		cfg.QueueReplicas > 0 && !cfg.QueueUsesMemColdIndex,
+		cfg.KVReplicas > 0 && !cfg.KVUsesMemEngine,
+		cfg.IdemReplicas > 0,
+		pebbleOffHeap,
+	)
+
+	// Derive node-level Run arena budget using the role-aware percentage from
+	// NodeOffHeapBudgetRatios (25% on mixed 4-engine nodes, up to 40% on
+	// Run-only nodes; capped at RunReplicas * perShardMaxRunArena when replica
+	// counts are known so sparse nodes do not over-reserve unused arena bytes,
+	// and kept at the full percentage when UnknownReplicaCounts is set).
 	autoRunArena := cfg.NodeRunArenaBudgetBytes == 0 && cfg.RunReplicas > 0
 	nodeRunArena := cfg.NodeRunArenaBudgetBytes
 	if autoRunArena {
+		fallbackRun := scaleRatioInt64(fallbackNodeRunArenaBytes, ratios.RunArenaPercent, defaultNodeRunArenaBudgetPercent)
 		if cfg.UnknownReplicaCounts {
 			if nodeTotal > 0 {
-				nodeRunArena = percentOf(nodeTotal, defaultNodeRunArenaBudgetPercent)
+				nodeRunArena = percentOf(nodeTotal, ratios.RunArenaPercent)
 			} else {
-				nodeRunArena = fallbackNodeRunArenaBytes
+				nodeRunArena = fallbackRun
 			}
 		} else {
 			maxUseful, ok := mulCheckedInt64(int64(cfg.RunReplicas), perShardMaxRunArena)
@@ -474,24 +837,26 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 				maxUseful = math.MaxInt64
 			}
 			if nodeTotal > 0 {
-				nodeRunArena = min(percentOf(nodeTotal, defaultNodeRunArenaBudgetPercent), maxUseful)
+				nodeRunArena = min(percentOf(nodeTotal, ratios.RunArenaPercent), maxUseful)
 			} else {
-				nodeRunArena = min(fallbackNodeRunArenaBytes, maxUseful)
+				nodeRunArena = min(fallbackRun, maxUseful)
 			}
 		}
 	}
 
-	// Derive node-level Queue arena budget (default 15% of node RAM when
-	// QueueReplicas > 0; capped at QueueReplicas * perShardMaxQueueArena when
-	// replica counts are known, and kept at full 15% when UnknownReplicaCounts).
+	// Derive node-level Queue arena budget using the role-aware percentage from
+	// NodeOffHeapBudgetRatios (15% on mixed 4-engine nodes, up to 45% on
+	// Queue-only nodes; capped at QueueReplicas * perShardMaxQueueArena when
+	// replica counts are known, and kept at full share when UnknownReplicaCounts).
 	autoQueueArena := cfg.NodeQueueArenaBudgetBytes == 0 && cfg.QueueReplicas > 0
 	nodeQueueArena := cfg.NodeQueueArenaBudgetBytes
 	if autoQueueArena {
+		fallbackQueue := scaleRatioInt64(fallbackNodeQueueArenaBytes, ratios.QueueArenaPercent, defaultNodeQueueArenaBudgetPercent)
 		if cfg.UnknownReplicaCounts {
 			if nodeTotal > 0 {
-				nodeQueueArena = percentOf(nodeTotal, defaultNodeQueueArenaBudgetPercent)
+				nodeQueueArena = percentOf(nodeTotal, ratios.QueueArenaPercent)
 			} else {
-				nodeQueueArena = fallbackNodeQueueArenaBytes
+				nodeQueueArena = fallbackQueue
 			}
 		} else {
 			maxUseful, ok := mulCheckedInt64(int64(cfg.QueueReplicas), perShardMaxQueueArena)
@@ -499,23 +864,23 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 				maxUseful = math.MaxInt64
 			}
 			if nodeTotal > 0 {
-				nodeQueueArena = min(percentOf(nodeTotal, defaultNodeQueueArenaBudgetPercent), maxUseful)
+				nodeQueueArena = min(percentOf(nodeTotal, ratios.QueueArenaPercent), maxUseful)
 			} else {
-				nodeQueueArena = min(fallbackNodeQueueArenaBytes, maxUseful)
+				nodeQueueArena = min(fallbackQueue, maxUseful)
 			}
 		}
 	}
 
-	// Derive Queue finalize pool budget (default 5% of node RAM when
-	// QueueReplicas > 0; capped at QueueReplicas * DefaultQueueFinalizePoolPerShardBytes
-	// when replica counts are known so the reservation matches actual allocation,
+	// Derive Queue finalize pool budget (5% of node RAM when QueueReplicas > 0;
+	// capped at QueueReplicas * DefaultQueueFinalizePoolPerShardBytes when
+	// replica counts are known so the reservation matches actual allocation,
 	// and kept at full 5% when UnknownReplicaCounts is set).
 	autoQueueFinalize := cfg.QueueFinalizePoolMaxBytes == 0 && cfg.QueueReplicas > 0
 	queueFinalizePool := cfg.QueueFinalizePoolMaxBytes
 	if autoQueueFinalize {
 		if cfg.UnknownReplicaCounts {
 			if nodeTotal > 0 {
-				queueFinalizePool = percentOf(nodeTotal, defaultNodeQueueFinalizeBudgetPercent)
+				queueFinalizePool = percentOf(nodeTotal, ratios.QueueFinalizePercent)
 			} else {
 				queueFinalizePool = fallbackNodeQueueFinalizeBytes
 			}
@@ -525,7 +890,7 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 				raw = math.MaxInt64
 			}
 			if nodeTotal > 0 {
-				queueFinalizePool = min(raw, percentOf(nodeTotal, defaultNodeQueueFinalizeBudgetPercent))
+				queueFinalizePool = min(raw, percentOf(nodeTotal, ratios.QueueFinalizePercent))
 			} else {
 				queueFinalizePool = min(raw, fallbackNodeQueueFinalizeBytes)
 			}

@@ -721,3 +721,233 @@ func TestPlanNodeMemoryBudgetJoiningNodeReservesFullNodeBudget(t *testing.T) {
 		"joining node GOMEMLIMIT must leave headroom for full off-heap arena reservations")
 	require.LessOrEqual(t, joiningPlan.OffHeapReservedBytes+joiningPlan.RecommendedGoMemLimit, int64(64*GiB))
 }
+
+func TestNodeOffHeapBudgetRatios(t *testing.T) {
+	// Empty profile yields zero ratios.
+	require.Equal(t, NodeOffHeapRatios{}, NodeOffHeapBudgetRatios(false, false, false, false))
+
+	// Mixed 4-engine node preserves the exact baseline ratios (25/15/5/8/4 = 57%, leaving 8% RunIndex).
+	mixed := NodeOffHeapBudgetRatios(true, true, true, true)
+	require.Equal(t, NodeOffHeapRatios{
+		RunArenaPercent:      25,
+		QueueArenaPercent:    15,
+		QueueFinalizePercent: 5,
+		KVCachePercent:       8,
+		IdemCachePercent:     4,
+	}, mixed)
+
+	// Dedicated single-role nodes redistribute unused off-heap budget to active pools.
+	require.Equal(t, NodeOffHeapRatios{
+		QueueArenaPercent:    45,
+		QueueFinalizePercent: 5,
+		KVCachePercent:       10,
+	}, NodeOffHeapBudgetRatios(false, true, false, false))
+
+	require.Equal(t, NodeOffHeapRatios{
+		RunArenaPercent: 40,
+	}, NodeOffHeapBudgetRatios(true, false, false, false))
+
+	expectedPebbleOnly := int64(maxNodePebbleOnlyCachePercent)
+	expectedKVIdem := NodeOffHeapRatios{KVCachePercent: 33, IdemCachePercent: 16}
+	if !pebbleUsesOffHeapCGO {
+		expectedPebbleOnly = maxNodePebbleOnlyCachePercentNoCGO
+		expectedKVIdem = NodeOffHeapRatios{KVCachePercent: 26, IdemCachePercent: 13}
+	}
+
+	require.Equal(t, NodeOffHeapRatios{
+		KVCachePercent: expectedPebbleOnly,
+	}, NodeOffHeapBudgetRatios(false, false, true, false))
+
+	require.Equal(t, NodeOffHeapRatios{
+		IdemCachePercent: expectedPebbleOnly,
+	}, NodeOffHeapBudgetRatios(false, false, false, true))
+
+	// Partial combinations redistribute cleanly.
+	require.Equal(t, NodeOffHeapRatios{
+		QueueArenaPercent:    39,
+		QueueFinalizePercent: 5,
+		KVCachePercent:       20,
+	}, NodeOffHeapBudgetRatios(false, true, true, false))
+
+	require.Equal(t, expectedKVIdem, NodeOffHeapBudgetRatios(false, false, true, true))
+
+	// Explicit CGO=1 vs CGO=0 ratio checks.
+	require.Equal(t, NodeOffHeapRatios{KVCachePercent: 50}, nodeOffHeapBudgetRatios(false, false, false, true, false, true))
+	require.Equal(t, NodeOffHeapRatios{KVCachePercent: 40}, nodeOffHeapBudgetRatios(false, false, false, true, false, false))
+	require.Equal(t, NodeOffHeapRatios{KVCachePercent: 33, IdemCachePercent: 16}, nodeOffHeapBudgetRatios(false, false, false, true, true, true))
+	require.Equal(t, NodeOffHeapRatios{KVCachePercent: 26, IdemCachePercent: 13}, nodeOffHeapBudgetRatios(false, false, false, true, true, false))
+
+	// In-memory KV / Queue ColdIndex omit Pebble cache weights.
+	require.Equal(t, NodeOffHeapRatios{
+		QueueArenaPercent:    45,
+		QueueFinalizePercent: 5,
+	}, NodeOffHeapBudgetRatiosWithEngines(false, true, false, false, false))
+	require.Equal(t, NodeOffHeapRatios{
+		RunArenaPercent: 40,
+	}, NodeOffHeapBudgetRatiosWithEngines(true, false, false, false, false))
+
+	// Exhaustive invariant check across all 15 non-empty subsets of active shard kinds.
+	for mask := 1; mask < 16; mask++ {
+		hasRun := mask&1 != 0
+		hasQueue := mask&2 != 0
+		hasKV := mask&4 != 0
+		hasIdem := mask&8 != 0
+
+		r := NodeOffHeapBudgetRatios(hasRun, hasQueue, hasKV, hasIdem)
+		sum := r.RunArenaPercent + r.QueueArenaPercent + r.QueueFinalizePercent + r.KVCachePercent + r.IdemCachePercent
+		require.LessOrEqual(t, sum, int64(maxOffHeapReservePercent), "mask=%04b ratios=%+v", mask, r)
+		if hasRun {
+			require.GreaterOrEqual(t, r.RunArenaPercent, int64(defaultNodeRunArenaBudgetPercent))
+			require.LessOrEqual(t, r.RunArenaPercent, int64(maxNodeRunArenaBudgetPercent))
+			require.GreaterOrEqual(t, int64(maxOffHeapReservePercent)-sum, int64(defaultNodeRunIndexReservePercent),
+				"Run nodes must preserve at least %d%% off-heap headroom for RunIndex (mask=%04b ratios=%+v)",
+				defaultNodeRunIndexReservePercent, mask, r)
+		} else {
+			require.Zero(t, r.RunArenaPercent)
+		}
+		if hasQueue {
+			require.GreaterOrEqual(t, r.QueueArenaPercent, int64(defaultNodeQueueArenaBudgetPercent))
+			require.LessOrEqual(t, r.QueueArenaPercent, int64(maxNodeQueueArenaBudgetPercent))
+			require.Equal(t, int64(defaultNodeQueueFinalizeBudgetPercent), r.QueueFinalizePercent)
+		} else {
+			require.Zero(t, r.QueueArenaPercent)
+			require.Zero(t, r.QueueFinalizePercent)
+		}
+		if hasKV || hasQueue {
+			require.Positive(t, r.KVCachePercent)
+		} else {
+			require.Zero(t, r.KVCachePercent)
+		}
+		if hasIdem {
+			require.GreaterOrEqual(t, r.IdemCachePercent, int64(defaultNodeIdemCacheBudgetPercent))
+		} else {
+			require.Zero(t, r.IdemCachePercent)
+		}
+		if !hasRun && !hasQueue {
+			require.LessOrEqual(t, sum, expectedPebbleOnly,
+				"Pebble-only nodes must stay <= %d%% (mask=%04b)", expectedPebbleOnly, mask)
+		}
+	}
+}
+
+func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
+	const GiB = int64(1 << 30)
+
+	t.Run("dedicated_queue_only_claims_45_percent_queue_arena", func(t *testing.T) {
+		// 64 GiB Queue-only node with 64 Queue shards gets 45% (28.8 GiB) instead of 15% (9.6 GiB).
+		plan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes: 64 * GiB,
+			QueueReplicas:  64,
+			KVCacheBytes:   percentOf(64*GiB, 10),
+		})
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 45), plan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 45)/64, plan.PerShardQueueArenaBytes)
+		require.Zero(t, plan.NodeRunArenaBudgetBytes)
+		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, maxOffHeapReservePercent))
+
+		// Joining Queue-only node reserves full 45% Queue arena + 5% finalize.
+		joinPlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:       64 * GiB,
+			QueueReplicas:        1,
+			KVCacheBytes:         percentOf(64*GiB, 10),
+			UnknownReplicaCounts: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 45), joinPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
+		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
+		if pebbleUsesOffHeapCGO {
+			wantJoinOffHeap += percentOf(64*GiB, 10)
+		}
+		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
+		if !pebbleUsesOffHeapCGO {
+			require.GreaterOrEqual(t, joinPlan.GoHeapReservedBytes, percentOf(64*GiB, 10))
+		}
+	})
+
+	t.Run("dedicated_run_only_claims_40_percent_run_arena", func(t *testing.T) {
+		plan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes: 64 * GiB,
+			RunReplicas:    64,
+		})
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 40), plan.NodeRunArenaBudgetBytes)
+		require.Zero(t, plan.NodeQueueArenaBudgetBytes)
+
+		joinPlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:       64 * GiB,
+			RunReplicas:          1,
+			UnknownReplicaCounts: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 40), joinPlan.NodeRunArenaBudgetBytes)
+	})
+
+	t.Run("explicit_override_is_always_honored", func(t *testing.T) {
+		plan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:            64 * GiB,
+			QueueReplicas:             32,
+			NodeQueueArenaBudgetBytes: 8 * GiB,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(8*GiB), plan.NodeQueueArenaBudgetBytes)
+	})
+
+	t.Run("nocgo_pebble_only_fits_safely_from_2GiB_to_64GiB", func(t *testing.T) {
+		for _, ram := range []int64{2 * GiB, 2*GiB + 400*(1<<20), 4 * GiB, 8 * GiB, 64 * GiB} {
+			kvRatios := nodeOffHeapBudgetRatios(false, false, false, true, false, false)
+			require.Equal(t, int64(maxNodePebbleOnlyCachePercentNoCGO), kvRatios.KVCachePercent)
+			kvPlan, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
+				NodeTotalBytes: ram,
+				KVReplicas:     16,
+				KVCacheBytes:   percentOf(ram, kvRatios.KVCachePercent),
+			}, false)
+			require.NoError(t, err, "no-CGO KV-only at %d bytes must fit within GOMEMLIMIT", ram)
+			require.Zero(t, kvPlan.OffHeapReservedBytes)
+			require.LessOrEqual(t, kvPlan.GoHeapReservedBytes, kvPlan.RecommendedGoMemLimit)
+			require.Greater(t, kvPlan.RecommendedGoMemLimit-kvPlan.GoHeapReservedBytes, percentOf(ram, 5),
+				"no-CGO KV-only at %d bytes should keep >5%% Go heap headroom", ram)
+
+			kvIdemRatios := nodeOffHeapBudgetRatios(false, false, false, true, true, false)
+			kvIdemPlan, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
+				NodeTotalBytes:       ram,
+				KVReplicas:           8,
+				IdemReplicas:         8,
+				KVCacheBytes:         percentOf(ram, kvIdemRatios.KVCachePercent),
+				IdemPebbleCacheBytes: percentOf(ram, kvIdemRatios.IdemCachePercent),
+			}, false)
+			require.NoError(t, err, "no-CGO KV+Idem at %d bytes must fit within GOMEMLIMIT", ram)
+			require.Zero(t, kvIdemPlan.OffHeapReservedBytes)
+			require.LessOrEqual(t, kvIdemPlan.GoHeapReservedBytes, kvIdemPlan.RecommendedGoMemLimit)
+		}
+	})
+
+	t.Run("in_memory_kv_and_cold_index_do_not_steal_pebble_cache_weight", func(t *testing.T) {
+		// Queue + KV(mem): Queue gets full 45% arena (not 39% diluted by KV Pebble cache)
+		// while KV replicas still count in totalShards for tail/staging/goroutines.
+		memKVPlan, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:  64 * GiB,
+			QueueReplicas:   32,
+			KVReplicas:      32,
+			KVUsesMemEngine: true,
+			KVCacheBytes:    percentOf(64*GiB, 10),
+		}, true)
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 45), memKVPlan.NodeQueueArenaBudgetBytes)
+		// Tail budget divided across 64 total shards (32 Queue + 32 KV).
+		require.Equal(t, memKVPlan.NodeTailBudgetBytes/64, memKVPlan.PerShardTailMaxBytes)
+
+		// Run + Queue(mem cold index): neither reserves ColdIndex Pebble weight, giving
+		// RunArena 31% and QueueArena 18% instead of 28%/17%.
+		memColdPlan, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
+			NodeTotalBytes:        64 * GiB,
+			RunReplicas:           64,
+			QueueReplicas:         64,
+			QueueUsesMemColdIndex: true,
+		}, true)
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 31), memColdPlan.NodeRunArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 18), memColdPlan.NodeQueueArenaBudgetBytes)
+	})
+}

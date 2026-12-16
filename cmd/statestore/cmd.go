@@ -366,7 +366,7 @@ func nodeCommand() *cli.Command {
 				Name:     "queue-arena-max-bytes",
 				Category: catMemoryDisk,
 				Sources:  env("QUEUE_ARENA_MAX_BYTES"),
-				Usage:    "Per-shard off-heap queue user-data arena cap in bytes (0 defaults to 256 MiB; negative disables cap).",
+				Usage:    "Per-shard off-heap queue user-data arena cap in bytes (0 defaults to 1 GiB; negative disables cap).",
 			},
 			&cli.Int64Flag{
 				Name:     "wal-max-pending-bytes",
@@ -494,20 +494,20 @@ func nodeCommand() *cli.Command {
 				Name:     "queue-ready-hub-max-entries",
 				Category: catAdvanced,
 				Sources:  env("QUEUE_READY_HUB_MAX_ENTRIES"),
-				Usage:    "Maximum ready+deferred entries across mounted queue shard ReadyHubs (0 defaults to 100000).",
+				Usage:    "Maximum ready+deferred entries across mounted queue shard ReadyHubs (0 defaults to 500000).",
 			},
 			&cli.IntFlag{
 				Name:     "queue-ready-hub-max-entries-per-scope",
 				Category: catAdvanced,
 				Sources:  env("QUEUE_READY_HUB_MAX_ENTRIES_PER_SCOPE"),
-				Usage:    "Maximum ready+deferred entries per L4 scope in each mounted queue shard ReadyHub (0 defaults to 10000).",
+				Usage:    "Maximum ready+deferred entries per L4 scope in each mounted queue shard ReadyHub (0 defaults to 2500).",
 			},
 			&cli.IntFlag{
 				Name:     "claim-work-limit",
 				Category: catAdvanced,
 				Value:    0,
 				Sources:  env("CLAIM_WORK_LIMIT"),
-				Usage:    "Node-wide limit on concurrent ClaimWork long-poll RPCs (0 defaults to 512).",
+				Usage:    "Node-wide limit on concurrent ClaimWork long-poll RPCs (0 defaults to 2048).",
 			},
 			&cli.BoolFlag{
 				Name:     "disable-lz4-wal",
@@ -518,6 +518,7 @@ func nodeCommand() *cli.Command {
 			&cli.DurationFlag{
 				Name:     "wal-delay",
 				Category: catAdvanced,
+				Value:    clusterfx.DefaultServerWALDelay,
 				Sources:  env("WAL_DELAY"),
 				Usage:    "WAL group-commit linger delay (0 = immediate per-batch Fdatasync).",
 			},

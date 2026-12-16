@@ -47,6 +47,26 @@ const (
 // cap (128 MiB/s) applied when TuningConfig.CatchupBandwidthBytesPerSec is 0.
 const DefaultCatchupBandwidthBytesPerSec int64 = 128 << 20
 
+// DefaultServerWALDelay is the default WAL group-commit linger delay (1ms) used
+// by production server entrypoints (e.g. `statestore node --wal-delay`).
+// On RF>=2 primaries, lingering up to 1ms (or flushing early once pending
+// records hit wal.DefaultMaxBatchBytes = 512 KiB) coalesces concurrent
+// multi-shard writes into far fewer Fdatasync calls and larger LZ4 batches,
+// raising sustained write throughput from NVMe fsync limits (~2-5k IOPS) to
+// 50k+ RPS while capping added tail latency at <= 1ms. Followers flush
+// replicated batches immediately via AppendBatchStaged(..., true) so they do
+// not add a second linger delay on the replication critical path, and RF=1
+// primaries force auto-sync regardless of WALDelay so single-replica writes
+// remain immediately durable. Zero-value TuningConfig.WALDelay stays 0 in
+// library callers so embedded and deterministic SimClock tests keep immediate
+// per-batch Fdatasync.
+// Higher: fewer Fdatasync calls and better batch compression under extreme
+// concurrency, at the cost of higher low-QPS write latency and more pending WAL
+// bytes buffered in memory.
+// Lower (0 = immediate Fdatasync): lowest single-write latency at low QPS, at
+// the cost of hitting the disk Fdatasync IOPS ceiling under high write rates.
+const DefaultServerWALDelay = 1 * time.Millisecond
+
 const (
 	defaultDrainTimeout           = 30 * time.Second
 	defaultDrainConcurrency       = 16
@@ -60,13 +80,19 @@ const (
 	// catchup chunks, or KV/queue bulk reads (total >= ClaimWorkLimit + 512).
 	queueBulkHandlerHeadroom      = 512
 
-	// Node-RAM-scaled Pebble cache budgets for joining nodes whose shard counts
-	// are not known at startup (25% Run + 15% Queue + 5% Finalize + 8% KV +
-	// 4% Idem = 57% < 65% off-heap ceiling, leaving >= 8% for RunIndex).
-	joiningKVCachePercent    = 8
-	maxJoiningKVCacheBytes   int64 = 8 << 30
-	joiningIdemCachePercent  = 4
-	maxJoiningIdemCacheBytes int64 = 4 << 30
+	// Mixed 4-engine baseline Pebble cache budgets for joining nodes whose shard
+	// counts are not known at startup (25% Run + 15% Queue + 5% Finalize + 8% KV
+	// + 4% Idem = 57% < 65% off-heap ceiling, leaving >= 8% for RunIndex). On
+	// dedicated or partial-role nodes, cluster.NodeOffHeapBudgetRatios scales
+	// these shares up proportionally and caps each cache at
+	// pct * pebbleCacheMaxBytesPerPercent (1 GiB per percentage point, matching
+	// 8 GiB at 8% and 4 GiB at 4% on mixed nodes while allowing up to 50 GiB on
+	// dedicated KV-only or Idem-only hosts).
+	pebbleCacheMaxBytesPerPercent int64 = 1 << 30
+	joiningKVCachePercent               = 8
+	maxJoiningKVCacheBytes        int64 = joiningKVCachePercent * pebbleCacheMaxBytesPerPercent
+	joiningIdemCachePercent             = 4
+	maxJoiningIdemCacheBytes      int64 = joiningIdemCachePercent * pebbleCacheMaxBytesPerPercent
 )
 
 // ErrRemoved is returned by Run when the node is marked removed in the cluster
@@ -807,18 +833,45 @@ func isUnspecifiedAddr(addr string) bool {
 	return false
 }
 
+// activeShardKinds reports which shard engines are active on this node at
+// startup. Joining nodes with unknown cluster size (or no bootstrap shard
+// counts) derive active kinds from ShardKinds; bootstrap nodes require both
+// ShardKinds acceptance and a non-zero shard count for each kind.
+func (c Config) activeShardKinds() (hasRun, hasQueue, hasKV, hasIdem bool) {
+	if c.isJoiningUnknownClusterSize() || !c.hasBootstrapShards() {
+		return c.ShardKinds.Accepts(cluster.ShardKindRun),
+			c.ShardKinds.Accepts(cluster.ShardKindQueue),
+			c.ShardKinds.Accepts(cluster.ShardKindKV),
+			c.ShardKinds.Accepts(cluster.ShardKindIdem)
+	}
+	return c.ShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindRun),
+		c.QueueShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue),
+		c.KVShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindKV),
+		c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem)
+}
+
 func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
 	if c.Tuning.IdemPebbleCacheBytes > 0 {
 		return c.Tuning.IdemPebbleCacheBytes, nil
 	}
 	base := cluster.DefaultIdemPebbleCacheBytes
-	if c.isJoiningUnknownClusterSize() && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
+	hasRun, hasQueue, hasKV, hasIdem := c.activeShardKinds()
+	if hasIdem && (c.isJoiningUnknownClusterSize() || !c.hasBootstrapShards() || c.isRoleScoped() || !hasRun) {
 		if nodeTotal := c.resolvedNodeMemoryTotalBytes(); nodeTotal > 0 {
-			base = clampInt64(
-				percentOf(nodeTotal, joiningIdemCachePercent),
-				cluster.DefaultIdemPebbleCacheBytes,
-				maxJoiningIdemCacheBytes,
+			ratios := cluster.NodeOffHeapBudgetRatiosWithEngines(
+				hasRun,
+				hasQueue,
+				hasQueue && !c.Tuning.QueueUseMemColdIndex,
+				hasKV && !c.Tuning.KVUseMemEngine,
+				hasIdem,
 			)
+			if pct := ratios.IdemCachePercent; pct > 0 {
+				base = clampInt64(
+					percentOf(nodeTotal, pct),
+					cluster.DefaultIdemPebbleCacheBytes,
+					pct*pebbleCacheMaxBytesPerPercent,
+				)
+			}
 		}
 	}
 	if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
@@ -843,13 +896,26 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 	kvPebbleEnabled := !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)
 	queuePebbleEnabled := !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)
 	base := cluster.DefaultKVCacheBytes
-	if c.isJoiningUnknownClusterSize() && (kvPebbleEnabled || queuePebbleEnabled) {
+	hasRun, hasQueue, hasKV, hasIdem := c.activeShardKinds()
+	kvActive := hasKV && kvPebbleEnabled
+	queuePebbleActive := hasQueue && queuePebbleEnabled
+	if (kvActive || queuePebbleActive) && (c.isJoiningUnknownClusterSize() || !c.hasBootstrapShards() || c.isRoleScoped() || !hasRun) {
 		if nodeTotal := c.resolvedNodeMemoryTotalBytes(); nodeTotal > 0 {
-			base = clampInt64(
-				percentOf(nodeTotal, joiningKVCachePercent),
-				cluster.DefaultKVCacheBytes,
-				maxJoiningKVCacheBytes,
-			)
+			ratios := cluster.NodeOffHeapBudgetRatiosWithEngines(hasRun, hasQueue, queuePebbleActive, kvActive, hasIdem)
+			if pct := ratios.KVCachePercent; pct > 0 {
+				minBase := cluster.DefaultKVCacheBytes
+				if !hasRun && !hasQueue {
+					// On Pebble-only nodes (especially small 2-4 GiB hosts under
+					// CGO=0 or KV+Idem), allow scaling down to the minimum block
+					// cache floor instead of forcing 1 GiB (50% of 2 GiB).
+					minBase = cluster.DefaultMinKVBlockCacheBytes
+				}
+				base = clampInt64(
+					percentOf(nodeTotal, pct),
+					minBase,
+					pct*pebbleCacheMaxBytesPerPercent,
+				)
+			}
 		}
 	}
 	var kvReplicas, queueReplicas int
@@ -884,10 +950,10 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 }
 
 func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
-	isJoiningUnknown := c.isJoiningUnknownClusterSize()
+	unknownReplicas := c.isJoiningUnknownClusterSize() || !c.hasBootstrapShards()
 
 	var runReplicas, queueReplicas, kvReplicas, idemReplicas int
-	if isJoiningUnknown {
+	if unknownReplicas {
 		if c.ShardKinds.Accepts(cluster.ShardKindRun) {
 			runReplicas = 1
 		}
@@ -969,10 +1035,12 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		WALMaxPendingBytes:         walMaxPending,
 		PerShardMaxRunArenaBytes:   int64(c.Tuning.RunArenaBytes),
 		PerShardMaxQueueArenaBytes: perShardMaxQueue,
-		UnknownReplicaCounts:       isJoiningUnknown,
+		KVUsesMemEngine:            c.Tuning.KVUseMemEngine,
+		QueueUsesMemColdIndex:      c.Tuning.QueueUseMemColdIndex,
+		UnknownReplicaCounts:       unknownReplicas,
 	}
 
-	if !c.ShardKinds.Accepts(cluster.ShardKindRun) {
+	if runReplicas == 0 {
 		plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
 		return plan, 0, err
 	}
@@ -1149,8 +1217,8 @@ func (c Config) withDefaults() Config {
 	if c.Admission.WALMaxPendingBytes == 0 {
 		c.Admission.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
 	}
-	if c.Tuning.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		if _, resolved, err := c.planNodeMemoryBudget(); err == nil && resolved > 0 {
+	if hasRun, _, _, _ := c.activeShardKinds(); c.Tuning.RunIndexBudgetBytes == 0 && hasRun {
+		if _, resolved, err := c.planNodeMemoryBudget(); err == nil {
 			c.Tuning.RunIndexBudgetBytes = resolved
 		} else {
 			c.Tuning.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
@@ -1433,7 +1501,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	cfg := s.cfg
-	memPlan, _, err := cfg.planNodeMemoryBudget()
+	memPlan, effectiveRunIdx, err := cfg.planNodeMemoryBudget()
 	if err != nil {
 		return fmt.Errorf("clusterfx: plan node memory budget: %w", err)
 	}
@@ -1444,10 +1512,28 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if cfg.Admission.ApplyProcessGoMemLimit {
 		appliedGoMemLimit, skippedGoMemLimitEnv = cluster.ApplyGoMemLimit(memPlan.RecommendedGoMemLimit)
 	}
+	_, hasQueue, hasKV, hasIdem := cfg.activeShardKinds()
+	effectiveQueueArenaBudget := memPlan.NodeQueueArenaBudgetBytes
+	if cfg.Tuning.QueueArenaMaxBytes < 0 {
+		effectiveQueueArenaBudget = 0
+	}
+	var effectiveKVCacheBytes, effectiveIdemCacheBytes int64
+	if (hasKV && !cfg.Tuning.KVUseMemEngine) || (hasQueue && !cfg.Tuning.QueueUseMemColdIndex) {
+		effectiveKVCacheBytes = cfg.Tuning.KVCacheBytes
+	}
+	if hasIdem {
+		effectiveIdemCacheBytes = cfg.Tuning.IdemPebbleCacheBytes
+	}
 	s.logr.Info("configured node memory budget",
 		"node_id", cfg.NodeID,
 		"node_total", memPlan.NodeTotalBytes,
 		"off_heap_reserved", memPlan.OffHeapReservedBytes,
+		"run_arena_budget", memPlan.NodeRunArenaBudgetBytes,
+		"run_index_budget", effectiveRunIdx,
+		"queue_arena_budget", effectiveQueueArenaBudget,
+		"queue_finalize_budget", memPlan.NodeQueueFinalizeBudgetBytes,
+		"kv_cache_bytes", effectiveKVCacheBytes,
+		"idem_cache_bytes", effectiveIdemCacheBytes,
 		"go_mem_limit", appliedGoMemLimit,
 		"recommended_go_mem_limit", memPlan.RecommendedGoMemLimit,
 		"apply_process_go_mem_limit", cfg.Admission.ApplyProcessGoMemLimit,

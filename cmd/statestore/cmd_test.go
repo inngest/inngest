@@ -61,6 +61,7 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
 	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
+	require.Equal(t, clusterfx.DefaultServerWALDelay, cfg.Tuning.WALDelay)
 	require.Zero(t, cfg.Tuning.CatchupBandwidthBytesPerSec)
 	require.Zero(t, cfg.Tuning.MountConcurrency)
 	require.Zero(t, cfg.Tuning.RunMaxRuns)
@@ -707,6 +708,51 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, 5, cfg.Tuning.MountConcurrency)
 	require.Equal(t, 90*time.Second, cfg.Tuning.VoterReplaceAfter)
 	require.True(t, cfg.Tuning.DisableAutoVoterReplace)
+}
+
+func TestCommandWALDelayDefaultAndOverrides(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	base := func(extra ...string) []string {
+		return append([]string{
+			"node",
+			"--node-id", "wal-delay-node",
+			"--bind-addr", "127.0.0.1:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--data-dir", t.TempDir(),
+		}, extra...)
+	}
+
+	// Default server --wal-delay is 1ms.
+	cfg, code, err := parseNodeConfig(t, base()...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, time.Millisecond, cfg.Tuning.WALDelay)
+
+	// Explicit --wal-delay=0s restores immediate per-batch Fdatasync.
+	cfg, code, err = parseNodeConfig(t, base("--wal-delay", "0s")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Zero(t, cfg.Tuning.WALDelay)
+
+	// Explicit --wal-delay=5ms overrides the default.
+	cfg, code, err = parseNodeConfig(t, base("--wal-delay", "5ms")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 5*time.Millisecond, cfg.Tuning.WALDelay)
+
+	// Environment variable STATE_STORE_WAL_DELAY=0s restores immediate Fdatasync.
+	t.Setenv(envPrefix+"WAL_DELAY", "0s")
+	cfg, code, err = parseNodeConfig(t, base()...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Zero(t, cfg.Tuning.WALDelay)
+
+	// Environment variable STATE_STORE_WAL_DELAY=5ms overrides the default.
+	t.Setenv(envPrefix+"WAL_DELAY", "5ms")
+	cfg, code, err = parseNodeConfig(t, base()...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 5*time.Millisecond, cfg.Tuning.WALDelay)
 }
 
 func TestExitCode(t *testing.T) {

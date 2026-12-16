@@ -644,3 +644,371 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 		require.Equal(t, int64(64<<20), def.Tuning.IdemPebbleCacheBytes)
 	})
 }
+
+func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
+	const GiB = int64(1 << 30)
+
+	t.Run("dedicated_queue_only_bootstrap_and_joining_on_64GiB", func(t *testing.T) {
+		// Bootstrap 64 GiB Queue-only node with 32 Queue shards:
+		// Queue arena gets 45% (28.8 GiB -> 921 MiB/shard), ColdIndex Pebble gets 10% (6.4 GiB).
+		bootCfg := Config{
+			NodeID:            "q-boot-1",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindQueue),
+			QueueShardCount:   32,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, bootCfg.Validate())
+		def := bootCfg.withDefaults()
+		require.NoError(t, def.Validate())
+		require.Equal(t, percentOf(64*GiB, 10), def.Tuning.KVCacheBytes)
+		require.Zero(t, def.Tuning.RunIndexBudgetBytes)
+
+		plan, runIdx, err := def.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, runIdx)
+		require.Equal(t, percentOf(64*GiB, 45), plan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 45)/32, plan.PerShardQueueArenaBytes)
+		require.Equal(t, int64(32)*cluster.DefaultQueueFinalizePoolPerShardBytes, plan.NodeQueueFinalizeBudgetBytes)
+		require.Zero(t, plan.NodeRunArenaBudgetBytes)
+		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, 65))
+
+		// Joining 64 GiB Queue-only node reserves full 45% Queue arena + 5% finalize + 10% ColdIndex Pebble.
+		joinCfg := Config{
+			NodeID:      "q-join-1",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindQueue),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, joinCfg.Validate())
+		joinDef := joinCfg.withDefaults()
+		require.NoError(t, joinDef.Validate())
+		require.Equal(t, percentOf(64*GiB, 10), joinDef.Tuning.KVCacheBytes)
+
+		joinPlan, joinRunIdx, err := joinDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, joinRunIdx)
+		require.Equal(t, percentOf(64*GiB, 45), joinPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
+		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
+		if cluster.PebbleUsesOffHeapCGO() {
+			wantJoinOffHeap += percentOf(64*GiB, 10)
+		}
+		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
+		require.LessOrEqual(t, joinPlan.OffHeapReservedBytes+joinPlan.RecommendedGoMemLimit, 64*GiB)
+
+		// Small 4 GiB Queue-only node scales down cleanly without rejecting startup.
+		smallCfg := joinCfg
+		smallCfg.DataDir = t.TempDir()
+		smallCfg.Admission.NodeMemoryTotalBytes = 4 * GiB
+		require.NoError(t, smallCfg.Validate())
+		smallPlan, _, err := smallCfg.withDefaults().planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.LessOrEqual(t, smallPlan.OffHeapReservedBytes, percentOf(4*GiB, 65))
+		require.LessOrEqual(t, smallPlan.OffHeapReservedBytes+smallPlan.RecommendedGoMemLimit, 4*GiB)
+	})
+
+	t.Run("dedicated_run_only_on_64GiB", func(t *testing.T) {
+		cfg := Config{
+			NodeID:      "run-join-1",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindRun),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		def := cfg.withDefaults()
+		require.NoError(t, def.Validate())
+
+		plan, runIdx, err := def.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 40), plan.NodeRunArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 25), runIdx)
+		require.Zero(t, plan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 65), plan.OffHeapReservedBytes)
+	})
+
+	t.Run("dedicated_kv_only_and_idem_only_on_64GiB", func(t *testing.T) {
+		wantPebbleOnlyPct := int64(50)
+		if !cluster.PebbleUsesOffHeapCGO() {
+			wantPebbleOnlyPct = 40
+		}
+
+		kvCfg := Config{
+			NodeID:            "kv-only-1",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindKV),
+			KVShardCount:      32,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, kvCfg.Validate())
+		kvDef := kvCfg.withDefaults()
+		require.NoError(t, kvDef.Validate())
+		require.Equal(t, percentOf(64*GiB, wantPebbleOnlyPct), kvDef.Tuning.KVCacheBytes)
+
+		// Small 2 GiB KV-only node must also validate cleanly under both CGO=1 and CGO=0.
+		kvSmall := kvCfg
+		kvSmall.DataDir = t.TempDir()
+		kvSmall.KVShardCount = 4
+		kvSmall.Admission.NodeMemoryTotalBytes = 2 * GiB
+		require.NoError(t, kvSmall.Validate())
+		kvSmallDef := kvSmall.withDefaults()
+		require.NoError(t, kvSmallDef.Validate())
+		kvSmallPlan, _, err := kvSmallDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.LessOrEqual(t, kvSmallPlan.GoHeapReservedBytes, kvSmallPlan.RecommendedGoMemLimit)
+
+		idemCfg := Config{
+			NodeID:            "idem-only-1",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindIdem),
+			IdemShardCount:    32,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, idemCfg.Validate())
+		idemDef := idemCfg.withDefaults()
+		require.NoError(t, idemDef.Validate())
+		require.Equal(t, percentOf(64*GiB, wantPebbleOnlyPct), idemDef.Tuning.IdemPebbleCacheBytes)
+	})
+
+	t.Run("partial_queue_plus_kv_and_kv_plus_idem_on_64GiB", func(t *testing.T) {
+		qkvCfg := Config{
+			NodeID:      "qkv-1",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindQueue, cluster.ShardKindKV),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, qkvCfg.Validate())
+		qkvDef := qkvCfg.withDefaults()
+		require.NoError(t, qkvDef.Validate())
+		require.Equal(t, percentOf(64*GiB, 20), qkvDef.Tuning.KVCacheBytes)
+		qkvPlan, _, err := qkvDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 39), qkvPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 5), qkvPlan.NodeQueueFinalizeBudgetBytes)
+
+		kvIdemCfg := Config{
+			NodeID:      "kvidem-1",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindKV, cluster.ShardKindIdem),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, kvIdemCfg.Validate())
+		kvIdemDef := kvIdemCfg.withDefaults()
+		require.NoError(t, kvIdemDef.Validate())
+		if cluster.PebbleUsesOffHeapCGO() {
+			require.Equal(t, percentOf(64*GiB, 33), kvIdemDef.Tuning.KVCacheBytes)
+			require.Equal(t, percentOf(64*GiB, 16), kvIdemDef.Tuning.IdemPebbleCacheBytes)
+		} else {
+			require.Equal(t, percentOf(64*GiB, 26), kvIdemDef.Tuning.KVCacheBytes)
+			require.Equal(t, percentOf(64*GiB, 13), kvIdemDef.Tuning.IdemPebbleCacheBytes)
+		}
+	})
+
+	t.Run("explicit_budgets_on_dedicated_queue_node_are_honored", func(t *testing.T) {
+		cfg := Config{
+			NodeID:      "q-explicit-1",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindQueue),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes:      64 * GiB,
+				NodeQueueArenaBudgetBytes: 12 * GiB,
+			},
+			Tuning: TuningConfig{
+				KVCacheBytes: 2 * GiB,
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		def := cfg.withDefaults()
+		require.Equal(t, int64(2*GiB), def.Tuning.KVCacheBytes)
+		plan, _, err := def.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, int64(12*GiB), plan.NodeQueueArenaBudgetBytes)
+	})
+
+	t.Run("joining_queue_only_with_bootstrap_expect_or_peers_and_no_shards_reserves_full_role_budget", func(t *testing.T) {
+		joinExpect := Config{
+			NodeID:          "q-join-expect",
+			BindAddr:        "127.0.0.1:0",
+			RaftAddr:        "127.0.0.1:0",
+			DataDir:         t.TempDir(),
+			ShardKinds:      cluster.NewShardKindSet(cluster.ShardKindQueue),
+			Join:            []string{"127.0.0.1:9001"},
+			BootstrapExpect: 3,
+			KeyTTL:          24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, joinExpect.Validate())
+		jeDef := joinExpect.withDefaults()
+		require.NoError(t, jeDef.Validate())
+		require.Equal(t, percentOf(64*GiB, 10), jeDef.Tuning.KVCacheBytes)
+		jePlan, jeRunIdx, err := jeDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, jeRunIdx)
+		require.Equal(t, percentOf(64*GiB, 45), jePlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 5), jePlan.NodeQueueFinalizeBudgetBytes)
+
+		noBootPeers := Config{
+			NodeID:      "q-noboot-peers",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindQueue),
+			NoBootstrap: true,
+			Peers: []PeerConfig{
+				{ID: "q-noboot-peers", RaftAddr: "127.0.0.1:9102", Addr: "127.0.0.1:9101", Voter: true},
+				{ID: "q-peer-2", RaftAddr: "127.0.0.1:9202", Addr: "127.0.0.1:9201", Voter: true},
+			},
+			KeyTTL: 24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, noBootPeers.Validate())
+		npDef := noBootPeers.withDefaults()
+		require.NoError(t, npDef.Validate())
+		require.Equal(t, percentOf(64*GiB, 10), npDef.Tuning.KVCacheBytes)
+		npPlan, npRunIdx, err := npDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, npRunIdx)
+		require.Equal(t, percentOf(64*GiB, 45), npPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 5), npPlan.NodeQueueFinalizeBudgetBytes)
+	})
+
+	t.Run("all_kinds_zero_run_shards_does_not_reserve_phantom_run_index", func(t *testing.T) {
+		kvOnlyCount := Config{
+			NodeID:            "all-kinds-kv-only",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			KVShardCount:      32,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, kvOnlyCount.Validate())
+		kvDef := kvOnlyCount.withDefaults()
+		require.Zero(t, kvDef.Tuning.RunIndexBudgetBytes)
+		kvPlan, kvRunIdx, err := kvDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, kvRunIdx)
+		require.Zero(t, kvPlan.NodeRunArenaBudgetBytes)
+
+		qOnlyCount := Config{
+			NodeID:            "all-kinds-q-only",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			QueueShardCount:   32,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, qOnlyCount.Validate())
+		qDef := qOnlyCount.withDefaults()
+		require.Zero(t, qDef.Tuning.RunIndexBudgetBytes)
+		qPlan, qRunIdx, err := qDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Zero(t, qRunIdx)
+		require.Equal(t, percentOf(64*GiB, 45), qPlan.NodeQueueArenaBudgetBytes)
+	})
+
+	t.Run("kv_mem_engine_and_queue_mem_cold_index_align_budgets", func(t *testing.T) {
+		// Queue + KV with KVUseMemEngine=true -> Queue gets 45% arena and 10% ColdIndex (not 39% / 20%).
+		qMemKV := Config{
+			NodeID:      "q-memkv",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindQueue, cluster.ShardKindKV),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Tuning: TuningConfig{
+				KVUseMemEngine: true,
+			},
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, qMemKV.Validate())
+		qMemKVDef := qMemKV.withDefaults()
+		require.Equal(t, percentOf(64*GiB, 10), qMemKVDef.Tuning.KVCacheBytes)
+		qMemKVPlan, _, err := qMemKVDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 45), qMemKVPlan.NodeQueueArenaBudgetBytes)
+
+		// Queue + Run with QueueUseMemColdIndex=true -> no ColdIndex Pebble cache reserved.
+		runMemCold := Config{
+			NodeID:      "run-q-memcold",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			ShardKinds:  cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindQueue),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Tuning: TuningConfig{
+				QueueUseMemColdIndex: true,
+			},
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 * GiB,
+			},
+		}
+		require.NoError(t, runMemCold.Validate())
+		rmDef := runMemCold.withDefaults()
+		rmPlan, _, err := rmDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.Equal(t, percentOf(64*GiB, 31), rmPlan.NodeRunArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 18), rmPlan.NodeQueueArenaBudgetBytes)
+	})
+}

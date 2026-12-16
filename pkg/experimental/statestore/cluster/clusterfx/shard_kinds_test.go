@@ -39,12 +39,16 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.Tuning.KVCacheBytes = 128 << 20
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
-	// Auto-sized KVCacheBytes == 0 covers 24 replicas (1216 MiB), whereas an
-	// explicit 1 GiB cache is rejected (24*2*20 MiB + 256 MiB = 1216 MiB > 1 GiB).
+	// Auto-sized KVCacheBytes == 0 covers at least 24 replicas (1216 MiB) and
+	// scales to the dedicated KV-only node's RAM ratio (50% of RAM, up to 50 GiB),
+	// whereas an explicit 1 GiB cache is rejected (24*2*20 MiB + 256 MiB = 1216 MiB > 1 GiB).
 	cfg.Tuning.KVCacheBytes = 0
 	cfg.KVShardCount = 24
 	require.NoError(t, cfg.Validate())
-	require.Equal(t, int64(1216<<20), cfg.withDefaults().Tuning.KVCacheBytes)
+	require.GreaterOrEqual(t, cfg.withDefaults().Tuning.KVCacheBytes, int64(1216<<20))
+	tightKV := cfg
+	tightKV.Admission.NodeMemoryTotalBytes = 2400 << 20 // 50% = 1200 MiB < 1216 MiB required floor
+	require.Equal(t, int64(1216<<20), tightKV.withDefaults().Tuning.KVCacheBytes)
 
 	cfg.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
