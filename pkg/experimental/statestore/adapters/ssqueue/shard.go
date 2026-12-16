@@ -53,9 +53,10 @@ type Shard struct {
 	opts     options
 	qopts    *queue.QueueOptions
 	clock    sys.Clock
-	client     QueueClient
-	ackBatcher *ackBatcher
-	local      *LocalBackend // non-nil for NewEmbedded
+	client        QueueClient
+	ackBatcher    *ackBatcher
+	wakeCoalescer wakeCoalescer
+	local         *LocalBackend // non-nil for NewEmbedded
 	kv       KVBackend
 	ownsKV   bool
 	ownsCli  bool
@@ -66,9 +67,39 @@ type Shard struct {
 	ewma     map[uuid.UUID]int64
 	ewmaRing []uuid.UUID
 	ewmaHead int
+
+	// Immutable per-shard static run-scoped system queue L4 scopes: built-in
+	// scopes ("job-promote", queue.KindPause) unioned with any custom queue names
+	// configured via WithQueueOptions(queue.WithKindToQueueMapping(...)).
+	staticRunSysScopes [][16]byte
+
+	// Bounded dynamic set of non-standard system queue L4 scopes observed on
+	// enqueued items carrying a non-zero RunID. Empty on the normal path since
+	// known and kind-mapped run-scoped system queues are derived statically.
+	dynRunSysMu        sync.RWMutex
+	dynRunSysScopes    [][16]byte
+	hasDynRunSysScopes atomic.Bool
+	dynRunSysOverflow  atomic.Bool
 }
 
-const maxEWMAEntries = 16384
+const (
+	maxEWMAEntries         = 16384
+	jobPromoteQueueName    = "job-promote"
+	jobPromoteQueuePrefix  = "job-promote:"
+	maxDynamicRunSysScopes = 16
+)
+
+// staticRunSystemQueueScopes lists global system queue L4 scopes that can carry
+// items belonging to a user run's RunID (GroupID):
+//   - "job-promote": shared/legacy job-promotion queue name
+//   - queue.KindPause ("pause"): pause timeout jobs when mapped via WithKindToQueueMapping
+//
+// Per-function promotion queues ("job-promote:<fnID>", pkg/execution/queue/enqueue.go)
+// are added dynamically per FunctionID in cancelGroupReq.
+var staticRunSystemQueueScopes = [][16]byte{
+	SystemScopeID(jobPromoteQueueName),
+	SystemScopeID(queue.KindPause),
+}
 
 var (
 	_ queue.QueueShard               = (*Shard)(nil)
@@ -138,14 +169,16 @@ func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shar
 func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 	var ownerID [16]byte
 	_, _ = crand.Read(ownerID[:])
+	qopts := queue.NewQueueOptions(o.queueOpts...)
 	s := &Shard{
-		opts:    o,
-		qopts:   queue.NewQueueOptions(o.queueOpts...),
-		clock:   o.clock,
-		client:  qClient,
-		kv:      kv,
-		ownerID: ownerID,
-		ewma:    make(map[uuid.UUID]int64),
+		opts:               o,
+		qopts:              qopts,
+		clock:              o.clock,
+		client:             qClient,
+		kv:                 kv,
+		ownerID:            ownerID,
+		ewma:               make(map[uuid.UUID]int64),
+		staticRunSysScopes: buildStaticRunSystemScopes(qopts),
 	}
 	if o.ackBatchSize > 1 && o.ackBatchWindow > 0 {
 		s.ackBatcher = newAckBatcher(qClient, o.ackBatchSize, o.ackBatchWindow)
@@ -156,6 +189,7 @@ func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 // Close shuts down background maintenance loops and releases owned storage
 // resources.
 func (s *Shard) Close() error {
+	s.wakeCoalescer.Close()
 	var firstErr error
 	if s.ownsCli && s.client != nil {
 		if err := s.client.Close(); err != nil && firstErr == nil {
@@ -390,11 +424,139 @@ func (s *Shard) CancelItem(ctx context.Context, itemID string) error {
 }
 
 // CancelGroup cancels all live items belonging to runID and installs a lazy
-// tombstone for cold skipping. Always fans out across all queue shards
-// (GroupScope: zero) because a single run can have both regular function items
-// and system-queue items (e.g. job-promote) on different shards.
-func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID, _ ...queue.Scope) error {
-	return s.client.CancelGroup(ctx, stqueue.CancelGroupReq{GroupID: runID})
+// tombstone for cold skipping. When bucketFn is nil and non-system FunctionID
+// scope(s) are provided, it populates GroupScope + ExtraGroupScopes (covering
+// the function scope and all run-scoped system queues) so cluster mode routes
+// in O(1) across deduplicated shards instead of fanning out to every shard.
+// Scopeless calls, system-only scopes, and custom bucketFn shards fall back to
+// zero-scope full-cluster fan-out.
+func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID, scopes ...queue.Scope) error {
+	return s.client.CancelGroup(ctx, s.cancelGroupReq(runID, scopes))
+}
+
+func buildStaticRunSystemScopes(qopts *queue.QueueOptions) [][16]byte {
+	mapping := qopts.KindToQueueMapping()
+	scopes := make([][16]byte, 0, len(staticRunSystemQueueScopes)+len(mapping))
+	appendUnique := func(sc [16]byte) {
+		if sc == ([16]byte{}) {
+			return
+		}
+		for _, existing := range scopes {
+			if existing == sc {
+				return
+			}
+		}
+		scopes = append(scopes, sc)
+	}
+	for _, sc := range staticRunSystemQueueScopes {
+		appendUnique(sc)
+	}
+	if len(mapping) > 0 {
+		names := make([]string, 0, len(mapping))
+		for _, qName := range mapping {
+			if qName != "" {
+				names = append(names, qName)
+			}
+		}
+		sort.Strings(names)
+		for _, qName := range names {
+			appendUnique(SystemScopeID(qName))
+		}
+	}
+	return scopes
+}
+
+func (s *Shard) recordRunSystemQueueName(qname string, i queue.QueueItem, groupID [16]byte) {
+	if s.opts.bucketFn != nil || qname == "" || groupID == ([16]byte{}) || s.dynRunSysOverflow.Load() {
+		return
+	}
+	if qname == jobPromoteQueueName || qname == queue.KindPause {
+		return
+	}
+	fnID := i.FunctionID
+	if fnID == uuid.Nil {
+		fnID = i.Data.Identifier.WorkflowID
+	}
+	if fnID != uuid.Nil && qname == jobPromoteQueuePrefix+fnID.String() {
+		return
+	}
+	scopeL4 := SystemScopeID(qname)
+	for _, staticScope := range s.staticRunSysScopes {
+		if staticScope == scopeL4 {
+			return
+		}
+	}
+	s.dynRunSysMu.Lock()
+	defer s.dynRunSysMu.Unlock()
+	if s.dynRunSysOverflow.Load() {
+		return
+	}
+	for _, existing := range s.dynRunSysScopes {
+		if existing == scopeL4 {
+			return
+		}
+	}
+	if len(s.dynRunSysScopes) >= maxDynamicRunSysScopes {
+		s.dynRunSysOverflow.Store(true)
+		return
+	}
+	s.dynRunSysScopes = append(s.dynRunSysScopes, scopeL4)
+	s.hasDynRunSysScopes.Store(true)
+}
+
+func (s *Shard) cancelGroupReq(runID ulid.ULID, scopes []queue.Scope) stqueue.CancelGroupReq {
+	req := stqueue.CancelGroupReq{GroupID: runID}
+	if s.opts.bucketFn != nil || len(scopes) == 0 || s.dynRunSysOverflow.Load() {
+		return req
+	}
+
+	for _, sc := range scopes {
+		if sc.IsSystem || sc.FunctionID == uuid.Nil {
+			return req
+		}
+	}
+
+	primary := [16]byte(scopes[0].FunctionID)
+	extra := make([][16]byte, 0, len(scopes)*2+len(s.staticRunSysScopes))
+	appendUnique := func(sc [16]byte) {
+		if sc == ([16]byte{}) || sc == primary {
+			return
+		}
+		for _, existing := range extra {
+			if existing == sc {
+				return
+			}
+		}
+		extra = append(extra, sc)
+	}
+
+	for _, sc := range scopes {
+		appendUnique([16]byte(sc.FunctionID))
+		appendUnique(SystemScopeID(jobPromoteQueuePrefix + sc.FunctionID.String()))
+	}
+	for _, sc := range s.staticRunSysScopes {
+		appendUnique(sc)
+	}
+
+	if s.hasDynRunSysScopes.Load() {
+		s.dynRunSysMu.RLock()
+		overflow := s.dynRunSysOverflow.Load()
+		if !overflow {
+			for _, sc := range s.dynRunSysScopes {
+				appendUnique(sc)
+			}
+		}
+		s.dynRunSysMu.RUnlock()
+		if overflow {
+			return stqueue.CancelGroupReq{GroupID: runID}
+		}
+	}
+
+	req.GroupScope = primary
+	if len(extra) > 0 {
+		req.ExtraGroupScopes = extra
+	}
+	return req
 }
 
 // BulkCancel cancels all items under fnID whose RunID ULID timestamp falls in
@@ -607,10 +769,14 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 		attempt = uint32(i.Data.Attempt)
 	}
 
+	qname := queueNameForItem(i)
+	groupID := GroupIDForItem(i)
+	s.recordRunSystemQueueName(qname, i, groupID)
+
 	enqReq := stqueue.EnqueueReq{
 		Pointer:         ptr,
 		ItemID:          []byte(i.ID),
-		GroupID:         GroupIDForItem(i),
+		GroupID:         groupID,
 		AtMS:            scheduleAtMS,
 		Attempt:         attempt,
 		Sequential:      sequential,
@@ -618,7 +784,7 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 		Payload:         payload,
 		RawKeyHash:      rawKeyHash,
 		KeySample:       keySample,
-		TrackSingleton:  queueNameForItem(i) == "",
+		TrackSingleton:  qname == "",
 		FinalizeOnEmpty: opts.FinalizeOnEmpty,
 	}
 	if singleton != nil && singleton.Key != "" {

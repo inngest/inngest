@@ -8,6 +8,7 @@ import (
 	randv2 "math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
@@ -1772,44 +1773,35 @@ func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey)
 	return mapQueueClientErr(DecodeWireError(resp.Err))
 }
 
-// QueueCancelGroup cancels all items belonging to req.GroupID. When
-// req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
-// when zero, it fans out across all queue shards.
+// QueueCancelGroup cancels all items belonging to req.GroupID.
+//
+// When req.GroupScope and/or req.ExtraGroupScopes provide one or more non-zero
+// authoritative L4 scopes, each scope is resolved via the routing table, target
+// shard IDs are deduplicated, and MsgQueueCancelGroup is sent only to those
+// distinct shards (O(1) RPCs). When all provided scopes are zero (or omitted),
+// it fans out across all queue shards.
 func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
-	var zeroScope [16]byte
-	if req.GroupScope != zeroScope {
-		var resp QueueCancelGroupResp
-		err := c.callQueueRoute(
-			ctx,
-			req.GroupScope,
-			MsgQueueCancelGroup,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
-					Header: hdr,
-					Req:    req,
-				})
-			},
-			false,
-			false,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueCancelGroupResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if err != nil {
-			return err
-		}
-		return mapQueueClientErr(DecodeWireError(resp.Err))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	scopes := collectNonZeroCancelScopes(req)
+	if len(scopes) == 1 {
+		_, _, err := c.callQueueCancelGroupRoute(ctx, req.GroupID, scopes[0])
+		return err
+	}
+	if len(scopes) > 1 {
+		return c.queueCancelGroupMultiScope(ctx, req.GroupID, scopes)
 	}
 
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
 		return err
 	}
+	wireReq := stqueue.CancelGroupReq{GroupID: req.GroupID}
 	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
 		var resp QueueCancelGroupResp
 		callErr := c.callQueueShardID(
@@ -1819,7 +1811,7 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
 					Header: hdr,
-					Req:    req,
+					Req:    wireReq,
 				})
 			},
 			false,
@@ -1839,6 +1831,285 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
 	})
 	return err
+}
+
+type cancelGroupTarget struct {
+	shardID uint32
+	scope   [16]byte
+}
+
+// queueCancelGroupMultiScope resolves all provided non-zero scopes to unique
+// queue shard IDs and issues O(1) MsgQueueCancelGroup RPCs.
+//
+// Invariant: QueueShardIDs / QueueSlots are fixed at cluster init (matching
+// callQueueLease), so shard deduplication is stable across primary failovers.
+// As a defensive safeguard against any future dynamic resharding, if any shard
+// RPC observes a WrongShardError we re-resolve all original scopes against a
+// refreshed routing table and issue CancelGroup to any newly mapped shards so
+// no deduplicated scope is ever dropped.
+func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byte, scopes [][16]byte) error {
+	canceledShards := make(map[uint32]struct{}, len(scopes))
+
+	for reroute := 0; reroute <= c.maxRetries; reroute++ {
+		targets, err := c.resolveCancelGroupTargets(ctx, scopes, reroute > 0)
+		if err != nil {
+			return err
+		}
+
+		pending := make([]cancelGroupTarget, 0, len(targets))
+		for _, t := range targets {
+			if _, done := canceledShards[t.shardID]; !done {
+				pending = append(pending, t)
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+
+		if len(pending) == 1 {
+			handledShardID, sawWrongShard, callErr := c.callQueueCancelGroupRoute(ctx, groupID, pending[0].scope)
+			if callErr != nil {
+				if isWrongShardErr(callErr) && reroute < c.maxRetries {
+					continue
+				}
+				return callErr
+			}
+			if sawWrongShard {
+				// Record the exact shard that handled pending[0].scope after
+				// table refresh, then re-resolve all original scopes so any
+				// previously colliding sibling scope is never missed.
+				if handledShardID != 0 {
+					canceledShards[handledShardID] = struct{}{}
+				}
+				if reroute < c.maxRetries {
+					continue
+				}
+				return ErrWrongShard
+			}
+			return nil
+		}
+
+		targetShardIDs := make([]uint32, len(pending))
+		scopeByShard := make(map[uint32][16]byte, len(pending))
+		for i, t := range pending {
+			targetShardIDs[i] = t.shardID
+			scopeByShard[t.shardID] = t.scope
+		}
+
+		var (
+			sawWrongShard atomic.Bool
+			doneMu        sync.Mutex
+		)
+		_, err = fanoutQueueShards(ctx, targetShardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+			sc := scopeByShard[shardID]
+			handledShardID, ws, callErr := c.callQueueCancelGroupRoute(sctx, groupID, sc)
+			if ws {
+				sawWrongShard.Store(true)
+			}
+			if callErr == nil {
+				actualShardID := handledShardID
+				if actualShardID == 0 {
+					actualShardID = shardID
+				}
+				doneMu.Lock()
+				canceledShards[actualShardID] = struct{}{}
+				doneMu.Unlock()
+			}
+			return struct{}{}, callErr
+		})
+		if err != nil {
+			if (sawWrongShard.Load() || isWrongShardErr(err)) && reroute < c.maxRetries {
+				continue
+			}
+			return err
+		}
+		if sawWrongShard.Load() {
+			if reroute < c.maxRetries {
+				continue
+			}
+			return ErrWrongShard
+		}
+		return nil
+	}
+	return ErrWrongShard
+}
+
+// resolveCancelGroupTargets resolves scopes to deduplicated shard targets,
+// retrying transient RefreshTable blips with exponential backoff up to
+// c.maxRetries and refreshing stale cached tables when a scope route is missing.
+func (c *Client) resolveCancelGroupTargets(ctx context.Context, scopes [][16]byte, forceRefresh bool) ([]cancelGroupTarget, error) {
+	backoff := c.retryBackoff
+	var lastErr error
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		tbl := c.table.Load()
+		if forceRefresh || tbl == nil || len(tbl.QueueShardIDs) == 0 {
+			var (
+				refreshed *Table
+				err       error
+			)
+			if forceRefresh && tbl != nil {
+				refreshed, err = c.refreshAfter(ctx, tbl.Version)
+			} else {
+				refreshed, err = c.RefreshTable(ctx)
+			}
+			if err != nil {
+				lastErr = err
+				if attempt < c.maxRetries {
+					recordClientRetry(ctx, MsgQueueCancelGroup, "transport")
+					if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+						return nil, sleepErr
+					}
+					backoff = min(backoff*2, maxClientRetryBackoff)
+				}
+				continue
+			}
+			tbl = refreshed
+			forceRefresh = false
+		}
+		if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+			lastErr = ErrShardNotFound
+			forceRefresh = true
+			if attempt < c.maxRetries {
+				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+					return nil, sleepErr
+				}
+				backoff = min(backoff*2, maxClientRetryBackoff)
+			}
+			continue
+		}
+
+		targets, ok := dedupeCancelGroupTargets(tbl, scopes)
+		if ok {
+			return targets, nil
+		}
+
+		// Stale cached table or missing queue slot: refresh past tbl.Version
+		// once before failing with ErrShardNotFound.
+		refreshed, err := c.refreshAfter(ctx, tbl.Version)
+		if err != nil {
+			lastErr = err
+			if attempt < c.maxRetries {
+				recordClientRetry(ctx, MsgQueueCancelGroup, "transport")
+				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+					return nil, sleepErr
+				}
+				backoff = min(backoff*2, maxClientRetryBackoff)
+			}
+			continue
+		}
+		if refreshed != nil {
+			if targets, ok := dedupeCancelGroupTargets(refreshed, scopes); ok {
+				return targets, nil
+			}
+		}
+		return nil, ErrShardNotFound
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrShardNotFound
+}
+
+func dedupeCancelGroupTargets(tbl *Table, scopes [][16]byte) ([]cancelGroupTarget, bool) {
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		return nil, false
+	}
+	targets := make([]cancelGroupTarget, 0, len(scopes))
+	for _, sc := range scopes {
+		sr, ok := tbl.RouteQueueGroup(sc)
+		if !ok {
+			return nil, false
+		}
+		dup := false
+		for _, t := range targets {
+			if t.shardID == sr.ShardID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			targets = append(targets, cancelGroupTarget{shardID: sr.ShardID, scope: sc})
+		}
+	}
+	return targets, true
+}
+
+func isWrongShardErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrWrongShard) {
+		return true
+	}
+	var wse *WrongShardError
+	return errors.As(err, &wse)
+}
+
+func collectNonZeroCancelScopes(req stqueue.CancelGroupReq) [][16]byte {
+	var zeroScope [16]byte
+	if req.GroupScope == zeroScope && len(req.ExtraGroupScopes) == 0 {
+		return nil
+	}
+	scopes := make([][16]byte, 0, 1+len(req.ExtraGroupScopes))
+	appendUnique := func(sc [16]byte) {
+		if sc == zeroScope {
+			return
+		}
+		for _, existing := range scopes {
+			if existing == sc {
+				return
+			}
+		}
+		scopes = append(scopes, sc)
+	}
+	appendUnique(req.GroupScope)
+	for _, sc := range req.ExtraGroupScopes {
+		appendUnique(sc)
+	}
+	return scopes
+}
+
+func (c *Client) callQueueCancelGroupRoute(ctx context.Context, groupID, groupScope [16]byte) (handledShardID uint32, sawWrongShard bool, err error) {
+	var resp QueueCancelGroupResp
+	wireReq := stqueue.CancelGroupReq{
+		GroupID:    groupID,
+		GroupScope: groupScope,
+	}
+	err = c.callQueueRoute(
+		ctx,
+		groupScope,
+		MsgQueueCancelGroup,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			handledShardID = hdr.ShardID
+			return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
+				Header: hdr,
+				Req:    wireReq,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueCancelGroupResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			wErr := DecodeWireError(resp.Err)
+			if isWrongShardErr(wErr) {
+				sawWrongShard = true
+			}
+			return wErr, nil
+		},
+	)
+	if err != nil {
+		return handledShardID, sawWrongShard, err
+	}
+	return handledShardID, sawWrongShard, mapQueueClientErr(DecodeWireError(resp.Err))
 }
 
 // QueueBulkCancel installs a BulkCancelRule for [req.StartMS, req.EndMS]. When

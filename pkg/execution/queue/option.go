@@ -369,6 +369,19 @@ func WithKindToQueueMapping(mapping map[string]string) QueueOpt {
 	}
 }
 
+// KindToQueueMapping returns a copy of the configured item-kind to system
+// queue name mapping (WithKindToQueueMapping), or nil if none is configured.
+func (q *QueueOptions) KindToQueueMapping() map[string]string {
+	if q == nil || len(q.queueKindMapping) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(q.queueKindMapping))
+	for k, v := range q.queueKindMapping {
+		out[k] = v
+	}
+	return out
+}
+
 func WithDisableFifoForFunctions(mapping map[string]struct{}) QueueOpt {
 	return func(q *QueueOptions) {
 		q.disableFifoForFunctions = mapping

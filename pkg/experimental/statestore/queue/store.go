@@ -254,11 +254,20 @@ type RequeueReq struct {
 }
 
 // CancelGroupReq cancels every live item belonging to GroupID and installs a
-// tombstone for lazy cold skipping. GroupScope is an optional authoritative L4
-// routing hint for cluster mode (zero means fan-out to all queue shards).
+// tombstone for lazy cold skipping. GroupScope and ExtraGroupScopes are
+// optional authoritative L4 routing hints for cluster mode:
+//   - When GroupScope is zero and ExtraGroupScopes contains no non-zero
+//     scopes, cluster mode fans out across all queue shards.
+//   - When one or more non-zero scopes are provided, cluster mode resolves
+//     each scope to its owning queue shard, deduplicates target shard IDs, and
+//     sends MsgQueueCancelGroup only to those distinct shards (O(1) RPCs).
+//
+// ExtraGroupScopes is client-side routing metadata only; the server and WAL
+// OpCancelGroup record depend only on GroupID on each receiving shard.
 type CancelGroupReq struct {
-	GroupID    [16]byte
-	GroupScope [16]byte
+	GroupID          [16]byte
+	GroupScope       [16]byte
+	ExtraGroupScopes [][16]byte
 }
 
 // CancelItemReq cancels one specific item by ItemIDHash.

@@ -747,6 +747,8 @@ func TestD11_PeekPointerTruncatedPaginationAndGroupScopeHints(t *testing.T) {
 		_ = sh.RemoveQueueItem(ctx, sysScope, "debounce-sys", "missing-sys-2")
 		_, _ = sh.ItemsByRunID(ctx, scope, ulid.Make())
 		_ = sh.CancelGroup(ctx, ulid.Make(), scope)
+		_ = sh.CancelGroup(ctx, ulid.Make(), sysScope)
+		_ = sh.CancelGroup(ctx, ulid.Make())
 
 		var zeroScope [16]byte
 		require.GreaterOrEqual(t, len(mutateReqs), 2)
@@ -754,8 +756,17 @@ func TestD11_PeekPointerTruncatedPaginationAndGroupScopeHints(t *testing.T) {
 		require.Equal(t, ssqueue.SystemScopeID("debounce-sys"), mutateReqs[len(mutateReqs)-1].GroupScope, "RemoveQueueItem on system scope must use SystemScopeID(partitionID)")
 		require.Len(t, groupReqs, 1)
 		require.Equal(t, zeroScope, groupReqs[0].GroupScope, "per-run ItemsByRunID must always fan-out (zero GroupScope) so system-queue items on other shards are never missed")
-		require.Len(t, cancelReqs, 1)
-		require.Equal(t, zeroScope, cancelReqs[0].GroupScope, "per-run CancelGroup must always fan-out (zero GroupScope) so system-queue items on other shards are never missed")
+		require.Len(t, cancelReqs, 3)
+		require.Equal(t, [16]byte(fnID), cancelReqs[0].GroupScope, "scoped CancelGroup must route by FunctionID")
+		require.ElementsMatch(t, [][16]byte{
+			ssqueue.SystemScopeID("job-promote:" + fnID.String()),
+			ssqueue.SystemScopeID("job-promote"),
+			ssqueue.SystemScopeID(queue.KindPause),
+		}, cancelReqs[0].ExtraGroupScopes, "scoped CancelGroup must include run-scoped system queue scopes for O(1) routing")
+		require.Equal(t, zeroScope, cancelReqs[1].GroupScope, "system-scope CancelGroup without queue name must fall back to full fan-out")
+		require.Empty(t, cancelReqs[1].ExtraGroupScopes)
+		require.Equal(t, zeroScope, cancelReqs[2].GroupScope, "scopeless CancelGroup must fall back to full fan-out")
+		require.Empty(t, cancelReqs[2].ExtraGroupScopes)
 
 		// 2. With bucketFn overriding L4: scope-only calls must pass zero GroupScope
 		//    (safe fan-out / scatter-gather) while item-based Lease passes bucketFn's L4.
@@ -798,6 +809,7 @@ func TestD11_PeekPointerTruncatedPaginationAndGroupScopeHints(t *testing.T) {
 
 		require.NoError(t, shCustom.CancelGroup(ctx, runID, scope))
 		require.Equal(t, zeroScope, cancelReqs[0].GroupScope, "bucketFn-configured shard must fan-out scope-only CancelGroup")
+		require.Empty(t, cancelReqs[0].ExtraGroupScopes, "bucketFn-configured shard must not set ExtraGroupScopes")
 	})
 }
 
@@ -1049,7 +1061,7 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 	require.Equal(t, int64(4), snap.Stats.BacklogSize)
 	require.NotNil(t, snap.GroupSketch)
 
-	// CancelGroup with explicit scopeA (populates GroupScope hint -> single shard route).
+	// CancelGroup with explicit scopeA (populates GroupScope + run-scoped system queue hints -> O(1) routed cancel).
 	require.NoError(t, shard.CancelGroup(ctx, runCancel, scopeA))
 	byRunAfter, err := shard.ItemsByRunID(ctx, scopeA, runCancel)
 	require.NoError(t, err)

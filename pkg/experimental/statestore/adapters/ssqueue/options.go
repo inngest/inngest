@@ -82,6 +82,17 @@ const (
 	// latency. Lower: lower latency at light load, at the cost of smaller
 	// batches and higher RPC/WAL rate. Values <= 0 disable batching.
 	defaultAckBatchWindow = time.Millisecond
+	// defaultNodeProcessConcurrency caps how many claimed batches a single
+	// ClaimWorkNode poller can process concurrently (constraint checks,
+	// ConfirmLeaseBatch, Dispatch) while keeping only 1 parked ClaimWorkNode
+	// RPC per storage node. Values <= 1 run claimed batches synchronously
+	// inline on the poller goroutine.
+	defaultNodeProcessConcurrency = 16
+	// defaultMigrationLockCacheTTL bounds how long the scanner caches
+	// IsMigrationLocked KV lookups per FunctionID across batches (250ms).
+	// Lookup errors are never cached (fail-closed). Values <= 0 disable
+	// cross-batch caching (per-batch deduplication remains active).
+	defaultMigrationLockCacheTTL = 250 * time.Millisecond
 )
 
 // PriorityWeightFunc optionally computes an enqueue-time scheduling weight
@@ -145,14 +156,16 @@ type options struct {
 	shardAssignmentConfig queue.ShardAssignmentConfig
 	queueOpts             []queue.QueueOpt
 
-	claimBatchSize        int
-	claimPollTimeout      time.Duration
-	claimPollTimeoutSet   bool
-	provisionalLeaseTTL   time.Duration
-	leaseTTL              time.Duration
-	ackBatchSize          int
-	ackBatchWindow        time.Duration
-	readySelectorTopN     int
+	claimBatchSize         int
+	claimPollTimeout       time.Duration
+	claimPollTimeoutSet    bool
+	provisionalLeaseTTL    time.Duration
+	leaseTTL               time.Duration
+	ackBatchSize           int
+	ackBatchWindow         time.Duration
+	nodeProcessConcurrency int
+	migrationLockCacheTTL  time.Duration
+	readySelectorTopN      int
 	readySelectorScopeCap int
 	maintenanceInterval   time.Duration
 	clientID              string
@@ -172,9 +185,11 @@ func defaultOptions() options {
 		claimPollTimeout:      defaultClaimPollTimeout,
 		provisionalLeaseTTL:   defaultProvisionalLeaseTTL,
 		leaseTTL:              queue.QueueLeaseDuration,
-		ackBatchSize:          defaultAckBatchSize,
-		ackBatchWindow:        defaultAckBatchWindow,
-		readySelectorTopN:     defaultReadySelectorTopN,
+		ackBatchSize:           defaultAckBatchSize,
+		ackBatchWindow:         defaultAckBatchWindow,
+		nodeProcessConcurrency: defaultNodeProcessConcurrency,
+		migrationLockCacheTTL:  defaultMigrationLockCacheTTL,
+		readySelectorTopN:      defaultReadySelectorTopN,
 		readySelectorScopeCap: defaultReadySelectorScopeCap,
 		maintenanceInterval:   defaultMaintenanceInterval,
 		shardID:               1,
@@ -379,6 +394,26 @@ func WithAckBatchSize(n int) Option {
 func WithAckBatchWindow(d time.Duration) Option {
 	return func(o *options) {
 		o.ackBatchWindow = d
+	}
+}
+
+// WithNodeProcessConcurrency sets the maximum number of claimed batches
+// processed concurrently per storage node in ClaimWorkNode cluster mode
+// (default 16) while keeping 1 ClaimWorkNode poller per storage node.
+// Passing n <= 1 keeps synchronous inline execution on the poller goroutine.
+func WithNodeProcessConcurrency(n int) Option {
+	return func(o *options) {
+		o.nodeProcessConcurrency = n
+	}
+}
+
+// WithMigrationLockCacheTTL sets the short cross-batch TTL for caching
+// IsMigrationLocked KV lookups per FunctionID in the scanner (default 250ms).
+// Lookup errors are never cached (fail-closed). Passing d <= 0 disables
+// cross-batch caching.
+func WithMigrationLockCacheTTL(d time.Duration) Option {
+	return func(o *options) {
+		o.migrationLockCacheTTL = d
 	}
 }
 

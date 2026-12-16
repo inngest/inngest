@@ -3,19 +3,23 @@ package ssqueue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/oklog/ulid/v2"
 )
 
 // QueueScannerRoles implements queue.QueueScannerRoleProvider.
@@ -36,13 +40,9 @@ func (s *Shard) CapacityReleased(ctx context.Context, item queue.QueueItem) {
 	ptr, _ := s.pointerKeyForItem(ctx, item)
 	defScope := ScopePathForItem(item)
 
-	_ = s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
-		GroupScope: ptr.Scope.L4,
-	})
+	s.wakeCoalescer.Wake(ctx, s.client, ptr.Scope.L4)
 	if defScope.L4 != ptr.Scope.L4 {
-		_ = s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
-			GroupScope: defScope.L4,
-		})
+		s.wakeCoalescer.Wake(ctx, s.client, defScope.L4)
 	}
 }
 
@@ -82,6 +82,7 @@ func (s *Shard) runLocalScanner(
 	hasQP bool,
 	qopts *queue.QueueOptions,
 ) error {
+	migCache := newMigrationLockCache(s.opts.migrationLockCacheTTL, defaultMigrationLockCacheMaxEntries)
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -141,7 +142,7 @@ func (s *Shard) runLocalScanner(
 			continue
 		}
 
-		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp, false)
+		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, migCache, resp, false, nil)
 	}
 }
 
@@ -157,6 +158,7 @@ func (s *Shard) runClusterScanner(
 	if s.opts.claimPollTimeoutSet && s.opts.claimPollTimeout > 0 {
 		parkSlice = min(s.opts.claimPollTimeout, defaultClusterClaimWorkParkSlice)
 	}
+	migCache := newMigrationLockCache(s.opts.migrationLockCacheTTL, defaultMigrationLockCacheMaxEntries)
 
 	var wg sync.WaitGroup
 	active := make(map[uint32]context.CancelFunc)
@@ -172,7 +174,7 @@ func (s *Shard) runClusterScanner(
 				wg.Add(1)
 				go func(id uint32, sctx context.Context) {
 					defer wg.Done()
-					s.runClusterShardLoop(sctx, rt, qp, hasQP, qopts, id, parkSlice)
+					s.runClusterShardLoop(sctx, rt, qp, hasQP, qopts, migCache, id, parkSlice)
 				}(sid, shardCtx)
 			}
 		}
@@ -220,6 +222,7 @@ func (s *Shard) runClusterShardLoop(
 	qp queue.QueueProcessor,
 	hasQP bool,
 	qopts *queue.QueueOptions,
+	migCache *migrationLockCache,
 	shardID uint32,
 	parkSlice time.Duration,
 ) {
@@ -294,7 +297,7 @@ func (s *Shard) runClusterShardLoop(
 			continue
 		}
 
-		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp, true)
+		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, migCache, resp, true, nil)
 	}
 }
 
@@ -347,6 +350,7 @@ func (s *Shard) runClusterNodeScanner(
 	if s.opts.claimPollTimeoutSet && s.opts.claimPollTimeout > 0 {
 		parkSlice = min(s.opts.claimPollTimeout, defaultClusterClaimWorkParkSlice)
 	}
+	migCache := newMigrationLockCache(s.opts.migrationLockCacheTTL, defaultMigrationLockCacheMaxEntries)
 
 	refresher, hasRefresher := nodeClient.(primaryNodeRefresher)
 
@@ -384,7 +388,7 @@ func (s *Shard) runClusterNodeScanner(
 				wg.Add(1)
 				go func(nid string, nctx context.Context) {
 					defer wg.Done()
-					s.runClusterNodeLoop(nctx, rt, qp, hasQP, qopts, nodeClient, nid, parkSlice, triggerReconcile)
+					s.runClusterNodeLoop(ctx, nctx, rt, qp, hasQP, qopts, migCache, nodeClient, nid, parkSlice, triggerReconcile)
 				}(nodeID, nodeCtx)
 			}
 		}
@@ -431,11 +435,13 @@ func (s *Shard) runClusterNodeScanner(
 }
 
 func (s *Shard) runClusterNodeLoop(
-	ctx context.Context,
+	scannerCtx context.Context,
+	nodeCtx context.Context,
 	rt queue.QueueScannerRuntime,
 	qp queue.QueueProcessor,
 	hasQP bool,
 	qopts *queue.QueueOptions,
+	migCache *migrationLockCache,
 	nodeClient NodeClusterQueueClient,
 	nodeID string,
 	parkSlice time.Duration,
@@ -447,27 +453,72 @@ func (s *Shard) runClusterNodeLoop(
 		batchCap = 1
 	}
 
+	procConc := s.opts.nodeProcessConcurrency
+	var (
+		procSem         chan struct{}
+		procWG          sync.WaitGroup
+		inFlightPending atomic.Int64
+		pendingWake     chan struct{}
+	)
+	if procConc > 1 {
+		procSem = make(chan struct{}, procConc)
+		pendingWake = make(chan struct{}, 1)
+		defer procWG.Wait()
+	}
+
+	releaseProcSlot := func() {
+		if procSem != nil {
+			<-procSem
+		}
+	}
+
 	for {
-		if ctx.Err() != nil {
+		if nodeCtx.Err() != nil {
 			return
+		}
+
+		// Acquire a per-node processor slot BEFORE issuing ClaimWorkNode so we
+		// never park or claim an extra batch while all processor slots are busy.
+		if procSem != nil {
+			select {
+			case procSem <- struct{}{}:
+			case <-nodeCtx.Done():
+				return
+			}
 		}
 
 		// Never reserve WorkerSemaphore slots across parked ClaimWorkNode RPCs:
 		// idle nodes would otherwise starve hot nodes when freeSlots < numNodes.
+		// Subtract items from in-flight async batches still in Phase 1A (prior
+		// to sem.TryAcquire) so rapid pipelining does not over-claim.
 		maxItems := batchCap
 		if sem != nil {
-			avail := sem.Available()
-			if avail <= 0 {
-				if err := sem.Acquire(ctx, 1); err != nil {
-					return
+			for {
+				avail := sem.Available()
+				if avail <= 0 {
+					if err := sem.Acquire(nodeCtx, 1); err != nil {
+						releaseProcSlot()
+						return
+					}
+					sem.Release(1)
+					continue
 				}
-				sem.Release(1)
-				avail = sem.Available()
+				eff := avail - inFlightPending.Load()
+				if eff <= 0 {
+					select {
+					case <-pendingWake:
+					case <-nodeCtx.Done():
+						releaseProcSlot()
+						return
+					}
+					continue
+				}
+				maxItems = min(batchCap, max(1, int(eff)))
+				break
 			}
-			maxItems = min(batchCap, max(1, int(avail)))
 		}
 
-		resp, err := nodeClient.ClaimWorkNode(ctx, ClaimWorkNodeReq{
+		resp, err := nodeClient.ClaimWorkNode(nodeCtx, ClaimWorkNodeReq{
 			NodeID:      nodeID,
 			MaxItems:    maxItems,
 			LookaheadMS: 0,
@@ -479,7 +530,8 @@ func (s *Shard) runClusterNodeLoop(
 			Timeout:     parkSlice,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
+			releaseProcSlot()
+			if nodeCtx.Err() != nil {
 				return
 			}
 			var backoff time.Duration
@@ -499,26 +551,61 @@ func (s *Shard) runClusterNodeLoop(
 				triggerReconcile()
 				backoff = defaultClusterClosedRetryBackoff
 			}
-			if err := sleepWithContext(ctx, backoff); err != nil {
+			if err := sleepWithContext(nodeCtx, backoff); err != nil {
 				return
 			}
 			continue
 		}
 		if len(resp.Items) == 0 {
+			releaseProcSlot()
 			if resp.PrimaryShardCount == 0 {
 				// Node hosts no open primary Queue shards (drained or stepped
 				// down); refresh routing immediately and back off briefly so we
 				// do not spin while reconcile stops this worker.
 				triggerReconcile()
-				if err := sleepWithContext(ctx, defaultClusterClosedRetryBackoff); err != nil {
+				if err := sleepWithContext(nodeCtx, defaultClusterClosedRetryBackoff); err != nil {
 					return
 				}
 			}
 			continue
 		}
 
-		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp.ClaimWorkResp, true)
+		if procSem == nil {
+			s.processClaimedBatch(scannerCtx, rt, qp, hasQP, qopts, migCache, resp.ClaimWorkResp, true, nil)
+			continue
+		}
+
+		// Dispatch asynchronously while holding the acquired procSem slot; the
+		// poller immediately loops back to ClaimWorkNode. In-flight batches use
+		// scannerCtx so removing a drained node lets already-claimed batches
+		// confirm/dispatch cleanly while scanner shutdown still cancels them.
+		nItems := int64(len(resp.Items))
+		inFlightPending.Add(nItems)
+		procWG.Add(1)
+		go func(batch ClaimWorkResp) {
+			defer procWG.Done()
+			defer releaseProcSlot()
+			var phase1AOnce sync.Once
+			markPhase1ADone := func() {
+				phase1AOnce.Do(func() {
+					inFlightPending.Add(-nItems)
+					select {
+					case pendingWake <- struct{}{}:
+					default:
+					}
+				})
+			}
+			defer markPhase1ADone()
+			s.processClaimedBatch(scannerCtx, rt, qp, hasQP, qopts, migCache, batch, true, markPhase1ADone)
+		}(resp.ClaimWorkResp)
 	}
+}
+
+type batchCandidate struct {
+	ci         stqueue.ClaimedItem
+	qi         queue.QueueItem
+	slot       uint16
+	isFinalize bool
 }
 
 // processClaimedBatch checks constraint capacity after ClaimWork leases the
@@ -532,8 +619,10 @@ func (s *Shard) processClaimedBatch(
 	qp queue.QueueProcessor,
 	hasQP bool,
 	qopts *queue.QueueOptions,
+	sharedMigCache *migrationLockCache,
 	resp ClaimWorkResp,
 	isCluster bool,
+	onPhase1ADone func(),
 ) {
 	items := resp.Items
 	ptr := resp.Pointer
@@ -549,18 +638,7 @@ func (s *Shard) processClaimedBatch(
 		firstMigSet   bool
 		firstMigEntry migCacheEntry
 	)
-	checkMigrationLock := func(scope queue.Scope) (*time.Time, error) {
-		fnID := scope.FunctionID
-		if firstMigSet && fnID == firstMigFnID {
-			return firstMigEntry.lockUntil, firstMigEntry.err
-		}
-		if migCache != nil {
-			if e, ok := migCache[fnID]; ok {
-				return e.lockUntil, e.err
-			}
-		}
-		lockUntil, err := s.IsMigrationLocked(ctx, scope)
-		entry := migCacheEntry{lockUntil: lockUntil, err: err}
+	storeLocalMig := func(fnID uuid.UUID, entry migCacheEntry) {
 		if !firstMigSet {
 			firstMigFnID = fnID
 			firstMigEntry = entry
@@ -571,34 +649,40 @@ func (s *Shard) processClaimedBatch(
 			}
 			migCache[fnID] = entry
 		}
+	}
+	checkMigrationLock := func(scope queue.Scope, now time.Time) (*time.Time, error) {
+		fnID := scope.FunctionID
+		if firstMigSet && fnID == firstMigFnID {
+			return firstMigEntry.lockUntil, firstMigEntry.err
+		}
+		if migCache != nil {
+			if e, ok := migCache[fnID]; ok {
+				return e.lockUntil, e.err
+			}
+		}
+		if sharedMigCache != nil {
+			if lockUntil, hit := sharedMigCache.get(fnID, now); hit {
+				storeLocalMig(fnID, migCacheEntry{lockUntil: lockUntil})
+				return lockUntil, nil
+			}
+		}
+		queryStart := s.clock.Now()
+		lockUntil, err := s.IsMigrationLocked(ctx, scope)
+		if err == nil && sharedMigCache != nil {
+			sharedMigCache.set(fnID, lockUntil, queryStart)
+		}
+		storeLocalMig(fnID, migCacheEntry{lockUntil: lockUntil, err: err})
 		return lockUntil, err
 	}
 
-	unclaimRemaining := func(startIdx int, parkWakeAtMS int64) {
-		if startIdx >= len(items) {
-			return
-		}
-		if stqueue.IsFinalizePointer(ptr) {
-			parkWakeAtMS = 0
-		}
-		reqs := make([]stqueue.AckLeaseReq, 0, len(items)-startIdx)
-		for j := startIdx; j < len(items); j++ {
-			reqs = append(reqs, stqueue.AckLeaseReq{
-				ItemIDHash: items[j].ItemIDHash,
-				LeaseToken: items[j].LeaseToken,
-				ClientID:   s.opts.clientID,
-			})
-		}
-		s.unclaimItemsBestEffort(context.WithoutCancel(ctx), ptr, reqs, parkWakeAtMS, 0)
-	}
-
 	type preparedItem struct {
-		ci           stqueue.ClaimedItem
-		qi           queue.QueueItem
-		slot         uint16
-		capLease     *queue.CapacityLease
-		needsConfirm bool
-		skipped      bool
+		ci                                    stqueue.ClaimedItem
+		qi                                    queue.QueueItem
+		slot                                  uint16
+		capLease                              *queue.CapacityLease
+		archivedWorkspaceAppSemaphoreBypassed bool
+		needsConfirm                          bool
+		skipped                               bool
 	}
 	ready := make([]preparedItem, 0, len(items))
 	releaseSem := func() {
@@ -607,19 +691,24 @@ func (s *Shard) processClaimedBatch(
 		}
 	}
 
-	// Phase 1: run per-item decode, filter, pause, migration, semaphore, and
-	// constraint checks before confirming leases in a single batch RPC.
-	hasCapMgr := hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil
+	// Phase 1A: run fast per-item decode, filter, pause, migration lock, and
+	// WorkerSemaphore checks so compatible items can be batched into
+	// CapacityManager.Acquire(Amount: N) in Phase 1B.
+	candidates := make([]batchCandidate, 0, len(items))
+	var (
+		hasTail            bool
+		tailStart          = len(items)
+		tailParkWakeAtMS   int64
+		scopePausedChecked bool
+	)
+	setTail := func(startIdx int, parkWakeAtMS int64) {
+		hasTail = true
+		tailStart = startIdx
+		tailParkWakeAtMS = parkWakeAtMS
+	}
+
 	batchStart := s.clock.Now()
 	for idx, ci := range items {
-		// Guard against provisional lease expiry during slow sequential
-		// ItemLeaseConstraintCheck RPCs: once half the provisional TTL has
-		// elapsed and at least one item is ready, unclaim the remaining tail
-		// and jump to Phase 2 so already-checked items confirm in time.
-		if hasCapMgr && len(ready) > 0 && s.opts.provisionalLeaseTTL > 0 && s.clock.Now().Sub(batchStart) >= s.opts.provisionalLeaseTTL/2 {
-			unclaimRemaining(idx, 0)
-			break
-		}
 		qi, err := DecodeClaimedItem(ci)
 		if err != nil {
 			// NEVER AckLease / delete undecodable items: during a rolling deploy
@@ -639,17 +728,17 @@ func (s *Shard) processClaimedBatch(
 				"item_hash", ci.ItemIDHash.String(),
 				"park_ttl_ms", parkTTLMS,
 			)
-			s.unclaimItemsBestEffort(context.WithoutCancel(ctx), ptr, []stqueue.AckLeaseReq{{
+			cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)
+			s.unclaimItemsBestEffort(cleanupCtx, ptr, []stqueue.AckLeaseReq{{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,
 				ClientID:   s.opts.clientID,
 			}}, parkWakeAtMS, parkTTLMS)
+			cancelCleanup()
 			continue
 		}
 		slot := ci.Pointer.Slot()
-
 		now := s.clock.Now()
-
 		isFinalize := qi.Data.Kind == queue.KindFinalize || stqueue.IsFinalizePointer(ptr)
 
 		// 1. Check AllowQueues / DenyQueues / ExclusiveAccounts.
@@ -658,7 +747,7 @@ func (s *Shard) processClaimedBatch(
 			if isFinalize {
 				parkWakeAtMS = 0
 			}
-			unclaimRemaining(idx, parkWakeAtMS)
+			setTail(idx, parkWakeAtMS)
 			break
 		}
 
@@ -667,45 +756,47 @@ func (s *Shard) processClaimedBatch(
 		// cluster mode, ClaimBatch apply on the primary already enforces scope
 		// pauses, avoiding 4 extra client-side IsScopePaused RPCs per item.
 		// finalize pointers are immune to scope pause.
-		if !isCluster && !stqueue.IsFinalizePointer(ptr) {
+		if !isCluster && !stqueue.IsFinalizePointer(ptr) && !scopePausedChecked {
 			paused, pauseErr := s.isPointerScopePaused(ctx, ptr)
 			if pauseErr != nil {
 				s.opts.log.Warn("ssqueue: scope pause check failed; unclaiming batch (fail-closed)",
 					"error", pauseErr,
 				)
-				unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
+				setTail(idx, now.Add(time.Second).UnixMilli())
 				break
 			}
 			if paused {
-				unclaimRemaining(idx, 0)
+				setTail(idx, 0)
 				break
 			}
+			scopePausedChecked = true
 		}
 
 		// 2b. Check external PartitionPausedGetter (from queueProcessor or shard options).
 		// finalize jobs are immune so paused functions still release manual semaphores.
 		if !isFinalize && s.isItemPaused(ctx, qi, qopts) {
-			unclaimRemaining(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli())
+			setTail(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli())
 			break
 		}
 
-		// 3. Check migration lock (cached per FunctionID within this batch).
-		// Fail closed on KV errors rather than dispatching a potentially
-		// migration-locked job.  finalize jobs are immune so finishing runs still
-		// release manual semaphores during function migration.
+		// 3. Check migration lock (cached per FunctionID within this batch and
+		// across batches via sharedMigCache). Fail closed on KV errors rather
+		// than dispatching a potentially migration-locked job. finalize jobs
+		// are immune so finishing runs still release manual semaphores during
+		// function migration.
 		if !isFinalize {
 			scope := queue.ScopeFromQueueItem(qi)
-			lockUntil, migErr := checkMigrationLock(scope)
+			lockUntil, migErr := checkMigrationLock(scope, now)
 			if migErr != nil {
 				s.opts.log.Warn("ssqueue: migration lock lookup failed; unclaiming batch (fail-closed)",
 					"error", migErr,
 					"function_id", scope.FunctionID.String(),
 				)
-				unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
+				setTail(idx, now.Add(time.Second).UnixMilli())
 				break
 			}
 			if lockUntil != nil && lockUntil.After(now) {
-				unclaimRemaining(idx, lockUntil.UnixMilli())
+				setTail(idx, lockUntil.UnixMilli())
 				break
 			}
 		}
@@ -715,47 +806,285 @@ func (s *Shard) processClaimedBatch(
 		// are immediately unclaimed without parking (ParkTTLMS: 0) so they return
 		// to the ready pool immediately.
 		if sem != nil && !sem.TryAcquire(1) {
-			unclaimRemaining(idx, 0)
+			setTail(idx, 0)
 			break
 		}
 
-		// 5. Run Constraint API check (if CapacityManager is wired on QueueProcessor).
-		var capLease *queue.CapacityLease
-		if hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil && queueNameForItem(qi) == "" && !isFinalize {
-			backlog := queue.ItemBacklog(ctx, qi)
-			sp := queue.ItemShadowPartition(ctx, qi)
-			constraints := qp.Options().PartitionConstraintConfigGetter(ctx, sp.Identifier())
+		candidates = append(candidates, batchCandidate{
+			ci:         ci,
+			qi:         qi,
+			slot:       slot,
+			isFinalize: isFinalize,
+		})
+	}
 
-			res, err := qp.ItemLeaseConstraintCheck(ctx, &sp, &backlog, constraints, &qi, now)
-			if err != nil {
-				releaseSem()
-				s.opts.log.Error("ssqueue: constraint check failed", "error", err, "item_id", qi.ID)
-				unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
-				break
+	// All WorkerSemaphore acquisitions for this batch have now happened; let
+	// the node poller release its in-flight pending estimate immediately.
+	if onPhase1ADone != nil {
+		onPhase1ADone()
+	}
+
+	unclaimFromCandidate := func(startCand int, parkWakeAtMS int64) {
+		if sem != nil {
+			for j := startCand; j < len(candidates); j++ {
+				sem.Release(1)
 			}
-			if res.LimitingConstraint != enums.QueueConstraintNotLimited {
-				releaseSem()
-				wakeAtMS := wakeAtMSForConstraint(now, res.LimitingConstraint, res.RetryAfter)
-				unclaimRemaining(idx, wakeAtMS)
-				break
-			}
-			capLease = res.CapacityLease
 		}
+		nTail := 0
+		if hasTail && tailStart < len(items) {
+			nTail = len(items) - tailStart
+		}
+		total := (len(candidates) - startCand) + nTail
+		if total == 0 {
+			return
+		}
+		effectivePark := parkWakeAtMS
+		if startCand >= len(candidates) {
+			effectivePark = tailParkWakeAtMS
+		}
+		if stqueue.IsFinalizePointer(ptr) {
+			effectivePark = 0
+		}
+		reqs := make([]stqueue.AckLeaseReq, 0, total)
+		for j := startCand; j < len(candidates); j++ {
+			reqs = append(reqs, stqueue.AckLeaseReq{
+				ItemIDHash: candidates[j].ci.ItemIDHash,
+				LeaseToken: candidates[j].ci.LeaseToken,
+				ClientID:   s.opts.clientID,
+			})
+		}
+		if hasTail {
+			for j := tailStart; j < len(items); j++ {
+				reqs = append(reqs, stqueue.AckLeaseReq{
+					ItemIDHash: items[j].ItemIDHash,
+					LeaseToken: items[j].LeaseToken,
+					ClientID:   s.opts.clientID,
+				})
+			}
+		}
+		cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)
+		s.unclaimItemsBestEffort(cleanupCtx, ptr, reqs, effectivePark, 0)
+		cancelCleanup()
+	}
 
+	appendReady := func(cand batchCandidate, capLease *queue.CapacityLease, archivedBypass bool) {
 		// In cluster mode ClaimWork is always provisional, so every item is
 		// confirmed even when CapacityManager is nil.  in embedded mode with
 		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
 		// still run ConfirmLease so queueengine.Table opts the run into runTracker.
-		needsConfirm := ci.Provisional || isCluster ||
-			(ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && ci.Flags&stqueue.ItemFlagFinalize == 0)
-
+		needsConfirm := cand.ci.Provisional || isCluster ||
+			(cand.ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && cand.ci.Flags&stqueue.ItemFlagFinalize == 0)
 		ready = append(ready, preparedItem{
-			ci:           ci,
-			qi:           qi,
-			slot:         slot,
-			capLease:     capLease,
-			needsConfirm: needsConfirm,
+			ci:                                    cand.ci,
+			qi:                                    cand.qi,
+			slot:                                  cand.slot,
+			capLease:                              capLease,
+			archivedWorkspaceAppSemaphoreBypassed: archivedBypass,
+			needsConfirm:                          needsConfirm,
 		})
+	}
+
+	// Phase 1B: Run Constraint API checks (batched via CapacityManager.Acquire
+	// up to constraintapi.MaximumAmount for consecutive compatible items, with
+	// automatic fallback to qp.ItemLeaseConstraintCheck when needed).
+	hasCapMgr := hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil
+	if !hasCapMgr {
+		for _, cand := range candidates {
+			appendReady(cand, nil, false)
+		}
+		if hasTail {
+			unclaimFromCandidate(len(candidates), 0)
+		}
+	} else {
+		type partCacheKey struct {
+			accountID uuid.UUID
+			envID     uuid.UUID
+			fnID      uuid.UUID
+		}
+		var (
+			firstPartKey   partCacheKey
+			firstPartSet   bool
+			firstPartCfg   queue.PartitionConstraintConfig
+			partCfgCache   map[partCacheKey]queue.PartitionConstraintConfig
+			unclaimedDone  bool
+			disableBatch   bool
+		)
+		getConstraints := func(sp *queue.QueueShadowPartition) queue.PartitionConstraintConfig {
+			qpOpts := qp.Options()
+			if qpOpts == nil || qpOpts.PartitionConstraintConfigGetter == nil {
+				return queue.PartitionConstraintConfig{}
+			}
+			if sp.SystemQueueName == nil && sp.AccountID != nil && sp.EnvID != nil && sp.FunctionID != nil {
+				key := partCacheKey{
+					accountID: *sp.AccountID,
+					envID:     *sp.EnvID,
+					fnID:      *sp.FunctionID,
+				}
+				if firstPartSet && key == firstPartKey {
+					return firstPartCfg
+				}
+				if partCfgCache != nil {
+					if cfg, ok := partCfgCache[key]; ok {
+						return cfg
+					}
+				}
+				cfg := qpOpts.PartitionConstraintConfigGetter(ctx, sp.Identifier())
+				if !firstPartSet {
+					firstPartKey = key
+					firstPartCfg = cfg
+					firstPartSet = true
+				} else {
+					if partCfgCache == nil {
+						partCfgCache = make(map[partCacheKey]queue.PartitionConstraintConfig, 4)
+					}
+					partCfgCache[key] = cfg
+				}
+				return cfg
+			}
+			return qpOpts.PartitionConstraintConfigGetter(ctx, sp.Identifier())
+		}
+
+		for i := 0; i < len(candidates); {
+			// Guard against provisional lease expiry during slow constraint
+			// checks: once half the provisional TTL has elapsed and at least
+			// one item is ready, unclaim the remaining tail and jump to Phase 2
+			// so already-checked items confirm in time.
+			if len(ready) > 0 && s.opts.provisionalLeaseTTL > 0 && s.clock.Now().Sub(batchStart) >= s.opts.provisionalLeaseTTL/2 {
+				unclaimFromCandidate(i, 0)
+				unclaimedDone = true
+				break
+			}
+
+			cand := candidates[i]
+			if queueNameForItem(cand.qi) != "" || cand.isFinalize {
+				appendReady(cand, nil, false)
+				i++
+				continue
+			}
+
+			sp := queue.ItemShadowPartition(ctx, cand.qi)
+			backlog := queue.ItemBacklog(ctx, cand.qi)
+			constraints := getConstraints(&sp)
+
+			// Check if consecutive candidates from i onwards can share one
+			// batch CapacityManager.Acquire(Amount: N) call. Skip batching when
+			// GCRA constraints (Throttle/RateLimit) apply so each item keeps
+			// its own req.IdempotencyKey for skipGCRA retry idempotency.
+			end := i + 1
+			if !disableBatch &&
+				sp.AccountID != nil && sp.EnvID != nil && sp.FunctionID != nil &&
+				cand.qi.CapacityLease == nil &&
+				!hasGCRAConstraint(&backlog, constraints) &&
+				!shouldBypassAppSemaphore(ctx, qp.Options(), *sp.AccountID, *sp.EnvID, cand.qi.Data.Semaphores) {
+				maxEnd := min(len(candidates), i+constraintapi.MaximumAmount)
+				seenKeys := make(map[string]struct{}, maxEnd-i)
+				seenKeys[itemConstraintIdempotencyKey(&cand.qi)] = struct{}{}
+				for end < maxEnd {
+					next := candidates[end]
+					if queueNameForItem(next.qi) != "" || next.isFinalize || next.qi.CapacityLease != nil {
+						break
+					}
+					nextSP := queue.ItemShadowPartition(ctx, next.qi)
+					if nextSP.AccountID == nil || nextSP.EnvID == nil || nextSP.FunctionID == nil ||
+						*nextSP.AccountID != *sp.AccountID ||
+						*nextSP.EnvID != *sp.EnvID ||
+						*nextSP.FunctionID != *sp.FunctionID ||
+						next.qi.Data.Identifier.AppID != cand.qi.Data.Identifier.AppID {
+						break
+					}
+					nextBacklog := queue.ItemBacklog(ctx, next.qi)
+					if !backlogConstraintsEqual(backlog, nextBacklog) || !semaphoresEqual(cand.qi.Data.Semaphores, next.qi.Data.Semaphores) {
+						break
+					}
+					lk := itemConstraintIdempotencyKey(&next.qi)
+					if _, dup := seenKeys[lk]; dup {
+						break
+					}
+					seenKeys[lk] = struct{}{}
+					end++
+				}
+			}
+
+			checkNow := s.clock.Now()
+			if end-i == 1 {
+				res, err := qp.ItemLeaseConstraintCheck(ctx, &sp, &backlog, constraints, &cand.qi, checkNow)
+				if err != nil {
+					s.opts.log.Error("ssqueue: constraint check failed", "error", err, "item_id", cand.qi.ID)
+					unclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
+					unclaimedDone = true
+					break
+				}
+				if res.LimitingConstraint != enums.QueueConstraintNotLimited {
+					wakeAtMS := wakeAtMSForConstraint(checkNow, res.LimitingConstraint, res.RetryAfter)
+					unclaimFromCandidate(i, wakeAtMS)
+					unclaimedDone = true
+					break
+				}
+				appendReady(cand, res.CapacityLease, res.ArchivedWorkspaceAppSemaphoreBypassed)
+				i++
+				continue
+			}
+
+			// Batch path: 2..MaximumAmount compatible candidates sharing
+			// identical partition, backlog constraints, and semaphores.
+			chunk := candidates[i:end]
+			constraintItems, config := buildBatchConstraintRequest(&backlog, constraints, cand.qi.Data.Semaphores)
+			if len(constraintItems) == 0 {
+				for _, c := range chunk {
+					appendReady(c, nil, false)
+				}
+				i = end
+				continue
+			}
+
+			batchRes, err := s.batchAcquireConstraints(ctx, qp, &sp, constraints, constraintItems, config, chunk, checkNow)
+			if err != nil {
+				s.opts.log.Error("ssqueue: batch constraint check failed", "error", err, "item_id", cand.qi.ID, "batch_len", len(chunk))
+				unclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
+				unclaimedDone = true
+				break
+			}
+
+			for k := 0; k < batchRes.granted; k++ {
+				appendReady(chunk[k], batchRes.leases[k], false)
+			}
+			if batchRes.granted == len(chunk) {
+				i = end
+				continue
+			}
+
+			// Partial or zero grant. Only park on exhausted constraints (or an
+			// explicit non-fairness RetryAfter). When FairnessReduction > 0 and
+			// no constraint is exhausted, return ungranted items without
+			// parking so remaining capacity can still be claimed immediately.
+			if batchRes.limiting != enums.QueueConstraintNotLimited {
+				wakeAtMS := wakeAtMSForConstraint(checkNow, batchRes.limiting, batchRes.retryAfter)
+				unclaimFromCandidate(i+batchRes.granted, wakeAtMS)
+				unclaimedDone = true
+				break
+			}
+			if batchRes.fairnessReduction > 0 {
+				unclaimFromCandidate(i+batchRes.granted, 0)
+				unclaimedDone = true
+				break
+			}
+			if !batchRes.retryAfter.IsZero() {
+				wakeAtMS := wakeAtMSForConstraint(checkNow, batchRes.limiting, batchRes.retryAfter)
+				unclaimFromCandidate(i+batchRes.granted, wakeAtMS)
+				unclaimedDone = true
+				break
+			}
+
+			// Fallback for single-lease CapacityManager implementations (e.g.
+			// test fakes) that ignore Amount > 1 without populating
+			// ExhaustedConstraints or RetryAfter.
+			i += batchRes.granted
+			disableBatch = true
+		}
+
+		if !unclaimedDone && hasTail {
+			unclaimFromCandidate(len(candidates), 0)
+		}
 	}
 
 	if len(ready) == 0 {
@@ -902,11 +1231,15 @@ func (s *Shard) processClaimedBatch(
 		if ready[i].skipped {
 			continue
 		}
+		processCtx := context.WithoutCancel(ctx)
+		if ready[i].archivedWorkspaceAppSemaphoreBypassed {
+			processCtx = queue.WithArchivedWorkspaceAppSemaphoreBypass(processCtx)
+		}
 		_, err := rt.Dispatch(ctx, queue.ProcessItem{
 			I:                   ready[i].qi,
 			Priority:            priorityFromWeight(resp.Priority),
 			CapacityLease:       ready[i].capLease,
-			ConditionalTraceCtx: context.WithoutCancel(ctx),
+			ConditionalTraceCtx: processCtx,
 		})
 		if err != nil {
 			unclaimReqs := make([]stqueue.AckLeaseReq, 0, len(ready)-i)
@@ -922,7 +1255,9 @@ func (s *Shard) processClaimedBatch(
 					ClientID:   s.opts.clientID,
 				})
 			}
-			s.unclaimItemsBestEffort(context.WithoutCancel(ctx), ptr, unclaimReqs, 0, 0)
+			cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)
+			s.unclaimItemsBestEffort(cleanupCtx, ptr, unclaimReqs, 0, 0)
+			cancelCleanup()
 			return
 		}
 	}
@@ -997,6 +1332,15 @@ func hasManualSemaphore(sems []constraintapi.Semaphore) bool {
 	return false
 }
 
+const cleanupTimeout = 5 * time.Second
+
+func detachedCleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), cleanupTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
+
 func confirmCheckCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil || ctx.Err() != nil {
 		return context.WithTimeout(context.Background(), 2*time.Second)
@@ -1029,7 +1373,9 @@ func (s *Shard) releaseCapacityLeaseBestEffort(
 	if !hasQP || capLease == nil || qp.Options() == nil || qp.Options().CapacityManager == nil {
 		return
 	}
-	_, _ = qp.Options().CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
+	releaseCtx, cancelRelease := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancelRelease()
+	_, _ = qp.Options().CapacityManager.Release(releaseCtx, &constraintapi.CapacityReleaseRequest{
 		AccountID:      qi.Data.Identifier.AccountID,
 		IdempotencyKey: capLease.LeaseID.String(),
 		LeaseID:        capLease.LeaseID,
@@ -1084,4 +1430,274 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+type batchAcquireResult struct {
+	granted           int
+	leases            []*queue.CapacityLease
+	limiting          enums.QueueConstraint
+	retryAfter        time.Time
+	fairnessReduction int
+}
+
+// batchAcquireConstraints executes a single CapacityManager.Acquire(Amount: N)
+// call for a contiguous chunk of compatible items, matching the exact request
+// fields, idempotency keys, and error/limit semantics of
+// queueProcessor.ItemLeaseConstraintCheck.
+func (s *Shard) batchAcquireConstraints(
+	ctx context.Context,
+	qp queue.QueueProcessor,
+	sp *queue.QueueShadowPartition,
+	constraints queue.PartitionConstraintConfig,
+	constraintItems []constraintapi.ConstraintItem,
+	config constraintapi.ConstraintConfig,
+	chunk []batchCandidate,
+	now time.Time,
+) (batchAcquireResult, error) {
+	leaseKeys := make([]string, len(chunk))
+	leaseRunIDs := make(map[string]ulid.ULID, len(chunk))
+	byLeaseKey := make(map[string]int, len(chunk))
+	for i := range chunk {
+		lk := itemConstraintIdempotencyKey(&chunk[i].qi)
+		leaseKeys[i] = lk
+		leaseRunIDs[lk] = chunk[i].qi.Data.Identifier.RunID
+		byLeaseKey[lk] = i
+	}
+
+	// Non-GCRA batches use leaseKeys[0] as the operation idempotency key so
+	// single-item test fakes stay compatible while real constraint stores still
+	// hash Amount and all LeaseIdempotencyKeys into acqKey. (GCRA items bypass
+	// batchAcquireConstraints altogether to preserve per-item skipGCRA keys.)
+	opIdemKey := leaseKeys[0]
+
+	res, err := qp.Options().CapacityManager.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+		AccountID:            *sp.AccountID,
+		EnvID:                *sp.EnvID,
+		AppID:                chunk[0].qi.Data.Identifier.AppID,
+		IdempotencyKey:       opIdemKey,
+		LeaseIdempotencyKeys: leaseKeys,
+		LeaseRunIDs:          leaseRunIDs,
+		FunctionID:           *sp.FunctionID,
+		CurrentTime:          now,
+		Duration:             queue.QueueLeaseDuration,
+		Constraints:          constraintItems,
+		Configuration:        config,
+		Amount:               len(chunk),
+		MaximumLifetime:      consts.MaxFunctionTimeout + 30*time.Minute,
+		Source: constraintapi.LeaseSource{
+			Service:           constraintapi.ServiceExecutor,
+			Location:          constraintapi.CallerLocationItemLease,
+			RunProcessingMode: constraintapi.RunProcessingModeBackground,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, constraintapi.ErrAccountNotFound) {
+			return batchAcquireResult{
+				granted: len(chunk),
+				leases:  make([]*queue.CapacityLease, len(chunk)),
+			}, nil
+		}
+		return batchAcquireResult{}, err
+	}
+
+	leases := make([]*queue.CapacityLease, len(chunk))
+	issuedAtMS := now.UnixMilli()
+	for _, l := range res.Leases {
+		idx, ok := byLeaseKey[l.IdempotencyKey]
+		if !ok && len(res.Leases) == 1 && (l.IdempotencyKey == opIdemKey || l.IdempotencyKey == "") {
+			idx = 0
+			ok = true
+		}
+		if !ok || leases[idx] != nil {
+			s.releaseCapacityLeaseBestEffort(qp, true, chunk[0].qi, &queue.CapacityLease{
+				LeaseID:    l.LeaseID,
+				IssuedAtMS: issuedAtMS,
+			}, hasManualSemaphore(chunk[0].qi.Data.Semaphores))
+			continue
+		}
+		leases[idx] = &queue.CapacityLease{
+			LeaseID:    l.LeaseID,
+			IssuedAtMS: issuedAtMS,
+		}
+	}
+
+	granted := 0
+	for granted < len(chunk) && leases[granted] != nil {
+		granted++
+	}
+	for k := granted; k < len(chunk); k++ {
+		if leases[k] != nil {
+			s.releaseCapacityLeaseBestEffort(qp, true, chunk[k].qi, leases[k], hasManualSemaphore(chunk[k].qi.Data.Semaphores))
+			leases[k] = nil
+		}
+	}
+
+	limiting := enums.QueueConstraintNotLimited
+	if len(res.ExhaustedConstraints) > 0 {
+		limiting = queue.ConvertLimitingConstraint(constraints, res.ExhaustedConstraints)
+	}
+
+	return batchAcquireResult{
+		granted:           granted,
+		leases:            leases[:granted],
+		limiting:          limiting,
+		retryAfter:        res.RetryAfter,
+		fairnessReduction: res.FairnessReduction,
+	}, nil
+}
+
+// hasGCRAConstraint reports whether this item/partition carries a GCRA
+// constraint (Throttle) whose skipGCRA idempotency check depends on per-item
+// req.IdempotencyKey.
+func hasGCRAConstraint(backlog *queue.QueueBacklog, constraints queue.PartitionConstraintConfig) bool {
+	return backlog.Throttle != nil &&
+		constraints.Throttle != nil &&
+		backlog.Throttle.ThrottleKeyExpressionHash == constraints.Throttle.ThrottleKeyExpressionHash
+}
+
+// itemConstraintIdempotencyKey matches pkg/execution/queue's
+// itemConstraintIdempotencyKey verbatim so repeated acquisitions within one
+// execution attempt share the same key.
+func itemConstraintIdempotencyKey(item *queue.QueueItem) string {
+	if item.Data.Attempt == 0 {
+		return item.ID
+	}
+	return fmt.Sprintf("%s:attempt:%d", item.ID, item.Data.Attempt)
+}
+
+func shouldBypassAppSemaphore(
+	ctx context.Context,
+	qopts *queue.QueueOptions,
+	accountID, envID uuid.UUID,
+	sems []constraintapi.Semaphore,
+) bool {
+	if qopts == nil || qopts.BypassArchivedWorkspaceAppSemaphore == nil {
+		return false
+	}
+	for _, sem := range sems {
+		if sem.Kind() == constraintapi.SemaphoreKindApp {
+			return qopts.BypassArchivedWorkspaceAppSemaphore(ctx, accountID, envID)
+		}
+	}
+	return false
+}
+
+func backlogConstraintsEqual(a, b queue.QueueBacklog) bool {
+	if (a.Throttle == nil) != (b.Throttle == nil) {
+		return false
+	}
+	if a.Throttle != nil {
+		if a.Throttle.ThrottleKeyExpressionHash != b.Throttle.ThrottleKeyExpressionHash ||
+			a.Throttle.ThrottleKey != b.Throttle.ThrottleKey {
+			return false
+		}
+	}
+	if len(a.ConcurrencyKeys) != len(b.ConcurrencyKeys) {
+		return false
+	}
+	for i := range a.ConcurrencyKeys {
+		ak, bk := a.ConcurrencyKeys[i], b.ConcurrencyKeys[i]
+		if ak.ConcurrencyMode != bk.ConcurrencyMode ||
+			ak.Scope != bk.Scope ||
+			ak.HashedKeyExpression != bk.HashedKeyExpression ||
+			ak.HashedValue != bk.HashedValue {
+			return false
+		}
+	}
+	return true
+}
+
+func semaphoresEqual(a, b []constraintapi.Semaphore) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].EvaluatedKeyHash != b[i].EvaluatedKeyHash ||
+			a[i].Weight != b[i].Weight ||
+			a[i].Release != b[i].Release {
+			return false
+		}
+	}
+	return true
+}
+
+// buildBatchConstraintRequest mirrors queueProcessor.ItemLeaseConstraintCheck's
+// constraintItemsFromBacklog + ConstraintConfigFromConstraints + semaphore
+// assembly so batch Acquire requests carry the exact same constraints/config.
+func buildBatchConstraintRequest(
+	backlog *queue.QueueBacklog,
+	latestConstraints queue.PartitionConstraintConfig,
+	sems []constraintapi.Semaphore,
+) ([]constraintapi.ConstraintItem, constraintapi.ConstraintConfig) {
+	items := make([]constraintapi.ConstraintItem, 0, 2+len(backlog.ConcurrencyKeys)+len(sems))
+
+	if latestConstraints.Concurrency.AccountConcurrency != queue.NoConcurrencyLimit {
+		items = append(items, constraintapi.ConstraintItem{
+			Kind: constraintapi.ConstraintKindConcurrency,
+			Concurrency: &constraintapi.ConcurrencyConstraint{
+				Mode:  enums.ConcurrencyModeStep,
+				Scope: enums.ConcurrencyScopeAccount,
+			},
+		})
+	}
+
+	if latestConstraints.Concurrency.FunctionConcurrency != queue.NoConcurrencyLimit {
+		items = append(items, constraintapi.ConstraintItem{
+			Kind: constraintapi.ConstraintKindConcurrency,
+			Concurrency: &constraintapi.ConcurrencyConstraint{
+				Mode:  enums.ConcurrencyModeStep,
+				Scope: enums.ConcurrencyScopeFn,
+			},
+		})
+	}
+
+	if backlog.Throttle != nil && latestConstraints.Throttle != nil &&
+		backlog.Throttle.ThrottleKeyExpressionHash == latestConstraints.Throttle.ThrottleKeyExpressionHash {
+		items = append(items, constraintapi.ConstraintItem{
+			Kind: constraintapi.ConstraintKindThrottle,
+			Throttle: &constraintapi.ThrottleConstraint{
+				KeyExpressionHash: backlog.Throttle.ThrottleKeyExpressionHash,
+				EvaluatedKeyHash:  backlog.Throttle.ThrottleKey,
+			},
+		})
+	}
+
+	for _, bck := range backlog.ConcurrencyKeys {
+		var found bool
+		for _, cc := range latestConstraints.Concurrency.CustomConcurrencyKeys {
+			if cc.Mode == bck.ConcurrencyMode && cc.Scope == bck.Scope && cc.HashedKeyExpression == bck.HashedKeyExpression {
+				found = true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+		items = append(items, constraintapi.ConstraintItem{
+			Kind: constraintapi.ConstraintKindConcurrency,
+			Concurrency: &constraintapi.ConcurrencyConstraint{
+				Mode:              bck.ConcurrencyMode,
+				Scope:             bck.Scope,
+				KeyExpressionHash: bck.HashedKeyExpression,
+				EvaluatedKeyHash:  bck.HashedValue,
+			},
+		})
+	}
+
+	config := queue.ConstraintConfigFromConstraints(latestConstraints)
+	for _, sem := range sems {
+		items = append(items, constraintapi.ConstraintItem{
+			Kind: constraintapi.ConstraintKindSemaphore,
+			Semaphore: &constraintapi.SemaphoreConstraint{
+				ID:               sem.ID,
+				EvaluatedKeyHash: sem.EvaluatedKeyHash,
+				Weight:           sem.Weight,
+				Release:          sem.Release,
+			},
+		})
+		config.Semaphores = append(config.Semaphores, sem)
+	}
+
+	return items, config
 }
