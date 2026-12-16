@@ -118,7 +118,7 @@ export default function CustomResponse({
           </p>
         </div>
         <Button
-          href="https://www.inngest.com/docs/platform/webhooks#custom-responses"
+          href="https://www.inngest.com/docs/durable-execution/guides-and-advanced/events-and-triggers/receive-webhook-events#custom-responses"
           target="_blank"
           appearance="outlined"
           kind="secondary"
