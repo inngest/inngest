@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -509,6 +510,40 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 	}, nil
 }
 
+// ClaimWorkNode delegates to the single local shard so callers targeting
+// ClaimWorkNode work seamlessly against LocalBackend in tests and embedded mode.
+func (b *LocalBackend) ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) (ClaimWorkNodeResp, error) {
+	if b.closed.Load() {
+		return ClaimWorkNodeResp{}, stqueue.ErrClosed
+	}
+	if len(req.ShardIDs) > 0 && !slices.Contains(req.ShardIDs, b.opts.ShardID) {
+		return ClaimWorkNodeResp{PrimaryShardCount: 0}, nil
+	}
+	resp, err := b.ClaimWork(ctx, ClaimWorkReq{
+		MaxItems:    req.MaxItems,
+		LookaheadMS: req.LookaheadMS,
+		LeaseTTLMS:  req.LeaseTTLMS,
+		Provisional: req.Provisional,
+		OwnerID:     req.OwnerID,
+		Seq:         req.Seq,
+		ClientID:    req.ClientID,
+		Timeout:     req.Timeout,
+		ShardID:     b.opts.ShardID,
+	})
+	if err != nil {
+		return ClaimWorkNodeResp{}, err
+	}
+	var winningShard uint32
+	if len(resp.Items) > 0 {
+		winningShard = b.opts.ShardID
+	}
+	return ClaimWorkNodeResp{
+		ShardID:           winningShard,
+		ClaimWorkResp:     resp,
+		PrimaryShardCount: 1,
+	}, nil
+}
+
 func (b *LocalBackend) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {
 	return b.table.ClaimBatch(ctx, req)
 }
@@ -517,12 +552,20 @@ func (b *LocalBackend) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeas
 	return b.table.ConfirmLeaseWithExpiry(ctx, req)
 }
 
+func (b *LocalBackend) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	return b.table.ConfirmLeaseBatch(ctx, req)
+}
+
 func (b *LocalBackend) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
 	return b.table.ExtendLeaseWithExpiry(ctx, req)
 }
 
 func (b *LocalBackend) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
 	return b.table.AckLease(ctx, req)
+}
+
+func (b *LocalBackend) AckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+	return b.table.AckLeaseBatch(ctx, req)
 }
 
 func (b *LocalBackend) CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error) {

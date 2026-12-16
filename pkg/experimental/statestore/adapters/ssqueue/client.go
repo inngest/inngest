@@ -112,6 +112,13 @@ type ClaimWorkReq = queueclient.ClaimWorkReq
 // ClaimWorkResp returns the selected bucket and its leases.
 type ClaimWorkResp = queueclient.ClaimWorkResp
 
+// ClaimWorkNodeReq sets the target node, optional shard filter, and wait budget
+// for node-level multi-shard ClaimWork.
+type ClaimWorkNodeReq = queueclient.ClaimWorkNodeReq
+
+// ClaimWorkNodeResp returns the winning shard ID, selected bucket, and leases.
+type ClaimWorkNodeResp = queueclient.ClaimWorkNodeResp
+
 // QueueClient is the queue backend used by Shard.  [NewEmbedded] uses
 // [LocalBackend] in the same process.  [NewClusterQueueClient] wraps a cluster
 // client that routes requests to replicated queue shards.
@@ -134,6 +141,9 @@ type QueueClient interface {
 	// ConfirmLease turns a provisional reservation into a confirmed lease
 	// and returns the expiry set by the queue in unix milliseconds.
 	ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	// ConfirmLeaseBatch turns multiple provisional reservations into confirmed
+	// leases in one WAL record per shard, returning per-item results in input order.
+	ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error)
 	// ExtendLease sets a new expiry relative to the queue's current time and
 	// returns that expiry in unix milliseconds.  Confirm also confirms the lease.
 	ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error)
@@ -141,6 +151,9 @@ type QueueClient interface {
 	// how long the queue rejects enqueues with the same item ID, up to
 	// [stqueue.MaxSeenRingTTLMS].
 	AckLease(ctx context.Context, req stqueue.AckLeaseReq) error
+	// AckLeaseBatch completes and removes multiple leased items in one WAL
+	// record per shard, returning per-item results in input order.
+	AckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error)
 	// CommitLease completes the leased item and enqueues its follow-up items
 	// in one write.  all follow-up items must route to the same queue shard.
 	CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error)
@@ -245,6 +258,16 @@ type QueueClient interface {
 // shard can wait for work while other shards keep dispatching.
 type ClusterQueueClient interface {
 	QueueShardIDs() []uint32
+}
+
+// NodeClusterQueueClient is an optional interface implemented by cluster-backed
+// QueueClients that support node-level multi-shard ClaimWorkNode. When
+// implemented, the scanner runs one polling loop per Queue-primary node instead
+// of one per Queue shard.
+type NodeClusterQueueClient interface {
+	ClusterQueueClient
+	QueuePrimaryNodeIDs() []string
+	ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) (ClaimWorkNodeResp, error)
 }
 
 // QueueBackend is an alias for QueueClient for readability when wiring storage

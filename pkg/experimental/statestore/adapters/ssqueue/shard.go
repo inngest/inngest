@@ -53,8 +53,9 @@ type Shard struct {
 	opts     options
 	qopts    *queue.QueueOptions
 	clock    sys.Clock
-	client   QueueClient
-	local    *LocalBackend // non-nil for NewEmbedded
+	client     QueueClient
+	ackBatcher *ackBatcher
+	local      *LocalBackend // non-nil for NewEmbedded
 	kv       KVBackend
 	ownsKV   bool
 	ownsCli  bool
@@ -137,7 +138,7 @@ func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shar
 func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 	var ownerID [16]byte
 	_, _ = crand.Read(ownerID[:])
-	return &Shard{
+	s := &Shard{
 		opts:    o,
 		qopts:   queue.NewQueueOptions(o.queueOpts...),
 		clock:   o.clock,
@@ -146,6 +147,10 @@ func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 		ownerID: ownerID,
 		ewma:    make(map[uuid.UUID]int64),
 	}
+	if o.ackBatchSize > 1 && o.ackBatchWindow > 0 {
+		s.ackBatcher = newAckBatcher(qClient, o.ackBatchSize, o.ackBatchWindow)
+	}
+	return s
 }
 
 // Close shuts down background maintenance loops and releases owned storage
@@ -1068,12 +1073,18 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 	itemHash := itemIDHashForItem(i)
 
 	if leaseToken != 0 {
-		err := s.client.AckLease(ctx, stqueue.AckLeaseReq{
+		ackReq := stqueue.AckLeaseReq{
 			ItemIDHash:       itemHash,
 			LeaseToken:       leaseToken,
 			ClientID:         s.opts.clientID,
 			IdempotencyTTLMS: seenTTLMS,
-		})
+		}
+		var err error
+		if s.ackBatcher != nil {
+			err = s.ackBatcher.Ack(ctx, ackReq)
+		} else {
+			err = s.client.AckLease(ctx, ackReq)
+		}
 		if errors.Is(err, stqueue.ErrInvalidLease) {
 			if o.MatchItemLease {
 				return queue.ErrQueueItemLeaseMismatch

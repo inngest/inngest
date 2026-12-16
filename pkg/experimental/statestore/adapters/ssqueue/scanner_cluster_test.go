@@ -87,8 +87,10 @@ type fakeClusterQueueClient struct {
 
 	shardIDsFn       func() []uint32
 	claimWorkFn      func(ctx context.Context, req ssqueue.ClaimWorkReq) (ssqueue.ClaimWorkResp, error)
-	confirmLeaseFn   func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
-	ackLeaseFn       func(ctx context.Context, req stqueue.AckLeaseReq) error
+	confirmLeaseFn      func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	confirmLeaseBatchFn func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error)
+	ackLeaseFn          func(ctx context.Context, req stqueue.AckLeaseReq) error
+	ackLeaseBatchFn     func(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error)
 	unclaimAndParkFn func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
 	isScopePausedFn  func(ctx context.Context, level uint8, scopeID [16]byte) (bool, error)
 	getItemFn        func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
@@ -121,11 +123,34 @@ func (f *fakeClusterQueueClient) ConfirmLease(ctx context.Context, req stqueue.C
 	return time.Now().Add(time.Duration(req.LeaseTTLMS) * time.Millisecond).UnixMilli(), nil
 }
 
+func (f *fakeClusterQueueClient) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	if f.confirmLeaseBatchFn != nil {
+		return f.confirmLeaseBatchFn(ctx, req)
+	}
+	res := make([]stqueue.ConfirmLeaseItemResult, len(req.Items))
+	for i, item := range req.Items {
+		exp, err := f.ConfirmLease(ctx, item)
+		res[i] = stqueue.ConfirmLeaseItemResult{LeaseExpiresAtMS: exp, Err: err}
+	}
+	return stqueue.ConfirmLeaseBatchResp{Results: res}, nil
+}
+
 func (f *fakeClusterQueueClient) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
 	if f.ackLeaseFn != nil {
 		return f.ackLeaseFn(ctx, req)
 	}
 	return nil
+}
+
+func (f *fakeClusterQueueClient) AckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+	if f.ackLeaseBatchFn != nil {
+		return f.ackLeaseBatchFn(ctx, req)
+	}
+	res := make([]stqueue.AckLeaseItemResult, len(req.Items))
+	for i, item := range req.Items {
+		res[i] = stqueue.AckLeaseItemResult{Err: f.AckLease(ctx, item)}
+	}
+	return stqueue.AckLeaseBatchResp{Results: res}, nil
 }
 
 func (f *fakeClusterQueueClient) UnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {

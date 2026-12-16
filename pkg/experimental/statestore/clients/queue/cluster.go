@@ -27,6 +27,20 @@ func (q *ClusterClient) QueueShardIDs() []uint32 {
 	return q.c.QueueShardIDs()
 }
 
+func (q *ClusterClient) QueuePrimaryNodeIDs() []string {
+	if q.c == nil {
+		return nil
+	}
+	return q.c.QueuePrimaryNodeIDs()
+}
+
+func (q *ClusterClient) RefreshQueuePrimaryNodeIDs(ctx context.Context) ([]string, error) {
+	if q.c == nil {
+		return nil, storeerr.ErrNilClusterClient
+	}
+	return q.c.RefreshQueuePrimaryNodeIDs(ctx)
+}
+
 func (q *ClusterClient) Enqueue(ctx context.Context, req stqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
 	if q.c == nil {
 		return stqueue.EnqueueResp{}, storeerr.ErrNilClusterClient
@@ -61,6 +75,38 @@ func (q *ClusterClient) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimW
 	}, nil
 }
 
+func (q *ClusterClient) ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) (ClaimWorkNodeResp, error) {
+	if q.c == nil {
+		return ClaimWorkNodeResp{}, storeerr.ErrNilClusterClient
+	}
+	stResp, err := q.c.QueueClaimWorkNode(ctx, req.NodeID, stqueue.ClaimWorkNodeReq{
+		OwnerID:     req.OwnerID,
+		Seq:         req.Seq,
+		ClientID:    req.ClientID,
+		MaxItems:    req.MaxItems,
+		LeaseTTLMS:  req.LeaseTTLMS,
+		Provisional: req.Provisional,
+		LookaheadMS: req.LookaheadMS,
+		MaxWait:     req.Timeout,
+		ShardIDs:    req.ShardIDs,
+	})
+	if err != nil {
+		return ClaimWorkNodeResp{}, err
+	}
+	return ClaimWorkNodeResp{
+		ShardID: stResp.ShardID,
+		ClaimWorkResp: ClaimWorkResp{
+			Pointer:        stResp.Resp.Pointer,
+			Items:          stResp.Resp.Items,
+			RemainingCount: stResp.Resp.RemainingCount,
+			NextAtMS:       stResp.Resp.NextAtMS,
+			Priority:       stResp.Resp.Priority,
+		},
+		NextWakeMS:        stResp.NextWakeMS,
+		PrimaryShardCount: stResp.PrimaryShardCount,
+	}, nil
+}
+
 func (q *ClusterClient) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {
 	if q.c == nil {
 		return stqueue.ClaimBatchResp{}, storeerr.ErrNilClusterClient
@@ -75,6 +121,13 @@ func (q *ClusterClient) ConfirmLease(ctx context.Context, req stqueue.ConfirmLea
 	return q.c.QueueConfirmLease(ctx, req)
 }
 
+func (q *ClusterClient) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	if q.c == nil {
+		return stqueue.ConfirmLeaseBatchResp{}, storeerr.ErrNilClusterClient
+	}
+	return q.c.QueueConfirmLeaseBatch(ctx, req)
+}
+
 func (q *ClusterClient) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
 	if q.c == nil {
 		return 0, storeerr.ErrNilClusterClient
@@ -87,6 +140,13 @@ func (q *ClusterClient) AckLease(ctx context.Context, req stqueue.AckLeaseReq) e
 		return storeerr.ErrNilClusterClient
 	}
 	return q.c.QueueAckLease(ctx, req)
+}
+
+func (q *ClusterClient) AckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+	if q.c == nil {
+		return stqueue.AckLeaseBatchResp{}, storeerr.ErrNilClusterClient
+	}
+	return q.c.QueueAckLeaseBatch(ctx, req)
 }
 
 func (q *ClusterClient) CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error) {

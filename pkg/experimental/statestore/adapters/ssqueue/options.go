@@ -68,6 +68,20 @@ const (
 	// (50ms) matching cluster.DefaultQueueLeaderInterval for consistent L0
 	// promotion and lease-scavenge responsiveness.
 	defaultMaintenanceInterval = 50 * time.Millisecond
+	// defaultAckBatchSize caps concurrent Shard.Dequeue lease acks coalesced
+	// into one AckLeaseBatch RPC (32, capped at stqueue.MaxLeaseBatchItems).
+	// Matching defaultClaimBatchSize cuts completion RPCs and WAL records by
+	// 10-32x under high concurrency while keeping batch payloads bounded.
+	// Higher: fewer AckLeaseBatch RPCs under heavy load, at the cost of larger
+	// per-RPC payloads. Lower: smaller RPCs, at the cost of higher completion
+	// RPC and WAL rate. Values <= 1 disable batching.
+	defaultAckBatchSize = 32
+	// defaultAckBatchWindow bounds how long the ack micro-batcher lingers after
+	// the first queued completion before flushing a partial batch (1ms).
+	// Higher: fuller batches at moderate RPS, at the cost of added completion
+	// latency. Lower: lower latency at light load, at the cost of smaller
+	// batches and higher RPC/WAL rate. Values <= 0 disable batching.
+	defaultAckBatchWindow = time.Millisecond
 )
 
 // PriorityWeightFunc optionally computes an enqueue-time scheduling weight
@@ -136,6 +150,8 @@ type options struct {
 	claimPollTimeoutSet   bool
 	provisionalLeaseTTL   time.Duration
 	leaseTTL              time.Duration
+	ackBatchSize          int
+	ackBatchWindow        time.Duration
 	readySelectorTopN     int
 	readySelectorScopeCap int
 	maintenanceInterval   time.Duration
@@ -156,6 +172,8 @@ func defaultOptions() options {
 		claimPollTimeout:      defaultClaimPollTimeout,
 		provisionalLeaseTTL:   defaultProvisionalLeaseTTL,
 		leaseTTL:              queue.QueueLeaseDuration,
+		ackBatchSize:          defaultAckBatchSize,
+		ackBatchWindow:        defaultAckBatchWindow,
 		readySelectorTopN:     defaultReadySelectorTopN,
 		readySelectorScopeCap: defaultReadySelectorScopeCap,
 		maintenanceInterval:   defaultMaintenanceInterval,
@@ -191,6 +209,9 @@ func applyOptions(opts []Option) options {
 	}
 	if o.leaseTTL <= 0 {
 		o.leaseTTL = queue.QueueLeaseDuration
+	}
+	if o.ackBatchSize > stqueue.MaxLeaseBatchItems {
+		o.ackBatchSize = stqueue.MaxLeaseBatchItems
 	}
 	if o.readySelectorTopN <= 0 {
 		o.readySelectorTopN = defaultReadySelectorTopN
@@ -339,6 +360,25 @@ func WithProvisionalLeaseTTL(d time.Duration) Option {
 func WithLeaseTTL(d time.Duration) Option {
 	return func(o *options) {
 		o.leaseTTL = d
+	}
+}
+
+// WithAckBatchSize sets the maximum number of concurrent Shard.Dequeue lease
+// acknowledgments coalesced into a single AckLeaseBatch RPC (default 32,
+// capped at stqueue.MaxLeaseBatchItems). Passing n <= 1 disables ack batching
+// and sends each acknowledgment via AckLease directly.
+func WithAckBatchSize(n int) Option {
+	return func(o *options) {
+		o.ackBatchSize = n
+	}
+}
+
+// WithAckBatchWindow sets how long Shard.Dequeue waits after the first queued
+// ack before flushing a partial batch (default 1ms). Passing d <= 0 disables
+// ack batching and sends each acknowledgment via AckLease directly.
+func WithAckBatchWindow(d time.Duration) Option {
+	return func(o *options) {
+		o.ackBatchWindow = d
 	}
 }
 

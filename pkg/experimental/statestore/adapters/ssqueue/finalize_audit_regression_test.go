@@ -25,7 +25,8 @@ import (
 type localBackendSpyClient struct {
 	ssqueue.QueueClient
 
-	confirmLeaseFn   func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	confirmLeaseFn      func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	confirmLeaseBatchFn func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error)
 	getItemFn        func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
 	inspectItemFn    func(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error)
 	mutateItemByIDFn func(ctx context.Context, req stqueue.MutateItemByIDReq) error
@@ -37,6 +38,21 @@ func (c *localBackendSpyClient) ConfirmLease(ctx context.Context, req stqueue.Co
 		return c.confirmLeaseFn(ctx, req)
 	}
 	return c.QueueClient.ConfirmLease(ctx, req)
+}
+
+func (c *localBackendSpyClient) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	if c.confirmLeaseBatchFn != nil {
+		return c.confirmLeaseBatchFn(ctx, req)
+	}
+	if c.confirmLeaseFn != nil {
+		res := make([]stqueue.ConfirmLeaseItemResult, len(req.Items))
+		for i, item := range req.Items {
+			exp, err := c.confirmLeaseFn(ctx, item)
+			res[i] = stqueue.ConfirmLeaseItemResult{LeaseExpiresAtMS: exp, Err: err}
+		}
+		return stqueue.ConfirmLeaseBatchResp{Results: res}, nil
+	}
+	return c.QueueClient.ConfirmLeaseBatch(ctx, req)
 }
 
 func (c *localBackendSpyClient) GetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {

@@ -95,3 +95,32 @@ type ClaimWorkResp struct {
 	NextAtMS       int64
 	Priority       uint16
 }
+
+// ClaimWorkNodeReq asks ClaimWorkNode to lease due items from any matching
+// local primary queue shard hosted on NodeID.
+type ClaimWorkNodeReq struct {
+	// NodeID identifies the target storage node from
+	// [ClusterClient.QueuePrimaryNodeIDs].
+	NodeID string
+	// ShardIDs optionally restricts watching/claiming to a subset of local
+	// primary queue shards on NodeID. Empty watches all local primary queue
+	// shards on that node.
+	ShardIDs    []uint32
+	MaxItems    int
+	LookaheadMS int64
+	LeaseTTLMS  int64
+	Provisional bool
+	OwnerID     [16]byte
+	Seq         uint64
+	ClientID    string
+	Timeout     time.Duration
+}
+
+// ClaimWorkNodeResp returns the winning shard ID, the claimed batch, and
+// node-level wake/topology metadata.
+type ClaimWorkNodeResp struct {
+	ShardID uint32
+	ClaimWorkResp
+	NextWakeMS        int64
+	PrimaryShardCount uint32
+}

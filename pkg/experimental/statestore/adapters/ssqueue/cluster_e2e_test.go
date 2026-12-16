@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -327,7 +328,8 @@ type d11HookQueueClient struct {
 
 	enqueueFn        func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error)
 	getItemFn        func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
-	confirmLeaseFn   func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	confirmLeaseFn      func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	confirmLeaseBatchFn func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error)
 	extendLeaseFn    func(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error)
 	unclaimAndParkFn func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
 	parkBucketFn     func(ctx context.Context, req stqueue.ParkBucketReq) error
@@ -356,6 +358,21 @@ func (h *d11HookQueueClient) ConfirmLease(ctx context.Context, req stqueue.Confi
 		return h.confirmLeaseFn(ctx, req)
 	}
 	return h.QueueClient.ConfirmLease(ctx, req)
+}
+
+func (h *d11HookQueueClient) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	if h.confirmLeaseBatchFn != nil {
+		return h.confirmLeaseBatchFn(ctx, req)
+	}
+	if h.confirmLeaseFn != nil {
+		res := make([]stqueue.ConfirmLeaseItemResult, len(req.Items))
+		for i, item := range req.Items {
+			exp, err := h.confirmLeaseFn(ctx, item)
+			res[i] = stqueue.ConfirmLeaseItemResult{LeaseExpiresAtMS: exp, Err: err}
+		}
+		return stqueue.ConfirmLeaseBatchResp{Results: res}, nil
+	}
+	return h.QueueClient.ConfirmLeaseBatch(ctx, req)
 }
 
 func (h *d11HookQueueClient) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
@@ -1137,7 +1154,20 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 					qi.LeaseID = newLid
 				}
 
-				if deqErr := shard.Dequeue(ctx, qi); deqErr != nil {
+				// With batch ConfirmLease, sibling jobs from the same ClaimWork batch
+				// dispatch concurrently with leasedStoredID and may have an AckLease
+				// RPC in flight when the primary is killed mid-flight. Retry ambiguous
+				// Dequeue outcomes after failover; ErrQueueItemNotFound on retry means
+				// the pre-crash ack already committed.
+				for attempt := 0; ; attempt++ {
+					deqErr := shard.Dequeue(ctx, qi)
+					if deqErr == nil || (attempt > 0 && errors.Is(deqErr, queue.ErrQueueItemNotFound)) {
+						break
+					}
+					if errors.Is(deqErr, stqueue.ErrMutationOutcomeUnknown) && attempt < 20 {
+						time.Sleep(100 * time.Millisecond)
+						continue
+					}
 					leasedExtendErr.Store(fmt.Errorf("Dequeue %s failed: %w", qi.ID, deqErr))
 					return
 				}
