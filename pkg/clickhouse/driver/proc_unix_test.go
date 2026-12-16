@@ -513,6 +513,32 @@ func TestSweepStaleEphemeralDirsRequiresManagedMarker(t *testing.T) {
 	if _, err := os.Stat(marked); !os.IsNotExist(err) {
 		t.Fatalf("marked stale dir should have been removed, stat err=%v", err)
 	}
+
+	// Group/world-writable dir (e.g. crafted by another local user) must be skipped
+	// even if it carries the marker file and is older than minAge.
+	writable := filepath.Join(base, "inngest-clickhouse-writable")
+	if err := os.MkdirAll(writable, 0o700); err != nil {
+		t.Fatalf("MkdirAll writable: %v", err)
+	}
+	if err := writeManagedDirMarker(writable); err != nil {
+		t.Fatalf("writeManagedDirMarker writable: %v", err)
+	}
+	if err := os.Chmod(writable, 0o777); err != nil {
+		t.Fatalf("Chmod writable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(writable, 0o700) })
+	if err := os.Chtimes(writable, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes writable: %v", err)
+	}
+
+	sweepStaleEphemeralDirsIn(base, 2*time.Minute)
+
+	if _, err := os.Stat(writable); err != nil {
+		t.Fatalf("world-writable dir should not have been removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(writable, ".lock")); !os.IsNotExist(err) {
+		t.Fatalf("sweep should not create .lock inside world-writable dir")
+	}
 }
 
 func TestReapStalePIDFileVerifiesCommandLine(t *testing.T) {

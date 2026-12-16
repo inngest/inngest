@@ -216,6 +216,73 @@ func sweepStaleEphemeralDirs() {
 	sweepStaleEphemeralDirsIn(os.TempDir(), staleEphemeralDirMinAge)
 }
 
+func isOwnedByCurrentUser(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid())
+}
+
+func hasManagedDirMarker(dataDir string) bool {
+	fi, err := os.Lstat(filepath.Join(dataDir, managedDirMarker))
+	return err == nil && fi.Mode().IsRegular() && isOwnedByCurrentUser(fi) && fi.Mode().Perm()&0o022 == 0
+}
+
+// verifyCacheDirSafety walks from targetDir up through cacheDir and ensures
+// every directory in the cache hierarchy is a real directory (not a symlink),
+// owned by the current effective UID, and not group- or world-writable.
+func verifyCacheDirSafety(cacheDir, targetDir string) error {
+	root := filepath.Clean(cacheDir)
+	cur := filepath.Clean(targetDir)
+	for {
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return fmt.Errorf("clickhouse: inspecting cache directory %q: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("clickhouse: refusing to use symlinked cache directory %q", cur)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("clickhouse: cache path %q is not a directory", cur)
+		}
+		if !isOwnedByCurrentUser(fi) {
+			return fmt.Errorf("clickhouse: refusing to use cache directory %q not owned by current user", cur)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("clickhouse: refusing to use group/world-writable cache directory %q (mode %04o)", cur, fi.Mode().Perm())
+		}
+		if cur == root {
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
+// verifyCachedBinarySafety verifies that a cached binary and its enclosing
+// cache hierarchy under cacheDir are regular files/dirs (no symlinks), owned
+// by the current effective UID, and not group- or world-writable.
+func verifyCachedBinarySafety(cacheDir, binPath string) error {
+	fi, err := os.Lstat(binPath)
+	if err != nil {
+		return fmt.Errorf("clickhouse: inspecting cached binary %q: %w", binPath, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("clickhouse: refusing to execute symlinked cached binary %q", binPath)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("clickhouse: cached binary %q is not a regular file", binPath)
+	}
+	if !isOwnedByCurrentUser(fi) {
+		return fmt.Errorf("clickhouse: refusing to execute cached binary %q not owned by current user", binPath)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("clickhouse: refusing to execute group/world-writable cached binary %q (mode %04o)", binPath, fi.Mode().Perm())
+	}
+	return verifyCacheDirSafety(cacheDir, filepath.Dir(binPath))
+}
+
 func sweepStaleEphemeralDirsIn(tmpDir string, minAge time.Duration) {
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
@@ -226,11 +293,15 @@ func sweepStaleEphemeralDirsIn(tmpDir string, minAge time.Duration) {
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() || !strings.HasPrefix(entry.Name(), "inngest-clickhouse-") {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || info.ModTime().After(cutoff) {
+		dir := filepath.Join(tmpDir, entry.Name())
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.ModTime().After(cutoff) {
 			continue
 		}
-		dir := filepath.Join(tmpDir, entry.Name())
+		if !isOwnedByCurrentUser(info) || info.Mode().Perm()&0o022 != 0 {
+			// Owned by another local user or writable by others; never touch it.
+			continue
+		}
 		if !hasManagedDirMarker(dir) {
 			// Not created by this driver; never create .lock or remove it.
 			continue
@@ -319,6 +390,13 @@ func forceKillManagedPIDFile(pidPath, cfgPath string) {
 	}
 	killProcessGroup(pid)
 	_ = syscall.Kill(pid, syscall.SIGKILL)
+	killDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(killDeadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func terminatePID(pid int, grace time.Duration) {

@@ -78,16 +78,101 @@ func TestPinnedChecksumsPopulated(t *testing.T) {
 }
 
 func TestDefaultCacheDir(t *testing.T) {
-	got := DefaultCacheDir()
-	if got == "" {
-		t.Fatal("DefaultCacheDir returned empty string")
-	}
-	if userCache, err := os.UserCacheDir(); err == nil && userCache != "" {
+	got, err := DefaultCacheDir()
+	if userCache, uerr := os.UserCacheDir(); uerr == nil && userCache != "" {
+		if err != nil {
+			t.Fatalf("DefaultCacheDir() unexpected error: %v", err)
+		}
 		want := filepath.Join(userCache, "inngest", "clickhouse")
 		if got != want {
 			t.Fatalf("DefaultCacheDir() = %q, want %q", got, want)
 		}
 	}
+
+	// Must fail closed instead of falling back to a shared /tmp path when
+	// os.UserCacheDir cannot locate a private per-user cache directory.
+	got, err = defaultCacheDir(func() (string, error) {
+		return "", errors.New("neither $XDG_CACHE_HOME nor $HOME are defined")
+	})
+	if err == nil {
+		t.Fatalf("expected error when UserCacheDir fails, got %q", got)
+	}
+	if got != "" {
+		t.Fatalf("expected empty path on error, got %q", got)
+	}
+	if strings.Contains(err.Error(), os.TempDir()) {
+		t.Fatalf("error should not suggest shared temp dir: %v", err)
+	}
+}
+
+func TestCachedBinarySafetyRejectsUntrustedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission/symlink checks only")
+	}
+
+	t.Run("rejects group/world-writable cached binary", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		binPath := BinaryPath(cacheDir)
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho bad\n"), 0o777); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Chmod(binPath, 0o777); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+
+		_, err := resolveBinary(context.Background(), "", cacheDir, func(context.Context, string) (string, error) {
+			t.Fatal("ensureFn should not run when unsafe cached binary is present")
+			return "", nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "writable") {
+			t.Fatalf("expected writable error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects symlinked cached binary", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "evil")
+		if err := os.WriteFile(target, []byte("#!/bin/sh\necho bad\n"), 0o755); err != nil {
+			t.Fatalf("WriteFile target: %v", err)
+		}
+		binPath := BinaryPath(cacheDir)
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(target, binPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		_, err := ensureBinary(context.Background(), cacheDir, "http://127.0.0.1:0/", pinnedChecksums, nil)
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects group/world-writable cache parent dir", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		binPath := BinaryPath(cacheDir)
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Chmod(filepath.Dir(binPath), 0o775); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Dir(binPath), 0o700) })
+
+		_, err := resolveBinary(context.Background(), "", cacheDir, func(context.Context, string) (string, error) {
+			return "", nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "writable") {
+			t.Fatalf("expected writable cache directory error, got: %v", err)
+		}
+	})
 }
 
 func buildFakeZip(t *testing.T, entries map[string][]byte) []byte {

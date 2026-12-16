@@ -603,11 +603,6 @@ func writeManagedDirMarker(dataDir string) error {
 	return nil
 }
 
-func hasManagedDirMarker(dataDir string) bool {
-	fi, err := os.Lstat(filepath.Join(dataDir, managedDirMarker))
-	return err == nil && fi.Mode().IsRegular()
-}
-
 func shutdownWaitDuration(ctx context.Context) time.Duration {
 	if ctx == nil {
 		return subprocessShutdownTimeout
