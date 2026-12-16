@@ -31,7 +31,10 @@ func TestReplayShardRangeLimitsAndCancellation(t *testing.T) {
 	ctx := context.Background()
 	before := fs.Stats().BytesRead
 	var calls int
-	count := func(wal.Record) error { calls++; return nil }
+	count := func(wal.Record) error {
+		calls++
+		return nil
+	}
 	require.NoError(t, w.ReplayShardRange(32, 1, 6, count))
 	require.Equal(t, 6, calls)
 	span := fs.Stats().BytesRead - before
@@ -67,4 +70,23 @@ func TestReplayShardRangeLimitsAndCancellation(t *testing.T) {
 	reclaimed, err := w.Reclaim(func(uint32) uint64 { return 100 }, 0)
 	require.NoError(t, err)
 	require.Equal(t, 3, reclaimed)
+}
+
+func TestReplayShardRangeCountsTrailingBatches(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(33))
+	w, err := wal.Open(fs, wal.WithPerShardLSN(true), wal.WithLZ4(false))
+	require.NoError(t, err)
+	defer w.Close()
+
+	_, err = w.Append(wal.Record{ShardID: 32, Type: wal.RecKVOp, Term: 1})
+	require.NoError(t, err)
+	limits := wal.ReplayLimits{MaxBytes: 1024}
+	ctx := context.Background()
+	visit := func(wal.Record) error { return nil }
+	require.NoError(t, w.ReplayShardRangeContext(ctx, 32, 1, 1, limits, visit))
+	_, err = w.Append(wal.Record{ShardID: 1, Type: wal.RecKVOp, Term: 1, Payload: make([]byte, 2048)})
+	require.NoError(t, err)
+	before := fs.Stats().BytesRead
+	require.ErrorIs(t, w.ReplayShardRangeContext(ctx, 32, 1, 1, limits, visit), wal.ErrReplayLimit)
+	require.Equal(t, before, fs.Stats().BytesRead)
 }

@@ -3662,8 +3662,9 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 	return w.ReplayShardRangeContext(context.Background(), shardID, fromLSN, maxLSN, ReplayLimits{}, fn)
 }
 
-// ReplayLimits bounds the number of matching segments and their byte spans.
-// a zero value leaves that limit off.
+// ReplayLimits bounds a shard scan before it reads any batch headers.
+// MaxBytes counts from the first batch to the end of the data in each
+// matching segment, including later batches for other shards.  zero disables each limit.
 type ReplayLimits struct {
 	MaxSegments int
 	MaxBytes    int64
