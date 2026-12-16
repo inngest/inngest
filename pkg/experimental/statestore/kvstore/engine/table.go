@@ -223,9 +223,11 @@ type Table struct {
 	used atomic.Int64
 	// committed is the highest LSN that AdvanceCommit or Commit was called with.
 	committed atomic.Uint64
-	// truncateGen increments on every Truncate so readers checking whether the
-	// commit point moved cannot miss a Truncate followed by a re-commit back to
-	// the same committed LSN.
+	// truncateGen is an odd/even seqlock generation bumped twice per Truncate
+	// (serialized by cmu): once to odd before mutating lastLSN/committed or
+	// unlinking overlay records, and once to even after unlinking finishes.
+	// Readers compare it to detect Truncate+re-commit ABA, and RangeWithWireLimit
+	// waits/yields while truncateGen&1 != 0 so it never observes mid-truncate state.
 	truncateGen atomic.Uint64
 
 	// qmu guards the queue of overlay records in LSN order.  a write keeps it

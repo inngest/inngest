@@ -797,6 +797,10 @@ func (t *Table) Truncate(lsn uint64) {
 		keep.next = nil
 	}
 	t.tail = keep
+	// Advance truncateGen to odd before lowering lastLSN/committed or unlocking
+	// qmu so concurrent readers observe a mid-truncate seqlock state immediately
+	// and any post-truncate write at a reused LSN has a strictly newer generation.
+	t.truncateGen.Add(1)
 	for {
 		cur := t.lastLSN.Load()
 		if cur <= lsn || t.lastLSN.CompareAndSwap(cur, lsn) {
@@ -809,10 +813,6 @@ func (t *Table) Truncate(lsn uint64) {
 			break
 		}
 	}
-	// Advance truncateGen before unlocking qmu so any post-truncate write staged
-	// at a reused LSN is guaranteed to observe a newer generation than readers
-	// that captured a pre-truncate known LSN.
-	t.truncateGen.Add(1)
 	t.qmu.Unlock()
 
 	if dropFirst != nil {

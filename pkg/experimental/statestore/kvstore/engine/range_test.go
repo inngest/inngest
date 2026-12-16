@@ -1759,6 +1759,126 @@ func TestRangeContextCancelDuringTruncateRetry(t *testing.T) {
 	}
 }
 
+func TestRangeSeqlockOddTruncateGen(t *testing.T) {
+	clk := newFakeClock(1000)
+	tbl, _, log := newTestTable(t, clk)
+	tenant := testTenant(1)
+
+	k1Keep := dirValKey(t, 1, "ns", "seqlock-d1", "keep")
+	k1Drop := dirValKey(t, 1, "ns", "seqlock-d1", "drop")
+	st1 := tbl.stripeOf(&k1Keep)
+
+	// Pick a second directory on a distinct stripe so we can park Truncate
+	// mid-unlink while Range acquires st1.mu.
+	var (
+		k2Park kvstore.Key
+		st2    *stripe
+	)
+	for i := 0; ; i++ {
+		cand := dirValKey(t, 1, "ns", fmt.Sprintf("seqlock-d2-%d", i), "park")
+		if st := tbl.stripeOf(&cand); st != st1 {
+			k2Park = cand
+			st2 = st
+			break
+		}
+	}
+
+	// Commit k1Keep into the engine as the post-truncate baseline.
+	mustSet(t, tbl, kvstore.SetReq{Key: k1Keep, Value: []byte("kept")})
+	baseLSN := log.last()
+	mustCommit(t, tbl, baseLSN)
+
+	// Stage unapplied records on st2 (first, so Truncate blocks on st2 before
+	// unlinking st1) and st1.
+	mustSet(t, tbl, kvstore.SetReq{Key: k2Park, Value: []byte("park")})
+	mustSet(t, tbl, kvstore.SetReq{Key: k1Drop, Value: []byte("dropped")})
+	tbl.AdvanceCommit(log.last())
+
+	// Hold st2.mu in a dedicated goroutine (so the test goroutine never holds
+	// two KVStripe locks under -tags=lockrank) and launch Truncate(baseLSN) so
+	// it sets truncateGen odd and blocks inside unlinkRun on st2.
+	st2Locked := make(chan struct{})
+	unlockSt2 := make(chan struct{})
+	st2Done := make(chan struct{})
+	var unlockOnce sync.Once
+	releaseSt2 := func() {
+		unlockOnce.Do(func() {
+			close(unlockSt2)
+			<-st2Done
+		})
+	}
+	defer releaseSt2()
+	go func() {
+		defer close(st2Done)
+		st2.mu.Lock()
+		close(st2Locked)
+		<-unlockSt2
+		st2.mu.Unlock()
+	}()
+	<-st2Locked
+
+	truncDone := make(chan struct{})
+	go func() {
+		defer close(truncDone)
+		tbl.Truncate(baseLSN)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for tbl.truncateGen.Load()&1 == 0 {
+		if time.Now().After(deadline) {
+			releaseSt2()
+			<-truncDone
+			t.Fatal("timed out waiting for Truncate to set truncateGen odd")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	req := kvstore.RangeReq{
+		Tenant:    tenant,
+		Kind:      kvstore.KindValue,
+		Namespace: "ns",
+		Directory: "seqlock-d1",
+	}
+
+	// 1. Cancelled context must exit immediately from the truncGen&1 != 0 guard.
+	cancelledCtx, cancel := context.WithCancel(bg)
+	cancel()
+	if _, err := tbl.Range(cancelledCtx, req); !errors.Is(err, context.Canceled) {
+		releaseSt2()
+		<-truncDone
+		t.Fatalf("Range(cancelledCtx) during odd truncateGen: got %v, want context.Canceled", err)
+	}
+
+	// 2. Live Range on st1 must wait/yield through odd truncateGen and observe
+	// only the post-truncate committed state once Truncate completes.
+	type rangeRes struct {
+		resp kvstore.RangeResp
+		err  error
+	}
+	rangeDone := make(chan rangeRes, 1)
+	go func() {
+		resp, err := tbl.Range(bg, req)
+		rangeDone <- rangeRes{resp: resp, err: err}
+	}()
+
+	// Give Range a moment to observe the odd truncateGen before unblocking Truncate.
+	time.Sleep(2 * time.Millisecond)
+	releaseSt2()
+
+	<-truncDone
+	if gen := tbl.truncateGen.Load(); gen&1 != 0 {
+		t.Fatalf("truncateGen = %d after Truncate, want even", gen)
+	}
+
+	res := <-rangeDone
+	if res.err != nil {
+		t.Fatalf("Range after Truncate: %v", res.err)
+	}
+	if len(res.resp.Entries) != 1 || res.resp.Entries[0].Key.PartName() != "keep" {
+		t.Fatalf("Range observed %+v, want only [keep]", res.resp.Entries)
+	}
+}
+
 type midScanHookSnapshot struct {
 	RangeSnapshot
 	beforeScan func() error
