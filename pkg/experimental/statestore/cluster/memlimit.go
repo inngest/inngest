@@ -120,7 +120,7 @@ const (
 	//     Idem-only, Queue+KV), NodeOffHeapBudgetRatios redistributes the unused
 	//     shard kinds' off-heap shares proportionally across the active pools up
 	//     to each pool's ceiling so single-role nodes actually use their RAM:
-	//       Queue-only: 45% QueueArena + 5% Finalize + 10% ColdIndex Pebble (60%)
+	//       Queue-only: 45% QueueArena + 5% Finalize + 15% ColdIndex Pebble (65%)
 	//       Run-only:   40% RunArena + 25% RunIndex headroom (65%)
 	//       KV-only:    50% KV Pebble cache under CGO=1 (40% under CGO=0)
 	//       Idem-only:  50% Idem Pebble cache under CGO=1 (40% under CGO=0)
@@ -211,17 +211,19 @@ const (
 	// KV lookups or failing mount validation on high-shard-count nodes.
 	defaultNodeKVCacheBudgetPercent = 8
 
-	// defaultNodeQueueColdIndexCachePercent is the baseline off-heap weight (4%;
-	// scales up to maxNodeQueueColdIndexCachePercent = 10% on dedicated
+	// defaultNodeQueueColdIndexCachePercent is the baseline off-heap weight (5%;
+	// scales up to maxNodeQueueColdIndexCachePercent = 15% on dedicated
 	// Queue-only nodes) for the shared Pebble cache when Queue shards are active
-	// without KV shards. Smaller than defaultNodeKVCacheBudgetPercent because
-	// Queue ColdIndex stores compact scheduling metadata keys rather than KV
-	// values.
-	// Higher: caches more ColdIndex SST blocks in DRAM for faster cold unparks
-	// and range scans, at the cost of shrinking QueueArena or Go heap headroom.
-	// Lower: shifts RAM toward QueueArena, at the cost of more disk reads during
-	// cold-tail promotion and delayed-job unparks.
-	defaultNodeQueueColdIndexCachePercent = 4
+	// without KV shards. Sized at 5% (vs 15% QueueArena) so dedicated Queue-only
+	// nodes allocate 45% QueueArena + 5% Finalize + 15% ColdIndex Pebble = 65%,
+	// keeping 'i' 10-bit prefix Bloom filters resident alongside 's'/'r'/'p'/'q'
+	// index and data blocks so negative cold dedup lookups stay in DRAM instead
+	// of evicting filter blocks to NVMe at multi-billion cold-item scale.
+	// Higher: caches more ColdIndex SST Bloom filter and metadata blocks in DRAM,
+	// at the cost of shrinking QueueArena or Go heap headroom.
+	// Lower: shifts RAM toward QueueArena, at the cost of filter-block evictions
+	// and disk reads on Enqueue cold-dedup checks, promotions, and unparks.
+	defaultNodeQueueColdIndexCachePercent = 5
 
 	// defaultNodeIdemCacheBudgetPercent is the baseline off-heap weight (4% on a
 	// mixed 4-engine node; scales up to maxNodePebbleOnlyCachePercent = 50% on
@@ -245,22 +247,27 @@ const (
 	maxNodeRunArenaBudgetPercent = 40
 
 	// maxNodeQueueArenaBudgetPercent (45%) caps QueueArena on Queue-only nodes so
-	// 45% QueueArena + 5% QueueFinalize + up to 10% ColdIndex Pebble = 60%
-	// off-heap, leaving >= 40% of RAM for Go heap (ReadyHub, FIFO/wheel metadata,
+	// 45% QueueArena + 5% QueueFinalize + up to 15% ColdIndex Pebble = 65%
+	// off-heap, leaving >= 35% of RAM for Go heap (ReadyHub, FIFO/wheel metadata,
 	// slot pointers, replication tail, and WAL staging) and OS overhead.
 	// Higher: keeps more hot queue payloads off-heap, at the cost of squeezing Go
 	// heap used by ReadyHub and high-cardinality key-queue metadata.
 	// Lower: gives Go heap more room, at the cost of earlier cold queue spills.
 	maxNodeQueueArenaBudgetPercent = 45
 
-	// maxNodeQueueColdIndexCachePercent (10%) caps the Pebble ColdIndex cache
-	// share when KV is absent (e.g., 6.4 GiB on 64 GiB), keeping most off-heap
-	// RAM in QueueArena and leaving Go heap headroom.
-	// Higher: larger ColdIndex block cache for cold-heavy backlogs, at the cost
-	// of reducing Go heap headroom on Queue-only nodes.
-	// Lower: leaves more RAM for Go heap, at the cost of more disk reads during
-	// cold-index scans and unparks.
-	maxNodeQueueColdIndexCachePercent = 10
+	// maxNodeQueueColdIndexCachePercent (15%) caps the Pebble ColdIndex cache
+	// share when KV is absent (e.g., 9.6 GiB on 64 GiB, 19.2 GiB on 128 GiB).
+	// Pebble shares one block cache across ColdIndex 'i' prefix Bloom filters
+	// (10 bits/key ≈ 1.25 B/key) and 's'/'r'/'p'/'q' SST data/index blocks; using
+	// the full 65% off-heap budget (45% QueueArena + 5% Finalize + 15% ColdIndex)
+	// keeps billions of cold keys' filter blocks resident in DRAM without
+	// shrinking QueueArena, preventing cold scans from evicting 'i' Bloom filters
+	// and turning negative Enqueue dedup checks into NVMe reads.
+	// Higher: caches even larger cold-item filter sets in DRAM, at the cost of
+	// cutting into QueueArena or Go heap headroom.
+	// Lower: leaves more RAM for Go heap or OS page cache, at the cost of earlier
+	// filter-block evictions and NVMe I/O on cold-heavy Enqueue and unpark paths.
+	maxNodeQueueColdIndexCachePercent = 15
 
 	// maxNodePebbleOnlyCachePercent (50%) caps combined KV/Idem Pebble caches on
 	// Pebble-only nodes (no Run or Queue arenas) when Pebble uses off-heap CGO

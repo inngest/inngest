@@ -740,7 +740,7 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 	require.Equal(t, NodeOffHeapRatios{
 		QueueArenaPercent:    45,
 		QueueFinalizePercent: 5,
-		KVCachePercent:       10,
+		KVCachePercent:       15,
 	}, NodeOffHeapBudgetRatios(false, true, false, false))
 
 	require.Equal(t, NodeOffHeapRatios{
@@ -838,7 +838,7 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		plan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
 			NodeTotalBytes: 64 * GiB,
 			QueueReplicas:  64,
-			KVCacheBytes:   percentOf(64*GiB, 10),
+			KVCacheBytes:   percentOf(64*GiB, 15),
 		})
 		require.NoError(t, err)
 		require.Equal(t, percentOf(64*GiB, 45), plan.NodeQueueArenaBudgetBytes)
@@ -846,11 +846,11 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		require.Zero(t, plan.NodeRunArenaBudgetBytes)
 		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, maxOffHeapReservePercent))
 
-		// Joining Queue-only node reserves full 45% Queue arena + 5% finalize.
+		// Joining Queue-only node reserves full 45% Queue arena + 5% finalize + 15% ColdIndex Pebble.
 		joinPlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
 			NodeTotalBytes:       64 * GiB,
 			QueueReplicas:        1,
-			KVCacheBytes:         percentOf(64*GiB, 10),
+			KVCacheBytes:         percentOf(64*GiB, 15),
 			UnknownReplicaCounts: true,
 		})
 		require.NoError(t, err)
@@ -858,11 +858,11 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
 		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
 		if pebbleUsesOffHeapCGO {
-			wantJoinOffHeap += percentOf(64*GiB, 10)
+			wantJoinOffHeap += percentOf(64*GiB, 15)
 		}
 		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
 		if !pebbleUsesOffHeapCGO {
-			require.GreaterOrEqual(t, joinPlan.GoHeapReservedBytes, percentOf(64*GiB, 10))
+			require.GreaterOrEqual(t, joinPlan.GoHeapReservedBytes, percentOf(64*GiB, 15))
 		}
 	})
 
@@ -931,7 +931,7 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 			QueueReplicas:   32,
 			KVReplicas:      32,
 			KVUsesMemEngine: true,
-			KVCacheBytes:    percentOf(64*GiB, 10),
+			KVCacheBytes:    percentOf(64*GiB, 15),
 		}, true)
 		require.NoError(t, err)
 		require.Equal(t, percentOf(64*GiB, 45), memKVPlan.NodeQueueArenaBudgetBytes)

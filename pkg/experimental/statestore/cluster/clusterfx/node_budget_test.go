@@ -650,7 +650,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 
 	t.Run("dedicated_queue_only_bootstrap_and_joining_on_64GiB", func(t *testing.T) {
 		// Bootstrap 64 GiB Queue-only node with 32 Queue shards:
-		// Queue arena gets 45% (28.8 GiB -> 921 MiB/shard), ColdIndex Pebble gets 10% (6.4 GiB).
+		// Queue arena gets 45% (28.8 GiB -> 921 MiB/shard), ColdIndex Pebble gets 15% (9.6 GiB).
 		bootCfg := Config{
 			NodeID:            "q-boot-1",
 			BindAddr:          "127.0.0.1:0",
@@ -667,7 +667,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, bootCfg.Validate())
 		def := bootCfg.withDefaults()
 		require.NoError(t, def.Validate())
-		require.Equal(t, percentOf(64*GiB, 10), def.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 15), def.Tuning.KVCacheBytes)
 		require.Zero(t, def.Tuning.RunIndexBudgetBytes)
 
 		plan, runIdx, err := def.planNodeMemoryBudget()
@@ -679,7 +679,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.Zero(t, plan.NodeRunArenaBudgetBytes)
 		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, 65))
 
-		// Joining 64 GiB Queue-only node reserves full 45% Queue arena + 5% finalize + 10% ColdIndex Pebble.
+		// Joining 64 GiB Queue-only node reserves full 45% Queue arena + 5% finalize + 15% ColdIndex Pebble.
 		joinCfg := Config{
 			NodeID:      "q-join-1",
 			BindAddr:    "127.0.0.1:0",
@@ -695,7 +695,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, joinCfg.Validate())
 		joinDef := joinCfg.withDefaults()
 		require.NoError(t, joinDef.Validate())
-		require.Equal(t, percentOf(64*GiB, 10), joinDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 15), joinDef.Tuning.KVCacheBytes)
 
 		joinPlan, joinRunIdx, err := joinDef.planNodeMemoryBudget()
 		require.NoError(t, err)
@@ -704,7 +704,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
 		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
 		if cluster.PebbleUsesOffHeapCGO() {
-			wantJoinOffHeap += percentOf(64*GiB, 10)
+			wantJoinOffHeap += percentOf(64*GiB, 15)
 		}
 		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
 		require.LessOrEqual(t, joinPlan.OffHeapReservedBytes+joinPlan.RecommendedGoMemLimit, 64*GiB)
@@ -716,7 +716,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		smallCfg.Admission.NodeMemoryTotalBytes = 4 * GiB
 		require.NoError(t, smallCfg.Validate())
 		smallDef := smallCfg.withDefaults()
-		require.Equal(t, percentOf(4*GiB, 10), smallDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(4*GiB, 15), smallDef.Tuning.KVCacheBytes)
 		smallPlan, _, err := smallDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.LessOrEqual(t, smallPlan.OffHeapReservedBytes, percentOf(4*GiB, 65))
@@ -727,7 +727,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		tinyCfg.Admission.NodeMemoryTotalBytes = 2 * GiB
 		require.NoError(t, tinyCfg.Validate())
 		tinyDef := tinyCfg.withDefaults()
-		require.Equal(t, cluster.DefaultMinKVBlockCacheBytes, tinyDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(2*GiB, 15), tinyDef.Tuning.KVCacheBytes)
 		tinyPlan, _, err := tinyDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.LessOrEqual(t, tinyPlan.OffHeapReservedBytes, percentOf(2*GiB, 65))
@@ -902,7 +902,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, joinExpect.Validate())
 		jeDef := joinExpect.withDefaults()
 		require.NoError(t, jeDef.Validate())
-		require.Equal(t, percentOf(64*GiB, 10), jeDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 15), jeDef.Tuning.KVCacheBytes)
 		jePlan, jeRunIdx, err := jeDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.Zero(t, jeRunIdx)
@@ -928,7 +928,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, noBootPeers.Validate())
 		npDef := noBootPeers.withDefaults()
 		require.NoError(t, npDef.Validate())
-		require.Equal(t, percentOf(64*GiB, 10), npDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 15), npDef.Tuning.KVCacheBytes)
 		npPlan, npRunIdx, err := npDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.Zero(t, npRunIdx)
@@ -979,7 +979,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 	})
 
 	t.Run("kv_mem_engine_and_queue_mem_cold_index_align_budgets", func(t *testing.T) {
-		// Queue + KV with KVUseMemEngine=true -> Queue gets 45% arena and 10% ColdIndex (not 39% / 20%).
+		// Queue + KV with KVUseMemEngine=true -> Queue gets 45% arena and 15% ColdIndex (not 39% / 20%).
 		qMemKV := Config{
 			NodeID:      "q-memkv",
 			BindAddr:    "127.0.0.1:0",
@@ -997,7 +997,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		}
 		require.NoError(t, qMemKV.Validate())
 		qMemKVDef := qMemKV.withDefaults()
-		require.Equal(t, percentOf(64*GiB, 10), qMemKVDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 15), qMemKVDef.Tuning.KVCacheBytes)
 		qMemKVPlan, _, err := qMemKVDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.Equal(t, percentOf(64*GiB, 45), qMemKVPlan.NodeQueueArenaBudgetBytes)

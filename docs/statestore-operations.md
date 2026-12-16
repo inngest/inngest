@@ -122,14 +122,17 @@ Observed steady-state footprints across 5-hour & 2-hour soaks on `i8g.4xlarge` (
    - **Soft watermark = `85%`** (`DefaultRunIndexSoftWatermarkPermille = 850`): above 85%, new client `CreateRecord` calls are shed with `ErrIndexBudgetSoftLimit` while updates, deletes, cold flushes, and WAL replay/replication continue (via overdraft).
    - **Startup safety guard (`ValidateRunIndexBudgetWithInitial`):** Node refuses to boot if `replicasPerNode * initialRunIndexBytes` (`~2.5 MiB/shard` for `65,536` initial runs across 128 sprigs) exceeds the budget or hits `>= 85%`.
    - **Rule of thumb:** `~45–50 bytes/live-run` in `RunIndex` at steady sprig fill (`60–90%`). Size `--run-index-budget-bytes` for at least **`2×` peak active runs × 64 bytes** across all hosted Run replicas (including failover headroom).
-2. **Pebble Shared Cache (`--kv-cache-bytes`, `pkg/experimental/statestore/cluster/kv_shard.go`):**
+2. **Pebble Shared Cache (`--kv-cache-bytes`, `pkg/experimental/statestore/cluster/kv_shard.go` & `memlimit.go`):**
    - Enforced at shard mount:
      ```
      KVCacheBytes >= (kvReplicas * 2 * KVMemTableBytes)
                    + (queueReplicas * 2 * QueueColdIndexMemTableBytes)
                    + 256 MiB (min block cache)
      ```
-   - Default `--kv-cache-bytes = 1 GiB`, `--kv-memtable-bytes = 20 MiB`. On `128 GiB` KV-pool nodes hosting `12–24` KV replicas, set `--kv-cache-bytes=4GiB` (4294967296).
+   - Role-aware auto-defaults (`NodeOffHeapBudgetRatios`):
+     - **Mixed 4-engine node:** `8%` of host RAM (min `1 GiB`, `--kv-memtable-bytes = 20 MiB`).
+     - **Dedicated KV-only node (`--shard-kinds=kv`):** scales up to `50%` of RAM (`CGO=1`) / `40%` (`CGO=0`).
+     - **Dedicated Queue-only node (`--shard-kinds=queue`):** `45%` Queue Arena + `5%` Finalize Pool + **`15%` ColdIndex Pebble cache** (`65%` off-heap total, e.g., `9.6 GiB` on `64 GiB` RAM / `19.2 GiB` on `128 GiB` RAM). Pebble shares one block cache across ColdIndex `'i'` 10-bit prefix Bloom filters (`~1.25 B/key`) and `'s'/'r'/'p'/'q'` SST data/index blocks; `15%` keeps multi-billion cold-item filter sets resident in DRAM without shrinking the Queue Arena, preventing cold scans from evicting `'i'` Bloom filters and turning negative `Enqueue` cold-dedup checks into NVMe reads. If per-node cold backlogs exceed ~4–5B keys and filter-block cache misses appear, raise `--kv-cache-bytes` explicitly or scale out Queue nodes.
 3. **Hot Slab Arena (`--run-arena-bytes`):** Default `512 MiB` per Run shard (4 MiB slabs). With 12 Run shards per host at `RF=3`, worst-case hot slab memory is `6 GiB/host`; pressure flush triggers at `75%` (`--run-high-watermark=0.75`) or `5m` age (`--run-flush-age=300s`).
 4. **Disk Budget:** Keep **>= 30% free NVMe** to leave headroom for: (a) cold block defragmentation (`50%` live threshold, `14d` sleeper threshold at `< 95%`), (b) full snapshot installs during node replacement (`~45–300 GB`), and (c) shared WAL buffering before A1 byte escalation triggers at `max(10% free, 2 GiB)`.
 
@@ -148,7 +151,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `0s`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=0s` and LZ4 enabled; `WALKeepReplayBytes=0`; reclaim every `30s` + on startup (Bug E) |
 | **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `max(10% free, 2 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
-| **KV & Idem** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`>= 1 GiB`) / `20 MiB` / auto (`>= 128 MiB`) | Raise `--kv-cache-bytes` to `4 GiB` on dedicated KV NVMe nodes; per-shard overlay `128 MiB` (pressure wake `64 MiB`), bulk-read cap `64`/shard |
+| **KV, Queue & Idem Caches** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`8%` mixed / `15%` Queue-only / `50%` KV-only) / `20 MiB` / auto (`>= 128 MiB`) | Queue-only nodes auto-size `45%` QueueArena + `5%` Finalize + `15%` ColdIndex Pebble (`9.6 GiB` on `64 GiB` RAM) to keep `'i'` 10-bit Bloom filters resident at billion-item cold scale; override `--kv-cache-bytes` upward for extreme cold backlogs |
 | **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` / `128 MiB/s` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
 | **A3 Pacing** | `catchupPhase3aPaceAfterNoShrink`, `defaultCatchupPaceInterval..max`, `catchupPacingBudgetStalls` | `3` passes (or `16` unpaced / `30s` stall), `2ms..100ms`, `240s` budget | Automatically paces primary writes only when Phase-3a replay fails to close; `10s` expand pace timeout |
 | **Leases & Raft** | `--lease-ttl`, `--max-drift`, `--report-interval`, `TargetVoters`, `VoterDeadAfter`, `VoterReplaceAfter` | `1.5s` / `20ms` / `300ms` / `3` / `10s` / `5m` | Raft `Heartbeat=1s`, `Election=1s`, `LeaderLease=500ms`, `SnapshotThreshold=8192`, auto voter replace **enabled** |
