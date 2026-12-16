@@ -2105,6 +2105,34 @@ func TestApplyBatchCoalescing(t *testing.T) {
 	}
 }
 
+func TestSweepBoundsStagedDeletes(t *testing.T) {
+	clk := newFakeClock(1000)
+	tbl, _, log := newTestTable(t, clk)
+	const count = 75
+	for i := range count {
+		mustSet(t, tbl, kvstore.SetReq{Key: valueKey(t, 1, fmt.Sprintf("exp-%02d", i)), Value: []byte("v"), TTL: time.Second})
+	}
+	mustCommit(t, tbl, log.last())
+	clk.advance(time.Minute)
+	log.stalled = true
+	cursor := SweepStartCursor(0)
+	next, deleted, err := tbl.Sweep(bg, cursor, count)
+	if !errors.Is(err, errLogStalled) || deleted != 0 || !bytes.Equal(next, cursor) || log.last() != count+32 {
+		t.Fatalf("stalled sweep returned %x, %d, %v at LSN %d", next, deleted, err, log.last())
+	}
+	log.truncateTo(count)
+	tbl.Truncate(count)
+	log.stalled = false
+	next, deleted, err = tbl.Sweep(bg, cursor, count)
+	if err != nil || deleted != count || next != nil {
+		t.Fatalf("retried sweep returned %x, %d, %v", next, deleted, err)
+	}
+	mustCommit(t, tbl, log.last())
+	if got := tbl.OverlayBytes(); got != 0 {
+		t.Fatalf("sweep retained %d bytes", got)
+	}
+}
+
 type delayedFinishLog struct {
 	mu          sync.Mutex
 	next        uint64

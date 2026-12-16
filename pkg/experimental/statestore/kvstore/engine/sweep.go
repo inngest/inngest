@@ -9,7 +9,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
 
-const maxSweepFinishWorkers = 32
+const maxSweepDeletes = 32
 
 // SweepStartCursor builds a ScanMeta cursor positioned at a deterministic
 // point across the routing slot and tenant keyspace derived from seed.  A
@@ -50,19 +50,41 @@ type sweepStaged struct {
 // only the primary calls it, from one goroutine.  followers get the delete
 // records from the WAL and never use their own clocks to expire a key.
 func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byte, deleted int, err error) {
+	next = cursor
+	for {
+		var scanned, n int
+		next, scanned, n, err = t.SweepBatch(ctx, next, limit)
+		deleted += n
+		if err != nil {
+			return cursor, deleted, err
+		}
+		limit -= scanned
+		if next == nil || limit <= 0 || scanned == 0 {
+			return next, deleted, nil
+		}
+	}
+}
+
+// SweepBatch stops the scan after 32 expired keys.  the primary can release
+// the engine lock and check for catchup before it stages more deletes.
+func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next []byte, scanned, deleted int, err error) {
 	t.smu.Lock()
 	defer t.smu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return cursor, 0, 0, err
+	}
 	now := t.clock.NowMS()
 	t.sweepKeys = t.sweepKeys[:0]
 	next, err = t.eng.ScanMeta(cursor, limit, func(k kvstore.Key, m kvstore.Meta) bool {
+		scanned++
 		if expired(m.ExpiresAtMS, now) {
 			t.sweepKeys = append(t.sweepKeys, k)
 		}
-		return true
+		return len(t.sweepKeys) < maxSweepDeletes
 	})
 	if err != nil {
-		return cursor, 0, err
+		return cursor, 0, 0, err
 	}
 
 	// every delete is staged before the first commit wait, so the waits
@@ -112,41 +134,29 @@ func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byt
 			err = ferr
 		}
 	default:
-		// Finish staged deletes concurrently up to maxSweepFinishWorkers so
-		// replication/sync waits pipeline instead of serializing per key.
-		workers := min(len(t.sweepStaged), maxSweepFinishWorkers)
 		finishCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-
-		staged := t.sweepStaged
 		var (
-			nextIdx  atomic.Int64
 			delCount atomic.Int64
 			errOnce  sync.Once
 			firstErr error
 			wg       sync.WaitGroup
 		)
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for {
-					i := int(nextIdx.Add(1) - 1)
-					if i >= len(staged) {
-						return
-					}
-					ferr := t.log.Finish(finishCtx, staged[i].s)
-					t.release(staged[i].r)
-					if ferr == nil {
-						delCount.Add(1)
-					} else {
-						errOnce.Do(func() {
-							firstErr = ferr
-							cancel()
-						})
-					}
+		// each staged LSN needs a Finish call even after a sibling fails.
+		// a missing LSN stops replication of later writes.
+		for _, item := range t.sweepStaged {
+			wg.Go(func() {
+				ferr := t.log.Finish(finishCtx, item.s)
+				t.release(item.r)
+				if ferr == nil {
+					delCount.Add(1)
+				} else {
+					errOnce.Do(func() {
+						firstErr = ferr
+						cancel()
+					})
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		deleted += int(delCount.Load())
@@ -156,7 +166,7 @@ func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byt
 	}
 	clear(t.sweepStaged)
 	if err != nil {
-		return cursor, deleted, err
+		return cursor, scanned, deleted, err
 	}
-	return next, deleted, nil
+	return next, scanned, deleted, nil
 }
