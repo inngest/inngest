@@ -14795,7 +14795,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04Beta\x12\x10Get object state\x1a\x94\x03Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02/\x12-/apps/{app_id}/functions/{function_id}/objectB\xfd\a\x92A\xc6\a\x12\x9b\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02/\x12-/apps/{app_id}/functions/{function_id}/objectB\xbd\b\x92A\x86\b\x12\x9b\x01\n" +
 	"\x13Inngest REST API v2\x12}The v2 API delivers a significantly improved developer experience with consistent design patterns and enhanced functionality.2\x052.0.0\x1a\x0fapi.inngest.com\"\x03/v2*\x01\x02ZX\n" +
 	"V\n" +
 	"\n" +
@@ -14813,7 +14813,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\bInsights\x12\x1dQuery event and function dataj9\n" +
 	"\tSandboxes\x12,Create and manage isolated compute sandboxesj0\n" +
 	"\x06Builds\x12&Build images for sandboxes and computej!\n" +
-	"\aDeploys\x12\x16Deploy apps to computej9\n" +
+	"\aDeploys\x12\x16Deploy apps to computej>\n" +
+	"\aCompute\x123Read the logs of compute builds, apps and sandboxesj9\n" +
 	"\vExperiments\x12*Inspect experiment variants and aggregatesj(\n" +
 	"\bSessions\x12\x1cInspect session-grouped runsj)\n" +
 	"\vPartner API\x12\x1aPartner account managementZ1github.com/inngest/inngest/proto/gen/api/v2;apiv2b\x06proto3"
