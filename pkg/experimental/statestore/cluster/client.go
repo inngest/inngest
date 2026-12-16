@@ -300,10 +300,8 @@ func (c *Client) candidateAddrs() []string {
 }
 
 func (c *Client) resolveNodeAddr(tbl *Table, nodeID string) string {
-	if tbl != nil {
-		if n, ok := tbl.Node(nodeID); ok && n.Addr != "" {
-			return n.Addr
-		}
+	if addr := tbl.nodeAddr(nodeID); addr != "" {
+		return addr
 	}
 	return nodeID
 }

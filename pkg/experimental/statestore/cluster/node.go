@@ -3961,10 +3961,8 @@ func (n *Node) resolveNodeAddrCurrent(nodeID string) string {
 }
 
 func (n *Node) resolveNodeAddr(tbl *Table, nodeID string) string {
-	if tbl != nil {
-		if row, ok := tbl.Node(nodeID); ok && row.Addr != "" {
-			return row.Addr
-		}
+	if addr := tbl.nodeAddr(nodeID); addr != "" {
+		return addr
 	}
 	if nodeID == n.cfg.NodeID && n.cfg.Addr != "" {
 		return n.cfg.Addr

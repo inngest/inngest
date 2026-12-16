@@ -623,6 +623,13 @@ func (t *Table) CheckCreateClockSkew(runID ulid.ULID, raftLeaderNowMS int64, max
 	return nil
 }
 
+func (t *Table) nodeAddr(id string) string {
+	if t == nil {
+		return ""
+	}
+	return t.Nodes[id].Addr
+}
+
 // Node returns the NodeRow for id if registered.
 func (t *Table) Node(id string) (NodeRow, bool) {
 	if t == nil {
