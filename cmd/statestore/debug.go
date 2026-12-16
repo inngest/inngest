@@ -149,7 +149,7 @@ func debugTopKCommand() *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:  "kind",
-				Usage: "Filter results to a single shard kind (run, idem, or kv).",
+				Usage: "Filter results to a single shard kind (run, idem, kv, or queue).",
 			},
 			&cli.BoolFlag{
 				Name:  "single-node",
@@ -200,7 +200,7 @@ func debugTenantCommand() *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:  "kind",
-				Usage: "Filter results to a single shard kind (run, idem, or kv).",
+				Usage: "Filter results to a single shard kind (run, idem, kv, or queue).",
 			},
 			&cli.BoolFlag{
 				Name:  "single-node",
@@ -253,7 +253,7 @@ func parseTopKRequestFlags(cmd *cli.Command) (admin.TopKRequest, error) {
 	kind := strings.TrimSpace(cmd.String("kind"))
 	if kind != "" {
 		if _, err := cluster.ParseShardKind(kind); err != nil {
-			return admin.TopKRequest{}, cli.Exit(fmt.Sprintf("invalid --kind %q (valid: run, idem, kv)", kind), 2)
+			return admin.TopKRequest{}, cli.Exit(fmt.Sprintf("invalid --kind %q (valid: run, idem, kv, queue)", kind), 2)
 		}
 	}
 	return admin.TopKRequest{

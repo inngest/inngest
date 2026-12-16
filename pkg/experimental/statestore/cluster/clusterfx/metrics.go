@@ -24,7 +24,7 @@ type queueRearmSample struct {
 	term    uint64
 }
 
-// setupMeter configures the global meter provider for Config.Metrics. It
+// setupMeter configures the global meter provider for ObservabilityConfig.Metrics. It
 // returns nil when metrics are disabled. For MetricsPrometheus, the Prometheus
 // exporter registers with the default registry and should only be initialized
 // once per process.
@@ -67,7 +67,7 @@ func (s *Store) FlushMetrics(ctx context.Context) {
 }
 
 func (s *Store) metricsLoop(ctx context.Context) {
-	interval := s.cfg.MetricsInterval
+	interval := s.cfg.Observability.MetricsInterval
 	if interval <= 0 {
 		interval = defaultMetricsInterval
 	}

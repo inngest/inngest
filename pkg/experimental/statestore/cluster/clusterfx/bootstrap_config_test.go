@@ -147,7 +147,6 @@ func TestValidateRejectsAtInNodeID(t *testing.T) {
 		IdemShardCount:    2,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
 	}
 	require.NoError(t, base.Validate())
 
@@ -211,4 +210,57 @@ func TestValidateStaticPeersRequireRemoteAddr(t *testing.T) {
 	cfg = base(t)
 	cfg.Join = []string{"127.0.0.2:9001"}
 	require.NoError(t, cfg.Validate())
+}
+
+// TestValidateAndBuildRaftPeersSelfRaftAddrFallback checks that Config.Validate
+// allows omitting RaftAddr on this node's own entry in Peers when RaftAddr or
+// RaftAdvertiseAddr is configured on Config, and that buildRaftPeers resolves
+// the self entry to the node's Raft advertise/listen address.
+func TestValidateAndBuildRaftPeersSelfRaftAddrFallback(t *testing.T) {
+	base := func(t *testing.T) Config {
+		return Config{
+			NodeID:            "node-1",
+			BindAddr:          "127.0.0.1:9001",
+			RaftAddr:          "127.0.0.1:9002",
+			HTTPAddr:          "127.0.0.1:8080",
+			DataDir:           t.TempDir(),
+			ShardCount:        4,
+			IdemShardCount:    2,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Peers: []PeerConfig{
+				{ID: "node-1", RaftAddr: "", Addr: "", Voter: true},
+				{ID: "node-2", RaftAddr: "127.0.0.2:9002", Addr: "127.0.0.2:9001", Voter: true},
+			},
+		}
+	}
+
+	// Self entry with empty RaftAddr is valid when Config.RaftAddr is set, and
+	// buildRaftPeers falls back to Config.RaftAddr.
+	cfg := base(t)
+	require.NoError(t, cfg.Validate())
+	peers := (&Store{cfg: cfg}).buildRaftPeers("127.0.0.1:9001")
+	require.Len(t, peers, 2)
+	require.Equal(t, "127.0.0.1:9002", peers[0].RaftAddr)
+	require.Equal(t, "127.0.0.1:9001", peers[0].Addr)
+
+	// When RaftAdvertiseAddr is set, buildRaftPeers prefers RaftAdvertiseAddr.
+	cfg = base(t)
+	cfg.RaftAdvertiseAddr = "10.0.0.1:9002"
+	require.NoError(t, cfg.Validate())
+	peers = (&Store{cfg: cfg}).buildRaftPeers("10.0.0.1:9001")
+	require.Equal(t, "10.0.0.1:9002", peers[0].RaftAddr)
+
+	// Remote peer with empty RaftAddr is still rejected.
+	cfg = base(t)
+	cfg.Peers[1].RaftAddr = ""
+	require.ErrorContains(t, cfg.Validate(), "Peers[1].RaftAddr")
+
+	// Self peer with empty RaftAddr is rejected when neither RaftAddr nor
+	// RaftAdvertiseAddr is set.
+	cfg = base(t)
+	cfg.RaftAddr = ""
+	cfg.RaftAdvertiseAddr = ""
+	cfg.Seeds = []string{"127.0.0.2:9001"}
+	require.ErrorContains(t, cfg.Validate(), "Peers[0].RaftAddr")
 }

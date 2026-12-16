@@ -47,15 +47,15 @@ func TestConfigValidateAdversarialMatrix(t *testing.T) {
 		cfg.ShardCount = 0
 		cfg.IdemShardCount = 0
 		cfg.KVShardCount = 2
-		cfg.KVUseMemEngine = true
-		cfg.RunIndexBudgetBytes = 1 // tiny budget must be ignored for KV-only nodes
+		cfg.Tuning.KVUseMemEngine = true
+		cfg.Tuning.RunIndexBudgetBytes = 1 // tiny budget must be ignored for KV-only nodes
 		require.NoError(t, cfg.Validate())
 	})
 
 	t.Run("engine_opts_cannot_bypass_run_index_budget", func(t *testing.T) {
 		cfg := base()
-		cfg.RunIndexBudgetBytes = 64 << 10
-		cfg.EngineOpts = []engine.Option{engine.WithMaxRuns(16384), engine.WithNumSprigs(1)}
+		cfg.Tuning.RunIndexBudgetBytes = 64 << 10
+		cfg.Tuning.EngineOpts = []engine.Option{engine.WithMaxRuns(16384), engine.WithNumSprigs(1)}
 		err := cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "run index budget")
@@ -63,19 +63,19 @@ func TestConfigValidateAdversarialMatrix(t *testing.T) {
 
 	t.Run("upper_bounds_enforced_when_budget_is_zero", func(t *testing.T) {
 		cfg := base()
-		cfg.RunMaxRuns = math.MaxInt
+		cfg.Tuning.RunMaxRuns = math.MaxInt
 		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
 
 		cfg = base()
-		cfg.RunIndexSprigs = math.MaxInt
+		cfg.Tuning.RunIndexSprigs = math.MaxInt
 		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
 
 		cfg = base()
-		cfg.RunArenaBytes = int(engine.MaxArenaBytes + engine.SlabSize)
+		cfg.Tuning.RunArenaBytes = int(engine.MaxArenaBytes + engine.SlabSize)
 		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
 
 		cfg = base()
-		cfg.EngineOpts = []engine.Option{engine.WithArenaBytes(int(engine.MaxArenaBytes + engine.SlabSize))}
+		cfg.Tuning.EngineOpts = []engine.Option{engine.WithArenaBytes(int(engine.MaxArenaBytes + engine.SlabSize))}
 		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
 	})
 }

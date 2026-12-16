@@ -112,21 +112,66 @@ func nodeConfigWithSecurity(t *testing.T, args ...string) (clusterfx.Config, int
 
 func TestSecurityFlagsAuthTokenAndTLS(t *testing.T) {
 	t.Setenv(authTokenEnv, "")
+	t.Setenv(debugAuthTokenEnv, "")
 	dir := t.TempDir()
 	certFile, keyFile, caFile := writeTestPKI(t, dir, "statestore.internal")
 
 	// Defaults: no auth token and no TLS.
 	cfg, code := nodeConfigWithSecurity(t)
 	require.Zero(t, code)
-	require.Empty(t, cfg.AuthToken)
-	require.Nil(t, cfg.ServerTLS)
-	require.Nil(t, cfg.ClientTLS)
+	require.Empty(t, cfg.Security.AuthToken)
+	require.Empty(t, cfg.Security.AcceptedAuthTokens)
+	require.Empty(t, cfg.Security.DebugAuthToken)
+	require.Nil(t, cfg.Security.ServerTLS)
+	require.Nil(t, cfg.Security.ClientTLS)
 
 	// Auth token loaded from file with trailing newline stripped.
 	tokFile := writeSecFile(t, dir, "token", []byte("cluster-secret-token\r\n"))
 	cfg, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile)
 	require.Zero(t, code)
-	require.Equal(t, "cluster-secret-token", cfg.AuthToken)
+	require.Equal(t, "cluster-secret-token", cfg.Security.AuthToken)
+
+	// Accepted auth tokens loaded from file (one per line, blank lines skipped).
+	acceptedFile := writeSecFile(t, dir, "accepted-tokens", []byte("old-1\r\n\nold-2\n"))
+	cfg, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens-file", acceptedFile)
+	require.Zero(t, code)
+	require.Equal(t, []string{"old-1", "old-2"}, cfg.Security.AcceptedAuthTokens)
+
+	// Accepted auth tokens loaded inline (comma and newline separated).
+	cfg, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens", "old-a, old-b\nold-c")
+	require.Zero(t, code)
+	require.Equal(t, []string{"old-a", "old-b", "old-c"}, cfg.Security.AcceptedAuthTokens)
+
+	// Conflicting --accepted-auth-tokens and --accepted-auth-tokens-file is rejected.
+	_, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens", "old-a", "--accepted-auth-tokens-file", acceptedFile)
+	require.Equal(t, 2, code)
+
+	// Accepted auth tokens without primary AuthToken is rejected.
+	_, code = nodeConfigWithSecurity(t, "--accepted-auth-tokens-file", acceptedFile)
+	require.Equal(t, 2, code)
+
+	// Missing accepted-auth-tokens-file is rejected.
+	_, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens-file", filepath.Join(dir, "missing-accepted"))
+	require.Equal(t, 2, code)
+
+	// Debug auth token loaded from file.
+	debugTokFile := writeSecFile(t, dir, "debug-token", []byte("dedicated-debug-secret\r\n"))
+	cfg, code = nodeConfigWithSecurity(t, "--debug-auth-token-file", debugTokFile)
+	require.Zero(t, code)
+	require.Equal(t, "dedicated-debug-secret", cfg.Security.DebugAuthToken)
+
+	// Reusing cluster AuthToken or an AcceptedAuthTokens entry as DebugAuthToken is rejected.
+	_, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--debug-auth-token-file", tokFile)
+	require.Equal(t, 2, code)
+	rotatedTokFile := writeSecFile(t, dir, "rotated-debug-token", []byte("old-1\n"))
+	_, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens-file", acceptedFile, "--debug-auth-token-file", rotatedTokFile)
+	require.Equal(t, 2, code)
+
+	// Empty or missing debug auth token file rejected.
+	_, code = nodeConfigWithSecurity(t, "--debug-auth-token-file", writeSecFile(t, dir, "empty-debug", []byte("\n")))
+	require.Equal(t, 2, code)
+	_, code = nodeConfigWithSecurity(t, "--debug-auth-token-file", filepath.Join(dir, "missing-debug"))
+	require.Equal(t, 2, code)
 
 	// Empty or missing auth token file rejected.
 	_, code = nodeConfigWithSecurity(t, "--auth-token-file", writeSecFile(t, dir, "empty-tok", []byte("\n")))
@@ -143,16 +188,16 @@ func TestSecurityFlagsAuthTokenAndTLS(t *testing.T) {
 	}
 	cfg, code = nodeConfigWithSecurity(t, tlsArgs...)
 	require.Zero(t, code)
-	require.NotNil(t, cfg.ServerTLS)
-	require.NotNil(t, cfg.ClientTLS)
-	require.Equal(t, tls.NoClientCert, cfg.ServerTLS.ClientAuth)
-	require.Nil(t, cfg.ClientTLS.GetClientCertificate)
+	require.NotNil(t, cfg.Security.ServerTLS)
+	require.NotNil(t, cfg.Security.ClientTLS)
+	require.Equal(t, tls.NoClientCert, cfg.Security.ServerTLS.ClientAuth)
+	require.Nil(t, cfg.Security.ClientTLS.GetClientCertificate)
 
 	// Mutual TLS requires client certs on server and presents them on client.
 	cfg, code = nodeConfigWithSecurity(t, append(tlsArgs, "--tls-mtls")...)
 	require.Zero(t, code)
-	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.ServerTLS.ClientAuth)
-	require.NotNil(t, cfg.ClientTLS.GetClientCertificate)
+	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.Security.ServerTLS.ClientAuth)
+	require.NotNil(t, cfg.Security.ClientTLS.GetClientCertificate)
 
 	// Incomplete or invalid TLS flag combinations are rejected with exit code 2.
 	_, code = nodeConfigWithSecurity(t, "--tls-cert", certFile, "--tls-key", keyFile, "--tls-server-name", "statestore.internal")
@@ -171,21 +216,56 @@ func TestSecurityFlagsAuthTokenAndTLS(t *testing.T) {
 	_, code = nodeConfigWithSecurity(t, "--tls-cert", certFile, "--tls-key", keyFile, "--tls-ca", badCA, "--tls-server-name", "statestore.internal")
 	require.Equal(t, 2, code, "invalid CA bundle")
 
-	// Environment variable overrides work for auth token and TLS paths.
+	// Environment variable overrides work for auth token, debug auth token, and TLS paths.
 	t.Setenv(authTokenEnv, "env-secret-token")
+	t.Setenv(debugAuthTokenEnv, "env-debug-secret")
 	t.Setenv(envPrefix+"TLS_CERT", certFile)
 	t.Setenv(envPrefix+"TLS_KEY", keyFile)
 	t.Setenv(envPrefix+"TLS_CA", caFile)
 	t.Setenv(envPrefix+"TLS_SERVER_NAME", "statestore.internal")
 	cfg, code = nodeConfigWithSecurity(t)
 	require.Zero(t, code)
-	require.Equal(t, "env-secret-token", cfg.AuthToken)
-	require.NotNil(t, cfg.ServerTLS)
-	require.NotNil(t, cfg.ClientTLS)
+	require.Equal(t, "env-secret-token", cfg.Security.AuthToken)
+	require.Equal(t, "env-debug-secret", cfg.Security.DebugAuthToken)
+	require.NotNil(t, cfg.Security.ServerTLS)
+	require.NotNil(t, cfg.Security.ClientTLS)
 
 	// Specifying both --auth-token-file and STATE_STORE_AUTH_TOKEN is rejected.
 	_, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile)
 	require.Equal(t, 2, code)
+
+	// Specifying both --debug-auth-token-file and STATE_STORE_DEBUG_AUTH_TOKEN is rejected.
+	_, code = nodeConfigWithSecurity(t, "--debug-auth-token-file", debugTokFile)
+	require.Equal(t, 2, code)
+
+	// Reusing STATE_STORE_AUTH_TOKEN as STATE_STORE_DEBUG_AUTH_TOKEN is rejected.
+	t.Setenv(debugAuthTokenEnv, "env-secret-token")
+	_, code = nodeConfigWithSecurity(t)
+	require.Equal(t, 2, code)
+}
+
+func TestAcceptedAuthTokensFileWhitespace(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	t.Setenv(debugAuthTokenEnv, "")
+	dir := t.TempDir()
+	tokFile := writeSecFile(t, dir, "token", []byte("primary-secret\n"))
+
+	// Whitespace-only lines are ignored and surrounding whitespace on token lines is trimmed.
+	acceptedFile := writeSecFile(t, dir, "accepted-ws", []byte("   \n\t\r\n  old-1  \r\n\t old-2\t\n   \t  \n"))
+	cfg, code := nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens-file", acceptedFile)
+	require.Zero(t, code)
+	require.Equal(t, []string{"old-1", "old-2"}, cfg.Security.AcceptedAuthTokens)
+
+	// A file containing only blank/whitespace lines produces no accepted tokens.
+	onlyWSFile := writeSecFile(t, dir, "accepted-only-ws", []byte("   \n\t\r\n  \n"))
+	cfg, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens-file", onlyWSFile)
+	require.Zero(t, code)
+	require.Empty(t, cfg.Security.AcceptedAuthTokens)
+
+	// Inline tokens trim spaces, tabs, and CRs consistently and ignore whitespace-only entries.
+	cfg, code = nodeConfigWithSecurity(t, "--auth-token-file", tokFile, "--accepted-auth-tokens", " ,  old-a \r\n \t , old-b\r\n")
+	require.Zero(t, code)
+	require.Equal(t, []string{"old-a", "old-b"}, cfg.Security.AcceptedAuthTokens)
 }
 
 func TestSecurityMTLSHandshakeOverTransport(t *testing.T) {
@@ -203,7 +283,7 @@ func TestSecurityMTLSHandshakeOverTransport(t *testing.T) {
 	require.Zero(t, code)
 
 	serverTr := tcp.New(tcp.Config{
-		ServerTLSConfig: cfg.ServerTLS,
+		ServerTLSConfig: cfg.Security.ServerTLS,
 		AuthToken:       "mtls-token",
 	})
 	t.Cleanup(func() { _ = serverTr.Close() })
@@ -218,7 +298,7 @@ func TestSecurityMTLSHandshakeOverTransport(t *testing.T) {
 
 	// Valid mTLS client with matching auth token succeeds.
 	okClient := tcp.New(tcp.Config{
-		ClientTLSConfig: cfg.ClientTLS,
+		ClientTLSConfig: cfg.Security.ClientTLS,
 		AuthToken:       "mtls-token",
 	})
 	t.Cleanup(func() { _ = okClient.Close() })
@@ -342,10 +422,10 @@ func TestCLITLSAlwaysEnforcesRaftMTLS(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, 0, code)
-	require.NotNil(t, cfg.ServerTLS)
-	require.Equal(t, tls.NoClientCert, cfg.ServerTLS.ClientAuth, "RPC TLS should follow --tls-mtls=false")
-	require.NotNil(t, cfg.RaftServerTLS)
-	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.RaftServerTLS.ClientAuth, "Raft must always require mTLS")
-	require.NotNil(t, cfg.RaftClientTLS)
-	require.NotNil(t, cfg.RaftClientTLS.GetClientCertificate, "Raft client must always present a client cert")
+	require.NotNil(t, cfg.Security.ServerTLS)
+	require.Equal(t, tls.NoClientCert, cfg.Security.ServerTLS.ClientAuth, "RPC TLS should follow --tls-mtls=false")
+	require.NotNil(t, cfg.Security.RaftServerTLS)
+	require.Equal(t, tls.RequireAndVerifyClientCert, cfg.Security.RaftServerTLS.ClientAuth, "Raft must always require mTLS")
+	require.NotNil(t, cfg.Security.RaftClientTLS)
+	require.NotNil(t, cfg.Security.RaftClientTLS.GetClientCertificate, "Raft client must always present a client cert")
 }

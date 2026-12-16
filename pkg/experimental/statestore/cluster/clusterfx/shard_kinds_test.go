@@ -20,7 +20,6 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
 		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue),
 	}
 	require.NoError(t, cfg.Validate())
@@ -37,23 +36,23 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.KVShardCount = 1
 	require.NoError(t, cfg.Validate())
 
-	cfg.KVCacheBytes = 128 << 20
+	cfg.Tuning.KVCacheBytes = 128 << 20
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
 	// Auto-sized KVCacheBytes == 0 covers 24 replicas (1216 MiB), whereas an
 	// explicit 1 GiB cache is rejected (24*2*20 MiB + 256 MiB = 1216 MiB > 1 GiB).
-	cfg.KVCacheBytes = 0
+	cfg.Tuning.KVCacheBytes = 0
 	cfg.KVShardCount = 24
 	require.NoError(t, cfg.Validate())
-	require.Equal(t, int64(1216<<20), cfg.withDefaults().KVCacheBytes)
+	require.Equal(t, int64(1216<<20), cfg.withDefaults().Tuning.KVCacheBytes)
 
-	cfg.KVCacheBytes = cluster.DefaultKVCacheBytes
+	cfg.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
-	cfg.KVCacheBytes = 2 << 30
+	cfg.Tuning.KVCacheBytes = 2 << 30
 	require.NoError(t, cfg.Validate())
 
-	cfg.KVCacheBytes = cluster.DefaultKVCacheBytes
+	cfg.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
 	cfg.BootstrapExpect = 3
 	cfg.Join = []string{"127.0.0.1:9001"}
 	cfg.ReplicationFactor = 2
@@ -72,18 +71,18 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.BootstrapExpect = 0
 	cfg.Join = nil
 	cfg.ReplicationFactor = 1
-	cfg.KVUseMemEngine = true
+	cfg.Tuning.KVUseMemEngine = true
 	require.NoError(t, cfg.Validate())
 
-	cfg.KVUseMemEngine = false
-	cfg.KVCacheBytes = -1
+	cfg.Tuning.KVUseMemEngine = false
+	cfg.Tuning.KVCacheBytes = -1
 	require.ErrorContains(t, cfg.Validate(), "KVCacheBytes")
 
-	cfg.KVCacheBytes = 0
-	cfg.KVMemTableBytes = -1
+	cfg.Tuning.KVCacheBytes = 0
+	cfg.Tuning.KVMemTableBytes = -1
 	require.ErrorContains(t, cfg.Validate(), "KVMemTableBytes")
 
-	cfg.KVMemTableBytes = 0
+	cfg.Tuning.KVMemTableBytes = 0
 	cfg.KVShardCount = 0
 	cfg.NoBootstrap = true
 	require.NoError(t, cfg.Validate())
@@ -152,13 +151,16 @@ func TestShardKindsReachTheNodeRow(t *testing.T) {
 		IdemShardCount:    2,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		Metrics:           MetricsNone,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Observability: ObservabilityConfig{
+			Metrics: MetricsNone,
+		},
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 	s, err := New(cfg)
 	require.NoError(t, err)

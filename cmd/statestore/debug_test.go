@@ -50,28 +50,35 @@ func smallEngineOptsForCLI() []engine.Option {
 func startTestStoreForCLI(t *testing.T, authToken string) (*clusterfx.Store, string, uint32) {
 	t.Helper()
 	cfg := clusterfx.Config{
-		NodeID:               "cli-debug-node-1",
-		AZ:                   "az-a",
-		BindAddr:             "127.0.0.1:0",
-		RaftAddr:             reserveLocalTCPAddr(t),
-		HTTPAddr:             "",
-		DataDir:              t.TempDir(),
-		ShardCount:           1,
-		IdemShardCount:       1,
-		KVShardCount:         1,
-		KVUseMemEngine:       true,
-		ReplicationFactor:    1,
-		KeyTTL:               24 * time.Hour,
-		ClaimTTL:             24 * time.Hour,
-		DisableDiskAdmission: true,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		Metrics:           clusterfx.MetricsNone,
-		AuthToken:         authToken,
-		TopKSampleRate:    1,
-		EngineOpts:        smallEngineOptsForCLI(),
-		TuneRaft:          fastRaftForCLI,
-		Logger:            logger.VoidLogger(),
+		NodeID:            "cli-debug-node-1",
+		AZ:                "az-a",
+		BindAddr:          "127.0.0.1:0",
+		RaftAddr:          reserveLocalTCPAddr(t),
+		HTTPAddr:          "",
+		DataDir:           t.TempDir(),
+		ShardCount:        1,
+		IdemShardCount:    1,
+		KVShardCount:      1,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		Security: clusterfx.SecurityConfig{
+			AuthToken: authToken,
+		},
+		Observability: clusterfx.ObservabilityConfig{
+			Metrics:        clusterfx.MetricsNone,
+			TopKSampleRate: 1,
+		},
+		Admission: clusterfx.AdmissionConfig{
+			DisableDiskAdmission: true,
+		},
+		Tuning: clusterfx.TuningConfig{
+			KVUseMemEngine: true,
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     smallEngineOptsForCLI(),
+			TuneRaft:       fastRaftForCLI,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := clusterfx.New(cfg)

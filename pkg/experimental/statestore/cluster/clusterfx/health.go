@@ -2,6 +2,7 @@ package clusterfx
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -29,21 +31,47 @@ const (
 	statusNotReady  = "not_ready"
 )
 
+type replicaHealth interface {
+	IsOpen() bool
+	NeedsCatchup() bool
+	UnhealthyError() error
+	ApplyStalled() bool
+}
+
+func (s *Store) replicaHealth(shardID uint32) replicaHealth {
+	if s.replicaHealthFn != nil {
+		return s.replicaHealthFn(shardID)
+	}
+	node := s.nodePtr.Load()
+	if node == nil {
+		return nil
+	}
+	rep := node.Replica(shardID)
+	if rep == nil {
+		return nil
+	}
+	return rep
+}
+
 // HealthStatus is the JSON response payload served by /health and /ready.
 type HealthStatus struct {
-	Status         string `json:"status"`
-	NodeID         string `json:"node_id"`
-	Reason         string `json:"reason,omitempty"`
-	Started        bool   `json:"started"`
-	Draining       bool   `json:"draining,omitempty"`
-	Closed         bool   `json:"closed,omitempty"`
-	IsLeader       bool   `json:"is_leader,omitempty"`
-	LeaderAddr     string `json:"leader_addr,omitempty"`
-	TableVersion   uint64 `json:"table_version"`
-	TotalShards    int    `json:"total_shards"`
-	AssignedShards int    `json:"assigned_shards"`
-	MountedShards  int    `json:"mounted_shards"`
-	OpenPrimaries  int    `json:"open_primaries"`
+	Status             string `json:"status"`
+	NodeID             string `json:"node_id"`
+	Reason             string `json:"reason,omitempty"`
+	Started            bool   `json:"started"`
+	Draining           bool   `json:"draining,omitempty"`
+	Closed             bool   `json:"closed,omitempty"`
+	IsLeader           bool   `json:"is_leader,omitempty"`
+	LeaderAddr         string `json:"leader_addr,omitempty"`
+	TableVersion       uint64 `json:"table_version"`
+	TotalShards        int    `json:"total_shards"`
+	AssignedShards     int    `json:"assigned_shards"`
+	MountedShards      int    `json:"mounted_shards"`
+	OpenPrimaries      int    `json:"open_primaries"`
+	WALHalted          bool   `json:"wal_halted,omitempty"`
+	DiskFull           bool   `json:"disk_full,omitempty"`
+	UnhealthyShards    int    `json:"unhealthy_shards,omitempty"`
+	ApplyStalledShards int    `json:"apply_stalled_shards,omitempty"`
 	// MissingSeeds names each Join seed or seed address that did not answer
 	// in the last Raft discovery round.  it is empty once the node is in a
 	// Raft cluster.
@@ -139,19 +167,27 @@ func (s *Store) HealthStatus() HealthStatus {
 		st.Reason = "node was removed from cluster"
 		return st
 	}
+	if st.WALHalted {
+		st.Status = statusUnhealthy
+		st.Reason = "shared WAL is halted"
+		return st
+	}
 	st.Status = statusOK
 	return st
 }
 
 // ReadyStatus computes the current readiness status of the node: it must be
-// started, not draining or closed, have a non-empty routing table with a known
-// coordinator leader, be registered in the table, and have all assigned shards
-// mounted with local primaries open.
+// started, not draining or closed, have a healthy WAL and disk headroom, have a
+// non-empty routing table with a known coordinator leader, be registered in the
+// table, and have all assigned shards mounted, healthy, not apply-stalled, and
+// open/in-sync.
 func (s *Store) ReadyStatus() HealthStatus {
 	st := s.baseStatus()
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		st.MissingSeeds = rc.MissingSeeds()
 	}
+	node := s.nodePtr.Load()
+	coord := s.currentCoord()
 	switch {
 	case s.closed.Load():
 		st.Status = statusNotReady
@@ -161,13 +197,21 @@ func (s *Store) ReadyStatus() HealthStatus {
 		st.Status = statusNotReady
 		st.Reason = "node is draining"
 		return st
-	case !st.Started || s.node == nil || s.coord == nil:
+	case !st.Started || node == nil || coord == nil:
 		st.Status = statusNotReady
 		st.Reason = "node is not started"
 		return st
+	case st.WALHalted:
+		st.Status = statusNotReady
+		st.Reason = "shared WAL is halted"
+		return st
+	case st.DiskFull:
+		st.Status = statusNotReady
+		st.Reason = "node disk headroom exhausted"
+		return st
 	}
 
-	tbl := s.coord.Table()
+	tbl := coord.Table()
 	if tbl == nil || tbl.Version == 0 || len(tbl.Shards) == 0 {
 		st.Status = statusNotReady
 		st.Reason = "routing table not initialized"
@@ -201,10 +245,20 @@ func (s *Store) ReadyStatus() HealthStatus {
 
 	assigned := tbl.ShardsForNode(s.cfg.NodeID)
 	for _, sr := range assigned {
-		rep := s.node.Replica(sr.ShardID)
+		rep := s.replicaHealth(sr.ShardID)
 		if rep == nil {
 			st.Status = statusNotReady
 			st.Reason = "assigned shards not yet mounted"
+			return st
+		}
+		if err := rep.UnhealthyError(); err != nil {
+			st.Status = statusNotReady
+			st.Reason = fmt.Sprintf("assigned shard %d is unhealthy: %v", sr.ShardID, err)
+			return st
+		}
+		if rep.ApplyStalled() {
+			st.Status = statusNotReady
+			st.Reason = fmt.Sprintf("assigned shard %d apply is stalled", sr.ShardID)
 			return st
 		}
 		if sr.Primary == s.cfg.NodeID {
@@ -231,13 +285,19 @@ func (s *Store) baseStatus() HealthStatus {
 		Draining: s.draining.Load(),
 		Closed:   s.closed.Load(),
 	}
-	if !st.Started || s.coord == nil {
+	node := s.nodePtr.Load()
+	if node != nil {
+		st.WALHalted = node.WALHalted()
+		st.DiskFull = node.DiskFull()
+	}
+	coord := s.currentCoord()
+	if !st.Started || coord == nil {
 		return st
 	}
-	st.IsLeader = s.coord.IsLeader()
-	st.LeaderAddr = s.coord.LeaderAddr()
+	st.IsLeader = coord.IsLeader()
+	st.LeaderAddr = coord.LeaderAddr()
 
-	tbl := s.coord.Table()
+	tbl := coord.Table()
 	if tbl == nil {
 		return st
 	}
@@ -246,17 +306,23 @@ func (s *Store) baseStatus() HealthStatus {
 
 	assigned := tbl.ShardsForNode(s.cfg.NodeID)
 	st.AssignedShards = len(assigned)
-	if s.node == nil {
+	if node == nil && s.replicaHealthFn == nil {
 		return st
 	}
 	for _, sr := range assigned {
-		rep := s.node.Replica(sr.ShardID)
+		rep := s.replicaHealth(sr.ShardID)
 		if rep == nil {
 			continue
 		}
 		st.MountedShards++
 		if sr.Primary == s.cfg.NodeID && rep.IsOpen() {
 			st.OpenPrimaries++
+		}
+		if rep.UnhealthyError() != nil {
+			st.UnhealthyShards++
+		}
+		if rep.ApplyStalled() {
+			st.ApplyStalledShards++
 		}
 	}
 	return st
@@ -282,37 +348,79 @@ func (s *Store) Handler() http.Handler {
 		}
 		writeJSON(w, code, st)
 	})
-	authDigests := clusternet.PasswordDigests(s.cfg.AuthToken, s.cfg.AcceptedAuthTokens)
-	if !s.cfg.DisableDebugHTTP {
-		mux.HandleFunc("/debug/status", requireDebugAuth(authDigests, debugGET(s.handleDebugStatus)))
-		mux.HandleFunc("/debug/raft", requireDebugAuth(authDigests, debugGET(s.handleDebugRaft)))
-		mux.HandleFunc("/debug/reports", requireDebugAuth(authDigests, debugGET(s.handleDebugReports)))
-		mux.HandleFunc("/debug/shards", requireDebugAuth(authDigests, debugGET(s.handleDebugShards)))
-		mux.HandleFunc("/debug/shard", requireDebugAuth(authDigests, debugGET(s.handleDebugShard)))
-		mux.HandleFunc("/debug/table", requireDebugAuth(authDigests, debugGET(s.handleDebugTable)))
-		mux.HandleFunc("/debug/topk", requireDebugAuth(authDigests, debugGET(s.handleDebugTopK)))
-		mux.HandleFunc("/debug/tenant", requireDebugAuth(authDigests, debugGET(s.handleDebugTenant)))
+	clusterDigests := clusternet.PasswordDigests(s.cfg.Security.AuthToken, s.cfg.Security.AcceptedAuthTokens)
+	debugDigests := clusternet.PasswordDigests(s.cfg.Security.DebugAuthToken, nil)
+	if !s.cfg.Observability.DisableDebugHTTP {
+		mux.HandleFunc("/debug/status", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugStatus)))
+		mux.HandleFunc("/debug/raft", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugRaft)))
+		mux.HandleFunc("/debug/reports", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugReports)))
+		mux.HandleFunc("/debug/shards", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugShards)))
+		mux.HandleFunc("/debug/shard", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugShard)))
+		mux.HandleFunc("/debug/table", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugTable)))
+		mux.HandleFunc("/debug/topk", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugTopK)))
+		mux.HandleFunc("/debug/tenant", requireDebugAccess(clusterDigests, debugDigests, debugGET(s.handleDebugTenant)))
 	}
-	if s.cfg.Metrics == MetricsPrometheus {
+	if s.cfg.Observability.Metrics == MetricsPrometheus {
 		mux.Handle("GET /metrics", metricsHandler(prometheus.DefaultGatherer))
 	}
-	if s.cfg.Pprof {
-		mux.HandleFunc("GET /debug/pprof/", requireDebugAuth(authDigests, pprof.Index))
-		mux.HandleFunc("GET /debug/pprof/cmdline", requireDebugAuth(authDigests, pprof.Cmdline))
-		mux.HandleFunc("GET /debug/pprof/profile", requireDebugAuth(authDigests, pprof.Profile))
-		mux.HandleFunc("GET /debug/pprof/symbol", requireDebugAuth(authDigests, pprof.Symbol))
-		mux.HandleFunc("GET /debug/pprof/trace", requireDebugAuth(authDigests, pprof.Trace))
+	if s.cfg.Observability.Pprof {
+		mux.HandleFunc("GET /debug/pprof/", requireDebugAccess(clusterDigests, debugDigests, pprof.Index))
+		mux.HandleFunc("GET /debug/pprof/cmdline", requireDebugAccess(clusterDigests, debugDigests, pprof.Cmdline))
+		mux.HandleFunc("GET /debug/pprof/profile", requireDebugAccess(clusterDigests, debugDigests, pprof.Profile))
+		mux.HandleFunc("GET /debug/pprof/symbol", requireDebugAccess(clusterDigests, debugDigests, pprof.Symbol))
+		mux.HandleFunc("GET /debug/pprof/trace", requireDebugAccess(clusterDigests, debugDigests, pprof.Trace))
 	}
 	return mux
 }
 
-func requireDebugAuth(digests [][sha256.Size]byte, next http.HandlerFunc) http.HandlerFunc {
-	if len(digests) == 0 {
+// requireDebugAccess guards /debug/* and /debug/pprof/* endpoints.
+// Cluster AuthToken / AcceptedAuthTokens are never accepted over plain HTTP
+// (r.TLS == nil) to avoid transmitting the cluster RPC secret in cleartext.
+// When cluster auth is enabled without a dedicated DebugAuthToken, plain-HTTP
+// /debug/* fails closed (403 Forbidden) on all addresses including loopback.
+func requireDebugAccess(clusterDigests, debugDigests [][sha256.Size]byte, next http.HandlerFunc) http.HandlerFunc {
+	if len(clusterDigests) == 0 && len(debugDigests) == 0 {
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			digests := debugDigests
+			if len(digests) == 0 {
+				digests = clusterDigests
+			}
+			token, ok := extractDebugAuthToken(r)
+			if !ok || !clusternet.MatchSecretDigest([]byte(token), digests) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeJSON(w, http.StatusUnauthorized, debugErrorResponse{
+					Error: "unauthorized",
+				})
+				return
+			}
+			next(w, r)
+			return
+		}
+
+		// Plain HTTP without a dedicated DebugAuthToken fails closed whenever
+		// cluster auth is enabled so /debug/* cannot be reached unauthenticated
+		// via loopback sidecars/proxies and the cluster secret is never checked
+		// over cleartext HTTP.
+		if len(debugDigests) == 0 {
+			writeJSON(w, http.StatusForbidden, debugErrorResponse{
+				Error: "/debug/* is disabled over plain HTTP when cluster auth is enabled without DebugAuthToken; use 'inngest statestore debug' over TLS RPC, configure --debug-auth-token-file / DebugAuthToken for loopback HTTP, or configure HTTPServerTLS",
+			})
+			return
+		}
+
+		// Plain HTTP with DebugAuthToken is restricted to loopback and requires
+		// the dedicated debug token (never accepting cluster auth tokens).
+		if !clusternet.IsLoopbackAddr(r.RemoteAddr) {
+			writeJSON(w, http.StatusForbidden, debugErrorResponse{
+				Error: "/debug/* over plain HTTP is loopback-only when debug auth is enabled; use 'inngest statestore debug' over TLS RPC, call from loopback with --debug-auth-token-file / DebugAuthToken, or configure HTTPServerTLS",
+			})
+			return
+		}
 		token, ok := extractDebugAuthToken(r)
-		if !ok || !clusternet.MatchSecretDigest([]byte(token), digests) {
+		if !ok || !clusternet.MatchSecretDigest([]byte(token), debugDigests) || clusternet.MatchSecretDigest([]byte(token), clusterDigests) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSON(w, http.StatusUnauthorized, debugErrorResponse{
 				Error: "unauthorized",
@@ -639,6 +747,10 @@ func (s *Store) startHealth() error {
 	s.mu.Lock()
 	s.httpAddr = ln.Addr().String()
 	s.mu.Unlock()
+
+	if s.cfg.Security.HTTPServerTLS != nil {
+		ln = tls.NewListener(ln, tcp.CloneTLSConfig(s.cfg.Security.HTTPServerTLS))
+	}
 
 	srv := &http.Server{
 		Handler:           s.Handler(),

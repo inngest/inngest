@@ -56,20 +56,59 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, dataDir, cfg.DataDir)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
-	require.Equal(t, cluster.DefaultKVCacheBytes, cfg.KVCacheBytes)
-	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.KVMemTableBytes)
-	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
-	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
-	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
-	require.Zero(t, cfg.MountConcurrency)
-	require.Zero(t, cfg.RunMaxRuns)
-	require.Zero(t, cfg.RunIndexBudgetBytes)
+	require.Zero(t, cfg.Tuning.KVCacheBytes)
+	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.Tuning.KVMemTableBytes)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
+	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
+	require.Zero(t, cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Zero(t, cfg.Tuning.MountConcurrency)
+	require.Zero(t, cfg.Tuning.RunMaxRuns)
+	require.Zero(t, cfg.Tuning.RunIndexBudgetBytes)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.KeyTTL)
-	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.ClaimTTL)
-	require.Equal(t, 30*time.Second, cfg.DrainTimeout)
-	require.Equal(t, clusterfx.MetricsPrometheus, cfg.Metrics)
-	require.False(t, cfg.Pprof)
-	require.False(t, cfg.SkipDrain)
+	require.Equal(t, 30*time.Second, cfg.Tuning.DrainTimeout)
+	require.Equal(t, clusterfx.MetricsPrometheus, cfg.Observability.Metrics)
+	require.False(t, cfg.Observability.Pprof)
+	require.False(t, cfg.Tuning.SkipDrain)
+
+	// Verify every flag on nodeCommand belongs to a recognized help Category.
+	validCats := map[string]bool{
+		catCore:          true,
+		catCluster:       true,
+		catSecurity:      true,
+		catObservability: true,
+		catMemoryDisk:    true,
+		catAdvanced:      true,
+	}
+	for _, f := range nodeCommand().Flags {
+		cf, ok := f.(cli.CategorizableFlag)
+		require.True(t, ok, "flag %v should be categorizable", f.Names())
+		require.True(t, validCats[cf.GetCategory()], "flag %v has unexpected category %q", f.Names(), cf.GetCategory())
+	}
+}
+
+func TestCommandAutomaticPebbleCaches(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	args := []string{
+		"node", "--node-id", "n1", "--data-dir", t.TempDir(),
+		"--bind-addr", "127.0.0.1:9001", "--raft-addr", "127.0.0.1:9002",
+		"--shard-kinds", "idem,kv", "--idem-shards", "7", "--kv-shards", "20",
+		"--node-memory-total-bytes", fmt.Sprint(16 << 30),
+	}
+	cfg, code, err := parseNodeConfig(t, args...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
+	require.Zero(t, cfg.Tuning.KVCacheBytes)
+
+	_, code, err = parseNodeConfig(t, append(args, "--idem-pebble-cache-bytes", fmt.Sprint(cluster.DefaultIdemPebbleCacheBytes))...)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "shared pebble idem cache")
+
+	t.Setenv(envPrefix+"KV_CACHE_BYTES", fmt.Sprint(cluster.DefaultKVCacheBytes))
+	_, code, err = parseNodeConfig(t, args...)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "shared pebble kv cache")
 }
 
 func TestCommandFullFlagsAndPeers(t *testing.T) {
@@ -85,7 +124,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--az", "us-east-1a",
 		"--bind-addr", "0.0.0.0:9001",
 		"--advertise-addr", "10.0.0.1:9001",
-		"--raft-addr", "10.0.0.1:9002",
+		"--raft-addr", "0.0.0.0:9002",
+		"--raft-advertise-addr", "10.0.0.1:9002",
 		"--http-addr", "127.0.0.1:8081",
 		"--data-dir", dataDir,
 		"--wal-dir", walDir,
@@ -98,7 +138,6 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--idem-pebble-cache-bytes", "201326592",
 		"--rf", "3",
 		"--key-ttl", "48h",
-		"--claim-ttl", "12h",
 		"--run-max-runs", "262144",
 		"--run-index-sprigs", "64",
 		"--run-arena-bytes", "33554432",
@@ -116,6 +155,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--skip-drain",
 		"--disable-lz4-wal",
 		"--max-concurrent-catchups", "6",
+		"--catchup-bandwidth-bytes-per-sec", "67108864",
 		"--mount-concurrency", "3",
 	)
 	require.NoError(t, err)
@@ -124,7 +164,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, "us-east-1a", cfg.AZ)
 	require.Equal(t, "0.0.0.0:9001", cfg.BindAddr)
 	require.Equal(t, "10.0.0.1:9001", cfg.AdvertiseAddr)
-	require.Equal(t, "10.0.0.1:9002", cfg.RaftAddr)
+	require.Equal(t, "0.0.0.0:9002", cfg.RaftAddr)
+	require.Equal(t, "10.0.0.1:9002", cfg.RaftAdvertiseAddr)
 	require.Equal(t, "127.0.0.1:8081", cfg.HTTPAddr)
 	require.Equal(t, dataDir, cfg.DataDir)
 	require.Equal(t, walDir, cfg.WALDir)
@@ -140,28 +181,28 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 3, cfg.BootstrapExpect)
 	require.Equal(t, 64, cfg.ShardCount)
 	require.Equal(t, 8, cfg.IdemShardCount)
-	require.Equal(t, int64(201326592), cfg.IdemPebbleCacheBytes)
+	require.Equal(t, int64(201326592), cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, 3, cfg.ReplicationFactor)
 	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
-	require.Equal(t, 12*time.Hour, cfg.ClaimTTL)
-	require.Equal(t, 262144, cfg.RunMaxRuns)
-	require.Equal(t, 64, cfg.RunIndexSprigs)
-	require.Equal(t, 33554432, cfg.RunArenaBytes)
-	require.Equal(t, 45*time.Second, cfg.RunFlushAge)
-	require.Equal(t, 0.75, cfg.RunHighWaterMark)
-	require.Equal(t, 2*time.Second, cfg.RunMaintInterval)
-	require.Equal(t, int64(4294967296), cfg.RunIndexBudgetBytes)
-	require.Equal(t, 250*time.Millisecond, cfg.ReportInterval)
-	require.Equal(t, 400*time.Millisecond, cfg.AckTimeout)
-	require.Equal(t, 15*time.Second, cfg.DrainTimeout)
-	require.Equal(t, 2*time.Second, cfg.LeaseTTL)
-	require.Equal(t, 200*time.Millisecond, cfg.MaxDrift)
-	require.Equal(t, clusterfx.MetricsNone, cfg.Metrics)
-	require.True(t, cfg.Pprof)
-	require.True(t, cfg.SkipDrain)
-	require.True(t, cfg.DisableLZ4WAL)
-	require.Equal(t, 6, cfg.MaxConcurrentCatchups)
-	require.Equal(t, 3, cfg.MountConcurrency)
+	require.Equal(t, 262144, cfg.Tuning.RunMaxRuns)
+	require.Equal(t, 64, cfg.Tuning.RunIndexSprigs)
+	require.Equal(t, 33554432, cfg.Tuning.RunArenaBytes)
+	require.Equal(t, 45*time.Second, cfg.Tuning.RunFlushAge)
+	require.Equal(t, 0.75, cfg.Tuning.RunHighWaterMark)
+	require.Equal(t, 2*time.Second, cfg.Tuning.RunMaintInterval)
+	require.Equal(t, int64(4294967296), cfg.Tuning.RunIndexBudgetBytes)
+	require.Equal(t, 250*time.Millisecond, cfg.Tuning.ReportInterval)
+	require.Equal(t, 400*time.Millisecond, cfg.Tuning.AckTimeout)
+	require.Equal(t, 15*time.Second, cfg.Tuning.DrainTimeout)
+	require.Equal(t, 2*time.Second, cfg.Tuning.LeaseTTL)
+	require.Equal(t, 200*time.Millisecond, cfg.Tuning.MaxDrift)
+	require.Equal(t, clusterfx.MetricsNone, cfg.Observability.Metrics)
+	require.True(t, cfg.Observability.Pprof)
+	require.True(t, cfg.Tuning.SkipDrain)
+	require.True(t, cfg.Tuning.DisableLZ4WAL)
+	require.Equal(t, 6, cfg.Tuning.MaxConcurrentCatchups)
+	require.Equal(t, int64(67108864), cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Equal(t, 3, cfg.Tuning.MountConcurrency)
 }
 
 func TestCommandShardKinds(t *testing.T) {
@@ -188,11 +229,11 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
-	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
-	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
-	require.Zero(t, cfg.MountConcurrency)
-	require.Zero(t, cfg.RunMaxRuns)
-	require.Zero(t, cfg.RunIndexBudgetBytes)
+	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
+	require.Zero(t, cfg.Tuning.MountConcurrency)
+	require.Zero(t, cfg.Tuning.RunMaxRuns)
+	require.Zero(t, cfg.Tuning.RunIndexBudgetBytes)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem")...)
 	require.NoError(t, err)
@@ -207,11 +248,11 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV), cfg.ShardKinds)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
-	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
-	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
-	require.Zero(t, cfg.MountConcurrency)
-	require.Zero(t, cfg.RunMaxRuns)
-	require.Zero(t, cfg.RunIndexBudgetBytes)
+	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
+	require.Zero(t, cfg.Tuning.MountConcurrency)
+	require.Zero(t, cfg.Tuning.RunMaxRuns)
+	require.Zero(t, cfg.Tuning.RunIndexBudgetBytes)
 
 	// Bootstrapping with --shard-kinds kv and no --kv-shards produces 0 shards and must fail.
 	_, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
@@ -235,8 +276,8 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 0, cfg.ShardCount)
 	require.Equal(t, 0, cfg.IdemShardCount)
 	require.Equal(t, 6, cfg.KVShardCount)
-	require.Equal(t, cluster.DefaultKVCacheBytes, cfg.KVCacheBytes)
-	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.KVMemTableBytes)
+	require.Zero(t, cfg.Tuning.KVCacheBytes)
+	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.Tuning.KVMemTableBytes)
 
 	cfg, code, err = parseNodeConfig(t, base(
 		"--shard-kinds", "kv",
@@ -306,8 +347,8 @@ func TestCommandShardKinds(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, 24, cfg.KVShardCount)
-	require.Equal(t, int64(2<<30), cfg.KVCacheBytes)
-	require.Equal(t, 20<<20, cfg.KVMemTableBytes)
+	require.Equal(t, int64(2<<30), cfg.Tuning.KVCacheBytes)
+	require.Equal(t, 20<<20, cfg.Tuning.KVMemTableBytes)
 
 	_, code, err = parseNodeConfig(t, base("--kv-shards", "1", "--kv-cache-bytes", fmt.Sprintf("%d", int64(128<<20)))...)
 	require.Error(t, err)
@@ -362,14 +403,14 @@ func TestCommandQueueFlags(t *testing.T) {
 	require.Equal(t, 0, cfg.ShardCount)
 	require.Equal(t, 0, cfg.IdemShardCount)
 	require.Equal(t, 4, cfg.QueueShardCount)
-	require.Equal(t, 8<<20, cfg.QueueColdIndexMemTableBytes)
-	require.Equal(t, 256, cfg.ClaimWorkLimit)
+	require.Equal(t, 8<<20, cfg.Tuning.QueueColdIndexMemTableBytes)
+	require.Equal(t, 256, cfg.Tuning.ClaimWorkLimit)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem,kv,queue")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue), cfg.ShardKinds)
-	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
 
 	// Bootstrapping --shard-kinds queue without --queue-shards must fail fast.
 	_, code, err = parseNodeConfig(t, base("--shard-kinds", "queue")...)
@@ -382,7 +423,7 @@ func TestCommandQueueFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, 0, cfg.QueueShardCount)
-	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
 
 	// Heterogeneous --shard-kinds queue budget check catches undersized --kv-cache-bytes.
 	_, code, err = parseNodeConfig(t, base(
@@ -416,8 +457,8 @@ func TestCommandQueueFlags(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, code)
 		require.Equal(t, 3, cfg.QueueShardCount)
-		require.Equal(t, 4<<20, cfg.QueueColdIndexMemTableBytes)
-		require.Equal(t, 128, cfg.ClaimWorkLimit)
+		require.Equal(t, 4<<20, cfg.Tuning.QueueColdIndexMemTableBytes)
+		require.Equal(t, 128, cfg.Tuning.ClaimWorkLimit)
 	})
 }
 
@@ -468,11 +509,11 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		require.Equal(t, 2, code)
 	})
 
-	t.Run("zero claim-ttl is accepted as deprecated no-op", func(t *testing.T) {
-		cfg, code, err := parseNodeConfig(t, base("--claim-ttl", "0s")...)
+	t.Run("negative catchup bandwidth disables limit", func(t *testing.T) {
+		cfg, code, err := parseNodeConfig(t, base("--catchup-bandwidth-bytes-per-sec", "-1")...)
 		require.NoError(t, err)
 		require.Zero(t, code)
-		require.Zero(t, cfg.ClaimTTL)
+		require.Equal(t, int64(-1), cfg.Tuning.CatchupBandwidthBytesPerSec)
 	})
 
 	t.Run("invalid run high-watermark", func(t *testing.T) {
@@ -506,12 +547,24 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		require.Equal(t, 2, code)
 	})
 
-	t.Run("loopback-only rejects non-loopback bind addr", func(t *testing.T) {
+	t.Run("loopback-only rejects non-loopback bind or raft-advertise addr", func(t *testing.T) {
 		_, code, _ := parseNodeConfig(t,
 			"node",
 			"--node-id", "n1",
 			"--bind-addr", "0.0.0.0:9001",
 			"--raft-addr", "127.0.0.1:9002",
+			"--http-addr", "127.0.0.1:8080",
+			"--data-dir", dataDir,
+			"--loopback-only",
+		)
+		require.Equal(t, 2, code)
+
+		_, code, _ = parseNodeConfig(t,
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--raft-advertise-addr", "10.0.0.2:9002",
 			"--http-addr", "127.0.0.1:8080",
 			"--data-dir", dataDir,
 			"--loopback-only",
@@ -542,7 +595,7 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 			cfg, code, err := parseNodeConfig(t, base("--kv-memtable-bytes", fmt.Sprintf("%d", good))...)
 			require.NoError(t, err, "expected valid --kv-memtable-bytes=%d", good)
 			require.Zero(t, code)
-			require.Equal(t, good, cfg.KVMemTableBytes)
+			require.Equal(t, good, cfg.Tuning.KVMemTableBytes)
 		}
 	})
 
@@ -590,11 +643,11 @@ func TestCommandJoinAndLoopbackFlags(t *testing.T) {
 	require.Zero(t, code)
 	require.Equal(t, []string{"_statestore._tcp.cluster.local", "127.0.0.1:9003"}, cfg.Join)
 	require.Equal(t, 3, cfg.BootstrapExpect)
-	require.Equal(t, 100*time.Millisecond, cfg.DiscoveryInterval)
-	require.Equal(t, 1500*time.Millisecond, cfg.DiscoveryTimeout)
-	require.Equal(t, clusterfx.MetricsOTLP, cfg.Metrics)
-	require.Equal(t, 500*time.Millisecond, cfg.MetricsInterval)
-	require.True(t, cfg.LoopbackOnly)
+	require.Equal(t, 100*time.Millisecond, cfg.Tuning.DiscoveryInterval)
+	require.Equal(t, 1500*time.Millisecond, cfg.Tuning.DiscoveryTimeout)
+	require.Equal(t, clusterfx.MetricsOTLP, cfg.Observability.Metrics)
+	require.Equal(t, 500*time.Millisecond, cfg.Observability.MetricsInterval)
+	require.True(t, cfg.Security.LoopbackOnly)
 }
 
 func TestCommandEnvOverrides(t *testing.T) {
@@ -603,9 +656,9 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"NODE_ID", "env-node-1")
 	t.Setenv(envPrefix+"BIND_ADDR", "127.0.0.1:9101")
 	t.Setenv(envPrefix+"RAFT_ADDR", "127.0.0.1:9102")
+	t.Setenv(envPrefix+"RAFT_ADVERTISE_ADDR", "10.0.0.9:9102")
 	t.Setenv(envPrefix+"DATA_DIR", dataDir)
 	t.Setenv(envPrefix+"KEY_TTL", "6h")
-	t.Setenv(envPrefix+"CLAIM_TTL", "3h")
 	t.Setenv(envPrefix+"RUN_MAX_RUNS", "4096")
 	t.Setenv(envPrefix+"RUN_INDEX_SPRIGS", "16")
 	t.Setenv(envPrefix+"RUN_ARENA_BYTES", "33554432")
@@ -615,6 +668,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
 	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "100663296")
 	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
+	t.Setenv(envPrefix+"CATCHUP_BANDWIDTH_BYTES_PER_SEC", "268435456")
 	t.Setenv(envPrefix+"MOUNT_CONCURRENCY", "5")
 
 	cfg, code, err := parseNodeConfig(t, "node")
@@ -623,18 +677,19 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, "env-node-1", cfg.NodeID)
 	require.Equal(t, "127.0.0.1:9101", cfg.BindAddr)
 	require.Equal(t, "127.0.0.1:9102", cfg.RaftAddr)
+	require.Equal(t, "10.0.0.9:9102", cfg.RaftAdvertiseAddr)
 	require.Equal(t, 6*time.Hour, cfg.KeyTTL)
-	require.Equal(t, 3*time.Hour, cfg.ClaimTTL)
-	require.Equal(t, 4096, cfg.RunMaxRuns)
-	require.Equal(t, 16, cfg.RunIndexSprigs)
-	require.Equal(t, 33554432, cfg.RunArenaBytes)
-	require.Equal(t, 20*time.Second, cfg.RunFlushAge)
-	require.Equal(t, 0.8, cfg.RunHighWaterMark)
-	require.Equal(t, -time.Second, cfg.RunMaintInterval)
-	require.Equal(t, int64(536870912), cfg.RunIndexBudgetBytes)
-	require.Equal(t, int64(100663296), cfg.IdemPebbleCacheBytes)
-	require.Equal(t, 8, cfg.MaxConcurrentCatchups)
-	require.Equal(t, 5, cfg.MountConcurrency)
+	require.Equal(t, 4096, cfg.Tuning.RunMaxRuns)
+	require.Equal(t, 16, cfg.Tuning.RunIndexSprigs)
+	require.Equal(t, 33554432, cfg.Tuning.RunArenaBytes)
+	require.Equal(t, 20*time.Second, cfg.Tuning.RunFlushAge)
+	require.Equal(t, 0.8, cfg.Tuning.RunHighWaterMark)
+	require.Equal(t, -time.Second, cfg.Tuning.RunMaintInterval)
+	require.Equal(t, int64(536870912), cfg.Tuning.RunIndexBudgetBytes)
+	require.Equal(t, int64(100663296), cfg.Tuning.IdemPebbleCacheBytes)
+	require.Equal(t, 8, cfg.Tuning.MaxConcurrentCatchups)
+	require.Equal(t, int64(268435456), cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Equal(t, 5, cfg.Tuning.MountConcurrency)
 }
 
 func TestExitCode(t *testing.T) {

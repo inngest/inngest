@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,7 +28,6 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 			QueueShardCount:   2,
 			ReplicationFactor: 1,
 			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
 		}
 	}
 
@@ -34,8 +35,8 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		cfg := base()
 		require.NoError(t, cfg.Validate())
 
-		cfg.QueueColdIndexMemTableBytes = 8 << 20
-		cfg.ClaimWorkLimit = 256
+		cfg.Tuning.QueueColdIndexMemTableBytes = 8 << 20
+		cfg.Tuning.ClaimWorkLimit = 256
 		require.NoError(t, cfg.Validate())
 	})
 
@@ -45,21 +46,21 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		require.ErrorContains(t, cfg.Validate(), "QueueShardCount")
 
 		cfg = base()
-		cfg.ClaimWorkLimit = -1
+		cfg.Tuning.ClaimWorkLimit = -1
 		require.ErrorContains(t, cfg.Validate(), "ClaimWorkLimit")
 	})
 
 	t.Run("validates QueueColdIndexMemTableBytes range", func(t *testing.T) {
 		for _, bad := range []int{-1, 1024, 512 << 10, 4 << 30} {
 			cfg := base()
-			cfg.QueueColdIndexMemTableBytes = bad
+			cfg.Tuning.QueueColdIndexMemTableBytes = bad
 			err := cfg.Validate()
 			require.ErrorIs(t, err, statestore.ErrInvalidArg, "QueueColdIndexMemTableBytes=%d", bad)
 			require.ErrorContains(t, err, "QueueColdIndexMemTableBytes")
 		}
 		for _, good := range []int{0, 1 << 20, 4 << 20, 16 << 20} {
 			cfg := base()
-			cfg.QueueColdIndexMemTableBytes = good
+			cfg.Tuning.QueueColdIndexMemTableBytes = good
 			require.NoError(t, cfg.Validate(), "QueueColdIndexMemTableBytes=%d", good)
 		}
 	})
@@ -82,7 +83,7 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		// Queue: 8 shards * 2 * 4 MiB = 64 MiB (fits alone: 320 MiB <= 384 MiB).
 		// Combined: 80 + 64 + 256 = 400 MiB > 384 MiB -> rejected.
 		cfg := base()
-		cfg.KVCacheBytes = 384 << 20
+		cfg.Tuning.KVCacheBytes = 384 << 20
 		cfg.KVShardCount = 2
 		cfg.QueueShardCount = 0
 		require.NoError(t, cfg.Validate(), "KV alone should fit within 384 MiB")
@@ -98,18 +99,18 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		require.ErrorContains(t, err, "shared pebble kv cache")
 
 		// Switching queue cold index to in-memory removes queue memtables from the budget.
-		cfg.QueueUseMemColdIndex = true
+		cfg.Tuning.QueueUseMemColdIndex = true
 		require.NoError(t, cfg.Validate())
 
 		// Queue-only Pebble exceeding budget is also rejected, and passes with QueueUseMemColdIndex.
 		qOnly := base()
 		qOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
-		qOnly.KVCacheBytes = 384 << 20
+		qOnly.Tuning.KVCacheBytes = 384 << 20
 		qOnly.QueueShardCount = 16
-		qOnly.QueueColdIndexMemTableBytes = 8 << 20 // 16 * 2 * 8 MiB + 256 MiB = 512 MiB > 384 MiB
+		qOnly.Tuning.QueueColdIndexMemTableBytes = 8 << 20 // 16 * 2 * 8 MiB + 256 MiB = 512 MiB > 384 MiB
 		require.ErrorIs(t, qOnly.Validate(), statestore.ErrInvalidArg)
 
-		qOnly.QueueUseMemColdIndex = true
+		qOnly.Tuning.QueueUseMemColdIndex = true
 		require.NoError(t, qOnly.Validate())
 	})
 
@@ -124,18 +125,18 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		cfg.BootstrapExpect = 10
 		cfg.ReplicationFactor = 2
 		cfg.QueueShardCount = 48
-		cfg.KVCacheBytes = 512 << 20
+		cfg.Tuning.KVCacheBytes = 512 << 20
 		err := cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "shared pebble kv cache")
 
 		// Sizing KVCacheBytes for all 48 replicas (640 MiB) passes.
-		cfg.KVCacheBytes = 640 << 20
+		cfg.Tuning.KVCacheBytes = 640 << 20
 		require.NoError(t, cfg.Validate())
 
 		// Homogeneous cluster (ShardKinds == 0 or all kinds) divides by BootstrapExpect:
 		// ceil(48*2/10) = 10 replicas/node -> 10 * 2 * 4 MiB + 256 MiB = 336 MiB <= 512 MiB.
-		cfg.KVCacheBytes = 512 << 20
+		cfg.Tuning.KVCacheBytes = 512 << 20
 		cfg.ShardKinds = 0
 		require.NoError(t, cfg.Validate())
 		cfg.ShardKinds = allShardKindSet
@@ -166,6 +167,74 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 	})
 }
 
+func TestJoiningNodeBulkHandlers(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  Config
+		want int
+	}{
+		{"seeds", Config{Seeds: []string{"seed"}}, cluster.DefaultClaimWorkLimit + 512},
+		{"join", Config{Join: []string{"peer"}, BootstrapExpect: 3, Tuning: TuningConfig{ClaimWorkLimit: 700}}, 1212},
+		{"no bootstrap", Config{NoBootstrap: true, ShardCount: 16, IdemShardCount: 4}, cluster.DefaultClaimWorkLimit + 512},
+		{"run only", Config{Join: []string{"peer"}, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindRun)}, 256},
+		{"large cluster", Config{NoBootstrap: true, ShardCount: 300}, 1200},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.cfg.transportConfig(logger.VoidLogger()).MaxConcurrentBulkHandlers)
+		})
+	}
+}
+
+func TestJoiningNodeBulkReadsDuringClaimWork(t *testing.T) {
+	const limit = 256
+	cfg := Config{
+		Seeds:    []string{"seed"},
+		Security: SecurityConfig{LoopbackOnly: true},
+		Tuning:   TuningConfig{ClaimWorkLimit: limit},
+	}
+	server := tcp.New(cfg.transportConfig(logger.VoidLogger()))
+	defer func() { _ = server.Close() }()
+	parked := make(chan struct{}, limit)
+	release := make(chan struct{})
+	addr, err := server.Listen("127.0.0.1:0", func(ctx context.Context, id uint8, payload []byte) (uint8, []byte, error) {
+		if id == cluster.MsgQueueClaimWork {
+			parked <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		return id, payload, nil
+	})
+	require.NoError(t, err)
+	client := cfg.ClientTransport()
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var claims sync.WaitGroup
+	defer claims.Wait()
+	defer cancel()
+	defer close(release)
+
+	for range limit {
+		claims.Go(func() {
+			_, _, _ = client.CallBulk(ctx, addr, cluster.MsgQueueClaimWork, nil)
+		})
+	}
+	for range limit {
+		select {
+		case <-parked:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for parked claims")
+		}
+	}
+	for _, id := range []uint8{cluster.MsgCatchupBlockChunkReq, cluster.MsgKVGet} {
+		got, _, err := client.CallBulk(ctx, addr, id, nil)
+		require.NoError(t, err)
+		require.Equal(t, id, got)
+	}
+}
+
 func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	ensureTestMeterProvider()
 
@@ -176,8 +245,8 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.GreaterOrEqual(t, defaultQueueTCP.MaxConcurrentBulkHandlers, cluster.DefaultClaimWorkLimit+512)
 
 	customQueueTCP := (Config{
-		ShardKinds:     cluster.NewShardKindSet(cluster.ShardKindQueue),
-		ClaimWorkLimit: 700,
+		ShardKinds: cluster.NewShardKindSet(cluster.ShardKindQueue),
+		Tuning:     TuningConfig{ClaimWorkLimit: 700},
 	}).transportConfig(logger.VoidLogger())
 	require.GreaterOrEqual(t, customQueueTCP.MaxConcurrentBulkHandlers, 700+512)
 
@@ -218,36 +287,43 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	stores := make([]*Store, len(nodeIDs))
 	for i, id := range nodeIDs {
 		cfg := Config{
-			NodeID:               id,
-			AZ:                   azs[i],
-			ShardKinds:           cluster.NewShardKindSet(cluster.ShardKindKV, cluster.ShardKindQueue),
-			BindAddr:             rpcAddrs[i],
-			AdvertiseAddr:        rpcAddrs[i],
-			RaftAddr:             raftAddrs[i],
-			HTTPAddr:             "127.0.0.1:0",
-			DataDir:              t.TempDir(),
-			Peers:                peers,
-			ShardCount:           0,
-			IdemShardCount:       0,
-			KVShardCount:         1,
-			KVUseMemEngine:       true,
-			QueueShardCount:      2,
-			QueueUseMemColdIndex: true,
-			QueueUseMemCold:      true,
-			ClaimWorkLimit:       claimWorkLimit,
-			ReplicationFactor:    3,
-			BootstrapExpect:      3,
-			KeyTTL:               24 * time.Hour,
-			ClaimTTL:             24 * time.Hour,
-			ReportInterval:       50 * time.Millisecond,
-			StepInterval:         100 * time.Millisecond,
-			DrainTimeout:         5 * time.Second,
-			Metrics:              MetricsPrometheus,
-			MetricsInterval:      time.Hour,
-			DisableDiskAdmission: true,
-			LoopbackOnly:         true,
-			TuneRaft:             fastTestRaft,
-			Logger:               logger.VoidLogger(),
+			NodeID:            id,
+			AZ:                azs[i],
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindKV, cluster.ShardKindQueue),
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			Peers:             peers,
+			ShardCount:        0,
+			IdemShardCount:    0,
+			KVShardCount:      1,
+			QueueShardCount:   2,
+			ReplicationFactor: 3,
+			BootstrapExpect:   3,
+			KeyTTL:            24 * time.Hour,
+			Security: SecurityConfig{
+				LoopbackOnly: true,
+			},
+			Observability: ObservabilityConfig{
+				Metrics:         MetricsPrometheus,
+				MetricsInterval: time.Hour,
+			},
+			Admission: AdmissionConfig{
+				DisableDiskAdmission: true,
+			},
+			Tuning: TuningConfig{
+				KVUseMemEngine:       true,
+				QueueUseMemColdIndex: true,
+				QueueUseMemCold:      true,
+				ClaimWorkLimit:       claimWorkLimit,
+				ReportInterval:       50 * time.Millisecond,
+				StepInterval:         100 * time.Millisecond,
+				DrainTimeout:         5 * time.Second,
+				TuneRaft:             fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
 		}
 		s, err := New(cfg)
 		require.NoError(t, err)

@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"path/filepath"
@@ -34,19 +35,26 @@ import (
 	"go.uber.org/fx"
 )
 
-// Supported values for Config.Metrics.
+// Supported values for ObservabilityConfig.Metrics.
 const (
 	MetricsNone       = "none"
 	MetricsPrometheus = "prometheus"
 	MetricsOTLP       = "otlp"
 )
 
+// DefaultCatchupBandwidthBytesPerSec is the default per-node catchup bandwidth
+// cap (128 MiB/s) applied when TuningConfig.CatchupBandwidthBytesPerSec is 0.
+const DefaultCatchupBandwidthBytesPerSec int64 = 128 << 20
+
 const (
-	defaultDrainTimeout      = 30 * time.Second
-	bootstrapPollPeriod      = 50 * time.Millisecond
-	readyPollPeriod          = 15 * time.Millisecond
-	defaultRunPollPeriod     = 250 * time.Millisecond
-	queueBulkHandlerHeadroom = 512
+	defaultDrainTimeout           = 30 * time.Second
+	defaultDrainConcurrency       = 16
+	drainTransferInProgressPoll   = 25 * time.Millisecond
+	raftTransferLeadershipTimeout = 5 * time.Second
+	bootstrapPollPeriod           = 50 * time.Millisecond
+	readyPollPeriod               = 15 * time.Millisecond
+	defaultRunPollPeriod          = 250 * time.Millisecond
+	queueBulkHandlerHeadroom      = 512
 )
 
 // ErrRemoved is returned by Run when the node is marked removed in the cluster
@@ -70,36 +78,28 @@ type PeerConfig struct {
 	Voter    bool
 }
 
-// Config configures one State Store cluster node.
-type Config struct {
-	// NodeID uniquely identifies this node in the routing table and Raft
-	// cluster. Required.
-	NodeID string
-	// AZ is the availability zone advertised for this node.
-	AZ string
-	// ShardKinds is the set of shard kinds that this node accepts replicas
-	// of.  the zero value accepts every kind.
-	ShardKinds cluster.ShardKindSet
-	// BootID uniquely identifies this process incarnation. When empty,
-	// cluster.Node generates a monotonic boot identifier.
-	BootID string
+// SecurityConfig configures transport authentication, TLS, and network binding
+// restrictions for cluster RPC, embedded Raft, and HTTP endpoints.
+type SecurityConfig struct {
+	AuthToken          string
+	AcceptedAuthTokens []string
+	// DebugAuthToken optionally secures /debug/* HTTP endpoints with a
+	// dedicated secret distinct from the cluster RPC AuthToken.
+	DebugAuthToken string
+	TLSConfig      *tls.Config
+	ServerTLS      *tls.Config
+	ClientTLS      *tls.Config
+	RaftServerTLS  *tls.Config
+	RaftClientTLS  *tls.Config
+	// HTTPServerTLS optionally enables TLS 1.3 on the HTTPServer serving
+	// /health, /ready, /metrics, and /debug/*.
+	HTTPServerTLS *tls.Config
+	LoopbackOnly  bool
+}
 
-	// BindAddr is the TCP address on which the cluster RPC transport listens.
-	// Required.
-	BindAddr string
-	// AdvertiseAddr is the routable cluster RPC address advertised to peers
-	// and clients. Defaults to the bound listener address when empty.
-	AdvertiseAddr string
-	// RaftAddr is the TCP address for the embedded HashiCorp Raft transport.
-	// Either RaftAddr (for an embedded Raft coordinator node) or Seeds (for a
-	// non-voter storage node) must be set.
-	RaftAddr string
-	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
-	// /metrics, JSON /debug/* inspection endpoints, and optional /debug/pprof.
-	// Empty disables the HTTP server. When AuthToken or AcceptedAuthTokens is
-	// configured, /debug/* endpoints require a matching Bearer or
-	// X-Statestore-Auth-Token header.
-	HTTPAddr string
+// ObservabilityConfig configures HTTP debug endpoints, profiling, metrics, and
+// Top-K traffic sampling.
+type ObservabilityConfig struct {
 	// DisableDebugHTTP disables registering the JSON /debug/* inspection
 	// endpoints on HTTPAddr (/health, /ready, and /metrics remain unaffected).
 	DisableDebugHTTP bool
@@ -108,120 +108,27 @@ type Config struct {
 	// Metrics controls metrics exposition (MetricsNone, MetricsPrometheus, or
 	// MetricsOTLP). Empty defaults to MetricsPrometheus.
 	Metrics string
+	// MetricsInterval controls periodic store and coordinator metrics export.
+	MetricsInterval time.Duration
+	// TopKSampleRate controls rolling Top-K traffic sampling (0 uses default).
+	TopKSampleRate int64
+}
 
-	// DataDir is the root directory for the node's shared WAL, per-shard cold
-	// and aux files, and Raft log/snapshot state. Required.
-	DataDir string
-	// WALDir optionally overrides the shared WAL directory (defaults to
-	// filepath.Join(DataDir, "wal")).
-	WALDir string
-	// InMemoryRaft stores Raft logs and snapshots in memory instead of on disk.
-	InMemoryRaft bool
-
-	// Seeds lists cluster RPC addresses of voter nodes used by non-voter
-	// storage nodes (via cluster.RemoteCoordinator).
-	Seeds []string
-	// Join lists seed addresses (static IP:port, DNS A/AAAA host:port, or DNS
-	// SRV names) used by Raft voter nodes for automatic peer discovery and
-	// cluster joining.
-	Join []string
-	// DNSResolver optionally overrides net.DefaultResolver for DNS A/AAAA and
-	// SRV seed resolution during Raft discovery.
-	DNSResolver clusternet.DNSResolver
-	// DiscoveryInterval controls how often unclustered Raft nodes retry seed
-	// discovery. Zero uses the raftcoord default.
-	DiscoveryInterval time.Duration
-	// DiscoveryTimeout bounds each discovery and join RPC round. Zero uses the
-	// raftcoord default.
-	DiscoveryTimeout time.Duration
-	// Peers lists the static Raft bootstrap membership for voter nodes. When
-	// empty on a voter node with NoBootstrap == false and Join empty, the node
-	// bootstraps a single-voter cluster containing itself.
-	Peers []PeerConfig
-	// NoBootstrap skips Raft bootstrap on startup so the node can be added to
-	// an existing Raft cluster as a learner/voter.
-	NoBootstrap bool
-
-	// ShardCount is the number of run shards to initialize on cluster
-	// bootstrap. At least one of ShardCount, IdemShardCount, KVShardCount, or
-	// QueueShardCount must be > 0 on a bootstrap node (when NoBootstrap is
-	// false and Join and Seeds are empty).
-	ShardCount int
-	// IdemShardCount is the number of idempotency shards to initialize on
-	// cluster bootstrap.
-	IdemShardCount int
-	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes
-	// across disk-backed idempotency shards mounted on this node. Zero defaults
-	// to cluster.DefaultIdemPebbleCacheBytes (128 MiB).
-	IdemPebbleCacheBytes int64
-	// KVShardCount is the number of KV shards to initialize on cluster
-	// bootstrap. Zero disables KV shards.
-	KVShardCount int
-	// KVCacheBytes is the shared Pebble block and memtable cache size in bytes
-	// across all KV shards and queue cold indexes mounted on this node. Zero
-	// defaults to cluster.DefaultKVCacheBytes (1 GiB).
-	KVCacheBytes int64
-	// KVMemTableBytes is the per-shard Pebble memtable size in bytes for
-	// mounted KV shards. Zero defaults to cluster.DefaultKVMemTableBytes (20 MiB).
-	KVMemTableBytes int
-	// KVUseMemEngine mounts KV shards with an in-memory backend instead of
-	// Pebble (intended for tests and deterministic simulation).
-	KVUseMemEngine bool
-	// QueueShardCount is the number of queue shards to initialize on cluster
-	// bootstrap. Zero disables queue shards.
-	QueueShardCount int
-	// QueueColdIndexMemTableBytes is the per-shard Pebble memtable size in
-	// bytes for mounted queue shard cold indexes. Zero defaults to
-	// cluster.DefaultQueueColdIndexMemTableBytes (4 MiB).
-	QueueColdIndexMemTableBytes int
-	// QueueUseMemColdIndex mounts queue shards with an in-memory cold index
-	// instead of Pebble (intended for tests and deterministic simulation).
-	QueueUseMemColdIndex bool
-	// QueueUseMemCold mounts queue shards with an in-memory cold store instead
-	// of disk-backed files (intended for tests and deterministic simulation).
-	QueueUseMemCold bool
-	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
-	// arena in bytes. Zero defaults to queueengine.DefaultQueueArenaMaxBytes
-	// (256 MiB); negative explicitly disables the cap (unlimited).
-	QueueArenaMaxBytes int64
-	// QueueReadyHubMaxEntries caps ready+deferred entries across mounted queue
-	// shards' ReadyHubs. Zero defaults to queueengine.DefaultReadyHubMaxEntries
-	// (100,000).
-	QueueReadyHubMaxEntries int
-	// QueueReadyHubMaxEntriesPerScope caps ready+deferred entries per L4 scope
-	// in each mounted queue shard's ReadyHub. Zero defaults to
-	// queueengine.DefaultReadyHubMaxEntriesPerScope (10,000).
-	QueueReadyHubMaxEntriesPerScope int
-	// ClaimWorkLimit is the node-wide cap on concurrent ClaimWork long-poll
-	// RPCs. Zero defaults to cluster.DefaultClaimWorkLimit (512).
-	ClaimWorkLimit int
-	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
-	// When any initial shard count is > 0 and ReplicationFactor == 0, it
-	// defaults to cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for
-	// single-node clusters.
-	ReplicationFactor int
-	// BootstrapExpect is the number of live registered nodes the Raft leader
-	// waits for before proposing CmdInit. When zero and any initial shard
-	// count is > 0, it defaults to max(1, len(Peers)).
-	BootstrapExpect int
-
-	// KeyTTL is the retention TTL for idempotency keys and tombstones across
-	// all mounted shards. Required (> 0).
-	KeyTTL time.Duration
-	// ClaimTTL is deprecated and ignored; durable per-run claim leases were
-	// removed from the Run engine.
-	ClaimTTL time.Duration
-
-	// Run engine sizing and maintenance tuning forwarded to cluster.NodeConfig.
-	// Zero values use engine/node defaults; negative RunMaintInterval disables
-	// background maintenance on mounted Run shards.
-	RunMaxRuns          int
-	RunIndexSprigs      int
-	RunArenaBytes       int
-	RunFlushAge         time.Duration
-	RunHighWaterMark    float64
-	RunMaintInterval    time.Duration
-	RunIndexBudgetBytes int64
+// AdmissionConfig configures shared WAL pending-byte, disk-headroom, and
+// node-wide memory planning / admission controls.
+type AdmissionConfig struct {
+	// WALMaxPendingBytes caps buffered, unflushed shared WAL bytes before
+	// primary writes reject with OverloadWALPending. Zero defaults to
+	// cluster.DefaultWALMaxPendingBytes (64 MiB); negative disables the cap.
+	WALMaxPendingBytes int64
+	// Disk admission defaults to ON (MinFreeDiskBytes = max(2 GiB,
+	// 2*WALSegmentBytes), 90% reject / 85% recover, 500ms probe interval)
+	// unless DisableDiskAdmission is set.
+	DisableDiskAdmission bool
+	MinFreeDiskBytes     uint64
+	DiskRejectUsedPct    int
+	DiskRecoverUsedPct   int
+	DiskProbeInterval    time.Duration
 
 	// Node-wide memory planning and dynamic per-shard cap rebalancing budgets.
 	// Zero values derive safe defaults from NodeMemoryTotalBytes (or
@@ -239,54 +146,149 @@ type Config struct {
 	// multi-node harnesses do not mutate process-wide runtime limits; enabled
 	// automatically by clusterfx.Run().
 	ApplyProcessGoMemLimit bool
+}
 
-	// Shared WAL pending-byte and disk-headroom admission controls.
-	// WALMaxPendingBytes defaults to cluster.DefaultWALMaxPendingBytes (64 MiB);
-	// negative disables the WAL pending-byte cap. Disk admission defaults to ON
-	// (MinFreeDiskBytes = max(2 GiB, 2*WALSegmentBytes), 90% reject / 85%
-	// recover, 500ms probe interval) unless DisableDiskAdmission is set.
-	WALMaxPendingBytes   int64
-	DisableDiskAdmission bool
-	MinFreeDiskBytes     uint64
-	DiskRejectUsedPct    int
-	DiskRecoverUsedPct   int
-	DiskProbeInterval    time.Duration
+// TuningConfig holds engine sizing, replication, WAL, catchup, lifecycle, and
+// discovery tuning parameters forwarded to the underlying node, controller, and
+// Raft coordinator. Zero values use package defaults unless noted otherwise.
+type TuningConfig struct {
+	// Engine sizing and maintenance tuning.
+	RunMaxRuns                      int
+	RunIndexSprigs                  int
+	RunArenaBytes                   int
+	RunFlushAge                     time.Duration
+	RunHighWaterMark                float64
+	RunMaintInterval                time.Duration
+	RunIndexBudgetBytes             int64
+	IdemPebbleCacheBytes            int64
+	KVCacheBytes                    int64
+	KVMemTableBytes                 int
+	KVUseMemEngine                  bool
+	QueueColdIndexMemTableBytes     int
+	QueueUseMemColdIndex            bool
+	QueueUseMemCold                 bool
+	QueueArenaMaxBytes              int64
+	QueueReadyHubMaxEntries         int
+	QueueReadyHubMaxEntriesPerScope int
+	ClaimWorkLimit                  int
 
-	// Tuning options forwarded to the underlying node, controller, and Raft
-	// coordinator. Zero values use package defaults.
-	ReportInterval             time.Duration
-	AckTimeout                 time.Duration
-	DrainTimeout               time.Duration
-	LeaseTTL                   time.Duration
-	MaxDrift                   time.Duration
-	StepInterval               time.Duration
-	MetricsInterval            time.Duration
-	WALSegmentBytes            int64
-	WALDelay                   time.Duration
-	StuckFenceEscalateBytes    int64
-	StuckFenceEscalateAfter    time.Duration
-	DisableLZ4WAL              bool
-	TopKSampleRate             int64
-	MaxConcurrentCatchups      int
-	MountConcurrency           int
-	ReplMaxInFlightBatches     int
-	ReplMaxInFlightBulkBatches int
-	ReplMaxInFlightBytes       int
-	ReplMaxBulkBatchBytes      int
-	EngineOpts                 []engine.Option
-	TuneRaft                   func(*raft.Config)
-	SkipDrain                  bool
+	// Replication, WAL, catchup, lifecycle, and discovery tuning.
+	ReportInterval          time.Duration
+	AckTimeout              time.Duration
+	DrainTimeout            time.Duration
+	LeaseTTL                time.Duration
+	MaxDrift                time.Duration
+	StepInterval            time.Duration
+	WALSegmentBytes         int64
+	WALDelay                time.Duration
+	StuckFenceEscalateBytes int64
+	StuckFenceEscalateAfter time.Duration
+	DisableLZ4WAL           bool
+	MaxConcurrentCatchups   int
+	// CatchupBandwidthBytesPerSec caps aggregate catchup streaming bandwidth on
+	// this node. Zero defaults to DefaultCatchupBandwidthBytesPerSec (128 MiB/s);
+	// negative disables the limit (unlimited).
+	CatchupBandwidthBytesPerSec int64
+	MountConcurrency            int
+	ReplMaxInFlightBatches      int
+	ReplMaxInFlightBulkBatches  int
+	ReplMaxInFlightBytes        int
+	ReplMaxBulkBatchBytes       int
+	DiscoveryInterval           time.Duration
+	DiscoveryTimeout            time.Duration
+	DNSResolver                 clusternet.DNSResolver
+	InMemoryRaft                bool
+	EngineOpts                  []engine.Option
+	TuneRaft                    func(*raft.Config)
+	SkipDrain                   bool
+}
 
-	// Transport security configuration for the cluster RPC TCP transport and
-	// embedded HashiCorp Raft transport.
-	AuthToken          string
-	AcceptedAuthTokens []string
-	TLSConfig          *tls.Config
-	ServerTLS          *tls.Config
-	ClientTLS          *tls.Config
-	RaftServerTLS      *tls.Config
-	RaftClientTLS      *tls.Config
-	LoopbackOnly       bool
+// Config configures one State Store cluster node.
+type Config struct {
+	// NodeID uniquely identifies this node in the routing table and Raft
+	// cluster. Required.
+	NodeID string
+	// AZ is the availability zone advertised for this node.
+	AZ string
+	// BootID uniquely identifies this process incarnation. When empty,
+	// cluster.Node generates a monotonic boot identifier.
+	BootID string
+	// ShardKinds is the set of shard kinds that this node accepts replicas
+	// of. The zero value accepts every kind.
+	ShardKinds cluster.ShardKindSet
+
+	// BindAddr is the TCP address on which the cluster RPC transport listens.
+	// Required.
+	BindAddr string
+	// AdvertiseAddr is the routable cluster RPC address advertised to peers
+	// and clients. Defaults to the bound listener address when empty.
+	AdvertiseAddr string
+	// RaftAddr is the TCP address for the embedded HashiCorp Raft transport.
+	// Either RaftAddr (for an embedded Raft coordinator node) or Seeds (for a
+	// non-voter storage node) must be set.
+	RaftAddr string
+	// RaftAdvertiseAddr is the routable Raft TCP address advertised to peers.
+	// Defaults to RaftAddr when empty.
+	RaftAdvertiseAddr string
+	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
+	// /metrics, JSON /debug/* inspection endpoints, and optional /debug/pprof.
+	// Empty disables the HTTP server.
+	HTTPAddr string
+
+	// DataDir is the root directory for the node's shared WAL, per-shard cold
+	// and aux files, and Raft log/snapshot state. Required.
+	DataDir string
+	// WALDir optionally overrides the shared WAL directory (defaults to
+	// filepath.Join(DataDir, "wal")).
+	WALDir string
+
+	// Seeds lists cluster RPC addresses of voter nodes used by non-voter
+	// storage nodes (via cluster.RemoteCoordinator).
+	Seeds []string
+	// Join lists seed addresses (static IP:port, DNS A/AAAA host:port, or DNS
+	// SRV names) used by Raft voter nodes for automatic peer discovery and
+	// cluster joining.
+	Join []string
+	// Peers lists the static Raft bootstrap membership for voter nodes. When
+	// empty on a voter node with NoBootstrap == false and Join empty, the node
+	// bootstraps a single-voter cluster containing itself.
+	Peers []PeerConfig
+	// NoBootstrap skips Raft bootstrap on startup so the node can be added to
+	// an existing Raft cluster as a learner/voter.
+	NoBootstrap bool
+	// BootstrapExpect is the number of live registered nodes the Raft leader
+	// waits for before proposing CmdInit. When zero and any initial shard
+	// count is > 0, it defaults to max(1, len(Peers)).
+	BootstrapExpect int
+	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
+	// When any initial shard count is > 0 and ReplicationFactor == 0, it
+	// defaults to cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for
+	// single-node clusters.
+	ReplicationFactor int
+
+	// ShardCount is the number of run shards to initialize on cluster
+	// bootstrap. At least one of ShardCount, IdemShardCount, KVShardCount, or
+	// QueueShardCount must be > 0 on a bootstrap node (when NoBootstrap is
+	// false and Join and Seeds are empty).
+	ShardCount int
+	// IdemShardCount is the number of idempotency shards to initialize on
+	// cluster bootstrap.
+	IdemShardCount int
+	// KVShardCount is the number of KV shards to initialize on cluster
+	// bootstrap. Zero disables KV shards.
+	KVShardCount int
+	// QueueShardCount is the number of queue shards to initialize on cluster
+	// bootstrap. Zero disables queue shards.
+	QueueShardCount int
+
+	// KeyTTL is the retention TTL for idempotency keys and tombstones across
+	// all mounted shards. Required (> 0).
+	KeyTTL time.Duration
+
+	Security      SecurityConfig
+	Observability ObservabilityConfig
+	Admission     AdmissionConfig
+	Tuning        TuningConfig
 
 	// Clock optionally injects a custom sys.Clock (defaults to real clock).
 	Clock sys.Clock
@@ -318,65 +320,65 @@ func (c Config) Validate() error {
 	if c.KeyTTL <= 0 || c.KeyTTL.Milliseconds() <= 0 {
 		return fmt.Errorf("clusterfx: KeyTTL must be > 0 (got %v): %w", c.KeyTTL, statestore.ErrInvalidArg)
 	}
-	if c.RunMaxRuns < 0 {
-		return fmt.Errorf("clusterfx: RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
+	if c.Tuning.RunMaxRuns < 0 {
+		return fmt.Errorf("clusterfx: RunMaxRuns must be >= 0 (got %d): %w", c.Tuning.RunMaxRuns, statestore.ErrInvalidArg)
 	}
-	if c.RunIndexSprigs < 0 {
-		return fmt.Errorf("clusterfx: RunIndexSprigs must be >= 0 (got %d): %w", c.RunIndexSprigs, statestore.ErrInvalidArg)
+	if c.Tuning.RunIndexSprigs < 0 {
+		return fmt.Errorf("clusterfx: RunIndexSprigs must be >= 0 (got %d): %w", c.Tuning.RunIndexSprigs, statestore.ErrInvalidArg)
 	}
-	if c.RunArenaBytes < 0 {
-		return fmt.Errorf("clusterfx: RunArenaBytes must be >= 0 (got %d): %w", c.RunArenaBytes, statestore.ErrInvalidArg)
+	if c.Tuning.RunArenaBytes < 0 {
+		return fmt.Errorf("clusterfx: RunArenaBytes must be >= 0 (got %d): %w", c.Tuning.RunArenaBytes, statestore.ErrInvalidArg)
 	}
-	if c.RunFlushAge < 0 {
-		return fmt.Errorf("clusterfx: RunFlushAge must be >= 0 (got %v): %w", c.RunFlushAge, statestore.ErrInvalidArg)
+	if c.Tuning.RunFlushAge < 0 {
+		return fmt.Errorf("clusterfx: RunFlushAge must be >= 0 (got %v): %w", c.Tuning.RunFlushAge, statestore.ErrInvalidArg)
 	}
-	if math.IsNaN(c.RunHighWaterMark) || c.RunHighWaterMark < 0 || c.RunHighWaterMark > 1 {
-		return fmt.Errorf("clusterfx: RunHighWaterMark must be in [0, 1] (got %v): %w", c.RunHighWaterMark, statestore.ErrInvalidArg)
+	if math.IsNaN(c.Tuning.RunHighWaterMark) || c.Tuning.RunHighWaterMark < 0 || c.Tuning.RunHighWaterMark > 1 {
+		return fmt.Errorf("clusterfx: RunHighWaterMark must be in [0, 1] (got %v): %w", c.Tuning.RunHighWaterMark, statestore.ErrInvalidArg)
 	}
-	if c.RunIndexBudgetBytes < 0 {
-		return fmt.Errorf("clusterfx: RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
+	if c.Tuning.RunIndexBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: RunIndexBudgetBytes must be >= 0 (got %d): %w", c.Tuning.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeMemoryTotalBytes < 0 {
-		return fmt.Errorf("clusterfx: NodeMemoryTotalBytes must be >= 0 (got %d): %w", c.NodeMemoryTotalBytes, statestore.ErrInvalidArg)
+	if c.Admission.NodeMemoryTotalBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeMemoryTotalBytes must be >= 0 (got %d): %w", c.Admission.NodeMemoryTotalBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeRunArenaBudgetBytes < 0 {
-		return fmt.Errorf("clusterfx: NodeRunArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeRunArenaBudgetBytes, statestore.ErrInvalidArg)
+	if c.Admission.NodeRunArenaBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeRunArenaBudgetBytes must be >= 0 (got %d): %w", c.Admission.NodeRunArenaBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeQueueArenaBudgetBytes < 0 {
-		return fmt.Errorf("clusterfx: NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
+	if c.Admission.NodeQueueArenaBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.Admission.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeTailBudgetBytes < 0 {
-		return fmt.Errorf("clusterfx: NodeTailBudgetBytes must be >= 0 (got %d): %w", c.NodeTailBudgetBytes, statestore.ErrInvalidArg)
+	if c.Admission.NodeTailBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeTailBudgetBytes must be >= 0 (got %d): %w", c.Admission.NodeTailBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeStagingBudgetBytes < 0 {
-		return fmt.Errorf("clusterfx: NodeStagingBudgetBytes must be >= 0 (got %d): %w", c.NodeStagingBudgetBytes, statestore.ErrInvalidArg)
+	if c.Admission.NodeStagingBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: NodeStagingBudgetBytes must be >= 0 (got %d): %w", c.Admission.NodeStagingBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.QueueReadyHubMaxEntries < 0 {
-		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntries must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntries, statestore.ErrInvalidArg)
+	if c.Tuning.QueueReadyHubMaxEntries < 0 {
+		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntries must be >= 0 (got %d): %w", c.Tuning.QueueReadyHubMaxEntries, statestore.ErrInvalidArg)
 	}
-	if c.QueueReadyHubMaxEntriesPerScope < 0 {
-		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
+	if c.Tuning.QueueReadyHubMaxEntriesPerScope < 0 {
+		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.Tuning.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
 	}
-	if c.DiskRejectUsedPct < 0 || c.DiskRejectUsedPct == 1 || c.DiskRejectUsedPct >= 100 {
-		return fmt.Errorf("clusterfx: DiskRejectUsedPct must be 0 or in [2, 99] (got %d): %w", c.DiskRejectUsedPct, statestore.ErrInvalidArg)
+	if c.Admission.DiskRejectUsedPct < 0 || c.Admission.DiskRejectUsedPct == 1 || c.Admission.DiskRejectUsedPct >= 100 {
+		return fmt.Errorf("clusterfx: DiskRejectUsedPct must be 0 or in [2, 99] (got %d): %w", c.Admission.DiskRejectUsedPct, statestore.ErrInvalidArg)
 	}
-	if c.DiskRecoverUsedPct < 0 || c.DiskRecoverUsedPct >= 100 {
-		return fmt.Errorf("clusterfx: DiskRecoverUsedPct must be in [0, 99] (got %d): %w", c.DiskRecoverUsedPct, statestore.ErrInvalidArg)
+	if c.Admission.DiskRecoverUsedPct < 0 || c.Admission.DiskRecoverUsedPct >= 100 {
+		return fmt.Errorf("clusterfx: DiskRecoverUsedPct must be in [0, 99] (got %d): %w", c.Admission.DiskRecoverUsedPct, statestore.ErrInvalidArg)
 	}
-	effRejectPct := c.DiskRejectUsedPct
+	effRejectPct := c.Admission.DiskRejectUsedPct
 	if effRejectPct == 0 {
 		effRejectPct = cluster.DefaultDiskRejectUsedPct
 	}
-	if c.DiskRecoverUsedPct > 0 && c.DiskRecoverUsedPct >= effRejectPct {
-		return fmt.Errorf("clusterfx: DiskRecoverUsedPct (%d) must be < DiskRejectUsedPct (%d): %w", c.DiskRecoverUsedPct, effRejectPct, statestore.ErrInvalidArg)
+	if c.Admission.DiskRecoverUsedPct > 0 && c.Admission.DiskRecoverUsedPct >= effRejectPct {
+		return fmt.Errorf("clusterfx: DiskRecoverUsedPct (%d) must be < DiskRejectUsedPct (%d): %w", c.Admission.DiskRecoverUsedPct, effRejectPct, statestore.ErrInvalidArg)
 	}
-	if c.DiskProbeInterval < 0 {
-		return fmt.Errorf("clusterfx: DiskProbeInterval must be >= 0 (got %v): %w", c.DiskProbeInterval, statestore.ErrInvalidArg)
+	if c.Admission.DiskProbeInterval < 0 {
+		return fmt.Errorf("clusterfx: DiskProbeInterval must be >= 0 (got %v): %w", c.Admission.DiskProbeInterval, statestore.ErrInvalidArg)
 	}
-	switch c.Metrics {
+	switch c.Observability.Metrics {
 	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
 	default:
-		return fmt.Errorf("clusterfx: metrics must be %q, %q, or %q, got %q", MetricsNone, MetricsPrometheus, MetricsOTLP, c.Metrics)
+		return fmt.Errorf("clusterfx: metrics must be %q, %q, or %q, got %q", MetricsNone, MetricsPrometheus, MetricsOTLP, c.Observability.Metrics)
 	}
 	if !c.ShardKinds.Valid() {
 		return fmt.Errorf("clusterfx: ShardKinds %#x contains an unknown shard kind", uint32(c.ShardKinds))
@@ -387,8 +389,8 @@ func (c Config) Validate() error {
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
 	}
-	if c.IdemPebbleCacheBytes < 0 {
-		return fmt.Errorf("clusterfx: IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
+	if c.Tuning.IdemPebbleCacheBytes < 0 {
+		return fmt.Errorf("clusterfx: IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.Tuning.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
 	}
 	if c.ShardCount > 0 && c.IdemShardCount == 0 {
 		return fmt.Errorf("clusterfx: Run shards (ShardCount=%d) require IdemShardCount > 0: %w", c.ShardCount, statestore.ErrInvalidArg)
@@ -396,32 +398,32 @@ func (c Config) Validate() error {
 	if c.KVShardCount < 0 {
 		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
 	}
-	if c.KVCacheBytes < 0 {
-		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.KVCacheBytes)
+	if c.Tuning.KVCacheBytes < 0 {
+		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.Tuning.KVCacheBytes)
 	}
-	if c.ReplMaxInFlightBatches < 0 {
-		return fmt.Errorf("clusterfx: ReplMaxInFlightBatches must be >= 0, got %d", c.ReplMaxInFlightBatches)
+	if c.Tuning.ReplMaxInFlightBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBatches must be >= 0, got %d", c.Tuning.ReplMaxInFlightBatches)
 	}
-	if c.ReplMaxInFlightBulkBatches < 0 {
-		return fmt.Errorf("clusterfx: ReplMaxInFlightBulkBatches must be >= 0, got %d", c.ReplMaxInFlightBulkBatches)
+	if c.Tuning.ReplMaxInFlightBulkBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBulkBatches must be >= 0, got %d", c.Tuning.ReplMaxInFlightBulkBatches)
 	}
-	if c.ReplMaxInFlightBytes < 0 {
-		return fmt.Errorf("clusterfx: ReplMaxInFlightBytes must be >= 0, got %d", c.ReplMaxInFlightBytes)
+	if c.Tuning.ReplMaxInFlightBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBytes must be >= 0, got %d", c.Tuning.ReplMaxInFlightBytes)
 	}
-	if c.ReplMaxBulkBatchBytes < 0 {
-		return fmt.Errorf("clusterfx: ReplMaxBulkBatchBytes must be >= 0, got %d", c.ReplMaxBulkBatchBytes)
+	if c.Tuning.ReplMaxBulkBatchBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxBulkBatchBytes must be >= 0, got %d", c.Tuning.ReplMaxBulkBatchBytes)
 	}
-	if err := cluster.ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
+	if err := cluster.ValidateKVMemTableBytes(c.Tuning.KVMemTableBytes); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
 	if c.QueueShardCount < 0 {
 		return fmt.Errorf("clusterfx: QueueShardCount must be >= 0, got %d", c.QueueShardCount)
 	}
-	if err := cluster.ValidateQueueColdIndexMemTableBytes(c.QueueColdIndexMemTableBytes); err != nil {
+	if err := cluster.ValidateQueueColdIndexMemTableBytes(c.Tuning.QueueColdIndexMemTableBytes); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
-	if c.ClaimWorkLimit < 0 {
-		return fmt.Errorf("clusterfx: ClaimWorkLimit must be >= 0, got %d", c.ClaimWorkLimit)
+	if c.Tuning.ClaimWorkLimit < 0 {
+		return fmt.Errorf("clusterfx: ClaimWorkLimit must be >= 0, got %d", c.Tuning.ClaimWorkLimit)
 	}
 	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
 		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
@@ -442,7 +444,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
 	}
-	if c.ShardKinds.Accepts(cluster.ShardKindIdem) && (c.IdemShardCount > 0 || c.IdemPebbleCacheBytes > 0) {
+	if c.ShardKinds.Accepts(cluster.ShardKindIdem) && (c.IdemShardCount > 0 || c.Tuning.IdemPebbleCacheBytes > 0) {
 		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
 		idemCacheBytes, err := c.resolvedIdemPebbleCacheBytes()
 		if err != nil {
@@ -466,19 +468,19 @@ func (c Config) Validate() error {
 		if effectiveBudget == 0 {
 			effectiveBudget = cluster.DefaultAutoRunIndexBudgetBytes()
 		}
-		opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
-		opts = append(opts, c.EngineOpts...)
+		opts := make([]engine.Option, 0, len(c.Tuning.EngineOpts)+4)
+		opts = append(opts, c.Tuning.EngineOpts...)
 		if effectiveBudget > 0 {
 			opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(effectiveBudget)))
 		}
-		if c.RunMaxRuns > 0 {
-			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+		if c.Tuning.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(c.Tuning.RunMaxRuns))
 		}
-		if c.RunIndexSprigs > 0 {
-			opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+		if c.Tuning.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(c.Tuning.RunIndexSprigs))
 		}
-		if c.RunArenaBytes > 0 {
-			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+		if c.Tuning.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(c.Tuning.RunArenaBytes))
 		}
 		maxRuns, initialRuns, numSprigs, arenaBytes := engine.ResolveRunIndexSizing(opts...)
 		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
@@ -503,22 +505,22 @@ func (c Config) Validate() error {
 			}
 		}
 	} else {
-		if c.RunMaxRuns > 0 || c.RunIndexSprigs > 0 {
-			if _, err := engine.EstimateRunIndexBytes(c.RunMaxRuns, c.RunIndexSprigs); err != nil {
+		if c.Tuning.RunMaxRuns > 0 || c.Tuning.RunIndexSprigs > 0 {
+			if _, err := engine.EstimateRunIndexBytes(c.Tuning.RunMaxRuns, c.Tuning.RunIndexSprigs); err != nil {
 				return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
 			}
 		}
-		if c.RunArenaBytes > 0 {
-			if err := engine.ValidateArenaBytes(c.RunArenaBytes); err != nil {
+		if c.Tuning.RunArenaBytes > 0 {
+			if err := engine.ValidateArenaBytes(c.Tuning.RunArenaBytes); err != nil {
 				return fmt.Errorf("clusterfx: %w", err)
 			}
 		}
 	}
 	var kvReplicas, queueReplicas int
-	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+	if c.KVShardCount > 0 && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
 		kvReplicas = c.estimateKVReplicasPerNode()
 	}
-	if c.QueueShardCount > 0 && !c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvReplicas > 0 || queueReplicas > 0 {
@@ -526,11 +528,11 @@ func (c Config) Validate() error {
 		if err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
 		}
-		kvMemTableBytes := c.KVMemTableBytes
+		kvMemTableBytes := c.Tuning.KVMemTableBytes
 		if kvMemTableBytes == 0 {
 			kvMemTableBytes = cluster.DefaultKVMemTableBytes
 		}
-		queueMemTableBytes := c.QueueColdIndexMemTableBytes
+		queueMemTableBytes := c.Tuning.QueueColdIndexMemTableBytes
 		if queueMemTableBytes == 0 {
 			queueMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
 		}
@@ -545,49 +547,49 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: %w", err)
 		}
 	}
-	if c.ReportInterval < 0 {
-		return fmt.Errorf("clusterfx: ReportInterval must be >= 0, got %v", c.ReportInterval)
+	if c.Tuning.ReportInterval < 0 {
+		return fmt.Errorf("clusterfx: ReportInterval must be >= 0, got %v", c.Tuning.ReportInterval)
 	}
-	if c.AckTimeout < 0 {
-		return fmt.Errorf("clusterfx: AckTimeout must be >= 0, got %v", c.AckTimeout)
+	if c.Tuning.AckTimeout < 0 {
+		return fmt.Errorf("clusterfx: AckTimeout must be >= 0, got %v", c.Tuning.AckTimeout)
 	}
-	if c.DrainTimeout < 0 {
-		return fmt.Errorf("clusterfx: DrainTimeout must be >= 0, got %v", c.DrainTimeout)
+	if c.Tuning.DrainTimeout < 0 {
+		return fmt.Errorf("clusterfx: DrainTimeout must be >= 0, got %v", c.Tuning.DrainTimeout)
 	}
-	if c.LeaseTTL < 0 {
-		return fmt.Errorf("clusterfx: LeaseTTL must be >= 0, got %v", c.LeaseTTL)
+	if c.Tuning.LeaseTTL < 0 {
+		return fmt.Errorf("clusterfx: LeaseTTL must be >= 0, got %v", c.Tuning.LeaseTTL)
 	}
-	if c.MaxDrift < 0 {
-		return fmt.Errorf("clusterfx: MaxDrift must be >= 0, got %v", c.MaxDrift)
+	if c.Tuning.MaxDrift < 0 {
+		return fmt.Errorf("clusterfx: MaxDrift must be >= 0, got %v", c.Tuning.MaxDrift)
 	}
-	if c.StepInterval < 0 {
-		return fmt.Errorf("clusterfx: StepInterval must be >= 0, got %v", c.StepInterval)
+	if c.Tuning.StepInterval < 0 {
+		return fmt.Errorf("clusterfx: StepInterval must be >= 0, got %v", c.Tuning.StepInterval)
 	}
-	if c.DiscoveryInterval < 0 {
-		return fmt.Errorf("clusterfx: DiscoveryInterval must be >= 0, got %v", c.DiscoveryInterval)
+	if c.Tuning.DiscoveryInterval < 0 {
+		return fmt.Errorf("clusterfx: DiscoveryInterval must be >= 0, got %v", c.Tuning.DiscoveryInterval)
 	}
-	if c.DiscoveryTimeout < 0 {
-		return fmt.Errorf("clusterfx: DiscoveryTimeout must be >= 0, got %v", c.DiscoveryTimeout)
+	if c.Tuning.DiscoveryTimeout < 0 {
+		return fmt.Errorf("clusterfx: DiscoveryTimeout must be >= 0, got %v", c.Tuning.DiscoveryTimeout)
 	}
-	if c.MetricsInterval < 0 {
-		return fmt.Errorf("clusterfx: MetricsInterval must be >= 0, got %v", c.MetricsInterval)
+	if c.Observability.MetricsInterval < 0 {
+		return fmt.Errorf("clusterfx: MetricsInterval must be >= 0, got %v", c.Observability.MetricsInterval)
 	}
-	if c.WALSegmentBytes < 0 {
-		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
+	if c.Tuning.WALSegmentBytes < 0 {
+		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.Tuning.WALSegmentBytes)
 	}
-	if c.WALDelay < 0 {
-		return fmt.Errorf("clusterfx: WALDelay must be >= 0, got %s", c.WALDelay)
+	if c.Tuning.WALDelay < 0 {
+		return fmt.Errorf("clusterfx: WALDelay must be >= 0, got %s", c.Tuning.WALDelay)
 	}
-	if c.TopKSampleRate < 0 {
-		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.TopKSampleRate)
+	if c.Observability.TopKSampleRate < 0 {
+		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.Observability.TopKSampleRate)
 	}
-	if c.MaxConcurrentCatchups < 0 {
-		return fmt.Errorf("clusterfx: MaxConcurrentCatchups must be >= 0 (got %d): %w", c.MaxConcurrentCatchups, statestore.ErrInvalidArg)
+	if c.Tuning.MaxConcurrentCatchups < 0 {
+		return fmt.Errorf("clusterfx: MaxConcurrentCatchups must be >= 0 (got %d): %w", c.Tuning.MaxConcurrentCatchups, statestore.ErrInvalidArg)
 	}
-	if c.MountConcurrency < 0 {
-		return fmt.Errorf("clusterfx: MountConcurrency must be >= 0 (got %d): %w", c.MountConcurrency, statestore.ErrInvalidArg)
+	if c.Tuning.MountConcurrency < 0 {
+		return fmt.Errorf("clusterfx: MountConcurrency must be >= 0 (got %d): %w", c.Tuning.MountConcurrency, statestore.ErrInvalidArg)
 	}
-	if c.LoopbackOnly {
+	if c.Security.LoopbackOnly {
 		if !tcp.IsLoopbackAddr(c.BindAddr) {
 			return fmt.Errorf("clusterfx: %w: BindAddr %q", tcp.ErrLoopbackOnly, c.BindAddr)
 		}
@@ -597,16 +599,25 @@ func (c Config) Validate() error {
 		if c.RaftAddr != "" && !tcp.IsLoopbackAddr(c.RaftAddr) {
 			return fmt.Errorf("clusterfx: %w: RaftAddr %q", tcp.ErrLoopbackOnly, c.RaftAddr)
 		}
+		if c.RaftAdvertiseAddr != "" && !tcp.IsLoopbackAddr(c.RaftAdvertiseAddr) {
+			return fmt.Errorf("clusterfx: %w: RaftAdvertiseAddr %q", tcp.ErrLoopbackOnly, c.RaftAdvertiseAddr)
+		}
 		if c.HTTPAddr != "" && !tcp.IsLoopbackAddr(c.HTTPAddr) {
 			return fmt.Errorf("clusterfx: %w: HTTPAddr %q", tcp.ErrLoopbackOnly, c.HTTPAddr)
 		}
 	}
-	if c.AuthToken == "" && len(c.AcceptedAuthTokens) > 0 {
+	if c.Security.AuthToken == "" && len(c.Security.AcceptedAuthTokens) > 0 {
 		return errors.New("clusterfx: AcceptedAuthTokens requires AuthToken")
 	}
+	if c.Security.DebugAuthToken != "" {
+		clusterDigests := clusternet.PasswordDigests(c.Security.AuthToken, c.Security.AcceptedAuthTokens)
+		if clusternet.MatchSecretDigest([]byte(c.Security.DebugAuthToken), clusterDigests) {
+			return errors.New("clusterfx: DebugAuthToken must not match AuthToken or AcceptedAuthTokens")
+		}
+	}
 	if c.RaftAddr != "" {
-		raftSrv := cmp.Or(c.RaftServerTLS, c.ServerTLS, c.TLSConfig)
-		raftCli := cmp.Or(c.RaftClientTLS, c.ClientTLS, c.TLSConfig)
+		raftSrv := cmp.Or(c.Security.RaftServerTLS, c.Security.ServerTLS, c.Security.TLSConfig)
+		raftCli := cmp.Or(c.Security.RaftClientTLS, c.Security.ClientTLS, c.Security.TLSConfig)
 		if err := raftcoord.ValidateRaftMTLS(raftSrv, raftCli); err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
 		}
@@ -618,7 +629,7 @@ func (c Config) Validate() error {
 		if strings.Contains(p.ID, "@") {
 			return fmt.Errorf("clusterfx: Peers[%d].ID %q must not contain '@'", i, p.ID)
 		}
-		if p.RaftAddr == "" {
+		if p.RaftAddr == "" && (p.ID != c.NodeID || (c.RaftAddr == "" && c.RaftAdvertiseAddr == "")) {
 			return fmt.Errorf("clusterfx: Peers[%d].RaftAddr is required", i)
 		}
 		if len(c.Join) == 0 && !c.NoBootstrap && p.ID != c.NodeID && p.Addr == "" {
@@ -715,7 +726,7 @@ func (c Config) estimateKVReplicasPerNode() int {
 }
 
 func (c Config) estimateQueueReplicasPerNode() int {
-	if c.QueueUseMemColdIndex || !c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	if c.Tuning.QueueUseMemColdIndex || !c.ShardKinds.Accepts(cluster.ShardKindQueue) {
 		return 0
 	}
 	return c.estimateReplicasPerNode(c.QueueShardCount)
@@ -726,8 +737,8 @@ func (c Config) isJoiningUnknownClusterSize() bool {
 }
 
 func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
-	if c.IdemPebbleCacheBytes > 0 {
-		return c.IdemPebbleCacheBytes, nil
+	if c.Tuning.IdemPebbleCacheBytes > 0 {
+		return c.Tuning.IdemPebbleCacheBytes, nil
 	}
 	if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
 		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
@@ -745,24 +756,24 @@ func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
 }
 
 func (c Config) resolvedKVCacheBytes() (int64, error) {
-	if c.KVCacheBytes > 0 {
-		return c.KVCacheBytes, nil
+	if c.Tuning.KVCacheBytes > 0 {
+		return c.Tuning.KVCacheBytes, nil
 	}
 	var kvReplicas, queueReplicas int
-	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+	if c.KVShardCount > 0 && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
 		kvReplicas = c.estimateKVReplicasPerNode()
 	}
-	if c.QueueShardCount > 0 && !c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvReplicas == 0 && queueReplicas == 0 {
 		return cluster.DefaultKVCacheBytes, nil
 	}
-	kvMemTableBytes := c.KVMemTableBytes
+	kvMemTableBytes := c.Tuning.KVMemTableBytes
 	if kvMemTableBytes == 0 {
 		kvMemTableBytes = cluster.DefaultKVMemTableBytes
 	}
-	queueMemTableBytes := c.QueueColdIndexMemTableBytes
+	queueMemTableBytes := c.Tuning.QueueColdIndexMemTableBytes
 	if queueMemTableBytes == 0 {
 		queueMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
 	}
@@ -812,16 +823,16 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 	}
 
 	var kvPebbleReplicas, queuePebbleReplicas int
-	if kvReplicas > 0 && !c.KVUseMemEngine {
+	if kvReplicas > 0 && !c.Tuning.KVUseMemEngine {
 		kvPebbleReplicas = kvReplicas
 	}
-	if queueReplicas > 0 && !c.QueueUseMemColdIndex {
+	if queueReplicas > 0 && !c.Tuning.QueueUseMemColdIndex {
 		queuePebbleReplicas = queueReplicas
 	}
 
 	var kvCacheBytes int64
 	if kvPebbleReplicas > 0 || queuePebbleReplicas > 0 ||
-		(!c.hasBootstrapShards() && ((!c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)) || (!c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)))) {
+		(!c.hasBootstrapShards() && ((!c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)) || (!c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)))) {
 		resolved, err := c.resolvedKVCacheBytes()
 		if err != nil {
 			return cluster.NodeMemoryPlan{}, 0, err
@@ -838,32 +849,32 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		idemCacheBytes = resolved
 	}
 
-	walMaxPending := c.WALMaxPendingBytes
+	walMaxPending := c.Admission.WALMaxPendingBytes
 	if walMaxPending < 0 {
 		walMaxPending = 0
 	} else if walMaxPending == 0 {
 		walMaxPending = cluster.DefaultWALMaxPendingBytes
 	}
 
-	perShardMaxQueue := c.QueueArenaMaxBytes
+	perShardMaxQueue := c.Tuning.QueueArenaMaxBytes
 	if perShardMaxQueue < 0 {
 		perShardMaxQueue = 0
 	}
 
 	budgetCfg := cluster.NodeMemoryBudgetConfig{
-		NodeTotalBytes:             c.NodeMemoryTotalBytes,
+		NodeTotalBytes:             c.Admission.NodeMemoryTotalBytes,
 		RunReplicas:                runReplicas,
 		QueueReplicas:              queueReplicas,
 		KVReplicas:                 kvReplicas,
 		IdemReplicas:               idemReplicas,
-		NodeRunArenaBudgetBytes:    c.NodeRunArenaBudgetBytes,
-		NodeQueueArenaBudgetBytes:  c.NodeQueueArenaBudgetBytes,
+		NodeRunArenaBudgetBytes:    c.Admission.NodeRunArenaBudgetBytes,
+		NodeQueueArenaBudgetBytes:  c.Admission.NodeQueueArenaBudgetBytes,
 		KVCacheBytes:               kvCacheBytes,
 		IdemPebbleCacheBytes:       idemCacheBytes,
-		NodeTailBudgetBytes:        c.NodeTailBudgetBytes,
-		NodeStagingBudgetBytes:     c.NodeStagingBudgetBytes,
+		NodeTailBudgetBytes:        c.Admission.NodeTailBudgetBytes,
+		NodeStagingBudgetBytes:     c.Admission.NodeStagingBudgetBytes,
 		WALMaxPendingBytes:         walMaxPending,
-		PerShardMaxRunArenaBytes:   int64(c.RunArenaBytes),
+		PerShardMaxRunArenaBytes:   int64(c.Tuning.RunArenaBytes),
 		PerShardMaxQueueArenaBytes: perShardMaxQueue,
 		UnknownReplicaCounts:       isJoiningUnknown,
 	}
@@ -872,10 +883,10 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
 		return plan, 0, err
 	}
-	if c.RunIndexBudgetBytes > 0 {
-		budgetCfg.RunIndexBudgetBytes = c.RunIndexBudgetBytes
+	if c.Tuning.RunIndexBudgetBytes > 0 {
+		budgetCfg.RunIndexBudgetBytes = c.Tuning.RunIndexBudgetBytes
 		plan, err := cluster.PlanNodeMemoryBudget(budgetCfg)
-		return plan, c.RunIndexBudgetBytes, err
+		return plan, c.Tuning.RunIndexBudgetBytes, err
 	}
 
 	// Auto-derive RunIndexBudgetBytes when not explicitly configured, clamping
@@ -888,17 +899,17 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 	}
 	minRequiredRunIdx := cluster.MinAutoRunIndexBudgetBytes
 	if runReplicas > 0 {
-		opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
-		opts = append(opts, c.EngineOpts...)
+		opts := make([]engine.Option, 0, len(c.Tuning.EngineOpts)+4)
+		opts = append(opts, c.Tuning.EngineOpts...)
 		opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(cluster.MinAutoRunIndexBudgetBytes)))
-		if c.RunMaxRuns > 0 {
-			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+		if c.Tuning.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(c.Tuning.RunMaxRuns))
 		}
-		if c.RunIndexSprigs > 0 {
-			opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+		if c.Tuning.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(c.Tuning.RunIndexSprigs))
 		}
-		if c.RunArenaBytes > 0 {
-			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+		if c.Tuning.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(c.Tuning.RunArenaBytes))
 		}
 		maxRuns, initialRuns, numSprigs, _ := engine.ResolveRunIndexSizing(opts...)
 		if perReplica, estErr := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); estErr == nil && perReplica > 0 {
@@ -914,7 +925,7 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 	}
 
 	var defaultAutoRunIdx int64
-	if c.NodeMemoryTotalBytes == 0 {
+	if c.Admission.NodeMemoryTotalBytes == 0 {
 		defaultAutoRunIdx = cluster.DefaultAutoRunIndexBudgetBytes()
 	} else {
 		defaultAutoRunIdx = (basePlan.NodeTotalBytes/100)*40 + ((basePlan.NodeTotalBytes%100)*40)/100
@@ -979,25 +990,22 @@ func ceilPercentInverse(v, pct int64) int64 {
 func (c Config) transportConfig(logr logger.Logger) tcp.Config {
 	totalShards := c.ShardCount + c.IdemShardCount + c.KVShardCount + c.QueueShardCount
 	tcpCfg := tcp.Config{
-		TLSConfig:                 c.TLSConfig,
-		ServerTLSConfig:           cmp.Or(c.ServerTLS, c.TLSConfig),
-		ClientTLSConfig:           cmp.Or(c.ClientTLS, c.TLSConfig),
-		AuthToken:                 c.AuthToken,
-		AcceptedAuthTokens:        c.AcceptedAuthTokens,
-		LoopbackOnly:              c.LoopbackOnly,
+		TLSConfig:                 c.Security.TLSConfig,
+		ServerTLSConfig:           cmp.Or(c.Security.ServerTLS, c.Security.TLSConfig),
+		ClientTLSConfig:           cmp.Or(c.Security.ClientTLS, c.Security.TLSConfig),
+		AuthToken:                 c.Security.AuthToken,
+		AcceptedAuthTokens:        c.Security.AcceptedAuthTokens,
+		LoopbackOnly:              c.Security.LoopbackOnly,
 		Logger:                    logr,
 		MaxConcurrentReplHandlers: max(512, 8*totalShards),
 		MaxConcurrentBulkHandlers: max(256, 4*totalShards),
 		MaxNodeBulkRecvBytes:      cluster.DefaultNodeBulkRecvBudgetBytes(),
 	}
-	// Reserve headroom above ClaimWorkLimit on the bulk lane so parked
-	// ClaimWork long-polls cannot starve snapshots, catchup, or KV/Queue bulk
-	// reads. Only enable when queue shards are configured or the
-	// node explicitly advertises Queue in a non-zero ShardKinds set so
-	// Run/Idem/KV-only clusters with zero-valued ShardKinds keep the default
-	// bulk handler concurrency.
-	if c.QueueShardCount > 0 || (c.ShardKinds != 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue)) {
-		effectiveClaimWorkLimit := c.ClaimWorkLimit
+	// a joining node can receive queue shards even when QueueShardCount is zero.
+	// parked ClaimWork calls must leave bulk handlers for snapshots and reads.
+	joining := c.NoBootstrap || len(c.Join) > 0 || len(c.Seeds) > 0
+	if c.QueueShardCount > 0 || ((joining || c.ShardKinds != 0) && c.ShardKinds.Accepts(cluster.ShardKindQueue)) {
+		effectiveClaimWorkLimit := c.Tuning.ClaimWorkLimit
 		if effectiveClaimWorkLimit <= 0 {
 			effectiveClaimWorkLimit = cluster.DefaultClaimWorkLimit
 		}
@@ -1010,76 +1018,79 @@ func (c Config) transportConfig(logr logger.Logger) tcp.Config {
 }
 
 func (c Config) withDefaults() Config {
-	if c.Metrics == "" {
-		c.Metrics = MetricsPrometheus
+	if c.Observability.Metrics == "" {
+		c.Observability.Metrics = MetricsPrometheus
 	}
-	if c.DrainTimeout <= 0 {
-		c.DrainTimeout = defaultDrainTimeout
+	if c.Tuning.DrainTimeout <= 0 {
+		c.Tuning.DrainTimeout = defaultDrainTimeout
 	}
-	if c.IdemPebbleCacheBytes == 0 {
+	if c.Tuning.IdemPebbleCacheBytes == 0 {
 		if resolved, err := c.resolvedIdemPebbleCacheBytes(); err == nil && resolved > 0 {
-			c.IdemPebbleCacheBytes = resolved
+			c.Tuning.IdemPebbleCacheBytes = resolved
 		} else {
-			c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+			c.Tuning.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
 		}
 	}
-	if c.KVCacheBytes == 0 {
+	if c.Tuning.KVCacheBytes == 0 {
 		if resolved, err := c.resolvedKVCacheBytes(); err == nil && resolved > 0 {
-			c.KVCacheBytes = resolved
+			c.Tuning.KVCacheBytes = resolved
 		} else {
-			c.KVCacheBytes = cluster.DefaultKVCacheBytes
+			c.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
 		}
 	}
-	if c.KVMemTableBytes == 0 {
-		c.KVMemTableBytes = cluster.DefaultKVMemTableBytes
+	if c.Tuning.KVMemTableBytes == 0 {
+		c.Tuning.KVMemTableBytes = cluster.DefaultKVMemTableBytes
 	}
-	if c.QueueColdIndexMemTableBytes == 0 {
-		c.QueueColdIndexMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
+	if c.Tuning.QueueColdIndexMemTableBytes == 0 {
+		c.Tuning.QueueColdIndexMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
 	}
-	if c.QueueArenaMaxBytes == 0 {
-		c.QueueArenaMaxBytes = queueengine.DefaultQueueArenaMaxBytes
+	if c.Tuning.QueueArenaMaxBytes == 0 {
+		c.Tuning.QueueArenaMaxBytes = queueengine.DefaultQueueArenaMaxBytes
 	}
-	if c.QueueReadyHubMaxEntries == 0 {
-		c.QueueReadyHubMaxEntries = queueengine.DefaultReadyHubMaxEntries
+	if c.Tuning.QueueReadyHubMaxEntries == 0 {
+		c.Tuning.QueueReadyHubMaxEntries = queueengine.DefaultReadyHubMaxEntries
 	}
-	if c.QueueReadyHubMaxEntriesPerScope == 0 {
-		c.QueueReadyHubMaxEntriesPerScope = queueengine.DefaultReadyHubMaxEntriesPerScope
+	if c.Tuning.QueueReadyHubMaxEntriesPerScope == 0 {
+		c.Tuning.QueueReadyHubMaxEntriesPerScope = queueengine.DefaultReadyHubMaxEntriesPerScope
 	}
-	if c.WALMaxPendingBytes == 0 {
-		c.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
+	if c.Admission.WALMaxPendingBytes == 0 {
+		c.Admission.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
 	}
-	if c.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+	if c.Tuning.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
 		if _, resolved, err := c.planNodeMemoryBudget(); err == nil && resolved > 0 {
-			c.RunIndexBudgetBytes = resolved
+			c.Tuning.RunIndexBudgetBytes = resolved
 		} else {
-			c.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
+			c.Tuning.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
 		}
 	}
-	if !c.DisableDiskAdmission {
-		if c.MinFreeDiskBytes == 0 {
+	if !c.Admission.DisableDiskAdmission {
+		if c.Admission.MinFreeDiskBytes == 0 {
 			minFree := cluster.DefaultMinFreeDiskBytes
-			if c.WALSegmentBytes > 0 {
-				if twoSegs := uint64(c.WALSegmentBytes) * 2; twoSegs > minFree {
+			if c.Tuning.WALSegmentBytes > 0 {
+				if twoSegs := uint64(c.Tuning.WALSegmentBytes) * 2; twoSegs > minFree {
 					minFree = twoSegs
 				}
 			}
-			c.MinFreeDiskBytes = minFree
+			c.Admission.MinFreeDiskBytes = minFree
 		}
-		if c.DiskRejectUsedPct == 0 {
-			c.DiskRejectUsedPct = cluster.DefaultDiskRejectUsedPct
+		if c.Admission.DiskRejectUsedPct == 0 {
+			c.Admission.DiskRejectUsedPct = cluster.DefaultDiskRejectUsedPct
 		}
-		if c.DiskRecoverUsedPct == 0 {
-			c.DiskRecoverUsedPct = min(cluster.DefaultDiskRecoverUsedPct, max(1, c.DiskRejectUsedPct-5))
+		if c.Admission.DiskRecoverUsedPct == 0 {
+			c.Admission.DiskRecoverUsedPct = min(cluster.DefaultDiskRecoverUsedPct, max(1, c.Admission.DiskRejectUsedPct-5))
 		}
-		if c.DiskProbeInterval == 0 {
-			c.DiskProbeInterval = cluster.DefaultDiskProbeInterval
+		if c.Admission.DiskProbeInterval == 0 {
+			c.Admission.DiskProbeInterval = cluster.DefaultDiskProbeInterval
 		}
 	}
-	if c.ClaimWorkLimit == 0 {
-		c.ClaimWorkLimit = cluster.DefaultClaimWorkLimit
+	if c.Tuning.ClaimWorkLimit == 0 {
+		c.Tuning.ClaimWorkLimit = cluster.DefaultClaimWorkLimit
 	}
-	if c.MaxConcurrentCatchups == 0 {
-		c.MaxConcurrentCatchups = cluster.DefaultMaxConcurrentCatchups
+	if c.Tuning.MaxConcurrentCatchups == 0 {
+		c.Tuning.MaxConcurrentCatchups = cluster.DefaultMaxConcurrentCatchups
+	}
+	if c.Tuning.CatchupBandwidthBytesPerSec == 0 {
+		c.Tuning.CatchupBandwidthBytesPerSec = DefaultCatchupBandwidthBytesPerSec
 	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -1087,13 +1098,20 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+func (c Config) resolvedCatchupBandwidthBytesPerSec() int64 {
+	if c.Tuning.CatchupBandwidthBytesPerSec > 0 {
+		return c.Tuning.CatchupBandwidthBytesPerSec
+	}
+	return 0
+}
+
 // ClientTransport returns a *tcp.Transport configured with this Config's client
 // TLS, AuthToken, and LoopbackOnly settings for dialing nodes in this cluster.
 func (c Config) ClientTransport() *tcp.Transport {
 	return tcp.New(tcp.Config{
-		ClientTLSConfig: cmp.Or(c.ClientTLS, c.TLSConfig),
-		AuthToken:       c.AuthToken,
-		LoopbackOnly:    c.LoopbackOnly,
+		ClientTLSConfig: cmp.Or(c.Security.ClientTLS, c.Security.TLSConfig),
+		AuthToken:       c.Security.AuthToken,
+		LoopbackOnly:    c.Security.LoopbackOnly,
 	})
 }
 
@@ -1115,6 +1133,7 @@ type Store struct {
 	ctrl                       *cluster.Controller
 	node                       *cluster.Node
 	nodePtr                    atomic.Pointer[cluster.Node]
+	replicaHealthFn            func(shardID uint32) replicaHealth
 	healthSrv                  *http.Server
 	healthDone                 chan struct{}
 	runCtx                     context.Context
@@ -1274,6 +1293,18 @@ func (s *Store) readySnapshot() (bool, map[string]any) {
 	if st.Reason != "" {
 		details["reason"] = st.Reason
 	}
+	if st.WALHalted {
+		details["wal_halted"] = true
+	}
+	if st.DiskFull {
+		details["disk_full"] = true
+	}
+	if st.UnhealthyShards > 0 {
+		details["unhealthy_shards"] = st.UnhealthyShards
+	}
+	if st.ApplyStalledShards > 0 {
+		details["apply_stalled_shards"] = st.ApplyStalledShards
+	}
 	return st.Status == statusReady, details
 }
 
@@ -1317,7 +1348,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		appliedGoMemLimit    int64
 		skippedGoMemLimitEnv bool
 	)
-	if cfg.ApplyProcessGoMemLimit {
+	if cfg.Admission.ApplyProcessGoMemLimit {
 		appliedGoMemLimit, skippedGoMemLimitEnv = cluster.ApplyGoMemLimit(memPlan.RecommendedGoMemLimit)
 	}
 	s.logr.Info("configured node memory budget",
@@ -1326,9 +1357,17 @@ func (s *Store) startLocked(ctx context.Context) error {
 		"off_heap_reserved", memPlan.OffHeapReservedBytes,
 		"go_mem_limit", appliedGoMemLimit,
 		"recommended_go_mem_limit", memPlan.RecommendedGoMemLimit,
-		"apply_process_go_mem_limit", cfg.ApplyProcessGoMemLimit,
+		"apply_process_go_mem_limit", cfg.Admission.ApplyProcessGoMemLimit,
 		"skipped_env", skippedGoMemLimitEnv,
 	)
+
+	var slogr *slog.Logger
+	if s.logr != nil {
+		slogr = s.logr.SLog()
+	}
+	if slogr == nil {
+		slogr = slog.Default()
+	}
 
 	if cfg.DataDir != "" {
 		if _, err := cluster.EnsureDataDirFormat(cfg.DataDir); err != nil {
@@ -1396,26 +1435,27 @@ func (s *Store) startLocked(ctx context.Context) error {
 			ID:                cfg.NodeID,
 			Addr:              advertiseAddr,
 			RaftAddr:          cfg.RaftAddr,
+			RaftAdvertiseAddr: cfg.RaftAdvertiseAddr,
 			Peers:             peers,
 			NoBootstrap:       cfg.NoBootstrap,
 			Join:              cfg.Join,
 			BootstrapExpect:   raftBootstrapExpect,
-			DNSResolver:       cfg.DNSResolver,
+			DNSResolver:       cfg.Tuning.DNSResolver,
 			Transport:         tr,
-			DiscoveryInterval: cfg.DiscoveryInterval,
-			DiscoveryTimeout:  cfg.DiscoveryTimeout,
+			DiscoveryInterval: cfg.Tuning.DiscoveryInterval,
+			DiscoveryTimeout:  cfg.Tuning.DiscoveryTimeout,
 			DataDir:           filepath.Join(cfg.DataDir, "raft"),
-			InMemory:          cfg.InMemoryRaft,
+			InMemory:          cfg.Tuning.InMemoryRaft,
 			Clock:             cfg.Clock,
-			LeaseTTL:          cfg.LeaseTTL,
-			MaxDrift:          cfg.MaxDrift,
-			TLSConfig:         cfg.TLSConfig,
-			RaftServerTLS:     cmp.Or(cfg.RaftServerTLS, cfg.ServerTLS, cfg.TLSConfig),
-			RaftClientTLS:     cmp.Or(cfg.RaftClientTLS, cfg.ClientTLS, cfg.TLSConfig),
-			LoopbackOnly:      cfg.LoopbackOnly,
+			LeaseTTL:          cfg.Tuning.LeaseTTL,
+			MaxDrift:          cfg.Tuning.MaxDrift,
+			TLSConfig:         cfg.Security.TLSConfig,
+			RaftServerTLS:     cmp.Or(cfg.Security.RaftServerTLS, cfg.Security.ServerTLS, cfg.Security.TLSConfig),
+			RaftClientTLS:     cmp.Or(cfg.Security.RaftClientTLS, cfg.Security.ClientTLS, cfg.Security.TLSConfig),
+			LoopbackOnly:      cfg.Security.LoopbackOnly,
 			Logger:            s.logr.With("component", "raft"),
-			MetricsInterval:   cfg.MetricsInterval,
-			TuneRaft:          cfg.TuneRaft,
+			MetricsInterval:   cfg.Observability.MetricsInterval,
+			TuneRaft:          cfg.Tuning.TuneRaft,
 		}
 		rc, err := raftcoord.New(rcfg)
 		if err != nil {
@@ -1430,9 +1470,10 @@ func (s *Store) startLocked(ctx context.Context) error {
 
 		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
 			Clock:        cfg.Clock,
-			LeaseTTL:     cfg.LeaseTTL,
-			MaxDrift:     cfg.MaxDrift,
-			StepInterval: cfg.StepInterval,
+			LeaseTTL:     cfg.Tuning.LeaseTTL,
+			MaxDrift:     cfg.Tuning.MaxDrift,
+			StepInterval: cfg.Tuning.StepInterval,
+			Logger:       slogr.With("component", "controller"),
 			TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
 				n := s.nodePtr.Load()
 				if n == nil {
@@ -1453,6 +1494,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 			Transport: tr,
 			Seeds:     cfg.Seeds,
 			Clock:     cfg.Clock,
+			Logger:    slogr.With("component", "remote_coordinator"),
 		})
 		if err != nil {
 			_ = s.closeAll()
@@ -1467,86 +1509,88 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if cfg.ReplicationFactor == 2 || cfg.ReplicationFactor == 3 {
 		nodeRF = cfg.ReplicationFactor
 	}
-	nodeRunArenaBudget := cfg.NodeRunArenaBudgetBytes
+	nodeRunArenaBudget := cfg.Admission.NodeRunArenaBudgetBytes
 	if nodeRunArenaBudget == 0 {
 		nodeRunArenaBudget = memPlan.NodeRunArenaBudgetBytes
 	}
-	nodeQueueArenaBudget := cfg.NodeQueueArenaBudgetBytes
-	if nodeQueueArenaBudget == 0 && cfg.QueueArenaMaxBytes >= 0 {
+	nodeQueueArenaBudget := cfg.Admission.NodeQueueArenaBudgetBytes
+	if nodeQueueArenaBudget == 0 && cfg.Tuning.QueueArenaMaxBytes >= 0 {
 		nodeQueueArenaBudget = memPlan.NodeQueueArenaBudgetBytes
 	}
 	nodeQueueFinalizeBudget := memPlan.NodeQueueFinalizeBudgetBytes
-	nodeTailBudget := cfg.NodeTailBudgetBytes
+	nodeTailBudget := cfg.Admission.NodeTailBudgetBytes
 	if nodeTailBudget == 0 {
 		nodeTailBudget = memPlan.NodeTailBudgetBytes
 	}
-	nodeStagingBudget := cfg.NodeStagingBudgetBytes
+	nodeStagingBudget := cfg.Admission.NodeStagingBudgetBytes
 	if nodeStagingBudget == 0 {
 		nodeStagingBudget = memPlan.NodeStagingBudgetBytes
 	}
+	catchupBandwidth := cfg.resolvedCatchupBandwidthBytesPerSec()
 
 	nodeCfg := cluster.NodeConfig{
-		NodeID:                      cfg.NodeID,
-		Addr:                        advertiseAddr,
-		AZ:                          cfg.AZ,
-		ShardKinds:                  cfg.ShardKinds,
-		BootID:                      cfg.BootID,
-		Voter:                       isVoter,
-		RF:                          nodeRF,
-		DataDir:                     cfg.DataDir,
-		WALDir:                      cfg.WALDir,
-		Clock:                       cfg.Clock,
-		Coordinator:                 s.coord,
-		Controller:                  s.ctrl,
-		Transport:                   tr,
-		WALSegmentBytes:                 cfg.WALSegmentBytes,
-		WALDelay:                        cfg.WALDelay,
-		WALMaxPendingBytes:              cfg.WALMaxPendingBytes,
-		NodeMemoryTotalBytes:            cfg.NodeMemoryTotalBytes,
+		NodeID:                          cfg.NodeID,
+		Addr:                            advertiseAddr,
+		AZ:                              cfg.AZ,
+		ShardKinds:                      cfg.ShardKinds,
+		BootID:                          cfg.BootID,
+		Voter:                           isVoter,
+		RF:                              nodeRF,
+		DataDir:                         cfg.DataDir,
+		WALDir:                          cfg.WALDir,
+		Clock:                           cfg.Clock,
+		Coordinator:                     s.coord,
+		Controller:                      s.ctrl,
+		Transport:                       tr,
+		Logger:                          slogr.With("component", "node"),
+		WALSegmentBytes:                 cfg.Tuning.WALSegmentBytes,
+		WALDelay:                        cfg.Tuning.WALDelay,
+		WALMaxPendingBytes:              cfg.Admission.WALMaxPendingBytes,
+		NodeMemoryTotalBytes:            cfg.Admission.NodeMemoryTotalBytes,
 		NodeRunArenaBudgetBytes:         nodeRunArenaBudget,
 		NodeQueueArenaBudgetBytes:       nodeQueueArenaBudget,
 		NodeQueueFinalizeBudgetBytes:    nodeQueueFinalizeBudget,
 		NodeTailBudgetBytes:             nodeTailBudget,
 		NodeStagingBudgetBytes:          nodeStagingBudget,
-		StuckFenceEscalateBytes:         cfg.StuckFenceEscalateBytes,
-		StuckFenceEscalateAfter:         cfg.StuckFenceEscalateAfter,
-		DisableLZ4WAL:                   cfg.DisableLZ4WAL,
-		ReportInterval:                  cfg.ReportInterval,
+		StuckFenceEscalateBytes:         cfg.Tuning.StuckFenceEscalateBytes,
+		StuckFenceEscalateAfter:         cfg.Tuning.StuckFenceEscalateAfter,
+		DisableLZ4WAL:                   cfg.Tuning.DisableLZ4WAL,
+		ReportInterval:                  cfg.Tuning.ReportInterval,
 		KeyTTL:                          cfg.KeyTTL,
-		ClaimTTL:                        cfg.ClaimTTL,
-		RunMaxRuns:                      cfg.RunMaxRuns,
-		RunIndexSprigs:                  cfg.RunIndexSprigs,
-		RunArenaBytes:                   cfg.RunArenaBytes,
-		RunFlushAge:                     cfg.RunFlushAge,
-		RunHighWaterMark:                cfg.RunHighWaterMark,
-		RunMaintInterval:                cfg.RunMaintInterval,
-		RunIndexBudgetBytes:             cfg.RunIndexBudgetBytes,
-		EngineOpts:                      cfg.EngineOpts,
-		IdemPebbleCacheBytes:            cfg.IdemPebbleCacheBytes,
-		KVUseMemEngine:                  cfg.KVUseMemEngine,
-		KVCacheBytes:                    cfg.KVCacheBytes,
-		KVMemTableBytes:                 cfg.KVMemTableBytes,
-		QueueUseMemCold:                 cfg.QueueUseMemCold,
-		QueueUseMemColdIndex:            cfg.QueueUseMemColdIndex,
-		QueueColdIndexMemTableBytes:     cfg.QueueColdIndexMemTableBytes,
-		QueueArenaMaxBytes:              cfg.QueueArenaMaxBytes,
-		QueueReadyHubMaxEntries:         cfg.QueueReadyHubMaxEntries,
-		QueueReadyHubMaxEntriesPerScope: cfg.QueueReadyHubMaxEntriesPerScope,
-		ClaimWorkLimit:                  cfg.ClaimWorkLimit,
-		MaxConcurrentCatchups:           cfg.MaxConcurrentCatchups,
-		MountConcurrency:                cfg.MountConcurrency,
-		AckTimeout:                      cfg.AckTimeout,
-		TopKSampleRate:                  cfg.TopKSampleRate,
-		ReplMaxInFlightBatches:          cfg.ReplMaxInFlightBatches,
-		ReplMaxInFlightBulkBatches:      cfg.ReplMaxInFlightBulkBatches,
-		ReplMaxInFlightBytes:            cfg.ReplMaxInFlightBytes,
-		ReplMaxBulkBatchBytes:           cfg.ReplMaxBulkBatchBytes,
+		RunMaxRuns:                      cfg.Tuning.RunMaxRuns,
+		RunIndexSprigs:                  cfg.Tuning.RunIndexSprigs,
+		RunArenaBytes:                   cfg.Tuning.RunArenaBytes,
+		RunFlushAge:                     cfg.Tuning.RunFlushAge,
+		RunHighWaterMark:                cfg.Tuning.RunHighWaterMark,
+		RunMaintInterval:                cfg.Tuning.RunMaintInterval,
+		RunIndexBudgetBytes:             cfg.Tuning.RunIndexBudgetBytes,
+		EngineOpts:                      cfg.Tuning.EngineOpts,
+		IdemPebbleCacheBytes:            cfg.Tuning.IdemPebbleCacheBytes,
+		KVUseMemEngine:                  cfg.Tuning.KVUseMemEngine,
+		KVCacheBytes:                    cfg.Tuning.KVCacheBytes,
+		KVMemTableBytes:                 cfg.Tuning.KVMemTableBytes,
+		QueueUseMemCold:                 cfg.Tuning.QueueUseMemCold,
+		QueueUseMemColdIndex:            cfg.Tuning.QueueUseMemColdIndex,
+		QueueColdIndexMemTableBytes:     cfg.Tuning.QueueColdIndexMemTableBytes,
+		QueueArenaMaxBytes:              cfg.Tuning.QueueArenaMaxBytes,
+		QueueReadyHubMaxEntries:         cfg.Tuning.QueueReadyHubMaxEntries,
+		QueueReadyHubMaxEntriesPerScope: cfg.Tuning.QueueReadyHubMaxEntriesPerScope,
+		ClaimWorkLimit:                  cfg.Tuning.ClaimWorkLimit,
+		MaxConcurrentCatchups:           cfg.Tuning.MaxConcurrentCatchups,
+		CatchupBandwidthBytesPerSec:     catchupBandwidth,
+		MountConcurrency:                cfg.Tuning.MountConcurrency,
+		AckTimeout:                      cfg.Tuning.AckTimeout,
+		TopKSampleRate:                  cfg.Observability.TopKSampleRate,
+		ReplMaxInFlightBatches:          cfg.Tuning.ReplMaxInFlightBatches,
+		ReplMaxInFlightBulkBatches:      cfg.Tuning.ReplMaxInFlightBulkBatches,
+		ReplMaxInFlightBytes:            cfg.Tuning.ReplMaxInFlightBytes,
+		ReplMaxBulkBatchBytes:           cfg.Tuning.ReplMaxBulkBatchBytes,
 	}
-	if !cfg.DisableDiskAdmission {
-		nodeCfg.MinFreeDiskBytes = cfg.MinFreeDiskBytes
-		nodeCfg.DiskRejectUsedPct = cfg.DiskRejectUsedPct
-		nodeCfg.DiskRecoverUsedPct = cfg.DiskRecoverUsedPct
-		nodeCfg.DiskProbeInterval = cfg.DiskProbeInterval
+	if !cfg.Admission.DisableDiskAdmission {
+		nodeCfg.MinFreeDiskBytes = cfg.Admission.MinFreeDiskBytes
+		nodeCfg.DiskRejectUsedPct = cfg.Admission.DiskRejectUsedPct
+		nodeCfg.DiskRecoverUsedPct = cfg.Admission.DiskRecoverUsedPct
+		nodeCfg.DiskProbeInterval = cfg.Admission.DiskProbeInterval
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {
@@ -1598,6 +1642,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 }
 
 func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
+	selfRaftAddr := cmp.Or(s.cfg.RaftAdvertiseAddr, s.cfg.RaftAddr)
 	if len(s.cfg.Peers) == 0 {
 		// with Join, discovery finds the voters.  a Peers list with only
 		// this node sets the voter target in the routing table to 1, and the
@@ -1607,7 +1652,7 @@ func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
 		}
 		return []raftcoord.Peer{{
 			ID:       s.cfg.NodeID,
-			RaftAddr: s.cfg.RaftAddr,
+			RaftAddr: selfRaftAddr,
 			Addr:     advertiseAddr,
 			Voter:    true,
 		}}
@@ -1615,12 +1660,18 @@ func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
 	peers := make([]raftcoord.Peer, 0, len(s.cfg.Peers))
 	for _, p := range s.cfg.Peers {
 		addr := p.Addr
-		if p.ID == s.cfg.NodeID && addr == "" {
-			addr = advertiseAddr
+		raftAddr := p.RaftAddr
+		if p.ID == s.cfg.NodeID {
+			if addr == "" {
+				addr = advertiseAddr
+			}
+			if raftAddr == "" {
+				raftAddr = selfRaftAddr
+			}
 		}
 		peers = append(peers, raftcoord.Peer{
 			ID:       p.ID,
-			RaftAddr: p.RaftAddr,
+			RaftAddr: raftAddr,
 			Addr:     addr,
 			Voter:    p.Voter,
 		})
@@ -1663,11 +1714,11 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 					NumQueueShards:   s.cfg.QueueShardCount,
 					MinFormatVersion: cluster.MinSupportedFormatVersion,
 				}
-				if s.cfg.LeaseTTL > 0 {
-					cmd.LeaseTTLMS = s.cfg.LeaseTTL.Milliseconds()
+				if s.cfg.Tuning.LeaseTTL > 0 {
+					cmd.LeaseTTLMS = s.cfg.Tuning.LeaseTTL.Milliseconds()
 				}
-				if s.cfg.MaxDrift > 0 {
-					cmd.MaxDriftMS = s.cfg.MaxDrift.Milliseconds()
+				if s.cfg.Tuning.MaxDrift > 0 {
+					cmd.MaxDriftMS = s.cfg.Tuning.MaxDrift.Milliseconds()
 				}
 				_, err := s.coord.Propose(ctx, cmd)
 				if err == nil || errors.Is(err, cluster.ErrAlreadyExists) {
@@ -1752,10 +1803,11 @@ func (s *Store) runLoop(ctx context.Context) error {
 }
 
 func (s *Store) isRemoved() bool {
-	if s.coord == nil {
+	coord := s.currentCoord()
+	if coord == nil {
 		return false
 	}
-	tbl := s.coord.Table()
+	tbl := coord.Table()
 	if tbl == nil {
 		return false
 	}
@@ -1806,14 +1858,42 @@ func (s *Store) drainCut() bool {
 }
 
 // Stop gracefully drains primary shard ownership to in-sync followers (unless
-// SkipDrain is set or CutDrain was called) and closes all listeners, engines,
-// WAL, and coordinator resources.
+// SkipDrain is set or CutDrain was called), transfers Raft leadership when this
+// node is the coordinator leader, and closes all listeners, engines, WAL, and
+// coordinator resources.
 func (s *Store) Stop(ctx context.Context) error {
 	var stopErr error
 	s.stopOnce.Do(func() {
 		s.draining.Store(true)
-		if !s.cfg.SkipDrain && !s.drainCut() && s.startedFlag.Load() && !s.closed.Load() {
+		if !s.cfg.Tuning.SkipDrain && !s.drainCut() && s.startedFlag.Load() && !s.closed.Load() {
+			drainStarted := time.Now()
 			stopErr = s.drainPrimaries(ctx)
+			if s.raftCoord != nil && !s.drainCut() {
+				remaining := s.cfg.Tuning.DrainTimeout - time.Since(drainStarted)
+				if remaining > 0 {
+					if remaining > raftTransferLeadershipTimeout {
+						remaining = raftTransferLeadershipTimeout
+					}
+					raftTransferCtx, cancel := context.WithTimeout(ctx, remaining)
+					stopCut := make(chan struct{})
+					go func() {
+						select {
+						case <-s.cut:
+							cancel()
+						case <-stopCut:
+						case <-raftTransferCtx.Done():
+						}
+					}()
+					if err := s.raftCoord.TransferLeadership(raftTransferCtx); err != nil {
+						s.logr.Warn("raft leadership transfer during graceful shutdown failed",
+							"node_id", s.cfg.NodeID,
+							"err", err,
+						)
+					}
+					close(stopCut)
+					cancel()
+				}
+			}
 		}
 		if closeErr := s.closeAll(); closeErr != nil {
 			stopErr = errors.Join(stopErr, closeErr)
@@ -1822,18 +1902,21 @@ func (s *Store) Stop(ctx context.Context) error {
 	return stopErr
 }
 
-// drainPrimaries transfers leadership of every locally owned primary shard
-// that has another in-sync replica before the node shuts down.
+// drainPrimaries marks this node as draining (scoped to its current boot ID)
+// and transfers leadership of every locally owned primary shard that has
+// another in-sync replica before the node shuts down.
 func (s *Store) drainPrimaries(ctx context.Context) error {
-	if s.node == nil || s.coord == nil {
+	node := s.nodePtr.Load()
+	coord := s.currentCoord()
+	if node == nil || coord == nil {
 		return nil
 	}
-	tbl := s.coord.Table()
+	tbl := coord.Table()
 	if tbl == nil || len(tbl.Shards) == 0 {
 		return nil
 	}
 
-	drainCtx, cancel := context.WithTimeout(ctx, s.cfg.DrainTimeout)
+	drainCtx, cancel := context.WithTimeout(ctx, s.cfg.Tuning.DrainTimeout)
 	defer cancel()
 	stopCut := make(chan struct{})
 	defer close(stopCut)
@@ -1847,43 +1930,274 @@ func (s *Store) drainPrimaries(ctx context.Context) error {
 	}()
 
 	started := time.Now()
-	var transferErrs []error
-	for _, initial := range tbl.ShardsForNode(s.cfg.NodeID) {
-		sr := initial
-		if latest := s.coord.Table(); latest != nil {
-			if cur, ok := latest.Shard(initial.ShardID); ok {
-				sr = cur
-			}
-		}
-		if sr.Primary != s.cfg.NodeID {
-			continue
-		}
-		targets := transferTargets(sr, s.cfg.NodeID)
-		if len(targets) == 0 {
-			continue
-		}
-		var lastErr error
-		transferred := false
-		for _, target := range targets {
-			err := s.node.SendTransferPrimary(drainCtx, s.cfg.NodeID, sr.ShardID, target, sr.Term)
-			if err == nil || errors.Is(err, cluster.ErrNotPrimary) || errors.Is(err, cluster.ErrTermStale) {
-				transferred = true
-				break
-			}
-			lastErr = fmt.Errorf("shard %d -> %s: %w", sr.ShardID, target, err)
-		}
-		if !transferred && lastErr != nil {
-			transferErrs = append(transferErrs, lastErr)
+
+	// Mark this node Drain=true (scoped to this boot ID) so the controller
+	// does not re-elect or re-transfer primaries back to us while we drain.
+	// On restart with a fresh boot ID, registration automatically clears Drain.
+	if row, ok := tbl.Node(s.cfg.NodeID); ok && !row.Drain && !row.Removed {
+		updated, err := node.ProposeForward(drainCtx, cluster.Command{
+			Type:        cluster.CmdSetNodeDegraded,
+			NodeID:      s.cfg.NodeID,
+			Drain:       new(true),
+			DrainBootID: node.BootID(),
+		})
+		if err != nil {
+			s.logr.Warn("failed to mark node draining in routing table; continuing primary transfers best-effort",
+				"node_id", s.cfg.NodeID,
+				"err", err,
+			)
+		} else if updated != nil {
+			tbl = updated
 		}
 	}
 
-	err := errors.Join(transferErrs...)
+	primaries := make([]cluster.ShardRow, 0)
+	for _, sr := range tbl.ShardsForNode(s.cfg.NodeID) {
+		if sr.Primary == s.cfg.NodeID && len(transferTargets(sr, s.cfg.NodeID)) > 0 {
+			primaries = append(primaries, sr)
+		}
+	}
+
+	limit := defaultDrainConcurrency
+	if s.cfg.Tuning.MountConcurrency > 0 {
+		limit = s.cfg.Tuning.MountConcurrency
+	}
+	transferred, failed, err := drainPrimaryShards(
+		drainCtx,
+		s.cfg.NodeID,
+		primaries,
+		limit,
+		coord.Table,
+		node.SendTransferPrimary,
+		drainTransferInProgressPoll,
+	)
+
 	s.logr.Info("state store node drained",
 		"node_id", s.cfg.NodeID,
+		"transferred", transferred,
+		"failed", failed,
 		"duration", time.Since(started),
 		"err", err,
 	)
 	return err
+}
+
+func drainPrimaryShards(
+	ctx context.Context,
+	selfID string,
+	primaries []cluster.ShardRow,
+	concurrency int,
+	tableFn func() *cluster.Table,
+	transferFn func(ctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error,
+	pollInterval time.Duration,
+) (int64, int64, error) {
+	if len(primaries) == 0 {
+		return 0, 0, nil
+	}
+	if concurrency <= 0 {
+		concurrency = defaultDrainConcurrency
+	}
+
+	var (
+		mu           sync.Mutex
+		transferErrs []error
+		transferred  atomic.Int64
+		failed       atomic.Int64
+	)
+
+	maxConcurrent := min(concurrency, len(primaries))
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	undispatchedFrom := len(primaries)
+
+dispatchLoop:
+	for shardIdx, initial := range primaries {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			undispatchedFrom = shardIdx
+			break dispatchLoop
+		}
+		if ctx.Err() != nil {
+			<-sem
+			undispatchedFrom = shardIdx
+			break dispatchLoop
+		}
+		wg.Add(1)
+		go func(shardIdx int, initial cluster.ShardRow) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			ok, err := drainShardPrimary(
+				ctx,
+				selfID,
+				shardIdx,
+				initial,
+				tableFn,
+				transferFn,
+				pollInterval,
+			)
+			if ok {
+				transferred.Add(1)
+			} else if err != nil {
+				failed.Add(1)
+				mu.Lock()
+				transferErrs = append(transferErrs, err)
+				mu.Unlock()
+			}
+		}(shardIdx, initial)
+	}
+	wg.Wait()
+
+	if undispatchedFrom < len(primaries) {
+		drainErr := ctx.Err()
+		if drainErr == nil {
+			drainErr = context.Canceled
+		}
+		var latestTbl *cluster.Table
+		if tableFn != nil {
+			latestTbl = tableFn()
+		}
+		for _, sr := range primaries[undispatchedFrom:] {
+			if latestTbl != nil {
+				cur, ok := latestTbl.Shard(sr.ShardID)
+				if !ok || cur.Primary != selfID {
+					transferred.Add(1)
+					continue
+				}
+			}
+			failed.Add(1)
+			transferErrs = append(transferErrs, fmt.Errorf("shard %d: %w", sr.ShardID, drainErr))
+		}
+	}
+
+	return transferred.Load(), failed.Load(), errors.Join(transferErrs...)
+}
+
+func drainShardPrimary(
+	ctx context.Context,
+	selfID string,
+	shardIdx int,
+	initial cluster.ShardRow,
+	tableFn func() *cluster.Table,
+	transferFn func(ctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error,
+	pollInterval time.Duration,
+) (bool, error) {
+	if pollInterval <= 0 {
+		pollInterval = drainTransferInProgressPoll
+	}
+	sr := initial
+	refresh := func() bool {
+		if tableFn == nil {
+			return sr.Primary == selfID
+		}
+		latest := tableFn()
+		if latest == nil {
+			return sr.Primary == selfID
+		}
+		cur, ok := latest.Shard(initial.ShardID)
+		if !ok {
+			return false
+		}
+		sr = cur
+		return sr.Primary == selfID
+	}
+	if !refresh() {
+		return true, nil
+	}
+	targets := transferTargets(sr, selfID)
+	if len(targets) == 0 {
+		return false, nil
+	}
+	var lastErr error
+	staleTermRetries := 0
+	for attempt := 0; attempt < len(targets); {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return false, fmt.Errorf("shard %d: %w (last error: %w)", sr.ShardID, ctx.Err(), lastErr)
+			}
+			return false, fmt.Errorf("shard %d: %w", sr.ShardID, ctx.Err())
+		}
+		target := targets[(shardIdx+attempt)%len(targets)]
+		err := transferFn(ctx, selfID, sr.ShardID, target, sr.Term)
+		if err == nil || errors.Is(err, cluster.ErrNotPrimary) {
+			return true, nil
+		}
+		if errors.Is(err, cluster.ErrTermStale) {
+			// ErrTermStale can mean either another node took over at a higher
+			// term or this node is still primary at a newer term than sr.Term.
+			// Refresh the routing table before deciding leadership moved off.
+			prevTerm := sr.Term
+			lastErr = fmt.Errorf("shard %d -> %s: %w", sr.ShardID, target, err)
+			if !refresh() {
+				return true, nil
+			}
+			if tableFn == nil {
+				return false, lastErr
+			}
+			if sr.Term == prevTerm || staleTermRetries > 0 {
+				// Poll briefly while the local cached table catches up with the
+				// replica's term/ownership change (and avoid spinning on rapid
+				// consecutive term bumps).
+				timer := time.NewTimer(pollInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return false, fmt.Errorf("shard %d: %w (last error: %w)", sr.ShardID, ctx.Err(), lastErr)
+				case <-timer.C:
+				}
+				if !refresh() {
+					return true, nil
+				}
+			}
+			staleTermRetries++
+			targets = transferTargets(sr, selfID)
+			if len(targets) == 0 {
+				return false, lastErr
+			}
+			if sr.Term != prevTerm {
+				attempt = 0
+			}
+			continue
+		}
+		staleTermRetries = 0
+		if errors.Is(err, cluster.ErrTransferInProgress) {
+			// A concurrent controller-initiated transfer (or replica control
+			// task) is already in flight on this shard. Wait for it to finish
+			// instead of failing the shard and closing the node prematurely.
+			lastErr = fmt.Errorf("shard %d -> %s: %w", sr.ShardID, target, err)
+			if !refresh() {
+				return true, nil
+			}
+			timer := time.NewTimer(pollInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, fmt.Errorf("shard %d: %w (last error: %w)", sr.ShardID, ctx.Err(), lastErr)
+			case <-timer.C:
+			}
+			if !refresh() {
+				return true, nil
+			}
+			targets = transferTargets(sr, selfID)
+			if len(targets) == 0 {
+				return false, lastErr
+			}
+			continue
+		}
+		lastErr = fmt.Errorf("shard %d -> %s: %w", sr.ShardID, target, err)
+		attempt++
+		if attempt < len(targets) {
+			if !refresh() {
+				return true, nil
+			}
+			targets = transferTargets(sr, selfID)
+			if len(targets) == 0 {
+				return false, lastErr
+			}
+		}
+	}
+	return false, lastErr
 }
 
 func transferTargets(sr cluster.ShardRow, selfID string) []string {
@@ -1932,7 +2246,15 @@ func (s *Store) closeAll() error {
 		}
 	}
 	if s.coord != nil {
-		if err := s.coord.Close(); err != nil {
+		var err error
+		if rc, ok := s.coord.(*raftcoord.RaftCoordinator); ok {
+			// Store.Stop already handled (or deliberately skipped/cut) Raft
+			// leadership transfer; avoid a redundant or unwanted 2s transfer wait.
+			err = rc.CloseImmediate()
+		} else {
+			err = s.coord.Close()
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}

@@ -125,7 +125,6 @@ func TestConfigValidate(t *testing.T) {
 			IdemShardCount:    2,
 			ReplicationFactor: 1,
 			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
 		}
 	}
 
@@ -175,83 +174,76 @@ func TestConfigValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts zero or negative ClaimTTL as deprecated no-op", func(t *testing.T) {
-		for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
-			cfg := validBase()
-			cfg.ClaimTTL = ttl
-			require.NoError(t, cfg.Validate())
-		}
-	})
-
 	t.Run("validates Run engine sizing and budget fields", func(t *testing.T) {
 		cfg := validBase()
-		cfg.RunMaxRuns = -1
+		cfg.Tuning.RunMaxRuns = -1
 		require.ErrorContains(t, cfg.Validate(), "RunMaxRuns")
 
 		cfg = validBase()
-		cfg.RunIndexSprigs = -1
+		cfg.Tuning.RunIndexSprigs = -1
 		require.ErrorContains(t, cfg.Validate(), "RunIndexSprigs")
 
 		cfg = validBase()
-		cfg.RunArenaBytes = -1
+		cfg.Tuning.RunArenaBytes = -1
 		require.ErrorContains(t, cfg.Validate(), "RunArenaBytes")
 
 		cfg = validBase()
-		cfg.RunFlushAge = -time.Second
+		cfg.Tuning.RunFlushAge = -time.Second
 		require.ErrorContains(t, cfg.Validate(), "RunFlushAge")
 
 		cfg = validBase()
-		cfg.RunHighWaterMark = 1.1
+		cfg.Tuning.RunHighWaterMark = 1.1
 		require.ErrorContains(t, cfg.Validate(), "RunHighWaterMark")
 
 		cfg = validBase()
-		cfg.RunMaintInterval = -time.Second // negative explicitly disables maintenance
+		cfg.Tuning.RunMaintInterval = -time.Second // negative explicitly disables maintenance
 		require.NoError(t, cfg.Validate())
 
 		cfg = validBase()
 		cfg.ShardCount = 4
 		cfg.IdemShardCount = 1
-		cfg.RunMaxRuns = 1024
-		cfg.RunIndexSprigs = 4
-		cfg.RunIndexBudgetBytes = 1024 // far too small for 4 run replicas
+		cfg.Tuning.RunMaxRuns = 1024
+		cfg.Tuning.RunIndexSprigs = 4
+		cfg.Tuning.RunIndexBudgetBytes = 1024 // far too small for 4 run replicas
 		err := cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "run index budget")
 
 		cfg = validBase()
-		cfg.IdemPebbleCacheBytes = -1
+		cfg.Tuning.IdemPebbleCacheBytes = -1
 		err = cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "IdemPebbleCacheBytes")
 
 		cfg = validBase()
-		cfg.MaxConcurrentCatchups = -1
+		cfg.Tuning.MaxConcurrentCatchups = -1
 		err = cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "MaxConcurrentCatchups")
 
 		cfg = validBase()
-		cfg.MountConcurrency = -1
+		cfg.Tuning.MountConcurrency = -1
 		err = cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "MountConcurrency")
 
-		// Auto-derivation of RunIndexBudgetBytes, IdemPebbleCacheBytes, and MaxConcurrentCatchups defaults.
+		// Auto-derivation of RunIndexBudgetBytes, IdemPebbleCacheBytes, MaxConcurrentCatchups, and CatchupBandwidthBytesPerSec defaults.
 		cfg = validBase()
 		require.NoError(t, cfg.Validate())
 		def := cfg.withDefaults()
-		require.Equal(t, cluster.DefaultAutoRunIndexBudgetBytes(), def.RunIndexBudgetBytes)
-		require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, def.IdemPebbleCacheBytes)
-		require.Equal(t, cluster.DefaultMaxConcurrentCatchups, def.MaxConcurrentCatchups)
+		require.Equal(t, cluster.DefaultAutoRunIndexBudgetBytes(), def.Tuning.RunIndexBudgetBytes)
+		require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, def.Tuning.IdemPebbleCacheBytes)
+		require.Equal(t, cluster.DefaultMaxConcurrentCatchups, def.Tuning.MaxConcurrentCatchups)
+		require.Equal(t, DefaultCatchupBandwidthBytesPerSec, def.Tuning.CatchupBandwidthBytesPerSec)
 
 		kvOnly := validBase()
 		kvOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
 		kvOnly.ShardCount = 0
 		kvOnly.IdemShardCount = 0
 		kvOnly.KVShardCount = 1
-		kvOnly.KVUseMemEngine = true
+		kvOnly.Tuning.KVUseMemEngine = true
 		require.NoError(t, kvOnly.Validate())
-		require.Zero(t, kvOnly.withDefaults().RunIndexBudgetBytes)
+		require.Zero(t, kvOnly.withDefaults().Tuning.RunIndexBudgetBytes)
 	})
 
 	t.Run("rejects invalid replication factor", func(t *testing.T) {
@@ -275,7 +267,7 @@ func TestConfigValidate(t *testing.T) {
 		kvOnly.ShardCount = 0
 		kvOnly.IdemShardCount = 0
 		kvOnly.KVShardCount = 6
-		kvOnly.KVUseMemEngine = true
+		kvOnly.Tuning.KVUseMemEngine = true
 		kvOnly.ReplicationFactor = 3
 		kvOnly.BootstrapExpect = 2
 		require.ErrorContains(t, kvOnly.Validate(), "BootstrapExpect")
@@ -306,14 +298,14 @@ func TestConfigValidate(t *testing.T) {
 	t.Run("validates KVMemTableBytes range", func(t *testing.T) {
 		for _, bad := range []int{-1, 1024, 512 << 10, 4 << 30, 8 << 30} {
 			cfg := validBase()
-			cfg.KVMemTableBytes = bad
+			cfg.Tuning.KVMemTableBytes = bad
 			err := cfg.Validate()
 			require.ErrorIs(t, err, statestore.ErrInvalidArg, "KVMemTableBytes=%d", bad)
 			require.ErrorContains(t, err, "KVMemTableBytes")
 		}
 		for _, good := range []int{0, 1 << 20, 20 << 20, 64 << 20} {
 			cfg := validBase()
-			cfg.KVMemTableBytes = good
+			cfg.Tuning.KVMemTableBytes = good
 			require.NoError(t, cfg.Validate(), "KVMemTableBytes=%d", good)
 		}
 	})
@@ -326,11 +318,11 @@ func TestConfigValidate(t *testing.T) {
 		cfg.ShardCount = 0
 		cfg.IdemShardCount = 0
 		cfg.KVShardCount = 24
-		cfg.KVCacheBytes = 1 << 30
+		cfg.Tuning.KVCacheBytes = 1 << 30
 		require.NoError(t, cfg.Validate())
 
 		// Undersized cache below even 1 KV replica + min block cache is still rejected.
-		cfg.KVCacheBytes = 128 << 20
+		cfg.Tuning.KVCacheBytes = 128 << 20
 		require.ErrorContains(t, cfg.Validate(), "kv cache")
 
 		// NoBootstrap voter joining an existing cluster follows the same rule.
@@ -340,7 +332,7 @@ func TestConfigValidate(t *testing.T) {
 		voterJoin.ShardCount = 0
 		voterJoin.IdemShardCount = 0
 		voterJoin.KVShardCount = 24
-		voterJoin.KVCacheBytes = 1 << 30
+		voterJoin.Tuning.KVCacheBytes = 1 << 30
 		require.NoError(t, voterJoin.Validate())
 	})
 
@@ -356,7 +348,7 @@ func TestConfigValidate(t *testing.T) {
 
 	t.Run("rejects invalid metrics setting", func(t *testing.T) {
 		cfg := validBase()
-		cfg.Metrics = "invalid"
+		cfg.Observability.Metrics = "invalid"
 		require.ErrorContains(t, cfg.Validate(), "metrics")
 	})
 
@@ -372,36 +364,42 @@ func TestConfigValidate(t *testing.T) {
 
 	t.Run("enforces LoopbackOnly on all bind addresses", func(t *testing.T) {
 		cfg := validBase()
-		cfg.LoopbackOnly = true
+		cfg.Security.LoopbackOnly = true
+		cfg.RaftAdvertiseAddr = "127.0.0.1:9002"
 		require.NoError(t, cfg.Validate())
 
 		badBind := validBase()
-		badBind.LoopbackOnly = true
+		badBind.Security.LoopbackOnly = true
 		badBind.BindAddr = "0.0.0.0:9001"
 		require.ErrorIs(t, badBind.Validate(), tcp.ErrLoopbackOnly)
 
 		badAdv := validBase()
-		badAdv.LoopbackOnly = true
+		badAdv.Security.LoopbackOnly = true
 		badAdv.AdvertiseAddr = "10.0.0.1:9001"
 		require.ErrorIs(t, badAdv.Validate(), tcp.ErrLoopbackOnly)
 
 		badRaft := validBase()
-		badRaft.LoopbackOnly = true
+		badRaft.Security.LoopbackOnly = true
 		badRaft.RaftAddr = "0.0.0.0:9002"
 		require.ErrorIs(t, badRaft.Validate(), tcp.ErrLoopbackOnly)
 
+		badRaftAdv := validBase()
+		badRaftAdv.Security.LoopbackOnly = true
+		badRaftAdv.RaftAdvertiseAddr = "10.0.0.1:9002"
+		require.ErrorIs(t, badRaftAdv.Validate(), tcp.ErrLoopbackOnly)
+
 		badHTTP := validBase()
-		badHTTP.LoopbackOnly = true
+		badHTTP.Security.LoopbackOnly = true
 		badHTTP.HTTPAddr = ":8080"
 		require.ErrorIs(t, badHTTP.Validate(), tcp.ErrLoopbackOnly)
 	})
 
 	t.Run("rejects AcceptedAuthTokens without AuthToken", func(t *testing.T) {
 		cfg := validBase()
-		cfg.AcceptedAuthTokens = []string{"old-token"}
+		cfg.Security.AcceptedAuthTokens = []string{"old-token"}
 		require.ErrorContains(t, cfg.Validate(), "AcceptedAuthTokens")
 
-		cfg.AuthToken = "new-token"
+		cfg.Security.AuthToken = "new-token"
 		require.NoError(t, cfg.Validate())
 	})
 
@@ -413,15 +411,15 @@ func TestConfigValidate(t *testing.T) {
 		require.ErrorContains(t, cfg.Validate(), "Join requires RaftAddr")
 
 		cfg = validBase()
-		cfg.DiscoveryInterval = -time.Millisecond
+		cfg.Tuning.DiscoveryInterval = -time.Millisecond
 		require.ErrorContains(t, cfg.Validate(), "DiscoveryInterval")
 
 		cfg = validBase()
-		cfg.DiscoveryTimeout = -time.Millisecond
+		cfg.Tuning.DiscoveryTimeout = -time.Millisecond
 		require.ErrorContains(t, cfg.Validate(), "DiscoveryTimeout")
 
 		cfg = validBase()
-		cfg.MetricsInterval = -time.Millisecond
+		cfg.Observability.MetricsInterval = -time.Millisecond
 		require.ErrorContains(t, cfg.Validate(), "MetricsInterval")
 	})
 }
@@ -440,12 +438,13 @@ func TestSingleNodeStartupReadinessAndShutdown(t *testing.T) {
 		IdemShardCount:    2,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)
@@ -552,33 +551,36 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 	stores := make([]*Store, len(nodeIDs))
 	for i, id := range nodeIDs {
 		cfg := Config{
-			NodeID:             id,
-			AZ:                 azs[i],
-			BindAddr:           rpcAddrs[i],
-			AdvertiseAddr:      rpcAddrs[i],
-			RaftAddr:           raftAddrs[i],
-			HTTPAddr:           "127.0.0.1:0",
-			DataDir:            t.TempDir(),
-			Peers:              peers,
-			ShardCount:         6,
-			IdemShardCount:     3,
-			ReplicationFactor:  3,
-			BootstrapExpect:    3,
-			KeyTTL:             24 * time.Hour,
-			ClaimTTL:           24 * time.Hour,
-			ReportInterval:     60 * time.Millisecond,
-			StepInterval:       100 * time.Millisecond,
-			DrainTimeout:       5 * time.Second,
-			AuthToken:          "cluster-test-secret",
-			AcceptedAuthTokens: []string{"cluster-old-secret"},
-			ServerTLS:          serverTLS,
-			ClientTLS:          clientTLS,
-			RaftServerTLS:      serverTLS,
-			RaftClientTLS:      clientTLS,
-			LoopbackOnly:       true,
-			EngineOpts:         testEngineOpts(),
-			TuneRaft:           fastTestRaft,
-			Logger:             logger.VoidLogger(),
+			NodeID:            id,
+			AZ:                azs[i],
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			Peers:             peers,
+			ShardCount:        6,
+			IdemShardCount:    3,
+			ReplicationFactor: 3,
+			BootstrapExpect:   3,
+			KeyTTL:            24 * time.Hour,
+			Security: SecurityConfig{
+				AuthToken:          "cluster-test-secret",
+				AcceptedAuthTokens: []string{"cluster-old-secret"},
+				ServerTLS:          serverTLS,
+				ClientTLS:          clientTLS,
+				RaftServerTLS:      serverTLS,
+				RaftClientTLS:      clientTLS,
+				LoopbackOnly:       true,
+			},
+			Tuning: TuningConfig{
+				ReportInterval: 60 * time.Millisecond,
+				StepInterval:   100 * time.Millisecond,
+				DrainTimeout:   5 * time.Second,
+				EngineOpts:     testEngineOpts(),
+				TuneRaft:       fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
 		}
 		s, err := New(cfg)
 		require.NoError(t, err)
@@ -676,12 +678,13 @@ func TestRunGracefulShutdownOnSignal(t *testing.T) {
 		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	signals := make(chan os.Signal, 2)
@@ -720,12 +723,13 @@ func TestFxModuleLifecycle(t *testing.T) {
 		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	var store *Store
@@ -766,10 +770,13 @@ func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
 		DataDir:    t.TempDir(),
 		ShardCount: 1,
 		KeyTTL:     24 * time.Hour,
-		ClaimTTL:   24 * time.Hour,
-		ServerTLS:  oneWayServerTLS,
-		ClientTLS:  oneWayClientTLS,
-		EngineOpts: testEngineOpts(),
+		Security: SecurityConfig{
+			ServerTLS: oneWayServerTLS,
+			ClientTLS: oneWayClientTLS,
+		},
+		Tuning: TuningConfig{
+			EngineOpts: testEngineOpts(),
+		},
 	}
 	require.Error(t, badCfg.Validate(), "one-way TLS without Raft mTLS must be rejected")
 
@@ -784,17 +791,20 @@ func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
 		IdemShardCount:    1,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		AuthToken:         "cluster-secret",
-		ServerTLS:         oneWayServerTLS,
-		ClientTLS:         oneWayClientTLS,
-		RaftServerTLS:     serverTLS,
-		RaftClientTLS:     clientTLS,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Security: SecurityConfig{
+			AuthToken:     "cluster-secret",
+			ServerTLS:     oneWayServerTLS,
+			ClientTLS:     oneWayClientTLS,
+			RaftServerTLS: serverTLS,
+			RaftClientTLS: clientTLS,
+		},
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)
@@ -907,22 +917,25 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 			HTTPAddr:          "127.0.0.1:0",
 			DataDir:           t.TempDir(),
 			Join:              []string{srvSeed},
-			DNSResolver:       resolver,
-			DiscoveryInterval: 40 * time.Millisecond,
-			DiscoveryTimeout:  time.Second,
 			ShardCount:        6,
 			IdemShardCount:    3,
 			ReplicationFactor: 3,
 			BootstrapExpect:   3,
 			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
-			ReportInterval:    60 * time.Millisecond,
-			StepInterval:      100 * time.Millisecond,
-			DrainTimeout:      5 * time.Second,
-			LoopbackOnly:      true,
-			EngineOpts:        testEngineOpts(),
-			TuneRaft:          fastTestRaft,
-			Logger:            logger.VoidLogger(),
+			Security: SecurityConfig{
+				LoopbackOnly: true,
+			},
+			Tuning: TuningConfig{
+				DNSResolver:       resolver,
+				DiscoveryInterval: 40 * time.Millisecond,
+				DiscoveryTimeout:  time.Second,
+				ReportInterval:    60 * time.Millisecond,
+				StepInterval:      100 * time.Millisecond,
+				DrainTimeout:      5 * time.Second,
+				EngineOpts:        testEngineOpts(),
+				TuneRaft:          fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
 		}
 		s, err := New(cfg)
 		require.NoError(t, err)
@@ -971,26 +984,29 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	joinerRPC := reserveTCPAddr(t)
 	joinerRaft := reserveTCPAddr(t)
 	joiner, err := New(Config{
-		NodeID:            "disc-4",
-		AZ:                "az-a",
-		BindAddr:          joinerRPC,
-		AdvertiseAddr:     joinerRPC,
-		RaftAddr:          joinerRaft,
-		HTTPAddr:          "127.0.0.1:0",
-		DataDir:           t.TempDir(),
-		Join:              []string{srvSeed},
-		DNSResolver:       resolver,
-		DiscoveryInterval: 40 * time.Millisecond,
-		DiscoveryTimeout:  time.Second,
-		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    60 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		DrainTimeout:      5 * time.Second,
-		LoopbackOnly:      true,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		NodeID:        "disc-4",
+		AZ:            "az-a",
+		BindAddr:      joinerRPC,
+		AdvertiseAddr: joinerRPC,
+		RaftAddr:      joinerRaft,
+		HTTPAddr:      "127.0.0.1:0",
+		DataDir:       t.TempDir(),
+		Join:          []string{srvSeed},
+		KeyTTL:        24 * time.Hour,
+		Security: SecurityConfig{
+			LoopbackOnly: true,
+		},
+		Tuning: TuningConfig{
+			DNSResolver:       resolver,
+			DiscoveryInterval: 40 * time.Millisecond,
+			DiscoveryTimeout:  time.Second,
+			ReportInterval:    60 * time.Millisecond,
+			StepInterval:      100 * time.Millisecond,
+			DrainTimeout:      5 * time.Second,
+			EngineOpts:        testEngineOpts(),
+			TuneRaft:          fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	})
 	require.NoError(t, err)
 	allStores = append(allStores, joiner)
@@ -1089,19 +1105,26 @@ func TestThreeNodeKVOnlyClusterAutoBootstrap(t *testing.T) {
 			ShardCount:        0,
 			IdemShardCount:    0,
 			KVShardCount:      6,
-			KVUseMemEngine:    true,
 			ReplicationFactor: 3,
 			BootstrapExpect:   3,
 			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
-			ReportInterval:    50 * time.Millisecond,
-			StepInterval:      100 * time.Millisecond,
-			DrainTimeout:      5 * time.Second,
-			Metrics:              MetricsNone,
-			DisableDiskAdmission: true,
-			LoopbackOnly:         true,
-			TuneRaft:          fastTestRaft,
-			Logger:            logger.VoidLogger(),
+			Security: SecurityConfig{
+				LoopbackOnly: true,
+			},
+			Observability: ObservabilityConfig{
+				Metrics: MetricsNone,
+			},
+			Admission: AdmissionConfig{
+				DisableDiskAdmission: true,
+			},
+			Tuning: TuningConfig{
+				KVUseMemEngine: true,
+				ReportInterval: 50 * time.Millisecond,
+				StepInterval:   100 * time.Millisecond,
+				DrainTimeout:   5 * time.Second,
+				TuneRaft:       fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
 		}
 		s, err := New(cfg)
 		require.NoError(t, err)

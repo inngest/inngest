@@ -25,8 +25,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	cfg = cfg.withDefaults()
-	cfg.ApplyProcessGoMemLimit = true
-	if shutdown, err := setupMeter(cfg.Metrics); err != nil {
+	cfg.Admission.ApplyProcessGoMemLimit = true
+	if shutdown, err := setupMeter(cfg.Observability.Metrics); err != nil {
 		return err
 	} else if shutdown != nil {
 		defer shutdown()
@@ -106,7 +106,7 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal) error {
 		}
 	}()
 
-	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), cfg.DrainTimeout+closeTimeout)
+	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), cfg.Tuning.DrainTimeout+closeTimeout)
 	defer cancelStop()
 	stopErr := store.Stop(stopCtx)
 

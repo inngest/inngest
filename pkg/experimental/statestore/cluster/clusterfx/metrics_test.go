@@ -146,18 +146,19 @@ func TestMetricsConfig(t *testing.T) {
 			ShardCount:     1,
 			IdemShardCount: 1,
 			KeyTTL:         24 * time.Hour,
-			ClaimTTL:       24 * time.Hour,
-			EngineOpts:     testEngineOpts(),
+			Tuning: TuningConfig{
+				EngineOpts: testEngineOpts(),
+			},
 		}
 	}
 
 	cfg := base()
-	cfg.Metrics = "statsd"
+	cfg.Observability.Metrics = "statsd"
 	require.ErrorContains(t, cfg.Validate(), `got "statsd"`)
 
 	for _, kind := range []string{"", MetricsNone, MetricsPrometheus, MetricsOTLP} {
 		cfg = base()
-		cfg.Metrics = kind
+		cfg.Observability.Metrics = kind
 		require.NoError(t, cfg.Validate(), kind)
 	}
 
@@ -180,14 +181,17 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		IdemShardCount:    2,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		Metrics:           MetricsPrometheus,
-		MetricsInterval:   40 * time.Millisecond,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Observability: ObservabilityConfig{
+			Metrics:         MetricsPrometheus,
+			MetricsInterval: 40 * time.Millisecond,
+		},
+		Tuning: TuningConfig{
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)
@@ -262,6 +266,7 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"lane",
 		"tier",
 		"block_kind",
+		"volume",
 		"le",
 		"otel_scope_name",
 		"otel_scope_version",
@@ -358,17 +363,22 @@ func TestStoreMetricsUnderReplicated(t *testing.T) {
 			ReplicationFactor: 3,
 			BootstrapExpect:   3,
 			KeyTTL:            24 * time.Hour,
-			ClaimTTL:          24 * time.Hour,
-			LeaseTTL:          400 * time.Millisecond,
-			MaxDrift:          50 * time.Millisecond,
-			ReportInterval:    60 * time.Millisecond,
-			StepInterval:      60 * time.Millisecond,
-			Metrics:           MetricsNone,
-			MetricsInterval:   time.Hour, // flushed explicitly below for deterministic assertions
-			LoopbackOnly:      true,
-			EngineOpts:        testEngineOpts(),
-			TuneRaft:          fastTestRaft,
-			Logger:            logger.VoidLogger(),
+			Security: SecurityConfig{
+				LoopbackOnly: true,
+			},
+			Observability: ObservabilityConfig{
+				Metrics:         MetricsNone,
+				MetricsInterval: time.Hour, // flushed explicitly below for deterministic assertions
+			},
+			Tuning: TuningConfig{
+				LeaseTTL:       400 * time.Millisecond,
+				MaxDrift:       50 * time.Millisecond,
+				ReportInterval: 60 * time.Millisecond,
+				StepInterval:   60 * time.Millisecond,
+				EngineOpts:     testEngineOpts(),
+				TuneRaft:       fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
 		})
 		require.NoError(t, err)
 		stores[i] = s
@@ -446,18 +456,23 @@ func TestStoreKVMetricsEmission(t *testing.T) {
 		DataDir:           t.TempDir(),
 		ShardCount:        0,
 		IdemShardCount:    0,
-		KVShardCount:         2,
-		KVUseMemEngine:       true,
-		ReplicationFactor:    1,
-		KeyTTL:               24 * time.Hour,
-		ClaimTTL:             24 * time.Hour,
-		ReportInterval:       50 * time.Millisecond,
-		StepInterval:         100 * time.Millisecond,
-		Metrics:              MetricsPrometheus,
-		MetricsInterval:      40 * time.Millisecond,
-		DisableDiskAdmission: true,
-		TuneRaft:             fastTestRaft,
-		Logger:               logger.VoidLogger(),
+		KVShardCount:      2,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		Observability: ObservabilityConfig{
+			Metrics:         MetricsPrometheus,
+			MetricsInterval: 40 * time.Millisecond,
+		},
+		Admission: AdmissionConfig{
+			DisableDiskAdmission: true,
+		},
+		Tuning: TuningConfig{
+			KVUseMemEngine: true,
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)

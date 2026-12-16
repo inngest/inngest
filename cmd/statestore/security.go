@@ -17,6 +17,10 @@ import (
 // than a CLI flag so the secret does not appear in process listings.
 const authTokenEnv = envPrefix + "AUTH_TOKEN"
 
+// debugAuthTokenEnv carries an optional dedicated auth token for HTTP /debug/*
+// endpoints via environment variable.
+const debugAuthTokenEnv = envPrefix + "DEBUG_AUTH_TOKEN"
+
 // TLSFiles manages PEM certificate, private key, and CA bundle files on disk
 // with transparent stat-on-handshake hot-reloading.
 type TLSFiles = clusternet.TLSFiles
@@ -96,6 +100,62 @@ func readAuthToken(cmd *cli.Command) (string, error) {
 	tok := strings.TrimRight(string(b), "\r\n")
 	if tok == "" {
 		return "", cli.Exit("--auth-token-file "+file+" is empty", 2)
+	}
+	return tok, nil
+}
+
+// readAcceptedAuthTokens reads additional accepted cluster auth tokens for
+// rotation from --accepted-auth-tokens-file (one per line) or
+// --accepted-auth-tokens (comma- or newline-separated), rejecting conflicts.
+func readAcceptedAuthTokens(cmd *cli.Command) ([]string, error) {
+	file := cmd.String("accepted-auth-tokens-file")
+	inline := cmd.String("accepted-auth-tokens")
+	if file != "" && inline != "" {
+		return nil, cli.Exit("set --accepted-auth-tokens or --accepted-auth-tokens-file, not both", 2)
+	}
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, cli.Exit(fmt.Sprintf("read --accepted-auth-tokens-file: %v", err), 2)
+		}
+		var out []string
+		for line := range strings.SplitSeq(string(b), "\n") {
+			if tok := strings.TrimSpace(line); tok != "" {
+				out = append(out, tok)
+			}
+		}
+		return out, nil
+	}
+	if inline == "" {
+		return nil, nil
+	}
+	var out []string
+	for part := range strings.FieldsFuncSeq(inline, func(r rune) bool { return r == ',' || r == '\n' }) {
+		if tok := strings.TrimSpace(part); tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out, nil
+}
+
+// readDebugAuthToken reads the dedicated HTTP /debug/* auth token from
+// --debug-auth-token-file or STATE_STORE_DEBUG_AUTH_TOKEN, rejecting conflicts.
+func readDebugAuthToken(cmd *cli.Command) (string, error) {
+	file := cmd.String("debug-auth-token-file")
+	fromEnv := os.Getenv(debugAuthTokenEnv)
+	if file != "" && fromEnv != "" {
+		return "", cli.Exit("set --debug-auth-token-file or "+debugAuthTokenEnv+", not both", 2)
+	}
+	if file == "" {
+		return fromEnv, nil
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", cli.Exit(fmt.Sprintf("read --debug-auth-token-file: %v", err), 2)
+	}
+	tok := strings.TrimRight(string(b), "\r\n")
+	if tok == "" {
+		return "", cli.Exit("--debug-auth-token-file "+file+" is empty", 2)
 	}
 	return tok, nil
 }

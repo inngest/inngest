@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (166 Metrics)](#4-complete-metrics-reference-166-metrics)
+4. [Complete Metrics Reference (168 Metrics)](#4-complete-metrics-reference-168-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
@@ -141,15 +141,15 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 | Subsystem | CLI Flag (`Config` Field) | Exact Default | Production Guidance |
 |---|---|---|---|
-| **Identity & Net** | `--node-id`, `--az`, `--bind-addr`, `--advertise-addr`, `--raft-addr`, `--http-addr` | `--http-addr :8080` | `--bind-addr` is required; always set `--az` to the real cloud AZ (or failure domain) so Raft voters and shard replicas spread across 3 AZs |
+| **Identity & Net** | `--node-id`, `--az`, `--bind-addr`, `--advertise-addr`, `--raft-addr`, `--raft-advertise-addr`, `--http-addr` | `--http-addr :8080` (`--raft-advertise-addr` defaults to `--raft-addr`) | `--bind-addr` is required; always set `--az` to the real cloud AZ (or failure domain) so Raft voters and shard replicas spread across 3 AZs |
 | **Bootstrap** | `--bootstrap-expect`, `--peers`, `--join`, `--no-bootstrap`, `--rf` | `--rf 2` (if expect ≥ 2) | Set `--bootstrap-expect=3 --rf=3 --peers=id=raftAddr@rpcAddr@az,...` on initial 3 voters; set `--join=<seeds> --no-bootstrap` on scaling nodes `4..N` |
 | **Shard Pool** | `--shard-kinds`, `--shards`, `--idem-shards`, `--kv-shards`, `--queue-shards` | `16R / 4I / 0KV / 0Q` | Isolate pools: `--shard-kinds=run,idem` (`12–48` Run + `12–48` Idem) vs `--shard-kinds=kv` (`12–24` KV) |
-| **Security** | `--auth-token-file`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-mtls` | disabled | Always enable TLS/mTLS + `--auth-token-file` in prod (protects RPCs and `/debug/*`) |
+| **Security** | `--auth-token-file`, `--accepted-auth-tokens-file`, `--debug-auth-token-file`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-mtls` | disabled | Always enable TLS/mTLS + `--auth-token-file` in prod (use `--accepted-auth-tokens-file` for zero-downtime token rotation). When cluster auth is enabled without `--debug-auth-token-file`, plain-HTTP `/debug/*` fails closed (`403`); use `inngest statestore debug` over TLS RPC or configure a distinct `--debug-auth-token-file` for loopback-only plain-HTTP `/debug/*` (or configure `HTTPServerTLS`) |
 | **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `0s`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=0s` and LZ4 enabled; `WALKeepReplayBytes=0`; reclaim every `30s` + on startup (Bug E) |
 | **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `max(10% free, 2 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
-| **KV & Idem** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | `1 GiB` / `20 MiB` / `64 MiB` | Raise `--kv-cache-bytes` to `4 GiB` on dedicated KV NVMe nodes; per-shard overlay `128 MiB` (pressure wake `64 MiB`), bulk-read cap `64`/shard |
-| **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)` |
+| **KV & Idem** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`>= 1 GiB`) / `20 MiB` / auto (`>= 128 MiB`) | Raise `--kv-cache-bytes` to `4 GiB` on dedicated KV NVMe nodes; per-shard overlay `128 MiB` (pressure wake `64 MiB`), bulk-read cap `64`/shard |
+| **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` / `128 MiB/s` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
 | **A3 Pacing** | `catchupPhase3aPaceAfterNoShrink`, `defaultCatchupPaceInterval..max`, `catchupPacingBudgetStalls` | `3` passes (or `16` unpaced / `30s` stall), `2ms..100ms`, `240s` budget | Automatically paces primary writes only when Phase-3a replay fails to close; `10s` expand pace timeout |
 | **Leases & Raft** | `--lease-ttl`, `--max-drift`, `--report-interval`, `TargetVoters`, `VoterDeadAfter`, `VoterReplaceAfter` | `1.5s` / `20ms` / `300ms` / `3` / `10s` / `5m` | Raft `Heartbeat=1s`, `Election=1s`, `LeaderLease=500ms`, `SnapshotThreshold=8192`, auto voter replace **enabled** |
 | **Controller SLA** | `SlowFollowerThresholdUS`, `SlowPrimaryThresholdUS`, `AntiFlapMaxShrinks` | Run/Idem: `50ms` (`5s`), healthy `25ms`; KV: `500ms` (`10s`), healthy `250ms`; `3` shrinks in `10m` → `Degraded` | `NodeDeadAfter=2s`, `ReplaceAfter=5m`, `MaxConcurrentReplicaMoves=1`/kind, `RF1CircuitBreakerRatio=0.10`, `CorrelatedAZBrownoutThreshold=2` |
@@ -157,7 +157,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (166 Metrics)
+## 4. Complete Metrics Reference (168 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -167,7 +167,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
   - Unit `ms` → `_milliseconds` (even when the OTel name ends in `_ms`, e.g., `inngest_statestore_lease_min_remaining_ms_milliseconds`, `inngest_statestore_kv_persist_latency_ms_milliseconds`, `inngest_statestore_raftcoord_raft_last_contact_milliseconds`).
   - Unit `us` → `_microseconds` (e.g., `inngest_statestore_op_duration_microseconds_{bucket,sum,count}`, `inngest_statestore_kv_persist_latency_us_microseconds`).
   - Counters end in `_total`; histograms emit `_bucket`, `_sum`, `_count`.
-- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`). **Never** node ID, shard ID, run ID, or tenant ID.
+- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`, `volume`). **Never** node ID, shard ID, run ID, or tenant ID.
 - **Standard Histogram Buckets:**
   - Latency (`us`): `25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 1000000, 5000000`
   - Maintenance / Pacing (`ms`): `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 10000, 30000`
@@ -233,7 +233,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_cold_defrag_duration` | Histogram (`ms`) | — | Cold defrag cycle duration (throttled at `100 MiB/s`, `500ms` tick cap) |
 | `inngest_statestore_cold_halted` | Gauge | — | **Must be `0`**; `1` = fatal NVMe/cold I/O error halted cold tier |
 
-### 4.3 Shared WAL & Disk (12 Metrics)
+### 4.3 Shared WAL & Disk (13 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -247,8 +247,9 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_wal_reclaims_total` | Counter | `result` | Periodic (`30s`) + startup reclaim passes; `err` should be `0` |
 | `inngest_statestore_wal_reclaimed_segments_total` | Counter | — | Monotonically rising under write traffic (`731–32k` in soaks) |
 | `inngest_statestore_wal_autosync_shards` | Gauge | — | Number of shards participating in WAL auto-sync |
-| `inngest_statestore_disk_free_bytes` | Gauge (`By`) | — | Free bytes on `DataDir` volume; keep `> 30%` of total |
-| `inngest_statestore_disk_total_bytes` | Gauge (`By`) | — | Total bytes on `DataDir` volume |
+| `inngest_statestore_disk_free_bytes` | Gauge (`By`) | `volume` | Free bytes per volume (`volume="wal"` or `volume="data"`); keep `> 30%` of total |
+| `inngest_statestore_disk_total_bytes` | Gauge (`By`) | `volume` | Total bytes per volume (`volume="wal"` or `volume="data"`) |
+| `inngest_statestore_disk_full` | Gauge | `volume` | **`0`**; `1` when that volume (`volume="wal"` or `volume="data"`) tripped the disk-full write admission latch |
 
 ### 4.4 KV & Idempotency Storage (20 Metrics)
 
@@ -275,7 +276,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_idem_pebble_bg_errors_total` | Counter | `kind` | **Must be `0`** (`compaction`, `flush`, `other`) |
 | `inngest_statestore_idem_pebble_write_stalls_total` | Counter | — | `0` in healthy steady state |
 
-### 4.5 Replication, Catchup, A1/A3, Leases & Controller (46 Metrics)
+### 4.5 Replication, Catchup, A1/A3, Leases & Controller (47 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -283,6 +284,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_shards_under_replicated` | Gauge | `shard_kind` | **`0`** steady state; transient `> 0` during chaos/rebalance (`< 60s`) |
 | `inngest_statestore_shards_single_copy` | Gauge | `shard_kind` | **`0`**; `> 0` means `len(InSync) == 1` on `RF > 1` (zero fault tolerance remaining) |
 | `inngest_statestore_primaries_not_open` | Gauge | `shard_kind` | **`0`**; sustained `> 0` means writes to those shards are unavailable |
+| `inngest_statestore_shards_apply_stalled` | Gauge | `shard_kind` | **`0`**; `> 0` means mounted shard runtime apply loop is stalled on errors or headroom waits |
 | `inngest_statestore_node_degraded` | Gauge | — | **`0`**; `1` if table marks `Degraded`, WAL halted, cold halted, or any shard unhealthy |
 | `inngest_statestore_fences_total` | Counter | `shard_kind`, `reason` | Primary fencing ops; spikes during failovers/partitions |
 | `inngest_statestore_stuck_fenced_escalations_total` | Counter | `shard_kind`, `trigger` | **Design A1:** fenced followers escalated to `needs-catchup` to release pinned WAL (`trigger="time"` or `"bytes"`); `0` steady state, expected during prolonged partitions/chaos |
@@ -413,7 +415,7 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStoreFollowerDivergence** | `increase(inngest_statestore_follower_divergences_total[5m]) > 0` | `0m` | Replica log divergence detected → inspect immediately, check disk/transport |
 | **StateStoreQueueIntegrityAnomaly** | `increase(inngest_statestore_queue_run_tracker_anomalies_total[5m]) > 0` or `increase(inngest_statestore_queue_run_tracker_digest_mismatches_total[5m]) > 0` or `increase(inngest_statestore_queue_run_tracker_undercounts_total[5m]) > 0` | `0m` | Queue run-tracker invariant violation → capture `/debug/shards` & logs immediately |
 | **StateStoreRunIndexSoftRejects** | `max(inngest_statestore_run_index_soft_pressure) == 1` or `increase(inngest_statestore_run_index_soft_rejects_total[2m]) > 0` | `1m` | Node shedding new `CreateRecord` at 85% `RunIndexBudget` → **[RB-7](#rb-7-runindexbudget-soft-pressure-or-replay-overdraft)** |
-| **StateStoreDiskCritical** | `(inngest_statestore_disk_free_bytes / inngest_statestore_disk_total_bytes) < 0.15` | `2m` | Risk of node-wide ENOSPC / WAL halt → **[RB-5](#rb-5-shared-wal-disk-filling--stuck-fenced-shard)** |
+| **StateStoreDiskCritical** | `(inngest_statestore_disk_total_bytes > 0 and (inngest_statestore_disk_free_bytes / inngest_statestore_disk_total_bytes) < 0.15) or inngest_statestore_disk_full > 0` | `2m` | Risk of node-wide ENOSPC / WAL halt on `volume="wal"` or `volume="data"` → **[RB-5](#rb-5-shared-wal-disk-filling--stuck-fenced-shard)** |
 | **StateStoreStorageErrors** | `increase(inngest_statestore_wal_errors_total[5m]) > 0` or `increase(inngest_statestore_kv_persist_errors_total[5m]) > 0` or `increase(inngest_statestore_idem_persist_errors_total[5m]) > 0` or `increase(inngest_statestore_kv_pebble_bg_errors_total[5m]) > 0` or `increase(inngest_statestore_idem_pebble_bg_errors_total[5m]) > 0` | `1m` | Persistent storage engine error → **[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)** |
 | **StateStoreLeaseDangerLow** | `min(inngest_statestore_lease_min_remaining_ms_milliseconds) < 500` (where primaries > 0) | `15s` | Primaries close to lease expiry (`TTL=1500ms`) → check Raft leader & network |
 | **StateStoreRaftVoterReplaceErrors** | `increase(inngest_statestore_raftcoord_raft_membership_changes_total{result="error"}[10m]) > 0` | `2m` | Auto dead-voter replacement failing → **[RB-1](#rb-1-dead-raft-voter--active-raft-leader-loss)** |
@@ -435,7 +437,7 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStoreKVOverlayPressure** | `(inngest_statestore_kv_overlay_bytes / inngest_statestore_kv_overlay_budget_bytes) > 0.50` or `max(inngest_statestore_kv_pebble_write_stalls_active) > 0` | `2m` | KV write-bandwidth saturation → **[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)** |
 | **StateStoreTransportOverload** | `increase(inngest_statestore_transport_overloads_total[5m]) > 0` | `1m` | Transport bulk/pending budget saturated → check network & scale out |
 | **StateStoreRejectionsSustained** | `sum(rate(inngest_statestore_rejections_total{reason=~"limit_exceeded|overlay_full|slab_oom|index_full"}[2m])) > 1` | `2m` | Hot shard or node shedding client requests → check `/debug/topk` & **[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)** |
-| **StateStoreDiskWarning** | `(inngest_statestore_disk_free_bytes / inngest_statestore_disk_total_bytes) < 0.25` | `10m` | Below 25% free NVMe → inspect cold blocks & WAL |
+| **StateStoreDiskWarning** | `inngest_statestore_disk_total_bytes > 0 and (inngest_statestore_disk_free_bytes / inngest_statestore_disk_total_bytes) < 0.25` | `10m` | Below 25% free NVMe on `volume="wal"` or `volume="data"` → inspect cold blocks & WAL |
 | **StateStoreTombstoneOutboxBacklog** | `max(inngest_statestore_tombstone_outbox_depth) > 256` or `increase(inngest_statestore_tombstone_outbox_failures_total[5m]) > 0` | `2m` | Cross-shard Idem tombstone delivery lagging (`cap=1024`) |
 | **StateStoreFailoverBlocked** | `increase(inngest_statestore_controller_failover_blocked_total[5m]) > 0` | `1m` | Safety breaker blocked failover (`RF1`, wiped primary, or correlated AZ brownout) |
 | **StateStoreLatencySLO** | Run Read `P99.9 > 15ms`; Run Write `P99.9 > 100ms`; KV Get `P99.9 > 30ms`; KV Set `P99.9 > 80ms` | `5m` | Sustained latency SLO breach → check host CPU, A3 pacing, primary skew ([RB-11](#rb-11-post-failover-primary-imbalance)) |
@@ -766,8 +768,10 @@ inngest statestore debug tenant <tenant-id> --kind=kv
 ### HTTP `/debug/*` & `/metrics` One-Liners
 
 ```bash
-AUTH="Authorization: Bearer $(cat /etc/statestore/auth.token)"
-HOST="http://10.0.1.10:8080"
+# Plain-HTTP /debug/* requires loopback + --debug-auth-token-file when cluster auth is enabled
+# (for remote inspection, use 'inngest statestore debug' over TLS RPC or configure HTTPServerTLS).
+AUTH="Authorization: Bearer $(cat /etc/statestore/debug.token)"
+HOST="http://127.0.0.1:8080"
 
 # Liveness & Readiness (no auth required)
 curl -sf "$HOST/health" | jq .

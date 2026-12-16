@@ -25,18 +25,23 @@ func TestAdminServerWiredOverTCP(t *testing.T) {
 		ShardCount:        1,
 		IdemShardCount:    1,
 		KVShardCount:      1,
-		KVUseMemEngine:    true,
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
-		ClaimTTL:          24 * time.Hour,
-		ReportInterval:    50 * time.Millisecond,
-		StepInterval:      100 * time.Millisecond,
-		Metrics:              MetricsNone,
-		DisableDiskAdmission: true,
-		TopKSampleRate:       1,
-		EngineOpts:        testEngineOpts(),
-		TuneRaft:          fastTestRaft,
-		Logger:            logger.VoidLogger(),
+		Observability: ObservabilityConfig{
+			Metrics:        MetricsNone,
+			TopKSampleRate: 1,
+		},
+		Admission: AdmissionConfig{
+			DisableDiskAdmission: true,
+		},
+		Tuning: TuningConfig{
+			KVUseMemEngine: true,
+			ReportInterval: 50 * time.Millisecond,
+			StepInterval:   100 * time.Millisecond,
+			EngineOpts:     testEngineOpts(),
+			TuneRaft:       fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
 	}
 
 	s, err := New(cfg)
