@@ -154,8 +154,37 @@ vshard while slashing RAM footprint by >10×–50×:
   - [x] **6.4 `kvstore`-backed domain extensions**: wire `DebounceOperations` (10 methods), `SingletonOperations`, `RoleLease`/`ShardLease`, and `MigrationLocker` onto `pkg/statestore/kvstore` (embedded or clustered).
   - [ ] **6.5 Conformance matrix, `devserver` wiring & `debugapi` inspection**: extract backend-agnostic `QueueShard` conformance harness (running ~68 `redis_state` behavioral tests + `debounce` 20 tests against both Redis and `ssqueue`), wire `UseStatestoreQueue` into `devserver` for 100% zero-`miniredis` `inngest dev`, and expose `Inspect()` (`GroupSketches`, `ClientDeathStats`, `TelemetrySnapshot`) in `debugapi`.
 - [ ] **Stage 7: Live Migration & Linux NVMe / Raft Chaos Hardening**
+  - [ ] Repeat the [unified executor soak](#unified-executor-soak) with independent claimers on each node.  Verify that all 20,000 live workflows drain within 110 seconds.
   - [ ] `monorepo/pkg/queue_proxy` routing + account-level live drain/cutover + shadow verification
   - [ ] Real Linux `O_DIRECT` + NVMe/EBS soak, 3-node Raft partition/kill/catch-up chaos tests, Datadog/Prometheus metrics, disk-full/OOM runbooks
+
+### Unified executor soak
+
+Run 3 of `unified/p4_execsoak.log` ended with 18,750 live workflows and a
+305.52 s hot-run P99.  Each of the 32 claimers rotated through all four
+nodes with a 1.5 s long poll.  When a node runs out of work, each claimer
+that reaches it stops polling the other nodes until that call returns.
+
+In `tel_p4_execsoak_mid` and `tel_p4_execsoak_end`, the active claim gauge
+on `n3` read 31 and 32.  Between those snapshots, all four nodes handled
+about 33,800 claim requests each.  Only `n3` recorded calls over 250 ms
+(10,308).  Both snapshots preceded the drain.  The live workflow count
+includes sleepers and work in progress, so it cannot measure due queue depth.
+
+The local comparison used three nodes, four queue shards, four producers,
+18 claimers, a 160-workflow limit and no sleepers.  Each trial ran a 2 s
+warmup and an 18 s measurement, finished pending enqueues, then allowed
+14 s to drain.  Round-robin polling left 68 of 378 workflows live.
+Independent polling finished all 593.  Hot-run P99 fell from 11.765 s to
+1.979 s.  A separate run with 4–6 s sleeps finished all 441 workflows,
+including 89 sleepers.
+
+Repeat phase 4 after the same earlier phases with 12 queue shards, 32
+claimers, 20% sleepers and the original pointer distribution.  Compare eight
+claimers per node with `--round-robin-claims`.  Sample active calls, empty
+replies, claims and oldest due item age per node through the drain.  If a
+node returns empty replies while its own shards have eligible items, check
+`ReadyHub` overflow, `PromoteDue` and cold refill progress on those shards.
 
 ---
 

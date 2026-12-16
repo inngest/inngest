@@ -217,6 +217,71 @@ func TestScannerClusterNodeLoops_OnePollerPerNodeAndDynamicReconcile(t *testing.
 	require.Zero(t, cur)
 }
 
+func TestScannerClusterNodeLoops_DrainWhileAnotherNodeIsIdle(t *testing.T) {
+	const count = 32
+	pending := make(chan stqueue.ClaimedItem, count)
+	acct, env := uuid.New(), uuid.New()
+	for i := range count {
+		_, item := makeFakeClaimedItem(t, acct, env, uuid.New(), fmt.Sprintf("job-%d", i), uint64(i+1), time.Now())
+		pending <- item
+	}
+
+	// keep the idle poll open until shutdown.  the busy node needs the
+	// only worker slot for each of its pointers.
+	parked := make(chan struct{})
+	cli := &fakeNodeClusterQueueClient{
+		primaryNodesFn: func() []string { return []string{"idle", "busy"} },
+		claimWorkNodeFn: func(ctx context.Context, req ssqueue.ClaimWorkNodeReq) (ssqueue.ClaimWorkNodeResp, error) {
+			if req.NodeID == "idle" {
+				close(parked)
+				<-ctx.Done()
+				return ssqueue.ClaimWorkNodeResp{}, ctx.Err()
+			}
+			select {
+			case <-ctx.Done():
+				return ssqueue.ClaimWorkNodeResp{}, ctx.Err()
+			case <-parked:
+			}
+			select {
+			case <-ctx.Done():
+				return ssqueue.ClaimWorkNodeResp{}, ctx.Err()
+			case item := <-pending:
+				return ssqueue.ClaimWorkNodeResp{
+					ShardID:           1,
+					PrimaryShardCount: 1,
+					ClaimWorkResp: ssqueue.ClaimWorkResp{
+						Pointer: item.Pointer,
+						Items:   []stqueue.ClaimedItem{item},
+					},
+				}, nil
+			}
+		},
+	}
+	sh, err := ssqueue.NewCluster(cli, ssqueue.NewMemKV(sys.NewRealClock()))
+	require.NoError(t, err)
+	defer sh.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sem := newAuditingSemaphore(1)
+	var dispatched atomic.Int32
+	err = sh.Run(ctx, queue.QueueScannerRuntime{
+		WorkerSemaphore: sem,
+		Dispatch: func(ctx context.Context, item queue.ProcessItem) (queue.DispatchedItem, error) {
+			sem.Release(1)
+			if dispatched.Add(1) == count {
+				cancel()
+			}
+			return nil, nil
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, count, dispatched.Load())
+	cur, _, violations := sem.stats()
+	require.Zero(t, cur)
+	require.Zero(t, violations)
+}
+
 type claimWorkNodeAuditingTransport struct {
 	inner cluster.RPCTransport
 
