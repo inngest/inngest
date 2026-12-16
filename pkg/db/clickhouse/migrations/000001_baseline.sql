@@ -114,11 +114,12 @@ SELECT
 FROM run_trace_spans
 WHERE run_trace_spans.name = 'executor.run';
 
--- Open/in-flight runs. Finished runs also land here so FINAL collapses them
--- with ended_at IS NOT NULL (hiding them from insights_runs's open arm
--- immediately without duplicating runs). Conditional TTL drops collapsed
--- finished rows automatically after a 1-day grace period so normal background
--- merges collapse queued/started + ended parts before TTL deletes them.
+-- Open/in-flight runs. Finished runs also land here with is_ended = 1
+-- (MATERIALIZED from ended_at IS NOT NULL) so ReplacingMergeTree(version,
+-- is_ended) automatically hides finished runs under FINAL without duplicating
+-- runs. Conditional TTL drops collapsed finished tombstones automatically
+-- after a 1-day grace period so normal background merges collapse
+-- queued/started + ended parts before TTL deletes them.
 CREATE TABLE IF NOT EXISTS open_runs (
   account_id UUID,
   env_id UUID,
@@ -144,9 +145,10 @@ CREATE TABLE IF NOT EXISTS open_runs (
   ingested_at DateTime64(3),
   version UInt64 MATERIALIZED
     multiIf(ended_at IS NOT NULL, 2, started_at IS NOT NULL, 1, 0) * pow(2, 48)
-    + toUnixTimestamp64Milli(coalesce(ended_at, started_at, queued_at))
+    + toUnixTimestamp64Milli(coalesce(ended_at, started_at, queued_at)),
+  is_ended UInt8 MATERIALIZED ended_at IS NOT NULL
 )
-ENGINE = ReplacingMergeTree(version)
+ENGINE = ReplacingMergeTree(version, is_ended)
 PARTITION BY toYearWeek(queued_at)
 ORDER BY (toYearWeek(queued_at), account_id, env_id, queued_at, run_id)
 TTL coalesce(ended_at, toDateTime64('2099-01-01 00:00:00', 3)) + INTERVAL 1 DAY DELETE WHERE ended_at IS NOT NULL;
