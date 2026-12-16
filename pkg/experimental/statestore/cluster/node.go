@@ -810,6 +810,7 @@ type Node struct {
 	claimWorkRejected atomic.Uint64
 	claimWorkNodeRR   atomic.Uint64
 	queueWakeHub      *nodeQueueWakeHub
+	queueRotateProbe  atomic.Pointer[queueRotateProbePool]
 
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
@@ -976,6 +977,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		queueWakeHub:         newNodeQueueWakeHub(cfg.Clock),
 	}
 	n.publishReplicasSnapshotLocked()
+	if shouldEnableAsyncQueueRotateProbe(cfg.Clock) {
+		n.queueRotateProbe.Store(newQueueRotateProbePool(nodeCtx, queueRotateProbeConcurrency, n.startBGGoroutine, n.runQueueRotateProbe))
+	}
 	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
 	if n.coord != nil {
@@ -3922,6 +3926,9 @@ func (n *Node) Close() error {
 
 	if n.queueWakeHub != nil {
 		n.queueWakeHub.Close()
+	}
+	if pool := n.queueRotateProbe.Load(); pool != nil {
+		pool.Close()
 	}
 	n.nodeCancel()
 	for _, ms := range replicas {

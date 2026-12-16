@@ -90,7 +90,8 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 		return h.extProbeFlight, false, false, false
 	}
 
-	if onlyIfPending && !h.HasPendingExternalProbeAt(nowMS, lookaheadMS) {
+	if onlyIfPending && (!h.HasPendingExternalProbeAt(nowMS, lookaheadMS) ||
+		(!h.HasUrgentExternalProbe() && !h.closed.Load() && !h.resyncing.Load() && h.hasDueWorkLocked(cutoffMS))) {
 		return nil, false, false, true
 	}
 
@@ -150,15 +151,32 @@ func (h *ReadyHub) finishExternalProbe(
 			h.probedExternalGen.Store(flight.extGen)
 		}
 		if h.externalGen.Load() == flight.extGen {
-			if res.HasNextItemWake && res.NextItemWakeAtMS > 0 {
-				h.nextExternalProbeAtMS.Store(res.NextItemWakeAtMS)
+			if h.overflowEvictGen == flight.evictGen {
+				if res.HasNextItemWake && res.NextItemWakeAtMS > 0 {
+					h.nextExternalProbeAtMS.Store(res.NextItemWakeAtMS)
+				} else {
+					h.nextExternalProbeAtMS.Store(0)
+				}
+				if res.HasNextConfirmWake && res.NextConfirmWakeAtMS > 0 {
+					h.nextExternalConfirmAtMS.Store(res.NextConfirmWakeAtMS)
+				} else {
+					h.nextExternalConfirmAtMS.Store(0)
+				}
 			} else {
-				h.nextExternalProbeAtMS.Store(0)
-			}
-			if res.HasNextConfirmWake && res.NextConfirmWakeAtMS > 0 {
-				h.nextExternalConfirmAtMS.Store(res.NextConfirmWakeAtMS)
-			} else {
-				h.nextExternalConfirmAtMS.Store(0)
+				// An intervening markOverflowedLocked (such as a cap-reject
+				// while already overflowed with due work) may have recorded an
+				// earlier wake hint without bumping externalGen; only fold
+				// earlier timestamps so we never raise or clear it.
+				if res.HasNextItemWake && res.NextItemWakeAtMS > 0 {
+					if cur := h.nextExternalProbeAtMS.Load(); cur == 0 || res.NextItemWakeAtMS < cur {
+						h.nextExternalProbeAtMS.Store(res.NextItemWakeAtMS)
+					}
+				}
+				if res.HasNextConfirmWake && res.NextConfirmWakeAtMS > 0 {
+					if cur := h.nextExternalConfirmAtMS.Load(); cur == 0 || res.NextConfirmWakeAtMS < cur {
+						h.nextExternalConfirmAtMS.Store(res.NextConfirmWakeAtMS)
+					}
+				}
 			}
 		}
 		if res.FoundDue == 0 && res.Seeded == 0 &&

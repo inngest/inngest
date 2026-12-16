@@ -353,6 +353,15 @@ type ClaimWorkDeps struct {
 	Margin                            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
 	MaxParkSlice                      time.Duration                     // defaults to MaxClaimWorkParkSlice (5s)
 	WallAbortCh                       <-chan struct{}                   // optional wall-clock safety abort for frozen SimClock local tests
+	// TriggerRotateProbe optionally schedules an asynchronous rotating
+	// ProbeOverflowIntoHub pass off the ClaimWork / TryClaimWorkOnce hot path
+	// after a successful claim when ReadyHub is overflowed (or evicted ready
+	// pointers exist), NeedsRotateProbe() is true, and ShouldActiveClaimProbe()
+	// triggers. Must be non-blocking. When nil (e.g. standalone tables or
+	// deterministic *sim.SimClock tests), RunClaimWork and TryClaimWorkOnce
+	// fall back to a single-flighted inline ProbeOverflowIntoHub call via
+	// ReadyHub.TryBeginInlineRotateProbe.
+	TriggerRotateProbe func(nowMS, lookaheadMS int64)
 }
 
 // RunClaimWork executes the shared ClaimWork long-poll loop:
@@ -566,7 +575,8 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			tableReadyGen  uint64
 			curReadyGenPtr *atomic.Uint64
 		)
-		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
+		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) &&
+			(deps.Hub.HasUrgentExternalProbe() || !deps.Hub.HasDueWork(nowMS, req.LookaheadMS)) {
 			out, skipped, err := runSingleflightExternalProbe(
 				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
 			)
@@ -718,9 +728,10 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 
 		if ok {
 			var (
-				pausedBefore bool
-				pausedAfter  bool
-				batchResp    queue.ClaimBatchResp
+				pausedBefore    bool
+				pausedAfter     bool
+				hasEvictedReady bool
+				batchResp       queue.ClaimBatchResp
 			)
 			err := deps.WithTable(func(tbl *Table) error {
 				if isPointerPaused(tbl, ptr) {
@@ -741,9 +752,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					return claimErr
 				}
 				if len(batchResp.Items) > 0 {
-					if (deps.Hub.IsOverflowed() || tbl.HasEvictedReadyPointers()) && deps.Hub.ShouldActiveClaimProbe() {
-						_, _ = tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, req.LookaheadMS, true)
-					}
+					hasEvictedReady = tbl.HasEvictedReadyPointers()
 					return nil
 				}
 				if !batchResp.Parked &&
@@ -777,6 +786,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					recordNowMS := nowMSFn()
 					deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 				}
+				maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
 				// If this claim left due work behind (either on ptr or on another
 				// ready pointer), wake the next sleeping ClaimWork waiter so it
 				// doesn't sleep its full timeout after an edge-triggered enqueue
@@ -961,7 +971,8 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			tableReadyGen  uint64
 			curReadyGenPtr *atomic.Uint64
 		)
-		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
+		if deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) &&
+			(deps.Hub.HasUrgentExternalProbe() || !deps.Hub.HasDueWork(nowMS, req.LookaheadMS)) {
 			out, skipped, err := runSingleflightExternalProbe(
 				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
 			)
@@ -1113,9 +1124,10 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		var (
-			pausedBefore bool
-			pausedAfter  bool
-			batchResp    queue.ClaimBatchResp
+			pausedBefore    bool
+			pausedAfter     bool
+			hasEvictedReady bool
+			batchResp       queue.ClaimBatchResp
 		)
 		err := deps.WithTable(func(tbl *Table) error {
 			if isPointerPaused(tbl, ptr) {
@@ -1136,9 +1148,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				return claimErr
 			}
 			if len(batchResp.Items) > 0 {
-				if (deps.Hub.IsOverflowed() || tbl.HasEvictedReadyPointers()) && deps.Hub.ShouldActiveClaimProbe() {
-					_, _ = tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, req.LookaheadMS, true)
-				}
+				hasEvictedReady = tbl.HasEvictedReadyPointers()
 				return nil
 			}
 			if !batchResp.Parked &&
@@ -1169,6 +1179,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				recordNowMS := nowMSFn()
 				deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 			}
+			maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
 			if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
 				(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
 				deps.Hub.HasDueWork(nowMS, req.LookaheadMS) {
@@ -1194,6 +1205,35 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		NextWakeMS:           nowMSFn() + claimWorkTransientDeferMS,
 		ShouldRetryImmediate: true,
 	}, nil
+}
+
+func maybeTriggerRotateProbe(deps ClaimWorkDeps, hasEvictedReady bool, nowMS, lookaheadMS int64) {
+	if (!deps.Hub.IsOverflowed() && !hasEvictedReady) ||
+		!deps.Hub.NeedsRotateProbe() ||
+		!deps.Hub.ShouldActiveClaimProbe() {
+		return
+	}
+	if deps.TriggerRotateProbe != nil {
+		deps.TriggerRotateProbe(nowMS, lookaheadMS)
+		return
+	}
+	if !deps.Hub.TryBeginInlineRotateProbe() {
+		return
+	}
+	defer deps.Hub.EndInlineRotateProbe()
+	_ = deps.WithTable(func(tbl *Table) error {
+		if isClosedCh(deps.FenceCh) || deps.Hub.IsClosed() || deps.Hub.IsResyncing() || !deps.Hub.NeedsRotateProbe() {
+			return nil
+		}
+		if deps.CheckPrimaryWrite != nil && deps.CheckPrimaryWrite() != nil {
+			return nil
+		}
+		if !deps.Hub.IsOverflowed() && !tbl.HasEvictedReadyPointers() {
+			return nil
+		}
+		_, _ = tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, lookaheadMS, true)
+		return nil
+	})
 }
 
 func isPointerPaused(tbl *Table, ptr queue.PointerKey) bool {

@@ -651,11 +651,11 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		hintShardID = 0
 
 		var (
-			earliestWakeMS      int64
-			anyImmediateRetry   bool
-			erroredShards       int
-			lastOverloadErr     error
-			checkedHint         bool
+			earliestWakeMS    int64
+			anyImmediateRetry bool
+			erroredShards     int
+			lastOverloadErr   error
+			checkedHint       bool
 		)
 
 		tryShard := func(ms *mountedShard) (stqueue.ClaimWorkResp, bool, error) {
@@ -678,6 +678,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				FenceCh:                           ms.queue.FenceCh(),
 				CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
 				Replay:                            ms.queue.ClaimWorkReplay(),
+				TriggerRotateProbe:                n.triggerRotateProbeFn(ms.shardID),
 			}, singleReq)
 			if tryErr != nil {
 				if ctx.Err() != nil {

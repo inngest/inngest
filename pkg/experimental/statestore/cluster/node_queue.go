@@ -1208,6 +1208,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			Replay:                            ms.queue.ClaimWorkReplay(),
 			Margin:                            stqueue.DefaultClaimWorkMargin,
 			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
+			TriggerRotateProbe:                n.triggerRotateProbeFn(ms.shardID),
 		}, cwReq)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{

@@ -61,7 +61,7 @@ var (
 // hub unbounded (matching NewReadyHub).
 type ReadyHubOptions struct {
 	Clock                    sys.Clock
-	TopN                     int    // retained for config compatibility; weighted selection now samples all due L4 scopes in O(log G)
+	TopN                     int // retained for config compatibility; weighted selection now samples all due L4 scopes in O(log G)
 	ScopeCap                 int
 	MaxEntries               int    // 0 = unbounded total ready+deferred entries
 	MaxEntriesPerScope       int    // 0 = unbounded per-L4 ready+deferred entries
@@ -871,6 +871,7 @@ type ReadyHub struct {
 	rotHead               *readyEntry
 	rotTail               *readyEntry
 	rotLen                int
+	rotLenAtomic          atomic.Int32 // mirrors rotLen for lock-free NeedsRotateProbe
 	dispatchesSinceRotate uint64
 
 	waitHead        *readyWaiter
@@ -897,6 +898,7 @@ type ReadyHub struct {
 	coldCursor        coldProbeCursor
 	claimsSinceProbe  atomic.Uint64
 	rotProbeSeq       atomic.Uint64
+	rotProbeInFlight  atomic.Bool
 
 	externalGen             atomic.Uint64
 	probedExternalGen       atomic.Uint64
@@ -1095,7 +1097,7 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 			h.wakeOneLocked()
 		}
 	}
-	for rotCap := h.rotationQueueCapLocked(); h.rotLen > rotCap && h.rotTail != nil; {
+	for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
 		h.removeFromRotationQueueLocked(h.rotTail)
 	}
 }
@@ -1144,7 +1146,7 @@ func (h *ReadyHub) ResyncDoneCh() <-chan struct{} {
 	return closedReadyChan
 }
 
-func (h *ReadyHub) rotationQueueCapLocked() int {
+func (h *ReadyHub) rotationQueueCap() int {
 	maxG := int(h.maxEntries.Load())
 	if maxG <= 0 {
 		return 32
@@ -1163,11 +1165,33 @@ func (h *ReadyHub) rotationQueueCapLocked() int {
 }
 
 // RotationQueueCap returns the maximum number of selectable entries allowed in
-// the rotation dispatch queue under the current MaxEntries limit.
+// the rotation dispatch queue under the current MaxEntries limit. Lock-free.
 func (h *ReadyHub) RotationQueueCap() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.rotationQueueCapLocked()
+	return h.rotationQueueCap()
+}
+
+// NeedsRotateProbe reports whether the rotation dispatch queue has spare
+// capacity for additional rotating overflow-probe candidates. Lock-free.
+func (h *ReadyHub) NeedsRotateProbe() bool {
+	return h.rotLenAtomic.Load() < int32(h.RotationQueueCap())
+}
+
+// TryBeginInlineRotateProbe acquires single-flight ownership for an inline
+// rotating overflow probe (used when ClaimWorkDeps.TriggerRotateProbe is nil).
+// Callers receiving true MUST call EndInlineRotateProbe (typically via defer).
+func (h *ReadyHub) TryBeginInlineRotateProbe() bool {
+	return h.rotProbeInFlight.CompareAndSwap(false, true)
+}
+
+// EndInlineRotateProbe releases single-flight ownership acquired via
+// TryBeginInlineRotateProbe.
+func (h *ReadyHub) EndInlineRotateProbe() {
+	h.rotProbeInFlight.Store(false)
+}
+
+// IsClosed reports whether Close has been called on this ReadyHub. Lock-free.
+func (h *ReadyHub) IsClosed() bool {
+	return h.closed.Load()
 }
 
 // OverflowEvictGen returns the current overflow eviction generation counter.
@@ -1227,6 +1251,7 @@ func (h *ReadyHub) enqueueRotationLocked(e *readyEntry) {
 	}
 	h.rotTail = e
 	h.rotLen++
+	h.rotLenAtomic.Store(int32(h.rotLen))
 }
 
 func (h *ReadyHub) insertRotationAfterLocked(prev, e *readyEntry) {
@@ -1250,6 +1275,7 @@ func (h *ReadyHub) insertRotationAfterLocked(prev, e *readyEntry) {
 	}
 	e.inRotationQueue = true
 	h.rotLen++
+	h.rotLenAtomic.Store(int32(h.rotLen))
 }
 
 func (h *ReadyHub) removeFromRotationQueueLocked(e *readyEntry) {
@@ -1270,6 +1296,7 @@ func (h *ReadyHub) removeFromRotationQueueLocked(e *readyEntry) {
 	e.rotNext = nil
 	e.inRotationQueue = false
 	h.rotLen--
+	h.rotLenAtomic.Store(int32(h.rotLen))
 }
 
 func (h *ReadyHub) popRotationLocked() *readyEntry {
@@ -1292,6 +1319,7 @@ func (h *ReadyHub) clearRotationQueueLocked() {
 	h.rotHead = nil
 	h.rotTail = nil
 	h.rotLen = 0
+	h.rotLenAtomic.Store(0)
 }
 
 func (h *ReadyHub) computeGroupWeightLocked(g *l4ReadyGroup) uint64 {
@@ -1814,7 +1842,9 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 // not currently in h.ready, strictly favoring claimable entries over deferred
 // entries. Returns (entry, true) if admitted, or (nil, false) if rejected by
 // cap. When notifyCapReject is true and a live claimable entry is dropped by
-// cap, bumps externalGen and wakes a parked waiter so no wakeup is lost.
+// cap, bumps externalGen and wakes a parked waiter on the initial transition
+// to overflowed, when a waiter is parked, or when ReadyHub has no currently
+// due groups.
 func (h *ReadyHub) admitNewEntryLocked(
 	ev queue.ReadyEvent,
 	prio uint16,
@@ -1869,8 +1899,14 @@ func (h *ReadyHub) admitNewEntryLocked(
 			}
 			h.evictCapVictimLocked(victim)
 		} else {
+			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
-			if notifyCapReject {
+			// Only bump externalGen / wake on the initial transition to
+			// overflowed, when a waiter is parked, or when ReadyHub has no
+			// currently due groups. Avoiding externalGen bumps while ReadyHub
+			// is already overflowed and actively serving due work prevents a
+			// cap-reject probe storm on ClaimWork's pre-SelectNext hot path.
+			if notifyCapReject && (!wasOverflowed || h.waitCount > 0 || len(h.dueTree.groups) == 0) {
 				h.externalGen.Add(1)
 				if !h.resyncing.Load() {
 					h.wakeOneLocked()
@@ -1884,8 +1920,9 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, false); victim != nil {
 			h.evictCapVictimLocked(victim)
 		} else {
+			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
-			if notifyCapReject {
+			if notifyCapReject && (!wasOverflowed || h.waitCount > 0 || len(h.dueTree.groups) == 0) {
 				h.externalGen.Add(1)
 				if !h.resyncing.Load() {
 					h.wakeOneLocked()
@@ -2359,8 +2396,11 @@ func (h *ReadyHub) VerifyInvariants() error {
 	if walked != h.rotLen || walked != rotCountInReady {
 		return fmt.Errorf("readyHub: rotation queue len=%d walked=%d inReady=%d", h.rotLen, walked, rotCountInReady)
 	}
-	if h.rotLen > h.rotationQueueCapLocked() {
-		return fmt.Errorf("readyHub: rotation queue len (%d) exceeds cap (%d)", h.rotLen, h.rotationQueueCapLocked())
+	if got := h.rotLenAtomic.Load(); got != int32(h.rotLen) {
+		return fmt.Errorf("readyHub: rotLenAtomic (%d) != rotLen (%d)", got, h.rotLen)
+	}
+	if h.rotLen > h.rotationQueueCap() {
+		return fmt.Errorf("readyHub: rotation queue len (%d) exceeds cap (%d)", h.rotLen, h.rotationQueueCap())
 	}
 	return nil
 }
@@ -3169,7 +3209,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 		h.overflowed.Store(true)
 		return 0
 	}
-	rotCap := h.rotationQueueCapLocked()
+	rotCap := h.rotationQueueCap()
 	if maxRotAdd <= 0 || maxRotAdd > rotCap {
 		maxRotAdd = rotCap
 	}
@@ -3299,17 +3339,27 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 			seeded++
 		}
 	}
-	if seeded > 1 {
+	if seeded > 1 || (rotateAdmit && seeded > 0) {
 		h.wakeOneLocked()
 	}
 	return seeded
 }
 
 // ExternalGen returns a monotonically increasing counter bumped under h.mu on
-// every NotifyExternalReady call or cap-rejection so ClaimWork avoids lost
-// wakeups when probing overflowed or evicted ready pointers before parking.
+// urgent external readiness transitions (such as NotifyExternalReady,
+// ScopeUnpaused, bounded SyncReady, or cap-rejection on the initial overflow
+// transition / with parked waiters / with no due groups) so ClaimWork avoids
+// lost wakeups when probing overflowed or evicted ready pointers before parking.
 func (h *ReadyHub) ExternalGen() uint64 {
 	return h.externalGen.Load()
+}
+
+// HasUrgentExternalProbe reports whether an urgent Table-side readiness
+// transition (such as NotifyExternalReady, ScopeUnpaused, bounded SyncReady,
+// or a cap-rejection when ReadyHub had no due work or had parked waiters) has
+// bumped externalGen since the last clean non-rotating external probe.
+func (h *ReadyHub) HasUrgentExternalProbe() bool {
+	return h.externalGen.Load() != h.probedExternalGen.Load()
 }
 
 // HasPendingExternalProbe reports whether a Table-side external readiness
