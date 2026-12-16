@@ -58,7 +58,6 @@ export function Provider({
       return { error: new Error('ID did not match when saving state') };
     }
     const newState = { ...state, ...updates };
-    setState(newState);
     const result = await updateIngestKey({
       id: state.id,
       input: {
@@ -68,6 +67,9 @@ export function Provider({
         metadata: newState.metadata,
       },
     });
+    if (!result.error) {
+      setState(newState);
+    }
     return { error: result.error };
   }
 

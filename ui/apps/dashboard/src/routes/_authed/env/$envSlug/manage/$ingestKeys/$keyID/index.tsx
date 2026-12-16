@@ -19,6 +19,7 @@ import { useState } from 'react';
 import { Secret, type SecretKind } from '@/components/Secret/Secret';
 import EditKeyNameModal from '@/components/Manage/EditKeyNameModal';
 import TransformEvent from '@/components/Manage/TransformEvent';
+import CustomResponse from '@/components/Manage/CustomResponse';
 import DeleteKeyModal from '@/components/Manage/DeleteKeyModal';
 import FilterEvents from '@/components/Manage/FilterEvents';
 import WebhookHealth from '@/components/Manage/WebhookHealth';
@@ -177,6 +178,7 @@ function KeyComponent() {
             metadata={key.metadata}
             keyName={key.name}
           />
+          <CustomResponse keyID={keyID} metadata={key.metadata} />
           <FilterEvents
             keyID={keyID}
             filter={{

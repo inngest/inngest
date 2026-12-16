@@ -9,6 +9,7 @@ import { CodeBlock } from '@inngest/components/CodeBlock';
 import { getManageKey } from '@/utils/urls';
 import makeVM from '@/utils/vm';
 import { Context } from './Context';
+import { mergeIngestKeyMetadata } from './transformHelpers';
 
 type FilterEventsProps = {
   keyID: string;
@@ -78,9 +79,12 @@ export default function TransformEvents({
   keyID,
   metadata,
 }: FilterEventsProps) {
+  const { save, state } = useContext(Context);
+  const currentMetadata = state?.metadata ?? metadata;
+
   let rawTransform: string | undefined = undefined;
-  if (typeof metadata?.transform === 'string') {
-    rawTransform = metadata.transform;
+  if (typeof currentMetadata?.transform === 'string') {
+    rawTransform = currentMetadata.transform;
   }
 
   const [transform, setTransform] = useState(rawTransform);
@@ -91,7 +95,6 @@ export default function TransformEvents({
   const [transformWarningOnKey, setTransformWarningOnKey] = useState<
     string | null
   >(null);
-  const { save } = useContext(Context);
   const location = useLocation();
   const pathname = location.pathname;
   const page = getManageKey(pathname);
@@ -145,15 +148,17 @@ export default function TransformEvents({
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (isDisabled) return;
-    save({ id: keyID, metadata: transform ? { transform } : undefined }).then(
-      (result) => {
-        if (result.error) {
-          toast.error(`Webhook could not be updated: ${result.error.message}`);
-        } else {
-          toast.success('Webhook successfully updated');
-        }
-      },
-    );
+    save({
+      id: keyID,
+      metadata: mergeIngestKeyMetadata(currentMetadata, 'transform', transform),
+    }).then((result) => {
+      if (result.error) {
+        toast.error(`Webhook could not be updated: ${result.error.message}`);
+      } else {
+        setDisabled(true);
+        toast.success('Webhook successfully updated');
+      }
+    });
   }
 
   function handleTransformCodeChange(code: string) {
