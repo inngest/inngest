@@ -2,12 +2,14 @@ package kvpebble
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"regexp"
 	"sort"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
@@ -62,6 +64,17 @@ func TestCheckpoint(t *testing.T) {
 			kinds["format marker"]++
 		case regexp.MustCompile(`^OPTIONS-`).MatchString(name):
 			kinds["options"]++
+			f, err := fs.Open(fs.PathJoin("ckpt", name))
+			require.NoError(t, err)
+			data, err := io.ReadAll(f)
+			require.NoError(t, f.Close())
+			require.NoError(t, err)
+			var opts pebble.Options
+			require.NoError(t, opts.Parse(string(data), nil))
+			lower, upper := opts.CompactionConcurrencyRange()
+			require.Equal(t, 1, lower)
+			require.Equal(t, 2, upper)
+			require.Equal(t, int(e.l0StopWritesThreshold), opts.L0StopWritesThreshold)
 		}
 	}
 	require.Equal(t, map[string]int{

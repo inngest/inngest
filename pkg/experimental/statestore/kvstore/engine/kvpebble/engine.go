@@ -282,6 +282,9 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		MemTableSize:                memTableSize,
 		MemTableStopWritesThreshold: memTableStopWritesThreshold,
 		L0StopWritesThreshold:       l0StopWritesThreshold,
+		// replay can fill L0 before one compaction finishes.  let Pebble
+		// start a second compaction before it stops writes.
+		CompactionConcurrencyRange: func() (int, int) { return 1, 2 },
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
 				e.onBackgroundError(err)
