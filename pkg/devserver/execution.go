@@ -174,7 +174,7 @@ func newDualWrite(
 		dw.clickHouse = h
 		if opts.EnableClickHouseReads {
 			log.Info("dual-write reads enabled: serving GQL/REST trace and run data from ClickHouse")
-			dw.data = chquery.Wrap(primary, h.Read)
+			dw.data = chquery.Wrap(primary, h.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		}
 
 		lifecycle.Append(fx.StopHook(dw.close))
