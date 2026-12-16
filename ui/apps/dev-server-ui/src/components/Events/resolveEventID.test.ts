@@ -81,7 +81,7 @@ describe('resolveEventID', () => {
     ]);
     expect(resolveExternalID).toHaveBeenCalledTimes(1);
     expect(resolveExternalID).toHaveBeenCalledWith(externalID);
-    expect(onResolved).toHaveBeenCalledWith(internalID);
+    expect(onResolved).toHaveBeenCalledWith(internalID, externalID);
   });
 
   it('resolves non-ULID custom idempotency keys without calling direct ULID fetch first', async () => {
@@ -100,7 +100,35 @@ describe('resolveEventID', () => {
     expect(resolveExternalID).toHaveBeenCalledWith('order-123');
     expect(fetchByInternalID).toHaveBeenCalledTimes(1);
     expect(fetchByInternalID).toHaveBeenCalledWith(internalID);
-    expect(onResolved).toHaveBeenCalledWith(internalID);
+    expect(onResolved).toHaveBeenCalledWith(internalID, 'order-123');
+  });
+
+  it('lets callers ignore stale resolutions after navigating to another event', async () => {
+    let resolveSlowLookup!: (value: string | null) => void;
+    const slowLookup = new Promise<string | null>((resolve) => {
+      resolveSlowLookup = resolve;
+    });
+
+    let activeEventID = 'slow-ext-a';
+    const navigatedTo: string[] = [];
+    const onResolved = (internalID: string, requestedEventID: string) => {
+      if (requestedEventID === activeEventID && internalID !== activeEventID) {
+        navigatedTo.push(internalID);
+      }
+    };
+
+    const pendingA = withExternalEventIDFallback(
+      'slow-ext-a',
+      async (id) => ({ id }),
+      { resolveExternalID: () => slowLookup, onResolved },
+    );
+
+    // User navigates to event B before A's external ID lookup finishes.
+    activeEventID = '01M9XDC0TSDX8W5S7ABRWN9JV9';
+    resolveSlowLookup('01M9XDC0TSDX8W5S7ABRWN9JV7');
+    await pendingA;
+
+    expect(navigatedTo).toEqual([]);
   });
 
   it('rethrows original error when event does not exist by either ID', async () => {

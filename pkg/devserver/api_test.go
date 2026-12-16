@@ -781,10 +781,10 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 		require.False(t, info.Features["clickhouse-reads"])
 	})
 
-	t.Run("clickhouse-insights true when ClickHouse is alive", func(t *testing.T) {
+	t.Run("clickhouse-insights true when ClickHouse is alive with ReadOnly conn", func(t *testing.T) {
 		ds := newTestDevServer(t)
 		ds.Opts = StartOpts{Config: config.Config{ServerKind: headers.ServerKindDev}}
-		ds.ClickHouse = &chdriver.Handle{Write: stubClickHouseConn{}}
+		ds.ClickHouse = &chdriver.Handle{Write: stubClickHouseConn{}, ReadOnly: stubClickHouseConn{}}
 
 		noAuthMiddleware := func(next http.Handler) http.Handler { return next }
 		api := NewDevAPI(ds, DevAPIOptions{AuthMiddleware: noAuthMiddleware})
@@ -799,6 +799,24 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 		require.False(t, info.Features["duckdb-reads"])
 		require.True(t, info.Features["clickhouse-insights"])
 		require.False(t, info.Features["clickhouse-reads"])
+	})
+
+	t.Run("clickhouse-insights false when ClickHouse is alive without ReadOnly conn", func(t *testing.T) {
+		ds := newTestDevServer(t)
+		ds.Opts = StartOpts{Config: config.Config{ServerKind: headers.ServerKindDev}, EnableClickHouseReads: true}
+		ds.ClickHouse = &chdriver.Handle{Write: stubClickHouseConn{}}
+
+		noAuthMiddleware := func(next http.Handler) http.Handler { return next }
+		api := NewDevAPI(ds, DevAPIOptions{AuthMiddleware: noAuthMiddleware})
+
+		req := httptest.NewRequest("GET", "/dev", nil)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+
+		var info InfoResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
+		require.False(t, info.Features["clickhouse-insights"])
+		require.True(t, info.Features["clickhouse-reads"])
 	})
 
 	t.Run("clickhouse flags false when handle is not alive", func(t *testing.T) {
@@ -822,7 +840,7 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 	t.Run("clickhouse-reads needs ClickHouse and --clickhouse-reads", func(t *testing.T) {
 		ds := newTestDevServer(t)
 		ds.Opts = StartOpts{Config: config.Config{ServerKind: headers.ServerKindDev}, EnableClickHouseReads: true}
-		ds.ClickHouse = &chdriver.Handle{Write: stubClickHouseConn{}}
+		ds.ClickHouse = &chdriver.Handle{Write: stubClickHouseConn{}, ReadOnly: stubClickHouseConn{}}
 
 		noAuthMiddleware := func(next http.Handler) http.Handler { return next }
 		api := NewDevAPI(ds, DevAPIOptions{AuthMiddleware: noAuthMiddleware})
