@@ -13581,11 +13581,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"functionId\x12.\n" +
 	"\bfunction\x18\x02 \x01(\v2\x10.api.v2.FunctionH\x00R\bfunction\x12%\n" +
 	"\x05error\x18\x03 \x01(\v2\r.api.v2.ErrorH\x00R\x05errorB\b\n" +
-	"\x06result\"\xd8\t\n" +
+	"\x06result\"\xd2\t\n" +
 	"\x16ListComputeLogsRequest\x12a\n" +
 	"\x06cursor\x18\x01 \x01(\tBD\x92AA2?page.cursor from the previous response. Reuse the same filters.H\x00R\x06cursor\x88\x01\x01\x12i\n" +
-	"\x05limit\x18\x02 \x01(\x05BN\x92AK2DNumber of lines per page (min: 1, max: 1000). Zero uses the default.:\x03200H\x01R\x05limit\x88\x01\x01\x12\x87\x01\n" +
-	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampBW\x92AT2RRequired inclusive lower bound on the line timestamp. At most 7 days before until.R\x04from\x12\xc1\x01\n" +
+	"\x05limit\x18\x02 \x01(\x05BN\x92AK2DNumber of lines per page (min: 1, max: 1000). Zero uses the default.:\x03200H\x01R\x05limit\x88\x01\x01\x12\x81\x01\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampBQ\x92AK2IInclusive lower bound on the line timestamp. At most 7 days before until.\xe0A\x02R\x04from\x12\xc1\x01\n" +
 	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\x89\x01\x92A\x85\x012\x82\x01Exclusive upper bound on the line timestamp. Defaults to the current time. The effective window is returned in metadata.timeRange.H\x02R\x05until\x88\x01\x01\x12\x81\x01\n" +
 	"\x04kind\x18\x05 \x03(\x0e2\x16.api.v2.ComputeLogKindBU\x92AR2POnly lines of these kinds. Repeat to match any of them. Omit to read every kind.R\x04kind\x12X\n" +
 	"\x06stream\x18\x06 \x01(\x0e2\x18.api.v2.ComputeLogStreamB!\x92A\x1e2\x1cOnly lines from this stream.H\x03R\x06stream\x88\x01\x01\x12a\n" +

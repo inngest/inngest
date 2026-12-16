@@ -5447,8 +5447,9 @@ message ListComputeLogsRequest {
     }
   ];
   google.protobuf.Timestamp from = 3 [
+    (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Required inclusive lower bound on the line timestamp. At most 7 days before until."
+      description: "Inclusive lower bound on the line timestamp. At most 7 days before until."
     }
   ];
   optional google.protobuf.Timestamp until = 4 [
