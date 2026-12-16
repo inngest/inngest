@@ -5006,6 +5006,23 @@ func TestClearShrinkHistoryResetsEpisodesWhilePreservingPerShardCooldown(t *test
 	require.True(t, ctrl.RecordSlowShrink("n1", s1, clk.MonoNow())) // new episode 3
 }
 
+func TestRecordSlowShrinkFitsThreeEpisodesIn45Seconds(t *testing.T) {
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:              clk,
+		AntiFlapCooldown:   30 * time.Second,
+		AntiFlapWindow:     45 * time.Second,
+		AntiFlapMaxShrinks: 3,
+	})
+
+	for s := 0; s <= 30; s++ {
+		reached := ctrl.RecordSlowShrink("n1", uint32(s+1), time.Duration(s)*time.Second)
+		require.Equal(t, s == 30, reached, "second %d", s)
+	}
+}
+
 func TestRecordSlowShrinkClampsCoalesceWindowAndHandlesOutOfOrderTimestamps(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock()

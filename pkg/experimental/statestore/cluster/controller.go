@@ -233,15 +233,9 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	if cfg.AntiFlapCoalesceWindow <= 0 {
 		cfg.AntiFlapCoalesceWindow = cfg.AntiFlapCooldown
 	}
-	// Prevent a coalescing window wider than AntiFlapWindow from silently
-	// capping episode counts at 1 and disabling quarantine.
-	if cfg.AntiFlapCoalesceWindow > cfg.AntiFlapWindow {
-		if cfg.AntiFlapMaxShrinks > 1 {
-			cfg.AntiFlapCoalesceWindow = max(cfg.AntiFlapWindow/time.Duration(cfg.AntiFlapMaxShrinks), time.Nanosecond)
-		} else {
-			cfg.AntiFlapCoalesceWindow = cfg.AntiFlapWindow
-		}
-	}
+	// leave room for all required episodes before the first expires.
+	limit := max(cfg.AntiFlapWindow/time.Duration(cfg.AntiFlapMaxShrinks), time.Nanosecond)
+	cfg.AntiFlapCoalesceWindow = min(cfg.AntiFlapCoalesceWindow, limit)
 	if cfg.RF1CircuitBreakerRatio <= 0 {
 		cfg.RF1CircuitBreakerRatio = 0.10
 	}
