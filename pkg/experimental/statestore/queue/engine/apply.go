@@ -1353,6 +1353,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		return nil
 	}
+	ptrHash := m.Pointer.PointerHash()
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
@@ -1417,7 +1418,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	var otherHotPtr queue.PointerKey
 	var checkOtherHot bool
 	if tracked && !residentMismatch {
-		if existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != m.Pointer.PointerHash() {
+		if existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != ptrHash {
 			if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != m.Pointer {
 				otherHotPtr = p
 				checkOtherHot = true
@@ -1527,7 +1528,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			}
 			supersedeItemTomb = true
 		}
-		if cLSN, ok := t.tombstones.IsPointerCanceled(m.Pointer.PointerHash()); ok && cLSN > m.SupersedeTombstoneLSN {
+		if cLSN, ok := t.tombstones.IsPointerCanceled(ptrHash); ok && cLSN > m.SupersedeTombstoneLSN {
 			st.mu.Unlock()
 			if out != nil {
 				out.err = queue.ErrCanceled
@@ -1626,7 +1627,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		t.trackerMu.Lock()
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
-			PointerHash: m.Pointer.PointerHash(),
+			PointerHash: ptrHash,
 			AtMS:        m.AtMS,
 			EnqueueLSN:  lsn,
 			LastMutLSN:  lsn,
@@ -1652,7 +1653,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		t.trackerMu.Lock()
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
-			PointerHash: m.Pointer.PointerHash(),
+			PointerHash: ptrHash,
 			AtMS:        m.AtMS,
 			EnqueueLSN:  lsn,
 			LastMutLSN:  lsn,
@@ -1664,7 +1665,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		t.updatePointerReadinessLocked(ps, &events)
 	}
-	t.tombstones.reopen(&m.GroupID, m.Pointer.PointerHash(), m.SupersedeTombstoneLSN)
+	t.tombstones.reopen(&m.GroupID, ptrHash, m.SupersedeTombstoneLSN)
 	if supersedeItemTomb {
 		t.supersedeItemTombLocked(m.ItemIDHash, m.SupersedeTombstoneLSN)
 	}
@@ -1675,7 +1676,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		t.runs.OnEnqueue(
 			singletonLockKey{ScopeL4: m.Pointer.Scope.L4, KeyHash: m.SingletonKeyHash},
 			m.HasSingletonKey, m.TrackSingleton,
-			m.GroupID, m.ItemIDHash, m.Pointer.Scope, m.Pointer.PointerHash(),
+			m.GroupID, m.ItemIDHash, m.Pointer.Scope, ptrHash,
 		)
 	}
 	newDepth := ps.backlog()

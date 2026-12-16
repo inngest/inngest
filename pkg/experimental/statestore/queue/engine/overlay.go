@@ -1486,5 +1486,10 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 			}
 			r = next
 		}
+		// later WAL records have higher LSNs.  once apply reaches the
+		// target it can return without waiting for another append.
+		if t.appliedLSN.Load() >= target {
+			return appliedAny, nil
+		}
 	}
 }
