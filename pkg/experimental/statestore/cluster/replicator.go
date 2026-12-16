@@ -372,6 +372,12 @@ func (w *latencyWindow) slowStats(nowMono time.Duration, slowThresholdUS uint64)
 	return st
 }
 
+var closedReplBudgetCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // ReplByteBudget limits the memory that all shards on one node spend on
 // encoded replication batches awaiting responses.  a shared limit keeps
 // batches for slow followers on many shards from exhausting node memory.
@@ -382,8 +388,10 @@ type ReplByteBudget struct {
 	used         atomic.Int64
 	oversizedSem chan struct{}
 
-	waitMu sync.Mutex
-	waitCh chan struct{}
+	releaseGen atomic.Uint64
+	hasWaiter  atomic.Bool
+	waitMu     sync.Mutex
+	waitCh     chan struct{}
 }
 
 // NewReplByteBudget creates a shared node-wide replication byte budget.
@@ -397,7 +405,6 @@ func NewReplByteBudget(limitBytes int64, oversizedSlots int) *ReplByteBudget {
 	return &ReplByteBudget{
 		limit:        limitBytes,
 		oversizedSem: make(chan struct{}, oversizedSlots),
-		waitCh:       make(chan struct{}),
 	}
 }
 
@@ -409,6 +416,17 @@ func (b *ReplByteBudget) Limit() int64 {
 	return b.limit
 }
 
+// ReleaseGen returns a monotonic generation incremented on every budget release.
+// Callers capture this lock-free before attempting TryAcquire and pass it to
+// WaitChAfter only when blocked, avoiding mutex and channel churn on the
+// uncontended hot path.
+func (b *ReplByteBudget) ReleaseGen() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.releaseGen.Load()
+}
+
 // WaitCh returns a broadcast channel that closes whenever normal bytes or an
 // oversized slot are released back to the budget.
 func (b *ReplByteBudget) WaitCh() <-chan struct{} {
@@ -416,15 +434,54 @@ func (b *ReplByteBudget) WaitCh() <-chan struct{} {
 		return nil
 	}
 	b.waitMu.Lock()
+	if b.waitCh == nil {
+		b.waitCh = make(chan struct{})
+	}
+	ch := b.waitCh
+	b.hasWaiter.Store(true)
+	b.waitMu.Unlock()
+	return ch
+}
+
+// WaitChAfter returns a broadcast channel that is already closed if any release
+// occurred since seenGen, or closes on the next release.
+func (b *ReplByteBudget) WaitChAfter(seenGen uint64) <-chan struct{} {
+	if b == nil {
+		return nil
+	}
+	if b.releaseGen.Load() != seenGen {
+		return closedReplBudgetCh
+	}
+	b.waitMu.Lock()
+	// Store hasWaiter before re-reading releaseGen so a concurrent releaser
+	// cannot both miss hasWaiter and advance releaseGen unobserved.
+	b.hasWaiter.Store(true)
+	if b.releaseGen.Load() != seenGen {
+		if b.waitCh == nil {
+			b.hasWaiter.Store(false)
+		}
+		b.waitMu.Unlock()
+		return closedReplBudgetCh
+	}
+	if b.waitCh == nil {
+		b.waitCh = make(chan struct{})
+	}
 	ch := b.waitCh
 	b.waitMu.Unlock()
 	return ch
 }
 
 func (b *ReplByteBudget) signalWaiters() {
+	b.releaseGen.Add(1)
+	if !b.hasWaiter.Load() {
+		return
+	}
 	b.waitMu.Lock()
-	close(b.waitCh)
-	b.waitCh = make(chan struct{})
+	if b.waitCh != nil {
+		close(b.waitCh)
+		b.waitCh = nil
+	}
+	b.hasWaiter.Store(false)
 	b.waitMu.Unlock()
 }
 
@@ -2548,12 +2605,13 @@ func (r *Replicator) peerLoop(p *peerState) {
 			default:
 			}
 
-			// Capture the node byte budget broadcast channel BEFORE attempting
-			// dispatch so a concurrent release on another shard cannot be missed
-			// between TryAcquireNormal/TryAcquireOversized failing and select.
-			var budgetWaitCh <-chan struct{}
+			// Capture the node byte budget release generation lock-free BEFORE
+			// attempting dispatch so a concurrent release on another shard cannot
+			// be missed between TryAcquireNormal/TryAcquireOversized failing and
+			// select, while avoiding mutex/channel churn when uncontended.
+			var budgetGen uint64
 			if r.cfg.NodeByteBudget != nil {
-				budgetWaitCh = r.cfg.NodeByteBudget.WaitCh()
+				budgetGen = r.cfg.NodeByteBudget.ReleaseGen()
 			}
 
 			dispatched, sent, nb, heartbeatOnly, budgetBlocked := r.dispatchOrHeartbeatWhenIdle(p, genCtx, activeGen)
@@ -2565,6 +2623,10 @@ func (r *Replicator) peerLoop(p *peerState) {
 				continue
 			}
 			if budgetBlocked {
+				var budgetWaitCh <-chan struct{}
+				if r.cfg.NodeByteBudget != nil {
+					budgetWaitCh = r.cfg.NodeByteBudget.WaitChAfter(budgetGen)
+				}
 				metrics.IncrStatestoreReplBudgetBlocksCounter(context.Background(), 1, metrics.CounterOpt{
 					PkgName: storemetrics.PkgName,
 					Tags:    map[string]any{"shard_kind": r.shardKindLabel()},

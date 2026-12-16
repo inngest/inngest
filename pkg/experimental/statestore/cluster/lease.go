@@ -4,6 +4,7 @@ import (
 	"maps"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,10 +21,12 @@ const (
 // Renewal deadlines are anchored to the local monotonic timestamp captured
 // before sending the Report RPC so delayed acknowledgements strictly shorten
 // remaining lease time and never extend it.
+//
+// All operations are lock-free and safe for concurrent hot-path reads/writes.
+// The single atomic word encodes "no lease" as 0 (making the zero value valid)
+// and any active lease deadline d as int64(d) ^ math.MinInt64.
 type LeaseTracker struct {
-	mu       sync.Mutex
-	hasLease bool
-	expiry   time.Duration
+	state atomic.Int64
 }
 
 // NewLeaseTracker returns an initially unleased LeaseTracker.
@@ -38,45 +41,56 @@ func (l *LeaseTracker) RecordRenewal(reqStartMono time.Duration, leaseTTL time.D
 		return
 	}
 	candidate := reqStartMono + leaseTTL
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.hasLease || candidate > l.expiry {
-		l.expiry = candidate
-		l.hasLease = true
+	if reqStartMono > 0 && candidate < reqStartMono {
+		candidate = math.MaxInt64
+	}
+	if int64(candidate) == math.MinInt64 {
+		candidate = math.MinInt64 + 1
+	}
+	nextRaw := int64(candidate) ^ math.MinInt64
+	for {
+		curRaw := l.state.Load()
+		if curRaw != 0 && candidate <= time.Duration(curRaw^math.MinInt64) {
+			return
+		}
+		if l.state.CompareAndSwap(curRaw, nextRaw) {
+			return
+		}
 	}
 }
 
 // Valid reports whether the lease is currently active at nowMono.
 func (l *LeaseTracker) Valid(nowMono time.Duration) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.hasLease && nowMono < l.expiry
+	raw := l.state.Load()
+	return raw != 0 && nowMono < time.Duration(raw^math.MinInt64)
 }
 
 // Remaining returns the remaining monotonic lease duration at nowMono, or 0 if
 // the lease is absent or expired.
 func (l *LeaseTracker) Remaining(nowMono time.Duration) time.Duration {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.hasLease || nowMono >= l.expiry {
+	raw := l.state.Load()
+	if raw == 0 {
 		return 0
 	}
-	return l.expiry - nowMono
+	expiry := time.Duration(raw ^ math.MinInt64)
+	if nowMono >= expiry {
+		return 0
+	}
+	return expiry - nowMono
 }
 
 // Expiry returns the tracked monotonic expiry instant and whether a lease is held.
 func (l *LeaseTracker) Expiry() (time.Duration, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.expiry, l.hasLease
+	raw := l.state.Load()
+	if raw == 0 {
+		return 0, false
+	}
+	return time.Duration(raw ^ math.MinInt64), true
 }
 
 // Revoke immediately invalidates the lease.
 func (l *LeaseTracker) Revoke() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.hasLease = false
-	l.expiry = 0
+	l.state.Store(0)
 }
 
 // CoordinatorLeaseBook tracks per-node lease bounds and leadership grace

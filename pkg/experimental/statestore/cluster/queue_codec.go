@@ -16,6 +16,9 @@ const (
 	queueItemKeyWireSize             = 16
 	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
 	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + 4 + 8
+	queueConfirmLeaseMinWireSize     = queueItemKeyWireSize + 8 + 8 + 4
+	queueConfirmBatchItemMinWireSize = 2 + 8 // WireErrNone(2) + LeaseExpiresAtMS(8); error case is >= 2+4+4=10
+	queueAckBatchItemMinWireSize     = 2     // WireErrNone(2)
 	queueEnqueueReqMinWireSize       = queuePointerKeyWireSize + 4 + 16 + 8 + 2 + 4 + 2 + 1 + 4 + 4 + 8 + 4 + 2 + 8 + 1 + 16 + 1 + 1
 	queueEnqueueRespWireSize         = 8 + queueItemKeyWireSize + 16
 	queueColdLocHintWireSize         = 4 + 8 + 2 + 1 + 1
@@ -4680,6 +4683,445 @@ func DecodeQueueInspectRunResp(b []byte) (QueueInspectRunResp, error) {
 	}
 	if resp.Resp.HasSingleton, err = r.getBool(); err != nil {
 		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueConfirmLeaseBatch ---
+
+func (w *binWriter) putConfirmLeaseReq(req stqueue.ConfirmLeaseReq) {
+	w.putItemKey(req.ItemIDHash)
+	w.putUint64(req.LeaseToken)
+	w.putInt64(req.LeaseTTLMS)
+	w.putString(req.ClientID)
+}
+
+func (r *binReader) getConfirmLeaseReq() (stqueue.ConfirmLeaseReq, error) {
+	var req stqueue.ConfirmLeaseReq
+	var err error
+	if req.ItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
+	if req.LeaseToken, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.LeaseTTLMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.ClientID, err = r.getString(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeQueueConfirmLeaseBatchReq encodes QueueConfirmLeaseBatchReq to compact binary form.
+func EncodeQueueConfirmLeaseBatchReq(req QueueConfirmLeaseBatchReq) ([]byte, error) {
+	return appendQueueConfirmLeaseBatchReq(nil, req)
+}
+
+func appendQueueConfirmLeaseBatchReq(dst []byte, req QueueConfirmLeaseBatchReq) ([]byte, error) {
+	if uint64(len(req.Req.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue confirm lease batch count exceeds uint32", ErrInvalidMessage)
+	}
+	hint := queueClientHeaderSize + 4
+	for i := range req.Req.Items {
+		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue confirm lease batch item ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueConfirmLeaseMinWireSize + len(req.Req.Items[i].ClientID)
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putUint32(uint32(len(req.Req.Items)))
+	for i := range req.Req.Items {
+		w.putConfirmLeaseReq(req.Req.Items[i])
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueConfirmLeaseBatchReq decodes QueueConfirmLeaseBatchReq from binary bytes.
+func DecodeQueueConfirmLeaseBatchReq(b []byte) (QueueConfirmLeaseBatchReq, error) {
+	r := newBinReader(b)
+	var req QueueConfirmLeaseBatchReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return req, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueConfirmLeaseMinWireSize) || n > math.MaxInt32 {
+		return req, fmt.Errorf("%w: queue confirm lease batch item count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+	}
+	if n > 0 {
+		req.Req.Items = make([]stqueue.ConfirmLeaseReq, int(n))
+		for i := range req.Req.Items {
+			if req.Req.Items[i], err = r.getConfirmLeaseReq(); err != nil {
+				return req, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeQueueConfirmLeaseBatchResp encodes QueueConfirmLeaseBatchResp to compact binary form.
+func EncodeQueueConfirmLeaseBatchResp(resp QueueConfirmLeaseBatchResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		if uint64(len(resp.Results)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue confirm lease batch result count exceeds uint32", ErrInvalidMessage)
+		}
+		hint += 4
+		for i := range resp.Results {
+			hint += wireErrHint(resp.Results[i].Err)
+			if resp.Results[i].Err.Code == WireErrNone {
+				hint += 8
+			}
+		}
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		w.putUint32(uint32(len(resp.Results)))
+		for i := range resp.Results {
+			w.putWireError(resp.Results[i].Err)
+			if resp.Results[i].Err.Code == WireErrNone {
+				w.putInt64(resp.Results[i].LeaseExpiresAtMS)
+			}
+		}
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueConfirmLeaseBatchResp decodes QueueConfirmLeaseBatchResp from binary bytes.
+func DecodeQueueConfirmLeaseBatchResp(b []byte) (QueueConfirmLeaseBatchResp, error) {
+	r := newBinReader(b)
+	var resp QueueConfirmLeaseBatchResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueConfirmBatchItemMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: queue confirm lease batch result count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+		}
+		if n > 0 {
+			resp.Results = make([]QueueConfirmLeaseBatchItemResp, int(n))
+			for i := range resp.Results {
+				if resp.Results[i].Err, err = r.getWireError(); err != nil {
+					return resp, err
+				}
+				if resp.Results[i].Err.Code == WireErrNone {
+					if resp.Results[i].LeaseExpiresAtMS, err = r.getInt64(); err != nil {
+						return resp, err
+					}
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueAckLeaseBatch ---
+
+// EncodeQueueAckLeaseBatchReq encodes QueueAckLeaseBatchReq to compact binary form.
+func EncodeQueueAckLeaseBatchReq(req QueueAckLeaseBatchReq) ([]byte, error) {
+	return appendQueueAckLeaseBatchReq(nil, req)
+}
+
+func appendQueueAckLeaseBatchReq(dst []byte, req QueueAckLeaseBatchReq) ([]byte, error) {
+	if uint64(len(req.Req.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue ack lease batch count exceeds uint32", ErrInvalidMessage)
+	}
+	hint := queueClientHeaderSize + 4
+	for i := range req.Req.Items {
+		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue ack lease batch item ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueAckLeaseMinWireSize + len(req.Req.Items[i].ClientID)
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putUint32(uint32(len(req.Req.Items)))
+	for i := range req.Req.Items {
+		w.putAckLeaseReq(req.Req.Items[i])
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueAckLeaseBatchReq decodes QueueAckLeaseBatchReq from binary bytes.
+func DecodeQueueAckLeaseBatchReq(b []byte) (QueueAckLeaseBatchReq, error) {
+	r := newBinReader(b)
+	var req QueueAckLeaseBatchReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return req, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueAckLeaseMinWireSize) || n > math.MaxInt32 {
+		return req, fmt.Errorf("%w: queue ack lease batch item count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+	}
+	if n > 0 {
+		req.Req.Items = make([]stqueue.AckLeaseReq, int(n))
+		for i := range req.Req.Items {
+			if req.Req.Items[i], err = r.getAckLeaseReq(); err != nil {
+				return req, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeQueueAckLeaseBatchResp encodes QueueAckLeaseBatchResp to compact binary form.
+func EncodeQueueAckLeaseBatchResp(resp QueueAckLeaseBatchResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		if uint64(len(resp.Results)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue ack lease batch result count exceeds uint32", ErrInvalidMessage)
+		}
+		hint += 4
+		for i := range resp.Results {
+			hint += wireErrHint(resp.Results[i].Err)
+		}
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		w.putUint32(uint32(len(resp.Results)))
+		for i := range resp.Results {
+			w.putWireError(resp.Results[i].Err)
+		}
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueAckLeaseBatchResp decodes QueueAckLeaseBatchResp from binary bytes.
+func DecodeQueueAckLeaseBatchResp(b []byte) (QueueAckLeaseBatchResp, error) {
+	r := newBinReader(b)
+	var resp QueueAckLeaseBatchResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueAckBatchItemMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: queue ack lease batch result count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+		}
+		if n > 0 {
+			resp.Results = make([]QueueAckLeaseBatchItemResp, int(n))
+			for i := range resp.Results {
+				if resp.Results[i].Err, err = r.getWireError(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueClaimWorkNode ---
+
+// EncodeQueueClaimWorkNodeReq encodes QueueClaimWorkNodeReq to compact binary
+// form, storing Req.MaxWait as MaxWaitMS (int64 milliseconds).
+func EncodeQueueClaimWorkNodeReq(req QueueClaimWorkNodeReq) ([]byte, error) {
+	return appendQueueClaimWorkNodeReq(nil, req)
+}
+
+func appendQueueClaimWorkNodeReq(dst []byte, req QueueClaimWorkNodeReq) ([]byte, error) {
+	if uint64(len(req.Req.ClientID)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue claim work node ClientID exceeds uint32", ErrInvalidMessage)
+	}
+	if uint64(len(req.Req.ShardIDs)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue claim work node ShardIDs count exceeds uint32", ErrInvalidMessage)
+	}
+	hint := queueClientHeaderSize + 16 + 8 + 4 + len(req.Req.ClientID) + 8 + 8 + 1 + 8 + 8 + 4 + 4*len(req.Req.ShardIDs)
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.OwnerID)
+	w.putUint64(req.Req.Seq)
+	w.putString(req.Req.ClientID)
+	w.putInt64(int64(req.Req.MaxItems))
+	w.putInt64(req.Req.LeaseTTLMS)
+	w.putBool(req.Req.Provisional)
+	w.putInt64(req.Req.LookaheadMS)
+	w.putInt64(req.Req.MaxWait.Milliseconds())
+	w.putUint32(uint32(len(req.Req.ShardIDs)))
+	for _, sid := range req.Req.ShardIDs {
+		w.putUint32(sid)
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueClaimWorkNodeReq decodes QueueClaimWorkNodeReq from binary bytes.
+func DecodeQueueClaimWorkNodeReq(b []byte) (QueueClaimWorkNodeReq, error) {
+	r := newBinReader(b)
+	var req QueueClaimWorkNodeReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.OwnerID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Seq, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.ClientID, err = r.getString(); err != nil {
+		return req, err
+	}
+	maxItems, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	req.Req.MaxItems = int(maxItems)
+	if req.Req.LeaseTTLMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.Provisional, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.LookaheadMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	maxWaitMS, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	const maxDurationMS = math.MaxInt64 / int64(time.Millisecond)
+	if maxWaitMS > maxDurationMS || maxWaitMS < -maxDurationMS {
+		return req, fmt.Errorf("%w: queue claim work node MaxWaitMS %d overflows duration", ErrInvalidMessage, maxWaitMS)
+	}
+	req.Req.MaxWait = time.Duration(maxWaitMS) * time.Millisecond
+	nShards, err := r.getUint32()
+	if err != nil {
+		return req, err
+	}
+	if uint64(nShards) > uint64(r.remaining()/4) || nShards > math.MaxInt32 {
+		return req, fmt.Errorf("%w: implausible queue claim work node shard count %d", ErrInvalidMessage, nShards)
+	}
+	if nShards > 0 {
+		req.Req.ShardIDs = make([]uint32, int(nShards))
+		for i := range req.Req.ShardIDs {
+			if req.Req.ShardIDs[i], err = r.getUint32(); err != nil {
+				return req, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeQueueClaimWorkNodeResp encodes QueueClaimWorkNodeResp to compact binary form.
+func EncodeQueueClaimWorkNodeResp(resp QueueClaimWorkNodeResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Resp.Resp.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue claim work node item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Resp.Items))
+	}
+	hint := wireErrHint(resp.Err) + 4 + 8 + 4 + queuePointerKeyWireSize + 8 + 8 + 2 + 4
+	for i := range resp.Resp.Resp.Items {
+		it := &resp.Resp.Resp.Items[i]
+		if uint64(len(it.ItemID)) > math.MaxUint32 ||
+			uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
+			uint64(len(it.Payload)) > math.MaxUint32 ||
+			uint64(len(it.ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putUint32(resp.Resp.ShardID)
+	w.putInt64(resp.Resp.NextWakeMS)
+	w.putUint32(resp.Resp.PrimaryShardCount)
+	w.putPointerKey(resp.Resp.Resp.Pointer)
+	w.putInt64(resp.Resp.Resp.RemainingCount)
+	w.putInt64(resp.Resp.Resp.NextAtMS)
+	w.putUint16(resp.Resp.Resp.Priority)
+	w.putUint32(uint32(len(resp.Resp.Resp.Items)))
+	for i := range resp.Resp.Resp.Items {
+		w.putClaimedItem(resp.Resp.Resp.Items[i])
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueClaimWorkNodeResp decodes QueueClaimWorkNodeResp from binary bytes.
+func DecodeQueueClaimWorkNodeResp(b []byte) (QueueClaimWorkNodeResp, error) {
+	r := newBinReader(b)
+	var resp QueueClaimWorkNodeResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Resp.ShardID, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.NextWakeMS, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.PrimaryShardCount, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.Resp.Pointer, err = r.getPointerKey(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.Resp.RemainingCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.Resp.NextAtMS, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.Resp.Priority, err = r.getUint16(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueClaimedItemMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible queue claim work node item count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Resp.Resp.Items = make([]stqueue.ClaimedItem, n)
+			for i := range n {
+				if resp.Resp.Resp.Items[i], err = r.getClaimedItem(); err != nil {
+					return resp, err
+				}
+			}
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return resp, err

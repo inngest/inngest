@@ -3086,7 +3086,7 @@ func TestKVShardFollowerOverlayBudgetBackpressure(t *testing.T) {
 		f, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8350)), hf.newBackend(t), func(c *KVShardConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
-			c.OverlayBytes = 5 << 10
+			c.OverlayBytes = 6 << 10
 			c.OnOverlayPressure = func() { pressureHits.Add(1) }
 		})
 		defer func() {
@@ -3096,7 +3096,7 @@ func TestKVShardFollowerOverlayBudgetBackpressure(t *testing.T) {
 		_, err := f.AppendTermBarrier(1)
 		require.NoError(t, err)
 
-		// First two records fit within the 5 KiB budget (each 1500B rounds to 2048B + 128B).
+		// First two records fit within the 6 KiB budget (each 1500B rounds to 2048B + 768B recCost = 2816B).
 		require.NoError(t, f.ApplyReplicatedWithCommit(recs[:1], recs[0].LSN))
 		require.NoError(t, f.ApplyReplicatedWithCommit(recs[1:2], recs[1].LSN))
 		durableBefore := f.DurableLSN()
@@ -4084,7 +4084,7 @@ func TestKVShardOverlayFullCommitDeadlockBreaksAndDrains(t *testing.T) {
 		f, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8390)), hf.newBackend(t), func(c *KVShardConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
-			c.OverlayBytes = 5 << 10
+			c.OverlayBytes = 6 << 10
 			c.OnOverlayPressure = func() { pressureHits.Add(1) }
 		})
 		defer func() {

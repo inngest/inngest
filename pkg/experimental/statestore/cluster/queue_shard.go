@@ -74,7 +74,10 @@ type QueueShardConfig struct {
 	ReadyHubMaxEntriesPerScope       int
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
-	Logger                           *slog.Logger
+	// OnLifecycleChange is invoked (with no QueueShard locks held) when the
+	// shard fences, loses primaryship, or closes.
+	OnLifecycleChange func()
+	Logger            *slog.Logger
 }
 
 const (
@@ -88,10 +91,11 @@ var errQueueResyncAborted = errors.New("cluster: queue ReadyHub resync aborted")
 // *shard.Runtime) owning ONLY Queue-specific cluster state: ReadyHub,
 // ClaimWorkReplayCache, and off-actor ReadyHub resync via shard.LifecycleObserver.
 type QueueShard struct {
-	shard       *queueengine.Shard
-	clock       sys.Clock
-	hub         *queueengine.ReadyHub
-	claimReplay *queueengine.ClaimWorkReplayCache
+	shard             *queueengine.Shard
+	clock             sys.Clock
+	hub               *queueengine.ReadyHub
+	claimReplay       *queueengine.ClaimWorkReplayCache
+	onLifecycleChange func()
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -152,12 +156,13 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	qs := &QueueShard{
-		clock:       clk,
-		hub:         hub,
-		claimReplay: queueengine.NewClaimWorkReplayCache(0),
-		ctx:         ctx,
-		cancel:      cancel,
-		resyncWake:  make(chan struct{}, 1),
+		clock:             clk,
+		hub:               hub,
+		claimReplay:       queueengine.NewClaimWorkReplayCache(0),
+		onLifecycleChange: cfg.OnLifecycleChange,
+		ctx:               ctx,
+		cancel:            cancel,
+		resyncWake:        make(chan struct{}, 1),
 	}
 
 	sh, err := queueengine.OpenShard(ctx, queueengine.ShardOptions{
@@ -264,8 +269,8 @@ func (s *QueueShard) clearReadyAndReplay(wakeHub bool) {
 	s.resyncGen.Add(1)
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
-		s.hub.SetPriorityResolver(nil)
 		s.hub.SyncReady(nil)
+		s.hub.SetPriorityResolver(nil)
 		if wakeHub {
 			s.hub.WakeAll()
 		}
@@ -281,12 +286,18 @@ func (s *QueueShard) clearReadyAndReplay(wakeHub bool) {
 // OnFenced implements shard.LifecycleObserver.
 func (s *QueueShard) OnFenced() {
 	s.clearReadyAndReplay(true)
+	if s.onLifecycleChange != nil {
+		s.onLifecycleChange()
+	}
 }
 
 // OnUnfenced implements shard.LifecycleObserver.
 func (s *QueueShard) OnUnfenced(_ uint64, primary bool) {
 	if !primary {
 		s.clearReadyAndReplay(true)
+		if s.onLifecycleChange != nil {
+			s.onLifecycleChange()
+		}
 		return
 	}
 	if s.claimReplay != nil {
@@ -347,6 +358,9 @@ func (s *QueueShard) OnClosed() {
 	}
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
+	}
+	if s.onLifecycleChange != nil {
+		s.onLifecycleChange()
 	}
 }
 

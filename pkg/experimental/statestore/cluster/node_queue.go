@@ -159,9 +159,7 @@ func (c NodeConfig) withQueueDefaults() NodeConfig {
 // QueueShard returns the mounted *QueueShard for a queue shard, or nil if not
 // hosted here or if shardID is not a queue shard.
 func (n *Node) QueueShard(shardID uint32) *QueueShard {
-	n.mu.RLock()
-	ms := n.replicas[shardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}
@@ -323,6 +321,11 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		ReadyHubMaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
 		ReadyHubOverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
 		ReadyHubRotationDispatchInterval: n.cfg.QueueReadyHubRotationDispatchInterval,
+		OnLifecycleChange: func() {
+			if n.queueWakeHub != nil {
+				n.queueWakeHub.NotifyTopologyChange(sr.ShardID)
+			}
+		},
 	}
 	if n.cfg.QueueTableOpts != nil {
 		opts := n.cfg.QueueTableOpts(sr.ShardID)
@@ -389,6 +392,11 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	ms.snap = qShard
 	repCfg.Store = qShard
 	sid := sr.ShardID
+	if hub := qShard.ReadyHub(); hub != nil && n.queueWakeHub != nil {
+		hub.SetWakeSink(func(wake int) {
+			n.queueWakeHub.SignalShard(sid, wake)
+		})
+	}
 	repCfg.OnPrimaryOpen = func() {
 		// a new primary can inherit pending work without receiving a
 		// write.  leave the cold storage checks to the periodic passes.
@@ -396,6 +404,9 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		n.queueMaintDirty.MarkDirty(sid)
 		n.reclaimDirty.MarkDirty(sid)
 		n.commitDirty.MarkDirty(sid)
+		if n.queueWakeHub != nil {
+			n.queueWakeHub.NotifyTopologyChange(sid)
+		}
 	}
 	return nil
 }
@@ -1192,6 +1203,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		return msgID, b, out, encErr
+
+	case MsgQueueClaimWorkNode:
+		return n.handleQueueClaimWorkNode(ctx, msgID, payload)
 
 	case MsgQueueCommitLease:
 		req, err := DecodeQueueCommitLeaseReq(payload)
@@ -2198,6 +2212,141 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		if err == nil {
 			out.readBytes = int64(len(b))
 		}
+		return msgID, b, out, encErr
+
+	case MsgQueueConfirmLeaseBatch:
+		req, err := DecodeQueueConfirmLeaseBatchReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		var firstItem [16]byte
+		if len(req.Req.Items) > 0 {
+			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
+		}
+		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
+		ms, tbl, _, err := n.validateQueueShardDirect(req.Header, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		if len(req.Req.Items) > stqueue.MaxLeaseBatchItems {
+			err = stqueue.ErrInvalidArg
+			out.wireErr = err
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		for i := range req.Req.Items {
+			tok := req.Req.Items[i].LeaseToken
+			if tok == 0 {
+				continue
+			}
+			if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+				var tableVer uint64
+				if tbl != nil {
+					tableVer = tbl.Version
+				}
+				err = &WrongShardError{
+					ShardID:         req.Header.ShardID,
+					ExpectedShardID: tokenShard,
+					TableVersion:    tableVer,
+					Reason:          "queue lease token shard prefix mismatches header shard",
+				}
+				out.wireErr = err
+				b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+				return msgID, b, out, encErr
+			}
+		}
+		var res stqueue.ConfirmLeaseBatchResp
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+			var opErr error
+			res, opErr = qTbl.ConfirmLeaseBatch(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		wireResp := QueueConfirmLeaseBatchResp{
+			Err: EncodeWireError(err),
+		}
+		if err == nil && len(res.Results) > 0 {
+			wireResp.Results = make([]QueueConfirmLeaseBatchItemResp, len(res.Results))
+			for i := range res.Results {
+				wireResp.Results[i] = QueueConfirmLeaseBatchItemResp{
+					Err:              EncodeWireError(res.Results[i].Err),
+					LeaseExpiresAtMS: res.Results[i].LeaseExpiresAtMS,
+				}
+			}
+		}
+		b, encErr := EncodeQueueConfirmLeaseBatchResp(wireResp)
+		return msgID, b, out, encErr
+
+	case MsgQueueAckLeaseBatch:
+		req, err := DecodeQueueAckLeaseBatchReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		var firstItem [16]byte
+		if len(req.Req.Items) > 0 {
+			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
+		}
+		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
+		ms, tbl, _, err := n.validateQueueShardDirect(req.Header, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		if len(req.Req.Items) > stqueue.MaxLeaseBatchItems {
+			err = stqueue.ErrInvalidArg
+			out.wireErr = err
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		for i := range req.Req.Items {
+			tok := req.Req.Items[i].LeaseToken
+			if tok == 0 {
+				continue
+			}
+			if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+				var tableVer uint64
+				if tbl != nil {
+					tableVer = tbl.Version
+				}
+				err = &WrongShardError{
+					ShardID:         req.Header.ShardID,
+					ExpectedShardID: tokenShard,
+					TableVersion:    tableVer,
+					Reason:          "queue lease token shard prefix mismatches header shard",
+				}
+				out.wireErr = err
+				b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+				return msgID, b, out, encErr
+			}
+		}
+		var res stqueue.AckLeaseBatchResp
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+			var opErr error
+			res, opErr = qTbl.AckLeaseBatch(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		wireResp := QueueAckLeaseBatchResp{
+			Err: EncodeWireError(err),
+		}
+		if err == nil && len(res.Results) > 0 {
+			wireResp.Results = make([]QueueAckLeaseBatchItemResp, len(res.Results))
+			for i := range res.Results {
+				wireResp.Results[i] = QueueAckLeaseBatchItemResp{
+					Err: EncodeWireError(res.Results[i].Err),
+				}
+			}
+		}
+		b, encErr := EncodeQueueAckLeaseBatchResp(wireResp)
 		return msgID, b, out, encErr
 
 	default:

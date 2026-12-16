@@ -732,6 +732,7 @@ type Node struct {
 
 	mu               sync.RWMutex
 	replicas         map[uint32]*mountedShard
+	replicasSnap     atomic.Pointer[map[uint32]*mountedShard]
 	nonRuntimeShards map[uint32]*mountedShard
 	tablePtr         atomic.Pointer[Table]
 
@@ -800,6 +801,8 @@ type Node struct {
 
 	claimWorkActive   atomic.Int64
 	claimWorkRejected atomic.Uint64
+	claimWorkNodeRR   atomic.Uint64
+	queueWakeHub      *nodeQueueWakeHub
 
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
@@ -964,7 +967,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		walReclaimWakeCh:     make(chan struct{}, 1),
 		kvPersistWakeCh:      make(chan struct{}, 1),
 		idemReemitWake:       make(chan struct{}, 1),
+		queueWakeHub:         newNodeQueueWakeHub(cfg.Clock),
 	}
+	n.publishReplicasSnapshotLocked()
 	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
 	if n.coord != nil {
@@ -1042,11 +1047,27 @@ func (n *Node) closeIdemCache() {
 	n.idemCacheMu.Unlock()
 }
 
+// publishReplicasSnapshotLocked publishes an immutable copy of n.replicas for
+// lock-free hot-path RPC lookups. Caller must hold n.mu.Lock() (or be in NewNode
+// before n is shared).
+func (n *Node) publishReplicasSnapshotLocked() {
+	snap := make(map[uint32]*mountedShard, len(n.replicas))
+	for id, ms := range n.replicas {
+		snap[id] = ms
+	}
+	n.replicasSnap.Store(&snap)
+}
+
+func (n *Node) mountedShardFast(shardID uint32) *mountedShard {
+	if p := n.replicasSnap.Load(); p != nil {
+		return (*p)[shardID]
+	}
+	return nil
+}
+
 // Replica returns the mounted *Replica for shardID, or nil if not hosted here.
 func (n *Node) Replica(shardID uint32) *Replica {
-	n.mu.RLock()
-	ms := n.replicas[shardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}
@@ -1056,9 +1077,7 @@ func (n *Node) Replica(shardID uint32) *Replica {
 // Engine returns the mounted *engine.Engine for a run shard, or nil if not
 // hosted here or if shardID is an idempotency shard.
 func (n *Node) Engine(shardID uint32) *engine.Engine {
-	n.mu.RLock()
-	ms := n.replicas[shardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}
@@ -1068,9 +1087,7 @@ func (n *Node) Engine(shardID uint32) *engine.Engine {
 // IdemStore returns the mounted *IdemStore for an idempotency shard, or nil if
 // not hosted here or if shardID is a run shard.
 func (n *Node) IdemStore(shardID uint32) *IdemStore {
-	n.mu.RLock()
-	ms := n.replicas[shardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}
@@ -3281,6 +3298,9 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 		}
 		mounted[sr.ShardID] = out.ms
 	}
+	if len(mounted) > 0 {
+		n.publishReplicasSnapshotLocked()
+	}
 	n.mu.Unlock()
 	return mounted, mountErrs, false
 }
@@ -3522,6 +3542,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.mu.Lock()
 	delete(n.replicas, ms.shardID)
 	delete(n.nonRuntimeShards, ms.shardID)
+	n.publishReplicasSnapshotLocked()
 	n.mu.Unlock()
 	n.runtimeDirty.Remove(ms.shardID)
 	n.reclaimDirty.Remove(ms.shardID)
@@ -3529,6 +3550,9 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.sweepDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
+	if ms.queue != nil && n.queueWakeHub != nil {
+		n.queueWakeHub.NotifyTopologyChange(ms.shardID)
+	}
 
 	ms.catchupMu.Lock()
 	if ms.catchupCancel != nil {
@@ -3885,8 +3909,12 @@ func (n *Node) Close() error {
 		replicas = append(replicas, ms)
 	}
 	clear(n.replicas)
+	n.publishReplicasSnapshotLocked()
 	n.mu.Unlock()
 
+	if n.queueWakeHub != nil {
+		n.queueWakeHub.Close()
+	}
 	n.nodeCancel()
 	for _, ms := range replicas {
 		ms.catchupMu.Lock()
@@ -4149,9 +4177,7 @@ func (n *Node) validateShardAccess(hdr ClientHeader, write bool, spec shardAcces
 		}
 	}
 
-	n.mu.RLock()
-	ms := n.replicas[hdr.ShardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(hdr.ShardID)
 	if !mountedShardMatchesKind(ms, spec.kind) {
 		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,

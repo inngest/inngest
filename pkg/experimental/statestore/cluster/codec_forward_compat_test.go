@@ -362,6 +362,141 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 		}
 		assertWireForwardCompat(t, "QueueAckLeaseResp", wire, in, DecodeQueueAckLeaseResp, true)
 	})
+
+	t.Run("queue_codec/QueueConfirmLeaseBatchReq", func(t *testing.T) {
+		in := QueueConfirmLeaseBatchReq{
+			Header: hdr,
+			Req: stqueue.ConfirmLeaseBatchReq{
+				Items: []stqueue.ConfirmLeaseReq{
+					{
+						ItemIDHash: stqueue.HashItemID([]byte("item-7")),
+						LeaseToken: 0x123456789,
+						ClientID:   "worker-1",
+						LeaseTTLMS: 30_000,
+					},
+				},
+			},
+		}
+		wire, err := EncodeQueueConfirmLeaseBatchReq(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueConfirmLeaseBatchReq: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueConfirmLeaseBatchReq", wire, in, DecodeQueueConfirmLeaseBatchReq, true)
+	})
+
+	t.Run("queue_codec/QueueConfirmLeaseBatchResp", func(t *testing.T) {
+		in := QueueConfirmLeaseBatchResp{
+			Results: []QueueConfirmLeaseBatchItemResp{
+				{LeaseExpiresAtMS: 1_766_000_030_000},
+				{Err: EncodeWireError(stqueue.ErrInvalidLease)},
+			},
+		}
+		wire, err := EncodeQueueConfirmLeaseBatchResp(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueConfirmLeaseBatchResp: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueConfirmLeaseBatchResp", wire, in, DecodeQueueConfirmLeaseBatchResp, true)
+	})
+
+	t.Run("queue_codec/QueueAckLeaseBatchReq", func(t *testing.T) {
+		in := QueueAckLeaseBatchReq{
+			Header: hdr,
+			Req: stqueue.AckLeaseBatchReq{
+				Items: []stqueue.AckLeaseReq{
+					{
+						ItemIDHash:       stqueue.HashItemID([]byte("item-8")),
+						LeaseToken:       0x123456789,
+						ClientID:         "worker-1",
+						IdempotencyTTLMS: 60_000,
+					},
+				},
+			},
+		}
+		wire, err := EncodeQueueAckLeaseBatchReq(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueAckLeaseBatchReq: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueAckLeaseBatchReq", wire, in, DecodeQueueAckLeaseBatchReq, true)
+	})
+
+	t.Run("queue_codec/QueueAckLeaseBatchResp", func(t *testing.T) {
+		in := QueueAckLeaseBatchResp{
+			Results: []QueueAckLeaseBatchItemResp{
+				{},
+				{Err: EncodeWireError(stqueue.ErrInvalidLease)},
+			},
+		}
+		wire, err := EncodeQueueAckLeaseBatchResp(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueAckLeaseBatchResp: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueAckLeaseBatchResp", wire, in, DecodeQueueAckLeaseBatchResp, true)
+	})
+
+	t.Run("queue_codec/QueueClaimWorkNodeReq", func(t *testing.T) {
+		var ownerID [16]byte
+		ownerID[0] = 0xAB
+		in := QueueClaimWorkNodeReq{
+			Header: hdr,
+			Req: stqueue.ClaimWorkNodeReq{
+				OwnerID:     ownerID,
+				Seq:         77,
+				ClientID:    "worker-node-1",
+				MaxItems:    16,
+				LeaseTTLMS:  2000,
+				Provisional: true,
+				LookaheadMS: 50,
+				MaxWait:     5 * time.Second,
+				ShardIDs:    []uint32{101, 102, 105},
+			},
+		}
+		wire, err := EncodeQueueClaimWorkNodeReq(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueClaimWorkNodeReq: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueClaimWorkNodeReq", wire, in, DecodeQueueClaimWorkNodeReq, true)
+	})
+
+	t.Run("queue_codec/QueueClaimWorkNodeResp", func(t *testing.T) {
+		var scopeL4 [16]byte
+		scopeL4[0] = 0xCD
+		ptr := stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L4: scopeL4},
+			BucketID: 3,
+			KeyHash:  99,
+		}
+		in := QueueClaimWorkNodeResp{
+			Resp: stqueue.ClaimWorkNodeResp{
+				ShardID:           102,
+				NextWakeMS:        1_766_000_050_000,
+				PrimaryShardCount: 8,
+				Resp: stqueue.ClaimWorkResp{
+					Pointer:        ptr,
+					RemainingCount: 4,
+					NextAtMS:       1_766_000_005_000,
+					Priority:       100,
+					Items: []stqueue.ClaimedItem{
+						{
+							Pointer:          ptr,
+							ItemID:           []byte("item-node-1"),
+							ItemIDHash:       stqueue.HashItemID([]byte("item-node-1")),
+							AtMS:             1_766_000_000_000,
+							Payload:          []byte("payload"),
+							LeaseToken:       0x22334455,
+							LeaseExpiresAtMS: 1_766_000_002_000,
+							ClientID:         "worker-node-1",
+							Provisional:      true,
+						},
+					},
+				},
+			},
+		}
+		wire, err := EncodeQueueClaimWorkNodeResp(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueClaimWorkNodeResp: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueClaimWorkNodeResp", wire, in, DecodeQueueClaimWorkNodeResp, true)
+	})
 }
 
 func TestBinCodecExtensionHelpers(t *testing.T) {

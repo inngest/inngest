@@ -488,6 +488,117 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 		}
 	})
 
+	t.Run("QueueConfirmLeaseBatchReq_and_Resp", func(t *testing.T) {
+		itemHash2 := stqueue.HashItemID([]byte("queue-item-2"))
+		inReq := QueueConfirmLeaseBatchReq{
+			Header: hdr,
+			Req: stqueue.ConfirmLeaseBatchReq{
+				Items: []stqueue.ConfirmLeaseReq{
+					{ItemIDHash: itemHash, LeaseToken: (uint64(17) << 44) | 55, LeaseTTLMS: 30_000, ClientID: "worker-1"},
+					{ItemIDHash: itemHash2, LeaseToken: (uint64(17) << 44) | 56, LeaseTTLMS: 15_000, ClientID: ""},
+				},
+			},
+		}
+		rb, err := EncodeQueueConfirmLeaseBatchReq(inReq)
+		if err != nil {
+			t.Fatalf("EncodeQueueConfirmLeaseBatchReq: %v", err)
+		}
+		gotReq, err := DecodeQueueConfirmLeaseBatchReq(rb)
+		if err != nil {
+			t.Fatalf("DecodeQueueConfirmLeaseBatchReq: %v", err)
+		}
+		if !reflect.DeepEqual(gotReq, inReq) {
+			t.Fatalf("req mismatch:\ngot:  %+v\nwant: %+v", gotReq, inReq)
+		}
+		assertTruncatedAndTrailing(t, "QueueConfirmLeaseBatchReq", rb, DecodeQueueConfirmLeaseBatchReq)
+
+		for _, tc := range []struct {
+			name string
+			in   QueueConfirmLeaseBatchResp
+		}{
+			{
+				name: "mixed_results",
+				in: QueueConfirmLeaseBatchResp{
+					Results: []QueueConfirmLeaseBatchItemResp{
+						{LeaseExpiresAtMS: 1766000099999},
+						{Err: EncodeWireError(stqueue.ErrInvalidLease)},
+						{Err: EncodeWireError(stqueue.ErrCanceled)},
+					},
+				},
+			},
+			{name: "empty", in: QueueConfirmLeaseBatchResp{}},
+			{name: "top_err", in: QueueConfirmLeaseBatchResp{Err: sampleWireErr}},
+		} {
+			b, err := EncodeQueueConfirmLeaseBatchResp(tc.in)
+			if err != nil {
+				t.Fatalf("EncodeQueueConfirmLeaseBatchResp: %v", err)
+			}
+			got, err := DecodeQueueConfirmLeaseBatchResp(b)
+			if err != nil {
+				t.Fatalf("DecodeQueueConfirmLeaseBatchResp: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("resp mismatch:\ngot:  %+v\nwant: %+v", got, tc.in)
+			}
+			assertTruncatedAndTrailing(t, "QueueConfirmLeaseBatchResp/"+tc.name, b, DecodeQueueConfirmLeaseBatchResp)
+		}
+	})
+
+	t.Run("QueueAckLeaseBatchReq_and_Resp", func(t *testing.T) {
+		itemHash2 := stqueue.HashItemID([]byte("queue-item-2"))
+		inReq := QueueAckLeaseBatchReq{
+			Header: hdr,
+			Req: stqueue.AckLeaseBatchReq{
+				Items: []stqueue.AckLeaseReq{
+					{ItemIDHash: itemHash, LeaseToken: (uint64(17) << 44) | 55, ClientID: "worker-1", IdempotencyTTLMS: 60_000},
+					{ItemIDHash: itemHash2, LeaseToken: (uint64(17) << 44) | 56, ClientID: ""},
+				},
+			},
+		}
+		rb, err := EncodeQueueAckLeaseBatchReq(inReq)
+		if err != nil {
+			t.Fatalf("EncodeQueueAckLeaseBatchReq: %v", err)
+		}
+		gotReq, err := DecodeQueueAckLeaseBatchReq(rb)
+		if err != nil {
+			t.Fatalf("DecodeQueueAckLeaseBatchReq: %v", err)
+		}
+		if !reflect.DeepEqual(gotReq, inReq) {
+			t.Fatalf("req mismatch:\ngot:  %+v\nwant: %+v", gotReq, inReq)
+		}
+		assertTruncatedAndTrailing(t, "QueueAckLeaseBatchReq", rb, DecodeQueueAckLeaseBatchReq)
+
+		for _, tc := range []struct {
+			name string
+			in   QueueAckLeaseBatchResp
+		}{
+			{
+				name: "mixed_results",
+				in: QueueAckLeaseBatchResp{
+					Results: []QueueAckLeaseBatchItemResp{
+						{},
+						{Err: EncodeWireError(stqueue.ErrInvalidLease)},
+					},
+				},
+			},
+			{name: "empty", in: QueueAckLeaseBatchResp{}},
+			{name: "top_err", in: QueueAckLeaseBatchResp{Err: sampleWireErr}},
+		} {
+			b, err := EncodeQueueAckLeaseBatchResp(tc.in)
+			if err != nil {
+				t.Fatalf("EncodeQueueAckLeaseBatchResp: %v", err)
+			}
+			got, err := DecodeQueueAckLeaseBatchResp(b)
+			if err != nil {
+				t.Fatalf("DecodeQueueAckLeaseBatchResp: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Fatalf("resp mismatch:\ngot:  %+v\nwant: %+v", got, tc.in)
+			}
+			assertTruncatedAndTrailing(t, "QueueAckLeaseBatchResp/"+tc.name, b, DecodeQueueAckLeaseBatchResp)
+		}
+	})
+
 	t.Run("QueueExtendLeaseReq_and_Resp", func(t *testing.T) {
 		inReq := QueueExtendLeaseReq{
 			Header: hdr,

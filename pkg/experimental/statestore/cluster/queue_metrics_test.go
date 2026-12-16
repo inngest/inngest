@@ -54,13 +54,16 @@ func TestQueueRPCMsgIDMappingComplete(t *testing.T) {
 		MsgQueueGetSingleton:      false,
 		MsgQueueReleaseSingleton:  true,
 		MsgQueueInspectRun:        false,
+		MsgQueueConfirmLeaseBatch: true,
+		MsgQueueAckLeaseBatch:     true,
+		MsgQueueClaimWorkNode:     true,
 	}
-	require.Len(t, expectedWrites, 36)
+	require.Len(t, expectedWrites, 39)
 
-	seenOps := make(map[rpcOp]uint8, 36)
-	seenNames := make(map[string]rpcOp, 36)
+	seenOps := make(map[rpcOp]uint8, 39)
+	seenNames := make(map[string]rpcOp, 39)
 
-	for msgID := MsgQueueEnqueue; msgID <= MsgQueueInspectRun; msgID++ {
+	for msgID := MsgQueueEnqueue; msgID <= MsgQueueClaimWorkNode; msgID++ {
 		op := rpcOpForMsgID(msgID)
 		require.NotEqual(t, opUnknown, op, "msgID %d mapped to opUnknown", msgID)
 
@@ -83,7 +86,7 @@ func TestQueueRPCMsgIDMappingComplete(t *testing.T) {
 		require.Equal(t, wantWrite, opIsWrite[op], "msgID %d (%s) opIsWrite mismatch", msgID, name)
 	}
 
-	require.Len(t, seenOps, 36)
+	require.Len(t, seenOps, 39)
 	require.Equal(t, opUnknown, rpcOpForMsgID(MaxExtClientMsgID))
 }
 

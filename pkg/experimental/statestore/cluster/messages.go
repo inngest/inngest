@@ -135,6 +135,9 @@ const (
 	MsgQueueGetSingleton      uint8 = 161
 	MsgQueueReleaseSingleton  uint8 = 162
 	MsgQueueInspectRun        uint8 = 163
+	MsgQueueConfirmLeaseBatch uint8 = 164
+	MsgQueueAckLeaseBatch     uint8 = 165
+	MsgQueueClaimWorkNode     uint8 = 166
 )
 
 const (

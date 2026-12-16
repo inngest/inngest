@@ -403,3 +403,42 @@ type QueueInspectRunResp struct {
 	Err  WireError
 	Resp stqueue.InspectRunResp
 }
+
+type QueueConfirmLeaseBatchReq struct {
+	Header ClientHeader
+	Req    stqueue.ConfirmLeaseBatchReq
+}
+
+type QueueConfirmLeaseBatchItemResp struct {
+	Err              WireError
+	LeaseExpiresAtMS int64
+}
+
+type QueueConfirmLeaseBatchResp struct {
+	Err     WireError
+	Results []QueueConfirmLeaseBatchItemResp
+}
+
+type QueueAckLeaseBatchReq struct {
+	Header ClientHeader
+	Req    stqueue.AckLeaseBatchReq
+}
+
+type QueueAckLeaseBatchItemResp struct {
+	Err WireError
+}
+
+type QueueAckLeaseBatchResp struct {
+	Err     WireError
+	Results []QueueAckLeaseBatchItemResp
+}
+
+type QueueClaimWorkNodeReq struct {
+	Header ClientHeader
+	Req    stqueue.ClaimWorkNodeReq
+}
+
+type QueueClaimWorkNodeResp struct {
+	Err  WireError
+	Resp stqueue.ClaimWorkNodeResp
+}

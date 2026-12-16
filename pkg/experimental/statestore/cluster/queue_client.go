@@ -81,6 +81,73 @@ func (c *Client) QueueShardIDs() []uint32 {
 	return ids
 }
 
+func queuePrimaryNodeIDsFromTable(tbl *Table) []string {
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tbl.QueueShardIDs))
+	var nodes []string
+	for _, sid := range tbl.QueueShardIDs {
+		sr, ok := tbl.Shard(sid)
+		if !ok || sr.Kind != ShardKindQueue || sr.Primary == "" {
+			continue
+		}
+		if _, dup := seen[sr.Primary]; dup {
+			continue
+		}
+		seen[sr.Primary] = struct{}{}
+		nodes = append(nodes, sr.Primary)
+	}
+	slices.Sort(nodes)
+	return nodes
+}
+
+func tableHasQueuePrimaryOnNode(tbl *Table, nodeID string) bool {
+	if tbl == nil || nodeID == "" {
+		return false
+	}
+	for _, sid := range tbl.QueueShardIDs {
+		if sr, ok := tbl.Shard(sid); ok && sr.Kind == ShardKindQueue && sr.Primary == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// QueuePrimaryNodeIDs returns a sorted list of unique node IDs that currently
+// serve as Primary for at least one Queue shard in the cached routing table,
+// refreshing once if no routing table is cached yet.
+func (c *Client) QueuePrimaryNodeIDs() []string {
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		ctx, cancel := withClockTimeout(context.Background(), c.clock, 5*time.Second)
+		refreshed, err := c.RefreshTable(ctx)
+		cancel()
+		if err == nil && refreshed != nil {
+			tbl = refreshed
+		}
+	}
+	return queuePrimaryNodeIDsFromTable(tbl)
+}
+
+// RefreshQueuePrimaryNodeIDs refreshes the routing table from the coordinator
+// or seed nodes and returns the sorted unique Queue primary node IDs. On a
+// transient refresh error when a cached table is already available, it returns
+// the cached primary node IDs along with the refresh error.
+func (c *Client) RefreshQueuePrimaryNodeIDs(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tbl, err := c.RefreshTable(ctx)
+	if err != nil {
+		if cached := c.table.Load(); cached != nil {
+			return queuePrimaryNodeIDsFromTable(cached), err
+		}
+		return nil, err
+	}
+	return queuePrimaryNodeIDsFromTable(tbl), nil
+}
+
 // callQueue routes a queue shard RPC via routeFn, enforcing the local
 // tcp.MaxBulkFrameBytes size check before sending, mapping
 // ErrWrongShard && routeMissing to ErrShardNotFound, and retrying transient
@@ -529,6 +596,265 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 	}
 }
 
+// QueueClaimWorkNode long-polls nodeID across all (or req.ShardIDs subset of)
+// local primary Queue shards hosted on that node, returning claimed items from
+// whichever shard has due work or wakes first.
+//
+// It always routes over the bulk transport lane (CallBulk), forces provisional
+// claims with a 2s default TTL, assigns a stable (OwnerID, Seq) nonce preserved
+// across retries so shard replay caches deduplicate after lost replies, backs
+// off on ErrLimitExceeded and ErrOverlayFull while wait budget remains, and
+// refreshes routing when the node reports PrimaryShardCount == 0 or becomes
+// unavailable.
+func (c *Client) QueueClaimWorkNode(ctx context.Context, nodeID string, req stqueue.ClaimWorkNodeReq) (stqueue.ClaimWorkNodeResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stqueue.ClaimWorkNodeResp{}, err
+	}
+	if nodeID == "" {
+		return stqueue.ClaimWorkNodeResp{}, stqueue.ErrInvalidArg
+	}
+
+	req.Provisional = true
+	if req.LeaseTTLMS <= 0 {
+		req.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
+	}
+	var zeroOwner [16]byte
+	if req.OwnerID == zeroOwner {
+		req.OwnerID = c.defaultOwnerID
+	}
+	if req.Seq == 0 {
+		req.Seq = c.claimWorkSeq.Add(1)
+	}
+
+	initialMaxWait := req.MaxWait
+	if initialMaxWait < 0 {
+		initialMaxWait = 0
+	}
+	startMono := c.clock.MonoNow()
+	waitDeadlineMono := startMono + initialMaxWait
+	ctxDL, hasCtxDL := ctx.Deadline()
+
+	remainingBudget := func() time.Duration {
+		rem := waitDeadlineMono - c.clock.MonoNow()
+		if rem < 0 {
+			rem = 0
+		}
+		if hasCtxDL {
+			untilDL := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin
+			if untilDL < 0 {
+				untilDL = 0
+			}
+			if untilDL < rem {
+				rem = untilDL
+			}
+		}
+		return rem
+	}
+
+	computeMaxWait := func() time.Duration {
+		rem := remainingBudget()
+		if rem > stqueue.MaxClaimWorkParkSlice {
+			rem = stqueue.MaxClaimWorkParkSlice
+		}
+		return rem
+	}
+
+	limitBackoffCap := claimWorkLimitBaseBackoff
+	overlayBackoff := c.retryBackoff
+	transportBackoff := c.retryBackoff
+	nonBlockingRetries := 0
+	transportRetries := 0
+	const maxNodeTransportRetries = 3
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return stqueue.ClaimWorkNodeResp{}, err
+		}
+
+		tbl, err := c.ensureTable(ctx)
+		if err != nil {
+			return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(err)
+		}
+		targetAddr := tbl.nodeAddr(nodeID)
+		if targetAddr == "" {
+			refreshed, refErr := c.refreshAfter(ctx, tbl.Version)
+			if refErr == nil && refreshed != nil {
+				tbl = refreshed
+				targetAddr = tbl.nodeAddr(nodeID)
+			}
+		}
+		if targetAddr == "" {
+			return stqueue.ClaimWorkNodeResp{}, ErrPeerUnavailable
+		}
+
+		attemptReq := req
+		attemptMaxWait := computeMaxWait()
+		attemptReq.MaxWait = attemptMaxWait
+
+		bp := acquireBinBuf(256)
+		payload, err := appendQueueClaimWorkNodeReq((*bp)[:0], QueueClaimWorkNodeReq{
+			Header: ClientHeader{
+				ShardID:      0,
+				TableVersion: tbl.Version,
+			},
+			Req: attemptReq,
+		})
+		if err != nil {
+			releaseBinBuf(bp)
+			return stqueue.ClaimWorkNodeResp{}, err
+		}
+		if len(payload) > tcp.MaxBulkFrameBytes {
+			*bp = payload[:0]
+			releaseBinBuf(bp)
+			return stqueue.ClaimWorkNodeResp{}, fmt.Errorf("cluster: encoded queue request size %d exceeds max bulk frame size %d: %w",
+				len(payload), tcp.MaxBulkFrameBytes, stqueue.ErrInvalidArg)
+		}
+
+		perAttemptTimeout := attemptMaxWait + claimWorkAttemptHeadroom
+		if perAttemptTimeout < minClaimWorkAttemptTimeout {
+			perAttemptTimeout = minClaimWorkAttemptTimeout
+		}
+		if hasCtxDL {
+			if until := time.Until(ctxDL); until > 0 && until < perAttemptTimeout {
+				perAttemptTimeout = until
+			}
+		}
+		callCtx, cancelAttempt := context.WithTimeout(ctx, perAttemptTimeout)
+		respID, respBytes, rpcErr := c.callNode(callCtx, targetAddr, MsgQueueClaimWorkNode, payload, true, true)
+		var attemptCause error
+		if callCtx.Err() != nil && ctx.Err() == nil {
+			attemptCause = callCtx.Err()
+		}
+		cancelAttempt()
+		*bp = payload[:0]
+		releaseBinBuf(bp)
+
+		if rpcErr != nil {
+			if ctx.Err() != nil {
+				return stqueue.ClaimWorkNodeResp{}, ctx.Err()
+			}
+			if isFatalTransportError(rpcErr) {
+				return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(rpcErr)
+			}
+			if attemptCause != nil && errors.Is(attemptCause, context.DeadlineExceeded) {
+				rpcErr = attemptCause
+			}
+			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				if refreshed, refErr := c.refreshAfter(ctx, tbl.Version); refErr == nil && refreshed != nil {
+					tbl = refreshed
+					// Stop retrying immediately if failover moved all Queue
+					// primaries off this node so callers reconcile right away.
+					if !tableHasQueuePrimaryOnNode(tbl, nodeID) {
+						return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(rpcErr)
+					}
+				}
+			}
+			transportRetries++
+			if transportRetries > min(c.maxRetries, maxNodeTransportRetries) {
+				return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(rpcErr)
+			}
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(rpcErr)
+				}
+				sleepDur = min(transportBackoff, rem)
+			} else {
+				sleepDur = transportBackoff
+			}
+			transportBackoff = min(transportBackoff*2, maxClientRetryBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkNodeResp{}, sleepErr
+			}
+			continue
+		}
+
+		if respID != MsgQueueClaimWorkNode {
+			return stqueue.ClaimWorkNodeResp{}, fmt.Errorf("%w: unexpected client response msgID %d (want %d)", ErrInvalidMessage, respID, MsgQueueClaimWorkNode)
+		}
+		wireResp, decErr := DecodeQueueClaimWorkNodeResp(respBytes)
+		if decErr != nil {
+			return stqueue.ClaimWorkNodeResp{}, decErr
+		}
+		wErr := DecodeWireError(wireResp.Err)
+		if wErr == nil {
+			if wireResp.Resp.PrimaryShardCount == 0 && len(wireResp.Resp.Resp.Items) == 0 {
+				_, _ = c.refreshAfter(ctx, tbl.Version)
+			}
+			return wireResp.Resp, nil
+		}
+
+		if errors.Is(wErr, statestore.ErrLimitExceeded) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				sleepDur = min(claimWorkLimitBackoff(limitBackoffCap), rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = claimWorkLimitBackoff(limitBackoffCap)
+				if hasCtxDL {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			limitBackoffCap = min(limitBackoffCap*2, claimWorkLimitMaxBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkNodeResp{}, sleepErr
+			}
+			continue
+		}
+
+		if errors.Is(wErr, stqueue.ErrOverlayFull) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				sleepDur = min(overlayBackoff, rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkNodeResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = overlayBackoff
+				if hasCtxDL {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			overlayBackoff = min(overlayBackoff*2, maxClientRetryBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkNodeResp{}, sleepErr
+			}
+			continue
+		}
+
+		if errors.Is(wErr, stqueue.ErrClosed) || errors.Is(wErr, ErrReplicaClosed) {
+			_, _ = c.refreshAfter(ctx, tbl.Version)
+		}
+		return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(wErr)
+	}
+}
+
 // QueueConfirmLease confirms a provisional lease on the shard encoded in
 // req.LeaseToken >> 44 and returns the server-committed LeaseExpiresAtMS.
 // ConfirmLease is strictly idempotent for a fixed LeaseToken, so retries across
@@ -564,6 +890,190 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 		return 0, mapQueueClientErr(wErr)
 	}
 	return resp.LeaseExpiresAtMS, nil
+}
+
+// QueueConfirmLeaseBatch confirms multiple provisional leases, grouping items
+// by the top 20-bit shard ID embedded in each LeaseToken so each target shard
+// executes 1 RPC and 1 WAL record. Results preserve input order. ConfirmLease
+// is strictly idempotent for fixed LeaseTokens, so retries across primary
+// failover safely confirm active leases.
+func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	n := len(req.Items)
+	if n == 0 {
+		return stqueue.ConfirmLeaseBatchResp{}, nil
+	}
+	if n > stqueue.MaxLeaseBatchItems {
+		return stqueue.ConfirmLeaseBatchResp{}, stqueue.ErrInvalidArg
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stqueue.ConfirmLeaseBatchResp{}, err
+	}
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return stqueue.ConfirmLeaseBatchResp{}, err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil {
+		return stqueue.ConfirmLeaseBatchResp{}, ErrShardNotFound
+	}
+
+	type shardGroup struct {
+		shardID uint32
+		indices []int
+		items   []stqueue.ConfirmLeaseReq
+	}
+
+	results := make([]stqueue.ConfirmLeaseItemResult, n)
+	seen := make(map[stqueue.ItemKey]struct{}, n)
+	refreshedOnce := false
+	var (
+		groups   []shardGroup
+		groupIdx map[uint32]int
+	)
+	for i, it := range req.Items {
+		if _, dup := seen[it.ItemIDHash]; dup {
+			results[i].Err = stqueue.ErrInvalidArg
+			continue
+		}
+		seen[it.ItemIDHash] = struct{}{}
+		if it.LeaseToken == 0 {
+			results[i].Err = stqueue.ErrInvalidArg
+			continue
+		}
+		sr, ok := tbl.RouteQueueLease(it.LeaseToken)
+		if !ok && !refreshedOnce {
+			refreshedOnce = true
+			if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+				tbl = refreshed
+				sr, ok = tbl.RouteQueueLease(it.LeaseToken)
+			}
+		}
+		if !ok {
+			results[i].Err = ErrShardNotFound
+			continue
+		}
+		gi := -1
+		if len(groups) == 1 && groups[0].shardID == sr.ShardID {
+			gi = 0
+		} else if groupIdx != nil {
+			if existing, found := groupIdx[sr.ShardID]; found {
+				gi = existing
+			}
+		}
+		if gi < 0 {
+			gi = len(groups)
+			if len(groups) == 1 && groupIdx == nil {
+				groupIdx = map[uint32]int{groups[0].shardID: 0}
+			}
+			if groupIdx != nil {
+				groupIdx[sr.ShardID] = gi
+			}
+			capHint := 1
+			if gi == 0 {
+				capHint = n
+			}
+			groups = append(groups, shardGroup{
+				shardID: sr.ShardID,
+				indices: make([]int, 0, capHint),
+				items:   make([]stqueue.ConfirmLeaseReq, 0, capHint),
+			})
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].items = append(groups[gi].items, it)
+	}
+
+	if len(groups) == 0 {
+		return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
+	}
+
+	callGroup := func(g shardGroup) error {
+		var wireResp QueueConfirmLeaseBatchResp
+		err := c.callQueue(
+			ctx,
+			func(tbl *Table) (ShardRow, bool) {
+				sr, ok := tbl.Shard(g.shardID)
+				if !ok || sr.Kind != ShardKindQueue {
+					return ShardRow{}, false
+				}
+				return sr, true
+			},
+			MsgQueueConfirmLeaseBatch,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueConfirmLeaseBatchReq(dst, QueueConfirmLeaseBatchReq{
+					Header: hdr,
+					Req:    stqueue.ConfirmLeaseBatchReq{Items: g.items},
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				wireResp, decErr = DecodeQueueConfirmLeaseBatchResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(wireResp.Err), nil
+			},
+		)
+		if err == nil {
+			if wErr := DecodeWireError(wireResp.Err); wErr != nil {
+				err = mapQueueClientErr(wErr)
+			}
+		}
+		if err != nil {
+			for _, idx := range g.indices {
+				results[idx].Err = err
+			}
+			return err
+		}
+		if len(wireResp.Results) != len(g.indices) {
+			mismatchErr := fmt.Errorf("%w: confirm lease batch response length %d != request %d", ErrInvalidMessage, len(wireResp.Results), len(g.indices))
+			for _, idx := range g.indices {
+				results[idx].Err = mismatchErr
+			}
+			return mismatchErr
+		}
+		for k, idx := range g.indices {
+			r := wireResp.Results[k]
+			results[idx] = stqueue.ConfirmLeaseItemResult{
+				LeaseExpiresAtMS: r.LeaseExpiresAtMS,
+				Err:              mapQueueClientErr(DecodeWireError(r.Err)),
+			}
+		}
+		return nil
+	}
+
+	if len(groups) == 1 {
+		if err := callGroup(groups[0]); err != nil {
+			return stqueue.ConfirmLeaseBatchResp{Results: results}, err
+		}
+		return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
+	}
+
+	errs := make([]error, len(groups))
+	sem := make(chan struct{}, min(len(groups), queueFanoutConcurrency))
+	var wg sync.WaitGroup
+	for gi := range groups {
+		wg.Add(1)
+		go func(gi int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			errs[gi] = callGroup(groups[gi])
+		}(gi)
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return stqueue.ConfirmLeaseBatchResp{Results: results}, err
+	}
+	return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
 }
 
 // QueueExtendLease extends (and optionally confirms) an active lease on the
@@ -633,6 +1143,187 @@ func (c *Client) QueueAckLease(ctx context.Context, req stqueue.AckLeaseReq) err
 		return err
 	}
 	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueAckLeaseBatch permanently acknowledges and removes multiple active
+// leases, grouping items by the top 20-bit shard ID embedded in each
+// LeaseToken so each target shard executes 1 RPC and 1 WAL record. Results
+// preserve input order.
+func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+	n := len(req.Items)
+	if n == 0 {
+		return stqueue.AckLeaseBatchResp{}, nil
+	}
+	if n > stqueue.MaxLeaseBatchItems {
+		return stqueue.AckLeaseBatchResp{}, stqueue.ErrInvalidArg
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stqueue.AckLeaseBatchResp{}, err
+	}
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return stqueue.AckLeaseBatchResp{}, err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil {
+		return stqueue.AckLeaseBatchResp{}, ErrShardNotFound
+	}
+
+	type shardGroup struct {
+		shardID uint32
+		indices []int
+		items   []stqueue.AckLeaseReq
+	}
+
+	results := make([]stqueue.AckLeaseItemResult, n)
+	seen := make(map[stqueue.ItemKey]struct{}, n)
+	refreshedOnce := false
+	var (
+		groups   []shardGroup
+		groupIdx map[uint32]int
+	)
+	for i, it := range req.Items {
+		if _, dup := seen[it.ItemIDHash]; dup {
+			results[i].Err = stqueue.ErrInvalidArg
+			continue
+		}
+		seen[it.ItemIDHash] = struct{}{}
+		if it.LeaseToken == 0 || it.IdempotencyTTLMS < 0 {
+			results[i].Err = stqueue.ErrInvalidArg
+			continue
+		}
+		sr, ok := tbl.RouteQueueLease(it.LeaseToken)
+		if !ok && !refreshedOnce {
+			refreshedOnce = true
+			if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+				tbl = refreshed
+				sr, ok = tbl.RouteQueueLease(it.LeaseToken)
+			}
+		}
+		if !ok {
+			results[i].Err = ErrShardNotFound
+			continue
+		}
+		gi := -1
+		if len(groups) == 1 && groups[0].shardID == sr.ShardID {
+			gi = 0
+		} else if groupIdx != nil {
+			if existing, found := groupIdx[sr.ShardID]; found {
+				gi = existing
+			}
+		}
+		if gi < 0 {
+			gi = len(groups)
+			if len(groups) == 1 && groupIdx == nil {
+				groupIdx = map[uint32]int{groups[0].shardID: 0}
+			}
+			if groupIdx != nil {
+				groupIdx[sr.ShardID] = gi
+			}
+			capHint := 1
+			if gi == 0 {
+				capHint = n
+			}
+			groups = append(groups, shardGroup{
+				shardID: sr.ShardID,
+				indices: make([]int, 0, capHint),
+				items:   make([]stqueue.AckLeaseReq, 0, capHint),
+			})
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].items = append(groups[gi].items, it)
+	}
+
+	if len(groups) == 0 {
+		return stqueue.AckLeaseBatchResp{Results: results}, nil
+	}
+
+	callGroup := func(g shardGroup) error {
+		var wireResp QueueAckLeaseBatchResp
+		err := c.callQueue(
+			ctx,
+			func(tbl *Table) (ShardRow, bool) {
+				sr, ok := tbl.Shard(g.shardID)
+				if !ok || sr.Kind != ShardKindQueue {
+					return ShardRow{}, false
+				}
+				return sr, true
+			},
+			MsgQueueAckLeaseBatch,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueAckLeaseBatchReq(dst, QueueAckLeaseBatchReq{
+					Header: hdr,
+					Req:    stqueue.AckLeaseBatchReq{Items: g.items},
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				wireResp, decErr = DecodeQueueAckLeaseBatchResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(wireResp.Err), nil
+			},
+		)
+		if err == nil {
+			if wErr := DecodeWireError(wireResp.Err); wErr != nil {
+				err = mapQueueClientErr(wErr)
+			}
+		}
+		if err != nil {
+			for _, idx := range g.indices {
+				results[idx].Err = err
+			}
+			return err
+		}
+		if len(wireResp.Results) != len(g.indices) {
+			mismatchErr := fmt.Errorf("%w: ack lease batch response length %d != request %d", ErrInvalidMessage, len(wireResp.Results), len(g.indices))
+			for _, idx := range g.indices {
+				results[idx].Err = mismatchErr
+			}
+			return mismatchErr
+		}
+		for k, idx := range g.indices {
+			results[idx] = stqueue.AckLeaseItemResult{
+				Err: mapQueueClientErr(DecodeWireError(wireResp.Results[k].Err)),
+			}
+		}
+		return nil
+	}
+
+	if len(groups) == 1 {
+		if err := callGroup(groups[0]); err != nil {
+			return stqueue.AckLeaseBatchResp{Results: results}, err
+		}
+		return stqueue.AckLeaseBatchResp{Results: results}, nil
+	}
+
+	errs := make([]error, len(groups))
+	sem := make(chan struct{}, min(len(groups), queueFanoutConcurrency))
+	var wg sync.WaitGroup
+	for gi := range groups {
+		wg.Add(1)
+		go func(gi int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			errs[gi] = callGroup(groups[gi])
+		}(gi)
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return stqueue.AckLeaseBatchResp{Results: results}, err
+	}
+	return stqueue.AckLeaseBatchResp{Results: results}, nil
 }
 
 // QueueRequeue returns a leased item back into the queue on the shard encoded

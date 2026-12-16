@@ -136,6 +136,9 @@ const (
 	opQueueGetSingleton
 	opQueueReleaseSingleton
 	opQueueInspectRun
+	opQueueConfirmLeaseBatch
+	opQueueAckLeaseBatch
+	opQueueClaimWorkNode
 	opUnknown
 	opCount
 )
@@ -209,6 +212,9 @@ var opNames = [opCount]string{
 	opQueueGetSingleton:      "queue_get_singleton",
 	opQueueReleaseSingleton:  "queue_release_singleton",
 	opQueueInspectRun:        "queue_inspect_run",
+	opQueueConfirmLeaseBatch: "queue_confirm_lease_batch",
+	opQueueAckLeaseBatch:     "queue_ack_lease_batch",
+	opQueueClaimWorkNode:     "queue_claim_work_node",
 	opUnknown:                "unknown",
 }
 
@@ -281,6 +287,9 @@ var opShardKindIdx = [opCount]int{
 	opQueueGetSingleton:      shardKindIdxQueue,
 	opQueueReleaseSingleton:  shardKindIdxQueue,
 	opQueueInspectRun:        shardKindIdxQueue,
+	opQueueConfirmLeaseBatch: shardKindIdxQueue,
+	opQueueAckLeaseBatch:     shardKindIdxQueue,
+	opQueueClaimWorkNode:     shardKindIdxQueue,
 	opUnknown:                shardKindIdxRun,
 }
 
@@ -323,7 +332,10 @@ var opIsWrite = [opCount]bool{
 	opQueuePauseScope:       true,
 	opQueueUnpauseScope:     true,
 	opQueueMutateItemByID:   true,
-	opQueueReleaseSingleton: true,
+	opQueueReleaseSingleton:  true,
+	opQueueConfirmLeaseBatch: true,
+	opQueueAckLeaseBatch:     true,
+	opQueueClaimWorkNode:     true,
 }
 
 func rpcOpForMsgID(msgID uint8) rpcOp {
@@ -464,6 +476,12 @@ func rpcOpForMsgID(msgID uint8) rpcOp {
 		return opQueueReleaseSingleton
 	case MsgQueueInspectRun:
 		return opQueueInspectRun
+	case MsgQueueConfirmLeaseBatch:
+		return opQueueConfirmLeaseBatch
+	case MsgQueueAckLeaseBatch:
+		return opQueueAckLeaseBatch
+	case MsgQueueClaimWorkNode:
+		return opQueueClaimWorkNode
 	default:
 		return opUnknown
 	}
