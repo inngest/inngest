@@ -32,6 +32,8 @@ const (
 	subprocessErrLogTailBytes             = 4 << 10
 	subprocessMarkCacheBytes              = 64 << 20 // 64 MiB
 	defaultSubprocessMaxServerMemoryRatio = 0.5
+	managedDirMarker                      = ".inngest-clickhouse-managed"
+	subprocessKillWaitTimeout             = 2 * time.Second
 )
 
 type serverConfigParams struct {
@@ -88,7 +90,11 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		if err != nil {
 			return nil, err
 		}
-		reapStalePIDFile(filepath.Join(dataDir, "clickhouse.pid"))
+		if err := writeManagedDirMarker(dataDir); err != nil {
+			releaseDataDirLock(lockFile)
+			return nil, err
+		}
+		reapStalePIDFile(filepath.Join(dataDir, "clickhouse.pid"), filepath.Join(dataDir, "config.xml"))
 	} else {
 		sweepStaleEphemeralDirs()
 		dataDir, err = os.MkdirTemp("", "inngest-clickhouse-*")
@@ -98,6 +104,11 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		lockFile, err = acquireDataDirLock(dataDir)
 		if err != nil {
 			_ = os.RemoveAll(dataDir)
+			return nil, err
+		}
+		if err := writeManagedDirMarker(dataDir); err != nil {
+			_ = os.RemoveAll(dataDir)
+			releaseDataDirLock(lockFile)
 			return nil, err
 		}
 	}
@@ -367,6 +378,8 @@ type managedProcess struct {
 	stderr   *tailBuffer
 	exitCh   chan struct{}
 	ctrlPipe *os.File // non-nil when running under the detached supervisor
+	cfgPath  string
+	pidPath  string
 
 	stopOnce sync.Once
 	exitMu   sync.Mutex
@@ -449,6 +462,8 @@ func startManagedProcess(ctx context.Context, binPath, cfgPath, pidPath, errLogP
 		stderr:   stderr,
 		exitCh:   make(chan struct{}),
 		ctrlPipe: ctrlPipeW,
+		cfgPath:  cfgPath,
+		pidPath:  pidPath,
 	}
 	go func() {
 		err := cmd.Wait()
@@ -530,22 +545,27 @@ func (p *managedProcess) stop(ctx context.Context) error {
 	waitDur := shutdownWaitDuration(ctx)
 
 	if p.ctrlPipe != nil {
-		// Signal the supervisor to perform graceful SIGTERM -> SIGKILL -> cleanup.
-		// Even if this process is SIGKILL'd mid-shutdown, the supervisor finishes
-		// stopping ClickHouse and cleaning up the ephemeral directory.
+		// Signal the supervisor with the exact grace budget so its SIGTERM ->
+		// SIGKILL escalation completes before our outer timeout. Even if this
+		// process is SIGKILL'd mid-shutdown, the supervisor finishes stopping
+		// ClickHouse and cleaning up the ephemeral directory.
 		p.stopOnce.Do(func() {
-			_, _ = p.ctrlPipe.WriteString("stop\n")
+			_, _ = fmt.Fprintf(p.ctrlPipe, "stop %d\n", waitDur.Milliseconds())
 			_ = p.ctrlPipe.Close()
 		})
-		timer := time.NewTimer(waitDur + 2*time.Second)
+		timer := time.NewTimer(waitDur + 3*time.Second)
 		defer timer.Stop()
 		select {
 		case <-p.exitCh:
 			return nil
 		case <-timer.C:
+			// Escalate against both the ClickHouse child (in its own process
+			// group) and the supervisor so an unresponsive server cannot be
+			// orphaned holding the inherited stderr pipe open.
+			forceKillManagedPIDFile(p.pidPath, p.cfgPath)
 			killProcessGroup(p.cmd.Process.Pid)
 			_ = p.cmd.Process.Signal(syscall.SIGKILL)
-			<-p.exitCh
+			p.waitExitBounded(subprocessKillWaitTimeout)
 			return nil
 		}
 	}
@@ -561,9 +581,31 @@ func (p *managedProcess) stop(ctx context.Context) error {
 	case <-timer.C:
 		killProcessGroup(p.cmd.Process.Pid)
 		_ = p.cmd.Process.Signal(syscall.SIGKILL)
-		<-p.exitCh
+		p.waitExitBounded(subprocessKillWaitTimeout)
 		return nil
 	}
+}
+
+func (p *managedProcess) waitExitBounded(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-p.exitCh:
+	case <-t.C:
+	}
+}
+
+func writeManagedDirMarker(dataDir string) error {
+	markerPath := filepath.Join(dataDir, managedDirMarker)
+	if err := os.WriteFile(markerPath, []byte("1\n"), 0o600); err != nil {
+		return fmt.Errorf("clickhouse: writing data dir marker %q: %w", markerPath, err)
+	}
+	return nil
+}
+
+func hasManagedDirMarker(dataDir string) bool {
+	fi, err := os.Lstat(filepath.Join(dataDir, managedDirMarker))
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func shutdownWaitDuration(ctx context.Context) time.Duration {

@@ -146,7 +146,7 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 
 	parentCtrl := make(chan string, 1)
 	go func() {
-		data, _ := io.ReadAll(io.LimitReader(os.Stdin, 16))
+		data, _ := io.ReadAll(io.LimitReader(os.Stdin, 64))
 		parentCtrl <- strings.TrimSpace(string(data))
 	}()
 
@@ -162,10 +162,7 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		return 1
 
 	case msg := <-parentCtrl:
-		grace := subprocessCancelledShutdownTimeout
-		if msg == "stop" {
-			grace = subprocessShutdownTimeout
-		}
+		grace := parseSupervisorStopGrace(msg)
 
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		timer := time.NewTimer(grace)
@@ -175,7 +172,12 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		case <-timer.C:
 			killProcessGroup(cmd.Process.Pid)
 			_ = cmd.Process.Signal(syscall.SIGKILL)
-			<-childDone
+			killTimer := time.NewTimer(subprocessKillWaitTimeout)
+			select {
+			case <-childDone:
+				killTimer.Stop()
+			case <-killTimer.C:
+			}
 		}
 
 		if cfg.Ephemeral && cfg.DataDir != "" && strings.HasPrefix(filepath.Base(cfg.DataDir), "inngest-clickhouse-") {
@@ -185,20 +187,43 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 	}
 }
 
+func parseSupervisorStopGrace(msg string) time.Duration {
+	if msg == "stop" {
+		return subprocessShutdownTimeout
+	}
+	if rest, ok := strings.CutPrefix(msg, "stop "); ok {
+		if ms, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64); err == nil {
+			if ms <= 0 {
+				return 0
+			}
+			d := time.Duration(ms) * time.Millisecond
+			if d > subprocessShutdownTimeout {
+				return subprocessShutdownTimeout
+			}
+			return d
+		}
+	}
+	return subprocessCancelledShutdownTimeout
+}
+
 const staleEphemeralDirMinAge = 2 * time.Minute
 
 // sweepStaleEphemeralDirs removes leftover inngest-clickhouse-* temp dirs from
-// prior hard crashes whose .lock can be acquired non-blockingly (guaranteeing
-// no live devserver or supervisor owns them).
+// prior hard crashes that carry the driver's managed-dir marker and whose
+// .lock can be acquired non-blockingly (guaranteeing no live devserver or
+// supervisor owns them).
 func sweepStaleEphemeralDirs() {
-	tmpDir := os.TempDir()
+	sweepStaleEphemeralDirsIn(os.TempDir(), staleEphemeralDirMinAge)
+}
+
+func sweepStaleEphemeralDirsIn(tmpDir string, minAge time.Duration) {
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-staleEphemeralDirMinAge)
+	cutoff := time.Now().Add(-minAge)
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "inngest-clickhouse-") {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() || !strings.HasPrefix(entry.Name(), "inngest-clickhouse-") {
 			continue
 		}
 		info, err := entry.Info()
@@ -206,12 +231,16 @@ func sweepStaleEphemeralDirs() {
 			continue
 		}
 		dir := filepath.Join(tmpDir, entry.Name())
+		if !hasManagedDirMarker(dir) {
+			// Not created by this driver; never create .lock or remove it.
+			continue
+		}
 		lockFile, err := acquireDataDirLock(dir)
 		if err != nil {
 			// Locked by a live ClickHouse process or supervisor; leave untouched.
 			continue
 		}
-		reapStalePIDFile(filepath.Join(dir, "clickhouse.pid"))
+		reapStalePIDFile(filepath.Join(dir, "clickhouse.pid"), filepath.Join(dir, "config.xml"))
 		_ = os.RemoveAll(dir)
 		releaseDataDirLock(lockFile)
 	}
@@ -242,9 +271,9 @@ func releaseDataDirLock(f *os.File) {
 }
 
 // reapStalePIDFile checks whether pidPath references an orphaned ClickHouse
-// process left behind after a prior crash and terminates it cleanly before
-// removing the stale pidfile.
-func reapStalePIDFile(pidPath string) {
+// process owned by this driver's config/pidfile and terminates it cleanly
+// before removing the stale pidfile.
+func reapStalePIDFile(pidPath, cfgPath string) {
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
 		return
@@ -259,11 +288,37 @@ func reapStalePIDFile(pidPath string) {
 	if err := syscall.Kill(pid, 0); err != nil {
 		return
 	}
-	if !isClickHousePID(pid) {
+	if !isManagedClickHousePID(pid, cfgPath, pidPath) {
 		return
 	}
 
 	terminatePID(pid, 3*time.Second)
+}
+
+// forceKillManagedPIDFile immediately SIGKILLs the process group of the PID
+// recorded in pidPath if it is verified to be our ClickHouse child for
+// cfgPath/pidPath. Used as a last-resort fallback when supervisor shutdown
+// times out.
+func forceKillManagedPIDFile(pidPath, cfgPath string) {
+	if pidPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(pidPath)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		return
+	}
+	if !isManagedClickHousePID(pid, cfgPath, pidPath) {
+		return
+	}
+	killProcessGroup(pid)
+	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
 func terminatePID(pid int, grace time.Duration) {
@@ -290,11 +345,69 @@ func terminatePID(pid int, grace time.Duration) {
 	}
 }
 
-func isClickHousePID(pid int) bool {
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+// isManagedClickHousePID checks that pid's full command line carries this
+// driver instance's exact --config-file or --pidfile argument so stale PID
+// cleanup can never signal an unrelated process or ClickHouse installation.
+func isManagedClickHousePID(pid int, cfgPath, pidPath string) bool {
+	if cfgPath == "" && pidPath == "" {
+		return false
+	}
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
 		return false
 	}
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(string(out))))
-	return base == "clickhouse" || base == "clickhouse-server" || strings.HasPrefix(base, "clickhouse-")
+	return cmdlineMatchesManagedPaths(string(out), cfgPath, pidPath)
+}
+
+func cmdlineMatchesManagedPaths(cmdline, cfgPath, pidPath string) bool {
+	var tokens []string
+	addPathTokens := func(flag, p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		tokens = append(tokens, flag+clean)
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+			resolved := filepath.Join(dir, filepath.Base(clean))
+			if resolved != clean {
+				tokens = append(tokens, flag+resolved)
+			}
+		}
+	}
+	addPathTokens("--config-file=", cfgPath)
+	addPathTokens("--pidfile=", pidPath)
+
+	for _, tok := range tokens {
+		if cmdlineHasArgToken(cmdline, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdlineHasArgToken checks whether tok appears as a complete argument in a
+// ps args= line (preceded by whitespace and followed by whitespace or end of
+// line), handling paths that may contain spaces.
+func cmdlineHasArgToken(cmdline, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	search := cmdline
+	for {
+		idx := strings.Index(search, tok)
+		if idx < 0 {
+			return false
+		}
+		leftOK := idx > 0 && isASCIIWhitespace(search[idx-1])
+		end := idx + len(tok)
+		rightOK := end == len(search) || isASCIIWhitespace(search[end])
+		if leftOK && rightOK {
+			return true
+		}
+		search = search[idx+1:]
+	}
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }

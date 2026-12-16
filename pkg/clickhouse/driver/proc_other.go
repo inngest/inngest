@@ -43,6 +43,8 @@ func releaseDataDirLock(f *os.File) {
 	}
 }
 
-func reapStalePIDFile(pidPath string) {
+func reapStalePIDFile(pidPath, _ string) {
 	_ = os.Remove(pidPath)
 }
+
+func forceKillManagedPIDFile(_, _ string) {}

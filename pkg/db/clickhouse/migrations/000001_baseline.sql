@@ -401,7 +401,7 @@ CREATE TABLE IF NOT EXISTS run_metadata (
   kind LowCardinality(String),
   is_user Bool,
   values String,
-  created_at DateTime64(3),
+  created_at DateTime64(6),
   step_id Nullable(String),
   step_index Nullable(Int32),
   step_attempt Nullable(Int32),
@@ -463,7 +463,7 @@ SELECT
   toUInt16(greatest(coalesce(step_index, 0), 0)) AS step_index,
   toUInt8(greatest(coalesce(step_attempt, 0), 0)) AS step_attempt,
   if(scope = 'extended_trace', span_id, '') AS span_id,
-  created_at AS updated_at,
+  toDateTime64(created_at, 3) AS updated_at,
   multiIf(
     scope = 'run', 'run',
     scope IN ('step', 'step_attempt'), 'step',
@@ -473,12 +473,12 @@ SELECT
   coalesce(step_type, '') AS step_type,
   if(
     is_user = false,
-    map(kind, (created_at, values)),
+    map(kind, (toDateTime64(created_at, 3), values)),
     map()
   )::Map(String, Tuple(updated_at DateTime64(3), values String)) AS internal_metadata,
   if(
     is_user = true,
-    map(kind, (created_at, values)),
+    map(kind, (toDateTime64(created_at, 3), values)),
     map()
   )::Map(String, Tuple(updated_at DateTime64(3), values String)) AS user_metadata
 FROM run_metadata
