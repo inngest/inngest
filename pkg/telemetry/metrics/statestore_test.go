@@ -138,6 +138,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"wal_autosync_shards":               {fn: GaugeStatestoreWALAutoSyncShards},
 		"disk_free_bytes":                   {fn: GaugeStatestoreDiskFreeBytes, unit: "By"},
 		"disk_total_bytes":                  {fn: GaugeStatestoreDiskTotalBytes, unit: "By"},
+		"disk_full":                         {fn: GaugeStatestoreDiskFull},
 		"kv_overlay_bytes":                  {fn: GaugeStatestoreKVOverlayBytes, unit: "By"},
 		"kv_overlay_budget_bytes":           {fn: GaugeStatestoreKVOverlayBudgetBytes, unit: "By"},
 		"kv_apply_lag_lsn":                  {fn: GaugeStatestoreKVApplyLagLSN},
@@ -149,6 +150,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"shards_under_replicated":           {fn: GaugeStatestoreShardsUnderReplicated},
 		"shards_single_copy":                {fn: GaugeStatestoreShardsSingleCopy},
 		"primaries_not_open":                {fn: GaugeStatestorePrimariesNotOpen},
+		"shards_apply_stalled":              {fn: GaugeStatestoreShardsApplyStalled},
 		"node_degraded":                     {fn: GaugeStatestoreNodeDegraded},
 		"table_version":                     {fn: GaugeStatestoreTableVersion},
 		"replication_lag_lsn_max":           {fn: GaugeStatestoreReplicationLagLSNMax},
@@ -406,6 +408,7 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreWALAutoSyncShards(ctx, 4, gOpt)
 	GaugeStatestoreDiskFreeBytes(ctx, 1024*1024, gOpt)
 	GaugeStatestoreDiskTotalBytes(ctx, 2048*1024, gOpt)
+	GaugeStatestoreDiskFull(ctx, 0, gOpt)
 
 	GaugeStatestoreKVOverlayBytes(ctx, 4096, gOpt)
 	GaugeStatestoreKVOverlayBudgetBytes(ctx, 65536, gOpt)
@@ -432,6 +435,7 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreShardsUnderReplicated(ctx, 0, gOpt)
 	GaugeStatestoreShardsSingleCopy(ctx, 0, gOpt)
 	GaugeStatestorePrimariesNotOpen(ctx, 0, gOpt)
+	GaugeStatestoreShardsApplyStalled(ctx, 0, gOpt)
 	GaugeStatestoreNodeDegraded(ctx, 0, gOpt)
 	IncrStatestoreFencesCounter(ctx, 1, cOpt)
 	GaugeStatestoreTableVersion(ctx, 12, gOpt)
@@ -478,12 +482,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (121 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (123 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 121, statestoreCount)
+	require.Equal(t, 123, statestoreCount)
 }

@@ -425,11 +425,11 @@ func GaugeStatestoreWALAutoSyncShards(ctx context.Context, val int64, opts Gauge
 }
 
 func GaugeStatestoreDiskFreeBytes(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "disk_free_bytes", "Available free disk bytes on the state store data volume", "By", opts)
+	statestoreGauge(ctx, val, "disk_free_bytes", "Available free disk bytes on a state store volume, tagged by volume", "By", opts)
 }
 
 func GaugeStatestoreDiskTotalBytes(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "disk_total_bytes", "Total disk bytes on the state store data volume", "By", opts)
+	statestoreGauge(ctx, val, "disk_total_bytes", "Total disk bytes on a state store volume, tagged by volume", "By", opts)
 }
 
 // ========================
@@ -554,6 +554,10 @@ func GaugeStatestoreShardsSingleCopy(ctx context.Context, val int64, opts GaugeO
 
 func GaugeStatestorePrimariesNotOpen(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "primaries_not_open", "Shards whose primary in the routing table is this node and whose replica is not open, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestoreShardsApplyStalled(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "shards_apply_stalled", "Mounted shard replicas whose runtime apply loop is currently stalled, tagged by shard_kind", "", opts)
 }
 
 func GaugeStatestoreNodeDegraded(ctx context.Context, val int64, opts GaugeOpt) {
@@ -825,7 +829,7 @@ func GaugeStatestoreWALFsyncMaxUS(ctx context.Context, val int64, opts GaugeOpt)
 }
 
 func GaugeStatestoreDiskFull(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "disk_full", "1 while the state store data volume is above the disk-full admission threshold, 0 otherwise", "", opts)
+	statestoreGauge(ctx, val, "disk_full", "1 while a state store volume is above the disk-full admission threshold, 0 otherwise, tagged by volume", "", opts)
 }
 
 func IncrStatestoreWriteAdmissionRejected(ctx context.Context, delta int64, opts CounterOpt) {
