@@ -140,8 +140,7 @@ export const tooltipFormatter = (params: any) => {
   if (!observed[0]) return '';
 
   const tooltip = document.createElement('div');
-  // Enter through the copy button to scroll the series without changing buckets.
-  tooltip.className = 'my-1 hover:pointer-events-auto';
+  tooltip.className = 'my-1';
   const dimensions = document.createElement('div');
   dimensions.innerHTML = observed
     .sort((a: any, b: any) => b.value - a.value)
@@ -156,19 +155,37 @@ export const getLineChartOptions = (
   legendData?: LegendComponentOption['data'],
 ): ChartProps['option'] => {
   const dark = isDark();
+  let chart: HTMLElement | undefined;
   return {
     tooltip: {
       trigger: 'axis',
       renderMode: 'html',
       enterable: true,
-      // Keep the copy button reachable while moving across time buckets.
-      position: (
-        _point,
-        _params,
-        _element,
-        _rect,
-        { viewSize, contentSize },
-      ) => [Math.max(0, viewSize[0] - contentSize[0] - 8), 8],
+      // Keep the plot clear and let the user move vertically from the
+      // selected bucket into the tooltip without crossing other buckets.
+      position: ([x], _params, element, _rect, { viewSize, contentSize }) => {
+        const [width, height] = viewSize;
+        const [tooltipWidth, tooltipHeight] = contentSize;
+        const bounds = chart?.getBoundingClientRect();
+        const above = bounds?.top ?? 0;
+        const below = window.innerHeight - (bounds?.bottom ?? height);
+        const available = Math.max(above, below) - 8;
+        // On short screens keep the timestamp visible and scroll the series.
+        const maxHeight = Math.max(100, Math.min(300, available));
+        if (element instanceof HTMLElement) {
+          element.style.maxHeight = `${maxHeight}px`;
+          element.style.maxWidth = `${width}px`;
+        }
+        const left = Math.max(
+          0,
+          Math.min(x - tooltipWidth / 2, width - tooltipWidth),
+        );
+        const top =
+          above > below
+            ? -Math.min(tooltipHeight, maxHeight, above - 8)
+            : height + Math.min(0, below - 8 - maxHeight);
+        return [left, top];
+      },
       backgroundColor: resolveColor(backgroundColor.canvasBase, dark),
       borderColor: resolveColor(borderColor.subtle, dark),
       textStyle: { color: resolveColor(textColor.basis, dark) },
@@ -180,15 +197,16 @@ export const getLineChartOptions = (
       //
       // Attach tooltips to a dedicated dom node above interim parents
       // with low z-indexes
-      appendTo: () => document.getElementById('chart-tooltip'),
-      hideDelay: 300,
+      appendTo: (container) => {
+        chart = container;
+        return document.getElementById('chart-tooltip');
+      },
+      hideDelay: 600,
       transitionDuration: 0,
       formatter: (params) => tooltipFormatter(params),
       padding: 0,
       extraCssText: 'max-height: 300px; overflow-y: scroll;',
-      // ECharts sets pointer-events inline for enterable tooltips. Let the
-      // chart receive mouse moves through the values until the button is hovered.
-      className: 'no-scrollbar !pointer-events-none',
+      className: 'no-scrollbar',
     },
     legend: {
       type: 'scroll',

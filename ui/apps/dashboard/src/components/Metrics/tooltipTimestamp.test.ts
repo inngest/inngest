@@ -138,31 +138,38 @@ describe('tooltip timestamp', () => {
 });
 
 describe('metrics tooltip', () => {
-  it('keeps the copy button reachable while the chart receives hover events', () => {
-    const { tooltip } = getLineChartOptions({});
-    if (Array.isArray(tooltip) || typeof tooltip?.position !== 'function') {
-      throw new Error('Expected a tooltip position callback');
-    }
-    expect(tooltip.enterable).toBe(true);
-    expect(tooltip.className).toContain('!pointer-events-none');
-
-    const size = {
-      viewSize: [360, 300] as [number, number],
-      contentSize: [240, 150] as [number, number],
-    };
-    expect(tooltip.position([350, 150], [], null, null, size)).toEqual(
-      tooltip.position([50, 150], [], null, null, size),
-    );
-
-    const content = tooltipFormatter([
-      { axisValue: timestamp, seriesName: 'Runs', value: 1, color: '#000' },
-    ]) as HTMLElement;
-    expect(
-      content
-        .querySelector('button')
-        ?.classList.contains('pointer-events-auto'),
-    ).toBe(true);
-  });
+  it.each([
+    { top: 40, viewport: 800, expectedY: 300, maxHeight: 300 },
+    { top: 410, viewport: 800, expectedY: -300, maxHeight: 300 },
+    { top: 125, viewport: 540, expectedY: -117, maxHeight: 117 },
+  ])(
+    'keeps the newest bucket visible and its tooltip reachable at chart top $top',
+    ({ top, viewport, expectedY, maxHeight }) => {
+      vi.stubGlobal('innerHeight', viewport);
+      const { tooltip } = getLineChartOptions({});
+      if (
+        Array.isArray(tooltip) ||
+        typeof tooltip?.position !== 'function' ||
+        typeof tooltip.appendTo !== 'function'
+      ) {
+        throw new Error('Expected HTML tooltip callbacks');
+      }
+      const chart = document.createElement('div');
+      chart.getBoundingClientRect = () => new DOMRect(0, top, 480, 300);
+      tooltip.appendTo(chart);
+      const panel = document.createElement('div');
+      expect(tooltip.enterable).toBe(true);
+      for (const y of [40, 250]) {
+        expect(
+          tooltip.position([475, y], [], panel, null, {
+            viewSize: [480, 300],
+            contentSize: [240, 300],
+          }),
+        ).toEqual([240, expectedY]);
+      }
+      expect(panel.style.maxHeight).toBe(`${maxHeight}px`);
+    },
+  );
 
   it('renders function names as text rather than HTML', () => {
     const name = '<img src=x onerror=alert(1)> & "quoted"';
