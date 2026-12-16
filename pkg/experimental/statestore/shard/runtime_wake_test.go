@@ -78,11 +78,76 @@ func TestRuntimeVisibleRecordSkipsApplyWait(t *testing.T) {
 	// let it finish so it cannot hide a new waiter.
 	rt.PauseAndDrainApply()
 	defer rt.ResumeApply()
-	require.NoError(t, rt.waitVisible(t.Context(), st.ID, st.ResetGen))
-	rt.commitWaitMu.Lock()
-	taken := rt.applyWaitTaken
-	rt.commitWaitMu.Unlock()
-	require.False(t, taken)
+	// Lock applyWaitMu while calling waitVisible on an already-visible record:
+	// the fast path must return without touching applyWaitMu or registering a waiter.
+	rt.applyWaitMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.waitVisible(t.Context(), st.ID, st.ResetGen)
+	}()
+	select {
+	case err := <-done:
+		rt.applyWaitMu.Unlock()
+		require.NoError(t, err)
+	case <-time.After(150 * time.Millisecond):
+		rt.applyWaitMu.Unlock()
+		<-done
+		t.Fatal("waitVisible registered a waiter for an already-visible record")
+	}
+	require.False(t, rt.hasApplyWaiters())
+}
+
+func TestRuntimeApplyWaitersWakeOnlyUpToAppliedLSN(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env := newTestRuntimeEnv(t, 5107, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.CommitTracking = true
+		c.ApplyNeedsPersistedCommit = false
+	})
+	rt := env.rt
+	rt.PauseAndDrainApply()
+	defer rt.ResumeApply()
+
+	st1, err := env.eng.StageOnly(rt, mapOp{Key: "k1", Val: "v1"})
+	require.NoError(t, err)
+	st2, err := env.eng.StageOnly(rt, mapOp{Key: "k2", Val: "v2"})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st2.Append))
+	rt.AdvanceCommit(st2.ID.LSN)
+
+	done1 := make(chan error, 1)
+	go func() { done1 <- rt.waitVisible(ctx, st1.ID, st1.ResetGen) }()
+	done2 := make(chan error, 1)
+	go func() { done2 <- rt.waitVisible(ctx, st2.ID, st2.ResetGen) }()
+
+	require.Eventually(t, func() bool { return rt.applyWaiterCount.Load() == 2 }, 2*time.Second, time.Millisecond)
+
+	// Advance appliedLSN only to st1: waiter 1 wakes, waiter 2 remains parked.
+	require.True(t, rt.advanceAppliedLSN(st1.ID.LSN))
+	rt.notifyApplyWaiters(st1.ID.LSN)
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("waiter 1 did not wake for st1")
+	}
+	require.Equal(t, int32(1), rt.applyWaiterCount.Load())
+	select {
+	case err := <-done2:
+		t.Fatalf("waiter 2 woke early: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Advancing to st2 wakes waiter 2 and drains all waiters.
+	require.True(t, rt.advanceAppliedLSN(st2.ID.LSN))
+	rt.notifyApplyWaiters(st2.ID.LSN)
+	select {
+	case err := <-done2:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("waiter 2 did not wake for st2")
+	}
+	require.False(t, rt.hasApplyWaiters())
 }
 
 // a caller parked in WaitCommitted or waitVisible must wake on the next
@@ -116,19 +181,11 @@ func TestRuntimeBroadcastWakesWaiterAfterIdleBroadcast(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, env.w.WaitDurable(st.Append))
 
-	parked := func(taken *bool) func() bool {
-		return func() bool {
-			env.rt.commitWaitMu.Lock()
-			defer env.rt.commitWaitMu.Unlock()
-			return *taken
-		}
-	}
-
 	commitDone := make(chan error, 1)
 	go func() {
 		commitDone <- env.rt.WaitCommitted(ctx, st.ID.LSN)
 	}()
-	require.Eventually(t, parked(&env.rt.commitWaitTaken), 2*time.Second, time.Millisecond,
+	require.Eventually(t, env.rt.hasCommitWaiters, 2*time.Second, time.Millisecond,
 		"WaitCommitted did not park on the commit channel")
 	env.rt.AdvanceCommit(st.ID.LSN)
 	select {
@@ -142,7 +199,7 @@ func TestRuntimeBroadcastWakesWaiterAfterIdleBroadcast(t *testing.T) {
 	go func() {
 		applyDone <- env.rt.waitVisible(ctx, st.ID, st.ResetGen)
 	}()
-	require.Eventually(t, parked(&env.rt.applyWaitTaken), 2*time.Second, time.Millisecond,
+	require.Eventually(t, env.rt.hasApplyWaiters, 2*time.Second, time.Millisecond,
 		"waitVisible did not park on the apply channel")
 	unblockApply()
 	select {

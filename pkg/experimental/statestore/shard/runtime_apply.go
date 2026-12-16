@@ -355,6 +355,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		r.applyValidationResetGen = 0
 	}
 	r.applyRunning = true
+	r.applyRunningAtomic.Store(true)
 	r.applyInFlight++
 	r.applyStateMu.Unlock()
 
@@ -363,6 +364,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		isValidation := lastErr != nil && ClassifyEngineOp(r.engine, lastErr) == ClassCallerValidation
 		r.applyStateMu.Lock()
 		r.applyRunning = false
+		r.applyRunningAtomic.Store(false)
 		r.applyInFlight--
 		r.applyNeedRetry = needRetry
 		if lastErr != nil {
@@ -482,7 +484,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			if bounded > prevApplied {
 				if r.advanceAppliedLSN(bounded) {
 					progressed = true
-					r.broadcastApplyWaiters()
+					r.notifyApplyWaiters(bounded)
 					r.markDirty()
 				}
 			}
@@ -501,7 +503,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			bounded := min(res.AppliedThrough, upTo)
 			if r.advanceAppliedLSN(bounded) {
 				progressed = true
-				r.broadcastApplyWaiters()
+				r.notifyApplyWaiters(bounded)
 				r.markDirty()
 			}
 		}
@@ -596,7 +598,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			if retryBounded > beforeRetry {
 				if r.advanceAppliedLSN(retryBounded) {
 					progressed = true
-					r.broadcastApplyWaiters()
+					r.notifyApplyWaiters(retryBounded)
 					r.markDirty()
 				}
 			}

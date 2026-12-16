@@ -123,4 +123,6 @@ type (
 	RuntimeSnapPins [39]struct{}
 	// RuntimeHealth guards the health-change broadcast channel.
 	RuntimeHealth [40]struct{}
+	// RuntimeApplyWait guards the LSN-targeted apply-waiter heap.
+	RuntimeApplyWait [41]struct{}
 )

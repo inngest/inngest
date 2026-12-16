@@ -3587,9 +3587,11 @@ func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
 	default:
 	}
 
-	// lock commitWaitMu so broadcastCommitWaiters blocks on entering its lock.
+	// mark a commit waiter present and lock commitWaitMu so
+	// broadcastCommitWaiters blocks on entering its lock.
 	// Because WakeApplier must execute strictly BEFORE broadcastCommitWaiters,
 	// applyWakeCh MUST receive a wake token while commitWaitMu is still held.
+	rt.commitWaitTaken.Store(true)
 	rt.commitWaitMu.Lock()
 	advDone := make(chan struct{})
 	go func() {
@@ -5603,14 +5605,6 @@ func TestRuntimeUnfenceGuardOrderingAndTermWakeups(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		parked := func(rt *Runtime, taken *bool) func() bool {
-			return func() bool {
-				rt.commitWaitMu.Lock()
-				defer rt.commitWaitMu.Unlock()
-				return *taken
-			}
-		}
-
 		// Case 1: Unfence bumps term 1 -> 2 and wakes both commit and apply waiters.
 		env := newTestRuntimeEnv(t, 4613, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
@@ -5631,8 +5625,8 @@ func TestRuntimeUnfenceGuardOrderingAndTermWakeups(t *testing.T) {
 		go func() {
 			applyDone <- rt.waitVisible(ctx, st.ID, st.ResetGen)
 		}()
-		require.Eventually(t, parked(rt, &rt.commitWaitTaken), 2*time.Second, time.Millisecond)
-		require.Eventually(t, parked(rt, &rt.applyWaitTaken), 2*time.Second, time.Millisecond)
+		require.Eventually(t, rt.hasCommitWaiters, 2*time.Second, time.Millisecond)
+		require.Eventually(t, rt.hasApplyWaiters, 2*time.Second, time.Millisecond)
 
 		require.NoError(t, rt.Unfence(st.ID.Term+1))
 		select {
@@ -5660,8 +5654,8 @@ func TestRuntimeUnfenceGuardOrderingAndTermWakeups(t *testing.T) {
 		go func() {
 			applyDone2 <- rt.waitVisible(ctx, RecordID{Term: curTerm, LSN: st.ID.LSN, StageGen: curGen}, curReset)
 		}()
-		require.Eventually(t, parked(rt, &rt.commitWaitTaken), 2*time.Second, time.Millisecond)
-		require.Eventually(t, parked(rt, &rt.applyWaitTaken), 2*time.Second, time.Millisecond)
+		require.Eventually(t, rt.hasCommitWaiters, 2*time.Second, time.Millisecond)
+		require.Eventually(t, rt.hasApplyWaiters, 2*time.Second, time.Millisecond)
 
 		require.NoError(t, rt.UnfenceFollower(curTerm+1))
 		select {
@@ -5782,11 +5776,7 @@ func TestRuntimeTermUpdateWakesApplyWaiterAcrossPaths(t *testing.T) {
 	defer cancel()
 
 	waitApplyParked := func(rt *Runtime) {
-		require.Eventually(t, func() bool {
-			rt.commitWaitMu.Lock()
-			defer rt.commitWaitMu.Unlock()
-			return rt.applyWaitTaken
-		}, 2*time.Second, time.Millisecond, "apply waiter did not park")
+		require.Eventually(t, rt.hasApplyWaiters, 2*time.Second, time.Millisecond, "apply waiter did not park")
 	}
 
 	t.Run("AppendTermBarrierWithWAL", func(t *testing.T) {

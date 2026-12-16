@@ -184,11 +184,7 @@ func TestSetTermWakesApplyWaiter(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- rt.Finish(ctx, st) }()
 
-	require.Eventually(t, func() bool {
-		rt.commitWaitMu.Lock()
-		defer rt.commitWaitMu.Unlock()
-		return rt.applyWaitTaken
-	}, 2*time.Second, time.Millisecond, "writer did not park on the apply wait channel")
+	require.Eventually(t, rt.hasApplyWaiters, 2*time.Second, time.Millisecond, "writer did not park on the apply wait channel")
 
 	rt.SetTerm(st.ID.Term + 1)
 	select {

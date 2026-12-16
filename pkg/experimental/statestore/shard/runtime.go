@@ -218,10 +218,10 @@ type Runtime struct {
 	applyStateMu                lockrank.Mutex[lockrank.RuntimeApplyState]
 	applyCond                   *sync.Cond
 	opPauseCount                atomic.Int32
-	opActive                    atomic.Int64
 	applyPauseCount             int
 	applyInFlight               int
 	applyRunning                bool
+	applyRunningAtomic          atomic.Bool
 	applyNeedRetry              bool
 	applyLastStalled            bool
 	applyLastIsValidation       bool
@@ -231,14 +231,25 @@ type Runtime struct {
 	applyValidationResetGen     uint64
 	healthErr                   error
 
+	// Isolate opActive on its own cache line so atomic engine pins in
+	// BeginEngineOp/EndEngineOp do not false-share with applyStateMu.
+	_        [56]byte
+	opActive atomic.Int64
+	_        [56]byte
+
 	commitWaitMu lockrank.Mutex[lockrank.RuntimeCommitWait]
 	commitWaitCh chan struct{}
-	applyWaitCh  chan struct{}
-	// commitWaitTaken and applyWaitTaken are true when a waiter has read the
-	// channel since the last broadcast.  a broadcast with no waiter keeps the
-	// channel, so a commit or apply with no waiter does not allocate.
-	commitWaitTaken bool
-	applyWaitTaken  bool
+	// commitWaitTaken is true when a commit waiter has read commitWaitCh since
+	// the last broadcast.  an atomic fast-path check skips commitWaitMu on
+	// primary commits that have no commit waiters.
+	commitWaitTaken atomic.Bool
+
+	// applyWaitMu guards the LSN-targeted min-heap of waitVisible callers.
+	// applyWaiterCount allows notifyApplyWaiters/broadcastApplyWaiters to skip
+	// the lock completely when no waiter is parked.
+	applyWaitMu      lockrank.Mutex[lockrank.RuntimeApplyWait]
+	applyWaiterCount atomic.Int32
+	applyWaiters     []*applyWaiter
 
 	unfenceMu     lockrank.Mutex[lockrank.RuntimeUnfence]
 	fenceCh       chan struct{}
@@ -433,7 +444,6 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		admissionWALPendingFn:         cfg.AdmissionWALPendingFn,
 		traceSink:                     cfg.TraceSink,
 		commitWaitCh:                  make(chan struct{}),
-		applyWaitCh:                   make(chan struct{}),
 		fenceCh:                       fenceCh,
 		fenceChClosed:                 fenceChClosed,
 		healthCh:                      make(chan struct{}),
@@ -1420,24 +1430,204 @@ func (r *Runtime) recomputeMinPinLocked() {
 	r.minPinLSN.Store(minLSN)
 }
 
+type applyWaiter struct {
+	lsn uint64
+	ch  chan struct{} // buffered size 1
+	idx int           // index in Runtime.applyWaiters heap, or -1 when unlinked
+}
+
+var applyWaiterPool = sync.Pool{
+	New: func() any {
+		return &applyWaiter{
+			ch:  make(chan struct{}, 1),
+			idx: -1,
+		}
+	},
+}
+
+func (r *Runtime) pushApplyWaiterLocked(w *applyWaiter) {
+	i := len(r.applyWaiters)
+	w.idx = i
+	r.applyWaiters = append(r.applyWaiters, w)
+	r.siftUpApplyWaiterLocked(i)
+}
+
+func (r *Runtime) popApplyWaiterLocked() *applyWaiter {
+	n := len(r.applyWaiters) - 1
+	w := r.applyWaiters[0]
+	w.idx = -1
+	if n > 0 {
+		last := r.applyWaiters[n]
+		r.applyWaiters[0] = last
+		last.idx = 0
+	}
+	r.applyWaiters[n] = nil
+	r.applyWaiters = r.applyWaiters[:n]
+	if n > 0 {
+		r.siftDownApplyWaiterLocked(0)
+	}
+	return w
+}
+
+func (r *Runtime) removeApplyWaiterLocked(i int) {
+	n := len(r.applyWaiters) - 1
+	r.applyWaiters[i].idx = -1
+	if i == n {
+		r.applyWaiters[n] = nil
+		r.applyWaiters = r.applyWaiters[:n]
+		return
+	}
+	last := r.applyWaiters[n]
+	r.applyWaiters[i] = last
+	last.idx = i
+	r.applyWaiters[n] = nil
+	r.applyWaiters = r.applyWaiters[:n]
+	if !r.siftUpApplyWaiterLocked(i) {
+		r.siftDownApplyWaiterLocked(i)
+	}
+}
+
+func (r *Runtime) siftUpApplyWaiterLocked(i int) bool {
+	moved := false
+	for i > 0 {
+		p := (i - 1) / 2
+		if r.applyWaiters[p].lsn <= r.applyWaiters[i].lsn {
+			break
+		}
+		r.applyWaiters[p], r.applyWaiters[i] = r.applyWaiters[i], r.applyWaiters[p]
+		r.applyWaiters[p].idx = p
+		r.applyWaiters[i].idx = i
+		i = p
+		moved = true
+	}
+	return moved
+}
+
+func (r *Runtime) siftDownApplyWaiterLocked(i int) {
+	n := len(r.applyWaiters)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if rIdx := l + 1; rIdx < n && r.applyWaiters[rIdx].lsn < r.applyWaiters[l].lsn {
+			smallest = rIdx
+		}
+		if r.applyWaiters[i].lsn <= r.applyWaiters[smallest].lsn {
+			break
+		}
+		r.applyWaiters[i], r.applyWaiters[smallest] = r.applyWaiters[smallest], r.applyWaiters[i]
+		r.applyWaiters[i].idx = i
+		r.applyWaiters[smallest].idx = smallest
+		i = smallest
+	}
+}
+
+func (r *Runtime) registerApplyWaiter(lsn uint64) *applyWaiter {
+	w := applyWaiterPool.Get().(*applyWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	w.lsn = lsn
+	r.applyWaitMu.Lock()
+	r.pushApplyWaiterLocked(w)
+	r.applyWaiterCount.Add(1)
+	r.applyWaitMu.Unlock()
+	return w
+}
+
+func (r *Runtime) unregisterApplyWaiter(w *applyWaiter, received bool) {
+	if received {
+		// Notifier already popped w (w.idx == -1) and completed sending on w.ch.
+		applyWaiterPool.Put(w)
+		return
+	}
+	r.applyWaitMu.Lock()
+	removedByUs := w.idx >= 0
+	if removedByUs {
+		r.removeApplyWaiterLocked(w.idx)
+		r.applyWaiterCount.Add(-1)
+	}
+	r.applyWaitMu.Unlock()
+	if removedByUs {
+		applyWaiterPool.Put(w)
+	}
+	// If !removedByUs, a notifier popped w and may still be about to send on
+	// w.ch off-lock; let GC collect w instead of recycling it.
+}
+
+func (r *Runtime) hasCommitWaiters() bool {
+	return r.commitWaitTaken.Load()
+}
+
+func (r *Runtime) hasApplyWaiters() bool {
+	return r.applyWaiterCount.Load() > 0
+}
+
 func (r *Runtime) broadcastCommitWaiters() {
+	if !r.commitWaitTaken.Load() {
+		return
+	}
+	var oldCh chan struct{}
 	r.commitWaitMu.Lock()
-	if r.commitWaitTaken {
-		close(r.commitWaitCh)
+	if r.commitWaitTaken.Load() {
+		oldCh = r.commitWaitCh
 		r.commitWaitCh = make(chan struct{})
-		r.commitWaitTaken = false
+		r.commitWaitTaken.Store(false)
 	}
 	r.commitWaitMu.Unlock()
+	if oldCh != nil {
+		close(oldCh)
+	}
+}
+
+func (r *Runtime) notifyApplyWaiters(appliedLSN uint64) {
+	if r.applyWaiterCount.Load() == 0 {
+		return
+	}
+	var stackBuf [32]*applyWaiter
+	toWake := stackBuf[:0]
+	r.applyWaitMu.Lock()
+	for len(r.applyWaiters) > 0 && r.applyWaiters[0].lsn <= appliedLSN {
+		toWake = append(toWake, r.popApplyWaiterLocked())
+	}
+	if len(toWake) > 0 {
+		r.applyWaiterCount.Add(-int32(len(toWake)))
+	}
+	r.applyWaitMu.Unlock()
+	for _, w := range toWake {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (r *Runtime) broadcastApplyWaiters() {
-	r.commitWaitMu.Lock()
-	if r.applyWaitTaken {
-		close(r.applyWaitCh)
-		r.applyWaitCh = make(chan struct{})
-		r.applyWaitTaken = false
+	if r.applyWaiterCount.Load() == 0 {
+		return
 	}
-	r.commitWaitMu.Unlock()
+	var stackBuf [32]*applyWaiter
+	toWake := stackBuf[:0]
+	r.applyWaitMu.Lock()
+	if len(r.applyWaiters) > 0 {
+		toWake = append(toWake, r.applyWaiters...)
+		for i, w := range r.applyWaiters {
+			w.idx = -1
+			r.applyWaiters[i] = nil
+		}
+		r.applyWaiters = r.applyWaiters[:0]
+		r.applyWaiterCount.Add(-int32(len(toWake)))
+	}
+	r.applyWaitMu.Unlock()
+	for _, w := range toWake {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (r *Runtime) markDirty() {

@@ -620,50 +620,57 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 		if r.appliedLSN.Load() >= id.LSN {
 			return nil
 		}
-		// check again after taking the channel.  apply can publish the
-		// record and close the previous channel between the two checks.
-		r.commitWaitMu.Lock()
-		ch := r.applyWaitCh
-		r.applyWaitTaken = true
-		r.commitWaitMu.Unlock()
+		// register before re-checking appliedLSN and runtime state so
+		// notifyApplyWaiters / broadcastApplyWaiters cannot miss this waiter.
+		w := r.registerApplyWaiter(id.LSN)
 
 		if r.appliedLSN.Load() >= id.LSN {
+			r.unregisterApplyWaiter(w, false)
 			return nil
 		}
 		if err := r.UnhealthyError(); err != nil {
+			r.unregisterApplyWaiter(w, false)
 			return err
 		}
 		if r.closed.Load() || r.closing.Load() {
+			r.unregisterApplyWaiter(w, false)
 			return ErrClosed
 		}
 		if r.needsCatchup.Load() || r.installing.Load() {
+			r.unregisterApplyWaiter(w, false)
 			return ErrNeedsCatchup
 		}
 		if r.resetGen.Load() != startResetGen || r.term.Load() != id.Term {
+			r.unregisterApplyWaiter(w, false)
 			return ErrFenced
 		}
 
-		r.applyStateMu.Lock()
-		applyRunning := r.applyRunning
-		lastApplyErr := r.applyLastErr
-		lastApplyStalled := r.applyLastStalled
-		applyNeedRetry := r.applyNeedRetry
-		r.applyStateMu.Unlock()
-		if !applyRunning && lastApplyErr != nil && r.appliedLSN.Load() < id.LSN {
-			if lastApplyStalled || ClassifyEngineOp(r.engine, lastApplyErr) != ClassTransient {
-				return lastApplyErr
+		if !r.applyRunningAtomic.Load() {
+			r.applyStateMu.Lock()
+			applyRunning := r.applyRunning
+			lastApplyErr := r.applyLastErr
+			lastApplyStalled := r.applyLastStalled
+			applyNeedRetry := r.applyNeedRetry
+			r.applyStateMu.Unlock()
+			if !applyRunning && lastApplyErr != nil && r.appliedLSN.Load() < id.LSN {
+				if lastApplyStalled || ClassifyEngineOp(r.engine, lastApplyErr) != ClassTransient {
+					r.unregisterApplyWaiter(w, false)
+					return lastApplyErr
+				}
+			}
+
+			// a wake cancels the retry timer.  wake only an idle worker so
+			// waiting callers cannot bypass the retry delay.
+			if !applyRunning && !applyNeedRetry && (lastApplyErr == nil || ClassifyEngineOp(r.engine, lastApplyErr) == ClassTransient) {
+				r.WakeApplier()
 			}
 		}
 
-		// a wake cancels the retry timer.  wake only an idle worker so
-		// waiting callers cannot bypass the retry delay.
-		if !applyRunning && !applyNeedRetry && (lastApplyErr == nil || ClassifyEngineOp(r.engine, lastApplyErr) == ClassTransient) {
-			r.WakeApplier()
-		}
-
 		select {
-		case <-ch:
+		case <-w.ch:
+			r.unregisterApplyWaiter(w, true)
 		case <-ctx.Done():
+			r.unregisterApplyWaiter(w, false)
 			return contextCauseOrErr(ctx)
 		}
 	}
@@ -832,8 +839,23 @@ func (r *Runtime) waitCommittedWithResetGen(ctx context.Context, lsn uint64, che
 			return ErrFenced
 		}
 		ch := r.commitWaitCh
-		r.commitWaitTaken = true
+		r.commitWaitTaken.Store(true)
 		r.commitWaitMu.Unlock()
+
+		// Re-check after setting commitWaitTaken so broadcastCommitWaiters'
+		// lock-free fast path cannot miss this waiter (Dekker ordering).
+		if r.closed.Load() || r.closing.Load() {
+			return ErrClosed
+		}
+		if resetStale() {
+			return ErrFenced
+		}
+		if r.committedLSN.Load() >= lsn && !genStale() {
+			return nil
+		}
+		if genStale() || r.fenced.Load() {
+			return ErrFenced
+		}
 
 		if healthErr := r.UnhealthyError(); healthErr != nil {
 			return healthErr
