@@ -1218,6 +1218,21 @@ func mountedShardRuntime(ms *mountedShard) *shard.Runtime {
 	return nil
 }
 
+var lastFlushedCodecTrailingBytes atomic.Uint64
+
+func drainCodecTrailingBytesIgnoredDelta() int64 {
+	for {
+		prev := lastFlushedCodecTrailingBytes.Load()
+		cur := CodecTrailingBytesIgnored()
+		if cur <= prev {
+			return 0
+		}
+		if lastFlushedCodecTrailingBytes.CompareAndSwap(prev, cur) {
+			return clampUint64ToInt64(cur - prev)
+		}
+	}
+}
+
 // FlushMetrics exports all accumulated lock-free counters, histograms, WAL,
 // transport, storage engine, replication health, and KV metrics to package
 // metrics. When open is false (during node shutdown), live gauges are emitted
@@ -1331,6 +1346,9 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 		}
 	}
 	gauge(metrics.GaugeStatestoreCatchupBandwidthLimitBytesPerSec, catchupBWLimit, nil)
+
+	// 2c. Process-wide forward-compat codec trailing bytes ignored counter.
+	counter(metrics.IncrStatestoreCodecTrailingBytesIgnoredCounter, drainCodecTrailingBytesIgnoredDelta(), nil)
 
 	// 3. WAL metrics.
 	n.flushWALMetrics(ctx, open, gauge, counter)

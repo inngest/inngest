@@ -185,13 +185,19 @@ func (n *Node) Status() NodeStatus {
 	n.mu.RUnlock()
 
 	tbl := n.currentTable()
+	voter := n.cfg.Voter
+	if tbl != nil {
+		if nr, ok := tbl.Node(n.cfg.NodeID); ok {
+			voter = nr.Voter
+		}
+	}
 	out := NodeStatus{
 		NodeID:                  n.cfg.NodeID,
 		Addr:                    n.cfg.Addr,
 		AZ:                      n.cfg.AZ,
 		BootID:                  n.cfg.BootID,
 		FormatVersion:           CurrentFormatVersion,
-		Voter:                   n.cfg.Voter,
+		Voter:                   voter,
 		Closed:                  closed,
 		ReconciledVersion:       n.reconciledVersion.Load(),
 		LastReportOKAt:          n.lastReportOKAt.Load(),

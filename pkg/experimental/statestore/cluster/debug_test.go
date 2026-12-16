@@ -645,3 +645,65 @@ func TestShardDebugIncludesRunEngineStats(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeStatusVoterFromLiveTable(t *testing.T) {
+	clk := sys.NewRealClock()
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+	ctx := context.Background()
+
+	// Node starts with static cfg.Voter == false (matching --join mode before
+	// Raft promotion).
+	node, err := NewNode(NodeConfig{
+		NodeID:      "n-join",
+		Addr:        "addr-n-join",
+		AZ:          "az-a",
+		BootID:      "n-join-boot-1",
+		Voter:       false,
+		DataDir:     t.TempDir(),
+		Clock:       clk,
+		Coordinator: coord,
+		Transport:   mt.Client("addr-n-join"),
+		KeyTTL:      time.Hour,
+		ClaimTTL:    time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+
+	// 1. Before node appears in the routing table, fall back to cfg.Voter (false).
+	if st := node.Status(); st.Voter {
+		t.Fatalf("expected Voter=false before table entry, got true")
+	}
+
+	// 2. Initialize table with n-join present as a live voter (Voter=true).
+	tbl, err := coord.Propose(ctx, Command{
+		Type:         CmdInit,
+		RF:           1,
+		NumRunShards: 1,
+		Nodes: []NodeRow{
+			{ID: "n-join", Addr: "addr-n-join", AZ: "az-a", BootID: "n-join-boot-1", Voter: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CmdInit: %v", err)
+	}
+	if st := node.Status(); !st.Voter {
+		t.Fatalf("expected Voter=true once Table.Nodes[n-join].Voter=true, got false")
+	}
+
+	// 3. Demote n-join to non-voter in the routing table and verify Status().Voter flips to false.
+	demoted := tbl.Clone()
+	demoted.Version++
+	row := demoted.Nodes["n-join"]
+	row.Voter = false
+	demoted.Nodes["n-join"] = row
+	coord.mu.Lock()
+	coord.table = demoted
+	coord.mu.Unlock()
+
+	if st := node.Status(); st.Voter {
+		t.Fatalf("expected Voter=false after demotion in Table.Nodes, got true")
+	}
+}

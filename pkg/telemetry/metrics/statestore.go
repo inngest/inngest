@@ -863,3 +863,9 @@ func IncrStatestoreCatchupStreamBytes(ctx context.Context, delta int64, opts Cou
 func GaugeStatestoreCatchupBandwidthLimitBytesPerSec(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "catchup_bandwidth_limit_bytes_per_sec", "Configured catchup streaming bandwidth limit in bytes per second", "By/s", opts)
 }
+
+const CounterStatestoreCodecTrailingBytesIgnored = "inngest_statestore_codec_trailing_bytes_ignored_total"
+
+func IncrStatestoreCodecTrailingBytesIgnoredCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "codec_trailing_bytes_ignored_total", "Unknown trailing wire bytes ignored by state store RPC decoders during mixed-version rolling upgrades", "", opts)
+}

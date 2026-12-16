@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -1209,5 +1210,60 @@ func TestNodeMetricsKVGetBulkUpgradeClassification(t *testing.T) {
 	})
 	if gotBulkFallbackRetries != beforeBulkFallbackRetries+1 {
 		t.Fatalf("kv_get bulk_fallback retries = %d, want %d", gotBulkFallbackRetries, beforeBulkFallbackRetries+1)
+	}
+}
+
+func TestMetricsCodecTrailingBytesIgnored(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+
+	node, err := NewNode(NodeConfig{
+		NodeID:      "n1",
+		Addr:        "addr-n1",
+		AZ:          "az-a",
+		BootID:      "n1-b1",
+		Voter:       true,
+		DataDir:     t.TempDir(),
+		Clock:       clk,
+		Coordinator: coord,
+		Transport:   mt.Client("addr-n1"),
+		KeyTTL:      time.Hour,
+		ClaimTTL:    time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+
+	// Sync any previously ignored trailing bytes from earlier tests in the binary.
+	node.FlushMetrics(ctx, true)
+	before, _ := clusterMetricValue(t, metrics.CounterStatestoreCodecTrailingBytesIgnored, nil)
+
+	// Decode an AdminRemoveNodeReq with 5 unknown trailing bytes.
+	wire := append(EncodeAdminRemoveNodeReq(AdminRemoveNodeReq{NodeID: "node-9"}), 1, 2, 3, 4, 5)
+	gotReq, err := DecodeAdminRemoveNodeReq(wire)
+	if err != nil {
+		t.Fatalf("DecodeAdminRemoveNodeReq with trailing bytes: %v", err)
+	}
+	if gotReq.NodeID != "node-9" {
+		t.Fatalf("decoded NodeID = %q, want %q", gotReq.NodeID, "node-9")
+	}
+
+	node.FlushMetrics(ctx, true)
+	after, ok := clusterMetricValue(t, metrics.CounterStatestoreCodecTrailingBytesIgnored, nil)
+	if !ok {
+		t.Fatalf("missing metric %s", metrics.CounterStatestoreCodecTrailingBytesIgnored)
+	}
+	if after != before+5 {
+		t.Fatalf("%s = %d, want %d", metrics.CounterStatestoreCodecTrailingBytesIgnored, after, before+5)
+	}
+
+	// A second flush with no new trailing bytes must not double-emit.
+	node.FlushMetrics(ctx, true)
+	afterSecond, _ := clusterMetricValue(t, metrics.CounterStatestoreCodecTrailingBytesIgnored, nil)
+	if afterSecond != after {
+		t.Fatalf("%s double-emitted on idle flush: got %d, want %d", metrics.CounterStatestoreCodecTrailingBytesIgnored, afterSecond, after)
 	}
 }
