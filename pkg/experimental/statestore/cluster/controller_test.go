@@ -583,7 +583,7 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:         cluster.CmdInit,
-		Nodes:        threeAZNodes()[:3],
+		Nodes:        threeAZNodes()[:4],
 		RF:           3,
 		NumRunShards: 12,
 	})
@@ -1249,18 +1249,20 @@ func TestClusterWideLatencySpikeBlocksShrinkAndDegradeCascade(t *testing.T) {
 		{ID: "n1", Addr: "n1:9001", AZ: "us-east-2c", BootID: "b1", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
 		{ID: "n2", Addr: "n2:9001", AZ: "us-east-2c", BootID: "b2", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
 		{ID: "n3", Addr: "n3:9001", AZ: "us-east-2c", BootID: "b3", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
+		{ID: "n4", Addr: "n4:9001", AZ: "us-east-2c", BootID: "b4", Voter: true, ShardKinds: cluster.NewShardKindSet(cluster.ShardKindKV)},
 	}
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:        cluster.CmdInit,
 		Nodes:       nodes,
 		RF:          3,
-		NumKVShards: 6,
+		NumKVShards: 8,
 	})
 	require.NoError(t, err)
 
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:                  clk,
 		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapCooldown:       5 * time.Second,
 		AntiFlapMaxShrinks:     3,
 	})
 	for _, sid := range coord.Table().KVShardIDs {
@@ -1279,7 +1281,7 @@ func TestClusterWideLatencySpikeBlocksShrinkAndDegradeCascade(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// 1. Cluster-wide spike (> 500ms on ALL 3 nodes simultaneously) must NOT
+	// 1. Cluster-wide spike (> 500ms on ALL 4 nodes simultaneously) must NOT
 	// shrink any follower or mark any node Degraded.
 	for tick := uint64(1); tick <= 20; tick++ {
 		clk.Advance(time.Second)
@@ -1320,90 +1322,104 @@ func TestClusterWideLatencySpikeBlocksShrinkAndDegradeCascade(t *testing.T) {
 		require.False(t, nr.Degraded, "cluster-wide latency spike must not degrade %s", n.ID)
 	}
 
-	// 2. A single genuine outlier node (n3 > 500ms for > 10s while n1 and n2
-	// stay fast) MUST still shrink and can be quarantined, while a 2nd node on a
-	// 3-node cluster must NEVER be auto-degraded (majority stays healthy).
-	for tick := uint64(21); tick <= 35; tick++ {
-		clk.Advance(time.Second)
+	reexpandFollower := func(nodeID string) uint32 {
 		tbl := coord.Table()
-		for _, n := range nodes {
-			shards := make(map[uint32]cluster.ShardReport)
-			for _, sid := range tbl.KVShardIDs {
-				sh := tbl.Shards[sid]
-				if sh.Primary == n.ID {
-					acks := make(map[string]uint64, len(sh.InSync)-1)
-					for _, peer := range sh.InSync {
-						if peer == n.ID {
-							continue
-						}
-						if peer == "n3" {
-							acks[peer] = 800_000 // single outlier slow disk
-						} else {
-							acks[peer] = 5_000
-						}
-					}
-					shards[sid] = cluster.ShardReport{
-						ShardID:          sid,
-						Term:             sh.Term,
-						Role:             "primary",
-						Open:             true,
-						DurableLSN:       tick * 100,
-						CommittedLSN:     tick * 100,
-						AppliedLSN:       tick * 100,
-						FollowerAckP99US: acks,
-					}
-				}
+		for _, sid := range tbl.KVShardIDs {
+			sh := tbl.Shards[sid]
+			if sh.Primary != nodeID && slices.Contains(sh.Replicas, nodeID) && !slices.Contains(sh.InSync, nodeID) {
+				_, rErr := coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdBeginExpand,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[nodeID].BootID,
+					NodeID:          nodeID,
+				})
+				require.NoError(t, rErr)
+				sh, _ = coord.Table().Shard(sid)
+				_, rErr = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdExpandInSync,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[nodeID].BootID,
+					NodeID:          nodeID,
+				})
+				require.NoError(t, rErr)
+				return sid
 			}
-			_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
-			require.NoError(t, err)
 		}
-		require.NoError(t, ctrl.Step(ctx))
+		return 0
 	}
-	n3Row, _ := coord.Table().Node("n3")
-	require.True(t, n3Row.Degraded, "single outlier slow node n3 should be quarantined")
 
-	// Even if n2 subsequently gets 3 slow shrinks, majority-degrade guard must
-	// refuse to mark a 2nd node Degraded on a 3-node cluster.
-	for tick := uint64(36); tick <= 50; tick++ {
-		clk.Advance(time.Second)
-		tbl := coord.Table()
-		for _, n := range nodes {
-			shards := make(map[uint32]cluster.ShardReport)
-			for _, sid := range tbl.KVShardIDs {
-				sh := tbl.Shards[sid]
-				if sh.Primary == n.ID {
-					acks := make(map[string]uint64, len(sh.InSync)-1)
-					for _, peer := range sh.InSync {
-						if peer == n.ID {
-							continue
-						}
-						if peer == "n2" {
-							acks[peer] = 800_000
-						} else {
-							acks[peer] = 5_000
-						}
-					}
-					shards[sid] = cluster.ShardReport{
-						ShardID:          sid,
-						Term:             sh.Term,
-						Role:             "primary",
-						Open:             true,
-						DurableLSN:       tick * 100,
-						CommittedLSN:     tick * 100,
-						AppliedLSN:       tick * 100,
-						FollowerAckP99US: acks,
-					}
-				}
+	// 2. A single genuine outlier node (n3 > 500ms across AntiFlapMaxShrinks
+	// distinct episodes while peers stay fast) MUST shrink and be quarantined
+	// on a 4-node RF=3 cluster (3 healthy peers remain >= RF=3), while a 2nd
+	// node must NEVER be auto-degraded.
+	tick := uint64(20)
+	driveOutlier := func(outlier string, episodes int) {
+		for ep := range episodes {
+			if ep > 0 {
+				clk.Advance(6 * time.Second)
+				reexpandFollower(outlier)
 			}
-			_, err = coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
-			require.NoError(t, err)
+			for range 12 {
+				tick++
+				clk.Advance(time.Second)
+				tbl := coord.Table()
+				for _, n := range nodes {
+					shards := make(map[uint32]cluster.ShardReport)
+					for _, sid := range tbl.KVShardIDs {
+						sh := tbl.Shards[sid]
+						if sh.Primary == n.ID {
+							acks := make(map[string]uint64, len(sh.InSync)-1)
+							for _, peer := range sh.InSync {
+								if peer == n.ID {
+									continue
+								}
+								if peer == outlier {
+									acks[peer] = 800_000 // single outlier slow disk
+								} else {
+									acks[peer] = 5_000
+								}
+							}
+							shards[sid] = cluster.ShardReport{
+								ShardID:          sid,
+								Term:             sh.Term,
+								Role:             "primary",
+								Open:             true,
+								DurableLSN:       tick * 100,
+								CommittedLSN:     tick * 100,
+								AppliedLSN:       tick * 100,
+								FollowerAckP99US: acks,
+							}
+						}
+					}
+					_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: shards})
+					require.NoError(t, rErr)
+				}
+				require.NoError(t, ctrl.Step(ctx))
+			}
 		}
-		require.NoError(t, ctrl.Step(ctx))
 	}
+
+	driveOutlier("n3", 3)
+	n3Row, _ := coord.Table().Node("n3")
+	require.True(t, n3Row.Degraded, "single outlier slow node n3 should be quarantined after 3 distinct episodes")
+
+	// Even if n2 subsequently gets 3 slow-shrink episodes, RF-aware quarantine
+	// guard must refuse to mark a 2nd node Degraded on a 4-node RF=3 cluster.
+	driveOutlier("n2", 3)
 	n1Row, _ := coord.Table().Node("n1")
 	n2Row, _ := coord.Table().Node("n2")
-	require.False(t, n1Row.Degraded, "majority healthy nodes must be preserved")
-	require.False(t, n2Row.Degraded, "2nd node on 3-node cluster must not be auto-degraded")
+	n4Row, _ := coord.Table().Node("n4")
+	require.False(t, n1Row.Degraded, "healthy peers must stay non-degraded")
+	require.False(t, n2Row.Degraded, "2nd node on 4-node RF=3 cluster must not be auto-degraded")
+	require.False(t, n4Row.Degraded, "healthy peers must stay non-degraded")
 }
 
 func TestCanMarkNodeDegradedPerShardKindPool(t *testing.T) {
@@ -1447,22 +1463,67 @@ func TestCanMarkNodeDegradedPerShardKindPool(t *testing.T) {
 
 		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
 
-		// First KV node can be marked degraded (leaves 2/3 KV healthy, 7/8 global).
-		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"))
-		setDegraded(t, coord, "k1", true)
+		// 3-node KV-only pool at RF=3 has zero spare replacement capacity: no KV
+		// node may be auto-degraded even though global healthy count is 7/8.
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "3-node KV pool at RF=3 has no replacement capacity")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "3-node KV pool at RF=3 has no replacement capacity")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"), "3-node KV pool at RF=3 has no replacement capacity")
 
-		// Second KV node must be blocked (would leave 1/3 KV < 2 even though global is 6/8 >= 5).
-		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "already degraded node must return false")
-		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "second KV node must be blocked to preserve KV pool majority")
-		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"), "third KV node must be blocked to preserve KV pool majority")
-
-		// Run-only pool (5 nodes) can still degrade up to 2 nodes (leaving 3/5 run, 2/3 KV, 5/8 global).
+		// Run-only pool (5 nodes at RF=3) can still degrade up to 2 nodes (leaving 3/5 run >= RF=3, 3/3 KV, 6/8 global).
 		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"))
 		setDegraded(t, coord, "r1", true)
 		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r2"))
 		setDegraded(t, coord, "r2", true)
 
-		// Third run-only node must be blocked (would leave 2/5 run < 3 and 4/8 global < 5).
+		// Third run-only node must be blocked (would leave 2/5 run < max(3, RF=3)).
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r3"))
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"))
+	})
+
+	t.Run("mixed dedicated pools 5 run-only and 4 KV-only at RF=3", func(t *testing.T) {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+			{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+			{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+			{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+			{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+			{ID: "k4", Addr: "k4:9001", AZ: "az-a", BootID: "bk4", Voter: true, ShardKinds: kvOnly},
+		}
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 4,
+			NumKVShards:  4,
+		})
+		require.NoError(t, err)
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+
+		// First KV node can be marked degraded (leaves 3/4 KV >= RF=3, 8/9 global).
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"))
+		setDegraded(t, coord, "k1", true)
+
+		// Second KV node must be blocked (would leave 2/4 KV < RF=3 even though global is 7/9 >= 5).
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k1"), "already degraded node must return false")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "second KV node must be blocked to preserve KV pool RF capacity")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"), "third KV node must be blocked to preserve KV pool RF capacity")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k4"), "fourth KV node must be blocked to preserve KV pool RF capacity")
+
+		// Run-only pool (5 nodes) can still degrade up to 2 nodes (leaving 3/5 run, 3/4 KV, 6/9 global).
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r1"))
+		setDegraded(t, coord, "r1", true)
+		require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r2"))
+		setDegraded(t, coord, "r2", true)
+
+		// Third run-only node must be blocked (would leave 2/5 run < 3).
 		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "r3"))
 		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"))
 	})
@@ -1639,13 +1700,14 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 		{ID: "k1", Addr: "k1:9001", AZ: "us-east-2c", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
 		{ID: "k2", Addr: "k2:9001", AZ: "us-east-2c", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
 		{ID: "k3", Addr: "k3:9001", AZ: "us-east-2c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+		{ID: "k4", Addr: "k4:9001", AZ: "us-east-2c", BootID: "bk4", Voter: true, ShardKinds: kvOnly},
 	}
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:         cluster.CmdInit,
 		Nodes:        nodes,
 		RF:           3,
 		NumRunShards: 10,
-		NumKVShards:  9,
+		NumKVShards:  12,
 	})
 	require.NoError(t, err)
 
@@ -1721,37 +1783,79 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 		}
 	}
 
-	// 1. Slow outlier KV node k3 is shrunk and auto-marked Degraded via Step
-	//    (leaves 2/3 KV healthy: k1, k2).
-	var tick uint64
-	for range 15 {
-		tick++
-		clk.Advance(time.Second)
-		reportCluster(tick, "k3", 800_000)
-		require.NoError(t, ctrl.Step(ctx))
-	}
-	k3Row, _ := coord.Table().Node("k3")
-	require.True(t, k3Row.Degraded, "first slow KV node k3 should be quarantined")
-
-	// 2. Drive ProposeLatencyShrink directly on >=2 KV shards where k2 is an
-	//    InSync follower so k2 crosses AntiFlapMaxShrinks while k3 is degraded.
-	tick++
-	clk.Advance(time.Second)
-	reportCluster(tick, "k2", 800_000)
-	shrunkK2Shards := make([]uint32, 0, 2)
-	for _, sid := range coord.Table().KVShardIDs {
-		sh, _ := coord.Table().Shard(sid)
-		if sh.Primary != "k2" && slices.Contains(sh.InSync, "k2") {
-			pErr := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
-			if pErr == nil {
-				shrunkK2Shards = append(shrunkK2Shards, sid)
-			}
-			if len(shrunkK2Shards) >= 2 {
-				break
+	reexpandOneShard := func(nodeID string, shardIDs []uint32) {
+		tbl := coord.Table()
+		for _, sid := range shardIDs {
+			sh := tbl.Shards[sid]
+			if sh.Primary != nodeID && slices.Contains(sh.Replicas, nodeID) && !slices.Contains(sh.InSync, nodeID) {
+				_, rErr := coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdBeginExpand,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[nodeID].BootID,
+					NodeID:          nodeID,
+				})
+				require.NoError(t, rErr)
+				sh, _ = coord.Table().Shard(sid)
+				_, rErr = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdExpandInSync,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[nodeID].BootID,
+					NodeID:          nodeID,
+				})
+				require.NoError(t, rErr)
+				return
 			}
 		}
 	}
-	require.GreaterOrEqual(t, len(shrunkK2Shards), 2, "expected k2 to undergo >=2 latency shrinks to exercise quarantine guard")
+
+	// 1. Slow outlier KV node k4 is shrunk across 2 distinct episodes and
+	//    auto-marked Degraded via Step (leaves 3/4 KV healthy: k1, k2, k3 >= RF=3).
+	var tick uint64
+	for ep := range 2 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+			reexpandOneShard("k4", coord.Table().KVShardIDs)
+		}
+		for range 15 {
+			tick++
+			clk.Advance(time.Second)
+			reportCluster(tick, "k4", 800_000)
+			require.NoError(t, ctrl.Step(ctx))
+		}
+	}
+	k4Row, _ := coord.Table().Node("k4")
+	require.True(t, k4Row.Degraded, "first slow KV node k4 should be quarantined on 4-node RF=3 KV pool")
+
+	// 2. Drive ProposeLatencyShrink directly on 2 distinct episodes where k2 is
+	//    an InSync follower so k2 crosses AntiFlapMaxShrinks while k4 is degraded.
+	shrunkK2Shards := make([]uint32, 0, 2)
+	for ep := range 2 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+		}
+		tick++
+		clk.Advance(time.Second)
+		reportCluster(tick, "k2", 800_000)
+		for _, sid := range coord.Table().KVShardIDs {
+			sh, _ := coord.Table().Shard(sid)
+			if sh.Primary != "k2" && slices.Contains(sh.InSync, "k2") && len(sh.InSync) > 2 {
+				pErr := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
+				if pErr == nil {
+					shrunkK2Shards = append(shrunkK2Shards, sid)
+					break
+				}
+			}
+		}
+	}
+	require.GreaterOrEqual(t, len(shrunkK2Shards), 2, "expected k2 to undergo >=2 latency shrinks across distinct episodes to exercise quarantine guard")
 
 	// Also run sustained Step ticks with k2 slow.
 	for range 15 {
@@ -1761,12 +1865,14 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 		require.NoError(t, ctrl.Step(ctx))
 	}
 
-	// KV pool MUST still have >=2 healthy non-degraded nodes (k1 and k2), even
-	// though all 5 run-only nodes are healthy (global healthy count = 7/8).
+	// KV pool MUST still have >=3 healthy non-degraded nodes (k1, k2, k3), even
+	// though all 5 run-only nodes are healthy (global healthy count = 8/9).
 	k1Row, _ := coord.Table().Node("k1")
 	k2Row, _ := coord.Table().Node("k2")
+	k3Row, _ := coord.Table().Node("k3")
 	require.False(t, k1Row.Degraded, "k1 must stay healthy")
-	require.False(t, k2Row.Degraded, "second KV node k2 must not be auto-degraded in 5-run + 3-KV cluster")
+	require.False(t, k2Row.Degraded, "second KV node k2 must not be auto-degraded in 5-run + 4-KV RF=3 cluster")
+	require.False(t, k3Row.Degraded, "k3 must stay healthy")
 
 	// After cooldown and healthy reports, k2 remains eligible for ISR expansion
 	// so the KV pool is never permanently wedged.
@@ -1776,24 +1882,31 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 	require.True(t, ctrl.CanExpandInSync("k2", shrunkK2Shards[0], clk.MonoNow()), "healthy KV node k2 must remain eligible for ISR expansion")
 	require.True(t, ctrl.CanExpandInSync("k1", shrunkK2Shards[0], clk.MonoNow()), "healthy KV node k1 must remain eligible for ISR expansion")
 
-	// 3. Verify run-only pool can still auto-degrade up to 2 of 5 nodes while
-	//    blocking the 3rd run-only node and preserving >=2 healthy KV nodes.
+	// 3. Verify run-only pool can still auto-degrade up to 2 of 5 nodes across
+	//    distinct episodes while blocking the 3rd run-only node and preserving
+	//    >=3 healthy KV nodes.
 	for _, slowRun := range []string{"r4", "r5", "r3"} {
-		for range 15 {
-			tick++
-			clk.Advance(time.Second)
-			reportCluster(tick, slowRun, 100_000) // 100ms > 50ms run threshold
-			require.NoError(t, ctrl.Step(ctx))
+		for ep := range 2 {
+			if ep > 0 {
+				clk.Advance(6 * time.Second)
+				reexpandOneShard(slowRun, coord.Table().RunShardIDs)
+			}
+			for range 10 {
+				tick++
+				clk.Advance(time.Second)
+				reportCluster(tick, slowRun, 100_000) // 100ms > 50ms run threshold
+				require.NoError(t, ctrl.Step(ctx))
+			}
 		}
 	}
 	tbl := coord.Table()
 	healthyKV := 0
-	for _, id := range []string{"k1", "k2", "k3"} {
+	for _, id := range []string{"k1", "k2", "k3", "k4"} {
 		if n, ok := tbl.Node(id); ok && !n.Degraded {
 			healthyKV++
 		}
 	}
-	require.GreaterOrEqual(t, healthyKV, 2, "KV pool must retain strict majority (>=2) healthy nodes")
+	require.GreaterOrEqual(t, healthyKV, 3, "KV pool must retain >= RF (3) healthy nodes")
 
 	healthyRun := 0
 	for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
@@ -2203,13 +2316,14 @@ func TestCanMarkNodeDegradedCountsDeadNodeAsUnhealthy(t *testing.T) {
 		{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
 		{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
 		{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+		{ID: "k4", Addr: "k4:9001", AZ: "az-a", BootID: "bk4", Voter: true, ShardKinds: kvOnly},
 	}
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:         cluster.CmdInit,
 		Nodes:        nodes,
 		RF:           3,
 		NumRunShards: 4,
-		NumKVShards:  6,
+		NumKVShards:  8,
 	})
 	require.NoError(t, err)
 
@@ -2290,59 +2404,69 @@ func TestCanMarkNodeDegradedCountsDeadNodeAsUnhealthy(t *testing.T) {
 		}
 	}
 
-	// All nodes report initially, then k3 goes silent past NodeDeadAfter
+	// All 4 KV nodes report initially, then k4 goes silent past NodeDeadAfter
 	// (still !Degraded, !Removed, !Drain in the table).
 	reportLive(1, "", "", 0)
-	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "with all 3 KV nodes live, degrading k2 is allowed")
+	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "with all 4 KV nodes live at RF=3, degrading k2 is allowed")
 
 	clk.Advance(nodeDeadAfter + time.Second)
-	reportLive(2, "k3", "k2", 800_000)
+	reportLive(2, "k4", "k2", 800_000)
 
-	k3Row, ok := coord.Table().Node("k3")
+	k4Row, ok := coord.Table().Node("k4")
 	require.True(t, ok)
-	require.False(t, k3Row.Degraded)
-	require.False(t, k3Row.Removed)
-	require.False(t, k3Row.Drain)
+	require.False(t, k4Row.Degraded)
+	require.False(t, k4Row.Removed)
+	require.False(t, k4Row.Drain)
 
-	// Because k3 is dead/silent, degrading k2 (or k1) would leave only 1 live
-	// healthy KV node (RF=1 wedge) and MUST be blocked.
-	require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "dead k3 must not count as healthy")
+	// Because k4 is dead/silent, degrading k2 (or k1/k3) would leave only 2 live
+	// healthy KV nodes (< RF=3) and MUST be blocked.
+	require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "dead k4 must not count as healthy")
 	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k2"))
 	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k1"))
-	// Marking the already-dead k3 itself degraded still leaves 2/3 live healthy KV nodes ({k1, k2}).
-	require.True(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k3"))
+	// Marking the already-dead k4 itself degraded still leaves 3/4 live healthy KV nodes ({k1, k2, k3} >= RF=3).
+	require.True(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), "k4"))
 
-	// Even if k2 crosses AntiFlapMaxShrinks via ProposeLatencyShrink and Step
-	// while k3 is dead, k2 must NOT be marked Degraded.
+	// Even if k2 crosses AntiFlapMaxShrinks across distinct episodes via
+	// ProposeLatencyShrink and Step while k4 is dead, k2 must NOT be marked Degraded.
 	shrunkK2 := 0
-	for _, sid := range coord.Table().KVShardIDs {
-		sh, _ := coord.Table().Shard(sid)
-		if sh.Primary == "k1" && slices.Contains(sh.InSync, "k2") {
-			if err := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch); err == nil {
-				shrunkK2++
-			}
-			if shrunkK2 >= 2 {
-				break
+	tick := uint64(2)
+	for ep := range 2 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+			tick++
+			reportLive(tick, "k4", "k2", 800_000)
+		}
+		for _, sid := range coord.Table().KVShardIDs {
+			sh, _ := coord.Table().Shard(sid)
+			if sh.Primary != "k2" && sh.Primary != "k4" && slices.Contains(sh.InSync, "k2") && len(sh.InSync) > 2 {
+				if err := ctrl.ProposeLatencyShrink(ctx, sid, "k2", sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch); err == nil {
+					shrunkK2++
+					break
+				}
 			}
 		}
 	}
-	require.GreaterOrEqual(t, shrunkK2, 2, "expected >=2 latency shrinks on k2 to cross AntiFlapMaxShrinks")
+	require.GreaterOrEqual(t, shrunkK2, 2, "expected >=2 latency shrinks on k2 across distinct episodes to cross AntiFlapMaxShrinks")
 
-	for tick := uint64(3); tick <= 18; tick++ {
+	for range 15 {
+		tick++
 		clk.Advance(time.Second)
-		reportLive(tick, "k3", "k2", 800_000)
+		reportLive(tick, "k4", "k2", 800_000)
 		require.NoError(t, ctrl.Step(ctx))
 	}
 
 	k1Row, _ := coord.Table().Node("k1")
 	k2Row, _ := coord.Table().Node("k2")
+	k3Row, _ := coord.Table().Node("k3")
 	require.False(t, k1Row.Degraded, "k1 must stay non-degraded")
-	require.False(t, k2Row.Degraded, "k2 must NOT be auto-degraded while k3 is dead/silent")
+	require.False(t, k2Row.Degraded, "k2 must NOT be auto-degraded while k4 is dead/silent")
+	require.False(t, k3Row.Degraded, "k3 must stay non-degraded")
 
-	// Once k3 recovers and reports live again, degrading k2 is allowed again.
+	// Once k4 recovers and reports live again, degrading k2 is allowed again.
 	clk.Advance(time.Second)
-	reportLive(19, "", "", 0)
-	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "recovered live k3 restores 3/3 KV health")
+	tick++
+	reportLive(tick, "", "", 0)
+	require.True(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k2"), "recovered live k4 restores 4/4 KV health")
 }
 
 func TestControllerStepBoundsStalledTransferSoPlanElectRuns(t *testing.T) {
@@ -3962,4 +4086,1010 @@ func TestBootScopedDrainBlocksPrimaryElectionRebalanceAndPlacement(t *testing.T)
 		require.NotContains(t, sr0After.Replicas, spareNode, "boot-scoped draining node must not receive new replacement replicas")
 		require.NotContains(t, transferredTo, spareNode, "boot-scoped draining node must not receive primary transfers")
 	})
+}
+
+func TestThreeNodeRF3SurvivesRepeatedSlowShrinksWithoutDegraded(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := threeAZNodes()[:3]
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 6,
+	})
+	require.NoError(t, err)
+
+	for sid, sh := range coord.Table().Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapCooldown:       5 * time.Second,
+		AntiFlapMaxShrinks:     2,
+	})
+
+	reportAll := func(tick uint64, slowFollower string, slowAckUS uint64, followerApplyUS uint64) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for sid, sh := range tbl.Shards {
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == slowFollower {
+							acks[peer] = slowAckUS
+						} else {
+							acks[peer] = 2_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: followerApplyUS,
+					}
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// Collect all shards where n3 is a follower.
+	var followerShards []uint32
+	for _, sid := range coord.Table().RunShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		if sh.Primary != "n3" && slices.Contains(sh.InSync, "n3") {
+			followerShards = append(followerShards, sid)
+		}
+	}
+	require.GreaterOrEqual(t, len(followerShards), 2)
+
+	var tick uint64
+	for ep := range 4 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+			tick++
+			reportAll(tick, "", 0, cluster.DefaultAntiFlapHealthyLatencyUS/2)
+			for _, sid := range followerShards {
+				sh, _ := coord.Table().Shard(sid)
+				if slices.Contains(sh.InSync, "n3") {
+					continue
+				}
+				require.True(t, ctrl.CanExpandInSync("n3", sid, clk.MonoNow()), "shrunk follower must be eligible to rejoin after cooldown on 3-node RF=3")
+				_, err = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdBeginExpand,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: coord.Table().Nodes["n3"].BootID,
+					NodeID:          "n3",
+				})
+				require.NoError(t, err)
+				sh, _ = coord.Table().Shard(sid)
+				_, err = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdExpandInSync,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: coord.Table().Nodes["n3"].BootID,
+					NodeID:          "n3",
+				})
+				require.NoError(t, err)
+			}
+		}
+
+		// Drive sustained slowness through Step so all follower shards shrink.
+		for range 8 {
+			tick++
+			clk.Advance(time.Second)
+			reportAll(tick, "n3", 100_000, 100_000)
+			require.NoError(t, ctrl.Step(ctx))
+		}
+		for _, n := range nodes {
+			nr, _ := coord.Table().Node(n.ID)
+			require.False(t, nr.Degraded, "3-node RF=3 cluster must never auto-quarantine %s (episode %d)", n.ID, ep+1)
+			require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), n.ID))
+		}
+	}
+
+	// Immediately after the final shrink, cooldown blocks expansion; once
+	// cooldown elapses and apply latency recovers, CanExpandInSync returns true.
+	require.False(t, ctrl.CanExpandInSync("n3", followerShards[0], clk.MonoNow()))
+	clk.Advance(6 * time.Second)
+	tick++
+	reportAll(tick, "", 0, cluster.DefaultAntiFlapHealthyLatencyUS/2)
+	for _, sid := range followerShards {
+		require.True(t, ctrl.CanExpandInSync("n3", sid, clk.MonoNow()), "shard %d must allow rejoin after cooldown + healthy latency", sid)
+	}
+}
+
+func TestFourNodeRF3QuarantinesAndEvacuatesPersistentlySlowNode(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := threeAZNodes()[:4]
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 4,
+	})
+	require.NoError(t, err)
+
+	for sid, sh := range coord.Table().Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapCooldown:       5 * time.Second,
+		AntiFlapMaxShrinks:     3,
+		TransferPrimaryFunc: func(pctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sr, _ := coord.Table().Shard(shardID)
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  coord.Table().Nodes[fromNodeID].BootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: coord.Table().Nodes[toNodeID].BootID,
+			})
+			return pErr
+		},
+		PrimaryShrinkFunc: func(pctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+			_, pErr := coord.Propose(pctx, cluster.Command{
+				Type:           cluster.CmdShrinkInSync,
+				ShardID:        shardID,
+				ExpectedEpoch:  expectedEpoch,
+				ExpectedTerm:   expectedTerm,
+				ProposerNodeID: primaryNodeID,
+				ProposerBootID: coord.Table().Nodes[primaryNodeID].BootID,
+				NodeID:         targetNodeID,
+			})
+			return pErr
+		},
+	})
+
+	slowNode := "n4"
+	reportAll := func(tick uint64, slowFollower string, slowAckUS uint64) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for sid, sh := range tbl.Shards {
+				if !slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == slowFollower {
+							acks[peer] = slowAckUS
+						} else {
+							acks[peer] = 2_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Epoch:            sh.Epoch,
+						Term:             sh.Term,
+						LastTerm:         sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Epoch:           sh.Epoch,
+						Term:            sh.Term,
+						LastTerm:        sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: 2_000,
+					}
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	var tick uint64
+	for ep := range 3 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+			// Re-expand slowNode on one follower shard to start the next episode.
+			tbl := coord.Table()
+			for _, sid := range tbl.RunShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary != slowNode && slices.Contains(sh.Replicas, slowNode) && !slices.Contains(sh.InSync, slowNode) {
+					_, err = coord.Propose(ctx, cluster.Command{
+						Type:            cluster.CmdBeginExpand,
+						ShardID:         sid,
+						ExpectedEpoch:   sh.Epoch,
+						ExpectedTerm:    sh.Term,
+						ProposerNodeID:  sh.Primary,
+						ProposerBootID:  sh.PrimaryBootID,
+						CandidateBootID: tbl.Nodes[slowNode].BootID,
+						NodeID:          slowNode,
+					})
+					require.NoError(t, err)
+					sh, _ = coord.Table().Shard(sid)
+					_, err = coord.Propose(ctx, cluster.Command{
+						Type:            cluster.CmdExpandInSync,
+						ShardID:         sid,
+						ExpectedEpoch:   sh.Epoch,
+						ExpectedTerm:    sh.Term,
+						ProposerNodeID:  sh.Primary,
+						ProposerBootID:  sh.PrimaryBootID,
+						CandidateBootID: tbl.Nodes[slowNode].BootID,
+						NodeID:          slowNode,
+					})
+					require.NoError(t, err)
+					break
+				}
+			}
+		}
+
+		for range 7 {
+			tick++
+			clk.Advance(time.Second)
+			reportAll(tick, slowNode, 100_000)
+			require.NoError(t, ctrl.Step(ctx))
+		}
+		nr, _ := coord.Table().Node(slowNode)
+		if ep < 2 {
+			require.False(t, nr.Degraded, "slowNode must not be quarantined before AntiFlapMaxShrinks distinct episodes (ep=%d)", ep+1)
+		} else {
+			require.True(t, nr.Degraded, "slowNode must be quarantined after 3 distinct slow-shrink episodes on 4-node RF=3 cluster")
+		}
+	}
+
+	// Drive planned RF+1 evacuation of slowNode's shards to completion by
+	// confirming any transferred term barriers and expanding newly added peers.
+	for range 12 {
+		tick++
+		clk.Advance(time.Second)
+		tbl := coord.Table()
+		for _, sid := range tbl.RunShardIDs {
+			sh := tbl.Shards[sid]
+			if sh.MinCommittedTerm < sh.Term {
+				_, err = coord.Propose(ctx, cluster.Command{
+					Type:           cluster.CmdConfirmTermBarrier,
+					ShardID:        sid,
+					ExpectedEpoch:  sh.Epoch,
+					ExpectedTerm:   sh.Term,
+					NodeID:         sh.Primary,
+					ProposerNodeID: sh.Primary,
+					ProposerBootID: sh.PrimaryBootID,
+					Term:           sh.Term,
+				})
+				require.NoError(t, err)
+				sh, _ = coord.Table().Shard(sid)
+			}
+			for _, r := range sh.Replicas {
+				if r == slowNode || slices.Contains(sh.InSync, r) {
+					continue
+				}
+				_, err = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdBeginExpand,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[r].BootID,
+					NodeID:          r,
+				})
+				require.NoError(t, err)
+				sh, _ = coord.Table().Shard(sid)
+				_, err = coord.Propose(ctx, cluster.Command{
+					Type:            cluster.CmdExpandInSync,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: tbl.Nodes[r].BootID,
+					NodeID:          r,
+				})
+				require.NoError(t, err)
+			}
+		}
+		reportAll(tick, "", 0)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	for _, sid := range coord.Table().RunShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		require.NotContains(t, sh.Replicas, slowNode, "quarantined node must be evacuated from shard %d", sid)
+		require.NotEqual(t, slowNode, sh.Primary)
+		require.Len(t, sh.Replicas, 3)
+		require.Len(t, sh.InSync, 3)
+	}
+}
+
+func TestFourNodeRF3ConcurrentAutoQuarantineAllowsAtMostOneNode(t *testing.T) {
+	ctx := context.Background()
+	for iter := range 10 {
+		clk := newFakeClock()
+		coord := cluster.NewMemCoordinator(clk)
+
+		nodes := threeAZNodes()[:4]
+		_, err := coord.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 12,
+		})
+		require.NoError(t, err)
+
+		for sid, sh := range coord.Table().Shards {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, err)
+		}
+
+		ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+			Clock:                  clk,
+			RF1CircuitBreakerRatio: 0.50,
+			AntiFlapCooldown:       5 * time.Second,
+			AntiFlapMaxShrinks:     2,
+		})
+
+		// Pick two distinct shards where n3 and n4 are InSync followers.
+		var shardA, shardB cluster.ShardRow
+		for _, sid := range coord.Table().RunShardIDs {
+			sh, _ := coord.Table().Shard(sid)
+			if shardA.ShardID == 0 && sh.Primary != "n3" && slices.Contains(sh.InSync, "n3") {
+				shardA = sh
+			} else if shardB.ShardID == 0 && sid != shardA.ShardID && sh.Primary != "n4" && slices.Contains(sh.InSync, "n4") {
+				shardB = sh
+			}
+		}
+		require.NotZero(t, shardA.ShardID)
+		require.NotZero(t, shardB.ShardID)
+
+		// Pre-seed 1 episode on both n3 and n4, then advance past coalesce window.
+		require.False(t, ctrl.RecordSlowShrink("n3", shardA.ShardID, clk.MonoNow()))
+		require.False(t, ctrl.RecordSlowShrink("n4", shardB.ShardID, clk.MonoNow()))
+		clk.Advance(6 * time.Second)
+
+		// Report all 4 nodes live with healthy primary reports (without reporting
+		// two simultaneous slow followers so cluster-wide spike guard stays off).
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for _, sid := range tbl.RunShardIDs {
+				sh := tbl.Shards[sid]
+				if sh.Primary == n.ID {
+					shards[sid] = cluster.ShardReport{
+						ShardID:      sid,
+						Term:         sh.Term,
+						Role:         "primary",
+						Open:         true,
+						DurableLSN:   10,
+						CommittedLSN: 10,
+						AppliedLSN:   10,
+					}
+				}
+			}
+			_, err = coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- ctrl.ProposeLatencyShrink(ctx, shardA.ShardID, "n3", shardA.Primary, shardA.PrimaryBootID, shardA.Term, shardA.Epoch)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- ctrl.ProposeLatencyShrink(ctx, shardB.ShardID, "n4", shardB.Primary, shardB.PrimaryBootID, shardB.Term, shardB.Epoch)
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		for pErr := range errCh {
+			require.NoError(t, pErr)
+		}
+
+		degradedCount := 0
+		for _, n := range nodes {
+			nr, _ := coord.Table().Node(n.ID)
+			if nr.Degraded {
+				degradedCount++
+			}
+		}
+		require.Equal(t, 1, degradedCount, "iter %d: concurrent auto-quarantine on 4-node RF=3 must mark exactly 1 node Degraded", iter)
+		_ = coord.Close()
+	}
+}
+
+func TestThreeNodeDedicatedKVPoolRF3ProtectedEvenWithSpareRunNodes(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+		{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+		{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+		{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+		{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+		{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+		{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+		{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 4,
+		NumKVShards:  6,
+	})
+	require.NoError(t, err)
+
+	for sid, sh := range coord.Table().Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+	}
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		RF1CircuitBreakerRatio: 0.50,
+		AntiFlapCooldown:       5 * time.Second,
+		AntiFlapMaxShrinks:     2,
+	})
+
+	reportAll := func(tick uint64, slowFollower string, slowAckUS uint64) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			shards := make(map[uint32]cluster.ShardReport)
+			for sid, sh := range tbl.Shards {
+				if !slices.Contains(sh.Replicas, n.ID) {
+					continue
+				}
+				if sh.Primary == n.ID {
+					acks := make(map[string]uint64, len(sh.InSync)-1)
+					for _, peer := range sh.InSync {
+						if peer == n.ID {
+							continue
+						}
+						if peer == slowFollower {
+							acks[peer] = slowAckUS
+						} else {
+							acks[peer] = 2_000
+						}
+					}
+					shards[sid] = cluster.ShardReport{
+						ShardID:          sid,
+						Term:             sh.Term,
+						Role:             "primary",
+						Open:             true,
+						DurableLSN:       tick * 100,
+						CommittedLSN:     tick * 100,
+						AppliedLSN:       tick * 100,
+						FollowerAckP99US: acks,
+					}
+				} else {
+					shards[sid] = cluster.ShardReport{
+						ShardID:         sid,
+						Term:            sh.Term,
+						Role:            "follower",
+						DurableLSN:      tick * 100,
+						CommittedLSN:    tick * 100,
+						AppliedLSN:      tick * 100,
+						LocalApplyP99US: 2_000,
+					}
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: n.BootID,
+				Shards: shards,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	var tick uint64
+	var shrunkSID uint32
+	for ep := range 3 {
+		if ep > 0 {
+			clk.Advance(6 * time.Second)
+			if shrunkSID != 0 {
+				sh, _ := coord.Table().Shard(shrunkSID)
+				if !slices.Contains(sh.InSync, "k3") {
+					_, err = coord.Propose(ctx, cluster.Command{
+						Type:            cluster.CmdBeginExpand,
+						ShardID:         shrunkSID,
+						ExpectedEpoch:   sh.Epoch,
+						ExpectedTerm:    sh.Term,
+						ProposerNodeID:  sh.Primary,
+						ProposerBootID:  sh.PrimaryBootID,
+						CandidateBootID: coord.Table().Nodes["k3"].BootID,
+						NodeID:          "k3",
+					})
+					require.NoError(t, err)
+					sh, _ = coord.Table().Shard(shrunkSID)
+					_, err = coord.Propose(ctx, cluster.Command{
+						Type:            cluster.CmdExpandInSync,
+						ShardID:         shrunkSID,
+						ExpectedEpoch:   sh.Epoch,
+						ExpectedTerm:    sh.Term,
+						ProposerNodeID:  sh.Primary,
+						ProposerBootID:  sh.PrimaryBootID,
+						CandidateBootID: coord.Table().Nodes["k3"].BootID,
+						NodeID:          "k3",
+					})
+					require.NoError(t, err)
+				}
+			}
+		}
+		for range 12 {
+			tick++
+			clk.Advance(time.Second)
+			reportAll(tick, "k3", 800_000)
+			require.NoError(t, ctrl.Step(ctx))
+		}
+		for _, sid := range coord.Table().KVShardIDs {
+			sh, _ := coord.Table().Shard(sid)
+			if sh.Primary != "k3" && !slices.Contains(sh.InSync, "k3") {
+				shrunkSID = sid
+				break
+			}
+		}
+	}
+	require.NotZero(t, shrunkSID)
+
+	for _, id := range []string{"k1", "k2", "k3"} {
+		nr, _ := coord.Table().Node(id)
+		require.False(t, nr.Degraded, "3-node KV pool at RF=3 must stay protected from auto-quarantine even with 5 healthy Run nodes")
+		require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), id))
+	}
+
+	clk.Advance(6 * time.Second)
+	tick++
+	reportAll(tick, "", 0)
+	require.True(t, ctrl.CanExpandInSync("k3", shrunkSID, clk.MonoNow()))
+}
+
+func TestSpareCapacityAndReplacementEligibilityExcludesDeadDrainingDegradedAndStaleBoot(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := threeAZNodes()[:4]
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+
+	sid := coord.Table().RunShardIDs[0]
+	sh, _ := coord.Table().Shard(sid)
+	var spare string
+	for _, n := range nodes {
+		if !slices.Contains(sh.Replicas, n.ID) {
+			spare = n.ID
+			break
+		}
+	}
+	require.NotEmpty(t, spare)
+	victim := sh.Replicas[1]
+
+	const nodeDeadAfter = 10 * time.Second
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:         clk,
+		NodeDeadAfter: nodeDeadAfter,
+	})
+
+	reportNodes := func(skipID string, overrideBoot map[string]string) {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			if n.ID == skipID {
+				continue
+			}
+			bootID := tbl.Nodes[n.ID].BootID
+			if b, ok := overrideBoot[n.ID]; ok {
+				bootID = b
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{
+				NodeID: n.ID,
+				BootID: bootID,
+			})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// Baseline: all 4 nodes live with matching BootID -> spare counts as healthy capacity.
+	reportNodes("", nil)
+	require.True(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim))
+
+	// 1. Dead/silent spare must not count as spare capacity or replacement target.
+	clk.Advance(nodeDeadAfter + time.Second)
+	reportNodes(spare, nil)
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim), "dead spare must not count as capacity")
+
+	// Mark victim as operator-draining and confirm Step does NOT place onto dead spare.
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(true)})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.NotContains(t, coord.Table().Shards[sid].Replicas, spare, "dead spare must not be selected as replacement")
+
+	// Clear victim drain for capacity checks on remaining states.
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(false)})
+	require.NoError(t, err)
+
+	// 2. Draining spare (both boot-scoped and operator) must not count as capacity or target.
+	reportNodes("", nil)
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdSetNodeDegraded,
+		NodeID:      spare,
+		Drain:       new(true),
+		DrainBootID: coord.Table().Nodes[spare].BootID,
+	})
+	require.NoError(t, err)
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim), "boot-draining spare must not count as capacity")
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: spare, Drain: new(true)})
+	require.NoError(t, err)
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim), "operator-draining spare must not count as capacity")
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(true)})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.NotContains(t, coord.Table().Shards[sid].Replicas, spare, "draining spare must not be selected as replacement")
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: spare, Drain: new(false)})
+	require.NoError(t, err)
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(false)})
+	require.NoError(t, err)
+
+	// 3. Degraded spare must not count as capacity or replacement target.
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: spare, Degraded: new(true)})
+	require.NoError(t, err)
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim), "degraded spare must not count as capacity")
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(true)})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.NotContains(t, coord.Table().Shards[sid].Replicas, spare, "degraded spare must not be selected as replacement")
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: spare, Degraded: new(false)})
+	require.NoError(t, err)
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(false)})
+	require.NoError(t, err)
+
+	// 4. Stale-boot spare (re-registered with new BootID, report still carrying old BootID)
+	// must NOT count as spare capacity OR be selected by selectReplacementNode.
+	spareRow, _ := coord.Table().Node(spare)
+	oldBoot := spareRow.BootID
+	spareRow.BootID = oldBoot + "-v2"
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdRegisterNode, Node: spareRow})
+	require.NoError(t, err)
+	clk.Advance(time.Second)
+	reportNodes("", map[string]string{spare: oldBoot})
+	require.False(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim), "stale-boot spare must not count as capacity")
+
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(true)})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.NotContains(t, coord.Table().Shards[sid].Replicas, spare, "stale-boot spare must not be selected as replacement")
+
+	// 5. Once spare reports with its current BootID, both capacity and replacement succeed.
+	clk.Advance(time.Second)
+	reportNodes("", nil)
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(false)})
+	require.NoError(t, err)
+	require.True(t, ctrl.CanMarkNodeDegradedWithReports(coord.Table(), coord.LatestReports(), clk.MonoNow(), victim))
+
+	_, err = coord.Propose(ctx, cluster.Command{Type: cluster.CmdSetNodeDegraded, NodeID: victim, Drain: new(true)})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.Contains(t, coord.Table().Shards[sid].Replicas, spare, "boot-current live spare must be selected as replacement")
+}
+
+func TestRecordSlowShrinkCoalescesBurstAndUsesFixedOriginWindow(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:4],
+		RF:           3,
+		NumRunShards: 10,
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		AntiFlapCooldown:       30 * time.Second,
+		AntiFlapCoalesceWindow: 30 * time.Second,
+		AntiFlapWindow:         10 * time.Minute,
+		AntiFlapMaxShrinks:     3,
+	})
+
+	// Report n1 live with healthy latency so CanExpandInSync only reflects cooldown.
+	clk.Advance(100 * time.Second)
+	n1Boot := coord.Table().Nodes["n1"].BootID
+	reportN1 := func() {
+		_, rErr := coord.Report(ctx, cluster.NodeReport{
+			NodeID: "n1",
+			BootID: n1Boot,
+		})
+		require.NoError(t, rErr)
+	}
+	reportN1()
+
+	// Episode 1 at t=100s: 10 correlated shards shrink in the same tick -> counts as 1 episode.
+	t0 := clk.MonoNow()
+	for _, sid := range coord.Table().RunShardIDs {
+		require.False(t, ctrl.RecordSlowShrink("n1", sid, t0), "correlated multi-shard burst must coalesce into 1 episode")
+	}
+	// Every shard in the burst must still have its per-shard lastShrinkAt cooldown recorded.
+	clk.Advance(5 * time.Second)
+	reportN1()
+	for _, sid := range coord.Table().RunShardIDs {
+		require.False(t, ctrl.CanExpandInSync("n1", sid, clk.MonoNow()), "per-shard cooldown must be updated for shard %d in burst", sid)
+	}
+
+	// Additional shrinks inside the 30s fixed-origin window (t=115s, t=125s)
+	// must stay coalesced AND must NOT slide the origin forward past t=100s.
+	require.False(t, ctrl.RecordSlowShrink("n1", coord.Table().RunShardIDs[0], t0+15*time.Second))
+	require.False(t, ctrl.RecordSlowShrink("n1", coord.Table().RunShardIDs[1], t0+25*time.Second))
+
+	// At t=130s (30s after fixed origin t=100s, even though only 5s after t=125s),
+	// a new slow shrink MUST advance to episode 2 with new origin t=130s.
+	require.False(t, ctrl.RecordSlowShrink("n1", coord.Table().RunShardIDs[2], t0+30*time.Second))
+
+	// Coalesced inside episode 2's window (t=155s < 130s+30s).
+	require.False(t, ctrl.RecordSlowShrink("n1", coord.Table().RunShardIDs[3], t0+55*time.Second))
+
+	// At t=160s (30s after episode 2's fixed origin t=130s), advances to episode 3 -> quarantine threshold reached!
+	require.True(t, ctrl.RecordSlowShrink("n1", coord.Table().RunShardIDs[4], t0+60*time.Second), "sustained shrinks past fixed-origin coalesce windows must reach AntiFlapMaxShrinks")
+}
+
+func TestClearShrinkHistoryResetsEpisodesWhilePreservingPerShardCooldown(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:4],
+		RF:           3,
+		NumRunShards: 4,
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                  clk,
+		AntiFlapCooldown:       30 * time.Second,
+		AntiFlapCoalesceWindow: 30 * time.Second,
+		AntiFlapWindow:         10 * time.Minute,
+		AntiFlapMaxShrinks:     3,
+	})
+
+	s1 := coord.Table().RunShardIDs[0]
+	s2 := coord.Table().RunShardIDs[1]
+	n1Boot := coord.Table().Nodes["n1"].BootID
+
+	clk.Advance(100 * time.Second)
+	require.False(t, ctrl.RecordSlowShrink("n1", s1, clk.MonoNow())) // episode 1
+	clk.Advance(35 * time.Second)
+	require.False(t, ctrl.RecordSlowShrink("n1", s2, clk.MonoNow())) // episode 2
+
+	// Clear episode history for n1.
+	ctrl.ClearShrinkHistory("n1")
+
+	// Per-shard cooldown for s2 (shrunk 5s ago) MUST still be preserved.
+	clk.Advance(5 * time.Second)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: "n1", BootID: n1Boot})
+	require.NoError(t, err)
+	require.False(t, ctrl.CanExpandInSync("n1", s2, clk.MonoNow()), "ClearShrinkHistory must preserve per-shard lastShrinkAt cooldown")
+
+	// Once cooldown elapses, s2 is eligible again.
+	clk.Advance(30 * time.Second)
+	_, err = coord.Report(ctx, cluster.NodeReport{NodeID: "n1", BootID: n1Boot})
+	require.NoError(t, err)
+	require.True(t, ctrl.CanExpandInSync("n1", s2, clk.MonoNow()))
+
+	// Because shrinkHistory was cleared, 2 new episodes must NOT trip threshold=3;
+	// only the 3rd new episode reaches threshold.
+	require.False(t, ctrl.RecordSlowShrink("n1", s1, clk.MonoNow())) // new episode 1
+	clk.Advance(35 * time.Second)
+	require.False(t, ctrl.RecordSlowShrink("n1", s1, clk.MonoNow())) // new episode 2
+	clk.Advance(35 * time.Second)
+	require.True(t, ctrl.RecordSlowShrink("n1", s1, clk.MonoNow())) // new episode 3
+}
+
+func TestRecordSlowShrinkClampsCoalesceWindowAndHandlesOutOfOrderTimestamps(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:4],
+		RF:           3,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	// AntiFlapWindow (15s) < default AntiFlapCooldown (30s): coalescing window
+	// must be clamped so AntiFlapMaxShrinks=3 remains reachable within 15s.
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:              clk,
+		AntiFlapCooldown:   30 * time.Second,
+		AntiFlapWindow:     15 * time.Second,
+		AntiFlapMaxShrinks: 3,
+	})
+	s1 := coord.Table().RunShardIDs[0]
+	t0 := 100 * time.Second
+	require.False(t, ctrl.RecordSlowShrink("n1", s1, t0))
+	require.False(t, ctrl.RecordSlowShrink("n1", s1, t0+5*time.Second))
+	require.True(t, ctrl.RecordSlowShrink("n1", s1, t0+10*time.Second),
+		"clamped coalescing window must allow reaching AntiFlapMaxShrinks within AntiFlapWindow")
+
+	// Out-of-order older timestamp must NOT move per-shard lastShrinkAt backward.
+	n1Boot := coord.Table().Nodes["n1"].BootID
+	require.True(t, ctrl.RecordSlowShrink("n1", s1, t0+2*time.Second))
+	clk.Advance(t0 + 10*time.Second + 25*time.Second - clk.MonoNow())
+	_, err = coord.Report(ctx, cluster.NodeReport{
+		NodeID: "n1",
+		BootID: n1Boot,
+		Shards: map[uint32]cluster.ShardReport{s1: {ShardID: s1, LocalApplyP99US: 1_000}},
+	})
+	require.NoError(t, err)
+	require.False(t, ctrl.CanExpandInSync("n1", s1, clk.MonoNow()),
+		"out-of-order shrink at t0+2s must not regress lastShrinkAt from t0+10s")
+}
+
+func TestCanMarkNodeDegradedProtectsHostedKindAfterNarrowedShardKinds(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+		{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+		{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+		{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+		{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+		{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+		{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: 0},
+	}
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        nodes,
+		RF:           3,
+		NumRunShards: 4,
+		NumKVShards:  3,
+	})
+	require.NoError(t, err)
+
+	// Narrow k3's ShardKinds to run-only while it still hosts KV shard replicas.
+	_, err = coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:         "k3",
+			Addr:       "k3:9001",
+			AZ:         "az-c",
+			BootID:     "bk3-next",
+			Voter:      true,
+			ShardKinds: runOnly,
+		},
+	})
+	require.NoError(t, err)
+
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
+	require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"),
+		"node still hosting RF=3 KV replicas must not be auto-degraded after narrowing ShardKinds")
 }

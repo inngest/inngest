@@ -155,7 +155,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` / `128 MiB/s` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
 | **A3 Pacing** | `catchupPhase3aPaceAfterNoShrink`, `defaultCatchupPaceInterval..max`, `catchupPacingBudgetStalls` | `3` passes (or `16` unpaced / `30s` stall), `2ms..100ms`, `240s` budget | Automatically paces primary writes only when Phase-3a replay fails to close; `10s` expand pace timeout |
 | **Leases & Raft** | `--lease-ttl`, `--max-drift`, `--report-interval`, `TargetVoters`, `VoterDeadAfter`, `VoterReplaceAfter` | `1.5s` / `20ms` / `300ms` / `3` / `10s` / `5m` | Raft `Heartbeat=1s`, `Election=1s`, `LeaderLease=500ms`, `SnapshotThreshold=8192`, auto voter replace **enabled** |
-| **Controller SLA** | `SlowFollowerThresholdUS`, `SlowPrimaryThresholdUS`, `AntiFlapMaxShrinks` | Run/Idem: `50ms` (`5s`), healthy `25ms`; KV: `500ms` (`10s`), healthy `250ms`; `3` shrinks in `10m` → `Degraded` | `NodeDeadAfter=2s`, `ReplaceAfter=5m`, `MaxConcurrentReplicaMoves=1`/kind, `RF1CircuitBreakerRatio=0.10`, `CorrelatedAZBrownoutThreshold=2` |
+| **Controller SLA** | `SlowFollowerThresholdUS`, `SlowPrimaryThresholdUS`, `AntiFlapMaxShrinks` | Run/Idem: `50ms` (`5s`), healthy `25ms`; KV: `500ms` (`10s`), healthy `250ms`; `3` slow-shrink episodes in `10m` → `Degraded` (requires spare pool capacity $\ge \max(\lfloor N/2 \rfloor + 1, \text{RF})$) | `NodeDeadAfter=2s`, `ReplaceAfter=5m`, `MaxConcurrentReplicaMoves=1`/kind, `RF1CircuitBreakerRatio=0.10`, `CorrelatedAZBrownoutThreshold=2` |
 | **Lifecycle** | `--drain-timeout`, `--metrics`, `--metrics-interval`, `--pprof` | `30s` / `prometheus` / `1s` / `false` | First `SIGTERM` drains primaries for `--drain-timeout` (`+10s` close); second signal forces immediate exit |
 
 ---
@@ -534,13 +534,14 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 | Raft & auto-voter state | `debug raft` | `GET /debug/raft` | `MsgAdminDebugRaft` |
 | Leader heartbeats & seed probe | `debug reports [--discover]` | `GET /debug/reports[?discover=1]` | `MsgAdminDebugReports` |
 | Hot keys / noisy tenant | `debug topk`, `debug tenant <id>` | `GET /debug/topk`, `GET /debug/tenant?tenant=X` | `MsgAdminDebugTopK`, `MsgAdminDebugTenant` |
-| Drain / Undrain node | *(Go/RPC only)* | — | `cluster.Client.DrainNode(ctx, nodeID, drain)` (`MsgAdminDrainNode`) |
-| Planned primary transfer | *(Go/RPC only)* | — | `cluster.Client.TransferPrimary(ctx, shardID, toNodeID)` (`MsgAdminTransferPrimary`) |
-| Planned `RF+1` replica move | *(Go/RPC only)* | — | `cluster.Client.MoveShard(ctx, shardID, from, to)` (`MsgAdminMoveShard`) |
-| Add epoch | *(Go/RPC only)* | — | `cluster.Client.AddEpoch(ctx, startMS, shards)` (`MsgAdminAddEpoch`) |
-| Force remove dead follower | *(Go/RPC only)* | — | `cluster.Client.ForceRemoveMember(ctx, shardID, nodeID)` (`MsgAdminForceRemoveMember`) |
-| Emergency primary election | *(Go/RPC only)* | — | `cluster.Client.ForceElect` / `ForceElectAllowDataLoss` (`MsgAdminForceElect`) |
-| Clear `Degraded` flag | *(Coordinator proposal)* | — | `CmdSetNodeDegraded{NodeID, Degraded: ptr(false)}` |
+| Drain / Undrain node | `admin drain --node <id> [--clear]` | — | `cluster.Client.DrainNode(ctx, nodeID, drain)` (`MsgAdminDrainNode`) |
+| Planned primary transfer | `admin transfer-primary --shard <id> --to <node>` | — | `cluster.Client.TransferPrimary(ctx, shardID, toNodeID)` (`MsgAdminTransferPrimary`) |
+| Planned `RF+1` replica move | `admin move-shard --shard <id> --from <node> --to <node>` | — | `cluster.Client.MoveShard(ctx, shardID, from, to)` (`MsgAdminMoveShard`) |
+| Add epoch | `admin add-epoch --shards <spec> [--start-ms <ms> \| --lead <dur>]` | — | `cluster.Client.AddEpoch(ctx, startMS, shards)` (`MsgAdminAddEpoch`) |
+| Remove empty node | `admin remove-node --node <id>` | — | `cluster.Client.RemoveNode(ctx, nodeID)` (`MsgAdminRemoveNode`) |
+| Force remove dead follower | `admin force-remove-member --shard <id> --node <id>` | — | `cluster.Client.ForceRemoveMember(ctx, shardID, nodeID)` (`MsgAdminForceRemoveMember`) |
+| Emergency primary election | `admin force-elect --shard <id> --node <id> [--allow-data-loss]` | — | `cluster.Client.ForceElect` / `ForceElectAllowDataLoss` (`MsgAdminForceElect`) |
+| Clear `Degraded` flag | `admin clear-degraded --node <id>` | — | `cluster.Client.ClearNodeDegraded(ctx, nodeID)` (`MsgAdminClearNodeDegraded`) |
 | Manual Raft voter swap | *(RaftCoord Go API)* | — | `raftcoord.ReplaceVoter` / `AddVoter` / `RemoveServer` |
 
 ---
@@ -600,12 +601,12 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 
 **How Protection Works:**
 - Primaries track windowed peer ack latency (normalized against `64 MiB/s` floor wire rate). Sustained latency above **`50 ms` for `5s`** (Run/Idem) or **`500 ms` for `10s`** (KV) shrinks the slow follower out of ISR so client writes stay fast.
-- **Anti-flap quarantine:** `3` slow shrinks within `10m` marks the node **`Degraded`** in the routing table (blocked if doing so would violate strict-majority live-node safety). On a 4+ node cluster, the controller evacuates shards off the `Degraded` node with zero RF dip; on a 3-node cluster, shards stay placed and rejoin `InSync` automatically with **0 process restarts** once latency drops below the 50% hysteresis ceiling (`25 ms` Run/Idem, `250 ms` KV).
+- **Anti-flap quarantine:** Correlated multi-shard shrink bursts on the same node coalesce into distinct episodes; `3` slow-shrink episodes within `10m` mark the node **`Degraded`** in the routing table, subject to spare pool capacity (`remainingHealthy >= max(poolActive/2+1, RF)`). On a 4+ node cluster (or pool with spare capacity), the controller quarantines the node and evacuates its shards with zero RF dip. On a 3-node `RF=3` cluster (or 3-node `RF=3` pool with no spare capacity), automatic quarantine is skipped so shards stay placed and rejoin `InSync` automatically via per-shard cooldown + latency hysteresis (50% ceiling: `25 ms` Run/Idem, `250 ms` KV) with **0 process restarts**.
 
 **Operator Actions:**
 1. Check `/debug/status` (`node_degraded`, `wal.halted`, `disk_free_bytes`) and `/debug/reports` (`degraded: true`, per-shard `ack_p99_us`) to confirm **why** the node is degraded (network `tc`/packet loss, noisy-neighbor EBS/NVMe stall, CPU starvation, or halted storage).
 2. Fix the underlying host/network issue (verify `wal_halted == 0` and `cold_halted == 0`; if either is `1`, jump to **[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)**).
-3. If the node is healthy and `degraded` remains latched on a 4+ node cluster where replicas were evacuated, clear the table `Degraded` flag (`CmdSetNodeDegraded{NodeID, Degraded: ptr(false)}`) or replace the host. Verify `node_degraded == 0` and `under_replicated == 0`.
+3. If the node is healthy and `degraded` remains latched (either on a 4+ node cluster where replicas were evacuated or on an already-degraded 3-node cluster), run `inngest statestore admin clear-degraded --node <id>` (idempotent; preserves `Drain` and `DrainBootID`) or replace the host. Verify `node_degraded == 0` and `under_replicated == 0`.
 
 ---
 

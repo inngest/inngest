@@ -142,6 +142,12 @@ type ControllerConfig struct {
 	KVSlowFollowerThresholdUS      uint64
 	KVSlowFollowerDuration         time.Duration
 	AntiFlapCooldown               time.Duration
+	// AntiFlapCoalesceWindow is the fixed-origin window used by
+	// RecordSlowShrink to coalesce correlated multi-shard shrinks on the same
+	// node into one slowness episode. AntiFlapMaxShrinks counts distinct
+	// episodes within AntiFlapWindow rather than raw per-shard shrinks.
+	// Defaults to AntiFlapCooldown when non-positive.
+	AntiFlapCoalesceWindow         time.Duration
 	AntiFlapHealthyLatencyUS       uint64
 	KVAntiFlapHealthyLatencyUS     uint64
 	AntiFlapWindow                 time.Duration
@@ -223,6 +229,18 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	}
 	if cfg.AntiFlapMaxShrinks <= 0 {
 		cfg.AntiFlapMaxShrinks = 3
+	}
+	if cfg.AntiFlapCoalesceWindow <= 0 {
+		cfg.AntiFlapCoalesceWindow = cfg.AntiFlapCooldown
+	}
+	// Prevent a coalescing window wider than AntiFlapWindow from silently
+	// capping episode counts at 1 and disabling quarantine.
+	if cfg.AntiFlapCoalesceWindow > cfg.AntiFlapWindow {
+		if cfg.AntiFlapMaxShrinks > 1 {
+			cfg.AntiFlapCoalesceWindow = max(cfg.AntiFlapWindow/time.Duration(cfg.AntiFlapMaxShrinks), time.Nanosecond)
+		} else {
+			cfg.AntiFlapCoalesceWindow = cfg.AntiFlapWindow
+		}
 	}
 	if cfg.RF1CircuitBreakerRatio <= 0 {
 		cfg.RF1CircuitBreakerRatio = 0.10
@@ -323,6 +341,7 @@ type Controller struct {
 	logger *slog.Logger
 
 	mu                         sync.Mutex
+	quarantineSem              chan struct{}
 	slowPrimarySince           map[uint32]termTimer
 	initPrimarySince           map[uint32]termTimer
 	unhealthyPrimarySince      map[uint32]termTimer
@@ -378,6 +397,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		coord:                      coord,
 		cfg:                        cfg,
 		logger:                     cfg.Logger,
+		quarantineSem:              make(chan struct{}, 1),
 		slowPrimarySince:           map[uint32]termTimer{},
 		initPrimarySince:           map[uint32]termTimer{},
 		unhealthyPrimarySince:      map[uint32]termTimer{},
@@ -1042,28 +1062,9 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 								markFailedSyncNode(shard.Primary, shrinkErr)
 							}
 							if shrinkErr == nil && c.RecordSlowShrink(followerID, shard.ShardID, nowMono) {
-								if curTbl := c.coord.Table(); curTbl != nil {
-									curReports := c.coord.LatestReports()
-									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
-										if _, degErr := proposeCmd(Command{
-											Type:     CmdSetNodeDegraded,
-											NodeID:   followerID,
-											Degraded: new(true),
-										}); degErr != nil {
-											if ctx.Err() != nil {
-												c.recordStepOutcome(ctx, "err", ctx.Err())
-												return ctx.Err()
-											}
-											if !errors.Is(degErr, ErrNotLeader) {
-												c.recordActionErr(ctx, "mark_degraded", c.cfg.Clock.MonoNow(), degErr,
-													"node_id", followerID,
-													"shard_id", shard.ShardID,
-												)
-											}
-										} else {
-											c.recordActionOK(ctx, "mark_degraded")
-										}
-									}
+								if err := c.maybeAutoDegrade(ctx, followerID, shard.ShardID, proposeCmd); err != nil {
+									c.recordStepOutcome(ctx, "err", err)
+									return err
 								}
 							}
 						} else {
@@ -1971,9 +1972,10 @@ func (c *Controller) antiFlapHealthyLatencyUS(kind ShardKind) uint64 {
 }
 
 // CanMarkNodeDegraded reports whether marking nodeID degraded leaves a strict
-// majority of active (non-removed, non-draining) nodes healthy both cluster-wide
-// and within every shard-kind pool served by nodeID. When live coordinator
-// reports are available, dead or silent nodes are not counted as healthy.
+// majority of active (non-removed, non-draining) nodes healthy globally AND
+// leaves at least max(poolActive/2+1, RF) healthy nodes in every shard-kind
+// pool served by nodeID. When live coordinator reports are available, dead,
+// silent, or stale-boot nodes are not counted as healthy.
 func (c *Controller) CanMarkNodeDegraded(t *Table, nodeID string) bool {
 	if c.coord != nil {
 		if reports := c.coord.LatestReports(); len(reports) > 0 {
@@ -1984,117 +1986,37 @@ func (c *Controller) CanMarkNodeDegraded(t *Table, nodeID string) bool {
 }
 
 // CanMarkNodeDegradedWithReports reports whether marking nodeID degraded leaves
-// a strict majority of active (non-removed, non-draining) nodes live and
-// non-degraded both cluster-wide and within every shard-kind pool served by
-// nodeID, evaluating liveness against reports at nowMono.
+// a strict majority of active (non-removed, non-draining) nodes live,
+// boot-current, and non-degraded globally AND at least max(poolActive/2+1, RF)
+// such nodes in every shard-kind pool served by nodeID, evaluating liveness
+// against reports at nowMono.
 func (c *Controller) CanMarkNodeDegradedWithReports(t *Table, reports map[string]NodeReportState, nowMono time.Duration, nodeID string) bool {
 	return c.canMarkNodeDegradedLive(t, reports, nowMono, nodeID)
 }
 
-// canMarkNodeDegradedLive reports whether marking nodeID degraded leaves a
-// strict majority of active (non-removed, non-draining) nodes healthy, live
-// (when reports != nil), and non-degraded both globally and within every active
-// shard-kind pool served by nodeID. This prevents a latency event from
-// cascade-quarantining an entire dedicated shard pool (for example, a smaller
-// KV pool in a mixed-pool cluster or a 3-node pool with one dead peer) and
-// permanently wedging ISR expansion or replica replacement.
+// isNodePlacementEligible reports whether nodeID is live and reporting for its
+// current registered boot incarnation, aligning auto-quarantine spare capacity
+// checks with replacement replica placement eligibility.
+func (c *Controller) isNodePlacementEligible(t *Table, reports map[string]NodeReportState, nodeID string, nowMono time.Duration) bool {
+	return c.isNodeLive(t, reports, nodeID, nowMono) && c.reportBootMatches(t, reports, nodeID)
+}
+
+// canMarkNodeDegradedLive reports whether marking nodeID degraded preserves
+// global strict majority and at least max(poolActive/2+1, RF) healthy,
+// placement-eligible (when reports != nil) peers in every active shard-kind
+// pool served by nodeID so quarantined shards can actually be evacuated without
+// losing RF.
 func (c *Controller) canMarkNodeDegradedLive(t *Table, reports map[string]NodeReportState, nowMono time.Duration, nodeID string) bool {
 	if t == nil {
 		return false
 	}
-	target, ok := t.Nodes[nodeID]
-	if !ok || target.Removed || target.Drain || target.Degraded {
-		return false
-	}
-	isRemainingHealthy := func(n NodeRow) bool {
-		if n.ID == nodeID || n.Degraded {
-			return false
-		}
-		if reports != nil {
-			return c.isNodeLive(t, reports, n.ID, nowMono)
-		}
-		return true
-	}
-	totalActive := 0
-	remainingHealthy := 0
-	for _, n := range t.Nodes {
-		if n.Removed || n.Drain {
-			continue
-		}
-		totalActive++
-		if isRemainingHealthy(n) {
-			remainingHealthy++
+	var isLiveHealthy func(NodeRow) bool
+	if reports != nil {
+		isLiveHealthy = func(n NodeRow) bool {
+			return c.isNodePlacementEligible(t, reports, n.ID, nowMono)
 		}
 	}
-	if totalActive <= 1 || remainingHealthy < totalActive/2+1 {
-		return false
-	}
-
-	allKinds := [4]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV, ShardKindQueue}
-	var kindsToCheck [4]ShardKind
-	nKinds := 0
-	for _, kind := range allKinds {
-		if target.ShardKinds.Accepts(kind) && tableHasShardKind(t, kind) {
-			kindsToCheck[nKinds] = kind
-			nKinds++
-		}
-	}
-	if nKinds == 0 {
-		for _, kind := range allKinds {
-			if target.ShardKinds.Accepts(kind) {
-				kindsToCheck[nKinds] = kind
-				nKinds++
-			}
-		}
-	}
-	if nKinds == 0 {
-		return false
-	}
-
-	for _, kind := range kindsToCheck[:nKinds] {
-		poolActive := 0
-		poolRemainingHealthy := 0
-		for _, n := range t.Nodes {
-			if n.Removed || n.Drain || !n.ShardKinds.Accepts(kind) {
-				continue
-			}
-			poolActive++
-			if isRemainingHealthy(n) {
-				poolRemainingHealthy++
-			}
-		}
-		if poolActive <= 1 || poolRemainingHealthy < poolActive/2+1 {
-			return false
-		}
-	}
-	return true
-}
-
-func tableHasShardKind(t *Table, kind ShardKind) bool {
-	switch kind {
-	case ShardKindRun:
-		if len(t.RunShardIDs) > 0 {
-			return true
-		}
-	case ShardKindIdem:
-		if len(t.IdemShardIDs) > 0 {
-			return true
-		}
-	case ShardKindKV:
-		if len(t.KVShardIDs) > 0 {
-			return true
-		}
-	case ShardKindQueue:
-		if len(t.QueueShardIDs) > 0 {
-			return true
-		}
-	}
-	for _, s := range t.Shards {
-		if s.Kind == kind {
-			return true
-		}
-	}
-	return false
+	return t.canAutoQuarantineNode(nodeID, isLiveHealthy)
 }
 
 // isClusterWideLatencySpike reports whether multiple distinct live follower
@@ -2401,26 +2323,80 @@ func (c *Controller) ProposeLatencyShrink(
 	}
 
 	if c.RecordSlowShrink(followerID, shardID, nowMono) {
-		if curTbl := c.coord.Table(); curTbl != nil {
-			curReports := c.coord.LatestReports()
-			if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
-				if _, degErr := c.coord.Propose(ctx, Command{
-					Type:     CmdSetNodeDegraded,
-					NodeID:   followerID,
-					Degraded: new(true),
-				}); degErr != nil {
-					if !errors.Is(degErr, ErrNotLeader) {
-						c.recordActionErr(ctx, "mark_degraded", c.cfg.Clock.MonoNow(), degErr,
-							"node_id", followerID,
-							"shard_id", shardID,
-						)
-					}
-				} else {
-					c.recordActionOK(ctx, "mark_degraded")
-				}
-			}
-		}
+		_ = c.maybeAutoDegrade(ctx, followerID, shardID, nil)
 	}
+	return nil
+}
+
+// maybeAutoDegrade serializes check-and-propose auto-quarantine transitions so
+// concurrent Step and ProposeLatencyShrink calls cannot both pass the pool
+// capacity check against the same snapshot and over-quarantine a pool.
+func (c *Controller) maybeAutoDegrade(
+	ctx context.Context,
+	followerID string,
+	shardID uint32,
+	proposeFn func(Command) (*Table, error),
+) error {
+	select {
+	case c.quarantineSem <- struct{}{}:
+		defer func() { <-c.quarantineSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	var (
+		curTbl     *Table
+		curReports map[string]NodeReportState
+	)
+	if proposeFn == nil {
+		leaderTerm, fenced, tbl, reports, _, isLeader := c.leaderSnapshot()
+		if !isLeader || tbl == nil {
+			return nil
+		}
+		curTbl = tbl
+		curReports = reports
+		proposeFn = func(cmd Command) (*Table, error) {
+			if fenced {
+				return c.coord.(termFencedCoordinator).ProposeForTerm(ctx, leaderTerm, cmd)
+			}
+			if !c.coord.IsLeader() {
+				return nil, ErrNotLeader
+			}
+			return c.coord.Propose(ctx, cmd)
+		}
+	} else {
+		curTbl = c.coord.Table()
+		if curTbl == nil {
+			return nil
+		}
+		curReports = c.coord.LatestReports()
+	}
+
+	node, exists := curTbl.Nodes[followerID]
+	if !exists || node.Degraded || !c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
+		return nil
+	}
+	if _, degErr := proposeFn(Command{
+		Type:                       CmdSetNodeDegraded,
+		NodeID:                     followerID,
+		Degraded:                   new(true),
+		RequireReplacementCapacity: true,
+	}); degErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// ErrNotLeader and deterministic ErrInvalidCommand capacity rejections
+		// (e.g. a concurrent drain/removal reduced spare capacity) are benign
+		// skips rather than operational failures.
+		if !errors.Is(degErr, ErrNotLeader) && !errors.Is(degErr, ErrInvalidCommand) {
+			c.recordActionErr(ctx, "mark_degraded", c.cfg.Clock.MonoNow(), degErr,
+				"node_id", followerID,
+				"shard_id", shardID,
+			)
+		}
+		return nil
+	}
+	c.recordActionOK(ctx, "mark_degraded")
 	return nil
 }
 
@@ -2505,11 +2481,19 @@ func (c *Controller) ProposeTimeoutShrink(
 
 // RecordSlowShrink records a latency-triggered shrink for (nodeID, shardID) at
 // nowMono and reports whether nodeID has reached the quarantine threshold
-// within AntiFlapWindow.
+// (AntiFlapMaxShrinks distinct slowness episodes) within AntiFlapWindow.
+//
+// Correlated multi-shard shrinks on the same node within
+// AntiFlapCoalesceWindow of the current episode's fixed origin timestamp are
+// coalesced into that episode without sliding the window forward, while
+// per-shard lastShrinkAt cooldown timestamps are updated on every shrink.
 func (c *Controller) RecordSlowShrink(nodeID string, shardID uint32, nowMono time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lastShrinkAt[shardNodeKey{shardID: shardID, nodeID: nodeID}] = nowMono
+	key := shardNodeKey{shardID: shardID, nodeID: nodeID}
+	if prev, ok := c.lastShrinkAt[key]; !ok || nowMono > prev {
+		c.lastShrinkAt[key] = nowMono
+	}
 
 	cutoff := nowMono - c.cfg.AntiFlapWindow
 	hist := c.shrinkHistory[nodeID]
@@ -2519,9 +2503,63 @@ func (c *Controller) RecordSlowShrink(nodeID string, shardID uint32, nowMono tim
 			pruned = append(pruned, ts)
 		}
 	}
-	pruned = append(pruned, nowMono)
+	if len(pruned) == 0 || nowMono-pruned[len(pruned)-1] >= c.cfg.AntiFlapCoalesceWindow {
+		pruned = append(pruned, nowMono)
+	}
 	c.shrinkHistory[nodeID] = pruned
 	return len(pruned) >= c.cfg.AntiFlapMaxShrinks
+}
+
+// ClearShrinkHistory resets the anti-flap slow-shrink episode history for
+// nodeID while preserving per-shard lastShrinkAt cooldown timestamps.
+func (c *Controller) ClearShrinkHistory(nodeID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.shrinkHistory, nodeID)
+	c.mu.Unlock()
+}
+
+// CheckExpandAntiFlapGate enforces the leader controller's in-memory anti-flap
+// cooldown and latency hysteresis for a peer previously shrunk on shardID.
+// Unlike CanExpandInSync, it allows proposals through during the post-election
+// leadership grace window and does not reject solely on missing/stale liveness
+// reports, so a newly elected or partitioned Raft leader never spuriously
+// aborts a healthy Expanding peer or masks NotLeaderError. Table-level
+// eligibility (Removed/Degraded/Drain) is enforced deterministically by
+// Table.Apply after Raft quorum verification.
+func (c *Controller) CheckExpandAntiFlapGate(nodeID string, shardID uint32, nowMono time.Duration) bool {
+	graceUntil, isLeader := c.coordGraceState()
+	if !isLeader || nowMono < graceUntil {
+		return true
+	}
+	c.mu.Lock()
+	last, hasShrink := c.lastShrinkAt[shardNodeKey{shardID: shardID, nodeID: nodeID}]
+	c.mu.Unlock()
+	if !hasShrink {
+		return true
+	}
+	if nowMono-last < c.cfg.AntiFlapCooldown {
+		return false
+	}
+	t := c.coord.Table()
+	if t == nil {
+		return true
+	}
+	reports := c.coord.LatestReports()
+	if rep, ok := reports[nodeID]; ok && c.isNodeLive(t, reports, nodeID, nowMono) && c.reportBootMatches(t, reports, nodeID) {
+		if sr, hasSR := rep.Report.Shards[shardID]; hasSR {
+			healthyLimit := c.cfg.AntiFlapHealthyLatencyUS
+			if shard, hasShard := t.Shards[shardID]; hasShard {
+				healthyLimit = c.antiFlapHealthyLatencyUS(shard.Kind)
+			}
+			if sr.LocalApplyP99US >= healthyLimit {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // CanExpandInSync reports whether nodeID has cleared its anti-flap cooldown
@@ -4495,7 +4533,7 @@ func (c *Controller) selectReplacementNode(
 		if !n.ShardKinds.Accepts(shard.Kind) {
 			continue
 		}
-		if !c.isNodeLive(t, reports, n.ID, nowMono) {
+		if !c.isNodePlacementEligible(t, reports, n.ID, nowMono) {
 			continue
 		}
 		candidates = append(candidates, n)

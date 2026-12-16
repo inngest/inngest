@@ -139,3 +139,41 @@ func TestWireErrOverloadedRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestAdminClearNodeDegradedReqCodec(t *testing.T) {
+	t.Run("round_trip", func(t *testing.T) {
+		for _, nodeID := range []string{"node-1", "us-east-1a-storage-04", ""} {
+			in := AdminClearNodeDegradedReq{NodeID: nodeID}
+			encoded := EncodeAdminClearNodeDegradedReq(in)
+			out, err := DecodeAdminClearNodeDegradedReq(encoded)
+			require.NoError(t, err)
+			require.Equal(t, in, out)
+		}
+	})
+
+	t.Run("forward_compat_trailing_bytes_ignored", func(t *testing.T) {
+		encoded := append(EncodeAdminClearNodeDegradedReq(AdminClearNodeDegradedReq{NodeID: "node-2"}), 0xde, 0xad)
+		before := CodecTrailingBytesIgnored()
+		out, err := DecodeAdminClearNodeDegradedReq(encoded)
+		require.NoError(t, err)
+		require.Equal(t, AdminClearNodeDegradedReq{NodeID: "node-2"}, out)
+		require.GreaterOrEqual(t, CodecTrailingBytesIgnored(), before+2)
+	})
+
+	t.Run("malformed_inputs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  []byte
+		}{
+			{name: "empty", raw: nil},
+			{name: "truncated_len_prefix", raw: []byte{0x04, 0x00}},
+			{name: "truncated_string_body", raw: []byte{0x06, 0x00, 0x00, 0x00, 'n', 'o', 'd'}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := DecodeAdminClearNodeDegradedReq(tc.raw)
+				require.ErrorIs(t, err, ErrInvalidMessage)
+			})
+		}
+	})
+}

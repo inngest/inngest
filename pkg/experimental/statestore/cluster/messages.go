@@ -97,6 +97,7 @@ const (
 	MsgAdminDebugTopK         uint8 = 109
 	MsgAdminDebugTenant       uint8 = 110
 	MsgAdminRemoveNode        uint8 = 111
+	MsgAdminClearNodeDegraded uint8 = 112
 
 	// Extended State Store Client RPCs (128..191) — Queue shard RPCs and
 	// extended KV RPCs (KV Range).
@@ -547,5 +548,11 @@ type AdminForceElectReq struct {
 // AdminRemoveNodeReq requests marking an empty node as removed in the routing
 // table via CmdRemoveNode.
 type AdminRemoveNodeReq struct {
+	NodeID string
+}
+
+// AdminClearNodeDegradedReq requests clearing the Degraded flag for a node
+// in the routing table (idempotent; preserves Drain and DrainBootID).
+type AdminClearNodeDegradedReq struct {
 	NodeID string
 }

@@ -327,9 +327,10 @@ type Command struct {
 	SeenNodes []string `json:"seen_nodes,omitempty"`
 
 	// CmdSetNodeDegraded fields.
-	Degraded    *bool  `json:"degraded,omitempty"`
-	Drain       *bool  `json:"drain,omitempty"`
-	DrainBootID string `json:"drain_boot_id,omitempty"`
+	Degraded                   *bool  `json:"degraded,omitempty"`
+	Drain                      *bool  `json:"drain,omitempty"`
+	DrainBootID                string `json:"drain_boot_id,omitempty"`
+	RequireReplacementCapacity bool   `json:"require_replacement_capacity,omitempty"`
 
 	// Operator override fields (CmdRemoveNode, CmdShrinkInSync, CmdElectPrimary).
 	Force         bool `json:"force,omitempty"`
@@ -2043,6 +2044,11 @@ func (t *Table) applySetNodeDegraded(cmd Command) error {
 		return fmt.Errorf("%w: node %q drain boot ID %q != current boot ID %q",
 			ErrInvalidCommand, cmd.NodeID, cmd.DrainBootID, node.BootID)
 	}
+	if cmd.Degraded != nil && *cmd.Degraded && cmd.RequireReplacementCapacity && !node.Degraded {
+		if !t.canAutoQuarantineNode(cmd.NodeID, nil) {
+			return fmt.Errorf("%w: marking node %q degraded violates pool replacement capacity", ErrInvalidCommand, cmd.NodeID)
+		}
+	}
 	if cmd.Degraded != nil {
 		node.Degraded = *cmd.Degraded
 	}
@@ -2118,6 +2124,127 @@ func (t *Table) shardAtEpoch(shardID uint32, expectedEpoch uint64) (ShardRow, er
 		return ShardRow{}, fmt.Errorf("%w: shard %d is at epoch %d, expected %d", ErrEpochMismatch, shardID, shard.Epoch, expectedEpoch)
 	}
 	return shard, nil
+}
+
+// canAutoQuarantineNode reports whether marking nodeID degraded leaves a strict
+// majority of active (non-removed, non-draining) nodes healthy globally AND
+// leaves at least max(poolActive/2+1, RF) healthy nodes in every shard-kind
+// pool served by nodeID so shards can actually be evacuated without losing RF.
+// When isHealthy is nil, every non-removed, non-draining, non-degraded peer in
+// the table is counted as healthy (deterministic FSM evaluation).
+func (t *Table) canAutoQuarantineNode(nodeID string, isHealthy func(NodeRow) bool) bool {
+	if t == nil {
+		return false
+	}
+	target, ok := t.Nodes[nodeID]
+	if !ok || target.Removed || target.Drain || target.Degraded {
+		return false
+	}
+	checkHealthy := func(n NodeRow) bool {
+		if n.ID == nodeID || n.Removed || n.Drain || n.Degraded {
+			return false
+		}
+		if isHealthy != nil {
+			return isHealthy(n)
+		}
+		return true
+	}
+
+	totalActive := 0
+	remainingHealthy := 0
+	for _, n := range t.Nodes {
+		if n.Removed || n.Drain {
+			continue
+		}
+		totalActive++
+		if checkHealthy(n) {
+			remainingHealthy++
+		}
+	}
+	if totalActive <= 1 || remainingHealthy < totalActive/2+1 {
+		return false
+	}
+
+	allKinds := [4]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV, ShardKindQueue}
+	var kindsToCheck [4]ShardKind
+	nKinds := 0
+	addKind := func(kind ShardKind) {
+		for _, existing := range kindsToCheck[:nKinds] {
+			if existing == kind {
+				return
+			}
+		}
+		kindsToCheck[nKinds] = kind
+		nKinds++
+	}
+	for _, kind := range allKinds {
+		if target.ShardKinds.Accepts(kind) && tableHasShardKind(t, kind) {
+			addKind(kind)
+		}
+	}
+	// Also include shard kinds still hosted on nodeID even if its ShardKinds
+	// mask was narrowed on restart before evacuation completed.
+	for _, s := range t.Shards {
+		if slices.Contains(s.Replicas, nodeID) {
+			addKind(s.Kind)
+		}
+	}
+	if nKinds == 0 {
+		for _, kind := range allKinds {
+			if target.ShardKinds.Accepts(kind) {
+				addKind(kind)
+			}
+		}
+	}
+	if nKinds == 0 {
+		return false
+	}
+
+	for _, kind := range kindsToCheck[:nKinds] {
+		poolActive := 0
+		poolRemainingHealthy := 0
+		for _, n := range t.Nodes {
+			if n.Removed || n.Drain || !n.ShardKinds.Accepts(kind) {
+				continue
+			}
+			poolActive++
+			if checkHealthy(n) {
+				poolRemainingHealthy++
+			}
+		}
+		minHealthy := max(poolActive/2+1, t.RF)
+		if poolActive <= 1 || poolRemainingHealthy < minHealthy {
+			return false
+		}
+	}
+	return true
+}
+
+func tableHasShardKind(t *Table, kind ShardKind) bool {
+	switch kind {
+	case ShardKindRun:
+		if len(t.RunShardIDs) > 0 {
+			return true
+		}
+	case ShardKindIdem:
+		if len(t.IdemShardIDs) > 0 {
+			return true
+		}
+	case ShardKindKV:
+		if len(t.KVShardIDs) > 0 {
+			return true
+		}
+	case ShardKindQueue:
+		if len(t.QueueShardIDs) > 0 {
+			return true
+		}
+	}
+	for _, s := range t.Shards {
+		if s.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func withoutString(in []string, target string) []string {

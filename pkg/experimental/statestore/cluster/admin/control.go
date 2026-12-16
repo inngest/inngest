@@ -161,3 +161,17 @@ func (c *Client) RemoveNode(ctx context.Context, nodeID string) (*cluster.Table,
 	defer cancel()
 	return cc.RemoveNode(callCtx, nodeID)
 }
+
+// ClearNodeDegraded clears the Degraded flag for nodeID in the routing table
+// (idempotent; preserves Drain and DrainBootID) via MsgAdminClearNodeDegraded
+// (following coordinator leader redirects over CallBulk) and returns the
+// updated routing table.
+func (c *Client) ClearNodeDegraded(ctx context.Context, nodeID string) (*cluster.Table, error) {
+	cc, err := c.controlClient()
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := withTimeout(ctx, c.timeout())
+	defer cancel()
+	return cc.ClearNodeDegraded(callCtx, nodeID)
+}

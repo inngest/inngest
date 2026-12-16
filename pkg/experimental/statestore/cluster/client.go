@@ -1525,3 +1525,27 @@ func (c *Client) RemoveNode(ctx context.Context, nodeID string) (*Table, error) 
 	}
 	return tbl, nil
 }
+
+// ClearNodeDegraded clears the Degraded flag for nodeID in the routing table
+// (idempotent; preserves Drain and DrainBootID) via MsgAdminClearNodeDegraded
+// and updates the client's cached table.
+func (c *Client) ClearNodeDegraded(ctx context.Context, nodeID string) (*Table, error) {
+	payload := EncodeAdminClearNodeDegradedReq(AdminClearNodeDegradedReq{
+		NodeID: nodeID,
+	})
+	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminClearNodeDegraded, payload, func(b []byte) (error, error) {
+		_, wErr := DecodeProposeResp(b)
+		return wErr, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tbl, err := DecodeProposeResp(respBytes)
+	if err != nil {
+		return nil, err
+	}
+	if tbl != nil {
+		c.storeTableIfNewer(tbl)
+	}
+	return tbl, nil
+}

@@ -1309,6 +1309,9 @@ func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) 
 	if n.coord == nil {
 		return nil, ErrNotLeader
 	}
+	if err := n.checkExpandAntiFlapGate(cmd); err != nil {
+		return nil, err
+	}
 	tbl, err := n.coord.Propose(ctx, cmd)
 	if err != nil && errors.Is(err, ErrNotLeader) {
 		leaderAddr := n.coord.LeaderAddr()
@@ -5544,6 +5547,10 @@ func (n *Node) handleCoordinatorRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeProposeResp(nil, err)
 			return MsgProposeResp, b, encErr
 		}
+		if err := n.checkExpandAntiFlapGate(cmd); err != nil {
+			b, encErr := EncodeProposeResp(nil, err)
+			return MsgProposeResp, b, encErr
+		}
 		tbl, err := n.coord.Propose(ctx, cmd)
 		if errors.Is(err, ErrNotLeader) {
 			err = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
@@ -5753,6 +5760,36 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		b, encErr := EncodeProposeResp(tbl, err)
 		return msgID, b, encErr
 
+	case MsgAdminClearNodeDegraded:
+		req, err := DecodeAdminClearNodeDegradedReq(payload)
+		if err != nil {
+			b, encErr := EncodeProposeResp(nil, err)
+			return msgID, b, encErr
+		}
+		if err := n.requireCoordinatorLeader(); err != nil {
+			b, encErr := EncodeProposeResp(nil, err)
+			return msgID, b, encErr
+		}
+		if curTbl := n.coord.Table(); curTbl != nil {
+			if row, ok := curTbl.Node(req.NodeID); ok && row.Removed {
+				b, encErr := EncodeProposeResp(nil, fmt.Errorf("%w: node %q is permanently removed", ErrInvalidCommand, req.NodeID))
+				return msgID, b, encErr
+			}
+		}
+		tbl, err := n.coord.Propose(ctx, Command{
+			Type:     CmdSetNodeDegraded,
+			NodeID:   req.NodeID,
+			Degraded: new(false),
+		})
+		if err == nil && n.cfg.Controller != nil {
+			n.cfg.Controller.ClearShrinkHistory(req.NodeID)
+		}
+		if errors.Is(err, ErrNotLeader) {
+			err = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+		}
+		b, encErr := EncodeProposeResp(tbl, err)
+		return msgID, b, encErr
+
 	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
 		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
 		MsgAdminDebugTopK, MsgAdminDebugTenant:
@@ -5764,6 +5801,54 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported admin msgID %d", ErrInvalidMessage, msgID)), nil
 	}
+}
+
+// checkExpandAntiFlapGate enforces the leader controller's in-memory anti-flap
+// cooldown and latency hysteresis for CmdBeginExpand and CmdExpandInSync
+// proposals after pre-checking shard/node invariants so stale, duplicate,
+// table-ineligible, or non-leader proposals fall through to Raft and return
+// their canonical errors.
+func (n *Node) checkExpandAntiFlapGate(cmd Command) error {
+	if cmd.Type != CmdBeginExpand && cmd.Type != CmdExpandInSync {
+		return nil
+	}
+	if n.coord == nil || !n.coord.IsLeader() || n.cfg.Controller == nil {
+		return nil
+	}
+	t := n.coord.Table()
+	if t == nil {
+		return nil
+	}
+	shard, ok := t.Shards[cmd.ShardID]
+	if !ok ||
+		shard.Epoch != cmd.ExpectedEpoch ||
+		shard.Term != cmd.ExpectedTerm ||
+		shard.Primary == "" ||
+		shard.Primary != cmd.ProposerNodeID ||
+		shard.PrimaryBootID == "" ||
+		shard.PrimaryBootID != cmd.ProposerBootID ||
+		!t.IsPrimaryBootCurrent(cmd.ShardID) ||
+		shard.MinCommittedTerm != shard.Term {
+		return nil
+	}
+	node, ok := t.Nodes[cmd.NodeID]
+	if !ok || node.Removed || node.Degraded || node.Drain {
+		return nil
+	}
+	if !slices.Contains(shard.Replicas, cmd.NodeID) || slices.Contains(shard.InSync, cmd.NodeID) {
+		return nil
+	}
+	if cmd.Type == CmdBeginExpand && slices.Contains(shard.Expanding, cmd.NodeID) {
+		return nil
+	}
+	if cmd.Type == CmdExpandInSync && !slices.Contains(shard.Expanding, cmd.NodeID) {
+		return nil
+	}
+	nowMono, _ := n.clockTimes()
+	if !n.cfg.Controller.CheckExpandAntiFlapGate(cmd.NodeID, cmd.ShardID, nowMono) {
+		return fmt.Errorf("%w: anti-flap cooldown or apply latency gate", ErrCircuitBreakerOpen)
+	}
+	return nil
 }
 
 func (n *Node) requireCoordinatorLeader() error {

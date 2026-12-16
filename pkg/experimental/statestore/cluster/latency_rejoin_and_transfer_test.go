@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1907,4 +1908,537 @@ func TestDegradedHandleBeginExpandSuppressesDrainAndRemovedPeers(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, int64(0), wrappedCoord.beginExpandProposals.Load(),
 		"handleBeginExpand must suppress CmdBeginExpand proposals for Removed peers")
+}
+
+// TestNonLeaderPrimaryExpandAntiFlapAndAbort verifies that expansion anti-flap
+// cooldown and latency hysteresis are enforced on the Raft leader even when the
+// shard primary runs on a different (non-leader) node forwarding proposals over
+// MsgProposeReq, and that an Expanding peer whose CmdExpandInSync is rejected
+// by the leader controller is aborted cleanly via CmdAbortExpand instead of
+// remaining wedged in Expanding.
+func TestNonLeaderPrimaryExpandAntiFlapAndAbort(t *testing.T) {
+	ctx := context.Background()
+
+	buildNonLeaderPrimaryHarness := func(t *testing.T, baseSeed uint64) (
+		clk *sim.SimClock,
+		mt *MemTransport,
+		baseCoord *MemCoordinator,
+		remoteCoord *RemoteCoordinator,
+		ctrl *Controller,
+		leaderNode *Node,
+		replicas map[string]*Replica,
+		engines map[string]*engine.Engine,
+		nodes []NodeRow,
+		sid uint32,
+		primaryID, leaderID, shrunkID string,
+		blockedBeginExpand *atomic.Int64,
+		blockedExpandInSync *atomic.Int64,
+		committedAbortExpand *atomic.Int64,
+		publishReports func(),
+	) {
+		t.Helper()
+		clk = sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		mt = NewMemTransport(clk)
+		nodes = []NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+		}
+
+		baseCoord = NewMemCoordinator(clk)
+		t.Cleanup(func() { _ = baseCoord.Close() })
+
+		tbl, err := baseCoord.Propose(ctx, Command{
+			Type:         CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+		sid = tbl.RunShardIDs[0]
+		sh := tbl.Shards[sid]
+		primaryID = sh.Primary
+		var followerIDs []string
+		for _, id := range sh.Replicas {
+			if id != primaryID {
+				followerIDs = append(followerIDs, id)
+			}
+		}
+		slices.Sort(followerIDs)
+		shrunkID = followerIDs[0]
+		leaderID = followerIDs[1]
+		leaderAddr := tbl.Nodes[leaderID].Addr
+
+		ctrl = NewController(baseCoord, ControllerConfig{
+			Clock:                         clk,
+			AntiFlapCooldown:              4 * time.Second,
+			AntiFlapHealthyLatencyUS:      10_000,
+			AntiFlapMaxShrinks:            5,
+			CorrelatedAZBrownoutThreshold: 100,
+		})
+		leaderNode = &Node{
+			coord: baseCoord,
+			clock: clk,
+			cfg: NodeConfig{
+				NodeID:     leaderID,
+				Addr:       leaderAddr,
+				Controller: ctrl,
+			},
+		}
+
+		remoteCoord, err = NewRemoteCoordinator(RemoteCoordinatorConfig{
+			Transport: mt.Client(tbl.Nodes[primaryID].Addr),
+			Seeds:     []string{leaderAddr},
+			Clock:     clk,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = remoteCoord.Close() })
+		remoteCoord.storeTableIfNewer(tbl)
+
+		// Empty non-leader controller on the primary node mirrors real voter
+		// nodes where only the Raft leader holds live shrink/cooldown state.
+		nonLeaderCtrl := NewController(remoteCoord, ControllerConfig{Clock: clk})
+
+		blockedBeginExpand = &atomic.Int64{}
+		blockedExpandInSync = &atomic.Int64{}
+		committedAbortExpand = &atomic.Int64{}
+
+		replicas = make(map[string]*Replica, len(nodes))
+		engines = make(map[string]*engine.Engine, len(nodes))
+		for idx, n := range nodes {
+			walFS := sim.NewSimFS(sim.NewRand(baseSeed + uint64(idx)))
+			walFS.SetClock(clk)
+			coldFS := sim.NewSimFS(sim.NewRand(baseSeed + 100 + uint64(idx)))
+			w, wErr := wal.Open(walFS,
+				wal.WithClock(clk),
+				wal.WithPerShardLSN(true),
+				wal.WithSegmentBytes(64<<10),
+			)
+			require.NoError(t, wErr)
+			wc := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = wc.Close() })
+
+			reclaimer := NewDeferredReclaimer()
+			eng, eErr := engine.New(
+				engine.WithClock(clk),
+				engine.WithShardID(sid),
+				engine.WithArenaBytes(4<<20),
+				engine.WithMaxOverflowBytes(32<<20),
+				engine.WithMaxRuns(1024),
+				engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+				engine.WithSharedWAL(wc),
+				engine.WithReclaimHookWithLSN(reclaimer.Hook),
+				engine.WithCommitTracking(true),
+				engine.WithStartFenced(true),
+				engine.WithKeyTTL(24*time.Hour),
+			)
+			require.NoError(t, eErr)
+			t.Cleanup(func() { _ = eng.Close() })
+
+			repCfg := ReplicaConfig{
+				ShardID:           sid,
+				Kind:              ShardKindRun,
+				NodeID:            n.ID,
+				BootID:            n.BootID,
+				SelfAddr:          n.Addr,
+				Clock:             clk,
+				Engine:            eng,
+				DeferredReclaimer: reclaimer,
+				WALCoord:          wc,
+				Transport:         mt.Client(n.Addr),
+				Coordinator:       baseCoord,
+				Controller:        ctrl,
+			}
+			if n.ID == primaryID {
+				// Shard primary is NOT the Raft leader: forward all proposals via
+				// RemoteCoordinator -> MsgProposeReq -> leaderNode.handleCoordinatorRPC.
+				repCfg.Coordinator = remoteCoord
+				repCfg.Controller = nonLeaderCtrl
+				repCfg.ProposeFunc = func(pCtx context.Context, cmd Command) (*Table, error) {
+					resTbl, pErr := remoteCoord.Propose(pCtx, cmd)
+					switch cmd.Type {
+					case CmdBeginExpand:
+						if errors.Is(pErr, ErrCircuitBreakerOpen) {
+							blockedBeginExpand.Add(1)
+						}
+					case CmdExpandInSync:
+						if errors.Is(pErr, ErrCircuitBreakerOpen) {
+							blockedExpandInSync.Add(1)
+						}
+					case CmdAbortExpand:
+						if pErr == nil {
+							committedAbortExpand.Add(1)
+						}
+					}
+					return resTbl, pErr
+				}
+			}
+
+			rep, rErr := NewReplica(repCfg)
+			require.NoError(t, rErr)
+			t.Cleanup(rep.Stop)
+
+			replicas[n.ID] = rep
+			engines[n.ID] = eng
+			if n.ID == leaderID {
+				repRef := rep
+				mt.Register(n.Addr, func(rCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+					switch msgID {
+					case MsgProposeReq, MsgReportReq, MsgGetTableReq, MsgWatchTableReq, MsgLeaderTimeoutShrinkReq:
+						return leaderNode.handleCoordinatorRPC(rCtx, msgID, payload)
+					default:
+						return repRef.HandleRPC(rCtx, msgID, payload)
+					}
+				})
+			} else {
+				mt.Register(n.Addr, rep.HandleRPC)
+			}
+		}
+
+		for _, id := range append(slices.Clone(followerIDs), primaryID) {
+			require.NoError(t, replicas[id].ApplyTable(ctx, tbl))
+		}
+		grantLease := func() {
+			sent := replicas[primaryID].OnReportSent()
+			replicas[primaryID].OnReportAck(sent, 30*time.Second, clk.NowMS())
+		}
+		grantLease()
+
+		require.Eventually(t, func() bool {
+			cur, ok := baseCoord.Table().Shard(sid)
+			return ok && cur.MinCommittedTerm == cur.Term && replicas[primaryID].IsOpen()
+		}, 3*time.Second, 5*time.Millisecond)
+		remoteCoord.storeTableIfNewer(baseCoord.Table())
+
+		publishReports = func() {
+			for _, n := range nodes {
+				_, rErr := baseCoord.Report(ctx, NodeReport{
+					NodeID: n.ID,
+					BootID: n.BootID,
+					Shards: map[uint32]ShardReport{sid: replicas[n.ID].BuildReport()},
+				})
+				require.NoError(t, rErr)
+			}
+			grantLease()
+		}
+		return
+	}
+
+	t.Run("AntiFlapCooldownAndLatencyHysteresisEnforcedByLeader", func(t *testing.T) {
+		clk, _, baseCoord, remoteCoord, ctrl, _, replicas, engines, nodes, sid, primaryID, leaderID, shrunkID,
+			blockedBeginExpand, _, _, publishReports := buildNonLeaderPrimaryHarness(t, 9700)
+
+		// Also verify that a non-leader node receiving MsgProposeReq returns
+		// *NotLeaderError rather than mistaking its empty controller state for
+		// cooldown rejection.
+		nonLeaderCoord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderID:   leaderID,
+			LeaderAddr: baseCoord.Table().Nodes[leaderID].Addr,
+		})
+		t.Cleanup(func() { _ = nonLeaderCoord.Close() })
+		nonLeaderCoord.SetLeader(false)
+		nonLeaderNode := &Node{
+			coord: nonLeaderCoord,
+			clock: clk,
+			cfg: NodeConfig{
+				NodeID:     primaryID,
+				Controller: NewController(nonLeaderCoord, ControllerConfig{Clock: clk}),
+			},
+		}
+		curSh := baseCoord.Table().Shards[sid]
+		reqBytes, err := EncodeProposeReq(Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: baseCoord.Table().Nodes[shrunkID].BootID,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		respID, respBytes, err := nonLeaderNode.handleCoordinatorRPC(ctx, MsgProposeReq, reqBytes)
+		require.NoError(t, err)
+		require.Equal(t, MsgProposeResp, respID)
+		_, decErr := DecodeProposeResp(respBytes)
+		var nle *NotLeaderError
+		require.ErrorAs(t, decErr, &nle, "non-leader handleCoordinatorRPC must return NotLeaderError, not ErrCircuitBreakerOpen")
+		require.False(t, errors.Is(decErr, ErrCircuitBreakerOpen))
+		require.Equal(t, baseCoord.Table().Nodes[leaderID].Addr, nle.LeaderAddr)
+
+		// Seed an initial write on the non-leader primary.
+		_, err = engines[primaryID].CreateRecord(ctx, makeLatencyTestCreateReq(601, "non-leader-seed"))
+		require.NoError(t, err)
+
+		// Record high follower latency on shrunkID (two samples so P99 >= 80ms),
+		// shrink it out of InSync, and record the slow shrink on the leader controller.
+		replicas[shrunkID].follower.RecordApplyLatency(clk.MonoNow(), 80_000)
+		replicas[shrunkID].follower.RecordApplyLatency(clk.MonoNow(), 80_000)
+		curSh = baseCoord.Table().Shards[sid]
+		tbl, err := baseCoord.Propose(ctx, Command{
+			Type:           CmdShrinkInSync,
+			ShardID:        sid,
+			ExpectedEpoch:  curSh.Epoch,
+			ExpectedTerm:   curSh.Term,
+			ProposerNodeID: primaryID,
+			ProposerBootID: curSh.PrimaryBootID,
+			NodeID:         shrunkID,
+		})
+		require.NoError(t, err)
+		ctrl.RecordSlowShrink(shrunkID, sid, clk.MonoNow())
+		publishReports()
+		remoteCoord.storeTableIfNewer(tbl)
+		for _, n := range nodes {
+			require.NoError(t, replicas[n.ID].ApplyTable(ctx, tbl))
+		}
+
+		// Run real catchup so the non-leader primary registers shrunkID as expanding
+		// and actively attempts CmdBeginExpand via MsgProposeReq.
+		primaryAddr := tbl.Nodes[primaryID].Addr
+		require.NoError(t, replicas[shrunkID].RunCatchup(ctx, primaryAddr, sim.NewSimFS(sim.NewRand(9791))))
+
+		// Phase 1: Inside AntiFlapCooldown (0s..3s < 4s).
+		// Leader must reject CmdBeginExpand with ErrCircuitBreakerOpen and keep
+		// shrunkID out of both Expanding and InSync.
+		for range 6 {
+			clk.Advance(500 * time.Millisecond)
+			publishReports()
+			curTbl := baseCoord.Table()
+			remoteCoord.storeTableIfNewer(curTbl)
+			for _, n := range nodes {
+				_ = replicas[n.ID].ApplyTable(ctx, curTbl)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		require.GreaterOrEqual(t, blockedBeginExpand.Load(), int64(1),
+			"non-leader primary CmdBeginExpand must reach leader and be rejected with ErrCircuitBreakerOpen during cooldown")
+		shDuringCooldown := baseCoord.Table().Shards[sid]
+		require.NotContains(t, shDuringCooldown.Expanding, shrunkID,
+			"shrunk follower must stay out of Expanding during AntiFlapCooldown")
+		require.NotContains(t, shDuringCooldown.InSync, shrunkID,
+			"shrunk follower must stay out of InSync during AntiFlapCooldown")
+
+		// Phase 2: Past AntiFlapCooldown (5s > 4s), but STILL inside 10s latency
+		// window so shrunkID reports LocalApplyP99US >= AntiFlapHealthyLatencyUS (10ms).
+		blockedBeforeHysteresis := blockedBeginExpand.Load()
+		clk.Advance(2 * time.Second) // total elapsed: 5s
+		publishReports()
+		require.GreaterOrEqual(t, replicas[shrunkID].BuildReport().LocalApplyP99US, uint64(80_000))
+		require.False(t, ctrl.CanExpandInSync(shrunkID, sid, clk.MonoNow()))
+		for range 4 {
+			clk.Advance(500 * time.Millisecond)
+			publishReports()
+			curTbl := baseCoord.Table()
+			remoteCoord.storeTableIfNewer(curTbl)
+			for _, n := range nodes {
+				_ = replicas[n.ID].ApplyTable(ctx, curTbl)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		require.Greater(t, blockedBeginExpand.Load(), blockedBeforeHysteresis,
+			"leader must continue rejecting CmdBeginExpand while LocalApplyP99US >= AntiFlapHealthyLatencyUS")
+		require.Empty(t, replicas[primaryID].LastProposalErr(),
+			"expected anti-flap cooldown/hysteresis gate must not pollute LastProposalErr or spam WARN logs")
+		shDuringHighLat := baseCoord.Table().Shards[sid]
+		require.NotContains(t, shDuringHighLat.Expanding, shrunkID,
+			"shrunk follower must stay out of Expanding while high latency persists")
+		require.NotContains(t, shDuringHighLat.InSync, shrunkID,
+			"shrunk follower must stay out of InSync while high latency persists")
+
+		// Phase 3: Advance past the latency window so shrunkID reports healthy
+		// latency (< 10ms). Non-leader primary must expand shrunkID through
+		// CmdBeginExpand -> CmdExpandInSync back into full InSync.
+		clk.Advance(defaultLatencyWindowDuration)
+		publishReports()
+		require.Less(t, replicas[shrunkID].BuildReport().LocalApplyP99US, uint64(10_000))
+		require.True(t, ctrl.CanExpandInSync(shrunkID, sid, clk.MonoNow()))
+
+		rejoined := false
+		for range 40 {
+			clk.Advance(250 * time.Millisecond)
+			publishReports()
+			curTbl := baseCoord.Table()
+			remoteCoord.storeTableIfNewer(curTbl)
+			for _, n := range nodes {
+				_ = replicas[n.ID].ApplyTable(ctx, curTbl)
+			}
+			if curSh, ok := curTbl.Shard(sid); ok &&
+				len(curSh.InSync) == 3 &&
+				slices.Contains(curSh.InSync, shrunkID) &&
+				len(curSh.Expanding) == 0 {
+				rejoined = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		require.True(t, rejoined,
+			"follower must complete CmdBeginExpand -> CmdExpandInSync back to full InSync once cooldown and latency hysteresis clear")
+	})
+
+	t.Run("ExpandingPeerAbortedWhenLeaderRejectsExpandInSync", func(t *testing.T) {
+		clk, _, baseCoord, remoteCoord, ctrl, _, replicas, engines, nodes, sid, primaryID, _, shrunkID,
+			_, blockedExpandInSync, committedAbortExpand, publishReports := buildNonLeaderPrimaryHarness(t, 9800)
+
+		// Seed a write, shrink shrunkID, and put it directly into Expanding (healthy).
+		_, err := engines[primaryID].CreateRecord(ctx, makeLatencyTestCreateReq(602, "abort-expand-seed"))
+		require.NoError(t, err)
+
+		curSh := baseCoord.Table().Shards[sid]
+		tbl, err := baseCoord.Propose(ctx, Command{
+			Type:           CmdShrinkInSync,
+			ShardID:        sid,
+			ExpectedEpoch:  curSh.Epoch,
+			ExpectedTerm:   curSh.Term,
+			ProposerNodeID: primaryID,
+			ProposerBootID: curSh.PrimaryBootID,
+			NodeID:         shrunkID,
+		})
+		require.NoError(t, err)
+		curSh = tbl.Shards[sid]
+		shrunkBoot := tbl.Nodes[shrunkID].BootID
+		tbl, err = baseCoord.Propose(ctx, Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: shrunkBoot,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		require.Contains(t, tbl.Shards[sid].Expanding, shrunkID)
+
+		// Now spike latency and activate cooldown on the leader controller while
+		// shrunkID is in Expanding and NOT Degraded/Drain/Removed in the table.
+		replicas[shrunkID].follower.RecordApplyLatency(clk.MonoNow(), 85_000)
+		replicas[shrunkID].follower.RecordApplyLatency(clk.MonoNow(), 85_000)
+		ctrl.RecordSlowShrink(shrunkID, sid, clk.MonoNow())
+		publishReports()
+		require.False(t, ctrl.CanExpandInSync(shrunkID, sid, clk.MonoNow()))
+		require.False(t, tbl.Nodes[shrunkID].Degraded)
+		require.False(t, tbl.Nodes[shrunkID].Drain)
+		require.False(t, tbl.Nodes[shrunkID].Removed)
+
+		remoteCoord.storeTableIfNewer(tbl)
+		for _, n := range nodes {
+			require.NoError(t, replicas[n.ID].ApplyTable(ctx, tbl))
+		}
+
+		// Trigger handleExpandingReady on the non-leader primary: CmdExpandInSync
+		// is rejected by the leader with ErrCircuitBreakerOpen, and the primary
+		// must abort Expanding via CmdAbortExpand instead of leaving shrunkID wedged.
+		replicas[primaryID].handleExpandingReady(tbl.Shards[sid].Term, shrunkID, shrunkBoot)
+
+		require.Eventually(t, func() bool {
+			sh := baseCoord.Table().Shards[sid]
+			return blockedExpandInSync.Load() >= 1 &&
+				committedAbortExpand.Load() >= 1 &&
+				!slices.Contains(sh.Expanding, shrunkID) &&
+				!slices.Contains(sh.InSync, shrunkID)
+		}, 3*time.Second, 5*time.Millisecond,
+			"non-leader primary must abort Expanding via CmdAbortExpand when leader rejects CmdExpandInSync")
+
+		// Apply aborted table and verify primary writes commit cleanly without
+		// waiting on the aborted peer.
+		abortedTbl := baseCoord.Table()
+		remoteCoord.storeTableIfNewer(abortedTbl)
+		for _, n := range nodes {
+			require.NoError(t, replicas[n.ID].ApplyTable(ctx, abortedTbl))
+		}
+		_, err = engines[primaryID].CreateRecord(ctx, makeLatencyTestCreateReq(603, "post-abort-write"))
+		require.NoError(t, err)
+	})
+
+	t.Run("LeaderGatePreservesCanonicalErrorsAndGraceWindow", func(t *testing.T) {
+		clk, _, baseCoord, _, ctrl, leaderNode, _, _, _, sid, primaryID, _, shrunkID,
+			_, _, _, _ := buildNonLeaderPrimaryHarness(t, 9900)
+
+		// Put shrunkID under active cooldown while ALREADY in InSync: retrying
+		// CmdBeginExpand / CmdExpandInSync must fall through to Raft and return
+		// ErrAlreadyExists (not ErrCircuitBreakerOpen).
+		ctrl.RecordSlowShrink(shrunkID, sid, clk.MonoNow())
+		curSh := baseCoord.Table().Shards[sid]
+		shrunkBoot := baseCoord.Table().Nodes[shrunkID].BootID
+		dupReq, err := EncodeProposeReq(Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: shrunkBoot,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		_, respBytes, err := leaderNode.handleCoordinatorRPC(ctx, MsgProposeReq, dupReq)
+		require.NoError(t, err)
+		_, decErr := DecodeProposeResp(respBytes)
+		require.ErrorIs(t, decErr, ErrAlreadyExists, "duplicate CmdBeginExpand for InSync peer must return ErrAlreadyExists, not ErrCircuitBreakerOpen")
+
+		// Stale epoch must return ErrEpochMismatch, not ErrCircuitBreakerOpen.
+		staleReq, err := EncodeProposeReq(Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch - 1,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: shrunkBoot,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		_, respBytes, err = leaderNode.handleCoordinatorRPC(ctx, MsgProposeReq, staleReq)
+		require.NoError(t, err)
+		_, decErr = DecodeProposeResp(respBytes)
+		require.ErrorIs(t, decErr, ErrEpochMismatch)
+
+		// During leadership grace window (e.g. immediately after Raft election
+		// with empty/incomplete reports), a healthy Expanding peer's
+		// CmdExpandInSync must NOT be spuriously rejected with ErrCircuitBreakerOpen.
+		tbl, err := baseCoord.Propose(ctx, Command{
+			Type:           CmdShrinkInSync,
+			ShardID:        sid,
+			ExpectedEpoch:  curSh.Epoch,
+			ExpectedTerm:   curSh.Term,
+			ProposerNodeID: primaryID,
+			ProposerBootID: curSh.PrimaryBootID,
+			NodeID:         shrunkID,
+		})
+		require.NoError(t, err)
+		curSh = tbl.Shards[sid]
+		tbl, err = baseCoord.Propose(ctx, Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: shrunkBoot,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		curSh = tbl.Shards[sid]
+		// Reset leadership grace window on coordinator so nowMono < LeaderGraceUntil.
+		baseCoord.SetLeader(false)
+		baseCoord.SetLeader(true)
+		require.Less(t, clk.MonoNow(), baseCoord.LeaderGraceUntil())
+		expandReq, err := EncodeProposeReq(Command{
+			Type:            CmdExpandInSync,
+			ShardID:         sid,
+			ExpectedEpoch:   curSh.Epoch,
+			ExpectedTerm:    curSh.Term,
+			ProposerNodeID:  primaryID,
+			ProposerBootID:  curSh.PrimaryBootID,
+			CandidateBootID: shrunkBoot,
+			NodeID:          shrunkID,
+		})
+		require.NoError(t, err)
+		_, respBytes, err = leaderNode.handleCoordinatorRPC(ctx, MsgProposeReq, expandReq)
+		require.NoError(t, err)
+		expandedTbl, decErr := DecodeProposeResp(respBytes)
+		require.NoError(t, decErr, "CmdExpandInSync during leadership grace window must not be spuriously rejected")
+		require.Contains(t, expandedTbl.Shards[sid].InSync, shrunkID)
+	})
 }

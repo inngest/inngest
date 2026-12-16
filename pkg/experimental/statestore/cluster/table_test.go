@@ -796,3 +796,252 @@ func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
 	require.ErrorContains(t, err, "does not accept")
 }
+
+func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
+	tbl, err := cluster.NewTable().Apply(cluster.Command{
+		Type:         cluster.CmdInit,
+		Nodes:        threeAZNodes()[:3],
+		RF:           3,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	// n1: operator drain (Drain=true, DrainBootID="") + Degraded=true.
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   "n1",
+		Degraded: new(true),
+		Drain:    new(true),
+	})
+	require.NoError(t, err)
+
+	// n2: boot-scoped drain (Drain=true, DrainBootID="boot-2") + Degraded=true.
+	n2Boot := tbl.Nodes["n2"].BootID
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:        cluster.CmdSetNodeDegraded,
+		NodeID:      "n2",
+		Degraded:    new(true),
+		Drain:       new(true),
+		DrainBootID: n2Boot,
+	})
+	require.NoError(t, err)
+
+	// Clearing Degraded on n1 must preserve operator Drain=true and DrainBootID=""
+	// and be idempotent on repeated application.
+	for range 2 {
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:     cluster.CmdSetNodeDegraded,
+			NodeID:   "n1",
+			Degraded: new(false),
+		})
+		require.NoError(t, err)
+		n1, ok := tbl.Node("n1")
+		require.True(t, ok)
+		require.False(t, n1.Degraded)
+		require.True(t, n1.Drain)
+		require.Empty(t, n1.DrainBootID)
+	}
+
+	// Clearing Degraded on n2 must preserve boot-scoped Drain=true and DrainBootID
+	// and be idempotent on repeated application.
+	for range 2 {
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:     cluster.CmdSetNodeDegraded,
+			NodeID:   "n2",
+			Degraded: new(false),
+		})
+		require.NoError(t, err)
+		n2, ok := tbl.Node("n2")
+		require.True(t, ok)
+		require.False(t, n2.Degraded)
+		require.True(t, n2.Drain)
+		require.Equal(t, n2Boot, n2.DrainBootID)
+	}
+
+	// Clearing Degraded on an already-healthy node n3 is a clean no-op.
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   "n3",
+		Degraded: new(false),
+	})
+	require.NoError(t, err)
+	n3, ok := tbl.Node("n3")
+	require.True(t, ok)
+	require.False(t, n3.Degraded)
+	require.False(t, n3.Drain)
+	require.Empty(t, n3.DrainBootID)
+}
+
+func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
+	t.Run("3-node RF=3 rejects auto-quarantine but allows manual operator degrade", func(t *testing.T) {
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        threeAZNodes()[:3],
+			RF:           3,
+			NumRunShards: 2,
+		})
+		require.NoError(t, err)
+
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.False(t, tbl.Nodes["n1"].Degraded)
+
+		// Manual operator degrade (RequireReplacementCapacity: false) remains allowed.
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:     cluster.CmdSetNodeDegraded,
+			NodeID:   "n1",
+			Degraded: new(true),
+		})
+		require.NoError(t, err)
+		require.True(t, tbl.Nodes["n1"].Degraded)
+	})
+
+	t.Run("4-node RF=3 accepts first auto-quarantine and rejects second deterministically", func(t *testing.T) {
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        threeAZNodes()[:4],
+			RF:           3,
+			NumRunShards: 4,
+		})
+		require.NoError(t, err)
+
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.NoError(t, err)
+		require.True(t, tbl.Nodes["n1"].Degraded)
+
+		// Re-applying to an already-degraded node is idempotent.
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.NoError(t, err)
+		require.True(t, tbl.Nodes["n1"].Degraded)
+
+		// Second node in 4-node RF=3 cluster would leave 2 < max(3, 3) healthy nodes.
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n2",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.False(t, tbl.Nodes["n2"].Degraded)
+	})
+
+	t.Run("mixed pool 5 run-only and 3 KV-only at RF=3 enforces per-pool RF capacity", func(t *testing.T) {
+		runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
+		kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+		nodes := []cluster.NodeRow{
+			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
+			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
+			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
+			{ID: "r4", Addr: "r4:9001", AZ: "az-a", BootID: "br4", Voter: true, ShardKinds: runOnly},
+			{ID: "r5", Addr: "r5:9001", AZ: "az-b", BootID: "br5", Voter: true, ShardKinds: runOnly},
+			{ID: "k1", Addr: "k1:9001", AZ: "az-a", BootID: "bk1", Voter: true, ShardKinds: kvOnly},
+			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
+			{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
+		}
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        nodes,
+			RF:           3,
+			NumRunShards: 4,
+			NumKVShards:  3,
+		})
+		require.NoError(t, err)
+
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "k1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+
+		// Run pool (5 nodes, RF=3) allows 2 auto-quarantines (leaving 3/5) and rejects the 3rd.
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "r1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.NoError(t, err)
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "r2",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.NoError(t, err)
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "r3",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	})
+
+	t.Run("draining peer reduces eligible pool capacity below RF", func(t *testing.T) {
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        threeAZNodes()[:4],
+			RF:           3,
+			NumRunShards: 2,
+		})
+		require.NoError(t, err)
+
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:   cluster.CmdSetNodeDegraded,
+			NodeID: "n4",
+			Drain:  new(true),
+		})
+		require.NoError(t, err)
+
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	})
+
+	t.Run("3-node RF=2 allows 1 auto-quarantine and rejects 2nd", func(t *testing.T) {
+		tbl, err := cluster.NewTable().Apply(cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        threeAZNodes()[:3],
+			RF:           2,
+			NumRunShards: 2,
+		})
+		require.NoError(t, err)
+
+		tbl, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n1",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.NoError(t, err)
+
+		_, err = tbl.Apply(cluster.Command{
+			Type:                       cluster.CmdSetNodeDegraded,
+			NodeID:                     "n2",
+			Degraded:                   new(true),
+			RequireReplacementCapacity: true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	})
+}

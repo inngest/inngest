@@ -1153,8 +1153,11 @@ func (r *Replica) LastProposalErr() string {
 }
 
 func (r *Replica) recordProposalResult(ctx context.Context, action, peerID string, err error) {
+	expandGateBlocked := (action == "begin_expand" || action == "expand_in_sync") && errors.Is(err, ErrCircuitBreakerOpen)
 	result := "ok"
-	if err != nil {
+	if expandGateBlocked {
+		result = "blocked"
+	} else if err != nil {
 		result = "err"
 	}
 	if ctx == nil {
@@ -1183,7 +1186,7 @@ func (r *Replica) recordProposalResult(ctx context.Context, action, peerID strin
 		}
 		return
 	}
-	if r.stopCtx.Err() != nil || errors.Is(err, ErrAlreadyExists) {
+	if r.stopCtx.Err() != nil || errors.Is(err, ErrAlreadyExists) || expandGateBlocked {
 		return
 	}
 	if shouldLog, consec, suppressed := r.proposalWarn.Fail(r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err); shouldLog {
@@ -4636,9 +4639,9 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, peerB
 		}
 		if !canExpand {
 			// a member in Expanding counts toward commit.  a node that the
-			// controller can never let into InSync leaves Expanding, or
+			// controller will not let into InSync leaves Expanding, or
 			// every write waits on it.
-			r.abortIneligibleExpand(rep, expectedTerm, peerID, peerBootID)
+			r.abortIneligibleExpand(rep, expectedTerm, peerID, peerBootID, true)
 			return
 		}
 		ctx, cancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
@@ -4662,17 +4665,18 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, peerB
 			r.adoptCommittedPrimaryTable(rep, expectedTerm, r.currentTableForPropose())
 			return
 		}
-		if errors.Is(err, ErrInvalidCommand) {
+		if errors.Is(err, ErrInvalidCommand) || errors.Is(err, ErrCircuitBreakerOpen) {
 			sim.BuggifyYield("replica.expand.before_abort")
-			r.abortIneligibleExpand(rep, expectedTerm, peerID, peerBootID)
+			r.abortIneligibleExpand(rep, expectedTerm, peerID, peerBootID, errors.Is(err, ErrCircuitBreakerOpen))
 		}
 	}()
 }
 
 // abortIneligibleExpand proposes CmdAbortExpand for peerID when the table
-// shows that the node can not join InSync.  the node is gone, removed,
-// degraded or draining, or it runs under a new boot.
-func (r *Replica) abortIneligibleExpand(rep *Replicator, expectedTerm uint64, peerID, peerBootID string) {
+// shows that the node can not join InSync (gone, removed, degraded, draining,
+// or rebooted), or when forceAbort is true because the leader controller
+// rejected expansion (e.g. anti-flap cooldown or latency hysteresis).
+func (r *Replica) abortIneligibleExpand(rep *Replicator, expectedTerm uint64, peerID, peerBootID string, forceAbort bool) {
 	curTbl := r.currentTableForPropose()
 	if curTbl == nil {
 		return
@@ -4681,9 +4685,11 @@ func (r *Replica) abortIneligibleExpand(rep *Replicator, expectedTerm uint64, pe
 	if !has || curShard.Term != expectedTerm || curShard.Primary != r.nodeID || !slices.Contains(curShard.Expanding, peerID) {
 		return
 	}
-	node, nodeOK := curTbl.Node(peerID)
-	if nodeOK && !node.Removed && !node.Degraded && !node.Drain && (node.BootID == "" || node.BootID == peerBootID) {
-		return
+	if !forceAbort {
+		node, nodeOK := curTbl.Node(peerID)
+		if nodeOK && !node.Removed && !node.Degraded && !node.Drain && (node.BootID == "" || node.BootID == peerBootID) {
+			return
+		}
 	}
 	abortCtx, abortCancel := withClockTimeout(r.stopCtx, r.cfg.Clock, 2*time.Second)
 	abortedTbl, abortErr := r.propose(abortCtx, Command{

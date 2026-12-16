@@ -31,6 +31,7 @@ func adminCommand() *cli.Command {
 			adminForceElectCommand(),
 			adminAddEpochCommand(),
 			adminRemoveNodeCommand(),
+			adminClearDegradedCommand(),
 		},
 	}
 }
@@ -397,6 +398,51 @@ func adminRemoveNodeCommand() *cli.Command {
 				}
 				_, err := fmt.Fprintf(w, "node:           %s\nremoved:        %s\ntable version:  %d\n",
 					req.nodeID, boolYesNo(removed), version)
+				return err
+			},
+		),
+	}
+}
+
+func adminClearDegradedCommand() *cli.Command {
+	type clearDegradedReq struct {
+		nodeID string
+	}
+	return &cli.Command{
+		Name:  "clear-degraded",
+		Usage: "Clear the degraded flag on a cluster node.",
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:  "node",
+				Usage: "Node ID whose degraded flag should be cleared (required).",
+			},
+		},
+		Action: adminControlAction(
+			func(cmd *cli.Command) (clearDegradedReq, error) {
+				nodeID, err := requireStringFlag(cmd, "node")
+				if err != nil {
+					return clearDegradedReq{}, err
+				}
+				return clearDegradedReq{nodeID: nodeID}, nil
+			},
+			func(ctx context.Context, cl *admin.Client, req clearDegradedReq) (*cluster.Table, error) {
+				return cl.ClearNodeDegraded(ctx, req.nodeID)
+			},
+			func(w io.Writer, tbl *cluster.Table, req clearDegradedReq) error {
+				var (
+					degraded bool
+					drain    bool
+					version  uint64
+				)
+				if tbl != nil {
+					version = tbl.Version
+					if row, ok := tbl.Node(req.nodeID); ok {
+						degraded = row.Degraded
+						drain = row.Drain
+					}
+				}
+				_, err := fmt.Fprintf(w, "node:           %s\ndegraded:       %s\ndrain:          %s\ntable version:  %d\n",
+					req.nodeID, boolYesNo(degraded), boolYesNo(drain), version)
 				return err
 			},
 		),

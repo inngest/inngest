@@ -194,6 +194,18 @@ func TestAdminControlCLIFlagValidation(t *testing.T) {
 			wantSub:   "--node is required",
 			wantCode2: true,
 		},
+		{
+			name:      "clear-degraded missing node",
+			args:      []string{"--node-addr", addr, "admin", "clear-degraded"},
+			wantSub:   "--node is required",
+			wantCode2: true,
+		},
+		{
+			name:      "clear-degraded missing target",
+			args:      []string{"admin", "clear-degraded", "--node", "n1"},
+			wantSub:   "--node-addr or --seeds is required",
+			wantCode2: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -338,6 +350,39 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	nRow, ok := tbl.Node(follower.NodeID())
 	require.True(t, ok)
 	require.False(t, nRow.Drain)
+
+	// 1b. admin clear-degraded (human-readable & --json, preserves Drain, idempotent)
+	_, propErr := leader.Coordinator().Propose(context.Background(), cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   follower.NodeID(),
+		Degraded: new(true),
+		Drain:    new(true),
+	})
+	require.NoError(t, propErr)
+
+	out, code, err = runStatestoreCLI(t, baseArgs("admin", "clear-degraded", "--node", follower.NodeID())...)
+	require.NoError(t, err, "out=%s", out)
+	require.Zero(t, code)
+	require.Contains(t, out, "node:           "+follower.NodeID())
+	require.Contains(t, out, "degraded:       no")
+	require.Contains(t, out, "drain:          yes")
+	require.Contains(t, out, "table version:")
+
+	// Calling clear-degraded again with --json is idempotent and preserves drain.
+	out, code, err = runStatestoreCLI(t, baseArgs("--json", "admin", "clear-degraded", "--node", follower.NodeID())...)
+	require.NoError(t, err, "out=%s", out)
+	require.Zero(t, code)
+	tbl = cluster.Table{}
+	require.NoError(t, json.Unmarshal([]byte(out), &tbl))
+	nRow, ok = tbl.Node(follower.NodeID())
+	require.True(t, ok)
+	require.False(t, nRow.Degraded)
+	require.True(t, nRow.Drain)
+
+	// Clear the temporary drain before continuing to transfer-primary tests.
+	out, code, err = runStatestoreCLI(t, baseArgs("admin", "drain", "--node", follower.NodeID(), "--clear")...)
+	require.NoError(t, err, "out=%s", out)
+	require.Zero(t, code)
 
 	// 2. admin transfer-primary (human-readable, then back with --json)
 	runShardID := tbl.RunShardIDs[0]
@@ -594,4 +639,156 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	nRow, ok = tbl.Node(follower.NodeID())
 	require.True(t, ok)
 	require.False(t, nRow.Drain)
+}
+
+// TestAdminClearDegradedRecoversStuckThreeNodeRF3Cluster verifies that an
+// already-degraded 3-node RF=3 cluster (with a shard stuck at 2/3 InSync and
+// the degraded node not ready) recovers back to 3/3 InSync and ready after
+// running `inngest statestore admin clear-degraded --node <id>`.
+func TestAdminClearDegradedRecoversStuckThreeNodeRF3Cluster(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	const token = "cli-rf3-recover-token"
+
+	nodeIDs := []string{"rf3-n1", "rf3-n2", "rf3-n3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+	rpcAddrs := make([]string, len(nodeIDs))
+	raftAddrs := make([]string, len(nodeIDs))
+	peers := make([]clusterfx.PeerConfig, len(nodeIDs))
+	for i, id := range nodeIDs {
+		rpcAddrs[i] = reserveLocalTCPAddr(t)
+		raftAddrs[i] = reserveLocalTCPAddr(t)
+		peers[i] = clusterfx.PeerConfig{
+			ID:       id,
+			RaftAddr: raftAddrs[i],
+			Addr:     rpcAddrs[i],
+			AZ:       azs[i],
+			Voter:    true,
+		}
+	}
+
+	stores := make([]*clusterfx.Store, len(nodeIDs))
+	for i, id := range nodeIDs {
+		s, err := clusterfx.New(clusterfx.Config{
+			NodeID:            id,
+			AZ:                azs[i],
+			BindAddr:          rpcAddrs[i],
+			AdvertiseAddr:     rpcAddrs[i],
+			RaftAddr:          raftAddrs[i],
+			HTTPAddr:          "",
+			DataDir:           t.TempDir(),
+			Peers:             peers,
+			ShardCount:        1,
+			IdemShardCount:    1,
+			ReplicationFactor: 3,
+			BootstrapExpect:   len(nodeIDs),
+			KeyTTL:            24 * time.Hour,
+			Security:          clusterfx.SecurityConfig{AuthToken: token},
+			Observability:     clusterfx.ObservabilityConfig{Metrics: clusterfx.MetricsNone},
+			Admission:         clusterfx.AdmissionConfig{DisableDiskAdmission: true},
+			Tuning: clusterfx.TuningConfig{
+				KVUseMemEngine: true,
+				ReportInterval: 50 * time.Millisecond,
+				StepInterval:   100 * time.Millisecond,
+				DrainTimeout:   2 * time.Second,
+				EngineOpts:     smallEngineOptsForCLI(),
+				TuneRaft:       fastRaftForCLI,
+			},
+			Logger: logger.VoidLogger(),
+		})
+		require.NoError(t, err)
+		stores[i] = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		for _, s := range stores {
+			s.CutDrain()
+		}
+		for _, s := range stores {
+			_ = s.Stop(stopCtx)
+		}
+	})
+	for _, s := range stores {
+		require.NoError(t, s.Start(ctx))
+	}
+	for _, s := range stores {
+		require.NoError(t, s.WaitReady(ctx), "store %s did not become ready", s.NodeID())
+	}
+
+	var leader *clusterfx.Store
+	storesByID := make(map[string]*clusterfx.Store, len(stores))
+	for _, s := range stores {
+		storesByID[s.NodeID()] = s
+		if s.RaftCoordinator().IsLeader() {
+			leader = s
+		}
+	}
+	require.NotNil(t, leader)
+
+	tbl := leader.Coordinator().Table()
+	runShardID := tbl.RunShardIDs[0]
+	sr, ok := tbl.Shard(runShardID)
+	require.True(t, ok)
+	require.Len(t, sr.InSync, 3)
+
+	// Pick a non-primary replica, shrink it out of InSync, and mark it Degraded=true
+	// (simulating an existing 3-node RF=3 cluster already stuck in quarantine).
+	var victimID string
+	for _, id := range sr.InSync {
+		if id != sr.Primary {
+			victimID = id
+			break
+		}
+	}
+	require.NotEmpty(t, victimID)
+	victimStore := storesByID[victimID]
+
+	_, err := leader.Coordinator().Propose(ctx, cluster.Command{
+		Type:     cluster.CmdSetNodeDegraded,
+		NodeID:   victimID,
+		Degraded: new(true),
+	})
+	require.NoError(t, err)
+
+	sr, _ = leader.Coordinator().Table().Shard(runShardID)
+	_, err = leader.Coordinator().Propose(ctx, cluster.Command{
+		Type:           cluster.CmdShrinkInSync,
+		ShardID:        runShardID,
+		ExpectedEpoch:  sr.Epoch,
+		ExpectedTerm:   sr.Term,
+		ProposerNodeID: sr.Primary,
+		ProposerBootID: sr.PrimaryBootID,
+		NodeID:         victimID,
+	})
+	require.NoError(t, err)
+
+	// Confirm the shard stays stuck at 2/3 InSync and victim is not ready while Degraded.
+	require.Never(t, func() bool {
+		cur, ok := leader.Coordinator().Table().Shard(runShardID)
+		return ok && slices.Contains(cur.InSync, victimID)
+	}, 600*time.Millisecond, 50*time.Millisecond, "degraded peer must not rejoin InSync while Degraded=true")
+	require.NotEqual(t, "ready", victimStore.ReadyStatus().Status)
+
+	// Clear Degraded via the CLI targeting a non-leader follower address.
+	out, code, err := runStatestoreCLI(t,
+		"--node-addr", victimStore.AdvertiseAddr(),
+		"--auth-token", token,
+		"admin", "clear-degraded", "--node", victimID,
+	)
+	require.NoError(t, err, "out=%s", out)
+	require.Zero(t, code)
+	require.Contains(t, out, "node:           "+victimID)
+	require.Contains(t, out, "degraded:       no")
+
+	// The 3-node RF=3 cluster automatically catches up and returns to 3/3 InSync and ready.
+	require.Eventually(t, func() bool {
+		cur, ok := leader.Coordinator().Table().Shard(runShardID)
+		if !ok || len(cur.InSync) != 3 || !slices.Contains(cur.InSync, victimID) || len(cur.Expanding) != 0 {
+			return false
+		}
+		return victimStore.ReadyStatus().Status == "ready"
+	}, 15*time.Second, 50*time.Millisecond, "cleared 3-node RF=3 peer must recover to 3/3 InSync and ready")
 }
