@@ -282,11 +282,113 @@ func TestStoreValidatesBeforeRedis(t *testing.T) {
 
 func TestRedisKeyAllocs(t *testing.T) {
 	s := &Store{prefix: "kv:"}
-	key := testKey()
-	require.Equal(t, "kv:"+key.String(), s.redisKey(key))
-	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() {
-		_ = s.redisKey(key)
-	}))
+	flat := testKey()
+	require.Equal(t, "kv:"+flat.String(), s.redisKey(flat))
+	require.Equal(t, "kv:"+flat.String()+listSuffix, s.listKey(flat))
+
+	dir := kv.Key{
+		Tenant:    flat.Tenant,
+		Namespace: "ns",
+		Directory: "foo",
+		Key:       "list",
+	}
+	wantDir := "kv:" + flat.Tenant.String() + "/ns#foo/list"
+	require.Equal(t, wantDir, s.redisKey(dir))
+	require.Equal(t, wantDir+listSuffix, s.listKey(dir))
+
+	maxKey := kv.Key{
+		Tenant:    flat.Tenant,
+		Namespace: strings.Repeat("n", kv.MaxNamespaceLen),
+		Directory: strings.Repeat("d", kv.MaxDirectoryLen),
+		Key:       strings.Repeat("k", kv.MaxKeyLen),
+	}
+	require.NoError(t, maxKey.Validate())
+	require.Len(t, s.redisKey(maxKey), len(s.prefix)+kv.MaxTextLen)
+	require.Len(t, s.listKey(maxKey), len(s.prefix)+kv.MaxTextLen+len(listSuffix))
+
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{name: "flat_value", fn: func() { _ = s.redisKey(flat) }},
+		{name: "flat_list", fn: func() { _ = s.listKey(flat) }},
+		{name: "dir_value", fn: func() { _ = s.redisKey(dir) }},
+		{name: "dir_list", fn: func() { _ = s.listKey(dir) }},
+		{name: "max_dir_value", fn: func() { _ = s.redisKey(maxKey) }},
+		{name: "max_dir_list", fn: func() { _ = s.listKey(maxKey) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, 1.0, testing.AllocsPerRun(100, tc.fn))
+		})
+	}
+}
+
+func TestStoreDirectoryColonsAndMaxLength(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, "{kv}:")
+	tenant := domain.NewTenant(uuid.New(), uuid.New())
+
+	cases := []struct {
+		name string
+		key  kv.Key
+	}{
+		{
+			name: "colons_in_directory_and_key",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: "ns_1",
+				Directory: "acct:env:dir-1",
+				Key:       "item:sub:key-2",
+			},
+		},
+		{
+			name: "colons_with_list_key_name",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: "ns_1",
+				Directory: "foo:bar",
+				Key:       "list",
+			},
+		},
+		{
+			name: "max_len_directory_and_key",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: strings.Repeat("n", kv.MaxNamespaceLen),
+				Directory: "d:" + strings.Repeat("a", kv.MaxDirectoryLen-2),
+				Key:       "k:" + strings.Repeat("b", kv.MaxKeyLen-2),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.key.Validate())
+			val := json.RawMessage(`{"ok":true}`)
+			exp1 := time.Now().Add(time.Minute).UTC().Truncate(time.Millisecond)
+			exp2 := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
+
+			set, err := s.Set(ctx, kv.Entry{Key: tc.key, Value: val}, kv.WithExpiresAt(exp1))
+			require.NoError(t, err)
+			require.Equal(t, exp1, set.ExpiresAt)
+
+			got, err := s.Get(ctx, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, val, got.Value)
+			require.Equal(t, set.Version, got.Version)
+			require.Equal(t, exp1, got.ExpiresAt)
+
+			require.NoError(t, s.Extend(ctx, tc.key, exp2))
+			got, err = s.Get(ctx, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, set.Version, got.Version)
+			require.Equal(t, exp2, got.ExpiresAt)
+
+			require.NoError(t, s.Delete(ctx, tc.key, kv.WithExpected(set.Version)))
+			_, err = s.Get(ctx, tc.key)
+			require.ErrorIs(t, err, kv.ErrNotFound)
+		})
+	}
 }
 
 func BenchmarkStoreGet(b *testing.B) {

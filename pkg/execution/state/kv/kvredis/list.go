@@ -19,7 +19,8 @@ import (
 // contain '#', so it never equals a metadata field.
 const (
 	// listSuffix ends the redis key of every list.  a kv key part cannot
-	// contain '/', so a list never shares a redis key with a value.
+	// contain '/' or '#', and directory keys separate namespace and directory
+	// with '#', so a list never shares a redis key with a value.
 	listSuffix = "/list"
 
 	// fieldSeq is the arrival number of the last item that was pushed.
@@ -362,5 +363,5 @@ func (s *Store) Clear(ctx context.Context, k kv.Key) error {
 
 // listKey returns the redis key of the list for k.
 func (s *Store) listKey(k kv.Key) string {
-	return s.redisKey(k) + listSuffix
+	return s.formatKey(k, listSuffix)
 }

@@ -418,6 +418,216 @@ func TestListAndValue(t *testing.T) {
 	require.Empty(t, listIDs(t, s, other))
 }
 
+// TestFlatListAndDirectoryValueNoCollision is a regression test for the Redis
+// key collision between a flat list {T, "ns", "", "foo"} and a directory value
+// {T, "ns", "foo", "list"}.
+func TestFlatListAndDirectoryValueNoCollision(t *testing.T) {
+	for _, prefix := range []string{"", "kv:", "{kv}:"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			ctx := context.Background()
+			s, r := newStore(t, prefix)
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			r.SetTime(now)
+
+			tenant := testKey().Tenant
+			flatListKey := kv.Key{Tenant: tenant, Namespace: "ns", Directory: "", Key: "foo"}
+			dirValKey := kv.Key{Tenant: tenant, Namespace: "ns", Directory: "foo", Key: "list"}
+
+			// Verify exact Redis keys are disjoint from each other and from seqKey.
+			require.Equal(t, prefix+tenant.String()+"/ns/foo/list", s.listKey(flatListKey))
+			require.Equal(t, prefix+tenant.String()+"/ns#foo/list", s.redisKey(dirValKey))
+			require.NotEqual(t, s.listKey(flatListKey), s.redisKey(dirValKey))
+			require.NotEqual(t, s.seqKey(), s.redisKey(dirValKey))
+			require.NotEqual(t, s.seqKey(), s.listKey(flatListKey))
+
+			listExp := now.Add(10 * time.Minute)
+			valExp1 := now.Add(20 * time.Minute)
+			valExp2 := now.Add(40 * time.Minute)
+
+			// Write flat list first, then directory value.
+			it1 := testItem(1)
+			it2 := testItem(2)
+			added, err := s.Push(ctx, flatListKey, it1, kv.WithExpiresAt(listExp))
+			require.NoError(t, err)
+			require.True(t, added)
+			added, err = s.Push(ctx, flatListKey, it2, kv.WithExpiresAt(listExp))
+			require.NoError(t, err)
+			require.True(t, added)
+
+			val1 := json.RawMessage(`{"dir":"foo","key":"list"}`)
+			set, err := s.Set(ctx, kv.Entry{Key: dirValKey, Value: val1}, kv.WithExpiresAt(valExp1))
+			require.NoError(t, err)
+			require.Equal(t, valExp1, set.ExpiresAt)
+
+			// Both are readable and uncorrupted.
+			items, err := s.Peek(ctx, flatListKey, 0)
+			require.NoError(t, err)
+			requireListItems(t, []kv.Item{it1, it2}, items)
+
+			st, err := s.Stat(ctx, flatListKey)
+			require.NoError(t, err)
+			require.Equal(t, 2, st.Count)
+			require.Equal(t, int64(len(it1.Value)+len(it2.Value)), st.Bytes)
+			require.Equal(t, listExp, st.ExpiresAt)
+
+			got, err := s.Get(ctx, dirValKey)
+			require.NoError(t, err)
+			require.Equal(t, val1, got.Value)
+			require.Equal(t, set.Version, got.Version)
+			require.Equal(t, valExp1, got.ExpiresAt)
+
+			// Extending directory value must not change flat list expiry or contents.
+			require.NoError(t, s.Extend(ctx, dirValKey, valExp2))
+			got, err = s.Get(ctx, dirValKey)
+			require.NoError(t, err)
+			require.Equal(t, valExp2, got.ExpiresAt)
+			require.Equal(t, set.Version, got.Version)
+
+			st, err = s.Stat(ctx, flatListKey)
+			require.NoError(t, err)
+			require.Equal(t, 2, st.Count)
+			require.Equal(t, listExp, st.ExpiresAt)
+
+			// Removing an item from flat list must not affect directory value.
+			require.NoError(t, s.Remove(ctx, flatListKey, []string{it1.ID}, kv.WithExpiresAt(listExp)))
+			items, err = s.Peek(ctx, flatListKey, 0)
+			require.NoError(t, err)
+			requireListItems(t, []kv.Item{it2}, items)
+
+			got, err = s.Get(ctx, dirValKey)
+			require.NoError(t, err)
+			require.Equal(t, val1, got.Value)
+			require.Equal(t, set.Version, got.Version)
+			require.Equal(t, valExp2, got.ExpiresAt)
+
+			// Clearing flat list must not delete directory value.
+			require.NoError(t, s.Clear(ctx, flatListKey))
+			st, err = s.Stat(ctx, flatListKey)
+			require.NoError(t, err)
+			require.Equal(t, kv.ListStat{}, st)
+
+			got, err = s.Get(ctx, dirValKey)
+			require.NoError(t, err)
+			require.Equal(t, val1, got.Value)
+			require.Equal(t, set.Version, got.Version)
+
+			// Re-push flat list, then delete directory value; flat list must survive.
+			it3 := testItem(3)
+			added, err = s.Push(ctx, flatListKey, it3)
+			require.NoError(t, err)
+			require.True(t, added)
+
+			require.NoError(t, s.Delete(ctx, dirValKey, kv.WithExpected(set.Version)))
+			_, err = s.Get(ctx, dirValKey)
+			require.ErrorIs(t, err, kv.ErrNotFound)
+
+			items, err = s.Peek(ctx, flatListKey, 0)
+			require.NoError(t, err)
+			requireListItems(t, []kv.Item{it3}, items)
+		})
+	}
+}
+
+// TestDirectoryListAndValueCoexistence checks that directory-scoped lists and
+// values coexist cleanly on the same key, with colons in directory/key, and at
+// maximum directory (64B) and key (128B) lengths.
+func TestDirectoryListAndValueCoexistence(t *testing.T) {
+	ctx := context.Background()
+	s, r := newStore(t, "{kv}:")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r.SetTime(now)
+	tenant := testKey().Tenant
+
+	cases := []struct {
+		name string
+		key  kv.Key
+	}{
+		{
+			name: "directory_value_and_list_same_key",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: "ns",
+				Directory: "foo",
+				Key:       "bar",
+			},
+		},
+		{
+			name: "directory_with_colons",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: "ns",
+				Directory: "org:proj:dir-1",
+				Key:       "fn:run:key-2",
+			},
+		},
+		{
+			name: "max_length_directory_and_key",
+			key: kv.Key{
+				Tenant:    tenant,
+				Namespace: strings.Repeat("n", kv.MaxNamespaceLen),
+				Directory: "dir:" + strings.Repeat("d", kv.MaxDirectoryLen-4),
+				Key:       "key:" + strings.Repeat("k", kv.MaxKeyLen-4),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.key.Validate())
+			require.NotEqual(t, s.redisKey(tc.key), s.listKey(tc.key))
+
+			val := json.RawMessage(`{"kind":"value"}`)
+			valExp := now.Add(time.Hour)
+			listExp := now.Add(30 * time.Minute)
+
+			set, err := s.Set(ctx, kv.Entry{Key: tc.key, Value: val}, kv.WithExpiresAt(valExp))
+			require.NoError(t, err)
+			require.Empty(t, listIDs(t, s, tc.key))
+
+			it1 := testItem(1)
+			it2 := testItem(2)
+			require.NoError(t, push(s, tc.key, it1, kv.WithExpiresAt(listExp)))
+			require.NoError(t, push(s, tc.key, it2, kv.WithExpiresAt(listExp)))
+
+			// Value is untouched by list pushes.
+			got, err := s.Get(ctx, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, val, got.Value)
+			require.Equal(t, set.Version, got.Version)
+			require.Equal(t, valExp, got.ExpiresAt)
+
+			// List is untouched by value extend and delete.
+			require.NoError(t, s.Extend(ctx, tc.key, now.Add(2*time.Hour)))
+			require.NoError(t, s.Delete(ctx, tc.key, kv.WithExpected(set.Version)))
+			_, err = s.Get(ctx, tc.key)
+			require.ErrorIs(t, err, kv.ErrNotFound)
+
+			items, err := s.Peek(ctx, tc.key, 0)
+			require.NoError(t, err)
+			requireListItems(t, []kv.Item{it1, it2}, items)
+			st, err := s.Stat(ctx, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, 2, st.Count)
+			require.Equal(t, listExp, st.ExpiresAt)
+
+			// Value is untouched by list remove and clear.
+			set2, err := s.Set(ctx, kv.Entry{Key: tc.key, Value: val})
+			require.NoError(t, err)
+			require.Greater(t, set2.Version, set.Version)
+
+			require.NoError(t, s.Remove(ctx, tc.key, []string{it1.ID}))
+			require.Equal(t, []string{it2.ID}, listIDs(t, s, tc.key))
+			require.NoError(t, s.Clear(ctx, tc.key))
+			require.Empty(t, listIDs(t, s, tc.key))
+
+			got, err = s.Get(ctx, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, val, got.Value)
+			require.Equal(t, set2.Version, got.Version)
+		})
+	}
+}
+
 func TestListValidatesBeforeRedis(t *testing.T) {
 	ctx := context.Background()
 	s, r := newStore(t, listPrefix)

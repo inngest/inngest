@@ -20,8 +20,15 @@ const (
 	fieldData      = "d"
 	fieldExpiresAt = "e"
 
-	// seqKeySuffix names the store-wide monotonic counter key.  a kv key text
-	// starts with the tenant hex and never contains '#', so prefix+seqKeySuffix
+	// dirSep separates namespace and directory in directory-scoped Redis keys.
+	// '#' is disallowed in all kv.Key parts, so "<tenant>/<ns>#<dir>/<key>" can
+	// never collide with flat value keys ("<tenant>/<ns>/<key>"), flat list keys
+	// ("<tenant>/<ns>/<key>/list"), or directory list keys
+	// ("<tenant>/<ns>#<dir>/<key>/list").
+	dirSep = '#'
+
+	// seqKeySuffix names the store-wide monotonic counter key.  every entry and
+	// list key starts with the tenant hex (never '#'), so prefix+seqKeySuffix
 	// never collides with an entry or list key and shares any {tag} hash slot
 	// present in prefix.
 	seqKeySuffix = "#seq"
@@ -300,17 +307,41 @@ func expiresAtArg(o kv.Options) string {
 	return strconv.FormatInt(o.ExpiresAt.UTC().UnixMilli(), 10)
 }
 
-// redisKey returns prefix + key text.  the key text is built in a stack
-// buffer, so the only allocation is the returned string.
-func (s *Store) redisKey(k kv.Key) string {
+// appendRedisKeyText appends the unprefixed Redis key for k into b without
+// allocating when b has capacity for kv.MaxTextLen bytes.  Flat keys keep the
+// "<tenant>/<ns>/<key>" form for backward compatibility; directory keys use
+// '#' between namespace and directory ("<tenant>/<ns>#<dir>/<key>") so they
+// cannot collide with flat list keys ("<tenant>/<ns>/<key>/list").
+func appendRedisKeyText(b []byte, k kv.Key) []byte {
+	b, _ = k.Tenant.AppendText(b)
+	b = append(b, kv.KeySep)
+	b = append(b, k.Namespace...)
+	if k.Directory != "" {
+		b = append(b, dirSep)
+		b = append(b, k.Directory...)
+	}
+	b = append(b, kv.KeySep)
+	b = append(b, k.Key...)
+	return b
+}
+
+// formatKey returns prefix + redis key text + suffix.  the key text is built
+// in a stack buffer, so the only allocation is the returned string.
+func (s *Store) formatKey(k kv.Key, suffix string) string {
 	var buf [kv.MaxTextLen]byte
-	text, _ := k.AppendText(buf[:0])
+	text := appendRedisKeyText(buf[:0], k)
 
 	var sb strings.Builder
-	sb.Grow(len(s.prefix) + len(text))
+	sb.Grow(len(s.prefix) + len(text) + len(suffix))
 	sb.WriteString(s.prefix)
 	sb.Write(text)
+	sb.WriteString(suffix)
 	return sb.String()
+}
+
+// redisKey returns the redis key of the value for k.
+func (s *Store) redisKey(k kv.Key) string {
+	return s.formatKey(k, "")
 }
 
 // seqKey returns the redis key of the store-wide monotonic counter.

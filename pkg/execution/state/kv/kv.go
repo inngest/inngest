@@ -11,11 +11,14 @@ import (
 )
 
 const (
-	// KeySep joins the tenant, namespace, and key in the text form.
+	// KeySep joins the tenant, namespace, optional directory, and key in the text form.
 	KeySep = '/'
 
 	// MaxNamespaceLen caps the namespace part.
 	MaxNamespaceLen = 32
+
+	// MaxDirectoryLen caps the directory part.
+	MaxDirectoryLen = 64
 
 	// MaxKeyLen caps the key name part.
 	MaxKeyLen = 128
@@ -28,7 +31,7 @@ const (
 
 	// MaxTextLen is the longest text form a valid Key can have.  stores use it
 	// to size a stack buffer when building a backend key.
-	MaxTextLen = domain.TenantTextLen + 1 + MaxNamespaceLen + 1 + MaxKeyLen
+	MaxTextLen = domain.TenantTextLen + 1 + MaxNamespaceLen + 1 + MaxDirectoryLen + 1 + MaxKeyLen
 )
 
 var (
@@ -39,11 +42,15 @@ var (
 	ErrConflict = errors.New("kv: version conflict")
 
 	ErrEmptyNamespace   = errors.New("kv: namespace must not be empty")
+	ErrEmptyDirectory   = errors.New("kv: directory must not be empty")
 	ErrEmptyKey         = errors.New("kv: key must not be empty")
 	ErrNamespaceTooLong = errors.New("kv: namespace must be at most 32 bytes")
+	ErrDirectoryTooLong = errors.New("kv: directory must be at most 64 bytes")
 	ErrKeyTooLong       = errors.New("kv: key must be at most 128 bytes")
 	ErrInvalidNamespace = errors.New("kv: namespace must contain only letters, digits, '-', and '_'")
-	ErrInvalidKey       = errors.New("kv: key must contain only letters, digits, '-', and '_'")
+	ErrInvalidDirectory = errors.New("kv: directory must contain only letters, digits, '-', '_', and ':'")
+	ErrInvalidKey       = errors.New("kv: key must contain only letters, digits, '-', '_', and ':'")
+	ErrInvalidRange     = errors.New("kv: invalid range request")
 )
 
 // Store represents a KV store for state.  every write bumps the entry's
@@ -188,25 +195,30 @@ type Key struct {
 	// Namespace is the heirarchy for the KV space.  There can be
 	// many namespaces within a single tenant.
 	Namespace string
-	// Key is the actual key in the tenant's namespace.
+	// Directory is optional; when non-empty, it groups keys into a
+	// single-shard, range-scannable directory within the namespace.
+	Directory string
+	// Key is the actual key in the tenant's namespace (and optional directory).
 	Key string
 }
 
-// Validate checks that the namespace is 1 to MaxNamespaceLen bytes, the key
-// is 1 to MaxKeyLen bytes, and both contain only ASCII letters, digits, '-',
-// and '_'.
+// Validate checks that the namespace is 1 to MaxNamespaceLen bytes, the
+// optional directory is at most MaxDirectoryLen bytes, the key is 1 to
+// MaxKeyLen bytes, and each part contains only its allowed ASCII characters.
 //
-// this keeps the text form unambiguous, since neither part can contain
-// the separator.
+// this keeps the text form unambiguous, since no part can contain the
+// separator.
 func (k Key) Validate() error {
-	if k.Namespace == "" {
-		return ErrEmptyNamespace
+	if err := validateNamespace(k.Namespace); err != nil {
+		return err
 	}
-	if len(k.Namespace) > MaxNamespaceLen {
-		return ErrNamespaceTooLong
-	}
-	if !isIdent(k.Namespace) {
-		return ErrInvalidNamespace
+	if k.Directory != "" {
+		if len(k.Directory) > MaxDirectoryLen {
+			return ErrDirectoryTooLong
+		}
+		if !isDirOrKeyIdent(k.Directory) {
+			return ErrInvalidDirectory
+		}
 	}
 	if k.Key == "" {
 		return ErrEmptyKey
@@ -214,8 +226,49 @@ func (k Key) Validate() error {
 	if len(k.Key) > MaxKeyLen {
 		return ErrKeyTooLong
 	}
-	if !isIdent(k.Key) {
+	if !isDirOrKeyIdent(k.Key) {
 		return ErrInvalidKey
+	}
+	return nil
+}
+
+// ValidateDirectory checks that namespace is a valid namespace and directory
+// is non-empty, at most MaxDirectoryLen bytes, and contains only ASCII
+// letters, digits, '-', '_', and ':'.
+func ValidateDirectory(namespace, directory string) error {
+	if err := validateNamespace(namespace); err != nil {
+		return err
+	}
+	if directory == "" {
+		return ErrEmptyDirectory
+	}
+	if len(directory) > MaxDirectoryLen {
+		return ErrDirectoryTooLong
+	}
+	if !isDirOrKeyIdent(directory) {
+		return ErrInvalidDirectory
+	}
+	return nil
+}
+
+// ValidateRangeBound reports whether s is empty or at most MaxKeyLen bytes
+// containing only ASCII letters, digits, '-', '_', and ':'.
+func ValidateRangeBound(s string) bool {
+	if len(s) > MaxKeyLen {
+		return false
+	}
+	return isDirOrKeyIdent(s)
+}
+
+func validateNamespace(ns string) error {
+	if ns == "" {
+		return ErrEmptyNamespace
+	}
+	if len(ns) > MaxNamespaceLen {
+		return ErrNamespaceTooLong
+	}
+	if !isIdent(ns) {
+		return ErrInvalidNamespace
 	}
 	return nil
 }
@@ -237,14 +290,37 @@ func isIdent(s string) bool {
 	return true
 }
 
+// isDirOrKeyIdent reports whether s contains only ASCII letters, digits,
+// '-', '_', and ':'.
+func isDirOrKeyIdent(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9',
+			c == '-', c == '_', c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // textLen is the exact byte length of the text form, so each writer
 // allocates once.
 func (k Key) textLen() int {
-	return domain.TenantTextLen + 1 + len(k.Namespace) + 1 + len(k.Key)
+	n := domain.TenantTextLen + 1 + len(k.Namespace) + 1 + len(k.Key)
+	if k.Directory != "" {
+		n += 1 + len(k.Directory)
+	}
+	return n
 }
 
-// String returns "tenant/namespace/key".  the tenant is written through a
-// stack buffer, so the only allocation is the returned string.
+// String returns "tenant/namespace/key" when Directory is empty, or
+// "tenant/namespace/directory/key" when Directory is non-empty.  the tenant
+// is written through a stack buffer, so the only allocation is the returned
+// string.
 func (k Key) String() string {
 	var tenant [domain.TenantTextLen]byte
 	tb, _ := k.Tenant.AppendText(tenant[:0])
@@ -254,6 +330,10 @@ func (k Key) String() string {
 	sb.Write(tb)
 	sb.WriteByte(KeySep)
 	sb.WriteString(k.Namespace)
+	if k.Directory != "" {
+		sb.WriteByte(KeySep)
+		sb.WriteString(k.Directory)
+	}
 	sb.WriteByte(KeySep)
 	sb.WriteString(k.Key)
 	return sb.String()
@@ -265,6 +345,10 @@ func (k Key) AppendText(b []byte) ([]byte, error) {
 	b, _ = k.Tenant.AppendText(b)
 	b = append(b, KeySep)
 	b = append(b, k.Namespace...)
+	if k.Directory != "" {
+		b = append(b, KeySep)
+		b = append(b, k.Directory...)
+	}
 	b = append(b, KeySep)
 	b = append(b, k.Key...)
 	return b, nil
