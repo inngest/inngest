@@ -894,7 +894,7 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 		if err != nil {
 			return nil, err
 		}
-		if nsLen > kvstore.MaxPartLen || r.remaining() < int(nsLen)+1 {
+		if nsLen > kvstore.MaxNamespaceLen || r.remaining() < int(nsLen)+1 {
 			return nil, fmt.Errorf("%w: invalid kv mem snapshot namespace len %d", ErrInvalidMessage, nsLen)
 		}
 		k.NSLen = nsLen
@@ -905,7 +905,7 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 		if err != nil {
 			return nil, err
 		}
-		if nameLen > kvstore.MaxPartLen || r.remaining() < int(nameLen) {
+		if nameLen > kvstore.MaxNameLen || r.remaining() < int(nameLen) {
 			return nil, fmt.Errorf("%w: invalid kv mem snapshot name len %d", ErrInvalidMessage, nameLen)
 		}
 		k.NameLen = nameLen
@@ -969,10 +969,10 @@ func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 				if err != nil {
 					return nil, err
 				}
-				if idLen > kvstore.MaxPartLen || r.remaining() < int(idLen)+4 {
+				if idLen > kvstore.MaxItemIDLen || r.remaining() < int(idLen)+4 {
 					return nil, fmt.Errorf("%w: invalid kv mem snapshot list item id len %d", ErrInvalidMessage, idLen)
 				}
-				var idBuf [kvstore.MaxPartLen]byte
+				var idBuf [kvstore.MaxItemIDLen]byte
 				copy(idBuf[:idLen], r.b[r.off:r.off+int(idLen)])
 				r.off += int(idLen)
 

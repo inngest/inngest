@@ -83,9 +83,9 @@ func TestKeyValidate(t *testing.T) {
 		{name: "space in key", namespace: "ns", key: "a b", err: ErrInvalidKey},
 		{name: "dot in key", namespace: "ns", key: "a.b", err: ErrInvalidKey},
 		{name: "unicode in key", namespace: "ns", key: "é", err: ErrInvalidKey},
-		{name: "max len", namespace: strings.Repeat("n", MaxPartLen), key: strings.Repeat("k", MaxPartLen)},
-		{name: "namespace too long", namespace: strings.Repeat("n", MaxPartLen+1), key: "k", err: ErrNamespaceTooLong},
-		{name: "key too long", namespace: "ns", key: strings.Repeat("k", MaxPartLen+1), err: ErrKeyTooLong},
+		{name: "max len", namespace: strings.Repeat("n", MaxNamespaceLen), key: strings.Repeat("k", MaxKeyLen)},
+		{name: "namespace too long", namespace: strings.Repeat("n", MaxNamespaceLen+1), key: "k", err: ErrNamespaceTooLong},
+		{name: "key too long", namespace: "ns", key: strings.Repeat("k", MaxKeyLen+1), err: ErrKeyTooLong},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

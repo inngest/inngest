@@ -18,8 +18,8 @@ const (
 )
 
 func validateKVKeyBounds(k kvstore.Key) error {
-	if k.NSLen > kvstore.MaxPartLen || k.NameLen > kvstore.MaxPartLen {
-		return fmt.Errorf("%w: key part lengths ns=%d name=%d exceed %d", kvstore.ErrInvalidKey, k.NSLen, k.NameLen, kvstore.MaxPartLen)
+	if k.NSLen > kvstore.MaxNamespaceLen || k.NameLen > kvstore.MaxNameLen {
+		return fmt.Errorf("%w: key part lengths ns=%d (max %d) name=%d (max %d)", kvstore.ErrInvalidKey, k.NSLen, kvstore.MaxNamespaceLen, k.NameLen, kvstore.MaxNameLen)
 	}
 	return nil
 }
@@ -62,8 +62,8 @@ func (r *binReader) getKVKey() (kvstore.Key, error) {
 	if err != nil {
 		return k, err
 	}
-	if nsLen > kvstore.MaxPartLen {
-		return k, fmt.Errorf("%w: kv key ns len %d exceeds %d", ErrInvalidMessage, nsLen, kvstore.MaxPartLen)
+	if nsLen > kvstore.MaxNamespaceLen {
+		return k, fmt.Errorf("%w: kv key ns len %d exceeds %d", ErrInvalidMessage, nsLen, kvstore.MaxNamespaceLen)
 	}
 	if r.remaining() < int(nsLen) {
 		return k, fmt.Errorf("%w: truncated kv key ns len=%d rem=%d", ErrInvalidMessage, nsLen, r.remaining())
@@ -76,8 +76,8 @@ func (r *binReader) getKVKey() (kvstore.Key, error) {
 	if err != nil {
 		return k, err
 	}
-	if nameLen > kvstore.MaxPartLen {
-		return k, fmt.Errorf("%w: kv key name len %d exceeds %d", ErrInvalidMessage, nameLen, kvstore.MaxPartLen)
+	if nameLen > kvstore.MaxNameLen {
+		return k, fmt.Errorf("%w: kv key name len %d exceeds %d", ErrInvalidMessage, nameLen, kvstore.MaxNameLen)
 	}
 	if r.remaining() < int(nameLen) {
 		return k, fmt.Errorf("%w: truncated kv key name len=%d rem=%d", ErrInvalidMessage, nameLen, r.remaining())

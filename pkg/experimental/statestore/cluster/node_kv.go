@@ -161,9 +161,7 @@ func (c NodeConfig) withKVDefaults() NodeConfig {
 // KVShard returns the mounted *KVShard for a KV shard, or nil if not hosted
 // here or if shardID is not a KV shard.
 func (n *Node) KVShard(shardID uint32) *KVShard {
-	n.mu.RLock()
-	ms := n.replicas[shardID]
-	n.mu.RUnlock()
+	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}

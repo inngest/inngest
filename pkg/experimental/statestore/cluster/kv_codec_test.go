@@ -711,27 +711,27 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	hdr := ClientHeader{ShardID: 1, Epoch: 1, TableVersion: 1}
 	validKey := testKVKey(t, kvstore.KindValue, 1, "ns", "name")
 
-	// Exact MaxPartLen (32 bytes) on both NS and Name must encode and decode cleanly.
-	maxPartNS := strings.Repeat("a", kvstore.MaxPartLen)
-	maxPartName := strings.Repeat("b", kvstore.MaxPartLen)
+	// Exact MaxNamespaceLen (32 bytes) on NS and MaxNameLen (128 bytes) on Name must encode and decode cleanly.
+	maxPartNS := strings.Repeat("a", kvstore.MaxNamespaceLen)
+	maxPartName := strings.Repeat("b", kvstore.MaxNameLen)
 	maxKey := testKVKey(t, kvstore.KindValue, 2, maxPartNS, maxPartName)
 	maxWire, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: maxKey})
 	if err != nil {
-		t.Fatalf("EncodeKVGetReq(exact MaxPartLen): %v", err)
+		t.Fatalf("EncodeKVGetReq(exact max lengths): %v", err)
 	}
 	gotMax, err := DecodeKVGetReq(maxWire)
 	if err != nil {
-		t.Fatalf("DecodeKVGetReq(exact MaxPartLen): %v", err)
+		t.Fatalf("DecodeKVGetReq(exact max lengths): %v", err)
 	}
 	if gotMax.Key != maxKey {
-		t.Fatalf("exact MaxPartLen key round-trip mismatch")
+		t.Fatalf("exact max lengths key round-trip mismatch")
 	}
 
-	// Encode rejects NSLen > MaxPartLen or NameLen > MaxPartLen across all request codecs.
+	// Encode rejects NSLen > MaxNamespaceLen or NameLen > MaxNameLen across all request codecs.
 	badNS := validKey
-	badNS.NSLen = kvstore.MaxPartLen + 1
+	badNS.NSLen = kvstore.MaxNamespaceLen + 1
 	badName := validKey
-	badName.NameLen = kvstore.MaxPartLen + 1
+	badName.NameLen = kvstore.MaxNameLen + 1
 	for _, k := range []kvstore.Key{badNS, badName} {
 		if _, err := EncodeKVGetReq(KVGetReq{Header: hdr, Key: k}); !errors.Is(err, kvstore.ErrInvalidKey) {
 			t.Fatalf("EncodeKVGetReq(bad key): got %v, want ErrInvalidKey", err)
@@ -762,8 +762,8 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 		}
 	}
 
-	// Build complete non-truncated wire frames with 33-byte NS or 33-byte Name
-	// so decoding reaches and fails the MaxPartLen check rather than truncation.
+	// Build complete non-truncated wire frames with 33-byte NS or 129-byte Name
+	// so decoding reaches and fails the max-length check rather than truncation.
 	buildRawKVGet := func(nsBytes, nameBytes []byte) []byte {
 		var b []byte
 		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
@@ -778,14 +778,14 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 		return b
 	}
 
-	corruptNS := buildRawKVGet(bytes.Repeat([]byte("n"), kvstore.MaxPartLen+1), []byte("name"))
+	corruptNS := buildRawKVGet(bytes.Repeat([]byte("n"), kvstore.MaxNamespaceLen+1), []byte("name"))
 	if _, err := DecodeKVGetReq(corruptNS); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("DecodeKVGetReq(33-byte NS): got %v, want ErrInvalidMessage exceeding MaxPartLen", err)
+		t.Fatalf("DecodeKVGetReq(33-byte NS): got %v, want ErrInvalidMessage exceeding MaxNamespaceLen", err)
 	}
 
-	corruptName := buildRawKVGet([]byte("ns"), bytes.Repeat([]byte("k"), kvstore.MaxPartLen+1))
+	corruptName := buildRawKVGet([]byte("ns"), bytes.Repeat([]byte("k"), kvstore.MaxNameLen+1))
 	if _, err := DecodeKVGetReq(corruptName); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("DecodeKVGetReq(33-byte Name): got %v, want ErrInvalidMessage exceeding MaxPartLen", err)
+		t.Fatalf("DecodeKVGetReq(129-byte Name): got %v, want ErrInvalidMessage exceeding MaxNameLen", err)
 	}
 
 	// DecodeKVListPeekResp rejects implausible item count without OOM.

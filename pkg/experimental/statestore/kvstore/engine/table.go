@@ -51,9 +51,88 @@ type TableOptions struct {
 // stripe is one key lock and the overlay records of the keys it guards.
 type stripe struct {
 	mu lockrank.Mutex[lockrank.KVStripe]
-	// recs maps a key to its newest overlay record.  rec.older and rec.newer
-	// doubly-link the records of the same key.
-	recs map[kvstore.Key]*rec
+	// recs maps a key's 64-bit RouteHash to a collision chain of newest overlay
+	// records (hashPrev/hashNext).  each head doubly-links older records of the
+	// same key via older/newer.  keying by uint64 avoids Go's >128B indirect
+	// map-key heap allocation.
+	recs map[uint64]*rec
+}
+
+func (st *stripe) getLocked(k *kvstore.Key) *rec {
+	h := k.RouteHash()
+	for cur := st.recs[h]; cur != nil; cur = cur.hashNext {
+		if cur.key == *k {
+			return cur
+		}
+	}
+	return nil
+}
+
+func (st *stripe) linkLocked(r *rec) {
+	h := r.key.RouteHash()
+	r.keyHash = h
+	head := st.recs[h]
+	for cur := head; cur != nil; cur = cur.hashNext {
+		if cur.key == r.key {
+			r.older = cur
+			r.newer = nil
+			cur.newer = r
+			r.hashPrev = cur.hashPrev
+			r.hashNext = cur.hashNext
+			if cur.hashPrev != nil {
+				cur.hashPrev.hashNext = r
+			} else {
+				st.recs[h] = r
+			}
+			if cur.hashNext != nil {
+				cur.hashNext.hashPrev = r
+			}
+			cur.hashPrev = nil
+			cur.hashNext = nil
+			return
+		}
+	}
+	r.older = nil
+	r.newer = nil
+	r.hashPrev = nil
+	r.hashNext = head
+	if head != nil {
+		head.hashPrev = r
+	}
+	st.recs[h] = r
+}
+
+func (st *stripe) unlinkHeadLocked(r *rec) {
+	h := r.keyHash
+	if r.hashPrev == nil && st.recs[h] != r {
+		return
+	}
+	if r.older != nil {
+		rep := r.older
+		rep.hashPrev = r.hashPrev
+		rep.hashNext = r.hashNext
+		if r.hashPrev != nil {
+			r.hashPrev.hashNext = rep
+		} else {
+			st.recs[h] = rep
+		}
+		if r.hashNext != nil {
+			r.hashNext.hashPrev = rep
+		}
+	} else {
+		if r.hashPrev != nil {
+			r.hashPrev.hashNext = r.hashNext
+		} else if r.hashNext != nil {
+			st.recs[h] = r.hashNext
+		} else {
+			delete(st.recs, h)
+		}
+		if r.hashNext != nil {
+			r.hashNext.hashPrev = r.hashPrev
+		}
+	}
+	r.hashPrev = nil
+	r.hashNext = nil
 }
 
 // Table is the key-value table of one shard.  its methods are safe for use
@@ -140,7 +219,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.budget.Store(o.OverlayBytes)
 	t.lastLSN.Store(o.Engine.AppliedLSN())
 	for i := range t.stripes {
-		t.stripes[i].recs = make(map[kvstore.Key]*rec)
+		t.stripes[i].recs = make(map[uint64]*rec)
 	}
 	return t, nil
 }
@@ -192,9 +271,9 @@ func (t *Table) stripeOf(k *kvstore.Key) *stripe {
 
 func validKey(k *kvstore.Key, kind kvstore.Kind) bool {
 	return k.Kind == kind &&
-		k.NSLen <= kvstore.MaxPartLen && k.NameLen <= kvstore.MaxPartLen &&
+		k.NSLen <= kvstore.MaxNamespaceLen && k.NameLen <= kvstore.MaxNameLen &&
 		kvstore.ValidPart(string(k.NS[:k.NSLen])) &&
-		kvstore.ValidPart(string(k.Name[:k.NameLen]))
+		kvstore.ValidName(string(k.Name[:k.NameLen]))
 }
 
 func expired(expiresAtMS, nowMS int64) bool {
@@ -229,7 +308,7 @@ func expiryAt(nowMS, ttlMS int64) int64 {
 // or nil when it comes from the engine.  the caller has the stripe lock.
 // the expiry is not checked.
 func (t *Table) newestLocked(st *stripe, k *kvstore.Key) (r *rec, meta kvstore.Meta, ok bool, err error) {
-	if r = st.recs[*k]; r != nil {
+	if r = st.getLocked(k); r != nil {
 		if r.op == OpDelete {
 			return r, kvstore.Meta{}, false, nil
 		}
@@ -275,7 +354,7 @@ func (t *Table) confirm(ctx context.Context, src uint64, known *uint64) (again b
 func (t *Table) readLocked(st *stripe, k *kvstore.Key, known uint64) (r *rec, wait, committed, truncGen uint64) {
 	truncGen = t.truncateGen.Load()
 	committed = t.committed.Load()
-	r = st.recs[*k]
+	r = st.getLocked(k)
 	if r == nil {
 		return nil, 0, committed, truncGen
 	}
@@ -304,7 +383,7 @@ func (t *Table) engineAhead(st *stripe, r *rec, committed, truncGen uint64) bool
 	if t.truncateGen.Load() != truncGen {
 		return true
 	}
-	return st.recs[r.key] != r && t.committed.Load() != committed
+	return st.getLocked(&r.key) != r && t.committed.Load() != committed
 }
 
 // valueLocked returns the value of a key as of the overlay record r.  it

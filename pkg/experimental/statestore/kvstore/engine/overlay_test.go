@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ func assertKeyChainInvariants(t *testing.T, tbl *Table, k kvstore.Key, wantLen i
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	head := st.recs[k]
+	head := st.getLocked(&k)
 	if wantLen == 0 {
 		if head != nil {
 			t.Fatalf("st.recs[%v] = %p, want nil", k, head)
@@ -279,4 +280,112 @@ func TestHotKeyUnlinkIsO1DoublyLinked(t *testing.T) {
 			t.Fatalf("OverlayBytes = %d, want 0", tbl.OverlayBytes())
 		}
 	})
+}
+
+func TestOverlay128ByteNameAndHashCollisionChain(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+
+	// Verify 128-byte names round-trip through overlay, WAL codec, and commit.
+	ns := strings.Repeat("n", kvstore.MaxNamespaceLen)
+	name128 := strings.Repeat("k", kvstore.MaxNameLen)
+	k128, err := kvstore.NewKey([32]byte{7}, kvstore.KindValue, ns, name128)
+	if err != nil {
+		t.Fatalf("NewKey(128): %v", err)
+	}
+	if _, err := kvstore.NewKey([32]byte{7}, kvstore.KindValue, ns, name128+"x"); err != kvstore.ErrInvalidKey {
+		t.Fatalf("NewKey(129): got %v, want ErrInvalidKey", err)
+	}
+	if _, err := kvstore.NewKey([32]byte{7}, kvstore.KindValue, ns+"x", "ok"); err != kvstore.ErrInvalidKey {
+		t.Fatalf("NewKey(33-byte ns): got %v, want ErrInvalidKey", err)
+	}
+	mustSet(t, tbl, kvstore.SetReq{Key: k128, Value: []byte("v128"), TTL: time.Hour})
+	assertKeyChainInvariants(t, tbl, k128, 1)
+	mustCommit(t, tbl, 1)
+	assertKeyChainInvariants(t, tbl, k128, 0)
+	_, gotVal, err := tbl.Get(bg, k128, nil)
+	if err != nil || string(gotVal) != "v128" {
+		t.Fatalf("Get(128-byte key) = %q, %v; want v128, nil", gotVal, err)
+	}
+
+	// Verify intrusive hash-collision chaining in stripe.recs handles distinct
+	// keys forced into the same 64-bit bucket across link, replace, and unlink.
+	st := &stripe{recs: make(map[uint64]*rec)}
+	kA := valueKey(t, 1, "collide-a")
+	kB := valueKey(t, 1, "collide-b")
+	const forcedHash uint64 = 0xdeadbeef
+
+	linkForced := func(r *rec) {
+		r.keyHash = forcedHash
+		head := st.recs[forcedHash]
+		for cur := head; cur != nil; cur = cur.hashNext {
+			if cur.key == r.key {
+				r.older = cur
+				r.newer = nil
+				cur.newer = r
+				r.hashPrev = cur.hashPrev
+				r.hashNext = cur.hashNext
+				if cur.hashPrev != nil {
+					cur.hashPrev.hashNext = r
+				} else {
+					st.recs[forcedHash] = r
+				}
+				if cur.hashNext != nil {
+					cur.hashNext.hashPrev = r
+				}
+				cur.hashPrev = nil
+				cur.hashNext = nil
+				return
+			}
+		}
+		r.hashNext = head
+		if head != nil {
+			head.hashPrev = r
+		}
+		st.recs[forcedHash] = r
+	}
+	findForced := func(k kvstore.Key) *rec {
+		for cur := st.recs[forcedHash]; cur != nil; cur = cur.hashNext {
+			if cur.key == k {
+				return cur
+			}
+		}
+		return nil
+	}
+
+	rA1 := &rec{lsn: 1, key: kA}
+	rB1 := &rec{lsn: 2, key: kB}
+	rA2 := &rec{lsn: 3, key: kA}
+	linkForced(rA1)
+	linkForced(rB1)
+	linkForced(rA2)
+	if findForced(kA) != rA2 || findForced(kB) != rB1 {
+		t.Fatalf("unexpected collision chain lookup: A=%p B=%p", findForced(kA), findForced(kB))
+	}
+
+	// Unlink head rA2 -> promotes rA1 in place while preserving rB1.
+	st.unlinkHeadLocked(rA2)
+	rA1.newer = nil
+	if findForced(kA) != rA1 || findForced(kB) != rB1 {
+		t.Fatalf("after unlinking rA2: A=%p B=%p", findForced(kA), findForced(kB))
+	}
+	// Unlink rB1 -> leaves only rA1.
+	st.unlinkHeadLocked(rB1)
+	if findForced(kA) != rA1 || findForced(kB) != nil {
+		t.Fatalf("after unlinking rB1: A=%p B=%p", findForced(kA), findForced(kB))
+	}
+	// Unlink rA1 -> deletes bucket completely.
+	st.unlinkHeadLocked(rA1)
+	if len(st.recs) != 0 {
+		t.Fatalf("expected empty bucket map, got len=%d", len(st.recs))
+	}
 }

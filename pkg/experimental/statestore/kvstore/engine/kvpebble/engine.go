@@ -1199,7 +1199,7 @@ func scanPebbleListItems(src pebbleIterFactory, k kvstore.Key, minSeq, maxSeq ui
 	minItemKeyLen := prefixLen + 1 + seqLen
 	for ok := it.First(); ok; ok = it.Next() {
 		pk := it.Key()
-		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxPartLen || pk[prefixLen] != suffixListItem {
+		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxItemIDLen || pk[prefixLen] != suffixListItem {
 			return errBadKey
 		}
 		seq := binary.BigEndian.Uint64(pk[prefixLen+1 : minItemKeyLen])
@@ -1285,7 +1285,7 @@ func (e *Engine) ScanListWithMeta(
 	minItemKeyLen := prefixLen + 1 + seqLen
 	for ok := it.SeekGE(seekBuf[:minItemKeyLen]); ok; ok = it.Next() {
 		pk := it.Key()
-		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxPartLen || pk[prefixLen] != suffixListItem {
+		if len(pk) < minItemKeyLen || len(pk) > minItemKeyLen+kvstore.MaxItemIDLen || pk[prefixLen] != suffixListItem {
 			return kvstore.Meta{}, false, errBadKey
 		}
 		seq := binary.BigEndian.Uint64(pk[prefixLen+1 : minItemKeyLen])

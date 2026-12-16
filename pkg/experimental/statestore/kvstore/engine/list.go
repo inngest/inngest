@@ -290,7 +290,7 @@ func (t *Table) PeekRangeBoundedWithMeta(ctx context.Context, k kvstore.Key, lim
 		st.mu.Unlock()
 		items, truncated, err := t.mergeOverlayAndScanner(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap, t.eng.ScanListItems)
 		st.mu.Lock()
-		cur := st.recs[k]
+		cur := st.getLocked(&k)
 		stale := t.truncateGen.Load() != truncGen || (t.committed.Load() != committed && (cur != r || cur.lsn != rLSN))
 		st.mu.Unlock()
 		if stale {

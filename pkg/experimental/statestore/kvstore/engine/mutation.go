@@ -64,16 +64,16 @@ type Mutation struct {
 	// ItemIDLen and ItemID store the item identifier for OpPutListItem and
 	// OpDeleteListItem.  zero length means an item without an ID index entry.
 	ItemIDLen uint8
-	ItemID    [kvstore.MaxPartLen]byte
+	ItemID    [kvstore.MaxItemIDLen]byte
 	// Value is the value record after the change.  OpPut and OpPutListItem
 	// use it.
 	Value []byte
 }
 
 // SetItemID sets ItemID and ItemIDLen from id.  the caller must ensure
-// len(id) <= MaxPartLen.
+// len(id) <= MaxItemIDLen.
 func (m *Mutation) SetItemID(id string) {
-	n := min(len(id), kvstore.MaxPartLen)
+	n := min(len(id), kvstore.MaxItemIDLen)
 	m.ItemIDLen = uint8(n)
 	copy(m.ItemID[:n], id)
 }

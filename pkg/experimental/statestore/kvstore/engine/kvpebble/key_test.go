@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -79,10 +80,12 @@ func TestKeyRoundTrip(t *testing.T) {
 }
 
 func TestKeyLengthLimits(t *testing.T) {
-	long := "abcdefghijklmnopqrstuvwxyz012345"
-	require.Len(t, long, kvstore.MaxPartLen)
+	longNS := "abcdefghijklmnopqrstuvwxyz012345"
+	longName := strings.Repeat("abcdefghijklmnopqrstuvwxyz012345", 4)
+	require.Len(t, longNS, kvstore.MaxNamespaceLen)
+	require.Len(t, longName, kvstore.MaxNameLen)
 	var tenant [32]byte
-	k, err := kvstore.NewKey(tenant, kvstore.KindValue, long, long)
+	k, err := kvstore.NewKey(tenant, kvstore.KindValue, longNS, longName)
 	require.NoError(t, err)
 	require.Len(t, physKey(k, suffixValue), maxKeyLen)
 
@@ -201,7 +204,7 @@ func TestDecodeKeyRejectsMalformed(t *testing.T) {
 		"empty namespace":  append(append(bytes.Clone(good[:keyHeaderLen]), 0), good[keyHeaderLen:]...),
 		"no name end":      append(bytes.Clone(good[:len(good)-2]), 'x', suffixMeta),
 		"too long":         append(bytes.Clone(good), make([]byte, maxKeyLen)...),
-		"name is too long": append(append(bytes.Clone(good[:len(good)-2]), bytes.Repeat([]byte{'n'}, 40)...), 0, suffixMeta),
+		"name is too long": append(append(bytes.Clone(good[:len(good)-2]), bytes.Repeat([]byte{'n'}, kvstore.MaxNameLen+1)...), 0, suffixMeta),
 	}
 	for name, p := range bad {
 		_, _, err := decodeKey(p)

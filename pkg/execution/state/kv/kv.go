@@ -14,13 +14,21 @@ const (
 	// KeySep joins the tenant, namespace, and key in the text form.
 	KeySep = '/'
 
-	// MaxPartLen caps the namespace and the key.  the cap bounds the text form
-	// so stores can size key buffers up front.
-	MaxPartLen = 32
+	// MaxNamespaceLen caps the namespace part.
+	MaxNamespaceLen = 32
+
+	// MaxKeyLen caps the key name part.
+	MaxKeyLen = 128
+
+	// MaxItemIDLen caps a list item identifier.
+	MaxItemIDLen = 32
+
+	// MaxPartLen caps the namespace and list item id parts (32 bytes).
+	MaxPartLen = MaxNamespaceLen
 
 	// MaxTextLen is the longest text form a valid Key can have.  stores use it
 	// to size a stack buffer when building a backend key.
-	MaxTextLen = domain.TenantTextLen + 1 + MaxPartLen + 1 + MaxPartLen
+	MaxTextLen = domain.TenantTextLen + 1 + MaxNamespaceLen + 1 + MaxKeyLen
 )
 
 var (
@@ -33,7 +41,7 @@ var (
 	ErrEmptyNamespace   = errors.New("kv: namespace must not be empty")
 	ErrEmptyKey         = errors.New("kv: key must not be empty")
 	ErrNamespaceTooLong = errors.New("kv: namespace must be at most 32 bytes")
-	ErrKeyTooLong       = errors.New("kv: key must be at most 32 bytes")
+	ErrKeyTooLong       = errors.New("kv: key must be at most 128 bytes")
 	ErrInvalidNamespace = errors.New("kv: namespace must contain only letters, digits, '-', and '_'")
 	ErrInvalidKey       = errors.New("kv: key must contain only letters, digits, '-', and '_'")
 )
@@ -184,8 +192,9 @@ type Key struct {
 	Key string
 }
 
-// Validate checks that the namespace and key are non-empty, at most
-// MaxPartLen bytes, and contain only ASCII letters, digits, '-', and '_'.
+// Validate checks that the namespace is 1 to MaxNamespaceLen bytes, the key
+// is 1 to MaxKeyLen bytes, and both contain only ASCII letters, digits, '-',
+// and '_'.
 //
 // this keeps the text form unambiguous, since neither part can contain
 // the separator.
@@ -193,7 +202,7 @@ func (k Key) Validate() error {
 	if k.Namespace == "" {
 		return ErrEmptyNamespace
 	}
-	if len(k.Namespace) > MaxPartLen {
+	if len(k.Namespace) > MaxNamespaceLen {
 		return ErrNamespaceTooLong
 	}
 	if !isIdent(k.Namespace) {
@@ -202,7 +211,7 @@ func (k Key) Validate() error {
 	if k.Key == "" {
 		return ErrEmptyKey
 	}
-	if len(k.Key) > MaxPartLen {
+	if len(k.Key) > MaxKeyLen {
 		return ErrKeyTooLong
 	}
 	if !isIdent(k.Key) {

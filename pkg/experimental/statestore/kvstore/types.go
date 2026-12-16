@@ -9,8 +9,17 @@ import (
 )
 
 const (
-	// MaxPartLen is the most bytes a namespace or a name can have.
-	MaxPartLen = 32
+	// MaxNamespaceLen is the most bytes a namespace can have.
+	MaxNamespaceLen = 32
+
+	// MaxNameLen is the most bytes a key name can have.
+	MaxNameLen = 128
+
+	// MaxItemIDLen is the most bytes a list item id can have.
+	MaxItemIDLen = 32
+
+	// MaxPartLen is the most bytes a namespace or list item id can have.
+	MaxPartLen = MaxNamespaceLen
 
 	// MaxValueBytes is the most bytes one value or one list item value can
 	// have.  the store rejects a larger write with ErrTooLarge whatever limits
@@ -47,7 +56,8 @@ var (
 	// byte budget.  nothing is written and the caller can try again.
 	ErrOverlayFull = errors.New("statestore/kvstore: overlay full")
 	// ErrInvalidKey means a namespace, a name or an item id is empty, longer
-	// than MaxPartLen, or has a byte outside letters, digits, '-' and '_'.
+	// than its maximum length (MaxNamespaceLen, MaxNameLen, or MaxItemIDLen),
+	// or has a byte outside letters, digits, '-' and '_'.
 	ErrInvalidKey = errors.New("statestore/kvstore: invalid key")
 )
 
@@ -67,8 +77,8 @@ type Key struct {
 	Kind    Kind
 	NSLen   uint8
 	NameLen uint8
-	NS      [MaxPartLen]byte
-	Name    [MaxPartLen]byte
+	NS      [MaxNamespaceLen]byte
+	Name    [MaxNameLen]byte
 }
 
 // Meta is the small record of an entry.  Extend, a version check and Stat

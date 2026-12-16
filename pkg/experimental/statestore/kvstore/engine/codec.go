@@ -17,9 +17,9 @@ const (
 
 	// maxMutationHead is the most bytes one mutation has before its value.
 	// OpPutListItem has the largest header: op(1) + kind(1) + tenant(32) +
-	// nsLen(1) + ns(32) + nameLen(1) + name(32) + itemSeq(8) + idLen(1) +
-	// id(32) + valueLen(4) = 145 bytes.
-	maxMutationHead = 1 + 1 + 32 + 1 + kvstore.MaxPartLen + 1 + kvstore.MaxPartLen + 8 + 1 + kvstore.MaxPartLen + 4
+	// nsLen(1) + ns(32) + nameLen(1) + name(128) + itemSeq(8) + idLen(1) +
+	// id(32) + valueLen(4) = 241 bytes.
+	maxMutationHead = 1 + 1 + 32 + 1 + kvstore.MaxNamespaceLen + 1 + kvstore.MaxNameLen + 8 + 1 + kvstore.MaxItemIDLen + 4
 )
 
 // AppendMutation appends the payload form of m to dst and returns the
@@ -39,14 +39,14 @@ func AppendMutation(dst []byte, m Mutation) []byte {
 		return dst
 	case OpPutListItem:
 		dst = binary.LittleEndian.AppendUint64(dst, m.ItemSeq)
-		idLen := min(m.ItemIDLen, kvstore.MaxPartLen)
+		idLen := min(m.ItemIDLen, kvstore.MaxItemIDLen)
 		dst = append(dst, idLen)
 		dst = append(dst, m.ItemID[:idLen]...)
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Value)))
 		return append(dst, m.Value...)
 	case OpDeleteListItem:
 		dst = binary.LittleEndian.AppendUint64(dst, m.ItemSeq)
-		idLen := min(m.ItemIDLen, kvstore.MaxPartLen)
+		idLen := min(m.ItemIDLen, kvstore.MaxItemIDLen)
 		dst = append(dst, idLen)
 		return append(dst, m.ItemID[:idLen]...)
 	default:
@@ -57,10 +57,10 @@ func AppendMutation(dst []byte, m Mutation) []byte {
 func appendMutationKeyHead(dst []byte, op Op, k *kvstore.Key) []byte {
 	dst = append(dst, byte(op), byte(k.Kind))
 	dst = append(dst, k.Tenant[:]...)
-	nsLen := min(k.NSLen, kvstore.MaxPartLen)
+	nsLen := min(k.NSLen, kvstore.MaxNamespaceLen)
 	dst = append(dst, nsLen)
 	dst = append(dst, k.NS[:nsLen]...)
-	nameLen := min(k.NameLen, kvstore.MaxPartLen)
+	nameLen := min(k.NameLen, kvstore.MaxNameLen)
 	dst = append(dst, nameLen)
 	dst = append(dst, k.Name[:nameLen]...)
 	return dst
@@ -134,14 +134,14 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 	copy(m.Key.Tenant[:], p[2:34])
 	off := 34
 
-	n, ok := decodePart(&m.Key.NS, p[off:])
+	n, ok := decodePart(m.Key.NS[:], p[off:], kvstore.ValidPart)
 	if !ok {
 		return 0, false
 	}
 	m.Key.NSLen = uint8(n)
 	off += 1 + n
 
-	n, ok = decodePart(&m.Key.Name, p[off:])
+	n, ok = decodePart(m.Key.Name[:], p[off:], kvstore.ValidName)
 	if !ok {
 		return 0, false
 	}
@@ -184,7 +184,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 			return 0, false
 		}
 		off += 8
-		idLen, ok := decodeOptionalPart(&m.ItemID, p[off:])
+		idLen, ok := decodeOptionalPart(m.ItemID[:], p[off:])
 		if !ok {
 			return 0, false
 		}
@@ -211,20 +211,20 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 
 // decodePart reads a length byte and that many bytes of a key part from the
 // front of p into dst.  it returns the length of the part.
-func decodePart(dst *[kvstore.MaxPartLen]byte, p []byte) (int, bool) {
+func decodePart(dst []byte, p []byte, valid func(string) bool) (int, bool) {
 	if len(p) < 1 {
 		return 0, false
 	}
 	n := int(p[0])
-	if len(p) < 1+n || !kvstore.ValidPart(string(p[1:1+n])) {
+	if n > len(dst) || len(p) < 1+n || !valid(string(p[1:1+n])) {
 		return 0, false
 	}
-	copy(dst[:], p[1:1+n])
+	copy(dst, p[1:1+n])
 	return n, true
 }
 
 // decodeOptionalPart reads a length byte (0 or a valid part) into dst.
-func decodeOptionalPart(dst *[kvstore.MaxPartLen]byte, p []byte) (int, bool) {
+func decodeOptionalPart(dst []byte, p []byte) (int, bool) {
 	if len(p) < 1 {
 		return 0, false
 	}
@@ -232,9 +232,9 @@ func decodeOptionalPart(dst *[kvstore.MaxPartLen]byte, p []byte) (int, bool) {
 	if n == 0 {
 		return 0, true
 	}
-	if len(p) < 1+n || !kvstore.ValidPart(string(p[1:1+n])) {
+	if n > len(dst) || len(p) < 1+n || !kvstore.ValidPart(string(p[1:1+n])) {
 		return 0, false
 	}
-	copy(dst[:], p[1:1+n])
+	copy(dst, p[1:1+n])
 	return n, true
 }

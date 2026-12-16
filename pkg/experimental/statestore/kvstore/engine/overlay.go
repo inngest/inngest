@@ -13,13 +13,13 @@ import (
 
 const (
 	// recCost is the budget that one overlay record uses on top of its
-	// buffer.  it covers the rec struct.
-	recCost = 512
+	// buffer.  it covers the rec struct (~672 bytes with 128-byte key names).
+	recCost = 768
 
 	// applyMutationOverhead is the fixed byte cost charged per mutation in
 	// Apply batches so metadata-only records (deletes, meta updates, empty
 	// puts) cannot accumulate unbounded Mutation slices in one batch.
-	applyMutationOverhead = 256
+	applyMutationOverhead = 384
 
 	// maxApplyBatchMutations caps the number of mutations packed into a single
 	// Apply batch (except when a single WAL record itself contains more).
@@ -42,7 +42,7 @@ type rec struct {
 	meta      kvstore.Meta
 	itemSeq   uint64
 	itemIDLen uint8
-	itemID    [kvstore.MaxPartLen]byte
+	itemID    [kvstore.MaxItemIDLen]byte
 	// val is the value of an OpPut or OpPutListItem.  it is a slice of buf
 	// (either this rec's buf, or for a staged multi-mutation record, the last
 	// rec's buf, which is always released after earlier recs in the same LSN).
@@ -64,10 +64,16 @@ type rec struct {
 	refs int32
 
 	// older and newer form a doubly-linked list of overlay records for the
-	// same key (st.recs[key] points to the newest record with newer == nil),
+	// same key (the head with newer == nil is linked in st.recs[keyHash]),
 	// allowing O(1) unlinking under the stripe lock.
 	older *rec
 	newer *rec
+	// keyHash, hashPrev, and hashNext chain distinct keys that collide on the
+	// same 64-bit RouteHash inside st.recs[keyHash] so st.recs uses an 8-byte
+	// inline map key (zero heap allocations even when sizeof(Key) > 128 bytes).
+	keyHash  uint64
+	hashPrev *rec
+	hashNext *rec
 	// next is the record after this one in the queue.
 	next *rec
 }
@@ -230,7 +236,7 @@ func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
 }
 
 func mutationWireLen(m *Mutation) int {
-	n := 2 + 32 + 1 + int(min(m.Key.NSLen, kvstore.MaxPartLen)) + 1 + int(min(m.Key.NameLen, kvstore.MaxPartLen))
+	n := 2 + 32 + 1 + int(min(m.Key.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(m.Key.NameLen, kvstore.MaxNameLen))
 	switch m.Op {
 	case OpDelete, OpDeleteListItems:
 		return n
@@ -239,9 +245,9 @@ func mutationWireLen(m *Mutation) int {
 	case OpPut:
 		return n + metaWireLen + len(m.Value)
 	case OpPutListItem:
-		return n + 8 + 1 + int(min(m.ItemIDLen, kvstore.MaxPartLen)) + 4 + len(m.Value)
+		return n + 8 + 1 + int(min(m.ItemIDLen, kvstore.MaxItemIDLen)) + 4 + len(m.Value)
 	case OpDeleteListItem:
-		return n + 8 + 1 + int(min(m.ItemIDLen, kvstore.MaxPartLen))
+		return n + 8 + 1 + int(min(m.ItemIDLen, kvstore.MaxItemIDLen))
 	default:
 		return n
 	}
@@ -256,7 +262,8 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 	bufSize := 0
 	class := -1
 	if op == OpPut {
-		bufSize, class = bufSizeAndClass(maxMutationHead + valLen)
+		headLen := 2 + 32 + 1 + int(min(k.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(k.NameLen, kvstore.MaxNameLen)) + metaWireLen
+		bufSize, class = bufSizeAndClass(headLen + valLen)
 		cost += int64(bufSize)
 	}
 	if t.used.Add(cost) > t.budget.Load() {
@@ -449,13 +456,7 @@ func (t *Table) release(r *rec) {
 // linkRecLocked prepends r as the newest overlay record for r.key.
 // the caller owns st.mu.
 func linkRecLocked(st *stripe, r *rec) {
-	prev := st.recs[r.key]
-	r.older = prev
-	r.newer = nil
-	if prev != nil {
-		prev.newer = r
-	}
-	st.recs[r.key] = r
+	st.linkLocked(r)
 }
 
 // unlinkRun removes a consecutive run of records sharing the same key from
@@ -467,12 +468,8 @@ func (t *Table) unlinkRun(first, last *rec) {
 	for r := first; ; {
 		if r.newer != nil {
 			r.newer.older = r.older
-		} else if st.recs[r.key] == r {
-			if r.older == nil {
-				delete(st.recs, r.key)
-			} else {
-				st.recs[r.key] = r.older
-			}
+		} else {
+			st.unlinkHeadLocked(r)
 		}
 		if r.older != nil {
 			r.older.newer = r.newer

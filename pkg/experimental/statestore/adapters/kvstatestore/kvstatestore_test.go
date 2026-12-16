@@ -304,7 +304,7 @@ func TestKVStatestoreValidationAndIsolation(t *testing.T) {
 		},
 		{
 			name: "key too long",
-			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: strings.Repeat("k", kv.MaxPartLen+1)},
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: strings.Repeat("k", kv.MaxKeyLen+1)},
 			want: kv.ErrKeyTooLong,
 		},
 		{

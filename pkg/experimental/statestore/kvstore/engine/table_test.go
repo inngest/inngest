@@ -544,7 +544,7 @@ func TestCommitBatches(t *testing.T) {
 		Engine:          eng,
 		Log:             log,
 		Clock:           clk,
-		ApplyBatchBytes: 1400, // fits two 400B puts + per-mutation overhead (2*(400+256)=1312) and three 0B ops (768)
+		ApplyBatchBytes: 2*(400+applyMutationOverhead) + 88, // fits two 400B puts + per-mutation overhead and three 0B ops
 	})
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)

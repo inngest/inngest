@@ -13,7 +13,7 @@ import (
 //	kind       u8
 //	tenant     32 bytes
 //	namespace  1 to 32 bytes, then a zero byte
-//	name       1 to 32 bytes, then a zero byte
+//	name       1 to 128 bytes, then a zero byte
 //
 // followed by a suffix byte and optional record-family fields
 //
@@ -36,8 +36,8 @@ const (
 
 	keyHeaderLen = 2 + 1 + 32
 	// maxKeyLen is the length of a meta or value physical key with a 32 byte
-	// namespace and a 32 byte name.
-	maxKeyLen = keyHeaderLen + kvstore.MaxPartLen + 1 + kvstore.MaxPartLen + 1 + 1
+	// namespace and a 128 byte name.
+	maxKeyLen = keyHeaderLen + kvstore.MaxNamespaceLen + 1 + kvstore.MaxNameLen + 1 + 1
 	// minKeyLen is the length of a meta or value physical key with a 1 byte
 	// namespace and a 1 byte name.
 	minKeyLen = keyHeaderLen + 1 + 1 + 1 + 1 + 1
@@ -49,7 +49,7 @@ const (
 	listIDValLen = seqLen + 4
 
 	// maxListItemKeyLen is the max length of a list item physical key.
-	maxListItemKeyLen = maxKeyLen + seqLen + kvstore.MaxPartLen
+	maxListItemKeyLen = maxKeyLen + seqLen + kvstore.MaxItemIDLen
 	// maxPhysKeyLen is the largest physical key of any record family.
 	maxPhysKeyLen = maxListItemKeyLen
 
@@ -154,7 +154,7 @@ func decodeKeyPrefix(p []byte) (k kvstore.Key, prefixLen int, suffix byte, err e
 	rest := p[keyHeaderLen:]
 
 	ns := indexZero(rest)
-	if ns < 1 || ns > kvstore.MaxPartLen {
+	if ns < 1 || ns > kvstore.MaxNamespaceLen {
 		return k, 0, 0, errBadKey
 	}
 	k.NSLen = uint8(ns)
@@ -162,7 +162,7 @@ func decodeKeyPrefix(p []byte) (k kvstore.Key, prefixLen int, suffix byte, err e
 	rest = rest[ns+1:]
 
 	name := indexZero(rest)
-	if name < 1 || name > kvstore.MaxPartLen {
+	if name < 1 || name > kvstore.MaxNameLen {
 		return k, 0, 0, errBadKey
 	}
 	k.NameLen = uint8(name)
