@@ -43,7 +43,15 @@ const (
 	maxWALFsyncFlushRecords = 4096
 )
 
+const (
+	kvCommitWakeUnchanged = iota
+	kvCommitWakePartial
+	kvCommitWakeCommitted
+	kvCommitWakeCount
+)
+
 var (
+	kvCommitWakeNames = [kvCommitWakeCount]string{"unchanged", "partial", "committed"}
 	shardKindNames    = [shardKindCount]string{"run", "idem", "kv", "queue"}
 	dirNames          = [2]string{"read", "write"}
 	resultOKNames     = [2]string{"ok", "err"}
@@ -747,6 +755,9 @@ type nodeMetrics struct {
 	payloadBytesHist [shardKindCount][2]storemetrics.Hist
 
 	quorumCommitDur        [shardKindCount][2]storemetrics.Hist
+	kvCommitWaits          atomic.Int64
+	kvCommitWakes          [kvCommitWakeCount]atomic.Int64
+	kvCommitWaitDur        storemetrics.Hist
 	kvPersistDur           storemetrics.Hist
 	catchupTransfers       [2][2][3]atomic.Int64 // [delta/full][start/complete][ok/err/aborted]
 	catchupDur             [2][2]storemetrics.Hist
@@ -770,6 +781,7 @@ type nodeMetrics struct {
 	opDurationPrep        [opCount]*metrics.PreparedHistogram
 	payloadBytesPrep      [shardKindCount][2]*metrics.PreparedHistogram
 	quorumCommitPrep      [shardKindCount][2]*metrics.PreparedHistogram
+	kvCommitWaitPrep      *metrics.PreparedHistogram
 	kvPersistPrep         *metrics.PreparedHistogram
 	walFsyncPrep          *metrics.PreparedHistogram
 	coldReadDurPrep       [2]*metrics.PreparedHistogram
@@ -851,6 +863,7 @@ func (m *nodeMetrics) prepare(ctx context.Context) {
 			"shard_kind": shardKindNames[k],
 		}))
 	}
+	m.kvCommitWaitPrep, _ = metrics.PrepareStatestoreKVCommitWaitDuration(ctx, opt(nil))
 	m.kvPersistPrep, _ = metrics.PrepareStatestoreKVPersistDuration(ctx, opt(nil))
 	m.walFsyncPrep, _ = metrics.PrepareStatestoreWALFsyncDuration(ctx, opt(nil))
 	for res := range 2 {
@@ -919,6 +932,17 @@ func (m *nodeMetrics) observeCatchupPacingWait(kind ShardKind, d time.Duration) 
 	k := shardKindIndex(kind)
 	m.catchupPacingWaits[k].Add(1)
 	m.catchupPacingWaitDur[k].Observe(metrics.StatestoreMaintenanceDurationBoundaries, max(d, 0).Milliseconds())
+}
+
+func (m *nodeMetrics) observeKVCommitWait(d time.Duration, wakes [kvCommitWakeCount]int64) {
+	// Hist.Flush limits the sample count.  keep an exact count for wakes per wait.
+	m.kvCommitWaits.Add(1)
+	m.kvCommitWaitDur.Observe(metrics.StatestoreLatencyBoundaries, max(d, 0).Microseconds())
+	for i, n := range wakes {
+		if n != 0 {
+			m.kvCommitWakes[i].Add(n)
+		}
+	}
 }
 
 func (m *nodeMetrics) observeKVPersist(durUS int64) {
@@ -1329,6 +1353,11 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 	}
 
 	// 2. KV persist, catchup, lease renewal histograms, catchup counters, and rare events.
+	counter(metrics.IncrStatestoreKVCommitWaitsCounter, m.kvCommitWaits.Swap(0), nil)
+	for i, result := range kvCommitWakeNames {
+		counter(metrics.IncrStatestoreKVCommitWakeupsCounter, m.kvCommitWakes[i].Swap(0), map[string]any{"result": result})
+	}
+	m.kvCommitWaitDur.Flush(ctx, metrics.StatestoreLatencyBoundaries, m.kvCommitWaitPrep)
 	m.kvPersistDur.Flush(ctx, metrics.StatestoreLatencyBoundaries, m.kvPersistPrep)
 	for kind := range 2 {
 		for stage := range 2 {
@@ -2304,6 +2333,10 @@ func (n *Node) flushShardHealthMetrics(
 		kvPebbleFlushDelta   int64
 		kvOtherBgDelta       int64
 		kvWriteStallsDelta   int64
+		kvMemTableBatches    int64
+		kvMemTableStallUS    int64
+		kvL0Batches          int64
+		kvL0StallUS          int64
 
 		idemPersistErrDelta    int64
 		idemCompactionErrDelta int64
@@ -2321,6 +2354,11 @@ func (n *Node) flushShardHealthMetrics(
 		for _, snap := range kvSnaps {
 			mountedKV[snap.shardID] = struct{}{}
 			prev, hasPrev := m.prevKVHealth[snap.shardID]
+			p := snap.hs.Pebble
+			kvMemTableBatches += uint64Delta(p.MemTableStalledBatches, prev.Pebble.MemTableStalledBatches)
+			kvMemTableStallUS += uint64Delta(p.MemTableStallUS, prev.Pebble.MemTableStallUS)
+			kvL0Batches += uint64Delta(p.L0StalledBatches, prev.Pebble.L0StalledBatches)
+			kvL0StallUS += uint64Delta(p.L0StallUS, prev.Pebble.L0StallUS)
 			if hasPrev {
 				kvApplyErrDelta += uint64Delta(snap.hs.ApplyErrors, prev.ApplyErrors)
 				kvFlushErrDelta += uint64Delta(snap.hs.FlushErrors, prev.FlushErrors)
@@ -2381,6 +2419,10 @@ func (n *Node) flushShardHealthMetrics(
 	counter(metrics.IncrStatestoreKVPebbleBgErrorsCounter, kvPebbleFlushDelta, map[string]any{"kind": "flush"})
 	counter(metrics.IncrStatestoreKVPebbleBgErrorsCounter, kvOtherBgDelta, map[string]any{"kind": "other"})
 	counter(metrics.IncrStatestoreKVPebbleWriteStallsCounter, kvWriteStallsDelta, nil)
+	counter(metrics.IncrStatestoreKVPebbleStalledBatchesCounter, kvMemTableBatches, map[string]any{"reason": "memtable"})
+	counter(metrics.IncrStatestoreKVPebbleStalledBatchesCounter, kvL0Batches, map[string]any{"reason": "l0"})
+	counter(metrics.IncrStatestoreKVPebbleStallDurationCounter, kvMemTableStallUS, map[string]any{"reason": "memtable"})
+	counter(metrics.IncrStatestoreKVPebbleStallDurationCounter, kvL0StallUS, map[string]any{"reason": "l0"})
 
 	gauge(metrics.GaugeStatestoreIdemOverlayItems, idemOverlayItems, nil)
 	counter(metrics.IncrStatestoreIdemPersistErrorsCounter, idemPersistErrDelta, nil)

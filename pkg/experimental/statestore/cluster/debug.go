@@ -160,6 +160,10 @@ type ShardDebug struct {
 	KVPebbleOtherBgErrors       uint64              `json:"kv_pebble_other_bg_errors,omitempty"`
 	KVPebbleWriteStalls         uint64              `json:"kv_pebble_write_stalls,omitempty"`
 	KVPebbleWriteStallsActive   int32               `json:"kv_pebble_write_stalls_active,omitempty"`
+	KVPebbleMemStalledBatches   uint64              `json:"kv_pebble_memtable_stalled_batches,omitempty"`
+	KVPebbleMemStallUS          uint64              `json:"kv_pebble_memtable_stall_us,omitempty"`
+	KVPebbleL0StalledBatches    uint64              `json:"kv_pebble_l0_stalled_batches,omitempty"`
+	KVPebbleL0StallUS           uint64              `json:"kv_pebble_l0_stall_us,omitempty"`
 	KVPebbleLastBgErr           string              `json:"kv_pebble_last_bg_err,omitempty"`
 	IdemOverlayItems            int64               `json:"idem_overlay_items,omitempty"`
 	IdemPersistErrors           uint64              `json:"idem_persist_errors,omitempty"`
@@ -536,6 +540,10 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.KVPebbleOtherBgErrors = hs.Pebble.OtherBgErrors
 		sd.KVPebbleWriteStalls = hs.Pebble.WriteStallCount
 		sd.KVPebbleWriteStallsActive = hs.Pebble.WriteStallsActive
+		sd.KVPebbleMemStalledBatches = hs.Pebble.MemTableStalledBatches
+		sd.KVPebbleMemStallUS = hs.Pebble.MemTableStallUS
+		sd.KVPebbleL0StalledBatches = hs.Pebble.L0StalledBatches
+		sd.KVPebbleL0StallUS = hs.Pebble.L0StallUS
 		sd.KVPebbleLastBgErr = hs.Pebble.LastBgErr
 		if n.walCoord != nil && n.walCoord.WAL() != nil {
 			if wc := n.walCoord.WAL().CommittedLSN(ms.shardID); wc > sd.CommittedLSN {

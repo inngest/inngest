@@ -1397,6 +1397,16 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 	if lsn == 0 || r.committedLSN.Load() >= lsn {
 		return nil
 	}
+	// count wakes locally so waiters do not update a shared counter on
+	// every peer ack.
+	var wakes [kvCommitWakeCount]int64
+	measure := r.cfg.shardKind == ShardKindKV && r.cfg.metrics != nil
+	if measure {
+		start := r.cfg.Clock.MonoNow()
+		defer func() {
+			r.cfg.metrics.observeKVCommitWait(r.cfg.Clock.MonoNow()-start, wakes)
+		}()
+	}
 	for {
 		if r.committedLSN.Load() >= lsn {
 			return nil
@@ -1411,7 +1421,8 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 		}
 
 		r.mu.Lock()
-		if r.committedLSN.Load() >= lsn {
+		before := r.committedLSN.Load()
+		if before >= lsn {
 			r.mu.Unlock()
 			return nil
 		}
@@ -1468,6 +1479,16 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 			case <-ch:
 			case <-stopCh:
 				return ErrNotPrimary
+			}
+		}
+		if measure {
+			switch after := r.committedLSN.Load(); {
+			case after >= lsn:
+				wakes[kvCommitWakeCommitted]++
+			case after > before:
+				wakes[kvCommitWakePartial]++
+			default:
+				wakes[kvCommitWakeUnchanged]++
 			}
 		}
 	}

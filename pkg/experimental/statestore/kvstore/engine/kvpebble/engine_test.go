@@ -19,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1171,6 +1172,48 @@ func TestScanMetaSweepStartCursor(t *testing.T) {
 		}
 		require.Len(t, seen, len(keys), "seed %d must cover all keys across wrap-around", seed)
 	}
+}
+
+func TestApplyRecordsMemTableStall(t *testing.T) {
+	fs := &stallFS{FS: vfs.NewMem(), entered: make(chan struct{}), unblock: make(chan struct{})}
+	e := memEngine(t, Options{FS: fs, MemTableBytes: 256 << 10, DisableValueSeparation: true})
+	k := mustKey(t, 1, kvstore.KindValue, "ns", "stall-stats")
+	payload := bytes.Repeat([]byte("a"), 100<<10)
+	fs.stall.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		for lsn := uint64(1); lsn <= 8; lsn++ {
+			if err := e.Apply([]kvengine.Mutation{put(k, lsn, payload)}, lsn); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	assert.Eventually(t, func() bool {
+		return e.HealthStats().WriteStallsActive > 0
+	}, 2*time.Second, time.Millisecond)
+	close(fs.unblock)
+	require.NoError(t, <-done)
+	hs := e.HealthStats()
+	require.Positive(t, hs.MemTableStalledBatches)
+	require.Positive(t, hs.MemTableStallUS)
+}
+
+func TestBatchStallStats(t *testing.T) {
+	e := &Engine{}
+	e.recordBatchStalls(pebble.BatchCommitStats{
+		MemTableWriteStallDuration:  1600 * time.Nanosecond,
+		L0ReadAmpWriteStallDuration: 42 * time.Microsecond,
+	})
+	e.recordBatchStalls(pebble.BatchCommitStats{MemTableWriteStallDuration: 600 * time.Nanosecond})
+	e.recordBatchStalls(pebble.BatchCommitStats{})
+	hs := e.HealthStats()
+	require.Equal(t, uint64(2), hs.MemTableStalledBatches)
+	require.Equal(t, uint64(2), hs.MemTableStallUS)
+	require.Equal(t, uint64(1), hs.L0StalledBatches)
+	require.Equal(t, uint64(42), hs.L0StallUS)
+	require.Zero(t, hs.WriteStallCount)
 }
 
 func TestFlushContextRespectsDeadlineUnderWriteStall(t *testing.T) {

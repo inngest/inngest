@@ -105,12 +105,16 @@ type bgError struct {
 // PebbleHealthStats reports Pebble background error and write-stall health
 // counters for a kvpebble Engine.
 type PebbleHealthStats struct {
-	CompactionErrors  uint64
-	FlushErrors       uint64
-	OtherBgErrors     uint64
-	WriteStallCount   uint64
-	WriteStallsActive int32
-	LastBgErr         string
+	CompactionErrors       uint64
+	FlushErrors            uint64
+	OtherBgErrors          uint64
+	WriteStallCount        uint64
+	WriteStallsActive      int32
+	MemTableStalledBatches uint64
+	MemTableStallUS        uint64
+	L0StalledBatches       uint64
+	L0StallUS              uint64
+	LastBgErr              string
 }
 
 // PebbleCompactionStats reports Pebble LSM compaction backlog and L0 table
@@ -191,6 +195,11 @@ type Engine struct {
 	writeStallCount atomic.Int32
 	writeStallTotal atomic.Uint64
 	stallWake       chan struct{}
+
+	memTableStalledBatches atomic.Uint64
+	memTableStallNS        atomic.Uint64
+	l0StalledBatches       atomic.Uint64
+	l0StallNS              atomic.Uint64
 
 	// Lock-free health counters and rate limiters for Pebble EventListener.
 	compactionErrors atomic.Uint64
@@ -456,11 +465,26 @@ func (e *Engine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if err := b.Set(markerKey, e.lsnBuf[:], nil); err != nil {
 		return err
 	}
-	if err := e.db.Apply(b, pebble.NoSync); err != nil {
+	err := e.db.Apply(b, pebble.NoSync)
+	e.recordBatchStalls(b.CommitStats())
+	if err != nil {
 		return err
 	}
 	e.applied.Store(lsn)
 	return nil
+}
+
+// one batch can wait for both limits.  WriteStallBegin reports only
+// the first reason, and the next batch reset clears both durations.
+func (e *Engine) recordBatchStalls(stats pebble.BatchCommitStats) {
+	if d := stats.MemTableWriteStallDuration; d > 0 {
+		e.memTableStalledBatches.Add(1)
+		e.memTableStallNS.Add(uint64(d))
+	}
+	if d := stats.L0ReadAmpWriteStallDuration; d > 0 {
+		e.l0StalledBatches.Add(1)
+		e.l0StallNS.Add(uint64(d))
+	}
 }
 
 // AppliedLSN returns the LSN of the last Apply that completed.
@@ -614,12 +638,16 @@ func (e *Engine) HealthStats() PebbleHealthStats {
 		lastErr = *p
 	}
 	return PebbleHealthStats{
-		CompactionErrors:  e.compactionErrors.Load(),
-		FlushErrors:       e.flushErrors.Load(),
-		OtherBgErrors:     e.otherBgErrors.Load(),
-		WriteStallCount:   e.writeStallTotal.Load(),
-		WriteStallsActive: e.writeStallCount.Load(),
-		LastBgErr:         lastErr,
+		CompactionErrors:       e.compactionErrors.Load(),
+		FlushErrors:            e.flushErrors.Load(),
+		OtherBgErrors:          e.otherBgErrors.Load(),
+		WriteStallCount:        e.writeStallTotal.Load(),
+		WriteStallsActive:      e.writeStallCount.Load(),
+		MemTableStalledBatches: e.memTableStalledBatches.Load(),
+		MemTableStallUS:        e.memTableStallNS.Load() / uint64(time.Microsecond),
+		L0StalledBatches:       e.l0StalledBatches.Load(),
+		L0StallUS:              e.l0StallNS.Load() / uint64(time.Microsecond),
+		LastBgErr:              lastErr,
 	}
 }
 

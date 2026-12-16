@@ -68,6 +68,8 @@ func TestStatestoreMetrics(t *testing.T) {
 		"run_index_replay_overdrafts_total":    {fn: IncrStatestoreRunIndexReplayOverdraftsCounter},
 		"run_maintenance_errors_total":         {fn: IncrStatestoreRunMaintenanceErrorsCounter},
 		"kv_overlay_pressure_wakes_total":      {fn: IncrStatestoreKVOverlayPressureWakesCounter},
+		"kv_commit_waits_total":                {fn: IncrStatestoreKVCommitWaitsCounter},
+		"kv_commit_wakeups_total":              {fn: IncrStatestoreKVCommitWakeupsCounter},
 		"kv_persist_errors_total":              {fn: IncrStatestoreKVPersistErrorsCounter},
 		"kv_sweep_runs_total":                  {fn: IncrStatestoreKVSweepRunsCounter},
 		"kv_sweep_keys_deleted_total":          {fn: IncrStatestoreKVSweepKeysDeletedCounter},
@@ -75,6 +77,8 @@ func TestStatestoreMetrics(t *testing.T) {
 		"kv_apply_errors_total":                {fn: IncrStatestoreKVApplyErrorsCounter},
 		"kv_pebble_bg_errors_total":            {fn: IncrStatestoreKVPebbleBgErrorsCounter},
 		"kv_pebble_write_stalls_total":         {fn: IncrStatestoreKVPebbleWriteStallsCounter},
+		"kv_pebble_stalled_batches_total":      {fn: IncrStatestoreKVPebbleStalledBatchesCounter},
+		"kv_pebble_stall_duration_total":       {fn: IncrStatestoreKVPebbleStallDurationCounter, unit: "us"},
 		"kv_flush_errors_total":                {fn: IncrStatestoreKVFlushErrorsCounter},
 		"idem_persist_errors_total":            {fn: IncrStatestoreIdemPersistErrorsCounter},
 		"idem_pebble_bg_errors_total":          {fn: IncrStatestoreIdemPebbleBgErrorsCounter},
@@ -209,6 +213,13 @@ func TestStatestoreMetrics(t *testing.T) {
 				HistogramStatestoreWALFsyncDuration(ctx, 300*time.Microsecond, o)
 			},
 			prepare: PrepareStatestoreWALFsyncDuration,
+			unit:    "us",
+		},
+		"kv_commit_wait_duration": {
+			record: func(ctx context.Context, o HistogramOpt) {
+				HistogramStatestoreKVCommitWaitDuration(ctx, 350*time.Microsecond, o)
+			},
+			prepare: PrepareStatestoreKVCommitWaitDuration,
 			unit:    "us",
 		},
 		"kv_persist_duration": {
@@ -429,6 +440,11 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreKVApplyErrorsCounter(ctx, 1, cOpt)
 	IncrStatestoreKVPebbleBgErrorsCounter(ctx, 1, cOpt)
 	IncrStatestoreKVPebbleWriteStallsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVPebbleStalledBatchesCounter(ctx, 2, cOpt)
+	IncrStatestoreKVPebbleStallDurationCounter(ctx, 300, cOpt)
+	IncrStatestoreKVCommitWaitsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVCommitWakeupsCounter(ctx, 3, cOpt)
+	HistogramStatestoreKVCommitWaitDuration(ctx, 350*time.Microsecond, hOpt)
 	GaugeStatestoreKVPebbleWriteStallsActive(ctx, 0, gOpt)
 	IncrStatestoreKVFlushErrorsCounter(ctx, 1, cOpt)
 	GaugeStatestoreIdemOverlayItems(ctx, 5, gOpt)
@@ -492,7 +508,11 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	pacing := map[string]float64{
+	expected := map[string]float64{
+		"inngest_statestore_kv_pebble_stall_duration_microseconds_total":     300,
+		"inngest_statestore_kv_pebble_stalled_batches_total":                 2,
+		"inngest_statestore_kv_commit_waits_total":                           1,
+		"inngest_statestore_kv_commit_wakeups_total":                         3,
 		"inngest_statestore_catchup_pacing_reservation_horizon_microseconds": 250000,
 		"inngest_statestore_catchup_pacing_interval_microseconds":            2000,
 		"inngest_statestore_catchup_pacing_min_interval_microseconds":        1000,
@@ -504,7 +524,7 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
-		if want, ok := pacing[fam.GetName()]; ok {
+		if want, ok := expected[fam.GetName()]; ok {
 			require.Len(t, fam.Metric, 1)
 			m := fam.Metric[0]
 			if m.Gauge != nil {
@@ -512,9 +532,9 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 			} else {
 				require.Equal(t, want, m.Counter.GetValue(), fam.GetName())
 			}
-			delete(pacing, fam.GetName())
+			delete(expected, fam.GetName())
 		}
 	}
-	require.Empty(t, pacing)
-	require.Equal(t, 128, statestoreCount)
+	require.Empty(t, expected)
+	require.Equal(t, 133, statestoreCount)
 }

@@ -462,6 +462,32 @@ func GaugeStatestoreKVPersistLatencyUS(ctx context.Context, val int64, opts Gaug
 	statestoreGauge(ctx, val, "kv_persist_latency_us", "Latency of the most recent KV overlay persist flush in microseconds", "us", opts)
 }
 
+func IncrStatestoreKVCommitWaitsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_commit_waits_total", "KV replication waits that started below the requested LSN and have returned", "", opts)
+}
+
+func IncrStatestoreKVCommitWakeupsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_commit_wakeups_total", "KV commit channel wakeups by observed progress toward the requested LSN", "", opts)
+}
+
+func statestoreKVCommitWaitDurationOpt(opts HistogramOpt) HistogramOpt {
+	return statestoreHistogramOpt(
+		"kv_commit_wait_duration",
+		"Time in KV replication waits that started below the requested LSN, in microseconds",
+		"us",
+		StatestoreLatencyBoundaries,
+		opts,
+	)
+}
+
+func HistogramStatestoreKVCommitWaitDuration(ctx context.Context, dur time.Duration, opts HistogramOpt) {
+	RecordIntHistogramMetric(ctx, dur.Microseconds(), statestoreKVCommitWaitDurationOpt(opts))
+}
+
+func PrepareStatestoreKVCommitWaitDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return PrepareHistogram(ctx, statestoreKVCommitWaitDurationOpt(opts))
+}
+
 func statestoreKVPersistDurationOpt(opts HistogramOpt) HistogramOpt {
 	return statestoreHistogramOpt(
 		"kv_persist_duration",
@@ -508,6 +534,14 @@ func IncrStatestoreKVPebbleBgErrorsCounter(ctx context.Context, n int64, opts Co
 
 func IncrStatestoreKVPebbleWriteStallsCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "kv_pebble_write_stalls_total", "Pebble write stall events observed on KV shards", "", opts)
+}
+
+func IncrStatestoreKVPebbleStalledBatchesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_pebble_stalled_batches_total", "KV Pebble apply batches that stalled, counted once per reason", "", opts)
+}
+
+func IncrStatestoreKVPebbleStallDurationCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_pebble_stall_duration_total", "Time KV Pebble apply batches spent stalled, by reason", "us", opts)
 }
 
 func GaugeStatestoreKVPebbleWriteStallsActive(ctx context.Context, val int64, opts GaugeOpt) {

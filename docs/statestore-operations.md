@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (173 Metrics)](#4-complete-metrics-reference-173-metrics)
+4. [Complete Metrics Reference (178 Metrics)](#4-complete-metrics-reference-178-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
@@ -160,7 +160,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (173 Metrics)
+## 4. Complete Metrics Reference (178 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -254,7 +254,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_disk_total_bytes` | Gauge (`By`) | `volume` | Total bytes per volume (`volume="wal"` or `volume="data"`) |
 | `inngest_statestore_disk_full` | Gauge | `volume` | **`0`**; `1` when that volume (`volume="wal"` or `volume="data"`) tripped the disk-full write admission latch |
 
-### 4.4 KV & Idempotency Storage (20 Metrics)
+### 4.4 KV & Idempotency Storage (25 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -262,6 +262,9 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_kv_overlay_budget_bytes` | Gauge (`By`) | — | Total KV overlay budget (`128 MiB × mounted KV shards`) |
 | `inngest_statestore_kv_overlay_pressure_wakes_total` | Counter | — | Early persist wakes above 50% overlay; sustained rate = approaching write-bandwidth ceiling |
 | `inngest_statestore_kv_apply_lag_lsn` | Gauge | — | Max `applied - persisted` LSN lag; healthy `< 500`, warning `> 1000` |
+| `inngest_statestore_kv_commit_waits_total` | Counter | — | Calls to `Replicator.WaitCommitted` on KV shards that started below the target LSN. Counted on return, including errors and cancellations. |
+| `inngest_statestore_kv_commit_wait_duration` | Histogram (`us`) | — | Elapsed time for those calls, including reads waiting on writes. |
+| `inngest_statestore_kv_commit_wakeups_total` | Counter | `result` | Commit channel wakeups per waiter. The observed commit LSN stayed `unchanged`, advanced below the target (`partial`), or reached the target (`committed`). |
 | `inngest_statestore_kv_persist_latency_ms` | Gauge (`ms`) | — | Latest KV overlay persist flush latency (ms) |
 | `inngest_statestore_kv_persist_latency_us` | Gauge (`us`) | — | Latest KV overlay persist flush latency (us); healthy `500–800 us`, warning `> 2000 us` |
 | `inngest_statestore_kv_persist_duration` | Histogram (`us`) | — | KV overlay persist latency distribution |
@@ -271,13 +274,33 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_kv_sweep_errors_total` | Counter | — | **Must be `0`** |
 | `inngest_statestore_kv_apply_errors_total` | Counter | — | **Must be `0`** |
 | `inngest_statestore_kv_pebble_bg_errors_total` | Counter | `kind` | **Must be `0`** (`compaction`, `flush`, `other`) |
-| `inngest_statestore_kv_pebble_write_stalls_total` | Counter | — | `0` in healthy steady state; sustained rise means Pebble compaction can't keep up |
+| `inngest_statestore_kv_pebble_write_stalls_total` | Counter | — | Pebble stall events. Check the batch metrics below to distinguish flush pressure from compaction pressure. |
+| `inngest_statestore_kv_pebble_stalled_batches_total` | Counter | `reason` | Apply batches that waited for a memtable flush (`memtable`) or L0 compaction (`l0`). A batch can count once for each reason. |
+| `inngest_statestore_kv_pebble_stall_duration_total` | Counter (`us`) | `reason` | Cumulative time spent waiting for each limit, recorded when Pebble returns from apply. |
 | `inngest_statestore_kv_pebble_write_stalls_active` | Gauge | — | **`0`**; `> 0` = KV shard actively stalling writes in Pebble |
 | `inngest_statestore_kv_flush_errors_total` | Counter | — | **Must be `0`** |
 | `inngest_statestore_idem_overlay_items` | Gauge | — | Entries buffered in Idem write overlay |
 | `inngest_statestore_idem_persist_errors_total` | Counter | — | **Must be `0`** |
 | `inngest_statestore_idem_pebble_bg_errors_total` | Counter | `kind` | **Must be `0`** (`compaction`, `flush`, `other`) |
 | `inngest_statestore_idem_pebble_write_stalls_total` | Counter | — | `0` in healthy steady state |
+
+For a KV soak, compare the number of wakeups per wait with p99 wait latency.
+The histogram caps samples per flush, so use the exact wait counter for the ratio.
+The result labels describe progress when each waiter resumed. Several peer acknowledgments can arrive before it runs.
+
+```promql
+sum by (result) (rate(inngest_statestore_kv_commit_wakeups_total[5m]))
+  / scalar(sum(rate(inngest_statestore_kv_commit_waits_total[5m])))
+
+histogram_quantile(0.99, sum by (le) (rate(inngest_statestore_kv_commit_wait_duration_microseconds_bucket[5m])))
+```
+
+Compare stall time in seconds by cause over the same window. Use the change in
+`kv_pebble_memtable_stall_us` and `kv_pebble_l0_stall_us` in `/debug/shards` to locate affected shards.
+
+```promql
+sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microseconds_total[5m])) / 1e6
+```
 
 ### 4.5 Replication, Catchup, A1/A3, Leases & Controller (52 Metrics)
 
