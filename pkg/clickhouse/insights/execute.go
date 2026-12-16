@@ -350,8 +350,9 @@ func decodeJSONObjectOrArray(raw string) (any, bool) {
 	if len(trimmed) < 2 {
 		return nil, false
 	}
-	if !((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
-		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+	isObj := trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}'
+	isArr := trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']'
+	if !isObj && !isArr {
 		return nil, false
 	}
 	return decodeJSONString(trimmed)

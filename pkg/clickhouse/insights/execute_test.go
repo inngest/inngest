@@ -322,8 +322,8 @@ func TestExecuteDecodesJSONColumns(t *testing.T) {
 					[]string{
 						`{"id":"01EVT1","name":"demo/run","data":{"count":42},"meta":{"sessions":{"conversation_id":"c1"}}}`,
 					},
-					ptrStr(`{"ok":true,"n":7}`),
-					ptrStr(`"boom"`),
+					new(`{"ok":true,"n":7}`),
+					new(`"boom"`),
 					map[string]string{
 						"_inngest.app.name":       "ts-express",
 						"_inngest.started_at":     "1797357063316",
@@ -333,7 +333,7 @@ func TestExecuteDecodesJSONColumns(t *testing.T) {
 				},
 				{
 					[]string{`not-json`},
-					ptrStr(`null`),
+					new(`null`),
 					(*string)(nil),
 					map[string]string{
 						"_inngest.event.ids": `[bad`,
@@ -425,5 +425,3 @@ func TestExecuteDecodesJSONColumns(t *testing.T) {
 		require.Equal(t, ColumnTypeJSON, res.Columns[1].Type)
 	})
 }
-
-func ptrStr(s string) *string { return &s }
