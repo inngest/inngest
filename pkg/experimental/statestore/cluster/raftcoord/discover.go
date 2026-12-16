@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -442,7 +441,7 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			if targetIsVoter {
 				voterCount = curVoters - 1
 				evictedVoter = true
-				slog.Warn("raftcoord: evicted dead voter on raft address reuse; auto-voter-replacer will restore quorum once a healthy non-voter catches up",
+				c.logr.Warn("raftcoord: evicted dead voter on raft address reuse; auto-voter-replacer will restore quorum once a healthy non-voter catches up",
 					"node_id", c.cfg.ID,
 					"evicted_voter", oldID,
 					"joining_node", id,
@@ -613,7 +612,7 @@ func (c *RaftCoordinator) discoverRound() string {
 	}
 	if err != nil && c.ctx.Err() == nil {
 		if shouldLog, consecutive, suppressed := c.discoverWarn.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
-			slog.Warn("raftcoord: discovery round failed",
+			c.logr.Warn("raftcoord: discovery round failed",
 				"node_id", c.cfg.ID,
 				"result", result,
 				"err", err,

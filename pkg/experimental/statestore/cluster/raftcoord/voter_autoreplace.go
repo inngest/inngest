@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
 	"time"
@@ -433,7 +432,7 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 	if !ok {
 		noCandErr := fmt.Errorf("no healthy non-voter available to replace dead voter %q", dead.id)
 		if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(nowMono, c.clock.Now(), noCandErr); shouldLog {
-			slog.Warn("raftcoord: dead voter eligible for replacement but no healthy non-voter available; keeping current voter set intact",
+			c.logr.Warn("raftcoord: dead voter eligible for replacement but no healthy non-voter available; keeping current voter set intact",
 				"node_id", c.cfg.ID,
 				"dead_voter", dead.id,
 				"dead_for", dead.deadFor.String(),
@@ -569,7 +568,7 @@ func (c *RaftCoordinator) refreshLastSeen(term uint64, servers []raft.Server, tb
 		LeaderNowMS: nowMS,
 	}); err != nil {
 		if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(nowMono, c.clock.Now(), err); shouldLog {
-			slog.Warn("raftcoord: failed to record last seen time of live members",
+			c.logr.Warn("raftcoord: failed to record last seen time of live members",
 				"node_id", c.cfg.ID,
 				"members", seen,
 				"err", err,
@@ -692,7 +691,7 @@ func (c *RaftCoordinator) pruneRemovedNonvoters(term uint64, nonvoters []raft.Se
 		cancel()
 		if err != nil {
 			if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
-				slog.Warn("raftcoord: failed to prune removed non-voter from Raft configuration",
+				c.logr.Warn("raftcoord: failed to prune removed non-voter from Raft configuration",
 					"node_id", c.cfg.ID,
 					"removed_nonvoter", id,
 					"err", err,
@@ -704,7 +703,7 @@ func (c *RaftCoordinator) pruneRemovedNonvoters(term uint64, nonvoters []raft.Se
 		}
 		prevIdx = rmIdx
 		pruned = true
-		slog.Info("raftcoord: pruned removed or dead non-voter from Raft configuration",
+		c.logr.Info("raftcoord: pruned removed or dead non-voter from Raft configuration",
 			"node_id", c.cfg.ID,
 			"removed_nonvoter", id,
 			"dead", dead[id],
@@ -718,7 +717,7 @@ func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, de
 		return
 	}
 
-	slog.Warn("raftcoord: initiating automatic dead-voter replacement",
+	c.logr.Warn("raftcoord: initiating automatic dead-voter replacement",
 		"node_id", c.cfg.ID,
 		"old_voter", deadID,
 		"new_voter", cand.id,
@@ -750,7 +749,7 @@ func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, de
 	c.autoReplaceMu.Unlock()
 	c.autoReplace.warnLimiter.Succeed()
 
-	slog.Info("raftcoord: automatic dead-voter replacement succeeded",
+	c.logr.Info("raftcoord: automatic dead-voter replacement succeeded",
 		"node_id", c.cfg.ID,
 		"old_voter", deadID,
 		"new_voter", cand.id,
@@ -765,7 +764,7 @@ func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand non
 		return
 	}
 
-	slog.Warn("raftcoord: promoting healthy caught-up non-voter to restore the voter target",
+	c.logr.Warn("raftcoord: promoting healthy caught-up non-voter to restore the voter target",
 		"node_id", c.cfg.ID,
 		"target_voters", c.targetVoters(),
 		"new_voter", cand.id,
@@ -794,7 +793,7 @@ func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand non
 	c.autoReplaceMu.Unlock()
 	c.autoReplace.warnLimiter.Succeed()
 
-	slog.Info("raftcoord: promoted non-voter to restore the voter target",
+	c.logr.Info("raftcoord: promoted non-voter to restore the voter target",
 		"node_id", c.cfg.ID,
 		"new_voter", cand.id,
 		"new_az", cand.az,
@@ -892,7 +891,7 @@ func (c *RaftCoordinator) recordAutoReplaceFailure(err error, action, oldID, new
 	c.autoReplaceMu.Unlock()
 
 	if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(nowMono, c.clock.Now(), err); shouldLog {
-		slog.Warn("raftcoord: automatic voter replacement failed",
+		c.logr.Warn("raftcoord: automatic voter replacement failed",
 			"node_id", c.cfg.ID,
 			"action", action,
 			"old_voter", oldID,
@@ -1060,7 +1059,7 @@ func (c *RaftCoordinator) syncPromotedVoterMetadata(ctx context.Context, term ui
 		Type: cluster.CmdRegisterNode,
 		Node: updated,
 	}); err != nil {
-		slog.Warn("raftcoord: failed to sync promoted voter flag in routing table",
+		c.logr.Warn("raftcoord: failed to sync promoted voter flag in routing table",
 			"node_id", c.cfg.ID,
 			"promoted_voter", nodeID,
 			"err", err,

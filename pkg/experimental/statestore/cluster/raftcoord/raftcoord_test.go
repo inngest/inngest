@@ -1032,3 +1032,299 @@ func TestOnLoseLeadershipReturnsInfiniteGraceAndPreventsElectionBypass(t *testin
 	after, _ := leader1.coord.Table().Shard(shard.ShardID)
 	require.Equal(t, shard.Primary, after.Primary)
 }
+
+func TestCloseTransfersLeadershipFast(t *testing.T) {
+	// Use a long ElectionTimeout (3s) so an ungraceful leader shutdown would
+	// take ~3s+ to elect a new leader, while graceful LeadershipTransfer on
+	// Close() hands off leadership well within 1500ms.
+	slowElectionRaft := func(conf *raft.Config) {
+		conf.HeartbeatTimeout = 3 * time.Second
+		conf.ElectionTimeout = 3 * time.Second
+		conf.LeaderLeaseTimeout = 1500 * time.Millisecond
+		conf.CommitTimeout = 10 * time.Millisecond
+		conf.SnapshotThreshold = 1024
+	}
+
+	tc := newRaftTestCluster(t, 3, func(cfg *raftcoord.Config) {
+		cfg.TuneRaft = slowElectionRaft
+	})
+	leader := tc.waitLeader()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := leader.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: tc.nodes[0].addr, AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: tc.nodes[1].addr, AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: tc.nodes[2].addr, AZ: "az-c", BootID: "b3", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+
+	// Wait for followers to apply version 1 so both are caught up.
+	for _, n := range tc.nodes {
+		tbl, watchErr := n.coord.Watch(ctx, 0)
+		require.NoError(t, watchErr)
+		require.Equal(t, uint64(1), tbl.Version)
+	}
+
+	// Non-leader TransferLeadership is a no-op.
+	for _, n := range tc.nodes {
+		if n != leader {
+			require.NoError(t, n.coord.TransferLeadership(ctx))
+			break
+		}
+	}
+
+	// Closing the leader must transfer leadership cleanly and much faster than ElectionTimeout.
+	start := time.Now()
+	leader.killed = true
+	require.NoError(t, leader.coord.Close())
+
+	var newLeader *raftNode
+	require.Eventually(t, func() bool {
+		for _, n := range tc.nodes {
+			if n.killed {
+				continue
+			}
+			if n.coord.IsLeader() {
+				newLeader = n
+				return true
+			}
+		}
+		return false
+	}, 1500*time.Millisecond, 5*time.Millisecond, "new leader should be elected via LeadershipTransfer well before 3s ElectionTimeout")
+	require.Less(t, time.Since(start), 1500*time.Millisecond)
+	require.NotEqual(t, leader.id, newLeader.id)
+
+	// Proposals succeed immediately on the new leader.
+	tbl, err := newLeader.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     "n4",
+			Addr:   "10.0.4.1:7000",
+			AZ:     "az-d",
+			BootID: "b4",
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, tbl.Nodes, "n4")
+
+	// Calling Close() again on the already-closed leader is a safe no-op.
+	require.NoError(t, leader.coord.Close())
+}
+
+// blockingTimeoutNowTransport wraps an InmemTransport and blocks TimeoutNow
+// RPCs until releaseCh is closed, making LeadershipTransfer stall
+// deterministically in tests without relying on network timing.
+type blockingTimeoutNowTransport struct {
+	*raft.InmemTransport
+	entered   chan struct{}
+	once      sync.Once
+	releaseCh chan struct{}
+}
+
+func (b *blockingTimeoutNowTransport) TimeoutNow(
+	id raft.ServerID,
+	target raft.ServerAddress,
+	args *raft.TimeoutNowRequest,
+	resp *raft.TimeoutNowResponse,
+) error {
+	b.once.Do(func() { close(b.entered) })
+	<-b.releaseCh
+	return errors.New("TimeoutNow blocked by test")
+}
+
+func TestCloseImmediateSkipsLeadershipTransfer(t *testing.T) {
+	// Wrap every node's transport so any LeadershipTransfer RPC blocks until
+	// releaseCh is closed. CloseImmediate() must bypass TransferLeadership
+	// completely (never invoking TimeoutNow) and shut down immediately.
+	slowElectionRaft := func(conf *raft.Config) {
+		conf.HeartbeatTimeout = 2 * time.Second
+		conf.ElectionTimeout = 2 * time.Second
+		conf.LeaderLeaseTimeout = 2 * time.Second
+		conf.CommitTimeout = 10 * time.Millisecond
+		conf.SnapshotThreshold = 1024
+	}
+
+	wrappers := make(map[string]*blockingTimeoutNowTransport)
+	releaseCh := make(chan struct{})
+	t.Cleanup(func() { close(releaseCh) })
+
+	tc := newRaftTestCluster(t, 3, func(cfg *raftcoord.Config) {
+		cfg.TuneRaft = slowElectionRaft
+		cfg.ApplyTimeout = 2 * time.Second
+		w := &blockingTimeoutNowTransport{
+			InmemTransport: cfg.RaftTransport.(*raft.InmemTransport),
+			entered:        make(chan struct{}),
+			releaseCh:      releaseCh,
+		}
+		wrappers[cfg.ID] = w
+		cfg.RaftTransport = w
+	})
+	leader := tc.waitLeader()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := leader.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: tc.nodes[0].addr, AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: tc.nodes[1].addr, AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: tc.nodes[2].addr, AZ: "az-c", BootID: "b3", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	for _, n := range tc.nodes {
+		tbl, watchErr := n.coord.Watch(ctx, 0)
+		require.NoError(t, watchErr)
+		require.Equal(t, uint64(1), tbl.Version)
+	}
+
+	start := time.Now()
+	leader.killed = true
+	require.NoError(t, leader.coord.CloseImmediate())
+	elapsed := time.Since(start)
+
+	require.Less(t, elapsed, 500*time.Millisecond, "CloseImmediate must not block on Raft LeadershipTransfer")
+	select {
+	case <-wrappers[leader.id].entered:
+		t.Fatalf("CloseImmediate unexpectedly attempted TimeoutNow leadership transfer")
+	default:
+	}
+	require.Equal(t, "Shutdown", leader.coord.RaftStats().State)
+
+	// Subsequent Close / CloseImmediate calls are safe no-ops returning the cached error.
+	require.NoError(t, leader.coord.Close())
+	require.NoError(t, leader.coord.CloseImmediate())
+
+	// Close remaining nodes cleanly without hitting the blocked TimeoutNow.
+	for _, n := range tc.nodes {
+		if !n.killed {
+			n.killed = true
+			require.NoError(t, n.coord.CloseImmediate())
+		}
+	}
+}
+
+func TestCloseConcurrentWaitsForShutdown(t *testing.T) {
+	// Stall TimeoutNow inside the first Close() call so shutdown stays
+	// in-flight deterministically. Concurrent Close() / CloseImmediate()
+	// callers MUST block until the first Close() finishes shutting down Raft,
+	// rather than returning nil prematurely.
+	slowElectionRaft := func(conf *raft.Config) {
+		conf.HeartbeatTimeout = 2 * time.Second
+		conf.ElectionTimeout = 2 * time.Second
+		conf.LeaderLeaseTimeout = 2 * time.Second
+		conf.CommitTimeout = 10 * time.Millisecond
+		conf.SnapshotThreshold = 1024
+	}
+
+	wrappers := make(map[string]*blockingTimeoutNowTransport)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	t.Cleanup(release)
+
+	tc := newRaftTestCluster(t, 3, func(cfg *raftcoord.Config) {
+		cfg.TuneRaft = slowElectionRaft
+		cfg.ApplyTimeout = 2 * time.Second
+		w := &blockingTimeoutNowTransport{
+			InmemTransport: cfg.RaftTransport.(*raft.InmemTransport),
+			entered:        make(chan struct{}),
+			releaseCh:      releaseCh,
+		}
+		wrappers[cfg.ID] = w
+		cfg.RaftTransport = w
+	})
+	leader := tc.waitLeader()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := leader.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: tc.nodes[0].addr, AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: tc.nodes[1].addr, AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: tc.nodes[2].addr, AZ: "az-c", BootID: "b3", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	for _, n := range tc.nodes {
+		tbl, watchErr := n.coord.Watch(ctx, 0)
+		require.NoError(t, watchErr)
+		require.Equal(t, uint64(1), tbl.Version)
+	}
+	curVersion := leader.coord.Table().Version
+
+	leader.killed = true
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- leader.coord.Close()
+	}()
+
+	// Wait until the first Close() is deterministically blocked inside TransferLeadership.
+	select {
+	case <-wrappers[leader.id].entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first Close() to enter LeadershipTransfer")
+	}
+
+	type callerResult struct {
+		err      error
+		state    string
+		watchErr error
+	}
+	results := make(chan callerResult, 2)
+	runConcurrent := func(fn func() error) {
+		err := fn()
+		state := leader.coord.RaftStats().State
+		watchCtx, watchCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, watchErr := leader.coord.Watch(watchCtx, curVersion)
+		watchCancel()
+		results <- callerResult{
+			err:      err,
+			state:    state,
+			watchErr: watchErr,
+		}
+	}
+
+	go runConcurrent(leader.coord.Close)
+	go runConcurrent(leader.coord.CloseImmediate)
+
+	// Neither concurrent caller may return while the first Close() is still blocked.
+	select {
+	case res := <-results:
+		t.Fatalf("concurrent Close caller returned before shutdown completed (state=%q err=%v)", res.state, res.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Unblock TransferLeadership so the first Close() completes shutdown.
+	release()
+
+	for range 2 {
+		select {
+		case res := <-results:
+			require.NoError(t, res.err)
+			require.Equal(t, "Shutdown", res.state, "concurrent Close caller returned before Raft shutdown completed")
+			require.ErrorIs(t, res.watchErr, context.Canceled, "concurrent Close caller returned before coordinator marked closed")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent Close caller to return")
+		}
+	}
+	require.NoError(t, <-firstDone)
+
+	for _, n := range tc.nodes {
+		if !n.killed {
+			n.killed = true
+			require.NoError(t, n.coord.CloseImmediate())
+		}
+	}
+}

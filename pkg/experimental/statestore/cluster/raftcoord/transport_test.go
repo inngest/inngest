@@ -407,3 +407,56 @@ func TestLoopbackOnlyEnforcement(t *testing.T) {
 	_, err = layer.Dial("192.0.2.1:7000", 100*time.Millisecond)
 	require.ErrorIs(t, err, ErrLoopbackOnly)
 }
+
+func TestRaftAdvertiseAddr(t *testing.T) {
+	// Plaintext bind on 0.0.0.0:0 with explicit loopback RaftAdvertiseAddr.
+	advPort := freeLoopbackAddrs(t, 1)[0]
+	trans, err := tcpTransport("0.0.0.0:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: advPort,
+	})
+	require.NoError(t, err)
+	require.Equal(t, raft.ServerAddress(advPort), trans.LocalAddr())
+	require.NoError(t, trans.(raft.WithClose).Close())
+
+	// Plaintext bind on 0.0.0.0:0 with RaftAdvertiseAddr port 0 substitutes the bound port.
+	transZero, err := tcpTransport("0.0.0.0:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: "127.0.0.1:0",
+	})
+	require.NoError(t, err)
+	host, port, err := net.SplitHostPort(string(transZero.LocalAddr()))
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", host)
+	require.NotEqual(t, "0", port)
+	require.NoError(t, transZero.(raft.WithClose).Close())
+
+	// LoopbackOnly rejects a non-loopback RaftAdvertiseAddr even when bind is loopback.
+	_, err = tcpTransport("127.0.0.1:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: "10.0.0.5:7000",
+		LoopbackOnly:      true,
+	})
+	require.ErrorIs(t, err, ErrLoopbackOnly)
+
+	// Full RaftCoordinator binding 0.0.0.0:0 with a separate RaftAdvertiseAddr
+	// propagates the advertised address into RaftAddr(), LocalAddr(), and Raft configuration.
+	c, err := New(Config{
+		ID:                "adv-n1",
+		Addr:              "127.0.0.1:17901",
+		RaftAddr:          "0.0.0.0:0",
+		RaftAdvertiseAddr: advPort,
+		Peers: []Peer{
+			{ID: "adv-n1", RaftAddr: "0.0.0.0:0", Addr: "127.0.0.1:17901", Voter: true},
+		},
+		InMemory: true,
+		TuneRaft: fastInternalRaft,
+	})
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+
+	require.Equal(t, advPort, c.RaftAddr())
+	require.Equal(t, raft.ServerAddress(advPort), c.ownedTrans.LocalAddr())
+
+	cfg, err := c.Configuration()
+	require.NoError(t, err)
+	require.Len(t, cfg.Servers, 1)
+	require.Equal(t, raft.ServerAddress(advPort), cfg.Servers[0].Address)
+}

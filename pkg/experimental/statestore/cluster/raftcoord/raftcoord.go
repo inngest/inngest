@@ -53,7 +53,10 @@ type Config struct {
 	ID       string
 	Addr     string
 	RaftAddr string
-	Peers    []Peer
+	// RaftAdvertiseAddr is the routable Raft TCP address advertised to peers;
+	// defaults to the bound RaftAddr when empty.
+	RaftAdvertiseAddr string
+	Peers             []Peer
 	// NoBootstrap skips Raft bootstrap when starting a new node that will be
 	// added to an existing cluster via AddNonvoter/AddVoter.
 	NoBootstrap bool
@@ -180,6 +183,7 @@ type RaftCoordinator struct {
 	clock           sys.Clock
 	applyTimeout    time.Duration
 	raftAddr        string
+	logr            *slog.Logger
 	discoveryClient DiscoveryClient
 	leases          *cluster.CoordinatorLeaseBook
 	raft            *raft.Raft
@@ -221,6 +225,9 @@ type RaftCoordinator struct {
 	onBeforeFSMApply atomic.Pointer[func(*raft.Log)]
 
 	metrics coordMetrics
+
+	closeOnce sync.Once
+	closeErr  error
 
 	mu      sync.Mutex
 	table   *cluster.Table
@@ -290,11 +297,20 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		applyTimeout = defaultApplyTimeout
 	}
 
+	var logr *slog.Logger
+	if cfg.Logger != nil {
+		logr = cfg.Logger.SLog()
+	}
+	if logr == nil {
+		logr = slog.Default()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &RaftCoordinator{
 		cfg:             cfg,
 		clock:           clk,
 		applyTimeout:    applyTimeout,
+		logr:            logr,
 		leases:          cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
 		ctx:             ctx,
 		cancel:          cancel,
@@ -418,7 +434,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	if local := string(trans.LocalAddr()); local != "" {
 		c.raftAddr = local
 	} else {
-		c.raftAddr = raftAddr
+		c.raftAddr = cmp.Or(cfg.RaftAdvertiseAddr, raftAddr)
 	}
 
 	progress, raftTrans := wrapProgressTransport(trans, c.gate)
@@ -456,7 +472,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 			membership.Servers = append(membership.Servers, raft.Server{
 				Suffrage: suffrage,
 				ID:       c.raftID,
-				Address:  raft.ServerAddress(cmp.Or(p.RaftAddr, c.raftAddr)),
+				Address:  raft.ServerAddress(cmp.Or(c.raftAddr, p.RaftAddr)),
 			})
 		}
 		if err := raft.BootstrapCluster(conf, logs, stable, snaps, raftTrans, membership); err != nil {
@@ -544,6 +560,11 @@ func nodeIDOf(id raft.ServerID) string {
 // RaftID returns the Raft server ID of this process.
 func (c *RaftCoordinator) RaftID() string {
 	return string(c.raftID)
+}
+
+// RaftAddr returns the advertised Raft TCP address of this coordinator.
+func (c *RaftCoordinator) RaftAddr() string {
+	return c.raftAddr
 }
 
 // selfIsVoter reports whether this server is a voter in its own latest Raft
@@ -733,7 +754,7 @@ func (c *RaftCoordinator) watchLeadership() {
 		case <-c.stopCh:
 			return
 		case isLeader := <-leaderCh:
-			slog.Info("raftcoord: leadership state changed",
+			c.logr.Info("raftcoord: leadership state changed",
 				"node_id", c.cfg.ID,
 				"is_leader", isLeader,
 				"term", c.raft.CurrentTerm(),
@@ -1571,43 +1592,109 @@ func (c *RaftCoordinator) waitIndexFuture(ctx context.Context, f raft.IndexFutur
 	}
 }
 
-// Close shuts down background loops, the Raft instance, and backing stores.
-func (c *RaftCoordinator) Close() error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+// TransferLeadership asks HashiCorp Raft to transfer leadership to another
+// caught-up voter in the cluster. It is a no-op when this coordinator is not
+// the leader or when the cluster has fewer than two voting members.
+func (c *RaftCoordinator) TransferLeadership(ctx context.Context) error {
+	if c.raft == nil || c.raft.State() != raft.Leader {
 		return nil
 	}
-	c.closed = true
-	close(c.changed)
-	c.mu.Unlock()
-
-	c.cancel()
-	close(c.stopCh)
-	close(c.gate.stop)
-	c.bgWG.Wait()
-
-	if c.observer != nil {
-		c.raft.DeregisterObserver(c.observer)
-	}
-	c.onLoseLeadership()
-
-	var firstErr error
-	if err := c.raft.Shutdown().Error(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	if c.boltStore != nil {
-		if err := c.boltStore.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	cfgFuture := c.raft.GetConfiguration()
+	if err := cfgFuture.Error(); err == nil {
+		voters := 0
+		for _, srv := range cfgFuture.Configuration().Servers {
+			if srv.Suffrage == raft.Voter {
+				voters++
+			}
+		}
+		if voters < 2 {
+			return nil
 		}
 	}
-	if c.ownedTrans != nil {
-		if cl, ok := c.ownedTrans.(raft.WithClose); ok {
-			if err := cl.Close(); err != nil && firstErr == nil {
+	f := c.raft.LeadershipTransfer()
+	done := make(chan error, 1)
+	go func() {
+		done <- f.Error()
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		if errors.Is(err, raft.ErrNotLeader) {
+			return nil
+		}
+		return mapRaftErr(err)
+	}
+}
+
+// Close gracefully transfers Raft leadership when this coordinator is the
+// leader, then shuts down background loops, the Raft instance, and backing
+// stores. Concurrent callers block until shutdown completes and receive the
+// same error.
+func (c *RaftCoordinator) Close() error {
+	return c.close(true)
+}
+
+// CloseImmediate shuts down background loops, the Raft instance, and backing
+// stores without attempting a Raft leadership transfer first. Callers that
+// already handled (or deliberately skipped/aborted) leadership transfer, such
+// as Store.Stop, use CloseImmediate to avoid blocking up to 2s on a redundant
+// or unwanted transfer. Concurrent callers block until shutdown completes and
+// receive the same error.
+func (c *RaftCoordinator) CloseImmediate() error {
+	return c.close(false)
+}
+
+func (c *RaftCoordinator) close(transferLeadership bool) error {
+	c.closeOnce.Do(func() {
+		if transferLeadership && c.raft != nil && c.raft.State() == raft.Leader {
+			transferTimeout := min(2*time.Second, c.applyTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
+			err := c.TransferLeadership(ctx)
+			cancel()
+			if err != nil {
+				c.logr.Warn("raftcoord: graceful leadership transfer before shutdown failed",
+					"node_id", c.cfg.ID,
+					"err", err,
+				)
+			}
+		}
+
+		c.mu.Lock()
+		if !c.closed {
+			c.closed = true
+			close(c.changed)
+		}
+		c.mu.Unlock()
+
+		c.cancel()
+		close(c.stopCh)
+		close(c.gate.stop)
+		c.bgWG.Wait()
+
+		if c.observer != nil {
+			c.raft.DeregisterObserver(c.observer)
+		}
+		c.onLoseLeadership()
+
+		var firstErr error
+		if err := c.raft.Shutdown().Error(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if c.boltStore != nil {
+			if err := c.boltStore.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-	}
-	c.flushMetrics(context.Background(), false)
-	return firstErr
+		if c.ownedTrans != nil {
+			if cl, ok := c.ownedTrans.(raft.WithClose); ok {
+				if err := cl.Close(); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		c.flushMetrics(context.Background(), false)
+		c.closeErr = firstErr
+	})
+	return c.closeErr
 }

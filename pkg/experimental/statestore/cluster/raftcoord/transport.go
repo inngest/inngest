@@ -2,6 +2,7 @@ package raftcoord
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -71,14 +72,20 @@ func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config, err error) 
 	return serverTLS, clientTLS, nil
 }
 
-// tcpTransport builds a HashiCorp Raft TCP transport listening at addr. When
-// TLS or LoopbackOnly is configured, it wraps Raft's network transport in a
-// rafttls.StreamLayer; otherwise it uses raft.NewTCPTransport directly.
-func tcpTransport(addr string, timeout time.Duration, logOut io.Writer, cfg Config) (raft.Transport, error) {
-	if cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
-		return nil, fmt.Errorf("%w: raft address %q", ErrLoopbackOnly, addr)
+// tcpTransport builds a HashiCorp Raft TCP transport listening at bindAddr and
+// advertising cfg.RaftAdvertiseAddr (defaulting to the bound bindAddr). When
+// TLS or LoopbackOnly is configured, or when RaftAdvertiseAddr uses port 0, it
+// wraps Raft's network transport in a rafttls.StreamLayer; otherwise it uses
+// raft.NewTCPTransport directly.
+func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg Config) (raft.Transport, error) {
+	advStr := cmp.Or(cfg.RaftAdvertiseAddr, bindAddr)
+	if cfg.LoopbackOnly && !IsLoopbackAddr(bindAddr) {
+		return nil, fmt.Errorf("%w: raft address %q", ErrLoopbackOnly, bindAddr)
 	}
-	advertise, err := net.ResolveTCPAddr("tcp", addr)
+	if cfg.LoopbackOnly && !IsLoopbackAddr(advStr) {
+		return nil, fmt.Errorf("%w: raft advertise address %q", ErrLoopbackOnly, advStr)
+	}
+	advertise, err := net.ResolveTCPAddr("tcp", advStr)
 	if err != nil {
 		return nil, err
 	}
@@ -94,10 +101,22 @@ func tcpTransport(addr string, timeout time.Duration, logOut io.Writer, cfg Conf
 		return nil, err
 	}
 	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly {
-		return raft.NewTCPTransport(addr, advertise, 3, timeout, logOut)
+		if cfg.RaftAdvertiseAddr == "" {
+			var adv net.Addr = advertise
+			if advertise.Port == 0 {
+				adv = nil
+			}
+			return raft.NewTCPTransport(bindAddr, adv, 3, timeout, logOut)
+		}
+		if advertise.Port != 0 {
+			return raft.NewTCPTransport(bindAddr, advertise, 3, timeout, logOut)
+		}
+		// AdvertiseAddr uses port 0: fall through to rafttls.Listen so the
+		// bound listener port is substituted into the advertised TCP address.
 	}
 
-	layer, err := rafttls.Listen(addr, rafttls.Config{
+	layer, err := rafttls.Listen(bindAddr, rafttls.Config{
+		AdvertiseAddr:    cfg.RaftAdvertiseAddr,
 		ServerTLS:        serverTLS,
 		ClientTLS:        clientTLS,
 		LoopbackOnly:     cfg.LoopbackOnly,
