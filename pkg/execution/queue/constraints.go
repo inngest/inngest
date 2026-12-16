@@ -504,7 +504,8 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		}
 	}
 
-	switch q.hasReusableCapacityLease(item, now) || (enrichRefillLease && activeRefillLease) {
+	// An expired refill ID can still replay a successful dispatch update.
+	switch q.hasReusableCapacityLease(item, now) || (enrichRefillLease && item.CapacityLease != nil) {
 	case true:
 		// in this case, key queues claimed a bunch of constraints up front and we already have some
 		// capacity claimed.
@@ -550,7 +551,12 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			case errors.Is(err, constraintapi.ErrAddLeaseConstraintsUnsupported):
 				// A mixed-version deployment can still use the dispatch path
 				// for backends that do not support atomic extension.
-				if !q.hasReusableCapacityLease(item, now) {
+				switch {
+				case !activeRefillLease:
+					item.CapacityLease = nil
+					constraintItems = constraintItemsFromBacklog(backlog, constraints)
+					config = ConstraintConfigFromConstraints(constraints)
+				case !q.hasReusableCapacityLease(item, now):
 					if err := q.renewRefillLease(ctx, *shadowPart.AccountID, item); err != nil {
 						return ItemLeaseConstraintCheckResult{}, err
 					}
@@ -561,11 +567,12 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 				result.LimitingConstraint = enums.QueueConstraintSemaphore
 				result.ExhaustedSemaphores = exhaustedSemaphores(exhausted)
 				return result, nil
-			case res.LeaseID != nil:
-				result.CapacityLease = &CapacityLease{
-					LeaseID:    *res.LeaseID,
-					IssuedAtMS: current.IssuedAtMS,
+			case res.LeaseID != nil && res.LeaseID.Timestamp().After(q.Clock().Now()):
+				lease, err := q.prepareUpdatedCapacityLease(ctx, *shadowPart.AccountID, *res.LeaseID, current.IssuedAtMS)
+				if err != nil {
+					return ItemLeaseConstraintCheckResult{}, err
 				}
+				result.CapacityLease = lease
 				return result, nil
 			default:
 				// The lease disappeared before dispatch. Claim all applicable
@@ -694,6 +701,19 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		IssuedAtMS: now.UnixMilli(),
 	}
 	return result, nil
+}
+
+func (q *queueProcessor) prepareUpdatedCapacityLease(ctx context.Context, accountID uuid.UUID, leaseID ulid.ULID, issuedAtMS int64) (*CapacityLease, error) {
+	item := &QueueItem{CapacityLease: &CapacityLease{LeaseID: leaseID, IssuedAtMS: issuedAtMS}}
+	if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+		if err := q.renewRefillLease(ctx, accountID, item); err != nil {
+			return nil, err
+		}
+		if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+			return nil, fmt.Errorf("refreshed capacity lease expires before first renewal")
+		}
+	}
+	return item.CapacityLease, nil
 }
 
 func (q *queueProcessor) renewRefillLease(ctx context.Context, accountID uuid.UUID, item *QueueItem) error {

@@ -19,7 +19,7 @@ import (
 )
 
 func TestConnectDispatchUsesOneCapacityLease(t *testing.T) {
-	for _, ending := range []string{"short", "renewed", "abandoned"} {
+	for _, ending := range []string{"short", "renewed", "abandoned", "replayed"} {
 		t.Run(ending, func(t *testing.T) {
 			ctx := t.Context()
 			clock := clockwork.NewFakeClock()
@@ -86,12 +86,31 @@ func TestConnectDispatchUsesOneCapacityLease(t *testing.T) {
 				// capacity in one request and release it immediately.
 			}
 
+			if ending == "replayed" {
+				advance(11 * time.Second)
+			}
 			admitted, err := q.ItemLeaseConstraintCheck(ctx, &part, &backlog, config, loaded, clock.Now())
 			require.NoError(t, err)
 			require.NotNil(t, admitted.CapacityLease)
 			id := admitted.CapacityLease.LeaseID
 			require.NotEqual(t, original, id)
 			checkWorkerUsage(1)
+
+			if ending == "replayed" {
+				// Dispatch succeeded, but the caller lost its response. The
+				// queue still only knows the original refill lease ID.
+				advance(20 * time.Second)
+				require.True(t, clock.Now().After(original.Timestamp()))
+				require.Equal(t, 10*time.Second, id.Timestamp().Sub(clock.Now().Truncate(time.Millisecond)))
+
+				replayed, err := q.ItemLeaseConstraintCheck(ctx, &part, &backlog, config, loaded, clock.Now())
+				require.NoError(t, err)
+				require.NotNil(t, replayed.CapacityLease)
+				require.Equal(t, admitted.CapacityLease.IssuedAtMS, replayed.CapacityLease.IssuedAtMS)
+				require.Greater(t, replayed.CapacityLease.LeaseID.Timestamp().Sub(clock.Now()), 17*time.Second)
+				id = replayed.CapacityLease.LeaseID
+				checkWorkerUsage(1)
+			}
 
 			if ending == "renewed" {
 				for range 3 {

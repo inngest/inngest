@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/logger"
@@ -55,8 +56,12 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 	}
 
 	idempotencyKey := r.keyOperationIdempotency(req.AccountID, "ext", req.IdempotencyKey)
+	operationTTL := r.operationIdempotencyTTL
 	var additionData []byte
 	if len(additions) > 0 {
+		// Dispatch retries start from the original refill lease ID.
+		operationTTL = max(operationTTL, (req.Duration + time.Second - 1).Truncate(time.Second))
+
 		additionData, err = json.Marshal(additions)
 		if err != nil {
 			return nil, errs.Wrap(0, false, "invalid additional semaphores: %w", err)
@@ -87,7 +92,7 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 		newLeaseID.String(),
 		now.UnixMilli(), // current time in milliseconds for throttle
 		leaseExpiry.UnixMilli(),
-		int(r.operationIdempotencyTTL.Seconds()),
+		int(operationTTL.Seconds()),
 		enableDebugLogsVal,
 	})
 	if err != nil {

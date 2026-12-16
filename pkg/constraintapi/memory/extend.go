@@ -161,6 +161,10 @@ func (m *Manager) rotateLease(nowMS, leaseExpiryMS int64, req *constraintapi.Cap
 	// a reclaim of the new lease is always logged after it
 	newSeq, _ := m.slab.alloc(nowMS, leaseExpiryMS, newReqID)
 	idemExpiryMS := idemExpiry(nowMS, m.operationIdempotencyTTL)
+	if len(additions) > 0 {
+		// Dispatch retries start from the original refill lease ID.
+		idemExpiryMS = max(idemExpiryMS, leaseExpiryMS)
+	}
 	var batch *Batch
 	if l := m.log.Load(); l != nil {
 		record := Record{
