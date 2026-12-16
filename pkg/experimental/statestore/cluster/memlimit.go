@@ -42,16 +42,16 @@ const (
 	DefaultPerShardMaxRunArenaBytes int64 = 512 << 20 // 512 MiB
 
 	// DefaultPerShardMaxQueueArenaBytes caps any single Queue shard's off-heap
-	// user-data arena when deriving per-shard caps from the node-wide 15% Queue
-	// arena budget. Aligned with DefaultPerShardMaxRunArenaBytes (512 MiB) so
-	// dedicated or low-shard-count high-RAM nodes utilize their budgeted RAM
-	// without premature cold spills, while dense/small-RAM nodes remain bounded
-	// by NodeQueueArenaBudgetBytes.
+	// user-data arena (1 GiB) when deriving per-shard caps from the node-wide
+	// Queue arena budget (15% of node RAM by default). Slabs are allocated lazily
+	// and PlanNodeMemoryBudget scales shards down automatically on dense or
+	// small-RAM hosts, while sparse high-RAM hosts get enough headroom to pair
+	// with DefaultMaxKHot (512) without premature cold spills.
 	// Higher: more hot items kept off-heap per shard on sparse nodes, at the
 	// cost of larger per-shard off-heap reservation.
 	// Lower: tighter per-shard off-heap ceiling, at the cost of earlier cold
 	// spills and underutilized node Queue arena budget on large hosts.
-	DefaultPerShardMaxQueueArenaBytes int64 = 512 << 20 // 512 MiB
+	DefaultPerShardMaxQueueArenaBytes int64 = 1 << 30 // 1 GiB
 
 	// DefaultWALMaxPendingBytes is the default node-wide WAL pending write
 	// buffer budget accounted against Go heap reservations.

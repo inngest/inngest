@@ -12,14 +12,15 @@ const emptyColdTailMaxMS int64 = math.MinInt64
 
 const (
 	// DefaultMaxKHot caps hot DRAM HeadWindow items retained per pointer when
-	// below DRAM pressure (256). Holds 8 full 32-item claim batches in DRAM
-	// while cutting peak per-pointer arena bloat 8× vs 2048 under high L4/L5
-	// pointer cardinality.
+	// below DRAM pressure (512). Paired with DefaultQueueArenaMaxBytes (1 GiB),
+	// holds 16 full 32-item claim batches per pointer in DRAM to absorb moderate
+	// single-bucket bursts without spilling, while adaptive K_hot shrinks toward
+	// 0 above 75% arena utilization under high L4/L5 pointer cardinality.
 	// Higher: fewer cold refills on deep single-pointer backlogs, at the cost of
-	// rapid off-heap arena exhaustion when many pointers are concurrently busy.
-	// Lower: tighter per-pointer DRAM share, at the cost of more frequent cold
-	// spills and refill IOPS on hot heavy-hitter pointers.
-	DefaultMaxKHot = 256
+	// faster off-heap arena fill when many pointers are concurrently busy.
+	// Lower: tighter per-pointer DRAM share, at the cost of earlier cold spills
+	// and refill IOPS on hot heavy-hitter pointers.
+	DefaultMaxKHot = 512
 	// DefaultMinKHot is the lower bound adaptive K_hot shrinks to under DRAM
 	// pressure for standalone Tables when AllowZeroMinKHot is false (16).
 	// Production cluster shards enable AllowZeroMinKHot with MinKHot=0 so idle
@@ -29,15 +30,15 @@ const (
 	// Lower: allows deeper eviction under pressure, at the cost of cold-refill
 	// latency when evicted pointers are next claimed.
 	DefaultMinKHot = 16
-	// DefaultMaxHotDRAMBytes is the standalone hot DRAM watermark (256 MiB)
-	// above 75% of which adaptive K_hot smoothly shrinks from MaxKHot to MinKHot.
-	// In cluster mode, SetArenaMaxBytes overrides this to match the shard's
-	// dynamically rebalanced per-shard arena cap.
+	// DefaultMaxHotDRAMBytes is the standalone hot DRAM watermark (1 GiB,
+	// matching DefaultQueueArenaMaxBytes) above 75% of which adaptive K_hot
+	// smoothly shrinks from MaxKHot to MinKHot. In cluster mode, SetArenaMaxBytes
+	// overrides this to match the shard's dynamically rebalanced arena cap.
 	// Higher: delays adaptive K_hot shrinking (fewer cold spills), at the cost
 	// of higher off-heap arena usage before pressure relief begins.
 	// Lower: begins spilling earlier to protect arena headroom, at the cost of
 	// extra cold spill/refill IOPS under moderate load.
-	DefaultMaxHotDRAMBytes = 256 << 20
+	DefaultMaxHotDRAMBytes = 1 << 30
 
 	// Compact B-tree geometry (degree 16 => up to 31 keys per node).
 	hwDegree   = 16

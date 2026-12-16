@@ -49,15 +49,16 @@ const (
 	DefaultFinalizePoolMaxBytes int64 = 16 << 20
 
 	// DefaultQueueArenaMaxBytes caps per-shard off-heap user-data arena memory
-	// (512 MiB), matching cluster.DefaultPerShardMaxQueueArenaBytes and
-	// DefaultPerShardMaxRunArenaBytes. Holds larger hot working sets before
-	// adaptive K_hot eviction kicks in on high-RAM nodes; cluster memory
-	// rebalancing still scales it down across dense shard counts.
+	// (1 GiB), matching cluster.DefaultPerShardMaxQueueArenaBytes. Slabs are
+	// allocated lazily on demand and cluster memory rebalancing scales each shard
+	// down automatically on dense or small-RAM nodes, while giving sparse high-RAM
+	// nodes enough hot headroom to pair with DefaultMaxKHot (512) without
+	// premature cold spills.
 	// Higher: fewer cold spills and refills per shard, at the cost of higher
 	// per-shard off-heap mmap footprint.
 	// Lower: tighter per-shard off-heap RAM ceiling, at the cost of more
 	// frequent cold spills and read-back IOPS.
-	DefaultQueueArenaMaxBytes int64 = 512 << 20
+	DefaultQueueArenaMaxBytes int64 = 1 << 30
 
 	// arenaNumUserClasses is the number of user-data size-classed off-heap slab
 	// pools: 256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB.
