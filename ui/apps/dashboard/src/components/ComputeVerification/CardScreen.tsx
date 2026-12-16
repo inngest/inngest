@@ -22,9 +22,9 @@ export function CardScreen({
     <Panel>
       <VerificationSteps phone={state.phone} card={state.card} />
       <Heading step={2} title="Verify a card">
-        Use a US credit or debit card for verification. We save it for billing,
-        but the free plan never charges it. It’s only charged if you upgrade to
-        a paid plan, and you can change it anytime.
+        Use a US credit or debit card for verification. Verifying doesn’t charge
+        it, and the free plan doesn’t charge it either. On a paid plan it
+        becomes the card we bill. You can change it anytime in Billing.
       </Heading>
       <form
         className="flex flex-col gap-5"
