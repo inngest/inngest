@@ -271,6 +271,47 @@ func TestRuntimeOutcomeKnownAndFenceVsCommitOrdering(t *testing.T) {
 	})
 }
 
+type countingPersistedEngine struct {
+	*mapEngine
+	reads atomic.Int32
+}
+
+func (e *countingPersistedEngine) MaxPersistedLSN() uint64 {
+	e.reads.Add(1)
+	return e.mapEngine.MaxPersistedLSN()
+}
+
+func TestRuntimeFollowerTruncationFloor(t *testing.T) {
+	const id = 6
+	var eng countingPersistedEngine
+	env := newTestRuntimeEnv(t, id, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		eng.mapEngine = c.Engine.(*mapEngine)
+		c.Engine = &eng
+		c.StartFenced = true
+		c.DisableBackgroundApplier = true
+	})
+	require.NoError(t, env.rt.UnfenceFollower(1))
+	payload := encodeMapOps(mapOp{Key: "k", Val: "v"})
+	eng.reads.Store(0)
+	require.NoError(t, env.rt.AppendReplicated([]wal.Record{{
+		Type: wal.RecKVOp, ShardID: id, Term: 1, LSN: 1, Payload: payload,
+		PrefixHash: wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, payload),
+	}}))
+	require.Zero(t, eng.reads.Load())
+	env.rt.AdvanceCommit(1)
+	require.Equal(t, uint64(1), env.rt.CommittedLSN())
+
+	reset := wal.Record{Type: wal.RecShardReset, ShardID: id, Term: 2}
+	truncate := wal.Record{Type: wal.RecShardTruncate, ShardID: id, Term: 2}
+	eng.reads.Store(0)
+	require.ErrorIs(t, env.rt.AppendReplicated([]wal.Record{truncate, reset}), wal.ErrTruncateBelowCommitted)
+	require.Equal(t, int32(1), eng.reads.Load())
+
+	eng.reads.Store(0)
+	require.NoError(t, env.rt.AppendReplicated([]wal.Record{reset, truncate}))
+	require.Equal(t, int32(1), eng.reads.Load())
+}
+
 // 4. Follower path: AppendReplicated, mixed control/engine Admit, budget reject, PrefixHash, AdvanceCommit.
 func TestRuntimeFollowerAppendReplicatedAndBudgetReject(t *testing.T) {
 	var pressureCalls atomic.Int32

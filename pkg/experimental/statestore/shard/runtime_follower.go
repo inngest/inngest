@@ -34,7 +34,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		hasControlResetOrTrunc bool
 		itemsBuf               [32]AdmitItem
 		items                  = itemsBuf[:0]
-		minTruncFloor          = r.minNonTruncatableLSN()
+		minTruncFloor          uint64
 	)
 	for i := range recs {
 		rec := &recs[i]
@@ -43,6 +43,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
+			if !hasControlResetOrTrunc {
+				minTruncFloor = r.minNonTruncatableLSN()
+			}
 			hasControlResetOrTrunc = true
 			minTruncFloor = min(minTruncFloor, rec.LSN)
 			items = append(items, AdmitItem{
@@ -51,6 +54,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 				AnchorLSN: rec.LSN,
 			})
 		case wal.RecShardTruncate:
+			if !hasControlResetOrTrunc {
+				minTruncFloor = r.minNonTruncatableLSN()
+			}
 			if rec.LSN < minTruncFloor {
 				return fmt.Errorf("%w: shard %d replicated truncate lsn %d < floor %d",
 					wal.ErrTruncateBelowCommitted, r.shardID, rec.LSN, minTruncFloor)
