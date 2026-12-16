@@ -401,6 +401,9 @@ func RenderShard(w io.Writer, resp ShardDebugResponse, asJSON bool) error {
 	if d.NeedsCatchup {
 		fmt.Fprintln(w, "needs catchup:    yes")
 	}
+	if d.ApplyStalled {
+		fmt.Fprintln(w, "apply stalled:    yes")
+	}
 	if d.UnhealthyErr != "" {
 		fmt.Fprintf(w, "unhealthy:        %s\n", d.UnhealthyErr)
 	}
@@ -452,7 +455,7 @@ func RenderShards(w io.Writer, res ClusterShardsResult, asJSON bool) error {
 
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SHARD\tKIND\tNODE\tROLE\tOPEN\tTERM\tIN SYNC\tDURABLE\tCOMMITTED\tAPPLIED\tLAG\tTAIL\tKV OVERLAY\tOPS")
+	fmt.Fprintln(tw, "SHARD\tKIND\tNODE\tROLE\tOPEN\tTERM\tIN SYNC\tDURABLE\tCOMMITTED\tAPPLIED\tLAG\tTAIL\tKV OVERLAY\tOPS\tSTALLED")
 	for _, ns := range res.Shards {
 		s := ns.Shard
 		kvStr := "-"
@@ -463,11 +466,11 @@ func RenderShards(w io.Writer, res ClusterShardsResult, asJSON bool) error {
 		if s.TopKSummary != nil {
 			ops = s.TopKSummary.TotalOps
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\t%d/%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n",
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\t%d/%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\t%s\n",
 			s.ShardID, s.Kind, orDash(ns.NodeID), s.Role, yesNo(s.Open), s.Term,
 			len(s.InSync), len(s.Replicas),
 			s.DurableLSN, s.CommittedLSN, s.AppliedLSN, s.ApplyLagLSN,
-			FormatBytes(int64(s.TailBytes)), kvStr, ops)
+			FormatBytes(int64(s.TailBytes)), kvStr, ops, yesNo(s.ApplyStalled))
 	}
 	return tw.Flush()
 }

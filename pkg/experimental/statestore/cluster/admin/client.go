@@ -126,7 +126,7 @@ func (c *Client) fetchTableOne(ctx context.Context, addr string) (*cluster.Table
 	defer cancel()
 
 	reqBytes := cluster.EncodeGetTableReq(cluster.GetTableReq{})
-	respID, respBytes, err := c.callRPC(callCtx, addr, cluster.MsgGetTableReq, reqBytes)
+	respID, respBytes, err := c.tr.CallBulk(callCtx, addr, cluster.MsgGetTableReq, reqBytes)
 	if err != nil {
 		return nil, fmt.Errorf("admin: get table from %s: %w", addr, err)
 	}

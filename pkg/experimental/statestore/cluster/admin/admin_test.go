@@ -590,9 +590,7 @@ func TestAdminCrossNodeShardLookupAndNilCoord(t *testing.T) {
 }
 
 func TestAdminClientCallBulkFallbackOnFrameTooLarge(t *testing.T) {
-	// Configure a tiny control-lane frame cap (512 bytes) while leaving the bulk
-	// lane at its default 16 MiB cap so Table, Shards, and TopK responses exceed
-	// MaxSmallFrameBytes and must transparently fall back to CallBulk.
+	// the small control limit forces the debug replies to use the bulk fallback.
 	const smallFrameCap = 512
 
 	clk := sys.NewRealClock()
@@ -699,14 +697,15 @@ func TestAdminClientCallBulkFallbackOnFrameTooLarge(t *testing.T) {
 	_, _, rawErr = cliTr.Call(ctx, addr, cluster.MsgGetTableReq, cluster.EncodeGetTableReq(cluster.GetTableReq{}))
 	require.ErrorIs(t, rawErr, tcp.ErrFrameTooLarge)
 
-	// admin.Client transparently retries on the bulk lane and succeeds for all three.
 	cli := admin.NewClient(cliTr, addr)
 
-	beforeBulk := cliTr.Stats().BulkRequests
+	before := cliTr.Stats()
 
 	tbl, err := cli.Table(ctx, addr)
 	require.NoError(t, err)
 	require.Len(t, tbl.Shards, 7)
+	require.Equal(t, before.ControlRequests, cliTr.Stats().ControlRequests)
+	require.Equal(t, before.BulkRequests+1, cliTr.Stats().BulkRequests)
 
 	shardsRes, err := cli.Shards(ctx, addr, false)
 	require.NoError(t, err)
@@ -729,5 +728,5 @@ func TestAdminClientCallBulkFallbackOnFrameTooLarge(t *testing.T) {
 	require.Equal(t, 1, topKRes.Nodes)
 	require.GreaterOrEqual(t, len(topKRes.Snapshot.TopTenantsByOps), 10)
 
-	require.GreaterOrEqual(t, cliTr.Stats().BulkRequests, beforeBulk+3)
+	require.GreaterOrEqual(t, cliTr.Stats().BulkRequests, before.BulkRequests+3)
 }

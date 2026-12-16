@@ -481,10 +481,14 @@ func defaultReadiness(
 	}
 
 	var unhealthy []uint32
+	var applyStalled []uint32
 	var unopenedPrimaries []uint32
 	for _, sd := range shards {
 		if sd.UnhealthyErr != "" {
 			unhealthy = append(unhealthy, sd.ShardID)
+		}
+		if sd.ApplyStalled {
+			applyStalled = append(applyStalled, sd.ShardID)
 		}
 		if sd.Role == "primary" && (!sd.Open || sd.Fenced) {
 			unopenedPrimaries = append(unopenedPrimaries, sd.ShardID)
@@ -499,9 +503,13 @@ func defaultReadiness(
 		"open_primaries":     st.OpenPrimaries,
 		"expected_primaries": expectedPrimaries,
 		"wal_halted":         st.WAL.Halted,
+		"disk_full":          st.DiskFull,
 	}
 	if len(unhealthy) > 0 {
 		details["unhealthy_shards"] = unhealthy
+	}
+	if len(applyStalled) > 0 {
+		details["apply_stalled_shards"] = applyStalled
 	}
 	if len(unopenedPrimaries) > 0 {
 		details["unopened_primaries"] = unopenedPrimaries
@@ -532,12 +540,16 @@ func defaultReadiness(
 		return false, "node is closed", details
 	case st.WAL.Halted:
 		return false, "shared WAL is halted", details
+	case st.DiskFull:
+		return false, "disk full", details
 	case st.TableVersion == 0:
 		return false, "routing table not initialized", details
 	case st.TotalShards > 0 && st.MountedShards == 0:
 		return false, "no shards mounted", details
 	case len(unhealthy) > 0:
 		return false, fmt.Sprintf("shard %d is unhealthy", unhealthy[0]), details
+	case len(applyStalled) > 0:
+		return false, fmt.Sprintf("shard %d apply is stalled", applyStalled[0]), details
 	case len(unopenedPrimaries) > 0:
 		return false, fmt.Sprintf("primary shard %d is not open", unopenedPrimaries[0]), details
 	case st.OpenPrimaries < expectedPrimaries:
