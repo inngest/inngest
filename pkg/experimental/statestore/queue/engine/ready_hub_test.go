@@ -956,7 +956,7 @@ func TestReadyHub_FenwickDynamicMutationsAndSwapRemove(t *testing.T) {
 	// Explicit swap-remove edge cases: remove first (dueIdx=0), middle, last, then drain all.
 	removeAtDueIdx := func(targetIdx int) {
 		hub.mu.Lock()
-		ptr := hub.dueTree.groups[targetIdx].ptrs[0].ptr
+		ptr := hub.dueTree.groups[targetIdx].earliestEntry().ptr
 		hub.mu.Unlock()
 		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
 		if err := hub.VerifyInvariants(); err != nil {
@@ -1174,5 +1174,525 @@ func BenchmarkReadyHubSelectNext(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadyHub_IntraL4NoScopeCapStarvation(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	const (
+		numBuckets = 500
+		scopeCap   = 16
+		totalPicks = 60_000
+	)
+	hub := NewReadyHub(clk, 0, scopeCap)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	for b := uint64(1); b <= numBuckets; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(1, b),
+			MinAtMS:  nowMS - 100, // all 500 due at the exact same AtMS
+			Count:    1,
+			Priority: 100,
+		})
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after seed: %v", err)
+	}
+
+	// Capture deterministic earliestEntry before picking.
+	hub.mu.Lock()
+	g := hub.groups[testReadyHubPtrID(1, 1).Scope.L4]
+	earliestPtr := g.earliestEntry().ptr
+	hub.mu.Unlock()
+
+	weightedCounts := make([]int, numBuckets)
+	weightedTotal := 0
+	beyondScopeCapWeighted := 0
+
+	for pick := range totalPicks {
+		ptr, prio, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatalf("pick %d: SelectNext returned ok=false", pick)
+		}
+		if prio != 100 {
+			t.Fatalf("pick %d: prio = %d, want 100", pick, prio)
+		}
+		if pick%queue.EarliestDuePickInterval == 0 {
+			if ptr != earliestPtr {
+				t.Fatalf("pick %d (earliest-due lane): got %+v, want earliest %+v", pick, ptr, earliestPtr)
+			}
+			continue
+		}
+		idx := int(ptr.BucketID - 1)
+		weightedCounts[idx]++
+		weightedTotal++
+		if idx >= scopeCap {
+			beyondScopeCapWeighted++
+		}
+	}
+
+	// Uniform-priority L4 must stay on the zero-alloc O(1) slice path (dueBit == nil).
+	hub.mu.Lock()
+	if g.dueBit != nil {
+		hub.mu.Unlock()
+		t.Fatal("uniform-priority L4 unexpectedly materialized dueBit")
+	}
+	if g.uniformWeight != 100 {
+		hub.mu.Unlock()
+		t.Fatalf("uniformWeight = %d, want 100", g.uniformWeight)
+	}
+	if len(g.duePtrs) != numBuckets {
+		hub.mu.Unlock()
+		t.Fatalf("len(duePtrs) = %d, want %d", len(g.duePtrs), numBuckets)
+	}
+	hub.mu.Unlock()
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after picks: %v", err)
+	}
+
+	unselected := 0
+	for i, c := range weightedCounts {
+		if c == 0 {
+			unselected++
+			if unselected <= 5 {
+				t.Errorf("bucket %d received 0 weighted picks out of %d", i+1, weightedTotal)
+			}
+		}
+	}
+	if unselected > 0 {
+		t.Fatalf("%d/%d L5 buckets starved (0 weighted picks)", unselected, numBuckets)
+	}
+
+	wantBeyond := float64(numBuckets-scopeCap) / float64(numBuckets)
+	gotBeyond := float64(beyondScopeCapWeighted) / float64(weightedTotal)
+	if math.Abs(gotBeyond-wantBeyond) > 0.01 {
+		t.Fatalf("buckets #%d..#%d weighted share = %.4f, want %.4f (±0.01)", scopeCap+1, numBuckets, gotBeyond, wantBeyond)
+	}
+}
+
+func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 16, 17, 30, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	ll := NewLocalLog()
+	hub := NewReadyHub(clk, 0, 16)
+	defer hub.Close()
+
+	tbl, err := NewTable(TableOptions{
+		VShard:   1,
+		Log:      ll,
+		Clock:    clk,
+		Observer: hub,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	ll.BindTable(tbl)
+	hub.SetPriorityResolver(tbl.ResolvePriority)
+
+	nowMS := clk.NowMS()
+	const numBuckets = 100
+	ptrs := make([]queue.PointerKey, numBuckets)
+	for i := range numBuckets {
+		ptrs[i] = testReadyHubPtrID(7, uint64(i+1))
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptrs[i],
+			ItemID:  []byte(fmt.Sprintf("item-%d", i)),
+			AtMS:    nowMS - 100,
+			Payload: []byte("p"),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	// Warm up both earliest-due (seq=0) and weighted pick (seq=1) to sync duePtrs.
+	for range 2 {
+		if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+			t.Fatal("initial SelectNext returned ok=false")
+		}
+	}
+	l4 := ptrs[0].Scope.L4
+	hub.mu.Lock()
+	g := hub.groups[l4]
+	if g.dueBit != nil || g.uniformWeight != queue.DefaultScopePriority {
+		hub.mu.Unlock()
+		t.Fatalf("expected uniform mode before overrides: dueBit=%v uniformWeight=%d", g.dueBit != nil, g.uniformWeight)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants uniform: %v", err)
+	}
+
+	// Edge case: pointer override numerically equal to current uniform weight,
+	// followed by an L4 priority change must detect divergence and materialize dueBit.
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelPointer, Pointer: ptrs[0], Priority: queue.DefaultScopePriority, Version: 1, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority ptr[0]=default: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 200, Version: 1, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4=200: %v", err)
+	}
+	hub.mu.Lock()
+	if g.dueBit == nil {
+		hub.mu.Unlock()
+		t.Fatal("expected dueBit materialized after L4 change diverged from pointer override")
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after equal-value pointer + L4 diverge: %v", err)
+	}
+
+	// Reset L4 back to 100 and boost 10 pointers (indices 0..9) to 900.
+	// Expected weights: 10*900 = 9,000 (50%) vs 90*100 = 9,000 (50%).
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 100, Version: 2, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4=100: %v", err)
+	}
+	for i := range 10 {
+		ver := uint64(1)
+		if i == 0 {
+			ver = 2
+		}
+		if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+			Level: queue.ScopeLevelPointer, Pointer: ptrs[i], Priority: 900, Version: ver, Explicit: true,
+		}); err != nil {
+			t.Fatalf("SetScopePriority ptr[%d]=900: %v", i, err)
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after 10 pointer overrides: %v", err)
+	}
+
+	// Exhaustively verify binary-lifting boundaries across all due entries in g.
+	hub.mu.Lock()
+	var acc uint64
+	for _, e := range g.duePtrs {
+		lo := acc
+		hi := acc + uint64(e.dueWeight) - 1
+		if got := g.findDuePtrByWeight(lo); got != e {
+			hub.mu.Unlock()
+			t.Fatalf("findDuePtrByWeight(%d) returned bucket %d, want %d", lo, got.ptr.BucketID, e.ptr.BucketID)
+		}
+		if got := g.findDuePtrByWeight(hi); got != e {
+			hub.mu.Unlock()
+			t.Fatalf("findDuePtrByWeight(%d) returned bucket %d, want %d", hi, got.ptr.BucketID, e.ptr.BucketID)
+		}
+		acc += uint64(e.dueWeight)
+	}
+	if acc != 18_000 || g.dueTotalWeight != 18_000 {
+		hub.mu.Unlock()
+		t.Fatalf("dueTotalWeight = %d (sum=%d), want 18000", g.dueTotalWeight, acc)
+	}
+	hub.mu.Unlock()
+
+	sampleRatio := func(picks int) (boostedShare float64, minBucketCount int) {
+		counts := make([]int, numBuckets)
+		boosted := 0
+		weighted := 0
+		for range picks {
+			seqBefore := hub.SelectSeq()
+			ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatal("SelectNext returned ok=false")
+			}
+			if seqBefore%queue.EarliestDuePickInterval == 0 {
+				continue
+			}
+			idx := int(ptr.BucketID - 1)
+			counts[idx]++
+			weighted++
+			if idx < 10 {
+				boosted++
+			}
+		}
+		minCount := counts[0]
+		for _, c := range counts[1:] {
+			if c < minCount {
+				minCount = c
+			}
+		}
+		return float64(boosted) / float64(weighted), minCount
+	}
+
+	share, minCnt := sampleRatio(40_000)
+	if math.Abs(share-0.50) > 0.015 {
+		t.Fatalf("boosted share (900 vs 100) = %.4f, want 0.50 (±0.015)", share)
+	}
+	if minCnt == 0 {
+		t.Fatal("some default-priority bucket received 0 picks")
+	}
+
+	// Live L4 priority change to 300: 10*900 = 9,000 (25%) vs 90*300 = 27,000 (75%).
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 300, Version: 3, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4=300: %v", err)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after L4=300: %v", err)
+	}
+	share, minCnt = sampleRatio(40_000)
+	if math.Abs(share-0.25) > 0.015 {
+		t.Fatalf("boosted share after L4=300 = %.4f, want 0.25 (±0.015)", share)
+	}
+	if minCnt == 0 {
+		t.Fatal("some bucket received 0 picks after L4=300")
+	}
+
+	// Clear all 10 pointer overrides and update L4 priority -> must collapse dueBit back to nil.
+	for i := range 10 {
+		ver := uint64(2)
+		if i == 0 {
+			ver = 3
+		}
+		if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+			Level: queue.ScopeLevelPointer, Pointer: ptrs[i], Priority: 0, Version: ver, Explicit: true,
+		}); err != nil {
+			t.Fatalf("clear pointer override %d: %v", i, err)
+		}
+	}
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 250, Version: 4, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L4=250: %v", err)
+	}
+	hub.mu.Lock()
+	if g.dueBit != nil || g.uniformWeight != 250 {
+		hub.mu.Unlock()
+		t.Fatalf("expected collapse to uniform mode after clearing overrides: dueBit=%v uniformWeight=%d", g.dueBit != nil, g.uniformWeight)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after collapse: %v", err)
+	}
+
+	// L1 priority change and resolver clearing must preserve invariants.
+	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level: queue.ScopeLevelL1, ScopeID: ptrs[0].Scope.L1, Priority: 400, Version: 1, Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority L1=400: %v", err)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after L1=400: %v", err)
+	}
+	hub.SetPriorityResolver(nil)
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after SetPriorityResolver(nil): %v", err)
+	}
+}
+
+func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		ScopeCap:           4,
+		MaxEntriesPerScope: 32,
+	})
+	defer hub.Close()
+
+	baseMS := clk.NowMS()
+	l4 := testReadyHubPtrID(42, 1).Scope.L4
+
+	// Insert 30 staggered entries (+10, +20, ..., +300) with heterogeneous priorities.
+	for i := 1; i <= 30; i++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(42, uint64(i)),
+			MinAtMS:  baseMS + int64(i*10),
+			Count:    1,
+			Priority: uint16(50 + (i%5)*50),
+		})
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants initial: %v", err)
+	}
+
+	// 1. Cutoff baseMS+100 promotes exactly 10 entries (+10..+100); +110..+300 remain future.
+	for range 200 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+100, 0)
+		if !ok {
+			t.Fatal("SelectNext(baseMS+100) returned ok=false")
+		}
+		if ptr.BucketID > 10 {
+			t.Fatalf("selected future bucket %d at cutoff +100", ptr.BucketID)
+		}
+	}
+	hub.mu.Lock()
+	g := hub.groups[l4]
+	if len(g.duePtrs) != 10 || len(g.futurePtrs) != 20 || g.dueBit == nil {
+		hub.mu.Unlock()
+		t.Fatalf("at +100: due=%d future=%d dueBit=%v, want 10/20/non-nil", len(g.duePtrs), len(g.futurePtrs), g.dueBit != nil)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at +100: %v", err)
+	}
+
+	// 2. Advance cutoff to +200 -> 20 due, 10 future.
+	for range 50 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+200, 0)
+		if !ok || ptr.BucketID > 20 {
+			t.Fatalf("SelectNext(baseMS+200) = (bucket=%d, ok=%v), want <=20", ptr.BucketID, ok)
+		}
+	}
+	hub.mu.Lock()
+	if len(g.duePtrs) != 20 || len(g.futurePtrs) != 10 {
+		hub.mu.Unlock()
+		t.Fatalf("at +200: due=%d future=%d, want 20/10", len(g.duePtrs), len(g.futurePtrs))
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at +200: %v", err)
+	}
+
+	// 3. Shrink cutoff back to +50 -> demotes +60..+200 back to futurePtrs via dueMax.
+	for range 200 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+50, 0)
+		if !ok {
+			t.Fatal("SelectNext(baseMS+50) returned ok=false")
+		}
+		if ptr.BucketID > 5 {
+			t.Fatalf("selected demoted bucket %d after cutoff shrank to +50", ptr.BucketID)
+		}
+	}
+	hub.mu.Lock()
+	if len(g.duePtrs) != 5 || len(g.futurePtrs) != 25 {
+		hub.mu.Unlock()
+		t.Fatalf("at +50: due=%d future=%d, want 5/25", len(g.duePtrs), len(g.futurePtrs))
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at +50: %v", err)
+	}
+
+	// 4. Shrink cutoff below all entries (+0): group demotes to futureHeap;
+	// then advance to +30: group re-promotes and syncGroupDueLocked demotes +40,+50.
+	_, _, wakeMS, _, ok := hub.SelectNext(baseMS, 0)
+	if ok || wakeMS != baseMS+10 {
+		t.Fatalf("SelectNext(baseMS) = (ok=%v, wake=%d), want (false, %d)", ok, wakeMS, baseMS+10)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at +0: %v", err)
+	}
+	for range 50 {
+		ptr, _, _, _, ok := hub.SelectNext(baseMS+30, 0)
+		if !ok || ptr.BucketID > 3 {
+			t.Fatalf("SelectNext(baseMS+30) = (bucket=%d, ok=%v), want <=3", ptr.BucketID, ok)
+		}
+	}
+	hub.mu.Lock()
+	if len(g.duePtrs) != 3 || len(g.futurePtrs) != 27 {
+		hub.mu.Unlock()
+		t.Fatalf("at +30: due=%d future=%d, want 3/27", len(g.duePtrs), len(g.futurePtrs))
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants at +30: %v", err)
+	}
+
+	// 5. Remove all 3 due entries -> dueBit must be cleared to nil (memory reclaimed).
+	for b := uint64(1); b <= 3; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: testReadyHubPtrID(42, b)})
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after removing due bucket %d: %v", b, err)
+		}
+	}
+	hub.mu.Lock()
+	if len(g.duePtrs) != 0 || g.dueBit != nil || g.dueTotalWeight != 0 || g.uniformWeight != 0 {
+		hub.mu.Unlock()
+		t.Fatalf("expected cleared due state after draining duePtrs: len=%d bit=%v total=%d uniform=%d",
+			len(g.duePtrs), g.dueBit != nil, g.dueTotalWeight, g.uniformWeight)
+	}
+	hub.mu.Unlock()
+
+	// 6. Trigger per-scope eviction via ptrsMax by inserting 10 earlier due entries
+	// (current count = 27, cap = 32 -> 5 latest future entries +260..+300 evicted).
+	for b := uint64(101); b <= 110; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(42, b),
+			MinAtMS:  baseMS + int64(b-100), // +1..+10
+			Count:    1,
+			Priority: uint16(100 + (b%3)*50),
+		})
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after cap insert %d: %v", b, err)
+		}
+	}
+	if !hub.IsOverflowed() {
+		t.Fatal("expected IsOverflowed=true after per-scope eviction")
+	}
+	if hub.Len() != 32 {
+		t.Fatalf("hub.Len() = %d, want 32", hub.Len())
+	}
+	// Promote everything through +150 into duePtrs, then shrink MaxEntriesPerScope to 10
+	// so ptrsMax evicts both future and due entries cleanly.
+	for range 10 {
+		if _, _, _, _, ok := hub.SelectNext(baseMS+150, 0); !ok {
+			t.Fatal("SelectNext(baseMS+150) returned ok=false")
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants before SetLimits(0, 10): %v", err)
+	}
+	hub.SetLimits(0, 10)
+	if hub.Len() != 10 {
+		t.Fatalf("hub.Len() after SetLimits(0, 10) = %d, want 10", hub.Len())
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after SetLimits(0, 10): %v", err)
+	}
+}
+
+func BenchmarkReadyHubSelectNextIntraL4(b *testing.B) {
+	for _, numBuckets := range []int{16, 200, 2_500} {
+		for _, mode := range []string{"uniform", "heterogeneous"} {
+			b.Run(fmt.Sprintf("K=%d/%s", numBuckets, mode), func(b *testing.B) {
+				baseTime := time.Date(2026, 12, 16, 18, 30, 0, 0, time.UTC)
+				clk := sim.NewSimClock(baseTime)
+				hub := NewReadyHub(clk, 0, 16)
+				defer hub.Close()
+
+				nowMS := clk.NowMS()
+				for i := range numBuckets {
+					prio := uint16(100)
+					if mode == "heterogeneous" {
+						prio = uint16(50 + (i%10)*50)
+					}
+					hub.OnReadyEvent(queue.ReadyEvent{
+						Kind:     queue.ReadyEventReady,
+						Pointer:  testReadyHubPtrID(1, uint64(i+1)),
+						MinAtMS:  nowMS - 100,
+						Count:    1,
+						Priority: prio,
+					})
+				}
+				// Warm up both seq=0 (earliest-due) and seq=1 (weighted, syncs duePtrs/dueBit).
+				for range 2 {
+					if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+						b.Fatal("warmup SelectNext returned ok=false")
+					}
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					_, _, _, _, ok := hub.SelectNext(nowMS, 0)
+					if !ok {
+						b.Fatal("SelectNext returned ok=false")
+					}
+				}
+			})
+		}
 	}
 }
