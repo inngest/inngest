@@ -704,6 +704,7 @@ type Replicator struct {
 
 	committedLSN atomic.Uint64
 	stopped      atomic.Bool
+	quorumPeers  atomic.Int32 // mirrors quorumPeerCountLocked() for lock-free WaitCommitted fast check
 
 	mu              sync.Mutex
 	epoch           uint64
@@ -715,11 +716,22 @@ type Replicator struct {
 	inSync          []string
 	expanding       []string
 	peers           map[string]*peerState
-	commitWaitCh    chan struct{}
-	peerFailCh      chan struct{}
-	peerFailOnce    sync.Once
-	stopCh          chan struct{}
-	reclaims        []deferredReclaim
+	// flushWaitCh wakes only FlushPeers / FlushPeersUpTo callers when local
+	// durability or any peer ack advances (even if committedLSN does not).
+	// Kept separate from WaitCommitted so local fsyncs and single-peer acks
+	// never wake commit waiters.
+	flushWaitCh    chan struct{}
+	flushWaitTaken bool
+	peerFailCh     chan struct{}
+	peerFailOnce   sync.Once
+	stopCh         chan struct{}
+	reclaims       []deferredReclaim
+
+	// commitWaitMu is a strict leaf lock (never held together with r.mu)
+	// guarding the LSN-targeted min-heap of WaitCommitted callers.
+	commitWaitMu      sync.Mutex
+	commitWaiterCount atomic.Int32
+	commitWaiters     []*commitWaiter
 
 	// catchup write pacing of this shard.  pacingMu is a leaf lock.  do not
 	// lock r.mu or p.mu after it, and do not wait while it is locked.
@@ -753,7 +765,7 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		localDurableLSN:         cfg.BaseLSN,
 		localStagedLSN:          cfg.BaseLSN,
 		peers:                   make(map[string]*peerState),
-		commitWaitCh:            make(chan struct{}),
+		flushWaitCh:             make(chan struct{}),
 		peerFailCh:              make(chan struct{}),
 		stopCh:                  make(chan struct{}),
 		pacingSessions:          make(map[uint64]catchupPaceEntry),
@@ -881,16 +893,15 @@ func (r *Replicator) onMutationWithLocalSync(ctx context.Context, rec wal.Record
 			}
 		}
 	}
-	advLSN, advanced, ready, leaseErr := r.recomputeCommittedLocked()
-	if localAdvanced && !advanced && leaseErr == nil {
-		// Wake FlushPeers waiters blocked on primary local durability even when
-		// committedLSN did not advance on this call.
-		close(r.commitWaitCh)
-		r.commitWaitCh = make(chan struct{})
+	notify, leaseErr := r.recomputeCommittedLocked()
+	if localAdvanced && !notify.advanced && leaseErr == nil && notify.flushCh == nil {
+		// Wake only FlushPeers waiters blocked on primary local durability
+		// without waking WaitCommitted callers when committedLSN did not move.
+		notify.flushCh = r.detachFlushWaitChLocked()
 	}
 	alreadyCommitted := r.committedLSN.Load() >= rec.LSN
 	r.mu.Unlock()
-	r.fireCommitCallbacks(advLSN, advanced, ready)
+	r.fireCommitCallbacks(notify)
 	if leaseErr != nil {
 		return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNotPrimary)
 	}
@@ -1379,9 +1390,9 @@ func (r *Replicator) SetHeadLSN(lsn uint64) {
 	for _, p := range r.peers {
 		signalWake(p.wakeCh)
 	}
-	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
+	notify, _ := r.recomputeCommittedLocked()
 	r.mu.Unlock()
-	r.fireCommitCallbacks(advLSN, advanced, ready)
+	r.fireCommitCallbacks(notify)
 }
 
 // Replicate appends rec into the shard's DRAM tail, wakes peer sender loops,
@@ -1420,66 +1431,86 @@ func (r *Replicator) WaitCommitted(ctx context.Context, lsn uint64) error {
 			}
 		}
 
-		r.mu.Lock()
-		before := r.committedLSN.Load()
-		if before >= lsn {
-			r.mu.Unlock()
-			return nil
-		}
-		if r.stopped.Load() {
-			r.mu.Unlock()
-			return ErrNotPrimary
-		}
 		// If membership shrank to RF=1 while this write was buffered and
 		// waiting for follower acks, flush the primary WAL before committing.
-		if r.cfg.WAL != nil && r.quorumPeerCountLocked() == 0 && r.headLSN >= lsn && r.localDurableLSN < lsn {
-			r.mu.Unlock()
-			flushedDur, err := r.flushPrimaryWAL()
-			if err != nil {
-				return err
-			}
-			actualDurable := max(flushedDur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
-			if actualDurable < lsn {
-				return fmt.Errorf("cluster: RF=1 primary WAL flush durable LSN %d < target LSN %d", actualDurable, lsn)
-			}
+		// On the normal RF>=2 path (quorumPeers > 0), skip r.mu completely.
+		hadQuorum := r.quorumPeers.Load() > 0
+		if r.cfg.WAL != nil && !hadQuorum {
 			r.mu.Lock()
+			if r.committedLSN.Load() >= lsn {
+				r.mu.Unlock()
+				return nil
+			}
 			if r.stopped.Load() {
 				r.mu.Unlock()
 				return ErrNotPrimary
 			}
-			if actualDurable > r.localDurableLSN {
-				r.localDurableLSN = actualDurable
+			if r.quorumPeerCountLocked() == 0 && r.headLSN >= lsn && r.localDurableLSN < lsn {
+				r.mu.Unlock()
+				flushedDur, err := r.flushPrimaryWAL()
+				if err != nil {
+					return err
+				}
+				actualDurable := max(flushedDur, r.cfg.WAL.ShardDurableLSN(r.cfg.ShardID))
+				if actualDurable < lsn {
+					return fmt.Errorf("cluster: RF=1 primary WAL flush durable LSN %d < target LSN %d", actualDurable, lsn)
+				}
+				r.mu.Lock()
+				if r.stopped.Load() {
+					r.mu.Unlock()
+					return ErrNotPrimary
+				}
+				if actualDurable > r.localDurableLSN {
+					r.localDurableLSN = actualDurable
+				}
+				notify, leaseErr := r.recomputeCommittedLocked()
+				committedNow := r.committedLSN.Load() >= lsn
+				r.mu.Unlock()
+				r.fireCommitCallbacks(notify)
+				if leaseErr != nil {
+					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNotPrimary)
+				}
+				if committedNow {
+					return nil
+				}
+				continue
 			}
-			advLSN, advanced, ready, leaseErr := r.recomputeCommittedLocked()
-			committedNow := r.committedLSN.Load() >= lsn
 			r.mu.Unlock()
-			r.fireCommitCallbacks(advLSN, advanced, ready)
-			if leaseErr != nil {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNotPrimary)
-			}
-			if committedNow {
-				return nil
-			}
+		}
+
+		// Register waiter before re-checking committedLSN, stopped, and RF=1
+		// transition (Dekker ordering with notifyCommitWaiters /
+		// broadcastCommitWaiters).  Stop() sets stopped and broadcasts all
+		// waiters via w.ch, so select does not share r.stopCh's hchan.lock.
+		w := r.registerCommitWaiter(lsn)
+		before := r.committedLSN.Load()
+		if before >= lsn {
+			r.unregisterCommitWaiter(w, false)
+			return nil
+		}
+		if r.stopped.Load() {
+			r.unregisterCommitWaiter(w, false)
+			return ErrNotPrimary
+		}
+		if r.cfg.WAL != nil && hadQuorum && r.quorumPeers.Load() == 0 {
+			r.unregisterCommitWaiter(w, false)
 			continue
 		}
-		ch := r.commitWaitCh
-		stopCh := r.stopCh
-		r.mu.Unlock()
 
 		if ctx != nil {
 			select {
-			case <-ch:
-			case <-stopCh:
-				return ErrNotPrimary
+			case <-w.ch:
+				r.unregisterCommitWaiter(w, true)
 			case <-ctx.Done():
+				r.unregisterCommitWaiter(w, false)
 				return ctx.Err()
 			}
 		} else {
-			select {
-			case <-ch:
-			case <-stopCh:
-				return ErrNotPrimary
-			}
+			<-w.ch
+			r.unregisterCommitWaiter(w, true)
+		}
+		if r.stopped.Load() {
+			return ErrNotPrimary
 		}
 		if measure {
 			switch after := r.committedLSN.Load(); {
@@ -1510,30 +1541,27 @@ func (r *Replicator) WaitCommittedOrPeerFailure(ctx context.Context, lsn uint64)
 			return false, ErrNotPrimary
 		}
 
-		r.mu.Lock()
+		w := r.registerCommitWaiter(lsn)
 		if r.committedLSN.Load() >= lsn {
-			r.mu.Unlock()
+			r.unregisterCommitWaiter(w, false)
 			return true, nil
 		}
 		if r.stopped.Load() {
-			r.mu.Unlock()
+			r.unregisterCommitWaiter(w, false)
 			return false, ErrNotPrimary
 		}
-		ch := r.commitWaitCh
-		failCh := r.peerFailCh
-		stopCh := r.stopCh
-		r.mu.Unlock()
 
 		select {
-		case <-ch:
-		case <-failCh:
+		case <-w.ch:
+			r.unregisterCommitWaiter(w, true)
+		case <-r.peerFailCh:
+			r.unregisterCommitWaiter(w, false)
 			if r.committedLSN.Load() >= lsn {
 				return true, nil
 			}
 			return false, nil
-		case <-stopCh:
-			return false, ErrNotPrimary
 		case <-ctx.Done():
+			r.unregisterCommitWaiter(w, false)
 			return false, ctx.Err()
 		}
 	}
@@ -1696,6 +1724,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 
 	wantAutoSync := len(inSync) <= 1 || r.inSyncPeerCountLocked() == 0
 	quorumPeers := r.quorumPeerCountLocked()
+	r.quorumPeers.Store(int32(quorumPeers))
 	needAutoSyncPreFlush := false
 	if r.cfg.SetAutoSync != nil {
 		if !wantAutoSync {
@@ -1707,12 +1736,14 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 		}
 	}
 
-	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
-	if !advanced && quorumPeers == 0 && r.cfg.WAL != nil && r.localDurableLSN < r.headLSN {
+	notify, _ := r.recomputeCommittedLocked()
+	if !notify.advanced && quorumPeers == 0 && r.cfg.WAL != nil && r.localDurableLSN < r.headLSN {
 		// Wake any WaitCommitted callers that were waiting on follower acks so
 		// they flush primary WAL and commit under RF=1.
-		close(r.commitWaitCh)
-		r.commitWaitCh = make(chan struct{})
+		notify.broadcastCommit = true
+		if notify.flushCh == nil {
+			notify.flushCh = r.detachFlushWaitChLocked()
+		}
 	}
 	r.mu.Unlock()
 	for _, id := range clearPacingAndRetry {
@@ -1724,7 +1755,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 	for _, id := range clearPacingOnly {
 		r.clearPeerPacingAndRetry(id, false, false)
 	}
-	r.fireCommitCallbacks(advLSN, advanced, ready)
+	r.fireCommitCallbacks(notify)
 
 	if needAutoSyncPreFlush {
 		flushedDur, err := r.flushPrimaryWAL()
@@ -1740,9 +1771,9 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 			if stillAutoSync && r.cfg.SetAutoSync != nil {
 				r.cfg.SetAutoSync(true)
 			}
-			adv2, advanced2, ready2, _ := r.recomputeCommittedLocked()
+			notify2, _ := r.recomputeCommittedLocked()
 			r.mu.Unlock()
-			r.fireCommitCallbacks(adv2, advanced2, ready2)
+			r.fireCommitCallbacks(notify2)
 		} else {
 			r.mu.Unlock()
 		}
@@ -1803,12 +1834,12 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		signalWake(p.inFlightCh)
 		signalWake(p.backoffWakeCh)
 		signalWake(p.wakeCh)
-		advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
+		notify, _ := r.recomputeCommittedLocked()
 		r.mu.Unlock()
 		if isInSync {
 			r.ClearExpandingPacing(peerID)
 		}
-		r.fireCommitCallbacks(advLSN, advanced, ready)
+		r.fireCommitCallbacks(notify)
 		return true
 	}
 
@@ -1822,9 +1853,9 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 	r.peers[peerID] = p
 	go r.peerLoop(p)
 	signalWake(p.wakeCh)
-	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
+	notify, _ := r.recomputeCommittedLocked()
 	r.mu.Unlock()
-	r.fireCommitCallbacks(advLSN, advanced, ready)
+	r.fireCommitCallbacks(notify)
 	return true
 }
 
@@ -1941,11 +1972,11 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 			}
 		}
 		if allCaughtUp {
-			advLSN, advanced, ready, leaseErr := r.recomputeCommittedLocked()
+			notify, leaseErr := r.recomputeCommittedLocked()
 			if leaseErr != nil {
 				lsn := r.committedLSN.Load()
 				r.mu.Unlock()
-				r.fireCommitCallbacks(advLSN, advanced, ready)
+				r.fireCommitCallbacks(notify)
 				return lsn, leaseErr
 			}
 			lsn := r.committedLSN.Load()
@@ -1961,14 +1992,14 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 				}
 				if allApplied {
 					r.mu.Unlock()
-					r.fireCommitCallbacks(advLSN, advanced, ready)
+					r.fireCommitCallbacks(notify)
 					return lsn, nil
 				}
 			}
-			ch := r.commitWaitCh
+			ch := r.takeFlushWaitChLocked()
 			stopCh := r.stopCh
 			r.mu.Unlock()
-			r.fireCommitCallbacks(advLSN, advanced, ready)
+			r.fireCommitCallbacks(notify)
 
 			select {
 			case <-ch:
@@ -1979,7 +2010,7 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 			}
 			continue
 		}
-		ch := r.commitWaitCh
+		ch := r.takeFlushWaitChLocked()
 		stopCh := r.stopCh
 		r.mu.Unlock()
 
@@ -2045,7 +2076,7 @@ func (r *Replicator) FlushPeersUpTo(ctx context.Context, targetLSN uint64) error
 			r.mu.Unlock()
 			return nil
 		}
-		ch := r.commitWaitCh
+		ch := r.takeFlushWaitChLocked()
 		stopCh := r.stopCh
 		r.mu.Unlock()
 
@@ -2383,12 +2414,15 @@ func (r *Replicator) Stop() {
 		peers = append(peers, p)
 	}
 	clear(r.peers)
+	r.quorumPeers.Store(0)
 	close(r.stopCh)
-	close(r.commitWaitCh)
-	r.commitWaitCh = make(chan struct{})
+	flushCh := r.detachFlushWaitChLocked()
 	pendingReclaims := r.reclaims
 	r.reclaims = nil
 	r.mu.Unlock()
+
+	r.broadcastCommitWaiters()
+	closeIfNonNil(flushCh)
 
 	r.pacingMu.Lock()
 	clear(r.pacingSessions)
@@ -2407,13 +2441,214 @@ func (r *Replicator) Stop() {
 	}
 }
 
+type commitNotify struct {
+	advLSN          uint64
+	advanced        bool
+	broadcastCommit bool // true on lease error or RF=1 transition
+	flushCh         chan struct{}
+	ready           []func()
+}
+
+type commitWaiter struct {
+	lsn uint64
+	ch  chan struct{} // buffered size 1
+	idx int           // index in Replicator.commitWaiters heap, or -1 when unlinked
+}
+
+var commitWaiterPool = sync.Pool{
+	New: func() any {
+		return &commitWaiter{
+			ch:  make(chan struct{}, 1),
+			idx: -1,
+		}
+	},
+}
+
+func closeIfNonNil(ch chan struct{}) {
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (r *Replicator) takeFlushWaitChLocked() chan struct{} {
+	r.flushWaitTaken = true
+	return r.flushWaitCh
+}
+
+func (r *Replicator) detachFlushWaitChLocked() chan struct{} {
+	if !r.flushWaitTaken {
+		return nil
+	}
+	ch := r.flushWaitCh
+	r.flushWaitCh = make(chan struct{})
+	r.flushWaitTaken = false
+	return ch
+}
+
+func (r *Replicator) pushCommitWaiterLocked(w *commitWaiter) {
+	i := len(r.commitWaiters)
+	w.idx = i
+	r.commitWaiters = append(r.commitWaiters, w)
+	r.siftUpCommitWaiterLocked(i)
+}
+
+func (r *Replicator) popCommitWaiterLocked() *commitWaiter {
+	n := len(r.commitWaiters) - 1
+	w := r.commitWaiters[0]
+	w.idx = -1
+	if n > 0 {
+		last := r.commitWaiters[n]
+		r.commitWaiters[0] = last
+		last.idx = 0
+	}
+	r.commitWaiters[n] = nil
+	r.commitWaiters = r.commitWaiters[:n]
+	if n > 0 {
+		r.siftDownCommitWaiterLocked(0)
+	}
+	return w
+}
+
+func (r *Replicator) removeCommitWaiterLocked(i int) {
+	n := len(r.commitWaiters) - 1
+	r.commitWaiters[i].idx = -1
+	if i == n {
+		r.commitWaiters[n] = nil
+		r.commitWaiters = r.commitWaiters[:n]
+		return
+	}
+	last := r.commitWaiters[n]
+	r.commitWaiters[i] = last
+	last.idx = i
+	r.commitWaiters[n] = nil
+	r.commitWaiters = r.commitWaiters[:n]
+	if !r.siftUpCommitWaiterLocked(i) {
+		r.siftDownCommitWaiterLocked(i)
+	}
+}
+
+func (r *Replicator) siftUpCommitWaiterLocked(i int) bool {
+	moved := false
+	for i > 0 {
+		p := (i - 1) / 2
+		if r.commitWaiters[p].lsn <= r.commitWaiters[i].lsn {
+			break
+		}
+		r.commitWaiters[p], r.commitWaiters[i] = r.commitWaiters[i], r.commitWaiters[p]
+		r.commitWaiters[p].idx = p
+		r.commitWaiters[i].idx = i
+		i = p
+		moved = true
+	}
+	return moved
+}
+
+func (r *Replicator) siftDownCommitWaiterLocked(i int) {
+	n := len(r.commitWaiters)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if rIdx := l + 1; rIdx < n && r.commitWaiters[rIdx].lsn < r.commitWaiters[l].lsn {
+			smallest = rIdx
+		}
+		if r.commitWaiters[i].lsn <= r.commitWaiters[smallest].lsn {
+			break
+		}
+		r.commitWaiters[i], r.commitWaiters[smallest] = r.commitWaiters[smallest], r.commitWaiters[i]
+		r.commitWaiters[i].idx = i
+		r.commitWaiters[smallest].idx = smallest
+		i = smallest
+	}
+}
+
+func (r *Replicator) registerCommitWaiter(lsn uint64) *commitWaiter {
+	w := commitWaiterPool.Get().(*commitWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	w.lsn = lsn
+	r.commitWaitMu.Lock()
+	r.pushCommitWaiterLocked(w)
+	r.commitWaiterCount.Add(1)
+	r.commitWaitMu.Unlock()
+	return w
+}
+
+func (r *Replicator) unregisterCommitWaiter(w *commitWaiter, received bool) {
+	if received {
+		commitWaiterPool.Put(w)
+		return
+	}
+	r.commitWaitMu.Lock()
+	removedByUs := w.idx >= 0
+	if removedByUs {
+		r.removeCommitWaiterLocked(w.idx)
+		r.commitWaiterCount.Add(-1)
+	}
+	r.commitWaitMu.Unlock()
+	if removedByUs {
+		commitWaiterPool.Put(w)
+	}
+}
+
+func (r *Replicator) notifyCommitWaiters(committedLSN uint64) {
+	if r.commitWaiterCount.Load() == 0 {
+		return
+	}
+	var stackBuf [32]*commitWaiter
+	toWake := stackBuf[:0]
+	r.commitWaitMu.Lock()
+	for len(r.commitWaiters) > 0 && r.commitWaiters[0].lsn <= committedLSN {
+		toWake = append(toWake, r.popCommitWaiterLocked())
+	}
+	if len(toWake) > 0 {
+		r.commitWaiterCount.Add(-int32(len(toWake)))
+	}
+	r.commitWaitMu.Unlock()
+	for _, w := range toWake {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *Replicator) broadcastCommitWaiters() {
+	if r.commitWaiterCount.Load() == 0 {
+		return
+	}
+	var stackBuf [32]*commitWaiter
+	toWake := stackBuf[:0]
+	r.commitWaitMu.Lock()
+	if len(r.commitWaiters) > 0 {
+		toWake = append(toWake, r.commitWaiters...)
+		for i, w := range r.commitWaiters {
+			w.idx = -1
+			r.commitWaiters[i] = nil
+		}
+		r.commitWaiters = r.commitWaiters[:0]
+		r.commitWaiterCount.Add(-int32(len(toWake)))
+	}
+	r.commitWaitMu.Unlock()
+	for _, w := range toWake {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // recomputeCommittedLocked updates committedLSN based on local primary
 // durability and the lowest durable ack of the InSync ∪ Expanding peers,
-// returning any commit notification, lease verification error,
-// and deferred slab reclamation callbacks to invoke after releasing r.mu.
-func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) {
+// returning notifications and deferred slab reclamation callbacks to invoke
+// after releasing r.mu.
+func (r *Replicator) recomputeCommittedLocked() (commitNotify, error) {
 	if r.stopped.Load() {
-		return r.committedLSN.Load(), false, nil, nil
+		return commitNotify{advLSN: r.committedLSN.Load()}, nil
 	}
 	var ackBuf [8]uint64
 	quorumAcks := ackBuf[:0]
@@ -2426,6 +2661,7 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 	}
 
 	required := len(quorumAcks)
+	r.quorumPeers.Store(int32(required))
 
 	// Cap committedLSN at primary durability when RF=1 (required == 0). At
 	// RF>=2 (required > 0), buffered primary WAL (WALDelay > 0) may commit once
@@ -2458,16 +2694,18 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 
 	cur := r.committedLSN.Load()
 	if target <= cur || target < r.cfg.BarrierLSN {
-		return cur, false, nil, nil
+		return commitNotify{advLSN: cur}, nil
 	}
 	// Verify primary lease/openness before advancing committedLSN or firing
 	// OnCommitted so an expired or fenced primary never commits mutations
 	// (including at RF=1).
 	if r.cfg.VerifyPrimaryLease != nil {
 		if err := r.cfg.VerifyPrimaryLease(); err != nil {
-			close(r.commitWaitCh)
-			r.commitWaitCh = make(chan struct{})
-			return cur, false, nil, err
+			return commitNotify{
+				advLSN:          cur,
+				broadcastCommit: true,
+				flushCh:         r.detachFlushWaitChLocked(),
+			}, err
 		}
 	}
 	// OnCommitted raises the store's committed LSN before WaitCommitted
@@ -2504,13 +2742,22 @@ func (r *Replicator) recomputeCommittedLocked() (uint64, bool, []func(), error) 
 		r.reclaims = kept
 	}
 
-	close(r.commitWaitCh)
-	r.commitWaitCh = make(chan struct{})
-	return target, true, ready, nil
+	return commitNotify{
+		advLSN:   target,
+		advanced: true,
+		flushCh:  r.detachFlushWaitChLocked(),
+		ready:    ready,
+	}, nil
 }
 
-func (r *Replicator) fireCommitCallbacks(_ uint64, _ bool, ready []func()) {
-	for _, fn := range ready {
+func (r *Replicator) fireCommitCallbacks(n commitNotify) {
+	if n.advanced {
+		r.notifyCommitWaiters(n.advLSN)
+	} else if n.broadcastCommit {
+		r.broadcastCommitWaiters()
+	}
+	closeIfNonNil(n.flushCh)
+	for _, fn := range n.ready {
 		fn()
 	}
 }
@@ -3248,13 +3495,9 @@ func (r *Replicator) sendCommitHeartbeat(
 		r.mu.Unlock()
 		return false, false
 	}
-	var (
-		advLSN   uint64
-		advanced bool
-		ready    []func()
-	)
+	var notify commitNotify
 	if truncCredited {
-		advLSN, advanced, ready, _ = r.recomputeCommittedLocked()
+		notify, _ = r.recomputeCommittedLocked()
 	}
 	var (
 		action       expandAction
@@ -3263,13 +3506,12 @@ func (r *Replicator) sendCommitHeartbeat(
 	if bootIDChangedFrom == "" {
 		action, expandBootID = r.checkExpandLocked(p, endMono)
 	}
-	close(r.commitWaitCh)
-	r.commitWaitCh = make(chan struct{})
+	if notify.flushCh == nil {
+		notify.flushCh = r.detachFlushWaitChLocked()
+	}
 	r.mu.Unlock()
 
-	if truncCredited {
-		r.fireCommitCallbacks(advLSN, advanced, ready)
-	}
+	r.fireCommitCallbacks(notify)
 	r.fireExpandCallback(action, p.peerID, expandBootID)
 	return true, false
 }
@@ -4309,11 +4551,12 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 				r.mu.Unlock()
 				return false, false
 			}
-			advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
-			close(r.commitWaitCh)
-			r.commitWaitCh = make(chan struct{})
+			notify, _ := r.recomputeCommittedLocked()
+			if notify.flushCh == nil {
+				notify.flushCh = r.detachFlushWaitChLocked()
+			}
 			r.mu.Unlock()
-			r.fireCommitCallbacks(advLSN, advanced, ready)
+			r.fireCommitCallbacks(notify)
 		}
 		if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
 			r.cfg.OnPeerNeedCatchup(p.peerID, ReplAckMsg{
@@ -4462,7 +4705,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		r.mu.Unlock()
 		return false, false
 	}
-	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
+	notify, _ := r.recomputeCommittedLocked()
 	var (
 		action       expandAction
 		expandBootID string
@@ -4471,11 +4714,12 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		action, expandBootID = r.checkExpandLocked(p, nowMono)
 	}
 	// FlushPeers waits for the acked LSN of each peer, which can move when
-	// committedLSN does not.  wake its waiters on every ack.
-	close(r.commitWaitCh)
-	r.commitWaitCh = make(chan struct{})
+	// committedLSN does not.  wake only FlushPeers waiters (not WaitCommitted).
+	if notify.flushCh == nil {
+		notify.flushCh = r.detachFlushWaitChLocked()
+	}
 	r.mu.Unlock()
-	r.fireCommitCallbacks(advLSN, advanced, ready)
+	r.fireCommitCallbacks(notify)
 
 	if triggerSlowSLA {
 		r.notifySlowFollower(p, false, slowP99)

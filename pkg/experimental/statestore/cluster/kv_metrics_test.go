@@ -26,11 +26,8 @@ func TestKVCommitWaitMetrics(t *testing.T) {
 		for _, lsn := range []uint64{1, 2, 3} {
 			synctest.Wait()
 			time.Sleep(time.Millisecond)
-			r.mu.Lock()
 			r.committedLSN.Store(lsn)
-			close(r.commitWaitCh)
-			r.commitWaitCh = make(chan struct{})
-			r.mu.Unlock()
+			r.broadcastCommitWaiters()
 		}
 		require.NoError(t, <-done)
 		bucket, _ := slices.BinarySearch(metrics.StatestoreLatencyBoundaries, 3000)
@@ -57,6 +54,71 @@ func TestKVCommitWaitMetrics(t *testing.T) {
 		got, _ := clusterMetricValue(t, prefix+"wakeups_total", map[string]string{"result": result})
 		require.Equal(t, base+1, got, result)
 	}
+}
+
+// TestReplicatorWaitCommittedLSNTargetedAndFlushIsolated verifies that
+// FlushPeers wakeups (local durability / partial peer acks) never wake
+// WaitCommitted callers, and commit advances wake only waiters with lsn <= adv.
+func TestReplicatorWaitCommittedLSNTargetedAndFlushIsolated(t *testing.T) {
+	n := &Node{}
+	synctest.Test(t, func(t *testing.T) {
+		r := NewReplicator(ReplicatorConfig{shardKind: ShardKindKV, metrics: &n.metrics, BaseLSN: 1})
+		defer r.Stop()
+
+		done2 := make(chan error, 1)
+		done3 := make(chan error, 1)
+		done5 := make(chan error, 1)
+		go func() { done2 <- r.WaitCommitted(t.Context(), 2) }()
+		go func() { done3 <- r.WaitCommitted(t.Context(), 3) }()
+		go func() { done5 <- r.WaitCommitted(t.Context(), 5) }()
+		synctest.Wait()
+		require.Equal(t, int32(3), r.commitWaiterCount.Load())
+
+		// Flush-only wakeup (e.g. localAdvanced or faster follower ack) must not
+		// wake any WaitCommitted waiter.
+		r.mu.Lock()
+		flushCh := r.takeFlushWaitChLocked()
+		wokenFlush := r.detachFlushWaitChLocked()
+		r.mu.Unlock()
+		closeIfNonNil(wokenFlush)
+		select {
+		case <-flushCh:
+		default:
+			t.Fatal("flushWaitCh was not closed")
+		}
+		synctest.Wait()
+		require.Equal(t, int32(3), r.commitWaiterCount.Load())
+
+		// Commit LSN 2: only waiter for 2 wakes; waiters for 3 and 5 stay parked.
+		r.committedLSN.Store(2)
+		r.notifyCommitWaiters(2)
+		synctest.Wait()
+		require.NoError(t, <-done2)
+		require.Equal(t, int32(2), r.commitWaiterCount.Load())
+		select {
+		case err := <-done3:
+			t.Fatalf("waiter for LSN 3 woke early: %v", err)
+		default:
+		}
+
+		// Commit LSN 3: waiter for 3 wakes; waiter for 5 stays parked.
+		r.committedLSN.Store(3)
+		r.notifyCommitWaiters(3)
+		synctest.Wait()
+		require.NoError(t, <-done3)
+		require.Equal(t, int32(1), r.commitWaiterCount.Load())
+
+		// Stop wakes remaining waiter with ErrNotPrimary.
+		r.Stop()
+		synctest.Wait()
+		require.ErrorIs(t, <-done5, ErrNotPrimary)
+		require.Zero(t, r.commitWaiterCount.Load())
+	})
+
+	// Zero unchanged or partial wakeups occurred for the 2 committed waits.
+	require.Zero(t, n.metrics.kvCommitWakes[kvCommitWakeUnchanged].Load())
+	require.Zero(t, n.metrics.kvCommitWakes[kvCommitWakePartial].Load())
+	require.Equal(t, int64(2), n.metrics.kvCommitWakes[kvCommitWakeCommitted].Load())
 }
 
 func TestKVPebbleStallMetrics(t *testing.T) {
