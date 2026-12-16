@@ -153,6 +153,7 @@ func classifyCatchupStartErr(err error) string {
 }
 
 type primaryCatchupSession struct {
+	startOrder           uint64
 	sessionID            uint64
 	followerID           string
 	followerAddr         string
@@ -610,9 +611,44 @@ func (r *Replica) nextUniqueCatchupSessionID(followerID string) uint64 {
 	return sid
 }
 
+func (r *Replica) registerCatchupSession(ctx context.Context, sess *primaryCatchupSession) (*primaryCatchupSession, error) {
+	r.catchupMu.Lock()
+	defer r.catchupMu.Unlock()
+	if existing := r.catchupSessions[sess.sessionID]; existing != nil {
+		return nil, fmt.Errorf("duplicate active catchup session %d (owner=%s)", sess.sessionID, existing.followerID)
+	}
+	// a follower has one receiver per shard.  a slow start can reach
+	// this lock after its retry.  session IDs can change order on restart.
+	var previous *primaryCatchupSession
+	if sess.followerID != "" {
+		for _, active := range r.catchupSessions {
+			if active.followerID == sess.followerID {
+				if active.startOrder > sess.startOrder {
+					return nil, ErrCatchupAborted
+				}
+				previous = active
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if previous != nil {
+		delete(r.catchupSessions, previous.sessionID)
+	}
+	if r.catchupSessions == nil {
+		r.catchupSessions = make(map[uint64]*primaryCatchupSession)
+	}
+	r.clearOverflowSessionLocked(sess.sessionID)
+	r.catchupSessions[sess.sessionID] = sess
+	return previous, nil
+}
+
 // HandleCatchupStart subscribes to the live tail before the snapshot cut.
 // the snapshot holds its files and WAL pin until the session ends.
 func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg) CatchupStartRespMsg {
+	startOrder := r.nextCatchupStart.Add(1)
 	sessionID := req.SessionID
 	isDeltaAttempt := !req.SkipLiveStream && !req.NeedsFullSnapshot && req.LocalLSN > 0 && req.LocalPrefixHash != 0
 	rejectStart := func(delta bool, reason, errMsg string) CatchupStartRespMsg {
@@ -719,6 +755,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	defer cancelStart()
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sess := &primaryCatchupSession{
+		startOrder:           startOrder,
 		sessionID:            sessionID,
 		followerID:           req.FollowerID,
 		followerAddr:         req.FollowerAddr,
@@ -751,12 +788,11 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		}
 		return rejectStart(isDeltaAttempt, catchupFailStartRejected, ErrNotPrimary.Error())
 	}
-	r.catchupMu.Lock()
-	if r.catchupSessions == nil {
-		r.catchupSessions = make(map[uint64]*primaryCatchupSession)
+	if rep := r.Replicator(); rep != nil && !req.SkipLiveStream {
+		sess.unpacedSnapshot = rep.isUnpacedSnapshot(sess.followerID)
 	}
-	if existing, dup := r.catchupSessions[sessionID]; dup {
-		r.catchupMu.Unlock()
+	previous, err := r.registerCatchupSession(ctx, sess)
+	if err != nil {
 		if !req.SkipLiveStream {
 			r.bgWG.Done()
 		}
@@ -764,28 +800,11 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		if unsubscribe != nil {
 			unsubscribe()
 		}
-		return rejectStart(isDeltaAttempt, catchupFailStartRejected,
-			fmt.Sprintf("duplicate active catchup session %d (owner=%s)", sessionID, existing.followerID))
+		return rejectStart(isDeltaAttempt, classifyCatchupStartErr(err), err.Error())
 	}
-	if rep := r.Replicator(); rep != nil && !req.SkipLiveStream {
-		sess.unpacedSnapshot = rep.isUnpacedSnapshot(sess.followerID)
-	}
-	// a follower has one catchup receiver per shard.  a retry replaces
-	// that receiver even if the first RPC has not sent its cancellation.
-	var superseded []*primaryCatchupSession
-	if req.FollowerID != "" {
-		for _, prev := range r.catchupSessions {
-			if prev.followerID == req.FollowerID {
-				superseded = append(superseded, prev)
-			}
-		}
-	}
-	r.clearOverflowSessionLocked(sessionID)
-	r.catchupSessions[sessionID] = sess
-	r.catchupMu.Unlock()
-
-	for _, prev := range superseded {
-		r.abortCatchupSessionPtr(prev, ErrCatchupAborted)
+	if previous != nil {
+		previous.closeAndUnpin(true, ErrCatchupAborted)
+		r.clearCatchupSessionPacing(previous.sessionID)
 	}
 
 	// Activate overflow/need_catchup pacing BEFORE waiting for commit or
@@ -1016,6 +1035,12 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				reason = catchupFailTailOverflow
 			}
 			return rejectStart(false, reason, abortErr.Error())
+		}
+		if err := ctx.Err(); err != nil {
+			sess.mu.Unlock()
+			unpin()
+			r.abortCatchupSessionPtr(sess, err)
+			return rejectStart(false, classifyCatchupStartErr(err), err.Error())
 		}
 		sess.snapTerm = snapTerm
 		sess.snapLSN = snapLSN

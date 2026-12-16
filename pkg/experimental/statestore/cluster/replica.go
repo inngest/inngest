@@ -588,6 +588,7 @@ type Replica struct {
 	transferFencing      atomic.Bool
 	raftLeaderNowMS      atomic.Int64
 	nextCatchupSessionID atomic.Uint64
+	nextCatchupStart     atomic.Uint64
 
 	primarySnap atomic.Pointer[replicaPrimarySnap]
 

@@ -117,3 +117,81 @@ func TestCatchupDeltaReplayCanceled(t *testing.T) {
 		})
 	}
 }
+
+func TestCatchupLateStartPreservesRetry(t *testing.T) {
+	r, _, _, req := newDeltaReplayPrimary(t, 4)
+	ctx := context.Background()
+	// the first handler has entered HandleCatchupStart but has not
+	// registered yet.  the retry takes the lock first.
+	late := &primaryCatchupSession{
+		startOrder: r.nextCatchupStart.Add(1),
+		sessionID:  req.SessionID,
+		followerID: req.FollowerID,
+	}
+	req.SessionID++
+	req.NeedsFullSnapshot = true
+	resp := r.HandleCatchupStart(ctx, req)
+	require.True(t, resp.OK, resp.ErrMsg)
+
+	_, err := r.registerCatchupSession(ctx, late)
+	require.ErrorIs(t, err, ErrCatchupAborted)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	late.startOrder = r.nextCatchupStart.Add(1)
+	_, err = r.registerCatchupSession(canceled, late)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, r.ActiveCatchupSessions())
+	chunk := r.HandleCatchupBlockChunk(CatchupChunkReqMsg{
+		ShardID: req.ShardID, SessionID: req.SessionID, Filename: "kv.snap", Length: 1024,
+	})
+	require.True(t, chunk.OK, chunk.ErrMsg)
+}
+
+func TestCatchupCanceledDuringSnapshotPin(t *testing.T) {
+	r, _, _, req := newDeltaReplayPrimary(t, maxCatchupDeltaSegments+1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := r.store.(*mockBoundShardStore)
+	store.nextPinFiles = func(_ uint64, lsn uint64) (uint64, map[string][]byte) {
+		cancel()
+		return lsn, map[string][]byte{"kv.snap": []byte("snapshot")}
+	}
+	resp := r.HandleCatchupStart(ctx, req)
+	require.False(t, resp.OK)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Empty(t, store.pinData)
+	require.Zero(t, r.ActiveCatchupSessions())
+	require.Zero(t, r.Tail().Stats().Subscribers)
+}
+
+func TestCatchupOverflowDuringSnapshotPin(t *testing.T) {
+	r, _, _, req := newDeltaReplayPrimary(t, 2)
+	req.NeedsFullSnapshot = true
+	store := r.store.(*mockBoundShardStore)
+	store.nextPinFiles = func(_ uint64, lsn uint64) (uint64, map[string][]byte) {
+		r.abortCatchupSession(req.SessionID, errCatchupLiveOverflow)
+		return lsn, map[string][]byte{"kv.snap": []byte("snapshot")}
+	}
+	resp := r.HandleCatchupStart(context.Background(), req)
+	require.False(t, resp.OK)
+	require.Contains(t, resp.ErrMsg, errCatchupLiveOverflow.Error())
+	require.Empty(t, store.pinData)
+	require.Zero(t, r.ActiveCatchupSessions())
+	require.Zero(t, r.Tail().Stats().Subscribers)
+}
+
+func TestCatchupDeltaAnchorMismatchStopsReplay(t *testing.T) {
+	r, fs, _, req := newDeltaReplayPrimary(t, 4)
+	w := r.cfg.WALCoord.WAL()
+	before := fs.Stats().BytesRead
+	require.NoError(t, w.ReplayShardRange(req.ShardID, 1, 1, func(wal.Record) error { return nil }))
+	anchorBytes := fs.Stats().BytesRead - before
+	require.Positive(t, anchorBytes)
+
+	before = fs.Stats().BytesRead
+	req.LocalPrefixHash ^= 1
+	resp := r.HandleCatchupStart(context.Background(), req)
+	require.True(t, resp.OK, resp.ErrMsg)
+	require.False(t, resp.DeltaMode)
+	require.Equal(t, anchorBytes, fs.Stats().BytesRead-before)
+}
