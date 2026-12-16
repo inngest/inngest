@@ -9,6 +9,7 @@ import { PageLoading } from './PageLoading';
 const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/env/$envSlug/': 'metrics:read:get',
   '/_authed/env/$envSlug/apps/': 'apps:read:list',
+  '/_authed/env/$envSlug/unattached-syncs/': 'apps:read:list_syncs',
   '/_authed/env/$envSlug/apps/sync-new': 'apps:write:sync',
   '/_authed/env/$envSlug/apps/$externalID': 'apps:read:get',
   '/_authed/env/$envSlug/functions/': 'functions:read:list',
