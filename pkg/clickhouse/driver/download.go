@@ -41,12 +41,22 @@ const binaryVersionCheckTimeout = 5 * time.Second
 var clickHouseVersionRe = regexp.MustCompile(`(?i)clickhouse[^\n]*\bversion\s+(\d+(?:\.\d+)*)`)
 
 // DefaultCacheDir returns the per-user cache directory for downloaded
-// ClickHouse binaries, preferring os.UserCacheDir() over os.TempDir().
-func DefaultCacheDir() string {
-	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
-		return filepath.Join(cacheDir, "inngest", "clickhouse")
+// ClickHouse binaries from os.UserCacheDir(). It fails closed rather than
+// falling back to a shared, predictable /tmp path when no private per-user
+// cache directory can be determined.
+func DefaultCacheDir() (string, error) {
+	return defaultCacheDir(os.UserCacheDir)
+}
+
+func defaultCacheDir(userCacheDirFn func() (string, error)) (string, error) {
+	cacheDir, err := userCacheDirFn()
+	if err != nil || strings.TrimSpace(cacheDir) == "" {
+		if err == nil {
+			err = errors.New("empty user cache directory")
+		}
+		return "", fmt.Errorf("clickhouse: cannot determine private per-user cache directory (set XDG_CACHE_HOME or HOME, or pass --state-dir / --clickhouse-bin): %w", err)
 	}
-	return filepath.Join(os.TempDir(), "inngest-clickhouse")
+	return filepath.Join(cacheDir, "inngest", "clickhouse"), nil
 }
 
 // BinaryPath returns the versioned cache path where EnsureBinary installs the
@@ -88,13 +98,23 @@ func resolveBinary(
 	}
 
 	cacheDir := stateDir
+	var cacheDirErr error
 	if cacheDir == "" {
-		cacheDir = DefaultCacheDir()
+		cacheDir, cacheDirErr = DefaultCacheDir()
 	}
 
-	cached := BinaryPath(cacheDir)
-	if info, err := os.Stat(cached); err == nil && !info.IsDir() {
-		return cached, nil
+	if cacheDir != "" {
+		cached := BinaryPath(cacheDir)
+		if info, err := os.Lstat(cached); err == nil {
+			if err := verifyCachedBinarySafety(cacheDir, cached); err != nil {
+				return "", err
+			}
+			if !info.IsDir() {
+				return cached, nil
+			}
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("clickhouse: checking cached binary at %q: %w", cached, err)
+		}
 	}
 
 	if found, err := exec.LookPath("clickhouse"); err == nil {
@@ -113,6 +133,10 @@ func resolveBinary(
 	if runtime.GOOS == "windows" {
 		_, err := assetNameFor(runtime.GOOS, runtime.GOARCH)
 		return "", err
+	}
+
+	if cacheDirErr != nil {
+		return "", cacheDirErr
 	}
 
 	return ensureFn(ctx, cacheDir)
@@ -139,9 +163,14 @@ func ensureBinary(
 	}
 
 	path := BinaryPath(stateDir)
-	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		return path, nil
-	} else if err != nil && !os.IsNotExist(err) {
+	if info, err := os.Lstat(path); err == nil {
+		if err := verifyCachedBinarySafety(stateDir, path); err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return path, nil
+		}
+	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("clickhouse: checking cached binary at %q: %w", path, err)
 	}
 
@@ -157,6 +186,9 @@ func ensureBinary(
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("clickhouse: creating bin directory: %w", err)
+	}
+	if err := verifyCacheDirSafety(stateDir, filepath.Dir(path)); err != nil {
+		return "", err
 	}
 
 	slog.InfoContext(ctx, "downloading ClickHouse binary (~250 MB); pre-fetch anytime with `inngest clickhouse download`",

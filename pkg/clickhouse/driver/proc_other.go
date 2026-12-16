@@ -48,3 +48,7 @@ func reapStalePIDFile(pidPath, _ string) {
 }
 
 func forceKillManagedPIDFile(_, _ string) {}
+
+func verifyCacheDirSafety(_, _ string) error { return nil }
+
+func verifyCachedBinarySafety(_, _ string) error { return nil }

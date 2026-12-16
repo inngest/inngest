@@ -106,7 +106,10 @@ func runDownload(ctx context.Context, cmd *cli.Command, stateDirFlag string, for
 		err      error
 	)
 	if stateDirFlag == "" {
-		cacheDir = chdriver.DefaultCacheDir()
+		cacheDir, err = chdriver.DefaultCacheDir()
+		if err != nil {
+			return fmt.Errorf("resolving clickhouse cache directory: %w", err)
+		}
 	} else {
 		cacheDir, err = util.ResolveStateDir(stateDirFlag)
 		if err != nil {
