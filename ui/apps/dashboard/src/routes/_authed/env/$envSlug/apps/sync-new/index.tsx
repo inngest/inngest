@@ -144,6 +144,7 @@ function SyncMethods({
               <ComputeSetupInstructions
                 track={track}
                 guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-sync-new-app#1-create-an-app"
+                tracking={access ?? undefined}
               />
               <p className="text-subtle">
                 After your app syncs, you’ll find it in Apps.
