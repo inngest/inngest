@@ -575,3 +575,20 @@ func TestSeenRing_BoundedEvictionAndMutateDeleteIdempotency(t *testing.T) {
 		t.Fatalf("Enqueue after existing delete with TTL: err = %v, want ErrIdempotentDuplicate", err)
 	}
 }
+
+func TestSeenRingCheckpointKeyOrder(t *testing.T) {
+	entries := []seenRingEntry{
+		{ItemIDHash: queue.ItemKey{0: 128}},
+		{ItemIDHash: queue.ItemKey{7: 1}},
+		{ItemIDHash: queue.ItemKey{8: 1}},
+		{ItemIDHash: queue.ItemKey{15: 255}},
+		{ItemIDHash: queue.ItemKey{8: 128}},
+		{ItemIDHash: queue.ItemKey{}},
+	}
+	sortSeenRingEntries(entries)
+	for i := 1; i < len(entries); i++ {
+		if !entries[i-1].ItemIDHash.Less(entries[i].ItemIDHash) {
+			t.Fatalf("out of order keys %x and %x", entries[i-1].ItemIDHash, entries[i].ItemIDHash)
+		}
+	}
+}

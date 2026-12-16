@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"cmp"
+	"encoding/binary"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -223,14 +225,12 @@ func sortSeenRingEntries(entries []seenRingEntry) {
 	if len(entries) <= 1 {
 		return
 	}
+	// big endian keeps the checkpoint keys in the byte order used by ItemKey.Less.
 	slices.SortFunc(entries, func(a, b seenRingEntry) int {
-		if a.ItemIDHash.Less(b.ItemIDHash) {
-			return -1
+		if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemIDHash[:8]), binary.BigEndian.Uint64(b.ItemIDHash[:8])); c != 0 {
+			return c
 		}
-		if b.ItemIDHash.Less(a.ItemIDHash) {
-			return 1
-		}
-		return 0
+		return cmp.Compare(binary.BigEndian.Uint64(a.ItemIDHash[8:]), binary.BigEndian.Uint64(b.ItemIDHash[8:]))
 	})
 }
 

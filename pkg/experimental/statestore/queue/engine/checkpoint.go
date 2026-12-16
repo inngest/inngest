@@ -113,8 +113,31 @@ type ckptSnapshot struct {
 	EvictedRunDigest           [16]byte
 }
 
+// checkpointPayloadCapacity estimates the buffer size to avoid copying the
+// payload as it grows.  only the bytes appended by the encoder go to disk.
+func checkpointPayloadCapacity(s *ckptSnapshot, shallowCount int) int {
+	const fixedBytes = 256
+	size := fixedBytes + ckptPtrMetaWireLen*len(s.Pointers) + 12*shallowCount
+	size += 20*len(s.SeenEntries) + ckptPendingFinalizeWireLen*len(s.PendingFinalizes)
+	for _, list := range [][]ckptHotItem{s.HeadItems, s.L0Items} {
+		for i := range list {
+			it := &list[i]
+			size += ckptHotItemMinWireLen + len(it.ItemID) + len(it.Payload) + len(it.ConstraintKeys)
+		}
+	}
+	for i := range s.InProgItems {
+		it := &s.InProgItems[i]
+		size += ckptInProgMinWireLen + len(it.ItemID) + len(it.Payload) + len(it.ConstraintKeys) + len(it.ClientID)
+	}
+	for i := range s.TrackedRuns {
+		size += 101 + 32*len(s.TrackedRuns[i].Items)
+	}
+	size += 32*(len(s.GroupTombs)+len(s.ItemTombs)+len(s.PointerTombs)) + 48*len(s.BulkRules) + 24*len(s.ColdSuperseded)
+	size += 16*len(s.ColdIdxAbortedEpochs) + 26*len(s.PausedScopes) + (12+queue.PointerKeyWireLen)*len(s.ScopePriorities)
+	return size
+}
+
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
-	var dst []byte
 	var ptrBuf [queue.PointerKeyWireLen]byte
 
 	var shallowPtrIndices []int
@@ -123,6 +146,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			shallowPtrIndices = append(shallowPtrIndices, i)
 		}
 	}
+	dst := make([]byte, 0, checkpointPayloadCapacity(s, len(shallowPtrIndices)))
 	dst = binary.LittleEndian.AppendUint32(dst, ckptMagic)
 	dst = binary.LittleEndian.AppendUint16(dst, ckptVersion)
 	dst = binary.LittleEndian.AppendUint64(dst, s.NextLeaseToken)

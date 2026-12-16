@@ -239,7 +239,8 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 
 	oldBlocks := s.ckptBlocks[vshard]
 	s.ckptBlocks[vshard] = chunkIDs
-	s.ckptData[vshard] = cloneCheckpointData(merged)
+	// buildMergedCheckpointLocked copies the input payload.  LatestCheckpoint copies it for each reader.
+	s.ckptData[vshard] = merged
 	s.ckptSeq[vshard] = seq
 
 	if merged.CheckpointLSN > s.maxPersistedLSN {

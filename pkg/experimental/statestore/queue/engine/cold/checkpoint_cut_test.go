@@ -309,3 +309,30 @@ func TestCheckpointCutDefragAfterCheckpointCrashPrefersCutBlock(t *testing.T) {
 	got := drainLane(t, ctx, s2, 1, defragCrashPtr, LaneNormal)
 	assertDrained(t, got, items)
 }
+
+func TestCheckpointDataOwnership(t *testing.T) {
+	s, _, _ := openTestStore(t, 1, nil)
+	offset := PopOffsetEntry{VShard: 1, Lane: LaneNormal, SeqNum: 1, ConsumedIdx: 1, ConsumedLSN: 1}
+	data := CheckpointData{
+		CheckpointLSN:      1,
+		PersistedCommitLSN: 1,
+		PopOffsets:         []PopOffsetEntry{offset},
+		Payload:            []byte("saved"),
+	}
+	if err := s.WriteCheckpoint(context.Background(), 1, data); err != nil {
+		t.Fatal(err)
+	}
+	data.Payload[0] = 'x'
+	data.PopOffsets[0].ConsumedIdx++
+	for range 2 {
+		got, ok := s.LatestCheckpoint(1)
+		if !ok || string(got.Payload) != "saved" {
+			t.Fatalf("checkpoint payload %q, found %v", got.Payload, ok)
+		}
+		if len(got.PopOffsets) != 1 || got.PopOffsets[0] != offset {
+			t.Fatalf("checkpoint offsets %v, want [%v]", got.PopOffsets, offset)
+		}
+		got.Payload[0] = 'y'
+		got.PopOffsets[0].ConsumedIdx++
+	}
+}

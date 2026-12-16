@@ -358,7 +358,17 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	t.trackerMu.Unlock()
 
-	seenHot := make(map[queue.ItemKey]struct{})
+	hotCount := max(0, int(t.hotItemCount.Load()))
+	snap.HeadItems = make([]ckptHotItem, 0, hotCount+len(inTransitSnap))
+	snap.L0Items = make([]ckptHotItem, 0, len(l0Snap))
+	snap.Pointers = make([]ckptPointerMeta, 0, max(0, t.readyPointerCount.Load()))
+
+	// a promotion or refill can put an item from l0Snap or inTransitSnap
+	// in a head window.  the checkpoint must include each item only once.
+	var seenHot map[queue.ItemKey]struct{}
+	if len(l0Snap) > 0 || len(inTransitSnap) > 0 {
+		seenHot = make(map[queue.ItemKey]struct{}, hotCount)
+	}
 	type deadColdPtr struct {
 		stripeIdx int
 		ptrHash   coldqueue.PointerHash
@@ -401,7 +411,9 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 					arenaReadErr = fmt.Errorf("statestore/queue: checkpoint head item %x arena read: %w", e.ItemIDHash, err)
 					return false
 				}
-				seenHot[e.ItemIDHash] = struct{}{}
+				if seenHot != nil {
+					seenHot[e.ItemIDHash] = struct{}{}
+				}
 				snap.HeadItems = append(snap.HeadItems, ckptHotItem{
 					Pointer:             ptr,
 					AtMS:                e.AtMS,
@@ -490,7 +502,9 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		})
 	}
 
-	for _, ip := range t.inProg.Snapshot() {
+	leases := t.inProg.Snapshot()
+	snap.InProgItems = make([]ckptInProgItem, 0, len(leases))
+	for _, ip := range leases {
 		idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
 		if err != nil {
 			t.cmu.Unlock()
