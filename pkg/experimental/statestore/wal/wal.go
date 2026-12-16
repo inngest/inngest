@@ -81,7 +81,7 @@ func defaultConfig() walConfig {
 		// Keep WALDelay=0 by default (immediate per-batch fsync) so single-writer
 		// latency stays low, SimClock tests remain deterministic, and callers opt
 		// into group-commit batching explicitly via WithWALDelay.
-		walDelay:         0,
+		walDelay: 0,
 	}
 }
 
@@ -240,6 +240,16 @@ func fsyncDurationBucket(us int64) int {
 	return len(FsyncDurationBoundsUS)
 }
 
+// ReclaimBlocker identifies the first segment that the last reclaim pass
+// could not remove.  recovery needs all segments after it.
+type ReclaimBlocker struct {
+	Reason    string `json:"reason"`
+	SegmentID uint64 `json:"segment_id"`
+	ShardID   uint32 `json:"shard_id"`
+	MaxLSN    uint64 `json:"max_lsn"`
+	SafeLSN   uint64 `json:"safe_lsn"`
+}
+
 // Stats reports WAL operational and conservation metrics.
 type Stats struct {
 	Segments             int
@@ -247,6 +257,7 @@ type Stats struct {
 	SealedSegments       int
 	SealedMaxLSN         uint64
 	PinnedSegments       int64
+	ReclaimBlockedBy     ReclaimBlocker `json:"reclaim_blocked_by,omitzero"`
 	DurableLSN           uint64
 	StagedLSN            uint64
 	OldestRetainedLSN    uint64
@@ -480,6 +491,7 @@ type WAL struct {
 	timerGen   uint64
 
 	pinnedSegments    int64
+	reclaimBlockedBy  ReclaimBlocker
 	batchesWritten    int64
 	lz4Batches        int64
 	rawBatches        int64
@@ -3976,6 +3988,7 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 		}
 		if sealedCount == 0 {
 			w.pinnedSegments = 0
+			w.reclaimBlockedBy = ReclaimBlocker{}
 			w.mu.Unlock()
 			return 0, nil
 		}
@@ -4000,12 +4013,15 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 		}
 
 		eligibleCnt = 0
+		w.reclaimBlockedBy = ReclaimBlocker{}
 		for i := 0; i < keepFromIdx; i++ {
 			seg := w.segments[i]
-			if !segCanReclaim(seg, minCheckpointLSN, w.shardResetPos, w.shardTruncates, w.shardResetGen, guarded, expectedResetGen, w.forgotten) {
+			if ok, blocker := segCanReclaim(seg, minCheckpointLSN, w.shardResetPos, w.shardTruncates, w.shardResetGen, guarded, expectedResetGen, w.forgotten); !ok {
+				w.reclaimBlockedBy = blocker
 				break
 			}
 			if seg.pinCount > 0 {
+				w.reclaimBlockedBy = ReclaimBlocker{Reason: "replay", SegmentID: seg.id}
 				// Stop immediately at the first segment pinned by an active
 				// off-lock replay so disk always retains a contiguous suffix
 				// [seg_k, seg_{k+1}, ..., active] with zero holes across crashes.
@@ -4987,14 +5003,14 @@ func segCanReclaim(
 	guarded bool,
 	expectedResetGen map[uint32]uint64,
 	forgotten map[uint32]uint64,
-) bool {
+) (bool, ReclaimBlocker) {
 	if minCheckpointLSN == nil {
-		return false
+		return false, ReclaimBlocker{Reason: "no_checkpoint", SegmentID: seg.id}
 	}
 	for i := range seg.sortedSpans {
 		sp := &seg.sortedSpans[i]
 		if guarded && curResetGen[sp.ShardID] != expectedResetGen[sp.ShardID] {
-			return false
+			return false, ReclaimBlocker{Reason: "reset", SegmentID: seg.id, ShardID: sp.ShardID}
 		}
 		if !guarded {
 			if _, isForg := forgotten[sp.ShardID]; isForg {
@@ -5024,11 +5040,11 @@ func segCanReclaim(
 			// for sp.ShardID in this segment remains visible.
 			continue
 		}
-		if effMax >= minCheckpointLSN(sp.ShardID) {
-			return false
+		if safe := minCheckpointLSN(sp.ShardID); effMax >= safe {
+			return false, ReclaimBlocker{Reason: "floor", SegmentID: seg.id, ShardID: sp.ShardID, MaxLSN: effMax, SafeLSN: safe}
 		}
 	}
-	return true
+	return true, ReclaimBlocker{}
 }
 
 func (w *WAL) recomputeOldestRetainedLSNLocked() {
@@ -5577,6 +5593,7 @@ func (w *WAL) Stats() Stats {
 		SealedSegments:       sealed,
 		SealedMaxLSN:         sealedMaxLSN,
 		PinnedSegments:       w.pinnedSegments,
+		ReclaimBlockedBy:     w.reclaimBlockedBy,
 		DurableLSN:           w.durableLSN,
 		StagedLSN:            w.stagedLSN,
 		OldestRetainedLSN:    w.oldestRetainedLSN,

@@ -656,6 +656,10 @@ func TestWALCheckpointReclaim(t *testing.T) {
 		t.Fatalf("expected PinnedSegments=%d, got %d", initialSealed, w.PinnedSegments())
 	}
 
+	if b := w.Stats().ReclaimBlockedBy; b.Reason != "floor" || b.ShardID != 2 || b.SafeLSN != 1 || b.MaxLSN < 2 {
+		t.Fatalf("expected shard 2 to block reclaim, got %+v", b)
+	}
+
 	// Advance shard 2's checkpointLSN past everything, but keep replay retention
 	// for at least 1 sealed segment (~600 bytes).
 	checkpoints[2] = 1000
@@ -668,6 +672,9 @@ func TestWALCheckpointReclaim(t *testing.T) {
 	}
 	if w.PinnedSegments() != 0 {
 		t.Fatalf("expected PinnedSegments=0 after shard 2 caught up, got %d", w.PinnedSegments())
+	}
+	if b := w.Stats().ReclaimBlockedBy; b != (wal.ReclaimBlocker{}) {
+		t.Fatalf("replay retention reported a blocker %+v", b)
 	}
 	if w.OldestRetainedLSN() <= 1 {
 		t.Fatalf("expected OldestRetainedLSN to advance after Reclaim, got %d", w.OldestRetainedLSN())
