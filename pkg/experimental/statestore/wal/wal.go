@@ -3486,6 +3486,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	// replay with w.mu read-locked never reads from a closed handle.
 	w.mu.Unlock()
 
+	sealedSize := footerOff + int64(len(footerAndTrailer))
 	var sealErr error
 	n, wErr := oldFile.Pwrite(footerAndTrailer, footerOff)
 	if wErr != nil || n != len(footerAndTrailer) {
@@ -3493,8 +3494,13 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 			wErr = io.ErrShortWrite
 		}
 		sealErr = wErr
-	} else if sErr := w.syncFile(oldFile); sErr != nil {
-		sealErr = sErr
+	} else {
+		// XFS can keep blocks reserved past the trailer after close.
+		// truncate at EOF so pinned segments do not hold those blocks.
+		sealErr = oldFile.Truncate(sealedSize)
+		if sealErr == nil {
+			sealErr = w.syncFile(oldFile)
+		}
 	}
 
 	var newSeg *segmentMeta
@@ -3515,7 +3521,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	seg.file = nil
 	seg.sealed = true
 	seg.dataEndOff = footerOff
-	seg.fileSize = footerOff + int64(len(footerAndTrailer))
+	seg.fileSize = sealedSize
 	seg.sortedSpans = spans
 	seg.shardSpans = nil
 	w.active = nil
