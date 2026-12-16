@@ -305,7 +305,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		}, endedAt)
 
 		// 1. Read back through chquery.Wrap.
-		qm := chquery.Wrap(nil, h.Read)
+		qm := chquery.Wrap(nil, h.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		require.Eventually(t, func() bool {
 			r, err := qm.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: md.ID.RunID})
 			return err == nil && r.Status == enums.RunStatusCompleted
@@ -441,7 +441,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		}, nil)
 		l1.OnEventReceived(ctx, evt)
 
-		qm1 := chquery.Wrap(nil, h1.Read)
+		qm1 := chquery.Wrap(nil, h1.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		require.Eventually(t, func() bool {
 			evts, err := qm1.GetEventsByInternalIDs(ctx, []ulid.ULID{evt.GetInternalID()})
 			return err == nil && len(evts) == 1
@@ -460,7 +460,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		require.NotNil(t, h2)
 		t.Cleanup(func() { stopDualWrite(context.Background(), l2) })
 
-		qm2 := chquery.Wrap(nil, h2.Read)
+		qm2 := chquery.Wrap(nil, h2.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		evts, err := qm2.GetEventsByInternalIDs(ctx, []ulid.ULID{evt.GetInternalID()})
 		require.NoError(t, err)
 		require.Len(t, evts, 1)
@@ -528,7 +528,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		}, nil)
 		remL.OnEventReceived(ctx, evt)
 
-		qm := chquery.Wrap(nil, remH.Read)
+		qm := chquery.Wrap(nil, remH.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		require.Eventually(t, func() bool {
 			evts, err := qm.GetEventsByInternalIDs(ctx, []ulid.ULID{evt.GetInternalID()})
 			return err == nil && len(evts) == 1
@@ -564,7 +564,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		}, nil)
 		remNoROL.OnEventReceived(ctx, evt2)
 
-		qmNoRO := chquery.Wrap(nil, remNoROH.Read)
+		qmNoRO := chquery.Wrap(nil, remNoROH.Read, consts.DevServerAccountID, consts.DevServerEnvID)
 		require.Eventually(t, func() bool {
 			evts, err := qmNoRO.GetEventsByInternalIDs(ctx, []ulid.ULID{evt2.GetInternalID()})
 			return err == nil && len(evts) == 1
