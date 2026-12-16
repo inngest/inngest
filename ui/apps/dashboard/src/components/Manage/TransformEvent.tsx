@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { useLocation, ClientOnly } from '@tanstack/react-router';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
@@ -90,6 +90,8 @@ export default function TransformEvents({
   const [transformDraft, setTransformDraft] = useState(
     savedTransform ?? defaultTransform,
   );
+  const transformDraftRef = useRef(transformDraft);
+  transformDraftRef.current = transformDraft;
   const [incoming, setIncoming] = useState(defaultIncoming);
   const [output, setOutput] = useState(defaultOutput);
   const [outputError, setOutputError] = useState<string | null>(null);
@@ -160,6 +162,9 @@ export default function TransformEvents({
       if (result.error) {
         toast.error(`Webhook could not be updated: ${result.error.message}`);
       } else {
+        if (!nextTransform && transformDraftRef.current.trim() === '') {
+          setTransformDraft(defaultTransform);
+        }
         toast.success('Webhook successfully updated');
       }
     });
