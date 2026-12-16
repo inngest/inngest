@@ -3,6 +3,7 @@ import { Card } from '@inngest/components/Card/Card';
 import { useOrganization } from '@clerk/tanstack-react-start';
 
 import { displayPlanName } from '@/components/Billing/Plans/utils';
+import { BillingPaymentStatusBanner } from '@/components/PaymentStatusBanner/BillingPaymentStatusBanner';
 import { pathCreator } from '@/utils/urls';
 import { CurrentBill } from './CurrentBill';
 
@@ -31,6 +32,8 @@ export function CreditsOverview({
 
   return (
     <div className="mx-auto max-w-[1128px] pt-9">
+      {/* Banners stack above the plan header, most urgent first. */}
+      <BillingPaymentStatusBanner canManageBilling={canManageBilling} />
       <div className="mb-10 flex items-start justify-between">
         <div>
           <h2 className="text-basis text-2xl">
