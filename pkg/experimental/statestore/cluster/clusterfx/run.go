@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/service/servicefx"
 )
 
 const (
-	startTimeout = 15 * time.Second
 	closeTimeout = 10 * time.Second
 
 	// DefaultPprofMutexProfileFraction enables 1-in-10 mutex contention
@@ -33,10 +33,10 @@ func enablePprofContentionProfiles() func() {
 	}
 }
 
-// Run starts one State Store node and blocks until ctx is cancelled, the
-// process receives SIGINT or SIGTERM, or the node is removed from the cluster
-// routing table. The first OS signal initiates a graceful drain followed by
-// shutdown; a second signal aborts the drain immediately.
+// Run starts one state store node and waits for cancellation or removal.
+// during startup, SIGINT or SIGTERM cancels the context but does not
+// interrupt WAL reads.  after startup, the first signal starts a graceful
+// drain and the second signal stops it.
 func Run(ctx context.Context, cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -63,10 +63,8 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal) error {
 		return err
 	}
 	cfg = cfg.withDefaults()
-	log := cfg.Logger
-	if log == nil {
-		log = logger.StdlibLogger(ctx)
-		cfg.Logger = log
+	if cfg.Logger == nil {
+		cfg.Logger = logger.StdlibLogger(ctx)
 	}
 
 	store, err := New(cfg)
@@ -74,45 +72,49 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal) error {
 		return err
 	}
 
-	startCtx, cancelStart := context.WithTimeout(ctx, startTimeout)
-	err = store.Start(startCtx)
-	cancelStart()
-	if err != nil {
-		return err
-	}
+	return runStore(ctx, cfg, signals, store.task(), store.CutDrain)
+}
 
+func runStore(ctx context.Context, cfg Config, signals <-chan os.Signal, task servicefx.Task, cutDrain func()) error {
+	log := cfg.Logger
+
+	// shard reconciliation checks ctx after WAL replay.  a fixed deadline
+	// prevents the node from starting if replay takes longer.
 	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	runErrCh := make(chan error, 1)
+	signalDone := make(chan bool, 1)
 	go func() {
-		runErrCh <- store.runLoop(runCtx)
+		select {
+		case <-signals:
+			cancelRun()
+			signalDone <- true
+		case <-runCtx.Done():
+			signalDone <- false
+		}
 	}()
 
-	var (
-		runErr    error
-		gotRunErr bool
-	)
-	select {
-	case <-signals:
+	startErr := task.Start(runCtx)
+	var runErr error
+	if startErr == nil {
+		runErr = task.Run(runCtx)
+	}
+	cancelRun()
+	signaled := <-signalDone
+	if startErr != nil {
+		if signaled && errors.Is(startErr, context.Canceled) {
+			return nil
+		}
+		return startErr
+	}
+	if signaled {
 		log.Info("state store node stopping with graceful drain; a second signal aborts drain immediately",
 			"node_id", cfg.NodeID,
 		)
-	case runErr = <-runErrCh:
-		gotRunErr = true
-	case <-ctx.Done():
 	}
 
-	cancelRun()
-	if !gotRunErr {
-		runErr = <-runErrCh
-	}
-
-	// A second signal queued with the first cuts the drain immediately; one
-	// arriving during Stop cuts the drain as soon as it arrives.
+	// check for a second signal before Stop so a queued signal skips the drain.
 	select {
 	case <-signals:
-		store.CutDrain()
+		cutDrain()
 	default:
 	}
 
@@ -122,14 +124,14 @@ func run(ctx context.Context, cfg Config, signals <-chan os.Signal) error {
 		select {
 		case <-signals:
 			log.Info("state store node aborting drain immediately", "node_id", cfg.NodeID)
-			store.CutDrain()
+			cutDrain()
 		case <-stopped:
 		}
 	}()
 
 	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), cfg.Tuning.DrainTimeout+closeTimeout)
 	defer cancelStop()
-	stopErr := store.Stop(stopCtx)
+	stopErr := task.Stop(stopCtx)
 
 	return errors.Join(runErr, stopErr)
 }

@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -701,10 +702,71 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 	}
 }
 
+func TestRunSlowStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signals := make(chan os.Signal, 2)
+		var ran, stopped, cut bool
+		task := servicefx.Task{
+			Start: func(ctx context.Context) error {
+				// shard reconciliation checks ctx after the WAL files open.
+				time.Sleep(23 * time.Second)
+				_, hasDeadline := ctx.Deadline()
+				require.False(t, hasDeadline)
+				return ctx.Err()
+			},
+			Run: func(ctx context.Context) error {
+				ran = true
+				signals <- syscall.SIGTERM
+				signals <- syscall.SIGINT
+				<-ctx.Done()
+				return nil
+			},
+			Stop: func(ctx context.Context) error {
+				stopped = true
+				require.True(t, cut)
+				return ctx.Err()
+			},
+		}
+		cfg := Config{Logger: logger.VoidLogger()}
+		require.NoError(t, runStore(context.Background(), cfg, signals, task, func() { cut = true }))
+		require.True(t, ran)
+		require.True(t, stopped)
+	})
+}
+
+func TestRunStartupCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		task := servicefx.Task{
+			Start: func(ctx context.Context) error {
+				time.Sleep(2 * time.Second)
+				return ctx.Err()
+			},
+		}
+		require.ErrorIs(t, runStore(ctx, Config{}, nil, task, nil), context.DeadlineExceeded)
+	})
+}
+
+func TestRunSignalDuringStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signals := make(chan os.Signal, 1)
+		task := servicefx.Task{
+			Start: func(ctx context.Context) error {
+				signals <- syscall.SIGTERM
+				<-ctx.Done()
+				return fmt.Errorf("start storage node: %w", ctx.Err())
+			},
+		}
+		require.NoError(t, runStore(context.Background(), Config{}, signals, task, nil))
+	})
+}
+
 func TestRunGracefulShutdownOnSignal(t *testing.T) {
 	httpAddr := reserveTCPAddr(t)
 	cfg := Config{
 		NodeID:            "node-run",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),
 		HTTPAddr:          httpAddr,
