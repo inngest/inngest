@@ -13,15 +13,16 @@ import { Panel, Heading } from '@/components/ComputeVerification/shared';
 
 export const Route = createFileRoute('/_authed/verify')({
   validateSearch: (search: Record<string, unknown>) => ({
+    // undefined when the link has no account_id; an empty one is invalid.
     account_id:
       typeof search.account_id === 'string'
         ? search.account_id.toLowerCase()
-        : '',
+        : undefined,
     // a link without an account, such as one in the docs, is opened from
     // the dashboard; the API's links name the account.
     source: (search.source === 'dashboard' || search.source === 'cli'
       ? search.source
-      : search.account_id
+      : typeof search.account_id === 'string'
       ? 'api'
       : 'dashboard') as EntrySource,
     return_to:
@@ -41,9 +42,9 @@ function VerificationRoute(): JSX.Element {
   const search = Route.useSearch();
   // without an account in the link, verify the selected organization's.
   const accountID =
-    search.account_id ||
+    search.account_id ??
     String(organization?.publicMetadata.accountID ?? '').toLowerCase();
-  if (!search.account_id && !isLoaded) return <></>;
+  if (search.account_id === undefined && !isLoaded) return <></>;
   if (
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
       accountID,

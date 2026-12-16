@@ -75,6 +75,7 @@ describe('verify route', () => {
   it.each([
     ['without an account in the link or the organization', '/verify'],
     ['with a malformed account', '/verify?account_id=not-a-uuid'],
+    ['with an empty account', '/verify?account_id='],
   ])('says the link is invalid %s', async (_, href) => {
     clerk.organization =
       href === '/verify'
