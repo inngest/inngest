@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/big"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -379,13 +380,23 @@ func decodeJSONString(raw string) (any, bool) {
 func normalizeJSONDecoded(v any) any {
 	switch x := v.(type) {
 	case json.Number:
+		s := x.String()
 		if i, err := x.Int64(); err == nil {
 			return i
+		}
+		// Pure integer literals outside int64 range (uint64 > MaxInt64 or
+		// wider integers) must not fall through to Float64(), which silently
+		// rounds beyond 2^53.
+		if !strings.ContainsAny(s, ".eE") {
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return u
+			}
+			return s
 		}
 		if f, err := x.Float64(); err == nil {
 			return f
 		}
-		return x.String()
+		return s
 	case []any:
 		for i, elem := range x {
 			x[i] = normalizeJSONDecoded(elem)

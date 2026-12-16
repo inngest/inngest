@@ -425,3 +425,19 @@ func TestExecuteDecodesJSONColumns(t *testing.T) {
 		require.Equal(t, ColumnTypeJSON, res.Columns[1].Type)
 	})
 }
+
+func TestDecodeJSONStringPreservesLargeIntegerPrecision(t *testing.T) {
+	raw := `{"i64":9223372036854775807,"u64_min":9223372036854775808,"u64_max":18446744073709551615,"neg_big":-9223372036854775809,"pos_big":18446744073709551616,"flt":1.5,"sci":1e20}`
+	got, ok := decodeJSONString(raw)
+	require.True(t, ok)
+
+	m, ok := got.(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, int64(9223372036854775807), m["i64"])
+	require.Equal(t, uint64(9223372036854775808), m["u64_min"])
+	require.Equal(t, uint64(18446744073709551615), m["u64_max"])
+	require.Equal(t, "-9223372036854775809", m["neg_big"])
+	require.Equal(t, "18446744073709551616", m["pos_big"])
+	require.Equal(t, float64(1.5), m["flt"])
+	require.Equal(t, float64(1e20), m["sci"])
+}
