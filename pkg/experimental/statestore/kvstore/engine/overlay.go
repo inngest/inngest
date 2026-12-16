@@ -13,8 +13,9 @@ import (
 
 const (
 	// recCost is the budget that one overlay record uses on top of its
-	// buffer.  it covers the rec struct (~672 bytes with 128-byte key names).
-	recCost = 768
+	// buffer.  it covers the rec struct (~832 bytes with 64-byte directories
+	// and 128-byte key names).
+	recCost = 896
 
 	// applyMutationOverhead is the fixed byte cost charged per mutation in
 	// Apply batches so metadata-only records (deletes, meta updates, empty
@@ -69,11 +70,17 @@ type rec struct {
 	older *rec
 	newer *rec
 	// keyHash, hashPrev, and hashNext chain distinct keys that collide on the
-	// same 64-bit RouteHash inside st.recs[keyHash] so st.recs uses an 8-byte
+	// same 64-bit KeyHash inside st.recs[keyHash] so st.recs uses an 8-byte
 	// inline map key (zero heap allocations even when sizeof(Key) > 128 bytes).
 	keyHash  uint64
 	hashPrev *rec
 	hashNext *rec
+	// dirHash, dirPrev, and dirNext link the newest overlay records of keys
+	// with DirLen > 0 in st.dirRecs[dirHash] (where dirHash == key.RouteHash()).
+	// Flat keys (DirLen == 0) never enter dirRecs.
+	dirHash uint64
+	dirPrev *rec
+	dirNext *rec
 	// next is the record after this one in the queue.
 	next *rec
 }
@@ -236,7 +243,7 @@ func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
 }
 
 func mutationWireLen(m *Mutation) int {
-	n := 2 + 32 + 1 + int(min(m.Key.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(m.Key.NameLen, kvstore.MaxNameLen))
+	n := 2 + 32 + 1 + int(min(m.Key.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(m.Key.DirLen, kvstore.MaxDirectoryLen)) + 1 + int(min(m.Key.NameLen, kvstore.MaxNameLen))
 	switch m.Op {
 	case OpDelete, OpDeleteListItems:
 		return n
@@ -262,7 +269,7 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 	bufSize := 0
 	class := -1
 	if op == OpPut {
-		headLen := 2 + 32 + 1 + int(min(k.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(k.NameLen, kvstore.MaxNameLen)) + metaWireLen
+		headLen := 2 + 32 + 1 + int(min(k.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(k.DirLen, kvstore.MaxDirectoryLen)) + 1 + int(min(k.NameLen, kvstore.MaxNameLen)) + metaWireLen
 		bufSize, class = bufSizeAndClass(headLen + valLen)
 		cost += int64(bufSize)
 	}

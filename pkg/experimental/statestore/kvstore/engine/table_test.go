@@ -86,6 +86,17 @@ func TestInvalidKeyBytesDoNotStage(t *testing.T) {
 	_, err = tbl.Push(bg, kvstore.PushReq{Key: badName, Item: testItem(1)})
 	wantErr(t, err, kvstore.ErrInvalidKey)
 
+	badDirChar := valueKey(t, 1, "value")
+	badDirChar.DirLen = 3
+	copy(badDirChar.Dir[:], "a/b")
+	_, err = tbl.Set(bg, kvstore.SetReq{Key: badDirChar, Value: []byte("value")})
+	wantErr(t, err, kvstore.ErrInvalidKey)
+
+	badDirLen := valueKey(t, 1, "value")
+	badDirLen.DirLen = kvstore.MaxDirectoryLen + 1
+	_, err = tbl.Set(bg, kvstore.SetReq{Key: badDirLen, Value: []byte("value")})
+	wantErr(t, err, kvstore.ErrInvalidKey)
+
 	if got := log.last(); got != 0 {
 		t.Fatalf("invalid keys staged records through LSN %d", got)
 	}

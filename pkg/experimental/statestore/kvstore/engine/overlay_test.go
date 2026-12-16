@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
@@ -387,5 +388,171 @@ func TestOverlay128ByteNameAndHashCollisionChain(t *testing.T) {
 	st.unlinkHeadLocked(rA1)
 	if len(st.recs) != 0 {
 		t.Fatalf("expected empty bucket map, got len=%d", len(st.recs))
+	}
+}
+
+func TestOverlayStructCosts(t *testing.T) {
+	if sz := int(unsafe.Sizeof(rec{})); sz > recCost {
+		t.Fatalf("unsafe.Sizeof(rec{}) = %d exceeds recCost %d", sz, recCost)
+	}
+	if sz := int(unsafe.Sizeof(Mutation{})); sz > applyMutationOverhead {
+		t.Fatalf("unsafe.Sizeof(Mutation{}) = %d exceeds applyMutationOverhead %d", sz, applyMutationOverhead)
+	}
+}
+
+func assertDirIndexInvariants(t *testing.T, tbl *Table, dirKey kvstore.Key, wantKeys int) {
+	t.Helper()
+	st := tbl.stripeOf(&dirKey)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	dh := dirKey.RouteHash()
+	head := st.dirRecs[dh]
+	if wantKeys == 0 {
+		if head != nil {
+			t.Fatalf("st.dirRecs[%x] = %p, want nil", dh, head)
+		}
+		return
+	}
+	if head == nil {
+		t.Fatalf("st.dirRecs[%x] = nil, want %d keys", dh, wantKeys)
+	}
+	if head.dirPrev != nil {
+		t.Fatalf("dir head.dirPrev = %p, want nil", head.dirPrev)
+	}
+	count := 0
+	var prev *rec
+	seen := make(map[kvstore.Key]bool)
+	for cur := head; cur != nil; cur = cur.dirNext {
+		if cur.dirPrev != prev {
+			t.Fatalf("dir chain broken at index %d: dirPrev=%p, want %p", count, cur.dirPrev, prev)
+		}
+		if cur.newer != nil {
+			t.Fatalf("non-head record linked in dirRecs at index %d", count)
+		}
+		if cur.dirHash != dh {
+			t.Fatalf("dir record has dirHash %x, want %x", cur.dirHash, dh)
+		}
+		if seen[cur.key] {
+			t.Fatalf("duplicate key %q in dirRecs", cur.key.PartName())
+		}
+		seen[cur.key] = true
+		if got := st.getLocked(&cur.key); got != cur {
+			t.Fatalf("st.getLocked(%q) = %p, want %p", cur.key.PartName(), got, cur)
+		}
+		prev = cur
+		count++
+		if count > wantKeys+1 {
+			t.Fatalf("cycle or excess length in dirRecs: reached %d > %d", count, wantKeys)
+		}
+	}
+	if count != wantKeys {
+		t.Fatalf("dirRecs len = %d, want %d", count, wantKeys)
+	}
+}
+
+func TestDirectoryOverlayIndexInvariants(t *testing.T) {
+	clk := newFakeClock(1000)
+	eng := NewMemEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{
+		Engine: eng,
+		Log:    log,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+
+	// Flat keys must never initialize or touch st.dirRecs.
+	flat := valueKey(t, 1, "flat-only")
+	mustSet(t, tbl, kvstore.SetReq{Key: flat, Value: []byte("v")})
+	flatStripe := tbl.stripeOf(&flat)
+	flatStripe.mu.Lock()
+	if flatStripe.dirRecs != nil {
+		flatStripe.mu.Unlock()
+		t.Fatalf("flat key write initialized st.dirRecs")
+	}
+	flatStripe.mu.Unlock()
+	mustCommit(t, tbl, log.last())
+
+	tenant := testTenant(1)
+	dirKey, err := kvstore.DirRouteKey(tenant, kvstore.KindValue, "ns", "dir:alpha")
+	if err != nil {
+		t.Fatalf("DirRouteKey: %v", err)
+	}
+	dirStripe := tbl.stripeOf(&dirKey)
+
+	keys := make([]kvstore.Key, 20)
+	for i := range keys {
+		k, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "ns", "dir:alpha", fmt.Sprintf("k:%02d", i))
+		if err != nil {
+			t.Fatalf("NewDirKey: %v", err)
+		}
+		if tbl.stripeOf(&k) != dirStripe {
+			t.Fatalf("key %d routed to different stripe than dirKey", i)
+		}
+		keys[i] = k
+		mustSet(t, tbl, kvstore.SetReq{Key: k, Value: []byte(fmt.Sprintf("v%d", i)), TTL: time.Hour})
+	}
+	assertDirIndexInvariants(t, tbl, dirKey, len(keys))
+
+	// Distinct keys in the same directory must use distinct KeyHash buckets in st.recs.
+	if keys[0].KeyHash() == keys[1].KeyHash() {
+		t.Fatalf("distinct keys in same directory unexpectedly shared KeyHash")
+	}
+
+	// Overwrite several keys (splicing in place) and extend one.
+	for _, idx := range []int{0, 10, 19} {
+		mustSet(t, tbl, kvstore.SetReq{Key: keys[idx], Value: []byte("updated"), TTL: time.Hour})
+	}
+	if err := tbl.Extend(bg, keys[5], clk.NowMS()+2*time.Hour.Milliseconds()); err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	assertDirIndexInvariants(t, tbl, dirKey, len(keys))
+
+	// Partial commit drops oldest records while keeping overwritten keys in dirRecs.
+	mustCommit(t, tbl, 1+10) // flat (1) + first 10 initial writes (2..11)
+	// keys[0] was overwritten later, keys[5] was extended later, so keys[1..4, 6..9] (8 keys) left dirRecs.
+	assertDirIndexInvariants(t, tbl, dirKey, len(keys)-8)
+
+	// Truncate back to LSN 21 (drops overwrites at 22..24 and extend at 25):
+	// keys[0] and keys[5] had their earlier LSNs already committed, so they leave dirRecs;
+	// keys[10] and keys[19] promote their earlier LSNs back into dirRecs.
+	tbl.Truncate(21)
+	assertDirIndexInvariants(t, tbl, dirKey, 10) // keys[10..19]
+
+	// Commit remaining records -> dirRecs empties completely.
+	mustCommit(t, tbl, 21)
+	assertDirIndexInvariants(t, tbl, dirKey, 0)
+	dirStripe.mu.Lock()
+	if len(dirStripe.dirRecs) != 0 {
+		dirStripe.mu.Unlock()
+		t.Fatalf("expected empty dirRecs map after draining, got len=%d", len(dirStripe.dirRecs))
+	}
+	dirStripe.mu.Unlock()
+
+	// AddReplicated + partial Commit + Truncate maintains dirRecs invariants.
+	var wire []byte
+	for i := range 4 {
+		wire = AppendMutation(wire[:0], Mutation{
+			Op:    OpPut,
+			Key:   keys[i],
+			Meta:  kvstore.Meta{Version: uint64(100 + i), ValueLen: 1},
+			Value: []byte("r"),
+		})
+		if err := tbl.AddReplicated(uint64(22+i), wire); err != nil {
+			t.Fatalf("AddReplicated: %v", err)
+		}
+	}
+	assertDirIndexInvariants(t, tbl, dirKey, 4)
+	mustCommit(t, tbl, 23)
+	assertDirIndexInvariants(t, tbl, dirKey, 2)
+	tbl.Truncate(24)
+	assertDirIndexInvariants(t, tbl, dirKey, 1)
+	tbl.Truncate(23)
+	assertDirIndexInvariants(t, tbl, dirKey, 0)
+	if tbl.OverlayBytes() != 0 {
+		t.Fatalf("OverlayBytes = %d, want 0", tbl.OverlayBytes())
 	}
 }

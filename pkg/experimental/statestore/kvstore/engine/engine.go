@@ -80,6 +80,34 @@ type ListSnapshotter interface {
 	NewListSnapshot(k kvstore.Key) (ListSnapshot, error)
 }
 
+// RangeSnapshot is an immutable point-in-time read view of committed
+// directory entries in an Engine. Callers must call Close when done.
+type RangeSnapshot interface {
+	// ScanRange visits committed entries in (tenant, kind, ns, dir) whose
+	// Name satisfies lower <= Name < upper (or lower < Name < upper when
+	// lowerExclusive is true). When keysOnly is true, val is nil and the
+	// engine avoids reading value blobs. When wantValue is non-nil (and
+	// keysOnly is false), the engine calls wantValue(name, meta) before
+	// reading the value blob when supported (e.g. Pebble scan); returning
+	// false skips the value read and passes val=nil to fn.
+	ScanRange(
+		dirKey kvstore.Key,
+		lower, upper string,
+		lowerExclusive, keysOnly, reverse bool,
+		wantValue func(name string, meta kvstore.Meta) bool,
+		fn func(name string, meta kvstore.Meta, val []byte) bool,
+	) error
+	Close() error
+}
+
+// RangeSnapshotter is an optional Engine capability that captures an immutable
+// point-in-time snapshot of committed directory entries so Table.Range can
+// snapshot the engine under the stripe lock alongside the overlay and scan
+// off-lock.
+type RangeSnapshotter interface {
+	NewRangeSnapshot() (RangeSnapshot, error)
+}
+
 // ValueGetterWithMaxBytes is an optional Engine capability that checks
 // Meta.ValueLen from the metadata record before loading the value record in
 // the same snapshot. When maxValBytes >= 0 and Meta.ValueLen > uint32(maxValBytes),

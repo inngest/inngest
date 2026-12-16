@@ -13,6 +13,7 @@ import (
 //	kind       u8
 //	tenant     32 bytes
 //	namespace  1 to 32 bytes, then a zero byte
+//	directory  0 to 64 bytes, then a zero byte
 //	name       1 to 128 bytes, then a zero byte
 //
 // followed by a suffix byte and optional record-family fields
@@ -22,11 +23,11 @@ import (
 //	suffixListItem (2) big-endian u64 seq + itemID -> value bytes (KindList)
 //	suffixListID   (3) [idLen:1B][id] -> big-endian u64 seq + u32 valLen (KindList)
 //
-// a namespace and a name never contain a zero byte, so no key prefix is a
-// prefix of another key's prefix.  every record of one key shares its prefix
-// and slot, and [prefix][suffixListItem] .. [prefix][suffixListEnd) covers
-// exactly the items and ID index of one list without touching its header meta
-// or any adjacent key.
+// a namespace, directory and name never contain a zero byte, so no key prefix
+// is a prefix of another key's prefix.  every record of one key shares its
+// prefix and slot, and [prefix][suffixListItem] .. [prefix][suffixListEnd)
+// covers exactly the items and ID index of one list without touching its
+// header meta or any adjacent key.
 const (
 	suffixMeta     byte = 0
 	suffixValue    byte = 1
@@ -35,12 +36,15 @@ const (
 	suffixListEnd  byte = 4
 
 	keyHeaderLen = 2 + 1 + 32
+	// maxDirPrefixLen is the length of a directory prefix with a 32 byte
+	// namespace and a 64 byte directory.
+	maxDirPrefixLen = keyHeaderLen + kvstore.MaxNamespaceLen + 1 + kvstore.MaxDirectoryLen + 1
 	// maxKeyLen is the length of a meta or value physical key with a 32 byte
-	// namespace and a 128 byte name.
-	maxKeyLen = keyHeaderLen + kvstore.MaxNamespaceLen + 1 + kvstore.MaxNameLen + 1 + 1
+	// namespace, a 64 byte directory and a 128 byte name.
+	maxKeyLen = maxDirPrefixLen + kvstore.MaxNameLen + 1 + 1
 	// minKeyLen is the length of a meta or value physical key with a 1 byte
-	// namespace and a 1 byte name.
-	minKeyLen = keyHeaderLen + 1 + 1 + 1 + 1 + 1
+	// namespace, an empty directory and a 1 byte name.
+	minKeyLen = keyHeaderLen + 1 + 1 + 1 + 1 + 1 + 1
 
 	// seqLen is the length of an encoded big-endian uint64 arrival number.
 	seqLen = 8
@@ -76,14 +80,22 @@ var (
 	errBadListSeq = errors.New("statestore/kvpebble: malformed list ID index record")
 )
 
-func encodeKeyPrefix(buf []byte, k kvstore.Key) int {
-	binary.BigEndian.PutUint16(buf[0:2], k.Slot())
-	buf[2] = byte(k.Kind)
+func encodeDirPrefix(buf []byte, dirKey kvstore.Key) int {
+	binary.BigEndian.PutUint16(buf[0:2], dirKey.Slot())
+	buf[2] = byte(dirKey.Kind)
 	n := 3
-	n += copy(buf[n:], k.Tenant[:])
-	n += copy(buf[n:], k.NS[:k.NSLen])
+	n += copy(buf[n:], dirKey.Tenant[:])
+	n += copy(buf[n:], dirKey.NS[:dirKey.NSLen])
 	buf[n] = 0
 	n++
+	n += copy(buf[n:], dirKey.Dir[:dirKey.DirLen])
+	buf[n] = 0
+	n++
+	return n
+}
+
+func encodeKeyPrefix(buf []byte, k kvstore.Key) int {
+	n := encodeDirPrefix(buf, k)
 	n += copy(buf[n:], k.Name[:k.NameLen])
 	buf[n] = 0
 	n++
@@ -161,6 +173,14 @@ func decodeKeyPrefix(p []byte) (k kvstore.Key, prefixLen int, suffix byte, err e
 	copy(k.NS[:], rest[:ns])
 	rest = rest[ns+1:]
 
+	dir := indexZero(rest)
+	if dir < 0 || dir > kvstore.MaxDirectoryLen {
+		return k, 0, 0, errBadKey
+	}
+	k.DirLen = uint8(dir)
+	copy(k.Dir[:], rest[:dir])
+	rest = rest[dir+1:]
+
 	name := indexZero(rest)
 	if name < 1 || name > kvstore.MaxNameLen {
 		return k, 0, 0, errBadKey
@@ -168,7 +188,7 @@ func decodeKeyPrefix(p []byte) (k kvstore.Key, prefixLen int, suffix byte, err e
 	k.NameLen = uint8(name)
 	copy(k.Name[:], rest[:name])
 
-	prefixLen = keyHeaderLen + ns + 1 + name + 1
+	prefixLen = keyHeaderLen + ns + 1 + dir + 1 + name + 1
 	if prefixLen >= len(p) {
 		return k, 0, 0, errBadKey
 	}

@@ -21,10 +21,23 @@ func codecKey(t testing.TB, kind kvstore.Kind, ns, name string) kvstore.Key {
 	return k
 }
 
+func codecDirKey(t testing.TB, kind kvstore.Kind, ns, dir, name string) kvstore.Key {
+	t.Helper()
+	tenant := testTenant(0xA5)
+	tenant[0], tenant[31] = 0, 0xFF
+	k, err := kvstore.NewDirKey(tenant, kind, ns, dir, name)
+	if err != nil {
+		t.Fatalf("NewDirKey(%q, %q, %q): %v", ns, dir, name, err)
+	}
+	return k
+}
+
 // codecMutations returns mutations that cover every op, both kinds, the
-// shortest and longest key parts, and the edges of every meta field.
+// shortest and longest key parts, directories, and the edges of every meta field.
 func codecMutations(t testing.TB) []Mutation {
 	long := strings.Repeat("Z", kvstore.MaxPartLen)
+	longDir := strings.Repeat("d:", kvstore.MaxDirectoryLen/2)
+	longName := strings.Repeat("n:", kvstore.MaxNameLen/2)
 	fullMeta := kvstore.Meta{
 		Version:     math.MaxUint64,
 		ExpiresAtMS: math.MaxInt64,
@@ -41,7 +54,7 @@ func codecMutations(t testing.TB) []Mutation {
 	putItem.SetItemID("item-1")
 	putItemLong := Mutation{
 		Op:      OpPutListItem,
-		Key:     codecKey(t, kvstore.KindList, long, long),
+		Key:     codecDirKey(t, kvstore.KindList, long, longDir, longName),
 		ItemSeq: math.MaxUint64,
 		Value:   bytes.Repeat([]byte{0, 1, 2}, 100),
 	}
@@ -72,19 +85,25 @@ func codecMutations(t testing.TB) []Mutation {
 		},
 		{
 			Op:    OpPut,
+			Key:   codecDirKey(t, kvstore.KindValue, "ns", "dir:alpha", "item:001"),
+			Meta:  kvstore.Meta{Version: 3, ValueLen: 6},
+			Value: []byte("dirval"),
+		},
+		{
+			Op:    OpPut,
 			Key:   codecKey(t, kvstore.KindValue, "a", "b"),
 			Meta:  kvstore.Meta{Version: 7, ExpiresAtMS: -1},
 			Value: []byte{},
 		},
 		{
 			Op:    OpPut,
-			Key:   codecKey(t, kvstore.KindList, long, long),
+			Key:   codecDirKey(t, kvstore.KindList, long, longDir, longName),
 			Meta:  withValueLen(fullMeta, 3000),
 			Value: bytes.Repeat([]byte{0, 1, 2}, 1000),
 		},
 		{
 			Op:  OpDelete,
-			Key: codecKey(t, kvstore.KindValue, "a-b_C", "0"),
+			Key: codecDirKey(t, kvstore.KindValue, "a-b_C", "sub:dir", "0"),
 		},
 		{
 			Op:  OpDelete,
@@ -92,7 +111,7 @@ func codecMutations(t testing.TB) []Mutation {
 		},
 		{
 			Op:   OpSetMeta,
-			Key:  codecKey(t, kvstore.KindValue, "ns", long),
+			Key:  codecDirKey(t, kvstore.KindValue, "ns", longDir, longName),
 			Meta: withValueLen(fullMeta, kvstore.MaxValueBytes),
 		},
 		{
@@ -243,18 +262,29 @@ func TestDecodeMutationsRejects(t *testing.T) {
 	}
 
 	put := AppendMutation(nil, muts[0])
-	// offsets in the payload of muts[0], which has namespace "ns" and name
-	// "name".
+	// offsets in the payload of muts[0], which has namespace "ns", empty dir,
+	// and name "name".
 	const (
 		offOp       = 0
 		offKind     = 1
 		offNSLen    = 34
 		offNS       = 35
-		offNameLen  = 37
-		offValueLen = 38 + 4 + metaWireLen - 4
+		offDirLen   = 37
+		offNameLen  = 38
+		offValueLen = 39 + 4 + metaWireLen - 4
 	)
 	change := func(off int, b byte) []byte {
 		p := bytes.Clone(put)
+		p[off] = b
+		return p
+	}
+	putDir := AppendMutation(nil, muts[1]) // ns="ns", dir="dir:alpha" (len 9)
+	const (
+		offDirPayloadLen = 37
+		offDirPayload    = 38
+	)
+	changeDir := func(off int, b byte) []byte {
+		p := bytes.Clone(putDir)
 		p[off] = b
 		return p
 	}
@@ -304,6 +334,12 @@ func TestDecodeMutationsRejects(t *testing.T) {
 		"namespace length 255":       change(offNSLen, 255),
 		"namespace with a slash":     change(offNS, '/'),
 		"namespace with a zero":      change(offNS, 0),
+		"dir too long":               change(offDirLen, kvstore.MaxDirectoryLen+1),
+		"dir length 255":             change(offDirLen, 255),
+		"dir with a slash":           changeDir(offDirPayload, '/'),
+		"dir with a space":           changeDir(offDirPayload, ' '),
+		"dir with a zero":            changeDir(offDirPayload, 0),
+		"dir length too long":        changeDir(offDirPayloadLen, kvstore.MaxDirectoryLen+1),
 		"empty name":                 change(offNameLen, 0),
 		"name with a space":          change(offNameLen+1, ' '),
 		"value longer than rest":     change(offValueLen, 6),
@@ -378,7 +414,7 @@ func FuzzDecodeMutations(f *testing.F) {
 			if !validKey(&m.Key, m.Key.Kind) || (m.Key.Kind != kvstore.KindValue && m.Key.Kind != kvstore.KindList) {
 				t.Fatalf("mutation %d has an invalid key", i)
 			}
-			if !kvstore.ValidPart(m.Key.Namespace()) || !kvstore.ValidPart(m.Key.PartName()) {
+			if !kvstore.ValidPart(m.Key.Namespace()) || (m.Key.DirLen > 0 && !kvstore.ValidDir(m.Key.Directory())) || !kvstore.ValidName(m.Key.PartName()) {
 				t.Fatalf("mutation %d has an invalid key part", i)
 			}
 			switch m.Op {

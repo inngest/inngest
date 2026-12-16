@@ -1,6 +1,7 @@
 package kvpebble
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -227,6 +228,7 @@ var (
 	_ kvengine.Engine                  = (*Engine)(nil)
 	_ kvengine.ListMetaScanner         = (*Engine)(nil)
 	_ kvengine.ListSnapshotter         = (*Engine)(nil)
+	_ kvengine.RangeSnapshotter        = (*Engine)(nil)
 	_ kvengine.ValueGetterWithMaxBytes = (*Engine)(nil)
 )
 
@@ -1148,6 +1150,287 @@ func (e *Engine) NewListSnapshot(_ kvstore.Key) (kvengine.ListSnapshot, error) {
 	snap := e.db.NewSnapshot()
 	e.flushMu.Unlock()
 	return &pebbleListSnapshot{snap: snap, onClose: e.snapWG.Done}, nil
+}
+
+type pebbleRangeSnapshot struct {
+	snap       *pebble.Snapshot
+	valueReads *atomic.Int64
+	onClose    func()
+}
+
+func (s *pebbleRangeSnapshot) ScanRange(
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) error {
+	return scanPebbleRange(s.snap, s.valueReads, dirKey, lower, upper, lowerExclusive, keysOnly, reverse, wantValue, fn)
+}
+
+func (s *pebbleRangeSnapshot) Close() error {
+	if s.snap == nil {
+		return nil
+	}
+	snap := s.snap
+	s.snap = nil
+	err := snap.Close()
+	if s.onClose != nil {
+		s.onClose()
+		s.onClose = nil
+	}
+	return err
+}
+
+// NewRangeSnapshot captures an immutable Pebble snapshot for scanning directory
+// entries off-lock. It synchronizes with Close via flushMu + snapWG so db.Close
+// never races an open snapshot.
+func (e *Engine) NewRangeSnapshot() (kvengine.RangeSnapshot, error) {
+	e.flushMu.Lock()
+	if e.isClosed {
+		e.flushMu.Unlock()
+		return nil, pebble.ErrClosed
+	}
+	e.snapWG.Add(1)
+	snap := e.db.NewSnapshot()
+	e.flushMu.Unlock()
+	return &pebbleRangeSnapshot{snap: snap, valueReads: &e.valueReads, onClose: e.snapWG.Done}, nil
+}
+
+func scanPebbleRange(
+	src pebbleIterFactory,
+	valueReads *atomic.Int64,
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) (err error) {
+	if lower != "" && upper != "" && lower >= upper {
+		return nil
+	}
+	if len(lower) > kvstore.MaxNameLen || len(upper) > kvstore.MaxNameLen {
+		return kvstore.ErrInvalidArg
+	}
+	r := readerPool.Get().(*reader)
+	defer readerPool.Put(r)
+
+	dirPrefixLen := encodeDirPrefix(r.metaKey[:], dirKey)
+	lowerLen := dirPrefixLen + copy(r.metaKey[dirPrefixLen:], lower)
+	if lower != "" && lowerExclusive {
+		// Seek strictly past both suffixMeta (0) and suffixValue (1) of lower
+		// without touching its value blob; any longer name sharing lower as a
+		// prefix has its next byte >= 0x2d > 0x00 and sorts strictly above this.
+		r.metaKey[lowerLen] = 0
+		r.metaKey[lowerLen+1] = suffixValue + 1
+		lowerLen += 2
+	}
+	lowerBound := r.metaKey[:lowerLen]
+
+	copy(r.valueKey[:dirPrefixLen], r.metaKey[:dirPrefixLen])
+	var upperBound []byte
+	if upper == "" {
+		// dirPrefix ends with 0x00 terminating dir; incrementing that byte to
+		// 0x01 bounds the scan tightly above every key in this directory and
+		// below any other directory (all valid directory bytes are >= 0x2d).
+		r.valueKey[dirPrefixLen-1] = 1
+		upperBound = r.valueKey[:dirPrefixLen]
+	} else {
+		upperLen := dirPrefixLen + copy(r.valueKey[dirPrefixLen:], upper)
+		upperBound = r.valueKey[:upperLen]
+	}
+	if bytes.Compare(lowerBound, upperBound) >= 0 {
+		return nil
+	}
+
+	it, err := src.NewIter(&pebble.IterOptions{
+		LowerBound: lowerBound,
+		UpperBound: upperBound,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	if !reverse {
+		for ok := it.First(); ok; ok = it.Next() {
+			pk := it.Key()
+			if len(pk) < dirPrefixLen+3 || pk[len(pk)-2] != 0 {
+				return errBadKey
+			}
+			suffix := pk[len(pk)-1]
+			nameBytes := pk[dirPrefixLen : len(pk)-2]
+			if len(nameBytes) > kvstore.MaxNameLen || indexZero(nameBytes) >= 0 {
+				return errBadKey
+			}
+			switch suffix {
+			case suffixMeta:
+				mv, err := it.ValueAndErr()
+				if err != nil {
+					return err
+				}
+				m, err := decodeMeta(mv)
+				if err != nil {
+					return err
+				}
+				name := string(nameBytes)
+				if keysOnly {
+					if !fn(name, m, nil) {
+						return it.Error()
+					}
+					continue
+				}
+				if wantValue != nil && !wantValue(name, m) {
+					if !fn(name, m, nil) {
+						return it.Error()
+					}
+					// Skip the paired suffixValue without calling ValueAndErr
+					// so Pebble never reads its blob file.
+					expectedLen := dirPrefixLen + len(name) + 2
+					if !it.Next() {
+						if err := it.Error(); err != nil {
+							return err
+						}
+						return errNoValue
+					}
+					vpk := it.Key()
+					if len(vpk) != expectedLen || vpk[len(vpk)-1] != suffixValue || vpk[len(vpk)-2] != 0 ||
+						string(vpk[dirPrefixLen:len(vpk)-2]) != name {
+						return errNoValue
+					}
+					continue
+				}
+				expectedLen := dirPrefixLen + len(name) + 2
+				if !it.Next() {
+					if err := it.Error(); err != nil {
+						return err
+					}
+					return errNoValue
+				}
+				vpk := it.Key()
+				if len(vpk) != expectedLen || vpk[len(vpk)-1] != suffixValue || vpk[len(vpk)-2] != 0 ||
+					string(vpk[dirPrefixLen:len(vpk)-2]) != name {
+					return errNoValue
+				}
+				if valueReads != nil {
+					valueReads.Add(1)
+				}
+				val, err := it.ValueAndErr()
+				if err != nil {
+					return err
+				}
+				if !fn(name, m, val) {
+					return it.Error()
+				}
+			case suffixValue:
+				if !keysOnly {
+					return errBadKey
+				}
+			default:
+				return errBadKey
+			}
+		}
+		return it.Error()
+	}
+
+	for ok := it.Last(); ok; ok = it.Prev() {
+		pk := it.Key()
+		if len(pk) < dirPrefixLen+3 || pk[len(pk)-2] != 0 {
+			return errBadKey
+		}
+		suffix := pk[len(pk)-1]
+		nameBytes := pk[dirPrefixLen : len(pk)-2]
+		if len(nameBytes) > kvstore.MaxNameLen || indexZero(nameBytes) >= 0 {
+			return errBadKey
+		}
+		if keysOnly {
+			if suffix == suffixValue {
+				continue
+			}
+			if suffix != suffixMeta {
+				return errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return err
+			}
+			if !fn(string(nameBytes), m, nil) {
+				return it.Error()
+			}
+			continue
+		}
+		switch suffix {
+		case suffixValue:
+			name := string(nameBytes)
+			expectedLen := dirPrefixLen + len(name) + 2
+			// Step to suffixMeta first so wantValue can reject skipped/oversized
+			// keys before calling ValueAndErr on the value blob.
+			if !it.Prev() {
+				if err := it.Error(); err != nil {
+					return err
+				}
+				return errBadKey
+			}
+			mpk := it.Key()
+			if len(mpk) != expectedLen || mpk[len(mpk)-1] != suffixMeta || mpk[len(mpk)-2] != 0 ||
+				string(mpk[dirPrefixLen:len(mpk)-2]) != name {
+				return errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return err
+			}
+			if wantValue != nil && !wantValue(name, m) {
+				if !fn(name, m, nil) {
+					return it.Error()
+				}
+				continue
+			}
+			if !it.Next() {
+				if err := it.Error(); err != nil {
+					return err
+				}
+				return errNoValue
+			}
+			vpk := it.Key()
+			if len(vpk) != expectedLen || vpk[len(vpk)-1] != suffixValue || vpk[len(vpk)-2] != 0 ||
+				string(vpk[dirPrefixLen:len(vpk)-2]) != name {
+				return errNoValue
+			}
+			if valueReads != nil {
+				valueReads.Add(1)
+			}
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			if !fn(name, m, v) {
+				return it.Error()
+			}
+			// Step back to suffixMeta so the loop's it.Prev() moves directly to
+			// the previous key's suffixValue.
+			if !it.Prev() {
+				return it.Error()
+			}
+		case suffixMeta:
+			return errNoValue
+		default:
+			return errBadKey
+		}
+	}
+	return it.Error()
 }
 
 type pebbleIterFactory interface {

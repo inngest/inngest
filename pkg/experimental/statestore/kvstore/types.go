@@ -12,6 +12,9 @@ const (
 	// MaxNamespaceLen is the most bytes a namespace can have.
 	MaxNamespaceLen = 32
 
+	// MaxDirectoryLen is the most bytes a key directory can have.
+	MaxDirectoryLen = 64
+
 	// MaxNameLen is the most bytes a key name can have.
 	MaxNameLen = 128
 
@@ -30,6 +33,18 @@ const (
 	// MaxRemoveIDs is the maximum number of item IDs accepted in a single
 	// RemoveReq.
 	MaxRemoveIDs = 4096
+
+	// DefaultRangeLimit is the default maximum number of entries returned by a
+	// directory range scan when RangeReq.Limit is not set.
+	DefaultRangeLimit = 100
+
+	// MaxRangeLimit is the maximum number of entries returned by a single
+	// directory range scan page.
+	MaxRangeLimit = 1000
+
+	// MaxRangeWireBytes is the maximum byte budget for a single directory range
+	// scan response.
+	MaxRangeWireBytes = 4 << 20
 
 	// SlotCount is the number of routing slots.  it is a power of two.
 	SlotCount = 4096
@@ -55,9 +70,11 @@ var (
 	// ErrOverlayFull means the records that wait for the engine use the whole
 	// byte budget.  nothing is written and the caller can try again.
 	ErrOverlayFull = errors.New("statestore/kvstore: overlay full")
-	// ErrInvalidKey means a namespace, a name or an item id is empty, longer
-	// than its maximum length (MaxNamespaceLen, MaxNameLen, or MaxItemIDLen),
-	// or has a byte outside letters, digits, '-' and '_'.
+	// ErrInvalidKey means a namespace, directory, name, or item id is invalid:
+	// namespace and item id must be 1..MaxNamespaceLen / MaxItemIDLen bytes of
+	// letters, digits, '-' and '_'; directory (when non-empty) must be
+	// 1..MaxDirectoryLen bytes and name must be 1..MaxNameLen bytes of letters,
+	// digits, '-', '_' and ':'.
 	ErrInvalidKey = errors.New("statestore/kvstore: invalid key")
 )
 
@@ -71,13 +88,16 @@ const (
 )
 
 // Key names one entry.  it is a fixed-size comparable value with no
-// pointers, so it is a map key and stays on the stack.  build it with NewKey.
+// pointers, so it is a map key and stays on the stack.  build it with NewKey
+// or NewDirKey.
 type Key struct {
 	Tenant  [32]byte
 	Kind    Kind
 	NSLen   uint8
+	DirLen  uint8
 	NameLen uint8
 	NS      [MaxNamespaceLen]byte
+	Dir     [MaxDirectoryLen]byte
 	Name    [MaxNameLen]byte
 }
 
@@ -190,4 +210,28 @@ type ListStat struct {
 	Bytes       uint64
 	LastSeq     uint64
 	ExpiresAtMS int64
+}
+
+// RangeReq scans keys in a single non-empty directory in lexicographical
+// Name order (ascending by default, or descending when Reverse is true).
+type RangeReq struct {
+	Tenant    [32]byte
+	Kind      Kind
+	Namespace string
+	Directory string
+	Prefix    string
+	Start     string
+	End       string
+	After     string
+	Limit     int
+	MaxBytes  int
+	KeysOnly  bool
+	Reverse   bool
+}
+
+// RangeResp is one page of entries from a directory range scan.
+type RangeResp struct {
+	Entries    []Entry
+	NextCursor string
+	HasMore    bool
 }

@@ -36,6 +36,7 @@ const (
 //	kind        u8
 //	tenant      32 bytes
 //	nsLen       u8, then nsLen bytes
+//	dirLen      u8, then dirLen bytes
 //	nameLen     u8, then nameLen bytes
 //	OpPut and OpSetMeta only
 //	  version     u64

@@ -3,9 +3,16 @@ package engine
 import (
 	"encoding/binary"
 	"errors"
+	"unsafe"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
+
+// bytesAsString returns a zero-allocation read-only string view of b for
+// transient validation calls that never retain the string.
+func bytesAsString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
 
 // ErrBadPayload means a WAL payload is not a valid sequence of mutations.
 var ErrBadPayload = errors.New("statestore/kvstore: malformed mutation payload")
@@ -17,9 +24,9 @@ const (
 
 	// maxMutationHead is the most bytes one mutation has before its value.
 	// OpPutListItem has the largest header: op(1) + kind(1) + tenant(32) +
-	// nsLen(1) + ns(32) + nameLen(1) + name(128) + itemSeq(8) + idLen(1) +
-	// id(32) + valueLen(4) = 241 bytes.
-	maxMutationHead = 1 + 1 + 32 + 1 + kvstore.MaxNamespaceLen + 1 + kvstore.MaxNameLen + 8 + 1 + kvstore.MaxItemIDLen + 4
+	// nsLen(1) + ns(32) + dirLen(1) + dir(64) + nameLen(1) + name(128) +
+	// itemSeq(8) + idLen(1) + id(32) + valueLen(4) = 306 bytes.
+	maxMutationHead = 1 + 1 + 32 + 1 + kvstore.MaxNamespaceLen + 1 + kvstore.MaxDirectoryLen + 1 + kvstore.MaxNameLen + 8 + 1 + kvstore.MaxItemIDLen + 4
 )
 
 // AppendMutation appends the payload form of m to dst and returns the
@@ -60,6 +67,9 @@ func appendMutationKeyHead(dst []byte, op Op, k *kvstore.Key) []byte {
 	nsLen := min(k.NSLen, kvstore.MaxNamespaceLen)
 	dst = append(dst, nsLen)
 	dst = append(dst, k.NS[:nsLen]...)
+	dirLen := min(k.DirLen, kvstore.MaxDirectoryLen)
+	dst = append(dst, dirLen)
+	dst = append(dst, k.Dir[:dirLen]...)
 	nameLen := min(k.NameLen, kvstore.MaxNameLen)
 	dst = append(dst, nameLen)
 	dst = append(dst, k.Name[:nameLen]...)
@@ -141,6 +151,13 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 	m.Key.NSLen = uint8(n)
 	off += 1 + n
 
+	n, ok = decodeOptionalDir(m.Key.Dir[:], p[off:])
+	if !ok {
+		return 0, false
+	}
+	m.Key.DirLen = uint8(n)
+	off += 1 + n
+
 	n, ok = decodePart(m.Key.Name[:], p[off:], kvstore.ValidName)
 	if !ok {
 		return 0, false
@@ -216,7 +233,23 @@ func decodePart(dst []byte, p []byte, valid func(string) bool) (int, bool) {
 		return 0, false
 	}
 	n := int(p[0])
-	if n > len(dst) || len(p) < 1+n || !valid(string(p[1:1+n])) {
+	if n > len(dst) || len(p) < 1+n || !valid(bytesAsString(p[1:1+n])) {
+		return 0, false
+	}
+	copy(dst, p[1:1+n])
+	return n, true
+}
+
+// decodeOptionalDir reads a length byte (0 or a valid directory) into dst.
+func decodeOptionalDir(dst []byte, p []byte) (int, bool) {
+	if len(p) < 1 {
+		return 0, false
+	}
+	n := int(p[0])
+	if n == 0 {
+		return 0, true
+	}
+	if n > len(dst) || len(p) < 1+n || !kvstore.ValidDir(bytesAsString(p[1:1+n])) {
 		return 0, false
 	}
 	copy(dst, p[1:1+n])
@@ -232,7 +265,7 @@ func decodeOptionalPart(dst []byte, p []byte) (int, bool) {
 	if n == 0 {
 		return 0, true
 	}
-	if n > len(dst) || len(p) < 1+n || !kvstore.ValidPart(string(p[1:1+n])) {
+	if n > len(dst) || len(p) < 1+n || !kvstore.ValidPart(bytesAsString(p[1:1+n])) {
 		return 0, false
 	}
 	copy(dst, p[1:1+n])

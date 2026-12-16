@@ -18,17 +18,19 @@ const maxSweepFinishWorkers = 32
 // high-numbered slots across restarts or primary changes.
 func SweepStartCursor(seed uint64) []byte {
 	// Match the physical meta key layout (slot, kind, 32-byte tenant, 1-byte
-	// namespace + NUL, 1-byte name + NUL, meta suffix) so both pebble and
-	// in-memory engines accept the cursor and start at the same slot/tenant.
-	buf := make([]byte, 2+1+32+1+1+1+1+1)
+	// namespace + NUL, empty directory + NUL, 1-byte name + NUL, meta suffix)
+	// so both pebble and in-memory engines accept the cursor and start at the
+	// same slot/tenant.
+	buf := make([]byte, 2+1+32+1+1+1+1+1+1)
 	binary.BigEndian.PutUint16(buf[0:2], uint16(seed%kvstore.SlotCount))
 	buf[2] = byte(kvstore.KindValue)
 	binary.BigEndian.PutUint64(buf[3:11], seed)
 	buf[35] = '-'
 	buf[36] = 0
-	buf[37] = '-'
-	buf[38] = 0
+	buf[37] = 0 // empty dir + NUL
+	buf[38] = '-'
 	buf[39] = 0
+	buf[40] = 0 // suffixMeta
 	return buf
 }
 

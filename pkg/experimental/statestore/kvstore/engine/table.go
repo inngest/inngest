@@ -51,15 +51,19 @@ type TableOptions struct {
 // stripe is one key lock and the overlay records of the keys it guards.
 type stripe struct {
 	mu lockrank.Mutex[lockrank.KVStripe]
-	// recs maps a key's 64-bit RouteHash to a collision chain of newest overlay
+	// recs maps a key's 64-bit KeyHash to a collision chain of newest overlay
 	// records (hashPrev/hashNext).  each head doubly-links older records of the
 	// same key via older/newer.  keying by uint64 avoids Go's >128B indirect
 	// map-key heap allocation.
 	recs map[uint64]*rec
+	// dirRecs maps a directory's 64-bit RouteHash to a doubly-linked list
+	// (dirPrev/dirNext) of newest overlay records whose key has DirLen > 0.
+	// Lazily initialized on first directory write so flat keys incur zero overhead.
+	dirRecs map[uint64]*rec
 }
 
 func (st *stripe) getLocked(k *kvstore.Key) *rec {
-	h := k.RouteHash()
+	h := k.KeyHash()
 	for cur := st.recs[h]; cur != nil; cur = cur.hashNext {
 		if cur.key == *k {
 			return cur
@@ -69,7 +73,7 @@ func (st *stripe) getLocked(k *kvstore.Key) *rec {
 }
 
 func (st *stripe) linkLocked(r *rec) {
-	h := r.key.RouteHash()
+	h := r.key.KeyHash()
 	r.keyHash = h
 	head := st.recs[h]
 	for cur := head; cur != nil; cur = cur.hashNext {
@@ -89,6 +93,22 @@ func (st *stripe) linkLocked(r *rec) {
 			}
 			cur.hashPrev = nil
 			cur.hashNext = nil
+			if r.key.DirLen > 0 {
+				dh := cur.dirHash
+				r.dirHash = dh
+				r.dirPrev = cur.dirPrev
+				r.dirNext = cur.dirNext
+				if cur.dirPrev != nil {
+					cur.dirPrev.dirNext = r
+				} else {
+					st.dirRecs[dh] = r
+				}
+				if cur.dirNext != nil {
+					cur.dirNext.dirPrev = r
+				}
+				cur.dirPrev = nil
+				cur.dirNext = nil
+			}
 			return
 		}
 	}
@@ -100,6 +120,20 @@ func (st *stripe) linkLocked(r *rec) {
 		head.hashPrev = r
 	}
 	st.recs[h] = r
+	if r.key.DirLen > 0 {
+		dh := r.key.RouteHash()
+		r.dirHash = dh
+		if st.dirRecs == nil {
+			st.dirRecs = make(map[uint64]*rec)
+		}
+		dhead := st.dirRecs[dh]
+		r.dirPrev = nil
+		r.dirNext = dhead
+		if dhead != nil {
+			dhead.dirPrev = r
+		}
+		st.dirRecs[dh] = r
+	}
 }
 
 func (st *stripe) unlinkHeadLocked(r *rec) {
@@ -119,6 +153,20 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 		if r.hashNext != nil {
 			r.hashNext.hashPrev = rep
 		}
+		if r.key.DirLen > 0 {
+			dh := r.dirHash
+			rep.dirHash = dh
+			rep.dirPrev = r.dirPrev
+			rep.dirNext = r.dirNext
+			if r.dirPrev != nil {
+				r.dirPrev.dirNext = rep
+			} else {
+				st.dirRecs[dh] = rep
+			}
+			if r.dirNext != nil {
+				r.dirNext.dirPrev = rep
+			}
+		}
 	} else {
 		if r.hashPrev != nil {
 			r.hashPrev.hashNext = r.hashNext
@@ -130,9 +178,24 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 		if r.hashNext != nil {
 			r.hashNext.hashPrev = r.hashPrev
 		}
+		if r.key.DirLen > 0 {
+			dh := r.dirHash
+			if r.dirPrev != nil {
+				r.dirPrev.dirNext = r.dirNext
+			} else if r.dirNext != nil {
+				st.dirRecs[dh] = r.dirNext
+			} else {
+				delete(st.dirRecs, dh)
+			}
+			if r.dirNext != nil {
+				r.dirNext.dirPrev = r.dirPrev
+			}
+		}
 	}
 	r.hashPrev = nil
 	r.hashNext = nil
+	r.dirPrev = nil
+	r.dirNext = nil
 }
 
 // Table is the key-value table of one shard.  its methods are safe for use
@@ -271,9 +334,12 @@ func (t *Table) stripeOf(k *kvstore.Key) *stripe {
 
 func validKey(k *kvstore.Key, kind kvstore.Kind) bool {
 	return k.Kind == kind &&
-		k.NSLen <= kvstore.MaxNamespaceLen && k.NameLen <= kvstore.MaxNameLen &&
-		kvstore.ValidPart(string(k.NS[:k.NSLen])) &&
-		kvstore.ValidName(string(k.Name[:k.NameLen]))
+		k.NSLen <= kvstore.MaxNamespaceLen &&
+		k.DirLen <= kvstore.MaxDirectoryLen &&
+		k.NameLen <= kvstore.MaxNameLen &&
+		kvstore.ValidPart(bytesAsString(k.NS[:k.NSLen])) &&
+		(k.DirLen == 0 || kvstore.ValidDir(bytesAsString(k.Dir[:k.DirLen]))) &&
+		kvstore.ValidName(bytesAsString(k.Name[:k.NameLen]))
 }
 
 func expired(expiresAtMS, nowMS int64) bool {

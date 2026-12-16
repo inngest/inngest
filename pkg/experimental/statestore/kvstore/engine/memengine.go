@@ -90,8 +90,10 @@ type MemEngine struct {
 }
 
 var (
-	_ Engine          = (*MemEngine)(nil)
-	_ ListMetaScanner = (*MemEngine)(nil)
+	_ Engine           = (*MemEngine)(nil)
+	_ ListMetaScanner  = (*MemEngine)(nil)
+	_ ListSnapshotter  = (*MemEngine)(nil)
+	_ RangeSnapshotter = (*MemEngine)(nil)
 )
 
 // NewMemEngine returns an empty engine with applied LSN zero.
@@ -617,16 +619,102 @@ func (e *MemEngine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvst
 	return nil, nil
 }
 
+type memRangeRow struct {
+	name string
+	meta kvstore.Meta
+	val  []byte
+}
+
+type memRangeSnapshot struct {
+	live map[kvstore.Key]memEntry
+}
+
+func (s *memRangeSnapshot) ScanRange(
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) error {
+	if lower != "" && upper != "" && lower >= upper {
+		return nil
+	}
+	var rows []memRangeRow
+	for k, ent := range s.live {
+		if k.Tenant != dirKey.Tenant || k.Kind != dirKey.Kind ||
+			k.NSLen != dirKey.NSLen || k.DirLen != dirKey.DirLen ||
+			!bytes.Equal(k.NS[:k.NSLen], dirKey.NS[:dirKey.NSLen]) ||
+			!bytes.Equal(k.Dir[:k.DirLen], dirKey.Dir[:dirKey.DirLen]) {
+			continue
+		}
+		name := string(k.Name[:k.NameLen])
+		if lower != "" {
+			if lowerExclusive {
+				if name <= lower {
+					continue
+				}
+			} else if name < lower {
+				continue
+			}
+		}
+		if upper != "" && name >= upper {
+			continue
+		}
+		var val []byte
+		if !keysOnly {
+			val = ent.val
+		}
+		rows = append(rows, memRangeRow{
+			name: name,
+			meta: ent.meta,
+			val:  val,
+		})
+	}
+	slices.SortFunc(rows, func(a, b memRangeRow) int {
+		if reverse {
+			return cmp.Compare(b.name, a.name)
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+	for i := range rows {
+		val := rows[i].val
+		if !keysOnly && wantValue != nil && !wantValue(rows[i].name, rows[i].meta) {
+			val = nil
+		}
+		if !fn(rows[i].name, rows[i].meta, val) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *memRangeSnapshot) Close() error { return nil }
+
+// NewRangeSnapshot returns an immutable point-in-time snapshot of live entries
+// so ScanRange can run off-lock safely.
+func (e *MemEngine) NewRangeSnapshot() (RangeSnapshot, error) {
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return nil, errMemEngineClosed
+	}
+	snap := maps.Clone(e.live)
+	e.mu.RUnlock()
+	return &memRangeSnapshot{live: snap}, nil
+}
+
 // appendMemScanPos appends the bytes that order k in a scan, prefixed by slot
 // and kind to match the physical engine order and SweepStartCursor.
 func appendMemScanPos(dst []byte, k *kvstore.Key) []byte {
 	dst = binary.BigEndian.AppendUint16(dst, k.Slot())
 	dst = append(dst, byte(k.Kind))
 	dst = append(dst, k.Tenant[:]...)
-	dst = append(dst, k.NSLen)
-	dst = append(dst, k.NS[:]...)
-	dst = append(dst, k.NameLen)
-	dst = append(dst, k.Name[:]...)
+	dst = append(dst, k.NS[:k.NSLen]...)
+	dst = append(dst, 0)
+	dst = append(dst, k.Dir[:k.DirLen]...)
+	dst = append(dst, 0)
+	dst = append(dst, k.Name[:k.NameLen]...)
+	dst = append(dst, 0)
 	return dst
 }
 

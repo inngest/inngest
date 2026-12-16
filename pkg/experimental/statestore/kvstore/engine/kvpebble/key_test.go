@@ -51,7 +51,11 @@ func randomKeys(rng *rand.Rand, n int) []kvstore.Key {
 		if rng.IntN(2) == 0 {
 			kind = kvstore.KindList
 		}
-		k, err := kvstore.NewKey(tenant, kind, part(), part())
+		var dir string
+		if rng.IntN(2) == 0 {
+			dir = part()
+		}
+		k, err := kvstore.NewDirKey(tenant, kind, part(), dir, part())
 		if err != nil {
 			panic(err)
 		}
@@ -81,11 +85,13 @@ func TestKeyRoundTrip(t *testing.T) {
 
 func TestKeyLengthLimits(t *testing.T) {
 	longNS := "abcdefghijklmnopqrstuvwxyz012345"
+	longDir := strings.Repeat("abcdefghijklmnopqrstuvwxyz012345", 2)
 	longName := strings.Repeat("abcdefghijklmnopqrstuvwxyz012345", 4)
 	require.Len(t, longNS, kvstore.MaxNamespaceLen)
+	require.Len(t, longDir, kvstore.MaxDirectoryLen)
 	require.Len(t, longName, kvstore.MaxNameLen)
 	var tenant [32]byte
-	k, err := kvstore.NewKey(tenant, kvstore.KindValue, longNS, longName)
+	k, err := kvstore.NewDirKey(tenant, kvstore.KindValue, longNS, longDir, longName)
 	require.NoError(t, err)
 	require.Len(t, physKey(k, suffixValue), maxKeyLen)
 
@@ -101,19 +107,26 @@ func TestKeyNoAmbiguity(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	keys := append(testKeys(), randomKeys(rng, 20000)...)
 
-	// these differ only in where the namespace ends and the name starts.
-	for _, pair := range [][2]string{
-		{"a", "bc"},
-		{"ab", "c"},
-		{"a", "b"},
-		{"a", "bb"},
-		{"aa", "b"},
-		{"a", "a"},
-		{"a", "aa"},
-		{"aa", "a"},
+	// these differ only in where the namespace, directory, and name boundaries lie.
+	for _, triple := range [][3]string{
+		{"a", "", "bc"},
+		{"ab", "", "c"},
+		{"a", "b", "c"},
+		{"a", "bc", "d"},
+		{"a", "b", "cd"},
+		{"a", "", "b"},
+		{"a", "", "bb"},
+		{"aa", "", "b"},
+		{"a", "", "a"},
+		{"a", "a", "a"},
+		{"a", "", "aa"},
+		{"aa", "", "a"},
+		{"ns", "d", "a"},
+		{"ns", "d-1", "a"},
+		{"ns", "d:1", "a:1"},
 	} {
 		for _, kind := range []kvstore.Kind{kvstore.KindValue, kvstore.KindList} {
-			k, err := kvstore.NewKey([32]byte{}, kind, pair[0], pair[1])
+			k, err := kvstore.NewDirKey([32]byte{}, kind, triple[0], triple[1], triple[2])
 			require.NoError(t, err)
 			keys = append(keys, k)
 		}
@@ -177,6 +190,9 @@ func TestKeyOrder(t *testing.T) {
 		if c := bytes.Compare(a.NS[:a.NSLen], b.NS[:b.NSLen]); c != 0 {
 			return c
 		}
+		if c := bytes.Compare(a.Dir[:a.DirLen], b.Dir[:b.DirLen]); c != 0 {
+			return c
+		}
 		return bytes.Compare(a.Name[:a.NameLen], b.Name[:b.NameLen])
 	}
 	for i := 0; i < 200000; i++ {
@@ -202,6 +218,7 @@ func TestDecodeKeyRejectsMalformed(t *testing.T) {
 		"unknown suffix":   append(bytes.Clone(good[:len(good)-1]), 2),
 		"extra byte":       append(bytes.Clone(good), 0),
 		"empty namespace":  append(append(bytes.Clone(good[:keyHeaderLen]), 0), good[keyHeaderLen:]...),
+		"dir is too long":  append(append(bytes.Clone(good[:keyHeaderLen+3]), bytes.Repeat([]byte{'d'}, kvstore.MaxDirectoryLen+1)...), 0, 'n', 0, suffixMeta),
 		"no name end":      append(bytes.Clone(good[:len(good)-2]), 'x', suffixMeta),
 		"too long":         append(bytes.Clone(good), make([]byte, maxKeyLen)...),
 		"name is too long": append(append(bytes.Clone(good[:len(good)-2]), bytes.Repeat([]byte{'n'}, kvstore.MaxNameLen+1)...), 0, suffixMeta),

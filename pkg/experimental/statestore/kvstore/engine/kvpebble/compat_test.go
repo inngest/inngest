@@ -28,22 +28,27 @@ func goldenKVTenant() [32]byte {
 
 // Frozen on-disk Pebble physical key, meta value, and RecKVOp WAL fixtures.
 const (
-	goldenKeySuffixMetaHex       = "0fad0174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c706861006b65792d6f6e650000"
-	goldenKeySuffixValueHex      = "0fad0174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c706861006b65792d6f6e650001"
-	goldenKeySuffixListItemHex   = "0e1d0274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d62657461006c6973742d6f6e650002000000000000002a6974656d2d3031"
-	goldenKeySuffixListIDHex     = "0e1d0274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d62657461006c6973742d6f6e650003076974656d2d3031"
+	goldenKeySuffixMetaHex       = "0d330174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c70686100006b65792d6f6e650000"
+	goldenKeySuffixValueHex      = "0d330174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c70686100006b65792d6f6e650001"
+	goldenDirKeySuffixMetaHex    = "09420174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c706861006469723a6f6e65006b65792d6f6e650000"
+	goldenDirKeySuffixValueHex   = "09420174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d616c706861006469723a6f6e65006b65792d6f6e650001"
+	goldenKeySuffixListItemHex   = "07a40274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d6265746100006c6973742d6f6e650002000000000000002a6974656d2d3031"
+	goldenKeySuffixListIDHex     = "07a40274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f6e732d6265746100006c6973742d6f6e650003076974656d2d3031"
 	goldenListIDValueHex         = "000000000000002a00000080"
 	goldenKeyMarkerHex           = "ff6170706c6965642d6c736e"
 	goldenMetaValueHex           = "070000000000000000c40bd58b010000000100000300000000040000000000002a00000000000000"
-	goldenWALOpPutHex            = "010174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f086e732d616c706861076b65792d6f6e65030000000000000000c40bd58b010000010000000b0000000000000000000000000000000b00000068656c6c6f2d776f726c64"
-	goldenWALOpDeleteHex         = "020174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f086e732d616c706861076b65792d6f6e65"
-	goldenWALOpPutListItemHex    = "040274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f076e732d62657461086c6973742d6f6e650c00000000000000076974656d2d31320b0000007b226974656d223a31327d"
-	goldenWALOpDeleteListItemHex = "050274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f076e732d62657461086c6973742d6f6e650c00000000000000076974656d2d3132"
+	goldenWALOpPutHex            = "010174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f086e732d616c70686100076b65792d6f6e65030000000000000000c40bd58b010000010000000b0000000000000000000000000000000b00000068656c6c6f2d776f726c64"
+	goldenWALOpPutDirHex         = "010174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f086e732d616c706861076469723a6f6e65076b65792d6f6e65030000000000000000c40bd58b010000010000000b0000000000000000000000000000000b00000068656c6c6f2d776f726c64"
+	goldenWALOpDeleteHex         = "020174656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f086e732d616c70686100076b65792d6f6e65"
+	goldenWALOpPutListItemHex    = "040274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f076e732d6265746100086c6973742d6f6e650c00000000000000076974656d2d31320b0000007b226974656d223a31327d"
+	goldenWALOpDeleteListItemHex = "050274656e616e742d676f6c64656e2d6b762d30310000000000000000000000007f076e732d6265746100086c6973742d6f6e650c00000000000000076974656d2d3132"
 )
 
 func TestGoldenKVPebbleKeysAndMeta(t *testing.T) {
 	tenant := goldenKVTenant()
 	valKey, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns-alpha", "key-one")
+	require.NoError(t, err)
+	dirValKey, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "ns-alpha", "dir:one", "key-one")
 	require.NoError(t, err)
 	listKey, err := kvstore.NewKey(tenant, kvstore.KindList, "ns-beta", "list-one")
 	require.NoError(t, err)
@@ -72,6 +77,34 @@ func TestGoldenKVPebbleKeysAndMeta(t *testing.T) {
 		gotKey, gotSuffix, err := decodeKey(frozen)
 		require.NoError(t, err)
 		require.Equal(t, valKey, gotKey)
+		require.Equal(t, suffixValue, gotSuffix)
+		require.Equal(t, frozen, encoded)
+	})
+
+	t.Run("dirSuffixMeta", func(t *testing.T) {
+		var buf [maxKeyLen]byte
+		n := encodeKey(&buf, dirValKey)
+		buf[n] = suffixMeta
+		encoded := bytes.Clone(buf[:n+1])
+
+		frozen := mustDecodeKVHex(t, goldenDirKeySuffixMetaHex)
+		gotKey, gotSuffix, err := decodeKey(frozen)
+		require.NoError(t, err)
+		require.Equal(t, dirValKey, gotKey)
+		require.Equal(t, suffixMeta, gotSuffix)
+		require.Equal(t, frozen, encoded)
+	})
+
+	t.Run("dirSuffixValue", func(t *testing.T) {
+		var buf [maxKeyLen]byte
+		n := encodeKey(&buf, dirValKey)
+		buf[n] = suffixValue
+		encoded := bytes.Clone(buf[:n+1])
+
+		frozen := mustDecodeKVHex(t, goldenDirKeySuffixValueHex)
+		gotKey, gotSuffix, err := decodeKey(frozen)
+		require.NoError(t, err)
+		require.Equal(t, dirValKey, gotKey)
 		require.Equal(t, suffixValue, gotSuffix)
 		require.Equal(t, frozen, encoded)
 	})
@@ -155,6 +188,8 @@ func TestGoldenKVWALMutations(t *testing.T) {
 	tenant := goldenKVTenant()
 	valKey, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns-alpha", "key-one")
 	require.NoError(t, err)
+	dirValKey, err := kvstore.NewDirKey(tenant, kvstore.KindValue, "ns-alpha", "dir:one", "key-one")
+	require.NoError(t, err)
 	listKey, err := kvstore.NewKey(tenant, kvstore.KindList, "ns-beta", "list-one")
 	require.NoError(t, err)
 
@@ -171,6 +206,8 @@ func TestGoldenKVWALMutations(t *testing.T) {
 		},
 		Value: []byte("hello-world"),
 	}
+	putDirMut := putMut
+	putDirMut.Key = dirValKey
 	delMut := kvengine.Mutation{
 		Op:  kvengine.OpDelete,
 		Key: valKey,
@@ -195,6 +232,7 @@ func TestGoldenKVWALMutations(t *testing.T) {
 		frozenHex string
 	}{
 		{name: "OpPut", want: putMut, frozenHex: goldenWALOpPutHex},
+		{name: "OpPutDir", want: putDirMut, frozenHex: goldenWALOpPutDirHex},
 		{name: "OpDelete", want: delMut, frozenHex: goldenWALOpDeleteHex},
 		{name: "OpPutListItem", want: putListMut, frozenHex: goldenWALOpPutListItemHex},
 		{name: "OpDeleteListItem", want: delListMut, frozenHex: goldenWALOpDeleteListItemHex},
