@@ -462,6 +462,9 @@ type ReadyHub struct {
 	probedExternalGen       atomic.Uint64
 	nextExternalProbeAtMS   atomic.Int64
 	nextExternalConfirmAtMS atomic.Int64
+	extProbeFlight          *externalProbeFlight // guarded by mu
+	lastEmptyExtProbe       *externalProbeFlight // guarded by mu
+	extProbeExecs           atomic.Uint64        // non-rotating ProbeOverflowIntoHub executions
 }
 
 var (
