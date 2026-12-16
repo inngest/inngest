@@ -254,6 +254,14 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 			}
 		}
 	}
+	if c.Kind == ShardKindQueue {
+		if c.SlowFollowerThresholdUS == 0 {
+			c.SlowFollowerThresholdUS = DefaultKVSlowFollowerThresholdUS
+		}
+		if c.SlowFollowerDuration <= 0 {
+			c.SlowFollowerDuration = DefaultKVSlowFollowerDuration
+		}
+	}
 	if c.CatchupConcurrency <= 0 {
 		c.CatchupConcurrency = defaultCatchupConcurrency
 	}

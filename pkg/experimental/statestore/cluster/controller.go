@@ -63,14 +63,11 @@ const (
 	// rejoin under normal high-throughput NVMe latency.
 	DefaultAntiFlapHealthyLatencyUS uint64 = DefaultSlowFollowerThresholdUS / 2
 
-	// DefaultKVSlowFollowerThresholdUS is the sustained P99 replication-ack
-	// latency threshold (500 ms) for PebbleKV shards. Set 10x higher than
-	// Run/Idem because KV values can be up to 8 MiB and share the node WAL and
-	// Pebble L0 compaction budget.
+	// DefaultKVSlowFollowerThresholdUS is the P99 ack latency limit for KV
+	// and queue followers.  large KV writes and queue spills delay acks.
 	DefaultKVSlowFollowerThresholdUS uint64 = 500_000
-	// DefaultKVSlowFollowerDuration is the sustained duration (10 s) before a
-	// KV follower exceeding DefaultKVSlowFollowerThresholdUS is shrunk out of
-	// ISR (2x Run/Idem to absorb multi-second Pebble compactions and bulk bursts).
+	// DefaultKVSlowFollowerDuration keeps KV and queue followers in the ISR
+	// during short latency spikes from compaction.
 	DefaultKVSlowFollowerDuration = 10 * time.Second
 	// DefaultKVSlowPrimaryThresholdUS is the slow-primary failover threshold
 	// (500 ms) for KV shards, matching DefaultKVSlowFollowerThresholdUS.
@@ -1939,14 +1936,14 @@ func BetterElectCandidate(a, b ElectCandidate) bool {
 }
 
 func (c *Controller) slowFollowerThresholdUS(kind ShardKind) uint64 {
-	if kind == ShardKindKV {
+	if kind == ShardKindKV || kind == ShardKindQueue {
 		return c.cfg.KVSlowFollowerThresholdUS
 	}
 	return c.cfg.SlowFollowerThresholdUS
 }
 
 func (c *Controller) slowFollowerDuration(kind ShardKind) time.Duration {
-	if kind == ShardKindKV {
+	if kind == ShardKindKV || kind == ShardKindQueue {
 		return c.cfg.KVSlowFollowerDuration
 	}
 	return c.cfg.SlowFollowerDuration

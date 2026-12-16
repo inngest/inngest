@@ -53,6 +53,22 @@ func (c *testSlogCapture) records() []capturedSlogRecord {
 	return out
 }
 
+func TestQueueSlowFollowerThresholds(t *testing.T) {
+	ctrl := &Controller{cfg: ControllerConfig{}.withDefaults()}
+	require.Equal(t, uint64(500_000), ctrl.slowFollowerThresholdUS(ShardKindQueue))
+	require.Equal(t, 10*time.Second, ctrl.slowFollowerDuration(ShardKindQueue))
+
+	cfg := ReplicaConfig{Kind: ShardKindQueue}.withDefaults()
+	require.Equal(t, ctrl.slowFollowerThresholdUS(ShardKindQueue), cfg.SlowFollowerThresholdUS)
+	require.Equal(t, ctrl.slowFollowerDuration(ShardKindQueue), cfg.SlowFollowerDuration)
+
+	cfg.SlowFollowerThresholdUS = 300_000
+	cfg.SlowFollowerDuration = 7 * time.Second
+	cfg = cfg.withDefaults()
+	require.Equal(t, uint64(300_000), cfg.SlowFollowerThresholdUS)
+	require.Equal(t, 7*time.Second, cfg.SlowFollowerDuration)
+}
+
 func TestSlowFollowerDefaultThresholdsAndDuration(t *testing.T) {
 	require.Equal(t, uint64(50_000), DefaultSlowFollowerThresholdUS)
 	require.Equal(t, 5*time.Second, DefaultSlowFollowerDuration)
