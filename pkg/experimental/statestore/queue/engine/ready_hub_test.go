@@ -1654,6 +1654,66 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 	}
 }
 
+func TestReadyHub_IntraL4MixedAncestorsScopePriorityChange(t *testing.T) {
+	// Regression test: pointers sharing L4 == 0 across distinct L1 scopes
+	// collapse into the same l4ReadyGroup. Changing priority on a non-earliest
+	// pointer's L1 scope must still refresh the group's cached due weights and
+	// materialize the per-L4 Fenwick tree cleanly.
+	baseTime := time.Date(2026, 12, 16, 18, 45, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	hub := NewReadyHub(clk, 0, 16)
+	defer hub.Close()
+
+	l1A := [16]byte{0x0A}
+	l1B := [16]byte{0x0B}
+	p1 := queue.PointerKey{Scope: queue.ScopePath{L1: l1A}, BucketID: 1}
+	p2 := queue.PointerKey{Scope: queue.ScopePath{L1: l1B}, BucketID: 2}
+
+	sc := newScopeControl()
+	hub.SetPriorityResolver(sc.ResolvePriority)
+
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS - 200, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS - 100, Count: 1, Priority: 100})
+
+	// Run 2 selects so seq=0 (earliest-due) and seq=1 (weighted) sync duePtrs.
+	for range 2 {
+		if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants before L1 priority change: %v", err)
+	}
+
+	// Raise L1=B priority to 500 (p1 is earliest with L1=A, p2 has L1=B).
+	sc.ApplySetPriority(queue.ScopeLevelL1, l1B, queue.PointerKey{}, 500, 1, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL1, l1B, queue.PointerKey{})
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after L1=B priority change: %v", err)
+	}
+
+	// Verify weighted picks reflect 5:1 ratio (500 vs 100) and return prio=500 for p2.
+	const totalPicks = 2400
+	counts := map[queue.PointerKey]int{}
+	for range totalPicks {
+		ptr, prio, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+		if ptr == p2 && prio != 500 {
+			t.Fatalf("p2 returned prio=%d, want 500", prio)
+		}
+		counts[ptr]++
+	}
+	// Earliest-due (25% = 600) picks p1; weighted (75% = 1800) gives p2 ~1500, p1 ~300 -> p2 ~1500 vs p1 ~900.
+	if counts[p2] < 1300 || counts[p2] > 1700 {
+		t.Fatalf("unexpected mixed-ancestor L1 weighted distribution: p1=%d p2=%d (want p2 around 1500)", counts[p1], counts[p2])
+	}
+}
+
 func BenchmarkReadyHubSelectNextIntraL4(b *testing.B) {
 	for _, numBuckets := range []int{16, 200, 2_500} {
 		for _, mode := range []string{"uniform", "heterogeneous"} {

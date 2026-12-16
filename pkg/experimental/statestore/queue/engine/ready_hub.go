@@ -304,7 +304,9 @@ func (h *globalReadyMaxHeap) Pop() any {
 }
 
 type l4ReadyGroup struct {
-	l4 [16]byte
+	l4             [16]byte
+	ancestorScope  queue.ScopePath // L1/L2/L3 of first entry pushed into this group
+	mixedAncestors bool            // true if entries with distinct L1/L2/L3 share this L4 (e.g., zero L4)
 
 	// Disjoint per-L4 due/future partition of selectable entries.
 	// When hasCutoff is true:
@@ -1461,12 +1463,13 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 	g, ok := h.groups[l4]
 	if !ok {
 		g = &l4ReadyGroup{
-			l4:        l4,
-			minAtMS:   e.minAtMS,
-			dueIdx:    -1,
-			dueMinIdx: -1,
-			dueMaxIdx: -1,
-			futureIdx: -1,
+			l4:            l4,
+			ancestorScope: e.ptr.Scope,
+			minAtMS:       e.minAtMS,
+			dueIdx:        -1,
+			dueMinIdx:     -1,
+			dueMaxIdx:     -1,
+			futureIdx:     -1,
 		}
 		h.groups[l4] = g
 		heap.Push(&g.futurePtrs, e)
@@ -1479,6 +1482,9 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 		}
 		h.selectableCount++
 		return
+	}
+	if !g.mixedAncestors && (e.ptr.Scope.L1 != g.ancestorScope.L1 || e.ptr.Scope.L2 != g.ancestorScope.L2 || e.ptr.Scope.L3 != g.ancestorScope.L3) {
+		g.mixedAncestors = true
 	}
 	if g.hasCutoff && e.minAtMS <= g.lastCutoffMS {
 		g.addDueEntry(e, h.entryWeightLocked(e))
@@ -2400,7 +2406,7 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 		}
 	case queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3:
 		for _, g := range h.groups {
-			if pointerMatchesScope(g.earliestEntry().ptr, level, scopeID) {
+			if g.mixedAncestors || pointerMatchesScope(g.earliestEntry().ptr, level, scopeID) {
 				if len(g.duePtrs) > 0 {
 					h.refreshGroupDueWeightsLocked(g)
 				}
