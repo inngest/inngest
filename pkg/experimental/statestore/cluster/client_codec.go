@@ -1286,8 +1286,10 @@ func (r *binReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
 
 // --- Client Request & Response Wire Types ---
 
-// ClientHeader is the leading routing header shared by all client RPCs.
+// ClientHeader carries routing fields at the start of each request.
+// record RPCs carry Attribution at the end so older nodes can read the body.
 type ClientHeader struct {
+	Attribution  Attribution
 	ShardID      uint32
 	Epoch        uint64
 	TableVersion uint64
@@ -1408,7 +1410,7 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
 	for _, it := range cr.Items {
 		hint += 12 + len(it.ID) + len(it.Data) + len(it.Tag)
 	}
-	w := newBinWriterInto(dst, hint)
+	w := newBinWriterInto(dst, hint+req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(cr.ID)
 	w.putBool(cr.ReplaceIfExists)
@@ -1422,7 +1424,7 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
 	w.putSubRecordSlice(cr.SubRecords)
 	w.putMailboxWaitSet(cr.MailboxWaits)
 	w.putRecordKeys(cr.Keys)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeCreateRunReq decodes CreateRunReq from binary bytes.
@@ -1471,7 +1473,7 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 	if req.Req.Keys, err = r.getRecordKeys(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1532,10 +1534,10 @@ func EncodeRunIDReq(req RunIDReq) []byte {
 }
 
 func appendRunIDReq(dst []byte, req RunIDReq) []byte {
-	w := newBinWriterInto(dst, 40)
+	w := newBinWriterInto(dst, 40+req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeRunIDReq decodes RunIDReq.
@@ -1549,7 +1551,7 @@ func DecodeRunIDReq(b []byte) (RunIDReq, error) {
 	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1654,11 +1656,11 @@ type LoadStepsWithIDsReq struct {
 
 // EncodeLoadStepsWithIDsReq encodes LoadStepsWithIDsReq.
 func EncodeLoadStepsWithIDsReq(req LoadStepsWithIDsReq) []byte {
-	w := newBinWriter(64)
+	w := newBinWriter(64 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.ItemIDs)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeLoadStepsWithIDsReq decodes LoadStepsWithIDsReq.
@@ -1675,7 +1677,7 @@ func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
 	if req.ItemIDs, err = r.getStringSlice(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1694,11 +1696,11 @@ func EncodeLoadSectionsReq(req LoadSectionsReq) []byte {
 }
 
 func appendLoadSectionsReq(dst []byte, req LoadSectionsReq) []byte {
-	w := newBinWriterInto(dst, 44)
+	w := newBinWriterInto(dst, 44+req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putUint32(uint32(req.Mask))
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeLoadSectionsReq decodes LoadSectionsReq.
@@ -1717,7 +1719,7 @@ func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
 		return req, err
 	}
 	req.Mask = record.SectionMask(m)
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1793,14 +1795,14 @@ func EncodeSaveStepReq(req SaveStepReq) []byte {
 }
 
 func appendSaveStepReq(dst []byte, req SaveStepReq) []byte {
-	w := newBinWriterInto(dst, 64+len(req.Req.ItemID)+len(req.Req.Data)+len(req.Req.Tag))
+	w := newBinWriterInto(dst, 64+len(req.Req.ItemID)+len(req.Req.Data)+len(req.Req.Tag)+req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.Req.ID)
 	w.putString(req.Req.ItemID)
 	w.putBytes(req.Req.Data)
 	w.putInt64(req.Req.MetaSizeDelta)
 	w.putString(req.Req.Tag)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeSaveStepReq decodes SaveStepReq.
@@ -1826,7 +1828,7 @@ func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
 	if req.Req.Tag, err = r.getString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1841,11 +1843,11 @@ type SavePendingReq struct {
 
 // EncodeSavePendingReq encodes SavePendingReq.
 func EncodeSavePendingReq(req SavePendingReq) []byte {
-	w := newBinWriter(64)
+	w := newBinWriter(64 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.Pending)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeSavePendingReq decodes SavePendingReq.
@@ -1862,7 +1864,7 @@ func DecodeSavePendingReq(b []byte) (SavePendingReq, error) {
 	if req.Pending, err = r.getStringSlice(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1877,11 +1879,11 @@ type UpdateMetadataReq struct {
 
 // EncodeUpdateMetadataReq encodes UpdateMetadataReq.
 func EncodeUpdateMetadataReq(req UpdateMetadataReq) []byte {
-	w := newBinWriter(64 + len(req.Patch.Body))
+	w := newBinWriter(64 + len(req.Patch.Body) + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putMetaPatch(req.Patch)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeUpdateMetadataReq decodes UpdateMetadataReq.
@@ -1898,7 +1900,7 @@ func DecodeUpdateMetadataReq(b []byte) (UpdateMetadataReq, error) {
 	if req.Patch, err = r.getMetaPatch(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1913,11 +1915,11 @@ type IncrementMetadataSizeReq struct {
 
 // EncodeIncrementMetadataSizeReq encodes IncrementMetadataSizeReq.
 func EncodeIncrementMetadataSizeReq(req IncrementMetadataSizeReq) []byte {
-	w := newBinWriter(48)
+	w := newBinWriter(48 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putInt64(req.Delta)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIncrementMetadataSizeReq decodes IncrementMetadataSizeReq.
@@ -1934,7 +1936,7 @@ func DecodeIncrementMetadataSizeReq(b []byte) (IncrementMetadataSizeReq, error) 
 	if req.Delta, err = r.getInt64(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1949,11 +1951,11 @@ type UpdateStackReq struct {
 
 // EncodeUpdateStackReq encodes UpdateStackReq.
 func EncodeUpdateStackReq(req UpdateStackReq) []byte {
-	w := newBinWriter(64)
+	w := newBinWriter(64 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.Stack)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeUpdateStackReq decodes UpdateStackReq.
@@ -1970,7 +1972,7 @@ func DecodeUpdateStackReq(b []byte) (UpdateStackReq, error) {
 	if req.Stack, err = r.getStringSlice(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -1988,11 +1990,11 @@ func EncodeDeleteRunReq(req DeleteRunReq) []byte {
 }
 
 func appendDeleteRunReq(dst []byte, req DeleteRunReq) []byte {
-	w := newBinWriterInto(dst, 44)
+	w := newBinWriterInto(dst, 44+req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.Req.ID)
 	w.putBool(req.Req.SkipOutbox)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeDeleteRunReq decodes DeleteRunReq.
@@ -2009,7 +2011,7 @@ func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
 	if req.Req.SkipOutbox, err = r.getBool(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2042,7 +2044,7 @@ type SubRecordOpResp struct {
 
 // EncodeSubRecordOpReq encodes SubRecordOpReq.
 func EncodeSubRecordOpReq(req SubRecordOpReq) []byte {
-	w := newBinWriter(64)
+	w := newBinWriter(64 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
 	w.putULID(req.ID)
@@ -2058,7 +2060,7 @@ func EncodeSubRecordOpReq(req SubRecordOpReq) []byte {
 		w.putUint8(req.Status)
 		w.putBool(req.DropPayload)
 	}
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeSubRecordOpReq decodes SubRecordOpReq.
@@ -2109,7 +2111,7 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 	default:
 		return req, fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, op)
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2176,7 +2178,7 @@ type MailboxOpResp struct {
 
 // EncodeMailboxOpReq encodes MailboxOpReq using compact binary framing.
 func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
-	w := newBinWriter(64)
+	w := newBinWriter(64 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
 	w.putULID(req.ID)
@@ -2203,7 +2205,7 @@ func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
-	return w.buf, nil
+	return w.finishRecordRequest(req.Header.Attribution), nil
 }
 
 // DecodeMailboxOpReq decodes MailboxOpReq.
@@ -2277,7 +2279,7 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 	default:
 		return req, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, op)
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2367,14 +2369,14 @@ type FinalizationClaimResp struct {
 
 // EncodeFinalizationClaimReq encodes FinalizationClaimReq.
 func EncodeFinalizationClaimReq(req FinalizationClaimReq) ([]byte, error) {
-	w := newBinWriter(96)
+	w := newBinWriter(96 + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putUint8(uint8(req.SubOp))
 	w.putULID(req.RouteID)
 	w.putKey128(req.Key)
 	w.putUint64(req.HandleID)
 	w.putInt64(req.TTLMS)
-	return w.buf, nil
+	return w.finishRecordRequest(req.Header.Attribution), nil
 }
 
 // DecodeFinalizationClaimReq decodes FinalizationClaimReq.
@@ -2404,7 +2406,7 @@ func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
 			return req, err
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2462,12 +2464,12 @@ type IdemClaimResp struct {
 
 // EncodeIdemClaimReq encodes IdemClaimReq.
 func EncodeIdemClaimReq(req IdemClaimReq) []byte {
-	w := newBinWriter(56 + len(req.AccountID) + len(req.IdemKey))
+	w := newBinWriter(56 + len(req.AccountID) + len(req.IdemKey) + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putString(req.AccountID)
 	w.putString(req.IdemKey)
 	w.putULID(req.RunID)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIdemClaimReq decodes IdemClaimReq.
@@ -2487,7 +2489,7 @@ func DecodeIdemClaimReq(b []byte) (IdemClaimReq, error) {
 	if req.RunID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2535,13 +2537,13 @@ type IdemLookupReq struct {
 
 // EncodeIdemLookupReq encodes IdemLookupReq.
 func EncodeIdemLookupReq(req IdemLookupReq) []byte {
-	w := newBinWriter(80 + len(req.Namespace) + len(req.Key))
+	w := newBinWriter(80 + len(req.Namespace) + len(req.Key) + req.Header.Attribution.wireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.RouteID)
 	w.putKey128(req.LocalKey)
 	w.putString(req.Namespace)
 	w.putString(req.Key)
-	return w.buf
+	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIdemLookupReq decodes IdemLookupReq.
@@ -2564,7 +2566,7 @@ func DecodeIdemLookupReq(b []byte) (IdemLookupReq, error) {
 	if req.Key, err = r.getString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.finishRecordRequest(&req.Header); err != nil {
 		return req, err
 	}
 	return req, nil

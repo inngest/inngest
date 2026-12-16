@@ -113,6 +113,7 @@ type QueueOverviewReq struct {
 	ScopeLevel        uint8              `json:"scope_level,omitempty"`
 	TopN              int                `json:"top_n,omitempty"`
 	IncludeHistograms bool               `json:"include_histograms,omitempty"`
+	IncludeLatency    bool               `json:"include_latency,omitempty"`
 	IncludeLittlesLaw bool               `json:"include_littles_law,omitempty"`
 }
 
@@ -123,6 +124,8 @@ type QueueOverviewResp struct {
 	WindowSeconds           float64                      `json:"window_seconds"`
 	Stats                   stqueue.QueueStats           `json:"stats"`
 	ScopeStats              *stqueue.ScopeStatsResp      `json:"scope_stats,omitempty"`
+	Latency                 []stqueue.ScopeLatency       `json:"latency,omitempty"`
+	LatencyPartial          bool                         `json:"latency_partial,omitempty"`
 	RollingUniqueKeys       uint64                       `json:"rolling_unique_keys"`
 	GroupCardinality        *GroupCardinalitySummary     `json:"group_cardinality,omitempty"`
 	TopBucketsByDepth       []BucketOverview             `json:"top_buckets_by_depth,omitempty"`
@@ -221,7 +224,7 @@ func (s *Shard) GetQueueOverview(ctx context.Context, req QueueOverviewReq) (Que
 	}
 
 	nowMS := s.clock.NowMS()
-	topOpts := stqueue.TopKOptions{TopN: topN}
+	topOpts := stqueue.TopKOptions{TopN: topN, IncludeLatency: req.IncludeLatency}
 
 	var scopeLevel uint8
 	var zero [16]byte
@@ -260,6 +263,8 @@ func (s *Shard) GetQueueOverview(ctx context.Context, req QueueOverviewReq) (Que
 		ShardName:               s.Name(),
 		WindowSeconds:           snap.WindowSeconds,
 		Stats:                   stats,
+		Latency:                 snap.Latency,
+		LatencyPartial:          snap.LatencyPartial,
 		RollingUniqueKeys:       snap.RollingUniqueKeys,
 		TopBucketsByDepth:       s.bucketOverviewsFromRankings(ctx, snap.TopBucketsByDepth),
 		TopBucketsByCardinality: s.bucketOverviewsFromRankings(ctx, snap.TopBucketsByCardinality),

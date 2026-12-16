@@ -890,6 +890,15 @@ func newQueueOutcome(scope, group [16]byte, writeBytes int64) clientRPCOutcome {
 	return out
 }
 
+func (out *clientRPCOutcome) attributeQueue(scope stqueue.ScopePath) {
+	out.attribution.FunctionID = scope.L4
+	out.attribution.AppID = scope.L3
+	if scope.L1 != ([16]byte{}) {
+		out.queueScope = scope.L1
+		out.hasQueueScope = true
+	}
+}
+
 func queueDecodeErrOutcome(err error) clientRPCOutcome {
 	return clientRPCOutcome{
 		shardKind: ShardKindQueue,
@@ -918,6 +927,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			queueNonZero16(req.Req.GroupID, req.Req.Pointer.Scope.L4),
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		out.ms = ms
 		if err != nil {
@@ -952,6 +962,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			req.Req.Pointer.Scope.L4,
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		out.ms = ms
 		if err != nil {
@@ -1005,6 +1016,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var expMS int64
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
 			var opErr error
 			expMS, opErr = qTbl.ConfirmLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -1033,6 +1045,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var expMS int64
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
 			var opErr error
 			expMS, opErr = qTbl.ExtendLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -1060,6 +1073,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
 			return qTbl.AckLease(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1099,6 +1113,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
 			return qTbl.Requeue(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1119,6 +1134,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			req.Req.Pointer.Scope.L4,
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		out.ms = ms
 		if err != nil {
@@ -1214,6 +1230,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.wireErr = err
 		if err == nil && len(res.Items) > 0 {
 			out.readBytes = int64(len(b))
+			out.attributeQueue(res.Pointer.Scope)
 			if sc := queueScopeFromPath(res.Pointer.Scope); sc != zero16 {
 				out.queueScope = sc
 				out.hasQueueScope = true
@@ -1263,6 +1280,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var results []stqueue.EnqueueResp
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			out.attributeQueue(qTbl.LeaseScope(req.Req.Ack.ItemIDHash, req.Req.Ack.LeaseToken))
 			var opErr error
 			results, opErr = qTbl.CommitLease(ctx, req.Req)
 			return opErr
@@ -1289,6 +1307,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			queueNonZero16(req.Req.GroupID, [16]byte(req.Req.ItemIDHash)),
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		var ms *mountedShard
 		if req.Req.Pointer.Scope.L4 != zero16 {
 			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
@@ -1320,6 +1339,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			req.Pointer.Scope.L4,
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Pointer.Scope)
 		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, true)
 		out.ms = ms
 		if err != nil {
@@ -1400,6 +1420,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			req.Req.Pointer.Scope.L4,
 			int64(len(payload)),
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		out.ms = ms
 		if err != nil {
@@ -1625,14 +1646,14 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		if err = recheckRead(ms, termBefore, err); err != nil {
 			snap = stqueue.TopKSnapshot{}
 		} else {
-			boundTelemetrySnapshot(&snap, queueBulkResponseMaxBytes())
+			boundTelemetrySnapshot(&snap, queueBulkResponseMaxBytes(), req.Opts.IncludeLatency)
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{
+		b, encErr := encodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{
 			Err:      EncodeWireError(err),
 			Snapshot: snap,
-		})
+		}, req.Opts.IncludeLatency)
 		if err == nil {
 			out.readBytes = int64(len(b))
 		}
@@ -1680,6 +1701,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(queueScopeFromPath(req.Pointer.Scope), req.Pointer.Scope.L4, 0)
+		out.attributeQueue(req.Pointer.Scope)
 		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, false)
 		out.ms = ms
 		if err != nil {
@@ -1748,6 +1770,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			Inspection: ins,
 		})
 		if err == nil {
+			out.attributeQueue(ins.Item.Pointer.Scope)
 			out.readBytes = int64(len(b))
 		}
 		return msgID, b, out, encErr
@@ -1917,6 +1940,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			Item: item,
 		})
 		if err == nil {
+			out.attributeQueue(item.Pointer.Scope)
 			out.readBytes = int64(len(b))
 		}
 		return msgID, b, out, encErr
@@ -1932,6 +1956,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			req.Req.Pointer.Scope.L4,
 			0,
 		)
+		out.attributeQueue(req.Req.Pointer.Scope)
 		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
 		out.ms = ms
 		if err != nil {
@@ -1970,6 +1995,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(queueScopeFromPath(req.Scope), req.Scope.L4, 0)
+		out.attributeQueue(req.Scope)
 		var (
 			ms         *mountedShard
 			termBefore uint64
@@ -2012,6 +2038,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(queueScopeFromPath(req.Scope), req.Scope.L4, 0)
+		out.attributeQueue(req.Scope)
 		var (
 			ms         *mountedShard
 			termBefore uint64
@@ -2583,12 +2610,15 @@ func boundClientDeathSnapshot(snap *stqueue.ClientDeathSnapshot, maxBytes int) {
 	}
 }
 
-func boundTelemetrySnapshot(s *stqueue.TopKSnapshot, maxBytes int) {
+func boundTelemetrySnapshot(s *stqueue.TopKSnapshot, maxBytes int, includeLatency bool) {
 	if s == nil || maxBytes <= 0 {
 		return
 	}
 	// Fixed header size of QueueTelemetrySnapshotResp (WireError(2) + fixed scalars + HLL + histograms + 10 slice counts).
 	fixed := 2 + 8 + stqueue.HLLRegisters + 8*5 + 5*16*8 + 10*4
+	if includeLatency {
+		fixed += queueLatencyHeaderWireSize
+	}
 	if maxBytes <= fixed {
 		s.TopAccounts = nil
 		s.TopEnvs = nil
@@ -2600,6 +2630,8 @@ func boundTelemetrySnapshot(s *stqueue.TopKSnapshot, maxBytes int) {
 		s.TopBucketsByBurndown = nil
 		s.EnvLittlesLaw = nil
 		s.FunctionLittlesLaw = nil
+		s.LatencyPartial = s.LatencyPartial || len(s.Latency) > 0
+		s.Latency = nil
 		return
 	}
 	rem := maxBytes - fixed
@@ -2642,4 +2674,8 @@ func boundTelemetrySnapshot(s *stqueue.TopKSnapshot, maxBytes int) {
 
 	s.EnvLittlesLaw = s.EnvLittlesLaw[:trimFixed(len(s.EnvLittlesLaw), queueLittlesLawWireSize)]
 	s.FunctionLittlesLaw = s.FunctionLittlesLaw[:trimFixed(len(s.FunctionLittlesLaw), queueLittlesLawWireSize)]
+	if n := trimFixed(len(s.Latency), queueScopeLatencyWireSize); n < len(s.Latency) {
+		s.LatencyPartial = true
+		s.Latency = s.Latency[:n]
+	}
 }

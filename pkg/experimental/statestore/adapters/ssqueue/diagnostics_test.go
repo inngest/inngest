@@ -181,9 +181,19 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 	overview, err := diag.GetQueueOverview(ctx, ssqueue.QueueOverviewReq{
 		Scope:             &fnScope,
 		IncludeHistograms: true,
+		IncludeLatency:    true,
 		IncludeLittlesLaw: true,
 	})
 	require.NoError(t, err)
+	require.Len(t, overview.Latency, 1)
+	require.Equal(t, fnScope, overview.Latency[0].Scope)
+	require.Equal(t, uint64(5), overview.Latency[0].QueueWait.Count)
+	require.Equal(t, uint64(250_000), overview.Latency[0].Execution.SumUS)
+	inspection, err := shard.Inspect(ctx, ssqueue.InspectOptions{IncludeLatency: true, FilterAccount: &acctID})
+	require.NoError(t, err)
+	require.NotEmpty(t, inspection.Telemetry.Latency)
+	require.Equal(t, stqueue.ScopeLevelL1, inspection.Telemetry.Latency[0].Level)
+	require.Equal(t, uint64(5), inspection.Telemetry.Latency[0].Execution.Count)
 	require.Equal(t, shard.Name(), overview.ShardName)
 	require.NotNil(t, overview.ScopeStats)
 	require.Equal(t, int64(freeBuckets), overview.ScopeStats.PointerCount)

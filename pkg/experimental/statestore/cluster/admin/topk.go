@@ -24,12 +24,13 @@ type ClusterTopKResult struct {
 // ClusterTenantResult is the merged tenant inspection result across queried
 // nodes and shards.
 type ClusterTenantResult struct {
-	Tenant         string            `json:"tenant"`
-	Nodes          int               `json:"nodes"`
-	ShardsIncluded int               `json:"shards_included"`
-	NodeErrors     map[string]string `json:"node_errors,omitempty"`
-	Summary        TenantSummary     `json:"summary"`
-	Snapshot       topk.TopKSnapshot `json:"snapshot"`
+	QueueLatency   *cluster.QueueLatency `json:"queue_latency,omitempty"`
+	Tenant         string                `json:"tenant"`
+	Nodes          int                   `json:"nodes"`
+	ShardsIncluded int                   `json:"shards_included"`
+	NodeErrors     map[string]string     `json:"node_errors,omitempty"`
+	Summary        TenantSummary         `json:"summary"`
+	Snapshot       topk.TopKSnapshot     `json:"snapshot"`
 }
 
 // BuildTenantSummary aggregates per-shard-kind metrics for tenant from a
@@ -212,6 +213,10 @@ func BuildTenantSummary(tenant string, snap topk.TopKSnapshot) TenantSummary {
 // shard's primary in the routing table. Otherwise, TopK fans out across all
 // cluster nodes with bounded concurrency and merges snapshots via topk.MergeTopK.
 func (c *Client) TopK(ctx context.Context, addr string, req TopKRequest) (ClusterTopKResult, error) {
+	if err := topk.ValidateLatencyGroup(req.LatencyGroup, req.WatchID); err != nil {
+		return ClusterTopKResult{}, err
+	}
+	req.IncludeLatency = req.IncludeLatency || req.LatencyGroup != "" || req.WatchID != ""
 	if err := validateShardKind(req.Kind); err != nil {
 		return ClusterTopKResult{}, fmt.Errorf("admin: %w", err)
 	}
@@ -287,10 +292,18 @@ func (c *Client) TopK(ctx context.Context, addr string, req TopKRequest) (Cluste
 		ShardsIncluded: shardsIncluded,
 		NodeErrors:     nodeErrors,
 		Snapshot: topk.MergeTopK(snaps, topk.TopKOptions{
-			TopN:      req.TopN,
-			Tenant:    req.Tenant,
-			ShardKind: req.Kind,
+			IncludeLatency: req.IncludeLatency,
+			LatencyGroup:   req.LatencyGroup,
+			WatchID:        req.WatchID,
+			FunctionID:     req.FunctionID,
+			AppID:          req.AppID,
+			TopN:           req.TopN,
+			Tenant:         req.Tenant,
+			ShardKind:      req.Kind,
 		}),
+	}
+	if len(nodeErrors) > 0 && (req.IncludeLatency || req.WatchID != "") {
+		res.Snapshot.LatencyPartial = true
 	}
 	if nodesOK == 0 && len(nodeErrors) > 0 {
 		return res, fmt.Errorf("admin: all %d nodes failed to answer topk", len(nodeErrors))
@@ -326,6 +339,7 @@ func (c *Client) InspectTenant(ctx context.Context, addr string, req TenantReque
 			Nodes:          1,
 			ShardsIncluded: resp.ShardsIncluded,
 			Summary:        resp.Summary,
+			QueueLatency:   resp.QueueLatency,
 			Snapshot:       resp.Snapshot,
 		}, nil
 	}
@@ -344,6 +358,7 @@ func (c *Client) InspectTenant(ctx context.Context, addr string, req TenantReque
 			Nodes:          1,
 			ShardsIncluded: resp.ShardsIncluded,
 			Summary:        resp.Summary,
+			QueueLatency:   resp.QueueLatency,
 			Snapshot:       resp.Snapshot,
 		}, nil
 	}
@@ -372,6 +387,8 @@ func (c *Client) InspectTenant(ctx context.Context, addr string, req TenantReque
 		nodesOK        int
 		shardsIncluded int
 	)
+	var queueLatency *cluster.QueueLatency
+	missing := false
 	for _, o := range outcomes {
 		if o.err != nil {
 			if nodeErrors == nil {
@@ -380,23 +397,40 @@ func (c *Client) InspectTenant(ctx context.Context, addr string, req TenantReque
 			nodeErrors[o.peer.NodeID] = o.err.Error()
 			continue
 		}
+		if q := o.val.QueueLatency; q != nil {
+			if queueLatency == nil {
+				queueLatency = &cluster.QueueLatency{}
+			}
+			queueLatency.Merge(*q)
+		}
+		missing = missing || !o.val.Snapshot.LatencySupported
 		nodesOK++
 		shardsIncluded += o.val.ShardsIncluded
 		snaps = append(snaps, o.val.Snapshot)
 	}
 
 	merged := topk.MergeTopK(snaps, topk.TopKOptions{
-		TopN:      req.TopN,
-		Tenant:    tenant,
-		ShardKind: req.Kind,
+		IncludeLatency: req.IncludeLatency || req.WatchID != "", WatchID: req.WatchID,
+		FunctionID: req.FunctionID,
+		AppID:      req.AppID,
+		TopN:       req.TopN,
+		Tenant:     tenant,
+		ShardKind:  req.Kind,
 	})
+	if queueLatency != nil && (missing || len(nodeErrors) > 0) {
+		queueLatency.Partial = true
+	}
 	res := ClusterTenantResult{
+		QueueLatency:   queueLatency,
 		Tenant:         tenant,
 		Nodes:          nodesOK,
 		ShardsIncluded: shardsIncluded,
 		NodeErrors:     nodeErrors,
 		Summary:        BuildTenantSummary(tenant, merged),
 		Snapshot:       merged,
+	}
+	if len(nodeErrors) > 0 && (req.IncludeLatency || req.WatchID != "") {
+		res.Snapshot.LatencyPartial = true
 	}
 	if nodesOK == 0 && len(nodeErrors) > 0 {
 		return res, fmt.Errorf("admin: all %d nodes failed to answer tenant inspect", len(nodeErrors))
@@ -412,6 +446,9 @@ func (c *Client) topKOne(ctx context.Context, addr string, req TopKRequest) (Top
 	if resp.Error != "" {
 		return TopKResponse{}, fmt.Errorf("admin: topk %s: %s", addr, resp.Error)
 	}
+	if (req.IncludeLatency || req.WatchID != "") && !resp.Snapshot.LatencySupported {
+		resp.Snapshot.LatencyPartial = true
+	}
 	return resp, nil
 }
 
@@ -422,6 +459,9 @@ func (c *Client) tenantOne(ctx context.Context, addr string, req TenantRequest) 
 	}
 	if resp.Error != "" {
 		return TenantResponse{}, fmt.Errorf("admin: tenant %s: %s", addr, resp.Error)
+	}
+	if (req.IncludeLatency || req.WatchID != "") && !resp.Snapshot.LatencySupported {
+		resp.Snapshot.LatencyPartial = true
 	}
 	return resp, nil
 }

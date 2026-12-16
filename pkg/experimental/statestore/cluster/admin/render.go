@@ -641,6 +641,12 @@ func RenderTopK(w io.Writer, res ClusterTopKResult, asJSON bool) error {
 		}
 	}
 
+	if err := renderLatency(w, res.Snapshot, false); err != nil {
+		return err
+	}
+	if err := renderAttribution(w, res.Snapshot); err != nil {
+		return err
+	}
 	return renderHotKeys(w, s.TopHotKeys)
 }
 
@@ -713,7 +719,63 @@ func RenderTenant(w io.Writer, res ClusterTenantResult, asJSON bool) error {
 	if err := renderPayloadBins(w, "shard payload size histogram (all tenants):", s.PayloadBytesBins); err != nil {
 		return err
 	}
+	if q := res.QueueLatency; q != nil {
+		fmt.Fprintf(w, "\nQueue job timings in microseconds (%.1fs rolling window)\nOldest eligible job  %d ms\n", q.WindowSeconds, q.OldestEligibleAgeMS)
+		if q.Partial {
+			fmt.Fprintln(w, "Partial queue coverage.")
+		}
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "TIMING\tSAMPLES\tMEAN\tP50\tP95\tP99\tP99.9\tMAX\t>100MS")
+		fmt.Fprint(tw, "system wait\t")
+		renderTiming(tw, q.SystemWait)
+		fmt.Fprint(tw, "sojourn wait\t")
+		renderTiming(tw, q.SojournWait)
+		fmt.Fprint(tw, "queue wait\t")
+		renderTiming(tw, q.QueueWait)
+		fmt.Fprint(tw, "execution\t")
+		renderTiming(tw, q.Execution)
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	if err := renderLatency(w, res.Snapshot, true); err != nil {
+		return err
+	}
+	if err := renderAttribution(w, res.Snapshot); err != nil {
+		return err
+	}
 	return renderHotKeys(w, s.TopHotKeys)
+}
+
+func renderAttribution(w io.Writer, snap topk.TopKSnapshot) error {
+	for _, group := range []struct {
+		name string
+		rows []topk.TenantTrafficEntry
+	}{
+		{"functions", snap.TopFunctionsByOps},
+		{"apps", snap.TopAppsByOps},
+	} {
+		if len(group.rows) == 0 {
+			continue
+		}
+		fmt.Fprintf(w, "\ntop %s (by ops)\n", group.name)
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tTENANT\tKIND\tEST OPS\tREADS\tWRITES\tERRORS\tRATE\tWRITE BYTES\tREAD BYTES")
+		for _, e := range group.rows {
+			id := e.FunctionID
+			if id == "" {
+				id = e.AppID
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\n",
+				id, orDash(e.Tenant), orDash(e.ShardKind), formatBoundedCount(e.EstOps, e.EstOpsError),
+				e.EstReads, e.EstWrites, e.EstErrors,
+				FormatRate(e.EstRPS), FormatBytes(e.EstWriteBytes), FormatBytes(e.EstReadBytes))
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderPayloadBins(w io.Writer, heading string, bins [16]int64) error {

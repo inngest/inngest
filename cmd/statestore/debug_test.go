@@ -629,3 +629,30 @@ func TestCLIExitCodeMatrix(t *testing.T) {
 		require.Equal(t, "matrix-not-ready", resp.NodeID)
 	})
 }
+
+func TestDebugLatency(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	s, tenant, _ := startTestStoreForCLI(t, "")
+	addr := s.AdvertiseAddr()
+	out, _, err := runStatestoreCLI(t, "--node-addr", addr, "debug", "tenant", "--latency", "--kind", "kv", tenant)
+	require.NoError(t, err)
+	require.Contains(t, out, "P99")
+	require.Contains(t, out, "kv_set")
+	out, _, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "topk", "--group-by", "tenant", "--kind", "kv")
+	require.NoError(t, err)
+	require.Contains(t, out, "Slowest RPCs by p99")
+	_, _, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "topk", "--group-by", "bad")
+	require.Error(t, err)
+	out, _, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "watch", "--tenant", tenant, "--duration", "30s", "--json")
+	require.NoError(t, err)
+	var watch admin.WatchResult
+	require.NoError(t, json.Unmarshal([]byte(out), &watch))
+	require.NotEmpty(t, watch.ID)
+	require.Equal(t, 1, watch.Nodes)
+	out, _, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "tenant", "--watch-id", watch.ID, "--tenant", tenant, "--json")
+	require.NoError(t, err)
+	var got admin.ClusterTenantResult
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	require.True(t, got.Snapshot.LatencySupported)
+	require.Empty(t, got.Snapshot.Latency)
+}

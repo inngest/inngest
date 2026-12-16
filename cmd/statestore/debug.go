@@ -92,6 +92,7 @@ func debugCommand() *cli.Command {
 			},
 			debugTopKCommand(),
 			debugTenantCommand(),
+			debugWatchCommand(),
 		},
 	}
 }
@@ -133,6 +134,11 @@ func debugTopKCommand() *cli.Command {
 		Name:  "topk",
 		Usage: "Show rolling Top-K heavy hitters, unique key estimates, payload histogram, and hot keys.",
 		Flags: []cli.Flag{
+			&cli.BoolFlag{Name: "latency", Usage: "Include scoped latency histograms and percentiles."},
+			&cli.StringFlag{Name: "group-by", Usage: "Rank RPC latency by tenant, app, or function."},
+			&cli.StringFlag{Name: "function", Usage: "Filter latency and function rankings by function UUID."},
+			&cli.StringFlag{Name: "app", Usage: "Filter latency and app rankings by app UUID."},
+			&cli.StringFlag{Name: "watch-id", Usage: "Show samples collected by this latency watch."},
 			&cli.IntFlag{
 				Name:  "top",
 				Value: topk.DefaultTopN,
@@ -161,6 +167,7 @@ func debugTopKCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
+			req.LatencyGroup = strings.TrimSpace(cmd.String("group-by"))
 			cl, target, err := targetClient(cmd)
 			if err != nil {
 				return err
@@ -184,6 +191,10 @@ func debugTenantCommand() *cli.Command {
 		Usage:     "Inspect rolling traffic, payload histogram, and hot keys for one tenant.",
 		ArgsUsage: "[<tenant>]",
 		Flags: []cli.Flag{
+			&cli.BoolFlag{Name: "latency", Usage: "Include scoped latency histograms and percentiles."},
+			&cli.StringFlag{Name: "function", Usage: "Filter latency and function rankings by function UUID."},
+			&cli.StringFlag{Name: "app", Usage: "Filter latency and app rankings by app UUID."},
+			&cli.StringFlag{Name: "watch-id", Usage: "Show samples collected by this latency watch."},
 			&cli.StringFlag{
 				Name:  "tenant",
 				Usage: "Tenant ID to inspect (may also be provided as a positional argument).",
@@ -217,6 +228,7 @@ func debugTenantCommand() *cli.Command {
 				return err
 			}
 			req := admin.TenantRequest{
+				FunctionID: topReq.FunctionID, AppID: topReq.AppID, IncludeLatency: topReq.IncludeLatency, WatchID: topReq.WatchID,
 				Tenant:     tenant,
 				TopN:       topReq.TopN,
 				ShardID:    topReq.ShardID,
@@ -257,6 +269,8 @@ func parseTopKRequestFlags(cmd *cli.Command) (admin.TopKRequest, error) {
 		}
 	}
 	return admin.TopKRequest{
+		FunctionID: strings.TrimSpace(cmd.String("function")), AppID: strings.TrimSpace(cmd.String("app")),
+		IncludeLatency: cmd.Bool("latency"), WatchID: strings.TrimSpace(cmd.String("watch-id")),
 		TopN:       topN,
 		ShardID:    shard,
 		Tenant:     strings.TrimSpace(cmd.String("tenant")),
@@ -304,5 +318,23 @@ func debugAction[T any](
 			return err
 		}
 		return render(outWriter(cmd), v, asJSON(cmd))
+	}
+}
+
+func debugWatchCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "watch",
+		Usage: "Collect every matching RPC until expiry. Read the rolling results with debug tenant --watch-id.",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "tenant", Required: true, Usage: "Tenant ID to watch."},
+			&cli.StringFlag{Name: "function", Usage: "Limit the watch to a function UUID."},
+			&cli.StringFlag{Name: "app", Usage: "Limit the watch to an app UUID."},
+			&cli.DurationFlag{Name: "duration", Value: 5 * time.Minute, Usage: "How long to collect samples, up to 10 minutes."},
+		},
+		Action: debugAction(func(ctx context.Context, cl *admin.Client, target string, cmd *cli.Command) (admin.WatchResult, error) {
+			return cl.WatchLatency(ctx, target, cluster.LatencyWatch{
+				Tenant: cmd.String("tenant"), FunctionID: strings.TrimSpace(cmd.String("function")), AppID: strings.TrimSpace(cmd.String("app")), Duration: cmd.Duration("duration"),
+			})
+		}, admin.RenderWatch),
 	}
 }

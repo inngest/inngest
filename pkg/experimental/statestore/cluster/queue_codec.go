@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/latency"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 )
@@ -34,6 +35,10 @@ const (
 	queueHotKeyTrafficWireSize       = queuePointerKeyWireSize + 8*8 + 8*5
 	queueClientTrafficMinWireSize    = 4 + 8*6 + 8*2
 	queueLittlesLawWireSize          = queueScopePathWireSize + 8*11 + 8*14
+	queueLatencyTag                  = 1
+	queueLatencyHeaderWireSize       = 1 + 4 + 1 + 4
+	queueHistogramWireSize           = 4*len(latency.Histogram{}.Bins) + 3*8
+	queueScopeLatencyWireSize        = queueScopePathWireSize + 1 + 4*queueHistogramWireSize + 8
 	queueClientDeathEntryMinWireSize = 4 + 8*5
 
 	queuePeekPointerRespHeaderBytes   = 2 + 1 + 4      // WireErrNone(2) + Truncated(1) + Count(4)
@@ -2802,6 +2807,9 @@ func EncodeQueueTelemetrySnapshotReq(req QueueTelemetrySnapshotReq) ([]byte, err
 
 func appendQueueTelemetrySnapshotReq(dst []byte, req QueueTelemetrySnapshotReq) ([]byte, error) {
 	hint := queueClientHeaderSize + 8 + 8 + 1 + 1 + 1
+	if req.Opts.IncludeLatency {
+		hint += 1 + 4
+	}
 	if req.Opts.FilterAccount != nil {
 		hint += 16
 	}
@@ -2815,6 +2823,9 @@ func appendQueueTelemetrySnapshotReq(dst []byte, req QueueTelemetrySnapshotReq) 
 	w.putOptBytes16(req.Opts.FilterAccount)
 	w.putOptScopePath(req.Opts.FilterScope)
 	w.putUint8(req.Opts.FilterLevel)
+	if req.Opts.IncludeLatency {
+		w.putExtField(queueLatencyTag, nil)
+	}
 	return w.buf, nil
 }
 
@@ -2842,6 +2853,9 @@ func DecodeQueueTelemetrySnapshotReq(b []byte) (QueueTelemetrySnapshotReq, error
 	if req.Opts.FilterLevel, err = r.getUint8(); err != nil {
 		return req, err
 	}
+	if _, req.Opts.IncludeLatency, err = r.queueLatencyExtension(); err != nil {
+		return req, err
+	}
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
@@ -2849,6 +2863,10 @@ func DecodeQueueTelemetrySnapshotReq(b []byte) (QueueTelemetrySnapshotReq, error
 }
 
 func EncodeQueueTelemetrySnapshotResp(resp QueueTelemetrySnapshotResp) ([]byte, error) {
+	return encodeQueueTelemetrySnapshotResp(resp, len(resp.Snapshot.Latency) != 0 || resp.Snapshot.LatencyPartial)
+}
+
+func encodeQueueTelemetrySnapshotResp(resp QueueTelemetrySnapshotResp, includeLatency bool) ([]byte, error) {
 	if resp.Err.Code != WireErrNone {
 		w := newBinWriter(wireErrHint(resp.Err))
 		w.putWireError(resp.Err)
@@ -2873,6 +2891,12 @@ func EncodeQueueTelemetrySnapshotResp(resp QueueTelemetrySnapshotResp) ([]byte, 
 		len(s.TopFunctions)*queueFunctionTrafficWireSize +
 		len(s.TopHotKeys)*queueHotKeyTrafficWireSize +
 		(len(s.EnvLittlesLaw)+len(s.FunctionLittlesLaw))*queueLittlesLawWireSize
+	if includeLatency {
+		if len(s.Latency) > MaxQueueBulkResponseBytes/queueScopeLatencyWireSize {
+			return nil, fmt.Errorf("%w: too many queue latency scopes", ErrInvalidMessage)
+		}
+		hint += queueLatencyHeaderWireSize + len(s.Latency)*queueScopeLatencyWireSize
+	}
 	for i := range s.TopDeadClients {
 		if uint64(len(s.TopDeadClients[i].ClientID)) > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: client traffic ClientID exceeds uint32", ErrInvalidMessage)
@@ -3005,10 +3029,37 @@ func EncodeQueueTelemetrySnapshotResp(resp QueueTelemetrySnapshotResp) ([]byte, 
 	w.putBucketRankingSlice(s.TopBucketsByBurndown)
 	w.putLittlesLawSlice(s.EnvLittlesLaw)
 	w.putLittlesLawSlice(s.FunctionLittlesLaw)
+	// send the extension even when no scopes match.  a missing extension
+	// tells the client that this shard cannot report latency.
+	if includeLatency {
+		w.putUint8(queueLatencyTag)
+		w.putExtension(func(w *binWriter) {
+			w.putBool(s.LatencyPartial)
+			w.putUint32(uint32(len(s.Latency)))
+			for i := range s.Latency {
+				e := &s.Latency[i]
+				w.putScopePath(e.Scope)
+				w.putUint8(e.Level)
+				for _, h := range []*latency.Histogram{&e.SystemWait, &e.SojournWait, &e.QueueWait, &e.Execution} {
+					for _, n := range h.Bins {
+						w.putUint32(n)
+					}
+					w.putUint64(h.Count)
+					w.putUint64(h.SumUS)
+					w.putUint64(h.MaxUS)
+				}
+				w.putInt64(e.OldestEligibleAgeMS)
+			}
+		})
+	}
 	return w.buf, nil
 }
 
 func DecodeQueueTelemetrySnapshotResp(b []byte) (QueueTelemetrySnapshotResp, error) {
+	return decodeQueueTelemetrySnapshotResp(b, false)
+}
+
+func decodeQueueTelemetrySnapshotResp(b []byte, expectLatency bool) (QueueTelemetrySnapshotResp, error) {
 	r := newBinReader(b)
 	var resp QueueTelemetrySnapshotResp
 	var err error
@@ -3343,11 +3394,79 @@ func DecodeQueueTelemetrySnapshotResp(b []byte) (QueueTelemetrySnapshotResp, err
 		if s.FunctionLittlesLaw, err = r.getLittlesLawSlice(); err != nil {
 			return resp, err
 		}
+		ext, present, err := r.queueLatencyExtension()
+		if err != nil {
+			return resp, err
+		}
+		if present {
+			if err := ext.readQueueLatency(s); err != nil {
+				return resp, err
+			}
+		} else if expectLatency {
+			s.LatencyPartial = true
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
+}
+
+func (r *binReader) queueLatencyExtension() (binReader, bool, error) {
+	if r.remaining() == 0 || r.b[r.off] != queueLatencyTag {
+		return binReader{}, false, nil
+	}
+	r.off++
+	if r.remaining() == 0 {
+		return binReader{}, false, fmt.Errorf("%w: truncated queue latency extension", ErrInvalidMessage)
+	}
+	return r.readExtension()
+}
+
+func (r *binReader) readQueueLatency(s *stqueue.TopKSnapshot) error {
+	var err error
+	if s.LatencyPartial, err = r.getBool(); err != nil {
+		return err
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return err
+	}
+	if uint64(n) > uint64(min(r.remaining(), MaxQueueBulkResponseBytes)/queueScopeLatencyWireSize) {
+		return fmt.Errorf("%w: implausible queue latency scope count %d", ErrInvalidMessage, n)
+	}
+	if n > 0 {
+		s.Latency = make([]stqueue.ScopeLatency, n)
+	}
+	for i := range s.Latency {
+		e := &s.Latency[i]
+		if e.Scope, err = r.getScopePath(); err != nil {
+			return err
+		}
+		if e.Level, err = r.getUint8(); err != nil {
+			return err
+		}
+		for _, h := range []*latency.Histogram{&e.SystemWait, &e.SojournWait, &e.QueueWait, &e.Execution} {
+			for j := range h.Bins {
+				if h.Bins[j], err = r.getUint32(); err != nil {
+					return err
+				}
+			}
+			if h.Count, err = r.getUint64(); err != nil {
+				return err
+			}
+			if h.SumUS, err = r.getUint64(); err != nil {
+				return err
+			}
+			if h.MaxUS, err = r.getUint64(); err != nil {
+				return err
+			}
+		}
+		if e.OldestEligibleAgeMS, err = r.getInt64(); err != nil {
+			return err
+		}
+	}
+	return r.checkDone()
 }
 
 // --- QueueClientDeathStats ---

@@ -719,6 +719,7 @@ func defaultLogger(l *slog.Logger) *slog.Logger {
 // renews monotonic leases with the Coordinator, and serves replication, client,
 // coordinator, and admin RPCs.
 type Node struct {
+	watches        atomic.Pointer[latencyWatches]
 	cfg            NodeConfig
 	clock          sys.Clock
 	logger         *slog.Logger
@@ -1001,8 +1002,7 @@ func (n *Node) Addr() string { return n.cfg.Addr }
 // Transport returns the node's configured RPC transport.
 func (n *Node) Transport() RPCTransport { return n.transport }
 
-// SetAdminDebugHandler registers (or clears when fn is nil) the handler for
-// read-only Admin Debug RPCs (MsgAdminStatus..MsgAdminDebugTenant).
+// SetAdminDebugHandler connects the node to the admin RPC server.
 func (n *Node) SetAdminDebugHandler(fn Handler) {
 	if fn == nil {
 		n.adminDebugHandler.Store(nil)
@@ -4316,6 +4316,8 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 }
 
 type clientRPCOutcome struct {
+	durationUS    uint64
+	attribution   Attribution
 	ms            *mountedShard
 	shardKind     ShardKind
 	wireErr       error
@@ -4334,15 +4336,38 @@ type clientRPCOutcome struct {
 	hasQueueGroup bool
 }
 
+func runOutcome(h ClientHeader, id ulid.ULID, writePayload []byte) clientRPCOutcome {
+	out := clientRPCOutcome{
+		attribution: h.Attribution,
+		shardKind:   ShardKindRun,
+		namespace:   "run",
+		runID:       id,
+		hasRunID:    true,
+	}
+	if writePayload != nil {
+		out.writeBytes = int64(len(writePayload) - h.Attribution.wireSize())
+	}
+	return out
+}
+
 func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, status rpcStatus, isError bool) {
 	if out.ms == nil || out.ms.topk == nil {
 		return
 	}
-	weight, ok := out.ms.topk.ShouldSample(isError)
-	if !ok {
+	weight, sampled := out.ms.topk.ShouldSample(isError)
+	if watch := n.matchWatch(out); watch != nil {
+		out.ms.topk.RecordWatched(n.clock.Now(), topk.Event{
+			WatchID: watch.ID, Tenant: watch.Tenant, FunctionID: watch.FunctionID, AppID: watch.AppID,
+			DurationUS: out.durationUS, ShardKind: shardKindNames[kindIdx], Op: opNames[op], IsError: isError,
+		})
+	}
+	if !sampled {
 		return
 	}
 	tenant := out.tenant
+	if account := attributionID(out.attribution.AccountID); account != "" {
+		tenant = account
+	}
 	namespace := out.namespace
 	key := out.key
 	if out.hasKVKey {
@@ -4373,7 +4398,10 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 	if isError {
 		errReason = statusNames[status]
 	}
-	out.ms.topk.RecordSampled(n.clock.Now(), topk.Event{
+	ev := topk.Event{
+		DurationUS: out.durationUS,
+		FunctionID: attributionID(out.attribution.FunctionID),
+		AppID:      attributionID(out.attribution.AppID),
 		Tenant:     tenant,
 		Namespace:  namespace,
 		Key:        key,
@@ -4384,7 +4412,8 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 		ErrReason:  errReason,
 		ReadBytes:  out.readBytes,
 		WriteBytes: out.writeBytes,
-	}, weight)
+	}
+	out.ms.topk.RecordSampled(n.clock.Now(), ev, weight)
 }
 
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -4406,6 +4435,7 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 		kindIdx = shardKindIndex(out.shardKind)
 	}
 	status, _ := n.metrics.recordClientRPC(op, kindIdx, effErr, durUS, out.readBytes, out.writeBytes)
+	out.durationUS = uint64(durUS)
 	n.recordTopKOutcome(&out, op, kindIdx, status, effErr != nil)
 	return respID, respBytes, encErr
 }
@@ -4418,17 +4448,9 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
 		}
-		var tenant string
+		out := runOutcome(req.Header, req.Req.ID, payload)
 		if req.Req.Keys.GlobalKey != nil {
-			tenant = req.Req.Keys.GlobalKey.Namespace
-		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			tenant:     tenant,
-			namespace:  "run",
-			runID:      req.Req.ID,
-			hasRunID:   true,
+			out.tenant = req.Req.Keys.GlobalKey.Namespace
 		}
 		ms, tbl, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -4479,12 +4501,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind: ShardKindRun,
-			namespace: "run",
-			runID:     req.ID,
-			hasRunID:  true,
-		}
+		out := runOutcome(req.Header, req.ID, nil)
 		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
@@ -4508,12 +4525,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind: ShardKindRun,
-			namespace: "run",
-			runID:     req.ID,
-			hasRunID:  true,
-		}
+		out := runOutcome(req.Header, req.ID, nil)
 		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
@@ -4541,12 +4553,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind: ShardKindRun,
-			namespace: "run",
-			runID:     req.ID,
-			hasRunID:  true,
-		}
+		out := runOutcome(req.Header, req.ID, nil)
 		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
@@ -4570,12 +4577,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeLoadSectionsResp(0, record.RecordSections{}, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind: ShardKindRun,
-			namespace: "run",
-			runID:     req.ID,
-			hasRunID:  true,
-		}
+		out := runOutcome(req.Header, req.ID, nil)
 		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
@@ -4599,13 +4601,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.Req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.Req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4622,13 +4618,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4644,13 +4634,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4666,13 +4650,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4688,13 +4666,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4710,13 +4682,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			namespace:  "run",
-			runID:      req.Req.ID,
-			hasRunID:   true,
-		}
+		out := runOutcome(req.Header, req.Req.ID, payload)
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
@@ -4733,17 +4699,9 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		if err != nil {
 			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		var tenant string
+		out := runOutcome(req.Header, req.Req.ID, payload)
 		if req.Req.Keys.GlobalKey != nil {
-			tenant = req.Req.Keys.GlobalKey.Namespace
-		}
-		out := clientRPCOutcome{
-			shardKind:  ShardKindRun,
-			writeBytes: int64(len(payload)),
-			tenant:     tenant,
-			namespace:  "run",
-			runID:      req.Req.ID,
-			hasRunID:   true,
+			out.tenant = req.Req.Keys.GlobalKey.Namespace
 		}
 		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
@@ -4772,11 +4730,12 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindIdem, wireErr: err}, nil
 		}
 		out := clientRPCOutcome{
-			shardKind:  ShardKindIdem,
-			writeBytes: int64(len(payload)),
-			tenant:     req.AccountID,
-			namespace:  "idem",
-			key:        req.IdemKey,
+			attribution: req.Header.Attribution,
+			shardKind:   ShardKindIdem,
+			writeBytes:  int64(len(payload) - req.Header.Attribution.wireSize()),
+			tenant:      req.AccountID,
+			namespace:   "idem",
+			key:         req.IdemKey,
 		}
 		ms, tbl, _, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
 		out.ms = ms
@@ -4823,13 +4782,7 @@ func (n *Node) dispatchSubRecordOp(ctx context.Context, msgID uint8, payload []b
 	if err != nil {
 		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
-	out := clientRPCOutcome{
-		shardKind:  ShardKindRun,
-		writeBytes: int64(len(payload)),
-		namespace:  "run",
-		runID:      req.ID,
-		hasRunID:   true,
-	}
+	out := runOutcome(req.Header, req.ID, payload)
 	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
 	if err != nil {
@@ -4858,13 +4811,7 @@ func (n *Node) dispatchMailboxOp(ctx context.Context, msgID uint8, payload []byt
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err)})
 		return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
 	}
-	out := clientRPCOutcome{
-		shardKind:  ShardKindRun,
-		writeBytes: int64(len(payload)),
-		namespace:  "run",
-		runID:      req.ID,
-		hasRunID:   true,
-	}
+	out := runOutcome(req.Header, req.ID, payload)
 	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
 	if err != nil {
@@ -4905,13 +4852,7 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 	if err != nil {
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
-	out := clientRPCOutcome{
-		shardKind:  ShardKindRun,
-		writeBytes: int64(len(payload)),
-		namespace:  "run",
-		runID:      req.RouteID,
-		hasRunID:   true,
-	}
+	out := runOutcome(req.Header, req.RouteID, payload)
 	// every node answers the reserved renew sub-op with an error, so the
 	// request never changes a claim and is not sent to another node.
 	if req.SubOp == FinalizationClaimRenew {
@@ -4951,10 +4892,11 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 
 func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, clientRPCOutcome, error) {
 	out := clientRPCOutcome{
-		shardKind: ShardKindIdem,
-		tenant:    req.Namespace,
-		namespace: "idem",
-		key:       req.Key,
+		attribution: req.Header.Attribution,
+		shardKind:   ShardKindIdem,
+		tenant:      req.Namespace,
+		namespace:   "idem",
+		key:         req.Key,
 	}
 	ms, _, termBefore, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
 	out.ms = ms
@@ -5825,7 +5767,7 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 
 	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
 		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
-		MsgAdminDebugTopK, MsgAdminDebugTenant:
+		MsgAdminDebugTopK, MsgAdminDebugTenant, MsgAdminWatchLatency:
 		if h := n.adminDebugHandler.Load(); h != nil && *h != nil {
 			return (*h)(ctx, msgID, payload)
 		}

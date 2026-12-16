@@ -2526,7 +2526,7 @@ func (c *Client) QueueTelemetrySnapshot(ctx context.Context, nowMS int64, opts s
 			true,
 			func(b []byte) (error, error) {
 				var decErr error
-				resp, decErr = DecodeQueueTelemetrySnapshotResp(b)
+				resp, decErr = decodeQueueTelemetrySnapshotResp(b, opts.IncludeLatency)
 				if decErr != nil {
 					return nil, decErr
 				}

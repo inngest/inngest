@@ -106,12 +106,17 @@ type ReadyResponse struct {
 // payload histograms. When ShardID <= 0 (including omitted 0 or -1), all open
 // primary shards are sampled.
 type TopKRequest struct {
-	TopN          int    `json:"top_n,omitempty"`
-	ShardID       int    `json:"shard_id,omitempty"`
-	Tenant        string `json:"tenant,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	SingleNode    bool   `json:"single_node,omitempty"`
-	PrimariesOnly bool   `json:"primaries_only,omitempty"`
+	LatencyGroup   string `json:"latency_group,omitempty"`
+	IncludeLatency bool   `json:"include_latency,omitempty"`
+	WatchID        string `json:"watch_id,omitempty"`
+	FunctionID     string `json:"function_id,omitempty"`
+	AppID          string `json:"app_id,omitempty"`
+	TopN           int    `json:"top_n,omitempty"`
+	ShardID        int    `json:"shard_id,omitempty"`
+	Tenant         string `json:"tenant,omitempty"`
+	Kind           string `json:"kind,omitempty"`
+	SingleNode     bool   `json:"single_node,omitempty"`
+	PrimariesOnly  bool   `json:"primaries_only,omitempty"`
 }
 
 // TopKResponse is the JSON payload returned by MsgAdminDebugTopK.
@@ -126,12 +131,16 @@ type TopKResponse struct {
 // When ShardID <= 0 (including omitted 0 or -1), all open primary shards are
 // sampled.
 type TenantRequest struct {
-	Tenant        string `json:"tenant"`
-	TopN          int    `json:"top_n,omitempty"`
-	ShardID       int    `json:"shard_id,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	SingleNode    bool   `json:"single_node,omitempty"`
-	PrimariesOnly bool   `json:"primaries_only,omitempty"`
+	IncludeLatency bool   `json:"include_latency,omitempty"`
+	WatchID        string `json:"watch_id,omitempty"`
+	FunctionID     string `json:"function_id,omitempty"`
+	AppID          string `json:"app_id,omitempty"`
+	Tenant         string `json:"tenant"`
+	TopN           int    `json:"top_n,omitempty"`
+	ShardID        int    `json:"shard_id,omitempty"`
+	Kind           string `json:"kind,omitempty"`
+	SingleNode     bool   `json:"single_node,omitempty"`
+	PrimariesOnly  bool   `json:"primaries_only,omitempty"`
 }
 
 // TenantSummary aggregates tenant-scoped traffic metrics and hot keys derived
@@ -166,16 +175,16 @@ type TenantSummary struct {
 
 // TenantResponse is the JSON payload returned by MsgAdminDebugTenant.
 type TenantResponse struct {
-	NodeID         string            `json:"node_id"`
-	Tenant         string            `json:"tenant"`
-	ShardsIncluded int               `json:"shards_included"`
-	Snapshot       topk.TopKSnapshot `json:"snapshot"`
-	Summary        TenantSummary     `json:"summary"`
-	Error          string            `json:"error,omitempty"`
+	QueueLatency   *cluster.QueueLatency `json:"queue_latency,omitempty"`
+	NodeID         string                `json:"node_id"`
+	Tenant         string                `json:"tenant"`
+	ShardsIncluded int                   `json:"shards_included"`
+	Snapshot       topk.TopKSnapshot     `json:"snapshot"`
+	Summary        TenantSummary         `json:"summary"`
+	Error          string                `json:"error,omitempty"`
 }
 
-// Server handles read-only Admin Debug RPCs (MsgAdminStatus..MsgAdminDebugTenant)
-// for a single statestore cluster node.
+// Server handles diagnostics for one node.
 type Server struct {
 	node    *cluster.Node
 	coord   *raftcoord.RaftCoordinator
@@ -204,7 +213,7 @@ func (s *Server) Register() {
 	s.node.SetAdminDebugHandler(s.Handle)
 }
 
-// Handle dispatches inbound Admin Debug RPC frames (MsgAdminStatus..MsgAdminDebugTenant).
+// Handle dispatches admin RPCs for this node.
 func (s *Server) Handle(ctx context.Context, msgType uint8, payload []byte) (uint8, []byte, error) {
 	if s == nil || s.node == nil {
 		return msgType, cluster.EncodeErrorResp(cluster.ErrReplicaClosed), nil
@@ -225,6 +234,8 @@ func (s *Server) Handle(ctx context.Context, msgType uint8, payload []byte) (uin
 		return marshalAdminResp(msgType, s.handleDebugReady())
 	case cluster.MsgAdminDebugTopK:
 		return marshalAdminResp(msgType, s.handleDebugTopK(payload))
+	case cluster.MsgAdminWatchLatency:
+		return marshalAdminResp(msgType, s.handleWatchLatency(payload))
 	case cluster.MsgAdminDebugTenant:
 		return marshalAdminResp(msgType, s.handleDebugTenant(payload))
 	default:
@@ -399,14 +410,22 @@ func (s *Server) handleDebugTopK(payload []byte) TopKResponse {
 			Error:  err.Error(),
 		}
 	}
+	if err := topk.ValidateLatencyGroup(req.LatencyGroup, req.WatchID); err != nil {
+		return TopKResponse{NodeID: s.node.ID(), Error: err.Error()}
+	}
 	shardArg := -1
 	if req.ShardID > 0 {
 		shardArg = req.ShardID
 	}
 	opts := topk.TopKOptions{
-		TopN:      req.TopN,
-		Tenant:    req.Tenant,
-		ShardKind: req.Kind,
+		IncludeLatency: req.IncludeLatency || req.WatchID != "" || req.LatencyGroup != "",
+		LatencyGroup:   req.LatencyGroup,
+		WatchID:        req.WatchID,
+		FunctionID:     req.FunctionID,
+		AppID:          req.AppID,
+		TopN:           req.TopN,
+		Tenant:         req.Tenant,
+		ShardKind:      req.Kind,
 	}
 	snap, count, err := s.node.TopKWithMode(opts, shardArg, req.PrimariesOnly)
 	if err != nil {
@@ -449,9 +468,12 @@ func (s *Server) handleDebugTenant(payload []byte) TenantResponse {
 		shardArg = req.ShardID
 	}
 	opts := topk.TopKOptions{
-		TopN:      req.TopN,
-		Tenant:    tenant,
-		ShardKind: req.Kind,
+		IncludeLatency: req.IncludeLatency || req.WatchID != "", WatchID: req.WatchID,
+		FunctionID: req.FunctionID,
+		AppID:      req.AppID,
+		TopN:       req.TopN,
+		Tenant:     tenant,
+		ShardKind:  req.Kind,
 	}
 	snap, count, err := s.node.TopKWithMode(opts, shardArg, req.PrimariesOnly)
 	if err != nil {
@@ -467,6 +489,7 @@ func (s *Server) handleDebugTenant(payload []byte) TenantResponse {
 		ShardsIncluded: count,
 		Snapshot:       snap,
 		Summary:        BuildTenantSummary(tenant, snap),
+		QueueLatency:   s.node.TenantQueueLatency(opts, shardArg),
 	}
 }
 

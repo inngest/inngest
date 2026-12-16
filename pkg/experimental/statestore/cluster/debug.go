@@ -7,6 +7,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -109,6 +110,9 @@ type ShardDebug struct {
 	DurableLSN                  uint64              `json:"durable_lsn"`
 	CommittedLSN                uint64              `json:"committed_lsn"`
 	AppliedLSN                  uint64              `json:"applied_lsn"`
+	CheckpointLSN               uint64              `json:"checkpoint_lsn"`
+	MinActivePinLSN             uint64              `json:"min_active_pin_lsn,omitempty"`
+	WALRegistered               bool                `json:"wal_registered"`
 	ApplyLagLSN                 uint64              `json:"apply_lag_lsn"`
 	NeedsCatchup                bool                `json:"needs_catchup,omitempty"`
 	ApplyDiverged               bool                `json:"apply_diverged,omitempty"`
@@ -397,6 +401,13 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		Role:            "follower",
 		CatchupAttempts: ms.catchupAttempts.Load(),
 	}
+	if store, ok := ms.mountedStore().(interface{ Runtime() *shard.Runtime }); ok {
+		if rt := store.Runtime(); rt != nil {
+			sd.CheckpointLSN = rt.CheckpointLSN()
+			sd.MinActivePinLSN = rt.MinActivePinLSN()
+			sd.WALRegistered = rt.WALRegistered()
+		}
+	}
 	if ms.catchupWarn != nil {
 		sd.CatchupConsecutiveErrs, sd.LastCatchupErr, sd.LastCatchupErrAt = ms.catchupWarn.Snapshot()
 	}
@@ -590,7 +601,7 @@ func (n *Node) TopKWithMode(opts topk.TopKOptions, shardID int, primariesOnly bo
 			return topk.TopKSnapshot{}, 0, fmt.Errorf("%w: shard %d not mounted on node %s", ErrShardNotFound, shardID, n.cfg.NodeID)
 		}
 		if ms.topk == nil {
-			return topk.TopKSnapshot{}, 1, nil
+			return topk.TopKSnapshot{LatencySupported: opts.IncludeLatency, LatencyPartial: opts.IncludeLatency}, 1, nil
 		}
 		return ms.topk.Snapshot(now, opts), 1, nil
 	}
@@ -606,7 +617,7 @@ func (n *Node) TopKWithMode(opts topk.TopKOptions, shardID int, primariesOnly bo
 	n.mu.RUnlock()
 
 	if len(replicas) == 0 {
-		return topk.TopKSnapshot{}, 0, nil
+		return topk.TopKSnapshot{LatencySupported: opts.IncludeLatency}, 0, nil
 	}
 
 	var openPrimaries []*mountedShard
@@ -618,7 +629,7 @@ func (n *Node) TopKWithMode(opts topk.TopKOptions, shardID int, primariesOnly bo
 	selected := openPrimaries
 	if len(selected) == 0 {
 		if primariesOnly {
-			return topk.TopKSnapshot{}, 0, nil
+			return topk.TopKSnapshot{LatencySupported: opts.IncludeLatency}, 0, nil
 		}
 		selected = replicas
 	}

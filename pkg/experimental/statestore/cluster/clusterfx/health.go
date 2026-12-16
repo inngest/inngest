@@ -142,11 +142,12 @@ type DebugTenantSummary struct {
 
 // DebugTenantResponse is the JSON payload served by GET /debug/tenant.
 type DebugTenantResponse struct {
-	NodeID         string             `json:"node_id"`
-	Tenant         string             `json:"tenant"`
-	ShardsIncluded int                `json:"shards_included"`
-	Summary        DebugTenantSummary `json:"summary"`
-	Snapshot       topk.TopKSnapshot  `json:"snapshot"`
+	QueueLatency   *cluster.QueueLatency `json:"queue_latency,omitempty"`
+	NodeID         string                `json:"node_id"`
+	Tenant         string                `json:"tenant"`
+	ShardsIncluded int                   `json:"shards_included"`
+	Summary        DebugTenantSummary    `json:"summary"`
+	Snapshot       topk.TopKSnapshot     `json:"snapshot"`
 }
 
 type debugErrorResponse struct {
@@ -652,6 +653,7 @@ func (s *Store) handleDebugTenant(w http.ResponseWriter, r *http.Request) {
 		Tenant:         opts.Tenant,
 		ShardsIncluded: shardsIncluded,
 		Summary:        summarizeTenantSnapshot(opts.Tenant, snap),
+		QueueLatency:   node.TenantQueueLatency(opts, shardID),
 		Snapshot:       snap,
 	})
 }
@@ -693,6 +695,17 @@ func parseTopKQuery(r *http.Request, requireTenant bool) (topk.TopKOptions, int,
 		shardID = v
 	}
 
+	opts.WatchID = strings.TrimSpace(q.Get("watch_id"))
+	opts.LatencyGroup = strings.TrimSpace(q.Get("group_by"))
+	if requireTenant && opts.LatencyGroup != "" {
+		return topk.TopKOptions{}, -1, errors.New("group_by requires /debug/topk")
+	}
+	if err := topk.ValidateLatencyGroup(opts.LatencyGroup, opts.WatchID); err != nil {
+		return topk.TopKOptions{}, -1, err
+	}
+	opts.IncludeLatency = opts.WatchID != "" || opts.LatencyGroup != "" || parseBoolQuery(q.Get("latency"))
+	opts.FunctionID = strings.TrimSpace(q.Get("function_id"))
+	opts.AppID = strings.TrimSpace(q.Get("app_id"))
 	opts.Tenant = strings.TrimSpace(q.Get("tenant"))
 	if requireTenant && opts.Tenant == "" {
 		return topk.TopKOptions{}, -1, errors.New("missing required query parameter: tenant")

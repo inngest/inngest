@@ -426,6 +426,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 	attemptTimeoutFn func() time.Duration,
 	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
 ) ([]byte, error) {
+	attribution := attributionFromContext(ctx)
 	backoff := c.retryBackoff
 	var (
 		hintAddr string
@@ -493,6 +494,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		}
 
 		hdr := ClientHeader{
+			Attribution:  attribution,
 			ShardID:      shard.ShardID,
 			Epoch:        shard.Epoch,
 			TableVersion: tbl.Version,

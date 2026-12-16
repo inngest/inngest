@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -243,6 +245,21 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 	require.Equal(t, 5, topkAll.ShardsIncluded)
 	require.GreaterOrEqual(t, topkAll.Snapshot.TotalOps, int64(10))
 
+	ids := cluster.Attribution{AccountID: uuid.New(), FunctionID: uuid.New(), AppID: uuid.New()}
+	_, err = client.RecordExists(cluster.WithAttribution(ctx, ids), ulid.Make())
+	require.NoError(t, err)
+	code, runs := fetchDebugJSON[DebugTopKResponse](t, baseURL, "/debug/topk?kind=run&function_id="+ids.FunctionID.String()+"&app_id="+uuid.NewString())
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, runs.Snapshot.TopFunctionsByOps, 1)
+	require.Equal(t, ids.FunctionID.String(), runs.Snapshot.TopFunctionsByOps[0].FunctionID)
+	require.Empty(t, runs.Snapshot.TopAppsByOps)
+	code, account := fetchDebugJSON[DebugTenantResponse](t, baseURL, "/debug/tenant?kind=run&tenant="+ids.AccountID.String()+"&function_id="+uuid.NewString())
+	require.Equal(t, http.StatusOK, code)
+	require.Empty(t, account.Snapshot.TopFunctionsByOps)
+	require.Len(t, account.Snapshot.TopAppsByOps, 1)
+	require.Equal(t, ids.AppID.String(), account.Snapshot.TopAppsByOps[0].AppID)
+	require.Equal(t, int64(1), account.Summary.Ops)
+
 	code, topkKV := fetchDebugJSON[DebugTopKResponse](t, baseURL, "/debug/topk?kind=kv&top=5")
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, 2, topkKV.ShardsIncluded)
@@ -294,6 +311,16 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 	require.Equal(t, tenantA, tenantResp.Summary.HotKeys[0].Tenant)
 	require.Len(t, tenantResp.Snapshot.TopTenantsByOps, 1)
 	require.NotEqual(t, tenantB, tenantResp.Snapshot.TopTenantsByOps[0].Tenant)
+	require.Empty(t, tenantResp.Snapshot.Latency)
+	code, timed := fetchDebugJSON[DebugTenantResponse](t, baseURL, "/debug/tenant?latency=true&tenant="+url.QueryEscape(tenantA)+"&kind=kv")
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, timed.Snapshot.Latency, 2)
+	var samples uint64
+	for _, e := range timed.Snapshot.Latency {
+		require.Equal(t, tenantA, e.Tenant)
+		samples += e.Histogram.Count
+	}
+	require.EqualValues(t, 9, samples)
 
 	for _, badTenant := range []string{
 		"/debug/tenant",

@@ -26,9 +26,10 @@ import (
 
 // InspectOptions configures Shard.Inspect.
 type InspectOptions struct {
-	TopN          int
-	FilterAccount *uuid.UUID
-	GroupScope    *uuid.UUID
+	TopN           int
+	IncludeLatency bool
+	FilterAccount  *uuid.UUID
+	GroupScope     *uuid.UUID
 }
 
 // InspectSnapshot aggregates first-class statestore queue observability for
@@ -669,7 +670,7 @@ func (s *Shard) Inspect(ctx context.Context, opts InspectOptions) (InspectSnapsh
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	topOpts := stqueue.TopKOptions{TopN: opts.TopN}
+	topOpts := stqueue.TopKOptions{TopN: opts.TopN, IncludeLatency: opts.IncludeLatency}
 	if opts.FilterAccount != nil {
 		a := [16]byte(*opts.FilterAccount)
 		topOpts.FilterAccount = &a
