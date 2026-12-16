@@ -1559,7 +1559,7 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			require.Equal(t, "Completed", res.Rows[0][1])
 
 			// Verify chquery.GetTraceRuns filtering on Running/Scheduled returns 0 (never the zombie).
-			qm := chquery.Wrap(nil, h.Read)
+			qm := chquery.Wrap(nil, h.Read, zAcct, zEnv)
 			gotActive, err := qm.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
 				Filter: cqrs.GetTraceRunFilter{
 					AccountID:   zAcct,

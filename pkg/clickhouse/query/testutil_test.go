@@ -67,10 +67,10 @@ func requireClickHouse(t *testing.T) *chdriver.Handle {
 	return sharedCHHandle
 }
 
-func newTestManager(t *testing.T, underlying cqrs.Manager) (*Manager, *chtracing.ClickHouseInserter) {
+func newTestManager(t *testing.T, underlying cqrs.Manager, accountID, envID uuid.UUID) (*Manager, *chtracing.ClickHouseInserter) {
 	t.Helper()
 	h := requireClickHouse(t)
-	m := Wrap(underlying, h.Read).(*Manager)
+	m := Wrap(underlying, h.Read, accountID, envID).(*Manager)
 	ins := chtracing.NewClickHouseInserter(h.Write)
 	return m, ins
 }

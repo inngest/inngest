@@ -33,14 +33,19 @@ const spanSelectCols = `span_id, trace_id, parent_span_id, start_time, end_time,
 // (span_id, normalized_scope, is_user, kind) with argMax(..., (created_at, values))
 // matches metadata_mv's maxMap tie-breaking identically.
 func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.OtelSpan, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+
 	var where []string
 	var args []any
 	if ts := runID.Time(); ts > 0 {
 		where = append(where, "toYearWeek(run_queued_at) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, int64(ts))
 	}
-	where = append(where, "run_id = ?")
-	args = append(args, runID.String())
+	where = append(where, "account_id = ?", "env_id = ?", "run_id = ?")
+	args = append(args, accountID.String(), envID.String(), runID.String())
 
 	spanQuery := fmt.Sprintf(
 		"SELECT %s FROM run_trace_spans WHERE %s ORDER BY start_time ASC",
@@ -74,7 +79,7 @@ func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.O
 		return nil, fmt.Errorf("chquery: no spans found for run %s", runID)
 	}
 
-	if err := m.attachRunMetadata(ctx, runID, byID); err != nil {
+	if err := m.attachRunMetadata(ctx, accountID, envID, runID, byID); err != nil {
 		return nil, err
 	}
 
@@ -106,15 +111,15 @@ func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.O
 // attachRunMetadata folds run_metadata rows for runID by
 // (span_id, normalized_scope, is_user, kind) and attaches each entry to its
 // corresponding span in byID.
-func (m *Manager) attachRunMetadata(ctx context.Context, runID ulid.ULID, byID map[string]*cqrs.OtelSpan) error {
+func (m *Manager) attachRunMetadata(ctx context.Context, accountID, envID uuid.UUID, runID ulid.ULID, byID map[string]*cqrs.OtelSpan) error {
 	var where []string
 	var args []any
 	if ts := runID.Time(); ts > 0 {
 		where = append(where, "toYearWeek(run_queued_at) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, int64(ts))
 	}
-	where = append(where, "run_id = ?")
-	args = append(args, runID.String())
+	where = append(where, "account_id = ?", "env_id = ?", "run_id = ?")
+	args = append(args, accountID.String(), envID.String(), runID.String())
 
 	metaQuery := fmt.Sprintf(`
 SELECT
@@ -231,6 +236,13 @@ func (m *Manager) GetSpanOutput(ctx context.Context, id cqrs.SpanIdentifier) (*c
 	if id.RunID == "" {
 		return nil, fmt.Errorf("run ID is required to retrieve span output")
 	}
+	accountID, envID, ok, err := m.resolveTenant(id.AccountID, id.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return &cqrs.SpanOutput{}, nil
+	}
 
 	ids := []string{id.SpanID}
 	if id.InputSpanID != nil && *id.InputSpanID != "" && *id.InputSpanID != id.SpanID {
@@ -243,16 +255,8 @@ func (m *Manager) GetSpanOutput(ctx context.Context, id cqrs.SpanIdentifier) (*c
 		where = append(where, "toYearWeek(run_queued_at) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, int64(parsed.Time()))
 	}
-	if id.AccountID != uuid.Nil {
-		where = append(where, "account_id = ?")
-		args = append(args, id.AccountID.String())
-	}
-	if id.WorkspaceID != uuid.Nil {
-		where = append(where, "env_id = ?")
-		args = append(args, id.WorkspaceID.String())
-	}
-	where = append(where, "run_id = ?", fmt.Sprintf("span_id IN (%s)", makePlaceholders(len(ids))))
-	args = append(args, id.RunID)
+	where = append(where, "account_id = ?", "env_id = ?", "run_id = ?", fmt.Sprintf("span_id IN (%s)", makePlaceholders(len(ids))))
+	args = append(args, accountID.String(), envID.String(), id.RunID)
 	for _, sid := range ids {
 		args = append(args, sid)
 	}
@@ -307,28 +311,32 @@ WHERE %s
 // run_trace_spans, preferring a finalized executor.step span over
 // discovery / pause_started markers, and attaches any span metadata.
 func (m *Manager) GetStepSpanByStepID(ctx context.Context, runID ulid.ULID, stepID string, accountID, workspaceID uuid.UUID) (*cqrs.OtelSpan, error) {
+	acct, env, ok, err := m.resolveTenant(accountID, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("chquery: step span not found for run %s step %s: %w", runID, stepID, sql.ErrNoRows)
+	}
+
 	var where []string
 	var args []any
 	if ts := runID.Time(); ts > 0 {
 		where = append(where, "toYearWeek(run_queued_at) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, int64(ts))
 	}
-	if accountID != uuid.Nil {
-		where = append(where, "account_id = ?")
-		args = append(args, accountID.String())
-	}
-	if workspaceID != uuid.Nil {
-		where = append(where, "env_id = ?")
-		args = append(args, workspaceID.String())
-	}
 	where = append(
 		where,
+		"account_id = ?",
+		"env_id = ?",
 		"run_id = ?",
 		"name IN (?, ?, ?)",
 		"attributes[?] = ?",
 	)
 	args = append(
 		args,
+		acct.String(),
+		env.String(),
 		runID.String(),
 		meta.SpanNameStep,
 		meta.SpanNameStepDiscovery,
@@ -367,7 +375,7 @@ LIMIT 1`,
 		return nil, fmt.Errorf("chquery: reading step span rows: %w", err)
 	}
 
-	if err := m.attachRunMetadata(ctx, runID, map[string]*cqrs.OtelSpan{span.SpanID: span}); err != nil {
+	if err := m.attachRunMetadata(ctx, acct, env, runID, map[string]*cqrs.OtelSpan{span.SpanID: span}); err != nil {
 		return nil, err
 	}
 	return span, nil

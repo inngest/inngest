@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/tracing/meta"
@@ -28,6 +29,10 @@ import (
 // Child run IDs are resolved in a single batched lookup via event_runs_lookup
 // FINAL using each defer's deterministic defer.event_id.
 func (m *Manager) GetRunDefers(ctx context.Context, runIDs []ulid.ULID) (map[ulid.ULID][]cqrs.RunDefer, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
 	if len(runIDs) == 0 {
 		return map[ulid.ULID][]cqrs.RunDefer{}, nil
 	}
@@ -56,11 +61,13 @@ func (m *Manager) GetRunDefers(ctx context.Context, runIDs []ulid.ULID) (map[uli
 	}
 	where = append(
 		where,
+		"account_id = ?",
+		"env_id = ?",
 		"name = ?",
 		fmt.Sprintf("run_id IN (%s)", makePlaceholders(len(runIDs))),
 		"attributes[?] != ''",
 	)
-	args = append(args, meta.SpanNameDefer)
+	args = append(args, accountID.String(), envID.String(), meta.SpanNameDefer)
 	for _, id := range runIDs {
 		args = append(args, id.String())
 	}
@@ -134,7 +141,7 @@ GROUP BY run_id, attributes[?]`,
 	}
 
 	if len(pending) > 0 {
-		childRunIDs, err := m.resolveDeferChildRunIDs(ctx, seenEventIDs)
+		childRunIDs, err := m.resolveDeferChildRunIDs(ctx, accountID, envID, seenEventIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -154,8 +161,8 @@ GROUP BY run_id, attributes[?]`,
 }
 
 // resolveDeferChildRunIDs resolves every event ID in eventIDs to the child run
-// recorded as triggered by that event via event_runs_lookup FINAL.
-func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, eventIDs map[ulid.ULID]struct{}) (map[ulid.ULID]ulid.ULID, error) {
+// recorded as triggered by that event via event_runs_lookup.
+func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, accountID, envID uuid.UUID, eventIDs map[ulid.ULID]struct{}) (map[ulid.ULID]ulid.ULID, error) {
 	if len(eventIDs) == 0 {
 		return nil, nil
 	}
@@ -171,7 +178,8 @@ func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, eventIDs map[ulid
 		where = append(where, "toYearWeek(event_ts) BETWEEN toYearWeek(fromUnixTimestamp64Milli(?)) AND toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, minMs, maxMs)
 	}
-	where = append(where, fmt.Sprintf("internal_id IN (%s)", makePlaceholders(len(ids))))
+	where = append(where, "account_id = ?", "env_id = ?", fmt.Sprintf("internal_id IN (%s)", makePlaceholders(len(ids))))
+	args = append(args, accountID.String(), envID.String())
 	for _, id := range ids {
 		args = append(args, id.String())
 	}
@@ -213,6 +221,10 @@ func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, eventIDs map[ulid
 // GetRunDeferredFrom returns the parent run(s) that scheduled each of runIDs
 // via defer(), read from each child's executor.run.queued marker span.
 func (m *Manager) GetRunDeferredFrom(ctx context.Context, runIDs []ulid.ULID) (map[ulid.ULID][]cqrs.RunDeferredFrom, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
 	if len(runIDs) == 0 {
 		return map[ulid.ULID][]cqrs.RunDeferredFrom{}, nil
 	}
@@ -225,10 +237,12 @@ func (m *Manager) GetRunDeferredFrom(ctx context.Context, runIDs []ulid.ULID) (m
 	}
 	where = append(
 		where,
+		"account_id = ?",
+		"env_id = ?",
 		"name = ?",
 		fmt.Sprintf("run_id IN (%s)", makePlaceholders(len(runIDs))),
 	)
-	args = append(args, tracingv3.SpanNameRunQueued)
+	args = append(args, accountID.String(), envID.String(), tracingv3.SpanNameRunQueued)
 	for _, id := range runIDs {
 		args = append(args, id.String())
 	}

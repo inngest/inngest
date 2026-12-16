@@ -17,10 +17,9 @@ import (
 )
 
 func TestGetEventsByInternalIDs(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, srcUUID := uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	id1 := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 	id2 := ulid.MustNew(ulid.Timestamp(now.Add(time.Millisecond)), rand.Reader)
@@ -77,13 +76,14 @@ func TestGetEventsByInternalIDs(t *testing.T) {
 }
 
 func TestGetEventsByInternalIDsErrorsOnNonObjectEventData(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
 	id := ulid.MustNew(ulid.Now(), rand.Reader)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	require.NoError(t, ins.InsertEvents(ctx, []tracingv3.Event{{
-		AccountID: uuid.New(), EnvID: uuid.New(), InternalID: id,
+		AccountID: accountID, EnvID: envID, InternalID: id,
 		ReceivedAt: now, Source: "test", EventID: "ext", EventName: "test/bad",
 		EventData: json.RawMessage(`[1,2,3]`), EventTS: now,
 	}}))
@@ -93,10 +93,9 @@ func TestGetEventsByInternalIDsErrorsOnNonObjectEventData(t *testing.T) {
 }
 
 func TestGetEventsFiltersCountAndCursor(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, otherAccount := uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	seed := func(acct uuid.UUID, name string, ts time.Time) ulid.ULID {
@@ -153,10 +152,9 @@ func TestGetEventsFiltersCountAndCursor(t *testing.T) {
 }
 
 func TestEventsCELMissingFields(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	evts := []struct{ id, name, v string }{
 		1: {"", "a", ""},
@@ -217,10 +215,9 @@ func TestEventsCELMissingFields(t *testing.T) {
 }
 
 func TestGetEventsCELMatchesExpressionSemantics(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tag := uuid.NewString()
 	evts := []struct {
@@ -331,10 +328,9 @@ func TestGetEventsCELMatchesExpressionSemantics(t *testing.T) {
 }
 
 func TestGetEventsCELStreamsPastNonMatchingCandidates(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tag := uuid.NewString()
 	const total = 3 * celMinCandidateBatch
@@ -394,11 +390,11 @@ func TestGetEventsCELStreamsPastNonMatchingCandidates(t *testing.T) {
 }
 
 func TestGetEventsByInternalIDsPartitionPruningAndMultiTenant(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	acct1, env1 := uuid.New(), uuid.New()
 	acct2, env2 := uuid.New(), uuid.New()
+	m1, ins := newTestManager(t, nil, acct1, env1)
+	m2, _ := newTestManager(t, nil, acct2, env2)
+	ctx := t.Context()
 
 	// Two events across different weekly partitions (2 weeks apart) and different tenants,
 	// plus a third event whose received_at is shifted 12h earlier than its ULID timestamp
@@ -429,31 +425,38 @@ func TestGetEventsByInternalIDsPartitionPruningAndMultiTenant(t *testing.T) {
 		},
 	}))
 
-	evts, err := m.GetEventsByInternalIDs(ctx, []ulid.ULID{idWeek1, idWeek3, idSkewed, idMissing})
+	// Tenant 1 only sees its own events (never tenant 2's idWeek3).
+	evts1, err := m1.GetEventsByInternalIDs(ctx, []ulid.ULID{idWeek1, idWeek3, idSkewed, idMissing})
 	require.NoError(t, err)
-	require.Len(t, evts, 3)
+	require.Len(t, evts1, 2)
 
 	byID := map[ulid.ULID]*cqrs.Event{}
-	for _, e := range evts {
+	for _, e := range evts1 {
 		byID[e.ID] = e
 	}
 	require.Equal(t, acct1, byID[idWeek1].AccountID)
 	require.Equal(t, "prune/w1", byID[idWeek1].EventName)
-	require.Equal(t, acct2, byID[idWeek3].AccountID)
-	require.Equal(t, "prune/w3", byID[idWeek3].EventName)
 	require.Equal(t, "prune/skew", byID[idSkewed].EventName)
+	require.NotContains(t, byID, idWeek3)
 
-	// Missing-only lookup returns empty slice via events_lookup short-circuit.
-	none, err := m.GetEventsByInternalIDs(ctx, []ulid.ULID{idMissing})
+	// Tenant 2 only sees idWeek3 (never tenant 1's events).
+	evts2, err := m2.GetEventsByInternalIDs(ctx, []ulid.ULID{idWeek1, idWeek3, idSkewed, idMissing})
+	require.NoError(t, err)
+	require.Len(t, evts2, 1)
+	require.Equal(t, acct2, evts2[0].AccountID)
+	require.Equal(t, idWeek3, evts2[0].ID)
+	require.Equal(t, "prune/w3", evts2[0].EventName)
+
+	// Missing-only lookup returns empty slice.
+	none, err := m1.GetEventsByInternalIDs(ctx, []ulid.ULID{idMissing})
 	require.NoError(t, err)
 	require.Empty(t, none)
 }
 
 func TestGetEventsByExpressionsOrderingAndCap(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tag := uuid.NewString()
 
@@ -474,13 +477,19 @@ func TestGetEventsByExpressionsOrderingAndCap(t *testing.T) {
 	require.NoError(t, ins.InsertEvents(ctx, batch))
 
 	orig := maxEventsByExprScan
-	maxEventsByExprScan = 3
 	t.Cleanup(func() { maxEventsByExprScan = orig })
 
+	// Exact boundary (5 <= 5) succeeds in deterministic (received_at DESC, internal_id DESC) order.
+	maxEventsByExprScan = 5
 	got, err := m.GetEventsByExpressions(ctx, []string{fmt.Sprintf(`event.data.tag == %q`, tag)})
 	require.NoError(t, err)
-	require.Len(t, got, 3, "GetEventsByExpressions must respect maxEventsByExprScan cap")
+	require.Len(t, got, 5)
 	require.Equal(t, ids[4], got[0].ID)
 	require.Equal(t, ids[3], got[1].ID)
 	require.Equal(t, ids[2], got[2].ID)
+
+	// Exceeding the scan cap returns ErrCELScanLimitExceeded instead of silently truncating.
+	maxEventsByExprScan = 3
+	_, err = m.GetEventsByExpressions(ctx, []string{fmt.Sprintf(`event.data.tag == %q`, tag)})
+	require.ErrorIs(t, err, ErrCELScanLimitExceeded)
 }

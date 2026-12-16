@@ -250,10 +250,18 @@ func encodeRunsCursor(r *cqrs.TraceRun, orderCol string) (string, error) {
 	return c.Encode()
 }
 
-// GetTraceRun retrieves a single run by ID, checking closed `runs` and
-// in-flight `open_runs FINAL WHERE ended_at IS NULL` with partition pruning
-// derived from the run ULID's timestamp.
+// GetTraceRun retrieves a single run by ID within the manager's bound tenant
+// scope, checking closed `runs` and in-flight `open_runs FINAL WHERE ended_at
+// IS NULL` with partition pruning derived from the run ULID's timestamp.
 func (m *Manager) GetTraceRun(ctx context.Context, id cqrs.TraceRunIdentifier) (*cqrs.TraceRun, error) {
+	accountID, envID, ok, err := m.resolveTenant(id.AccountID, id.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("run not found: %s", id.RunID)
+	}
+
 	closedWhere := []string{}
 	openWhere := []string{}
 	var closedArgs, openArgs []any
@@ -265,23 +273,10 @@ func (m *Manager) GetTraceRun(ctx context.Context, id cqrs.TraceRunIdentifier) (
 		openWhere = append(openWhere, "toYearWeek(queued_at) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		openArgs = append(openArgs, ms)
 	}
-	if id.AccountID != uuid.Nil {
-		closedWhere = append(closedWhere, "account_id = ?")
-		closedArgs = append(closedArgs, id.AccountID.String())
-		openWhere = append(openWhere, "account_id = ?")
-		openArgs = append(openArgs, id.AccountID.String())
-	}
-	if id.WorkspaceID != uuid.Nil {
-		closedWhere = append(closedWhere, "env_id = ?")
-		closedArgs = append(closedArgs, id.WorkspaceID.String())
-		openWhere = append(openWhere, "env_id = ?")
-		openArgs = append(openArgs, id.WorkspaceID.String())
-	}
-
-	closedWhere = append(closedWhere, "run_id = ?")
-	closedArgs = append(closedArgs, id.RunID.String())
-	openWhere = append(openWhere, "run_id = ?", "ended_at IS NULL")
-	openArgs = append(openArgs, id.RunID.String())
+	closedWhere = append(closedWhere, "account_id = ?", "env_id = ?", "run_id = ?")
+	closedArgs = append(closedArgs, accountID.String(), envID.String(), id.RunID.String())
+	openWhere = append(openWhere, "account_id = ?", "env_id = ?", "run_id = ?", "ended_at IS NULL")
+	openArgs = append(openArgs, accountID.String(), envID.String(), id.RunID.String())
 
 	query := fmt.Sprintf(`
 SELECT %s
@@ -326,14 +321,19 @@ LIMIT 1`,
 // by the trigger ULID's timestamp) to resolve run IDs, then loads those runs
 // from runs UNION ALL open_runs FINAL in queued_at ASC order.
 func (m *Manager) GetTraceRunsByTriggerID(ctx context.Context, triggerID ulid.ULID) ([]*cqrs.TraceRun, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+
 	var lookupWhere []string
 	var lookupArgs []any
 	if ts := triggerID.Time(); ts > 0 {
 		lookupWhere = append(lookupWhere, "toYearWeek(event_ts) = toYearWeek(fromUnixTimestamp64Milli(?))")
 		lookupArgs = append(lookupArgs, int64(ts))
 	}
-	lookupWhere = append(lookupWhere, "internal_id = ?")
-	lookupArgs = append(lookupArgs, triggerID.String())
+	lookupWhere = append(lookupWhere, "account_id = ?", "env_id = ?", "internal_id = ?")
+	lookupArgs = append(lookupArgs, accountID.String(), envID.String(), triggerID.String())
 
 	lookupQuery := fmt.Sprintf(
 		"SELECT DISTINCT run_id FROM event_runs_lookup WHERE %s",
@@ -378,8 +378,10 @@ func (m *Manager) GetTraceRunsByTriggerID(ctx context.Context, triggerID ulid.UL
 		}
 	}
 	inClause := fmt.Sprintf("run_id IN (%s)", makePlaceholders(len(runIDStrings)))
-	closedWhere = append(closedWhere, inClause)
-	openWhere = append(openWhere, inClause, "ended_at IS NULL")
+	closedWhere = append(closedWhere, "account_id = ?", "env_id = ?", inClause)
+	closedArgs = append(closedArgs, accountID.String(), envID.String())
+	openWhere = append(openWhere, "account_id = ?", "env_id = ?", inClause, "ended_at IS NULL")
+	openArgs = append(openArgs, accountID.String(), envID.String())
 	for _, rid := range runIDStrings {
 		closedArgs = append(closedArgs, rid)
 		openArgs = append(openArgs, rid)
@@ -538,6 +540,16 @@ func (m *Manager) GetRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs
 // prefilter, so candidates are fetched in keyset-paginated batches and
 // re-checked in Go until opt.Items runs match or candidates run out.
 func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
+	acct, env, ok, err := m.resolveTenant(opt.Filter.AccountID, opt.Filter.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return []*cqrs.TraceRun{}, nil
+	}
+	opt.Filter.AccountID = acct
+	opt.Filter.WorkspaceID = env
+
 	resolvedFilter, noMatch, err := m.resolveAppAndFunctionFilters(ctx, opt.Filter)
 	if err != nil {
 		return nil, err
@@ -583,25 +595,21 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 	var totalScanned uint
 	for {
 		batchLimit := limit
+		var scanCap uint
 		if rq.matcher != nil && maxCELRunsScan > 0 {
 			remaining := uint(maxCELRunsScan) - totalScanned
-			if remaining == 0 {
-				return out, nil
-			}
-			if batchLimit == 0 || batchLimit > remaining {
-				batchLimit = remaining
+			scanCap = remaining
+			if batchLimit == 0 || batchLimit > remaining+1 {
+				batchLimit = remaining + 1
 			}
 		}
-		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderCol, orderDir, seekWhere, seekArgs, batchLimit, &out)
+		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderCol, orderDir, seekWhere, seekArgs, batchLimit, scanCap, &out)
 		if err != nil {
 			return nil, err
 		}
 		totalScanned += scanned
 		full := opt.Items > 0 && uint(len(out)) >= opt.Items
 		if full || rq.matcher == nil || batchLimit == 0 || scanned < batchLimit {
-			return out, nil
-		}
-		if maxCELRunsScan > 0 && totalScanned >= uint(maxCELRunsScan) {
 			return out, nil
 		}
 		seekWhere, seekArgs = runsSeek(orderCol, orderDir, runOrderTime(last, orderCol), last.RunID)
@@ -615,6 +623,7 @@ func (m *Manager) getTraceRunsBatch(
 	orderCol, orderDir, seekWhere string,
 	seekArgs []any,
 	limit uint,
+	scanCap uint,
 	out *[]*cqrs.TraceRun,
 ) (uint, *cqrs.TraceRun, error) {
 	needInputs := rq.matcher != nil && len(rq.matcher.eventEvals) > 0
@@ -736,6 +745,9 @@ ORDER BY %s %s, run_id ASC`,
 				return 0, nil, fmt.Errorf("chquery: scanning trace run row: %w", err)
 			}
 			scanned++
+			if scanCap > 0 && scanned > scanCap {
+				return 0, nil, fmt.Errorf("%w: scanned more than %d candidate runs; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELRunsScan)
+			}
 			last = trun
 			ok, err := rq.matcher.match(ctx, inputs, runOut)
 			if err != nil {
@@ -774,6 +786,16 @@ type runOutput struct {
 }
 
 func (m *Manager) GetTraceRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt) (int, error) {
+	acct, env, ok, err := m.resolveTenant(opt.Filter.AccountID, opt.Filter.WorkspaceID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	opt.Filter.AccountID = acct
+	opt.Filter.WorkspaceID = env
+
 	resolvedFilter, noMatch, err := m.resolveAppAndFunctionFilters(ctx, opt.Filter)
 	if err != nil {
 		return 0, err
@@ -887,8 +909,7 @@ FROM (
   ORDER BY _src ASC, isNull(ended_at) ASC, _ingested_at DESC
   LIMIT 1 BY run_id
 )%s
-ORDER BY queued_at DESC, run_id ASC
-LIMIT ?`,
+ORDER BY queued_at DESC, run_id ASC`,
 			outerCols, outerCols,
 			closedCols, rq.closedWhere,
 			openCols, rq.openWhere,
@@ -909,14 +930,16 @@ FROM (
   ORDER BY isNull(ended_at) ASC, _ingested_at DESC
   LIMIT 1 BY run_id
 )
-ORDER BY queued_at DESC, run_id ASC
-LIMIT ?`,
+ORDER BY queued_at DESC, run_id ASC`,
 			outerCols, outerCols,
 			closedCols, rq.closedWhere,
 		)
 		args = append([]any{}, rq.closedArgs...)
 	}
-	args = append(args, int64(maxCELCountScan))
+	if maxCELCountScan > 0 {
+		query += "\nLIMIT ?"
+		args = append(args, int64(maxCELCountScan+1))
+	}
 
 	rows, err := m.conn.Query(ctx, query, args...)
 	if err != nil {
@@ -925,7 +948,12 @@ LIMIT ?`,
 	defer rows.Close()
 
 	n := 0
+	scanned := 0
 	for rows.Next() {
+		scanned++
+		if maxCELCountScan > 0 && scanned > maxCELCountScan {
+			return 0, fmt.Errorf("%w: scanned more than %d candidate runs; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELCountScan)
+		}
 		var (
 			inputs     []string
 			outputJSON *string
