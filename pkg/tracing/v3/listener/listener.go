@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
@@ -53,6 +54,12 @@ type listener struct {
 	// tp backs every per-step hook's span creation (l.createSpan) — see
 	// tracing.go. It exports through a SpanExporter wired to sink.
 	tp tracingv3.TracerProvider
+
+	// metaTimeMu guarantees strictly increasing microsecond timestamps across
+	// back-to-back OnMetadataEntry calls (e.g. multi-score batches writing
+	// experiment + score rows within the same millisecond).
+	metaTimeMu        sync.Mutex
+	lastMetaCreatedAt time.Time
 }
 
 // newListenerWithSink returns a listener with no TracerProvider, so hooks
@@ -558,6 +565,8 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 
 	spanID := tracing.SpanContextFromMetadata(entry.Parent).SpanID().String()
 
+	createdAt := l.monotonicMetadataTimestamp(entry.CreatedAt)
+
 	m := tracingv3.RunMetadata{
 		AccountID:    entry.AccountID,
 		EnvID:        entry.EnvID,
@@ -572,7 +581,7 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 		Kind:         entry.Kind.Suffix(),
 		IsUser:       entry.Kind.IsUser(),
 		Values:       json.RawMessage(valuesByt),
-		CreatedAt:    entry.CreatedAt,
+		CreatedAt:    createdAt,
 		StepIndex:    entry.StepIndex,
 		StepAttempt:  entry.StepAttempt,
 	}
@@ -584,6 +593,31 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 	}
 
 	l.sendMetadata(ctx, m)
+}
+
+// monotonicMetadataTimestamp ensures back-to-back OnMetadataEntry calls that
+// land in the same microsecond (or within 1ms behind a bumped cursor) receive
+// strictly increasing microsecond timestamps so ClickHouse DateTime64(6)
+// preserves emission order (e.g. experiment followed by score in one batch).
+// Intentionally backdated timestamps (>1ms earlier) are preserved as-is.
+func (l *listener) monotonicMetadataTimestamp(ts time.Time) time.Time {
+	if ts.IsZero() {
+		return ts
+	}
+	l.metaTimeMu.Lock()
+	defer l.metaTimeMu.Unlock()
+
+	trunc := ts.Truncate(time.Microsecond)
+	if !l.lastMetaCreatedAt.IsZero() && !trunc.After(l.lastMetaCreatedAt) {
+		if l.lastMetaCreatedAt.Sub(trunc) < time.Millisecond {
+			trunc = l.lastMetaCreatedAt.Add(time.Microsecond)
+			l.lastMetaCreatedAt = trunc
+			return trunc
+		}
+		return ts
+	}
+	l.lastMetaCreatedAt = trunc
+	return ts
 }
 
 // OnDeferAdd writes the run's own executor.defer span. Multiple physical

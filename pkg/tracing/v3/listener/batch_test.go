@@ -400,3 +400,56 @@ func TestBatchingSinkAutoWiresInserterClassifier(t *testing.T) {
 		return len(events) == 1 && events[0].EventName == "auto-retried"
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+type closeCountingInserter struct {
+	memInserter
+	closeCalls atomic.Int64
+	closeErr   error
+}
+
+func (c *closeCountingInserter) Close() error {
+	c.closeCalls.Add(1)
+	return c.closeErr
+}
+
+func TestBatchingSinkCloseIdempotentAndConcurrent(t *testing.T) {
+	wantErr := errors.New("close failed")
+	ins := &closeCountingInserter{closeErr: wantErr}
+	sink := NewBatchingSink(ins, WithBatchInterval(time.Hour))
+
+	const callers = 8
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = sink.Close(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		require.ErrorIs(t, err, wantErr, "caller %d", i)
+	}
+	// A subsequent Close after completion must also be safe and return the same error.
+	require.ErrorIs(t, sink.Close(context.Background()), wantErr)
+	require.Equal(t, int64(1), ins.closeCalls.Load(), "underlying inserter Close must run once")
+}
+
+func TestListenerMonotonicMetadataTimestamp(t *testing.T) {
+	l := &listener{}
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t1 := l.monotonicMetadataTimestamp(base)
+	t2 := l.monotonicMetadataTimestamp(base)
+	t3 := l.monotonicMetadataTimestamp(base.Add(200 * time.Nanosecond))
+	require.True(t, t2.After(t1), "t2=%v should be after t1=%v", t2, t1)
+	require.True(t, t3.After(t2), "t3=%v should be after t2=%v", t3, t2)
+	require.Equal(t, time.Microsecond, t2.Sub(t1))
+	require.Equal(t, time.Microsecond, t3.Sub(t2))
+
+	// Intentionally backdated timestamp (>1ms earlier) is preserved untouched.
+	old := base.Add(-5 * time.Second)
+	require.Equal(t, old, l.monotonicMetadataTimestamp(old))
+}

@@ -64,11 +64,12 @@ type batcherOpts struct {
 // re-logged on every flush.
 type batcher[T any] struct {
 	// name identifies the entity in logs (e.g. "events").
-	name  string
-	flush func(ctx context.Context, items []T) error
-	in    chan T
-	opts  batcherOpts
-	stopc chan struct{}
+	name     string
+	flush    func(ctx context.Context, items []T) error
+	in       chan T
+	opts     batcherOpts
+	stopc    chan struct{}
+	stopOnce sync.Once
 }
 
 func newBatcher[T any](name string, in chan T, flush func(ctx context.Context, items []T) error, opts batcherOpts) *batcher[T] {
@@ -96,7 +97,7 @@ func newBatcher[T any](name string, in chan T, flush func(ctx context.Context, i
 	return &batcher[T]{name: name, flush: flush, in: in, opts: opts, stopc: make(chan struct{})}
 }
 
-func (b *batcher[T]) stop() { close(b.stopc) }
+func (b *batcher[T]) stop() { b.stopOnce.Do(func() { close(b.stopc) }) }
 
 func (b *batcher[T]) isRetryable(err error) bool {
 	if err == nil || b.opts.classifier == nil || b.isDisabled(err) {
