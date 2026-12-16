@@ -43,11 +43,22 @@ type Config struct {
 	MaxConcurrentHandlers      int
 	MaxConcurrentReplHandlers  int
 	MaxConcurrentCoordHandlers int
+	MaxConcurrentWatchHandlers int
 	MaxConcurrentBulkHandlers  int
 	// MaxNodeBulkRecvBytes bounds total in-flight bulk receive memory
 	// (reassembly + pending + active handlers) across all server streams and
 	// peers on this Transport. Zero uses defaultMaxNodeBulkRecvBytes (256 MiB).
 	MaxNodeBulkRecvBytes int64
+	// MinProtocolVersion and MaxProtocolVersion bound the wire protocol version
+	// range advertised and accepted during stream handshakes. Zero defaults to
+	// MinProtocolVersion and MaxProtocolVersion respectively.
+	MinProtocolVersion uint8
+	MaxProtocolVersion uint8
+	// Capabilities is the 64-bit capability bitmask advertised during stream
+	// handshakes. Zero defaults to DefaultCapabilities unless
+	// DisableDefaultCapabilities is true.
+	Capabilities               uint64
+	DisableDefaultCapabilities bool
 }
 
 func (c Config) withDefaults() Config {
@@ -87,11 +98,23 @@ func (c Config) withDefaults() Config {
 	if c.MaxConcurrentCoordHandlers <= 0 {
 		c.MaxConcurrentCoordHandlers = defaultMaxConcurrentCoordHandlers
 	}
+	if c.MaxConcurrentWatchHandlers <= 0 {
+		c.MaxConcurrentWatchHandlers = defaultMaxConcurrentHandlers
+	}
 	if c.MaxConcurrentBulkHandlers <= 0 {
 		c.MaxConcurrentBulkHandlers = min(c.MaxConcurrentHandlers, defaultMaxConcurrentBulkHandlers)
 	}
 	if c.MaxNodeBulkRecvBytes <= 0 {
 		c.MaxNodeBulkRecvBytes = defaultMaxNodeBulkRecvBytes
+	}
+	if c.MinProtocolVersion == 0 {
+		c.MinProtocolVersion = MinProtocolVersion
+	}
+	if c.MaxProtocolVersion == 0 {
+		c.MaxProtocolVersion = max(MaxProtocolVersion, c.MinProtocolVersion)
+	}
+	if c.Capabilities == 0 && !c.DisableDefaultCapabilities {
+		c.Capabilities = DefaultCapabilities
 	}
 	return c
 }
@@ -174,6 +197,7 @@ type Transport struct {
 	controlHandlerSem  chan struct{}
 	replHandlerSem     chan struct{}
 	coordHandlerSem    chan struct{}
+	watches            watchPool
 	bulkHandlerSem     chan struct{}
 	replBulkHandlerSem chan struct{}
 	nodeBulkRecvBudget *nodeBulkRecvBudget
@@ -223,13 +247,28 @@ func New(cfg Config) *Transport {
 		bulkHandlerSem:     make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
 		replBulkHandlerSem: make(chan struct{}, replBulkCap),
 		nodeBulkRecvBudget: newNodeBulkRecvBudget(cfg.MaxNodeBulkRecvBytes),
-		baseCtx:            ctx,
-		baseCancel:         cancel,
-		peers:              make(map[string]*peerPool),
-		preHandshakeConns:  make(map[net.Conn]struct{}),
-		srvStreams:         make(map[*serverStream]struct{}),
+		watches: watchPool{
+			slots: make(chan struct{}, cfg.MaxConcurrentWatchHandlers),
+			pending: pendingBudget{
+				maxCount: cfg.MaxConcurrentWatchHandlers,
+				maxBytes: max(4<<20, 16*cfg.MaxSmallFrameBytes),
+			},
+		},
+		baseCtx:           ctx,
+		baseCancel:        cancel,
+		peers:             make(map[string]*peerPool),
+		preHandshakeConns: make(map[net.Conn]struct{}),
+		srvStreams:        make(map[*serverStream]struct{}),
 	}
 	return t
+}
+
+func (t *Transport) warnLog(msg string, args ...any) {
+	if t.cfg.Logger != nil {
+		t.cfg.Logger.Warn(msg, args...)
+		return
+	}
+	slog.Default().Warn(msg, args...)
 }
 
 // Listen binds a TCP listener on addr, accepts incoming control and bulk
@@ -287,7 +326,7 @@ func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
 			t.stats.acceptErrors.Add(1)
 			t.stats.setLastAcceptErr(err)
 			if allow, suppressed := t.stats.acceptErrLog.allow(tcpWarnLogInterval); allow {
-				slog.Warn("tcp: accept failed", "err", err, "backoff", backoff, "suppressed", suppressed)
+				t.warnLog("tcp: accept failed", "err", err, "backoff", backoff, "suppressed", suppressed)
 			}
 			timer := time.NewTimer(backoff)
 			select {
@@ -353,7 +392,7 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		out = tc
 	}
 
-	lane, err := serverHandshake(out, t.authDigests)
+	lane, hs, err := serverHandshake(out, t.authDigests, t.cfg.MinProtocolVersion, t.cfg.MaxProtocolVersion, t.cfg.Capabilities)
 	if err != nil {
 		if !t.closed.Load() {
 			t.stats.errors.Add(1)
@@ -383,12 +422,14 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 	ss := newServerStream(
 		out,
 		lane,
+		hs,
 		t.cfg,
 		&t.stats,
 		handler,
 		handlerSem,
 		replHandlerSem,
 		t.coordHandlerSem,
+		&t.watches,
 		bulkRecvBudget,
 		t.removeServerStream,
 		&t.wg,
@@ -627,7 +668,7 @@ func (t *Transport) acquireStream(ctx context.Context, addr string, lane uint8, 
 		slot.dialing = attempt
 		slot.mu.Unlock()
 
-		conn, err := t.dialStream(ctx, addr, lane)
+		conn, hs, err := t.dialStream(ctx, addr, lane)
 		leaderCtxErr := ctx.Err() != nil
 
 		if err != nil {
@@ -653,7 +694,7 @@ func (t *Transport) acquireStream(ctx context.Context, addr string, lane uint8, 
 			return nil, ErrClosed
 		}
 
-		cs := newClientStream(conn, lane, t.cfg, &t.stats, &t.wg)
+		cs := newClientStream(conn, lane, hs, t.cfg, &t.stats, &t.wg)
 		slot.stream.Store(cs)
 		attempt.cs = cs
 		slot.dialing = nil
@@ -675,20 +716,20 @@ func dialLaneName(lane uint8) string {
 func (t *Transport) recordDialFailureLog(addr string, lane uint8, err error) {
 	t.stats.setLastDialErr(err)
 	if allow, suppressed := t.stats.dialErrLog.allow(tcpWarnLogInterval); allow {
-		slog.Warn("tcp: outbound dial failed", "addr", addr, "lane", dialLaneName(lane), "err", err, "suppressed", suppressed)
+		t.warnLog("tcp: outbound dial failed", "addr", addr, "lane", dialLaneName(lane), "err", err, "suppressed", suppressed)
 	}
 }
 
-func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (net.Conn, error) {
+func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (net.Conn, HandshakeInfo, error) {
 	if ctx.Err() != nil {
 		t.stats.dials[dialCanceled].Add(1)
-		return nil, ctx.Err()
+		return nil, HandshakeInfo{}, ctx.Err()
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
 		err := fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
 		t.stats.dials[dialFailed].Add(1)
 		t.recordDialFailureLog(addr, lane, err)
-		return nil, err
+		return nil, HandshakeInfo{}, err
 	}
 
 	dialCtx, cancel := context.WithCancel(ctx)
@@ -719,16 +760,16 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 	if err != nil {
 		if t.closed.Load() {
 			t.stats.dials[dialCanceled].Add(1)
-			return nil, ErrClosed
+			return nil, HandshakeInfo{}, ErrClosed
 		}
 		if ctx.Err() != nil {
 			t.stats.dials[dialCanceled].Add(1)
-			return nil, ctx.Err()
+			return nil, HandshakeInfo{}, ctx.Err()
 		}
 		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
 		t.recordDialFailureLog(addr, lane, err)
-		return nil, err
+		return nil, HandshakeInfo{}, err
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
 		err := fmt.Errorf("%w: dial address %q resolved to %s", ErrLoopbackOnly, addr, conn.RemoteAddr())
@@ -736,7 +777,7 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 		t.stats.dials[dialFailed].Add(1)
 		t.stats.errors.Add(1)
 		t.recordDialFailureLog(addr, lane, err)
-		return nil, err
+		return nil, HandshakeInfo{}, err
 	}
 
 	if tc, ok := conn.(*tls.Conn); ok {
@@ -745,41 +786,51 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 		tuneTCPConn(conn, defaultKeepAlivePeriod)
 	}
 
-	if err := clientHandshake(dialCtx, conn, lane, t.cfg.AuthToken, t.cfg.DialTimeout); err != nil {
+	hs, err := clientHandshake(
+		dialCtx,
+		conn,
+		lane,
+		t.cfg.AuthToken,
+		t.cfg.MinProtocolVersion,
+		t.cfg.MaxProtocolVersion,
+		t.cfg.Capabilities,
+		t.cfg.DialTimeout,
+	)
+	if err != nil {
 		_ = conn.Close()
 		if t.closed.Load() {
 			t.stats.dials[dialCanceled].Add(1)
-			return nil, ErrClosed
+			return nil, HandshakeInfo{}, ErrClosed
 		}
 		if ctx.Err() != nil {
 			t.stats.dials[dialCanceled].Add(1)
-			return nil, ctx.Err()
+			return nil, HandshakeInfo{}, ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			if ctxD, ok := ctx.Deadline(); ok {
 				if dialD, dok := dialCtx.Deadline(); dok && !ctxD.After(dialD) {
 					t.stats.dials[dialCanceled].Add(1)
-					return nil, context.DeadlineExceeded
+					return nil, HandshakeInfo{}, context.DeadlineExceeded
 				}
 			}
 		}
 		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
 		t.recordDialFailureLog(addr, lane, err)
-		return nil, err
+		return nil, HandshakeInfo{}, err
 	}
 	if t.closed.Load() {
 		_ = conn.Close()
 		t.stats.dials[dialCanceled].Add(1)
-		return nil, ErrClosed
+		return nil, HandshakeInfo{}, ErrClosed
 	}
 	if ctx.Err() != nil {
 		_ = conn.Close()
 		t.stats.dials[dialCanceled].Add(1)
-		return nil, ctx.Err()
+		return nil, HandshakeInfo{}, ctx.Err()
 	}
 	t.stats.dials[dialOK].Add(1)
-	return conn, nil
+	return conn, hs, nil
 }
 
 // Stats returns a snapshot of transport counters.

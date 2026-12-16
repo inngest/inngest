@@ -706,6 +706,7 @@ func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
 	ss := newServerStream(
 		serverConn,
 		laneBulk,
+		HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities},
 		cfg,
 		&stats,
 		func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -719,6 +720,7 @@ func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
 		},
 		make(chan struct{}, 1),
 		make(chan struct{}, 1),
+		nil,
 		nil,
 		nil,
 		nil,
@@ -1242,6 +1244,7 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 		ss := newServerStream(
 			serverConn,
 			laneControl,
+			HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities},
 			cfg,
 			&stats,
 			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -1254,6 +1257,7 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 			},
 			make(chan struct{}, 1),
 			make(chan struct{}, 1),
+			nil,
 			nil,
 			nil,
 			nil,
@@ -1349,7 +1353,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 			ReadTimeout:  2 * time.Second,
 			WriteTimeout: 2 * time.Second,
 		}).withDefaults()
-		sb := newStreamBase(serverConn, laneBulk, cfg, &stats, true)
+		sb := newStreamBase(serverConn, laneBulk, HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities}, cfg, &stats, true)
 
 		// Build a non-final first chunk frame: [4B totalSize][firstDataLen bytes].
 		chunkBody := make([]byte, chunkHintSize+firstDataLen)
@@ -1425,6 +1429,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 		ss := newServerStream(
 			serverConn,
 			laneBulk,
+			HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities},
 			cfg,
 			&stats,
 			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -1438,6 +1443,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 			},
 			make(chan struct{}, 1),
 			make(chan struct{}, 1),
+			nil,
 			nil,
 			nil,
 			nil,

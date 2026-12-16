@@ -377,7 +377,7 @@ func TestFrameSizeLimits(t *testing.T) {
 		t.Fatalf("raw dial failed: %v", err)
 	}
 	defer func() { _ = rawCtrl.Close() }()
-	if err := clientHandshake(ctx, rawCtrl, laneControl, "", 2*time.Second); err != nil {
+	if _, err := clientHandshake(ctx, rawCtrl, laneControl, "", MinProtocolVersion, MaxProtocolVersion, DefaultCapabilities, 2*time.Second); err != nil {
 		t.Fatalf("raw control handshake failed: %v", err)
 	}
 	var hdr [frameHeaderSize]byte
@@ -398,7 +398,7 @@ func TestFrameSizeLimits(t *testing.T) {
 		t.Fatalf("raw bulk dial failed: %v", err)
 	}
 	defer func() { _ = rawBulk.Close() }()
-	if err := clientHandshake(ctx, rawBulk, laneBulk, "", 2*time.Second); err != nil {
+	if _, err := clientHandshake(ctx, rawBulk, laneBulk, "", MinProtocolVersion, MaxProtocolVersion, DefaultCapabilities, 2*time.Second); err != nil {
 		t.Fatalf("raw bulk handshake failed: %v", err)
 	}
 	encodeFrameHeader(hdr[:], MaxBulkFrameBytes+1, 1, 1, 0)
@@ -417,7 +417,7 @@ func TestFrameSizeLimits(t *testing.T) {
 		t.Fatalf("raw chunk dial failed: %v", err)
 	}
 	defer func() { _ = rawChunk.Close() }()
-	if err := clientHandshake(ctx, rawChunk, laneBulk, "", 2*time.Second); err != nil {
+	if _, err := clientHandshake(ctx, rawChunk, laneBulk, "", MinProtocolVersion, MaxProtocolVersion, DefaultCapabilities, 2*time.Second); err != nil {
 		t.Fatalf("raw chunk handshake failed: %v", err)
 	}
 	chunkFrame := make([]byte, frameHeaderSize+chunkHintSize+8)
@@ -1004,7 +1004,7 @@ func TestChunkReassemblyHardeningAndReadTimeout(t *testing.T) {
 			t.Fatalf("raw dial: %v", err)
 		}
 		t.Cleanup(func() { _ = c.Close() })
-		if err := clientHandshake(ctx, c, laneBulk, "", 2*time.Second); err != nil {
+		if _, err := clientHandshake(ctx, c, laneBulk, "", MinProtocolVersion, MaxProtocolVersion, DefaultCapabilities, 2*time.Second); err != nil {
 			t.Fatalf("raw handshake: %v", err)
 		}
 		return c
@@ -1391,7 +1391,11 @@ func TestAcquireStreamRespectsCallerContextAndHandshakeCancel(t *testing.T) {
 				if _, err := io.ReadFull(c2, hdr[:]); err != nil {
 					return
 				}
-				_, _ = c2.Write([]byte{handshakeAckOK})
+				var reply [handshakeAckReplyLen]byte
+				reply[0] = handshakeAckOK
+				reply[1] = DefaultProtocolVersion
+				binary.BigEndian.PutUint64(reply[2:10], DefaultCapabilities)
+				_, _ = c2.Write(reply[:])
 				// If client keeps the socket after handshake, echo one byte to prove
 				// no late AfterFunc re-armed an expired deadline on c1.
 				var ping [1]byte
@@ -1403,7 +1407,7 @@ func TestAcquireStreamRespectsCallerContextAndHandshakeCancel(t *testing.T) {
 			// Concurrently cancel ctx around the time handshake completes.
 			go cancel()
 
-			err := clientHandshake(ctx, c1, laneControl, "", time.Second)
+			_, err := clientHandshake(ctx, c1, laneControl, "", MinProtocolVersion, MaxProtocolVersion, DefaultCapabilities, time.Second)
 			if err == nil {
 				// Handshake succeeded before cancel was observed; socket deadline
 				// MUST be cleared and stay cleared (never armed by a late AfterFunc).
@@ -2237,4 +2241,452 @@ func TestTCPCancelUnblocksWhenBulkHandlerSemSaturatedWithQueuedRequests(t *testi
 	if got := cancelledQueued.Load(); got != 0 {
 		t.Fatalf("expected 0 cancelled queued handlers to run, got %d", got)
 	}
+}
+
+func TestHandshakeNegotiation(t *testing.T) {
+	const (
+		capA uint64 = 1 << 0
+		capB uint64 = 1 << 1
+		capC uint64 = 1 << 2
+	)
+
+	newTestPair := func(t *testing.T, srvCfg, cliCfg Config, handler Handler) (*Transport, *Transport, string) {
+		t.Helper()
+		srv, addr := startEchoServer(t, srvCfg, handler)
+		cli := New(cliCfg)
+		t.Cleanup(func() { _ = cli.Close() })
+		return srv, cli, addr
+	}
+
+	t.Run("PeerHandshake helper on empty and nil context", func(t *testing.T) {
+		var nilCtx context.Context
+		if info, ok := PeerHandshake(nilCtx); ok || info != (HandshakeInfo{}) {
+			t.Fatalf("PeerHandshake(nil) = (%+v, %v), want (zero, false)", info, ok)
+		}
+		if info, ok := PeerHandshake(context.Background()); ok || info != (HandshakeInfo{}) {
+			t.Fatalf("PeerHandshake(background) = (%+v, %v), want (zero, false)", info, ok)
+		}
+	})
+
+	t.Run("matching versions and capabilities negotiate max version and intersection", func(t *testing.T) {
+		var srvGot atomic.Pointer[HandshakeInfo]
+		_, cli, addr := newTestPair(
+			t,
+			Config{
+				MinProtocolVersion: 1,
+				MaxProtocolVersion: 2,
+				Capabilities:       capA | capB,
+			},
+			Config{
+				MinProtocolVersion: 1,
+				MaxProtocolVersion: 2,
+				Capabilities:       capA | capC,
+			},
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				hs, ok := PeerHandshake(ctx)
+				if !ok {
+					return 0, nil, errors.New("missing PeerHandshake in handler context")
+				}
+				srvGot.Store(&hs)
+				return msgID, payload, nil
+			},
+		)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		respID, resp, err := cli.Call(ctx, addr, 7, []byte("ping"))
+		if err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		if respID != 7 || string(resp) != "ping" {
+			t.Fatalf("unexpected reply: id=%d body=%q", respID, resp)
+		}
+
+		want := HandshakeInfo{Version: 2, Capabilities: capA}
+		if got := srvGot.Load(); got == nil || *got != want {
+			t.Fatalf("server PeerHandshake = %v, want %+v", got, want)
+		}
+
+		cli.peersMu.RLock()
+		pool := cli.peers[addr]
+		cli.peersMu.RUnlock()
+		var cs *clientStream
+		for i := range pool.control {
+			if s := pool.control[i].stream.Load(); s != nil {
+				cs = s
+				break
+			}
+		}
+		if cs == nil {
+			t.Fatal("expected pooled client control stream")
+		}
+		if cs.handshake != want {
+			t.Fatalf("clientStream.handshake = %+v, want %+v", cs.handshake, want)
+		}
+	})
+
+	t.Run("defaults negotiate DefaultProtocolVersion and DefaultCapabilities", func(t *testing.T) {
+		var srvGot atomic.Pointer[HandshakeInfo]
+		_, cli, addr := newTestPair(t, Config{}, Config{}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			hs, ok := PeerHandshake(ctx)
+			if !ok {
+				return 0, nil, errors.New("missing PeerHandshake")
+			}
+			srvGot.Store(&hs)
+			return msgID, payload, nil
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, _, err := cli.Call(ctx, addr, 1, []byte("hi")); err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		want := HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities}
+		if got := srvGot.Load(); got == nil || *got != want {
+			t.Fatalf("server PeerHandshake = %v, want %+v", got, want)
+		}
+	})
+
+	t.Run("overlapping ranges negotiate highest common version and intersected capabilities", func(t *testing.T) {
+		cases := []struct {
+			name                           string
+			srvMin, srvMax                 uint8
+			srvCaps                        uint64
+			cliMin, cliMax                 uint8
+			cliCaps                        uint64
+			wantVersion                    uint8
+			wantCaps                       uint64
+		}{
+			{
+				name:        "client [1,2] vs server [2,3]",
+				srvMin:      2,
+				srvMax:      3,
+				srvCaps:     capA | capB | capC,
+				cliMin:      1,
+				cliMax:      2,
+				cliCaps:     capB | capC,
+				wantVersion: 2,
+				wantCaps:    capB | capC,
+			},
+			{
+				name:        "client [2,3] vs server [1,2]",
+				srvMin:      1,
+				srvMax:      2,
+				srvCaps:     capB,
+				cliMin:      2,
+				cliMax:      3,
+				cliCaps:     capC,
+				wantVersion: 2,
+				wantCaps:    0,
+			},
+			{
+				name:        "client [1,4] vs server [2,3]",
+				srvMin:      2,
+				srvMax:      3,
+				srvCaps:     capA | capC,
+				cliMin:      1,
+				cliMax:      4,
+				cliCaps:     capA | capB,
+				wantVersion: 3,
+				wantCaps:    capA,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var srvGot atomic.Pointer[HandshakeInfo]
+				_, cli, addr := newTestPair(
+					t,
+					Config{
+						MinProtocolVersion: tc.srvMin,
+						MaxProtocolVersion: tc.srvMax,
+						Capabilities:       tc.srvCaps,
+					},
+					Config{
+						MinProtocolVersion: tc.cliMin,
+						MaxProtocolVersion: tc.cliMax,
+						Capabilities:       tc.cliCaps,
+					},
+					func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+						hs, ok := PeerHandshake(ctx)
+						if !ok {
+							return 0, nil, errors.New("missing PeerHandshake")
+						}
+						srvGot.Store(&hs)
+						return msgID, payload, nil
+					},
+				)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if _, _, err := cli.Call(ctx, addr, 1, []byte("ok")); err != nil {
+					t.Fatalf("Call failed: %v", err)
+				}
+				want := HandshakeInfo{Version: tc.wantVersion, Capabilities: tc.wantCaps}
+				if got := srvGot.Load(); got == nil || *got != want {
+					t.Fatalf("server PeerHandshake = %v, want %+v", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("disjoint version ranges fail with ErrBadHandshake", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			srvMin, srvMax uint8
+			cliMin, cliMax uint8
+		}{
+			{name: "client [1,1] vs server [2,2]", srvMin: 2, srvMax: 2, cliMin: 1, cliMax: 1},
+			{name: "client [3,4] vs server [1,2]", srvMin: 1, srvMax: 2, cliMin: 3, cliMax: 4},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, cli, addr := newTestPair(
+					t,
+					Config{MinProtocolVersion: tc.srvMin, MaxProtocolVersion: tc.srvMax},
+					Config{MinProtocolVersion: tc.cliMin, MaxProtocolVersion: tc.cliMax},
+					func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+						return msgID, payload, nil
+					},
+				)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _, err := cli.Call(ctx, addr, 1, []byte("nope"))
+				if !errors.Is(err, ErrBadHandshake) {
+					t.Fatalf("err = %v, want ErrBadHandshake", err)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid range min > max fails with ErrBadHandshake", func(t *testing.T) {
+		// 1. Client advertises min > max over a real Transport connection.
+		_, cli, addr := newTestPair(
+			t,
+			Config{MinProtocolVersion: 1, MaxProtocolVersion: 3},
+			Config{MinProtocolVersion: 3, MaxProtocolVersion: 2},
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				return msgID, payload, nil
+			},
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, _, err := cli.Call(ctx, addr, 1, []byte("bad")); !errors.Is(err, ErrBadHandshake) {
+			t.Fatalf("client min > max: err = %v, want ErrBadHandshake", err)
+		}
+
+		// 2. Direct serverHandshake unit check for min > max and min == 0.
+		for _, bad := range []struct {
+			name               string
+			cliMin, cliMax     uint8
+			srvMin, srvMax     uint8
+		}{
+			{name: "client min > max", cliMin: 3, cliMax: 2, srvMin: 1, srvMax: 3},
+			{name: "client min == 0", cliMin: 0, cliMax: 2, srvMin: 1, srvMax: 3},
+			{name: "server min > max", cliMin: 1, cliMax: 2, srvMin: 3, srvMax: 2},
+		} {
+			t.Run(bad.name, func(t *testing.T) {
+				c1, c2 := net.Pipe()
+				defer func() { _ = c1.Close(); _ = c2.Close() }()
+
+				srvErrCh := make(chan error, 1)
+				go func() {
+					_, _, err := serverHandshake(c2, nil, bad.srvMin, bad.srvMax, DefaultCapabilities)
+					srvErrCh <- err
+				}()
+
+				_, cliErr := clientHandshake(context.Background(), c1, laneControl, "", bad.cliMin, bad.cliMax, DefaultCapabilities, time.Second)
+				srvErr := <-srvErrCh
+				if !errors.Is(cliErr, ErrBadHandshake) {
+					t.Fatalf("clientHandshake err = %v, want ErrBadHandshake", cliErr)
+				}
+				if !errors.Is(srvErr, ErrBadHandshake) {
+					t.Fatalf("serverHandshake err = %v, want ErrBadHandshake", srvErr)
+				}
+			})
+		}
+	})
+
+	t.Run("auth failure returns ErrAuthFailed cleanly", func(t *testing.T) {
+		_, cli, addr := newTestPair(
+			t,
+			Config{
+				AuthToken:          "secret-token",
+				MinProtocolVersion: 1,
+				MaxProtocolVersion: 2,
+				Capabilities:       capA | capB,
+			},
+			Config{
+				AuthToken:          "wrong-token",
+				MinProtocolVersion: 1,
+				MaxProtocolVersion: 2,
+				Capabilities:       capA | capB,
+			},
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				return msgID, payload, nil
+			},
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, err := cli.Call(ctx, addr, 1, []byte("auth"))
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("err = %v, want ErrAuthFailed", err)
+		}
+	})
+
+	t.Run("raw wire layout matches specification", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+
+		const (
+			cliMin  = uint8(1)
+			cliMax  = uint8(3)
+			cliCaps = uint64(0x0102030405060708)
+			srvCaps = uint64(0x0002000400060008)
+			token   = "tok123"
+		)
+
+		done := make(chan struct{})
+		var rawClient []byte
+		var srvErr error
+		go func() {
+			defer close(done)
+			rawClient = make([]byte, handshakeHeaderLen+len(token))
+			if _, srvErr = io.ReadFull(c2, rawClient); srvErr != nil {
+				return
+			}
+			var reply [handshakeAckReplyLen]byte
+			reply[0] = handshakeAckOK
+			reply[1] = 2
+			binary.BigEndian.PutUint64(reply[2:10], cliCaps&srvCaps)
+			_, srvErr = c2.Write(reply[:])
+		}()
+
+		hs, err := clientHandshake(context.Background(), c1, laneBulk, token, cliMin, cliMax, cliCaps, time.Second)
+		<-done
+		if srvErr != nil {
+			t.Fatalf("mock server err: %v", srvErr)
+		}
+		if err != nil {
+			t.Fatalf("clientHandshake err: %v", err)
+		}
+		if string(rawClient[0:6]) != handshakeMagic {
+			t.Fatalf("magic = %q, want %q", rawClient[0:6], handshakeMagic)
+		}
+		if rawClient[6] != cliMin || rawClient[7] != cliMax || rawClient[8] != laneBulk {
+			t.Fatalf("version/lane bytes = [%d, %d, %d], want [%d, %d, %d]", rawClient[6], rawClient[7], rawClient[8], cliMin, cliMax, laneBulk)
+		}
+		if gotCaps := binary.BigEndian.Uint64(rawClient[9:17]); gotCaps != cliCaps {
+			t.Fatalf("client caps = %#x, want %#x", gotCaps, cliCaps)
+		}
+		if gotTokLen := binary.BigEndian.Uint16(rawClient[17:19]); int(gotTokLen) != len(token) {
+			t.Fatalf("tokenLen = %d, want %d", gotTokLen, len(token))
+		}
+		if string(rawClient[19:]) != token {
+			t.Fatalf("token = %q, want %q", rawClient[19:], token)
+		}
+		wantHS := HandshakeInfo{Version: 2, Capabilities: cliCaps & srvCaps}
+		if hs != wantHS {
+			t.Fatalf("HandshakeInfo = %+v, want %+v", hs, wantHS)
+		}
+	})
+
+	t.Run("server echoing unsupported capability bits fails with ErrBadHandshake", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			cliCaps uint64
+			srvEcho uint64
+		}{
+			{
+				name:    "extra capability bit added",
+				cliCaps: capA,
+				srvEcho: capA | capB,
+			},
+			{
+				name:    "non-zero bit when client advertised zero",
+				cliCaps: 0,
+				srvEcho: capA,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c1, c2 := net.Pipe()
+				defer func() { _ = c1.Close(); _ = c2.Close() }()
+
+				done := make(chan struct{})
+				var srvErr error
+				go func() {
+					defer close(done)
+					hdr := make([]byte, handshakeHeaderLen)
+					if _, srvErr = io.ReadFull(c2, hdr); srvErr != nil {
+						return
+					}
+					var reply [handshakeAckReplyLen]byte
+					reply[0] = handshakeAckOK
+					reply[1] = MinProtocolVersion
+					binary.BigEndian.PutUint64(reply[2:10], tc.srvEcho)
+					_, srvErr = c2.Write(reply[:])
+				}()
+
+				_, err := clientHandshake(context.Background(), c1, laneControl, "", MinProtocolVersion, MaxProtocolVersion, tc.cliCaps, time.Second)
+				<-done
+				if srvErr != nil {
+					t.Fatalf("mock server err: %v", srvErr)
+				}
+				if !errors.Is(err, ErrBadHandshake) {
+					t.Fatalf("clientHandshake err = %v, want ErrBadHandshake", err)
+				}
+			})
+		}
+	})
+
+	t.Run("withDefaults clamps MaxProtocolVersion and honors DisableDefaultCapabilities", func(t *testing.T) {
+		clamped := (Config{MinProtocolVersion: 2}).withDefaults()
+		if clamped.MinProtocolVersion != 2 || clamped.MaxProtocolVersion != 2 {
+			t.Fatalf("clamped versions = [%d, %d], want [2, 2]", clamped.MinProtocolVersion, clamped.MaxProtocolVersion)
+		}
+
+		zeroCaps := (Config{DisableDefaultCapabilities: true}).withDefaults()
+		if zeroCaps.Capabilities != 0 {
+			t.Fatalf("Capabilities with DisableDefaultCapabilities = %#x, want 0", zeroCaps.Capabilities)
+		}
+
+		explicitCaps := (Config{Capabilities: capA, DisableDefaultCapabilities: true}).withDefaults()
+		if explicitCaps.Capabilities != capA {
+			t.Fatalf("explicit Capabilities with DisableDefaultCapabilities = %#x, want %#x", explicitCaps.Capabilities, capA)
+		}
+
+		var srvGot atomic.Pointer[HandshakeInfo]
+		_, cli, addr := newTestPair(
+			t,
+			Config{
+				MinProtocolVersion: 2,
+				MaxProtocolVersion: 3,
+				Capabilities:       DefaultCapabilities,
+			},
+			Config{
+				MinProtocolVersion:         2,
+				DisableDefaultCapabilities: true,
+			},
+			func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+				hs, ok := PeerHandshake(ctx)
+				if !ok {
+					return 0, nil, errors.New("missing PeerHandshake")
+				}
+				srvGot.Store(&hs)
+				return msgID, payload, nil
+			},
+		)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, _, err := cli.Call(ctx, addr, 1, []byte("ok")); err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		want := HandshakeInfo{Version: 2, Capabilities: 0}
+		if got := srvGot.Load(); got == nil || *got != want {
+			t.Fatalf("server PeerHandshake = %v, want %+v", got, want)
+		}
+	})
 }

@@ -41,6 +41,25 @@ const (
 	// DefaultBulkStreamsPerNode is the default number of pooled bulk streams
 	// dialed per remote node.
 	DefaultBulkStreamsPerNode = 8
+
+	// MinProtocolVersion is the lowest TCP stream wire protocol version
+	// supported by this build.
+	MinProtocolVersion = uint8(1)
+
+	// MaxProtocolVersion is the highest TCP stream wire protocol version
+	// supported by this build.
+	MaxProtocolVersion = uint8(1)
+
+	// DefaultProtocolVersion is the preferred TCP stream wire protocol version.
+	DefaultProtocolVersion = MaxProtocolVersion
+
+	// CapTrailingBytes advertises support for forward-compatible trailing
+	// fields in wire messages.
+	CapTrailingBytes uint64 = 1 << 0
+
+	// DefaultCapabilities is the default capability bitmask advertised during
+	// stream handshakes.
+	DefaultCapabilities = CapTrailingBytes
 )
 
 const (
@@ -76,12 +95,23 @@ const (
 	flagFinalChunk uint8 = 1 << 3
 	flagCancel     uint8 = 1 << 4
 
-	// Stream handshake header: 6-byte magic + 1-byte version + 1-byte lane = 8 bytes,
-	// followed by 2-byte big-endian auth token length and the token bytes.
+	// Stream handshake header:
+	//   [0:6]            magic "SSCTCP"
+	//   [6]              minVersion (uint8)
+	//   [7]              maxVersion (uint8)
+	//   [8]              lane (uint8)
+	//   [9:17]           clientCapabilities (uint64 BE)
+	//   [17:19]          tokenLen (uint16 BE)
+	//   [19:19+tokenLen] auth token bytes
+	//
+	// Server OK reply:
+	//   [0]    handshakeAckOK (1 byte)
+	//   [1]    negotiatedVersion (1 byte)
+	//   [2:10] negotiatedCapabilities (uint64 BE)
 	handshakeMagic       = "SSCTCP"
-	protocolVersion      = uint8(1)
-	handshakePreambleLen = 8
+	handshakePreambleLen = 17
 	handshakeHeaderLen   = handshakePreambleLen + 2
+	handshakeAckReplyLen = 1 + 1 + 8
 	maxAuthTokenLen      = 4096
 
 	laneControl uint8 = 1
@@ -154,6 +184,31 @@ func MaxResponseBytes(ctx context.Context) int {
 	return v
 }
 
+// HandshakeInfo holds the protocol version and capability bitmask negotiated
+// during a TCP stream handshake.
+type HandshakeInfo struct {
+	Version      uint8
+	Capabilities uint64
+}
+
+type peerHandshakeKey struct{}
+
+// withPeerHandshake attaches the stream's negotiated HandshakeInfo to ctx once
+// when a server stream is created.
+func withPeerHandshake(ctx context.Context, info HandshakeInfo) context.Context {
+	return context.WithValue(ctx, peerHandshakeKey{}, info)
+}
+
+// PeerHandshake returns the negotiated protocol version and capabilities for
+// the active TCP server stream, if present on ctx.
+func PeerHandshake(ctx context.Context) (HandshakeInfo, bool) {
+	if ctx == nil {
+		return HandshakeInfo{}, false
+	}
+	info, ok := ctx.Value(peerHandshakeKey{}).(HandshakeInfo)
+	return info, ok
+}
+
 // RemoteError represents an error returned by the remote Handler.
 type RemoteError struct {
 	Message string
@@ -188,11 +243,20 @@ func broken(err error) error {
 	return fmt.Errorf("%w: %v", ErrStreamBroken, err)
 }
 
-// clientHandshake sends the 8-byte preamble (magic, version, lane) plus the
-// length-prefixed optional auth token, then reads the 1-byte server ack.
-func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token string, timeout time.Duration) error {
+// clientHandshake sends the 17-byte preamble (magic, minVersion, maxVersion,
+// lane, capabilities) plus the length-prefixed optional auth token, then reads
+// the server ack and negotiated version/capabilities.
+func clientHandshake(
+	ctx context.Context,
+	conn net.Conn,
+	lane uint8,
+	token string,
+	minVersion, maxVersion uint8,
+	caps uint64,
+	timeout time.Duration,
+) (HandshakeInfo, error) {
 	if len(token) > maxAuthTokenLen {
-		return fmt.Errorf("%w: auth token exceeds %d bytes", ErrAuthFailed, maxAuthTokenLen)
+		return HandshakeInfo{}, fmt.Errorf("%w: auth token exceeds %d bytes", ErrAuthFailed, maxAuthTokenLen)
 	}
 	if timeout <= 0 || timeout > defaultAuthTimeout {
 		timeout = defaultAuthTimeout
@@ -243,18 +307,27 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 		buf = make([]byte, totalLen)
 	}
 	copy(buf[:6], handshakeMagic)
-	buf[6] = protocolVersion
-	buf[7] = lane
-	binary.BigEndian.PutUint16(buf[8:10], uint16(len(token)))
-	copy(buf[10:], token)
+	buf[6] = minVersion
+	buf[7] = maxVersion
+	buf[8] = lane
+	binary.BigEndian.PutUint64(buf[9:17], caps)
+	binary.BigEndian.PutUint16(buf[17:19], uint16(len(token)))
+	copy(buf[19:], token)
 
 	if _, err := conn.Write(buf); err != nil {
-		return mapHandshakeIOErr(err)
+		return HandshakeInfo{}, mapHandshakeIOErr(err)
 	}
 
 	var ack [1]byte
 	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		return mapHandshakeIOErr(err)
+		return HandshakeInfo{}, mapHandshakeIOErr(err)
+	}
+
+	var rest [handshakeAckReplyLen - 1]byte
+	if ack[0] == handshakeAckOK {
+		if _, err := io.ReadFull(conn, rest[:]); err != nil {
+			return HandshakeInfo{}, mapHandshakeIOErr(err)
+		}
 	}
 
 	// Synchronize with AfterFunc before clearing the deadline so a late context
@@ -266,66 +339,106 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 	deadlineMu.Unlock()
 
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return HandshakeInfo{}, ctx.Err()
 	}
 
 	switch ack[0] {
 	case handshakeAckOK:
-		return nil
+		negotiatedVersion := rest[0]
+		negotiatedCaps := binary.BigEndian.Uint64(rest[1:9])
+		if negotiatedVersion == 0 || negotiatedVersion < minVersion || negotiatedVersion > maxVersion {
+			return HandshakeInfo{}, fmt.Errorf("%w: negotiated version %d outside [%d, %d]", ErrBadHandshake, negotiatedVersion, minVersion, maxVersion)
+		}
+		if negotiatedCaps&^caps != 0 {
+			return HandshakeInfo{}, fmt.Errorf("%w: negotiated capabilities %#x exceed client capabilities %#x", ErrBadHandshake, negotiatedCaps, caps)
+		}
+		return HandshakeInfo{
+			Version:      negotiatedVersion,
+			Capabilities: negotiatedCaps,
+		}, nil
 	case handshakeAckAuthFail:
-		return ErrAuthFailed
+		return HandshakeInfo{}, ErrAuthFailed
 	default:
-		return ErrBadHandshake
+		return HandshakeInfo{}, ErrBadHandshake
 	}
 }
 
-// serverHandshake reads the client's stream preamble and verifies the protocol
-// version, lane identifier, and optional shared-secret auth token in constant time.
-func serverHandshake(conn net.Conn, authDigests [][sha256.Size]byte) (uint8, error) {
+// serverHandshake reads the client's stream preamble, negotiates protocol
+// version and capabilities, and verifies the lane identifier and optional
+// shared-secret auth token in constant time.
+func serverHandshake(
+	conn net.Conn,
+	authDigests [][sha256.Size]byte,
+	serverMin, serverMax uint8,
+	serverCaps uint64,
+) (uint8, HandshakeInfo, error) {
 	var hdr [handshakeHeaderLen]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return 0, HandshakeInfo{}, fmt.Errorf("%w: %v", ErrBadHandshake, err)
 	}
-	if string(hdr[:6]) != handshakeMagic || hdr[6] != protocolVersion {
+	if string(hdr[:6]) != handshakeMagic {
 		_, _ = conn.Write([]byte{handshakeAckBadProto})
-		return 0, ErrBadHandshake
-	}
-	lane := hdr[7]
-	if lane != laneControl && lane != laneBulk {
-		_, _ = conn.Write([]byte{handshakeAckBadProto})
-		return 0, fmt.Errorf("%w: unknown lane %d", ErrBadHandshake, lane)
+		return 0, HandshakeInfo{}, ErrBadHandshake
 	}
 
-	tokenLen := int(binary.BigEndian.Uint16(hdr[8:10]))
+	clientMin := hdr[6]
+	clientMax := hdr[7]
+	if clientMin == 0 || clientMin > clientMax || serverMin == 0 || serverMin > serverMax {
+		_, _ = conn.Write([]byte{handshakeAckBadProto})
+		return 0, HandshakeInfo{}, ErrBadHandshake
+	}
+	negotiatedVersion := min(serverMax, clientMax)
+	if negotiatedVersion < max(serverMin, clientMin) {
+		_, _ = conn.Write([]byte{handshakeAckBadProto})
+		return 0, HandshakeInfo{}, ErrBadHandshake
+	}
+
+	lane := hdr[8]
+	if lane != laneControl && lane != laneBulk {
+		_, _ = conn.Write([]byte{handshakeAckBadProto})
+		return 0, HandshakeInfo{}, fmt.Errorf("%w: unknown lane %d", ErrBadHandshake, lane)
+	}
+
+	clientCaps := binary.BigEndian.Uint64(hdr[9:17])
+
+	tokenLen := int(binary.BigEndian.Uint16(hdr[17:19]))
 	if tokenLen > maxAuthTokenLen {
 		_, _ = conn.Write([]byte{handshakeAckAuthFail})
-		return 0, ErrAuthFailed
+		return 0, HandshakeInfo{}, ErrAuthFailed
 	}
 
 	var tokenBytes []byte
 	if tokenLen > 0 {
 		tokenBytes = make([]byte, tokenLen)
 		if _, err := io.ReadFull(conn, tokenBytes); err != nil {
-			return 0, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+			return 0, HandshakeInfo{}, fmt.Errorf("%w: %v", ErrBadHandshake, err)
 		}
 	}
 
 	if len(authDigests) > 0 {
 		if tokenLen == 0 || !clusternet.MatchSecretDigest(tokenBytes, authDigests) {
 			_, _ = conn.Write([]byte{handshakeAckAuthFail})
-			return 0, ErrAuthFailed
+			return 0, HandshakeInfo{}, ErrAuthFailed
 		}
 	} else if tokenLen > 0 {
 		// Reject a client sending an auth token when the server has none configured
 		// so auth misconfigurations fail fast rather than silently bypassing auth.
 		_, _ = conn.Write([]byte{handshakeAckAuthFail})
-		return 0, ErrAuthFailed
+		return 0, HandshakeInfo{}, ErrAuthFailed
 	}
 
-	if _, err := conn.Write([]byte{handshakeAckOK}); err != nil {
-		return 0, fmt.Errorf("%w: write ack: %v", ErrBadHandshake, err)
+	negotiatedCaps := serverCaps & clientCaps
+	var reply [handshakeAckReplyLen]byte
+	reply[0] = handshakeAckOK
+	reply[1] = negotiatedVersion
+	binary.BigEndian.PutUint64(reply[2:10], negotiatedCaps)
+	if _, err := conn.Write(reply[:]); err != nil {
+		return 0, HandshakeInfo{}, fmt.Errorf("%w: write ack: %v", ErrBadHandshake, err)
 	}
-	return lane, nil
+	return lane, HandshakeInfo{
+		Version:      negotiatedVersion,
+		Capabilities: negotiatedCaps,
+	}, nil
 }
 
 func encodeFrameHeader(dst []byte, bodyLen int, msgID uint8, reqID uint64, flags uint8) {
@@ -342,11 +455,9 @@ func isPriorityControlMsg(msgID uint8) bool {
 	return msgID >= 1 && msgID <= 31
 }
 
-// msgIDWatchTableReq is the wire message ID for long-polling
-// cluster.MsgWatchTableReq.  Long-polling watches use their handler slot for
-// seconds waiting on routing table updates, so they stay on the high-capacity
-// controlHandlerSem rather than sharing the bounded short-RPC coordHandlerSem
-// with lease/heartbeat RPCs.
+// msgIDWatchTableReq must match cluster.MsgWatchTableReq.  a watch holds
+// its slot until the table changes or the timer expires, so it has a
+// separate pool from lease renewals and bulk reads.
 const msgIDWatchTableReq uint8 = 70
 
 // isCoordinatorMsg reports whether msgID belongs to the short-lived

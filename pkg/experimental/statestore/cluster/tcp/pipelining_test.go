@@ -504,6 +504,7 @@ func TestSplitReplAndNormalBulkPendingBudgets(t *testing.T) {
 	ss := newServerStream(
 		serverConn,
 		laneBulk,
+		HandshakeInfo{Version: DefaultProtocolVersion, Capabilities: DefaultCapabilities},
 		cfg,
 		&stats,
 		func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -512,6 +513,7 @@ func TestSplitReplAndNormalBulkPendingBudgets(t *testing.T) {
 		make(chan struct{}, 4),
 		make(chan struct{}, 4),
 		make(chan struct{}, 4),
+		nil,
 		nil,
 		nil,
 		&wg,
@@ -843,7 +845,7 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 	releaseWatches := make(chan struct{})
 
 	srv, addr := startEchoServer(t, Config{
-		MaxConcurrentHandlers:      512,
+		MaxConcurrentBulkHandlers:  1,
 		MaxConcurrentCoordHandlers: defaultMaxConcurrentCoordHandlers,
 	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == msgIDWatchTableReq {
@@ -861,7 +863,7 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 		return msgID, payload, nil
 	})
 
-	cli := New(Config{ControlStreamsPerNode: 2})
+	cli := New(Config{BulkStreamsPerNode: 2})
 	defer func() { _ = cli.Close() }()
 
 	// Park >128 long-polling MsgWatchTableReq (msgID 70) handlers concurrently.
@@ -871,7 +873,7 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 		watchWG.Add(1)
 		go func(k uint64) {
 			defer watchWG.Done()
-			_, resp, err := cli.CallKeyed(context.Background(), addr, k, msgIDWatchTableReq, []byte("watch"))
+			_, resp, err := cli.CallBulkKeyed(context.Background(), addr, k, msgIDWatchTableReq, []byte("watch"))
 			if err != nil {
 				watchErrs <- err
 				return
@@ -889,16 +891,19 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 		}
 	}
 
-	// MsgWatchTableReq must run on controlHandlerSem, leaving coordHandlerSem 100% free.
-	if snap := srv.MetricsSnapshot(); snap.CoordSlotsInUse != 0 {
-		t.Fatalf("CoordSlotsInUse = %d with %d active MsgWatchTableReq handlers, want 0", snap.CoordSlotsInUse, watchCount)
+	snap := srv.MetricsSnapshot()
+	if snap.CoordSlotsInUse != 0 || snap.BulkSlotsInUse != 0 {
+		t.Fatalf("parked watches used %d coordinator slots and %d bulk slots", snap.CoordSlotsInUse, snap.BulkSlotsInUse)
+	}
+	if snap.WatchSlotsInUse != watchCount || snap.WatchSlotsCap != defaultMaxConcurrentHandlers {
+		t.Fatalf("watch slots = %d/%d, want %d/%d", snap.WatchSlotsInUse, snap.WatchSlotsCap, watchCount, defaultMaxConcurrentHandlers)
 	}
 
 	// Short-lived coordinator RPCs (MsgReportReq=64, MsgProposeReq=66) must
 	// execute immediately without blocking behind long-polling table watches.
 	for _, coordID := range []uint8{64, 66} {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		respID, resp, err := cli.CallKeyed(ctx, addr, 0, coordID, []byte("coord-ping"))
+		respID, resp, err := cli.CallBulkKeyed(ctx, addr, 0, coordID, []byte("coord-ping"))
 		cancel()
 		if err != nil {
 			t.Fatalf("coordinator RPC msgID=%d blocked by MsgWatchTableReq: %v", coordID, err)
@@ -913,5 +918,73 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 	close(watchErrs)
 	for err := range watchErrs {
 		t.Fatalf("watch handler failed: %v", err)
+	}
+}
+
+func TestWatchTablePendingLimitAndCancellation(t *testing.T) {
+	srv, addr := startEchoServer(t, Config{
+		MaxConcurrentWatchHandlers: 1,
+		MaxConcurrentBulkHandlers:  1,
+	}, func(ctx context.Context, id uint8, payload []byte) (uint8, []byte, error) {
+		if id == msgIDWatchTableReq {
+			<-ctx.Done()
+			return 0, nil, ctx.Err()
+		}
+		return id, payload, nil
+	})
+	cli := New(Config{BulkStreamsPerNode: 3})
+	defer cli.Close()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 3)
+	// three streams share one handler and one waiting slot.
+	for key := range uint64(3) {
+		go func() {
+			_, _, err := cli.CallBulkKeyed(watchCtx, addr, key, msgIDWatchTableReq, []byte("watch"))
+			done <- err
+		}()
+	}
+	if err := <-done; !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("expected one excess watch to be rejected, got %v", err)
+	}
+	snap := srv.MetricsSnapshot()
+	if snap.WatchSlotsInUse != 1 || snap.WatchSlotsCap != 1 {
+		t.Fatalf("watch slots = %d/%d, want 1/1", snap.WatchSlotsInUse, snap.WatchSlotsCap)
+	}
+	if got := snap.OverloadedByLaneReason["watch"]["pending_budget"]; got != 1 {
+		t.Fatalf("OverloadedByLaneReason[watch][pending_budget] = %d, want 1 (full=%+v)", got, snap.OverloadedByLaneReason)
+	}
+	if got := snap.OverloadedByLaneReason["bulk"]["pending_budget"]; got != 0 {
+		t.Fatalf("watch overload misattributed to bulk lane: %+v", snap.OverloadedByLaneReason)
+	}
+	deltas := srv.DrainMetricDeltas()
+	if got := deltas.OverloadedByLaneReason[OverloadLaneWatch][OverloadReasonPendingBudget]; got != 1 {
+		t.Fatalf("DrainMetricDeltas watch/pending_budget = %d, want 1", got)
+	}
+	for _, id := range []uint8{48, 64} {
+		if _, _, err := cli.CallBulkKeyed(ctx, addr, 0, id, nil); err != nil {
+			t.Fatalf("watch backlog blocked message %d: %v", id, err)
+		}
+	}
+	cancel()
+	for range 2 {
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("watch cancellation returned %v", err)
+		}
+	}
+	for {
+		p := &srv.watches.pending
+		p.mu.Lock()
+		empty := p.count == 0 && p.bytes == 0
+		p.mu.Unlock()
+		if empty && len(srv.watches.slots) == 0 && srv.MetricsSnapshot().WatchSlotsInUse == 0 {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatal("canceled watches still occupy handler or pending slots")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/inngest/inngest/pkg/logger"
 )
 
 type writeItem struct {
@@ -568,6 +570,8 @@ type streamBase struct {
 	br             *bufio.Reader
 	bw             *bufio.Writer
 	lane           uint8
+	handshake      HandshakeInfo
+	logr           logger.Logger
 	maxPayload     int
 	chunkThreshold int
 	chunkSize      int
@@ -589,6 +593,7 @@ type streamBase struct {
 func newStreamBase(
 	conn net.Conn,
 	lane uint8,
+	handshake HandshakeInfo,
 	cfg Config,
 	stats *transportStats,
 	allocWriteCh bool,
@@ -610,6 +615,8 @@ func newStreamBase(
 		br:             bufio.NewReaderSize(conn, bufSize),
 		bw:             bufio.NewWriterSize(conn, bufSize),
 		lane:           lane,
+		handshake:      handshake,
+		logr:           cfg.Logger,
 		maxPayload:     maxPayload,
 		chunkThreshold: cfg.BulkChunkThreshold,
 		chunkSize:      cfg.BulkChunkSize,
@@ -620,6 +627,14 @@ func newStreamBase(
 		stats:          stats,
 		counter:        stats.counter(),
 	}
+}
+
+func (s *streamBase) warnLog(msg string, args ...any) {
+	if s.logr != nil {
+		s.logr.Warn(msg, args...)
+		return
+	}
+	slog.Default().Warn(msg, args...)
 }
 
 // writeLoop drains queued frames into the buffered writer and flushes them in
@@ -709,9 +724,7 @@ func (s *streamBase) writeLoop(failFn func(error)) {
 		for drained := 0; drained < 64; drained++ {
 			select {
 			case next := <-s.writeCh:
-				if wrote == 0 {
-					refreshDeadline()
-				}
+				refreshDeadline()
 				if err := s.writeOne(next); err != nil {
 					failFn(broken(err))
 					return
@@ -1342,13 +1355,13 @@ type clientStream struct {
 	pending   map[uint64]*pendingCall
 }
 
-func newClientStream(conn net.Conn, lane uint8, cfg Config, stats *transportStats, wg *sync.WaitGroup) *clientStream {
+func newClientStream(conn net.Conn, lane uint8, handshake HandshakeInfo, cfg Config, stats *transportStats, wg *sync.WaitGroup) *clientStream {
 	writeCap := controlWriteQueueCap
 	if lane == laneBulk {
 		writeCap = bulkWriteQueueCap
 	}
 	cs := &clientStream{
-		streamBase: newStreamBase(conn, lane, cfg, stats, false),
+		streamBase: newStreamBase(conn, lane, handshake, cfg, stats, false),
 		writeQ:     newClientWriteQueue(writeCap, maxCancelQueueCap),
 		pending:    make(map[uint64]*pendingCall, 32),
 	}
@@ -1727,6 +1740,13 @@ func (b *pendingBudget) release(cost int) {
 	b.mu.Unlock()
 }
 
+// watchPool bounds active and waiting watches across all connections.
+// opening another stream does not give a peer more waiting slots.
+type watchPool struct {
+	slots   chan struct{}
+	pending pendingBudget
+}
+
 // serverStream handles full-duplex request reading, concurrent handler
 // execution, and serialized response writing for an accepted TCP connection.
 type serverStream struct {
@@ -1736,6 +1756,7 @@ type serverStream struct {
 	handlerSem      chan struct{}
 	replHandlerSem  chan struct{}
 	coordHandlerSem chan struct{}
+	watches         *watchPool
 	ctx             context.Context
 	cancel          context.CancelFunc
 	onClose         func(*serverStream)
@@ -1754,12 +1775,14 @@ type serverStream struct {
 func newServerStream(
 	conn net.Conn,
 	lane uint8,
+	handshake HandshakeInfo,
 	cfg Config,
 	stats *transportStats,
 	handler Handler,
 	handlerSem chan struct{},
 	replHandlerSem chan struct{},
 	coordHandlerSem chan struct{},
+	watches *watchPool,
 	bulkRecvBudget *nodeBulkRecvBudget,
 	onClose func(*serverStream),
 	wg *sync.WaitGroup,
@@ -1784,19 +1807,21 @@ func newServerStream(
 	}
 	coordMaxPendingBytes := max(4<<20, 16*cfg.MaxSmallFrameBytes)
 
-	base := newStreamBase(conn, lane, cfg, stats, true)
+	base := newStreamBase(conn, lane, handshake, cfg, stats, true)
 	base.overload = newOverloadQueue(maxOverloadQueue)
 	base.bulkRecvBudget = bulkRecvBudget
 	// Use a stream-scoped context rather than the transport's base context so
 	// Transport.Close() can close the socket before canceling in-flight handlers.
-	// Attach base.maxPayload once per stream to avoid per-request allocations.
-	ctx, cancel := context.WithCancel(withMaxResponseBytes(context.Background(), base.maxPayload))
+	// Attach stream metadata once per stream to avoid per-request allocations.
+	streamCtx := withPeerHandshake(withMaxResponseBytes(context.Background(), base.maxPayload), handshake)
+	ctx, cancel := context.WithCancel(streamCtx)
 	ss := &serverStream{
 		streamBase:      base,
 		handler:         handler,
 		handlerSem:      handlerSem,
 		replHandlerSem:  replHandlerSem,
 		coordHandlerSem: coordHandlerSem,
+		watches:         watches,
 		ctx:             ctx,
 		cancel:          cancel,
 		onClose:         onClose,
@@ -1884,6 +1909,9 @@ func (ss *serverStream) err() error {
 }
 
 func (ss *serverStream) selectHandlerPool(msgID uint8) (chan struct{}, *pendingBudget) {
+	if msgID == msgIDWatchTableReq && ss.watches != nil {
+		return ss.watches.slots, &ss.watches.pending
+	}
 	if ss.coordHandlerSem != nil && isCoordinatorMsg(msgID) {
 		return ss.coordHandlerSem, &ss.coordPending
 	}
@@ -1915,6 +1943,9 @@ func (ss *serverStream) canAcceptRequest(msgID uint8, incomingBytes int) bool {
 }
 
 func (ss *serverStream) overloadLane(msgID uint8) int {
+	if msgID == msgIDWatchTableReq && ss.watches != nil {
+		return OverloadLaneWatch
+	}
 	if ss.coordHandlerSem != nil && isCoordinatorMsg(msgID) {
 		return OverloadLaneCoord
 	}
@@ -1960,7 +1991,7 @@ func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64, reason int)
 			if ss.conn != nil && ss.conn.RemoteAddr() != nil {
 				peer = ss.conn.RemoteAddr().String()
 			}
-			slog.Warn(
+			ss.warnLog(
 				"tcp: overload queue saturated; closing stream",
 				"lane", OverloadLaneNames[lane],
 				"peer", peer,

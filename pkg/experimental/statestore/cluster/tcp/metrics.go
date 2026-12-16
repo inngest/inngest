@@ -17,6 +17,7 @@ const (
 	OverloadLaneBulk
 	OverloadLaneRepl
 	OverloadLaneCoord
+	OverloadLaneWatch
 	OverloadLaneCount
 )
 
@@ -35,6 +36,7 @@ var OverloadLaneNames = [OverloadLaneCount]string{
 	OverloadLaneBulk:    "bulk",
 	OverloadLaneRepl:    "repl",
 	OverloadLaneCoord:   "coord",
+	OverloadLaneWatch:   "watch",
 }
 
 // OverloadReasonNames maps OverloadReason* indices to low-cardinality label values.
@@ -218,6 +220,8 @@ type TransportMetricsSnapshot struct {
 	ReplSlotsCap           int
 	CoordSlotsInUse        int
 	CoordSlotsCap          int
+	WatchSlotsInUse        int
+	WatchSlotsCap          int
 	BulkSlotsInUse         int
 	BulkSlotsCap           int
 	ReplBulkSlotsInUse     int
@@ -306,6 +310,8 @@ func (t *Transport) MetricsSnapshot() TransportMetricsSnapshot {
 		ReplSlotsCap:           cap(t.replHandlerSem),
 		CoordSlotsInUse:        len(t.coordHandlerSem),
 		CoordSlotsCap:          cap(t.coordHandlerSem),
+		WatchSlotsInUse:        len(t.watches.slots),
+		WatchSlotsCap:          cap(t.watches.slots),
 		BulkSlotsInUse:         len(t.bulkHandlerSem),
 		BulkSlotsCap:           cap(t.bulkHandlerSem),
 		ReplBulkSlotsInUse:     len(t.replBulkHandlerSem),

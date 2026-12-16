@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/inngest/inngest/pkg/logger"
 )
 
 type tcpLogBuf struct {
@@ -164,27 +166,33 @@ func TestOverloadReasonClassificationAndQueueSaturatedKill(t *testing.T) {
 			closed:   make(chan struct{}),
 			overload: newOverloadQueue(4),
 		},
-		ctx:    ctx,
-		cancel: cancel,
+		ctx:     ctx,
+		cancel:  cancel,
+		watches: &tr.watches,
 	}
 
 	// 1. bulk_recv_budget rejection on bulk lane.
 	ss.enqueueOverloaded(1, 100, OverloadReasonBulkRecvBudget)
 	// 2. pending_budget rejection on bulk lane.
 	ss.enqueueOverloaded(1, 101, OverloadReasonPendingBudget)
+	// 2b. pending_budget rejection on watch lane.
+	ss.enqueueOverloaded(msgIDWatchTableReq, 102, OverloadReasonPendingBudget)
 
 	snap := tr.MetricsSnapshot()
 	if snap.BulkRecvRejects != 1 {
 		t.Fatalf("BulkRecvRejects = %d, want 1", snap.BulkRecvRejects)
 	}
-	if snap.PendingBudgetRejects != 1 {
-		t.Fatalf("PendingBudgetRejects = %d, want 1", snap.PendingBudgetRejects)
+	if snap.PendingBudgetRejects != 2 {
+		t.Fatalf("PendingBudgetRejects = %d, want 2", snap.PendingBudgetRejects)
 	}
 	if snap.OverloadedByLaneReason["bulk"]["bulk_recv_budget"] != 1 {
 		t.Fatalf("OverloadedByLaneReason[bulk][bulk_recv_budget] = %d, want 1", snap.OverloadedByLaneReason["bulk"]["bulk_recv_budget"])
 	}
 	if snap.OverloadedByLaneReason["bulk"]["pending_budget"] != 1 {
 		t.Fatalf("OverloadedByLaneReason[bulk][pending_budget] = %d, want 1", snap.OverloadedByLaneReason["bulk"]["pending_budget"])
+	}
+	if snap.OverloadedByLaneReason["watch"]["pending_budget"] != 1 {
+		t.Fatalf("OverloadedByLaneReason[watch][pending_budget] = %d, want 1", snap.OverloadedByLaneReason["watch"]["pending_budget"])
 	}
 
 	// Verify JSON serialization of TransportMetricsSnapshot works cleanly.
@@ -212,10 +220,86 @@ func TestOverloadReasonClassificationAndQueueSaturatedKill(t *testing.T) {
 	}
 
 	d := tr.DrainMetricDeltas()
-	if d.OverloadQueueKills != 1 || d.StreamErrors != 1 || d.OverloadedByLaneReason[OverloadLaneBulk][OverloadReasonQueueSaturated] != 1 {
+	if d.OverloadQueueKills != 1 || d.StreamErrors != 1 ||
+		d.OverloadedByLaneReason[OverloadLaneBulk][OverloadReasonQueueSaturated] != 1 ||
+		d.OverloadedByLaneReason[OverloadLaneWatch][OverloadReasonPendingBudget] != 1 {
 		t.Fatalf("unexpected DrainMetricDeltas: %+v", d)
 	}
 	if d2 := tr.DrainMetricDeltas(); d2 != (TransportMetricDeltas{}) {
 		t.Fatalf("second DrainMetricDeltas = %+v, want zero", d2)
+	}
+}
+
+func TestConfiguredLoggerReceivesTransportAndStreamWarnings(t *testing.T) {
+	var defaultBuf, cfgBuf tcpLogBuf
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&defaultBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	customLogger := logger.FromSlog(
+		slog.New(slog.NewTextHandler(&cfgBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		slog.LevelDebug,
+	)
+
+	// 1. Accept loop warning routes to cfg.Logger.
+	tr := New(Config{Logger: customLogger})
+	ln := &failingAcceptListener{closed: make(chan struct{})}
+	tr.ln = ln
+	tr.lnDone = make(chan struct{})
+	go tr.acceptLoop(ln, func(context.Context, uint8, []byte) (uint8, []byte, error) {
+		return 0, nil, nil
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for tr.MetricsSnapshot().AcceptErrors < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = tr.Close()
+
+	// 2. Outbound dial failure warning routes to cfg.Logger.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	cli := New(Config{DialTimeout: 200 * time.Millisecond, Logger: customLogger})
+	defer func() { _ = cli.Close() }()
+	_, _, _ = cli.Call(context.Background(), closedAddr, 1, []byte("hello"))
+
+	// 3. Overload queue saturation warning routes to cfg.Logger.
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cli.stats.connections.Add(1)
+	ss := &serverStream{
+		streamBase: streamBase{
+			conn:     c1,
+			lane:     laneBulk,
+			logr:     customLogger,
+			stats:    &cli.stats,
+			closed:   make(chan struct{}),
+			overload: newOverloadQueue(2),
+		},
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	for i := uint64(1); i <= 4; i++ {
+		ss.enqueueOverloaded(1, i, OverloadReasonBulkRecvBudget)
+	}
+
+	gotCfg := cfgBuf.String()
+	for _, want := range []string{
+		"tcp: accept failed",
+		"tcp: outbound dial failed",
+		"tcp: overload queue saturated; closing stream",
+	} {
+		if !strings.Contains(gotCfg, want) {
+			t.Fatalf("cfg.Logger missing %q:\n%s", want, gotCfg)
+		}
+	}
+	if defaultBuf.String() != "" {
+		t.Fatalf("expected slog.Default() to receive no logs when cfg.Logger is set, got:\n%s", defaultBuf.String())
 	}
 }
