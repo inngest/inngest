@@ -121,7 +121,7 @@ beforeEach(() => {
     clerkUserId: 'u1',
     id: 'm1',
     email: 'user@example.com',
-    joined: '2026-12-14',
+    joined: '2026-12-14 02:03:04.123456',
     role: 'org:member',
   };
   request.mockImplementation(async () =>
@@ -153,6 +153,7 @@ beforeEach(() => {
         {
           ...member,
           id: 'm2',
+          name: 'Sam Chen',
           clerkUserId: 'u2',
           email: 'reader@example.com',
           role: readerRole,
@@ -199,9 +200,48 @@ beforeEach(() => {
   );
 });
 
+async function openTab(name: RegExp) {
+  const tab = await screen.findByRole('tab', { name });
+  fireEvent.mouseDown(tab, { button: 0 });
+  expect(tab.getAttribute('aria-selected')).toBe('true');
+}
+
+it('filters members by name, email and assigned role without changing the counts', async () => {
+  const search = await screen.findByRole('searchbox', {
+    name: 'Find a member',
+  });
+  expect(screen.getAllByText('Dec 14, 2026')).toHaveLength(5);
+  fireEvent.change(search, { target: { value: '  chen ' } });
+  expect(screen.getByText('reader@example.com')).toBeTruthy();
+  expect(screen.queryByText('me@example.com')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /Filter by role/ }));
+  fireEvent.click(screen.getByRole('option', { name: 'Member' }));
+  expect(screen.getByText('No members match these filters.')).toBeTruthy();
+  fireEvent.change(search, { target: { value: 'USER@' } });
+  expect(screen.getByText('user@example.com')).toBeTruthy();
+  expect(screen.getByRole('tab', { name: /Members 5/ })).toBeTruthy();
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it('shows assigned member counts and role permissions separately from pending invitations', async () => {
+  await openTab(/Roles 3/);
+  expect(screen.getByText('Preset roles')).toBeTruthy();
+  expect(screen.getByText('Custom roles')).toBeTruthy();
+  expect(screen.getByText('2 members')).toBeTruthy();
+  expect(screen.getAllByText('1 member')).toHaveLength(2);
+  expect(
+    screen.getByText('View all available resources without making changes.'),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'View Member role' }));
+  expect(await screen.findByText(/fixed permissions/)).toBeTruthy();
+});
+
 it('lets an admin revoke an unconfirmed invitation', async () => {
-  expect(await screen.findByText(/Delivery unconfirmed/)).toBeTruthy();
-  expect(screen.getByText(/Assign a role to give them access/)).toBeTruthy();
+  expect(
+    await screen.findByText(/Assign a role to give them access/),
+  ).toBeTruthy();
+  await openTab(/Invitations & requests 3/);
+  expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
   fireEvent.click(
     screen.getByRole('button', {
       name: 'Revoke invitation for pending@example.com',
@@ -227,7 +267,10 @@ it('keeps the membership timestamp when changing roles', async () => {
       '/dashboard/roles/members/m1',
       expect.objectContaining({
         method: 'PUT',
-        body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+        body: JSON.stringify({
+          role: 'r1',
+          joined: '2026-12-14 02:03:04.123456',
+        }),
       }),
     ),
   );
@@ -255,6 +298,7 @@ it('requires an explicit role before sending an invitation', async () => {
 });
 
 it('combines older and role invitations and revokes each through its owner', async () => {
+  await openTab(/Invitations & requests 3/);
   const button = await screen.findByRole('button', {
     name: 'Revoke invitation for legacy@example.com',
   });
@@ -283,6 +327,7 @@ it('invites an admin through Clerk', async () => {
 });
 
 it.each(['Accept', 'Decline'])('%s a join request in place', async (label) => {
+  await openTab(/Invitations & requests 3/);
   fireEvent.click(
     await screen.findByRole('button', {
       name: label + ' request from request@example.com',
@@ -381,22 +426,31 @@ it('lets another admin choose Member instead of the previous custom role', async
       role: 'org:member',
     }),
   );
+  const locked = await screen.findByLabelText('Why is my role locked?');
+  fireEvent.focus(locked);
+  expect((await screen.findByRole('tooltip')).textContent).toContain(
+    'Make another member an admin',
+  );
   expect(
-    await screen.findByRole('button', { name: 'Why is my role locked?' }),
-  ).toBeTruthy();
-  expect(
-    screen.queryByRole('button', { name: 'Leave organization' }),
-  ).toBeNull();
+    screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Leave organization',
+    }).disabled,
+  ).toBe(true);
   expect(request).toHaveBeenCalledWith(
     '/dashboard/roles/members/admin/demotion',
     expect.objectContaining({
       method: 'PUT',
-      body: JSON.stringify({ role: 'org:member', joined: '2026-12-14' }),
+      body: JSON.stringify({
+        role: 'org:member',
+        joined: '2026-12-14 02:03:04.123456',
+      }),
     }),
   );
   expect(
-    screen.queryByRole('button', { name: /Role for me@example.com/ }),
-  ).toBeNull();
+    screen.getByRole<HTMLButtonElement>('button', {
+      name: /Role for me@example.com/,
+    }).disabled,
+  ).toBe(true);
 });
 
 async function stepDown() {
@@ -450,7 +504,10 @@ it('confirms giving up access and retries just the demotion sync before leaving 
     path,
     expect.objectContaining({
       method: 'PUT',
-      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+      body: JSON.stringify({
+        role: 'r1',
+        joined: '2026-12-14 02:03:04.123456',
+      }),
     }),
   );
   expect(request.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
@@ -471,7 +528,10 @@ it('saves the role even when it matches the last known assignment', async () => 
     '/dashboard/roles/members/admin/demotion',
     expect.objectContaining({
       method: 'PUT',
-      body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+      body: JSON.stringify({
+        role: 'r1',
+        joined: '2026-12-14 02:03:04.123456',
+      }),
     }),
   );
   expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
@@ -547,7 +607,8 @@ it('keeps the current role when Clerk rejects the change', async () => {
 });
 
 it('creates a role with just the selected grants', async () => {
-  fireEvent.click(await screen.findByRole('button', { name: 'Create role' }));
+  await openTab(/Roles 3/);
+  fireEvent.click(screen.getByRole('button', { name: 'Create new role' }));
   fireEvent.change(await screen.findByLabelText('Role name'), {
     target: { value: 'Observer' },
   });
@@ -565,9 +626,8 @@ it('creates a role with just the selected grants', async () => {
 });
 
 it('updates grants but prevents deleting an assigned role', async () => {
-  fireEvent.click(
-    await screen.findByRole('button', { name: 'Edit Read only role' }),
-  );
+  await openTab(/Roles 3/);
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Read only role' }));
   expect(
     (await screen.findByRole<HTMLInputElement>('radio', { name: 'Runs: Read' }))
       .checked,
@@ -596,9 +656,8 @@ it('updates grants but prevents deleting an assigned role', async () => {
 });
 
 it('clears the reserved role without demoting the admin', async () => {
-  fireEvent.click(
-    await screen.findByRole('button', { name: 'Edit Read only role' }),
-  );
+  await openTab(/Roles 3/);
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Read only role' }));
   fireEvent.click(
     await screen.findByRole('button', { name: 'Clear reserved role' }),
   );
@@ -608,7 +667,10 @@ it('clears the reserved role without demoting the admin', async () => {
       '/dashboard/roles/members/admin/demotion',
       expect.objectContaining({
         method: 'DELETE',
-        body: JSON.stringify({ role: 'r1', joined: '2026-12-14' }),
+        body: JSON.stringify({
+          role: 'r1',
+          joined: '2026-12-14 02:03:04.123456',
+        }),
       }),
     ),
   );

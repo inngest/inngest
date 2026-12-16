@@ -49,7 +49,7 @@ export const SettingsHeader = () => {
   const membersView = useMembersView();
   const breadcrumb =
     membersView === 'roles'
-      ? [{ text: 'Members and roles' }]
+      ? [{ text: 'Members' }]
       : getBreadCrumbs(location.pathname);
   const isProfilePage = location.pathname.includes('settings/user');
 
