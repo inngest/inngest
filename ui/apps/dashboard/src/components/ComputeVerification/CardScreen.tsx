@@ -22,8 +22,9 @@ export function CardScreen({
     <Panel>
       <VerificationSteps phone={state.phone} card={state.card} />
       <Heading step={2} title="Verify a card">
-        Use a US credit or debit card for verification. It becomes your default
-        payment method but can be changed later.
+        Use a US credit or debit card for verification. We save it for billing,
+        but the free plan never charges it. It’s only charged if you upgrade to
+        a paid plan, and you can change it anytime.
       </Heading>
       <form
         className="flex flex-col gap-5"
