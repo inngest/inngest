@@ -217,8 +217,8 @@ type Runtime struct {
 	// I/O.
 	applyStateMu                lockrank.Mutex[lockrank.RuntimeApplyState]
 	applyCond                   *sync.Cond
-	opPauseCount                int
-	opActive                    int
+	opPauseCount                atomic.Int32
+	opActive                    atomic.Int64
 	applyPauseCount             int
 	applyInFlight               int
 	applyRunning                bool
@@ -1237,37 +1237,10 @@ func (r *Runtime) clearHealthErrOnInstallComplete() {
 // WithEngine runs fn while pinning the engine open against concurrent
 // WipeForInstall, ResetFromSnapshot, and Close.
 func (r *Runtime) WithEngine(fn func(Engine) error) error {
-	r.applyStateMu.Lock()
-	if r.closed.Load() || r.closing.Load() {
-		r.applyStateMu.Unlock()
-		return ErrClosed
+	if err := r.BeginEngineOp(); err != nil {
+		return err
 	}
-	if r.needsCatchup.Load() || r.installing.Load() {
-		r.applyStateMu.Unlock()
-		return ErrNeedsCatchup
-	}
-	if r.opPauseCount > 0 || r.wiping.Load() {
-		r.applyStateMu.Unlock()
-		return ErrFenced
-	}
-	if !r.fenced.Load() && !r.replicaOnly.Load() {
-		if r.visibleLSN() < r.unfenceFloor.Load() {
-			r.applyStateMu.Unlock()
-			return ErrFenced
-		}
-	}
-	r.opActive++
-	r.applyStateMu.Unlock()
-
-	defer func() {
-		r.applyStateMu.Lock()
-		r.opActive--
-		if r.opActive == 0 && r.opPauseCount > 0 {
-			r.applyCond.Broadcast()
-		}
-		r.applyStateMu.Unlock()
-	}()
-
+	defer r.EndEngineOp()
 	return fn(r.engine)
 }
 
@@ -1277,10 +1250,10 @@ func (r *Runtime) WithEngine(fn func(Engine) error) error {
 func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 	r.applyStateMu.Lock()
 	if wait {
-		for r.opPauseCount > 0 && !r.closed.Load() && !r.closing.Load() {
+		for r.opPauseCount.Load() > 0 && !r.closed.Load() && !r.closing.Load() {
 			r.applyCond.Wait()
 		}
-	} else if r.opPauseCount > 0 || r.wiping.Load() {
+	} else if r.opPauseCount.Load() > 0 || r.wiping.Load() {
 		r.applyStateMu.Unlock()
 		return ErrFenced
 	}
@@ -1292,18 +1265,10 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 		r.applyStateMu.Unlock()
 		return ErrNeedsCatchup
 	}
-	r.opActive++
+	r.opActive.Add(1)
 	r.applyStateMu.Unlock()
 
-	defer func() {
-		r.applyStateMu.Lock()
-		r.opActive--
-		if r.opActive == 0 && r.opPauseCount > 0 {
-			r.applyCond.Broadcast()
-		}
-		r.applyStateMu.Unlock()
-	}()
-
+	defer r.EndEngineOp()
 	return fn(r.engine)
 }
 
@@ -1358,8 +1323,8 @@ func (r *Runtime) SetPrimaryAppliedLSN(lsn uint64) {
 // to finish.
 func (r *Runtime) PauseAndDrainOps() {
 	r.applyStateMu.Lock()
-	r.opPauseCount++
-	for r.opActive > 0 {
+	r.opPauseCount.Add(1)
+	for r.opActive.Load() > 0 {
 		r.applyCond.Wait()
 	}
 	r.applyStateMu.Unlock()
@@ -1368,10 +1333,10 @@ func (r *Runtime) PauseAndDrainOps() {
 // ResumeOps releases one pause requested by PauseAndDrainOps.
 func (r *Runtime) ResumeOps() {
 	r.applyStateMu.Lock()
-	if r.opPauseCount > 0 {
-		r.opPauseCount--
+	if r.opPauseCount.Load() > 0 {
+		r.opPauseCount.Add(-1)
 	}
-	if r.opPauseCount == 0 {
+	if r.opPauseCount.Load() == 0 {
 		r.applyCond.Broadcast()
 	}
 	r.applyStateMu.Unlock()

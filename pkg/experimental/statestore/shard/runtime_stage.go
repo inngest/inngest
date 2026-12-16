@@ -9,42 +9,45 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// BeginEngineOp pins the engine open against concurrent WipeForInstall,
-// ResetFromSnapshot, and Close without requiring a closure allocation.
-// Every nil return MUST be paired with EndEngineOp.
+// BeginEngineOp keeps the engine open until EndEngineOp.  call EndEngineOp
+// once after each successful call or a snapshot install cannot finish.
 func (r *Runtime) BeginEngineOp() error {
-	r.applyStateMu.Lock()
-	if r.closed.Load() || r.closing.Load() {
-		r.applyStateMu.Unlock()
-		return ErrClosed
+	// skip retries during a pause so the active count can reach zero.
+	// check again after counting the caller in case PauseAndDrainOps
+	// already saw zero and started to replace the table.
+	counted := r.opPauseCount.Load() == 0
+	if counted {
+		sim.BuggifyYield("shard.op.before_pin")
+		r.opActive.Add(1)
 	}
-	if r.needsCatchup.Load() || r.installing.Load() {
-		r.applyStateMu.Unlock()
-		return ErrNeedsCatchup
+	paused := !counted || r.opPauseCount.Load() > 0
+	var err error
+	switch {
+	case r.closed.Load() || r.closing.Load():
+		err = ErrClosed
+	case r.needsCatchup.Load() || r.installing.Load():
+		err = ErrNeedsCatchup
+	case paused || r.wiping.Load():
+		err = ErrFenced
+	case !r.fenced.Load() && !r.replicaOnly.Load() && r.visibleLSN() < r.unfenceFloor.Load():
+		err = ErrFenced
+	default:
+		return nil
 	}
-	if r.opPauseCount > 0 || r.wiping.Load() {
-		r.applyStateMu.Unlock()
-		return ErrFenced
+	if counted {
+		r.EndEngineOp()
 	}
-	if !r.fenced.Load() && !r.replicaOnly.Load() {
-		if r.visibleLSN() < r.unfenceFloor.Load() {
-			r.applyStateMu.Unlock()
-			return ErrFenced
-		}
-	}
-	r.opActive++
-	r.applyStateMu.Unlock()
-	return nil
+	return err
 }
 
-// EndEngineOp releases an engine pin acquired via BeginEngineOp.
+// EndEngineOp releases an engine pin.  the last caller takes applyStateMu
+// so PauseAndDrainOps cannot miss the signal between its check and wait.
 func (r *Runtime) EndEngineOp() {
-	r.applyStateMu.Lock()
-	r.opActive--
-	if r.opActive == 0 && r.opPauseCount > 0 {
+	if r.opActive.Add(-1) == 0 && r.opPauseCount.Load() > 0 {
+		r.applyStateMu.Lock()
 		r.applyCond.Broadcast()
+		r.applyStateMu.Unlock()
 	}
-	r.applyStateMu.Unlock()
 }
 
 // CheckWriteAdmission performs a lock-free, zero-allocation admission check
@@ -613,17 +616,12 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 		return nil
 	}
 
-	r.applyStateMu.Lock()
-	idleNoRetry := !r.applyRunning && !r.applyNeedRetry
-	initialErr := r.applyLastErr
-	r.applyStateMu.Unlock()
-	if idleNoRetry && (initialErr == nil || ClassifyEngineOp(r.engine, initialErr) == ClassTransient) {
-		r.WakeApplier()
-	}
-
 	for {
-		// get the channel before checking the result.  a concurrent apply or
-		// fence can wake the waiter between those operations.
+		if r.appliedLSN.Load() >= id.LSN {
+			return nil
+		}
+		// check again after taking the channel.  apply can publish the
+		// record and close the previous channel between the two checks.
 		r.commitWaitMu.Lock()
 		ch := r.applyWaitCh
 		r.applyWaitTaken = true

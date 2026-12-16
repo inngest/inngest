@@ -360,10 +360,24 @@ func TestShardRuntimeMutants(t *testing.T) {
 			TargetTest: "^TestRuntimeFinishCanceledContextStillDeliversToHookAndTail/StandaloneTailReceivesCanceledRecord$",
 		},
 		{
+			Name:       "BugEnginePinSkipsPauseRecheck",
+			File:       "runtime_stage.go",
+			Anchor:     "paused := !counted || r.opPauseCount.Load() > 0",
+			Replace:    "paused := !counted",
+			TargetTest: "^TestRuntimePauseBeforeEnginePin$",
+		},
+		{
+			Name:       "BugVisibleRecordRegistersWaiter",
+			File:       "runtime_stage.go",
+			Anchor:     "\tfor {\n\t\tif r.appliedLSN.Load() >= id.LSN {\n\t\t\treturn nil\n\t\t}",
+			Replace:    "\tfor {",
+			TargetTest: "^TestRuntimeVisibleRecordSkipsApplyWait$",
+		},
+		{
 			Name:       "BugWithEnginePinnedFalseIgnoresWiping",
 			File:       "runtime.go",
-			Anchor:     "\t} else if r.opPauseCount > 0 || r.wiping.Load() {",
-			Replace:    "\t} else if r.opPauseCount > 0 {",
+			Anchor:     "\t} else if r.opPauseCount.Load() > 0 || r.wiping.Load() {",
+			Replace:    "\t} else if r.opPauseCount.Load() > 0 {",
 			TargetTest: "^TestRuntimeWipeForInstallFastFailsConcurrentReads$",
 		},
 		{

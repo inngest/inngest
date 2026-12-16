@@ -365,7 +365,10 @@ func TestShardBuggifyCoverage(t *testing.T) {
 			c.AutoPersist = true
 			c.DisableBackgroundApplier = false
 		})
-		_, err := env.eng.Put(ctx, env.rt, mapOp{Key: "k1", Val: "v1"})
+		err := env.rt.WithEngine(func(Engine) error {
+			_, err := env.eng.Put(ctx, env.rt, mapOp{Key: "k1", Val: "v1"})
+			return err
+		})
 		require.NoError(t, err)
 		_, err = env.eng.Put(ctx, env.rt, mapOp{Key: "k2", Val: "v2"})
 		require.NoError(t, err)
