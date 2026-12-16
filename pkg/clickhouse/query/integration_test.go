@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	chtracing "github.com/inngest/inngest/pkg/clickhouse/tracing"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
@@ -42,8 +43,8 @@ func TestDualWriteThenClickHouseQueryRoundTrip(t *testing.T) {
 			RunID:      ulid.MustNew(ulid.Timestamp(queuedAt), rand.Reader),
 			FunctionID: uuid.New(),
 			Tenant: sv2.Tenant{
-				AccountID: uuid.New(),
-				EnvID:     uuid.New(),
+				AccountID: consts.DevServerAccountID,
+				EnvID:     consts.DevServerEnvID,
 			},
 		},
 		Config: *sv2.InitConfig(&sv2.Config{
@@ -66,7 +67,7 @@ func TestDualWriteThenClickHouseQueryRoundTrip(t *testing.T) {
 	}, endedAt)
 	l.OnEventReceived(ctx, evt)
 
-	m := Wrap(nil, h.Read).(*Manager)
+	m := Wrap(nil, h.Read, consts.DevServerAccountID, consts.DevServerEnvID).(*Manager)
 
 	require.Eventually(t, func() bool {
 		r, err := m.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: md.ID.RunID})

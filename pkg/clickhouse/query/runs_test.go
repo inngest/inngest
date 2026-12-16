@@ -2,14 +2,17 @@ package query
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/tracing/meta"
 	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -21,7 +24,7 @@ func TestWrapAndFlatSpans(t *testing.T) {
 			"delegated": {ID: uuid.New(), Name: "delegated"},
 		},
 	}
-	m := Wrap(fake, nil).(*Manager)
+	m := Wrap(fake, nil, uuid.New(), uuid.New()).(*Manager)
 	require.True(t, m.FlatSpans())
 
 	app, err := m.GetAppByName(t.Context(), uuid.New(), "delegated")
@@ -30,10 +33,9 @@ func TestWrapAndFlatSpans(t *testing.T) {
 }
 
 func TestGetTraceRunLifecycleOpenToClosed(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	queuedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
 	startedAt := queuedAt.Add(500 * time.Millisecond)
 	endedAt := startedAt.Add(750 * time.Millisecond)
@@ -118,14 +120,14 @@ func TestGetTraceRunLifecycleOpenToClosed(t *testing.T) {
 }
 
 func TestGetTraceRunNotFoundAndCronAndDeferred(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
 	_, err := m.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: ulid.MustNew(ulid.Now(), rand.Reader)})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "run not found")
 
-	accountID, envID := uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	// Cron run: no event_ids, not deferred.
@@ -171,7 +173,7 @@ func TestGetTraceRunsFiltersAndAppFnResolution(t *testing.T) {
 			{ID: fn2, Slug: "fn-two"},
 		},
 	}
-	m, ins := newTestManager(t, fake)
+	m, ins := newTestManager(t, fake, accountID, envID)
 
 	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Millisecond)
 	evt1 := ulid.MustNew(ulid.Timestamp(base), rand.Reader)
@@ -301,16 +303,15 @@ func TestGetTraceRunsFiltersAndAppFnResolution(t *testing.T) {
 	require.Len(t, got, 2)
 
 	// Propagates underlying app resolution errors
-	errMgr, _ := newTestManager(t, &fakeManager{appErr: errors.New("db-down")})
+	errMgr, _ := newTestManager(t, &fakeManager{appErr: errors.New("db-down")}, accountID, envID)
 	_, err = errMgr.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: fApp, Items: 40})
 	require.ErrorContains(t, err, "db-down")
 }
 
 func TestGetTraceRunsCursorPaginationAscAndDesc(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
 
 	// 5 runs: runs 1 & 2 share the exact same millisecond queued_at to test
@@ -405,10 +406,9 @@ func TestGetTraceRunsCursorPaginationAscAndDesc(t *testing.T) {
 }
 
 func TestGetTraceRunsByTriggerIDViaLookup(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	triggerEvt := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 	otherEvt := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
@@ -458,10 +458,9 @@ func TestGetTraceRunsByTriggerIDViaLookup(t *testing.T) {
 }
 
 func TestGetTraceRunsDeduplicatesDuplicateAndSplitRuns(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	base := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Millisecond)
 	started := base.Add(10 * time.Millisecond)
 	ended := base.Add(100 * time.Millisecond)
@@ -552,10 +551,9 @@ func TestGetTraceRunsDeduplicatesDuplicateAndSplitRuns(t *testing.T) {
 }
 
 func TestGetTraceRunsUnknownOnlyStatusReturnsEmpty(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	ended := now.Add(10 * time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
@@ -592,10 +590,9 @@ func TestGetTraceRunsUnknownOnlyStatusReturnsEmpty(t *testing.T) {
 }
 
 func TestCountTraceRunsInGoScanCap(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
 	for i := range 5 {
 		ts := base.Add(time.Duration(i) * time.Millisecond)
@@ -610,9 +607,10 @@ func TestCountTraceRunsInGoScanCap(t *testing.T) {
 	}
 
 	orig := maxCELCountScan
-	maxCELCountScan = 3
 	t.Cleanup(func() { maxCELCountScan = orig })
 
+	// Exact boundary (5 <= 5) returns the exact count.
+	maxCELCountScan = 5
 	cnt, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{
 		Filter: cqrs.GetTraceRunFilter{
 			AccountID: accountID, WorkspaceID: envID,
@@ -622,7 +620,204 @@ func TestCountTraceRunsInGoScanCap(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 3, cnt, "countTraceRunsInGo must respect maxCELCountScan cap")
+	require.Equal(t, 5, cnt)
+
+	// Exceeding the scan cap returns ErrCELScanLimitExceeded instead of silently understating count.
+	maxCELCountScan = 3
+	_, err = m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID: accountID, WorkspaceID: envID,
+			TimeField: enums.TraceRunTimeQueuedAt,
+			From:      base.Add(-time.Minute), Until: base.Add(time.Minute),
+			CEL: `!(event.data.n != 1)`,
+		},
+	})
+	require.ErrorIs(t, err, ErrCELScanLimitExceeded)
+}
+
+func TestGetTraceRunsCELScanLimitExceeded(t *testing.T) {
+	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	// Insert 5 runs ordered newest->oldest: only the oldest (i=0) matches a == b.
+	for i := range 5 {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		ended := ts.Add(time.Millisecond)
+		bVal := 2
+		if i == 0 {
+			bVal = 1
+		}
+		insertRunSpan(t, ctx, ins, runSpanSeed{
+			AccountID: accountID, EnvID: envID,
+			RunID: ulid.MustNew(ulid.Timestamp(ts), rand.Reader),
+			Name:  tracingv3.SpanNameRun, QueuedAt: ts, EndedAt: &ended,
+			Status: enums.StepStatusCompleted,
+			Inputs: json.RawMessage(fmt.Sprintf(`[{"name":"cap/page","data":{"a":1,"b":%d}}]`, bVal)),
+		})
+	}
+
+	orig := maxCELRunsScan
+	t.Cleanup(func() { maxCELRunsScan = orig })
+
+	opt := cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID: accountID, WorkspaceID: envID,
+			TimeField: enums.TraceRunTimeQueuedAt,
+			From:      base.Add(-time.Minute), Until: base.Add(time.Minute),
+			CEL: `event.data.a == event.data.b`,
+		},
+		Items: 2,
+	}
+
+	// Cap smaller than candidate count before page fills -> explicit error (never silent empty page).
+	maxCELRunsScan = 3
+	_, err := m.GetTraceRuns(ctx, opt)
+	require.ErrorIs(t, err, ErrCELScanLimitExceeded)
+
+	// Cap >= candidate count -> succeeds with the 1 matching run.
+	maxCELRunsScan = 5
+	got, err := m.GetTraceRuns(ctx, opt)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+
+	// When requested page fills within cap, succeeds even though more candidates exist beyond cap.
+	maxCELRunsScan = 3
+	optAll := opt
+	optAll.Filter.CEL = `event.data.a != event.data.b`
+	optAll.Items = 2
+	got2, err := m.GetTraceRuns(ctx, optAll)
+	require.NoError(t, err)
+	require.Len(t, got2, 2)
+}
+
+func TestSingleRecordDirectIDTenantIsolation(t *testing.T) {
+	acctA, envA := uuid.New(), uuid.New()
+	acctB, envB := uuid.New(), uuid.New()
+	appID, fnID := uuid.New(), uuid.New()
+	mA, ins := newTestManager(t, nil, acctA, envA)
+	mB, _ := newTestManager(t, nil, acctB, envB)
+	mNil, _ := newTestManager(t, nil, uuid.Nil, uuid.Nil)
+	ctx := t.Context()
+
+	now := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	ended := now.Add(10 * time.Millisecond)
+	evtID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+	childRunID := ulid.MustNew(ulid.Timestamp(now.Add(time.Millisecond)), rand.Reader)
+	deferEvtID := ulid.MustNew(ulid.Timestamp(now.Add(time.Millisecond)), rand.Reader)
+
+	// Seed event, run, step span, metadata, and defer belonging exclusively to Tenant B.
+	require.NoError(t, ins.InsertEvents(ctx, []tracingv3.Event{{
+		AccountID: acctB, EnvID: envB, InternalID: evtID,
+		ReceivedAt: now, Source: "test", EventID: "ext-b", EventName: "tenant-b/evt",
+		EventData: json.RawMessage(`{"secret":"b"}`), EventTS: now,
+	}}))
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: acctB, EnvID: envB, AppID: appID, FunctionID: fnID,
+		RunID: runID, SpanID: "root-b", Name: tracingv3.SpanNameRunQueued,
+		QueuedAt: now, Status: enums.StepStatusQueued, EventIDs: []string{evtID.String()},
+	})
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: acctB, EnvID: envB, AppID: appID, FunctionID: fnID,
+		RunID: runID, SpanID: "fin-b", Name: tracingv3.SpanNameRun,
+		QueuedAt: now, StartedAt: &now, EndedAt: &ended, Status: enums.StepStatusCompleted,
+		EventIDs: []string{evtID.String()},
+	})
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: acctB, EnvID: envB, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "trace-b", SpanID: "step-b",
+			ParentSpanID: "fin-b", Name: meta.SpanNameStep, StartTime: now, EndTime: ended,
+			Attributes: json.RawMessage(fmt.Sprintf(`{%q:"step-1"}`, meta.Attrs.StepID.Key())),
+			Output:     json.RawMessage(`{"secret":"step-b"}`),
+		},
+		{
+			AccountID: acctB, EnvID: envB, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "trace-b", SpanID: "defer-b",
+			ParentSpanID: "fin-b", Name: meta.SpanNameDefer, StartTime: now, EndTime: now,
+			Attributes: json.RawMessage(fmt.Sprintf(`{%q:"h1",%q:"u1",%q:"child-fn",%q:"Scheduled",%q:%q}`,
+				meta.Attrs.DeferHashedID.Key(), meta.Attrs.DeferUserlandID.Key(),
+				meta.Attrs.DeferFnSlug.Key(), meta.Attrs.DeferStatus.Key(),
+				meta.Attrs.DeferEventID.Key(), deferEvtID.String())),
+		},
+		{
+			AccountID: acctB, EnvID: envB, AppID: appID, FunctionID: fnID,
+			RunID: childRunID, RunQueuedAt: now.Add(time.Millisecond), TraceID: "trace-child-b", SpanID: "child-q-b",
+			Name: tracingv3.SpanNameRunQueued, StartTime: now, EndTime: now,
+			Attributes: json.RawMessage(fmt.Sprintf(`{%q:[%q],%q:"parent-fn",%q:%q}`,
+				meta.Attrs.EventIDs.Key(), deferEvtID.String(),
+				meta.Attrs.DeferParentFnSlug.Key(), meta.Attrs.DeferParentRunIDs.Key(),
+				fmt.Sprintf(`[%q]`, runID.String()))),
+		},
+	}))
+
+	// Tenant B can read all of its own records.
+	gotEvt, err := mB.GetEventByInternalID(ctx, evtID)
+	require.NoError(t, err)
+	require.Equal(t, evtID, gotEvt.ID)
+	gotRun, err := mB.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runID})
+	require.NoError(t, err)
+	require.Equal(t, runID.String(), gotRun.RunID)
+	gotByTrig, err := mB.GetTraceRunsByTriggerID(ctx, evtID)
+	require.NoError(t, err)
+	require.Len(t, gotByTrig, 1)
+	gotRoot, err := mB.GetSpansByRunID(ctx, runID)
+	require.NoError(t, err)
+	require.NotNil(t, gotRoot)
+	gotOut, err := mB.GetSpanOutput(ctx, cqrs.SpanIdentifier{RunID: runID.String(), SpanID: "step-b"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"secret":"step-b"}`, string(gotOut.Data))
+	gotStep, err := mB.GetStepSpanByStepID(ctx, runID, "step-1", uuid.Nil, uuid.Nil)
+	require.NoError(t, err)
+	require.Equal(t, "step-b", gotStep.SpanID)
+	gotDefers, err := mB.GetRunDefers(ctx, []ulid.ULID{runID})
+	require.NoError(t, err)
+	require.Len(t, gotDefers[runID], 1)
+	gotFrom, err := mB.GetRunDeferredFrom(ctx, []ulid.ULID{childRunID})
+	require.NoError(t, err)
+	require.Len(t, gotFrom[childRunID], 1)
+
+	// Tenant A CANNOT read ANY of Tenant B's records by direct ID (with or without explicit tenant args).
+	_, err = mA.GetEventByInternalID(ctx, evtID)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	evtsA, err := mA.GetEventsByInternalIDs(ctx, []ulid.ULID{evtID})
+	require.NoError(t, err)
+	require.Empty(t, evtsA)
+	evtsExprA, err := mA.GetEventsByExpressions(ctx, []string{`event.name == "tenant-b/evt"`})
+	require.NoError(t, err)
+	require.Empty(t, evtsExprA)
+	_, err = mA.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runID})
+	require.Error(t, err)
+	_, err = mA.GetTraceRun(ctx, cqrs.TraceRunIdentifier{AccountID: acctB, WorkspaceID: envB, RunID: runID})
+	require.Error(t, err)
+	byTrigA, err := mA.GetTraceRunsByTriggerID(ctx, evtID)
+	require.NoError(t, err)
+	require.Empty(t, byTrigA)
+	_, err = mA.GetSpansByRunID(ctx, runID)
+	require.Error(t, err)
+	outA, err := mA.GetSpanOutput(ctx, cqrs.SpanIdentifier{RunID: runID.String(), SpanID: "step-b"})
+	require.NoError(t, err)
+	require.Empty(t, outA.Data)
+	_, err = mA.GetStepSpanByStepID(ctx, runID, "step-1", uuid.Nil, uuid.Nil)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	_, err = mA.GetStepSpanByStepID(ctx, runID, "step-1", acctB, envB)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	defersA, err := mA.GetRunDefers(ctx, []ulid.ULID{runID})
+	require.NoError(t, err)
+	require.Empty(t, defersA)
+	fromA, err := mA.GetRunDeferredFrom(ctx, []ulid.ULID{childRunID})
+	require.NoError(t, err)
+	require.Empty(t, fromA)
+
+	// Unscoped (uuid.Nil) manager fails closed on every read.
+	_, err = mNil.GetEventByInternalID(ctx, evtID)
+	require.ErrorIs(t, err, ErrTenantScopeRequired)
+	_, err = mNil.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runID})
+	require.ErrorIs(t, err, ErrTenantScopeRequired)
+	_, err = mNil.GetSpansByRunID(ctx, runID)
+	require.ErrorIs(t, err, ErrTenantScopeRequired)
 }
 
 func TestGetRunsSkippedAndInvalidCEL(t *testing.T) {
@@ -635,10 +830,9 @@ func TestGetRunsSkippedAndInvalidCEL(t *testing.T) {
 			{ID: fnID, Slug: "skip-fn"},
 		},
 	}
-	m, ins := newTestManager(t, fake)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, fake, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
 	ended := now.Add(10 * time.Millisecond)
 

@@ -32,10 +32,9 @@ type celTestRun struct {
 }
 
 func TestGetTraceRunsCELMatchesExpressionSemantics(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	runs := []celTestRun{
 		1: {`[{"name":"x","data":{"a":1,"b":2}}]`, new(`{"data":{"ok":true}}`)},
 		2: {`[{"name":"x","data":{"a":1,"b":3}}]`, new(`{"data":{"ok":false}}`)},
@@ -131,10 +130,9 @@ func TestGetTraceRunsCELMatchesExpressionSemantics(t *testing.T) {
 }
 
 func TestGetTraceRunsCELMissingEventFields(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	inputs := []string{
 		1: `[{"name":"a","data":{}}]`,
 		2: `[{"name":"a","id":"id-2","v":"1","ts":5,"data":{}}]`,
@@ -212,10 +210,9 @@ func TestGetTraceRunsCELMissingEventFields(t *testing.T) {
 }
 
 func TestGetTraceRunsCELIncludesOpenRunsForEventFilter(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	openRunID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -255,10 +252,9 @@ func TestGetTraceRunsCELIncludesOpenRunsForEventFilter(t *testing.T) {
 }
 
 func TestGetTraceRunsCELPagesPastNonMatchingCandidates(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	const total = 3 * celMinCandidateBatch
 

@@ -24,27 +24,31 @@ const (
 	eventULIDPartitionSlack = 24 * time.Hour
 )
 
-// maxEventsByExprScan caps how many candidate events GetEventsByExpressions
-// scans before Go CEL evaluation. The cqrs.EventReader interface signature
-// takes only cel []string (with no tenant scope or pagination options), so this
-// bound prevents unbounded full-table scans. Overridable in tests.
+// maxEventsByExprScan, maxCELEventsScan, and maxCELEventsCountScan cap how
+// many candidate events Go-side CEL evaluation scans before failing with
+// ErrCELScanLimitExceeded instead of silently truncating results. Overridable
+// in tests.
 var (
 	maxEventsByExprScan   = 50_000
+	maxCELEventsScan      = 50_000
 	maxCELEventsCountScan = 50_000
 )
 
 // GetEventsByExpressions returns events matching all of the given CEL
-// expressions (ANDed together).
+// expressions (ANDed together) within the manager's bound tenant scope.
 //
-// Note: cqrs.EventReader.GetEventsByExpressions only accepts cel []string (no
-// accountID/workspaceID or pagination parameters), so callers rely on CEL
-// expressions for scoping. To keep queries bounded and deterministic on large
-// tables, candidates are ordered by (received_at DESC, internal_id DESC) and
-// capped at maxEventsByExprScan rows before Go-side exact CEL evaluation.
+// Candidates are ordered by (received_at DESC, internal_id DESC) and capped at
+// maxEventsByExprScan rows; if additional candidate rows exist beyond the cap,
+// ErrCELScanLimitExceeded is returned rather than silently truncating.
 //
 // The SQL built from cel is a superset prefilter, so every candidate is
 // re-checked with run.ExpressionHandler.MatchEventExpressions.
 func (m *Manager) GetEventsByExpressions(ctx context.Context, cel []string) ([]*cqrs.Event, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+
 	expHandler, err := run.NewExpressionHandler(ctx, run.WithExpressionHandlerExpressions(cel))
 	if err != nil {
 		return nil, fmt.Errorf("chquery: parsing CEL filter: %w", err)
@@ -58,20 +62,30 @@ func (m *Manager) GetEventsByExpressions(ctx context.Context, cel []string) ([]*
 		return nil, fmt.Errorf("chquery: converting CEL filter: %w", err)
 	}
 
-	where, args, err := chinsights.RenderWhereSQL(filters)
+	where, celArgs, err := chinsights.RenderWhereSQL(filters)
 	if err != nil {
 		return nil, fmt.Errorf("chquery: rendering CEL filter: %w", err)
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM events FINAL", eventColumns)
+	query := fmt.Sprintf("SELECT %s FROM events FINAL WHERE account_id = ? AND workspace_id = ?", eventColumns)
+	args := []any{accountID.String(), envID.String()}
 	if where != "" {
-		query += " WHERE " + where
+		query += " AND (" + where + ")"
+		args = append(args, celArgs...)
 	}
-	query += " ORDER BY received_at DESC, internal_id DESC LIMIT ?"
-	args = append(args, int64(maxEventsByExprScan))
+	query += " ORDER BY received_at DESC, internal_id DESC"
+	if maxEventsByExprScan > 0 {
+		query += " LIMIT ?"
+		args = append(args, int64(maxEventsByExprScan+1))
+	}
 
 	out := []*cqrs.Event{}
+	scanned := 0
 	err = m.eachEvent(ctx, query, args, func(evt *cqrs.Event) (bool, error) {
+		scanned++
+		if maxEventsByExprScan > 0 && scanned > maxEventsByExprScan {
+			return false, fmt.Errorf("%w: scanned more than %d candidate events; narrow the filter", ErrCELScanLimitExceeded, maxEventsByExprScan)
+		}
 		ok, err := expHandler.MatchEventExpressions(ctx, evt.GetEvent())
 		if ok {
 			out = append(out, evt)
@@ -98,72 +112,23 @@ func (m *Manager) GetEventByInternalID(ctx context.Context, internalID ulid.ULID
 	return evts[0], nil
 }
 
-// GetEventsByInternalIDs looks up events by internal ULID. It first resolves
-// (account_id, workspace_id) via events_lookup FINAL (partition-pruned by ULID
-// timestamp), then queries events FINAL pruned by both its primary key prefix
-// (account_id, workspace_id) and its weekly partition key
+// GetEventsByInternalIDs looks up events by internal ULID within the manager's
+// bound tenant scope. It queries events FINAL pruned by both its primary key
+// prefix (account_id, workspace_id) and its weekly partition key
 // (toYearWeek(fromUnixTimestamp64Milli(received_at)) with ±1 day slack).
 func (m *Manager) GetEventsByInternalIDs(ctx context.Context, ids []ulid.ULID) ([]*cqrs.Event, error) {
+	accountID, envID, err := m.requireTenant()
+	if err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 {
 		return []*cqrs.Event{}, nil
 	}
 
 	minMs, maxMs, hasBounds := ulidTimeBounds(ids)
 
-	var lookupWhere []string
-	var lookupArgs []any
-	if hasBounds {
-		lookupWhere = append(lookupWhere, "toYearWeek(ULIDStringToDateTime(internal_id)) BETWEEN toYearWeek(fromUnixTimestamp64Milli(?)) AND toYearWeek(fromUnixTimestamp64Milli(?))")
-		lookupArgs = append(lookupArgs, minMs, maxMs)
-	}
-	lookupWhere = append(lookupWhere, fmt.Sprintf("internal_id IN (%s)", makePlaceholders(len(ids))))
-	for _, id := range ids {
-		lookupArgs = append(lookupArgs, id.String())
-	}
-
-	lookupQuery := fmt.Sprintf(
-		"SELECT DISTINCT account_id, workspace_id FROM events_lookup FINAL WHERE %s",
-		strings.Join(lookupWhere, " AND "),
-	)
-	lrows, err := m.conn.Query(ctx, lookupQuery, lookupArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("chquery: querying events_lookup: %w", err)
-	}
-	defer lrows.Close()
-
-	type tenantKey struct {
-		accountID   uuid.UUID
-		workspaceID uuid.UUID
-	}
-	var tenants []tenantKey
-	for lrows.Next() {
-		var tk tenantKey
-		if err := lrows.Scan(&tk.accountID, &tk.workspaceID); err != nil {
-			return nil, fmt.Errorf("chquery: scanning events_lookup row: %w", err)
-		}
-		tenants = append(tenants, tk)
-	}
-	if err := lrows.Err(); err != nil {
-		return nil, fmt.Errorf("chquery: reading events_lookup rows: %w", err)
-	}
-	if len(tenants) == 0 {
-		return []*cqrs.Event{}, nil
-	}
-
-	var where []string
-	var args []any
-
-	if len(tenants) == 1 {
-		where = append(where, "account_id = ?", "workspace_id = ?")
-		args = append(args, tenants[0].accountID.String(), tenants[0].workspaceID.String())
-	} else {
-		clauses := make([]string, len(tenants))
-		for i, tk := range tenants {
-			clauses[i] = "(account_id = ? AND workspace_id = ?)"
-			args = append(args, tk.accountID.String(), tk.workspaceID.String())
-		}
-		where = append(where, "("+strings.Join(clauses, " OR ")+")")
-	}
+	where := []string{"account_id = ?", "workspace_id = ?"}
+	args := []any{accountID.String(), envID.String()}
 
 	if hasBounds {
 		slackMs := eventULIDPartitionSlack.Milliseconds()
@@ -189,12 +154,19 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	acct, env, ok, err := m.resolveTenant(accountID, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return []*cqrs.Event{}, nil
+	}
 
 	query := fmt.Sprintf(
 		"SELECT %s FROM events FINAL WHERE account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?",
 		eventColumns,
 	)
-	args := []any{accountID.String(), workspaceID.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
+	args := []any{acct.String(), env.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
 
 	if opts.Cursor != nil {
 		query += " AND internal_id < ?"
@@ -228,15 +200,26 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 	batch := int(celCandidateBatch(uint(opts.Limit)))
 	out := []*cqrs.Event{}
 	var after *ulid.ULID
+	totalScanned := 0
 	for {
+		batchLimit := batch
+		if maxCELEventsScan > 0 {
+			remaining := maxCELEventsScan - totalScanned
+			if batchLimit > remaining+1 {
+				batchLimit = remaining + 1
+			}
+		}
 		batchQuery, batchArgs := query, append([]any{}, args...)
 		if after != nil {
 			batchQuery += " AND internal_id < ?"
 			batchArgs = append(batchArgs, after.String())
 		}
 		scanned := 0
-		err := m.eachEvent(ctx, batchQuery+" ORDER BY internal_id DESC LIMIT ?", append(batchArgs, int64(batch)), func(evt *cqrs.Event) (bool, error) {
+		err := m.eachEvent(ctx, batchQuery+" ORDER BY internal_id DESC LIMIT ?", append(batchArgs, int64(batchLimit)), func(evt *cqrs.Event) (bool, error) {
 			scanned++
+			if maxCELEventsScan > 0 && totalScanned+scanned > maxCELEventsScan {
+				return false, fmt.Errorf("%w: scanned more than %d candidate events; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELEventsScan)
+			}
 			id := evt.ID
 			after = &id
 			ok, err := cel.matcher.MatchEventExpressions(ctx, evt.GetEvent())
@@ -249,7 +232,8 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 		if err != nil {
 			return nil, err
 		}
-		if len(out) >= opts.Limit || scanned < batch {
+		totalScanned += scanned
+		if len(out) >= opts.Limit || scanned < batchLimit {
 			return out, nil
 		}
 	}
@@ -262,9 +246,16 @@ func (m *Manager) GetEventsCount(ctx context.Context, accountID, workspaceID uui
 	if err := opts.Validate(); err != nil {
 		return 0, err
 	}
+	acct, env, ok, err := m.resolveTenant(accountID, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
 
 	whereClause := "FROM events FINAL WHERE account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?"
-	args := []any{accountID.String(), workspaceID.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
+	args := []any{acct.String(), env.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
 
 	if len(opts.Names) > 0 {
 		for _, name := range opts.Names {
@@ -289,9 +280,20 @@ func (m *Manager) GetEventsCount(ctx context.Context, accountID, workspaceID uui
 		return scanCount(ctx, m.conn, "SELECT count() AS c "+whereClause, args...)
 	}
 
+	countQuery := "SELECT " + eventColumns + " " + whereClause + " ORDER BY internal_id DESC"
+	countArgs := append([]any{}, args...)
+	if maxCELEventsCountScan > 0 {
+		countQuery += " LIMIT ?"
+		countArgs = append(countArgs, int64(maxCELEventsCountScan+1))
+	}
+
 	var n int64
-	countArgs := append(append([]any{}, args...), int64(maxCELEventsCountScan))
-	err = m.eachEvent(ctx, "SELECT "+eventColumns+" "+whereClause+" ORDER BY internal_id DESC LIMIT ?", countArgs, func(evt *cqrs.Event) (bool, error) {
+	scanned := 0
+	err = m.eachEvent(ctx, countQuery, countArgs, func(evt *cqrs.Event) (bool, error) {
+		scanned++
+		if maxCELEventsCountScan > 0 && scanned > maxCELEventsCountScan {
+			return false, fmt.Errorf("%w: scanned more than %d candidate events; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELEventsCountScan)
+		}
 		ok, err := cel.matcher.MatchEventExpressions(ctx, evt.GetEvent())
 		if ok {
 			n++

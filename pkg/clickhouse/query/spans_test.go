@@ -18,10 +18,9 @@ import (
 )
 
 func TestGetSpansByRunIDTreeStepsExtendedTraceAndMetadata(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -178,9 +177,9 @@ func TestGetSpansByRunIDTreeStepsExtendedTraceAndMetadata(t *testing.T) {
 }
 
 func TestGetSpansByRunIDRootSelection(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	// Still-running function: executor.run.started wins over executor.run.queued regardless of order.
@@ -249,7 +248,8 @@ func TestGetSpansByRunIDRootSelection(t *testing.T) {
 }
 
 func TestGetSpanOutputSplitColumnsAndInputSpanID(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
 	_, err := m.GetSpanOutput(ctx, cqrs.SpanIdentifier{})
@@ -257,7 +257,6 @@ func TestGetSpanOutputSplitColumnsAndInputSpanID(t *testing.T) {
 	_, err = m.GetSpanOutput(ctx, cqrs.SpanIdentifier{SpanID: "only-span"})
 	require.Error(t, err)
 
-	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -302,10 +301,9 @@ func TestGetSpanOutputSplitColumnsAndInputSpanID(t *testing.T) {
 }
 
 func TestGetStepSpanByStepID(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -367,10 +365,9 @@ func TestGetStepSpanByStepID(t *testing.T) {
 }
 
 func TestRunTraceGroupsStepsBySpanPath(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 	path, err := json.Marshal([]meta.SpanPathElement{{ID: "agent", Name: "Research agent", Kind: "agent"}})
@@ -441,10 +438,9 @@ func TestRunTraceGroupsStepsBySpanPath(t *testing.T) {
 }
 
 func TestGetSpansByRunIDSkipsMalformedMetadataAndOrdersDeterministically(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -488,21 +484,30 @@ func TestGetSpansByRunIDSkipsMalformedMetadataAndOrdersDeterministically(t *test
 }
 
 func TestGetSpanOutputTenantScopingAndDeterministicOrder(t *testing.T) {
-	m, ins := newTestManager(t, nil)
-	ctx := t.Context()
-
 	acctA, envA := uuid.New(), uuid.New()
 	acctB, envB := uuid.New(), uuid.New()
+	mA, ins := newTestManager(t, nil, acctA, envA)
+	mB, _ := newTestManager(t, nil, acctB, envB)
+	ctx := t.Context()
+
 	appID, fnID := uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
-	// Two tenants sharing the same (run_id, span_id) with distinct end_time and output.
+	// Two tenants sharing the same (run_id, span_id) with distinct end_time and output,
+	// plus a second newer row for tenant A to verify deterministic end_time DESC ordering.
 	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
 		{
 			AccountID: acctA, EnvID: envA, AppID: appID, FunctionID: fnID,
 			RunID: runID, RunQueuedAt: now, TraceID: "t", SpanID: "shared-span",
 			Name: meta.SpanNameStep, StartTime: now, EndTime: now.Add(10 * time.Millisecond),
+			Attributes: json.RawMessage(`{}`),
+			Output:     json.RawMessage(`{"tenant":"A-old"}`),
+		},
+		{
+			AccountID: acctA, EnvID: envA, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t", SpanID: "shared-span",
+			Name: meta.SpanNameStep, StartTime: now, EndTime: now.Add(20 * time.Millisecond),
 			Attributes: json.RawMessage(`{}`),
 			Output:     json.RawMessage(`{"tenant":"A"}`),
 		},
@@ -515,31 +520,25 @@ func TestGetSpanOutputTenantScopingAndDeterministicOrder(t *testing.T) {
 		},
 	}))
 
-	// Tenant-scoped lookups return each tenant's own output strictly.
-	outA, err := m.GetSpanOutput(ctx, cqrs.SpanIdentifier{
-		AccountID: acctA, WorkspaceID: envA, RunID: runID.String(), SpanID: "shared-span",
+	// Tenant A's manager always returns tenant A's latest row, even when SpanIdentifier omits tenant IDs.
+	outA, err := mA.GetSpanOutput(ctx, cqrs.SpanIdentifier{
+		RunID: runID.String(), SpanID: "shared-span",
 	})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"tenant":"A"}`, string(outA.Data))
 
-	outB, err := m.GetSpanOutput(ctx, cqrs.SpanIdentifier{
+	// Tenant B's manager returns tenant B's row strictly.
+	outB, err := mB.GetSpanOutput(ctx, cqrs.SpanIdentifier{
 		AccountID: acctB, WorkspaceID: envB, RunID: runID.String(), SpanID: "shared-span",
 	})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"tenant":"B"}`, string(outB.Data))
 
-	// Wrong tenant returns empty SpanOutput.
-	outNone, err := m.GetSpanOutput(ctx, cqrs.SpanIdentifier{
-		AccountID: uuid.New(), WorkspaceID: uuid.New(), RunID: runID.String(), SpanID: "shared-span",
+	// Tenant A's manager refuses cross-tenant SpanIdentifier requests.
+	outCross, err := mA.GetSpanOutput(ctx, cqrs.SpanIdentifier{
+		AccountID: acctB, WorkspaceID: envB, RunID: runID.String(), SpanID: "shared-span",
 	})
 	require.NoError(t, err)
-	require.Empty(t, outNone.Data)
-	require.Empty(t, outNone.Input)
-
-	// Unscoped lookup deterministically selects the latest end_time DESC row (tenant B).
-	outLatest, err := m.GetSpanOutput(ctx, cqrs.SpanIdentifier{
-		RunID: runID.String(), SpanID: "shared-span",
-	})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"tenant":"B"}`, string(outLatest.Data))
+	require.Empty(t, outCross.Data)
+	require.Empty(t, outCross.Input)
 }

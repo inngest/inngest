@@ -24,10 +24,10 @@ func deferAttrsJSON(t *testing.T, fields map[string]any) json.RawMessage {
 }
 
 func TestGetRunDefersSingleAfterRun(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
-	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -56,10 +56,10 @@ func TestGetRunDefersSingleAfterRun(t *testing.T) {
 }
 
 func TestGetRunDefersMergesAbortOverAfterRun(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
-	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 
@@ -98,10 +98,10 @@ func TestGetRunDefersMergesAbortOverAfterRun(t *testing.T) {
 }
 
 func TestGetRunDefersResolvesChildRunIDViaEventRunsLookup(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
-	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 	childRunID := ulid.MustNew(ulid.Timestamp(now.Add(10*time.Millisecond)), rand.Reader)
@@ -146,7 +146,7 @@ func TestGetRunDefersResolvesChildRunIDViaEventRunsLookup(t *testing.T) {
 }
 
 func TestGetRunDefersEmpty(t *testing.T) {
-	m, _ := newTestManager(t, nil)
+	m, _ := newTestManager(t, nil, uuid.New(), uuid.New())
 	ctx := t.Context()
 
 	out, err := m.GetRunDefers(ctx, nil)
@@ -159,10 +159,10 @@ func TestGetRunDefersEmpty(t *testing.T) {
 }
 
 func TestGetRunDeferredFrom(t *testing.T) {
-	m, ins := newTestManager(t, nil)
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
 	ctx := t.Context()
 
-	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	childRunID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
 	normalRunID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
