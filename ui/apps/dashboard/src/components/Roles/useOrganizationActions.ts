@@ -10,6 +10,7 @@ export type Organization = NonNullable<
 export type Member = {
   id: string;
   email: string;
+  name?: string;
   joined: string;
   role: string;
   clerkUserId?: string;

@@ -6,7 +6,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@inngest/components/Tooltip';
-import { RiUserUnfollowLine } from '@remixicon/react';
 
 import type {
   Member,
@@ -32,11 +31,11 @@ export function MemberActions({
       <TooltipTrigger asChild>
         <Button
           aria-label={self ? 'Leave organization' : 'Remove ' + member.email}
-          kind="danger"
-          appearance="ghost"
+          kind={self ? 'danger' : 'secondary'}
+          appearance={self ? 'ghost' : 'outlined'}
           size="small"
           disabled={busy}
-          icon={<RiUserUnfollowLine />}
+          label={self ? 'Leave' : 'Remove'}
           onClick={() => select({ member, action: self ? 'leave' : 'remove' })}
         />
       </TooltipTrigger>

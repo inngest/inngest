@@ -273,30 +273,39 @@ it('retries a timed out check on focus and uses the new grants', () => {
   expect(screen.getByText('keys list')).toBeTruthy();
 });
 
-it('keeps the page through a network error, disables writes and honors revocation', () => {
-  mocks.permissions = ['event_keys:read:list', 'billing:write:manage'];
-  const { rerender } = render(<KeysPage />);
-  expect(screen.getByText(/billing/)).toBeTruthy();
-  act(() => {
-    window.dispatchEvent(new Event('focus'));
-  });
-  expect(mocks.refresh).toHaveBeenCalledOnce();
-  mocks.error = { networkError: new Error('offline'), graphQLErrors: [] };
-  mocks.permissions = null;
-  rerender(<KeysPage />);
-  expect(screen.getByText('keys list')).toBeTruthy();
-  expect(screen.getByRole('status').textContent).toContain(
-    'Changes are disabled',
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-  expect(mocks.refresh).toHaveBeenCalledWith({ requestPolicy: 'network-only' });
-  expect(screen.queryByText(/billing/)).toBeNull();
-  mocks.error = false;
-  mocks.permissions = [];
-  rerender(<KeysPage />);
-  expect(screen.queryByText('keys list')).toBeNull();
-  expect(screen.getByRole('alert').textContent).toContain('admin');
-});
+it.each([undefined, 429, 503])(
+  'keeps reads and disables writes on transient refetch failure (%s)',
+  (status) => {
+    mocks.permissions = ['event_keys:read:list', 'billing:write:manage'];
+    const { rerender } = render(<KeysPage />);
+    expect(screen.getByText(/billing/)).toBeTruthy();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mocks.refresh).toHaveBeenCalledOnce();
+    mocks.error = {
+      networkError: new Error('temporary failure'),
+      response: status ? { status } : undefined,
+      graphQLErrors: [],
+    };
+    mocks.permissions = null;
+    rerender(<KeysPage />);
+    expect(screen.getByText('keys list')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain(
+      'Changes are disabled',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(mocks.refresh).toHaveBeenCalledWith({
+      requestPolicy: 'network-only',
+    });
+    expect(screen.queryByText(/billing/)).toBeNull();
+    mocks.error = false;
+    mocks.permissions = [];
+    rerender(<KeysPage />);
+    expect(screen.queryByText('keys list')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('admin');
+  },
+);
 
 it('discards prior access on authentication failure', () => {
   mocks.permissions = ['event_keys:read:list'];
@@ -333,6 +342,16 @@ it('treats a missing session as a failed check, not a role denial', () => {
     'Couldn’t check your access',
   );
   expect(screen.queryByText('keys list')).toBeNull();
+});
+
+it('requires app sync access before rendering unattached syncs', () => {
+  mocks.routeId = '/_authed/env/$envSlug/unattached-syncs/';
+  mocks.permissions = ['functions:read:list'];
+  const { rerender } = render(<KeysPage />);
+  expect(screen.getByRole('alert').textContent).toContain('don’t have access');
+  mocks.permissions = ['apps:read:list_syncs'];
+  rerender(<KeysPage />);
+  expect(screen.getByText('keys list')).toBeTruthy();
 });
 
 it('allows metrics readers to open Overview without granting billing access', () => {
