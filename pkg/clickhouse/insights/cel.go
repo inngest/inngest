@@ -723,7 +723,7 @@ func parseCELFieldPath(fieldPath string) []any {
 		case '[':
 			flush()
 			rest := fieldPath[i+1:]
-			end := strings.IndexByte(rest, ']')
+			end := findClosingCELBracket(rest)
 			var key string
 			if end >= 0 {
 				key = rest[:end]
@@ -749,4 +749,29 @@ func parseCELFieldPath(fieldPath string) []any {
 	}
 	flush()
 	return out
+}
+
+func findClosingCELBracket(s string) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			continue
+		}
+		if ch == ']' {
+			return i
+		}
+	}
+	return -1
 }

@@ -36,6 +36,30 @@ var (
 	errResultTooLarge = errors.New("insights: result too large")
 )
 
+// queryParamStringEscaper escapes raw Go strings for ClickHouse's
+// deserializeTextEscaped (TSV-escaped) query parameter parser. Unlike
+// clickhouse.Named, clickhouse.WithParameters passes parameter values through
+// untouched to the wire encoder, so backslashes and control characters must be
+// escaped here to round-trip faithfully.
+var queryParamStringEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	"\t", `\t`,
+	"\n", `\n`,
+	"\r", `\r`,
+	"\x00", `\0`,
+)
+
+func escapeQueryParameters(params clickhouse.Parameters) clickhouse.Parameters {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make(clickhouse.Parameters, len(params))
+	for k, v := range params {
+		out[k] = queryParamStringEscaper.Replace(v)
+	}
+	return out
+}
+
 func hitExecuteTimeout(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), errExecuteTimeout)
 }
@@ -134,7 +158,7 @@ func Execute(
 		clickhouse.WithSettings(settings),
 	}
 	if len(tr.Params) > 0 {
-		chOpts = append(chOpts, clickhouse.WithParameters(tr.Params))
+		chOpts = append(chOpts, clickhouse.WithParameters(escapeQueryParameters(tr.Params)))
 	}
 	chCtx := clickhouse.Context(execCtx, chOpts...)
 

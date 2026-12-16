@@ -20,6 +20,9 @@ type ShortCircuitResult struct {
 // registry. ok is false for any other SQL, so callers fall through to
 // Transpile + Execute.
 func TryShortCircuit(sql string) (result *ShortCircuitResult, ok bool, err error) {
+	if len(sql) > maxQueryBytes {
+		return nil, false, nil
+	}
 	// Lex to strip comments cleanly and handle whitespace/quoting consistently.
 	tokens, lexErr := lexSQL(sql)
 	if lexErr != nil {

@@ -51,6 +51,15 @@ func (t token) upper() string {
 // are stripped while setting HadComment on the following token so the rewriter
 // never preserves comment text into the executed SQL.
 func lexSQL(src string) ([]token, error) {
+	if idx := strings.IndexByte(src, 0); idx >= 0 {
+		return nil, &ValidationError{
+			Pos:     offsetToPosition(src, idx),
+			End:     offsetToPosition(src, idx+1),
+			Code:    "syntax-error",
+			Message: "NUL byte is not allowed in SQL",
+		}
+	}
+
 	var tokens []token
 	n := len(src)
 	i := 0
@@ -409,4 +418,24 @@ func isIdentStart(c byte) bool {
 
 func isIdentPart(c byte) bool {
 	return isIdentStart(c) || isDigit(c)
+}
+
+func offsetToPosition(src string, offset int) Position {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(src) {
+		offset = len(src)
+	}
+	line := 1
+	col := 1
+	for i := 0; i < offset; i++ {
+		if src[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return Position{Offset: offset, Line: line, Column: col}
 }

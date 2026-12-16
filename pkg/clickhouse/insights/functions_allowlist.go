@@ -668,7 +668,6 @@ var allowedSimpleFunctions = map[string]bool{
 	"now64":                                       true,
 	"nowInBlock":                                  false,
 	"nullIn":                                      false,
-	"nullInIgnoreSet":                             false,
 	"nullif":                                      true,
 	"octet_length":                                true,
 	"or":                                          false,
