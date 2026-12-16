@@ -1,6 +1,7 @@
 package queuebench
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"runtime"
@@ -112,6 +113,11 @@ func runParallelQueue(b *testing.B, count, jobs int, mixed bool) {
 	for worker, target := range targets {
 		ptr, sh := target.ptr, shards[target.shardID]
 		wg.Go(func() {
+			// Give each worker its own cancelable context (matching per-RPC
+			// contexts in TCP handlers) so workers across shards do not
+			// contend on b.Context().Done()'s single internal channel lock.
+			workerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			var buf [8]byte
 			// give each scope the same share of the work even when several
 			// scopes route to one shard.
@@ -120,7 +126,7 @@ func runParallelQueue(b *testing.B, count, jobs int, mixed bool) {
 				binary.LittleEndian.PutUint64(buf[:], seq)
 				now := time.Now().UnixMilli()
 				err := sh.WithTable(func(t *engine.Table) error {
-					_, err := t.Enqueue(ctx, queue.EnqueueReq{
+					_, err := t.Enqueue(workerCtx, queue.EnqueueReq{
 						Pointer: ptr, ItemID: buf[:], GroupID: MakeGroupID(now, seq), AtMS: now, Payload: payload,
 					})
 					return err
@@ -135,7 +141,7 @@ func runParallelQueue(b *testing.B, count, jobs int, mixed bool) {
 				var claim queue.ClaimBatchResp
 				err = sh.WithTable(func(t *engine.Table) error {
 					var err error
-					claim, err = t.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+					claim, err = t.ClaimBatch(workerCtx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1})
 					return err
 				})
 				if err != nil || len(claim.Items) != 1 {
@@ -144,7 +150,7 @@ func runParallelQueue(b *testing.B, count, jobs int, mixed bool) {
 				}
 				it := claim.Items[0]
 				if err := sh.WithTable(func(t *engine.Table) error {
-					return t.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken})
+					return t.AckLease(workerCtx, queue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken})
 				}); err != nil {
 					b.Error(err)
 					return

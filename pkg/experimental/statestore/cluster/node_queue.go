@@ -1016,9 +1016,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var expMS int64
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
-			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
+			var scope stqueue.ScopePath
 			var opErr error
-			expMS, opErr = qTbl.ConfirmLeaseWithExpiry(ctx, req.Req)
+			expMS, scope, opErr = qTbl.ConfirmLeaseWithExpiryAndScope(ctx, req.Req)
+			out.attributeQueue(scope)
 			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1045,9 +1046,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var expMS int64
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
-			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
+			var scope stqueue.ScopePath
 			var opErr error
-			expMS, opErr = qTbl.ExtendLeaseWithExpiry(ctx, req.Req)
+			expMS, scope, opErr = qTbl.ExtendLeaseWithExpiryAndScope(ctx, req.Req)
+			out.attributeQueue(scope)
 			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1073,8 +1075,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, out, encErr
 		}
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
-			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
-			return qTbl.AckLease(ctx, req.Req)
+			scope, opErr := qTbl.AckLeaseWithScope(ctx, req.Req)
+			out.attributeQueue(scope)
+			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
@@ -1113,8 +1116,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
-			out.attributeQueue(qTbl.LeaseScope(req.Req.ItemIDHash, req.Req.LeaseToken))
-			return qTbl.Requeue(ctx, req.Req)
+			scope, opErr := qTbl.RequeueWithScope(ctx, req.Req)
+			out.attributeQueue(scope)
+			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
@@ -1280,9 +1284,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		var results []stqueue.EnqueueResp
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
-			out.attributeQueue(qTbl.LeaseScope(req.Req.Ack.ItemIDHash, req.Req.Ack.LeaseToken))
+			var scope stqueue.ScopePath
 			var opErr error
-			results, opErr = qTbl.CommitLease(ctx, req.Req)
+			results, scope, opErr = qTbl.CommitLeaseWithScope(ctx, req.Req)
+			out.attributeQueue(scope)
 			return opErr
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)

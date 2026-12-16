@@ -194,19 +194,21 @@ retry:
 	}
 	var dupL0 bool
 	var dupL0GID [16]byte
-	t.l0.WithEntry(itemHash, func(ent l0Entry) {
-		if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.ItemID) {
-			dupL0 = true
-			dupL0GID = ent.Entry.GroupID
-		} else {
-			residentMismatch = true
+	if t.l0ItemCount.Load() > 0 {
+		t.l0.WithEntry(itemHash, func(ent l0Entry) {
+			if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.ItemID) {
+				dupL0 = true
+				dupL0GID = ent.Entry.GroupID
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupL0 {
+			st.mu.Unlock()
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupL0GID}, queue.ErrDuplicateItem
 		}
-	})
-	if dupL0 {
-		st.mu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
-		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupL0GID}, queue.ErrDuplicateItem
 	}
 	t.trackerMu.Lock()
 	existingRef, existingGID, tracked := t.tracker.GetByItem(itemHash)
@@ -957,17 +959,21 @@ func (t *Table) ConfirmLease(ctx context.Context, req queue.ConfirmLeaseReq) err
 // and extends its expiry by req.LeaseTTLMS (defaults to DefaultLeaseTTLMS),
 // returning the committed server LeaseExpiresAtMS.
 func (t *Table) ConfirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLeaseReq) (int64, error) {
+	return t.confirmLeaseWithExpiry(ctx, req, nil)
+}
+
+func (t *Table) confirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLeaseReq, scopeOut *queue.ScopePath) (int64, error) {
 	ttl := req.LeaseTTLMS
 	if ttl <= 0 {
 		ttl = t.defaultLeaseTTL
 	}
-	return t.ExtendLeaseWithExpiry(ctx, queue.ExtendLeaseReq{
+	return t.extendLeaseWithExpiry(ctx, queue.ExtendLeaseReq{
 		ItemIDHash:    req.ItemIDHash,
 		LeaseToken:    req.LeaseToken,
 		NewLeaseTTLMS: ttl,
 		Confirm:       true,
 		ClientID:      req.ClientID,
-	})
+	}, scopeOut)
 }
 
 // ConfirmLeaseBatch transitions multiple provisional leases (Provisional: true -> false)
@@ -1121,6 +1127,10 @@ func (t *Table) ExtendLease(ctx context.Context, req queue.ExtendLeaseReq) error
 // ExtendLeaseWithExpiry extends (and optionally confirms) an active lease and
 // returns the committed server LeaseExpiresAtMS.
 func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLeaseReq) (int64, error) {
+	return t.extendLeaseWithExpiry(ctx, req, nil)
+}
+
+func (t *Table) extendLeaseWithExpiry(ctx context.Context, req queue.ExtendLeaseReq, scopeOut *queue.ScopePath) (int64, error) {
 	if t.closed.Load() {
 		return 0, queue.ErrClosed
 	}
@@ -1145,6 +1155,9 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 		}
 		t.telemetry.RecordStaleTokenReject(nowMS, cid)
 		return 0, queue.ErrInvalidLease
+	}
+	if scopeOut != nil {
+		*scopeOut = cur.Pointer.Scope
 	}
 	if cur.Flags&queue.ItemFlagFinalize == 0 && t.tombstones.HasAny() {
 		gLSN, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
@@ -1197,6 +1210,10 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 
 // AckLease permanently acknowledges and removes an active lease.
 func (t *Table) AckLease(ctx context.Context, req queue.AckLeaseReq) error {
+	return t.ackLease(ctx, req, nil)
+}
+
+func (t *Table) ackLease(ctx context.Context, req queue.AckLeaseReq, scopeOut *queue.ScopePath) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
 	}
@@ -1214,6 +1231,9 @@ func (t *Table) AckLease(ctx context.Context, req queue.AckLeaseReq) error {
 		}
 		t.telemetry.RecordStaleTokenReject(nowMS, cid)
 		return queue.ErrInvalidLease
+	}
+	if scopeOut != nil {
+		*scopeOut = cur.Pointer.Scope
 	}
 
 	mut := Mutation{
@@ -1377,6 +1397,10 @@ func (t *Table) AckLeaseBatch(ctx context.Context, req queue.AckLeaseBatchReq) (
 // CommitLease atomically acknowledges req.Ack and enqueues all req.Next items
 // in a single WAL record (zero crash window between ack and enqueue-next).
 func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]queue.EnqueueResp, error) {
+	return t.commitLease(ctx, req, nil)
+}
+
+func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scopeOut *queue.ScopePath) ([]queue.EnqueueResp, error) {
 	if t.closed.Load() {
 		return nil, queue.ErrClosed
 	}
@@ -1394,6 +1418,9 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 		}
 		t.telemetry.RecordStaleTokenReject(nowMS, cid)
 		return nil, queue.ErrInvalidLease
+	}
+	if scopeOut != nil {
+		*scopeOut = ackedCur.Pointer.Scope
 	}
 	muts := make([]Mutation, 0, 1+len(req.Next))
 	muts = append(muts, Mutation{
@@ -1725,6 +1752,10 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 
 // Requeue returns a leased item back into the queue at req.NewAtMS.
 func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
+	return t.requeue(ctx, req, nil)
+}
+
+func (t *Table) requeue(ctx context.Context, req queue.RequeueReq, scopeOut *queue.ScopePath) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
 	}
@@ -1755,6 +1786,9 @@ func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
 	if !ok {
 		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
 		return queue.ErrInvalidLease
+	}
+	if scopeOut != nil {
+		*scopeOut = cur.Pointer.Scope
 	}
 	if req.ReplacePayload && cur.Flags&queue.ItemFlagFinalize != 0 {
 		return fmt.Errorf("statestore/queue: Requeue cannot replace payload of finalize job: %w", queue.ErrInvalidArg)

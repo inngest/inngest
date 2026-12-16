@@ -1354,6 +1354,17 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		return nil
 	}
 	ptrHash := m.Pointer.PointerHash()
+	// Pre-allocate the packed arena chunk off st.mu so arena.mu and payload
+	// memcpy do not extend stripe lock hold time.  allocErr is deferred until
+	// after all deterministic reject checks so replica reject precedence is
+	// unchanged; unused handles are freed after st.mu.Unlock().
+	h, encLen, allocErr := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
+	allocConsumed := false
+	defer func() {
+		if allocErr == nil && !allocConsumed {
+			_ = t.arena.Free(h)
+		}
+	}()
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
@@ -1397,22 +1408,26 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	}
 	var dupL0 bool
 	var dupL0GID [16]byte
-	t.l0.WithEntry(m.ItemIDHash, func(ent l0Entry) {
-		if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, m.ItemID) {
-			dupL0 = true
-			dupL0GID = ent.Entry.GroupID
-		} else {
-			residentMismatch = true
+	if t.l0ItemCount.Load() > 0 {
+		t.l0.WithEntry(m.ItemIDHash, func(ent l0Entry) {
+			if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, m.ItemID) {
+				dupL0 = true
+				dupL0GID = ent.Entry.GroupID
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupL0 {
+			st.mu.Unlock()
+			if out != nil {
+				out.err = queue.ErrDuplicateItem
+				out.existingGroupID = dupL0GID
+			}
+			return nil
 		}
-	})
-	if dupL0 {
-		st.mu.Unlock()
-		if out != nil {
-			out.err = queue.ErrDuplicateItem
-			out.existingGroupID = dupL0GID
-		}
-		return nil
 	}
+	var trackerCapErr error
+	var trackerCapChecked bool
 	t.trackerMu.Lock()
 	existingRef, existingGID, tracked := t.tracker.GetByItem(m.ItemIDHash)
 	var otherHotPtr queue.PointerKey
@@ -1445,6 +1460,10 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 				out.existingGroupID = it.Item.GroupID
 			}
 			return nil
+		}
+		if !tracked {
+			trackerCapErr = t.tracker.EnsureCapacity(1)
+			trackerCapChecked = true
 		}
 	}
 	t.trackerMu.Unlock()
@@ -1557,16 +1576,18 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return errApplyColdCacheStale
 		}
 	}
-	t.trackerMu.Lock()
-	if err := t.tracker.EnsureCapacity(1); err != nil {
+	if !trackerCapChecked {
+		t.trackerMu.Lock()
+		trackerCapErr = t.tracker.EnsureCapacity(1)
 		t.trackerMu.Unlock()
+	}
+	if trackerCapErr != nil {
 		st.mu.Unlock()
 		if out != nil {
-			out.err = err
+			out.err = trackerCapErr
 		}
-		return err
+		return trackerCapErr
 	}
-	t.trackerMu.Unlock()
 	if supersedeItemTomb {
 		if err := t.tombstones.EnsureSupersededCapacity(1); err != nil {
 			st.mu.Unlock()
@@ -1577,9 +1598,9 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 	}
 
-	h, encLen, err := t.applyAllocPackedItemLocked(m.ItemID, m.ConstraintKeys, m.Payload)
-	if err != nil {
+	if allocErr != nil {
 		st.mu.Unlock()
+		err := allocErr
 		if errors.Is(err, errArenaOutOfMemory) {
 			err = queue.ErrArenaFull
 		}
@@ -1612,7 +1633,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		farFuture := m.AtMS > m.NowMS+L0MaxHorizonMS
 		added, _ := t.l0.Add(m.Pointer, entry, farFuture)
 		if !added {
-			_ = t.arena.Free(h)
 			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
 			if out != nil {
@@ -1620,6 +1640,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			}
 			return nil
 		}
+		allocConsumed = true
 		ps.l0Count++
 		ps.stateRev++
 		t.l0ItemCount.Add(1)
@@ -1639,7 +1660,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 	} else {
 		if !ps.hw.Insert(entry) {
-			_ = t.arena.Free(h)
 			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
 			if out != nil {
@@ -1647,6 +1667,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			}
 			return nil
 		}
+		allocConsumed = true
 		ps.stateRev++
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)

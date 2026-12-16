@@ -428,8 +428,10 @@ func (a *Arena) ReserveBytes(needed int64) (int64, bool) {
 	if needed <= 0 || atomic.LoadInt64(&a.maxBytes) <= 0 {
 		return 0, true
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	// RLock lets concurrent Enqueue reservations proceed in parallel via CAS
+	// while remaining mutually exclusive with SetMaxBytes, Close, and Alloc.
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	if a.closed {
 		return 0, false
 	}
@@ -437,11 +439,15 @@ func (a *Arena) ReserveBytes(needed int64) (int64, bool) {
 	if maxBytes <= 0 {
 		return 0, true
 	}
-	if a.allocBytes.Load()+a.reservedBytes.Load()+needed > maxBytes {
-		return 0, false
+	for {
+		cur := a.reservedBytes.Load()
+		if a.allocBytes.Load()+cur+needed > maxBytes {
+			return 0, false
+		}
+		if a.reservedBytes.CompareAndSwap(cur, cur+needed) {
+			return needed, true
+		}
 	}
-	a.reservedBytes.Add(needed)
-	return needed, true
 }
 
 // ReservePacked atomically pre-reserves chunk bytes for sizes against maxBytes.
