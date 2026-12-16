@@ -308,8 +308,18 @@ func TestKVStatestoreValidationAndIsolation(t *testing.T) {
 			want: kv.ErrKeyTooLong,
 		},
 		{
+			name: "directory too long",
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Directory: strings.Repeat("d", kv.MaxDirectoryLen+1), Key: "k"},
+			want: kv.ErrDirectoryTooLong,
+		},
+		{
+			name: "invalid directory",
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Directory: "bad/dir", Key: "k"},
+			want: kv.ErrInvalidDirectory,
+		},
+		{
 			name: "invalid key",
-			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: "bad:key"},
+			key:  kv.Key{Tenant: tenantA, Namespace: "ns", Key: "bad/key"},
 			want: kv.ErrInvalidKey,
 		},
 	}
@@ -1301,5 +1311,336 @@ func TestStorePeekRetriesOnClearAndRecreateAcrossPages(t *testing.T) {
 				t.Fatalf("iter %d: Peek returned partial prefix of cleared list: len=%d (want 0 or %d)", iter, len(got), itemCount)
 			}
 		}
+	})
+}
+
+func TestStoreDirectoryAndRange(t *testing.T) {
+	tc := newTestCluster(t, false)
+	defer tc.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tenant := domain.NewTenant(uuid.New(), uuid.New())
+	dirA := "vol:01J9ABCDEF0123456789"
+	dirB := "vol:01J9OTHER"
+
+	t.Run("DirectoryRoundTripOnValueAndListOps", func(t *testing.T) {
+		dirKey := kv.Key{
+			Tenant:    tenant,
+			Namespace: "fs_ns",
+			Directory: dirA,
+			Key:       "node:root",
+		}
+		flatKey := kv.Key{
+			Tenant:    tenant,
+			Namespace: "fs_ns",
+			Key:       "node:root",
+		}
+
+		// Directory key and flat key with identical name are independent.
+		exp := time.Now().UTC().Add(time.Hour).Truncate(time.Millisecond)
+		setDir, err := tc.store.Set(ctx, kv.Entry{
+			Key:   dirKey,
+			Value: json.RawMessage(`{"scope":"dir"}`),
+		}, kv.WithExpiresAt(exp))
+		require.NoError(t, err)
+		require.Equal(t, dirKey, setDir.Key)
+		require.Greater(t, setDir.Version, int64(0))
+		require.Equal(t, exp, setDir.ExpiresAt)
+
+		_, err = tc.store.Get(ctx, flatKey)
+		require.ErrorIs(t, err, kv.ErrNotFound)
+
+		_, err = tc.store.Set(ctx, kv.Entry{
+			Key:   flatKey,
+			Value: json.RawMessage(`{"scope":"flat"}`),
+		})
+		require.NoError(t, err)
+
+		gotDir, err := tc.store.Get(ctx, dirKey)
+		require.NoError(t, err)
+		require.Equal(t, dirKey, gotDir.Key)
+		require.JSONEq(t, `{"scope":"dir"}`, string(gotDir.Value))
+		require.Equal(t, setDir.Version, gotDir.Version)
+
+		// Extend directory key expiry.
+		later := exp.Add(time.Hour)
+		require.NoError(t, tc.store.Extend(ctx, dirKey, later))
+		gotExt, err := tc.store.Get(ctx, dirKey)
+		require.NoError(t, err)
+		require.Equal(t, later, gotExt.ExpiresAt)
+
+		// Delete directory key does not affect flat key.
+		require.NoError(t, tc.store.Delete(ctx, dirKey, kv.WithExpected(gotDir.Version)))
+		_, err = tc.store.Get(ctx, dirKey)
+		require.ErrorIs(t, err, kv.ErrNotFound)
+		gotFlat, err := tc.store.Get(ctx, flatKey)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"scope":"flat"}`, string(gotFlat.Value))
+
+		// List Push/Peek/Stat/Remove/Clear on a directory key.
+		listKey := kv.Key{
+			Tenant:    tenant,
+			Namespace: "fs_ns",
+			Directory: dirA,
+			Key:       "events:log",
+		}
+		pushed, err := tc.store.Push(ctx, listKey, kv.Item{ID: "it-1", Value: json.RawMessage(`"one"`)})
+		require.NoError(t, err)
+		require.True(t, pushed)
+		pushed, err = tc.store.Push(ctx, listKey, kv.Item{ID: "it-2", Value: json.RawMessage(`"two"`)})
+		require.NoError(t, err)
+		require.True(t, pushed)
+
+		items, err := tc.store.Peek(ctx, listKey, 10)
+		require.NoError(t, err)
+		require.Len(t, items, 2)
+		require.Equal(t, "it-1", items[0].ID)
+		require.Equal(t, "it-2", items[1].ID)
+
+		st, err := tc.store.Stat(ctx, listKey)
+		require.NoError(t, err)
+		require.Equal(t, 2, st.Count)
+
+		require.NoError(t, tc.store.Remove(ctx, listKey, []string{"it-1"}))
+		items, err = tc.store.Peek(ctx, listKey, 10)
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		require.Equal(t, "it-2", items[0].ID)
+
+		require.NoError(t, tc.store.Clear(ctx, listKey))
+		items, err = tc.store.Peek(ctx, listKey, 10)
+		require.NoError(t, err)
+		require.Empty(t, items)
+	})
+
+	t.Run("RangeValidation", func(t *testing.T) {
+		_, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: "range_ns",
+			Directory: "",
+		})
+		require.ErrorIs(t, err, kv.ErrEmptyDirectory)
+
+		_, err = tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: "range_ns",
+			Directory: dirA,
+			Limit:     -1,
+		})
+		require.ErrorIs(t, err, kv.ErrInvalidRange)
+
+		_, err = tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: "range_ns",
+			Directory: dirA,
+			Prefix:    "bad/slash",
+		})
+		require.ErrorIs(t, err, kv.ErrInvalidRange)
+	})
+
+	t.Run("RangeForwardReversePaginationAndKeysOnly", func(t *testing.T) {
+		ns := "range_ns"
+		names := []string{
+			"entry:01",
+			"entry:02",
+			"entry:03",
+			"entry:04",
+			"entry:05",
+			"other:01",
+		}
+		exp := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Millisecond)
+		for _, name := range names {
+			_, err := tc.store.Set(ctx, kv.Entry{
+				Key: kv.Key{
+					Tenant:    tenant,
+					Namespace: ns,
+					Directory: dirA,
+					Key:       name,
+				},
+				Value: json.RawMessage(fmt.Sprintf(`{"k":%q}`, name)),
+			}, kv.WithExpiresAt(exp))
+			require.NoError(t, err)
+		}
+		// Write keys in another directory and flat namespace to verify isolation.
+		_, err := tc.store.Set(ctx, kv.Entry{
+			Key:   kv.Key{Tenant: tenant, Namespace: ns, Directory: dirB, Key: "entry:00"},
+			Value: json.RawMessage(`{"k":"dirB"}`),
+		})
+		require.NoError(t, err)
+		_, err = tc.store.Set(ctx, kv.Entry{
+			Key:   kv.Key{Tenant: tenant, Namespace: ns, Key: "entry:00"},
+			Value: json.RawMessage(`{"k":"flat"}`),
+		})
+		require.NoError(t, err)
+
+		// Full forward scan with pagination (Limit = 2).
+		var gotForward []string
+		var cursor string
+		for {
+			resp, rErr := tc.store.Range(ctx, kv.RangeReq{
+				Tenant:    tenant,
+				Namespace: ns,
+				Directory: dirA,
+				After:     cursor,
+				Limit:     2,
+			})
+			require.NoError(t, rErr)
+			for _, e := range resp.Entries {
+				require.Equal(t, tenant, e.Key.Tenant)
+				require.Equal(t, ns, e.Key.Namespace)
+				require.Equal(t, dirA, e.Key.Directory)
+				require.Greater(t, e.Version, int64(0))
+				require.Equal(t, exp, e.ExpiresAt)
+				require.JSONEq(t, fmt.Sprintf(`{"k":%q}`, e.Key.Key), string(e.Value))
+				gotForward = append(gotForward, e.Key.Key)
+			}
+			if !resp.HasMore {
+				break
+			}
+			require.NotEmpty(t, resp.NextCursor)
+			cursor = resp.NextCursor
+		}
+		require.Equal(t, names, gotForward)
+
+		// Prefix filter + Reverse pagination (Limit = 2).
+		var gotReverse []string
+		cursor = ""
+		for {
+			resp, rErr := tc.store.Range(ctx, kv.RangeReq{
+				Tenant:    tenant,
+				Namespace: ns,
+				Directory: dirA,
+				Prefix:    "entry:",
+				After:     cursor,
+				Limit:     2,
+				Reverse:   true,
+			})
+			require.NoError(t, rErr)
+			for _, e := range resp.Entries {
+				gotReverse = append(gotReverse, e.Key.Key)
+			}
+			if !resp.HasMore {
+				break
+			}
+			cursor = resp.NextCursor
+		}
+		require.Equal(t, []string{"entry:05", "entry:04", "entry:03", "entry:02", "entry:01"}, gotReverse)
+
+		// KeysOnly + Start/End bounds.
+		koResp, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: ns,
+			Directory: dirA,
+			Start:     "entry:02",
+			End:       "entry:05",
+			KeysOnly:  true,
+		})
+		require.NoError(t, err)
+		require.False(t, koResp.HasMore)
+		require.Len(t, koResp.Entries, 3)
+		for i, wantName := range []string{"entry:02", "entry:03", "entry:04"} {
+			require.Equal(t, wantName, koResp.Entries[i].Key.Key)
+			require.Equal(t, dirA, koResp.Entries[i].Key.Directory)
+			require.Nil(t, koResp.Entries[i].Value)
+			require.Greater(t, koResp.Entries[i].Version, int64(0))
+			require.Equal(t, exp, koResp.Entries[i].ExpiresAt)
+		}
+	})
+
+	t.Run("MaxLengthKeyPartsSetGetAndRange", func(t *testing.T) {
+		require.Equal(t, 32, kv.MaxPartLen)
+		require.Equal(t, 64, kv.MaxDirectoryLen)
+		require.Equal(t, 128, kv.MaxKeyLen)
+
+		maxNS := strings.Repeat("n", kv.MaxPartLen)
+		maxDir := strings.Repeat("d", kv.MaxDirectoryLen-3) + ":01"
+		prefix := strings.Repeat("k", kv.MaxKeyLen-2) + ":"
+		name1 := prefix + "1"
+		name2 := prefix + "2"
+		name3 := prefix + "3"
+
+		exp := time.Now().UTC().Add(time.Hour).Truncate(time.Millisecond)
+		for i, name := range []string{name1, name2, name3} {
+			k := kv.Key{
+				Tenant:    tenant,
+				Namespace: maxNS,
+				Directory: maxDir,
+				Key:       name,
+			}
+			val := json.RawMessage(fmt.Sprintf(`{"idx":%d}`, i+1))
+			setEntry, err := tc.store.Set(ctx, kv.Entry{Key: k, Value: val}, kv.WithExpiresAt(exp))
+			require.NoError(t, err)
+			require.Equal(t, k, setEntry.Key)
+			require.Greater(t, setEntry.Version, int64(0))
+			require.Equal(t, exp, setEntry.ExpiresAt)
+
+			gotEntry, err := tc.store.Get(ctx, k)
+			require.NoError(t, err)
+			require.Equal(t, setEntry, gotEntry)
+		}
+
+		// Forward paginated Range with max-length Start/End/NextCursor/After.
+		p1, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: maxNS,
+			Directory: maxDir,
+			Start:     name1,
+			End:       name3,
+			Limit:     1,
+		})
+		require.NoError(t, err)
+		require.True(t, p1.HasMore)
+		require.Equal(t, name1, p1.NextCursor)
+		require.Len(t, p1.Entries, 1)
+		require.Equal(t, name1, p1.Entries[0].Key.Key)
+		require.Equal(t, maxNS, p1.Entries[0].Key.Namespace)
+		require.Equal(t, maxDir, p1.Entries[0].Key.Directory)
+		require.JSONEq(t, `{"idx":1}`, string(p1.Entries[0].Value))
+
+		p2, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: maxNS,
+			Directory: maxDir,
+			Start:     name1,
+			End:       name3,
+			After:     p1.NextCursor,
+			Limit:     10,
+		})
+		require.NoError(t, err)
+		require.False(t, p2.HasMore)
+		require.Len(t, p2.Entries, 1)
+		require.Equal(t, name2, p2.Entries[0].Key.Key)
+		require.JSONEq(t, `{"idx":2}`, string(p2.Entries[0].Value))
+
+		// Exact 128-byte Prefix match.
+		prefResp, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: maxNS,
+			Directory: maxDir,
+			Prefix:    name3,
+			Limit:     10,
+		})
+		require.NoError(t, err)
+		require.False(t, prefResp.HasMore)
+		require.Len(t, prefResp.Entries, 1)
+		require.Equal(t, name3, prefResp.Entries[0].Key.Key)
+		require.JSONEq(t, `{"idx":3}`, string(prefResp.Entries[0].Value))
+
+		// Reverse scan with 128-byte After cursor.
+		revResp, err := tc.store.Range(ctx, kv.RangeReq{
+			Tenant:    tenant,
+			Namespace: maxNS,
+			Directory: maxDir,
+			After:     name3,
+			Reverse:   true,
+			Limit:     10,
+		})
+		require.NoError(t, err)
+		require.False(t, revResp.HasMore)
+		require.Len(t, revResp.Entries, 2)
+		require.Equal(t, name2, revResp.Entries[0].Key.Key)
+		require.Equal(t, name1, revResp.Entries[1].Key.Key)
 	})
 }

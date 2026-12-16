@@ -64,6 +64,10 @@ func (c testPeekClient) KVListClear(context.Context, kvstore.Key) error {
 	panic("unexpected KVListClear call")
 }
 
+func (c testPeekClient) KVRange(context.Context, kvstore.RangeReq) (kvstore.RangeResp, error) {
+	panic("unexpected KVRange call")
+}
+
 // NewWithPeekPageForTest returns a Store whose list peek calls invoke fn.
 func NewWithPeekPageForTest(fn ListPeekPageFunc) *Store {
 	return &Store{client: testPeekClient{peekPage: fn}}

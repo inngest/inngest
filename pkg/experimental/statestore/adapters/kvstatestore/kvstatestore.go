@@ -25,18 +25,20 @@ type kvClient interface {
 	KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
 	KVListRemove(ctx context.Context, req kvstore.RemoveReq) error
 	KVListClear(ctx context.Context, k kvstore.Key) error
+	KVRange(ctx context.Context, req kvstore.RangeReq) (kvstore.RangeResp, error)
 }
 
-// Store implements kv.Store and kv.ListStore on top of a statestore cluster
-// client.
+// Store implements kv.Store, kv.ListStore, and kv.RangeStore on top of a
+// statestore cluster client.
 type Store struct {
 	client kvClient
 }
 
 var (
-	_ kv.Store     = (*Store)(nil)
-	_ kv.ListStore = (*Store)(nil)
-	_ kvClient     = (*cluster.Client)(nil)
+	_ kv.Store      = (*Store)(nil)
+	_ kv.ListStore  = (*Store)(nil)
+	_ kv.RangeStore = (*Store)(nil)
+	_ kvClient      = (*cluster.Client)(nil)
 )
 
 // New returns a Store backed by client.  This implements the generic kv.Store,
@@ -335,14 +337,65 @@ func (s *Store) Clear(ctx context.Context, k kv.Key) error {
 	return mapErr(s.client.KVListClear(ctx, key))
 }
 
+// Range scans keys within a single non-empty directory in lexicographical key
+// order (ascending by default, or descending when req.Reverse is true).
+func (s *Store) Range(ctx context.Context, req kv.RangeReq) (kv.RangeResp, error) {
+	if err := req.Validate(); err != nil {
+		return kv.RangeResp{}, err
+	}
+	resp, err := s.client.KVRange(ctx, kvstore.RangeReq{
+		Tenant:    [32]byte(req.Tenant),
+		Kind:      kvstore.KindValue,
+		Namespace: req.Namespace,
+		Directory: req.Directory,
+		Prefix:    req.Prefix,
+		Start:     req.Start,
+		End:       req.End,
+		After:     req.After,
+		Limit:     req.Limit,
+		KeysOnly:  req.KeysOnly,
+		Reverse:   req.Reverse,
+	})
+	if err != nil {
+		if errors.Is(err, kvstore.ErrInvalidArg) {
+			return kv.RangeResp{}, kv.ErrInvalidRange
+		}
+		return kv.RangeResp{}, mapErr(err)
+	}
+	entries := make([]kv.Entry, len(resp.Entries))
+	for i, e := range resp.Entries {
+		var val json.RawMessage
+		if e.Value != nil {
+			val = json.RawMessage(e.Value)
+		}
+		entries[i] = kv.Entry{
+			Key: kv.Key{
+				Tenant:    req.Tenant,
+				Namespace: e.Key.Namespace(),
+				Directory: e.Key.Directory(),
+				Key:       e.Key.PartName(),
+			},
+			Value:     val,
+			Version:   int64(e.Meta.Version),
+			ExpiresAt: timeFromMS(e.Meta.ExpiresAtMS),
+		}
+	}
+	return kv.RangeResp{
+		Entries:    entries,
+		NextCursor: resp.NextCursor,
+		HasMore:    resp.HasMore,
+	}, nil
+}
+
 func toKVKey(k kv.Key, kind kvstore.Kind) (kvstore.Key, error) {
 	if err := k.Validate(); err != nil {
 		return kvstore.Key{}, err
 	}
-	key, err := kvstore.NewKey(
+	key, err := kvstore.NewDirKey(
 		[32]byte(k.Tenant),
 		kind,
 		k.Namespace,
+		k.Directory,
 		k.Key,
 	)
 	if err != nil {
