@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -829,6 +830,38 @@ func TestQueueShardAdapterAdmitMixedResetAndTruncate(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrBadPayload)
 	require.False(t, ok)
+}
+
+func TestQueueShardAdapterMaxPersistedLSNWithoutAllocations(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	cold, err := coldqueue.Open(coldqueue.Options{FS: sim.NewSimFS(sim.NewRand(7903)), Clock: clk})
+	require.NoError(t, err)
+	defer cold.Close()
+
+	for name, store := range map[string]coldqueue.ColdQueueStore{"cold": cold, "fake": newFakeColdQueueStore()} {
+		t.Run(name, func(t *testing.T) {
+			adapter := NewShardEngineAdapter(ShardEngineAdapterConfig{ShardID: 1, VShard: 1, Clock: clk, Cold: store})
+			require.NoError(t, store.WriteCheckpoint(t.Context(), 1, coldqueue.CheckpointData{
+				CheckpointLSN:      42,
+				PersistedCommitLSN: 42,
+				Payload:            []byte("checkpoint"),
+			}))
+			var got uint64
+			allocs := testing.AllocsPerRun(100, func() {
+				got = adapter.MaxPersistedLSN()
+			})
+			require.Equal(t, uint64(42), got)
+			// lockrank allocates when the store takes its mutex.  count only
+			// those allocations so a checkpoint copy still fails the test.
+			var want float64
+			if lockrank.Enabled {
+				want = testing.AllocsPerRun(100, func() {
+					store.MaxPersistedLSN()
+				})
+			}
+			require.Equal(t, want, allocs)
+		})
+	}
 }
 
 // TestQueueShardAdapterReclaimRecoverAndInstallMarkers verifies checkpoint

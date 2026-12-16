@@ -361,6 +361,8 @@ type ColdQueueStore interface {
 
 	// WAL Checkpointing, Defrag & Recovery
 	MinUnflushedLSN(vshard VShardID) uint64
+	// MaxPersistedLSN includes durable blocks and checkpoints across all
+	// vshards.  WAL truncation cannot undo either write.
 	MaxPersistedLSN() uint64
 	FlushUpTo(ctx context.Context, vshard VShardID, targetLSN uint64) error
 	WriteCheckpoint(ctx context.Context, vshard VShardID, ckpt CheckpointData) error

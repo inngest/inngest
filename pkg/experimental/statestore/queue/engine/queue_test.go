@@ -793,6 +793,7 @@ func (f *fakeColdQueueStore) WriteCheckpoint(_ context.Context, vshard coldqueue
 	cp := ckpt
 	cp.Payload = append([]byte(nil), ckpt.Payload...)
 	f.checkpoints[vshard] = cp
+	f.flushedLSN = max(f.flushedLSN, ckpt.CheckpointLSN)
 
 	// Snapshot durable cold state (models write-once 4 MiB blocks + 0x13 PopOffsets on NVMe).
 	snap := &fakeColdDurableSnap{

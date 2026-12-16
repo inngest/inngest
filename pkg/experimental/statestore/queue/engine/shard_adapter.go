@@ -1511,9 +1511,6 @@ func (a *ShardEngineAdapter) HasLocalData() (bool, error) {
 		if a.cold.MaxPersistedLSN() > 0 {
 			return true, nil
 		}
-		if ck, ok := a.cold.LatestCheckpoint(a.vshard); ok && ck.CheckpointLSN > 0 {
-			return true, nil
-		}
 		if bc, ok := a.cold.(coldBlockChecker); ok {
 			hasBlocks, err := bc.HasBlockFiles()
 			if err != nil {
@@ -1536,9 +1533,6 @@ func (a *ShardEngineAdapter) MaxPersistedLSN() uint64 {
 	var high uint64
 	if a.cold != nil {
 		high = a.cold.MaxPersistedLSN()
-		if ck, ok := a.cold.LatestCheckpoint(a.vshard); ok && ck.CheckpointLSN > high {
-			high = ck.CheckpointLSN
-		}
 	}
 	if tbl := a.table.Load(); tbl != nil {
 		if ck := tbl.CheckpointLSN(); ck > high {
@@ -1635,12 +1629,7 @@ func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 			if shouldQuarCold {
 				if phased, hasPhased := a.cold.(coldqueue.InstallPhasedColdStore); hasPhased {
 					if recErr := phased.ReloadSnapshotFiles(context.Background()); recErr == nil {
-						coldMax := a.cold.MaxPersistedLSN()
-						var ckptLSN uint64
-						if ck, ok := a.cold.LatestCheckpoint(a.vshard); ok {
-							ckptLSN = ck.CheckpointLSN
-						}
-						markerLSN = max(coldMax, ckptLSN)
+						markerLSN = a.cold.MaxPersistedLSN()
 					}
 				}
 			}
