@@ -149,3 +149,144 @@ func TestStreamLayerLoopbackOnly(t *testing.T) {
 	_, err = layer.Dial("192.0.2.1:7000", 100*time.Millisecond)
 	require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
 }
+
+func TestStreamLayerAdvertiseAddr(t *testing.T) {
+	// Explicit AdvertiseAddr with port overrides bound address.
+	layer, err := Listen("127.0.0.1:0", Config{
+		AdvertiseAddr: "127.0.0.1:17420",
+		LoopbackOnly:  true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = layer.Close() }()
+	require.Equal(t, "127.0.0.1:17420", layer.Addr().String())
+
+	// AdvertiseAddr with port 0 substitutes the bound listener port.
+	layerZeroPort, err := Listen("0.0.0.0:0", Config{
+		AdvertiseAddr: "127.0.0.1:0",
+	})
+	require.NoError(t, err)
+	defer func() { _ = layerZeroPort.Close() }()
+	advTCP, ok := layerZeroPort.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	boundTCP, ok := layerZeroPort.ln.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	require.Equal(t, net.ParseIP("127.0.0.1").To4(), advTCP.IP.To4())
+	require.Equal(t, boundTCP.Port, advTCP.Port)
+	require.NotZero(t, advTCP.Port)
+
+	// LoopbackOnly rejects non-loopback AdvertiseAddr even when bind is loopback.
+	_, err = Listen("127.0.0.1:0", Config{
+		AdvertiseAddr: "192.0.2.10:7000",
+		LoopbackOnly:  true,
+	})
+	require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
+}
+
+func TestStreamLayerRejectsUnspecifiedAdvertiseAddr(t *testing.T) {
+	cases := []struct {
+		name string
+		addr string
+		cfg  Config
+	}{
+		{
+			name: "0.0.0.0 bind with empty advertise",
+			addr: "0.0.0.0:0",
+		},
+		{
+			name: "ipv6 wildcard bind with empty advertise",
+			addr: "[::]:0",
+		},
+		{
+			name: "empty host bind with empty advertise",
+			addr: ":0",
+		},
+		{
+			name: "0.0.0.0 explicit advertise",
+			addr: "127.0.0.1:0",
+			cfg:  Config{AdvertiseAddr: "0.0.0.0:9002"},
+		},
+		{
+			name: "ipv6 wildcard explicit advertise",
+			addr: "127.0.0.1:0",
+			cfg:  Config{AdvertiseAddr: "[::]:9002"},
+		},
+		{
+			name: "empty host port 0 advertise",
+			addr: "127.0.0.1:0",
+			cfg:  Config{AdvertiseAddr: ":0"},
+		},
+		{
+			name: "empty host explicit port advertise",
+			addr: "127.0.0.1:0",
+			cfg:  Config{AdvertiseAddr: ":9002"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			layer, err := Listen(tc.addr, tc.cfg)
+			require.Nil(t, layer)
+			require.ErrorIs(t, err, ErrNotAdvertisable)
+		})
+	}
+}
+
+type stubListener struct {
+	addr   net.Addr
+	closed atomic.Bool
+}
+
+func (l *stubListener) Accept() (net.Conn, error) { return nil, io.EOF }
+func (l *stubListener) Close() error              { l.closed.Store(true); return nil }
+func (l *stubListener) Addr() net.Addr            { return l.addr }
+
+func TestStreamLayerPostResolutionValidation(t *testing.T) {
+	t.Run("loopback only rejects non-loopback resolved advertise address", func(t *testing.T) {
+		listenCalled := false
+		_, err := listenWith(
+			"localhost:0",
+			Config{LoopbackOnly: true},
+			func(_, _ string) (*net.TCPAddr, error) {
+				return &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 0}, nil
+			},
+			func(_, _ string) (net.Listener, error) {
+				listenCalled = true
+				return &stubListener{addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 17420}}, nil
+			},
+		)
+		require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
+		require.False(t, listenCalled)
+	})
+
+	t.Run("loopback only rejects non-loopback bound listener and closes it", func(t *testing.T) {
+		ln := &stubListener{addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 17420}}
+		_, err := listenWith(
+			"localhost:0",
+			Config{LoopbackOnly: true},
+			func(_, _ string) (*net.TCPAddr, error) {
+				return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, nil
+			},
+			func(_, _ string) (net.Listener, error) {
+				return ln, nil
+			},
+		)
+		require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
+		require.True(t, ln.closed.Load())
+	})
+
+	t.Run("unspecified bound listener address is rejected and closed", func(t *testing.T) {
+		ln := &stubListener{addr: &net.TCPAddr{IP: net.IPv4zero, Port: 17420}}
+		_, err := listenWith(
+			"localhost:0",
+			Config{},
+			func(_, _ string) (*net.TCPAddr, error) {
+				return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, nil
+			},
+			func(_, _ string) (net.Listener, error) {
+				return ln, nil
+			},
+		)
+		require.ErrorIs(t, err, ErrNotAdvertisable)
+		require.True(t, ln.closed.Load())
+	})
+}

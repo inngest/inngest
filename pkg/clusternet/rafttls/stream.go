@@ -6,6 +6,7 @@ package rafttls
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,10 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 )
 
+// ErrNotAdvertisable is returned when the resolved Raft advertise address has
+// no IP or an unspecified IP (such as 0.0.0.0 or ::).
+var ErrNotAdvertisable = errors.New("rafttls: advertise address is not advertisable")
+
 // DefaultHandshakeTimeout is the default deadline for server-side TLS
 // handshakes on accepted Raft connections.
 const DefaultHandshakeTimeout = 5 * time.Second
@@ -25,6 +30,10 @@ const defaultRefusalMessage = "rafttls: refused inbound Raft connection"
 
 // Config configures a StreamLayer.
 type Config struct {
+	// AdvertiseAddr, when non-empty, overrides the routable Raft TCP address
+	// advertised to peers instead of the bound listener address. If its port
+	// is 0, the bound listener port is substituted.
+	AdvertiseAddr string
 	// ServerTLS, when non-nil, wraps accepted connections with TLS (cloned,
 	// enforcing TLS 1.3 minimum when MinVersion is zero). Ignored when
 	// ServerHandshake is set.
@@ -71,25 +80,79 @@ type StreamLayer struct {
 var _ raft.StreamLayer = (*StreamLayer)(nil)
 
 // Listen binds a TCP listener on addr (enforcing LoopbackOnly when enabled)
-// and wraps it in a StreamLayer. When addr uses port 0, the advertised address
-// is resolved from the bound listener.
+// and wraps it in a StreamLayer. When cfg.AdvertiseAddr is non-empty, it is
+// advertised to peers instead of addr (and validated against LoopbackOnly);
+// when the advertised address uses port 0, the bound listener port is
+// substituted. Listen rejects resolved advertise addresses with a nil or
+// unspecified IP (such as 0.0.0.0 or ::).
 func Listen(addr string, cfg Config) (*StreamLayer, error) {
+	return listenWith(addr, cfg, net.ResolveTCPAddr, net.Listen)
+}
+
+func listenWith(
+	addr string,
+	cfg Config,
+	resolveTCP func(network, address string) (*net.TCPAddr, error),
+	listen func(network, address string) (net.Listener, error),
+) (*StreamLayer, error) {
 	if cfg.LoopbackOnly && !clusternet.IsLoopbackAddr(addr) {
 		return nil, fmt.Errorf("%w: raft address %q", clusternet.ErrLoopbackOnly, addr)
 	}
-	advertise, err := net.ResolveTCPAddr("tcp", addr)
+	advStr := addr
+	if cfg.AdvertiseAddr != "" {
+		if cfg.LoopbackOnly && !clusternet.IsLoopbackAddr(cfg.AdvertiseAddr) {
+			return nil, fmt.Errorf("%w: raft advertise address %q", clusternet.ErrLoopbackOnly, cfg.AdvertiseAddr)
+		}
+		advStr = cfg.AdvertiseAddr
+	}
+	advertise, err := resolveTCP("tcp", advStr)
 	if err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", addr)
+	if err := validateAdvertisableAddr(advertise, advStr, cfg.LoopbackOnly); err != nil {
+		return nil, err
+	}
+	ln, err := listen("tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.LoopbackOnly && !clusternet.IsLoopbackNetAddr(ln.Addr()) {
+		_ = ln.Close()
+		return nil, fmt.Errorf("%w: raft address %q resolved to %s", clusternet.ErrLoopbackOnly, addr, ln.Addr())
 	}
 	var advAddr net.Addr = advertise
 	if advertise.Port == 0 {
-		advAddr = ln.Addr()
+		if cfg.AdvertiseAddr != "" {
+			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+				cp := *advertise
+				cp.Port = tcpAddr.Port
+				advAddr = &cp
+			} else {
+				advAddr = ln.Addr()
+			}
+		} else {
+			advAddr = ln.Addr()
+		}
+	}
+	if err := validateAdvertisableAddr(advAddr, advStr, cfg.LoopbackOnly); err != nil {
+		_ = ln.Close()
+		return nil, err
 	}
 	return NewStreamLayer(ln, advAddr, cfg), nil
+}
+
+func validateAdvertisableAddr(addr net.Addr, raw string, loopbackOnly bool) error {
+	if loopbackOnly && !clusternet.IsLoopbackNetAddr(addr) {
+		return fmt.Errorf("%w: raft advertise address %q resolved to %v", clusternet.ErrLoopbackOnly, raw, addr)
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil {
+		return fmt.Errorf("%w: %q resolved to non-TCP address %v", ErrNotAdvertisable, raw, addr)
+	}
+	if tcpAddr.IP == nil || tcpAddr.IP.IsUnspecified() {
+		return fmt.Errorf("%w: %q", ErrNotAdvertisable, raw)
+	}
+	return nil
 }
 
 // NewStreamLayer wraps an existing net.Listener in a StreamLayer.
