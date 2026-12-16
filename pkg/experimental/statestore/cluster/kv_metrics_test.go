@@ -9,6 +9,8 @@ import (
 
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/stretchr/testify/require"
 )
@@ -119,6 +121,69 @@ func TestReplicatorWaitCommittedLSNTargetedAndFlushIsolated(t *testing.T) {
 	require.Zero(t, n.metrics.kvCommitWakes[kvCommitWakeUnchanged].Load())
 	require.Zero(t, n.metrics.kvCommitWakes[kvCommitWakePartial].Load())
 	require.Equal(t, int64(2), n.metrics.kvCommitWakes[kvCommitWakeCommitted].Load())
+}
+
+// TestReplicatorRF1ShrinkWakesBufferedWaiterAfterPartialAdvance verifies that
+// shrinking RF>=2 -> RF=1 wakes a WaitCommitted caller waiting on a buffered
+// write above localDurableLSN even when recomputeCommittedLocked advances
+// committedLSN partway to localDurableLSN.
+func TestReplicatorRF1ShrinkWakesBufferedWaiterAfterPartialAdvance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(9101))
+		w, err := wal.Open(fs, wal.WithPerShardLSN(true), wal.WithWALDelay(time.Hour))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+
+		const shardID uint32 = 1
+		// LSN 1 and 2 are durable; LSN 3 is staged/buffered only.
+		for range 2 {
+			sa, err := w.AppendStagedSync(wal.Record{Type: wal.RecUpdateMeta, ShardID: shardID, Term: 1, Payload: []byte("d")}, true)
+			require.NoError(t, err)
+			require.NoError(t, w.WaitDurable(sa))
+		}
+		_, err = w.AppendStagedSync(wal.Record{Type: wal.RecUpdateMeta, ShardID: shardID, Term: 1, Payload: []byte("b")}, false)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), w.ShardDurableLSN(shardID))
+
+		r := NewReplicator(ReplicatorConfig{
+			ShardID:  shardID,
+			NodeID:   "n1",
+			Term:     1,
+			Epoch:    1,
+			BaseLSN:  1,
+			WAL:      w,
+			Replicas: []string{"n1", "n2"},
+			InSync:   []string{"n1", "n2"},
+		})
+		defer r.Stop()
+
+		// Simulate committedLSN=1, localDurableLSN=2, headLSN=3 while waiting on n2.
+		r.mu.Lock()
+		r.localDurableLSN = 2
+		r.localStagedLSN = 3
+		r.headLSN = 3
+		flushCh := r.takeFlushWaitChLocked()
+		r.mu.Unlock()
+
+		done3 := make(chan error, 1)
+		go func() { done3 <- r.WaitCommitted(t.Context(), 3) }()
+		synctest.Wait()
+		require.Equal(t, int32(1), r.commitWaiterCount.Load())
+
+		// Shrink RF=2 -> RF=1: recomputeCommittedLocked advances committedLSN
+		// from 1 -> 2 (partial), and must still wake the waiter on LSN 3 so it
+		// flushes the primary WAL and commits LSN 3.
+		r.UpdateMembers(2, 1, []string{"n1"}, []string{"n1"}, nil)
+		synctest.Wait()
+
+		select {
+		case <-flushCh:
+		default:
+			t.Fatal("UpdateMembers did not wake flushWaitCh")
+		}
+		require.NoError(t, <-done3)
+		require.Equal(t, uint64(3), r.CommittedLSN())
+	})
 }
 
 func TestKVPebbleStallMetrics(t *testing.T) {

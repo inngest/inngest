@@ -729,9 +729,12 @@ type Replicator struct {
 
 	// commitWaitMu is a strict leaf lock (never held together with r.mu)
 	// guarding the LSN-targeted min-heap of WaitCommitted callers.
+	// commitWaiterPool is per-Replicator so pooled channels never cross
+	// testing/synctest bubbles or shard lifecycles.
 	commitWaitMu      sync.Mutex
 	commitWaiterCount atomic.Int32
 	commitWaiters     []*commitWaiter
+	commitWaiterPool  sync.Pool
 
 	// catchup write pacing of this shard.  pacingMu is a leaf lock.  do not
 	// lock r.mu or p.mu after it, and do not wait while it is locked.
@@ -772,6 +775,12 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		pacingExpanding:         make(map[string]catchupPaceEntry),
 		needCatchupPaced:        make(map[string]bool),
 		needCatchupPaceInterval: make(map[string]time.Duration),
+	}
+	r.commitWaiterPool.New = func() any {
+		return &commitWaiter{
+			ch:  make(chan struct{}, 1),
+			idx: -1,
+		}
 	}
 	r.committedLSN.Store(cfg.BaseLSN)
 	r.UpdateMembers(cfg.Epoch, cfg.Term, cfg.Replicas, cfg.InSync, cfg.Expanding)
@@ -1737,13 +1746,16 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 	}
 
 	notify, _ := r.recomputeCommittedLocked()
-	if !notify.advanced && quorumPeers == 0 && r.cfg.WAL != nil && r.localDurableLSN < r.headLSN {
-		// Wake any WaitCommitted callers that were waiting on follower acks so
-		// they flush primary WAL and commit under RF=1.
+	if quorumPeers == 0 && r.cfg.WAL != nil && r.localDurableLSN < r.headLSN {
+		// Wake all WaitCommitted callers (even when committedLSN advanced
+		// partway to localDurableLSN) so buffered writes above localDurableLSN
+		// flush the primary WAL and commit under RF=1.
 		notify.broadcastCommit = true
-		if notify.flushCh == nil {
-			notify.flushCh = r.detachFlushWaitChLocked()
-		}
+	}
+	if notify.flushCh == nil {
+		// Wake any FlushPeers / FlushPeersUpTo waiter when membership changes
+		// (e.g. a lagging peer was removed without moving committedLSN).
+		notify.flushCh = r.detachFlushWaitChLocked()
 	}
 	r.mu.Unlock()
 	for _, id := range clearPacingAndRetry {
@@ -2455,15 +2467,6 @@ type commitWaiter struct {
 	idx int           // index in Replicator.commitWaiters heap, or -1 when unlinked
 }
 
-var commitWaiterPool = sync.Pool{
-	New: func() any {
-		return &commitWaiter{
-			ch:  make(chan struct{}, 1),
-			idx: -1,
-		}
-	},
-}
-
 func closeIfNonNil(ch chan struct{}) {
 	if ch != nil {
 		close(ch)
@@ -2565,7 +2568,7 @@ func (r *Replicator) siftDownCommitWaiterLocked(i int) {
 }
 
 func (r *Replicator) registerCommitWaiter(lsn uint64) *commitWaiter {
-	w := commitWaiterPool.Get().(*commitWaiter)
+	w := r.commitWaiterPool.Get().(*commitWaiter)
 	select {
 	case <-w.ch:
 	default:
@@ -2580,7 +2583,7 @@ func (r *Replicator) registerCommitWaiter(lsn uint64) *commitWaiter {
 
 func (r *Replicator) unregisterCommitWaiter(w *commitWaiter, received bool) {
 	if received {
-		commitWaiterPool.Put(w)
+		r.commitWaiterPool.Put(w)
 		return
 	}
 	r.commitWaitMu.Lock()
@@ -2591,7 +2594,7 @@ func (r *Replicator) unregisterCommitWaiter(w *commitWaiter, received bool) {
 	}
 	r.commitWaitMu.Unlock()
 	if removedByUs {
-		commitWaiterPool.Put(w)
+		r.commitWaiterPool.Put(w)
 	}
 }
 
@@ -2599,7 +2602,7 @@ func (r *Replicator) notifyCommitWaiters(committedLSN uint64) {
 	if r.commitWaiterCount.Load() == 0 {
 		return
 	}
-	var stackBuf [32]*commitWaiter
+	var stackBuf [64]*commitWaiter
 	toWake := stackBuf[:0]
 	r.commitWaitMu.Lock()
 	for len(r.commitWaiters) > 0 && r.commitWaiters[0].lsn <= committedLSN {
@@ -2621,7 +2624,7 @@ func (r *Replicator) broadcastCommitWaiters() {
 	if r.commitWaiterCount.Load() == 0 {
 		return
 	}
-	var stackBuf [32]*commitWaiter
+	var stackBuf [64]*commitWaiter
 	toWake := stackBuf[:0]
 	r.commitWaitMu.Lock()
 	if len(r.commitWaiters) > 0 {
@@ -2751,10 +2754,10 @@ func (r *Replicator) recomputeCommittedLocked() (commitNotify, error) {
 }
 
 func (r *Replicator) fireCommitCallbacks(n commitNotify) {
-	if n.advanced {
-		r.notifyCommitWaiters(n.advLSN)
-	} else if n.broadcastCommit {
+	if n.broadcastCommit {
 		r.broadcastCommitWaiters()
+	} else if n.advanced {
+		r.notifyCommitWaiters(n.advLSN)
 	}
 	closeIfNonNil(n.flushCh)
 	for _, fn := range n.ready {

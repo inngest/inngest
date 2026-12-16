@@ -247,9 +247,12 @@ type Runtime struct {
 	// applyWaitMu guards the LSN-targeted min-heap of waitVisible callers.
 	// applyWaiterCount allows notifyApplyWaiters/broadcastApplyWaiters to skip
 	// the lock completely when no waiter is parked.
+	// applyWaiterPool is per-Runtime so pooled channels never cross
+	// testing/synctest bubbles or shard lifecycles.
 	applyWaitMu      lockrank.Mutex[lockrank.RuntimeApplyWait]
 	applyWaiterCount atomic.Int32
 	applyWaiters     []*applyWaiter
+	applyWaiterPool  sync.Pool
 
 	unfenceMu     lockrank.Mutex[lockrank.RuntimeUnfence]
 	fenceCh       chan struct{}
@@ -450,6 +453,12 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		snapPins:                      make(map[uint64]walPinEntry),
 	}
 	r.applyCond = sync.NewCond(&r.applyStateMu)
+	r.applyWaiterPool.New = func() any {
+		return &applyWaiter{
+			ch:  make(chan struct{}, 1),
+			idx: -1,
+		}
+	}
 	if cfg.WALCoord != nil {
 		if src, ok := any(cfg.WALCoord).(walAdmissionSource); ok {
 			r.admissionSrc = src
@@ -1436,15 +1445,6 @@ type applyWaiter struct {
 	idx int           // index in Runtime.applyWaiters heap, or -1 when unlinked
 }
 
-var applyWaiterPool = sync.Pool{
-	New: func() any {
-		return &applyWaiter{
-			ch:  make(chan struct{}, 1),
-			idx: -1,
-		}
-	},
-}
-
 func (r *Runtime) pushApplyWaiterLocked(w *applyWaiter) {
 	i := len(r.applyWaiters)
 	w.idx = i
@@ -1525,7 +1525,7 @@ func (r *Runtime) siftDownApplyWaiterLocked(i int) {
 }
 
 func (r *Runtime) registerApplyWaiter(lsn uint64) *applyWaiter {
-	w := applyWaiterPool.Get().(*applyWaiter)
+	w := r.applyWaiterPool.Get().(*applyWaiter)
 	select {
 	case <-w.ch:
 	default:
@@ -1541,7 +1541,7 @@ func (r *Runtime) registerApplyWaiter(lsn uint64) *applyWaiter {
 func (r *Runtime) unregisterApplyWaiter(w *applyWaiter, received bool) {
 	if received {
 		// Notifier already popped w (w.idx == -1) and completed sending on w.ch.
-		applyWaiterPool.Put(w)
+		r.applyWaiterPool.Put(w)
 		return
 	}
 	r.applyWaitMu.Lock()
@@ -1552,7 +1552,7 @@ func (r *Runtime) unregisterApplyWaiter(w *applyWaiter, received bool) {
 	}
 	r.applyWaitMu.Unlock()
 	if removedByUs {
-		applyWaiterPool.Put(w)
+		r.applyWaiterPool.Put(w)
 	}
 	// If !removedByUs, a notifier popped w and may still be about to send on
 	// w.ch off-lock; let GC collect w instead of recycling it.
