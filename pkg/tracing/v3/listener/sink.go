@@ -23,6 +23,10 @@ type BatchingSink struct {
 	ins      tracingv3.Inserter
 	batchers []interface{ stop() }
 	wg       sync.WaitGroup
+
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // NewBatchingSink returns a BatchingSink flushing through ins, with its
@@ -70,9 +74,10 @@ func NewBatchingSink(ins tracingv3.Inserter, opts ...Option) *BatchingSink {
 // batchers, so tests can observe buffering and drops directly.
 func newBatchingSinkChannels(spansCap, eventsCap, metadataCap int) *BatchingSink {
 	return &BatchingSink{
-		spans:    make(chan tracingv3.Span, spansCap),
-		events:   make(chan tracingv3.Event, eventsCap),
-		metadata: make(chan tracingv3.RunMetadata, metadataCap),
+		spans:     make(chan tracingv3.Span, spansCap),
+		events:    make(chan tracingv3.Event, eventsCap),
+		metadata:  make(chan tracingv3.RunMetadata, metadataCap),
+		closeDone: make(chan struct{}),
 	}
 }
 
@@ -120,27 +125,41 @@ func (s *BatchingSink) Dropped() (spans, events, metadata int64) {
 // Close stops every batcher, waits (bounded by ctx) for them to drain and
 // flush, then closes the Inserter if it implements interface{ Close() error }.
 //
+// Safe to call repeatedly or concurrently: shutdown runs once, and every caller
+// receives the same result (or ctx.Err() if a concurrent caller's context
+// expires before shutdown finishes).
+//
 // If ctx expires before every batcher has drained, Close does not wait
 // forever: it closes the Inserter anyway so a wedged backend call is unblocked
 // rather than leaking permanently.
 func (s *BatchingSink) Close(ctx context.Context) error {
-	for _, b := range s.batchers {
-		b.stop()
-	}
+	s.closeOnce.Do(func() {
+		defer close(s.closeDone)
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
+		for _, b := range s.batchers {
+			b.stop()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+
+		if c, ok := s.ins.(interface{ Close() error }); ok {
+			s.closeErr = c.Close()
+		}
+	})
 
 	select {
-	case <-done:
+	case <-s.closeDone:
+		return s.closeErr
 	case <-ctx.Done():
+		return ctx.Err()
 	}
-
-	if c, ok := s.ins.(interface{ Close() error }); ok {
-		return c.Close()
-	}
-	return nil
 }
