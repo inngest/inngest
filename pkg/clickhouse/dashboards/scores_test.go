@@ -410,3 +410,47 @@ func TestGetScoreTimeSeries_ExplicitNamePastDiscoveryLimit(t *testing.T) {
 	require.NotNil(t, got[0].Buckets[0].Avg)
 	require.InDelta(t, 500.0, *got[0].Buckets[0].Avg, 1e-9)
 }
+
+func TestGetScoreTimeSeries_ExcludesNullAndInvalidValues(t *testing.T) {
+	f := newScoreFixture(t)
+	from := f.base
+	until := f.base.Add(10 * time.Minute)
+
+	// One valid numeric score (8) plus invalid/null/string rows for the same score name.
+	// None of the invalid rows may leak as 0 into averages, quantiles, or run counts.
+	f.md(t, testMetadata{
+		runID: "r-valid", queuedAt: from.Add(time.Minute), spanID: "s1",
+		kind: "score.quality", values: map[string]any{"value": 8.0},
+	})
+	f.md(t, testMetadata{
+		runID: "r-null", queuedAt: from.Add(2 * time.Minute), spanID: "s2",
+		kind: "score.quality", values: map[string]any{"value": nil},
+	})
+	f.md(t, testMetadata{
+		runID: "r-str", queuedAt: from.Add(3 * time.Minute), spanID: "s3",
+		kind: "score.quality", values: map[string]any{"value": "bad"},
+	})
+	// A score name with ONLY null values must not appear at all.
+	f.md(t, testMetadata{
+		runID: "r-only-null", queuedAt: from.Add(4 * time.Minute), spanID: "s4",
+		kind: "score.empty", values: map[string]any{"value": nil},
+	})
+
+	series, err := dashboards.GetScoreTimeSeries(t.Context(), f.read, f.accountID, f.envID, dashboards.ScoreTimeSeriesOpts{
+		From:          from,
+		Until:         until,
+		BucketSeconds: 600,
+	})
+	require.NoError(t, err)
+	require.Len(t, series, 1)
+	require.Equal(t, "quality", series[0].ScoreName)
+	require.Len(t, series[0].Buckets, 1)
+	b := series[0].Buckets[0]
+	require.Equal(t, uint64(1), b.RunCount)
+	require.NotNil(t, b.Avg)
+	require.InDelta(t, 8.0, *b.Avg, 1e-9)
+	require.NotNil(t, b.P50)
+	require.InDelta(t, 8.0, *b.P50, 1e-9)
+	require.NotNil(t, b.Max)
+	require.InDelta(t, 8.0, *b.Max, 1e-9)
+}

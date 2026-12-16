@@ -238,16 +238,16 @@ valid_scores AS (
     toDateTime(intDiv(toInt64(toUnixTimestamp(run_queued_at)), ?) * ?, 'UTC') AS bucket_start,
     run_id,
     key,
-    assumeNotNull(value) AS value
+    assumeNotNull(scores.value) AS val
   FROM scores
-  WHERE value IS NOT NULL AND isFinite(value)%s
+  WHERE scores.value IS NOT NULL AND isFinite(scores.value)%s
 ),
 counted AS (
   SELECT
     bucket_start,
     run_id,
     key,
-    value,
+    val AS value,
     count() OVER (PARTITION BY bucket_start, key) AS n
   FROM valid_scores
 )
