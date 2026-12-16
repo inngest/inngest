@@ -176,9 +176,11 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 	// gates CEL event search.
 	features["duckdb-reads"] = a.devserver.DuckDB != nil && a.devserver.Opts.EnableDuckDBReads
 	// ClickHouse counterparts to duckdb-insights / duckdb-reads. Uses Alive()
-	// so flags flip off if a managed local subprocess crashes.
+	// so flags flip off if a managed local subprocess crashes, and gates
+	// clickhouse-insights on ReadOnly != nil so remote mode without
+	// --clickhouse-readonly-dsn does not advertise Insights in the UI.
 	chAlive := a.devserver.ClickHouse != nil && a.devserver.ClickHouse.Alive()
-	features["clickhouse-insights"] = chAlive
+	features["clickhouse-insights"] = chAlive && a.devserver.ClickHouse.ReadOnly != nil
 	features["clickhouse-reads"] = chAlive && a.devserver.Opts.EnableClickHouseReads
 
 	//

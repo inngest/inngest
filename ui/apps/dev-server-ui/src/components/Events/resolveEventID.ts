@@ -97,7 +97,7 @@ export async function withExternalEventIDFallback<T>(
   eventID: string,
   fetchByInternalID: (internalID: string) => Promise<T>,
   options?: {
-    onResolved?: (internalID: string) => void;
+    onResolved?: (internalID: string, requestedEventID: string) => void;
     resolveExternalID?: ExternalEventResolver;
   },
 ): Promise<T> {
@@ -109,7 +109,7 @@ export async function withExternalEventIDFallback<T>(
     if (!resolved) {
       throw new Error(`event not found: ${eventID}`);
     }
-    options?.onResolved?.(resolved);
+    options?.onResolved?.(resolved, eventID);
     return fetchByInternalID(resolved);
   }
 
@@ -128,7 +128,7 @@ export async function withExternalEventIDFallback<T>(
     if (!resolved || resolved === eventID) {
       throw err;
     }
-    options?.onResolved?.(resolved);
+    options?.onResolved?.(resolved, eventID);
     return fetchByInternalID(resolved);
   }
 }

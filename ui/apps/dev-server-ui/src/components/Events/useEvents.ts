@@ -61,7 +61,12 @@ export function useEvents() {
   );
 }
 
-export function useEventDetails(onResolved?: (internalID: string) => void) {
+export type EventIDResolvedCallback = (
+  internalID: string,
+  requestedEventID: string,
+) => void;
+
+export function useEventDetails(onResolved?: EventIDResolvedCallback) {
   return useCallback(
     async ({ eventID }: GetEventV2QueryVariables) => {
       const data = await withExternalEventIDFallback(
@@ -85,7 +90,7 @@ export function useEventDetails(onResolved?: (internalID: string) => void) {
   );
 }
 
-export function useEventPayload(onResolved?: (internalID: string) => void) {
+export function useEventPayload(onResolved?: EventIDResolvedCallback) {
   return useCallback(
     async ({ eventID }: GetEventV2PayloadQueryVariables) => {
       const data = await withExternalEventIDFallback(
@@ -103,7 +108,7 @@ export function useEventPayload(onResolved?: (internalID: string) => void) {
   );
 }
 
-export function useEventRuns(onResolved?: (internalID: string) => void) {
+export function useEventRuns(onResolved?: EventIDResolvedCallback) {
   return useCallback(
     async ({ eventID }: GetEventV2RunsQueryVariables) => {
       const data = await withExternalEventIDFallback(
