@@ -227,10 +227,25 @@ spans AS (
   ORDER BY created_at DESC, raw DESC
   LIMIT 1 BY run_id, span_id
 ),
+attributed_emissions AS (
+  SELECT
+    sc.run_id AS run_id,
+    sc.span_id AS span_id,
+    sc.kind AS kind,
+    sc.created_at AS created_at,
+    sc.raw AS raw
+  FROM base AS sc
+  INNER JOIN experiments AS e USING (run_id, span_id)
+  WHERE sc.kind != 'experiment'
+  GROUP BY sc.run_id, sc.span_id, sc.kind, sc.created_at, sc.raw
+  HAVING coalesce(
+    nullIf(argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at), ''),
+    argMin(e.name, (e.created_at, e.raw))
+  ) = ?
+),
 latest_scores AS (
   SELECT run_id, span_id, kind, created_at, raw
-  FROM base
-  WHERE kind != 'experiment'
+  FROM attributed_emissions
   ORDER BY created_at DESC, raw DESC
   LIMIT 1 BY run_id, span_id, kind
 ),
@@ -239,6 +254,7 @@ raw_scores AS (
     run_id,
     span_id,
     created_at,
+    raw,
     substring(kind, 7) AS key,
     JSONExtractRaw(raw, 'value') AS val_raw,
     toUInt8(0) AS precedence
@@ -249,6 +265,7 @@ raw_scores AS (
     run_id,
     span_id,
     created_at,
+    raw,
     kv.1 AS key,
     JSONExtractRaw(kv.2, 'value') AS val_raw,
     toUInt8(1) AS precedence
@@ -260,33 +277,26 @@ scores AS (
   SELECT
     run_id,
     span_id,
-    created_at,
     key,
     multiIf(
       val_raw = 'true', CAST(1.0, 'Nullable(Float64)'),
       val_raw = 'false', CAST(0.0, 'Nullable(Float64)'),
       JSONType(val_raw) IN ('Int64', 'UInt64', 'Double'), toFloat64OrNull(val_raw),
       CAST(NULL, 'Nullable(Float64)')
-    ) AS value
+    ) AS val
   FROM raw_scores
   WHERE key != ''
-  ORDER BY precedence ASC
+  ORDER BY precedence ASC, created_at DESC, raw DESC
   LIMIT 1 BY run_id, span_id, key
 ),
 attributed AS (
   SELECT
-    sc.run_id AS run_id,
-    sc.span_id AS span_id,
-    sc.key AS key,
-    sc.value AS value
-  FROM scores AS sc
-  INNER JOIN experiments AS e USING (run_id, span_id)
-  WHERE sc.value IS NOT NULL AND isFinite(sc.value)
-  GROUP BY sc.run_id, sc.span_id, sc.key, sc.value, sc.created_at
-  HAVING coalesce(
-    nullIf(argMaxIf(e.name, e.created_at, e.created_at <= sc.created_at), ''),
-    argMin(e.name, e.created_at)
-  ) = ?
+    run_id,
+    span_id,
+    key,
+    assumeNotNull(val) AS value
+  FROM scores
+  WHERE val IS NOT NULL AND isFinite(val)
 ),
 variant_scores AS (
   SELECT
