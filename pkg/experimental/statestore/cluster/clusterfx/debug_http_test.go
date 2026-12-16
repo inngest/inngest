@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"testing"
 	"time"
 
@@ -440,6 +441,8 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 		"/debug/pprof/symbol",
 		"/debug/pprof/heap",
 		"/debug/pprof/goroutine",
+		"/debug/pprof/mutex",
+		"/debug/pprof/block",
 	}
 	pprofNegativePaths := append(
 		append([]string(nil), pprofPositivePaths...),
@@ -897,4 +900,18 @@ func TestDebugHTTPAuthAndDisable(t *testing.T) {
 	healthRec := httptest.NewRecorder()
 	disabledHandler.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	require.Equal(t, http.StatusOK, healthRec.Code)
+}
+
+func TestEnablePprofContentionProfiles(t *testing.T) {
+	prev := runtime.SetMutexProfileFraction(-1)
+	defer func() {
+		runtime.SetMutexProfileFraction(prev)
+		runtime.SetBlockProfileRate(0)
+	}()
+
+	runtime.SetMutexProfileFraction(0)
+	restore := enablePprofContentionProfiles()
+	require.Equal(t, DefaultPprofMutexProfileFraction, runtime.SetMutexProfileFraction(-1))
+	restore()
+	require.Equal(t, 0, runtime.SetMutexProfileFraction(-1))
 }
