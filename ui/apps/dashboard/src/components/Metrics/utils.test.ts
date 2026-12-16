@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { ScopedMetric } from '@/gql/graphql';
-import { mapEntityLines } from './utils';
+import { getLineChartOptions, mapEntityLines } from './utils';
 
 const bucket = '2026-10-28T16:00:00Z';
 const metric = (
@@ -59,4 +59,33 @@ describe('mapEntityLines', () => {
         .series[0]?.name,
     ).toBe('Send email');
   });
+});
+
+describe('metrics tooltip placement', () => {
+  it.each([
+    [800, 240, 10],
+    [800, 240, 790],
+    [360, 240, 175],
+    [360, 240, 185],
+  ])(
+    'keeps the %ipx chart hoverable with a %ipx tooltip at x=%i',
+    (width, tooltipWidth, x) => {
+      const { tooltip } = getLineChartOptions({});
+      if (Array.isArray(tooltip) || typeof tooltip?.position !== 'function') {
+        throw new Error('Expected a tooltip position callback');
+      }
+      const position = tooltip.position([x, 100], [], null, null, {
+        viewSize: [width, 300],
+        contentSize: [tooltipWidth, 150],
+      });
+      if (!Array.isArray(position))
+        throw new Error('Expected tooltip coordinates');
+      const left = Number(position[0]);
+      if (x < width / 2) {
+        expect(left).toBeGreaterThan(x);
+      } else {
+        expect(left + tooltipWidth).toBeLessThan(x);
+      }
+    },
+  );
 });

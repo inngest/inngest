@@ -68,8 +68,8 @@ export const dateFormat = (dateString: string, diff: number) => {
   return d < 6000 // a minute
     ? lightFormat(date, 'HH:mm:ss:SSS')
     : d <= 8.64e7 // a day
-      ? lightFormat(date, 'HH:mm')
-      : lightFormat(date, 'MM/dd:HH');
+    ? lightFormat(date, 'HH:mm')
+    : lightFormat(date, 'MM/dd:HH');
 };
 
 export const timeDiff = (start?: string, end?: string) =>
@@ -160,14 +160,18 @@ export const getLineChartOptions = (
       trigger: 'axis',
       renderMode: 'html',
       enterable: true,
-      // Keep the copy button reachable while moving across time buckets.
-      position: (
-        _point,
-        _params,
-        _element,
-        _rect,
-        { viewSize, contentSize },
-      ) => [Math.max(0, viewSize[0] - contentSize[0] - 8), 8],
+      // Keep the enterable tooltip away from the cursor, even when it
+      // needs to extend beyond a narrow chart.
+      position: ([x], _params, _element, _rect, { viewSize, contentSize }) => {
+        const gap = 8;
+        const [width] = viewSize;
+        const [tooltipWidth] = contentSize;
+        const left =
+          x < width / 2
+            ? Math.max(width - tooltipWidth - gap, x + gap)
+            : Math.min(gap, x - tooltipWidth - gap);
+        return [left, gap];
+      },
       backgroundColor: resolveColor(backgroundColor.canvasBase, dark),
       borderColor: resolveColor(borderColor.subtle, dark),
       textStyle: { color: resolveColor(textColor.basis, dark) },
