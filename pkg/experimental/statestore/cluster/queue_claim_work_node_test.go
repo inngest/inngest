@@ -791,3 +791,68 @@ func TestClaimWorkNode_IdempotentReplayAndAdmissionLimit(t *testing.T) {
 	wg.Wait()
 	require.Zero(t, h.node.ClaimWorkActive())
 }
+
+func TestQueueClaimWorkNode_NoLostWakeupWithConcurrentShardWaiter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	h := newSingleNodeMultiShardQueueHarness(t, sys.NewRealClock(), 2, 16)
+	sid := h.shards[0]
+
+	// Park a per-shard ClaimWork waiter with LookaheadMS=0 on Shard 0 so
+	// ReadyHub.waitHead is non-nil.
+	shardCtx, shardCancel := context.WithCancel(ctx)
+	defer shardCancel()
+	shardDone := make(chan struct{})
+	go func() {
+		defer close(shardDone)
+		_, _ = h.client.QueueClaimWork(shardCtx, sid, stqueue.ClaimWorkReq{
+			ClientID:    "per-shard-zero-lookahead",
+			MaxItems:    1,
+			LeaseTTLMS:  30_000,
+			LookaheadMS: 0,
+			MaxWait:     5 * time.Second,
+		})
+	}()
+	waitCondReal(t, 2*time.Second, "per-shard waiter parked on ReadyHub", func() bool {
+		return h.node.ClaimWorkActive() >= 1
+	})
+
+	// Park a ClaimWorkNode waiter with LookaheadMS=5000 on the same node.
+	type nodeRes struct {
+		resp stqueue.ClaimWorkNodeResp
+		err  error
+	}
+	nodeCh := make(chan nodeRes, 1)
+	go func() {
+		resp, err := h.client.QueueClaimWorkNode(ctx, h.nodeID, stqueue.ClaimWorkNodeReq{
+			ClientID:    "node-wide-lookahead",
+			MaxItems:    1,
+			LeaseTTLMS:  30_000,
+			LookaheadMS: 5_000,
+			MaxWait:     5 * time.Second,
+		})
+		nodeCh <- nodeRes{resp: resp, err: err}
+	}()
+	waitCondReal(t, 2*time.Second, "ClaimWorkNode waiter parked", func() bool {
+		return h.node.ClaimWorkNodeWaiters() == 1
+	})
+
+	// Enqueue an item due at now + 1000ms: NOT due for the Lookahead=0 per-shard
+	// waiter, but IMMEDIATELY due for the Lookahead=5000 ClaimWorkNode waiter.
+	h.enqueueOnShard(ctx, sid, 0x77, "lookahead-wake-item", h.clk.NowMS()+1000)
+
+	// ClaimWorkNode must wake promptly (< 1s, well under 5s MaxWait) and claim it.
+	select {
+	case got := <-nodeCh:
+		require.NoError(t, got.err)
+		require.Equal(t, sid, got.resp.ShardID)
+		require.Len(t, got.resp.Resp.Items, 1)
+		require.Equal(t, []byte("lookahead-wake-item"), got.resp.Resp.Items[0].ItemID)
+	case <-time.After(1 * time.Second):
+		t.Fatal("ClaimWorkNode lost wakeup when per-shard waiter was parked concurrently on ReadyHub")
+	}
+
+	shardCancel()
+	<-shardDone
+}

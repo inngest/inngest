@@ -210,21 +210,24 @@ func (b *ackBatcher) flushBatch(batch []*ackEntry) {
 	resp, err := b.client.AckLeaseBatch(flushCtx, stqueue.AckLeaseBatchReq{
 		Items: reqs,
 	})
+	// Deliver per-item results whenever the backend populated a full Results
+	// slice (including partial multi-shard failures where healthy shards
+	// committed and returned nil while a failing shard returned an error).
+	if len(resp.Results) == len(batch) {
+		for i, e := range batch {
+			e.resCh <- resp.Results[i].Err
+		}
+		return
+	}
 	if err != nil {
 		for _, e := range batch {
 			e.resCh <- err
 		}
 		return
 	}
-	if len(resp.Results) != len(batch) {
-		mismatchErr := fmt.Errorf("ssqueue: ack lease batch result length mismatch: got %d, want %d", len(resp.Results), len(batch))
-		for _, e := range batch {
-			e.resCh <- mismatchErr
-		}
-		return
-	}
-	for i, e := range batch {
-		e.resCh <- resp.Results[i].Err
+	mismatchErr := fmt.Errorf("ssqueue: ack lease batch result length mismatch: got %d, want %d", len(resp.Results), len(batch))
+	for _, e := range batch {
+		e.resCh <- mismatchErr
 	}
 }
 

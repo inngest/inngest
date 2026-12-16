@@ -904,10 +904,12 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 			ratios := cluster.NodeOffHeapBudgetRatiosWithEngines(hasRun, hasQueue, queuePebbleActive, kvActive, hasIdem)
 			if pct := ratios.KVCachePercent; pct > 0 {
 				minBase := cluster.DefaultKVCacheBytes
-				if !hasRun && !hasQueue {
-					// On Pebble-only nodes (especially small 2-4 GiB hosts under
-					// CGO=0 or KV+Idem), allow scaling down to the minimum block
-					// cache floor instead of forcing 1 GiB (50% of 2 GiB).
+				if !kvActive || (!hasRun && !hasQueue) {
+					// On Queue-ColdIndex-only nodes (!kvActive) and Pebble-only
+					// nodes (!hasRun && !hasQueue), allow scaling down to the
+					// minimum block cache floor (256 MiB) on small 1-4 GiB hosts
+					// instead of forcing 1 GiB (50% of 2 GiB, which squeezes
+					// QueueArena or fails CGO=0 GOMEMLIMIT).
 					minBase = cluster.DefaultMinKVBlockCacheBytes
 				}
 				base = clampInt64(

@@ -859,3 +859,67 @@ func TestAckBatcher_NoGoroutineLeakAfterIdleDrain(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestAckBatcher_PartialMultiShardErrorPreservesCommittedResults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clk := sys.NewSimClock(1_700_000_000_000)
+	lb, err := queueclient.NewLocalBackend(queueclient.LocalBackendConfig{
+		Clock: clk,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lb.Close() })
+
+	shard2Err := errors.New("shard 2 unavailable")
+	hook := &ackBatchHookClient{
+		QueueClient: lb,
+		ackBatchFn: func(callCtx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+			// Simulate QueueAckLeaseBatch returning BOTH a full per-item Results
+			// slice (first half succeeded on Shard 1, second half failed on Shard 2)
+			// AND a non-nil top-level joined error.
+			res := make([]stqueue.AckLeaseItemResult, len(req.Items))
+			for i, it := range req.Items {
+				if i < len(req.Items)/2 {
+					require.NoError(t, lb.AckLease(callCtx, it))
+					res[i] = stqueue.AckLeaseItemResult{Err: nil}
+				} else {
+					res[i] = stqueue.AckLeaseItemResult{Err: shard2Err}
+				}
+			}
+			return stqueue.AckLeaseBatchResp{Results: res}, shard2Err
+		},
+	}
+
+	sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk),
+		ssqueue.WithClock(clk),
+		ssqueue.WithAckBatchSize(4),
+		ssqueue.WithAckBatchWindow(50*time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	items := enqueueAndLeaseItems(t, ctx, sh, clk.Now(), 4, "ack-partial-shard")
+	errs := make([]error, len(items))
+	var wg sync.WaitGroup
+	for i, qi := range items {
+		wg.Add(1)
+		go func(idx int, item queue.QueueItem) {
+			defer wg.Done()
+			errs[idx] = sh.Dequeue(ctx, item, queue.DequeueMatchItemLease())
+		}(i, qi)
+	}
+	wg.Wait()
+
+	var okCount, errCount int
+	for _, e := range errs {
+		if e == nil {
+			okCount++
+		} else if errors.Is(e, shard2Err) {
+			errCount++
+		} else {
+			t.Fatalf("unexpected error: %v", e)
+		}
+	}
+	require.Equal(t, 2, okCount, "healthy shard items must receive nil even when sibling shard errored")
+	require.Equal(t, 2, errCount, "failing shard items must receive their exact shard error")
+}

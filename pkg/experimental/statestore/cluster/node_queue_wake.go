@@ -655,7 +655,6 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			anyImmediateRetry   bool
 			erroredShards       int
 			lastOverloadErr     error
-			lastOtherErr        error
 			checkedHint         bool
 		)
 
@@ -687,13 +686,16 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				if isSkippableClaimWorkNodeShardErr(tryErr) {
 					return stqueue.ClaimWorkResp{}, false, nil
 				}
-				erroredShards++
 				if errors.Is(tryErr, stqueue.ErrOverlayFull) || errors.Is(tryErr, stqueue.ErrArenaFull) {
+					erroredShards++
 					lastOverloadErr = tryErr
-				} else {
-					lastOtherErr = tryErr
+					return stqueue.ClaimWorkResp{}, false, nil
 				}
-				return stqueue.ClaimWorkResp{}, false, nil
+				// Terminal errors (including ErrMutationOutcomeUnknown, where a
+				// claim may already have committed in this shard's WAL, or fatal
+				// storage errors) MUST return immediately rather than scanning
+				// sibling shards under the same (OwnerID, Seq) nonce.
+				return stqueue.ClaimWorkResp{}, false, tryErr
 			}
 			if len(tryRes.Resp.Items) > 0 {
 				return tryRes.Resp, true, nil
@@ -746,12 +748,8 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			}
 		}
 
-		if erroredShards == len(primaries) {
-			retErr := lastOtherErr
-			if lastOverloadErr != nil {
-				retErr = lastOverloadErr
-			}
-			return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, retErr)
+		if erroredShards == len(primaries) && lastOverloadErr != nil {
+			return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, lastOverloadErr)
 		}
 
 		if finalCheck {

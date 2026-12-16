@@ -709,15 +709,29 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
 		require.LessOrEqual(t, joinPlan.OffHeapReservedBytes+joinPlan.RecommendedGoMemLimit, 64*GiB)
 
-		// Small 4 GiB Queue-only node scales down cleanly without rejecting startup.
+		// Small 4 GiB and 2 GiB Queue-only nodes scale down ColdIndex Pebble cache
+		// cleanly without forcing a 1 GiB floor or rejecting startup.
 		smallCfg := joinCfg
 		smallCfg.DataDir = t.TempDir()
 		smallCfg.Admission.NodeMemoryTotalBytes = 4 * GiB
 		require.NoError(t, smallCfg.Validate())
-		smallPlan, _, err := smallCfg.withDefaults().planNodeMemoryBudget()
+		smallDef := smallCfg.withDefaults()
+		require.Equal(t, percentOf(4*GiB, 10), smallDef.Tuning.KVCacheBytes)
+		smallPlan, _, err := smallDef.planNodeMemoryBudget()
 		require.NoError(t, err)
 		require.LessOrEqual(t, smallPlan.OffHeapReservedBytes, percentOf(4*GiB, 65))
 		require.LessOrEqual(t, smallPlan.OffHeapReservedBytes+smallPlan.RecommendedGoMemLimit, 4*GiB)
+
+		tinyCfg := joinCfg
+		tinyCfg.DataDir = t.TempDir()
+		tinyCfg.Admission.NodeMemoryTotalBytes = 2 * GiB
+		require.NoError(t, tinyCfg.Validate())
+		tinyDef := tinyCfg.withDefaults()
+		require.Equal(t, cluster.DefaultMinKVBlockCacheBytes, tinyDef.Tuning.KVCacheBytes)
+		tinyPlan, _, err := tinyDef.planNodeMemoryBudget()
+		require.NoError(t, err)
+		require.LessOrEqual(t, tinyPlan.OffHeapReservedBytes, percentOf(2*GiB, 65))
+		require.LessOrEqual(t, tinyPlan.OffHeapReservedBytes+tinyPlan.RecommendedGoMemLimit, 2*GiB)
 	})
 
 	t.Run("dedicated_run_only_on_64GiB", func(t *testing.T) {

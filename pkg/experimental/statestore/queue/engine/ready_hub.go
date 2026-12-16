@@ -2912,9 +2912,13 @@ func (h *ReadyHub) wakeOneLocked() {
 		if !w.done {
 			w.done = true
 			close(w.ch)
-			return
+			break
 		}
 	}
+	// Always signal wakeSink (bumping nodeQueueWakeHub sequence counters and
+	// waking at most one matching node waiter) even when a local per-shard
+	// waiter was popped, so ClaimWorkNode waiters with wider lookahead or in
+	// their scan-to-park window never miss a readiness transition.
 	if h.pendingSinkWake >= 0 {
 		h.pendingSinkWake++
 	}
