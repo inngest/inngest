@@ -23,6 +23,7 @@ import { useQuery } from 'urql';
 import { formatCompactNumber } from '@/components/InfraDashboard/utils';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 import { CHART_COLORS } from '../InsightsMetrics/colors';
 import { Section, SectionGroupHeading } from '../InsightsMetrics/Section';
 import { AIOverviewEmptyState } from './EmptyState';
@@ -146,7 +147,9 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
     [range],
   );
 
-  const functionIDs = selectedFns?.length ? selectedFns : null;
+  const canFilterFunctions = useCanQuery('functions:read:list');
+  const functionIDs =
+    canFilterFunctions && selectedFns?.length ? selectedFns : null;
 
   const { data: accountData } = useAccountFeatures();
   const daysAgoMax = accountData?.history ?? 7;
@@ -257,6 +260,7 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
 
   const [{ data: lookupData }] = useQuery({
     query: FunctionLookupDocument,
+    pause: !canFilterFunctions,
     variables: { envSlug, page: 1, pageSize: 1000 },
   });
   // Keyed by slug, not id: the backend's "identifier" column for these
@@ -266,13 +270,14 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
   // `identifier` here is already a slug, not the workflow's id.
   const functionsBySlug = useMemo(() => {
     const m = new Map<string, { name: string; slug: string }>();
+    if (!canFilterFunctions) return m;
     for (const wf of lookupData?.envBySlug?.workflows.data ?? []) {
       m.set(wf.slug, { name: wf.name, slug: wf.slug });
     }
     return m;
-  }, [lookupData]);
+  }, [canFilterFunctions, lookupData]);
 
-  const isDefaultView = !start && !end && !duration && !selectedFns?.length;
+  const isDefaultView = !start && !end && !duration && !functionIDs;
   const hasAnyCalls = toScalarValues(headline.data).some(
     (v) => v.name === 'calls' && v.value > 0,
   );
@@ -318,12 +323,14 @@ export const AIOverviewDashboard = ({ envSlug }: { envSlug: string }) => {
               }}
             />
           </SelectGroup>
-          <EntityFilter
-            type="function"
-            onFilterChange={(fns) => (fns.length ? setFns(fns) : removeFns())}
-            selectedEntities={selectedFns || []}
-            entities={lookupData?.envBySlug?.workflows.data || []}
-          />
+          {canFilterFunctions && (
+            <EntityFilter
+              type="function"
+              onFilterChange={(fns) => (fns.length ? setFns(fns) : removeFns())}
+              selectedEntities={selectedFns || []}
+              entities={lookupData?.envBySlug?.workflows.data || []}
+            />
+          )}
         </div>
         <Section plain>
           <HeadlineStats

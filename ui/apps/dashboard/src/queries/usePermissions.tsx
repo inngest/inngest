@@ -84,7 +84,9 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
   const networkFailure =
     error?.networkError &&
     !error.graphQLErrors.length &&
-    (!error.response || error.response.status >= 500);
+    (!error.response ||
+      error.response.status === 429 ||
+      error.response.status >= 500);
   const transient = timedOut || Boolean(networkFailure);
 
   // The parent remounts on identity changes. Only keep reads during an outage.
