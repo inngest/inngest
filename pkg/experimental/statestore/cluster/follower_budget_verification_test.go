@@ -706,25 +706,23 @@ func TestFollowerDefenseInDepthZeroHashGuards(t *testing.T) {
 
 	// Direct unit check on verifyOverlapRecordsLocked with missing hash at tip
 	// and in recentHistory.
-	ok, reason := f.verifyOverlapRecordsLocked([]wal.Record{{
+	err := f.verifyOverlapRecordsLocked([]wal.Record{{
 		Type:       wal.RecQueueOp,
 		ShardID:    11,
 		Term:       1,
 		LSN:        2,
 		PrefixHash: 0,
 	}}, true)
-	require.False(t, ok)
-	require.Contains(t, reason, "missing prefix hash")
+	require.ErrorContains(t, err, "missing prefix hash")
 
-	ok, reason = f.verifyOverlapRecordsLocked([]wal.Record{{
+	err = f.verifyOverlapRecordsLocked([]wal.Record{{
 		Type:       wal.RecQueueOp,
 		ShardID:    11,
 		Term:       1,
 		LSN:        1,
 		PrefixHash: 0,
 	}}, false)
-	require.False(t, ok)
-	require.Contains(t, reason, "missing prefix hash")
+	require.ErrorContains(t, err, "missing prefix hash")
 
 	// Direct unit check on verifyLocalAnchorLocked with missing hash.
 	require.False(t, f.verifyLocalAnchorLocked(2, 1, 0), "lsn > 0 with prefixHash == 0 must fail at tip")
@@ -1088,18 +1086,18 @@ func TestFollowerZeroCachedHashRejectsConflictingPrefix(t *testing.T) {
 					"verifyLocalAnchorLocked must reject conflicting hash via WAL fallback when cache is 0")
 				require.True(t, fx.follower.verifyLocalAnchorLocked(1, 1, r1.PrefixHash),
 					"verifyLocalAnchorLocked must accept matching hash via WAL fallback when cache is 0")
-				ok, _ := fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
-				require.False(t, ok, "verifyOverlapRecordsLocked must reject conflicting hash via WAL fallback when cache is 0")
-				ok, _ = fx.follower.verifyOverlapRecordsLocked([]wal.Record{r1}, false)
-				require.True(t, ok, "verifyOverlapRecordsLocked must accept matching hash via WAL fallback when cache is 0")
+				err := fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
+				require.Error(t, err, "verifyOverlapRecordsLocked must reject conflicting hash via WAL fallback when cache is 0")
+				err = fx.follower.verifyOverlapRecordsLocked([]wal.Record{r1}, false)
+				require.NoError(t, err, "verifyOverlapRecordsLocked must accept matching hash via WAL fallback when cache is 0")
 
 				// Without WAL, zero cached hash must fail closed even for a non-zero incoming hash.
 				savedWAL := fx.follower.wal
 				fx.follower.wal = nil
 				require.False(t, fx.follower.verifyLocalAnchorLocked(1, 1, other.PrefixHash),
 					"verifyLocalAnchorLocked must fail closed when cached hash is 0 and WAL is nil")
-				ok, _ = fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
-				require.False(t, ok, "verifyOverlapRecordsLocked must fail closed when cached hash is 0 and WAL is nil")
+				err = fx.follower.verifyOverlapRecordsLocked([]wal.Record{other}, false)
+				require.Error(t, err, "verifyOverlapRecordsLocked must fail closed when cached hash is 0 and WAL is nil")
 				fx.follower.wal = savedWAL
 				fx.follower.mu.Unlock()
 			})

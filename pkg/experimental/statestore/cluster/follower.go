@@ -98,6 +98,7 @@ type Follower struct {
 	appliedLSN    uint64
 	prefixHash    uint64
 	needsCatchup  bool
+	gapReported   bool
 	applyDiverged bool
 	truncating    bool
 	abortGen      uint64
@@ -235,6 +236,33 @@ func (f *Follower) shardKindLabelLocked() string {
 	return shardKindNames[shardKindIndex(f.shardKind)]
 }
 
+func (f *Follower) clearGapLocked() {
+	f.needsCatchup = false
+	f.gapReported = false
+	f.atomicStalled.Store(false)
+}
+
+// the oldest record in the primary's tail can change on each retry.
+// count the gap once but request catchup in every reply.
+func (f *Follower) lsnGapAckLocked(ctx context.Context, detail string) ReplAckMsg {
+	f.needsCatchup = true
+	if !f.gapReported {
+		f.gapReported = true
+		f.recordDivergenceLocked(ctx, "lsn_gap", detail)
+	}
+	return ReplAckMsg{
+		ShardID:     f.shardID,
+		Epoch:       f.epoch,
+		Term:        f.term,
+		NeedCatchup: true,
+		LastTerm:    f.lastTerm,
+		DurableLSN:  f.durableLSN,
+		AppliedLSN:  f.appliedLSN,
+		PrefixHash:  f.prefixHash,
+		ErrMsg:      detail,
+	}
+}
+
 func (f *Follower) recordDivergenceLocked(ctx context.Context, reason string, detail string) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -247,7 +275,12 @@ func (f *Follower) recordDivergenceLocked(ctx context.Context, reason string, de
 			"reason":     reason,
 		},
 	})
-	if shouldLog, consec, suppressed := f.warnDiv.Fail(f.clock.MonoNow(), f.clock.Now(), errors.New(detail)); shouldLog {
+	// a gap must not suppress the first warning about a conflicting record.
+	shouldLog, consec, suppressed := true, int64(1), int64(0)
+	if reason != "lsn_gap" {
+		shouldLog, consec, suppressed = f.warnDiv.Fail(f.clock.MonoNow(), f.clock.Now(), errors.New(detail))
+	}
+	if shouldLog {
 		defaultLogger(f.logger).Warn("follower: replication divergence detected",
 			"shard_id", f.shardID,
 			"shard_kind", kind,
@@ -619,8 +652,7 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	if f.verifiedLSN > anchorLSN {
 		f.verifiedLSN = anchorLSN
 	}
-	f.needsCatchup = false
-	f.atomicStalled.Store(false)
+	f.clearGapLocked()
 	f.applyDiverged = false
 	f.atomicEmptyDiskLatch.Store(false)
 	f.trimHistoryAfterLocked(anchorLSN)
@@ -660,7 +692,11 @@ type walRecordCheck struct {
 	found      bool
 }
 
-func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerified bool) (bool, string) {
+// a WAL reset or reclaim can remove the record before a retry arrives.
+// without a matching anchor the follower must reject even an identical retry.
+var errOverlapUnverified = errors.New("unable to verify overlapping record")
+
+func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerified bool) error {
 	var missing []wal.Record
 	var minMissingLSN, maxMissingLSN uint64
 
@@ -668,24 +704,24 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 	// durable tip or in-memory history, collecting records that need WAL lookup.
 	for _, rec := range records {
 		if rec.ShardID != f.shardID {
-			return false, fmt.Sprintf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
+			return fmt.Errorf("overlap record shard mismatch: %d != %d", rec.ShardID, f.shardID)
 		}
 		if rec.LSN == 0 {
 			if rec.PrefixHash != 0 {
-				return false, fmt.Sprintf("overlap record at lsn 0 has non-zero prefix hash 0x%x", rec.PrefixHash)
+				return fmt.Errorf("overlap record at lsn 0 has non-zero prefix hash 0x%x", rec.PrefixHash)
 			}
 			continue
 		}
 		if rec.PrefixHash == 0 {
-			return false, fmt.Sprintf("overlap record at lsn %d missing prefix hash", rec.LSN)
+			return fmt.Errorf("overlap record at lsn %d missing prefix hash", rec.LSN)
 		}
 		if rec.LSN == f.durableLSN {
 			if f.lastTerm != 0 && rec.Term != f.lastTerm {
-				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, f.lastTerm)
+				return fmt.Errorf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, f.lastTerm)
 			}
 			if f.prefixHash != 0 {
 				if rec.PrefixHash != f.prefixHash {
-					return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
+					return fmt.Errorf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, f.prefixHash)
 				}
 				continue
 			}
@@ -693,24 +729,24 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 		}
 		if hist, ok := f.recentHistory[rec.LSN]; ok {
 			if hist.term != 0 && rec.Term != hist.term {
-				return false, fmt.Sprintf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, hist.term)
+				return fmt.Errorf("overlap term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, hist.term)
 			}
 			if hist.prefixHash != 0 {
 				if rec.PrefixHash != hist.prefixHash {
-					return false, fmt.Sprintf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
+					return fmt.Errorf("overlap prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, hist.prefixHash)
 				}
 				continue
 			}
 			// the cached hash in recentHistory is 0.  the check goes on to the WAL.
 		}
 		if rec.Term > f.lastTerm {
-			return false, fmt.Sprintf("overlap term %d exceeds local last term %d at lsn %d", rec.Term, f.lastTerm, rec.LSN)
+			return fmt.Errorf("overlap term %d exceeds local last term %d at lsn %d", rec.Term, f.lastTerm, rec.LSN)
 		}
 		if f.wal == nil {
 			if anchorVerified {
 				continue
 			}
-			return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
+			return fmt.Errorf("%w at lsn %d against local history", errOverlapUnverified, rec.LSN)
 		}
 		missing = append(missing, rec)
 		if rec.LSN > 0 {
@@ -724,7 +760,7 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 	}
 
 	if len(missing) == 0 {
-		return true, ""
+		return nil
 	}
 
 	// Pass 2: run at most one batched WAL range scan for all out-of-history
@@ -756,36 +792,39 @@ func (f *Follower) verifyOverlapRecordsLocked(records []wal.Record, anchorVerifi
 		if walErr == nil {
 			if meta, ok := walMeta[rec.LSN]; ok && meta.found {
 				if meta.term != rec.Term {
-					return false, fmt.Sprintf("overlap wal term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, meta.term)
+					return fmt.Errorf("overlap wal term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, meta.term)
 				}
 				if meta.prefixHash == 0 {
-					return false, fmt.Sprintf("unable to verify overlapping record at lsn %d: local wal prefix hash is zero", rec.LSN)
+					return fmt.Errorf("unable to verify overlapping record at lsn %d: local wal prefix hash is zero", rec.LSN)
 				}
 				if rec.PrefixHash != meta.prefixHash {
-					return false, fmt.Sprintf("overlap wal prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, meta.prefixHash)
+					return fmt.Errorf("overlap wal prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, meta.prefixHash)
 				}
 				continue
 			}
 		}
 		if hasResetAnchor && resetAnchor.LSN == rec.LSN {
 			if resetAnchor.Term != rec.Term {
-				return false, fmt.Sprintf("overlap wal reset anchor term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, resetAnchor.Term)
+				return fmt.Errorf("overlap wal reset anchor term mismatch at lsn %d: got %d, local %d", rec.LSN, rec.Term, resetAnchor.Term)
 			}
 			if resetAnchor.PrefixHash == 0 {
-				return false, fmt.Sprintf("unable to verify overlapping record at lsn %d: local wal reset anchor prefix hash is zero", rec.LSN)
+				return fmt.Errorf("unable to verify overlapping record at lsn %d: local wal reset anchor prefix hash is zero", rec.LSN)
 			}
 			if rec.PrefixHash != resetAnchor.PrefixHash {
-				return false, fmt.Sprintf("overlap wal reset anchor prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, resetAnchor.PrefixHash)
+				return fmt.Errorf("overlap wal reset anchor prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", rec.LSN, rec.PrefixHash, resetAnchor.PrefixHash)
 			}
 			continue
 		}
 		if anchorVerified {
 			continue
 		}
-		return false, fmt.Sprintf("unable to verify overlapping record at lsn %d against local history", rec.LSN)
+		if walErr != nil {
+			return fmt.Errorf("%w at lsn %d against local history: %w", errOverlapUnverified, rec.LSN, walErr)
+		}
+		return fmt.Errorf("%w at lsn %d against local history", errOverlapUnverified, rec.LSN)
 	}
 
-	return true, ""
+	return nil
 }
 
 // SyncFromStore refreshes cached WAL watermarks from the backing store (for
@@ -814,8 +853,7 @@ func (f *Follower) SyncFromStore() {
 	} else {
 		f.prefixHash = f.resolveDurablePrefixHashLocked(durableLSN)
 	}
-	f.needsCatchup = false
-	f.atomicStalled.Store(false)
+	f.clearGapLocked()
 	f.applyDiverged = false
 	f.atomicEmptyDiskLatch.Store(false)
 	f.warnDiv.Succeed()
@@ -958,12 +996,12 @@ func (f *Follower) ApplyDiverged() bool {
 func (f *Follower) ClearGapNeedsCatchup() {
 	f.mu.Lock()
 	if !f.applyDiverged {
-		f.atomicStalled.Store(false)
-	}
-	if !f.applyDiverged && f.needsCatchup {
-		f.needsCatchup = false
-		f.atomicNeedsCatchup.Store(false)
-		f.notifyOrderWaitersLocked()
+		wasWaiting := f.needsCatchup
+		f.clearGapLocked()
+		if wasWaiting {
+			f.atomicNeedsCatchup.Store(false)
+			f.notifyOrderWaitersLocked()
+		}
 	}
 	f.mu.Unlock()
 }
@@ -973,8 +1011,8 @@ func (f *Follower) ClearGapNeedsCatchup() {
 // state is rebuilt or caught up.
 func (f *Follower) SetNeedsCatchup(v bool) {
 	f.mu.Lock()
+	f.clearGapLocked()
 	f.needsCatchup = v
-	f.atomicStalled.Store(false)
 	f.applyDiverged = v
 	f.atomicNeedsCatchup.Store(v)
 	f.atomicApplyDiverged.Store(v)
@@ -1516,7 +1554,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		}
 		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
 		if !anchorVerified {
-			if ok, _ := f.verifyOverlapRecordsLocked(batch.Records[:1], false); !ok {
+			if err := f.verifyOverlapRecordsLocked(batch.Records[:1], false); err != nil {
 				// the records up to the local commit point are committed.  a
 				// primary that starts a new log at LSN 1 does not have them,
 				// so executeTruncationLocked refuses to drop them.
@@ -1549,21 +1587,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 
 	if len(batch.Records) == 0 {
 		if batch.PrevLSN > f.durableLSN {
-			f.needsCatchup = true
-			detail := fmt.Sprintf("lsn gap: heartbeat prev %d, local durable %d", batch.PrevLSN, f.durableLSN)
-			f.recordDivergenceLocked(ctx, "lsn_gap", detail)
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      detail,
-			}
+			return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: heartbeat prev %d, local durable %d", batch.PrevLSN, f.durableLSN))
 		}
 		if batch.Term > f.term {
 			f.term = batch.Term
@@ -1649,21 +1673,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				ErrMsg:      fmt.Sprintf("pipelined lsn gap (retry): got %d, local durable %d", firstLSN, f.durableLSN),
 			}
 		}
-		f.needsCatchup = true
-		detail := fmt.Sprintf("lsn gap: got %d, local durable %d", firstLSN, f.durableLSN)
-		f.recordDivergenceLocked(ctx, "lsn_gap", detail)
-		return ReplAckMsg{
-			ShardID:     f.shardID,
-			Epoch:       f.epoch,
-			Term:        f.term,
-			OK:          false,
-			NeedCatchup: true,
-			LastTerm:    f.lastTerm,
-			DurableLSN:  f.durableLSN,
-			AppliedLSN:  f.appliedLSN,
-			PrefixHash:  f.prefixHash,
-			ErrMsg:      detail,
-		}
+		return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: got %d, local durable %d", firstLSN, f.durableLSN))
 	}
 
 	// Check exact prefix hash match when the batch starts right at durableLSN+1.
@@ -1707,10 +1717,14 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		// compacted away by a snapshot or WAL reset.
 		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
 
-		if ok, reason := f.verifyOverlapRecordsLocked(batch.Records[:applyStart], anchorVerified); !ok {
-			f.recordDivergenceLocked(ctx, "prefix_mismatch", reason)
+		if err := f.verifyOverlapRecordsLocked(batch.Records[:applyStart], anchorVerified); err != nil {
+			reason := "prefix_mismatch"
+			if errors.Is(err, errOverlapUnverified) {
+				reason = "overlap_unverified"
+			}
+			f.recordDivergenceLocked(ctx, reason, err.Error())
 			if f.store != nil {
-				return f.needTruncateAckLocked(reason)
+				return f.needTruncateAckLocked(err.Error())
 			}
 			f.needsCatchup = true
 			return ReplAckMsg{
@@ -1723,14 +1737,13 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				DurableLSN:  f.durableLSN,
 				AppliedLSN:  f.appliedLSN,
 				PrefixHash:  f.prefixHash,
-				ErrMsg:      reason,
+				ErrMsg:      err.Error(),
 			}
 		}
 		f.markVerifiedLocked(batch.Term, batch.Records[applyStart-1].LSN)
 	}
 	if applyStart >= len(batch.Records) {
-		f.needsCatchup = false
-		f.atomicStalled.Store(false)
+		f.clearGapLocked()
 		if batch.Term > f.term {
 			f.term = batch.Term
 		}
@@ -1802,21 +1815,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 			}
 		}
 		if rec.LSN != expectedLSN {
-			f.needsCatchup = true
-			detail := fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN)
-			f.recordDivergenceLocked(ctx, "lsn_gap", detail)
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      detail,
-			}
+			return f.lsnGapAckLocked(ctx, fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN))
 		}
 		expectedLSN++
 	}
@@ -1932,8 +1931,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	endMono := f.clock.MonoNow()
 	applyUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
 	f.RecordApplyLatency(endMono, applyUS)
-	f.needsCatchup = false
-	f.atomicStalled.Store(false)
+	f.clearGapLocked()
 	f.warnDiv.Succeed()
 
 	if batch.Term > f.term {

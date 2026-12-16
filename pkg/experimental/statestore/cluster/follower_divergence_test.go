@@ -1,0 +1,92 @@
+package cluster
+
+import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/stretchr/testify/require"
+)
+
+func followerDivergences(t *testing.T, reason string) int64 {
+	t.Helper()
+	n, _ := clusterMetricValue(t, "inngest_statestore_follower_divergences_total", map[string]string{
+		"shard_kind": "kv", "reason": reason,
+	})
+	return n
+}
+
+func TestFollowerCountsOneGapUntilRecovery(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	f := NewFollower(1, nil, clk)
+	f.SetShardKind(ShardKindKV)
+	var logs bytes.Buffer
+	f.SetLogger(slog.New(slog.NewTextHandler(&logs, nil)))
+	before := followerDivergences(t, "lsn_gap")
+	heartbeat := ReplBatchMsg{ShardID: 1, Term: 1, PrevLSN: 30}
+	one := wal.Record{ShardID: 1, Term: 1, LSN: 1, PrefixHash: 1}
+	ahead := wal.Record{ShardID: 1, Term: 1, LSN: 5000, PrefixHash: 2}
+	data := ReplBatchMsg{ShardID: 1, Term: 1, Records: []wal.Record{ahead}}
+	hole := ReplBatchMsg{ShardID: 1, Term: 1, Records: []wal.Record{one, ahead}}
+
+	for _, batch := range []ReplBatchMsg{heartbeat, data, hole, heartbeat} {
+		ack := f.HandleBatch(batch)
+		require.False(t, ack.OK)
+		require.True(t, ack.NeedCatchup)
+		require.True(t, f.NeedsCatchup())
+		require.Zero(t, ack.DurableLSN)
+		require.NotEmpty(t, ack.ErrMsg)
+		clk.Advance(6 * time.Second)
+	}
+	require.Equal(t, int64(1), followerDivergences(t, "lsn_gap")-before)
+	require.Equal(t, 1, strings.Count(logs.String(), "reason=lsn_gap"))
+
+	f.ClearGapNeedsCatchup()
+	require.True(t, f.HandleBatch(hole).NeedCatchup)
+	require.Equal(t, int64(2), followerDivergences(t, "lsn_gap")-before)
+	require.True(t, f.HandleBatch(ReplBatchMsg{ShardID: 1, Term: 1, Records: []wal.Record{one}}).OK)
+	require.False(t, f.NeedsCatchup())
+	require.True(t, f.HandleBatch(data).NeedCatchup)
+	require.Equal(t, int64(3), followerDivergences(t, "lsn_gap")-before)
+}
+
+func TestFollowerOverlapBeforeKVReset(t *testing.T) {
+	fx := openFollowerBudgetFixture(t, "kv", 16<<20)
+	r1 := fx.makeRec(1, 1, 0, "one")
+	r2 := fx.makeRec(1, 2, r1.PrefixHash, "two")
+	r3 := fx.makeRec(1, 3, r2.PrefixHash, "three")
+	require.NoError(t, fx.store.(*KVShard).AppendShardReset(1, 2, r2.PrefixHash))
+	fx.follower.SyncFromStore()
+
+	// a batch sent before the snapshot can arrive after the WAL reset.
+	// the follower has the hash at LSN 2 but cannot check LSN 1 alone.
+	mismatches := followerDivergences(t, "prefix_mismatch")
+	unverified := followerDivergences(t, "overlap_unverified")
+	batch := ReplBatchMsg{ShardID: fx.shardID, Term: 1, LeaderCommittedLSN: 2, Records: []wal.Record{r1}}
+	ack := fx.follower.HandleBatch(batch)
+	require.False(t, ack.OK)
+	require.True(t, ack.NeedTruncate)
+	require.Contains(t, ack.ErrMsg, "unable to verify overlapping record at lsn 1")
+	require.Equal(t, r2.PrefixHash, ack.PrefixHash)
+	require.Equal(t, r2.LSN, fx.committedLSN())
+	require.Equal(t, unverified+1, followerDivergences(t, "overlap_unverified"))
+	require.Equal(t, mismatches, followerDivergences(t, "prefix_mismatch"))
+
+	bad := r2
+	bad.PrefixHash ^= 1
+	batch.Records = []wal.Record{bad}
+	ack = fx.follower.HandleBatch(batch)
+	require.True(t, ack.NeedTruncate)
+	require.Contains(t, ack.ErrMsg, "prefix hash mismatch")
+	require.Equal(t, mismatches+1, followerDivergences(t, "prefix_mismatch"))
+
+	batch.Records = []wal.Record{r1, r2, r3}
+	ack = fx.follower.HandleBatch(batch)
+	require.True(t, ack.OK, ack.ErrMsg)
+	require.Equal(t, r3.PrefixHash, ack.PrefixHash)
+	require.Equal(t, r3.LSN, ack.DurableLSN)
+}
