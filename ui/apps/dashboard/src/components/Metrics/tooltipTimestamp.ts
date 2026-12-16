@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 export const createTooltipTimestamp = (value: string) => {
   const header = document.createElement('div');
   header.className =
-    'border-subtle bg-canvasBase sticky top-0 z-10 mb-2 flex items-start gap-3 border-b px-3 py-2';
+    'border-subtle bg-canvasBase sticky top-0 z-10 mb-2 flex items-start justify-between gap-3 border-b px-3 py-2';
   const date = toDate(value);
 
   if (!date) {
@@ -34,7 +34,7 @@ export const createTooltipTimestamp = (value: string) => {
   const button = document.createElement('button');
   button.type = 'button';
   button.className =
-    'text-subtle hover:bg-canvasSubtle hover:text-basis focus-visible:ring-primary-moderate rounded p-1 focus-visible:outline-none focus-visible:ring-2';
+    'pointer-events-auto text-subtle hover:bg-canvasSubtle hover:text-basis focus-visible:ring-primary-moderate rounded p-1 focus-visible:outline-none focus-visible:ring-2';
   button.setAttribute('aria-label', 'Copy timestamp');
   button.title = `Copy ISO timestamp: ${iso}`;
   const copyIcon =

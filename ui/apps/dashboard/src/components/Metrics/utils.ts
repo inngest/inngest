@@ -140,7 +140,8 @@ export const tooltipFormatter = (params: any) => {
   if (!observed[0]) return '';
 
   const tooltip = document.createElement('div');
-  tooltip.className = 'my-1';
+  // Enter through the copy button to scroll the series without changing buckets.
+  tooltip.className = 'my-1 hover:pointer-events-auto';
   const dimensions = document.createElement('div');
   dimensions.innerHTML = observed
     .sort((a: any, b: any) => b.value - a.value)
@@ -160,18 +161,14 @@ export const getLineChartOptions = (
       trigger: 'axis',
       renderMode: 'html',
       enterable: true,
-      // Keep the enterable tooltip away from the cursor, even when it
-      // needs to extend beyond a narrow chart.
-      position: ([x], _params, _element, _rect, { viewSize, contentSize }) => {
-        const gap = 8;
-        const [width] = viewSize;
-        const [tooltipWidth] = contentSize;
-        const left =
-          x < width / 2
-            ? Math.max(width - tooltipWidth - gap, x + gap)
-            : Math.min(gap, x - tooltipWidth - gap);
-        return [left, gap];
-      },
+      // Keep the copy button reachable while moving across time buckets.
+      position: (
+        _point,
+        _params,
+        _element,
+        _rect,
+        { viewSize, contentSize },
+      ) => [Math.max(0, viewSize[0] - contentSize[0] - 8), 8],
       backgroundColor: resolveColor(backgroundColor.canvasBase, dark),
       borderColor: resolveColor(borderColor.subtle, dark),
       textStyle: { color: resolveColor(textColor.basis, dark) },
@@ -189,7 +186,9 @@ export const getLineChartOptions = (
       formatter: (params) => tooltipFormatter(params),
       padding: 0,
       extraCssText: 'max-height: 300px; overflow-y: scroll;',
-      className: 'no-scrollbar',
+      // ECharts sets pointer-events inline for enterable tooltips. Let the
+      // chart receive mouse moves through the values until the button is hovered.
+      className: 'no-scrollbar !pointer-events-none',
     },
     legend: {
       type: 'scroll',

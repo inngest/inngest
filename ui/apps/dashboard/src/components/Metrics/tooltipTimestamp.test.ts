@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
 
 import { createTooltipTimestamp } from './tooltipTimestamp';
-import { tooltipFormatter } from './utils';
+import { getLineChartOptions, tooltipFormatter } from './utils';
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -50,7 +50,10 @@ describe('tooltip timestamp', () => {
       'Nov',
       'Dec',
     ][date.getUTCMonth()];
-    const utc = `${utcDate.slice(8, 10)} ${utcMonth} ${date.getUTCFullYear()}, ${utcDate.slice(11, 19)}`;
+    const utc = `${utcDate.slice(
+      8,
+      10,
+    )} ${utcMonth} ${date.getUTCFullYear()}, ${utcDate.slice(11, 19)}`;
 
     expect(times[0]?.textContent).toBe(local);
     expect(times[1]?.textContent).toBe(utc);
@@ -135,6 +138,32 @@ describe('tooltip timestamp', () => {
 });
 
 describe('metrics tooltip', () => {
+  it('keeps the copy button reachable while the chart receives hover events', () => {
+    const { tooltip } = getLineChartOptions({});
+    if (Array.isArray(tooltip) || typeof tooltip?.position !== 'function') {
+      throw new Error('Expected a tooltip position callback');
+    }
+    expect(tooltip.enterable).toBe(true);
+    expect(tooltip.className).toContain('!pointer-events-none');
+
+    const size = {
+      viewSize: [360, 300] as [number, number],
+      contentSize: [240, 150] as [number, number],
+    };
+    expect(tooltip.position([350, 150], [], null, null, size)).toEqual(
+      tooltip.position([50, 150], [], null, null, size),
+    );
+
+    const content = tooltipFormatter([
+      { axisValue: timestamp, seriesName: 'Runs', value: 1, color: '#000' },
+    ]) as HTMLElement;
+    expect(
+      content
+        .querySelector('button')
+        ?.classList.contains('pointer-events-auto'),
+    ).toBe(true);
+  });
+
   it('renders function names as text rather than HTML', () => {
     const name = '<img src=x onerror=alert(1)> & "quoted"';
     const tooltip = tooltipFormatter([
