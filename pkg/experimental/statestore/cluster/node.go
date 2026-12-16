@@ -5698,6 +5698,26 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		err = n.executeForceElect(ctx, req.ShardID, req.CandidateNodeID, req.AllowDataLoss)
 		return msgID, EncodeErrorResp(err), nil
 
+	case MsgAdminRemoveNode:
+		req, err := DecodeAdminRemoveNodeReq(payload)
+		if err != nil {
+			b, encErr := EncodeProposeResp(nil, err)
+			return msgID, b, encErr
+		}
+		if err := n.requireCoordinatorLeader(); err != nil {
+			b, encErr := EncodeProposeResp(nil, err)
+			return msgID, b, encErr
+		}
+		tbl, err := n.coord.Propose(ctx, Command{
+			Type:   CmdRemoveNode,
+			NodeID: req.NodeID,
+		})
+		if errors.Is(err, ErrNotLeader) {
+			err = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+		}
+		b, encErr := EncodeProposeResp(tbl, err)
+		return msgID, b, encErr
+
 	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
 		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
 		MsgAdminDebugTopK, MsgAdminDebugTenant:

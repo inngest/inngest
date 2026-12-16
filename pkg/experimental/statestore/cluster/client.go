@@ -1309,7 +1309,10 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 		}
 
 		for _, addr := range targets {
-			respID, respBytes, rpcErr := c.transport.Call(ctx, addr, msgID, payload)
+			// Use the bulk lane so admin RPCs returning a full JSON routing
+			// Table (such as MsgAdminAddEpoch and MsgAdminRemoveNode) never hit
+			// the 256 KiB control-lane frame cap at large shard counts.
+			respID, respBytes, rpcErr := c.transport.CallBulk(ctx, addr, msgID, payload)
 			if rpcErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -1498,4 +1501,27 @@ func (c *Client) forceElect(ctx context.Context, shardID uint32, candidateNodeID
 	}
 	_, _ = c.RefreshTable(ctx)
 	return nil
+}
+
+// RemoveNode marks an empty node as removed in the routing table via
+// CmdRemoveNode and updates the client's cached table.
+func (c *Client) RemoveNode(ctx context.Context, nodeID string) (*Table, error) {
+	payload := EncodeAdminRemoveNodeReq(AdminRemoveNodeReq{
+		NodeID: nodeID,
+	})
+	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminRemoveNode, payload, func(b []byte) (error, error) {
+		_, wErr := DecodeProposeResp(b)
+		return wErr, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tbl, err := DecodeProposeResp(respBytes)
+	if err != nil {
+		return nil, err
+	}
+	if tbl != nil {
+		c.storeTableIfNewer(tbl)
+	}
+	return tbl, nil
 }

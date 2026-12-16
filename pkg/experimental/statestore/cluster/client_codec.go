@@ -3012,3 +3012,24 @@ func DecodeAdminForceElectReq(b []byte) (AdminForceElectReq, error) {
 	}
 	return req, nil
 }
+
+// EncodeAdminRemoveNodeReq encodes AdminRemoveNodeReq.
+func EncodeAdminRemoveNodeReq(req AdminRemoveNodeReq) []byte {
+	w := newBinWriter(8 + len(req.NodeID))
+	w.putString(req.NodeID)
+	return w.buf
+}
+
+// DecodeAdminRemoveNodeReq decodes AdminRemoveNodeReq.
+func DecodeAdminRemoveNodeReq(b []byte) (AdminRemoveNodeReq, error) {
+	r := newBinReader(b)
+	var req AdminRemoveNodeReq
+	var err error
+	if req.NodeID, err = r.getString(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}

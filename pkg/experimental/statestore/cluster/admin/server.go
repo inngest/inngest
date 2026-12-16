@@ -583,7 +583,7 @@ func validateShardKind(kind string) error {
 		return nil
 	}
 	if _, err := cluster.ParseShardKind(kind); err != nil {
-		return fmt.Errorf("invalid shard kind %q (valid: run, idem, kv)", kind)
+		return fmt.Errorf("invalid shard kind %q (valid: run, idem, kv, queue)", kind)
 	}
 	return nil
 }

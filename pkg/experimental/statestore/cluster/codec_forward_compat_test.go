@@ -297,6 +297,13 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 		assertWireForwardCompat(t, "AdminForceElectReq", EncodeAdminForceElectReq(in), in, DecodeAdminForceElectReq, false)
 	})
 
+	t.Run("client_codec/AdminRemoveNodeReq", func(t *testing.T) {
+		in := AdminRemoveNodeReq{
+			NodeID: "node-4",
+		}
+		assertWireForwardCompat(t, "AdminRemoveNodeReq", EncodeAdminRemoveNodeReq(in), in, DecodeAdminRemoveNodeReq, false)
+	})
+
 	// --- kv_codec.go ---
 	t.Run("kv_codec/KVGetReq", func(t *testing.T) {
 		in := KVGetReq{

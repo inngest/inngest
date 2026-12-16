@@ -3,6 +3,7 @@ package admin_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -729,4 +730,208 @@ func TestAdminClientCallBulkFallbackOnFrameTooLarge(t *testing.T) {
 	require.GreaterOrEqual(t, len(topKRes.Snapshot.TopTenantsByOps), 10)
 
 	require.GreaterOrEqual(t, cliTr.Stats().BulkRequests, before.BulkRequests+3)
+}
+
+func TestAdminClientMutatingOperations(t *testing.T) {
+	ctx := context.Background()
+	tc := newTestTCPCluster(t, 4, 2, 1, 1, 1, nil)
+
+	// Identify the Raft leader and a non-leader follower. Seed a dedicated
+	// admin.Client with ONLY the follower address so every mutating RPC
+	// exercises automatic leader redirect over CallBulk.
+	var leaderNode, followerNode *testTCPNode
+	for _, id := range tc.nodeOrder {
+		tn := tc.nodes[id]
+		if tn.coord.IsLeader() {
+			leaderNode = tn
+		} else if followerNode == nil {
+			followerNode = tn
+		}
+	}
+	require.NotNil(t, leaderNode)
+	require.NotNil(t, followerNode)
+
+	cliTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+	})
+	t.Cleanup(func() { _ = cliTr.Close() })
+	cli := admin.NewClient(cliTr, followerNode.addr)
+	cli.SetRPCTimeout(15 * time.Second)
+
+	// Verify validateShardKind error message includes "queue".
+	_, rawErrBytes, err := cliTr.Call(ctx, leaderNode.addr, cluster.MsgAdminDebugShards, []byte(`{"kind":"bogus"}`))
+	require.NoError(t, err)
+	require.Contains(t, string(rawErrBytes), "valid: run, idem, kv, queue")
+
+	// 1. DrainNode(true) and DrainNode(false) via follower redirect.
+	beforeBulk := cliTr.Stats().BulkRequests
+	tbl, err := cli.DrainNode(ctx, followerNode.id, true)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	row, ok := tbl.Node(followerNode.id)
+	require.True(t, ok)
+	require.True(t, row.Drain)
+	require.Greater(t, cliTr.Stats().BulkRequests, beforeBulk)
+
+	tbl, err = cli.DrainNode(ctx, followerNode.id, false)
+	require.NoError(t, err)
+	row, ok = tbl.Node(followerNode.id)
+	require.True(t, ok)
+	require.False(t, row.Drain)
+
+	// 2. TransferPrimary on the Run shard.
+	// Wait until both replicas are steady in InSync (follower mounted in
+	// ModeFollower and acked >= 1 LSN on the primary's replicator) so any
+	// startup shrink/re-expand cycle has settled.
+	runShardID := tbl.RunShardIDs[0]
+	var (
+		runRow        cluster.ShardRow
+		targetPrimary string
+	)
+	require.Eventually(t, func() bool {
+		cur := leaderNode.coord.Table()
+		sr, ok := cur.Shard(runShardID)
+		if !ok || sr.MinCommittedTerm < sr.Term || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
+			return false
+		}
+		var cand string
+		for _, id := range sr.InSync {
+			if id != sr.Primary {
+				cand = id
+				break
+			}
+		}
+		if cand == "" {
+			return false
+		}
+		pRep := tc.nodes[sr.Primary].node.Replica(runShardID)
+		fRep := tc.nodes[cand].node.Replica(runShardID)
+		if pRep == nil || !pRep.IsOpen() || fRep == nil || fRep.Mode() != cluster.ModeFollower {
+			return false
+		}
+		repl := pRep.Replicator()
+		if repl == nil || repl.PeerAckedLSN(cand) < 1 {
+			return false
+		}
+		runRow = sr
+		targetPrimary = cand
+		return true
+	}, 10*time.Second, 25*time.Millisecond)
+	require.NotEmpty(t, targetPrimary)
+
+	tbl, err = cli.TransferPrimary(ctx, runShardID, targetPrimary)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	runRow, ok = tbl.Shard(runShardID)
+	require.True(t, ok)
+	require.Equal(t, targetPrimary, runRow.Primary)
+
+	// 3. MoveShard: move one non-primary replica of the KV shard to a node not currently hosting it.
+	kvShardID := tbl.KVShardIDs[0]
+	kvRow, ok := tbl.Shard(kvShardID)
+	require.True(t, ok)
+	var moveFrom, moveTo string
+	for _, id := range kvRow.Replicas {
+		if id != kvRow.Primary {
+			moveFrom = id
+			break
+		}
+	}
+	for _, id := range tc.nodeOrder {
+		if !slices.Contains(kvRow.Replicas, id) {
+			moveTo = id
+			break
+		}
+	}
+	require.NotEmpty(t, moveFrom)
+	require.NotEmpty(t, moveTo)
+
+	tbl, err = cli.MoveShard(ctx, kvShardID, moveFrom, moveTo)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	kvRow, ok = tbl.Shard(kvShardID)
+	require.True(t, ok)
+	require.NotContains(t, kvRow.Replicas, moveFrom)
+	require.Contains(t, kvRow.Replicas, moveTo)
+
+	// 4. AddEpoch: schedule a new future placement epoch.
+	epochStartMS := tc.clk.NowMS() + cluster.MinEpochLeadMS + 30_000
+	tbl, err = cli.AddEpoch(ctx, epochStartMS, []cluster.WeightedShard{
+		{ShardID: runShardID, Weight: 100},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	require.GreaterOrEqual(t, len(tbl.Epochs), 2)
+	require.Equal(t, epochStartMS, tbl.Epochs[len(tbl.Epochs)-1].StartMS)
+
+	// 5. RemoveNode: register an empty node n5, verify removing a live node with
+	// replicas fails, and removing empty n5 succeeds.
+	_, err = leaderNode.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     "n5",
+			Addr:   "127.0.0.1:19995",
+			AZ:     "az-a",
+			BootID: "n5-boot-1",
+		},
+	})
+	require.NoError(t, err)
+
+	_, err = cli.RemoveNode(ctx, runRow.Primary)
+	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+
+	tbl, err = cli.RemoveNode(ctx, "n5")
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	n5Row, ok := tbl.Node("n5")
+	require.True(t, ok)
+	require.True(t, n5Row.Removed)
+
+	// 6. ForceRemoveMember and ForceElect on the Idem shard (using non-leader
+	// replicas so the Raft quorum remains healthy with 3/4 voters up).
+	idemShardID := tbl.IdemShardIDs[0]
+	var idemRow cluster.ShardRow
+	require.Eventually(t, func() bool {
+		cur := leaderNode.coord.Table()
+		sr, ok := cur.Shard(idemShardID)
+		if !ok || len(sr.InSync) != 2 {
+			return false
+		}
+		idemRow = sr
+		return true
+	}, 10*time.Second, 25*time.Millisecond)
+
+	var idemFollower string
+	for _, id := range idemRow.InSync {
+		if id != idemRow.Primary {
+			idemFollower = id
+			break
+		}
+	}
+	require.NotEmpty(t, idemFollower)
+
+	// ForceRemoveMember removes the non-primary member from InSync.
+	tbl, err = cli.ForceRemoveMember(ctx, idemShardID, idemFollower)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	idemRow, ok = tbl.Shard(idemShardID)
+	require.True(t, ok)
+	require.NotContains(t, idemRow.InSync, idemFollower)
+
+	// ForceElect re-elects the surviving InSync primary cleanly (and
+	// ForceElectAllowDataLoss can elect the out-of-sync follower).
+	tbl, err = cli.ForceElect(ctx, idemShardID, idemRow.Primary)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	idemRow, ok = tbl.Shard(idemShardID)
+	require.True(t, ok)
+	require.Equal(t, []string{idemRow.Primary}, idemRow.InSync)
+
+	tbl, err = cli.ForceElectAllowDataLoss(ctx, idemShardID, idemFollower)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+	idemRow, ok = tbl.Shard(idemShardID)
+	require.True(t, ok)
+	require.Equal(t, idemFollower, idemRow.Primary)
 }

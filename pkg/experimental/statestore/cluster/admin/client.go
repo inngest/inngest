@@ -21,14 +21,18 @@ const (
 	defaultMaxFanoutConcurrency = 16
 )
 
-// Client sends read-only Admin Debug and Table RPCs to a single node or fans
-// them out across all discovered cluster nodes with bounded concurrency.
+// Client sends Admin RPCs (both read-only Debug/Table RPCs and mutating
+// coordinator control RPCs) to a single node, coordinator leader, or fanned out
+// across all discovered cluster nodes with bounded concurrency.
 type Client struct {
 	tr             cluster.RPCTransport
 	ownsTransport  bool
 	seeds          []string
 	rpcTimeout     time.Duration
 	maxConcurrency int
+
+	ccMu sync.Mutex
+	cc   *cluster.Client
 }
 
 // NewClient constructs a Client over an existing cluster.RPCTransport (such as

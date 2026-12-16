@@ -43,7 +43,7 @@ func Command() *cli.Command {
 			&cli.StringFlag{
 				Name:    "node-addr",
 				Sources: cli.EnvVars(envPrefix+"NODE_ADDR", envPrefix+"ADDR"),
-				Usage:   "Cluster RPC address (host:port) of a single node for status and debug commands.",
+				Usage:   "Cluster RPC address (host:port) of a single node for status, debug, and admin commands.",
 			},
 			&cli.BoolFlag{
 				Name:  "json",
@@ -54,6 +54,7 @@ func Command() *cli.Command {
 			nodeCommand(),
 			statusCommand(),
 			debugCommand(),
+			adminCommand(),
 		},
 	}
 }
