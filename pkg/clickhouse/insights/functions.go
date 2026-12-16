@@ -29,6 +29,27 @@ var allowedAggregateCombinators = []string{
 	"If",
 }
 
+var (
+	allowedCaseInsensitiveSimple = func() map[string]bool {
+		m := make(map[string]bool)
+		for k, ci := range allowedSimpleFunctions {
+			if ci {
+				m[strings.ToLower(k)] = true
+			}
+		}
+		return m
+	}()
+	allowedCaseInsensitiveAggregate = func() map[string]bool {
+		m := make(map[string]bool)
+		for k, ci := range allowedAggregateFunctions {
+			if ci {
+				m[strings.ToLower(k)] = true
+			}
+		}
+		return m
+	}()
+)
+
 // IsAllowedFunction reports whether name is permitted in an Insights SQL
 // function call. It enforces ClickHouse's case-sensitivity rules and allows
 // standard aggregate function combinators on allowed aggregate base functions,
@@ -43,18 +64,25 @@ func IsAllowedFunction(name string) bool {
 	if _, ok := allowedSimpleFunctions[name]; ok {
 		return true
 	}
-	lower := strings.ToLower(name)
-	if ci, ok := allowedSimpleFunctions[lower]; ok && ci {
+	if allowedCaseInsensitiveSimple[strings.ToLower(name)] {
 		return true
 	}
 
+	return isAllowedAggregateFunction(name)
+}
+
+// isAllowedAggregateFunction reports whether name is an allowed aggregate
+// function (with optional allowed combinator suffixes).
+func isAllowedAggregateFunction(name string) bool {
+	if name == "" {
+		return false
+	}
 	if _, ok := allowedAggregateFunctions[name]; ok {
 		return true
 	}
-	if ci, ok := allowedAggregateFunctions[lower]; ok && ci {
+	if allowedCaseInsensitiveAggregate[strings.ToLower(name)] {
 		return true
 	}
-
 	return isAllowedAggregateWithCombinators(name)
 }
 
@@ -82,7 +110,7 @@ func isAllowedAggregateWithCombinators(name string) bool {
 				if _, ok := allowedAggregateFunctions[cur]; ok {
 					return true
 				}
-				if ci, ok := allowedAggregateFunctions[strings.ToLower(cur)]; ok && ci {
+				if allowedCaseInsensitiveAggregate[strings.ToLower(cur)] {
 					return true
 				}
 				break

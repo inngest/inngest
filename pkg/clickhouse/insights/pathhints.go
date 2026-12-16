@@ -189,6 +189,8 @@ func (s *hintScope) lookupTableColumn(tblAlias, colName string) ([]PathHint, boo
 	return nil, false
 }
 
+const maxDerivedColumns = 1024
+
 // deriveSelectTable resolves the projected column names and PathHints for a
 // SELECT list `[start, end)`, returning a synthetic logicalTable usable both
 // for outer ColumnPathHints and as a CTE/subquery table in enclosing scopes.
@@ -211,7 +213,12 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 		return derived
 	}
 
+	exceeded := false
 	addCol := func(name string, ph []PathHint, ct ColumnType, dec jsonDecodeKind) {
+		if len(derived.columnOrder) >= maxDerivedColumns {
+			exceeded = true
+			return
+		}
 		lower := strings.ToLower(name)
 		if lower == "" {
 			lower = "__col_" + strconv.Itoa(len(derived.columnOrder))
@@ -234,6 +241,9 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 	}
 
 	for _, it := range items {
+		if exceeded {
+			return logicalTable{}
+		}
 		s, e := it[0], it[1]
 		if s >= e {
 			continue
@@ -241,6 +251,9 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 
 		// Handle `*` and `t.*` with optional EXCEPT / REPLACE / APPLY column transformers.
 		if cols, handled := t.expandStarItem(s, e, scope); handled {
+			if len(derived.columnOrder)+len(cols) > maxDerivedColumns {
+				return logicalTable{}
+			}
 			for _, c := range cols {
 				addCol(c.name, c.ph, c.colType, c.jsonDecode)
 			}
@@ -256,6 +269,9 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 			colName = inferSelectItemName(t.tokens, s, exprEnd)
 		}
 		addCol(colName, ph, ct, dec)
+	}
+	if exceeded {
+		return logicalTable{}
 	}
 
 	return derived
@@ -294,6 +310,9 @@ func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expande
 
 	var cols []expandedHintCol
 	for _, tbl := range tables {
+		if len(cols)+len(tbl.columnOrder) > maxDerivedColumns {
+			return nil, true
+		}
 		for _, colName := range tbl.columnOrder {
 			kc := tbl.columns[colName]
 			ph := kc.pathHints
@@ -674,9 +693,9 @@ func (t *transpiler) resolveFuncPathHints(fnName string, argsStart, argsEnd int,
 	}
 
 	// 3. Array-wrapping aggregates (prepend `wc`):
-	//    groupArray(x), groupUniqArray(x), groupArrayLast(x), array_agg(x)
+	//    groupArray(x), groupUniqArray(x), groupArrayLast(x), array_agg(x), topK(n)(x), topKWeighted(n)(x, w)
 	switch baseLower {
-	case "grouparray", "groupuniqarray", "grouparraylast", "grouparraysample", "grouparraysorted", "array_agg":
+	case "grouparray", "groupuniqarray", "grouparraylast", "grouparraysample", "grouparraysorted", "array_agg", "topk", "topkweighted":
 		return wrapArrayElementPathHints(t.resolveExprPathHints(args[0][0], args[0][1], scope))
 	}
 
@@ -709,9 +728,7 @@ func (t *transpiler) resolveFuncPathHints(fnName string, argsStart, argsEnd int,
 		var branches [][]PathHint
 		for _, a := range args {
 			if a[1]-a[0] != 1 || !t.tokens[a[0]].isKeyword("NULL") {
-				if ph := t.resolveExprPathHints(a[0], a[1], scope); len(ph) > 0 {
-					branches = append(branches, ph)
-				}
+				branches = append(branches, t.resolveExprPathHints(a[0], a[1], scope))
 			}
 		}
 		return reconcileBranchPathHints(branches)
@@ -728,7 +745,7 @@ func (t *transpiler) resolveFuncPathHints(fnName string, argsStart, argsEnd int,
 func isHintPreservingSingleArgFunc(name string) bool {
 	switch strings.ToLower(name) {
 	case "any", "anylast", "anyheavy", "min", "max", "argmin", "argmax",
-		"first_value", "last_value", "nth_value", "topK", "topk",
+		"first_value", "last_value", "nth_value",
 		"nullif", "assumenotnull", "tonullable", "tolowcardinality",
 		"tostring", "touuid", "touuidornull", "touuidorzero",
 		"cast", "try_cast", "accuratecast",
@@ -738,14 +755,14 @@ func isHintPreservingSingleArgFunc(name string) bool {
 	return false
 }
 
-// stripAggregateCombinatorsLower strips standard ClickHouse aggregate
-// combinators (If, Distinct, OrDefault, OrNull, Array, etc.) in PascalCase
-// from fnName and returns the lowercased base aggregate name.
+// stripAggregateCombinatorsLower strips return-type-preserving ClickHouse
+// aggregate combinators (If, Distinct, OrDefault, OrNull) in PascalCase from
+// fnName and returns the lowercased base aggregate name.
 func stripAggregateCombinatorsLower(fnName string) string {
 	s := fnName
 	for {
 		stripped := false
-		for _, suffix := range []string{"Distinct", "OrDefault", "OrNull", "Resample", "If"} {
+		for _, suffix := range []string{"Distinct", "OrDefault", "OrNull", "If"} {
 			if len(s) > len(suffix) && strings.HasSuffix(s, suffix) {
 				s = s[:len(s)-len(suffix)]
 				stripped = true

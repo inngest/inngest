@@ -187,7 +187,7 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 		openParen:    openParen,
 		replacements: make(map[int]string),
 		seenTables:   make(map[string]bool),
-		cteTables:    make(map[string]logicalTable),
+		cteCounter:   nextSafeCTECounter(tokens),
 		maxLimit:     cfg.maxLimit,
 	}
 
@@ -195,8 +195,13 @@ func Transpile(sql string, accountID, envID uuid.UUID, opts ...TranspileOption) 
 		return nil, err
 	}
 
-	// Build rendered SQL with comments stripped and table/limit replacements applied.
+	// Build rendered SQL with comments stripped and table/CTE/limit replacements applied.
 	rewritten := t.render()
+
+	// Defense-in-depth fail-closed verification on the final rendered SQL.
+	if err := verifyRenderedSQL(rewritten); err != nil {
+		return nil, err
+	}
 
 	// Build ClickHouse wire parameters for the parameterized views.
 	lowerMs, upperMs := int64(0), cfg.now.Add(defaultUpperBoundAhead).UnixMilli()
@@ -340,8 +345,63 @@ type transpiler struct {
 	outerColumnPathHints    [][]PathHint
 	outerColumnTypes        []ColumnType
 	outerColumnDecoders     []jsonDecodeKind
-	cteTables               map[string]logicalTable
+	cteCounter              int
 	lastDerivedTable        logicalTable
+}
+
+const mangledCTEPrefix = "__inngest_cte_"
+
+type cteEntry struct {
+	origName    string
+	mangledName string
+	table       logicalTable
+}
+
+func (t *transpiler) nextMangledCTEName() string {
+	name := mangledCTEPrefix + strconv.Itoa(t.cteCounter)
+	t.cteCounter++
+	return name
+}
+
+// nextSafeCTECounter scans user tokens for any identifier matching
+// __inngest_cte_<N> and returns max(N)+1 (or 0 if none exist) so mangled CTE
+// names can never collide with user-supplied CTE names or table aliases.
+func nextSafeCTECounter(tokens []token) int {
+	next := 0
+	for _, tok := range tokens {
+		if tok.Kind != tokIdent && tok.Kind != tokQuotedIdent {
+			continue
+		}
+		if n, ok := parseMangledCTENumber(tok.Value); ok && n+1 > next {
+			next = n + 1
+		}
+	}
+	return next
+}
+
+func parseMangledCTENumber(name string) (int, bool) {
+	if !strings.HasPrefix(name, mangledCTEPrefix) {
+		return 0, false
+	}
+	suffix := name[len(mangledCTEPrefix):]
+	if len(suffix) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func isMangledCTEName(name string) bool {
+	_, ok := parseMangledCTENumber(name)
+	return ok
 }
 
 func (t *transpiler) recordTable(tbl logicalTable) {
@@ -360,16 +420,22 @@ func (t *transpiler) render() string {
 		b.WriteString("SELECT * FROM (")
 	}
 	for i, tok := range t.tokens {
+		repl, hasRepl := t.replacements[i]
 		if i > 0 {
 			prev := t.tokens[i-1]
 			if tok.HadComment {
 				b.WriteByte(' ')
 			} else {
 				gap := t.src[prev.End.Offset:tok.Start.Offset]
-				b.WriteString(gap)
+				if gap == "" && hasRepl && len(repl) > 0 && isIdentStart(repl[0]) &&
+					(prev.Kind == tokIdent || prev.Kind == tokNumber) {
+					b.WriteByte(' ')
+				} else {
+					b.WriteString(gap)
+				}
 			}
 		}
-		if repl, ok := t.replacements[i]; ok {
+		if hasRepl {
 			b.WriteString(repl)
 		} else {
 			b.WriteString(tok.Raw)
@@ -393,8 +459,8 @@ func viewCallSQL(tbl logicalTable) string {
 	return tbl.view + "(account_id={account_id:String}, env_id={env_id:String}, history_lower_bound={history_lower_bound:Int64}, history_upper_bound={history_upper_bound:Int64})"
 }
 
-func cloneCTEs(src map[string]bool) map[string]bool {
-	dst := make(map[string]bool, len(src)+4)
+func cloneCTEs(src map[string]cteEntry) map[string]cteEntry {
+	dst := make(map[string]cteEntry, len(src)+4)
 	for k, v := range src {
 		dst[k] = v
 	}
@@ -404,7 +470,7 @@ func cloneCTEs(src map[string]bool) map[string]bool {
 // parseQuery validates and rewrites one complete query (optional WITH clause +
 // one or more SELECT / parenthesized-SELECT branches joined by UNION /
 // INTERSECT / EXCEPT).
-func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOuter bool) error {
+func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]cteEntry, isOuter bool) error {
 	if start >= end {
 		return &ValidationError{
 			Code:    "syntax-error",
@@ -412,12 +478,13 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 		}
 	}
 
-	ctes := cloneCTEs(outerCTEs)
+	localCTEs := cloneCTEs(outerCTEs)
 	i := start
 
-	// Optional WITH clause
+	// Optional WITH clause (scopes only to the first branch of a set operation;
+	// later set-operation branches only inherit outerCTEs).
 	if t.tokens[i].isKeyword("WITH") {
-		nextIdx, err := t.parseWithClause(i, end, ctes)
+		nextIdx, err := t.parseWithClause(i, end, localCTEs)
 		if err != nil {
 			return err
 		}
@@ -495,19 +562,25 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 
 		first := t.tokens[br.start]
 		isLastBranch := bi == len(branches)-1
+		// Query-local WITH CTEs bind only to branch 0 so set-operation siblings
+		// (UNION / EXCEPT / INTERSECT) cannot inherit arm 1's CTEs.
+		branchCTEs := outerCTEs
+		if bi == 0 {
+			branchCTEs = localCTEs
+		}
 		if !isLastBranch && t.findTopLevelKeyword(br.start, br.end, "LIMIT") >= 0 {
 			earlierBranchHadLimit = true
 		}
 		if first.Kind == tokLParen {
 			closeIdx := t.matchParen[br.start]
 			// A parenthesized branch like (SELECT ...) optionally followed by trailing clauses.
-			if err := t.parseQuery(br.start+1, closeIdx, ctes, false); err != nil {
+			if err := t.parseQuery(br.start+1, closeIdx, branchCTEs, false); err != nil {
 				return err
 			}
 			branchTables = append(branchTables, t.lastDerivedTable)
 			if closeIdx+1 < br.end {
 				// Validate any trailing clauses after ')' (e.g. ORDER BY / LIMIT, rejecting SETTINGS/FORMAT/INTO/FROM).
-				if err := t.validateTrailingClauses(closeIdx+1, br.end, ctes, isOuter && isLastBranch); err != nil {
+				if err := t.validateTrailingClauses(closeIdx+1, br.end, branchCTEs, isOuter && isLastBranch); err != nil {
 					return err
 				}
 			}
@@ -520,11 +593,12 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 		}
 
 		if first.isKeyword("WITH") {
-			if err := t.parseQuery(br.start, br.end, ctes, isOuter && isLastBranch); err != nil {
-				return err
+			return &ValidationError{
+				Pos:     first.Start,
+				End:     first.End,
+				Code:    "unsupported-feature",
+				Message: "WITH in a later set-operation arm is not supported",
 			}
-			branchTables = append(branchTables, t.lastDerivedTable)
-			continue
 		}
 
 		if !first.isKeyword("SELECT") {
@@ -544,7 +618,7 @@ func (t *transpiler) parseQuery(start, end int, outerCTEs map[string]bool, isOut
 			}
 		}
 
-		if err := t.parseSelectBranch(br.start, br.end, ctes, isOuter && isLastBranch, isOuter && isSingleBranch); err != nil {
+		if err := t.parseSelectBranch(br.start, br.end, branchCTEs, isOuter && isLastBranch, isOuter && isSingleBranch); err != nil {
 			return err
 		}
 		branchTables = append(branchTables, t.lastDerivedTable)
@@ -629,7 +703,7 @@ func (t *transpiler) isColumnTransformerExcept(k, branchStart int) bool {
 
 // parseWithClause parses both standard SQL CTEs (`WITH cte AS (SELECT ...)`)
 // and ClickHouse scalar CTEs (`WITH expr AS alias`).
-func (t *transpiler) parseWithClause(start, end int, ctes map[string]bool) (int, error) {
+func (t *transpiler) parseWithClause(start, end int, ctes map[string]cteEntry) (int, error) {
 	i := start + 1 // skip WITH
 	if i < end && t.tokens[i].isKeyword("RECURSIVE") {
 		return 0, &ValidationError{
@@ -715,7 +789,7 @@ func (t *transpiler) parseWithClause(start, end int, ctes map[string]bool) (int,
 	return i, nil
 }
 
-func (t *transpiler) tryParseStandardCTE(i, end int, ctes map[string]bool) (int, bool, error) {
+func (t *transpiler) tryParseStandardCTE(i, end int, ctes map[string]cteEntry) (int, bool, error) {
 	if i >= end || (t.tokens[i].Kind != tokIdent && t.tokens[i].Kind != tokQuotedIdent) {
 		return 0, false, nil
 	}
@@ -724,8 +798,13 @@ func (t *transpiler) tryParseStandardCTE(i, end int, ctes map[string]bool) (int,
 
 	// Optional column alias list: cte (a, b) AS (...)
 	var cteColAliases []string
+	var cteColListOpen, cteColListClose int
+	hasCTEColList := false
 	if k < end && t.tokens[k].Kind == tokLParen {
 		aliasClose := t.matchParen[k]
+		hasCTEColList = true
+		cteColListOpen = k
+		cteColListClose = aliasClose
 		for _, item := range t.splitTopLevelCommas(k+1, aliasClose) {
 			if item[0] < item[1] {
 				cteColAliases = append(cteColAliases, t.tokens[item[0]].Value)
@@ -773,7 +852,13 @@ func (t *transpiler) tryParseStandardCTE(i, end int, ctes map[string]bool) (int,
 		return 0, false, nil
 	}
 
-	if isReservedTableName(cteName) {
+	if hasCTEColList {
+		if err := t.validatePlainIdentList(cteColListOpen+1, cteColListClose, "CTE column list"); err != nil {
+			return 0, false, err
+		}
+	}
+
+	if isReservedPhysicalTableName(cteName) {
 		return 0, false, &ValidationError{
 			Pos:     t.tokens[i].Start,
 			End:     t.tokens[i].End,
@@ -782,13 +867,24 @@ func (t *transpiler) tryParseStandardCTE(i, end int, ctes map[string]bool) (int,
 		}
 	}
 
-	// Validate body with outer CTEs (not yet including cteName, disallowing self-recursion).
+	// Allocate mangled name in reading order before recursing into the body.
+	mangled := t.nextMangledCTEName()
+
+	// Validate body with outer CTEs (not yet including cteName, disallowing
+	// self-recursion and ensuring `WITH runs AS (SELECT * FROM runs)` remaps
+	// the inner logical table `runs` to its tenant-scoped view).
 	if err := t.parseQuery(k+1, closeIdx, ctes, false); err != nil {
 		return 0, false, err
 	}
+	// Mangle every table CTE to a collision-free internal name so CTEs can
+	// never shadow or resolve to physical tables at execution time.
+	t.replacements[i] = mangled
 	// ClickHouse CTE identifiers are case-sensitive.
-	ctes[cteName] = true
-	t.cteTables[cteName] = renameLogicalTableColumns(t.lastDerivedTable, cteColAliases)
+	ctes[cteName] = cteEntry{
+		origName:    cteName,
+		mangledName: mangled,
+		table:       renameLogicalTableColumns(t.lastDerivedTable, cteColAliases),
+	}
 	return closeIdx + 1, true, nil
 }
 
@@ -813,11 +909,8 @@ var reservedPhysicalTableNames = map[string]bool{
 	"goose_db_version":            true,
 }
 
-func isReservedTableName(name string) bool {
+func isReservedPhysicalTableName(name string) bool {
 	lower := strings.ToLower(name)
-	if _, ok := logicalTables[lower]; ok {
-		return true
-	}
 	if reservedPhysicalTableNames[lower] {
 		return true
 	}
@@ -825,7 +918,7 @@ func isReservedTableName(name string) bool {
 }
 
 // parseSelectBranch validates and rewrites a single SELECT ... branch.
-func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isOuterLimitScope, trackOuterHints bool) error {
+func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]cteEntry, isOuterLimitScope, trackOuterHints bool) error {
 	// Locate top-level clause boundaries in [start, end).
 	type clause struct {
 		kind  string // SELECT, FROM, ARRAY_JOIN, PREWHERE, WHERE, GROUP, HAVING, WINDOW, QUALIFY, ORDER, LIMIT_BY, LIMIT, OFFSET
@@ -919,6 +1012,15 @@ func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isO
 				End:     tok.End,
 				Code:    "disallowed-clause",
 				Message: "PREWHERE is not supported; use WHERE",
+			}
+		case "WITH":
+			if curKind == "ORDER" && i+1 < end && t.tokens[i+1].isKeyword("FILL") {
+				return &ValidationError{
+					Pos:     tok.Start,
+					End:     t.tokens[i+1].End,
+					Code:    "unsupported-feature",
+					Message: "WITH FILL is not supported",
+				}
 			}
 		case "FETCH":
 			if curKind != "OFFSET" {
@@ -1037,7 +1139,7 @@ func (t *transpiler) parseSelectBranch(start, end int, ctes map[string]bool, isO
 
 // validateSelectList enforces a non-empty SELECT projection list, rejects
 // SELECT TOP n, and validates all projection expressions and column transformers.
-func (t *transpiler) validateSelectList(start, end int, ctes map[string]bool) error {
+func (t *transpiler) validateSelectList(start, end int, ctes map[string]cteEntry) error {
 	i := start
 	if i < end && (t.tokens[i].isKeyword("DISTINCT") || t.tokens[i].isKeyword("ALL")) {
 		i++
@@ -1074,7 +1176,7 @@ func (t *transpiler) validateSelectList(start, end int, ctes map[string]bool) er
 	return t.validateExprRange(i, end, ctes)
 }
 
-func (t *transpiler) validateTrailingClauses(start, end int, ctes map[string]bool, isOuterLimitScope bool) error {
+func (t *transpiler) validateTrailingClauses(start, end int, ctes map[string]cteEntry, isOuterLimitScope bool) error {
 	depth := 0
 	limitIdx := -1
 	offsetIdx := -1
@@ -1397,7 +1499,7 @@ func parseNonNegIntToken(tok token) (int64, error) {
 // parseFromClause resolves every table reference in FROM / JOINs, handles
 // ClickHouse ARRAY JOIN expressions, rejects database-qualified names and
 // table functions, and rewrites logical tables to parameterized view calls.
-func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (*hintScope, error) {
+func (t *transpiler) parseFromClause(start, end int, ctes map[string]cteEntry) (*hintScope, error) {
 	hs := &hintScope{
 		tables:            make(map[string]logicalTable),
 		arrayJoinCols:     make(map[string][]PathHint),
@@ -1481,7 +1583,7 @@ func (t *transpiler) parseFromClause(start, end int, ctes map[string]bool) (*hin
 	return hs, nil
 }
 
-func (t *transpiler) parseTableFactor(i, end int, ctes map[string]bool, scope map[string]logicalTable, ordered *[]logicalTable) (int, error) {
+func (t *transpiler) parseTableFactor(i, end int, ctes map[string]cteEntry, scope map[string]logicalTable, ordered *[]logicalTable) (int, error) {
 	if i >= end {
 		return 0, &ValidationError{
 			Code:    "syntax-error",
@@ -1574,14 +1676,41 @@ func (t *transpiler) parseTableFactor(i, end int, ctes map[string]bool, scope ma
 	}
 
 	// CTE reference — match case-sensitively to match ClickHouse identifier rules.
-	if ctes[tok.Value] {
-		next, alias := t.consumeTableSuffixesWithAlias(i+1, end)
-		if derived, ok := t.cteTables[tok.Value]; ok && len(derived.columnOrder) > 0 {
-			scope[strings.ToLower(tok.Value)] = derived
-			if alias != "" {
-				scope[strings.ToLower(alias)] = derived
+	if cte, ok := ctes[tok.Value]; ok {
+		next := i + 1
+		hasAlias := false
+		aliasName := ""
+		if next < end && t.tokens[next].isKeyword("AS") {
+			if next+1 >= end || (t.tokens[next+1].Kind != tokIdent && t.tokens[next+1].Kind != tokQuotedIdent) {
+				return 0, &ValidationError{
+					Pos:     t.tokens[next].Start,
+					End:     t.tokens[next].End,
+					Code:    "syntax-error",
+					Message: "expected alias after AS",
+				}
 			}
-			*ordered = append(*ordered, derived)
+			hasAlias = true
+			aliasName = strings.ToLower(t.tokens[next+1].Value)
+			next += 2
+		} else if next < end && isImplicitTableAlias(t.tokens, next, end) {
+			hasAlias = true
+			aliasName = strings.ToLower(t.tokens[next].Value)
+			next++
+		}
+		next = t.consumeTableModifiers(next, end)
+
+		if hasAlias {
+			t.replacements[i] = cte.mangledName
+			if len(cte.table.columnOrder) > 0 {
+				scope[aliasName] = cte.table
+				*ordered = append(*ordered, cte.table)
+			}
+		} else {
+			t.replacements[i] = cte.mangledName + " AS " + tok.Raw
+			if len(cte.table.columnOrder) > 0 {
+				scope[strings.ToLower(tok.Value)] = cte.table
+				*ordered = append(*ordered, cte.table)
+			}
 		}
 		return next, nil
 	}
@@ -1791,7 +1920,7 @@ func isImplicitTableAlias(tokens []token, i, end int) bool {
 // validateExprRange validates every function call, nested subquery, cast type,
 // column transformer, IN operand, and forbidden keyword inside an expression
 // token range [start, end).
-func (t *transpiler) validateExprRange(start, end int, ctes map[string]bool) error {
+func (t *transpiler) validateExprRange(start, end int, ctes map[string]cteEntry) error {
 	for i := start; i < end; i++ {
 		tok := t.tokens[i]
 
@@ -1871,12 +2000,21 @@ func (t *transpiler) validateExprRange(start, end int, ctes map[string]bool) err
 						Message: "INTO clause is not allowed",
 					}
 				}
-			case "FROM", "SELECT", "EXCEPT":
+			case "FROM", "SELECT", "EXCEPT", "APPLY":
 				return &ValidationError{
 					Pos:     tok.Start,
 					End:     tok.End,
 					Code:    "syntax-error",
 					Message: fmt.Sprintf("unexpected %s keyword in expression", kw),
+				}
+			case "WITH":
+				if i+1 < end && t.tokens[i+1].isKeyword("FILL") {
+					return &ValidationError{
+						Pos:     tok.Start,
+						End:     t.tokens[i+1].End,
+						Code:    "unsupported-feature",
+						Message: "WITH FILL is not supported",
+					}
 				}
 			case "CURRENT_USER", "USER", "SESSION_USER", "CURRENT_DATABASE", "CURRENT_SCHEMA",
 				"CURRENT_ROLE", "CURRENT_ROLES", "ENABLED_ROLES", "DEFAULT_ROLES",
@@ -2010,11 +2148,21 @@ func (t *transpiler) validateExprRange(start, end int, ctes map[string]bool) err
 
 			closeIdx := t.matchParen[i+1]
 
-			// Functional IN-family calls (`in`, `notIn`, `nullIn`) must also
-			// enforce safe RHS operands so `in(0, system.one)` cannot bypass.
-			switch tok.Value {
-			case "in", "notIn", "nullIn":
+			// Functional IN-family calls (`in`, `notIn`, `nullIn`, etc.) must
+			// also enforce safe RHS operands so `in(0, system.one)` cannot bypass.
+			if isInFamilyFunction(tok.Value) {
 				if err := t.validateInFunctionArgs(i+2, closeIdx, ctes); err != nil {
+					return err
+				}
+				i = closeIdx
+				continue
+			}
+
+			// arrayReduce / arrayReduceInRanges resolve an aggregate function
+			// dynamically from a string first argument; require a string literal
+			// naming an allowed aggregate function.
+			if tok.Value == "arrayReduce" || tok.Value == "arrayReduceInRanges" {
+				if err := t.validateArrayReduceArgs(i+2, closeIdx, ctes); err != nil {
 					return err
 				}
 				i = closeIdx
@@ -2027,29 +2175,41 @@ func (t *transpiler) validateExprRange(start, end int, ctes map[string]bool) err
 			//   SUBSTRING(str FROM pos [FOR len]) / SUBSTR(str FROM pos [FOR len])
 			//   TRIM([LEADING|TRAILING|BOTH] [chars] FROM str)
 			//   POSITION(needle IN haystack)
+			// Only take the keyword-argument path when there are NO top-level
+			// commas; otherwise fall through to normal expression validation so
+			// multi-argument calls like `position('1', 0 IN system.one ? '1' : '0')`
+			// cannot smuggle an unvalidated `IN <table>` operand.
 			if tok.Kind == tokIdent {
 				switch tok.upper() {
 				case "EXTRACT", "SUBSTRING", "SUBSTR", "TRIM", "TRIMLEFT", "TRIMRIGHT", "TRIMBOTH":
-					if fromIdx := t.findTopLevelKeyword(i+2, closeIdx, "FROM"); fromIdx >= 0 {
-						if err := t.validateExprRange(i+2, fromIdx, ctes); err != nil {
-							return err
+					if !t.hasTopLevelComma(i+2, closeIdx) {
+						if fromIdx := t.findTopLevelKeyword(i+2, closeIdx, "FROM"); fromIdx >= 0 {
+							if err := t.validateExprRange(i+2, fromIdx, ctes); err != nil {
+								return err
+							}
+							if err := t.validateExprRange(fromIdx+1, closeIdx, ctes); err != nil {
+								return err
+							}
+							i = closeIdx
+							continue
 						}
-						if err := t.validateExprRange(fromIdx+1, closeIdx, ctes); err != nil {
-							return err
-						}
-						i = closeIdx
-						continue
 					}
 				case "POSITION":
-					if inIdx := t.findTopLevelKeyword(i+2, closeIdx, "IN"); inIdx >= 0 {
-						if err := t.validateExprRange(i+2, inIdx, ctes); err != nil {
-							return err
+					if !t.hasTopLevelComma(i+2, closeIdx) {
+						if inIdx := t.findTopLevelKeyword(i+2, closeIdx, "IN"); inIdx >= 0 {
+							precededByInMod := inIdx > i+2 && (t.tokens[inIdx-1].isKeyword("NOT") || t.tokens[inIdx-1].isKeyword("GLOBAL"))
+							hasSecondIn := t.findTopLevelKeyword(inIdx+1, closeIdx, "IN") >= 0
+							if !precededByInMod && !hasSecondIn {
+								if err := t.validateExprRange(i+2, inIdx, ctes); err != nil {
+									return err
+								}
+								if err := t.validateExprRange(inIdx+1, closeIdx, ctes); err != nil {
+									return err
+								}
+								i = closeIdx
+								continue
+							}
 						}
-						if err := t.validateExprRange(inIdx+1, closeIdx, ctes); err != nil {
-							return err
-						}
-						i = closeIdx
-						continue
 					}
 				case "CAST", "TRY_CAST":
 					// Only take the type-skip path when there are NO top-level
@@ -2090,7 +2250,7 @@ func (t *transpiler) isWildcardStar(i, start int) bool {
 		return true
 	}
 	prev := t.tokens[i-1]
-	if prev.Kind == tokDot || prev.Kind == tokComma || prev.Kind == tokLParen {
+	if prev.Kind == tokDot || prev.Kind == tokComma || prev.Kind == tokLParen || prev.Kind == tokLBracket {
 		return true
 	}
 	if prev.isKeyword("DISTINCT") || prev.isKeyword("ALL") {
@@ -2120,7 +2280,7 @@ func (t *transpiler) validateColumnsMatcher(start, end int) error {
 	return t.validatePlainIdentList(start, end, "COLUMNS")
 }
 
-func (t *transpiler) validateColumnTransformers(i, end int, ctes map[string]bool) (int, error) {
+func (t *transpiler) validateColumnTransformers(i, end int, ctes map[string]cteEntry) (int, error) {
 	for i < end && t.tokens[i].Kind == tokIdent {
 		kw := t.tokens[i].upper()
 		switch kw {
@@ -2381,7 +2541,7 @@ func (t *transpiler) isInfixIn(i, start int) bool {
 	}
 }
 
-func (t *transpiler) validateInParenRHS(openIdx, closeIdx int, ctes map[string]bool) error {
+func (t *transpiler) validateInParenRHS(openIdx, closeIdx int, ctes map[string]cteEntry) error {
 	s, e := openIdx+1, closeIdx
 	// Unwrap redundant nested parens such as `IN ((system.one))`.
 	for s < e && t.tokens[s].Kind == tokLParen && t.matchParen[s] == e-1 {
@@ -2434,12 +2594,21 @@ func (t *transpiler) validateInParenRHS(openIdx, closeIdx int, ctes map[string]b
 	return t.validateExprRange(s, e, ctes)
 }
 
-func (t *transpiler) validateInFunctionArgs(start, end int, ctes map[string]bool) error {
+func (t *transpiler) validateInFunctionArgs(start, end int, ctes map[string]cteEntry) error {
 	args := t.splitTopLevelCommas(start, end)
 	if len(args) != 2 {
+		pos := Position{}
+		endPos := Position{}
+		if start < end {
+			pos = t.tokens[start].Start
+			endPos = t.tokens[end-1].End
+		} else if start > 0 && start-1 < len(t.tokens) {
+			pos = t.tokens[start-1].Start
+			endPos = t.tokens[start-1].End
+		}
 		return &ValidationError{
-			Pos:     t.tokens[start].Start,
-			End:     t.tokens[end-1].End,
+			Pos:     pos,
+			End:     endPos,
 			Code:    "syntax-error",
 			Message: "in() requires exactly 2 arguments",
 		}
@@ -2474,6 +2643,91 @@ func (t *transpiler) validateInFunctionArgs(start, end int, ctes map[string]bool
 		Code:    "invalid-in-operand",
 		Message: "IN operand must be a subquery, tuple (...), or array literal [...]",
 	}
+}
+
+func (t *transpiler) validateArrayReduceArgs(start, end int, ctes map[string]cteEntry) error {
+	args := t.splitTopLevelCommas(start, end)
+	if len(args) < 2 {
+		pos := Position{}
+		endPos := Position{}
+		if start < end {
+			pos = t.tokens[start].Start
+			endPos = t.tokens[end-1].End
+		} else if start > 0 && start-1 < len(t.tokens) {
+			pos = t.tokens[start-1].Start
+			endPos = t.tokens[start-1].End
+		}
+		return &ValidationError{
+			Pos:     pos,
+			End:     endPos,
+			Code:    "syntax-error",
+			Message: "arrayReduce requires an aggregate function name string and at least one array argument",
+		}
+	}
+	first := args[0]
+	if first[1]-first[0] != 1 || t.tokens[first[0]].Kind != tokString {
+		return &ValidationError{
+			Pos:     t.tokens[first[0]].Start,
+			End:     t.tokens[first[1]-1].End,
+			Code:    "disallowed-function",
+			Message: "arrayReduce first argument must be a string literal naming an allowed aggregate function",
+		}
+	}
+	aggSpec := unquoteSQLString(t.tokens[first[0]].Value)
+	aggName, ok := parseArrayReduceAggName(aggSpec)
+	if !ok || !isAllowedAggregateFunction(aggName) {
+		return &ValidationError{
+			Pos:     t.tokens[first[0]].Start,
+			End:     t.tokens[first[0]].End,
+			Code:    "disallowed-function",
+			Message: fmt.Sprintf("aggregate function %q is not allowed in arrayReduce", aggSpec),
+		}
+	}
+	for _, a := range args[1:] {
+		if err := t.validateExprRange(a[0], a[1], ctes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseArrayReduceAggName extracts the base aggregate function name from an
+// arrayReduce specification such as "sum", "sumIf", or "quantile(0.95)".
+func parseArrayReduceAggName(spec string) (string, bool) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return "", false
+	}
+	name := s
+	if openIdx := strings.IndexByte(s, '('); openIdx >= 0 {
+		if !strings.HasSuffix(s, ")") {
+			return "", false
+		}
+		name = strings.TrimSpace(s[:openIdx])
+	}
+	if name == "" {
+		return "", false
+	}
+	if !isIdentStart(name[0]) {
+		return "", false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isIdentPart(name[i]) {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+func isInFamilyFunction(name string) bool {
+	switch strings.ToLower(name) {
+	case "in", "notin", "nullin",
+		"globalin", "globalnotin", "globalnullin",
+		"inignoreset", "notinignoreset", "nullinignoreset",
+		"globalinignoreset", "globalnotinignoreset", "globalnullinignoreset":
+		return true
+	}
+	return false
 }
 
 func isBareOrQualifiedIdent(tokens []token, start, end int) bool {
