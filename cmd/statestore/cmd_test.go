@@ -70,6 +70,8 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, clusterfx.MetricsPrometheus, cfg.Observability.Metrics)
 	require.False(t, cfg.Observability.Pprof)
 	require.False(t, cfg.Tuning.SkipDrain)
+	require.Zero(t, cfg.Tuning.VoterReplaceAfter)
+	require.False(t, cfg.Tuning.DisableAutoVoterReplace)
 
 	// Verify every flag on nodeCommand belongs to a recognized help Category.
 	validCats := map[string]bool{
@@ -157,6 +159,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--max-concurrent-catchups", "6",
 		"--catchup-bandwidth-bytes-per-sec", "67108864",
 		"--mount-concurrency", "3",
+		"--voter-replace-after", "2m30s",
+		"--disable-auto-voter-replace",
 	)
 	require.NoError(t, err)
 	require.Zero(t, code)
@@ -203,6 +207,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 6, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(67108864), cfg.Tuning.CatchupBandwidthBytesPerSec)
 	require.Equal(t, 3, cfg.Tuning.MountConcurrency)
+	require.Equal(t, 2*time.Minute+30*time.Second, cfg.Tuning.VoterReplaceAfter)
+	require.True(t, cfg.Tuning.DisableAutoVoterReplace)
 }
 
 func TestCommandShardKinds(t *testing.T) {
@@ -617,6 +623,13 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 			require.ErrorContains(t, err, "QueueColdIndexMemTableBytes")
 		}
 	})
+
+	t.Run("negative voter-replace-after rejected", func(t *testing.T) {
+		_, code, err := parseNodeConfig(t, base("--voter-replace-after", "-1s")...)
+		require.Error(t, err)
+		require.Equal(t, 2, code)
+		require.ErrorContains(t, err, "VoterReplaceAfter")
+	})
 }
 
 func TestCommandJoinAndLoopbackFlags(t *testing.T) {
@@ -670,6 +683,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
 	t.Setenv(envPrefix+"CATCHUP_BANDWIDTH_BYTES_PER_SEC", "268435456")
 	t.Setenv(envPrefix+"MOUNT_CONCURRENCY", "5")
+	t.Setenv(envPrefix+"VOTER_REPLACE_AFTER", "90s")
+	t.Setenv(envPrefix+"DISABLE_AUTO_VOTER_REPLACE", "true")
 
 	cfg, code, err := parseNodeConfig(t, "node")
 	require.NoError(t, err)
@@ -690,6 +705,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, 8, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(268435456), cfg.Tuning.CatchupBandwidthBytesPerSec)
 	require.Equal(t, 5, cfg.Tuning.MountConcurrency)
+	require.Equal(t, 90*time.Second, cfg.Tuning.VoterReplaceAfter)
+	require.True(t, cfg.Tuning.DisableAutoVoterReplace)
 }
 
 func TestExitCode(t *testing.T) {

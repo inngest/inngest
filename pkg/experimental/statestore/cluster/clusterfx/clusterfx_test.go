@@ -362,6 +362,41 @@ func TestConfigValidate(t *testing.T) {
 		require.ErrorContains(t, cfg.Validate(), "Peers[0].RaftAddr")
 	})
 
+	t.Run("rejects unspecified BindAddr without AdvertiseAddr and unspecified AdvertiseAddr", func(t *testing.T) {
+		for _, bind := range []string{"0.0.0.0:9001", "[::]:9001", ":9001"} {
+			cfg := validBase()
+			cfg.BindAddr = bind
+			cfg.AdvertiseAddr = ""
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg, "bind=%q", bind)
+			require.ErrorContains(t, err, "AdvertiseAddr", "bind=%q", bind)
+		}
+
+		for _, bind := range []string{"0.0.0.0:9001", "[::]:9001", ":9001"} {
+			cfg := validBase()
+			cfg.BindAddr = bind
+			cfg.AdvertiseAddr = "10.0.0.5:9001"
+			require.NoError(t, cfg.Validate(), "bind=%q with explicit AdvertiseAddr", bind)
+		}
+
+		for _, adv := range []string{"0.0.0.0:9001", "[::]:9001", ":9001"} {
+			cfg := validBase()
+			cfg.BindAddr = "127.0.0.1:9001"
+			cfg.AdvertiseAddr = adv
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg, "advertise=%q", adv)
+			require.ErrorContains(t, err, "AdvertiseAddr", "advertise=%q", adv)
+		}
+	})
+
+	t.Run("rejects negative VoterReplaceAfter", func(t *testing.T) {
+		cfg := validBase()
+		cfg.Tuning.VoterReplaceAfter = -time.Second
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "VoterReplaceAfter")
+	})
+
 	t.Run("enforces LoopbackOnly on all bind addresses", func(t *testing.T) {
 		cfg := validBase()
 		cfg.Security.LoopbackOnly = true
@@ -1220,4 +1255,70 @@ func TestThreeNodeKVOnlyClusterAutoBootstrap(t *testing.T) {
 		require.Equal(t, meta.Version, gotMeta.Version)
 		require.Equal(t, want, gotVal)
 	}
+}
+
+func TestClusterFX_WiresAutoVoterReplaceTuningToRaftCoord(t *testing.T) {
+	newSingleCfg := func(t *testing.T, nodeID string) Config {
+		return Config{
+			NodeID:            nodeID,
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          reserveTCPAddr(t),
+			DataDir:           t.TempDir(),
+			ShardCount:        1,
+			IdemShardCount:    1,
+			ReplicationFactor: 1,
+			KeyTTL:            time.Hour,
+			Observability: ObservabilityConfig{
+				Metrics: MetricsNone,
+			},
+			Admission: AdmissionConfig{
+				DisableDiskAdmission: true,
+			},
+			Tuning: TuningConfig{
+				ReportInterval: 50 * time.Millisecond,
+				StepInterval:   100 * time.Millisecond,
+				EngineOpts:     testEngineOpts(),
+				TuneRaft:       fastTestRaft,
+			},
+			Logger: logger.VoidLogger(),
+		}
+	}
+
+	t.Run("custom_VoterReplaceAfter_forwarded", func(t *testing.T) {
+		cfg := newSingleCfg(t, "voter-replace-custom")
+		cfg.Tuning.VoterReplaceAfter = 90 * time.Second
+		s, err := New(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+
+		dbg := s.RaftCoordinator().AutoVoterReplaceDebug()
+		require.True(t, dbg.Enabled)
+		require.Equal(t, int64((90*time.Second).Milliseconds()), dbg.VoterReplaceAfterMS)
+	})
+
+	t.Run("DisableAutoVoterReplace_forwarded", func(t *testing.T) {
+		cfg := newSingleCfg(t, "voter-replace-disabled")
+		cfg.Tuning.DisableAutoVoterReplace = true
+		cfg.Tuning.VoterReplaceAfter = 90 * time.Second
+		s, err := New(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+
+		dbg := s.RaftCoordinator().AutoVoterReplaceDebug()
+		require.False(t, dbg.Enabled)
+	})
 }

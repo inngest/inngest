@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -54,7 +55,18 @@ const (
 	bootstrapPollPeriod           = 50 * time.Millisecond
 	readyPollPeriod               = 15 * time.Millisecond
 	defaultRunPollPeriod          = 250 * time.Millisecond
+	// queueBulkHandlerHeadroom reserves 512 bulk transport handler slots above
+	// ClaimWorkLimit so parked ClaimWork long-polls cannot starve snapshots,
+	// catchup chunks, or KV/queue bulk reads (total >= ClaimWorkLimit + 512).
 	queueBulkHandlerHeadroom      = 512
+
+	// Node-RAM-scaled Pebble cache budgets for joining nodes whose shard counts
+	// are not known at startup (25% Run + 15% Queue + 5% Finalize + 8% KV +
+	// 4% Idem = 57% < 65% off-heap ceiling, leaving >= 8% for RunIndex).
+	joiningKVCachePercent    = 8
+	maxJoiningKVCacheBytes   int64 = 8 << 30
+	joiningIdemCachePercent  = 4
+	maxJoiningIdemCacheBytes int64 = 4 << 30
 )
 
 // ErrRemoved is returned by Run when the node is marked removed in the cluster
@@ -197,7 +209,14 @@ type TuningConfig struct {
 	DiscoveryInterval           time.Duration
 	DiscoveryTimeout            time.Duration
 	DNSResolver                 clusternet.DNSResolver
-	InMemoryRaft                bool
+	// VoterReplaceAfter is how long a non-leader Raft voter must remain dead or
+	// draining before the Raft leader automatically replaces it (0 defaults to
+	// 5 minutes).
+	VoterReplaceAfter time.Duration
+	// DisableAutoVoterReplace disables leader-driven automatic dead-voter
+	// replacement and 2-voter quorum recovery.
+	DisableAutoVoterReplace bool
+	InMemoryRaft            bool
 	EngineOpts                  []engine.Option
 	TuneRaft                    func(*raft.Config)
 	SkipDrain                   bool
@@ -571,6 +590,9 @@ func (c Config) Validate() error {
 	if c.Tuning.DiscoveryTimeout < 0 {
 		return fmt.Errorf("clusterfx: DiscoveryTimeout must be >= 0, got %v", c.Tuning.DiscoveryTimeout)
 	}
+	if c.Tuning.VoterReplaceAfter < 0 {
+		return fmt.Errorf("clusterfx: VoterReplaceAfter must be >= 0 (got %v): %w", c.Tuning.VoterReplaceAfter, statestore.ErrInvalidArg)
+	}
 	if c.Observability.MetricsInterval < 0 {
 		return fmt.Errorf("clusterfx: MetricsInterval must be >= 0, got %v", c.Observability.MetricsInterval)
 	}
@@ -605,6 +627,13 @@ func (c Config) Validate() error {
 		if c.HTTPAddr != "" && !tcp.IsLoopbackAddr(c.HTTPAddr) {
 			return fmt.Errorf("clusterfx: %w: HTTPAddr %q", tcp.ErrLoopbackOnly, c.HTTPAddr)
 		}
+	}
+	if c.AdvertiseAddr != "" {
+		if isUnspecifiedAddr(c.AdvertiseAddr) {
+			return fmt.Errorf("clusterfx: AdvertiseAddr %q must be a routable address (not unspecified): %w", c.AdvertiseAddr, statestore.ErrInvalidArg)
+		}
+	} else if isUnspecifiedAddr(c.BindAddr) {
+		return fmt.Errorf("clusterfx: BindAddr %q is not advertisable; set AdvertiseAddr to a routable address: %w", c.BindAddr, statestore.ErrInvalidArg)
 	}
 	if c.Security.AuthToken == "" && len(c.Security.AcceptedAuthTokens) > 0 {
 		return errors.New("clusterfx: AcceptedAuthTokens requires AuthToken")
@@ -736,9 +765,61 @@ func (c Config) isJoiningUnknownClusterSize() bool {
 	return (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0
 }
 
+func (c Config) resolvedNodeMemoryTotalBytes() int64 {
+	if c.Admission.NodeMemoryTotalBytes > 0 {
+		return c.Admission.NodeMemoryTotalBytes
+	}
+	return cluster.DetectSystemMemoryBytes()
+}
+
+func percentOf(total, pct int64) int64 {
+	if total <= 0 || pct <= 0 {
+		return 0
+	}
+	return (total/100)*pct + ((total%100)*pct)/100
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func isUnspecifiedAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return true
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
+}
+
 func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
 	if c.Tuning.IdemPebbleCacheBytes > 0 {
 		return c.Tuning.IdemPebbleCacheBytes, nil
+	}
+	base := cluster.DefaultIdemPebbleCacheBytes
+	if c.isJoiningUnknownClusterSize() && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
+		if nodeTotal := c.resolvedNodeMemoryTotalBytes(); nodeTotal > 0 {
+			base = clampInt64(
+				percentOf(nodeTotal, joiningIdemCachePercent),
+				cluster.DefaultIdemPebbleCacheBytes,
+				maxJoiningIdemCacheBytes,
+			)
+		}
 	}
 	if c.IdemShardCount > 0 && c.ShardKinds.Accepts(cluster.ShardKindIdem) {
 		idemReplicas := c.estimateReplicasPerNode(c.IdemShardCount)
@@ -750,24 +831,36 @@ func (c Config) resolvedIdemPebbleCacheBytes() (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		return max(cluster.DefaultIdemPebbleCacheBytes, req), nil
+		return max(base, req), nil
 	}
-	return cluster.DefaultIdemPebbleCacheBytes, nil
+	return base, nil
 }
 
 func (c Config) resolvedKVCacheBytes() (int64, error) {
 	if c.Tuning.KVCacheBytes > 0 {
 		return c.Tuning.KVCacheBytes, nil
 	}
+	kvPebbleEnabled := !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV)
+	queuePebbleEnabled := !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue)
+	base := cluster.DefaultKVCacheBytes
+	if c.isJoiningUnknownClusterSize() && (kvPebbleEnabled || queuePebbleEnabled) {
+		if nodeTotal := c.resolvedNodeMemoryTotalBytes(); nodeTotal > 0 {
+			base = clampInt64(
+				percentOf(nodeTotal, joiningKVCachePercent),
+				cluster.DefaultKVCacheBytes,
+				maxJoiningKVCacheBytes,
+			)
+		}
+	}
 	var kvReplicas, queueReplicas int
-	if c.KVShardCount > 0 && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+	if c.KVShardCount > 0 && kvPebbleEnabled {
 		kvReplicas = c.estimateKVReplicasPerNode()
 	}
-	if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	if c.QueueShardCount > 0 && queuePebbleEnabled {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvReplicas == 0 && queueReplicas == 0 {
-		return cluster.DefaultKVCacheBytes, nil
+		return base, nil
 	}
 	kvMemTableBytes := c.Tuning.KVMemTableBytes
 	if kvMemTableBytes == 0 {
@@ -787,7 +880,7 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return max(cluster.DefaultKVCacheBytes, req), nil
+	return max(base, req), nil
 }
 
 func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
@@ -1453,9 +1546,11 @@ func (s *Store) startLocked(ctx context.Context) error {
 			RaftServerTLS:     cmp.Or(cfg.Security.RaftServerTLS, cfg.Security.ServerTLS, cfg.Security.TLSConfig),
 			RaftClientTLS:     cmp.Or(cfg.Security.RaftClientTLS, cfg.Security.ClientTLS, cfg.Security.TLSConfig),
 			LoopbackOnly:      cfg.Security.LoopbackOnly,
-			Logger:            s.logr.With("component", "raft"),
-			MetricsInterval:   cfg.Observability.MetricsInterval,
-			TuneRaft:          cfg.Tuning.TuneRaft,
+			Logger:                  s.logr.With("component", "raft"),
+			MetricsInterval:         cfg.Observability.MetricsInterval,
+			VoterReplaceAfter:       cfg.Tuning.VoterReplaceAfter,
+			DisableAutoVoterReplace: cfg.Tuning.DisableAutoVoterReplace,
+			TuneRaft:                cfg.Tuning.TuneRaft,
 		}
 		rc, err := raftcoord.New(rcfg)
 		if err != nil {

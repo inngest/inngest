@@ -419,6 +419,18 @@ func nodeCommand() *cli.Command {
 				Usage:    "Timeout for each seed discovery and join RPC round.",
 			},
 			&cli.DurationFlag{
+				Name:     "voter-replace-after",
+				Category: catAdvanced,
+				Sources:  env("VOTER_REPLACE_AFTER"),
+				Usage:    "How long a dead or draining non-leader Raft voter waits before automatic replacement (0 defaults to 5m).",
+			},
+			&cli.BoolFlag{
+				Name:     "disable-auto-voter-replace",
+				Category: catAdvanced,
+				Sources:  env("DISABLE_AUTO_VOTER_REPLACE"),
+				Usage:    "Disable leader-driven automatic dead-voter replacement and 2-voter quorum recovery.",
+			},
+			&cli.DurationFlag{
 				Name:     "report-interval",
 				Category: catAdvanced,
 				Sources:  env("REPORT_INTERVAL"),
@@ -706,6 +718,8 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			ReplMaxBulkBatchBytes:           cmd.Int("repl-max-bulk-batch-bytes"),
 			DiscoveryInterval:               cmd.Duration("discovery-interval"),
 			DiscoveryTimeout:                cmd.Duration("discovery-timeout"),
+			VoterReplaceAfter:               cmd.Duration("voter-replace-after"),
+			DisableAutoVoterReplace:         cmd.Bool("disable-auto-voter-replace"),
 			SkipDrain:                       cmd.Bool("skip-drain"),
 		},
 		Logger: logr,

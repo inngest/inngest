@@ -445,3 +445,202 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 		require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.RecommendedGoMemLimit, int64(64<<30))
 	})
 }
+
+func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
+	t.Run("64GiB_joining_node_scales_pebble_caches_for_100plus_shards", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  Config
+		}{
+			{
+				name: "join",
+				cfg: Config{
+					NodeID:   "join-1",
+					BindAddr: "127.0.0.1:0",
+					RaftAddr: "127.0.0.1:0",
+					DataDir:  t.TempDir(),
+					Join:     []string{"127.0.0.1:9001"},
+					KeyTTL:   24 * time.Hour,
+					Admission: AdmissionConfig{
+						NodeMemoryTotalBytes: 64 << 30,
+					},
+				},
+			},
+			{
+				name: "seeds",
+				cfg: Config{
+					NodeID:   "seed-join-1",
+					BindAddr: "127.0.0.1:0",
+					DataDir:  t.TempDir(),
+					Seeds:    []string{"127.0.0.1:9001"},
+					KeyTTL:   24 * time.Hour,
+					Admission: AdmissionConfig{
+						NodeMemoryTotalBytes: 64 << 30,
+					},
+				},
+			},
+			{
+				name: "no_bootstrap",
+				cfg: Config{
+					NodeID:      "noboot-1",
+					BindAddr:    "127.0.0.1:0",
+					RaftAddr:    "127.0.0.1:0",
+					DataDir:     t.TempDir(),
+					NoBootstrap: true,
+					KeyTTL:      24 * time.Hour,
+					Admission: AdmissionConfig{
+						NodeMemoryTotalBytes: 64 << 30,
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, tc.cfg.Validate())
+
+				kvResolved, err := tc.cfg.resolvedKVCacheBytes()
+				require.NoError(t, err)
+				idemResolved, err := tc.cfg.resolvedIdemPebbleCacheBytes()
+				require.NoError(t, err)
+
+				require.GreaterOrEqual(t, kvResolved, int64(4<<30))
+				require.GreaterOrEqual(t, idemResolved, int64(2<<30))
+
+				def := tc.cfg.withDefaults()
+				require.Equal(t, kvResolved, def.Tuning.KVCacheBytes)
+				require.Equal(t, idemResolved, def.Tuning.IdemPebbleCacheBytes)
+				require.NoError(t, def.Validate())
+
+				planBefore, runIdxBefore, err := tc.cfg.planNodeMemoryBudget()
+				require.NoError(t, err)
+				planAfter, runIdxAfter, err := def.planNodeMemoryBudget()
+				require.NoError(t, err)
+				require.Equal(t, planBefore, planAfter)
+				require.Equal(t, runIdxBefore, runIdxAfter)
+				require.Equal(t, int64(16<<30), planBefore.NodeRunArenaBudgetBytes)
+
+				// Verify the resolved caches pass mount-time Pebble budget validation for 100+ shards.
+				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
+					def.Tuning.KVCacheBytes,
+					cluster.DefaultMinKVBlockCacheBytes,
+					120,
+					int64(cluster.DefaultKVMemTableBytes),
+					0,
+					0,
+				))
+				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
+					def.Tuning.KVCacheBytes,
+					cluster.DefaultMinKVBlockCacheBytes,
+					100,
+					int64(cluster.DefaultKVMemTableBytes),
+					100,
+					int64(cluster.DefaultQueueColdIndexMemTableBytes),
+				))
+				require.NoError(t, cluster.ValidateIdemPebbleCacheBudget(
+					def.Tuning.IdemPebbleCacheBytes,
+					cluster.DefaultMinIdemBlockCacheBytes,
+					150,
+					cluster.DefaultIdemPebbleMemTableBytes,
+				))
+			})
+		}
+	})
+
+	t.Run("joining_nodes_fit_cleanly_across_ram_tiers", func(t *testing.T) {
+		tiers := []struct {
+			name     string
+			ramBytes int64
+			wantKV   int64
+			wantIdem int64
+		}{
+			{
+				name:     "4GiB",
+				ramBytes: 4 << 30,
+				wantKV:   cluster.DefaultKVCacheBytes,
+				wantIdem: percentOf(4<<30, joiningIdemCachePercent),
+			},
+			{
+				name:     "8GiB",
+				ramBytes: 8 << 30,
+				wantKV:   cluster.DefaultKVCacheBytes,
+				wantIdem: percentOf(8<<30, joiningIdemCachePercent),
+			},
+			{
+				name:     "16GiB",
+				ramBytes: 16 << 30,
+				wantKV:   percentOf(16<<30, joiningKVCachePercent),
+				wantIdem: percentOf(16<<30, joiningIdemCachePercent),
+			},
+			{
+				name:     "64GiB",
+				ramBytes: 64 << 30,
+				wantKV:   percentOf(64<<30, joiningKVCachePercent),
+				wantIdem: percentOf(64<<30, joiningIdemCachePercent),
+			},
+			{
+				name:     "256GiB",
+				ramBytes: 256 << 30,
+				wantKV:   maxJoiningKVCacheBytes,
+				wantIdem: maxJoiningIdemCacheBytes,
+			},
+		}
+
+		for _, tc := range tiers {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{
+					NodeID:   "join-" + tc.name,
+					BindAddr: "127.0.0.1:0",
+					RaftAddr: "127.0.0.1:0",
+					DataDir:  t.TempDir(),
+					Join:     []string{"127.0.0.1:9001"},
+					KeyTTL:   24 * time.Hour,
+					Admission: AdmissionConfig{
+						NodeMemoryTotalBytes: tc.ramBytes,
+					},
+				}
+				require.NoError(t, cfg.Validate())
+				plan, runIdxBudget, err := cfg.planNodeMemoryBudget()
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, runIdxBudget, cluster.MinAutoRunIndexBudgetBytes)
+				require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(tc.ramBytes, 65))
+				require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.GoHeapReservedBytes, percentOf(tc.ramBytes, 90))
+
+				def := cfg.withDefaults()
+				require.Equal(t, tc.wantKV, def.Tuning.KVCacheBytes)
+				require.Equal(t, tc.wantIdem, def.Tuning.IdemPebbleCacheBytes)
+				require.NoError(t, def.Validate())
+			})
+		}
+	})
+
+	t.Run("explicit_small_caches_on_joining_node_are_honored", func(t *testing.T) {
+		cfg := Config{
+			NodeID:   "join-explicit",
+			BindAddr: "127.0.0.1:0",
+			RaftAddr: "127.0.0.1:0",
+			DataDir:  t.TempDir(),
+			Join:     []string{"127.0.0.1:9001"},
+			KeyTTL:   24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 64 << 30,
+			},
+			Tuning: TuningConfig{
+				KVCacheBytes:         512 << 20,
+				IdemPebbleCacheBytes: 64 << 20,
+			},
+		}
+		require.NoError(t, cfg.Validate())
+
+		kvResolved, err := cfg.resolvedKVCacheBytes()
+		require.NoError(t, err)
+		idemResolved, err := cfg.resolvedIdemPebbleCacheBytes()
+		require.NoError(t, err)
+		require.Equal(t, int64(512<<20), kvResolved)
+		require.Equal(t, int64(64<<20), idemResolved)
+
+		def := cfg.withDefaults()
+		require.Equal(t, int64(512<<20), def.Tuning.KVCacheBytes)
+		require.Equal(t, int64(64<<20), def.Tuning.IdemPebbleCacheBytes)
+	})
+}
