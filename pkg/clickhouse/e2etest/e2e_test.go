@@ -1207,7 +1207,7 @@ func TestClickHouseEndToEnd(t *testing.T) {
 	// 4. Security & Edge Cases (Review 2 regression suite)
 	// -------------------------------------------------------------------------
 	t.Run("4_Security_And_EdgeCases", func(t *testing.T) {
-		// 4a. All 7 Review 2 Insights security bypass repros.
+		// 4a. Insights security bypass repros & live tenant isolation under CTE mangling.
 		t.Run("insights_bypass_repros", func(t *testing.T) {
 			rejected := []struct {
 				name string
@@ -1218,8 +1218,8 @@ func TestClickHouseEndToEnd(t *testing.T) {
 					sql:  "SELECT * EXCEPT (SELECT) FROM run_trace_spans",
 				},
 				{
-					name: "cte_shadowing_runs_uppercase",
-					sql:  "WITH RUNS AS (SELECT 1) SELECT * FROM runs",
+					name: "cte_shadowing_physical_table",
+					sql:  "WITH Run_Trace_Spans AS (SELECT 1) SELECT * FROM Run_Trace_Spans",
 				},
 				{
 					name: "from_first_subquery",
@@ -1238,12 +1238,40 @@ func TestClickHouseEndToEnd(t *testing.T) {
 					sql:  "SELECT * APPLY sleepEachRow FROM (SELECT 2 AS x)",
 				},
 				{
+					name: "array_wildcard_apply_sleep_each_row",
+					sql:  "SELECT [* APPLY sleepEachRow] FROM (SELECT 2 AS x)",
+				},
+				{
 					name: "in_aliased_system_table",
 					sql:  "SELECT 1 IN (`system`.`one` AS x)",
 				},
 				{
 					name: "niladic_current_user_database",
 					sql:  "SELECT current_user, current_database",
+				},
+				{
+					name: "null_in_ignore_set",
+					sql:  "SELECT id FROM runs WHERE nullInIgnoreSet((id), runs)",
+				},
+				{
+					name: "position_comma_in_bypass",
+					sql:  "SELECT position('1', 0 IN system.one ? '1' : '0')",
+				},
+				{
+					name: "array_reduce_agg_throw",
+					sql:  "SELECT arrayReduce('aggThrow(1.0)', [1])",
+				},
+				{
+					name: "branch_local_with_in_union",
+					sql:  "SELECT id FROM runs UNION ALL WITH x AS (SELECT id FROM runs) SELECT id FROM x",
+				},
+				{
+					name: "cte_leak_across_union",
+					sql:  "WITH x AS (SELECT id FROM runs) SELECT id FROM x UNION ALL SELECT id FROM x",
+				},
+				{
+					name: "with_fill_dos",
+					sql:  "SELECT queued_at FROM runs ORDER BY queued_at WITH FILL STEP 1",
 				},
 			}
 
@@ -1253,6 +1281,28 @@ func TestClickHouseEndToEnd(t *testing.T) {
 					require.Error(t, err, "bypass query must be rejected by insights.Transpile: %s", tc.sql)
 				})
 			}
+
+			t.Run("cte_shadowing_logical_table_stays_tenant_isolated", func(t *testing.T) {
+				baseTR, err := insights.Transpile("SELECT id FROM runs ORDER BY id", accountID, envID)
+				require.NoError(t, err)
+				baseRes, err := insights.Execute(ctx, h.ReadOnly, h.CancelQuery, baseTR)
+				require.NoError(t, err)
+				require.NotEmpty(t, baseRes.Rows)
+
+				for _, q := range []string{
+					"WITH RUNS AS (SELECT 1) SELECT id FROM runs ORDER BY id",
+					"WITH runs AS (SELECT * FROM runs) SELECT id FROM runs ORDER BY id",
+				} {
+					tr, err := insights.Transpile(q, accountID, envID)
+					require.NoError(t, err, "query=%s", q)
+					require.Contains(t, tr.SQL, "WITH __inngest_cte_0 AS")
+					require.Contains(t, tr.SQL, "insights_runs(")
+
+					res, err := insights.Execute(ctx, h.ReadOnly, h.CancelQuery, tr)
+					require.NoError(t, err, "Execute SQL=%s", tr.SQL)
+					require.Equal(t, baseRes.Rows, res.Rows, "CTE shadowing must return identical tenant-scoped rows")
+				}
+			})
 
 			t.Run("union_all_limit_caps_total_rows", func(t *testing.T) {
 				tr, err := insights.Transpile(
