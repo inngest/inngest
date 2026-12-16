@@ -88,6 +88,10 @@ func PayloadBytesBin(n int64) int {
 // Event is a zero-allocation value describing a single statestore operation
 // recorded into a Tracker.
 type Event struct {
+	DurationUS uint64
+	WatchID    string
+	FunctionID string
+	AppID      string
 	Tenant     string // tenant/account identifier (e.g. UUID hex or formatted KV tenant)
 	Namespace  string // optional namespace (e.g. KV key NS, or "run"/"idem")
 	Key        string // optional key name (e.g. KV key Name, or run/idem key)
@@ -124,11 +128,23 @@ type TrackerOptions struct {
 
 // TopKOptions configures (*Tracker).Snapshot and MergeTopK.
 type TopKOptions struct {
+	// IncludeLatency selects tenant histograms by default.  function and
+	// app filters narrow the samples before the node merges the bins.
+	IncludeLatency bool `json:"include_latency,omitempty"`
+	// LatencyGroup keeps the app or function ID when merging RPC samples.
+	LatencyGroup string `json:"latency_group,omitempty"`
+	// WatchID selects only full samples for this watch so the result
+	// excludes requests that preceded it in the current window.
+	WatchID string `json:"watch_id,omitempty"`
 	// TopN is the maximum number of entries returned in each Top-K list.
 	// Values <= 0 default to DefaultTopN; values > MaxTopN are capped to MaxTopN.
 	TopN int `json:"top_n,omitempty"`
 	// Tenant filters all Top-K lists to that tenant when non-empty.
 	Tenant string `json:"tenant,omitempty"`
+	// FunctionID and AppID limit their respective rankings before the
+	// top N cutoff.  the tenant totals still include every function and app.
+	FunctionID string `json:"function_id,omitempty"`
+	AppID      string `json:"app_id,omitempty"`
 	// ShardKind filters all Top-K lists to that shard kind when non-empty.
 	ShardKind string `json:"shard_kind,omitempty"`
 	// SummaryOnly omits the per-tenant and hot-key heavy-hitter lists,
@@ -144,6 +160,8 @@ type TopKOptions struct {
 // [Est, Est + EstError]. Samples is the raw sample count observed since the
 // entry entered the sketch.
 type TenantTrafficEntry struct {
+	FunctionID          string  `json:"function_id,omitempty"`
+	AppID               string  `json:"app_id,omitempty"`
 	Tenant              string  `json:"tenant"`
 	ShardKind           string  `json:"shard_kind,omitempty"`
 	EstOps              int64   `json:"est_ops"`
@@ -191,6 +209,11 @@ type HotKeyEntry struct {
 // rolling heavy hitters, unique key cardinality estimate, and payload-size
 // distribution.
 type TopKSnapshot struct {
+	Latency          []LatencyEntry `json:"latency,omitempty"`
+	Slowest          []LatencyEntry `json:"slowest,omitempty"`
+	LatencySupported bool           `json:"latency_supported,omitempty"`
+	LatencyPartial   bool           `json:"latency_partial,omitempty"`
+
 	WindowSeconds       float64 `json:"window_seconds"`
 	RollingUniqueKeys   uint64  `json:"rolling_unique_keys"`
 	TotalOps            int64   `json:"total_ops"`
@@ -211,12 +234,23 @@ type TopKSnapshot struct {
 	TopTenantsByWriteBytes []TenantTrafficEntry `json:"top_tenants_by_write_bytes"`
 	TopTenantsByReadBytes  []TenantTrafficEntry `json:"top_tenants_by_read_bytes"`
 	TopTenantsByErrors     []TenantTrafficEntry `json:"top_tenants_by_errors"`
+	TopFunctionsByOps      []TenantTrafficEntry `json:"top_functions_by_ops,omitempty"`
+	TopAppsByOps           []TenantTrafficEntry `json:"top_apps_by_ops,omitempty"`
 	TopHotKeys             []HotKeyEntry        `json:"top_hot_keys"`
 }
 
 type tenantKey struct {
-	tenant    string
-	shardKind string
+	functionID string
+	appID      string
+	tenant     string
+	shardKind  string
+}
+
+func (k tenantKey) matches(opts TopKOptions) bool {
+	return (opts.Tenant == "" || k.tenant == opts.Tenant) &&
+		(opts.ShardKind == "" || k.shardKind == opts.ShardKind) &&
+		(k.functionID == "" || opts.FunctionID == "" || k.functionID == opts.FunctionID) &&
+		(k.appID == "" || opts.AppID == "" || k.appID == opts.AppID)
 }
 
 type hotKey struct {
@@ -456,10 +490,13 @@ func hashEventKey(ev Event) uint64 {
 }
 
 type windowState struct {
+	timing              latencyWindow
 	tenantsByOps        tenantSketch
 	tenantsByWriteBytes tenantSketch
 	tenantsByReadBytes  tenantSketch
 	tenantsByErrors     tenantSketch
+	functionsByOps      tenantSketch
+	appsByOps           tenantSketch
 	hotKeys             hotKeySketch
 	hll                 hll12
 
@@ -471,6 +508,11 @@ type windowState struct {
 	totalWriteBytes  int64
 	payloadBytesBins [16]int64
 	maxPayloadBytes  int64
+}
+
+func (w *windowState) reset() {
+	w.timing.reset()
+	*w = windowState{timing: w.timing}
 }
 
 // Tracker maintains bounded-memory rolling Top-K heavy hitters, unique key
@@ -534,13 +576,13 @@ func (t *Tracker) rotateLocked(nowMS int64) {
 		return
 	}
 	if elapsed >= 2*t.windowMS {
-		*t.prev = windowState{}
-		*t.cur = windowState{}
+		t.prev.reset()
+		t.cur.reset()
 		t.hasPrev = false
 		t.curStartMS = nowMS
 	} else {
 		t.prev, t.cur = t.cur, t.prev
-		*t.cur = windowState{}
+		t.cur.reset()
 		t.hasPrev = true
 		t.curStartMS += t.windowMS
 	}
@@ -651,6 +693,7 @@ func (t *Tracker) recordWithWeight(now time.Time, ev Event, weight int64) {
 	t.rotateLocked(nowMS)
 
 	cur := t.cur
+	cur.timing.observe(ev, weight, false)
 	cur.totalOps += opsDelta
 	cur.totalReads += readsDelta
 	cur.totalWrites += writesDelta
@@ -676,6 +719,14 @@ func (t *Tracker) recordWithWeight(now time.Time, ev Event, weight int64) {
 		if errorsDelta > 0 {
 			cur.tenantsByErrors.add(tk, errorsDelta, delta)
 		}
+	}
+	// separate sketches keep a busy tenant in the rankings even when
+	// its calls span more functions than the sketch can hold.
+	if ev.FunctionID != "" {
+		cur.functionsByOps.add(tenantKey{tenant: ev.Tenant, shardKind: ev.ShardKind, functionID: ev.FunctionID}, opsDelta, delta)
+	}
+	if ev.AppID != "" {
+		cur.appsByOps.add(tenantKey{tenant: ev.Tenant, shardKind: ev.ShardKind, appID: ev.AppID}, opsDelta, delta)
 	}
 	if ev.Key != "" {
 		hk := hotKey{
@@ -734,10 +785,7 @@ func buildTenantEntries(cur, prev *tenantSketch, hasPrev bool, mode rankMode, op
 	addSketch := func(ss *tenantSketch) {
 		for i := 0; i < ss.n; i++ {
 			e := ss.entries[i]
-			if opts.Tenant != "" && e.key.tenant != opts.Tenant {
-				continue
-			}
-			if opts.ShardKind != "" && e.key.shardKind != opts.ShardKind {
+			if !e.key.matches(opts) {
 				continue
 			}
 			a := accMap[e.key]
@@ -772,6 +820,8 @@ func buildTenantEntries(cur, prev *tenantSketch, hasPrev bool, mode rankMode, op
 	out := make([]TenantTrafficEntry, 0, len(accMap))
 	for k, a := range accMap {
 		entry := TenantTrafficEntry{
+			FunctionID:      k.functionID,
+			AppID:           k.appID,
 			Tenant:          k.tenant,
 			ShardKind:       k.shardKind,
 			EstOps:          a.ops,
@@ -850,6 +900,16 @@ func (t *Tracker) Snapshot(now time.Time, opts TopKOptions) TopKSnapshot {
 	if hasPrev {
 		prev = *t.prev
 	}
+	var timings []LatencyEntry
+	var partial bool
+	if opts.IncludeLatency && !opts.SummaryOnly {
+		timings, partial = cur.timing.copyMatching(timings, opts)
+		if hasPrev {
+			var prevPartial bool
+			timings, prevPartial = prev.timing.copyMatching(timings, opts)
+			partial = partial || prevPartial
+		}
+	}
 	t.mu.Unlock()
 
 	windowSec := float64(totalMS) / 1000.0
@@ -894,11 +954,18 @@ func (t *Tracker) Snapshot(now time.Time, opts TopKOptions) TopKSnapshot {
 	if opts.SummaryOnly {
 		return snap
 	}
+	if opts.IncludeLatency {
+		snap.LatencyPartial = partial
+		snap.mergeLatency([]TopKSnapshot{{LatencySupported: true, Latency: timings}}, opts)
+	}
 
 	snap.TopTenantsByOps = buildTenantEntries(&cur.tenantsByOps, &prev.tenantsByOps, hasPrev, rankByOps, opts, topN, windowSec)
 	snap.TopTenantsByWriteBytes = buildTenantEntries(&cur.tenantsByWriteBytes, &prev.tenantsByWriteBytes, hasPrev, rankByWriteBytes, opts, topN, windowSec)
 	snap.TopTenantsByReadBytes = buildTenantEntries(&cur.tenantsByReadBytes, &prev.tenantsByReadBytes, hasPrev, rankByReadBytes, opts, topN, windowSec)
 	snap.TopTenantsByErrors = buildTenantEntries(&cur.tenantsByErrors, &prev.tenantsByErrors, hasPrev, rankByErrors, opts, topN, windowSec)
+
+	snap.TopFunctionsByOps = buildTenantEntries(&cur.functionsByOps, &prev.functionsByOps, hasPrev, rankByOps, opts, topN, windowSec)
+	snap.TopAppsByOps = buildTenantEntries(&cur.appsByOps, &prev.appsByOps, hasPrev, rankByOps, opts, topN, windowSec)
 
 	keyCap := cur.hotKeys.n
 	if hasPrev {
@@ -968,13 +1035,10 @@ func (t *Tracker) Snapshot(now time.Time, opts TopKOptions) TopKSnapshot {
 
 func mergeTenantList(dst map[tenantKey]*TenantTrafficEntry, src []TenantTrafficEntry, opts TopKOptions) {
 	for _, e := range src {
-		if opts.Tenant != "" && e.Tenant != opts.Tenant {
+		k := tenantKey{tenant: e.Tenant, shardKind: e.ShardKind, functionID: e.FunctionID, appID: e.AppID}
+		if !k.matches(opts) {
 			continue
 		}
-		if opts.ShardKind != "" && e.ShardKind != opts.ShardKind {
-			continue
-		}
-		k := tenantKey{tenant: e.Tenant, shardKind: e.ShardKind}
 		cur := dst[k]
 		if cur == nil {
 			cp := e
@@ -1031,6 +1095,8 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 	byWriteBytes := make(map[tenantKey]*TenantTrafficEntry)
 	byReadBytes := make(map[tenantKey]*TenantTrafficEntry)
 	byErrors := make(map[tenantKey]*TenantTrafficEntry)
+	functions := make(map[tenantKey]*TenantTrafficEntry)
+	apps := make(map[tenantKey]*TenantTrafficEntry)
 	hotKeys := make(map[hotKey]*HotKeyEntry)
 
 	for i := range snaps {
@@ -1060,6 +1126,8 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 		mergeTenantList(byWriteBytes, s.TopTenantsByWriteBytes, opts)
 		mergeTenantList(byReadBytes, s.TopTenantsByReadBytes, opts)
 		mergeTenantList(byErrors, s.TopTenantsByErrors, opts)
+		mergeTenantList(functions, s.TopFunctionsByOps, opts)
+		mergeTenantList(apps, s.TopAppsByOps, opts)
 
 		for _, e := range s.TopHotKeys {
 			if opts.Tenant != "" && e.Tenant != opts.Tenant {
@@ -1101,11 +1169,16 @@ func MergeTopK(snaps []TopKSnapshot, opts TopKOptions) TopKSnapshot {
 	if opts.SummaryOnly {
 		return out
 	}
+	if opts.IncludeLatency {
+		out.mergeLatency(snaps, opts)
+	}
 
 	out.TopTenantsByOps = finalizeTenantList(byOps, rankByOps, topN, rateWindow)
 	out.TopTenantsByWriteBytes = finalizeTenantList(byWriteBytes, rankByWriteBytes, topN, rateWindow)
 	out.TopTenantsByReadBytes = finalizeTenantList(byReadBytes, rankByReadBytes, topN, rateWindow)
 	out.TopTenantsByErrors = finalizeTenantList(byErrors, rankByErrors, topN, rateWindow)
+	out.TopFunctionsByOps = finalizeTenantList(functions, rankByOps, topN, rateWindow)
+	out.TopAppsByOps = finalizeTenantList(apps, rankByOps, topN, rateWindow)
 
 	if len(hotKeys) > 0 {
 		out.TopHotKeys = make([]HotKeyEntry, 0, len(hotKeys))
@@ -1154,6 +1227,12 @@ func sortTenantEntries(s []TenantTrafficEntry, mode rankMode) {
 			return c
 		}
 		if c := cmp.Compare(a.Tenant, b.Tenant); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.FunctionID, b.FunctionID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.AppID, b.AppID); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.ShardKind, b.ShardKind)

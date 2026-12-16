@@ -641,8 +641,8 @@ func TestConcurrentRaceStress(t *testing.T) {
 				default:
 				}
 				s1 := tr.Snapshot(time.Now(), TopKOptions{TopN: 10})
-				s2 := tr.Snapshot(time.Now(), TopKOptions{TopN: 10, ShardKind: "kv"})
-				_ = MergeTopK([]TopKSnapshot{s1, s2}, TopKOptions{TopN: 5})
+				s2 := tr.Snapshot(time.Now(), TopKOptions{TopN: 10, ShardKind: "kv", IncludeLatency: true})
+				_ = MergeTopK([]TopKSnapshot{s1, s2}, TopKOptions{TopN: 5, IncludeLatency: true})
 			}
 		}()
 	}
@@ -857,4 +857,52 @@ func TestShouldSampleRecordSampledAndSummaryOnly(t *testing.T) {
 		_, _ = tr.ShouldSample(false)
 	})
 	require.Zero(t, allocs)
+}
+
+func TestAttributionAcrossWindowsAndShards(t *testing.T) {
+	now := time.Unix(100, 0)
+	later := now.Add(DefaultWindow)
+	tr := NewTracker(TrackerOptions{Now: now})
+	ev := Event{Tenant: "a", ShardKind: "run", Key: "run", FunctionID: "fn1", AppID: "app", ReadBytes: 21}
+	tr.RecordSampled(now, ev, 4)
+	tr.RecordSampled(later, Event{Tenant: "a", ShardKind: "run", Key: "run", FunctionID: "fn2", AppID: "app", IsWrite: true, WriteBytes: 10}, 8)
+	tr.Record(later, Event{Tenant: "a", ShardKind: "run", Key: "run", FunctionID: "fn1", IsError: true, ErrReason: "missing"})
+	tr.Record(later, Event{Tenant: "a", ShardKind: "run", Key: "run"})
+	s := tr.Snapshot(later, TopKOptions{})
+	require.Equal(t, int64(14), s.TotalOps)
+	require.Len(t, s.TopTenantsByOps, 1)
+	require.Equal(t, s.TotalOps, s.TopTenantsByOps[0].EstOps)
+	require.Len(t, s.TopHotKeys, 1)
+	require.Equal(t, s.TotalOps, s.TopHotKeys[0].EstOps)
+	require.Len(t, s.TopFunctionsByOps, 2)
+	require.Equal(t, "fn2", s.TopFunctionsByOps[0].FunctionID)
+	require.Equal(t, int64(5), s.TopFunctionsByOps[1].EstOps)
+	require.Equal(t, "missing", s.TopFunctionsByOps[1].LastErrReason)
+	require.Len(t, s.TopAppsByOps, 1)
+	require.Equal(t, int64(12), s.TopAppsByOps[0].EstOps)
+	require.Equal(t, int64(80), s.TopAppsByOps[0].EstWriteBytes)
+	require.Equal(t, int64(84), s.TopAppsByOps[0].EstReadBytes)
+
+	other := NewTracker(TrackerOptions{Now: later})
+	other.Record(later, ev)
+	other.Record(later, Event{Tenant: "b", ShardKind: "run", FunctionID: "fn1", AppID: "app"})
+	other.Record(later, Event{Tenant: "a", ShardKind: "idem", FunctionID: "fn1", AppID: "app"})
+	snaps := []TopKSnapshot{s, other.Snapshot(later, TopKOptions{})}
+	opts := TopKOptions{Tenant: "a", ShardKind: "run", TopN: 1, FunctionID: "fn1", AppID: "unknown"}
+	for _, got := range []TopKSnapshot{tr.Snapshot(later, opts), MergeTopK(snaps, opts)} {
+		require.Len(t, got.TopFunctionsByOps, 1)
+		require.Equal(t, "fn1", got.TopFunctionsByOps[0].FunctionID)
+		require.Empty(t, got.TopAppsByOps)
+	}
+	opts.AppID = "app"
+	merged := MergeTopK(snaps, opts)
+	require.Equal(t, int64(6), merged.TopFunctionsByOps[0].EstOps)
+	require.Equal(t, int64(13), merged.TopAppsByOps[0].EstOps)
+	require.Equal(t, int64(15), merged.TopTenantsByOps[0].EstOps)
+	require.Equal(t, int64(17), merged.TotalOps)
+	opts.SummaryOnly = true
+	for _, got := range []TopKSnapshot{tr.Snapshot(later, opts), MergeTopK(snaps, opts)} {
+		require.Empty(t, got.TopFunctionsByOps)
+		require.Empty(t, got.TopAppsByOps)
+	}
 }

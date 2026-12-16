@@ -19,6 +19,9 @@ type TopKOptions struct {
 	// FilterScope at FilterLevel (ScopeLevelL1..ScopeLevelL4). Zero means all.
 	FilterScope *ScopePath
 	FilterLevel uint8
+	// IncludeLatency returns up to TopN scopes per level, starting at
+	// FilterLevel.  the oldest eligible work ranks first.
+	IncludeLatency bool
 }
 
 // BucketRankingEntry is one active queue bucket (pointer) in the live Top-K
@@ -175,6 +178,10 @@ type LittlesLawMetrics struct {
 // mirroring pkg/constraintapi/memory/topk.go conventions without importing it.
 type TopKSnapshot struct {
 	WindowSeconds float64
+	Latency       []ScopeLatency `json:"latency,omitempty"`
+	// LatencyPartial reports missing observations after eviction, a size
+	// limit or an incomplete response from a shard.
+	LatencyPartial bool `json:"latency_partial,omitempty"`
 
 	// Global rolling unique keys (HLL p=12 registers preserved for exact merge).
 	HLLRegs           [HLLRegisters]uint8

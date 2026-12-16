@@ -209,6 +209,7 @@ func (s *ssClientTraffic) add(clientID string, conf, prov, stale int64) {
 
 type littlesAccum struct {
 	scope            queue.ScopePath
+	latency          *queue.ScopeLatency
 	enqueues         int64
 	claims           int64
 	acks             int64
@@ -266,19 +267,20 @@ func (l *littlesLRU) reset() {
 }
 
 type telemetryHalfWindow struct {
-	hll      HLL
-	accounts ssTraffic[[16]byte]
-	envs     ssTraffic[envScopeKey]
-	funcs    ssTraffic[queue.ScopePath]
-	hotKeys  ssTraffic[queue.PointerKey]
-	clients  ssClientTraffic
-	sysLat   [16]int64
-	sojLat   [16]int64
-	execDur  [16]int64
-	envLL    map[envScopeKey]*littlesAccum
-	envLRU   littlesLRU
-	funcLL   map[queue.ScopePath]*littlesAccum
-	funcLRU  littlesLRU
+	hll            HLL
+	accounts       ssTraffic[[16]byte]
+	envs           ssTraffic[envScopeKey]
+	funcs          ssTraffic[queue.ScopePath]
+	hotKeys        ssTraffic[queue.PointerKey]
+	clients        ssClientTraffic
+	sysLat         [16]int64
+	sojLat         [16]int64
+	execDur        [16]int64
+	envLL          map[envScopeKey]*littlesAccum
+	envLRU         littlesLRU
+	funcLL         map[queue.ScopePath]*littlesAccum
+	funcLRU        littlesLRU
+	latencyEvicted bool
 }
 
 func newTelemetryHalfWindow() *telemetryHalfWindow {
@@ -302,6 +304,7 @@ func (w *telemetryHalfWindow) reset() {
 	w.envLRU.reset()
 	clear(w.funcLL)
 	w.funcLRU.reset()
+	w.latencyEvicted = false
 }
 
 func (w *telemetryHalfWindow) envAccum(sc queue.ScopePath) *littlesAccum {
@@ -329,15 +332,25 @@ func (w *telemetryHalfWindow) funcAccum(sc queue.ScopePath) *littlesAccum {
 		w.funcLRU.moveToFront(a)
 		return a
 	}
+	var a *littlesAccum
 	if len(w.funcLL) >= maxTelemetryScopes {
-		if victim := w.funcLRU.tail; victim != nil {
-			w.funcLRU.unlink(victim)
-			delete(w.funcLL, victim.scope)
-		} else {
+		a = w.funcLRU.tail
+		if a == nil {
 			return nil
 		}
+		w.funcLRU.unlink(a)
+		delete(w.funcLL, a.scope)
+		if a.latency != nil {
+			if a.claims > 0 || a.acks > 0 {
+				w.latencyEvicted = true
+			}
+			*a.latency = queue.ScopeLatency{}
+		}
+		*a = littlesAccum{latency: a.latency}
+	} else {
+		a = &littlesAccum{}
 	}
-	a := &littlesAccum{scope: sc}
+	a.scope = sc
 	w.funcLL[sc] = a
 	w.funcLRU.pushFront(a)
 	return a
@@ -647,6 +660,9 @@ func (tt *telemetryTracker) recordClaimLocked(ptr queue.PointerKey, sysLatMS, so
 		sojLatMS = 0
 	}
 	qWait := sysLatMS + sojLatMS
+	if qWait < 0 {
+		qWait = math.MaxInt64
+	}
 
 	w := tt.cur
 	w.accounts.add(ptr.Scope.L1, 0, 1, 0, 0, 0)
@@ -666,6 +682,10 @@ func (tt *telemetryTracker) recordClaimLocked(ptr queue.PointerKey, sysLatMS, so
 		a.sumSystemWaitMS += sysLatMS
 		a.sumSojournWaitMS += sojLatMS
 		a.sumQueueWaitMS += qWait
+		l := a.timings()
+		l.SystemWait.Observe(millisecondsToUS(sysLatMS))
+		l.SojournWait.Observe(millisecondsToUS(sojLatMS))
+		l.QueueWait.Observe(millisecondsToUS(qWait))
 	}
 }
 
@@ -686,6 +706,7 @@ func (tt *telemetryTracker) recordAckLocked(ptr queue.PointerKey, execDurMS int6
 	if a := w.funcAccum(ptr.Scope); a != nil {
 		a.acks++
 		a.sumExecTimeMS += execDurMS
+		a.timings().Execution.Observe(millisecondsToUS(execDurMS))
 	}
 }
 
@@ -1221,6 +1242,7 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 
 	var snap queue.TopKSnapshot
 	snap.WindowSeconds = winSec
+	var latencySamples []*queue.ScopeLatency
 
 	windows := []*telemetryHalfWindow{t.telemetry.cur}
 	if t.telemetry.hasPrev {
@@ -1375,12 +1397,22 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			m.SumQueueWaitMS += acc.sumQueueWaitMS
 			m.SumExecTimeMS += acc.sumExecTimeMS
 		}
+		if opts.IncludeLatency && w.latencyEvicted {
+			snap.LatencyPartial = true
+		}
 		for sc, acc := range w.funcLL {
 			if opts.FilterAccount != nil && sc.L1 != *opts.FilterAccount {
 				continue
 			}
 			if hasScopeFilter && !pointerMatchesScopePath(queue.PointerKey{Scope: sc}, *opts.FilterScope, opts.FilterLevel) {
 				continue
+			}
+			if opts.IncludeLatency && acc.latency != nil && (acc.claims > 0 || acc.acks > 0) {
+				// copy before releasing the lock.  a later claim can
+				// reuse this accumulator for a different function.
+				sample := *acc.latency
+				sample.Scope = sc
+				latencySamples = append(latencySamples, &sample)
 			}
 			m := fnLLMap[sc]
 			if m == nil {
@@ -1471,9 +1503,10 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 	//    BucketDepthBins, and Top-K bucket rankings (Depth, Cardinality,
 	//    Burndown) by locking one QueueStripe at a time (never nesting locks).
 	type liveL struct {
-		scope   queue.ScopePath
-		backlog int64
-		inProg  int64
+		scope    queue.ScopePath
+		backlog  int64
+		inProg   int64
+		oldestMS int64
 	}
 	envLive := make(map[envScopeKey]*liveL)
 	funcLive := make(map[queue.ScopePath]*liveL)
@@ -1564,6 +1597,9 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			}
 			fl.backlog += bl
 			fl.inProg += ip
+			if opts.IncludeLatency {
+				fl.oldestMS = max(fl.oldestMS, t.eligibleAgeLocked(ptr, ps, nowMS))
+			}
 		}
 		st.mu.Unlock()
 	}
@@ -1620,7 +1656,22 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 		m.BacklogSize += l.backlog
 		m.InProgCount += l.inProg
 	}
+	var rows latencyRows
+	if opts.IncludeLatency {
+		rows = make(latencyRows)
+		// this snapshot reads only resident pointers.  evicted heads
+		// can have older work in the cold index.
+		if t.HasEvictedReadyPointers() || t.unhydratedDeltaCount.Load() > 0 {
+			snap.LatencyPartial = true
+		}
+		for _, sample := range latencySamples {
+			rows.rollup(sample.Scope, sample, 0, opts)
+		}
+	}
 	for sc, l := range funcLive {
+		if opts.IncludeLatency && l.oldestMS > 0 {
+			rows.rollup(sc, nil, l.oldestMS, opts)
+		}
 		m := fnLLMap[sc]
 		if m == nil {
 			m = &queue.LittlesLawMetrics{Scope: sc}
@@ -1641,6 +1692,7 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 	snap.TopBucketsByBurndown = topByBurndown.finalize()
 	snap.EnvLittlesLaw = finalizeLittlesLaw(envLLMap, winSec)
 	snap.FunctionLittlesLaw = finalizeLittlesLaw(fnLLMap, winSec)
+	rows.finish(&snap, topN)
 
 	return snap
 }
@@ -1793,9 +1845,15 @@ func MergeTopKSnapshots(snaps ...queue.TopKSnapshot) queue.TopKSnapshot {
 	depthBuckets := make(map[queue.PointerKey]*queue.BucketRankingEntry)
 	cardBuckets := make(map[queue.PointerKey]*queue.BucketRankingEntry)
 	burndownBuckets := make(map[queue.PointerKey]*queue.BucketRankingEntry)
+	rows := make(latencyRows)
 
 	for i := range snaps {
 		s := &snaps[i]
+		out.LatencyPartial = out.LatencyPartial || s.LatencyPartial
+		for j := range s.Latency {
+			entry := &s.Latency[j]
+			rows.add(entry.Scope, entry.Level, entry, entry.OldestEligibleAgeMS)
+		}
 		if s.WindowSeconds > out.WindowSeconds {
 			out.WindowSeconds = s.WindowSeconds
 		}
@@ -1928,6 +1986,7 @@ func MergeTopKSnapshots(snaps ...queue.TopKSnapshot) queue.TopKSnapshot {
 	out.TopBucketsByBurndown = finalizeMergedBuckets(burndownBuckets, bucketBurndownBetter, true, telemetryTopKCap)
 	out.EnvLittlesLaw = finalizeLittlesLaw(envLLMap, out.WindowSeconds)
 	out.FunctionLittlesLaw = finalizeLittlesLaw(fnLLMap, out.WindowSeconds)
+	rows.finish(&out, maxTopN)
 	return out
 }
 

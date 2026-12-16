@@ -17,6 +17,8 @@ func TestRecordZeroAllocs(t *testing.T) {
 	events := make([]Event, 128)
 	for i := range events {
 		events[i] = Event{
+			FunctionID: fmt.Sprintf("fn-%03d", i),
+			AppID:      fmt.Sprintf("app-%03d", i),
 			Tenant:     fmt.Sprintf("tenant-%03d", i),
 			Namespace:  "ns",
 			Key:        fmt.Sprintf("key-%03d", i),
