@@ -129,6 +129,14 @@ func debugShardsCommand() *cli.Command {
 	}
 }
 
+func functionIDFlag() cli.Flag {
+	return &cli.StringFlag{Name: "function-id", Usage: "Show only this function in the function ranking. Tenant totals stay unchanged."}
+}
+
+func appIDFlag() cli.Flag {
+	return &cli.StringFlag{Name: "app-id", Usage: "Show only this app in the app ranking. Tenant totals stay unchanged."}
+}
+
 func debugTopKCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "topk",
@@ -153,6 +161,8 @@ func debugTopKCommand() *cli.Command {
 				Name:  "tenant",
 				Usage: "Filter results to a single tenant ID.",
 			},
+			functionIDFlag(),
+			appIDFlag(),
 			&cli.StringFlag{
 				Name:  "kind",
 				Usage: "Filter results to a single shard kind (run, idem, kv, or queue).",
@@ -202,13 +212,15 @@ func debugTenantCommand() *cli.Command {
 			&cli.IntFlag{
 				Name:  "top",
 				Value: topk.DefaultTopN,
-				Usage: "Maximum number of hot keys to return.",
+				Usage: "Maximum number of entries in each ranking.",
 			},
 			&cli.IntFlag{
 				Name:  "shard",
 				Value: -1,
 				Usage: "Query a single shard ID (-1 for all primary shards).",
 			},
+			functionIDFlag(),
+			appIDFlag(),
 			&cli.StringFlag{
 				Name:  "kind",
 				Usage: "Filter results to a single shard kind (run, idem, kv, or queue).",
@@ -228,8 +240,11 @@ func debugTenantCommand() *cli.Command {
 				return err
 			}
 			req := admin.TenantRequest{
-				FunctionID: topReq.FunctionID, AppID: topReq.AppID, IncludeLatency: topReq.IncludeLatency, WatchID: topReq.WatchID,
-				Tenant:     tenant,
+				FunctionID:     topReq.FunctionID,
+				AppID:          topReq.AppID,
+				IncludeLatency: topReq.IncludeLatency,
+				WatchID:        topReq.WatchID,
+				Tenant:         tenant,
 				TopN:       topReq.TopN,
 				ShardID:    topReq.ShardID,
 				Kind:       topReq.Kind,
@@ -268,9 +283,19 @@ func parseTopKRequestFlags(cmd *cli.Command) (admin.TopKRequest, error) {
 			return admin.TopKRequest{}, cli.Exit(fmt.Sprintf("invalid --kind %q (valid: run, idem, kv, queue)", kind), 2)
 		}
 	}
+	fnID := strings.TrimSpace(cmd.String("function-id"))
+	if fnID == "" {
+		fnID = strings.TrimSpace(cmd.String("function"))
+	}
+	appID := strings.TrimSpace(cmd.String("app-id"))
+	if appID == "" {
+		appID = strings.TrimSpace(cmd.String("app"))
+	}
 	return admin.TopKRequest{
-		FunctionID: strings.TrimSpace(cmd.String("function")), AppID: strings.TrimSpace(cmd.String("app")),
-		IncludeLatency: cmd.Bool("latency"), WatchID: strings.TrimSpace(cmd.String("watch-id")),
+		FunctionID:     fnID,
+		AppID:          appID,
+		IncludeLatency: cmd.Bool("latency"),
+		WatchID:        strings.TrimSpace(cmd.String("watch-id")),
 		TopN:       topN,
 		ShardID:    shard,
 		Tenant:     strings.TrimSpace(cmd.String("tenant")),

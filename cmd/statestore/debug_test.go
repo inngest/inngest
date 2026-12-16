@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/raft"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
@@ -19,6 +20,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 )
@@ -293,6 +295,25 @@ func TestStatusAndDebugCLICommands(t *testing.T) {
 	require.Equal(t, 1, topkRes.Nodes)
 	require.Equal(t, 1, topkRes.ShardsIncluded)
 	require.GreaterOrEqual(t, topkRes.Snapshot.TotalOps, int64(6))
+
+	client, err := cluster.NewClient(cluster.ClientConfig{Transport: s.ClientTransport(), Seeds: []string{addr}})
+	require.NoError(t, err)
+	defer client.Close()
+	ids := cluster.Attribution{AccountID: uuid.New(), FunctionID: uuid.New(), AppID: uuid.New()}
+	_, err = client.RecordExists(cluster.WithAttribution(t.Context(), ids), ulid.Make())
+	require.NoError(t, err)
+	out, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "topk", "--kind", "run",
+		"--function-id", ids.FunctionID.String(), "--app-id", uuid.NewString())
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Contains(t, out, ids.FunctionID.String())
+	require.NotContains(t, out, ids.AppID.String())
+	out, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "tenant", ids.AccountID.String(),
+		"--function-id", uuid.NewString(), "--app-id", ids.AppID.String())
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Contains(t, out, ids.AppID.String())
+	require.NotContains(t, out, ids.FunctionID.String())
 
 	_, code, err = runStatestoreCLI(t, "--node-addr", addr, "debug", "topk", "--kind", "bogus")
 	require.Error(t, err)
