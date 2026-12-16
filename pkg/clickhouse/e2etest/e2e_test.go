@@ -539,7 +539,8 @@ func TestClickHouseEndToEnd(t *testing.T) {
 		require.Equal(t, []string{"user-alpha", "org-1"}, gotSessIDs)
 		require.Equal(t, []string{evtAID.String()}, gotEventIDs)
 
-		// 2. open_runs FINAL (Run A has ended_at IS NOT NULL, Run B has ended_at IS NULL)
+		// 2. open_runs FINAL (ReplacingMergeTree(version, is_ended) automatically
+		// hides ended Run A and exposes only open Run B without needing a WHERE clause)
 		openRows, err := h.Read.Query(ctx, "SELECT run_id, status, ended_at FROM open_runs FINAL ORDER BY run_id")
 		require.NoError(t, err)
 		type openRunRow struct {
@@ -555,13 +556,10 @@ func TestClickHouseEndToEnd(t *testing.T) {
 		}
 		require.NoError(t, openRows.Err())
 		require.NoError(t, openRows.Close())
-		require.Len(t, openGot, 2, "open_runs FINAL should have Run A (ended) and Run B (open)")
-		require.Equal(t, runAID.String(), openGot[0].runID)
-		require.NotNil(t, openGot[0].endedAt, "Run A in open_runs FINAL must have ended_at IS NOT NULL")
-		require.Equal(t, "Completed", openGot[0].status)
-		require.Equal(t, runBID.String(), openGot[1].runID)
-		require.Nil(t, openGot[1].endedAt, "Run B in open_runs FINAL must have ended_at IS NULL")
-		require.Equal(t, "Running", openGot[1].status)
+		require.Len(t, openGot, 1, "open_runs FINAL should hide ended Run A via is_ended and return only open Run B")
+		require.Equal(t, runBID.String(), openGot[0].runID)
+		require.Nil(t, openGot[0].endedAt, "Run B in open_runs FINAL must have ended_at IS NULL")
+		require.Equal(t, "Running", openGot[0].status)
 
 		// 3. run_step_attempts (plain MergeTree: 2 executor.step attempts; pause_started excluded)
 		attRows, err := h.Read.Query(ctx, "SELECT id, attempt, status, ended_at FROM run_step_attempts ORDER BY attempt")
@@ -622,8 +620,8 @@ func TestClickHouseEndToEnd(t *testing.T) {
 		// grace window collapses them into 1 physical row with ended_at IS NOT NULL.
 		require.NoError(t, h.Write.Exec(ctx, "OPTIMIZE TABLE open_runs FINAL"))
 		var runAOpenPhysical uint64
-		require.NoError(t, h.Read.QueryRow(ctx, "SELECT count() FROM open_runs WHERE run_id = ? AND ended_at IS NOT NULL", runAID.String()).Scan(&runAOpenPhysical))
-		require.Equal(t, uint64(1), runAOpenPhysical, "Run A should collapse to 1 ended row in open_runs within its 1-day TTL grace window")
+		require.NoError(t, h.Read.QueryRow(ctx, "SELECT count() FROM open_runs WHERE run_id = ? AND is_ended = 1 AND ended_at IS NOT NULL", runAID.String()).Scan(&runAOpenPhysical))
+		require.Equal(t, uint64(1), runAOpenPhysical, "Run A should collapse to 1 ended tombstone row in open_runs within its 1-day TTL grace window")
 
 		// Next verify that once a collapsed finished row passes the 1-day conditional
 		// TTL (ended 48h ago), ClickHouse physically drops it on merge while keeping
