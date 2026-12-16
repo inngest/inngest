@@ -449,6 +449,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		t.backlogSize.Add(-1)
 	}
 	if !isFinalizeClaim && isSequential {
+		if !ps.sequential {
+			ps.resetProvisionalWindowLocked()
+		}
 		ps.sequential = true
 		ps.cancelClearedSeq = false
 	}
@@ -614,9 +617,12 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation) error {
 			st.mu.Lock()
 			if ps := st.ptrs[ptr]; ps != nil {
 				if !stillProvisional {
+					wasAwaiting := ps.awaitingConfirmLocked()
 					ps.decProvisionalLocked()
 					ps.onProvisionalConfirmedLocked()
-					if !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+					if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+						notifyExternal = true
+					} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
 						ps.readyEventSeq = t.readyGen.Add(1)
 						notifyExternal = true
 					}
@@ -736,7 +742,11 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	var notifyExternal bool
 	if ps := st.ptrs[ptr]; ps != nil {
 		wasProv := removed.Provisional
+		wasAwaiting := ps.awaitingConfirmLocked()
 		ps.releaseInProgLocked(removed)
+		if wasProv && m.IsScavenge {
+			ps.resetProvisionalWindowLocked()
+		}
 		if !m.IsScavenge {
 			ps.recordAckLocked(m.NowMS, m.NowMS-removed.ClaimedAtMS)
 		}
@@ -748,9 +758,13 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 			t.l0.ClearParked(ptr)
 			unparkCold = true
 		}
-		if wasProv && !ps.coldMetaLoaded && ps.provisionalCount == 0 {
-			ps.readyEventSeq = t.readyGen.Add(1)
-			notifyExternal = true
+		if wasProv {
+			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+				notifyExternal = true
+			} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
+				ps.readyEventSeq = t.readyGen.Add(1)
+				notifyExternal = true
+			}
 		}
 		t.updatePointerReadinessLocked(ps, &events)
 		if !deferPrune {
@@ -965,7 +979,11 @@ func (t *Table) reinsertFromInProgLocked(
 		return false, false, nil
 	}
 	t.releaseInProgCountsLocked(removed)
+	var prevProvLimit int64
+	var wasAwaitingOld bool
 	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+		prevProvLimit = psOld.provLimit
+		wasAwaitingOld = psOld.awaitingConfirmLocked()
 		psOld.releaseInProgLocked(removed)
 		if removed.Provisional {
 			// Returning any provisional lease without confirming (OpUnclaim,
@@ -990,12 +1008,19 @@ func (t *Table) reinsertFromInProgLocked(
 		t.trackerMu.Unlock()
 		toFinalize := t.runs.OnItemRemoved(removed.ItemIDHash)
 		_ = t.arena.Free(removed.ArenaHandle)
+		var notifyExternalOld bool
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+			if removed.Provisional {
+				notifyExternalOld = t.recordUnhydratedAwaitingTransitionLocked(psOld, wasAwaitingOld, &events)
+			}
 			t.updatePointerReadinessLocked(psOld, &events)
 			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
+		if notifyExternalOld {
+			t.notifyExternalReady()
+		}
 		if len(toFinalize) > 0 {
 			t.commitFinalizeSpecsLocked(lsn, nowMS, toFinalize)
 		}
@@ -1019,6 +1044,7 @@ func (t *Table) reinsertFromInProgLocked(
 				psOld.inProgCount++
 				if removed.Provisional {
 					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
+					psOld.provLimit = prevProvLimit
 				}
 			}
 			stOld.mu.Unlock()
@@ -1038,6 +1064,7 @@ func (t *Table) reinsertFromInProgLocked(
 				psOld.inProgCount++
 				if removed.Provisional {
 					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
+					psOld.provLimit = prevProvLimit
 				}
 			}
 			stOld.mu.Unlock()
@@ -1051,12 +1078,19 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 
 	if movePtr {
+		var notifyExternalOld bool
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+			if removed.Provisional {
+				notifyExternalOld = t.recordUnhydratedAwaitingTransitionLocked(psOld, wasAwaitingOld, &events)
+			}
 			t.updatePointerReadinessLocked(psOld, &events)
 			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
+		if notifyExternalOld {
+			t.notifyExternalReady()
+		}
 		events = events[:0]
 	}
 
@@ -1175,10 +1209,17 @@ func (t *Table) reinsertFromInProgLocked(
 		t.tombstones.reopen(nil, targetPtr.PointerHash(), supersedeTombstoneLSN)
 	}
 	newDepth := ps.backlog()
+	var notifyExternal bool
+	if !movePtr && toL0 && removed.Provisional {
+		notifyExternal = t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaitingOld, &events)
+	}
 	t.updatePointerReadinessLocked(ps, &events)
 	stDst.mu.Unlock()
 
 	t.bufferTelemetryLocked(targetPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
+	if notifyExternal {
+		t.notifyExternalReady()
+	}
 	return true, false, nil
 }

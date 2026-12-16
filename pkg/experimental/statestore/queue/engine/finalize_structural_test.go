@@ -33,6 +33,11 @@ func (c *getCountingColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint
 	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
 }
 
+func (c *getCountingColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	c.gets.Add(int64(len(itemKeys)))
+	return c.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
+}
+
 type structuralReplica struct {
 	tbl *Table
 	log *LocalLog

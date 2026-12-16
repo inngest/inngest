@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,32 +32,56 @@ type lockAssertingColdIndex struct {
 
 var _ ColdIndex = (*lockAssertingColdIndex)(nil)
 
+func tryLockOffCaller(tryLock func() bool, unlock func()) bool {
+	if tryLock() {
+		unlock()
+		return true
+	}
+	// Another goroutine (e.g., foreground Enqueue applying under cmu/st.mu
+	// while asyncSpillWorker executes ColdIndex I/O concurrently) may briefly
+	// hold the mutex. A real violation where the calling goroutine itself owns
+	// the mutex can never acquire it on retry.
+	deadline := time.Now().Add(50 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		runtime.Gosched()
+		if tryLock() {
+			unlock()
+			return true
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+	return false
+}
+
 func (l *lockAssertingColdIndex) checkLocks(op string) {
 	if !l.armed.Load() || l.tbl == nil {
 		return
 	}
 	l.calls.Add(1)
-	if !l.tbl.cmu.TryLock() {
+	if !tryLockOffCaller(l.tbl.cmu.TryLock, l.tbl.cmu.Unlock) {
 		l.mu.Lock()
 		l.errs = append(l.errs, fmt.Sprintf("%s called while Table.cmu is locked", op))
 		l.mu.Unlock()
-	} else {
-		l.tbl.cmu.Unlock()
 	}
 	for i := range l.tbl.stripes {
-		if !l.tbl.stripes[i].mu.TryLock() {
+		st := &l.tbl.stripes[i]
+		if !tryLockOffCaller(st.mu.TryLock, st.mu.Unlock) {
 			l.mu.Lock()
 			l.errs = append(l.errs, fmt.Sprintf("%s called while stripe[%d].mu is locked", op, i))
 			l.mu.Unlock()
 			break
 		}
-		l.tbl.stripes[i].mu.Unlock()
 	}
 }
 
 func (l *lockAssertingColdIndex) GetItem(k queue.ItemKey, maxValid uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
 	l.checkLocks("GetItem")
 	return l.ColdIndex.GetItem(k, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) GetItemsBatch(keys []queue.ItemKey, maxValid uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	l.checkLocks("GetItemsBatch")
+	return l.ColdIndex.GetItemsBatch(keys, maxValid, aborted)
 }
 
 func (l *lockAssertingColdIndex) ItemsByGroup(gid [16]byte, maxValid uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {

@@ -1,7 +1,7 @@
 package engine
 
 import (
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -201,11 +201,10 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 	r.nonEmpty.Store(true)
 }
 
-// Snapshot returns a deterministic, lossless copy of all entries currently in
-// the ring plus maxSeenSec for 0x13 checkpointing. Never reads a wall clock
-// and never mutates the ring so restored replicas preserve exact capacity and
-// bucket eviction behavior.
-func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
+// SnapshotUnsorted returns a lossless copy of all entries currently in the ring
+// plus maxSeenSec without sorting, so checkpoint capture can release Table.cmu
+// before running O(N log N) sorting via sortSeenRingEntries.
+func (r *seenRing) SnapshotUnsorted() ([]seenRingEntry, uint32) {
 	r.mu.Lock()
 	cutoff := r.maxSeenSec
 	if len(r.itemExp) == 0 {
@@ -217,9 +216,31 @@ func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 		out = append(out, seenRingEntry{ItemIDHash: id, ExpSec: exp})
 	}
 	r.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ItemIDHash.Less(out[j].ItemIDHash)
+	return out, cutoff
+}
+
+func sortSeenRingEntries(entries []seenRingEntry) {
+	if len(entries) <= 1 {
+		return
+	}
+	slices.SortFunc(entries, func(a, b seenRingEntry) int {
+		if a.ItemIDHash.Less(b.ItemIDHash) {
+			return -1
+		}
+		if b.ItemIDHash.Less(a.ItemIDHash) {
+			return 1
+		}
+		return 0
 	})
+}
+
+// Snapshot returns a deterministic, lossless copy of all entries currently in
+// the ring plus maxSeenSec for 0x13 checkpointing. Never reads a wall clock
+// and never mutates the ring so restored replicas preserve exact capacity and
+// bucket eviction behavior.
+func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
+	out, cutoff := r.SnapshotUnsorted()
+	sortSeenRingEntries(out)
 	return out, cutoff
 }
 

@@ -157,6 +157,12 @@ type TableOptions struct {
 	// finalizes moved per maintenance eviction/spill batch. Zero defaults to
 	// DefaultColdRunEvictBatchSize (256).
 	ColdRunEvictBatchSize int
+	// AsyncColdSpill controls whether opportunistic Enqueue / CommitLease cold
+	// spills (> K_hot) run on a per-Table background worker or synchronously
+	// inline via maybeSpillPointer. Defaults to AsyncColdSpillAuto (enabled on
+	// real clocks; synchronous under deterministic *sim.SimClock so SimFS.Crash
+	// simulations stay deterministic and never race leaked spill goroutines).
+	AsyncColdSpill AsyncColdSpillMode
 }
 
 type pointerState struct {
@@ -686,6 +692,7 @@ type Table struct {
 	cold        coldqueue.ColdQueueStore
 	coldIdx     ColdIndex
 	ownsColdIdx bool
+	asyncSpill  *asyncSpillWorker
 	observer    queue.ReadyObserver
 
 	overlayBudget             int64
@@ -890,6 +897,13 @@ type Table struct {
 	pendingCancels []stagedCancel
 	overlayTail    *overlayRec
 	overlayUsed    atomic.Int64
+
+	// Linearizability barrier for WakeGroup's zero-WAL fast path:
+	// pendingParkCount is > 0 while any ParkBucket / UnclaimAndPark(park) call
+	// is in flight, and maxStagedParkLSN tracks the highest staged/replicated
+	// LSN containing OpParkBucket (updated/clamped under qmu).
+	pendingParkCount atomic.Int64
+	maxStagedParkLSN atomic.Uint64
 
 	replDecode   []Mutation
 	applyDecode  []Mutation
@@ -1096,6 +1110,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		t.stripes[i].pendingEnqueues = make(map[queue.ItemKey]pendingEnqueue)
 		t.stripes[i].pendingClaims = make(map[queue.ItemKey]uint64)
 		t.stripes[i].pendingSeqClaim = make(map[queue.PointerKey]uint64)
+	}
+	if t.cold != nil && shouldStartAsyncSpill(o.AsyncColdSpill, o.Clock) {
+		t.asyncSpill = newAsyncSpillWorker(t, defaultAsyncSpillQueueCap)
 	}
 	return t, nil
 }
@@ -1756,6 +1773,7 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	}
 	ps.sequential = false
 	ps.cancelClearedSeq = false
+	ps.resetProvisionalWindowLocked()
 	if ps.evictPinCount != 0 {
 		return false
 	}
@@ -2448,6 +2466,15 @@ func (t *Table) raiseUnscrubbedDropLSN(lsn uint64) {
 	}
 }
 
+func (t *Table) raiseMaxStagedParkLSN(lsn uint64) {
+	for {
+		cur := t.maxStagedParkLSN.Load()
+		if lsn <= cur || t.maxStagedParkLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (t *Table) clearPendingAboveLSN(lsn uint64) {
 	for i := range t.stripes {
 		st := &t.stripes[i]
@@ -2495,6 +2522,39 @@ func (t *Table) notifyScopePriorityChanged(level uint8, scopeID [16]byte, ptr qu
 	if n, ok := t.observer.(readyPriorityNotifier); ok {
 		n.OnScopePriorityChanged(level, scopeID, ptr)
 	}
+}
+
+func (t *Table) recordUnhydratedAwaitingTransitionLocked(ps *pointerState, wasAwaiting bool, events *[]queue.ReadyEvent) bool {
+	if ps == nil || ps.coldMetaLoaded || ps.canBeReady() {
+		return false
+	}
+	nowAwaiting := ps.awaitingConfirmLocked()
+	if wasAwaiting == nowAwaiting {
+		return false
+	}
+	seq := t.readyGen.Add(1)
+	ps.readyEventSeq = seq
+	if !ps.parked && !t.scopeCtrl.IsPointerPaused(ps.ptr) {
+		if _, isEventObs := t.observer.(queue.ReadyEventObserver); isEventObs {
+			var leaseUntil int64
+			if nowAwaiting {
+				leaseUntil = ps.provisionalLeaseUntilMS
+			}
+			*events = append(*events, queue.ReadyEvent{
+				Kind:                    queue.ReadyEventReady,
+				Pointer:                 ps.ptr,
+				MinAtMS:                 math.MaxInt64,
+				Count:                   ps.backlog(),
+				Priority:                t.scopeCtrl.ResolvePriority(ps.ptr),
+				ProvisionalCount:        ps.provisionalCount,
+				AwaitingConfirm:         nowAwaiting,
+				ProvisionalLeaseUntilMS: leaseUntil,
+				IsDelta:                 true,
+				EventSeq:                seq,
+			})
+		}
+	}
+	return wasAwaiting && !nowAwaiting
 }
 
 func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.ReadyEvent) {
@@ -2614,6 +2674,9 @@ func (t *Table) Close() error {
 	if !t.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	if t.asyncSpill != nil {
+		t.asyncSpill.beginStop()
+	}
 	// Quiesce any in-flight drainCommittedLocked strictly OFF coldGateMu so an
 	// apply retry that needs coldGateMu to resume can observe closed and exit
 	// without deadlocking, while applyQuiesceWaiters blocks new drains.
@@ -2624,6 +2687,13 @@ func (t *Table) Close() error {
 		t.applyCond.Wait()
 	}
 	t.cmu.Unlock()
+
+	// Wait for the async cold spill worker to exit strictly OFF coldGateMu /
+	// cmu so an in-flight spill finishes cleanly before teardown closes cold
+	// index and off-heap arenas.
+	if t.asyncSpill != nil {
+		t.asyncSpill.waitStopped()
+	}
 
 	// Acquire coldGateMu -> cmu so any in-flight off-cmu spill/refill completes
 	// before teardown.

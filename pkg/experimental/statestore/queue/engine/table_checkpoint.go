@@ -305,7 +305,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	abortedEpochs := t.coldIdxRawAbortedState()
 
 	evRunSt := t.runs.evictedState()
-	seenEntries, seenMaxSec := t.seenRing.Snapshot()
+	seenEntries, seenMaxSec := t.seenRing.SnapshotUnsorted()
 	snap := ckptSnapshot{
 		NextLeaseToken:             t.nextLeaseToken.Load(),
 		LastAppliedNowMS:           t.lastAppliedNowMS.Load(),
@@ -329,8 +329,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		EvictedPendingFinCount:     t.evictedPendingFinCount.Load(),
 		EvictedRunDigest:           evRunSt.Digest,
 	}
-	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
-	snap.TrackedRuns = t.runs.Snapshot()
+	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.SnapshotUnsorted()
+	snap.TrackedRuns = t.runs.SnapshotUnsorted()
 	snap.PendingFinalizes = t.pendingFinalizes.Snapshot()
 
 	// Snapshot L0 (including inTransit L0 promotions) BEFORE scanning stripes
@@ -529,9 +529,13 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 
 	// All mutable DRAM state has been deep-copied into snap: release QueueCommit
-	// now so foreground commits proceed immediately during cold flush, encoding,
-	// and checkpoint disk sync.
+	// now so foreground commits proceed immediately during sorting, cold flush,
+	// encoding, and checkpoint disk sync.
 	t.cmu.Unlock()
+
+	sortSeenRingEntries(snap.SeenEntries)
+	sortScopeControlSnapshot(snap.ScopePriorities, snap.PausedScopes)
+	sortRunTrackerSnapshot(snap.TrackedRuns)
 
 	sim.BuggifyYield("queue.checkpoint.after_capture")
 
@@ -1025,6 +1029,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.overlayHead = nil
 	t.overlayTail = nil
 	t.pendingCancels = nil
+	t.maxStagedParkLSN.Store(0)
 	t.qmu.Unlock()
 	for r != nil {
 		next := r.next

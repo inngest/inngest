@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1613,23 +1615,7 @@ func (p *PebbleColdIndex) leaveReadIO() {
 	}
 }
 
-// GetItem looks up the newest valid entry for itemKey under (maxValidEpoch, aborted).
-func (p *PebbleColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
-	db, err := p.enterReadIO()
-	if err != nil {
-		return ColdIndexEntry{}, false, err
-	}
-	defer p.leaveReadIO()
-	if maxValidEpoch == 0 {
-		return ColdIndexEntry{}, false, nil
-	}
-
-	it, err := db.NewIter(&coldIdxIterOptions)
-	if err != nil {
-		return ColdIndexEntry{}, false, err
-	}
-	defer func() { _ = it.Close() }()
-
+func getItemWithIter(it *pebble.Iterator, itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
 	var seekKey [coldIdxItemKeyLen]byte
 	encodeColdIdxItemKey(&seekKey, itemKey, maxValidEpoch)
 	var maxDeletedMut uint64
@@ -1673,6 +1659,151 @@ func (p *PebbleColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, a
 		return ColdIndexEntry{}, false, err
 	}
 	return ColdIndexEntry{}, false, nil
+}
+
+// GetItem looks up the newest valid entry for itemKey under (maxValidEpoch, aborted).
+func (p *PebbleColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdIndexEntry{}, false, err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return ColdIndexEntry{}, false, nil
+	}
+
+	it, err := db.NewIter(&coldIdxIterOptions)
+	if err != nil {
+		return ColdIndexEntry{}, false, err
+	}
+	defer func() { _ = it.Close() }()
+
+	return getItemWithIter(it, itemKey, maxValidEpoch, aborted)
+}
+
+// GetItemsBatch resolves a batch of item keys at (maxValidEpoch, aborted)
+// using sorted key order and iterator reuse (with bounded parallel chunks for
+// large batches). Returns nil when len(itemKeys) == 0; otherwise returns a
+// slice aligned 1:1 with itemKeys.
+func (p *PebbleColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	n := len(itemKeys)
+	if n == 0 {
+		return nil, nil
+	}
+	if n == 1 {
+		ent, ok, err := p.GetItem(itemKeys[0], maxValidEpoch, aborted)
+		if err != nil {
+			return nil, err
+		}
+		return []ColdItemLookupResult{{Entry: ent, Found: ok}}, nil
+	}
+
+	db, err := p.enterReadIO()
+	if err != nil {
+		return nil, err
+	}
+	defer p.leaveReadIO()
+
+	results := make([]ColdItemLookupResult, n)
+	if maxValidEpoch == 0 {
+		return results, nil
+	}
+
+	type keyedIdx struct {
+		key     queue.ItemKey
+		origIdx int
+	}
+	order := make([]keyedIdx, n)
+	for i, k := range itemKeys {
+		order[i] = keyedIdx{key: k, origIdx: i}
+	}
+	slices.SortFunc(order, func(a, b keyedIdx) int {
+		if c := bytes.Compare(a.key[:], b.key[:]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.origIdx, b.origIdx)
+	})
+
+	scanChunk := func(chunk []keyedIdx) error {
+		it, itErr := db.NewIter(&coldIdxIterOptions)
+		if itErr != nil {
+			return itErr
+		}
+		defer func() { _ = it.Close() }()
+
+		for i, ki := range chunk {
+			if i > 0 && ki.key == chunk[i-1].key {
+				prev := results[chunk[i-1].origIdx]
+				if prev.Found {
+					results[ki.origIdx] = ColdItemLookupResult{
+						Entry: cloneColdIndexEntry(prev.Entry, true),
+						Found: true,
+					}
+				}
+				continue
+			}
+			ent, ok, gErr := getItemWithIter(it, ki.key, maxValidEpoch, aborted)
+			if gErr != nil {
+				return gErr
+			}
+			if ok {
+				results[ki.origIdx] = ColdItemLookupResult{
+					Entry: ent,
+					Found: true,
+				}
+			}
+		}
+		return nil
+	}
+
+	const parallelBatchThreshold = 32
+	if n < parallelBatchThreshold {
+		if err := scanChunk(order); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+
+	workers := min(4, n/16)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	// Ensure all parallel workers exit before defer p.leaveReadIO() runs even
+	// if the inline chunk panics and is recovered.
+	defer wg.Wait()
+	recordErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+
+	chunkSize := (n + workers - 1) / workers
+	for w := 1; w < workers; w++ {
+		start := w * chunkSize
+		if start >= n {
+			break
+		}
+		end := min(start+chunkSize, n)
+		chunk := order[start:end]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recordErr(scanChunk(chunk))
+		}()
+	}
+	recordErr(scanChunk(order[:min(chunkSize, n)]))
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
 }
 
 // ItemsByGroup scans the 'g' prefix for groupID and returns the newest valid

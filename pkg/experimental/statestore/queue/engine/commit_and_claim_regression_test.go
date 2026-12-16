@@ -979,6 +979,13 @@ func (c *transientGetItemColdIndex) GetItem(itemHash queue.ItemKey, maxValidEpoc
 	return c.ColdIndex.GetItem(itemHash, maxValidEpoch, abortedEpochs)
 }
 
+func (c *transientGetItemColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, abortedEpochs []EpochRange) ([]ColdItemLookupResult, error) {
+	if len(itemKeys) > 0 && c.failRemaining.Add(-1) >= 0 {
+		return nil, c.err
+	}
+	return c.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, abortedEpochs)
+}
+
 func TestTransientColdIdxReadInApplyRetriesWithoutFatalFence(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()

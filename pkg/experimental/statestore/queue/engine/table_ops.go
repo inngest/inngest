@@ -260,30 +260,21 @@ retry:
 		t.releaseOverlayRec(rec)
 		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 	}
+	// Skip pre-stage ColdIndex lookup on the Enqueue hot path: cold duplicates
+	// are rare (idempotency retries almost always hit hot HeadWindow, L0,
+	// inProg, or seenRing above), and applyEnqueueLocked authoritatively checks
+	// coldCache before mutating any state, rejecting true cold duplicates with
+	// ErrDuplicateItem + ExistingGroupID (paying only a no-op WAL record on
+	// that rare path). This halves Pebble lookups on every unique Enqueue when
+	// coldItemCount > 0 and keeps st.mu locked continuously into staging.
+	// Still fast-fail immediately (atomic load, zero Pebble I/O) if ColdIndex
+	// already latched a fatal storage error so we never append wasted WAL records.
 	if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
-		// never perform ColdIndex I/O with a stripe locked.
-		st.mu.Unlock()
-		ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
-		if coldErr != nil {
+		if err := t.lastColdIdxFatalError(); err != nil {
+			st.mu.Unlock()
 			rec.refs = 1
 			t.releaseOverlayRec(rec)
-			return queue.EnqueueResp{}, coldErr
-		}
-		if ok && bytes.Equal(ent.ItemID, req.ItemID) {
-			rec.refs = 1
-			t.releaseOverlayRec(rec)
-			return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, queue.ErrDuplicateItem
-		}
-		st.mu.Lock()
-		// Re-check hot pointer state after re-acquiring st.mu so a concurrent
-		// commit during the ColdIndex lookup still fast-fails with ExistingGroupID.
-		if ps, ok := st.ptrs[req.Pointer]; ok {
-			if existing, dup := ps.hw.GetByID(itemHash); dup && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
-				st.mu.Unlock()
-				rec.refs = 1
-				t.releaseOverlayRec(rec)
-				return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, queue.ErrDuplicateItem
-			}
+			return queue.EnqueueResp{}, err
 		}
 	}
 	if pe, dup := st.pendingEnqueues[itemHash]; dup {
@@ -310,11 +301,36 @@ retry:
 		st.mu.Unlock()
 		rec.refs = 1
 		t.releaseOverlayRec(rec)
+		// Preserve hot/cold tier transparency: a live cold duplicate (e.g. under
+		// a different non-canceled GroupID) takes precedence over ErrCanceled,
+		// matching hot HeadWindow / L0 / inProg checks above at zero cost on the
+		// non-canceled hot path.
+		if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
+			ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
+			if coldErr != nil {
+				return queue.EnqueueResp{}, coldErr
+			}
+			if ok && bytes.Equal(ent.ItemID, req.ItemID) {
+				return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, queue.ErrDuplicateItem
+			}
+		}
 		return queue.EnqueueResp{}, queue.ErrCanceled
 	}
 	// Fast-fail singleton lock conflict AFTER duplicate, seenRing, and tombstone
 	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
 	if req.HasSingletonKey {
+		checkColdDupOnSingletonConflict := func(conflictErr error) (queue.EnqueueResp, error) {
+			if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
+				ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
+				if coldErr != nil {
+					return queue.EnqueueResp{}, coldErr
+				}
+				if ok && bytes.Equal(ent.ItemID, req.ItemID) {
+					return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, queue.ErrDuplicateItem
+				}
+			}
+			return queue.EnqueueResp{ItemIDHash: itemHash}, conflictErr
+		}
 		lk := singletonLockKey{ScopeL4: req.Pointer.Scope.L4, KeyHash: req.SingletonKeyHash}
 		needColdCheck := false
 		if t.coldIdx == nil {
@@ -333,7 +349,7 @@ retry:
 					st.mu.Unlock()
 					rec.refs = 1
 					t.releaseOverlayRec(rec)
-					return queue.EnqueueResp{ItemIDHash: itemHash}, err
+					return checkColdDupOnSingletonConflict(err)
 				}
 				needColdCheck = true
 			} else if t.evictedRunCount.Load() > 0 || t.runOwnerSeq.Load() != seq1 {
@@ -345,7 +361,7 @@ retry:
 			if err := t.checkCanAcquireWithCold(lk, req.GroupID); err != nil {
 				rec.refs = 1
 				t.releaseOverlayRec(rec)
-				return queue.EnqueueResp{ItemIDHash: itemHash}, err
+				return checkColdDupOnSingletonConflict(err)
 			}
 			st.mu.Lock()
 			if pe, dup := st.pendingEnqueues[itemHash]; dup {
@@ -401,10 +417,11 @@ retry:
 	// already ran under st.mu inside applyEnqueueLocked).
 	t.telemetry.RecordEnqueue(nowMS, req.Pointer, keyHash, req.KeySample)
 
-	// Opportunistic cold spill if HeadWindow exceeded Priority Flood Guard / K_hot
-	// and persistedCommitLSN covers older items.
+	// Schedule deduplicated async cold spill if HeadWindow exceeded Priority
+	// Flood Guard / K_hot and persistedCommitLSN covers older items so
+	// foreground Enqueue never blocks on cold I/O or checkpoint coldGateMu.
 	if t.cold != nil {
-		t.maybeSpillPointer(req.Pointer)
+		t.scheduleAsyncSpill(req.Pointer)
 	}
 
 	return queue.EnqueueResp{LSN: s.LSN, ItemIDHash: itemHash}, nil
@@ -1606,7 +1623,7 @@ func (t *Table) CommitLease(ctx context.Context, req queue.CommitLeaseReq) ([]qu
 	for i := range req.Next {
 		resps[i] = queue.EnqueueResp{LSN: s.LSN, ItemIDHash: hashes[i]}
 		if t.cold != nil {
-			t.maybeSpillPointer(req.Next[i].Pointer)
+			t.scheduleAsyncSpill(req.Next[i].Pointer)
 		}
 	}
 	return resps, nil
@@ -1653,7 +1670,9 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 			NowMS:      nowMS,
 		})
 	}
-	if req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0 {
+	isParking := req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0
+	parkPending := false
+	if isParking {
 		wake := clampParkWakeAtMS(nowMS, req.ParkWakeAtMS, req.ParkTTLMS, t.maxParkTTLMS)
 		muts = append(muts, Mutation{
 			Op:       OpParkBucket,
@@ -1661,6 +1680,13 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 			WakeAtMS: wake,
 			NowMS:    nowMS,
 		})
+		t.pendingParkCount.Add(1)
+		parkPending = true
+		defer func() {
+			if parkPending {
+				t.pendingParkCount.Add(-1)
+			}
+		}()
 	}
 
 	rec, err := t.prepareOverlayRec(muts, true)
@@ -1668,6 +1694,10 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 		return err
 	}
 	s, err := t.stagePreparedBypassLocked(rec)
+	if parkPending {
+		parkPending = false
+		t.pendingParkCount.Add(-1)
+	}
 	if err != nil {
 		return err
 	}
@@ -1953,6 +1983,13 @@ func (t *Table) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
 	if queue.IsFinalizePointer(req.Pointer) {
 		return nil
 	}
+	t.pendingParkCount.Add(1)
+	parkPending := true
+	defer func() {
+		if parkPending {
+			t.pendingParkCount.Add(-1)
+		}
+	}()
 	nowMS := t.stampedNowMS()
 	wake := clampParkWakeAtMS(nowMS, req.WakeAtMS, req.TTLMS, t.maxParkTTLMS)
 	mut := Mutation{
@@ -1966,6 +2003,8 @@ func (t *Table) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
 		return err
 	}
 	s, err := t.stagePreparedBypassLocked(rec)
+	parkPending = false
+	t.pendingParkCount.Add(-1)
 	if err != nil {
 		return err
 	}
@@ -1990,6 +2029,35 @@ func (t *Table) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
 func (t *Table) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
+	}
+	if gate, ok := t.log.(runtimeWriteGate); ok {
+		if err := gate.checkPrimaryWrite(); err != nil {
+			return err
+		}
+	}
+	// Zero-WAL fast path: parked pointers are never cold-evicted, so DRAM
+	// (st.ptrs + l0) is authoritative once no park is in flight, every staged
+	// OpParkBucket has applied, and no RestoreFromCheckpoint is in progress
+	// (ptrOwnerSeq even and unchanged across the DRAM check). Load
+	// pendingParkCount before maxStagedParkLSN so a concurrent park that raises
+	// maxStagedParkLSN and decrements pendingParkCount cannot slip past both.
+	if ownerSeq := t.ptrOwnerSeq.Load(); ownerSeq&1 == 0 && t.pendingParkCount.Load() == 0 {
+		maxPark := t.maxStagedParkLSN.Load()
+		if t.AppliedLSN() >= maxPark {
+			parked := false
+			if req.Pointer != nil {
+				st := t.stripeOf(*req.Pointer)
+				st.mu.Lock()
+				ps := st.ptrs[*req.Pointer]
+				parked = ps != nil && ps.parked
+				st.mu.Unlock()
+			} else {
+				parked = t.l0.HasParkedByGroupScope(req.GroupScope)
+			}
+			if !parked && t.ptrOwnerSeq.Load() == ownerSeq {
+				return nil
+			}
+		}
 	}
 	mut := Mutation{
 		Op:         OpUnparkBucket,

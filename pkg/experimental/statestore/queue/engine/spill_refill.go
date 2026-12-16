@@ -335,13 +335,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 	tailMinID queue.ItemKey,
 	hasTailMinID bool,
 ) (int, error) {
-	if t.cold == nil || t.closed.Load() || persistedLSN == 0 {
-		return 0, nil
-	}
-	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
-		persistedLSN = cur
-	}
-	if persistedLSN == 0 {
+	if t.cold == nil || t.closed.Load() || persistedLSN == 0 || t.persistedCommitLSN.Load() == 0 {
 		return 0, nil
 	}
 	// finalize jobs F stay in the arena.  their bytes come from the F
@@ -374,6 +368,18 @@ func (t *Table) spillPointerUpToInternalLocked(
 	st.mu.Lock()
 	ps = st.ptrs[ptr]
 	if ps == nil || (!allowPinned && ps.evictPinCount > 0) {
+		st.mu.Unlock()
+		return 0, nil
+	}
+	// Sample persistedCommitLSN AFTER acquiring st.mu so an opportunistic
+	// spill racing with a concurrent Enqueue (which raises persistedCommitLSN
+	// before AdvanceCommit inserts into ps.hw under st.mu) never uses a stale
+	// LSN that skips the newly inserted tail item and spills an earlier head
+	// item instead.
+	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
+		persistedLSN = cur
+	}
+	if persistedLSN == 0 {
 		st.mu.Unlock()
 		return 0, nil
 	}

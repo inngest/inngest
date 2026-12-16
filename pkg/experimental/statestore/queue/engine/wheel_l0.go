@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -129,7 +130,8 @@ type l0Wheel struct {
 	count     int64
 
 	// Parked buckets indexed by PointerKey + expiry min-heap + L4 group scope.
-	parked parkedIndex
+	parked      parkedIndex
+	parkedCount atomic.Int64
 }
 
 func newL0Wheel(slotMaxBytes, maxParkTTLMS int64) *l0Wheel {
@@ -1022,6 +1024,7 @@ func (w *l0Wheel) Clear() []l0Entry {
 	clear(w.byPtrHead)
 	w.count = 0
 	w.parked.Clear()
+	w.parkedCount.Store(0)
 	return out
 }
 
@@ -1037,13 +1040,16 @@ func (w *l0Wheel) SetParked(ptr queue.PointerKey, wakeAtMS int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.parked.Set(ptr, wakeAtMS)
+	w.parkedCount.Store(w.parked.Len())
 }
 
 // ClearParked removes ptr from the parked wakeup index.
 func (w *l0Wheel) ClearParked(ptr queue.PointerKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.parked.Delete(ptr)
+	ok := w.parked.Delete(ptr)
+	w.parkedCount.Store(w.parked.Len())
+	return ok
 }
 
 // CollectExpiredParks returns all parked pointers whose WakeAtMS <= nowMS
@@ -1066,6 +1072,22 @@ func (w *l0Wheel) ParkedByGroupScope(groupScope [16]byte) []queue.PointerKey {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.parked.ByGroupScope(groupScope)
+}
+
+// HasAnyParked reports whether any pointer is currently parked.
+func (w *l0Wheel) HasAnyParked() bool {
+	return w.parkedCount.Load() > 0
+}
+
+// HasParkedByGroupScope reports whether any pointer whose Scope.L4 == groupScope
+// is currently parked, in O(1) time with zero allocations.
+func (w *l0Wheel) HasParkedByGroupScope(groupScope [16]byte) bool {
+	if w.parkedCount.Load() == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.parked.HasByGroupScope(groupScope)
 }
 
 // ParkedCount returns the number of currently parked pointers.

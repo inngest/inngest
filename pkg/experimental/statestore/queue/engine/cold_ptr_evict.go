@@ -984,15 +984,21 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	if meta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
 		ps.lastUnparkedAtMS = meta.LastUnparkedAtMS
 	}
+	prevSeq := ps.sequential
 	if meta.Sequential && metaSurvivingCold && !ps.cancelClearedSeq {
 		ps.sequential = true
 	} else if checkedSurviving && !metaSurvivingCold && ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0 {
 		ps.sequential = false
 	}
+	if ps.sequential != prevSeq {
+		ps.resetProvisionalWindowLocked()
+	}
 	ps.cancelClearedSeq = false
 	if meta.Parked && !ps.parked {
 		ps.parked = true
 		ps.wakeAtMS = meta.WakeAtMS
+		ps.resetProvisionalWindowLocked()
+		t.l0.SetParked(ptr, meta.WakeAtMS)
 	}
 	// Reconcile any retained evicted FIFO/wheel decrements atomically under
 	// st.mu (coldGateMu is already held) BEFORE publishing ps.coldMetaLoaded
@@ -1317,6 +1323,8 @@ func (t *Table) decEvictedWheelCountUnderColdGateLocked(ptr queue.PointerKey, de
 			if meta.Parked && !ps.parked {
 				ps.parked = true
 				ps.wakeAtMS = meta.WakeAtMS
+				ps.resetProvisionalWindowLocked()
+				t.l0.SetParked(ptr, meta.WakeAtMS)
 			}
 			ps.cancelClearedSeq = false
 			ps.coldMetaLoaded = true
@@ -1875,6 +1883,8 @@ func (t *Table) applyDroppedColdFIFOToOwnerUnderColdGateLocked(
 			if meta.Parked && !psCur.parked {
 				psCur.parked = true
 				psCur.wakeAtMS = meta.WakeAtMS
+				psCur.resetProvisionalWindowLocked()
+				t.l0.SetParked(ptr, meta.WakeAtMS)
 			}
 			psCur.cancelClearedSeq = false
 			psCur.coldMetaLoaded = true
@@ -2179,9 +2189,13 @@ func (t *Table) checkSeqCacheForNonSeqInsertLocked(ptr queue.PointerKey, ps *poi
 // maintain identical sequentiality after empty-drain or cross-tier cancels.
 // Caller locks st.mu.
 func applySeqModeOnInsertLocked(ps *pointerState, reqSequential bool, sv applyColdSeqView) {
+	prevSeq := ps.sequential
 	if reqSequential {
 		ps.sequential = true
 		ps.cancelClearedSeq = false
+		if !prevSeq {
+			ps.resetProvisionalWindowLocked()
+		}
 		return
 	}
 	deltaEmpty := ps.hw.Len() == 0 && ps.l0Count == 0 && ps.inProgCount == 0 && ps.inTransitCount == 0
@@ -2202,6 +2216,9 @@ func applySeqModeOnInsertLocked(ps *pointerState, reqSequential bool, sv applyCo
 				}
 			}
 		}
+		if ps.sequential != prevSeq {
+			ps.resetProvisionalWindowLocked()
+		}
 		return
 	}
 	if ps.sequential && deltaEmpty {
@@ -2210,11 +2227,104 @@ func applySeqModeOnInsertLocked(ps *pointerState, reqSequential bool, sv applyCo
 			ps.cancelClearedSeq = false
 		}
 	}
+	if ps.sequential != prevSeq {
+		ps.resetProvisionalWindowLocked()
+	}
+}
+
+type liveColdItemLookup struct {
+	entry ColdIndexEntry
+	ptr   queue.PointerKey
+	found bool
+}
+
+// lookupLiveColdItemsBatchErrAt resolves a batch of item keys at
+// (maxValid, aborted) via ColdIndex.GetItemsBatch and applies the exact same
+// error handling, retirement masking, pointer resolution, and tombstone
+// filtering as lookupLiveColdItemErrAt.
+// The caller must not own cmu, st.mu, or trackerMu.
+func (t *Table) lookupLiveColdItemsBatchErrAt(itemKeys []queue.ItemKey, maxValid uint64, aborted []EpochRange) ([]liveColdItemLookup, error) {
+	if len(itemKeys) == 0 {
+		return nil, nil
+	}
+	out := make([]liveColdItemLookup, len(itemKeys))
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+		return out, nil
+	}
+	raw, err := t.coldIdx.GetItemsBatch(itemKeys, maxValid, aborted)
+	if err != nil {
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return out, nil
+		}
+		if errors.Is(err, ErrColdIndexClosed) {
+			return nil, err
+		}
+		if isFatalColdStorageErr(err) {
+			t.recordColdIdxFatalErr(err)
+			return nil, err
+		}
+		if isCallerValidationColdIdxErr(err) {
+			return nil, err
+		}
+		t.recordColdIdxErr(err)
+		return nil, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+	}
+	type resolvedPtr struct {
+		ptr   queue.PointerKey
+		found bool
+	}
+	var ptrCache map[coldqueue.PointerHash]resolvedPtr
+	for i := range raw {
+		if !raw[i].Found {
+			continue
+		}
+		ent := raw[i].Entry
+		if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
+			continue
+		}
+		var (
+			ptr    queue.PointerKey
+			hasPtr bool
+			pErr   error
+		)
+		if ptrCache != nil {
+			if cached, ok := ptrCache[ent.PointerHash]; ok {
+				ptr, hasPtr = cached.ptr, cached.found
+			} else {
+				ptr, hasPtr, pErr = t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+				if pErr != nil {
+					return nil, pErr
+				}
+				ptrCache[ent.PointerHash] = resolvedPtr{ptr: ptr, found: hasPtr}
+			}
+		} else {
+			ptr, hasPtr, pErr = t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if len(raw) > 1 {
+				ptrCache = make(map[coldqueue.PointerHash]resolvedPtr, 4)
+				ptrCache[ent.PointerHash] = resolvedPtr{ptr: ptr, found: hasPtr}
+			}
+		}
+		if !hasPtr {
+			continue
+		}
+		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+			continue
+		}
+		out[i] = liveColdItemLookup{
+			entry: ent,
+			ptr:   ptr,
+			found: true,
+		}
+	}
+	return out, nil
 }
 
 // resolveApplyColdOffLock performs all ColdIndex lookups and OpClaim cold
-// payload hydrations for one overlay record strictly OFF cmu, st.mu, and
-// trackerMu.
+// payload hydrations for one overlay record (or coalesced batch window)
+// strictly OFF cmu, st.mu, and trackerMu.
 func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPayloads map[queue.ItemKey]struct{}, needPtrs []queue.PointerKey) (applyColdCache, error) {
 	maxValid, aborted := t.coldIdxReadState()
 	ownerSeq := t.ptrOwnerSeq.Load()
@@ -2240,11 +2350,12 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPayloads 
 		var odirectKeys []queue.ItemKey
 		var odirectReqs []coldqueue.ReadItemReq
 
-		for _, k := range needItems {
-			ent, ptr, ok, err := t.lookupLiveColdItemErrAt(k, maxValid, aborted)
-			if err != nil {
-				return applyColdCache{}, err
-			}
+		lookedUp, err := t.lookupLiveColdItemsBatchErrAt(needItems, maxValid, aborted)
+		if err != nil {
+			return applyColdCache{}, err
+		}
+		for i, k := range needItems {
+			ent, ptr, ok := lookedUp[i].entry, lookedUp[i].ptr, lookedUp[i].found
 			cache.items[k] = applyColdItemView{entry: ent, ptr: ptr, found: ok}
 			if !ok || len(needPayloads) == 0 {
 				continue

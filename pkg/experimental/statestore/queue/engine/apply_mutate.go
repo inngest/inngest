@@ -599,6 +599,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 
 			ps := t.getOrCreatePointerLocked(st, curPtr)
 			if inheritEvictedSeq {
+				if !ps.sequential {
+					ps.resetProvisionalWindowLocked()
+				}
 				ps.sequential = true
 				ps.cancelClearedSeq = false
 			}

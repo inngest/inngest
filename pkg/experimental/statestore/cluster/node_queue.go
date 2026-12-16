@@ -1421,7 +1421,11 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(stqueue.ErrInvalidArg)})
 			return msgID, b, out, encErr
 		}
-		ms, _, _, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), true)
+		// Use write=false so CheckPrimaryReadTerm returns the live non-zero
+		// termBefore for recheckRead below (catching Term 1->2->3 ABA across
+		// the zero-WAL WakeGroup fast path); Table.WakeGroup also enforces
+		// runtimeWriteGate.checkPrimaryWrite() before taking the fast path.
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1431,6 +1435,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.WakeGroup(ctx, req.Req)
 		})
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})

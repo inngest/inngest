@@ -292,6 +292,12 @@ func (p *parkedIndex) ByGroupScope(groupScope [16]byte) []queue.PointerKey {
 	return out
 }
 
+// HasByGroupScope reports whether any pointer with Scope.L4 == groupScope is
+// currently parked, in O(1) time with zero allocations.
+func (p *parkedIndex) HasByGroupScope(groupScope [16]byte) bool {
+	return len(p.byScopeL4[groupScope]) > 0
+}
+
 // Len returns the number of currently parked pointers.
 func (p *parkedIndex) Len() int64 {
 	return int64(len(p.byPtr))

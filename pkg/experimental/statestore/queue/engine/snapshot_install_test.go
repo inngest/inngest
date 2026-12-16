@@ -52,6 +52,7 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 			t.Fatalf("Enqueue %d: %v", i, err)
 		}
 	}
+	tbl.DrainAsyncSpills()
 	leader.clk.Advance(time.Second)
 	c0, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w0"})
 	if err != nil || len(c0.Items) != 1 || string(c0.Items[0].ItemID) != "r2-2-j0" {

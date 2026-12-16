@@ -327,6 +327,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			st.markColdDirtyLocked(ptrHash)
 		}
 		ps.stateRev++
+		ps.resetProvisionalWindowLocked()
 		if ps.inProgCount == 0 && ps.provisionalCount == 0 {
 			ps.sequential = false
 			if !ps.coldMetaLoaded {

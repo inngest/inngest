@@ -49,6 +49,13 @@ func (f *faultColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, ab
 	return f.MemColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
 }
 
+func (f *faultColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	if len(itemKeys) > 0 && f.failGetItem.Load() {
+		return nil, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
+}
+
 func (f *faultColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error {
 	if f.failPutBatch.Load() {
 		return errSimInjectedColdIdx
@@ -833,6 +840,7 @@ func TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint(t *testing.T) {
 			coldIDs[i] = id
 			coldHashes[i] = resp.ItemIDHash
 		}
+		tbl.DrainAsyncSpills()
 		if tbl.Stats().ColdItemCount != 3 {
 			t.Fatalf("expected 3 cold items, got %d", tbl.Stats().ColdItemCount)
 		}
@@ -947,6 +955,7 @@ func TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Enqueue fpb-fail: %v", err)
 		}
+		tbl.DrainAsyncSpills()
 
 		if !errors.Is(tbl.LastColdIdxError(), errSimInjectedColdIdx) {
 			t.Fatalf("LastColdIdxError=%v, want %v", tbl.LastColdIdxError(), errSimInjectedColdIdx)

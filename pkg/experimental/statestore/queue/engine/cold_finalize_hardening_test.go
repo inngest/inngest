@@ -1570,6 +1570,13 @@ func (w *faultAllMethodsColdIndex) GetItem(itemIDHash queue.ItemKey, maxValid ui
 	return w.ColdIndex.GetItem(itemIDHash, maxValid, aborted)
 }
 
+func (w *faultAllMethodsColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValid uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	if err := w.checkErr(); err != nil {
+		return nil, err
+	}
+	return w.ColdIndex.GetItemsBatch(itemKeys, maxValid, aborted)
+}
+
 func (w *faultAllMethodsColdIndex) GetPointerMeta(scopeL4 [16]byte, ptrHash coldqueue.PointerHash, maxValid uint64, aborted []EpochRange) (ColdPointerMeta, bool, error) {
 	if err := w.checkErr(); err != nil {
 		return ColdPointerMeta{}, false, err

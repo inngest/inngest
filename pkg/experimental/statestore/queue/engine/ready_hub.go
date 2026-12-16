@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"math/rand/v2"
 	"slices"
@@ -2652,6 +2653,12 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			return
 		}
 
+		if ev.IsDelta && ev.MinAtMS == math.MaxInt64 {
+			// Metadata-only unhydrated delta (e.g., awaitingConfirm transition
+			// on a pointer whose ready items live in evicted cold storage):
+			// never admit a phantom entry if it is not currently in ReadyHub.
+			return
+		}
 		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, true)
 		if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
 			h.wakeOneLocked()

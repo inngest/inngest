@@ -44,6 +44,7 @@ func TestFailedClaimAfterRefillPreservesCheckpointedJobsOnPowerLoss(t *testing.T
 			t.Fatalf("Enqueue %d: %v", i, err)
 		}
 	}
+	tbl.DrainAsyncSpills()
 	if tbl.Stats().ColdItemCount != 4 {
 		t.Fatalf("expected 4 cold items, got %d", tbl.Stats().ColdItemCount)
 	}
@@ -196,6 +197,7 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 			t.Fatalf("Enqueue w2-%d: %v", i, err)
 		}
 	}
+	tbl.DrainAsyncSpills()
 	if tbl.Stats().ColdItemCount != 4 {
 		t.Fatalf("expected 4 cold items in batch 2, got %d", tbl.Stats().ColdItemCount)
 	}

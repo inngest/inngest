@@ -674,6 +674,33 @@ func (m *MemColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, abor
 	return cloneColdIndexEntry(best, true), true, nil
 }
 
+// GetItemsBatch resolves a batch of item keys under (maxValidEpoch, aborted).
+// Returns nil when len(itemKeys) == 0; otherwise returns a slice aligned 1:1
+// with itemKeys.
+func (m *MemColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	if len(itemKeys) == 0 {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, ErrColdIndexClosed
+	}
+	results := make([]ColdItemLookupResult, len(itemKeys))
+	if maxValidEpoch == 0 {
+		return results, nil
+	}
+	for i, itemKey := range itemKeys {
+		if best, ok := resolveMemColdEntry(m.items[itemKey], maxValidEpoch, aborted); ok {
+			results[i] = ColdItemLookupResult{
+				Entry: cloneColdIndexEntry(best, true),
+				Found: true,
+			}
+		}
+	}
+	return results, nil
+}
+
 // ItemsByGroup returns the newest valid entry per distinct ItemIDHash in
 // groupID, sorted by ItemIDHash ascending with ItemID omitted.
 func (m *MemColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {

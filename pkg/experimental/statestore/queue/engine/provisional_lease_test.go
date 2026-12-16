@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -634,4 +635,321 @@ func TestProvisionalWindowAIMD_PipeliningAndResets(t *testing.T) {
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants: %v", err)
 	}
+}
+
+func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Scavenged canceled provisional lease (OpAckLease{IsScavenge: true})
+	//    must reset provLimit back to 1, and CancelPointer must reset provLimit.
+	t.Run("scavenged_canceled_provisional_and_cancel_pointer", func(t *testing.T) {
+		var hub *ReadyHub
+		tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+			hub = NewReadyHub(o.Clock, 0, 16)
+			o.Observer = hub
+			o.MaxKHot = 512
+		})
+		defer func() {
+			_ = tbl.Close()
+			hub.Close()
+		}()
+
+		ptr := makeScopedPtr(21, 22, 23, 24, 1, 91)
+		gid := makeGroupIDWithTS(clk.NowMS(), 91)
+		for i := range 20 {
+			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("scav-cancel-%d", i)),
+				GroupID: gid,
+				AtMS:    clk.NowMS(),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+
+		// Grow provLimit from 1 -> 5 via 4 clean confirms.
+		b1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(b1.Items) != 4 {
+			t.Fatalf("ClaimBatch b1: len=%d err=%v", len(b1.Items), err)
+		}
+		for _, it := range b1.Items {
+			if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, LeaseTTLMS: 30_000}); err != nil {
+				t.Fatalf("ConfirmLease: %v", err)
+			}
+		}
+
+		// Claim 2 provisional items (provisionalCount=2 < provLimit=5 -> not awaiting).
+		b2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 1_000, Provisional: true})
+		if err != nil || len(b2.Items) != 2 {
+			t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
+		}
+		if hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("expected bucket selectable with provisionalCount=2 < provLimit=5")
+		}
+
+		// Extend item[1] so only item[0] expires, then install an item tombstone
+		// covering item[0] (simulating a tombstoned in-flight lease so Scavenge
+		// emits OpAckLease{IsScavenge: true} for b2[0]).
+		if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken, NewLeaseTTLMS: 20_000}); err != nil {
+			t.Fatalf("ExtendLease b2[1]: %v", err)
+		}
+		if err := tbl.tombstones.AddItem(b2.Items[0].ItemIDHash, tbl.AppliedLSN()+1); err != nil {
+			t.Fatalf("tombstones.AddItem: %v", err)
+		}
+
+		// Advance past b2[0] expiry: Scavenge emits OpAckLease{IsScavenge: true} for canceled item.
+		clk.Advance(2 * time.Second)
+		scavResp, err := tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+		if err != nil {
+			t.Fatalf("Scavenge: %v", err)
+		}
+		if scavResp.DroppedCanceled != 1 {
+			t.Fatalf("Scavenge DroppedCanceled=%d, want 1", scavResp.DroppedCanceled)
+		}
+		// provLimit must snap back to 1; since b2[1] is still provisional (count=1 >= 1),
+		// ReadyHub must immediately defer the bucket.
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		var gotLimit int64
+		if ps != nil {
+			gotLimit = ps.provLimit
+		}
+		st.mu.Unlock()
+		if ps == nil {
+			t.Fatal("pointer state unexpectedly pruned")
+		}
+		if gotLimit != 1 {
+			t.Fatalf("scavenged canceled provisional ack must reset provLimit=1, got %d", gotLimit)
+		}
+		if !hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("bucket must defer after scavenged canceled provisional ack snapped provLimit=1 with remaining provisional lease")
+		}
+
+		// Confirm b2[1] (provLimit -> 2), then verify CancelPointer resets provLimit=1.
+		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken, LeaseTTLMS: 20_000}); err != nil {
+			t.Fatalf("ConfirmLease b2[1]: %v", err)
+		}
+		st.mu.Lock()
+		ps = st.ptrs[ptr]
+		gotLimit = 0
+		if ps != nil {
+			gotLimit = ps.provLimit
+		}
+		st.mu.Unlock()
+		if gotLimit != 2 {
+			t.Fatalf("expected provLimit=2 before CancelPointer, got %d", gotLimit)
+		}
+		if err := tbl.CancelPointer(ctx, ptr); err != nil {
+			t.Fatalf("CancelPointer: %v", err)
+		}
+		st.mu.Lock()
+		ps = st.ptrs[ptr]
+		gotLimit = 0
+		if ps != nil {
+			gotLimit = ps.provLimit
+		}
+		st.mu.Unlock()
+		if ps != nil && gotLimit != 1 {
+			t.Fatalf("CancelPointer must reset provLimit=1, got %d", gotLimit)
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+	})
+
+	// 2. Requeue with ReplacePayload failing ErrArenaFull must roll back provLimit.
+	t.Run("requeue_replace_payload_rollback_preserves_prov_limit", func(t *testing.T) {
+		var hub *ReadyHub
+		tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+			hub = NewReadyHub(o.Clock, 0, 16)
+			o.Observer = hub
+			o.ArenaMaxBytes = 256 << 10
+		})
+		defer func() {
+			_ = tbl.Close()
+			hub.Close()
+		}()
+
+		ptr := makeScopedPtr(21, 22, 23, 24, 1, 92)
+		gid := makeGroupIDWithTS(clk.NowMS(), 92)
+		for i := range 10 {
+			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("rb-%d", i)),
+				GroupID: gid,
+				AtMS:    clk.NowMS(),
+				Payload: []byte("small"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+
+		// Grow provLimit from 1 -> 5.
+		b1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(b1.Items) != 4 {
+			t.Fatalf("ClaimBatch b1: len=%d err=%v", len(b1.Items), err)
+		}
+		for _, it := range b1.Items {
+			if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, LeaseTTLMS: 30_000}); err != nil {
+				t.Fatalf("ConfirmLease: %v", err)
+			}
+		}
+
+		// Claim 2 provisional items (provisionalCount=2 < provLimit=5 -> selectable).
+		b2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(b2.Items) != 2 {
+			t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
+		}
+
+		// Attempt a Requeue with a payload larger than the entire 256 KiB arena -> ErrArenaFull.
+		huge := make([]byte, 512<<10)
+		rqErr := tbl.Requeue(ctx, queue.RequeueReq{
+			ItemIDHash:     b2.Items[0].ItemIDHash,
+			LeaseToken:     b2.Items[0].LeaseToken,
+			NewAtMS:        clk.NowMS(),
+			ReplacePayload: true,
+			Payload:        huge,
+		})
+		if rqErr == nil {
+			t.Fatal("expected Requeue with oversized payload to fail")
+		}
+
+		// provLimit must be restored to 5 and ReadyHub must remain un-deferred!
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		gotLimit := st.ptrs[ptr].provLimit
+		gotProv := st.ptrs[ptr].provisionalCount
+		st.mu.Unlock()
+		if gotLimit != 5 || gotProv != 2 {
+			t.Fatalf("after failed Requeue rollback: provLimit=%d provisionalCount=%d, want 5, 2", gotLimit, gotProv)
+		}
+		if hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("failed Requeue rollback must not desync ReadyHub into awaitingConfirm")
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+	})
+
+	// 3. Unhydrated cold-evicted delta transitions (!coldMetaLoaded && !canBeReady):
+	//    - AckLease dropping provisionalCount below provLimit (still > 0) un-defers ReadyHub + wakes external ready
+	//    - OpUnclaim/Requeue to L0 snapping provLimit=1 while provisionalCount >= 1 defers existing ReadyHub entry
+	//    - Metadata-only delta does NOT admit a phantom entry when pointer is absent from ReadyHub
+	t.Run("unhydrated_delta_awaiting_transitions", func(t *testing.T) {
+		var hub *ReadyHub
+		tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+			hub = NewReadyHub(o.Clock, 0, 16)
+			o.Observer = hub
+			o.MaxKHot = 512
+		})
+		defer func() {
+			_ = tbl.Close()
+			hub.Close()
+		}()
+
+		ptr := makeScopedPtr(21, 22, 23, 24, 1, 93)
+		gid := makeGroupIDWithTS(clk.NowMS(), 93)
+		for i := range 6 {
+			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("uh-%d", i)),
+				GroupID: gid,
+				AtMS:    clk.NowMS(),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+
+		// Grow provLimit from 1 -> 3 via 2 confirms, then claim all remaining 4 items provisionally
+		// so hot backlog becomes 0 (canBeReady == false) while provisionalCount == 4 >= provLimit (3).
+		b1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(b1.Items) != 2 {
+			t.Fatalf("ClaimBatch b1: len=%d err=%v", len(b1.Items), err)
+		}
+		for _, it := range b1.Items {
+			if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken, LeaseTTLMS: 30_000}); err != nil {
+				t.Fatalf("ConfirmLease: %v", err)
+			}
+		}
+		b2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+		if err != nil || len(b2.Items) != 4 {
+			t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
+		}
+
+		// Simulate unhydrated cold-evicted delta: coldMetaLoaded=false, hot empty,
+		// and ReadyHub holding the evicted cold base entry as deferred.
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		ps.coldMetaLoaded = false
+		st.mu.Unlock()
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:                    queue.ReadyEventReady,
+			Pointer:                 ptr,
+			MinAtMS:                 clk.NowMS(),
+			Count:                   100,
+			Priority:                queue.DefaultScopePriority,
+			ProvisionalCount:        4,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: clk.NowMS() + 5_000,
+			EventSeq:                tbl.readyGen.Add(1),
+		})
+		if !hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("precondition: ReadyHub entry should be deferred")
+		}
+
+		// Ack 2 provisional items -> provisionalCount drops 4 -> 2 (< provLimit 3) while still > 0!
+		// Must un-defer the ReadyHub entry immediately and bump externalGen.
+		extBefore := hub.ExternalGen()
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: b2.Items[0].ItemIDHash, LeaseToken: b2.Items[0].LeaseToken}); err != nil {
+			t.Fatalf("AckLease b2[0]: %v", err)
+		}
+		if !hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("with provisionalCount=3 >= provLimit=3, must still be deferred")
+		}
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken}); err != nil {
+			t.Fatalf("AckLease b2[1]: %v", err)
+		}
+		if hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("unhydrated delta AckLease dropping provisionalCount(2) < provLimit(3) must immediately un-defer ReadyHub")
+		}
+		if hub.ExternalGen() == extBefore {
+			t.Fatal("unhydrated delta awaitingConfirm true->false must call NotifyExternalReady")
+		}
+
+		// Now Requeue b2[2] to L0 (far future, so hot stays empty / canBeReady == false):
+		// provLimit snaps 3 -> 1 while b2[3] is still provisional (count=1 >= 1) -> must defer ReadyHub!
+		if err := tbl.Requeue(ctx, queue.RequeueReq{
+			ItemIDHash: b2.Items[2].ItemIDHash,
+			LeaseToken: b2.Items[2].LeaseToken,
+			NewAtMS:    clk.NowMS() + L0ImmediateHorizonMS + 60_000,
+		}); err != nil {
+			t.Fatalf("Requeue b2[2] to L0: %v", err)
+		}
+		if !hub.IsAwaitingConfirm(ptr) {
+			t.Fatal("unhydrated delta Requeue-to-L0 snapping provLimit=1 with remaining provisional lease must defer ReadyHub")
+		}
+
+		// Verify metadata-only delta never admits a phantom entry if pointer is absent from ReadyHub.
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr, EventSeq: tbl.readyGen.Add(1)})
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:                    queue.ReadyEventReady,
+			Pointer:                 ptr,
+			MinAtMS:                 math.MaxInt64,
+			Count:                   0,
+			Priority:                queue.DefaultScopePriority,
+			ProvisionalCount:        1,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: clk.NowMS() + 5_000,
+			IsDelta:                 true,
+			EventSeq:                tbl.readyGen.Add(1),
+		})
+		if hub.Len() != 0 {
+			t.Fatalf("metadata-only IsDelta with MinAtMS=MaxInt64 must not admit phantom entry, got hub.Len()=%d", hub.Len())
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+	})
 }

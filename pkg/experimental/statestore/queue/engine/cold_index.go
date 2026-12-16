@@ -72,6 +72,13 @@ type ColdIndexEntry struct {
 	deleted     bool // MVCC-epoch delete marker (coldIdxFlagDeleted); never returned to callers
 }
 
+// ColdItemLookupResult holds the outcome of looking up one ItemKey in
+// ColdIndex.GetItemsBatch.
+type ColdItemLookupResult struct {
+	Entry ColdIndexEntry
+	Found bool
+}
+
 // ColdIndexDeleteKey identifies the item and group index records to purge for
 // an item when deleting entries up to a maximum spill epoch. When MaxMutLSN > 0,
 // only records whose MutLSN <= MaxMutLSN are deleted so a deferred stale-copy
@@ -783,6 +790,13 @@ type ColdIndex interface {
 	// IsValidColdIdxEpoch(entry.SpillEpoch, maxValidEpoch, aborted).
 	// Callers always pass an explicit maxValidEpoch (0 means no valid epochs).
 	GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error)
+
+	// GetItemsBatch resolves a batch of item keys at (maxValidEpoch, aborted)
+	// using sorted key order and iterator reuse (with bounded parallel chunks
+	// for large batches). Returns nil when len(itemKeys) == 0; otherwise
+	// returns a slice aligned 1:1 with itemKeys (missing or deleted keys have
+	// Found == false).
+	GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error)
 
 	// ItemsByGroup returns the newest valid entry per ItemIDHash in groupID,
 	// deduplicated by ItemIDHash and ordered by ItemIDHash ascending.

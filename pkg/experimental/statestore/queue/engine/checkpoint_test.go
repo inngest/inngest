@@ -660,6 +660,7 @@ func TestConcurrentCancelAfterCheckpointCutDoesNotCorruptCheckpoint(t *testing.T
 		if cutLSN != 5 {
 			t.Fatalf("expected persistedCommitLSN=5, got %d", cutLSN)
 		}
+		tbl.DrainAsyncSpills()
 		if tbl.Stats().ColdItemCount < 4 {
 			t.Fatalf("expected >=4 cold items before checkpoint, got %d", tbl.Stats().ColdItemCount)
 		}

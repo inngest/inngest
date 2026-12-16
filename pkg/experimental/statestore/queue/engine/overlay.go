@@ -145,6 +145,7 @@ type overlayRec struct {
 	reservedArenaBytes atomic.Int64
 	refs               int32
 	hasCaller          bool
+	hasPark            bool
 	outcome            atomic.Pointer[applyOutcome]
 	retryErr           atomic.Pointer[error]
 	resumeIdx          int
@@ -247,8 +248,12 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 		return nil, queue.ErrInvalidArg
 	}
 	wireLen := 0
+	hasPark := false
 	for i := range muts {
 		wireLen += mutationWireLen(&muts[i])
+		if muts[i].Op == OpParkBucket {
+			hasPark = true
+		}
 	}
 	if wireLen > overlayMaxPayload {
 		return nil, queue.ErrInvalidArg
@@ -269,6 +274,7 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 	r.payload = p
 	r.cost = cost
 	r.hasCaller = callerRef
+	r.hasPark = hasPark
 	r.reservedArenaBytes.Store(0)
 	r.outcome.Store(nil)
 	r.resumeIdx = 0
@@ -358,6 +364,9 @@ func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool) (
 		return Staged{}, err
 	}
 	r.lsn = s.LSN
+	if r.hasPark {
+		t.raiseMaxStagedParkLSN(s.LSN)
+	}
 	t.enqueueOverlayLocked(r)
 	return s, nil
 }
@@ -456,6 +465,9 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	t.enqueueOverlayLocked(r)
 	for i := range muts {
 		t.rememberCancelLocked(lsn, &muts[i])
+		if muts[i].Op == OpParkBucket {
+			t.raiseMaxStagedParkLSN(lsn)
+		}
 	}
 	t.qmu.Unlock()
 	return nil
@@ -800,6 +812,12 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 			break
 		}
 	}
+	for {
+		mp := t.maxStagedParkLSN.Load()
+		if mp <= lsn || t.maxStagedParkLSN.CompareAndSwap(mp, lsn) {
+			break
+		}
+	}
 	t.qmu.Unlock()
 
 	// Release dropped uncommitted records and clear any pending claim reservations
@@ -841,6 +859,67 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 	return err
 }
 
+const maxApplyColdBatchRecords = 64
+
+type applyBatchRec struct {
+	rec      *overlayRec
+	mutStart int
+	mutEnd   int
+}
+
+type applyBatchScratch struct {
+	recs         []applyBatchRec
+	muts         []Mutation
+	needItems    []queue.ItemKey
+	seenItems    map[queue.ItemKey]struct{}
+	needPayloads map[queue.ItemKey]struct{}
+}
+
+func (s *applyBatchScratch) reset() {
+	clear(s.recs)
+	s.recs = s.recs[:0]
+	clear(s.muts)
+	s.muts = s.muts[:0]
+	s.needItems = s.needItems[:0]
+	clear(s.seenItems)
+	clear(s.needPayloads)
+}
+
+var applyBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &applyBatchScratch{
+			recs:         make([]applyBatchRec, 0, maxApplyColdBatchRecords),
+			muts:         make([]Mutation, 0, maxApplyColdBatchRecords),
+			needItems:    make([]queue.ItemKey, 0, maxApplyColdBatchRecords),
+			seenItems:    make(map[queue.ItemKey]struct{}, maxApplyColdBatchRecords),
+			needPayloads: make(map[queue.ItemKey]struct{}, 8),
+		}
+	},
+}
+
+func getApplyBatchScratch() *applyBatchScratch {
+	s := applyBatchScratchPool.Get().(*applyBatchScratch)
+	s.reset()
+	return s
+}
+
+func putApplyBatchScratch(s *applyBatchScratch) {
+	s.reset()
+	if cap(s.muts) > 4096 || cap(s.needItems) > 4096 {
+		return
+	}
+	applyBatchScratchPool.Put(s)
+}
+
+func isBatchCoalesceSafeOp(op Op) bool {
+	switch op {
+	case OpEnqueue, OpSetScopePriority, OpClaim, OpExtendLease, OpAckLease:
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode) (bool, error) {
 	for t.applyDraining || t.applyQuiesceWaiters > 0 {
 		if t.closed.Load() {
@@ -852,7 +931,11 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 		return false, queue.ErrClosed
 	}
 	t.applyDraining = true
+	var batchScratch *applyBatchScratch
 	defer func() {
+		if batchScratch != nil {
+			putApplyBatchScratch(batchScratch)
+		}
 		t.applyForceArena = false
 		t.applyDraining = false
 		t.applyCond.Broadcast()
@@ -892,6 +975,226 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 		}
 
 		for r := first; r != nil; {
+			// When cold items exist and multiple committed records are queued,
+			// coalesce cold lookups across a contiguous batch window of
+			// hot-path records into a single cmu unlock + resolveApplyColdOffLock
+			// call (backed by ColdIndex.GetItemsBatch). Any concurrent spill,
+			// ownership change, quiesce, or stale cache cleanly falls back to
+			// the single-record resolve+retry path starting at the exact
+			// affected record.
+			if mode != applyForceOne &&
+				r.next != nil &&
+				t.coldIdx != nil &&
+				t.coldItemCount.Load() > 0 &&
+				t.applyQuiesceWaiters == 0 {
+				runOwnerSeqBefore := t.runOwnerSeq.Load()
+				if runOwnerSeqBefore&1 == 0 {
+					if batchScratch == nil {
+						batchScratch = getApplyBatchScratch()
+					} else {
+						batchScratch.reset()
+					}
+					spillSeqBefore := t.coldSpillSeq.Load()
+					ownerSeqBefore := t.ptrOwnerSeq.Load()
+					hasEvictedRuns := t.evictedRunCount.Load() > 0
+					recordsWithNeeds := 0
+					for cur := r; cur != nil && len(batchScratch.recs) < maxApplyColdBatchRecords; cur = cur.next {
+						if cur.resumeIdx > 0 {
+							break
+						}
+						mutStart := len(batchScratch.muts)
+						decoded, decErr := DecodeMutations(batchScratch.muts, cur.payload)
+						if decErr != nil {
+							break
+						}
+						batchScratch.muts = decoded
+						curMuts := batchScratch.muts[mutStart:]
+						safe := true
+						for i := range curMuts {
+							m := &curMuts[i]
+							if !isBatchCoalesceSafeOp(m.Op) || t.isWideColdCancelMutation(m) {
+								safe = false
+								break
+							}
+							// When evicted runs exist, OpExtendLease / OpAckLease inspect
+							// t.inProg.Get(ItemIDHash) during collectApplyColdRunNeedsLocked.
+							// If an earlier record in this window (e.g. provisional OpClaim)
+							// will insert ItemIDHash into t.inProg, inspecting before apply
+							// would miss the evicted run and cause split-brain hydration.
+							if hasEvictedRuns && (m.Op == OpExtendLease || m.Op == OpAckLease) {
+								if _, inProg := t.inProg.Get(m.ItemIDHash); !inProg {
+									safe = false
+									break
+								}
+							}
+						}
+						if !safe {
+							clear(batchScratch.muts[mutStart:])
+							batchScratch.muts = batchScratch.muts[:mutStart]
+							break
+						}
+						if len(curMuts) > 0 {
+							runNeeds := t.collectApplyColdRunNeedsLocked(curMuts)
+							if !runNeeds.isEmpty() {
+								clear(batchScratch.muts[mutStart:])
+								batchScratch.muts = batchScratch.muts[:mutStart]
+								break
+							}
+							needItems, needPayloads, needPtrs := t.collectApplyColdNeedsLocked(curMuts)
+							if len(needPtrs) > 0 {
+								clear(batchScratch.muts[mutStart:])
+								batchScratch.muts = batchScratch.muts[:mutStart]
+								break
+							}
+							if len(needItems) > 0 {
+								recordsWithNeeds++
+								for _, k := range needItems {
+									if _, dup := batchScratch.seenItems[k]; !dup {
+										batchScratch.seenItems[k] = struct{}{}
+										batchScratch.needItems = append(batchScratch.needItems, k)
+									}
+								}
+								for k := range needPayloads {
+									batchScratch.needPayloads[k] = struct{}{}
+								}
+							}
+						}
+						batchScratch.recs = append(batchScratch.recs, applyBatchRec{
+							rec:      cur,
+							mutStart: mutStart,
+							mutEnd:   len(batchScratch.muts),
+						})
+					}
+
+					if len(batchScratch.recs) >= 2 && recordsWithNeeds >= 2 {
+						var needPayloadsArg map[queue.ItemKey]struct{}
+						if len(batchScratch.needPayloads) > 0 {
+							needPayloadsArg = batchScratch.needPayloads
+						}
+						t.cmu.Unlock()
+						resolved, rErr := t.resolveApplyColdOffLock(batchScratch.needItems, needPayloadsArg, nil)
+						t.cmu.Lock()
+						if t.closed.Load() {
+							batchScratch.reset()
+							reattach(r)
+							return appliedAny, queue.ErrClosed
+						}
+						if t.applyQuiesceWaiters > 0 {
+							batchScratch.reset()
+							reattach(r)
+							return appliedAny, errApplyQuiesced
+						}
+						batchValid := false
+						if rErr == nil {
+							curMax, curAborted := t.coldIdxReadState()
+							if curMax == resolved.maxValid &&
+								epochRangesEqual(curAborted, resolved.aborted) &&
+								resolved.ownerSeq == ownerSeqBefore &&
+								resolved.runOwnerSeq == runOwnerSeqBefore &&
+								resolved.spillSeq == spillSeqBefore &&
+								t.ptrOwnerSeq.Load() == ownerSeqBefore &&
+								t.runOwnerSeq.Load() == runOwnerSeqBefore &&
+								t.coldSpillSeq.Load() == spillSeqBefore {
+								batchValid = true
+							}
+						}
+						if batchValid {
+							batchCache := resolved
+							fellBack := false
+							for i := range batchScratch.recs {
+								br := batchScratch.recs[i]
+								rec := br.rec
+								recNext := rec.next
+								if i > 0 {
+									if t.closed.Load() {
+										batchScratch.reset()
+										reattach(rec)
+										return appliedAny, queue.ErrClosed
+									}
+									curMax, curAborted := t.coldIdxReadState()
+									if curMax != batchCache.maxValid ||
+										!epochRangesEqual(curAborted, batchCache.aborted) ||
+										t.coldSpillSeq.Load() != batchCache.spillSeq ||
+										t.ptrOwnerSeq.Load() != batchCache.ownerSeq ||
+										t.runOwnerSeq.Load() != batchCache.runOwnerSeq {
+										r = rec
+										fellBack = true
+										break
+									}
+								}
+								rec.next = nil
+								recMuts := batchScratch.muts[br.mutStart:br.mutEnd]
+								t.applyForceArena = mode == applyForceAll || mode == applyForceOne || rec.lsn <= t.arenaShrinkBarrierLSN.Load()
+								out := rec.partialOut
+								if out != nil {
+									out.err = nil
+								}
+								out, nextIdx, applyErr := t.applyRecordLockedFrom(rec.lsn, recMuts, 0, out, rec.hasCaller, rec, &batchCache)
+								t.applyForceArena = false
+								if errors.Is(applyErr, errApplyColdCacheStale) {
+									if nextIdx > 0 {
+										rec.resumeIdx = nextIdx
+										if out != nil {
+											out.err = nil
+										}
+										rec.partialOut = out
+										t.setPartialApplyLSNLocked(rec.lsn)
+									}
+									rec.next = recNext
+									r = rec
+									fellBack = true
+									break
+								}
+								if applyErr != nil {
+									rec.resumeIdx = nextIdx
+									if nextIdx > 0 {
+										if out != nil {
+											out.err = nil
+										}
+										rec.partialOut = out
+										t.setPartialApplyLSNLocked(rec.lsn)
+									}
+									errCopy := applyErr
+									if rec.hasCaller {
+										rec.retryErr.Store(&errCopy)
+									}
+									t.lastApplyErr.Store(&errCopy)
+									rec.next = recNext
+									batchScratch.reset()
+									reattach(rec)
+									return appliedAny, applyErr
+								}
+								rec.resumeIdx = 0
+								rec.partialOut = nil
+								t.setPartialApplyLSNLocked(0)
+								t.lastApplyErr.Store(nil)
+								if rec.hasCaller {
+									if out == nil {
+										out = &applyOutcome{}
+									}
+									rec.outcome.Store(out)
+								}
+								if rec.lsn > t.appliedLSN.Load() {
+									t.appliedLSN.Store(rec.lsn)
+								}
+								appliedAny = true
+								t.releaseOverlayReserved(rec)
+								t.releaseOverlayRec(rec)
+								r = recNext
+							}
+							batchScratch.reset()
+							if !fellBack {
+								continue
+							}
+						} else {
+							batchScratch.reset()
+						}
+					} else {
+						batchScratch.reset()
+					}
+				}
+			}
+
 			next := r.next
 			r.next = nil
 			muts, decErr := DecodeMutations(t.applyDecode[:0], r.payload)

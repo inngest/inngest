@@ -422,8 +422,10 @@ func (sc *scopeControl) IsPointerPaused(ptr queue.PointerKey) bool {
 	return false
 }
 
-// Snapshot returns deterministic copies of priorities and paused scopes for 0x13 checkpoints.
-func (sc *scopeControl) Snapshot() ([]ckptScopePriority, []ckptPausedScope) {
+// SnapshotUnsorted returns unsorted copies of priorities and paused scopes so
+// checkpoint capture can release Table.cmu before sorting via
+// sortScopeControlSnapshot.
+func (sc *scopeControl) SnapshotUnsorted() ([]ckptScopePriority, []ckptPausedScope) {
 	if !sc.hasAnyPrio.Load() && !sc.hasPaused.Load() && !sc.hasPauseVers.Load() {
 		return nil, nil
 	}
@@ -474,25 +476,38 @@ func (sc *scopeControl) Snapshot() ([]ckptScopePriority, []ckptPausedScope) {
 		}
 	}
 	sc.mu.RUnlock()
+	return prios, paused
+}
 
-	sort.Slice(prios, func(i, j int) bool {
-		if prios[i].Level != prios[j].Level {
-			return prios[i].Level < prios[j].Level
-		}
-		if prios[i].Level == queue.ScopeLevelPointer {
-			var a, b [queue.PointerKeyWireLen]byte
-			prios[i].Pointer.EncodeCanonical(&a)
-			prios[j].Pointer.EncodeCanonical(&b)
-			return bytes.Compare(a[:], b[:]) < 0
-		}
-		return bytes.Compare(prios[i].ScopeID[:], prios[j].ScopeID[:]) < 0
-	})
-	sort.Slice(paused, func(i, j int) bool {
-		if paused[i].Level != paused[j].Level {
-			return paused[i].Level < paused[j].Level
-		}
-		return bytes.Compare(paused[i].ScopeID[:], paused[j].ScopeID[:]) < 0
-	})
+func sortScopeControlSnapshot(prios []ckptScopePriority, paused []ckptPausedScope) {
+	if len(prios) > 1 {
+		sort.Slice(prios, func(i, j int) bool {
+			if prios[i].Level != prios[j].Level {
+				return prios[i].Level < prios[j].Level
+			}
+			if prios[i].Level == queue.ScopeLevelPointer {
+				var a, b [queue.PointerKeyWireLen]byte
+				prios[i].Pointer.EncodeCanonical(&a)
+				prios[j].Pointer.EncodeCanonical(&b)
+				return bytes.Compare(a[:], b[:]) < 0
+			}
+			return bytes.Compare(prios[i].ScopeID[:], prios[j].ScopeID[:]) < 0
+		})
+	}
+	if len(paused) > 1 {
+		sort.Slice(paused, func(i, j int) bool {
+			if paused[i].Level != paused[j].Level {
+				return paused[i].Level < paused[j].Level
+			}
+			return bytes.Compare(paused[i].ScopeID[:], paused[j].ScopeID[:]) < 0
+		})
+	}
+}
+
+// Snapshot returns deterministic copies of priorities and paused scopes for 0x13 checkpoints.
+func (sc *scopeControl) Snapshot() ([]ckptScopePriority, []ckptPausedScope) {
+	prios, paused := sc.SnapshotUnsorted()
+	sortScopeControlSnapshot(prios, paused)
 	return prios, paused
 }
 

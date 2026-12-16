@@ -1165,6 +1165,17 @@ func (a *ShardEngineAdapter) newTable() (*Table, error) {
 
 func (a *ShardEngineAdapter) swapTable(next *Table) {
 	a.budgetMu.Lock()
+	if a.closed.Load() {
+		old := a.table.Swap(nil)
+		a.budgetMu.Unlock()
+		if old != nil && old != next {
+			_ = old.Close()
+		}
+		if next != nil {
+			_ = next.Close()
+		}
+		return
+	}
 	if next != nil {
 		if a.hasArenaMaxOverride.Load() {
 			next.SetArenaMaxBytes(a.arenaMaxOverride.Load())
@@ -1326,6 +1337,9 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// Close any existing live Table (stopping its async cold spill worker)
+	// before cold.Recover or ColdIndex reconciliation touches cold state.
+	a.swapTable(nil)
 
 	var (
 		ckptData coldqueue.CheckpointData
@@ -1376,6 +1390,10 @@ func (a *ShardEngineAdapter) Recover(ctx context.Context) (uint64, error) {
 func (a *ShardEngineAdapter) WipeLocal() error {
 	a.needsPruneBeforeReplay.Store(false)
 	a.staging.forceNextApply.Store(false)
+	// Close any live Table (and wait for its async cold spill worker to stop)
+	// BEFORE wiping cold/coldIdx so no pre-wipe background spill can write
+	// stale records after WipeForInstall resets epoch watermarks.
+	a.swapTable(nil)
 	if a.cold != nil {
 		if err := a.cold.WipeForInstall(); err != nil {
 			return err
@@ -1401,12 +1419,16 @@ func (a *ShardEngineAdapter) ClassifyError(err error) (shard.ErrorClass, bool) {
 
 // Close shuts down the table before releasing the cold storage it uses.
 func (a *ShardEngineAdapter) Close() error {
+	a.budgetMu.Lock()
 	if !a.closed.CompareAndSwap(false, true) {
+		a.budgetMu.Unlock()
 		return nil
 	}
 	a.needsPruneBeforeReplay.Store(false)
+	tbl := a.table.Swap(nil)
+	a.budgetMu.Unlock()
 	var firstErr error
-	if tbl := a.table.Swap(nil); tbl != nil {
+	if tbl != nil {
 		if err := tbl.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1427,6 +1449,10 @@ func (a *ShardEngineAdapter) Close() error {
 // AbortSnapshotInstall keeps the marker on disk so a restart detects the
 // incomplete transfer, and wipes ColdIndex back to a clean state.
 func (a *ShardEngineAdapter) AbortSnapshotInstall() error {
+	// Close any live Table (and wait for its async spill worker to stop) before
+	// wiping ColdIndex, then install a fresh empty Table so callers holding
+	// Shard.Table() while fenced still see a non-nil Table (returning ErrFenced).
+	a.swapTable(nil)
 	var err error
 	if a.cold != nil {
 		err = a.cold.AbortSnapshotInstall()
@@ -1437,6 +1463,13 @@ func (a *ShardEngineAdapter) AbortSnapshotInstall() error {
 		}
 		if idxErr := a.coldIdx.AbortSnapshotInstall(); idxErr != nil && err == nil {
 			err = idxErr
+		}
+	}
+	if !a.closed.Load() {
+		if tbl, tErr := a.newTable(); tErr == nil {
+			a.swapTable(tbl)
+		} else if err == nil {
+			err = tErr
 		}
 	}
 	return err

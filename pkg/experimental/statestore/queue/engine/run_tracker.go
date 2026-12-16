@@ -2004,16 +2004,42 @@ func (r *runTracker) Clear() {
 	r.resetAllLocked()
 }
 
+// SnapshotUnsorted returns a lossless copy of all tracked runs without sorting
+// so checkpoint capture can release both r.mu and Table.cmu before running
+// O(N log N) sorting via sortRunTrackerSnapshot.
+func (r *runTracker) SnapshotUnsorted() []RunTrackerSnapshotEntry {
+	r.mu.RLock()
+	out := r.snapshotUnsortedLocked()
+	r.mu.RUnlock()
+	return out
+}
+
+func sortRunTrackerSnapshot(out []RunTrackerSnapshotEntry) {
+	for i := range out {
+		if len(out[i].Items) > 1 {
+			items := out[i].Items
+			sort.Slice(items, func(a, b int) bool {
+				return bytes.Compare(items[a].ItemIDHash[:], items[b].ItemIDHash[:]) < 0
+			})
+		}
+	}
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return bytes.Compare(out[i].GroupID[:], out[j].GroupID[:]) < 0
+		})
+	}
+}
+
 // Snapshot returns a deterministically sorted, lossless copy of all tracked
 // runs (FinalizeOnEmpty, Finalizing, and singleton locks) for 0x13 checkpoints.
 // never mutates or filters state.
 func (r *runTracker) Snapshot() []RunTrackerSnapshotEntry {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.snapshotLocked()
+	out := r.SnapshotUnsorted()
+	sortRunTrackerSnapshot(out)
+	return out
 }
 
-func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
+func (r *runTracker) snapshotUnsortedLocked() []RunTrackerSnapshotEntry {
 	if r.runActive == 0 {
 		return nil
 	}
@@ -2037,9 +2063,6 @@ func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
 					PointerHash: r.ptrAt(it.PtrIdx).Hash,
 				})
 			}
-			sort.Slice(items, func(i, j int) bool {
-				return bytes.Compare(items[i].ItemIDHash[:], items[j].ItemIDHash[:]) < 0
-			})
 		}
 		out = append(out, RunTrackerSnapshotEntry{
 			GroupID:                   run.GroupID,
@@ -2052,9 +2075,12 @@ func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
 			Items:                     items,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return bytes.Compare(out[i].GroupID[:], out[j].GroupID[:]) < 0
-	})
+	return out
+}
+
+func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
+	out := r.snapshotUnsortedLocked()
+	sortRunTrackerSnapshot(out)
 	return out
 }
 

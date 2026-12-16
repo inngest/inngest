@@ -90,6 +90,7 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Enqueue b: %v", err)
 		}
+		tbl.DrainAsyncSpills()
 		if tbl.Stats().ColdItemCount != 0 {
 			t.Fatalf("unpersisted Requeue(v2) illegally spilled to cold! stats=%+v", tbl.Stats())
 		}
@@ -178,6 +179,7 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Enqueue 3: %v", err)
 		}
+		tbl.DrainAsyncSpills()
 		if err := env.cold.FlushUpTo(ctx, env.sh.vshard, r3.LSN); err != nil {
 			t.Fatalf("FlushUpTo: %v", err)
 		}
@@ -307,6 +309,7 @@ func TestMaxPayloadSpillAndMultiBlockCheckpointReclaim(t *testing.T) {
 			t.Fatalf("Enqueue max-%d: %v", i+1, err)
 		}
 	}
+	tbl.DrainAsyncSpills()
 	if tbl.Stats().ColdItemCount != 1 || tbl.Stats().HotItemCount != 2 {
 		t.Fatalf("expected 2 hot + 1 cold max-size items, got %+v", tbl.Stats())
 	}

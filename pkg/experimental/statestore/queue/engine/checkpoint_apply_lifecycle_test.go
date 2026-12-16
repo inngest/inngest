@@ -1778,6 +1778,15 @@ func (w *preResolveSpillColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch 
 	return w.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
 }
 
+func (w *preResolveSpillColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error) {
+	if w.onGetItem != nil {
+		for _, k := range itemKeys {
+			w.onGetItem(k)
+		}
+	}
+	return w.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
+}
+
 // Verifies that when an item in a multi-claim replicated batch is still hot
 // during collectApplyColdNeedsLocked and spills to ColdIndex before
 // resolveApplyColdOffLock samples spillSeq, the optimistic apply path detects
