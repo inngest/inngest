@@ -120,9 +120,7 @@ func setupClickHouseDualWrite(ctx context.Context, opts StartOpts) (execution.Sy
 
 	stateDir := opts.SQLiteDir
 	var resolvedStateDir string
-	if stateDir == "" && !opts.Persist {
-		resolvedStateDir = chdriver.DefaultCacheDir()
-	} else {
+	if stateDir != "" || opts.Persist {
 		resolvedStateDir, err = util.ResolveStateDir(stateDir)
 		if err != nil {
 			l.Warn("failed to resolve state directory; ClickHouse dual-write disabled", "dir", stateDir, "error", err)
