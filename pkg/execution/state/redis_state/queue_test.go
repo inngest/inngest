@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1243,6 +1244,66 @@ func TestQueuePartitionPeek(t *testing.T) {
 			{ID: idC.String(), FunctionID: &idC, AccountID: accountId},
 		}, items, r.Dump())
 		requirePartitionScoreEquals(t, r, &idA, now)
+	})
+
+	t.Run("Pause checks run concurrently and keep each partition's result", func(t *testing.T) {
+		r := miniredis.RunT(t)
+		rc, err := rueidis.NewClient(rueidis.ClientOption{
+			InitAddress:  []string{r.Addr()},
+			DisableCache: true,
+		})
+		require.NoError(t, err)
+		defer rc.Close()
+		now := time.Now().Truncate(time.Second)
+		idD := uuid.New()
+
+		// Stale results come from the local cache and return at once. Fresh
+		// results are cache misses: each waits until both misses are in flight,
+		// so checking one partition at a time fails, and they finish after the
+		// hits, so results matched by completion order land on the wrong partition.
+		pauses := map[uuid.UUID]osqueue.PartitionPausedInfo{
+			idA: {Paused: true},               // miss, paused: pushed back
+			idB: {Paused: false, Stale: true}, // hit, unpaused
+			idC: {Paused: true, Stale: true},  // hit, paused: skipped but not pushed back
+			idD: {Paused: false},              // miss, unpaused
+		}
+		var misses sync.WaitGroup
+		misses.Add(2)
+		allMisses := make(chan struct{})
+		go func() { misses.Wait(); close(allMisses) }()
+
+		_, shard := newQueue(
+			t, rc,
+			osqueue.WithPartitionPriorityFinder(func(_ context.Context, _ osqueue.QueuePartition) uint {
+				return osqueue.PriorityDefault
+			}),
+			osqueue.WithPartitionPausedGetter(func(ctx context.Context, fnID uuid.UUID) osqueue.PartitionPausedInfo {
+				info := pauses[fnID]
+				if !info.Stale {
+					misses.Done()
+					select {
+					case <-allMisses:
+					case <-time.After(5 * time.Second):
+						t.Error("pause checks for cache misses did not overlap")
+					}
+				}
+				return info
+			}),
+			osqueue.WithClock(clockwork.NewFakeClockAt(now)),
+		)
+		for i, id := range []uuid.UUID{idA, idB, idC, idD} {
+			_, err := shard.EnqueueItem(ctx, newQueueItem(id), now.Add(time.Duration(i)*time.Second), osqueue.EnqueueOpts{})
+			require.NoError(t, err)
+		}
+
+		items, err := shard.PartitionPeek(ctx, true, now.Add(time.Hour), osqueue.PartitionPeekMax)
+		require.NoError(t, err)
+		require.EqualValues(t, []*osqueue.QueuePartition{
+			{ID: idB.String(), FunctionID: &idB, AccountID: accountId},
+			{ID: idD.String(), FunctionID: &idD, AccountID: accountId},
+		}, items)
+		requirePartitionScoreEquals(t, r, &idA, now.Add(osqueue.PartitionPausedRequeueExtension))
+		requirePartitionScoreEquals(t, r, &idC, now.Add(2*time.Second))
 	})
 
 	t.Run("Cleans up missing partitions in account queue", func(t *testing.T) {

@@ -1545,7 +1545,39 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 	}
 
 	migrationDuration := time.Since(migrationStart)
-	var pausedDuration, priorityDuration time.Duration
+
+	// Check whether each function is paused concurrently. A local cache answers
+	// most checks; each miss waits on a remote cache, and done one after another
+	// the misses stall the scan. Results keep the peek order for the loop below.
+	pausedStart := time.Now()
+	pausedInfos := make([]osqueue.PartitionPausedInfo, len(partitions))
+	pausedEg := errgroup.Group{}
+	pausedEg.SetLimit(int(osqueue.PartitionSelectionMax))
+	for n, item := range partitions {
+		if item == nil || item.FunctionID == nil {
+			continue
+		}
+		pausedEg.Go(func() error {
+			// PartitionPausedGetter does not return errors and simply returns a zero value of
+			// info.Paused = false when it encounters an error.
+			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+			defer dbCtxCancel()
+			pausedInfos[n] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
+			if dbCtx.Err() == context.DeadlineExceeded {
+				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
+					PkgName: pkgName,
+					Tags: map[string]any{
+						"operation": "partition_paused_getter",
+					},
+				})
+			}
+			return nil
+		})
+	}
+	_ = pausedEg.Wait()
+	pausedDuration := time.Since(pausedStart)
+
+	var priorityDuration time.Duration
 	var checks, stale int
 	ignored := 0
 	for n, item := range partitions {
@@ -1559,28 +1591,11 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 
 		if item.FunctionID != nil {
-			// Check paused status from database with a timeout
-			// PartitionPausedGetter does not return errors and simply returns a zero value of
-			// info.Paused = false when it encounters an error.
-			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
-			start := time.Now()
-			info := q.PartitionPausedGetter(dbCtx, *item.FunctionID)
-			pausedDuration += time.Since(start)
+			info := pausedInfos[n]
 			checks++
 			if info.Stale {
 				stale++
 			}
-
-			if dbCtx.Err() == context.DeadlineExceeded {
-				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
-					PkgName: pkgName,
-					Tags: map[string]any{
-						"operation": "partition_paused_getter",
-					},
-				})
-			}
-
-			dbCtxCancel()
 
 			if info.Paused {
 				// Only push back partition if the partition is marked as paused in the database.
