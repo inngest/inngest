@@ -543,6 +543,23 @@ func patchMoveDecision(payload []byte, through uint64, canceled bool) {
 	}
 }
 
+// validateMutationPayload checks one record without using the table's decode
+// buffer.  admission must report malformed records even when the overlay is full.
+func validateMutationPayload(payload []byte) error {
+	if len(payload) == 0 {
+		return ErrBadPayload
+	}
+	for len(payload) > 0 {
+		var m Mutation
+		n, ok := decodeMutation(&m, payload)
+		if !ok {
+			return ErrBadPayload
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
 // DecodeMutations decodes one WAL payload into dst with zero heap allocations
 // when dst has room. Returned byte slices reference payload directly.
 func DecodeMutations(dst []Mutation, payload []byte) ([]Mutation, error) {

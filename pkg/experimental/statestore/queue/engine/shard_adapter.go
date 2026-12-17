@@ -565,51 +565,44 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		return false, queue.ErrClosed
 	}
 
+	var total int64
 	hasResetOrTrunc := false
 	for i := range items {
-		if items[i].Kind == shard.AdmitShardReset || items[i].Kind == shard.AdmitShardTruncate {
+		it := &items[i]
+		switch it.Kind {
+		case shard.AdmitShardReset, shard.AdmitShardTruncate:
 			hasResetOrTrunc = true
-			break
+		case shard.AdmitTermBarrier:
+			if len(it.Payload) > 0 {
+				if _, err := wal.DecodeTermBarrier(it.Payload); err != nil {
+					return false, err
+				}
+			}
+		case shard.AdmitEngineRecord:
+			if err := validateMutationPayload(it.Payload); err != nil {
+				return false, err
+			}
+			cost := queueOverlayRecordCost(len(it.Payload))
+			if total > math.MaxInt64-cost {
+				total = math.MaxInt64
+				continue
+			}
+			total += cost
 		}
 	}
 
+	// the runtime serializes follower appends.  apply can release bytes
+	// during validation, so read the current usage after the last record.
 	budget := s.effectiveBudget(tbl)
+	if budget < 0 {
+		return true, nil
+	}
+	if !hasResetOrTrunc {
+		return total <= budget && tbl.OverlayBytes() <= budget-total, nil
+	}
 
 	tbl.cmu.Lock()
 	defer tbl.cmu.Unlock()
-
-	if !hasResetOrTrunc {
-		var total int64
-		for i := range items {
-			it := &items[i]
-			switch it.Kind {
-			case shard.AdmitTermBarrier:
-				if len(it.Payload) > 0 {
-					if _, err := wal.DecodeTermBarrier(it.Payload); err != nil {
-						return false, err
-					}
-				}
-			case shard.AdmitEngineRecord:
-				muts, err := DecodeMutations(tbl.replDecode[:0], it.Payload)
-				tbl.replDecode = muts
-				clear(muts)
-				if err != nil {
-					return false, err
-				}
-				cost := queueOverlayRecordCost(len(it.Payload))
-				if total > math.MaxInt64-cost {
-					total = math.MaxInt64
-					continue
-				}
-				total += cost
-			}
-		}
-		if budget < 0 {
-			return true, nil
-		}
-		used := tbl.OverlayBytes()
-		return total <= budget && used <= budget-total, nil
-	}
 
 	type batchOverlayItem struct {
 		lsn  uint64
@@ -690,28 +683,14 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 			dropTracked(it.AnchorLSN, true)
 		case shard.AdmitShardTruncate:
 			dropTracked(it.AnchorLSN, false)
-		case shard.AdmitTermBarrier:
-			if len(it.Payload) > 0 {
-				if _, err := wal.DecodeTermBarrier(it.Payload); err != nil {
-					return false, err
-				}
-			}
 		case shard.AdmitEngineRecord:
-			muts, err := DecodeMutations(tbl.replDecode[:0], it.Payload)
-			tbl.replDecode = muts
-			clear(muts)
-			if err != nil {
-				return false, err
+			cost := queueOverlayRecordCost(len(it.Payload))
+			used := untrackedBase + preCost + inBatchCost
+			if cost > budget || used > budget-cost {
+				return false, nil
 			}
-			if budget >= 0 {
-				cost := queueOverlayRecordCost(len(it.Payload))
-				used := untrackedBase + preCost + inBatchCost
-				if cost > budget || used > budget-cost {
-					return false, nil
-				}
-				inBatch = append(inBatch, batchOverlayItem{lsn: it.LSN, cost: cost})
-				inBatchCost += cost
-			}
+			inBatch = append(inBatch, batchOverlayItem{lsn: it.LSN, cost: cost})
+			inBatchCost += cost
 		}
 	}
 	return true, nil
@@ -786,6 +765,32 @@ func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	}
 }
 
+// the runtime publishes the applied LSN after each call to Apply.
+// a long drain can otherwise make the primary report a stalled follower.
+const maxFollowerApplyRecords = 256
+
+// followerApplyTarget includes control records before the next queue record.
+// a reset or term barrier can leave a long gap in the overlay.
+func (t *Table) followerApplyTarget(upTo uint64) uint64 {
+	if applied := t.AppliedLSN(); upTo <= applied || upTo-applied <= maxFollowerApplyRecords {
+		return upTo
+	}
+
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	r := t.overlayHead
+	for range maxFollowerApplyRecords {
+		if r == nil || r.lsn >= upTo {
+			return upTo
+		}
+		r = r.next
+	}
+	if r != nil && r.lsn <= upTo {
+		return r.lsn - 1
+	}
+	return upTo
+}
+
 // Apply stops the applied LSN before a partial record so a retry can finish
 // it.  a full arena needs a spill when cold storage is available.  a transient
 // index failure leaves the record staged for retry.
@@ -798,10 +803,14 @@ func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 		return shard.ApplyResult{Err: queue.ErrClosed}
 	}
 
+	follower := s.isReplicaOnly != nil && s.isReplicaOnly()
+	if follower {
+		upTo = tbl.followerApplyTarget(upTo)
+	}
 	hasCold := s.activeCold(tbl) != nil
 	var err error
 	switch {
-	case !hasCold && (s.inRecovery.Load() || (s.isReplicaOnly != nil && s.isReplicaOnly())):
+	case !hasCold && (s.inRecovery.Load() || follower):
 		// WAL replay and follower apply without cold storage
 		// always allocate with force and never stall on ArenaMaxBytes.
 		s.forceNextApply.Store(false)

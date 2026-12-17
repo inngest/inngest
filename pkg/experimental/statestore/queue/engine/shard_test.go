@@ -1658,16 +1658,23 @@ func TestQueueFollowerDeferApplyFalseAppliesSynchronously(t *testing.T) {
 
 	ptr := makePtr(1, 85, 8501)
 	now := clk.NowMS()
-	p1 := AppendMutations(nil, []Mutation{makeTestEnqueueMutation(ptr, "sync-fol-1", now, now, 1, []byte("v1"))})
-	rec1 := makeReplicatedQueueRecord(85, 1, 1, 0, p1)
-	if err := sh.ApplyReplicatedWithCommit([]wal.Record{rec1}, 1); err != nil {
+	const count = maxFollowerApplyRecords + 1
+	records := make([]wal.Record, count)
+	var prevHash uint64
+	for i := range records {
+		lsn := uint64(i + 1)
+		records[i] = encodeTestEnqueueRecord(85, 1, lsn, prevHash, ptr, fmt.Sprintf("sync-fol-%d", lsn),
+			makeGroupIDWithTS(now, lsn), now, now, []byte("v1"))
+		prevHash = records[i].PrefixHash
+	}
+	if err := sh.ApplyReplicatedWithCommit(records, count); err != nil {
 		t.Fatalf("ApplyReplicatedWithCommit: %v", err)
 	}
-	if sh.AppliedLSN() != 1 || sh.Table().AppliedLSN() != 1 {
+	if sh.AppliedLSN() != count || sh.Table().AppliedLSN() != count {
 		t.Fatalf("DeferApply=false follower did not apply synchronously: rt=%d tbl=%d", sh.AppliedLSN(), sh.Table().AppliedLSN())
 	}
-	if sh.Table().Stats().BacklogSize != 1 {
-		t.Fatalf("expected BacklogSize=1 after synchronous apply, got %d", sh.Table().Stats().BacklogSize)
+	if got := sh.Table().Stats().BacklogSize; got != count {
+		t.Fatalf("expected BacklogSize=%d after synchronous apply, got %d", count, got)
 	}
 }
 
