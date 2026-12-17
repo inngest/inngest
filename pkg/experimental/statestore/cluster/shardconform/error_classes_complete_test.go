@@ -199,6 +199,7 @@ var controlFlowSentinels = map[string]string{
 	"shard.ErrSuffixAlreadyApplied":           "run primary already applied mutations past the truncation anchor into hot slabs",
 	"wal.ErrWALClosed":                        "the WAL is closed",
 	"wal.ErrStaleTerm":                        "the writer is a deposed primary and steps down",
+	"wal.ErrReplayLimit":                      "the catchup range is too large to scan and the follower gets a full snapshot",
 	"record/engine.ErrEngineClosed":           "the engine is closed",
 	"record/engine.ErrIndexClosed":            "the run index is closed",
 	"record/engine.ErrArenaClosed":            "the slab arena is closed",
@@ -246,6 +247,10 @@ var classifiedEngineErrorTypes = map[string]ErrorTypeClass{
 	"shard.ClassifiedError": {
 		WrapsInner: true,
 		Note:       "attaches an explicit shard.ErrorClass via ShardErrorClass() while unwrapping to inner Err",
+	},
+	"shard.WALPinReleasedError": {
+		WrapsInner: true,
+		Note:       "tells catchup that the snapshot released its WAL pin; Unwrap() returns inner Err",
 	},
 	"shard.OverloadError": {
 		Class: ClassTransient,
@@ -523,6 +528,7 @@ var runtimeSentinelValues = map[string]error{
 	"wal.ErrPrefixHashMismatch":     wal.ErrPrefixHashMismatch,
 	"wal.ErrInvalidTermBarrier":     wal.ErrInvalidTermBarrier,
 	"wal.ErrTruncateBelowCommitted": wal.ErrTruncateBelowCommitted,
+	"wal.ErrReplayLimit":            wal.ErrReplayLimit,
 	"wal.ErrWALClosed":              wal.ErrWALClosed,
 	"wal.ErrStaleTerm":              wal.ErrStaleTerm,
 

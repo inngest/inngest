@@ -15,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -974,6 +975,7 @@ func TestQueueSnapshotVerifyCutRejectsRealTwoCheckpointMixedCut(t *testing.T) {
 }
 
 type pauseOnCkptReadVFS struct {
+	reads atomic.Int32
 	vfs.FS
 	arm     atomic.Bool
 	entered chan struct{}
@@ -997,6 +999,7 @@ type pauseOnCkptReadFile struct {
 
 func (f *pauseOnCkptReadFile) ReadAt(b []byte, off int64) (int, error) {
 	if f.p.arm.Load() && strings.Contains(f.name, ".ckpt-") {
+		f.p.reads.Add(1)
 		f.p.once.Do(func() {
 			close(f.p.entered)
 			<-f.p.release
@@ -1107,4 +1110,152 @@ func TestQueueSnapshotPinChecksummingRunsOffLock(t *testing.T) {
 	require.Equal(t, ckptLSN, res.lsn)
 	require.NotEmpty(t, res.files)
 	res.unpin()
+}
+
+func TestQueueSnapshotCancelDuringIndexChecksum(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fs := &pauseOnCkptReadVFS{FS: vfs.NewMem(), entered: make(chan struct{}), release: make(chan struct{})}
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: "/cancel-idx", FS: fs})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.Close() })
+	env := openRealEnv(t, 2876, nil, func(o *ShardOptions) {
+		o.ColdIndex = idx
+		o.AutoPersist = true
+	})
+	_, err = env.sh.Table().Enqueue(ctx, queue.EnqueueReq{
+		Pointer: makePtr(1, 0, 2876), ItemID: []byte("cancel"), Payload: []byte("payload"),
+		GroupID: makeGroupIDWithTS(env.clk.NowMS(), 1), AtMS: env.clk.NowMS(),
+	})
+	require.NoError(t, err)
+	lsn, err := env.sh.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	fs.arm.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, unpin, err := env.sh.PinSnapshotWithHandleContext(ctx, lsn)
+		if unpin != nil {
+			unpin()
+		}
+		done <- err
+	}()
+	select {
+	case <-fs.entered:
+	case <-time.After(3 * time.Second):
+		close(fs.release)
+		t.Fatal("checkpoint read did not start")
+	}
+	pin := env.sh.Runtime().MinActivePinLSN()
+	cancel()
+	close(fs.release)
+	err = <-done
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorAs(t, err, new(*shard.WALPinReleasedError))
+	require.Equal(t, lsn+1, pin)
+	require.Zero(t, env.sh.Runtime().MinActivePinLSN())
+	require.Equal(t, int32(1), fs.reads.Load())
+	names, err := fs.List("/")
+	require.NoError(t, err)
+	for _, name := range names {
+		require.NotContains(t, name, ".ckpt-")
+	}
+}
+
+func TestQueueCheckpointCancelWaitingForColdGate(t *testing.T) {
+	env := openRealEnv(t, 2878, nil, nil)
+	_, err := env.sh.Table().Enqueue(t.Context(), queue.EnqueueReq{
+		Pointer: makePtr(1, 0, 2878), ItemID: []byte("gate"), Payload: []byte("x"),
+		GroupID: makeGroupIDWithTS(env.clk.NowMS(), 1), AtMS: env.clk.NowMS(),
+	})
+	require.NoError(t, err)
+	for _, op := range []string{"reclaim", "snapshot"} {
+		t.Run(op, func(t *testing.T) {
+			tbl := env.sh.Table()
+			tbl.coldGateMu.Lock()
+			defer tbl.coldGateMu.Unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if op == "reclaim" {
+					done <- env.sh.ReclaimWAL(ctx)
+					return
+				}
+				_, _, _, unpin, err := env.sh.PinSnapshotWithHandleContext(ctx, 0)
+				if unpin != nil {
+					unpin()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(time.Second):
+				t.Fatal("canceled request still waiting for cold storage")
+			}
+			require.Zero(t, env.sh.Runtime().MinActivePinLSN())
+		})
+	}
+}
+
+type pendingColdSnapshot struct {
+	coldqueue.ColdQueueStore
+	coldqueue.TwoPhaseSnapshotStore
+	begun   chan struct{}
+	aborted bool
+}
+
+func (s *pendingColdSnapshot) BeginPinSnapshot(lsn uint64) (uint64, uint64, error) {
+	id, actual, err := s.TwoPhaseSnapshotStore.BeginPinSnapshot(lsn)
+	close(s.begun)
+	return id, actual, err
+}
+
+func (s *pendingColdSnapshot) AbortPendingPin(id uint64) {
+	s.TwoPhaseSnapshotStore.AbortPendingPin(id)
+	s.aborted = true
+}
+
+func TestQueueSnapshotCancelWaitingForIndexFlush(t *testing.T) {
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: "/cancel-flush", FS: vfs.NewMem()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.Close() })
+	store := &pendingColdSnapshot{begun: make(chan struct{})}
+	env := openRealEnv(t, 2877, nil, func(o *ShardOptions) {
+		store.ColdQueueStore = o.Cold
+		store.TwoPhaseSnapshotStore = o.Cold.(coldqueue.TwoPhaseSnapshotStore)
+		o.Cold = store
+		o.ColdIndex = idx
+	})
+	lsn, err := env.sh.FlushAndCheckpoint(t.Context())
+	require.NoError(t, err)
+	idx.flushSem <- struct{}{}
+	defer func() { <-idx.flushSem }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, unpin, err := env.sh.PinSnapshotWithHandleContext(ctx, lsn)
+		if unpin != nil {
+			unpin()
+		}
+		done <- err
+	}()
+	select {
+	case <-store.begun:
+	case err := <-done:
+		t.Fatalf("snapshot ended before pinning cold files, err %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("cold snapshot did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorAs(t, err, new(*shard.WALPinReleasedError))
+	case <-time.After(time.Second):
+		t.Fatal("canceled snapshot kept waiting for the index flush")
+	}
+	require.True(t, store.aborted)
+	require.Zero(t, env.sh.Runtime().MinActivePinLSN())
 }

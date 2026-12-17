@@ -498,6 +498,12 @@ func (m *Manager) BeginPin(checkpointFn func(destDir string) error) (uint64, err
 // hard-linked checkpoint directory completely off any engine lock, promoting
 // pinID into pinsByID, and returning an idempotent unpin function.
 func (m *Manager) FinishPin(pinID uint64) ([]FileInfo, func(), error) {
+	return m.FinishPinContext(context.Background(), pinID)
+}
+
+// FinishPinContext removes the checkpoint directory if cancellation stops
+// the scan.  the caller has no pin to release after an error.
+func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInfo, func(), error) {
 	m.mu.Lock()
 	if m.closed {
 		pp := m.pendingPins[pinID]
@@ -545,6 +551,9 @@ func (m *Manager) FinishPin(pinID uint64) ([]FileInfo, func(), error) {
 	fileSet := make(map[string]struct{}, len(names))
 	var crcBuf [64 << 10]byte
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return cleanupAndDrop(err)
+		}
 		if name == "LOCK" {
 			continue
 		}
@@ -556,7 +565,7 @@ func (m *Manager) FinishPin(pinID uint64) ([]FileInfo, func(), error) {
 		if info.IsDir() {
 			continue
 		}
-		crc, crcErr := crc32cPath(m.fs, fullPath, crcBuf[:])
+		crc, crcErr := crc32cPath(ctx, m.fs, fullPath, crcBuf[:])
 		if crcErr != nil {
 			return cleanupAndDrop(fmt.Errorf("pebblesnap: checksum checkpoint file %s: %w", name, crcErr))
 		}
@@ -568,6 +577,9 @@ func (m *Manager) FinishPin(pinID uint64) ([]FileInfo, func(), error) {
 		fileSet[name] = struct{}{}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return cleanupAndDrop(err)
+	}
 	pin := &pinnedCheckpoint{
 		id:    pinID,
 		dir:   ckptDir,
@@ -897,7 +909,7 @@ func (m *Manager) FinalizeFile(name string, expectedCRC32C uint32) error {
 		return err
 	}
 	var buf [64 << 10]byte
-	gotCRC, crcErr := crc32cReaderAt(f, buf[:])
+	gotCRC, crcErr := crc32cReaderAt(context.Background(), f, buf[:])
 	if crcErr != nil {
 		_ = f.Close()
 		return fmt.Errorf("pebblesnap: checksum staged file %q: %w", name, crcErr)
@@ -1321,12 +1333,12 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 
-func crc32cPath(fs vfs.FS, path string, buf []byte) (uint32, error) {
+func crc32cPath(ctx context.Context, fs vfs.FS, path string, buf []byte) (uint32, error) {
 	f, err := fs.Open(path)
 	if err != nil {
 		return 0, err
 	}
-	sum, readErr := crc32cReaderAt(f, buf)
+	sum, readErr := crc32cReaderAt(ctx, f, buf)
 	closeErr := f.Close()
 	if readErr != nil {
 		return 0, readErr
@@ -1334,10 +1346,13 @@ func crc32cPath(fs vfs.FS, path string, buf []byte) (uint32, error) {
 	return sum, closeErr
 }
 
-func crc32cReaderAt(r io.ReaderAt, buf []byte) (uint32, error) {
+func crc32cReaderAt(ctx context.Context, r io.ReaderAt, buf []byte) (uint32, error) {
 	h := crc32.New(crc32cTable)
 	var off int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		n, err := r.ReadAt(buf, off)
 		if n > 0 {
 			_, _ = h.Write(buf[:n])

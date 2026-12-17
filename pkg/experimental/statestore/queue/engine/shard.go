@@ -715,6 +715,12 @@ func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN
 // Block/SST CRC32C checksumming runs completely off-lock after releasing
 // coldGateMu and RuntimeReclaim.
 func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
+	return s.PinSnapshotWithHandleContext(context.Background(), minSnapLSN)
+}
+
+// PinSnapshotWithHandleContext keeps the WAL pin until both sets of files
+// are ready or the canceled scan has released the files.
+func (s *Shard) PinSnapshotWithHandleContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	var (
 		coldPinID   uint64
 		pinnedLSN   uint64
@@ -733,7 +739,10 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		walUnpin func()
 		pinErr   error
 	)
-	_ = s.rt.WithReclaim(func() error {
+	lockErr := s.rt.WithReclaimContext(ctx, func() error {
+		if pinErr = ctx.Err(); pinErr != nil {
+			return nil
+		}
 		if s.rt.Closed() {
 			pinErr = queue.ErrClosed
 			return nil
@@ -750,7 +759,9 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 
 		tbl := s.adapter.Table()
 		if tbl != nil {
-			tbl.coldGateMu.Lock()
+			if err := tbl.coldGateMu.LockContext(ctx); err != nil {
+				return err
+			}
 			defer tbl.coldGateMu.Unlock()
 		}
 
@@ -780,7 +791,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		// already-held RuntimeReclaim -> coldGateMu locks.
 		coldMax := s.cold.MaxPersistedLSN()
 		if coldMax > hotCkptLSN && tbl != nil && coldMax <= committed && (s.wal == nil || coldMax <= s.rt.DurableLSN()) {
-			ckpt, wrote, ckErr := tbl.checkpointCutUnderColdGateLocked(context.Background(), s.persistForCheckpointCut)
+			ckpt, wrote, ckErr := tbl.checkpointCutUnderColdGateLocked(ctx, s.persistForCheckpointCut)
 			if ckErr != nil {
 				pinErr = ckErr
 				return nil
@@ -825,11 +836,20 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 			return nil
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// pin immutable cold block handles and hard-linked
 		// ColdIndex checkpoint without reading or checksumming any files.
 		if tp, ok := s.cold.(coldqueue.TwoPhaseSnapshotStore); ok {
 			var bErr error
-			coldPinID, pinnedLSN, bErr = tp.BeginPinSnapshot(minSnapLSN)
+			if contextual, ok := tp.(interface {
+				BeginPinSnapshotContext(context.Context, uint64) (uint64, uint64, error)
+			}); ok {
+				coldPinID, pinnedLSN, bErr = contextual.BeginPinSnapshotContext(ctx, minSnapLSN)
+			} else {
+				coldPinID, pinnedLSN, bErr = tp.BeginPinSnapshot(minSnapLSN)
+			}
 			if bErr != nil {
 				pinErr = bErr
 				return nil
@@ -855,6 +875,10 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			abortColdLocked()
+			return err
+		}
 		if pinnedLSN < minSnapLSN {
 			abortColdLocked()
 			pinErr = fmt.Errorf("%w: pinned snap lsn %d < min snap lsn %d", coldqueue.ErrSnapshotTooNew, pinnedLSN, minSnapLSN)
@@ -880,7 +904,13 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 			hasIdx = true
 			if tp, ok := s.coldIdx.(twoPhaseColdIndex); ok {
 				var idxErr error
-				idxPinID, idxErr = tp.BeginPinSnapshot()
+				if contextual, ok := tp.(interface {
+					BeginPinSnapshotContext(context.Context) (uint64, error)
+				}); ok {
+					idxPinID, idxErr = contextual.BeginPinSnapshotContext(ctx)
+				} else {
+					idxPinID, idxErr = tp.BeginPinSnapshot()
+				}
 				if idxErr != nil {
 					abortColdLocked()
 					pinErr = idxErr
@@ -909,11 +939,14 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		walUnpin = s.rt.PinWAL(walPinLSN)
 		return nil
 	})
+	if lockErr != nil {
+		return 0, 0, nil, nil, lockErr
+	}
 	if pinErr != nil {
 		return 0, 0, nil, nil, pinErr
 	}
 
-	releaseAll := func() {
+	releaseAll := func(err error) error {
 		if coldPending {
 			tpCold.AbortPendingPin(coldPinID)
 			coldPending = false
@@ -931,7 +964,9 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		if walUnpin != nil {
 			walUnpin()
 			walUnpin = nil
+			return &shard.WALPinReleasedError{Err: err}
 		}
+		return err
 	}
 
 	// stat and compute CRC32C checksums of both
@@ -939,26 +974,26 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	// RuntimeReclaim have been released.
 	if coldPending {
 		var fErr error
-		coldFiles, coldUnpin, fErr = tpCold.FinishPinSnapshot(coldPinID)
+		coldFiles, coldUnpin, fErr = finishPinSnapshot(ctx, tpCold, coldPinID)
 		coldPending = false
 		if fErr != nil {
-			releaseAll()
-			return 0, 0, nil, nil, fErr
+			return 0, 0, nil, nil, releaseAll(fErr)
 		}
 	}
 	if idxPending {
 		var fErr error
-		idxFiles, idxUnpin, fErr = tpIdx.FinishPinSnapshot(idxPinID)
+		idxFiles, idxUnpin, fErr = finishPinSnapshot(ctx, tpIdx, idxPinID)
 		idxPending = false
 		if fErr != nil {
-			releaseAll()
-			return 0, 0, nil, nil, fErr
+			return 0, 0, nil, nil, releaseAll(fErr)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, 0, nil, nil, releaseAll(err)
+	}
 	if s.rt.Closed() {
-		releaseAll()
-		return 0, 0, nil, nil, queue.ErrClosed
+		return 0, 0, nil, nil, releaseAll(queue.ErrClosed)
 	}
 
 	sf := make([]SnapshotFile, 0, len(coldFiles)+len(idxFiles))
@@ -1004,7 +1039,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	if s.rt.Closed() {
 		s.snapPinsMu.Unlock()
 		releasePins()
-		return 0, 0, nil, nil, queue.ErrClosed
+		return 0, 0, nil, nil, &shard.WALPinReleasedError{Err: queue.ErrClosed}
 	}
 	s.nextSnapPinID++
 	shardPinID := s.nextSnapPinID
@@ -1027,6 +1062,22 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		releasePins()
 	}
 	return shardPinID, pinnedLSN, sf, outUnpin, nil
+}
+
+func finishPinSnapshot[T any](ctx context.Context, store interface {
+	FinishPinSnapshot(uint64) ([]T, func(), error)
+	AbortPendingPin(uint64)
+}, id uint64) ([]T, func(), error) {
+	if err := ctx.Err(); err != nil {
+		store.AbortPendingPin(id)
+		return nil, nil, err
+	}
+	if s, ok := store.(interface {
+		FinishPinSnapshotContext(context.Context, uint64) ([]T, func(), error)
+	}); ok {
+		return s.FinishPinSnapshotContext(ctx, id)
+	}
+	return store.FinishPinSnapshot(id)
 }
 
 // ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID in the

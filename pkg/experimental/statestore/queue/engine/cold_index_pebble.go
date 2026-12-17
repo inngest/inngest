@@ -2037,13 +2037,25 @@ func (p *PebbleColdIndex) waitFlush(ctx context.Context, done <-chan struct{}, p
 // AbortPendingPin(pinID) on error).  Never owns p.mu across blocking flush or
 // checkpoint I/O.
 func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
-	// Bulk flush before taking the pin path so writers aren't stalled.
-	if err := p.Flush(context.Background()); err != nil {
+	return p.BeginPinSnapshotContext(context.Background())
+}
+
+// BeginPinSnapshotContext stops waiting for a flush when catchup ends.
+// the caller holds the shard reclaim lock until this call returns.
+func (p *PebbleColdIndex) BeginPinSnapshotContext(ctx context.Context) (uint64, error) {
+	if err := p.Flush(ctx); err != nil {
 		return 0, err
 	}
 
-	p.flushSem <- struct{}{}
+	select {
+	case p.flushSem <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 	defer func() { <-p.flushSem }()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	p.mu.Lock()
 	if p.closed || p.db == nil {
@@ -2087,7 +2099,7 @@ func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 		return 0, flushErr
 	}
 	if needFlush {
-		if err := p.waitFlush(context.Background(), done, prevBgErr); err != nil {
+		if err := p.waitFlush(ctx, done, prevBgErr); err != nil {
 			releaseActiveIO()
 			return 0, err
 		}
@@ -2119,6 +2131,9 @@ func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 	p.mu.Unlock()
 
 	pinID, err := p.snap.BeginPin(func(ckptDir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ckptErr := db.Checkpoint(ckptDir); ckptErr != nil {
 			return fmt.Errorf("statestore/queue: checkpoint cold index to %s: %w", ckptDir, ckptErr)
 		}
@@ -2139,6 +2154,10 @@ func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 		}
 		return 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		p.snap.AbortPendingPin(pinID)
+		return 0, err
+	}
 	if closed {
 		p.snap.AbortPendingPin(pinID)
 		return 0, ErrColdIndexClosed
@@ -2150,6 +2169,12 @@ func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 // checkpoint created by BeginPinSnapshot(pinID) completely off flushSem,
 // coldGateMu, and reclaim locks.
 func (p *PebbleColdIndex) FinishPinSnapshot(pinID uint64) ([]ColdIndexSnapshotFile, func(), error) {
+	return p.FinishPinSnapshotContext(context.Background(), pinID)
+}
+
+// FinishPinSnapshotContext stops reading the checkpoint files when catchup
+// no longer needs them.
+func (p *PebbleColdIndex) FinishPinSnapshotContext(ctx context.Context, pinID uint64) ([]ColdIndexSnapshotFile, func(), error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -2159,7 +2184,7 @@ func (p *PebbleColdIndex) FinishPinSnapshot(pinID uint64) ([]ColdIndexSnapshotFi
 	p.activePinReads++
 	p.mu.Unlock()
 
-	fileInfos, unpin, err := p.snap.FinishPin(pinID)
+	fileInfos, unpin, err := p.snap.FinishPinContext(ctx, pinID)
 
 	p.mu.Lock()
 	p.activePinReads--

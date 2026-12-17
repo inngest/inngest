@@ -18,7 +18,7 @@ import (
 
 var snapshotCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
 
-func crc32cColdFile(ioPool *sys.IOPool, f sys.File, size int64, buf []byte) (uint32, error) {
+func crc32cColdFile(ctx context.Context, ioPool *sys.IOPool, f sys.File, size int64, buf []byte) (uint32, error) {
 	if size == 0 {
 		return 0, nil
 	}
@@ -27,6 +27,9 @@ func crc32cColdFile(ioPool *sys.IOPool, f sys.File, size int64, buf []byte) (uin
 		off int64
 	)
 	for off < size {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		want := int64(len(buf))
 		if rem := size - off; rem < want {
 			want = rem
@@ -224,6 +227,15 @@ func (s *ODirectFIFOWheelStore) writeMarker(fileName string) error {
 // coldGateMu and RuntimeReclaim) release those locks and then call
 // FinishPinSnapshot(pinID) off-lock (or AbortPendingPin(pinID) on error).
 func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uint64, error) {
+	return s.BeginPinSnapshotContext(context.Background(), minSnapLSN)
+}
+
+// BeginPinSnapshotContext stops between writes and while waiting for a
+// FIFO pop so a canceled snapshot can release the shard reclaim lock.
+func (s *ODirectFIFOWheelStore) BeginPinSnapshotContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
@@ -252,8 +264,14 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 					break
 				}
 				s.mu.Unlock()
-				<-waitCh
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+				}
 				s.mu.Lock()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err := s.checkOpenLocked(); err != nil {
 					return err
 				}
@@ -266,6 +284,9 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 				slabs = append(slabs, slab)
 			}
 			for _, slab := range slabs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if _, err := s.flushStagingSlabLocked(slab, false); err != nil {
 					return err
 				}
@@ -282,6 +303,9 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 				sharedWriters = append(sharedWriters, w)
 			}
 			for _, w := range sharedWriters {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err := s.sealSharedWriterLocked(w); err != nil {
 					return err
 				}
@@ -294,6 +318,9 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 				dbs = append(dbs, db)
 			}
 			for _, db := range dbs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err := s.flushDedicatedLocked(db, true); err != nil {
 					return err
 				}
@@ -388,7 +415,7 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 				CheckpointLSN:      s.maxPersistedLSN,
 				PersistedCommitLSN: s.maxPersistedLSN,
 			}
-			if err := s.writeCheckpointLocked(context.Background(), vs, metaOnly); err != nil {
+			if err := s.writeCheckpointLocked(ctx, vs, metaOnly); err != nil {
 				return 0, 0, err
 			}
 		}
@@ -408,6 +435,9 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	// 5. Pin ONLY immutable BlockStateSealed blocks plus any PendingRecycle data
 	// block still pinned by the selected durable 0x13 checkpoint. Never pin a
 	// concurrently opened unsealed BlockStateActive block whose bytes/size are
@@ -447,6 +477,12 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 // BeginPinSnapshot(pinID) outside s.mu, promotes pinID into s.pins, and returns
 // the SnapshotFile descriptors along with an idempotent unpin function.
 func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile, func(), error) {
+	return s.FinishPinSnapshotContext(context.Background(), pinID)
+}
+
+// FinishPinSnapshotContext releases the blocks on cancellation so the store
+// can reuse them after catchup stops.
+func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pinID uint64) ([]SnapshotFile, func(), error) {
 	s.mu.Lock()
 	pending, ok := s.pendingPins[pinID]
 	if ok {
@@ -481,6 +517,9 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile,
 		crcBuf  [64 << 10]byte
 	)
 	for _, ent := range live {
+		if statErr = ctx.Err(); statErr != nil {
+			break
+		}
 		h, err := s.acquireHandle(ent.blockID)
 		if err != nil {
 			statErr = fmt.Errorf("coldqueue: open pinned block %d: %w", ent.blockID, err)
@@ -489,7 +528,7 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile,
 		sz, err := h.file.Size()
 		var crcVal uint32
 		if err == nil {
-			crcVal, err = crc32cColdFile(s.io, h.file, sz, crcBuf[:])
+			crcVal, err = crc32cColdFile(ctx, s.io, h.file, sz, crcBuf[:])
 		}
 		s.releaseHandle(h)
 		if err != nil {
@@ -510,6 +549,9 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile,
 
 	s.mu.Lock()
 	s.endOffLockIOLocked()
+	if statErr == nil {
+		statErr = ctx.Err()
+	}
 	if statErr != nil {
 		s.unpinPendingBlocksLocked(pending)
 		s.mu.Unlock()
@@ -832,7 +874,7 @@ func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string, expectedChecks
 		return szErr
 	}
 	var crcBuf [64 << 10]byte
-	gotCRC, crcErr := crc32cColdFile(s.io, h.file, sz, crcBuf[:])
+	gotCRC, crcErr := crc32cColdFile(context.Background(), s.io, h.file, sz, crcBuf[:])
 	if crcErr != nil {
 		s.releaseHandle(h)
 		return crcErr

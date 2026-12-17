@@ -26,7 +26,9 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		}
 	}
 
-	r.reclaimMu.Lock()
+	if err := r.reclaimMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer r.reclaimMu.Unlock()
 
 	if r.closed.Load() || r.closing.Load() {
@@ -281,7 +283,9 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 		return 0, err
 	}
 
-	r.reclaimMu.Lock()
+	if err := r.reclaimMu.LockContext(ctx); err != nil {
+		return 0, err
+	}
 	defer r.reclaimMu.Unlock()
 
 	if r.closed.Load() || r.closing.Load() {
@@ -401,7 +405,9 @@ func (r *Runtime) ReclaimWALWithKeepReplay(ctx context.Context, keepReplayBytes 
 	if !r.ownWAL || r.wal == nil {
 		return 0, nil
 	}
-	r.reclaimMu.Lock()
+	if err := r.reclaimMu.LockContext(ctx); err != nil {
+		return 0, err
+	}
 	defer r.reclaimMu.Unlock()
 	if r.closed.Load() || r.closing.Load() {
 		return 0, ErrClosed

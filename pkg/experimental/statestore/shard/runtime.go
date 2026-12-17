@@ -206,7 +206,7 @@ type Runtime struct {
 
 	// take these locks before engine locks to keep checkpoint and install in
 	// the same order.
-	reclaimMu lockrank.Mutex[lockrank.RuntimeReclaim]
+	reclaimMu lockrank.ContextMutex[lockrank.RuntimeReclaim]
 	applyMu   lockrank.Mutex[lockrank.RuntimeApply]
 
 	// Stage runs under the engine ordering lock.  taking that lock again
@@ -1296,7 +1296,15 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 // WithReclaim protects a snapshot while the engine selects its files and pins
 // the WAL records needed for replay.
 func (r *Runtime) WithReclaim(fn func() error) error {
-	r.reclaimMu.Lock()
+	return r.WithReclaimContext(context.Background(), fn)
+}
+
+// WithReclaimContext stops waiting for the checkpoint when the snapshot
+// request ends.
+func (r *Runtime) WithReclaimContext(ctx context.Context, fn func() error) error {
+	if err := r.reclaimMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer r.reclaimMu.Unlock()
 	return fn()
 }

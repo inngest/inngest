@@ -930,7 +930,13 @@ func (s *QueueShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBy
 }
 
 func (s *QueueShard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
-	pinID, actualSnapLSN, qFiles, unpin, err := s.shard.PinSnapshotWithHandle(minSnapLSN)
+	return s.PinSnapshotWithHandleContext(context.Background(), minSnapLSN)
+}
+
+// PinSnapshotWithHandleContext releases the WAL pin if catchup stops during
+// the scan of the queue snapshot files.
+func (s *QueueShard) PinSnapshotWithHandleContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	pinID, actualSnapLSN, qFiles, unpin, err := s.shard.PinSnapshotWithHandleContext(ctx, minSnapLSN)
 	if err != nil {
 		return 0, 0, nil, nil, mapQueueError(err)
 	}
@@ -938,6 +944,7 @@ func (s *QueueShard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, act
 	if convErr != nil {
 		if unpin != nil {
 			unpin()
+			convErr = &shard.WALPinReleasedError{Err: convErr}
 		}
 		return 0, 0, nil, nil, convErr
 	}

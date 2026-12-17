@@ -281,11 +281,17 @@ func (t *Table) maybeSpillPointer(ptr queue.PointerKey) {
 }
 
 func (t *Table) spillPointerUpTo(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
+	return t.spillPointerUpToContext(context.Background(), ptr, kHot, persistedLSN)
+}
+
+func (t *Table) spillPointerUpToContext(ctx context.Context, ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
 	startGen := t.restoreGen.Load()
-	t.coldGateMu.Lock()
+	if err := t.coldGateMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer t.coldGateMu.Unlock()
 	if t.closed.Load() || t.restoreGen.Load() != startGen {
 		return nil
@@ -1866,12 +1872,16 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 // preserve exact single-accounting-point counts and never cause UAF or
 // double-decrements.
 func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
+	return t.spillFutureUpToContext(context.Background(), persistedLSN)
+}
+
+func (t *Table) spillFutureUpToContext(ctx context.Context, persistedLSN uint64) error {
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
 	startGen := t.restoreGen.Load()
 	for {
-		err, done := t.spillFutureBatch(persistedLSN, startGen)
+		err, done := t.spillFutureBatch(ctx, persistedLSN, startGen)
 		if err != nil {
 			return err
 		}
@@ -1881,8 +1891,10 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 	}
 }
 
-func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, bool) {
-	t.coldGateMu.Lock()
+func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, startGen uint64) (error, bool) {
+	if err := t.coldGateMu.LockContext(ctx); err != nil {
+		return err, false
+	}
 	defer t.coldGateMu.Unlock()
 	if t.closed.Load() || t.restoreGen.Load() != startGen {
 		return nil, true

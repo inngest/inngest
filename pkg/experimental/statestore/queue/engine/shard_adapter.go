@@ -1312,19 +1312,21 @@ func (a *ShardEngineAdapter) Checkpoint(
 		}
 		for _, ptr := range activePtrs {
 			if curP := tbl.persistedCommitLSN.Load(); curP > 0 {
-				if err := tbl.spillPointerUpTo(ptr, kHot, curP); err != nil {
+				if err := tbl.spillPointerUpToContext(ctx, ptr, kHot, curP); err != nil {
 					return shard.CheckpointResult{Err: err}
 				}
 			}
 		}
 		if curP := min(tbl.persistedCommitLSN.Load(), upTo); curP > 0 {
-			if err := tbl.spillFutureUpTo(curP); err != nil {
+			if err := tbl.spillFutureUpToContext(ctx, curP); err != nil {
 				return shard.CheckpointResult{Err: err}
 			}
 		}
 	}
 
-	tbl.coldGateMu.Lock()
+	if err := tbl.coldGateMu.LockContext(ctx); err != nil {
+		return shard.CheckpointResult{Err: err}
+	}
 	ckpt, wrote, err := tbl.checkpointCutUpToUnderColdGateLocked(ctx, upTo, persistCommit)
 	tbl.coldGateMu.Unlock()
 	if err != nil {

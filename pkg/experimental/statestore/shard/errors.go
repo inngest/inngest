@@ -332,6 +332,7 @@ func isBuiltinRuntimeControl(err error) bool {
 		errors.Is(err, ErrWALBehindEngine) ||
 		errors.Is(err, ErrSuffixAlreadyApplied) ||
 		errors.Is(err, wal.ErrWALClosed) ||
+		errors.Is(err, wal.ErrReplayLimit) ||
 		errors.Is(err, wal.ErrStaleTerm)
 }
 
@@ -342,3 +343,12 @@ func isBuiltinWALValidation(err error) bool {
 		errors.Is(err, wal.ErrInvalidTermBarrier) ||
 		errors.Is(err, wal.ErrTruncateBelowCommitted)
 }
+
+// WALPinReleasedError reports a failed snapshot that already released its
+// WAL pin.  catchup must wake reclaim because it received no unpin handle.
+type WALPinReleasedError struct {
+	Err error
+}
+
+func (e *WALPinReleasedError) Error() string { return e.Err.Error() }
+func (e *WALPinReleasedError) Unwrap() error { return e.Err }

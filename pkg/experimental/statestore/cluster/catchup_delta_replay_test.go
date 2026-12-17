@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,43 @@ func TestCatchupLateStartPreservesRetry(t *testing.T) {
 	require.True(t, chunk.OK, chunk.ErrMsg)
 }
 
+type canceledSnapshotScan struct {
+	FileSnapshotStore
+	coord  *wal.NodeWALCoordinator
+	sid    uint32
+	cancel context.CancelFunc
+}
+
+func (s canceledSnapshotScan) PinSnapshotWithHandleContext(ctx context.Context, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	unpin := s.coord.PinShard(s.sid, 1)
+	defer unpin()
+	s.cancel()
+	return 0, 0, nil, nil, &shard.WALPinReleasedError{Err: ctx.Err()}
+}
+
+func TestCatchupCanceledSnapshotScanWakesReclaim(t *testing.T) {
+	r, _, _, req := newDeltaReplayPrimary(t, 2)
+	req.NeedsFullSnapshot = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	coord := r.cfg.WALCoord
+	coord.RegisterShard(req.ShardID)
+	coord.UpdateCheckpoint(req.ShardID, 3)
+	r.snap = canceledSnapshotScan{r.snap, coord, req.ShardID, cancel}
+	var floors []uint64
+	r.cfg.OnCatchupUnpin = func() {
+		floor, _ := coord.EffectiveSafeLSN(req.ShardID)
+		floors = append(floors, floor)
+	}
+
+	resp := r.HandleCatchupStart(ctx, req)
+	require.False(t, resp.OK)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Equal(t, []uint64{3}, floors)
+	require.Zero(t, r.ActiveCatchupSessions())
+	require.Zero(t, r.Tail().Stats().Subscribers)
+}
+
 func TestCatchupCanceledDuringSnapshotPin(t *testing.T) {
 	r, _, _, req := newDeltaReplayPrimary(t, maxCatchupDeltaSegments+1)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -194,4 +232,21 @@ func TestCatchupDeltaAnchorMismatchStopsReplay(t *testing.T) {
 	require.True(t, resp.OK, resp.ErrMsg)
 	require.False(t, resp.DeltaMode)
 	require.Equal(t, anchorBytes, fs.Stats().BytesRead-before)
+}
+
+type failedSnapshotStart struct{ FileSnapshotStore }
+
+func (failedSnapshotStart) PinSnapshotWithHandle(uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	return 0, 0, nil, nil, context.Canceled
+}
+
+func TestCatchupCanceledBeforePinDoesNotWakeReclaim(t *testing.T) {
+	r, _, _, req := newDeltaReplayPrimary(t, 2)
+	req.NeedsFullSnapshot = true
+	r.snap = failedSnapshotStart{r.snap}
+	r.cfg.OnCatchupUnpin = func() { t.Error("unexpected unpin before snapshot acquired a pin") }
+	resp := r.HandleCatchupStart(t.Context(), req)
+	require.False(t, resp.OK)
+	require.Zero(t, r.ActiveCatchupSessions())
+	require.Zero(t, r.Tail().Stats().Subscribers)
 }

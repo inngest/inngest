@@ -1,12 +1,14 @@
 package lockrank
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 // TestLockUnlock runs in both builds.  it locks in rank order, so it passes
@@ -65,4 +67,27 @@ func TestRanksAreInOrder(t *testing.T) {
 	if want == 1 {
 		t.Fatal("ranks.go declares no rank")
 	}
+}
+
+func TestContextMutexCancelWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu ContextMutex[RuntimeReclaim]
+		mu.Lock()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- mu.LockContext(ctx) }()
+		synctest.Wait()
+		cancel(context.DeadlineExceeded)
+		if err := <-done; err != context.DeadlineExceeded {
+			t.Fatalf("lock returned %v", err)
+		}
+		mu.Unlock()
+		if err := mu.LockContext(ctx); err != context.DeadlineExceeded {
+			t.Fatalf("lock with expired deadline returned %v", err)
+		}
+		if err := mu.LockContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Unlock()
+	})
 }

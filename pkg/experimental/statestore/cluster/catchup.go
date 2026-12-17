@@ -13,6 +13,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -931,10 +932,25 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			hasReusable = true
 			instBefore = rs.SnapshotInstanceID()
 		}
-		pinID, actualSnapLSN, files, unpin, err = r.snap.PinSnapshotWithHandle(snapLSN)
+		if store, ok := r.snap.(interface {
+			PinSnapshotWithHandleContext(context.Context, uint64) (uint64, uint64, []SnapshotFile, func(), error)
+		}); ok {
+			pinID, actualSnapLSN, files, unpin, err = store.PinSnapshotWithHandleContext(ctx, snapLSN)
+		} else {
+			pinID, actualSnapLSN, files, unpin, err = r.snap.PinSnapshotWithHandle(snapLSN)
+		}
 		if err != nil {
+			var released *shard.WALPinReleasedError
+			if r.cfg.OnCatchupUnpin != nil && errors.As(err, &released) {
+				r.cfg.OnCatchupUnpin()
+			}
+			if errors.Is(err, context.Canceled) {
+				if _, cause := sess.isAborted(); cause != nil {
+					err = cause
+				}
+			}
 			r.abortCatchupSessionPtr(sess, err)
-			return rejectStart(false, catchupFailStartRejected, fmt.Sprintf("pin catchup snapshot: %v", err))
+			return rejectStart(false, classifyCatchupStartErr(err), fmt.Sprintf("pin catchup snapshot: %v", err))
 		}
 		if unpin != nil && r.cfg.OnCatchupUnpin != nil {
 			rawUnpin := unpin

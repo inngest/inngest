@@ -86,13 +86,13 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 		for _, ptr := range activePtrs {
 			if p := effectivePersisted(); p > 0 {
-				if err := t.spillPointerUpTo(ptr, kHot, p); err != nil {
+				if err := t.spillPointerUpToContext(ctx, ptr, kHot, p); err != nil {
 					return coldqueue.CheckpointData{}, false, err
 				}
 			}
 		}
 		if p := effectivePersisted(); p > 0 {
-			if err := t.spillFutureUpTo(p); err != nil {
+			if err := t.spillFutureUpToContext(ctx, p); err != nil {
 				return coldqueue.CheckpointData{}, false, err
 			}
 		}
@@ -113,7 +113,9 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	const maxPersistWaitYields = 16
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
-		t.coldGateMu.Lock()
+		if err := t.coldGateMu.LockContext(ctx); err != nil {
+			return coldqueue.CheckpointData{}, false, err
+		}
 		if t.closed.Load() {
 			t.coldGateMu.Unlock()
 			return coldqueue.CheckpointData{}, false, queue.ErrClosed
@@ -209,6 +211,9 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 	const maxCutPrepRetries = 16
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return coldqueue.CheckpointData{}, false, err
+		}
 		if attempt == 0 {
 			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
 				return coldqueue.CheckpointData{}, false, err

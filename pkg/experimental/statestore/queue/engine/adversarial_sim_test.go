@@ -258,13 +258,17 @@ func (w *simHookColdStore) AppendFIFO(
 }
 
 func (w *simHookColdStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uint64, error) {
+	return w.BeginPinSnapshotContext(context.Background(), minSnapLSN)
+}
+
+func (w *simHookColdStore) BeginPinSnapshotContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, error) {
 	w.mu.Lock()
 	fn := w.onBeforePinSnapshot
 	w.mu.Unlock()
 	if fn != nil {
 		fn(minSnapLSN)
 	}
-	return w.ODirectFIFOWheelStore.BeginPinSnapshot(minSnapLSN)
+	return w.ODirectFIFOWheelStore.BeginPinSnapshotContext(ctx, minSnapLSN)
 }
 
 func (w *simHookColdStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {

@@ -812,6 +812,24 @@ func TestBeginFinishAbortPendingSnapshotPin(t *testing.T) {
 	}
 	unpin()
 
+	cancelID, _, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var reads atomic.Int32
+	hfs.mu.Lock()
+	hfs.onReadAt = func(string, []byte, int64) error {
+		reads.Add(1)
+		cancel()
+		return nil
+	}
+	hfs.mu.Unlock()
+	if _, _, err := st.FinishPinSnapshotContext(ctx, cancelID); !errors.Is(err, context.Canceled) || reads.Load() != 1 {
+		t.Fatalf("canceled block scan returned %v after %d reads", err, reads.Load())
+	}
+
 	// AbortPendingPin releases PinnedCount cleanly.
 	abortID, _, err := st.BeginPinSnapshot(0)
 	if err != nil {
@@ -830,4 +848,67 @@ func TestBeginFinishAbortPendingSnapshotPin(t *testing.T) {
 		}
 	}
 	st.mu.Unlock()
+}
+
+type popWaitContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c popWaitContext) Done() <-chan struct{} {
+	close(c.waiting)
+	return c.Context.Done()
+}
+
+func TestBeginPinSnapshotCancelWaitingForPop(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	st, err := Open(Options{FS: newHookFS(9023), Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ptr := PointerHashFromUint64(1)
+	if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
+		makeTestItem(1, ptr, clk.NowMS()+1, clk.NowMS(), 1, 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	slab := st.stagingHead
+	if slab == nil {
+		st.mu.Unlock()
+		t.Fatal("missing staging slab")
+	}
+	slab.popping = true
+	slab.popDone = make(chan struct{})
+	st.mu.Unlock()
+	defer func() {
+		st.mu.Lock()
+		slab.popping = false
+		close(slab.popDone)
+		slab.popDone = nil
+		st.mu.Unlock()
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiting := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := st.BeginPinSnapshotContext(popWaitContext{ctx, waiting}, 0)
+		done <- err
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot did not wait for pop")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("snapshot error %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("snapshot kept waiting after cancellation")
+	}
 }

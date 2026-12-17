@@ -17,3 +17,6 @@ type Mutex[R any] struct {
 type RWMutex[R any] struct {
 	sync.RWMutex
 }
+
+func acquire[R any](any, bool) {}
+func release(any)              {}

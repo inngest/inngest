@@ -737,7 +737,7 @@ type Table struct {
 	// checkpoint encoding and disk fsyncs while keeping ColdQueueStore and
 	// ColdIndex consistent with the captured snapshot.
 	// Lock order: QueueReclaim (15) < QueueApply (16) < QueueColdGate (17) < QueueCommit (18).
-	coldGateMu lockrank.Mutex[lockrank.QueueColdGate]
+	coldGateMu lockrank.ContextMutex[lockrank.QueueColdGate]
 	cmu        lockrank.Mutex[lockrank.QueueCommit]
 	qmu        lockrank.Mutex[lockrank.QueueOrder]
 
