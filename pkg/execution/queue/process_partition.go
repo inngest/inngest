@@ -70,7 +70,11 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 	// processing the partition by N seconds, meaning the latency is increased by
 	// up to this period for scheduled items behind the concurrency limits.
 	_, err := Duration(ctx, shard.Name(), "partition_lease", q.Clock().Now(), func(ctx context.Context) (any, error) {
+		start := time.Now()
 		l, err := shard.PartitionLease(ctx, p, PartitionLeaseDuration)
+		if timing, ok := ctx.Value(scanTimingKey{}).(*scanTiming); ok {
+			recordMax(&timing.maxLease, time.Since(start))
+		}
 		p.LeaseID = l
 		return nil, err
 	})

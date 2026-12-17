@@ -209,21 +209,27 @@ func (q *queueProcessor) scan(ctx context.Context, dispatch DispatchFunc) error 
 }
 
 func (q *queueProcessor) ScanAccountPartitions(ctx context.Context, accountID uuid.UUID, peekLimit int64, peekUntil time.Time, metricShardName string, reportPeekedPartitions *int64, dispatch DispatchFunc) error {
+	timing := &scanTiming{start: time.Now()}
+	ctx = context.WithValue(ctx, scanTimingKey{}, timing)
 	partitions, err := q.Shard().PeekAccountPartitions(ctx, accountID, peekLimit, peekUntil, q.isSequential())
 	if err != nil {
 		return fmt.Errorf("could not peek account partitions: %w", err)
 	}
 
+	defer timing.log(ctx, q.Shard().Name(), "account", len(partitions), time.Since(timing.start))
 	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
 }
 
 // ScanGlobalPartitions scans the partiton of partitions across all fns.
 func (q *queueProcessor) ScanGlobalPartitions(ctx context.Context, peekLimit int64, peekUntil time.Time, metricShardName string, reportPeekedPartitions *int64, dispatch DispatchFunc) error {
+	timing := &scanTiming{start: time.Now()}
+	ctx = context.WithValue(ctx, scanTimingKey{}, timing)
 	partitions, err := q.Shard().PartitionPeek(ctx, q.isSequential(), peekUntil, peekLimit)
 	if err != nil {
 		return fmt.Errorf("could not peek global partitions: %w", err)
 	}
 
+	defer timing.log(ctx, q.Shard().Name(), "global", len(partitions), time.Since(timing.start))
 	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
 }
 

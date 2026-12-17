@@ -115,7 +115,11 @@ func (q *queueProcessor) LeaseItem(ctx context.Context, req LeaseItemRequest, di
 
 	backlog := ItemBacklog(ctx, *item)
 	shadowPartition := ItemShadowPartition(ctx, *item)
+	configStart := time.Now()
 	constraints := q.Options().PartitionConstraintConfigGetter(ctx, shadowPartition.Identifier())
+	if timing, ok := ctx.Value(scanTimingKey{}).(*scanTiming); ok {
+		recordMax(&timing.maxConstraints, time.Since(configStart))
+	}
 
 	// The following lease options simply specify some objects that are required during lease but were already generated.
 	leaseOptions := []LeaseOptionFn{
