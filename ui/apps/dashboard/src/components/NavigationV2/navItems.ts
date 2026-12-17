@@ -1,5 +1,4 @@
 import { RiCloudLine } from '@remixicon/react';
-import { computePreview } from '../Compute/preview';
 import type { ComponentType } from 'react';
 import { AIOverviewIcon } from '@inngest/components/icons/sections/AIOverview';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
@@ -36,15 +35,17 @@ export const workflow: NavGroupConfig = {
   items: [
     { label: 'Overview', route: '', Icon: OverviewIcon, exact: true },
     { label: 'Apps', route: 'apps', Icon: AppsIcon },
-    ...(computePreview
-      ? [{ label: 'Compute', route: 'compute', Icon: RiCloudLine }]
-      : []),
     { label: 'Functions', route: 'functions', Icon: FunctionsIcon },
     { label: 'Runs', route: 'runs', Icon: RunsIcon },
     { label: 'Event Types', route: 'event-types', Icon: EventsIcon },
     { label: 'Events', route: 'events', Icon: EventLogsIcon },
     { label: 'Sessions', route: 'sessions', Icon: SessionsIcon, beta: true },
   ],
+};
+
+export const deploy: NavGroupConfig = {
+  heading: 'Deploy',
+  items: [{ label: 'Compute', route: 'compute', Icon: RiCloudLine }],
 };
 
 export const monitor: NavGroupConfig = {

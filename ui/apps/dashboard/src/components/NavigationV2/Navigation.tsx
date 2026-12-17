@@ -1,9 +1,11 @@
 import type { Environment as EnvType } from '@/utils/environments';
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
+import { computePreview } from '@/components/Compute/preview';
 import KeysNavItem from './KeysNavItem';
 import NavSection from './NavSection';
 import {
   aiOverviewItem,
+  deploy,
   experimentsItem,
   manage,
   monitor,
@@ -60,6 +62,13 @@ export default function Navigation({ collapsed, activeEnv }: NavProps) {
         collapsed={collapsed}
         first
       />
+      {computePreview && (
+        <NavSection
+          group={deploy}
+          activeEnv={activeEnv}
+          collapsed={collapsed}
+        />
+      )}
       <NavSection group={monitor} activeEnv={activeEnv} collapsed={collapsed} />
       <NavSection group={ai} activeEnv={activeEnv} collapsed={collapsed} />
       <NavSection
