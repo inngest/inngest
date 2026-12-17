@@ -115,7 +115,7 @@ function KeyComponent() {
           </Alert>
         )}
       <div className="divide-subtle m-6 divide-y">
-        <Provider initialState={key}>
+        <Provider key={key.id} initialState={key}>
           <div className="pb-8">
             <div className="mb-8 flex items-center gap-2">
               <h2 className="text-lg font-semibold">{key.name}</h2>
