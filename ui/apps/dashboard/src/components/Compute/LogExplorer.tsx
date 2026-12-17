@@ -1,3 +1,4 @@
+import { useCopyToClipboard } from '@inngest/components/hooks/useCopyToClipboard';
 import { ComputeLabel } from './ComputeLabel';
 import { CopyButton } from '@inngest/components/CopyButton';
 import {
@@ -6,7 +7,7 @@ import {
   TooltipTrigger,
 } from '@inngest/components/Tooltip';
 import { MetricTooltip } from './MetricTooltip';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Pill } from '@inngest/components/Pill';
 import {
@@ -121,7 +122,7 @@ function Dot({ stream }: { stream: LogLine['stream'] }) {
   );
 }
 const compactColumns =
-  'grid grid-cols-[100px_72px_88px_minmax(0,1fr)_24px] gap-2 items-center pl-8 pr-3';
+  'grid grid-cols-[100px_72px_88px_minmax(0,1fr)_24px] gap-5 items-center pl-8 pr-3';
 const columns =
   'grid grid-cols-[128px_74px_118px_88px_minmax(0,1fr)_24px] gap-3 items-center pl-8 pr-4';
 function Line({
@@ -137,12 +138,7 @@ function Line({
 }) {
   const { message, json, error } = describeLine(line);
   const [expanded, setExpanded] = useState(false);
-  const [copy, setCopy] = useState('');
-  useEffect(() => {
-    if (!copy) return;
-    const timer = setTimeout(() => setCopy(''), 1800);
-    return () => clearTimeout(timer);
-  }, [copy]);
+  const { isCopying, handleCopyClick } = useCopyToClipboard();
   const [formatted, setFormatted] = useState(false);
   const content = (
     <>
@@ -237,7 +233,9 @@ function Line({
       <span
         className={cn(
           'absolute right-3 top-1.5 focus-within:opacity-100 group-hover:opacity-100',
-          !copy && !expanded && 'opacity-0 [@media(hover:none)]:opacity-100',
+          !isCopying &&
+            !expanded &&
+            'opacity-0 [@media(hover:none)]:opacity-100',
         )}
       >
         <CopyButton
@@ -245,24 +243,9 @@ function Line({
           iconOnly
           ariaLabel="Copy message"
           code={line.body}
-          isCopying={copy === 'Copied'}
-          handleCopyClick={async (text) => {
-            try {
-              await navigator.clipboard.writeText(text);
-              setCopy('Copied');
-            } catch {
-              setCopy('Copy failed');
-            }
-          }}
+          isCopying={isCopying}
+          handleCopyClick={handleCopyClick}
         />
-        {copy && (
-          <span
-            role="status"
-            className="bg-canvasBase absolute right-full top-0 whitespace-nowrap rounded px-2"
-          >
-            {copy}
-          </span>
-        )}
       </span>
       {expanded && (
         <div className="mx-8 mb-4 min-w-0 text-xs">
@@ -386,6 +369,26 @@ export function LogExplorer({
             onChange={(s) => setPeriod(s as WindowName)}
           />
         )}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              raw
+              kind="danger"
+              appearance={errorsOnly ? 'solid' : 'outlined'}
+              size="small"
+              aria-pressed={errorsOnly}
+              onClick={() => setErrorsOnly(!errorsOnly)}
+              className="h-7"
+              icon={<RiErrorWarningLine aria-hidden="true" />}
+              iconSide="left"
+              label="Errors only"
+            />
+          </TooltipTrigger>
+          <TooltipContent>
+            Matches error levels in JSON and common error messages. Some errors
+            may be missed.
+          </TooltipContent>
+        </Tooltip>
         {compact ? (
           <>
             <Filter
@@ -399,28 +402,6 @@ export function LogExplorer({
         ) : (
           <LogFilters filters={filters} />
         )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-pressed={errorsOnly}
-              onClick={() => setErrorsOnly(!errorsOnly)}
-              className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium',
-                errorsOnly
-                  ? 'bg-error text-error border-error'
-                  : 'border-muted hover:bg-canvasSubtle text-basis',
-              )}
-            >
-              <RiErrorWarningLine size={14} aria-hidden="true" />
-              Errors only
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>
-            Matches error levels in JSON and common error messages. Some errors
-            may be missed.
-          </TooltipContent>
-        </Tooltip>
         <Button
           kind="secondary"
           appearance="outlined"
@@ -436,7 +417,7 @@ export function LogExplorer({
       </div>
       {!compact && <Volume lines={lines} start={start} end={end} />}
       <div className="bg-canvasSubtle overflow-x-auto rounded-lg p-0.5 pt-0">
-        <div className={compact ? 'min-w-[530px]' : 'min-w-[760px]'}>
+        <div className={compact ? 'min-w-[578px]' : 'min-w-[760px]'}>
           <div
             className={cn(
               compact ? compactColumns : columns,

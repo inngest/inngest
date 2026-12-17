@@ -1,8 +1,9 @@
 import {
-  Popover,
-  PopoverTrigger,
-  PopoverContent,
-} from '@inngest/components/Popover';
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from '@inngest/components/DropdownMenu';
 import { Button } from '@inngest/components/Button';
 import {
   RiArrowDownSLine,
@@ -10,7 +11,7 @@ import {
   RiCloseLine,
   RiFilter3Line,
 } from '@remixicon/react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 export type LogFilter = {
@@ -21,6 +22,8 @@ export type LogFilter = {
 };
 
 export function LogFilters({ filters }: { filters: LogFilter[] }) {
+  const addButton = useRef<HTMLButtonElement>(null);
+  const triggers = useRef(new Map<string, HTMLButtonElement>());
   const [added, setAdded] = useState<string[]>([]);
   const [open, setOpen] = useState('');
   // Instance shortcuts in expanded log rows also activate a filter.
@@ -41,13 +44,18 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
             key={label}
             className="border-muted inline-flex h-7 max-w-full items-stretch rounded-md border text-xs"
           >
-            <Popover
+            <DropdownMenu
+              modal={false}
               open={open === label}
               onOpenChange={(next) => setOpen(next ? label : '')}
             >
-              <PopoverTrigger asChild>
+              <DropdownMenuTrigger asChild>
                 <button
                   type="button"
+                  ref={(node) => {
+                    if (node) triggers.current.set(label, node);
+                    else triggers.current.delete(label);
+                  }}
                   className="hover:bg-canvasSubtle data-[state=open]:bg-canvasSubtle inline-flex min-w-0 items-center gap-1.5 rounded-l-md px-2"
                 >
                   <span className="text-muted">{label}</span>
@@ -56,22 +64,22 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
                   </span>
                   <RiArrowDownSLine size={14} aria-hidden="true" />
                 </button>
-              </PopoverTrigger>
-              <PopoverContent
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                onEscapeKeyDown={() => triggers.current.get(label)?.focus()}
                 align="start"
                 aria-label={`Choose ${label}`}
                 collisionPadding={10}
-                className="max-h-64 min-w-40 rounded-lg border-subtle p-1 shadow-lg"
+                className="max-h-64 overflow-y-auto"
               >
                 {options.map((option) => (
-                  <button
-                    type="button"
+                  <DropdownMenuItem
                     key={option}
-                    aria-pressed={option === value}
-                    className="hover:bg-canvasSubtle focus-visible:bg-canvasSubtle flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm"
-                    onClick={() => {
+                    role="menuitemradio"
+                    aria-checked={option === value}
+                    onSelect={() => {
                       onChange(option);
-                      setOpen('');
+                      triggers.current.get(label)?.focus();
                     }}
                   >
                     <RiCheckLine
@@ -83,16 +91,17 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
                       )}
                     />
                     <span className="max-w-56 break-all">{option}</span>
-                  </button>
+                  </DropdownMenuItem>
                 ))}
-              </PopoverContent>
-            </Popover>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <button
               type="button"
               aria-label={`Remove ${label} filter`}
               className="border-subtle hover:bg-canvasSubtle text-muted hover:text-basis rounded-r-md border-l px-1.5"
               onClick={() => {
                 reset(filter);
+                requestAnimationFrame(() => addButton.current?.focus());
                 setAdded(order.filter((name) => name !== label));
                 setOpen('');
               }}
@@ -103,12 +112,18 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
         );
       })}
       {available.length > 0 && (
-        <Popover
+        <DropdownMenu
+          modal={false}
           open={open === 'add'}
-          onOpenChange={(next) => setOpen(next ? 'add' : '')}
+          onOpenChange={(next) =>
+            setOpen((current) =>
+              next ? 'add' : current === 'add' ? '' : current,
+            )
+          }
         >
-          <PopoverTrigger asChild>
+          <DropdownMenuTrigger asChild>
             <Button
+              ref={addButton}
               size="small"
               kind="secondary"
               appearance="outlined"
@@ -117,31 +132,27 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
               icon={<RiFilter3Line />}
               label="Add filter"
             />
-          </PopoverTrigger>
-          <PopoverContent
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            onEscapeKeyDown={() => addButton.current?.focus()}
             aria-label="Add filter"
             align="start"
             collisionPadding={10}
-            className="w-40 rounded-lg border-subtle p-1 shadow-lg"
-            onCloseAutoFocus={(event) => {
-              if (open) event.preventDefault();
-            }}
+            className="w-40"
           >
             {available.map(({ label }) => (
-              <button
-                type="button"
+              <DropdownMenuItem
                 key={label}
-                className="hover:bg-canvasSubtle focus-visible:bg-canvasSubtle block w-full rounded px-2 py-1.5 text-left text-sm"
-                onClick={() => {
+                onSelect={() => {
                   setAdded([...order, label]);
                   setOpen(label);
                 }}
               >
                 {label}
-              </button>
+              </DropdownMenuItem>
             ))}
-          </PopoverContent>
-        </Popover>
+          </DropdownMenuContent>
+        </DropdownMenu>
       )}
       {visible.length > 1 && (
         <button
@@ -149,6 +160,7 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
           className="text-muted hover:text-basis text-xs"
           onClick={() => {
             visible.forEach(reset);
+            requestAnimationFrame(() => addButton.current?.focus());
             setAdded([]);
             setOpen('');
           }}

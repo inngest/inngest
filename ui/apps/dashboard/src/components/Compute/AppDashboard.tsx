@@ -1,3 +1,5 @@
+import { TextCell, IDCell } from '@inngest/components/Table';
+import { ComputeTable } from './ComputeTable';
 import { MetricTooltip } from './MetricTooltip';
 import { useState } from 'react';
 import { Header } from '@inngest/components/Header/Header';
@@ -114,7 +116,7 @@ export function AppDashboard({
                   'Deployments',
                   'Logs',
                   'Syncs',
-                  ...(workers.length ? ['Workers'] : []),
+                  ...(method === 'Connect' ? ['Workers'] : []),
                 ].map((t) => (
                   <Tabs.Tab
                     key={t}
@@ -162,16 +164,18 @@ export function AppDashboard({
                       <button
                         className="border-subtle hover:bg-canvasSubtle rounded-lg border p-4 text-left"
                         onClick={() =>
-                          setTab(workers.length ? 'Workers' : 'Functions')
+                          setTab(method === 'Connect' ? 'Workers' : 'Functions')
                         }
                       >
                         <span className="text-muted text-sm">
-                          {workers.length
+                          {method === 'Connect'
                             ? 'Connected workers'
                             : 'Registered functions'}
                         </span>
                         <span className="mt-2 flex items-center justify-between text-2xl font-medium">
-                          {workers.length || functions.length}
+                          {method === 'Connect'
+                            ? workers.length
+                            : functions.length}
                           <RiArrowRightSLine size={18} />
                         </span>
                         <span className="text-muted text-xs">
@@ -346,45 +350,41 @@ export function AppDashboard({
                   </div>
                 </Tabs.Content>
                 <Tabs.Content value="Functions">
-                  <div className="bg-canvasSubtle overflow-auto rounded-lg p-0.5">
-                    <table className="w-full whitespace-nowrap text-left text-sm">
-                      <thead className="text-muted text-xs">
-                        <tr>
-                          {[
-                            'Function',
-                            'Trigger',
-                            'Runs · 24h',
-                            'Failed · 24h',
-                            'Success rate',
-                          ].map((s) => (
-                            <th className="px-4 py-3 font-medium" key={s}>
-                              {s}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="bg-canvasBase divide-light divide-y">
-                        {functions.map((f) => (
-                          <tr key={f.name} className="[&>td]:p-4">
-                            <td className="font-medium">{f.name}</td>
-                            <td>
-                              {f.triggers.map((t) => (
-                                <code key={t.value} className="block text-xs">
-                                  {t.type === 'CRON' ? 'Cron · ' : ''}
-                                  {t.value}
-                                </code>
-                              ))}
-                            </td>
-                            <td>{f.runs.toLocaleString()}</td>
-                            <td>{f.failed}</td>
-                            <td>
-                              {(100 - (100 * f.failed) / f.runs).toFixed(2)}%
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ComputeTable
+                    rows={functions}
+                    empty="No registered functions."
+                    columns={[
+                      {
+                        label: 'Function',
+                        render: (f) => <TextCell>{f.name}</TextCell>,
+                      },
+                      {
+                        label: 'Trigger',
+                        render: (f) =>
+                          f.triggers.map((t) => (
+                            <code key={t.value} className="block text-xs">
+                              {t.type === 'CRON' ? 'Cron · ' : ''}
+                              {t.value}
+                            </code>
+                          )),
+                      },
+                      {
+                        label: 'Runs · 24h',
+                        render: (f) => f.runs.toLocaleString(),
+                      },
+                      {
+                        label: 'Failed · 24h',
+                        render: (f) => f.failed.toLocaleString(),
+                      },
+                      {
+                        label: 'Success rate',
+                        render: (f) =>
+                          f.runs
+                            ? (100 - (100 * f.failed) / f.runs).toFixed(2) + '%'
+                            : '—',
+                      },
+                    ]}
+                  />
                 </Tabs.Content>
                 <Tabs.Content value="Deployments">
                   <Deployments appName={app.name} open={setDetail} />
@@ -396,46 +396,34 @@ export function AppDashboard({
                   <AppSyncs syncs={syncs} />
                 </Tabs.Content>
                 <Tabs.Content value="Workers">
-                  <div className="bg-canvasSubtle overflow-auto rounded-lg p-0.5">
-                    <table className="w-full whitespace-nowrap text-left text-sm">
-                      <thead className="text-muted text-xs">
-                        <tr>
-                          {[
-                            'Instance',
-                            'Status',
-                            'App version',
-                            'Concurrency limit',
-                            'Connected',
-                            'Last heartbeat',
-                          ].map((s) => (
-                            <th key={s} className="px-4 py-3 font-medium">
-                              {s}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="bg-canvasBase divide-light divide-y">
-                        {workers.map((w) => (
-                          <tr key={w.id} className="[&>td]:p-4">
-                            <td>
-                              <code>{w.instanceID}</code>
-                            </td>
-                            <td>
-                              <Status
-                                status={
-                                  w.status === 'READY' ? 'Ready' : w.status
-                                }
-                              />
-                            </td>
-                            <td>{w.appVersion}</td>
-                            <td>{w.maxWorkerConcurrency}</td>
-                            <td>{utc(w.connectedAt)}</td>
-                            <td>{utc(w.lastHeartbeatAt)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ComputeTable
+                    rows={workers}
+                    empty="No connected workers."
+                    columns={[
+                      {
+                        label: 'Instance',
+                        render: (w) => <IDCell>{w.instanceID}</IDCell>,
+                      },
+                      {
+                        label: 'Status',
+                        render: (w) => (
+                          <Status
+                            status={w.status === 'READY' ? 'Ready' : w.status}
+                          />
+                        ),
+                      },
+                      { label: 'App version', render: (w) => w.appVersion },
+                      {
+                        label: 'Concurrency limit',
+                        render: (w) => w.maxWorkerConcurrency,
+                      },
+                      { label: 'Connected', render: (w) => utc(w.connectedAt) },
+                      {
+                        label: 'Last heartbeat',
+                        render: (w) => utc(w.lastHeartbeatAt),
+                      },
+                    ]}
+                  />
                 </Tabs.Content>
               </div>
             </Tabs>

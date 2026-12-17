@@ -1,3 +1,4 @@
+import Toaster from '../Toast/Toaster';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@inngest/components/Tooltip';
@@ -43,6 +44,7 @@ if (import.meta.env.DEV) {
       <TooltipProvider>
         <main className="bg-canvasBase text-basis flex h-screen flex-col">
           <Preview />
+          <Toaster />
         </main>
       </TooltipProvider>
     </QueryClientProvider>,

@@ -1,4 +1,7 @@
-import { ComputeLabel } from './ComputeLabel';
+import { useCopyToClipboard } from '@inngest/components/hooks/useCopyToClipboard';
+import { CopyButton } from '@inngest/components/CopyButton';
+import { IDCell } from '@inngest/components/Table';
+import { ComputeTable } from './ComputeTable';
 import { SummaryCards } from './SummaryCards';
 import { Button } from '@inngest/components/Button';
 import {
@@ -10,7 +13,6 @@ import {
   RiCheckboxCircleFill,
   RiLoader4Line,
   RiArrowRightSLine,
-  RiBox3Line,
 } from '@remixicon/react';
 import { useState, useRef, useEffect } from 'react';
 import { Pill } from '@inngest/components/Pill';
@@ -46,6 +48,14 @@ export function Status({ status }: { status: string }) {
     </Pill>
   );
 }
+function durationLabel({ duration }: Deployment) {
+  const minutes = Math.floor(duration / 60);
+  const seconds = duration % 60;
+  return minutes
+    ? [minutes + 'm', seconds ? seconds + 's' : ''].join(' ').trim()
+    : seconds + 's';
+}
+
 export function elapsed(d: Deployment) {
   const age = (now - d.started) / 1000;
   const [seconds, unit]: [number, Intl.RelativeTimeFormatUnit] =
@@ -61,6 +71,28 @@ export function elapsed(d: Deployment) {
     unit,
   );
 }
+function DeploymentID({ id }: { id: string }) {
+  const { isCopying, handleCopyClick } = useCopyToClipboard();
+  return (
+    <div className="group flex items-center gap-1">
+      <IDCell>{id}</IDCell>
+      <span
+        onClick={(event) => event.stopPropagation()}
+        className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+      >
+        <CopyButton
+          size="small"
+          iconOnly
+          code={id}
+          ariaLabel="Copy deployment ID"
+          isCopying={isCopying}
+          handleCopyClick={handleCopyClick}
+        />
+      </span>
+    </div>
+  );
+}
+
 export function Deployments({
   open,
   appName,
@@ -109,60 +141,37 @@ export function Deployments({
           onChange={setStatus}
         />
       </div>
-      <div className="bg-canvasSubtle overflow-x-auto rounded-lg p-0.5 pt-0">
-        <table className="w-full whitespace-nowrap text-left text-sm [@container(max-width:980px)]:[&_tr>:nth-child(5)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(4)]:hidden [@container(max-width:740px)]:[&_tr>*]:!px-2">
-          <thead className="text-muted text-xs">
-            <tr>
-              {[
-                'App',
-                'Version',
-                'Status',
-                'Duration',
-                'Deployment ID',
-                'Started',
-                '',
-              ].map((s) => (
-                <th key={s} className="h-9 px-4 font-medium">
-                  <ComputeLabel label={s} />
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="bg-canvasBase divide-light divide-y">
-            {rows.map((d) => (
-              <tr
-                key={d.id}
-                className="hover:bg-canvasSubtle cursor-pointer [&>td]:px-4 [&>td]:py-4"
-                onClick={() => open(d)}
-              >
-                <td>
-                  <button className="flex items-center gap-2 font-medium">
-                    <RiBox3Line size={17} />
-                    {d.app}
-                  </button>
-                </td>
-                <td>{d.version}</td>
-                <td>
-                  <Status status={d.status} />
-                </td>
-                <td>{d.duration}s</td>
-                <td>
-                  <button className="hover:text-link font-mono text-xs hover:underline">
-                    {d.id}
-                  </button>
-                </td>
-                <td>{elapsed(d)}</td>
-                <td>
-                  <RiArrowRightSLine size={16} />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {!rows.length && (
-          <p className="p-6 text-center">No matching deployments.</p>
-        )}
-      </div>
+      <ComputeTable
+        rows={rows}
+        onOpen={open}
+        empty="No matching deployments."
+        className="[@container(max-width:540px)]:[&_tr>:nth-child(2)]:hidden [@container(max-width:540px)]:[&_tr>:nth-child(6)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(4)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(5)]:hidden"
+        columns={[
+          {
+            label: 'App',
+            render: (d) => (
+              <span className="font-medium">
+                {d.app}
+                <span className="text-muted hidden text-xs font-normal [@container(max-width:540px)]:block">
+                  {d.version} · {elapsed(d)}
+                </span>
+              </span>
+            ),
+          },
+          { label: 'Version', render: (d) => d.version },
+          { label: 'Status', render: (d) => <Status status={d.status} /> },
+          { label: 'Duration', render: durationLabel },
+          {
+            label: 'Deployment ID',
+            render: (d) => <DeploymentID id={d.id} />,
+          },
+          { label: 'Started', render: elapsed },
+          {
+            label: '',
+            render: () => <RiArrowRightSLine size={16} aria-hidden="true" />,
+          },
+        ]}
+      />
     </div>
   );
 }
@@ -219,13 +228,15 @@ export function DeploymentDetail({
       aria-label="Deployment details"
     >
       <div className="mx-auto max-w-[1320px] px-6 py-6 [container-type:inline-size]">
-        <button
-          className="text-muted hover:text-basis mb-6 flex items-center gap-1.5 text-sm"
+        <Button
+          kind="secondary"
+          appearance="ghost"
+          className="text-muted mb-5 -ml-2"
+          icon={<RiArrowLeftLine />}
+          iconSide="left"
+          label={`Back to ${origin}`}
           onClick={onClose}
-        >
-          <RiArrowLeftLine size={16} />
-          Back to {origin}
-        </button>
+        />
         <div className="mb-6 flex flex-wrap items-center gap-3">
           <h1
             ref={heading}
@@ -254,10 +265,7 @@ export function DeploymentDetail({
             },
             {
               label: building || syncing ? 'Elapsed' : 'Duration',
-              value:
-                d.duration >= 60
-                  ? Math.floor(d.duration / 60) + 'm ' + (d.duration % 60) + 's'
-                  : d.duration + 's',
+              value: durationLabel(d),
               icon: <RiTimerLine size={16} />,
             },
             {

@@ -70,7 +70,7 @@ export function ComputeDashboard({
               />
             ))}
           </Tabs.List>
-          <div className="min-h-0 flex-1 overflow-auto px-5 py-8">
+          <div className="min-h-0 flex-1 overflow-auto p-5">
             <Tabs.Content value="Overview">
               <Overview
                 openApp={(app) => openApp(app.name)}

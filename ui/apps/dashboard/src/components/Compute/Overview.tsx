@@ -1,3 +1,6 @@
+import { TextCell } from '@inngest/components/Table';
+import { Card } from '@inngest/components/Card';
+import { ComputeTable } from './ComputeTable';
 import { MetricTooltip } from './MetricTooltip';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
@@ -43,7 +46,7 @@ export function ResourceUsage({
   });
   return (
     <section className="border-subtle min-w-0 space-y-4 rounded-lg border p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-medium">Resource usage</h2>
         {appName ? (
           <span className="text-muted text-xs">Last 24 hours · UTC</span>
@@ -74,7 +77,10 @@ export function ResourceUsage({
             tickLine={false}
             axisLine={false}
             fontSize={12}
-            interval={11}
+            ticks={data
+              .filter((_, i) => i % 12 === 0)
+              .map((point) => point.time)}
+            minTickGap={16}
           />
           <YAxis
             width={42}
@@ -167,8 +173,8 @@ function UsageRing({ label, value }: { label: string; value: number }) {
             value >= 90
               ? 'text-error'
               : value >= 70
-              ? 'text-amber-600'
-              : 'text-emerald-600'
+              ? 'text-warning'
+              : 'text-success'
           }
         />
       </svg>
@@ -210,43 +216,49 @@ function HostedApps({ open }: { open: (app: App) => void }) {
           onChange={setStatus}
         />
       </div>
-      <div className="bg-canvasSubtle overflow-x-auto rounded-lg p-0.5 pt-0">
-        <div className="text-muted grid h-10 min-w-[760px] grid-cols-[130px_2fr_1fr_1fr_1fr_16px] items-center gap-3 px-4 text-xs font-medium">
-          {[
-            'Status',
-            'App',
-            'CPU & memory',
-            'Connectivity',
-            'Last deployment',
-          ].map((s) => (
-            <span key={s}>{s}</span>
-          ))}
-        </div>
-        {rows.map((a) => (
-          <button
-            key={a.name}
-            onClick={() => open(a)}
-            className="bg-canvasBase hover:bg-canvasSubtle border-light grid w-full min-w-[760px] grid-cols-[130px_2fr_1fr_1fr_1fr_16px] items-center gap-3 border-b px-4 py-3 text-left text-sm"
-          >
-            <span>
-              <Status status={a.status} />
-            </span>
-            <strong className="break-all font-medium">{a.name}</strong>
-            <span className="text-subtle space-y-1 text-xs">
-              <UsageRing label="CPU" value={a.cpu} />
-              <UsageRing label="RAM" value={a.memory} />
-            </span>
-            <span className="text-muted text-xs">
-              {a.workers === null ? 'Serve' : a.workers + ' workers'}
-            </span>
-            <span className="text-muted text-xs">
-              {a.active ? elapsed(a.active) : '—'}
-            </span>
-            <RiArrowRightSLine size={16} />
-          </button>
-        ))}
-        {!rows.length && <p className="p-6 text-center">No matching apps.</p>}
-      </div>
+      <ComputeTable
+        rows={rows}
+        onOpen={open}
+        empty="No matching apps."
+        columns={[
+          { label: 'Status', render: (a) => <Status status={a.status} /> },
+          {
+            label: 'App',
+            render: (a) => <TextCell>{a.name}</TextCell>,
+          },
+          {
+            label: 'CPU & memory',
+            render: (a) => (
+              <div className="text-subtle space-y-1 text-xs">
+                <UsageRing label="CPU" value={a.cpu} />
+                <UsageRing label="RAM" value={a.memory} />
+              </div>
+            ),
+          },
+          {
+            label: 'Connectivity',
+            render: (a) => (
+              <span className="text-muted text-xs">
+                {a.workers === null
+                  ? 'Serve'
+                  : a.workers + (a.workers === 1 ? ' worker' : ' workers')}
+              </span>
+            ),
+          },
+          {
+            label: 'Last deployment',
+            render: (a) => (
+              <span className="text-muted text-xs">
+                {a.active ? elapsed(a.active) : '—'}
+              </span>
+            ),
+          },
+          {
+            label: '',
+            render: () => <RiArrowRightSLine size={16} aria-hidden="true" />,
+          },
+        ]}
+      />
     </section>
   );
 }
@@ -282,12 +294,13 @@ export function Overview({
           ['Compute time', days === 7 ? '142 h' : '24 h'],
           ['Estimated cost', days === 7 ? '$12.48' : '$2.11'],
         ].map(([label, value]) => (
-          <div
+          <Card
             key={label}
-            className="border-subtle rounded-lg border px-5 py-4"
+            className="rounded-lg"
+            contentClassName="rounded-lg px-5 py-4"
           >
             <div className="text-muted text-sm font-medium">{label}</div>
-            <div className="mt-2 flex items-center gap-2 text-[28px] font-medium leading-8">
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[28px] font-medium leading-8">
               {value}
               {label === 'Deployments' && failed > 0 && (
                 <Pill
@@ -300,12 +313,12 @@ export function Overview({
                 </Pill>
               )}
             </div>
-          </div>
+          </Card>
         ))}
       </div>
-      <div className="grid gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]">
+      <div className="grid grid-cols-1 gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]">
         <ResourceUsage days={days} />
-        <section className="bg-canvasSubtle rounded-lg p-0.5">
+        <section className="bg-canvasSubtle min-w-0 rounded-lg p-0.5 [container-type:inline-size]">
           <div className="flex h-10 items-center justify-between px-4">
             <h2 className="text-muted text-sm">Recent deployments</h2>
             <Button
@@ -320,7 +333,7 @@ export function Overview({
             {recent.slice(0, 4).map((d) => (
               <button
                 key={d.id}
-                className="hover:bg-canvasSubtle flex w-full items-center gap-3 px-4 py-3 text-left text-sm"
+                className="hover:bg-canvasSubtle flex w-full items-center gap-3 px-4 py-3 text-left text-sm [@container(max-width:420px)]:gap-1.5 [@container(max-width:420px)]:px-2"
                 onClick={() => openDeployment(d)}
               >
                 <span className="flex-1 truncate font-medium">
@@ -330,7 +343,7 @@ export function Overview({
                   </small>
                 </span>
                 <Status status={d.status} />
-                <span className="text-muted w-24 text-right text-xs">
+                <span className="text-muted w-24 text-right text-xs [@container(max-width:420px)]:w-16">
                   {elapsed(d)}
                 </span>
                 <RiArrowRightSLine size={16} />
