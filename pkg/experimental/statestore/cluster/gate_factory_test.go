@@ -3089,6 +3089,12 @@ func runGateAcknowledgedWriteDurabilityChaosForFactory(t *testing.T, f gateEngin
 				rf:             prof.rf,
 				reportInterval: 300 * time.Millisecond,
 				prodTopology:   prof.prodTopology,
+				// each kind has one shard, so the default RF=1 circuit breaker
+				// blocks every shrink to one copy.  the partition rounds need
+				// the primary to drop the follower it cannot reach.
+				controllerCfg: &cluster.ControllerConfig{
+					RF1CircuitBreakerRatio: 1,
+				},
 			}
 			f.ConfigureNode(&opts, 1)
 			gc := newGateCluster(t, opts)

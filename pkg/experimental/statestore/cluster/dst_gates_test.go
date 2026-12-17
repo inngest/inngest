@@ -3381,7 +3381,13 @@ func runGateAcknowledgedWriteDurabilityChaosRun(t *testing.T, numSeeds int) {
 				numIdemShards:  1,
 				reportInterval: 300 * time.Millisecond,
 				prodTopology:   prof.prodTopology,
-				traceSink:      chaosConformSink(&conformRec),
+				// each kind has one shard, so the default RF=1 circuit breaker
+				// blocks every shrink to one copy.  the partition rounds need
+				// the primary to drop the follower it cannot reach.
+				controllerCfg: &cluster.ControllerConfig{
+					RF1CircuitBreakerRatio: 1,
+				},
+				traceSink: chaosConformSink(&conformRec),
 				engineOpts: []engine.Option{
 					engine.WithArenaBytes(4 << 20),
 					engine.WithMaxOverflowBytes(4 << 20),

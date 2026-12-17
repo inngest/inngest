@@ -31,6 +31,9 @@ func TestCheckExpandLockedFinishesUnderContinuousUncommittedWrites(t *testing.T)
 		readyCh     = make(chan string, 1)
 		nextHeadLSN atomic.Uint64
 		f2Batches   atomic.Int32
+		// readyAfter is the f2 batch count when the expansion finished.  the
+		// replicator keeps sending batches to f2 after that.
+		readyAfter atomic.Int32
 	)
 	nextHeadLSN.Store(10)
 
@@ -99,6 +102,7 @@ func TestCheckExpandLockedFinishesUnderContinuousUncommittedWrites(t *testing.T)
 		Clock:       clk,
 		ResolveAddr: func(id string) string { return id },
 		OnExpandingReady: func(peerID, _ string) {
+			readyAfter.CompareAndSwap(0, f2Batches.Load())
 			readyPeer.Store(peerID)
 			select {
 			case readyCh <- peerID:
@@ -135,7 +139,8 @@ func TestCheckExpandLockedFinishesUnderContinuousUncommittedWrites(t *testing.T)
 
 	require.Equal(t, "f2", readyPeer.Load())
 	require.Greater(t, rep.HeadLSN(), uint64(11))
-	require.LessOrEqual(t, f2Batches.Load(), int32(5))
+	require.Positive(t, readyAfter.Load())
+	require.LessOrEqual(t, readyAfter.Load(), int32(5))
 }
 
 // TestCheckExpandLockedWaitsForCommittedAndIgnoresBootIDChange verifies that

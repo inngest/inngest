@@ -2374,9 +2374,10 @@ func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
 			return nd.Replica(runSID) != nil && nd.Replica(runSID).IsOpen()
 		}, 5*time.Second, 10*time.Millisecond)
 
-		// Write enough runs and flush them to cold to roll multiple sealed WAL
-		// segments without advancing the SimClock anywhere near 30s.
-		for i := range 24 {
+		// write and flush runs until two sealed WAL segments exist, without
+		// advancing the SimClock.  a reclaim pass that a report of openAndStart
+		// woke can free sealed segments while the writes run.
+		for i := 0; i < 96 && nd.WALCoordinator().WAL().Stats().SealedSegments < 2; i++ {
 			id := ulid.MustNew(uint64(clk.NowMS()+int64(restart*1000+i)), bytes.NewReader(rng.Bytes(10)))
 			_, err := nd.Engine(runSID).CreateRecord(ctx, record.CreateRecordReq{
 				ID:     id,
