@@ -977,11 +977,8 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 	return nil
 }
 
-// ScrubStep performs one bounded, cursor-resumable scrub step across the item
-// ('i') and group ('g') prefixes, deleting aborted-epoch records, dead live
-// records (masked by committed delete markers or where isDead returns true),
-// and committed delete markers in the same atomic batch as the older versions
-// they mask.  Runs without locking p.mu across Pebble I/O.
+// ScrubStep removes dead records and old locations through the checkpoint
+// at maxEpoch.  it releases p.mu during I/O so readers can proceed.
 func (p *PebbleColdIndex) ScrubStep(
 	ctx context.Context,
 	cursor *ColdIndexScrubCursor,
@@ -1265,6 +1262,7 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 		hasCurGroup := false
 		var deleteAll bool
 		var maxDeletedMut uint64
+		var kept ColdIndexEntry
 		var sawValidInRange bool
 		var maxSeenLiveMut uint64
 		var groupDeletes [][]byte
@@ -1313,6 +1311,7 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 				}
 				copy(curGroupPrefix[:groupPreLen], pk[:groupPreLen])
 				hasCurGroup = true
+				kept = ColdIndexEntry{}
 				deleteAll = false
 				maxDeletedMut = 0
 				sawValidInRange = false
@@ -1358,16 +1357,18 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 							groupDeletes = append(groupDeletes, bytes.Clone(pk))
 						} else {
 							masked := deleteAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut)
-							if masked {
-								groupDeletes = append(groupDeletes, bytes.Clone(pk))
-							} else if isDead != nil {
+							discard := masked || kept.supersedesLocation(&entry)
+							if !discard && isDead != nil {
 								ptrInfo, pErr := resolvePtrInfo(entry.PointerHash)
 								if pErr != nil {
 									return false, pErr
 								}
-								if isDead(entry, ptrInfo) {
-									groupDeletes = append(groupDeletes, bytes.Clone(pk))
-								}
+								discard = isDead(entry, ptrInfo)
+							}
+							if discard {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							} else {
+								kept = entry
 							}
 						}
 

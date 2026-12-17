@@ -199,6 +199,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
 		"QueueColdCopies.cfg:QueueColdCopies.tla" \
+		"QueueColdCopies_Repair.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \

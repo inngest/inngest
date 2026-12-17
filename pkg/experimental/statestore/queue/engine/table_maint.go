@@ -736,6 +736,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	}
 
 	// 3. Bounded defrag pass across 0x10/0x11/0x12 blocks (persisted tombstones only).
+	var dStats coldqueue.DefragStats
 	if hasMaint && ctx.Err() == nil {
 		var minAgeRewriteLSN, scrubBarrierLSN uint64
 		if persistedLSN > 0 {
@@ -753,7 +754,12 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			}
 		}
 		var defragInconclusive atomic.Bool
-		dStats, err := maintStore.DefragStepItems(
+		var err error
+		var maxMoves int
+		if t.coldIdx != nil {
+			maxMoves = maxColdRelocations
+		}
+		dStats, err = maintStore.DefragStepItems(
 			ctx,
 			coldqueue.DefragOptions{
 				NowMS:                nowMS,
@@ -762,6 +768,8 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				ScrubBarrierLSN:      scrubBarrierLSN,
 				CanStampScrubBarrier: func() bool { return !defragInconclusive.Load() },
 				MaxScrubBlocks:       4,
+				MaxRelocations:       maxMoves,
+				WheelScrubCooldownMS: 5000,
 			},
 			t.makeWheelCopyCheckUpToTracked(persistedLSN, &defragInconclusive),
 		)
@@ -795,11 +803,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		}
 	}
 
+	t.queuePendingIdxDeletesLocked(allDelKeys)
+	recordMaintErr(t.finishDefragLocked(ctx, dStats))
 	if hasMaint && ctx.Err() == nil && maintErr == nil {
 		t.clearColdMaintErr()
 	}
-
-	t.queuePendingIdxDeletesLocked(allDelKeys)
 
 	// 3b. Conservative evictedShallowTombSafeLSN reset & bounded cursor-resumable
 	//     sweep so evicted shallow 'q' pointers never pin tombstone GC forever

@@ -685,6 +685,12 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	if cutEpoch > t.committedSpillEpoch.Load() {
 		t.committedSpillEpoch.Store(cutEpoch)
+		// the previous item and group records must survive until the
+		// checkpoint includes the new locations.  only then request a scrub.
+		if t.pendingHintWrites >= maxColdRelocations {
+			t.coldPtrVersionWriteSeq.Add(coldPtrVersionScrubThreshold)
+			t.pendingHintWrites = 0
+		}
 	}
 	var ckptLiveColdPtrs map[coldqueue.PointerHash]struct{}
 	var ckptColdItems int64
@@ -1099,6 +1105,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.unhydratedDeltaCount.Store(0)
 	t.shallowColdPtrCount.Store(0)
 	t.hasEverUsedShallowCold.Store(false)
+	t.pendingHintWrites = 0
 	t.coldPtrVersionWriteSeq.Store(0)
 	t.coldPtrVersionScrubbedSeq = 0
 	t.resetColdScrubLocked()

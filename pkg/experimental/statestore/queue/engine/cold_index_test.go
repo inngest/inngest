@@ -1064,6 +1064,85 @@ func TestPebbleColdIndex_ConcurrentPinCloseAndInstallIO(t *testing.T) {
 	})
 }
 
+func TestColdIndex_ScrubRelocatedHints(t *testing.T) {
+	cache := pebble.NewCache(4 << 20)
+	defer cache.Unref()
+	for _, b := range coldIndexBackends(cache) {
+		t.Run(b.name, func(t *testing.T) {
+			idx := b.open(t)
+			entry := makeTestColdEntry("relocated", 1, 2, 1000, 10, 11, 7, 1, 1, coldqueue.BlockTypeWheelBucket, true, true)
+			write := func(epoch, mut uint64) {
+				t.Helper()
+				e := entry
+				e.ColdLoc.BlockEpoch = epoch
+				e.MutLSN = mut
+				require.NoError(t, idx.WriteSpillBatch(epoch, ColdSpillBatch{Items: []ColdIndexEntry{e}}))
+			}
+			check := func(src ColdIndex, at, epoch, mut uint64) {
+				t.Helper()
+				want := entry
+				want.ColdLoc.BlockEpoch = epoch
+				want.MutLSN = mut
+				got, ok, err := src.GetItem(entry.ItemIDHash, at, nil)
+				require.NoError(t, err)
+				require.True(t, ok)
+				assertColdEntryEqual(t, want, got, epoch, true)
+				group, err := src.ItemsByGroup(entry.GroupID, at, nil)
+				require.NoError(t, err)
+				require.Len(t, group, 1)
+				assertColdEntryEqual(t, want, group[0], epoch, false)
+			}
+			scrub := func(cut uint64, aborted []EpochRange, wantDeleted int) {
+				t.Helper()
+				var cursor ColdIndexScrubCursor
+				var deleted int
+				for steps := 0; ; steps++ {
+					require.Less(t, steps, 32)
+					st, err := idx.ScrubStep(t.Context(), &cursor, 1, cut, aborted, nil)
+					require.NoError(t, err)
+					deleted += st.Deleted
+					if st.Done {
+						break
+					}
+				}
+				require.Equal(t, wantDeleted, deleted)
+			}
+
+			// neither the aborted move nor a move above the checkpoint
+			// can replace the location that recovery needs at epoch 2.
+			write(1, 20)
+			write(2, 11)
+			write(3, 11)
+			write(4, 11)
+			scrub(3, []EpochRange{{From: 3, To: 3}}, 2)
+			check(idx, 3, 2, 11)
+			check(idx, 4, 4, 11)
+			pinID, files, unpin, err := idx.PinSnapshotWithHandle()
+			require.NoError(t, err)
+			defer unpin()
+			write(5, 11)
+			write(6, 11)
+			scrub(5, nil, 4)
+			check(idx, 4, 1, 20)
+			check(idx, 5, 5, 11)
+			check(idx, 6, 6, 11)
+			scrub(5, nil, 0)
+			snapshot := b.open(t)
+			transferColdIdxSnapshot(t, idx, pinID, files, snapshot)
+			check(snapshot, 2, 2, 11)
+			check(snapshot, 4, 4, 11)
+
+			// a finite marker exposes the earlier mutation with a larger LSN.
+			require.NoError(t, idx.MarkDeleted(7, []ColdIndexDeleteKey{{
+				ItemIDHash: entry.ItemIDHash, GroupID: entry.GroupID, MaxMutLSN: 11,
+			}}))
+			check(idx, 7, 1, 20)
+			scrub(7, nil, 6)
+			check(idx, 7, 1, 20)
+		})
+	}
+}
+
 func TestColdIndex_ScrubStepDeletesDeadAbortedAndMarkers(t *testing.T) {
 	sharedCache := pebble.NewCache(8 << 20)
 	defer sharedCache.Unref()

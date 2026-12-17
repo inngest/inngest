@@ -704,6 +704,7 @@ type Table struct {
 	defaultProvTTLMS          int64
 	defaultLeaseTTL           int64
 	defragAgeRewriteLSNWindow uint64
+	defragStats               atomic.Pointer[ColdDefragStats]
 	leaseTokenPrefix          uint64
 	coldPtrEvictionEnabled    bool
 	coldRunEvictionEnabled    bool
@@ -813,6 +814,7 @@ type Table struct {
 	shallowColdPtrCount       atomic.Int64
 	shallowSpillInFlight      atomic.Int64
 	hasEverUsedShallowCold    atomic.Bool
+	pendingHintWrites         uint64 // guarded by coldGateMu
 	coldPtrVersionWriteSeq    atomic.Uint64
 	coldPtrVersionScrubbedSeq uint64 // guarded by coldGateMu
 	// Conservative minimum tombstone LSN still potentially required by any
@@ -2182,8 +2184,15 @@ func (t *Table) lookupLiveColdItemErr(itemKey queue.ItemKey) (ColdIndexEntry, qu
 	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
 	}
-	maxValid, aborted := t.coldIdxReadState()
-	return t.lookupLiveColdItemErrAt(itemKey, maxValid, aborted)
+	// a scrub can remove the old location after a checkpoint commits
+	// the new one.  retry if that checkpoint passed this reader's view.
+	for {
+		maxValid, aborted := t.coldIdxReadState()
+		ent, ptr, found, err := t.lookupLiveColdItemErrAt(itemKey, maxValid, aborted)
+		if err != nil || maxValid >= t.committedSpillEpoch.Load() {
+			return ent, ptr, found, err
+		}
+	}
 }
 
 func (t *Table) lookupLiveColdItemErrAt(itemKey queue.ItemKey, maxValid uint64, aborted []EpochRange) (ColdIndexEntry, queue.PointerKey, bool, error) {
@@ -2435,6 +2444,7 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
 	t.resetColdScrubLocked()
+	t.pendingHintWrites = 0
 	t.committedSpillEpoch.Store(committedEpoch)
 
 	var aborted []EpochRange

@@ -477,6 +477,7 @@ func (m *MemColdIndex) ScrubStepWithPtrMeta(
 
 		var deleteAll bool
 		var maxDeletedMut uint64
+		var kept ColdIndexEntry
 		var toDelete []uint64
 		for _, ep := range epochs {
 			scanned++
@@ -498,8 +499,10 @@ func (m *MemColdIndex) ScrubStepWithPtrMeta(
 				continue
 			}
 			masked := deleteAll || (maxDeletedMut > 0 && ent.MutLSN <= maxDeletedMut)
-			if masked || (isDead != nil && isDead(ent, resolvePtrInfo(ent.PointerHash))) {
+			if masked || kept.supersedesLocation(&ent) || (isDead != nil && isDead(ent, resolvePtrInfo(ent.PointerHash))) {
 				toDelete = append(toDelete, ep)
+			} else {
+				kept = ent
 			}
 		}
 		for _, ep := range toDelete {

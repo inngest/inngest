@@ -85,11 +85,8 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 		t.Fatalf("expected dedicated 0x10 block with >=11 items, got id=%d epoch=%d count=%d", oldBlockID, oldBlockEpoch, len(blockItems))
 	}
 
-	// 2. Cancel all items in oldBlockID EXCEPT blockItems[0] so live ratio < 10%
-	//    (1 * 10 < len(blockItems)), then run MaintainCold:
-	//    DefragStepItems scrubs oldBlockID, relocates blockItems[0] to a NEW block,
-	//    and frees & recycles oldBlockID onto the free list (while ColdIndex still
-	//    contains the stale ColdLocHint (oldBlockID, oldBlockEpoch) for blockItems[0]!).
+	// a single survivor fits in a shared slot.  its old hint names a block
+	// that can belong to another pointer after the checkpoint.
 	survivor := blockItems[0]
 	for _, s := range blockItems[1:] {
 		if err := tbl.CancelItem(ctx, queue.CancelItemReq{
@@ -154,9 +151,15 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 		t.Fatalf("FlushAndCheckpoint 2: %v", err)
 	}
 
-	// 4. Cancel p1's survivor (whose ColdIndex entry still has stale (oldBlockID, oldBlockEpoch))!
-	//    CancelItem records the tombstone and marks p1 dirty without mutating
-	//    reusedPtr's recycled block!
+	ent, _, found := tbl.lookupLiveColdItem(survivor.ItemIDHash)
+	if !found || ent.IsWheel || !ent.ColdLoc.Valid || ent.ColdLoc.BlockType != coldqueue.BlockTypeFIFOSharedSlab {
+		t.Fatalf("missing shared FIFO location after defrag, got %+v", ent)
+	}
+	// a reader can still hold the old hint when the block is reused.
+	got, ok, err := env.cold.ReadItemAt(ctx, tbl.vshard, ent.PointerHash, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN, ent.AtMS, survivor.ColdLoc)
+	if err != nil || !ok || !bytes.Equal(got.Payload, p1Payload) {
+		t.Fatalf("stale hint read after block reuse, found=%t err=%v", ok, err)
+	}
 	if err := tbl.CancelItem(ctx, queue.CancelItemReq{
 		Pointer:    p1,
 		ItemIDHash: survivor.ItemIDHash,

@@ -513,6 +513,33 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* a block here names a logical segment.  defrag can change its file and
+\* page without changing the segment.  a new index epoch must still select
+\* the same live copy after a crash or a later retirement.
+RepairHint(b, c, checkVersion) ==
+  /\ Running
+  /\ st.curEpoch <= 5
+  /\ ~st.freed[b]
+  /\ c \in st.slots[b]
+  /\ LET i == c[1]
+         ep == st.curEpoch + 1
+         recs == PutIdx(idxRecs, ep, i, c[2], b)
+         updated == [st EXCEPT !.curEpoch = ep + 1]
+     IN /\ st.idxLoc[i] /= NoBlock
+        /\ (checkVersion => st.idxMut[i] = c[2])
+        /\ idxRecs' = recs
+        /\ maxWrittenEp' = ep
+        /\ st' = WithIdxView(updated, recs)
+        /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
+
+NextWithRepair(checkVersion) ==
+  \/ Next
+  \/ \E b \in Blocks : \E c \in st.slots[b] : RepairHint(b, c, checkVersion)
+
+RepairSpec == Init /\ [][NextWithRepair(TRUE)]_vars
+StaleRepairSpec == Init /\ [][NextWithRepair(FALSE)]_vars
+
+
 -----------------------------------------------------------------------------
 \* Invariants.
 

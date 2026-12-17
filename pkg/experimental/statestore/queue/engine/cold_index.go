@@ -72,6 +72,16 @@ type ColdIndexEntry struct {
 	deleted     bool // MVCC-epoch delete marker (coldIdxFlagDeleted); never returned to callers
 }
 
+// a later delete marker can expose an older mutation.  only discard a
+// location if the checkpoint keeps another copy of the same mutation.
+func (kept *ColdIndexEntry) supersedesLocation(older *ColdIndexEntry) bool {
+	return kept.SpillEpoch > older.SpillEpoch && !kept.IsShallow && !older.IsShallow &&
+		kept.ItemIDHash == older.ItemIDHash && kept.GroupID == older.GroupID &&
+		kept.PointerHash == older.PointerHash && kept.AtMS == older.AtMS &&
+		kept.EnqueueLSN == older.EnqueueLSN && kept.MutLSN == older.MutLSN &&
+		kept.IsWheel == older.IsWheel && bytes.Equal(kept.ItemID, older.ItemID)
+}
+
 // ColdItemLookupResult holds the outcome of looking up one ItemKey in
 // ColdIndex.GetItemsBatch.
 type ColdItemLookupResult struct {
@@ -759,11 +769,9 @@ type ColdIndex interface {
 	// written in newer epochs.
 	DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error
 
-	// ScrubStep performs one bounded, cursor-resumable scrub pass over 'i' and
-	// 'g' records with SpillEpoch <= maxEpoch, deleting aborted-epoch entries,
-	// dead live entries (masked by committed delete markers or where isDead
-	// returns true), and committed delete markers in the same atomic batch as
-	// the older versions they mask.
+	// ScrubStep removes aborted records, dead items and old locations from
+	// 'i' and 'g' through the checkpoint at maxEpoch.  it removes each delete
+	// marker in the same batch as the records it hides to prevent stale reads.
 	ScrubStep(
 		ctx context.Context,
 		cursor *ColdIndexScrubCursor,
