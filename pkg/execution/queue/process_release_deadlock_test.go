@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,9 +21,15 @@ import (
 func TestProcessItemEarlyReleaseThenRequeueErrorReturns(t *testing.T) {
 	ctx := context.Background()
 	requeueFailed := errors.New("requeue failed")
-	shard := &requeueErrorShard{
-		mockShardForIterator: &mockShardForIterator{name: "test"},
-		requeueErr:           requeueFailed,
+	requeued := make(chan struct{})
+	notified := make(chan bool, 2)
+	shard := &requeueErrorNotifierShard{
+		requeueErrorShard: &requeueErrorShard{
+			mockShardForIterator: &mockShardForIterator{name: "test"},
+			requeueErr:           requeueFailed,
+		},
+		requeued: requeued,
+		notified: notified,
 	}
 	registry, err := NewSingleShardRegistry(shard)
 	require.NoError(t, err)
@@ -60,10 +67,12 @@ func TestProcessItemEarlyReleaseThenRequeueErrorReturns(t *testing.T) {
 				IssuedAtMS: time.Now().UnixMilli(),
 			},
 		}, func(_ context.Context, info RunInfo, _ Item) (RunResult, error) {
-			require.NoError(t, info.CapacityLease.Release())
-			// the release is under way once the manager sees it.
+			// this runs on a goroutine ProcessItem starts, so no require here.
+			assert.NoError(t, info.CapacityLease.Release())
+			// the release holds releaseCapacityLeaseMu once the manager sees it.
 			select {
-			case <-releases:
+			case req := <-releases:
+				assert.Equal(t, capacityLeaseID, req.LeaseID)
 			case <-time.After(time.Second):
 				t.Error("early release never reached the capacity manager")
 			}
@@ -77,5 +86,43 @@ func TestProcessItemEarlyReleaseThenRequeueErrorReturns(t *testing.T) {
 		require.ErrorIs(t, err, requeueFailed)
 	case <-time.After(5 * time.Second):
 		t.Fatal("ProcessItem did not return: early capacity release and requeue error deadlocked")
+	}
+
+	// the shard is notified once, and only after the final requeue attempt.
+	select {
+	case afterRequeue := <-notified:
+		require.True(t, afterRequeue, "capacity release notified before the final requeue")
+	case <-time.After(time.Second):
+		t.Fatal("capacity release was never notified")
+	}
+
+	// the deferred release at exit must not release the lease again.
+	select {
+	case <-releases:
+		t.Fatal("the capacity lease was released twice")
+	case <-notified:
+		t.Fatal("capacity release was notified twice")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+type requeueErrorNotifierShard struct {
+	*requeueErrorShard
+	requeued chan struct{}
+	notified chan<- bool
+}
+
+func (s *requeueErrorNotifierShard) Requeue(ctx context.Context, item QueueItem, at time.Time, opts ...RequeueOptionFn) error {
+	err := s.requeueErrorShard.Requeue(ctx, item, at, opts...)
+	close(s.requeued)
+	return err
+}
+
+func (s *requeueErrorNotifierShard) CapacityReleased(context.Context, QueueItem) {
+	select {
+	case <-s.requeued:
+		s.notified <- true
+	default:
+		s.notified <- false
 	}
 }
