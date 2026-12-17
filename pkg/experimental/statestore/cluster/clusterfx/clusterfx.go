@@ -1314,6 +1314,7 @@ type Store struct {
 	lastQueueClaimWorkRejected uint64
 	lastQueueFinalizeRearms    map[uint32]queueRearmSample
 	lastQueueRunTracker        map[uint32]queueRunTrackerSample
+	lastQueueColdGate          map[uint32]queueColdGateSample
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx

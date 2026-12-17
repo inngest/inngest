@@ -388,6 +388,16 @@ sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microsecon
 | `inngest_statestore_queue_run_tracker_anomalies_total` | Counter | `kind` | Apply anomalies (`duplicate_finalize`, `cross_run_add`, `prealloc_miss`) — **must be `0`** |
 | `inngest_statestore_queue_run_tracker_digest_mismatches_total` | Counter | — | **Must be `0`**; replica digest mismatch at same LSN |
 | `inngest_statestore_queue_run_tracker_undercounts_total` | Counter | — | **Must be `0`**; finalize inspection found live jobs missing from tracker |
+| `inngest_statestore_queue_cold_gate_phase_total` | Counter | `stage` | Uses of `coldGateMu` by phase (`wait_refill`, `wait_checkpoint`, `prepare`, `hydrate`, `capture`, `cold_flush`, `index_flush`, `encode`, `write`, `checkpoint`, `index_delete`, `maintain`).  `checkpoint` includes the phases from `prepare` to `write` |
+| `inngest_statestore_queue_cold_gate_phase_duration_us_total` | Counter (`us`) | `stage` | Time in each phase.  Claims that need cold items wait while any phase except the two waits runs |
+| `inngest_statestore_queue_cold_gate_phase_recent_max_us` | Gauge (`us`) | `stage` | Slowest observation of the last one to two minutes on this node |
+| `inngest_statestore_queue_index_delete_keys_retired_total` | Counter | — | Cold index keys queued for deletion after a checkpoint |
+| `inngest_statestore_queue_index_delete_keys_deleted_total` | Counter | — | Queued cold index keys deleted.  This rate must keep up with the retired rate |
+| `inngest_statestore_queue_index_delete_budget_exhausted_total` | Counter | — | Delete passes that stopped with keys left |
+| `inngest_statestore_queue_index_delete_pending_keys` | Gauge | — | Cold index keys waiting for deletion |
+| `inngest_statestore_queue_index_delete_pending_bytes` | Gauge (`By`) | — | Memory used by the waiting keys |
+| `inngest_statestore_queue_index_delete_epoch_lag` | Gauge | — | Largest difference between the committed spill epoch and the oldest waiting key |
+| `inngest_statestore_queue_index_delete_since_tombstone_gc_ms` | Gauge (`ms`) | — | Longest time since a shard completed tombstone GC |
 
 ### 4.7 Embedded Raft Coordinator (22 Metrics)
 

@@ -183,6 +183,52 @@ type ShardDebug struct {
 	QueueOverlayBudget int64                        `json:"queue_overlay_budget,omitempty"`
 	QueueColdReads     *coldqueue.InspectionStats   `json:"queue_cold_reads,omitempty"`
 	QueueDefrag        *queueengine.ColdDefragStats `json:"queue_defrag,omitempty"`
+	QueueColdGate      *QueueColdGateDebug          `json:"queue_cold_gate,omitempty"`
+}
+
+// QueueColdGateDebug reports the use of coldGateMu in one queue shard and the
+// index deletes that wait for a checkpoint.
+type QueueColdGateDebug struct {
+	Phases                     map[string]QueueColdGatePhaseDebug `json:"phases"`
+	PendingIndexDeleteKeys     int64                              `json:"pending_index_delete_keys"`
+	PendingIndexDeleteBytes    int64                              `json:"pending_index_delete_bytes"`
+	OldestPendingEpoch         uint64                             `json:"oldest_pending_epoch"`
+	CommittedSpillEpoch        uint64                             `json:"committed_spill_epoch"`
+	IndexKeysRetired           uint64                             `json:"index_keys_retired"`
+	IndexKeysDeleted           uint64                             `json:"index_keys_deleted"`
+	IndexDeleteBudgetExhausted uint64                             `json:"index_delete_budget_exhausted"`
+	SinceTombstoneGCMS         int64                              `json:"since_tombstone_gc_ms"`
+}
+
+// QueueColdGatePhaseDebug reports one phase since the queue table opened.
+// RecentMaxUS covers the last one to two minutes.
+type QueueColdGatePhaseDebug struct {
+	Count       uint64 `json:"count"`
+	TotalUS     int64  `json:"total_us"`
+	RecentMaxUS int64  `json:"recent_max_us"`
+}
+
+func newQueueColdGateDebug(st queueengine.ColdGateStats) *QueueColdGateDebug {
+	out := &QueueColdGateDebug{
+		Phases:                     make(map[string]QueueColdGatePhaseDebug, len(queueengine.ColdGatePhases)),
+		PendingIndexDeleteKeys:     st.PendingIndexDeleteKeys,
+		PendingIndexDeleteBytes:    st.PendingIndexDeleteBytes,
+		OldestPendingEpoch:         st.OldestPendingIndexDeleteEpoch,
+		CommittedSpillEpoch:        st.CommittedSpillEpoch,
+		IndexKeysRetired:           st.IndexKeysRetired,
+		IndexKeysDeleted:           st.IndexKeysDeleted,
+		IndexDeleteBudgetExhausted: st.IndexDeleteBudgetExhausted,
+		SinceTombstoneGCMS:         st.SinceTombstoneGC.Milliseconds(),
+	}
+	for _, phase := range queueengine.ColdGatePhases {
+		p := st.Phases[phase]
+		out.Phases[phase.String()] = QueueColdGatePhaseDebug{
+			Count:       p.Count,
+			TotalUS:     p.Total.Microseconds(),
+			RecentMaxUS: p.RecentMax.Microseconds(),
+		}
+	}
+	return out
 }
 
 // Status returns a read-only operational snapshot of this node.
@@ -539,6 +585,7 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			reads, defrag := tbl.ColdReadStats()
 			sd.QueueColdReads = &reads
 			sd.QueueDefrag = &defrag
+			sd.QueueColdGate = newQueueColdGateDebug(tbl.ColdGateStats())
 		}
 	}
 

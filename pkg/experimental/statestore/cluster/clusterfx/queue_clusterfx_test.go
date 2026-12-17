@@ -12,6 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
@@ -597,9 +598,34 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_finalize_reserved_bytes",
 		"inngest_statestore_queue_finalize_pool_allocated_bytes",
 		"inngest_statestore_queue_pending_finalize_jobs",
+		"inngest_statestore_queue_cold_gate_phase_total",
+		"inngest_statestore_queue_cold_gate_phase_duration_us_total",
+		"inngest_statestore_queue_index_delete_keys_retired_total",
+		"inngest_statestore_queue_index_delete_keys_deleted_total",
+		"inngest_statestore_queue_index_delete_budget_exhausted_total",
+		"inngest_statestore_queue_cold_gate_phase_recent_max_us",
+		"inngest_statestore_queue_index_delete_pending_keys",
+		"inngest_statestore_queue_index_delete_pending_bytes",
+		"inngest_statestore_queue_index_delete_epoch_lag",
+		"inngest_statestore_queue_index_delete_since_tombstone_gc_ms",
 	} {
 		_, ok := gaugeValue(t, metricName, nil)
 		require.True(t, ok, "expected queue metric %s to be emitted", metricName)
+	}
+	for _, sid := range queueShardIDs {
+		sd, ok := stores[0].Node().ShardDebug(sid)
+		require.True(t, ok)
+		require.NotNil(t, sd.QueueColdGate)
+		require.Len(t, sd.QueueColdGate.Phases, len(queueengine.ColdGatePhases))
+		for _, phase := range queueengine.ColdGatePhases {
+			require.Contains(t, sd.QueueColdGate.Phases, phase.String())
+		}
+	}
+	for _, phase := range queueengine.ColdGatePhases {
+		_, ok := gaugeValue(t, "inngest_statestore_queue_cold_gate_phase_total", map[string]string{
+			"stage": phase.String(),
+		})
+		require.True(t, ok, "expected phase %s", phase)
 	}
 	budget, ok := gaugeValue(t, "inngest_statestore_queue_overlay_budget_bytes", nil)
 	require.True(t, ok)
@@ -626,6 +652,11 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_finalize_reserved_bytes",
 		"inngest_statestore_queue_finalize_pool_allocated_bytes",
 		"inngest_statestore_queue_pending_finalize_jobs",
+		"inngest_statestore_queue_cold_gate_phase_recent_max_us",
+		"inngest_statestore_queue_index_delete_pending_keys",
+		"inngest_statestore_queue_index_delete_pending_bytes",
+		"inngest_statestore_queue_index_delete_epoch_lag",
+		"inngest_statestore_queue_index_delete_since_tombstone_gc_ms",
 	} {
 		val, ok := gaugeValue(t, gaugeName, nil)
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)

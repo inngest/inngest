@@ -93,6 +93,7 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 	}
 	s.flushQueueMetrics(ctx, open)
 	s.flushQueueRunTrackerMetrics(ctx, open)
+	s.flushQueueColdGateMetrics(ctx, open)
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
 	}
@@ -512,4 +513,162 @@ func (s *Store) recordQueueRunTrackerDeltas(samples map[uint32]queueRunTrackerSa
 			delete(s.lastQueueRunTracker, sid)
 		}
 	}
+}
+
+// queueColdGateSample is one shard's cold gate stats at one metrics flush.
+type queueColdGateSample struct {
+	tbl   *queueengine.Table
+	stats queueengine.ColdGateStats
+}
+
+// flushQueueColdGateMetrics emits the coldGateMu phase times and the pending
+// index deletes across the mounted queue shards.  every replica runs its own
+// checkpoints and index deletes, so primaries and followers both report.
+// /debug/shards reports the same values for each shard.
+func (s *Store) flushQueueColdGateMetrics(ctx context.Context, open bool) {
+	var deltas, gauges queueengine.ColdGateStats
+	var epochLag int64
+	if node := s.nodePtr.Load(); node != nil && s.coord != nil {
+		if tbl := s.coord.Table(); tbl != nil {
+			// FlushMetrics can run at the same time as metricsLoop.  the samples
+			// are read under metricsMu, or an older sample can replace a newer
+			// baseline and the next flush counts the same observations again.
+			s.metricsMu.Lock()
+			samples := make(map[uint32]queueColdGateSample, len(tbl.QueueShardIDs))
+			for _, sid := range tbl.QueueShardIDs {
+				qs := node.QueueShard(sid)
+				if qs == nil {
+					continue
+				}
+				qt := qs.Table()
+				if qt == nil {
+					continue
+				}
+				samples[sid] = queueColdGateSample{
+					tbl:   qt,
+					stats: qt.ColdGateStats(),
+				}
+			}
+			deltas = s.recordQueueColdGateDeltasLocked(samples)
+			s.metricsMu.Unlock()
+			if open {
+				gauges, epochLag = queueColdGateGauges(samples)
+			}
+		}
+	}
+
+	for _, phase := range queueengine.ColdGatePhases {
+		tags := map[string]any{
+			"stage": phase.String(),
+		}
+		metrics.RecordCounterMetric(ctx, int64(deltas.Phases[phase].Count), metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_cold_gate_phase_total",
+			Description: "Total number of observations of each coldGateMu phase across mounted queue shards",
+			Tags:        tags,
+		})
+		metrics.RecordCounterMetric(ctx, deltas.Phases[phase].Total.Microseconds(), metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_cold_gate_phase_duration_us_total",
+			Description: "Total time spent in each coldGateMu phase across mounted queue shards",
+			Unit:        "us",
+			Tags:        tags,
+		})
+		metrics.RecordGaugeMetric(ctx, gauges.Phases[phase].RecentMax.Microseconds(), metrics.GaugeOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_cold_gate_phase_recent_max_us",
+			Description: "Longest observation of each coldGateMu phase in the last one to two minutes on any mounted queue shard",
+			Unit:        "us",
+			Tags:        tags,
+		})
+	}
+	metrics.RecordCounterMetric(ctx, int64(deltas.IndexKeysRetired), metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_keys_retired_total",
+		Description: "Total number of cold index keys queued for deletion across mounted queue shards",
+	})
+	metrics.RecordCounterMetric(ctx, int64(deltas.IndexKeysDeleted), metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_keys_deleted_total",
+		Description: "Total number of queued cold index keys deleted across mounted queue shards",
+	})
+	metrics.RecordCounterMetric(ctx, int64(deltas.IndexDeleteBudgetExhausted), metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_budget_exhausted_total",
+		Description: "Total number of index delete passes that stopped with deletes left across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, gauges.PendingIndexDeleteKeys, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_pending_keys",
+		Description: "Current number of cold index keys that wait for deletion across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, gauges.PendingIndexDeleteBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_pending_bytes",
+		Description: "Current memory used by cold index keys that wait for deletion across mounted queue shards",
+		Unit:        "By",
+	})
+	metrics.RecordGaugeMetric(ctx, epochLag, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_epoch_lag",
+		Description: "Maximum committed spill epoch minus oldest pending index delete epoch across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, gauges.SinceTombstoneGC.Milliseconds(), metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_index_delete_since_tombstone_gc_ms",
+		Description: "Maximum time since tombstone GC last ran to completion across mounted queue shards",
+		Unit:        "ms",
+	})
+}
+
+// recordQueueColdGateDeltasLocked returns the counter increases of all shards
+// since the last flush and stores samples as the next baseline.  a new Table
+// starts at zero and its counts are not replayed from the log, so its first
+// sample counts in full.  only the counter fields of the result are set.
+// s.metricsMu must be locked.
+func (s *Store) recordQueueColdGateDeltasLocked(samples map[uint32]queueColdGateSample) queueengine.ColdGateStats {
+	var out queueengine.ColdGateStats
+	for sid, cur := range samples {
+		var base queueengine.ColdGateStats
+		if prev, ok := s.lastQueueColdGate[sid]; ok && prev.tbl == cur.tbl {
+			base = prev.stats
+		}
+		out.IndexKeysRetired += cur.stats.IndexKeysRetired - base.IndexKeysRetired
+		out.IndexKeysDeleted += cur.stats.IndexKeysDeleted - base.IndexKeysDeleted
+		out.IndexDeleteBudgetExhausted += cur.stats.IndexDeleteBudgetExhausted - base.IndexDeleteBudgetExhausted
+		for _, phase := range queueengine.ColdGatePhases {
+			c, b := cur.stats.Phases[phase], base.Phases[phase]
+			out.Phases[phase].Count += c.Count - b.Count
+			// each total is cut to microseconds before the subtraction, so the
+			// cut parts of many short phases still add up in the counter.
+			out.Phases[phase].Total += c.Total.Truncate(time.Microsecond) - b.Total.Truncate(time.Microsecond)
+		}
+	}
+	s.lastQueueColdGate = samples
+	return out
+}
+
+// queueColdGateGauges adds the pending deletes of all shards and returns the
+// largest value of each time and of the epoch lag.  spill epochs of different
+// shards are not comparable, so the lag is computed for each shard.
+func queueColdGateGauges(samples map[uint32]queueColdGateSample) (queueengine.ColdGateStats, int64) {
+	var (
+		out      queueengine.ColdGateStats
+		epochLag int64
+	)
+	for _, cur := range samples {
+		st := cur.stats
+		out.PendingIndexDeleteKeys += st.PendingIndexDeleteKeys
+		out.PendingIndexDeleteBytes += st.PendingIndexDeleteBytes
+		out.SinceTombstoneGC = max(out.SinceTombstoneGC, st.SinceTombstoneGC)
+		// 0 means that no delete is pending.  a pending delete can also have an
+		// epoch that no checkpoint has committed.
+		if oldest := st.OldestPendingIndexDeleteEpoch; oldest != 0 && oldest < st.CommittedSpillEpoch {
+			epochLag = max(epochLag, int64(st.CommittedSpillEpoch-oldest))
+		}
+		for _, phase := range queueengine.ColdGatePhases {
+			out.Phases[phase].RecentMax = max(out.Phases[phase].RecentMax, st.Phases[phase].RecentMax)
+		}
+	}
+	return out, epochLag
 }
