@@ -50,13 +50,13 @@ type nodeQueueWakeSnapshot struct {
 type nodeQueueWakeHub struct {
 	clock sys.Clock
 
-	mu          sync.Mutex
-	closed      bool
-	closedCh    chan struct{}
-	globalSeq   uint64
-	topoSeq     uint64
-	shardSeq    map[uint32]uint64
-	lastHintSID uint32
+	mu              sync.Mutex
+	closed          bool
+	closedCh        chan struct{}
+	globalSeq       uint64
+	topoSeq         uint64
+	shardSeq        map[uint32]uint64
+	lastHintSID     uint32
 	waitHead        *nodeQueueWaiter
 	waitTail        *nodeQueueWaiter
 	waitCount       int
