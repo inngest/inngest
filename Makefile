@@ -160,6 +160,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_Install.cfg:CatchupSession.tla:-lncheck final" \
 		"QueueCatchupReplay.cfg:QueueCatchupReplay.tla:-lncheck final" \
+		"StuckFenceEscalation.cfg:StuckFenceEscalation.tla" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
 		"RaftMembership_JoinWithFreshID.cfg:RaftMembership.tla" \
@@ -317,7 +318,7 @@ statestore-tla-coverage: ## Verify shard spec assume-guarantee links and TLA+ mo
 .PHONY: statestore-tla-conform
 statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing|TestStuckFenceEscalationConform' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform|TestQueueColdCopiesDrainStepsConform|TestQueueColdTombstoneGCConform' ./pkg/experimental/statestore/queue/engine
 
