@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"sort"
 	"sync/atomic"
 
@@ -343,12 +344,48 @@ func (t *Table) tryDrainPendingColdOps() {
 // L0 Promotion, Cold Spill/Refill & Checkpoint/Restore
 // ============================================================================
 
-// PromoteDue promotes up to DefaultMaxL0PromoteBatch due L0 items
+// coldWheelBucketEndMS aligns horizonMS up to the end of its 1-second L0
+// cold-wheel bucket so AdvanceWheelWithStats drains the whole 1s edge bucket
+// in one pass instead of repeatedly popping, checking, and re-inserting
+// deferredSameBucket items on every sub-second PromoteDue call.
+func coldWheelBucketEndMS(horizonMS int64) int64 {
+	if horizonMS >= math.MaxInt64-1000 {
+		return math.MaxInt64
+	}
+	sec := horizonMS / 1000
+	if horizonMS < 0 && horizonMS%1000 != 0 {
+		sec--
+	}
+	return (sec+1)*1000 - 1
+}
+
+// PromoteDue promotes up to DefaultMaxL0PromoteBatch due DRAM L0 items
 // (AtMS <= nowMS + 5s) into their pointer HeadWindows and advances
-// ColdQueueStore's disk timing wheel when configured.
+// ColdQueueStore's disk timing wheel through the end of the 1s bucket
+// containing nowMS + 5s when configured.
 func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
+	n, _, err := t.promoteDue(ctx, nowMS, false)
+	return n, err
+}
+
+// PromoteDueForClaim is the claim-path variant of PromoteDue used by
+// RunClaimWork and TryClaimWorkOnce. It keeps promotion snappy by always
+// promoting due DRAM L0 items and advancing the cold timing wheel as soon as
+// nowMS reaches the earliest remaining bucket's 5s lookahead boundary
+// (coldNextPromoteMS), while avoiding coldGateMu convoys and checkpoint stalls
+// via a lock-free schedule check and non-blocking coldGateMu.TryLock().
+//
+// coldDeferred is true when the cold timing wheel had due work (or pending
+// cold ops/decrements) but coldGateMu was held by another goroutine; callers
+// bound their next retry/wake deadline so they do not park indefinitely if the
+// holder is a non-promoter such as WriteCheckpoint.
+func (t *Table) PromoteDueForClaim(ctx context.Context, nowMS int64) (promoted int, coldDeferred bool, err error) {
+	return t.promoteDue(ctx, nowMS, true)
+}
+
+func (t *Table) promoteDue(ctx context.Context, nowMS int64, claimFastPath bool) (int, bool, error) {
 	if t.closed.Load() {
-		return 0, queue.ErrClosed
+		return 0, false, queue.ErrClosed
 	}
 	if floor := t.lastAppliedNowMS.Load(); floor > nowMS {
 		nowMS = floor
@@ -363,16 +400,36 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		n, err := t.insertPromotedL0Batch(ctx, due)
 		promoted += n
 		if err != nil {
-			return promoted, err
+			return promoted, false, err
 		}
 	}
 
 	if t.cold != nil {
+		if claimFastPath {
+			if !t.hasPendingColdOps.Load() && t.pendingWheelDecCount.Load() == 0 && t.pendingFIFODecCount.Load() == 0 {
+				if nextMS := t.coldNextPromoteMS.Load(); nowMS < nextMS {
+					return promoted, false, nil
+				}
+			}
+			// Never convoy-block ClaimWork callers behind another promoter or a
+			// background checkpoint holding coldGateMu; signal coldDeferred so
+			// callers bound their park retry if a non-promoter holds the gate.
+			if !t.coldGateMu.TryLock() {
+				return promoted, true, nil
+			}
+			if !t.hasPendingColdOps.Load() && t.pendingWheelDecCount.Load() == 0 && t.pendingFIFODecCount.Load() == 0 {
+				if nextMS := t.coldNextPromoteMS.Load(); nowMS < nextMS {
+					t.coldGateMu.Unlock()
+					return promoted, false, nil
+				}
+			}
+		} else {
+			t.coldGateMu.Lock()
+		}
 		var promotedDelKeys []ColdIndexDeleteKey
-		t.coldGateMu.Lock()
 		if t.closed.Load() {
 			t.coldGateMu.Unlock()
-			return promoted, queue.ErrClosed
+			return promoted, false, queue.ErrClosed
 		}
 		t.drainPendingColdOpsUnderGateLocked()
 		var preWheelEvents []queue.ReadyEvent
@@ -395,7 +452,7 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		budget := coldqueue.CascadeBudget{
 			MaxItems:          4096,
 			MaxBytes:          16 << 20,
-			PromoteDeadlineMS: horizonMS,
+			PromoteDeadlineMS: coldWheelBucketEndMS(horizonMS),
 		}
 		onDue := func(batch []coldqueue.ColdItem, stormMode bool) error {
 			n, bErr := t.insertPromotedColdBatch(batch, stormMode, &promotedDelKeys)
@@ -419,8 +476,30 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			if len(awStats.SkippedKeys) > 0 {
 				promotedDelKeys = append(promotedDelKeys, coldIndexDeleteKeysFromColdKeys(awStats.SkippedKeys)...)
 			}
+			if err == nil && awStats.ScheduleKnown && !awStats.BudgetHit && nowMS >= 0 && horizonMS >= 0 && !t.hasPendingColdOps.Load() && t.pendingWheelDecCount.Load() == 0 && t.pendingFIFODecCount.Load() == 0 {
+				if !awStats.HasNextBucket {
+					t.coldNextPromoteMS.Store(math.MaxInt64)
+				} else if awStats.NextPromoteDeadlineSec > (math.MaxInt64-L0ImmediateHorizonMS)/1000 {
+					t.coldNextPromoteMS.Store(math.MaxInt64)
+				} else if awStats.NextPromoteDeadlineSec < (math.MinInt64+L0ImmediateHorizonMS)/1000 {
+					t.coldNextPromoteMS.Store(0)
+				} else {
+					nextMS := awStats.NextPromoteDeadlineSec*1000 - L0ImmediateHorizonMS
+					if awStats.Promoted == 0 && nextMS <= nowMS {
+						if nowMS <= math.MaxInt64-10 {
+							nextMS = nowMS + 10
+						} else {
+							nextMS = math.MaxInt64
+						}
+					}
+					t.coldNextPromoteMS.Store(nextMS)
+				}
+			} else {
+				t.coldNextPromoteMS.Store(0)
+			}
 		} else {
 			_, _, err = t.cold.AdvanceWheel(ctx, t.vshard, nowMS, budget, tombCheck, onDue)
+			t.coldNextPromoteMS.Store(0)
 		}
 		if err == nil && len(t.stormPromotedInFlight) > 0 {
 			clear(t.stormPromotedInFlight)
@@ -438,10 +517,10 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			} else {
 				t.recordColdFatalErr(err)
 			}
-			return promoted, err
+			return promoted, false, err
 		}
 	}
-	return promoted, nil
+	return promoted, false, nil
 }
 
 const maxL0PromoteStripeChunk = 256
@@ -1678,18 +1757,33 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 	return promoted, nil
 }
 
-// makeWheelCopyCheck returns the tombstone/superseded check used by
-// AdvanceWheel, TrimDeadWheel, and DefragStepItems (resolving evicted pointers
-// via ColdIndex 'h', lock rank 25/26 -> 27/28).
+// makeWheelCopyCheck returns the single-goroutine tombstone/superseded check
+// used by AdvanceWheel / AdvanceWheelWithStats (resolving evicted pointers via
+// ColdIndex 'h', lock rank 25/26 -> 27/28). Positive PointerHash->PointerKey
+// hits from ColdIndex are memoized for the duration of the single pass because
+// PointerHash->PointerKey mappings are immutable; live tombstones are still
+// checked on every item.
 func (t *Table) makeWheelCopyCheck() coldqueue.ItemTombstoneCheck {
+	var ptrCache map[coldqueue.PointerHash]queue.PointerKey
 	return func(ci *coldqueue.ColdItem) bool {
-		ptr, ok, err := t.resolvePointerKey(ci.PointerHash)
-		if err != nil {
-			// Conservative on transient read error: never drop a live item.
-			return false
+		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
+		if !ok && ptrCache != nil {
+			ptr, ok = ptrCache[ci.PointerHash]
 		}
 		if !ok {
-			return true
+			var err error
+			ptr, ok, err = t.resolvePointerKey(ci.PointerHash)
+			if err != nil {
+				// Conservative on transient read error: never drop a live item.
+				return false
+			}
+			if !ok {
+				return true
+			}
+			if ptrCache == nil {
+				ptrCache = make(map[coldqueue.PointerHash]queue.PointerKey, 64)
+			}
+			ptrCache[ci.PointerHash] = ptr
 		}
 		return t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci))
 	}

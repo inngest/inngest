@@ -746,6 +746,12 @@ type Table struct {
 	// under coldGateMu and ONLY once op.lsn <= persistedCommitLSN.
 	pendingColdOps    []pendingColdOp
 	hasPendingColdOps atomic.Bool
+	// coldNextPromoteMS is the earliest nowMS at which the cold timing wheel
+	// can cascade or promote another bucket (0 = unknown/due now, math.MaxInt64
+	// = wheel empty). Updated strictly under coldGateMu by PromoteDue, PutFuture,
+	// and Reset/RestoreFromCheckpoint so PromoteDueForClaim can skip coldGateMu
+	// lock-free when no cold wheel bucket is within the 5s promotion horizon.
+	coldNextPromoteMS atomic.Int64
 
 	// ColdIndex epoch & deferred-delete state.
 	// coldIdxMetaMu is a strict leaf mutex synchronizing currentSpillEpoch,

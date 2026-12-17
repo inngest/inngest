@@ -630,6 +630,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+		coldDeferred := false
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
 			// now before probing overflowed DRAM / cold ready index or parking.
@@ -653,8 +654,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					}
 				}
 				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
-					n, pErr := tbl.PromoteDue(ctx, nowMS)
+					n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
 					promoted += n
+					if cd {
+						coldDeferred = true
+					}
 					if isTerminalPromoteError(pErr) {
 						return pErr
 					}
@@ -719,7 +723,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 						nextWakeMS = probeRes.NextConfirmWakeAtMS
 					}
 				}
-				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil {
+				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil || coldDeferred {
 					retryAtMS := nowMS + claimWorkOverflowRetryMS
 					if nextWakeMS == 0 || retryAtMS < nextWakeMS {
 						nextWakeMS = retryAtMS
@@ -1029,6 +1033,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+		coldDeferred := false
 		if !ok {
 			promoted := 0
 			err := deps.WithTable(func(tbl *Table) error {
@@ -1050,8 +1055,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 					}
 				}
 				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
-					n, pErr := tbl.PromoteDue(ctx, nowMS)
+					n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
 					promoted += n
+					if cd {
+						coldDeferred = true
+					}
 					if isTerminalPromoteError(pErr) {
 						return pErr
 					}
@@ -1113,7 +1121,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 						nextWakeMS = probeRes.NextConfirmWakeAtMS
 					}
 				}
-				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil {
+				if probeRes.NeedsRetry || lastProbeErr != nil || lastMatTransientErr != nil || coldDeferred {
 					retryAtMS := nowMS + claimWorkOverflowRetryMS
 					if nextWakeMS == 0 || retryAtMS < nextWakeMS {
 						nextWakeMS = retryAtMS

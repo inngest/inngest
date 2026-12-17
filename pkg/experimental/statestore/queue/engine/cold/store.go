@@ -174,6 +174,18 @@ type AdvanceWheelStats struct {
 	Skipped      int
 	SkippedByPtr map[PointerHash]int64
 	SkippedKeys  []ColdIndexKey
+	// BudgetHit is true if cascade or promotion stopped early due to CascadeBudget.
+	BudgetHit bool
+	// ScheduleKnown is true only when the store inspected remaining wheel
+	// buckets after this pass and populated HasNextBucket and
+	// NextPromoteDeadlineSec. Callers must fail safe when ScheduleKnown is false.
+	ScheduleKnown bool
+	// HasNextBucket is true if any wheel bucket (L0/L1/L2/L3) remains in vshard
+	// after this pass, and NextPromoteDeadlineSec is the earliest deadlineSec
+	// (floorDiv(PromoteDeadlineMS, 1000)) at which a future pass can cascade or
+	// promote another bucket.
+	HasNextBucket          bool
+	NextPromoteDeadlineSec int64
 }
 
 // TrimWheelStats summarizes one TrimDeadWheel reclamation pass.

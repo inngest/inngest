@@ -2130,6 +2130,9 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 		}
 	}()
 
+	// Invalidate the cached next-promote time before appending so even a
+	// partial PutFuture failure cannot leave a stale future deadline cached.
+	t.coldNextPromoteMS.Store(0)
 	hints, err := t.cold.PutFuture(t.vshard, coldItems)
 	if err != nil {
 		t.recordColdFatalErr(err)

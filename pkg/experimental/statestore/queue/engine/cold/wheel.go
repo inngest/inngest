@@ -481,8 +481,9 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 	// cascade L2 -> L1 (with 5m pre-cascade lead time).
 	// L3 and L2 use a separate budget for cascades so large L3/L2
 	// pre-cascades hitting CascadeBudget never starve already-due L1/L0 items.
+	var l2BudgetHit bool
 	if !cascadeBudgetHit {
-		_, _, _, err = s.cascadeLevel(
+		_, _, l2BudgetHit, err = s.cascadeLevel(
 			ctx, vshard, WheelLevelL2, WheelLevelL1,
 			deadlineSec+wheelL2PreCascadeSec,
 			budget, cascadedItems, cascadedBytes,
@@ -494,6 +495,7 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 	}
 
 	// stream due L1 and L0 buckets one block/slot at a time to onDue.
+	promoteBudgetHit := false
 	for _, level := range []uint8{WheelLevelL1, WheelLevelL0} {
 		pBytes, byteCapHit, err := s.promoteDueLevel(
 			ctx, vshard, level, deadlineMS, deadlineSec,
@@ -504,15 +506,53 @@ func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
 			return stats, err
 		}
 		if byteCapHit {
+			promoteBudgetHit = true
 			break
 		}
 		if budget.MaxItems > 0 && stats.Promoted >= budget.MaxItems {
+			promoteBudgetHit = true
 			break
 		}
 		if budget.MaxBytes > 0 && promotedBytes >= budget.MaxBytes && stats.Promoted > 0 {
+			promoteBudgetHit = true
 			break
 		}
 	}
+	stats.BudgetHit = cascadeBudgetHit || l2BudgetHit || promoteBudgetHit
+
+	// Compute the earliest deadlineSec at which any remaining wheel bucket
+	// (L0/L1 promote or L2/L3 pre-cascade) can become eligible so callers can
+	// skip redundant AdvanceWheel calls until work is actually due.
+	s.mu.Lock()
+	if openErr := s.checkOpenLocked(); openErr != nil {
+		s.mu.Unlock()
+		return stats, openErr
+	}
+	levelOffsets := [4]struct {
+		level  uint8
+		preSec int64
+	}{
+		{WheelLevelL0, 0},
+		{WheelLevelL1, 0},
+		{WheelLevelL2, wheelL2PreCascadeSec},
+		{WheelLevelL3, wheelL3PreCascadeSec},
+	}
+	for _, lo := range levelOffsets {
+		if bsec, ok := s.wheelIndexNextLocked(vshard, lo.level, math.MinInt64, math.MaxInt64); ok {
+			var eligSec int64
+			if bsec < math.MinInt64+lo.preSec {
+				eligSec = math.MinInt64
+			} else {
+				eligSec = bsec - lo.preSec
+			}
+			if !stats.HasNextBucket || eligSec < stats.NextPromoteDeadlineSec {
+				stats.HasNextBucket = true
+				stats.NextPromoteDeadlineSec = eligSec
+			}
+		}
+	}
+	stats.ScheduleKnown = true
+	s.mu.Unlock()
 
 	return stats, nil
 }

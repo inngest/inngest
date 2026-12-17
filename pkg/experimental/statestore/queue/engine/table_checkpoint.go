@@ -1062,6 +1062,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hasEverSpilled.Store(false)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
+	t.coldNextPromoteMS.Store(0)
 	t.pendingIdxDeletes = nil
 	t.hasPendingIdxDeletes.Store(false)
 	t.committedSpillEpoch.Store(0)
