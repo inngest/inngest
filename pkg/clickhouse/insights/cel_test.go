@@ -62,7 +62,7 @@ func TestCELEventTableFilters(t *testing.T) {
 			name:     "JSON numeric less-than includes NOT JSONHas for superset",
 			exprs:    []string{`event.data.amount < 5`},
 			wantSQL:  "(JSONExtractFloat(event_data, ?) < ? OR NOT JSONHas(event_data, ?))",
-			wantArgs: []any{"amount", int64(5), "amount"},
+			wantArgs: []any{"amount", float64(5), "amount"},
 		},
 		{
 			name:     "JSON negative numeric literal is unconstrained superset",
@@ -150,7 +150,7 @@ func TestCELEventAndOutputFiltersForRuns(t *testing.T) {
 			"arrayExists(x -> (((JSONExtractString(x, ?) = ?) AND (JSONExtractFloat(x, ?, ?) > ?))), inputs)",
 			sqlText,
 		)
-		require.Equal(t, []any{"name", "order/paid", "data", "total", int64(100)}, args)
+		require.Equal(t, []any{"name", "order/paid", "data", "total", float64(100)}, args)
 
 		outFilters, err := CELOutputFilters(ctx, []string{`event.name == "order/paid" && event.data.total > 100`})
 		require.NoError(t, err)
@@ -264,5 +264,30 @@ func TestCELEventAndOutputFiltersForRuns(t *testing.T) {
 	t.Run("invalid CEL returns parse error", func(t *testing.T) {
 		_, err := CELEventFilters(ctx, []string{`event.name ==`})
 		require.Error(t, err)
+	})
+
+	t.Run("JSON numeric pushdown binds float64 for integers above 2^53", func(t *testing.T) {
+		filters, err := CELEventTableFilters(ctx, []string{`event.data.user_id == 1234567890123456789`})
+		require.NoError(t, err)
+		sqlText, args, err := RenderWhereSQL(filters)
+		require.NoError(t, err)
+		require.Equal(t, "JSONExtractFloat(event_data, ?) = ?", sqlText)
+		require.Equal(t, []any{"user_id", float64(1234567890123456789)}, args)
+
+		runFilters, err := CELEventFilters(ctx, []string{`event.ts == 1234567890123456789`})
+		require.NoError(t, err)
+		runSQL, runArgs, err := RenderWhereSQL(runFilters)
+		require.NoError(t, err)
+		require.Equal(t, "arrayExists(x -> (JSONExtractFloat(x, ?) = ?), inputs)", runSQL)
+		require.Equal(t, []any{"ts", float64(1234567890123456789)}, runArgs)
+	})
+
+	t.Run("bracket keys unescape escaped quotes and skip unknown escapes", func(t *testing.T) {
+		pathArgs, ok := parseCELFieldPath(`data["a\"b"]["c\\d"]`)
+		require.True(t, ok)
+		require.Equal(t, []any{"data", `a"b`, `c\d`}, pathArgs)
+
+		_, ok = parseCELFieldPath(`data["\u0041"]`)
+		require.False(t, ok)
 	})
 }

@@ -3,6 +3,8 @@ package insights
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -440,4 +442,12 @@ func TestDecodeJSONStringPreservesLargeIntegerPrecision(t *testing.T) {
 	require.Equal(t, "18446744073709551616", m["pos_big"])
 	require.Equal(t, float64(1.5), m["flt"])
 	require.Equal(t, float64(1e20), m["sci"])
+}
+
+func TestNormalizeScannedValueIP(t *testing.T) {
+	require.Equal(t, "192.0.2.1", normalizeScannedValue(net.ParseIP("192.0.2.1")))
+	require.Equal(t, "2001:db8::1", normalizeScannedValue(net.ParseIP("2001:db8::1")))
+	require.Equal(t, "", normalizeScannedValue(net.IP(nil)))
+	require.Equal(t, "198.51.100.7", normalizeScannedValue(netip.MustParseAddr("198.51.100.7")))
+	require.Equal(t, "", normalizeScannedValue(netip.Addr{}))
 }

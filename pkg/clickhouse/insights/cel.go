@@ -408,7 +408,10 @@ func runsInputsEventPredicate(ident string, literal any, op string) (*CELFilter,
 	case "event.v":
 		return celVersionColumnOp("JSONExtractString("+doc+", ?)", []any{"v"}, literal, op), nil
 	case "event.ts":
-		return celNumericColumnOp("JSONExtractFloat("+doc+", ?)", []any{"ts"}, literal, op), nil
+		if num, ok := celFloatLiteral(literal); ok {
+			return celNumericColumnOp("JSONExtractFloat("+doc+", ?)", []any{"ts"}, num, op), nil
+		}
+		return nil, nil
 	case "event.data":
 		if literal == nil {
 			return nil, nil
@@ -565,7 +568,10 @@ func handleClickHouseJSONFilter(docExpr, fieldPath string, literal any, op strin
 		return nil
 	}
 
-	pathArgs := parseCELFieldPath(fieldPath)
+	pathArgs, ok := parseCELFieldPath(fieldPath)
+	if !ok {
+		return nil
+	}
 	rawFilter := buildClickHouseJSONFilter(docExpr, pathArgs, literal, op)
 	if rawFilter == nil {
 		return nil
@@ -628,6 +634,11 @@ func buildClickHouseJSONFilter(docExpr string, pathArgs []any, literal any, op s
 		}
 
 	case int64, float64:
+		// JSONExtractFloat yields Float64 and Go JSON decoding + cel-go compare
+		// numbers as float64. Binding an int64 directly would make ClickHouse
+		// perform exact Float64-vs-Int64 comparison and drop rows for integers
+		// above 2^53.
+		num, _ := celFloatLiteral(v)
 		sqlOp, ok := celSQLComparisonOp(op)
 		if !ok || op == operators.NotEquals {
 			return nil
@@ -640,7 +651,7 @@ func buildClickHouseJSONFilter(docExpr string, pathArgs []any, literal any, op s
 			// for root paths) preserves superset semantics.
 			args := make([]any, 0, len(pathArgs)*2+1)
 			args = append(args, pathArgs...)
-			args = append(args, v)
+			args = append(args, num)
 			args = append(args, pathArgs...)
 			if len(pathArgs) > 0 {
 				return &CELFilter{
@@ -655,7 +666,7 @@ func buildClickHouseJSONFilter(docExpr string, pathArgs []any, literal any, op s
 		default:
 			args := make([]any, 0, len(pathArgs)+1)
 			args = append(args, pathArgs...)
-			args = append(args, v)
+			args = append(args, num)
 			return &CELFilter{
 				SQL:  fmt.Sprintf("JSONExtractFloat(%s) %s ?", callArgs, sqlOp),
 				Args: args,
@@ -699,14 +710,26 @@ func buildJSONCallArgs(docExpr string, numPathArgs int) string {
 	return b.String()
 }
 
+func celFloatLiteral(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
 // parseCELFieldPath splits a CEL field path rendered by pkg/expr (e.g.
 // `user.items[0].name` or `foo["a.b"]`) into ClickHouse JSONExtract* variadic
 // key arguments: object keys as string, and non-negative integer array indices
 // converted from 0-based CEL indexing to 1-based ClickHouse JSONExtract
-// indexing.
-func parseCELFieldPath(fieldPath string) []any {
+// indexing. Returns ok=false if a bracket key contains an escape sequence that
+// cannot be safely unescaped, signaling callers to skip SQL pushdown.
+func parseCELFieldPath(fieldPath string) ([]any, bool) {
 	if fieldPath == "" {
-		return nil
+		return nil, true
 	}
 	var out []any
 	var cur strings.Builder
@@ -734,7 +757,11 @@ func parseCELFieldPath(fieldPath string) []any {
 			}
 			// Strip optional quotes around bracket string keys (e.g. ["a.b"]).
 			if len(key) >= 2 && ((key[0] == '"' && key[len(key)-1] == '"') || (key[0] == '\'' && key[len(key)-1] == '\'')) {
-				out = append(out, key[1:len(key)-1])
+				unescaped, ok := unescapeCELQuotedKey(key[1:len(key)-1], key[0])
+				if !ok {
+					return nil, false
+				}
+				out = append(out, unescaped)
 				continue
 			}
 			if idx, err := strconv.Atoi(key); err == nil && idx >= 0 {
@@ -748,7 +775,42 @@ func parseCELFieldPath(fieldPath string) []any {
 		}
 	}
 	flush()
-	return out
+	return out, true
+}
+
+func unescapeCELQuotedKey(inner string, quote byte) (string, bool) {
+	if !strings.ContainsRune(inner, '\\') {
+		return inner, true
+	}
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			b.WriteByte(inner[i])
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		i++
+		switch inner[i] {
+		case '\\':
+			b.WriteByte('\\')
+		case quote:
+			b.WriteByte(quote)
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		default:
+			// Unknown escape (e.g. \x.., \u....): bail out of SQL pushdown so
+			// Go CEL evaluation handles the exact key semantics.
+			return "", false
+		}
+	}
+	return b.String(), true
 }
 
 func findClosingCELBracket(s string) int {

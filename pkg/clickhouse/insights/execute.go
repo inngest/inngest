@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -455,6 +457,16 @@ func normalizeScannedValue(v any) any {
 	case time.Time:
 		return x.UTC()
 	case uuid.UUID:
+		return x.String()
+	case net.IP:
+		if len(x) == 0 {
+			return ""
+		}
+		return x.String()
+	case netip.Addr:
+		if !x.IsValid() {
+			return ""
+		}
 		return x.String()
 	case chcol.Variant:
 		if x.Nil() {
