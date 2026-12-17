@@ -118,6 +118,11 @@ func TestClickHouseValidateFlags(t *testing.T) {
 			wantErr: "--clickhouse-mode=subprocess cannot be combined with --clickhouse-readonly-dsn",
 		},
 		{
+			name:    "auto mode with readonly dsn but no primary dsn",
+			opts:    StartOpts{EnableClickHouse: true, ClickHouseReadOnlyDSN: "clickhouse://ro@localhost:9000/inngest"},
+			wantErr: "--clickhouse-readonly-dsn requires --clickhouse-dsn",
+		},
+		{
 			name:    "invalid mode",
 			opts:    StartOpts{EnableClickHouse: true, ClickHouseMode: "bogus"},
 			wantErr: "invalid mode",
@@ -481,7 +486,7 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 
 		// Read the bootstrap admin password from users.xml to create dedicated
 		// remote users on the external server and exercise ModeRemote end-to-end.
-		usersBytes, err := os.ReadFile(filepath.Join(extH.DataDir, "users.xml"))
+		usersBytes, err := os.ReadFile(filepath.Join(extH.ConfigDir, "users.xml"))
 		require.NoError(t, err)
 		var parsedUsers struct {
 			Users struct {
