@@ -81,14 +81,20 @@ func TestResponseEnumMarshalerShortensComputeLogLines(t *testing.T) {
 	data, err := marshaler.Marshal(&apiv2.ListComputeLogsResponse{Data: []*apiv2.ComputeLogLine{{
 		Kind:   apiv2.ComputeLogKind_COMPUTE_LOG_KIND_APP,
 		Stream: apiv2.ComputeLogStream_COMPUTE_LOG_STREAM_STDOUT,
-		Body:   "SANDBOX_STATUS_RUNNING",
+		Body:   "SANDBOX_STATUS_RUNNING <b>",
 	}}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"data":[{"kind":"APP","stream":"STDOUT","body":"SANDBOX_STATUS_RUNNING","instanceId":"","partial":false}]}`, string(data))
+	require.JSONEq(t, `{"data":[{"kind":"APP","stream":"STDOUT","body":"SANDBOX_STATUS_RUNNING <b>","instanceId":"","partial":false}]}`, string(data))
+	require.Contains(t, string(data), "<b>")
 
 	data, err = marshaler.Marshal(&apiv2.ListComputeLogsResponse{})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"data":[]}`, string(data))
+
+	// other responses keep user strings that look like compute log enums.
+	data, err = marshaler.Marshal(&apiv2.GetFunctionResponse{Data: &apiv2.Function{Name: "COMPUTE_LOG_KIND_APP"}})
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"name":"COMPUTE_LOG_KIND_APP"`)
 }
 
 func TestResponseEnumMarshalerLeavesNonProtoValuesUnchanged(t *testing.T) {
