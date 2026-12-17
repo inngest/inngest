@@ -91,8 +91,13 @@ func validateClickHouseFlags(opts StartOpts) error {
 	if mode == chdriver.ModeSubprocess && hasDSN {
 		return fmt.Errorf("--clickhouse-mode=subprocess cannot be combined with --clickhouse-dsn")
 	}
-	if mode == chdriver.ModeSubprocess && strings.TrimSpace(opts.ClickHouseReadOnlyDSN) != "" {
-		return fmt.Errorf("--clickhouse-mode=subprocess cannot be combined with --clickhouse-readonly-dsn")
+	if strings.TrimSpace(opts.ClickHouseReadOnlyDSN) != "" {
+		if mode == chdriver.ModeSubprocess {
+			return fmt.Errorf("--clickhouse-mode=subprocess cannot be combined with --clickhouse-readonly-dsn")
+		}
+		if chdriver.ResolveMode(mode, opts.ClickHouseDSN) == chdriver.ModeSubprocess {
+			return fmt.Errorf("--clickhouse-readonly-dsn requires --clickhouse-dsn")
+		}
 	}
 	return nil
 }
