@@ -277,6 +277,7 @@ type termTimer struct {
 }
 
 type replicaMovePlan struct {
+	voluntary    bool
 	fromNode     string
 	toNode       string
 	startedAt    time.Duration
@@ -306,6 +307,8 @@ type ControllerDebug struct {
 	SlowFollowersTracked    int    `json:"slow_followers_tracked,omitempty"`
 	SlowPrimariesTracked    int    `json:"slow_primaries_tracked,omitempty"`
 	WipedPrimariesBlocked   int    `json:"wiped_primaries_blocked,omitempty"`
+
+	ReplicaBalance map[string]ReplicaBalanceDebug `json:"replica_balance,omitempty"`
 }
 
 type slowFollowerTimer struct {
@@ -346,6 +349,7 @@ type Controller struct {
 	nodeDeadSince              map[string]time.Duration
 	shardHealthySince          map[uint32]termTimer
 	replicaRebalanceTerm       uint64
+	replicaBalance             replicaBalanceState
 	activeReplicaMoves         map[uint32]replicaMovePlan
 	abortedReplicaMoveCooldown map[shardNodeKey]time.Duration
 	replicaPoolHealthySince    map[ShardKind]termTimer
@@ -420,10 +424,12 @@ func (c *Controller) DebugSnapshot() ControllerDebug {
 	if c == nil {
 		return ControllerDebug{}
 	}
+	balance := c.replicaBalanceSnapshot()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	activeMoves := len(c.activeReplicaMoves)
 	return ControllerDebug{
+		ReplicaBalance:          balance,
 		StepsTotal:              c.stepsTotal,
 		SyncBudgetExceededTotal: c.syncBudgetExceededTotal,
 		LastStepErr:             c.lastStepErr,
@@ -751,6 +757,9 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		return nil
 	}
 	if t == nil || len(t.Shards) == 0 {
+		c.mu.Lock()
+		c.replicaBalance = replicaBalanceState{}
+		c.mu.Unlock()
 		c.recordStepOutcome(ctx, "ok", nil)
 		return nil
 	}
@@ -777,6 +786,19 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		c.recordStepOutcome(ctx, "grace_window", nil)
 		return nil
 	}
+
+	// a step can exhaust its RPC budget before it reaches the rebalancer.
+	// keep measuring skew on those steps so the alert stays active.
+	var balance [shardKindCount]replicaBalanceStep
+	for k := range balance {
+		balance[k].blocked = replicaSyncBudget
+		if c.cfg.DisableReplicaRebalance {
+			balance[k].blocked = replicaDisabled
+		}
+	}
+	defer func() {
+		c.observeReplicaBalance(t, reports, nowMono, graceUntil, leaderTerm, balance)
+	}()
 
 	proposeCmd := func(cmd Command) (*Table, error) {
 		if fenced {
@@ -1410,6 +1432,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		syncBudgetExceeded,
 		nodeSyncFailed,
 		markFailedSyncNode,
+		&balance,
 	)
 	if err != nil {
 		c.recordStepOutcome(ctx, "err", err)
@@ -2822,6 +2845,7 @@ func (c *Controller) clearRebalanceHealthDuringGrace(leaderTerm uint64) {
 func (c *Controller) clearRebalanceHealthMode(preserveAdminMoves bool, leaderTerm uint64) {
 	c.mu.Lock()
 	clear(c.shardHealthySince)
+	c.replicaBalance = replicaBalanceState{}
 	if !preserveAdminMoves {
 		clear(c.activeReplicaMoves)
 	} else {
@@ -3096,6 +3120,7 @@ func (c *Controller) rebalanceReplicas(
 	syncBudgetExceeded func() bool,
 	nodeSyncFailed func(string) bool,
 	markFailedSyncNode func(string, error),
+	balance *[shardKindCount]replicaBalanceStep,
 ) (*Table, error) {
 	if c.cfg.DisableReplicaRebalance || t == nil || len(t.Shards) == 0 || t.RF <= 0 {
 		return t, nil
@@ -3146,6 +3171,7 @@ func (c *Controller) rebalanceReplicas(
 			continue
 		}
 
+		step := &balance[shardKindIndex(kind)]
 		rawCounts := make(map[string]int, len(t.Nodes))
 		for _, sid := range kindShardIDs {
 			for _, rid := range t.Shards[sid].Replicas {
@@ -3369,11 +3395,7 @@ func (c *Controller) rebalanceReplicas(
 							t = next
 						}
 						rawCounts[removeCmd.NodeID]--
-						if curSh, stillExists := t.Shards[sid]; !stillExists || len(curSh.Replicas) <= t.RF {
-							c.mu.Lock()
-							delete(c.activeReplicaMoves, sid)
-							c.mu.Unlock()
-						}
+						c.finishReplicaMove(t, sid, step)
 					} else if ctx.Err() != nil {
 						return nil, ctx.Err()
 					} else if errors.Is(err, ErrNotLeader) {
@@ -3451,11 +3473,7 @@ func (c *Controller) rebalanceReplicas(
 				}
 				if cmd.Type == CmdRemoveReplica {
 					rawCounts[cmd.NodeID]--
-					if curSh, stillExists := t.Shards[sid]; !stillExists || len(curSh.Replicas) <= t.RF {
-						c.mu.Lock()
-						delete(c.activeReplicaMoves, sid)
-						c.mu.Unlock()
-					}
+					c.finishReplicaMove(t, sid, step)
 				}
 			} else if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -3479,7 +3497,7 @@ func (c *Controller) rebalanceReplicas(
 		// one new voluntary move for this shard kind if under the concurrency cap.
 		eligible := make([]string, 0, len(t.Nodes))
 		eligibleSet := make(map[string]bool, len(t.Nodes))
-		poolHealthy := true
+		step.blocked = replicaReady
 		for id, n := range t.Nodes {
 			if n.Removed || !n.ShardKinds.Accepts(kind) {
 				continue
@@ -3495,9 +3513,23 @@ func (c *Controller) rebalanceReplicas(
 					continue
 				}
 			}
-			if !live || n.Drain || n.Degraded || !c.reportBootMatches(t, reports, id) {
-				poolHealthy = false
-				break
+			var reason replicaBlock
+			switch {
+			case !live:
+				reason = replicaNodeDead
+			case n.Drain:
+				reason = replicaNodeDraining
+			case n.Degraded:
+				reason = replicaNodeDegraded
+			case !c.reportBootMatches(t, reports, id):
+				reason = replicaBootMismatch
+			}
+			if reason != replicaReady {
+				// keep the same reason when the map returns nodes in a different order.
+				if step.blocked == replicaReady || reason < step.blocked {
+					step.blocked = reason
+				}
+				continue
 			}
 			eligible = append(eligible, id)
 			eligibleSet[id] = true
@@ -3506,32 +3538,35 @@ func (c *Controller) rebalanceReplicas(
 
 		inFlight := 0
 		var inFlightFrom map[uint32]string
-		if poolHealthy {
+		if step.blocked == replicaReady {
 			for _, sid := range kindShardIDs {
 				sh, exists := t.Shards[sid]
 				if !exists {
 					continue
 				}
 				if len(c.replicasNeedingReplacement(t, sh, nowMono)) > 0 {
-					poolHealthy = false
+					step.blocked = replicaReplacement
 					break
 				}
-				if len(sh.InSync) < t.RF ||
-					sh.Primary == "" ||
+				if len(sh.InSync) < t.RF {
+					step.blocked = replicaUnderReplicated
+					break
+				}
+				if sh.Primary == "" ||
 					sh.MinCommittedTerm < sh.Term ||
 					!t.IsPrimaryBootCurrent(sh.ShardID) ||
 					!c.isNodeLive(t, reports, sh.Primary, nowMono) ||
 					!c.reportBootMatches(t, reports, sh.Primary) {
-					poolHealthy = false
+					step.blocked = replicaPrimaryUnhealthy
 					break
 				}
 				for _, rid := range sh.Replicas {
 					if !eligibleSet[rid] {
-						poolHealthy = false
+						step.blocked = replicaReplacement
 						break
 					}
 				}
-				if !poolHealthy {
+				if step.blocked != replicaReady {
 					break
 				}
 				if len(sh.Replicas) > t.RF {
@@ -3550,19 +3585,19 @@ func (c *Controller) rebalanceReplicas(
 				}
 			}
 		}
-		if poolHealthy {
+		if step.blocked == replicaReady {
 			c.mu.Lock()
 			for _, sid := range kindShardIDs {
 				if _, ok := c.slowPrimarySince[sid]; ok {
-					poolHealthy = false
+					step.blocked = replicaPrimaryUnhealthy
 					break
 				}
 				if _, ok := c.initPrimarySince[sid]; ok {
-					poolHealthy = false
+					step.blocked = replicaPrimaryUnhealthy
 					break
 				}
 				if _, ok := c.unhealthyPrimarySince[sid]; ok {
-					poolHealthy = false
+					step.blocked = replicaPrimaryUnhealthy
 					break
 				}
 			}
@@ -3571,7 +3606,10 @@ func (c *Controller) rebalanceReplicas(
 
 		poolKey := eligibleNodePoolKey(t, eligible)
 		c.mu.Lock()
-		if !poolHealthy || len(eligible) <= t.RF {
+		if step.blocked == replicaReady && len(eligible) <= t.RF {
+			step.blocked = replicaInsufficientNodes
+		}
+		if step.blocked != replicaReady {
 			delete(c.replicaPoolHealthySince, kind)
 			delete(c.replicaPoolEligibleKey, kind)
 			c.mu.Unlock()
@@ -3587,7 +3625,17 @@ func (c *Controller) rebalanceReplicas(
 		intervalElapsed := !c.hasStartedReplicaMove[kind] || nowMono-c.lastReplicaMoveStartedAt[kind] >= c.cfg.ReplicaRebalanceInterval
 		c.mu.Unlock()
 
-		if !settled || !intervalElapsed || inFlight >= c.cfg.MaxConcurrentReplicaMoves || c.cfg.PrimaryShrinkFunc == nil {
+		switch {
+		case c.cfg.PrimaryShrinkFunc == nil:
+			step.blocked = replicaDisabled
+		case !settled:
+			step.blocked = replicaSettling
+		case inFlight >= c.cfg.MaxConcurrentReplicaMoves:
+			step.blocked = replicaMoveInFlight
+		case !intervalElapsed:
+			step.blocked = replicaInterval
+		}
+		if step.blocked != replicaReady {
 			continue
 		}
 
@@ -3625,6 +3673,9 @@ func (c *Controller) rebalanceReplicas(
 			}
 		}
 		if maxCount-minCount < 2 {
+			if inFlight > 0 {
+				step.blocked = replicaMoveInFlight
+			}
 			continue
 		}
 
@@ -3656,6 +3707,7 @@ func (c *Controller) rebalanceReplicas(
 		}
 		c.mu.Unlock()
 
+		cooledCandidate := false
 		selectBest := func(strictDonorReceiver bool) replicaMoveCandidate {
 			var best replicaMoveCandidate
 			for _, sid := range kindShardIDs {
@@ -3679,12 +3731,13 @@ func (c *Controller) rebalanceReplicas(
 						if slices.Contains(sh.Replicas, toNode) {
 							continue
 						}
-						if _, cooled := activeCooldowns[shardNodeKey{shardID: sid, nodeID: toNode}]; cooled {
-							continue
-						}
 						toC := effectiveCounts[toNode]
 						diff := fromC - toC
 						if diff < 2 {
+							continue
+						}
+						if _, cooled := activeCooldowns[shardNodeKey{shardID: sid, nodeID: toNode}]; cooled {
+							cooledCandidate = true
 							continue
 						}
 						afterAZs := distinctAZCountAfterMove(t, sh.Replicas, fromNode, toNode)
@@ -3713,7 +3766,11 @@ func (c *Controller) rebalanceReplicas(
 		if !best.found {
 			best = selectBest(false)
 		}
+		step.blocked = replicaNoCandidate
 		if !best.found {
+			if cooledCandidate {
+				step.blocked = replicaCooldown
+			}
 			continue
 		}
 
@@ -3729,7 +3786,9 @@ func (c *Controller) rebalanceReplicas(
 			}
 			startNow := c.cfg.Clock.MonoNow()
 			c.mu.Lock()
+			step.blocked = replicaMoveInFlight
 			c.activeReplicaMoves[best.shardID] = replicaMovePlan{
+				voluntary:    true,
 				fromNode:     best.fromNode,
 				toNode:       best.toNode,
 				startedAt:    startNow,
@@ -3744,6 +3803,7 @@ func (c *Controller) rebalanceReplicas(
 			c.clearRebalanceHealth()
 			return nil, nil
 		} else {
+			step.blocked = replicaProposalFailed
 			c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
 				"shard_id", best.shardID,
 				"cmd", cmd.Type,

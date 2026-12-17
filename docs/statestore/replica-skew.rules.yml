@@ -1,0 +1,47 @@
+groups:
+  - name: statestore-replica-balance
+    interval: 30s
+    rules:
+      - record: statestore:replica_skew:max
+        expr: |
+          max by (cluster, shard_kind) (
+            inngest_statestore_replica_skew
+            and (inngest_statestore_replica_skew_valid == 1)
+            and (timestamp(inngest_statestore_replica_skew_valid) > time() - 60)
+          )
+      - record: statestore:replica_skew:last
+        expr: last_over_time(statestore:replica_skew:max[2m])
+      - record: statestore:replica_rebalance_last_success_timestamp_seconds:max
+        expr: |
+          max by (cluster, shard_kind) (
+            max_over_time(inngest_statestore_replica_rebalance_last_success_timestamp_seconds[20m])
+          )
+      - alert: StateStoreReplicaSkew
+        expr: statestore:replica_skew:last >= 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.shard_kind }} replica skew has been at least two for 10 minutes'
+          description: 'Check controller.replica_balance on the leader at /debug/status for the current block and last completed move.'
+      - alert: StateStoreReplicaRebalanceStalled
+        expr: |
+          (statestore:replica_skew:last >= 2)
+          unless (
+            statestore:replica_rebalance_last_success_timestamp_seconds:max
+            > statestore:replica_rebalance_last_success_timestamp_seconds:max offset 30s
+          )
+        for: 20m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.shard_kind }} replica skew has persisted for 20 minutes without a completed voluntary move'
+          description: 'Check the leader for blocked moves and inspect node reports, catchup and disk headroom.'
+      - alert: StateStoreReplicaSkewProlonged
+        expr: statestore:replica_skew:last >= 2
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.shard_kind }} replica skew has persisted for an hour'
+          description: 'Compare replica counts across eligible nodes and check whether completed moves reduce skew.'

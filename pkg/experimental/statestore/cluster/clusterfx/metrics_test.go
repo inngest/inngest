@@ -220,7 +220,8 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		})
 		tblVer, ok3 := gaugeValue(t, "inngest_statestore_table_version", nil)
 		raftLeader, ok4 := gaugeValue(t, "inngest_statestore_raftcoord_raft_leader", nil)
-		return ok1 && runPrimaries == 4 && ok2 && idemPrimaries == 2 && ok3 && tblVer >= 1 && ok4 && raftLeader == 1
+		valid, ok5 := gaugeValue(t, "inngest_statestore_replica_skew_valid", map[string]string{"shard_kind": "run"})
+		return ok1 && runPrimaries == 4 && ok2 && idemPrimaries == 2 && ok3 && tblVer >= 1 && ok4 && raftLeader == 1 && ok5 && valid == 1
 	}, 5*time.Second, 25*time.Millisecond)
 
 	underRun, ok := gaugeValue(t, "inngest_statestore_shards_under_replicated", map[string]string{"shard_kind": "run"})
@@ -235,6 +236,11 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 	wantFamilies := []string{
 		"go_goroutines",
 		"inngest_statestore_shards",
+		"inngest_statestore_replica_skew",
+		"inngest_statestore_replica_skew_valid",
+		"inngest_statestore_replica_imbalanced_seconds",
+		"inngest_statestore_replica_rebalance_last_success_timestamp_seconds",
+		"inngest_statestore_replica_rebalance_blocked",
 		"inngest_statestore_shards_under_replicated",
 		"inngest_statestore_shards_single_copy",
 		"inngest_statestore_primaries_not_open",
@@ -326,6 +332,10 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 	raftLeader, ok := gaugeValue(t, "inngest_statestore_raftcoord_raft_leader", nil)
 	require.True(t, ok)
 	require.Equal(t, int64(0), raftLeader)
+
+	valid, ok := gaugeValue(t, "inngest_statestore_replica_skew_valid", map[string]string{"shard_kind": "run"})
+	require.True(t, ok)
+	require.Zero(t, valid)
 }
 
 func TestStoreMetricsUnderReplicated(t *testing.T) {

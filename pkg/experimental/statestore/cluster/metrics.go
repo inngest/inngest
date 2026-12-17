@@ -1313,6 +1313,10 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 		}
 	}
 
+	if n.cfg.Controller != nil {
+		n.cfg.Controller.flushReplicaBalance(ctx, open)
+	}
+
 	// 1. RPC counters, latency histograms, in-flight gauges, rejections, and payload bytes.
 	for op := range opCount {
 		kindName := shardKindNames[opShardKindIdx[op]]

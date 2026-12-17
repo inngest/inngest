@@ -1,0 +1,101 @@
+rule_files:
+  - replica-skew.rules.yml
+evaluation_interval: 30s
+tests:
+  - name: leader handoff during sustained skew
+    interval: 30s
+    input_series:
+      - series: 'inngest_statestore_replica_skew{cluster="a",instance="old",shard_kind="run"}'
+        values: '4x14 0x110'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",instance="old",shard_kind="run"}'
+        values: '1x14 0x110'
+      - series: 'inngest_statestore_replica_skew{cluster="a",instance="new",shard_kind="run"}'
+        values: '0x16 2x103 1x4'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",instance="new",shard_kind="run"}'
+        values: '0x16 1x108'
+      - series: 'inngest_statestore_replica_rebalance_last_success_timestamp_seconds{cluster="a",instance="new",shard_kind="run"}'
+        values: '0x124'
+      - series: 'inngest_statestore_replica_skew{cluster="a",instance="other",shard_kind="kv"}'
+        values: '30x124'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",instance="other",shard_kind="kv"}'
+        values: '0x124'
+      - series: 'inngest_statestore_replica_skew{cluster="b",instance="other",shard_kind="run"}'
+        values: '3x17 1x107'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="b",instance="other",shard_kind="run"}'
+        values: '1x124'
+    alert_rule_test:
+      - eval_time: 9m30s
+        alertname: StateStoreReplicaSkew
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: StateStoreReplicaSkew
+        exp_alerts:
+          - exp_labels: {cluster: a, shard_kind: run, severity: warning}
+            exp_annotations:
+              summary: 'run replica skew has been at least two for 10 minutes'
+              description: 'Check controller.replica_balance on the leader at /debug/status for the current block and last completed move.'
+      - eval_time: 19m30s
+        alertname: StateStoreReplicaRebalanceStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StateStoreReplicaRebalanceStalled
+        exp_alerts:
+          - exp_labels: {cluster: a, shard_kind: run, severity: critical}
+            exp_annotations:
+              summary: 'run replica skew has persisted for 20 minutes without a completed voluntary move'
+              description: 'Check the leader for blocked moves and inspect node reports, catchup and disk headroom.'
+      - eval_time: 1h
+        alertname: StateStoreReplicaSkewProlonged
+        exp_alerts:
+          - exp_labels: {cluster: a, shard_kind: run, severity: critical}
+            exp_annotations:
+              summary: 'run replica skew has persisted for an hour'
+              description: 'Compare replica counts across eligible nodes and check whether completed moves reduce skew.'
+      - eval_time: 60m30s
+        alertname: StateStoreReplicaSkewProlonged
+        exp_alerts: []
+      - eval_time: 60m30s
+        alertname: StateStoreReplicaRebalanceStalled
+        exp_alerts: []
+  - name: completion restarts only the stall timer
+    interval: 30s
+    input_series:
+      - series: 'inngest_statestore_replica_skew{cluster="a",shard_kind="kv"}'
+        values: '5x23 4x50'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",shard_kind="kv"}'
+        values: '1x74'
+      - series: 'inngest_statestore_replica_rebalance_last_success_timestamp_seconds{cluster="a",shard_kind="kv"}'
+        values: '0x23 720x10 0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StateStoreReplicaSkew
+        exp_alerts:
+          - exp_labels: {cluster: a, shard_kind: kv, severity: warning}
+            exp_annotations:
+              summary: 'kv replica skew has been at least two for 10 minutes'
+              description: 'Check controller.replica_balance on the leader at /debug/status for the current block and last completed move.'
+      - eval_time: 31m30s
+        alertname: StateStoreReplicaRebalanceStalled
+        exp_alerts: []
+      - eval_time: 32m30s
+        alertname: StateStoreReplicaRebalanceStalled
+        exp_alerts:
+          - exp_labels: {cluster: a, shard_kind: kv, severity: critical}
+            exp_annotations:
+              summary: 'kv replica skew has persisted for 20 minutes without a completed voluntary move'
+              description: 'Check the leader for blocked moves and inspect node reports, catchup and disk headroom.'
+  - name: vanished leader without a stale marker
+    interval: 30s
+    input_series:
+      - series: 'inngest_statestore_replica_skew{cluster="a",instance="old",shard_kind="run"}'
+        values: '4x17'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",instance="old",shard_kind="run"}'
+        values: '1x17'
+      - series: 'inngest_statestore_replica_skew{cluster="a",instance="new",shard_kind="run"}'
+        values: '0x17 1x10'
+      - series: 'inngest_statestore_replica_skew_valid{cluster="a",instance="new",shard_kind="run"}'
+        values: '0x17 1x10'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: StateStoreReplicaSkew
+        exp_alerts: []

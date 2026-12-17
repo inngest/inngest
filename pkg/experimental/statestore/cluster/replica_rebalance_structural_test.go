@@ -219,6 +219,7 @@ func TestReplicaRebalanceStuckMoveTimesOutAndDoesNotWedgeOtherShards(t *testing.
 	tbl := coord.Table()
 	shA := tbl.Shards[shardA]
 	require.Len(t, shA.Replicas, 3, "stalled Shard A must roll back to RF")
+	require.Zero(t, ctrl.DebugSnapshot().ReplicaBalance["run"].LastSuccessTimestampSeconds)
 	require.NotContains(t, shA.Replicas, "n4")
 	require.GreaterOrEqual(t, len(shA.InSync), 3, "zero RF dip on abort")
 
@@ -286,6 +287,11 @@ func TestReplicaRebalanceStuckMoveTimesOutAndDoesNotWedgeOtherShards(t *testing.
 	finalShB := coord.Table().Shards[shardB]
 	require.Len(t, finalShB.Replicas, 3)
 	require.Contains(t, finalShB.InSync, "n4", "Shard B must finish rebalancing onto n4")
+	require.Equal(t, clk.Now().Unix(), ctrl.DebugSnapshot().ReplicaBalance["run"].LastSuccessTimestampSeconds)
+	ctrl.flushReplicaBalance(ctx, true)
+	got, ok := clusterGaugeValue(t, "inngest_statestore_replica_rebalance_last_success_timestamp_seconds", map[string]string{"shard_kind": "run"})
+	require.True(t, ok)
+	require.Equal(t, clk.Now().Unix(), got)
 	// Shard A must STILL not have re-attempted n4 while inside ReplicaMoveAbortCooldown (20s).
 	require.NotContains(t, coord.Table().Shards[shardA].Replicas, "n4", "(Shard A, n4) must stay skipped during cooldown")
 
@@ -1461,10 +1467,10 @@ func TestRegisterReplicaMoveSurvivesLeaderGraceReset(t *testing.T) {
 			<-moveErrCh
 		})
 
-		// Wait for executeMoveShard to propose CmdAddReplica and enter its
-		// watchWhileLeader wait loop while toNode is still catching up.
+		// watchWhileLeader registers the move again before it starts the
+		// timer.  clearing the plan earlier races with that registration.
 		require.Eventually(t, func() bool {
-			return slices.Contains(coord.Table().Shards[targetSID].Replicas, toNode)
+			return clk.Pending() > 0 && slices.Contains(coord.Table().Shards[targetSID].Replicas, toNode)
 		}, 2*time.Second, 5*time.Millisecond)
 
 		// Simulate activeReplicaMoves being cleared while executeMoveShard is
@@ -1482,7 +1488,7 @@ func TestRegisterReplicaMoveSurvivesLeaderGraceReset(t *testing.T) {
 			ctrl.mu.Lock()
 			plan, ok := ctrl.activeReplicaMoves[targetSID]
 			ctrl.mu.Unlock()
-			return ok && plan.fromNode == fromNode && plan.toNode == toNode
+			return ok && plan.admin && !plan.voluntary && plan.fromNode == fromNode && plan.toNode == toNode
 		}, 2*time.Second, 10*time.Millisecond, "executeMoveShard wait loop must re-register active move")
 
 		reportAllNodesHealthy(t, coord, nodes)

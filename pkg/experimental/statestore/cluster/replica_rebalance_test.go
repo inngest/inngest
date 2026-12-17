@@ -604,6 +604,7 @@ func TestReplicaRebalanceAfterEvacuation(t *testing.T) {
 			}
 			require.Equal(t, 1, counts(cluster.ShardKindRun)["n4"])
 			require.Equal(t, map[string]int{"n1": 12, "n2": 12, "n3": 12, "n4": 0}, counts(cluster.ShardKindKV))
+			require.Zero(t, ctrl.DebugSnapshot().ReplicaBalance["kv"].LastSuccessTimestampSeconds)
 
 			h.joinNode(cluster.NodeRow{ID: "n5", BootID: "b5"})
 			step(time.Second, "n4")
@@ -678,6 +679,7 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 		}
 		require.Empty(t, h.movesStarted)
 		require.Equal(t, map[string]int{"n1": 12, "n2": 12, "n3": 12, "n4": 0}, replicaCountsByKind(h.coord.Table(), cluster.ShardKindRun))
+		require.Equal(t, cluster.ReplicaBalanceDebug{Skew: 12, ImbalancedSeconds: 19, BlockedReason: "disabled"}, ctrl.DebugSnapshot().ReplicaBalance["run"])
 	})
 
 	t.Run("does not start moves while any node is dead, degraded, or draining", func(t *testing.T) {
@@ -703,6 +705,7 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 			h.stepWithTracking(ctrl)
 		}
 		require.Empty(t, h.movesStarted, "must not start voluntary moves while any eligible node is dead")
+		require.Equal(t, "node_dead", ctrl.DebugSnapshot().ReplicaBalance["run"].BlockedReason)
 
 		// 2. Mark n5 degraded (0 replicas): still blocks voluntary moves.
 		_, err := h.coord.Propose(h.ctx, cluster.Command{
@@ -717,6 +720,7 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 			h.stepWithTracking(ctrl)
 		}
 		require.Empty(t, h.movesStarted, "must not start voluntary moves while a pool node is degraded")
+		require.Equal(t, "node_degraded", ctrl.DebugSnapshot().ReplicaBalance["run"].BlockedReason)
 
 		// 3. Switch n5 from degraded to draining: still blocks voluntary moves.
 		_, err = h.coord.Propose(h.ctx, cluster.Command{
@@ -732,6 +736,7 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 			h.stepWithTracking(ctrl)
 		}
 		require.Empty(t, h.movesStarted, "must not start voluntary moves while a pool node is draining")
+		require.Equal(t, "node_draining", ctrl.DebugSnapshot().ReplicaBalance["run"].BlockedReason)
 
 		// 4. Clear drain on n5: must wait the full 3s settle window before first move.
 		_, err = h.coord.Propose(h.ctx, cluster.Command{
@@ -839,6 +844,12 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 
 		// Run must remain untouched at 12/12/12/0 while KV rebalances independently to 9/9/9/9.
 		tbl := h.coord.Table()
+		balance := ctrl.DebugSnapshot().ReplicaBalance
+		require.Equal(t, cluster.ReplicaBalanceDebug{Skew: 12, ImbalancedSeconds: 29, BlockedReason: "under_replicated"}, balance["run"])
+		require.Zero(t, balance["kv"].Skew)
+		require.Zero(t, balance["kv"].ImbalancedSeconds)
+		require.Empty(t, balance["kv"].BlockedReason)
+		require.Positive(t, balance["kv"].LastSuccessTimestampSeconds)
 		require.Equal(t, map[string]int{"n1": 12, "n2": 12, "n3": 12, "n4": 0}, replicaCountsByKind(tbl, cluster.ShardKindRun))
 		require.Equal(t, map[string]int{"n1": 9, "n2": 9, "n3": 9, "n4": 9}, replicaCountsByKind(tbl, cluster.ShardKindKV))
 	})
@@ -954,6 +965,7 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 
 				sh := h.coord.Table().Shards[movingSID]
 				require.Len(t, sh.Replicas, 3, "new leader must finish in-flight RF+1 move")
+				require.Zero(t, ctrl2.DebugSnapshot().ReplicaBalance["run"].LastSuccessTimestampSeconds)
 				require.Len(t, sh.InSync, 3, "new leader must maintain full RF=3 ISR")
 				require.True(t, slices.Contains(sh.Replicas, "a2"), "newly added node a2 must remain in Replicas")
 				if phase != "after_shrink" {
@@ -1071,4 +1083,98 @@ func TestReplicaRebalancePrimaryMoveAndSettleResetOnJoin(t *testing.T) {
 		require.Equal(t, 3, h.transfers, "each RF=1 move must transfer primary cleanly before shrink+remove")
 		require.Len(t, h.movesDone, 3)
 	})
+}
+
+func TestReplicaRebalanceStalledCopyKeepsSkew(t *testing.T) {
+	h := newReplicaRebalanceHarness(t, []cluster.NodeRow{
+		{ID: "n1", BootID: "b1"},
+		{ID: "n2", BootID: "b2"},
+		{ID: "n3", BootID: "b3"},
+	}, 3, 6, 0, 0)
+	h.joinNode(cluster.NodeRow{ID: "n4", BootID: "b4"})
+	ctrl := h.newController(cluster.ControllerConfig{
+		ReplicaRebalanceSettle:   time.Second,
+		ReplicaRebalanceInterval: 2 * time.Second,
+		ReplicaMoveTimeout:       5 * time.Second,
+		ReplicaMoveAbortCooldown: 10 * time.Second,
+		DisablePrimaryRebalance:  true,
+	})
+	// after three moves the counts are 5, 5, 5 and 3.  the next copy
+	// raises the last count to 4 but cannot serve until it catches up.
+	for range 30 {
+		h.clk.Advance(time.Second)
+		if len(h.movesStarted) <= 3 {
+			h.catchUpNewReplicas()
+		}
+		h.reportNodes()
+		h.stepWithTracking(ctrl)
+		if len(h.movesStarted) == 4 {
+			break
+		}
+	}
+	require.Len(t, h.movesStarted, 4)
+	require.Equal(t, 4, replicaCountsByKind(h.coord.Table(), cluster.ShardKindRun)["n4"])
+	before := ctrl.DebugSnapshot().ReplicaBalance["run"]
+	require.Equal(t, int64(2), before.Skew)
+	require.Positive(t, before.LastSuccessTimestampSeconds)
+	require.Equal(t, "move_in_flight", before.BlockedReason)
+	for range 15 {
+		h.clk.Advance(time.Second)
+		h.reportNodes()
+		h.stepWithTracking(ctrl)
+	}
+	require.Greater(t, len(h.movesStarted), 4)
+	after := ctrl.DebugSnapshot().ReplicaBalance["run"]
+	require.Equal(t, before.LastSuccessTimestampSeconds, after.LastSuccessTimestampSeconds)
+	require.Equal(t, int64(2), after.Skew)
+	require.Equal(t, before.ImbalancedSeconds+15, after.ImbalancedSeconds)
+}
+
+func TestReplicaRebalanceProgressAfterBudgetCutoff(t *testing.T) {
+	h := newReplicaRebalanceHarness(t, []cluster.NodeRow{
+		{ID: "n1", BootID: "b1"},
+		{ID: "n2", BootID: "b2"},
+		{ID: "n3", BootID: "b3"},
+	}, 3, 6, 0, 0)
+	h.joinNode(cluster.NodeRow{ID: "n4", BootID: "b4"})
+	ctrl := h.newController(cluster.ControllerConfig{
+		ReplicaRebalanceSettle:   time.Second,
+		ReplicaRebalanceInterval: time.Minute,
+		DisablePrimaryRebalance:  true,
+		PrimaryShrinkFunc: func(ctx context.Context, primary string, sid uint32, target string, term, epoch uint64) error {
+			// a slow shrink leaves the donor in Replicas until the next step.
+			h.clk.Advance(3 * time.Second)
+			_, err := h.coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdShrinkInSync,
+				ShardID:        sid,
+				ExpectedEpoch:  epoch,
+				ExpectedTerm:   term,
+				NodeID:         target,
+				ProposerNodeID: primary,
+				ProposerBootID: h.bootByID[primary],
+			})
+			return err
+		},
+	})
+	step := func() {
+		t.Helper()
+		h.clk.Advance(time.Second)
+		h.catchUpNewReplicas()
+		h.reportNodes()
+		h.stepWithTracking(ctrl)
+	}
+	for range 5 {
+		step()
+		if ctrl.DebugSnapshot().SyncBudgetExceededTotal > 0 {
+			break
+		}
+	}
+	snapshot := ctrl.DebugSnapshot()
+	require.Positive(t, snapshot.SyncBudgetExceededTotal)
+	require.Equal(t, "sync_budget", snapshot.ReplicaBalance["run"].BlockedReason)
+	require.Equal(t, int64(6), snapshot.ReplicaBalance["run"].Skew)
+	require.Zero(t, snapshot.ReplicaBalance["run"].LastSuccessTimestampSeconds)
+	step()
+	require.Len(t, h.movesDone, 1)
+	require.Equal(t, h.clk.Now().Unix(), ctrl.DebugSnapshot().ReplicaBalance["run"].LastSuccessTimestampSeconds)
 }

@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (178 Metrics)](#4-complete-metrics-reference-178-metrics)
+4. [Complete Metrics Reference (183 Metrics)](#4-complete-metrics-reference-183-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
@@ -160,7 +160,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (178 Metrics)
+## 4. Complete Metrics Reference (183 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -302,11 +302,16 @@ Compare stall time in seconds by cause over the same window. Use the change in
 sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microseconds_total[5m])) / 1e6
 ```
 
-### 4.5 Replication, Catchup, A1/A3, Leases & Controller (52 Metrics)
+### 4.5 Replication, Catchup, A1/A3, Leases & Controller (57 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
 | `inngest_statestore_shards` | Gauge | `shard_kind`, `role`, `mode` | Hosted replicas by role (`primary`/`follower`) and mode (`primary`, `follower`, `catchup`, `init`, `unmounted`) |
+| `inngest_statestore_replica_skew` | Gauge | `shard_kind` | Maximum minus minimum assigned replicas across eligible nodes.  Healthy values are 0 or 1. |
+| `inngest_statestore_replica_skew_valid` | Gauge | `shard_kind` | 1 when the current leader has sampled at least one eligible node for this kind.  Ignore skew when this is 0. |
+| `inngest_statestore_replica_imbalanced_seconds` | Gauge | `shard_kind` | Continuous time at skew ≥ 2 on this leader.  Returns to 0 on recovery or leadership change. |
+| `inngest_statestore_replica_rebalance_last_success_timestamp_seconds` | Gauge | `shard_kind` | Unix seconds of the last completed voluntary move on this leader.  0 means no such completion was observed. |
+| `inngest_statestore_replica_rebalance_blocked` | Gauge | `shard_kind`, `reason` | 1 for the current reason an imbalanced pool cannot start another move. |
 | `inngest_statestore_shards_under_replicated` | Gauge | `shard_kind` | **`0`** steady state; transient `> 0` during chaos/rebalance (`< 60s`) |
 | `inngest_statestore_shards_single_copy` | Gauge | `shard_kind` | **`0`**; `> 0` means `len(InSync) == 1` on `RF > 1` (zero fault tolerance remaining) |
 | `inngest_statestore_primaries_not_open` | Gauge | `shard_kind` | **`0`**; sustained `> 0` means writes to those shards are unavailable |
@@ -451,6 +456,25 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStoreLeaseDangerLow** | `min(inngest_statestore_lease_min_remaining_ms_milliseconds) < 500` (where primaries > 0) | `15s` | Primaries close to lease expiry (`TTL=1500ms`) → check Raft leader & network |
 | **StateStoreRaftVoterReplaceErrors** | `increase(inngest_statestore_raftcoord_raft_membership_changes_total{result="error"}[10m]) > 0` | `2m` | Auto dead-voter replacement failing → **[RB-1](#rb-1-dead-raft-voter--active-raft-leader-loss)** |
 | **StateStoreHighErrorRate** | `sum(rate(inngest_statestore_ops_total{status=~"error|timeout|fenced"}[2m])) / sum(rate(inngest_statestore_ops_total[2m])) > 0.005` | `2m` | >0.5% client-visible error rate (note: `bulk_upgrade` is excluded) → triage via `/debug/status` & `/debug/shards` |
+
+### Replica placement alerts
+
+Load [replica-skew.rules.yml](statestore/replica-skew.rules.yml) through Prometheus `rule_files`.  Scrape every coordinator at least once every 30 seconds with the same stable `cluster` target label for a given store and a distinct value for each store.  The rules group by `cluster` and `shard_kind`.  A missing cluster label combines stores.  Route the warning and critical severities through Alertmanager.  See [replica skew with healthy primaries](#replica-skew-with-healthy-primaries) for diagnosis.
+
+| Alert | Severity | Trigger |
+|---|---|---|
+| `StateStoreReplicaSkew` | Warning | Skew ≥ 2 continuously for 10 minutes |
+| `StateStoreReplicaRebalanceStalled` | Critical | Skew ≥ 2 for 20 minutes without a completed voluntary move |
+| `StateStoreReplicaSkewProlonged` | Critical | Skew ≥ 2 for an hour, even if moves complete |
+
+The rules evaluate every 30 seconds.  They ignore scrapes at least 60 seconds old and keep the last valid result for up to two minutes across a leader election.  If controller steps stop, fresh scrapes can still contain the previous observation.  Check `controller.steps_total` for progress.  A valid sample below two clears the timers immediately.  A newer completion timestamp restarts only the stall timer.  Losing a leader's timestamp does not count as progress.  Keep the comparison offset equal to the evaluation interval.
+
+Run these checks from the repository root before loading changes.
+
+```sh
+promtool check rules docs/statestore/replica-skew.rules.yml
+promtool test rules docs/statestore/replica-skew.test.yml
+```
 
 ### 5.3 Warning Alerts (Sev-3 — Investigate During Business Hours / Scale Out)
 
@@ -744,6 +768,21 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 2. Automatic primary rebalancing runs after `PrimaryRebalanceSettle = 10s` (`PrimaryRebalanceInterval = 3s`), **provided** candidate followers have ack latency below the healthy transfer ceiling (`25 ms` Run/Idem, `250 ms` KV).
 3. If primaries are not moving back automatically, inspect `/debug/reports` on the Raft leader for per-shard `ack_p99_us` and check `controller.last_action_err` in `/debug/status`.
 4. To move a primary immediately when safe, invoke `cluster.Client.TransferPrimary(ctx, shardID, toNodeID)` against an `InSync` peer.
+
+---
+
+### Replica skew with healthy primaries
+
+On the leader, inspect `controller.replica_balance` in `/debug/status`.  Each kind counts the first RF primary and follower assignments in the routing table.  The temporary RF+1 target takes the donor’s place in the count when the donor leaves.  A stalled copy cannot clear the alert.  Every live node that accepts the kind and reports the registered boot counts, even with zero replicas.  Removed, draining and degraded nodes are excluded.
+
+| Active reason | What to check |
+|---|---|
+| `node_dead`, `node_draining`, `node_degraded`, `boot_mismatch` | Compare `/debug/reports` with the routing table.  A dead node stops blocking its kind once `ReplaceAfter` elapses and its last replica of that kind leaves. |
+| `replacement`, `under_replicated`, `primary_unhealthy`, `insufficient_nodes` | Check replica membership, term barriers, primary health and the number of eligible nodes relative to RF. |
+| `settling`, `interval`, `move_in_flight`, `cooldown` | Check catchup progress and recent aborts.  A move completes when the donor leaves and all RF replicas are in sync. |
+| `disabled`, `no_candidate`, `sync_budget`, `proposal_failed` | Check controller settings, eligible targets, `sync_budget_exceeded_total` and `last_action_err`. |
+
+The timestamp tracks voluntary moves that start and finish under the same leader.  The routing table does not identify the origin of a move recovered after failover.  Administrative moves, emergency replacements and aborts do not count.
 
 ---
 

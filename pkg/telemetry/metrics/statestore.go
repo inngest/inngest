@@ -574,6 +574,26 @@ func IncrStatestoreIdemPebbleWriteStallsCounter(ctx context.Context, n int64, op
 //
 // ========================
 
+func GaugeStatestoreReplicaSkew(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "replica_skew", "Largest minus smallest replica count across eligible nodes by shard kind, excluding temporary RF+1 targets", "", opts)
+}
+
+func GaugeStatestoreReplicaSkewValid(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "replica_skew_valid", "1 when the current leader has a placement sample with eligible nodes for this shard kind", "", opts)
+}
+
+func GaugeStatestoreReplicaImbalancedSeconds(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "replica_imbalanced_seconds", "Continuous seconds with replica skew of at least two during this leadership", "", opts)
+}
+
+func GaugeStatestoreReplicaRebalanceLastSuccessTimestampSeconds(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "replica_rebalance_last_success_timestamp_seconds", "Unix time of the last completed voluntary replica move during this leadership, or zero", "", opts)
+}
+
+func GaugeStatestoreReplicaRebalanceBlocked(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "replica_rebalance_blocked", "1 for the current reason an imbalanced shard kind cannot start another voluntary move", "", opts)
+}
+
 func GaugeStatestoreShards(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "shards", "Shard replicas hosted on this node, tagged by shard_kind, role, and mode", "", opts)
 }
