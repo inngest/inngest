@@ -44,10 +44,17 @@ afterEach(() => {
   send.mockClear();
 });
 
-function renderStack() {
-  return render(<AnnouncementStack collapsed={false} />, {
+function renderStack(initiallyHidden = false) {
+  const hidden = Object.assign(new EventTarget(), { matches: initiallyHidden });
+  vi.stubGlobal('matchMedia', (query: string) =>
+    query === '(max-height: 720px)'
+      ? hidden
+      : { matches: false, addListener: vi.fn() },
+  );
+  const result = render(<AnnouncementStack collapsed={false} />, {
     wrapper: TooltipProvider,
   });
+  return { ...result, hidden };
 }
 
 it('tracks both links, a single view per session, and dismissal', () => {
@@ -90,4 +97,17 @@ it('tracks both links, a single view per session, and dismissal', () => {
   expect(
     JSON.parse(window.localStorage.getItem('dismissedAnnouncements')!),
   ).toEqual([id]);
+});
+
+it('records the first impression when resizing reveals the card', () => {
+  vi.stubGlobal('inngest', { send });
+  const { hidden } = renderStack(true);
+  window.dispatchEvent(new Event(trackingReadyEvent));
+  expect(send).not.toHaveBeenCalled();
+
+  hidden.matches = false;
+  hidden.dispatchEvent(new Event('change'));
+  expect(send).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ name: 'app/announcement.viewed', data: { id } }),
+  );
 });

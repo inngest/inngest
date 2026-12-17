@@ -49,17 +49,25 @@ export default function AnnouncementStack({
   }, [announcements.length, activeIndex]);
 
   // Count each card that surfaces to the front as a view (deduped per session
-  // inside trackView). Skip while collapsed or before hydration.
+  // inside trackView). Skip while hidden or before hydration.
   const frontId =
     announcements.length > 0
       ? announcements[activeIndex % announcements.length]?.id
       : undefined;
   useEffect(() => {
     if (collapsed || !isReady || !frontId) return;
-    const recordView = () => trackView(frontId);
+    // Match the breakpoint where SideBarV2 hides the announcement stack.
+    const hidden = window.matchMedia('(max-height: 720px)');
+    const recordView = () => {
+      if (!hidden.matches) trackView(frontId);
+    };
     window.addEventListener(trackingReadyEvent, recordView);
+    hidden.addEventListener('change', recordView);
     recordView();
-    return () => window.removeEventListener(trackingReadyEvent, recordView);
+    return () => {
+      window.removeEventListener(trackingReadyEvent, recordView);
+      hidden.removeEventListener('change', recordView);
+    };
   }, [collapsed, isReady, frontId, trackView]);
 
   // Hidden when collapsed, before hydration, or once everything is dismissed.
