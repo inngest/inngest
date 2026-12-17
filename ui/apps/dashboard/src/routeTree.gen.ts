@@ -57,6 +57,7 @@ import { Route as AuthedEnvEnvSlugAiOverviewIndexRouteImport } from './routes/_a
 import { Route as AuthedEnvEnvSlugAppsIndexRouteImport } from './routes/_authed/env/$envSlug/apps/index'
 import { Route as AuthedEnvEnvSlugAppsExternalIDRouteRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/route'
 import { Route as AuthedEnvEnvSlugAppsSyncNewRouteRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/route'
+import { Route as AuthedEnvEnvSlugComputeIndexRouteImport } from './routes/_authed/env/$envSlug/compute/index'
 import { Route as AuthedEnvEnvSlugDebuggerIndexRouteImport } from './routes/_authed/env/$envSlug/debugger/index'
 import { Route as AuthedEnvEnvSlugEventTypesIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/index'
 import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/route'
@@ -372,6 +373,12 @@ const AuthedEnvEnvSlugAppsSyncNewRouteRoute =
     id: '/sync-new',
     path: '/sync-new',
     getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugComputeIndexRoute =
+  AuthedEnvEnvSlugComputeIndexRouteImport.update({
+    id: '/compute/',
+    path: '/compute/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugDebuggerIndexRoute =
   AuthedEnvEnvSlugDebuggerIndexRouteImport.update({
@@ -770,6 +777,7 @@ export interface FileRoutesByFullPath {
   '/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
   '/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/env/$envSlug/debugger/': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/env/$envSlug/event-types/': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/env/$envSlug/events/': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -863,6 +871,7 @@ export interface FileRoutesByTo {
   '/settings/integrations': typeof AuthedSettingsIntegrationsIndexRoute
   '/env/$envSlug/ai-overview': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/env/$envSlug/compute': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/env/$envSlug/debugger': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/env/$envSlug/event-types': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/env/$envSlug/events': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -971,6 +980,7 @@ export interface FileRoutesById {
   '/_authed/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
   '/_authed/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/_authed/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/_authed/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/_authed/env/$envSlug/debugger/': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/_authed/env/$envSlug/event-types/': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/_authed/env/$envSlug/events/': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -1079,6 +1089,7 @@ export interface FileRouteTypes {
     | '/settings/integrations/supabase/$step'
     | '/env/$envSlug/ai-overview/'
     | '/env/$envSlug/apps/'
+    | '/env/$envSlug/compute/'
     | '/env/$envSlug/debugger/'
     | '/env/$envSlug/event-types/'
     | '/env/$envSlug/events/'
@@ -1172,6 +1183,7 @@ export interface FileRouteTypes {
     | '/settings/integrations'
     | '/env/$envSlug/ai-overview'
     | '/env/$envSlug/apps'
+    | '/env/$envSlug/compute'
     | '/env/$envSlug/debugger'
     | '/env/$envSlug/event-types'
     | '/env/$envSlug/events'
@@ -1279,6 +1291,7 @@ export interface FileRouteTypes {
     | '/_authed/settings/integrations/supabase/$step'
     | '/_authed/env/$envSlug/ai-overview/'
     | '/_authed/env/$envSlug/apps/'
+    | '/_authed/env/$envSlug/compute/'
     | '/_authed/env/$envSlug/debugger/'
     | '/_authed/env/$envSlug/event-types/'
     | '/_authed/env/$envSlug/events/'
@@ -1690,6 +1703,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/env/$envSlug/apps/sync-new'
       preLoaderRoute: typeof AuthedEnvEnvSlugAppsSyncNewRouteRouteImport
       parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
+    }
+    '/_authed/env/$envSlug/compute/': {
+      id: '/_authed/env/$envSlug/compute/'
+      path: '/compute'
+      fullPath: '/env/$envSlug/compute/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugComputeIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/debugger/': {
       id: '/_authed/env/$envSlug/debugger/'
@@ -2406,6 +2426,7 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren
   AuthedEnvEnvSlugFunctionsSlugRouteRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren
   AuthedEnvEnvSlugAiOverviewIndexRoute: typeof AuthedEnvEnvSlugAiOverviewIndexRoute
+  AuthedEnvEnvSlugComputeIndexRoute: typeof AuthedEnvEnvSlugComputeIndexRoute
   AuthedEnvEnvSlugDebuggerIndexRoute: typeof AuthedEnvEnvSlugDebuggerIndexRoute
   AuthedEnvEnvSlugEventTypesIndexRoute: typeof AuthedEnvEnvSlugEventTypesIndexRoute
   AuthedEnvEnvSlugEventsIndexRoute: typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -2440,6 +2461,7 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
   AuthedEnvEnvSlugFunctionsSlugRouteRoute:
     AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren,
   AuthedEnvEnvSlugAiOverviewIndexRoute: AuthedEnvEnvSlugAiOverviewIndexRoute,
+  AuthedEnvEnvSlugComputeIndexRoute: AuthedEnvEnvSlugComputeIndexRoute,
   AuthedEnvEnvSlugDebuggerIndexRoute: AuthedEnvEnvSlugDebuggerIndexRoute,
   AuthedEnvEnvSlugEventTypesIndexRoute: AuthedEnvEnvSlugEventTypesIndexRoute,
   AuthedEnvEnvSlugEventsIndexRoute: AuthedEnvEnvSlugEventsIndexRoute,
