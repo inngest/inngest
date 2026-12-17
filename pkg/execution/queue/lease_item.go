@@ -117,8 +117,9 @@ func (q *queueProcessor) LeaseItem(ctx context.Context, req LeaseItemRequest, di
 	shadowPartition := ItemShadowPartition(ctx, *item)
 	configStart := time.Now()
 	constraints := q.Options().PartitionConstraintConfigGetter(ctx, shadowPartition.Identifier())
-	if timing, ok := ctx.Value(scanTimingKey{}).(*scanTiming); ok {
-		recordMax(&timing.maxConstraints, time.Since(configStart))
+	timing, _ := ctx.Value(partitionTimingKey{}).(*partitionTiming)
+	if timing != nil {
+		timing.constraints.Add(int64(time.Since(configStart)))
 	}
 
 	// The following lease options simply specify some objects that are required during lease but were already generated.
@@ -441,6 +442,9 @@ func (q *queueProcessor) LeaseItem(ctx context.Context, req LeaseItemRequest, di
 	// a semaphore. GenerationID was loaded from the queue hash on Peek and is
 	// preserved across Lease (the Lua script does not touch it).
 	item.LeaseID = leaseID
+	if timing != nil {
+		timing.leased.Add(1)
+	}
 
 	metrics.IncrQueueItemProcessedCounter(ctx, metrics.CounterOpt{
 		PkgName: pkgName,

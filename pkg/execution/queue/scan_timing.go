@@ -14,14 +14,22 @@ import (
 var scanLogLimiter = rate.NewLimiter(10, 1)
 
 type scanTimingKey struct{}
+type partitionTimingKey struct{}
 
-// Each account scans independently. Only the peek writes the serial timings;
-// parallel leases can finish even after the scanner returns on capacity loss.
+// Each account scans independently. A scan can return before all partitions
+// finish on capacity loss, so only publish a completed partition's timings.
 type scanTiming struct {
 	start                            time.Time
 	lua, migration, paused, priority time.Duration
 	checks, stale                    int
-	maxLease, maxConstraints         atomic.Int64
+	slowest                          atomic.Pointer[partitionTiming]
+}
+
+type partitionTiming struct {
+	total, lease, peek, iterate, requeue time.Duration
+	peeked                               int
+	// Items within one partition can lease concurrently.
+	constraints, leased atomic.Int64
 }
 
 // RecordPartitionPeek records the serial phases of a Redis partition peek.
@@ -32,9 +40,9 @@ func RecordPartitionPeek(ctx context.Context, lua, migration, paused, priority t
 	}
 }
 
-func recordMax(dst *atomic.Int64, d time.Duration) {
-	for old := dst.Load(); int64(d) > old; old = dst.Load() {
-		if dst.CompareAndSwap(old, int64(d)) {
+func (t *scanTiming) record(p *partitionTiming) {
+	for old := t.slowest.Load(); old == nil || p.total > old.total; old = t.slowest.Load() {
+		if t.slowest.CompareAndSwap(old, p) {
 			return
 		}
 	}
@@ -54,11 +62,18 @@ func (t *scanTiming) log(ctx context.Context, shard, kind string, partitions int
 	if (sample > 1 && rand.Intn(sample) != 0) || !scanLogLimiter.Allow() {
 		return
 	}
-	logger.StdlibLogger(ctx).Info("partition scan breakdown",
+	p := t.slowest.Load()
+	if p == nil {
+		p = &partitionTiming{}
+	}
+	logger.StdlibLogger(ctx).Debug("partition scan breakdown",
 		"queue_shard", shard, "kind", kind, "partitions", partitions,
 		"duration_ms", total.Milliseconds(), "peek_ms", peek.Milliseconds(), "process_ms", (total - peek).Milliseconds(),
 		"lua_ms", t.lua.Milliseconds(), "migration_ms", t.migration.Milliseconds(),
 		"paused_ms", t.paused.Milliseconds(), "paused_checks", t.checks, "paused_stale", t.stale,
-		"priority_ms", t.priority.Milliseconds(), "max_partition_lease_ms", time.Duration(t.maxLease.Load()).Milliseconds(),
-		"max_constraint_config_ms", time.Duration(t.maxConstraints.Load()).Milliseconds())
+		"priority_ms", t.priority.Milliseconds(),
+		"slowest_partition_ms", p.total.Milliseconds(), "partition_lease_ms", p.lease.Milliseconds(),
+		"item_peek_ms", p.peek.Milliseconds(), "iterate_ms", p.iterate.Milliseconds(),
+		"constraint_config_sum_ms", time.Duration(p.constraints.Load()).Milliseconds(),
+		"partition_requeue_ms", p.requeue.Milliseconds(), "items_peeked", p.peeked, "items_leased", p.leased.Load())
 }
