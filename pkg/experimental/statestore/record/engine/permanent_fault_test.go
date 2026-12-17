@@ -35,6 +35,7 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			clk := sim.NewSimClock(time.Unix(1_760_500_000, 0))
+			paceClock := sim.NewSimClock(clk.Now())
 			walFS := sim.NewSimFS(sim.NewRand(uint64(9600 + idx*10 + 1)))
 			coldFS := sim.NewSimFS(sim.NewRand(uint64(9600 + idx*10 + 2)))
 
@@ -46,7 +47,7 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 				WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048)),
 				WithColdStore(
 					coldFS,
-					cold.WithClock(clk),
+					cold.WithClock(paceClock),
 					cold.WithSyncIO(true),
 					// 1 byte/sec stalls paceDefrag on SimClock until Engine.Close
 					// signals the cold store to abort defrag pacing.
@@ -81,9 +82,6 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			}
 			targetBlockID := cold.ColdLoc(entLive.ColdLoc()).BlockID()
 
-			if err := eng.SealActiveColdBlock(); err != nil {
-				t.Fatalf("SealActiveColdBlock: %v", err)
-			}
 			for i := 1; i < len(coldIDs); i++ {
 				if err := engDelete(ctx, eng, coldIDs[i]); err != nil {
 					t.Fatalf("Delete(cold %d): %v", i, err)
@@ -92,6 +90,8 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			if err := eng.FlushTombstones(); err != nil {
 				t.Fatalf("FlushTombstones(seed): %v", err)
 			}
+
+			sealAndWaitForPacedDefrag(t, eng, targetBlockID, clk, paceClock)
 
 			// 2. Create another cold run and delete it WITHOUT flushing tombstones
 			// so pending cold tombstones remain queued when faults arm.
@@ -120,24 +120,6 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			if err := eng.FlushWAL(); err != nil {
 				t.Fatalf("FlushWAL: %v", err)
 			}
-
-			// Advance SimClock once so background maintenance enters DefragStep -> paceDefrag.
-			// Do not advance SimClock again so paceDefrag blocks until Engine.Close signals closing.
-			clk.Advance(50 * time.Millisecond)
-
-			deadline := time.Now().Add(2 * time.Second)
-			defragEntered := false
-			for time.Now().Before(deadline) {
-				if meta, ok := eng.cold.BlockMetaCopy(targetBlockID); ok && meta.State == cold.BlockDefragging {
-					defragEntered = true
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-			if !defragEntered {
-				t.Fatalf("timed out waiting for background maintenance DefragStep to enter BlockDefragging on block %d", targetBlockID)
-			}
-			time.Sleep(15 * time.Millisecond)
 
 			// Arm sticky permanent write + sync errors on WAL and cold FileStores.
 			// NEVER call ClearFaults() before Engine.Close()!
@@ -201,7 +183,7 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			})
 
 			// Wait until workers actively observe the permanent faults.
-			deadline = time.Now().Add(2 * time.Second)
+			deadline := time.Now().Add(2 * time.Second)
 			for seenFault.Load() < 3 && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}

@@ -124,15 +124,9 @@ func TestRunIndexBudgetSoftPressureAllowsFreeSlotReuse(t *testing.T) {
 	verifyRunIndexInvariants(t, eng.index)
 }
 
-// TestColdDefragSustainsMultiBlockChurn checks cold defrag under sustained writes.
-//
-//   - runMaintenanceOnce defrags multiple eligible sealed cold blocks per tick
-//     (bounded by defaultMaxDefragBlocksPerTick and defaultDefragTickTimeBudget)
-//     so sustained churn stays bounded instead of leaking at 0.8 MiB/s.
-//   - WithColdStore on an OSFileStore (as used by cluster/node.go) enables
-//     default 100 MiB/s defrag pacing unless explicitly disabled.
-//   - Hot slab usage crossing highWaterMark triggers an async maintenance wake
-//     so FlushForPressure runs promptly without waiting a full 5s tick.
+// TestColdDefragSustainsMultiBlockChurn checks that a pass can retire
+// multiple blocks while disk copies stay paced.  a full hot slab has
+// to wake the worker before the next maintenance tick.
 func TestColdDefragSustainsMultiBlockChurn(t *testing.T) {
 	ctx := context.Background()
 
@@ -197,7 +191,6 @@ func TestColdDefragSustainsMultiBlockChurn(t *testing.T) {
 			t.Fatalf("expected >= 6 allocated cold blocks before maintenance, got %d", before.AllocatedColdBlocks)
 		}
 
-		// A single runMaintenanceOnce tick MUST defrag > 1 block (up to 8 blocks).
 		eng.runMaintenanceOnce()
 
 		after := eng.ColdStats()

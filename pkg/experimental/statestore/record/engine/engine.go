@@ -54,16 +54,6 @@ const (
 	// applied when opening an Engine with a cold store on real disk / clock.
 	defaultDataDirDefragMaxBytesPerSec int64 = 100 << 20
 
-	// defaultMaxDefragBlocksPerTick caps how many sparse sealed cold blocks a
-	// single maintenance tick defrags so sustained cold churn (> 0.8 MiB/s)
-	// keeps cold disk bounded without starving other maintenance stages.
-	defaultMaxDefragBlocksPerTick = 8
-
-	// defaultDefragTickTimeBudget caps wall/monotonic time spent defragmenting
-	// during a single maintenance tick so defrag never starves FlushForPressure
-	// or WAL reclamation.
-	defaultDefragTickTimeBudget = 500 * time.Millisecond
-
 	// defaultPressureMaintKickCooldown rate-limits async maintenance wakeups
 	// triggered when hot slab usage crosses highWaterMark.
 	defaultPressureMaintKickCooldown = 100 * time.Millisecond
@@ -525,6 +515,7 @@ type Engine struct {
 	// cache-line bouncing on parallel Deletes:
 	// [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
 	runAgeAtDelete [telemetryStripes][8]atomic.Uint64
+	flushBytes     flushByteCounters
 
 	recovery recoveryStats
 
@@ -543,6 +534,8 @@ type Engine struct {
 	maintWG                sync.WaitGroup
 	maintKick              chan struct{}
 	walBudgetKick          chan struct{}
+	defragKick             chan struct{}
+	defragPressure         atomic.Uint32
 	pressureThresholdBytes atomic.Int64
 	maxActiveArenaBytes    atomic.Int64
 	hasMaxActiveArenaBytes atomic.Bool
@@ -768,11 +761,16 @@ func New(opts ...Option) (*Engine, error) {
 	}
 
 	var (
-		coldStore *cold.Store
-		engRef    atomic.Pointer[Engine]
+		coldStore  *cold.Store
+		defragKick chan struct{}
+		engRef     atomic.Pointer[Engine]
 	)
 	if coldFS != nil {
-		cOpts := make([]cold.Option, 0, 4+len(cfg.coldOpts))
+		cOpts := make([]cold.Option, 0, 6+len(cfg.coldOpts))
+		if cfg.maintInterval > 0 {
+			defragKick = make(chan struct{}, 1)
+			cOpts = append(cOpts, cold.WithDefragKick(defragKick))
+		}
 		// A cold tombstone persisted before its WAL record is durable (and
 		// committed when replication is active) could delete a run whose
 		// Delete was lost on crash or primary deposition. Lock-free read of
@@ -787,6 +785,7 @@ func New(opts ...Option) (*Engine, error) {
 				if maxTombLSN := eng.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
 					advanceAtomicMax(&eng.coldMaxFlushedLSN, maxTombLSN)
 				}
+				eng.kickDefrag()
 			}
 		}))
 		_, isOSFS := coldFS.(*sys.OSFileStore)
@@ -854,6 +853,7 @@ func New(opts ...Option) (*Engine, error) {
 		walFS:                  walFS,
 		coldFS:                 coldFS,
 		cold:                   coldStore,
+		defragKick:             defragKick,
 		keyTTL:                 cfg.keyTTL,
 		flushAgeSec:               cfg.flushAgeSec,
 		highWaterMark:             cfg.highWaterMark,
@@ -1472,6 +1472,12 @@ type Stats struct {
 // Stats returns a point-in-time snapshot of engine maintenance errors and
 // cold-tier health counters.
 func (e *Engine) Stats() Stats {
+	st, _ := e.StatsWithCold()
+	return st
+}
+
+// StatsWithCold reads the cold block table once so both reports use the same counters.
+func (e *Engine) StatsWithCold() (Stats, cold.StoreStats) {
 	var st Stats
 	e.maintErrMu.Lock()
 	st.MaintErrors = e.maintErrors
@@ -1492,7 +1498,7 @@ func (e *Engine) Stats() Stats {
 	st.ColdReadErrors = cs.ReadErrors
 	st.ColdWriteErrors = cs.WriteErrors
 	st.ColdDefragErrors = cs.DefragErrors
-	return st
+	return st, cs
 }
 
 func (e *Engine) reportMaintErr(stage string, err error) {
@@ -1602,6 +1608,15 @@ func (e *Engine) KickWALBudgetFlush() {
 func (e *Engine) maintenanceLoop() {
 	defer e.maintWG.Done()
 	tickCh := make(chan struct{}, 1)
+	var defrag defragWorker
+	defragCh := e.defragKick
+	resume := make(chan struct{}, 1)
+	var delay sys.Timer
+	defer func() {
+		if delay != nil {
+			delay.Stop()
+		}
+	}()
 	for {
 		timer := e.clock.AfterFunc(e.maintInterval, func() {
 			select {
@@ -1626,6 +1641,18 @@ func (e *Engine) maintenanceLoop() {
 				return
 			case <-tickCh:
 				goto runFull
+			case <-resume:
+				defragCh = e.defragKick
+			case <-defragCh:
+				// keep one hint in the channel during the pause so the
+				// worker can flush the WAL and hot slabs without delay.
+				wait := defrag.run(e)
+				defragCh = nil
+				if delay == nil {
+					delay = e.clock.AfterFunc(wait, func() { resume <- struct{}{} })
+				} else {
+					delay.Reset(wait)
+				}
 			case <-e.maintKick:
 				if e.closed.Load() {
 					timer.Stop()
@@ -1770,20 +1797,13 @@ func (e *Engine) runMaintenanceOnce() {
 		_, err := e.ReclaimWAL(e.keepReplayBytes)
 		e.reportMaintErr(MaintStageReclaimWAL, err)
 	}
-	if e.cold != nil {
-		defragStart := e.clock.MonoNow()
-		for i := 0; i < defaultMaxDefragBlocksPerTick; i++ {
-			if stopped() {
-				return
-			}
-			if i > 0 && e.clock.MonoNow()-defragStart >= defaultDefragTickTimeBudget {
-				break
-			}
-			_, err := e.DefragStep()
-			if err != nil {
-				e.reportMaintErr(MaintStageDefrag, err)
-				break
-			}
+	if e.cold != nil && !stopped() {
+		if e.defragKick != nil {
+			// a snapshot can release pins without a write to the cold store.
+			e.kickDefrag()
+		} else {
+			var defrag defragWorker
+			defrag.run(e)
 		}
 	}
 	if !maintStopped() {

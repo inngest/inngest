@@ -196,11 +196,31 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 }
 
+func sealAndWaitForPacedDefrag(t *testing.T, eng *Engine, blockID uint32, clk, paceClock *sim.SimClock) {
+	t.Helper()
+	if err := eng.SealActiveColdBlock(); err != nil {
+		t.Fatalf("SealActiveColdBlock: %v", err)
+	}
+
+	// only the maintenance clock advances.  the cold copy timer
+	// stays blocked until shutdown signals the cold store.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if meta, ok := eng.cold.BlockMetaCopy(blockID); ok && meta.State == cold.BlockDefragging && paceClock.Pending() > 0 {
+			return
+		}
+		clk.Advance(60 * time.Millisecond)
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for the defrag copy timer on block %d", blockID)
+}
+
 func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 	for _, mode := range []string{"close", "abandon"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			paceClock := sim.NewSimClock(clk.Now())
 			walFS := sim.NewSimFS(sim.NewRand(9411))
 			coldFS := sim.NewSimFS(sim.NewRand(9412))
 
@@ -212,7 +232,7 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				WithWALStore(walFS, wal.WithPerShardLSN(true)),
 				WithColdStore(
 					coldFS,
-					cold.WithClock(clk),
+					cold.WithClock(paceClock),
 					cold.WithSyncIO(true),
 					// 1 byte/sec ensures paceDefrag sleeps on SimClock far beyond the test
 					// unless SignalClosing unblocks it.
@@ -226,8 +246,6 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 
-			// Populate a sparse sealed cold block (1 live run, 3 deleted runs) so
-			// maintenanceLoop immediately enters DefragStep -> paceDefrag on the next tick.
 			ids := make([]ulid.ULID, 4)
 			for i := range ids {
 				ids[i] = makeFenceTestRunID(uint64(10 + i))
@@ -247,9 +265,8 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 			}
 			targetBlockID := cold.ColdLoc(entLive.ColdLoc()).BlockID()
 
-			if err := eng.SealActiveColdBlock(); err != nil {
-				t.Fatalf("SealActiveColdBlock: %v", err)
-			}
+			// sealing wakes defrag.  finish the deletes first so the
+			// worker copies one record and waits for the copy timer.
 			for i := 1; i < len(ids); i++ {
 				if err := engDelete(ctx, eng, ids[i]); err != nil {
 					t.Fatalf("Delete(%d): %v", i, err)
@@ -259,24 +276,7 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				t.Fatalf("FlushTombstones: %v", err)
 			}
 
-			// Advance SimClock once to trigger maintenanceLoop -> DefragStep -> paceDefrag.
-			// Do NOT advance SimClock again so paceDefrag's timer cannot fire on its own.
-			clk.Advance(60 * time.Millisecond)
-
-			deadline := time.Now().Add(2 * time.Second)
-			defragEntered := false
-			for time.Now().Before(deadline) {
-				if meta, ok := eng.cold.BlockMetaCopy(targetBlockID); ok && meta.State == cold.BlockDefragging {
-					defragEntered = true
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-			if !defragEntered {
-				t.Fatalf("timed out waiting for background maintenance DefragStep to enter BlockDefragging on block %d", targetBlockID)
-			}
-			// Give DefragOneBlock a brief moment to reach paceDefrag after relocating the single chunk.
-			time.Sleep(15 * time.Millisecond)
+			sealAndWaitForPacedDefrag(t, eng, targetBlockID, clk, paceClock)
 
 			doneCh := make(chan error, 1)
 			go func() {

@@ -529,7 +529,7 @@ func TestFlushForPressureWithWokenDeltasAndOOMAccounting(t *testing.T) {
 
 		// Simulate an active OOM streak before flushing the non-dirty delta.
 		h.eng.applyOOMCount.Store(3)
-		flushed, dirtyFlushed, err := h.eng.flushRunsBatchWithStop([]ulid.ULID{cleanDelta}, false, 0, false, nil)
+		flushed, dirtyFlushed, err := h.eng.flushRunsBatchWithStop([]ulid.ULID{cleanDelta}, false, 0, false, nil, &h.eng.flushBytes.other)
 		if err != nil {
 			t.Fatalf("flushRunsBatchWithStop(cleanDelta): %v", err)
 		}
@@ -545,7 +545,7 @@ func TestFlushForPressureWithWokenDeltasAndOOMAccounting(t *testing.T) {
 		if _, err := engAppendItem(h.ctx, h.eng, dirtyDelta, "s2", []byte(`"d2"`), 0); err != nil {
 			t.Fatalf("AppendItem(dirtyDelta): %v", err)
 		}
-		flushed, dirtyFlushed, err = h.eng.flushRunsBatchWithStop([]ulid.ULID{dirtyDelta}, false, 0, false, nil)
+		flushed, dirtyFlushed, err = h.eng.flushRunsBatchWithStop([]ulid.ULID{dirtyDelta}, false, 0, false, nil, &h.eng.flushBytes.other)
 		if err != nil {
 			t.Fatalf("flushRunsBatchWithStop(dirtyDelta): %v", err)
 		}
@@ -689,12 +689,16 @@ func TestFlushBatchDeltaPartialFailureRevertsExactTierAndColdVer(t *testing.T) {
 	faultColdFS.mu.Unlock()
 
 	all := append(append([]ulid.ULID(nil), chunk1IDs...), deltaID, hotID)
-	flushed, dirtyFlushed, err := eng.flushRunsBatchWithStop(all, false, 0, false, nil)
+	before := eng.ColdStats().BytesWritten
+	flushed, dirtyFlushed, err := eng.flushRunsBatchWithStop(all, false, 0, false, nil, &eng.flushBytes.pressure)
 	if !errors.Is(err, sim.ErrNoSpace) {
 		t.Fatalf("expected ErrNoSpace on chunk 2, got %v", err)
 	}
 	if flushed != 4 || dirtyFlushed != 4 {
 		t.Fatalf("expected chunk 1 (4 runs) committed before chunk 2 failed, got (flushed=%d, dirtyFlushed=%d)", flushed, dirtyFlushed)
+	}
+	if got, want := eng.ColdFlushBytes().Pressure, uint64(eng.ColdStats().BytesWritten-before); got == 0 || got != want {
+		t.Fatalf("partial batch pressure bytes = %d, want %d", got, want)
 	}
 
 	// Verify chunk 1 runs transitioned to TierCold.

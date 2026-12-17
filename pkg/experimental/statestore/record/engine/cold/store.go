@@ -47,6 +47,13 @@ type storeConfig struct {
 	defragMaxBytesPerSec  int64
 	durableLSN            func() uint64
 	onTombstonesFlushed   func([]TombstoneEntry)
+	defragKick            chan<- struct{}
+}
+
+// WithDefragKick signals when a sealed block falls below half full.
+// keep the channel open until the store closes because writers send hints.
+func WithDefragKick(ch chan<- struct{}) Option {
+	return func(cfg *storeConfig) { cfg.defragKick = ch }
 }
 
 // OnTombstonesFlushed registers a callback invoked outside writeMu after any
@@ -226,6 +233,17 @@ type StoreStats struct {
 	ReadErrDurationBuckets [16]uint64
 	FlushDurationBuckets   [14]uint64
 	DefragDurationBuckets  [14]uint64
+
+	// only standard blocks contribute to these byte counts.  unused space
+	// and required tombstones make NonliveBytes an upper bound on reclaim.
+	LiveBytes                   int64
+	NonliveBytes                int64
+	DefragEligibleBlocks        int64
+	DefragZeroLiveBlocks        int64
+	DefragEligibleNonliveBytes  int64
+	DefragOldestEligibleSeconds int64
+	DefragCopiedBytes           uint64
+	DefragAborts                uint64
 }
 
 // RecoveredRun describes a live run recovered from cold block files.
@@ -313,8 +331,9 @@ type pendingTombstone struct {
 
 type blockSlot struct {
 	BlockMeta
-	readPins  atomic.Int32
-	recycling bool
+	readPins     atomic.Int32
+	recycling    bool
+	tombRetrySec uint32
 }
 
 // Store keeps run state on disk so the record engine can free memory used by
@@ -345,9 +364,12 @@ type Store struct {
 	// when a recovery loads the block files again.  see Wiped.
 	wiped atomic.Bool
 
-	readErrors   atomic.Uint64
-	writeErrors  atomic.Uint64
-	defragErrors atomic.Uint64
+	readErrors        atomic.Uint64
+	writeErrors       atomic.Uint64
+	defragErrors      atomic.Uint64
+	defragAborts      atomic.Uint64
+	defragCopiedBytes atomic.Uint64
+	defragKick        chan<- struct{}
 
 	readOKBucketsCum    [16]atomic.Uint64
 	readOKBucketsDelta  [16]atomic.Uint64
@@ -376,6 +398,7 @@ type Store struct {
 	// and tombstone flushes while keeping mu unlocked across disk I/O.
 	writeMu       lockrank.Mutex[lockrank.RunColdWrite]
 	nextWriteSeq  uint64
+	runBytes      uint64
 	batchWriteBuf []byte
 
 	mu                lockrank.RWMutex[lockrank.RunColdMeta]
@@ -471,6 +494,7 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		defragMaxBytesPerSec: cfg.defragMaxBytesPerSec,
 		durableLSN:           cfg.durableLSN,
 		onTombstonesFlushed:  cfg.onTombstonesFlushed,
+		defragKick:           cfg.defragKick,
 		closingCh:            make(chan struct{}),
 		blocks:               make(map[uint32]*blockSlot),
 		largeRuns:            make(map[ColdLoc]*largeRunAccounting),
@@ -725,6 +749,9 @@ func (s *Store) recordDefragOp(start time.Duration, err error) {
 	s.defragBucketsDelta[b].Add(1)
 	if err != nil {
 		s.defragErrors.Add(1)
+		if errors.Is(err, ErrDefragAborted) {
+			s.defragAborts.Add(1)
+		}
 	}
 }
 
@@ -1197,8 +1224,17 @@ func (s *Store) waitBlockReadUnpinned(slot *blockSlot) {
 	s.unpinMu.Unlock()
 }
 
+// ActiveBlockID lets the idle timer track the open file without scanning
+// the block table.  zero means the store has no open block for writes.
+func (s *Store) ActiveBlockID() uint32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeBlockID
+}
+
 // Stats returns a snapshot of block accounting and I/O metrics.
 func (s *Store) Stats() StoreStats {
+	now := s.nowSec()
 	s.mu.RLock()
 	var st StoreStats
 	for _, m := range s.blocks {
@@ -1209,14 +1245,25 @@ func (s *Store) Stats() StoreStats {
 			st.AllocatedJumboBlocks++
 		case BlockSealed, BlockDefragging:
 			st.AllocatedColdBlocks++
+			st.LiveBytes += int64(m.LiveBytes)
+			if m.defragEligible(now) {
+				st.DefragEligibleBlocks++
+				if m.LiveBytes == 0 {
+					st.DefragZeroLiveBlocks++
+				}
+				st.DefragEligibleNonliveBytes += BlockSize - int64(m.LiveBytes)
+				st.DefragOldestEligibleSeconds = max(st.DefragOldestEligibleSeconds, int64(now)-int64(m.CreatedSec))
+			}
 		case BlockActive:
 			if m.LiveBytes > 0 {
 				st.AllocatedColdBlocks++
 			}
 			st.ActiveBlockID = m.BlockID
 			st.ActiveBlockLiveBytes = m.LiveBytes
+			st.LiveBytes += int64(m.LiveBytes)
 		}
 	}
+	st.NonliveBytes = st.AllocatedColdBlocks*BlockSize - st.LiveBytes
 	st.DefraggedBlocks = s.defraggedBlocks
 	s.mu.RUnlock()
 
@@ -1237,6 +1284,8 @@ func (s *Store) Stats() StoreStats {
 	st.ReadErrors = s.readErrors.Load()
 	st.WriteErrors = s.writeErrors.Load()
 	st.DefragErrors = s.defragErrors.Load()
+	st.DefragAborts = s.defragAborts.Load()
+	st.DefragCopiedBytes = s.defragCopiedBytes.Load()
 	for i := range st.ReadDurationBuckets {
 		st.ReadDurationBuckets[i] = s.readOKBucketsCum[i].Load()
 		st.ReadErrDurationBuckets[i] = s.readErrBucketsCum[i].Load()
@@ -1270,6 +1319,7 @@ func (s *Store) allocateBlockLocked(state BlockState) (*blockSlot, error) {
 		}
 		meta.State = state
 		meta.LiveBytes = 0
+		meta.tombRetrySec = 0
 		meta.CreatedSec = s.nowSec()
 		meta.PinnedCount = 0
 		meta.OwnerRunID = ulid.ULID{}
@@ -1556,6 +1606,9 @@ func (s *Store) sealActiveBlockWriteLocked() error {
 	s.mu.Lock()
 	meta.DirSynced = true
 	meta.State = BlockSealed
+	if meta.LiveBytes < BlockSize/2 {
+		s.kickDefrag()
+	}
 	s.activeBlockID = 0
 	s.activeCursor = 0
 	s.activeEntries = nil
@@ -1692,6 +1745,9 @@ func (s *Store) appendStandardRecordWriteLocked(
 	if err := s.io.Fdatasync(h.file); err != nil {
 		return 0, 0, 0, 0, s.latchHalt(err)
 	}
+	if recType != RecTombstoneBatch {
+		s.runBytes += uint64(len(frame))
+	}
 
 	s.mu.Lock()
 	s.activeCursor += pageCnt
@@ -1745,6 +1801,7 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 		reserved = packBatchReserved(startPage, uint16(len(specs)))
 	}
 	batchBuf := s.batchWriteBuf[:0]
+	var runPages uint64
 	results := make([]batchRecordResult, len(specs))
 	writeSeqs := make([]uint64, len(specs))
 	curPage := startPage
@@ -1778,6 +1835,9 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 			pageCnt:    sp.pageCnt,
 		}
 		curPage += sp.pageCnt
+		if sp.recType != RecTombstoneBatch {
+			runPages += uint64(sp.pageCnt)
+		}
 	}
 	if cap(batchBuf) > coldBatchWriteMaxBytes {
 		s.batchWriteBuf = nil
@@ -1802,6 +1862,7 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 	if err := s.io.Fdatasync(h.file); err != nil {
 		return nil, s.latchHalt(err)
 	}
+	s.runBytes += runPages * PageSize
 
 	s.mu.Lock()
 	for i, sp := range specs {
@@ -1903,6 +1964,7 @@ func (s *Store) writeJumboBlockWriteLocked(
 		s.returnUnusedBlockWriteLocked(meta)
 		return SegmentEntry{}, BlockRef{}, s.latchHalt(err)
 	}
+	s.runBytes += uint64(len(fullBuf))
 	if !dirSynced {
 		if err := s.io.SyncDir(s.fs); err != nil {
 			s.returnUnusedBlockWriteLocked(meta)
@@ -2301,17 +2363,34 @@ func (s *Store) isDeltaReferencedElsewhereLocked(dr deltaBlockRef, excludeLoc Co
 	return total > selfRefs
 }
 
-func (s *Store) decLiveBytesLocked(blockID uint32, blockGen uint32, pageCnt uint16) {
-	meta, ok := s.blocks[blockID]
-	if !ok || epochToBlockGen(meta.BlockEpoch) != blockGen {
-		return
+func (s *Store) kickDefrag() {
+	select {
+	case s.defragKick <- struct{}{}:
+	default:
 	}
+}
+
+func (s *Store) decreaseLiveBytesLocked(meta *blockSlot, pageCnt uint16) {
+	before := meta.LiveBytes
 	delta := uint32(pageCnt) * PageSize
 	if delta >= meta.LiveBytes {
 		meta.LiveBytes = 0
 	} else {
 		meta.LiveBytes -= delta
 	}
+	// a hint for every deleted record would make the worker scan
+	// the block table again while the same block waits for defrag.
+	if meta.State == BlockSealed && before >= BlockSize/2 && meta.LiveBytes < BlockSize/2 {
+		s.kickDefrag()
+	}
+}
+
+func (s *Store) decLiveBytesLocked(blockID uint32, blockGen uint32, pageCnt uint16) {
+	meta, ok := s.blocks[blockID]
+	if !ok || epochToBlockGen(meta.BlockEpoch) != blockGen {
+		return
+	}
+	s.decreaseLiveBytesLocked(meta, pageCnt)
 }
 
 func (s *Store) decLiveBytesByEpochLocked(blockID uint32, blockEpoch uint64, pageCnt uint16) {
@@ -2319,19 +2398,29 @@ func (s *Store) decLiveBytesByEpochLocked(blockID uint32, blockEpoch uint64, pag
 	if !ok || meta.BlockEpoch != blockEpoch {
 		return
 	}
-	delta := uint32(pageCnt) * PageSize
-	if delta >= meta.LiveBytes {
-		meta.LiveBytes = 0
-	} else {
-		meta.LiveBytes -= delta
-	}
+	s.decreaseLiveBytesLocked(meta, pageCnt)
 }
 
 // WriteRun persists data into the cold tier using Layout 1 (RecNormalRun) when
 // total size <= 256 KiB and no single step exceeds 256 KiB, or Layout 2
 // (RecManifest + Jumbo blocks, supporting multi-block spanned steps up to
 // MaxStepBytes = 16 MiB) otherwise.
-func (s *Store) WriteRun(data *ColdRunData) (_ ColdLoc, retErr error) {
+func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
+	return s.WriteRunCounted(data, nil)
+}
+
+// finishRunWrite samples runBytes under writeMu so another flush or defrag
+// cannot add bytes to this write.  a failed batch can have durable pages.
+func (s *Store) finishRunWrite(before uint64, counter *atomic.Uint64) {
+	written := s.runBytes - before
+	s.writeMu.Unlock()
+	if counter != nil && written != 0 {
+		counter.Add(written)
+	}
+}
+
+// WriteRunCounted adds the byte size of each run page synced by WriteRun to counter.
+func (s *Store) WriteRunCounted(data *ColdRunData, counter *atomic.Uint64) (_ ColdLoc, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordFlushOp(start, retErr) }()
 
@@ -2357,7 +2446,7 @@ func (s *Store) WriteRun(data *ColdRunData) (_ ColdLoc, retErr error) {
 	}
 
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	defer s.finishRunWrite(s.runBytes, counter)
 	if err := s.checkWritable(); err != nil {
 		return 0, err
 	}
@@ -2455,7 +2544,12 @@ type stagedOldBlock struct {
 // more severe error occurred. On any other mid-batch error, every non-zero entry
 // in the returned locs slice is guaranteed Fdatasync-durable on disk while zero
 // entries were not committed.
-func (s *Store) WriteBatch(ops []BatchWriteOp) (_ []ColdLoc, retErr error) {
+func (s *Store) WriteBatch(ops []BatchWriteOp) ([]ColdLoc, error) {
+	return s.WriteBatchCounted(ops, nil)
+}
+
+// WriteBatchCounted adds the byte size of each run page synced by WriteBatch to counter.
+func (s *Store) WriteBatchCounted(ops []BatchWriteOp, counter *atomic.Uint64) (_ []ColdLoc, retErr error) {
 	if len(ops) == 0 {
 		return nil, nil
 	}
@@ -2479,7 +2573,7 @@ func (s *Store) WriteBatch(ops []BatchWriteOp) (_ []ColdLoc, retErr error) {
 	}()
 
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	defer s.finishRunWrite(s.runBytes, counter)
 	if err := s.checkWritable(); err != nil {
 		return locs, err
 	}
@@ -3134,7 +3228,13 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 // written, and the old Manifest block's LiveBytes is decremented.
 //
 // summary replaces the Summary of the run.
-func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary) (_ ColdLoc, retErr error) {
+func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary) (ColdLoc, error) {
+	return s.AppendDeltaCounted(oldLoc, newGen, updatedMeta, updatedDefers, newSteps, summary, nil)
+}
+
+// AppendDeltaCounted adds the byte size of each run page synced by AppendDelta to counter.
+// an unchanged jumbo block uses no write bandwidth.
+func (s *Store) AppendDeltaCounted(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary, counter *atomic.Uint64) (_ ColdLoc, retErr error) {
 	start := s.clock.MonoNow()
 	defer func() { s.recordFlushOp(start, retErr) }()
 
@@ -3161,7 +3261,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		}
 	}()
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	defer s.finishRunWrite(s.runBytes, counter)
 
 	oldBlockID, oldPageOff, oldPageCnt, isManifest, oldBlockGen := DecodeColdLoc(oldLoc)
 	s.mu.RLock()

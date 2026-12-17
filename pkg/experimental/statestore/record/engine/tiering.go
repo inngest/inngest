@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
@@ -956,7 +957,7 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
-	_, _, err := e.flushRunWithOpts(runID, hint, false, 0, 0)
+	_, _, err := e.flushRunWithOpts(runID, hint, false, 0, 0, &e.flushBytes.other)
 	if err != nil {
 		e.recordEngineOpError(err)
 	}
@@ -969,6 +970,7 @@ func (e *Engine) flushRunWithOpts(
 	checkAge bool,
 	nowSec uint32,
 	minAgeSec uint32,
+	counter *atomic.Uint64,
 ) (didFlush bool, dirtyFlush bool, err error) {
 	for {
 		if e.isClosing() {
@@ -1099,7 +1101,7 @@ func (e *Engine) flushRunWithOpts(
 		if writeErr == nil {
 			advanceAtomicMax(&e.coldFlushIntentLSN, flushedLSN)
 			if prevTier == TierHot {
-				newLoc, writeErr = e.cold.WriteRun(runData)
+				newLoc, writeErr = e.cold.WriteRunCounted(runData, counter)
 			} else {
 				var baseStack []string
 				baseStack, writeErr = e.loadColdBaseOrder(oldColdLoc)
@@ -1119,13 +1121,14 @@ func (e *Engine) flushRunWithOpts(
 					var updatedMeta []byte
 					updatedMeta, writeErr = encodeColdMetaBytes(deltaSnap.coldMeta)
 					if writeErr == nil {
-						newLoc, writeErr = e.cold.AppendDelta(
+						newLoc, writeErr = e.cold.AppendDeltaCounted(
 							oldColdLoc,
 							coldVer,
 							updatedMeta,
 							deltaSnap.deferBytes,
 							deltaSnap.deltaSteps,
 							deltaSnap.summary,
+							counter,
 						)
 					}
 				}
@@ -1298,7 +1301,11 @@ func (e *Engine) flushRunsBatch(
 			return e.alloc.AllocatedBytes() <= stopUnderBytes
 		}
 	}
-	flushed, _, err := e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn)
+	counter := &e.flushBytes.other
+	if checkAge {
+		counter = &e.flushBytes.age
+	}
+	flushed, _, err := e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn, counter)
 	return flushed, err
 }
 
@@ -1308,6 +1315,7 @@ func (e *Engine) flushRunsBatchWithStop(
 	minAgeSec uint32,
 	drainLocalCaches bool,
 	stopFn func() bool,
+	counter *atomic.Uint64,
 ) (int, int, error) {
 	if e.isClosing() {
 		return 0, 0, ErrEngineClosed
@@ -1442,7 +1450,7 @@ func (e *Engine) flushRunsBatchWithStop(
 			for _, item := range batch {
 				advanceAtomicMax(&e.coldFlushIntentLSN, item.flushedLSN)
 			}
-			locs, writeErr := e.cold.WriteBatch(ops)
+			locs, writeErr := e.cold.WriteBatchCounted(ops, counter)
 			isInvalidLoc := errors.Is(writeErr, cold.ErrInvalidColdLoc)
 			if writeErr != nil && !isInvalidLoc {
 				e.recordEngineOpError(writeErr)
@@ -1485,7 +1493,7 @@ func (e *Engine) flushRunsBatchWithStop(
 			if stopFn != nil && stopFn() {
 				break
 			}
-			didFlush, dirtyFlush, rErr := e.flushRunWithOpts(rid, uint32(e.index.SprigFor(rid)), checkAge, e.nowSec(), minAgeSec)
+			didFlush, dirtyFlush, rErr := e.flushRunWithOpts(rid, uint32(e.index.SprigFor(rid)), checkAge, e.nowSec(), minAgeSec, counter)
 			if rErr != nil {
 				if errors.Is(rErr, record.ErrNotFound) {
 					continue
@@ -1948,7 +1956,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 			e.alloc.activeSlabs() <= e.alloc.maxActiveSlabs.Load()
 	}
 	drainAfterFlush := classExhausted || overSlabs
-	flushed, dirtyFlushed, err := e.flushRunsBatchWithStop(ids, false, 0, drainAfterFlush, stopFn)
+	flushed, dirtyFlushed, err := e.flushRunsBatchWithStop(ids, false, 0, drainAfterFlush, stopFn, &e.flushBytes.pressure)
 	if drainAfterFlush && flushed > 0 {
 		e.alloc.DrainLocalCaches()
 	}
@@ -2030,7 +2038,7 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	} else if e.rt.WALPerShardLSN() && e.rt.WALRetainedBytes() == 0 {
 		return 0, nil
 	}
-	return e.flushWALRuns(context.Background(), cutoffLSN, timeBudget, incremental)
+	return e.flushWALRuns(context.Background(), cutoffLSN, timeBudget, incremental, &e.flushBytes.walBudget)
 }
 
 // FlushForRestart writes dirty runs through a fixed target even when the WAL
@@ -2042,11 +2050,11 @@ func (e *Engine) FlushForRestart(ctx context.Context, target uint64) error {
 	if target == 0 || !e.hasWAL() || e.coldFS == nil || e.isFenced() {
 		return nil
 	}
-	_, err := e.flushWALRuns(ctx, target, 0, false)
+	_, err := e.flushWALRuns(ctx, target, 0, false, &e.flushBytes.restart)
 	return err
 }
 
-func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget time.Duration, incremental bool) (int, error) {
+func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget time.Duration, incremental bool, counter *atomic.Uint64) (int, error) {
 	flushAll := cutoffLSN > 0
 
 	// Pin-awareness: while a catchup snapshot holds PinWAL(minPin), neither
@@ -2208,7 +2216,7 @@ func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget 
 			e.lifecycleMu.RUnlock(0)
 			break
 		}
-		sliceFlushed, _, err := e.flushRunsBatchWithStop(ids[off:end], false, 0, false, chunkStopFn)
+		sliceFlushed, _, err := e.flushRunsBatchWithStop(ids[off:end], false, 0, false, chunkStopFn, counter)
 		e.lifecycleMu.RUnlock(0)
 		totalFlushed += sliceFlushed
 		if err != nil {
@@ -2241,8 +2249,8 @@ func (e *Engine) maybeSealIdleColdBlock() error {
 	if e.cold == nil || e.persistencePaused() {
 		return nil
 	}
-	cst := e.cold.Stats()
-	if cst.ActiveBlockID == 0 {
+	activeID := e.cold.ActiveBlockID()
+	if activeID == 0 {
 		e.coldActiveMu.Lock()
 		e.coldActiveBlockID = 0
 		e.coldActiveFirstSeenSec = 0
@@ -2252,8 +2260,8 @@ func (e *Engine) maybeSealIdleColdBlock() error {
 	nowSec := e.nowSec()
 	shouldSeal := false
 	e.coldActiveMu.Lock()
-	if e.coldActiveBlockID != cst.ActiveBlockID {
-		e.coldActiveBlockID = cst.ActiveBlockID
+	if e.coldActiveBlockID != activeID {
+		e.coldActiveBlockID = activeID
 		e.coldActiveFirstSeenSec = nowSec
 	} else if nowSec >= e.coldActiveFirstSeenSec && nowSec-e.coldActiveFirstSeenSec >= e.flushAgeSec {
 		shouldSeal = true
@@ -2266,7 +2274,7 @@ func (e *Engine) maybeSealIdleColdBlock() error {
 		return err
 	}
 	e.coldActiveMu.Lock()
-	if e.coldActiveBlockID == cst.ActiveBlockID {
+	if e.coldActiveBlockID == activeID {
 		e.coldActiveBlockID = 0
 		e.coldActiveFirstSeenSec = 0
 	}
@@ -2544,6 +2552,10 @@ func (e *Engine) waitTombFlushPass() {
 // CAS-updating relocated runs' ColdLoc in RunIndex without locking cold.Store
 // locks across sprig locks.
 func (e *Engine) DefragStep() (cold.DefragResult, error) {
+	return e.defragStep(nil)
+}
+
+func (e *Engine) defragStep(batch *cold.DefragBatch) (cold.DefragResult, error) {
 	if err := e.UnhealthyError(); err != nil {
 		return cold.DefragResult{}, err
 	}
@@ -2558,7 +2570,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 	if e.cold == nil {
 		return cold.DefragResult{}, ErrColdNotConfigured
 	}
-	if e.persistencePaused() {
+	if e.persistencePaused() || (batch != nil && (e.isFenced() || e.isClosing() || e.isWipingOrInstalling())) {
 		return cold.DefragResult{}, nil
 	}
 	cb := cold.DefragCallbacks{
@@ -2662,7 +2674,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			return needed
 		},
 	}
-	res, err := e.cold.DefragOneBlock(cb)
+	res, err := e.cold.DefragNext(cb, batch)
 	if err != nil {
 		e.recordEngineOpError(err)
 	}

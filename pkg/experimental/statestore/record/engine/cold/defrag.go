@@ -100,65 +100,52 @@ func (s *Store) IsBlockRecycled(ref BlockRef) bool {
 	return false
 }
 
-// DefragEligible returns sealed standard block IDs eligible for
-// defragmentation, sorted by lowest LiveBytes first (tie-broken by BlockID).
-//
-// A sealed standard block is eligible iff PinnedCount == 0 and EITHER:
-//   - LiveBytes < BlockSize/2 (< 50% live), OR
-//   - age >= 14 days (SleeperForceDefragAgeSec) AND LiveBytes < 95% of BlockSize
-//     (bounds tombstone lifetime when 366-day sleepers share a block with dead records).
+// DefragEligible lists unpinned sealed blocks in order of live bytes and block ID.
+// blocks waiting for a tombstone check are skipped until the next retry.
 func (s *Store) DefragEligible() []uint32 {
+	now := s.nowSec()
+	var cands []defragCandidate
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.defragEligibleLocked()
-}
-
-func (s *Store) defragEligibleLocked() []uint32 {
-	nowSec := s.nowSec()
-	const (
-		halfBlock  = BlockSize / 2
-		sleeperCap = (BlockSize * 95) / 100
-	)
-	type cand struct {
-		id        uint32
-		liveBytes uint32
-	}
-	var cands []cand
 	for _, m := range s.blocks {
-		if m.State != BlockSealed || m.PinnedCount > 0 || m.readPins.Load() > 0 {
-			continue
-		}
-		sparse := m.LiveBytes < halfBlock
-		sleeperForce := m.LiveBytes < sleeperCap &&
-			nowSec >= m.CreatedSec &&
-			nowSec-m.CreatedSec >= SleeperForceDefragAgeSec
-		if sparse || sleeperForce {
-			cands = append(cands, cand{id: m.BlockID, liveBytes: m.LiveBytes})
+		if m.defragEligible(now) {
+			cands = append(cands, defragCandidate{BlockRef{m.BlockID, m.BlockEpoch}, m.LiveBytes})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].liveBytes != cands[j].liveBytes {
-			return cands[i].liveBytes < cands[j].liveBytes
-		}
-		return cands[i].id < cands[j].id
-	})
+	s.mu.RUnlock()
+	sort.Slice(cands, func(i, j int) bool { return cands[i].before(cands[j]) })
 	out := make([]uint32, len(cands))
 	for i, c := range cands {
-		out[i] = c.id
+		out[i] = c.ref.BlockID
 	}
 	return out
 }
 
-func (s *Store) paceDefrag(copiedBytes int64, elapsed time.Duration) error {
+func (s *Store) sparsestLocked() *blockSlot {
+	now := s.nowSec()
+	var best *blockSlot
+	for _, m := range s.blocks {
+		if m.defragEligible(now) && (best == nil || m.LiveBytes < best.LiveBytes ||
+			m.LiveBytes == best.LiveBytes && m.BlockID < best.BlockID) {
+			best = m
+		}
+	}
+	return best
+}
+
+func (s *Store) defragDelay(copiedBytes int64, elapsed time.Duration) time.Duration {
 	bps := s.defragMaxBytesPerSec
 	if bps <= 0 || copiedBytes <= 0 {
-		return nil
+		return 0
 	}
 	targetNS := float64(copiedBytes) / float64(bps) * float64(time.Second)
 	if targetNS > float64(1<<62) {
 		targetNS = float64(1 << 62)
 	}
-	wait := time.Duration(targetNS) - elapsed
+	return max(0, time.Duration(targetNS)-elapsed)
+}
+
+func (s *Store) paceDefrag(copiedBytes int64, elapsed time.Duration) error {
+	wait := s.defragDelay(copiedBytes, elapsed)
 	if wait <= 0 {
 		return nil
 	}
@@ -175,12 +162,60 @@ func (s *Store) paceDefrag(copiedBytes int64, elapsed time.Duration) error {
 	}
 }
 
-// DefragOneBlock defragments the sparsest eligible sealed standard block,
-// relocating live RecNormalRun (via coalesced sequential reads and off-lock
-// batched writes), RecManifest, RecDeltaSegment (updating parent Manifests via
-// safe back-pointer resolution), and still-needed RecTombstoneBatch entries
-// into the active write-block before recycling the old block with BlockEpoch++.
-func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error) {
+// readDefragPages skips large gaps between live records.  the records
+// keep their page offsets in buf so one write can sync several reads.
+func (s *Store) readDefragPages(blockID uint32, entries []FooterEntry, buf []byte) (int, error) {
+	h, err := s.acquireHandle(blockID)
+	if err != nil {
+		return 0, err
+	}
+	defer s.releaseHandle(h)
+
+	base := int(entries[0].PageOff)
+	total := 0
+	for len(entries) > 0 {
+		start := int(entries[0].PageOff)
+		end := start + int(entries[0].PageCnt)
+		entries = entries[1:]
+		for len(entries) > 0 {
+			next := int(entries[0].PageOff)
+			if next-end > metaBatchMaxGapPages {
+				break
+			}
+			end = max(end, next+int(entries[0].PageCnt))
+			entries = entries[1:]
+		}
+		dst := buf[(start-base)*PageSize : (end-base)*PageSize]
+		offset := int64(start) * PageSize
+		n, err := s.io.Pread(h.file, dst, offset)
+		if n > 0 {
+			adviseDontNeed(h.file, offset, int64(n))
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		if n != len(dst) || err != nil {
+			return 0, ErrCorruptData
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// DefragOneBlock moves live records and required tombstones out of the
+// sparsest eligible block before recycling its file.
+func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
+	return s.DefragNext(cb, nil)
+}
+
+// DefragNext tries one block and refills the batch when it runs out.
+// it returns ErrNoEligibleBlock if candidates became unavailable or must wait for tombstone cleanup.
+// a nil batch selects the sparsest block on each call.
+func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResult, retErr error) {
+	if batch != nil {
+		batch.copiedBytes = 0
+		batch.abortDelay = 0
+	}
 	start := s.clock.MonoNow()
 	defer func() { s.recordDefragOp(start, retErr) }()
 
@@ -189,8 +224,14 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 	}
 	defer s.endOp()
 
-	if _, err := s.recycleQueuedBlocks(); err != nil {
-		return DefragResult{}, err
+	// the tombstone flusher drains the jumbo queue.  taking the entire
+	// queue here can delay a WAL flush for hundreds of file syncs.
+	if batch == nil {
+		if _, err := s.recycleQueuedBlocks(); err != nil {
+			return DefragResult{}, err
+		}
+	} else if batch.next == batch.count {
+		batch.fill(s)
 	}
 
 	s.mu.Lock()
@@ -198,17 +239,34 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 		s.mu.Unlock()
 		return DefragResult{}, err
 	}
-	eligible := s.defragEligibleLocked()
-	if len(eligible) == 0 {
+	var meta *blockSlot
+	if batch == nil {
+		meta = s.sparsestLocked()
+	} else {
+		meta = batch.takeLocked(s)
+	}
+	if meta == nil {
 		s.mu.Unlock()
 		return DefragResult{}, ErrNoEligibleBlock
 	}
-	targetID := eligible[0]
-	meta := s.blocks[targetID]
+	targetID := meta.BlockID
 	meta.State = BlockDefragging
 	oldEpoch := meta.BlockEpoch
-	otherRunBlocksExist := s.hasOtherRunBlocksLocked(targetID)
+	otherRunBlocksExist := cb.IsTombstoneNeeded == nil && s.hasOtherRunBlocksLocked(targetID)
 	s.mu.Unlock()
+	if batch != nil {
+		defer func() {
+			if retErr == nil {
+				batch.retired = true
+				batch.afterAbort = 0
+			} else if errors.Is(retErr, ErrDefragAborted) {
+				if !batch.retired {
+					batch.afterAbort = targetID
+				}
+				batch.abortDelay = s.defragDelay(batch.copiedBytes, s.clock.MonoNow()-start)
+			}
+		}()
+	}
 
 	restoreOnErr := func(err error) (DefragResult, error) {
 		s.mu.Lock()
@@ -286,13 +344,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 			for j < len(liveNormals) {
 				nextStart := int(liveNormals[j].PageOff)
 				nextEnd := nextStart + int(liveNormals[j].PageCnt)
-				if nextStart-chunkEnd > metaBatchMaxGapPages {
-					break
-				}
-				newEnd := chunkEnd
-				if nextEnd > newEnd {
-					newEnd = nextEnd
-				}
+				newEnd := max(chunkEnd, nextEnd)
 				if newEnd-chunkStart > metaBatchMaxChunkPages {
 					break
 				}
@@ -307,20 +359,9 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 			} else {
 				readBuf = readBuf[:needBytes]
 			}
-			h, err := s.acquireHandle(targetID)
+			readBytes, err := s.readDefragPages(targetID, liveNormals[i:j], readBuf)
 			if err != nil {
 				return restoreOnErr(err)
-			}
-			nr, err := s.io.Pread(h.file, readBuf, int64(chunkStart)*PageSize)
-			if nr > 0 {
-				adviseDontNeed(h.file, int64(chunkStart)*PageSize, int64(nr))
-			}
-			s.releaseHandle(h)
-			if err != nil || nr != needBytes {
-				if err != nil && !errors.Is(err, io.EOF) {
-					return restoreOnErr(err)
-				}
-				return restoreOnErr(ErrCorruptData)
 			}
 
 			decoded := make([]decodedNormal, 0, j-i)
@@ -414,6 +455,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 					return restoreOnErr(err)
 				}
 
+				batch.recordCopy(s, int64(subBytes))
 				var targetDecPages uint16
 				for k, w := range written {
 					dn := decoded[off+k]
@@ -449,7 +491,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 				off = subEnd
 			}
 
-			if err := s.paceDefrag(int64(needBytes), s.clock.MonoNow()-chunkStartTime); err != nil {
+			if err := s.paceDefrag(int64(readBytes), s.clock.MonoNow()-chunkStartTime); err != nil {
 				return restoreOnErr(err)
 			}
 			i = j
@@ -482,6 +524,16 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 				}
 			}
 		}
+	}
+
+	// a file full of required tombstones has zero live bytes.  moving
+	// them can seal another eligible file and wake the worker forever.
+	if batch != nil && len(tombEntries) == len(entries) && len(neededTombstones) >= MaxTombstonesPerPage*BlockPages/2 {
+		s.mu.Lock()
+		meta.tombRetrySec = s.nowSec() + 60
+		meta.State = BlockSealed
+		s.mu.Unlock()
+		return DefragResult{}, ErrNoEligibleBlock
 	}
 
 	// Step 3: Relocate live RecManifest entries off s.mu.
@@ -554,6 +606,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 			s.writeMu.Unlock()
 			return restoreOnErr(err)
 		}
+		batch.recordCopy(s, int64(newPCnt)*PageSize)
 		newLoc := EncodeColdLoc(newBID, newPOff, newPCnt, true, epochToBlockGen(newBEpoch))
 
 		// Register newLoc as a linked relocation peer BEFORE releasing writeMu
@@ -748,6 +801,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 			return restoreOnErr(err)
 		}
 
+		batch.recordCopy(s, int64(newDPCnt)*PageSize)
 		const maxDeltaRelocateAttempts = 4 // 1 initial + 3 retries
 		relocated := false
 		dropped := false
@@ -800,6 +854,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error
 					s.mu.Unlock()
 					return restoreOnErr(err)
 				}
+				batch.recordCopy(s, int64(newMPCnt)*PageSize)
 				newManLoc = EncodeColdLoc(newMBID, newMPOff, newMPCnt, true, epochToBlockGen(newMEpoch))
 
 				s.mu.Lock()
