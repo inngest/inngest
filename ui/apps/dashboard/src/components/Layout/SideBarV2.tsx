@@ -99,7 +99,11 @@ export default function SideBar({
           {isWidgetOpen ? (
             <OnboardingWidget collapsed={collapsed} closeWidget={closeWidget} />
           ) : (
-            <AnnouncementStack collapsed={collapsed} />
+            // Marketing announcements are tall and non-essential — drop them on
+            // short viewports so the nav + collapse toggle stay reachable.
+            <div className="[@media(max-height:720px)]:hidden">
+              <AnnouncementStack collapsed={collapsed} />
+            </div>
           )}
 
           {/* Discreet, icon-only collapse toggle pinned to the sidebar foot.

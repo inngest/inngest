@@ -10,11 +10,8 @@ import { RiSubtractLine } from '@remixicon/react';
 import { isSafeCTAURL } from '@/components/ActiveBanners/safeUrl';
 import type { Announcement, AnnouncementCTA } from './announcements';
 
-// Every card renders at this fixed inner height so the stack and its flip/
-// dismiss transitions never jump between cards with vs. without an image.
-export const CARD_CONTENT_HEIGHT = 204;
-
-// Fixed height for the top illustration slot, including on cards without an image.
+// Keep the height consistent as cards move through the stack.
+const CARD_HEIGHT_CLASS = 'h-[206px]';
 const CARD_IMAGE_HEIGHT_CLASS = 'h-[110px]';
 
 const CARD_CLASS =
@@ -38,33 +35,61 @@ export default function AnnouncementCard({
   isFront?: boolean;
 }) {
   const { title, body, imageUrl, imageUrlDark, cta } = announcement;
-  const imageBackground =
-    imageUrl || imageUrlDark ? 'bg-canvasBase' : 'bg-canvasMuted';
   const hasInlineLinks = typeof body !== 'string';
   const cardLink = isFront && !hasInlineLinks && cta && isSafeCTAURL(cta.href);
 
-  const content = (
-    <div className="flex flex-col" style={{ height: CARD_CONTENT_HEIGHT }}>
-      <div
-        className={`${imageBackground} ${CARD_IMAGE_HEIGHT_CLASS} w-full shrink-0 overflow-hidden`}
-      >
-        {imageUrl && (
-          <img
-            src={imageUrl}
-            alt=""
-            className={`h-full w-full object-cover ${
-              imageUrlDark ? 'dark:hidden' : ''
-            }`}
-            draggable={false}
-          />
-        )}
-        {imageUrlDark && (
-          <img
-            src={imageUrlDark}
-            alt=""
-            className="hidden h-full w-full object-cover dark:block"
-            draggable={false}
-          />
+  return (
+    <div className={`${CARD_CLASS} ${CARD_HEIGHT_CLASS} flex flex-col`}>
+      {cardLink && (
+        <a
+          href={cta.href}
+          target={isExternal(cta) ? '_blank' : undefined}
+          rel={isExternal(cta) ? 'noopener noreferrer' : undefined}
+          aria-label={`${title}. ${body}`}
+          className="absolute inset-0 z-[1] focus-visible:outline focus-visible:-outline-offset-2"
+          onClick={() => onCtaClick?.(cta)}
+        />
+      )}
+      <div className="relative">
+        <div
+          className={`bg-canvasBase ${CARD_IMAGE_HEIGHT_CLASS} w-full overflow-hidden`}
+        >
+          {imageUrl && (
+            <img
+              src={imageUrl}
+              alt=""
+              className={`h-full w-full object-cover ${
+                imageUrlDark ? 'dark:hidden' : ''
+              }`}
+              draggable={false}
+            />
+          )}
+          {imageUrlDark && (
+            <img
+              src={imageUrlDark}
+              alt=""
+              className="hidden h-full w-full object-cover dark:block"
+              draggable={false}
+            />
+          )}
+        </div>
+        {isFront && onDismiss && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                aria-label="Dismiss announcement"
+                icon={<RiSubtractLine />}
+                kind="secondary"
+                appearance="ghost"
+                size="small"
+                className="bg-canvasSubtle absolute right-1 top-1 z-10 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/announcement:opacity-100"
+                onClick={onDismiss}
+              />
+            </TooltipTrigger>
+            <TooltipContent side="right" className="max-w-40">
+              <p>Dismiss</p>
+            </TooltipContent>
+          </Tooltip>
         )}
       </div>
 
@@ -112,42 +137,6 @@ export default function AnnouncementCard({
             : body}
         </p>
       </div>
-    </div>
-  );
-
-  return (
-    <div className={CARD_CLASS}>
-      {cardLink ? (
-        <a
-          href={cta.href}
-          target={isExternal(cta) ? '_blank' : undefined}
-          rel={isExternal(cta) ? 'noopener noreferrer' : undefined}
-          className="block focus-visible:outline focus-visible:-outline-offset-2"
-          onClick={() => onCtaClick?.(cta)}
-        >
-          {content}
-        </a>
-      ) : (
-        content
-      )}
-      {isFront && onDismiss && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label="Dismiss announcement"
-              icon={<RiSubtractLine />}
-              kind="secondary"
-              appearance="ghost"
-              size="small"
-              className="bg-canvasSubtle absolute right-1 top-1 z-10 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/announcement:opacity-100"
-              onClick={onDismiss}
-            />
-          </TooltipTrigger>
-          <TooltipContent side="right" className="max-w-40">
-            <p>Dismiss</p>
-          </TooltipContent>
-        </Tooltip>
-      )}
     </div>
   );
 }
