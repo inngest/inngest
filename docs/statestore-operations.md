@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (183 Metrics)](#4-complete-metrics-reference-183-metrics)
+4. [Complete Metrics Reference (193 Metrics)](#4-complete-metrics-reference-193-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
@@ -152,15 +152,15 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `clamp(10% free, 2 GiB, 16 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
 | **KV, Queue & Idem Caches** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`8%` mixed / `15%` Queue-only / `50%` KV-only) / `20 MiB` / auto (`>= 128 MiB`) | Queue-only nodes auto-size `45%` QueueArena + `5%` Finalize + `15%` ColdIndex Pebble (`9.6 GiB` on `64 GiB` RAM) to keep `'i'` 10-bit Bloom filters resident at billion-item cold scale; override `--kv-cache-bytes` upward for extreme cold backlogs |
-| **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` / `128 MiB/s` | Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
+| **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups`, `--catchup-bandwidth-bytes-per-sec` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` per pool / `128 MiB/s` | Run shards have one catchup pool.  Idem, KV and queue shards share the other.  A mixed node can run up to 8 catchups by default.  Both pools share the bandwidth cap.  Auto node byte budget `clamp(RAM/16, 16M, 512M)`; per-shard in-flight `clamp(RAM/(40*shards), 1M, 8M)`; set `--catchup-bandwidth-bytes-per-sec=-1` to disable catchup bandwidth cap |
 | **A3 Pacing** | `catchupLiveReplayPaceAfterNoShrink`, `maxCatchupPaceInterval`, `maxCatchupPaceWait`, `maxCatchupPacingBudget` | `3` passes, `100ms` maximum interval, `250ms` maximum reservation, `60s` maximum session budget | Delays primary write replies after commit during slow replay, live stream pressure or an overflow retry |
 | **Leases & Raft** | `--lease-ttl`, `--max-drift`, `--report-interval`, `TargetVoters`, `VoterDeadAfter`, `VoterReplaceAfter` | `1.5s` / `20ms` / `300ms` / `3` / `10s` / `5m` | Raft `Heartbeat=1s`, `Election=1s`, `LeaderLease=500ms`, `SnapshotThreshold=8192`, auto voter replace **enabled** |
 | **Controller SLA** | `SlowFollowerThresholdUS`, `SlowPrimaryThresholdUS`, `AntiFlapMaxShrinks` | Run/Idem: `50ms` (`5s`), healthy `25ms`; KV: `500ms` (`10s`), healthy `250ms`; `3` slow-shrink episodes in `10m` → `Degraded` (requires spare pool capacity $\ge \max(\lfloor N/2 \rfloor + 1, \text{RF})$) | `NodeDeadAfter=2s`, `ReplaceAfter=5m`, `MaxConcurrentReplicaMoves=1`/kind, `RF1CircuitBreakerRatio=0.10`, `CorrelatedAZBrownoutThreshold=2` |
-| **Lifecycle** | `--drain-timeout`, `--metrics`, `--metrics-interval`, `--pprof` | `30s` / `prometheus` / `1s` / `false` | First `SIGTERM` drains primaries for `--drain-timeout` (`+10s` close); second signal forces immediate exit |
+| **Lifecycle** | `--drain-timeout`, `--metrics`, `--metrics-interval`, `--pprof` | `30s` / `prometheus` / `1s` / `false` | First `SIGTERM` or `SIGINT` checkpoints shards and drains primaries within the same budget.  A second signal cancels both steps. |
 
 ---
 
-## 4. Complete Metrics Reference (183 Metrics)
+## 4. Complete Metrics Reference (193 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -364,7 +364,7 @@ sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microsecon
 | `inngest_statestore_node_register_attempts_total` | Counter | `result` | Registration attempts on startup / rejoin |
 | `inngest_statestore_remote_coord_watch_errors_total` | Counter | — | Remote coordinator watch stream errors (if running non-embedded client/node) |
 
-### 4.6 Queue Shards & Run Tracker (20 Metrics)
+### 4.6 Queue Shards & Run Tracker (30 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Range / Meaning |
 |---|---|---|---|
@@ -586,9 +586,10 @@ Verify across **every live node** in the pool before initiating a restart (inclu
 1. **Pre-stage & verify binary on all hosts first** (zero downtime step): copy the new binary alongside the running one (keeping a `.prev` rollback copy) and verify SHA-256 checksums on every node before restarting any service.
 2. **Pre-flight cluster convergence**: run `inngest statestore status --cluster` (or inspect `/debug/table` and `/metrics`) and confirm all 5 invariants above hold.
 3. **Gracefully stop ONE target node**:
-   - **Recommended for busy pools:** off-load hosted primaries onto `InSync` peers first via planned `inngest statestore admin transfer-primary` (or send a single `SIGTERM`, which sets `/ready = 503`, transfers primaries up to `--drain-timeout=30s`, flushes WAL/checkpoints, and exits within `+10s`).
+   - **Optional preparation for busy nodes.** Run `inngest statestore --node-addr <rpc-address> admin --timeout 60s prepare-restart --node <node-id>` while the node serves traffic.  This checkpoints the selected node without draining it.  You can also transfer primaries to `InSync` peers with `admin transfer-primary`.
+   - Send one `SIGTERM` or `SIGINT`.  The node sets `/ready` to 503 and logs the start of checkpointing while replication continues.  Checkpointing gets up to 5 seconds or one quarter of the remaining drain window, whichever is shorter.  The node logs the number of covered, skipped, pending and failed shards, then transfers primaries with the remaining time.  The default `--drain-timeout` is 30 seconds.  `--skip-drain` skips both steps.
    - *Caution with `admin drain`:* `DrainNode` also triggers controller replica evacuation off the draining node after `ReplicaRebalanceSettle` (`15s`). Use `TransferPrimary` + `SIGTERM` for fast binary restarts without migrating multi-GB cold shards; if you use `admin drain --node <id>`, run `admin drain --node <id> --clear` immediately once the upgraded node rejoins.
-   - **Never** send a second `SIGTERM` or `SIGKILL` unless the `--drain-timeout + 10s` grace window has elapsed—aborting graceful shutdown skips checkpoint flushing and extends startup WAL replay.
+   - Allow the drain window plus 10 seconds for close.  A second signal cancels checkpointing and drain.  An in-flight disk sync can still take time to finish.  Interrupted or partial checkpoints leave more WAL to replay at startup.
 4. **Atomically swap binary & start** on the **exact same `--data-dir` and `--node-id`**.
 5. **Wait for full cluster convergence (no fixed timeout shortcut)**:
    - Poll `/health` (`started: true`) and `/ready == 200` on the restarted node (allow up to `10m` on high-write pools with large WAL replay).
@@ -601,6 +602,24 @@ Verify across **every live node** in the pool before initiating a restart (inclu
 - **Spot / preemptible instances:** Wire cloud termination listeners (e.g., EC2 IMDSv2 `spot/instance-action` 2-minute notice) to immediately trigger `admin drain --node <id>` + primary transfers before termination so Spot nodes never die while holding sole `InSync` ownership or active primaries.
 - **Unexpected failure mid-rollout:** If any node crashes, restarts unexpectedly, or receives a Spot termination notice during or shortly after a rolling upgrade, **halt the rollout immediately**. Wait for replacement and full catchup convergence (`under_replicated == 0`, `single_copy == 0`) before restarting any other node.
 - **Emergency rollout on an already under-replicated cluster:** Never restart a node that appears as the sole `InSync` member (`len(in_sync) == 1`) of any shard. Inspect `/debug/table` first and upgrade lagging/non-sole-`InSync` nodes first, waiting for `under_replicated == 0` before touching healthy sole-`InSync` holders.
+
+#### Improving Under-Replication Recovery (Observed Soak Bottlenecks)
+
+During the `200k+ ops/s` `exec-e2e` soak (16–19 GiB `run` shards), clearing `under_replicated > 0` took >15m when multiple `run` shards needed catchup. Observed bottlenecks and follow-up optimizations:
+
+1. **Catchup wait time.** `CatchupSem` (`4` node-wide slots) suffered head-of-line starvation during `exec-e2e` recovery (`31 of 35` `runCatchup` goroutines blocked >`14m` on `CatchupSem` while `4` multi-GB `run` snapshots transferred), starving zero-lag `idem`, `kv`, and `queue` shards from completing their sub-second `RegisterExpanding` handshake. Run snapshots now use separate slots from `idem`, `kv`, and `queue`.  Delta catchups still wait behind full snapshots in the same pool.  Remaining work includes separating delta catchups, excluding queue time from `escalateStuckFencedShardLocked`, and prioritizing shards with a single copy or shards that block WAL reclamation.
+2. **Dynamic `DrainLimiter` headroom for `single_copy` (`RF = 1`) shards:** The default `128 MiB/s` catchup limit caused multi-shard snapshot copies to race against `9–15 GiB/min` raw WAL accumulation. When NVMe/NIC headroom is available (`i8g.4xlarge` sustained `250–400+ MiB/s` bursts cleanly) and `single_copy > 0`, raise or prioritize catchup bandwidth for `RF = 1` shards to collapse single-copy windows quickly.
+3. **Checkpoint coverage and snapshot pins.** The shutdown checkpoint pass reduces local replay.  A delta rejoin also requires a matching WAL prefix and enough retained history on the primary.  Keep snapshot WAL pins scoped to active transfers.
+4. **Fast-path `BeginExpand` / `ExpandInSync` when lag hits zero:** Followers that already reached `mode="follower"` with `applied_lsn ≈ committed_lsn` still waited minutes under high write load (`abort_expand` / retry backoff). Prioritize expansion proposals when `len(in_sync) < 2`.
+
+#### Latency-Neutral Rolling Upgrade Improvements
+
+During clean `unified` rolling restarts (`110–123k ops/s`), `ClaimWork` shifted briefly from `p50=7 ms / p99=40–48 ms` to `p50=8–12 ms / p99=50–90 ms` (with `123–218 ms` handoff ticks). Planned improvements to make rolling releases latency-neutral:
+
+1. **Stagger `CmdTransferPrimary` rather than concurrent bulk handoff:** `Store.Stop()` drains up to `16` primaries concurrently (`defaultDrainConcurrency = 16`), bunching client routing refreshes and WAL/lease transitions. Stagger primary transfers (`1` shard every `100–250ms`) *before* stopping the node while `/ready = 503`.
+2. **Eliminate the `N -> N-1` capacity squeeze (`N+1` or blue/green surge):** On pools running at high utilization, restarting 1 of 4 nodes pushes remaining nodes `+33%` load until catchup and primary rebalance finish. Either size with `N+1` headroom or scale out `+1` surge node on the new SHA, rebalance zero-RF-dip, and drain the oldest node cleanly.
+3. **Delta catchup and snapshot I/O.** Measure delta fallback after planned restarts.  Pace background catchup I/O below NVMe and CPU saturation to protect foreground `WaitCommitted` and `ClaimWork` traffic.
+4. **Two-phase drain signaling before transport teardown:** Advertise `Drain=true` / `/ready=503` and allow in-flight RPCs/routing caches to settle briefly before closing active TCP streams so clients avoid reconnect/retry spikes.
 
 #### Rollback Floor & Format Compatibility
 
@@ -712,7 +731,7 @@ Verify across **every live node** in the pool before initiating a restart (inclu
 
 **Operator Actions:**
 1. Check `/debug/status` for `wal_reclaim_errors` and `wal.reclaim_blocked_by`.  The last reclaim pass reports the first retained segment that blocked deletion.  For `reason="floor"`, use its `shard_id`.  The segment stays until the safe LSN exceeds its maximum LSN for that shard.  A replay or concurrent reset can also hold a segment for one pass.
-2. Find that shard in `/debug/shards`.  Compare `checkpoint_lsn`, `min_active_pin_lsn`, `wal_registered`, `fenced` and `needs_catchup` across reclaim passes.  An active snapshot holds records after its cut.  For an Idem shard, correlate `active_catchup_sessions`, `last_catchup_err` and `idem_last_persist_err` with `catchup_failures_total{shard_kind="idem"}` on both peers.  A blocked checkpoint or fence can retain the same segment after the snapshot ends.
+2. Find that shard in `/debug/shards`.  Compare `checkpoint_lsn`, `min_active_pin_lsn`, `wal_coord_safe_lsn`, `wal_registered`, `fenced` and `needs_catchup` across reclaim passes.  An active snapshot holds records after its cut.  For an Idem shard, correlate `active_catchup_sessions`, `last_catchup_err` and `idem_last_persist_err` with `catchup_failures_total{shard_kind="idem"}` on both peers.  A blocked checkpoint or fence can retain the same segment after the snapshot ends.
 3. If a shard is stuck because its primary is dead and unreachable across a partition, restore connectivity or confirm the shard is failing over on the Raft leader (`/debug/table`).
 4. If disk is `< 15%` free and a single non-primary shard is pinning the WAL, draining the node (`DrainNode`) or restarting it (if `RF=3` has 2 healthy peers elsewhere) lets catchup truncate and reclaim immediately.
 
@@ -893,7 +912,7 @@ curl -s  "$HOST/ready"  | jq '{status, reason, missing_seeds, assigned_shards, m
 curl -sf -H "$AUTH" "$HOST/debug/status" | jq '{node_id, table_version, min_lease_remaining_ms, wal, run_index_soft_pressure, run_index_overdraft_bytes, raft, controller}'
 
 # Find under-replicated, fenced, expanding, or lagging shards on this node
-curl -sf -H "$AUTH" "$HOST/debug/shards" | jq '.shards[] | select(.fenced == true or (.expanding | length) > 0 or (.in_sync | length) < (.replicas | length) or .unhealthy_err != "") | {shard_id, kind, role, mode, open, fenced, term, replicas, in_sync, expanding, committed_lsn, durable_lsn, applied_lsn, apply_lag_lsn, needs_catchup, unhealthy_err, peers}'
+curl -sf -H "$AUTH" "$HOST/debug/shards" | jq '.shards[] | select(.fenced == true or (.expanding | length) > 0 or (.in_sync | length) < (.replicas | length) or .unhealthy_err != "") | {shard_id, kind, role, mode, open, fenced, term, replicas, in_sync, expanding, committed_lsn, durable_lsn, applied_lsn, checkpoint_lsn, min_active_pin_lsn, wal_coord_safe_lsn, apply_lag_lsn, needs_catchup, unhealthy_err, queue_cold_gate, peers}'
 
 # Check Raft auto-voter replacement & dead voter timers (run on Raft leader)
 curl -sf -H "$AUTH" "$HOST/debug/raft" | jq '{is_leader, state, term, voters, non_voters, auto_voter_replace, members}'
@@ -904,3 +923,9 @@ curl -sf -H "$AUTH" "$HOST/debug/reports" | jq '{leader_id, table_version, nodes
 # Quick Prometheus health grep
 curl -sf "$HOST/metrics" | grep -E 'statestore_(wal_halted|cold_halted|node_degraded|shards_under_replicated|shards_single_copy|primaries_not_open|run_index_soft_pressure|run_index_overdraft_bytes|stuck_fenced_escalations|catchup_pacing_active|tail_subscriber_overflows|lease_min_remaining_ms|raftcoord_raft_voters|raftcoord_leader_shards_without_primary)'
 ```
+
+#### Key Diagnostic Fields (`/debug/status` & `/debug/shards`)
+
+- `wal.reclaim_blocked_by` (`/debug/status`): reports the first sealed WAL segment retained by the last reclaim pass (`reason`, `segment_id`, `shard_id`, `max_lsn`, `safe_lsn`) so operators can pinpoint which shard or transient replay/reset holds WAL space.
+- `wal_coord_safe_lsn` (`/debug/shards`): effective safe LSN tracked by the node's WAL reclaim coordinator for that shard; compare against `checkpoint_lsn`, `min_active_pin_lsn`, and `wal.reclaim_blocked_by.max_lsn` during WAL-pin triage.
+- `queue_cold_gate` (`/debug/shards`, queue shards): per-shard `coldGateMu` phase counts/durations (`phases.<stage>.{count,total_us,recent_max_us}`) and deferred cold-index delete backlog (`pending_index_delete_keys`, `pending_index_delete_bytes`, `oldest_pending_epoch`, `committed_spill_epoch`, `index_keys_retired`, `index_keys_deleted`, `index_delete_budget_exhausted`, `since_tombstone_gc_ms`).
