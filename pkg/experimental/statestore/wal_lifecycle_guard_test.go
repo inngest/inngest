@@ -79,6 +79,7 @@ var forbiddenNodeWALCoordinatorMethods = map[string]bool{
 	"PinShard":                true,
 	"UnpinShard":              true,
 	"EffectiveSafeLSN":        true,
+	"PersistCheckpoints":      true,
 	"Reclaim":                 true,
 	"ReclaimNow":              true,
 	"SetShardAutoSync":        true,
@@ -122,6 +123,7 @@ var forbiddenInterfaceWALMethods = map[string]bool{
 	"UnpinShard":              true,
 	"SetShardAutoSync":        true,
 	"ReclaimGuarded":          true,
+	"PersistCheckpoints":      true,
 	"ReclaimNow":              true,
 	"SealActiveSegment":       true,
 }

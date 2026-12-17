@@ -41,6 +41,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	}
 
 	var (
+		hasShardReset          bool
 		hasControlResetOrTrunc bool
 		itemsBuf               [32]AdmitItem
 		items                  = itemsBuf[:0]
@@ -61,6 +62,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			if !hasControlResetOrTrunc {
 				minTruncFloor = r.minNonTruncatableLSN()
 			}
+			hasShardReset = true
 			hasControlResetOrTrunc = true
 			minTruncFloor = min(minTruncFloor, rec.LSN)
 			items = append(items, AdmitItem{
@@ -133,12 +135,13 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 	}
 
-	if hasControlResetOrTrunc {
-		// the WAL reset changes resetGen before the runtime lowers its
-		// checkpoint.  a checkpoint started in that gap sees the old LSN
-		// with the new resetGen.
+	if hasShardReset {
+		// exclude commit sync and checkpoints while a replicated reset is in
+		// progress so old commit watermarks cannot commit post-reset records.
 		r.resetting.Store(true)
 		defer r.resetting.Store(false)
+	}
+	if hasControlResetOrTrunc {
 		r.PauseAndDrainApply()
 		defer r.ResumeApply()
 	}
@@ -159,7 +162,19 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		lastRec     wal.Record
 		termUpdated bool
 	)
-	for i := range recs {
+	startIdx := 0
+	if r.wal != nil {
+		// appendReplicatedToWALLocked already applied every RecShardReset to
+		// runtime watermarks and staging before flushing subsequent chunks, so
+		// records prior to the last reset are already superseded.
+		for i := len(recs) - 1; i >= 0; i-- {
+			if recs[i].ShardID == r.shardID && recs[i].Type == wal.RecShardReset {
+				startIdx = i
+				break
+			}
+		}
+	}
+	for i := startIdx; i < len(recs); i++ {
 		rec := recs[i]
 		if rec.ShardID != r.shardID {
 			continue
@@ -172,20 +187,22 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		switch rec.Type {
 		case wal.RecShardReset:
 			sim.BuggifyYield("shard.follower.before_apply_reset")
-			r.stageMu.Lock()
-			// the WAL reset already changed both counters when a WAL is
-			// present.
-			if r.wal == nil {
-				r.resetGen.Add(1)
-				r.stageGen.Add(1)
+			if r.wal != nil {
+				// Watermarks, staging, and waiters were already reset atomically
+				// with AppendShardReset in appendReplicatedToWALLocked.
+				continue
 			}
+			r.stageMu.Lock()
+			r.resetGen.Add(1)
+			r.stageGen.Add(1)
+			r.historyResetGen.Add(1)
 			r.term.Store(rec.Term)
-			newK := min(r.checkpointLSN.Load(), rec.LSN)
-			newA := min(r.appliedLSN.Load(), rec.LSN)
-			newC := min(r.committedLSN.Load(), rec.LSN)
-			newP := min(r.PersistedCommittedLSN(), rec.LSN)
 			prevA := r.appliedLSN.Load()
 			prevP := r.PersistedCommittedLSN()
+			newK := min(r.checkpointLSN.Load(), rec.LSN)
+			newA := min(prevA, rec.LSN)
+			newC := min(r.committedLSN.Load(), rec.LSN)
+			newP := min(prevP, rec.LSN)
 			r.checkpointLSN.Store(newK)
 			r.appliedLSN.Store(newA)
 			r.committedLSN.Store(newC)
@@ -351,9 +368,27 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 			}
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
+			r.historyResetGen.Add(1)
+			prevP := r.PersistedCommittedLSN()
 			err := r.wal.AppendShardReset(rec.ShardID, rec.Term, rec.LSN, rec.PrefixHash)
+			var (
+				prevA uint64
+				newP  uint64
+			)
 			if err == nil {
+				// Lower all runtime watermarks atomically with the WAL reset
+				// before releasing stageMu or flushing any post-reset records.
+				prevA = r.appliedLSN.Load()
 				newK := min(r.checkpointLSN.Load(), rec.LSN)
+				newA := min(prevA, rec.LSN)
+				newC := min(r.committedLSN.Load(), rec.LSN)
+				newP = min(prevP, rec.LSN)
+				r.term.Store(rec.Term)
+				r.checkpointLSN.Store(newK)
+				r.appliedLSN.Store(newA)
+				r.committedLSN.Store(newC)
+				r.quorumLSN.Store(newC)
+				r.persistedLSN.Store(newP)
 				var floor uint64
 				if rec.LSN > 0 {
 					floor = nextFloorLSN(newK)
@@ -367,9 +402,23 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 				r.replayStart.Store(r.wal.Checkpoint(r.shardID))
 				r.walLastLSN.Store(rec.LSN)
 				r.stagedLSN.Store(rec.LSN)
+				if r.unfenceFloor.Load() > rec.LSN {
+					r.unfenceFloor.Store(rec.LSN)
+				}
 			}
 			r.stageMu.Unlock()
+			if err == nil {
+				staging := r.engine.Staging()
+				if resetter, ok := staging.(StagingResetter); ok && (rec.LSN == 0 || rec.LSN < prevA || rec.LSN < prevP) {
+					resetter.Reset(rec.LSN)
+				} else {
+					staging.Truncate(rec.LSN)
+				}
+				staging.SetLastLSN(rec.LSN)
+				staging.SetPersistedCommitLSN(newP)
+			}
 			r.broadcastCommitWaiters()
+			r.broadcastApplyWaiters()
 			if err != nil {
 				return err
 			}
@@ -642,6 +691,7 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 			r.stageMu.Lock()
 			r.resetGen.Add(1)
 			r.stageGen.Add(1)
+			r.historyResetGen.Add(1)
 			r.term.Store(rec.Term)
 			r.appliedLSN.Store(rec.LSN)
 			r.committedLSN.Store(rec.LSN)
@@ -735,6 +785,7 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	}
 	r.resetGen.Add(1)
 	r.stageGen.Add(1)
+	r.historyResetGen.Add(1)
 	if r.wal != nil {
 		if err := r.wal.AppendShardReset(r.shardID, term, lsn, prefixHash); err != nil {
 			r.stageMu.Unlock()

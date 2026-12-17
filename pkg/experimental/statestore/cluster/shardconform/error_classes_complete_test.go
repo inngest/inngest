@@ -1,6 +1,8 @@
 package shardconform_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -724,6 +726,29 @@ func TestShardClassifyMatchesTable(t *testing.T) {
 	}
 	if got := shard.Classify(shard.WrapClass(shard.ClassTransient, kvstore.ErrNotFound)); got != shard.ClassTransient {
 		t.Errorf("shard.Classify(WrapClass(Transient, ...)) = %s, want %s", got, shard.ClassTransient)
+	}
+	for _, tc := range []struct {
+		name  string
+		inner error
+		want  shard.ErrorClass
+	}{
+		{name: "fatal_storage", inner: wal.ErrWALHalted, want: shard.ClassFatalStorage},
+		{name: "transient_overload", inner: &shard.OverloadError{Reason: shard.OverloadBackpressure}, want: shard.ClassTransient},
+		{name: "transient_context", inner: context.Canceled, want: shard.ClassTransient},
+		{name: "runtime_control", inner: shard.ErrClosed, want: shard.ClassRuntimeControl},
+		{name: "nil_inner", inner: nil, want: shard.ClassNone},
+		{name: "unclassified_inner", inner: errors.New("unclassified"), want: shard.ClassNone},
+	} {
+		err := &shard.WALPinReleasedError{Err: tc.inner}
+		if got := shard.Classify(err); got != tc.want {
+			t.Errorf("shard.Classify(&shard.WALPinReleasedError{Err: %s}) = %s, want %s", tc.name, got, tc.want)
+		}
+		if tc.inner != nil {
+			wrapped := fmt.Errorf("outer: %w", err)
+			if got := shard.Classify(wrapped); got != tc.want {
+				t.Errorf("shard.Classify(wrapped WALPinReleasedError %s) = %s, want %s", tc.name, got, tc.want)
+			}
+		}
 	}
 
 	t.Logf("cross-checked production shard.Classify(err) on %d runtime-migrated sentinels across %d packages",

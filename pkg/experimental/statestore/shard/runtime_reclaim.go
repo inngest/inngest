@@ -51,16 +51,18 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 
 	snapStageGen := r.stageGen.Load()
 	snapResetGen := r.resetGen.Load()
+	snapHistoryResetGen := r.historyResetGen.Load()
 	if r.resetting.Load() {
 		r.markDirty()
 		return nil
 	}
-	var walResetGen, coordResetGen uint64
+	var walResetGen, coordResetGen, coordHardResetGen uint64
 	if r.wal != nil {
 		walResetGen = r.wal.ShardResetGen(r.shardID)
 	}
 	if r.walCoord != nil {
 		coordResetGen = r.walCoord.ShardResetGen(r.shardID)
+		coordHardResetGen = r.walCoord.ShardHardResetGen(r.shardID)
 	}
 
 	sim.BuggifyYield("shard.reclaim.before_start")
@@ -150,11 +152,16 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 			(r.wal != nil && r.wal.ShardResetGen(r.shardID) != walResetGen) ||
 			(r.walCoord != nil && r.walCoord.ShardResetGen(r.shardID) != coordResetGen)
 	}
-	// a fence leaves the completed checkpoint on disk.  a follower reset
-	// changes the records it covers.  hold stageMu so the reset cannot
+	historyReset := func() bool {
+		return r.resetting.Load() || r.historyResetGen.Load() != snapHistoryResetGen ||
+			(r.walCoord != nil && r.walCoord.ShardHardResetGen(r.shardID) != coordHardResetGen)
+	}
+	// a fence or non-committed truncate leaves the completed checkpoint on
+	// disk and preserves its covered prefix.  only a history-discarding reset
+	// invalidates the records it covers.  hold stageMu so the reset cannot
 	// lower the checkpoint between the check and the update.
 	r.stageMu.RLock()
-	if reset() {
+	if historyReset() {
 		r.stageMu.RUnlock()
 		abortStale("reset during checkpoint")
 		return nil
@@ -209,7 +216,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 			map[uint32]uint64{r.shardID: effFloor},
 			map[uint32]uint64{r.shardID: walResetGen},
 			func(_ uint32, lsn uint64) (uint64, bool) {
-				if r.closed.Load() || r.fenced.Load() || r.needsCatchup.Load() ||
+				if r.closed.Load() || r.closing.Load() || r.fenced.Load() || r.needsCatchup.Load() ||
+					r.installing.Load() || r.UnhealthyError() != nil || r.resetting.Load() ||
 					r.stageGen.Load() != snapStageGen || r.resetGen.Load() != snapResetGen {
 					return 0, false
 				}
@@ -298,13 +306,13 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 		return 0, nil
 	}
 
-	snapResetGen := r.resetGen.Load()
+	snapHistoryResetGen := r.historyResetGen.Load()
 	if r.resetting.Load() {
 		return 0, nil
 	}
-	var walResetGen uint64
-	if r.wal != nil {
-		walResetGen = r.wal.ShardResetGen(r.shardID)
+	var coordHardResetGen uint64
+	if r.walCoord != nil {
+		coordHardResetGen = r.walCoord.ShardHardResetGen(r.shardID)
 	}
 
 	var persistFn func(uint64) (uint64, error)
@@ -374,13 +382,12 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 	if r.closed.Load() || r.closing.Load() {
 		return 0, ErrClosed
 	}
-	if r.fenced.Load() ||
-		r.needsCatchup.Load() ||
+	if r.needsCatchup.Load() ||
 		r.installing.Load() ||
 		r.UnhealthyError() != nil ||
 		r.resetting.Load() ||
-		r.resetGen.Load() != snapResetGen ||
-		(r.wal != nil && r.wal.ShardResetGen(r.shardID) != walResetGen) {
+		r.historyResetGen.Load() != snapHistoryResetGen ||
+		(r.walCoord != nil && r.walCoord.ShardHardResetGen(r.shardID) != coordHardResetGen) {
 		return 0, nil
 	}
 
@@ -412,7 +419,7 @@ func (r *Runtime) ReclaimWALWithKeepReplay(ctx context.Context, keepReplayBytes 
 	if r.closed.Load() || r.closing.Load() {
 		return 0, ErrClosed
 	}
-	if r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() || r.UnhealthyError() != nil || !r.walRegistered.Load() {
+	if r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() || r.UnhealthyError() != nil || !r.walRegistered.Load() {
 		return 0, nil
 	}
 	walResetGen := r.wal.ShardResetGen(r.shardID)
@@ -423,7 +430,7 @@ func (r *Runtime) ReclaimWALWithKeepReplay(ctx context.Context, keepReplayBytes 
 	expectedGens := map[uint32]uint64{r.shardID: walResetGen}
 	reclaimed, err := r.wal.ReclaimGuarded(func(shardID uint32) uint64 {
 		if shardID == r.shardID {
-			if r.closed.Load() || r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() {
+			if r.closed.Load() || r.closing.Load() || r.fenced.Load() || r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() {
 				return 0
 			}
 			cutoff := effFloor

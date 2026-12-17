@@ -1252,3 +1252,38 @@ func TestWALPooledLargePayloadsErrorPathsReleaseCleanly(t *testing.T) {
 		t.Fatalf("batch closed err=%v, want ErrWALClosed", err)
 	}
 }
+
+func TestReclaimSpanMaxLSNZeroWithLaterTruncate(t *testing.T) {
+	const shardID = 7
+	spanZero := &ShardSpan{ShardID: shardID, MinLSN: 0, MaxLSN: 0}
+
+	// A later RecShardTruncate with targetLSN > 0 preserves LSN 0, so the
+	// LSN-0 span must remain visible (requiring safe > 0 to reclaim).
+	truncKeepZero := map[uint32][]shardTruncateRule{
+		shardID: {{segID: 2, targetLSN: 5}},
+	}
+	effMax, visible := reclaimSpanMax(1, spanZero, nil, truncKeepZero)
+	if !visible || effMax != 0 {
+		t.Fatalf("reclaimSpanMax(LSN-0, truncate=5) = (%d, %v), want (0, true)", effMax, visible)
+	}
+
+	// A later RecShardTruncate with targetLSN == 0 drops the span.
+	truncDropZero := map[uint32][]shardTruncateRule{
+		shardID: {{segID: 2, targetLSN: 0}},
+	}
+	effMax, visible = reclaimSpanMax(1, spanZero, nil, truncDropZero)
+	if visible || effMax != 0 {
+		t.Fatalf("reclaimSpanMax(LSN-0, truncate=0) = (%d, %v), want (0, false)", effMax, visible)
+	}
+
+	// A non-zero span is still clamped to targetLSN > 0 and dropped at targetLSN == 0.
+	spanPos := &ShardSpan{ShardID: shardID, MinLSN: 1, MaxLSN: 10}
+	effMax, visible = reclaimSpanMax(1, spanPos, nil, truncKeepZero)
+	if !visible || effMax != 5 {
+		t.Fatalf("reclaimSpanMax(1..10, truncate=5) = (%d, %v), want (5, true)", effMax, visible)
+	}
+	effMax, visible = reclaimSpanMax(1, spanPos, nil, truncDropZero)
+	if visible || effMax != 0 {
+		t.Fatalf("reclaimSpanMax(1..10, truncate=0) = (%d, %v), want (0, false)", effMax, visible)
+	}
+}

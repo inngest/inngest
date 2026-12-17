@@ -5061,10 +5061,10 @@ func reclaimSpanMax(segID uint64, sp *ShardSpan, resets map[uint32]shardResetLoc
 	limit := sp.MaxLSN
 	for _, rule := range truncates[sp.ShardID] {
 		if rule.segID > segID {
-			limit = min(limit, rule.targetLSN)
-			if limit == 0 {
+			if rule.targetLSN == 0 {
 				return 0, false
 			}
+			limit = min(limit, rule.targetLSN)
 		}
 	}
 	return limit, true

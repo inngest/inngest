@@ -116,6 +116,7 @@ func (r *Runtime) WipeForInstall() error {
 	// wait for writes to the old table before removing its files.
 	r.stageMu.Lock()
 	r.stageGen.Add(1)
+	r.historyResetGen.Add(1)
 	r.stageMu.Unlock()
 
 	if err := r.engine.WipeLocal(); err != nil {
@@ -274,6 +275,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.stageMu.Lock()
 	r.stageGen.Add(1)
 	r.resetGen.Add(1)
+	r.historyResetGen.Add(1)
 	if r.wal != nil {
 		if err := r.wal.AppendShardReset(r.shardID, term, snapLSN, prefixHash); err != nil {
 			r.stageMu.Unlock()
@@ -434,6 +436,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 func (r *Runtime) AbortSnapshotInstall() error {
 	r.stageGen.Add(1)
 	r.resetGen.Add(1)
+	r.historyResetGen.Add(1)
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 

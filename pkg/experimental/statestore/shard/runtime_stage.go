@@ -1044,7 +1044,7 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	if err := r.UnhealthyError(); err != nil {
 		return err
 	}
-	if lsn == 0 {
+	if lsn == 0 || r.resetting.Load() {
 		return nil
 	}
 
@@ -1062,6 +1062,10 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	if err := r.UnhealthyError(); err != nil {
 		r.stageMu.RUnlock()
 		return err
+	}
+	if r.resetting.Load() {
+		r.stageMu.RUnlock()
+		return nil
 	}
 	snapStageGen := r.stageGen.Load()
 	snapResetGen := r.resetGen.Load()
@@ -1096,7 +1100,7 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	if r.needsCatchup.Load() || r.installing.Load() {
 		return ErrNeedsCatchup
 	}
-	if r.resetGen.Load() != snapResetGen || r.stageGen.Load() != snapStageGen {
+	if r.resetting.Load() || r.resetGen.Load() != snapResetGen || r.stageGen.Load() != snapStageGen {
 		return nil
 	}
 	r.engine.Staging().SetPersistedCommitLSN(persisted)
@@ -1123,6 +1127,8 @@ func (r *Runtime) FlushWAL() error {
 		}
 		return err
 	}
+	r.stageMu.RLock()
 	r.recordDurableCommitInWAL()
+	r.stageMu.RUnlock()
 	return nil
 }

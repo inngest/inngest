@@ -292,20 +292,21 @@ type Runtime struct {
 	applyPaused   atomic.Int32
 	flushWG       sync.WaitGroup
 
-	term          atomic.Uint64
-	stageGen      atomic.Uint64
-	resetGen      atomic.Uint64
-	resetting     atomic.Bool
-	quorumLSN     atomic.Uint64
-	committedLSN  atomic.Uint64
-	appliedLSN    atomic.Uint64
-	persistedLSN  atomic.Uint64
-	checkpointLSN atomic.Uint64
-	replayStart   atomic.Uint64
-	reclaimFloor  atomic.Uint64
-	stagedLSN     atomic.Uint64
-	walLastLSN    atomic.Uint64
-	unfenceFloor  atomic.Uint64
+	term            atomic.Uint64
+	stageGen        atomic.Uint64
+	resetGen        atomic.Uint64
+	historyResetGen atomic.Uint64
+	resetting       atomic.Bool
+	quorumLSN       atomic.Uint64
+	committedLSN    atomic.Uint64
+	appliedLSN      atomic.Uint64
+	persistedLSN    atomic.Uint64
+	checkpointLSN   atomic.Uint64
+	replayStart     atomic.Uint64
+	reclaimFloor    atomic.Uint64
+	stagedLSN       atomic.Uint64
+	walLastLSN      atomic.Uint64
+	unfenceFloor    atomic.Uint64
 
 	commitTracking       atomic.Bool
 	hasQuorumLSN         atomic.Bool
@@ -971,7 +972,9 @@ func (r *Runtime) SetReplicationHook(hook ReplicationHook) {
 			}
 			break
 		}
+		r.stageMu.RLock()
 		r.recordDurableCommitInWAL()
+		r.stageMu.RUnlock()
 	}
 
 	r.hookMu.Lock()
@@ -983,7 +986,7 @@ func (r *Runtime) SetReplicationHook(hook ReplicationHook) {
 }
 
 func (r *Runtime) recordDurableCommitInWAL() {
-	if r.wal == nil || r.closed.Load() || r.installing.Load() || r.wipedForInstall.Load() {
+	if r.wal == nil || r.closed.Load() || r.installing.Load() || r.wipedForInstall.Load() || r.resetting.Load() {
 		return
 	}
 	if r.allowPrimaryApplyBeforeCommit && !r.commitTracking.Load() {
@@ -999,13 +1002,13 @@ func (r *Runtime) recordDurableCommitInWAL() {
 // no disk I/O.
 func (r *Runtime) SyncDurableCommitToWAL() {
 	if r.wal == nil || r.closed.Load() || r.closing.Load() ||
-		r.needsCatchup.Load() || r.installing.Load() ||
+		r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() ||
 		r.UnhealthyError() != nil {
 		return
 	}
 	r.stageMu.RLock()
 	if !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() &&
-		!r.installing.Load() && !r.wipedForInstall.Load() && r.UnhealthyError() == nil {
+		!r.installing.Load() && !r.wipedForInstall.Load() && !r.resetting.Load() && r.UnhealthyError() == nil {
 		r.recordDurableCommitInWAL()
 	}
 	r.stageMu.RUnlock()

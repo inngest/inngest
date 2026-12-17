@@ -174,6 +174,7 @@ type NodeWALCoordinator struct {
 	nextPinID      uint64
 	shards         map[uint32]*shardCoordState
 	resetGen       map[uint32]uint64
+	hardResetGen   map[uint32]uint64
 	forgotten      map[uint32]struct{}
 	autoSyncShards map[uint32]struct{}
 
@@ -220,6 +221,7 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 		drain:          NewDrainLimiter(DefaultDrainBytesPerSec, clock),
 		shards:         make(map[uint32]*shardCoordState),
 		resetGen:       make(map[uint32]uint64),
+		hardResetGen:   make(map[uint32]uint64),
 		forgotten:      forgotten,
 		autoSyncShards: make(map[uint32]struct{}),
 	}
@@ -362,6 +364,15 @@ func (c *NodeWALCoordinator) ShardResetGen(shardID uint32) uint64 {
 	return c.resetGen[shardID]
 }
 
+// ShardHardResetGen returns the generation incremented only by
+// ResetShardCheckpoint (history-discarding resets), excluding
+// ClampShardCheckpoint truncations that preserve the committed prefix.
+func (c *NodeWALCoordinator) ShardHardResetGen(shardID uint32) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hardResetGen[shardID]
+}
+
 // UpdateCheckpoint records shardID's lowest unflushed WAL LSN (or durableLSN+1
 // when fully flushed). Only advances the checkpoint; use ResetShardCheckpoint
 // when a shard resets its baseline.
@@ -396,6 +407,7 @@ func (c *NodeWALCoordinator) ResetShardCheckpoint(shardID uint32, checkpointLSN 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.resetGen[shardID]++
+	c.hardResetGen[shardID]++
 	st := c.getOrCreateShardLocked(shardID)
 	st.checkpointLSN = checkpointLSN
 }
@@ -477,6 +489,17 @@ func effectiveSafeLSNLocked(st *shardCoordState) uint64 {
 // snapshot never persists a pre-reset checkpoint or deletes segments for a
 // concurrently re-mounted or reset shard.
 func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
+	return c.checkpoint(keepReplayBytes, true)
+}
+
+// PersistCheckpoints updates wal.ckpt without deleting segments.  a node
+// preparing to restart can still need the records for follower catchup.
+func (c *NodeWALCoordinator) PersistCheckpoints() error {
+	_, err := c.checkpoint(0, false)
+	return err
+}
+
+func (c *NodeWALCoordinator) checkpoint(keepReplayBytes int64, reclaim bool) (int, error) {
 	c.reclaimMu.Lock()
 	defer c.reclaimMu.Unlock()
 
@@ -549,6 +572,9 @@ func (c *NodeWALCoordinator) Reclaim(keepReplayBytes int64) (int, error) {
 		}
 	}
 
+	if !reclaim {
+		return 0, nil
+	}
 	return c.wal.ReclaimGuarded(func(shardID uint32) uint64 {
 		c.mu.RLock()
 		defer c.mu.RUnlock()

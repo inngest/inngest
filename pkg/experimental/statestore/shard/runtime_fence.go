@@ -99,7 +99,9 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 			t, d, _, ph := r.WALState()
 			return t, d, ph, flushErr
 		}
+		r.stageMu.RLock()
 		r.recordDurableCommitInWAL()
+		r.stageMu.RUnlock()
 	}
 
 	r.markDirty()
@@ -255,7 +257,9 @@ func (r *Runtime) UnfenceFollower(newTerm uint64) error {
 				}
 				return flushErr
 			}
+			r.stageMu.RLock()
 			r.recordDurableCommitInWAL()
+			r.stageMu.RUnlock()
 			r.unfenceMu.Lock()
 			continue
 		}

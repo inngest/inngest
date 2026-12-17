@@ -350,5 +350,16 @@ type WALPinReleasedError struct {
 	Err error
 }
 
-func (e *WALPinReleasedError) Error() string { return e.Err.Error() }
-func (e *WALPinReleasedError) Unwrap() error { return e.Err }
+func (e *WALPinReleasedError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *WALPinReleasedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}

@@ -24,7 +24,7 @@ func (r *Runtime) WakeApplier() {
 // WAL.  pending writes outside the WAL can then resume.
 func (r *Runtime) NotifyPersistedCommit() {
 	r.stageMu.RLock()
-	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() {
 		r.stageMu.RUnlock()
 		return
 	}
@@ -43,7 +43,7 @@ func (r *Runtime) NotifyPersistedCommit() {
 		}
 	}
 	r.stageMu.RUnlock()
-	if p > 0 && !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() && !r.installing.Load() &&
+	if p > 0 && !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() && !r.installing.Load() && !r.resetting.Load() &&
 		r.stageGen.Load() == snapStageGen && r.resetGen.Load() == snapResetGen {
 		r.engine.Staging().SetPersistedCommitLSN(p)
 		r.assertLSNOrder()
@@ -70,6 +70,9 @@ func (r *Runtime) ResumeApply() {
 	r.applyStateMu.Lock()
 	if r.applyPauseCount > 0 {
 		r.applyPauseCount--
+		// a caller that sees no pause under applyStateMu must not find applyPaused
+		// set by a pause that already ended.
+		r.applyPaused.Add(-1)
 	}
 	shouldWake := r.applyPauseCount == 0 &&
 		!r.closed.Load() &&
@@ -77,9 +80,6 @@ func (r *Runtime) ResumeApply() {
 		!r.installing.Load() &&
 		!r.needsCatchup.Load() &&
 		r.healthErr == nil
-	// a caller that sees no pause under applyStateMu must not find applyPaused
-	// set by a pause that already ended.
-	r.applyPaused.Add(-1)
 	r.applyCond.Broadcast()
 	r.applyStateMu.Unlock()
 
