@@ -293,8 +293,8 @@ func (s *Service) UpdateWebhook(ctx context.Context, req *apiv2.UpdateWebhookReq
 	if _, err := uuid.Parse(req.Id); err != nil {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Invalid webhook ID")
 	}
-	if req.Name == nil && req.Transform == nil {
-		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Name or transform is required")
+	if req.Name == nil && req.Transform == nil && req.Response == nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Name, transform, or response is required")
 	}
 	if req.Name != nil && *req.Name == "" {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Webhook name cannot be empty")

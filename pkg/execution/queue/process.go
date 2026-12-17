@@ -217,18 +217,20 @@ func (q *queueProcessor) ProcessItem(
 		releaseCapacityLeaseMu.Unlock()
 		return true
 	}
-	releaseCapacityLease := func() {
+	// releaseCapacityLeaseOnce releases the capacity lease under
+	// releaseCapacityLeaseMu and reports whether this call released it.
+	releaseCapacityLeaseOnce := func() bool {
 		releaseCapacityLeaseMu.Lock()
 		defer releaseCapacityLeaseMu.Unlock()
 		if capacityReleased {
-			return
+			return false
 		}
 
 		cancelExtendCapacityLease()
 
 		currentLeaseID := capacityLeaseID.get()
 		if currentLeaseID == nil {
-			return
+			return false
 		}
 
 		leaseIssuedAt := capacityLeaseID.issuedAt()
@@ -252,7 +254,7 @@ func (q *queueProcessor) ProcessItem(
 				"function_id":     fnID.String(),
 				"lease_issued_at": leaseIssuedAt.String(),
 			}))
-			return
+			return false
 		}
 		capacityReleased = true
 
@@ -263,10 +265,18 @@ func (q *queueProcessor) ProcessItem(
 				"lease_id", currentLeaseID.String(),
 			)
 		}
+		return true
+	}
+	releaseCapacityLease := func() {
+		if !releaseCapacityLeaseOnce() {
+			return
+		}
 
 		// Capacity may be released early while the run function is still active.
 		// Wait for ProcessItem's final Dequeue/Requeue attempt before waking the
 		// shard, otherwise the wakeup can be consumed while the old item remains.
+		// Wait without releaseCapacityLeaseMu: a failed requeue takes that lock
+		// before ProcessItem returns and closes queueMutationDone.
 		<-queueMutationDone
 		if notifier, ok := shard.(CapacityReleaseNotifier); ok {
 			notifier.CapacityReleased(context.Background(), capacityReleaseItem)
