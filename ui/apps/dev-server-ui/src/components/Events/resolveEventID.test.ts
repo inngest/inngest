@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   isEventNotFoundError,
   isULID,
+  readEventIDSearchParam,
   withExternalEventIDFallback,
 } from './resolveEventID';
 
@@ -144,5 +145,23 @@ describe('resolveEventID', () => {
         { resolveExternalID },
       ),
     ).rejects.toThrow(`event not found: ${externalID}`);
+  });
+
+  it('preserves JSON-parseable external eventIDs from raw query string', () => {
+    expect(
+      readEventIDSearchParam(
+        '01M9XDC0TSDX8W5S7ABRWN9JV7',
+        '?eventID=01M9XDC0TSDX8W5S7ABRWN9JV7',
+      ),
+    ).toBe('01M9XDC0TSDX8W5S7ABRWN9JV7');
+    expect(readEventIDSearchParam(undefined, '?eventID=12345')).toBe('12345');
+    expect(readEventIDSearchParam(undefined, '?eventID=9007199254740993')).toBe(
+      '9007199254740993',
+    );
+    expect(readEventIDSearchParam(undefined, '?eventID=1e5')).toBe('1e5');
+    expect(readEventIDSearchParam(undefined, '?eventID=true')).toBe('true');
+    expect(readEventIDSearchParam(undefined, '?eventID=null')).toBe('null');
+    expect(readEventIDSearchParam(undefined, '')).toBeUndefined();
+    expect(readEventIDSearchParam(undefined, '?other=1')).toBeUndefined();
   });
 });

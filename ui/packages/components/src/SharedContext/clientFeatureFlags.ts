@@ -6,6 +6,7 @@ export const clientFeatureFlags = [
   // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
   'clickhouse-insights',
   'clickhouse-reads',
+  'clickhouse-sessions',
   'connect-worker-concurrency-metrics',
   'dedicated-slack-channel',
   // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
