@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { useMedia } from 'react-use';
 
+import { trackingReadyEvent } from '@/utils/tracking';
 import AnnouncementCard from './AnnouncementCard';
 import { useAnnouncements } from './useAnnouncements';
 
@@ -36,6 +38,8 @@ export default function AnnouncementStack({
   const { announcements, dismiss, trackClick, trackView, isReady } =
     useAnnouncements();
   const reduceMotion = useReducedMotion();
+  const isShortViewport = useMedia('(max-height: 720px)', false);
+  const isHidden = collapsed || isShortViewport;
   const [activeIndex, setActiveIndex] = useState(0);
 
   // Keep the front pointer in range as the list shrinks. Dismissing the front
@@ -48,18 +52,21 @@ export default function AnnouncementStack({
   }, [announcements.length, activeIndex]);
 
   // Count each card that surfaces to the front as a view (deduped per session
-  // inside trackView). Skip while collapsed or pre-hydration — nothing is shown.
+  // inside trackView). Skip when hidden or before hydration.
   const frontId =
     announcements.length > 0
       ? announcements[activeIndex % announcements.length]?.id
       : undefined;
   useEffect(() => {
-    if (collapsed || !isReady || !frontId) return;
-    trackView(frontId);
-  }, [collapsed, isReady, frontId, trackView]);
+    if (isHidden || !isReady || !frontId) return;
+    const recordView = () => trackView(frontId);
+    window.addEventListener(trackingReadyEvent, recordView);
+    recordView();
+    return () => window.removeEventListener(trackingReadyEvent, recordView);
+  }, [isHidden, isReady, frontId, trackView]);
 
   // Hidden when collapsed, before hydration, or once everything is dismissed.
-  if (collapsed || !isReady || announcements.length === 0) {
+  if (isHidden || !isReady || announcements.length === 0) {
     return null;
   }
 
@@ -116,7 +123,9 @@ export default function AnnouncementStack({
                 isFront={isFront}
                 onDismiss={isFront ? () => dismiss(announcement.id) : undefined}
                 onCtaClick={
-                  isFront ? () => trackClick(announcement.id) : undefined
+                  isFront
+                    ? (cta) => trackClick(announcement.id, cta)
+                    : undefined
                 }
               />
             </motion.div>

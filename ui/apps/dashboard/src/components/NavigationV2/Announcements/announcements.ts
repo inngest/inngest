@@ -6,12 +6,13 @@
 //   - `id` must be stable and unique. It is the dismissal key, so reusing an old
 //     id would resurface for users who already dismissed that earlier card, and
 //     changing an id re-shows it to everyone.
-//   - Keep `title`/`body` short — the card is fixed-height and body text is
-//     clamped to two lines.
-//   - `cta.href` is validated against an allow-list (http/https/mailto or a
+//   - Keep `title` and `body` short. The card has a fixed height.
+//   - CTA URLs are validated against an allow-list (http/https/mailto or a
 //     site-relative path). Anything else is dropped.
 //   - Omit `startDate`/`endDate` for "always on". Dates are ISO strings and the
 //     window is inclusive on both ends.
+
+export type AnnouncementCTA = { label: string; href: string };
 
 export type Announcement = {
   /** Stable, unique id. Used as the dismissal key — never reuse or rename. */
@@ -22,8 +23,10 @@ export type Announcement = {
   imageUrl?: string;
   /** Optional dark-mode variant of `imageUrl`. Falls back to `imageUrl` when omitted. */
   imageUrlDark?: string;
-  /** Optional call-to-action. `href` is validated before render. */
-  cta?: { label: string; href: string };
+  /** Optional call-to-action. A single CTA makes the whole card clickable. */
+  cta?: AnnouncementCTA;
+  /** Render both CTAs as links with visible labels. */
+  secondaryCta?: AnnouncementCTA;
   /** ISO date; the card is shown on or after this instant. Omit = always started. */
   startDate?: string;
   /** ISO date; the card is hidden after this instant. Omit = never expires. */
@@ -45,3 +48,18 @@ export const announcements: Announcement[] = [
     endDate: '2026-09-12T17:00:00Z',
   },
 ];
+
+// Set this for the dashboard deploy after the recording page is live.
+const tutorialUrl = import.meta.env.VITE_CREATE_AGENT_TUTORIAL_URL?.trim();
+if (tutorialUrl?.startsWith('https://www.inngest.com/')) {
+  announcements.unshift({
+    id: 'create-agent-early-access-2026-12',
+    title: 'create.agent early access',
+    body: 'Build durable AI agents.',
+    cta: { label: 'Watch the tutorial', href: tutorialUrl },
+    secondaryCta: {
+      label: 'Read the docs',
+      href: 'https://www.inngest.com/docs/labs/agents',
+    },
+  });
+}
