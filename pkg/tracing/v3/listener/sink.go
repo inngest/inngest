@@ -156,6 +156,14 @@ func (s *BatchingSink) Close(ctx context.Context) error {
 		}
 	})
 
+	// Prefer closeErr if shutdown already finished, even if ctx also expired
+	// during the drain (Go's multi-case select would otherwise pick randomly).
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
+	}
+
 	select {
 	case <-s.closeDone:
 		return s.closeErr
