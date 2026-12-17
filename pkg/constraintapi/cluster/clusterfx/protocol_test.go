@@ -13,11 +13,11 @@ import (
 // speaks the version after this one.
 var (
 	oldRelease = cluster.ProtocolRange{
-		Min: cluster.ProtocolVersion,
+		Min: 1,
 		Max: cluster.ProtocolVersion,
 	}
 	newRelease = cluster.ProtocolRange{
-		Min: cluster.ProtocolVersion,
+		Min: 1,
 		Max: cluster.ProtocolVersion + 1,
 	}
 )

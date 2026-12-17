@@ -22,7 +22,7 @@ const (
 
 // opNames is the operation tag of a request by Op.  0 is an op this node
 // does not know.
-var opNames = [...]string{"unknown", "acquire", "extend", "release", "check", "set_capacity", "adjust_capacity", "get_capacity", "release_semaphore"}
+var opNames = [...]string{"unknown", "acquire", "extend", "release", "check", "set_capacity", "adjust_capacity", "get_capacity", "release_semaphore", "add_lease_constraints"}
 
 // levelNames is the commit level tag by constraintapi.CommitLevel.  none is
 // an operation that has no commit level.
@@ -55,7 +55,7 @@ func requestClass(q *Request) int {
 	switch {
 	case q.Op == OpAcquire && q.Acquire != nil:
 		level = int(q.Acquire.CommitLevel)
-	case q.Op == OpExtend && q.Extend != nil:
+	case (q.Op == OpExtend || q.Op == OpAddLeaseConstraints) && q.Extend != nil:
 		level = int(q.Extend.CommitLevel)
 	case q.Op == OpRelease && q.Release != nil:
 		level = int(q.Release.CommitLevel)

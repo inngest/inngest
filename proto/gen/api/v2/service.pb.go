@@ -5771,6 +5771,7 @@ type UpdateWebhookRequest struct {
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Name          *string                `protobuf:"bytes,2,opt,name=name,proto3,oneof" json:"name,omitempty"`
 	Transform     *string                `protobuf:"bytes,3,opt,name=transform,proto3,oneof" json:"transform,omitempty"`
+	Response      *string                `protobuf:"bytes,4,opt,name=response,proto3,oneof" json:"response,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5822,6 +5823,13 @@ func (x *UpdateWebhookRequest) GetName() string {
 func (x *UpdateWebhookRequest) GetTransform() string {
 	if x != nil && x.Transform != nil {
 		return *x.Transform
+	}
+	return ""
+}
+
+func (x *UpdateWebhookRequest) GetResponse() string {
+	if x != nil && x.Response != nil {
+		return *x.Response
 	}
 	return ""
 }
@@ -13084,11 +13092,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x10\n" +
 	"\x03key\x18\x04 \x01(\tR\x03key\x128\n" +
-	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xc9\x05\n" +
+	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x9c\b\n" +
 	"\x14CreateWebhookRequest\x12l\n" +
 	"\x04name\x18\x01 \x01(\tBX\x92AU25Descriptive name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"R\x04name\x12\xda\x01\n" +
-	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xdd\x01\n" +
-	"\bresponse\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x012FOptional inline JS function which is called to respond to GET requestsJm\"function respond(body, headers) { return { status: 200, headers: {}, body: JSON.parse(body)?.challenge } };\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
+	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xb0\x04\n" +
+	"\bresponse\x18\x03 \x01(\tB\x8e\x04\x92A\x8a\x042OOptional inline JS function which is called to respond to GET and POST requestsJ\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
 	"\fevent_filter\x18\x04 \x01(\v2\x13.api.v2.EventFilterB+\x92A(2&Optional event filtering configurationH\x01R\veventFilter\x88\x01\x01B\v\n" +
 	"\t_responseB\x0f\n" +
 	"\r_event_filter\"r\n" +
@@ -13106,14 +13114,16 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14ListWebhooksResponse\x12#\n" +
 	"\x04data\x18\x01 \x03(\v2\x0f.api.v2.WebhookR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
-	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xb0\x03\n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x8f\b\n" +
 	"\x14UpdateWebhookRequest\x124\n" +
 	"\x02id\x18\x01 \x01(\tB$\x92A!2\x1fThe ID of the webhook to updateR\x02id\x12i\n" +
 	"\x04name\x18\x02 \x01(\tBP\x92AM2-New name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"H\x00R\x04name\x88\x01\x01\x12\xdf\x01\n" +
-	"\ttransform\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x0124New inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"H\x01R\ttransform\x88\x01\x01B\a\n" +
+	"\ttransform\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x0124New inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"H\x01R\ttransform\x88\x01\x01\x12\xcf\x04\n" +
+	"\bresponse\x18\x04 \x01(\tB\xad\x04\x92A\xa9\x042nNew inline JS response function for GET and POST requests. Pass an empty string to remove the custom response.J\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x02R\bresponse\x88\x01\x01B\a\n" +
 	"\x05_nameB\f\n" +
 	"\n" +
-	"_transform\"r\n" +
+	"_transformB\v\n" +
+	"\t_response\"r\n" +
 	"\x15UpdateWebhookResponse\x12#\n" +
 	"\x04data\x18\x01 \x01(\v2\x0f.api.v2.WebhookR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xef\x02\n" +
@@ -13827,7 +13837,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x10ComputeLogStream\x12\"\n" +
 	"\x1eCOMPUTE_LOG_STREAM_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19COMPUTE_LOG_STREAM_STDOUT\x10\x01\x12\x1d\n" +
-	"\x19COMPUTE_LOG_STREAM_STDERR\x10\x022\xec\xdb\x02\n" +
+	"\x19COMPUTE_LOG_STREAM_STDERR\x10\x022\xf7\xdb\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -14071,9 +14081,9 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"BearerAuth\x12\x00ri\n" +
 	"g\n" +
-	"\rX-Inngest-Env\x12RTarget environment for the webhooks (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x8a\xb5\x18\x16\b\x01\x12\x12webhooks:read:list\x82\xd3\xe4\x93\x02\x1cZ\x0f\x12\r/env/webhooks\x12\t/webhooks\x12\xd7\a\n" +
-	"\rUpdateWebhook\x12\x1c.api.v2.UpdateWebhookRequest\x1a\x1d.api.v2.UpdateWebhookResponse\"\x88\a\x92A\xce\x06\n" +
-	"\bWebhooks\x12\x0eUpdate webhook\x1aIUpdates a webhook's name or transform. Omitted fields are left unchanged.JP\n" +
+	"\rX-Inngest-Env\x12RTarget environment for the webhooks (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x8a\xb5\x18\x16\b\x01\x12\x12webhooks:read:list\x82\xd3\xe4\x93\x02\x1cZ\x0f\x12\r/env/webhooks\x12\t/webhooks\x12\xe2\a\n" +
+	"\rUpdateWebhook\x12\x1c.api.v2.UpdateWebhookRequest\x1a\x1d.api.v2.UpdateWebhookResponse\"\x93\a\x92A\xd9\x06\n" +
+	"\bWebhooks\x12\x0eUpdate webhook\x1aTUpdates a webhook's name, transform, or response. Omitted fields are left unchanged.JP\n" +
 	"\x03200\x12I\n" +
 	"\x1cWebhook successfully updated\x12)\n" +
 	"'\x1a%#/definitions/v2UpdateWebhookResponseJL\n" +

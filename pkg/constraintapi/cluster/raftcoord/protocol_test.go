@@ -138,7 +138,7 @@ func TestRaiseAboveReleaseStops(t *testing.T) {
 		ID:     "a",
 		BootID: "a-boot",
 		Protocols: cluster.ProtocolRange{
-			Min: cluster.ProtocolVersion,
+			Min: 1,
 			Max: next,
 		},
 	}))
@@ -220,21 +220,21 @@ func TestNewShutsDownRaftOnSnapshotProtocolFailStop(t *testing.T) {
 	}
 
 	// Start with protocol 1..next, raise protocol to next, and take a snapshot.
-	c1, stop1 := start(cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: next})
+	c1, stop1 := start(cluster.ProtocolRange{Min: 1, Max: next})
 	eventually(t, func() bool { return c1.Leader() == "a" })
 	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
 	defer cancel()
 	require.NoError(t, c1.Propose(ctx, cluster.RegisterNode{
 		ID:        "a",
 		BootID:    "a-boot",
-		Protocols: cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: next},
+		Protocols: cluster.ProtocolRange{Min: 1, Max: next},
 	}))
 	require.NoError(t, c1.Propose(ctx, cluster.SetProtocol{Version: next}))
 	require.NoError(t, c1.raft().Snapshot().Error())
 	stop1()
 
-	// Restart on the same DataDir speaking only protocol 1.
-	c2, stop2 := start(cluster.ProtocolRange{Min: cluster.ProtocolVersion, Max: cluster.ProtocolVersion})
+	// Restart on the same DataDir speaking the current protocol.
+	c2, stop2 := start(cluster.ProtocolRange{Min: 1, Max: cluster.ProtocolVersion})
 	t.Cleanup(stop2)
 
 	requireStopped(t, c2, fmt.Sprintf("the cluster uses protocol version %d", next))
