@@ -43,9 +43,13 @@ const (
 	MetricsOTLP       = "otlp"
 )
 
-// DefaultCatchupBandwidthBytesPerSec is the default per-node catchup bandwidth
-// cap (128 MiB/s) applied when TuningConfig.CatchupBandwidthBytesPerSec is 0.
-const DefaultCatchupBandwidthBytesPerSec int64 = 128 << 20
+// DefaultCatchupBandwidthBytesPerSec limits the snapshot downloads that
+// share a follower's network connection.
+const DefaultCatchupBandwidthBytesPerSec int64 = 256 << 20
+
+// DefaultCatchupFlushBytesPerSec limits each run snapshot flush on the
+// primary so it leaves disk bandwidth for writes.
+const DefaultCatchupFlushBytesPerSec int64 = 128 << 20
 
 // DefaultServerWALDelay is the default WAL group-commit linger delay (1ms) used
 // by production server entrypoints (e.g. `statestore node --wal-delay`).
@@ -223,9 +227,11 @@ type TuningConfig struct {
 	StuckFenceEscalateAfter time.Duration
 	DisableLZ4WAL           bool
 	MaxConcurrentCatchups   int
-	// CatchupBandwidthBytesPerSec caps aggregate catchup streaming bandwidth on
-	// this node. Zero defaults to DefaultCatchupBandwidthBytesPerSec (128 MiB/s);
-	// negative disables the limit (unlimited).
+	// CatchupFlushBytesPerSec limits each run snapshot flush on the primary.
+	// zero uses DefaultCatchupFlushBytesPerSec.  negative disables the limit.
+	CatchupFlushBytesPerSec int64
+	// CatchupBandwidthBytesPerSec limits snapshot downloads across both catchup
+	// pools.  zero uses DefaultCatchupBandwidthBytesPerSec.  negative disables the limit.
 	CatchupBandwidthBytesPerSec int64
 	MountConcurrency            int
 	ReplMaxInFlightBatches      int
@@ -1255,17 +1261,17 @@ func (c Config) withDefaults() Config {
 	if c.Tuning.CatchupBandwidthBytesPerSec == 0 {
 		c.Tuning.CatchupBandwidthBytesPerSec = DefaultCatchupBandwidthBytesPerSec
 	}
+	if c.Tuning.CatchupFlushBytesPerSec == 0 {
+		c.Tuning.CatchupFlushBytesPerSec = DefaultCatchupFlushBytesPerSec
+	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
 	}
 	return c
 }
 
-func (c Config) resolvedCatchupBandwidthBytesPerSec() int64 {
-	if c.Tuning.CatchupBandwidthBytesPerSec > 0 {
-		return c.Tuning.CatchupBandwidthBytesPerSec
-	}
-	return 0
+func (c Config) resolvedCatchupRates() (download, flush int64) {
+	return max(0, c.Tuning.CatchupBandwidthBytesPerSec), max(0, c.Tuning.CatchupFlushBytesPerSec)
 }
 
 // ClientTransport returns a *tcp.Transport configured with this Config's client
@@ -1710,7 +1716,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if nodeStagingBudget == 0 {
 		nodeStagingBudget = memPlan.NodeStagingBudgetBytes
 	}
-	catchupBandwidth := cfg.resolvedCatchupBandwidthBytesPerSec()
+	catchupBandwidth, catchupFlush := cfg.resolvedCatchupRates()
 
 	nodeCfg := cluster.NodeConfig{
 		NodeID:                          cfg.NodeID,
@@ -1762,6 +1768,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		ClaimWorkLimit:                  cfg.Tuning.ClaimWorkLimit,
 		MaxConcurrentCatchups:           cfg.Tuning.MaxConcurrentCatchups,
 		CatchupBandwidthBytesPerSec:     catchupBandwidth,
+		CatchupFlushBytesPerSec:         catchupFlush,
 		MountConcurrency:                cfg.Tuning.MountConcurrency,
 		AckTimeout:                      cfg.Tuning.AckTimeout,
 		TopKSampleRate:                  cfg.Observability.TopKSampleRate,

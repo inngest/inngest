@@ -534,7 +534,13 @@ func nodeCommand() *cli.Command {
 				Name:     "catchup-bandwidth-bytes-per-sec",
 				Category: catAdvanced,
 				Sources:  env("CATCHUP_BANDWIDTH_BYTES_PER_SEC"),
-				Usage:    "Aggregate catchup streaming bandwidth cap in bytes/sec (0 defaults to 128 MiB/s; negative disables the limit).",
+				Usage:    "Shared snapshot download limit on this node in bytes/sec. Zero defaults to 256 MiB/s. Negative disables the limit.",
+			},
+			&cli.Int64Flag{
+				Name:     "catchup-flush-bytes-per-sec",
+				Category: catAdvanced,
+				Sources:  env("CATCHUP_FLUSH_BYTES_PER_SEC"),
+				Usage:    "Limit per run snapshot flush on the primary in bytes/sec. Zero defaults to 128 MiB/s. Negative disables the limit.",
 			},
 			&cli.IntFlag{
 				Name:     "mount-concurrency",
@@ -713,6 +719,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			DisableLZ4WAL:                   cmd.Bool("disable-lz4-wal"),
 			MaxConcurrentCatchups:           cmd.Int("max-concurrent-catchups"),
 			CatchupBandwidthBytesPerSec:     cmd.Int64("catchup-bandwidth-bytes-per-sec"),
+			CatchupFlushBytesPerSec:         cmd.Int64("catchup-flush-bytes-per-sec"),
 			MountConcurrency:                cmd.Int("mount-concurrency"),
 			ReplMaxInFlightBatches:          cmd.Int("repl-max-in-flight"),
 			ReplMaxInFlightBulkBatches:      cmd.Int("repl-max-in-flight-bulk"),

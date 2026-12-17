@@ -2087,7 +2087,9 @@ func TestCatchupPacingBudgetForcesOneUnpacedSnapshot(t *testing.T) {
 	if !r.CatchupPacingStats().Active {
 		t.Fatal("overflow did not start pacing")
 	}
-	r.abortCatchupPacingBudget(sess)
+	sess.mu.Lock()
+	r.expireCatchupPacingLocked(sess)
+	sess.mu.Unlock()
 	if rep.IsPeerNeedCatchupPaced(cl.follower.id) || r.CatchupPacingStats().Active {
 		t.Fatal("budget abort retained pacing")
 	}
@@ -2125,7 +2127,9 @@ func TestCatchupPacingFallbackSurvivesTransientStartFailure(t *testing.T) {
 	r.catchupMu.Lock()
 	sess := r.catchupSessions[first.SessionID]
 	r.catchupMu.Unlock()
-	r.abortCatchupPacingBudget(sess)
+	sess.mu.Lock()
+	r.expireCatchupPacingLocked(sess)
+	sess.mu.Unlock()
 	if !rep.isUnpacedSnapshot(cl.follower.id) {
 		t.Fatal("expected unpacedSnapshot flag latched after pacing budget abort")
 	}
@@ -2175,7 +2179,7 @@ func TestCatchupPacingFallbackReleasesPinWhenGapStopsShrinking(t *testing.T) {
 	r := cl.primary.replica
 	rep := r.Replicator()
 	rep.SetCatchupSessionPacing(55, cl.follower.id, time.Millisecond)
-	rep.expireCatchupPacing(55, cl.follower.id)
+	rep.expireCatchupPacing(55, cl.follower.id, true)
 	start := r.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
 		ShardID: cl.shardID, FollowerID: cl.follower.id, Term: r.CurrentTerm(), Epoch: 1,
 	})
@@ -2244,5 +2248,100 @@ func TestCatchupPacingExcludesStarvedPolls(t *testing.T) {
 	check()
 	if got := r.CatchupPacingStats().Interval; got != 2*time.Millisecond {
 		t.Fatalf("replay of 4 records in 4 ms set interval %v", got)
+	}
+}
+
+type pacingFlushSnapshot struct {
+	FileSnapshotStore
+	beforeFlush func()
+}
+
+func (s pacingFlushSnapshot) FlushForSnapshot(ctx context.Context, lsn uint64, rate int64) error {
+	s.beforeFlush()
+	return s.FileSnapshotStore.FlushForSnapshot(ctx, lsn, rate)
+}
+
+func TestCatchupPacingExpiresDuringSnapshotFlush(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, defaultCatchupStallTimeout)
+	cl.seedCold(2)
+	r := cl.primary.replica
+	rep := r.Replicator()
+	rep.recordCatchupOverflow(cl.follower.id, time.Millisecond)
+	flushed := false
+	r.snap = pacingFlushSnapshot{r.snap, func() {
+		flushed = true
+		if !r.CatchupPacingStats().Active {
+			t.Error("snapshot flush started without pacing")
+		}
+		for range 6 {
+			cl.clk.Advance(10 * time.Second)
+			cl.renewLease()
+		}
+		if r.CatchupPacingStats().Active || r.ActiveCatchupSessions() != 1 {
+			t.Error("pacing must end while the snapshot is still active")
+		}
+	}}
+	err := cl.follower.replica.RunFullCatchup(cl.ctx, cl.primary.addr, sim.NewSimFS(sim.NewRand(42012)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !flushed || r.ActiveCatchupSessions() != 0 || rep.IsPeerNeedCatchupPaced(cl.follower.id) || rep.isUnpacedSnapshot(cl.follower.id) {
+		t.Fatal("full catchup did not finish cleanly after the slow flush")
+	}
+	cl.assertParity()
+}
+
+func TestCatchupPacingExpiresDuringSnapshotCopy(t *testing.T) {
+	for _, trigger := range []string{"timer", "watchdog"} {
+		t.Run(trigger, func(t *testing.T) {
+			const stall = 200 * time.Millisecond
+			cl := newPacingCluster(t, 32, 128, stall)
+			cl.seedCold(2)
+			r := cl.primary.replica
+			rep := r.Replicator()
+			rep.recordCatchupOverflow(cl.follower.id, time.Millisecond)
+			term, lsn, hash := r.tail.HeadState()
+			start := r.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
+				ShardID: cl.shardID, FollowerID: cl.follower.id, Term: r.CurrentTerm(), Epoch: 1,
+				LocalTerm: term, LocalLSN: lsn, LocalPrefixHash: hash ^ 1,
+			})
+			if !start.OK || start.DeltaMode || len(start.ColdBlocks) == 0 || !r.CatchupPacingStats().Active {
+				t.Fatalf("expected a paced full snapshot after the delta failed, got %+v", start)
+			}
+			r.catchupMu.Lock()
+			sess := r.catchupSessions[start.SessionID]
+			r.catchupMu.Unlock()
+			if trigger == "watchdog" {
+				// the watchdog can run before the pacing timer at the same deadline.
+				sess.mu.Lock()
+				sess.pacingTimer.Stop()
+				sess.mu.Unlock()
+			}
+
+			req := CatchupChunkReqMsg{
+				ShardID: cl.shardID, SessionID: start.SessionID,
+				Filename: start.ColdBlocks[0].Filename, Length: 1,
+			}
+			for range 2*catchupPacingBudgetStalls + 2 {
+				cl.clk.Advance(stall / 2)
+				chunk := r.HandleCatchupBlockChunk(req)
+				if !chunk.OK || len(chunk.Data) != 1 {
+					t.Fatalf("copy stopped at offset %d with response %+v", req.Offset, chunk)
+				}
+				req.Offset++
+			}
+
+			r.activateCatchupSessionPacing(sess, time.Millisecond)
+			if r.CatchupPacingStats().Active || rep.IsPeerNeedCatchupPaced(cl.follower.id) || rep.isUnpacedSnapshot(cl.follower.id) {
+				t.Fatal("expired snapshot pacing restarted or affected the next session")
+			}
+			if sess.failureRecorded.Load() {
+				t.Fatal("pacing expiry recorded a snapshot failure")
+			}
+			cl.clk.Advance(2 * stall)
+			if aborted, err := sess.isAborted(); !aborted || !errors.Is(err, ErrCatchupStalled) {
+				t.Fatalf("watchdog did not abort the stalled copy, got %v", err)
+			}
+		})
 	}
 }

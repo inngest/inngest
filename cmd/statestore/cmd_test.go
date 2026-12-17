@@ -63,6 +63,7 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, clusterfx.DefaultServerWALDelay, cfg.Tuning.WALDelay)
 	require.Zero(t, cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Zero(t, cfg.Tuning.CatchupFlushBytesPerSec)
 	require.Zero(t, cfg.Tuning.MountConcurrency)
 	require.Zero(t, cfg.Tuning.RunMaxRuns)
 	require.Zero(t, cfg.Tuning.RunIndexBudgetBytes)
@@ -159,6 +160,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--disable-lz4-wal",
 		"--max-concurrent-catchups", "6",
 		"--catchup-bandwidth-bytes-per-sec", "67108864",
+		"--catchup-flush-bytes-per-sec", "33554432",
 		"--mount-concurrency", "3",
 		"--voter-replace-after", "2m30s",
 		"--disable-auto-voter-replace",
@@ -207,6 +209,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.True(t, cfg.Tuning.DisableLZ4WAL)
 	require.Equal(t, 6, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(67108864), cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Equal(t, int64(33554432), cfg.Tuning.CatchupFlushBytesPerSec)
 	require.Equal(t, 3, cfg.Tuning.MountConcurrency)
 	require.Equal(t, 2*time.Minute+30*time.Second, cfg.Tuning.VoterReplaceAfter)
 	require.True(t, cfg.Tuning.DisableAutoVoterReplace)
@@ -517,10 +520,11 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 	})
 
 	t.Run("negative catchup bandwidth disables limit", func(t *testing.T) {
-		cfg, code, err := parseNodeConfig(t, base("--catchup-bandwidth-bytes-per-sec", "-1")...)
+		cfg, code, err := parseNodeConfig(t, base("--catchup-bandwidth-bytes-per-sec", "-1", "--catchup-flush-bytes-per-sec", "-1")...)
 		require.NoError(t, err)
 		require.Zero(t, code)
 		require.Equal(t, int64(-1), cfg.Tuning.CatchupBandwidthBytesPerSec)
+		require.Equal(t, int64(-1), cfg.Tuning.CatchupFlushBytesPerSec)
 	})
 
 	t.Run("invalid run high-watermark", func(t *testing.T) {
@@ -683,6 +687,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "100663296")
 	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
 	t.Setenv(envPrefix+"CATCHUP_BANDWIDTH_BYTES_PER_SEC", "268435456")
+	t.Setenv(envPrefix+"CATCHUP_FLUSH_BYTES_PER_SEC", "50331648")
 	t.Setenv(envPrefix+"MOUNT_CONCURRENCY", "5")
 	t.Setenv(envPrefix+"VOTER_REPLACE_AFTER", "90s")
 	t.Setenv(envPrefix+"DISABLE_AUTO_VOTER_REPLACE", "true")
@@ -705,6 +710,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, int64(100663296), cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, 8, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(268435456), cfg.Tuning.CatchupBandwidthBytesPerSec)
+	require.Equal(t, int64(50331648), cfg.Tuning.CatchupFlushBytesPerSec)
 	require.Equal(t, 5, cfg.Tuning.MountConcurrency)
 	require.Equal(t, 90*time.Second, cfg.Tuning.VoterReplaceAfter)
 	require.True(t, cfg.Tuning.DisableAutoVoterReplace)

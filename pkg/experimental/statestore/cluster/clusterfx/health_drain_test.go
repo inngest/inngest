@@ -441,7 +441,7 @@ func TestRaftAdvertiseAddrAndCatchupBandwidthDefaults(t *testing.T) {
 	})
 
 	t.Run("catchup_bandwidth_default_vs_unlimited", func(t *testing.T) {
-		newNodeStore := func(t *testing.T, bw int64) *Store {
+		newNodeStore := func(t *testing.T, bw, flush int64) *Store {
 			t.Helper()
 			s, err := New(Config{
 				NodeID:            "bw-node",
@@ -456,6 +456,7 @@ func TestRaftAdvertiseAddrAndCatchupBandwidthDefaults(t *testing.T) {
 				Tuning: TuningConfig{
 					KVUseMemEngine:              true,
 					CatchupBandwidthBytesPerSec: bw,
+					CatchupFlushBytesPerSec:     flush,
 					ReportInterval:              50 * time.Millisecond,
 					StepInterval:                100 * time.Millisecond,
 					TuneRaft:                    fastTestRaft,
@@ -473,20 +474,20 @@ func TestRaftAdvertiseAddrAndCatchupBandwidthDefaults(t *testing.T) {
 			return s
 		}
 
-		// 0 defaults to DefaultCatchupBandwidthBytesPerSec (128 MiB/s).
-		defStore := newNodeStore(t, 0)
-		require.Equal(t, DefaultCatchupBandwidthBytesPerSec, defStore.cfg.Tuning.CatchupBandwidthBytesPerSec)
-		require.Equal(t, DefaultCatchupBandwidthBytesPerSec, defStore.cfg.resolvedCatchupBandwidthBytesPerSec())
+		defStore := newNodeStore(t, 0, 0)
+		download, flush := defStore.cfg.resolvedCatchupRates()
+		require.Equal(t, int64(256<<20), download)
+		require.Equal(t, int64(128<<20), flush)
 
-		// Explicit positive value passes through.
-		customStore := newNodeStore(t, 32<<20)
-		require.Equal(t, int64(32<<20), customStore.cfg.Tuning.CatchupBandwidthBytesPerSec)
-		require.Equal(t, int64(32<<20), customStore.cfg.resolvedCatchupBandwidthBytesPerSec())
+		customStore := newNodeStore(t, 32<<20, -1)
+		download, flush = customStore.cfg.resolvedCatchupRates()
+		require.Equal(t, int64(32<<20), download)
+		require.Zero(t, flush)
 
-		// Negative disables the limit (unlimited -> 0 in cluster.NodeConfig).
-		unlimStore := newNodeStore(t, -1)
-		require.Equal(t, int64(-1), unlimStore.cfg.Tuning.CatchupBandwidthBytesPerSec)
-		require.Zero(t, unlimStore.cfg.resolvedCatchupBandwidthBytesPerSec())
+		unlimStore := newNodeStore(t, -1, 64<<20)
+		download, flush = unlimStore.cfg.resolvedCatchupRates()
+		require.Zero(t, download)
+		require.Equal(t, int64(64<<20), flush)
 	})
 }
 

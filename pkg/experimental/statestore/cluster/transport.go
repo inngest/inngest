@@ -290,6 +290,11 @@ func withClockTimeout(parent context.Context, clock sys.Clock, d time.Duration) 
 	if d <= 0 {
 		return context.WithCancel(parent)
 	}
+	// TCP applies its read timeout when the context has no deadline.
+	// a simulated clock can advance independently of the socket clock.
+	if _, real := clock.(*sys.RealClock); real {
+		return context.WithTimeout(parent, d)
+	}
 	ctx, cancel := context.WithCancelCause(parent)
 	timer := clock.AfterFunc(d, func() {
 		cancel(context.DeadlineExceeded)

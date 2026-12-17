@@ -528,7 +528,9 @@ func (r *Replica) startCatchupPacingLocked(sess *primaryCatchupSession, nowMono,
 		// snapshot flush can start pacing before the stall watchdog runs.
 		// a slow flush must not extend the write delay past the budget.
 		sess.pacingTimer = r.cfg.Clock.AfterFunc(r.catchupPacingBudget(), func() {
-			r.abortCatchupPacingBudget(sess)
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			r.expireCatchupPacingLocked(sess)
 		})
 		sess.pacingEnabled = true
 		sess.pacingStartMono = nowMono
@@ -546,23 +548,32 @@ func (r *Replica) catchupPacingExpiredLocked(sess *primaryCatchupSession, nowMon
 	return sess.pacingEnabled && budget > 0 && nowMono-sess.pacingStartMono >= budget
 }
 
-// abortCatchupPacingBudget aborts sess after its pacing budget.  the shard
-// writes are no longer paced, and the follower starts a snapshot catchup.
-// the caller must not own sess.mu.
-func (r *Replica) abortCatchupPacingBudget(sess *primaryCatchupSession) {
-	sess.mu.Lock()
-	if sess.closed || sess.aborted {
-		sess.mu.Unlock()
+// expireCatchupPacingLocked ends the write delay.  a full snapshot can
+// take longer than the budget, so keep its files pinned until replay.
+// the caller holds sess.mu.
+func (r *Replica) expireCatchupPacingLocked(sess *primaryCatchupSession) {
+	if sess.closed || sess.aborted || !sess.pacingEnabled {
+		return
+	}
+	if sess.pacingTimer != nil {
+		sess.pacingTimer.Stop()
+		sess.pacingTimer = nil
+	}
+	sess.pacingEnabled = false
+	retry := sess.deltaMode || sess.hasLiveReplayStart
+	if rep := r.Replicator(); rep != nil {
+		rep.expireCatchupPacing(sess.sessionID, sess.followerID, retry)
+	}
+	if !retry {
+		// the gap must shrink during replay.  otherwise a follower that
+		// applies records slower than the primary can hold the WAL forever.
+		sess.unpacedSnapshot = true
 		return
 	}
 	sess.aborted = true
 	sess.abortErr = errCatchupPacingBudget
-	if rep := r.Replicator(); rep != nil {
-		rep.expireCatchupPacing(sess.sessionID, sess.followerID)
-	}
-	sess.mu.Unlock()
 	if sess.failureRecorded.CompareAndSwap(false, true) {
-		r.recordCatchupFailure(sess.isDeltaMode(), catchupRolePrimary, catchupFailPacingBudget)
+		r.recordCatchupFailure(sess.deltaMode, catchupRolePrimary, catchupFailPacingBudget)
 	}
 	if r.addBG() {
 		go func() {
@@ -792,6 +803,9 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	if rep := r.Replicator(); rep != nil && !req.SkipLiveStream {
 		sess.unpacedSnapshot = rep.isUnpacedSnapshot(sess.followerID)
 	}
+	forceUnpaced := sess.unpacedSnapshot
+	tryDelta := isDeltaAttempt && !forceUnpaced && snapLSN >= req.LocalLSN
+	sess.deltaMode = tryDelta
 	previous, err := r.registerCatchupSession(ctx, sess)
 	if err != nil {
 		if !req.SkipLiveStream {
@@ -841,7 +855,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	// require a full cold snapshot, verify its anchor against Tail or the shared
 	// WAL index and ship only the missing WAL delta records without flushing or
 	// pinning cold blocks.
-	if isDeltaAttempt && !sess.unpacedSnapshot && snapLSN >= req.LocalLSN {
+	if tryDelta {
 		if snapLSN > 0 {
 			if waitErr := r.waitCommittedForCatchup(ctx, snapLSN); waitErr != nil {
 				r.abortCatchupSessionPtr(sess, waitErr)
@@ -870,13 +884,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			return rejectStart(true, reason, cause.Error())
 		}
 		if ok {
-			sess.setDeltaMode(true)
 			sess.markAllFilesServed(r.cfg.Clock.MonoNow())
-			if sess.unpacedSnapshot {
-				if rep := r.Replicator(); rep != nil {
-					rep.clearUnpacedSnapshot(sess.followerID)
-				}
-			}
 			r.armCatchupWatchdog(sess)
 			r.catchupWarns().startReject.Succeed()
 			resp.DeltaMode = true
@@ -888,6 +896,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			r.cfg.metrics.recordCatchupStreamTX(deltaBytes)
 			return resp
 		}
+		sess.setDeltaMode(false)
 	}
 
 	if r.snap != nil {
@@ -1110,7 +1119,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		return rejectStart(false, catchupFailStartRejected, ErrSnapshotUnsupported.Error())
 	}
 
-	if sess.unpacedSnapshot {
+	if forceUnpaced {
 		if rep := r.Replicator(); rep != nil {
 			rep.clearUnpacedSnapshot(sess.followerID)
 		}
@@ -1335,8 +1344,14 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 			limit := timeout
 			allFilesServed := sess.allFilesServed
 			deltaMode := sess.deltaMode
+			if r.catchupPacingExpiredLocked(sess, nowMono) {
+				r.expireCatchupPacingLocked(sess)
+				if sess.aborted {
+					sess.mu.Unlock()
+					return
+				}
+			}
 			pacingEnabled := sess.pacingEnabled
-			pacingExpired := r.catchupPacingExpiredLocked(sess, nowMono)
 			var pacingLeft time.Duration
 			if pacingEnabled {
 				pacingLeft = sess.pacingStartMono + r.catchupPacingBudget() - nowMono
@@ -1353,10 +1368,6 @@ func (r *Replica) armCatchupWatchdog(sess *primaryCatchupSession) {
 				}
 			}
 			sess.mu.Unlock()
-			if pacingExpired {
-				r.abortCatchupPacingBudget(sess)
-				return
-			}
 			if idle >= limit {
 				if sess.failureRecorded.CompareAndSwap(false, true) {
 					r.recordCatchupFailure(deltaMode, catchupRolePrimary, catchupFailStallTimeout)
@@ -1830,10 +1841,12 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 			sess.lastReplayLSN = req.Offset
 			sess.lastActivityMono = nowMono
 		}
-		pacingExpired := r.catchupPacingExpiredLocked(sess, nowMono)
+		if r.catchupPacingExpiredLocked(sess, nowMono) {
+			r.expireCatchupPacingLocked(sess)
+		}
+		aborted := sess.aborted
 		sess.mu.Unlock()
-		if pacingExpired {
-			r.abortCatchupPacingBudget(sess)
+		if aborted {
 			return CatchupChunkRespMsg{
 				ShardID:   r.shardID,
 				SessionID: req.SessionID,
@@ -1941,13 +1954,9 @@ func (r *Replica) liveSubscriberPressure(subID uint64) (high, active bool) {
 	return (capacity > 0 && queued*2 >= capacity) || (maxBytes > 0 && bytes*2 >= maxBytes), active
 }
 
-// handleCatchupGapCheck answers the gap check at the end of a replay
-// pass.  the gap is the primary head LSN minus the applied LSN of the
-// follower.  EOF tells the follower to close the live stream, and the primary
-// sends it only when the gap is at most CloseAt.  otherwise the primary paces
-// the shard writes at half the measured replay rate after the unpaced budget,
-// or after 3 passes that do not make the gap smaller.  a session that stays
-// paced for the pacing budget is aborted.
+// handleCatchupGapCheck returns EOF when the follower can close the live
+// stream and still read the remaining records from the tail.  if the copy
+// used the pacing budget, replay must close the gap without delaying writes.
 func (r *Replica) handleCatchupGapCheck(sess *primaryCatchupSession, req CatchupChunkReqMsg) CatchupChunkRespMsg {
 	if sess.skipLiveStream {
 		return CatchupChunkRespMsg{
@@ -2024,6 +2033,9 @@ func (r *Replica) handleCatchupGapCheck(sess *primaryCatchupSession, req Catchup
 	}
 
 	if !sess.hasLiveReplayStart {
+		if !sess.deltaMode && r.catchupPacingExpiredLocked(sess, nowMono) {
+			r.expireCatchupPacingLocked(sess)
+		}
 		sess.hasLiveReplayStart = true
 		sess.liveReplayStartMono = nowMono
 		sess.allFilesServed = true
@@ -2092,10 +2104,12 @@ func (r *Replica) handleCatchupGapCheck(sess *primaryCatchupSession, req Catchup
 			}
 		}
 	}
-	pacingExpired := !canClose && r.catchupPacingExpiredLocked(sess, nowMono)
+	if !canClose && r.catchupPacingExpiredLocked(sess, nowMono) {
+		r.expireCatchupPacingLocked(sess)
+	}
+	aborted := sess.aborted
 	sess.mu.Unlock()
-	if pacingExpired {
-		r.abortCatchupPacingBudget(sess)
+	if aborted {
 		return CatchupChunkRespMsg{
 			ShardID:   r.shardID,
 			SessionID: req.SessionID,

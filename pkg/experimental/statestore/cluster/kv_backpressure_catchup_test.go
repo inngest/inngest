@@ -872,12 +872,14 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 	t.Cleanup(func() { _ = coord.Close() })
 	mt := NewMemTransport(clk)
 
+	// the first chunk waits for these writes.  keep them small so the
+	// copy watchdog does not expire before replay starts under -race.
 	const (
 		shardID              uint32 = 1
 		stallTimeout                = 80 * time.Millisecond // replay watchdog limit = 4 * 80ms = 320ms
-		followerOverlayBytes int64  = 2 << 20               // 2 MiB tight overlay forces many drains
+		followerOverlayBytes int64  = 256 << 10
 		liveWriteCount              = 16
-		liveValueBytes              = 512 << 10             // 16 x 512 KiB = 8 MiB
+		liveValueBytes              = 64 << 10
 		perDrainDelay               = 90 * time.Millisecond // at least 4 drains x 90ms exceeds the 320ms watchdog limit
 	)
 
@@ -1040,8 +1042,31 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		recordKVSetOnPrimary(t, ctx, n1.shard, makeKVTestKey("p3", name), val)
 	}
 
-	// enable per-drain latency right before replay begins so multi-drain
-	// replay takes > 4 * CatchupStallTimeout (320ms).
+	// the gap fits in the primary tail.  wait for the last live record or
+	// the follower can close the stream with only one batch to replay.
+	_, lastLSN, _, _ := n1.shard.WALState()
+	n2.replica.catchupRecvMu.Lock()
+	recv := n2.replica.catchupRecv
+	n2.replica.catchupRecvMu.Unlock()
+	if recv == nil {
+		close(releaseChunk)
+		t.Fatal("missing catchup receiver during snapshot copy")
+	}
+	for {
+		recv.mu.Lock()
+		ready, notify := recv.lastLSN >= lastLSN, recv.notifyCh
+		recv.mu.Unlock()
+		if ready {
+			break
+		}
+		select {
+		case <-notify:
+		case <-time.After(stallTimeout):
+			close(releaseChunk)
+			t.Fatal("live writes did not reach the catchup WAL")
+		}
+	}
+
 	slowBackend.delayEnabled.Store(true)
 	replayStart := time.Now()
 	close(releaseChunk)

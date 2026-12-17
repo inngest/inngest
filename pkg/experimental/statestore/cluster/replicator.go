@@ -1059,10 +1059,9 @@ func (r *Replicator) ClearExpandingPacing(followerID string) {
 	r.pacingMu.Unlock()
 }
 
-// expireCatchupPacing clears the retry interval with the session.  the
-// next live session needs a full snapshot even if the follower still
-// offers a valid WAL prefix.
-func (r *Replicator) expireCatchupPacing(sessionID uint64, peerID string) {
+// expireCatchupPacing clears the retry interval.  only an aborted
+// session needs a new snapshot without write delays.
+func (r *Replicator) expireCatchupPacing(sessionID uint64, peerID string, retry bool) {
 	r.pacingMu.Lock()
 	defer r.pacingMu.Unlock()
 	if _, ok := r.pacingSessions[sessionID]; !ok {
@@ -1073,10 +1072,12 @@ func (r *Replicator) expireCatchupPacing(sessionID uint64, peerID string) {
 		delete(r.needCatchupPaced, peerID)
 		delete(r.needCatchupPaceInterval, peerID)
 		delete(r.pacingExpanding, peerID)
-		if r.unpacedSnapshot == nil {
-			r.unpacedSnapshot = make(map[string]bool)
+		if retry {
+			if r.unpacedSnapshot == nil {
+				r.unpacedSnapshot = make(map[string]bool)
+			}
+			r.unpacedSnapshot[peerID] = true
 		}
-		r.unpacedSnapshot[peerID] = true
 	}
 	r.recomputePacingLocked()
 }

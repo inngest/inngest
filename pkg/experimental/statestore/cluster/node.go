@@ -342,7 +342,12 @@ type NodeConfig struct {
 	QueueMaintInterval                    time.Duration
 	ClaimWorkLimit                        int
 
+	// CatchupBandwidthBytesPerSec limits snapshot downloads across both pools.
+	// a nonpositive value leaves downloads unlimited.
 	CatchupBandwidthBytesPerSec int64
+	// CatchupFlushBytesPerSec limits each run snapshot flush on the primary.
+	// a nonpositive value leaves flushes unlimited.
+	CatchupFlushBytesPerSec int64
 	// MaxConcurrentCatchups limits concurrent catchups in each of two pools.
 	// run shards use a separate pool so large snapshots cannot take all
 	// the slots for idem, KV and queue shards.  zero selects the default.
@@ -663,7 +668,8 @@ type mountedShard struct {
 	fencedTracked          bool
 	fencedRetry            bool
 	fencedRetryLSN         uint64
-	fenceTimerGen          uint64
+	fenceTimerGen          uint64 // a new fence or replay progress changes it
+	fenceGen               uint64 // only a new fence changes it
 	fencedSinceMono        time.Duration
 	fencedSafeLSN          uint64
 	fencedAppliedLSN       uint64
@@ -2321,7 +2327,10 @@ type fencedShardAssessment struct {
 	triggered           bool
 	triggerReason       string
 	fencedDur           time.Duration
+	fenceGen            uint64
 	fenceTimerGen       uint64
+	safeLSN             uint64
+	byteCap             int64
 	shardRow            ShardRow
 }
 
@@ -2340,6 +2349,9 @@ func (n *Node) resetFencedTracking(ms *mountedShard) {
 // a new fence can start at the same LSN.  an old timeout must not
 // cancel its catchup, even if both timers started on the same clock tick.
 func (ms *mountedShard) startFenceTimerLocked(nowMono time.Duration) {
+	if !ms.fencedTracked {
+		ms.fenceGen++
+	}
 	ms.fenceTimerGen++
 	ms.fencedTracked = true
 	ms.fencedSinceMono = nowMono
@@ -2432,7 +2444,7 @@ func (n *Node) assessFencedShard(
 		ms.fencedAppliedLSN = applied
 	}
 	fencedDur := nowMono - ms.fencedSinceMono
-	timerGen := ms.fenceTimerGen
+	fenceGen, timerGen := ms.fenceGen, ms.fenceTimerGen
 	ms.catchupMu.Unlock()
 
 	inProtectedSet := slices.Contains(sr.InSync, n.cfg.NodeID) ||
@@ -2459,35 +2471,89 @@ func (n *Node) assessFencedShard(
 		triggered:           triggered,
 		triggerReason:       triggerReason,
 		fencedDur:           fencedDur,
+		fenceGen:            fenceGen,
 		fenceTimerGen:       timerGen,
+		safeLSN:             safeLSN,
+		byteCap:             byteCap,
 		shardRow:            sr,
 	}
 }
 
-// a failed replay can raise the applied LSN without restarting the timer.
-// check for progress past the latest failure (or first-attempt progress)
-// while holding catchupMu.
-func (n *Node) fenceTimeoutCurrentLocked(ms *mountedShard, gen uint64) bool {
-	if !ms.fencedTracked || ms.fenceTimerGen != gen || ms.replica.storeNeedsCatchup() {
+// a retry can install a snapshot while reclaim waits for reconcileMu.
+// check the install state under catchupMu before canceling the copy.
+func (n *Node) fenceTriggerCurrentLocked(ms *mountedShard, st fencedShardAssessment) bool {
+	if !ms.fencedTracked || ms.fenceGen != st.fenceGen {
 		return false
 	}
 	store := ms.mountedStore()
 	if store == nil || !store.IsFenced() {
 		return false
 	}
-	if ms.fencedRetry {
-		return store.AppliedLSN() <= ms.fencedRetryLSN
-	}
-	if store.AppliedLSN() > ms.fencedAppliedLSN {
+	safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+	if !registered {
 		return false
 	}
-	if n.walCoord != nil {
-		safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
-		if !registered || safeLSN > ms.fencedSafeLSN {
-			return false
+	if rt := ms.replica.storeRuntime(); rt != nil && (rt.Wiping() || rt.Installing()) {
+		return false
+	}
+	if ms.replica.storeNeedsCatchup() {
+		return false
+	}
+	if st.triggerReason == "bytes" {
+		// replay can apply records without releasing the WAL, and a report
+		// then restarts the timer.  if either stops the escalation, the
+		// pinned segments can fill the disk.
+		return safeLSN == st.safeLSN
+	}
+	if ms.fenceTimerGen != st.fenceTimerGen {
+		return false
+	}
+	applied := store.AppliedLSN()
+	// a failed replay can raise the applied LSN without restarting the timer.
+	if ms.fencedRetry {
+		return applied <= ms.fencedRetryLSN
+	}
+	return applied <= ms.fencedAppliedLSN && safeLSN <= ms.fencedSafeLSN
+}
+
+func (n *Node) fencedEscalationTarget(ms *mountedShard, st fencedShardAssessment) (ShardRow, stuckFencedEscalatableStore) {
+	n.mu.RLock()
+	mounted := !n.closed && n.replicas[ms.shardID] == ms
+	n.mu.RUnlock()
+	if !mounted {
+		n.resetFencedTracking(ms)
+		return ShardRow{}, nil
+	}
+	tbl := n.currentTable()
+	sr, ok := tbl.Shard(ms.shardID)
+	mode := ms.replica.Mode()
+	if !ok || sr.Primary == "" || sr.Primary == n.cfg.NodeID ||
+		!slices.Contains(sr.Replicas, n.cfg.NodeID) ||
+		slices.Contains(sr.InSync, n.cfg.NodeID) ||
+		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
+		slices.Contains(sr.Expanding, n.cfg.NodeID) ||
+		mode == ModePrimary || mode == ModeStopped ||
+		ms.replica.IsPromoting() || ms.replica.HasPlannedTransfer(0) {
+		n.resetFencedTracking(ms)
+		return ShardRow{}, nil
+	}
+	if sr.Primary != st.shardRow.Primary || sr.Term != st.shardRow.Term || sr.PrimaryBootID != st.shardRow.PrimaryBootID {
+		return ShardRow{}, nil
+	}
+	// a silent primary can leave this follower as the only election candidate.
+	// a full WAL disk stops all shards, so the byte limit still applies.
+	if st.triggerReason == "bytes" {
+		if !n.isShardPinningWALAbove(ms.shardID, st.safeLSN, st.byteCap) {
+			return ShardRow{}, nil
+		}
+	} else {
+		maxAge := max(tbl.LeaseTTL(), 2*defaultIdleHeartbeatInterval)
+		if !ms.replica.heardFromPrimary(sr.Term, n.clock.MonoNow(), maxAge) {
+			return ShardRow{}, nil
 		}
 	}
-	return true
+	esc, _ := ms.mountedStore().(stuckFencedEscalatableStore)
+	return sr, esc
 }
 
 func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessment) bool {
@@ -2499,35 +2565,17 @@ func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessme
 	return n.escalateStuckFencedShardLocked(ms, st)
 }
 
-// escalateStuckFencedShardLocked cancels the catchup on ms, checks the
-// exclusions again against the latest table and replica state, and marks the
-// store as needing catchup on disk.  the caller locks n.reconcileMu and does
-// not lock n.mu or ms.catchupMu.
+// escalateStuckFencedShardLocked checks the fence before canceling catchup
+// and again before it releases the WAL.  the caller holds reconcileMu.
 func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAssessment) bool {
 	if !st.eligibleForEscalate || !st.triggered {
 		return false
 	}
-	n.mu.RLock()
-	stillMounted := !n.closed && n.replicas[ms.shardID] == ms
-	n.mu.RUnlock()
-	if !stillMounted {
-		n.resetFencedTracking(ms)
+	if _, esc := n.fencedEscalationTarget(ms, st); esc == nil {
 		return false
 	}
-	// on the time trigger, a follower that has not heard from the primary for a
-	// lease TTL, or for two idle heartbeat intervals when that is longer, keeps
-	// its WAL records.  if the primary failed, the controller can elect only a
-	// replica that does not need catchup.  the byte trigger escalates without
-	// this check, because a full WAL disk stops every shard on the node.
-	maxAge := max(n.tablePtr.Load().LeaseTTL(), 2*defaultIdleHeartbeatInterval)
-	if st.triggerReason != "bytes" && !ms.replica.heardFromPrimary(st.shardRow.Term, n.clock.MonoNow(), maxAge) {
-		return false
-	}
-
-	// a retry can install a snapshot or apply records while reclaim waits
-	// for reconcileMu.  the old timeout cannot cancel that progress.
 	ms.catchupMu.Lock()
-	if st.triggerReason == "time" && !n.fenceTimeoutCurrentLocked(ms, st.fenceTimerGen) {
+	if !n.fenceTriggerCurrentLocked(ms, st) {
 		ms.catchupMu.Unlock()
 		return false
 	}
@@ -2553,15 +2601,7 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 		if !mounted {
 			return
 		}
-		tbl := n.tablePtr.Load()
-		if n.coord != nil {
-			if coordTbl := n.coord.Table(); coordTbl != nil && (tbl == nil || coordTbl.Version > tbl.Version) {
-				tbl = coordTbl
-			}
-		}
-		if tbl == nil {
-			return
-		}
+		tbl := n.currentTable()
 		sr, ok := tbl.Shard(ms.shardID)
 		if !ok || sr.Primary == "" || sr.Primary == n.cfg.NodeID || !slices.Contains(sr.Replicas, n.cfg.NodeID) {
 			return
@@ -2580,62 +2620,14 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 	}()
 
 	// a pending apply can finish or a new fence can start during the wait.
-	if st.triggerReason == "time" {
-		ms.catchupMu.Lock()
-		current := n.fenceTimeoutCurrentLocked(ms, st.fenceTimerGen)
-		ms.catchupMu.Unlock()
-		if !current {
-			return false
-		}
-	}
-
-	// Re-verify live mounted state, latest routing table (including any fresher
-	// coordinator table), and replica mode under reconcileMu to eliminate
-	// TOCTOU races against concurrent promotion, InSync expansion, or unfence.
-	n.mu.RLock()
-	stillMounted = !n.closed && n.replicas[ms.shardID] == ms
-	n.mu.RUnlock()
-	if !stillMounted {
-		n.resetFencedTracking(ms)
+	sr, esc := n.fencedEscalationTarget(ms, st)
+	if esc == nil {
 		return false
 	}
-	tbl := n.tablePtr.Load()
-	if n.coord != nil {
-		if coordTbl := n.coord.Table(); coordTbl != nil && (tbl == nil || coordTbl.Version > tbl.Version) {
-			tbl = coordTbl
-		}
-	}
-	if tbl == nil {
-		n.resetFencedTracking(ms)
-		return false
-	}
-	sr, ok := tbl.Shard(ms.shardID)
-	if !ok {
-		n.resetFencedTracking(ms)
-		return false
-	}
-	store := ms.mountedStore()
-	if store == nil ||
-		sr.Primary == "" ||
-		sr.Primary == n.cfg.NodeID ||
-		ms.replica.Mode() == ModePrimary ||
-		ms.replica.IsPromoting() ||
-		ms.replica.HasPlannedTransfer(0) ||
-		ms.replica.storeNeedsCatchup() ||
-		!store.IsFenced() ||
-		slices.Contains(sr.InSync, n.cfg.NodeID) ||
-		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
-		slices.Contains(sr.Expanding, n.cfg.NodeID) {
-		n.resetFencedTracking(ms)
-		return false
-	}
-
-	esc, ok := store.(stuckFencedEscalatableStore)
-	if !ok {
-		return false
-	}
-	if esc.NeedsCatchup() {
-		n.resetFencedTracking(ms)
+	ms.catchupMu.Lock()
+	current := n.fenceTriggerCurrentLocked(ms, st)
+	ms.catchupMu.Unlock()
+	if !current {
 		return false
 	}
 	escalated, err := esc.EscalateStuckFenced()
@@ -3994,7 +3986,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		AckTimeout:                   n.cfg.AckTimeout,
 		SlowFollowerThresholdUS:      n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:         n.cfg.SlowFollowerDuration,
-		CatchupFlushBytesPerSec:      n.cfg.CatchupBandwidthBytesPerSec,
+		CatchupFlushBytesPerSec:      n.cfg.CatchupFlushBytesPerSec,
 		CatchupLimiter:               n.catchupLimiter,
 		CatchupSem:                   n.nonRunCatchupSem,
 		CatchupFSFactory: func() (sys.FileStore, error) {

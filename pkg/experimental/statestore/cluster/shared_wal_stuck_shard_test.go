@@ -1222,6 +1222,140 @@ func TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault(t *testing.T) {
 	}
 }
 
+func TestNodeStuckFenceRechecksByteTrigger(t *testing.T) {
+	for _, event := range []string{"install", "unregistered", "checkpoint", "refenced", "expanding", "new_term", "checkpoint_after_cancel", "still_pinned"} {
+		t.Run(event, func(t *testing.T) {
+			n := newStuckWALNode(t, 5959)
+			sid := n.runs[0]
+			require.NoError(t, n.writeShard(sid, false))
+			require.NoError(t, n.wal().SealActiveSegment())
+			tbl := n.tableFor(sid)
+			require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+			ms := n.mounted(sid)
+			_, _, _, err := ms.mountedStore().Fence()
+			require.NoError(t, err)
+			ms.recordCatchupFailure()
+			st := n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 1, 0)
+			require.Equal(t, "bytes", st.triggerReason)
+			require.True(t, st.eligibleForEscalate)
+
+			ctx, cancel := context.WithCancel(n.ctx)
+			defer cancel()
+			ms.catchupMu.Lock()
+			ms.catchupCancel = cancel
+			ms.catchupMu.Unlock()
+			coord := n.node.WALCoordinator()
+			switch event {
+			case "install":
+				// before the marker write, the old floor still pins the WAL
+				// and the store has not yet set NeedsCatchup.
+				checked := false
+				sim.SetPointHook(func(point string) {
+					if point == "shard.install.before_marker" {
+						checked = true
+						require.False(t, ms.snap.NeedsCatchup())
+						require.False(t, n.node.escalateStuckFencedShard(ms, st))
+						require.NoError(t, ctx.Err())
+					}
+				})
+				defer sim.SetPointHook(nil)
+				require.NoError(t, ms.snap.WipeForInstall())
+				defer ms.snap.AbortSnapshotInstall()
+				require.True(t, checked)
+				require.True(t, ms.replica.storeRuntime().Installing())
+			case "unregistered":
+				coord.UnregisterShard(sid)
+			case "checkpoint":
+				coord.ResetShardCheckpoint(sid, st.safeLSN+1)
+			case "refenced":
+				n.node.resetFencedTracking(ms)
+				ms.recordCatchupFailure()
+			case "expanding", "new_term":
+				next := tbl.Clone()
+				next.Version++
+				sr := next.Shards[sid]
+				if event == "expanding" {
+					sr.Expanding = []string{n.node.cfg.NodeID}
+				} else {
+					sr.Term++
+				}
+				next.Shards[sid] = sr
+				n.node.advanceTable(next, false)
+			case "checkpoint_after_cancel":
+				ms.catchupWG.Add(1)
+				go func() {
+					defer ms.catchupWG.Done()
+					<-ctx.Done()
+					coord.ResetShardCheckpoint(sid, st.safeLSN+1)
+				}()
+			}
+
+			escalated := n.node.escalateStuckFencedShard(ms, st)
+			require.Equal(t, event == "still_pinned", escalated)
+			if event == "still_pinned" || event == "checkpoint_after_cancel" {
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+			} else {
+				require.NoError(t, ctx.Err())
+			}
+			if event != "install" {
+				require.Equal(t, escalated, n.wal().IsShardForgotten(sid))
+				require.Equal(t, escalated, ms.snap.NeedsCatchup())
+			}
+		})
+	}
+}
+
+// a replay batch that finishes after the cancel raises the applied LSN and
+// leaves the WAL floor unchanged.  the byte trigger must still release the WAL.
+func TestNodeStuckFenceByteTriggerDuringReplay(t *testing.T) {
+	n := newStuckWALNode(t, 5962)
+	src := newStuckWALNode(t, 5963)
+	sid := n.queues[0]
+	tbl := n.tableFor(sid)
+	require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+	ms := n.mounted(sid)
+	store := ms.mountedStore()
+	n.installFrom(src, sid, func() {})
+	require.NoError(t, n.wal().SealActiveSegment())
+	require.NoError(t, src.writeShard(sid, false))
+	st := n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 1, 0)
+	require.Equal(t, "bytes", st.triggerReason)
+	require.True(t, st.eligibleForEscalate)
+
+	ctx, cancel := context.WithCancel(n.ctx)
+	defer cancel()
+	before := store.AppliedLSN()
+	var after, floor uint64
+	replayed := make(chan error, 1)
+	ms.catchupMu.Lock()
+	ms.catchupCancel = cancel
+	ms.catchupWG.Add(1)
+	ms.catchupMu.Unlock()
+	go func() {
+		defer ms.catchupWG.Done()
+		<-ctx.Done()
+		err := src.wal().ReplayShardRange(sid, before+1, 0, func(rec wal.Record) error {
+			return ms.replica.applyCatchupBatchWithDrain(n.ctx, []wal.Record{rec}, rec.LSN, nil)
+		})
+		if err == nil {
+			_, durable, _, _ := store.WALState()
+			err = ms.replica.drainCatchupOverlay(n.ctx, durable)
+		}
+		after = store.AppliedLSN()
+		floor, _ = n.node.WALCoordinator().EffectiveSafeLSN(sid)
+		replayed <- err
+	}()
+
+	escalated := n.node.escalateStuckFencedShard(ms, st)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NoError(t, <-replayed)
+	require.Greater(t, after, before)
+	require.Equal(t, st.safeLSN, floor)
+	require.True(t, escalated)
+	require.True(t, n.wal().IsShardForgotten(sid))
+	require.True(t, ms.snap.NeedsCatchup())
+}
+
 func TestQueueCatchupRetryLSNHistories(t *testing.T) {
 	n := newStuckWALNode(t, 5958)
 	sid := n.queues[0]
@@ -2965,13 +3099,29 @@ func TestNodeStuckFenceDefaults(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dirNode.Close() })
-	freeBefore, _ := diskSpaceForPath(walDir)
-	got := dirNode.stuckFenceByteCap()
-	freeAfter, _ := diskSpaceForPath(walDir)
-	lo := min(max(int64(min(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
-	hi := min(max(int64(max(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
-	require.GreaterOrEqual(t, got, lo, "byte trigger must clamp 10%% of the WAL disk free space to [2 GiB, 16 GiB]")
-	require.LessOrEqual(t, got, hi, "byte trigger must clamp 10%% of the WAL disk free space to [2 GiB, 16 GiB]")
+	for _, tc := range []struct {
+		free uint64
+		want int64
+	}{
+		{
+			free: 1 << 30,
+			want: DefaultStuckFenceEscalateMinBytes,
+		},
+		{
+			free: 100 << 30,
+			want: 10 << 30,
+		},
+		{
+			free: 1 << 40,
+			want: DefaultStuckFenceEscalateMaxBytes,
+		},
+	} {
+		dirNode.diskSpaceProbe = func(dir string) (uint64, uint64) {
+			require.Equal(t, walDir, dir)
+			return tc.free, 2 << 40
+		}
+		require.Equal(t, tc.want, dirNode.stuckFenceByteCap(), "byte trigger must clamp 10%% of %d free bytes", tc.free)
+	}
 }
 
 // TestNodeSharedWALInSyncByteTriggerWaitsForMinFence checks that a fenced

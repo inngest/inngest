@@ -64,6 +64,7 @@ func TestClusterFXConfigValidateAndDefaults(t *testing.T) {
 		require.Equal(t, int64(-1), unlimDef.Tuning.QueueArenaMaxBytes)
 		require.Equal(t, int64(-1), unlimDef.Admission.WALMaxPendingBytes)
 		require.Equal(t, int64(-1), unlimDef.Tuning.CatchupBandwidthBytesPerSec)
+		require.Equal(t, DefaultCatchupFlushBytesPerSec, unlimDef.Tuning.CatchupFlushBytesPerSec)
 	})
 
 	t.Run("rejects_undersized_idem_pebble_cache", func(t *testing.T) {

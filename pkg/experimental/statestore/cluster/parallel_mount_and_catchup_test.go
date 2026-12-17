@@ -540,6 +540,9 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		RunArenaBytes:         4 << 20,
 		RunMaintInterval:      -1,
 		MaxConcurrentCatchups: maxCatchups,
+
+		CatchupBandwidthBytesPerSec: 96 << 20,
+		CatchupFlushBytesPerSec:     48 << 20,
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, n2.Close()) }()
@@ -551,8 +554,12 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	require.False(t, closed)
 	require.Empty(t, mountErrs)
 	require.Len(t, mounted, len(assigned))
+	require.Equal(t, int64(96<<20), n2.catchupLimiter.Rate())
 	for _, sr := range assigned {
-		require.NoError(t, mounted[sr.ShardID].replica.ApplyTable(ctx, tbl))
+		rep := mounted[sr.ShardID].replica
+		require.Same(t, n2.catchupLimiter, rep.cfg.CatchupLimiter)
+		require.Equal(t, int64(48<<20), rep.cfg.CatchupFlushBytesPerSec)
+		require.NoError(t, rep.ApplyTable(ctx, tbl))
 	}
 
 	// simultaneous full-snapshot catchup across all 8 shards with
