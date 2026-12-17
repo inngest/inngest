@@ -198,10 +198,21 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 	}
 
 	// 4. GET /debug/shards
+	wc := s.Node().WALCoordinator()
+	require.NoError(t, wc.WAL().SealActiveSegment())
+	_, err = wc.Reclaim(0)
+	require.NoError(t, err)
+	blocker := wc.WAL().ReclaimBlockedBy()
+	require.Equal(t, "floor", blocker.Reason)
 	code, shardsResp := fetchDebugJSON[DebugShardsResponse](t, baseURL, "/debug/shards")
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, "debug-node-1", shardsResp.NodeID)
 	require.Equal(t, tbl.Version, shardsResp.TableVersion)
+	require.Equal(t, blocker, shardsResp.ReclaimBlockedBy)
+	for _, sd := range shardsResp.Shards {
+		safe, _ := wc.EffectiveSafeLSN(sd.ShardID)
+		require.Equal(t, safe, sd.WALCoordSafeLSN)
+	}
 	require.Len(t, shardsResp.Shards, 5)
 	for i := 1; i < len(shardsResp.Shards); i++ {
 		require.Less(t, shardsResp.Shards[i-1].ShardID, shardsResp.Shards[i].ShardID)

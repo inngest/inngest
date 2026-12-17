@@ -5052,6 +5052,24 @@ func (w *WAL) SetCheckpoint(shardID uint32, lsn uint64) error {
 	return w.WriteCheckpoints(map[uint32]uint64{shardID: lsn})
 }
 
+// reclaimSpanMax excludes records that a later reset or truncate removed.
+// a zero LSN still needs a floor unless a later truncate removed the span.
+func reclaimSpanMax(segID uint64, sp *ShardSpan, resets map[uint32]shardResetLoc, truncates map[uint32][]shardTruncateRule) (uint64, bool) {
+	if reset, ok := resets[sp.ShardID]; ok && segID < reset.segID {
+		return 0, false
+	}
+	limit := sp.MaxLSN
+	for _, rule := range truncates[sp.ShardID] {
+		if rule.segID > segID {
+			limit = min(limit, rule.targetLSN)
+			if limit == 0 {
+				return 0, false
+			}
+		}
+	}
+	return limit, true
+}
+
 func segCanReclaim(
 	seg *segmentMeta,
 	minCheckpointLSN func(shardID uint32) uint64,
@@ -5078,24 +5096,8 @@ func segCanReclaim(
 				continue
 			}
 		}
-		if rp, ok := resetPos[sp.ShardID]; ok && seg.id < rp.segID {
-			// Every record for sp.ShardID in this segment precedes a newer
-			// durable RecShardReset and is never replayed.
-			continue
-		}
-		effMax := sp.MaxLSN
-		hasTruncAfter := false
-		for _, r := range truncates[sp.ShardID] {
-			if r.segID > seg.id {
-				hasTruncAfter = true
-				if r.targetLSN < effMax {
-					effMax = r.targetLSN
-				}
-			}
-		}
-		if hasTruncAfter && effMax == 0 {
-			// A newer segment truncated this shard back to LSN 0, so no record
-			// for sp.ShardID in this segment remains visible.
+		effMax, visible := reclaimSpanMax(seg.id, sp, resetPos, truncates)
+		if !visible {
 			continue
 		}
 		if safe := minCheckpointLSN(sp.ShardID); effMax >= safe {
@@ -5438,6 +5440,28 @@ func (w *WAL) HaltErr() error {
 	return w.haltErr
 }
 
+// ReclaimLimits returns the last LSN per shard that still holds a sealed
+// segment.  use these limits only to schedule checkpoints.  reclaim checks
+// the records and pins again before removing the file.
+func (w *WAL) ReclaimLimits(segID uint64) map[uint32]uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for _, seg := range w.segments {
+		if seg.id != segID || !seg.sealed {
+			continue
+		}
+		limits := make(map[uint32]uint64, len(seg.sortedSpans))
+		for i := range seg.sortedSpans {
+			sp := &seg.sortedSpans[i]
+			if limit, ok := reclaimSpanMax(segID, sp, w.shardResetPos, w.shardTruncates); ok {
+				limits[sp.ShardID] = limit
+			}
+		}
+		return limits
+	}
+	return nil
+}
+
 // SegmentSpans returns a copy of the ShardSpan index for segment segID.
 func (w *WAL) SegmentSpans(segID uint64) ([]ShardSpan, bool) {
 	w.mu.RLock()
@@ -5620,6 +5644,13 @@ func estimateSealedShardBytes(spans []ShardSpan, totalRecords uint32, dataBytes 
 		out[maxSID] += rem
 	}
 	return out
+}
+
+// ReclaimBlockedBy returns the last blocker without scanning the segment list.
+func (w *WAL) ReclaimBlockedBy() ReclaimBlocker {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.reclaimBlockedBy
 }
 
 // Stats returns a point-in-time snapshot of WAL metrics.

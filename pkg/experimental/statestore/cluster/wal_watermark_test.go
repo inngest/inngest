@@ -3,14 +3,15 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -329,49 +330,307 @@ func TestNodeCatchupUnpinWakesWALReclaim(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "OnCatchupUnpin must wake walReclaimLoop immediately to reclaim unpinned segments")
 }
 
-// TestNodeFastWALReclaimDoesNotFlushUnrelatedKVShards verifies that
-// reclaimSharedWALFast unlinks WAL segments and kicks Run blockers without
-// invoking ReclaimWALContext (Pebble/cold flush) on unrelated dirty KV shards.
 func TestNodeFastWALReclaimDoesNotFlushUnrelatedKVShards(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Date(2026, 12, 16, 16, 55, 0, 0, time.UTC))
-	walFS := sim.NewSimFS(sim.NewRand(8220))
-
-	node, client, _, _, runSID, _, kvSID, _ := newFourEngineNode(
-		t, ctx, clk, walFS, 0, 0, 0, 0, 500*time.Millisecond,
-	)
-
-	// Write a KV record so the KV shard is dirty and has uncheckpointed state.
-	kvShard := node.KVShard(kvSID)
-	require.NotNil(t, kvShard)
-	kvKey, err := kvstore.NewKey([32]byte{1}, kvstore.KindValue, "fast-reclaim", "k1")
+	n, _, kvID, _ := newQueueWALBlocker(t)
+	rt := n.KVShard(kvID).Runtime()
+	before := rt.CheckpointLSN()
+	require.Greater(t, rt.AppliedLSN(), before)
+	count, err := n.reclaimSharedWALFast()
 	require.NoError(t, err)
-	_, err = client.KVSet(ctx, kvstore.SetReq{
-		Key:   kvKey,
-		Value: []byte("val"),
-		TTL:   time.Hour,
-	})
-	require.NoError(t, err)
-	kvCkptBefore := kvShard.Runtime().CheckpointLSN()
+	require.Equal(t, 1, count)
+	require.Equal(t, kvID, n.walCoord.WAL().ReclaimBlockedBy().ShardID)
+	require.Equal(t, before, rt.CheckpointLSN())
+}
 
-	// Write hot Run records and seal WAL so WAL exceeds fast reclaim threshold.
-	eng := node.Engine(runSID)
-	require.NotNil(t, eng)
-	blob := bytes.Repeat([]byte("r"), 4096)
-	for i := 0; i < 40; i++ {
-		id := ulid.MustNew(uint64(clk.Now().UnixMilli())+uint64(i), bytes.NewReader([]byte(fmt.Sprintf("kvno-%011d", i))))
-		_, err := eng.CreateRecord(ctx, record.CreateRecordReq{
-			ID:     id,
-			Meta:   record.RecordMeta{ID: id, Body: []byte(`{"r":1}`)},
-			Events: [][]byte{blob},
-		})
+func newQueueWALBlocker(t *testing.T) (*Node, uint32, uint32, uint32) {
+	t.Helper()
+	h := newStuckWALNode(t, 8221)
+	n, w := h.node, h.wal()
+	n.cfg.WALKeepReplayBytes = 0
+	queueID, kvID, idemID := h.queues[0], h.kvs[0], h.idems[0]
+	// put the term barriers in their own segment so each subsequent
+	// segment depends on exactly one shard.
+	require.NoError(t, w.SealActiveSegment())
+	_, err := n.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.NoError(t, h.writeQueue(queueID))
+	require.NoError(t, w.SealActiveSegment())
+	require.NoError(t, h.writeKV(kvID))
+	require.NoError(t, w.SealActiveSegment())
+	require.NoError(t, h.writeClaim(idemID))
+	require.NoError(t, w.SealActiveSegment())
+	h.applyKV(0)
+	_, err = n.walCoord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, queueID, w.ReclaimBlockedBy().ShardID)
+	return n, queueID, kvID, idemID
+}
+
+func TestNodeFastWALReclaimFollowsFloorAcrossStores(t *testing.T) {
+	n, queueID, kvID, idemID := newQueueWALBlocker(t)
+	w := n.walCoord.WAL()
+	for _, id := range []uint32{queueID, kvID, idemID} {
+		b := w.ReclaimBlockedBy()
+		require.Equal(t, "floor", b.Reason)
+		require.Equal(t, id, b.ShardID)
+		sd, ok := n.ShardDebug(id)
+		require.True(t, ok)
+		require.Equal(t, b.SafeLSN, sd.WALCoordSafeLSN)
+		count, err := n.reclaimSharedWALFast()
 		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.Greater(t, w.Checkpoint(id), b.MaxLSN)
 	}
-	require.NoError(t, node.WALCoordinator().WAL().SealActiveSegment())
+	require.Empty(t, w.ReclaimBlockedBy())
+}
 
-	// reclaimSharedWALFast must NOT flush the unrelated dirty KV shard.
-	_, err = node.reclaimSharedWALFast()
+func TestNodeFastWALReclaimMixedSegmentWithPin(t *testing.T) {
+	h := newStuckWALNode(t, 8222)
+	n, w := h.node, h.wal()
+	n.cfg.WALKeepReplayBytes = 0
+	kvID, queueID := h.kvs[0], h.queues[0]
+	require.NoError(t, w.SealActiveSegment())
+	_, err := n.ReclaimSharedWAL()
 	require.NoError(t, err)
-	require.Equal(t, kvCkptBefore, kvShard.Runtime().CheckpointLSN(),
-		"reclaimSharedWALFast must not flush unrelated KV shards")
+	require.NoError(t, h.writeKV(kvID))
+	require.NoError(t, h.writeQueue(queueID))
+	h.applyKV(0)
+	require.NoError(t, w.SealActiveSegment())
+	_, err = n.walCoord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, kvID, w.ReclaimBlockedBy().ShardID)
+	n.fastReclaimResetBackoff.Store(false)
+	count, err := n.reclaimSharedWALFast()
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.True(t, n.fastReclaimResetBackoff.Load())
+	b := w.ReclaimBlockedBy()
+	require.Equal(t, queueID, b.ShardID)
+
+	rt := n.QueueShard(queueID).Runtime()
+	before := rt.CheckpointLSN()
+	unpin := rt.PinWAL(b.MaxLSN)
+	defer unpin()
+	count, err = n.reclaimSharedWALFast()
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Equal(t, before, rt.CheckpointLSN())
+	unpin()
+	n.onCatchupUnpin(queueID)
+	count, err = n.reclaimSharedWALFast()
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+}
+
+type observedReclaimStore struct {
+	shardStore
+	check func()
+}
+
+func (s observedReclaimStore) ReclaimWALContext(ctx context.Context) error {
+	s.check()
+	return s.shardStore.(contextReclaimableStore).ReclaimWALContext(ctx)
+}
+
+func TestNodeReclaimSharedWALReleasesBlockerBeforeNextCheckpoint(t *testing.T) {
+	t.Run("full", func(t *testing.T) { checkWALBlockerFirst(t, false) })
+	t.Run("fast", func(t *testing.T) { checkWALBlockerFirst(t, true) })
+}
+
+func checkWALBlockerFirst(t *testing.T, fast bool) {
+	t.Helper()
+	n, queueID, kvID, _ := newQueueWALBlocker(t)
+	w := n.walCoord.WAL()
+	require.Less(t, kvID, queueID)
+	kv := n.KVShard(kvID)
+	before := w.Stats().ReclaimedSegments
+	// the dirty set returns KV first.  at its checkpoint the queue segment
+	// must already be gone, even if the KV flush never finishes.
+	observed := observedReclaimStore{shardStore: kv, check: func() {
+		require.Equal(t, before+1, w.Stats().ReclaimedSegments)
+		require.Equal(t, kvID, w.ReclaimBlockedBy().ShardID)
+	}}
+	pass := &Node{
+		clock: n.clock, walCoord: n.walCoord, dirtyTrackingEnabled: true,
+		replicas: map[uint32]*mountedShard{
+			kvID:    {shardID: kvID, kv: kv, store: observed},
+			queueID: {shardID: queueID, queue: n.QueueShard(queueID)},
+		},
+	}
+	var count int
+	var err error
+	if fast {
+		pass.replicasSnap.Store(&pass.replicas)
+		pass.walUnpinnedShards.MarkDirty(kvID)
+		count, err = pass.reclaimSharedWALFast()
+	} else {
+		pass.reclaimDirty.MarkDirty(kvID)
+		pass.reclaimDirty.MarkDirty(queueID)
+		count, err = pass.ReclaimSharedWAL()
+	}
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+}
+
+func TestNodeReclaimSharedWALFollowsMixedSegmentBlockers(t *testing.T) {
+	h := newStuckWALNode(t, 8222)
+	n, w := h.node, h.wal()
+	n.cfg.WALKeepReplayBytes = 0
+	kvID, queueID, otherID := h.kvs[0], h.queues[0], h.kvs[1]
+	require.Less(t, kvID, otherID)
+	require.Less(t, otherID, queueID)
+	require.NoError(t, w.SealActiveSegment())
+	_, err := n.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.NoError(t, h.writeKV(kvID))
+	require.NoError(t, h.writeQueue(queueID))
+	h.applyKV(0)
+	require.NoError(t, w.SealActiveSegment())
+	require.NoError(t, h.writeKV(otherID))
+	h.applyKV(0)
+	_, err = n.walCoord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, kvID, w.ReclaimBlockedBy().ShardID)
+	base := w.Stats().ReclaimedSegments
+	before := w.Checkpoint(kvID)
+	queue := n.QueueShard(queueID)
+	other := n.KVShard(otherID)
+	checkBatch := observedReclaimStore{shardStore: queue, check: func() {
+		safe, ok := n.walCoord.EffectiveSafeLSN(kvID)
+		require.True(t, ok)
+		require.Greater(t, safe, w.ReclaimBlockedBy().MaxLSN)
+		require.Equal(t, before, w.Checkpoint(kvID))
+	}}
+	checkUnlink := observedReclaimStore{shardStore: other, check: func() {
+		require.Greater(t, w.Stats().ReclaimedSegments, base)
+	}}
+	pass := &Node{
+		clock: n.clock, walCoord: n.walCoord, dirtyTrackingEnabled: true,
+		replicas: map[uint32]*mountedShard{
+			kvID:    {shardID: kvID, kv: n.KVShard(kvID)},
+			otherID: {shardID: otherID, kv: other, store: checkUnlink},
+			queueID: {shardID: queueID, queue: queue, store: checkBatch},
+		},
+	}
+	for _, id := range []uint32{kvID, otherID, queueID} {
+		pass.reclaimDirty.MarkDirty(id)
+	}
+	_, err = pass.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), pass.reclaimVisitedShards.Load())
+}
+
+type waitingReclaimStore struct {
+	shardStore
+	entered chan struct{}
+}
+
+func (s waitingReclaimStore) ReclaimWALContext(ctx context.Context) error {
+	close(s.entered)
+	return s.shardStore.(contextReclaimableStore).ReclaimWALContext(ctx)
+}
+
+func TestNodeFastWALReclaimTimeoutWaitingForSnapshot(t *testing.T) {
+	n, id, _, _ := newQueueWALBlocker(t)
+	q := n.QueueShard(id)
+	entered := make(chan struct{})
+	pass := &Node{clock: n.clock, walCoord: n.walCoord}
+	mounts := map[uint32]*mountedShard{id: {shardID: id, queue: q, store: waitingReclaimStore{q, entered}}}
+	pass.replicasSnap.Store(&mounts)
+	done := make(chan error, 1)
+	require.NoError(t, q.Runtime().WithReclaim(func() error {
+		go func() { _, err := pass.reclaimSharedWALFast(); done <- err }()
+		<-entered
+		n.clock.(*sim.SimClock).Advance(defaultShardReclaimTimeout)
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-time.After(3 * time.Second):
+			t.Fatal("reclaim kept waiting for the snapshot after its deadline")
+		}
+		return nil
+	}))
+	require.Equal(t, []uint32{id}, pass.reclaimDirty.TakeDirty(nil))
+	require.Equal(t, id, n.walCoord.WAL().ReclaimBlockedBy().ShardID)
+}
+
+type checkpointOnlyStore struct {
+	shardStore
+	coord *wal.NodeWALCoordinator
+	id    uint32
+}
+
+func (s checkpointOnlyStore) ReclaimWALContext(context.Context) error {
+	s.coord.UpdateCheckpoint(s.id, 2)
+	return nil
+}
+
+func newWALCheckpointPass(t *testing.T, shards uint32, separate bool) (*Node, *sim.SimFS) {
+	t.Helper()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	fs := sim.NewSimFS(sim.NewRand(42))
+	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	t.Cleanup(func() { _ = coord.Close() })
+	n := &Node{clock: clk, walCoord: coord, replicas: make(map[uint32]*mountedShard)}
+	for id := uint32(1); id <= shards; id++ {
+		coord.RegisterShard(id)
+		_, err := w.Append(wal.Record{ShardID: id, Type: wal.RecKVOp, Term: 1})
+		require.NoError(t, err)
+		if separate || id == shards {
+			require.NoError(t, w.SealActiveSegment())
+		}
+		n.replicas[id] = &mountedShard{shardID: id, store: checkpointOnlyStore{coord: coord, id: id}}
+	}
+	_, err = coord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), w.ReclaimBlockedBy().ShardID)
+	return n, fs
+}
+
+func TestNodeReclaimSharedWALBatchesCheckpointSyncs(t *testing.T) {
+	const shards = 64
+	n, fs := newWALCheckpointPass(t, shards, true)
+	before := fs.Stats()
+	count, err := n.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Equal(t, shards, count)
+	after := fs.Stats()
+	require.LessOrEqual(t, int(after.FdatasyncCount-before.FdatasyncCount), 2)
+	require.LessOrEqual(t, int(after.SyncDirCount-before.SyncDirCount), 4)
+}
+
+func TestNodeReclaimSharedWALCheckpointSyncFault(t *testing.T) {
+	n, fs := newWALCheckpointPass(t, 2, true)
+	w := n.walCoord.WAL()
+	before := w.Stats().SealedSegments
+	fs.InjectSyncError(errors.New("checkpoint sync failed"), 1)
+	count, err := n.ReclaimSharedWAL()
+	require.Error(t, err)
+	require.Zero(t, count)
+	require.True(t, w.Halted())
+	require.Equal(t, before, w.Stats().SealedSegments)
+}
+
+func TestNodeReclaimSharedWALSkipsSupersededSpans(t *testing.T) {
+	for _, op := range []string{"reset", "truncate"} {
+		t.Run(op, func(t *testing.T) {
+			n, _ := newWALCheckpointPass(t, 2, false)
+			w := n.walCoord.WAL()
+			if op == "reset" {
+				require.NoError(t, w.AppendShardReset(2, 2, 0, 0))
+				n.walCoord.ResetShardCheckpoint(2, 0)
+			} else {
+				require.NoError(t, w.AppendShardTruncate(2, 0, 0, 0))
+			}
+			second := n.replicas[2]
+			second.store = observedReclaimStore{shardStore: second.store, check: func() {
+				require.EqualValues(t, 1, w.Stats().ReclaimedSegments)
+			}}
+			count, err := n.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+		})
+	}
 }

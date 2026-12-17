@@ -2209,11 +2209,20 @@ func (n *Node) kickWALBudgetRunShardsIfOverWatermark() {
 	}
 }
 
-// reclaimSharedWALFast performs a lightweight shared-WAL unlink and Run-shard
-// blocker kick without forcing full KV/Queue/Idem Pebble/cold flushes across
-// unrelated healthy shards. Only shards that just released a catchup WAL pin
-// (or a Run shard currently blocking segment 0) run ReclaimWALContext before
-// walCoord.Reclaim unlinks eligible sealed segments.
+func (n *Node) reclaimShardWAL(parent context.Context, store contextReclaimableStore) error {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if n.clock != nil {
+		ctx, cancel = withClockTimeout(parent, n.clock, defaultShardReclaimTimeout)
+	} else {
+		ctx, cancel = context.WithTimeout(parent, defaultShardReclaimTimeout)
+	}
+	defer cancel()
+	return clockTimeoutErr(ctx, parent, store.ReclaimWALContext(ctx))
+}
+
+// reclaimSharedWALFast checks only the shard that blocked the oldest segment
+// and shards that released a pin.  other shards can wait for the full pass.
 func (n *Node) reclaimSharedWALFast() (int, error) {
 	if n.walCoord == nil || n.isClosed() {
 		return 0, nil
@@ -2222,49 +2231,25 @@ func (n *Node) reclaimSharedWALFast() (int, error) {
 	if w == nil {
 		return 0, nil
 	}
-	parentCtx := n.nodeCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	blocker := w.ReclaimBlockedBy()
+	targets := n.walUnpinnedShards.TakeDirty(nil)
+	if blocker.Reason == "floor" && !slices.Contains(targets, blocker.ShardID) {
+		targets = append(targets, blocker.ShardID)
 	}
-
-	unpinnedIDs := n.walUnpinnedShards.TakeDirty(nil)
-	snap := n.replicasSnap.Load()
-	if snap != nil {
-		var targets []*mountedShard
-		seen := make(map[uint32]struct{}, len(unpinnedIDs)+1)
-		for _, sid := range unpinnedIDs {
+	var replicas []*mountedShard
+	if snap := n.replicasSnap.Load(); snap != nil {
+		for _, sid := range targets {
 			if ms := (*snap)[sid]; ms != nil {
-				targets = append(targets, ms)
-				seen[sid] = struct{}{}
-			}
-		}
-		if b := w.Stats().ReclaimBlockedBy; b.Reason == "floor" && b.ShardID != 0 {
-			if _, ok := seen[b.ShardID]; !ok {
-				if ms := (*snap)[b.ShardID]; ms != nil && ms.eng != nil {
-					targets = append(targets, ms)
-				}
-			}
-		}
-		for _, ms := range targets {
-			if s, ok := ms.mountedStore().(contextReclaimableStore); ok {
-				var (
-					reclaimCtx context.Context
-					cancel     context.CancelFunc
-				)
-				if n.clock != nil {
-					reclaimCtx, cancel = withClockTimeout(parentCtx, n.clock, defaultShardReclaimTimeout)
-				} else {
-					reclaimCtx, cancel = context.WithTimeout(parentCtx, defaultShardReclaimTimeout)
-				}
-				_ = s.ReclaimWALContext(reclaimCtx)
-				cancel()
+				replicas = append(replicas, ms)
 			}
 		}
 	}
 
-	reclaimed, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
-	if err == nil {
-		n.kickWALBudgetRunShardsIfOverWatermark()
+	reclaimed, err := n.reclaimWALShards(replicas, true)
+	// several shards can block one segment.  keep the fast interval
+	// when the next shard takes its turn before any file is removed.
+	if next := w.ReclaimBlockedBy(); reclaimed == 0 && next.Reason == "floor" && next != blocker {
+		n.fastReclaimResetBackoff.Store(true)
 	}
 	return reclaimed, err
 }
@@ -2714,57 +2699,103 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		return 0, nil
 	}
 
+	return n.reclaimWALShards(replicas, false)
+}
+
+// prioritizeWALBlockers groups dirty shards that hold the same segment.
+// the coordinator checks resets, truncations and pins before deletion.
+// the spans only set the checkpoint order so the group shares one wal.ckpt write.
+func (n *Node) prioritizeWALBlockers(replicas []*mountedShard, blocker wal.ReclaimBlocker) int {
+	if blocker.Reason != "floor" || len(replicas) < 2 {
+		return 0
+	}
+	first := slices.IndexFunc(replicas, func(ms *mountedShard) bool { return ms.shardID == blocker.ShardID })
+	if first < 0 {
+		return 0
+	}
+	replicas[0], replicas[first] = replicas[first], replicas[0]
+	limits := n.walCoord.WAL().ReclaimLimits(blocker.SegmentID)
+	end := 1
+	for i := 1; i < len(replicas); i++ {
+		id := replicas[i].shardID
+		limit, ok := limits[id]
+		if !ok {
+			continue
+		}
+		if safe, registered := n.walCoord.EffectiveSafeLSN(id); registered && safe <= limit {
+			replicas[end], replicas[i] = replicas[i], replicas[end]
+			end++
+		}
+	}
+	return end
+}
+
+func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error) {
 	parentCtx := n.nodeCtx
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	w := n.walCoord.WAL()
+	blocker := w.ReclaimBlockedBy()
+	groupEnd := n.prioritizeWALBlockers(replicas, blocker)
+
 	var firstErr error
-	for _, ms := range replicas {
-		n.reclaimVisitedShards.Add(1)
+	var reclaimed int
+	reclaim := func() error {
+		count, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
+		reclaimed += count
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return err
+	}
+	lastReclaim, _ := n.clockTimes()
+	for i, ms := range replicas {
+		store := ms.mountedStore()
+		if fast {
+			if _, ok := store.(contextReclaimableStore); !ok {
+				continue
+			}
+			// a checkpoint cannot free a segment that a snapshot still needs.
+			if provider, ok := store.(runtimeProviderStore); ok && blocker.Reason == "floor" && ms.shardID == blocker.ShardID {
+				if rt := provider.Runtime(); rt != nil {
+					if pin := rt.MinActivePinLSN(); pin > 0 && pin <= blocker.MaxLSN {
+						continue
+					}
+				}
+			}
+		} else {
+			n.reclaimVisitedShards.Add(1)
+		}
 		var shardErr error
-		switch s := ms.mountedStore().(type) {
+		switch s := store.(type) {
 		case contextReclaimableStore:
-			var (
-				reclaimCtx context.Context
-				cancel     context.CancelFunc
-			)
-			if n.clock != nil {
-				reclaimCtx, cancel = withClockTimeout(parentCtx, n.clock, defaultShardReclaimTimeout)
-			} else {
-				reclaimCtx, cancel = context.WithTimeout(parentCtx, defaultShardReclaimTimeout)
-			}
-			err := s.ReclaimWALContext(reclaimCtx)
-			err = clockTimeoutErr(reclaimCtx, parentCtx, err)
-			cancel()
-			if err != nil && !errors.Is(err, engine.ErrEngineClosed) {
-				shardErr = err
-				if errors.Is(err, context.DeadlineExceeded) {
-					n.log().Warn("cluster: shard wal reclaim timed out",
-						"node_id", n.cfg.NodeID,
-						"shard_id", ms.shardID,
-						"timeout", defaultShardReclaimTimeout,
-						"err", err)
-				}
-				if firstErr == nil {
-					firstErr = err
-				}
-			}
+			shardErr = n.reclaimShardWAL(parentCtx, s)
 		case replayReclaimableStore:
-			if _, err := s.ReclaimWAL(n.cfg.WALKeepReplayBytes); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
-				shardErr = err
-				if firstErr == nil {
-					firstErr = err
-				}
-			}
+			_, shardErr = s.ReclaimWAL(n.cfg.WALKeepReplayBytes)
 		case reclaimableStore:
-			if err := s.ReclaimWAL(); err != nil && !errors.Is(err, engine.ErrEngineClosed) {
-				shardErr = err
-				if firstErr == nil {
-					firstErr = err
-				}
+			shardErr = s.ReclaimWAL()
+		}
+		if errors.Is(shardErr, engine.ErrEngineClosed) {
+			shardErr = nil
+		}
+		if shardErr != nil {
+			if firstErr == nil {
+				firstErr = shardErr
+			}
+			if errors.Is(shardErr, context.DeadlineExceeded) {
+				n.log().Warn("cluster: shard wal reclaim timed out",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"timeout", defaultShardReclaimTimeout,
+					"err", shardErr)
 			}
 		}
-		if ms.kv != nil && (shardErr != nil || ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply()) {
+		if fast {
+			if shardErr != nil {
+				n.reclaimDirty.MarkDirty(ms.shardID)
+			}
+		} else if ms.kv != nil && (shardErr != nil || ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
@@ -2776,14 +2807,35 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 				n.reclaimDirty.MarkDirty(ms.shardID)
 			}
 		}
+
+		if i+1 == len(replicas) {
+			break
+		}
+		ready := false
+		if i+1 == groupEnd {
+			safe, registered := n.walCoord.EffectiveSafeLSN(blocker.ShardID)
+			ready = registered && safe > blocker.MaxLSN
+		}
+		// release the first group immediately.  batch later groups by
+		// time so a series of single-shard segments shares wal.ckpt syncs.
+		now, _ := n.clockTimes()
+		if ready || now-lastReclaim >= defaultFastWALReclaimInterval {
+			groupEnd = 0
+			if reclaim() == nil {
+				blocker = w.ReclaimBlockedBy()
+				n.prioritizeWALBlockers(replicas[i+1:], blocker)
+			}
+			lastReclaim, _ = n.clockTimes()
+		}
 	}
-	n.evaluateFencedWALPinning(replicas)
-	reclaimed, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
-	if err != nil && firstErr == nil {
-		firstErr = err
+	if !fast {
+		n.evaluateFencedWALPinning(replicas)
 	}
-	if err == nil {
+	if reclaim() == nil {
 		n.kickWALBudgetRunShardsIfOverWatermark()
+	}
+	if fast && firstErr == nil {
+		return reclaimed, nil
 	}
 	if firstErr != nil {
 		result := "err"

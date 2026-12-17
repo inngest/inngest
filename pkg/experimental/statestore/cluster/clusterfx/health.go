@@ -21,6 +21,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -111,9 +112,10 @@ type DebugReportsResponse struct {
 
 // DebugShardsResponse is the JSON payload served by GET /debug/shards.
 type DebugShardsResponse struct {
-	NodeID       string               `json:"node_id"`
-	TableVersion uint64               `json:"table_version"`
-	Shards       []cluster.ShardDebug `json:"shards"`
+	ReclaimBlockedBy wal.ReclaimBlocker   `json:"reclaim_blocked_by,omitzero"`
+	NodeID           string               `json:"node_id"`
+	TableVersion     uint64               `json:"table_version"`
+	Shards           []cluster.ShardDebug `json:"shards"`
 }
 
 // DebugTopKResponse is the JSON payload served by GET /debug/topk.
@@ -544,10 +546,15 @@ func (s *Store) handleDebugShards(w http.ResponseWriter, _ *http.Request) {
 			tableVersion = tbl.Version
 		}
 	}
+	var blocker wal.ReclaimBlocker
+	if coord := node.WALCoordinator(); coord != nil && coord.WAL() != nil {
+		blocker = coord.WAL().ReclaimBlockedBy()
+	}
 	writeJSON(w, http.StatusOK, DebugShardsResponse{
-		NodeID:       s.cfg.NodeID,
-		TableVersion: tableVersion,
-		Shards:       shards,
+		ReclaimBlockedBy: blocker,
+		NodeID:           s.cfg.NodeID,
+		TableVersion:     tableVersion,
+		Shards:           shards,
 	})
 }
 

@@ -114,6 +114,7 @@ type ShardDebug struct {
 	AppliedLSN                  uint64              `json:"applied_lsn"`
 	CheckpointLSN               uint64              `json:"checkpoint_lsn"`
 	MinActivePinLSN             uint64              `json:"min_active_pin_lsn,omitempty"`
+	WALCoordSafeLSN             uint64              `json:"wal_coord_safe_lsn"`
 	WALRegistered               bool                `json:"wal_registered"`
 	ApplyLagLSN                 uint64              `json:"apply_lag_lsn"`
 	NeedsCatchup                bool                `json:"needs_catchup,omitempty"`
@@ -464,6 +465,9 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			sd.MinActivePinLSN = rt.MinActivePinLSN()
 			sd.WALRegistered = rt.WALRegistered()
 		}
+	}
+	if n.walCoord != nil {
+		sd.WALCoordSafeLSN, _ = n.walCoord.EffectiveSafeLSN(ms.shardID)
 	}
 	if ms.catchupWarn != nil {
 		sd.CatchupConsecutiveErrs, sd.LastCatchupErr, sd.LastCatchupErrAt = ms.catchupWarn.Snapshot()
