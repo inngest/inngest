@@ -1535,6 +1535,8 @@ func TestUpdateWebhookCommand(t *testing.T) {
 		{"both fields", `{"name":"Renamed","transform":"return evt;"}`, []string{"--name", "Renamed", "--transform", "return evt;"}},
 		{"empty name", `{"name":""}`, []string{"--name", ""}},
 		{"empty transform", `{"transform":""}`, []string{"--transform", ""}},
+		{"response only", `{"response":"function respond() { return {status: 200, body: 'ok'}; }"}`, []string{"--response", "function respond() { return {status: 200, body: 'ok'}; }"}},
+		{"clear response", `{"response":""}`, []string{"--response", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var method, path, env, body string
