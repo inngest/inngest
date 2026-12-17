@@ -141,6 +141,8 @@ async function verifyPhone() {
 }
 describe('connected verification page', () => {
   it('checks email, sends/checks SMS and completes only from the final API status', async () => {
+    const assign = vi.fn();
+    vi.stubGlobal('location', { ...window.location, assign });
     setup();
     await verifyPhone();
     fireEvent.click(screen.getByRole('button', { name: 'Verify card' }));
@@ -150,6 +152,9 @@ describe('connected verification page', () => {
       phoneNumber: '+14155550100',
       code: '000000',
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
+    expect(assign).toHaveBeenCalledWith('/env/production/apps');
+    vi.unstubAllGlobals();
   });
   it('shows a rate limit even when the server returns three passed checks', async () => {
     mocks.rateLimited = true;

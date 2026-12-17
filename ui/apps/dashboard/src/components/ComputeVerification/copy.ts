@@ -37,6 +37,6 @@ export const completionCopy: Record<
   api: {
     description:
       'You can now use Compute and Sandboxes. Retry your original request.',
-    label: null,
+    label: 'Go to dashboard',
   },
 };
