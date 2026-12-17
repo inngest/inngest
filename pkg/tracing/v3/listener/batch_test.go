@@ -439,11 +439,12 @@ func TestBatchingSinkCloseIdempotentAndConcurrent(t *testing.T) {
 
 func TestListenerMonotonicMetadataTimestamp(t *testing.T) {
 	l := &listener{}
+	runID := ulid.Make()
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
-	t1 := l.monotonicMetadataTimestamp(base)
-	t2 := l.monotonicMetadataTimestamp(base)
-	t3 := l.monotonicMetadataTimestamp(base.Add(200 * time.Nanosecond))
+	t1 := l.monotonicMetadataTimestamp(runID, "span-1", base)
+	t2 := l.monotonicMetadataTimestamp(runID, "span-1", base)
+	t3 := l.monotonicMetadataTimestamp(runID, "span-1", base.Add(200*time.Nanosecond))
 	require.True(t, t2.After(t1), "t2=%v should be after t1=%v", t2, t1)
 	require.True(t, t3.After(t2), "t3=%v should be after t2=%v", t3, t2)
 	require.Equal(t, time.Microsecond, t2.Sub(t1))
@@ -451,5 +452,5 @@ func TestListenerMonotonicMetadataTimestamp(t *testing.T) {
 
 	// Intentionally backdated timestamp (>1ms earlier) is preserved untouched.
 	old := base.Add(-5 * time.Second)
-	require.Equal(t, old, l.monotonicMetadataTimestamp(old))
+	require.Equal(t, old, l.monotonicMetadataTimestamp(runID, "span-1", old))
 }

@@ -55,12 +55,20 @@ type listener struct {
 	// tracing.go. It exports through a SpanExporter wired to sink.
 	tp tracingv3.TracerProvider
 
-	// metaTimeMu guarantees strictly increasing microsecond timestamps across
-	// back-to-back OnMetadataEntry calls (e.g. multi-score batches writing
-	// experiment + score rows within the same millisecond).
+	// metaTimeMu guarantees strictly increasing microsecond timestamps per
+	// (run_id, span_id) across back-to-back OnMetadataEntry calls (e.g.
+	// multi-score batches writing experiment + score rows within the same
+	// millisecond) without letting interleaved runs interfere.
 	metaTimeMu        sync.Mutex
-	lastMetaCreatedAt time.Time
+	lastMetaCreatedAt map[metaTimeKey]time.Time
 }
+
+type metaTimeKey struct {
+	runID  ulid.ULID
+	spanID string
+}
+
+const maxMetaTimeKeys = 4096
 
 // newListenerWithSink returns a listener with no TracerProvider, so hooks
 // that only create spans are no-ops. Used by tests that exercise a hook's
@@ -565,7 +573,7 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 
 	spanID := tracing.SpanContextFromMetadata(entry.Parent).SpanID().String()
 
-	createdAt := l.monotonicMetadataTimestamp(entry.CreatedAt)
+	createdAt := l.monotonicMetadataTimestamp(entry.RunID, spanID, entry.CreatedAt)
 
 	m := tracingv3.RunMetadata{
 		AccountID:    entry.AccountID,
@@ -595,28 +603,47 @@ func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.Metadata
 	l.sendMetadata(ctx, m)
 }
 
-// monotonicMetadataTimestamp ensures back-to-back OnMetadataEntry calls that
-// land in the same microsecond (or within 1ms behind a bumped cursor) receive
-// strictly increasing microsecond timestamps so ClickHouse DateTime64(6)
-// preserves emission order (e.g. experiment followed by score in one batch).
-// Intentionally backdated timestamps (>1ms earlier) are preserved as-is.
-func (l *listener) monotonicMetadataTimestamp(ts time.Time) time.Time {
+// monotonicMetadataTimestamp ensures back-to-back OnMetadataEntry calls for
+// the same (run_id, span_id) that land in the same microsecond (or within 1ms
+// behind a bumped cursor) receive strictly increasing microsecond timestamps
+// so ClickHouse DateTime64(6) preserves emission order (e.g. experiment
+// followed by score in one batch). Intentionally backdated timestamps (>1ms
+// earlier) are preserved as-is.
+func (l *listener) monotonicMetadataTimestamp(runID ulid.ULID, spanID string, ts time.Time) time.Time {
 	if ts.IsZero() {
 		return ts
 	}
 	l.metaTimeMu.Lock()
 	defer l.metaTimeMu.Unlock()
 
+	if l.lastMetaCreatedAt == nil {
+		l.lastMetaCreatedAt = make(map[metaTimeKey]time.Time)
+	}
+	key := metaTimeKey{runID: runID, spanID: spanID}
 	trunc := ts.Truncate(time.Microsecond)
-	if !l.lastMetaCreatedAt.IsZero() && !trunc.After(l.lastMetaCreatedAt) {
-		if l.lastMetaCreatedAt.Sub(trunc) < time.Millisecond {
-			trunc = l.lastMetaCreatedAt.Add(time.Microsecond)
-			l.lastMetaCreatedAt = trunc
+
+	if last, ok := l.lastMetaCreatedAt[key]; ok && !trunc.After(last) {
+		if last.Sub(trunc) < time.Millisecond {
+			trunc = last.Add(time.Microsecond)
+			l.lastMetaCreatedAt[key] = trunc
 			return trunc
 		}
 		return ts
 	}
-	l.lastMetaCreatedAt = trunc
+
+	if len(l.lastMetaCreatedAt) >= maxMetaTimeKeys {
+		// Evict entries that are more than 1ms behind ts (they can never hit
+		// the bump window again); clear if still full to stay strictly bounded.
+		for k, v := range l.lastMetaCreatedAt {
+			if trunc.Sub(v) >= time.Millisecond {
+				delete(l.lastMetaCreatedAt, k)
+			}
+		}
+		if len(l.lastMetaCreatedAt) >= maxMetaTimeKeys {
+			clear(l.lastMetaCreatedAt)
+		}
+	}
+	l.lastMetaCreatedAt[key] = trunc
 	return ts
 }
 
