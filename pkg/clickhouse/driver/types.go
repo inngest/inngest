@@ -165,6 +165,11 @@ type Capabilities struct {
 
 // Handle bundles the ClickHouse connections, metadata, and lifecycle controls
 // for an active driver session.
+//
+// ReadOnly is always populated in ModeSubprocess (bound to the restricted
+// `inngest_insights` user). In ModeRemote / ModeCloud it is populated only
+// when Options.ReadOnlyDSN is provided; when nil, callers must treat Insights
+// SQL execution as disabled rather than falling back to Write or Read.
 type Handle struct {
 	Write    clickhouse.Conn
 	Read     clickhouse.Conn
@@ -173,9 +178,10 @@ type Handle struct {
 	Database string
 	Mode     Mode
 	Caps     Capabilities
-	TCPAddr  string
-	HTTPAddr string
-	DataDir  string
+	TCPAddr   string
+	HTTPAddr  string
+	DataDir   string
+	ConfigDir string
 
 	closeOnce sync.Once
 	closeErr  error

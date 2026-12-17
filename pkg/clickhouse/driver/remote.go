@@ -246,10 +246,8 @@ func normalizeDSN(rawDSN string, mode Mode) (string, error) {
 
 	if forceSecure {
 		q := u.Query()
-		if isCloud || !q.Has("secure") {
-			q.Set("secure", "true")
-			u.RawQuery = q.Encode()
-		}
+		q.Set("secure", "true")
+		u.RawQuery = q.Encode()
 	}
 
 	return u.String(), nil
@@ -360,6 +358,11 @@ func configureTLS(chOpts *clickhouse.Options, tlsCACert string, tlsSkipVerify bo
 	return nil
 }
 
+// applyReadOnlySettings attaches defense-in-depth connection-level read-only
+// and resource-limit defaults. In remote/cloud deployments, operators should
+// still bind the read-only ClickHouse user to a server-side settings profile
+// with CONSTRAINTS ... MAX so per-query SETTINGS cannot raise these bounds
+// (the Insights SQL transpiler also rejects SETTINGS clauses).
 func applyReadOnlySettings(chOpts *clickhouse.Options, limits ResourceLimits) {
 	limits = limits.withDefaults()
 	if chOpts.Settings == nil {

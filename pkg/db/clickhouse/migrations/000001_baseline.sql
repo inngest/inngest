@@ -632,7 +632,8 @@ WHERE account_id = {account_id:String}
   AND env_id = {env_id:String}
   AND toYearWeek(run_queued_at) BETWEEN toYearWeek(fromUnixTimestamp64Milli({history_lower_bound:Int64})) AND toYearWeek(fromUnixTimestamp64Milli({history_upper_bound:Int64}))
   AND run_id BETWEEN {history_lower_bound_run_id:String} AND {history_upper_bound_run_id:String}
-  AND status != 'Errored';
+ORDER BY attempt DESC, ingested_at DESC
+LIMIT 1 BY run_id, id, loop_index;
 
 GRANT SELECT ON insights_steps TO inngest;
 GRANT SELECT ON insights_steps TO inngest_readonly;
@@ -758,7 +759,8 @@ SELECT
   internal_id,
   account_id,
   workspace_id
-FROM events;
+FROM events
+WHERE match(internal_id, '^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$');
 
 CREATE OR REPLACE VIEW insights_events DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
 SELECT

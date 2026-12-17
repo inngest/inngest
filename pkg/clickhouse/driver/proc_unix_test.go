@@ -338,20 +338,23 @@ func TestSupervisor_NonPipeStdinSafety(t *testing.T) {
 }
 
 func TestParseSupervisorStopGrace(t *testing.T) {
-	if got := parseSupervisorStopGrace("stop"); got != subprocessShutdownTimeout {
+	if got := parseSupervisorStopGrace("stop", true); got != subprocessShutdownTimeout {
 		t.Fatalf("stop = %v, want %v", got, subprocessShutdownTimeout)
 	}
-	if got := parseSupervisorStopGrace("stop 2000"); got != 2*time.Second {
+	if got := parseSupervisorStopGrace("stop 2000", true); got != 2*time.Second {
 		t.Fatalf("stop 2000 = %v, want 2s", got)
 	}
-	if got := parseSupervisorStopGrace("stop 999999"); got != subprocessShutdownTimeout {
+	if got := parseSupervisorStopGrace("stop 999999", true); got != subprocessShutdownTimeout {
 		t.Fatalf("stop 999999 = %v, want clamped %v", got, subprocessShutdownTimeout)
 	}
-	if got := parseSupervisorStopGrace("stop 0"); got != 0 {
+	if got := parseSupervisorStopGrace("stop 0", true); got != 0 {
 		t.Fatalf("stop 0 = %v, want 0", got)
 	}
-	if got := parseSupervisorStopGrace(""); got != subprocessCancelledShutdownTimeout {
-		t.Fatalf("empty = %v, want %v", got, subprocessCancelledShutdownTimeout)
+	if got := parseSupervisorStopGrace("", true); got != subprocessCancelledShutdownTimeout {
+		t.Fatalf("ephemeral empty = %v, want %v", got, subprocessCancelledShutdownTimeout)
+	}
+	if got := parseSupervisorStopGrace("", false); got != subprocessShutdownTimeout {
+		t.Fatalf("persistent empty = %v, want %v", got, subprocessShutdownTimeout)
 	}
 }
 
@@ -898,7 +901,17 @@ func TestWriteFileNoFollowAtomicAndEnsureDirNoSymlink(t *testing.T) {
 		t.Fatal("expected acquireDataDirLock to reject symlinked .lock")
 	}
 
-	// 4. Normal atomic write succeeds and sets permissions.
+	// 4. Dangling symlink at clickhouse.pid must be removed unconditionally.
+	danglingPID := filepath.Join(dataDir, "clickhouse.pid")
+	if err := os.Symlink(filepath.Join(base, "does-not-exist"), danglingPID); err != nil {
+		t.Fatalf("Symlink dangling pid: %v", err)
+	}
+	reapStalePIDFile(danglingPID, "")
+	if _, err := os.Lstat(danglingPID); !os.IsNotExist(err) {
+		t.Fatalf("expected dangling symlink pidfile to be removed, lstat err=%v", err)
+	}
+
+	// 5. Normal atomic write succeeds and sets permissions.
 	if err := writeFileNoFollowAtomic(dataDir, "ok.xml", []byte("<ok/>"), 0o600); err != nil {
 		t.Fatalf("writeFileNoFollowAtomic normal file: %v", err)
 	}

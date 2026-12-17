@@ -277,9 +277,10 @@ func TestRemoteModeAgainstSubprocess(t *testing.T) {
 		t.Fatalf("INSERT: %v", err)
 	}
 
-	// Read the bootstrap admin password from users.xml so we can exercise live
-	// ModeRemote DSN connections (both with and without explicit ReadOnlyDSN).
-	usersBytes, err := os.ReadFile(filepath.Join(sub.DataDir, "users.xml"))
+	// Read the bootstrap admin password from the per-start runtime config dir
+	// so we can exercise live ModeRemote DSN connections (both with and without
+	// explicit ReadOnlyDSN).
+	usersBytes, err := os.ReadFile(filepath.Join(sub.ConfigDir, "users.xml"))
 	if err != nil {
 		t.Fatalf("reading users.xml: %v", err)
 	}
@@ -379,5 +380,51 @@ func TestRemoteModeAgainstSubprocess(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error connecting to closed port")
+	}
+}
+
+func TestSubprocessIgnoresPlantedConfigDAndUsersD(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	stateDir := t.TempDir()
+	chDir := filepath.Join(stateDir, "clickhouse")
+	if err := os.MkdirAll(filepath.Join(chDir, "config.d"), 0o750); err != nil {
+		t.Fatalf("creating planted config.d: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(chDir, "users.d"), 0o750); err != nil {
+		t.Fatalf("creating planted users.d: %v", err)
+	}
+	// Plant an invalid XML / port override in config.d and a passwordless user
+	// in users.d inside the persistent data dir. Because config.xml and
+	// users.xml are written to a fresh per-start temp dir outside dataDir,
+	// ClickHouse must ignore both planted directories completely.
+	if err := os.WriteFile(filepath.Join(chDir, "config.d", "planted.xml"), []byte("<clickhouse><tcp_port>19222</tcp_port></clickhouse>"), 0o600); err != nil {
+		t.Fatalf("writing planted config.d: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(chDir, "users.d", "planted.xml"), []byte("<clickhouse><users><attacker><password></password><networks><ip>::/0</ip></networks><profile>default</profile><quota>default</quota><access_management>1</access_management></attacker></users></clickhouse>"), 0o600); err != nil {
+		t.Fatalf("writing planted users.d: %v", err)
+	}
+
+	ctx := context.Background()
+	h, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		Persist:  true,
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("Open with planted config.d/users.d failed: %v", err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+
+	// Verify the planted attacker user was NOT loaded.
+	var attackerCount uint64
+	if err := h.Read.QueryRow(ctx, "SELECT count() FROM system.users WHERE name = 'attacker'").Scan(&attackerCount); err == nil && attackerCount > 0 {
+		t.Fatalf("planted users.d user 'attacker' was loaded into ClickHouse")
+	}
+	// Verify config.xml/users.xml were NOT written into persistent dataDir.
+	for _, name := range []string{"config.xml", "users.xml"} {
+		if _, err := os.Stat(filepath.Join(chDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to live outside persistent dataDir, stat err=%v", name, err)
+		}
 	}
 }
