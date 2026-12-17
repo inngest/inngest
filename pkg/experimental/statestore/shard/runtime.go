@@ -294,6 +294,7 @@ type Runtime struct {
 	term          atomic.Uint64
 	stageGen      atomic.Uint64
 	resetGen      atomic.Uint64
+	resetting     atomic.Bool
 	quorumLSN     atomic.Uint64
 	committedLSN  atomic.Uint64
 	appliedLSN    atomic.Uint64

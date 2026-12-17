@@ -14,6 +14,16 @@ import (
 // it to the WAL.  the caller advances commit separately because only the
 // follower knows which prefix the leader verified.
 func (r *Runtime) AppendReplicated(recs []wal.Record) error {
+	// a reset can reuse an LSN in the same batch.  exclude checkpoints
+	// until the WAL and runtime agree or the old commit point can commit
+	// a replacement record on recovery.
+	for i := range recs {
+		if recs[i].Type == wal.RecShardReset && recs[i].ShardID == r.shardID {
+			r.reclaimMu.Lock()
+			defer r.reclaimMu.Unlock()
+			break
+		}
+	}
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -43,6 +53,11 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
+			// a replicated reset cannot replace the engine checkpoint on
+			// disk.  recovery would trust the old files for the new records.
+			if k := r.checkpointLSN.Load(); r.wal != nil && rec.LSN < k {
+				return fmt.Errorf("%w: replicated reset lsn %d below checkpoint %d", ErrNeedsCatchup, rec.LSN, k)
+			}
 			if !hasControlResetOrTrunc {
 				minTruncFloor = r.minNonTruncatableLSN()
 			}
@@ -119,6 +134,11 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	}
 
 	if hasControlResetOrTrunc {
+		// the WAL reset changes resetGen before the runtime lowers its
+		// checkpoint.  a checkpoint started in that gap sees the old LSN
+		// with the new resetGen.
+		r.resetting.Store(true)
+		defer r.resetting.Store(false)
 		r.PauseAndDrainApply()
 		defer r.ResumeApply()
 	}
@@ -151,6 +171,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
+			sim.BuggifyYield("shard.follower.before_apply_reset")
 			r.stageMu.Lock()
 			// the WAL reset already changed both counters when a WAL is
 			// present.

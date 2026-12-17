@@ -145,8 +145,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugReclaimIgnoresFenceOrGen",
 			File:       "runtime_reclaim.go",
-			Anchor:     "\tif r.fenced.Load() ||\n\t\tr.needsCatchup.Load() ||\n\t\tr.installing.Load() ||\n\t\tr.UnhealthyError() != nil ||\n\t\t!r.walRegistered.Load() ||\n\t\tr.stageGen.Load() != snapStageGen ||\n\t\tr.resetGen.Load() != snapResetGen ||",
-			Replace:    "\tif false ||\n\t\tr.needsCatchup.Load() ||\n\t\tr.installing.Load() ||\n\t\tr.UnhealthyError() != nil ||\n\t\t!r.walRegistered.Load() ||\n\t\tfalse && r.stageGen.Load() != snapStageGen ||\n\t\tfalse && r.resetGen.Load() != snapResetGen ||",
+			Anchor:     "\tif r.fenced.Load() ||\n\t\tr.needsCatchup.Load() ||\n\t\tr.installing.Load() ||\n\t\tr.UnhealthyError() != nil ||\n\t\t!r.walRegistered.Load() ||\n\t\tr.stageGen.Load() != snapStageGen ||\n\t\treset() {",
+			Replace:    "\tif false ||\n\t\tr.needsCatchup.Load() ||\n\t\tr.installing.Load() ||\n\t\tr.UnhealthyError() != nil ||\n\t\t!r.walRegistered.Load() ||\n\t\tfalse && r.stageGen.Load() != snapStageGen ||\n\t\tfalse && reset() {",
 			TargetTest: "^TestRuntimeReclaimGuardsAndPins$",
 		},
 		{

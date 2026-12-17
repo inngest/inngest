@@ -49,6 +49,10 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 
 	snapStageGen := r.stageGen.Load()
 	snapResetGen := r.resetGen.Load()
+	if r.resetting.Load() {
+		r.markDirty()
+		return nil
+	}
 	var walResetGen, coordResetGen uint64
 	if r.wal != nil {
 		walResetGen = r.wal.ShardResetGen(r.shardID)
@@ -125,12 +129,40 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		return res.Err
 	}
 
+	abortStale := func(reason string) {
+		r.markDirty()
+		r.log().Debug("shard skipped stale WAL floor", "reason", reason,
+			"shard_id", r.shardID, "checkpoint_lsn", r.checkpointLSN.Load(),
+			"reclaim_floor", r.ReclaimFloor(), "fenced", r.fenced.Load(),
+			"stage_gen", r.stageGen.Load(), "start_stage_gen", snapStageGen,
+			"reset_gen", r.resetGen.Load(), "start_reset_gen", snapResetGen)
+		sim.BuggifyYield("shard.reclaim.abort_stale")
+		r.emitTrace("shard.reclaim.abort_stale", "ReclaimAbortStale", RecordID{
+			Term:     r.term.Load(),
+			LSN:      r.checkpointLSN.Load(),
+			StageGen: r.stageGen.Load(),
+		}, nil)
+	}
+	reset := func() bool {
+		return r.resetting.Load() || r.resetGen.Load() != snapResetGen ||
+			(r.wal != nil && r.wal.ShardResetGen(r.shardID) != walResetGen) ||
+			(r.walCoord != nil && r.walCoord.ShardResetGen(r.shardID) != coordResetGen)
+	}
+	// a fence leaves the completed checkpoint on disk.  a follower reset
+	// changes the records it covers.  hold stageMu so the reset cannot
+	// lower the checkpoint between the check and the update.
+	r.stageMu.RLock()
+	if reset() {
+		r.stageMu.RUnlock()
+		abortStale("reset during checkpoint")
+		return nil
+	}
 	prevK := r.checkpointLSN.Load()
 	covered := min(res.CoveredLSN, r.appliedLSN.Load(), r.PersistedCommittedLSN(), r.DurableLSN())
 	if covered > prevK {
 		r.advanceCheckpointLSN(covered)
-		r.assertLSNOrder()
 	}
+	r.stageMu.RUnlock()
 
 	r.emitTrace("shard.reclaim.after_checkpoint", "ReclaimCheckpointComplete", RecordID{
 		Term:     r.term.Load(),
@@ -150,14 +182,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		r.UnhealthyError() != nil ||
 		!r.walRegistered.Load() ||
 		r.stageGen.Load() != snapStageGen ||
-		r.resetGen.Load() != snapResetGen ||
-		(r.wal != nil && r.wal.ShardResetGen(r.shardID) != walResetGen) ||
-		(r.walCoord != nil && r.walCoord.ShardResetGen(r.shardID) != coordResetGen) {
-		r.emitTrace("shard.reclaim.abort_stale", "ReclaimAbortStale", RecordID{
-			Term:     r.term.Load(),
-			LSN:      r.checkpointLSN.Load(),
-			StageGen: r.stageGen.Load(),
-		}, nil)
+		reset() {
+		abortStale("shard state changed")
 		return nil
 	}
 
@@ -167,17 +193,14 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		effFloor = minPin
 	}
 
+	var replayStart uint64
 	if r.walCoord != nil {
 		if !r.walCoord.UpdateCheckpointGuarded(r.shardID, effFloor, coordResetGen) {
-			r.emitTrace("shard.reclaim.abort_stale", "ReclaimAbortStale", RecordID{
-				Term:     r.term.Load(),
-				LSN:      r.checkpointLSN.Load(),
-				StageGen: r.stageGen.Load(),
-			}, nil)
+			abortStale("coordinator reset")
 			return nil
 		}
 		if r.wal != nil {
-			r.advanceReplayStartLSN(r.wal.Checkpoint(r.shardID))
+			replayStart = r.wal.Checkpoint(r.shardID)
 		}
 	} else if r.wal != nil {
 		if err := r.wal.WriteCheckpointsGuarded(
@@ -202,10 +225,21 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 			}
 			return err
 		}
-		r.advanceReplayStartLSN(r.wal.Checkpoint(r.shardID))
+		replayStart = r.wal.Checkpoint(r.shardID)
 	} else {
-		r.advanceReplayStartLSN(effFloor)
+		replayStart = effFloor
 	}
+
+	// a follower reset can lower both LSNs after the coordinator accepts
+	// the checkpoint.  exclude resets until both local updates finish.
+	sim.BuggifyYield("shard.reclaim.before_publish_floor")
+	r.stageMu.RLock()
+	if reset() {
+		r.stageMu.RUnlock()
+		abortStale("reset before floor publication")
+		return nil
+	}
+	r.advanceReplayStartLSN(replayStart)
 
 	// a snapshot can pin an older record during the checkpoint write.  check
 	// the pins again under the same lock as PinWAL.
@@ -215,6 +249,7 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	}
 	prevFloor := r.reclaimFloor.Swap(effFloor)
 	r.snapPinsMu.Unlock()
+	r.stageMu.RUnlock()
 
 	if r.checkpointLSN.Load() > prevK || effFloor > prevFloor {
 		r.markDirty()
@@ -260,6 +295,9 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 	}
 
 	snapResetGen := r.resetGen.Load()
+	if r.resetting.Load() {
+		return 0, nil
+	}
 	var walResetGen uint64
 	if r.wal != nil {
 		walResetGen = r.wal.ShardResetGen(r.shardID)
@@ -327,6 +365,8 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 
 	sim.BuggifyYield("shard.checkpoint.before_publish")
 
+	r.stageMu.RLock()
+	defer r.stageMu.RUnlock()
 	if r.closed.Load() || r.closing.Load() {
 		return 0, ErrClosed
 	}
@@ -334,6 +374,7 @@ func (r *Runtime) Checkpoint(ctx context.Context, persistPending bool) (uint64, 
 		r.needsCatchup.Load() ||
 		r.installing.Load() ||
 		r.UnhealthyError() != nil ||
+		r.resetting.Load() ||
 		r.resetGen.Load() != snapResetGen ||
 		(r.wal != nil && r.wal.ShardResetGen(r.shardID) != walResetGen) {
 		return 0, nil

@@ -440,6 +440,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		})
 
 		require.NoError(t, env.rt.UnfenceFollower(1))
+		require.NoError(t, env.rt.AppendReplicated([]wal.Record{{Type: wal.RecShardReset, ShardID: env.shardID, Term: 1}}))
 		h0 := uint64(0)
 		p1 := encodeMapOps(mapOp{Key: "a", Val: "1"}, mapOp{Key: "b", Val: "2"})
 		h1 := wal.NextPrefixHash(h0, 1, 1, wal.RecKVOp, p1)

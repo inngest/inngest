@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
@@ -880,6 +881,152 @@ func TestRuntimeReclaimGuardsAndPins(t *testing.T) {
 
 	require.NoError(t, env.rt.ReclaimWAL(context.Background()))
 	require.Equal(t, uint64(3), env.rt.ReclaimFloor(), "ReclaimWAL must NOT advance F after concurrent Fence")
+}
+
+func TestRuntimeReclaimDuringReplicatedReset(t *testing.T) {
+	env := newTestRuntimeEnv(t, 41, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.DisableBackgroundApplier = true
+	})
+	st, err := env.eng.StageOnly(env.rt, mapOp{Key: "a", Val: "1"})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st.Append))
+	env.rt.AdvanceCommit(1)
+	require.NoError(t, env.rt.DrainApply(context.Background()))
+	require.Zero(t, env.rt.CheckpointLSN())
+	reset := make(chan struct{})
+	resume := make(chan struct{})
+	sim.SetPointHook(func(point string) {
+		if point == "shard.follower.before_apply_reset" {
+			close(reset)
+			<-resume
+		}
+	})
+	defer sim.SetPointHook(nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- env.rt.AppendReplicated([]wal.Record{{Type: wal.RecShardReset, ShardID: env.shardID, Term: 2}})
+	}()
+	select {
+	case <-reset:
+	case err := <-done:
+		t.Fatalf("reset stopped before applying its WAL record, err %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	err = env.rt.ReclaimWAL(ctx)
+	safe, _ := env.coord.EffectiveSafeLSN(env.shardID)
+	close(resume)
+	require.NoError(t, <-done)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, safe)
+	require.Zero(t, env.rt.CheckpointLSN())
+}
+
+func TestRuntimeReclaimExcludesReplicatedReset(t *testing.T) {
+	for _, point := range []string{"shard.reclaim.before_start", "shard.reclaim.before_publish_floor"} {
+		t.Run(point, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const id = 41
+				env := newTestRuntimeEnv(t, id, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+					c.DisableBackgroundApplier = true
+					c.StartFenced = true
+				})
+				require.NoError(t, env.rt.UnfenceFollower(1))
+				record := func(term uint64, value string) wal.Record {
+					p := encodeMapOps(mapOp{Key: "k", Val: value})
+					return wal.Record{Type: wal.RecKVOp, ShardID: id, Term: term, LSN: 1,
+						Payload: p, PrefixHash: wal.NextPrefixHash(0, term, 1, wal.RecKVOp, p)}
+				}
+				require.NoError(t, env.rt.AppendReplicated([]wal.Record{record(1, "old")}))
+				env.rt.AdvanceCommit(1)
+				require.NoError(t, env.rt.DrainApply(t.Context()))
+				done := make(chan error, 1)
+				var started bool
+				sim.SetPointHook(func(name string) {
+					if name == point {
+						started = true
+						go func() {
+							done <- env.rt.AppendReplicated([]wal.Record{
+								{Type: wal.RecShardReset, ShardID: id, Term: 2},
+								record(2, "uncommitted"),
+							})
+						}()
+						synctest.Wait()
+						require.Empty(t, done)
+					}
+				})
+				defer sim.SetPointHook(nil)
+				if point == "shard.reclaim.before_start" {
+					env.eng.deferNextCheckpoints = 1
+				}
+				require.NoError(t, env.rt.ReclaimWAL(t.Context()))
+				require.True(t, started)
+				resetErr := <-done
+				sim.SetPointHook(nil)
+				if point == "shard.reclaim.before_start" {
+					require.NoError(t, resetErr)
+					require.Zero(t, env.rt.CheckpointLSN())
+					require.Zero(t, env.rt.ReclaimFloor())
+					require.Zero(t, env.w.PersistedCommittedLSN(id))
+				} else {
+					require.ErrorIs(t, resetErr, ErrNeedsCatchup)
+					_, reset := env.w.ShardResetAnchor(id)
+					require.False(t, reset)
+				}
+
+				env.walFS.Crash(sim.PowerLossDropAll)
+				env.engFS.Crash(sim.PowerLossDropAll)
+				w, err := wal.Open(env.walFS, wal.WithClock(env.clk), wal.WithPerShardLSN(true))
+				require.NoError(t, err)
+				defer w.Close()
+				eng := newMapEngine(mapEngineConfig{FS: env.engFS, Mode: VisibilityApplied})
+				rt, err := OpenRuntime(t.Context(), RuntimeConfig{
+					ShardID: id, RecordType: wal.RecKVOp, Engine: eng, Clock: env.clk,
+					WAL: w, WALCoord: wal.NewNodeWALCoordinator(w, env.clk),
+					VisibilityMode: VisibilityApplied, CommitTracking: true,
+					DisableBackgroundApplier: true, StartFenced: true,
+				})
+				require.NoError(t, err)
+				defer rt.Close()
+				require.Equal(t, uint64(1), rt.DurableLSN())
+				value, ok := eng.Get("k")
+				if resetErr == nil {
+					require.Zero(t, rt.CommittedLSN())
+					require.Zero(t, rt.AppliedLSN())
+					require.False(t, ok)
+				} else {
+					require.Equal(t, uint64(1), rt.CommittedLSN())
+					require.True(t, ok)
+					require.Equal(t, "old", value)
+				}
+			})
+		})
+	}
+}
+
+func TestRuntimeReclaimResetDuringCheckpoint(t *testing.T) {
+	env := newTestRuntimeEnv(t, 41, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.DisableBackgroundApplier = true
+	})
+	st, err := env.eng.StageOnly(env.rt, mapOp{Key: "a", Val: "1"})
+	require.NoError(t, err)
+	require.NoError(t, env.w.WaitDurable(st.Append))
+	env.rt.AdvanceCommit(1)
+	require.NoError(t, env.rt.DrainApply(context.Background()))
+	env.eng.onCheckpointHook = func() {
+		env.dirty.TakeDirty(nil)
+		env.coord.ResetShardCheckpoint(env.shardID, 1)
+	}
+	require.NoError(t, env.rt.ReclaimWAL(context.Background()))
+	require.Zero(t, env.rt.CheckpointLSN())
+	require.Equal(t, uint64(1), env.rt.ReclaimFloor())
+	require.Equal(t, []uint32{env.shardID}, env.dirty.TakeDirty(nil))
+
+	env.eng.onCheckpointHook = nil
+	require.NoError(t, env.rt.ReclaimWAL(context.Background()))
+	safe, registered := env.coord.EffectiveSafeLSN(env.shardID)
+	require.True(t, registered)
+	require.Equal(t, uint64(2), safe)
 }
 
 // 10. Recovery coverage checks in exact order, uncommitted suffix staged, initial F = R / K+1.
