@@ -11,8 +11,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -606,5 +608,54 @@ func TestWriteBinaryAtomicallyConcurrentWriters(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Fatalf("unexpected leftover files: %v", entries)
+	}
+}
+
+func TestDownloadHTTPClientHonorsProxyEnv(t *testing.T) {
+	tr, ok := downloadHTTPClient.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatal("downloadHTTPClient.Transport must configure Proxy (http.ProxyFromEnvironment)")
+	}
+	if reflect.ValueOf(tr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatal("downloadHTTPClient.Transport.Proxy must be http.ProxyFromEnvironment")
+	}
+
+	proxied := false
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied = true
+		_, _ = w.Write([]byte("proxied-body"))
+	}))
+	defer proxySrv.Close()
+
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	// Swap in an explicit ProxyURL on a cloned client so the test does not
+	// depend on net/http's process-wide sync.Once cache for HTTP_PROXY.
+	origClient := downloadHTTPClient
+	cloned := tr.Clone()
+	cloned.Proxy = http.ProxyURL(proxyURL)
+	downloadHTTPClient = &http.Client{
+		Timeout:   origClient.Timeout,
+		Transport: cloned,
+	}
+	t.Cleanup(func() { downloadHTTPClient = origClient })
+
+	dst, err := os.CreateTemp(t.TempDir(), "proxy-download-*")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer func() { _ = dst.Close() }()
+
+	n, _, err := downloadToFile(context.Background(), "http://clickhouse-proxy-test.invalid/archive.tgz", dst)
+	if err != nil {
+		t.Fatalf("downloadToFile through proxy: %v", err)
+	}
+	if !proxied {
+		t.Fatal("expected downloadToFile to route through configured proxy")
+	}
+	if n != int64(len("proxied-body")) {
+		t.Fatalf("unexpected byte count: %d", n)
 	}
 }
