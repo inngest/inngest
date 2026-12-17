@@ -569,13 +569,38 @@ For a dedicated KV pool, replace `--shard-kinds=run,idem --shards=12 --idem-shar
 
 ### 6.4 Graceful Rolling Restarts & Zero-Downtime Upgrades
 
-Restart **one node at a time** (never two simultaneously on `RF=3`):
+> **Data-Loss Prevention Rule:** On an `RF = 3` pool, **never overlap node restarts**. Never advance on a fixed timer (`sleep 75s`); two overlapping restarts plus `ProposeTimeoutShrink` / failover can collapse a shard's `InSync` set to `RF = 1` (`shards_single_copy > 0`). If a Spot termination or hardware failure hits that sole surviving `InSync` node before followers finish catchup, committed data on that shard can be stranded (`no_candidate`).
 
-1. Send `SIGTERM` to the target node. It sets `/ready = 503`, gracefully transfers all hosted primaries to `InSync` peers (up to `--drain-timeout=30s`), flushes WAL/checkpoints, and exits cleanly (`~2–3s` typical).
-   - *Note:* Sending a second `SIGTERM`/`SIGINT` aborts graceful drain immediately.
-2. Start the upgraded binary on the **same `--data-dir` and `--node-id`**.
-3. Wait until `/ready == 200` AND cluster-wide `inngest_statestore_shards_under_replicated == 0` before advancing to the next node.
+#### Hard Invariants (Must Hold Before Stopping Any Node)
+
+Verify across **every live node** in the pool before initiating a restart (including Node #1):
+
+1. `inngest_statestore_shards_under_replicated == 0` cluster-wide.
+2. `inngest_statestore_shards_single_copy == 0` (every shard has `len(in_sync) >= 2`, and at `under_replicated == 0` all shards are `RF = 3`).
+3. `inngest_statestore_primaries_not_open == 0` and zero shards have `expanding != []` in `/debug/table`.
+4. `/ready == 200` on every node in the pool and `inngest_statestore_node_degraded == 0`.
+5. Free disk headroom (`disk_free_bytes > 30%`) and healthy WAL (`wal_bytes < 2 GiB`) so restarted nodes do not stall behind multi-minute WAL replay (`startup` tail eviction risks full snapshot transfers).
+
+#### Standard Rolling Upgrade Procedure (Zero-RF-Dip)
+
+1. **Pre-stage & verify binary on all hosts first** (zero downtime step): copy the new binary alongside the running one (keeping a `.prev` rollback copy) and verify SHA-256 checksums on every node before restarting any service.
+2. **Pre-flight cluster convergence**: run `inngest statestore status --cluster` (or inspect `/debug/table` and `/metrics`) and confirm all 5 invariants above hold.
+3. **Gracefully stop ONE target node**:
+   - **Recommended for busy pools:** off-load hosted primaries onto `InSync` peers first via planned `inngest statestore admin transfer-primary` (or send a single `SIGTERM`, which sets `/ready = 503`, transfers primaries up to `--drain-timeout=30s`, flushes WAL/checkpoints, and exits within `+10s`).
+   - *Caution with `admin drain`:* `DrainNode` also triggers controller replica evacuation off the draining node after `ReplicaRebalanceSettle` (`15s`). Use `TransferPrimary` + `SIGTERM` for fast binary restarts without migrating multi-GB cold shards; if you use `admin drain --node <id>`, run `admin drain --node <id> --clear` immediately once the upgraded node rejoins.
+   - **Never** send a second `SIGTERM` or `SIGKILL` unless the `--drain-timeout + 10s` grace window has elapsed—aborting graceful shutdown skips checkpoint flushing and extends startup WAL replay.
+4. **Atomically swap binary & start** on the **exact same `--data-dir` and `--node-id`**.
+5. **Wait for full cluster convergence (no fixed timeout shortcut)**:
+   - Poll `/health` (`started: true`) and `/ready == 200` on the restarted node (allow up to `10m` on high-write pools with large WAL replay).
+   - Confirm the live binary checksum matches the staged release.
+   - Poll **every node** in the cluster until `shards_under_replicated == 0`, `shards_single_copy == 0`, `primaries_not_open == 0`, and all `/debug/table` shards have `len(in_sync) >= RF` and `expanding == []` before moving to the next node.
    - *Soak timing benchmark:* Full 6-node rolling restart under `140–250k ops/s` completes in **`96–212s`** (`loops`/`state`, up to `~460s` on heavy 3-AZ cold workloads) with `0` consistency violations.
+
+#### Preemption & Interrupted-Rollout Safeguards
+
+- **Spot / preemptible instances:** Wire cloud termination listeners (e.g., EC2 IMDSv2 `spot/instance-action` 2-minute notice) to immediately trigger `admin drain --node <id>` + primary transfers before termination so Spot nodes never die while holding sole `InSync` ownership or active primaries.
+- **Unexpected failure mid-rollout:** If any node crashes, restarts unexpectedly, or receives a Spot termination notice during or shortly after a rolling upgrade, **halt the rollout immediately**. Wait for replacement and full catchup convergence (`under_replicated == 0`, `single_copy == 0`) before restarting any other node.
+- **Emergency rollout on an already under-replicated cluster:** Never restart a node that appears as the sole `InSync` member (`len(in_sync) == 1`) of any shard. Inspect `/debug/table` first and upgrade lagging/non-sole-`InSync` nodes first, waiting for `under_replicated == 0` before touching healthy sole-`InSync` holders.
 
 #### Rollback Floor & Format Compatibility
 
