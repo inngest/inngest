@@ -6,11 +6,26 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { trackingReadyEvent } from '@/utils/tracking';
 import AnnouncementStack from './AnnouncementStack';
 
-const { tutorialUrl } = vi.hoisted(() => {
-  const tutorialUrl = 'https://www.inngest.com/recording-for-test';
-  vi.stubEnv('VITE_CREATE_AGENT_TUTORIAL_URL', tutorialUrl);
-  return { tutorialUrl };
-});
+const { id, quickstartUrl, webinarUrl } = vi.hoisted(() => ({
+  id: 'early-access',
+  quickstartUrl: 'https://docs.example.com/quickstart',
+  webinarUrl: 'https://webinar.example.com/register',
+}));
+
+vi.mock('./announcements', () => ({
+  announcements: [
+    {
+      id,
+      title: 'Early access',
+      body: [
+        { label: 'Read the quickstart', href: quickstartUrl, coversCard: true },
+        ' or ',
+        { label: 'register for the webinar', href: webinarUrl },
+        '.',
+      ],
+    },
+  ],
+}));
 
 vi.mock('@clerk/tanstack-react-start', () => ({
   useUser: () => ({ user: { externalId: 'user-id' } }),
@@ -19,16 +34,13 @@ vi.mock('@clerk/tanstack-react-start', () => ({
   }),
 }));
 
-const id = 'create-agent-early-access-2026-12';
 const send = vi.fn();
-const docsUrl = 'https://www.inngest.com/docs/labs/agents';
 
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
   window.sessionStorage.clear();
   vi.unstubAllGlobals();
-  vi.useRealTimers();
   send.mockClear();
 });
 
@@ -39,7 +51,6 @@ function renderStack() {
 }
 
 it('tracks both links, a single view per session, and dismissal', () => {
-  vi.setSystemTime(new Date('2026-12-18T21:00:00Z'));
   const { unmount } = renderStack();
   expect(send).not.toHaveBeenCalled();
 
@@ -50,8 +61,8 @@ it('tracks both links, a single view per session, and dismissal', () => {
   );
 
   for (const [label, href] of [
-    ['watch the tutorial', tutorialUrl],
-    ['read the docs', docsUrl],
+    ['Read the quickstart', quickstartUrl],
+    ['register for the webinar', webinarUrl],
   ]) {
     const link = screen.getByRole('link', { name: label });
     expect(link.getAttribute('href')).toBe(href);

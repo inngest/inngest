@@ -49,22 +49,21 @@ export const announcements: Announcement[] = [
   },
 ];
 
-// Set this for the dashboard deploy after the recording page is live.
-const tutorialUrl = import.meta.env.VITE_CREATE_AGENT_TUTORIAL_URL?.trim();
-if (tutorialUrl?.startsWith('https://www.inngest.com/')) {
+// Fill in the published webinar registration URL before merging.
+const webinarUrl = '';
+if (webinarUrl) {
   announcements.unshift({
     id: 'create-agent-early-access-2026-12',
     title: 'create.agent is in early access',
     imageUrl: '/images/announcements/create-agent-early-access.png',
     body: [
-      'To get started, ',
-      { label: 'watch the tutorial', href: tutorialUrl },
-      ' or ',
       {
-        label: 'read the docs',
-        href: 'https://www.inngest.com/docs/labs/agents',
+        label: 'Read the quickstart',
+        href: 'https://www.inngest.com/docs/labs/agents/quick-start',
         coversCard: true,
       },
+      ' or ',
+      { label: 'register for the webinar', href: webinarUrl },
       '.',
     ],
     endDate: '2027-01-18T22:59:59Z',
