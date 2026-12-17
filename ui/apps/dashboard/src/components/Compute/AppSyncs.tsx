@@ -1,3 +1,4 @@
+import { ComputeTable } from './ComputeTable';
 import { useState } from 'react';
 import { Pill } from '@inngest/components/Pill';
 import AppDetailsCard from '@inngest/components/Apps/AppDetailsCard';
@@ -47,25 +48,30 @@ export function AppSyncs({ syncs }: { syncs: AppSync[] }) {
     return <p className="text-muted p-6 text-center">No syncs found</p>;
   return (
     <div className="grid items-start gap-5 lg:grid-cols-[310px_minmax(0,1fr)]">
-      <section className="bg-canvasSubtle rounded-lg p-0.5">
-        <h2 className="text-muted px-4 py-3 text-sm">Sync history</h2>
-        <div className="divide-light border-subtle bg-canvasBase max-h-[60vh] divide-y overflow-auto rounded-md border">
-          {syncs.map((s) => (
-            <button
-              key={s.id}
-              aria-current={sync.id === s.id}
-              onClick={() => select(s.id)}
-              className="hover:bg-canvasSubtle aria-[current=true]:bg-canvasSubtle flex w-full flex-wrap items-center justify-between gap-2 px-4 py-4 text-left"
-            >
-              <span className="space-y-1">
-                <span className="block text-sm">{utc(s.lastSyncedAt)}</span>
-                <code className="text-muted block text-xs">{s.id}</code>
-              </span>
-              <SyncBadge status={s.status} />
-            </button>
-          ))}
-        </div>
-      </section>
+      <ComputeTable
+        rows={syncs}
+        onOpen={(s) => select(s.id)}
+        highlighted={(s) => sync.id === s.id}
+        className="max-h-[60vh] [&_tr>*]:!px-2"
+        empty="No syncs found"
+        columns={[
+          {
+            label: 'Sync history',
+            render: (s) => (
+              <div aria-current={sync.id === s.id}>
+                <span className="block text-xs">{utc(s.lastSyncedAt)}</span>
+                <code
+                  className="text-muted block max-w-40 truncate text-xs"
+                  title={s.id}
+                >
+                  {s.id}
+                </code>
+              </div>
+            ),
+          },
+          { label: 'Status', render: (s) => <SyncBadge status={s.status} /> },
+        ]}
+      />
       <div className="min-w-0 space-y-4">
         {sync.error && (
           <div className="bg-error text-error rounded-md p-4 text-sm">
@@ -98,29 +104,34 @@ export function AppSyncs({ syncs }: { syncs: AppSync[] }) {
           )}
         </AppDetailsCard>
         {sync.status === 'success' && (
-          <section className="bg-canvasSubtle rounded-lg p-0.5">
-            <h2 className="text-muted px-4 py-3 text-sm">
+          <section className="space-y-3">
+            <h2 className="text-sm font-medium">
               {sync.syncedFunctions.length} synced ·{' '}
               {sync.removedFunctions.length} removed
             </h2>
-            <div className="bg-canvasBase border-subtle divide-light max-h-72 divide-y overflow-auto rounded-md border">
-              {[...sync.removedFunctions, ...sync.syncedFunctions].map((fn) => (
-                <div
-                  key={fn.id}
-                  className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
-                >
-                  <span>{fn.name}</span>
-                  <code className="text-muted mr-auto hidden text-xs sm:block">
-                    {fn.slug}
-                  </code>
-                  {sync.removedFunctions.includes(fn) ? (
-                    <span className="text-error text-xs">Removed</span>
-                  ) : (
-                    <span className="text-muted text-xs">Synced</span>
-                  )}
-                </div>
-              ))}
-            </div>
+            <ComputeTable
+              rows={[...sync.removedFunctions, ...sync.syncedFunctions]}
+              className="max-h-72"
+              empty="No functions."
+              columns={[
+                { label: 'Function', render: (fn) => fn.name },
+                {
+                  label: 'Slug',
+                  render: (fn) => (
+                    <code className="text-muted text-xs">{fn.slug}</code>
+                  ),
+                },
+                {
+                  label: 'Status',
+                  render: (fn) =>
+                    sync.removedFunctions.includes(fn) ? (
+                      <span className="text-error">Removed</span>
+                    ) : (
+                      'Synced'
+                    ),
+                },
+              ]}
+            />
           </section>
         )}
         <AppGitCard sync={sync} />

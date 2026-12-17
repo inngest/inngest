@@ -106,6 +106,71 @@ function DeploymentID({ id }: { id: string }) {
   );
 }
 
+export function RecentDeployments({
+  rows,
+  open,
+  viewAll,
+  appScoped = false,
+}: {
+  rows: Deployment[];
+  open: (d: Deployment) => void;
+  viewAll: () => void;
+  appScoped?: boolean;
+}) {
+  return (
+    <section className="min-w-0 space-y-3 [container-type:inline-size]">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-medium">Recent deployments</h2>
+        <Button
+          kind="secondary"
+          size="small"
+          appearance="outlined"
+          label="View all"
+          onClick={viewAll}
+        />
+      </div>
+      <ComputeTable
+        rows={rows}
+        onOpen={open}
+        empty="No recent deployments."
+        className={
+          appScoped
+            ? undefined
+            : '[@container(max-width:500px)]:[&_tr>:nth-child(3)]:hidden [@container(max-width:380px)]:[&_tr>:last-child]:hidden'
+        }
+        columns={[
+          ...(appScoped
+            ? []
+            : [
+                {
+                  label: 'App',
+                  render: (d: Deployment) => (
+                    <div className="font-medium">
+                      <span
+                        className="block max-w-[42cqw] truncate"
+                        title={d.app}
+                      >
+                        {d.app}
+                      </span>
+                      <div className="hidden [@container(max-width:500px)]:block">
+                        <VersionPill version={d.version} />
+                      </div>
+                    </div>
+                  ),
+                },
+              ]),
+          { label: 'Status', render: (d) => <Status status={d.status} /> },
+          {
+            label: 'Version',
+            render: (d) => <VersionPill version={d.version} />,
+          },
+          { label: 'Started', render: elapsed },
+        ]}
+      />
+    </section>
+  );
+}
+
 export function Deployments({
   open,
   appName,

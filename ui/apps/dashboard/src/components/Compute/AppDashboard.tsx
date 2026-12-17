@@ -16,7 +16,14 @@ import {
   YAxis,
 } from 'recharts';
 import { apps, deployments, now, type Deployment } from './fixtures';
-import { DeploymentDetail, Deployments, elapsed, Status } from './Deployments';
+import {
+  DeploymentDetail,
+  Deployments,
+  elapsed,
+  Status,
+  RecentDeployments,
+  VersionPill,
+} from './Deployments';
 import { ResourceUsage } from './Overview';
 import { LogExplorer } from './LogExplorer';
 
@@ -276,38 +283,12 @@ export function AppDashboard({
                       <ResourceUsage days={1} appName={app.name} />
                     </div>
                     <div className="grid gap-4 grid-cols-[repeat(auto-fit,minmax(min(100%,390px),1fr))]">
-                      <section className="bg-canvasSubtle rounded-lg p-0.5">
-                        <div className="flex h-10 items-center justify-between px-4">
-                          <h2 className="text-muted text-sm">
-                            Recent deployments
-                          </h2>
-                          <Button
-                            size="small"
-                            appearance="outlined"
-                            kind="secondary"
-                            label="View all"
-                            onClick={() => setTab('Deployments')}
-                          />
-                        </div>
-                        <div className="bg-canvasBase border-subtle divide-light divide-y rounded-md border">
-                          {history.slice(0, 3).map((d) => (
-                            <button
-                              key={d.id}
-                              onClick={() => setDetail(d)}
-                              className="hover:bg-canvasSubtle flex w-full items-center gap-3 px-4 py-3 text-left text-sm"
-                            >
-                              <span className="flex-1 font-medium">
-                                {d.version}
-                              </span>
-                              <Status status={d.status} />
-                              <span className="text-muted w-24 text-right text-xs">
-                                {elapsed(d)}
-                              </span>
-                              <RiArrowRightSLine size={16} />
-                            </button>
-                          ))}
-                        </div>
-                      </section>
+                      <RecentDeployments
+                        rows={history.slice(0, 3)}
+                        open={setDetail}
+                        viewAll={() => setTab('Deployments')}
+                        appScoped
+                      />
                       <section className="bg-canvasSubtle rounded-lg p-0.5">
                         <div className="flex h-10 items-center justify-between px-4">
                           <h2 className="text-muted text-sm">App details</h2>
@@ -329,7 +310,6 @@ export function AppDashboard({
                             <span className="text-muted ml-auto text-xs">
                               {utc(latestSync.lastSyncedAt)}
                             </span>
-                            <RiArrowRightSLine size={16} />
                           </button>
                           <dl className="grid grid-cols-2 gap-3 p-4 text-sm">
                             {[
@@ -412,7 +392,15 @@ export function AppDashboard({
                           />
                         ),
                       },
-                      { label: 'App version', render: (w) => w.appVersion },
+                      {
+                        label: 'App version',
+                        render: (w) =>
+                          w.appVersion ? (
+                            <VersionPill version={w.appVersion} />
+                          ) : (
+                            '—'
+                          ),
+                      },
                       {
                         label: 'Concurrency limit',
                         render: (w) => w.maxWorkerConcurrency,

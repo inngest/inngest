@@ -1,5 +1,5 @@
 import { useCopyToClipboard } from '@inngest/components/hooks/useCopyToClipboard';
-import { ComputeLabel } from './ComputeLabel';
+import { ComputeTable } from './ComputeTable';
 import { CopyButton } from '@inngest/components/CopyButton';
 import {
   Tooltip,
@@ -12,7 +12,6 @@ import { Button } from '@inngest/components/Button';
 import { Pill } from '@inngest/components/Pill';
 import {
   RiErrorWarningLine,
-  RiArrowRightSLine,
   RiFileList2Line,
   RiBox3Line,
   RiRefreshLine,
@@ -55,7 +54,7 @@ function Volume({
     >
       <div className="flex h-16 items-end gap-0.5">
         {buckets.map(({ stdout, stderr }, i) => (
-          <Tooltip key={i} delayDuration={70}>
+          <Tooltip key={i} delayDuration={70} disableHoverableContent>
             <TooltipTrigger asChild>
               <div className="border-subtle hover:bg-canvasSubtle flex h-full flex-1 flex-col justify-end border-b">
                 <span
@@ -69,8 +68,11 @@ function Volume({
               </div>
             </TooltipTrigger>
             <TooltipContent
+              side="right"
+              align="start"
+              sideOffset={8}
               hasArrow={false}
-              className="bg-transparent p-0"
+              className="pointer-events-none bg-transparent p-0"
               collisionPadding={12}
             >
               <MetricTooltip
@@ -121,121 +123,79 @@ function Dot({ stream }: { stream: LogLine['stream'] }) {
     />
   );
 }
-const compactColumns =
-  'grid grid-cols-[100px_72px_88px_minmax(0,1fr)_24px] gap-5 items-center pl-8 pr-3';
-const columns =
-  'grid grid-cols-[128px_74px_118px_88px_minmax(0,1fr)_24px] gap-3 items-center pl-8 pr-4';
-function Line({
+function LogDetails({
   line,
-  long,
   onFocus,
-  compact,
 }: {
-  compact: boolean;
   line: LogLine;
-  long: boolean;
   onFocus?: () => void;
 }) {
-  const { message, json, error } = describeLine(line);
-  const [expanded, setExpanded] = useState(false);
-  const { isCopying, handleCopyClick } = useCopyToClipboard();
+  const { json } = describeLine(line);
   const [formatted, setFormatted] = useState(false);
-  const content = (
-    <>
-      {line.partial && (
-        <Pill
-          icon={<RiFileList2Line size={12} />}
-          iconSide="left"
-          className="mr-2"
-        >
-          Partial
-        </Pill>
-      )}
+  return (
+    <div className="mx-8 mb-4 min-w-0 text-xs">
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap leading-5 [overflow-wrap:anywhere]">
+        {json && formatted
+          ? JSON.stringify(JSON.parse(line.body), null, 2)
+          : line.body || <span className="text-muted italic">Empty line</span>}
+      </pre>{' '}
+      <div className="text-muted flex flex-wrap items-center gap-x-4 gap-y-1 pt-2">
+        <time dateTime={line.timestamp}>
+          {line.timestamp.replace('T', ' ').replace('Z', ' UTC')}
+        </time>
+        {onFocus ? (
+          <button className="text-link" onClick={onFocus}>
+            Show only {line.instanceID}
+          </button>
+        ) : (
+          <code>{line.instanceID}</code>
+        )}
+        {json && (
+          <button
+            className="text-link ml-auto"
+            onClick={() => setFormatted(!formatted)}
+          >
+            {formatted ? 'Show raw' : 'Format JSON'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LogMessage({ line, expanded }: { line: LogLine; expanded: boolean }) {
+  const { message, error } = describeLine(line);
+  const { isCopying, handleCopyClick } = useCopyToClipboard();
+  return (
+    <div className="flex items-start gap-2">
       <code
         className={cn(
-          'whitespace-pre-wrap [overflow-wrap:anywhere]',
+          'min-w-0 flex-1 whitespace-pre-wrap leading-5 [overflow-wrap:anywhere]',
           error && 'text-error',
         )}
       >
+        {line.partial && (
+          <Pill
+            icon={<RiFileList2Line size={12} />}
+            iconSide="left"
+            className="mr-2"
+          >
+            Partial
+          </Pill>
+        )}
         {expanded
-          ? json && formatted
-            ? 'Formatted JSON'
-            : 'Raw output'
+          ? 'Raw output'
           : message.length > 240
           ? message.slice(0, 240) + '…'
           : message || <span className="text-muted italic">Empty line</span>}
       </code>
-    </>
-  );
-  return (
-    <div
-      className={cn(
-        'group relative border-light border-t first:border-0',
-        expanded &&
-          'bg-canvasBase before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary-moderate',
-        error && !expanded && 'bg-error',
-      )}
-    >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}
-        className={cn(
-          compact ? compactColumns : columns,
-          !expanded && 'hover:bg-canvasSubtle',
-          'relative w-full min-h-9 items-start py-1.5 text-left text-xs leading-6',
-        )}
-      >
-        <RiArrowRightSLine
-          className={cn(
-            'text-muted absolute left-2 top-2.5',
-            expanded && 'rotate-90',
-          )}
-          size={15}
-        />
-        <time
-          className="text-muted font-mono"
-          dateTime={line.timestamp}
-          title={line.timestamp}
-        >
-          {long && !compact
-            ? line.timestamp.slice(5, 19).replace('T', ' ')
-            : line.timestamp.slice(11, 23)}
-        </time>
-        {compact ? (
-          <Pill
-            appearance="outlined"
-            className="text-subtle mt-0.5 justify-self-start gap-1 px-1.5"
-            iconSide="left"
-            icon={
-              line.kind === 'deploy' ? (
-                <RiLoopRightLine size={13} aria-hidden="true" />
-              ) : (
-                <RiBox3Line size={13} aria-hidden="true" />
-              )
-            }
-          >
-            {line.kind === 'deploy' ? 'Sync' : 'Build'}
-          </Pill>
-        ) : (
-          <>
-            <span className="capitalize">{line.kind}</span>
-            <code className="truncate">{line.instanceID}</code>
-          </>
-        )}
-        <code>
-          <Dot stream={line.stream} />
-          {line.stream}
-        </code>
-
-        <span className="min-w-0">{content}</span>
-      </button>
       <span
+        onClick={(e) => e.stopPropagation()}
         className={cn(
-          'absolute right-3 top-1.5 focus-within:opacity-100 group-hover:opacity-100',
-          !isCopying &&
-            !expanded &&
-            'opacity-0 [@media(hover:none)]:opacity-100',
+          'focus-within:opacity-100',
+          !expanded &&
+            !isCopying &&
+            'opacity-0 [tr:hover_&]:opacity-100 [@media(hover:none)]:opacity-100',
         )}
       >
         <CopyButton
@@ -247,38 +207,115 @@ function Line({
           handleCopyClick={handleCopyClick}
         />
       </span>
-      {expanded && (
-        <div className="mx-8 mb-4 min-w-0 text-xs">
-          <pre className="max-h-64 overflow-auto whitespace-pre-wrap leading-5 [overflow-wrap:anywhere]">
-            {json && formatted
-              ? JSON.stringify(JSON.parse(line.body), null, 2)
-              : line.body || (
-                  <span className="text-muted italic">Empty line</span>
-                )}
-          </pre>{' '}
-          <div className="text-muted flex flex-wrap items-center gap-x-4 gap-y-1 pt-2">
-            <time dateTime={line.timestamp}>
-              {line.timestamp.replace('T', ' ').replace('Z', ' UTC')}
-            </time>
-            {onFocus ? (
-              <button className="text-link" onClick={onFocus}>
-                Show only {line.instanceID}
-              </button>
-            ) : (
-              <code>{line.instanceID}</code>
-            )}
-            {json && (
-              <button
-                className="text-link ml-auto"
-                onClick={() => setFormatted(!formatted)}
-              >
-                {formatted ? 'Show raw' : 'Format JSON'}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
     </div>
+  );
+}
+
+function LogTable({
+  lines,
+  compact,
+  long,
+  onFocus,
+  empty,
+}: {
+  lines: LogLine[];
+  compact: boolean;
+  long: boolean;
+  onFocus?: (id: string) => void;
+  empty: string;
+}) {
+  // Equal timestamps are valid. Use position within this query's ordered pages.
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const rows = lines.map((line, i) => ({ line, id: String(i) }));
+  type Entry = (typeof rows)[number];
+  return (
+    <ComputeTable
+      rows={rows}
+      empty={empty}
+      className="[&_table]:min-w-[700px] [&_td]:text-xs [&_th:last-child]:w-full [&_tr:has(.text-error)]:bg-error"
+      onOpen={({ id }) =>
+        setExpanded((ids) =>
+          ids.includes(id) ? ids.filter((i) => i !== id) : [...ids, id],
+        )
+      }
+      expansion={{
+        ids: expanded,
+        render: ({ line }) => (
+          <LogDetails
+            line={line}
+            onFocus={onFocus ? () => onFocus(line.instanceID) : undefined}
+          />
+        ),
+      }}
+      columns={[
+        {
+          label: 'Time (UTC)',
+          render: ({ line, id }) => (
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-expanded={expanded.includes(id)}
+              className="text-muted font-mono"
+            >
+              <time dateTime={line.timestamp} title={line.timestamp}>
+                {long && !compact
+                  ? line.timestamp.slice(5, 19).replace('T', ' ')
+                  : line.timestamp.slice(11, 23)}
+              </time>
+            </button>
+          ),
+        },
+        ...(compact
+          ? [
+              {
+                label: 'Stage',
+                render: ({ line }: Entry) => (
+                  <Pill
+                    appearance="outlined"
+                    className="text-subtle mt-0.5 justify-self-start gap-1 px-1.5"
+                    iconSide="left"
+                    icon={
+                      line.kind === 'deploy' ? (
+                        <RiLoopRightLine size={13} aria-hidden="true" />
+                      ) : (
+                        <RiBox3Line size={13} aria-hidden="true" />
+                      )
+                    }
+                  >
+                    {line.kind === 'deploy' ? 'Sync' : 'Build'}
+                  </Pill>
+                ),
+              },
+            ]
+          : [
+              {
+                label: 'Kind',
+                render: ({ line }: Entry) => (
+                  <span className="capitalize">{line.kind}</span>
+                ),
+              },
+              {
+                label: 'Instance',
+                render: ({ line }: Entry) => <code>{line.instanceID}</code>,
+              },
+            ]),
+        {
+          label: 'Stream',
+          render: ({ line }) => (
+            <code>
+              <Dot stream={line.stream} />
+              {line.stream}
+            </code>
+          ),
+        },
+        {
+          label: 'Message',
+          render: ({ line, id }) => (
+            <LogMessage line={line} expanded={expanded.includes(id)} />
+          ),
+        },
+      ]}
+    />
   );
 }
 
@@ -416,50 +453,20 @@ export function LogExplorer({
         />
       </div>
       {!compact && <Volume lines={lines} start={start} end={end} />}
-      <div className="bg-canvasSubtle overflow-x-auto rounded-lg p-0.5 pt-0">
-        <div className={compact ? 'min-w-[578px]' : 'min-w-[760px]'}>
-          <div
-            className={cn(
-              compact ? compactColumns : columns,
-              'text-muted h-9 text-xs font-medium',
-            )}
-          >
-            {(compact
-              ? ['Time (UTC)', 'Stage', 'Stream', 'Message']
-              : ['Time (UTC)', 'Kind', 'Instance', 'Stream', 'Message']
-            ).map((title) => (
-              <span key={title}>
-                <ComputeLabel label={title} />
-              </span>
-            ))}
-          </div>
-          <div
-            key={JSON.stringify([request, errorsOnly])}
-            className="border-subtle bg-canvasBase overflow-hidden rounded-md border"
-          >
-            {lines.map((line, i) => (
-              <Line
-                key={i}
-                line={line}
-                compact={compact}
-                long={end - start >= 86400000}
-                onFocus={
-                  canFocus ? () => setInstance(line.instanceID) : undefined
-                }
-              />
-            ))}
-            {!lines.length && (
-              <p className="text-muted p-8 text-center text-sm">
-                {logs.isPending
-                  ? 'Loading logs…'
-                  : logs.isError
-                  ? 'Unable to load logs. Try refreshing.'
-                  : 'No lines match these filters and time range.'}
-              </p>
-            )}
-          </div>
-        </div>
-      </div>
+      <LogTable
+        key={JSON.stringify([request, errorsOnly])}
+        lines={lines}
+        compact={compact}
+        long={end - start >= 86400000}
+        onFocus={canFocus ? setInstance : undefined}
+        empty={
+          logs.isPending
+            ? 'Loading logs…'
+            : logs.isError
+            ? 'Unable to load logs. Try refreshing.'
+            : 'No lines match these filters and time range.'
+        }
+      />
       {logs.isError && !!lines.length && (
         <div role="alert">Could not update logs. Try again.</div>
       )}

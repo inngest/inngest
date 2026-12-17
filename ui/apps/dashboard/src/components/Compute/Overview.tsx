@@ -3,9 +3,8 @@ import { Card } from '@inngest/components/Card';
 import { ComputeTable } from './ComputeTable';
 import { MetricTooltip } from './MetricTooltip';
 import { useState } from 'react';
-import { Button } from '@inngest/components/Button';
 import { Pill } from '@inngest/components/Pill';
-import { RiArrowRightSLine, RiErrorWarningFill } from '@remixicon/react';
+import { RiErrorWarningFill } from '@remixicon/react';
 import {
   ResponsiveContainer,
   LineChart,
@@ -17,7 +16,7 @@ import {
 } from 'recharts';
 import { apps, deployments, now, type Deployment } from './fixtures';
 import { Filter, Search } from './Controls';
-import { Status, VersionPill, elapsed } from './Deployments';
+import { Status, RecentDeployments, elapsed } from './Deployments';
 
 type App = (typeof apps)[number];
 export function ResourceUsage({
@@ -253,10 +252,6 @@ function HostedApps({ open }: { open: (app: App) => void }) {
               </span>
             ),
           },
-          {
-            label: '',
-            render: () => <RiArrowRightSLine size={16} aria-hidden="true" />,
-          },
         ]}
       />
     </section>
@@ -318,38 +313,11 @@ export function Overview({
       </div>
       <div className="grid grid-cols-1 gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]">
         <ResourceUsage days={days} />
-        <section className="bg-canvasSubtle flex min-w-0 flex-col rounded-lg p-0.5 [container-type:inline-size]">
-          <div className="flex h-10 items-center justify-between px-4">
-            <h2 className="text-muted text-sm">Recent deployments</h2>
-            <Button
-              kind="secondary"
-              size="small"
-              appearance="outlined"
-              label="View all"
-              onClick={viewAll}
-            />
-          </div>
-          <div className="border-subtle bg-canvasBase divide-light grid flex-1 auto-rows-fr divide-y overflow-hidden rounded-md border">
-            {recent.slice(0, 4).map((d) => (
-              <button
-                key={d.id}
-                className="hover:bg-canvasSubtle grid w-full grid-cols-[minmax(0,1fr)_6rem_5rem] items-center justify-items-start gap-3 px-4 py-2.5 text-left text-sm focus-visible:outline-offset-[-2px] [@container(max-width:420px)]:grid-cols-[minmax(0,1fr)_5.75rem_4rem] [@container(max-width:420px)]:gap-1.5 [@container(max-width:420px)]:px-2 [@container(max-width:340px)]:grid-cols-[minmax(0,1fr)_auto]"
-                onClick={() => openDeployment(d)}
-              >
-                <span className="w-full truncate font-medium" title={d.app}>
-                  {d.app}
-                  <span className="mt-1 flex">
-                    <VersionPill version={d.version} />
-                  </span>
-                </span>
-                <Status status={d.status} />
-                <span className="text-muted justify-self-end whitespace-nowrap text-xs tabular-nums [@container(max-width:340px)]:hidden">
-                  {elapsed(d)}
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
+        <RecentDeployments
+          rows={recent.slice(0, 4)}
+          open={openDeployment}
+          viewAll={viewAll}
+        />
       </div>
       <HostedApps open={openApp} />
     </div>
