@@ -3,6 +3,7 @@ package coldqueue
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -30,6 +31,38 @@ func recordDefragDropped(stats *DefragStats, ownerKind uint8, dropped []ColdItem
 			}
 			stats.DroppedWheelByPtr[it.PointerHash]++
 		}
+	}
+}
+
+// recordMove runs after the segment swap.  a failed write can leave a
+// durable slot installed, so the return error alone cannot identify a move.
+func (stats *DefragStats) recordMove(orig, dest *coldSegRef, items []ColdItem, pages []uint16, limit int, scrubOnly, ageRewrite bool) {
+	switch {
+	case ageRewrite:
+		stats.AgeRewrites++
+	case scrubOnly:
+		stats.ScrubRewrites++
+	default:
+		stats.SparseRewrites++
+	}
+	stats.Survivors += len(items)
+	n := min(len(items), limit-len(stats.Relocations))
+	if n <= 0 {
+		return
+	}
+	target := ColdLocHint{BlockID: dest.blockID, BlockEpoch: dest.blockEpoch, BlockType: dest.blockType, SlotOrPage: dest.slotIdx, Valid: true}
+	stats.Relocations = slices.Grow(stats.Relocations, n)
+	for i := range n {
+		if dest.blockType != BlockTypeFIFOSharedSlab {
+			target.SlotOrPage = pages[i]
+		}
+		stats.Relocations = append(stats.Relocations, Relocation{
+			ColdIndexKey: coldIndexKeyOf(items[i]),
+			VShard:       orig.vshard,
+			IsWheel:      orig.ownerKind == SlotOwnerWheel,
+			AtMS:         items[i].AtMS,
+			Destination:  target,
+		})
 	}
 }
 
@@ -64,10 +97,6 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 	if maxScrub <= 0 {
 		maxScrub = defaultDefragMaxScrubBlk
 	}
-	var scrubBarrier uint64
-	if isDead != nil {
-		scrubBarrier = opts.ScrubBarrierLSN
-	}
 
 	type defragCand struct {
 		blockID    uint32
@@ -75,10 +104,11 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		ageRewrite bool
 	}
 	type scrubCand struct {
-		blockID    uint32
-		blockType  BlockType
-		minLSN     uint64
-		ageRewrite bool
+		blockID      uint32
+		blockType    BlockType
+		minLSN       uint64
+		ageRewrite   bool
+		emptyRetryMS int64
 	}
 
 	// Collect candidate block IDs under s.mu (deterministic order).
@@ -101,6 +131,27 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 	var sharedCands []defragCand
 	var dedCands []defragCand
 	var scrubCands []scrubCand
+	addScrub := func(id uint32, meta *BlockMeta, minLSN uint64) {
+		if minLSN == 0 {
+			return
+		}
+		age := minLSN < opts.MinAgeRewriteLSN && minLSN < opts.ScrubBarrierLSN
+		if !age && minLSN > opts.MaxDeadLSN {
+			return
+		}
+		cand := scrubCand{blockID: id, blockType: meta.BlockType, minLSN: minLSN, ageRewrite: age}
+		// skip the block before it takes a scrub slot.  age rewrites
+		// must still advance the LSN for tombstone collection.
+		if !age && opts.WheelScrubCooldownMS > 0 && meta.scrubRetryMS != 0 {
+			if meta.BlockType == BlockTypeWheelBucket && opts.NowMS < meta.scrubRetryMS {
+				return
+			}
+			if !meta.wheelScrubPending {
+				cand.emptyRetryMS = meta.scrubRetryMS
+			}
+		}
+		scrubCands = append(scrubCands, cand)
+	}
 
 	for id, meta := range s.blocks {
 		if meta.State != BlockStateSealed || meta.PinnedCount > 0 || meta.ReadPins > 0 {
@@ -124,39 +175,14 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 						}
 					}
 				}
-				if effMinLSN > 0 {
-					deadScrub := opts.MaxDeadLSN > 0 && effMinLSN <= opts.MaxDeadLSN
-					ageRewrite := opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 &&
-						effMinLSN < opts.MinAgeRewriteLSN && effMinLSN < opts.ScrubBarrierLSN
-					if deadScrub || ageRewrite {
-						scrubCands = append(scrubCands, scrubCand{
-							blockID:    id,
-							blockType:  BlockTypeFIFOSharedSlab,
-							minLSN:     effMinLSN,
-							ageRewrite: ageRewrite,
-						})
-					}
-				}
+				addScrub(id, meta, effMinLSN)
 			}
 		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
 			if meta.TotalItems > 0 && meta.LiveItems*10 < meta.TotalItems {
 				dedCands = append(dedCands, defragCand{blockID: id})
 			} else if isDead != nil && meta.Seg != nil && meta.Seg.live && meta.Seg.consumedIdx < meta.Seg.totalItems &&
 				(opts.MaxDeadLSN > 0 || (opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0)) {
-				effMinLSN := meta.Seg.effectiveMinLSN()
-				if effMinLSN > 0 {
-					deadScrub := opts.MaxDeadLSN > 0 && effMinLSN <= opts.MaxDeadLSN
-					ageRewrite := opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 &&
-						effMinLSN < opts.MinAgeRewriteLSN && effMinLSN < opts.ScrubBarrierLSN
-					if deadScrub || ageRewrite {
-						scrubCands = append(scrubCands, scrubCand{
-							blockID:    id,
-							blockType:  meta.BlockType,
-							minLSN:     effMinLSN,
-							ageRewrite: ageRewrite,
-						})
-					}
-				}
+				addScrub(id, meta, meta.Seg.effectiveMinLSN())
 			}
 		}
 	}
@@ -166,6 +192,11 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 	sort.Slice(dedCands, func(i, j int) bool { return dedCands[i].blockID < dedCands[j].blockID })
 	if len(scrubCands) > 0 {
 		sort.Slice(scrubCands, func(i, j int) bool {
+			// blocks with no dead items go last.  otherwise the same live
+			// blocks can take every slot when the interval exceeds the delay.
+			if scrubCands[i].emptyRetryMS != scrubCands[j].emptyRetryMS {
+				return scrubCands[i].emptyRetryMS < scrubCands[j].emptyRetryMS
+			}
 			if scrubCands[i].minLSN != scrubCands[j].minLSN {
 				return scrubCands[i].minLSN < scrubCands[j].minLSN
 			}
@@ -192,7 +223,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, opts.CanStampScrubBarrier, isDead, &stats)
+		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, opts, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -205,7 +236,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, opts.CanStampScrubBarrier, isDead, &stats)
+		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, opts, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -227,7 +258,7 @@ func (s *ODirectFIFOWheelStore) defragCopyRecoverableLocked(seg *coldSegRef) boo
 	return seg.consumedIdx == 0 || s.checkpointCutIncludesSegLocked(seg) || s.checkpointNamesSegLocked(seg)
 }
 
-func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, canStampScrubBarrier func() bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, opts DefragOptions, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	type slotSnap struct {
 		seg         *coldSegRef
 		slotIdx     uint16
@@ -326,7 +357,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		totalSurviving += len(live)
 		results = append(results, slotResult{snap: rr.snap, surviving: live, dropped: dropped})
 	}
-	canStampBarrier := canStampScrubBarrier == nil || canStampScrubBarrier()
+	canStampBarrier := opts.CanStampScrubBarrier == nil || opts.CanStampScrubBarrier()
 
 	// Step 3: Under s.mu, write surviving slots to a fresh 0x11 block, swap chain pointers,
 	// yield before retiring source, and retire the old 0x11 block in O(1).
@@ -358,7 +389,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		return false, nil
 	}
 
-	if scrubOnly && !ageRewrite && totalSurviving > 0 && totalDropped == 0 {
+	if scrubOnly && !ageRewrite && totalSurviving > 0 && meta.skipScrubLocked(opts, totalDropped, totalSurviving+totalDropped) {
 		meta.ReadPins--
 		s.maybeRecycleDeferredLocked(meta)
 		s.mu.Unlock()
@@ -408,8 +439,8 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 			continue
 		}
 		newBarrier := orig.scrubBarrierLSN
-		if canStampBarrier && scrubBarrierLSN > newBarrier {
-			newBarrier = scrubBarrierLSN
+		if isDead != nil && canStampBarrier && opts.ScrubBarrierLSN > newBarrier {
+			newBarrier = opts.ScrubBarrierLSN
 		}
 		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving, newBarrier)
 		if newSeg != nil {
@@ -427,6 +458,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 				return false, err
 			}
 			s.replaceSegLocked(orig, newSeg)
+			stats.recordMove(orig, newSeg, res.surviving, nil, opts.MaxRelocations, scrubOnly, ageRewrite)
 			recordDefragDropped(stats, orig.ownerKind, res.dropped)
 			orig.live = false
 			if int(res.snap.slotIdx) < SharedSlotsPerBlock && meta.Slots[res.snap.slotIdx] == orig {
@@ -484,7 +516,21 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	return freed, nil
 }
 
-func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, canStampScrubBarrier func() bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+// skipScrubLocked delays a small rewrite once so a draining bucket can
+// empty first.  an empty scan also leaves a slot for the next block.
+func (m *BlockMeta) skipScrubLocked(opts DefragOptions, dropped, total int) bool {
+	if opts.WheelScrubCooldownMS <= 0 {
+		return dropped == 0
+	}
+	if dropped > 0 && (m.BlockType != BlockTypeWheelBucket || m.wheelScrubPending || 4*dropped >= total) {
+		return false
+	}
+	m.scrubRetryMS = min(opts.NowMS, math.MaxInt64-opts.WheelScrubCooldownMS) + opts.WheelScrubCooldownMS
+	m.wheelScrubPending = dropped > 0
+	return true
+}
+
+func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, opts DefragOptions, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	// Step 1: Pin source 0x10/0x12 block and snapshot state.
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
@@ -569,7 +615,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		surviving = append(surviving, it)
 		survivingBytes += sz
 	}
-	canStampBarrier := canStampScrubBarrier == nil || canStampScrubBarrier()
+	canStampBarrier := opts.CanStampScrubBarrier == nil || opts.CanStampScrubBarrier()
 
 	// Step 3: Under s.mu, verify no concurrent mutation, write compacted replacement,
 	// swap chain reference, yield before retiring source, and retire the old block in O(1).
@@ -612,7 +658,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		return freed, nil
 	}
 
-	if scrubOnly && !ageRewrite && len(dropped) == 0 {
+	if scrubOnly && !ageRewrite && meta.skipScrubLocked(opts, len(dropped), len(dropped)+len(surviving)) {
 		meta.ReadPins--
 		s.maybeRecycleDeferredLocked(meta)
 		s.mu.Unlock()
@@ -627,14 +673,19 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	newBarrier := orig.scrubBarrierLSN
-	if canStampBarrier && scrubBarrierLSN > newBarrier {
-		newBarrier = scrubBarrierLSN
+	if isDead != nil && canStampBarrier && opts.ScrubBarrierLSN > newBarrier {
+		newBarrier = opts.ScrubBarrierLSN
 	}
+	maxHints := opts.MaxRelocations
 	var newSeg *coldSegRef
+	var pages []uint16
 	if survivingBytes <= SharedSlotPayloadCap {
 		newSeg, err = s.writeCompactedSharedSlotLocked(orig, surviving, newBarrier)
 	} else {
-		newSeg, err = s.writeCompactedDedicatedBlockLocked(orig, surviving, newBarrier)
+		if maxHints > len(stats.Relocations) {
+			pages = make([]uint16, min(len(surviving), maxHints-len(stats.Relocations)))
+		}
+		newSeg, err = s.writeCompactedDedicatedBlockLocked(orig, surviving, newBarrier, pages)
 	}
 	if err != nil {
 		if newSeg != nil {
@@ -643,6 +694,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 				// Slot data is already durable and recorded in destination meta.Slots;
 				// complete pointer swap so destination slot is never orphaned.
 				s.replaceSegLocked(orig, newSeg)
+				stats.recordMove(orig, newSeg, surviving, pages, maxHints, scrubOnly, ageRewrite)
 				recordDefragDropped(stats, orig.ownerKind, dropped)
 				orig.live = false
 				meta.Seg = nil
@@ -681,6 +733,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	s.replaceSegLocked(orig, newSeg)
+	stats.recordMove(orig, newSeg, surviving, pages, maxHints, scrubOnly, ageRewrite)
 	recordDefragDropped(stats, orig.ownerKind, dropped)
 	orig.live = false
 	meta.Seg = nil
@@ -1025,7 +1078,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	return newSeg, nil
 }
 
-func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSegRef, items []ColdItem, scrubBarrierLSN uint64) (*coldSegRef, error) {
+func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSegRef, items []ColdItem, scrubBarrierLSN uint64, pages []uint16) (*coldSegRef, error) {
 	if orig.ownerKind == SlotOwnerFIFO && orig.lane == LanePriority && len(items) > 1 {
 		sort.Slice(items, func(i, j int) bool { return comparePriorityItems(items[i], items[j]) })
 	}
@@ -1109,8 +1162,11 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	db.resetGen = allocGen
 	reserved = false
 
-	for _, it := range items {
-		_, ok, err := s.appendToDedicatedLocked(db, it)
+	for i, it := range items {
+		hint, ok, err := s.appendToDedicatedLocked(db, it)
+		if i < len(pages) {
+			pages[i] = hint.SlotOrPage
+		}
 		if err != nil || !ok {
 			s.detachDedicatedLocked(db)
 			s.freeBlockLocked(meta.BlockID, false)

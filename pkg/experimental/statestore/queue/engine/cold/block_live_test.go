@@ -382,6 +382,7 @@ func TestDefragStepAndItemsLiveItemsExact(t *testing.T) {
 	ds, err := s.DefragStepItems(ctx, DefragOptions{
 		NowMS:          clk.NowMS(),
 		MaxDeadLSN:     lsn,
+		MaxRelocations: 3,
 		MaxScrubBlocks: 4,
 	}, isDead)
 	if err != nil {
@@ -389,6 +390,22 @@ func TestDefragStepAndItemsLiveItemsExact(t *testing.T) {
 	}
 	if ds.BlocksReclaimed != 2 || ds.DroppedFIFOByPtr[ptrFIFO] != 4 || ds.DroppedWheelByPtr[PointerHashFromUint64(600)] != 5 {
 		t.Fatalf("DefragStepItems stats=%+v, want reclaimed=2 fifo=4 wheel=5", ds)
+	}
+	if len(ds.Relocations) != 3 {
+		t.Fatalf("got %d relocations for three survivors", len(ds.Relocations))
+	}
+	before := s.InspectionStats()
+	for _, move := range ds.Relocations {
+		if !move.Destination.Valid || move.IsWheel != (move.PointerHash != ptrFIFO) {
+			t.Fatalf("wrong destination %+v", move)
+		}
+		item, found, err := s.ReadItemAt(ctx, move.VShard, move.PointerHash, move.ItemIDHash, move.EnqueueLSN, move.LastMutLSN, move.AtMS, move.Destination)
+		if err != nil || !found || item.ItemIDHash != move.ItemIDHash {
+			t.Fatalf("read relocated item %+v, found=%t err=%v", move, found, err)
+		}
+	}
+	if after := s.InspectionStats(); after.StaleHints != before.StaleHints || after.LiveHintMisses != before.LiveHintMisses {
+		t.Fatalf("relocated item needed fallback, before=%+v after=%+v", before, after)
 	}
 	// Surviving items: 2 FIFO + 1 wheel = 3 LiveItems total!
 	if st := s.Stats(); st.LiveItems != 3 {

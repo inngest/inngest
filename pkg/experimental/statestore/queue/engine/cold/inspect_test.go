@@ -1583,6 +1583,19 @@ func TestReadItemAt_FallbackAfterAdvanceWheelPartialPromotion(t *testing.T) {
 		t.Fatalf("ReadItemAt(dueItem2): ok=%v err=%v", ok2, err)
 	}
 	assertItemsEqual(t, got2, dueItem2)
+
+	// the first request already searched the live L1 block.  the other
+	// request still needs that block after the first item moves to L0.
+	batch := []ReadItemReq{wheelLookup(futureItem), wheelLookup(dueItem2)}
+	batch[0].Hint = oldHint
+	before := s.InspectionStats()
+	out, err := s.ReadItemsBatch(ctx, 1, batch)
+	if err != nil || len(out) != 2 || !out[0].Found || !out[1].Found || s.InspectionStats().LiveHintMisses-before.LiveHintMisses != 1 {
+		t.Fatalf("batch after partial promotion, err %v, stats %+v", err, s.InspectionStats())
+	}
+	assertItemsEqual(t, out[0].Item, futureItem)
+	assertItemsEqual(t, out[1].Item, dueItem2)
+
 }
 
 func TestReadItemAtAndEstimatePosition_StaleCopyShadowing(t *testing.T) {
@@ -1753,7 +1766,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		}
 
 		// Old physical location is retired (!matched on direct readPinnedSegment).
-		if matched, err := s.readPinnedSegment(1, true, oldLoc.blockID, oldLoc.blockEpoch, oldLoc.blockType, oldLoc.slotIdx, 0, true,
+		if matched, err := s.readPinnedSegment(1, true, oldLoc.blockID, oldLoc.blockEpoch, oldLoc.blockType, oldLoc.slotIdx, hintWindow{}, true,
 			func([]ColdItem, bool) bool { return false }); err != nil || matched {
 			t.Fatalf("old physical loc should be retired: matched=%v err=%v", matched, err)
 		}
@@ -2142,6 +2155,14 @@ func TestReadItemAt_WheelFallbackCascadeOrder(t *testing.T) {
 					if (worker+iter)%2 == 1 {
 						hint = staleZeroTypeHint
 					}
+					req := wheelLookup(target)
+					req.Hint = hint
+					results, batchErr := s.ReadItemsBatch(ctx, 1, []ReadItemReq{req, req})
+					if batchErr != nil || len(results) != 2 || !results[0].Found || !results[1].Found ||
+						string(results[0].Item.Payload) != string(target.Payload) || string(results[1].Item.Payload) != string(target.Payload) {
+						errCh <- fmt.Errorf("round %d worker %d lost a batch item during cascade, err %v", round, worker, batchErr)
+						return
+					}
 					got, ok, err := s.ReadItemAt(ctx, 1, ptr, target.ItemIDHash, target.EnqueueLSN, 0, 0, hint)
 					if err != nil {
 						errCh <- fmt.Errorf("round %d worker %d hint=%+v: err=%v", round, worker, hint, err)
@@ -2341,16 +2362,16 @@ func TestReadItemAtWithDedicatedHintReadsOneWindow(t *testing.T) {
 		t.Fatalf("ReadItemAt with a 0x10 hint read %d bytes, want 1..%d", read, oneWindowBytes)
 	}
 
-	// without the item's LSNs the hinted read is still one window.
+	// a missing due time does not invalidate the current mutation LSN.
 	before = s.Stats().BytesRead
-	got, ok, err = s.ReadItemAt(ctx, 1, ptr, target.ItemIDHash, target.EnqueueLSN, 0, 0, hint)
+	got, ok, err = s.ReadItemAt(ctx, 1, ptr, target.ItemIDHash, target.EnqueueLSN, target.EnqueueLSN, 0, hint)
 	read = s.Stats().BytesRead - before
 	if err != nil || !ok {
-		t.Fatalf("ReadItemAt without LSNs: ok=%v err=%v", ok, err)
+		t.Fatalf("ReadItemAt without a due time: ok=%v err=%v", ok, err)
 	}
 	assertItemsEqual(t, got, target)
 	if read > oneWindowBytes {
-		t.Fatalf("ReadItemAt with a 0x10 hint and no LSNs read %d bytes, want <= %d", read, oneWindowBytes)
+		t.Fatalf("ReadItemAt with a 0x10 hint and no due time read %d bytes, want <= %d", read, oneWindowBytes)
 	}
 }
 

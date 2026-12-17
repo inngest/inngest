@@ -198,11 +198,16 @@ type TrimWheelStats struct {
 
 // DefragOptions configures one DefragStepItems maintenance pass.
 type DefragOptions struct {
-	NowMS            int64
-	MaxDeadLSN       uint64
-	MaxScrubBlocks   int
-	MinAgeRewriteLSN uint64
-	ScrubBarrierLSN  uint64
+	// MaxRelocations limits the number of index updates per pass.  zero skips collection.
+	MaxRelocations int
+	// WheelScrubCooldownMS delays optional wheel scrubs that would copy
+	// more than three quarters of the remaining items.  zero disables the delay.
+	WheelScrubCooldownMS int64
+	NowMS                int64
+	MaxDeadLSN           uint64
+	MaxScrubBlocks       int
+	MinAgeRewriteLSN     uint64
+	ScrubBarrierLSN      uint64
 	// CanStampScrubBarrier, when non-nil, is queried after evaluating isDead
 	// across a candidate block's items and before stamping ScrubBarrierLSN on
 	// replacement blocks/slots. Returning false keeps each original segment's
@@ -210,8 +215,23 @@ type DefragOptions struct {
 	CanStampScrubBarrier func() bool
 }
 
+// Relocation identifies a surviving copy after a segment moves.  a
+// shared slot can hold either FIFO or wheel items.
+type Relocation struct {
+	ColdIndexKey
+	VShard      VShardID
+	IsWheel     bool
+	AtMS        int64
+	Destination ColdLocHint
+}
+
 // DefragStats summarizes one DefragStepItems maintenance pass.
 type DefragStats struct {
+	Relocations       []Relocation
+	Survivors         int
+	AgeRewrites       int
+	ScrubRewrites     int
+	SparseRewrites    int
 	BlocksReclaimed   int
 	DroppedFIFOByPtr  map[PointerHash]int64
 	DroppedWheelByPtr map[PointerHash]int64
@@ -327,9 +347,26 @@ type SnapshotFile struct {
 	BlockEpoch uint64
 }
 
+// InspectionStats counts point lookups and wheel scans.  BytesRead and
+// Restarts also include peeks and position estimates.  a stale hint names
+// a block or slot that no longer matches the stored location.
+type InspectionStats struct {
+	Items                 int64 `json:"items"`
+	SingleReads           int64 `json:"single_reads"`
+	MissingHints          int64 `json:"missing_hints"`
+	BypassedHints         int64 `json:"bypassed_hints"`
+	StaleHints            int64 `json:"stale_hints"`
+	LiveHintMisses        int64 `json:"live_hint_misses"`
+	WheelFallbackItems    int64 `json:"wheel_fallback_items"`
+	WheelFallbackSegments int64 `json:"wheel_fallback_segments"`
+	Restarts              int64 `json:"restarts"`
+	BytesRead             int64 `json:"bytes_read"`
+}
+
 // StoreStats reports exact block, staging-slab, and I/O accounting for
 // observability and simulation conservation checks (0 leaks at quiescence).
 type StoreStats struct {
+	Inspection            InspectionStats
 	LiveBlocks            int64
 	DedicatedBlocks       int64
 	SharedSlabBlocks      int64

@@ -214,7 +214,8 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 					itemBaseIdx = 0
 				}
 				items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
-					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx, remMaxItems, 0, true,
+					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
+					dedicatedReadLimits{maxItems: remMaxItems, needLookahead: true},
 				)
 			} else {
 				items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
@@ -691,7 +692,8 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 						itemBaseIdx = 0
 					}
 					items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
-						blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx, remMaxItems, remMaxBytes, false,
+						blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
+						dedicatedReadLimits{maxItems: remMaxItems, maxBytes: remMaxBytes},
 					)
 				} else {
 					items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)

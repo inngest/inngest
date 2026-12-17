@@ -590,3 +590,71 @@ func TestSealSharedWriterAndSlot61Page1023FsyncErrorSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestDefragRelocationDuringSealFailure(t *testing.T) {
+	ctx := t.Context()
+	fs := newHookFS(9361)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	s, err := Open(Options{FS: fs, Clock: clk, SyncIO: true, PromoteThresholdBytes: 8 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := clk.NowMS()
+	ptr := PointerHashFromUint64(300)
+	dead := makeTestItem(1, ptr, now, now, 1, 70<<10)
+	survivor := makeTestItem(2, ptr, now+1, now, 2, 1024)
+	if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, []ColdItem{dead, survivor}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	err = s.flushDedicatedLocked(s.fifos[ptrLaneKey{vshard: 1, ptr: ptr, lane: LaneNormal}].dedicated, true)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the last slot is durable before the directory write.  only a
+	// failure of that write leaves the survivor in the shared block.
+	for i := range SharedSlotsPerBlock - 1 {
+		lsn := uint64(i + 3)
+		item := makeTestItem(lsn, PointerHashFromUint64(lsn), now, now, lsn, 512)
+		if _, err := s.AppendFIFO(1, item.PointerHash, LaneNormal, false, []ColdItem{item}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, off := range []int64{PageSize + (SharedSlotsPerBlock-1)*SharedSlotSize, SlotDirStartPageIdx * PageSize} {
+		fs.mu.Lock()
+		fs.onWriteAt = func(_ string, _ []byte, at int64) error {
+			if at == off {
+				return sim.ErrInjectedIO
+			}
+			return nil
+		}
+		fs.mu.Unlock()
+		st, err := s.DefragStepItems(ctx, DefragOptions{NowMS: now, MaxDeadLSN: 1, MaxRelocations: 1}, func(it *ColdItem) bool { return it.EnqueueLSN == 1 })
+		if !errors.Is(err, sim.ErrInjectedIO) {
+			t.Fatalf("write at %d returned %v", off, err)
+		}
+		if off != SlotDirStartPageIdx*PageSize {
+			if len(st.Relocations) != 0 || len(st.DroppedKeys) != 0 {
+				t.Fatalf("uninstalled slot changed index, stats %+v", st)
+			}
+			continue
+		}
+		if len(st.Relocations) != 1 || len(st.DroppedKeys) != 1 || st.DroppedKeys[0].ItemIDHash != dead.ItemIDHash {
+			t.Fatalf("installed slot missing, stats %+v", st)
+		}
+		move := st.Relocations[0]
+		if !move.Destination.Valid || move.Destination.SlotOrPage != SharedSlotsPerBlock-1 || move.ItemIDHash != survivor.ItemIDHash {
+			t.Fatalf("wrong move %+v", move)
+		}
+		got, found, err := s.ReadItemAt(ctx, 1, ptr, move.ItemIDHash, move.EnqueueLSN, move.LastMutLSN, move.AtMS, move.Destination)
+		if err != nil || !found {
+			t.Fatalf("survivor lookup found=%v err=%v", found, err)
+		}
+		assertItemsEqual(t, got, survivor)
+	}
+}

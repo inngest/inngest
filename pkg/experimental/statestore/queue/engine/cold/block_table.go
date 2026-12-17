@@ -208,6 +208,11 @@ type BlockMeta struct {
 	CkptPinnedSeq       uint64 // non-zero when the current durable 0x13 checkpoint for VShard depends on this block
 	RecycleAfterCkptSeq uint64 // non-zero when physical recycle must wait until s.ckptSeq[VShard] >= RecycleAfterCkptSeq
 
+	// empty scans rotate in retry order.  only wheel blocks wait
+	// until the retry time so a draining bucket can empty first.
+	scrubRetryMS      int64
+	wheelScrubPending bool
+
 	// For 0x10 / 0x12: the single segment belonging to this block.
 	Seg *coldSegRef
 	// For 0x11: per-slot segment references (nil if unused or freed).
@@ -465,6 +470,8 @@ type ODirectFIFOWheelStore struct {
 	handles    map[uint32]*openHandle
 	handleHead *openHandle
 	handleTail *openHandle
+
+	inspection inspectionCounters
 
 	// Cumulative counters (protected by mu)
 	bytesWritten int64
@@ -1579,6 +1586,7 @@ func (s *ODirectFIFOWheelStore) Stats() StoreStats {
 	defer s.mu.Unlock()
 
 	var st StoreStats
+	st.Inspection = s.InspectionStats()
 	st.AllocatedStagingSlabs = s.stagingCount
 	st.BytesWritten = s.bytesWritten
 	st.BytesRead = s.bytesRead

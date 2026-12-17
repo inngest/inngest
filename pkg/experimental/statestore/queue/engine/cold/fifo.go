@@ -2058,10 +2058,18 @@ type pageItemAnchor struct {
 	itemIdx uint32
 }
 
-// readDiskDedicatedChunk sequentially reads pages of a 0x10/0x12 block starting
-// at startPage (whose FirstRecOff begins item baseIdx) in 256 KiB (64-page)
-// chunks, stopping as soon as enough items beyond consumedIdx are decoded to
-// satisfy maxItems/maxBytes (or at usedPages).
+const maxChunkPages uint16 = 64
+
+type dedicatedReadLimits struct {
+	maxItems      int
+	maxBytes      int64
+	needLookahead bool
+	isolatedHint  bool
+}
+
+// readDiskDedicatedChunk returns complete items through the first read
+// that meets either limit.  an isolated hint needs every record starting
+// on its page because the page number alone cannot identify the item.
 func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	blockID uint32,
 	blockEpoch uint64,
@@ -2069,10 +2077,9 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	startPage uint16,
 	baseIdx uint32,
 	consumedIdx uint32,
-	maxItems int,
-	maxBytes int64,
-	needLookahead bool,
+	limits dedicatedReadLimits,
 ) (items []ColdItem, anchorsOut []pageItemAnchor, reachedEnd bool, bytesRead int64, err error) {
+	maxItems, maxBytes, needLookahead := limits.maxItems, limits.maxBytes, limits.needLookahead
 	if usedPages == 0 {
 		return nil, nil, true, 0, nil
 	}
@@ -2090,15 +2097,12 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	}
 	defer s.releaseHandle(h)
 
-	const maxChunkPages uint16 = 64 // 256 KiB sequential O_DIRECT read chunks
 	chunkPages := maxChunkPages
-	if maxItems > 0 {
-		switch {
-		case maxItems <= 16:
-			chunkPages = 4 // 16 KiB initial read for small pops; doubles up to 64 pages
-		case maxItems <= 64:
-			chunkPages = 16 // 64 KiB initial read for 17..64-item pops; doubles up to 64 pages
-		}
+	switch {
+	case limits.isolatedHint || (maxItems > 0 && maxItems <= 16):
+		chunkPages = 4
+	case maxItems > 0 && maxItems <= 64:
+		chunkPages = 16
 	}
 
 	type pageAnchor struct {
@@ -2159,6 +2163,7 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 		curPage += pagesToRead
 
 		// Decode all complete records currently available in stream.
+		var missingBytes int
 		for decodedOff < len(stream) {
 			if len(stream)-decodedOff < ItemRecordHeaderSize {
 				if curPage > usedPages {
@@ -2175,6 +2180,7 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 				if curPage > usedPages {
 					return nil, nil, false, bytesRead, fmt.Errorf("%w: truncated trailing item body", ErrCorruptData)
 				}
+				missingBytes = decodedOff + recLen - len(stream)
 				break // multi-page record spans into next chunk
 			}
 			itemIdx := baseIdx + uint32(len(items))
@@ -2214,7 +2220,11 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 				}
 			}
 		}
-		if chunkPages < maxChunkPages {
+		if limits.isolatedHint && missingBytes > 0 {
+			// the header gives the rest of the record size.  read those
+			// pages directly to avoid a series of small reads for a large item.
+			chunkPages = min(maxChunkPages, uint16((missingBytes+PagePayloadCapacity-1)/PagePayloadCapacity))
+		} else if chunkPages < maxChunkPages {
 			chunkPages *= 2
 			if chunkPages > maxChunkPages {
 				chunkPages = maxChunkPages
@@ -2522,7 +2532,8 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					itemBaseIdx = 0
 				}
 				items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
-					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx, remMaxItems, remMaxBytes, lane == LanePriority,
+					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
+					dedicatedReadLimits{maxItems: remMaxItems, maxBytes: remMaxBytes, needLookahead: lane == LanePriority},
 				)
 			} else {
 				items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
