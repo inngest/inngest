@@ -3772,6 +3772,13 @@ func (f *faultQueueColdIndex) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uin
 	return f.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
 }
 
+func (f *faultQueueColdIndex) GetItemsBatch(keys []stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) ([]queueengine.ColdItemLookupResult, error) {
+	if p := f.getItemErr.Load(); p != nil && *p != nil && len(keys) > 0 {
+		return nil, *p
+	}
+	return f.ColdIndex.GetItemsBatch(keys, maxValidEpoch, aborted)
+}
+
 // TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr verifies that a
 // fatal ColdIndex error during commit advancement in ApplyReplicatedWithCommit
 // is latched on UnhealthyError and returned to the caller instead of masked as
@@ -3813,8 +3820,7 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 
 	// Seed 2 items on ptr with MaxKHot=1 so item 2 spills to cold during
 	// ReclaimWALContext, giving coldIdx a committed epoch (maxValidEpoch > 0).
-	// Subsequent OpCancelItem for item 2 must consult ColdIndex.GetItem during
-	// AdvanceCommit.
+	// OpCancelItem needs the cold index after item 2 spills.
 	ptr := stqueue.PointerKey{
 		Scope:     stqueue.ScopePath{L1: [16]byte{31}, L2: [16]byte{1}, L3: [16]byte{2}, L4: [16]byte{3}},
 		BucketVer: 1,
@@ -3895,8 +3901,7 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 	h3 := wal.NextPrefixHash(h2, 1, 3, wal.RecQueueOp, pl3)
 	rec3 := wal.Record{Type: wal.RecQueueOp, ShardID: shardID, Term: 1, LSN: 3, PrefixHash: h3, Payload: pl3}
 
-	// Inject fatal EIO into ColdIndex.GetItem right before Follower delivers
-	// batch [rec3] with LeaderCommittedLSN=2.
+	// the index read for LSN 2 must fail even when LSN 3 cannot fit.
 	var eio error = syscall.EIO
 	faultIdx.getItemErr.Store(&eio)
 

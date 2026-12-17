@@ -2153,6 +2153,26 @@ func (c *adversarialQueueColdIndex) GetItem(
 	maxValidEpoch uint64,
 	aborted []queueengine.EpochRange,
 ) (queueengine.ColdIndexEntry, bool, error) {
+	if err := c.injectReadError(itemKey); err != nil {
+		return queueengine.ColdIndexEntry{}, false, err
+	}
+	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
+}
+
+func (c *adversarialQueueColdIndex) GetItemsBatch(
+	keys []stqueue.ItemKey,
+	maxValidEpoch uint64,
+	aborted []queueengine.EpochRange,
+) ([]queueengine.ColdItemLookupResult, error) {
+	for _, key := range keys {
+		if err := c.injectReadError(key); err != nil {
+			return nil, err
+		}
+	}
+	return c.ColdIndex.GetItemsBatch(keys, maxValidEpoch, aborted)
+}
+
+func (c *adversarialQueueColdIndex) injectReadError(itemKey stqueue.ItemKey) error {
 	if c.armed.Load() && c.failPerItemKey > 0 {
 		c.mu.Lock()
 		rem, seen := c.failuresByKey[itemKey]
@@ -2163,11 +2183,11 @@ func (c *adversarialQueueColdIndex) GetItem(
 			c.failuresByKey[itemKey] = rem - 1
 			c.mu.Unlock()
 			c.injectedCount.Add(1)
-			return queueengine.ColdIndexEntry{}, false, errAdversarialTransientQueueColdIdx
+			return errAdversarialTransientQueueColdIdx
 		}
 		c.mu.Unlock()
 	}
-	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
+	return nil
 }
 
 type queueReplayTelemetry struct {
