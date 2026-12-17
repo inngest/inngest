@@ -17,7 +17,7 @@ import {
 } from 'recharts';
 import { apps, deployments, now, type Deployment } from './fixtures';
 import { Filter, Search } from './Controls';
-import { Status, elapsed } from './Deployments';
+import { Status, VersionPill, elapsed } from './Deployments';
 
 type App = (typeof apps)[number];
 export function ResourceUsage({
@@ -318,7 +318,7 @@ export function Overview({
       </div>
       <div className="grid grid-cols-1 gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]">
         <ResourceUsage days={days} />
-        <section className="bg-canvasSubtle min-w-0 rounded-lg p-0.5 [container-type:inline-size]">
+        <section className="bg-canvasSubtle flex min-w-0 flex-col rounded-lg p-0.5 [container-type:inline-size]">
           <div className="flex h-10 items-center justify-between px-4">
             <h2 className="text-muted text-sm">Recent deployments</h2>
             <Button
@@ -329,24 +329,23 @@ export function Overview({
               onClick={viewAll}
             />
           </div>
-          <div className="border-subtle bg-canvasBase divide-light divide-y rounded-md border">
+          <div className="border-subtle bg-canvasBase divide-light grid flex-1 auto-rows-fr divide-y overflow-hidden rounded-md border">
             {recent.slice(0, 4).map((d) => (
               <button
                 key={d.id}
-                className="hover:bg-canvasSubtle flex w-full items-center gap-3 px-4 py-3 text-left text-sm [@container(max-width:420px)]:gap-1.5 [@container(max-width:420px)]:px-2"
+                className="hover:bg-canvasSubtle grid w-full grid-cols-[minmax(0,1fr)_6rem_5rem] items-center justify-items-start gap-3 px-4 py-2.5 text-left text-sm focus-visible:outline-offset-[-2px] [@container(max-width:420px)]:grid-cols-[minmax(0,1fr)_5.75rem_4rem] [@container(max-width:420px)]:gap-1.5 [@container(max-width:420px)]:px-2 [@container(max-width:340px)]:grid-cols-[minmax(0,1fr)_auto]"
                 onClick={() => openDeployment(d)}
               >
-                <span className="flex-1 truncate font-medium">
+                <span className="w-full truncate font-medium" title={d.app}>
                   {d.app}
-                  <small className="text-muted block font-normal">
-                    {d.version}
-                  </small>
+                  <span className="mt-1 flex">
+                    <VersionPill version={d.version} />
+                  </span>
                 </span>
                 <Status status={d.status} />
-                <span className="text-muted w-24 text-right text-xs [@container(max-width:420px)]:w-16">
+                <span className="text-muted justify-self-end whitespace-nowrap text-xs tabular-nums [@container(max-width:340px)]:hidden">
                   {elapsed(d)}
                 </span>
-                <RiArrowRightSLine size={16} />
               </button>
             ))}
           </div>

@@ -8,11 +8,11 @@ import {
   RiArrowLeftLine,
   RiCalendarLine,
   RiTimerLine,
+  RiPriceTag3Line,
   RiRocketLine,
   RiErrorWarningFill,
   RiCheckboxCircleFill,
   RiLoader4Line,
-  RiArrowRightSLine,
 } from '@remixicon/react';
 import { useState, useRef, useEffect } from 'react';
 import { Pill } from '@inngest/components/Pill';
@@ -21,6 +21,19 @@ import { apps, deployments, now, type Deployment } from './fixtures';
 import { Filter, Search } from './Controls';
 import { LogExplorer } from './LogExplorer';
 import { windows, type WindowName } from './logs';
+
+export function VersionPill({ version }: { version: string }) {
+  return (
+    <Pill
+      appearance="outlined"
+      icon={<RiPriceTag3Line size={12} />}
+      iconSide="left"
+      className="gap-1 font-mono"
+    >
+      {version}
+    </Pill>
+  );
+}
 
 export function Status({ status }: { status: string }) {
   const failed =
@@ -145,7 +158,7 @@ export function Deployments({
         rows={rows}
         onOpen={open}
         empty="No matching deployments."
-        className="[@container(max-width:540px)]:[&_tr>:nth-child(2)]:hidden [@container(max-width:540px)]:[&_tr>:nth-child(6)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(4)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(5)]:hidden"
+        className="[@container(max-width:540px)]:[&_tr>:nth-child(3)]:hidden [@container(max-width:540px)]:[&_tr>:nth-child(6)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(4)]:hidden [@container(max-width:740px)]:[&_tr>:nth-child(5)]:hidden"
         columns={[
           {
             label: 'App',
@@ -153,23 +166,22 @@ export function Deployments({
               <span className="font-medium">
                 {d.app}
                 <span className="text-muted hidden text-xs font-normal [@container(max-width:540px)]:block">
-                  {d.version} · {elapsed(d)}
+                  <VersionPill version={d.version} /> · {elapsed(d)}
                 </span>
               </span>
             ),
           },
-          { label: 'Version', render: (d) => d.version },
           { label: 'Status', render: (d) => <Status status={d.status} /> },
+          {
+            label: 'Version',
+            render: (d) => <VersionPill version={d.version} />,
+          },
           { label: 'Duration', render: durationLabel },
           {
             label: 'Deployment ID',
             render: (d) => <DeploymentID id={d.id} />,
           },
           { label: 'Started', render: elapsed },
-          {
-            label: '',
-            render: () => <RiArrowRightSLine size={16} aria-hidden="true" />,
-          },
         ]}
       />
     </div>
@@ -245,8 +257,8 @@ export function DeploymentDetail({
           >
             {d.app}
           </h1>
-          <span className="text-muted">{d.version}</span>
           <Status status={status} />
+          <VersionPill version={d.version} />
           <Button
             kind="secondary"
             appearance="outlined"

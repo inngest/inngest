@@ -26,7 +26,8 @@ export function ComputeTable<T>({
       className={cn(
         'bg-canvasSubtle overflow-x-auto rounded-lg p-0.5 pt-0 text-sm [&_tbody]:bg-canvasBase [&_tr:focus-visible]:outline-offset-[-2px] [&_tr:focus-visible]:outline-2 [&_tr:focus-visible]:outline',
         '[@container(max-width:740px)]:[&_tr>*]:!px-2 [&_tbody]:tabular-nums',
-        onOpen && '[&_th:last-child]:w-12 [&_td:last-child]:text-muted',
+        columns.at(-1)?.label === '' &&
+          '[&_th:last-child]:w-12 [&_td:last-child]:text-muted',
         className,
       )}
       onKeyDown={(event) => {
