@@ -7,6 +7,7 @@ import {
   ActionButton,
   ErrorMessage,
   Heading,
+  NonUSNote,
   Panel,
   useAction,
   useRefocusAfterPending,
@@ -117,6 +118,7 @@ export function PhoneScreen({
           </span>
         )}
       </form>
+      <NonUSNote />
     </Panel>
   );
 }

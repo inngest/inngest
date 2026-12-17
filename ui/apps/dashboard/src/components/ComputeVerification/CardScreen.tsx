@@ -3,6 +3,7 @@ import {
   ActionButton,
   ErrorMessage,
   Heading,
+  NonUSNote,
   Panel,
   useAction,
 } from './shared';
@@ -71,6 +72,7 @@ export function CardScreen({
           </span>
         )}
       </form>
+      <NonUSNote />
     </Panel>
   );
 }
