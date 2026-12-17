@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	gosync "sync"
 	"testing"
@@ -1013,26 +1014,8 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 
 	connManager := state.NewRedisConnectionStateManager(rc)
 
-	var fakeApiBaseUrl string
+	mux := http.NewServeMux()
 	{
-		fakeApiPort := freePort()
-
-		fakeApiBaseUrl = fmt.Sprintf("http://127.0.0.1:%d", fakeApiPort)
-
-		mux := http.NewServeMux()
-
-		srv := http.Server{
-			Handler: mux,
-			Addr:    fmt.Sprintf("127.0.0.1:%d", fakeApiPort),
-		}
-
-		go func() {
-			_ = srv.ListenAndServe()
-		}()
-		t.Cleanup(func() {
-			_ = srv.Shutdown(ctx)
-		})
-
 		okReply, err := json.Marshal(sync.Reply{
 			OK:     true,
 			SyncID: &syncID,
@@ -1059,18 +1042,21 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 			writer.WriteHeader(http.StatusOK)
 			_, _ = writer.Write(okReply)
 		})
-
-		mux.HandleFunc("GET /ready", func(writer http.ResponseWriter, request *http.Request) {
-			writer.WriteHeader(http.StatusOK)
-			_, _ = writer.Write([]byte("ok"))
-		})
 	}
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
 
-	gwPort := freePort()
-	grpcGwPort := freePort()
-	grpcExecPort := freePort()
+	// Keep the ephemeral ports bound until the gateway serves them.
+	httpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = httpListener.Close() })
+	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = grpcListener.Close() })
 
-	websocketUrl := fmt.Sprintf("ws://127.0.0.1:%d/v0/connect", gwPort)
+	gwPort := httpListener.Addr().(*net.TCPAddr).Port
+	grpcGwPort := grpcListener.Addr().(*net.TCPAddr).Port
+	websocketUrl := "ws://" + httpListener.Addr().String() + "/v0/connect"
 
 	lifecycles := newRecorderLifecycles(l)
 
@@ -1102,12 +1088,12 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 		WithConnectionStateManager(connManager),
 		WithGroupName("gw-1"),
 		WithLifeCycles(lifecycleListeners),
-		WithApiBaseUrl(fakeApiBaseUrl),
+		WithApiBaseUrl(api.URL),
 		WithGatewayPublicPort(gwPort),
 		WithGRPCConfig(connectConfig.NewGRPCConfig(
 			ctx,
 			connectGRPC.DefaultConnectGRPCIP, grpcGwPort,
-			connectGRPC.DefaultConnectGRPCIP, grpcExecPort,
+			connectGRPC.DefaultConnectGRPCIP, 0,
 		)),
 	}
 
@@ -1142,43 +1128,32 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 
 	svc.logger = l
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
 	go func() {
-		err := svc.Run(ctx)
-		if err != nil {
-			require.ErrorIs(t, err, context.Canceled)
-		}
+		runDone <- svc.serve(runCtx, httpListener, grpcListener)
 	}()
 	t.Cleanup(func() {
-		_ = svc.Stop(context.Background())
+		cancelRun()
+		select {
+		case err := <-runDone:
+			assert.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for gateway shutdown")
+		}
+		assert.NoError(t, svc.Stop(ctx))
 	})
 
-	// Wait until fake API is up
-	maxAttempts := 10
-	for i := 0; i <= maxAttempts; i++ {
-		if i == maxAttempts {
-			require.Fail(t, "failed to connect to fake api")
+	client := &http.Client{Timeout: time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://" + httpListener.Addr().String() + "/ready")
+		if err != nil {
+			return false
 		}
-
-		resp, err := http.Get(fakeApiBaseUrl + "/ready")
-		if err == nil && resp.StatusCode == http.StatusOK {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Wait until gateway is up
-	maxAttempts = 10
-	for i := 0; i <= maxAttempts; i++ {
-		if i == maxAttempts {
-			require.Fail(t, "failed to connect to gateway")
-		}
-
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ready", gwPort))
-		if err == nil && resp.StatusCode == http.StatusOK {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 10*time.Millisecond, "gateway did not become ready")
 
 	var ws *websocket.Conn
 	if len(params) == 0 || !params[0].noConnect {
@@ -1459,15 +1434,6 @@ func sendWorkerExtendLeaseMessage(t *testing.T, res testingResources, payload *c
 		Payload: marshaled,
 	})
 	require.NoError(t, err)
-}
-
-func freePort() int {
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		panic(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
 }
 
 // TestHandleSdkReply tests the handleSdkReply function which currently has 0% coverage
