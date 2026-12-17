@@ -3,12 +3,14 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { useMedia } from 'react-use';
 
 import { trackingReadyEvent } from '@/utils/tracking';
-import AnnouncementCard from './AnnouncementCard';
+import AnnouncementCard, { CARD_CONTENT_HEIGHT } from './AnnouncementCard';
 import { useAnnouncements } from './useAnnouncements';
 
 // How many cards are rendered at once. The rest exist but stay off-stack until
 // one ahead of them is dismissed.
 const MAX_VISIBLE = 3;
+
+const STACK_HEADROOM = 34; // Room for the border and the cards peeking above the front card.
 
 // Per-depth resting transform. depth 0 is the front card; deeper cards sit
 // smaller, higher (peeking above the front's top edge), faded and slightly
@@ -83,10 +85,10 @@ export default function AnnouncementStack({
     .filter(({ depth }) => depth < MAX_VISIBLE);
 
   return (
-    // Fixed height = one card (h-[192px] content + border ≈ 194px; padding is
-    // now inside the content) plus headroom for the peeking cards fanned above
-    // it. Keep in sync with CARD_CONTENT_HEIGHT_CLASS in AnnouncementCard.
-    <div className="relative mb-3 h-[228px]">
+    <div
+      className="relative mb-3"
+      style={{ height: CARD_CONTENT_HEIGHT + STACK_HEADROOM }}
+    >
       <AnimatePresence initial={false}>
         {stack.map(({ announcement, index, depth }) => {
           const target = DEPTH_STYLES[Math.min(depth, DEPTH_STYLES.length - 1)];

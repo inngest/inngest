@@ -1,4 +1,5 @@
 import { Button } from '@inngest/components/Button';
+import { defaultLinkStyles } from '@inngest/components/Link';
 import {
   Tooltip,
   TooltipContent,
@@ -11,8 +12,7 @@ import type { Announcement, AnnouncementCTA } from './announcements';
 
 // Every card renders at this fixed inner height so the stack and its flip/
 // dismiss transitions never jump between cards with vs. without an image.
-// Kept as a literal class string (not interpolated) so Tailwind can see it.
-export const CARD_CONTENT_HEIGHT_CLASS = 'h-[194px]';
+export const CARD_CONTENT_HEIGHT = 204;
 
 // Fixed height for the top illustration slot, including on cards without an image.
 const CARD_IMAGE_HEIGHT_CLASS = 'h-[110px]';
@@ -44,7 +44,7 @@ export default function AnnouncementCard({
   const cardLink = isFront && !hasInlineLinks && cta && isSafeCTAURL(cta.href);
 
   const content = (
-    <div className={`flex ${CARD_CONTENT_HEIGHT_CLASS} flex-col`}>
+    <div className="flex flex-col" style={{ height: CARD_CONTENT_HEIGHT }}>
       <div
         className={`${imageBackground} ${CARD_IMAGE_HEIGHT_CLASS} w-full shrink-0 overflow-hidden`}
       >
@@ -68,7 +68,7 @@ export default function AnnouncementCard({
         )}
       </div>
 
-      <div className="px-2">
+      <div className="px-2 pb-3">
         <p
           className={
             hasInlineLinks
@@ -98,7 +98,7 @@ export default function AnnouncementCard({
                     href={part.href}
                     target={external ? '_blank' : undefined}
                     rel={external ? 'noopener noreferrer' : undefined}
-                    className={`text-link whitespace-nowrap underline underline-offset-2 ${
+                    className={`${defaultLinkStyles} whitespace-nowrap ${
                       part.coversCard
                         ? 'after:absolute after:inset-0 focus-visible:after:outline focus-visible:after:-outline-offset-2'
                         : 'relative z-10'
