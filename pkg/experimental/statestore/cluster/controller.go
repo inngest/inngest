@@ -2164,7 +2164,8 @@ func (c *Controller) allowShrinkCircuitBreaker(t *Table, shardID uint32, followe
 				}
 			}
 		}
-		if total > 0 && float64(rf1Count)/float64(total) >= c.cfg.RF1CircuitBreakerRatio {
+		// count this shard too, or the shrink itself can pass the limit.
+		if total > 0 && float64(rf1Count+1)/float64(total) > c.cfg.RF1CircuitBreakerRatio {
 			return false
 		}
 
@@ -2489,7 +2490,10 @@ func (c *Controller) ProposeTimeoutShrink(
 			return ErrNotPrimary
 		}
 		if !c.allowShrinkCircuitBreaker(t, shardID, followerID, nowMono) {
-			c.recordActionCircuitBreaker(ctx, "slow_follower_shrink", nowMono,
+			// writes wait for this follower until it acks or is dead.  a separate
+			// action lets an alert ignore blocked latency shrinks, which do not
+			// stop writes.
+			c.recordActionCircuitBreaker(ctx, "timeout_shrink", nowMono,
 				"shard_id", shardID,
 				"shard_kind", shard.Kind.String(),
 				"primary", proposerNodeID,

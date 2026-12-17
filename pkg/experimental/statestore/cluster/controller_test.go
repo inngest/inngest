@@ -2,6 +2,7 @@ package cluster_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -472,7 +473,7 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	require.Len(t, s1.InSync, 2)
 
 	// Hard-timeout shrinks on a live follower still enforce the 10% RF=1 circuit
-	// breaker: 1st succeeds (0/10 < 10%), 2nd is blocked (1/10 >= 10%).
+	// breaker: 1st succeeds (1/10 is at the limit), 2nd is blocked (2/10 > 10%).
 	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, s1.ShardID, s1.Replicas[1], s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
 	s1, _ = coord.Table().Shard(s1.ShardID)
 	require.Len(t, s1.InSync, 1)
@@ -5109,4 +5110,65 @@ func TestCanMarkNodeDegradedProtectsHostedKindAfterNarrowedShardKinds(t *testing
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{Clock: clk})
 	require.False(t, ctrl.CanMarkNodeDegraded(coord.Table(), "k3"),
 		"node still hosting RF=3 KV replicas must not be auto-degraded after narrowing ShardKinds")
+}
+
+// TestRF1CircuitBreakerCountsTheShrink checks that the share of shards with one
+// copy is at or below the limit after each shrink that the breaker allows.
+func TestRF1CircuitBreakerCountsTheShrink(t *testing.T) {
+	const ratio = 0.10
+	for _, tc := range []struct {
+		shards  int
+		allowed int
+	}{
+		{shards: 1, allowed: 0},
+		{shards: 9, allowed: 0},
+		{shards: 10, allowed: 1},
+		{shards: 12, allowed: 1},
+		{shards: 19, allowed: 1},
+		{shards: 20, allowed: 2},
+		{shards: 30, allowed: 3},
+	} {
+		t.Run(fmt.Sprintf("%d_shards", tc.shards), func(t *testing.T) {
+			ctx := context.Background()
+			clk := newFakeClock()
+			coord := cluster.NewMemCoordinator(clk)
+			defer func() { _ = coord.Close() }()
+			nodes := threeAZNodes()[:3]
+			_, err := coord.Propose(ctx, cluster.Command{
+				Type:         cluster.CmdInit,
+				Nodes:        nodes,
+				RF:           2,
+				NumRunShards: tc.shards,
+			})
+			require.NoError(t, err)
+			ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+				Clock:                  clk,
+				RF1CircuitBreakerRatio: ratio,
+			})
+			for _, n := range nodes {
+				_, err := coord.Report(ctx, cluster.NodeReport{
+					NodeID: n.ID,
+					BootID: n.BootID,
+				})
+				require.NoError(t, err)
+			}
+
+			allowed := 0
+			for _, sid := range coord.Table().RunShardIDs {
+				sh, _ := coord.Table().Shard(sid)
+				require.Len(t, sh.InSync, 2)
+				err := ctrl.ProposeTimeoutShrink(ctx, sid, sh.Replicas[1], sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
+				sh, _ = coord.Table().Shard(sid)
+				if err == nil {
+					allowed++
+					require.Len(t, sh.InSync, 1)
+					continue
+				}
+				require.ErrorIs(t, err, cluster.ErrCircuitBreakerOpen)
+				require.Len(t, sh.InSync, 2)
+			}
+			require.Equal(t, tc.allowed, allowed)
+			require.LessOrEqual(t, float64(allowed)/float64(tc.shards), ratio)
+		})
+	}
 }

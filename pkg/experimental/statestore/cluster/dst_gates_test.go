@@ -2700,7 +2700,7 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 	}
 
 	// Assert the RF=1 circuit breaker / AZ brownout guard prevented cluster-wide
-	// ShrinkInSync collapse: at most ceil(0.10 * 16) = 2 shards may ever drop to RF=1.
+	// ShrinkInSync collapse: at most floor(0.10 * 16) = 1 shard may ever drop to RF=1.
 	rf1Count := 0
 	for sid := uint32(1); sid <= numShards; sid++ {
 		sr, _ := gc.coord.Table().Shard(sid)
@@ -2708,8 +2708,8 @@ func TestGateAZBrownoutCircuitBreakerAndZeroRFDipTransfer(t *testing.T) {
 			rf1Count++
 		}
 	}
-	if rf1Count > 2 {
-		t.Fatalf("circuit breaker failed during AZ brownout: %d/%d shards collapsed to RF=1 (max allowed <= 2)", rf1Count, numShards)
+	if rf1Count > 1 {
+		t.Fatalf("circuit breaker failed during AZ brownout: %d/%d shards collapsed to RF=1 (max allowed <= 1)", rf1Count, numShards)
 	}
 
 	// Heal cross-AZ latency and verify any shrunk shard (if any) heals back to RF=2.
