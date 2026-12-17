@@ -277,8 +277,29 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 				t.cmu.Unlock()
 				return coldqueue.CheckpointData{}, false, nil
 			}
+			// the next attempt must drain cancels through the commit point
+			// we just saved.  the old limit leaves those cancels pending.
+			maxPersisted = max(maxPersisted, curPersisted)
 		}
 
+		// continuous cancels can leave another drop after every drain.
+		// stop new apply work for one final drain of the persisted prefix.
+		// never wait for active apply here because it can need coldGateMu.
+		if attempt == maxCutPrepRetries && !t.applyDraining && t.hasPendingColdOpsUpToLocked(applied) {
+			t.incApplyQuiesceWaitersLocked()
+			t.cmu.Unlock()
+			t.drainPendingColdOpsUpToUnderGateLocked(applied)
+			t.cmu.Lock()
+			t.decApplyQuiesceWaitersLocked()
+			if t.closed.Load() {
+				t.cmu.Unlock()
+				return coldqueue.CheckpointData{}, false, queue.ErrClosed
+			}
+			if err := ctx.Err(); err != nil {
+				t.cmu.Unlock()
+				return coldqueue.CheckpointData{}, false, err
+			}
+		}
 		if !t.hasPendingColdOpsUpToLocked(applied) &&
 			t.unhydratedDeltaCount.Load() == 0 &&
 			t.pendingEvictedColdDecCount() == 0 {

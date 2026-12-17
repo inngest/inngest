@@ -1161,6 +1161,93 @@ func TestQueueSnapshotCancelDuringIndexChecksum(t *testing.T) {
 	}
 }
 
+type checkpointDropStore struct {
+	coldqueue.ColdQueueStore
+	afterDrop func()
+}
+
+func (s *checkpointDropStore) DropPointerFIFO(id coldqueue.VShardID, hash coldqueue.PointerHash, lsn uint64) (int, error) {
+	n, err := s.ColdQueueStore.DropPointerFIFO(id, hash, lsn)
+	if err == nil && s.afterDrop != nil {
+		s.afterDrop()
+	}
+	return n, err
+}
+
+func TestQueueFollowerReclaimDrainsCancelsAfterCommitAdvances(t *testing.T) {
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: "/cancel-storm", FS: vfs.NewMem()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.Close() })
+	cold := &checkpointDropStore{}
+	env := openRealEnv(t, 9944, nil, func(o *ShardOptions) {
+		o.AutoPersist = false
+		o.CommitTracking = true
+		o.DeferApply = true
+		o.StartFenced = true
+		o.ColdIndex = idx
+		o.WALCoord = wal.NewNodeWALCoordinator(o.WAL, o.Clock)
+		cold.ColdQueueStore = o.Cold
+		o.Cold = cold
+	})
+	sh := env.sh
+	ptr := makePtr(1, 0, 9944)
+	sh.UnfenceFollower(1)
+	var hash, lsn uint64
+	appendRecord := func(m Mutation) {
+		t.Helper()
+		lsn++
+		rec := makeReplicatedQueueRecord(sh.ShardID(), 1, lsn, hash, AppendMutations(nil, []Mutation{m}))
+		hash = rec.PrefixHash
+		done := make(chan error, 1)
+		go func() { done <- sh.ApplyReplicatedWithCommit([]wal.Record{rec}, rec.LSN) }()
+		require.NoError(t, <-done)
+		require.Eventually(t, func() bool { return sh.AppliedLSN() == lsn }, time.Second, time.Millisecond)
+		require.NoError(t, env.w.SealActiveSegment())
+	}
+	appendRecord(makeTestEnqueueMutation(ptr, "seed", env.clk.NowMS(), env.clk.NowMS(), 1, []byte("x")))
+	appendCancel := func() { appendRecord(Mutation{Op: OpCancelPointer, Pointer: ptr}) }
+	sim.SetPointHook(func(point string) {
+		if point == "shard.reclaim.before_checkpoint" {
+			appendCancel()
+		}
+	})
+	defer sim.SetPointHook(nil)
+	for _, mode := range []string{"single", "continuous", "canceled", "recovery"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		paused := false
+		if mode == "continuous" || mode == "canceled" {
+			cold.afterDrop = func() {
+				if sh.Table().applyQuiesceWaitersAtomic.Load() > 0 {
+					paused = true
+					if mode == "canceled" {
+						cancel()
+					}
+					return
+				}
+				appendCancel()
+			}
+		}
+		before := sh.rt.ReclaimFloor()
+		err := sh.ReclaimWAL(ctx)
+		cancel()
+		cold.afterDrop = nil
+		require.Zero(t, sh.Table().applyQuiesceWaitersAtomic.Load())
+		require.Equal(t, mode == "continuous" || mode == "canceled", paused)
+		if mode == "canceled" {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, before, sh.rt.ReclaimFloor())
+			require.NoError(t, sh.rt.UnhealthyError())
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, lsn, sh.rt.CheckpointLSN())
+		require.Equal(t, lsn+1, sh.rt.ReclaimFloor())
+		_, err = env.shOpts.WALCoord.Reclaim(0)
+		require.NoError(t, err)
+		require.Zero(t, env.w.Stats().SealedSegments)
+	}
+}
+
 func TestQueueCheckpointCancelWaitingForColdGate(t *testing.T) {
 	env := openRealEnv(t, 2878, nil, nil)
 	_, err := env.sh.Table().Enqueue(t.Context(), queue.EnqueueReq{
