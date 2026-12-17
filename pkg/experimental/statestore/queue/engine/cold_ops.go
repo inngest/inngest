@@ -812,13 +812,15 @@ func (t *Table) retirePendingIdxMasksLocked(keys []ColdIndexDeleteKey) {
 	curEpoch := t.currentSpillEpoch.Load()
 	t.pendingIdxRetiredMu.Lock()
 	if t.pendingIdxRetired == nil {
-		t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(keys))
+		t.pendingIdxRetired = make(map[queue.ItemKey]retiredIdxItem, len(keys))
 	}
 	for _, k := range keys {
-		t.pendingIdxRetired[k.ItemIDHash] = append(t.pendingIdxRetired[k.ItemIDHash], retiredIdxMask{
+		it := t.pendingIdxRetired[k.ItemIDHash]
+		it.masks = append(it.masks, retiredIdxMask{
 			upToEpoch: curEpoch,
 			maxMutLSN: k.MaxMutLSN,
 		})
+		t.pendingIdxRetired[k.ItemIDHash] = it
 	}
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(true)

@@ -112,10 +112,13 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	//    yielding so foreground AdvanceCommit is never stalled!
 	const maxPersistWaitYields = 16
 	var applied, curPersisted uint64
+	var lockedAt time.Duration
 	for attempt := 0; ; attempt++ {
+		waitAt := t.clock.MonoNow()
 		if err := t.coldGateMu.LockContext(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
+		lockedAt = t.observeColdGate(ColdGateWaitCheckpoint, waitAt)
 		if t.closed.Load() {
 			t.coldGateMu.Unlock()
 			return coldqueue.CheckpointData{}, false, queue.ErrClosed
@@ -149,10 +152,12 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			return coldqueue.CheckpointData{}, false, err
 		}
 		t.emitEvents(wheelEvents)
+		hydrateAt := t.observeColdGate(ColdGatePrepare, lockedAt)
 		if err := t.hydrateAllPendingDeltasUnderColdGateLocked(); err != nil {
 			t.coldGateMu.Unlock()
 			return coldqueue.CheckpointData{}, false, err
 		}
+		t.observeColdGate(ColdGateHydrate, hydrateAt)
 		t.cmu.Lock()
 		if t.closed.Load() {
 			t.cmu.Unlock()
@@ -175,9 +180,15 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 		runtime.Gosched()
 	}
-	defer t.coldGateMu.Unlock()
 	restoreGen := t.restoreGen.Load()
-	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+	ckpt, wrote, err := t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+	t.observeColdGate(ColdGateCheckpoint, lockedAt)
+	t.coldGateMu.Unlock()
+	if wrote {
+		// the checkpoint is on disk, so keys that remain do not fail it.
+		t.drainPendingIdxDeletes(ctx, checkpointIdxDeleteLocked, checkpointIdxDeleteTotal)
+	}
+	return ckpt, wrote, err
 }
 
 func (t *Table) hasPendingColdOpsUpToLocked(lsn uint64) bool {
@@ -211,6 +222,7 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 	const maxCutPrepRetries = 16
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
+		prepareAt := t.clock.MonoNow()
 		if err := ctx.Err(); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
@@ -238,9 +250,11 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 			return coldqueue.CheckpointData{}, false, err
 		}
 		t.emitEvents(wheelEvents)
+		hydrateAt := t.observeColdGate(ColdGatePrepare, prepareAt)
 		if err := t.hydrateAllPendingDeltasUnderColdGateLocked(); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
+		t.observeColdGate(ColdGateHydrate, hydrateAt)
 
 		t.cmu.Lock()
 		if t.closed.Load() {
@@ -325,6 +339,8 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 // the caller locks reclaimMu (15), coldGateMu (17), and cmu (18) on entry;
 // on return cmu is unlocked and coldGateMu remains locked.
 func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
+	phaseAt := t.clock.MonoNow()
+	retryErr := t.lastColdIdxRetryErr.Load()
 	cutEpoch := t.currentSpillEpoch.Load()
 	nextEp := t.allocStagedEpochLocked()
 	t.setCurrentSpillEpoch(nextEp)
@@ -572,8 +588,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	// now so foreground commits proceed immediately during sorting, cold flush,
 	// encoding, and checkpoint disk sync.
 	t.cmu.Unlock()
+	phaseAt = t.observeColdGate(ColdGateCapture, phaseAt)
 
-	sortSeenRingEntries(snap.SeenEntries)
 	sortScopeControlSnapshot(snap.ScopePriorities, snap.PausedScopes)
 	sortRunTrackerSnapshot(snap.TrackedRuns)
 
@@ -643,6 +659,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
+	phaseAt = t.observeColdGate(ColdGateColdFlush, phaseAt)
 	if t.coldIdx != nil {
 		var shallowPtrCount, shallowItemCount, totalColdItems int64
 		for i := range snap.Pointers {
@@ -692,12 +709,11 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		if err := t.coldIdx.Flush(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
-		if !t.hasPendingIdxDeletes.Load() && len(t.pendingRunIdxDeletes) == 0 && t.pendingEvictedColdDecCount() == 0 {
-			t.lastColdIdxRetryErr.Store(nil)
-		}
 	}
 
+	phaseAt = t.observeColdGate(ColdGateIndexFlush, phaseAt)
 	payload := encodeCheckpointPayload(&snap)
+	phaseAt = t.observeColdGate(ColdGateEncode, phaseAt)
 	ckpt := coldqueue.CheckpointData{
 		CheckpointLSN:      applied,
 		PersistedCommitLSN: curPersisted,
@@ -709,8 +725,15 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
+	t.observeColdGate(ColdGateWrite, phaseAt)
+	// this checkpoint hydrated all pending work.  an error recorded after it
+	// started is a new pointer and stays.
+	if t.pendingEvictedColdDecCount() == 0 {
+		t.lastColdIdxRetryErr.CompareAndSwap(retryErr, nil)
+	}
 	if cutEpoch > t.committedSpillEpoch.Load() {
 		t.committedSpillEpoch.Store(cutEpoch)
+		t.ckptTombSafeLSN.Store(t.liveColdTombSafeLSNLocked())
 		// the previous item and group records must survive until the
 		// checkpoint includes the new locations.  only then request a scrub.
 		if t.pendingHintWrites >= maxColdRelocations {
@@ -741,10 +764,11 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	t.cmu.Unlock()
 
-	// 4. Delete deferred ColdIndex keys retired <= cutEpoch now that the 0x13
+	// 4. Delete deferred run index keys retired <= cutEpoch now that the 0x13
 	//    checkpoint cut is durable, and drain any persisted pendingColdOps
-	//    queued while FlushUpTo and WriteCheckpoint ran.
-	t.drainPendingIdxDeletesUpToLocked(cutEpoch)
+	//    queued while FlushUpTo and WriteCheckpoint ran.  the caller deletes
+	//    pendingIdxDeletes after it unlocks coldGateMu.
+	t.drainPendingRunIdxDeletesUpToLocked(cutEpoch)
 	t.drainPendingColdOpsUnderGateLocked()
 	return ckpt, true, nil
 }
@@ -1095,8 +1119,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.coldNextPromoteMS.Store(0)
-	t.pendingIdxDeletes = nil
-	t.hasPendingIdxDeletes.Store(false)
+	t.resetPendingIdxDeletesLocked()
 	t.committedSpillEpoch.Store(0)
 	t.ckptLiveColdPtrs = nil
 	t.ckptColdItemCount = 0

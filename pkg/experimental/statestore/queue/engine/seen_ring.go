@@ -204,8 +204,8 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 }
 
 // SnapshotUnsorted returns a lossless copy of all entries currently in the ring
-// plus maxSeenSec without sorting, so checkpoint capture can release Table.cmu
-// before running O(N log N) sorting via sortSeenRingEntries.
+// plus maxSeenSec in map order.  restore does not depend on the order, and
+// sorting a large ring delays claims that wait for coldGateMu.
 func (r *seenRing) SnapshotUnsorted() ([]seenRingEntry, uint32) {
 	r.mu.Lock()
 	cutoff := r.maxSeenSec

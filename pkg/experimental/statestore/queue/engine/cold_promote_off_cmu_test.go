@@ -1331,7 +1331,8 @@ func TestColdPromoteOffCMU_StormModePartialAppendFIFOFailureAndRetry(t *testing.
 
 	// Verify pendingIdxRetired masks coalesced cleanly (no duplicate masks per key).
 	tbl.pendingIdxRetiredMu.RLock()
-	for id, masks := range tbl.pendingIdxRetired {
+	for id, it := range tbl.pendingIdxRetired {
+		masks := it.masks
 		if len(masks) > 1 {
 			tbl.pendingIdxRetiredMu.RUnlock()
 			t.Fatalf("item %x accumulated %d duplicate retiredIdxMask entries: %+v", id, len(masks), masks)

@@ -252,11 +252,27 @@ func (t *Table) RotateSketches() {
 // older than all live cold segments, retained WAL segments, and active catchup
 // snapshots.
 func (t *Table) GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
+	return t.gcTombstonesAt(t.restoreGen.Load(), minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
+}
+
+// gcTombstonesAt does nothing if a restore ran after the caller read gen.  the
+// restore brings back records and tombstones that the limits do not cover.
+func (t *Table) gcTombstonesAt(gen, minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
 	t.reclaimMu.Lock()
 	defer t.reclaimMu.Unlock()
 
-	if walOldestRetainedLSN == 0 || t.hasPendingIdxDeletes.Load() || t.shallowSpillInFlight.Load() > 0 {
+	if t.restoreGen.Load() != gen || walOldestRetainedLSN == 0 || t.shallowSpillInFlight.Load() > 0 {
 		return 0
+	}
+	if t.hasPendingIdxDeletes.Load() {
+		// a reader can get a record before a refill retires it and check the
+		// tombstones after this GC.  without the limit, a canceled item reads
+		// as live.
+		safe := t.ckptTombSafeLSN.Load()
+		if safe == 0 {
+			return 0
+		}
+		walOldestRetainedLSN = min(walOldestRetainedLSN, safe)
 	}
 	if minShallow := t.minShallowTombSafeLSN(); minShallow > 0 && (minLiveColdSegLSN == 0 || minShallow < minLiveColdSegLSN) {
 		minLiveColdSegLSN = minShallow
@@ -265,7 +281,9 @@ func (t *Table) GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchup
 	if t.unscrubbedDropLSN.Load() > 0 {
 		maxPtrRuleSafe = math.MaxUint64
 	}
-	return t.tombstones.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPtrRuleSafe)
+	n := t.tombstones.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPtrRuleSafe)
+	t.coldGate.lastTombGC.Store(int64(t.clock.MonoNow()))
+	return n
 }
 
 const maintainColdIdxScrubBudget = 4096
@@ -360,18 +378,8 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	maintStore, hasMaint := t.cold.(coldqueue.ColdMaintenanceStore)
 
-	// Run LSN-safe tombstone GC BEFORE steps 1-3 enqueue new pendingIdxDeletes
-	// so steady-state MaintainCold passes that trim newly-canceled items do not
-	// self-starve GCTombstones on previously-drained checkpoints.
-	if walOldestRetainedLSN > 0 && !t.hasPendingIdxDeletes.Load() {
-		var preMinLiveColdSegLSN uint64
-		if hasMaint {
-			preMinLiveColdSegLSN = maintStore.MinLiveSegmentLSN(t.vshard)
-		}
-		stats.TombstonesGCd += t.GCTombstones(preMinLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
-	}
-
 	t.coldGateMu.Lock()
+	lockedAt := t.clock.MonoNow()
 	if t.closed.Load() {
 		t.coldGateMu.Unlock()
 		return stats, queue.ErrClosed
@@ -816,8 +824,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		t.resetEvictedShallowSweepLocked()
 		if t.evictedShallowTombSafeLSN > 0 &&
 			t.unscrubbedDropLSN.Load() == 0 &&
-			!t.hasPendingColdOps.Load() &&
-			!t.hasPendingIdxDeletes.Load() {
+			!t.hasPendingColdOps.Load() {
 			t.setEvictedShallowTombSafeLSNLocked(0)
 		}
 	} else if t.coldIdx != nil && walOldestRetainedLSN > 0 && persistedLSN > 0 && ctx.Err() == nil &&
@@ -911,7 +918,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					t.recordColdIdxErr(flushErr)
 				} else {
 					if t.evictedShallowPtrCount.Load() == 0 {
-						if t.unscrubbedDropLSN.Load() == 0 && !t.hasPendingColdOps.Load() && !t.hasPendingIdxDeletes.Load() {
+						if t.unscrubbedDropLSN.Load() == 0 && !t.hasPendingColdOps.Load() {
 							t.setEvictedShallowTombSafeLSNLocked(0)
 						}
 					} else {
@@ -1126,11 +1133,20 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	if hasMaint {
 		minLiveColdSegLSN = maintStore.MinLiveSegmentLSN(t.vshard)
 	}
+	// read both limits while coldGateMu is locked.  a refill removes a cold
+	// block before it queues the index key, and GC must not run between them.
+	if lsn := t.minShallowTombSafeLSN(); lsn > 0 && (minLiveColdSegLSN == 0 || lsn < minLiveColdSegLSN) {
+		minLiveColdSegLSN = lsn
+	}
 	t.emitEvents(allEvents)
+	t.observeColdGate(ColdGateMaintain, lockedAt)
+	gen := t.restoreGen.Load()
 	t.coldGateMu.Unlock()
+
+	t.maintainPendingIdxDeletes(ctx)
 
 	// 5. Post-clearance tombstone GC (reclaims pointer tombstones and bulk rules
 	//    immediately once step 4/4b clears unscrubbedDropLSN and no deletes are pending).
-	stats.TombstonesGCd += t.GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
+	stats.TombstonesGCd += t.gcTombstonesAt(gen, minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
 	return stats, firstErr
 }

@@ -768,10 +768,15 @@ type Table struct {
 	currentSpillEpoch          atomic.Uint64
 	maxStagedEpoch             uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
 	committedSpillEpoch        atomic.Uint64
+	ckptTombSafeLSN            atomic.Uint64 // lowest LSN a cold record had at the last checkpoint; math.MaxUint64 if none, 0 before the first
+	coldGate                   coldGateRecorder
 	coldIdxAborted             atomic.Pointer[[]EpochRange]
 	pendingIdxDeletes          []pendingIdxDeleteBatch
 	pendingRunIdxDeletes       []pendingRunIdxDeleteBatch
 	pendingRunIdxDeleteBytes   int64                         // guarded by coldGateMu
+	failedIdxDeletes           int                           // guarded by coldGateMu; number of failed batches at the front of pendingIdxDeletes
+	runIdxDeleteFailed         bool                          // guarded by coldGateMu; pendingRunIdxDeletes contains a failed batch
+	idxDeleteMaintBehind       atomic.Int32                  // MaintainCold passes in a row that stopped with keys left
 	coldPendingFinCursor       coldPendingFinalizeScanCursor // guarded by coldGateMu
 	coldIdxAbortedPruneGen     uint64                        // guarded by coldGateMu; bumped only when aborted epochs are pruned or reset
 	pendingFinSpillCursorGID   [16]byte                      // guarded by coldGateMu
@@ -792,6 +797,9 @@ type Table struct {
 	// wideCancelBetweenChunksHook is an optional test hook invoked between
 	// bounded disk-to-disk wide-cancel chunks (strictly nil in production).
 	wideCancelBetweenChunksHook func()
+	// idxDeleteBetweenStepsHook is an optional test hook.  it runs after a
+	// delete step unlocks coldGateMu and before the next step.
+	idxDeleteBetweenStepsHook func()
 	// Cold pointer eviction & ownership state.
 	// Odd/even ptrOwnerSeq seqlock: normal DRAM <-> Pebble pointer ownership
 	// transitions add 2 (preserving even parity while invalidating readers),
@@ -885,9 +893,9 @@ type Table struct {
 	// pendingIdxRetired mirrors pendingIdxDeletes in memory under a strict leaf
 	// RWMutex so readers never observe ColdIndex records that were already popped
 	// from coldqueue (e.g. refilled -> claimed -> acked) before the next
-	// checkpoint commits and drains pendingIdxDeletes.
+	// checkpoint commits and pendingIdxDeletes is drained.
 	pendingIdxRetiredMu sync.RWMutex
-	pendingIdxRetired   map[queue.ItemKey][]retiredIdxMask
+	pendingIdxRetired   map[queue.ItemKey]retiredIdxItem
 	// stormPromotedInFlight tracks items physically written to ColdFIFO by a
 	// storm-mode insertPromotedColdBatch call that subsequently returned
 	// an error (partial AppendFIFO or PutBatch failure) so retrying PromoteDue
@@ -899,6 +907,7 @@ type Table struct {
 	lastColdMaintErr      atomic.Pointer[error]
 	lastColdIdxFatalErr   atomic.Pointer[error]
 	lastColdIdxRetryErr   atomic.Pointer[error]
+	lastIdxDeleteErr      atomic.Pointer[error]
 	hasEverSpilled        atomic.Bool
 
 	overlayHead    *overlayRec
@@ -1122,6 +1131,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	if t.cold != nil && shouldStartAsyncSpill(o.AsyncColdSpill, o.Clock) {
 		t.asyncSpill = newAsyncSpillWorker(t, defaultAsyncSpillQueueCap)
 	}
+	t.coldGate.lastTombGC.Store(int64(t.clock.MonoNow()))
 	return t, nil
 }
 
@@ -1641,8 +1651,8 @@ func (t *Table) recordColdIdxFatalErr(err error) {
 	t.lastColdIdxFatalErr.Store(&errCopy)
 }
 
-// recordColdIdxRetryErr records a retryable ColdIndex error (DeleteKeys,
-// RecordCommittedEpoch, or read-only dirty-mark lookup) surfaced via
+// recordColdIdxRetryErr records a retryable ColdIndex error
+// (RecordCommittedEpoch or read-only dirty-mark lookup) surfaced via
 // LastColdIdxError / Shard.BackgroundError without permanently blocking
 // subsequent checkpoints once the transient condition clears.
 func (t *Table) recordColdIdxRetryErr(err error) {
@@ -1689,6 +1699,9 @@ func (t *Table) LastColdIdxError() error {
 		return *p
 	}
 	if p := t.lastColdIdxRetryErr.Load(); p != nil {
+		return *p
+	}
+	if p := t.lastIdxDeleteErr.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -2159,7 +2172,7 @@ func (t *Table) isColdIdxEntryRetired(key queue.ItemKey, spillEpoch, mutLSN uint
 		return false
 	}
 	t.pendingIdxRetiredMu.RLock()
-	masks := t.pendingIdxRetired[key]
+	masks := t.pendingIdxRetired[key].masks
 	for _, m := range masks {
 		if spillEpoch <= m.upToEpoch && (m.maxMutLSN == 0 || mutLSN <= m.maxMutLSN) {
 			t.pendingIdxRetiredMu.RUnlock()
@@ -2283,30 +2296,12 @@ func (t *Table) recordPendingIdxDeleteBatchLocked(retireEpoch uint64, keys []Col
 	if len(shallowKeys) > 0 {
 		cpShallow = append([]ShallowFIFOKey(nil), shallowKeys...)
 	}
-	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
+	t.maskPendingIdxKeysLocked(retireEpoch, cpKeys)
+	t.appendPendingIdxDeletesLocked(pendingIdxDeleteBatch{
 		upToEpoch:   retireEpoch,
 		keys:        cpKeys,
 		shallowKeys: cpShallow,
 	})
-	if len(cpKeys) > 0 {
-		t.pendingIdxRetiredMu.Lock()
-		if t.pendingIdxRetired == nil {
-			t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(cpKeys))
-		}
-		for _, k := range cpKeys {
-			masks := t.pendingIdxRetired[k.ItemIDHash]
-			if n := len(masks); n > 0 && masks[n-1].maxMutLSN == k.MaxMutLSN && masks[n-1].upToEpoch <= retireEpoch {
-				masks[n-1].upToEpoch = retireEpoch
-				continue
-			}
-			t.pendingIdxRetired[k.ItemIDHash] = append(masks, retiredIdxMask{
-				upToEpoch: retireEpoch,
-				maxMutLSN: k.MaxMutLSN,
-			})
-		}
-		t.pendingIdxRetiredMu.Unlock()
-	}
-	t.hasPendingIdxDeletes.Store(true)
 }
 
 // recordPendingReadyIdxDeletesLocked queues retired 's' and 'r' ready-index
@@ -2324,12 +2319,11 @@ func (t *Table) recordPendingReadyIdxDeletesLocked(retireEpoch uint64, readyPtrK
 	if len(readyScopeKeys) > 0 {
 		cpScopes = append([]ColdReadyScopeKey(nil), readyScopeKeys...)
 	}
-	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
+	t.appendPendingIdxDeletesLocked(pendingIdxDeleteBatch{
 		upToEpoch:      retireEpoch,
 		readyPtrKeys:   cpPtrs,
 		readyScopeKeys: cpScopes,
 	})
-	t.hasPendingIdxDeletes.Store(true)
 }
 
 // queuePendingIdxDeletesLocked writes MVCC-epoch delete markers into ColdIndex
@@ -2352,100 +2346,25 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	t.setCurrentSpillEpoch(nextEp)
 }
 
-// drainPendingIdxDeletesUpToLocked applies all deferred ColdIndex deletes whose
-// retire epoch <= cutEpoch after checkpoint cutEpoch is durable. Caller locks coldGateMu.
-func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
-	if t.coldIdx == nil {
-		return
-	}
-	writeIdx := 0
-	hadErr := false
-	if len(t.pendingIdxDeletes) > 0 {
-		for _, b := range t.pendingIdxDeletes {
-			if b.upToEpoch <= cutEpoch {
-				var batchErr error
-				if len(b.keys) > 0 {
-					if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
-						t.recordColdIdxRetryErr(err)
-						hadErr = true
-						batchErr = err
-					} else {
-						b.keys = nil
-					}
-				}
-				if len(b.shallowKeys) > 0 {
-					if err := t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys); err != nil {
-						t.recordColdIdxRetryErr(err)
-						hadErr = true
-						batchErr = err
-					} else {
-						b.shallowKeys = nil
-					}
-				}
-				if len(b.readyPtrKeys) > 0 || len(b.readyScopeKeys) > 0 {
-					if err := t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys); err != nil {
-						t.recordColdIdxRetryErr(err)
-						hadErr = true
-						batchErr = err
-					} else {
-						b.readyPtrKeys = nil
-						b.readyScopeKeys = nil
-					}
-				}
-				if batchErr != nil {
-					t.pendingIdxDeletes[writeIdx] = b
-					writeIdx++
-				}
-			} else {
-				t.pendingIdxDeletes[writeIdx] = b
-				writeIdx++
-			}
-		}
-		clear(t.pendingIdxDeletes[writeIdx:])
-		t.pendingIdxDeletes = t.pendingIdxDeletes[:writeIdx]
-		t.pendingIdxRetiredMu.Lock()
-		if writeIdx == 0 {
-			t.pendingIdxRetired = nil
-		} else {
-			rebuilt := make(map[queue.ItemKey][]retiredIdxMask)
-			for _, b := range t.pendingIdxDeletes {
-				for _, k := range b.keys {
-					rebuilt[k.ItemIDHash] = append(rebuilt[k.ItemIDHash], retiredIdxMask{
-						upToEpoch: b.upToEpoch,
-						maxMutLSN: k.MaxMutLSN,
-					})
-				}
-			}
-			t.pendingIdxRetired = rebuilt
-		}
-		t.pendingIdxRetiredMu.Unlock()
-		t.hasPendingIdxDeletes.Store(writeIdx > 0)
-	}
-	t.drainPendingRunIdxDeletesUpToLocked(cutEpoch)
-	if !hadErr && writeIdx == 0 && len(t.pendingRunIdxDeletes) == 0 {
-		t.lastColdIdxRetryErr.Store(nil)
-	}
-}
-
 // reconcileColdIndexOnOpenLocked aligns currentSpillEpoch and abortedEpochs
 // with ColdIndex.MaxWrittenEpoch() on open/restore so uncommitted pre-crash
 // spill epochs are permanently invisible. Caller locks coldGateMu (or owns Table exclusively).
 func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAborted []EpochRange) {
-	t.pendingIdxDeletes = nil
-	t.pendingRunIdxDeletes = nil
-	t.pendingRunIdxDeleteBytes = 0
+	t.resetPendingIdxDeletesLocked()
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
 	t.coldIdxAbortedPruneGen++
 	t.dramFinMaterializeStreak.Store(0)
 	t.pendingFinSpillCursorGID = [16]byte{}
 	t.pendingFinSpillHasCursor = false
-	t.pendingIdxRetiredMu.Lock()
-	t.pendingIdxRetired = nil
-	t.pendingIdxRetiredMu.Unlock()
-	t.hasPendingIdxDeletes.Store(false)
 	t.resetColdScrubLocked()
 	t.pendingHintWrites = 0
 	t.committedSpillEpoch.Store(committedEpoch)
+
+	if t.coldIdx != nil && committedEpoch > 0 {
+		// the delete queue was only in memory.  without a scrub, the records it
+		// contained stay on disk.
+		t.coldPtrVersionWriteSeq.Add(coldPtrVersionScrubThreshold)
+	}
 
 	var aborted []EpochRange
 	if len(savedAborted) > 0 {
@@ -2740,18 +2659,12 @@ func (t *Table) Close() error {
 	t.setPartialApplyLSNLocked(0)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
-	t.pendingIdxDeletes = nil
-	t.pendingRunIdxDeletes = nil
-	t.pendingRunIdxDeleteBytes = 0
+	t.resetPendingIdxDeletesLocked()
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
 	t.coldIdxAbortedPruneGen++
 	t.dramFinMaterializeStreak.Store(0)
 	t.pendingFinSpillCursorGID = [16]byte{}
 	t.pendingFinSpillHasCursor = false
-	t.pendingIdxRetiredMu.Lock()
-	t.pendingIdxRetired = nil
-	t.pendingIdxRetiredMu.Unlock()
-	t.hasPendingIdxDeletes.Store(false)
 	t.stormPromotedInFlight = nil
 	t.ckptLiveColdPtrs = nil
 	t.ckptColdItemCount = 0

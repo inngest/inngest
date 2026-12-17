@@ -1,0 +1,407 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"time"
+	"unsafe"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+)
+
+const (
+	// idxDeleteStepKeys and idxDeleteStepLocked end one step.  claims wait for
+	// coldGateMu during a step, so a large backlog runs more steps and never a
+	// longer one.
+	idxDeleteStepKeys   = 512
+	idxDeleteStepLocked = 5 * time.Millisecond
+	// idxDeleteChunkKeys is the most keys in one call to the cold index.  a step
+	// reads the clock only between calls, so a slow call makes the step longer.
+	idxDeleteChunkKeys = 32
+
+	// checkpointIdxDeleteLocked and checkpointIdxDeleteTotal limit the deletes
+	// after a checkpoint.  the total includes the wait for coldGateMu and must
+	// stay below the reclaim timeout in cluster/node.go.
+	checkpointIdxDeleteLocked = time.Second
+	checkpointIdxDeleteTotal  = 2 * time.Second
+
+	// MaintainCold deletes the keys that a checkpoint left.  each pass that
+	// stops with keys left doubles the limits of the next one.  a low maximum
+	// lets a busy shard retire keys faster than it deletes them, and the queue
+	// then uses more memory without limit.  the largest total must stay below
+	// queueMaintShardTimeout in cluster/node_queue.go.
+	maintainIdxDeleteLocked   = 50 * time.Millisecond
+	maintainIdxDeleteTotal    = time.Second
+	maintainIdxDeleteMaxScale = 64
+	maintainIdxDeleteMaxTotal = 5 * time.Second
+)
+
+// retiredIdxItem contains the masks of one item and the number of its keys in
+// pendingIdxDeletes.  the masks are removed with the last key.
+type retiredIdxItem struct {
+	masks   []retiredIdxMask
+	pending int
+}
+
+func (b *pendingIdxDeleteBatch) size() (keys int, bytes int64) {
+	keys = len(b.keys) + len(b.shallowKeys) + len(b.readyPtrKeys) + len(b.readyScopeKeys)
+	bytes = int64(len(b.keys))*int64(unsafe.Sizeof(ColdIndexDeleteKey{})) +
+		int64(len(b.shallowKeys))*int64(unsafe.Sizeof(ShallowFIFOKey{})) +
+		int64(len(b.readyPtrKeys))*int64(unsafe.Sizeof(ColdReadyPtrKey{})) +
+		int64(len(b.readyScopeKeys))*int64(unsafe.Sizeof(ColdReadyScopeKey{}))
+	return keys, bytes
+}
+
+// take removes up to limit keys of one kind from b and returns them as a batch
+// with the same epoch.
+func (b *pendingIdxDeleteBatch) take(limit int) pendingIdxDeleteBatch {
+	out := pendingIdxDeleteBatch{upToEpoch: b.upToEpoch}
+	switch {
+	case len(b.keys) > 0:
+		n := min(limit, len(b.keys))
+		out.keys, b.keys = b.keys[:n:n], b.keys[n:]
+	case len(b.shallowKeys) > 0:
+		n := min(limit, len(b.shallowKeys))
+		out.shallowKeys, b.shallowKeys = b.shallowKeys[:n:n], b.shallowKeys[n:]
+	case len(b.readyPtrKeys) > 0:
+		n := min(limit, len(b.readyPtrKeys))
+		out.readyPtrKeys, b.readyPtrKeys = b.readyPtrKeys[:n:n], b.readyPtrKeys[n:]
+	default:
+		n := min(limit, len(b.readyScopeKeys))
+		out.readyScopeKeys, b.readyScopeKeys = b.readyScopeKeys[:n:n], b.readyScopeKeys[n:]
+	}
+	return out
+}
+
+// appendPendingIdxDeletesLocked queues b until a checkpoint at or after its
+// epoch is on disk.  caller locks coldGateMu.
+func (t *Table) appendPendingIdxDeletesLocked(b pendingIdxDeleteBatch) {
+	// the drain stops at the first epoch without a checkpoint, so the queue
+	// must stay in epoch order.  new batches almost always go last.
+	at := len(t.pendingIdxDeletes)
+	for at > t.failedIdxDeletes && t.pendingIdxDeletes[at-1].upToEpoch > b.upToEpoch {
+		at--
+	}
+	t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, at, b)
+	keys, bytes := b.size()
+	t.coldGate.pendingKeys.Add(int64(keys))
+	t.coldGate.pendingBytes.Add(bytes)
+	t.coldGate.keysRetired.Add(uint64(keys))
+	if old := t.coldGate.oldestEpoch.Load(); old == 0 || b.upToEpoch < old {
+		t.coldGate.oldestEpoch.Store(b.upToEpoch)
+	}
+	t.hasPendingIdxDeletes.Store(true)
+}
+
+// resetPendingIdxDeletesLocked forgets all queued deletes and their errors.
+// epochs restart after a wipe, so a kept key could delete a new record.
+// caller locks coldGateMu.
+func (t *Table) resetPendingIdxDeletesLocked() {
+	t.pendingIdxDeletes = nil
+	t.pendingRunIdxDeletes = nil
+	t.pendingRunIdxDeleteBytes = 0
+	t.failedIdxDeletes = 0
+	t.runIdxDeleteFailed = false
+	t.idxDeleteMaintBehind.Store(0)
+	t.pendingIdxRetiredMu.Lock()
+	t.pendingIdxRetired = nil
+	t.pendingIdxRetiredMu.Unlock()
+	t.hasPendingIdxDeletes.Store(false)
+	t.lastIdxDeleteErr.Store(nil)
+	t.ckptTombSafeLSN.Store(0)
+	t.coldGate.pendingKeys.Store(0)
+	t.coldGate.pendingBytes.Store(0)
+	t.coldGate.oldestEpoch.Store(0)
+}
+
+// recordIdxDeleteErr stores a delete error apart from lastColdIdxRetryErr, so
+// a successful delete cannot clear a hydration or spill error.
+func (t *Table) recordIdxDeleteErr(err error) {
+	if err == nil || (t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+		return
+	}
+	t.lastIdxDeleteErr.Store(&err)
+}
+
+// clearIdxDeleteErrLocked clears the delete error when no failed batch
+// remains.  caller locks coldGateMu.
+func (t *Table) clearIdxDeleteErrLocked() {
+	if t.failedIdxDeletes == 0 && !t.runIdxDeleteFailed {
+		t.lastIdxDeleteErr.Store(nil)
+	}
+}
+
+// deleteIdxBatchLocked deletes the keys of b.  b contains keys of one kind.
+// caller locks coldGateMu.
+func (t *Table) deleteIdxBatchLocked(b *pendingIdxDeleteBatch) error {
+	var err error
+	switch {
+	case len(b.keys) > 0:
+		err = t.coldIdx.DeleteKeys(b.upToEpoch, b.keys)
+	case len(b.shallowKeys) > 0:
+		err = t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys)
+	default:
+		err = t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys)
+	}
+	if err != nil {
+		t.recordIdxDeleteErr(err)
+		return err
+	}
+	keys, bytes := b.size()
+	t.coldGate.keysDeleted.Add(uint64(keys))
+	t.coldGate.pendingKeys.Add(-int64(keys))
+	t.coldGate.pendingBytes.Add(-bytes)
+	return nil
+}
+
+// idxDeletePass contains the retry state of one drainPendingIdxDeletes call.
+type idxDeletePass struct {
+	retried bool // the pass tried the oldest failed batch
+	failed  bool // a delete failed in this pass
+}
+
+// deletePendingIdxStepLocked deletes one step of keys and reports whether
+// another step has keys to delete.  it reads the queue and the committed epoch
+// each time, so the caller can unlock coldGateMu between steps.
+//
+// a key is deleted only when a checkpoint at or after its epoch is on disk.  a
+// restore from an older checkpoint still needs the record.
+//
+// the first failedIdxDeletes batches are keys whose last delete failed.  each
+// pass retries one of them first, so new keys cannot delay the retry forever,
+// and a bad key cannot stop the other deletes.
+//
+// caller locks coldGateMu.
+func (t *Table) deletePendingIdxStepLocked(pass *idxDeletePass) bool {
+	committed := t.committedSpillEpoch.Load()
+	start := t.clock.MonoNow()
+	left := idxDeleteStepKeys
+	var deleted [][]ColdIndexDeleteKey
+	queued := func() bool {
+		f := t.failedIdxDeletes
+		return f < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[f].upToEpoch <= committed
+	}
+	more := func() bool {
+		if t.failedIdxDeletes > 0 && !pass.retried {
+			return true
+		}
+		return !pass.failed && (queued() || t.failedIdxDeletes > 0)
+	}
+	for more() && left > 0 && t.clock.MonoNow()-start < idxDeleteStepLocked {
+		f := t.failedIdxDeletes
+		if f > 0 && (!pass.retried || !queued()) {
+			first := !pass.retried
+			pass.retried = true
+			b := t.pendingIdxDeletes[0]
+			if err := t.deleteIdxBatchLocked(&b); err != nil {
+				copy(t.pendingIdxDeletes[:f], t.pendingIdxDeletes[1:f])
+				t.pendingIdxDeletes[f-1] = b
+				// a failed first retry does not stop the deletes of queued keys.
+				pass.failed = pass.failed || !first || !queued()
+				continue
+			}
+			t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
+			t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
+			t.failedIdxDeletes--
+			n, _ := b.size()
+			left -= n
+			deleted = append(deleted, b.keys)
+			continue
+		}
+
+		head := &t.pendingIdxDeletes[f]
+		b := head.take(min(left, idxDeleteChunkKeys))
+		rest, _ := head.size()
+		if err := t.deleteIdxBatchLocked(&b); err != nil {
+			if rest == 0 {
+				*head = b
+			} else {
+				t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, f, b)
+			}
+			t.failedIdxDeletes++
+			pass.retried = true
+			pass.failed = true
+			continue
+		}
+		if rest == 0 {
+			copy(t.pendingIdxDeletes[1:f+1], t.pendingIdxDeletes[:f])
+			t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
+			t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
+		}
+		n, _ := b.size()
+		left -= n
+		deleted = append(deleted, b.keys)
+	}
+
+	var oldest uint64
+	for i := 0; i < len(t.pendingIdxDeletes) && i <= t.failedIdxDeletes; i++ {
+		if ep := t.pendingIdxDeletes[i].upToEpoch; oldest == 0 || ep < oldest {
+			oldest = ep
+		}
+	}
+	if len(t.pendingIdxDeletes) == 0 {
+		t.pendingIdxDeletes = nil
+	}
+	t.releaseIdxMasksLocked(deleted, oldest)
+	t.hasPendingIdxDeletes.Store(len(t.pendingIdxDeletes) > 0)
+	t.coldGate.oldestEpoch.Store(oldest)
+	t.clearIdxDeleteErrLocked()
+	return more()
+}
+
+// liveColdTombSafeLSNLocked returns the lowest LSN of the records in cold
+// storage, or math.MaxUint64 if there are none.  GCTombstones uses the value
+// from the last checkpoint while deletes are pending.
+//
+// a record in cold storage at that checkpoint keeps its tombstone because of
+// this limit.  a record retired before it has a delete marker in the
+// checkpoint.  a record written after it was live then, so its tombstone is
+// newer than the WAL floor.
+//
+// caller locks coldGateMu.
+func (t *Table) liveColdTombSafeLSNLocked() uint64 {
+	safe := uint64(math.MaxUint64)
+	if ms, ok := t.cold.(coldqueue.ColdMaintenanceStore); ok {
+		if lsn := ms.MinLiveSegmentLSN(t.vshard); lsn > 0 {
+			safe = lsn
+		}
+	}
+	if lsn := t.minShallowTombSafeLSN(); lsn > 0 {
+		safe = min(safe, lsn)
+	}
+	return safe
+}
+
+// releaseIdxMasksLocked removes the masks of items whose last key was deleted.
+// an item with another queued key keeps the masks from oldest on.  caller
+// locks coldGateMu.
+func (t *Table) releaseIdxMasksLocked(deleted [][]ColdIndexDeleteKey, oldest uint64) {
+	if len(deleted) == 0 {
+		return
+	}
+	t.pendingIdxRetiredMu.Lock()
+	defer t.pendingIdxRetiredMu.Unlock()
+	if len(t.pendingIdxDeletes) == 0 {
+		// a map never returns its memory, so release it after a large backlog.
+		t.pendingIdxRetired = nil
+		return
+	}
+	for _, keys := range deleted {
+		for _, k := range keys {
+			it, ok := t.pendingIdxRetired[k.ItemIDHash]
+			if !ok {
+				continue
+			}
+			it.pending--
+			if it.pending <= 0 {
+				delete(t.pendingIdxRetired, k.ItemIDHash)
+				continue
+			}
+			live := it.masks[:0]
+			for _, m := range it.masks {
+				if m.upToEpoch >= oldest {
+					live = append(live, m)
+				}
+			}
+			it.masks = live
+			t.pendingIdxRetired[k.ItemIDHash] = it
+		}
+	}
+}
+
+// drainPendingIdxDeletes deletes queued keys in steps and unlocks coldGateMu
+// after each step.  maxLocked limits the time with the lock, and maxTotal also
+// includes the waits for it.  it reports false when it stopped with keys left,
+// which stay queued for the next pass.  caller must not lock coldGateMu.
+func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxLocked, maxTotal time.Duration) bool {
+	if t.coldIdx == nil || !t.hasPendingIdxDeletes.Load() {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// the timer ends a wait for coldGateMu that passes the total limit.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := t.clock.AfterFunc(maxTotal, cancel)
+	defer timer.Stop()
+
+	start := t.clock.MonoNow()
+	gen := t.restoreGen.Load()
+	var (
+		locked time.Duration
+		pass   idxDeletePass
+	)
+	for {
+		if err := t.coldGateMu.LockContext(ctx); err != nil {
+			t.coldGate.budgetExhausted.Add(1)
+			return false
+		}
+		if t.closed.Load() || t.restoreGen.Load() != gen {
+			t.coldGateMu.Unlock()
+			return true
+		}
+		lockedAt := t.clock.MonoNow()
+		if lockedAt-start >= maxTotal {
+			t.coldGateMu.Unlock()
+			t.coldGate.budgetExhausted.Add(1)
+			return false
+		}
+		more := t.deletePendingIdxStepLocked(&pass)
+		now := t.observeColdGate(ColdGateIndexDelete, lockedAt)
+		t.coldGateMu.Unlock()
+		if !more {
+			return !pass.failed
+		}
+		if hook := t.idxDeleteBetweenStepsHook; hook != nil {
+			hook()
+		}
+		sim.BuggifyYield("queue.idx_delete.between_steps")
+		locked += now - lockedAt
+		if locked >= maxLocked {
+			t.coldGate.budgetExhausted.Add(1)
+			return false
+		}
+	}
+}
+
+// maintainPendingIdxDeletes deletes the keys that the last checkpoint left.
+func (t *Table) maintainPendingIdxDeletes(ctx context.Context) {
+	scale := time.Duration(min(int64(1)<<min(t.idxDeleteMaintBehind.Load(), 8), maintainIdxDeleteMaxScale))
+	maxTotal := min(scale*maintainIdxDeleteTotal, maintainIdxDeleteMaxTotal)
+	if t.drainPendingIdxDeletes(ctx, scale*maintainIdxDeleteLocked, maxTotal) {
+		t.idxDeleteMaintBehind.Store(0)
+		return
+	}
+	t.idxDeleteMaintBehind.Add(1)
+}
+
+// maskPendingIdxKeysLocked hides keys from cold index readers until their
+// deletes finish.  caller locks coldGateMu.
+func (t *Table) maskPendingIdxKeysLocked(retireEpoch uint64, keys []ColdIndexDeleteKey) {
+	if len(keys) == 0 {
+		return
+	}
+	t.pendingIdxRetiredMu.Lock()
+	defer t.pendingIdxRetiredMu.Unlock()
+	if t.pendingIdxRetired == nil {
+		t.pendingIdxRetired = make(map[queue.ItemKey]retiredIdxItem, len(keys))
+	}
+	for _, k := range keys {
+		it := t.pendingIdxRetired[k.ItemIDHash]
+		it.pending++
+		if n := len(it.masks); n > 0 && it.masks[n-1].maxMutLSN == k.MaxMutLSN && it.masks[n-1].upToEpoch <= retireEpoch {
+			it.masks[n-1].upToEpoch = retireEpoch
+		} else {
+			it.masks = append(it.masks, retiredIdxMask{
+				upToEpoch: retireEpoch,
+				maxMutLSN: k.MaxMutLSN,
+			})
+		}
+		t.pendingIdxRetired[k.ItemIDHash] = it
+	}
+}

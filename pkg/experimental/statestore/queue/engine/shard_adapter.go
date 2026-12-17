@@ -1324,10 +1324,13 @@ func (a *ShardEngineAdapter) Checkpoint(
 		}
 	}
 
+	waitAt := tbl.clock.MonoNow()
 	if err := tbl.coldGateMu.LockContext(ctx); err != nil {
 		return shard.CheckpointResult{Err: err}
 	}
+	lockedAt := tbl.observeColdGate(ColdGateWaitCheckpoint, waitAt)
 	ckpt, wrote, err := tbl.checkpointCutUpToUnderColdGateLocked(ctx, upTo, persistCommit)
+	tbl.observeColdGate(ColdGateCheckpoint, lockedAt)
 	tbl.coldGateMu.Unlock()
 	if err != nil {
 		return shard.CheckpointResult{Err: err}
@@ -1335,6 +1338,8 @@ func (a *ShardEngineAdapter) Checkpoint(
 	if !wrote {
 		return shard.CheckpointResult{Deferred: true}
 	}
+	// the checkpoint is on disk, so keys that remain do not fail it.
+	tbl.drainPendingIdxDeletes(ctx, checkpointIdxDeleteLocked, checkpointIdxDeleteTotal)
 	return shard.CheckpointResult{CoveredLSN: ckpt.CheckpointLSN}
 }
 

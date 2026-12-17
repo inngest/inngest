@@ -129,10 +129,16 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 	}
 	writeIdx := 0
 	var retainedBytes int64
+	t.runIdxDeleteFailed = false
 	for _, b := range t.pendingRunIdxDeletes {
 		if b.retireEpoch <= cutEpoch {
 			if err := t.coldIdx.DeleteRunKeys(b.retireEpoch, b.keys); err != nil {
-				t.recordColdIdxErr(err)
+				if isFatalColdStorageErr(err) {
+					t.recordColdIdxErr(err)
+				} else if isRetryableColdIdxErr(err) {
+					t.recordIdxDeleteErr(err)
+				}
+				t.runIdxDeleteFailed = true
 				t.pendingRunIdxDeletes[writeIdx] = b
 				retainedBytes += b.approxBytes
 				writeIdx++
@@ -146,6 +152,7 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 	clear(t.pendingRunIdxDeletes[writeIdx:])
 	t.pendingRunIdxDeletes = t.pendingRunIdxDeletes[:writeIdx]
 	t.pendingRunIdxDeleteBytes = retainedBytes
+	t.clearIdxDeleteErrLocked()
 }
 
 // evictEligibleColdRunsUnderColdGateLocked evicts idle cold-only tracked runs

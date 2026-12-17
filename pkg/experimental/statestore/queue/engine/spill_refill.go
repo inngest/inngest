@@ -1312,7 +1312,9 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		// spillPointerUpToLocked / drainPendingColdOps strictly via coldGateMu
 		// (QueueColdGate) WITHOUT locking QueueCommit (t.cmu), so foreground WAL
 		// commits never stall on cold PopFIFO disk I/O!
+		waitAt := t.clock.MonoNow()
 		t.coldGateMu.Lock()
+		t.observeColdGate(ColdGateWaitRefill, waitAt)
 		if t.closed.Load() {
 			t.coldGateMu.Unlock()
 			return queue.ErrClosed
