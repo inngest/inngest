@@ -1222,6 +1222,314 @@ func TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault(t *testing.T) {
 	}
 }
 
+func TestQueueCatchupRetryLSNHistories(t *testing.T) {
+	n := newStuckWALNode(t, 5958)
+	sid := n.queues[0]
+	tbl := n.tableFor(sid)
+	coord := n.node.WALCoordinator()
+	store := newMockBoundShardStore(sid)
+	_, _, _, err := store.Fence()
+	require.NoError(t, err)
+	r := &Replica{cfg: ReplicaConfig{Clock: n.clk}, store: store, snap: store}
+	const limit = 2 * time.Second
+
+	// cover four LSNs at each of four installs.  each retry can fail
+	// before or after the timer check, including at LSN zero.
+	for trace := range uint64(256) {
+		lsns := []uint64{trace >> 6, trace >> 4 & 3, trace >> 2 & 3, trace & 3}
+		for early := range 8 {
+			ms := &mountedShard{shardID: sid, replica: r}
+			deadline := n.clk.MonoNow() + limit
+			for i, lsn := range lsns {
+				require.NoError(t, store.ResetFromSnapshot(1, lsn, 0))
+				coord.ResetShardCheckpoint(sid, lsn+1)
+				if i == 0 {
+					ms.recordCatchupFailure()
+					continue
+				}
+				n.clk.Advance(time.Second)
+				failed := early&(1<<(i-1)) != 0
+				if failed {
+					ms.recordCatchupFailure()
+				} else if lsn > slices.Max(lsns[:i]) {
+					deadline = n.clk.MonoNow() + limit
+				}
+				st := n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+				require.Equal(t, n.clk.MonoNow() >= deadline, st.triggered, "LSNs %v early %03b", lsns[:i+1], early)
+				if !failed {
+					ms.recordCatchupFailure()
+				}
+			}
+		}
+	}
+}
+
+func TestQueueCatchupRetryProgressRestartsFenceTime(t *testing.T) {
+	n := newStuckWALNode(t, 5954)
+	src := newStuckWALNode(t, 5955)
+	sid := n.queues[0]
+	tbl := n.tableFor(sid)
+	require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+	ms := n.mounted(sid)
+	const limit = 10 * time.Minute
+	assess := func(tbl *Table) fencedShardAssessment {
+		return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+	}
+
+	n.installFrom(src, sid, func() {})
+	ms.replica.Follower().SetNeedsCatchup(true)
+	ms.recordCatchupFailure()
+	failedLSN := ms.mountedStore().AppliedLSN()
+	require.True(t, assess(tbl).eligibleForStuck)
+	n.clk.Advance(11 * time.Minute)
+	expired := assess(tbl)
+	require.Equal(t, "time", expired.triggerReason)
+	ctx, cancel := context.WithCancel(n.ctx)
+	defer cancel()
+	ms.catchupMu.Lock()
+	ms.catchupCancel = cancel
+	ms.catchupMu.Unlock()
+	n.installFrom(src, sid, func() {
+		require.Greater(t, ms.mountedStore().AppliedLSN(), failedLSN)
+		n.heartbeat(sid)
+		require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+		require.NoError(t, ctx.Err())
+		st := assess(tbl)
+		require.True(t, st.eligibleForEscalate)
+		require.Zero(t, st.fencedDur)
+		require.False(t, st.triggered)
+		require.False(t, n.node.escalateStuckFencedShard(ms, st))
+
+		for _, expanding := range []bool{false, true} {
+			protected := tbl.Clone()
+			row := protected.Shards[sid]
+			if expanding {
+				row.Expanding = []string{n.node.cfg.NodeID}
+			} else {
+				row.InSync = append(row.InSync, n.node.cfg.NodeID)
+			}
+			protected.Shards[sid] = row
+			st := assess(protected)
+			require.True(t, st.eligibleForStuck)
+			require.False(t, st.eligibleForEscalate)
+			require.False(t, st.triggered)
+			require.False(t, ms.stuckFenced.Load())
+		}
+		require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+		require.NoError(t, ctx.Err())
+	})
+	require.False(t, ms.snap.NeedsCatchup())
+	ms.mountedStore().UnfenceFollower(stuckNodeTerm)
+	require.False(t, assess(tbl).eligibleForStuck)
+	require.False(t, ms.fencedRetry)
+	require.Zero(t, ms.fencedRetryLSN)
+}
+
+func TestQueueCatchupRetryReplayAfterReadFault(t *testing.T) {
+	n := newStuckWALNode(t, 5956)
+	src := newStuckWALNode(t, 5957)
+	sid := n.queues[0]
+	tbl := n.tableFor(sid)
+	require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+	ms := n.mounted(sid)
+	store := ms.mountedStore()
+	const limit = 10 * time.Minute
+	assess := func() fencedShardAssessment {
+		return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+	}
+
+	n.installFrom(src, sid, func() {})
+	failedLSN := store.AppliedLSN()
+	require.NoError(t, src.writeShard(sid, false))
+	require.NoError(t, src.wal().SealActiveSegment())
+	readSuffix := func() error {
+		return src.wal().ReplayShardRange(sid, failedLSN+1, 0, func(rec wal.Record) error {
+			return ms.replica.applyCatchupBatchWithDrain(n.ctx, []wal.Record{rec}, failedLSN, nil)
+		})
+	}
+	src.disks.walFS.InjectReadError(syscall.EIO, 1)
+	require.ErrorIs(t, readSuffix(), syscall.EIO)
+	ms.recordCatchupFailure()
+	require.True(t, assess().eligibleForStuck)
+	n.clk.Advance(limit / 2)
+
+	// the same seed reproduces the snapshot and the WAL up to the read fault.
+	n.installFrom(newStuckWALNode(t, 5957), sid, func() {
+		require.Less(t, store.AppliedLSN(), failedLSN)
+		require.Equal(t, limit/2, assess().fencedDur)
+		ms.recordCatchupFailure()
+	})
+	require.Equal(t, failedLSN, store.AppliedLSN())
+	require.Equal(t, limit/2, assess().fencedDur)
+	require.NoError(t, readSuffix())
+	_, durable, _, _ := store.WALState()
+	require.Greater(t, durable, failedLSN)
+	require.Equal(t, failedLSN, store.AppliedLSN())
+	n.clk.Advance(limit / 2)
+	expired := assess()
+	require.Equal(t, "time", expired.triggerReason)
+
+	// finish an in-flight apply while escalation waits for catchup to stop.
+	ctx, cancel := context.WithCancel(n.ctx)
+	defer cancel()
+	ms.catchupMu.Lock()
+	ms.catchupCancel = cancel
+	ms.catchupWG.Add(1)
+	ms.catchupMu.Unlock()
+	drained := make(chan error, 1)
+	go func() {
+		defer ms.catchupWG.Done()
+		<-ctx.Done()
+		drained <- ms.replica.drainCatchupOverlay(n.ctx, durable)
+	}()
+	n.heartbeat(sid)
+	require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NoError(t, <-drained)
+	require.False(t, n.wal().IsShardForgotten(sid))
+	require.Equal(t, durable, store.AppliedLSN())
+	require.Zero(t, assess().fencedDur)
+	n.clk.Advance(limit)
+	require.Equal(t, "time", assess().triggerReason)
+}
+
+func TestQueueCatchupRetryTimeoutWhileWaiting(t *testing.T) {
+	for _, event := range []string{"failed_replay", "refenced", "refenced_after_cancel", "second_escalation"} {
+		t.Run(event, func(t *testing.T) {
+			n := newStuckWALNode(t, 5960)
+			src := newStuckWALNode(t, 5961)
+			sid := n.queues[0]
+			tbl := n.tableFor(sid)
+			require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+			ms := n.mounted(sid)
+			store := ms.mountedStore()
+			const limit = 10 * time.Second
+			assess := func() fencedShardAssessment {
+				return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+			}
+			n.installFrom(src, sid, func() {})
+			ms.recordCatchupFailure()
+			n.clk.Advance(limit)
+			n.heartbeat(sid)
+			expired := assess()
+			require.Equal(t, "time", expired.triggerReason)
+			lsn := store.AppliedLSN()
+
+			if event == "failed_replay" {
+				floor, ok := n.node.WALCoordinator().EffectiveSafeLSN(sid)
+				require.True(t, ok)
+				require.NoError(t, src.writeShard(sid, false))
+				require.NoError(t, src.wal().ReplayShardRange(sid, lsn+1, 0, func(rec wal.Record) error {
+					return ms.replica.applyCatchupBatchWithDrain(n.ctx, []wal.Record{rec}, rec.LSN, nil)
+				}))
+				_, durable, _, _ := store.WALState()
+				require.NoError(t, ms.replica.drainCatchupOverlay(n.ctx, durable))
+				require.Greater(t, store.AppliedLSN(), lsn)
+				ms.recordCatchupFailure()
+				current, ok := n.node.WALCoordinator().EffectiveSafeLSN(sid)
+				require.True(t, ok)
+				require.Equal(t, floor, current)
+				require.True(t, n.node.escalateStuckFencedShard(ms, expired))
+				require.True(t, n.wal().IsShardForgotten(sid))
+				return
+			}
+
+			if event == "second_escalation" {
+				require.True(t, n.node.escalateStuckFencedShard(ms, assess()))
+				n.installFrom(src, sid, func() {})
+				require.Greater(t, store.AppliedLSN(), lsn)
+			}
+			ctx, cancel := context.WithCancel(n.ctx)
+			defer cancel()
+			ms.catchupMu.Lock()
+			ms.catchupCancel = cancel
+			ms.catchupMu.Unlock()
+
+			// a new fence can start at the same LSN before reclaim takes
+			// the lock or while it waits for the canceled catchup to exit.
+			refence := func() error {
+				store.UnfenceFollower(stuckNodeTerm)
+				n.node.resetFencedTracking(ms)
+				_, _, _, err := store.Fence()
+				ms.recordCatchupFailure()
+				return err
+			}
+			switch event {
+			case "refenced":
+				require.NoError(t, refence())
+				require.Equal(t, lsn, store.AppliedLSN())
+			case "refenced_after_cancel":
+				ms.catchupWG.Add(1)
+				done := make(chan error, 1)
+				go func() {
+					defer ms.catchupWG.Done()
+					<-ctx.Done()
+					done <- refence()
+				}()
+				require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.NoError(t, <-done)
+				require.Equal(t, lsn, store.AppliedLSN())
+			}
+			require.False(t, assess().triggered)
+			require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+			if event != "refenced_after_cancel" {
+				require.NoError(t, ctx.Err())
+			}
+			require.False(t, ms.snap.NeedsCatchup())
+			require.False(t, n.wal().IsShardForgotten(sid))
+		})
+	}
+}
+
+func TestQueueCatchupRetryPreservesFenceTime(t *testing.T) {
+	n := newStuckWALNode(t, 5952)
+	src := newStuckWALNode(t, 5953)
+	sid := n.queues[0]
+	tbl := n.tableFor(sid)
+	require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+	ms := n.mounted(sid)
+	const limit = 10 * time.Second
+	assess := func() fencedShardAssessment {
+		return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+	}
+
+	n.installFrom(src, sid, func() {})
+	ms.replica.Follower().SetNeedsCatchup(true)
+	ms.recordCatchupFailure()
+	require.True(t, assess().eligibleForStuck)
+	first, registered := n.node.WALCoordinator().EffectiveSafeLSN(sid)
+	require.True(t, registered)
+	n.clk.Advance(limit / 2)
+	require.NoError(t, ms.snap.WipeForInstall())
+	require.False(t, assess().eligibleForStuck)
+	ms.snap.AbortSnapshotInstall()
+
+	n.installFrom(src, sid, func() {})
+	ms.recordCatchupFailure()
+	second, registered := n.node.WALCoordinator().EffectiveSafeLSN(sid)
+	require.True(t, registered)
+	require.Greater(t, second, first)
+	require.False(t, assess().triggered)
+	n.clk.Advance(limit / 2)
+	n.heartbeat(sid)
+	st := assess()
+	require.Equal(t, limit, st.fencedDur)
+	require.Equal(t, "time", st.triggerReason)
+	n.disks.markerFault.Store(stuckMarkerWriteFault)
+	require.False(t, n.node.escalateStuckFencedShard(ms, st))
+	require.False(t, ms.snap.NeedsCatchup())
+	require.False(t, n.wal().IsShardForgotten(sid))
+	n.disks.markerFault.Store(stuckMarkerNoFault)
+	st = assess()
+	require.Equal(t, limit, st.fencedDur)
+	require.True(t, n.node.escalateStuckFencedShard(ms, st))
+	require.True(t, ms.snap.NeedsCatchup())
+	require.True(t, n.wal().IsShardForgotten(sid))
+	_, registered = n.node.WALCoordinator().EffectiveSafeLSN(sid)
+	require.False(t, registered)
+}
+
 // TestNodeStuckFenceEscalationNeedsLivePrimary checks that a fenced follower
 // outside InSync escalates only while its primary sends batches or
 // heartbeats.  when the primary goes quiet for longer than the lease TTL, the

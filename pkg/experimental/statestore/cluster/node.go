@@ -660,6 +660,9 @@ type mountedShard struct {
 	// protects it.  SendReport and ReconcileTable read stuckFenced with no
 	// lock.
 	fencedTracked          bool
+	fencedRetry            bool
+	fencedRetryLSN         uint64
+	fenceTimerGen          uint64
 	fencedSinceMono        time.Duration
 	fencedSafeLSN          uint64
 	stuckFenced            atomic.Bool
@@ -2327,16 +2330,43 @@ type fencedShardAssessment struct {
 	triggered           bool
 	triggerReason       string
 	fencedDur           time.Duration
+	fenceTimerGen       uint64
 	shardRow            ShardRow
 }
 
 func (n *Node) resetFencedTracking(ms *mountedShard) {
 	ms.catchupMu.Lock()
 	ms.fencedTracked = false
+	ms.fencedRetry = false
+	ms.fencedRetryLSN = 0
 	ms.fencedSinceMono = 0
 	ms.fencedSafeLSN = 0
 	ms.catchupMu.Unlock()
 	ms.stuckFenced.Store(false)
+}
+
+// a new fence can start at the same LSN.  an old timeout must not
+// cancel its catchup, even if both timers started on the same clock tick.
+func (ms *mountedShard) startFenceTimerLocked(nowMono time.Duration) {
+	ms.fenceTimerGen++
+	ms.fencedTracked = true
+	ms.fencedSinceMono = nowMono
+}
+
+func (ms *mountedShard) recordCatchupFailure() {
+	store := ms.mountedStore()
+	if store == nil || !store.IsFenced() || ms.replica.storeNeedsCatchup() {
+		return
+	}
+	ms.catchupMu.Lock()
+	// a failed replay can finish before the first reclaim pass.
+	// later installs must not hide the time already spent fenced.
+	if !ms.fencedTracked {
+		ms.startFenceTimerLocked(ms.replica.cfg.Clock.MonoNow())
+	}
+	ms.fencedRetry = true
+	ms.fencedRetryLSN = max(ms.fencedRetryLSN, store.AppliedLSN())
+	ms.catchupMu.Unlock()
 }
 
 func (n *Node) assessFencedShard(
@@ -2375,28 +2405,39 @@ func (n *Node) assessFencedShard(
 		ms.replica.Mode() == ModePrimary ||
 		ms.replica.IsPromoting() ||
 		ms.replica.HasPlannedTransfer(0) ||
-		ms.replica.storeNeedsCatchup() ||
 		!store.IsFenced() {
 		n.resetFencedTracking(ms)
 		return fencedShardAssessment{}
 	}
-	if esc, ok := store.(stuckFencedEscalatableStore); ok && esc.NeedsCatchup() {
-		n.resetFencedTracking(ms)
-		return fencedShardAssessment{}
-	}
 	safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
-	if !registered {
-		n.resetFencedTracking(ms)
+	esc, ok := store.(stuckFencedEscalatableStore)
+	if !registered || ms.replica.storeNeedsCatchup() || (ok && esc.NeedsCatchup()) {
+		// a snapshot retry removes the shard from the WAL during install.
+		// keep the fence time but do not escalate an incomplete install.
+		ms.catchupMu.Lock()
+		if !ms.fencedRetry {
+			ms.fencedTracked = false
+		}
+		ms.catchupMu.Unlock()
+		ms.stuckFenced.Store(false)
 		return fencedShardAssessment{}
 	}
 
 	ms.catchupMu.Lock()
-	if !ms.fencedTracked || safeLSN > ms.fencedSafeLSN {
-		ms.fencedTracked = true
-		ms.fencedSinceMono = nowMono
+	progress := safeLSN > ms.fencedSafeLSN
+	if ms.fencedRetry {
+		// a new WAL floor can still be below the last record applied.
+		// restart the timer only after the retry passes that record.
+		applied := store.AppliedLSN()
+		progress = applied > ms.fencedRetryLSN
+		ms.fencedRetryLSN = max(ms.fencedRetryLSN, applied)
+	}
+	if !ms.fencedTracked || progress {
+		ms.startFenceTimerLocked(nowMono)
 		ms.fencedSafeLSN = safeLSN
 	}
 	fencedDur := nowMono - ms.fencedSinceMono
+	timerGen := ms.fenceTimerGen
 	ms.catchupMu.Unlock()
 
 	inProtectedSet := slices.Contains(sr.InSync, n.cfg.NodeID) ||
@@ -2423,8 +2464,19 @@ func (n *Node) assessFencedShard(
 		triggered:           triggered,
 		triggerReason:       triggerReason,
 		fencedDur:           fencedDur,
+		fenceTimerGen:       timerGen,
 		shardRow:            sr,
 	}
+}
+
+// a failed replay can raise the applied LSN without restarting the timer.
+// check for progress past the latest failure while holding catchupMu.
+func (ms *mountedShard) fenceTimeoutCurrentLocked(gen uint64) bool {
+	if !ms.fencedTracked || ms.fenceTimerGen != gen || ms.replica.storeNeedsCatchup() {
+		return false
+	}
+	store := ms.mountedStore()
+	return store != nil && store.IsFenced() && (!ms.fencedRetry || store.AppliedLSN() <= ms.fencedRetryLSN)
 }
 
 func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessment) bool {
@@ -2461,16 +2513,28 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 		return false
 	}
 
-	// Cancel and wait for any active catchup goroutine on this shard before
-	// escalating so a stuck/looping catchup cannot race MsgCatchupDoneReq or
-	// UnfenceFollower against EscalateStuckFenced.
+	// a retry can install a snapshot or apply records while reclaim waits
+	// for reconcileMu.  the old timeout cannot cancel that progress.
 	ms.catchupMu.Lock()
+	if st.triggerReason == "time" && !ms.fenceTimeoutCurrentLocked(st.fenceTimerGen) {
+		ms.catchupMu.Unlock()
+		return false
+	}
 	if ms.catchupCancel != nil {
 		ms.catchupCancel()
 		ms.catchupCancel = nil
 	}
 	ms.catchupMu.Unlock()
 	ms.catchupWG.Wait()
+	// a pending apply can finish or a new fence can start during the wait.
+	if st.triggerReason == "time" {
+		ms.catchupMu.Lock()
+		current := ms.fenceTimeoutCurrentLocked(st.fenceTimerGen)
+		ms.catchupMu.Unlock()
+		if !current {
+			return false
+		}
+	}
 
 	// Re-verify live mounted state, latest routing table (including any fresher
 	// coordinator table), and replica mode under reconcileMu to eliminate
@@ -4276,6 +4340,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			primaryAddr := n.resolveNodeAddr(tbl, sr.Primary)
 			err := ms.replica.RunCatchup(catchupCtx, primaryAddr, ms.catchupFS)
 			if err == nil {
+				n.resetFencedTracking(ms)
 				ms.catchupMu.Lock()
 				ms.catchupDoneEpoch = sr.Epoch
 				ms.catchupDoneTerm = sr.Term
@@ -4304,6 +4369,7 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			if catchupCtx.Err() != nil {
 				return
 			}
+			ms.recordCatchupFailure()
 			attempt := ms.catchupAttempts.Add(1)
 			metrics.IncrStatestoreCatchupRetriesCounter(catchupCtx, 1, metrics.CounterOpt{
 				PkgName: storemetrics.PkgName,

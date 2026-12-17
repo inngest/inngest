@@ -158,6 +158,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"CatchupSession_ReplayFasterThanWrites.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_Install.cfg:CatchupSession.tla:-lncheck final" \
+		"QueueCatchupReplay.cfg:QueueCatchupReplay.tla:-lncheck final" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
 		"RaftMembership_JoinWithFreshID.cfg:RaftMembership.tla" \
