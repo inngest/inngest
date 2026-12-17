@@ -3,10 +3,14 @@ package tracing
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -92,14 +96,79 @@ func (i *ClickHouseInserter) Close() error {
 	return nil
 }
 
-func (i *ClickHouseInserter) insertContext(ctx context.Context) context.Context {
-	if !i.asyncInsert {
+func (i *ClickHouseInserter) insertContext(ctx context.Context, dedupToken string) context.Context {
+	settings := clickhouse.Settings{}
+	if dedupToken != "" {
+		settings["insert_deduplication_token"] = dedupToken
+	}
+	if i.asyncInsert {
+		settings["async_insert"] = 1
+		settings["wait_for_async_insert"] = 1
+	}
+	if len(settings) == 0 {
 		return ctx
 	}
-	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
-		"async_insert":          1,
-		"wait_for_async_insert": 1,
-	}))
+	return clickhouse.Context(ctx, clickhouse.WithSettings(settings))
+}
+
+func spansDedupToken(spans []tracingv3.Span) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("spans:"))
+	var buf [8]byte
+	for _, s := range spans {
+		_, _ = h.Write(s.AccountID[:])
+		_, _ = h.Write(s.EnvID[:])
+		_, _ = h.Write(s.RunID[:])
+		_, _ = h.Write([]byte(s.SpanID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(s.Name))
+		_, _ = h.Write([]byte{0})
+		binary.BigEndian.PutUint64(buf[:], uint64(s.StartTime.UnixNano()))
+		_, _ = h.Write(buf[:])
+		binary.BigEndian.PutUint64(buf[:], uint64(s.EndTime.UnixNano()))
+		_, _ = h.Write(buf[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func metadataDedupToken(entries []tracingv3.RunMetadata) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("metadata:"))
+	var buf [8]byte
+	for _, m := range entries {
+		_, _ = h.Write(m.AccountID[:])
+		_, _ = h.Write(m.EnvID[:])
+		_, _ = h.Write(m.RunID[:])
+		_, _ = h.Write([]byte(m.SpanID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(m.Scope))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(m.Kind))
+		_, _ = h.Write([]byte{0})
+		if m.IsUser {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+		binary.BigEndian.PutUint64(buf[:], uint64(m.CreatedAt.UnixNano()))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write(m.Values)
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func eventsDedupToken(events []tracingv3.Event) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("events:"))
+	for _, e := range events {
+		_, _ = h.Write(e.InternalID[:])
+		_, _ = h.Write(e.AccountID[:])
+		_, _ = h.Write(e.EnvID[:])
+		_, _ = h.Write([]byte(e.EventID))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // InsertSpans writes a batch of trace v3 spans to run_trace_spans.
@@ -138,7 +207,7 @@ func (i *ClickHouseInserter) InsertSpans(ctx context.Context, spans []tracingv3.
 		return nil
 	}
 
-	batch, err := i.conn.PrepareBatch(i.insertContext(ctx), insertSpansSQL)
+	batch, err := i.conn.PrepareBatch(i.insertContext(ctx, spansDedupToken(spans)), insertSpansSQL)
 	if err != nil {
 		return fmt.Errorf("prepare run_trace_spans batch: %w", err)
 	}
@@ -185,7 +254,7 @@ func (i *ClickHouseInserter) InsertRunMetadata(ctx context.Context, entries []tr
 		return nil
 	}
 
-	batch, err := i.conn.PrepareBatch(i.insertContext(ctx), insertRunMetadataSQL)
+	batch, err := i.conn.PrepareBatch(i.insertContext(ctx, metadataDedupToken(entries)), insertRunMetadataSQL)
 	if err != nil {
 		return fmt.Errorf("prepare run_metadata batch: %w", err)
 	}
@@ -228,7 +297,7 @@ func (i *ClickHouseInserter) InsertEvents(ctx context.Context, events []tracingv
 		return nil
 	}
 
-	batch, err := i.conn.PrepareBatch(i.insertContext(ctx), insertEventsSQL)
+	batch, err := i.conn.PrepareBatch(i.insertContext(ctx, eventsDedupToken(events)), insertEventsSQL)
 	if err != nil {
 		return fmt.Errorf("prepare events batch: %w", err)
 	}
@@ -275,7 +344,15 @@ func intPtrToInt32Ptr(v *int) *int32 {
 	if v == nil {
 		return nil
 	}
-	n := int32(*v)
+	var n int32
+	switch {
+	case *v > math.MaxInt32:
+		n = math.MaxInt32
+	case *v < math.MinInt32:
+		n = math.MinInt32
+	default:
+		n = int32(*v)
+	}
 	return &n
 }
 

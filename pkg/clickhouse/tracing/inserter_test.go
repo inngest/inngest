@@ -534,8 +534,11 @@ func TestClickHouseInserter_WithAsyncInsert(t *testing.T) {
 		require.Len(t, conn.batches, 3)
 
 		for _, b := range conn.batches {
-			_, ok := extractClickHouseSettings(b.ctx)
-			require.False(t, ok)
+			settings, ok := extractClickHouseSettings(b.ctx)
+			require.True(t, ok)
+			require.NotContains(t, settings, "async_insert")
+			require.NotContains(t, settings, "wait_for_async_insert")
+			require.NotEmpty(t, settings["insert_deduplication_token"])
 		}
 	})
 
@@ -554,7 +557,23 @@ func TestClickHouseInserter_WithAsyncInsert(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, 1, settings["async_insert"])
 			require.Equal(t, 1, settings["wait_for_async_insert"])
+			require.NotEmpty(t, settings["insert_deduplication_token"])
 		}
+	})
+
+	t.Run("dedup token is deterministic across retries of the same batch", func(t *testing.T) {
+		conn := &mockConn{}
+		ins := NewClickHouseInserter(conn)
+		baseCtx := context.Background()
+
+		require.NoError(t, ins.InsertSpans(baseCtx, []tracingv3.Span{span}))
+		require.NoError(t, ins.InsertSpans(baseCtx, []tracingv3.Span{span}))
+		require.Len(t, conn.batches, 2)
+
+		s0, ok0 := extractClickHouseSettings(conn.batches[0].ctx)
+		s1, ok1 := extractClickHouseSettings(conn.batches[1].ctx)
+		require.True(t, ok0 && ok1)
+		require.Equal(t, s0["insert_deduplication_token"], s1["insert_deduplication_token"])
 	})
 }
 

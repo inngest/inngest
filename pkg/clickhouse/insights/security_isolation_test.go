@@ -731,6 +731,7 @@ func TestTryShortCircuitRespectsMaxQueryBytes(t *testing.T) {
 }
 
 func TestParseCELFieldPathQuotedBracket(t *testing.T) {
-	got := parseCELFieldPath(`user["a]b"].name`)
+	got, ok := parseCELFieldPath(`user["a]b"].name`)
+	require.True(t, ok)
 	require.Equal(t, []any{"user", "a]b", "name"}, got)
 }
