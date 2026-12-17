@@ -736,6 +736,11 @@ type Replicator struct {
 	commitWaiters     []*commitWaiter
 	commitWaiterPool  sync.Pool
 
+	// a required follower rejected or timed out on this WAL record.  until
+	// it commits, one claim can wait here while others check sibling shards.
+	claimBlockedLSN atomic.Uint64
+	claimProbe      atomic.Bool
+
 	// catchup write pacing of this shard.  pacingMu is a leaf lock.  do not
 	// lock r.mu or p.mu after it, and do not wait while it is locked.
 	pacingActive            atomic.Bool
@@ -928,6 +933,27 @@ func (r *Replicator) onMutationWithLocalSync(ctx context.Context, rec wal.Record
 		}
 	}
 	return nil
+}
+
+// noteClaimBackpressure keeps one probe active until the affected WAL
+// record commits.  a shorter retry must not lower an earlier limit.
+func (r *Replicator) noteClaimBackpressure(lsn uint64) {
+	if r.cfg.shardKind != ShardKindQueue || lsn <= r.committedLSN.Load() {
+		return
+	}
+	for old := r.claimBlockedLSN.Load(); old < lsn; old = r.claimBlockedLSN.Load() {
+		if r.claimBlockedLSN.CompareAndSwap(old, lsn) {
+			return
+		}
+	}
+}
+
+func (r *Replicator) claimBackpressured() bool {
+	if r == nil {
+		return false
+	}
+	lsn := r.claimBlockedLSN.Load()
+	return lsn != 0 && lsn > r.committedLSN.Load()
 }
 
 // CommittedLSN returns the highest WAL LSN committed by this replicator.
@@ -4288,6 +4314,11 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			p.consecutiveErrs++
 		}
 		errs := p.consecutiveErrs
+		if inQuorum && (b.isTimeout || errs >= 3) {
+			if committed := r.committedLSN.Load(); lastSentLSN > committed {
+				r.noteClaimBackpressure(max(firstSentLSN, committed+1))
+			}
+		}
 		p.mu.Unlock()
 
 		if inSync {
@@ -4360,6 +4391,11 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			} else if p.appliedLSN > p.overlayLastAppliedLSN {
 				p.overlayBackpressureAt = nowMono
 				p.overlayLastAppliedLSN = p.appliedLSN
+			}
+			if inQuorum {
+				// the follower rejected the whole batch.  accepting one
+				// record on retry does not show that the rest fit.
+				r.noteClaimBackpressure(lastSentLSN)
 			}
 			stalled := inQuorum && nowMono-p.overlayBackpressureAt >= stallWindow
 			p.mu.Unlock()

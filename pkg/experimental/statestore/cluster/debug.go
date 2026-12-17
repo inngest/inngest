@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
@@ -176,6 +178,11 @@ type ShardDebug struct {
 	IdemPebbleLastBgErr         string              `json:"idem_pebble_last_bg_err,omitempty"`
 	Peers                       []PeerReplDebug     `json:"peers,omitempty"`
 	TopKSummary                 *topk.TopKSnapshot  `json:"topk_summary,omitempty"`
+
+	QueueOverlayBytes  int64                        `json:"queue_overlay_bytes,omitempty"`
+	QueueOverlayBudget int64                        `json:"queue_overlay_budget,omitempty"`
+	QueueColdReads     *coldqueue.InspectionStats   `json:"queue_cold_reads,omitempty"`
+	QueueDefrag        *queueengine.ColdDefragStats `json:"queue_defrag,omitempty"`
 }
 
 // Status returns a read-only operational snapshot of this node.
@@ -523,6 +530,16 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.ColdReadErrors = es.ColdReadErrors
 		sd.ColdWriteErrors = es.ColdWriteErrors
 		sd.ColdDefragErrors = es.ColdDefragErrors
+	}
+
+	if ms.queue != nil {
+		if tbl := ms.queue.Table(); tbl != nil {
+			sd.QueueOverlayBytes = tbl.OverlayBytes()
+			sd.QueueOverlayBudget = tbl.OverlayBudget()
+			reads, defrag := tbl.ColdReadStats()
+			sd.QueueColdReads = &reads
+			sd.QueueDefrag = &defrag
+		}
 	}
 
 	if ms.kv != nil {

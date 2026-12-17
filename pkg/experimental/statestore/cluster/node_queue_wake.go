@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -64,6 +66,7 @@ type nodeQueueWakeHub struct {
 
 	nonceMu       sync.Mutex
 	nonceInFlight map[queueengine.ClaimWorkNonceKey]chan struct{}
+	unknownClaims *simplelru.LRU[queueengine.ClaimWorkNonceKey, int64]
 }
 
 func newNodeQueueWakeHub(clk sys.Clock) *nodeQueueWakeHub {
@@ -286,6 +289,15 @@ func (h *nodeQueueWakeHub) AcquireNonce(ctx context.Context, key queueengine.Cla
 		}
 
 		h.nonceMu.Lock()
+		if h.unknownClaims != nil {
+			if until, ok := h.unknownClaims.Peek(key); ok {
+				if h.clock.NowMS() < until {
+					h.nonceMu.Unlock()
+					return engine.ErrMutationOutcomeUnknown
+				}
+				h.unknownClaims.Remove(key)
+			}
+		}
 		waitCh, busy := h.nonceInFlight[key]
 		if !busy {
 			h.nonceInFlight[key] = make(chan struct{})
@@ -302,6 +314,19 @@ func (h *nodeQueueWakeHub) AcquireNonce(ctx context.Context, key queueengine.Cla
 			return stqueue.ErrClosed
 		}
 	}
+}
+
+// markUnknown keeps a retry on this node from claiming a sibling's item
+// if the client loses the error reply.  the WAL can still commit the
+// first lease without a response in the shard replay cache.
+func (h *nodeQueueWakeHub) markUnknown(key queueengine.ClaimWorkNonceKey, ttlMS int64) {
+	until := h.clock.NowMS() + ttlMS
+	h.nonceMu.Lock()
+	defer h.nonceMu.Unlock()
+	if h.unknownClaims == nil {
+		h.unknownClaims, _ = simplelru.NewLRU[queueengine.ClaimWorkNonceKey, int64](stqueue.DefaultClaimWorkReplayMaxEntries, nil)
+	}
+	h.unknownClaims.Add(key, until)
 }
 
 // ReleaseNonce releases singleflight ownership for key and wakes any concurrent
@@ -470,6 +495,47 @@ func (n *Node) localPrimaryQueueShards(filter map[uint32]struct{}) []*mountedSha
 		return 0
 	})
 	return primaries
+}
+
+// claimWorkNodeOrder reuses the private scan slice after nonce replay.
+// each group rotates in shard order so a blocked shard does not give
+// its turn to the same sibling.  a wake hint leads only its own group.
+func claimWorkNodeOrder(primaries []*mountedShard, round uint64, hint uint32) iter.Seq[*mountedShard] {
+	return func(yield func(*mountedShard) bool) {
+		healthy := primaries[:0]
+		var buf [4]*mountedShard
+		blocked := buf[:0]
+		for _, ms := range primaries {
+			if ms.replica.Replicator().claimBackpressured() {
+				blocked = append(blocked, ms)
+			} else {
+				healthy = append(healthy, ms)
+			}
+		}
+
+		for _, group := range [2][]*mountedShard{healthy, blocked} {
+			if len(group) == 0 {
+				continue
+			}
+			if hint != 0 {
+				for _, ms := range group {
+					if ms.shardID == hint {
+						if !yield(ms) {
+							return
+						}
+						break
+					}
+				}
+			}
+			start := int(round % uint64(len(group)))
+			for i := range group {
+				ms := group[(start+i)%len(group)]
+				if ms.shardID != hint && !yield(ms) {
+					return
+				}
+			}
+		}
+	}
 }
 
 func isSkippableClaimWorkNodeShardErr(err error) bool {
@@ -653,9 +719,9 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			}, nil, nil)
 		}
 
-		startIdx := 0
-		if len(primaries) > 1 {
-			startIdx = int(n.claimWorkNodeRR.Add(1) % uint64(len(primaries)))
+		var round uint64
+		if primaryCount > 1 {
+			round = n.claimWorkNodeRR.Add(1)
 		}
 		hint := hintShardID
 		hintShardID = 0
@@ -665,10 +731,23 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			anyImmediateRetry bool
 			erroredShards     int
 			lastOverloadErr   error
-			checkedHint       bool
 		)
 
 		tryShard := func(ms *mountedShard) (stqueue.ClaimWorkResp, bool, error) {
+			// a parked caller can miss recovery if the only ready pointer
+			// was already due when another caller took the probe.
+			if rep := ms.replica.Replicator(); rep.claimBackpressured() {
+				if !rep.claimProbe.CompareAndSwap(false, true) {
+					erroredShards++
+					lastOverloadErr = statestore.ErrLimitExceeded
+					retryMS := n.clock.NowMS() + claimWorkLimitBaseBackoff.Milliseconds()
+					if earliestWakeMS == 0 || retryMS < earliestWakeMS {
+						earliestWakeMS = retryMS
+					}
+					return stqueue.ClaimWorkResp{}, false, nil
+				}
+				defer rep.claimProbe.Store(false)
+			}
 			singleReq := stqueue.ClaimWorkReq{
 				OwnerID:     cwReq.OwnerID,
 				Seq:         cwReq.Seq,
@@ -691,6 +770,14 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				TriggerRotateProbe:                ms.queueRotateTrigger,
 			}, singleReq)
 			if tryErr != nil {
+				// a staged claim can wrap a fence or overload error.  the
+				// same nonce must never start a second claim on a sibling.
+				if errors.Is(tryErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(tryErr, engine.ErrMutationOutcomeUnknown) {
+					if hasNonce {
+						n.queueWakeHub.markUnknown(nonceKey, cwReq.LeaseTTLMS)
+					}
+					return stqueue.ClaimWorkResp{}, false, tryErr
+				}
 				if ctx.Err() != nil {
 					return stqueue.ClaimWorkResp{}, false, ctx.Err()
 				}
@@ -702,10 +789,6 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 					lastOverloadErr = tryErr
 					return stqueue.ClaimWorkResp{}, false, nil
 				}
-				// Terminal errors (including ErrMutationOutcomeUnknown, where a
-				// claim may already have committed in this shard's WAL, or fatal
-				// storage errors) MUST return immediately rather than scanning
-				// sibling shards under the same (OwnerID, Seq) nonce.
 				return stqueue.ClaimWorkResp{}, false, tryErr
 			}
 			if len(tryRes.Resp.Items) > 0 {
@@ -720,32 +803,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			return stqueue.ClaimWorkResp{}, false, nil
 		}
 
-		// Try the hint shard first (when woken by a specific shard's readiness).
-		if hint != 0 {
-			for _, ms := range primaries {
-				if ms.shardID == hint {
-					checkedHint = true
-					claimed, ok, fatalErr := tryShard(ms)
-					if fatalErr != nil {
-						return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, fatalErr)
-					}
-					if ok {
-						return encodeResp(stqueue.ClaimWorkNodeResp{
-							ShardID:           ms.shardID,
-							Resp:              claimed,
-							PrimaryShardCount: primaryCount,
-						}, ms, nil)
-					}
-					break
-				}
-			}
-		}
-
-		for i := 0; i < len(primaries); i++ {
-			ms := primaries[(startIdx+i)%len(primaries)]
-			if checkedHint && ms.shardID == hint {
-				continue
-			}
+		for ms := range claimWorkNodeOrder(primaries, round, hint) {
 			claimed, ok, fatalErr := tryShard(ms)
 			if fatalErr != nil {
 				return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, fatalErr)
