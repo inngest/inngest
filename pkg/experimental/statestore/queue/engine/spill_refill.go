@@ -44,30 +44,21 @@ func (t *Table) headroomSpillKHot() int {
 	return kHot
 }
 
-// spillForArenaHeadroomForApply frees Arena headroom after a replicated Apply
-// or WAL replay Commit hit ErrArenaFull. It first spills down to MinKHot; if
-// that frees no Arena space (e.g. every resident pointer is already at MinKHot
-// while a replicated OpClaim batch needs chunks for cold items), it falls back
-// to spilling persisted hot items down to 0 so followers never deadlock behind
-// a primary that held fewer resident pointers.
-func (t *Table) spillForArenaHeadroomForApply() error {
+// spillForArenaHeadroomForApply can spill below MinKHot.  a follower with
+// more resident pointers than the primary still needs room for the WAL record.
+func (t *Table) spillForArenaHeadroomForApply(needed int64) error {
 	before := t.arena.AvailableBytes()
-	err := t.spillForArenaHeadroomExcluding(queue.PointerKey{}, false)
-	if err != nil {
+	if err := t.spillForArenaHeadroomForBytes(needed); err != nil {
 		return err
 	}
-	if t.arena.AvailableBytes() <= before && t.minKHot > 0 {
-		return t.spillForArenaHeadroomAtKHot(0, queue.PointerKey{}, false)
+	if avail := t.arena.AvailableBytes(); t.headroomSpillKHot() > 0 && (avail <= before || avail < needed) {
+		return t.spillForArenaHeadroomAtKHotForBytes(0, queue.PointerKey{}, false, needed)
 	}
 	return nil
 }
 
 func (t *Table) spillForArenaHeadroomExcluding(exclude queue.PointerKey, hasExclude bool) error {
 	return t.spillForArenaHeadroomAtKHotForBytes(t.headroomSpillKHot(), exclude, hasExclude, 0)
-}
-
-func (t *Table) spillForArenaHeadroomAtKHot(kHot int, exclude queue.PointerKey, hasExclude bool) error {
-	return t.spillForArenaHeadroomAtKHotForBytes(kHot, exclude, hasExclude, 0)
 }
 
 func (t *Table) spillForArenaHeadroomAtKHotForBytes(kHot int, exclude queue.PointerKey, hasExclude bool, minNeededBytes int64) error {
@@ -170,12 +161,11 @@ func (t *Table) spillForArenaHeadroomAtKHotForBytes(kHot int, exclude queue.Poin
 		}
 		evictColdPtrs(evictPtrs)
 
-		// Work-conservation fallback: if the bounded LRU-tail pass freed 0 bytes
-		// (e.g. LRU-tail items are still unpersisted) or did not satisfy a large
-		// requested allocation, complete one full lap across all stripes before
-		// returning.
-		needFallback := t.arena.AvailableBytes() <= availBefore ||
-			(minNeededBytes > 0 && t.arena.AvailableBytes() < minNeededBytes)
+		// a small spill can still leave the next allocation blocked.
+		// use the headroom target for an unknown size outside pointer refill.
+		avail := t.arena.AvailableBytes()
+		needFallback := avail <= availBefore || avail < minNeededBytes ||
+			(minNeededBytes == 0 && !hasExclude && useHeadroomTarget)
 		if needFallback && !headroomMet() {
 			remCands, remEvict := collectLRUCands(tried, 0)
 			for _, c := range remCands {

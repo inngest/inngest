@@ -863,6 +863,8 @@ type Table struct {
 	//    or re-attached to overlayHead awaiting retry), deferring checkpoints.
 	applyDraining             bool
 	applyForceArena           bool // guarded by cmu + applyDraining: forces arena allocs during current apply record
+	applyArenaNeeded          atomic.Int64
+	applyArenaIndex           atomic.Int64
 	arenaShrinkBarrierLSN     atomic.Uint64
 	applyQuiesceWaiters       int
 	applyQuiesceWaitersAtomic atomic.Int32

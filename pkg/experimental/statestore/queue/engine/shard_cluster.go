@@ -313,6 +313,8 @@ func (s *Shard) flushPendingOnce(ctx context.Context) error {
 	if target == 0 {
 		return nil
 	}
+	var retriedLSN uint64
+	var retriedIndex, retriedBytes int64
 	for s.rt.AppliedLSN() < target {
 		if err := ctx.Err(); err != nil {
 			return contextCauseOrErr(ctx)
@@ -327,18 +329,22 @@ func (s *Shard) flushPendingOnce(ctx context.Context) error {
 			return err
 		}
 		progressed, needRetry, err := s.rt.StepApplyUpTo(ctx, target)
-		if err != nil {
-			if needRetry {
-				s.rt.WakeApplier()
-			}
-			return mapShardErr(err)
-		}
 		if needRetry {
+			// a spill can move another claimed item to cold storage.
+			// retry only for a new record, a later mutation or a larger batch.
+			if tbl := s.Table(); tbl != nil && s.adapter.cold != nil && errors.Is(err, queue.ErrArenaFull) {
+				next := s.rt.AppliedLSN() + 1
+				index, needed := tbl.applyArenaIndex.Load(), tbl.applyArenaNeeded.Load()
+				advanced := index > retriedIndex || (index == retriedIndex && needed > retriedBytes)
+				if next > retriedLSN || (next == retriedLSN && advanced) {
+					retriedLSN, retriedIndex, retriedBytes = next, index, needed
+					continue
+				}
+			}
 			s.rt.WakeApplier()
-			return nil
 		}
-		if !progressed {
-			return nil
+		if err != nil || needRetry || !progressed {
+			return mapShardErr(err)
 		}
 	}
 	return nil

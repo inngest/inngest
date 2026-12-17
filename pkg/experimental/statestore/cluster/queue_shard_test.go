@@ -518,6 +518,8 @@ func TestQueueShardErrorMapping(t *testing.T) {
 	require.ErrorIs(t, qs.ReclaimWALContext(ctx), engine.ErrEngineClosed)
 
 	// 6. UnhealthyError() MUST remain nil on transient stqueue.ErrArenaFull.
+	// the shard is a primary because a follower with no cold store allocates
+	// above ArenaMaxBytes and never reports ErrArenaFull.
 	w2, err := wal.Open(sim.NewSimFS(sim.NewRand(9299)), wal.WithClock(clk), wal.WithPerShardLSN(true))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w2.Close() })
@@ -535,7 +537,7 @@ func TestQueueShardErrorMapping(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = arenaQS.Close() })
-	arenaQS.UnfenceFollower(1)
+	arenaQS.Unfence(1)
 
 	bigPayload := make([]byte, 2048)
 	var prevHash uint64

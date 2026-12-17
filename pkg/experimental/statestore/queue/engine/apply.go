@@ -12,14 +12,24 @@ func (t *Table) applyAllocPackedItemLocked(itemID, constraintKeys, payload []byt
 	if t.applyForceArena {
 		return t.arena.AllocPackedItemForce(itemID, constraintKeys, payload)
 	}
-	return t.arena.AllocPackedItem(itemID, constraintKeys, payload)
+	h, n, err := t.arena.AllocPackedItem(itemID, constraintKeys, payload)
+	if err == queue.ErrArenaFull {
+		t.applyArenaNeeded.Store(arenaChunkBytes(packedItemSize(itemID, constraintKeys, payload)))
+	}
+	return h, n, err
 }
 
 func (t *Table) applyReallocPackedItemLocked(oldHandle ArenaHandle, oldEncodedLen uint32, itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
 	if t.applyForceArena {
 		return t.arena.ReallocPackedItemForce(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
 	}
-	return t.arena.ReallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
+	h, n, err := t.arena.ReallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
+	if err == queue.ErrArenaFull {
+		// replacement can reuse the bytes of the old item.
+		needed := arenaChunkBytes(packedItemSize(itemID, constraintKeys, payload))
+		t.applyArenaNeeded.Store(max(0, needed-arenaChunkBytes(int(oldEncodedLen))))
+	}
+	return h, n, err
 }
 
 // applyRecordLocked deterministically applies all mutations in one committed
@@ -38,6 +48,9 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 
 func (t *Table) applyRecordLockedFrom(lsn uint64, muts []Mutation, startIdx int, out *applyOutcome, wantOutcome bool, rec *overlayRec, coldCache *applyColdCache) (*applyOutcome, int, error) {
 	out, resumeIdx, infraErr := t.applyRecordLockedBody(lsn, muts, startIdx, out, wantOutcome, rec, coldCache)
+	if infraErr == queue.ErrArenaFull {
+		t.applyArenaIndex.Store(int64(resumeIdx))
+	}
 	if infraErr == nil {
 		for i := range muts {
 			if muts[i].NowMS > 0 {
@@ -128,6 +141,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 		}
 	}
 	if hasClaimOp {
+		var claimBytes int64
 		for i := startIdx; i < len(muts); i++ {
 			m := &muts[i]
 			if m.Op != OpClaim {
@@ -213,13 +227,22 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 			}
 			st.mu.Unlock()
 			if needColdAlloc {
+				// after a failed allocation, count the rest of the cold
+				// claims without allocating.  all must fit on the retry.
+				if claimBytes > 0 {
+					claimBytes += arenaChunkBytes(packedItemSize(allocItemID, allocCK, allocPayload))
+					continue
+				}
 				h, encLen, err := t.applyAllocPackedItemLocked(allocItemID, allocCK, allocPayload)
 				if err != nil {
 					for _, pa := range preClaimHandles {
+						claimBytes += arenaChunkBytes(int(pa.encLen))
 						_ = t.arena.Free(pa.handle)
 					}
 					if errors.Is(err, errArenaOutOfMemory) {
-						err = queue.ErrArenaFull
+						preClaimHandles = nil
+						claimBytes += arenaChunkBytes(packedItemSize(allocItemID, allocCK, allocPayload))
+						continue
 					}
 					if out != nil {
 						out.err = err
@@ -231,6 +254,13 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 				}
 				preClaimHandles[i] = preAllocClaim{handle: h, encLen: encLen}
 			}
+		}
+		if claimBytes > 0 {
+			t.applyArenaNeeded.Store(claimBytes)
+			if out != nil {
+				out.err = queue.ErrArenaFull
+			}
+			return out, startIdx, queue.ErrArenaFull
 		}
 		if len(preClaimHandles) > 0 {
 			defer func() {
@@ -1158,6 +1188,13 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 				_ = t.arena.Free(handles[j])
 			}
 			if errors.Is(err, errArenaOutOfMemory) {
+				// the parent stays leased until every successor has a chunk.
+				var needed int64
+				for j := range succs {
+					m := &succs[j]
+					needed += arenaChunkBytes(packedItemSize(m.ItemID, m.ConstraintKeys, m.Payload))
+				}
+				t.applyArenaNeeded.Store(needed)
 				err = queue.ErrArenaFull
 			}
 			if out != nil {

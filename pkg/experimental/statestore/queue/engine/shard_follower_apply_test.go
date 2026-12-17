@@ -11,6 +11,192 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestQueueFollowerCatchupSpillsForBlockedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		seeds   int
+		minHot  int
+		payload int
+		prefix  []int
+		pin     bool
+	}{
+		{name: "past_lru_batch", seeds: 80, payload: 280 << 10},
+		{name: "below_min_hot", seeds: 4, minHot: 1, payload: 12000},
+		{name: "above_cap", seeds: 4, minHot: 1, payload: 20000, pin: true},
+		{name: "larger_second_mutation", seeds: 8, payload: 12000, prefix: []int{3000}},
+		{name: "third_mutation", seeds: 64, payload: 60000, prefix: []int{3000, 60000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := openRealEnv(t, 7101, nil, func(o *ShardOptions) {
+				o.CommitTracking = true
+				o.AutoPersist = false
+				o.ArenaMaxBytes = int64(tc.seeds) * 4096
+				o.MinKHot = tc.minHot
+				o.AllowZeroMinKHot = true
+			})
+			sh := env.sh
+			_, _, _, err := sh.Fence()
+			require.NoError(t, err)
+			require.NoError(t, sh.WipeForInstall())
+			require.NoError(t, sh.ResetFromSnapshot(t.Context(), 1, 0, 0))
+			require.True(t, sh.IsFenced())
+			now := env.clk.NowMS()
+			var recs []wal.Record
+			var hash uint64
+			count := int64(tc.seeds + 1)
+			for i := 0; i <= tc.seeds; i++ {
+				lsn := uint64(i + 1)
+				ptr := makePtr(1, 1, lsn)
+				size := 3000
+				if i == tc.seeds {
+					size = tc.payload
+				} else if tc.minHot > 0 && i == 1 {
+					// only the second item can spill while each pointer keeps its head.
+					ptr = makePtr(1, 1, 1)
+				}
+				m := makeTestEnqueueMutation(ptr, fmt.Sprintf("item-%d", i), now, now+int64(i), lsn, make([]byte, size))
+				muts := []Mutation{m}
+				if i == tc.seeds && len(tc.prefix) > 0 {
+					muts = nil
+					for j, size := range tc.prefix {
+						muts = append(muts, makeTestEnqueueMutation(ptr, fmt.Sprintf("prefix-%d", j), now, now, lsn+uint64(j)+1, make([]byte, size)))
+						count++
+					}
+					muts = append(muts, m)
+				}
+				rec := makeReplicatedQueueRecord(sh.ShardID(), 1, lsn, hash, AppendMutations(nil, muts))
+				recs = append(recs, rec)
+				hash = rec.PrefixHash
+			}
+			target := uint64(len(recs))
+			require.NoError(t, sh.rt.AppendReplicated(recs))
+			tbl := sh.Table()
+			var pinned int64
+			if tc.pin {
+				sh.rt.AdvanceCommit(target - 1)
+				require.NoError(t, sh.FlushPendingReplicated())
+				_, unpin, err := tbl.pinResidentPointer(makePtr(1, 1, 3), tbl.restoreGen.Load())
+				require.NoError(t, err)
+				require.NotNil(t, unpin)
+				defer unpin()
+				pinned = 4096
+			}
+			sh.rt.AdvanceCommit(target)
+			require.NoError(t, sh.FlushPendingReplicatedContext(t.Context()))
+			require.Equal(t, target, sh.AppliedLSN())
+			require.Zero(t, tbl.OverlayBytes())
+			require.Zero(t, tbl.PartialApplyLSN())
+			id := []byte(fmt.Sprintf("item-%d", tc.seeds))
+			got, err := tbl.GetItem(t.Context(), queue.HashItemID(id))
+			require.NoError(t, err)
+			require.Len(t, got.Payload, tc.payload)
+			needed := arenaChunkBytes(packedItemSize(id, nil, got.Payload))
+			require.Equal(t, max(needed+pinned-tbl.ArenaMaxBytes(), 0), tbl.ArenaOverLimitBytes())
+			stats := tbl.Stats()
+			require.Equal(t, count, stats.HotItemCount+stats.ColdItemCount)
+			require.NoError(t, sh.UnhealthyError())
+		})
+	}
+}
+
+func TestQueueFollowerCatchupAtomicBatch(t *testing.T) {
+	for _, op := range []string{"cold_claims", "partial_preallocation", "commit_lease"} {
+		t.Run(op, func(t *testing.T) {
+			env := openRealEnv(t, 7102, nil, func(o *ShardOptions) {
+				o.CommitTracking = true
+				o.AutoPersist = false
+				o.ArenaMaxBytes = 32 << 10
+				o.MinKHot = 0
+				o.AllowZeroMinKHot = true
+			})
+			sh := env.sh
+			_, _, _, err := sh.Fence()
+			require.NoError(t, err)
+			require.NoError(t, sh.WipeForInstall())
+			require.NoError(t, sh.ResetFromSnapshot(t.Context(), 1, 0, 0))
+			tbl := sh.Table()
+			now := env.clk.NowMS()
+			var lsn, hash uint64
+			apply := func(muts ...Mutation) {
+				t.Helper()
+				lsn++
+				rec := makeReplicatedQueueRecord(sh.ShardID(), 1, lsn, hash, AppendMutations(nil, muts))
+				hash = rec.PrefixHash
+				require.NoError(t, sh.rt.AppendReplicated([]wal.Record{rec}))
+				sh.rt.AdvanceCommit(lsn)
+				require.NoError(t, sh.FlushPendingReplicatedContext(t.Context()))
+				require.Equal(t, lsn, sh.AppliedLSN())
+			}
+			ptr := makePtr(1, 1, 1)
+			claim := func(m Mutation) Mutation {
+				return Mutation{Op: OpClaim, Pointer: ptr, GroupID: m.GroupID, ItemIDHash: m.ItemIDHash,
+					AtMS: m.AtMS, EnqueueLSN: lsn, LeaseToken: lsn, NowMS: now + 1000, LeaseExpiresAt: now + 6000}
+			}
+			var batch []Mutation
+			seeds := 8
+			var available int64
+			if op == "partial_preallocation" {
+				seeds--
+				available = 4096
+			}
+			if op == "commit_lease" {
+				parent := makeTestEnqueueMutation(ptr, "parent", now, now, 10, make([]byte, 3000))
+				apply(parent)
+				c := claim(parent)
+				apply(c)
+				batch = append(batch, Mutation{Op: OpAckLease, ItemIDHash: c.ItemIDHash, LeaseToken: c.LeaseToken, NowMS: now + 2000})
+				seeds--
+			}
+			// all chunks must fit together.  earlier allocations roll
+			// back if a later one fails.
+			sizes := []int{3000, 7000}
+			if op == "commit_lease" {
+				sizes = append(sizes, 3000)
+			}
+			var needed int64
+			for i, size := range sizes {
+				m := makeTestEnqueueMutation(ptr, fmt.Sprintf("item-%d", i), now, now+int64(i), uint64(i+1), make([]byte, size))
+				needed += arenaChunkBytes(packedItemSize(m.ItemID, nil, m.Payload))
+				if op != "commit_lease" {
+					apply(m)
+					m = claim(m)
+				}
+				batch = append(batch, m)
+			}
+			if op != "commit_lease" {
+				require.NoError(t, sh.rt.PersistCommit(lsn))
+				require.NoError(t, tbl.spillPointerUpTo(ptr, 0, lsn))
+				require.Equal(t, int64(2), tbl.Stats().ColdItemCount)
+			}
+			for i := range seeds {
+				key := uint64(i + 100)
+				apply(makeTestEnqueueMutation(makePtr(1, 1, key), fmt.Sprintf("seed-%d", i), now, now, key, make([]byte, 3000)))
+			}
+			require.Equal(t, available, tbl.arena.AvailableBytes())
+			coldBefore := tbl.Stats().ColdItemCount
+			apply(batch...)
+			require.Zero(t, tbl.ArenaOverLimitBytes())
+			require.Equal(t, (needed-available)/4096, tbl.Stats().ColdItemCount-coldBefore)
+			require.Zero(t, tbl.OverlayBytes())
+			require.Zero(t, tbl.PartialApplyLSN())
+			if op != "commit_lease" {
+				for _, m := range batch {
+					_, ok := tbl.inProg.Validate(m.ItemIDHash, m.LeaseToken)
+					require.True(t, ok)
+				}
+			} else {
+				_, ok := tbl.inProg.Validate(batch[0].ItemIDHash, batch[0].LeaseToken)
+				require.False(t, ok)
+				for _, m := range batch[1:] {
+					got, err := tbl.GetItem(t.Context(), m.ItemIDHash)
+					require.NoError(t, err)
+					require.Equal(t, m.Payload, got.Payload)
+				}
+			}
+		})
+	}
+}
+
 func TestQueueFollowerAppliedPrefixAcrossBarrierAndReset(t *testing.T) {
 	env := openQueueRuntimeTestEnv(t, queueRuntimeTestOpts{commitTracking: true, disableBgApplier: true})
 	rt, tbl := env.rt, env.adapter.Table()

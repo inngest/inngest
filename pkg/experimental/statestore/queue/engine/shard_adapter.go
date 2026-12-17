@@ -816,9 +816,8 @@ func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 		s.forceNextApply.Store(false)
 		err = tbl.ApplyForce(upTo)
 	case s.forceNextApply.Swap(false):
-		// SpillForHeadroom found no spillable headroom (e.g. all items leased
-		// or cap smaller than one record): force the head committed record so
-		// apply always progresses and excess surfaces in ArenaOverLimitBytes.
+		// only the blocked record can exceed the cap.  the next record
+		// must use the normal spill path.
 		err = tbl.ApplyForceOne(upTo)
 	default:
 		err = tbl.Apply(upTo)
@@ -1250,15 +1249,14 @@ func (a *ShardEngineAdapter) SpillForHeadroom(ctx context.Context, persistedLSN 
 		tbl.SetPersistedCommitLSN(persistedLSN)
 	}
 	allocBefore := tbl.arena.AllocatedBytes()
-	if err := tbl.spillForArenaHeadroomForApply(); err != nil {
+	needed := tbl.applyArenaNeeded.Swap(0)
+	if err := tbl.spillForArenaHeadroomForApply(needed); err != nil {
 		return err
 	}
 	allocAfter := tbl.arena.AllocatedBytes()
 	maxBytes := tbl.arena.MaxBytes()
-	if allocAfter >= allocBefore || allocAfter == 0 || (maxBytes > 0 && allocAfter >= maxBytes) || a.staging.inRecovery.Load() {
-		// Nothing spillable (e.g. all items leased or record larger than cap),
-		// still at/over cap after spilling, or during WAL recovery: force the
-		// head committed record on the immediate retry so apply never stalls.
+	short := maxBytes > 0 && (allocAfter >= maxBytes || maxBytes-allocAfter < needed)
+	if allocAfter >= allocBefore || allocAfter == 0 || short || a.staging.inRecovery.Load() {
 		a.staging.forceNextApply.Store(true)
 	}
 	return nil
