@@ -276,6 +276,17 @@ type termTimer struct {
 	since time.Duration
 }
 
+type nodeDeathTimer struct {
+	bootID string
+	since  time.Duration
+}
+
+type deathTrackingLeader struct {
+	term       uint64
+	generation uint64
+	graceUntil time.Duration
+}
+
 type replicaMovePlan struct {
 	voluntary    bool
 	fromNode     string
@@ -346,7 +357,8 @@ type Controller struct {
 	slowFollowerSince          map[shardNodeKey]slowFollowerTimer
 	shrinkHistory              map[string][]time.Duration
 	lastShrinkAt               map[shardNodeKey]time.Duration
-	nodeDeadSince              map[string]time.Duration
+	deathTrackingLeader        deathTrackingLeader
+	nodeDeadSince              map[string]nodeDeathTimer
 	shardHealthySince          map[uint32]termTimer
 	replicaRebalanceTerm       uint64
 	replicaBalance             replicaBalanceState
@@ -403,7 +415,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		slowFollowerSince:          map[shardNodeKey]slowFollowerTimer{},
 		shrinkHistory:              map[string][]time.Duration{},
 		lastShrinkAt:               map[shardNodeKey]time.Duration{},
-		nodeDeadSince:              map[string]time.Duration{},
+		nodeDeadSince:              map[string]nodeDeathTimer{},
 		shardHealthySince:          map[uint32]termTimer{},
 		activeReplicaMoves:         map[uint32]replicaMovePlan{},
 		abortedReplicaMoveCooldown: map[shardNodeKey]time.Duration{},
@@ -704,37 +716,33 @@ func (c *Controller) coordGraceState() (time.Duration, bool) {
 	return c.coord.LeaderGraceUntil(), true
 }
 
-func (c *Controller) leaderSnapshot() (term uint64, fenced bool, t *Table, reports map[string]NodeReportState, graceUntil time.Duration, ok bool) {
-	if tfc, isFenced := c.coord.(termFencedCoordinator); isFenced {
-		term, tbl, snap, isLeader := tfc.LeaderSnapshot()
-		if !isLeader || !snap.IsLeader {
-			return 0, true, nil, nil, math.MaxInt64, false
-		}
-		return term, true, tbl, snap.Reports, snap.GraceUntil, true
+func (c *Controller) leaderSnapshot() (term uint64, fenced bool, t *Table, snap LeaseBookSnapshot) {
+	if tfc, ok := c.coord.(termFencedCoordinator); ok {
+		term, tbl, snap, leader := tfc.LeaderSnapshot()
+		snap.IsLeader = leader && snap.IsLeader
+		return term, true, tbl, snap
 	}
 	if !c.coord.IsLeader() {
-		return 0, false, nil, nil, math.MaxInt64, false
+		return 0, false, nil, LeaseBookSnapshot{}
 	}
-	if lbp, hasLB := c.coord.(leaseBookProvider); hasLB {
+	if lbp, ok := c.coord.(leaseBookProvider); ok {
 		if lb := lbp.LeaseBook(); lb != nil {
-			snap := lb.Snapshot()
+			snap = lb.Snapshot()
 			if !snap.IsLeader {
-				return 0, false, nil, nil, math.MaxInt64, false
+				return 0, false, nil, snap
 			}
-			tbl := c.coord.Table()
-			if !c.coord.IsLeader() {
-				return 0, false, nil, nil, math.MaxInt64, false
-			}
-			return 0, false, tbl, snap.Reports, snap.GraceUntil, true
+			t = c.coord.Table()
+			snap.IsLeader = c.coord.IsLeader()
+			return 0, false, t, snap
 		}
 	}
-	tbl := c.coord.Table()
-	reps := c.coord.LatestReports()
-	grace := c.coord.LeaderGraceUntil()
-	if !c.coord.IsLeader() {
-		return 0, false, nil, nil, math.MaxInt64, false
+	t = c.coord.Table()
+	snap = LeaseBookSnapshot{
+		Reports:    c.coord.LatestReports(),
+		GraceUntil: c.coord.LeaderGraceUntil(),
 	}
-	return 0, false, tbl, reps, grace, true
+	snap.IsLeader = c.coord.IsLeader()
+	return 0, false, t, snap
 }
 
 // Step executes one deterministic reconciliation pass against the current
@@ -750,8 +758,8 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	}
 
 	nowMono := c.cfg.Clock.MonoNow()
-	leaderTerm, fenced, t, reports, graceUntil, isLeader := c.leaderSnapshot()
-	if !isLeader {
+	leaderTerm, fenced, t, snap := c.leaderSnapshot()
+	if !snap.IsLeader {
 		c.clearRebalanceHealth()
 		c.recordStepOutcome(ctx, "not_leader", nil)
 		return nil
@@ -763,7 +771,13 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		c.recordStepOutcome(ctx, "ok", nil)
 		return nil
 	}
-	c.updateDeadTracking(t, reports, nowMono)
+	reports, graceUntil := snap.Reports, snap.GraceUntil
+	leader := deathTrackingLeader{term: leaderTerm, generation: snap.LeaderGen}
+	if !fenced && snap.LeaderGen == 0 {
+		// coordinators without a lease book expose only the grace deadline.
+		leader.graceUntil = graceUntil
+	}
+	expired := c.updateDeadTracking(t, reports, nowMono, leader)
 	c.pruneTracking(t, nowMono)
 
 	// During the leadership grace window following Raft leader turnover, avoid
@@ -1255,7 +1269,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			break
 		}
 		shard := t.Shards[shardID]
-		unhealthy := c.replicasNeedingReplacement(t, shard, nowMono)
+		unhealthy := expired.replicasNeedingReplacement(t, shard)
 		if len(unhealthy) == 0 {
 			continue
 		}
@@ -1428,6 +1442,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		reports,
 		nowMono,
 		leaderTerm,
+		expired,
 		proposeCmd,
 		syncBudgetExceeded,
 		nodeSyncFailed,
@@ -2366,12 +2381,12 @@ func (c *Controller) maybeAutoDegrade(
 		curReports map[string]NodeReportState
 	)
 	if proposeFn == nil {
-		leaderTerm, fenced, tbl, reports, _, isLeader := c.leaderSnapshot()
-		if !isLeader || tbl == nil {
+		leaderTerm, fenced, tbl, snap := c.leaderSnapshot()
+		if !snap.IsLeader || tbl == nil {
 			return nil
 		}
 		curTbl = tbl
-		curReports = reports
+		curReports = snap.Reports
 		proposeFn = func(cmd Command) (*Table, error) {
 			if fenced {
 				return c.coord.(termFencedCoordinator).ProposeForTerm(ctx, leaderTerm, cmd)
@@ -2847,6 +2862,7 @@ func (c *Controller) clearRebalanceHealthMode(preserveAdminMoves bool, leaderTer
 	clear(c.shardHealthySince)
 	c.replicaBalance = replicaBalanceState{}
 	if !preserveAdminMoves {
+		clear(c.nodeDeadSince)
 		clear(c.activeReplicaMoves)
 	} else {
 		for sid, plan := range c.activeReplicaMoves {
@@ -3116,6 +3132,7 @@ func (c *Controller) rebalanceReplicas(
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
 	leaderTerm uint64,
+	expired expiredNodeBoots,
 	proposeCmd func(Command) (*Table, error),
 	syncBudgetExceeded func() bool,
 	nodeSyncFailed func(string) bool,
@@ -3191,7 +3208,7 @@ func (c *Controller) rebalanceReplicas(
 				c.mu.Unlock()
 				continue
 			}
-			if len(c.replicasNeedingReplacement(t, sh, nowMono)) > 0 {
+			if len(expired.replicasNeedingReplacement(t, sh)) > 0 {
 				c.mu.Lock()
 				delete(c.activeReplicaMoves, sid)
 				c.mu.Unlock()
@@ -3503,15 +3520,10 @@ func (c *Controller) rebalanceReplicas(
 				continue
 			}
 			live := c.isNodeLive(t, reports, id, nowMono)
-			if !live && rawCounts[id] == 0 {
-				// a dead node stays in the routing table after its last replica
-				// of this kind leaves.  counting it resets the settle timer on every step.
-				c.mu.Lock()
-				expired := c.deadLongEnoughToReplaceLocked(id, nowMono)
-				c.mu.Unlock()
-				if expired {
-					continue
-				}
+			// a dead node stays in the routing table after its last replica
+			// of this kind leaves.  counting it resets the settle timer on every step.
+			if !live && rawCounts[id] == 0 && expired.contains(id, n.BootID) {
+				continue
 			}
 			var reason replicaBlock
 			switch {
@@ -3544,7 +3556,7 @@ func (c *Controller) rebalanceReplicas(
 				if !exists {
 					continue
 				}
-				if len(c.replicasNeedingReplacement(t, sh, nowMono)) > 0 {
+				if len(expired.replicasNeedingReplacement(t, sh)) > 0 {
 					step.blocked = replicaReplacement
 					break
 				}
@@ -4319,20 +4331,56 @@ func (c *Controller) rebalancePrimaries(
 	return nil
 }
 
-func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportState, nowMono time.Duration) {
+// a proposal can return a table with a new BootID in the same step.
+// only the boot that missed reports for ReplaceAfter can use that timeout.
+type expiredNodeBoots map[string]string
+
+func (expired expiredNodeBoots) contains(id, bootID string) bool {
+	boot, ok := expired[id]
+	return ok && boot == bootID
+}
+
+func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportState, nowMono time.Duration, leader deathTrackingLeader) expiredNodeBoots {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// the controller can lose and regain leadership between steps.
+	// time as a follower gives no evidence that a node missed reports.
+	if c.deathTrackingLeader != leader {
+		clear(c.nodeDeadSince)
+		c.deathTrackingLeader = leader
+	}
+	// the step can wait for a new leader snapshot.  that wait predates
+	// the first observation of the silent node in the new term.
+	observedAt := c.cfg.Clock.MonoNow()
+	var expired expiredNodeBoots
 	for id, node := range t.Nodes {
-		if node.Removed {
+		if node.Removed || c.isNodeLive(t, reports, id, nowMono) {
 			delete(c.nodeDeadSince, id)
 			continue
 		}
-		if c.isNodeLive(t, reports, id, nowMono) {
-			delete(c.nodeDeadSince, id)
-		} else if _, exists := c.nodeDeadSince[id]; !exists {
-			c.nodeDeadSince[id] = nowMono
+		timer, exists := c.nodeDeadSince[id]
+		// a report can arrive and expire between two controller steps.
+		// it still ends the previous period of silence.
+		report, reported := reports[id]
+		if !exists || timer.bootID != node.BootID || (reported && report.ReceivedMono >= timer.since) {
+			timer = nodeDeathTimer{bootID: node.BootID, since: observedAt}
+			c.nodeDeadSince[id] = timer
+			// the RPC budget can end the step before rebalanceReplicas
+			// sees the outage.  the next move needs a full settle window.
+			for kind := range c.replicaPoolHealthySince {
+				if node.ShardKinds.Accepts(kind) {
+					delete(c.replicaPoolHealthySince, kind)
+				}
+			}
+		}
+		if nowMono-timer.since >= c.cfg.ReplaceAfter {
+			if expired == nil {
+				expired = make(expiredNodeBoots)
+			}
+			expired[id] = timer.bootID
 		}
 	}
+	return expired
 }
 
 func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
@@ -4449,14 +4497,7 @@ func isOperatorDrain(node NodeRow) bool {
 	return node.Drain && node.DrainBootID == ""
 }
 
-func (c *Controller) deadLongEnoughToReplaceLocked(nodeID string, nowMono time.Duration) bool {
-	since, dead := c.nodeDeadSince[nodeID]
-	return dead && nowMono-since >= c.cfg.ReplaceAfter
-}
-
-func (c *Controller) replicasNeedingReplacement(t *Table, shard ShardRow, nowMono time.Duration) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (expired expiredNodeBoots) replicasNeedingReplacement(t *Table, shard ShardRow) []string {
 	var out []string
 	for _, id := range shard.Replicas {
 		node, ok := t.Nodes[id]
@@ -4468,7 +4509,7 @@ func (c *Controller) replicasNeedingReplacement(t *Table, shard ShardRow, nowMon
 			out = append(out, id)
 			continue
 		}
-		if c.deadLongEnoughToReplaceLocked(id, nowMono) {
+		if expired.contains(id, node.BootID) {
 			out = append(out, id)
 		}
 	}

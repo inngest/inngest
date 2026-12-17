@@ -148,6 +148,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"StateStoreProtocol_DiskLossElect.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_DiskLossLiveness.cfg:StateStoreProtocol.tla" \
 		"ReplicaActor.cfg:ReplicaActor.tla" \
+		"ReplicaDeathTimer.cfg:ReplicaDeathTimer.tla" \
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_ExpandContinuousWrites.cfg:ReplicatorPeer.tla" \
@@ -310,7 +311,7 @@ statestore-tla-coverage: ## Verify shard spec assume-guarantee links and TLA+ mo
 .PHONY: statestore-tla-conform
 statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue/engine
 
