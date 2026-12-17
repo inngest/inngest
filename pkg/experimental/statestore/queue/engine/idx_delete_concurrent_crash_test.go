@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,7 +162,6 @@ type crashReach struct {
 	acks, cancels    atomic.Int64
 	groupReads       atomic.Int64 // reads that returned a cold item during queued deletes
 	removedInQueue   atomic.Int64 // tombstones that GC removed during queued deletes
-	missedReads      atomic.Int64 // reads that missed a live item and found it later
 }
 
 // crashRig runs one shard at a time on three file systems that share a ledger.
@@ -191,7 +189,6 @@ const (
 	crashFailEvery    = 7
 	crashRoundMinimum = 300 // acks in a round before its crash
 	crashRoundWait    = 30 * time.Second
-	crashReadAttempts = 1000
 )
 
 func newCrashRig(t *testing.T, seed int64, noShallow bool, reach *crashReach) *crashRig {
@@ -455,31 +452,8 @@ func (r *crashRig) readItem(ctx context.Context, tbl *Table, rnd *rand.Rand) {
 	case dead && !errors.Is(err, queue.ErrNotFound):
 		r.t.Errorf("seed %d: dead item %s is readable, err=%v", r.seed, it.id, err)
 	case err != nil && it.certainlyLive():
-		r.readAgain(it, func() bool {
-			_, err := tbl.GetItem(ctx, it.key)
-			return err == nil
-		})
+		r.t.Errorf("seed %d: live item %s is not readable: %v", r.seed, it.id, err)
 	}
-}
-
-// readAgain repeats a read that missed a live item.  the item is lost if every
-// read misses it.
-//
-// KNOWN LIMITATION: a claim that takes an item from cold storage marks the old
-// record superseded before it adds the item to the tracker.  GetItem and
-// ItemsByGroup can miss the item between these two steps.
-func (r *crashRig) readAgain(it *crashItem, found func() bool) {
-	for range crashReadAttempts {
-		if found() {
-			r.reach.missedReads.Add(1)
-			return
-		}
-		if r.off.Load() || !it.certainlyLive() {
-			return
-		}
-		time.Sleep(100 * time.Microsecond)
-	}
-	r.t.Errorf("seed %d: live item %s stays unreadable", r.seed, it.id)
 }
 
 func (r *crashRig) readGroup(ctx context.Context, tbl *Table, rnd *rand.Rand) {
@@ -512,12 +486,7 @@ func (r *crashRig) readGroup(ctx context.Context, tbl *Table, rnd *rand.Rand) {
 			r.t.Errorf("seed %d: group read returned item %s %d times", r.seed, it.id, n)
 		}
 		if n == 0 && it.certainlyLive() && !resp.Truncated {
-			r.readAgain(it, func() bool {
-				again, err := tbl.ItemsByGroup(ctx, g.id)
-				return err == nil && slices.ContainsFunc(again.Items, func(s queue.GroupJobSummary) bool {
-					return s.ItemIDHash == it.key
-				})
-			})
+			r.t.Errorf("seed %d: group read does not contain live item %s", r.seed, it.id)
 		}
 	}
 	if cold && queued {
@@ -791,9 +760,9 @@ func TestIdxDeleteCrash_ConcurrentWork(t *testing.T) {
 			return
 		}
 	}
-	t.Logf("crashes=%d in drain=%d with covered keys=%d keys deleted=%d failed deletes=%d acks=%d cancels=%d cold group reads=%d tombstones removed=%d missed reads=%d",
+	t.Logf("crashes=%d in drain=%d with covered keys=%d keys deleted=%d failed deletes=%d acks=%d cancels=%d cold group reads=%d tombstones removed=%d",
 		reach.crashes, reach.crashesInDrain, reach.crashesWithQueue, reach.keysDeleted, reach.deleteFailures,
-		reach.acks.Load(), reach.cancels.Load(), reach.groupReads.Load(), reach.removedInQueue.Load(), reach.missedReads.Load())
+		reach.acks.Load(), reach.cancels.Load(), reach.groupReads.Load(), reach.removedInQueue.Load())
 	require.Equal(t, seeds*rounds, reach.crashes)
 	require.GreaterOrEqual(t, reach.crashesInDrain, seeds*rounds/2, "too few crashes between delete steps")
 	require.GreaterOrEqual(t, reach.crashesWithQueue, seeds*rounds/2, "too few crashes with keys to delete")

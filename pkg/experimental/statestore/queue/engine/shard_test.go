@@ -240,8 +240,10 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 		if !hooked.Load() {
 			t.Fatalf("expected shard.checkpoint.before_publish hook to fire")
 		}
-		if got != 0 || sh.LastCheckpointLSN() != 0 {
-			t.Fatalf("fenced checkpoint must NOT publish lastCheckpointLSN: got=%d last=%d", got, sh.LastCheckpointLSN())
+		// a fence does not remove the checkpoint on disk.  a later reset below
+		// its LSN is detected only if the runtime has that LSN.
+		if got != r1.LSN || sh.LastCheckpointLSN() != r1.LSN {
+			t.Fatalf("a fence during the checkpoint lost its LSN: got=%d last=%d want=%d", got, sh.LastCheckpointLSN(), r1.LSN)
 		}
 	})
 

@@ -907,6 +907,9 @@ func TestPebbleColdIndex_FlushSurfacesBackgroundAndCompactionErrors(t *testing.T
 	e1 := makeTestColdEntry("bg-1", 1, 1, 1000, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
 	require.NoError(t, idx.PutBatch(1, []ColdIndexEntry{e1}))
 	require.NoError(t, idx.Flush(context.Background()))
+	// two L0 files start a background compaction.  its success clears
+	// lastCompactionErr, so move the first file out of L0.
+	require.NoError(t, idx.db.Compact(context.Background(), []byte{0}, bytes.Repeat([]byte{0xff}, 64), false))
 
 	// 1. When writeSeq == flushedSeq, Flush MUST surface an active lastBgErr.
 	bgErr := errors.New("injected background error")
