@@ -420,6 +420,9 @@ func GetScoreTimeSeries(ctx context.Context, conn driver.Conn, accountID, envID 
 	if len(selected) == 0 {
 		return []ScoreSeries{}, nil
 	}
+	if len(selected) > maxScoreNames {
+		selected = selected[:maxScoreNames]
+	}
 
 	selectedNames := make([]string, len(selected))
 	seriesIdx := make(map[string]int, len(selected))
