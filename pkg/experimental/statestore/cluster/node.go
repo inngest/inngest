@@ -50,8 +50,9 @@ const (
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
 	// tombstones when an Idem shard gets a new primary or term.
 	idemRecoveryReemitWindow     = 10 * time.Minute
-	defaultWALReclaimInterval    = 30 * time.Second
-	defaultShardReclaimTimeout   = 5 * time.Second
+	defaultWALReclaimInterval     = 30 * time.Second
+	defaultFastWALReclaimInterval = 2 * time.Second
+	defaultShardReclaimTimeout    = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
 	defaultCatchupInitialBackoff = 100 * time.Millisecond
@@ -104,6 +105,11 @@ const (
 	// DefaultStuckFenceEscalateMaxBytes is the highest default byte trigger of a
 	// fenced follower (16 GiB).
 	DefaultStuckFenceEscalateMaxBytes int64 = 16 << 30
+
+	// DefaultWALSoftWatermarkMaxBytes is the recovery-time ceiling for the
+	// auto-derived node-wide WAL soft byte watermark (4 GiB) so crash-recovery
+	// WAL replay stays bounded to a few GiB even on multi-TiB NVMe volumes.
+	DefaultWALSoftWatermarkMaxBytes int64 = 4 << 30
 )
 
 func defaultMountConcurrency() int {
@@ -243,6 +249,12 @@ type NodeConfig struct {
 	// DefaultStuckFenceEscalateMaxBytes].  a negative value turns the byte
 	// trigger off.
 	StuckFenceEscalateBytes int64
+	// WALSoftWatermarkBytes overrides the auto-derived node-wide WAL soft byte
+	// watermark above which mounted Run shards eagerly cold-flush pinning runs
+	// and advance checkpoints. Zero auto-derives from live WAL volume space
+	// (capped at DefaultWALSoftWatermarkMaxBytes and half of stuckFenceByteCap);
+	// a negative value disables eager WAL-budget flushing on mounted Run shards.
+	WALSoftWatermarkBytes int64
 	// StuckFenceEscalateAfter is the time a fenced follower can go without WAL
 	// checkpoint progress before it needs catchup, or reports Stuck while in
 	// InSync.  a follower outside InSync needs catchup at this time only when
@@ -602,23 +614,23 @@ var (
 )
 
 type mountedShard struct {
-	shardID       uint32
-	kind          ShardKind
-	eng           *engine.Engine
-	idem          *IdemStore
-	idemPebble    bool
-	kv            *KVShard
-	kvPebble      bool
-	kvBulkReadSem chan struct{}
+	shardID            uint32
+	kind               ShardKind
+	eng                *engine.Engine
+	idem               *IdemStore
+	idemPebble         bool
+	kv                 *KVShard
+	kvPebble           bool
+	kvBulkReadSem      chan struct{}
 	queue              *QueueShard
 	queuePebble        bool
 	queueRotateTrigger func(nowMS, lookaheadMS int64)
 	store              shardStore
-	snap          FileSnapshotStore
-	reclaimer     *DeferredReclaimer
-	replica       *Replica
-	catchupFS     sys.FileStore
-	topk          *topk.Tracker
+	snap               FileSnapshotStore
+	reclaimer          *DeferredReclaimer
+	replica            *Replica
+	catchupFS          sys.FileStore
+	topk               *topk.Tracker
 
 	// Guarded by Node.reconcileMu; tracks last observed primary ISR for metric deltas.
 	lastInSyncInit bool
@@ -770,6 +782,10 @@ type Node struct {
 	registerWarn             *storemetrics.WarnLimiter
 	walReclaimWarn           *storemetrics.WarnLimiter
 	walReclaimErrors         atomic.Uint64
+	runWALBudgetMu           sync.Mutex
+	walUnpinnedShards        shard.DirtySet
+	fastReclaimActive        atomic.Bool
+	fastReclaimResetBackoff  atomic.Bool
 	lastReportOKAt           atomic.Int64
 	lastShardLeases          map[uint32]cachedShardLease
 	lastLeaderNowMS          int64
@@ -779,6 +795,7 @@ type Node struct {
 	nodeCancel               context.CancelFunc
 	reportWakeCh             chan struct{}
 	walReclaimWakeCh         chan struct{}
+	walFastReclaimWakeCh     chan struct{}
 	kvPersistWakeCh          chan struct{}
 	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
 	// target Idem shard so a multi-second failover on one Idem shard cannot
@@ -973,6 +990,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		nodeCancel:           nodeCancel,
 		reportWakeCh:         make(chan struct{}, 1),
 		walReclaimWakeCh:     make(chan struct{}, 1),
+		walFastReclaimWakeCh: make(chan struct{}, 1),
 		kvPersistWakeCh:      make(chan struct{}, 1),
 		idemReemitWake:       make(chan struct{}, 1),
 		queueWakeHub:         newNodeQueueWakeHub(cfg.Clock),
@@ -1243,12 +1261,14 @@ func (n *Node) refreshDiskSpace() {
 		if free, total, ok := n.cfg.DataDirDiskSpaceFn(); ok && total > 0 {
 			n.walCoord.UpdateDataDiskSpace(free, total)
 		}
-		return
-	}
-	if n.cfg.DataDir != "" {
+	} else if n.cfg.DataDir != "" {
 		if free, total := n.probeDiskSpaceForPath(n.cfg.DataDir); total > 0 {
 			n.walCoord.UpdateDataDiskSpace(free, total)
 		}
+	}
+	n.syncRunWALBudgets()
+	if n.reconciledVersion.Load() > 0 && !n.fastReclaimActive.Load() && n.walAboveFastReclaimThreshold() {
+		n.wakeFastWALReclaim()
 	}
 }
 
@@ -1819,15 +1839,25 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 	}
 
 	tickCh := make(chan struct{}, 1)
+	fastTickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
 	stopped := false
 	var timer sys.Timer
+	var fastTimer sys.Timer
+	fastBackoff := defaultFastWALReclaimInterval
 
-	scheduleNext := func() {
+	scheduleFull := func() {
 		timerMu.Lock()
 		defer timerMu.Unlock()
 		if stopped {
 			return
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		select {
+		case <-tickCh:
+		default:
 		}
 		timer = n.clock.AfterFunc(defaultWALReclaimInterval, func() {
 			select {
@@ -1836,13 +1866,52 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 			}
 		})
 	}
-	scheduleNext()
+	scheduleFast := func(reclaimed int) {
+		if reclaimed > 0 || n.fastReclaimResetBackoff.Swap(false) {
+			fastBackoff = defaultFastWALReclaimInterval
+		} else {
+			fastBackoff = min(fastBackoff*2, defaultWALReclaimInterval)
+		}
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if stopped {
+			return
+		}
+		if fastTimer != nil {
+			fastTimer.Stop()
+			fastTimer = nil
+		}
+		select {
+		case <-fastTickCh:
+		default:
+		}
+		if n.reconciledVersion.Load() == 0 || !n.walAboveFastReclaimThreshold() {
+			n.fastReclaimActive.Store(false)
+			fastBackoff = defaultFastWALReclaimInterval
+			return
+		}
+		n.fastReclaimActive.Store(true)
+		fastTimer = n.clock.AfterFunc(fastBackoff, func() {
+			select {
+			case fastTickCh <- struct{}{}:
+			default:
+			}
+		})
+	}
+	scheduleFull()
+	if n.reconciledVersion.Load() > 0 && n.walAboveFastReclaimThreshold() {
+		scheduleFast(1)
+	}
 	defer func() {
 		timerMu.Lock()
 		stopped = true
 		if timer != nil {
 			timer.Stop()
 		}
+		if fastTimer != nil {
+			fastTimer.Stop()
+		}
+		n.fastReclaimActive.Store(false)
 		timerMu.Unlock()
 	}()
 
@@ -1852,11 +1921,26 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 			return
 		case <-n.walReclaimWakeCh:
 			if n.reconciledVersion.Load() > 0 {
-				_, _ = n.ReclaimSharedWAL()
+				reclaimed, _ := n.ReclaimSharedWAL()
+				scheduleFast(reclaimed)
+			}
+		case <-n.walFastReclaimWakeCh:
+			if n.reconciledVersion.Load() > 0 {
+				reclaimed, _ := n.reclaimSharedWALFast()
+				scheduleFast(reclaimed)
+			}
+		case <-fastTickCh:
+			if n.reconciledVersion.Load() > 0 {
+				reclaimed, _ := n.reclaimSharedWALFast()
+				scheduleFast(reclaimed)
+			} else {
+				scheduleFast(0)
 			}
 		case <-tickCh:
-			_, _ = n.ReclaimSharedWAL()
-			scheduleNext()
+			n.syncRunWALBudgets()
+			reclaimed, _ := n.ReclaimSharedWAL()
+			scheduleFull()
+			scheduleFast(reclaimed)
 		}
 	}
 }
@@ -1866,6 +1950,320 @@ func (n *Node) wakeWALReclaim() {
 	case n.walReclaimWakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (n *Node) wakeFastWALReclaim() {
+	select {
+	case n.walFastReclaimWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) onCatchupUnpin(shardID uint32) {
+	if n.walCoord == nil {
+		return
+	}
+	n.walUnpinnedShards.MarkDirty(shardID)
+	n.fastReclaimResetBackoff.Store(true)
+	n.wakeFastWALReclaim()
+}
+
+func (n *Node) onRunCheckpointAdvance() {
+	if n.reconciledVersion.Load() == 0 {
+		return
+	}
+	n.fastReclaimResetBackoff.Store(true)
+	if n.walAboveFastReclaimThreshold() {
+		n.wakeFastWALReclaim()
+	}
+}
+
+func satMulInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func satAddInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// walVolumeSpace returns the WAL volume's free/total bytes without altering
+// disk-full admission state. Uses NodeWALCoordinator's cached disk probe when
+// populated, falling back to a direct read-only WAL.DiskSpace() probe so
+// automatic WAL soft-watermark sizing works even when disk admission is off.
+func (n *Node) walVolumeSpace() (freeBytes, totalBytes uint64, known bool) {
+	if n.walCoord == nil {
+		return 0, 0, false
+	}
+	walVol, _ := n.walCoord.DiskSpaceByVolume()
+	if walVol.Known && walVol.TotalBytes > 0 {
+		return walVol.FreeBytes, walVol.TotalBytes, true
+	}
+	if w := n.walCoord.WAL(); w != nil {
+		if free, total, ok := w.DiskSpace(); ok && total > 0 {
+			return free, total, true
+		}
+	}
+	return 0, 0, false
+}
+
+// walSoftWatermarkBytes returns the auto-derived (or overridden) node-wide WAL
+// byte watermark above which mounted Run shards eagerly flush pinning runs to
+// cold storage to bound recovery WAL size.
+func (n *Node) walSoftWatermarkBytes() int64 {
+	if n.cfg.WALSoftWatermarkBytes < 0 {
+		return 0
+	}
+	if n.cfg.WALSoftWatermarkBytes > 0 {
+		return n.cfg.WALSoftWatermarkBytes
+	}
+	segBytes := n.cfg.WALSegmentBytes
+	if segBytes <= 0 {
+		segBytes = wal.DefaultSegmentBytes
+	}
+	keepReplay := max(n.cfg.WALKeepReplayBytes, 0)
+	twoSegs := satMulInt64(2, segBytes)
+	keepFloor := satAddInt64(keepReplay, twoSegs)
+
+	freeBytes, totalBytes, known := n.walVolumeSpace()
+	if !known {
+		// Synthetic/SimFS or unprobed volume: keep engine default (at least
+		// WALKeepReplayBytes + 2*segBytes) so tests remain deterministic.
+		return max(engine.DefaultWALCheckpointBudget, keepFloor)
+	}
+	// Auto-derive from WAL volume geometry:
+	//   min(5% of total volume, 12.5% of current free space),
+	// capped at DefaultWALSoftWatermarkMaxBytes (4 GiB) and at most half of
+	// the stuck-fence byte cap so eager Run-shard flushing activates before
+	// fenced-follower escalation or OverloadDiskFull.
+	totalShare := int64(min(totalBytes/20, uint64(math.MaxInt64)))
+	freeShare := int64(min(freeBytes/8, uint64(math.MaxInt64)))
+	target := min(totalShare, freeShare)
+
+	ceiling := DefaultWALSoftWatermarkMaxBytes
+	if n.cfg.StuckFenceEscalateBytes > 0 {
+		half := max(n.cfg.StuckFenceEscalateBytes/2, 1)
+		if half < ceiling {
+			ceiling = half
+		}
+	} else if n.cfg.StuckFenceEscalateBytes == 0 {
+		fenceCap := min(max(int64(min(freeBytes/10, uint64(math.MaxInt64))), DefaultStuckFenceEscalateMinBytes), DefaultStuckFenceEscalateMaxBytes)
+		half := max(fenceCap/2, 1)
+		if half < ceiling {
+			ceiling = half
+		}
+	}
+	// Never set the watermark below WALKeepReplayBytes + 2*segBytes, because
+	// WAL.Reclaim intentionally retains WALKeepReplayBytes and a lower budget
+	// would cause FlushForWALBudget to thrash on unreclaimable segments.
+	if keepReplay > 0 && ceiling < keepFloor {
+		ceiling = keepFloor
+	}
+
+	minFloor := max(twoSegs, min(engine.DefaultWALCheckpointBudget, totalShare))
+	if keepReplay > 0 && minFloor < keepFloor {
+		minFloor = keepFloor
+	}
+	if minFloor > ceiling {
+		minFloor = ceiling
+	}
+	return min(max(target, minFloor), ceiling)
+}
+
+// walFastReclaimThresholdBytes returns the retained sealed-WAL byte threshold
+// at which walReclaimLoop runs lightweight fast unlinking/blocker-kicks
+// instead of waiting the full 30s period.
+func (n *Node) walFastReclaimThresholdBytes() int64 {
+	segBytes := n.cfg.WALSegmentBytes
+	if segBytes <= 0 {
+		segBytes = wal.DefaultSegmentBytes
+	}
+	keepReplay := max(n.cfg.WALKeepReplayBytes, 0)
+	keepFloor := satAddInt64(keepReplay, satMulInt64(2, segBytes))
+	threshold := max(satMulInt64(4, segBytes), keepFloor)
+	if wm := n.walSoftWatermarkBytes(); wm > 0 && wm < threshold {
+		threshold = wm
+	}
+	if keepReplay > 0 && threshold < keepFloor {
+		threshold = keepFloor
+	}
+	return threshold
+}
+
+func (n *Node) walAboveFastReclaimThreshold() bool {
+	if n.walCoord == nil {
+		return false
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return false
+	}
+	wst := w.Stats()
+	return wst.SealedSegments > 0 && wst.CurrentDiskBytes >= n.walFastReclaimThresholdBytes()
+}
+
+func (n *Node) syncRunWALBudgets() {
+	if n.walCoord == nil {
+		return
+	}
+	n.runWALBudgetMu.Lock()
+	defer n.runWALBudgetMu.Unlock()
+	wm := n.walSoftWatermarkBytes()
+	snap := n.replicasSnap.Load()
+	if snap == nil {
+		return
+	}
+	for _, ms := range *snap {
+		if ms.eng != nil && !ms.eng.HasCustomWALCheckpointBudget() && ms.eng.WALCheckpointBudget() != wm {
+			ms.eng.SetWALCheckpointBudget(wm)
+		}
+	}
+}
+
+func shouldKickRunWALBudget(ms *mountedShard, wst wal.Stats) bool {
+	if ms == nil || ms.eng == nil || ms.eng.IsFenced() {
+		return false
+	}
+	rt := ms.eng.Runtime()
+	if rt == nil || rt.NeedsCatchup() || rt.Installing() || rt.UnhealthyError() != nil {
+		return false
+	}
+	budget := ms.eng.WALCheckpointBudget()
+	if budget <= 0 || wst.CurrentDiskBytes <= budget {
+		return false
+	}
+	if wst.SealedSegments > 0 {
+		cutoff := rt.WALExcessSealedMaxLSN(budget)
+		if cutoff == 0 {
+			return false
+		}
+		if minPin := rt.MinActivePinLSN(); minPin > 0 {
+			if minPin <= 1 {
+				return false
+			}
+			if cutoff > minPin-1 {
+				cutoff = minPin - 1
+			}
+		}
+		return rt.CheckpointLSN() < cutoff
+	}
+	if rt.WALPerShardLSN() && rt.WALRetainedBytes() == 0 {
+		return false
+	}
+	if minPin := rt.MinActivePinLSN(); minPin > 0 {
+		if minPin <= 1 || rt.CheckpointLSN() >= minPin-1 {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *Node) kickWALBudgetRunShardsIfOverWatermark() {
+	if n.walCoord == nil {
+		return
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return
+	}
+	wst := w.Stats()
+	snap := n.replicasSnap.Load()
+	if snap == nil {
+		return
+	}
+	// Prioritize the exact Run shard reported as blocking the oldest sealed
+	// segment, then kick any other eligible mounted Run shard whose checkpoint
+	// still lags behind its excess sealed WAL segments so lagging shards drain
+	// in parallel.
+	kicked := make(map[uint32]struct{})
+	if b := wst.ReclaimBlockedBy; b.Reason == "floor" && b.ShardID != 0 {
+		if ms := (*snap)[b.ShardID]; shouldKickRunWALBudget(ms, wst) {
+			ms.eng.KickWALBudgetFlush()
+			kicked[b.ShardID] = struct{}{}
+		}
+	}
+	for sid, ms := range *snap {
+		if _, already := kicked[sid]; already {
+			continue
+		}
+		if shouldKickRunWALBudget(ms, wst) {
+			ms.eng.KickWALBudgetFlush()
+		}
+	}
+}
+
+// reclaimSharedWALFast performs a lightweight shared-WAL unlink and Run-shard
+// blocker kick without forcing full KV/Queue/Idem Pebble/cold flushes across
+// unrelated healthy shards. Only shards that just released a catchup WAL pin
+// (or a Run shard currently blocking segment 0) run ReclaimWALContext before
+// walCoord.Reclaim unlinks eligible sealed segments.
+func (n *Node) reclaimSharedWALFast() (int, error) {
+	if n.walCoord == nil || n.isClosed() {
+		return 0, nil
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return 0, nil
+	}
+	parentCtx := n.nodeCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	unpinnedIDs := n.walUnpinnedShards.TakeDirty(nil)
+	snap := n.replicasSnap.Load()
+	if snap != nil {
+		var targets []*mountedShard
+		seen := make(map[uint32]struct{}, len(unpinnedIDs)+1)
+		for _, sid := range unpinnedIDs {
+			if ms := (*snap)[sid]; ms != nil {
+				targets = append(targets, ms)
+				seen[sid] = struct{}{}
+			}
+		}
+		if b := w.Stats().ReclaimBlockedBy; b.Reason == "floor" && b.ShardID != 0 {
+			if _, ok := seen[b.ShardID]; !ok {
+				if ms := (*snap)[b.ShardID]; ms != nil && ms.eng != nil {
+					targets = append(targets, ms)
+				}
+			}
+		}
+		for _, ms := range targets {
+			if s, ok := ms.mountedStore().(contextReclaimableStore); ok {
+				var (
+					reclaimCtx context.Context
+					cancel     context.CancelFunc
+				)
+				if n.clock != nil {
+					reclaimCtx, cancel = withClockTimeout(parentCtx, n.clock, defaultShardReclaimTimeout)
+				} else {
+					reclaimCtx, cancel = context.WithTimeout(parentCtx, defaultShardReclaimTimeout)
+				}
+				_ = s.ReclaimWALContext(reclaimCtx)
+				cancel()
+			}
+		}
+	}
+
+	reclaimed, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
+	if err == nil {
+		n.kickWALBudgetRunShardsIfOverWatermark()
+	}
+	return reclaimed, err
 }
 
 func (n *Node) wakeReport() {
@@ -2320,6 +2718,9 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 	if err != nil && firstErr == nil {
 		firstErr = err
 	}
+	if err == nil {
+		n.kickWALBudgetRunShardsIfOverWatermark()
+	}
 	if firstErr != nil {
 		result := "err"
 		if errors.Is(firstErr, context.DeadlineExceeded) {
@@ -2708,6 +3109,7 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 	}
 	if unmountedAny || len(newlyMounted) > 0 {
 		n.rebalancePerShardMemoryCaps()
+		n.syncRunWALBudgets()
 	}
 
 	// Reconcile all assigned shards in deterministic ShardID order.
@@ -3369,6 +3771,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			default:
 			}
 		},
+		OnCatchupUnpin: func() {
+			n.onCatchupUnpin(sr.ShardID)
+		},
 		MaxInFlightBatches:           n.cfg.ReplMaxInFlightBatches,
 		MaxInFlightBulkBatches:       n.cfg.ReplMaxInFlightBulkBatches,
 		MaxInFlightBytes:             replMaxInFlightBytes,
@@ -3469,7 +3874,10 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			}
 		}
 		if n.walCoord != nil {
-			opts = append(opts, engine.WithSharedWAL(n.walCoord))
+			opts = append(opts,
+				engine.WithSharedWAL(n.walCoord),
+				engine.WithOnWALCheckpointAdvance(n.onRunCheckpointAdvance),
+			)
 		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
@@ -3478,6 +3886,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		eng, err := engine.New(opts...)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open engine shard %d: %w", sr.ShardID, err)
+		}
+		if n.walCoord != nil && !eng.HasCustomWALCheckpointBudget() {
+			eng.SetWALCheckpointBudget(n.walSoftWatermarkBytes())
 		}
 		ms.eng = eng
 		ms.store = eng
@@ -3559,6 +3970,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.mu.Unlock()
 	n.runtimeDirty.Remove(ms.shardID)
 	n.reclaimDirty.Remove(ms.shardID)
+	n.walUnpinnedShards.Remove(ms.shardID)
 	n.commitDirty.Remove(ms.shardID)
 	n.sweepDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)

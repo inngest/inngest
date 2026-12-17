@@ -936,6 +936,15 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			r.abortCatchupSessionPtr(sess, err)
 			return rejectStart(false, catchupFailStartRejected, fmt.Sprintf("pin catchup snapshot: %v", err))
 		}
+		if unpin != nil && r.cfg.OnCatchupUnpin != nil {
+			rawUnpin := unpin
+			notify := r.cfg.OnCatchupUnpin
+			var notifyOnce sync.Once
+			unpin = func() {
+				rawUnpin()
+				notifyOnce.Do(notify)
+			}
+		}
 		if actualSnapLSN < snapLSN {
 			unpin()
 			abortErr := fmt.Errorf("%w: pinned snapshot lsn %d < requested snap lsn %d", ErrCatchupAborted, actualSnapLSN, snapLSN)

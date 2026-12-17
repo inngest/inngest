@@ -179,6 +179,11 @@ type ReplicaConfig struct {
 	// lease (on promotion or lease renewal), so node-level dirty sets never
 	// starve shards promoted before lease grant or after a transient lease lapse.
 	OnPrimaryOpen func()
+	// OnCatchupUnpin is invoked (non-blockingly) whenever a primary catchup
+	// session releases its pinned snapshot and WAL retention floor so the node
+	// can reclaim newly eligible shared WAL segments without waiting for the
+	// periodic 30s reclaim timer.
+	OnCatchupUnpin func()
 
 	// Backing store: provide Engine for ShardKindRun or IdemStore for ShardKindIdem.
 	Engine            *engine.Engine
