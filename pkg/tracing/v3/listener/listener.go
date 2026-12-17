@@ -488,13 +488,13 @@ func (l *listener) OnEventReceived(ctx context.Context, evt event.TrackedEvent) 
 	}
 	eventDataBytes, err := json.Marshal(event.Data)
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal event data", "event", event.Name, "error", err)
+		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal event data", "event", sanitizeLogValue(event.Name), "error", err)
 		return
 	}
 
 	eventMetaBytes, err := json.Marshal(event.Meta)
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal event meta", "event", event.Name, "error", err)
+		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal event meta", "event", sanitizeLogValue(event.Name), "error", err)
 		return
 	}
 
@@ -559,7 +559,7 @@ func (l *listener) OnExtendedTraceSpan(ctx context.Context, span execution.Exten
 func (l *listener) OnMetadataEntry(ctx context.Context, entry execution.MetadataEntry) {
 	valuesByt, err := json.Marshal(entry.Values)
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal metadata values", "kind", entry.Kind.String(), "error", err)
+		logger.StdlibLogger(ctx).Error("dualwrite: failed to marshal metadata values", "kind", sanitizeLogValue(entry.Kind.String()), "error", err)
 		return
 	}
 
@@ -630,7 +630,7 @@ func (l *listener) OnDeferAdd(ctx context.Context, md sv2.Metadata, d sv2.Defer,
 	mdPtr := safeMetadata(md)
 	eventID, err := event.DeferEventID(md.ID.RunID, d.HashedID)
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("dualwrite: failed to compute defer event ID", "error", err, "run_id", md.ID.RunID.String(), "hashed_id", d.HashedID)
+		logger.StdlibLogger(ctx).Error("dualwrite: failed to compute defer event ID", "error", err, "run_id", md.ID.RunID.String(), "hashed_id", sanitizeLogValue(d.HashedID))
 	}
 
 	_, _ = l.createSpan(ctx, tracingv3.SpanNameDefer, &tracing.CreateSpanOptions{
@@ -656,7 +656,7 @@ func (l *listener) OnDeferAbort(ctx context.Context, md sv2.Metadata, hashedID, 
 	mdPtr := safeMetadata(md)
 	eventID, err := event.DeferEventID(md.ID.RunID, hashedID)
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("dualwrite: failed to compute defer event ID", "error", err, "run_id", md.ID.RunID.String(), "hashed_id", hashedID)
+		logger.StdlibLogger(ctx).Error("dualwrite: failed to compute defer event ID", "error", err, "run_id", md.ID.RunID.String(), "hashed_id", sanitizeLogValue(hashedID))
 	}
 
 	status := enums.DeferStatusAborted
@@ -1158,4 +1158,12 @@ func (l *listener) Close(ctx context.Context) error {
 		return c.Close(ctx)
 	}
 	return nil
+}
+
+// sanitizeLogValue strips CR/LF from a user-supplied string before logging to
+// prevent log injection (CodeQL go/log-injection).
+func sanitizeLogValue(v string) string {
+	v = strings.ReplaceAll(v, "\n", "")
+	v = strings.ReplaceAll(v, "\r", "")
+	return v
 }
