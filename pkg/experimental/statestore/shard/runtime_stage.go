@@ -559,6 +559,20 @@ func (r *Runtime) finishCommitPrimary(s Staged) error {
 	return nil
 }
 
+// applyPausedSince reports whether a pause could have stopped an apply step
+// that began after the caller read seq.  the record is committed, so the caller
+// must try again when the pause ends.
+func (r *Runtime) applyPausedSince(seq uint64) bool {
+	// PauseAndDrainApply sets applyPaused before it changes applyPauseSeq, so
+	// the reads must be in this order.
+	if r.applyPaused.Load() > 0 {
+		return true
+	}
+	r.applyStateMu.Lock()
+	defer r.applyStateMu.Unlock()
+	return r.applyPauseSeq != seq
+}
+
 func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen uint64) error {
 	if r.visibilityMode == VisibilityCommitOverlay {
 		return nil
@@ -601,6 +615,7 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 			for r.applyPauseCount > 0 && !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() && !r.installing.Load() {
 				r.applyCond.Wait()
 			}
+			pauseSeq := r.applyPauseSeq
 			r.applyStateMu.Unlock()
 			progressed, needRetry, err := r.StepApplyUpToWithGen(ctx, id.LSN, startResetGen)
 			if err != nil {
@@ -608,6 +623,9 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 			}
 			if r.appliedLSN.Load() >= id.LSN {
 				return nil
+			}
+			if !needRetry && !progressed && r.applyPausedSince(pauseSeq) {
+				continue
 			}
 			if needRetry || !progressed {
 				return ErrMutationOutcomeUnknown

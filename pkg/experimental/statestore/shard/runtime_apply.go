@@ -58,6 +58,7 @@ func (r *Runtime) PauseAndDrainApply() {
 	r.applyPaused.Add(1)
 	r.applyStateMu.Lock()
 	r.applyPauseCount++
+	r.applyPauseSeq++
 	for r.applyInFlight > 0 {
 		r.applyCond.Wait()
 	}
@@ -76,9 +77,11 @@ func (r *Runtime) ResumeApply() {
 		!r.installing.Load() &&
 		!r.needsCatchup.Load() &&
 		r.healthErr == nil
+	// a caller that sees no pause under applyStateMu must not find applyPaused
+	// set by a pause that already ended.
+	r.applyPaused.Add(-1)
 	r.applyCond.Broadcast()
 	r.applyStateMu.Unlock()
-	r.applyPaused.Add(-1)
 
 	if shouldWake && r.appliedLSN.Load() < r.committedLSN.Load() {
 		r.WakeApplier()

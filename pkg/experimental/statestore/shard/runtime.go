@@ -219,6 +219,7 @@ type Runtime struct {
 	applyCond                   *sync.Cond
 	opPauseCount                atomic.Int32
 	applyPauseCount             int
+	applyPauseSeq               uint64
 	applyInFlight               int
 	applyRunning                bool
 	applyRunningAtomic          atomic.Bool
