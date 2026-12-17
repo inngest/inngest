@@ -206,6 +206,20 @@ func TestParseDSN(t *testing.T) {
 		if httpsOpts.TLS == nil {
 			t.Fatal("expected non-nil TLS for https://")
 		}
+
+		// clickhouses:// and https:// must ignore explicit secure=false downgrade.
+		for _, raw := range []string{
+			"clickhouses://default:pw@ch.example.com/inngest?secure=false",
+			"https://default:pw@ch.example.com/inngest?secure=false",
+		} {
+			o, err := parseDSN(raw, "", "", false, ModeRemote)
+			if err != nil {
+				t.Fatalf("parseDSN(%q): %v", raw, err)
+			}
+			if o.TLS == nil {
+				t.Fatalf("expected non-nil TLS for %q even with secure=false", raw)
+			}
+		}
 	})
 
 	t.Run("cloud enforces secure ports 9440/8443, TLS 1.2+, and LZ4 compression", func(t *testing.T) {

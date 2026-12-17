@@ -517,4 +517,112 @@ func TestBaselineMigrationDeduplicationMetadataPrecisionAndOpenRunsForceMerge(t 
 	if winningVal != `{"v":"aaa-new"}` {
 		t.Fatalf("expected newer microsecond metadata to win, got %q", winningVal)
 	}
+
+	// 4. Verify insights_steps keeps retrying (Errored) steps visible and picks
+	// the latest attempt once a subsequent attempt completes.
+	stepRunID := ulid.MustNew(ulid.Timestamp(now), nil).String()
+	insertStep := func(spanID, stepID string, attempt int, status string) error {
+		return h.Write.Exec(ctx, `
+			INSERT INTO run_trace_spans (
+				account_id, env_id, run_id, run_queued_at, app_id, function_id,
+				trace_id, span_id, parent_span_id, name, start_time, end_time,
+				attributes, input, output, error
+			) VALUES (
+				$1, $2, $3, $4, $5, $6,
+				'trace-step-1', $7, NULL, 'executor.step', $4, $4,
+				map(
+					'_inngest.app.name', 'dedup-app',
+					'_inngest.function.slug', 'dedup-fn',
+					'_inngest.step.id', $8,
+					'_inngest.step.userland.id', $8,
+					'_inngest.step.userland.index', '0',
+					'_inngest.step.name', $8,
+					'_inngest.step.type', 'Run',
+					'_inngest.step.attempt', $9,
+					'_inngest.dynamic.status', $10
+				),
+				NULL, NULL, NULL
+			)
+		`, accountID, envID, stepRunID, now, appID, fnID, spanID, stepID, strconv.Itoa(attempt), status)
+	}
+	if err := insertStep("sp-retry-0", "retrying-step", 0, "Errored"); err != nil {
+		t.Fatalf("inserting retrying step attempt 0: %v", err)
+	}
+	if err := insertStep("sp-done-0", "completed-after-retry", 0, "Errored"); err != nil {
+		t.Fatalf("inserting completed-after-retry attempt 0: %v", err)
+	}
+	if err := insertStep("sp-done-1", "completed-after-retry", 1, "Completed"); err != nil {
+		t.Fatalf("inserting completed-after-retry attempt 1: %v", err)
+	}
+
+	lowerMs := now.Add(-time.Hour).UnixMilli()
+	upperMs := now.Add(time.Hour).UnixMilli()
+	lowerRunID := ulid.MustNew(ulid.Timestamp(now.Add(-time.Hour)), nil).String()
+	upperRunID := ulid.MustNew(ulid.Timestamp(now.Add(time.Hour)), nil).String()
+
+	rows, err := h.ReadOnly.Query(ctx, `
+		SELECT id, attempt, status
+		FROM insights_steps(
+			account_id = @account_id,
+			env_id = @env_id,
+			history_lower_bound = @history_lower_bound,
+			history_upper_bound = @history_upper_bound,
+			history_lower_bound_run_id = @history_lower_bound_run_id,
+			history_upper_bound_run_id = @history_upper_bound_run_id
+		)
+		WHERE run_id = @run_id
+		ORDER BY id ASC
+	`,
+		ch.Named("account_id", accountID.String()),
+		ch.Named("env_id", envID.String()),
+		ch.Named("history_lower_bound", lowerMs),
+		ch.Named("history_upper_bound", upperMs),
+		ch.Named("history_lower_bound_run_id", lowerRunID),
+		ch.Named("history_upper_bound_run_id", upperRunID),
+		ch.Named("run_id", stepRunID),
+	)
+	if err != nil {
+		t.Fatalf("querying insights_steps: %v", err)
+	}
+	type stepRow struct {
+		id      string
+		attempt uint8
+		status  string
+	}
+	var gotSteps []stepRow
+	for rows.Next() {
+		var r stepRow
+		if err := rows.Scan(&r.id, &r.attempt, &r.status); err != nil {
+			t.Fatalf("scanning insights_steps: %v", err)
+		}
+		gotSteps = append(gotSteps, r)
+	}
+	_ = rows.Close()
+	if len(gotSteps) != 2 ||
+		gotSteps[0] != (stepRow{id: "completed-after-retry", attempt: 1, status: "Completed"}) ||
+		gotSteps[1] != (stepRow{id: "retrying-step", attempt: 0, status: "Errored"}) {
+		t.Fatalf("unexpected insights_steps rows: %+v", gotSteps)
+	}
+
+	// 5. Verify events_lookup_mv skips invalid non-ULID internal_id without failing
+	// the batch for valid rows.
+	validULID := ulid.MustNew(ulid.Timestamp(now), nil).String()
+	if err := h.Write.Exec(ctx, `
+		INSERT INTO events (
+			internal_id, account_id, workspace_id, ingest_source, ingest_source_id,
+			received_at, event_id, event_name, event_data, event_user_encrypted,
+			event_v, event_ts, metadata
+		) VALUES
+			($1, $2, $3, '', '', $4, 'evt-valid', 'app/valid', '{}', '', '', $4, '{}'),
+			('not-a-ulid', $2, $3, '', '', $4, 'evt-bad', 'app/bad', '{}', '', '', $4, '{}')
+	`, validULID, accountID, envID, now.UnixMilli()); err != nil {
+		t.Fatalf("inserting mixed ULID/non-ULID events batch: %v", err)
+	}
+	var lookupCount uint64
+	if err := h.Read.QueryRow(ctx, "SELECT count() FROM events_lookup WHERE internal_id = $1", validULID).Scan(&lookupCount); err != nil {
+		t.Fatalf("counting events_lookup: %v", err)
+	}
+	if lookupCount != 1 {
+		t.Fatalf("expected valid ULID in events_lookup, got count=%d", lookupCount)
+	}
 }

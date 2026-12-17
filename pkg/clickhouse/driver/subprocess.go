@@ -75,8 +75,9 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 	}
 
 	var (
-		dataDir  string
-		lockFile *os.File
+		dataDir       string
+		runtimeCfgDir string
+		lockFile      *os.File
 	)
 	if opts.Persist {
 		if opts.StateDir == "" {
@@ -113,39 +114,56 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		}
 	}
 
-	cleanupDir := func() {
-		if !opts.Persist {
+	cleanupDir := func(removeEphemeral bool) {
+		if runtimeCfgDir != "" {
+			_ = os.RemoveAll(runtimeCfgDir)
+		}
+		if !opts.Persist && removeEphemeral {
 			_ = os.RemoveAll(dataDir)
 		}
 		releaseDataDirLock(lockFile)
 		lockFile = nil
 	}
 
+	// Store generated config.xml and users.xml in a fresh 0700 per-start dir
+	// outside dataDir so planted config.d/ or users.d/ directories inside a
+	// persistent repo-local .inngest/clickhouse/ state dir can never be merged
+	// by ClickHouse to override server config or inject users.
+	runtimeCfgDir, err = os.MkdirTemp("", "inngest-clickhouse-cfg-*")
+	if err != nil {
+		cleanupDir(true)
+		return nil, fmt.Errorf("clickhouse: creating runtime config dir: %w", err)
+	}
+	if err := os.Chmod(runtimeCfgDir, 0o700); err != nil {
+		cleanupDir(true)
+		return nil, fmt.Errorf("clickhouse: setting permissions on runtime config dir: %w", err)
+	}
+
 	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs", "access"} {
 		if err := ensureDirNoSymlink(filepath.Join(dataDir, sub), 0o750); err != nil {
-			cleanupDir()
+			cleanupDir(true)
 			return nil, fmt.Errorf("clickhouse: creating subdir %q: %w", sub, err)
 		}
 	}
 
 	adminPass, err := randomHexPassword(24)
 	if err != nil {
-		cleanupDir()
+		cleanupDir(true)
 		return nil, err
 	}
 	rwPass, err := randomHexPassword(24)
 	if err != nil {
-		cleanupDir()
+		cleanupDir(true)
 		return nil, err
 	}
 	roPass, err := randomHexPassword(24)
 	if err != nil {
-		cleanupDir()
+		cleanupDir(true)
 		return nil, err
 	}
 	insightsPass, err := randomHexPassword(24)
 	if err != nil {
-		cleanupDir()
+		cleanupDir(true)
 		return nil, err
 	}
 
@@ -154,12 +172,12 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		Limits:        opts.ResourceLimits,
 	})
 	if err != nil {
-		cleanupDir()
+		cleanupDir(true)
 		return nil, err
 	}
-	usersPath := filepath.Join(dataDir, "users.xml")
-	if err := writeFileNoFollowAtomic(dataDir, "users.xml", []byte(usersXML), 0o600); err != nil {
-		cleanupDir()
+	usersPath := filepath.Join(runtimeCfgDir, "users.xml")
+	if err := writeFileNoFollowAtomic(runtimeCfgDir, "users.xml", []byte(usersXML), 0o600); err != nil {
+		cleanupDir(true)
 		return nil, fmt.Errorf("clickhouse: writing users.xml: %w", err)
 	}
 
@@ -177,14 +195,14 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		if lockFile == nil {
 			lockFile, err = acquireDataDirLock(dataDir)
 			if err != nil {
-				cleanupDir()
+				cleanupDir(true)
 				return nil, err
 			}
 		}
 
 		tcpPort, httpPort, err = allocateFreePorts()
 		if err != nil {
-			cleanupDir()
+			cleanupDir(true)
 			return nil, err
 		}
 
@@ -203,13 +221,13 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			MaxServerMemoryRatio: opts.MaxServerMemoryRatio,
 		})
 		if err != nil {
-			cleanupDir()
+			cleanupDir(true)
 			return nil, err
 		}
 
-		cfgPath := filepath.Join(dataDir, "config.xml")
-		if err := writeFileNoFollowAtomic(dataDir, "config.xml", []byte(cfgXML), 0o600); err != nil {
-			cleanupDir()
+		cfgPath := filepath.Join(runtimeCfgDir, "config.xml")
+		if err := writeFileNoFollowAtomic(runtimeCfgDir, "config.xml", []byte(cfgXML), 0o600); err != nil {
+			cleanupDir(true)
 			return nil, fmt.Errorf("clickhouse: writing config.xml: %w", err)
 		}
 
@@ -226,7 +244,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			break
 		}
 		if !isPortBindError(startErr) || attempt == subprocessMaxPortAttempts-1 {
-			cleanupDir()
+			cleanupDir(true)
 			return nil, startErr
 		}
 	}
@@ -235,8 +253,8 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 	httpAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(httpPort))
 
 	shutdownProc := func() {
-		_ = proc.stop(context.Background())
-		cleanupDir()
+		stopErr := proc.stop(context.Background())
+		cleanupDir(stopErr == nil)
 	}
 
 	// Bootstrap database and SQL-managed users (inngest, inngest_readonly,
@@ -316,13 +334,14 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			FlushInterval:  200 * time.Millisecond,
 			IsLocal:        true,
 		},
-		TCPAddr:  tcpAddr,
-		HTTPAddr: httpAddr,
-		DataDir:  dataDir,
-		aliveFn:  proc.alive,
+		TCPAddr:   tcpAddr,
+		HTTPAddr:  httpAddr,
+		DataDir:   dataDir,
+		ConfigDir: runtimeCfgDir,
+		aliveFn:   proc.alive,
 		closeFn: func(closeCtx context.Context) error {
 			err := proc.stop(closeCtx)
-			cleanupDir()
+			cleanupDir(err == nil)
 			return err
 		},
 	}, nil
@@ -565,7 +584,9 @@ func (p *managedProcess) stop(ctx context.Context) error {
 			forceKillManagedPIDFile(p.pidPath, p.cfgPath)
 			killProcessGroup(p.cmd.Process.Pid)
 			_ = p.cmd.Process.Signal(syscall.SIGKILL)
-			p.waitExitBounded(subprocessKillWaitTimeout)
+			if !p.waitExitBounded(subprocessKillWaitTimeout) {
+				return errors.New("clickhouse: timed out waiting for supervised server process to exit after SIGKILL")
+			}
 			return nil
 		}
 	}
@@ -581,17 +602,21 @@ func (p *managedProcess) stop(ctx context.Context) error {
 	case <-timer.C:
 		killProcessGroup(p.cmd.Process.Pid)
 		_ = p.cmd.Process.Signal(syscall.SIGKILL)
-		p.waitExitBounded(subprocessKillWaitTimeout)
+		if !p.waitExitBounded(subprocessKillWaitTimeout) {
+			return errors.New("clickhouse: timed out waiting for server process to exit after SIGKILL")
+		}
 		return nil
 	}
 }
 
-func (p *managedProcess) waitExitBounded(d time.Duration) {
+func (p *managedProcess) waitExitBounded(d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-p.exitCh:
+		return true
 	case <-t.C:
+		return false
 	}
 }
 

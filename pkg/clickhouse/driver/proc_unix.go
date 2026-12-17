@@ -186,7 +186,7 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		return 1
 
 	case msg := <-parentCtrl:
-		grace = parseSupervisorStopGrace(msg)
+		grace = parseSupervisorStopGrace(msg, cfg.Ephemeral)
 
 	case <-sigCh:
 		grace = subprocessShutdownTimeout
@@ -208,13 +208,16 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		}
 	}
 
+	if cfgDir := filepath.Dir(cfg.ConfigPath); cfgDir != "" && strings.HasPrefix(filepath.Base(cfgDir), "inngest-clickhouse-cfg-") {
+		_ = os.RemoveAll(cfgDir)
+	}
 	if cfg.Ephemeral && cfg.DataDir != "" && strings.HasPrefix(filepath.Base(cfg.DataDir), "inngest-clickhouse-") {
 		_ = os.RemoveAll(cfg.DataDir)
 	}
 	return 0
 }
 
-func parseSupervisorStopGrace(msg string) time.Duration {
+func parseSupervisorStopGrace(msg string, ephemeral bool) time.Duration {
 	if msg == "stop" {
 		return subprocessShutdownTimeout
 	}
@@ -229,6 +232,11 @@ func parseSupervisorStopGrace(msg string) time.Duration {
 			}
 			return d
 		}
+	}
+	// On parent death (stdin EOF -> empty msg), give persistent servers the
+	// full graceful shutdown budget so data flushes cleanly before SIGKILL.
+	if !ephemeral {
+		return subprocessShutdownTimeout
 	}
 	return subprocessCancelledShutdownTimeout
 }
@@ -372,6 +380,13 @@ func releaseDataDirLock(f *os.File) {
 // process owned by this driver's config/pidfile and terminates it cleanly
 // before removing the stale pidfile.
 func reapStalePIDFile(pidPath, cfgPath string) {
+	if fi, err := os.Lstat(pidPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// Unconditionally remove any symlinked pidfile (including dangling
+		// symlinks where ReadFile would fail) so ClickHouse never writes its
+		// PID through a planted symlink.
+		_ = os.Remove(pidPath)
+		return
+	}
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
 		return
