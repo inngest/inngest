@@ -389,3 +389,132 @@ func TestMigrateSharedDatabaseSafetyGuard(t *testing.T) {
 		t.Fatalf("subsequent Migrate after goose_db_version created failed: %v", err)
 	}
 }
+
+func TestBaselineMigrationDeduplicationMetadataPrecisionAndOpenRunsForceMerge(t *testing.T) {
+	requireClickHouse(t)
+
+	ctx := context.Background()
+	h, err := driver.Open(ctx, driver.Options{
+		Mode:    driver.ModeSubprocess,
+		Persist: false,
+	})
+	if err != nil {
+		t.Fatalf("driver.Open: %v", err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+
+	if err := dbch.Migrate(ctx, h, dbch.MigrateOptions{}); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	// 1. Verify open_runs force-merge settings and non_replicated_deduplication_window on tables.
+	var openRunsDDL string
+	if err := h.Read.QueryRow(ctx, "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = 'open_runs'").Scan(&openRunsDDL); err != nil {
+		t.Fatalf("querying open_runs DDL: %v", err)
+	}
+	for _, want := range []string{
+		"non_replicated_deduplication_window = 1000",
+		"min_age_to_force_merge_seconds = 3600",
+		"min_age_to_force_merge_on_partition_only = 0",
+	} {
+		if !strings.Contains(openRunsDDL, want) {
+			t.Errorf("open_runs DDL missing %q:\n%s", want, openRunsDDL)
+		}
+	}
+
+	// 2. Verify identical retried inserts into run_trace_spans deduplicate across
+	// run_trace_spans, runs, and open_runs.
+	accountID := uuid.New()
+	envID := uuid.New()
+	appID := uuid.New()
+	fnID := uuid.New()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(now), nil).String()
+	nowMs := strconv.FormatInt(now.UnixMilli(), 10)
+
+	insertSpan := func() error {
+		return h.Write.Exec(ctx, `
+			INSERT INTO run_trace_spans (
+				account_id, env_id, run_id, run_queued_at, app_id, function_id,
+				trace_id, span_id, parent_span_id, name, start_time, end_time,
+				attributes, input, output, error
+			) VALUES (
+				$1, $2, $3, $4, $5, $6,
+				'trace-dedup-1', 'span-dedup-1', NULL, 'executor.run', $4, $4,
+				map(
+					'_inngest.app.name', 'dedup-app',
+					'_inngest.function.slug', 'dedup-fn',
+					'_inngest.dynamic.status', 'Completed',
+					'_inngest.event.trigger.name', 'app/dedup',
+					'_inngest.scheduled_at', $7,
+					'_inngest.started_at', $7,
+					'_inngest.ended_at', $7
+				),
+				'[]', NULL, NULL
+			)
+		`, accountID, envID, runID, now, appID, fnID, nowMs)
+	}
+	if err := insertSpan(); err != nil {
+		t.Fatalf("first span insert: %v", err)
+	}
+	if err := insertSpan(); err != nil {
+		t.Fatalf("retried span insert: %v", err)
+	}
+
+	var spanCount, runsCount, openRunsCount uint64
+	if err := h.Read.QueryRow(ctx, "SELECT count() FROM run_trace_spans WHERE run_id = $1", runID).Scan(&spanCount); err != nil {
+		t.Fatalf("counting run_trace_spans: %v", err)
+	}
+	if err := h.Read.QueryRow(ctx, "SELECT count() FROM runs WHERE run_id = $1", runID).Scan(&runsCount); err != nil {
+		t.Fatalf("counting runs: %v", err)
+	}
+	if err := h.Read.QueryRow(ctx, "SELECT count() FROM open_runs WHERE run_id = $1", runID).Scan(&openRunsCount); err != nil {
+		t.Fatalf("counting open_runs: %v", err)
+	}
+	if spanCount != 1 || runsCount != 1 || openRunsCount != 1 {
+		t.Fatalf("expected deduplicated counts (1, 1, 1), got spans=%d runs=%d open_runs=%d", spanCount, runsCount, openRunsCount)
+	}
+
+	// 3. Verify metadata preserves microsecond precision so a newer emission
+	// 1 µs later within the same millisecond beats a lexicographically larger older value.
+	// Use PrepareBatch (native protocol, matching the production inserter) so
+	// DateTime64(6) microseconds are transmitted intact.
+	t1 := now.Add(1 * time.Microsecond)
+	t2 := now.Add(2 * time.Microsecond)
+	insertMeta := func(ts time.Time, values string) error {
+		batch, err := h.Write.PrepareBatch(ctx, `
+			INSERT INTO run_metadata (
+				account_id, env_id, app_id, function_id, app_name, function_slug,
+				run_id, run_queued_at, span_id, scope, kind, is_user, values, created_at
+			)
+		`)
+		if err != nil {
+			return err
+		}
+		if err := batch.Append(
+			accountID, envID, appID, fnID, "dedup-app", "dedup-fn",
+			runID, now, "span-meta-1", "run", "status_kind", true, values, ts,
+		); err != nil {
+			return err
+		}
+		return batch.Send()
+	}
+	if err := insertMeta(t1, `{"v":"zzz-old"}`); err != nil {
+		t.Fatalf("inserting older metadata: %v", err)
+	}
+	if err := insertMeta(t2, `{"v":"aaa-new"}`); err != nil {
+		t.Fatalf("inserting newer metadata: %v", err)
+	}
+
+	var winningVal string
+	if err := h.Read.QueryRow(ctx, `
+		SELECT user_metadata['status_kind'].values
+		FROM metadata FINAL
+		WHERE account_id = $1 AND env_id = $2 AND run_id = $3
+	`, accountID, envID, runID).Scan(&winningVal); err != nil {
+		t.Fatalf("querying folded metadata: %v", err)
+	}
+	if winningVal != `{"v":"aaa-new"}` {
+		t.Fatalf("expected newer microsecond metadata to win, got %q", winningVal)
+	}
+}

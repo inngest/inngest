@@ -625,3 +625,285 @@ func TestCmdlineMatchesManagedPaths(t *testing.T) {
 		t.Fatal("unrelated clickhouse installation should not match")
 	}
 }
+
+func TestParseAndMatchProcCmdlineArgv(t *testing.T) {
+	cfg := "/tmp/dir with spaces/config.xml"
+	pid := "/tmp/dir with spaces/clickhouse.pid"
+
+	raw := []byte("/usr/bin/clickhouse\x00server\x00--config-file=" + cfg + "\x00--pidfile=" + pid + "\x00")
+	argv := parseProcCmdline(raw)
+	if !argvMatchesManagedPaths(argv, cfg, pid) {
+		t.Fatalf("expected /proc cmdline argv %q to match", argv)
+	}
+
+	if argvMatchesManagedPaths([]string{"/usr/bin/clickhouse", "server", "--config-file=" + cfg + "2"}, cfg, pid) {
+		t.Fatal("prefix suffix should not match argv")
+	}
+	if argvMatchesManagedPaths([]string{"/usr/bin/clickhouse"}, cfg, pid) {
+		t.Fatal("single-element argv should not match")
+	}
+	if got := parseProcCmdline(nil); got != nil {
+		t.Fatalf("expected nil for empty cmdline, got %v", got)
+	}
+}
+
+func TestSupervisorSIGTERMStopsChildAndRemovesEphemeralDir(t *testing.T) {
+	ephemeralDir, err := os.MkdirTemp("", "inngest-clickhouse-sigterm-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(ephemeralDir) })
+
+	cfgPath := filepath.Join(ephemeralDir, "config.xml")
+	pidPath := filepath.Join(ephemeralDir, "clickhouse.pid")
+
+	fakeBin := filepath.Join(t.TempDir(), "fake-clickhouse")
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"$arg\" in\n" +
+		"    --pidfile=*) echo \"$$\" > \"${arg#--pidfile=}\" ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"trap 'exit 0' TERM\n" +
+		"while :; do sleep 1; done\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake clickhouse: %v", err)
+	}
+
+	lockFile, err := acquireDataDirLock(ephemeralDir)
+	if err != nil {
+		t.Fatalf("acquireDataDirLock: %v", err)
+	}
+
+	supCmd, err := testSupervisorCommand(SupervisorConfig{
+		BinPath:    fakeBin,
+		ConfigPath: cfgPath,
+		PIDPath:    pidPath,
+		DataDir:    ephemeralDir,
+		Ephemeral:  true,
+		LockFD:     3,
+	})
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("testSupervisorCommand: %v", err)
+	}
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = pipeW.Close() }()
+
+	configureSubprocessPlatform(supCmd)
+	supCmd.Stdin = pipeR
+	supCmd.ExtraFiles = []*os.File{lockFile}
+	if err := supCmd.Start(); err != nil {
+		_ = pipeR.Close()
+		releaseDataDirLock(lockFile)
+		t.Fatalf("supCmd.Start: %v", err)
+	}
+	_ = pipeR.Close()
+	_ = lockFile.Close()
+
+	supDone := make(chan error, 1)
+	go func() { supDone <- supCmd.Wait() }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-supCmd.Process.Pid, syscall.SIGKILL)
+	})
+
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidPath); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("timed out waiting for child pidfile")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+
+	// Send SIGTERM directly to the supervisor (simulating pkill/killall inngest).
+	if err := supCmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signaling supervisor SIGTERM: %v", err)
+	}
+
+	select {
+	case err := <-supDone:
+		if err != nil {
+			t.Fatalf("supervisor exited with error on SIGTERM: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervisor did not exit after SIGTERM")
+	}
+
+	if err := syscall.Kill(childPID, 0); err == nil {
+		t.Fatalf("child pid %d survived supervisor SIGTERM", childPID)
+	}
+	if _, err := os.Stat(ephemeralDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral dir %q to be removed, stat err=%v", ephemeralDir, err)
+	}
+}
+
+func TestSupervisorLockFDCloseOnExecAllowsReapAfterSIGKILL(t *testing.T) {
+	dataDir := t.TempDir()
+	cfgPath := filepath.Join(dataDir, "config.xml")
+	pidPath := filepath.Join(dataDir, "clickhouse.pid")
+
+	fakeBin := filepath.Join(t.TempDir(), "fake-clickhouse")
+	// Ignore SIGTERM briefly or stay alive until explicitly reaped so we verify
+	// that SIGKILLing the supervisor releases .lock even while the child lives.
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"$arg\" in\n" +
+		"    --pidfile=*) echo \"$$\" > \"${arg#--pidfile=}\" ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"sleep 60 &\n" +
+		"wait\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake clickhouse: %v", err)
+	}
+
+	lockFile, err := acquireDataDirLock(dataDir)
+	if err != nil {
+		t.Fatalf("acquireDataDirLock: %v", err)
+	}
+
+	supCmd, err := testSupervisorCommand(SupervisorConfig{
+		BinPath:    fakeBin,
+		ConfigPath: cfgPath,
+		PIDPath:    pidPath,
+		DataDir:    dataDir,
+		Ephemeral:  false,
+		LockFD:     3,
+	})
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("testSupervisorCommand: %v", err)
+	}
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		releaseDataDirLock(lockFile)
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = pipeW.Close() }()
+
+	configureSubprocessPlatform(supCmd)
+	supCmd.Stdin = pipeR
+	supCmd.ExtraFiles = []*os.File{lockFile}
+	if err := supCmd.Start(); err != nil {
+		_ = pipeR.Close()
+		releaseDataDirLock(lockFile)
+		t.Fatalf("supCmd.Start: %v", err)
+	}
+	_ = pipeR.Close()
+	_ = lockFile.Close()
+
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidPath); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = supCmd.Process.Kill()
+		_ = supCmd.Wait()
+		t.Fatal("timed out waiting for child pidfile")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+
+	// Hard-kill the supervisor (simulating OOM kill). Because LockFD is marked
+	// close-on-exec, the child never inherited .lock, so .lock must be released
+	// immediately and the next startup can acquire it and reap the child.
+	if err := supCmd.Process.Kill(); err != nil {
+		t.Fatalf("killing supervisor: %v", err)
+	}
+	_ = supCmd.Wait()
+
+	newLock, err := acquireDataDirLock(dataDir)
+	if err != nil {
+		t.Fatalf("acquireDataDirLock after supervisor SIGKILL failed (child leaked flock FD): %v", err)
+	}
+	defer releaseDataDirLock(newLock)
+
+	reapStalePIDFile(pidPath, cfgPath)
+	if err := syscall.Kill(childPID, 0); err == nil {
+		t.Fatalf("expected orphaned child pid %d to be reaped after supervisor SIGKILL", childPID)
+	}
+}
+
+func TestWriteFileNoFollowAtomicAndEnsureDirNoSymlink(t *testing.T) {
+	base := t.TempDir()
+	victim := filepath.Join(base, "victim.txt")
+	if err := os.WriteFile(victim, []byte("original-secret"), 0o600); err != nil {
+		t.Fatalf("writing victim: %v", err)
+	}
+
+	// 1. Symlinked dataDir must be rejected.
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	linkDir := filepath.Join(base, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("Symlink dir: %v", err)
+	}
+	if err := ensureDirNoSymlink(linkDir, 0o750); err == nil {
+		t.Fatal("expected ensureDirNoSymlink to reject symlinked directory")
+	}
+
+	// 2. Symlinked users.xml / config.xml must be rejected without modifying victim.
+	dataDir := filepath.Join(base, "clickhouse")
+	if err := ensureDirNoSymlink(dataDir, 0o750); err != nil {
+		t.Fatalf("ensureDirNoSymlink real dir: %v", err)
+	}
+	for _, name := range []string{"users.xml", "config.xml"} {
+		if err := os.Symlink(victim, filepath.Join(dataDir, name)); err != nil {
+			t.Fatalf("Symlink %s: %v", name, err)
+		}
+		if err := writeFileNoFollowAtomic(dataDir, name, []byte("<injected/>"), 0o600); err == nil {
+			t.Fatalf("expected writeFileNoFollowAtomic to reject symlinked %s", name)
+		}
+	}
+	gotVictim, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("reading victim: %v", err)
+	}
+	if string(gotVictim) != "original-secret" {
+		t.Fatalf("victim file was overwritten through symlink: got %q", string(gotVictim))
+	}
+
+	// 3. Symlinked .lock must be rejected by acquireDataDirLock (O_NOFOLLOW).
+	if err := os.Symlink(victim, filepath.Join(dataDir, ".lock")); err != nil {
+		t.Fatalf("Symlink .lock: %v", err)
+	}
+	if lf, err := acquireDataDirLock(dataDir); err == nil {
+		releaseDataDirLock(lf)
+		t.Fatal("expected acquireDataDirLock to reject symlinked .lock")
+	}
+
+	// 4. Normal atomic write succeeds and sets permissions.
+	if err := writeFileNoFollowAtomic(dataDir, "ok.xml", []byte("<ok/>"), 0o600); err != nil {
+		t.Fatalf("writeFileNoFollowAtomic normal file: %v", err)
+	}
+	gotOK, err := os.ReadFile(filepath.Join(dataDir, "ok.xml"))
+	if err != nil || string(gotOK) != "<ok/>" {
+		t.Fatalf("reading ok.xml: %q, %v", string(gotOK), err)
+	}
+}

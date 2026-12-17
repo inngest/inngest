@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS run_trace_spans (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(run_queued_at)
-ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, span_id);
+ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, span_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON run_trace_spans TO inngest;
 GRANT SELECT ON run_trace_spans TO inngest_readonly;
@@ -77,7 +78,8 @@ CREATE TABLE IF NOT EXISTS runs (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(queued_at)
-ORDER BY (toYearWeek(queued_at), account_id, env_id, run_id);
+ORDER BY (toYearWeek(queued_at), account_id, env_id, run_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON runs TO inngest;
 GRANT SELECT ON runs TO inngest_readonly;
@@ -118,8 +120,11 @@ WHERE run_trace_spans.name = 'executor.run';
 -- (MATERIALIZED from ended_at IS NOT NULL) so ReplacingMergeTree(version,
 -- is_ended) automatically hides finished runs under FINAL without duplicating
 -- runs. Conditional TTL drops collapsed finished tombstones automatically
--- after a 1-day grace period so normal background merges collapse
--- queued/started + ended parts before TTL deletes them.
+-- after a 1-day grace period; min_age_to_force_merge_seconds = 3600 (with
+-- min_age_to_force_merge_on_partition_only = 0 so ongoing writes to the active
+-- weekly partition don't starve merges) forces older queued/started parts and
+-- finished tombstone parts to collapse long before the 1-day TTL can drop a
+-- lone tombstone part and resurrect an earlier queued row.
 CREATE TABLE IF NOT EXISTS open_runs (
   account_id UUID,
   env_id UUID,
@@ -151,7 +156,11 @@ CREATE TABLE IF NOT EXISTS open_runs (
 ENGINE = ReplacingMergeTree(version, is_ended)
 PARTITION BY toYearWeek(queued_at)
 ORDER BY (toYearWeek(queued_at), account_id, env_id, queued_at, run_id)
-TTL coalesce(ended_at, toDateTime64('2099-01-01 00:00:00', 3)) + INTERVAL 1 DAY DELETE WHERE ended_at IS NOT NULL;
+TTL coalesce(ended_at, toDateTime64('2099-01-01 00:00:00', 3)) + INTERVAL 1 DAY DELETE WHERE ended_at IS NOT NULL
+SETTINGS
+  non_replicated_deduplication_window = 1000,
+  min_age_to_force_merge_seconds = 3600,
+  min_age_to_force_merge_on_partition_only = 0;
 
 GRANT SELECT, INSERT, ALTER DELETE, OPTIMIZE ON open_runs TO inngest;
 GRANT SELECT ON open_runs TO inngest_readonly;
@@ -240,7 +249,8 @@ CREATE TABLE IF NOT EXISTS run_step_attempts (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(run_queued_at)
-ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, id, `index`, attempt);
+ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, id, `index`, attempt)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON run_step_attempts TO inngest;
 GRANT SELECT ON run_step_attempts TO inngest_readonly;
@@ -310,7 +320,8 @@ CREATE TABLE IF NOT EXISTS run_extended_trace_spans (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(run_queued_at)
-ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, step_id, step_index, step_attempt, trace_id, span_id);
+ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, step_id, step_index, step_attempt, trace_id, span_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON run_extended_trace_spans TO inngest;
 GRANT SELECT ON run_extended_trace_spans TO inngest_readonly;
@@ -360,7 +371,8 @@ CREATE TABLE IF NOT EXISTS event_runs_lookup (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(event_ts)
-ORDER BY (toYearWeek(event_ts), account_id, env_id, internal_id, run_id);
+ORDER BY (toYearWeek(event_ts), account_id, env_id, internal_id, run_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON event_runs_lookup TO inngest;
 GRANT SELECT ON event_runs_lookup TO inngest_readonly;
@@ -412,7 +424,8 @@ CREATE TABLE IF NOT EXISTS run_metadata (
 )
 ENGINE = MergeTree
 PARTITION BY toYearWeek(run_queued_at)
-ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, span_id, created_at);
+ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, span_id, created_at)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON run_metadata TO inngest;
 GRANT SELECT ON run_metadata TO inngest_readonly;
@@ -433,11 +446,11 @@ CREATE TABLE IF NOT EXISTS metadata (
   step_index UInt16,
   step_attempt UInt8,
   span_id String,
-  updated_at SimpleAggregateFunction(max, DateTime64(3)),
+  updated_at SimpleAggregateFunction(max, DateTime64(6)),
   level SimpleAggregateFunction(max, LowCardinality(String)),
   step_type SimpleAggregateFunction(max, LowCardinality(String)),
-  internal_metadata SimpleAggregateFunction(maxMap, Map(String, Tuple(updated_at DateTime64(3), values String))),
-  user_metadata SimpleAggregateFunction(maxMap, Map(String, Tuple(updated_at DateTime64(3), values String))),
+  internal_metadata SimpleAggregateFunction(maxMap, Map(String, Tuple(updated_at DateTime64(6), values String))),
+  user_metadata SimpleAggregateFunction(maxMap, Map(String, Tuple(updated_at DateTime64(6), values String))),
   INDEX idx_run_queued_at_minmax run_queued_at TYPE minmax GRANULARITY 1,
   INDEX idx_updated_at_minmax updated_at TYPE minmax GRANULARITY 1,
   INDEX idx_function_id function_id TYPE bloom_filter(0.01) GRANULARITY 2,
@@ -446,7 +459,8 @@ CREATE TABLE IF NOT EXISTS metadata (
 )
 ENGINE = AggregatingMergeTree
 PARTITION BY toYearWeek(run_queued_at)
-ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, step_id, step_index, step_attempt, span_id);
+ORDER BY (toYearWeek(run_queued_at), account_id, env_id, run_id, step_id, step_index, step_attempt, span_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON metadata TO inngest;
 GRANT SELECT ON metadata TO inngest_readonly;
@@ -465,7 +479,7 @@ SELECT
   toUInt16(greatest(coalesce(step_index, 0), 0)) AS step_index,
   toUInt8(greatest(coalesce(step_attempt, 0), 0)) AS step_attempt,
   if(scope = 'extended_trace', span_id, '') AS span_id,
-  toDateTime64(created_at, 3) AS updated_at,
+  created_at AS updated_at,
   multiIf(
     scope = 'run', 'run',
     scope IN ('step', 'step_attempt'), 'step',
@@ -475,14 +489,14 @@ SELECT
   coalesce(step_type, '') AS step_type,
   if(
     is_user = false,
-    map(kind, (toDateTime64(created_at, 3), values)),
+    map(kind, (created_at, values)),
     map()
-  )::Map(String, Tuple(updated_at DateTime64(3), values String)) AS internal_metadata,
+  )::Map(String, Tuple(updated_at DateTime64(6), values String)) AS internal_metadata,
   if(
     is_user = true,
-    map(kind, (toDateTime64(created_at, 3), values)),
+    map(kind, (created_at, values)),
     map()
-  )::Map(String, Tuple(updated_at DateTime64(3), values String)) AS user_metadata
+  )::Map(String, Tuple(updated_at DateTime64(6), values String)) AS user_metadata
 FROM run_metadata
 WHERE scope IN ('run', 'step', 'step_attempt', 'extended_trace');
 
@@ -675,14 +689,14 @@ SELECT
       (k, v) -> (k, tuple(v.updated_at, JSONExtract(v.values, 'Map(String, Dynamic)'))),
       internal_metadata
     ),
-    'Map(String, Tuple(updated_at DateTime64(3), values Map(String, Dynamic)))'
+    'Map(String, Tuple(updated_at DateTime64(6), values Map(String, Dynamic)))'
   ) AS inngest,
   CAST(
     mapApply(
       (k, v) -> (k, tuple(v.updated_at, JSONExtract(v.values, 'Map(String, Dynamic)'))),
       user_metadata
     ),
-    'Map(String, Tuple(updated_at DateTime64(3), values Map(String, Dynamic)))'
+    'Map(String, Tuple(updated_at DateTime64(6), values Map(String, Dynamic)))'
   ) AS metadata
 FROM metadata FINAL
 WHERE account_id = {account_id:String}
@@ -720,7 +734,8 @@ CREATE TABLE IF NOT EXISTS events (
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYearWeek(fromUnixTimestamp64Milli(received_at))
-ORDER BY (account_id, workspace_id, event_name, internal_id);
+ORDER BY (account_id, workspace_id, event_name, internal_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON events TO inngest;
 GRANT SELECT ON events TO inngest_readonly;
@@ -732,7 +747,8 @@ CREATE TABLE IF NOT EXISTS events_lookup (
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYearWeek(ULIDStringToDateTime(internal_id))
-ORDER BY (internal_id);
+ORDER BY (internal_id)
+SETTINGS non_replicated_deduplication_window = 1000;
 
 GRANT SELECT, INSERT ON events_lookup TO inngest;
 GRANT SELECT ON events_lookup TO inngest_readonly;

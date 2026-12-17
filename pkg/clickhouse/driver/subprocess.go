@@ -83,7 +83,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			return nil, errors.New("clickhouse: StateDir is required when Persist is true")
 		}
 		dataDir = filepath.Join(opts.StateDir, "clickhouse")
-		if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		if err := ensureDirNoSymlink(dataDir, 0o750); err != nil {
 			return nil, fmt.Errorf("clickhouse: creating persistent data dir: %w", err)
 		}
 		lockFile, err = acquireDataDirLock(dataDir)
@@ -122,7 +122,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 	}
 
 	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs", "access"} {
-		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o750); err != nil {
+		if err := ensureDirNoSymlink(filepath.Join(dataDir, sub), 0o750); err != nil {
 			cleanupDir()
 			return nil, fmt.Errorf("clickhouse: creating subdir %q: %w", sub, err)
 		}
@@ -158,7 +158,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		return nil, err
 	}
 	usersPath := filepath.Join(dataDir, "users.xml")
-	if err := os.WriteFile(usersPath, []byte(usersXML), 0o600); err != nil {
+	if err := writeFileNoFollowAtomic(dataDir, "users.xml", []byte(usersXML), 0o600); err != nil {
 		cleanupDir()
 		return nil, fmt.Errorf("clickhouse: writing users.xml: %w", err)
 	}
@@ -208,7 +208,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		}
 
 		cfgPath := filepath.Join(dataDir, "config.xml")
-		if err := os.WriteFile(cfgPath, []byte(cfgXML), 0o600); err != nil {
+		if err := writeFileNoFollowAtomic(dataDir, "config.xml", []byte(cfgXML), 0o600); err != nil {
 			cleanupDir()
 			return nil, fmt.Errorf("clickhouse: writing config.xml: %w", err)
 		}
@@ -595,10 +595,86 @@ func (p *managedProcess) waitExitBounded(d time.Duration) {
 	}
 }
 
+func ensureDirNoSymlink(dir string, perm os.FileMode) error {
+	if fi, err := os.Lstat(dir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlinked directory %q", dir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("path %q exists and is not a directory", dir)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("refusing to use symlinked directory %q", dir)
+	}
+	return nil
+}
+
+// writeFileNoFollowAtomic refuses to write through a symlinked directory or
+// target file, and writes via a unique temp file + rename so an attacker-placed
+// symlink can never be followed even under a concurrent race.
+func writeFileNoFollowAtomic(dir, name string, data []byte, perm os.FileMode) error {
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fmt.Errorf("refusing to write into symlinked or non-directory %q", dir)
+	}
+
+	target := filepath.Join(dir, name)
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", target)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %q", target)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 func writeManagedDirMarker(dataDir string) error {
-	markerPath := filepath.Join(dataDir, managedDirMarker)
-	if err := os.WriteFile(markerPath, []byte("1\n"), 0o600); err != nil {
-		return fmt.Errorf("clickhouse: writing data dir marker %q: %w", markerPath, err)
+	if err := writeFileNoFollowAtomic(dataDir, managedDirMarker, []byte("1\n"), 0o600); err != nil {
+		return fmt.Errorf("clickhouse: writing data dir marker %q: %w", filepath.Join(dataDir, managedDirMarker), err)
 	}
 	return nil
 }

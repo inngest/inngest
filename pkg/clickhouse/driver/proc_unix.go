@@ -3,12 +3,15 @@
 package driver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +120,11 @@ func killProcessGroup(pid int) {
 //   - If ClickHouse exits on its own, returns ClickHouse's exit code directly.
 func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 	if cfg.LockFD > 0 {
+		// Prevent ClickHouse from inheriting the flock FD so that if this
+		// supervisor is SIGKILL'd or OOM-killed, the kernel immediately
+		// releases .lock and the next startup can acquire it and reap the
+		// orphaned ClickHouse PID instead of failing with EWOULDBLOCK.
+		syscall.CloseOnExec(cfg.LockFD)
 		if lf := os.NewFile(uintptr(cfg.LockFD), "data-dir-lock"); lf != nil {
 			defer func() { _ = lf.Close() }()
 		}
@@ -129,20 +137,35 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		return 1
 	}
 
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
 	cmd := exec.Command(cfg.BinPath, "server", "--config-file="+cfg.ConfigPath, "--pidfile="+cfg.PIDPath)
-	configureSubprocessPlatform(cmd)
+	configureSupervisorChildPlatform(cmd)
 	cmd.Env = withEnvOverride(os.Environ(), "CLICKHOUSE_WATCHDOG_ENABLE", "0")
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
+	startErrCh := make(chan error, 1)
+	childDone := make(chan error, 1)
+	go func() {
+		// Pin the OS thread that forks ClickHouse until ClickHouse exits so
+		// Linux Pdeathsig only triggers if this supervisor process actually dies.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		if err := cmd.Start(); err != nil {
+			startErrCh <- err
+			return
+		}
+		startErrCh <- nil
+		childDone <- cmd.Wait()
+	}()
+
+	if err := <-startErrCh; err != nil {
 		fmt.Fprintf(os.Stderr, "clickhouse supervisor: starting server: %v\n", err)
 		return 1
 	}
-
-	childDone := make(chan error, 1)
-	go func() {
-		childDone <- cmd.Wait()
-	}()
 
 	parentCtrl := make(chan string, 1)
 	go func() {
@@ -150,6 +173,7 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		parentCtrl <- strings.TrimSpace(string(data))
 	}()
 
+	var grace time.Duration
 	select {
 	case waitErr := <-childDone:
 		if waitErr == nil {
@@ -162,29 +186,32 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		return 1
 
 	case msg := <-parentCtrl:
-		grace := parseSupervisorStopGrace(msg)
+		grace = parseSupervisorStopGrace(msg)
 
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		timer := time.NewTimer(grace)
+	case <-sigCh:
+		grace = subprocessShutdownTimeout
+	}
+
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	timer := time.NewTimer(grace)
+	select {
+	case <-childDone:
+		timer.Stop()
+	case <-timer.C:
+		killProcessGroup(cmd.Process.Pid)
+		_ = cmd.Process.Signal(syscall.SIGKILL)
+		killTimer := time.NewTimer(subprocessKillWaitTimeout)
 		select {
 		case <-childDone:
-			timer.Stop()
-		case <-timer.C:
-			killProcessGroup(cmd.Process.Pid)
-			_ = cmd.Process.Signal(syscall.SIGKILL)
-			killTimer := time.NewTimer(subprocessKillWaitTimeout)
-			select {
-			case <-childDone:
-				killTimer.Stop()
-			case <-killTimer.C:
-			}
+			killTimer.Stop()
+		case <-killTimer.C:
 		}
-
-		if cfg.Ephemeral && cfg.DataDir != "" && strings.HasPrefix(filepath.Base(cfg.DataDir), "inngest-clickhouse-") {
-			_ = os.RemoveAll(cfg.DataDir)
-		}
-		return 0
 	}
+
+	if cfg.Ephemeral && cfg.DataDir != "" && strings.HasPrefix(filepath.Base(cfg.DataDir), "inngest-clickhouse-") {
+		_ = os.RemoveAll(cfg.DataDir)
+	}
+	return 0
 }
 
 func parseSupervisorStopGrace(msg string) time.Duration {
@@ -319,7 +346,7 @@ func sweepStaleEphemeralDirsIn(tmpDir string, minAge time.Duration) {
 
 func acquireDataDirLock(dataDir string) (*os.File, error) {
 	lockPath := filepath.Join(dataDir, ".lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: opening data dir lock %q: %w", lockPath, err)
 	}
@@ -426,8 +453,18 @@ func terminatePID(pid int, grace time.Duration) {
 // isManagedClickHousePID checks that pid's full command line carries this
 // driver instance's exact --config-file or --pidfile argument so stale PID
 // cleanup can never signal an unrelated process or ClickHouse installation.
+//
+// Prefers /proc/<pid>/cmdline on Linux (works in minimal container images such
+// as debian:stable-slim and Alpine/busybox that lack procps `ps -p`), falling
+// back to `ps -p <pid> -o args=` on systems without procfs (e.g. macOS).
 func isManagedClickHousePID(pid int, cfgPath, pidPath string) bool {
 	if cfgPath == "" && pidPath == "" {
+		return false
+	}
+	if argv, ok := readProcCmdlineArgv(pid); ok {
+		return argvMatchesManagedPaths(argv, cfgPath, pidPath)
+	}
+	if hasProcSelfCmdline() {
 		return false
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
@@ -437,7 +474,33 @@ func isManagedClickHousePID(pid int, cfgPath, pidPath string) bool {
 	return cmdlineMatchesManagedPaths(string(out), cfgPath, pidPath)
 }
 
-func cmdlineMatchesManagedPaths(cmdline, cfgPath, pidPath string) bool {
+func hasProcSelfCmdline() bool {
+	_, err := os.Stat("/proc/self/cmdline")
+	return err == nil
+}
+
+func readProcCmdlineArgv(pid int) ([]string, bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, false
+	}
+	return parseProcCmdline(raw), true
+}
+
+func parseProcCmdline(raw []byte) []string {
+	raw = bytes.TrimRight(raw, "\x00")
+	if len(raw) == 0 {
+		return nil
+	}
+	parts := bytes.Split(raw, []byte{0})
+	argv := make([]string, 0, len(parts))
+	for _, p := range parts {
+		argv = append(argv, string(p))
+	}
+	return argv
+}
+
+func managedPathTokens(cfgPath, pidPath string) []string {
 	var tokens []string
 	addPathTokens := func(flag, p string) {
 		if p == "" {
@@ -454,8 +517,26 @@ func cmdlineMatchesManagedPaths(cmdline, cfgPath, pidPath string) bool {
 	}
 	addPathTokens("--config-file=", cfgPath)
 	addPathTokens("--pidfile=", pidPath)
+	return tokens
+}
 
-	for _, tok := range tokens {
+func argvMatchesManagedPaths(argv []string, cfgPath, pidPath string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	tokens := managedPathTokens(cfgPath, pidPath)
+	for _, arg := range argv[1:] {
+		for _, tok := range tokens {
+			if arg == tok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cmdlineMatchesManagedPaths(cmdline, cfgPath, pidPath string) bool {
+	for _, tok := range managedPathTokens(cfgPath, pidPath) {
 		if cmdlineHasArgToken(cmdline, tok) {
 			return true
 		}

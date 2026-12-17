@@ -296,6 +296,7 @@ func assetNameFor(goos, goarch string) (string, error) {
 var downloadHTTPClient = &http.Client{
 	Timeout: 15 * time.Minute,
 	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
