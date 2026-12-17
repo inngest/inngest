@@ -530,6 +530,130 @@ func TestReplicaRebalanceAZPreference(t *testing.T) {
 	})
 }
 
+func TestReplicaRebalanceAfterEvacuation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		drain bool
+	}{
+		{name: "hard stop"},
+		{name: "shutdown drain", drain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := []cluster.NodeRow{
+				{ID: "n1", BootID: "b1"},
+				{ID: "n2", BootID: "b2"},
+				{ID: "n3", BootID: "b3"},
+				{ID: "n4", BootID: "b4"},
+			}
+			h := newReplicaRebalanceHarness(t, nodes, 3, 12, 0, 12)
+			cfg := cluster.ControllerConfig{
+				NodeDeadAfter:             time.Second,
+				ReplaceAfter:              10 * time.Second,
+				ReplicaRebalanceSettle:    3 * time.Second,
+				ReplicaRebalanceInterval:  time.Second,
+				MaxConcurrentReplicaMoves: 2,
+				DisablePrimaryRebalance:   true,
+			}
+			ctrl := h.newController(cfg)
+			step := func(elapsed time.Duration, skip ...string) {
+				t.Helper()
+				h.clk.Advance(elapsed)
+				h.catchUpNewReplicas()
+				h.reportNodes(skip...)
+				h.stepWithTracking(ctrl)
+			}
+
+			// move the primaries first so a primary election cannot reduce
+			// InSync below RF during the test.
+			transfer := makeConfirmingTransferFunc(h.coord, h.bootByID, nil)
+			for sid, sh := range h.coord.Table().Shards {
+				if sh.Primary == "n4" {
+					require.NoError(t, transfer(h.ctx, "n4", sid, sh.InSync[1], sh.Term))
+				}
+			}
+			step(time.Second)
+			if tc.drain {
+				_, err := h.coord.Propose(h.ctx, cluster.Command{
+					Type:        cluster.CmdSetNodeDegraded,
+					NodeID:      "n4",
+					Drain:       new(true),
+					DrainBootID: "b4",
+				})
+				require.NoError(t, err)
+			}
+			step(cfg.NodeDeadAfter+time.Second, "n4")
+			require.Empty(t, h.movesStarted)
+			step(cfg.ReplaceAfter, "n4")
+
+			// delay one run replica so n4 still holds it when KV finishes.
+			// the second move slot leaves room for a voluntary move.
+			var stalled replicaMoveRecord
+			for _, move := range h.movesStarted {
+				if move.kind == cluster.ShardKindRun {
+					stalled = move
+					break
+				}
+			}
+			require.NotEmpty(t, stalled.to)
+			delete(h.addedNodes, stalled.shardID)
+			for range 3 {
+				step(time.Second, "n4")
+			}
+			counts := func(kind cluster.ShardKind) map[string]int {
+				return replicaCountsByKind(h.coord.Table(), kind)
+			}
+			require.Equal(t, 1, counts(cluster.ShardKindRun)["n4"])
+			require.Equal(t, map[string]int{"n1": 12, "n2": 12, "n3": 12, "n4": 0}, counts(cluster.ShardKindKV))
+
+			h.joinNode(cluster.NodeRow{ID: "n5", BootID: "b5"})
+			step(time.Second, "n4")
+			step(cfg.ReplicaRebalanceSettle-time.Second, "n4")
+			require.Zero(t, counts(cluster.ShardKindKV)["n5"])
+			step(time.Second, "n4")
+			require.Equal(t, 1, counts(cluster.ShardKindKV)["n5"])
+			require.Zero(t, counts(cluster.ShardKindRun)["n5"])
+
+			h.addedNodes[stalled.shardID] = stalled.to
+			for range 40 {
+				step(time.Second, "n4")
+			}
+			balanced := map[string]int{"n1": 9, "n2": 9, "n3": 9, "n4": 0, "n5": 9}
+			require.Equal(t, balanced, counts(cluster.ShardKindRun))
+			require.Equal(t, balanced, counts(cluster.ShardKindKV))
+
+			_, err := h.coord.Propose(h.ctx, cluster.Command{
+				Type: cluster.CmdRegisterNode,
+				Node: cluster.NodeRow{ID: "n4", BootID: "b4-new"},
+			})
+			require.NoError(t, err)
+			h.bootByID["n4"] = "b4-new"
+			before := len(h.movesStarted)
+			step(time.Second)
+			step(cfg.ReplicaRebalanceSettle - time.Second)
+			require.Len(t, h.movesStarted, before)
+			step(time.Second)
+			require.Equal(t, 1, counts(cluster.ShardKindRun)["n4"])
+			require.Equal(t, 1, counts(cluster.ShardKindKV)["n4"])
+			for range 40 {
+				step(time.Second)
+			}
+			tbl := h.coord.Table()
+			for _, sh := range tbl.Shards {
+				require.Len(t, sh.Replicas, tbl.RF)
+				require.ElementsMatch(t, sh.Replicas, sh.InSync)
+			}
+			for _, kind := range []cluster.ShardKind{cluster.ShardKindRun, cluster.ShardKindKV} {
+				finalCounts := counts(kind)
+				require.Len(t, finalCounts, 5)
+				for _, count := range finalCounts {
+					require.GreaterOrEqual(t, count, 7)
+					require.LessOrEqual(t, count, 8)
+				}
+			}
+		})
+	}
+}
+
 func TestReplicaRebalanceSafetyGates(t *testing.T) {
 	t.Run("DisableReplicaRebalance suppresses all voluntary moves", func(t *testing.T) {
 		nodes := []cluster.NodeRow{
@@ -627,6 +751,36 @@ func TestReplicaRebalanceSafetyGates(t *testing.T) {
 		h.reportNodes()
 		h.stepWithTracking(ctrl)
 		require.Len(t, h.movesStarted, 1, "first move must start once ReplicaRebalanceSettle elapses")
+	})
+
+	t.Run("a dead node with no replicas blocks settling until ReplaceAfter", func(t *testing.T) {
+		h := newReplicaRebalanceHarness(t, []cluster.NodeRow{
+			{ID: "n1", BootID: "b1"},
+			{ID: "n2", BootID: "b2"},
+			{ID: "n3", BootID: "b3"},
+		}, 3, 12, 0, 0)
+		h.joinNode(cluster.NodeRow{ID: "n4", BootID: "b4"})
+		h.joinNode(cluster.NodeRow{ID: "n5", BootID: "b5"})
+		cfg := cluster.ControllerConfig{
+			ReplaceAfter:            10 * time.Second,
+			ReplicaRebalanceSettle:  3 * time.Second,
+			DisablePrimaryRebalance: true,
+		}
+		ctrl := h.newController(cfg)
+		step := func(elapsed time.Duration) {
+			t.Helper()
+			h.clk.Advance(elapsed)
+			h.reportNodes("n4")
+			h.stepWithTracking(ctrl)
+		}
+		step(time.Second)
+		step(cfg.ReplaceAfter - time.Second)
+		step(time.Second)
+		step(cfg.ReplicaRebalanceSettle - time.Second)
+		require.Empty(t, h.movesStarted)
+		step(time.Second)
+		require.Len(t, h.movesStarted, 1)
+		require.Equal(t, "n5", h.movesStarted[0].to)
 	})
 
 	t.Run("under-replicated shard blocks only its own ShardKind", func(t *testing.T) {

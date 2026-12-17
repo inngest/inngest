@@ -3484,7 +3484,18 @@ func (c *Controller) rebalanceReplicas(
 			if n.Removed || !n.ShardKinds.Accepts(kind) {
 				continue
 			}
-			if n.Drain || n.Degraded || !c.isNodeLive(t, reports, id, nowMono) || !c.reportBootMatches(t, reports, id) {
+			live := c.isNodeLive(t, reports, id, nowMono)
+			if !live && rawCounts[id] == 0 {
+				// a dead node stays in the routing table after its last replica
+				// of this kind leaves.  counting it resets the settle timer on every step.
+				c.mu.Lock()
+				expired := c.deadLongEnoughToReplaceLocked(id, nowMono)
+				c.mu.Unlock()
+				if expired {
+					continue
+				}
+			}
+			if !live || n.Drain || n.Degraded || !c.reportBootMatches(t, reports, id) {
 				poolHealthy = false
 				break
 			}
@@ -4378,6 +4389,11 @@ func isOperatorDrain(node NodeRow) bool {
 	return node.Drain && node.DrainBootID == ""
 }
 
+func (c *Controller) deadLongEnoughToReplaceLocked(nodeID string, nowMono time.Duration) bool {
+	since, dead := c.nodeDeadSince[nodeID]
+	return dead && nowMono-since >= c.cfg.ReplaceAfter
+}
+
 func (c *Controller) replicasNeedingReplacement(t *Table, shard ShardRow, nowMono time.Duration) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -4392,7 +4408,7 @@ func (c *Controller) replicasNeedingReplacement(t *Table, shard ShardRow, nowMon
 			out = append(out, id)
 			continue
 		}
-		if since, dead := c.nodeDeadSince[id]; dead && nowMono-since >= c.cfg.ReplaceAfter {
+		if c.deadLongEnoughToReplaceLocked(id, nowMono) {
 			out = append(out, id)
 		}
 	}
