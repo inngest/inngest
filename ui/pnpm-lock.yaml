@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  h3@2.0.1-rc.20>srvx: 0.11.22
   elliptic@<6.6.0: '>=6.6.1'
   vite@>=4.4.0 <4.4.12: '>=4.4.12'
   vite@>=4.0.0 <=4.5.1: '>=4.5.2'
@@ -24729,7 +24730,7 @@ snapshots:
   h3@2.0.1-rc.20(crossws@0.4.6(srvx@0.11.13)):
     dependencies:
       rou3: 0.8.1
-      srvx: 0.11.13
+      srvx: 0.11.22
     optionalDependencies:
       crossws: 0.4.6(srvx@0.11.13)
 

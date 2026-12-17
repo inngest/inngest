@@ -326,6 +326,12 @@ func login(t *testing.T, url string) {
 	t.Helper()
 	t.Setenv("INNGEST_API_HOST", url)
 	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	saveLogin(t, url)
+}
+
+// saveLogin saves a login for the API at url in the current config directory.
+func saveLogin(t *testing.T, url string) {
+	t.Helper()
 	store, err := cliauth.NewStore()
 	require.NoError(t, err)
 	expiry := time.Now().Add(time.Hour)
@@ -340,6 +346,68 @@ func login(t *testing.T, url string) {
 		TokenType:    "Bearer",
 		Expiry:       expiry,
 	}, true))
+}
+
+// TestNewClientLogsIn checks that deploy continues after its own login, and
+// that a failed login still ends with the line the docs point to.
+func TestNewClientLogsIn(t *testing.T) {
+	const url = "https://api.example.com"
+	loggedOut := func(t *testing.T) {
+		t.Setenv("INNGEST_API_HOST", url)
+		t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	}
+
+	t.Run("without a login function", func(t *testing.T) {
+		loggedOut(t)
+		_, err := newClient(context.Background(), nil)
+		require.EqualError(t, err, "authentication required; log in with `inngest login`")
+	})
+
+	t.Run("login fails", func(t *testing.T) {
+		loggedOut(t)
+		_, err := newClient(context.Background(), func(context.Context) error {
+			return fmt.Errorf("complete device login: access_denied")
+		})
+		require.EqualError(t, err, "complete device login: access_denied\nauthentication required; log in with `inngest login`")
+	})
+
+	t.Run("login succeeds", func(t *testing.T) {
+		loggedOut(t)
+		calls := 0
+		c, err := newClient(context.Background(), func(context.Context) error {
+			calls++
+			saveLogin(t, url)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+		token, err := c.token(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "access-token", token)
+	})
+
+	t.Run("login changes during the deploy", func(t *testing.T) {
+		login(t, url)
+		c, err := newClient(context.Background(), nil)
+		require.NoError(t, err)
+		store, err := cliauth.NewStore()
+		require.NoError(t, err)
+		metadata, credential, err := store.Load()
+		require.NoError(t, err)
+		metadata.SessionID = "other-session"
+		require.NoError(t, store.Save(*metadata, *credential, true))
+		_, err = c.token(context.Background())
+		require.ErrorContains(t, err, "the Inngest login changed while deploying")
+	})
+
+	t.Run("already logged in", func(t *testing.T) {
+		login(t, url)
+		_, err := newClient(context.Background(), func(context.Context) error {
+			t.Fatal("login must not run when there is a login")
+			return nil
+		})
+		require.NoError(t, err)
+	})
 }
 
 func TestDeployWithoutAppsFile(t *testing.T) {

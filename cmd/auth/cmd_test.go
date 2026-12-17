@@ -18,7 +18,14 @@ import (
 	cliauth "github.com/inngest/inngest/cmd/internal/auth"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+	"github.com/zalando/go-keyring"
 )
+
+// logins check the OS credential store first; keep tests off the real one
+func TestMain(m *testing.M) {
+	keyring.MockInit()
+	os.Exit(m.Run())
+}
 
 func TestLoginIgnoresCredentialsForAnotherHost(t *testing.T) {
 	dir := t.TempDir()
@@ -215,6 +222,147 @@ func TestDeviceLoginAndLogout(t *testing.T) {
 	require.True(t, revoked.Load())
 	_, err = manager.Store().Metadata()
 	require.ErrorIs(t, err, cliauth.ErrNotLoggedIn)
+}
+
+// TestComputeLogin checks that a login from `inngest deploy` asks for the same
+// scopes as `inngest login`, and tells the approval page it is for Compute in
+// both the browser URL and the printed link.
+func TestComputeLogin(t *testing.T) {
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth/device/code":
+			require.Equal(t, strings.Join(cliauth.DefaultScopes(), " "), r.PostForm.Get("scope"))
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"device_code": "device-secret", "user_code": "ABCD-EFGH",
+				"verification_uri":          "https://app.example.com/oauth/device",
+				"verification_uri_complete": "https://app.example.com/oauth/device?request=inngest_bh_1&user_code=ABCD-EFGH",
+				"expires_in":                30, "interval": 1,
+			}))
+		case "/oauth/token":
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "access-secret", "refresh_token": "refresh-secret",
+				"token_type": "Bearer", "expires_in": 3600,
+				"resource": server.URL + "/v2", "scope": "images:read:* images:write:*",
+				"session_id": "session-id", "account_id": "account-id",
+				"account_name": "Acme", "resource_boundary_mode": "single_env",
+				"workspace_id": "prod-id", "workspace_name": "Production",
+				"session_expires_at": time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			}))
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	var opened string
+	openBrowser = func(url string) error { opened = url; return nil }
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// the same options as ComputeLogin, but with file storage: test machines
+	// may have no OS credential store.
+	manager, err := cliauth.NewManager()
+	require.NoError(t, err)
+	_, err = deviceLogin(ctx, manager, server.URL, loginOptions{out: &output, intent: "compute", insecureStorage: true})
+	require.NoError(t, err)
+
+	require.Equal(t, "https://app.example.com/oauth/device?intent=compute&request=inngest_bh_1&user_code=ABCD-EFGH", opened)
+	require.Contains(t, output.String(), "Authorize at https://app.example.com/oauth/device?intent=compute with code ABCD-EFGH.")
+	require.NotContains(t, output.String(), "inngest_bh_1", "the printed link must not carry the browser handle")
+	metadata, err := manager.Store().Metadata()
+	require.NoError(t, err)
+	require.Equal(t, "session-id", metadata.SessionID)
+}
+
+// TestComputeLoginReportsStartFailure checks that `inngest deploy` says why
+// its login could not start, after telling the user it is logging in.
+func TestComputeLoginReportsStartFailure(t *testing.T) {
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/oauth/device/code", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"access_denied"}`))
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	openBrowser = func(string) error {
+		t.Fatal("no browser opens when the login cannot start")
+		return nil
+	}
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	err := ComputeLogin(context.Background(), &output)
+	require.ErrorContains(t, err, "start device login")
+	require.Equal(t, "Log in to deploy to Inngest Compute.\n", output.String())
+}
+
+// a missing credential store fails before the user is asked to approve
+func TestComputeLoginChecksCredentialStoreFirst(t *testing.T) {
+	keyring.MockInitWithError(errors.New("no credential store"))
+	t.Cleanup(keyring.MockInit)
+	t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no device login starts without a credential store: %s", r.URL.Path)
+	}))
+	defer server.Close()
+	t.Setenv("INNGEST_API_HOST", server.URL)
+	openBrowser = func(string) error {
+		t.Fatal("no browser opens without a credential store")
+		return nil
+	}
+	t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+	var output bytes.Buffer
+	err := ComputeLogin(context.Background(), &output)
+	require.EqualError(t, err, "store OAuth credential in the OS credential store: no credential store; on a trusted machine, run `inngest login --insecure-storage`, then deploy again")
+	require.NotContains(t, output.String(), "Authorize at")
+}
+
+// TestDeviceLoginNotApproved checks the errors people see when they cancel in
+// the browser or never approve.
+func TestDeviceLoginNotApproved(t *testing.T) {
+	for _, tc := range []struct {
+		name, tokenError string
+		expiresIn        int
+		want             string
+	}{
+		{"cancelled", "access_denied", 30, "login was cancelled in the browser"},
+		{"expired by the server", "expired_token", 30, "login code expired before it was approved in the browser"},
+		{"expired while waiting", "authorization_pending", 1, "login code expired before it was approved in the browser"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("INNGEST_CONFIG_DIR", t.TempDir())
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/oauth/device/code" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"device_code": "d", "user_code": "ABCD-EFGH",
+						"verification_uri": "https://app.example.com/oauth/device",
+						"expires_in":       tc.expiresIn, "interval": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": tc.tokenError})
+			}))
+			defer server.Close()
+			t.Setenv("INNGEST_API_HOST", server.URL)
+			command := &cli.Command{Name: "inngest", Writer: &bytes.Buffer{}, Commands: []*cli.Command{LoginCommand()}}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := command.Run(ctx, []string{"inngest", "login", "--no-browser"})
+			require.EqualError(t, err, tc.want)
+		})
+	}
 }
 
 func TestLogoutWaitsForRefresh(t *testing.T) {
