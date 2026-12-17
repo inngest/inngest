@@ -15,11 +15,11 @@ import (
 // during a rolling deploy.
 var (
 	oldRelease = ProtocolRange{
-		Min: ProtocolVersion,
+		Min: 1,
 		Max: ProtocolVersion,
 	}
 	newRelease = ProtocolRange{
-		Min: ProtocolVersion,
+		Min: 1,
 		Max: FutureVersion,
 	}
 )
@@ -114,6 +114,9 @@ func TestTableSetProtocol(t *testing.T) {
 		Protocols: oldRelease,
 	}))
 	require.Equal(t, 1, tbl.ActiveProtocol())
+	if tbl.ActiveProtocol() < ProtocolVersion {
+		require.NoError(t, tbl.Apply(SetProtocol{Version: ProtocolVersion}))
+	}
 
 	// the old node blocks the raise.
 	requireRejected(t, tbl, SetProtocol{Version: FutureVersion})
@@ -129,7 +132,7 @@ func TestTableSetProtocol(t *testing.T) {
 		Old: "old",
 		New: "new",
 	}))
-	_, ok = PlanProtocol(tbl, ProtocolVersion)
+	_, ok = PlanProtocol(tbl, tbl.ActiveProtocol())
 	require.False(t, ok, "the limit stops the raise")
 	cmd, ok := PlanProtocol(tbl, FutureVersion)
 	require.True(t, ok)
@@ -163,11 +166,11 @@ func TestCheckSend(t *testing.T) {
 	require.NoError(t, checkSend(FutureMessage{}, newRelease, newRelease))
 	require.ErrorIs(t, checkSend(FutureMessage{}, newRelease, oldRelease), errPeerProtocol)
 	require.ErrorIs(t, checkSend(FutureMessage{}, oldRelease, newRelease), errPeerProtocol)
-	only2 := ProtocolRange{
-		Min: 2,
-		Max: 2,
+	onlyFuture := ProtocolRange{
+		Min: FutureVersion,
+		Max: FutureVersion,
 	}
-	require.ErrorIs(t, checkSend(Hello{}, oldRelease, only2), errPeerProtocol, "no version in common")
+	require.ErrorIs(t, checkSend(Hello{}, oldRelease, onlyFuture), errPeerProtocol, "no version in common")
 }
 
 // TestNodeDialChecksProtocol opens streams from a node of the next release
