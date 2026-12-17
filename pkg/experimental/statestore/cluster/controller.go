@@ -360,7 +360,7 @@ type Controller struct {
 	deathTrackingLeader        deathTrackingLeader
 	nodeDeadSince              map[string]nodeDeathTimer
 	shardHealthySince          map[uint32]termTimer
-	replicaRebalanceTerm       uint64
+	replicaRebalanceLeader     deathTrackingLeader
 	replicaBalance             replicaBalanceState
 	activeReplicaMoves         map[uint32]replicaMovePlan
 	abortedReplicaMoveCooldown map[shardNodeKey]time.Duration
@@ -757,8 +757,11 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		return err
 	}
 
-	nowMono := c.cfg.Clock.MonoNow()
+	stepStart := c.cfg.Clock.MonoNow()
 	leaderTerm, fenced, t, snap := c.leaderSnapshot()
+	// Capture nowMono after leaderSnapshot so a slow snapshot wait does not
+	// backdate settle, death, or grace observations relative to the snapshot.
+	nowMono := c.cfg.Clock.MonoNow()
 	if !snap.IsLeader {
 		c.clearRebalanceHealth()
 		c.recordStepOutcome(ctx, "not_leader", nil)
@@ -860,7 +863,6 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	}
 
 	const stepSyncRPCBudget = 2 * time.Second
-	stepStart := nowMono
 	syncBudgetExceeded := func() bool {
 		return c.cfg.Clock.MonoNow()-stepStart >= stepSyncRPCBudget
 	}
@@ -1441,7 +1443,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		t,
 		reports,
 		nowMono,
-		leaderTerm,
+		leader,
 		expired,
 		proposeCmd,
 		syncBudgetExceeded,
@@ -2868,6 +2870,7 @@ func (c *Controller) clearRebalanceHealthMode(preserveAdminMoves bool, leaderTer
 	if !preserveAdminMoves {
 		clear(c.nodeDeadSince)
 		clear(c.activeReplicaMoves)
+		c.replicaRebalanceLeader = deathTrackingLeader{}
 	} else {
 		for sid, plan := range c.activeReplicaMoves {
 			if !plan.admin || (leaderTerm != 0 && plan.registeredTerm != leaderTerm) {
@@ -3135,7 +3138,7 @@ func (c *Controller) rebalanceReplicas(
 	t *Table,
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
-	leaderTerm uint64,
+	leader deathTrackingLeader,
 	expired expiredNodeBoots,
 	proposeCmd func(Command) (*Table, error),
 	syncBudgetExceeded func() bool,
@@ -3146,6 +3149,7 @@ func (c *Controller) rebalanceReplicas(
 	if c.cfg.DisableReplicaRebalance || t == nil || len(t.Shards) == 0 || t.RF <= 0 {
 		return t, nil
 	}
+	leaderTerm := leader.term
 	if graceUntil, isLeader := c.coordGraceState(); !isLeader {
 		c.clearRebalanceHealth()
 		return t, nil
@@ -3153,17 +3157,14 @@ func (c *Controller) rebalanceReplicas(
 		c.clearRebalanceHealthDuringGrace(leaderTerm)
 		return t, nil
 	}
-	if syncBudgetExceeded() {
-		return t, nil
-	}
 
 	c.mu.Lock()
-	if c.replicaRebalanceTerm != leaderTerm {
-		prevTerm := c.replicaRebalanceTerm
-		c.replicaRebalanceTerm = leaderTerm
-		if prevTerm != 0 {
+	if c.replicaRebalanceLeader != leader {
+		prevLeader := c.replicaRebalanceLeader
+		c.replicaRebalanceLeader = leader
+		if prevLeader != (deathTrackingLeader{}) {
 			for sid, plan := range c.activeReplicaMoves {
-				if !plan.admin || plan.registeredTerm != leaderTerm {
+				if !plan.admin || (leaderTerm != 0 && plan.registeredTerm != leaderTerm) {
 					delete(c.activeReplicaMoves, sid)
 				}
 			}
@@ -3175,6 +3176,10 @@ func (c *Controller) rebalanceReplicas(
 		clear(c.hasStartedReplicaMove)
 	}
 	c.mu.Unlock()
+
+	if syncBudgetExceeded() {
+		return t, nil
+	}
 
 	byKind := make(map[ShardKind][]uint32, 4)
 	for _, sid := range sortedShardIDs(t) {
@@ -4353,9 +4358,6 @@ func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportS
 		clear(c.nodeDeadSince)
 		c.deathTrackingLeader = leader
 	}
-	// the step can wait for a new leader snapshot.  that wait predates
-	// the first observation of the silent node in the new term.
-	observedAt := c.cfg.Clock.MonoNow()
 	var expired expiredNodeBoots
 	for id, node := range t.Nodes {
 		if node.Removed || c.isNodeLive(t, reports, id, nowMono) {
@@ -4367,7 +4369,7 @@ func (c *Controller) updateDeadTracking(t *Table, reports map[string]NodeReportS
 		// it still ends the previous period of silence.
 		report, reported := reports[id]
 		if !exists || timer.bootID != node.BootID || (reported && report.ReceivedMono >= timer.since) {
-			timer = nodeDeathTimer{bootID: node.BootID, since: observedAt}
+			timer = nodeDeathTimer{bootID: node.BootID, since: nowMono}
 			c.nodeDeadSince[id] = timer
 			// the RPC budget can end the step before rebalanceReplicas
 			// sees the outage.  the next move needs a full settle window.

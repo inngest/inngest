@@ -254,3 +254,82 @@ func TestReplicaRebalanceDeathTimerConformance(t *testing.T) {
 		})
 	}
 }
+
+func newReproH6Harness(t *testing.T, unfenced bool) (*replicaRebalanceHarness, *deathTimerCoordinator, *cluster.Controller) {
+	t.Helper()
+	h := newReplicaRebalanceHarness(t, []cluster.NodeRow{
+		{ID: "n1", BootID: "b1"},
+		{ID: "n2", BootID: "b2"},
+		{ID: "n3", BootID: "b3"},
+	}, 3, 12, 0, 0)
+	h.joinNode(cluster.NodeRow{ID: "n4", BootID: "b4"})
+	coord := &deathTimerCoordinator{MemCoordinator: h.coord, term: 1}
+	var coordinator cluster.Coordinator = coord
+	if unfenced {
+		coordinator = h.coord
+	}
+	ctrl := cluster.NewController(coordinator, cluster.ControllerConfig{
+		Clock:                   h.clk,
+		DisablePrimaryRebalance: true,
+		PrimaryShrinkFunc: func(context.Context, string, uint32, string, uint64, uint64) error {
+			return nil
+		},
+	})
+	return h, coord, ctrl
+}
+
+func TestReproH6Backdate(t *testing.T) {
+	for _, delay := range []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			h, coord, ctrl := newReproH6Harness(t, false)
+			coord.beforeSnapshot = func() {
+				h.clk.Advance(delay)
+				h.reportNodes()
+			}
+			h.stepWithTracking(ctrl)
+			seen := h.clk.MonoNow()
+			for len(h.movesStarted) == 0 && h.clk.MonoNow()-seen < time.Minute {
+				h.clk.Advance(time.Second)
+				h.reportNodes()
+				h.stepWithTracking(ctrl)
+			}
+			require.NotEmpty(t, h.movesStarted)
+			waited := h.clk.MonoNow() - seen
+			t.Logf("first move %s after the pool was first seen healthy", waited)
+			require.GreaterOrEqual(t, waited, cluster.DefaultReplicaRebalanceSettle)
+		})
+	}
+}
+
+func TestReproH6Turnover(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		newTerm  bool
+		unfenced bool
+	}{
+		{name: "control_new_term", newTerm: true},
+		{name: "same_term"},
+		{name: "unfenced_zero_term", unfenced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, coord, ctrl := newReproH6Harness(t, tc.unfenced)
+			h.reportNodes()
+			h.stepWithTracking(ctrl)
+			h.clk.Advance(time.Second)
+			h.reportNodes()
+			h.stepWithTracking(ctrl)
+			require.Empty(t, h.movesStarted)
+			coord.SetLeader(false)
+			if tc.newTerm {
+				coord.term++
+			}
+			coord.SetLeader(true)
+			grace := h.coord.LeaderGraceUntil() - h.clk.MonoNow()
+			h.clk.Advance(max(grace, cluster.DefaultReplicaRebalanceSettle) + time.Second)
+			h.reportNodes()
+			h.stepWithTracking(ctrl)
+			t.Logf("grace %s, moves on the first step of the new leadership %d", grace, len(h.movesStarted))
+			require.Empty(t, h.movesStarted)
+		})
+	}
+}
