@@ -262,10 +262,9 @@ func TestDiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 
 	// 1. Fill SimFS past 90% used (~92%) and let SimClock advance hit diskProbeLoop.
 	setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*92)/100)
-	clk.Advance(probeInterval)
-	require.Eventually(t, func() bool {
+	requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 		return node.WALCoordinator().DiskFull()
-	}, 2*time.Second, 2*time.Millisecond, "diskProbeLoop must latch diskFull=true after SimClock advances by DiskProbeInterval")
+	}, "diskProbeLoop must latch diskFull=true after SimClock advances by DiskProbeInterval")
 
 	// Shared WAL must NOT be halted.
 	require.False(t, node.WALCoordinator().WAL().Halted(), "disk admission must NOT halt shared WAL")
@@ -395,21 +394,18 @@ func TestDiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 
 	// 3. 90% / 85% hysteresis: free disk to 87% used -> STILL rejected!
 	setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*87)/100)
-	clk.Advance(probeInterval)
-	// Wait one report/probe cycle to ensure probe actually ran.
-	require.Eventually(t, func() bool {
+	requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 		free, total, _ := node.WALCoordinator().DiskSpaceSnapshot()
 		return total == uint64(walCapBytes) && free >= uint64((walCapBytes*12)/100)
-	}, 2*time.Second, 2*time.Millisecond)
+	})
 	require.True(t, node.WALCoordinator().DiskFull(), "87% used must stay diskFull (hysteresis band 85..90%)")
 	checkAllFourRejected("hysteresis87", 20)
 
 	// Free disk to <= 84% used (75%) -> probe clears diskFull -> all 4 engines succeed again!
 	setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*75)/100)
-	clk.Advance(probeInterval)
-	require.Eventually(t, func() bool {
+	requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 		return !node.WALCoordinator().DiskFull()
-	}, 2*time.Second, 2*time.Millisecond, "diskProbeLoop must clear diskFull below 85% used")
+	}, "diskProbeLoop must clear diskFull below 85% used")
 
 	recovRunID := ulid.MustNew(uint64(clk.NowMS())+100, nil)
 	_, err = client.CreateRecord(ctx, record.CreateRecordReq{
@@ -693,10 +689,9 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 
 		// Trip diskFull (>90%) and advance past short TTLs (500ms >= 100ms).
 		setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*93)/100)
-		clk.Advance(probeInterval)
-		require.Eventually(t, func() bool {
+		requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 			return node.WALCoordinator().DiskFull()
-		}, 2*time.Second, 2*time.Millisecond)
+		})
 
 		// 1. Growth writes on ALL 4 engines MUST reject with OverloadDiskFull.
 		newRunID := ulid.MustNew(uint64(clk.NowMS())+1, nil)
@@ -832,10 +827,9 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 
 		// DataDir hits 93% used (7% free) while WAL still has 90% free!
 		dataFreeBytes.Store((dataCapBytes * 7) / 100)
-		clk.Advance(probeInterval)
-		require.Eventually(t, func() bool {
+		requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 			return node.WALCoordinator().DiskFull()
-		}, 2*time.Second, 2*time.Millisecond, "DataDir > 90%% used must trip DiskFull even when WAL is 90%% free")
+		}, "DataDir > 90%% used must trip DiskFull even when WAL is 90%% free")
 
 		// Verify DiskSpaceSnapshot reports the constrained DataDir volume.
 		snapFree, snapTotal, snapFull := node.WALCoordinator().DiskSpaceSnapshot()
@@ -859,21 +853,39 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 
 		// Hysteresis: DataDir drops to 87% used (13% free) -> MUST stay diskFull!
 		dataFreeBytes.Store((dataCapBytes * 13) / 100)
-		clk.Advance(probeInterval)
-		require.Eventually(t, func() bool {
+		requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 			free, total, _ := node.WALCoordinator().DiskSpaceSnapshot()
 			return total == dataCapBytes && free == (dataCapBytes*13)/100
-		}, 2*time.Second, 2*time.Millisecond)
+		})
 		require.True(t, node.WALCoordinator().DiskFull())
 
 		// Recovery: DataDir drops to 70% used (30% free) -> DiskFull clears and writes succeed!
 		dataFreeBytes.Store((dataCapBytes * 30) / 100)
-		clk.Advance(probeInterval)
-		require.Eventually(t, func() bool {
+		requireAfterDiskProbe(t, clk, probeInterval, func() bool {
 			return !node.WALCoordinator().DiskFull()
-		}, 2*time.Second, 2*time.Millisecond, "DataDir < 85%% used must clear DiskFull")
+		}, "DataDir < 85%% used must clear DiskFull")
 
 		_, _, err = node.IdemStore(idemSID).Claim(ctx, "acct-d", "k1", rid1, time.Hour)
 		require.NoError(t, err)
 	})
+}
+
+// requireAfterDiskProbe advances the clock until cond is true.  the probe loop
+// starts its timer in its own goroutine, so a timer that starts after an
+// advance needs another advance before it can fire.
+func requireAfterDiskProbe(t *testing.T, clk *sim.SimClock, interval time.Duration, cond func() bool, msg ...any) {
+	t.Helper()
+	const (
+		advances = 20
+		wait     = 100 * time.Millisecond
+	)
+	for range advances {
+		clk.Advance(interval)
+		for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+			if cond() {
+				return
+			}
+		}
+	}
+	require.Fail(t, "the disk probe did not reach the expected state", msg...)
 }

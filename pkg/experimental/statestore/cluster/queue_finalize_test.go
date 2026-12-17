@@ -1326,6 +1326,18 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 			ClientID:   "oracle-pre-fo",
 		})
 		r := runsByGID[it.GroupID]
+		if it.Flags&stqueue.ItemFlagFinalize != 0 {
+			// an acked Start makes F ready at once, so this loop can claim F.
+			// put F back so that it is live across the failover.  drainBatch
+			// counts only the F jobs that it acks itself.
+			require.NoError(t, c.QueueRequeue(ctx, stqueue.RequeueReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				NewAtMS:    fc.clk.NowMS() + 200,
+				ClientID:   "oracle-pre-fo",
+			}))
+			continue
+		}
 		r.startConfirmed = true
 		confirmedAcrossFailover++
 		// Leave leases confirmed and requeue back after failover? Better: ack immediately
@@ -1338,6 +1350,9 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 				ClientID:   "oracle-pre-fo",
 			}, string(it.ItemID))
 			r.normalAcked++
+			// this ack enqueues no follow-up step, so the run has no more
+			// normal jobs.  drainBatch waits for stepsTotal acks after Start.
+			r.stepsTotal = 0
 		} else {
 			require.NoError(t, c.QueueRequeue(ctx, stqueue.RequeueReq{
 				ItemIDHash: it.ItemIDHash,

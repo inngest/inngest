@@ -107,6 +107,12 @@ func waitForTableCondition(t *testing.T, tbl *Table, timeout time.Duration, pred
 	t.Fatalf("timed out after %v waiting for table condition", timeout)
 }
 
+func checkpointTestCache(t *testing.T) *pebble.Cache {
+	cache := pebble.NewCache(4 << 20)
+	t.Cleanup(cache.Unref)
+	return cache
+}
+
 func TestCheckpoint_PartialApplyDefersCapture(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC))
@@ -120,7 +126,7 @@ func TestCheckpoint_PartialApplyDefersCapture(t *testing.T) {
 	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/partial-apply-ckpt",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         checkpointTestCache(t),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -318,7 +324,7 @@ func TestCheckpoint_LifecycleQuiesceApplyRetryNoDeadlock(t *testing.T) {
 			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/lifecycle-quiesce-" + op,
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         checkpointTestCache(t),
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -489,7 +495,7 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/" + name,
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         checkpointTestCache(t),
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -636,7 +642,7 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/" + name,
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         checkpointTestCache(t),
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -763,7 +769,7 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/" + name,
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         checkpointTestCache(t),
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -1054,7 +1060,7 @@ func TestTruncate_RefusesDroppingPartiallyAppliedRecord(t *testing.T) {
 	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/truncate-partial-apply",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         checkpointTestCache(t),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1408,7 +1414,7 @@ func TestClose_RacesWithSpillAndCheckpointAndMaintainCold(t *testing.T) {
 		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/close-race-ckpt",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         checkpointTestCache(t),
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -1506,7 +1512,7 @@ func TestClose_RacesWithSpillAndCheckpointAndMaintainCold(t *testing.T) {
 		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/close-race-maint",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         checkpointTestCache(t),
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)

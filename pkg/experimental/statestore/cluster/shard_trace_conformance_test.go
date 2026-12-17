@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1317,16 +1318,29 @@ func (c *shardTraceColdIdx) armFlushPause() (started <-chan struct{}, release fu
 	}
 }
 
-func (c *shardTraceColdIdx) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
+func (c *shardTraceColdIdx) itemReadErr(itemKeys ...stqueue.ItemKey) error {
 	c.mu.Lock()
-	err := c.getItemErr
-	errHash := c.getItemErrHash
-	hasHash := c.hasGetItemErrHash
-	c.mu.Unlock()
-	if err != nil && (!hasHash || itemKey == errHash) {
+	defer c.mu.Unlock()
+	if c.getItemErr != nil && (!c.hasGetItemErrHash || slices.Contains(itemKeys, c.getItemErrHash)) {
+		return c.getItemErr
+	}
+	return nil
+}
+
+func (c *shardTraceColdIdx) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
+	if err := c.itemReadErr(itemKey); err != nil {
 		return queueengine.ColdIndexEntry{}, false, err
 	}
 	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
+}
+
+// GetItemsBatch is the index read that apply makes.  an error that is only on
+// GetItem never reaches apply.
+func (c *shardTraceColdIdx) GetItemsBatch(itemKeys []stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) ([]queueengine.ColdItemLookupResult, error) {
+	if err := c.itemReadErr(itemKeys...); err != nil {
+		return nil, err
+	}
+	return c.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
 }
 
 type shardTraceColdStore struct {
@@ -2804,7 +2818,7 @@ func recordShardCommitKVFollowerRealBudget(t *testing.T, kind kvBackendKind, see
 	traceRec := newKVTraceSinkRecorder()
 
 	const payloadSize = 3072
-	const tightOverlay = 19000
+	const overlaySlots = 4
 
 	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
 		c.NodeID = "n2"
@@ -2812,12 +2826,17 @@ func recordShardCommitKVFollowerRealBudget(t *testing.T, kind kvBackendKind, see
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
-		c.OverlayBytes = tightOverlay
 	})
 	defer func() {
 		_ = sh.Close()
 		_ = coord.Close()
 	}()
+	// take the cost from the table so that exactly overlaySlots records fit
+	// and the next record is over the budget.
+	probe := makeKVReplicatedRecord(kvTestShard, 2, 1, 0, kvConformKey(t, 1), kvConformValBytes(1, payloadSize), 0)
+	recordCost, err := sh.Table().ReplicatedBatchOverlayCost([][]byte{probe.Payload})
+	require.NoError(t, err)
+	sh.SetMaxOverlayBytes(overlaySlots * recordCost)
 	sh.UnfenceFollower(1)
 
 	follower := NewFollower(kvTestShard, sh, clk)

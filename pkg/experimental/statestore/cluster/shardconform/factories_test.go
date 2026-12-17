@@ -2125,13 +2125,14 @@ type faultColdIndex struct {
 	midErr    error
 	midAfter  int
 	midRem    int
-	midPassed int
+	midPassed map[stqueue.ItemKey]struct{}
 	midHits   int
 
 	appliedGetSuccesses atomic.Int64
 
-	// getItemHook runs at the start of every GetItem.  the queue applier
-	// calls GetItem while it applies an enqueue on a shard with cold items.
+	// getItemHook runs at the start of every GetItem and GetItemsBatch.  the
+	// queue applier calls GetItemsBatch while it applies an enqueue on a shard
+	// with cold items.
 	getItemHook atomic.Pointer[func()]
 }
 
@@ -2151,7 +2152,7 @@ func (f *faultColdIndex) clearAll() {
 	f.midErr = nil
 	f.midAfter = 0
 	f.midRem = 0
-	f.midPassed = 0
+	f.midPassed = nil
 	f.midMu.Unlock()
 }
 
@@ -2160,7 +2161,7 @@ func (f *faultColdIndex) armMidBatch(err error, failAfter, count int) {
 	f.midErr = err
 	f.midAfter = failAfter
 	f.midRem = count
-	f.midPassed = 0
+	f.midPassed = make(map[stqueue.ItemKey]struct{})
 	f.midHits = 0
 	f.midMu.Unlock()
 }
@@ -2171,26 +2172,51 @@ func (f *faultColdIndex) midBatchHits() int {
 	return f.midHits
 }
 
-func (f *faultColdIndex) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
+// beforeItemRead runs the hook and returns the armed fault for one index read.
+// apply reads the keys of several records in one call.  if that call fails, it
+// reads the keys of each record again, so the mid-batch fault must let the same
+// first keys pass each time.
+func (f *faultColdIndex) beforeItemRead(itemKeys ...stqueue.ItemKey) error {
 	if fn := f.getItemHook.Load(); fn != nil {
 		(*fn)()
 	}
+	if err := f.nextMidBatchFault(itemKeys); err != nil {
+		return err
+	}
+	return f.getItemFault.next()
+}
+
+func (f *faultColdIndex) nextMidBatchFault(itemKeys []stqueue.ItemKey) error {
 	f.midMu.Lock()
-	if f.midErr != nil && f.midRem != 0 {
-		if f.midPassed >= f.midAfter {
-			err := f.midErr
+	defer f.midMu.Unlock()
+	if f.midErr == nil || f.midRem == 0 {
+		return nil
+	}
+	for _, key := range itemKeys {
+		if _, ok := f.midPassed[key]; ok {
+			continue
+		}
+		if len(f.midPassed) >= f.midAfter {
 			f.midHits++
 			if f.midRem > 0 {
 				f.midRem--
 			}
-			f.midMu.Unlock()
-			return queueengine.ColdIndexEntry{}, false, err
+			return f.midErr
 		}
-		f.midPassed++
+		f.midPassed[key] = struct{}{}
 	}
-	f.midMu.Unlock()
+	return nil
+}
 
-	if err := f.getItemFault.next(); err != nil {
+func (f *faultColdIndex) GetItemsBatch(itemKeys []stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) ([]queueengine.ColdItemLookupResult, error) {
+	if err := f.beforeItemRead(itemKeys...); err != nil {
+		return nil, err
+	}
+	return f.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
+	if err := f.beforeItemRead(itemKey); err != nil {
 		return queueengine.ColdIndexEntry{}, false, err
 	}
 	ent, ok, err := f.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
@@ -2557,7 +2583,7 @@ func (h *queueHarness) PrepareForReadFault(ctx context.Context, key, val string)
 
 func (h *queueHarness) PrepareForApplyFault(ctx context.Context) (func(context.Context) (uint64, error), error) {
 	// Seed and spill a far-future cold item so MutateItemByID apply resolves it
-	// via ColdIndex.GetItem during background/foreground apply.
+	// via ColdIndex.GetItemsBatch during background/foreground apply.
 	const coldSeedKey = "apply-cold-seed"
 	if err := h.PrepareForReadFault(ctx, coldSeedKey, "cold-payload"); err != nil {
 		return nil, err
@@ -2600,7 +2626,7 @@ func (h *queueHarness) PrepareForApplyFault(ctx context.Context) (func(context.C
 
 func (h *queueHarness) PrepareMidBatchApply(ctx context.Context) (MidBatchSpec, error) {
 	// Seed and spill a far-future cold item so coldItemCount > 0 and every
-	// OpEnqueue consults ColdIndex.GetItem during apply prefetch.
+	// OpEnqueue consults ColdIndex.GetItemsBatch during apply prefetch.
 	const coldSeedKey = "midbatch-cold-seed"
 	if err := h.PrepareForReadFault(ctx, coldSeedKey, "cold-payload"); err != nil {
 		return MidBatchSpec{}, err
@@ -2614,7 +2640,7 @@ func (h *queueHarness) PrepareMidBatchApply(ctx context.Context) (MidBatchSpec, 
 	recs := make([]wal.Record, 0, 3)
 	effects := make([]MidBatchEffect, 0, 3)
 
-	// Build 3 OpEnqueue records: record 1 passes ColdIndex.GetItem, record 2 hits
+	// Build 3 OpEnqueue records: record 1 passes ColdIndex.GetItemsBatch, record 2 hits
 	// the injected mid-batch transient fault, and record 3 stays staged behind 2.
 	for i := 1; i <= 3; i++ {
 		k := fmt.Sprintf("midbatch-q-%d", i)
@@ -2648,7 +2674,7 @@ func (h *queueHarness) InjectFault(path FaultPath, class FaultClass, count int) 
 	err := faultErrorForClass(EngineQueue, class)
 	switch path {
 	case PathApply:
-		// Apply looks up ColdIndex.GetItem when checking cold duplicates/items
+		// Apply calls ColdIndex.GetItemsBatch when checking cold duplicates/items
 		// during Enqueue/Cancel apply, and also checks ColdIndex.BackgroundError
 		// for fatal errors.
 		h.coldIdx.getItemFault.arm(err, count)

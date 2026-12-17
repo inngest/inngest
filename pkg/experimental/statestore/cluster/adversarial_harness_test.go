@@ -1421,6 +1421,8 @@ var queueAdvReadWaitsAt = map[string]string{
 		"and PeekPointer takes the same stripe lock",
 	"enqueue/shard.stage.after_wal": "Enqueue calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
+	"claim/shard.op.before_pin": "ClaimBatch calls log.Stage with the stripe locked, " +
+		"and PeekPointer takes the same stripe lock",
 	"claim/shard.stage.before_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
 		"and PeekPointer takes the same stripe lock",
 	"claim/shard.stage.after_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
