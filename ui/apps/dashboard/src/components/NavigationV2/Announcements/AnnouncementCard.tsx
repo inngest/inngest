@@ -37,18 +37,11 @@ export default function AnnouncementCard({
   /** Background (peeking) cards drop their interactive controls — they're occluded. */
   isFront?: boolean;
 }) {
-  const { title, body, imageUrl, imageUrlDark, cta, secondaryCta } =
-    announcement;
+  const { title, body, imageUrl, imageUrlDark, cta } = announcement;
   const imageBackground =
     imageUrl || imageUrlDark ? 'bg-canvasBase' : 'bg-canvasMuted';
-  const cardLink = isFront && !secondaryCta && cta && isSafeCTAURL(cta.href);
-  const links =
-    isFront && secondaryCta
-      ? [cta, secondaryCta].filter(
-          (action): action is AnnouncementCTA =>
-            !!action && isSafeCTAURL(action.href),
-        )
-      : [];
+  const hasInlineLinks = typeof body !== 'string';
+  const cardLink = isFront && !hasInlineLinks && cta && isSafeCTAURL(cta.href);
 
   const content = (
     <div className={`flex ${CARD_CONTENT_HEIGHT_CLASS} flex-col`}>
@@ -77,35 +70,47 @@ export default function AnnouncementCard({
 
       <div className="px-2">
         <p
-          className={`mt-3 truncate ${
-            secondaryCta ? 'text-sm font-medium' : 'text-base'
-          }`}
+          className={
+            hasInlineLinks
+              ? 'mt-2 line-clamp-2 text-balance text-sm font-medium leading-[18px]'
+              : 'mt-3 truncate text-base'
+          }
         >
           {title}
         </p>
         <p
-          className={`text-muted mt-0.5 text-[13px] ${
-            secondaryCta ? 'truncate' : 'line-clamp-2'
+          className={`text-muted ${
+            hasInlineLinks
+              ? 'mt-1 text-xs leading-4'
+              : 'mt-0.5 line-clamp-2 text-[13px]'
           }`}
         >
-          {body}
+          {hasInlineLinks
+            ? body.map((part, index) => {
+                if (typeof part === 'string') return part;
+                if (!isFront || !isSafeCTAURL(part.href)) return part.label;
+
+                // A stretched inline link makes the card clickable without nesting links.
+                const external = isExternal(part);
+                return (
+                  <a
+                    key={index}
+                    href={part.href}
+                    target={external ? '_blank' : undefined}
+                    rel={external ? 'noopener noreferrer' : undefined}
+                    className={`text-link whitespace-nowrap underline underline-offset-2 ${
+                      part.coversCard
+                        ? 'after:absolute after:inset-0 focus-visible:after:outline focus-visible:after:-outline-offset-2'
+                        : 'relative z-10'
+                    }`}
+                    onClick={() => onCtaClick?.(part)}
+                  >
+                    {part.label}
+                  </a>
+                );
+              })
+            : body}
         </p>
-        {links.length > 0 && (
-          <div className="mt-1 flex gap-3">
-            {links.map((action) => (
-              <a
-                key={action.label}
-                href={action.href}
-                target={isExternal(action) ? '_blank' : undefined}
-                rel={isExternal(action) ? 'noopener noreferrer' : undefined}
-                className="text-link inline-flex min-h-6 items-center whitespace-nowrap text-xs underline underline-offset-2"
-                onClick={() => onCtaClick?.(action)}
-              >
-                {action.label}
-              </a>
-            ))}
-          </div>
-        )}
       </div>
     </div>
   );
@@ -134,7 +139,7 @@ export default function AnnouncementCard({
               kind="secondary"
               appearance="ghost"
               size="small"
-              className="bg-canvasSubtle absolute right-1 top-1 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/announcement:opacity-100"
+              className="bg-canvasSubtle absolute right-1 top-1 z-10 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/announcement:opacity-100"
               onClick={onDismiss}
             />
           </TooltipTrigger>

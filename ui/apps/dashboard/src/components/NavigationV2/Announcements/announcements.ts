@@ -14,19 +14,19 @@
 
 export type AnnouncementCTA = { label: string; href: string };
 
+type InlineAnnouncementLink = AnnouncementCTA & { coversCard?: boolean };
+
 export type Announcement = {
   /** Stable, unique id. Used as the dismissal key — never reuse or rename. */
   id: string;
   title: string;
-  body: string;
+  body: string | readonly (string | InlineAnnouncementLink)[];
   /** Optional illustration/screenshot rendered in a fixed-height slot. */
   imageUrl?: string;
   /** Optional dark-mode variant of `imageUrl`. Falls back to `imageUrl` when omitted. */
   imageUrlDark?: string;
-  /** Optional call-to-action. A single CTA makes the whole card clickable. */
+  /** Optional whole-card link for announcements with a plain-text body. */
   cta?: AnnouncementCTA;
-  /** Render both CTAs as links with visible labels. */
-  secondaryCta?: AnnouncementCTA;
   /** ISO date; the card is shown on or after this instant. Omit = always started. */
   startDate?: string;
   /** ISO date; the card is hidden after this instant. Omit = never expires. */
@@ -54,12 +54,17 @@ const tutorialUrl = import.meta.env.VITE_CREATE_AGENT_TUTORIAL_URL?.trim();
 if (tutorialUrl?.startsWith('https://www.inngest.com/')) {
   announcements.unshift({
     id: 'create-agent-early-access-2026-12',
-    title: 'create.agent early access',
-    body: 'Build durable AI agents.',
-    cta: { label: 'Watch the tutorial', href: tutorialUrl },
-    secondaryCta: {
-      label: 'Read the docs',
-      href: 'https://www.inngest.com/docs/labs/agents',
-    },
+    title: 'create.agent is in early access',
+    body: [
+      'To get started, ',
+      { label: 'watch the tutorial', href: tutorialUrl },
+      ' or ',
+      {
+        label: 'read the docs',
+        href: 'https://www.inngest.com/docs/labs/agents',
+        coversCard: true,
+      },
+      '.',
+    ],
   });
 }

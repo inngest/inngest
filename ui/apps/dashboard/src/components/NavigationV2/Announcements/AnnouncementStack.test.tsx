@@ -64,11 +64,12 @@ it('tracks both links, a single view per session, and dismissal', () => {
   );
 
   for (const [label, href] of [
-    ['Watch the tutorial', tutorialUrl],
-    ['Read the docs', docsUrl],
+    ['watch the tutorial', tutorialUrl],
+    ['read the docs', docsUrl],
   ]) {
     const link = screen.getByRole('link', { name: label });
     expect(link.getAttribute('href')).toBe(href);
+    expect(link.getAttribute('target')).toBe('_blank');
     fireEvent.click(link);
     expect(send).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -99,7 +100,7 @@ it('tracks both links, a single view per session, and dismissal', () => {
 it('records the view when analytics initializes after the card renders', () => {
   vi.stubGlobal('inngest', undefined);
   renderStack();
-  expect(screen.getByText('create.agent early access')).toBeDefined();
+  expect(screen.getByText('create.agent is in early access')).toBeDefined();
   expect(send).not.toHaveBeenCalled();
 
   vi.stubGlobal('inngest', { send });
@@ -114,6 +115,6 @@ it.each([
   mockViewport(short);
   renderStack(collapsed);
 
-  expect(screen.queryByText('create.agent early access')).toBeNull();
+  expect(screen.queryByText('create.agent is in early access')).toBeNull();
   expect(send).not.toHaveBeenCalled();
 });
