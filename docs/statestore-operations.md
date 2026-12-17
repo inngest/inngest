@@ -11,9 +11,10 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (193 Metrics)](#4-complete-metrics-reference-193-metrics)
+4. [Complete Metrics Reference (204 Metrics)](#4-complete-metrics-reference-204-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
+   - [6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes](#66-16h-soak-findings-operational-gotchas-backpressure--recent-fixes)
 7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
 8. [Diagnostic Quick-Reference Cheat Sheet](#8-diagnostic-quick-reference-cheat-sheet)
 
@@ -41,7 +42,7 @@ The State Store separates **control-plane metadata** from **data-plane replicati
 
 ### Non-Negotiable Production Rules
 
-1. **Isolate KV pools from Run/Idem pools** (`--shard-kinds=kv` vs `--shard-kinds=run,idem`). Sharing a node-wide WAL with multi-MiB KV writes degrades `IdemClaim` / `Run` write `P99` latency by >1,000× under heavy large-value traffic.
+1. **Isolate KV pools from Run/Idem and Queue pools** (`--shard-kinds=kv` vs `--shard-kinds=run,idem` / `queue`). Sharing a node-wide WAL with multi-MiB KV writes degrades `IdemClaim` / `Run` write `P99` latency by >1,000× under heavy large-value traffic, and Pebble compaction across colocated KV/Idem/Queue-index DBs competes heavily for CPU (~21%) and heap headroom.
 2. **Keep the production default of `--wal-delay=1ms`.** Primaries group concurrent writes before syncing the WAL.  Followers flush replicated batches immediately.  Setting `0s` forces immediate batch syncs and can saturate NVMe under load.  Both settings keep WAL sync enabled.
 3. **One process per NVMe drive on multi-NVMe hosts.** Each process uses one shared WAL; on `i8g.16xlarge` (4× 3.75 TB NVMe), run 4 processes with distinct `--data-dir`, `--bind-addr`, `--raft-addr`, and `--http-addr` to scale throughput ~3.8–3.9×.
 
@@ -161,7 +162,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (193 Metrics)
+## 4. Complete Metrics Reference (204 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -171,7 +172,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
   - Unit `ms` → `_milliseconds` (even when the OTel name ends in `_ms`, e.g., `inngest_statestore_lease_min_remaining_ms_milliseconds`, `inngest_statestore_kv_persist_latency_ms_milliseconds`, `inngest_statestore_raftcoord_raft_last_contact_milliseconds`).
   - Unit `us` → `_microseconds` (e.g., `inngest_statestore_op_duration_microseconds_{bucket,sum,count}`, `inngest_statestore_kv_persist_latency_us_microseconds`).
   - Counters end in `_total`; histograms emit `_bucket`, `_sum`, `_count`.
-- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`, `volume`). **Never** node ID, shard ID, run ID, or tenant ID.
+- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`, `volume`, `age`). **Never** node ID, shard ID, run ID, or tenant ID.
 - **Standard Histogram Buckets:**
   - Latency (`us`): `25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 1000000, 5000000`
   - Maintenance / Pacing (`ms`): `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 10000, 30000`
@@ -204,7 +205,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_transport_accept_errors_total` | Counter | — | Must be `0` (non-zero indicates FD exhaustion or listener errors) |
 | `inngest_statestore_transport_stream_errors_total` | Counter | — | Near `0` in steady state; spikes during peer crashes/partitions |
 
-### 4.2 Run Engine, `RunIndexBudget` & Cold Tier (28 Metrics)
+### 4.2 Run Engine, `RunIndexBudget` & Cold Tier (39 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -226,15 +227,26 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_run_index_replicated_apply_overdraft_bytes` | Gauge (`By`) | — | **`0`**; bytes above budget from follower replicated apply |
 | `inngest_statestore_run_index_replicated_apply_overdrafts_total` | Counter | — | **`0`**; count of follower applies pushing past budget |
 | `inngest_statestore_run_maintenance_errors_total` | Counter | `stage` | **`0`**; background run-engine maintenance errors |
-| `inngest_statestore_cold_disk_bytes` | Gauge (`By`) | `block_kind` | Disk bytes in `cold` (normal ≤ 256 KiB) and `jumbo` (> 256 KiB) 4 MiB blocks |
+| `inngest_statestore_cold_disk_bytes` | Gauge (`By`) | `block_kind` | Allocated capacity in 4 MiB standard (`cold`) and `jumbo` blocks |
+| `inngest_statestore_run_age_at_delete_total` | Counter | `age` | Run age from the ULID at primary deletion.  Disjoint ranges with inclusive upper limits are `0_1s`, `1_10s`, `10_60s`, `1_5m`, `5_15m`, `15_60m`, `1_24h` and `over_24h` |
+| `inngest_statestore_cold_live_bytes` | Gauge (`By`) | — | Live record pages in standard blocks |
+| `inngest_statestore_cold_nonlive_bytes` | Gauge (`By`) | — | Standard block capacity outside live pages.  Includes unused space, metadata and tombstones |
+| `inngest_statestore_cold_defrag_eligible_blocks` | Gauge | — | Unpinned sealed standard blocks that pass the defrag age and density checks |
+| `inngest_statestore_cold_defrag_zero_live_blocks` | Gauge | — | Eligible blocks with zero live bytes.  These blocks can still contain required tombstones |
+| `inngest_statestore_cold_defrag_eligible_nonlive_bytes` | Gauge (`By`) | — | Estimated reclaim backlog within eligible blocks |
+| `inngest_statestore_cold_defrag_oldest_eligible_seconds` | Gauge (`s`) | — | Age since creation of the oldest eligible block.  Zero when none qualify |
 | `inngest_statestore_cold_blocks` | Gauge | `state` | Counts of `allocated`, `jumbo`, and `free` 4 MiB cold blocks |
 | `inngest_statestore_cold_reads_total` | Counter | `result` | `ok` vs `err`; `err` should be `0` |
 | `inngest_statestore_cold_read_duration` | Histogram (`us`) | `result` | Soak baseline: mean `~51 us`, `92% <= 100 us`, `99.9% <= 1 ms` |
 | `inngest_statestore_cold_flushes_total` | Counter | `result` | `ok` vs `err`; `err` should be `0` |
-| `inngest_statestore_cold_flush_bytes_total` | Counter (`By`) | — | Cumulative bytes flushed from hot slab to cold blocks |
+| `inngest_statestore_cold_flush_bytes_total` | Counter (`By`) | — | All cold writes including metadata, tombstones and defrag |
+| `inngest_statestore_cold_run_flush_bytes_total` | Counter (`By`) | `reason` | Synced run pages including manifests, deltas and jumbo blocks.  Reasons are `age`, `pressure`, `wal_budget`, `restart` and `other` (including explicit flushes) |
 | `inngest_statestore_cold_flush_duration` | Histogram (`ms`) | — | Hot-to-cold flush cycle latency |
 | `inngest_statestore_cold_defrags_total` | Counter | `result` | `ok` vs `err`; rare transient `err` during shard close/failover is benign; sustained `err` warrants inspection |
-| `inngest_statestore_cold_defrag_duration` | Histogram (`ms`) | — | Cold defrag cycle duration (throttled at `100 MiB/s`, `500ms` tick cap) |
+| `inngest_statestore_cold_defrag_duration` | Histogram (`ms`) | — | Cold defrag cycle duration with default live copy pacing of `100 MiB/s` per disk-backed shard |
+| `inngest_statestore_cold_defrag_recycled_bytes_total` | Counter (`By`) | — | Gross standard block capacity retired by defrag.  Use data volume free space for net recovery |
+| `inngest_statestore_cold_defrag_copied_bytes_total` | Counter (`By`) | — | Record pages copied by defrag, including writes before a relocation abort |
+| `inngest_statestore_cold_defrag_aborts_total` | Counter | — | Safety aborts included in `cold_defrags_total{result="err"}` |
 | `inngest_statestore_cold_halted` | Gauge | — | **Must be `0`**; `1` = fatal NVMe/cold I/O error halted cold tier |
 
 ### 4.3 Shared WAL & Disk (13 Metrics)
@@ -469,6 +481,34 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStoreRaftVoterReplaceErrors** | `increase(inngest_statestore_raftcoord_raft_membership_changes_total{result="error"}[10m]) > 0` | `2m` | Auto dead-voter replacement failing → **[RB-1](#rb-1-dead-raft-voter--active-raft-leader-loss)** |
 | **StateStoreHighErrorRate** | `sum(rate(inngest_statestore_ops_total{status=~"error|timeout|fenced"}[2m])) / sum(rate(inngest_statestore_ops_total[2m])) > 0.005` | `2m` | >0.5% client-visible error rate (note: `bulk_upgrade` is excluded) → triage via `/debug/status` & `/debug/shards` |
 
+### Cold reclaim alerts
+
+The run maintenance worker wakes when a sealed block falls below half full or a tombstone batch reaches disk.  It checks pins and block epochs before each retirement.  The periodic pass also finds blocks released by snapshots and blocks that age into eligibility.  The five-second default interval no longer sets the maximum reclaim rate.
+
+| Data volume and backlog | Attempts per pass | Record copy budget | Time budget | Pause with work left |
+|---|---:|---:|---:|---:|
+| Above 30% free, fewer than 16 candidates | 16 | 4 MiB | 25 ms | 10 ms |
+| At most 30% free or at least 16 candidates | 32 | 8 MiB | 50 ms | 2 ms |
+| At most 20% free | 64 | 16 MiB | 100 ms | 1 ms |
+
+The worker normally selects the sparsest blocks first and reserves every eighth slot for an older eligible block with live records.  Only a batch with an abort and no successful retirements switches the next scan to circular block ID order.  When pins or required tombstones prevent a retirement, the worker continues through the remaining candidates within the pass limits.
+
+The lowest free-space threshold takes precedence.  Without a data volume sample the worker uses backlog alone.  Each pass checks these limits between files and yields when a WAL or hot slab flush is waiting.  One file can exceed the time or copy budget.  A zero-copy retirement still costs two file syncs.  If a block contains only tombstones and at least half a block of them are still required, the worker leaves the file in place and excludes it from the eligible count for one minute.  This prevents a rewrite from immediately creating another eligible block.  These limits leave the configured copy throttle and write admission thresholds unchanged.
+
+Load [cold-reclaim.rules.yml](statestore/cold-reclaim.rules.yml) through Prometheus `rule_files` and scrape each node at least every 30 seconds.  The rules evaluate each node independently.  Set the forecast fraction to the configured disk rejection threshold in free space (`0.10` for the default 90% used).  An absolute free-byte reserve can trigger admission earlier.
+
+| Alert | Trigger |
+|---|---|
+| `StateStoreColdBacklogGrowing` | Eligible nonlive bytes trend upward for 10 minutes |
+| `StateStoreColdReclaimStalled` | Eligible blocks persist for 2 minutes with no recent recycling, including before the first retirement |
+| `StateStoreColdOldBlocks` | Oldest eligible age grows at roughly wall-clock speed for 10 minutes while other blocks retire |
+| `StateStoreDataDiskLow` | Data volume below 30% free for 2 minutes |
+| `StateStoreDataDiskFilling` | Five-minute trend projects less than 10% free in 30 minutes for 2 minutes |
+
+Inspect `/debug/shards` to locate the backlog.  Compare `rate(inngest_statestore_cold_run_flush_bytes_total[5m])` by reason with recycled and copied byte rates.  Block age includes time before eligibility, so verify persistent sparse blocks with repeat samples.  If free space falls while reclaim debt stays flat, check live bytes, jumbo blocks, shared WAL and snapshot installs.
+
+Validate with `promtool test rules docs/statestore/cold-reclaim.test.yml`.
+
 ### Replica placement alerts
 
 Load [replica-skew.rules.yml](statestore/replica-skew.rules.yml) through Prometheus `rule_files`.  Scrape every coordinator at least once every 30 seconds with the same stable `cluster` target label for a given store and a distinct value for each store.  The rules group by `cluster` and `shard_kind`.  A missing cluster label combines stores.  Route the warning and critical severities through Alertmanager.  See [replica skew with healthy primaries](#replica-skew-with-healthy-primaries) for diagnosis.
@@ -651,6 +691,63 @@ During clean `unified` rolling restarts (`110–123k ops/s`), `ClaimWork` shifte
 | Emergency primary election | `admin force-elect --shard <id> --node <id> [--allow-data-loss]` | — | `cluster.Client.ForceElect` / `ForceElectAllowDataLoss` (`MsgAdminForceElect`) |
 | Clear `Degraded` flag | `admin clear-degraded --node <id>` | — | `cluster.Client.ClearNodeDegraded(ctx, nodeID)` (`MsgAdminClearNodeDegraded`) |
 | Manual Raft voter swap | *(RaftCoord Go API)* | — | `raftcoord.ReplaceVoter` / `AddVoter` / `RemoveServer` |
+
+---
+
+### 6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes
+
+This review section summarizes operational failure modes, built-in backpressure limits, and recent fixes surfaced during the `16h+` `unified` + `exec-e2e` AWS NVMe soak campaign (`sha=3e7e99ee7af8` and preceding builds).
+
+#### Operational Gotchas Requiring Operator / Design Attention
+
+1. **Cold disk growth during the `exec-e2e` soak**
+   - **Soak build.**  Deleting a run reduced the live byte count, but its file kept consuming space until recycling.  The worker attempted up to eight 4 MiB blocks every five seconds with a 500 ms time budget.  This limited gross reclaim to 6.4 MiB/s per shard, or about 60 MB/s across nine shards.
+   - **Observed load.**  At 6× `execsoak` (8.8k workflows/s and 32k steps/s), 20% of workflows slept for 45–90 seconds.  With `--run-flush-age=30s`, age flushes wrote about 140 MB/s per node while the hot slab used 2.25 GiB of 4.83 GiB and in-flight workflows held steady at 250k.  Disk usage grew by about 80 MB/s until `n3-d0` had 85 GiB free.  Reducing load to 1× with 2% sleepers let free space rise to 94 GiB within minutes.
+   - **Old sparse blocks.**  The soak build selected blocks by live bytes, so newer empty blocks could keep older blocks with surviving runs waiting indefinitely.  The live index on `n3-d0` included roughly 627k entries from earlier runs.  Defrag preserves live records.  Check workflow ownership and expiration before treating old entries as abandoned.
+   - **Current behavior.**  The worker wakes on cold storage changes and adjusts its pass budget to backlog and data volume headroom.  A block that needs no record copies consumes no copy budget.  The worker still verifies pins and tombstones before recycling the file.  See [Cold reclaim alerts](#cold-reclaim-alerts) for scheduling limits and Prometheus rules.
+   - **Operator action.**  Keep the production default `--run-flush-age=300s` unless measurements justify a change.  Load the alert rules and compare flush bytes by reason with eligible nonlive bytes and data volume free space.  If the backlog grows while free space falls, reduce incoming work and inspect `/debug/shards` for blocked reclaim.
+
+2. **`100 ms` Single-Timeout Eviction + Go GC / Queue `coldGateMu` Contention Loop (`unified`)**
+   - **Root causes identified in live trace (`sha=3e7e99ee7af8`):**
+     - **Zero-tolerance control-lane eviction:** Non-KV shards (`queue`, `run`, `idem`) use `defaultAckTimeout = 100ms` (`cluster/replicator.go`) while followers hold `Follower.mu` across `WAL.WaitDurable` (`cluster/follower.go`). On the **first** timeout (`errs == 1`), `handleDataBatchResult` fires `noteClaimBackpressure` and `ProposeTimeoutShrink` / `CmdAbortExpand` (`cluster/replica.go`), evicting healthy followers on any brief >100ms pause.
+     - **Tight GC headroom + Pebble compaction CPU (~21%) triggering >50–77ms STW pauses (`n5-d0`):** With `HeapAlloc ~9.3 GiB` vs. `NextGC ~10.4 GiB` (~10% headroom) plus ~21% CPU in Pebble `compactAndWrite` across colocated `kv`/`idem`/`queue-idx` DBs, `n5-d0` hit `4.03 GCs/s` (`p99 = 57.15ms`, `max = 76.7ms`) and `4.15ms` median `wal_fsync_p99` (`88.5ms` max), triggering simultaneous multi-shard `100ms` timeout bursts (`2,688` delta catchups) and `table_version` churn (`42,000+`).
+     - **Queue cold/index bloat & `coldGateMu` serialization (`shard 45` on `n4-d0`):** `shard 45` (`4.5 GiB` `qblk`, `1.2 GiB` / `153` SSTs in `queue-idx`, `7.83M` defrag survivors) spent `531ms` avg (`625–722ms` max) holding `coldGateMu` in `SpillAndCheckpoint` (`queue/engine/table_checkpoint.go`), while `refillPointerFromColdOpts` (`queue/engine/spill_refill.go`) clamped `batchSize` to **`1` item** whenever both priority and normal cold lanes were non-empty (`3.27M` `wait_refill` waits). Combined with `n4-d0` hosting all 3 queue primaries replicating to `n5-d0`, `ClaimWork` / `Enqueue` `P99` doubled (`93.7–96.5ms` avg, `192–203ms` spikes).
+     - **WAL floor freeze on rapid evict/catchup (`shard/runtime_reclaim.go`):** When `shard 45` flipped into catchup/fence during a `514–722ms` checkpoint, `ReclaimWAL` exited via `abortStale` after `advanceCheckpointLSN` before updating `wal_coord_safe_lsn` (`113k` LSNs behind `checkpoint_lsn`), pinning sealed WAL segments on `n5-d0` into **`32.6–49.9 GiB` sawteeth** at `~850 MiB/s` until an uninterrupted reclaim cleared them.
+   - **Follow-up fixes:** Increase non-KV `defaultAckTimeout` and require multiple consecutive/windowed timeouts before `ProposeTimeoutShrink` / `CmdAbortExpand`; move `WriteCheckpoint` sync off `coldGateMu` and lift the `batchSize=1` dual-lane refill clamp; keep `UpdateCheckpointGuarded` up to date on valid persisted pre-fence prefixes; isolate KV from Queue/Run pools; and leave adequate `GOMEMLIMIT` / Go GC heap headroom.
+
+3. **Shared WAL Pinning & `StuckFenceEscalateBytes` (`[2 GiB, 16 GiB]`) Loops Under High Write Rates**
+   - Because shards on a node share one WAL, one slow/fenced shard pins sealed segments for the whole node (observed up to `~14.8 GiB/min` WAL growth on stalled older builds).
+   - Conversely, `stuckFenceByteCap()` (`clamp(diskFree/10, 2 GiB, 16 GiB)` in `cluster/node.go`) measures node-wide sealed WAL growth: under `9–15 GiB/min` write load, any catchup/replay lasting >1–2m can trip `escalated stuck fenced follower ... trigger=bytes`, aborting `20–23 GiB` transfers in a loop (observed 4–5× per shard before `sha=3e7e99ee7af8`; note `fenceTriggerCurrentLocked` for `trigger="bytes"` still intentionally ignores `AppliedLSN` progress when `safeLSN` has not advanced so pinned WAL cannot fill disk). Tune `StuckFenceEscalateBytes` carefully on ultra-high-WAL-rate pools (**[RB-5](#rb-5-shared-wal-disk-filling--stuck-fenced-shard)**).
+
+4. **`Queue` Slab Arena OOM Cliff on Sudden Burst Transitions**
+   - Dropping `sleeper-pct` from `20% → 2%` at `384` `execsoak` producers removed sleep backpressure and immediately triggered `[AppendItem] engine: slab arena out of memory` (`ErrOutOfMemory`), rather than degrading smoothly via overload errors. Size queue slab headroom for peak un-throttled enqueue bursts or enforce caller admission limits.
+
+5. **Dynamic Node Inventory & Dashboard Observability Blind Spots**
+   - Spot/ASG replacements change host IPs and `--node-id`s (`n2-d0 → n5-d0`); automation, load balancers, and chaos/probe tooling must refresh target inventories dynamically rather than holding static seed/IP lists.
+   - Ensure dedicated E2E/Exec monitoring explicitly graphs `cold_disk_gib`, `cold_blocks`, `run_index_entries{state="live"}`, and cold-garbage lag (for example, `pkg/experimental/statestore/soak_12h.html` currently hides the `Storage and compaction` section on `exec-e2e`).
+
+#### Built-In Backpressure & Admission Reference (Operators)
+
+Operators should distinguish **healthy typed retryable shedding** (`inngest_statestore_rejections_total`, `inngest_statestore_run_index_soft_rejects_total`) from **fatal storage halts** (`wal_halted`, `cold_halted`) and **unbounded paths**:
+
+| Boundary | Trigger Condition | Error / Wire Surface | Operator Impact & Behavior |
+|---|---|---|---|
+| **`RunIndexBudget` soft cap** | `RunIndex` memory `>= 85%` of budget | `ErrIndexBudgetSoftLimit` (`WireErrIndexBudgetSoftLimit`) | Rejects new `CreateRecord`; deletes, cold flushes, WAL replay, and follower apply continue via overdraft (**[RB-7](#rb-7-runindexbudget-soft-pressure-or-replay-overdraft)**). |
+| **Shard admission overload** | Overlay full (`KV`/`Queue`/`Idem`), queue arena full (`stqueue.ErrArenaFull`), staged-records/backpressure caps, WAL pending bytes (`OverloadWALPending`), or low disk reserve (`OverloadDiskFull`) | `*shard.OverloadError` (`WireErrOverloaded`, `ReplAckMsg.OverloadReason`) | Retryable transient overload across client RPCs and replication acks (`reason=overlay_full\|arena_memory\|staged_records\|backpressure\|wal_pending\|disk_full`). |
+| **KV bulk read cap** | `> 64` concurrent bulk reads/shard | `reason="limit_exceeded"` | Protects KV shard latency from uncached fan-out reads (**[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)**). |
+| **Catchup write pacing (`A3`)** | Slow follower replay behind primary | Pacing wait `<= 250 ms`/write (max `60s` or 8 stall timeouts) | Smooths primary write `P99.9` temporarily (`100–350 ms`); falls back to unpaced full snapshot on budget expiry (**[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)**). |
+| **`RF=1` shrink circuit breaker** | Dropping live slow follower would put `> 10%` of shard kind at `RF=1` (or any drop if `< 10` shards) | `controller: action blocked by circuit breaker` | Intentionally stalls shard writes until follower acks or is stopped/dead (**[RB-4](#rb-4-slow-follower-brownout--degraded-node-triage)**). |
+| **Fatal storage halt** | NVMe EIO / ENOSPC on WAL or Cold | `wal_halted == 1` / `cold_halted == 1`, `/ready = 503` | Latches fail-closed; **do not** clear in place — drain and replace host (**[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)**). |
+| **Cold reclaim lag** | Eligible nonlive bytes grow while data volume free space falls | Sustained growth can trigger `disk_full` | [Adaptive reclaim](#cold-reclaim-alerts) starts before disk admission closes.  Check age flushes and reduce incoming work if reclaim falls behind. |
+| **Queue bursts** | Sudden fast-workflow `AppendItem` bursts | `engine: slab arena out of memory` | Reserve queue slab headroom and limit caller concurrency. |
+
+#### Recent Soak Fixes Landed (Verify Present in Release Candidates)
+
+- **Strict sole-`InSync` rollout guard:** Refuse restarts on any node holding the sole `InSync` replica of any shard (`len(in_sync) == 1`); recover `RF=0` stranding only via `MsgAdminForceElect` (`ForceElectAllowDataLoss`, **[RB-12](#rb-12-total-quorum-loss--disaster-recovery)**).
+- **Pre-`SIGTERM` shutdown checkpoint pass & `admin prepare-restart`:** Flushes shard checkpoints before shutdown so restarted followers rejoin via small delta WAL copies rather than multi-GB full snapshots (see [Section 6.4](#64-graceful-rolling-restarts--zero-downtime-upgrades)).
+- **Per-shard-kind catchup semaphores & `256 MiB/s` follower download default:** Splits `run` catchups from `idem`/`kv`/`queue` (`runCatchupSem` / `nonRunCatchupSem`) so tiny shards never starve behind multi-GB `run` snapshots (see [Section 6.4](#64-graceful-rolling-restarts--zero-downtime-upgrades)).
+- **`checkExpandLocked` `committed_lsn` fix & `MaxPersistedLSN` optimization:** Unblocks follower `Expanding → InSync` promotion under continuous writes (**[RB-10](#rb-10-shard-stuck-in-expanding-state)**) and eliminates queue `cloneCheckpointData` CPU burn.
+- **`assessFencedShard` / `fenceTriggerCurrentLocked` safety checks & typed `OverloadReason` propagation:** Re-validates catchup install/fence state before canceling transfers on `trigger=bytes` (`cluster/node.go`), and propagates `shard.OverloadReason` across `WireErrOverloaded` and `ReplAckMsg`.
 
 ---
 

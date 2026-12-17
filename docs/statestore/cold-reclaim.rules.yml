@@ -1,0 +1,53 @@
+groups:
+  - name: statestore-cold-reclaim
+    interval: 30s
+    rules:
+      - alert: StateStoreColdBacklogGrowing
+        expr: deriv(inngest_statestore_cold_defrag_eligible_nonlive_bytes[2m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Cold reclaim backlog is growing on {{ $labels.instance }}'
+          description: 'Compare run writes by reason with recycled bytes, copied bytes and free disk space.'
+      - alert: StateStoreColdReclaimStalled
+        expr: |
+          (inngest_statestore_cold_defrag_eligible_blocks > 0)
+          unless (increase(inngest_statestore_cold_defrag_recycled_bytes_total[90s]) > 0)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Cold blocks await recycling on {{ $labels.instance }}'
+          description: 'Check /debug/shards for fences, defrag aborts and maintenance errors.'
+      - alert: StateStoreColdOldBlocks
+        expr: |
+          (deriv(inngest_statestore_cold_defrag_oldest_eligible_seconds[5m]) > 0.95)
+          and (increase(inngest_statestore_cold_defrag_recycled_bytes_total[5m]) > 0)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Old cold blocks persist during reclamation on {{ $labels.instance }}'
+          description: 'Inspect per-shard eligible and zero-live counts in /debug/shards for sparse blocks that remain behind newer blocks.'
+      - alert: StateStoreDataDiskLow
+        expr: |
+          (inngest_statestore_disk_total_bytes{volume="data"} > 0)
+          and (inngest_statestore_disk_free_bytes{volume="data"} / inngest_statestore_disk_total_bytes{volume="data"} < 0.30)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Data disk has less than 30% free on {{ $labels.instance }}'
+      - alert: StateStoreDataDiskFilling
+        expr: |
+          (inngest_statestore_disk_total_bytes{volume="data"} > 0)
+          and (deriv(inngest_statestore_disk_free_bytes{volume="data"}[5m]) < 0)
+          and (predict_linear(inngest_statestore_disk_free_bytes{volume="data"}[5m], 1800)
+            < 0.10 * inngest_statestore_disk_total_bytes{volume="data"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Data disk on {{ $labels.instance }} is projected below 10% free within 30 minutes'
+          description: 'Check cold backlog, WAL growth and snapshot installs.  Reduce incoming work before write admission closes.'

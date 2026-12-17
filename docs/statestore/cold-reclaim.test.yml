@@ -1,0 +1,80 @@
+rule_files:
+  - cold-reclaim.rules.yml
+evaluation_interval: 30s
+tests:
+  - name: debt grows during recycling while another node never recycles
+    interval: 30s
+    input_series:
+      - series: 'inngest_statestore_cold_defrag_eligible_blocks{instance="a"}'
+        values: '10+1x24'
+      - series: 'inngest_statestore_cold_defrag_eligible_nonlive_bytes{instance="a"}'
+        values: '4096+4096x24'
+      - series: 'inngest_statestore_cold_defrag_recycled_bytes_total{instance="a"}'
+        values: '0+4194304x24'
+      - series: 'inngest_statestore_cold_defrag_oldest_eligible_seconds{instance="a"}'
+        values: '120+30x24'
+      - series: 'inngest_statestore_cold_defrag_eligible_blocks{instance="b"}'
+        values: '4x20 0x3'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: StateStoreColdReclaimStalled
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: StateStoreColdReclaimStalled
+        exp_alerts:
+          - exp_labels: {instance: b, severity: warning}
+            exp_annotations:
+              summary: 'Cold blocks await recycling on b'
+              description: 'Check /debug/shards for fences, defrag aborts and maintenance errors.'
+      - eval_time: 11m
+        alertname: StateStoreColdReclaimStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: StateStoreColdBacklogGrowing
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: StateStoreColdBacklogGrowing
+        exp_alerts:
+          - exp_labels: {instance: a, severity: warning}
+            exp_annotations:
+              summary: 'Cold reclaim backlog is growing on a'
+              description: 'Compare run writes by reason with recycled bytes, copied bytes and free disk space.'
+      - eval_time: 11m
+        alertname: StateStoreColdOldBlocks
+        exp_alerts:
+          - exp_labels: {instance: a, severity: warning}
+            exp_annotations:
+              summary: 'Old cold blocks persist during reclamation on a'
+              description: 'Inspect per-shard eligible and zero-live counts in /debug/shards for sparse blocks that remain behind newer blocks.'
+  - name: only known data volumes predict exhaustion and warn on low space
+    interval: 30s
+    input_series:
+      - series: 'inngest_statestore_disk_total_bytes{instance="a",volume="data"}'
+        values: '1000x20'
+      - series: 'inngest_statestore_disk_free_bytes{instance="a",volume="data"}'
+        values: '400-10x20'
+      - series: 'inngest_statestore_disk_total_bytes{instance="a",volume="wal"}'
+        values: '1000x20'
+      - series: 'inngest_statestore_disk_free_bytes{instance="a",volume="wal"}'
+        values: '100-1x20'
+      - series: 'inngest_statestore_disk_total_bytes{instance="b",volume="data"}'
+        values: '0x20'
+      - series: 'inngest_statestore_disk_free_bytes{instance="b",volume="data"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: StateStoreDataDiskLow
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: StateStoreDataDiskFilling
+        exp_alerts:
+          - exp_labels: {instance: a, volume: data, severity: critical}
+            exp_annotations:
+              summary: 'Data disk on a is projected below 10% free within 30 minutes'
+              description: 'Check cold backlog, WAL growth and snapshot installs.  Reduce incoming work before write admission closes.'
+      - eval_time: 8m
+        alertname: StateStoreDataDiskLow
+        exp_alerts:
+          - exp_labels: {instance: a, volume: data, severity: warning}
+            exp_annotations:
+              summary: 'Data disk has less than 30% free on a'
