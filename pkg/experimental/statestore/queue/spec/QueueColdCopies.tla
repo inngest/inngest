@@ -18,7 +18,7 @@
  *      - Retiring items (Pop/Promote/Trim) writes MarkDeleted(retireEpoch)
  *        markers (with MaxMutLSN) flushed BEFORE WriteCheckpoint(0x13), queues
  *        volatile pendingIdxDeletes, and advances curEpoch = retireEpoch + 1.
- *      - Post-0x13 DrainIdxDeletes runs DeleteKeys(retireEpoch <= committedEpoch)
+ *      - Post-0x13 DrainIdxDeletes steps run DeleteKeys(retireEpoch <= committedEpoch)
  *        honoring MaxMutLSN so stale-copy purges never clobber newer re-spills.
  *      - Crash before 0x13 adds [committedEpoch+1 .. maxWrittenEp] to aborted,
  *        keeping old committed entries visible and masking uncommitted spills
@@ -329,6 +329,11 @@ Spill(i, b) ==
 \*   - Promotes live copies to Hot when promoteIfLive = TRUE.
 \*   - Retires c in ColdIndex via MarkDeleted(retireEpoch, c.item, c.mutLSN) +
 \*     volatile pendingIdxDeletes + curEpoch = retireEpoch + 1.
+\* the Table raises curEpoch at every retirement.  this model lets retirements
+\* in a row share one epoch, which gives the same states with fewer epochs.  a
+\* module that also models a reader with an old epoch must turn it off.
+MergeRetireEpochs == TRUE
+
 ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
   LET i == c[1]
       m == c[2]
@@ -342,6 +347,7 @@ ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
                    !.hotDue[i] = newDue]
             ELSE s1
       canReuseRetireEp ==
+        /\ MergeRetireEpochs
         /\ st.curEpoch > 1
         /\ st.curEpoch - 1 > st.committedEpoch
         /\ (st.curEpoch - 1) \notin st.aborted
@@ -409,8 +415,8 @@ TrimDeadWheel(b) ==
 \* Checkpoint models SpillAndCheckpoint steps 2-3: captures Hot + tombstones +
 \* coldSuperseded + ColdIdxCommittedEpoch + ColdIdxAbortedEpochs, flushes
 \* ColdIndex (including MarkDeleted markers <= cutEp), and commits 0x13.
-\* Post-0x13 DrainIdxDeletes runs as a separate step so a crash between 0x13
-\* commit and DeleteKeys is explicitly explored.
+\* Post-0x13 DrainIdxDeletes runs as separate steps so a crash between 0x13
+\* commit and any DeleteKeys call is explicitly explored.
 Checkpoint ==
   /\ Running
   /\ ckpts < MaxCheckpoints
@@ -432,34 +438,41 @@ Checkpoint ==
         /\ rp' = 0
         /\ UNCHANGED <<lsn, crashes, idxRecs, maxWrittenEp>>
 
-\* DrainIdxDeletes models post-0x13 drainPendingIdxDeletesUpToLocked(cutEpoch):
-\* physically purges retired ColdIndex entries whose retireEpoch <= committedEpoch.
+\* DeleteDueIdx models the physical deletes of drainPendingIdxDeletes in
+\* idx_delete_drain.go.  it removes the ColdIndex records of the queued keys in
+\* due, and the other keys stay queued.
+DeleteDueIdx(due) ==
+  LET recs1 == {r \in idxRecs :
+                 ~\E p \in due :
+                   LET effMaxM == IF BugDeleteKeysIgnoresMaxMutLSN THEN 0 ELSE p[3]
+                   IN r.item = p[2] /\ r.ep <= p[1] /\ (effMaxM = 0 \/ r.mut <= effMaxM)}
+      s1 == [st EXCEPT !.pendDel = @ \ due]
+  IN /\ idxRecs' = recs1
+     /\ st' = WithIdxView(s1, recs1)
+     /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, maxWrittenEp>>
+
+\* DrainIdxDeletes is one delete step.  the Table unlocks coldGateMu after each
+\* step, so every other action can run between two steps.  a failed delete stays
+\* queued while later keys are deleted, so a step deletes any set of keys whose
+\* retireEpoch <= committedEpoch.
 DrainIdxDeletes ==
   /\ Running
-  /\ \E p \in st.pendDel : p[1] <= st.committedEpoch
-  /\ LET due == {p \in st.pendDel : p[1] <= st.committedEpoch}
-         rem == st.pendDel \ due
-         recs1 == {r \in idxRecs :
-                    ~\E p \in due :
-                      LET effMaxM == IF BugDeleteKeysIgnoresMaxMutLSN THEN 0 ELSE p[3]
-                      IN r.item = p[2] /\ r.ep <= p[1] /\ (effMaxM = 0 \/ r.mut <= effMaxM)}
-         s1 == [st EXCEPT !.pendDel = rem]
-     IN /\ idxRecs' = recs1
-        /\ st' = WithIdxView(s1, recs1)
-        /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, maxWrittenEp>>
+  /\ \E due \in SUBSET {p \in st.pendDel : p[1] <= st.committedEpoch} :
+       due /= {} /\ DeleteDueIdx(due)
 
 \* Crash models OpenShard recovery: coldqueue rolls back + PruneToCheckpoint to
 \* ckpt, Table DRAM restores from ckpt (clearing volatile pendDel), and
 \* reconcileColdIndexOnOpenLocked marks [committedEpoch+1 .. maxWrittenEp] aborted.
 \* overDec is preserved across crash so any pre-crash double-decrement stays visible.
-Crash ==
-  /\ crashes < MaxCrashes
+\* recs and maxEp are the ColdIndex records and the newest epoch on disk.  pend
+\* is the delete queue after recovery, which is empty in the clean design.
+CrashWith(recs, maxEp, pend) ==
   /\ LET commEp == ckpt.committedEpoch
          newAborted ==
-           IF ~BugCrashForgetsAbortedEpochs /\ maxWrittenEp > commEp
-           THEN ckpt.aborted \cup ((commEp + 1)..maxWrittenEp)
+           IF ~BugCrashForgetsAbortedEpochs /\ maxEp > commEp
+           THEN ckpt.aborted \cup ((commEp + 1)..maxEp)
            ELSE ckpt.aborted
-         nextEp == Max(commEp, maxWrittenEp) + 1
+         nextEp == Max(commEp, maxEp) + 1
          base ==
            IF BugCrashKeepsPostCheckpointCold THEN
              [st EXCEPT
@@ -472,19 +485,25 @@ Crash ==
                !.committedEpoch = commEp,
                !.curEpoch = nextEp,
                !.aborted = newAborted,
-               !.pendDel = {}]
+               !.pendDel = pend]
            ELSE
              [ckpt EXCEPT
                !.overDec = st.overDec,
                !.committedEpoch = commEp,
                !.curEpoch = nextEp,
                !.aborted = newAborted,
-               !.pendDel = {}]
+               !.pendDel = pend]
      IN /\ crashes' = crashes + 1
         /\ ckpt' = IF crashes + 1 < MaxCrashes THEN ckpt ELSE EmptyState
-        /\ st' = WithIdxView(base, idxRecs)
+        /\ st' = WithIdxView(base, recs)
         /\ rp' = 0
-        /\ UNCHANGED <<lsn, wal, ckpts, idxRecs, maxWrittenEp>>
+        /\ idxRecs' = recs
+        /\ maxWrittenEp' = maxEp
+        /\ UNCHANGED <<lsn, wal, ckpts>>
+
+Crash ==
+  /\ crashes < MaxCrashes
+  /\ CrashWith(idxRecs, maxWrittenEp, {})
 
 Replay ==
   /\ rp < Len(wal)

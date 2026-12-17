@@ -202,7 +202,12 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
 		"QueueColdCopies.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_Repair.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla"; do \
+		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla" \
+		"QueueColdCopies_WheelCheckpoint.cfg:QueueColdCopies.tla" \
+		"QueueColdTombstoneGC.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_Respill.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_Reschedule.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_TwoItems.cfg:QueueColdTombstoneGC.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec"; \
@@ -275,6 +280,7 @@ statestore-tla-shard: ## Model-check the shared shard runtime TLA+ specs (ShardC
 		"ShardCommit_Liveness.cfg:ShardCommit.tla" \
 		"ShardApply.cfg:ShardApply.tla" \
 		"ShardApply_Liveness.cfg:ShardApply.tla" \
+		"ShardApplyPause.cfg:ShardApplyPause.tla" \
 		"ShardInstall.cfg:ShardInstall.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec) [workers=$(SHARD_TLA_WORKERS)]"; \
@@ -313,7 +319,7 @@ statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue/engine
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform|TestQueueColdCopiesDrainStepsConform|TestQueueColdTombstoneGCConform' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
