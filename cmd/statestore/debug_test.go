@@ -34,10 +34,13 @@ func reserveLocalTCPAddr(t *testing.T) string {
 	return addr
 }
 
+// fastRaftForCLI keeps bootstrap elections quick while giving on-disk BoltDB
+// fsyncs enough headroom under parallel test load that the Raft leader does not
+// spuriously step down mid-RPC.
 func fastRaftForCLI(cfg *raft.Config) {
-	cfg.HeartbeatTimeout = 100 * time.Millisecond
-	cfg.ElectionTimeout = 100 * time.Millisecond
-	cfg.LeaderLeaseTimeout = 80 * time.Millisecond
+	cfg.HeartbeatTimeout = 500 * time.Millisecond
+	cfg.ElectionTimeout = 500 * time.Millisecond
+	cfg.LeaderLeaseTimeout = 300 * time.Millisecond
 	cfg.CommitTimeout = 20 * time.Millisecond
 }
 

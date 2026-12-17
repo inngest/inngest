@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/clusterfx"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 )
@@ -303,6 +305,60 @@ func startTestClusterForAdminCLI(t *testing.T, authToken string) []*clusterfx.St
 	return stores
 }
 
+func currentLeaderStore(stores []*clusterfx.Store) *clusterfx.Store {
+	for _, s := range stores {
+		if s.RaftCoordinator().IsLeader() {
+			return s
+		}
+	}
+	return nil
+}
+
+func currentLeaderTable(stores []*clusterfx.Store) *cluster.Table {
+	if l := currentLeaderStore(stores); l != nil {
+		return l.Coordinator().Table()
+	}
+	return nil
+}
+
+func waitLeaderTable(t *testing.T, stores []*clusterfx.Store) *cluster.Table {
+	t.Helper()
+	var tbl *cluster.Table
+	require.Eventually(t, func() bool {
+		tbl = currentLeaderTable(stores)
+		return tbl != nil
+	}, 10*time.Second, 25*time.Millisecond, "expected active raft leader table")
+	return tbl
+}
+
+// proposeOnLeader submits cmd against whichever store currently holds Raft
+// leadership, retrying transient leadership changes under CPU contention.
+func proposeOnLeader(t *testing.T, stores []*clusterfx.Store, cmd cluster.Command) *cluster.Table {
+	t.Helper()
+	var (
+		tbl     *cluster.Table
+		lastErr error
+	)
+	require.Eventually(t, func() bool {
+		l := currentLeaderStore(stores)
+		if l == nil {
+			lastErr = cluster.ErrNotLeader
+			return false
+		}
+		var err error
+		tbl, err = l.Coordinator().Propose(context.Background(), cmd)
+		if err != nil {
+			lastErr = err
+			if errors.Is(err, cluster.ErrNotLeader) {
+				return false
+			}
+			t.Fatalf("propose %s failed: %v", cmd.Type, err)
+		}
+		return true
+	}, 10*time.Second, 25*time.Millisecond, "propose %s never found stable leader (lastErr=%v)", cmd.Type, lastErr)
+	return tbl
+}
+
 func TestAdminControlCLIEndToEnd(t *testing.T) {
 	t.Setenv(authTokenEnv, "")
 	const token = "cli-admin-control-token"
@@ -312,12 +368,20 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	var leader, follower *clusterfx.Store
 	for _, s := range stores {
 		storesByID[s.NodeID()] = s
-		if s.RaftCoordinator().IsLeader() {
-			leader = s
-		} else if follower == nil {
-			follower = s
-		}
 	}
+	require.Eventually(t, func() bool {
+		leader = currentLeaderStore(stores)
+		if leader == nil {
+			return false
+		}
+		for _, s := range stores {
+			if s != leader {
+				follower = s
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond)
 	require.NotNil(t, leader)
 	require.NotNil(t, follower)
 
@@ -338,7 +402,8 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.Zero(t, code)
 	require.Contains(t, checkpoints, leader.NodeID())
 	require.Contains(t, checkpoints, `"failed":0`)
-	require.False(t, leader.Coordinator().Table().Nodes[leader.NodeID()].Drain)
+	curTbl := waitLeaderTable(t, stores)
+	require.False(t, curTbl.Nodes[leader.NodeID()].Drain)
 
 	// 1. admin drain (human-readable) & admin drain --clear (JSON)
 	out, code, err := runStatestoreCLI(t, baseArgs("admin", "drain", "--node", follower.NodeID())...)
@@ -359,13 +424,12 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.False(t, nRow.Drain)
 
 	// 1b. admin clear-degraded (human-readable & --json, preserves Drain, idempotent)
-	_, propErr := leader.Coordinator().Propose(context.Background(), cluster.Command{
+	proposeOnLeader(t, stores, cluster.Command{
 		Type:     cluster.CmdSetNodeDegraded,
 		NodeID:   follower.NodeID(),
 		Degraded: new(true),
 		Drain:    new(true),
 	})
-	require.NoError(t, propErr)
 
 	out, code, err = runStatestoreCLI(t, baseArgs("admin", "clear-degraded", "--node", follower.NodeID())...)
 	require.NoError(t, err, "out=%s", out)
@@ -392,12 +456,18 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.Zero(t, code)
 
 	// 2. admin transfer-primary (human-readable, then back with --json)
+	// Wait until any RF+1 replacement triggered during the temporary drain/degraded
+	// steps above has settled back to len(Replicas) == 2 so transfer-primary does
+	// not race with an in-flight fallback replica move.
 	runShardID := tbl.RunShardIDs[0]
 	var origPrimary, targetPrimary string
 	require.Eventually(t, func() bool {
-		cur := leader.Coordinator().Table()
+		cur := currentLeaderTable(stores)
+		if cur == nil {
+			return false
+		}
 		sr, ok := cur.Shard(runShardID)
-		if !ok || sr.MinCommittedTerm < sr.Term || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
+		if !ok || sr.MinCommittedTerm < sr.Term || len(sr.Replicas) != 2 || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
 			return false
 		}
 		var cand string
@@ -436,19 +506,40 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.Contains(t, out, "table version:")
 
 	// Wait until the new primary is steady with both replicas in sync, then transfer back with --json.
-	require.Eventually(t, func() bool {
-		cur := leader.Coordinator().Table()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		cur := currentLeaderTable(stores)
+		if cur == nil {
+			assert.Fail(c, "no raft leader")
+			return
+		}
 		sr, ok := cur.Shard(runShardID)
-		if !ok || sr.Primary != targetPrimary || sr.MinCommittedTerm < sr.Term || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
-			return false
+		if !ok {
+			assert.Fail(c, "shard missing")
+			return
 		}
 		pRep := storesByID[sr.Primary].Node().Replica(runShardID)
 		fRep := storesByID[origPrimary].Node().Replica(runShardID)
+		var peerAck uint64
+		if pRep != nil {
+			if repl := pRep.Replicator(); repl != nil {
+				peerAck = repl.PeerAckedLSN(origPrimary)
+			}
+		}
+		diag := fmt.Sprintf("orig=%s target=%s sr={primary=%s term=%d minTerm=%d replicas=%v insync=%v expanding=%v} pRepOpen=%v fRepNil=%v peerAck=%d",
+			origPrimary, targetPrimary, sr.Primary, sr.Term, sr.MinCommittedTerm, sr.Replicas, sr.InSync, sr.Expanding,
+			pRep != nil && pRep.IsOpen(), fRep == nil, peerAck)
+		if sr.Primary != targetPrimary || sr.MinCommittedTerm < sr.Term || len(sr.Replicas) != 2 || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
+			assert.Fail(c, diag)
+			return
+		}
 		if pRep == nil || !pRep.IsOpen() || fRep == nil || fRep.Mode() != cluster.ModeFollower {
-			return false
+			assert.Fail(c, diag)
+			return
 		}
 		repl := pRep.Replicator()
-		return repl != nil && repl.PeerAckedLSN(origPrimary) >= 1
+		if repl == nil || repl.PeerAckedLSN(origPrimary) < 1 {
+			assert.Fail(c, diag)
+		}
 	}, 15*time.Second, 25*time.Millisecond)
 
 	out, code, err = runStatestoreCLI(t, baseArgs(
@@ -469,9 +560,12 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	kvShardID := tbl.KVShardIDs[0]
 	var moveFrom, moveTo string
 	require.Eventually(t, func() bool {
-		cur := leader.Coordinator().Table()
+		cur := currentLeaderTable(stores)
+		if cur == nil {
+			return false
+		}
 		kvRow, ok := cur.Shard(kvShardID)
-		if !ok || len(kvRow.InSync) != 2 || len(kvRow.Expanding) != 0 {
+		if !ok || kvRow.MinCommittedTerm < kvRow.Term || len(kvRow.Replicas) != 2 || len(kvRow.InSync) != 2 || len(kvRow.Expanding) != 0 {
 			return false
 		}
 		moveFrom, moveTo = "", ""
@@ -488,7 +582,7 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 			}
 		}
 		return moveFrom != "" && moveTo != ""
-	}, 10*time.Second, 25*time.Millisecond)
+	}, 15*time.Second, 25*time.Millisecond)
 
 	out, code, err = runStatestoreCLI(t, baseArgs(
 		"admin", "move-shard",
@@ -534,9 +628,8 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.Error(t, err)
 	require.NotEqual(t, 0, code)
 
-	ctx := context.Background()
 	for _, emptyID := range []string{"cli-empty-1", "cli-empty-2"} {
-		_, propErr := leader.Coordinator().Propose(ctx, cluster.Command{
+		proposeOnLeader(t, stores, cluster.Command{
 			Type: cluster.CmdRegisterNode,
 			Node: cluster.NodeRow{
 				ID:            emptyID,
@@ -546,7 +639,6 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 				FormatVersion: max(tbl.MinFormatVersion, 1),
 			},
 		})
-		require.NoError(t, propErr)
 	}
 
 	out, code, err = runStatestoreCLI(t, baseArgs("admin", "remove-node", "--node", "cli-empty-1")...)
@@ -569,9 +661,12 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	idemShardID := tbl.IdemShardIDs[0]
 	var idemPrimary, idemFollower string
 	require.Eventually(t, func() bool {
-		cur := leader.Coordinator().Table()
+		cur := currentLeaderTable(stores)
+		if cur == nil {
+			return false
+		}
 		idemRow, ok := cur.Shard(idemShardID)
-		if !ok || len(idemRow.InSync) != 2 {
+		if !ok || len(idemRow.Replicas) != 2 || len(idemRow.InSync) != 2 || len(idemRow.Expanding) != 0 {
 			return false
 		}
 		idemPrimary = idemRow.Primary
@@ -753,15 +848,15 @@ func TestAdminClearDegradedRecoversStuckThreeNodeRF3Cluster(t *testing.T) {
 	require.NotEmpty(t, victimID)
 	victimStore := storesByID[victimID]
 
-	_, err := leader.Coordinator().Propose(ctx, cluster.Command{
+	proposeOnLeader(t, stores, cluster.Command{
 		Type:     cluster.CmdSetNodeDegraded,
 		NodeID:   victimID,
 		Degraded: new(true),
 	})
-	require.NoError(t, err)
 
-	sr, _ = leader.Coordinator().Table().Shard(runShardID)
-	_, err = leader.Coordinator().Propose(ctx, cluster.Command{
+	curTbl := waitLeaderTable(t, stores)
+	sr, _ = curTbl.Shard(runShardID)
+	proposeOnLeader(t, stores, cluster.Command{
 		Type:           cluster.CmdShrinkInSync,
 		ShardID:        runShardID,
 		ExpectedEpoch:  sr.Epoch,
@@ -770,11 +865,14 @@ func TestAdminClearDegradedRecoversStuckThreeNodeRF3Cluster(t *testing.T) {
 		ProposerBootID: sr.PrimaryBootID,
 		NodeID:         victimID,
 	})
-	require.NoError(t, err)
 
 	// Confirm the shard stays stuck at 2/3 InSync and victim is not ready while Degraded.
 	require.Never(t, func() bool {
-		cur, ok := leader.Coordinator().Table().Shard(runShardID)
+		curTbl := currentLeaderTable(stores)
+		if curTbl == nil {
+			return false
+		}
+		cur, ok := curTbl.Shard(runShardID)
 		return ok && slices.Contains(cur.InSync, victimID)
 	}, 600*time.Millisecond, 50*time.Millisecond, "degraded peer must not rejoin InSync while Degraded=true")
 	require.NotEqual(t, "ready", victimStore.ReadyStatus().Status)
@@ -792,7 +890,11 @@ func TestAdminClearDegradedRecoversStuckThreeNodeRF3Cluster(t *testing.T) {
 
 	// The 3-node RF=3 cluster automatically catches up and returns to 3/3 InSync and ready.
 	require.Eventually(t, func() bool {
-		cur, ok := leader.Coordinator().Table().Shard(runShardID)
+		curTbl := currentLeaderTable(stores)
+		if curTbl == nil {
+			return false
+		}
+		cur, ok := curTbl.Shard(runShardID)
 		if !ok || len(cur.InSync) != 3 || !slices.Contains(cur.InSync, victimID) || len(cur.Expanding) != 0 {
 			return false
 		}

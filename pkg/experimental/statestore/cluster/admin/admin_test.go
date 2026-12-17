@@ -792,7 +792,7 @@ func TestAdminClientMutatingOperations(t *testing.T) {
 	require.Eventually(t, func() bool {
 		cur := leaderNode.coord.Table()
 		sr, ok := cur.Shard(runShardID)
-		if !ok || sr.MinCommittedTerm < sr.Term || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
+		if !ok || sr.MinCommittedTerm < sr.Term || len(sr.Replicas) != 2 || len(sr.InSync) != 2 || len(sr.Expanding) != 0 {
 			return false
 		}
 		var cand string
