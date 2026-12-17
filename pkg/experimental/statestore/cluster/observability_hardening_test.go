@@ -927,6 +927,11 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 	beforeFlushOKCnt, _ := clusterMetricValue(t, "inngest_statestore_cold_flushes_total", map[string]string{"result": "ok"})
 	beforeFlushErrCnt, _ := clusterMetricValue(t, "inngest_statestore_cold_flushes_total", map[string]string{"result": "err"})
 	beforeDefragOKCnt, _ := clusterMetricValue(t, "inngest_statestore_cold_defrags_total", map[string]string{"result": "ok"})
+	other := map[string]string{"reason": "other"}
+	beforeRunBytes, _ := clusterMetricValue(t, "inngest_statestore_cold_run_flush_bytes_total", other)
+	beforeDeletes, _ := clusterMetricValue(t, "inngest_statestore_run_age_at_delete_total", nil)
+	beforeRecycled, _ := clusterMetricValue(t, "inngest_statestore_cold_defrag_recycled_bytes_total", nil)
+	beforeCopied, _ := clusterMetricValue(t, "inngest_statestore_cold_defrag_copied_bytes_total", nil)
 
 	// 1. Write enough runs and flush them to cold to seal at least one cold block (BlockSize = 4 MiB)
 	// so DefragStep can defragment a sealed block with dead bytes.
@@ -957,6 +962,31 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 			t.Fatalf("DeleteRecord(%s): %v", flushedIDs[i], err)
 		}
 	}
+	checkGauges := func(open bool) {
+		t.Helper()
+		n.FlushMetrics(ctx, open)
+		var st cold.StoreStats
+		if open {
+			st = eng.ColdStats()
+		}
+		for metric, want := range map[string]int64{
+			"cold_live_bytes":                     st.LiveBytes,
+			"cold_nonlive_bytes":                  st.NonliveBytes,
+			"cold_defrag_eligible_blocks":         st.DefragEligibleBlocks,
+			"cold_defrag_zero_live_blocks":        st.DefragZeroLiveBlocks,
+			"cold_defrag_eligible_nonlive_bytes":  st.DefragEligibleNonliveBytes,
+			"cold_defrag_oldest_eligible_seconds": st.DefragOldestEligibleSeconds,
+		} {
+			if got, ok := clusterGaugeValue(t, "inngest_statestore_"+metric, nil); !ok || got != want {
+				t.Fatalf("%s = (%d, %t), want %d", metric, got, ok, want)
+			}
+		}
+	}
+	checkGauges(true)
+	if sd, ok := n.ShardDebug(runSID); !ok || sd.ColdDefragEligibleBlocks == 0 || sd.ColdLiveBytes == 0 ||
+		sd.ColdDefragEligibleNonliveBytes == 0 || sd.ColdDefragOldestEligibleSeconds == 0 {
+		t.Fatalf("missing cold backlog in shard debug %+v", sd)
+	}
 	defragRes, err := eng.DefragStep()
 	if err != nil {
 		t.Fatalf("DefragStep: %v", err)
@@ -965,8 +995,7 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 		t.Fatalf("expected DefragStep to process a sealed block, got %+v", defragRes)
 	}
 
-	// First flush: verify all three cold histograms and ok counters advance.
-	n.FlushMetrics(ctx, true)
+	checkGauges(true)
 
 	afterReadOKHist, _ := clusterHistCount(t, "inngest_statestore_cold_read_duration", map[string]string{"result": "ok"})
 	afterFlushHist, _ := clusterHistCount(t, "inngest_statestore_cold_flush_duration", nil)
@@ -1014,6 +1043,20 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 	if got, _ := clusterMetricValue(t, "inngest_statestore_cold_defrags_total", map[string]string{"result": "ok"}); got != afterDefragOKCnt {
 		t.Fatalf("cold_defrags_total{result=ok} double-counted: %d != %d", got, afterDefragOKCnt)
 	}
+
+	if got, _ := clusterMetricValue(t, "inngest_statestore_cold_run_flush_bytes_total", other); got-beforeRunBytes != int64(eng.ColdFlushBytes().Other) || got == beforeRunBytes {
+		t.Fatalf("run flush bytes delta = %d, want %d", got-beforeRunBytes, eng.ColdFlushBytes().Other)
+	}
+	if got, _ := clusterMetricValue(t, "inngest_statestore_run_age_at_delete_total", nil); got-beforeDeletes != numRuns-5 {
+		t.Fatalf("run age count delta = %d, want %d", got-beforeDeletes, numRuns-5)
+	}
+	if got, _ := clusterMetricValue(t, "inngest_statestore_cold_defrag_recycled_bytes_total", nil); got-beforeRecycled != cold.BlockSize {
+		t.Fatalf("recycled bytes delta = %d, want %d", got-beforeRecycled, cold.BlockSize)
+	}
+	if got, _ := clusterMetricValue(t, "inngest_statestore_cold_defrag_copied_bytes_total", nil); got-beforeCopied != defragRes.BytesCopied || got == beforeCopied {
+		t.Fatalf("copied bytes delta = %d, want %d", got-beforeCopied, defragRes.BytesCopied)
+	}
+	checkGauges(false)
 
 	// 2. Inject a read error on coldFS and trigger a cold read error.
 	coldFS.InjectReadError(sim.ErrInjectedIO, 1)

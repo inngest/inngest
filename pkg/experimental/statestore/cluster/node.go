@@ -2131,6 +2131,8 @@ func (n *Node) walAboveFastReclaimThreshold() bool {
 	return wst.SealedSegments > 0 && wst.CurrentDiskBytes >= n.walFastReclaimThresholdBytes()
 }
 
+// syncRunWALBudgets uses the WAL volume for checkpoint limits and the
+// data volume for defrag.  either volume can fill while the other stays free.
 func (n *Node) syncRunWALBudgets() {
 	if n.walCoord == nil {
 		return
@@ -2142,8 +2144,13 @@ func (n *Node) syncRunWALBudgets() {
 	if snap == nil {
 		return
 	}
+	free, total, _ := n.walCoord.DataDiskSpaceSnapshot()
 	for _, ms := range *snap {
-		if ms.eng != nil && !ms.eng.HasCustomWALCheckpointBudget() && ms.eng.WALCheckpointBudget() != wm {
+		if ms.eng == nil {
+			continue
+		}
+		ms.eng.SetDefragDiskSpace(free, total)
+		if !ms.eng.HasCustomWALCheckpointBudget() && ms.eng.WALCheckpointBudget() != wm {
 			ms.eng.SetWALCheckpointBudget(wm)
 		}
 	}

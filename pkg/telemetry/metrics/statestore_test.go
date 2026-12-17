@@ -57,6 +57,11 @@ func TestStatestoreMetrics(t *testing.T) {
 		"cold_reads_total":                     {fn: IncrStatestoreColdReadsCounter},
 		"cold_flushes_total":                   {fn: IncrStatestoreColdFlushesCounter},
 		"cold_flush_bytes_total":               {fn: IncrStatestoreColdFlushBytesCounter, unit: "By"},
+		"cold_defrag_recycled_bytes_total":     {fn: IncrStatestoreColdDefragRecycledBytesCounter, unit: "By"},
+		"cold_defrag_copied_bytes_total":       {fn: IncrStatestoreColdDefragCopiedBytesCounter, unit: "By"},
+		"cold_defrag_aborts_total":             {fn: IncrStatestoreColdDefragAbortsCounter},
+		"cold_run_flush_bytes_total":           {fn: IncrStatestoreColdRunFlushBytesCounter, unit: "By"},
+		"run_age_at_delete_total":              {fn: IncrStatestoreRunAgeAtDeleteCounter},
 		"cold_defrags_total":                   {fn: IncrStatestoreColdDefragsCounter},
 		"wal_bytes_written_total":              {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
 		"wal_batches_total":                    {fn: IncrStatestoreWALBatchesCounter},
@@ -136,6 +141,14 @@ func TestStatestoreMetrics(t *testing.T) {
 		"run_index_soft_pressure":           {fn: GaugeStatestoreRunIndexSoftPressure},
 		"run_index_max_sprig_fill_permille": {fn: GaugeStatestoreRunIndexMaxSprigFillPermille},
 		"cold_disk_bytes":                   {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
+
+		"cold_live_bytes":                     {fn: GaugeStatestoreColdLiveBytes, unit: "By"},
+		"cold_nonlive_bytes":                  {fn: GaugeStatestoreColdNonliveBytes, unit: "By"},
+		"cold_defrag_eligible_blocks":         {fn: GaugeStatestoreColdDefragEligibleBlocks},
+		"cold_defrag_zero_live_blocks":        {fn: GaugeStatestoreColdDefragZeroLiveBlocks},
+		"cold_defrag_eligible_nonlive_bytes":  {fn: GaugeStatestoreColdDefragEligibleNonliveBytes, unit: "By"},
+		"cold_defrag_oldest_eligible_seconds": {fn: GaugeStatestoreColdDefragOldestEligibleSeconds, unit: "s"},
+
 		"cold_blocks":                       {fn: GaugeStatestoreColdBlocks},
 		"cold_halted":                       {fn: GaugeStatestoreColdHalted},
 		"wal_bytes":                         {fn: GaugeStatestoreWALBytes, unit: "By"},
@@ -408,6 +421,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreRunIndexReplayOverdraftsCounter(ctx, 1, cOpt)
 	IncrStatestoreRunMaintenanceErrorsCounter(ctx, 1, cOpt)
 	GaugeStatestoreColdDiskBytes(ctx, 8192, gOpt)
+	GaugeStatestoreColdLiveBytes(ctx, 1, gOpt)
+	GaugeStatestoreColdNonliveBytes(ctx, 1, gOpt)
+	GaugeStatestoreColdDefragEligibleBlocks(ctx, 1, gOpt)
+	GaugeStatestoreColdDefragZeroLiveBlocks(ctx, 1, gOpt)
+	GaugeStatestoreColdDefragEligibleNonliveBytes(ctx, 1, gOpt)
+	GaugeStatestoreColdDefragOldestEligibleSeconds(ctx, 1, gOpt)
 	GaugeStatestoreColdBlocks(ctx, 2, gOpt)
 	GaugeStatestoreColdHalted(ctx, 0, gOpt)
 	IncrStatestoreColdReadsCounter(ctx, 1, cOpt)
@@ -415,6 +434,11 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreColdFlushesCounter(ctx, 1, cOpt)
 	IncrStatestoreColdFlushBytesCounter(ctx, 1024, cOpt)
 	HistogramStatestoreColdFlushDuration(ctx, 5*time.Millisecond, hOpt)
+	IncrStatestoreColdDefragRecycledBytesCounter(ctx, 1, cOpt)
+	IncrStatestoreColdDefragCopiedBytesCounter(ctx, 1, cOpt)
+	IncrStatestoreColdDefragAbortsCounter(ctx, 1, cOpt)
+	IncrStatestoreColdRunFlushBytesCounter(ctx, 1, cOpt)
+	IncrStatestoreRunAgeAtDeleteCounter(ctx, 1, cOpt)
 	IncrStatestoreColdDefragsCounter(ctx, 1, cOpt)
 	HistogramStatestoreColdDefragDuration(ctx, 20*time.Millisecond, hOpt)
 	GaugeStatestoreWALBytes(ctx, 16384, gOpt)
@@ -514,6 +538,17 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NotEmpty(t, families)
 
 	expected := map[string]float64{
+		"inngest_statestore_cold_live_bytes":                                 1,
+		"inngest_statestore_cold_nonlive_bytes":                              1,
+		"inngest_statestore_cold_defrag_eligible_blocks":                     1,
+		"inngest_statestore_cold_defrag_zero_live_blocks":                    1,
+		"inngest_statestore_cold_defrag_eligible_nonlive_bytes":              1,
+		"inngest_statestore_cold_defrag_oldest_eligible_seconds":             1,
+		"inngest_statestore_cold_defrag_recycled_bytes_total":                1,
+		"inngest_statestore_cold_defrag_copied_bytes_total":                  1,
+		"inngest_statestore_cold_defrag_aborts_total":                        1,
+		"inngest_statestore_cold_run_flush_bytes_total":                      1,
+		"inngest_statestore_run_age_at_delete_total":                         1,
 		"inngest_statestore_kv_pebble_stall_duration_microseconds_total":     300,
 		"inngest_statestore_kv_pebble_stalled_batches_total":                 2,
 		"inngest_statestore_kv_commit_waits_total":                           1,
@@ -541,5 +576,5 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 		}
 	}
 	require.Empty(t, expected)
-	require.Equal(t, 133, statestoreCount)
+	require.Equal(t, 144, statestoreCount)
 }

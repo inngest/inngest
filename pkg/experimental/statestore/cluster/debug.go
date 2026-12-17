@@ -180,6 +180,16 @@ type ShardDebug struct {
 	Peers                       []PeerReplDebug     `json:"peers,omitempty"`
 	TopKSummary                 *topk.TopKSnapshot  `json:"topk_summary,omitempty"`
 
+	ColdLiveBytes                   int64  `json:"cold_live_bytes,omitempty"`
+	ColdNonliveBytes                int64  `json:"cold_nonlive_bytes,omitempty"`
+	ColdDefragEligibleBlocks        int64  `json:"cold_defrag_eligible_blocks,omitempty"`
+	ColdDefragZeroLiveBlocks        int64  `json:"cold_defrag_zero_live_blocks,omitempty"`
+	ColdDefragEligibleNonliveBytes  int64  `json:"cold_defrag_eligible_nonlive_bytes,omitempty"`
+	ColdDefragOldestEligibleSeconds int64  `json:"cold_defrag_oldest_eligible_seconds,omitempty"`
+	ColdDefragCopiedBytes           uint64 `json:"cold_defrag_copied_bytes,omitempty"`
+	ColdDefragAborts                uint64 `json:"cold_defrag_aborts,omitempty"`
+	ColdDefraggedBlocks             int64  `json:"cold_defragged_blocks,omitempty"`
+
 	QueueOverlayBytes  int64                        `json:"queue_overlay_bytes,omitempty"`
 	QueueOverlayBudget int64                        `json:"queue_overlay_budget,omitempty"`
 	QueueColdReads     *coldqueue.InspectionStats   `json:"queue_cold_reads,omitempty"`
@@ -566,10 +576,19 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.HotSlabBytes = ss.AllocatedBytes
 		sd.HotSlabCapacity = int64(ss.TotalSlabs) * engine.SlabSize
 
-		cs := ms.eng.ColdStats()
+		es, cs := ms.eng.StatsWithCold()
 		sd.ColdBlocks = cs.AllocatedColdBlocks + cs.AllocatedJumboBlocks
 
-		es := ms.eng.Stats()
+		sd.ColdLiveBytes = cs.LiveBytes
+		sd.ColdNonliveBytes = cs.NonliveBytes
+		sd.ColdDefragEligibleBlocks = cs.DefragEligibleBlocks
+		sd.ColdDefragZeroLiveBlocks = cs.DefragZeroLiveBlocks
+		sd.ColdDefragEligibleNonliveBytes = cs.DefragEligibleNonliveBytes
+		sd.ColdDefragOldestEligibleSeconds = cs.DefragOldestEligibleSeconds
+		sd.ColdDefragCopiedBytes = cs.DefragCopiedBytes
+		sd.ColdDefragAborts = cs.DefragAborts
+		sd.ColdDefraggedBlocks = cs.DefraggedBlocks
+
 		sd.MaintErrors = es.MaintErrors
 		sd.MaintErrorsByStage = es.MaintErrorsByStage
 		sd.LastMaintErr = es.LastMaintErr

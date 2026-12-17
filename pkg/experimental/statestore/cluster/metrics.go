@@ -810,6 +810,7 @@ type nodeMetrics struct {
 	prevKVMetrics                KVNodeMetrics
 	prevKVHealth                 map[uint32]KVHealthStats
 	prevIdemHealth               map[uint32]IdemHealthStats
+	prevColdReclaim              map[uint32]coldReclaimCounters
 	prevColdPreads               map[uint32]int64
 	prevColdPwrites              map[uint32]int64
 	prevColdWriteBytes           map[uint32]int64
@@ -1644,6 +1645,16 @@ func (n *Node) flushTransportMetrics(
 	}
 }
 
+var coldFlushReasons = [...]string{"age", "pressure", "wal_budget", "restart", "other"}
+var runDeleteAges = [...]string{"0_1s", "1_10s", "10_60s", "1_5m", "5_15m", "15_60m", "1_24h", "over_24h"}
+
+type coldReclaimCounters struct {
+	copiedBytes uint64
+	aborts      uint64
+	flushBytes  [len(coldFlushReasons)]uint64
+	deleteAges  [len(runDeleteAges)]uint64
+}
+
 func (n *Node) flushShardAndStorageMetrics(
 	ctx context.Context,
 	open bool,
@@ -1685,6 +1696,16 @@ func (n *Node) flushShardAndStorageMetrics(
 		runArenaOverLimitBytes        int64
 		queueArenaOverLimitBytes      int64
 		coldDiskBytes                 int64
+		coldLiveBytes                 int64
+		coldNonliveBytes              int64
+		coldDefragEligibleBlocks      int64
+		coldDefragZeroLiveBlocks      int64
+		coldEligibleNonliveBytes      int64
+		coldOldestEligibleSeconds     int64
+		coldCopiedBytesDelta          int64
+		coldAbortsDelta               int64
+		coldFlushBytesByReason        [len(coldFlushReasons)]int64
+		runDeleteAgeDelta             [len(runDeleteAges)]int64
 		jumboDiskBytes                int64
 		coldBlocksAlloc               int64
 		coldBlocksJumbo               int64
@@ -1799,6 +1820,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		type runShardSnap struct {
 			shardID            uint32
 			coldStats          cold.StoreStats
+			reclaim            coldReclaimCounters
 			earlyTombEvictions uint64
 		}
 		type admissionSnap struct {
@@ -1834,10 +1856,17 @@ func (n *Node) flushShardAndStorageMetrics(
 			}
 			if ms.eng != nil {
 				cs := ms.eng.ColdStats()
+				flush := ms.eng.ColdFlushBytes()
 				ist := ms.eng.IndexStats()
 				runSnaps = append(runSnaps, runShardSnap{
-					shardID:            ms.shardID,
-					coldStats:          cs,
+					shardID:   ms.shardID,
+					coldStats: cs,
+					reclaim: coldReclaimCounters{
+						copiedBytes: cs.DefragCopiedBytes,
+						aborts:      cs.DefragAborts,
+						flushBytes:  [...]uint64{flush.Age, flush.Pressure, flush.WALBudget, flush.Restart, flush.Other},
+						deleteAges:  ms.eng.RunAgeAtDeleteHistogram(),
+					},
 					earlyTombEvictions: ist.EarlyTombEvictions,
 				})
 				durBuckets := ms.eng.DrainColdOpDurations()
@@ -1876,6 +1905,12 @@ func (n *Node) flushShardAndStorageMetrics(
 					hotSlabFreeSlabs += int64(ss.FreeSlabs)
 
 					coldDiskBytes += cs.AllocatedColdBlocks * cold.BlockSize
+					coldLiveBytes += cs.LiveBytes
+					coldNonliveBytes += cs.NonliveBytes
+					coldDefragEligibleBlocks += cs.DefragEligibleBlocks
+					coldDefragZeroLiveBlocks += cs.DefragZeroLiveBlocks
+					coldEligibleNonliveBytes += cs.DefragEligibleNonliveBytes
+					coldOldestEligibleSeconds = max(coldOldestEligibleSeconds, cs.DefragOldestEligibleSeconds)
 					jumboDiskBytes += cs.AllocatedJumboBlocks * cold.BlockSize
 					coldBlocksAlloc += cs.AllocatedColdBlocks
 					coldBlocksJumbo += cs.AllocatedJumboBlocks
@@ -1944,10 +1979,23 @@ func (n *Node) flushShardAndStorageMetrics(
 			m.prevColdDefragErrors = make(map[uint32]uint64, len(runSnaps))
 			m.prevEarlyTombEvictions = make(map[uint32]uint64, len(runSnaps))
 		}
+		if m.prevColdReclaim == nil {
+			m.prevColdReclaim = make(map[uint32]coldReclaimCounters, len(runSnaps))
+		}
 		mountedRunIDs := make(map[uint32]struct{}, len(runSnaps))
 		for _, snap := range runSnaps {
 			mountedRunIDs[snap.shardID] = struct{}{}
 			cs := snap.coldStats
+			prev := m.prevColdReclaim[snap.shardID]
+			coldCopiedBytesDelta += uint64Delta(snap.reclaim.copiedBytes, prev.copiedBytes)
+			coldAbortsDelta += uint64Delta(snap.reclaim.aborts, prev.aborts)
+			for i, count := range snap.reclaim.flushBytes {
+				coldFlushBytesByReason[i] += uint64Delta(count, prev.flushBytes[i])
+			}
+			for i, count := range snap.reclaim.deleteAges {
+				runDeleteAgeDelta[i] += uint64Delta(count, prev.deleteAges[i])
+			}
+			m.prevColdReclaim[snap.shardID] = snap.reclaim
 			if prev, ok := m.prevColdPreads[snap.shardID]; ok && cs.PreadCount >= prev {
 				coldReadsDelta += cs.PreadCount - prev
 			} else {
@@ -1999,6 +2047,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		}
 		for sid := range m.prevColdPreads {
 			if _, ok := mountedRunIDs[sid]; !ok {
+				delete(m.prevColdReclaim, sid)
 				delete(m.prevColdPreads, sid)
 				delete(m.prevColdPwrites, sid)
 				delete(m.prevColdWriteBytes, sid)
@@ -2137,6 +2186,12 @@ func (n *Node) flushShardAndStorageMetrics(
 	gauge(metrics.GaugeStatestoreHotSlabFreeSlabs, hotSlabFreeSlabs, nil)
 	gauge(metrics.GaugeStatestoreArenaOverLimitBytes, runArenaOverLimitBytes, map[string]any{"kind": "run"})
 	gauge(metrics.GaugeStatestoreArenaOverLimitBytes, queueArenaOverLimitBytes, map[string]any{"kind": "queue"})
+	gauge(metrics.GaugeStatestoreColdLiveBytes, coldLiveBytes, nil)
+	gauge(metrics.GaugeStatestoreColdNonliveBytes, coldNonliveBytes, nil)
+	gauge(metrics.GaugeStatestoreColdDefragEligibleBlocks, coldDefragEligibleBlocks, nil)
+	gauge(metrics.GaugeStatestoreColdDefragZeroLiveBlocks, coldDefragZeroLiveBlocks, nil)
+	gauge(metrics.GaugeStatestoreColdDefragEligibleNonliveBytes, coldEligibleNonliveBytes, nil)
+	gauge(metrics.GaugeStatestoreColdDefragOldestEligibleSeconds, coldOldestEligibleSeconds, nil)
 	gauge(metrics.GaugeStatestoreColdDiskBytes, coldDiskBytes, map[string]any{"block_kind": "cold"})
 	gauge(metrics.GaugeStatestoreColdDiskBytes, jumboDiskBytes, map[string]any{"block_kind": "jumbo"})
 	gauge(metrics.GaugeStatestoreColdBlocks, coldBlocksAlloc, map[string]any{"state": "allocated"})
@@ -2152,6 +2207,19 @@ func (n *Node) flushShardAndStorageMetrics(
 	counter(metrics.IncrStatestoreColdFlushesCounter, coldFlushesDelta, map[string]any{"result": "ok"})
 	counter(metrics.IncrStatestoreColdFlushesCounter, coldWriteErrsDelta, map[string]any{"result": "err"})
 	counter(metrics.IncrStatestoreColdFlushBytesCounter, coldFlushBytes, nil)
+	for i, count := range coldFlushBytesByReason {
+		if count > 0 {
+			counter(metrics.IncrStatestoreColdRunFlushBytesCounter, count, map[string]any{"reason": coldFlushReasons[i]})
+		}
+	}
+	for i, count := range runDeleteAgeDelta {
+		if count > 0 {
+			counter(metrics.IncrStatestoreRunAgeAtDeleteCounter, count, map[string]any{"age": runDeleteAges[i]})
+		}
+	}
+	counter(metrics.IncrStatestoreColdDefragRecycledBytesCounter, coldDefragsDelta*cold.BlockSize, nil)
+	counter(metrics.IncrStatestoreColdDefragCopiedBytesCounter, coldCopiedBytesDelta, nil)
+	counter(metrics.IncrStatestoreColdDefragAbortsCounter, coldAbortsDelta, nil)
 	counter(metrics.IncrStatestoreColdDefragsCounter, coldDefragsDelta, map[string]any{"result": "ok"})
 	counter(metrics.IncrStatestoreColdDefragsCounter, coldDefragErrsDelta, map[string]any{"result": "err"})
 	flushDurationBuckets(ctx, coldReadOKBuckets[:], metrics.StatestoreLatencyBoundaries, m.coldReadDurPrep[resOK])

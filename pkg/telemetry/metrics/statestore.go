@@ -281,7 +281,51 @@ func IncrStatestoreRunMaintenanceErrorsCounter(ctx context.Context, n int64, opt
 }
 
 func GaugeStatestoreColdDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "cold_disk_bytes", "Disk bytes occupied by allocated cold and jumbo blocks, tagged by block_kind", "By", opts)
+	statestoreGauge(ctx, val, "cold_disk_bytes", "Capacity in allocated cold and jumbo blocks in bytes, tagged by block_kind", "By", opts)
+}
+
+func GaugeStatestoreColdLiveBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_live_bytes", "Live record bytes in allocated standard cold blocks", "By", opts)
+}
+
+func GaugeStatestoreColdNonliveBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_nonlive_bytes", "Allocated standard cold block capacity outside live records, including metadata and unused space", "By", opts)
+}
+
+func GaugeStatestoreColdDefragEligibleBlocks(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_defrag_eligible_blocks", "Unpinned sealed standard cold blocks eligible for defragmentation", "", opts)
+}
+
+func GaugeStatestoreColdDefragZeroLiveBlocks(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_defrag_zero_live_blocks", "Eligible standard cold blocks with zero live record bytes", "", opts)
+}
+
+func GaugeStatestoreColdDefragEligibleNonliveBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_defrag_eligible_nonlive_bytes", "Eligible standard cold block capacity outside live records", "By", opts)
+}
+
+func GaugeStatestoreColdDefragOldestEligibleSeconds(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_defrag_oldest_eligible_seconds", "Time since creation of the oldest eligible standard cold block in seconds", "s", opts)
+}
+
+func IncrStatestoreColdDefragRecycledBytesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "cold_defrag_recycled_bytes_total", "Gross standard cold block capacity recycled by defragmentation", "By", opts)
+}
+
+func IncrStatestoreColdDefragCopiedBytesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "cold_defrag_copied_bytes_total", "Live record bytes copied during defragmentation", "By", opts)
+}
+
+func IncrStatestoreColdDefragAbortsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "cold_defrag_aborts_total", "Cold defragmentation attempts aborted to protect records", "", opts)
+}
+
+func IncrStatestoreColdRunFlushBytesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "cold_run_flush_bytes_total", "Synced run bytes written to cold storage by flush reason", "By", opts)
+}
+
+func IncrStatestoreRunAgeAtDeleteCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_age_at_delete_total", "Runs deleted by age range at deletion", "", opts)
 }
 
 func GaugeStatestoreColdBlocks(ctx context.Context, val int64, opts GaugeOpt) {
@@ -313,11 +357,11 @@ func PrepareStatestoreColdReadDuration(ctx context.Context, opts HistogramOpt) (
 }
 
 func IncrStatestoreColdFlushesCounter(ctx context.Context, n int64, opts CounterOpt) {
-	statestoreCounter(ctx, n, "cold_flushes_total", "Hot-to-cold record flushes completed, tagged by result", "", opts)
+	statestoreCounter(ctx, n, "cold_flushes_total", "Cold writes including defragmentation and metadata, tagged by result", "", opts)
 }
 
 func IncrStatestoreColdFlushBytesCounter(ctx context.Context, n int64, opts CounterOpt) {
-	statestoreCounter(ctx, n, "cold_flush_bytes_total", "Bytes written during hot-to-cold flushes", "By", opts)
+	statestoreCounter(ctx, n, "cold_flush_bytes_total", "All cold writes including defragmentation and metadata in bytes", "By", opts)
 }
 
 func statestoreColdFlushDurationOpt(opts HistogramOpt) HistogramOpt {
