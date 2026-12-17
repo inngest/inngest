@@ -3952,6 +3952,14 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		_ = ms.closeStore()
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
 	}
+	// Pre-latch empty-disk catchup before mountShardsParallel publishes this
+	// ModeInit replica to n.replicasSnap, closing the window where an in-flight
+	// primary batch arrives prior to ApplyTable and records a false lsn_gap.
+	if sr.MinCommittedTerm > 0 {
+		if walTerm, walLSN, _ := rep.durableWALState(); walTerm == 0 && walLSN == 0 {
+			rep.follower.SetEmptyDiskNeedsCatchup()
+		}
+	}
 	if n.walCoord != nil {
 		n.walCoord.SetShardAutoSync(sr.ShardID, len(sr.InSync) <= 1)
 	}

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"strings"
 	"testing"
@@ -89,4 +90,71 @@ func TestFollowerOverlapBeforeKVReset(t *testing.T) {
 	require.True(t, ack.OK, ack.ErrMsg)
 	require.Equal(t, r3.PrefixHash, ack.PrefixHash)
 	require.Equal(t, r3.LSN, ack.DurableLSN)
+}
+
+func TestMountEmptyShardPreLatchesCatchupBeforeApplyTable(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	node, err := NewNode(NodeConfig{
+		NodeID:     "n3-d0",
+		Addr:       "n3-d0:9000",
+		ShardKinds: NewShardKindSet(ShardKindKV),
+		InMemory:   true,
+		Clock:      clk,
+		KeyTTL:     24 * time.Hour,
+	})
+	require.NoError(t, err)
+	defer func() { _ = node.Close() }()
+
+	// Case 1: Empty shard joined to an already-committed shard (MinCommittedTerm > 0).
+	// A primary batch arriving in ModeInit before ApplyTable runs must return
+	// NeedCatchup without recording a false lsn_gap divergence.
+	msCommitted, err := node.openShardForMount(ShardRow{
+		ShardID:          1,
+		Kind:             ShardKindKV,
+		Term:             1,
+		MinCommittedTerm: 1,
+		Primary:          "n0-d0",
+		Replicas:         []string{"n0-d0", "n1-d0", "n2-d0", "n3-d0"},
+		InSync:           []string{"n0-d0", "n1-d0", "n2-d0"},
+	}, 0, nil)
+	require.NoError(t, err)
+	defer func() {
+		msCommitted.replica.Stop()
+		_ = msCommitted.closeStore()
+	}()
+	require.Equal(t, ModeInit, msCommitted.replica.Mode())
+	require.True(t, msCommitted.replica.follower.NeedsCatchup())
+
+	before := followerDivergences(t, "lsn_gap")
+	payload := EncodeReplBatch(ReplBatchMsg{
+		ShardID: 1,
+		Term:    1,
+		Epoch:   5,
+		Records: []wal.Record{{ShardID: 1, Term: 1, LSN: 5000, PrefixHash: 0xdeadbeef}},
+	})
+	respMsgID, respPayload, err := msCommitted.replica.HandleRPC(context.Background(), MsgReplBatch, payload)
+	require.NoError(t, err)
+	require.Equal(t, MsgReplAck, respMsgID)
+	ack, err := DecodeReplAck(respPayload)
+	require.NoError(t, err)
+	require.False(t, ack.OK)
+	require.True(t, ack.NeedCatchup)
+	require.Equal(t, before, followerDivergences(t, "lsn_gap"), "pre-ApplyTable batch on empty joined replica must not record lsn_gap")
+
+	// Case 2: Brand-new virgin shard (MinCommittedTerm == 0) must NOT pre-latch catchup.
+	msVirgin, err := node.openShardForMount(ShardRow{
+		ShardID:          2,
+		Kind:             ShardKindKV,
+		Term:             1,
+		MinCommittedTerm: 0,
+		Primary:          "n0-d0",
+		Replicas:         []string{"n0-d0", "n1-d0", "n2-d0"},
+		InSync:           []string{"n0-d0", "n1-d0", "n2-d0"},
+	}, 0, nil)
+	require.NoError(t, err)
+	defer func() {
+		msVirgin.replica.Stop()
+		_ = msVirgin.closeStore()
+	}()
+	require.False(t, msVirgin.replica.follower.NeedsCatchup())
 }
