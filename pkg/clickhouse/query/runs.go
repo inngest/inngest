@@ -595,15 +595,22 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 	var totalScanned uint
 	for {
 		batchLimit := limit
-		var scanCap uint
+		var (
+			scanCap    uint
+			hasScanCap bool
+		)
 		if rq.matcher != nil && maxCELRunsScan > 0 {
+			if totalScanned > uint(maxCELRunsScan) {
+				return nil, fmt.Errorf("%w: scanned more than %d candidate runs; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELRunsScan)
+			}
 			remaining := uint(maxCELRunsScan) - totalScanned
 			scanCap = remaining
+			hasScanCap = true
 			if batchLimit == 0 || batchLimit > remaining+1 {
 				batchLimit = remaining + 1
 			}
 		}
-		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderCol, orderDir, seekWhere, seekArgs, batchLimit, scanCap, &out)
+		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderCol, orderDir, seekWhere, seekArgs, batchLimit, scanCap, hasScanCap, &out)
 		if err != nil {
 			return nil, err
 		}
@@ -624,6 +631,7 @@ func (m *Manager) getTraceRunsBatch(
 	seekArgs []any,
 	limit uint,
 	scanCap uint,
+	hasScanCap bool,
 	out *[]*cqrs.TraceRun,
 ) (uint, *cqrs.TraceRun, error) {
 	needInputs := rq.matcher != nil && len(rq.matcher.eventEvals) > 0
@@ -745,7 +753,7 @@ ORDER BY %s %s, run_id ASC`,
 				return 0, nil, fmt.Errorf("chquery: scanning trace run row: %w", err)
 			}
 			scanned++
-			if scanCap > 0 && scanned > scanCap {
+			if hasScanCap && scanned > scanCap {
 				return 0, nil, fmt.Errorf("%w: scanned more than %d candidate runs; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELRunsScan)
 			}
 			last = trun

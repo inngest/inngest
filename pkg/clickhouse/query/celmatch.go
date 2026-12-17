@@ -24,10 +24,15 @@ import (
 // post-filter doesn't take a round trip per page), but at least
 // celMinCandidateBatch.
 func celCandidateBatch(items uint) uint {
+	if celCandidateBatchOverride > 0 {
+		return celCandidateBatchOverride
+	}
 	return max(items*4, celMinCandidateBatch)
 }
 
 const celMinCandidateBatch = 256
+
+var celCandidateBatchOverride uint
 
 // runCELMatcher re-checks a run candidate the same way pkg/cqrs/manager's
 // getTraceRunsFromTable does, with the same evaluator (and the same "an

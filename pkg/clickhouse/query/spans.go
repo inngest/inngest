@@ -66,8 +66,10 @@ func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.O
 		if err != nil {
 			return nil, fmt.Errorf("chquery: scanning span row: %w", err)
 		}
+		if _, seen := byID[span.SpanID]; !seen {
+			order = append(order, span.SpanID)
+		}
 		byID[span.SpanID] = span
-		order = append(order, span.SpanID)
 		if parentSpanID != "" {
 			parentOf[span.SpanID] = parentSpanID
 		}
