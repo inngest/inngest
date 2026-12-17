@@ -2411,6 +2411,395 @@ func (s *Store) WriteRun(data *ColdRunData) (_ ColdLoc, retErr error) {
 	return s.writeManifestRunWriteLocked(data)
 }
 
+// ColdDeltaWrite describes an incremental delta flush onto an existing cold run
+// at OldLoc for batched writes via Store.WriteBatch or Store.AppendDeltasBatch.
+type ColdDeltaWrite struct {
+	OldLoc        ColdLoc
+	NewGen        uint32
+	UpdatedMeta   []byte
+	UpdatedDefers []byte // nil preserves existing DeferBytes
+	NewSteps      []ColdStep
+	Summary       Summary
+}
+
+// BatchWriteOp describes a single operation in Store.WriteBatch: either a new
+// full run write (Run != nil) or an incremental delta onto an existing cold run
+// (Delta != nil). Exactly one of Run or Delta must be non-nil.
+type BatchWriteOp struct {
+	Run   *ColdRunData
+	Delta *ColdDeltaWrite
+}
+
+type stagedOldBlock struct {
+	blockID  uint32
+	blockGen uint32
+	pageCnt  uint16
+}
+
+// WriteBatch persists a mixed sequence of new runs and incremental deltas in
+// exact input order, coalescing Layout 1 RecNormalRun writes (both new runs and
+// normal-run deltas that remain within NormalRunMaxBytes) into contiguous 4 KiB-
+// aligned Pwrites with a single Fdatasync per chunk (up to 1 MiB or active block
+// capacity).
+//
+// For each staged normal-run delta, the superseded old block's LiveBytes is
+// decremented atomically under s.mu ONLY after the chunk's Pwrite + Fdatasync
+// succeeds. Large runs (Manifest + Jumbo), normal-run promotions to Manifest,
+// and Manifest deltas flush any pending staged normal-run chunk first and write
+// their Manifest/Jumbo records cleanly.
+//
+// Each Delta in ops must reference a distinct live OldLoc. If a Delta's OldLoc
+// is stale or invalid (ErrInvalidColdLoc), that item is skipped (leaving its
+// returned ColdLoc == 0 without decrementing any LiveBytes) so valid items in
+// the same batch are still persisted; WriteBatch returns ErrInvalidColdLoc if no
+// more severe error occurred. On any other mid-batch error, every non-zero entry
+// in the returned locs slice is guaranteed Fdatasync-durable on disk while zero
+// entries were not committed.
+func (s *Store) WriteBatch(ops []BatchWriteOp) (_ []ColdLoc, retErr error) {
+	if len(ops) == 0 {
+		return nil, nil
+	}
+	start := s.clock.MonoNow()
+	defer func() { s.recordFlushOp(start, retErr) }()
+
+	if err := s.beginOp(); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
+
+	locs := make([]ColdLoc, len(ops))
+
+	// Manifest compaction queues old Jumbo blocks; recycle them after writeMu
+	// is released so other writers do not wait for that I/O.
+	var queuedFrees bool
+	defer func() {
+		if queuedFrees {
+			_, _ = s.recycleQueuedBlocks()
+		}
+	}()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.checkWritable(); err != nil {
+		return locs, err
+	}
+
+	var (
+		stagedSpecs   []batchRecordSpec
+		stagedIdxs    []int
+		stagedOldDecs []stagedOldBlock
+		seenOldLocs   map[ColdLoc]struct{}
+		batchBytes    int
+		batchPages    uint16
+		firstInvalid  error
+	)
+
+	flushStaged := func() error {
+		if len(stagedSpecs) == 0 {
+			return nil
+		}
+		var onCommit func(uint32, uint64, []batchRecordResult) error
+		if len(stagedOldDecs) > 0 {
+			oldDecs := stagedOldDecs
+			onCommit = func(_ uint32, _ uint64, _ []batchRecordResult) error {
+				for _, od := range oldDecs {
+					s.decLiveBytesLocked(od.blockID, od.blockGen, od.pageCnt)
+				}
+				return nil
+			}
+		}
+		results, err := s.flushStandardBatchChunkWriteLocked(stagedSpecs, onCommit)
+		if err != nil {
+			return err
+		}
+		for i, res := range results {
+			locs[stagedIdxs[i]] = EncodeColdLoc(res.blockID, res.pageOff, res.pageCnt, false, epochToBlockGen(res.blockEpoch))
+		}
+		stagedSpecs = stagedSpecs[:0]
+		stagedIdxs = stagedIdxs[:0]
+		stagedOldDecs = stagedOldDecs[:0]
+		batchBytes = 0
+		batchPages = 0
+		return nil
+	}
+
+	stageNormalRun := func(idx int, data *ColdRunData, payloadLen int, pageCnt uint16, oldDec *stagedOldBlock) error {
+		frameBytes := int(pageCnt) * PageSize
+		if len(stagedSpecs) > 0 && batchBytes+frameBytes > coldBatchWriteMaxBytes {
+			if err := flushStaged(); err != nil {
+				return err
+			}
+		}
+
+		s.mu.RLock()
+		activeID := s.activeBlockID
+		activeCursor := s.activeCursor
+		activeEntryCnt := len(s.activeEntries)
+		s.mu.RUnlock()
+
+		if activeID != 0 {
+			neededFooterPages := footerPagesForEntries(activeEntryCnt + len(stagedSpecs) + 1)
+			footerCursor := BlockPages - int(neededFooterPages)
+			if int(activeCursor)+int(batchPages)+int(pageCnt) > footerCursor {
+				if err := flushStaged(); err != nil {
+					return err
+				}
+				if err := s.sealActiveBlockWriteLocked(); err != nil {
+					return err
+				}
+				activeID = 0
+			}
+		}
+		if activeID == 0 {
+			if err := s.initStandardBlockWriteLocked(); err != nil {
+				return err
+			}
+		}
+
+		stagedSpecs = append(stagedSpecs, batchRecordSpec{
+			recType:        RecNormalRun,
+			runID:          data.RunID,
+			gen:            data.Generation,
+			summary:        data.Summary,
+			normalData:     data,
+			payloadLen:     payloadLen,
+			pageCnt:        pageCnt,
+			countLiveBytes: true,
+		})
+		stagedIdxs = append(stagedIdxs, idx)
+		if oldDec != nil {
+			stagedOldDecs = append(stagedOldDecs, *oldDec)
+		}
+		batchBytes += frameBytes
+		batchPages += pageCnt
+		return nil
+	}
+
+	for i := range ops {
+		op := ops[i]
+		if (op.Run == nil) == (op.Delta == nil) {
+			if fErr := flushStaged(); fErr != nil {
+				return locs, fErr
+			}
+			return locs, ErrCorruptData
+		}
+
+		if op.Run != nil {
+			data := op.Run
+			useNormal, err := shouldUseNormalRun(data)
+			if err != nil {
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, err
+			}
+			if !useNormal {
+				if err := flushStaged(); err != nil {
+					return locs, err
+				}
+				loc, err := s.writeManifestRunWriteLocked(data)
+				if err != nil {
+					return locs, err
+				}
+				locs[i] = loc
+				continue
+			}
+
+			payloadLen, err := normalRunPayloadSize(data)
+			if err != nil {
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, err
+			}
+			pageCnt := pagesForBytes(RecordHeaderSize + payloadLen)
+			if int(pageCnt) > BlockPages-2 {
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, ErrRunTooLarge
+			}
+			if err := stageNormalRun(i, data, payloadLen, pageCnt, nil); err != nil {
+				return locs, err
+			}
+			continue
+		}
+
+		d := op.Delta
+		if d.OldLoc.IsZero() {
+			if firstInvalid == nil {
+				firstInvalid = ErrInvalidColdLoc
+			}
+			continue
+		}
+		if seenOldLocs == nil {
+			seenOldLocs = make(map[ColdLoc]struct{}, len(ops))
+		}
+		if _, dup := seenOldLocs[d.OldLoc]; dup {
+			if firstInvalid == nil {
+				firstInvalid = ErrInvalidColdLoc
+			}
+			continue
+		}
+		seenOldLocs[d.OldLoc] = struct{}{}
+		for _, st := range d.NewSteps {
+			if len(st.Data) > MaxStepBytes {
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, ErrStepTooLarge
+			}
+		}
+
+		oldBlockID, oldPageOff, oldPageCnt, isManifest, oldBlockGen := DecodeColdLoc(d.OldLoc)
+		s.mu.RLock()
+		if err := s.checkWritableLocked(); err != nil {
+			s.mu.RUnlock()
+			return locs, err
+		}
+		oldMeta, ok := s.blocks[oldBlockID]
+		if !ok || oldMeta.State == BlockFree || oldMeta.recycling || epochToBlockGen(oldMeta.BlockEpoch) != oldBlockGen {
+			s.mu.RUnlock()
+			if firstInvalid == nil {
+				firstInvalid = ErrInvalidColdLoc
+			}
+			continue
+		}
+		oldBlockEpoch := oldMeta.BlockEpoch
+		// Defrag recycles blocks without writeMu, so pin oldMeta while reading
+		// the old record off s.mu.
+		oldMeta.readPins.Add(1)
+		s.mu.RUnlock()
+
+		if !isManifest {
+			runData, err := s.readNormalRun(oldBlockID, oldBlockEpoch, oldPageOff, oldPageCnt)
+			s.unpinBlockForRead(oldMeta)
+			if err != nil {
+				if errors.Is(err, ErrInvalidColdLoc) {
+					if firstInvalid == nil {
+						firstInvalid = err
+					}
+					continue
+				}
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, err
+			}
+			runData.Generation = d.NewGen
+			runData.Summary = d.Summary
+			runData.MetaBytes = d.UpdatedMeta
+			if d.UpdatedDefers != nil {
+				runData.DeferBytes = d.UpdatedDefers
+			}
+			for _, st := range d.NewSteps {
+				runData.Steps = append(runData.Steps, st)
+				runData.StackIDs = append(runData.StackIDs, st.ID)
+			}
+			useNormal, err := shouldUseNormalRun(runData)
+			if err != nil {
+				if fErr := flushStaged(); fErr != nil {
+					return locs, fErr
+				}
+				return locs, err
+			}
+			if useNormal {
+				payloadLen, err := normalRunPayloadSize(runData)
+				if err != nil {
+					if fErr := flushStaged(); fErr != nil {
+						return locs, fErr
+					}
+					return locs, err
+				}
+				pageCnt := pagesForBytes(RecordHeaderSize + payloadLen)
+				if int(pageCnt) > BlockPages-2 {
+					if fErr := flushStaged(); fErr != nil {
+						return locs, fErr
+					}
+					return locs, ErrRunTooLarge
+				}
+				oldDec := stagedOldBlock{
+					blockID:  oldBlockID,
+					blockGen: oldBlockGen,
+					pageCnt:  oldPageCnt,
+				}
+				if err := stageNormalRun(i, runData, payloadLen, pageCnt, &oldDec); err != nil {
+					return locs, err
+				}
+			} else {
+				if err := flushStaged(); err != nil {
+					return locs, err
+				}
+				newLoc, err := s.writeManifestRunWriteLocked(runData)
+				if err != nil {
+					return locs, err
+				}
+				s.mu.Lock()
+				s.decLiveBytesLocked(oldBlockID, oldBlockGen, oldPageCnt)
+				s.mu.Unlock()
+				locs[i] = newLoc
+			}
+			continue
+		}
+
+		// Manifest incremental delta path.
+		oldMan, err := s.readManifest(oldBlockID, oldBlockEpoch, oldPageOff, oldPageCnt)
+		s.unpinBlockForRead(oldMeta)
+		if err != nil {
+			if errors.Is(err, ErrInvalidColdLoc) {
+				if firstInvalid == nil {
+					firstInvalid = err
+				}
+				continue
+			}
+			if fErr := flushStaged(); fErr != nil {
+				return locs, fErr
+			}
+			return locs, err
+		}
+		if err := flushStaged(); err != nil {
+			return locs, err
+		}
+		newLoc, didQueueFrees, err := s.appendManifestDeltaWriteLocked(
+			d.OldLoc, oldBlockID, oldBlockGen, oldPageCnt, oldMan,
+			d.NewGen, d.UpdatedMeta, d.UpdatedDefers, d.NewSteps, d.Summary,
+		)
+		if didQueueFrees {
+			queuedFrees = true
+		}
+		if err != nil {
+			if errors.Is(err, ErrInvalidColdLoc) {
+				if firstInvalid == nil {
+					firstInvalid = err
+				}
+				continue
+			}
+			return locs, err
+		}
+		locs[i] = newLoc
+	}
+
+	if err := flushStaged(); err != nil {
+		return locs, err
+	}
+	return locs, firstInvalid
+}
+
+// AppendDeltasBatch persists multiple incremental cold deltas using the same
+// 1 MiB coalesced batching as WriteBatch (1 Fdatasync per 1 MiB for normal-run
+// deltas). See WriteBatch for exact ordering, LiveBytes, and partial-failure
+// semantics.
+func (s *Store) AppendDeltasBatch(deltas []ColdDeltaWrite) ([]ColdLoc, error) {
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+	ops := make([]BatchWriteOp, len(deltas))
+	for i := range deltas {
+		ops[i].Delta = &deltas[i]
+	}
+	return s.WriteBatch(ops)
+}
+
 // WriteRunsBatch persists multiple cold runs using coalesced 4 KiB-aligned
 // writes and a single Fdatasync per contiguous batch (up to 1 MiB or active
 // block capacity, flushing early when either limit is reached).
@@ -2844,6 +3233,28 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	if err != nil {
 		return 0, err
 	}
+	newLoc, didQueueFrees, err := s.appendManifestDeltaWriteLocked(
+		oldLoc, oldBlockID, oldBlockGen, oldPageCnt, oldMan,
+		newGen, updatedMeta, updatedDefers, newSteps, summary,
+	)
+	if didQueueFrees {
+		queuedFrees = true
+	}
+	return newLoc, err
+}
+
+func (s *Store) appendManifestDeltaWriteLocked(
+	oldLoc ColdLoc,
+	oldBlockID uint32,
+	oldBlockGen uint32,
+	oldPageCnt uint16,
+	oldMan *parsedManifest,
+	newGen uint32,
+	updatedMeta, updatedDefers []byte,
+	newSteps []ColdStep,
+	summary Summary,
+) (ColdLoc, bool, error) {
+	var queuedFrees bool
 
 	defers := oldMan.DeferBytes
 	if updatedDefers != nil {
@@ -2868,7 +3279,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		totalBytes += 2 + int64(len(st.ID)) + StepDirEntrySize + int64(stepFrameSize(st))
 	}
 	if totalBytes > MaxRunBytes+(1<<20) {
-		return 0, ErrRunTooLarge
+		return 0, false, ErrRunTooLarge
 	}
 
 	// Count how many new segments newSteps would require; if adding them would
@@ -2894,7 +3305,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	if len(oldMan.Segments)+neededNewSegs > MaxSegmentsPerManifest {
 		compacted, err := s.readManifestRunWriteLocked(oldMan)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		compacted.Generation = newGen
 		compacted.Summary = summary
@@ -2908,7 +3319,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		}
 		newLoc, err := s.writeManifestRunWriteLocked(compacted)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 
 		// The new compacted Manifest is already Fdatasync-durable; release old
@@ -2941,7 +3352,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 			}
 		}
 		s.mu.Unlock()
-		return newLoc, nil
+		return newLoc, queuedFrees, nil
 	}
 
 	segments := append([]SegmentEntry(nil), oldMan.Segments...)
@@ -2974,7 +3385,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		frame, err := encodeStepFrame(st)
 		if err != nil {
 			rollbackNew()
-			return 0, err
+			return 0, false, err
 		}
 		stackIDs = append(stackIDs, st.ID)
 		if len(st.Data) > NormalRunMaxBytes || len(frame) > NormalRunMaxBytes {
@@ -2982,7 +3393,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 			spanCount := (len(frame) + JumboUsableBytes - 1) / JumboUsableBytes
 			if firstSegIdx+spanCount > MaxSegmentsPerManifest {
 				rollbackNew()
-				return 0, ErrRunTooLarge
+				return 0, false, ErrRunTooLarge
 			}
 			for k := 0; k < spanCount; k++ {
 				start := k * JumboUsableBytes
@@ -2993,7 +3404,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 				seg, ref, err := s.writeJumboBlockWriteLocked(oldMan.RunID, newGen, uint16(k), uint16(spanCount), frame[start:end])
 				if err != nil {
 					rollbackNew()
-					return 0, err
+					return 0, false, err
 				}
 				segments = append(segments, seg)
 				newJumboRefs = append(newJumboRefs, ref)
@@ -3080,7 +3491,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 			if len(chunkBuf) > 0 && len(chunkBuf)+len(frame) > JumboUsableBytes {
 				if err := flushChunk(); err != nil {
 					rollbackNew()
-					return 0, err
+					return 0, false, err
 				}
 			}
 			chunkSteps = append(chunkSteps, stagedStep{
@@ -3093,7 +3504,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		}
 		if err := flushChunk(); err != nil {
 			rollbackNew()
-			return 0, err
+			return 0, false, err
 		}
 	}
 
@@ -3113,7 +3524,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	manPayload, err := encodeManifestPayload(newMan)
 	if err != nil {
 		rollbackNew()
-		return 0, err
+		return 0, false, err
 	}
 
 	mBlockID, mEpoch, mPageOff, mPageCnt, err := s.appendStandardRecordWriteLocked(
@@ -3121,7 +3532,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 	)
 	if err != nil {
 		rollbackNew()
-		return 0, err
+		return 0, false, err
 	}
 	newLoc := EncodeColdLoc(mBlockID, mPageOff, mPageCnt, true, epochToBlockGen(mEpoch))
 
@@ -3150,7 +3561,7 @@ func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedD
 		s.putLargeRunLocked(newLoc, buildLargeRunAccounting(oldMan.RunID, newLoc, newGen, segments))
 	}
 	s.mu.Unlock()
-	return newLoc, nil
+	return newLoc, queuedFrees, nil
 }
 
 func buildLargeRunAccounting(runID ulid.ULID, manLoc ColdLoc, gen uint32, segments []SegmentEntry) *largeRunAccounting {

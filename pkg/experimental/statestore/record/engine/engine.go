@@ -67,6 +67,21 @@ const (
 	// defaultPressureMaintKickCooldown rate-limits async maintenance wakeups
 	// triggered when hot slab usage crosses highWaterMark.
 	defaultPressureMaintKickCooldown = 100 * time.Millisecond
+
+	// defaultWALBudgetKickCooldown rate-limits async maintenance wakeups
+	// triggered when the shared WAL crosses the soft byte watermark.
+	defaultWALBudgetKickCooldown = 250 * time.Millisecond
+
+	// walBudgetSliceRuns caps how many runs FlushForWALBudget flushes while
+	// holding lifecycleMu.RLock(0) before releasing the lock (and advancing the
+	// WAL checkpoint in incremental maintenance passes) so failover LockAll
+	// and segment reclamation never stall behind large backlogs.
+	walBudgetSliceRuns = 256
+
+	// walBudgetTickTimeBudget caps monotonic time spent inside one background
+	// maintenance WAL-budget flush pass so FlushTombstones, DefragStep, and
+	// idle slab release are never starved; remaining work re-kicks walBudgetKick.
+	walBudgetTickTimeBudget = 2 * time.Second
 )
 
 type engineConfig struct {
@@ -108,6 +123,8 @@ type engineConfig struct {
 	flushAgeSec             uint32
 	highWaterMark           float64
 	walCheckpointBudget     int64
+	walCheckpointBudgetSet  bool
+	onWALCheckpointAdvance  func()
 	maintInterval           time.Duration
 	maintErrHandler         func(error)
 	keepReplayBytes         int64
@@ -392,7 +409,16 @@ func WithWALCheckpointBudget(bytes int64) Option {
 	return func(c *engineConfig) {
 		if bytes > 0 {
 			c.walCheckpointBudget = bytes
+			c.walCheckpointBudgetSet = true
 		}
+	}
+}
+
+// WithOnWALCheckpointAdvance registers a non-blocking callback invoked when
+// WAL checkpoint advancement raises this shard's durable CheckpointLSN.
+func WithOnWALCheckpointAdvance(fn func()) Option {
+	return func(c *engineConfig) {
+		c.onWALCheckpointAdvance = fn
 	}
 }
 
@@ -455,10 +481,12 @@ type Engine struct {
 	coldFS              sys.FileStore
 	cold                *cold.Store
 	keyTTL              time.Duration
-	flushAgeSec         uint32
-	highWaterMark       float64
-	walCheckpointBudget int64
-	walDelayNS          atomic.Int64
+	flushAgeSec               uint32
+	highWaterMark             float64
+	walCheckpointBudget       atomic.Int64
+	walCheckpointBudgetCustom bool
+	onWALCheckpointAdvance    func()
+	walDelayNS                atomic.Int64
 
 	// Replication hooks, cold persistence watermark, and recent deletes.
 	coldMaxFlushedLSN atomic.Uint64
@@ -514,11 +542,14 @@ type Engine struct {
 	maintStopOnce          sync.Once
 	maintWG                sync.WaitGroup
 	maintKick              chan struct{}
+	walBudgetKick          chan struct{}
 	pressureThresholdBytes atomic.Int64
 	maxActiveArenaBytes    atomic.Int64
 	hasMaxActiveArenaBytes atomic.Bool
 	pressureKickCooldown   time.Duration
 	lastPressureKickNS     atomic.Int64
+	walBudgetKickCooldown  time.Duration
+	lastWALBudgetKickNS    atomic.Int64
 	coldActiveMu           sync.Mutex
 	coldActiveBlockID      uint32
 	coldActiveFirstSeenSec uint32
@@ -824,10 +855,11 @@ func New(opts ...Option) (*Engine, error) {
 		coldFS:                 coldFS,
 		cold:                   coldStore,
 		keyTTL:                 cfg.keyTTL,
-		flushAgeSec:            cfg.flushAgeSec,
-		highWaterMark:          cfg.highWaterMark,
-		walCheckpointBudget:    cfg.walCheckpointBudget,
-		maintInterval:          cfg.maintInterval,
+		flushAgeSec:               cfg.flushAgeSec,
+		highWaterMark:             cfg.highWaterMark,
+		walCheckpointBudgetCustom: cfg.walCheckpointBudgetSet,
+		onWALCheckpointAdvance:    cfg.onWALCheckpointAdvance,
+		maintInterval:             cfg.maintInterval,
 		maintErrHandler:        cfg.maintErrHandler,
 		keepReplayBytes:        cfg.keepReplayBytes,
 		userCanReclaimTomb:     cfg.canReclaimTombstone,
@@ -837,13 +869,16 @@ func New(opts ...Option) (*Engine, error) {
 	e.applyBatchCond = sync.NewCond(&e.applyBatchMu)
 	e.coldDelCond = sync.NewCond(&e.coldDelMu)
 	e.snapshotPauseCond = sync.NewCond(&e.snapshotPauseMu)
+	e.walCheckpointBudget.Store(cfg.walCheckpointBudget)
 	e.walDelayNS.Store(int64(cfg.walDelay))
 	e.lastPressureKickNS.Store(-1)
+	e.lastWALBudgetKickNS.Store(-1)
 	if cfg.highWaterMark > 0 {
 		e.pressureThresholdBytes.Store(int64(float64(alloc.MaxActiveBytes()) * cfg.highWaterMark))
 	}
 	if cfg.maintInterval > 0 {
 		e.pressureKickCooldown = min(defaultPressureMaintKickCooldown, max(cfg.maintInterval/4, time.Millisecond))
+		e.walBudgetKickCooldown = min(defaultWALBudgetKickCooldown, max(cfg.maintInterval/4, time.Millisecond))
 	}
 	commitWait := cfg.repHook != nil || cfg.mutObserver != nil || cfg.readCommitWaiter != nil
 	e.commitWaitEnabled.Store(commitWait)
@@ -965,6 +1000,7 @@ func New(opts ...Option) (*Engine, error) {
 	}
 	if runMaint {
 		e.maintKick = make(chan struct{}, 1)
+		e.walBudgetKick = make(chan struct{}, 1)
 		e.maintWG.Add(1)
 		go e.maintenanceLoop()
 	}
@@ -1514,6 +1550,55 @@ func (e *Engine) maybeKickPressureMaint() {
 	}
 }
 
+// SetWALCheckpointBudget dynamically updates the WAL byte budget above which
+// FlushForWALBudget flushes hot/delta runs pinning old WAL segments. Zero (or
+// negative) disables WAL-budget flushing.
+func (e *Engine) SetWALCheckpointBudget(bytes int64) {
+	if bytes < 0 {
+		bytes = 0
+	}
+	e.walCheckpointBudget.Store(bytes)
+}
+
+// WALCheckpointBudget returns the current WAL byte budget used by
+// FlushForWALBudget.
+func (e *Engine) WALCheckpointBudget() int64 {
+	return e.walCheckpointBudget.Load()
+}
+
+// HasCustomWALCheckpointBudget reports whether WithWALCheckpointBudget was
+// explicitly configured at engine creation time.
+func (e *Engine) HasCustomWALCheckpointBudget() bool {
+	return e.walCheckpointBudgetCustom
+}
+
+// KickWALBudgetFlush wakes the background maintenance worker to run an
+// incremental WAL-budget flush and checkpoint pass without waiting for the
+// periodic maintenance interval. Rate-limited and non-blocking.
+func (e *Engine) KickWALBudgetFlush() {
+	if e.walBudgetKick == nil || e.cold == nil || !e.hasWAL() {
+		return
+	}
+	if e.isFenced() || e.persistencePaused() || e.isClosing() || e.UnhealthyError() != nil {
+		return
+	}
+	now := int64(e.clock.MonoNow())
+	cooldown := int64(e.walBudgetKickCooldown)
+	for {
+		last := e.lastWALBudgetKickNS.Load()
+		if last >= 0 && now-last < cooldown {
+			return
+		}
+		if e.lastWALBudgetKickNS.CompareAndSwap(last, now) {
+			break
+		}
+	}
+	select {
+	case e.walBudgetKick <- struct{}{}:
+	default:
+	}
+}
+
 func (e *Engine) maintenanceLoop() {
 	defer e.maintWG.Done()
 	tickCh := make(chan struct{}, 1)
@@ -1525,6 +1610,16 @@ func (e *Engine) maintenanceLoop() {
 			}
 		})
 		for {
+			// Prioritize full periodic ticks over repeated async kicks so
+			// FlushTombstones, DefragStep, and slab release are never starved.
+			select {
+			case <-e.maintStop:
+				timer.Stop()
+				return
+			case <-tickCh:
+				goto runFull
+			default:
+			}
 			select {
 			case <-e.maintStop:
 				timer.Stop()
@@ -1539,6 +1634,25 @@ func (e *Engine) maintenanceLoop() {
 				if e.cold != nil && !e.isFenced() && !e.persistencePaused() {
 					_, err := e.FlushForPressure()
 					e.reportMaintErr(MaintStageFlushPressure, err)
+				}
+			case <-e.walBudgetKick:
+				if e.closed.Load() {
+					timer.Stop()
+					return
+				}
+				if e.cold != nil && e.hasWAL() && !e.isFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
+					prevCkpt := e.rt.CheckpointLSN()
+					flushed, err := e.flushForWALBudget(walBudgetTickTimeBudget, true)
+					e.reportMaintErr(MaintStageFlushWALBudget, err)
+					// In shared-WAL mode (walCoord != nil), flushForWALBudget
+					// already published updated checkpoints and notified the
+					// coordinator; only standalone engines owning their WAL
+					// need a trailing ReclaimWAL to unlink sealed segments.
+					if err == nil && e.initCfg.walCoord == nil && (flushed > 0 || e.rt.CheckpointLSN() > prevCkpt) &&
+						!e.isClosing() && !e.isFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
+						_, rErr := e.ReclaimWAL(e.keepReplayBytes)
+						e.reportMaintErr(MaintStageReclaimWAL, rErr)
+					}
 				}
 			}
 		}
@@ -1621,7 +1735,7 @@ func (e *Engine) runMaintenanceOnce() {
 		if stopped() {
 			return
 		}
-		_, err = e.FlushForWALBudget()
+		_, err = e.flushForWALBudget(walBudgetTickTimeBudget, true)
 		e.reportMaintErr(MaintStageFlushWALBudget, err)
 	}
 	if e.cold != nil {
@@ -1642,9 +1756,9 @@ func (e *Engine) runMaintenanceOnce() {
 		if stopped() {
 			return
 		}
-		if e.walCheckpointBudget > 0 {
+		if budget := e.walCheckpointBudget.Load(); budget > 0 {
 			wst := e.WALStats()
-			if e.walRetainedBytes(wst) > e.walCheckpointBudget && wst.SealedSegments == 0 {
+			if e.walRetainedBytes(wst) > budget && wst.SealedSegments == 0 {
 				if !e.closed.Load() && !e.isFenced() && !e.persistencePaused() && e.hasWAL() {
 					e.reportMaintErr(MaintStageReclaimWAL, e.rt.WALSealActiveSegment())
 				}

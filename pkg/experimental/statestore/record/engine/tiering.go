@@ -842,6 +842,48 @@ func (e *Engine) extractHotDeltaSnapshotOffLock(
 	}, nil
 }
 
+func (e *Engine) buildColdDeltaWriteOffLock(
+	hotHandle SlabHandle,
+	oldColdLoc cold.ColdLoc,
+	lastTouchSec uint32,
+	coldVer uint32,
+	flushedLSN uint64,
+	hint uint32,
+) (*cold.ColdDeltaWrite, *decodedColdMeta, error) {
+	deltaSnap, err := e.extractHotDeltaSnapshotOffLock(hotHandle, lastTouchSec, flushedLSN, hint)
+	if err != nil {
+		return nil, nil, err
+	}
+	baseStack, err := e.loadColdBaseOrder(oldColdLoc)
+	if err != nil {
+		return nil, nil, err
+	}
+	baseLen := len(baseStack)
+	fullStack := make([]string, 0, baseLen+len(deltaSnap.deltaStack))
+	fullStack = append(fullStack, baseStack...)
+	fullStack = append(fullStack, deltaSnap.deltaStack...)
+	deltaSnap.coldMeta.InlineStack = fullStack
+	for i := range deltaSnap.deltaSteps {
+		si := baseLen + i
+		if si > math.MaxUint16 {
+			si = math.MaxUint16
+		}
+		deltaSnap.deltaSteps[i].StackIndex = uint16(si)
+	}
+	updatedMeta, err := encodeColdMetaBytes(deltaSnap.coldMeta)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &cold.ColdDeltaWrite{
+		OldLoc:        oldColdLoc,
+		NewGen:        coldVer,
+		UpdatedMeta:   updatedMeta,
+		UpdatedDefers: deltaSnap.deferBytes,
+		NewSteps:      deltaSnap.deltaSteps,
+		Summary:       deltaSnap.summary,
+	}, deltaSnap.coldMeta, nil
+}
+
 // --- TierFlushing coordination ---
 
 func (e *Engine) waitFlushEpoch(epoch uint64) {
@@ -1189,10 +1231,59 @@ func estColdRunPages(d *cold.ColdRunData) int {
 	return pages
 }
 
+// estColdDeltaPages estimates the 4 KiB page count occupied by a merged
+// Layout 1 normal-run delta in cold.Store, or returns coldFlushChunkMaxPages
+// for existing Manifest runs and deltas that will promote to Manifest so they
+// flush promptly without holding prior staged normal runs in TierFlushing.
+func estColdDeltaPages(
+	oldLoc cold.ColdLoc,
+	cm *decodedColdMeta,
+	d *cold.ColdDeltaWrite,
+) int {
+	_, _, oldPageCnt, isManifest, _ := cold.DecodeColdLoc(oldLoc)
+	if isManifest {
+		return coldFlushChunkMaxPages
+	}
+	for _, st := range d.NewSteps {
+		fsize := coldStepFrameOverhead + len(st.ID) + len(st.Data)
+		if len(st.Data) > cold.NormalRunMaxBytes || fsize > cold.NormalRunMaxBytes {
+			return coldFlushChunkMaxPages
+		}
+	}
+	// StateSize already includes EventSize plus step inputs and steps; take
+	// max(StateSize, EventSize) rather than summing them to avoid double-counting
+	// event bytes and splitting 1 MiB coalesced delta batches prematurely.
+	dataBytes := max(int(cm.StateSize), int(cm.EventSize))
+	total := cold.RecordHeaderSize + cold.NeedleHeaderSize +
+		len(d.UpdatedMeta) +
+		len(d.UpdatedDefers) +
+		dataBytes +
+		4 // stack count
+	for _, id := range cm.InlineStack {
+		total += 2 + len(id) + cold.StepDirEntrySize + coldStepFrameOverhead + len(id)
+	}
+	if total > cold.NormalRunMaxBytes {
+		return coldFlushChunkMaxPages
+	}
+	pages := (total + cold.PageSize - 1) / cold.PageSize
+	if pages < int(oldPageCnt) {
+		pages = int(oldPageCnt)
+	}
+	if pages < 1 {
+		pages = 1
+	}
+	if pages > coldFlushChunkMaxPages {
+		return coldFlushChunkMaxPages
+	}
+	return pages
+}
+
 // flushRunsBatch flushes candidate runs in 1 MiB (256-page) page-rounded
-// chunks matching cold.Store.WriteRunsBatch's coalescing buffer. Only one
-// chunk is staged in TierFlushing at a time, and WAL flushes are amortized
-// across all chunks in the pass whenever no concurrent WAL append overtakes
+// chunks matching cold.Store.WriteBatch's coalescing buffer. Both TierHot and
+// TierColdWithHotDelta runs are flushed in exact candidate order, coalescing
+// normal runs and normal-run deltas together into 1 MiB writes. Only one chunk
+// is staged in TierFlushing at a time, and WAL flushes are amortized across
+// all chunks in the pass whenever no concurrent WAL append overtakes
 // walDurable. When stopUnderBytes > 0, flushing stops as soon as allocated
 // slab DRAM drops to or below stopUnderBytes.
 func (e *Engine) flushRunsBatch(
@@ -1228,15 +1319,20 @@ func (e *Engine) flushRunsBatchWithStop(
 		return 0, 0, err
 	}
 	type stagedItem struct {
-		runID      ulid.ULID
-		hint       uint32
-		gen        uint32
-		coldVer    uint32
-		flushedLSN uint64
+		runID        ulid.ULID
+		hint         uint32
+		gen          uint32
+		prevTier     uint8
+		oldColdLoc   cold.ColdLoc
+		oldColdVer   uint32
+		coldVer      uint32
+		flushedLSN   uint64
+		hasDirtyData bool
+		pinnedIDs    []uint32
 	}
 
 	batch := make([]stagedItem, 0, min(len(candidates), coldFlushChunkMaxPages))
-	datas := make([]*cold.ColdRunData, 0, min(len(candidates), coldFlushChunkMaxPages))
+	ops := make([]cold.BatchWriteOp, 0, min(len(candidates), coldFlushChunkMaxPages))
 	batchPages := 0
 	flushed := 0
 	dirtyFlushed := 0
@@ -1246,10 +1342,15 @@ func (e *Engine) flushRunsBatchWithStop(
 	}
 	chunkNeedsWALFlush := false
 	var chunkCommitPoint uint64
-	// runs with a cold base flush one at a time through AppendDelta, which
-	// has no batch form.  they flush after the hot runs, so they do not split
-	// the hot batches into more Fdatasyncs.
-	var deltaRuns []ulid.ULID
+
+	unpinBatch := func() {
+		for idx := range batch {
+			if len(batch[idx].pinnedIDs) > 0 {
+				e.cold.UnpinBlocks(batch[idx].pinnedIDs)
+				batch[idx].pinnedIDs = nil
+			}
+		}
+	}
 
 	commitRange := func(items []stagedItem, locs []cold.ColdLoc) error {
 		for i, item := range items {
@@ -1268,18 +1369,20 @@ func (e *Engine) flushRunsBatchWithStop(
 				if item.flushedLSN > 0 {
 					advanceAtomicMax(&e.coldMaxFlushedLSN, item.flushedLSN)
 				}
-				if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == 0 {
+				if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == item.oldColdLoc {
 					oldHotHandle = SlabHandle(ent.HotHandle())
 					ent.SetColdLoc(uint64(loc))
 					ent.SetTierState(TierCold)
 					sp.unmarkHotLocked(slot)
 					sp.setColdVerOverrideLocked(slot, ent, item.coldVer)
 					flushed++
-					dirtyFlushed++
+					if item.hasDirtyData {
+						dirtyFlushed++
+					}
 				}
-			} else if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == 0 {
-				ent.SetTierState(TierHot)
-				e.setSlotColdBlockVerLocked(sp, slot, ent, 0, item.hint)
+			} else if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == item.oldColdLoc {
+				ent.SetTierState(item.prevTier)
+				e.setSlotColdBlockVerLocked(sp, slot, ent, item.oldColdVer, item.hint)
 			}
 			sp.mu.Unlock()
 			if oldHotHandle != InvalidHandle {
@@ -1294,64 +1397,139 @@ func (e *Engine) flushRunsBatchWithStop(
 		if len(batch) == 0 {
 			return nil
 		}
-		batchLen := int32(len(batch))
-		flushedBefore := flushed
-		defer func() {
-			clear(batch)
-			clear(datas)
-			batch = batch[:0]
-			datas = datas[:0]
-			batchPages = 0
-			chunkNeedsWALFlush = false
-			chunkCommitPoint = 0
-			if flushed > flushedBefore {
-				e.resetApplyOOM()
-			}
-			e.inFlightColdFlushes.Add(-batchLen)
-		}()
-
-		if chunkNeedsWALFlush && e.hasWAL() {
-			if err := e.rt.FlushWAL(); err != nil {
-				if cErr := commitRange(batch, nil); cErr != nil {
-					return cErr
+		var retryIDs []ulid.ULID
+		err := func() error {
+			batchLen := int32(len(batch))
+			dirtyBefore := dirtyFlushed
+			defer func() {
+				unpinBatch()
+				clear(batch)
+				clear(ops)
+				batch = batch[:0]
+				ops = ops[:0]
+				batchPages = 0
+				chunkNeedsWALFlush = false
+				chunkCommitPoint = 0
+				if dirtyFlushed > dirtyBefore {
+					e.resetApplyOOM()
 				}
-				return err
-			}
-			walDurable = e.shardDurableLSN()
-		}
-		if e.hasWAL() && chunkCommitPoint > 0 && e.isCommitTracking() {
-			if chunkCommitPoint > walDurable {
+				e.inFlightColdFlushes.Add(-batchLen)
+			}()
+
+			if chunkNeedsWALFlush && e.hasWAL() {
+				if err := e.rt.FlushWAL(); err != nil {
+					unpinBatch()
+					if cErr := commitRange(batch, nil); cErr != nil {
+						return cErr
+					}
+					return err
+				}
 				walDurable = e.shardDurableLSN()
 			}
-			if err := e.persistCommitPointForExternalWrite(min(chunkCommitPoint, walDurable)); err != nil {
-				if cErr := commitRange(batch, nil); cErr != nil {
-					return cErr
+			if e.hasWAL() && chunkCommitPoint > 0 && e.isCommitTracking() {
+				if chunkCommitPoint > walDurable {
+					walDurable = e.shardDurableLSN()
 				}
-				return err
+				if err := e.persistCommitPointForExternalWrite(min(chunkCommitPoint, walDurable)); err != nil {
+					unpinBatch()
+					if cErr := commitRange(batch, nil); cErr != nil {
+						return cErr
+					}
+					return err
+				}
+			}
+
+			for _, item := range batch {
+				advanceAtomicMax(&e.coldFlushIntentLSN, item.flushedLSN)
+			}
+			locs, writeErr := e.cold.WriteBatch(ops)
+			isInvalidLoc := errors.Is(writeErr, cold.ErrInvalidColdLoc)
+			if writeErr != nil && !isInvalidLoc {
+				e.recordEngineOpError(writeErr)
+			}
+			unpinBatch()
+			sim.BuggifyYield("record.flush.after_cold_write")
+			if cErr := commitRange(batch, locs); cErr != nil {
+				return cErr
+			}
+			if drainLocalCaches || e.alloc.HasExhaustedClass() {
+				e.alloc.DrainLocalCaches()
+			}
+			if isInvalidLoc {
+				for idx, item := range batch {
+					if idx >= len(locs) || locs[idx] == 0 {
+						retryIDs = append(retryIDs, item.runID)
+					}
+				}
+				if rErr := e.coldLocRetryErr(); rErr != nil {
+					retryIDs = nil
+					if e.persistencePaused() {
+						return nil
+					}
+					return rErr
+				}
+				return nil
+			}
+			return writeErr
+		}()
+		if err != nil {
+			return err
+		}
+		for _, rid := range retryIDs {
+			if e.isClosing() {
+				return ErrEngineClosed
+			}
+			if e.persistencePaused() || e.isRunInApplyingBatch(rid) {
+				continue
+			}
+			if stopFn != nil && stopFn() {
+				break
+			}
+			didFlush, dirtyFlush, rErr := e.flushRunWithOpts(rid, uint32(e.index.SprigFor(rid)), checkAge, e.nowSec(), minAgeSec)
+			if rErr != nil {
+				if errors.Is(rErr, record.ErrNotFound) {
+					continue
+				}
+				return rErr
+			}
+			if didFlush {
+				flushed++
+				if dirtyFlush {
+					dirtyFlushed++
+				}
+				if drainLocalCaches {
+					e.alloc.DrainLocalCaches()
+				}
 			}
 		}
+		return nil
+	}
 
-		for _, item := range batch {
-			advanceAtomicMax(&e.coldFlushIntentLSN, item.flushedLSN)
+	revertBatch := func() {
+		if len(batch) == 0 {
+			return
 		}
-		locs, writeErr := e.cold.WriteRunsBatch(datas)
-		if writeErr != nil {
-			e.recordEngineOpError(writeErr)
-		}
-		sim.BuggifyYield("record.flush.after_cold_write")
-		if cErr := commitRange(batch, locs); cErr != nil {
-			return cErr
-		}
-		if drainLocalCaches {
-			e.alloc.DrainLocalCaches()
-		}
-		return writeErr
+		batchLen := int32(len(batch))
+		unpinBatch()
+		_ = commitRange(batch, nil)
+		clear(batch)
+		clear(ops)
+		batch = batch[:0]
+		ops = ops[:0]
+		batchPages = 0
+		chunkNeedsWALFlush = false
+		chunkCommitPoint = 0
+		e.inFlightColdFlushes.Add(-batchLen)
 	}
 
 	for i := 0; i < len(candidates); i++ {
 		if e.isClosing() {
-			_ = flushChunk()
+			revertBatch()
 			return flushed, dirtyFlushed, ErrEngineClosed
+		}
+		if e.persistencePaused() {
+			revertBatch()
+			return flushed, dirtyFlushed, nil
 		}
 		if stopFn != nil && len(batch) == 0 && stopFn() {
 			break
@@ -1361,7 +1539,7 @@ func (e *Engine) flushRunsBatchWithStop(
 		hint := uint32(e.index.SprigFor(runID))
 		sp, bi, ok := e.index.tryLockSprig(runID)
 		if !ok {
-			_ = flushChunk()
+			revertBatch()
 			return flushed, dirtyFlushed, ErrEngineClosed
 		}
 		if e.isRunInApplyingBatch(runID) {
@@ -1390,22 +1568,61 @@ func (e *Engine) flushRunsBatchWithStop(
 			}
 		}
 
-		if ent.TierState() == TierColdWithHotDelta {
-			sp.mu.Unlock()
-			deltaRuns = append(deltaRuns, runID)
-			continue
+		prevTier := ent.TierState()
+		hasDirtyData := !e.hasWAL() || prevTier == TierHot || e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint) > 0
+		oldColdLoc := e.slotColdLocLocked(ent, hint)
+
+		// Atomically pin oldColdLoc's NormalRun/Manifest block (and every
+		// referenced DeltaSegment block) under sp.mu BEFORE transitioning to
+		// TierFlushing so concurrent DefragStep can never recycle them mid-batch.
+		var pinnedIDs []uint32
+		if prevTier == TierColdWithHotDelta && !oldColdLoc.IsZero() {
+			var pinErr error
+			pinnedIDs, pinErr = e.cold.PinRunBlocks(oldColdLoc)
+			if pinErr != nil {
+				sp.mu.Unlock()
+				if errors.Is(pinErr, cold.ErrInvalidColdLoc) {
+					if rErr := e.coldLocRetryErr(); rErr != nil {
+						revertBatch()
+						if e.persistencePaused() {
+							return flushed, dirtyFlushed, nil
+						}
+						return flushed, dirtyFlushed, rErr
+					}
+					// Flush any staged items before yielding so we never hold
+					// TierFlushing or pins on other blocks while waiting on defrag.
+					if err := flushChunk(); err != nil {
+						return flushed, dirtyFlushed, err
+					}
+					if stopFn != nil && stopFn() {
+						break
+					}
+					runtime.Gosched()
+					i--
+					continue
+				}
+				_ = flushChunk()
+				return flushed, dirtyFlushed, pinErr
+			}
 		}
 
-		// TierHot: capture hotHandle and transition to TierFlushing under sp.mu,
-		// then build ColdRunData completely off the sprig lock.
 		hotHandle := SlabHandle(ent.HotHandle())
 		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
+			e.cold.UnpinBlocks(pinnedIDs)
 			_ = flushChunk()
 			return flushed, dirtyFlushed, ErrCorruptFrame
 		}
 		gen := ent.Generation
-		coldVer := e.nextColdWriteVer(runID, 0, gen)
+		oldColdVer := e.slotColdBlockVerLocked(sp, slot, ent, hint)
+		var minColdVer uint32
+		if prevTier == TierColdWithHotDelta {
+			if oldColdVer == 0 {
+				oldColdVer = gen
+			}
+			minColdVer = oldColdVer
+		}
+		coldVer := e.nextColdWriteVer(runID, minColdVer, gen)
 		var flushedLSN uint64
 		if e.hasWAL() {
 			flushedLSN = lastMutLSN
@@ -1416,36 +1633,89 @@ func (e *Engine) flushRunsBatchWithStop(
 		sp.mu.Unlock()
 
 		item := stagedItem{
-			runID:      runID,
-			hint:       hint,
-			gen:        gen,
-			coldVer:    coldVer,
-			flushedLSN: flushedLSN,
+			runID:        runID,
+			hint:         hint,
+			gen:          gen,
+			prevTier:     prevTier,
+			oldColdLoc:   oldColdLoc,
+			oldColdVer:   oldColdVer,
+			coldVer:      coldVer,
+			flushedLSN:   flushedLSN,
+			hasDirtyData: hasDirtyData,
+			pinnedIDs:    pinnedIDs,
 		}
 		revertItem := func() {
 			if rsp, rbi, rok := e.index.tryLockSprig(item.runID); rok {
 				if rslot, rent, rfound := rsp.findLocked(rbi, item.runID); rfound &&
-					rent.TierState() == TierFlushing && rent.Generation == item.gen && e.slotColdLocLocked(rent, item.hint) == 0 {
-					rent.SetTierState(TierHot)
-					e.setSlotColdBlockVerLocked(rsp, rslot, rent, 0, item.hint)
+					rent.TierState() == TierFlushing && rent.Generation == item.gen && e.slotColdLocLocked(rent, item.hint) == item.oldColdLoc {
+					rent.SetTierState(item.prevTier)
+					e.setSlotColdBlockVerLocked(rsp, rslot, rent, item.oldColdVer, item.hint)
 				}
 				rsp.mu.Unlock()
+			}
+			if len(item.pinnedIDs) > 0 {
+				e.cold.UnpinBlocks(item.pinnedIDs)
+				item.pinnedIDs = nil
 			}
 			e.inFlightColdFlushes.Add(-1)
 			e.notifyFlushDone()
 		}
 
-		runData, err := e.buildColdRunDataOffLock(hotHandle, lastTouchSec, coldVer, flushedLSN, hint)
-		if err != nil {
-			revertItem()
-			_ = flushChunk()
-			return flushed, dirtyFlushed, err
+		var (
+			op       cold.BatchWriteOp
+			estPages int
+			prepErr  error
+		)
+		if prevTier == TierHot {
+			var runData *cold.ColdRunData
+			runData, prepErr = e.buildColdRunDataOffLock(hotHandle, lastTouchSec, coldVer, flushedLSN, hint)
+			if prepErr == nil {
+				op.Run = runData
+				estPages = estColdRunPages(runData)
+			}
+		} else {
+			var (
+				deltaWrite *cold.ColdDeltaWrite
+				cm         *decodedColdMeta
+			)
+			deltaWrite, cm, prepErr = e.buildColdDeltaWriteOffLock(hotHandle, oldColdLoc, lastTouchSec, coldVer, flushedLSN, hint)
+			if prepErr == nil {
+				op.Delta = deltaWrite
+				estPages = estColdDeltaPages(oldColdLoc, cm, deltaWrite)
+			}
 		}
-		estPages := estColdRunPages(runData)
+		if prepErr != nil {
+			revertItem()
+			if errors.Is(prepErr, cold.ErrInvalidColdLoc) {
+				if rErr := e.coldLocRetryErr(); rErr != nil {
+					revertBatch()
+					if e.persistencePaused() {
+						return flushed, dirtyFlushed, nil
+					}
+					return flushed, dirtyFlushed, rErr
+				}
+				if err := flushChunk(); err != nil {
+					return flushed, dirtyFlushed, err
+				}
+				if stopFn != nil && stopFn() {
+					break
+				}
+				runtime.Gosched()
+				i--
+				continue
+			}
+			_ = flushChunk()
+			return flushed, dirtyFlushed, prepErr
+		}
+
 		if len(batch) > 0 && batchPages+estPages > coldFlushChunkMaxPages {
 			if err := flushChunk(); err != nil {
 				revertItem()
 				return flushed, dirtyFlushed, err
+			}
+			if stopFn != nil && stopFn() {
+				revertItem()
+				break
 			}
 		}
 		if e.hasWAL() && flushedLSN > walDurable {
@@ -1458,7 +1728,7 @@ func (e *Engine) flushRunsBatchWithStop(
 			chunkCommitPoint = commitPoint
 		}
 		batch = append(batch, item)
-		datas = append(datas, runData)
+		ops = append(ops, op)
 		batchPages += estPages
 
 		if batchPages >= coldFlushChunkMaxPages {
@@ -1473,33 +1743,6 @@ func (e *Engine) flushRunsBatchWithStop(
 
 	if err := flushChunk(); err != nil {
 		return flushed, dirtyFlushed, err
-	}
-	for _, runID := range deltaRuns {
-		if e.isClosing() {
-			return flushed, dirtyFlushed, ErrEngineClosed
-		}
-		if e.isRunInApplyingBatch(runID) {
-			continue
-		}
-		if stopFn != nil && stopFn() {
-			break
-		}
-		didFlush, dirtyFlush, err := e.flushRunWithOpts(runID, uint32(e.index.SprigFor(runID)), checkAge, e.nowSec(), minAgeSec)
-		if err != nil {
-			if errors.Is(err, record.ErrNotFound) {
-				continue
-			}
-			return flushed, dirtyFlushed, err
-		}
-		if didFlush {
-			flushed++
-			if dirtyFlush {
-				dirtyFlushed++
-			}
-			if drainLocalCaches {
-				e.alloc.DrainLocalCaches()
-			}
-		}
 	}
 	return flushed, dirtyFlushed, nil
 }
@@ -1724,16 +1967,53 @@ func (e *Engine) FlushForPressure() (int, error) {
 // ReclaimWAL passes to reclaim old WAL segments even when a run is continuously
 // touched (and thus never aged out by FlushAgedRuns).
 func (e *Engine) FlushForWALBudget() (int, error) {
-	e.lifecycleMu.RLock(0)
-	defer e.lifecycleMu.RUnlock(0)
+	return e.flushForWALBudget(0, false)
+}
+
+func (e *Engine) advanceWALCheckpointAfterFlush() {
+	if e.rt == nil || e.isClosing() || e.isFenced() || e.persistencePaused() || e.UnhealthyError() != nil {
+		return
+	}
+	ctx := e.closeCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prevCkpt := e.rt.CheckpointLSN()
+	prevFloor := e.rt.ReclaimFloor()
+	if err := e.rt.ReclaimWAL(ctx); err != nil {
+		e.reportMaintErr(MaintStageReclaimWAL, mapRunShardErr(err))
+		return
+	}
+	if e.onWALCheckpointAdvance != nil && (e.rt.CheckpointLSN() > prevCkpt || e.rt.ReclaimFloor() > prevFloor) {
+		e.onWALCheckpointAdvance()
+	}
+}
+
+func (e *Engine) maintStopSignaled() bool {
+	if e.maintStop == nil {
+		return false
+	}
+	select {
+	case <-e.maintStop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (int, error) {
 	if e.isClosing() {
 		return 0, ErrEngineClosed
 	}
-	if !e.hasWAL() || e.cold == nil || e.walCheckpointBudget <= 0 || e.persistencePaused() {
+	budget := e.walCheckpointBudget.Load()
+	if !e.hasWAL() || e.coldFS == nil || budget <= 0 || e.persistencePaused() {
+		return 0, nil
+	}
+	if incremental && (e.isFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil) {
 		return 0, nil
 	}
 	wst := e.rt.WALStats()
-	if e.walRetainedBytes(wst) <= e.walCheckpointBudget {
+	if e.walRetainedBytes(wst) <= budget {
 		return 0, nil
 	}
 
@@ -1743,44 +2023,94 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 		// shared/local WAL over budget. Shards whose unflushed runs live only
 		// in newer tail segments within budget get cutoffLSN == 0 and exit
 		// without scanning RunIndex or flushing early.
-		cutoffLSN = e.rt.WALExcessSealedMaxLSN(e.walCheckpointBudget)
+		cutoffLSN = e.rt.WALExcessSealedMaxLSN(budget)
 		if cutoffLSN == 0 {
 			return 0, nil
 		}
 	} else if e.rt.WALPerShardLSN() && e.rt.WALRetainedBytes() == 0 {
 		return 0, nil
 	}
+	hasSealedCutoff := cutoffLSN > 0
 
-	spPtr := e.index.sprigs.Load()
-	if spPtr == nil {
-		return 0, nil
+	// Pin-awareness: while a catchup snapshot holds PinWAL(minPin), neither
+	// CheckpointLSN nor NodeWALCoordinator can advance past minPin-1. Clamp
+	// cutoffLSN below minPin so we never waste cold I/O flushing runs above an
+	// active pin (which would only compete with the catchup transfer).
+	minPin := e.rt.MinActivePinLSN()
+	if minPin > 0 {
+		if minPin <= 1 {
+			return 0, nil
+		}
+		pinCap := minPin - 1
+		if cutoffLSN == 0 || cutoffLSN > pinCap {
+			cutoffLSN = pinCap
+		}
 	}
-	sprigs := *spPtr
+
+	// Checkpoint-awareness: if this shard's durable CheckpointLSN already covers
+	// cutoffLSN, no live hot/delta run can have FirstUnflushedLSN <= cutoffLSN.
+	// Skip the full-sprig scan; in incremental mode, republish the WAL floor if
+	// it still lags behind CheckpointLSN (e.g. right after a snapshot unpin).
+	if cutoffLSN > 0 {
+		ckpt := e.rt.CheckpointLSN()
+		if ckpt >= cutoffLSN {
+			if incremental {
+				floor := e.rt.ReclaimFloor()
+				if floor <= cutoffLSN && (minPin == 0 || floor < minPin) {
+					e.advanceWALCheckpointAfterFlush()
+				}
+			}
+			return 0, nil
+		}
+	}
 
 	type walCand struct {
 		runID    ulid.ULID
 		firstLSN uint64
 	}
 	var cands []walCand
-	for i := range sprigs {
-		sp := &sprigs[i]
-		sp.mu.RLock()
-		for slot := range sp.hotSlots {
-			if int(slot) >= len(sp.entries) {
-				continue
-			}
-			ent := &sp.entries[slot]
-			tier := ent.TierState()
-			if tier != TierHot && tier != TierColdWithHotDelta {
-				continue
-			}
-			if lsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i)); lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
-				cands = append(cands, walCand{runID: ent.RunID, firstLSN: lsn})
-			}
-		}
-		sp.mu.RUnlock()
+
+	e.lifecycleMu.RLock(0)
+	if e.isClosing() {
+		e.lifecycleMu.RUnlock(0)
+		return 0, ErrEngineClosed
 	}
+	if e.cold == nil || e.persistencePaused() || (incremental && e.isFenced()) {
+		e.lifecycleMu.RUnlock(0)
+		return 0, nil
+	}
+	spPtr := e.index.sprigs.Load()
+	if spPtr != nil {
+		sprigs := *spPtr
+		for i := range sprigs {
+			sp := &sprigs[i]
+			sp.mu.RLock()
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
+				ent := &sp.entries[slot]
+				tier := ent.TierState()
+				if tier != TierHot && tier != TierColdWithHotDelta {
+					continue
+				}
+				if lsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i)); lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
+					cands = append(cands, walCand{runID: ent.RunID, firstLSN: lsn})
+				}
+			}
+			sp.mu.RUnlock()
+		}
+	}
+	e.lifecycleMu.RUnlock(0)
+
 	if len(cands) == 0 {
+		// All hot/delta runs <= cutoffLSN may already be flushed or deleted
+		// (leaving only pending cold tombstones or an unadvanced checkpoint).
+		// In incremental mode, run ReclaimWAL so tombstones flush and
+		// CheckpointLSN advances instead of looping on empty kicks.
+		if incremental {
+			e.advanceWALCheckpointAfterFlush()
+		}
 		return 0, nil
 	}
 
@@ -1792,7 +2122,7 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	})
 
 	var ids []ulid.ULID
-	if cutoffLSN > 0 {
+	if hasSealedCutoff {
 		ids = make([]ulid.ULID, len(cands))
 		for i, c := range cands {
 			ids[i] = c.runID
@@ -1807,7 +2137,80 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 			ids[i] = cands[i].runID
 		}
 	}
-	return e.flushRunsBatch(ids, false, 0, 0)
+
+	// Flush in bounded LSN-ordered slices, releasing lifecycleMu.RLock(0)
+	// between slices so failover LockAll operations never stall behind large
+	// backlogs and incremental maintenance passes advance CheckpointLSN +
+	// notify shared WAL reclaim as each oldest slice lands in cold. When
+	// timeBudget > 0, enforce the deadline between individual cold-write chunks
+	// inside flushRunsBatchWithStop so slow syncs never overrun the budget.
+	startMono := e.clock.MonoNow()
+	totalFlushed := 0
+	timeBudgetExceeded := false
+	var chunkStopFn func() bool
+	if timeBudget > 0 {
+		chunkStopFn = func() bool {
+			if e.clock.MonoNow()-startMono >= timeBudget {
+				timeBudgetExceeded = true
+				return true
+			}
+			return false
+		}
+	}
+	rekickRemaining := func() {
+		if totalFlushed > 0 && e.walBudgetKick != nil {
+			select {
+			case e.walBudgetKick <- struct{}{}:
+			default:
+			}
+			return
+		}
+		e.KickWALBudgetFlush()
+	}
+
+	for off := 0; off < len(ids); off += walBudgetSliceRuns {
+		if e.isClosing() {
+			return totalFlushed, ErrEngineClosed
+		}
+		if e.persistencePaused() || (incremental && (e.isFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil)) {
+			break
+		}
+		if timeBudget > 0 && off > 0 && (timeBudgetExceeded || e.clock.MonoNow()-startMono >= timeBudget) {
+			rekickRemaining()
+			break
+		}
+
+		end := min(off+walBudgetSliceRuns, len(ids))
+		e.lifecycleMu.RLock(0)
+		if e.isClosing() {
+			e.lifecycleMu.RUnlock(0)
+			return totalFlushed, ErrEngineClosed
+		}
+		if e.cold == nil || e.persistencePaused() || (incremental && e.isFenced()) {
+			e.lifecycleMu.RUnlock(0)
+			break
+		}
+		sliceFlushed, _, err := e.flushRunsBatchWithStop(ids[off:end], false, 0, false, chunkStopFn)
+		e.lifecycleMu.RUnlock(0)
+		totalFlushed += sliceFlushed
+		if err != nil {
+			return totalFlushed, err
+		}
+
+		if incremental && sliceFlushed > 0 {
+			e.advanceWALCheckpointAfterFlush()
+			// Stop early if concurrent WAL reclamation already brought disk
+			// usage back within the current budget.
+			if curBudget := e.walCheckpointBudget.Load(); curBudget <= 0 || e.walRetainedBytes(e.rt.WALStats()) <= curBudget {
+				break
+			}
+		}
+		if timeBudgetExceeded && (end < len(ids) || sliceFlushed < end-off) {
+			rekickRemaining()
+			break
+		}
+	}
+	return totalFlushed, nil
 }
 
 // maybeSealIdleColdBlock seals the active cold write-block if it has remained

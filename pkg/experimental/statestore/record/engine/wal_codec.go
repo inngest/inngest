@@ -1732,7 +1732,12 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	prevCkpt := e.rt.CheckpointLSN()
+	prevFloor := e.rt.ReclaimFloor()
 	n, err := e.rt.ReclaimWALWithKeepReplay(ctx, keepReplayBytes)
+	if err == nil && e.onWALCheckpointAdvance != nil && (e.rt.CheckpointLSN() > prevCkpt || e.rt.ReclaimFloor() > prevFloor) {
+		e.onWALCheckpointAdvance()
+	}
 	return n, mapRunShardErr(err)
 }
 
