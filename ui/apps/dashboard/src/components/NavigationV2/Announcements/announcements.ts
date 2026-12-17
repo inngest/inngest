@@ -35,6 +35,25 @@ export type Announcement = {
 
 export const announcements: Announcement[] = [
   {
+    id: 'create-agent-early-access-2026-12',
+    title: 'create.agent is in early access',
+    imageUrl: '/images/announcements/create-agent-early-access.png',
+    body: [
+      {
+        label: 'Read the quickstart',
+        href: 'https://www.inngest.com/docs/labs/agents/quick-start',
+        coversCard: true,
+      },
+      ' or ',
+      {
+        label: 'register for the webinar',
+        href: 'https://luma.com/inngest-yb97',
+      },
+      '.',
+    ],
+    endDate: '2027-01-18T22:59:59Z',
+  },
+  {
     id: 'cloud-mcp-2026-08',
     title: 'New: Cloud MCP',
     body: 'Connect Claude, Codex, or any of your AI assistants',
@@ -48,24 +67,3 @@ export const announcements: Announcement[] = [
     endDate: '2026-09-12T17:00:00Z',
   },
 ];
-
-// Fill in the published webinar registration URL before merging.
-const webinarUrl = '';
-if (webinarUrl) {
-  announcements.unshift({
-    id: 'create-agent-early-access-2026-12',
-    title: 'create.agent is in early access',
-    imageUrl: '/images/announcements/create-agent-early-access.png',
-    body: [
-      {
-        label: 'Read the quickstart',
-        href: 'https://www.inngest.com/docs/labs/agents/quick-start',
-        coversCard: true,
-      },
-      ' or ',
-      { label: 'register for the webinar', href: webinarUrl },
-      '.',
-    ],
-    endDate: '2027-01-18T22:59:59Z',
-  });
-}
