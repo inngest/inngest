@@ -55,6 +55,7 @@ if (tutorialUrl?.startsWith('https://www.inngest.com/')) {
   announcements.unshift({
     id: 'create-agent-early-access-2026-12',
     title: 'create.agent is in early access',
+    imageUrl: '/images/announcements/create-agent-early-access.png',
     body: [
       'To get started, ',
       { label: 'watch the tutorial', href: tutorialUrl },
