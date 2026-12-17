@@ -10,14 +10,17 @@ import { Deployments, DeploymentDetail } from './Deployments';
 import { LogExplorer } from './LogExplorer';
 import type { Deployment } from './fixtures';
 
-export function ComputeDashboard({
-  openApp,
-}: {
-  openApp: (name: string) => void;
-}) {
+export function ComputeDashboard() {
+  const [deploymentApp, setDeploymentApp] = useState('All apps');
   const [tab, setTab] = useState('Overview');
   const [detail, setDetail] = useState<Deployment>();
   const [setup, setSetup] = useState(false);
+
+  function showDeployments(app = 'All apps') {
+    setDeploymentApp(app);
+    setTab('Deployments');
+  }
+
   return (
     <>
       <Header
@@ -57,7 +60,10 @@ export function ComputeDashboard({
       >
         <Tabs
           value={tab}
-          onValueChange={setTab}
+          onValueChange={(next) => {
+            if (next === 'Deployments') showDeployments();
+            else setTab(next);
+          }}
           className="bg-canvasBase text-basis min-h-0 flex-1"
         >
           <Tabs.List className="shrink-0 gap-2 px-4">
@@ -73,13 +79,12 @@ export function ComputeDashboard({
           <div className="min-h-0 flex-1 overflow-auto p-5">
             <Tabs.Content value="Overview">
               <Overview
-                openApp={(app) => openApp(app.name)}
+                showDeployments={showDeployments}
                 openDeployment={setDetail}
-                viewAll={() => setTab('Deployments')}
               />
             </Tabs.Content>
             <Tabs.Content value="Deployments">
-              <Deployments open={setDetail} />
+              <Deployments open={setDetail} initialApp={deploymentApp} />
             </Tabs.Content>
             <Tabs.Content value="Logs">
               <LogExplorer />
@@ -92,10 +97,6 @@ export function ComputeDashboard({
           origin={tab}
           deployment={detail}
           onClose={() => setDetail(undefined)}
-          openApp={(name) => {
-            setDetail(undefined);
-            openApp(name);
-          }}
         />
       )}
     </>

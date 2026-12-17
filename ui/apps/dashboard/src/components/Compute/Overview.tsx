@@ -19,14 +19,8 @@ import { Filter, Search } from './Controls';
 import { Status, RecentDeployments, elapsed } from './Deployments';
 
 type App = (typeof apps)[number];
-export function ResourceUsage({
-  days,
-  appName,
-}: {
-  days: number;
-  appName?: string;
-}) {
-  const [app, setApp] = useState(appName ?? 'All apps');
+function ResourceUsage({ days }: { days: number }) {
+  const [app, setApp] = useState('All apps');
   const index = apps.findIndex((a) => a.name === app);
   const data = Array.from({ length: 84 }, (_, i) => {
     const time = now - ((83 - i) * days * 86400000) / 84;
@@ -47,16 +41,12 @@ export function ResourceUsage({
     <section className="border-subtle min-w-0 space-y-4 rounded-lg border p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-medium">Resource usage</h2>
-        {appName ? (
-          <span className="text-muted text-xs">Last 24 hours · UTC</span>
-        ) : (
-          <Filter
-            label="Resource usage by app"
-            value={app}
-            onChange={setApp}
-            options={['All apps', ...apps.map((a) => a.name)]}
-          />
-        )}
+        <Filter
+          label="Resource usage by app"
+          value={app}
+          onChange={setApp}
+          options={['All apps', ...apps.map((a) => a.name)]}
+        />
       </div>
       <ResponsiveContainer width="100%" height={200}>
         <LineChart data={data}>
@@ -64,14 +54,12 @@ export function ResourceUsage({
           <XAxis
             dataKey="time"
             tickFormatter={(t) =>
-              appName
-                ? new Date(t).toISOString().slice(11, 16)
-                : new Date(t).toLocaleString(
-                    'en-US',
-                    days === 1
-                      ? { hour: 'numeric', timeZone: 'UTC' }
-                      : { month: 'short', day: 'numeric', timeZone: 'UTC' },
-                  )
+              new Date(t).toLocaleString(
+                'en-US',
+                days === 1
+                  ? { hour: 'numeric', timeZone: 'UTC' }
+                  : { month: 'short', day: 'numeric', timeZone: 'UTC' },
+              )
             }
             tickLine={false}
             axisLine={false}
@@ -258,15 +246,11 @@ function HostedApps({ open }: { open: (app: App) => void }) {
   );
 }
 export function Overview({
-  openApp,
+  showDeployments,
   openDeployment,
-
-  viewAll,
 }: {
-  openApp: (a: App) => void;
-
+  showDeployments: (app?: string) => void;
   openDeployment: (d: Deployment) => void;
-  viewAll: () => void;
 }) {
   const [period, setPeriod] = useState('Last 7 days');
   const days = period === 'Last 7 days' ? 7 : 1;
@@ -316,10 +300,10 @@ export function Overview({
         <RecentDeployments
           rows={recent.slice(0, 4)}
           open={openDeployment}
-          viewAll={viewAll}
+          viewAll={() => showDeployments()}
         />
       </div>
-      <HostedApps open={openApp} />
+      <HostedApps open={(app) => showDeployments(app.name)} />
     </div>
   );
 }

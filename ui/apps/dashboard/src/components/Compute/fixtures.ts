@@ -1,4 +1,3 @@
-import { methodTypes } from '@inngest/components/types/app';
 import {
   describeLine,
   type LogLine,
@@ -14,7 +13,6 @@ export const apps = [
     instanceIDs: ['vm-7f21', 'vm-ce74'],
     cpu: 25,
     memory: 50,
-    method: methodTypes.Connect,
     workers: 12,
   },
   {
@@ -22,7 +20,6 @@ export const apps = [
     instanceIDs: ['vm-102a'],
     cpu: 42,
     memory: 38,
-    method: methodTypes.InngestServe,
     workers: null,
   },
   {
@@ -30,7 +27,6 @@ export const apps = [
     instanceIDs: ['vm-cc21'],
     cpu: 10,
     memory: 20,
-    method: methodTypes.Connect,
     workers: 6,
   },
   {
@@ -38,7 +34,6 @@ export const apps = [
     instanceIDs: ['vm-41af'],
     cpu: 75,
     memory: 70,
-    method: methodTypes.InngestServe,
     workers: null,
   },
 ];

@@ -22,7 +22,7 @@ import { Filter, Search } from './Controls';
 import { LogExplorer } from './LogExplorer';
 import { windows, type WindowName } from './logs';
 
-export function VersionPill({ version }: { version: string }) {
+function VersionPill({ version }: { version: string }) {
   return (
     <Pill
       appearance="outlined"
@@ -110,12 +110,10 @@ export function RecentDeployments({
   rows,
   open,
   viewAll,
-  appScoped = false,
 }: {
   rows: Deployment[];
   open: (d: Deployment) => void;
   viewAll: () => void;
-  appScoped?: boolean;
 }) {
   return (
     <section className="min-w-0 space-y-3 [container-type:inline-size]">
@@ -134,31 +132,22 @@ export function RecentDeployments({
         onOpen={open}
         empty="No recent deployments."
         className={
-          appScoped
-            ? undefined
-            : '[@container(max-width:500px)]:[&_tr>:nth-child(3)]:hidden [@container(max-width:380px)]:[&_tr>:last-child]:hidden'
+          '[@container(max-width:500px)]:[&_tr>:nth-child(3)]:hidden [@container(max-width:380px)]:[&_tr>:last-child]:hidden'
         }
         columns={[
-          ...(appScoped
-            ? []
-            : [
-                {
-                  label: 'App',
-                  render: (d: Deployment) => (
-                    <div className="font-medium">
-                      <span
-                        className="block max-w-[42cqw] truncate"
-                        title={d.app}
-                      >
-                        {d.app}
-                      </span>
-                      <div className="hidden [@container(max-width:500px)]:block">
-                        <VersionPill version={d.version} />
-                      </div>
-                    </div>
-                  ),
-                },
-              ]),
+          {
+            label: 'App',
+            render: (d: Deployment) => (
+              <div className="font-medium">
+                <span className="block max-w-[42cqw] truncate" title={d.app}>
+                  {d.app}
+                </span>
+                <div className="hidden [@container(max-width:500px)]:block">
+                  <VersionPill version={d.version} />
+                </div>
+              </div>
+            ),
+          },
           { label: 'Status', render: (d) => <Status status={d.status} /> },
           {
             label: 'Version',
@@ -173,13 +162,13 @@ export function RecentDeployments({
 
 export function Deployments({
   open,
-  appName,
+  initialApp,
 }: {
-  appName?: string;
+  initialApp?: string;
 
   open: (d: Deployment) => void;
 }) {
-  const [app, setApp] = useState(appName ?? 'All apps');
+  const [app, setApp] = useState(initialApp ?? 'All apps');
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('All statuses');
   const [period, setPeriod] = useState<WindowName>('Last 7 days');
@@ -204,14 +193,12 @@ export function Deployments({
           value={period}
           onChange={(s) => setPeriod(s as WindowName)}
         />
-        {!appName && (
-          <Filter
-            label="App"
-            options={['All apps', ...apps.map((a) => a.name)]}
-            value={app}
-            onChange={setApp}
-          />
-        )}
+        <Filter
+          label="App"
+          options={['All apps', ...apps.map((a) => a.name)]}
+          value={app}
+          onChange={setApp}
+        />
         <Filter
           label="Status"
           options={['All statuses', 'Deploying', 'Deployed', 'Failed']}
@@ -257,12 +244,10 @@ export function DeploymentDetail({
   deployment: d,
   onClose,
   origin,
-  openApp,
 }: {
   deployment: Deployment;
   onClose: () => void;
   origin: string;
-  openApp: (name: string) => void;
 }) {
   const building = d.buildStatus === 'Building';
   const failed = d.status === 'Failed';
@@ -324,14 +309,6 @@ export function DeploymentDetail({
           </h1>
           <Status status={status} />
           <VersionPill version={d.version} />
-          <Button
-            kind="secondary"
-            appearance="outlined"
-            size="small"
-            className="ml-auto"
-            onClick={() => openApp(d.app)}
-            label="View app"
-          />
         </div>
         <SummaryCards
           items={[

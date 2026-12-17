@@ -13,7 +13,6 @@ export function ComputeTable<T>({
   columns,
   empty,
   onOpen,
-  highlighted,
   expansion,
   className,
 }: {
@@ -21,7 +20,6 @@ export function ComputeTable<T>({
   columns: Column<T>[];
   empty: string;
   onOpen?: (item: T) => void;
-  highlighted?: (item: T) => boolean;
   expansion?: { ids: string[]; render: (item: T) => ReactElement };
   className?: string;
 }) {
@@ -46,9 +44,6 @@ export function ComputeTable<T>({
       <Table<{ item: T; id: string }>
         data={rows.map((item, index) => ({ item, id: String(index) }))}
         cellClassName="py-3 whitespace-nowrap"
-        isRowHighlighted={
-          highlighted ? (row) => highlighted(row.original.item) : undefined
-        }
         expandedIDs={expansion?.ids}
         renderSubComponent={
           expansion

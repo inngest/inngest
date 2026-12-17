@@ -6,20 +6,5 @@ export const Route = createFileRoute('/_authed/env/$envSlug/compute/')({
   beforeLoad: () => {
     if (!computePreview) throw notFound();
   },
-  component: ComputePage,
+  component: ComputeDashboard,
 });
-function ComputePage() {
-  const { envSlug } = Route.useParams();
-  const navigate = Route.useNavigate();
-  return (
-    <ComputeDashboard
-      openApp={(externalID) =>
-        void navigate({
-          to: '/env/$envSlug/apps/$externalID',
-          params: { envSlug, externalID },
-          search: { computeDemo: true },
-        })
-      }
-    />
-  );
-}

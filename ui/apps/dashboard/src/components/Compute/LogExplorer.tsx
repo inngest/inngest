@@ -320,14 +320,10 @@ function LogTable({
 }
 
 type Scope = {
-  kind?: LogLine['kind'];
-  instanceIDs?: string[];
   buildID?: string;
   initialWindow?: WindowName;
 };
 export function LogExplorer({
-  kind,
-  instanceIDs,
   buildID,
   initialWindow = 'Last 5 minutes',
 }: Scope) {
@@ -343,7 +339,6 @@ export function LogExplorer({
   const logs = useComputeLogs({
     period,
     errorsOnly,
-    instanceIDs,
     instanceID: instance === 'All instances' ? undefined : instance,
     kind: compact
       ? stage === 'Sync'
@@ -351,10 +346,9 @@ export function LogExplorer({
         : stage === 'Build'
         ? 'build'
         : undefined
-      : kind ??
-        (source === 'All kinds'
-          ? undefined
-          : (source.toLowerCase() as LogLine['kind'])),
+      : source === 'All kinds'
+      ? undefined
+      : (source.toLowerCase() as LogLine['kind']),
     stream:
       stream === 'All streams' ? undefined : (stream as LogLine['stream']),
     buildID: buildID ?? (build === 'All builds' ? undefined : build),
@@ -378,7 +372,7 @@ export function LogExplorer({
       onChange: setInstance,
     },
   ];
-  if (!kind && !compact) {
+  if (!compact) {
     filters.unshift({
       label: 'Kind',
       value: source,

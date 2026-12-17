@@ -15,16 +15,8 @@ import { ArchivedAppBanner } from '@/components/Apps/ArchivedAppBanner';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { pathCreator } from '@/utils/urls';
 
-import { computePreview } from '@/components/Compute/preview';
-import { apps } from '@/components/Compute/fixtures';
-import { AppDashboard } from '@/components/Compute/AppDashboard';
-
 export const Route = createFileRoute('/_authed/env/$envSlug/apps/$externalID')({
-  validateSearch: (
-    search: Record<string, unknown>,
-  ): { computeDemo?: boolean } =>
-    computePreview && search.computeDemo === true ? { computeDemo: true } : {},
-  component: AppEntry,
+  component: AppLayout,
 });
 
 const NotFound = ({ externalID }: { externalID: string }) => (
@@ -42,24 +34,6 @@ const Error = ({ error, externalID }: { error: Error; externalID: string }) => {
 
   throw error;
 };
-
-function AppEntry() {
-  const { externalID, envSlug } = Route.useParams();
-  const { computeDemo } = Route.useSearch();
-  const navigate = Route.useNavigate();
-  const app = computeDemo && apps.find((a) => a.name === externalID);
-  if (app)
-    return (
-      <AppDashboard
-        key={externalID}
-        app={app}
-        back={() =>
-          void navigate({ to: '/env/$envSlug/compute', params: { envSlug } })
-        }
-      />
-    );
-  return <AppLayout />;
-}
 
 function AppLayout() {
   const { externalID, envSlug } = Route.useParams();
