@@ -690,6 +690,27 @@ func TestGetTraceRunsCELScanLimitExceeded(t *testing.T) {
 	got2, err := m.GetTraceRuns(ctx, optAll)
 	require.NoError(t, err)
 	require.Len(t, got2, 2)
+
+	// Exact batch-boundary regression: when batchLimit divides maxCELRunsScan
+	// (e.g. batch=2, cap=4, 5 candidates), totalScanned hits maxCELRunsScan on
+	// batch 2 and the probe batch must enforce scanCap=0 -> ErrCELScanLimitExceeded
+	// rather than disabling the cap and underflowing uint(maxCELRunsScan)-totalScanned.
+	origBatchOverride := celCandidateBatchOverride
+	t.Cleanup(func() { celCandidateBatchOverride = origBatchOverride })
+	celCandidateBatchOverride = 2
+	optBoundary := opt
+	optBoundary.Items = 1 // batch=2 divides cap=4 evenly across 2 batches.
+	optBoundary.Filter.CEL = `event.data.a == event.data.b`
+	maxCELRunsScan = 4
+	_, err = m.GetTraceRuns(ctx, optBoundary)
+	require.ErrorIs(t, err, ErrCELScanLimitExceeded)
+
+	// Exact match at boundary (cap == total candidates == 5, batch=2 then probe):
+	// must NOT falsely error when no candidate exists beyond cap.
+	maxCELRunsScan = 5
+	gotExact, err := m.GetTraceRuns(ctx, optBoundary)
+	require.NoError(t, err)
+	require.Len(t, gotExact, 1)
 }
 
 func TestSingleRecordDirectIDTenantIsolation(t *testing.T) {
