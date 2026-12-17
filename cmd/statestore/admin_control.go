@@ -2,6 +2,7 @@ package statestore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -19,11 +20,12 @@ const defaultAddEpochLead = 2 * time.Minute
 func adminCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "admin",
-		Usage: "Run mutating cluster administration commands against the coordinator leader.",
+		Usage: "Run cluster administration commands.",
 		Flags: []cli.Flag{
 			timeoutFlag(30 * time.Second),
 		},
 		Commands: []*cli.Command{
+			adminPrepareRestartCommand(),
 			adminDrainCommand(),
 			adminTransferPrimaryCommand(),
 			adminMoveShardCommand(),
@@ -32,6 +34,42 @@ func adminCommand() *cli.Command {
 			adminAddEpochCommand(),
 			adminRemoveNodeCommand(),
 			adminClearDegradedCommand(),
+		},
+	}
+}
+
+func adminPrepareRestartCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "prepare-restart",
+		Usage: "Checkpoint a node while it continues serving traffic. The server allows up to one minute.",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "node", Usage: "Node ID to checkpoint (required)."},
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.Args().Len() != 0 {
+				return cli.Exit("unexpected positional arguments", 2)
+			}
+			id, err := requireStringFlag(cmd, "node")
+			if err != nil {
+				return err
+			}
+			cl, _, err := targetClient(cmd)
+			if err != nil {
+				return err
+			}
+			defer cl.Close()
+			ctx, cancel := context.WithTimeout(ctx, cmd.Duration("timeout"))
+			defer cancel()
+			result, err := cl.PrepareForRestart(ctx, id)
+			if err != nil {
+				return err
+			}
+			if asJSON(cmd) {
+				return json.NewEncoder(outWriter(cmd)).Encode(result)
+			}
+			_, err = fmt.Fprintf(outWriter(cmd), "node %s    shards %d    covered %d    skipped %d    pending %d    failed %d\n",
+				result.NodeID, result.Shards, result.Covered, result.Skipped, result.Pending, result.Failed)
+			return err
 		},
 	}
 }

@@ -250,3 +250,71 @@ func TestCatchupCanceledBeforePinDoesNotWakeReclaim(t *testing.T) {
 	require.Zero(t, r.ActiveCatchupSessions())
 	require.Zero(t, r.Tail().Stats().Subscribers)
 }
+
+type overflowSnapshotScan struct {
+	FileSnapshotStore
+	coord      *wal.NodeWALCoordinator
+	sid        uint32
+	onPinStart func()
+}
+
+func (s overflowSnapshotScan) PinSnapshotWithHandleContext(_ context.Context, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	unpin := s.coord.PinShard(s.sid, 1)
+	defer unpin()
+	s.onPinStart()
+	return 0, 0, nil, nil, &shard.WALPinReleasedError{Err: context.Canceled}
+}
+
+func TestCatchupOverflowDuringSnapshotPinContext(t *testing.T) {
+	for _, mode := range []string{"tail_overflow", "aborted_overflow"} {
+		t.Run(mode, func(t *testing.T) {
+			r, _, _, req := newDeltaReplayPrimary(t, 2)
+			if mode == "tail_overflow" {
+				r.tail.mu.Lock()
+				r.tail.subscriberMaxBytes = 1
+				r.tail.mu.Unlock()
+			}
+			req.NeedsFullSnapshot = true
+			coord := r.cfg.WALCoord
+			coord.RegisterShard(req.ShardID)
+			coord.UpdateCheckpoint(req.ShardID, 3)
+
+			var floors []uint64
+			r.cfg.OnCatchupUnpin = func() {
+				floor, _ := coord.EffectiveSafeLSN(req.ShardID)
+				floors = append(floors, floor)
+			}
+			r.snap = overflowSnapshotScan{
+				FileSnapshotStore: r.snap,
+				coord:             coord,
+				sid:               req.ShardID,
+				onPinStart: func() {
+					if mode == "aborted_overflow" {
+						r.abortCatchupSession(req.SessionID, errCatchupLiveOverflow)
+						return
+					}
+					nextLSN := r.Tail().MaxLSN() + 1
+					for i := range uint64(4) {
+						r.Tail().AppendAndHead(wal.Record{
+							ShardID: req.ShardID,
+							Type:    wal.RecKVOp,
+							Term:    1,
+							LSN:     nextLSN + i,
+						})
+					}
+				},
+			}
+
+			resp := r.HandleCatchupStart(t.Context(), req)
+			require.False(t, resp.OK)
+			require.Equal(t, errCatchupLiveOverflow.Error(), resp.ErrMsg)
+			require.Equal(t, []uint64{3}, floors, "OnCatchupUnpin must still wake reclaim on WALPinReleasedError")
+			r.catchupMu.Lock()
+			recordedOverflow := r.wasSessionOverflowedLocked(req.SessionID)
+			r.catchupMu.Unlock()
+			require.True(t, recordedOverflow, "live tail overflow during PinSnapshotWithHandleContext must be recorded")
+			require.Zero(t, r.ActiveCatchupSessions())
+			require.Zero(t, r.Tail().Stats().Subscribers)
+		})
+	}
+}

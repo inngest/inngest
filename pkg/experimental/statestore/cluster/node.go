@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -84,8 +85,8 @@ const (
 	// enforced in production (clusterfx) configurations (2 GiB).
 	DefaultMinFreeDiskBytes uint64 = 2 << 30
 
-	// DefaultMaxConcurrentCatchups is the default node-wide limit on
-	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
+	// DefaultMaxConcurrentCatchups sets the limit for each catchup pool
+	// when NodeConfig.MaxConcurrentCatchups is zero.
 	DefaultMaxConcurrentCatchups = 4
 
 	// DefaultStuckFenceEscalateAfter is the default time a fenced follower can
@@ -342,9 +343,9 @@ type NodeConfig struct {
 	ClaimWorkLimit                        int
 
 	CatchupBandwidthBytesPerSec int64
-	// MaxConcurrentCatchups bounds the number of shard replicas on this node
-	// executing catchup simultaneously. Zero defaults to
-	// DefaultMaxConcurrentCatchups (4); negative values are rejected.
+	// MaxConcurrentCatchups limits concurrent catchups in each of two pools.
+	// run shards use a separate pool so large snapshots cannot take all
+	// the slots for idem, KV and queue shards.  zero selects the default.
 	MaxConcurrentCatchups int
 	// MountConcurrency bounds the number of newly assigned shards mounted in
 	// parallel during ReconcileTable. Zero defaults to min(8, max(GOMAXPROCS, 2));
@@ -665,6 +666,7 @@ type mountedShard struct {
 	fenceTimerGen          uint64
 	fencedSinceMono        time.Duration
 	fencedSafeLSN          uint64
+	fencedAppliedLSN       uint64
 	stuckFenced            atomic.Bool
 	unfenceReclaimNotified atomic.Bool
 }
@@ -743,10 +745,13 @@ type Node struct {
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
 	catchupLimiter *wal.DrainLimiter
-	catchupSem     chan struct{}
 	runIndexBudget *engine.RunIndexBudget
 	replByteBudget *ReplByteBudget
 	registered     atomic.Bool
+
+	runCatchupSem    chan struct{}
+	nonRunCatchupSem chan struct{}
+	preparingRestart atomic.Bool
 
 	reconcileMu          sync.Mutex
 	reconcileRunning     atomic.Bool
@@ -977,7 +982,8 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		transport:            cfg.Transport,
 		walCoord:             walCoord,
 		catchupLimiter:       catchupLimiter,
-		catchupSem:           make(chan struct{}, cfg.MaxConcurrentCatchups),
+		runCatchupSem:        make(chan struct{}, cfg.MaxConcurrentCatchups),
+		nonRunCatchupSem:     make(chan struct{}, cfg.MaxConcurrentCatchups),
 		runIndexBudget:       runIndexBudget,
 		replByteBudget:       replByteBudget,
 		replicas:             make(map[uint32]*mountedShard),
@@ -2326,6 +2332,7 @@ func (n *Node) resetFencedTracking(ms *mountedShard) {
 	ms.fencedRetryLSN = 0
 	ms.fencedSinceMono = 0
 	ms.fencedSafeLSN = 0
+	ms.fencedAppliedLSN = 0
 	ms.catchupMu.Unlock()
 	ms.stuckFenced.Store(false)
 }
@@ -2350,7 +2357,9 @@ func (ms *mountedShard) recordCatchupFailure() {
 		ms.startFenceTimerLocked(ms.replica.cfg.Clock.MonoNow())
 	}
 	ms.fencedRetry = true
-	ms.fencedRetryLSN = max(ms.fencedRetryLSN, store.AppliedLSN())
+	applied := store.AppliedLSN()
+	ms.fencedRetryLSN = max(ms.fencedRetryLSN, applied)
+	ms.fencedAppliedLSN = max(ms.fencedAppliedLSN, applied)
 	ms.catchupMu.Unlock()
 }
 
@@ -2409,17 +2418,18 @@ func (n *Node) assessFencedShard(
 	}
 
 	ms.catchupMu.Lock()
-	progress := safeLSN > ms.fencedSafeLSN
+	applied := store.AppliedLSN()
+	progress := safeLSN > ms.fencedSafeLSN || applied > ms.fencedAppliedLSN
 	if ms.fencedRetry {
 		// a new WAL floor can still be below the last record applied.
 		// restart the timer only after the retry passes that record.
-		applied := store.AppliedLSN()
 		progress = applied > ms.fencedRetryLSN
 		ms.fencedRetryLSN = max(ms.fencedRetryLSN, applied)
 	}
 	if !ms.fencedTracked || progress {
 		ms.startFenceTimerLocked(nowMono)
 		ms.fencedSafeLSN = safeLSN
+		ms.fencedAppliedLSN = applied
 	}
 	fencedDur := nowMono - ms.fencedSinceMono
 	timerGen := ms.fenceTimerGen
@@ -2455,13 +2465,29 @@ func (n *Node) assessFencedShard(
 }
 
 // a failed replay can raise the applied LSN without restarting the timer.
-// check for progress past the latest failure while holding catchupMu.
-func (ms *mountedShard) fenceTimeoutCurrentLocked(gen uint64) bool {
+// check for progress past the latest failure (or first-attempt progress)
+// while holding catchupMu.
+func (n *Node) fenceTimeoutCurrentLocked(ms *mountedShard, gen uint64) bool {
 	if !ms.fencedTracked || ms.fenceTimerGen != gen || ms.replica.storeNeedsCatchup() {
 		return false
 	}
 	store := ms.mountedStore()
-	return store != nil && store.IsFenced() && (!ms.fencedRetry || store.AppliedLSN() <= ms.fencedRetryLSN)
+	if store == nil || !store.IsFenced() {
+		return false
+	}
+	if ms.fencedRetry {
+		return store.AppliedLSN() <= ms.fencedRetryLSN
+	}
+	if store.AppliedLSN() > ms.fencedAppliedLSN {
+		return false
+	}
+	if n.walCoord != nil {
+		safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+		if !registered || safeLSN > ms.fencedSafeLSN {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessment) bool {
@@ -2501,20 +2527,62 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 	// a retry can install a snapshot or apply records while reclaim waits
 	// for reconcileMu.  the old timeout cannot cancel that progress.
 	ms.catchupMu.Lock()
-	if st.triggerReason == "time" && !ms.fenceTimeoutCurrentLocked(st.fenceTimerGen) {
+	if st.triggerReason == "time" && !n.fenceTimeoutCurrentLocked(ms, st.fenceTimerGen) {
 		ms.catchupMu.Unlock()
 		return false
 	}
+	canceledCatchup := false
 	if ms.catchupCancel != nil {
+		canceledCatchup = true
 		ms.catchupCancel()
 		ms.catchupCancel = nil
 	}
 	ms.catchupMu.Unlock()
 	ms.catchupWG.Wait()
+
+	escalatedSuccess := false
+	defer func() {
+		if !canceledCatchup || escalatedSuccess {
+			return
+		}
+		// Escalation aborted after canceling an active catchup; restart
+		// catchup if the shard is still a mounted fenced follower that needs it.
+		n.mu.RLock()
+		mounted := !n.closed && n.replicas[ms.shardID] == ms
+		n.mu.RUnlock()
+		if !mounted {
+			return
+		}
+		tbl := n.tablePtr.Load()
+		if n.coord != nil {
+			if coordTbl := n.coord.Table(); coordTbl != nil && (tbl == nil || coordTbl.Version > tbl.Version) {
+				tbl = coordTbl
+			}
+		}
+		if tbl == nil {
+			return
+		}
+		sr, ok := tbl.Shard(ms.shardID)
+		if !ok || sr.Primary == "" || sr.Primary == n.cfg.NodeID || !slices.Contains(sr.Replicas, n.cfg.NodeID) {
+			return
+		}
+		mode := ms.replica.Mode()
+		if mode == ModePrimary || mode == ModeStopped || ms.replica.IsPromoting() || ms.replica.HasPlannedTransfer(0) {
+			return
+		}
+		store := ms.mountedStore()
+		if store == nil || !store.IsFenced() {
+			return
+		}
+		if ms.replica.NeedsCatchup() || !slices.Contains(sr.InSync, n.cfg.NodeID) {
+			n.maybeStartCatchup(ms, sr)
+		}
+	}()
+
 	// a pending apply can finish or a new fence can start during the wait.
 	if st.triggerReason == "time" {
 		ms.catchupMu.Lock()
-		current := ms.fenceTimeoutCurrentLocked(st.fenceTimerGen)
+		current := n.fenceTimeoutCurrentLocked(ms, st.fenceTimerGen)
 		ms.catchupMu.Unlock()
 		if !current {
 			return false
@@ -2601,6 +2669,7 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 		"primary", sr.Primary,
 	)
 	n.wakeReport()
+	escalatedSuccess = true
 	n.maybeStartCatchup(ms, sr)
 	return true
 }
@@ -2736,6 +2805,9 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 		parentCtx = context.Background()
 	}
 	w := n.walCoord.WAL()
+	if w == nil {
+		return 0, nil
+	}
 	blocker := w.ReclaimBlockedBy()
 	groupEnd := n.prioritizeWALBlockers(replicas, blocker)
 
@@ -2751,6 +2823,9 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 	}
 	lastReclaim, _ := n.clockTimes()
 	for i, ms := range replicas {
+		if w.Halted() || parentCtx.Err() != nil {
+			break
+		}
 		store := ms.mountedStore()
 		if fast {
 			if _, ok := store.(contextReclaimableStore); !ok {
@@ -2835,6 +2910,16 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 		n.kickWALBudgetRunShardsIfOverWatermark()
 	}
 	if fast && firstErr == nil {
+		if n.walReclaimWarn != nil {
+			if recovered, prevConsec, suppressed := n.walReclaimWarn.Succeed(); recovered {
+				n.log().Info("cluster: shared wal reclaim recovered",
+					"node_id", n.cfg.NodeID,
+					"reclaimed_segments", reclaimed,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
+		}
 		return reclaimed, nil
 	}
 	if firstErr != nil {
@@ -3116,8 +3201,11 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 			if st := ms.mountedStore(); st != nil {
 				if st.IsFenced() {
 					ms.unfenceReclaimNotified.Store(false)
-				} else if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
-					wakeStartupReclaim = true
+				} else {
+					n.resetFencedTracking(ms)
+					if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
+						wakeStartupReclaim = true
+					}
 				}
 			}
 			n.checkFollowerStall(ms, tbl)
@@ -3273,8 +3361,11 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		if st := ms.mountedStore(); st != nil {
 			if st.IsFenced() {
 				ms.unfenceReclaimNotified.Store(false)
-			} else if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
-				escalatedAny = true
+			} else {
+				n.resetFencedTracking(ms)
+				if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
+					escalatedAny = true
+				}
 			}
 		}
 		if escalatedAny {
@@ -3890,6 +3981,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		OnCatchupUnpin: func() {
 			n.onCatchupUnpin(sr.ShardID)
 		},
+		OnUnfence: func() {
+			n.resetFencedTracking(ms)
+		},
 		MaxInFlightBatches:           n.cfg.ReplMaxInFlightBatches,
 		MaxInFlightBulkBatches:       n.cfg.ReplMaxInFlightBulkBatches,
 		MaxInFlightBytes:             replMaxInFlightBytes,
@@ -3902,7 +3996,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		SlowFollowerDuration:         n.cfg.SlowFollowerDuration,
 		CatchupFlushBytesPerSec:      n.cfg.CatchupBandwidthBytesPerSec,
 		CatchupLimiter:               n.catchupLimiter,
-		CatchupSem:                   n.catchupSem,
+		CatchupSem:                   n.nonRunCatchupSem,
 		CatchupFSFactory: func() (sys.FileStore, error) {
 			return catchupFS, nil
 		},
@@ -3914,6 +4008,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 
 	switch sr.Kind {
 	case ShardKindRun:
+		repCfg.CatchupSem = n.runCatchupSem
 		reclaimer := NewDeferredReclaimer()
 		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+18)
 		nodeID := n.cfg.NodeID
@@ -4449,6 +4544,140 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			backoff = min(backoff*2, defaultCatchupMaxBackoff)
 		}
 	}()
+}
+
+// RestartCheckpointResult counts shards at the start of the pass.  a shard
+// is covered when wal.ckpt lets recovery skip its entire applied prefix.
+type RestartCheckpointResult struct {
+	Shards  int `json:"shards"`
+	Covered int `json:"covered"`
+	Skipped int `json:"skipped"`
+	Pending int `json:"pending"`
+	Failed  int `json:"failed"`
+}
+
+// PrepareForRestart checkpoints mounted shards while replication continues.
+// writes after the captured targets stay in the WAL for recovery.
+func (n *Node) PrepareForRestart(ctx context.Context) (RestartCheckpointResult, error) {
+	var result RestartCheckpointResult
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if !n.preparingRestart.CompareAndSwap(false, true) {
+		return result, errors.New("cluster: restart checkpoint already in progress")
+	}
+	defer n.preparingRestart.Store(false)
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return result, ErrReplicaClosed
+	}
+	snap := n.replicasSnap.Load()
+	n.bgWG.Add(1)
+	n.mu.Unlock()
+	defer n.bgWG.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(n.nodeCtx, cancel)
+	defer stop()
+
+	result.Shards = len(*snap)
+	if n.WALHalted() {
+		result.Skipped = result.Shards
+		return result, wal.ErrWALHalted
+	}
+	if n.walCoord == nil || n.walCoord.WAL() == nil || n.walCoord.DiskFull() {
+		result.Skipped = result.Shards
+		return result, nil
+	}
+
+	type checkpoint struct {
+		ms     *mountedShard
+		rt     *shard.Runtime
+		store  contextReclaimableStore
+		target uint64
+		lag    uint64
+		err    error
+	}
+	work := make([]checkpoint, 0, result.Shards)
+	for _, ms := range *snap {
+		store, ok := ms.mountedStore().(interface {
+			runtimeProviderStore
+			contextReclaimableStore
+		})
+		if !ok || store.Runtime() == nil {
+			result.Skipped++
+			continue
+		}
+		rt := store.Runtime()
+		if rt.Closed() || rt.Fenced() || rt.Installing() || rt.NeedsCatchup() || rt.UnhealthyError() != nil {
+			result.Skipped++
+			continue
+		}
+		target := rt.AppliedLSN()
+		if target == 0 || rt.WALCheckpoint() > target {
+			result.Covered++
+			continue
+		}
+		lag := target - min(target, rt.CheckpointLSN())
+		work = append(work, checkpoint{ms: ms, rt: rt, store: store, target: target, lag: lag})
+	}
+	slices.SortFunc(work, func(a, b checkpoint) int {
+		return cmp.Compare(b.lag, a.lag)
+	})
+
+	// limit disk traffic while the node still serves writes.  each worker
+	// owns its result until both workers finish.
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(2, len(work)) {
+		wg.Go(func() {
+			for ctx.Err() == nil && !n.DiskFull() && !n.WALHalted() {
+				i := int(next.Add(1)) - 1
+				if i >= len(work) {
+					return
+				}
+				job := &work[i]
+				if n.mountedShardFast(job.ms.shardID) != job.ms || job.rt.Fenced() || job.rt.NeedsCatchup() {
+					continue
+				}
+				if job.ms.eng != nil {
+					// leave time to publish the completed runs and visit
+					// other shards when one shard has a large backlog.
+					flushCtx, stopFlush := withClockTimeout(ctx, n.clock, time.Second)
+					job.err = job.ms.eng.FlushForRestart(flushCtx, job.target)
+					if errors.Is(job.err, context.Canceled) && errors.Is(context.Cause(flushCtx), context.DeadlineExceeded) && ctx.Err() == nil {
+						job.err = nil
+					}
+					stopFlush()
+				}
+				if job.err == nil {
+					job.err = n.reclaimShardWAL(ctx, job.store)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	var errs []error
+	// a deadline can leave completed checkpoints in memory.  save their
+	// guarded floors in wal.ckpt unless shutdown was cut short.
+	if len(work) > 0 && !errors.Is(ctx.Err(), context.Canceled) {
+		if err := n.walCoord.PersistCheckpoints(); err != nil {
+			errs = append(errs, fmt.Errorf("persist wal.ckpt: %w", err))
+		}
+	}
+	for _, job := range work {
+		if job.err != nil {
+			result.Failed++
+			errs = append(errs, fmt.Errorf("checkpoint shard %d: %w", job.ms.shardID, job.err))
+		} else if n.mountedShardFast(job.ms.shardID) == job.ms && job.rt.WALCheckpoint() > job.target {
+			result.Covered++
+		} else {
+			result.Pending++
+		}
+	}
+	return result, errors.Join(append(errs, ctx.Err())...)
 }
 
 // Close stops background loops, unmounts all replicas cleanly, closes all
@@ -6318,7 +6547,7 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 
 	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
 		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
-		MsgAdminDebugTopK, MsgAdminDebugTenant, MsgAdminWatchLatency:
+		MsgAdminDebugTopK, MsgAdminDebugTenant, MsgAdminWatchLatency, MsgAdminPrepareRestart:
 		if h := n.adminDebugHandler.Load(); h != nil && *h != nil {
 			return (*h)(ctx, msgID, payload)
 		}

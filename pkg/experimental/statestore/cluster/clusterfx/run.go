@@ -81,14 +81,14 @@ func runStore(ctx context.Context, cfg Config, signals <-chan os.Signal, task se
 	// shard reconciliation checks ctx after WAL replay.  a fixed deadline
 	// prevents the node from starting if replay takes longer.
 	runCtx, cancelRun := context.WithCancel(ctx)
-	signalDone := make(chan bool, 1)
+	signalDone := make(chan os.Signal, 1)
 	go func() {
 		select {
-		case <-signals:
+		case sig := <-signals:
 			cancelRun()
-			signalDone <- true
+			signalDone <- sig
 		case <-runCtx.Done():
-			signalDone <- false
+			signalDone <- nil
 		}
 	}()
 
@@ -98,16 +98,16 @@ func runStore(ctx context.Context, cfg Config, signals <-chan os.Signal, task se
 		runErr = task.Run(runCtx)
 	}
 	cancelRun()
-	signaled := <-signalDone
+	sig := <-signalDone
 	if startErr != nil {
-		if signaled && errors.Is(startErr, context.Canceled) {
+		if sig != nil && errors.Is(startErr, context.Canceled) {
 			return nil
 		}
 		return startErr
 	}
-	if signaled {
-		log.Info("state store node stopping with graceful drain; a second signal aborts drain immediately",
-			"node_id", cfg.NodeID,
+	if sig != nil {
+		log.Info("state store received shutdown signal, a second signal cancels checkpointing and drain",
+			"node_id", cfg.NodeID, "signal", sig.String(),
 		)
 	}
 
@@ -123,7 +123,7 @@ func runStore(ctx context.Context, cfg Config, signals <-chan os.Signal, task se
 	go func() {
 		select {
 		case <-signals:
-			log.Info("state store node aborting drain immediately", "node_id", cfg.NodeID)
+			log.Info("state store canceling shutdown checkpoints and drain", "node_id", cfg.NodeID)
 			cutDrain()
 		case <-stopped:
 		}

@@ -2041,10 +2041,8 @@ func (s *Store) drainCut() bool {
 	}
 }
 
-// Stop gracefully drains primary shard ownership to in-sync followers (unless
-// SkipDrain is set or CutDrain was called), transfers Raft leadership when this
-// node is the coordinator leader, and closes all listeners, engines, WAL, and
-// coordinator resources.
+// Stop prepares checkpoints and transfers primaries before closing the node.
+// SkipDrain and CutDrain bypass both steps so shutdown can proceed immediately.
 func (s *Store) Stop(ctx context.Context) error {
 	var stopErr error
 	s.stopOnce.Do(func() {
@@ -2086,9 +2084,34 @@ func (s *Store) Stop(ctx context.Context) error {
 	return stopErr
 }
 
-// drainPrimaries marks this node as draining (scoped to its current boot ID)
-// and transfers leadership of every locally owned primary shard that has
-// another in-sync replica before the node shuts down.
+// prepareForRestart leaves most of the drain window for primary transfers.
+// a partial checkpoint leaves more WAL to replay on the next start.
+func (s *Store) prepareForRestart(ctx context.Context, node *cluster.Node) {
+	deadline, _ := ctx.Deadline()
+	budget := min(5*time.Second, time.Until(deadline)/4)
+	if budget <= 0 || ctx.Err() != nil || s.drainCut() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	started := time.Now()
+	s.logr.Info("state store checkpointing shards before shutdown while replication continues",
+		"node_id", s.cfg.NodeID, "timeout", budget)
+	result, err := node.PrepareForRestart(ctx)
+	fields := []any{
+		"node_id", s.cfg.NodeID, "duration", time.Since(started),
+		"shards", result.Shards, "covered", result.Covered, "skipped", result.Skipped,
+		"pending", result.Pending, "failed", result.Failed,
+	}
+	if err != nil || result.Pending > 0 || result.Skipped > 0 {
+		s.logr.Warn("state store checkpoint pass incomplete, continuing shutdown", append(fields, "err", err)...)
+		return
+	}
+	s.logr.Info("state store checkpoint pass complete, continuing shutdown", fields...)
+}
+
+// drainPrimaries checkpoints before changing the routing table so the node
+// can still accept replication batches during the flush.
 func (s *Store) drainPrimaries(ctx context.Context) error {
 	node := s.nodePtr.Load()
 	coord := s.currentCoord()
@@ -2114,6 +2137,14 @@ func (s *Store) drainPrimaries(ctx context.Context) error {
 	}()
 
 	started := time.Now()
+	s.prepareForRestart(drainCtx, node)
+	if s.drainCut() {
+		return nil
+	}
+	tbl = coord.Table()
+	if tbl == nil {
+		return nil
+	}
 
 	// Mark this node Drain=true (scoped to this boot ID) so the controller
 	// does not re-elect or re-transfer primaries back to us while we drain.

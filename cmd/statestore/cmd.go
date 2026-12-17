@@ -68,8 +68,9 @@ A/AAAA, or DNS SRV), pass --peers on every voter to bootstrap a static
 multi-node cluster, or omit both to bootstrap a single-node cluster. Non-voter
 storage nodes omit --raft-addr and connect to voter nodes via --seeds.
 
-The first SIGINT or SIGTERM drains primary shard ownership for at most
---drain-timeout before closing. A second signal aborts the drain immediately.
+The first SIGINT or SIGTERM checkpoints shards while replication continues,
+then drains primary ownership. Both steps share --drain-timeout.
+A second signal cancels both steps.
 
 /health on --http-addr returns 200 while the node is alive and its shared WAL
 is healthy. /ready returns 200 once the routing table is initialized, the node
@@ -290,13 +291,13 @@ func nodeCommand() *cli.Command {
 				Category: catObservability,
 				Value:    30 * time.Second,
 				Sources:  env("DRAIN_TIMEOUT"),
-				Usage:    "Maximum time spent transferring primary shards on the first shutdown signal.",
+				Usage:    "Time budget for checkpointing and transferring primary shards on the first shutdown signal.",
 			},
 			&cli.BoolFlag{
 				Name:     "skip-drain",
 				Category: catObservability,
 				Sources:  env("SKIP_DRAIN"),
-				Usage:    "Skip transferring primary shards during graceful shutdown.",
+				Usage:    "Skip checkpointing and primary transfers during graceful shutdown.",
 			},
 
 			// Memory & Disk
@@ -527,7 +528,7 @@ func nodeCommand() *cli.Command {
 				Category: catAdvanced,
 				Value:    cluster.DefaultMaxConcurrentCatchups,
 				Sources:  env("MAX_CONCURRENT_CATCHUPS"),
-				Usage:    "Maximum number of shard replicas executing catchup concurrently on this node.",
+				Usage:    "Maximum concurrent catchups per pool on this node. Run shards use one pool. Idem, KV and queue shards share the other.",
 			},
 			&cli.Int64Flag{
 				Name:     "catchup-bandwidth-bytes-per-sec",

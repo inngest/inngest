@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -360,10 +361,12 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		Nodes: []NodeRow{
 			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "n1-boot-1", Voter: true},
 		},
-		RF:            1,
-		NumRunShards:  numRunShards,
-		NumIdemShards: 1,
-		LeaseTTLMS:    (30 * time.Second).Milliseconds(),
+		RF:             1,
+		NumRunShards:   numRunShards,
+		NumIdemShards:  1,
+		NumKVShards:    1,
+		NumQueueShards: 1,
+		LeaseTTLMS:     (30 * time.Second).Milliseconds(),
 	})
 	require.NoError(t, err)
 
@@ -375,7 +378,7 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		Voter:            true,
 		RF:               1,
 		WALFS:            sim.NewSimFS(sim.NewRand(51001)),
-		ShardFSFactory:   makeKVSimShardFSFactory(51100),
+		ShardFSFactory:   makeQueueSimShardFSFactory(51100),
 		Clock:            clk,
 		Coordinator:      coord,
 		Transport:        mt.Client("n1:9000"),
@@ -415,7 +418,7 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 					default:
 					}
 				}
-				if waitCh != nil {
+				if waitCh != nil && n1.Replica(req.ShardID).Kind() == ShardKindRun {
 					select {
 					case <-waitCh:
 					case <-rpcCtx.Done():
@@ -500,16 +503,13 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		seededRuns[sid] = runID
 	}
 
-	// Register follower n2 and add it as a replica on all 8 Run shards.
 	_, err = coord.Propose(ctx, Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "n2-boot-1", Voter: true},
 	})
 	require.NoError(t, err)
 
-	for _, sid := range tbl.RunShardIDs {
-		row, ok := coord.Table().Shard(sid)
-		require.True(t, ok)
+	for sid, row := range tbl.Shards {
 		_, err = coord.Propose(ctx, Command{
 			Type:          CmdAddReplica,
 			ShardID:       sid,
@@ -531,7 +531,7 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		Voter:                 true,
 		RF:                    2,
 		WALFS:                 sim.NewSimFS(sim.NewRand(52001)),
-		ShardFSFactory:        makeKVSimShardFSFactory(52100),
+		ShardFSFactory:        makeQueueSimShardFSFactory(52100),
 		Clock:                 clk,
 		Transport:             mt.Client("n2:9000"),
 		KeyTTL:                time.Hour,
@@ -545,14 +545,12 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	defer func() { require.NoError(t, n2.Close()) }()
 	mt.Register("n2:9000", n2.HandleRPC)
 
-	// Mount all 8 Run shards on n2 and apply table (without auto-catchup races
-	// by setting up replicas directly via mountShardsParallel + ApplyTable).
 	assigned := tbl.ShardsForNode("n2")
-	require.Len(t, assigned, numRunShards)
+	require.Len(t, assigned, numRunShards+3)
 	mounted, mountErrs, closed := n2.mountShardsParallel(assigned)
 	require.False(t, closed)
 	require.Empty(t, mountErrs)
-	require.Len(t, mounted, numRunShards)
+	require.Len(t, mounted, len(assigned))
 	for _, sr := range assigned {
 		require.NoError(t, mounted[sr.ShardID].replica.ApplyTable(ctx, tbl))
 	}
@@ -562,8 +560,8 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	chunkDelay.Store(int64(35 * time.Millisecond))
 	var wg sync.WaitGroup
 	errs := make([]error, numRunShards)
-	for i, sr := range assigned {
-		ms := mounted[sr.ShardID]
+	for i, sid := range tbl.RunShardIDs {
+		ms := mounted[sid]
 		wg.Add(1)
 		go func(idx int, m *mountedShard) {
 			defer wg.Done()
@@ -574,14 +572,14 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	chunkDelay.Store(0)
 
 	for i, cErr := range errs {
-		require.NoError(t, cErr, "shard %d catchup failed", assigned[i].ShardID)
+		require.NoError(t, cErr, "shard %d catchup failed", tbl.RunShardIDs[i])
 	}
 	require.Equal(t, int32(numRunShards), totalStarted.Load())
 	require.LessOrEqual(t, peakCatchups.Load(), int32(maxCatchups),
 		"peak simultaneous catchups (%d) exceeded MaxConcurrentCatchups (%d)", peakCatchups.Load(), maxCatchups)
 	require.Equal(t, int32(maxCatchups), peakCatchups.Load(),
 		"expected catchup concurrency to saturate MaxConcurrentCatchups=%d", maxCatchups)
-	require.Empty(t, n2.catchupSem, "all semaphore slots must be released after catchups finish")
+	require.Empty(t, n2.runCatchupSem, "all semaphore slots must be released after catchups finish")
 
 	// Verify all 8 shards received their seeded runs.
 	for sid, runID := range seededRuns {
@@ -590,8 +588,9 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 		require.True(t, exists, "missing seeded run on follower shard %d", sid)
 	}
 
-	// cancelling a queued catchup must not leak a semaphore slot.
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
 	entered := make(chan uint32, numRunShards)
 	blockStartMu.Lock()
 	blockStartCh = gate
@@ -600,7 +599,7 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 
 	holdErrs := make(chan error, maxCatchups)
 	for i := range maxCatchups {
-		ms := mounted[assigned[i].ShardID]
+		ms := mounted[tbl.RunShardIDs[i]]
 		go func(m *mountedShard) {
 			holdErrs <- m.replica.RunFullCatchup(ctx, "n1:9000", m.catchupFS)
 		}(ms)
@@ -613,13 +612,36 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 			t.Fatal("timed out waiting for catchup slots to fill")
 		}
 	}
-	require.Equal(t, maxCatchups, len(n2.catchupSem))
+	require.Equal(t, maxCatchups, len(n2.runCatchupSem))
 
-	// Launch a 3rd catchup that must block queued on catchupSem, then cancel it.
+	// a run snapshot can take minutes.  the other shards must rejoin
+	// InSync while every run slot is still in use.
+	otherIDs := []uint32{tbl.IdemShardIDs[0], tbl.KVShardIDs[0], tbl.QueueShardIDs[0]}
+	require.Equal(t, maxCatchups, cap(n2.nonRunCatchupSem))
+	otherCtx, cancelOther := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelOther()
+	for _, sid := range otherIDs {
+		ms := mounted[sid]
+		require.Equal(t, n2.nonRunCatchupSem, ms.replica.cfg.CatchupSem)
+		require.NoError(t, ms.replica.RunCatchup(otherCtx, "n1:9000", ms.catchupFS), "shard %d", sid)
+	}
+	require.Empty(t, n2.nonRunCatchupSem)
+	require.Eventually(t, func() bool {
+		current := coord.Table()
+		for _, sid := range otherIDs {
+			if !slices.Contains(current.Shards[sid].InSync, "n2") {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, maxCatchups, len(n2.runCatchupSem))
+
+	// a queued run catchup must still honor cancellation.
 	queuedCtx, cancelQueued := context.WithCancel(ctx)
 	queuedDone := make(chan error, 1)
 	go func() {
-		ms := mounted[assigned[maxCatchups].ShardID]
+		ms := mounted[tbl.RunShardIDs[maxCatchups]]
 		queuedDone <- ms.replica.RunFullCatchup(queuedCtx, "n1:9000", ms.catchupFS)
 	}()
 	time.Sleep(40 * time.Millisecond)
@@ -633,7 +655,7 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	}
 
 	// Release the 2 held catchups and ensure all slots return cleanly.
-	close(gate)
+	release()
 	blockStartMu.Lock()
 	blockStartCh = nil
 	startEntered = nil
@@ -647,12 +669,12 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 			t.Fatal("timed out waiting for held catchup to finish")
 		}
 	}
-	require.Empty(t, n2.catchupSem, "semaphore slots must be completely free after cancellation + completion")
+	require.Empty(t, n2.runCatchupSem, "semaphore slots must be completely free after cancellation + completion")
 
 	// Confirm another catchup acquires and completes cleanly (no leaked slot).
-	msCheck := mounted[assigned[maxCatchups+1].ShardID]
+	msCheck := mounted[tbl.RunShardIDs[maxCatchups+1]]
 	require.NoError(t, msCheck.replica.RunFullCatchup(ctx, "n1:9000", msCheck.catchupFS))
-	require.Empty(t, n2.catchupSem)
+	require.Empty(t, n2.runCatchupSem)
 }
 
 type slowResetKVSnapshotEngine struct {

@@ -4579,3 +4579,165 @@ func TestNodeSharedWALPebbleMkdirSyncEIOWithExistingMarker(t *testing.T) {
 		require.False(t, w.IsShardForgotten(shardID))
 	})
 }
+
+// TestReproH3StaleTimeout verifies that an expired fence timeout from either
+// a first catchup attempt or a retry cannot cancel or discard a snapshot that
+// installed before escalation acquired reconcileMu.
+func TestReproH3StaleTimeout(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		t.Run(map[bool]string{true: "control_retry", false: "first_attempt"}[retry], func(t *testing.T) {
+			n := newStuckWALNode(t, 5960)
+			src := newStuckWALNode(t, 5961)
+			sid := n.queues[0]
+			tbl := n.tableFor(sid)
+			require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+			ms := n.mounted(sid)
+			_, _, _, err := ms.mountedStore().Fence()
+			require.NoError(t, err)
+			const limit = 10 * time.Second
+			assess := func() fencedShardAssessment {
+				return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+			}
+			if retry {
+				ms.recordCatchupFailure()
+			}
+			assess()
+			n.clk.Advance(limit)
+			n.heartbeat(sid)
+			expired := assess()
+			require.Equal(t, "time", expired.triggerReason)
+			ctx, cancel := context.WithCancel(n.ctx)
+			defer cancel()
+			ms.catchupMu.Lock()
+			ms.catchupCancel = cancel
+			ms.catchupMu.Unlock()
+			before := ms.mountedStore().AppliedLSN()
+			n.installFrom(src, sid, func() {
+				require.Greater(t, ms.mountedStore().AppliedLSN(), before)
+				escalated := n.node.escalateStuckFencedShard(ms, expired)
+				require.False(t, escalated, "the old timeout discarded the installed snapshot")
+				require.NoError(t, ctx.Err())
+			})
+		})
+	}
+}
+
+// TestReproH3AbortedEscalationRestartsCatchup verifies that if escalation
+// cancels an active catchup and then aborts (due to progress completing while
+// waiting or a storage fault during EscalateStuckFenced), catchup is restarted
+// so the fenced follower is not left idle.
+func TestReproH3AbortedEscalationRestartsCatchup(t *testing.T) {
+	for _, tc := range []string{"progress_during_wait", "escalate_marker_fault"} {
+		t.Run(tc, func(t *testing.T) {
+			n := newStuckWALNode(t, 5962)
+			src := newStuckWALNode(t, 5963)
+			sid := n.queues[0]
+			tbl := n.tableFor(sid)
+			require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+			ms := n.mounted(sid)
+			store := ms.mountedStore()
+			const limit = 10 * time.Second
+			assess := func() fencedShardAssessment {
+				return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+			}
+
+			n.installFrom(src, sid, func() {})
+			failedLSN := store.AppliedLSN()
+			require.NoError(t, src.writeShard(sid, false))
+			require.NoError(t, src.wal().SealActiveSegment())
+			if tc == "progress_during_wait" {
+				require.NoError(t, src.wal().ReplayShardRange(sid, failedLSN+1, 0, func(rec wal.Record) error {
+					return ms.replica.applyCatchupBatchWithDrain(n.ctx, []wal.Record{rec}, failedLSN, nil)
+				}))
+			}
+			_, durable, _, _ := store.WALState()
+
+			assess()
+			n.clk.Advance(limit)
+			n.heartbeat(sid)
+			expired := assess()
+			require.Equal(t, "time", expired.triggerReason)
+
+			if tc == "escalate_marker_fault" {
+				n.disks.markerFault.Store(stuckMarkerWriteFault)
+			}
+
+			// Enable transport after ReconcileTable so maybeStartCatchup is active
+			// only when escalation's abort path invokes it.
+			n.node.transport = NewMemTransport(n.clk)
+
+			ctx, cancel := context.WithCancel(n.ctx)
+			defer cancel()
+			ms.catchupMu.Lock()
+			ms.catchupCancel = cancel
+			ms.catchupWG.Add(1)
+			ms.catchupMu.Unlock()
+			drained := make(chan error, 1)
+			go func() {
+				defer ms.catchupWG.Done()
+				<-ctx.Done()
+				if tc == "progress_during_wait" {
+					drained <- ms.replica.drainCatchupOverlay(n.ctx, durable)
+					return
+				}
+				drained <- nil
+			}()
+
+			require.False(t, n.node.escalateStuckFencedShard(ms, expired))
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.NoError(t, <-drained)
+			require.False(t, n.wal().IsShardForgotten(sid))
+
+			ms.catchupMu.Lock()
+			restarted := ms.catchingUp && ms.catchupCancel != nil
+			ms.catchupMu.Unlock()
+			require.True(t, restarted, "aborted post-cancel escalation must restart catchup for fenced follower")
+		})
+	}
+}
+
+// TestReproH4TimerSurvivesUnfence verifies that unfencing a follower via
+// ReconcileTable (or Replica's OnUnfence hook) resets fenced tracking so a
+// subsequent fence starts with a fresh timer.
+func TestReproH4TimerSurvivesUnfence(t *testing.T) {
+	for _, reset := range []bool{true, false} {
+		for _, retry := range []bool{false, true} {
+			t.Run(map[bool]string{true: "control_reset", false: "reconcile_only"}[reset]+map[bool]string{true: "_retry", false: "_first"}[retry], func(t *testing.T) {
+				n := newStuckWALNode(t, 5960)
+				src := newStuckWALNode(t, 5961)
+				sid := n.queues[0]
+				tbl := n.tableFor(sid)
+				require.NoError(t, n.node.ReconcileTable(n.ctx, tbl))
+				ms := n.mounted(sid)
+				store := ms.mountedStore()
+				const limit = 10 * time.Second
+				assess := func() fencedShardAssessment {
+					return n.node.assessFencedShard(ms, tbl, n.clk.MonoNow(), 0, limit)
+				}
+				n.installFrom(src, sid, func() {})
+				if retry {
+					ms.recordCatchupFailure()
+				}
+				assess()
+				n.clk.Advance(limit)
+				require.True(t, store.IsFenced())
+
+				next := tbl.Clone()
+				next.Version++
+				require.NoError(t, n.node.ReconcileTable(n.ctx, next))
+				require.False(t, store.IsFenced(), "reconcile did not unfence the follower")
+				tbl = next
+				if reset {
+					n.node.resetFencedTracking(ms)
+				}
+				_, _, _, err := store.Fence()
+				require.NoError(t, err)
+				n.heartbeat(sid)
+				st := assess()
+				got := n.node.escalateStuckFencedShard(ms, st)
+				require.Zero(t, st.fencedDur, "the new fence inherited the old timer")
+				require.False(t, got)
+			})
+		}
+	}
+}

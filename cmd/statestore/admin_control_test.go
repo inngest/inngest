@@ -333,6 +333,13 @@ func TestAdminControlCLIEndToEnd(t *testing.T) {
 	require.Error(t, err)
 	require.NotEqual(t, 0, code)
 
+	checkpoints, code, err := runStatestoreCLI(t, baseArgs("--json", "admin", "prepare-restart", "--node", leader.NodeID())...)
+	require.NoError(t, err, "out=%s", checkpoints)
+	require.Zero(t, code)
+	require.Contains(t, checkpoints, leader.NodeID())
+	require.Contains(t, checkpoints, `"failed":0`)
+	require.False(t, leader.Coordinator().Table().Nodes[leader.NodeID()].Drain)
+
 	// 1. admin drain (human-readable) & admin drain --clear (JSON)
 	out, code, err := runStatestoreCLI(t, baseArgs("admin", "drain", "--node", follower.NodeID())...)
 	require.NoError(t, err, "out=%s", out)

@@ -1,6 +1,7 @@
 package clusterfx
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -764,6 +765,7 @@ func TestRunSignalDuringStartup(t *testing.T) {
 
 func TestRunGracefulShutdownOnSignal(t *testing.T) {
 	httpAddr := reserveTCPAddr(t)
+	var logs bytes.Buffer
 	cfg := Config{
 		NodeID:            "node-run",
 		Admission:         AdmissionConfig{DisableDiskAdmission: true},
@@ -781,7 +783,8 @@ func TestRunGracefulShutdownOnSignal(t *testing.T) {
 			EngineOpts:     testEngineOpts(),
 			TuneRaft:       fastTestRaft,
 		},
-		Logger: logger.VoidLogger(),
+		Logger: logger.StdlibLogger(context.Background(), logger.WithLoggerWriter(&logs),
+			logger.WithLoggerLevel(0), logger.WithHandler(logger.JSONHandler)),
 	}
 
 	signals := make(chan os.Signal, 2)
@@ -807,6 +810,12 @@ func TestRunGracefulShutdownOnSignal(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not stop cleanly after SIGTERM")
 	}
+	start := bytes.Index(logs.Bytes(), []byte("checkpointing shards before shutdown"))
+	finish := bytes.Index(logs.Bytes(), []byte("checkpoint pass complete"))
+	drained := bytes.Index(logs.Bytes(), []byte("state store node drained"))
+	require.GreaterOrEqual(t, start, 0, logs.String())
+	require.Greater(t, finish, start, logs.String())
+	require.Greater(t, drained, finish, logs.String())
 }
 
 func TestFxModuleLifecycle(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -528,32 +529,49 @@ func TestENOSPCStillHaltsWALCleanly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	const walCapBytes int64 = 512 << 10
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7301))
-	walFS.SetCapacityLimit(walCapBytes)
+	walFS.SetCapacityLimit(512 << 10)
 
+	// zero turns off disk admission.  with admission on, a probe from the
+	// startup reclaim can reject the write before it reaches the full disk.
 	node, client, _, _, _, _, _, _ := newFourEngineNode(
-		t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 90, 85, 500*time.Millisecond,
+		t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 0, 0, 500*time.Millisecond,
 	)
-	require.False(t, node.WALCoordinator().DiskFull())
 	require.False(t, node.WALCoordinator().WAL().Halted())
 
-	// Bypass admission by filling the entire remaining SimFS capacity to 100%
-	// externally BEFORE the next probe tick fires.
-	setSimFSUsedTarget(t, walFS, "external_hog.bin", walCapBytes, walCapBytes)
-	require.False(t, node.WALCoordinator().DiskFull(), "admission latch has not probed yet")
+	// startup writes to the WAL can still run.  a limit below the current use
+	// fails every later write, so those writes cannot leave free space behind.
+	walFS.SetCapacityLimit(1)
 
 	// Next WAL write must hit ENOSPC and cleanly halt the shared WAL.
+	// a startup write can halt the WAL first.  the client then waits on the
+	// sim clock before it retries.
+	stopClock := make(chan struct{})
+	var clockWG sync.WaitGroup
+	clockWG.Go(func() {
+		for {
+			select {
+			case <-stopClock:
+				return
+			case <-time.After(time.Millisecond):
+				clk.Advance(10 * time.Millisecond)
+			}
+		}
+	})
 	rid := ulid.MustNew(uint64(clk.NowMS())+1, nil)
 	_, err := client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     rid,
 		Meta:   record.RecordMeta{ID: rid},
 		Events: [][]byte{bytes.Repeat([]byte("X"), 4096)},
 	})
+	close(stopClock)
+	clockWG.Wait()
 	require.Error(t, err)
 	require.True(t, node.WALCoordinator().WAL().Halted(), "ENOSPC must halt the shared WAL as last line of defense")
-	require.Error(t, node.WALCoordinator().WAL().HaltErr())
+	require.ErrorContains(t, node.WALCoordinator().WAL().HaltErr(), "no space left")
+	_, overloaded := shard.IsOverload(err)
+	require.False(t, overloaded, "admission rejected the write before it reached the disk: %v", err)
 
 	// Subsequent writes return wal.ErrWALHalted.
 	_, err2 := node.WALCoordinator().WAL().Append(wal.Record{

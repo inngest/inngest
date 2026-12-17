@@ -184,6 +184,10 @@ type ReplicaConfig struct {
 	// can reclaim newly eligible shared WAL segments without waiting for the
 	// periodic 30s reclaim timer.
 	OnCatchupUnpin func()
+	// OnUnfence is invoked (non-blockingly on the replica control actor)
+	// whenever the replica successfully unfences its backing shard store as
+	// primary or follower, so node-level fenced tracking is cleared immediately.
+	OnUnfence func()
 
 	// Backing store: provide Engine for ShardKindRun or IdemStore for ShardKindIdem.
 	Engine            *engine.Engine
@@ -222,8 +226,8 @@ type ReplicaConfig struct {
 	CatchupStallTimeout     time.Duration
 	CatchupFlushBytesPerSec int64
 	CatchupLimiter          *wal.DrainLimiter
-	// CatchupSem optionally bounds node-wide concurrent catchups across shards.
-	// Nil means unlimited.
+	// CatchupSem limits concurrent catchups for replicas that share this channel.
+	// a nil channel leaves catchups unlimited.
 	CatchupSem       chan struct{}
 	CatchupFSFactory func() (sys.FileStore, error)
 
@@ -2409,6 +2413,9 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 		ev.replyCh <- ErrNeedCatchup
 		return
 	}
+	if r.cfg.OnUnfence != nil {
+		r.cfg.OnUnfence()
+	}
 	// the promotion task cancels its own context when it returns.  the next
 	// task must not cancel it, because completePromotion can still be waiting
 	// for this reply, and on a cancel it stops the replicator installed here.
@@ -4324,6 +4331,9 @@ func (r *Replica) unfenceFollowerLocked(term uint64) {
 		r.follower.SyncFromStore()
 	}
 	r.store.UnfenceFollower(term)
+	if !r.store.IsFenced() && r.cfg.OnUnfence != nil {
+		r.cfg.OnUnfence()
+	}
 }
 
 // ProposeShrinkMember verifies that this replica is currently the open primary

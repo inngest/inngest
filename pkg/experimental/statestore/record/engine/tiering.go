@@ -2030,7 +2030,24 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	} else if e.rt.WALPerShardLSN() && e.rt.WALRetainedBytes() == 0 {
 		return 0, nil
 	}
-	hasSealedCutoff := cutoffLSN > 0
+	return e.flushWALRuns(context.Background(), cutoffLSN, timeBudget, incremental)
+}
+
+// FlushForRestart writes dirty runs through a fixed target even when the WAL
+// is under budget.  one old dirty run can force replay of the entire WAL.
+func (e *Engine) FlushForRestart(ctx context.Context, target uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if target == 0 || !e.hasWAL() || e.coldFS == nil || e.isFenced() {
+		return nil
+	}
+	_, err := e.flushWALRuns(ctx, target, 0, false)
+	return err
+}
+
+func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget time.Duration, incremental bool) (int, error) {
+	flushAll := cutoffLSN > 0
 
 	// Pin-awareness: while a catchup snapshot holds PinWAL(minPin), neither
 	// CheckpointLSN nor NodeWALCoordinator can advance past minPin-1. Clamp
@@ -2083,6 +2100,10 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	if spPtr != nil {
 		sprigs := *spPtr
 		for i := range sprigs {
+			if err := ctx.Err(); err != nil {
+				e.lifecycleMu.RUnlock(0)
+				return 0, err
+			}
 			sp := &sprigs[i]
 			sp.mu.RLock()
 			for slot := range sp.hotSlots {
@@ -2122,7 +2143,7 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	})
 
 	var ids []ulid.ULID
-	if hasSealedCutoff {
+	if flushAll {
 		ids = make([]ulid.ULID, len(cands))
 		for i, c := range cands {
 			ids[i] = c.runID
@@ -2148,13 +2169,10 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	totalFlushed := 0
 	timeBudgetExceeded := false
 	var chunkStopFn func() bool
-	if timeBudget > 0 {
+	if timeBudget > 0 || ctx.Done() != nil {
 		chunkStopFn = func() bool {
-			if e.clock.MonoNow()-startMono >= timeBudget {
-				timeBudgetExceeded = true
-				return true
-			}
-			return false
+			timeBudgetExceeded = timeBudget > 0 && e.clock.MonoNow()-startMono >= timeBudget
+			return timeBudgetExceeded || ctx.Err() != nil
 		}
 	}
 	rekickRemaining := func() {
@@ -2194,6 +2212,9 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 		e.lifecycleMu.RUnlock(0)
 		totalFlushed += sliceFlushed
 		if err != nil {
+			return totalFlushed, err
+		}
+		if err := ctx.Err(); err != nil {
 			return totalFlushed, err
 		}
 

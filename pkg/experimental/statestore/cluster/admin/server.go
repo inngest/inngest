@@ -220,6 +220,8 @@ func (s *Server) Handle(ctx context.Context, msgType uint8, payload []byte) (uin
 	}
 
 	switch msgType {
+	case cluster.MsgAdminPrepareRestart:
+		return marshalAdminResp(msgType, s.prepareRestart(ctx, payload))
 	case cluster.MsgAdminStatus:
 		return marshalAdminResp(msgType, s.handleStatus())
 	case cluster.MsgAdminDebugRaft:

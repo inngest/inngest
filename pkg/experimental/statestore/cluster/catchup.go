@@ -944,6 +944,13 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			if r.cfg.OnCatchupUnpin != nil && errors.As(err, &released) {
 				r.cfg.OnCatchupUnpin()
 			}
+			if !sess.skipLiveStream {
+				if _, cause := sess.isAborted(); isCatchupLiveOverflowErr(cause) || (r.tail != nil && r.tail.IsOverflowed(sess.subID)) {
+					r.recordCatchupLiveOverflowForPeer(sess)
+					r.abortCatchupSessionPtr(sess, errCatchupLiveOverflow)
+					return rejectStart(false, catchupFailTailOverflow, errCatchupLiveOverflow.Error())
+				}
+			}
 			if errors.Is(err, context.Canceled) {
 				if _, cause := sess.isAborted(); cause != nil {
 					err = cause
@@ -2460,9 +2467,8 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		r.recordCatchupFailure(isDeltaTransfer, catchupRoleFollower, reason)
 	}()
 
-	// Acquire a node-wide catchup concurrency slot BEFORE entering replica
-	// catchup state or starting a primary catchup session so queued shards do
-	// not consume primary sessions, stall timeout windows, or replica task slots.
+	// wait for a slot before evCatchupBegin so the follower can still
+	// accept batches and the primary has no session to time out.
 	if sem := r.cfg.CatchupSem; sem != nil {
 		if err := ctx.Err(); err != nil {
 			return err

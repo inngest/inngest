@@ -99,6 +99,7 @@ const (
 	MsgAdminRemoveNode        uint8 = 111
 	MsgAdminClearNodeDegraded uint8 = 112
 	MsgAdminWatchLatency      uint8 = 113
+	MsgAdminPrepareRestart    uint8 = 114
 
 	// Extended State Store Client RPCs (128..191) — Queue shard RPCs and
 	// extended KV RPCs (KV Range).
