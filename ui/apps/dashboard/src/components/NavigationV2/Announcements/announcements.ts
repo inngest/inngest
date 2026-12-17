@@ -67,5 +67,6 @@ if (tutorialUrl?.startsWith('https://www.inngest.com/')) {
       },
       '.',
     ],
+    endDate: '2027-01-18T22:59:59Z',
   });
 }
