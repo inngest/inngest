@@ -1544,7 +1544,7 @@ service V2 {
     option (authz) = { require_authz: true permission: "compute_logs:read:list" };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List compute logs"
-      description: "Lists the lines that Inngest compute workloads in the environment printed, oldest first: hosted app instances (COMPUTE_LOG_KIND_APP), image builds of apps (COMPUTE_LOG_KIND_BUILD), the sync that runs a new build once to register its functions (COMPUTE_LOG_KIND_DEPLOY), and sandboxes (COMPUTE_LOG_KIND_SANDBOX). Lines printed together can share a timestamp, so keep the returned order. from is required, and one window covers at most 7 days; lines are kept for 30 days and appear a few seconds after they are printed. Pass page.cursor as cursor, with the same filters, to read the next page. Lines have no log levels; stream is the only signal. The dev server returns 501."
+      description: "Lists the lines that Inngest compute workloads in the environment printed, oldest first: hosted app instances (APP), image builds of apps (BUILD), the sync that runs a new build once to register its functions (DEPLOY), and sandboxes (SANDBOX). Lines printed together can share a timestamp, so keep the returned order. from is required, and one window covers at most 7 days; lines are kept for 30 days and appear a few seconds after they are printed. Pass page.cursor as cursor, with the same filters, to read the next page; a line that arrives after a page has passed its timestamp is not returned by later pages, so read windows that end a minute or more in the past for a complete listing. Lines have no log levels; stream is the only signal. The dev server returns 501."
       tags: "Compute" tags: "Beta"
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
@@ -5463,14 +5463,14 @@ message ListComputeLogsRequest {
       description: "Exclusive upper bound on the line timestamp. Defaults to the current time. The effective window is returned in metadata.timeRange."
     }
   ];
-  repeated ComputeLogKind kind = 5 [
+  repeated string kind = 5 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Only lines of these kinds. Repeat to match any of them. Omit to read every kind."
+      description: "Only lines of these kinds, using response kind values: APP, BUILD, DEPLOY, or SANDBOX. Repeat to match any of them. Omit to read every kind."
     }
   ];
-  optional ComputeLogStream stream = 6 [
+  optional string stream = 6 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Only lines from this stream."
+      description: "Only lines from this stream, using response stream values: STDOUT or STDERR."
     }
   ];
   optional string instance_id = 7 [
@@ -5498,8 +5498,9 @@ message ComputeLogLine {
   string body = 4;
   // instance_id is the workload that printed the line.
   string instance_id = 5;
-  // partial is true when the node split a line longer than 16 KiB, or
-  // flushed it without a newline.
+  // partial is true when the line continues in the next line from the same
+  // instance and stream: the node split a line longer than 16 KiB, and this
+  // is not its last piece, or flushed it without a newline.
   bool partial = 6;
 }
 

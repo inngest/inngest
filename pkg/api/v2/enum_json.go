@@ -29,6 +29,8 @@ var responseEnumPrefixes = []string{
 	"SANDBOX_PROCESS_STATE_",
 	"SANDBOX_LOG_STREAM_",
 	"SANDBOX_SNAPSHOT_STATUS_",
+	"COMPUTE_LOG_KIND_",
+	"COMPUTE_LOG_STREAM_",
 }
 
 type responseEnumMarshaler struct {
@@ -51,11 +53,11 @@ func (responseEnumMarshaler) StreamContentType(any) string {
 
 func (m responseEnumMarshaler) Marshal(v any) ([]byte, error) {
 	switch v.(type) {
-	case *apiv2.ArchiveFunctionResponse, *apiv2.UnarchiveFunctionResponse:
+	case *apiv2.ArchiveFunctionResponse, *apiv2.UnarchiveFunctionResponse, *apiv2.ListComputeLogsResponse:
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true
 		m.JSONPb = &marshaler
-	case *apiv2.ListEventsResponse, *apiv2.GetEventResponse, *apiv2.ListAppSyncsResponse, *apiv2.GetAppSyncResponse, *apiv2.GetAccountUsageResponse, *apiv2.ListComputeLogsResponse:
+	case *apiv2.ListEventsResponse, *apiv2.GetEventResponse, *apiv2.ListAppSyncsResponse, *apiv2.GetAppSyncResponse, *apiv2.GetAccountUsageResponse:
 		// preserve user strings, empty lists, and zero counts
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true
@@ -159,7 +161,8 @@ func shortenResponseEnumValue(value any) {
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
-			if key == "input" || key == "output" {
+			// input, output and a compute log line's body are user data.
+			if key == "input" || key == "output" || key == "body" {
 				continue
 			}
 			if str, ok := child.(string); ok {

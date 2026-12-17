@@ -124,7 +124,6 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"CreateScore":                {},
 	"CreateWebhook":              {},
 	"DeleteApp":                  {},
-	"ListComputeLogs":            {},
 	"DestroySandbox":             {},
 	"ExecSandbox":                {},
 	"FetchAccount":               {},
@@ -135,6 +134,7 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"GetSandbox":                 {},
 	"GetSandboxProcess":          {},
 	"GetSandboxProcessOutput":    {},
+	"ListComputeLogs":            {},
 	"ListExperiments":            {},
 	"ListInsightsEventSchemas":   {}, // no event-schema-catalog capability in OSS yet
 	"ListSandboxProcesses":       {},
