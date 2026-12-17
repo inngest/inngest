@@ -113,6 +113,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  vi.unstubAllGlobals();
   mocks.rateLimited = false;
 });
 function setup(target = 'target') {
@@ -154,7 +155,6 @@ describe('connected verification page', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
     expect(assign).toHaveBeenCalledWith('/env/production/apps');
-    vi.unstubAllGlobals();
   });
   it('shows a rate limit even when the server returns three passed checks', async () => {
     mocks.rateLimited = true;
