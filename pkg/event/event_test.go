@@ -3,6 +3,7 @@ package event
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -131,6 +132,54 @@ func TestEventValidateName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := (Event{Name: tt.eventName}).Validate(t.Context())
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestEventValidateTimestamp(t *testing.T) {
+	tests := []struct {
+		name      string
+		timestamp int64
+		wantErr   string
+	}{
+		{
+			name:      "zero timestamp is allowed",
+			timestamp: 0,
+		},
+		{
+			name:      "current timestamp",
+			timestamp: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).UnixMilli(),
+		},
+		{
+			name:      "before 1980",
+			timestamp: time.Date(1979, 12, 31, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			wantErr:   "timestamp is before Jan 1, 1980",
+		},
+		{
+			name:      "after 2100",
+			timestamp: time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+			wantErr:   "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:      "milliseconds past the nanosecond range still reject",
+			timestamp: 3616724959280246832,
+			wantErr:   "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:      "negative milliseconds past the nanosecond range still reject",
+			timestamp: -3616724959280246832,
+			wantErr:   "timestamp is before Jan 1, 1980",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (Event{Name: "test/event", Timestamp: tt.timestamp}).Validate(t.Context())
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
