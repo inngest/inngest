@@ -988,7 +988,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	//     run-tracker versions), clear unscrubbedDropLSN, and prune scrubbed
 	//     abortedEpochs even while other cold state stays live.
 	if t.coldIdx != nil && ctx.Err() == nil {
-		if !t.coldScrubActive {
+		if !t.coldScrubActive.Load() {
 			committedEpoch := t.committedSpillEpoch.Load()
 			aborted := t.coldIdxRawAbortedState()
 			dropLSN := t.unscrubbedDropLSN.Load()
@@ -1000,11 +1000,13 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			canScrubDrop := dropLSN > 0 && scrubSafeLSN >= dropLSN
 			canScrubAborted := hasAbortedUpTo(aborted, committedEpoch)
 			ptrVerSeq := t.coldPtrVersionWriteSeq.Load()
-			canScrubPtrVersions := ptrVerSeq >= t.coldPtrVersionScrubbedSeq+coldPtrVersionScrubThreshold
+			ptrScrubbedSeq := t.coldPtrVersionScrubbedSeq.Load()
+			canScrubPtrVersions := ptrVerSeq >= ptrScrubbedSeq && ptrVerSeq-ptrScrubbedSeq >= coldPtrVersionScrubThreshold
 			runVerSeq := t.coldRunVersionWriteSeq.Load()
-			canScrubRunVersions := runVerSeq >= t.coldRunVersionScrubbedSeq+coldPtrVersionScrubThreshold
+			runScrubbedSeq := t.coldRunVersionScrubbedSeq.Load()
+			canScrubRunVersions := runVerSeq >= runScrubbedSeq && runVerSeq-runScrubbedSeq >= coldPtrVersionScrubThreshold
 			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted || canScrubPtrVersions || canScrubRunVersions) {
-				t.coldScrubActive = true
+				t.coldScrubActive.Store(true)
 				t.coldScrubDeferred = false
 				if canScrubDrop {
 					t.coldScrubTargetDropLSN = dropLSN
@@ -1028,7 +1030,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			}
 		}
 
-		if t.coldScrubActive {
+		if t.coldScrubActive.Load() {
 			scrubSafeLSN := t.coldScrubPersistedLSN
 			pinnedCkptLive := t.coldScrubCkptLivePtrs
 			isDead := func(e ColdIndexEntry, ptrInfo ColdIndexScrubPtrInfo) bool {
@@ -1112,11 +1114,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 						if t.coldScrubTargetDropLSN > 0 && !t.coldScrubDeferred {
 							t.unscrubbedDropLSN.CompareAndSwap(t.coldScrubTargetDropLSN, 0)
 						}
-						if !t.coldScrubDeferred && t.coldScrubStartPtrVerSeq > t.coldPtrVersionScrubbedSeq {
-							t.coldPtrVersionScrubbedSeq = t.coldScrubStartPtrVerSeq
+						if !t.coldScrubDeferred && t.coldScrubStartPtrVerSeq > t.coldPtrVersionScrubbedSeq.Load() {
+							t.coldPtrVersionScrubbedSeq.Store(t.coldScrubStartPtrVerSeq)
 						}
-						if !t.coldScrubDeferred && t.coldScrubStartRunVerSeq > t.coldRunVersionScrubbedSeq {
-							t.coldRunVersionScrubbedSeq = t.coldScrubStartRunVerSeq
+						if !t.coldScrubDeferred && t.coldScrubStartRunVerSeq > t.coldRunVersionScrubbedSeq.Load() {
+							t.coldRunVersionScrubbedSeq.Store(t.coldScrubStartRunVerSeq)
 						}
 						if len(t.coldScrubAborted) > 0 {
 							t.pruneAbortedEpochsUpToLocked(t.coldScrubAborted, t.coldScrubMaxEpoch)

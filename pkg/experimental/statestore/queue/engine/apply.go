@@ -25,9 +25,12 @@ func (t *Table) applyReallocPackedItemLocked(oldHandle ArenaHandle, oldEncodedLe
 	}
 	h, n, err := t.arena.ReallocPackedItem(oldHandle, oldEncodedLen, itemID, constraintKeys, payload)
 	if err == queue.ErrArenaFull {
-		// replacement can reuse the bytes of the old item.
+		// replacement can reuse the bytes of the old item when oldHandle is valid.
 		needed := arenaChunkBytes(packedItemSize(itemID, constraintKeys, payload))
-		t.applyArenaNeeded.Store(max(0, needed-arenaChunkBytes(int(oldEncodedLen))))
+		if oldHandle != InvalidArenaHandle {
+			needed = max(0, needed-arenaChunkBytes(int(oldEncodedLen)))
+		}
+		t.applyArenaNeeded.Store(needed)
 	}
 	return h, n, err
 }

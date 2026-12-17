@@ -1128,9 +1128,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.evictedRunCount.Store(0)
 	t.evictedPendingFinCount.Store(0)
 	t.coldRunVersionWriteSeq.Store(0)
-	t.coldRunVersionScrubbedSeq = 0
-	t.pendingRunIdxDeletes = nil
-	t.pendingRunIdxDeleteBytes = 0
+	t.coldRunVersionScrubbedSeq.Store(0)
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
 	t.pendingFinSpillCursorGID = [16]byte{}
 	t.pendingFinSpillHasCursor = false
@@ -1156,7 +1154,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hasEverUsedShallowCold.Store(false)
 	t.pendingHintWrites = 0
 	t.coldPtrVersionWriteSeq.Store(0)
-	t.coldPtrVersionScrubbedSeq = 0
+	t.coldPtrVersionScrubbedSeq.Store(0)
 	t.resetColdScrubLocked()
 	t.unscrubbedDropLSN.Store(0)
 

@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
 func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
@@ -377,7 +378,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				}
 			}
 			if lsn > 1 {
-				if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn); err != nil {
+				if err := t.tombstones.EnsureSupersededCapacity(1); err != nil {
 					st.mu.Unlock()
 					_ = t.arena.Free(h)
 					if out != nil {
@@ -497,6 +498,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		Provisional:         m.Provisional,
 	}
 	ipEntry.ClientIDLen = setFixedClientID(&ipEntry.ClientID, m.ClientID)
+	if fromCold {
+		sim.BuggifyYield("queue.claim.before_cold_in_progress")
+	}
 	t.inProg.Put(ipEntry)
 	var claimClientKey clientKey
 	if ipEntry.ClientIDLen > 0 {
@@ -516,6 +520,12 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			LastMutLSN:  lsn,
 			StateFlags:  jobFlagInProg,
 		})
+		// mark the cold copy dead only after inProg and the tracker contain the
+		// item.  a reader that finds the cold copy dead checks the tracker again,
+		// and reports a live item as missing if the tracker does not have it.
+		if fromCold && lsn > 1 {
+			_ = t.tombstones.AddSupersededAt(entry.ItemIDHash, lsn-1, lsn)
+		}
 	} else {
 		t.tracker.UpdateItem(entry.ItemIDHash, func(ref *JobRef) {
 			ref.StateFlags = jobFlagInProg

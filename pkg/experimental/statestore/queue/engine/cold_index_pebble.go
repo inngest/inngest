@@ -2043,6 +2043,9 @@ func (p *PebbleColdIndex) BeginPinSnapshot() (uint64, error) {
 // BeginPinSnapshotContext stops waiting for a flush when catchup ends.
 // the caller holds the shard reclaim lock until this call returns.
 func (p *PebbleColdIndex) BeginPinSnapshotContext(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := p.Flush(ctx); err != nil {
 		return 0, err
 	}
@@ -2175,6 +2178,9 @@ func (p *PebbleColdIndex) FinishPinSnapshot(pinID uint64) ([]ColdIndexSnapshotFi
 // FinishPinSnapshotContext stops reading the checkpoint files when catchup
 // no longer needs them.
 func (p *PebbleColdIndex) FinishPinSnapshotContext(ctx context.Context, pinID uint64) ([]ColdIndexSnapshotFile, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

@@ -2,6 +2,7 @@ package pebblesnap_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -1238,4 +1239,113 @@ func TestQuarantineSkipsUnremovableOldEntryAndPrunesOlderEntries(t *testing.T) {
 	require.Equal(t, int32(1), qfs.calls.Load())
 	_, err = base.Stat("/data/db.quarantine/db-1-100")
 	require.True(t, errors.Is(err, os.ErrNotExist), "older entry must still be pruned after EACCES on newer entry")
+}
+
+func TestFinishPinContextCancelCleansUpCheckpoint(t *testing.T) {
+	base := vfs.NewMem()
+	var (
+		armPause    atomic.Bool
+		enteredRead = make(chan struct{})
+		releaseRead = make(chan struct{})
+		pauseOnce   sync.Once
+	)
+	hfs := &hookVFS{
+		FS: base,
+		onReadAt: func(name string) {
+			if armPause.Load() && bytes.Contains([]byte(name), []byte(".ckpt-")) {
+				pauseOnce.Do(func() {
+					close(enteredRead)
+					<-releaseRead
+				})
+			}
+		},
+	}
+
+	mgr, err := pebblesnap.NewManager("/data/db", hfs)
+	require.NoError(t, err)
+	db := openTestPebble(t, mgr.Dir(), base)
+	defer func() { _ = db.Close() }()
+
+	// Write enough data across flushes so multiple files / read chunks are scanned.
+	require.NoError(t, db.Set([]byte("k1"), bytes.Repeat([]byte("a"), 128<<10), pebble.NoSync))
+	require.NoError(t, db.Flush())
+	require.NoError(t, db.Set([]byte("k2"), bytes.Repeat([]byte("b"), 128<<10), pebble.NoSync))
+	require.NoError(t, db.Flush())
+
+	// Case 1: pre-canceled context cleans up checkpoint directory immediately.
+	pinID1, err := mgr.BeginPin(func(destDir string) error {
+		return db.Checkpoint(destDir)
+	})
+	require.NoError(t, err)
+	ckptDir1 := fmt.Sprintf("%s.ckpt-%d", mgr.Dir(), pinID1)
+	_, err = base.Stat(ckptDir1)
+	require.NoError(t, err)
+
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	files, unpin, err := mgr.FinishPinContext(preCanceled, pinID1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, files)
+	require.Nil(t, unpin)
+	_, err = base.Stat(ckptDir1)
+	require.True(t, errors.Is(err, os.ErrNotExist), "pre-canceled FinishPinContext must remove checkpoint directory")
+
+	// Case 2: cancellation mid-checksum unblocks cleanly and removes checkpoint directory.
+	pinID2, err := mgr.BeginPin(func(destDir string) error {
+		return db.Checkpoint(destDir)
+	})
+	require.NoError(t, err)
+	ckptDir2 := fmt.Sprintf("%s.ckpt-%d", mgr.Dir(), pinID2)
+	_, err = base.Stat(ckptDir2)
+	require.NoError(t, err)
+
+	armPause.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	type finishRes struct {
+		files []pebblesnap.FileInfo
+		unpin func()
+		err   error
+	}
+	resCh := make(chan finishRes, 1)
+	go func() {
+		f, u, fErr := mgr.FinishPinContext(ctx, pinID2)
+		resCh <- finishRes{files: f, unpin: u, err: fErr}
+	}()
+
+	select {
+	case <-enteredRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FinishPinContext to begin checksumming")
+	}
+
+	cancel()
+	close(releaseRead)
+
+	select {
+	case res := <-resCh:
+		require.ErrorIs(t, res.err, context.Canceled)
+		require.Nil(t, res.files)
+		require.Nil(t, res.unpin)
+	case <-time.After(2 * time.Second):
+		t.Fatal("FinishPinContext did not unblock after cancellation")
+	}
+
+	_, err = base.Stat(ckptDir2)
+	require.True(t, errors.Is(err, os.ErrNotExist), "canceled FinishPinContext must remove checkpoint directory")
+
+	// Nil context must not panic and must report ErrPinNotActive for cleaned-up pin.
+	_, _, err = mgr.FinishPinContext(nil, pinID2) //nolint:staticcheck // intentional nil-context guard check
+	require.ErrorIs(t, err, pebblesnap.ErrPinNotActive)
+
+	// Close must not block on leaked activePinReads.
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mgr.Close blocked after canceled FinishPinContext")
+	}
 }

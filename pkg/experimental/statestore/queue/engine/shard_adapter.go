@@ -1668,8 +1668,9 @@ func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 	return nil
 }
 
-// HasPendingColdMaintWork includes aborted index writes, pending deletes and
-// tombstones.  these still need cleanup after the last cold item disappears.
+// HasPendingColdMaintWork includes aborted index writes, pending deletes,
+// cold index scrubs, and tombstones.  these still need cleanup after the last
+// cold item disappears.
 func (t *Table) HasPendingColdMaintWork() bool {
 	if t == nil {
 		return false
@@ -1679,6 +1680,21 @@ func (t *Table) HasPendingColdMaintWork() bool {
 	}
 	if _, _, _, _, superseded := t.tombstones.Counts(); superseded > 0 {
 		return true
+	}
+	if t.coldIdx != nil {
+		if t.coldScrubActive.Load() {
+			return true
+		}
+		if t.checkpointLSN.Load() > 0 && t.committedSpillEpoch.Load() > 0 && t.persistedCommitLSN.Load() > 0 {
+			ptrWrite, ptrScrubbed := t.coldPtrVersionWriteSeq.Load(), t.coldPtrVersionScrubbedSeq.Load()
+			if ptrWrite >= ptrScrubbed && ptrWrite-ptrScrubbed >= coldPtrVersionScrubThreshold {
+				return true
+			}
+			runWrite, runScrubbed := t.coldRunVersionWriteSeq.Load(), t.coldRunVersionScrubbedSeq.Load()
+			if runWrite >= runScrubbed && runWrite-runScrubbed >= coldPtrVersionScrubThreshold {
+				return true
+			}
+		}
 	}
 	return len(t.coldIdxRawAbortedState()) > 0
 }

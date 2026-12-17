@@ -721,6 +721,9 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 // PinSnapshotWithHandleContext keeps the WAL pin until both sets of files
 // are ready or the canceled scan has released the files.
 func (s *Shard) PinSnapshotWithHandleContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var (
 		coldPinID   uint64
 		pinnedLSN   uint64

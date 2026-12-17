@@ -2,11 +2,15 @@ package lockrank
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 )
@@ -90,4 +94,84 @@ func TestContextMutexCancelWhileWaiting(t *testing.T) {
 		}
 		mu.Unlock()
 	})
+}
+
+func TestContextMutexPreCanceledDoesNotDisturbTryLock(t *testing.T) {
+	var early ContextMutex[RuntimeReclaim]
+	var mu ContextMutex[RuntimeApply]
+
+	wantCause := errors.New("pre-canceled cause")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(wantCause)
+
+	// Pre-canceled LockContext must return context.Cause(ctx) and release its
+	// lockrank state so subsequent locks (including earlier ranks) succeed.
+	if err := mu.LockContext(ctx); err != wantCause {
+		t.Fatalf("LockContext(canceled) = %v, want %v", err, wantCause)
+	}
+	early.Lock()
+	early.Unlock()
+	mu.Lock()
+	mu.Unlock()
+
+	// Concurrent pre-canceled LockContext calls must never transiently fill
+	// mu.gate and cause TryLock on an unlocked mutex to fail.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if err := mu.LockContext(ctx); err != wantCause {
+					t.Errorf("LockContext(canceled) = %v, want %v", err, wantCause)
+					return
+				}
+			}
+		}()
+	}
+	for i := range 2000 {
+		if !mu.TryLock() {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("TryLock failed spuriously at iteration %d during concurrent pre-canceled LockContext", i)
+		}
+		mu.Unlock()
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func TestContextMutexTryLockAndRankOrder(t *testing.T) {
+	var early ContextMutex[RuntimeReclaim]
+	var late ContextMutex[RuntimeApply]
+
+	if !late.TryLock() {
+		t.Fatal("TryLock did not get an unlocked ContextMutex")
+	}
+	if late.TryLock() {
+		t.Fatal("TryLock got an already-locked ContextMutex")
+	}
+	if Enabled {
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			early.Lock()
+		}()
+		if got == nil {
+			t.Fatal("expected lockrank panic when locking earlier rank while holding later ContextMutex via TryLock")
+		}
+		msg := fmt.Sprint(got)
+		if !strings.Contains(msg, "lock order") {
+			t.Fatalf("unexpected panic message: %s", msg)
+		}
+	}
+	late.Unlock()
+
+	if !early.TryLock() {
+		t.Fatal("TryLock did not get an unlocked early ContextMutex")
+	}
+	late.Lock()
+	late.Unlock()
+	early.Unlock()
 }

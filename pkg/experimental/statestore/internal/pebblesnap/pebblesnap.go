@@ -504,6 +504,9 @@ func (m *Manager) FinishPin(pinID uint64) ([]FileInfo, func(), error) {
 // FinishPinContext removes the checkpoint directory if cancellation stops
 // the scan.  the caller has no pin to release after an error.
 func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInfo, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if m.closed {
 		pp := m.pendingPins[pinID]

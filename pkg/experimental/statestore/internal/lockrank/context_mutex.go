@@ -28,7 +28,9 @@ func (m *ContextMutex[R]) TryLock() bool {
 }
 
 func (m *ContextMutex[R]) Lock() {
-	_ = m.LockContext(context.Background())
+	m.once.Do(m.init)
+	acquire[R](m, true)
+	m.gate <- struct{}{}
 }
 
 func (m *ContextMutex[R]) LockContext(ctx context.Context) error {
@@ -37,6 +39,10 @@ func (m *ContextMutex[R]) LockContext(ctx context.Context) error {
 	}
 	m.once.Do(m.init)
 	acquire[R](m, true)
+	if ctx.Err() != nil {
+		release(m)
+		return context.Cause(ctx)
+	}
 	select {
 	case m.gate <- struct{}{}:
 		// cancellation and the lock can become available together.

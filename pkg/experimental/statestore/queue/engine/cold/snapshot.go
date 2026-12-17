@@ -233,6 +233,9 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshot(minSnapLSN uint64) (uint64, uin
 // BeginPinSnapshotContext stops between writes and while waiting for a
 // FIFO pop so a canceled snapshot can release the shard reclaim lock.
 func (s *ODirectFIFOWheelStore) BeginPinSnapshotContext(ctx context.Context, minSnapLSN uint64) (uint64, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
@@ -483,6 +486,9 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshot(pinID uint64) ([]SnapshotFile,
 // FinishPinSnapshotContext releases the blocks on cancellation so the store
 // can reuse them after catchup stops.
 func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pinID uint64) ([]SnapshotFile, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	pending, ok := s.pendingPins[pinID]
 	if ok {

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -414,7 +415,7 @@ func TestIdxDeleteDrain_CanceledAfterCheckpointIsSuccess(t *testing.T) {
 				if stepsDone == 0 {
 					e.store.afterWrite = cancel
 				} else {
-					e.tbl.idxDeleteBetweenStepsHook = cancel
+					e.tbl.setIdxDeleteBetweenStepsHook(cancel)
 				}
 				covered := run(e, ctx)
 				require.Error(t, ctx.Err())
@@ -445,7 +446,7 @@ func TestIdxDeleteDrain_WaitUsesTotalLimitOnly(t *testing.T) {
 	total := (steps + 2) * idxDeleteStepKeys
 	e.retire(0, total, 1)
 	waits := 0
-	e.tbl.idxDeleteBetweenStepsHook = func() {
+	e.tbl.setIdxDeleteBetweenStepsHook(func() {
 		// another session keeps the lock while the next step waits for it.
 		waits++
 		locked := make(chan struct{})
@@ -456,7 +457,7 @@ func TestIdxDeleteDrain_WaitUsesTotalLimitOnly(t *testing.T) {
 			e.tbl.coldGateMu.Unlock()
 		}()
 		<-locked
-	}
+	})
 	e.checkpoint(context.Background())
 	// the last hook also starts a wait.  stop it before the next assertion.
 	e.tbl.coldGateMu.Lock()
@@ -475,10 +476,10 @@ func TestIdxDeleteDrain_LateStepDoesNotStart(t *testing.T) {
 	e := newIdxDrainEnv(t, time.Microsecond)
 	e.retire(0, 4*idxDeleteStepKeys, 1)
 	hooks := 0
-	e.tbl.idxDeleteBetweenStepsHook = func() {
+	e.tbl.setIdxDeleteBetweenStepsHook(func() {
 		hooks++
 		e.clk.Advance(checkpointIdxDeleteTotal + time.Second)
-	}
+	})
 	e.checkpoint(context.Background())
 	require.Equal(t, 1, hooks)
 	require.Equal(t, idxDeleteStepKeys, e.idx.itemKeys)
@@ -493,7 +494,7 @@ func TestIdxDeleteDrain_WaitEndsAtTotalLimit(t *testing.T) {
 	release := make(chan struct{})
 	unlocked := make(chan struct{})
 	waits := 0
-	e.tbl.idxDeleteBetweenStepsHook = func() {
+	e.tbl.setIdxDeleteBetweenStepsHook(func() {
 		waits++
 		if waits > 1 {
 			return
@@ -512,7 +513,7 @@ func TestIdxDeleteDrain_WaitEndsAtTotalLimit(t *testing.T) {
 			<-release
 		}()
 		<-locked
-	}
+	})
 	type result struct {
 		wrote bool
 		err   error
@@ -565,10 +566,10 @@ func TestIdxDeleteDrain_BacklogDoesNotGrowStep(t *testing.T) {
 		e.retire(from, batch, 1)
 	}
 	hooks := 0
-	e.tbl.idxDeleteBetweenStepsHook = func() {
+	e.tbl.setIdxDeleteBetweenStepsHook(func() {
 		hooks++
 		e.idx.lockRun = 0
-	}
+	})
 	passes := 0
 	for e.idx.itemKeys < committed {
 		before := e.idx.itemKeys
@@ -814,7 +815,7 @@ func TestIdxDeleteDrain_CheckpointAndMaintainInterleave(t *testing.T) {
 				// the live copy has a newer epoch than both retirements.
 				require.False(t, e.tbl.isColdIdxEntryRetired(item, e.tbl.currentSpillEpoch.Load(), 30))
 			}
-			e.tbl.idxDeleteBetweenStepsHook = func() {
+			e.tbl.setIdxDeleteBetweenStepsHook(func() {
 				check()
 				if inHook {
 					return
@@ -827,7 +828,7 @@ func TestIdxDeleteDrain_CheckpointAndMaintainInterleave(t *testing.T) {
 					innerRuns++
 				}
 				check()
-			}
+			})
 			r.outer(e)
 			for i := 0; e.tbl.hasPendingIdxDeletes.Load(); i++ {
 				require.Less(t, i, total/stepKeys+1)
@@ -877,12 +878,12 @@ func TestIdxDeleteDrain_NeverDeletesAboveCommittedEpoch(t *testing.T) {
 	// keys retired between two steps stay queued until the next checkpoint.
 	e.store.writeErr = nil
 	retiredInHook := false
-	e.tbl.idxDeleteBetweenStepsHook = func() {
+	e.tbl.setIdxDeleteBetweenStepsHook(func() {
 		if !retiredInHook {
 			retiredInHook = true
 			retireAll(n)
 		}
-	}
+	})
 	e.checkpoint(context.Background())
 	require.True(t, retiredInHook)
 	require.Equal(t, n, e.idx.itemKeys)
@@ -1111,7 +1112,7 @@ func TestIdxDeleteDrain_ErrorStaysWhileFailedKeyIsQueued(t *testing.T) {
 			require.ErrorIs(t, e.tbl.LastColdIdxError(), errDelete)
 		}
 	}
-	e.tbl.idxDeleteBetweenStepsHook = requireErr
+	e.tbl.setIdxDeleteBetweenStepsHook(requireErr)
 	e.checkpoint(context.Background())
 	require.Positive(t, failures)
 	requireErr()
@@ -1131,7 +1132,7 @@ func TestIdxDeleteDrain_ErrorStaysWhileFailedKeyIsQueued(t *testing.T) {
 	require.Greater(t, stepsChecked, 6)
 	require.Equal(t, 2*n-idxDeleteChunkKeys, e.idx.itemKeys)
 
-	e.tbl.idxDeleteBetweenStepsHook = nil
+	e.tbl.setIdxDeleteBetweenStepsHook(nil)
 	e.idx.fail = nil
 	e.maintain()
 	require.NoError(t, e.tbl.LastColdIdxError())
@@ -1372,4 +1373,137 @@ func TestIdxDeleteDrain_ErrorKeepsMaintainLimits(t *testing.T) {
 	require.False(t, e.tbl.hasPendingIdxDeletes.Load())
 	require.Zero(t, e.tbl.idxDeleteMaintBehind.Load())
 	require.Equal(t, 8*idxDeleteStepKeys, e.idx.itemKeys)
+}
+
+// TestIdxDeleteDrain_FailedBatchAttemptedOncePerPass verifies that a single
+// failing batch is attempted once (not twice) in a pass that also drains queued
+// work to empty, and that idxDeleteMaintBehind stays clamped at its maximum.
+func TestIdxDeleteDrain_FailedBatchAttemptedOncePerPass(t *testing.T) {
+	e := newIdxDrainEnv(t, 0)
+	errDelete := errors.New("injected delete error")
+	badKey := drainItemKey(0)
+	badAttempts := 0
+	e.idx.fail = func(keys []ColdIndexDeleteKey) error {
+		for _, k := range keys {
+			if k.ItemIDHash == badKey {
+				badAttempts++
+				return errDelete
+			}
+		}
+		return nil
+	}
+
+	e.retire(0, 4, 1)
+	e.checkpoint(context.Background())
+	require.Equal(t, 1, e.tbl.failedIdxDeletes)
+	require.Equal(t, 1, badAttempts)
+
+	// Queue fresh work alongside the failed batch.  The pass must try the failed
+	// batch once, drain the queued work, and stop without retrying the failed
+	// batch a second time in the same pass.
+	badAttempts = 0
+	e.retire(100, 16, 1)
+	e.checkpoint(context.Background())
+	require.Equal(t, 1, badAttempts, "failed batch must be attempted once per pass")
+	require.Equal(t, 16, e.idx.itemKeys, "queued work must still drain")
+	require.Equal(t, 1, e.tbl.failedIdxDeletes)
+	e.checkQueue()
+
+	// Repeated failing MaintainCold passes must clamp idxDeleteMaintBehind at
+	// idxDeleteMaintBehindMax instead of growing unboundedly.
+	for range 20 {
+		badAttempts = 0
+		e.retire(200, 4, 1)
+		e.checkpointNoDeletes()
+		e.maintain()
+		require.Equal(t, 1, badAttempts, "failed batch must be attempted once per maintain pass")
+		require.LessOrEqual(t, e.tbl.idxDeleteMaintBehind.Load(), int32(idxDeleteMaintBehindMax))
+	}
+	require.Equal(t, int32(idxDeleteMaintBehindMax), e.tbl.idxDeleteMaintBehind.Load())
+}
+
+// TestIdxDeleteDrain_FailedChunkClonesSlices verifies that when a <=32-key
+// chunk taken from a much larger batch fails, the parked batch clones its slice
+// so its capacity is bounded and it does not retain the original backing array.
+func TestIdxDeleteDrain_FailedChunkClonesSlices(t *testing.T) {
+	const largeBatch = 2048
+	for _, failIndex := range []int{0, largeBatch - 1} {
+		t.Run(fmt.Sprintf("fail_at_%d", failIndex), func(t *testing.T) {
+			e := newIdxDrainEnv(t, 0)
+			errDelete := errors.New("injected delete error")
+			badKey := drainItemKey(uint64(failIndex))
+			e.idx.fail = func(keys []ColdIndexDeleteKey) error {
+				for _, k := range keys {
+					if k.ItemIDHash == badKey {
+						return errDelete
+					}
+				}
+				return nil
+			}
+
+			keys := drainDeleteKeys(0, largeBatch, 1)
+			origStart := uintptr(unsafe.Pointer(unsafe.SliceData(keys)))
+			origEnd := origStart + uintptr(cap(keys))*unsafe.Sizeof(keys[0])
+
+			e.tbl.coldGateMu.Lock()
+			e.tbl.queuePendingIdxDeletesLocked(keys)
+			e.tbl.coldGateMu.Unlock()
+			e.checkpoint(context.Background())
+
+			e.tbl.coldGateMu.Lock()
+			require.Equal(t, 1, e.tbl.failedIdxDeletes)
+			failed := e.tbl.pendingIdxDeletes[0]
+			e.tbl.coldGateMu.Unlock()
+
+			require.NotEmpty(t, failed.keys)
+			require.LessOrEqual(t, len(failed.keys), idxDeleteChunkKeys)
+			require.Equal(t, len(failed.keys), cap(failed.keys), "parked failed chunk must have exact-sized capacity")
+
+			gotPtr := uintptr(unsafe.Pointer(unsafe.SliceData(failed.keys)))
+			require.False(t, gotPtr >= origStart && gotPtr < origEnd,
+				"parked failed chunk must not alias the original large batch backing array")
+		})
+	}
+}
+
+// TestIdxDeleteDrain_RunIdxDeleteRecordsNonRetryableNonFatalErr verifies that
+// drainPendingRunIdxDeletesUpToLocked records errors that are neither fatal
+// nor retryable so runIdxDeleteFailed is never latched silently.
+func TestIdxDeleteDrain_RunIdxDeleteRecordsNonRetryableNonFatalErr(t *testing.T) {
+	e := newIdxDrainEnv(t, 0)
+	runErr := ErrColdIndexStaleEpoch
+	e.tbl.coldIdx = &runDeleteErrColdIdx{ColdIndex: e.tbl.coldIdx, err: runErr}
+
+	e.tbl.coldGateMu.Lock()
+	e.tbl.recordPendingRunIdxDeletesLocked(1, ColdRunDeleteKeys{
+		Runs: [][16]byte{{1}},
+	})
+	e.tbl.drainPendingRunIdxDeletesUpToLocked(1)
+	failed := e.tbl.runIdxDeleteFailed
+	e.tbl.coldGateMu.Unlock()
+
+	require.True(t, failed)
+	require.ErrorIs(t, e.tbl.LastColdIdxError(), runErr)
+	require.NoError(t, e.tbl.LastColdIdxFatalError())
+
+	e.tbl.coldIdx.(*runDeleteErrColdIdx).err = nil
+	e.tbl.coldGateMu.Lock()
+	e.tbl.drainPendingRunIdxDeletesUpToLocked(1)
+	failed = e.tbl.runIdxDeleteFailed
+	e.tbl.coldGateMu.Unlock()
+
+	require.False(t, failed)
+	require.NoError(t, e.tbl.LastColdIdxError())
+}
+
+type runDeleteErrColdIdx struct {
+	ColdIndex
+	err error
+}
+
+func (r *runDeleteErrColdIdx) DeleteRunKeys(upToEpoch uint64, keys ColdRunDeleteKeys) error {
+	if r.err != nil {
+		return r.err
+	}
+	return r.ColdIndex.DeleteRunKeys(upToEpoch, keys)
 }

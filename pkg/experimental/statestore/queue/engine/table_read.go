@@ -12,6 +12,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
 // IsScopePaused reports whether (level, scopeID) is currently paused.
@@ -543,6 +544,17 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 		}
 	}
 	defer unlockAll()
+	// a claim or a refill can move a cold item while this reader probes cold
+	// storage.  the old cold copy is dead, but the item is still live.
+	movedFromCold := func() bool {
+		t.trackerMu.Lock()
+		moved := t.tracker.HasItem(itemIDHash)
+		if !moved {
+			_, moved = t.inTransitCold[itemIDHash]
+		}
+		t.trackerMu.Unlock()
+		return moved || t.inProg.WithEntry(itemIDHash, func(InProgEntry) {}) || t.pendingFinalizes.HasItemKey(itemIDHash)
+	}
 
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt == 4 {
@@ -800,16 +812,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			// the item between tiers while we probed unlocked, retry before
 			// concluding ErrNotFound (attempt 4 serializes under cmu).
 			if attempt < 5 && (t.hasEverSpilled.Load() || t.pendingFinalizes.Len() > 0 || t.evictedPendingFinCount.Load() > 0 || t.hotFinCount.Load() > 0 || t.inProgFinCount.Load() > 0) {
-				t.trackerMu.Lock()
-				moved := t.tracker.HasItem(itemIDHash)
-				if !moved {
-					_, moved = t.inTransitCold[itemIDHash]
-				}
-				t.trackerMu.Unlock()
-				if !moved {
-					moved = t.inProg.WithEntry(itemIDHash, func(InProgEntry) {}) || t.pendingFinalizes.HasItemKey(itemIDHash)
-				}
-				if moved {
+				if movedFromCold() {
 					unlockAll()
 					runtime.Gosched()
 					continue
@@ -856,9 +859,19 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			) {
 				return storedItemFromCold(curInTransit.Pointer, &curInTransit.Item), mutLSN, nil
 			}
+			if attempt < 5 && movedFromCold() {
+				runtime.Gosched()
+				continue
+			}
 			return queue.StoredItem{}, 0, queue.ErrNotFound
 		}
+		sim.BuggifyYield("queue.get_item.before_dead_check")
 		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, itemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+			if attempt < 5 && movedFromCold() {
+				unlockAll()
+				runtime.Gosched()
+				continue
+			}
 			return queue.StoredItem{}, 0, queue.ErrNotFound
 		}
 		// Refresh ColdIndex entry under coldGateMu in case a concurrent spill/relocation
@@ -4058,6 +4071,20 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 		return queue.ItemsByGroupResp{}, queue.ErrClosed
 	}
 
+	trackedSummary := func(r JobRef) queue.GroupJobSummary {
+		ptr, _ := t.ptrReg.Lookup(r.PointerHash)
+		return queue.GroupJobSummary{
+			ItemIDHash:  r.ItemIDHash,
+			PointerHash: r.PointerHash,
+			Pointer:     ptr,
+			AtMS:        r.AtMS,
+			EnqueueLSN:  r.EnqueueLSN,
+			InProg:      r.StateFlags&jobFlagInProg != 0,
+			InL0:        r.StateFlags&jobFlagInL0 != 0,
+			InCold:      false,
+			ColdLoc:     coldqueue.ColdLocHint{},
+		}
+	}
 	collectTrackerAndInTransit := func() ([]queue.GroupJobSummary, map[queue.ItemKey]struct{}) {
 		var seen map[queue.ItemKey]struct{}
 		var items []queue.GroupJobSummary
@@ -4091,19 +4118,8 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			items = make([]queue.GroupJobSummary, 0, len(refs))
 			seen = make(map[queue.ItemKey]struct{}, len(refs))
 			for _, r := range refs {
-				ptr, _ := t.ptrReg.Lookup(r.PointerHash)
 				seen[r.ItemIDHash] = struct{}{}
-				items = append(items, queue.GroupJobSummary{
-					ItemIDHash:  r.ItemIDHash,
-					PointerHash: r.PointerHash,
-					Pointer:     ptr,
-					AtMS:        r.AtMS,
-					EnqueueLSN:  r.EnqueueLSN,
-					InProg:      r.StateFlags&jobFlagInProg != 0,
-					InL0:        r.StateFlags&jobFlagInL0 != 0,
-					InCold:      false,
-					ColdLoc:     coldqueue.ColdLocHint{},
-				})
+				items = append(items, trackedSummary(r))
 			}
 		}
 		if len(t.inTransitCold) > 0 {
@@ -4168,6 +4184,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 	defer t.coldGateMu.Unlock()
 
 	items, seen := collectTrackerAndInTransit()
+	sim.BuggifyYield("queue.items_by_group.before_cold_scan")
 
 	// 2. Union with live cold items from ColdIndex (only when coldItemCount > 0).
 	if t.coldItemCount.Load() > 0 {
@@ -4180,6 +4197,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			t.recordColdIdxErr(err)
 			return queue.ItemsByGroupResp{}, err
 		}
+		foundDead := false
 		for _, ent := range coldEnts {
 			if seen != nil {
 				if _, dup := seen[ent.ItemIDHash]; dup {
@@ -4200,6 +4218,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 				continue
 			}
 			if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, groupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+				foundDead = true
 				continue
 			}
 			if seen == nil {
@@ -4215,6 +4234,21 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 				InCold:      true,
 				ColdLoc:     ent.ColdLoc,
 			})
+		}
+		// a claim does not lock coldGateMu.  it can take a cold item after the
+		// tracker scan and before the cold scan, so neither scan reports it.
+		if foundDead {
+			t.trackerMu.Lock()
+			for _, r := range t.tracker.GetGroup(groupID) {
+				if _, dup := seen[r.ItemIDHash]; !dup {
+					if seen == nil {
+						seen = make(map[queue.ItemKey]struct{})
+					}
+					seen[r.ItemIDHash] = struct{}{}
+					items = append(items, trackedSummary(r))
+				}
+			}
+			t.trackerMu.Unlock()
 		}
 	}
 

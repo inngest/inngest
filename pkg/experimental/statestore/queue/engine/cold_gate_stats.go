@@ -99,7 +99,8 @@ type ColdGateStats struct {
 	Phases [numColdGatePhases]ColdGatePhaseStats
 
 	// PendingIndexDeleteKeys and PendingIndexDeleteBytes describe deletes that
-	// still use memory.  tombstones stay in memory while this is not zero.
+	// still use memory.  while deletes are pending, tombstone GC is capped by
+	// ckptTombSafeLSN (and blocked until a checkpoint sets it).
 	PendingIndexDeleteKeys  int64
 	PendingIndexDeleteBytes int64
 	// OldestPendingIndexDeleteEpoch is 0 when no delete is pending.

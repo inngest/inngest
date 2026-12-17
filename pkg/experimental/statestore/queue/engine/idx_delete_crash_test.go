@@ -416,7 +416,7 @@ func TestIdxDeleteCrash_ClaimsProgressBetweenSteps(t *testing.T) {
 		steps, twice, respilled := 0, 0, 0
 		sameLSN := make(map[queue.ItemKey]struct{})
 		var cold []queue.ItemKey
-		tbl.idxDeleteBetweenStepsHook = func() {
+		tbl.setIdxDeleteBetweenStepsHook(func() {
 			steps++
 			if steps != 1 {
 				return
@@ -488,7 +488,7 @@ func TestIdxDeleteCrash_ClaimsProgressBetweenSteps(t *testing.T) {
 				cold = append(cold, it.ItemIDHash)
 			}
 			m.spill(tbl)
-		}
+		})
 		require.NoError(t, e.sh.ReclaimWAL(ctx))
 		require.Greater(t, steps, 1)
 		require.Positive(t, respilled, "no item was in cold storage with an older delete queued")
@@ -548,14 +548,14 @@ func TestIdxDeleteCrash_BetweenSteps(t *testing.T) {
 		tbl := e.sh.Table()
 		steps := 0
 		var left int64
-		tbl.idxDeleteBetweenStepsHook = func() {
+		tbl.setIdxDeleteBetweenStepsHook(func() {
 			if steps++; steps == 2 {
 				st := tbl.ColdGateStats()
 				left = st.PendingIndexDeleteKeys
 				require.Positive(t, st.IndexKeysDeleted)
 				e.crash(flushIdx)
 			}
-		}
+		})
 		_ = e.sh.ReclaimWAL(context.Background())
 		require.GreaterOrEqual(t, steps, 2)
 		require.Positive(t, left)
@@ -570,13 +570,13 @@ func leaveIdxDeletes(t *testing.T, e *idxCrashEnv) {
 	t.Helper()
 	tbl := e.sh.Table()
 	steps := 0
-	tbl.idxDeleteBetweenStepsHook = func() {
+	tbl.setIdxDeleteBetweenStepsHook(func() {
 		if steps++; steps == 2 {
 			e.clk.Advance(checkpointIdxDeleteTotal)
 		}
-	}
+	})
 	require.NoError(t, e.sh.ReclaimWAL(context.Background()))
-	tbl.idxDeleteBetweenStepsHook = nil
+	tbl.setIdxDeleteBetweenStepsHook(nil)
 	require.Equal(t, 2, steps)
 	st := tbl.ColdGateStats()
 	require.Greater(t, st.PendingIndexDeleteKeys, int64(idxDeleteStepKeys))
@@ -591,14 +591,14 @@ func drainWithHook(t *testing.T, e *idxCrashEnv, fn func()) int64 {
 	idx := e.idx
 	steps := 0
 	var after int64
-	tbl.idxDeleteBetweenStepsHook = func() {
+	tbl.setIdxDeleteBetweenStepsHook(func() {
 		if steps++; steps == 1 {
 			fn()
 			after = idx.calls.Load()
 		}
-	}
+	})
 	tbl.drainPendingIdxDeletes(context.Background(), maintainIdxDeleteLocked, maintainIdxDeleteTotal)
-	tbl.idxDeleteBetweenStepsHook = nil
+	tbl.setIdxDeleteBetweenStepsHook(nil)
 	require.Equal(t, 1, steps, "the drain must stop after the first step")
 	return idx.calls.Load() - after
 }
@@ -628,11 +628,11 @@ func TestIdxDeleteCrash_ShardCloseDuringCheckpointDrain(t *testing.T) {
 	steps := 0
 	sh := e.sh
 	closed := make(chan error, 1)
-	sh.Table().idxDeleteBetweenStepsHook = func() {
+	sh.Table().setIdxDeleteBetweenStepsHook(func() {
 		if steps++; steps == 1 {
 			go func() { closed <- sh.Close() }()
 		}
-	}
+	})
 	_ = sh.ReclaimWAL(context.Background())
 	require.Positive(t, steps)
 	select {
@@ -749,7 +749,7 @@ func TestIdxDeleteCrash_PinBetweenSteps(t *testing.T) {
 		steps          int
 		want           = make(map[string]bool)
 	)
-	tbl.idxDeleteBetweenStepsHook = func() {
+	tbl.setIdxDeleteBetweenStepsHook(func() {
 		if steps++; steps != 1 {
 			return
 		}
@@ -783,10 +783,10 @@ func TestIdxDeleteCrash_PinBetweenSteps(t *testing.T) {
 		for id, live := range m.live {
 			want[id] = live
 		}
-	}
+	})
 	_, err := e.sh.MaintainCold(ctx, e.clk.NowMS(), 0)
 	require.NoError(t, err)
-	tbl.idxDeleteBetweenStepsHook = nil
+	tbl.setIdxDeleteBetweenStepsHook(nil)
 	require.Greater(t, steps, 1)
 	require.NotNil(t, unpin)
 	defer unpin()

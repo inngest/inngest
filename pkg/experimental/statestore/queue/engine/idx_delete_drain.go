@@ -38,7 +38,16 @@ const (
 	maintainIdxDeleteTotal    = time.Second
 	maintainIdxDeleteMaxScale = 64
 	maintainIdxDeleteMaxTotal = 5 * time.Second
+	idxDeleteMaintBehindMax   = 8
 )
+
+func (t *Table) setIdxDeleteBetweenStepsHook(fn func()) {
+	if fn == nil {
+		t.idxDeleteBetweenStepsHook.Store(nil)
+		return
+	}
+	t.idxDeleteBetweenStepsHook.Store(&fn)
+}
 
 // retiredIdxItem contains the masks of one item and the number of its keys in
 // pendingIdxDeletes.  the masks are removed with the last key.
@@ -75,6 +84,23 @@ func (b *pendingIdxDeleteBatch) take(limit int) pendingIdxDeleteBatch {
 		out.readyScopeKeys, b.readyScopeKeys = b.readyScopeKeys[:n:n], b.readyScopeKeys[n:]
 	}
 	return out
+}
+
+// cloneSlices copies non-empty slices into exact-sized backing arrays so a
+// parked failed chunk never retains the backing array of a larger batch.
+func (b *pendingIdxDeleteBatch) cloneSlices() {
+	if len(b.keys) > 0 {
+		b.keys = slices.Clone(b.keys)
+	}
+	if len(b.shallowKeys) > 0 {
+		b.shallowKeys = slices.Clone(b.shallowKeys)
+	}
+	if len(b.readyPtrKeys) > 0 {
+		b.readyPtrKeys = slices.Clone(b.readyPtrKeys)
+	}
+	if len(b.readyScopeKeys) > 0 {
+		b.readyScopeKeys = slices.Clone(b.readyScopeKeys)
+	}
 }
 
 // appendPendingIdxDeletesLocked queues b until a checkpoint at or after its
@@ -160,8 +186,9 @@ func (t *Table) deleteIdxBatchLocked(b *pendingIdxDeleteBatch) error {
 
 // idxDeletePass contains the retry state of one drainPendingIdxDeletes call.
 type idxDeletePass struct {
-	retried bool // the pass tried the oldest failed batch
-	failed  bool // a delete failed in this pass
+	retried     bool // the pass tried the oldest failed batch
+	failed      bool // a delete stopped further work in this pass
+	failedTried int  // failed batches attempted and rotated to the back of failedIdxDeletes
 }
 
 // deletePendingIdxStepLocked deletes one step of keys and reports whether
@@ -185,21 +212,25 @@ func (t *Table) deletePendingIdxStepLocked(pass *idxDeletePass) bool {
 		f := t.failedIdxDeletes
 		return f < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[f].upToEpoch <= committed
 	}
+	untriedFailed := func() bool {
+		return t.failedIdxDeletes > pass.failedTried
+	}
 	more := func() bool {
-		if t.failedIdxDeletes > 0 && !pass.retried {
+		if untriedFailed() && !pass.retried {
 			return true
 		}
-		return !pass.failed && (queued() || t.failedIdxDeletes > 0)
+		return !pass.failed && (queued() || untriedFailed())
 	}
 	for more() && left > 0 && t.clock.MonoNow()-start < idxDeleteStepLocked {
 		f := t.failedIdxDeletes
-		if f > 0 && (!pass.retried || !queued()) {
+		if untriedFailed() && (!pass.retried || !queued()) {
 			first := !pass.retried
 			pass.retried = true
 			b := t.pendingIdxDeletes[0]
 			if err := t.deleteIdxBatchLocked(&b); err != nil {
 				copy(t.pendingIdxDeletes[:f], t.pendingIdxDeletes[1:f])
 				t.pendingIdxDeletes[f-1] = b
+				pass.failedTried++
 				// a failed first retry does not stop the deletes of queued keys.
 				pass.failed = pass.failed || !first || !queued()
 				continue
@@ -217,12 +248,14 @@ func (t *Table) deletePendingIdxStepLocked(pass *idxDeletePass) bool {
 		b := head.take(min(left, idxDeleteChunkKeys))
 		rest, _ := head.size()
 		if err := t.deleteIdxBatchLocked(&b); err != nil {
+			b.cloneSlices()
 			if rest == 0 {
 				*head = b
 			} else {
 				t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, f, b)
 			}
 			t.failedIdxDeletes++
+			pass.failedTried++
 			pass.retried = true
 			pass.failed = true
 			continue
@@ -355,10 +388,10 @@ func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxLocked, maxTotal 
 		now := t.observeColdGate(ColdGateIndexDelete, lockedAt)
 		t.coldGateMu.Unlock()
 		if !more {
-			return !pass.failed
+			return !pass.failed && pass.failedTried == 0
 		}
-		if hook := t.idxDeleteBetweenStepsHook; hook != nil {
-			hook()
+		if hook := t.idxDeleteBetweenStepsHook.Load(); hook != nil && *hook != nil {
+			(*hook)()
 		}
 		sim.BuggifyYield("queue.idx_delete.between_steps")
 		locked += now - lockedAt
@@ -371,13 +404,21 @@ func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxLocked, maxTotal 
 
 // maintainPendingIdxDeletes deletes the keys that the last checkpoint left.
 func (t *Table) maintainPendingIdxDeletes(ctx context.Context) {
-	scale := time.Duration(min(int64(1)<<min(t.idxDeleteMaintBehind.Load(), 8), maintainIdxDeleteMaxScale))
+	scale := time.Duration(min(int64(1)<<min(t.idxDeleteMaintBehind.Load(), idxDeleteMaintBehindMax), maintainIdxDeleteMaxScale))
 	maxTotal := min(scale*maintainIdxDeleteTotal, maintainIdxDeleteMaxTotal)
 	if t.drainPendingIdxDeletes(ctx, scale*maintainIdxDeleteLocked, maxTotal) {
 		t.idxDeleteMaintBehind.Store(0)
 		return
 	}
-	t.idxDeleteMaintBehind.Add(1)
+	for {
+		cur := t.idxDeleteMaintBehind.Load()
+		if cur >= idxDeleteMaintBehindMax {
+			return
+		}
+		if t.idxDeleteMaintBehind.CompareAndSwap(cur, cur+1) {
+			return
+		}
+	}
 }
 
 // maskPendingIdxKeysLocked hides keys from cold index readers until their

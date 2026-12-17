@@ -162,10 +162,10 @@ func TestTombstoneGC_RunsWithDeletesAlwaysPending(t *testing.T) {
 				tbl.queuePendingIdxDeletesLocked(keys)
 			}
 			betweenSteps := 0
-			tbl.idxDeleteBetweenStepsHook = func() {
+			tbl.setIdxDeleteBetweenStepsHook(func() {
 				betweenSteps++
 				retire(idxDeleteStepKeys)
-			}
+			})
 
 			removed := 0
 			for i := range intervals {
@@ -497,7 +497,7 @@ func TestTombstoneGC_StopsAfterRestore(t *testing.T) {
 	e.claimAndAck(t, ptr, 4, 8)
 
 	restored := false
-	tbl.idxDeleteBetweenStepsHook = func() {
+	tbl.setIdxDeleteBetweenStepsHook(func() {
 		if restored {
 			return
 		}
@@ -505,7 +505,7 @@ func TestTombstoneGC_StopsAfterRestore(t *testing.T) {
 		if err := tbl.RestoreFromCheckpoint(ckpt); err != nil {
 			t.Fatalf("restore: %v", err)
 		}
-	}
+	})
 	if _, err := tbl.MaintainCold(ctx, e.clk.NowMS(), ckpt.CheckpointLSN+1, 0); err != nil {
 		t.Fatalf("maintain: %v", err)
 	}
@@ -573,5 +573,90 @@ func TestIdxDelete_CrashScrubsQueuedRecords(t *testing.T) {
 	}
 	if got := onDisk(); got != 0 {
 		t.Fatalf("%d of %d deleted records are still on disk", got, records)
+	}
+}
+
+// TestReproH5 verifies that an idle shard with a pending post-crash cold index
+// scrub reports HasPendingColdMaintWork()==true so maintenance schedules
+// MaintainCold until all deleted records are scrubbed, and then transitions
+// HasPendingColdMaintWork() back to false so idle shards stop spinning.
+func TestReproH5(t *testing.T) {
+	const records = 2 * maintainColdIdxScrubBudget
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		ignore bool
+	}{
+		{"control_every_pass", true, true},
+		{"primary_marked_once", true, false},
+		{"follower_not_marked", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			e := newGCEnv(t, 5, true)
+			tbl := e.sh.Table()
+			ptr := perfTestPtr(9, 1, 1, 1, 1)
+			e.enqueue(t, ptr, makeGroupIDWithTS(e.clk.NowMS(), 1), "crash", 1)
+			e.claimAndAck(t, ptr, 1, 8)
+			keys := drainDeleteKeys(0, records, 1)
+			entries := make([]ColdIndexEntry, len(keys))
+			for i, k := range keys {
+				entries[i] = ColdIndexEntry{
+					ItemIDHash: k.ItemIDHash,
+					GroupID:    k.GroupID,
+					AtMS:       1,
+					EnqueueLSN: 1,
+					MutLSN:     1,
+				}
+			}
+			tbl.coldGateMu.Lock()
+			epoch := tbl.allocStagedEpochLocked()
+			err := tbl.coldIdx.PutBatch(epoch, entries)
+			tbl.publishStagedEpochLocked(epoch)
+			tbl.queuePendingIdxDeletesLocked(keys)
+			_, wrote, ckptErr := tbl.checkpointCutUnderColdGateLocked(ctx, nil)
+			tbl.coldGateMu.Unlock()
+			if err != nil || ckptErr != nil || !wrote {
+				t.Fatalf("put=%v checkpoint=%v wrote=%v", err, ckptErr, wrote)
+			}
+			e.crash(t)
+			tbl = e.sh.Table()
+			st := tbl.Stats()
+			seq, done := tbl.coldPtrVersionWriteSeq.Load(), tbl.coldPtrVersionScrubbedSeq.Load()
+			if seq < done+coldPtrVersionScrubThreshold || st.ColdItemCount != 0 {
+				t.Fatal("the shard is not idle with a scrub requested")
+			}
+			if !tbl.HasPendingColdMaintWork() {
+				t.Fatal("HasPendingColdMaintWork() must be true while post-crash scrub is pending")
+			}
+			dirty := tc.marked || tbl.HasPendingColdMaintWork()
+			passes := 0
+			for dirty && passes < 64 {
+				passes++
+				stats, err := e.sh.MaintainCold(ctx, e.clk.NowMS(), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				did := stats.FIFOItemsTrimmed > 0 || stats.WheelItemsTrimmed > 0 || stats.DefragReclaimed > 0 ||
+					stats.BlocksFreed > 0 || stats.TombstonesGCd > 0 || stats.ColdIdxScrubbedKeys > 0
+				dirty = tc.ignore || did || tbl.HasPendingColdMaintWork()
+			}
+			left := 0
+			for _, k := range keys {
+				_, ok, err := tbl.coldIdx.GetItem(k.ItemIDHash, epoch, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok {
+					left++
+				}
+			}
+			if left != 0 {
+				t.Fatalf("%d passes, %d of %d deleted records left", passes, left, records)
+			}
+			if tbl.HasPendingColdMaintWork() {
+				t.Fatalf("HasPendingColdMaintWork() must return false after all %d deleted records are scrubbed", records)
+			}
+		})
 	}
 }

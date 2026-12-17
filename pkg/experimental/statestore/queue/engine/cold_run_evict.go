@@ -135,7 +135,7 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 			if err := t.coldIdx.DeleteRunKeys(b.retireEpoch, b.keys); err != nil {
 				if isFatalColdStorageErr(err) {
 					t.recordColdIdxErr(err)
-				} else if isRetryableColdIdxErr(err) {
+				} else {
 					t.recordIdxDeleteErr(err)
 				}
 				t.runIdxDeleteFailed = true

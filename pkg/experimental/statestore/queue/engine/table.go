@@ -792,14 +792,14 @@ type Table struct {
 	ckptEvictedRunCount        int64 // guarded by coldGateMu
 	ckptEvictedPendingFinCount int64 // guarded by coldGateMu
 	coldRunVersionWriteSeq     atomic.Uint64
-	coldRunVersionScrubbedSeq  uint64 // guarded by coldGateMu
+	coldRunVersionScrubbedSeq  atomic.Uint64
 	coldScrubStartRunVerSeq    uint64 // guarded by coldGateMu
 	// wideCancelBetweenChunksHook is an optional test hook invoked between
 	// bounded disk-to-disk wide-cancel chunks (strictly nil in production).
 	wideCancelBetweenChunksHook func()
 	// idxDeleteBetweenStepsHook is an optional test hook.  it runs after a
 	// delete step unlocks coldGateMu and before the next step.
-	idxDeleteBetweenStepsHook func()
+	idxDeleteBetweenStepsHook atomic.Pointer[func()]
 	// Cold pointer eviction & ownership state.
 	// Odd/even ptrOwnerSeq seqlock: normal DRAM <-> Pebble pointer ownership
 	// transitions add 2 (preserving even parity while invalidating readers),
@@ -824,7 +824,7 @@ type Table struct {
 	hasEverUsedShallowCold    atomic.Bool
 	pendingHintWrites         uint64 // guarded by coldGateMu
 	coldPtrVersionWriteSeq    atomic.Uint64
-	coldPtrVersionScrubbedSeq uint64 // guarded by coldGateMu
+	coldPtrVersionScrubbedSeq atomic.Uint64
 	// Conservative minimum tombstone LSN still potentially required by any
 	// evicted Pebble 'q' shallow cold FIFO pointer (guarded by coldGateMu,
 	// mirrored in atomic for lock-free GCTombstones bounds).
@@ -885,7 +885,7 @@ type Table struct {
 	coldScrubCkptLivePtrs   map[coldqueue.PointerHash]struct{}
 	coldSpillSeq            atomic.Uint64
 	coldScrubStartPtrVerSeq uint64
-	coldScrubActive         bool
+	coldScrubActive         atomic.Bool
 	coldScrubDeferred       bool
 	coldScrubTargetDropLSN  uint64
 	coldScrubMaxEpoch       uint64
@@ -2093,7 +2093,7 @@ func (t *Table) setColdIdxAborted(ranges []EpochRange) {
 }
 
 func (t *Table) resetColdScrubLocked() {
-	t.coldScrubActive = false
+	t.coldScrubActive.Store(false)
 	t.coldScrubDeferred = false
 	t.coldScrubTargetDropLSN = 0
 	t.coldScrubMaxEpoch = 0
