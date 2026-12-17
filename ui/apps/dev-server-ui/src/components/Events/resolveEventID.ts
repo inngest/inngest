@@ -40,6 +40,20 @@ export function isULID(value: string): boolean {
   return ULID_RE.test(value);
 }
 
+// readEventIDSearchParam returns the raw string eventID query param even when
+// TanStack Router's JSON.parse search parser coerced a numeric/boolean/null
+// external event ID (e.g. "12345", "1e5", "true", "null") to a non-string.
+export function readEventIDSearchParam(
+  parsedEventID: string | undefined,
+  searchStr: string,
+): string | undefined {
+  if (parsedEventID) {
+    return parsedEventID;
+  }
+  const raw = new URLSearchParams(searchStr).get('eventID');
+  return raw || undefined;
+}
+
 export function isEventNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   if (

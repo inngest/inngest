@@ -15,14 +15,24 @@ export default function Navigation({ collapsed }: { collapsed: boolean }) {
     'clickhouse-insights',
     false,
   );
+  const { value: clickhouseSessionsEnabled } = booleanFlag(
+    'clickhouse-sessions',
+    false,
+  );
+  const sessionsEnabled = duckdbInsightsEnabled || clickhouseSessionsEnabled;
   const insightsEnabled = duckdbInsightsEnabled || clickhouseInsightsEnabled;
 
-  const workflowGroup = insightsEnabled
-    ? {
-        ...workflow,
-        items: [...workflow.items, sessionsNavItem, insightsNavItem],
-      }
-    : workflow;
+  const extraItems = [
+    ...(sessionsEnabled ? [sessionsNavItem] : []),
+    ...(insightsEnabled ? [insightsNavItem] : []),
+  ];
+  const workflowGroup =
+    extraItems.length > 0
+      ? {
+          ...workflow,
+          items: [...workflow.items, ...extraItems],
+        }
+      : workflow;
 
   return (
     <div

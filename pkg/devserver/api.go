@@ -181,6 +181,7 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 	// --clickhouse-readonly-dsn does not advertise Insights in the UI.
 	chAlive := a.devserver.ClickHouse != nil && a.devserver.ClickHouse.Alive()
 	features["clickhouse-insights"] = chAlive && a.devserver.ClickHouse.ReadOnly != nil
+	features["clickhouse-sessions"] = chAlive
 	features["clickhouse-reads"] = chAlive && a.devserver.Opts.EnableClickHouseReads
 
 	//

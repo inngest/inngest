@@ -798,6 +798,7 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 		require.False(t, info.Features["duckdb-insights"])
 		require.False(t, info.Features["duckdb-reads"])
 		require.True(t, info.Features["clickhouse-insights"])
+		require.True(t, info.Features["clickhouse-sessions"])
 		require.False(t, info.Features["clickhouse-reads"])
 	})
 
@@ -816,6 +817,7 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 		var info InfoResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 		require.False(t, info.Features["clickhouse-insights"])
+		require.True(t, info.Features["clickhouse-sessions"])
 		require.True(t, info.Features["clickhouse-reads"])
 	})
 
@@ -834,6 +836,7 @@ func TestDevEndpoint_AnalyticsFlagsReflectConnections(t *testing.T) {
 		var info InfoResponse
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 		require.False(t, info.Features["clickhouse-insights"])
+		require.False(t, info.Features["clickhouse-sessions"])
 		require.False(t, info.Features["clickhouse-reads"])
 	})
 
