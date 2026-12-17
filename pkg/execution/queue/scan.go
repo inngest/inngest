@@ -216,7 +216,8 @@ func (q *queueProcessor) ScanAccountPartitions(ctx context.Context, accountID uu
 		return fmt.Errorf("could not peek account partitions: %w", err)
 	}
 
-	defer timing.log(ctx, q.Shard().Name(), "account", len(partitions), time.Since(timing.start))
+	peekDuration := time.Since(timing.start)
+	defer timing.log(ctx, q.Shard().Name(), "account", len(partitions), peekDuration)
 	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
 }
 
@@ -229,7 +230,8 @@ func (q *queueProcessor) ScanGlobalPartitions(ctx context.Context, peekLimit int
 		return fmt.Errorf("could not peek global partitions: %w", err)
 	}
 
-	defer timing.log(ctx, q.Shard().Name(), "global", len(partitions), time.Since(timing.start))
+	peekDuration := time.Since(timing.start)
+	defer timing.log(ctx, q.Shard().Name(), "global", len(partitions), peekDuration)
 	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
 }
 
