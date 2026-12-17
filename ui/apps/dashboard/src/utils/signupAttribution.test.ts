@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  clearSignupLinkAttribution,
   ensureFirstTouch,
   getGoogleAttribution,
   getSignupAttribution,
@@ -54,6 +55,7 @@ const stubBrowser = ({
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
     },
   });
   return written;
@@ -335,6 +337,56 @@ describe('getSignupLinkAttribution', () => {
     });
 
     expect(getSignupLinkAttribution()).toEqual({});
+  });
+});
+
+describe('clearSignupLinkAttribution', () => {
+  it('does not credit a second sign-up in the same tab to the first link', () => {
+    const storage = new Map<string, string>();
+    const firstTouch = encodeURIComponent(
+      JSON.stringify({ first_utm_campaign: 'launch' }),
+    );
+    const cookie = `inngest_first_touch=${firstTouch}`;
+
+    // First account: signs up from a promo link, verifies, reaches the dashboard.
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up?utm_campaign=promo&ref=nav',
+      cookie,
+      storage,
+    });
+    expect(getSignupMetadata()).toMatchObject({
+      signupUtmCampaign: 'promo',
+      signupRef: 'nav',
+    });
+    stubBrowser({
+      href: 'https://app.inngest.com/sign-up/verify-email-address',
+      cookie,
+      storage,
+    });
+    expect(getSignupMetadata()).toMatchObject({ signupUtmCampaign: 'promo' });
+    clearSignupLinkAttribution();
+
+    // Second account: signs out and signs up again without a tagged link.
+    stubBrowser({ href: 'https://app.inngest.com/sign-up', cookie, storage });
+    const second = getSignupMetadata();
+    expect(second).not.toHaveProperty('signupUtmCampaign');
+    expect(second).not.toHaveProperty('signupRef');
+    // First touch is left alone.
+    expect(second).toMatchObject({ utmCampaign: 'launch' });
+  });
+
+  it('does nothing during server rendering', () => {
+    expect(() => clearSignupLinkAttribution()).not.toThrow();
+  });
+
+  it('does not throw when storage is unavailable', () => {
+    vi.stubGlobal('window', {
+      get sessionStorage(): Storage {
+        throw new Error('blocked');
+      },
+    });
+
+    expect(() => clearSignupLinkAttribution()).not.toThrow();
   });
 });
 

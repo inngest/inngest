@@ -262,6 +262,21 @@ export const getSignupLinkAttribution = (): Record<string, string> => {
   }
 };
 
+/**
+ * Forgets the saved sign-up link values. Called once the user reaches the
+ * dashboard: Clerk has stored them on the new user by then, and keeping them
+ * would credit a later sign-up in the same tab to this link.
+ */
+export const clearSignupLinkAttribution = (): void => {
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.sessionStorage.removeItem(SIGNUP_LINK_STORAGE_KEY);
+  } catch {
+    // storage may be blocked by the browser
+  }
+};
+
 export const getSignupMetadata = (): Record<string, string> => {
   if (typeof document === 'undefined') return {};
 
