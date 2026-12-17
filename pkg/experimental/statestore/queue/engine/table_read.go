@@ -2799,6 +2799,7 @@ type OverflowProbeResult struct {
 	NextConfirmWakeAtMS int64
 	HasNextConfirmWake  bool
 	NeedsRetry          bool
+	Complete            bool // the pass examined every overflowed pointer
 }
 
 func (r *OverflowProbeResult) foldItemWake(atMS int64) {
@@ -3182,6 +3183,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 	var (
 		dramScanned    bool
 		dramExhausted  bool
+		dramComplete   = true
 		dramNeedsRetry bool
 		nextDRAMCur    = dramCur
 
@@ -3330,6 +3332,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 				break
 			}
 		}
+		dramComplete = finishedAllStripes
 		if !finishedAllStripes {
 			dramSkippedAny = true
 			if len(dramDue) == 0 && examined >= maxDRAMExamined {
@@ -3527,6 +3530,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 
 	hub.commitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, nextColdCur, coldScanned, coldExhausted, startEvictGen, true, startSyncGen, true, startCursorGen)
 	out.NeedsRetry = out.FoundDue == 0 && (dramNeedsRetry || coldNeedsRetry)
+	out.Complete = dramComplete && !dramNeedsRetry && (!coldScanned || coldExhausted)
 	return out, nil
 }
 

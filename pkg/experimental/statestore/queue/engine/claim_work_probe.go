@@ -21,6 +21,7 @@ type externalProbeFlight struct {
 	cutoffMS int64
 	extGen   uint64
 	evictGen uint64
+	lossGen  uint64
 	pauseGen uint64
 	syncGen  uint64
 
@@ -52,15 +53,27 @@ func isContextErr(err error) bool {
 // due items (wider lookahead) or missed provisional lease expirations (clock
 // advancement).
 func flightCoversCaller(f *externalProbeFlight, myNowMS, myCutoffMS int64) bool {
-	if f.res.FoundDue == 0 && f.res.Seeded == 0 {
-		if myCutoffMS > f.cutoffMS && (!f.res.HasNextItemWake || f.res.NextItemWakeAtMS <= myCutoffMS) {
-			return false
-		}
+	if f.res.FoundDue == 0 && f.res.Seeded == 0 && f.missesItemsBefore(myCutoffMS) {
+		return false
 	}
 	if myNowMS > f.nowMS && f.res.HasNextConfirmWake && f.res.NextConfirmWakeAtMS <= myNowMS {
 		return false
 	}
 	return true
+}
+
+// missesItemsBefore reports whether an item that is due at cutoffMS can be
+// absent from the result because the probe used an earlier cutoff.
+func (f *externalProbeFlight) missesItemsBefore(cutoffMS int64) bool {
+	return cutoffMS > f.cutoffMS && (!f.res.HasNextItemWake || f.res.NextItemWakeAtMS <= cutoffMS)
+}
+
+// foundOnlyHubEntriesLocked reports whether each due pointer that the probe
+// found was in the hub and is still there.  the same probe then adds nothing.
+// a pass that stopped early must run again because it continues at its cursor.
+// caller locks h.mu.
+func (h *ReadyHub) foundOnlyHubEntriesLocked(f *externalProbeFlight) bool {
+	return f.res.Complete && f.lossGen == h.entryLossGen
 }
 
 // beginOrJoinExternalProbe atomically checks for an in-flight non-rotating
@@ -72,8 +85,8 @@ func flightCoversCaller(f *externalProbeFlight, myNowMS, myCutoffMS int64) bool 
 // Return values:
 //   - skipped=true: onlyIfPending was true and no external probe is pending or
 //     in-flight anymore.
-//   - cached=true: flight is an already-completed clean empty probe that still
-//     validly covers the caller; caller must not wait on flight.done.
+//   - cached=true: flight is an already-completed clean probe that added nothing
+//     and still validly covers the caller; caller must not wait on flight.done.
 //   - isLeader=true: caller owns flight and MUST invoke finishExternalProbe
 //     (via defer) even on error or panic.
 //   - isLeader=false (with !skipped && !cached): caller is a follower and must
@@ -108,6 +121,7 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 			c.syncGen == h.syncGen &&
 			c.readyGenPtr == curReadyGenPtr &&
 			c.readyGenPtr.Load() == c.tableReadyGen &&
+			(c.res.FoundDue == 0 || (h.foundOnlyHubEntriesLocked(c) && !c.missesItemsBefore(cutoffMS))) &&
 			flightCoversCaller(c, nowMS, cutoffMS) {
 			return c, false, true, false
 		}
@@ -119,6 +133,7 @@ func (h *ReadyHub) beginOrJoinExternalProbe(
 		cutoffMS: cutoffMS,
 		extGen:   curExtGen,
 		evictGen: h.overflowEvictGen,
+		lossGen:  h.entryLossGen,
 		pauseGen: h.scopePauseGen,
 		syncGen:  h.syncGen,
 	}
@@ -182,7 +197,7 @@ func (h *ReadyHub) finishExternalProbe(
 				}
 			}
 		}
-		if res.FoundDue == 0 && res.Seeded == 0 &&
+		if res.Seeded == 0 && (res.FoundDue == 0 || h.foundOnlyHubEntriesLocked(flight)) &&
 			h.externalGen.Load() == flight.extGen &&
 			h.overflowEvictGen == flight.evictGen &&
 			h.scopePauseGen == flight.pauseGen &&

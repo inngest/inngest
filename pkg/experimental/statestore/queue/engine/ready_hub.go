@@ -892,6 +892,7 @@ type ReadyHub struct {
 	dramOverflowed    atomic.Bool
 	coldOverflowed    atomic.Bool
 	overflowEvictGen  uint64
+	entryLossGen      uint64 // bumped when an entry leaves the hub or moves to a later time
 	syncGen           uint64 // bumped on SyncReadyBounded, SetResyncing(true), and Close
 	cursorGen         uint64 // bumped on SyncReadyBounded, SetResyncing(true), Close, and cursor commit
 	scopePauseGen     uint64
@@ -908,7 +909,7 @@ type ReadyHub struct {
 	nextExternalProbeAtMS   atomic.Int64
 	nextExternalConfirmAtMS atomic.Int64
 	extProbeFlight          *externalProbeFlight // guarded by mu
-	lastEmptyExtProbe       *externalProbeFlight // guarded by mu
+	lastEmptyExtProbe       *externalProbeFlight // last probe that added nothing to the hub, guarded by mu
 	extProbeExecs           atomic.Uint64        // non-rotating ProbeOverflowIntoHub executions
 }
 
@@ -1709,6 +1710,7 @@ func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
 	h.removeDeferredLocked(e)
 	if cur, ok := h.ready[e.ptr]; ok && cur == e {
 		delete(h.ready, e.ptr)
+		h.entryLossGen++
 		l4 := e.ptr.Scope.L4
 		if n := h.scopeTotalCount[l4] - 1; n <= 0 {
 			delete(h.scopeTotalCount, l4)
@@ -2982,6 +2984,9 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 	e, ok := h.ready[ptr]
 	if !ok || e.ver != snapVer {
 		return false
+	}
+	if minAtMS > e.minAtMS {
+		h.entryLossGen++
 	}
 	e.minAtMS = minAtMS
 	e.count = count
