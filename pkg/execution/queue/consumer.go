@@ -19,8 +19,8 @@ func (c *queueConsumer) Dequeue(ctx context.Context, shardName string, i QueueIt
 	var err error
 	if shardName == "" {
 		scope := ScopeFromQueueItem(i)
-		if scope.IsSystem {
-			return fmt.Errorf("system queue dequeue requires a shard name")
+		if scope.IsSystem || i.LeaseID != nil {
+			return fmt.Errorf("system or leased queue item dequeue requires a shard name")
 		}
 		if err := scope.ValidateIDs(); err != nil {
 			return err
