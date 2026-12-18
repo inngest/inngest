@@ -1560,24 +1560,29 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 			})
 		}
 		cancel()
-	} else {
+	}
+	if pausedInfos == nil {
 		pausedInfos = make(map[uuid.UUID]osqueue.PartitionPausedInfo, len(fnIDs))
-		for _, item := range partitions {
-			if item == nil || item.FunctionID == nil {
-				continue
-			}
-			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
-			pausedInfos[*item.FunctionID] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
-			if dbCtx.Err() == context.DeadlineExceeded {
-				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
-					PkgName: pkgName,
-					Tags: map[string]any{
-						"operation": "partition_paused_getter",
-					},
-				})
-			}
-			dbCtxCancel()
+	}
+	for _, item := range partitions {
+		if item == nil || item.FunctionID == nil {
+			continue
 		}
+		if _, ok := pausedInfos[*item.FunctionID]; ok {
+			continue
+		}
+		// Cold or failed batch reads retain the single getter's own timeout.
+		dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+		pausedInfos[*item.FunctionID] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
+		if dbCtx.Err() == context.DeadlineExceeded {
+			metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags: map[string]any{
+					"operation": "partition_paused_getter",
+				},
+			})
+		}
+		dbCtxCancel()
 	}
 	pausedDuration := time.Since(pausedStart)
 

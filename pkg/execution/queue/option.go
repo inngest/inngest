@@ -98,7 +98,7 @@ func WithPartitionPausedGetter(partitionPausedGetter PartitionPausedGetter) Queu
 }
 
 // WithPartitionPausedBatchGetter overrides pause lookups for partition scans.
-// Missing results are treated as unpaused, just like single-getter errors.
+// Missing results fall back to the single getter serially, with their own timeout.
 func WithPartitionPausedBatchGetter(getter func(context.Context, []uuid.UUID) map[uuid.UUID]PartitionPausedInfo) QueueOpt {
 	return func(q *QueueOptions) {
 		q.PartitionPausedBatchGetter = getter
