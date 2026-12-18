@@ -107,6 +107,7 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 		ShardID:                          1,
 		ReadyHubMaxEntries:               16,
 		ReadyHubMaxEntriesPerScope:       4,
+		ReadyHubMaxEntriesPerL1:          12,
 		ReadyHubOverflowProbeInterval:    8,
 		ReadyHubRotationDispatchInterval: 4,
 		TableOptions: &queueengine.TableOptions{
@@ -122,8 +123,12 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 
 	require.Equal(t, 16, lb.ReadyHub().MaxEntries())
 	require.Equal(t, 4, lb.ReadyHub().MaxEntriesPerScope())
+	require.Equal(t, 12, lb.ReadyHub().MaxEntriesPerL1())
 	require.Equal(t, uint64(8), lb.ReadyHub().OverflowProbeInterval())
 	require.Equal(t, uint64(4), lb.ReadyHub().RotationDispatchInterval())
+	ptrBound, scopeBound := lb.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound)
+	require.True(t, scopeBound)
 
 	baseMS := clk.NowMS()
 	var gid [16]byte
@@ -179,4 +184,10 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 	}
 	require.Len(t, claimed, total)
 	require.NoError(t, lb.ReadyHub().VerifyInvariants())
+
+	// Closing LocalBackend must detach ReadyHub priority resolvers before closing the hub.
+	require.NoError(t, lb.Close())
+	ptrBound, scopeBound = lb.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound)
+	require.False(t, scopeBound)
 }

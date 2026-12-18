@@ -51,30 +51,27 @@ const (
 	DefaultReadySelectorL3Cap = 4
 
 	// Default L1 (account/tenant) billing-tier priority weights (paired with
-	// DefaultReadySelectorL1Cap = 1 and strict per-tier priority resolution so
-	// L4/L5 overrides never escalate an account's L1 share and low-priority
+	// DefaultReadySelectorL1Cap = 1 and strict level-local priority resolution
+	// so L4/L5 overrides never escalate an account's L1 share and low-priority
 	// preview/backfill work never drags an account's L1 weight down).
 	//
 	// Weights sum to 1000 for an exact 50% / 35% / 15% split when one account of
 	// each tier competes: Enterprise (500 = 50%), Pro (350 = 35%), Free (150 = 15%).
-	// Unset accounts resolve to DefaultScopePriority (100); explicitly assign
-	// PriorityAccountFree (or use PriorityProfile.FreeAccountPriorityReq) when
-	// exact 15% Free share is desired. Override at runtime via PriorityProfile.
+	// Unset non-zero L1 accounts default to PriorityAccountFree (150) in
+	// ResolveScopePriority so untagged/new accounts match Free share automatically
+	// instead of ranking below explicitly tagged Free accounts.
+	// Override at runtime via PriorityProfile.
 	PriorityAccountFree       uint16 = 150
 	PriorityAccountPro        uint16 = 350
 	PriorityAccountEnterprise uint16 = 500
 
 	// Default L2 (environment) priority weights (paired with
-	// DefaultReadySelectorL2Cap = 1 so production environments receive an exact
-	// 4:1 (80% / 20%) dispatch ratio over non-production (preview/branch)
-	// environments within the same account without diluting L1 fairness).
-	//
-	// Because unset L2 scopes inherit their parent L1 weight, accounts whose L1
-	// weight exceeds PriorityEnvProduction (e.g. PriorityAccountEnterprise = 500)
-	// should explicitly set both Production and Preview env priorities so
-	// non-prod environments do not inherit L1 and outrank Production.
+	// DefaultReadySelectorL2Cap = 1 and strict level-local L2 resolution so
+	// production environments receive an exact 4:1 (80% / 20%) dispatch ratio
+	// over both explicitly tagged and unset non-production (preview/branch)
+	// environments across all account tiers, without diluting L1 fairness).
 	PriorityEnvProduction uint16 = 400
-	PriorityEnvPreview    uint16 = 100
+	PriorityEnvPreview    uint16 = DefaultScopePriority // 100
 )
 
 // PriorityProfile holds tunable L1 (account billing-tier) and L2 (environment)
@@ -89,8 +86,8 @@ type PriorityProfile struct {
 }
 
 // DefaultPriorityProfile returns the default multi-tenant PriorityProfile:
-// Enterprise=500 (50%), Pro=350 (35%), Free=150 (15%), and Production=400 vs
-// Preview=100 (4:1 / 80%-20% within an account).
+// Enterprise=500 (50%), Pro=350 (35%), Free=150 (15%, matching unset L1 accounts),
+// and Production=400 vs Preview=100 (4:1 / 80%-20% within an account).
 func DefaultPriorityProfile() PriorityProfile {
 	return PriorityProfile{
 		AccountFree:       PriorityAccountFree,

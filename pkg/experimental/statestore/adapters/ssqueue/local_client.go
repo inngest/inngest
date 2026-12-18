@@ -19,15 +19,16 @@ func NewLocalBackend(ctx context.Context, dir string, opts ...Option) (*LocalBac
 
 func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*LocalBackend, error) {
 	return queueclient.OpenLocal(ctx, dir, queueclient.LocalOptions{
-		Clock:                 o.clock,
-		LeaseTTL:              o.leaseTTL,
-		ProvisionalLeaseTTL:   o.provisionalLeaseTTL,
-		ReadySelectorTopN:     o.readySelectorTopN,
-		ReadySelectorScopeCap: o.readySelectorScopeCap,
-		MaintenanceInterval:   o.maintenanceInterval,
-		ShardID:               o.shardID,
-		VShard:                o.vshard,
-		WALDelay:              o.walDelay,
-		TableOptions:          o.tableOptions,
+		Clock:                   o.clock,
+		LeaseTTL:                o.leaseTTL,
+		ProvisionalLeaseTTL:     o.provisionalLeaseTTL,
+		ReadySelectorTopN:       o.readySelectorTopN,
+		ReadySelectorScopeCap:   o.readySelectorScopeCap,
+		ReadyHubMaxEntriesPerL1: o.readyHubMaxEntriesPerL1,
+		MaintenanceInterval:     o.maintenanceInterval,
+		ShardID:                 o.shardID,
+		VShard:                  o.vshard,
+		WALDelay:                o.walDelay,
+		TableOptions:            o.tableOptions,
 	})
 }

@@ -117,15 +117,20 @@ func (o *readyHubOracle) scopeWeight(level uint8, scope queue.ScopePath, fallbac
 		case queue.ScopeLevelL1:
 			masked = queue.ScopePath{L1: scope.L1}
 		case queue.ScopeLevelL2:
-			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2}
+			masked = queue.ScopePath{L2: scope.L2}
 		case queue.ScopeLevelL3:
-			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2, L3: scope.L3}
+			masked = queue.ScopePath{L3: scope.L3}
 		case queue.ScopeLevelL4:
-			masked = scope
+			masked = queue.ScopePath{L4: scope.L4}
 		default:
 			return queue.DefaultScopePriority
 		}
-		if p := o.resolvePriority(queue.PointerKey{Scope: masked}); p > 0 {
+		if p := o.resolvePriority(queue.PointerKey{
+			Scope:     masked,
+			BucketVer: math.MaxUint32,
+			BucketID:  math.MaxUint64,
+			KeyHash:   math.MaxUint64,
+		}); p > 0 {
 			return p
 		}
 		return 1
@@ -933,6 +938,10 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 					pool = append(pool, makeDiffPtr(l1, l2, l3, uint32(l4), b))
 				}
 				if l4 > 0 && l4 <= 4 {
+					// Add zero-BucketID pointers (both hierarchical and synthetic-L1) so
+					// ScopeLevelPointer overrides on BucketID==0 are fuzzed continuously.
+					pool = append(pool, makeDiffPtr(uint32(1+(l4%3)), uint32(1+(l4%4)), uint32(1+(l4%5)), uint32(l4), 0))
+					pool = append(pool, makeDiffPtr(0, 0, 0, uint32(l4), 0))
 					// Add a finalize pointer (must survive ScopePaused eviction).
 					pool = append(pool, makeDiffPtr(uint32(1+(l4%3)), uint32(1+(l4%4)), uint32(1+(l4%5)), uint32(l4), queue.FinalizeBucketID))
 				}
@@ -1125,7 +1134,7 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 					if ptr.Scope.L4 != ([16]byte{}) {
 						lvl := queue.ScopeLevelL4
 						id := ptr.Scope.L4
-						if rng.IntN(3) == 0 {
+						if rng.IntN(3) == 0 && ptr.Scope.L3 != ([16]byte{}) {
 							lvl = queue.ScopeLevelL3
 							id = ptr.Scope.L3
 						}

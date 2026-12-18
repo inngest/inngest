@@ -309,54 +309,48 @@ func (sc *scopeControl) ResolvePriority(ptr queue.PointerKey) uint16 {
 	return queue.DefaultScopePriority
 }
 
-// ResolveScopePriority resolves the scheduling priority for a specific hierarchy
-// tier without downward leaf leakage:
-//   - ScopeLevelL1: L1 -> DefaultScopePriority (never inspects L2/L3/L4/Pointer)
-//   - ScopeLevelL2: L2 -> L1 -> DefaultScopePriority
-//   - ScopeLevelL3: L3 -> L2 -> L1 -> DefaultScopePriority
-//   - ScopeLevelL4: L4 -> L3 -> L2 -> L1 -> DefaultScopePriority
+// ResolveScopePriority resolves the tier-local scheduling priority for a
+// specific hierarchy level without upward or downward leakage:
+//   - ScopeLevelL1: l1Prios[scope.L1] -> PriorityAccountFree (150) for non-zero L1
+//   - ScopeLevelL2: l2Prios[scope.L2] -> DefaultScopePriority (100)
+//   - ScopeLevelL3: l3Prios[scope.L3] -> DefaultScopePriority (100)
+//   - ScopeLevelL4: l4Prios[scope.L4] -> DefaultScopePriority (100)
 //   - Default: DefaultScopePriority (100).
+//
+// Because siblings competing at tier k always share the exact same ancestor
+// path, strict level-local lookup guarantees that an ancestor priority (such as
+// Enterprise L1=500 or Production L2=400) never inverts or dilutes tier-local
+// overrides (e.g., an unset Preview env stays at 100 below Prod=400, and an
+// L4 boost to 200 doubles relative share in both Prod and Preview envs).
 func (sc *scopeControl) ResolveScopePriority(level uint8, scope queue.ScopePath) uint16 {
-	if !sc.hasAnyPrio.Load() {
+	var zeroScope [16]byte
+	defaultPrio := queue.DefaultScopePriority
+	var id [16]byte
+	switch level {
+	case queue.ScopeLevelL1:
+		id = scope.L1
+		if id != zeroScope {
+			defaultPrio = queue.PriorityAccountFree
+		}
+	case queue.ScopeLevelL2:
+		id = scope.L2
+	case queue.ScopeLevelL3:
+		id = scope.L3
+	case queue.ScopeLevelL4:
+		id = scope.L4
+	default:
 		return queue.DefaultScopePriority
 	}
-	var zeroScope [16]byte
+	if !sc.hasAnyPrio.Load() || id == zeroScope {
+		return defaultPrio
+	}
 	sc.mu.RLock()
-	switch level {
-	case queue.ScopeLevelL4:
-		if scope.L4 != zeroScope {
-			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL4, ScopeID: scope.L4}]; ok && e.Priority > 0 {
-				sc.mu.RUnlock()
-				return e.Priority
-			}
-		}
-		fallthrough
-	case queue.ScopeLevelL3:
-		if scope.L3 != zeroScope {
-			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL3, ScopeID: scope.L3}]; ok && e.Priority > 0 {
-				sc.mu.RUnlock()
-				return e.Priority
-			}
-		}
-		fallthrough
-	case queue.ScopeLevelL2:
-		if scope.L2 != zeroScope {
-			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL2, ScopeID: scope.L2}]; ok && e.Priority > 0 {
-				sc.mu.RUnlock()
-				return e.Priority
-			}
-		}
-		fallthrough
-	case queue.ScopeLevelL1:
-		if scope.L1 != zeroScope {
-			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL1, ScopeID: scope.L1}]; ok && e.Priority > 0 {
-				sc.mu.RUnlock()
-				return e.Priority
-			}
-		}
+	if e, ok := sc.scopePrios[scopeKey{Level: level, ScopeID: id}]; ok && e.Priority > 0 {
+		sc.mu.RUnlock()
+		return e.Priority
 	}
 	sc.mu.RUnlock()
-	return queue.DefaultScopePriority
+	return defaultPrio
 }
 
 // Pause marks (level, scopeID) paused. When version > 0, stale updates with

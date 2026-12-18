@@ -3716,10 +3716,7 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 			}
 			for _, qs := range queueShards {
 				if hub := qs.ReadyHub(); hub != nil {
-					hub.SetLimits(perShardEntries, perScopeEntries)
-					if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
-						hub.SetL1Limit(perL1Entries)
-					}
+					hub.SetAllLimits(perShardEntries, perScopeEntries, perL1Entries)
 				}
 			}
 		} else if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {

@@ -72,7 +72,9 @@ type EnqueueReq struct {
 	// PriorityVersion is the monotonic version associated with PriorityHint.
 	PriorityVersion uint64
 	// PriorityScopeLevel selects the scope level for PriorityHint (defaults to
-	// ScopeLevelL4 when 0 and PriorityHint > 0).
+	// ScopeLevelL4 when 0 and PriorityHint > 0). Only shard-local levels
+	// (ScopeLevelL4 and ScopeLevelPointer) are permitted on EnqueueReq; use
+	// SetScopePriority (which fans out across all shards) for L1..L3 tiers.
 	PriorityScopeLevel uint8
 	// SingletonKeyHash optionally carries the 128-bit hash of the singleton key
 	// scoped by Pointer.Scope.L4 when HasSingletonKey is true.

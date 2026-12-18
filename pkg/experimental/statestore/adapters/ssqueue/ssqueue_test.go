@@ -1129,6 +1129,7 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 
 	customShard, err := ssqueue.NewEmbedded("",
 		ssqueue.WithClock(clk),
+		ssqueue.WithReadyHubMaxEntriesPerL1(64),
 		ssqueue.WithPriorityProfile(ssqueue.PriorityProfile{
 			AccountEnterprise: 800,
 			EnvProduction:     600,
@@ -1144,12 +1145,122 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 		EnvPreview:        ssqueue.PriorityEnvPreview,
 	}, customShard.PriorityProfile())
 	customHub := customShard.LocalBackend().ReadyHub()
-	require.NoError(t, customShard.SetEnterpriseAccountPriority(ctx, acctEnt, 1))
-	require.NoError(t, customShard.SetProductionEnvPriority(ctx, envProd, 1))
+	require.Equal(t, 64, customHub.MaxEntriesPerL1())
+	// Verify FromStoreScopePriorityReq bridges stqueue.PriorityProfile builders
+	// and ScopeLevelPointer requests directly into Shard.SetScopePriority.
+	customProf := customShard.PriorityProfile()
+	require.NoError(t, customShard.SetScopePriority(ctx, ssqueue.FromStoreScopePriorityReq(customProf.EnterpriseAccountPriorityReq(acctEnt, 1))))
+	require.NoError(t, customShard.SetScopePriority(ctx, ssqueue.FromStoreScopePriorityReq(customProf.ProductionEnvPriorityReq(envProd, 1))))
 	require.NoError(t, customShard.SetPreviewEnvPriority(ctx, envPreview, 1))
 	require.Equal(t, uint16(800), customHub.EffectivePriority(ptrEnt))
 	require.Equal(t, uint16(600), customHub.EffectivePriority(ptrProd))
 	require.Equal(t, ssqueue.PriorityEnvPreview, customHub.EffectivePriority(ptrPreview))
+	ptrOverrideReq := ssqueue.FromStoreScopePriorityReq(stqueue.SetScopePriorityReq{
+		Level:    stqueue.ScopeLevelPointer,
+		Pointer:  ptrPreview,
+		Priority: 444,
+		Version:  1,
+		Explicit: true,
+	})
+	require.NotNil(t, ptrOverrideReq.Pointer)
+	require.Equal(t, ptrPreview, *ptrOverrideReq.Pointer)
+	require.NoError(t, customShard.SetScopePriority(ctx, ptrOverrideReq))
+	require.Equal(t, uint16(444), customHub.EffectivePriority(ptrPreview))
+
+	// Exercise real SelectNext strict per-tier selection end-to-end through
+	// ssqueue.Shard:
+	//   - L1: Enterprise (500) / Pro (350) / unset Free (default 150) => 50/35/15%
+	//   - L2 inside Enterprise: Prod (400) vs unset Preview (100) => 4:1 (80/20%)
+	//   - L4 inside Prod (400): boosted L4 (200) vs unset sibling L4 (100) => 2:1 (66.7/33.3%)
+	tierShard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithReadyHubMaxEntriesPerL1(32),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tierShard.Close()) })
+	tierHub := tierShard.LocalBackend().ReadyHub()
+	require.Equal(t, 32, tierHub.MaxEntriesPerL1())
+
+	tierEnt := uuid.New()
+	tierPro := uuid.New()
+	tierFreeUnset := uuid.New()
+	tierProdEnv := uuid.New()
+	tierPrevEnvUnset := uuid.New()
+	tierProdApp := uuid.New()
+	tierFnBoost := uuid.New()
+	tierFnNormal := uuid.New()
+	tierFnPrev := uuid.New()
+	tierFnPro := uuid.New()
+	tierFnFree := uuid.New()
+
+	require.NoError(t, tierShard.SetEnterpriseAccountPriority(ctx, tierEnt, 1))
+	require.NoError(t, tierShard.SetProAccountPriority(ctx, tierPro, 1))
+	// Intentionally leave tierFreeUnset unset at L1 (defaults to 150) and
+	// tierPrevEnvUnset unset at L2 (defaults to 100).
+	require.NoError(t, tierShard.SetProductionEnvPriority(ctx, tierProdEnv, 1))
+	require.NoError(t, tierShard.SetScopePriority(ctx, ssqueue.FromStoreScopePriorityReq(stqueue.SetScopePriorityReq{
+		Level:    stqueue.ScopeLevelL4,
+		ScopeID:  tierFnBoost,
+		Priority: 200,
+		Version:  1,
+		Explicit: true,
+	})))
+
+	enqTier := func(acct, env, app, fn uuid.UUID, jobID string) {
+		runID := ulid.MustNew(ulid.Timestamp(clk.Now()), rand.Reader)
+		it := makeItem(acct, env, fn, runID, jobID, queue.KindStart)
+		it.Identifier.AppID = app
+		_, enqErr := tierShard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          jobID,
+			FunctionID:  fn,
+			WorkspaceID: env,
+			Data:        it,
+		}, clk.Now().Add(-10*time.Millisecond), queue.EnqueueOpts{})
+		require.NoError(t, enqErr)
+	}
+	enqTier(tierEnt, tierProdEnv, tierProdApp, tierFnBoost, "tier-ent-prod-boost")
+	enqTier(tierEnt, tierProdEnv, tierProdApp, tierFnNormal, "tier-ent-prod-normal")
+	enqTier(tierEnt, tierPrevEnvUnset, uuid.New(), tierFnPrev, "tier-ent-prev-unset")
+	enqTier(tierPro, uuid.New(), uuid.New(), tierFnPro, "tier-pro")
+	enqTier(tierFreeUnset, uuid.New(), uuid.New(), tierFnFree, "tier-free-unset")
+	require.NoError(t, tierHub.VerifyInvariants())
+
+	tierNowMS := clk.NowMS()
+	var entW, proW, freeW, prodW, prevW, boostW, normW, totTierW int
+	for range 20_000 {
+		seq := tierHub.SelectSeq()
+		p, _, _, _, ok := tierHub.SelectNext(tierNowMS, 0)
+		require.True(t, ok)
+		if seq%stqueue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		totTierW++
+		switch p.Scope.L1 {
+		case [16]byte(tierEnt):
+			entW++
+			switch p.Scope.L2 {
+			case [16]byte(tierProdEnv):
+				prodW++
+				switch p.Scope.L4 {
+				case [16]byte(tierFnBoost):
+					boostW++
+				case [16]byte(tierFnNormal):
+					normW++
+				}
+			case [16]byte(tierPrevEnvUnset):
+				prevW++
+			}
+		case [16]byte(tierPro):
+			proW++
+		case [16]byte(tierFreeUnset):
+			freeW++
+		}
+	}
+	require.InDelta(t, 0.50, float64(entW)/float64(totTierW), 0.025, "Enterprise L1 share should be ~50%%")
+	require.InDelta(t, 0.35, float64(proW)/float64(totTierW), 0.025, "Pro L1 share should be ~35%%")
+	require.InDelta(t, 0.15, float64(freeW)/float64(totTierW), 0.025, "unset Free L1 share should default to ~15%%")
+	require.InDelta(t, 0.80, float64(prodW)/float64(prodW+prevW), 0.03, "Prod (400) vs unset Preview (100) inside Enterprise should be 4:1 (80%%)")
+	require.InDelta(t, 2.0/3.0, float64(boostW)/float64(boostW+normW), 0.03, "L4 boost (200) vs unset sibling (100) inside Prod (400) should be 2:1 (66.7%%)")
 
 	// Put ptrLow earlier than ptrHigh so ptrLow is the global earliest-due.
 	nowMS := clk.NowMS()

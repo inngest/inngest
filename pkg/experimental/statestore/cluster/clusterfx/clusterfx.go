@@ -28,7 +28,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -218,7 +217,6 @@ type TuningConfig struct {
 	QueueReadyHubMaxEntries         int
 	QueueReadyHubMaxEntriesPerScope int
 	QueueReadyHubMaxEntriesPerL1    int
-	QueuePriorityProfile            stqueue.PriorityProfile
 	ClaimWorkLimit                  int
 
 	// Replication, WAL, catchup, lifecycle, and discovery tuning.
@@ -1248,7 +1246,6 @@ func (c Config) withDefaults() Config {
 	if c.Tuning.QueueReadyHubMaxEntriesPerL1 == 0 {
 		c.Tuning.QueueReadyHubMaxEntriesPerL1 = queueengine.DefaultReadyHubMaxEntriesPerL1
 	}
-	c.Tuning.QueuePriorityProfile = c.Tuning.QueuePriorityProfile.Normalized()
 	if c.Admission.WALMaxPendingBytes == 0 {
 		c.Admission.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
 	}
@@ -1389,11 +1386,6 @@ func New(cfg Config) (*Store, error) {
 
 // NodeID returns this node's configured identifier.
 func (s *Store) NodeID() string { return s.cfg.NodeID }
-
-// QueuePriorityProfile returns this node's normalized L1/L2 queue priority profile.
-func (s *Store) QueuePriorityProfile() stqueue.PriorityProfile {
-	return s.cfg.Tuning.QueuePriorityProfile
-}
 
 // BindAddr returns the actual bound cluster RPC listener address once started.
 func (s *Store) BindAddr() string {

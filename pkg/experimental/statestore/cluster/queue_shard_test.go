@@ -1691,6 +1691,10 @@ func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.
 		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
 	}, "initial primary ReadyHub resync")
 
+	ptrBound, scopeBound := qs.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound, "pointer priority resolver must be bound before Fence")
+	require.True(t, scopeBound, "scope priority resolver must be bound before Fence")
+
 	ptr := queueTestPtr(48, 1, 1)
 	gid := queueTestGroupID(48)
 	now := clk.NowMS()
@@ -1750,6 +1754,9 @@ func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.
 	require.False(t, qs.ReadyHub().HasDueWork(now+500, 0), "OnFenced must clear ReadyHub work")
 	require.False(t, qs.ReadyHub().IsResyncing(), "OnFenced must clear ReadyHub resyncing flag")
 	require.NotEqual(t, uint16(42), qs.ReadyHub().EffectivePriority(ptr), "OnFenced must clear ReadyHub priority resolver")
+	ptrBound, scopeBound = qs.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound, "OnFenced must clear pointer priority resolver")
+	require.False(t, scopeBound, "OnFenced must clear scope priority resolver")
 	require.Zero(t, qs.ClaimWorkReplay().Len(), "OnFenced must clear ClaimWorkReplayCache")
 	_, found := qs.ClaimWorkReplay().Lookup(nonce, now)
 	require.False(t, found)
@@ -1759,6 +1766,9 @@ func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.
 	queueWaitUntil(t, 5*time.Second, nil, func() bool {
 		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
 	}, "second primary ReadyHub resync")
+	ptrBound, scopeBound = qs.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound, "pointer priority resolver must be re-bound after promotion resync")
+	require.True(t, scopeBound, "scope priority resolver must be re-bound after promotion resync")
 	require.Greater(t, qs.ReadyHub().Len(), 0, "resync on promotion must repopulate ReadyHub")
 	qs.ClaimWorkReplay().Record(nonce, stqueue.ClaimWorkResp{
 		Items: []stqueue.ClaimedItem{{ItemID: []byte("b8-job-1")}},
@@ -1769,4 +1779,32 @@ func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.
 	require.NoError(t, err)
 	require.Zero(t, qs.ReadyHub().Len(), "QueueShard.Fence must clear ReadyHub")
 	require.Zero(t, qs.ClaimWorkReplay().Len(), "QueueShard.Fence must clear ClaimWorkReplayCache")
+	ptrBound, scopeBound = qs.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound, "QueueShard.Fence must clear pointer priority resolver")
+	require.False(t, scopeBound, "QueueShard.Fence must clear scope priority resolver")
+
+	// Re-bind via Unfence and verify Close() clears both priority resolvers.
+	qs.Unfence(4)
+	queueWaitUntil(t, 5*time.Second, nil, func() bool {
+		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+	}, "third primary ReadyHub resync")
+	ptrBound, scopeBound = qs.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound)
+	require.True(t, scopeBound)
+
+	require.NoError(t, qs.Close())
+	ptrBound, scopeBound = qs.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound, "Close must clear pointer priority resolver")
+	require.False(t, scopeBound, "Close must clear scope priority resolver")
+}
+
+func TestOpenQueueShardUnfencedBindsBothPriorityResolvers(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
+	qs, _, _ := openTestQueueShard(t, clk, 49, 9490, false, func(cfg *QueueShardConfig) {
+		cfg.StartFenced = false
+		cfg.CommitTracking = false
+	})
+	ptrBound, scopeBound := qs.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound, "unfenced OpenQueueShard must bind pointer priority resolver immediately")
+	require.True(t, scopeBound, "unfenced OpenQueueShard must bind scope priority resolver immediately")
 }

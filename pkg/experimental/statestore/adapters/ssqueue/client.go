@@ -55,17 +55,25 @@ func DefaultPriorityProfile() PriorityProfile {
 // bucket with the earliest due work so older work still gets a turn.
 //
 // the store keeps the weight outside PointerKey so queued items stay in the
-// same bucket.  weighted selection resolves each hierarchy tier strictly from
-// its own level and ancestors without downward leaf leakage:
-//   - L1 (accounts) compares accounts strictly by L1 -> DefaultPriorityWeight.
-//   - L2 (environments) compares envs within an account by L2 -> L1 -> DefaultPriorityWeight.
-//   - L3 (apps) compares apps within an env by L3 -> L2 -> L1 -> DefaultPriorityWeight.
-//   - L4 (functions) compares functions within an app by L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight.
-//   - L5 (key-queue buckets) compares buckets within a function by Pointer -> L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight.
+// same bucket.  weighted selection resolves each hierarchy tier strictly
+// level-locally (zero upward ancestor fallthrough and zero downward leaf
+// leakage):
+//   - L1 (accounts) compares accounts strictly by L1 -> PriorityAccountFree (150)
+//     for non-zero L1 so unset accounts automatically match Free tier share.
+//   - L2 (environments) compares envs within an account strictly by L2 ->
+//     DefaultPriorityWeight (100 = PriorityEnvPreview), so Production (400)
+//     beats both tagged and unset Preview envs 4:1 across all account tiers.
+//   - L3 (apps) compares apps within an env strictly by L3 -> DefaultPriorityWeight (100).
+//   - L4 (functions) compares functions within an app strictly by L4 ->
+//     DefaultPriorityWeight (100), so L4 boosts (e.g., 200 for 2:1) apply
+//     uniformly relative to 100 in both Production and Preview environments.
+//   - L5 (key-queue buckets) compares buckets within a function by Pointer ->
+//     L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight (100).
 //
 // this guarantees that function or bucket overrides never escalate a free
-// account's L1 share over paying accounts, and low-priority preview envs or
-// backfill functions never drag a paying account's L1 weight down.
+// account's L1 share over paying accounts, high L1/L2 weights never invert or
+// dilute lower-tier comparisons, and low-priority preview envs or backfill
+// functions never drag a paying account's L1 weight down.
 //
 // for multi-tenant setups, use [SetAccountPriorityReq] at L1 (with
 // PriorityAccountFree / PriorityAccountPro / PriorityAccountEnterprise, or
@@ -137,6 +145,25 @@ func (r SetScopePriorityReq) toStoreReq() (stqueue.SetScopePriorityReq, error) {
 	return req, nil
 }
 
+// FromStoreScopePriorityReq converts a low-level stqueue.SetScopePriorityReq
+// (such as one constructed by PriorityProfile.FreeAccountPriorityReq or
+// PriorityProfile.ProductionEnvPriorityReq) into an ssqueue.SetScopePriorityReq
+// suitable for Shard.SetScopePriority.
+func FromStoreScopePriorityReq(req stqueue.SetScopePriorityReq) SetScopePriorityReq {
+	out := SetScopePriorityReq{
+		Level:    ScopePriorityLevel(req.Level),
+		ScopeID:  req.ScopeID,
+		Priority: req.Priority,
+		Version:  req.Version,
+		Explicit: req.Explicit,
+	}
+	if req.Level == stqueue.ScopeLevelPointer {
+		ptr := req.Pointer
+		out.Pointer = &ptr
+	}
+	return out
+}
+
 // SetAccountPriorityReq returns an explicit L1 (account/tenant) priority
 // request for billing-tier dispatch scheduling (e.g., PriorityAccountFree,
 // PriorityAccountPro, PriorityAccountEnterprise).
@@ -166,7 +193,8 @@ func SetProductionEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorit
 
 // SetPreviewEnvPriorityReq returns an explicit L2 (environment) priority
 // request assigning PriorityEnvPreview (100) for non-production (preview or
-// branch) environments.
+// branch) environments.  unset L2 environments also default to 100 during
+// strict level-local selection.
 func SetPreviewEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorityReq {
 	return SetScopePriorityReq{
 		Level:    ScopePriorityL2,

@@ -2600,26 +2600,40 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 		t.Fatalf("VerifyInvariants after Tenant B L3=200 change (>16): %v", err)
 	}
 
-	// Verify exact weights in Tenant B: L3=200 groups have prio 10, L3=201 groups inherit L2=25.
+	// Verify exact strict level-local weights in Tenant B:
+	// - Unset L4 groups remain at DefaultScopePriority (100) without inheriting L2/L3.
+	// - L3=200 has unit weight 10 (treeWeight = 10 * l3Cap(4) = 40), while unset L3=201 has unit weight 100 (treeWeight = 400).
+	// - L2=20 has unit weight 25 (treeWeight = 25 * l2Cap(1) = 25).
+	// - Leaf EffectivePriority still resolves hierarchically (L3=10 / L2=25).
 	hub.mu.Lock()
 	g200 := hub.rawL4Groups[scopeID(1001)].solo
 	g201 := hub.rawL4Groups[scopeID(1061)].solo
-	if g200.treeWeight != 10 {
-		w := g200.treeWeight
+	l3B200 := g200.parent
+	l3B201 := g201.parent
+	l2B20 := l3B200.parent
+	if g200.treeWeight != uint64(queue.DefaultScopePriority) || g201.treeWeight != uint64(queue.DefaultScopePriority) {
+		w200, w201 := g200.treeWeight, g201.treeWeight
 		hub.mu.Unlock()
-		t.Fatalf("L3=200 solo group treeWeight = %d, want 10", w)
+		t.Fatalf("unset L4 solo group treeWeights = (%d, %d), want (%d, %d)", w200, w201, queue.DefaultScopePriority, queue.DefaultScopePriority)
 	}
-	if g201.treeWeight != 25 {
-		w := g201.treeWeight
+	if l3B200.treeWeight != 40 || l3B201.treeWeight != 400 || l2B20.treeWeight != 25 {
+		wL3_200, wL3_201, wL2_20 := l3B200.treeWeight, l3B201.treeWeight, l2B20.treeWeight
 		hub.mu.Unlock()
-		t.Fatalf("L3=201 solo group treeWeight = %d, want 25", w)
+		t.Fatalf("Tenant B strict tier weights = (l3_200=%d, l3_201=%d, l2_20=%d), want (40, 400, 25)", wL3_200, wL3_201, wL2_20)
 	}
 	hub.mu.Unlock()
+	if got := hub.EffectivePriority(makePtr(2, 20, 200, 1001, 1)); got != 10 {
+		t.Fatalf("EffectivePriority(L3=200 leaf) = %d, want 10", got)
+	}
+	if got := hub.EffectivePriority(makePtr(2, 20, 201, 1061, 1)); got != 25 {
+		t.Fatalf("EffectivePriority(L3=201 leaf) = %d, want 25", got)
+	}
 
-	// 3. Boost Tenant A L3=100 (<= 16 groups) to 5000. Under strict per-tier
-	// priority resolution, L3/L4 overrides update the L3/L4 subtree weights
-	// WITHOUT escalating Tenant A's L1 weight (250) and Tenant B's L2=25/L3=10
-	// overrides do NOT drag Tenant B's L1 weight below 40.
+	// 3. Boost Tenant A L3=100 (<= 16 groups) to 5000. Under strict level-local
+	// priority resolution, L3=100's tier weight updates to 5000*l3Cap(4)=20000
+	// WITHOUT distorting unset L4 weights (100) or escalating Tenant A's L1
+	// weight (250), and Tenant B's L2=25/L3=10 overrides do NOT drag Tenant B's
+	// L1 weight below 40.
 	sc.ApplySetPriority(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{}, 5000, 5, true)
 	hub.OnScopePriorityChanged(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{})
 	if err := hub.VerifyInvariants(); err != nil {
@@ -2628,12 +2642,14 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 
 	hub.mu.Lock()
 	gA1 := hub.rawL4Groups[scopeID(1)].solo
+	l3A100 := gA1.parent
 	l1A := hub.l1Groups[l1GroupKey{id: scopeID(1)}]
 	l1B := hub.l1Groups[l1GroupKey{id: scopeID(2)}]
-	if gA1.treeWeight != 5000 || l1A.treeWeight != 250 || l1B.treeWeight != 40 {
-		wA1, wL1A, wL1B := gA1.treeWeight, l1A.treeWeight, l1B.treeWeight
+	if gA1.treeWeight != uint64(queue.DefaultScopePriority) || l3A100.treeWeight != 20_000 || l1A.treeWeight != 250 || l1B.treeWeight != 40 {
+		wA1, wL3A, wL1A, wL1B := gA1.treeWeight, l3A100.treeWeight, l1A.treeWeight, l1B.treeWeight
 		hub.mu.Unlock()
-		t.Fatalf("unexpected strict per-tier weights: gA1=%d (want 5000), l1A=%d (want 250), l1B=%d (want 40)", wA1, wL1A, wL1B)
+		t.Fatalf("unexpected strict per-tier weights: gA1=%d (want %d), l3A100=%d (want 20000), l1A=%d (want 250), l1B=%d (want 40)",
+			wA1, queue.DefaultScopePriority, wL3A, wL1A, wL1B)
 	}
 	hub.mu.Unlock()
 
@@ -3029,6 +3045,317 @@ func TestProbeOverflowIntoHub_DRAMPerL1Quota(t *testing.T) {
 	}
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}
+
+func TestReadyHub_StrictLevelLocalNoPriorityInversion(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	makePtr := func(l1, l2, l3, l4 uint32, bucket uint64) queue.PointerKey {
+		var s1, s2, s3, s4 [16]byte
+		binary.BigEndian.PutUint32(s1[12:], l1)
+		binary.BigEndian.PutUint32(s2[12:], l2)
+		binary.BigEndian.PutUint32(s3[12:], l3)
+		binary.BigEndian.PutUint32(s4[12:], l4)
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
+			BucketID: bucket,
+		}
+	}
+
+	// (1) Enterprise (L1=500) + Prod (L2=400) + unset Preview env ->
+	// Prod must beat unset Preview 4:1 (80%/20%), NOT invert to 400/(400+500)=44.4%.
+	t.Run("EnterpriseProdBeatsUnsetPreview4To1", func(t *testing.T) {
+		sc := newScopeControl()
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+		hub.SetPriorityResolvers(sc.ResolvePriority, sc.ResolveScopePriority)
+
+		prodPtr := makePtr(1, 11, 101, 1001, 1)
+		unsetPreviewPtr := makePtr(1, 12, 102, 1002, 1)
+
+		sc.ApplySetPriority(queue.ScopeLevelL1, prodPtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL2, prodPtr.Scope.L2, queue.PointerKey{}, queue.PriorityEnvProduction, 1, true)
+		// unsetPreviewPtr.Scope.L2 is intentionally unset.
+
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: prodPtr, MinAtMS: nowMS - 10, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: unsetPreviewPtr, MinAtMS: nowMS - 10, Count: 1})
+
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+		_, k2Prod, _, _ := scopePathKeys(prodPtr.Scope)
+		_, k2Prev, _, _ := scopePathKeys(unsetPreviewPtr.Scope)
+		hub.mu.Lock()
+		wProd := hub.l2Groups[k2Prod].treeWeight
+		wPrev := hub.l2Groups[k2Prev].treeWeight
+		hub.mu.Unlock()
+		if wProd != uint64(queue.PriorityEnvProduction) || wPrev != uint64(queue.DefaultScopePriority) {
+			t.Fatalf("L2 weights = (prod=%d, unsetPreview=%d), want (%d, %d)",
+				wProd, wPrev, queue.PriorityEnvProduction, queue.DefaultScopePriority)
+		}
+
+		prodW, prevW := 0, 0
+		for range 12_000 {
+			seq := hub.SelectSeq()
+			p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatal("SelectNext returned ok=false")
+			}
+			if seq%queue.EarliestDuePickInterval == 0 {
+				continue
+			}
+			if p == prodPtr {
+				prodW++
+			} else if p == unsetPreviewPtr {
+				prevW++
+			}
+		}
+		gotProd := float64(prodW) / float64(prodW+prevW)
+		if math.Abs(gotProd-0.80) > 0.025 {
+			t.Fatalf("Enterprise Prod vs unset Preview weighted share = %.4f (prod=%d prev=%d), want ~0.80 (4:1, not inverted to 0.44)",
+				gotProd, prodW, prevW)
+		}
+	})
+
+	// (2) Inside Prod (L2=400), L4 boost (200) must beat unset sibling L4 (100)
+	// 2:1 (66.7%/33.3%), NOT get demoted to 200/(200+400)=33.3%.
+	t.Run("L4BoostInsideProdBeatsUnsetSibling2To1", func(t *testing.T) {
+		sc := newScopeControl()
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+		hub.SetPriorityResolvers(sc.ResolvePriority, sc.ResolveScopePriority)
+
+		boostPtr := makePtr(1, 11, 101, 1001, 1)
+		unsetSiblingPtr := makePtr(1, 11, 101, 1002, 1)
+
+		sc.ApplySetPriority(queue.ScopeLevelL1, boostPtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL2, boostPtr.Scope.L2, queue.PointerKey{}, queue.PriorityEnvProduction, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL4, boostPtr.Scope.L4, queue.PointerKey{}, 200, 1, true)
+		// unsetSiblingPtr.Scope.L4 is intentionally unset.
+
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: boostPtr, MinAtMS: nowMS - 10, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: unsetSiblingPtr, MinAtMS: nowMS - 10, Count: 1})
+
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+		_, _, _, k4Boost := scopePathKeys(boostPtr.Scope)
+		_, _, _, k4Sibling := scopePathKeys(unsetSiblingPtr.Scope)
+		hub.mu.Lock()
+		wBoost := hub.l4Groups[k4Boost].treeWeight
+		wSibling := hub.l4Groups[k4Sibling].treeWeight
+		hub.mu.Unlock()
+		if wBoost != 200 || wSibling != uint64(queue.DefaultScopePriority) {
+			t.Fatalf("L4 weights = (boost=%d, unsetSibling=%d), want (200, %d)",
+				wBoost, wSibling, queue.DefaultScopePriority)
+		}
+
+		boostW, siblingW := 0, 0
+		for range 12_000 {
+			seq := hub.SelectSeq()
+			p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatal("SelectNext returned ok=false")
+			}
+			if seq%queue.EarliestDuePickInterval == 0 {
+				continue
+			}
+			if p == boostPtr {
+				boostW++
+			} else if p == unsetSiblingPtr {
+				siblingW++
+			}
+		}
+		gotBoost := float64(boostW) / float64(boostW+siblingW)
+		if math.Abs(gotBoost-(2.0/3.0)) > 0.025 {
+			t.Fatalf("L4 boost (200) vs unset sibling inside Prod (400) share = %.4f (boost=%d sibling=%d), want ~0.6667 (2:1, not demoted to 0.3333)",
+				gotBoost, boostW, siblingW)
+		}
+	})
+}
+
+func TestReadyHub_SetAllLimitsPreservesSmallTenants(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 21, 5, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	makePtr := func(l1, l4 uint32, bucket uint64) queue.PointerKey {
+		var s1, s2, s3, s4 [16]byte
+		binary.BigEndian.PutUint32(s1[12:], l1)
+		s2[15] = 1
+		s3[15] = 1
+		binary.BigEndian.PutUint32(s4[12:], l4)
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
+			BucketID: bucket,
+		}
+	}
+
+	// Start unbounded and populate a Whale tenant (20 older entries across 20 distinct L4s)
+	// alongside a Small tenant (4 newer entries across 4 distinct L4s).
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	whaleL1 := makePtr(1, 1, 1).Scope.L1
+	smallL1 := makePtr(2, 1, 1).Scope.L1
+
+	for fn := uint32(1); fn <= 20; fn++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:    queue.ReadyEventReady,
+			Pointer: makePtr(1, fn, 1),
+			MinAtMS: nowMS - 1_000 + int64(fn), // older than Small
+			Count:   1,
+		})
+	}
+	smallPtrs := make([]queue.PointerKey, 0, 4)
+	for fn := uint32(1); fn <= 4; fn++ {
+		p := makePtr(2, 100+fn, 1)
+		smallPtrs = append(smallPtrs, p)
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:    queue.ReadyEventReady,
+			Pointer: p,
+			MinAtMS: nowMS - 10 + int64(fn), // newer than Whale
+			Count:   1,
+		})
+	}
+	if hub.Len() != 24 {
+		t.Fatalf("initial Len = %d, want 24", hub.Len())
+	}
+
+	// Atomically tighten to maxEntries=10, maxPerScope=4, maxPerL1=6.
+	// Trimming L4 -> L1 -> Global must trim Whale from 20 -> 6 BEFORE global cap runs,
+	// leaving total=10 and preserving 100% of Small's 4 newer entries.
+	hub.SetAllLimits(10, 4, 6)
+
+	if hub.MaxEntries() != 10 || hub.MaxEntriesPerScope() != 4 || hub.MaxEntriesPerL1() != 6 {
+		t.Fatalf("limits = (%d, %d, %d), want (10, 4, 6)",
+			hub.MaxEntries(), hub.MaxEntriesPerScope(), hub.MaxEntriesPerL1())
+	}
+	if hub.Len() != 10 {
+		t.Fatalf("Len after SetAllLimits = %d, want 10", hub.Len())
+	}
+	hub.mu.Lock()
+	whaleCount := hub.l1TotalCount[l1GroupKey{id: whaleL1}]
+	smallCount := hub.l1TotalCount[l1GroupKey{id: smallL1}]
+	for _, p := range smallPtrs {
+		if _, ok := hub.ready[p]; !ok {
+			hub.mu.Unlock()
+			t.Fatalf("Small tenant pointer %+v was evicted by SetAllLimits; whale should have been trimmed first", p)
+		}
+	}
+	hub.mu.Unlock()
+	if whaleCount != 6 || smallCount != 4 {
+		t.Fatalf("post-SetAllLimits counts = (whale=%d, small=%d), want (6, 4)", whaleCount, smallCount)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after SetAllLimits: %v", err)
+	}
+}
+
+func TestReadyHub_ZeroBucketIDPointerNoScopeLeakage(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 21, 10, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	sc := newScopeControl()
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+	// Bind ONLY the leaf pointer resolver (no ScopePriorityResolver) to exercise
+	// ReadyHub.scopeWeightLocked's sentinel fallback path.
+	hub.SetPriorityResolver(sc.ResolvePriority)
+	ptrBound, scopeBound := hub.HasPriorityResolvers()
+	if !ptrBound || scopeBound {
+		t.Fatalf("HasPriorityResolvers = (%v, %v), want (true, false)", ptrBound, scopeBound)
+	}
+
+	var l4A, l4B [16]byte
+	l4A[15] = 1
+	l4B[15] = 2
+
+	// Synthetic L1 (L1=L2=L3=zero) with BucketID=0, BucketVer=0, KeyHash=0.
+	pZero := queue.PointerKey{Scope: queue.ScopePath{L4: l4A}, BucketID: 0}
+	pOther := queue.PointerKey{Scope: queue.ScopePath{L4: l4A}, BucketID: 1}
+	pSibling := queue.PointerKey{Scope: queue.ScopePath{L4: l4B}, BucketID: 0}
+
+	// Make pZero the earliestEntry() of l4A so any scopeWeightLocked collision
+	// would leak directly into l4A and its synthetic L1 root.
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pZero, MinAtMS: nowMS - 20, Count: 1})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pOther, MinAtMS: nowMS - 10, Count: 1})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pSibling, MinAtMS: nowMS - 10, Count: 1})
+
+	// Set a ScopeLevelPointer override of 500 on pZero (BucketID=0).
+	sc.ApplySetPriority(queue.ScopeLevelPointer, [16]byte{}, pZero, 500, 1, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelPointer, [16]byte{}, pZero)
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after zero-BucketID pointer override: %v", err)
+	}
+
+	k1A, _, _, k4A := scopePathKeys(pZero.Scope)
+	k1B, _, _, _ := scopePathKeys(pSibling.Scope)
+	hub.mu.Lock()
+	wL4A := hub.l4Groups[k4A].treeWeight
+	wL1A := hub.l1Groups[k1A].treeWeight
+	wL1B := hub.l1Groups[k1B].treeWeight
+	leafZeroW := hub.entryWeightLocked(hub.ready[pZero])
+	leafOtherW := hub.entryWeightLocked(hub.ready[pOther])
+	hub.mu.Unlock()
+
+	if leafZeroW != 500 || leafOtherW != queue.DefaultScopePriority {
+		t.Fatalf("leaf weights = (pZero=%d, pOther=%d), want (500, %d)",
+			leafZeroW, leafOtherW, queue.DefaultScopePriority)
+	}
+	// Zero leakage: l4A unit weight must stay 100 (treeWeight = 100 * 2 = 200),
+	// and synthetic l1A must stay 100 (NOT 500).
+	wantL4W := uint64(queue.DefaultScopePriority) * 2
+	if wL4A != wantL4W {
+		t.Fatalf("l4A.treeWeight = %d, want %d (zero-BucketID pointer override leaked to L4)", wL4A, wantL4W)
+	}
+	if wL1A != uint64(queue.DefaultScopePriority) || wL1B != uint64(queue.DefaultScopePriority) {
+		t.Fatalf("synthetic L1 weights = (l1A=%d, l1B=%d), want (%d, %d) (zero-BucketID pointer override leaked to synthetic L1)",
+			wL1A, wL1B, queue.DefaultScopePriority, queue.DefaultScopePriority)
+	}
+
+	// Verify selection ratios: 50/50 across synthetic L1s (l4A vs l4B), and
+	// 500:100 (83.3%/16.7%) between pZero and pOther inside l4A.
+	aZeroW, aOtherW, bW := 0, 0, 0
+	for range 12_000 {
+		seq := hub.SelectSeq()
+		p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+		if seq%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		switch p {
+		case pZero:
+			aZeroW++
+		case pOther:
+			aOtherW++
+		case pSibling:
+			bW++
+		}
+	}
+	aTotal := aZeroW + aOtherW
+	gotL1A := float64(aTotal) / float64(aTotal+bW)
+	if math.Abs(gotL1A-0.50) > 0.025 {
+		t.Fatalf("synthetic L1 share for l4A = %.4f (a=%d b=%d), want ~0.50 (no pointer->L1 leakage)", gotL1A, aTotal, bW)
+	}
+	gotZeroInA := float64(aZeroW) / float64(aTotal)
+	wantZeroInA := 500.0 / 600.0
+	if math.Abs(gotZeroInA-wantZeroInA) > 0.025 {
+		t.Fatalf("intra-L4 share for pZero = %.4f (zero=%d other=%d), want ~%.4f", gotZeroInA, aZeroW, aOtherW, wantZeroInA)
+	}
+
+	// Clear the pointer override and verify invariants stay clean.
+	sc.ApplySetPriority(queue.ScopeLevelPointer, [16]byte{}, pZero, 0, 2, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelPointer, [16]byte{}, pZero)
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after clearing zero-BucketID pointer override: %v", err)
 	}
 }
 

@@ -2955,9 +2955,18 @@ func (t *Table) scanColdOverflowPass(
 		discovered       []queue.ReadyEvent
 		deferredEvents   []queue.ReadyEvent
 		eligiblePerScope map[[16]byte]int
+		eligiblePerL1    map[l1GroupKey]int
+		skippedForQuota  bool
 	)
 	if perScopeQuota > 0 {
 		eligiblePerScope = make(map[[16]byte]int)
+	}
+	perL1Quota := hub.MaxEntriesPerL1()
+	if rotateAdmit && perL1Quota > 4 {
+		perL1Quota = 4
+	}
+	if perL1Quota > 0 {
+		eligiblePerL1 = make(map[l1GroupKey]int)
 	}
 
 	remainingKeys := totalKeyBudget
@@ -3056,10 +3065,22 @@ func (t *Table) scanColdOverflowPass(
 			}
 			l4 := cand.Pointer.Scope.L4
 			if perScopeQuota > 0 && eligiblePerScope[l4] >= perScopeQuota {
+				skippedForQuota = true
 				continue
+			}
+			var k1 l1GroupKey
+			if perL1Quota > 0 {
+				k1 = effectiveL1Key(cand.Pointer.Scope)
+				if eligiblePerL1[k1] >= perL1Quota {
+					skippedForQuota = true
+					continue
+				}
 			}
 			if perScopeQuota > 0 {
 				eligiblePerScope[l4]++
+			}
+			if perL1Quota > 0 {
+				eligiblePerL1[k1]++
 			}
 			discovered = append(discovered, queue.ReadyEvent{
 				Kind:     queue.ReadyEventReady,
@@ -3073,7 +3094,7 @@ func (t *Table) scanColdOverflowPass(
 		}
 
 		if res.Exhausted || !res.HasNextCursor {
-			out.exhausted = true
+			out.exhausted = !skippedForQuota
 			curCursor = coldProbeCursor{}
 			break
 		}
@@ -3082,6 +3103,7 @@ func (t *Table) scanColdOverflowPass(
 		if perScopeQuota > 0 && curCursor.hasPtrCursor && eligiblePerScope[curCursor.afterScopeL4] >= perScopeQuota {
 			// Advance past the remainder of this scope once perScopeQuota
 			// eligible pointers have been accepted from it.
+			skippedForQuota = true
 			curCursor.hasPtrCursor = false
 			curCursor.afterPtrMinAtMS = 0
 			curCursor.afterPointerHash = coldqueue.PointerHash{}
@@ -3241,6 +3263,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		stripesCompleted := 0
 		wrappingTail := startOff > 0
 		dramSkippedAny := false
+		dramSkippedForQuota := false
 		finishedAllStripes := false
 		var dramDue []queue.ReadyEvent
 		var dramDeferred []queue.ReadyEvent
@@ -3315,6 +3338,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 					l4 := ptr.Scope.L4
 					if dramScopeCount[l4] >= perScopeQuota {
 						dramSkippedAny = true
+						dramSkippedForQuota = true
 						continue
 					}
 				}
@@ -3322,6 +3346,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 					k1 := effectiveL1Key(ptr.Scope)
 					if dramL1Count[k1] >= perL1Quota {
 						dramSkippedAny = true
+						dramSkippedForQuota = true
 						continue
 					}
 					dramL1Count[k1]++
@@ -3367,7 +3392,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 				break
 			}
 		}
-		dramComplete = finishedAllStripes
+		dramComplete = finishedAllStripes && !dramSkippedForQuota
 		if !finishedAllStripes {
 			dramSkippedAny = true
 			if len(dramDue) == 0 && examined >= maxDRAMExamined {
@@ -3401,6 +3426,9 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 			if hub.ScopePauseGen() == dramPassPauseGen && hub.SyncGen() == startSyncGen {
 				out.FoundDue += len(dramDue)
 				out.Seeded += seeded
+				if !finishedAllStripes && seeded == 0 {
+					dramNeedsRetry = true
+				}
 			} else {
 				dramNeedsRetry = true
 			}
@@ -3496,9 +3524,9 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		}
 		nextColdCur = pass1.nextCursor
 		coldExhausted = pass1.exhausted && !startedMidway
-		if pass1.hitBudget && pass1.foundDue == 0 {
+		if (pass1.hitBudget || (!pass1.exhausted && pass1.nextCursor.hasCursor)) && pass1.seeded == 0 {
 			coldNeedsRetry = true
-		} else if startedMidway && pass1.exhausted && pass1.foundDue == 0 {
+		} else if startedMidway && !pass1.nextCursor.hasCursor && pass1.seeded == 0 {
 			remKeys := totalKeyBudget - pass1.keysConsumed
 			if remKeys <= 0 {
 				nextColdCur = coldProbeCursor{}
@@ -3522,10 +3550,12 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 				}
 				nextColdCur = pass2.nextCursor
 				coldExhausted = pass2.exhausted
-				if pass2.hitBudget && pass2.foundDue == 0 {
+				if (pass2.hitBudget || !pass2.exhausted) && pass2.seeded == 0 {
 					coldNeedsRetry = true
 				}
 			}
+		} else if !pass1.exhausted && pass1.seeded == 0 {
+			coldNeedsRetry = true
 		}
 	}
 
@@ -3559,12 +3589,12 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		}
 		// Persist any DRAM cursor progress without clobbering coldCursor.
 		hub.commitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, coldCur, false, false, startEvictGen, true, startSyncGen, true, startCursorGen)
-		out.NeedsRetry = out.FoundDue == 0
+		out.NeedsRetry = out.Seeded == 0
 		return out, coldReadErr
 	}
 
 	hub.commitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, nextColdCur, coldScanned, coldExhausted, startEvictGen, true, startSyncGen, true, startCursorGen)
-	out.NeedsRetry = out.FoundDue == 0 && (dramNeedsRetry || coldNeedsRetry)
+	out.NeedsRetry = out.Seeded == 0 && (dramNeedsRetry || coldNeedsRetry)
 	out.Complete = dramComplete && !dramNeedsRetry && (!coldScanned || coldExhausted)
 	return out, nil
 }
@@ -3885,30 +3915,28 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 	if !t.closed.Load() {
 		nowMS := t.EffectiveNowMS(t.clock.NowMS())
 		if maxEntries > 0 {
+			perL1Quota := hub.MaxEntriesPerL1()
 			maxResidentExamined := max(maxEntries*4, 1024)
 			perStripeCap := max(maxResidentExamined/len(t.stripes), 4)
 			var (
 				events             []queue.ReadyEvent
 				dramEventIdx       = make(map[queue.PointerKey]int, min(maxResidentExamined, 256))
+				dramL1Count        map[l1GroupKey]int
 				examined           int
 				dramOverflowed     bool
 				hasFirstUnfinished bool
 				dramCursor         dramProbeCursor
 				nextConfirmWake    int64
 			)
+			if perL1Quota > 0 {
+				dramL1Count = make(map[l1GroupKey]int)
+			}
 			for sIdx := range t.stripes {
 				st := &t.stripes[sIdx]
 				st.mu.Lock()
 				limit := min(len(st.readyList), perStripeCap)
 				if remain := maxResidentExamined - examined; limit > remain {
 					limit = remain
-				}
-				if limit < len(st.readyList) {
-					dramOverflowed = true
-					if !hasFirstUnfinished {
-						hasFirstUnfinished = true
-						dramCursor = dramProbeCursor{stripe: sIdx, offset: limit}
-					}
 				}
 				for off := 0; off < limit; off++ {
 					ptr := st.readyList[off]
@@ -3929,6 +3957,18 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 							nextConfirmWake = leaseUntil
 						}
 					}
+					if perL1Quota > 0 {
+						k1 := effectiveL1Key(ptr.Scope)
+						if dramL1Count[k1] >= perL1Quota {
+							dramOverflowed = true
+							if !hasFirstUnfinished {
+								hasFirstUnfinished = true
+								dramCursor = dramProbeCursor{stripe: sIdx, offset: off}
+							}
+							continue
+						}
+						dramL1Count[k1]++
+					}
 					dramEventIdx[ptr] = len(events)
 					events = append(events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
@@ -3941,6 +3981,13 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 						ProvisionalLeaseUntilMS: leaseUntil,
 						EventSeq:                ps.readyEventSeq,
 					})
+				}
+				if limit < len(st.readyList) {
+					dramOverflowed = true
+					if !hasFirstUnfinished {
+						hasFirstUnfinished = true
+						dramCursor = dramProbeCursor{stripe: sIdx, offset: limit}
+					}
 				}
 				st.mu.Unlock()
 			}
@@ -4013,6 +4060,14 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					if awaiting && (nextConfirmWake == 0 || leaseUntil < nextConfirmWake) {
 						nextConfirmWake = leaseUntil
 					}
+					if perL1Quota > 0 {
+						k1 := effectiveL1Key(cand.Pointer.Scope)
+						if dramL1Count[k1] >= perL1Quota {
+							coldOverflowed = true
+							continue
+						}
+						dramL1Count[k1]++
+					}
 					events = append(events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 cand.Pointer,
@@ -4027,6 +4082,14 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					continue
 				}
 
+				if perL1Quota > 0 {
+					k1 := effectiveL1Key(cand.Pointer.Scope)
+					if dramL1Count[k1] >= perL1Quota {
+						coldOverflowed = true
+						continue
+					}
+					dramL1Count[k1]++
+				}
 				events = append(events, queue.ReadyEvent{
 					Kind:     queue.ReadyEventReady,
 					Pointer:  cand.Pointer,
@@ -4037,9 +4100,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 				})
 			}
 
-			hub.SyncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, coldNextWakeMS, nextConfirmWake)
-			hub.SetPriorityResolver(t.ResolvePriority)
-			hub.SetScopePriorityResolver(t.ResolveScopePriority)
+			hub.SyncReadyBoundedWithResolvers(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, coldNextWakeMS, nextConfirmWake, t.ResolvePriority, t.ResolveScopePriority)
 		} else {
 			var events []queue.ReadyEvent
 			if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
@@ -4078,9 +4139,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 				out, hotIdx := t.collectDRAMReadyAndDeltas()
 				events = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
 			}
-			hub.SyncReady(events)
-			hub.SetPriorityResolver(t.ResolvePriority)
-			hub.SetScopePriorityResolver(t.ResolveScopePriority)
+			hub.SyncReadyBoundedWithResolvers(events, false, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0, t.ResolvePriority, t.ResolveScopePriority)
 		}
 	}
 	t.cmu.Unlock()

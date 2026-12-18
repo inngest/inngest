@@ -87,7 +87,11 @@ retry:
 		if level == 0 {
 			level = queue.ScopeLevelL4
 		}
-		if !isValidPriorityLevel(level) {
+		// Enqueue only routes to a single shard (hashed by L4), so piggybacked
+		// hints may only target shard-local levels (L4 or Pointer). Shard-global
+		// L1..L3 tiers must use SetScopePriority fanout to avoid cross-shard drift
+		// and prevent enqueue hints from overwriting explicit billing tiers.
+		if level != queue.ScopeLevelL4 && level != queue.ScopeLevelPointer {
 			return queue.EnqueueResp{}, queue.ErrInvalidArg
 		}
 		sid := scopeIDForLevel(req.Pointer, level)
@@ -1498,7 +1502,8 @@ func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scope
 			if level == 0 {
 				level = queue.ScopeLevelL4
 			}
-			if !isValidPriorityLevel(level) {
+			// Enqueue/CommitLease hints are restricted to shard-local levels (L4/Pointer).
+			if level != queue.ScopeLevelL4 && level != queue.ScopeLevelPointer {
 				return nil, queue.ErrInvalidArg
 			}
 			sid := scopeIDForLevel(req.Next[i].Pointer, level)

@@ -210,6 +210,16 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		return nil, mapQueueError(err)
 	}
 	qs.shard = sh
+	if !cfg.StartFenced && hub != nil {
+		if syncErr := sh.WithTable(func(tbl *queueengine.Table) error {
+			return tbl.SyncReadyHubErr(hub)
+		}); syncErr != nil {
+			_ = sh.Close()
+			cancel()
+			hub.Close()
+			return nil, mapQueueError(syncErr)
+		}
+	}
 	return qs, nil
 }
 
@@ -272,7 +282,7 @@ func (s *QueueShard) clearReadyAndReplay(wakeHub bool) {
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
 		s.hub.SyncReady(nil)
-		s.hub.SetPriorityResolver(nil)
+		s.hub.ClearPriorityResolvers()
 		if wakeHub {
 			s.hub.WakeAll()
 		}
@@ -350,7 +360,7 @@ func (s *QueueShard) OnClosed() {
 	s.resyncClosed = true
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
-		s.hub.SetPriorityResolver(nil)
+		s.hub.ClearPriorityResolvers()
 	}
 	s.signalResyncWakeLocked()
 	s.resyncMu.Unlock()
@@ -451,7 +461,7 @@ func (s *QueueShard) runReadyHubResync(gen uint64) {
 				if s.resyncGen.Load() == gen && !s.resyncClosed && !s.shard.IsFenced() {
 					s.hub.SetResyncing(false)
 				} else if s.resyncClosed || s.shard.IsFenced() {
-					s.hub.SetPriorityResolver(nil)
+					s.hub.ClearPriorityResolvers()
 					s.hub.SetResyncing(false)
 				}
 			}
@@ -996,7 +1006,7 @@ func (s *QueueShard) Close() error {
 	s.OnClosed()
 	s.resyncWG.Wait()
 	if s.hub != nil {
-		s.hub.SetPriorityResolver(nil)
+		s.hub.ClearPriorityResolvers()
 	}
 
 	return mapQueueError(s.shard.Close())

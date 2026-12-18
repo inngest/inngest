@@ -48,6 +48,7 @@ type LocalOptions struct {
 	ReadySelectorScopeCap            int
 	ReadyHubMaxEntries               int
 	ReadyHubMaxEntriesPerScope       int
+	ReadyHubMaxEntriesPerL1          int
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
 	MaintenanceInterval              time.Duration
@@ -77,12 +78,14 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 		ScopeCap:                 o.ReadySelectorScopeCap,
 		MaxEntries:               o.ReadyHubMaxEntries,
 		MaxEntriesPerScope:       o.ReadyHubMaxEntriesPerScope,
+		MaxEntriesPerL1:          o.ReadyHubMaxEntriesPerL1,
 		OverflowProbeInterval:    o.ReadyHubOverflowProbeInterval,
 		RotationDispatchInterval: o.ReadyHubRotationDispatchInterval,
 	})
 	opened := false
 	defer func() {
 		if !opened {
+			hub.ClearPriorityResolvers()
 			hub.Close()
 		}
 	}()
@@ -329,6 +332,11 @@ func (b *LocalBackend) FlushAndCheckpoint(ctx context.Context) (uint64, error) {
 // ReadyHub exposes the underlying *queueengine.ReadyHub for white-box diagnostics and tests.
 func (b *LocalBackend) ReadyHub() *queueengine.ReadyHub {
 	return b.hub
+}
+
+// ShardID identifies the local queue even when it has no WAL shard.
+func (b *LocalBackend) ShardID() uint32 {
+	return b.opts.ShardID
 }
 
 // Table exposes the underlying *queueengine.Table.
@@ -681,6 +689,7 @@ func (b *LocalBackend) Close() error {
 	b.stopOnce.Do(func() {
 		close(b.stopCh)
 	})
+	b.hub.ClearPriorityResolvers()
 	b.hub.Close()
 	b.wg.Wait()
 

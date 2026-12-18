@@ -166,9 +166,10 @@ type options struct {
 	ackBatchWindow         time.Duration
 	nodeProcessConcurrency int
 	migrationLockCacheTTL  time.Duration
-	readySelectorTopN      int
-	readySelectorScopeCap int
-	maintenanceInterval   time.Duration
+	readySelectorTopN       int
+	readySelectorScopeCap   int
+	readyHubMaxEntriesPerL1 int
+	maintenanceInterval     time.Duration
 	clientID              string
 	shardID               uint32
 	vshard                coldqueue.VShardID
@@ -435,6 +436,19 @@ func WithReadySelectorConfig(topN, scopeCap int) Option {
 	return func(o *options) {
 		o.readySelectorTopN = topN
 		o.readySelectorScopeCap = scopeCap
+	}
+}
+
+// WithReadyHubMaxEntriesPerL1 caps total selectable and deferred ready
+// pointers retained per L1 tenant in the embedded ReadyHub (0 = unbounded).
+// Multi-tenant deployments running with bounded ReadyHub should set this so a
+// single high-function-count tenant cannot crowd out smaller tenants.
+func WithReadyHubMaxEntriesPerL1(max int) Option {
+	return func(o *options) {
+		if max < 0 {
+			max = 0
+		}
+		o.readyHubMaxEntriesPerL1 = max
 	}
 }
 

@@ -729,21 +729,20 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 		const samplePicks = 40_000
 
 		// 6A: Free-tier escalation immunity & exact 50/35/15 tier split.
-		// Enterprise (500) + Pro (350) + Free whale (150, 200 fns ALL setting L4=1000 & Pointer=1000).
+		// Enterprise (500) + Pro (350) + unset Free whale (defaults to 150, 200 fns ALL setting L4=1000 & Pointer=1000).
 		{
 			clk := sim.NewSimClock(baseTime)
 			nowMS := clk.NowMS()
 			sc := newScopeControl()
 			hub := NewReadyHub(clk, 0, 4)
-			hub.SetPriorityResolver(sc.ResolvePriority)
-			hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+			hub.SetPriorityResolvers(sc.ResolvePriority, sc.ResolveScopePriority)
 
 			entL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
 			proL1 := testHierPtr(2, 1, 1, 1, 1).Scope.L1
 			freeL1 := testHierPtr(3, 1, 1, 1, 1).Scope.L1
 			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
 			sc.ApplySetPriority(queue.ScopeLevelL1, proL1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
-			sc.ApplySetPriority(queue.ScopeLevelL1, freeL1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
+			// Intentionally leave freeL1 unset at L1 to verify unset non-zero L1 defaults to PriorityAccountFree (150).
 
 			for fn := uint32(1); fn <= 5; fn++ {
 				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
@@ -786,7 +785,7 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			wantPro := (float64(queue.PriorityAccountPro) / sumTier) * 100
 			wantFree := (float64(queue.PriorityAccountFree) / sumTier) * 100
 			row := fairnessProdShapeRow{
-				Scenario:           "6A: Free whale (150, L4/L5=1000) vs Ent (500) + Pro (350)",
+				Scenario:           "6A: Unset Free whale (default 150, L4/L5=1000) vs Ent (500) + Pro (350)",
 				PrimaryMetricLabel: "entWeightedPct",
 				MeasuredPct:        entPct,
 				ExpectedPct:        wantEnt,
@@ -881,15 +880,78 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			}
 		}
 
-		// 6C: Paying vs Free share under 50:1 active-account skew.
-		// 1 Enterprise (500) + 2 Pro (350 each) vs 150 Free accounts (150 each).
+		// 6B (unset Preview under Enterprise): Prod (L2=400) vs unset Preview (defaults to 100)
+		// under Enterprise (L1=500) must yield exact 4:1 (80%/20%) with zero L1->L2 priority inversion.
 		{
 			clk := sim.NewSimClock(baseTime)
 			nowMS := clk.NowMS()
 			sc := newScopeControl()
 			hub := NewReadyHub(clk, 0, 4)
-			hub.SetPriorityResolver(sc.ResolvePriority)
-			hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+			hub.SetPriorityResolvers(sc.ResolvePriority, sc.ResolveScopePriority)
+
+			entL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
+			prodL2 := testHierPtr(1, 1, 1, 1, 1).Scope.L2
+			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL2, prodL2, queue.PointerKey{}, queue.PriorityEnvProduction, 1, true)
+			// Intentionally leave Preview L2=2 unset so strict level-local L2 resolution keeps it at 100 (NOT 500).
+
+			for fn := uint32(1); fn <= 2; fn++ {
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
+			}
+			for app := uint32(1); app <= 4; app++ {
+				for fn := uint32(1); fn <= 5; fn++ {
+					hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 2, app, app*100+fn, 1), MinAtMS: nowMS - 10, Count: 1})
+				}
+			}
+
+			prodW, prevW := 0, 0
+			for range samplePicks {
+				seq := hub.SelectSeq()
+				p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+				if !ok {
+					t.Fatal("SelectNext returned ok=false")
+				}
+				if seq%queue.EarliestDuePickInterval == 0 {
+					continue
+				}
+				if p.Scope.L2 == prodL2 {
+					prodW++
+				} else {
+					prevW++
+				}
+			}
+			hub.Close()
+
+			prodPct := (float64(prodW) / float64(prodW+prevW)) * 100
+			prevPct := (float64(prevW) / float64(prodW+prevW)) * 100
+			wantProd := (float64(queue.PriorityEnvProduction) / float64(queue.PriorityEnvProduction+queue.DefaultScopePriority)) * 100
+			wantPrev := 100.0 - wantProd
+			row := fairnessProdShapeRow{
+				Scenario:           "6B-unset: Ent (500) Prod (400) vs unset Preview (100)",
+				PrimaryMetricLabel: "prodWithinEntPct",
+				MeasuredPct:        prodPct,
+				ExpectedPct:        wantProd,
+				SecondaryLabel:     "unsetPreviewWithinEntPct",
+				SecondaryPct:       prevPct,
+				SecondaryExpected:  wantPrev,
+			}
+			report.Model6ProdShape = append(report.Model6ProdShape, row)
+			t.Logf("%-58s | prod=%.2f%% (want %.2f%%) | unsetPreview=%.2f%% (want %.2f%%)",
+				row.Scenario, prodPct, wantProd, prevPct, wantPrev)
+			if math.Abs(prodPct-wantProd) > 1.5 {
+				t.Fatalf("6B-unset Enterprise Prod vs unset Preview failed: prod=%.2f%% (want %.2f%%; must not invert to 44%%)",
+					prodPct, wantProd)
+			}
+		}
+
+		// 6C: Paying vs Free share under 50:1 active-account skew.
+		// 1 Enterprise (500) + 2 Pro (350 each) vs 150 unset Free accounts (default 150 each).
+		{
+			clk := sim.NewSimClock(baseTime)
+			nowMS := clk.NowMS()
+			sc := newScopeControl()
+			hub := NewReadyHub(clk, 0, 4)
+			hub.SetPriorityResolvers(sc.ResolvePriority, sc.ResolveScopePriority)
 
 			const freeAccounts = 150
 			entL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
@@ -898,9 +960,7 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
 			sc.ApplySetPriority(queue.ScopeLevelL1, pro1L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
 			sc.ApplySetPriority(queue.ScopeLevelL1, pro2L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
-			for l1 := uint32(4); l1 <= 3+freeAccounts; l1++ {
-				sc.ApplySetPriority(queue.ScopeLevelL1, testHierPtr(l1, 1, 1, 1, 1).Scope.L1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
-			}
+			// Intentionally leave all 150 Free accounts (L1=4..153) unset to verify default PriorityAccountFree (150).
 
 			for l1 := uint32(1); l1 <= 3+freeAccounts; l1++ {
 				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(l1, 1, 1, 1, 1), MinAtMS: nowMS - 10, Count: 1})
@@ -936,7 +996,7 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			wantPaying := (payingWeight / totalWeight) * 100
 			wantEnt := (float64(queue.PriorityAccountEnterprise) / totalWeight) * 100
 			row := fairnessProdShapeRow{
-				Scenario:           "6C: 50:1 skew (1 Ent + 2 Pro vs 150 Free accounts)",
+				Scenario:           "6C: 50:1 skew (1 Ent + 2 Pro vs 150 unset Free accounts)",
 				PrimaryMetricLabel: "payingCombinedPct",
 				MeasuredPct:        payingPct,
 				ExpectedPct:        wantPaying,

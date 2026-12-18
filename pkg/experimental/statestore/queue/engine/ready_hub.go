@@ -1085,6 +1085,113 @@ func (h *ReadyHub) SetL1Limit(maxEntriesPerL1 int) {
 	}
 }
 
+// SetAllLimits atomically updates the global, per-L4 scope, and per-L1 tenant
+// entry caps (0 = unbounded) under a single lock acquisition and evicts excess
+// entries in strict tenant-fairness order: per-L4 scope -> per-L1 tenant ->
+// global cap. Trimming per-scope and per-L1 before the global cap ensures
+// dynamic tightening (e.g., on cluster shard mount) trims whale tenants rather
+// than evicting smaller tenants first.
+func (h *ReadyHub) SetAllLimits(maxEntries, maxEntriesPerScope, maxEntriesPerL1 int) {
+	if maxEntries < 0 {
+		maxEntries = 0
+	}
+	if maxEntriesPerScope < 0 {
+		maxEntriesPerScope = 0
+	}
+	if maxEntriesPerL1 < 0 {
+		maxEntriesPerL1 = 0
+	}
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	h.maxEntries.Store(int64(maxEntries))
+	h.maxEntriesPerScope.Store(int64(maxEntriesPerScope))
+	prevL1 := int(h.maxEntriesPerL1.Swap(int64(maxEntriesPerL1)))
+	if maxEntriesPerL1 == 0 && prevL1 > 0 {
+		for _, e := range h.ready {
+			e.l1SelMaxIdx = -1
+			e.l1DefMaxIdx = -1
+		}
+		h.l1SelectableMax = nil
+		h.l1DeferredMax = nil
+	} else if maxEntriesPerL1 > 0 && prevL1 == 0 {
+		h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap, len(h.l1Groups))
+		h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
+		for _, e := range h.ready {
+			k1 := effectiveL1Key(e.ptr.Scope)
+			if e.isSelectable() {
+				h.pushL1SelectableMaxLocked(k1, e)
+			} else if _, isDef := h.deferred[e.ptr]; isDef {
+				h.pushL1DeferredMaxLocked(k1, e)
+			}
+		}
+	}
+
+	evictedAny := false
+	// 1. Per-L4 scope cap first.
+	if maxEntriesPerScope > 0 {
+		for l4, count := range h.scopeTotalCount {
+			for count > maxEntriesPerScope {
+				var victim *readyEntry
+				if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
+					victim = (*sd)[0]
+				} else {
+					victim = h.latestSelectableForRawL4Locked(l4)
+				}
+				if victim == nil {
+					break
+				}
+				h.evictCapVictimLocked(victim)
+				evictedAny = true
+				count = h.scopeTotalCount[l4]
+			}
+		}
+	}
+	// 2. Per-L1 tenant cap second (before global cap so whales are trimmed first).
+	if maxEntriesPerL1 > 0 {
+		for k1, count := range h.l1TotalCount {
+			for count > maxEntriesPerL1 {
+				var victim *readyEntry
+				if ld := h.l1DeferredMax[k1]; ld != nil && len(*ld) > 0 {
+					victim = (*ld)[0]
+				} else if ls := h.l1SelectableMax[k1]; ls != nil && len(*ls) > 0 {
+					victim = (*ls)[0]
+				}
+				if victim == nil {
+					break
+				}
+				h.evictCapVictimLocked(victim)
+				evictedAny = true
+				count = h.l1TotalCount[k1]
+			}
+		}
+	}
+	// 3. Global hub cap last.
+	if maxEntries > 0 {
+		for len(h.ready) > maxEntries {
+			var victim *readyEntry
+			if len(h.deferredMaxHeap) > 0 {
+				victim = h.deferredMaxHeap[0]
+			} else if len(h.selectableMaxHeap) > 0 {
+				victim = h.selectableMaxHeap[0]
+			}
+			if victim == nil {
+				break
+			}
+			h.evictCapVictimLocked(victim)
+			evictedAny = true
+		}
+	}
+	if evictedAny {
+		h.externalGen.Add(1)
+		if !h.closed.Load() && !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
+	}
+	for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
+		h.removeFromRotationQueueLocked(h.rotTail)
+	}
+}
+
 // SetResyncing marks the hub as resyncing (e.g. during primary promotion).
 // While resyncing, SelectNext and HasDueWork do not serve stale ready state
 // and WaitForReady* callers wait for resync completion. Clearing the flag
@@ -1450,15 +1557,22 @@ func (h *ReadyHub) scopeWeightLocked(level uint8, scope queue.ScopePath, fallbac
 		case queue.ScopeLevelL1:
 			masked = queue.ScopePath{L1: scope.L1}
 		case queue.ScopeLevelL2:
-			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2}
+			masked = queue.ScopePath{L2: scope.L2}
 		case queue.ScopeLevelL3:
-			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2, L3: scope.L3}
+			masked = queue.ScopePath{L3: scope.L3}
 		case queue.ScopeLevelL4:
-			masked = scope
+			masked = queue.ScopePath{L4: scope.L4}
 		default:
 			return queue.DefaultScopePriority
 		}
-		p := h.resolvePriority(queue.PointerKey{Scope: masked})
+		// Use a non-zero sentinel bucket identity so ScopeLevelPointer overrides
+		// on zero-BucketID pointers never collide with level-local scope lookups.
+		p := h.resolvePriority(queue.PointerKey{
+			Scope:     masked,
+			BucketVer: math.MaxUint32,
+			BucketID:  math.MaxUint64,
+			KeyHash:   math.MaxUint64,
+		})
 		if p == 0 {
 			return 1
 		}
@@ -2889,18 +3003,54 @@ func (h *ReadyHub) VerifyInvariants() error {
 func (h *ReadyHub) SetPriorityResolver(fn func(queue.PointerKey) uint16) {
 	h.mu.Lock()
 	h.resolvePriority = fn
-	h.refreshAllDueWeightsLocked()
+	if len(h.l1Groups) > 0 {
+		h.refreshAllDueWeightsLocked()
+	}
 	h.mu.Unlock()
 }
 
 // SetScopePriorityResolver binds ReadyHub to Table's strict per-tier scope
 // priority resolver so each hierarchy tier (L1..L4) resolves weight strictly
-// from its own level and ancestors without downward leaf leakage.
+// from its own level without upward or downward leakage.
 func (h *ReadyHub) SetScopePriorityResolver(fn func(level uint8, scope queue.ScopePath) uint16) {
 	h.mu.Lock()
 	h.resolveScopePriority = fn
-	h.refreshAllDueWeightsLocked()
+	if len(h.l1Groups) > 0 {
+		h.refreshAllDueWeightsLocked()
+	}
 	h.mu.Unlock()
+}
+
+// SetPriorityResolvers atomically binds both the leaf pointer priority resolver
+// and the strict per-tier scope priority resolver under a single lock
+// acquisition, performing at most one weight refresh pass.
+func (h *ReadyHub) SetPriorityResolvers(
+	ptrFn func(queue.PointerKey) uint16,
+	scopeFn func(level uint8, scope queue.ScopePath) uint16,
+) {
+	h.mu.Lock()
+	h.resolvePriority = ptrFn
+	h.resolveScopePriority = scopeFn
+	if len(h.l1Groups) > 0 {
+		h.refreshAllDueWeightsLocked()
+	}
+	h.mu.Unlock()
+}
+
+// ClearPriorityResolvers atomically clears both priority resolvers so fenced,
+// demoted, wiped, or closed shards do not pin old *Table instances in memory.
+func (h *ReadyHub) ClearPriorityResolvers() {
+	h.SetPriorityResolvers(nil, nil)
+}
+
+// HasPriorityResolvers reports whether the pointer and scope priority resolvers
+// are currently bound.
+func (h *ReadyHub) HasPriorityResolvers() (ptrBound, scopeBound bool) {
+	h.mu.Lock()
+	ptrBound = h.resolvePriority != nil
+	scopeBound = h.resolveScopePriority != nil
+	h.mu.Unlock()
+	return ptrBound, scopeBound
 }
 
 // OnScopePriorityChanged updates cached hierarchical scope and pointer weights
@@ -2926,6 +3076,9 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 				}
 			}
 			h.reconcileGroupAfterMutationLocked(g)
+			if l1g := g.parent.parent.parent; l1g.synthetic {
+				h.reconcileL1Locked(l1g)
+			}
 		}
 	case queue.ScopeLevelL4:
 		if list, ok := h.rawL4Groups[scopeID]; ok {
@@ -3025,10 +3178,46 @@ func (h *ReadyHub) SyncReadyBounded(
 	nextItemWakeAtMS int64,
 	nextConfirmWakeAtMS int64,
 ) {
+	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, false, nil, nil)
+}
+
+// SyncReadyBoundedWithResolvers atomically binds both priority resolvers and
+// replaces ReadyHub's contents in a single O(N) pass under h.mu, avoiding extra
+// full-hub weight rebuilds and eliminating any non-atomic resolver window.
+func (h *ReadyHub) SyncReadyBoundedWithResolvers(
+	events []queue.ReadyEvent,
+	dramOverflowed bool,
+	dramCursor dramProbeCursor,
+	coldOverflowed bool,
+	coldCursor coldProbeCursor,
+	nextItemWakeAtMS int64,
+	nextConfirmWakeAtMS int64,
+	ptrFn func(queue.PointerKey) uint16,
+	scopeFn func(level uint8, scope queue.ScopePath) uint16,
+) {
+	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, true, ptrFn, scopeFn)
+}
+
+func (h *ReadyHub) syncReadyBounded(
+	events []queue.ReadyEvent,
+	dramOverflowed bool,
+	dramCursor dramProbeCursor,
+	coldOverflowed bool,
+	coldCursor coldProbeCursor,
+	nextItemWakeAtMS int64,
+	nextConfirmWakeAtMS int64,
+	bindResolvers bool,
+	ptrFn func(queue.PointerKey) uint16,
+	scopeFn func(level uint8, scope queue.ScopePath) uint16,
+) {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() {
 		return
+	}
+	if bindResolvers {
+		h.resolvePriority = ptrFn
+		h.resolveScopePriority = scopeFn
 	}
 	h.clearRotationQueueLocked()
 	clear(h.ready)

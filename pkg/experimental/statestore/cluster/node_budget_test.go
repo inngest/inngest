@@ -554,3 +554,152 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 	require.Equal(t, int64(16<<20), node.IdemStore(idemIDs[0]).MaxStagingBytes())
 	require.Equal(t, 8<<20, node.Replica(idemIDs[0]).Tail().MaxBytes())
 }
+
+// TestRebalanceTightensReadyHubL1BeforeGlobalCap verifies that mounting a
+// second queue shard atomically tightens ReadyHub caps via SetAllLimits so an
+// over-quota whale tenant (even with older timestamps) is trimmed to the new
+// per-L1 cap before global cap eviction runs, preserving smaller tenants'
+// newer entries.
+func TestRebalanceTightensReadyHubL1BeforeGlobalCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+	const addr = "127.0.0.1:19113"
+
+	node, err := NewNode(NodeConfig{
+		NodeID:                          "n1",
+		Addr:                            addr,
+		AZ:                              "az-a",
+		BootID:                          "n1-boot-1",
+		Voter:                           true,
+		RF:                              1,
+		Clock:                           clk,
+		Coordinator:                     coord,
+		Transport:                       mt.Client(addr),
+		WALFS:                           sim.NewSimFS(sim.NewRand(6301)),
+		ShardFSFactory:                  makeSimShardFSFactory(6400),
+		KeyTTL:                          24 * time.Hour,
+		QueueUseMemColdIndex:            true,
+		QueueArenaMaxBytes:              32 << 20,
+		QueueReadyHubMaxEntries:         40, // 1 shard -> 40, 2 shards -> 20
+		QueueReadyHubMaxEntriesPerScope: 30, // 1 shard -> 30, 2 shards -> 15
+		QueueReadyHubMaxEntriesPerL1:    24, // 1 shard -> 24, 2 shards -> 12
+	})
+	require.NoError(t, err)
+	mt.Register(addr, node.HandleRPC)
+	t.Cleanup(func() { _ = node.Close() })
+
+	appendTermOneBarriers(t, node, 201, 202)
+
+	buildTable := func(version uint64, queueIDs []uint32) *Table {
+		tbl := NewTable()
+		tbl.Version = version
+		tbl.RF = 1
+		tbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: addr, BootID: "n1-boot-1", Voter: true}
+		for _, id := range queueIDs {
+			tbl.Shards[id] = ShardRow{
+				ShardID:          id,
+				Kind:             ShardKindQueue,
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+				Primary:          "n1",
+				PrimaryBootID:    "n1-boot-1",
+				Term:             1,
+				MinCommittedTerm: 1,
+				Epoch:            1,
+			}
+			tbl.QueueShardIDs = append(tbl.QueueShardIDs, id)
+		}
+		return tbl
+	}
+
+	// Mount Shard 1 only: global=40, perScope=30, perL1=24.
+	require.NoError(t, node.ReconcileTable(ctx, buildTable(1, []uint32{201})))
+	nowMono := clk.MonoNow()
+	nowMS := clk.NowMS()
+	rep1 := node.Replica(201)
+	require.NotNil(t, rep1)
+	rep1.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
+	require.True(t, rep1.IsOpen())
+
+	qs1 := node.QueueShard(201)
+	require.NotNil(t, qs1)
+	hub1 := qs1.ReadyHub()
+	require.NotNil(t, hub1)
+	queueWaitUntil(t, 5*time.Second, nil, func() bool {
+		return !qs1.IsFenced() && !hub1.IsResyncing()
+	}, "shard 201 ReadyHub resync")
+
+	require.Equal(t, 40, hub1.MaxEntries())
+	require.Equal(t, 30, hub1.MaxEntriesPerScope())
+	require.Equal(t, 24, hub1.MaxEntriesPerL1())
+
+	var whaleL1, smallL1 [16]byte
+	whaleL1[15] = 1
+	smallL1[15] = 2
+
+	makePtr := func(l1 [16]byte, scopeIdx, keyIdx uint64) stqueue.PointerKey {
+		var l4 [16]byte
+		binary.BigEndian.PutUint64(l4[:8], scopeIdx)
+		l4[15] = l1[15]
+		return stqueue.PointerKey{
+			Scope: stqueue.ScopePath{
+				L1: l1,
+				L4: l4,
+			},
+			BucketVer: 1,
+			BucketID:  1,
+			KeyHash:   keyIdx,
+		}
+	}
+
+	// Populate Shard 1's ReadyHub with 24 Whale entries (older timestamps across
+	// 2 scopes of 12 each, so per-scope cap 15 won't trim them) and 8 Small
+	// tenant entries (newer timestamps). Total = 32 <= 40.
+	const (
+		whaleInitial = 24
+		smallInitial = 8
+	)
+	for i := 0; i < whaleInitial; i++ {
+		ptr := makePtr(whaleL1, uint64(i/12+1), uint64(i+1))
+		hub1.OnPointerReady(ptr, nowMS-2000+int64(i), 1)
+	}
+	for i := 0; i < smallInitial; i++ {
+		ptr := makePtr(smallL1, 1, uint64(100+i))
+		hub1.OnPointerReady(ptr, nowMS-100+int64(i), 1)
+	}
+	require.Equal(t, whaleInitial+smallInitial, hub1.Len())
+
+	// Mount Shard 2 -> triggers rebalancePerShardMemoryCaps tightening Shard 1
+	// to global=20, perScope=15, perL1=12.
+	require.NoError(t, node.ReconcileTable(ctx, buildTable(2, []uint32{201, 202})))
+	require.Equal(t, 20, hub1.MaxEntries())
+	require.Equal(t, 15, hub1.MaxEntriesPerScope())
+	require.Equal(t, 12, hub1.MaxEntriesPerL1())
+	require.Equal(t, 20, hub1.Len())
+	require.NoError(t, hub1.VerifyInvariants())
+
+	// Drain Shard 1's ReadyHub and confirm Whale was trimmed to 12 while all 8
+	// Small entries survived.
+	var whaleSurvived, smallSurvived int
+	for {
+		ptr, _, _, _, ok := hub1.SelectNext(nowMS+10_000, 0)
+		if !ok {
+			break
+		}
+		switch ptr.Scope.L1 {
+		case whaleL1:
+			whaleSurvived++
+		case smallL1:
+			smallSurvived++
+		default:
+			t.Fatalf("unexpected L1 tenant %x in ReadyHub", ptr.Scope.L1)
+		}
+		hub1.OnPointerEmpty(ptr)
+	}
+	require.Equal(t, 12, whaleSurvived, "whale tenant must be trimmed to new per-L1 cap (12)")
+	require.Equal(t, smallInitial, smallSurvived, "small tenant's newer entries must survive rebalancing")
+}

@@ -572,3 +572,159 @@ func TestScopeControl_ExplicitPriorityLWWAndClearTombstoneAcrossCheckpoint(t *te
 		t.Fatalf("ResolvePriority after new L4 v7 = %d, want 700", got)
 	}
 }
+
+func TestScopeControl_PriorityHintRejectsSharedScopeLevels(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
+
+	ptr := makeScopedPtr(11, 22, 33, 44, 1, 900)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+
+	// 1. Enqueue MUST reject PriorityHint > 0 targeting L1, L2, or L3.
+	for _, lvl := range []uint8{queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3} {
+		_, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:            ptr,
+			ItemID:             []byte("reject-enq"),
+			GroupID:            gid,
+			AtMS:               clk.NowMS(),
+			PriorityHint:       500,
+			PriorityVersion:    1,
+			PriorityScopeLevel: lvl,
+		})
+		if !errors.Is(err, queue.ErrInvalidArg) {
+			t.Fatalf("Enqueue(PriorityScopeLevel=%d) err = %v, want ErrInvalidArg", lvl, err)
+		}
+		if got := tbl.ResolvePriority(ptr); got != queue.DefaultScopePriority {
+			t.Fatalf("Enqueue(PriorityScopeLevel=%d) leaked priority = %d", lvl, got)
+		}
+	}
+
+	// 2. Enqueue MUST accept PriorityScopeLevel == 0 (default L4), L4, and Pointer.
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:            ptr,
+		ItemID:             []byte("accept-default-l4"),
+		GroupID:            gid,
+		AtMS:               clk.NowMS(),
+		PriorityHint:       210,
+		PriorityVersion:    1,
+		PriorityScopeLevel: 0,
+	}); err != nil {
+		t.Fatalf("Enqueue(default L4): %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 210 {
+		t.Fatalf("ResolvePriority after default L4 hint = %d, want 210", got)
+	}
+
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:            ptr,
+		ItemID:             []byte("accept-explicit-l4"),
+		GroupID:            gid,
+		AtMS:               clk.NowMS(),
+		PriorityHint:       220,
+		PriorityVersion:    2,
+		PriorityScopeLevel: queue.ScopeLevelL4,
+	}); err != nil {
+		t.Fatalf("Enqueue(ScopeLevelL4): %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 220 {
+		t.Fatalf("ResolvePriority after ScopeLevelL4 hint = %d, want 220", got)
+	}
+
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:            ptr,
+		ItemID:             []byte("accept-pointer"),
+		GroupID:            gid,
+		AtMS:               clk.NowMS(),
+		PriorityHint:       230,
+		PriorityVersion:    3,
+		PriorityScopeLevel: queue.ScopeLevelPointer,
+	}); err != nil {
+		t.Fatalf("Enqueue(ScopeLevelPointer): %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 230 {
+		t.Fatalf("ResolvePriority after ScopeLevelPointer hint = %d, want 230", got)
+	}
+
+	// 3. CommitLease MUST reject PriorityHint > 0 targeting L1, L2, or L3 on Next items.
+	ptr2 := makeScopedPtr(11, 22, 33, 45, 1, 901)
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr2,
+		ItemID:  []byte("seed-commit"),
+		GroupID: gid,
+		AtMS:    clk.NowMS(),
+	}); err != nil {
+		t.Fatalf("Enqueue seed-commit: %v", err)
+	}
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr2, MaxItems: 1, LeaseTTLMS: 10_000})
+	if err != nil || len(cl.Items) != 1 {
+		t.Fatalf("ClaimBatch seed-commit: len=%d err=%v", len(cl.Items), err)
+	}
+	for _, lvl := range []uint8{queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3} {
+		_, err := tbl.CommitLease(ctx, queue.CommitLeaseReq{
+			Ack: queue.AckLeaseReq{
+				ItemIDHash: cl.Items[0].ItemIDHash,
+				LeaseToken: cl.Items[0].LeaseToken,
+			},
+			Next: []queue.EnqueueReq{{
+				Pointer:            ptr2,
+				ItemID:             []byte("reject-commit-next"),
+				GroupID:            gid,
+				AtMS:               clk.NowMS(),
+				PriorityHint:       600,
+				PriorityVersion:    1,
+				PriorityScopeLevel: lvl,
+			}},
+		})
+		if !errors.Is(err, queue.ErrInvalidArg) {
+			t.Fatalf("CommitLease(PriorityScopeLevel=%d) err = %v, want ErrInvalidArg", lvl, err)
+		}
+		if got := tbl.ResolvePriority(ptr2); got != queue.DefaultScopePriority {
+			t.Fatalf("CommitLease(PriorityScopeLevel=%d) leaked priority = %d", lvl, got)
+		}
+	}
+
+	// 4. CommitLease MUST accept PriorityScopeLevel == 0 (default L4), L4, and Pointer.
+	type acceptCase struct {
+		itemID   string
+		level    uint8
+		hint     uint16
+		version  uint64
+		wantPrio uint16
+	}
+	cases := []acceptCase{
+		{itemID: "commit-default-l4", level: 0, hint: 310, version: 1, wantPrio: 310},
+		{itemID: "commit-explicit-l4", level: queue.ScopeLevelL4, hint: 320, version: 2, wantPrio: 320},
+		{itemID: "commit-pointer", level: queue.ScopeLevelPointer, hint: 330, version: 3, wantPrio: 330},
+	}
+	curClaim := cl.Items[0]
+	for i, tc := range cases {
+		if _, err := tbl.CommitLease(ctx, queue.CommitLeaseReq{
+			Ack: queue.AckLeaseReq{
+				ItemIDHash: curClaim.ItemIDHash,
+				LeaseToken: curClaim.LeaseToken,
+			},
+			Next: []queue.EnqueueReq{{
+				Pointer:            ptr2,
+				ItemID:             []byte(tc.itemID),
+				GroupID:            gid,
+				AtMS:               clk.NowMS(),
+				PriorityHint:       tc.hint,
+				PriorityVersion:    tc.version,
+				PriorityScopeLevel: tc.level,
+			}},
+		}); err != nil {
+			t.Fatalf("CommitLease(%s, level=%d): %v", tc.itemID, tc.level, err)
+		}
+		if got := tbl.ResolvePriority(ptr2); got != tc.wantPrio {
+			t.Fatalf("ResolvePriority after CommitLease(%s) = %d, want %d", tc.itemID, got, tc.wantPrio)
+		}
+		if i+1 < len(cases) {
+			nextCl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr2, MaxItems: 1, LeaseTTLMS: 10_000})
+			if err != nil || len(nextCl.Items) != 1 {
+				t.Fatalf("ClaimBatch(%s): len=%d err=%v", tc.itemID, len(nextCl.Items), err)
+			}
+			curClaim = nextCl.Items[0]
+		}
+	}
+}
