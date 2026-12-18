@@ -27,7 +27,7 @@ type EditorProps = {
   groups: PermissionGroup[];
   busy: boolean;
   assigned: Array<{ email: string }>;
-  restoredFor: Array<{ id: string; joined: string; email: string }>;
+  restoredFor: Array<{ id: string; clerkMembershipId: string; email: string }>;
   close: () => void;
   save: (change: Change) => void;
 };
@@ -151,8 +151,8 @@ export function RoleEditor({
         >
           <p>
             {member.email} will return to this role if they lose admin access
-            outside the dashboard. Clearing it keeps them an admin. They’ll need
-            a role if demoted outside the dashboard.
+            outside the dashboard. Clearing it keeps them an admin and makes
+            Member their default role if demoted.
           </p>
           <Button
             className="mt-2"
@@ -168,7 +168,10 @@ export function RoleEditor({
                 ? save({
                     method: 'DELETE',
                     path: `members/${member.id}/demotion`,
-                    body: { role: role.id, joined: member.joined },
+                    body: {
+                      role: role.id,
+                      clerkMembershipId: member.clerkMembershipId,
+                    },
                   })
                 : setClearing(member.id)
             }
