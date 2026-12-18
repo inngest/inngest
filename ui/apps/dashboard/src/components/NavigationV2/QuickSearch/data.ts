@@ -59,5 +59,11 @@ export function useQuickSearch({
     },
     enabled: allowed && Boolean(term),
   });
-  return allowed ? result : { ...result, data: undefined };
+  return {
+    unavailable: !allowed,
+    data: allowed ? result.data : undefined,
+    error: allowed ? result.error : null,
+    isFetching: allowed && result.isFetching,
+    isPending: allowed && result.isPending,
+  };
 }

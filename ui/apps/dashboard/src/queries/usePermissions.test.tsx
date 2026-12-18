@@ -171,7 +171,7 @@ it('waits for the flag and all required grants before optional reads', () => {
     );
   mocks.ready = false;
   mocks.enabled = false;
-  expect(read()).toContain('aria-label="Loading"');
+  expect(read()).toBe('skip');
   mocks.ready = true;
   expect(read()).toBe('load');
   mocks.enabled = true;
@@ -182,6 +182,22 @@ it('waits for the flag and all required grants before optional reads', () => {
   expect(read()).toBe('skip');
   mocks.permissions.push('accounts:read:get');
   expect(read()).toBe('load');
+});
+
+it('renders navigation while the flag loads without exposing pages or actions', () => {
+  mocks.ready = false;
+  mocks.enabled = false;
+  const html = renderToStaticMarkup(
+    <PermissionProvider>
+      <nav>Navigation</nav>
+      <Access admin />
+      <PageAccess>keys list</PageAccess>
+    </PermissionProvider>,
+  );
+  expect(html).toContain('<nav>Navigation</nav>');
+  expect(html).toContain('aria-label="Loading"');
+  expect(html).not.toContain('keys list');
+  expect(html).not.toContain('manage keys');
 });
 
 it('ignores stale grants on a failed permission check', () => {
@@ -350,6 +366,26 @@ it('requires app sync access before rendering unattached syncs', () => {
   const { rerender } = render(<KeysPage />);
   expect(screen.getByRole('alert').textContent).toContain('don’t have access');
   mocks.permissions = ['apps:read:list_syncs'];
+  rerender(<KeysPage />);
+  expect(screen.getByText('keys list')).toBeTruthy();
+});
+
+it.each([
+  ['/_authed/env/$envSlug/apps/$externalID/syncs/', 'apps:read:list_syncs'],
+  [
+    '/_authed/env/$envSlug/event-types/$eventTypeName/events/',
+    'events:read:list',
+  ],
+  [
+    '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/',
+    'sessions:read:list',
+  ],
+  ['/_authed/integrations/vercel/callback/', 'integrations:read:get'],
+])('checks direct access to %s', (routeId, permission) => {
+  mocks.routeId = routeId;
+  const { rerender } = render(<KeysPage />);
+  expect(screen.getByRole('alert').textContent).toContain('don’t have access');
+  mocks.permissions = [permission];
   rerender(<KeysPage />);
   expect(screen.getByText('keys list')).toBeTruthy();
 });

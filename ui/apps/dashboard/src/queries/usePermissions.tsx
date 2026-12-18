@@ -10,7 +10,6 @@ import {
 import { useQuery } from 'urql';
 
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { PageLoading } from '@/components/Layout/PageLoading';
 import { permissionDenied } from './permissionErrors';
 import { graphql } from '@/gql';
 
@@ -100,14 +99,14 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
     }
   }, [enabled, transient, fetching, error, permissions]);
 
-  if (!isReady) return <PageLoading />;
-
   const current = transient
     ? lastReads
     : error
     ? undefined
     : permissions ?? (fetching ? lastReads : undefined);
-  const access = enabled
+  const access = !isReady
+    ? { permissions: [], loading: true, failed: false }
+    : enabled
     ? {
         permissions: current ?? [],
         loading: !current && fetching && !timedOut,
@@ -151,9 +150,10 @@ export function useCanSendEvent() {
 
 export function usePageAccess(...required: string[]) {
   const access = useContext(PermissionContext);
-  if (!required.length || !access) return 'allowed';
-  if (access.failed) return 'error';
+  if (!access) return 'allowed';
   if (access.loading) return 'loading';
+  if (!required.length) return 'allowed';
+  if (access.failed) return 'error';
   return required.every((id) => access.permissions.includes(id))
     ? 'allowed'
     : 'denied';
