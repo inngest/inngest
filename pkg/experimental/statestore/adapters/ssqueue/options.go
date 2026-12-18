@@ -148,6 +148,7 @@ type options struct {
 	clock                 sys.Clock
 	kv                    KVBackend
 	idempotencyTTL        time.Duration
+	priorityProfile       PriorityProfile
 	priorityWeightFn      PriorityWeightFunc
 	bucketCountFn         BucketCountFunc
 	bucketFn              BucketFunc
@@ -180,6 +181,7 @@ func defaultOptions() options {
 		name:                  DefaultShardName,
 		clock:                 sys.NewRealClock(),
 		idempotencyTTL:        DefaultIdempotencyTTL,
+		priorityProfile:       DefaultPriorityProfile(),
 		log:                   logger.StdlibLogger(context.Background()),
 		claimBatchSize:        defaultClaimBatchSize,
 		claimPollTimeout:      defaultClaimPollTimeout,
@@ -240,6 +242,7 @@ func applyOptions(opts []Option) options {
 	if o.clientID == "" {
 		o.clientID = o.name
 	}
+	o.priorityProfile = o.priorityProfile.Normalized()
 	return o
 }
 
@@ -414,6 +417,15 @@ func WithNodeProcessConcurrency(n int) Option {
 func WithMigrationLockCacheTTL(d time.Duration) Option {
 	return func(o *options) {
 		o.migrationLockCacheTTL = d
+	}
+}
+
+// WithPriorityProfile configures tunable L1 (account billing-tier) and L2
+// (production vs non-production environment) priority weights used by Shard's
+// priority helper methods. Any zero field falls back to DefaultPriorityProfile().
+func WithPriorityProfile(p PriorityProfile) Option {
+	return func(o *options) {
+		o.priorityProfile = p.Normalized()
 	}
 }
 

@@ -233,23 +233,60 @@ func (s *Shard) SetScopePriority(ctx context.Context, req SetScopePriorityReq) e
 	return s.client.SetScopePriority(ctx, stReq)
 }
 
+// PriorityProfile returns the shard's effective (normalized) L1/L2 priority profile.
+func (s *Shard) PriorityProfile() PriorityProfile {
+	return s.opts.priorityProfile
+}
+
 // SetAccountPriority sets an explicit L1 billing-tier dispatch weight for an
 // account (e.g., PriorityAccountFree, PriorityAccountPro, PriorityAccountEnterprise).
 func (s *Shard) SetAccountPriority(ctx context.Context, accountID [16]byte, priority uint16, version uint64) error {
 	return s.SetScopePriority(ctx, SetAccountPriorityReq(accountID, priority, version))
 }
 
-// SetProductionEnvPriority assigns PriorityEnvProduction (500) at L2 so a
-// production environment beats preview/branch environments 10:1 within its
-// account without affecting cross-account L1 fairness.
-func (s *Shard) SetProductionEnvPriority(ctx context.Context, envID [16]byte, version uint64) error {
-	return s.SetScopePriority(ctx, SetProductionEnvPriorityReq(envID, version))
+// SetFreeAccountPriority assigns the shard PriorityProfile's AccountFree weight
+// (default PriorityAccountFree = 150) at L1.
+func (s *Shard) SetFreeAccountPriority(ctx context.Context, accountID [16]byte, version uint64) error {
+	return s.SetAccountPriority(ctx, accountID, s.opts.priorityProfile.AccountFree, version)
 }
 
-// SetPreviewEnvPriority assigns PriorityEnvPreview (50) at L2 for a preview or
-// branch environment.
+// SetProAccountPriority assigns the shard PriorityProfile's AccountPro weight
+// (default PriorityAccountPro = 350) at L1.
+func (s *Shard) SetProAccountPriority(ctx context.Context, accountID [16]byte, version uint64) error {
+	return s.SetAccountPriority(ctx, accountID, s.opts.priorityProfile.AccountPro, version)
+}
+
+// SetEnterpriseAccountPriority assigns the shard PriorityProfile's
+// AccountEnterprise weight (default PriorityAccountEnterprise = 500) at L1.
+func (s *Shard) SetEnterpriseAccountPriority(ctx context.Context, accountID [16]byte, version uint64) error {
+	return s.SetAccountPriority(ctx, accountID, s.opts.priorityProfile.AccountEnterprise, version)
+}
+
+// SetProductionEnvPriority assigns the shard PriorityProfile's EnvProduction
+// weight (default PriorityEnvProduction = 400) at L2 so a production
+// environment beats non-production (preview/branch) environments 4:1 within its
+// account without affecting cross-account L1 fairness.
+func (s *Shard) SetProductionEnvPriority(ctx context.Context, envID [16]byte, version uint64) error {
+	return s.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopePriorityL2,
+		ScopeID:  envID,
+		Priority: s.opts.priorityProfile.EnvProduction,
+		Version:  version,
+		Explicit: true,
+	})
+}
+
+// SetPreviewEnvPriority assigns the shard PriorityProfile's EnvPreview weight
+// (default PriorityEnvPreview = 100) at L2 for a non-production (preview or
+// branch) environment.
 func (s *Shard) SetPreviewEnvPriority(ctx context.Context, envID [16]byte, version uint64) error {
-	return s.SetScopePriority(ctx, SetPreviewEnvPriorityReq(envID, version))
+	return s.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopePriorityL2,
+		ScopeID:  envID,
+		Priority: s.opts.priorityProfile.EnvPreview,
+		Version:  version,
+		Explicit: true,
+	})
 }
 
 // PauseScope pauses dispatch for all pointers under (req.Level, req.ScopeID)

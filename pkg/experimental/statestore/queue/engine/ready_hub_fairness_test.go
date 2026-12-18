@@ -728,8 +728,8 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 	t.Run("Model6_InngestProdShape", func(t *testing.T) {
 		const samplePicks = 40_000
 
-		// 6A: Free-tier escalation immunity.
-		// Enterprise (2000) + Pro (500) + Free whale (100, 200 fns ALL setting L4=1000 & Pointer=1000).
+		// 6A: Free-tier escalation immunity & exact 50/35/15 tier split.
+		// Enterprise (500) + Pro (350) + Free whale (150, 200 fns ALL setting L4=1000 & Pointer=1000).
 		{
 			clk := sim.NewSimClock(baseTime)
 			nowMS := clk.NowMS()
@@ -779,11 +779,14 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			hub.Close()
 
 			entPct := (float64(entW) / float64(totW)) * 100
+			proPct := (float64(proW) / float64(totW)) * 100
 			freePct := (float64(freeW) / float64(totW)) * 100
-			wantEnt := (2000.0 / 2600.0) * 100
-			wantFree := (100.0 / 2600.0) * 100
+			sumTier := float64(queue.PriorityAccountEnterprise + queue.PriorityAccountPro + queue.PriorityAccountFree)
+			wantEnt := (float64(queue.PriorityAccountEnterprise) / sumTier) * 100
+			wantPro := (float64(queue.PriorityAccountPro) / sumTier) * 100
+			wantFree := (float64(queue.PriorityAccountFree) / sumTier) * 100
 			row := fairnessProdShapeRow{
-				Scenario:           "6A: Free whale (L4/L5=1000) vs Ent (2000) + Pro (500)",
+				Scenario:           "6A: Free whale (150, L4/L5=1000) vs Ent (500) + Pro (350)",
 				PrimaryMetricLabel: "entWeightedPct",
 				MeasuredPct:        entPct,
 				ExpectedPct:        wantEnt,
@@ -792,16 +795,17 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 				SecondaryExpected:  wantFree,
 			}
 			report.Model6ProdShape = append(report.Model6ProdShape, row)
-			t.Logf("%-58s | ent=%.2f%% (want %.2f%%) | pro=%.2f%% | freeWhale=%.2f%% (want %.2f%%)",
-				row.Scenario, entPct, wantEnt, (float64(proW)/float64(totW))*100, freePct, wantFree)
-			if math.Abs(entPct-wantEnt) > 1.5 || math.Abs(freePct-wantFree) > 1.0 {
-				t.Fatalf("6A escalation immunity failed: ent=%.2f%% (want %.2f%%) free=%.2f%% (want %.2f%%)", entPct, wantEnt, freePct, wantFree)
+			t.Logf("%-58s | ent=%.2f%% (want %.2f%%) | pro=%.2f%% (want %.2f%%) | freeWhale=%.2f%% (want %.2f%%)",
+				row.Scenario, entPct, wantEnt, proPct, wantPro, freePct, wantFree)
+			if math.Abs(entPct-wantEnt) > 1.5 || math.Abs(proPct-wantPro) > 1.5 || math.Abs(freePct-wantFree) > 1.2 {
+				t.Fatalf("6A escalation immunity/tier split failed: ent=%.2f%% (want %.2f%%) pro=%.2f%% (want %.2f%%) free=%.2f%% (want %.2f%%)",
+					entPct, wantEnt, proPct, wantPro, freePct, wantFree)
 			}
 		}
 
-		// 6B: Paying self-starvation immunity + Prod vs Preview 10:1 under Path A defaults (L2Cap=1).
-		// Pro account (L1=500) has an older multi-app Preview env (L2=50, 4 apps x 5 fns, -5000ms)
-		// and an urgent single-app Prod env (L2=500, 1 app x 2 fns, -10ms), competing against 4 Free accounts (L1=100).
+		// 6B: Paying self-starvation immunity + Prod vs Preview 4:1 under Path A defaults (L2Cap=1).
+		// Pro account (L1=350) has an older multi-app Preview env (L2=100, 4 apps x 5 fns, -5000ms)
+		// and an urgent single-app Prod env (L2=400, 1 app x 2 fns, -10ms), competing against 4 Free accounts (L1=150).
 		{
 			clk := sim.NewSimClock(baseTime)
 			nowMS := clk.NowMS()
@@ -826,6 +830,8 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 				}
 			}
 			for l1 := uint32(2); l1 <= 5; l1++ {
+				freeL1 := testHierPtr(l1, 1, 1, 1, 1).Scope.L1
+				sc.ApplySetPriority(queue.ScopeLevelL1, freeL1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
 				for fn := uint32(1); fn <= 10; fn++ {
 					hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(l1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
 				}
@@ -855,10 +861,10 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 
 			proPct := (float64(proW) / float64(totW)) * 100
 			prodWithinProPct := (float64(prodW) / float64(prodW+prevW)) * 100
-			wantPro := (500.0 / 900.0) * 100
-			wantProd := (500.0 / 550.0) * 100
+			wantPro := (float64(queue.PriorityAccountPro) / float64(queue.PriorityAccountPro+4*queue.PriorityAccountFree)) * 100
+			wantProd := (float64(queue.PriorityEnvProduction) / float64(queue.PriorityEnvProduction+queue.PriorityEnvPreview)) * 100
 			row := fairnessProdShapeRow{
-				Scenario:           "6B: Pro (old Preview=50 + Prod=500) vs 4 Free (100)",
+				Scenario:           "6B: Pro (old Preview=100 + Prod=400) vs 4 Free (150)",
 				PrimaryMetricLabel: "proGlobalWeightedPct",
 				MeasuredPct:        proPct,
 				ExpectedPct:        wantPro,
@@ -876,7 +882,7 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 		}
 
 		// 6C: Paying vs Free share under 50:1 active-account skew.
-		// 1 Enterprise (2000) + 2 Pro (500 each) vs 150 Free accounts (100 each).
+		// 1 Enterprise (500) + 2 Pro (350 each) vs 150 Free accounts (150 each).
 		{
 			clk := sim.NewSimClock(baseTime)
 			nowMS := clk.NowMS()
@@ -892,6 +898,9 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
 			sc.ApplySetPriority(queue.ScopeLevelL1, pro1L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
 			sc.ApplySetPriority(queue.ScopeLevelL1, pro2L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+			for l1 := uint32(4); l1 <= 3+freeAccounts; l1++ {
+				sc.ApplySetPriority(queue.ScopeLevelL1, testHierPtr(l1, 1, 1, 1, 1).Scope.L1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
+			}
 
 			for l1 := uint32(1); l1 <= 3+freeAccounts; l1++ {
 				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(l1, 1, 1, 1, 1), MinAtMS: nowMS - 10, Count: 1})
@@ -922,8 +931,10 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			payingPct := (float64(entW+proW) / float64(totW)) * 100
 			entPct := (float64(entW) / float64(totW)) * 100
 			freeAvgPct := ((float64(freeW) / float64(freeAccounts)) / float64(totW)) * 100
-			wantPaying := (3000.0 / 18000.0) * 100
-			wantEnt := (2000.0 / 18000.0) * 100
+			payingWeight := float64(queue.PriorityAccountEnterprise + 2*queue.PriorityAccountPro)
+			totalWeight := payingWeight + float64(freeAccounts)*float64(queue.PriorityAccountFree)
+			wantPaying := (payingWeight / totalWeight) * 100
+			wantEnt := (float64(queue.PriorityAccountEnterprise) / totalWeight) * 100
 			row := fairnessProdShapeRow{
 				Scenario:           "6C: 50:1 skew (1 Ent + 2 Pro vs 150 Free accounts)",
 				PrimaryMetricLabel: "payingCombinedPct",
@@ -936,7 +947,7 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			report.Model6ProdShape = append(report.Model6ProdShape, row)
 			t.Logf("%-58s | paying=%.2f%% (want %.2f%%) | ent=%.2f%% (%.1fx avg free=%.3f%%)",
 				row.Scenario, payingPct, wantPaying, entPct, entPct/math.Max(freeAvgPct, 1e-9), freeAvgPct)
-			if math.Abs(payingPct-wantPaying) > 1.5 || math.Abs(entPct-wantEnt) > 1.2 {
+			if math.Abs(payingPct-wantPaying) > 1.5 || math.Abs(entPct-wantEnt) > 1.0 {
 				t.Fatalf("6C 50:1 skew failed: paying=%.2f%% (want %.2f%%) ent=%.2f%% (want %.2f%%)",
 					payingPct, wantPaying, entPct, wantEnt)
 			}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
@@ -42,6 +43,22 @@ func TestClusterFXConfigValidateAndDefaults(t *testing.T) {
 		require.Equal(t, queueengine.DefaultReadyHubMaxEntries, def.Tuning.QueueReadyHubMaxEntries)
 		require.Equal(t, queueengine.DefaultReadyHubMaxEntriesPerScope, def.Tuning.QueueReadyHubMaxEntriesPerScope)
 		require.Equal(t, queueengine.DefaultReadyHubMaxEntriesPerL1, def.Tuning.QueueReadyHubMaxEntriesPerL1)
+		require.Equal(t, stqueue.DefaultPriorityProfile(), def.Tuning.QueuePriorityProfile)
+
+		// Partial QueuePriorityProfile overrides keep defaults for zero fields.
+		customPrio := fourEngineBase()
+		customPrio.Tuning.QueuePriorityProfile = stqueue.PriorityProfile{
+			AccountEnterprise: 750,
+			EnvProduction:     800,
+		}
+		customPrioDef := customPrio.withDefaults()
+		require.Equal(t, stqueue.PriorityProfile{
+			AccountFree:       stqueue.PriorityAccountFree,
+			AccountPro:        stqueue.PriorityAccountPro,
+			AccountEnterprise: 750,
+			EnvProduction:     800,
+			EnvPreview:        stqueue.PriorityEnvPreview,
+		}, customPrioDef.Tuning.QueuePriorityProfile)
 		require.Equal(t, cluster.DefaultWALMaxPendingBytes, def.Admission.WALMaxPendingBytes)
 		require.Equal(t, cluster.DefaultMinFreeDiskBytes, def.Admission.MinFreeDiskBytes)
 		require.Equal(t, cluster.DefaultDiskRejectUsedPct, def.Admission.DiskRejectUsedPct)

@@ -1093,23 +1093,63 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	}))
 	require.Equal(t, uint16(10), hub.EffectivePriority(ptrLow))
 
-	// Verify account & prod/preview env priority hooks apply cleanly through Shard.
-	acctProd := uuid.New()
+	// Verify account & prod/preview env priority hooks apply cleanly through Shard
+	// with both default PriorityProfile (500/350/150; 400/100) and custom overrides.
+	require.Equal(t, ssqueue.DefaultPriorityProfile(), shard.PriorityProfile())
+	acctEnt := uuid.New()
+	acctPro := uuid.New()
+	acctFree := uuid.New()
 	envProd := uuid.New()
 	envPreview := uuid.New()
-	require.NoError(t, shard.SetAccountPriority(ctx, acctProd, ssqueue.PriorityAccountPro, 1))
+	require.NoError(t, shard.SetEnterpriseAccountPriority(ctx, acctEnt, 1))
+	require.NoError(t, shard.SetProAccountPriority(ctx, acctPro, 1))
+	require.NoError(t, shard.SetFreeAccountPriority(ctx, acctFree, 1))
 	require.NoError(t, shard.SetProductionEnvPriority(ctx, envProd, 1))
 	require.NoError(t, shard.SetPreviewEnvPriority(ctx, envPreview, 1))
+	ptrEnt := stqueue.PointerKey{
+		Scope:    stqueue.ScopePath{L1: acctEnt, L2: uuid.New(), L4: uuid.New()},
+		BucketID: 1,
+	}
+	ptrFree := stqueue.PointerKey{
+		Scope:    stqueue.ScopePath{L1: acctFree, L2: uuid.New(), L4: uuid.New()},
+		BucketID: 1,
+	}
 	ptrProd := stqueue.PointerKey{
-		Scope:    stqueue.ScopePath{L1: acctProd, L2: envProd, L4: uuid.New()},
+		Scope:    stqueue.ScopePath{L1: acctPro, L2: envProd, L4: uuid.New()},
 		BucketID: 1,
 	}
 	ptrPreview := stqueue.PointerKey{
-		Scope:    stqueue.ScopePath{L1: acctProd, L2: envPreview, L4: uuid.New()},
+		Scope:    stqueue.ScopePath{L1: acctPro, L2: envPreview, L4: uuid.New()},
 		BucketID: 1,
 	}
+	require.Equal(t, ssqueue.PriorityAccountEnterprise, hub.EffectivePriority(ptrEnt))
+	require.Equal(t, ssqueue.PriorityAccountFree, hub.EffectivePriority(ptrFree))
 	require.Equal(t, ssqueue.PriorityEnvProduction, hub.EffectivePriority(ptrProd))
 	require.Equal(t, ssqueue.PriorityEnvPreview, hub.EffectivePriority(ptrPreview))
+
+	customShard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClock(clk),
+		ssqueue.WithPriorityProfile(ssqueue.PriorityProfile{
+			AccountEnterprise: 800,
+			EnvProduction:     600,
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, customShard.Close()) })
+	require.Equal(t, ssqueue.PriorityProfile{
+		AccountFree:       ssqueue.PriorityAccountFree,
+		AccountPro:        ssqueue.PriorityAccountPro,
+		AccountEnterprise: 800,
+		EnvProduction:     600,
+		EnvPreview:        ssqueue.PriorityEnvPreview,
+	}, customShard.PriorityProfile())
+	customHub := customShard.LocalBackend().ReadyHub()
+	require.NoError(t, customShard.SetEnterpriseAccountPriority(ctx, acctEnt, 1))
+	require.NoError(t, customShard.SetProductionEnvPriority(ctx, envProd, 1))
+	require.NoError(t, customShard.SetPreviewEnvPriority(ctx, envPreview, 1))
+	require.Equal(t, uint16(800), customHub.EffectivePriority(ptrEnt))
+	require.Equal(t, uint16(600), customHub.EffectivePriority(ptrProd))
+	require.Equal(t, ssqueue.PriorityEnvPreview, customHub.EffectivePriority(ptrPreview))
 
 	// Put ptrLow earlier than ptrHigh so ptrLow is the global earliest-due.
 	nowMS := clk.NowMS()

@@ -2678,8 +2678,8 @@ func TestReadyHub_StrictPerTierPriorityNoDownwardLeakage(t *testing.T) {
 	}
 
 	// Subtest 1: Free-tier escalation immunity.
-	// Free L1 (100) with L4=1000 and Pointer=1000 overrides must stay at L1 weight 100
-	// and never outrank Paying L1 (500).
+	// Free L1 (150) with L4=1000 and Pointer=1000 overrides must stay at L1 weight 150
+	// and never outrank Paying L1 (350).
 	t.Run("FreeTierEscalationImmunity", func(t *testing.T) {
 		sc := newScopeControl()
 		hub := NewReadyHub(clk, 0, 4)
@@ -2727,17 +2727,18 @@ func TestReadyHub_StrictPerTierPriorityNoDownwardLeakage(t *testing.T) {
 				payW++
 			}
 		}
-		// Expected paying weighted share: 500 / (500 + 100) = 83.33%.
+		// Expected paying weighted share: 350 / (350 + 150) = 70.00%.
 		got := float64(payW) / float64(totW)
-		if math.Abs(got-(500.0/600.0)) > 0.03 {
-			t.Fatalf("paying weighted share = %.4f, want ~0.8333", got)
+		wantPay := float64(queue.PriorityAccountPro) / float64(queue.PriorityAccountPro+queue.PriorityAccountFree)
+		if math.Abs(got-wantPay) > 0.03 {
+			t.Fatalf("paying weighted share = %.4f, want ~%.4f", got, wantPay)
 		}
 	})
 
-	// Subtest 2: Paying self-starvation immunity + Prod vs Preview 10:1 within account.
-	// Paying L1 (500) has an older Preview env (L2=50) with a backfill fn (L4=10)
-	// alongside a newer Prod env (L2=500). Paying L1 must retain weight 500 vs Free L1 (100),
-	// and inside Paying L1, Prod must beat Preview 10:1 (90.9%).
+	// Subtest 2: Paying self-starvation immunity + Prod vs Preview 4:1 within account.
+	// Paying L1 (350) has an older Preview env (L2=100) with a backfill fn (L4=10)
+	// alongside a newer Prod env (L2=400). Paying L1 must retain weight 350 vs Free L1 (150),
+	// and inside Paying L1, Prod must beat Preview 4:1 (80.0%).
 	t.Run("PayingSelfStarvationImmunityAndProdVsPreview", func(t *testing.T) {
 		sc := newScopeControl()
 		hub := NewReadyHub(clk, 0, 4)
@@ -2791,12 +2792,14 @@ func TestReadyHub_StrictPerTierPriorityNoDownwardLeakage(t *testing.T) {
 			}
 		}
 		gotPay := float64(payW) / float64(totW)
-		if math.Abs(gotPay-(500.0/600.0)) > 0.025 {
-			t.Fatalf("paying weighted share = %.4f, want ~0.8333", gotPay)
+		wantPay := float64(queue.PriorityAccountPro) / float64(queue.PriorityAccountPro+queue.PriorityAccountFree)
+		if math.Abs(gotPay-wantPay) > 0.025 {
+			t.Fatalf("paying weighted share = %.4f, want ~%.4f", gotPay, wantPay)
 		}
 		gotProdWithinPay := float64(prodW) / float64(prodW+previewW)
-		if math.Abs(gotProdWithinPay-(500.0/550.0)) > 0.025 {
-			t.Fatalf("prod share within paying L1 = %.4f (prod=%d preview=%d), want ~0.9091 (10:1)", gotProdWithinPay, prodW, previewW)
+		wantProd := float64(queue.PriorityEnvProduction) / float64(queue.PriorityEnvProduction+queue.PriorityEnvPreview)
+		if math.Abs(gotProdWithinPay-wantProd) > 0.025 {
+			t.Fatalf("prod share within paying L1 = %.4f (prod=%d preview=%d), want ~%.4f (4:1)", gotProdWithinPay, prodW, previewW, wantProd)
 		}
 	})
 }
@@ -2899,14 +2902,41 @@ func TestTable_PriorityHooksEndToEnd(t *testing.T) {
 	}
 	entTotal := entProdHits + entPrevHits
 	entShare := float64(entTotal) / float64(entTotal+freeHits)
-	// Enterprise (2000) vs Free (100) => 2000/2100 = 95.24%.
-	if math.Abs(entShare-(2000.0/2100.0)) > 0.025 {
-		t.Fatalf("enterprise weighted share = %.4f, want ~0.9524", entShare)
+	// Enterprise (500) vs Free (150) => 500/650 = 76.92%.
+	wantEntShare := float64(queue.PriorityAccountEnterprise) / float64(queue.PriorityAccountEnterprise+queue.PriorityAccountFree)
+	if math.Abs(entShare-wantEntShare) > 0.025 {
+		t.Fatalf("enterprise weighted share = %.4f, want ~%.4f", entShare, wantEntShare)
 	}
 	prodShare := float64(entProdHits) / float64(entTotal)
-	// Prod (500) vs Preview (50) => 500/550 = 90.91%.
-	if math.Abs(prodShare-(500.0/550.0)) > 0.025 {
-		t.Fatalf("prod weighted share within enterprise = %.4f, want ~0.9091", prodShare)
+	// Prod (400) vs Preview (100) => 400/500 = 80.00% (4:1).
+	wantProdShare := float64(queue.PriorityEnvProduction) / float64(queue.PriorityEnvProduction+queue.PriorityEnvPreview)
+	if math.Abs(prodShare-wantProdShare) > 0.025 {
+		t.Fatalf("prod weighted share within enterprise = %.4f, want ~%.4f", prodShare, wantProdShare)
+	}
+
+	// Verify tunable PriorityProfile normalization and partial override builders.
+	customProfile := (queue.PriorityProfile{
+		AccountEnterprise: 900,
+		EnvProduction:     800,
+	}).Normalized()
+	if customProfile.AccountEnterprise != 900 ||
+		customProfile.AccountPro != queue.PriorityAccountPro ||
+		customProfile.AccountFree != queue.PriorityAccountFree ||
+		customProfile.EnvProduction != 800 ||
+		customProfile.EnvPreview != queue.PriorityEnvPreview {
+		t.Fatalf("unexpected normalized PriorityProfile: %+v", customProfile)
+	}
+	if err := tbl.SetScopePriority(ctx, customProfile.EnterpriseAccountPriorityReq(entProd.Scope.L1, 2)); err != nil {
+		t.Fatalf("custom EnterpriseAccountPriorityReq: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, customProfile.ProductionEnvPriorityReq(entProd.Scope.L2, 2)); err != nil {
+		t.Fatalf("custom ProductionEnvPriorityReq: %v", err)
+	}
+	if got := tbl.ResolveScopePriority(queue.ScopeLevelL1, entProd.Scope); got != 900 {
+		t.Fatalf("custom ResolveScopePriority(L1) = %d, want 900", got)
+	}
+	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entProd.Scope); got != 800 {
+		t.Fatalf("custom ResolveScopePriority(L2) = %d, want 800", got)
 	}
 }
 

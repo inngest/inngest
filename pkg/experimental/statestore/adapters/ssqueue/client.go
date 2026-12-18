@@ -26,17 +26,27 @@ const (
 	// buckets its own weight.
 	ScopePriorityPointer ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelPointer)
 
-	// Recommended L1 (account/tenant) billing-tier weights for SetAccountPriorityReq.
+	// Default L1 (account/tenant) billing-tier weights (50% Enterprise / 35% Pro / 15% Free).
+	// Override at runtime via PriorityProfile and WithPriorityProfile.
 	PriorityAccountFree       uint16 = stqueue.PriorityAccountFree
 	PriorityAccountPro        uint16 = stqueue.PriorityAccountPro
 	PriorityAccountEnterprise uint16 = stqueue.PriorityAccountEnterprise
 
-	// Recommended L2 (environment) weights for SetProductionEnvPriorityReq and
-	// SetPreviewEnvPriorityReq so production environments beat preview/branch
-	// environments 10:1 within the same account.
+	// Default L2 (environment) weights (4:1 / 80%-20% Production vs Non-Production
+	// within the same account). Override at runtime via PriorityProfile and WithPriorityProfile.
 	PriorityEnvProduction uint16 = stqueue.PriorityEnvProduction
 	PriorityEnvPreview    uint16 = stqueue.PriorityEnvPreview
 )
+
+// PriorityProfile aliases stqueue.PriorityProfile for tunable L1 account-tier
+// and L2 environment priority weights.
+type PriorityProfile = stqueue.PriorityProfile
+
+// DefaultPriorityProfile returns the default multi-tenant PriorityProfile
+// (Enterprise=500, Pro=350, Free=150; Production=400, Preview=100).
+func DefaultPriorityProfile() PriorityProfile {
+	return stqueue.DefaultPriorityProfile()
+}
 
 // SetScopePriorityReq sets or clears the weight used to choose which ready
 // key-queue bucket supplies work next.  in a weighted pick, a larger weight
@@ -58,10 +68,11 @@ const (
 // backfill functions never drag a paying account's L1 weight down.
 //
 // for multi-tenant setups, use [SetAccountPriorityReq] at L1 (with
-// PriorityAccountFree / PriorityAccountPro / PriorityAccountEnterprise) and
+// PriorityAccountFree / PriorityAccountPro / PriorityAccountEnterprise, or
+// WithPriorityProfile for runtime-tuned weights) and
 // [SetProductionEnvPriorityReq] / [SetPreviewEnvPriorityReq] at L2 so
-// production environments receive 10:1 share over preview environments within
-// the same account.
+// production environments receive 4:1 share over non-production environments
+// within the same account.
 //
 // pass a struct literal to Shard.SetScopePriority.  for L1 through L4, set
 // ScopeID to the ID at that level and leave Pointer nil.  the weight applies
@@ -140,9 +151,9 @@ func SetAccountPriorityReq(accountID [16]byte, priority uint16, version uint64) 
 }
 
 // SetProductionEnvPriorityReq returns an explicit L2 (environment) priority
-// request assigning PriorityEnvProduction (500) so production environments
-// receive 10:1 dispatch preference over preview environments within the same
-// account without affecting cross-account L1 fairness.
+// request assigning PriorityEnvProduction (400) so production environments
+// receive 4:1 (80%/20%) dispatch preference over non-production environments
+// within the same account without affecting cross-account L1 fairness.
 func SetProductionEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorityReq {
 	return SetScopePriorityReq{
 		Level:    ScopePriorityL2,
@@ -154,7 +165,8 @@ func SetProductionEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorit
 }
 
 // SetPreviewEnvPriorityReq returns an explicit L2 (environment) priority
-// request assigning PriorityEnvPreview (50) for preview or branch environments.
+// request assigning PriorityEnvPreview (100) for non-production (preview or
+// branch) environments.
 func SetPreviewEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorityReq {
 	return SetScopePriorityReq{
 		Level:    ScopePriorityL2,
