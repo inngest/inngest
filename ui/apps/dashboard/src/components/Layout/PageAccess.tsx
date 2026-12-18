@@ -12,6 +12,7 @@ const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/env/$envSlug/unattached-syncs/': 'apps:read:list_syncs',
   '/_authed/env/$envSlug/apps/sync-new': 'apps:write:sync',
   '/_authed/env/$envSlug/apps/$externalID': 'apps:read:get',
+  '/_authed/env/$envSlug/apps/$externalID/syncs/': 'apps:read:list_syncs',
   '/_authed/env/$envSlug/functions/': 'functions:read:list',
   '/_authed/env/$envSlug/functions/$slug': 'functions:read:get',
   '/_authed/env/$envSlug/functions/$slug/runs/': 'runs:read:list',
@@ -25,10 +26,14 @@ const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/env/$envSlug/runs/$runID/': 'runs:read:get',
   '/_authed/env/$envSlug/event-types/': 'events:read:list',
   '/_authed/env/$envSlug/event-types/$eventTypeName': 'events:read:get',
+  '/_authed/env/$envSlug/event-types/$eventTypeName/events/':
+    'events:read:list',
   '/_authed/env/$envSlug/events/': 'events:read:list',
   '/_authed/env/$envSlug/events/$eventID/': 'events:read:get',
   '/_authed/env/$envSlug/sessions/': 'sessions:read:list',
   '/_authed/env/$envSlug/sessions/$sessionKey/': 'sessions:read:list',
+  '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/':
+    'sessions:read:list',
   '/_authed/env/$envSlug/metrics/': 'metrics:read:get',
   '/_authed/env/$envSlug/insights/': 'insights:read:query',
   '/_authed/env/$envSlug/ai-overview/': 'insights:read:query',
@@ -88,9 +93,11 @@ export function PageAccess({ children }: { children: ReactNode }) {
   const required = useMatches({
     select: (matches) =>
       matches.flatMap(({ routeId }) => {
-        const permission = routeId.startsWith('/_authed/settings/integrations/')
-          ? 'integrations:read:get'
-          : permissions[routeId];
+        const permission =
+          routeId.startsWith('/_authed/settings/integrations/') ||
+          routeId.startsWith('/_authed/integrations/vercel/')
+            ? 'integrations:read:get'
+            : permissions[routeId];
         return permission ? [permission] : [];
       }),
   });
