@@ -39,6 +39,12 @@ const (
 	// Lower: faster anti-starvation drain of rotated candidates, at the cost of
 	// giving a larger share of picks to overflowed buckets over top-priority ones.
 	DefaultReadyHubRotationDispatchInterval uint64 = 4
+	// readyHubReclaimThreshold is the high-water entry count above which
+	// ReadyHub re-allocates fresh maps and drops oversized slice backing arrays
+	// upon draining back to zero entries (or on a small SyncReadyBounded reset),
+	// preventing Go map buckets and heap slices from retaining burst peak memory
+	// indefinitely.
+	readyHubReclaimThreshold = 4096
 )
 
 var (
@@ -864,6 +870,7 @@ type ReadyHub struct {
 	lastCutoffMS      int64
 	selectableMaxHeap globalReadyMaxHeap
 	selectableCount   int
+	peakReadyLen      int
 
 	// Intrusive FIFO queue of selectable entries admitted or refreshed by
 	// rotating overflow probes. Every entry in this list is already inside
@@ -1699,6 +1706,34 @@ func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
 func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
 	h.ready[e.ptr] = e
 	h.scopeTotalCount[e.ptr.Scope.L4]++
+	if n := len(h.ready); n > h.peakReadyLen {
+		h.peakReadyLen = n
+	}
+}
+
+// reclaimEmptyStorageLocked releases oversized map bucket arrays and slice
+// backing arrays once ReadyHub drains completely after a large burst. Caller
+// holds h.mu and must not be iterating over h.ready, h.groups, or
+// h.scopeTotalCount.
+func (h *ReadyHub) reclaimEmptyStorageLocked() {
+	if len(h.ready) != 0 || len(h.deferred) != 0 || len(h.groups) != 0 || h.peakReadyLen < readyHubReclaimThreshold {
+		return
+	}
+	h.ready = make(map[queue.PointerKey]*readyEntry)
+	h.deferred = make(map[queue.PointerKey]*readyEntry)
+	h.scopeDeferredMax = make(map[[16]byte]*scopeDeferredMaxHeap)
+	h.scopeTotalCount = make(map[[16]byte]int)
+	h.groups = make(map[[16]byte]*l4ReadyGroup)
+	h.dueTree.groups = nil
+	h.dueTree.bit = nil
+	h.dueTree.totalWeight = 0
+	h.dueMinHeap = nil
+	h.dueMaxHeap = nil
+	h.futureHeap = nil
+	h.selectableMaxHeap = nil
+	h.deferredHeap = nil
+	h.deferredMaxHeap = nil
+	h.peakReadyLen = 0
 }
 
 func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
@@ -1716,6 +1751,9 @@ func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
 			delete(h.scopeTotalCount, l4)
 		} else {
 			h.scopeTotalCount[l4] = n
+		}
+		if len(h.ready) == 0 {
+			h.reclaimEmptyStorageLocked()
 		}
 	}
 }
@@ -2560,6 +2598,9 @@ func (h *ReadyHub) SyncReadyBounded(
 	clear(h.deferredMaxHeap)
 	h.deferredMaxHeap = h.deferredMaxHeap[:0]
 	h.selectableCount = 0
+	if h.peakReadyLen >= readyHubReclaimThreshold && len(events) < h.peakReadyLen/4 {
+		h.reclaimEmptyStorageLocked()
+	}
 	h.dispatchesSinceRotate = 0
 	h.claimsSinceProbe.Store(0)
 	h.syncGen++

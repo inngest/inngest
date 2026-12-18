@@ -1756,3 +1756,121 @@ func BenchmarkReadyHubSelectNextIntraL4(b *testing.B) {
 		}
 	}
 }
+
+func TestReadyHub_EmptyStateMemoryReclamationAndRepeatedBursts(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	const burstN = readyHubReclaimThreshold + 1000
+
+	// 1. Repeated burst -> select -> full drain -> empty reclamation -> refill cycles.
+	for cycle := range 3 {
+		dueAt := nowMS + int64((cycle+1)*10_000)
+		for i := range burstN {
+			ptr := testReadyHubPtrID(uint32(i+1), 1)
+			ev := queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  ptr,
+				MinAtMS:  dueAt,
+				Count:    1,
+				Priority: uint16(100 + (i % 100)),
+			}
+			// Mix in some deferred entries on odd cycles.
+			if cycle == 1 && i%10 == 0 {
+				ev.AwaitingConfirm = true
+				ev.ProvisionalLeaseUntilMS = dueAt + 500
+			}
+			hub.OnReadyEvent(ev)
+		}
+		if hub.Len() != burstN {
+			t.Fatalf("cycle %d: Len()=%d, want %d", cycle, hub.Len(), burstN)
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("cycle %d after fill: VerifyInvariants: %v", cycle, err)
+		}
+
+		// Promote and pick a few items.
+		for range 16 {
+			if _, _, _, _, ok := hub.SelectNext(dueAt, 0); !ok {
+				t.Fatalf("cycle %d: expected due work at %d", cycle, dueAt)
+			}
+		}
+
+		// Drain every single entry via Empty events.
+		for i := range burstN {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:    queue.ReadyEventEmpty,
+				Pointer: testReadyHubPtrID(uint32(i+1), 1),
+			})
+		}
+		if hub.Len() != 0 {
+			t.Fatalf("cycle %d after drain: Len()=%d, want 0", cycle, hub.Len())
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("cycle %d after drain: VerifyInvariants: %v", cycle, err)
+		}
+
+		hub.mu.Lock()
+		if hub.peakReadyLen != 0 {
+			got := hub.peakReadyLen
+			hub.mu.Unlock()
+			t.Fatalf("cycle %d: peakReadyLen=%d after empty drain, want 0", cycle, got)
+		}
+		if cap(hub.selectableMaxHeap) != 0 || cap(hub.deferredHeap) != 0 || cap(hub.deferredMaxHeap) != 0 {
+			cSel, cDef, cDefMax := cap(hub.selectableMaxHeap), cap(hub.deferredHeap), cap(hub.deferredMaxHeap)
+			hub.mu.Unlock()
+			t.Fatalf("cycle %d: slices not reclaimed after drain: selectableMax=%d deferred=%d deferredMax=%d",
+				cycle, cSel, cDef, cDefMax)
+		}
+		hub.mu.Unlock()
+
+		// Empty hub must return ok=false, nextWake=0 cleanly.
+		if _, _, wake, _, ok := hub.SelectNext(dueAt, 0); ok || wake != 0 {
+			t.Fatalf("cycle %d empty SelectNext = (ok=%v, wake=%d), want (false, 0)", cycle, ok, wake)
+		}
+	}
+
+	// 2. SyncReadyBounded small reset after a large burst must also reclaim cleanly
+	// and preserve exact state for the surviving seeded entries.
+	dueAt := nowMS + 50_000
+	for i := range burstN {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(uint32(i+1), 1),
+			MinAtMS:  dueAt,
+			Count:    1,
+			Priority: 100,
+		})
+	}
+	if _, _, _, _, ok := hub.SelectNext(dueAt, 0); !ok {
+		t.Fatal("expected due work before SyncReadyBounded reset")
+	}
+
+	keep1 := testReadyHubPtrID(999_001, 1)
+	keep2 := testReadyHubPtrID(999_002, 1)
+	hub.SyncReady([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: keep1, MinAtMS: dueAt, Count: 1, Priority: 200},
+		{Kind: queue.ReadyEventReady, Pointer: keep2, MinAtMS: dueAt + 500, Count: 1, Priority: 150, AwaitingConfirm: true, ProvisionalLeaseUntilMS: dueAt + 1000},
+	})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("after SyncReady reset: VerifyInvariants: %v", err)
+	}
+	if hub.Len() != 2 {
+		t.Fatalf("after SyncReady reset: Len()=%d, want 2", hub.Len())
+	}
+	hub.mu.Lock()
+	if cap(hub.selectableMaxHeap) >= burstN {
+		c := cap(hub.selectableMaxHeap)
+		hub.mu.Unlock()
+		t.Fatalf("SyncReady small reset retained oversized selectableMaxHeap cap=%d", c)
+	}
+	hub.mu.Unlock()
+
+	gotPtr, gotPrio, _, _, ok := hub.SelectNext(dueAt, 0)
+	if !ok || gotPtr != keep1 || gotPrio != 200 {
+		t.Fatalf("SelectNext after SyncReady reset = (%+v, %d, ok=%v), want keep1/200", gotPtr, gotPrio, ok)
+	}
+}
