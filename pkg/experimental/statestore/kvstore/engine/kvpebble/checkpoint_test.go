@@ -11,6 +11,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/stretchr/testify/require"
@@ -23,8 +24,10 @@ var checkpointFile = regexp.MustCompile(
 
 func TestCheckpoint(t *testing.T) {
 	fs := vfs.NewMem()
+	scheduler := pebblecompaction.New(1, 0)
 	e := memEngine(t, Options{
-		FS: fs,
+		FS:          fs,
+		Compactions: scheduler,
 	})
 	a := mustKey(t, 1, kvstore.KindValue, "ns", "a")
 	b := mustKey(t, 1, kvstore.KindValue, "ns", "b")
@@ -77,8 +80,10 @@ func TestCheckpoint(t *testing.T) {
 			require.Equal(t, int(e.l0StopWritesThreshold), opts.L0StopWritesThreshold)
 		}
 	}
+	// Pebble can merge the two SST files before the checkpoint links them.
+	require.Contains(t, []int{1, 2}, kinds["sst"])
+	delete(kinds, "sst")
 	require.Equal(t, map[string]int{
-		"sst":             2,
 		"blob":            1,
 		"log":             1,
 		"manifest":        1,
@@ -99,10 +104,12 @@ func TestCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 
 	c, err := OpenCheckpoint(Options{
-		Dir: "ckpt",
-		FS:  fs,
+		Dir:         "ckpt",
+		FS:          fs,
+		Compactions: scheduler,
 	})
 	require.NoError(t, err)
+	require.Equal(t, 2, scheduler.Stats().RegisteredDBs)
 	require.EqualValues(t, 2, c.AppliedLSN())
 	m, v, ok, err := c.Get(a)
 	require.NoError(t, err)
@@ -119,6 +126,7 @@ func TestCheckpoint(t *testing.T) {
 	// an engine from a checkpoint takes the stream from its applied LSN.
 	require.NoError(t, c.Apply([]kvengine.Mutation{put(a, 2, []byte("two"))}, 3))
 	require.NoError(t, c.Close())
+	require.Equal(t, 1, scheduler.Stats().RegisteredDBs)
 
 	t.Run("the directory exists", func(t *testing.T) {
 		_, err := e.Checkpoint("ckpt")

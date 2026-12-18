@@ -337,6 +337,19 @@ func nodeCommand() *cli.Command {
 				Sources:  env("RUN_INDEX_BUDGET_BYTES"),
 				Usage:    "Node-wide off-heap byte budget shared across mounted RunIndex tables (0 auto-derives from cgroup/host RAM).",
 			},
+			&cli.IntFlag{
+				Name:     "pebble-max-concurrent-compactions",
+				Category: catMemoryDisk,
+				Sources:  env("PEBBLE_MAX_CONCURRENT_COMPACTIONS"),
+				Value:    cluster.DefaultPebbleMaxConcurrentCompactions,
+				Usage:    "Maximum concurrent Pebble compactions scheduled across KV, Idem and ColdIndex on this node. Zero uses the default.",
+			},
+			&cli.IntFlag{
+				Name:     "pebble-target-byte-deletion-rate",
+				Category: catMemoryDisk,
+				Sources:  env("PEBBLE_TARGET_BYTE_DELETION_RATE"),
+				Usage:    "Target bytes per second for obsolete SST file deletions per Pebble DB. Zero disables pacing.",
+			},
 			&cli.Int64Flag{
 				Name:     "idem-pebble-cache-bytes",
 				Category: catMemoryDisk,
@@ -347,7 +360,7 @@ func nodeCommand() *cli.Command {
 				Name:     "kv-cache-bytes",
 				Category: catMemoryDisk,
 				Sources:  env("KV_CACHE_BYTES"),
-				Usage:    "Shared Pebble cache size in bytes for KV shards and queue cold indexes. 0 sizes the cache automatically with a 1 GiB minimum. Must cover kvReplicas*2*kv-memtable-bytes + queueReplicas*2*queue-cold-index-memtable-bytes + 256 MiB for blocks.",
+				Usage:    "Shared Pebble cache size in bytes for KV shards and queue cold indexes. 0 sizes the cache automatically with a 1 GiB minimum. Must cover kvReplicas*3*kv-memtable-bytes + queueReplicas*2*queue-cold-index-memtable-bytes + 256 MiB for blocks.",
 			},
 			&cli.IntFlag{
 				Name:     "kv-memtable-bytes",
@@ -702,6 +715,8 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			RunHighWaterMark:                cmd.Float64("run-high-watermark"),
 			RunMaintInterval:                cmd.Duration("run-maint-interval"),
 			RunIndexBudgetBytes:             cmd.Int64("run-index-budget-bytes"),
+			PebbleMaxConcurrentCompactions:  cmd.Int("pebble-max-concurrent-compactions"),
+			PebbleTargetByteDeletionRate:    cmd.Int("pebble-target-byte-deletion-rate"),
 			IdemPebbleCacheBytes:            cmd.Int64("idem-pebble-cache-bytes"),
 			KVCacheBytes:                    cmd.Int64("kv-cache-bytes"),
 			KVMemTableBytes:                 cmd.Int("kv-memtable-bytes"),

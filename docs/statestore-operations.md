@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (204 Metrics)](#4-complete-metrics-reference-204-metrics)
+4. [Complete Metrics Reference (208 Metrics)](#4-complete-metrics-reference-208-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
    - [6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes](#66-16h-soak-findings-operational-gotchas-backpressure--recent-fixes)
@@ -152,6 +152,8 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `1ms`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=1ms` and LZ4 enabled.  With `WALKeepReplayBytes=0`, reclaim runs every `30s` and on startup. |
 | **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `clamp(10% free, 2 GiB, 16 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
+| **Pebble compactions** | `--pebble-max-concurrent-compactions` | `4` per node | KV, Idem and Queue ColdIndex share the slots.  Zero selects the default.  Pebble schedules flushes, downloads and delete-only compactions separately. |
+| **Pebble file deletion** | `--pebble-target-byte-deletion-rate` | `0` (disabled) | Target bytes per second per DB for obsolete SST files.  Pebble can exceed the target when space runs low or obsolete files accumulate. |
 | **KV, Queue & Idem Caches** | `--kv-cache-bytes`, `--kv-memtable-bytes`, `--idem-pebble-cache-bytes` | auto (`8%` mixed / `15%` Queue-only / `50%` KV-only) / `20 MiB` / auto (`>= 128 MiB`) | Queue-only nodes auto-size `45%` QueueArena + `5%` Finalize + `15%` ColdIndex Pebble (`9.6 GiB` on `64 GiB` RAM) to keep `'i'` 10-bit Bloom filters resident at billion-item cold scale; override `--kv-cache-bytes` upward for extreme cold backlogs |
 | **Replication** | `--ack-timeout`, `--repl-max-in-flight`, `--repl-max-in-flight-bulk`, `--repl-max-bulk-batch-bytes`, `--max-concurrent-catchups` | `100ms` (`2s` KV) / `4` / `2` / `4 MiB` / `4` per pool | Run shards have one catchup pool.  Idem, KV and queue shards share the other.  A mixed node can run up to 8 catchups by default.  The node byte budget is `clamp(RAM/16, 16M, 512M)` and the per-shard in-flight budget is `clamp(RAM/(40*shards), 1M, 8M)`. |
 | **Snapshot bandwidth** | `--catchup-bandwidth-bytes-per-sec`, `--catchup-flush-bytes-per-sec` | `256 MiB/s` per follower node / `128 MiB/s` per run snapshot flush | Both pools share the follower download limit.  Each concurrent run snapshot flush on the primary has its own limit.  Set either flag to zero for its default or a negative value to disable that limit. |
@@ -162,7 +164,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (204 Metrics)
+## 4. Complete Metrics Reference (208 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -249,7 +251,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_cold_defrag_aborts_total` | Counter | — | Safety aborts included in `cold_defrags_total{result="err"}` |
 | `inngest_statestore_cold_halted` | Gauge | — | **Must be `0`**; `1` = fatal NVMe/cold I/O error halted cold tier |
 
-### 4.3 Shared WAL & Disk (13 Metrics)
+### 4.3 Shared WAL & Disk (17 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -266,6 +268,17 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_disk_free_bytes` | Gauge (`By`) | `volume` | Free bytes per volume (`volume="wal"` or `volume="data"`); keep `> 30%` of total |
 | `inngest_statestore_disk_total_bytes` | Gauge (`By`) | `volume` | Total bytes per volume (`volume="wal"` or `volume="data"`) |
 | `inngest_statestore_disk_full` | Gauge | `volume` | **`0`**; `1` when that volume (`volume="wal"` or `volume="data"`) tripped the disk-full write admission latch |
+| `inngest_statestore_pebble_compaction_limit` | Gauge | None | Maximum concurrent compactions the node scheduler permits |
+| `inngest_statestore_pebble_compaction_slots_in_use` | Gauge | None | Slots reserved or in use across all DBs on this node |
+| `inngest_statestore_pebble_compaction_waiting_dbs` | Gauge | None | DBs waiting for a node slot that have room under their own limit |
+| `inngest_statestore_pebble_compaction_registered_dbs` | Gauge | None | Open DBs on this scheduler, including temporary opens during snapshot installs |
+
+Compare nodes with similar write rates.  If all slots stay busy and DBs keep waiting,
+check `inngest_statestore_pebble_compaction_debt_bytes` and
+`inngest_statestore_pebble_l0_files` by `shard_kind`.  If both keep growing,
+test a higher limit on one node and compare WAL fsync p99 with its peers.
+Track KV stalls by reason.  A memtable stall means a writer waited for a flush.
+An L0 stall means a writer waited for compaction.
 
 ### 4.4 KV & Idempotency Storage (25 Metrics)
 

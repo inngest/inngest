@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -210,7 +211,8 @@ type PebbleColdIndexOptions struct {
 	FS vfs.FS
 	// Cache is an optional shared Pebble block cache. Nil lets Pebble create a
 	// small private cache for this index.
-	Cache *pebble.Cache
+	Cache       *pebble.Cache
+	Compactions *pebblecompaction.Scheduler
 	// MemTableBytes is the Pebble memtable size. Zero defaults to
 	// DefaultColdIndexMemTableBytes (4 MiB).
 	MemTableBytes uint64
@@ -346,7 +348,7 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 			FormatMajorVersion: pebble.FormatNewest,
 			Logger:             quietColdIndexLogger{},
 		}
-		roDB, roErr := pebble.Open(p.opts.Dir, roOpts)
+		roDB, roErr := p.opts.Compactions.Open(p.opts.Dir, roOpts)
 		if roErr != nil {
 			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, roErr)
 		}
@@ -411,7 +413,7 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 	po.Levels[0].IndexBlockSize = coldIdxIndexBlockBytes
 	po.Levels[0].FilterPolicy = bloom.FilterPolicy(coldIdxBloomBitsPerKey)
 
-	db, err := pebble.Open(p.opts.Dir, po)
+	db, err := p.opts.Compactions.Open(p.opts.Dir, po)
 	if err != nil {
 		return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, err)
 	}

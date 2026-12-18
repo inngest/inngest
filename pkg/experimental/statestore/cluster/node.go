@@ -24,6 +24,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -50,19 +51,23 @@ const (
 	minTableRefreshInterval             = 250 * time.Millisecond
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
 	// tombstones when an Idem shard gets a new primary or term.
-	idemRecoveryReemitWindow     = 10 * time.Minute
+	idemRecoveryReemitWindow      = 10 * time.Minute
 	defaultWALReclaimInterval     = 30 * time.Second
 	defaultFastWALReclaimInterval = 2 * time.Second
 	defaultShardReclaimTimeout    = 5 * time.Second
-	minReconcileRetryBackoff     = 250 * time.Millisecond
-	maxReconcileRetryBackoff     = 2 * time.Second
-	defaultCatchupInitialBackoff = 100 * time.Millisecond
-	defaultCatchupMaxBackoff     = 5 * time.Second
-	defaultTopKSampleRate        = 16
+	minReconcileRetryBackoff      = 250 * time.Millisecond
+	maxReconcileRetryBackoff      = 2 * time.Second
+	defaultCatchupInitialBackoff  = 100 * time.Millisecond
+	defaultCatchupMaxBackoff      = 5 * time.Second
+	defaultTopKSampleRate         = 16
 
 	// DefaultRunMaintInterval is the default background maintenance cadence
 	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
 	DefaultRunMaintInterval = 5 * time.Second
+
+	// DefaultPebbleMaxConcurrentCompactions limits disk work that competes
+	// with WAL syncs as the node mounts more shards.
+	DefaultPebbleMaxConcurrentCompactions = 4
 
 	// DefaultIdemPebbleCacheBytes is the default shared Pebble block cache size
 	// across disk-backed IdemStore shards on a node (128 MiB, covering 4 default
@@ -289,6 +294,13 @@ type NodeConfig struct {
 
 	EngineOpts []engine.Option
 
+	// PebbleMaxConcurrentCompactions shares one limit across KV, Idem and
+	// ColdIndex.  zero uses DefaultPebbleMaxConcurrentCompactions.
+	PebbleMaxConcurrentCompactions int
+	// PebbleTargetByteDeletionRate sets the target in bytes per second per DB
+	// for obsolete SST files.  zero disables pacing.
+	PebbleTargetByteDeletionRate int
+
 	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes across
 	// disk-backed ShardKindIdem shards mounted on this node. Zero defaults to
 	// DefaultIdemPebbleCacheBytes (128 MiB).
@@ -471,6 +483,12 @@ func (c NodeConfig) validateRunConfig() error {
 }
 
 func (c NodeConfig) validateBudgetAndAdmissionConfig() error {
+	if c.PebbleMaxConcurrentCompactions < 0 {
+		return fmt.Errorf("cluster: NodeConfig.PebbleMaxConcurrentCompactions must be >= 0 (got %d): %w", c.PebbleMaxConcurrentCompactions, statestore.ErrInvalidArg)
+	}
+	if c.PebbleTargetByteDeletionRate < 0 {
+		return fmt.Errorf("cluster: NodeConfig.PebbleTargetByteDeletionRate must be >= 0 (got %d): %w", c.PebbleTargetByteDeletionRate, statestore.ErrInvalidArg)
+	}
 	if c.NodeMemoryTotalBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.NodeMemoryTotalBytes must be >= 0 (got %d): %w", c.NodeMemoryTotalBytes, statestore.ErrInvalidArg)
 	}
@@ -536,6 +554,9 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.TopKSampleRate <= 0 {
 		c.TopKSampleRate = defaultTopKSampleRate
+	}
+	if c.PebbleMaxConcurrentCompactions == 0 {
+		c.PebbleMaxConcurrentCompactions = DefaultPebbleMaxConcurrentCompactions
 	}
 	if c.IdemPebbleCacheBytes == 0 {
 		c.IdemPebbleCacheBytes = DefaultIdemPebbleCacheBytes
@@ -833,6 +854,8 @@ type Node struct {
 	idemReemitPending map[uint32]struct{}
 	idemReemitWake    chan struct{}
 
+	pebbleCompactions *pebblecompaction.Scheduler
+
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
@@ -981,6 +1004,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
+		pebbleCompactions:    pebblecompaction.New(cfg.PebbleMaxConcurrentCompactions, cfg.PebbleTargetByteDeletionRate),
 		cfg:                  cfg,
 		clock:                cfg.Clock,
 		logger:               cfg.Logger,
@@ -4127,6 +4151,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 				idemCfg.PebbleDir = fmt.Sprintf("shard-%d/idem", sr.ShardID)
 			}
 			idemCfg.PebbleSharedCache = n.getOrCreateIdemCache()
+			idemCfg.PebbleCompactions = n.pebbleCompactions
 			idemCfg.PebbleCacheBytes = n.cfg.IdemPebbleCacheBytes
 			idemCfg.PebbleMemTableBytes = n.cfg.IdemPebbleMemTableBytes
 			idemCfg.PebbleFS = n.cfg.IdemPebbleFS

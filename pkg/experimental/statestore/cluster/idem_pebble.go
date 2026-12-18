@@ -18,6 +18,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -195,6 +196,7 @@ type idemPebbleBackend struct {
 	dir                 string
 	fs                  vfs.FS
 	mgr                 *pebblesnap.Manager
+	compactions         *pebblecompaction.Scheduler
 	cache               *pebble.Cache
 	ownedCache          *pebble.Cache
 	memTableBytes       uint64
@@ -296,6 +298,7 @@ func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBacken
 		dir:                 dir,
 		fs:                  fs,
 		mgr:                 mgr,
+		compactions:         cfg.PebbleCompactions,
 		cache:               cache,
 		ownedCache:          ownedCache,
 		memTableBytes:       uint64(memTableBytes),
@@ -532,7 +535,7 @@ func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, 
 			return nil, 0, 0, 0, fmt.Errorf("cluster: mkdir idem pebble parent dir: %w", err)
 		}
 		if err := p.mgr.EnsureInitialized(func(initDir string) error {
-			initDB, err := pebble.Open(initDir, p.pebbleOptions(false))
+			initDB, err := p.compactions.Open(initDir, p.pebbleOptions(false))
 			if err != nil {
 				return fmt.Errorf("cluster: init idem pebble db %s: %w", initDir, err)
 			}
@@ -545,7 +548,7 @@ func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, 
 		}
 	}
 
-	db, err := pebble.Open(p.dir, p.pebbleOptions(mustExist))
+	db, err := p.compactions.Open(p.dir, p.pebbleOptions(mustExist))
 	if err != nil {
 		return nil, 0, 0, 0, fmt.Errorf("cluster: open idem pebble db %s: %w", p.dir, err)
 	}
@@ -572,7 +575,7 @@ func (p *idemPebbleBackend) readStagedMeta() (term, lsn, hash uint64, err error)
 		FormatMajorVersion: pebble.FormatNewest,
 		Logger:             idemQuietLogger{},
 	}
-	roDB, err := pebble.Open(installDir, roOpts)
+	roDB, err := p.compactions.Open(installDir, roOpts)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("cluster: open staged idem pebble db %s: %w", installDir, err)
 	}
@@ -1500,7 +1503,7 @@ func (s *IdemStore) handleMarkedPebbleStartupLocked() error {
 func (s *IdemStore) stagePebbleRestoreLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64) error {
 	p := s.pebble
 	installDir := p.installDirPath()
-	db, err := pebble.Open(installDir, p.pebbleOptions(false))
+	db, err := p.compactions.Open(installDir, p.pebbleOptions(false))
 	if err != nil {
 		return fmt.Errorf("cluster: open idem pebble restore staging %s: %w", installDir, err)
 	}

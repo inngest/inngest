@@ -368,6 +368,8 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	require.NoError(t, err)
 
 	n, err := NewNode(NodeConfig{
+		PebbleMaxConcurrentCompactions: 2,
+
 		NodeID:                      "n-admission-pebble",
 		Addr:                        "n-admission-pebble:9000",
 		BootID:                      "boot-pebble",
@@ -397,6 +399,22 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	})
 
 	require.NoError(t, n.ReconcileTable(ctx, tbl))
+	checkScheduler := func(limit, registered int64) {
+		t.Helper()
+		for suffix, want := range map[string]int64{
+			"limit":          limit,
+			"registered_dbs": registered,
+			"slots_in_use":   0,
+			"waiting_dbs":    0,
+		} {
+			value, ok := clusterGaugeValue(t, "inngest_statestore_pebble_compaction_"+suffix, nil)
+			require.True(t, ok, suffix)
+			require.Equal(t, want, value, suffix)
+		}
+	}
+	n.FlushMetrics(ctx, true)
+	checkScheduler(2, 3)
+
 	// Grant primary leases to all mounted RF=1 replicas so writes commit immediately.
 	n.mu.RLock()
 	kvSID := tbl.KVShardIDs[0]
@@ -521,8 +539,10 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	st := n.Status()
 	require.Greater(t, st.PebbleL0Files, int64(0), "expected Node.Status().PebbleL0Files > 0")
 
-	// Shutdown flush must zero all 15 Pebble compaction gauges cleanly.
+	require.Equal(t, 2, st.PebbleCompactionLimit)
+	require.Equal(t, 3, st.PebbleCompactionRegisteredDBs)
 	n.FlushMetrics(ctx, false)
+	checkScheduler(0, 0)
 	for _, kind := range []string{"kv", "idem", "queue"} {
 		tags := map[string]string{"shard_kind": kind}
 		for _, metricName := range []string{

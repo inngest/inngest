@@ -21,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -86,6 +87,7 @@ type IdemStoreConfig struct {
 	// shards on a node. When non-nil, it is preferred over PebbleCacheBytes and
 	// remains owned by the caller.
 	PebbleSharedCache *pebble.Cache
+	PebbleCompactions *pebblecompaction.Scheduler
 	// PebbleMemTableBytes configures the Pebble memtable size (defaults to
 	// 8 MiB if <= 0).
 	PebbleMemTableBytes int64

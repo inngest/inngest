@@ -76,6 +76,11 @@ type NodeStatus struct {
 	LastTombstoneErr           string                        `json:"last_tombstone_err,omitempty"`
 	Transport                  *tcp.TransportMetricsSnapshot `json:"transport,omitempty"`
 	Controller                 *ControllerDebug              `json:"controller,omitempty"`
+
+	PebbleCompactionLimit         int `json:"pebble_compaction_limit"`
+	PebbleCompactionSlotsInUse    int `json:"pebble_compaction_slots_in_use"`
+	PebbleCompactionWaitingDBs    int `json:"pebble_compaction_waiting_dbs"`
+	PebbleCompactionRegisteredDBs int `json:"pebble_compaction_registered_dbs"`
 }
 
 // PeerReplDebug reports live replication progress and latency for one peer
@@ -341,6 +346,13 @@ func (n *Node) Status() NodeStatus {
 			runOver, queueOver := mountedShardArenaOverLimitBytes(ms)
 			out.ArenaOverLimitBytes += runOver + queueOver
 		}
+	}
+	if !closed && n.pebbleCompactions != nil {
+		scheduler := n.pebbleCompactions.Stats()
+		out.PebbleCompactionLimit = scheduler.Limit
+		out.PebbleCompactionSlotsInUse = scheduler.InUse
+		out.PebbleCompactionWaitingDBs = scheduler.WaitingDBs
+		out.PebbleCompactionRegisteredDBs = scheduler.RegisteredDBs
 	}
 	out.PebbleCompactionDebtBytes = pebbleCompact.debtBytes
 	out.PebbleL0Files = pebbleCompact.l0Files

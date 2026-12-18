@@ -276,6 +276,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 			Dir:           idxDir,
 			FS:            pfs,
 			Cache:         sharedCache,
+			Compactions:   n.pebbleCompactions,
 			MemTableBytes: uint64(n.cfg.QueueColdIndexMemTableBytes),
 			Logger:        n.logger,
 		})

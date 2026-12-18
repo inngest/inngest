@@ -3,6 +3,9 @@ package cluster
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +31,39 @@ func makeSimShardFSFactory(seed uint64) ShardFSFactory {
 			sim.NewSimFS(sim.NewRand(base + 2)),
 			sim.NewSimFS(sim.NewRand(base + 3)),
 			nil
+	}
+}
+
+func TestNodePebbleCompactionOptions(t *testing.T) {
+	const rate = 32 << 20
+	dir := t.TempDir()
+	n, err := NewNode(NodeConfig{
+		NodeID:                       "n1",
+		DataDir:                      dir,
+		KeyTTL:                       time.Hour,
+		PebbleTargetByteDeletionRate: rate,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Close()) })
+	require.Equal(t, DefaultPebbleMaxConcurrentCompactions, n.cfg.PebbleMaxConcurrentCompactions)
+	rows := []ShardRow{
+		{ShardID: 1, Kind: ShardKindIdem},
+		{ShardID: 2, Kind: ShardKindKV},
+		{ShardID: 3, Kind: ShardKindQueue},
+	}
+	_, errs, _ := n.mountShardsParallel(rows)
+	for _, row := range rows {
+		require.NoError(t, errs[row.ShardID])
+	}
+	require.Equal(t, len(rows), n.pebbleCompactions.Stats().RegisteredDBs)
+	for _, path := range []string{"shard-1/idem", "shard-2/kv", "shard-3/queue-idx"} {
+		files, err := filepath.Glob(filepath.Join(dir, path, "OPTIONS-*"))
+		require.NoError(t, err)
+		require.NotEmpty(t, files, path)
+		data, err := os.ReadFile(files[len(files)-1])
+		require.NoError(t, err)
+		require.Contains(t, string(data), fmt.Sprintf("\n  min_deletion_rate=%d\n", rate), path)
+		require.Contains(t, string(data), fmt.Sprintf("\n  bytes_per_sync=%d\n", 512<<10), path)
 	}
 }
 
@@ -114,6 +150,8 @@ func TestNodeConfigBudgetAndDiskValidation(t *testing.T) {
 		mutate func(*NodeConfig)
 		substr string
 	}{
+		{name: "negative_compactions", mutate: func(c *NodeConfig) { c.PebbleMaxConcurrentCompactions = -1 }, substr: "PebbleMaxConcurrentCompactions"},
+		{name: "negative_deletion_rate", mutate: func(c *NodeConfig) { c.PebbleTargetByteDeletionRate = -1 }, substr: "PebbleTargetByteDeletionRate"},
 		{name: "negative_node_mem", mutate: func(c *NodeConfig) { c.NodeMemoryTotalBytes = -1 }, substr: "NodeMemoryTotalBytes"},
 		{name: "negative_run_arena_budget", mutate: func(c *NodeConfig) { c.NodeRunArenaBudgetBytes = -1 }, substr: "NodeRunArenaBudgetBytes"},
 		{name: "negative_queue_arena_budget", mutate: func(c *NodeConfig) { c.NodeQueueArenaBudgetBytes = -1 }, substr: "NodeQueueArenaBudgetBytes"},

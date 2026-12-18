@@ -10,6 +10,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
@@ -2502,6 +2503,15 @@ func (n *Node) flushShardHealthMetrics(
 	counter(metrics.IncrStatestoreIdemPebbleBgErrorsCounter, idemPebbleFlushDelta, map[string]any{"kind": "flush"})
 	counter(metrics.IncrStatestoreIdemPebbleBgErrorsCounter, idemOtherBgDelta, map[string]any{"kind": "other"})
 	counter(metrics.IncrStatestoreIdemPebbleWriteStallsCounter, idemWriteStallsDelta, nil)
+
+	var scheduler pebblecompaction.Stats
+	if open && !closed && n.pebbleCompactions != nil {
+		scheduler = n.pebbleCompactions.Stats()
+	}
+	gauge(metrics.GaugeStatestorePebbleCompactionLimit, int64(scheduler.Limit), nil)
+	gauge(metrics.GaugeStatestorePebbleCompactionSlotsInUse, int64(scheduler.InUse), nil)
+	gauge(metrics.GaugeStatestorePebbleCompactionWaitingDBs, int64(scheduler.WaitingDBs), nil)
+	gauge(metrics.GaugeStatestorePebbleCompactionRegisteredDBs, int64(scheduler.RegisteredDBs), nil)
 
 	emitPebbleCompaction := func(kind string, agg pebbleCompactionAggregate) {
 		tags := map[string]any{"shard_kind": kind}

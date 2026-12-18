@@ -15,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 )
@@ -23,10 +24,11 @@ import (
 // zero.  Pebble copies a batch into the memtable only when the batch is
 // smaller than about half the memtable.  it keeps a larger batch in memory
 // as its own unit until the next flush, and cannot use its buffer again.
-// with 20 MiB that limit is about 10 MiB, so an Apply with one value of
+// with 32 MiB that limit is about 16 MiB, so an Apply with one value of
 // kvstore.MaxValueBytes and its meta records stays under it.  each Engine
-// takes two memtables of this size from the capacity of the shared cache.
-const DefaultMemTableBytes = 20 << 20
+// accounts DefaultMemTableStopWritesThreshold memtables of this size against
+// the capacity of the shared cache.
+const DefaultMemTableBytes = 32 << 20
 
 // the Pebble settings of every Engine.  a change of a block size or of the
 // value separation applies to the sstables that Pebble writes after it.
@@ -56,10 +58,15 @@ const (
 	// write a blob file again to free disk.
 	valueSeparationRewriteMinAge = 5 * time.Minute
 
-	// memTableStopWritesThreshold and l0StopWritesThreshold match Pebble's
-	// defaults and are configured explicitly so pre-flush write-stall checks
-	// always use the exact thresholds Pebble enforces.
-	memTableStopWritesThreshold = 2
+	// DefaultMemTableStopWritesThreshold sets how many active plus immutable
+	// memtables a KV Pebble DB may queue before write stalling, allowing up to
+	// two flushing/queued immutable memtables without blocking writes.
+	DefaultMemTableStopWritesThreshold = 3
+
+	// memTableStopWritesThreshold and l0StopWritesThreshold match the thresholds
+	// configured on Pebble so pre-flush write-stall checks always agree with
+	// what Pebble enforces.
+	memTableStopWritesThreshold = DefaultMemTableStopWritesThreshold
 	l0StopWritesThreshold       = 12
 )
 
@@ -77,7 +84,8 @@ type Options struct {
 	// this Engine a small cache of its own.  Pebble takes the size of every
 	// memtable out of the capacity of this cache, so the cache must be
 	// larger than the memtables of all its shards together.
-	Cache *pebble.Cache
+	Cache       *pebble.Cache
+	Compactions *pebblecompaction.Scheduler
 	// MemTableBytes is the size of the memtable.  zero means
 	// DefaultMemTableBytes.  an Apply of half this size or more is not
 	// copied into the memtable and its batch buffer is allocated again for
@@ -330,7 +338,7 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		}
 	}
 
-	db, err := pebble.Open(opts.Dir, po)
+	db, err := opts.Compactions.Open(opts.Dir, po)
 	if err != nil {
 		return nil, fmt.Errorf("statestore/kvpebble: open %s: %w", opts.Dir, err)
 	}

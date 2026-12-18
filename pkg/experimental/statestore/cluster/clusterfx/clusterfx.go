@@ -202,6 +202,8 @@ type TuningConfig struct {
 	RunHighWaterMark                float64
 	RunMaintInterval                time.Duration
 	RunIndexBudgetBytes             int64
+	PebbleMaxConcurrentCompactions  int
+	PebbleTargetByteDeletionRate    int
 	IdemPebbleCacheBytes            int64
 	KVCacheBytes                    int64
 	KVMemTableBytes                 int
@@ -217,6 +219,7 @@ type TuningConfig struct {
 	// Replication, WAL, catchup, lifecycle, and discovery tuning.
 	ReportInterval          time.Duration
 	AckTimeout              time.Duration
+	TimeoutEvictAfter       time.Duration
 	DrainTimeout            time.Duration
 	LeaseTTL                time.Duration
 	MaxDrift                time.Duration
@@ -440,6 +443,12 @@ func (c Config) Validate() error {
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
 	}
+	if c.Tuning.PebbleMaxConcurrentCompactions < 0 {
+		return fmt.Errorf("clusterfx: PebbleMaxConcurrentCompactions must be >= 0 (got %d): %w", c.Tuning.PebbleMaxConcurrentCompactions, statestore.ErrInvalidArg)
+	}
+	if c.Tuning.PebbleTargetByteDeletionRate < 0 {
+		return fmt.Errorf("clusterfx: PebbleTargetByteDeletionRate must be >= 0 (got %d): %w", c.Tuning.PebbleTargetByteDeletionRate, statestore.ErrInvalidArg)
+	}
 	if c.Tuning.IdemPebbleCacheBytes < 0 {
 		return fmt.Errorf("clusterfx: IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.Tuning.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
 	}
@@ -603,6 +612,9 @@ func (c Config) Validate() error {
 	}
 	if c.Tuning.AckTimeout < 0 {
 		return fmt.Errorf("clusterfx: AckTimeout must be >= 0, got %v", c.Tuning.AckTimeout)
+	}
+	if c.Tuning.TimeoutEvictAfter < 0 {
+		return fmt.Errorf("clusterfx: TimeoutEvictAfter must be >= 0, got %v", c.Tuning.TimeoutEvictAfter)
 	}
 	if c.Tuning.DrainTimeout < 0 {
 		return fmt.Errorf("clusterfx: DrainTimeout must be >= 0, got %v", c.Tuning.DrainTimeout)
@@ -1193,6 +1205,9 @@ func (c Config) withDefaults() Config {
 	if c.Tuning.DrainTimeout <= 0 {
 		c.Tuning.DrainTimeout = defaultDrainTimeout
 	}
+	if c.Tuning.PebbleMaxConcurrentCompactions == 0 {
+		c.Tuning.PebbleMaxConcurrentCompactions = cluster.DefaultPebbleMaxConcurrentCompactions
+	}
 	if c.Tuning.IdemPebbleCacheBytes == 0 {
 		if resolved, err := c.resolvedIdemPebbleCacheBytes(); err == nil && resolved > 0 {
 			c.Tuning.IdemPebbleCacheBytes = resolved
@@ -1755,6 +1770,8 @@ func (s *Store) startLocked(ctx context.Context) error {
 		RunMaintInterval:                cfg.Tuning.RunMaintInterval,
 		RunIndexBudgetBytes:             cfg.Tuning.RunIndexBudgetBytes,
 		EngineOpts:                      cfg.Tuning.EngineOpts,
+		PebbleMaxConcurrentCompactions:  cfg.Tuning.PebbleMaxConcurrentCompactions,
+		PebbleTargetByteDeletionRate:    cfg.Tuning.PebbleTargetByteDeletionRate,
 		IdemPebbleCacheBytes:            cfg.Tuning.IdemPebbleCacheBytes,
 		KVUseMemEngine:                  cfg.Tuning.KVUseMemEngine,
 		KVCacheBytes:                    cfg.Tuning.KVCacheBytes,
@@ -1771,6 +1788,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		CatchupFlushBytesPerSec:         catchupFlush,
 		MountConcurrency:                cfg.Tuning.MountConcurrency,
 		AckTimeout:                      cfg.Tuning.AckTimeout,
+		TimeoutEvictAfter:               cfg.Tuning.TimeoutEvictAfter,
 		TopKSampleRate:                  cfg.Observability.TopKSampleRate,
 		ReplMaxInFlightBatches:          cfg.Tuning.ReplMaxInFlightBatches,
 		ReplMaxInFlightBulkBatches:      cfg.Tuning.ReplMaxInFlightBulkBatches,

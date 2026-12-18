@@ -388,6 +388,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 			Dir:           kvDir,
 			FS:            pfs,
 			Cache:         sharedCache,
+			Compactions:   n.pebbleCompactions,
 			MemTableBytes: uint64(n.cfg.KVMemTableBytes),
 			Logger:        n.logger,
 		})

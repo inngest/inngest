@@ -954,6 +954,22 @@ func IncrStatestoreWriteAdmissionRejected(ctx context.Context, delta int64, opts
 	statestoreCounter(ctx, delta, "write_admission_rejected_total", "Foreground write requests rejected by node write admission control, tagged by reason", "", opts)
 }
 
+func GaugeStatestorePebbleCompactionLimit(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_limit", "Maximum concurrent compactions the node scheduler permits", "", opts)
+}
+
+func GaugeStatestorePebbleCompactionSlotsInUse(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_slots_in_use", "Node compaction slots reserved or in use", "", opts)
+}
+
+func GaugeStatestorePebbleCompactionWaitingDBs(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_waiting_dbs", "Pebble DBs waiting for a node slot with room under their own compaction limit", "", opts)
+}
+
+func GaugeStatestorePebbleCompactionRegisteredDBs(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "pebble_compaction_registered_dbs", "Pebble DBs registered with the node compaction scheduler", "", opts)
+}
+
 func GaugeStatestorePebbleCompactionDebtBytes(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "pebble_compaction_debt_bytes", "Estimated Pebble compaction debt in bytes across mounted shards, tagged by shard_kind", "By", opts)
 }

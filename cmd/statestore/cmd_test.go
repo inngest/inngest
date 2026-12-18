@@ -59,6 +59,8 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Zero(t, cfg.Tuning.KVCacheBytes)
 	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.Tuning.KVMemTableBytes)
 	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
+	require.Equal(t, cluster.DefaultPebbleMaxConcurrentCompactions, cfg.Tuning.PebbleMaxConcurrentCompactions)
+	require.Zero(t, cfg.Tuning.PebbleTargetByteDeletionRate)
 	require.Zero(t, cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, clusterfx.DefaultServerWALDelay, cfg.Tuning.WALDelay)
@@ -139,6 +141,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--bootstrap-expect", "3",
 		"--shards", "64",
 		"--idem-shards", "8",
+		"--pebble-max-concurrent-compactions", "3",
+		"--pebble-target-byte-deletion-rate", "16777216",
 		"--idem-pebble-cache-bytes", "201326592",
 		"--rf", "3",
 		"--key-ttl", "48h",
@@ -188,6 +192,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 3, cfg.BootstrapExpect)
 	require.Equal(t, 64, cfg.ShardCount)
 	require.Equal(t, 8, cfg.IdemShardCount)
+	require.Equal(t, 3, cfg.Tuning.PebbleMaxConcurrentCompactions)
+	require.Equal(t, 16<<20, cfg.Tuning.PebbleTargetByteDeletionRate)
 	require.Equal(t, int64(201326592), cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, 3, cfg.ReplicationFactor)
 	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
@@ -519,6 +525,11 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 		require.Equal(t, 2, code)
 	})
 
+	for _, flag := range []string{"--pebble-max-concurrent-compactions", "--pebble-target-byte-deletion-rate"} {
+		_, code, _ := parseNodeConfig(t, base(flag, "-1")...)
+		require.Equal(t, 2, code, flag)
+	}
+
 	t.Run("negative catchup bandwidth disables limit", func(t *testing.T) {
 		cfg, code, err := parseNodeConfig(t, base("--catchup-bandwidth-bytes-per-sec", "-1", "--catchup-flush-bytes-per-sec", "-1")...)
 		require.NoError(t, err)
@@ -684,6 +695,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"RUN_HIGH_WATERMARK", "0.8")
 	t.Setenv(envPrefix+"RUN_MAINT_INTERVAL", "-1s")
 	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
+	t.Setenv(envPrefix+"PEBBLE_MAX_CONCURRENT_COMPACTIONS", "6")
+	t.Setenv(envPrefix+"PEBBLE_TARGET_BYTE_DELETION_RATE", "33554432")
 	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "100663296")
 	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
 	t.Setenv(envPrefix+"CATCHUP_BANDWIDTH_BYTES_PER_SEC", "268435456")
@@ -707,6 +720,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, 0.8, cfg.Tuning.RunHighWaterMark)
 	require.Equal(t, -time.Second, cfg.Tuning.RunMaintInterval)
 	require.Equal(t, int64(536870912), cfg.Tuning.RunIndexBudgetBytes)
+	require.Equal(t, 6, cfg.Tuning.PebbleMaxConcurrentCompactions)
+	require.Equal(t, 32<<20, cfg.Tuning.PebbleTargetByteDeletionRate)
 	require.Equal(t, int64(100663296), cfg.Tuning.IdemPebbleCacheBytes)
 	require.Equal(t, 8, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(268435456), cfg.Tuning.CatchupBandwidthBytesPerSec)
