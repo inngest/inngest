@@ -115,7 +115,7 @@ describe('supplied verification state', () => {
       ).not.toBeNull();
     },
   );
-  it.each(['happy', 'saved'] as const)(
+  it.each(['happy', 'saved', 'phone-unsupported', 'phone-used'] as const)(
     'offers people outside the US a way to ask for access in the %s scenario',
     (id) => {
       setup(scenarioState(id));
@@ -147,9 +147,13 @@ describe('phone and code interactions', () => {
     expect(screen.getByText(/US-issued credit/)).toBeTruthy();
     expect(screen.queryByLabelText('Mobile number')).toBeNull();
     start();
+    expect(screen.getByRole('link', { name: 'Request access' })).toBeTruthy();
     unmount();
     setup();
     expect(screen.getByLabelText('Mobile number')).toBeTruthy();
+    expect(
+      screen.getByRole('link', { name: 'Request access' }).getAttribute('href'),
+    ).toMatch(/^mailto:hello@inngest\.com\?/);
   });
   it('validates missing/malformed numbers, formats a pasted +1 number, and preserves input after a failure', async () => {
     const { actions, rerender } = setup();
