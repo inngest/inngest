@@ -4,12 +4,14 @@ import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import { Pill } from '@inngest/components/Pill';
+import { Skeleton } from '@inngest/components/Skeleton';
 import Tabs from '@inngest/components/Tabs/Tabs';
 import { Table } from '@inngest/components/Table';
 import { cn } from '@inngest/components/utils/classNames';
 import { RiAddLine } from '@remixicon/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 
+import { PageLoading } from '@/components/Layout/PageLoading';
 import type { PermissionGroup } from '@/components/OAuth/PermissionPicker';
 import { SettingsPanel } from '@/components/Settings/SettingsPanel';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
@@ -57,7 +59,7 @@ export function RoleSettings() {
   // Clerk can revoke admin access before we finish syncing our own change.
   const [pending, setPending] = useState<OwnSync>();
   const retry = useMutation({ mutationFn: (sync: OwnSync) => sync.retry() });
-  if (!isLoaded || !orgLoaded) return null;
+  if (!isLoaded || !orgLoaded) return <PageLoading />;
   if (
     pending &&
     pending.userId === userId &&
@@ -236,16 +238,21 @@ function DirectoryEditor({
         </button>
       </Alert>
     );
-  if (!directory.data)
-    return <p className="text-muted p-6">Loading members…</p>;
 
-  const { roles, groups, roster: members } = directory.data;
+  const loading = directory.isPending;
+  const {
+    roles = [],
+    groups = [],
+    roster: members = [],
+  } = directory.data ?? {};
+  const loadingInvitations =
+    actions.invitations.isPending || actions.requests.isPending;
   const invitations = pendingInvitations(
-    directory.data.invitations,
+    directory.data?.invitations ?? [],
     actions.invitations.data ?? [],
   );
   const requests = actions.requests.data ?? [];
-  const busy = change.isPending;
+  const busy = loading || change.isPending;
   const edit = (next?: Role | 'invite') => {
     change.reset();
     setPanel(next);
@@ -329,24 +336,36 @@ function DirectoryEditor({
           className="mb-6 gap-2 min-[400px]:gap-6"
         >
           {[
-            { value: 'members', title: 'Members', count: members.length },
+            {
+              value: 'members',
+              title: 'Members',
+              count: directory.data?.roster.length,
+            },
             {
               value: 'invitations',
               title: 'Invitations & requests',
-              count: invitations.length + requests.length,
+              count: loadingInvitations
+                ? undefined
+                : invitations.length + requests.length,
             },
-            { value: 'roles', title: 'Roles', count: roles.length },
+            {
+              value: 'roles',
+              title: 'Roles',
+              count: directory.data?.roles.length,
+            },
           ].map(({ value, title, count }) => (
             <Tabs.Tab
               key={value}
               value={value}
-              title={`${title}\u00a0\u00a0${count}`}
-              className="h-9 min-w-fit max-w-none flex-none border-r-0 px-0.5 max-[380px]:text-xs data-[state=active]:after:bg-current data-[state=active]:after:text-muted"
+              disabled={loading}
+              title={`${title}\u00a0\u00a0${count ?? '\u2007'}`}
+              className="h-9 min-w-fit max-w-none flex-none border-r-0 px-0.5 tabular-nums max-[380px]:text-xs data-[state=active]:after:bg-current data-[state=active]:after:text-muted"
             />
           ))}
         </Tabs.List>
         <Tabs.Content value="members">
           <MembersTable
+            loading={loading}
             members={members}
             roles={roles}
             busy={busy}
@@ -360,13 +379,20 @@ function DirectoryEditor({
             {!invitations.length &&
               !requests.length &&
               !actions.invitations.error &&
-              !actions.requests.error && (
+              !actions.requests.error &&
+              (loadingInvitations ? (
+                <div
+                  role="status"
+                  aria-label="Loading invitations and requests"
+                >
+                  <Skeleton className="h-5 w-44" />
+                  <Skeleton className="mt-4 h-12 w-full" />
+                </div>
+              ) : (
                 <p className="text-muted text-sm">
-                  {actions.invitations.isPending || actions.requests.isPending
-                    ? 'Loading invitations and requests…'
-                    : 'No pending invitations or join requests.'}
+                  No pending invitations or join requests.
                 </p>
-              )}
+              ))}
             {requests.length > 0 && (
               <section className="flex flex-col gap-4">
                 <SectionTitle title="Join requests" count={requests.length} />

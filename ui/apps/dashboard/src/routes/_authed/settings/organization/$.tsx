@@ -1,3 +1,4 @@
+import { PageLoading } from '@/components/Layout/PageLoading';
 import { RoleSettings } from '@/components/Roles/RoleSettings';
 import { useMembersView } from '@/components/Settings/useMembersView';
 import { useCanQuery, usePermissions } from '@/queries/usePermissions';
@@ -39,7 +40,7 @@ function OrganizationSettingsPage() {
   const location = useLocation();
   const canReadEmail = useCanQuery('accounts:read:security_email');
   const membersView = useMembersView();
-  if (membersView === 'loading') return null;
+  if (membersView === 'loading') return <PageLoading />;
   if (membersView === 'roles') return <RoleSettings />;
 
   const isBaseOrganizationPage =
