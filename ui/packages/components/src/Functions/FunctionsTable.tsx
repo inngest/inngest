@@ -54,7 +54,7 @@ export function FunctionsTable({
   apps?: Option[];
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, getFunctionVolume });
+  const columns = useColumns({ pathCreator, getFunctionVolume, includeApp });
 
   const [filteredStatus, setFilteredStatus, removeFilteredStatus] = useSearchParam('archived');
   const archived = filteredStatus === 'true';

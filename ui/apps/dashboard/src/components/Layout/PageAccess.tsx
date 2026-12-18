@@ -15,13 +15,11 @@ const permissions: Partial<Record<FileRouteTypes['id'], string>> = {
   '/_authed/env/$envSlug/apps/$externalID/syncs/': 'apps:read:list_syncs',
   '/_authed/env/$envSlug/functions/': 'functions:read:list',
   '/_authed/env/$envSlug/functions/$slug': 'functions:read:get',
-  '/_authed/env/$envSlug/functions/$slug/runs/': 'runs:read:list',
   '/_authed/env/$envSlug/functions/$slug/replays/': 'replays:read:get',
   '/_authed/env/$envSlug/functions/$slug/replays/$replayID/':
     'replays:read:get',
   '/_authed/env/$envSlug/functions/$slug/cancellations/':
     'cancellations:read:list',
-  '/_authed/env/$envSlug/functions/$slug/ai/': 'insights:read:query',
   '/_authed/env/$envSlug/runs/': 'runs:read:list',
   '/_authed/env/$envSlug/runs/$runID/': 'runs:read:get',
   '/_authed/env/$envSlug/event-types/': 'events:read:list',

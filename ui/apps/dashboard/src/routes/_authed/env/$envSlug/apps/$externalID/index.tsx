@@ -27,6 +27,7 @@ function AppPage() {
   const { externalID, envSlug } = Route.useParams();
   const navigate = useNavigate();
   const canReadWorkers = useCanQuery('workers:read:list');
+  const canReadSyncs = useCanQuery('apps:read:list_syncs');
   const getWorkerCount = useWorkersCount();
 
   const env = useEnvironment();
@@ -76,6 +77,7 @@ function AppPage() {
               })
             }
             label="See all syncs"
+            disabled={!canReadSyncs}
           />
         </div>
 
