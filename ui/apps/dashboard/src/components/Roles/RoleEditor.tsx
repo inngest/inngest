@@ -68,7 +68,9 @@ export function RoleEditor({
   );
   const next = selectedPermissionGrants(groups, levels);
   const expanded = additions.filter((id) => next.includes(id));
+  const keepGrants = Boolean(role.id) && !changed && !acceptAdditions;
   const needsReads =
+    !keepGrants &&
     next.some((id) => id.startsWith('insights:')) &&
     (!next.includes('events:read:get') ||
       !next.includes('runs:read:get_trace') ||
@@ -177,8 +179,7 @@ export function RoleEditor({
               path: role.id,
               body: {
                 name: name.trim(),
-                grants:
-                  role.id && !changed && !acceptAdditions ? role.grants : next,
+                grants: keepGrants ? role.grants : next,
               },
             })
           }

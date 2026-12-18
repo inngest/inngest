@@ -871,7 +871,7 @@ it('updates grants but prevents deleting an assigned role', async () => {
 
 it('keeps older grants on rename and asks before expanding them', async () => {
   const save = vi.fn();
-  const old = ['runs:read:get'];
+  const old = ['runs:read:get', 'insights:read:query'];
   render(
     <TooltipProvider delayDuration={0}>
       <RoleEditor
@@ -880,7 +880,7 @@ it('keeps older grants on rename and asks before expanding them', async () => {
         groups={[
           {
             resource: 'runs',
-            read: [...old, 'runs:read:get_trace'],
+            read: ['runs:read:get', 'runs:read:get_trace'],
             write: ['runs:write:cancel'],
           },
           { resource: 'insights', read: ['insights:read:query'], write: [] },
@@ -901,6 +901,9 @@ it('keeps older grants on rename and asks before expanding them', async () => {
   expect(save).toHaveBeenCalledWith(
     expect.objectContaining({ body: { name: 'Renamed', grants: old } }),
   );
+  fireEvent.click(screen.getByRole('checkbox', { name: /view run traces/ }));
+  expect(button.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('radio', { name: 'Insights: None' }));
   fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
   expect(button.disabled).toBe(true);
   fireEvent.click(screen.getByRole('checkbox', { name: /view run traces/ }));
