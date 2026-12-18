@@ -2,12 +2,34 @@ package engine
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
+
+const maxDurationMS = math.MaxInt64 / int64(time.Millisecond)
+
+// msDeltaToDuration converts (wakeAtMS - nowMS) milliseconds to a positive
+// time.Duration (>= 1ms) without int64 overflow on far-future wake timestamps.
+func msDeltaToDuration(wakeAtMS, nowMS int64) time.Duration {
+	if wakeAtMS <= nowMS {
+		return time.Millisecond
+	}
+	if nowMS < 0 && wakeAtMS > math.MaxInt64+nowMS {
+		return time.Duration(math.MaxInt64)
+	}
+	deltaMS := wakeAtMS - nowMS
+	if deltaMS <= 1 {
+		return time.Millisecond
+	}
+	if deltaMS >= maxDurationMS {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(deltaMS) * time.Millisecond
+}
 
 type scopedWaiterQueue struct {
 	head  *readyWaiter
@@ -135,28 +157,26 @@ func (h *ReadyHub) lookupScopeNodesLocked(filter queue.ScopeFilter) (scopeTarget
 	if !filter.Valid() {
 		return scopeTargetList{}, false
 	}
-	if filter.Level == queue.ScopeLevelL4 {
-		raw, ok := h.rawL4Groups[filter.ScopeID]
-		if !ok || raw.len() == 0 {
+	if filter.ScopeID != zeroScopeID {
+		list, ok := h.byScope[readyHubScopeKey{level: filter.Level, id: filter.ScopeID}]
+		if !ok || list.len() == 0 {
 			return scopeTargetList{}, false
 		}
-		if raw.solo != nil {
-			return scopeTargetList{solo: raw.solo}, true
-		}
-		out := scopeTargetList{extra: make([]scopeNode, len(raw.extra))}
-		for i, g := range raw.extra {
-			out.extra[i] = g
-		}
-		return out, true
+		return list, true
 	}
-	if filter.ScopeID == zeroScopeID {
+	// Only ScopeLevelL4 permits ScopeID == zeroScopeID (validated by filter.Valid()).
+	raw, ok := h.rawL4Groups[zeroScopeID]
+	if !ok || raw.len() == 0 {
 		return scopeTargetList{}, false
 	}
-	list, ok := h.byScope[readyHubScopeKey{level: filter.Level, id: filter.ScopeID}]
-	if !ok || list.len() == 0 {
-		return scopeTargetList{}, false
+	if raw.solo != nil {
+		return scopeTargetList{solo: raw.solo}, true
 	}
-	return list, true
+	out := scopeTargetList{extra: make([]scopeNode, len(raw.extra))}
+	for i, g := range raw.extra {
+		out.extra[i] = g
+	}
+	return out, true
 }
 
 func (h *ReadyHub) hasDueWorkForScopeLocked(filter queue.ScopeFilter, cutoffMS int64) bool {
@@ -182,7 +202,7 @@ func (h *ReadyHub) hasExpiredDeferralForScopeLocked(filter queue.ScopeFilter, no
 	if filter.IsZero() {
 		return h.hasExpiredDeferralLocked(nowMS)
 	}
-	if len(h.deferred) == 0 || h.deferredHeap[0].confirmDeadlineMS > nowMS {
+	if !filter.Valid() || len(h.deferredHeap) == 0 || h.deferredHeap[0].confirmDeadlineMS > nowMS {
 		return false
 	}
 	if filter.Level == queue.ScopeLevelL4 {
@@ -197,7 +217,7 @@ func (h *ReadyHub) hasExpiredDeferralForScopeLocked(filter queue.ScopeFilter, no
 		}
 		return false
 	}
-	if filter.Level == queue.ScopeLevelL1 && h.l1CapEnabledLocked() && filter.ScopeID != zeroScopeID {
+	if filter.Level == queue.ScopeLevelL1 && h.l1CapEnabledLocked() {
 		ld := h.l1DeferredMax[l1GroupKey{id: filter.ScopeID}]
 		if ld == nil {
 			return false
@@ -209,60 +229,112 @@ func (h *ReadyHub) hasExpiredDeferralForScopeLocked(filter queue.ScopeFilter, no
 		}
 		return false
 	}
-	for _, e := range h.deferred {
-		if e.confirmDeadlineMS <= nowMS && pointerMatchesScope(e.ptr, filter.Level, filter.ScopeID) {
+	// Walk deferredHeap pruning subtrees with confirmDeadlineMS > nowMS.
+	n := len(h.deferredHeap)
+	var stackBuf [64]int
+	stack := append(stackBuf[:0], 0)
+	for len(stack) > 0 {
+		idx := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		e := h.deferredHeap[idx]
+		if e.confirmDeadlineMS > nowMS {
+			continue
+		}
+		if pointerMatchesScope(e.ptr, filter.Level, filter.ScopeID) {
 			return true
+		}
+		if right := 2*idx + 2; right < n && h.deferredHeap[right].confirmDeadlineMS <= nowMS {
+			stack = append(stack, right)
+		}
+		if left := 2*idx + 1; left < n && h.deferredHeap[left].confirmDeadlineMS <= nowMS {
+			stack = append(stack, left)
 		}
 	}
 	return false
 }
 
-// releaseExpiredDeferralsForScopeLocked releases up to maxRelease expired
-// deferred entries matching filter back into the selectable index without
-// being blocked by other tenants' expired deferrals, and returns the earliest
-// remaining deferral deadline strictly within filter (clamped to >= 1 if any
-// remain, or 0 if none remain).
-func (h *ReadyHub) releaseExpiredDeferralsForScopeLocked(filter queue.ScopeFilter, nowMS int64, maxRelease int) int64 {
-	if len(h.deferred) == 0 {
+// earliestDeferralForScopeLocked returns the earliest deferral deadline strictly
+// matching filter (clamped to >= 1 if any exist, or 0 if none exist). Called
+// only on the !ok (no due selectable work) path of SelectNextForScope.
+func (h *ReadyHub) earliestDeferralForScopeLocked(filter queue.ScopeFilter) int64 {
+	if len(h.deferredHeap) == 0 || !filter.Valid() {
 		return 0
 	}
-	var toRelease []*readyEntry
-	var earliestRem int64
-	hasRem := false
-
-	visit := func(e *readyEntry) {
-		if e.confirmDeadlineMS <= nowMS {
-			if maxRelease <= 0 || len(toRelease) < maxRelease {
-				toRelease = append(toRelease, e)
-				return
-			}
-		}
-		if !hasRem || e.confirmDeadlineMS < earliestRem {
-			earliestRem = e.confirmDeadlineMS
-			hasRem = true
+	var earliest int64
+	hasAny := false
+	update := func(e *readyEntry) {
+		if !hasAny || e.confirmDeadlineMS < earliest {
+			earliest = e.confirmDeadlineMS
+			hasAny = true
 		}
 	}
-
 	if filter.Level == queue.ScopeLevelL4 {
 		if sd := h.scopeDeferredMax[filter.ScopeID]; sd != nil {
 			for _, e := range *sd {
-				visit(e)
+				update(e)
 			}
 		}
-	} else if filter.Level == queue.ScopeLevelL1 && h.l1CapEnabledLocked() && filter.ScopeID != zeroScopeID {
+	} else if filter.Level == queue.ScopeLevelL1 && h.l1CapEnabledLocked() {
 		if ld := h.l1DeferredMax[l1GroupKey{id: filter.ScopeID}]; ld != nil {
 			for _, e := range *ld {
-				visit(e)
+				update(e)
 			}
 		}
 	} else {
-		for _, e := range h.deferred {
+		for _, e := range h.deferredHeap {
 			if pointerMatchesScope(e.ptr, filter.Level, filter.ScopeID) {
-				visit(e)
+				update(e)
 			}
 		}
 	}
+	if !hasAny {
+		return 0
+	}
+	if earliest <= 0 {
+		return 1
+	}
+	return earliest
+}
 
+// releaseExpiredDeferralsForScopeLocked deterministically releases up to
+// maxRelease expired deferred entries matching filter back into the selectable
+// index. Only called when len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS
+// so the hot path performs zero deferral scans when no deferrals are expired.
+func (h *ReadyHub) releaseExpiredDeferralsForScopeLocked(filter queue.ScopeFilter, nowMS int64, maxRelease int) {
+	if len(h.deferredHeap) == 0 || h.deferredHeap[0].confirmDeadlineMS > nowMS || !filter.Valid() {
+		return
+	}
+	var relBuf [readyHubSelectDeferralReleaseBatch]*readyEntry
+	toRelease := relBuf[:0]
+	limit := maxRelease
+	if limit <= 0 || limit > len(relBuf) {
+		limit = len(relBuf)
+	}
+
+	// Deterministic min-heap DFS over deferredHeap (never Go map iteration) so
+	// SimClock replays select the exact same expired subset every run.
+	n := len(h.deferredHeap)
+	var stackBuf [64]int
+	stack := append(stackBuf[:0], 0)
+	for len(stack) > 0 && len(toRelease) < limit {
+		idx := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		e := h.deferredHeap[idx]
+		if e.confirmDeadlineMS > nowMS {
+			continue
+		}
+		if pointerMatchesScope(e.ptr, filter.Level, filter.ScopeID) {
+			toRelease = append(toRelease, e)
+		}
+		if right := 2*idx + 2; right < n && h.deferredHeap[right].confirmDeadlineMS <= nowMS {
+			stack = append(stack, right)
+		}
+		if left := 2*idx + 1; left < n && h.deferredHeap[left].confirmDeadlineMS <= nowMS {
+			stack = append(stack, left)
+		}
+	}
+
+	resyncing := h.resyncing.Load()
 	for _, e := range toRelease {
 		h.removeDeferredLocked(e)
 		e.awaitingConfirm = false
@@ -271,23 +343,24 @@ func (h *ReadyHub) releaseExpiredDeferralsForScopeLocked(filter queue.ScopeFilte
 			h.nextVer++
 			e.ver = h.nextVer
 			h.pushSelectableLocked(e)
+			if !resyncing {
+				h.wakeScopedForPointerLocked(e.ptr)
+			}
 		}
 	}
-
-	if !hasRem {
-		return 0
-	}
-	if earliestRem <= 0 {
-		return 1
-	}
-	return earliestRem
 }
 
 // SelectNextForScope selects the next due ready pointer strictly within filter
 // (L1, L2, L3, or L4) using ReadyHub's 25/75 earliest-due / hierarchical
-// weighted policy rooted at that scope's subtree. If filter is zero, delegates
-// to SelectNext. When no pointer in filter is currently due, nextWakeMS reflects
-// strictly filter's earliest future item due time or deferral deadline.
+// weighted policy rooted at that scope's subtree (using an independent
+// scopedSelectSeq counter so global SelectNext's 25/75 cadence cannot phase-lock).
+//
+// If filter is zero, delegates to SelectNext. When no pointer in filter is
+// currently due, nextWakeMS reflects strictly filter's earliest future item due
+// time or deferral deadline. If SelectNextForScope hits its bounded per-call
+// deferral-release cap while more expired deferrals remain in filter, it returns
+// ok=false with nextWakeMS > 0 && nextWakeMS <= nowMS, signaling callers to
+// retry immediately (bounded by ctx/deadline) to release the next batch.
 func (h *ReadyHub) SelectNextForScope(filter queue.ScopeFilter, nowMS, lookaheadMS int64) (queue.PointerKey, uint16, int64, uint64, bool) {
 	if filter.IsZero() {
 		return h.SelectNext(nowMS, lookaheadMS)
@@ -303,12 +376,14 @@ func (h *ReadyHub) SelectNextForScope(filter queue.ScopeFilter, nowMS, lookahead
 		return queue.PointerKey{}, 0, 0, 0, false
 	}
 
-	earliestDeferralMS := h.releaseExpiredDeferralsForScopeLocked(filter, nowMS, readyHubSelectDeferralReleaseBatch)
+	if len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
+		h.releaseExpiredDeferralsForScopeLocked(filter, nowMS, readyHubSelectDeferralReleaseBatch)
+	}
 	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
 
 	list, ok := h.lookupScopeNodesLocked(filter)
 	if !ok {
-		return queue.PointerKey{}, 0, earliestDeferralMS, 0, false
+		return queue.PointerKey{}, 0, h.earliestDeferralForScopeLocked(filter), 0, false
 	}
 
 	var minNode scopeNode
@@ -323,14 +398,14 @@ func (h *ReadyHub) SelectNextForScope(filter queue.ScopeFilter, nowMS, lookahead
 		if minNode != nil {
 			nextWakeMS = wakeAtFromMinMS(minNode.tierMinAtMS(), lookaheadMS)
 		}
-		if earliestDeferralMS > 0 && (nextWakeMS == 0 || earliestDeferralMS < nextWakeMS) {
-			nextWakeMS = earliestDeferralMS
+		if earliestDef := h.earliestDeferralForScopeLocked(filter); earliestDef > 0 && (nextWakeMS == 0 || earliestDef < nextWakeMS) {
+			nextWakeMS = earliestDef
 		}
 		return queue.PointerKey{}, 0, nextWakeMS, 0, false
 	}
 
-	seq := h.selectSeq
-	h.selectSeq++
+	seq := h.scopedSelectSeq
+	h.scopedSelectSeq++
 
 	if seq%queue.EarliestDuePickInterval == 0 {
 		e := minNode.earliestEntry()
@@ -391,7 +466,8 @@ func (h *ReadyHub) HasDueWorkForScope(filter queue.ScopeFilter, nowMS, lookahead
 
 // WakeOneIfDueForScope wakes one parked waiter subscribed to filter (zero-lock
 // fast path when no scoped waiters exist) when force is true or filter currently
-// has due selectable work or an expired deferral pending release.
+// has due selectable work, an expired deferral pending release, or a pending
+// external overflow probe.
 func (h *ReadyHub) WakeOneIfDueForScope(filter queue.ScopeFilter, nowMS, lookaheadMS int64, force bool) {
 	if filter.IsZero() {
 		h.WakeOneIfDue(nowMS, lookaheadMS, force)
@@ -408,7 +484,8 @@ func (h *ReadyHub) WakeOneIfDueForScope(filter queue.ScopeFilter, nowMS, lookahe
 	}
 	if force ||
 		h.hasDueWorkForScopeLocked(filter, claimCutoffMS(nowMS, lookaheadMS)) ||
-		h.hasExpiredDeferralForScopeLocked(filter, nowMS) {
+		h.hasExpiredDeferralForScopeLocked(filter, nowMS) ||
+		h.HasPendingExternalProbeAt(nowMS, lookaheadMS) {
 		h.wakeOneForScopeKeyLocked(sk)
 	}
 }
@@ -479,10 +556,7 @@ func (h *ReadyHub) WaitForReadyForScope(
 
 	waitDur := timeout
 	if wakeAtMS > 0 {
-		untilWake := time.Duration(wakeAtMS-nowMS) * time.Millisecond
-		if untilWake < time.Millisecond {
-			untilWake = time.Millisecond
-		}
+		untilWake := msDeltaToDuration(wakeAtMS, nowMS)
 		if waitDur <= 0 || untilWake < waitDur {
 			waitDur = untilWake
 		}

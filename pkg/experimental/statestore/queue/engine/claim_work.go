@@ -364,6 +364,40 @@ type ClaimWorkDeps struct {
 	TriggerRotateProbe func(nowMS, lookaheadMS int64)
 }
 
+// selectNextDrainingDeferrals calls deps.Hub.SelectNext and, if SelectNext hit
+// its bounded per-call deferral-release cap while more expired deferrals remain
+// at nowMS, loops directly on SelectNext (releasing ReadyHub.mu between batches
+// without re-entering Table/probe scans, and honoring ctx/FenceCh/deadline).
+func selectNextDrainingDeferrals(
+	ctx context.Context,
+	deps ClaimWorkDeps,
+	nowMS, lookaheadMS int64,
+	clk sys.Clock,
+	parkDeadlineMono time.Duration,
+	checkDeadline bool,
+) (ptr queue.PointerKey, prio uint16, nextWakeMS int64, snapVer uint64, ok bool, abortedErr error) {
+	const maxDeferralDrainBatches = 256
+	for range maxDeferralDrainBatches {
+		ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, lookaheadMS)
+		if ok || nextWakeMS <= 0 || nextWakeMS > nowMS || !deps.Hub.HasExpiredDeferrals(nowMS) {
+			return ptr, prio, nextWakeMS, snapVer, ok, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return queue.PointerKey{}, 0, 0, 0, false, err
+		}
+		if isClosedCh(deps.FenceCh) {
+			return queue.PointerKey{}, 0, 0, 0, false, queue.ErrFenced
+		}
+		if deps.Hub.closed.Load() {
+			return queue.PointerKey{}, 0, 0, 0, false, queue.ErrClosed
+		}
+		if checkDeadline && clk != nil && clk.MonoNow() >= parkDeadlineMono {
+			return ptr, prio, nextWakeMS, snapVer, false, nil
+		}
+	}
+	return ptr, prio, nextWakeMS, snapVer, false, nil
+}
+
 // RunClaimWork executes the shared ClaimWork long-poll loop:
 //   - optional (OwnerID, Seq) nonce replay lookup/recording for idempotent retries;
 //   - deadline margin and MaxClaimWorkParkSlice capping driven solely by deps.Clock;
@@ -629,12 +663,12 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 		}
 
-		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
-		if !ok && nextWakeMS > 0 && nextWakeMS <= nowMS {
-			// SelectNext hit its bounded deferral-release batch cap while more
-			// expired deferrals remain; retry immediately to drain the next batch
-			// without stalling ReadyHub.mu or falling into Table/probe scans.
-			continue
+		checkDeferralDeadline := !noPark && !finalCheck
+		ptr, prio, nextWakeMS, snapVer, ok, selErr := selectNextDrainingDeferrals(
+			ctx, deps, nowMS, req.LookaheadMS, clk, parkDeadlineMono, checkDeferralDeadline,
+		)
+		if selErr != nil {
+			return queue.ClaimWorkResp{}, selErr
 		}
 		coldDeferred := false
 		if !ok {
@@ -682,7 +716,12 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				return queue.ClaimWorkResp{}, err
 			}
 			if promoted > 0 {
-				ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+				ptr, prio, nextWakeMS, snapVer, ok, selErr = selectNextDrainingDeferrals(
+					ctx, deps, nowMS, req.LookaheadMS, clk, parkDeadlineMono, checkDeferralDeadline,
+				)
+				if selErr != nil {
+					return queue.ClaimWorkResp{}, selErr
+				}
 			}
 		}
 		if !ok {
@@ -711,7 +750,12 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				probeRes = out.res
 				lastProbeErr = out.probeErr
 				if probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
-					ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+					ptr, prio, nextWakeMS, snapVer, ok, selErr = selectNextDrainingDeferrals(
+						ctx, deps, nowMS, req.LookaheadMS, clk, parkDeadlineMono, checkDeferralDeadline,
+					)
+					if selErr != nil {
+						return queue.ClaimWorkResp{}, selErr
+					}
 				}
 			}
 			if !ok {
@@ -1035,12 +1079,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			}
 		}
 
-		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
-		if !ok && nextWakeMS > 0 && nextWakeMS <= nowMS {
-			// SelectNext hit its bounded deferral-release batch cap while more
-			// expired deferrals remain; spin to release the next batch (capped by
-			// maxTryClaimWorkSpins, after which ShouldRetryImmediate is returned).
-			continue
+		ptr, prio, nextWakeMS, snapVer, ok, selErr := selectNextDrainingDeferrals(
+			ctx, deps, nowMS, req.LookaheadMS, nil, 0, false,
+		)
+		if selErr != nil {
+			return TryClaimWorkResult{}, selErr
 		}
 		coldDeferred := false
 		if !ok {
@@ -1086,7 +1129,12 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				return TryClaimWorkResult{}, err
 			}
 			if promoted > 0 {
-				ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+				ptr, prio, nextWakeMS, snapVer, ok, selErr = selectNextDrainingDeferrals(
+					ctx, deps, nowMS, req.LookaheadMS, nil, 0, false,
+				)
+				if selErr != nil {
+					return TryClaimWorkResult{}, selErr
+				}
 			}
 		}
 
@@ -1112,7 +1160,12 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				probeRes = out.res
 				lastProbeErr = out.probeErr
 				if probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
-					ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+					ptr, prio, nextWakeMS, snapVer, ok, selErr = selectNextDrainingDeferrals(
+						ctx, deps, nowMS, req.LookaheadMS, nil, 0, false,
+					)
+					if selErr != nil {
+						return TryClaimWorkResult{}, selErr
+					}
 				}
 			}
 			if !ok {
@@ -1138,7 +1191,8 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				}
 				changed := deps.Hub.ExternalGen() != extGen ||
 					deps.Hub.OverflowEvictGen() != probeEvictGen ||
-					(readyGenPtr != nil && readyGenPtr.Load() != tableReadyGen)
+					(readyGenPtr != nil && readyGenPtr.Load() != tableReadyGen) ||
+					(nextWakeMS > 0 && nextWakeMS <= nowMS && deps.Hub.HasExpiredDeferrals(nowMS))
 				return TryClaimWorkResult{
 					NextWakeMS:           nextWakeMS,
 					ShouldRetryImmediate: changed,

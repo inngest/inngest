@@ -491,3 +491,361 @@ func TestReadyHub_WaitForReadyForScopeNoSpuriousCrossTenantWakes(t *testing.T) {
 		t.Fatal("Close did not wake parked scoped waiter")
 	}
 }
+
+func TestReadyHub_DualL4AndL1RotationEvictionNoDanglingRotPrev(t *testing.T) {
+	// Regression test for Critical Finding #1: when both MaxEntriesPerScope (L4)
+	// and MaxEntriesPerL1 evict distinct entries and l1Victim == l4Victim.rotPrev,
+	// rotPrev must advance past l1Victim before insertRotationAfterLocked runs.
+	baseTime := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         10,
+		MaxEntriesPerScope: 2,
+		MaxEntriesPerL1:    1,
+	})
+	defer hub.Close()
+
+	// Seed v1 (L1=A, L4=shared) then v2 (L1=B, L4=shared) into rotation FIFO: v1 <-> v2.
+	v1 := testHierPtr(1, 1, 1, 77, 1)
+	v2 := testHierPtr(2, 1, 1, 77, 2)
+	eNew := testHierPtr(1, 1, 1, 77, 3)
+
+	hub.SeedOverflowReady([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: v1, MinAtMS: nowMS - 10, Count: 1, Priority: 100},
+		{Kind: queue.ReadyEventReady, Pointer: v2, MinAtMS: nowMS - 5, Count: 1, Priority: 100},
+	}, true, nowMS)
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after initial rotation seed: %v", err)
+	}
+
+	// Admit eNew (L1=A, L4=shared, earlier minAt): l4Victim=v2 (L1=B), l1Victim=v1 (L1=A, == v2.rotPrev).
+	hub.SeedOverflowReady([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: eNew, MinAtMS: nowMS - 50, Count: 1, Priority: 100},
+	}, true, nowMS)
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after dual L4+L1 rotation eviction: %v", err)
+	}
+
+	// Also verify with a preceding node v0 in the rotation FIFO: v0 <-> v1 <-> v2.
+	hub2 := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         10,
+		MaxEntriesPerScope: 2,
+		MaxEntriesPerL1:    1,
+	})
+	defer hub2.Close()
+	v0 := testHierPtr(3, 1, 1, 88, 1)
+	hub2.SeedOverflowReady([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: v0, MinAtMS: nowMS - 20, Count: 1, Priority: 100},
+		{Kind: queue.ReadyEventReady, Pointer: v1, MinAtMS: nowMS - 10, Count: 1, Priority: 100},
+		{Kind: queue.ReadyEventReady, Pointer: v2, MinAtMS: nowMS - 5, Count: 1, Priority: 100},
+	}, true, nowMS)
+	hub2.SeedOverflowReady([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: eNew, MinAtMS: nowMS - 50, Count: 1, Priority: 100},
+	}, true, nowMS)
+	if err := hub2.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants with v0 predecessor: %v", err)
+	}
+}
+
+func TestReadyHub_UpwardReconcileCompensatingLenAndPriority(t *testing.T) {
+	// Regression test for High Finding #2: when inserting or removing an entry
+	// simultaneously swaps earliestEntry() at the same minAtMS with a compensating
+	// priority (200 * 1 == 100 * 2), L4 treeWeight is unchanged, yet parent tiers
+	// (L3, L2, L1, l1Tree) MUST still update their weights from 200 -> 100 (and back).
+	baseTime := time.Date(2026, 12, 18, 16, 5, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	// Find two buckets in the same L4 with distinct routeHash order.
+	pLo := testHierPtr(1, 1, 1, 1, 1)
+	pHi := testHierPtr(1, 1, 1, 1, 2)
+	if pLo.RouteHash() > pHi.RouteHash() {
+		pLo, pHi = pHi, pLo
+	}
+
+	// Step 1: insert pHi with prio=200 (L4 len=1, L4=L3=L2=L1 weight=200).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pHi, MinAtMS: nowMS, Count: 1, Priority: 200})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants step 1: %v", err)
+	}
+
+	// Step 2: insert pLo with same minAtMS and prio=100 (L4 len=2, L4 weight=100*2=200 unchanged,
+	// but earliestEntry switched to pLo so L3/L2/L1 must update to 100!).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pLo, MinAtMS: nowMS, Count: 1, Priority: 100})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after compensating insert (200*1 == 100*2): %v", err)
+	}
+
+	// Step 3: remove pLo (L4 len=1, L4 weight=200*1=200 unchanged, but L3/L2/L1 must revert to 200!).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: pLo})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after compensating remove (100*2 == 200*1): %v", err)
+	}
+}
+
+func TestReadyHub_ScopedWaiterWakesOnDeferralReleaseSeedAndCapReject(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 16, 10, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	// 1. Scoped waiter wakes when global SelectNext releases an expired deferral for its scope.
+	pA := testHierPtr(1, 10, 100, 1000, 1)
+	pB := testHierPtr(2, 20, 200, 2000, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:                    queue.ReadyEventReady,
+		Pointer:                 pA,
+		MinAtMS:                 nowMS + 100,
+		Count:                   1,
+		Priority:                100,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: nowMS + 100,
+	})
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:                    queue.ReadyEventReady,
+		Pointer:                 pB,
+		MinAtMS:                 nowMS + 50,
+		Count:                   1,
+		Priority:                100,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: nowMS + 100,
+	})
+
+	fA := queue.ScopeFilter{Level: queue.ScopeLevelL4, ScopeID: pA.Scope.L4}
+	wokeA := make(chan error, 1)
+	go func() {
+		wokeA <- hub.WaitForReadyForScope(context.Background(), fA, nil, nowMS, 0, 0, 5*time.Second)
+	}()
+	for hub.ScopedWaiterCount() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	// Global SelectNext at nowMS+100 releases BOTH pB and pA and returns pB; pA's scoped waiter must wake!
+	clk.Advance(100 * time.Millisecond)
+	if _, _, _, _, ok := hub.SelectNext(clk.NowMS(), 0); !ok {
+		t.Fatal("SelectNext returned ok=false")
+	}
+	select {
+	case err := <-wokeA:
+		if err != nil {
+			t.Fatalf("scoped waiter after deferral release err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scoped waiter did not wake when SelectNext released its expired deferral")
+	}
+
+	// 2. Scoped waiter wakes when SeedOverflowReady moves an existing future pointer earlier.
+	pFuture := testHierPtr(3, 30, 300, 3000, 1)
+	curNow := clk.NowMS()
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  pFuture,
+		MinAtMS:  curNow + 60_000,
+		Count:    1,
+		Priority: 100,
+		EventSeq: 1,
+	})
+	fFuture := queue.ScopeFilter{Level: queue.ScopeLevelL4, ScopeID: pFuture.Scope.L4}
+	wokeF := make(chan error, 1)
+	go func() {
+		wokeF <- hub.WaitForReadyForScope(context.Background(), fFuture, nil, curNow, 0, 0, 5*time.Second)
+	}()
+	for hub.ScopedWaiterCount() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	hub.SeedOverflowReady([]queue.ReadyEvent{{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  pFuture,
+		MinAtMS:  curNow,
+		Count:    1,
+		Priority: 100,
+		EventSeq: 2,
+	}}, false, curNow)
+	select {
+	case err := <-wokeF:
+		if err != nil {
+			t.Fatalf("scoped waiter after SeedOverflowReady earlier update err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scoped waiter did not wake when SeedOverflowReady moved existing pointer earlier")
+	}
+}
+
+func TestReadyHub_ScopeFilterValidationAndIndependentSelectSeqAndDurationOverflow(t *testing.T) {
+	// 1. ScopeFilter.Valid rejects zero ScopeID for L1..L3 and accepts L4 (zero or non-zero).
+	if (queue.ScopeFilter{Level: queue.ScopeLevelL1}).Valid() {
+		t.Fatal("expected L1 with zero ScopeID to be invalid")
+	}
+	if (queue.ScopeFilter{Level: queue.ScopeLevelL2}).Valid() {
+		t.Fatal("expected L2 with zero ScopeID to be invalid")
+	}
+	if (queue.ScopeFilter{Level: queue.ScopeLevelL3}).Valid() {
+		t.Fatal("expected L3 with zero ScopeID to be invalid")
+	}
+	if !(queue.ScopeFilter{Level: queue.ScopeLevelL4}).Valid() {
+		t.Fatal("expected L4 with zero ScopeID to be valid")
+	}
+
+	// 2. SelectNextForScope does not advance global SelectSeq (prevents 25/75 phase lock).
+	baseTime := time.Date(2026, 12, 18, 16, 15, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	p := testHierPtr(1, 1, 1, 1, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p, MinAtMS: nowMS, Count: 1, Priority: 100})
+	beforeSeq := hub.SelectSeq()
+	f := queue.ScopeFilter{Level: queue.ScopeLevelL1, ScopeID: p.Scope.L1}
+	for range 8 {
+		if _, _, _, _, ok := hub.SelectNextForScope(f, nowMS, 0); !ok {
+			t.Fatal("SelectNextForScope returned ok=false")
+		}
+	}
+	if got := hub.SelectSeq(); got != beforeSeq {
+		t.Fatalf("SelectNextForScope mutated global SelectSeq: got %d, want %d", got, beforeSeq)
+	}
+
+	// 3. msDeltaToDuration never overflows to negative / 1ms on far-future wakeAtMS.
+	if d := msDeltaToDuration(math.MaxInt64, nowMS); d != time.Duration(math.MaxInt64) {
+		t.Fatalf("msDeltaToDuration(MaxInt64, nowMS) = %v, want MaxInt64", d)
+	}
+	if d := msDeltaToDuration(nowMS-500, nowMS); d != time.Millisecond {
+		t.Fatalf("msDeltaToDuration(past, nowMS) = %v, want 1ms", d)
+	}
+}
+
+func TestReadyHub_RandomizedL1CapTogglePauseAndScopedSelectInvariants(t *testing.T) {
+	// Randomized stress test exercising the combination of MaxEntriesPerL1,
+	// MaxEntriesPerScope, MaxEntries, SetL1Limit dynamic toggles (0 <-> >0),
+	// rotation queue transfers, L1==0 synthetic roots, shared L4 mixed ancestors,
+	// L1/L2/L3/L4 pauses, compensating same-minAtMS priorities, and SelectNextForScope.
+	baseTime := time.Date(2026, 12, 18, 16, 30, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	sc := newScopeControl()
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		ScopeCap:           4,
+		MaxEntries:         40,
+		MaxEntriesPerScope: 8,
+		MaxEntriesPerL1:    10,
+	})
+	defer hub.Close()
+	hub.SetPriorityResolver(sc.ResolvePriority)
+
+	var pool []queue.PointerKey
+	for l1 := uint32(0); l1 <= 4; l1++ { // includes L1 == 0 synthetic roots
+		for l2 := uint32(0); l2 <= 2; l2++ {
+			for l4 := uint32(0); l4 <= 3; l4++ { // includes L4 == 0 shared across L1s
+				for b := uint64(1); b <= 3; b++ {
+					pool = append(pool, testHierPtr(l1, l2, 1+(l4%2), l4, b))
+				}
+			}
+		}
+	}
+
+	// Deterministic LCG for reproducible SimClock stress testing.
+	var seed uint64 = 0xCAFEBABE12345678
+	nextN := func(n int) int {
+		seed = seed*6364136223846793005 + 1442695040888963407
+		return int((seed >> 33) % uint64(n))
+	}
+
+	var eventSeq uint64 = 1
+	var prioVer uint64 = 1
+	for step := range 1_500 {
+		op := nextN(100)
+		ptr := pool[nextN(len(pool))]
+		switch {
+		case op < 35:
+			// Ready event (mix of same-minAtMS compensating priorities and deferred).
+			eventSeq++
+			minAt := nowMS + int64((nextN(5)-2)*10)
+			prio := uint16(100)
+			if nextN(2) == 0 {
+				prio = 200
+			}
+			awaitConf := nextN(5) == 0
+			ev := queue.ReadyEvent{
+				Kind:                    queue.ReadyEventReady,
+				Pointer:                 ptr,
+				MinAtMS:                 minAt,
+				Count:                   1,
+				Priority:                prio,
+				EventSeq:                eventSeq,
+				AwaitingConfirm:         awaitConf,
+				ProvisionalLeaseUntilMS: nowMS + int64(nextN(60)-10),
+			}
+			if nextN(3) == 0 {
+				hub.SeedOverflowReady([]queue.ReadyEvent{ev}, true, nowMS)
+			} else {
+				hub.OnReadyEvent(ev)
+			}
+		case op < 48:
+			hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
+		case op < 58:
+			hub.SelectNext(nowMS, int64(nextN(20)))
+		case op < 70:
+			// Scoped select across L1..L4 and verify strict scope isolation.
+			lvl := uint8(1 + nextN(4))
+			sid := scopeIDForLevel(ptr, lvl)
+			f := queue.ScopeFilter{Level: lvl, ScopeID: sid}
+			if gotPtr, _, _, _, ok := hub.SelectNextForScope(f, nowMS, int64(nextN(20))); ok {
+				if !pointerMatchesScope(gotPtr, lvl, sid) {
+					t.Fatalf("step %d: SelectNextForScope(lvl=%d id=%x) leaked %+v", step, lvl, sid, gotPtr)
+				}
+			}
+		case op < 78:
+			// Dynamic SetL1Limit toggle including 0 -> >0 -> 0.
+			limits := []int{0, 1, 4, 10, 0}
+			hub.SetL1Limit(limits[nextN(len(limits))])
+		case op < 86:
+			// Pause / unpause across L1..L4.
+			lvl := uint8(1 + nextN(4))
+			sid := scopeIDForLevel(ptr, lvl)
+			eventSeq++
+			kind := queue.ReadyEventScopePaused
+			if nextN(2) == 0 {
+				kind = queue.ReadyEventScopeUnpaused
+			}
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:       kind,
+				ScopeLevel: lvl,
+				ScopeID:    sid,
+				EventSeq:   eventSeq,
+			})
+		case op < 94:
+			// Priority mutation across L1..L4 and Pointer.
+			prioVer++
+			lvl := uint8(1 + nextN(5))
+			newPrio := uint16(50 + nextN(5)*50)
+			if lvl == queue.ScopeLevelPointer {
+				sc.ApplySetPriority(lvl, [16]byte{}, ptr, newPrio, prioVer, true)
+				hub.OnScopePriorityChanged(lvl, [16]byte{}, ptr)
+			} else {
+				sid := scopeIDForLevel(ptr, lvl)
+				sc.ApplySetPriority(lvl, sid, queue.PointerKey{}, newPrio, prioVer, true)
+				hub.OnScopePriorityChanged(lvl, sid, queue.PointerKey{})
+			}
+		default:
+			clk.Advance(time.Duration(1+nextN(25)) * time.Millisecond)
+			nowMS = clk.NowMS()
+		}
+
+		if step%10 == 0 || step == 1_499 {
+			if err := hub.VerifyInvariants(); err != nil {
+				t.Fatalf("step %d: VerifyInvariants failed: %v", step, err)
+			}
+		}
+	}
+}

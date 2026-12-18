@@ -68,8 +68,13 @@ func (f ScopeFilter) IsZero() bool {
 }
 
 // Valid reports whether f selects a supported hierarchy level (L1..L4).
+// Levels L1..L3 require a non-zero ScopeID because unscoped/zero ancestor IDs
+// are not indexed as shared scopes.
 func (f ScopeFilter) Valid() bool {
-	return f.Level >= ScopeLevelL1 && f.Level <= ScopeLevelL4
+	if f.Level == ScopeLevelL4 {
+		return true
+	}
+	return f.Level >= ScopeLevelL1 && f.Level <= ScopeLevelL3 && f.ScopeID != [16]byte{}
 }
 
 // PointerKey is a fixed-size, pointer-free, stack-allocated, comparable queue

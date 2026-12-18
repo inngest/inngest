@@ -250,10 +250,11 @@ type l4ReadyGroup struct {
 	small []*readyEntry
 	ptrs  *readyWeightTree[*readyEntry]
 
-	minAtMS    int64  // cached earliestEntry().minAtMS
-	l4Hi       uint64 // big-endian l4[:8] for native key ordering
-	l4Lo       uint64 // big-endian l4[8:] for native key ordering
-	treeWeight uint64 // cached weight indexed in parent l3ReadyGroup
+	minAtMS        int64  // cached earliestEntry().minAtMS
+	l4Hi           uint64 // big-endian l4[:8] for native key ordering
+	l4Lo           uint64 // big-endian l4[8:] for native key ordering
+	earliestWeight uint16 // cached resolved weight of earliestEntry()
+	treeWeight     uint64 // cached weight indexed in parent l3ReadyGroup
 }
 
 func (g *l4ReadyGroup) treeKey() readyTreeKey {
@@ -722,11 +723,12 @@ type ReadyHub struct {
 
 	resolvePriority func(queue.PointerKey) uint16
 
-	nextVer     uint64
-	nextEntryID uint64
-	nextGroupID uint64
-	selectSeq   uint64
-	rng       *rand.Rand
+	nextVer         uint64
+	nextEntryID     uint64
+	nextGroupID     uint64
+	selectSeq       uint64
+	scopedSelectSeq uint64 // independent 25/75 counter for SelectNextForScope (prevents phase-lock with SelectNext)
+	rng             *rand.Rand
 
 	// Overflow tracking and resumable probe cursors (mutated under mu).
 	overflowed        atomic.Bool
@@ -1455,8 +1457,11 @@ func (h *ReadyHub) computeL1WeightLocked(g *l1ReadyGroup) uint64 {
 }
 
 func (h *ReadyHub) reconcileL1Locked(l1g *l1ReadyGroup) {
-	newMin := l1g.earliestEntry().minAtMS
-	newWeight := h.computeL1WeightLocked(l1g)
+	earliest := l1g.earliestEntry()
+	newMin := earliest.minAtMS
+	newEW := h.entryWeightLocked(earliest)
+	newWeight := uint64(newEW) * uint64(min(l1g.len(), h.l1Cap))
+	l1g.earliestWeight = newEW
 	if newMin == l1g.minAtMS {
 		if newWeight != l1g.treeWeight {
 			h.l1Tree.updateWeight(l1g.tierKey(), newWeight)
@@ -1472,41 +1477,56 @@ func (h *ReadyHub) reconcileL1Locked(l1g *l1ReadyGroup) {
 }
 
 func (h *ReadyHub) reconcileL2Locked(l2g *l2ReadyGroup) {
-	newMin := l2g.earliestEntry().minAtMS
-	newWeight := h.computeL2WeightLocked(l2g)
-	if newMin == l2g.minAtMS && newWeight == l2g.treeWeight {
+	earliest := l2g.earliestEntry()
+	newMin := earliest.minAtMS
+	newEW := h.entryWeightLocked(earliest)
+	newWeight := uint64(newEW) * uint64(min(l2g.len(), h.l2Cap))
+	if newMin == l2g.minAtMS && newWeight == l2g.treeWeight && newEW == l2g.earliestWeight {
 		return
 	}
-	oldKey := l2g.tierKey()
-	l2g.minAtMS = newMin
-	l2g.treeWeight = newWeight
-	l2g.parent.reconcileChild(oldKey, l2g)
+	l2g.earliestWeight = newEW
+	if newMin != l2g.minAtMS || newWeight != l2g.treeWeight {
+		oldKey := l2g.tierKey()
+		l2g.minAtMS = newMin
+		l2g.treeWeight = newWeight
+		l2g.parent.reconcileChild(oldKey, l2g)
+	}
 	h.reconcileL1Locked(l2g.parent)
 }
 
 func (h *ReadyHub) reconcileL3Locked(l3g *l3ReadyGroup) {
-	newMin := l3g.earliestEntry().minAtMS
-	newWeight := h.computeL3WeightLocked(l3g)
-	if newMin == l3g.minAtMS && newWeight == l3g.treeWeight {
+	earliest := l3g.earliestEntry()
+	newMin := earliest.minAtMS
+	newEW := h.entryWeightLocked(earliest)
+	newWeight := uint64(newEW) * uint64(min(l3g.len(), h.l3Cap))
+	if newMin == l3g.minAtMS && newWeight == l3g.treeWeight && newEW == l3g.earliestWeight {
 		return
 	}
-	oldKey := l3g.tierKey()
-	l3g.minAtMS = newMin
-	l3g.treeWeight = newWeight
-	l3g.parent.reconcileChild(oldKey, l3g)
+	l3g.earliestWeight = newEW
+	if newMin != l3g.minAtMS || newWeight != l3g.treeWeight {
+		oldKey := l3g.tierKey()
+		l3g.minAtMS = newMin
+		l3g.treeWeight = newWeight
+		l3g.parent.reconcileChild(oldKey, l3g)
+	}
 	h.reconcileL2Locked(l3g.parent)
 }
 
 func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
-	newMin := g.earliestEntry().minAtMS
-	newWeight := h.computeGroupWeightLocked(g)
-	if newMin == g.minAtMS && newWeight == g.treeWeight {
+	earliest := g.earliestEntry()
+	newMin := earliest.minAtMS
+	newEW := h.entryWeightLocked(earliest)
+	newWeight := uint64(newEW) * uint64(min(g.len(), h.scopeCap))
+	if newMin == g.minAtMS && newWeight == g.treeWeight && newEW == g.earliestWeight {
 		return
 	}
-	oldKey := g.tierKey()
-	g.minAtMS = newMin
-	g.treeWeight = newWeight
-	g.parent.reconcileChild(oldKey, g)
+	g.earliestWeight = newEW
+	if newMin != g.minAtMS || newWeight != g.treeWeight {
+		oldKey := g.tierKey()
+		g.minAtMS = newMin
+		g.treeWeight = newWeight
+		g.parent.reconcileChild(oldKey, g)
+	}
 	h.reconcileL3Locked(g.parent)
 }
 
@@ -1522,7 +1542,8 @@ func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
 			e.treeWeight = h.entryWeightLocked(e)
 		}
 	}
-	g.treeWeight = h.computeGroupWeightLocked(g)
+	g.earliestWeight = h.entryWeightLocked(g.earliestEntry())
+	g.treeWeight = uint64(g.earliestWeight) * uint64(min(g.len(), h.scopeCap))
 }
 
 func (h *ReadyHub) refreshL3SubtreeWeightsLocked(l3g *l3ReadyGroup) {
@@ -1531,7 +1552,8 @@ func (h *ReadyHub) refreshL3SubtreeWeightsLocked(l3g *l3ReadyGroup) {
 		return true
 	})
 	l3g.refreshChildWeights()
-	l3g.treeWeight = h.computeL3WeightLocked(l3g)
+	l3g.earliestWeight = h.entryWeightLocked(l3g.earliestEntry())
+	l3g.treeWeight = uint64(l3g.earliestWeight) * uint64(min(l3g.len(), h.l3Cap))
 }
 
 func (h *ReadyHub) refreshL2SubtreeWeightsLocked(l2g *l2ReadyGroup) {
@@ -1540,7 +1562,8 @@ func (h *ReadyHub) refreshL2SubtreeWeightsLocked(l2g *l2ReadyGroup) {
 		return true
 	})
 	l2g.refreshChildWeights()
-	l2g.treeWeight = h.computeL2WeightLocked(l2g)
+	l2g.earliestWeight = h.entryWeightLocked(l2g.earliestEntry())
+	l2g.treeWeight = uint64(l2g.earliestWeight) * uint64(min(l2g.len(), h.l2Cap))
 }
 
 func (h *ReadyHub) refreshL1SubtreeWeightsLocked(l1g *l1ReadyGroup) {
@@ -1549,7 +1572,8 @@ func (h *ReadyHub) refreshL1SubtreeWeightsLocked(l1g *l1ReadyGroup) {
 		return true
 	})
 	l1g.refreshChildWeights()
-	l1g.treeWeight = h.computeL1WeightLocked(l1g)
+	l1g.earliestWeight = h.entryWeightLocked(l1g.earliestEntry())
+	l1g.treeWeight = uint64(l1g.earliestWeight) * uint64(min(l1g.len(), h.l1Cap))
 }
 
 func (h *ReadyHub) hasDueWorkLocked(cutoffMS int64) bool {
@@ -1660,12 +1684,13 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 			h.pushL1SelectableMaxLocked(k1, e)
 		}
 		h.selectableCount++
+		g.earliestWeight = h.entryWeightLocked(e)
 		g.treeWeight = h.computeGroupWeightLocked(g)
 
 		l3Existed := h.l3Groups[k3] != nil
 		l2Existed := h.l2Groups[k2] != nil
 		l1Existed := h.l1Groups[k1] != nil
-		initW := uint64(h.entryWeightLocked(e))
+		initW := uint64(g.earliestWeight)
 		l3g, _ := h.ensureL3ParentLocked(k1, k2, k3, e.minAtMS, initW)
 		g.parent = l3g
 		h.l4Groups[k4] = g
@@ -1675,16 +1700,19 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 		l3g.addChild(g)
 		if !l3Existed {
 			l3g.minAtMS = e.minAtMS
+			l3g.earliestWeight = g.earliestWeight
 			l3g.treeWeight = h.computeL3WeightLocked(l3g)
 			l2g := l3g.parent
 			l2g.addChild(l3g)
 			if !l2Existed {
 				l2g.minAtMS = e.minAtMS
+				l2g.earliestWeight = g.earliestWeight
 				l2g.treeWeight = h.computeL2WeightLocked(l2g)
 				l1g := l2g.parent
 				l1g.addChild(l2g)
 				if !l1Existed {
 					l1g.minAtMS = e.minAtMS
+					l1g.earliestWeight = g.earliestWeight
 					l1g.treeWeight = h.computeL1WeightLocked(l1g)
 					h.l1Tree.insert(l1g.tierKey(), l1g, l1g.treeWeight)
 				} else {
@@ -2150,10 +2178,10 @@ func (h *ReadyHub) capRejectNotifyLocked(ev queue.ReadyEvent, wasOverflowed bool
 	// local waiter is parked, when no resident pointer is currently due at
 	// clock.NowMS(), or when the rejected entry is strictly earlier than every
 	// resident selectable entry.
-	if !wasOverflowed || h.waitCount > 0 || !hasDueNow || earlierThanResident {
+	if !wasOverflowed || h.waitCount > 0 || h.scopedWaiterCount.Load() > 0 || !hasDueNow || earlierThanResident {
 		h.externalGen.Add(1)
 		if !h.resyncing.Load() {
-			h.wakeOneLocked()
+			h.wakeForPointerLocked(ev.Pointer)
 		}
 		return
 	}
@@ -2287,7 +2315,12 @@ func (h *ReadyHub) admitNewEntryLocked(
 		h.evictCapVictimLocked(l4Victim)
 	}
 	if l1Victim != nil && l1Victim != l4Victim {
-		if !transferRot && l1Victim.inRotationQueue {
+		if transferRot && rotPrev == l1Victim {
+			// l1Victim immediately preceded l4Victim in the rotation FIFO; advance
+			// rotPrev before evicting l1Victim so insertRotationAfterLocked never
+			// links onto an evicted, unlinked node.
+			rotPrev = l1Victim.rotPrev
+		} else if !transferRot && l1Victim.inRotationQueue {
 			transferRot = true
 			rotPrev = l1Victim.rotPrev
 		}
@@ -2720,6 +2753,17 @@ func (h *ReadyHub) VerifyInvariants() error {
 		}
 		if totalL1Def != len(h.deferred) {
 			return fmt.Errorf("readyHub: sum(l1DeferredMax) (%d) != deferred (%d)", totalL1Def, len(h.deferred))
+		}
+	} else {
+		if len(h.l1SelectableMax) != 0 || len(h.l1DeferredMax) != 0 {
+			return fmt.Errorf("readyHub: L1 heaps non-empty while maxEntriesPerL1 == 0 (sel=%d def=%d)",
+				len(h.l1SelectableMax), len(h.l1DeferredMax))
+		}
+		for _, e := range h.ready {
+			if e.l1SelMaxIdx != -1 || e.l1DefMaxIdx != -1 {
+				return fmt.Errorf("readyHub: entry has stale L1 heap idx (%d,%d) while maxEntriesPerL1 == 0",
+					e.l1SelMaxIdx, e.l1DefMaxIdx)
+			}
 		}
 	}
 
@@ -3492,12 +3536,24 @@ func (h *ReadyHub) hasExpiredDeferralLocked(nowMS int64) bool {
 	return len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS
 }
 
+// HasExpiredDeferrals reports whether ReadyHub currently holds at least one
+// deferred entry whose confirmation or transient deferral deadline is <= nowMS.
+func (h *ReadyHub) HasExpiredDeferrals(nowMS int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() || h.resyncing.Load() {
+		return false
+	}
+	return h.hasExpiredDeferralLocked(nowMS)
+}
+
 // releaseExpiredDeferralsLocked moves up to maxRelease expired deferred entries
 // back into the selectable index (maxRelease <= 0 drains all expired entries).
 // Returns the earliest remaining deferral deadline clamped to >= 1 when any
 // deferred entries remain, or 0 when deferredHeap is empty.
 func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64, maxRelease int) int64 {
 	released := 0
+	resyncing := h.resyncing.Load()
 	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
 		if maxRelease > 0 && released >= maxRelease {
 			break
@@ -3510,6 +3566,9 @@ func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64, maxRelease int) in
 			h.nextVer++
 			e.ver = h.nextVer
 			h.pushSelectableLocked(e)
+			if !resyncing {
+				h.wakeScopedForPointerLocked(e.ptr)
+			}
 		}
 		released++
 	}
@@ -3695,15 +3754,10 @@ func (h *ReadyHub) hasPotentialWaiters() bool {
 	if h.waitCountAtomic.Load() > 0 {
 		return true
 	}
-	if h.wakeSink.Load() == nil {
-		return false
-	}
-	if check := h.externalWaiterCheck.Load(); check != nil {
-		return (*check)()
-	}
-	// A wakeSink is registered without an externalWaiterCheck predicate, so we
-	// cannot prove no external waiter is listening; take the locked path.
-	return true
+	// When a wakeSink is registered (e.g., cluster's nodeQueueWakeHub), we must
+	// still signal it so ClaimWorkNode callers in their Snapshot() -> Wait()
+	// scan-to-park window observe the sequence bump and never miss a wake.
+	return h.wakeSink.Load() != nil
 }
 
 // WakeOneIfDue wakes a single parked waiter (and signals any registered wakeSink)
@@ -3871,6 +3925,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 					h.nextVer++
 					e.ver = h.nextVer
 					h.pushSelectableLocked(e)
+					h.wakeScopedForPointerLocked(e.ptr)
 					seeded++
 					continue
 				}
@@ -3911,6 +3966,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 				h.nextVer++
 				e.ver = h.nextVer
 				h.fixSelectableLocked(e)
+				h.wakeScopedForPointerLocked(e.ptr)
 				seeded++
 			}
 			// Do not re-queue entries that are already selectable in h.ready.
@@ -4214,10 +4270,7 @@ func (h *ReadyHub) waitForReadyWithAbortAt(
 
 	waitDur := timeout
 	if wakeAtMS > 0 {
-		untilWake := time.Duration(wakeAtMS-nowMS) * time.Millisecond
-		if untilWake < time.Millisecond {
-			untilWake = time.Millisecond
-		}
+		untilWake := msDeltaToDuration(wakeAtMS, nowMS)
 		if waitDur <= 0 || untilWake < waitDur {
 			waitDur = untilWake
 		}

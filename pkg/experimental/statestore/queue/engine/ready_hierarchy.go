@@ -79,13 +79,14 @@ type tierChild interface {
 //   - small != nil (2 <= len <= readyGroupSmallMax): compact sorted slice.
 //   - tree != nil (len > readyGroupSmallDemote): weight-augmented B+Tree.
 type tierGroup[C tierChild] struct {
-	level      uint8
-	id         [16]byte
-	synthetic  bool // true only for L1 nodes synthesized from L4 when Scope.L1 == zero
-	hi         uint64
-	lo         uint64
-	minAtMS    int64
-	treeWeight uint64
+	level          uint8
+	id             [16]byte
+	synthetic      bool // true only for L1 nodes synthesized from L4 when Scope.L1 == zero
+	hi             uint64
+	lo             uint64
+	minAtMS        int64
+	earliestWeight uint16 // cached resolved weight of earliestEntry() so upward reconciliation never misses compensating len*weight changes
+	treeWeight     uint64
 
 	hasSolo bool
 	solo    C

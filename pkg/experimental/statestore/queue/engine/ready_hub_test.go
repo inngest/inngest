@@ -2404,7 +2404,9 @@ func TestReadyHub_WakeOneIfDue(t *testing.T) {
 	}
 	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: defPtr})
 
-	// 5. External wakeSink + externalWaiterCheck fast path.
+	// 5. External wakeSink: always signals when due/force (even if externalWaiterCheck
+	// reports false) so ClaimWorkNode callers in their Snapshot() -> Wait()
+	// scan-to-park window never miss a sequence bump.
 	var sinkWakes atomic.Int64
 	var extHasWaiters atomic.Bool
 	hub.SetWakeSink(func(wake int) {
@@ -2414,28 +2416,33 @@ func TestReadyHub_WakeOneIfDue(t *testing.T) {
 	})
 	hub.SetExternalWaiterCheck(extHasWaiters.Load)
 
-	// No local waiters and externalWaiterCheck=false -> fast path skips wakeSink.
-	hub.WakeOneIfDue(clk.NowMS(), 0, true)
-	if got := sinkWakes.Load(); got != 0 {
-		t.Fatalf("sinkWakes with no waiters = %d, want 0", got)
-	}
-
-	// externalWaiterCheck=true -> force=false without due work does not wake; force=true wakes once.
-	extHasWaiters.Store(true)
+	// force=false without due work does not wake wakeSink.
 	hub.WakeOneIfDue(clk.NowMS(), 0, false)
 	if got := sinkWakes.Load(); got != 0 {
 		t.Fatalf("sinkWakes with no due work = %d, want 0", got)
 	}
+	// force=true signals wakeSink even while externalWaiterCheck=false (scan-to-park safety).
 	hub.WakeOneIfDue(clk.NowMS(), 0, true)
 	if got := sinkWakes.Load(); got != 1 {
-		t.Fatalf("sinkWakes with external waiter + force=true = %d, want 1", got)
+		t.Fatalf("sinkWakes with force=true = %d, want 1", got)
+	}
+
+	// externalWaiterCheck=true -> force=false without due work still does not wake; force=true wakes again.
+	extHasWaiters.Store(true)
+	hub.WakeOneIfDue(clk.NowMS(), 0, false)
+	if got := sinkWakes.Load(); got != 1 {
+		t.Fatalf("sinkWakes with no due work = %d, want 1", got)
+	}
+	hub.WakeOneIfDue(clk.NowMS(), 0, true)
+	if got := sinkWakes.Load(); got != 2 {
+		t.Fatalf("sinkWakes with external waiter + force=true = %d, want 2", got)
 	}
 
 	// Resyncing suppresses wakeSink signals.
 	hub.SetResyncing(true)
 	hub.WakeOneIfDue(clk.NowMS(), 0, true)
-	if got := sinkWakes.Load(); got != 1 {
-		t.Fatalf("sinkWakes while resyncing = %d, want 1", got)
+	if got := sinkWakes.Load(); got != 2 {
+		t.Fatalf("sinkWakes while resyncing = %d, want 2", got)
 	}
 	hub.SetResyncing(false)
 	// SetResyncing(false) broadcasts (-1) to wakeSink; reset counter to test nil externalWaiterCheck.
@@ -2632,8 +2639,8 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 			tenantAHits++
 		}
 	}
-	// Tenant A total weight is 10 groups (8*1 + 3 + 4 = 15 capped buckets * 5000 = 75000) + L4=0 (2*5000=10000) = 85000
-	// vs Tenant B total weight ~2600 -> Tenant A must get >90% of weighted picks.
+	// Under hierarchical L1 fairness (L1Cap=1), Tenant A (earliest prio=5000) vs
+	// Tenant B (earliest prio=10) gives 5000:10 -> Tenant A must get >90% of weighted picks.
 	if share := float64(tenantAHits) / float64(weightedCalls); share < 0.90 {
 		t.Fatalf("Tenant A weighted pick share = %.3f (%d/%d), want >= 0.90", share, tenantAHits, weightedCalls)
 	}
