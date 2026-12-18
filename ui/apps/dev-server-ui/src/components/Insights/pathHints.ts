@@ -14,7 +14,7 @@ import {
   type ResolvedPathSegment,
 } from './jsonSpans';
 
-// Structural mirror of pkg/duckdb/insights.PathSegment/PathHint (surfaced
+// Structural mirror of pkg/clickhouse/insights.PathSegment/PathHint (surfaced
 // via GQL as InsightsPathSegment/InsightsPathHint) -- generated.ts inlines
 // each query's own result shape rather than exporting standalone named
 // types for these, so callers pass whatever shape their query produced.
@@ -23,6 +23,71 @@ export type PathHintLike = {
   path: readonly PathSegmentLike[];
   hint: InsightsColumnHint;
 };
+
+export type SessionColumnRole = 'key' | 'id';
+
+// CorrelatedSessionContext links ClickHouse's parallel Nested `sessions.key`
+// and `sessions.id` columns (and their scalar ARRAY JOIN counterparts
+// `session.key` / `session.id`) so both columns can deep-link into the
+// Sessions views using the same row's matching key/id pair.
+export type CorrelatedSessionContext = {
+  role: SessionColumnRole;
+  // For role === 'id', the companion `.key` column's value for the same row:
+  // either a string (scalar) or a string array (parallel Nested arrays).
+  keys?: unknown;
+};
+
+export type ColumnLike = {
+  name: string;
+  pathHints?: readonly PathHintLike[] | null | undefined;
+};
+
+export function sessionColumnRole(
+  columnName: string | undefined,
+): SessionColumnRole | null {
+  if (!columnName) return null;
+  const lower = columnName.toLowerCase();
+  if (lower.endsWith('.key')) return 'key';
+  if (lower.endsWith('.id')) return 'id';
+  return null;
+}
+
+export function hasSessionHint(
+  pathHints: readonly PathHintLike[] | null | undefined,
+): boolean {
+  if (!pathHints) return false;
+  return pathHints.some(
+    (ph) =>
+      ph.hint === InsightsColumnHint.Session &&
+      (ph.path.length === 0 ||
+        (ph.path.length === 1 && ph.path[0]?.wildcard === true)),
+  );
+}
+
+// findCorrelatedSessionContext pairs a SESSION-hinted `*.id` column with its
+// sibling `*.key` column from the same result set (matching the prefix before
+// `.id`/`.key`, e.g. `sessions.id` <-> `sessions.key` or `session.id` <->
+// `session.key`), and tags SESSION-hinted `*.key` columns even when no `.id`
+// column is selected.
+export function findCorrelatedSessionContext(
+  columns: readonly ColumnLike[],
+  colIndex: number,
+  rowValues: readonly unknown[],
+): CorrelatedSessionContext | undefined {
+  const col = columns[colIndex];
+  if (!col || !hasSessionHint(col.pathHints)) return undefined;
+
+  const role = sessionColumnRole(col.name);
+  if (!role) return undefined;
+  if (role === 'key') return { role: 'key' };
+
+  const expectedKeyName = `${col.name.slice(0, -3)}.key`.toLowerCase();
+  const keyColIndex = columns.findIndex(
+    (c) => c.name.toLowerCase() === expectedKeyName && hasSessionHint(c.pathHints),
+  );
+  if (keyColIndex === -1) return { role: 'id' };
+  return { role: 'id', keys: rowValues[keyColIndex] };
+}
 
 // OffsetLink is NewCodeBlock's exact-range monacoLinks entry shape -- an
 // explicit character range into its rendered content, rather than a
@@ -37,7 +102,7 @@ export type OffsetLink = {
 };
 
 // rootHint returns a column's own whole-value hint -- the pathHints entry
-// with an empty path, if any -- mirroring pkg/duckdb/insights' own
+// with an empty path, if any -- mirroring pkg/clickhouse/insights' own
 // Column.Hint()/knownColumn.hint(). There's no separate plain `hint`
 // field on InsightsQueryColumn any more; pathHints is the only source.
 export function rootHint(
@@ -49,8 +114,8 @@ export function rootHint(
 type PathMatch = { value: unknown; path: ResolvedPathSegment[] };
 
 // collectAtPath walks value along path (root to leaf, exactly like
-// pkg/duckdb/insights' own resolveSubPathHint/resolveArrayElementHint
-// read a PathHint's Path), returning every value found there together
+// pkg/clickhouse/insights' own sub-path hint resolution
+// reads a PathHint's Path), returning every value found there together
 // with the *concrete* path (real array indices/object keys, no
 // wildcards) that reached it -- a wildcard step fans out over an array
 // (one result per element), a key step reads that literal object field
@@ -117,8 +182,8 @@ function pushLink(
 }
 
 // sessionLinksForMatch handles HintSession's two distinct value shapes
-// (pkg/duckdb/insights/tables.go's own doc comments): one {key, id}
-// STRUCT (runs.sessions' array element -- collectAtPath's wildcard step
+// (pkg/clickhouse/insights/tables.go's own doc comments): one {key, id}
+// object (runs.sessions' array element -- collectAtPath's wildcard step
 // already isolated one element, so its own literal "key"/"id" fields are
 // linked directly), or the whole per-run/per-event sessions map
 // (events.meta.sessions / runs.inputs[*].meta.sessions -- a Go map has no
@@ -126,11 +191,29 @@ function pushLink(
 // match is the entire map and every one of its own entries -- located by
 // its own dynamic object key, not a declared PathHint path -- is a
 // session pair in its own right).
+function correlatedKeyAtPath(
+  correlatedSession: CorrelatedSessionContext | undefined,
+  path: readonly ResolvedPathSegment[],
+): string | undefined {
+  if (!correlatedSession || correlatedSession.role !== 'id') return undefined;
+  const { keys } = correlatedSession;
+  if (path.length === 0) {
+    return typeof keys === 'string' && keys !== '' ? keys : undefined;
+  }
+  const index = path[0];
+  if (typeof index === 'number' && Array.isArray(keys)) {
+    const key = keys[index];
+    return typeof key === 'string' && key !== '' ? key : undefined;
+  }
+  return undefined;
+}
+
 function sessionLinksForMatch(
   value: unknown,
   path: readonly ResolvedPathSegment[],
   spans: Pick<JsonSpans, 'valueRange' | 'keyRange'>,
   pathCreator: PathCreator,
+  correlatedSession?: CorrelatedSessionContext,
 ): OffsetLink[] {
   const links: OffsetLink[] = [];
 
@@ -147,6 +230,28 @@ function sessionLinksForMatch(
       [...path, 'id'],
       pathCreator.session?.({ sessionKey: value.key, sessionId: value.id }),
     );
+    return links;
+  }
+
+  if (typeof value === 'string' && value !== '' && correlatedSession) {
+    if (correlatedSession.role === 'key') {
+      pushLink(
+        links,
+        spans.valueRange,
+        path,
+        pathCreator.sessions?.({ sessionKey: value }),
+      );
+      return links;
+    }
+    const key = correlatedKeyAtPath(correlatedSession, path);
+    if (key) {
+      pushLink(
+        links,
+        spans.valueRange,
+        path,
+        pathCreator.session?.({ sessionKey: key, sessionId: value }),
+      );
+    }
     return links;
   }
 
@@ -172,12 +277,13 @@ function linksForMatch(
   match: PathMatch,
   spans: Pick<JsonSpans, 'valueRange' | 'keyRange'>,
   pathCreator: PathCreator,
+  correlatedSession?: CorrelatedSessionContext,
 ): OffsetLink[] {
   const { value, path } = match;
   if (value == null) return [];
 
   if (hint === InsightsColumnHint.Session) {
-    return sessionLinksForMatch(value, path, spans, pathCreator);
+    return sessionLinksForMatch(value, path, spans, pathCreator, correlatedSession);
   }
 
   const links: OffsetLink[] = [];
@@ -216,6 +322,7 @@ export function buildJsonCellRender(
   pathHints: readonly PathHintLike[] | null | undefined,
   rawValue: unknown,
   pathCreator: PathCreator,
+  correlatedSession?: CorrelatedSessionContext,
 ): { content: string; monacoLinks: OffsetLink[] | undefined } {
   const parsed = parsedJSONValue(rawValue);
   if (parsed === null && typeof rawValue === 'string') {
@@ -229,7 +336,7 @@ export function buildJsonCellRender(
 
   const links = pathHints.flatMap((ph) =>
     collectAtPath(parsed, ph.path).flatMap((match) =>
-      linksForMatch(ph.hint, match, spans, pathCreator),
+      linksForMatch(ph.hint, match, spans, pathCreator, correlatedSession),
     ),
   );
   return {
@@ -239,15 +346,15 @@ export function buildJsonCellRender(
 }
 
 // buildScalarPathHintLink is a plaintext (non-JSON) cell's monacoLinks --
-// e.g. a bare run_id column. Only a column's own whole-value (root) hint
-// can ever apply here (a sub-path hint only means something inside real
-// JSON structure), and the whole rendered text is the value, so there's
-// at most one link covering it entirely. Session has no scalar shape
-// (pkg/duckdb/insights/tables.go), so it never produces one here.
+// e.g. a bare run_id column or an ARRAY JOIN'd session.key / session.id column.
+// Only a column's own whole-value (root) hint can ever apply here (a sub-path
+// hint only means something inside real JSON structure), and the whole rendered
+// text is the value, so there's at most one link covering it entirely.
 export function buildScalarPathHintLink(
   pathHints: readonly PathHintLike[] | null | undefined,
   text: string,
   pathCreator: PathCreator,
+  correlatedSession?: CorrelatedSessionContext,
 ): OffsetLink[] | undefined {
   const hint = rootHint(pathHints);
   if (!hint) return undefined;
@@ -263,6 +370,15 @@ export function buildScalarPathHintLink(
     hint === InsightsColumnHint.EventId
   ) {
     href = idHintHref(hint, pathCreator, text);
+  } else if (hint === InsightsColumnHint.Session && text !== '') {
+    if (correlatedSession?.role === 'key') {
+      href = pathCreator.sessions?.({ sessionKey: text });
+    } else if (correlatedSession?.role === 'id') {
+      const key = correlatedKeyAtPath(correlatedSession, []);
+      if (key) {
+        href = pathCreator.session?.({ sessionKey: key, sessionId: text });
+      }
+    }
   }
   return href ? [{ startOffset: 0, endOffset: text.length, href }] : undefined;
 }

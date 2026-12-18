@@ -119,8 +119,8 @@ func TestQueryInsights_ExecutesRealQuery(t *testing.T) {
 }
 
 func TestListInsightsTables(t *testing.T) {
-	// No DuckDB dependency -- insights.AllTableSchemas() is a static
-	// registry, so this works without --duckdb dual-write enabled.
+	// Static registry -- works without dual-write enabled and defaults to the
+	// ClickHouse schema.
 	service := NewService(ServiceOptions{})
 
 	resp, err := service.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
@@ -151,7 +151,7 @@ func TestListInsightsTables_RunsTableColumns(t *testing.T) {
 	require.NotNil(t, runs)
 	require.NotEmpty(t, runs.Description)
 	require.NotEmpty(t, runs.Columns)
-	require.Equal(t, "run_id", runs.Columns[0].Name)
+	require.Equal(t, "id", runs.Columns[0].Name)
 	require.Equal(t, "STRING", runs.Columns[0].Type)
 	require.NotEmpty(t, runs.Columns[0].Description)
 }

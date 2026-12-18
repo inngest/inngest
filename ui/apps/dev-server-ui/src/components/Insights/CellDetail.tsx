@@ -20,6 +20,7 @@ import { InsightsColumnType } from '@/store/generated';
 import {
   buildJsonCellRender,
   buildScalarPathHintLink,
+  type CorrelatedSessionContext,
   type PathHintLike,
 } from './pathHints';
 
@@ -28,6 +29,7 @@ export type CellDetailData = {
   columnId: string;
   columnType: InsightsColumnType;
   columnPathHints: readonly PathHintLike[] | null | undefined;
+  correlatedSession?: CorrelatedSessionContext;
   value: unknown;
 };
 
@@ -66,6 +68,7 @@ export function CellDetail({
         <CellValueDisplay
           columnType={selectedCell.columnType}
           columnPathHints={selectedCell.columnPathHints}
+          correlatedSession={selectedCell.correlatedSession}
           value={selectedCell.value}
           pathCreator={pathCreator}
         />
@@ -90,17 +93,19 @@ export function CellDetail({
 function CellValueDisplay({
   columnType,
   columnPathHints,
+  correlatedSession,
   value,
   pathCreator,
 }: {
   columnType: InsightsColumnType;
   columnPathHints: readonly PathHintLike[] | null | undefined;
+  correlatedSession?: CorrelatedSessionContext;
   value: unknown;
   pathCreator: PathCreator;
 }) {
   // A hinted value can be the column's own whole value (a bare scalar
   // cell, e.g. a plain-text run_id column, or a whole array --
-  // pkg/duckdb/insights/tables.go's event_ids/sessions comments -- whose
+  // pkg/clickhouse/insights/tables.go's event_ids/sessions comments -- whose
   // elements the hint describes) or a value found at some JSON sub-path
   // of it (e.g. an OTel attribute key inside `attributes`, or a field of
   // each element inside `inputs`). For a JSON column, content and
@@ -129,7 +134,12 @@ function CellValueDisplay({
       (columnType === InsightsColumnType.Json && typeof value !== 'string') ||
       typeof value === 'object'
     ) {
-      const rendered = buildJsonCellRender(columnPathHints, value, pathCreator);
+      const rendered = buildJsonCellRender(
+        columnPathHints,
+        value,
+        pathCreator,
+        correlatedSession,
+      );
       return { ...rendered, language: 'json' };
     }
 
@@ -138,9 +148,14 @@ function CellValueDisplay({
     return {
       content: text,
       language: 'plaintext',
-      monacoLinks: buildScalarPathHintLink(columnPathHints, text, pathCreator),
+      monacoLinks: buildScalarPathHintLink(
+        columnPathHints,
+        text,
+        pathCreator,
+        correlatedSession,
+      ),
     };
-  }, [columnType, value, columnPathHints, pathCreator]);
+  }, [columnType, value, columnPathHints, correlatedSession, pathCreator]);
 
   if (columnType === InsightsColumnType.Datetime && value != null) {
     return <DateDisplay value={value} />;

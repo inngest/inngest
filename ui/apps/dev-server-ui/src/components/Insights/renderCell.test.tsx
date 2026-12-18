@@ -12,6 +12,10 @@ const pathCreator: PathCreator = {
   eventPopout: ({ eventID }) => `/event?eventID=${eventID}`,
   function: ({ functionSlug }) => `/functions/${functionSlug}`,
   runPopout: ({ runID }) => `/run?runID=${runID}`,
+  sessions: ({ sessionKey }) =>
+    sessionKey ? `/sessions/${encodeURIComponent(sessionKey)}` : '/sessions',
+  session: ({ sessionKey, sessionId }) =>
+    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(sessionId)}`,
 };
 
 describe('renderCell', () => {
@@ -241,5 +245,77 @@ describe('renderCell', () => {
     expect(link.type).toBe(LinkCell);
     expect(link.props.children).toBe('run-1');
     expect(hasMore).toBe(', …');
+  });
+
+  it('renders correlated sessions.key and sessions.id arrays as clickable session links', () => {
+    const keyEl = renderCell(
+      ['conversation_id', 'user_id'],
+      InsightsColumnType.Json,
+      null,
+      pathCreator,
+      { role: 'key' },
+    );
+    expect(keyEl.type).toBe(CopyableCell);
+    expect(keyEl.props.value).toBe('conversation_id, user_id');
+    const [keyFragments, keyMore] = keyEl.props.children.props.children;
+    expect(keyFragments).toHaveLength(1);
+    const [, keyLink] = keyFragments[0].props.children;
+    expect(keyLink.type).toBe(LinkCell);
+    expect(keyLink.props.href).toBe('/sessions/conversation_id');
+    expect(keyLink.props.children).toBe('conversation_id');
+    expect(keyMore).toBe(', …');
+
+    const idEl = renderCell(
+      ['u3yldiqre3q', 'user_4m925g6n'],
+      InsightsColumnType.Json,
+      null,
+      pathCreator,
+      { role: 'id', keys: ['conversation_id', 'user_id'] },
+    );
+    expect(idEl.type).toBe(CopyableCell);
+    expect(idEl.props.value).toBe('u3yldiqre3q, user_4m925g6n');
+    const [idFragments, idMore] = idEl.props.children.props.children;
+    expect(idFragments).toHaveLength(1);
+    const [, idLink] = idFragments[0].props.children;
+    expect(idLink.type).toBe(LinkCell);
+    expect(idLink.props.href).toBe('/sessions/conversation_id/u3yldiqre3q');
+    expect(idLink.props.children).toBe('u3yldiqre3q');
+    expect(idMore).toBe(', …');
+  });
+
+  it('renders scalar ARRAY JOIN session.key and session.id as clickable links', () => {
+    const keyEl = renderCell(
+      'conversation_id',
+      InsightsColumnType.String,
+      InsightsColumnHint.Session,
+      pathCreator,
+      { role: 'key' },
+    );
+    expect(keyEl.props.children.type).toBe(LinkCell);
+    expect(keyEl.props.children.props.href).toBe('/sessions/conversation_id');
+
+    const idEl = renderCell(
+      'u3yldiqre3q',
+      InsightsColumnType.String,
+      InsightsColumnHint.Session,
+      pathCreator,
+      { role: 'id', keys: 'conversation_id' },
+    );
+    expect(idEl.props.children.type).toBe(LinkCell);
+    expect(idEl.props.children.props.href).toBe(
+      '/sessions/conversation_id/u3yldiqre3q',
+    );
+  });
+
+  it('falls back to JSON text when sessions.id has no companion sessions.key', () => {
+    const el = renderCell(
+      ['u3yldiqre3q'],
+      InsightsColumnType.Json,
+      null,
+      pathCreator,
+      { role: 'id' },
+    );
+    expect(el.props.children.type).toBe(TextCell);
+    expect(el.props.children.props.children).toBe('["u3yldiqre3q"]');
   });
 });
