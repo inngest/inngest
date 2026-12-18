@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.58.0] - 2026-12-18
+
+### 🚀 Features
+
+- *(webhooks)* Add response field to UpdateWebhook and dashboard custom response editor (#5476)
+- *(cli)* Check compute verification before inngest deploy builds (INF-879) (#5469)
+- *(objects)* Raise the state limit to 4 MiB (#5491)
+
+### 🐛 Bug Fixes
+
+- *(api-docs)* Deploy with a project-limited vercel token (#5461)
+- *(api)* Validate runs cursor ID as strict ULID (#5467)
+- *(queue)* Don't hold the capacity release lock while waiting for the final queue mutation (#5480)
+- *(queue)* Add Connect worker capacity at dispatch (#5456)
+- *(realtime)* Resend subscribe when unsubscribe races (#5417)
+- *(queue)* Require atomic updates for refill capacity leases (#5493)
+
+### 💼 Other
+
+- *(ui)* Update Vite to 7.3.8 and 8.1.7 (#5485)
+
+### ⚡ Performance
+
+- *(queue)* Remove redundant peek-time write during lease (#5490)
+
 ## [v1.57.0] - 2026-12-15
 
 ### 🚀 Features
@@ -17,6 +42,7 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(release)* Push homebrew cask to tap directly after notarization (#5441)
+- *(release)* V1.57.0 (#5442)
 
 ## [v1.56.0] - 2026-12-13
 
