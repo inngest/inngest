@@ -49,6 +49,7 @@ func (q *queue) dequeue(ctx context.Context, i osqueue.QueueItem, allowExpiredLe
 	}
 
 	kg := q.RedisClient.kg
+	singletonHold, singletonPending := singletonMigrationKeys(kg, osqueue.ScopeFromQueueItem(i))
 
 	partition := osqueue.ItemShadowPartition(ctx, i)
 	backlog := osqueue.ItemBacklog(ctx, i)
@@ -90,6 +91,8 @@ func (q *queue) dequeue(ctx context.Context, i osqueue.QueueItem, allowExpiredLe
 
 		kg.PartitionScavengerIndex(partition.PartitionID),
 		kg.QueueItemEarliestPeekTime(i.ID),
+		singletonHold,
+		singletonPending,
 	}
 
 	// Append indexes
