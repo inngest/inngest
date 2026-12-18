@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { useCanSendEvent } from '@/queries/usePermissions';
 import { Button } from '@inngest/components/Button';
 
 import { pathCreator } from '@/utils/urls';
@@ -15,6 +17,7 @@ export function ExpandedRowActions({
   onReplay,
   envSlug,
 }: ExpandedRowProps) {
+  const canSend = useCanSendEvent();
   const isInternalEvent = eventName?.startsWith('inngest/');
 
   return (
@@ -28,7 +31,8 @@ export function ExpandedRowActions({
         size="small"
         disabled={!eventName}
       />
-      <Button
+      <PermissionButton
+        allowed={canSend}
         label="Replay event"
         onClick={() => eventName && payload && onReplay(eventName, payload)}
         appearance="outlined"

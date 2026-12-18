@@ -1,3 +1,5 @@
+import { usePermissions } from '@/queries/usePermissions';
+
 import { EmptyOnboardingCard } from '@/components/Apps/EmptyAppsCard';
 import { SkeletonCard } from '@inngest/components/Apps/AppCard';
 import { createFileRoute } from '@tanstack/react-router';
@@ -9,7 +11,7 @@ import { StatusMenu } from '@/components/Apps/StatusMenu';
 import { useAppsEmptyState } from '@/components/Apps/useAppsEmptyState';
 import { ComputeAppsEmptyState } from '@/components/Apps/ComputeAppsEmptyState';
 import { pathCreator } from '@/utils/urls';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Header } from '@inngest/components/Header/Header';
 import { RiAddLine } from '@remixicon/react';
 import { AppInfo } from './route';
@@ -36,6 +38,8 @@ export const Route = createFileRoute('/_authed/env/$envSlug/apps/')({
 function AppsPage() {
   const { archived: archivedParam, preview } = Route.useSearch();
   const { envSlug } = Route.useParams();
+
+  const can = usePermissions();
   const isArchived = archivedParam === 'true';
   const { isLoading, displayOnboarding, compute } = useAppsEmptyState(
     envSlug,
@@ -52,7 +56,8 @@ function AppsPage() {
         infoIcon={<AppInfo />}
         action={
           (!isArchived || displayOnboarding) && (
-            <Button
+            <PermissionButton
+              allowed={can('apps:write:sync')}
               kind="primary"
               label="Sync new app"
               to={pathCreator.createApp({ envSlug })}

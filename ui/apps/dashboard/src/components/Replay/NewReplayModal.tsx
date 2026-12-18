@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import React, { useState } from 'react';
 
 import { Alert } from '@inngest/components/Alert';
@@ -14,7 +15,7 @@ import * as ToggleGroup from '@radix-ui/react-toggle-group';
 import { RiInformationLine } from '@remixicon/react';
 import { toast } from 'sonner';
 import { ulid } from 'ulid';
-import { useMutation, useQuery } from 'urql';
+import { useMutation } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
@@ -22,18 +23,6 @@ import { ReplayRunStatus } from '@/gql/graphql';
 import { pathCreator } from '@/utils/urls';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { useNavigate } from '@tanstack/react-router';
-
-const GetAccountEntitlementsDocument = graphql(`
-  query GetAccountEntitlements {
-    account {
-      entitlements: ents {
-        history {
-          limit
-        }
-      }
-    }
-  }
-`);
 
 const GetReplayRunCountsDocument = graphql(`
   query GetReplayRunCounts($environmentID: ID!, $functionSlug: String!, $from: Time!, $to: Time!) {
@@ -120,11 +109,9 @@ export default function NewReplayModal({
   >([ReplayRunStatus.Failed]);
   const environment = useEnvironment();
 
-  const [{ data: planData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
-  });
+  const { data: planData } = useAccountFeatures();
 
-  const logRetention = planData?.account.entitlements.history.limit || 7;
+  const logRetention = planData?.history || 7;
   const upgradeCutoff = subtractDuration(new Date(), { days: logRetention });
 
   const {

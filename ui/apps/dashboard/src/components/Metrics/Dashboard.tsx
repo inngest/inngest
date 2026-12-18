@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import type { RangeChangeProps } from '@inngest/components/DatePicker/RangePicker';
 import { Error } from '@inngest/components/Error/Error';
 import EntityFilter from '@inngest/components/Filter/EntityFilter';
@@ -16,14 +17,11 @@ import {
   toDate,
   type DurationType,
 } from '@inngest/components/utils/date';
-import { gql, useQuery, type TypedDocumentNode } from 'urql';
+import { useQuery } from 'urql';
+import { useCanQuery } from '@/queries/usePermissions';
 
 import { graphql } from '@/gql';
-import {
-  GetAccountEntitlementsDocument,
-  MetricsScope,
-  type MetricsLookupsQueryVariables,
-} from '@/gql/graphql';
+import { MetricsScope } from '@/gql/graphql';
 import { MetricsOverview } from './Overview';
 import { MetricsVolume } from './Volume';
 import { convertLookup } from './utils';
@@ -73,57 +71,24 @@ const getDefaultRange = (
         duration: duration ? duration : DEFAULT_DURATION,
       };
 
-type MetricsLookupQuery = {
-  envBySlug: {
-    apps: Array<{
-      externalID: string;
-      id: string;
-      name: string;
-      isArchived: boolean;
-      functions: Array<{
-        id: string;
-      }>;
-    }>;
-    workflows: {
-      data: Array<{
-        name: string;
-        id: string;
-        slug: string;
-        app: {
-          id: string;
-          name: string;
-        };
-      }>;
-      page: {
-        page: number;
-        totalPages: number | null;
-        perPage: number;
-      };
-    };
-  } | null;
-};
-
-const MetricsLookupDocument: TypedDocumentNode<
-  MetricsLookupQuery,
-  MetricsLookupsQueryVariables
-> = gql`
-  query MetricsLookups($envSlug: String!, $page: Int, $pageSize: Int) {
+const MetricsLookupDocument = graphql(`
+  query MetricsLookups($envSlug: String!, $page: Int, $pageSize: Int, $withApps:Boolean!, $withFunctions:Boolean!, $withAppDetails:Boolean!) {
     envBySlug(slug: $envSlug) {
-      apps {
+      apps @include(if: $withApps) {
         externalID
         id
         name
         isArchived
-        functions {
+        functions @include(if: $withFunctions) {
           id
         }
       }
-      workflows @paginated(perPage: $pageSize, page: $page) {
+      workflows @include(if: $withFunctions) @paginated(perPage: $pageSize, page: $page) {
         data {
           name
           id
           slug
-          app {
+          app @include(if: $withAppDetails) {
             id
             name
           }
@@ -136,7 +101,7 @@ const MetricsLookupDocument: TypedDocumentNode<
       }
     }
   }
-`;
+`);
 
 const AccountConcurrencyLookupDocument = graphql(`
   query AccountConcurrencyLookup {
@@ -164,40 +129,51 @@ export const Dashboard = ({ envSlug }: { envSlug: string }) => {
   const parsedStart = toDate(start);
   const parsedEnd = toDate(end);
 
+  const withApps = useCanQuery('apps:read:list');
+  const withFunctions = useCanQuery('functions:read:list');
+  const withAppDetails = useCanQuery('apps:read:get');
+  const withAccount = useCanQuery('accounts:read:get');
   const page = 1;
   //
   // TODO: handle more
   const pageSize = 1000;
   const [{ data, fetching, error }] = useQuery({
     query: MetricsLookupDocument,
-    variables: { envSlug, page, pageSize },
+    pause: !withApps && !withFunctions,
+    variables: {
+      envSlug,
+      page,
+      pageSize,
+      withApps,
+      withFunctions,
+      withAppDetails,
+    },
   });
 
-  const [{ data: accountData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
-  });
+  const { data: accountData } = useAccountFeatures();
 
   const [{ data: accountConcurrencyLimitRes }] = useQuery({
     query: AccountConcurrencyLookupDocument,
+    pause: !withAccount,
   });
 
   const apps = data?.envBySlug?.apps
-    .filter(({ isArchived }) => isArchived === false)
+    ?.filter(({ isArchived }) => isArchived === false)
     .map((app: { id: string; externalID: string; name: string }) => ({
       id: app.id,
       name: app.name,
     }));
 
-  const functions = data?.envBySlug?.workflows.data;
-  const functionsFromApps = data?.envBySlug?.apps.flatMap((app) =>
-    app.functions.map((fn) => ({
+  const functions = data?.envBySlug?.workflows?.data;
+  const functionsFromApps = data?.envBySlug?.apps?.flatMap((app) =>
+    (app.functions ?? []).map((fn) => ({
       id: fn.id,
       name: fn.id,
       appID: app.id,
     })),
   );
 
-  const logRetention = accountData?.account.entitlements.history.limit || 7;
+  const logRetention = accountData?.history || 7;
   const concurrencyLimit =
     accountConcurrencyLimitRes?.account.entitlements.concurrency.limit;
   const isMarketplace = Boolean(
@@ -237,20 +213,26 @@ export const Dashboard = ({ envSlug }: { envSlug: string }) => {
           <Skeleton className="block h-6 w-60" />
         ) : (
           <>
-            <EntityFilter
-              type="app"
-              onFilterChange={(apps) =>
-                apps.length ? setApps(apps) : removeApps()
-              }
-              selectedEntities={selectedApps || []}
-              entities={apps || []}
-            />
-            <EntityFilter
-              type="function"
-              onFilterChange={(fns) => (fns.length ? setFns(fns) : removeFns())}
-              selectedEntities={selectedFns || []}
-              entities={functions || []}
-            />
+            {withApps && (
+              <EntityFilter
+                type="app"
+                onFilterChange={(apps) =>
+                  apps.length ? setApps(apps) : removeApps()
+                }
+                selectedEntities={selectedApps || []}
+                entities={apps || []}
+              />
+            )}
+            {withFunctions && (
+              <EntityFilter
+                type="function"
+                onFilterChange={(fns) =>
+                  fns.length ? setFns(fns) : removeFns()
+                }
+                selectedEntities={selectedFns || []}
+                entities={functions || []}
+              />
+            )}
           </>
         )}
       </div>

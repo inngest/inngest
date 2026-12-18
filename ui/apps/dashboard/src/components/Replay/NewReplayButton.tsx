@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 
 import NewReplayModal from '@/components/Replay/NewReplayModal';
@@ -12,6 +13,9 @@ export default function NewReplayButton({
   functionSlug,
 }: NewReplayButtonProps) {
   const [isModalVisible, setIsModalVisible] = useState(false);
+
+  const can = usePermissions();
+  if (!can('runs:write:replay')) return null;
 
   return (
     <NewReplayModal

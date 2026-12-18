@@ -51,6 +51,7 @@ export interface SendEventConfig {
   generateCurlCode: (payload: EventPayload | EventPayload[]) => string;
 
   ui?: {
+    hideSnippets?: boolean;
     modalTitle?: string;
     sendButtonLabel?: string;
     isLoading?: boolean;
@@ -282,7 +283,7 @@ export function SendEventModal({ data, isOpen, onClose, config }: SharedSendEven
   }, [monaco, dark]);
 
   const tabs: Tab[] = useMemo(() => {
-    return [
+    const items: Tab[] = [
       {
         id: 'editor',
         label: 'JSON Editor',
@@ -302,7 +303,14 @@ export function SendEventModal({ data, isOpen, onClose, config }: SharedSendEven
         buttonAction: handleCopyCurl,
       },
     ];
-  }, [config.ui?.sendButtonLabel, sendEvent, handleCopySDK, handleCopyCurl]);
+    return config.ui?.hideSnippets ? items.slice(0, 1) : items;
+  }, [
+    config.ui?.hideSnippets,
+    config.ui?.sendButtonLabel,
+    sendEvent,
+    handleCopySDK,
+    handleCopyCurl,
+  ]);
 
   const activeTabData = (tabs.find((tab) => tab.id === activeTab) ?? tabs[0])!;
 

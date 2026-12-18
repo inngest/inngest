@@ -1,9 +1,6 @@
 import { CancelFunctionModal } from '@/components/Functions/CancelFunction/CancelFunctionModal';
 import { PauseFunctionModal } from '@/components/Functions/PauseFunction/PauseModal';
-import {
-  InvokeFunctionOnboardingDocument,
-  FunctionTriggerTypes,
-} from '@/gql/graphql';
+import { FunctionTriggerTypes } from '@/gql/graphql';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { useFunction } from '@/queries/functions';
@@ -12,8 +9,8 @@ import { InvokeModal } from '@inngest/components/InvokeButton';
 import { Pill } from '@inngest/components/Pill';
 import { RiHourglassLine, RiPauseCircleLine } from '@remixicon/react';
 import { createFileRoute, Outlet } from '@tanstack/react-router';
-import { useCallback, useState } from 'react';
-import { useMutation } from 'urql';
+import { useState } from 'react';
+import { useInvokeRun } from '@inngest/components/SharedContext/useInvokeRun';
 import { ArchivedAppBanner } from '@/components/Apps/ArchivedAppBanner';
 import { ArchivedFuncBanner } from '@/components/Functions/ArchivedFuncBanner';
 import NewReplayModal from '@/components/Replay/NewReplayModal';
@@ -25,7 +22,7 @@ export const Route = createFileRoute('/_authed/env/$envSlug/functions/$slug')({
 
 function FunctionComponent() {
   const { slug, envSlug } = Route.useParams();
-  const [invokOpen, setInvokeOpen] = useState(false);
+  const [invokeOpen, setInvokeOpen] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [replayOpen, setReplayOpen] = useState(false);
@@ -33,7 +30,7 @@ function FunctionComponent() {
   const functionSlug = decodeURIComponent(slug);
   const isAIOverviewEnabled = useBooleanFlag('ai-overview-dashboard', false);
   const [{ data, error, fetching }] = useFunction({ functionSlug });
-  const [, invokeFunction] = useMutation(InvokeFunctionOnboardingDocument);
+  const { invoke, canInvoke } = useInvokeRun();
   const env = useEnvironment();
 
   const fn = data?.workspace.workflow;
@@ -43,28 +40,6 @@ function FunctionComponent() {
     fn?.triggers.some((trigger) => {
       return trigger.type == FunctionTriggerTypes.Event;
     }) ?? false;
-
-  const invokeAction = useCallback(
-    ({
-      data,
-      meta,
-      user,
-    }: {
-      data: Record<string, unknown>;
-      meta: { sessions: Record<string, string> } | null;
-      user: Record<string, unknown> | null;
-    }) => {
-      invokeFunction({
-        envID: env.id,
-        data,
-        meta,
-        user,
-        functionSlug,
-      });
-      setInvokeOpen(false);
-    },
-    [env.id, functionSlug, invokeFunction],
-  );
 
   const externalAppID = data?.workspace.workflow?.app.name;
 
@@ -76,12 +51,15 @@ function FunctionComponent() {
     <>
       {externalAppID && <ArchivedAppBanner externalAppID={externalAppID} />}
       {fn && <ArchivedFuncBanner funcID={fn.id} />}
-      {invokOpen && (
+      {canInvoke && invokeOpen && (
         <InvokeModal
           doesFunctionAcceptPayload={doesFunctionAcceptPayload}
-          isOpen={invokOpen}
+          isOpen={invokeOpen}
           onCancel={() => setInvokeOpen(false)}
-          onConfirm={invokeAction}
+          onConfirm={async (payload) => {
+            await invoke({ functionSlug, ...payload });
+            setInvokeOpen(false);
+          }}
         />
       )}
       {fn && pauseOpen && (

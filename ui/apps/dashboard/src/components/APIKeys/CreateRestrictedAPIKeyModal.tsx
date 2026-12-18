@@ -17,9 +17,10 @@ import {
   type PermissionLevel,
 } from '@/components/OAuth/PermissionPicker';
 import { selectedPermissionGrants } from '@/components/OAuth/permissionSelection';
+import { PermissionSummary } from '@/components/Settings/PermissionSummary';
+import { SettingsPanel } from '@/components/Settings/SettingsPanel';
+
 import { apiKeyErrorMessage } from './errorMessage';
-import { APIKeyPanel } from './APIKeyPanel';
-import { APIKeyPermissions } from './APIKeyPermissions';
 import { RevealKeyCard } from './RevealKeyCard';
 import { validateRestrictedAPIKey } from './validation';
 
@@ -131,7 +132,8 @@ export function CreateRestrictedAPIKeyModal({
   }
 
   return (
-    <APIKeyPanel
+    <SettingsPanel
+      closeLabel="Close API key panel"
       title={secret ? 'API key created' : 'Create API key'}
       onClose={onClose}
       saving={fetching}
@@ -166,7 +168,7 @@ export function CreateRestrictedAPIKeyModal({
               </dd>
             </dl>
             <div className="mt-6">
-              <APIKeyPermissions permissions={permissions} />
+              <PermissionSummary permissions={permissions} />
             </div>
           </div>
           <div>
@@ -257,6 +259,6 @@ export function CreateRestrictedAPIKeyModal({
           />
         </form>
       )}
-    </APIKeyPanel>
+    </SettingsPanel>
   );
 }

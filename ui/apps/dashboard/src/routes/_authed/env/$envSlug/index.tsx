@@ -1,18 +1,17 @@
 import { useEffect } from 'react';
-import { Skeleton } from '@inngest/components/Skeleton/Skeleton';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { InfraDashboard } from '@/components/InfraDashboard/InfraDashboard';
+import { PageLoading } from '@/components/Layout/PageLoading';
 import { useNavigationV2State } from '@/components/Layout/useNavigationV2';
-import { plans as getPlans } from '@/queries/server/billing';
 
 export const Route = createFileRoute('/_authed/env/$envSlug/')({
   component: EnvHome,
-  loader: async () => ({ availablePlans: await getPlans() }),
 });
 
 function EnvHome() {
-  const { availablePlans } = Route.useLoaderData();
+  const { isReady: permissionsReady } = useBooleanFlag('dashboard-rbac');
   const { envSlug } = Route.useParams();
   const navigate = useNavigate();
   const navigation = useNavigationV2State();
@@ -29,13 +28,9 @@ function EnvHome() {
     });
   }, [envSlug, navigate, navigation.isReady, navigation.value]);
 
-  if (!navigation.isReady || !navigation.value) {
-    return (
-      <div className="flex min-h-full items-center justify-center p-8">
-        <Skeleton className="h-8 w-40" />
-      </div>
-    );
+  if (!permissionsReady || !navigation.isReady || !navigation.value) {
+    return <PageLoading />;
   }
 
-  return <InfraDashboard availablePlans={availablePlans} />;
+  return <InfraDashboard />;
 }
