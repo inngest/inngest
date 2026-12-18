@@ -567,21 +567,23 @@ func TestReadyHub_TenThousandScopesNoTopNStarvation(t *testing.T) {
 			t.Fatalf("pick %d: SelectNext returned ok=false", pick)
 		}
 		if pick == 0 {
-			// Exhaustively verify weighted lookup boundaries across all 10,000 due scopes.
+			// Exhaustively verify weighted lookup boundaries across all 10,000 due L4 scopes.
 			hub.mu.Lock()
+			_, _, k3, _ := scopePathKeys(testReadyHubPtrID(0, 1).Scope)
+			l3g := hub.l3Groups[k3]
 			var ordered []*l4ReadyGroup
-			hub.groupTree.forEach(func(g *l4ReadyGroup) bool {
+			l3g.tree.forEach(func(g *l4ReadyGroup) bool {
 				ordered = append(ordered, g)
 				return true
 			})
 			for i, wantG := range ordered {
 				lo := uint64(i) * 100
 				hi := lo + 99
-				if got := hub.groupTree.findByWeight(lo); got != wantG {
+				if got := l3g.tree.findByWeight(lo); got != wantG {
 					hub.mu.Unlock()
 					t.Fatalf("findByWeight(%d) returned %x, want %x", lo, got.l4, wantG.l4)
 				}
-				if got := hub.groupTree.findByWeight(hi); got != wantG {
+				if got := l3g.tree.findByWeight(hi); got != wantG {
 					hub.mu.Unlock()
 					t.Fatalf("findByWeight(%d) returned %x, want %x", hi, got.l4, wantG.l4)
 				}
@@ -961,17 +963,19 @@ func TestReadyHub_FenwickDynamicMutationsAndSwapRemove(t *testing.T) {
 	// Explicit removal edge cases: remove first, middle, last, then drain all.
 	removeAtIdx := func(targetIdx int) {
 		hub.mu.Lock()
-		var target *l4ReadyGroup
+		var target *readyEntry
 		i := 0
-		hub.groupTree.forEach(func(g *l4ReadyGroup) bool {
-			if i == targetIdx {
-				target = g
-				return false
-			}
-			i++
-			return true
+		hub.l1Tree.forEach(func(l1g *l1ReadyGroup) bool {
+			return l1g.forEachEntry(func(e *readyEntry) bool {
+				if i == targetIdx {
+					target = e
+					return false
+				}
+				i++
+				return true
+			})
 		})
-		ptr := target.earliestEntry().ptr
+		ptr := target.ptr
 		hub.mu.Unlock()
 		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
 		if err := hub.VerifyInvariants(); err != nil {
@@ -1219,7 +1223,7 @@ func TestReadyHub_IntraL4NoScopeCapStarvation(t *testing.T) {
 
 	// Capture deterministic earliestEntry before picking.
 	hub.mu.Lock()
-	g := hub.groups[testReadyHubPtrID(1, 1).Scope.L4]
+	g := hub.rawL4Groups[testReadyHubPtrID(1, 1).Scope.L4].solo
 	earliestPtr := g.earliestEntry().ptr
 	hub.mu.Unlock()
 
@@ -1334,7 +1338,7 @@ func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
 	}
 	l4 := ptrs[0].Scope.L4
 	hub.mu.Lock()
-	g := hub.groups[l4]
+	g := hub.rawL4Groups[l4].solo
 	if g.ptrs == nil || g.ptrs.totalWeight() != uint64(numBuckets)*uint64(queue.DefaultScopePriority) {
 		hub.mu.Unlock()
 		t.Fatalf("expected initial inner B+Tree totalWeight=%d", uint64(numBuckets)*uint64(queue.DefaultScopePriority))
@@ -1557,7 +1561,7 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 		}
 	}
 	hub.mu.Lock()
-	g := hub.groups[l4]
+	g := hub.rawL4Groups[l4].solo
 	if dueN := countDue(g, baseMS+100); dueN != 10 || g.len() != 30 {
 		hub.mu.Unlock()
 		t.Fatalf("at +100: due=%d total=%d, want 10/30", dueN, g.len())
@@ -1915,7 +1919,7 @@ func TestReadyHub_SoloToTreeTransitionsAndPrefixCache(t *testing.T) {
 	// 1 entry -> solo mode (small == nil, ptrs == nil).
 	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: ptr(1), MinAtMS: nowMS, Count: 1, Priority: 100})
 	hub.mu.Lock()
-	g := hub.groups[l4]
+	g := hub.rawL4Groups[l4].solo
 	if g.solo == nil || g.small != nil || g.ptrs != nil {
 		hub.mu.Unlock()
 		t.Fatalf("1 entry: want solo only, got solo=%v small=%v ptrs=%v", g.solo != nil, g.small != nil, g.ptrs != nil)
@@ -2086,7 +2090,7 @@ func TestReadyHub_MultiLeafRotationScopeEvictionAndSimClockRetreat(t *testing.T)
 		})
 	}
 	hub.mu.Lock()
-	g := hub.groups[l4]
+	g := hub.rawL4Groups[l4].solo
 	if g.ptrs == nil || g.ptrs.rootInternal == nil {
 		hub.mu.Unlock()
 		t.Fatal("expected multi-leaf inner B+Tree for 64-bucket scope")
@@ -2545,9 +2549,10 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 	})
 
 	hub.mu.Lock()
-	if hub.groupTree.rootInternal == nil {
+	_, _, k3B200, _ := scopePathKeys(makePtr(2, 20, 200, 1001, 1).Scope)
+	if hub.l3Groups[k3B200].tree == nil || hub.l3Groups[k3B200].tree.rootInternal == nil {
 		hub.mu.Unlock()
-		t.Fatal("expected multi-leaf outer groupTree for 132 L4 groups")
+		t.Fatal("expected multi-leaf L3->L4 tree for 60 L4 groups in L3=200")
 	}
 	hub.mu.Unlock()
 
@@ -2590,8 +2595,8 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 
 	// Verify exact weights in Tenant B: L3=200 groups have prio 10, L3=201 groups inherit L2=25.
 	hub.mu.Lock()
-	g200 := hub.groups[scopeID(1001)]
-	g201 := hub.groups[scopeID(1061)]
+	g200 := hub.rawL4Groups[scopeID(1001)].solo
+	g201 := hub.rawL4Groups[scopeID(1061)].solo
 	if g200.treeWeight != 10 {
 		w := g200.treeWeight
 		hub.mu.Unlock()

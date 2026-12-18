@@ -20,6 +20,9 @@ import (
 // against across data-structure refactors.
 type readyHubOracle struct {
 	scopeCap                 int
+	l1Cap                    int
+	l2Cap                    int
+	l3Cap                    int
 	maxEntries               int
 	maxEntriesPerScope       int
 	rotationDispatchInterval uint64
@@ -47,6 +50,9 @@ type oracleEntry struct {
 func newReadyHubOracle(scopeCap, maxEntries, maxPerScope int, resolve func(queue.PointerKey) uint16) *readyHubOracle {
 	return &readyHubOracle{
 		scopeCap:                 scopeCap,
+		l1Cap:                    queue.DefaultReadySelectorL1Cap,
+		l2Cap:                    queue.DefaultReadySelectorL2Cap,
+		l3Cap:                    queue.DefaultReadySelectorL3Cap,
 		maxEntries:               maxEntries,
 		maxEntriesPerScope:       maxPerScope,
 		rotationDispatchInterval: DefaultReadyHubRotationDispatchInterval,
@@ -601,67 +607,145 @@ func (o *readyHubOracle) setLimits(maxEntries, maxPerScope int) {
 }
 
 type oracleDueSnapshot struct {
-	dueGroups    map[[16]byte]uint64
-	dueEntries   map[[16]byte]map[queue.PointerKey]uint16
-	earliestPtr  queue.PointerKey
-	earliestPrio uint16
-	hasEarliest  bool
-	nextWakeMS   int64
+	dueL1         map[l1GroupKey]uint64
+	dueL2         map[l2GroupKey]uint64
+	dueL3         map[l3GroupKey]uint64
+	dueGroups     map[l4GroupKey]uint64
+	dueEntries    map[l4GroupKey]map[queue.PointerKey]uint16
+	earliestPtr   queue.PointerKey
+	earliestMinAt int64
+	earliestPrio  uint16
+	earliestTied  bool
+	hasEarliest   bool
+	nextWakeMS    int64
 }
 
 func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDeferralMS int64) oracleDueSnapshot {
 	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
-	byL4 := make(map[[16]byte][]*oracleEntry)
+	byL4 := make(map[l4GroupKey][]*oracleEntry)
+	byL3 := make(map[l3GroupKey]map[l4GroupKey]struct{})
+	byL2 := make(map[l2GroupKey]map[l3GroupKey]struct{})
+	byL1 := make(map[l1GroupKey]map[l2GroupKey]struct{})
 	for _, e := range o.entries {
-		if !e.deferred {
-			byL4[e.ptr.Scope.L4] = append(byL4[e.ptr.Scope.L4], e)
+		if e.deferred {
+			continue
 		}
+		k1, k2, k3, k4 := scopePathKeys(e.ptr.Scope)
+		byL4[k4] = append(byL4[k4], e)
+		if byL3[k3] == nil {
+			byL3[k3] = make(map[l4GroupKey]struct{})
+		}
+		byL3[k3][k4] = struct{}{}
+		if byL2[k2] == nil {
+			byL2[k2] = make(map[l3GroupKey]struct{})
+		}
+		byL2[k2][k3] = struct{}{}
+		if byL1[k1] == nil {
+			byL1[k1] = make(map[l2GroupKey]struct{})
+		}
+		byL1[k1][k2] = struct{}{}
 	}
 	snap := oracleDueSnapshot{
-		dueGroups:  make(map[[16]byte]uint64),
-		dueEntries: make(map[[16]byte]map[queue.PointerKey]uint16),
+		dueL1:      make(map[l1GroupKey]uint64),
+		dueL2:      make(map[l2GroupKey]uint64),
+		dueL3:      make(map[l3GroupKey]uint64),
+		dueGroups:  make(map[l4GroupKey]uint64),
+		dueEntries: make(map[l4GroupKey]map[queue.PointerKey]uint16),
 	}
-	var bestGroupMin int64
-	var bestGroupL4 [16]byte
-	var bestGroupEarliest *oracleEntry
+
+	l4Earliest := make(map[l4GroupKey]*oracleEntry, len(byL4))
 	var globalMinAt int64
 	hasGlobalMin := false
 
-	for l4, list := range byL4 {
+	for k4, list := range byL4 {
 		earliest := list[0]
 		for _, e := range list[1:] {
 			if oracleEntryLessMin(e, earliest) {
 				earliest = e
 			}
 		}
+		l4Earliest[k4] = earliest
 		if !hasGlobalMin || earliest.minAtMS < globalMinAt {
 			globalMinAt = earliest.minAtMS
 			hasGlobalMin = true
 		}
 		if earliest.minAtMS <= cutoffMS {
-			w := uint64(o.entryWeight(earliest)) * uint64(min(len(list), o.scopeCap))
-			snap.dueGroups[l4] = w
+			snap.dueGroups[k4] = uint64(o.entryWeight(earliest)) * uint64(min(len(list), o.scopeCap))
 			dm := make(map[queue.PointerKey]uint16)
 			for _, e := range list {
 				if e.minAtMS <= cutoffMS {
 					dm[e.ptr] = o.entryWeight(e)
 				}
 			}
-			snap.dueEntries[l4] = dm
+			snap.dueEntries[k4] = dm
+		}
+	}
 
-			if !snap.hasEarliest ||
-				earliest.minAtMS < bestGroupMin ||
-				(earliest.minAtMS == bestGroupMin && bytes.Compare(l4[:], bestGroupL4[:]) < 0) {
+	l3Earliest := make(map[l3GroupKey]*oracleEntry, len(byL3))
+	for k3, l4Set := range byL3 {
+		var best *oracleEntry
+		var bestL4 [16]byte
+		for k4 := range l4Set {
+			e := l4Earliest[k4]
+			if best == nil || e.minAtMS < best.minAtMS || (e.minAtMS == best.minAtMS && bytes.Compare(k4.l4[:], bestL4[:]) < 0) {
+				best = e
+				bestL4 = k4.l4
+			}
+		}
+		l3Earliest[k3] = best
+		if best.minAtMS <= cutoffMS {
+			snap.dueL3[k3] = uint64(o.entryWeight(best)) * uint64(min(len(l4Set), o.l3Cap))
+		}
+	}
+
+	l2Earliest := make(map[l2GroupKey]*oracleEntry, len(byL2))
+	for k2, l3Set := range byL2 {
+		var best *oracleEntry
+		var bestL3 [16]byte
+		for k3 := range l3Set {
+			e := l3Earliest[k3]
+			if best == nil || e.minAtMS < best.minAtMS || (e.minAtMS == best.minAtMS && bytes.Compare(k3.l3[:], bestL3[:]) < 0) {
+				best = e
+				bestL3 = k3.l3
+			}
+		}
+		l2Earliest[k2] = best
+		if best.minAtMS <= cutoffMS {
+			snap.dueL2[k2] = uint64(o.entryWeight(best)) * uint64(min(len(l3Set), o.l2Cap))
+		}
+	}
+
+	var bestL1Entry *oracleEntry
+	var bestL1Min int64
+	minL1Matches := 0
+	for k1, l2Set := range byL1 {
+		var best *oracleEntry
+		var bestL2 [16]byte
+		for k2 := range l2Set {
+			e := l2Earliest[k2]
+			if best == nil || e.minAtMS < best.minAtMS || (e.minAtMS == best.minAtMS && bytes.Compare(k2.l2[:], bestL2[:]) < 0) {
+				best = e
+				bestL2 = k2.l2
+			}
+		}
+		if best.minAtMS <= cutoffMS {
+			snap.dueL1[k1] = uint64(o.entryWeight(best)) * uint64(min(len(l2Set), o.l1Cap))
+			if !snap.hasEarliest || best.minAtMS < bestL1Min {
 				snap.hasEarliest = true
-				bestGroupMin = earliest.minAtMS
-				bestGroupL4 = l4
-				bestGroupEarliest = earliest
+				bestL1Min = best.minAtMS
+				bestL1Entry = best
+				minL1Matches = 1
+			} else if best.minAtMS == bestL1Min {
+				minL1Matches++
 			}
 		}
 	}
+
 	if snap.hasEarliest {
-		snap.earliestPtr = bestGroupEarliest.ptr
-		snap.earliestPrio = o.entryWeight(bestGroupEarliest)
+		snap.earliestPtr = bestL1Entry.ptr
+		snap.earliestMinAt = bestL1Min
+		snap.earliestPrio = o.entryWeight(bestL1Entry)
+		snap.earliestTied = minL1Matches > 1
 	} else {
 		var nextWake int64
 		if hasGlobalMin {
@@ -675,38 +759,72 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 	return snap
 }
 
-// hubInspectDueSnapshot extracts the exact due-group weights and per-L4 due-entry
-// weights currently indexed in ReadyHub at cutoffMS.
-func hubInspectDueSnapshot(h *ReadyHub, cutoffMS int64) (map[[16]byte]uint64, map[[16]byte]map[queue.PointerKey]uint16) {
+type hubDueSnapshot struct {
+	dueL1      map[l1GroupKey]uint64
+	dueL2      map[l2GroupKey]uint64
+	dueL3      map[l3GroupKey]uint64
+	dueGroups  map[l4GroupKey]uint64
+	dueEntries map[l4GroupKey]map[queue.PointerKey]uint16
+}
+
+// hubInspectDueSnapshot extracts the exact hierarchical due-group weights and
+// per-L4 due-entry weights currently indexed in ReadyHub at cutoffMS.
+func hubInspectDueSnapshot(h *ReadyHub, cutoffMS int64) hubDueSnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	dueGroups := make(map[[16]byte]uint64)
-	dueEntries := make(map[[16]byte]map[queue.PointerKey]uint16)
-	h.groupTree.forEachDue(cutoffMS, func(g *l4ReadyGroup, w uint64) bool {
-		dueGroups[g.l4] = w
-		em := make(map[queue.PointerKey]uint16)
-		if g.solo != nil {
-			if g.solo.minAtMS <= cutoffMS {
-				em[g.solo.ptr] = h.entryWeightLocked(g.solo)
+	out := hubDueSnapshot{
+		dueL1:      make(map[l1GroupKey]uint64),
+		dueL2:      make(map[l2GroupKey]uint64),
+		dueL3:      make(map[l3GroupKey]uint64),
+		dueGroups:  make(map[l4GroupKey]uint64),
+		dueEntries: make(map[l4GroupKey]map[queue.PointerKey]uint16),
+	}
+	h.l1Tree.forEachDue(cutoffMS, func(l1g *l1ReadyGroup, w1 uint64) bool {
+		out.dueL1[l1g.key] = w1
+		l1g.forEachChild(func(l2g *l2ReadyGroup) bool {
+			if l2g.minAtMS > cutoffMS {
+				return false
 			}
-		} else if g.small != nil {
-			for _, e := range g.small {
-				if e.minAtMS > cutoffMS {
-					break
+			out.dueL2[l2g.key] = l2g.treeWeight
+			l2g.forEachChild(func(l3g *l3ReadyGroup) bool {
+				if l3g.minAtMS > cutoffMS {
+					return false
 				}
-				em[e.ptr] = e.treeWeight
-			}
-		} else if g.ptrs != nil {
-			g.ptrs.forEachDue(cutoffMS, func(e *readyEntry, pw uint64) bool {
-				em[e.ptr] = uint16(pw)
+				out.dueL3[l3g.key] = l3g.treeWeight
+				l3g.forEachChild(func(g *l4ReadyGroup) bool {
+					if g.minAtMS > cutoffMS {
+						return false
+					}
+					out.dueGroups[g.key] = g.treeWeight
+					em := make(map[queue.PointerKey]uint16)
+					if g.solo != nil {
+						if g.solo.minAtMS <= cutoffMS {
+							em[g.solo.ptr] = h.entryWeightLocked(g.solo)
+						}
+					} else if g.small != nil {
+						for _, e := range g.small {
+							if e.minAtMS > cutoffMS {
+								break
+							}
+							em[e.ptr] = e.treeWeight
+						}
+					} else if g.ptrs != nil {
+						g.ptrs.forEachDue(cutoffMS, func(e *readyEntry, pw uint64) bool {
+							em[e.ptr] = uint16(pw)
+							return true
+						})
+					}
+					out.dueEntries[g.key] = em
+					return true
+				})
 				return true
 			})
-		}
-		dueEntries[g.l4] = em
+			return true
+		})
 		return true
 	})
-	return dueGroups, dueEntries
+	return out
 }
 
 func makeDiffPtr(l1ID, l2ID, l3ID, l4ID uint32, bucketID uint64) queue.PointerKey {
@@ -786,9 +904,20 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 				}
 			}
 
-			// Pre-seed multi-leaf configs so both outer groupTree and inner g.ptrs immediately
+			// Pre-seed multi-leaf configs so both outer l1Tree and inner g.ptrs immediately
 			// cross readyBTMaxLeaf (32) and stay multi-leaf throughout fuzzing.
 			if cfg.requireMultiLeaf {
+				for l1 := 1; l1 <= 40; l1++ {
+					ev := queue.ReadyEvent{
+						Kind:     queue.ReadyEventReady,
+						Pointer:  makeDiffPtr(uint32(l1), 1, 1, uint32(100+l1), 1),
+						MinAtMS:  nowMS + int64((l1%10-5)*15),
+						Count:    1,
+						Priority: uint16(50 + (l1%5)*50),
+					}
+					hub.OnReadyEvent(ev)
+					oracle.onReadyEvent(ev)
+				}
 				for l4 := 1; l4 <= 60; l4++ {
 					ev := queue.ReadyEvent{
 						Kind:     queue.ReadyEventReady,
@@ -1026,10 +1155,13 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 						oracle.selectSeq++
 						oracle.dispatchesSinceRotate++
 						if seqBefore%queue.EarliestDuePickInterval == 0 {
-							if gotPtr != want.earliestPtr {
+							if !want.earliestTied && gotPtr != want.earliestPtr {
 								t.Fatalf("step %d (earliest lane): got %+v, want %+v", step, gotPtr, want.earliestPtr)
 							}
-							oracle.removeFromRot(want.earliestPtr)
+							if gotE, ok := oracle.entries[gotPtr]; !ok || gotE.minAtMS != want.earliestMinAt {
+								t.Fatalf("step %d (earliest lane): got %+v (minAt=%v), want minAt=%d", step, gotPtr, gotE, want.earliestMinAt)
+							}
+							oracle.removeFromRot(gotPtr)
 						} else if len(oracle.rotFIFO) > 0 && oracle.rotationDispatchInterval > 0 && oracle.dispatchesSinceRotate >= oracle.rotationDispatchInterval {
 							var wantRot queue.PointerKey
 							hasRot := false
@@ -1070,10 +1202,10 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 				// Compare exact resident set, rotation FIFO, due groups/weights, and due entries/weights.
 				if step%15 == 0 || step == cfg.steps-1 {
 					hub.mu.Lock()
-					if hub.groupTree.rootInternal != nil {
+					if hub.l1Tree.rootInternal != nil {
 						sawOuterMultiLeaf = true
 					}
-					for _, g := range hub.groups {
+					for _, g := range hub.l4Groups {
 						if g.solo != nil {
 							sawSoloTier = true
 						}
@@ -1138,19 +1270,43 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 							t.Fatalf("step %d: HasDueWork(%d,%d)=%v, want %v", step, probeNow, probeLA, gotHasDue, wantSnap.hasEarliest)
 						}
 
-						gotGroups, gotEntries := hubInspectDueSnapshot(hub, probeCut)
-						if len(gotGroups) != len(wantSnap.dueGroups) {
-							t.Fatalf("step %d: dueGroups len=%d, want %d at cutoff=%d", step, len(gotGroups), len(wantSnap.dueGroups), probeCut)
+						gotSnap := hubInspectDueSnapshot(hub, probeCut)
+						if len(gotSnap.dueL1) != len(wantSnap.dueL1) {
+							t.Fatalf("step %d: dueL1 len=%d, want %d at cutoff=%d", step, len(gotSnap.dueL1), len(wantSnap.dueL1), probeCut)
 						}
-						for l4, wantW := range wantSnap.dueGroups {
-							gotW, ok := gotGroups[l4]
-							if !ok || gotW != wantW {
-								t.Fatalf("step %d: dueGroup %x weight=%d (ok=%v), want %d", step, l4, gotW, ok, wantW)
+						for k1, wantW := range wantSnap.dueL1 {
+							if gotW, ok := gotSnap.dueL1[k1]; !ok || gotW != wantW {
+								t.Fatalf("step %d: dueL1 %x weight=%d (ok=%v), want %d", step, k1.id, gotW, ok, wantW)
 							}
-							wantEM := wantSnap.dueEntries[l4]
-							gotEM := gotEntries[l4]
+						}
+						if len(gotSnap.dueL2) != len(wantSnap.dueL2) {
+							t.Fatalf("step %d: dueL2 len=%d, want %d at cutoff=%d", step, len(gotSnap.dueL2), len(wantSnap.dueL2), probeCut)
+						}
+						for k2, wantW := range wantSnap.dueL2 {
+							if gotW, ok := gotSnap.dueL2[k2]; !ok || gotW != wantW {
+								t.Fatalf("step %d: dueL2 %x weight=%d (ok=%v), want %d", step, k2.l2, gotW, ok, wantW)
+							}
+						}
+						if len(gotSnap.dueL3) != len(wantSnap.dueL3) {
+							t.Fatalf("step %d: dueL3 len=%d, want %d at cutoff=%d", step, len(gotSnap.dueL3), len(wantSnap.dueL3), probeCut)
+						}
+						for k3, wantW := range wantSnap.dueL3 {
+							if gotW, ok := gotSnap.dueL3[k3]; !ok || gotW != wantW {
+								t.Fatalf("step %d: dueL3 %x weight=%d (ok=%v), want %d", step, k3.l3, gotW, ok, wantW)
+							}
+						}
+						if len(gotSnap.dueGroups) != len(wantSnap.dueGroups) {
+							t.Fatalf("step %d: dueGroups len=%d, want %d at cutoff=%d", step, len(gotSnap.dueGroups), len(wantSnap.dueGroups), probeCut)
+						}
+						for k4, wantW := range wantSnap.dueGroups {
+							gotW, ok := gotSnap.dueGroups[k4]
+							if !ok || gotW != wantW {
+								t.Fatalf("step %d: dueGroup %x weight=%d (ok=%v), want %d", step, k4.l4, gotW, ok, wantW)
+							}
+							wantEM := wantSnap.dueEntries[k4]
+							gotEM := gotSnap.dueEntries[k4]
 							if len(gotEM) != len(wantEM) {
-								t.Fatalf("step %d: dueEntries[%x] len=%d, want %d", step, l4, len(gotEM), len(wantEM))
+								t.Fatalf("step %d: dueEntries[%x] len=%d, want %d", step, k4.l4, len(gotEM), len(wantEM))
 							}
 							for p, wantPW := range wantEM {
 								if gotPW, ok := gotEM[p]; !ok || gotPW != wantPW {
@@ -1208,10 +1364,10 @@ func TestReadyHub_DifferentialBurstDrainReclaimRefill(t *testing.T) {
 	}
 
 	// Verify exact due set at partial cutoff before draining.
-	gotG, _ := hubInspectDueSnapshot(hub, dueAt+10)
+	gotSnap := hubInspectDueSnapshot(hub, dueAt+10)
 	wantSnap := oracle.computeDueSnapshot(dueAt+10, 0, 0)
-	if len(gotG) != len(wantSnap.dueGroups) {
-		t.Fatalf("burst dueGroups len=%d, want %d", len(gotG), len(wantSnap.dueGroups))
+	if len(gotSnap.dueGroups) != len(wantSnap.dueGroups) {
+		t.Fatalf("burst dueGroups len=%d, want %d", len(gotSnap.dueGroups), len(wantSnap.dueGroups))
 	}
 
 	// Drain completely to trigger empty-state reclamation (>4096 -> 0).
@@ -1221,10 +1377,10 @@ func TestReadyHub_DifferentialBurstDrainReclaimRefill(t *testing.T) {
 		oracle.onReadyEvent(ev)
 	}
 	hub.mu.Lock()
-	if hub.peakReadyLen != 0 || hub.groupTree.len() != 0 {
-		peak, gLen := hub.peakReadyLen, hub.groupTree.len()
+	if hub.peakReadyLen != 0 || hub.l1Tree.len() != 0 {
+		peak, gLen := hub.peakReadyLen, hub.l1Tree.len()
 		hub.mu.Unlock()
-		t.Fatalf("expected reclamation after drain: peak=%d groupTreeLen=%d", peak, gLen)
+		t.Fatalf("expected reclamation after drain: peak=%d l1TreeLen=%d", peak, gLen)
 	}
 	hub.mu.Unlock()
 
@@ -1241,16 +1397,16 @@ func TestReadyHub_DifferentialBurstDrainReclaimRefill(t *testing.T) {
 		oracle.onReadyEvent(ev)
 	}
 	wantRefill := oracle.computeDueSnapshot(dueAt+20, 0, 0)
-	gotRefillG, gotRefillE := hubInspectDueSnapshot(hub, dueAt+20)
-	if len(gotRefillG) != len(wantRefill.dueGroups) {
-		t.Fatalf("post-reclaim dueGroups=%d, want %d", len(gotRefillG), len(wantRefill.dueGroups))
+	gotRefill := hubInspectDueSnapshot(hub, dueAt+20)
+	if len(gotRefill.dueGroups) != len(wantRefill.dueGroups) {
+		t.Fatalf("post-reclaim dueGroups=%d, want %d", len(gotRefill.dueGroups), len(wantRefill.dueGroups))
 	}
-	for l4, wantW := range wantRefill.dueGroups {
-		if gotRefillG[l4] != wantW {
-			t.Fatalf("post-reclaim group %x weight=%d, want %d", l4, gotRefillG[l4], wantW)
+	for k4, wantW := range wantRefill.dueGroups {
+		if gotRefill.dueGroups[k4] != wantW {
+			t.Fatalf("post-reclaim group %x weight=%d, want %d", k4.l4, gotRefill.dueGroups[k4], wantW)
 		}
-		if len(gotRefillE[l4]) != len(wantRefill.dueEntries[l4]) {
-			t.Fatalf("post-reclaim group %x entries=%d, want %d", l4, len(gotRefillE[l4]), len(wantRefill.dueEntries[l4]))
+		if len(gotRefill.dueEntries[k4]) != len(wantRefill.dueEntries[k4]) {
+			t.Fatalf("post-reclaim group %x entries=%d, want %d", k4.l4, len(gotRefill.dueEntries[k4]), len(wantRefill.dueEntries[k4]))
 		}
 	}
 	if err := hub.VerifyInvariants(); err != nil {
@@ -1347,11 +1503,11 @@ func TestReadyHub_DifferentialStatisticalWeightedDistribution(t *testing.T) {
 		ptrHits[ptr]++
 	}
 
-	for l4, w := range want.dueGroups {
+	for k4, w := range want.dueGroups {
 		expected := float64(w) / float64(totalOuterW)
-		got := float64(groupHits[l4]) / float64(weightedCalls)
+		got := float64(groupHits[k4.l4]) / float64(weightedCalls)
 		if math.Abs(got-expected) > 0.01 {
-			t.Fatalf("scope %x share = %.4f, want %.4f (±0.01)", l4, got, expected)
+			t.Fatalf("scope %x share = %.4f, want %.4f (±0.01)", k4.l4, got, expected)
 		}
 	}
 	if groupHits[makeDiffPtr(1, 1, 1, 5, 1).Scope.L4] != 0 {

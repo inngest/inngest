@@ -3,7 +3,6 @@ package engine
 import (
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -79,14 +78,18 @@ var (
 )
 
 // ReadyHubOptions configures ReadyHub's selector weights, memory bounds, and
-// overflow rotation cadence. Zero MaxEntries and MaxEntriesPerScope leave the
-// hub unbounded (matching NewReadyHub).
+// overflow rotation cadence. Zero MaxEntries, MaxEntriesPerScope, and
+// MaxEntriesPerL1 leave the hub unbounded (matching NewReadyHub).
 type ReadyHubOptions struct {
 	Clock                    sys.Clock
-	TopN                     int // retained for config compatibility; weighted selection now samples all due L4 scopes in O(log G)
-	ScopeCap                 int
+	TopN                     int    // retained for config compatibility; weighted selection samples all due scopes in O(log N)
+	ScopeCap                 int    // L4 -> L5 bucket fan-out cap (default DefaultReadySelectorScopeCap = 4)
+	L1ScopeCap               int    // L1 -> L2 tenant fan-out cap (default DefaultReadySelectorL1Cap = 1)
+	L2ScopeCap               int    // L2 -> L3 env fan-out cap (default DefaultReadySelectorL2Cap = 4)
+	L3ScopeCap               int    // L3 -> L4 app fan-out cap (default DefaultReadySelectorL3Cap = 4)
 	MaxEntries               int    // 0 = unbounded total ready+deferred entries
 	MaxEntriesPerScope       int    // 0 = unbounded per-L4 ready+deferred entries
+	MaxEntriesPerL1          int    // 0 = unbounded per-L1 ready+deferred entries
 	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (8)
 	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (4)
 }
@@ -137,9 +140,11 @@ type readyEntry struct {
 	ver               uint64
 	authSeq           uint64
 	maxHeapIdx        int  // index in ReadyHub.selectableMaxHeap (max-heap, -1 if not in heap)
+	l1SelMaxIdx       int  // index in ReadyHub.l1SelectableMax[l1] (max-heap, -1 if not tracked)
 	deferredIdx       int  // index in ReadyHub.deferredHeap (min-heap, -1 if not in heap)
 	deferredMaxIdx    int  // index in ReadyHub.deferredMaxHeap (max-heap, -1 if not in heap)
 	scopeDefMaxIdx    int  // index in ReadyHub.scopeDeferredMax[l4] (max-heap, -1 if not in heap)
+	l1DefMaxIdx       int  // index in ReadyHub.l1DeferredMax[l1] (max-heap, -1 if not tracked)
 	inRotationQueue   bool // true iff linked into ReadyHub's intrusive rotation FIFO
 	rotPrev           *readyEntry
 	rotNext           *readyEntry
@@ -167,9 +172,11 @@ func newReadyEntry(ev queue.ReadyEvent, prio uint16, ver uint64, entryID uint64)
 		ver:               ver,
 		authSeq:           ev.EventSeq,
 		maxHeapIdx:        -1,
+		l1SelMaxIdx:       -1,
 		deferredIdx:       -1,
 		deferredMaxIdx:    -1,
 		scopeDefMaxIdx:    -1,
+		l1DefMaxIdx:       -1,
 	}
 }
 
@@ -206,9 +213,9 @@ func (h *globalReadyMaxHeap) Pop() any {
 }
 
 type l4ReadyGroup struct {
-	l4             [16]byte
-	ancestorScope  queue.ScopePath // L1/L2/L3 of first entry pushed into this group
-	mixedAncestors bool            // true if entries with distinct L1/L2/L3 share this L4 (e.g., zero L4)
+	key    l4GroupKey
+	l4     [16]byte
+	parent *l3ReadyGroup
 
 	// Selectable entries in this L4 scope (mutually exclusive storage tiers):
 	//   - len == 1: stored inline in solo (zero extra allocations).
@@ -224,11 +231,26 @@ type l4ReadyGroup struct {
 	minAtMS    int64  // cached earliestEntry().minAtMS
 	l4Hi       uint64 // big-endian l4[:8] for native key ordering
 	l4Lo       uint64 // big-endian l4[8:] for native key ordering
-	treeWeight uint64 // cached weight indexed in ReadyHub.groupTree
+	treeWeight uint64 // cached weight indexed in parent l3ReadyGroup
 }
 
 func (g *l4ReadyGroup) treeKey() readyTreeKey {
 	return readyTreeKey{minAt: g.minAtMS, hi: g.l4Hi, lo: g.l4Lo}
+}
+
+func (g *l4ReadyGroup) tierKey() readyTreeKey { return g.treeKey() }
+func (g *l4ReadyGroup) tierMinAtMS() int64    { return g.minAtMS }
+func (g *l4ReadyGroup) tierWeight() uint64    { return g.treeWeight }
+
+func (g *l4ReadyGroup) selectWeighted(cutoffMS int64, rng *rand.Rand) *readyEntry {
+	if g.solo != nil {
+		return g.solo
+	}
+	if g.small != nil {
+		return g.selectWeightedSmall(cutoffMS, rng)
+	}
+	dueW := g.ptrs.prefixWeight(cutoffMS)
+	return g.ptrs.findByWeight(rng.Uint64N(dueW))
 }
 
 func (g *l4ReadyGroup) len() int {
@@ -455,40 +477,56 @@ func (g *l4ReadyGroup) selectWeightedSmall(cutoffMS int64, rng *rand.Rand) *read
 	return g.small[dueN-1]
 }
 
-func (g *l4ReadyGroup) forEachEntry(fn func(*readyEntry) bool) {
+func (g *l4ReadyGroup) forEachEntry(fn func(*readyEntry) bool) bool {
 	if g.ptrs != nil {
-		g.ptrs.forEach(fn)
-		return
+		stopped := false
+		g.ptrs.forEach(func(e *readyEntry) bool {
+			if !fn(e) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+		return !stopped
 	}
 	if len(g.small) > 0 {
 		for _, e := range g.small {
 			if !fn(e) {
-				return
+				return false
 			}
 		}
-		return
+		return true
 	}
 	if g.solo != nil {
-		fn(g.solo)
+		return fn(g.solo)
 	}
+	return true
 }
 
-func (g *l4ReadyGroup) forEachEntryReverse(fn func(*readyEntry) bool) {
+func (g *l4ReadyGroup) forEachEntryReverse(fn func(*readyEntry) bool) bool {
 	if g.ptrs != nil {
-		g.ptrs.forEachReverse(fn)
-		return
+		stopped := false
+		g.ptrs.forEachReverse(func(e *readyEntry) bool {
+			if !fn(e) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+		return !stopped
 	}
 	if len(g.small) > 0 {
 		for i := len(g.small) - 1; i >= 0; i-- {
 			if !fn(g.small[i]) {
-				return
+				return false
 			}
 		}
-		return
+		return true
 	}
 	if g.solo != nil {
-		fn(g.solo)
+		return fn(g.solo)
 	}
+	return true
 }
 
 func deferredEntryLessMin(a, b *readyEntry) bool {
@@ -606,10 +644,14 @@ type ReadyHub struct {
 	mu       lockrank.Mutex[lockrank.QueueReady]
 	clock    sys.Clock
 	closed   atomic.Bool
-	scopeCap int
+	scopeCap int // L4 -> L5 cap
+	l1Cap    int // L1 -> L2 cap
+	l2Cap    int // L2 -> L3 cap
+	l3Cap    int // L3 -> L4 cap
 
 	maxEntries               atomic.Int64
 	maxEntriesPerScope       atomic.Int64
+	maxEntriesPerL1          atomic.Int64
 	overflowProbeInterval    uint64
 	rotationDispatchInterval uint64
 
@@ -622,8 +664,16 @@ type ReadyHub struct {
 	deferredMaxHeap   deferredEntryMaxHeap
 	scopeDeferredMax  map[[16]byte]*scopeDeferredMaxHeap
 	scopeTotalCount   map[[16]byte]int
-	groups            map[[16]byte]*l4ReadyGroup
-	groupTree         readyWeightTree[*l4ReadyGroup] // all L4 scopes ordered by (minAtMS, l4) with subtree weights
+	l1TotalCount      map[l1GroupKey]int
+	l1SelectableMax   map[l1GroupKey]*l1SelectableMaxHeap // maintained lazily only when maxEntriesPerL1 > 0
+	l1DeferredMax     map[l1GroupKey]*l1DeferredMaxHeap   // maintained lazily only when maxEntriesPerL1 > 0
+	l1Groups          map[l1GroupKey]*l1ReadyGroup
+	l2Groups          map[l2GroupKey]*l2ReadyGroup
+	l3Groups          map[l3GroupKey]*l3ReadyGroup
+	l4Groups          map[l4GroupKey]*l4ReadyGroup
+	rawL4Groups       map[[16]byte]l4GroupList // raw Scope.L4 -> l4ReadyGroup(s) for MaxEntriesPerScope & L4 pauses
+	byScope           map[readyHubScopeKey]scopeTargetList
+	l1Tree            readyWeightTree[*l1ReadyGroup] // all L1 scopes ordered by (minAtMS, hi, lo) with subtree weights
 	selectableMaxHeap globalReadyMaxHeap
 	selectableCount   int
 	peakReadyLen      int
@@ -649,6 +699,7 @@ type ReadyHub struct {
 
 	nextVer     uint64
 	nextEntryID uint64
+	nextGroupID uint64
 	selectSeq   uint64
 	rng       *rand.Rand
 
@@ -706,6 +757,18 @@ func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	if scopeCap <= 0 {
 		scopeCap = queue.DefaultReadySelectorScopeCap
 	}
+	l1Cap := opts.L1ScopeCap
+	if l1Cap <= 0 {
+		l1Cap = queue.DefaultReadySelectorL1Cap
+	}
+	l2Cap := opts.L2ScopeCap
+	if l2Cap <= 0 {
+		l2Cap = queue.DefaultReadySelectorL2Cap
+	}
+	l3Cap := opts.L3ScopeCap
+	if l3Cap <= 0 {
+		l3Cap = queue.DefaultReadySelectorL3Cap
+	}
 	maxEntries := opts.MaxEntries
 	if maxEntries < 0 {
 		maxEntries = 0
@@ -713,6 +776,10 @@ func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	maxPerScope := opts.MaxEntriesPerScope
 	if maxPerScope < 0 {
 		maxPerScope = 0
+	}
+	maxPerL1 := opts.MaxEntriesPerL1
+	if maxPerL1 < 0 {
+		maxPerL1 = 0
 	}
 	probeInterval := opts.OverflowProbeInterval
 	if probeInterval == 0 {
@@ -725,17 +792,31 @@ func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	h := &ReadyHub{
 		clock:                    clk,
 		scopeCap:                 scopeCap,
+		l1Cap:                    l1Cap,
+		l2Cap:                    l2Cap,
+		l3Cap:                    l3Cap,
 		overflowProbeInterval:    probeInterval,
 		rotationDispatchInterval: rotInterval,
 		ready:                    make(map[queue.PointerKey]*readyEntry),
 		deferred:                 make(map[queue.PointerKey]*readyEntry),
 		scopeDeferredMax:         make(map[[16]byte]*scopeDeferredMaxHeap),
 		scopeTotalCount:          make(map[[16]byte]int),
-		groups:                   make(map[[16]byte]*l4ReadyGroup),
+		l1TotalCount:             make(map[l1GroupKey]int),
+		l1Groups:                 make(map[l1GroupKey]*l1ReadyGroup),
+		l2Groups:                 make(map[l2GroupKey]*l2ReadyGroup),
+		l3Groups:                 make(map[l3GroupKey]*l3ReadyGroup),
+		l4Groups:                 make(map[l4GroupKey]*l4ReadyGroup),
+		rawL4Groups:              make(map[[16]byte]l4GroupList),
+		byScope:                  make(map[readyHubScopeKey]scopeTargetList),
 		rng:                      rand.New(rand.NewPCG(0x5eed1234, 0x9e3779b9)),
+	}
+	if maxPerL1 > 0 {
+		h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap)
+		h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
 	}
 	h.maxEntries.Store(int64(maxEntries))
 	h.maxEntriesPerScope.Store(int64(maxPerScope))
+	h.maxEntriesPerL1.Store(int64(maxPerL1))
 	return h
 }
 
@@ -789,6 +870,12 @@ func (h *ReadyHub) MaxEntries() int {
 // entries (0 means unbounded).
 func (h *ReadyHub) MaxEntriesPerScope() int {
 	return int(h.maxEntriesPerScope.Load())
+}
+
+// MaxEntriesPerL1 returns the configured per-L1 cap on selectable + deferred
+// entries (0 means unbounded).
+func (h *ReadyHub) MaxEntriesPerL1() int {
+	return int(h.maxEntriesPerL1.Load())
 }
 
 // OverflowProbeInterval returns the number of successful claims between
@@ -846,8 +933,8 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 				var victim *readyEntry
 				if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
 					victim = (*sd)[0]
-				} else if g := h.groups[l4]; g != nil {
-					victim = g.latestEntry()
+				} else {
+					victim = h.latestSelectableForRawL4Locked(l4)
 				}
 				if victim == nil {
 					break
@@ -881,6 +968,64 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 	}
 	for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
 		h.removeFromRotationQueueLocked(h.rotTail)
+	}
+}
+
+// SetL1Limit dynamically updates the optional per-L1 entry cap (0 = unbounded)
+// and evicts excess entries per L1 immediately while favoring claimable entries
+// over deferred entries.
+func (h *ReadyHub) SetL1Limit(maxEntriesPerL1 int) {
+	if maxEntriesPerL1 < 0 {
+		maxEntriesPerL1 = 0
+	}
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	prev := int(h.maxEntriesPerL1.Swap(int64(maxEntriesPerL1)))
+	if maxEntriesPerL1 == 0 {
+		if prev > 0 {
+			for _, e := range h.ready {
+				e.l1SelMaxIdx = -1
+				e.l1DefMaxIdx = -1
+			}
+			h.l1SelectableMax = nil
+			h.l1DeferredMax = nil
+		}
+		return
+	}
+	if prev == 0 {
+		h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap, len(h.l1Groups))
+		h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
+		for _, e := range h.ready {
+			k1 := effectiveL1Key(e.ptr.Scope)
+			if e.isSelectable() {
+				h.pushL1SelectableMaxLocked(k1, e)
+			} else if _, isDef := h.deferred[e.ptr]; isDef {
+				h.pushL1DeferredMaxLocked(k1, e)
+			}
+		}
+	}
+	evictedAny := false
+	for k1, count := range h.l1TotalCount {
+		for count > maxEntriesPerL1 {
+			var victim *readyEntry
+			if ld := h.l1DeferredMax[k1]; ld != nil && len(*ld) > 0 {
+				victim = (*ld)[0]
+			} else if ls := h.l1SelectableMax[k1]; ls != nil && len(*ls) > 0 {
+				victim = (*ls)[0]
+			}
+			if victim == nil {
+				break
+			}
+			h.evictCapVictimLocked(victim)
+			evictedAny = true
+			count = h.l1TotalCount[k1]
+		}
+	}
+	if evictedAny {
+		h.externalGen.Add(1)
+		if !h.closed.Load() && !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
 	}
 }
 
@@ -1117,25 +1262,198 @@ func (h *ReadyHub) clearRotationQueueLocked() {
 	h.rotLenAtomic.Store(0)
 }
 
+func (h *ReadyHub) l1CapEnabledLocked() bool {
+	return h.maxEntriesPerL1.Load() > 0
+}
+
+func (h *ReadyHub) pushL1SelectableMaxLocked(k1 l1GroupKey, e *readyEntry) {
+	ls := h.l1SelectableMax[k1]
+	if ls == nil {
+		ls = &l1SelectableMaxHeap{}
+		h.l1SelectableMax[k1] = ls
+	}
+	if e.l1SelMaxIdx >= 0 {
+		ls.fix(e)
+	} else {
+		ls.push(e)
+	}
+}
+
+func (h *ReadyHub) removeL1SelectableMaxLocked(k1 l1GroupKey, e *readyEntry) {
+	if e.l1SelMaxIdx < 0 {
+		return
+	}
+	if ls := h.l1SelectableMax[k1]; ls != nil {
+		ls.remove(e)
+		if len(*ls) == 0 {
+			delete(h.l1SelectableMax, k1)
+		}
+	} else {
+		e.l1SelMaxIdx = -1
+	}
+}
+
+func (h *ReadyHub) pushL1DeferredMaxLocked(k1 l1GroupKey, e *readyEntry) {
+	ld := h.l1DeferredMax[k1]
+	if ld == nil {
+		ld = &l1DeferredMaxHeap{}
+		h.l1DeferredMax[k1] = ld
+	}
+	if e.l1DefMaxIdx >= 0 {
+		ld.fix(e)
+	} else {
+		ld.push(e)
+	}
+}
+
+func (h *ReadyHub) removeL1DeferredMaxLocked(k1 l1GroupKey, e *readyEntry) {
+	if e.l1DefMaxIdx < 0 {
+		return
+	}
+	if ld := h.l1DeferredMax[k1]; ld != nil {
+		ld.remove(e)
+		if len(*ld) == 0 {
+			delete(h.l1DeferredMax, k1)
+		}
+	} else {
+		e.l1DefMaxIdx = -1
+	}
+}
+
+func (h *ReadyHub) registerByScopeLocked(level uint8, id [16]byte, c scopeNode) {
+	if id == zeroScopeID {
+		return
+	}
+	sk := readyHubScopeKey{level: level, id: id}
+	list := h.byScope[sk]
+	list.add(c)
+	h.byScope[sk] = list
+}
+
+func (h *ReadyHub) unregisterByScopeLocked(level uint8, id [16]byte, c scopeNode) {
+	if id == zeroScopeID {
+		return
+	}
+	sk := readyHubScopeKey{level: level, id: id}
+	list, ok := h.byScope[sk]
+	if !ok {
+		return
+	}
+	if list.remove(c) {
+		delete(h.byScope, sk)
+	} else {
+		h.byScope[sk] = list
+	}
+}
+
+func (h *ReadyHub) registerRawL4Locked(l4 [16]byte, g *l4ReadyGroup) {
+	list := h.rawL4Groups[l4]
+	list.add(g)
+	h.rawL4Groups[l4] = list
+}
+
+func (h *ReadyHub) unregisterRawL4Locked(l4 [16]byte, g *l4ReadyGroup) {
+	list, ok := h.rawL4Groups[l4]
+	if !ok {
+		return
+	}
+	if list.remove(g) {
+		delete(h.rawL4Groups, l4)
+	} else {
+		h.rawL4Groups[l4] = list
+	}
+}
+
+func (h *ReadyHub) latestSelectableForRawL4Locked(l4 [16]byte) *readyEntry {
+	list, ok := h.rawL4Groups[l4]
+	if !ok {
+		return nil
+	}
+	var best *readyEntry
+	list.forEach(func(g *l4ReadyGroup) bool {
+		e := g.latestEntry()
+		if e != nil && (best == nil || l1SelectableMaxLess(e, best)) {
+			best = e
+		}
+		return true
+	})
+	return best
+}
+
 func (h *ReadyHub) computeGroupWeightLocked(g *l4ReadyGroup) uint64 {
 	w := h.entryWeightLocked(g.earliestEntry())
 	return uint64(w) * uint64(min(g.len(), h.scopeCap))
 }
 
-func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
-	newMin := g.earliestEntry().minAtMS
-	newWeight := h.computeGroupWeightLocked(g)
-	if newMin == g.minAtMS {
-		if newWeight != g.treeWeight {
-			h.groupTree.updateWeight(g.treeKey(), newWeight)
-			g.treeWeight = newWeight
+func (h *ReadyHub) computeL3WeightLocked(g *l3ReadyGroup) uint64 {
+	w := h.entryWeightLocked(g.earliestEntry())
+	return uint64(w) * uint64(min(g.len(), h.l3Cap))
+}
+
+func (h *ReadyHub) computeL2WeightLocked(g *l2ReadyGroup) uint64 {
+	w := h.entryWeightLocked(g.earliestEntry())
+	return uint64(w) * uint64(min(g.len(), h.l2Cap))
+}
+
+func (h *ReadyHub) computeL1WeightLocked(g *l1ReadyGroup) uint64 {
+	w := h.entryWeightLocked(g.earliestEntry())
+	return uint64(w) * uint64(min(g.len(), h.l1Cap))
+}
+
+func (h *ReadyHub) reconcileL1Locked(l1g *l1ReadyGroup) {
+	newMin := l1g.earliestEntry().minAtMS
+	newWeight := h.computeL1WeightLocked(l1g)
+	if newMin == l1g.minAtMS {
+		if newWeight != l1g.treeWeight {
+			h.l1Tree.updateWeight(l1g.tierKey(), newWeight)
+			l1g.treeWeight = newWeight
 		}
 		return
 	}
-	h.groupTree.delete(g.treeKey())
+	oldKey := l1g.tierKey()
+	h.l1Tree.delete(oldKey)
+	l1g.minAtMS = newMin
+	l1g.treeWeight = newWeight
+	h.l1Tree.insert(l1g.tierKey(), l1g, newWeight)
+}
+
+func (h *ReadyHub) reconcileL2Locked(l2g *l2ReadyGroup) {
+	newMin := l2g.earliestEntry().minAtMS
+	newWeight := h.computeL2WeightLocked(l2g)
+	if newMin == l2g.minAtMS && newWeight == l2g.treeWeight {
+		return
+	}
+	oldKey := l2g.tierKey()
+	l2g.minAtMS = newMin
+	l2g.treeWeight = newWeight
+	l2g.parent.reconcileChild(oldKey, l2g)
+	h.reconcileL1Locked(l2g.parent)
+}
+
+func (h *ReadyHub) reconcileL3Locked(l3g *l3ReadyGroup) {
+	newMin := l3g.earliestEntry().minAtMS
+	newWeight := h.computeL3WeightLocked(l3g)
+	if newMin == l3g.minAtMS && newWeight == l3g.treeWeight {
+		return
+	}
+	oldKey := l3g.tierKey()
+	l3g.minAtMS = newMin
+	l3g.treeWeight = newWeight
+	l3g.parent.reconcileChild(oldKey, l3g)
+	h.reconcileL2Locked(l3g.parent)
+}
+
+func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
+	newMin := g.earliestEntry().minAtMS
+	newWeight := h.computeGroupWeightLocked(g)
+	if newMin == g.minAtMS && newWeight == g.treeWeight {
+		return
+	}
+	oldKey := g.tierKey()
 	g.minAtMS = newMin
 	g.treeWeight = newWeight
-	h.groupTree.insert(g.treeKey(), g, newWeight)
+	g.parent.reconcileChild(oldKey, g)
+	h.reconcileL3Locked(g.parent)
 }
 
 func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
@@ -1145,27 +1463,124 @@ func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
 			e.treeWeight = w
 			return uint64(w)
 		})
-		return
+	} else {
+		for _, e := range g.small {
+			e.treeWeight = h.entryWeightLocked(e)
+		}
 	}
-	for _, e := range g.small {
-		e.treeWeight = h.entryWeightLocked(e)
-	}
+	g.treeWeight = h.computeGroupWeightLocked(g)
+}
+
+func (h *ReadyHub) refreshL3SubtreeWeightsLocked(l3g *l3ReadyGroup) {
+	l3g.forEachChild(func(l4g *l4ReadyGroup) bool {
+		h.refreshGroupWeightsLocked(l4g)
+		return true
+	})
+	l3g.refreshChildWeights()
+	l3g.treeWeight = h.computeL3WeightLocked(l3g)
+}
+
+func (h *ReadyHub) refreshL2SubtreeWeightsLocked(l2g *l2ReadyGroup) {
+	l2g.forEachChild(func(l3g *l3ReadyGroup) bool {
+		h.refreshL3SubtreeWeightsLocked(l3g)
+		return true
+	})
+	l2g.refreshChildWeights()
+	l2g.treeWeight = h.computeL2WeightLocked(l2g)
+}
+
+func (h *ReadyHub) refreshL1SubtreeWeightsLocked(l1g *l1ReadyGroup) {
+	l1g.forEachChild(func(l2g *l2ReadyGroup) bool {
+		h.refreshL2SubtreeWeightsLocked(l2g)
+		return true
+	})
+	l1g.refreshChildWeights()
+	l1g.treeWeight = h.computeL1WeightLocked(l1g)
 }
 
 func (h *ReadyHub) hasDueWorkLocked(cutoffMS int64) bool {
-	minG, ok := h.groupTree.min()
-	return ok && minG.minAtMS <= cutoffMS
+	minL1, ok := h.l1Tree.min()
+	return ok && minL1.minAtMS <= cutoffMS
 }
 
 func (h *ReadyHub) refreshAllDueWeightsLocked() {
-	for _, g := range h.groups {
-		h.refreshGroupWeightsLocked(g)
+	for _, l1g := range h.l1Groups {
+		h.refreshL1SubtreeWeightsLocked(l1g)
 	}
-	h.groupTree.refreshWeights(func(g *l4ReadyGroup) uint64 {
-		w := h.computeGroupWeightLocked(g)
-		g.treeWeight = w
-		return w
+	h.l1Tree.refreshWeights(func(l1g *l1ReadyGroup) uint64 {
+		return l1g.treeWeight
 	})
+}
+
+func (h *ReadyHub) ensureL3ParentLocked(k1 l1GroupKey, k2 l2GroupKey, k3 l3GroupKey, initialMinAt int64, initWeight uint64) (*l3ReadyGroup, bool) {
+	if l3g, ok := h.l3Groups[k3]; ok {
+		return l3g, false
+	}
+	l2g, l2Created := h.ensureL2ParentLocked(k1, k2, initialMinAt, initWeight)
+	hi, lo := scopeIDHiLo(k3.l3)
+	l3g := &l3ReadyGroup{
+		tierGroup: tierGroup[*l4ReadyGroup]{
+			level:      queue.ScopeLevelL3,
+			id:         k3.l3,
+			hi:         hi,
+			lo:         lo,
+			minAtMS:    initialMinAt,
+			treeWeight: initWeight,
+		},
+		key:    k3,
+		parent: l2g,
+	}
+	h.l3Groups[k3] = l3g
+	h.registerByScopeLocked(queue.ScopeLevelL3, k3.l3, l3g)
+	return l3g, l2Created
+}
+
+func (h *ReadyHub) ensureL2ParentLocked(k1 l1GroupKey, k2 l2GroupKey, initialMinAt int64, initWeight uint64) (*l2ReadyGroup, bool) {
+	if l2g, ok := h.l2Groups[k2]; ok {
+		return l2g, false
+	}
+	l1g, l1Created := h.ensureL1ParentLocked(k1, initialMinAt, initWeight)
+	hi, lo := scopeIDHiLo(k2.l2)
+	l2g := &l2ReadyGroup{
+		tierGroup: tierGroup[*l3ReadyGroup]{
+			level:      queue.ScopeLevelL2,
+			id:         k2.l2,
+			hi:         hi,
+			lo:         lo,
+			minAtMS:    initialMinAt,
+			treeWeight: initWeight,
+		},
+		key:    k2,
+		parent: l1g,
+	}
+	h.l2Groups[k2] = l2g
+	h.registerByScopeLocked(queue.ScopeLevelL2, k2.l2, l2g)
+	return l2g, l1Created
+}
+
+func (h *ReadyHub) ensureL1ParentLocked(k1 l1GroupKey, initialMinAt int64, initWeight uint64) (*l1ReadyGroup, bool) {
+	if l1g, ok := h.l1Groups[k1]; ok {
+		return l1g, false
+	}
+	h.nextGroupID++
+	hi, _ := scopeIDHiLo(k1.id)
+	l1g := &l1ReadyGroup{
+		tierGroup: tierGroup[*l2ReadyGroup]{
+			level:      queue.ScopeLevelL1,
+			id:         k1.id,
+			synthetic:  k1.synthetic,
+			hi:         hi,
+			lo:         h.nextGroupID,
+			minAtMS:    initialMinAt,
+			treeWeight: initWeight,
+		},
+		key: k1,
+	}
+	h.l1Groups[k1] = l1g
+	if !k1.synthetic {
+		h.registerByScopeLocked(queue.ScopeLevelL1, k1.id, l1g)
+	}
+	return l1g, true
 }
 
 func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
@@ -1173,29 +1588,67 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 		h.fixSelectableLocked(e)
 		return
 	}
+	k1, k2, k3, k4 := scopePathKeys(e.ptr.Scope)
 	l4 := e.ptr.Scope.L4
-	g, ok := h.groups[l4]
+	g, ok := h.l4Groups[k4]
 	if !ok {
+		l4Hi, l4Lo := scopeIDHiLo(l4)
 		g = &l4ReadyGroup{
-			l4:            l4,
-			l4Hi:          binary.BigEndian.Uint64(l4[:8]),
-			l4Lo:          binary.BigEndian.Uint64(l4[8:]),
-			ancestorScope: e.ptr.Scope,
-			minAtMS:       e.minAtMS,
+			key:     k4,
+			l4:      l4,
+			l4Hi:    l4Hi,
+			l4Lo:    l4Lo,
+			minAtMS: e.minAtMS,
 		}
-		h.groups[l4] = g
 		g.addEntry(e, h.entryWeightLocked)
 		heap.Push(&h.selectableMaxHeap, e)
-		g.treeWeight = h.computeGroupWeightLocked(g)
-		h.groupTree.insert(g.treeKey(), g, g.treeWeight)
+		if h.l1CapEnabledLocked() {
+			h.pushL1SelectableMaxLocked(k1, e)
+		}
 		h.selectableCount++
+		g.treeWeight = h.computeGroupWeightLocked(g)
+
+		l3Existed := h.l3Groups[k3] != nil
+		l2Existed := h.l2Groups[k2] != nil
+		l1Existed := h.l1Groups[k1] != nil
+		initW := uint64(h.entryWeightLocked(e))
+		l3g, _ := h.ensureL3ParentLocked(k1, k2, k3, e.minAtMS, initW)
+		g.parent = l3g
+		h.l4Groups[k4] = g
+		h.registerRawL4Locked(l4, g)
+		h.registerByScopeLocked(queue.ScopeLevelL4, l4, g)
+
+		l3g.addChild(g)
+		if !l3Existed {
+			l3g.minAtMS = e.minAtMS
+			l3g.treeWeight = h.computeL3WeightLocked(l3g)
+			l2g := l3g.parent
+			l2g.addChild(l3g)
+			if !l2Existed {
+				l2g.minAtMS = e.minAtMS
+				l2g.treeWeight = h.computeL2WeightLocked(l2g)
+				l1g := l2g.parent
+				l1g.addChild(l2g)
+				if !l1Existed {
+					l1g.minAtMS = e.minAtMS
+					l1g.treeWeight = h.computeL1WeightLocked(l1g)
+					h.l1Tree.insert(l1g.tierKey(), l1g, l1g.treeWeight)
+				} else {
+					h.reconcileL1Locked(l1g)
+				}
+			} else {
+				h.reconcileL2Locked(l2g)
+			}
+		} else {
+			h.reconcileL3Locked(l3g)
+		}
 		return
-	}
-	if !g.mixedAncestors && (e.ptr.Scope.L1 != g.ancestorScope.L1 || e.ptr.Scope.L2 != g.ancestorScope.L2 || e.ptr.Scope.L3 != g.ancestorScope.L3) {
-		g.mixedAncestors = true
 	}
 	g.addEntry(e, h.entryWeightLocked)
 	heap.Push(&h.selectableMaxHeap, e)
+	if h.l1CapEnabledLocked() {
+		h.pushL1SelectableMaxLocked(k1, e)
+	}
 	h.selectableCount++
 	h.reconcileGroupAfterMutationLocked(g)
 }
@@ -1204,13 +1657,17 @@ func (h *ReadyHub) fixSelectableLocked(e *readyEntry) {
 	if !e.isSelectable() {
 		return
 	}
-	g := h.groups[e.ptr.Scope.L4]
+	k1, _, _, k4 := scopePathKeys(e.ptr.Scope)
+	g := h.l4Groups[k4]
 	if g == nil {
 		return
 	}
 	g.updateEntry(e, h.entryWeightLocked)
 	if e.maxHeapIdx >= 0 {
 		heap.Fix(&h.selectableMaxHeap, e.maxHeapIdx)
+	}
+	if h.l1CapEnabledLocked() && e.l1SelMaxIdx >= 0 {
+		h.pushL1SelectableMaxLocked(k1, e)
 	}
 	h.reconcileGroupAfterMutationLocked(g)
 }
@@ -1220,26 +1677,57 @@ func (h *ReadyHub) removeSelectableLocked(e *readyEntry) {
 	if !e.isSelectable() {
 		return
 	}
-	g := h.groups[e.ptr.Scope.L4]
+	k1, _, _, k4 := scopePathKeys(e.ptr.Scope)
+	g := h.l4Groups[k4]
 	if g == nil {
 		e.selectable = false
 		e.treeWeight = 0
 		if e.maxHeapIdx >= 0 {
 			heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
 		}
+		h.removeL1SelectableMaxLocked(k1, e)
 		return
 	}
 	g.removeEntry(e)
 	if e.maxHeapIdx >= 0 {
 		heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
 	}
+	h.removeL1SelectableMaxLocked(k1, e)
 	h.selectableCount--
-	if g.len() == 0 {
-		h.groupTree.delete(g.treeKey())
-		delete(h.groups, g.l4)
+	if g.len() > 0 {
+		h.reconcileGroupAfterMutationLocked(g)
 		return
 	}
-	h.reconcileGroupAfterMutationLocked(g)
+	l3g := g.parent
+	l3g.removeChild(g.tierKey(), g)
+	delete(h.l4Groups, k4)
+	h.unregisterRawL4Locked(g.l4, g)
+	h.unregisterByScopeLocked(queue.ScopeLevelL4, g.l4, g)
+	if l3g.len() > 0 {
+		h.reconcileL3Locked(l3g)
+		return
+	}
+	l2g := l3g.parent
+	l2g.removeChild(l3g.tierKey(), l3g)
+	delete(h.l3Groups, l3g.key)
+	h.unregisterByScopeLocked(queue.ScopeLevelL3, l3g.id, l3g)
+	if l2g.len() > 0 {
+		h.reconcileL2Locked(l2g)
+		return
+	}
+	l1g := l2g.parent
+	l1g.removeChild(l2g.tierKey(), l2g)
+	delete(h.l2Groups, l2g.key)
+	h.unregisterByScopeLocked(queue.ScopeLevelL2, l2g.id, l2g)
+	if l1g.len() > 0 {
+		h.reconcileL1Locked(l1g)
+		return
+	}
+	h.l1Tree.delete(l1g.tierKey())
+	delete(h.l1Groups, l1g.key)
+	if !l1g.synthetic {
+		h.unregisterByScopeLocked(queue.ScopeLevelL1, l1g.id, l1g)
+	}
 }
 
 func (h *ReadyHub) addOrUpdateDeferredLocked(e *readyEntry) {
@@ -1269,6 +1757,9 @@ func (h *ReadyHub) addOrUpdateDeferredLocked(e *readyEntry) {
 	} else {
 		heap.Push(sd, e)
 	}
+	if h.l1CapEnabledLocked() {
+		h.pushL1DeferredMaxLocked(effectiveL1Key(e.ptr.Scope), e)
+	}
 }
 
 func (h *ReadyHub) removeDeferredLocked(e *readyEntry) {
@@ -1295,6 +1786,9 @@ func (h *ReadyHub) removeDeferredLocked(e *readyEntry) {
 			e.scopeDefMaxIdx = -1
 		}
 	}
+	if e.l1DefMaxIdx >= 0 {
+		h.removeL1DeferredMaxLocked(effectiveL1Key(e.ptr.Scope), e)
+	}
 }
 
 func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
@@ -1306,6 +1800,7 @@ func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
 func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
 	h.ready[e.ptr] = e
 	h.scopeTotalCount[e.ptr.Scope.L4]++
+	h.l1TotalCount[effectiveL1Key(e.ptr.Scope)]++
 	if n := len(h.ready); n > h.peakReadyLen {
 		h.peakReadyLen = n
 	}
@@ -1313,18 +1808,28 @@ func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
 
 // reclaimEmptyStorageLocked releases oversized map bucket arrays and slice
 // backing arrays once ReadyHub drains completely after a large burst. Caller
-// holds h.mu and must not be iterating over h.ready, h.groups, or
+// holds h.mu and must not be iterating over h.ready, tier maps, or
 // h.scopeTotalCount.
 func (h *ReadyHub) reclaimEmptyStorageLocked() {
-	if len(h.ready) != 0 || len(h.deferred) != 0 || len(h.groups) != 0 || h.peakReadyLen < readyHubReclaimThreshold {
+	if len(h.ready) != 0 || len(h.deferred) != 0 || len(h.l4Groups) != 0 || h.peakReadyLen < readyHubReclaimThreshold {
 		return
 	}
 	h.ready = make(map[queue.PointerKey]*readyEntry)
 	h.deferred = make(map[queue.PointerKey]*readyEntry)
 	h.scopeDeferredMax = make(map[[16]byte]*scopeDeferredMaxHeap)
 	h.scopeTotalCount = make(map[[16]byte]int)
-	h.groups = make(map[[16]byte]*l4ReadyGroup)
-	h.groupTree.clear()
+	h.l1TotalCount = make(map[l1GroupKey]int)
+	if h.l1CapEnabledLocked() {
+		h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap)
+		h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
+	}
+	h.l1Groups = make(map[l1GroupKey]*l1ReadyGroup)
+	h.l2Groups = make(map[l2GroupKey]*l2ReadyGroup)
+	h.l3Groups = make(map[l3GroupKey]*l3ReadyGroup)
+	h.l4Groups = make(map[l4GroupKey]*l4ReadyGroup)
+	h.rawL4Groups = make(map[[16]byte]l4GroupList)
+	h.byScope = make(map[readyHubScopeKey]scopeTargetList)
+	h.l1Tree.clear()
 	h.selectableMaxHeap = nil
 	h.deferredHeap = nil
 	h.deferredMaxHeap = nil
@@ -1346,6 +1851,12 @@ func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
 			delete(h.scopeTotalCount, l4)
 		} else {
 			h.scopeTotalCount[l4] = n
+		}
+		k1 := effectiveL1Key(e.ptr.Scope)
+		if n := h.l1TotalCount[k1] - 1; n <= 0 {
+			delete(h.l1TotalCount, k1)
+		} else {
+			h.l1TotalCount[k1] = n
 		}
 		if len(h.ready) == 0 {
 			h.reclaimEmptyStorageLocked()
@@ -1383,6 +1894,74 @@ func (h *ReadyHub) evictCapVictimLocked(victim *readyEntry) {
 	h.markOverflowedLocked(itemMin, isDef, confDL)
 }
 
+func (h *ReadyHub) pickL1SelectableVictimLocked(
+	k1 l1GroupKey,
+	incomingMinAtMS int64,
+	rotateAdmit bool,
+	cutoffMS int64,
+) *readyEntry {
+	ls := h.l1SelectableMax[k1]
+	if ls == nil || len(*ls) == 0 {
+		return nil
+	}
+	rotDue := rotateAdmit && incomingMinAtMS <= cutoffMS
+	if !rotDue {
+		top := (*ls)[0]
+		if top.minAtMS <= incomingMinAtMS {
+			return nil
+		}
+		if !top.inRotationQueue {
+			return top
+		}
+		var popped [40]*readyEntry
+		poppedSlice := popped[:0]
+		var victim *readyEntry
+		for len(*ls) > 0 {
+			cur := (*ls)[0]
+			if cur.minAtMS <= incomingMinAtMS {
+				break
+			}
+			if !cur.inRotationQueue {
+				victim = cur
+				break
+			}
+			poppedSlice = append(poppedSlice, ls.pop())
+		}
+		for _, e := range poppedSlice {
+			ls.push(e)
+		}
+		return victim
+	}
+
+	// Rotating admission of a due candidate at L1 cap: prefer latest non-rotation
+	// entry, falling back to latest rotation entry strictly later than incoming.
+	maxInspect := h.rotLen + 4
+	if maxInspect > 40 {
+		maxInspect = 40
+	}
+	var popped [40]*readyEntry
+	poppedSlice := popped[:0]
+	var nonRotVictim, rotVictim *readyEntry
+	for len(*ls) > 0 && len(poppedSlice) < maxInspect {
+		cur := ls.pop()
+		poppedSlice = append(poppedSlice, cur)
+		if !cur.inRotationQueue {
+			nonRotVictim = cur
+			break
+		}
+		if rotVictim == nil && cur.minAtMS > incomingMinAtMS {
+			rotVictim = cur
+		}
+	}
+	for _, e := range poppedSlice {
+		ls.push(e)
+	}
+	if nonRotVictim != nil {
+		return nonRotVictim
+	}
+	return rotVictim
+}
+
 func (h *ReadyHub) pickSelectableVictimLocked(
 	incomingL4 [16]byte,
 	incomingMinAtMS int64,
@@ -1391,8 +1970,8 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 	scopeOnly bool,
 ) *readyEntry {
 	if scopeOnly {
-		g := h.groups[incomingL4]
-		if g == nil || g.len() == 0 {
+		list, ok := h.rawL4Groups[incomingL4]
+		if !ok || list.len() == 0 {
 			return nil
 		}
 		// Walk entries in descending (minAtMS, routeHash) order in O(rotLen)
@@ -1401,17 +1980,22 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 		var nonRotVictim *readyEntry
 		var rotVictim *readyEntry
 		rotDue := rotateAdmit && incomingMinAtMS <= cutoffMS
-		g.forEachEntryReverse(func(top *readyEntry) bool {
-			if !rotDue && top.minAtMS <= incomingMinAtMS {
-				return false
-			}
-			if !top.inRotationQueue {
-				nonRotVictim = top
-				return false
-			}
-			if rotVictim == nil && top.minAtMS > incomingMinAtMS {
-				rotVictim = top
-			}
+		list.forEach(func(g *l4ReadyGroup) bool {
+			g.forEachEntryReverse(func(top *readyEntry) bool {
+				if !rotDue && top.minAtMS <= incomingMinAtMS {
+					return false
+				}
+				if !top.inRotationQueue {
+					if nonRotVictim == nil || l1SelectableMaxLess(top, nonRotVictim) {
+						nonRotVictim = top
+					}
+					return false
+				}
+				if top.minAtMS > incomingMinAtMS && (rotVictim == nil || l1SelectableMaxLess(top, rotVictim)) {
+					rotVictim = top
+				}
+				return true
+			})
 			return true
 		})
 		if nonRotVictim != nil {
@@ -1478,7 +2062,7 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 			if bestOther == nil {
 				bestOther = cur
 			}
-			if g := h.groups[cur.ptr.Scope.L4]; g != nil && g.len() > 1 {
+			if list, ok := h.rawL4Groups[cur.ptr.Scope.L4]; ok && list.totalEntries() > 1 {
 				bestMultiOther = cur
 				break
 			}
@@ -1500,14 +2084,14 @@ func (h *ReadyHub) capRejectNotifyLocked(ev queue.ReadyEvent, wasOverflowed bool
 	if !notifyCapReject {
 		return
 	}
-	minG, hasMin := h.groupTree.min()
+	minL1, hasMin := h.l1Tree.min()
 	var hasDueNow bool
 	if h.clock != nil {
-		hasDueNow = hasMin && minG.minAtMS <= h.clock.NowMS()
+		hasDueNow = hasMin && minL1.minAtMS <= h.clock.NowMS()
 	} else {
 		hasDueNow = hasMin
 	}
-	earlierThanResident := hasMin && ev.MinAtMS < minG.minAtMS
+	earlierThanResident := hasMin && ev.MinAtMS < minL1.minAtMS
 	// Only bump externalGen on the initial transition to overflowed, when a
 	// local waiter is parked, when no resident pointer is currently due at
 	// clock.NowMS(), or when the rejected entry is strictly earlier than every
@@ -1529,13 +2113,10 @@ func (h *ReadyHub) capRejectNotifyLocked(ev queue.ReadyEvent, wasOverflowed bool
 	}
 }
 
-// admitNewEntryLocked enforces MaxEntries and MaxEntriesPerScope for a pointer
-// not currently in h.ready, strictly favoring claimable entries over deferred
-// entries. Returns (entry, true) if admitted, or (nil, false) if rejected by
-// cap. When notifyCapReject is true and a live claimable entry is dropped by
-// cap, bumps externalGen and wakes a parked waiter on the initial transition
-// to overflowed, when a waiter is parked, or when ReadyHub has no currently
-// due groups.
+// admitNewEntryLocked enforces MaxEntries, MaxEntriesPerScope (L4), and
+// MaxEntriesPerL1 for a pointer not currently in h.ready, strictly favoring
+// claimable entries over deferred entries. Returns (entry, true) if admitted,
+// or (nil, false) if rejected by cap.
 func (h *ReadyHub) admitNewEntryLocked(
 	ev queue.ReadyEvent,
 	prio uint16,
@@ -1544,28 +2125,51 @@ func (h *ReadyHub) admitNewEntryLocked(
 	notifyCapReject bool,
 ) (*readyEntry, bool) {
 	l4 := ev.Pointer.Scope.L4
+	k1 := effectiveL1Key(ev.Pointer.Scope)
 	maxGlobal := int(h.maxEntries.Load())
 	maxScope := int(h.maxEntriesPerScope.Load())
+	maxL1 := int(h.maxEntriesPerL1.Load())
 	atScopeCap := maxScope > 0 && h.scopeTotalCount[l4] >= maxScope
+	atL1Cap := maxL1 > 0 && h.l1TotalCount[k1] >= maxL1
 	atGlobalCap := maxGlobal > 0 && len(h.ready) >= maxGlobal
 
 	if ev.AwaitingConfirm {
 		// Incoming deferred entry: never evict a claimable selectable entry.
+		var l4Victim, l1Victim, globalVictim *readyEntry
 		if atScopeCap {
 			sd := h.scopeDeferredMax[l4]
 			if sd != nil && len(*sd) > 0 && (*sd)[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
-				h.evictCapVictimLocked((*sd)[0])
+				l4Victim = (*sd)[0]
 			} else {
 				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
 				return nil, false
 			}
-		} else if atGlobalCap {
+		}
+		if atL1Cap && (l4Victim == nil || effectiveL1Key(l4Victim.ptr.Scope) != k1) {
+			ld := h.l1DeferredMax[k1]
+			if ld != nil && len(*ld) > 0 && (*ld)[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
+				l1Victim = (*ld)[0]
+			} else {
+				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
+				return nil, false
+			}
+		}
+		if atGlobalCap && l4Victim == nil && l1Victim == nil {
 			if len(h.deferredMaxHeap) > 0 && h.deferredMaxHeap[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
-				h.evictCapVictimLocked(h.deferredMaxHeap[0])
+				globalVictim = h.deferredMaxHeap[0]
 			} else {
 				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
 				return nil, false
 			}
+		}
+		if l4Victim != nil {
+			h.evictCapVictimLocked(l4Victim)
+		}
+		if l1Victim != nil && l1Victim != l4Victim {
+			h.evictCapVictimLocked(l1Victim)
+		}
+		if globalVictim != nil {
+			h.evictCapVictimLocked(globalVictim)
 		}
 		h.nextVer++
 		h.nextEntryID++
@@ -1578,35 +2182,65 @@ func (h *ReadyHub) admitNewEntryLocked(
 	// Incoming claimable entry (!ev.AwaitingConfirm): always prefer evicting a
 	// deferred entry before evicting a claimable selectable entry.
 	var (
-		transferRot bool
-		rotPrev     *readyEntry
+		transferRot  bool
+		rotPrev      *readyEntry
+		l4Victim     *readyEntry
+		l1Victim     *readyEntry
+		globalVictim *readyEntry
 	)
 	if atScopeCap {
 		if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
-			h.evictCapVictimLocked((*sd)[0])
+			l4Victim = (*sd)[0]
 		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, true); victim != nil {
-			if victim.inRotationQueue {
-				transferRot = true
-				rotPrev = victim.rotPrev
-			}
-			h.evictCapVictimLocked(victim)
+			l4Victim = victim
 		} else {
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
 			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
 			return nil, false
 		}
-	} else if atGlobalCap {
+	}
+	if atL1Cap && (l4Victim == nil || effectiveL1Key(l4Victim.ptr.Scope) != k1) {
+		if ld := h.l1DeferredMax[k1]; ld != nil && len(*ld) > 0 {
+			l1Victim = (*ld)[0]
+		} else if victim := h.pickL1SelectableVictimLocked(k1, ev.MinAtMS, rotateAdmit, cutoffMS); victim != nil {
+			l1Victim = victim
+		} else {
+			wasOverflowed := h.overflowed.Load()
+			h.markOverflowedLocked(ev.MinAtMS, false, 0)
+			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
+			return nil, false
+		}
+	}
+	if atGlobalCap && l4Victim == nil && l1Victim == nil {
 		if len(h.deferredMaxHeap) > 0 {
-			h.evictCapVictimLocked(h.deferredMaxHeap[0])
+			globalVictim = h.deferredMaxHeap[0]
 		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, false); victim != nil {
-			h.evictCapVictimLocked(victim)
+			globalVictim = victim
 		} else {
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
 			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
 			return nil, false
 		}
+	}
+
+	if l4Victim != nil {
+		if l4Victim.inRotationQueue {
+			transferRot = true
+			rotPrev = l4Victim.rotPrev
+		}
+		h.evictCapVictimLocked(l4Victim)
+	}
+	if l1Victim != nil && l1Victim != l4Victim {
+		if !transferRot && l1Victim.inRotationQueue {
+			transferRot = true
+			rotPrev = l1Victim.rotPrev
+		}
+		h.evictCapVictimLocked(l1Victim)
+	}
+	if globalVictim != nil {
+		h.evictCapVictimLocked(globalVictim)
 	}
 
 	h.nextVer++
@@ -1702,13 +2336,13 @@ func (h *ReadyHub) VerifyInvariants() error {
 		return fmt.Errorf("readyHub: sum(scopeDeferredMax) (%d) != deferred (%d)", totalScopeDef, len(h.deferred))
 	}
 
-	if len(h.groups) != h.groupTree.len() {
-		return fmt.Errorf("readyHub: groups len (%d) != groupTree len (%d)", len(h.groups), h.groupTree.len())
+	if len(h.l1Groups) != h.l1Tree.len() {
+		return fmt.Errorf("readyHub: l1Groups len (%d) != l1Tree len (%d)", len(h.l1Groups), h.l1Tree.len())
 	}
 
 	verifyGroupPtrs := func(g *l4ReadyGroup) error {
-		if cur, ok := h.groups[g.l4]; !ok || cur != g {
-			return fmt.Errorf("readyHub: group %x not in groups map", g.l4)
+		if cur, ok := h.l4Groups[g.key]; !ok || cur != g {
+			return fmt.Errorf("readyHub: l4 group %x not in l4Groups map", g.l4)
 		}
 		gLen := g.len()
 		if gLen == 0 {
@@ -1720,7 +2354,8 @@ func (h *ReadyHub) VerifyInvariants() error {
 					g.l4, g.solo != nil, g.small != nil, g.ptrs != nil)
 			}
 			e := g.solo
-			if e.ptr.Scope.L4 != g.l4 || !e.selectable || e.indexedMinAtMS != e.minAtMS || e.treeWeight != 0 {
+			_, _, _, ek4 := scopePathKeys(e.ptr.Scope)
+			if ek4 != g.key || !e.selectable || e.indexedMinAtMS != e.minAtMS || e.treeWeight != 0 {
 				return fmt.Errorf("readyHub: group %x solo entry invalid state (sel=%v idxMin=%d min=%d tw=%d)",
 					g.l4, e.selectable, e.indexedMinAtMS, e.minAtMS, e.treeWeight)
 			}
@@ -1739,8 +2374,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 			}
 			var prevKey readyTreeKey
 			for i, e := range g.small {
-				if e.ptr.Scope.L4 != g.l4 {
-					return fmt.Errorf("readyHub: group %x small[%d] has wrong L4 %x", g.l4, i, e.ptr.Scope.L4)
+				_, _, _, ek4 := scopePathKeys(e.ptr.Scope)
+				if ek4 != g.key {
+					return fmt.Errorf("readyHub: group %x small[%d] has wrong path", g.l4, i)
 				}
 				if !e.selectable || e.indexedMinAtMS != e.minAtMS {
 					return fmt.Errorf("readyHub: group %x small[%d] invalid state (sel=%v idxMin=%d min=%d)",
@@ -1773,8 +2409,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 			}
 			var entryErr error
 			g.ptrs.forEach(func(e *readyEntry) bool {
-				if e.ptr.Scope.L4 != g.l4 {
-					entryErr = fmt.Errorf("readyHub: group %x entry has wrong L4 %x", g.l4, e.ptr.Scope.L4)
+				_, _, _, ek4 := scopePathKeys(e.ptr.Scope)
+				if ek4 != g.key {
+					entryErr = fmt.Errorf("readyHub: group %x entry has wrong path", g.l4)
 					return false
 				}
 				if !e.selectable || e.indexedMinAtMS != e.minAtMS {
@@ -1805,32 +2442,117 @@ func (h *ReadyHub) VerifyInvariants() error {
 		if earliest == nil || g.minAtMS != earliest.minAtMS {
 			return fmt.Errorf("readyHub: group %x minAtMS (%d) != earliestEntry (%v)", g.l4, g.minAtMS, earliest)
 		}
+		wantW := h.computeGroupWeightLocked(g)
+		if g.treeWeight != wantW || g.treeWeight == 0 {
+			return fmt.Errorf("readyHub: group %x treeWeight = %d, want %d", g.l4, g.treeWeight, wantW)
+		}
 		return nil
 	}
 
-	if err := h.groupTree.verify(
-		func(g *l4ReadyGroup) readyTreeKey { return g.treeKey() },
-		func(g *l4ReadyGroup) uint64 { return h.computeGroupWeightLocked(g) },
+	if err := h.l1Tree.verify(
+		func(l1g *l1ReadyGroup) readyTreeKey { return l1g.tierKey() },
+		func(l1g *l1ReadyGroup) uint64 { return h.computeL1WeightLocked(l1g) },
 	); err != nil {
 		return err
 	}
 	totalSelectable := 0
-	var groupErr error
-	h.groupTree.forEach(func(g *l4ReadyGroup) bool {
-		if err := verifyGroupPtrs(g); err != nil {
-			groupErr = err
+	seenL2 := 0
+	seenL3 := 0
+	seenL4 := 0
+	var treeErr error
+	h.l1Tree.forEach(func(l1g *l1ReadyGroup) bool {
+		if cur, ok := h.l1Groups[l1g.key]; !ok || cur != l1g {
+			treeErr = fmt.Errorf("readyHub: l1 group %x not in l1Groups map", l1g.id)
 			return false
 		}
-		wantW := h.computeGroupWeightLocked(g)
-		if g.treeWeight != wantW || g.treeWeight == 0 {
-			groupErr = fmt.Errorf("readyHub: group %x treeWeight = %d, want %d", g.l4, g.treeWeight, wantW)
+		wantL1W := h.computeL1WeightLocked(l1g)
+		if l1g.treeWeight != wantL1W || l1g.treeWeight == 0 {
+			treeErr = fmt.Errorf("readyHub: l1 group %x treeWeight=%d, want %d", l1g.id, l1g.treeWeight, wantL1W)
 			return false
 		}
-		totalSelectable += g.len()
+		if err := l1g.verifyChildren("l1Group", func(l2g *l2ReadyGroup) error {
+			seenL2++
+			if cur, ok := h.l2Groups[l2g.key]; !ok || cur != l2g || l2g.parent != l1g {
+				return fmt.Errorf("readyHub: l2 group %x map/parent mismatch", l2g.id)
+			}
+			wantL2W := h.computeL2WeightLocked(l2g)
+			if l2g.treeWeight != wantL2W || l2g.treeWeight == 0 {
+				return fmt.Errorf("readyHub: l2 group %x treeWeight=%d, want %d", l2g.id, l2g.treeWeight, wantL2W)
+			}
+			return l2g.verifyChildren("l2Group", func(l3g *l3ReadyGroup) error {
+				seenL3++
+				if cur, ok := h.l3Groups[l3g.key]; !ok || cur != l3g || l3g.parent != l2g {
+					return fmt.Errorf("readyHub: l3 group %x map/parent mismatch", l3g.id)
+				}
+				wantL3W := h.computeL3WeightLocked(l3g)
+				if l3g.treeWeight != wantL3W || l3g.treeWeight == 0 {
+					return fmt.Errorf("readyHub: l3 group %x treeWeight=%d, want %d", l3g.id, l3g.treeWeight, wantL3W)
+				}
+				return l3g.verifyChildren("l3Group", func(l4g *l4ReadyGroup) error {
+					seenL4++
+					if l4g.parent != l3g {
+						return fmt.Errorf("readyHub: l4 group %x parent mismatch", l4g.l4)
+					}
+					if err := verifyGroupPtrs(l4g); err != nil {
+						return err
+					}
+					totalSelectable += l4g.len()
+					return nil
+				})
+			})
+		}); err != nil {
+			treeErr = err
+			return false
+		}
 		return true
 	})
-	if groupErr != nil {
-		return groupErr
+	if treeErr != nil {
+		return treeErr
+	}
+	if seenL2 != len(h.l2Groups) || seenL3 != len(h.l3Groups) || seenL4 != len(h.l4Groups) {
+		return fmt.Errorf("readyHub: tier map count mismatch l2(%d!=%d) l3(%d!=%d) l4(%d!=%d)",
+			seenL2, len(h.l2Groups), seenL3, len(h.l3Groups), seenL4, len(h.l4Groups))
+	}
+	rawL4Nodes := 0
+	for l4, list := range h.rawL4Groups {
+		if list.len() == 0 {
+			return fmt.Errorf("readyHub: empty rawL4Groups bucket for %x", l4)
+		}
+		rawL4Nodes += list.len()
+	}
+	if rawL4Nodes != len(h.l4Groups) {
+		return fmt.Errorf("readyHub: rawL4Groups count (%d) != l4Groups (%d)", rawL4Nodes, len(h.l4Groups))
+	}
+	expectedByScope := 0
+	for _, l1g := range h.l1Groups {
+		if !l1g.synthetic {
+			expectedByScope++
+		}
+	}
+	for _, l2g := range h.l2Groups {
+		if l2g.id != zeroScopeID {
+			expectedByScope++
+		}
+	}
+	for _, l3g := range h.l3Groups {
+		if l3g.id != zeroScopeID {
+			expectedByScope++
+		}
+	}
+	for _, l4g := range h.l4Groups {
+		if l4g.l4 != zeroScopeID {
+			expectedByScope++
+		}
+	}
+	actualByScope := 0
+	for sk, list := range h.byScope {
+		if list.len() == 0 {
+			return fmt.Errorf("readyHub: empty byScope bucket for level=%d id=%x", sk.level, sk.id)
+		}
+		actualByScope += list.len()
+	}
+	if actualByScope != expectedByScope {
+		return fmt.Errorf("readyHub: byScope entries (%d) != expected (%d)", actualByScope, expectedByScope)
 	}
 	if totalSelectable != h.selectableCount {
 		return fmt.Errorf("readyHub: selectableCount (%d) != sum(group.len) (%d)", h.selectableCount, totalSelectable)
@@ -1861,12 +2583,14 @@ func (h *ReadyHub) VerifyInvariants() error {
 	}
 
 	countedPerScope := make(map[[16]byte]int, len(h.scopeTotalCount))
+	countedPerL1 := make(map[l1GroupKey]int, len(h.l1TotalCount))
 	rotCountInReady := 0
 	for ptr, e := range h.ready {
 		if e.ptr != ptr {
 			return fmt.Errorf("readyHub: ready map key mismatch")
 		}
 		countedPerScope[ptr.Scope.L4]++
+		countedPerL1[effectiveL1Key(ptr.Scope)]++
 		if e.inRotationQueue {
 			rotCountInReady++
 		}
@@ -1882,6 +2606,66 @@ func (h *ReadyHub) VerifyInvariants() error {
 		}
 		if maxS > 0 && got > maxS {
 			return fmt.Errorf("readyHub: scope %x count (%d) exceeds maxEntriesPerScope (%d)", l4, got, maxS)
+		}
+	}
+	if len(countedPerL1) != len(h.l1TotalCount) {
+		return fmt.Errorf("readyHub: l1TotalCount len (%d) != actual L1 scopes (%d)", len(h.l1TotalCount), len(countedPerL1))
+	}
+	maxL1 := int(h.maxEntriesPerL1.Load())
+	for k1, want := range countedPerL1 {
+		got, ok := h.l1TotalCount[k1]
+		if !ok || got != want {
+			return fmt.Errorf("readyHub: l1TotalCount[%x] = %d, want %d", k1.id, got, want)
+		}
+		if maxL1 > 0 && got > maxL1 {
+			return fmt.Errorf("readyHub: L1 %x count (%d) exceeds maxEntriesPerL1 (%d)", k1.id, got, maxL1)
+		}
+	}
+	if maxL1 > 0 {
+		totalL1Sel := 0
+		for k1, ls := range h.l1SelectableMax {
+			if ls == nil || len(*ls) == 0 {
+				return fmt.Errorf("readyHub: empty l1SelectableMax bucket for %x", k1.id)
+			}
+			for i, e := range *ls {
+				if effectiveL1Key(e.ptr.Scope) != k1 || e.l1SelMaxIdx != i || !e.isSelectable() {
+					return fmt.Errorf("readyHub: l1SelectableMax[%x][%d] invalid state", k1.id, i)
+				}
+				if i > 0 {
+					parent := (i - 1) / 2
+					if l1SelectableMaxLess((*ls)[i], (*ls)[parent]) {
+						return fmt.Errorf("readyHub: l1SelectableMax[%x] heap order violated at %d", k1.id, i)
+					}
+				}
+			}
+			totalL1Sel += len(*ls)
+		}
+		if totalL1Sel != h.selectableCount {
+			return fmt.Errorf("readyHub: sum(l1SelectableMax) (%d) != selectableCount (%d)", totalL1Sel, h.selectableCount)
+		}
+		totalL1Def := 0
+		for k1, ld := range h.l1DeferredMax {
+			if ld == nil || len(*ld) == 0 {
+				return fmt.Errorf("readyHub: empty l1DeferredMax bucket for %x", k1.id)
+			}
+			for i, e := range *ld {
+				if effectiveL1Key(e.ptr.Scope) != k1 || e.l1DefMaxIdx != i {
+					return fmt.Errorf("readyHub: l1DeferredMax[%x][%d] invalid state", k1.id, i)
+				}
+				if _, ok := h.deferred[e.ptr]; !ok {
+					return fmt.Errorf("readyHub: l1DeferredMax[%x][%d] not in deferred map", k1.id, i)
+				}
+				if i > 0 {
+					parent := (i - 1) / 2
+					if l1DeferredMaxLess((*ld)[i], (*ld)[parent]) {
+						return fmt.Errorf("readyHub: l1DeferredMax[%x] heap order violated at %d", k1.id, i)
+					}
+				}
+			}
+			totalL1Def += len(*ld)
+		}
+		if totalL1Def != len(h.deferred) {
+			return fmt.Errorf("readyHub: sum(l1DeferredMax) (%d) != deferred (%d)", totalL1Def, len(h.deferred))
 		}
 	}
 
@@ -1934,25 +2718,18 @@ func (h *ReadyHub) SetPriorityResolver(fn func(queue.PointerKey) uint16) {
 	h.mu.Unlock()
 }
 
-// OnScopePriorityChanged updates cached due-scope and per-L4 due-pointer
-// weights after a replicated scope or pointer priority mutation in Table.
+// OnScopePriorityChanged updates cached hierarchical scope and pointer weights
+// after a replicated scope or pointer priority mutation in Table.
 func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed.Load() || h.resolvePriority == nil || len(h.groups) == 0 {
+	if h.closed.Load() || h.resolvePriority == nil || len(h.l4Groups) == 0 {
 		return
 	}
 	switch level {
-	case queue.ScopeLevelL4:
-		if g := h.groups[scopeID]; g != nil {
-			h.refreshGroupWeightsLocked(g)
-			if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
-				h.groupTree.updateWeight(g.treeKey(), w)
-				g.treeWeight = w
-			}
-		}
 	case queue.ScopeLevelPointer:
-		if g := h.groups[ptr.Scope.L4]; g != nil {
+		_, _, _, k4 := scopePathKeys(ptr.Scope)
+		if g := h.l4Groups[k4]; g != nil {
 			if e, ok := h.ready[ptr]; ok && e.selectable {
 				if g.ptrs != nil {
 					if newW := h.entryWeightLocked(e); newW != e.treeWeight {
@@ -1963,40 +2740,72 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 					e.treeWeight = h.entryWeightLocked(e)
 				}
 			}
-			if g.earliestEntry().ptr == ptr {
-				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
-					h.groupTree.updateWeight(g.treeKey(), w)
-					g.treeWeight = w
-				}
-			}
+			h.reconcileGroupAfterMutationLocked(g)
 		}
-	case queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3:
-		var smallChanged [readyHubPriorityBatchThreshold]*l4ReadyGroup
-		changedN := 0
-		needBulkRefresh := false
-		for _, g := range h.groups {
-			if g.mixedAncestors || pointerMatchesScope(g.earliestEntry().ptr, level, scopeID) {
+	case queue.ScopeLevelL4:
+		if list, ok := h.rawL4Groups[scopeID]; ok {
+			list.forEach(func(g *l4ReadyGroup) bool {
+				oldKey := g.tierKey()
+				oldW := g.treeWeight
 				h.refreshGroupWeightsLocked(g)
-				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
-					g.treeWeight = w
-					if changedN < len(smallChanged) {
-						smallChanged[changedN] = g
-						changedN++
-					} else {
-						needBulkRefresh = true
-					}
+				if g.treeWeight != oldW {
+					g.parent.reconcileChild(oldKey, g)
+					h.reconcileL3Locked(g.parent)
 				}
-			}
-		}
-		if needBulkRefresh {
-			h.groupTree.refreshWeights(func(g *l4ReadyGroup) uint64 {
-				return g.treeWeight
+				return true
 			})
-		} else {
-			for i := range changedN {
-				g := smallChanged[i]
-				h.groupTree.updateWeight(g.treeKey(), g.treeWeight)
-			}
+		}
+	case queue.ScopeLevelL3:
+		if scopeID == zeroScopeID {
+			h.refreshAllDueWeightsLocked()
+			return
+		}
+		if list, ok := h.byScope[readyHubScopeKey{level: queue.ScopeLevelL3, id: scopeID}]; ok {
+			list.forEach(func(c scopeNode) bool {
+				l3g := c.(*l3ReadyGroup)
+				oldKey := l3g.tierKey()
+				oldW := l3g.treeWeight
+				h.refreshL3SubtreeWeightsLocked(l3g)
+				if l3g.treeWeight != oldW {
+					l3g.parent.reconcileChild(oldKey, l3g)
+					h.reconcileL2Locked(l3g.parent)
+				}
+				return true
+			})
+		}
+	case queue.ScopeLevelL2:
+		if scopeID == zeroScopeID {
+			h.refreshAllDueWeightsLocked()
+			return
+		}
+		if list, ok := h.byScope[readyHubScopeKey{level: queue.ScopeLevelL2, id: scopeID}]; ok {
+			list.forEach(func(c scopeNode) bool {
+				l2g := c.(*l2ReadyGroup)
+				oldKey := l2g.tierKey()
+				oldW := l2g.treeWeight
+				h.refreshL2SubtreeWeightsLocked(l2g)
+				if l2g.treeWeight != oldW {
+					l2g.parent.reconcileChild(oldKey, l2g)
+					h.reconcileL1Locked(l2g.parent)
+				}
+				return true
+			})
+		}
+	case queue.ScopeLevelL1:
+		if scopeID == zeroScopeID {
+			h.refreshAllDueWeightsLocked()
+			return
+		}
+		if list, ok := h.byScope[readyHubScopeKey{level: queue.ScopeLevelL1, id: scopeID}]; ok {
+			list.forEach(func(c scopeNode) bool {
+				l1g := c.(*l1ReadyGroup)
+				oldW := l1g.treeWeight
+				h.refreshL1SubtreeWeightsLocked(l1g)
+				if l1g.treeWeight != oldW {
+					h.l1Tree.updateWeight(l1g.tierKey(), l1g.treeWeight)
+				}
+				return true
+			})
 		}
 	default:
 		h.refreshAllDueWeightsLocked()
@@ -2033,9 +2842,17 @@ func (h *ReadyHub) SyncReadyBounded(
 	clear(h.deferred)
 	clear(h.scopeDeferredMax)
 	clear(h.scopeTotalCount)
-	clear(h.groups)
+	clear(h.l1TotalCount)
+	clear(h.l1SelectableMax)
+	clear(h.l1DeferredMax)
+	clear(h.l1Groups)
+	clear(h.l2Groups)
+	clear(h.l3Groups)
+	clear(h.l4Groups)
+	clear(h.rawL4Groups)
+	clear(h.byScope)
 	clear(h.pausedScopes)
-	h.groupTree.clear()
+	h.l1Tree.clear()
 	clear(h.selectableMaxHeap)
 	h.selectableMaxHeap = h.selectableMaxHeap[:0]
 	clear(h.deferredHeap)
@@ -2355,22 +3172,53 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 }
 
 // evictPausedScopeLocked removes all non-finalize entries matching
-// (level, scopeID) from ReadyHub. Uses O(entries in L4) indexed lookup for
-// L4 pauses and bounded scan over h.ready for L1..L3 pauses. Caller locks h.mu.
+// (level, scopeID) from ReadyHub. Uses O(subtree) indexed lookup via byScope /
+// rawL4Groups for non-zero L1..L4 pauses (plus O(deferred) for L1..L3 deferred
+// entries) and falls back to scanning h.ready only for zero scope IDs.
 func (h *ReadyHub) evictPausedScopeLocked(level uint8, scopeID [16]byte) int {
 	var victims []*readyEntry
 	if level == queue.ScopeLevelL4 {
-		if g := h.groups[scopeID]; g != nil && g.len() > 0 {
-			g.forEachEntry(func(e *readyEntry) bool {
-				if !queue.IsFinalizePointer(e.ptr) {
-					victims = append(victims, e)
-				}
+		if list, ok := h.rawL4Groups[scopeID]; ok {
+			list.forEach(func(g *l4ReadyGroup) bool {
+				g.forEachEntry(func(e *readyEntry) bool {
+					if !queue.IsFinalizePointer(e.ptr) {
+						victims = append(victims, e)
+					}
+					return true
+				})
 				return true
 			})
 		}
 		if sd := h.scopeDeferredMax[scopeID]; sd != nil && len(*sd) > 0 {
 			for _, e := range *sd {
 				if !queue.IsFinalizePointer(e.ptr) {
+					victims = append(victims, e)
+				}
+			}
+		}
+	} else if scopeID != zeroScopeID {
+		if list, ok := h.byScope[readyHubScopeKey{level: level, id: scopeID}]; ok {
+			list.forEach(func(c scopeNode) bool {
+				c.forEachEntry(func(e *readyEntry) bool {
+					if !queue.IsFinalizePointer(e.ptr) {
+						victims = append(victims, e)
+					}
+					return true
+				})
+				return true
+			})
+		}
+		if level == queue.ScopeLevelL1 && h.l1CapEnabledLocked() {
+			if ld := h.l1DeferredMax[l1GroupKey{id: scopeID}]; ld != nil {
+				for _, e := range *ld {
+					if !queue.IsFinalizePointer(e.ptr) {
+						victims = append(victims, e)
+					}
+				}
+			}
+		} else {
+			for _, e := range h.deferred {
+				if !queue.IsFinalizePointer(e.ptr) && pointerMatchesScope(e.ptr, level, scopeID) {
 					victims = append(victims, e)
 				}
 			}
@@ -2690,11 +3538,11 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS, readyHubSelectDeferralReleaseBatch)
 	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
 
-	minG, hasAny := h.groupTree.min()
-	if !hasAny || minG.minAtMS > cutoffMS {
+	minL1, hasAny := h.l1Tree.min()
+	if !hasAny || minL1.minAtMS > cutoffMS {
 		var nextWakeMS int64
 		if hasAny {
-			nextWakeMS = wakeAtFromMinMS(minG.minAtMS, lookaheadMS)
+			nextWakeMS = wakeAtFromMinMS(minL1.minAtMS, lookaheadMS)
 		}
 		if earliestDeferralMS > 0 && (nextWakeMS == 0 || earliestDeferralMS < nextWakeMS) {
 			nextWakeMS = earliestDeferralMS
@@ -2707,7 +3555,7 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	h.dispatchesSinceRotate++
 
 	if seq%queue.EarliestDuePickInterval == 0 {
-		e := minG.earliestEntry()
+		e := minL1.earliestEntry()
 		h.removeFromRotationQueueLocked(e)
 		return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
 	}
@@ -2728,29 +3576,17 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 		}
 	}
 
-	var winG *l4ReadyGroup
-	if h.groupTree.len() == 1 {
-		winG = minG
+	var winL1 *l1ReadyGroup
+	if h.l1Tree.len() == 1 {
+		winL1 = minL1
 	} else {
-		dueW := h.groupTree.prefixWeight(cutoffMS)
-		winG = h.groupTree.findByWeight(h.rng.Uint64N(dueW))
+		dueW := h.l1Tree.prefixWeight(cutoffMS)
+		winL1 = h.l1Tree.findByWeight(h.rng.Uint64N(dueW))
 	}
 
-	if winG.solo != nil {
-		e := winG.solo
-		h.removeFromRotationQueueLocked(e)
-		return e.ptr, h.entryWeightLocked(e), 0, e.ver, true
-	}
-	if winG.small != nil {
-		chosen := winG.selectWeightedSmall(cutoffMS, h.rng)
-		h.removeFromRotationQueueLocked(chosen)
-		return chosen.ptr, chosen.treeWeight, 0, chosen.ver, true
-	}
-
-	dueW := winG.ptrs.prefixWeight(cutoffMS)
-	chosen := winG.ptrs.findByWeight(h.rng.Uint64N(dueW))
+	chosen := winL1.selectWeighted(cutoffMS, h.rng)
 	h.removeFromRotationQueueLocked(chosen)
-	return chosen.ptr, chosen.treeWeight, 0, chosen.ver, true
+	return chosen.ptr, h.entryPriorityLocked(chosen), 0, chosen.ver, true
 }
 
 // HasDueWork reports whether ReadyHub currently has at least one selectable
