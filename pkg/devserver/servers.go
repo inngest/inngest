@@ -107,6 +107,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		AuthMiddleware: authMiddleware,
 		Data:           p.DualWrite.data,
 		DuckDB:         p.DualWrite.readDB,
+		ClickHouse:     p.DualWrite.clickHouse,
 		Config:         p.Opts.Config,
 		Logger:         p.Log,
 		Runner:         p.Runner,
@@ -262,13 +263,15 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 		Executor:       p.Executor,
 		EventPublisher: p.Runner,
 		// nil means QueryInsights returns an error instead of an empty result.
-		DuckDB: p.DualWrite.readDB,
+		DuckDB:     p.DualWrite.readDB,
+		ClickHouse: p.DualWrite.clickHouse,
 		EventSender: func(ctx context.Context, evt *event.Event) (string, error) {
 			return p.Devserver.HandleEvent(ctx, evt, nil)
 		},
 		Scores: apiv2.NewStateScoreProvider(apiv2.StateScoreProviderOptions{
-			State:          p.RunService,
-			TracerProvider: p.TracerProvider,
+			State:                  p.RunService,
+			TracerProvider:         p.TracerProvider,
+			SyncLifecycleListeners: p.DualWrite.listeners,
 			Auth: func(ctx context.Context) (uuid.UUID, uuid.UUID, error) {
 				return consts.DevServerAccountID, consts.DevServerEnvID, nil
 			},
