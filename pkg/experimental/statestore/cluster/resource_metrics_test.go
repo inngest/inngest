@@ -1013,10 +1013,15 @@ func TestDiskSpaceIndependentWALSubdirProbing(t *testing.T) {
 
 	t.Run("refreshDiskSpace probes DataDir independently when WALDir is unset", func(t *testing.T) {
 		dataDir := t.TempDir()
+		// the WAL volume has a fixed size, so the result does not depend on
+		// the free space of the disk that runs the test.
+		walFS := sim.NewSimFS(sim.NewRand(1))
+		walFS.SetCapacityLimit(1 << 30)
 		n, err := NewNode(NodeConfig{
 			NodeID:            "n-split-mount-refresh",
 			Addr:              "n-split-mount-refresh:9000",
 			DataDir:           dataDir,
+			WALFS:             walFS,
 			Clock:             clk,
 			DiskRejectUsedPct: 90,
 			KeyTTL:            time.Hour,
@@ -1026,7 +1031,7 @@ func TestDiskSpaceIndependentWALSubdirProbing(t *testing.T) {
 		t.Cleanup(func() { _ = n.Close() })
 
 		// Simulate <DataDir> being on a nearly full mount (95% used) while
-		// <DataDir>/wal is on a separate healthy mount (backed by OSFileStore).
+		// the WAL is on a separate healthy mount.
 		const (
 			dataFree  uint64 = 5 << 20
 			dataTotal uint64 = 100 << 20

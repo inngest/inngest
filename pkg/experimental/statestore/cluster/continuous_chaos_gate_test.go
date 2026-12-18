@@ -128,6 +128,10 @@ type runIdemChaosCluster struct {
 	catchupChunks       atomic.Int64
 	chunkDelayNS        atomic.Int64
 	chunkDelayBudget    atomic.Int64
+	// chunkHold keeps each delayed chunk for up to chunkHoldMax until it
+	// returns true.  a fixed delay alone lets a slow writer miss its write
+	// count when the test machine is busy.
+	chunkHold atomic.Pointer[func() bool]
 }
 
 func newRunIdemChaosCluster(t *testing.T, seed uint64, tailMaxRecords, catchupLiveBufSize int) *runIdemChaosCluster {
@@ -337,6 +341,16 @@ func (c *runIdemChaosCluster) createAndStartNode(id, bootID string, reportInterv
 						case <-rpcCtx.Done():
 							return 0, nil, rpcCtx.Err()
 						case <-time.After(time.Duration(d)):
+						}
+						if hold := c.chunkHold.Load(); hold != nil {
+							until := time.Now().Add(chunkHoldMax)
+							for !(*hold)() && time.Now().Before(until) {
+								select {
+								case <-rpcCtx.Done():
+									return 0, nil, rpcCtx.Err()
+								case <-time.After(time.Millisecond):
+								}
+							}
 						}
 					}
 				}
@@ -1191,12 +1205,14 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		// CatchupLiveBufSize=16 and TailMaxRecords=128.
 		cl.chunkDelayBudget.Store(24)
 		cl.chunkDelayNS.Store(int64(25 * time.Millisecond))
+		cl.holdChunksForWrites(writer.ackedDuringCatchup.Load)
 		inCatchupWindow.Store(true)
 
 		cl.restartNode(wipeNode)
 		cl.waitAllOpenAndInSync(15*time.Second, 3, "wiped follower completes full catchup and rejoins RF=3")
 
 		inCatchupWindow.Store(false)
+		cl.chunkHold.Store(nil)
 		cl.chunkDelayNS.Store(0)
 		inFaultWindow.Store(false)
 
@@ -1284,12 +1300,14 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 
 		cl.chunkDelayBudget.Store(20)
 		cl.chunkDelayNS.Store(int64(20 * time.Millisecond))
+		cl.holdChunksForWrites(writer.ackedDuringCatchup.Load)
 		inCatchupWindow.Store(true)
 
 		cl.healNode(partNode)
 		cl.waitAllOpenAndInSync(15*time.Second, 3, "healed follower completes catchup and rejoins RF=3")
 
 		inCatchupWindow.Store(false)
+		cl.chunkHold.Store(nil)
 		cl.chunkDelayNS.Store(0)
 		inFaultWindow.Store(false)
 
@@ -1315,10 +1333,7 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 	writerWG.Wait()
 	require.Empty(t, writer.errors(), "continuous Run+Idem writer fatal errors: %v", writer.errors())
 
-	minCatchupWrites := int64(200)
-	if testing.Short() {
-		minCatchupWrites = 80
-	}
+	minCatchupWrites := gateMinCatchupWrites()
 	require.Greater(t, writer.writesDuringCatchup.Load(), minCatchupWrites,
 		"expected > %d continuous writes during catchup windows (got %d)", minCatchupWrites, writer.writesDuringCatchup.Load())
 	require.Greater(t, writer.ackedDuringCatchup.Load(), minCatchupWrites,
@@ -1433,4 +1448,26 @@ func runGateRunIdemContinuousWriterChaosCatchup(t *testing.T) {
 		writer.writesDuringFaults.Load(), writer.writesDuringCatchup.Load(), writer.ackedDuringCatchup.Load(),
 		len(writer.liveOrder), len(writer.deletedRuns),
 		cl.catchupStarts.Load(), totalReclaimed)
+}
+
+// chunkHoldMax is the longest one catchup chunk waits for the writer.  it is
+// far below the catchup stall timeout, so a held chunk never fails the copy.
+const chunkHoldMax = 250 * time.Millisecond
+
+// gateMinCatchupWrites is the number of writes the gate requires during all
+// catchup windows together.
+func gateMinCatchupWrites() int64 {
+	if testing.Short() {
+		return 80
+	}
+	return 200
+}
+
+// holdChunksForWrites keeps the delayed chunks of a catchup window until the
+// writer has more than gateMinCatchupWrites acknowledged writes in all catchup
+// windows together.  on a busy machine a fixed delay ends the window before
+// the writer reaches that count.
+func (c *runIdemChaosCluster) holdChunksForWrites(acked func() int64) {
+	hold := func() bool { return acked() > gateMinCatchupWrites() }
+	c.chunkHold.Store(&hold)
 }

@@ -577,10 +577,10 @@ func (n *stuckNode) requireReclaimRan(mode stuckMode, reclaimedBefore int64, rou
 // TestSharedWALFencedShardBoundedGrowth checks the bound for a shard that is
 // only fenced and keeps unflushed records.
 //
-// KNOWN LIMITATION: a fenced follower whose catchup keeps failing pins the
-// node WAL until the disk is full.  the shard keeps its WAL checkpoint while
-// it is fenced, so this test fails and runs only with
-// -statestore.wal.fencedbound.
+// KNOWN LIMITATION: the fenced shard in this test keeps runs that this
+// harness never flushes, so its WAL floor does not move.  the node releases
+// such a shard with the byte trigger, which an engine alone does not run.  so
+// this test fails and runs only with -statestore.wal.fencedbound.
 func TestSharedWALFencedShardBoundedGrowth(t *testing.T) {
 	if !*stuckFencedBoundFlag {
 		t.Skip("set -statestore.wal.fencedbound to run")
