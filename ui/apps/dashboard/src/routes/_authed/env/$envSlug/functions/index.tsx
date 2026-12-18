@@ -79,7 +79,8 @@ function FunctionPage() {
           getFunctions={getFunctions}
           getFunctionVolume={canReadMetrics ? getFunctionVolume : undefined}
           includeApp={includeApp}
-          apps={canFilterApps ? apps : undefined}
+          canFilterApps={canFilterApps}
+          apps={apps}
           emptyActions={
             <>
               <Button

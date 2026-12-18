@@ -218,6 +218,12 @@ export function useColumns({
       },
       header: 'App',
     }),
+  ];
+
+  if (!getFunctionVolume) return columns;
+
+  return [
+    ...columns,
     columnHelper.accessor('failureRate', {
       cell: (info) => {
         const functionID = info.row.original.id;
@@ -248,6 +254,4 @@ export function useColumns({
       id: ensureColumnID('usage'),
     }),
   ];
-
-  return columns;
 }

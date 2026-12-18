@@ -21,6 +21,7 @@ type RouterTo = NonNullable<LinkComponentProps['to']> | string;
 export function FunctionsTable({
   getFunctions,
   includeApp = true,
+  canFilterApps,
   getFunctionVolume,
   pathCreator,
   emptyActions,
@@ -44,6 +45,7 @@ export function FunctionsTable({
     archived: boolean;
   }) => Promise<{ functions: Omit<Function, 'usage'>[]; pageInfo: PageInfo }>;
   includeApp?: boolean;
+  canFilterApps: boolean;
   getFunctionVolume?: ({
     functionID,
   }: {
@@ -59,8 +61,8 @@ export function FunctionsTable({
   const [isScrollable, setIsScrollable] = useState(false);
   const [nameSearch = null, setNameSearch, removeNameSearch] = useSearchParam('nameSearch');
   const [searchInput, setSearchInput] = useState<string>(nameSearch || '');
-  const [filteredApp = [], setFilteredApp, removeFilteredApp] =
-    useStringArraySearchParam('filterApp');
+  const [appFilter, setFilteredApp, removeFilteredApp] = useStringArraySearchParam('filterApp');
+  const filteredApp = canFilterApps && appFilter ? appFilter : [];
   const containerRef = useRef<HTMLDivElement>(null);
 
   const scrollToTop = useCallback(
@@ -174,7 +176,7 @@ export function FunctionsTable({
           }}
         />
         <FunctionsStatusFilter archived={archived} onStatusChange={onStatusFilterChange} />
-        {apps && (
+        {canFilterApps && apps && (
           <EntityFilter
             type="app"
             onFilterChange={onAppFilterChange}
