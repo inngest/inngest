@@ -56,10 +56,6 @@ const (
 	// single SelectNext call releases back into the selectable index under
 	// ReadyHub.mu, bounding lock hold time during mass lease-expiry bursts.
 	readyHubSelectDeferralReleaseBatch = 128
-	// readyHubPriorityBatchThreshold is the number of outer group weight changes
-	// above which OnScopePriorityChanged switches from per-group O(log G)
-	// updateWeight calls to a single O(G) bottom-up refreshWeights pass.
-	readyHubPriorityBatchThreshold = 16
 )
 
 var (
@@ -625,6 +621,7 @@ func (h *scopeDeferredMaxHeap) Pop() any {
 
 type readyWaiter struct {
 	ch     chan struct{}
+	scope  readyHubScopeKey // level == 0 for global waiters, L1..L4 for scoped waiters
 	done   bool
 	linked bool
 	prev   *readyWaiter
@@ -691,6 +688,8 @@ type ReadyHub struct {
 	waitTail            *readyWaiter
 	waitCount           int
 	waitCountAtomic     atomic.Int64 // mirrors waitCount for lock-free WaiterCount and WakeOneIfDue
+	scopedWaiters       map[readyHubScopeKey]*scopedWaiterQueue
+	scopedWaiterCount   atomic.Int64 // total parked scoped waiters across all L1..L4 queues
 	wakeSink            atomic.Pointer[func(wake int)]
 	externalWaiterCheck atomic.Pointer[func() bool]
 	pendingSinkWake     int
@@ -2703,6 +2702,28 @@ func (h *ReadyHub) VerifyInvariants() error {
 	if got := h.waitCountAtomic.Load(); got != int64(h.waitCount) {
 		return fmt.Errorf("readyHub: waitCountAtomic (%d) != waitCount (%d)", got, h.waitCount)
 	}
+	scopedCount := 0
+	for sk, q := range h.scopedWaiters {
+		if q == nil || q.count <= 0 || q.head == nil || q.tail == nil {
+			return fmt.Errorf("readyHub: invalid empty scopedWaiters bucket for level=%d id=%x", sk.level, sk.id)
+		}
+		walked := 0
+		var prev *readyWaiter
+		for cur := q.head; cur != nil; cur = cur.next {
+			if cur.prev != prev || !cur.linked || cur.scope != sk {
+				return fmt.Errorf("readyHub: scopedWaiters linkage mismatch for level=%d id=%x", sk.level, sk.id)
+			}
+			prev = cur
+			walked++
+		}
+		if prev != q.tail || walked != q.count {
+			return fmt.Errorf("readyHub: scopedWaiters count=%d walked=%d for level=%d id=%x", q.count, walked, sk.level, sk.id)
+		}
+		scopedCount += walked
+	}
+	if got := h.scopedWaiterCount.Load(); got != int64(scopedCount) {
+		return fmt.Errorf("readyHub: scopedWaiterCount (%d) != actual (%d)", got, scopedCount)
+	}
 	if h.rotLen > h.rotationQueueCap() {
 		return fmt.Errorf("readyHub: rotation queue len (%d) exceeds cap (%d)", h.rotLen, h.rotationQueueCap())
 	}
@@ -2928,7 +2949,7 @@ func (h *ReadyHub) SyncReadyBounded(
 		}
 		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, false)
 		if admitted && !e.awaitingConfirm && !resyncing {
-			h.wakeOneLocked()
+			h.wakeForPointerLocked(e.ptr)
 		}
 	}
 	if len(h.ready) == 0 {
@@ -3109,7 +3130,7 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 				h.pushSelectableLocked(e)
 			}
 			if !h.resyncing.Load() {
-				h.wakeOneLocked()
+				h.wakeForPointerLocked(e.ptr)
 			}
 			return
 		}
@@ -3122,7 +3143,7 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 		}
 		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, true)
 		if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
-			h.wakeOneLocked()
+			h.wakeForPointerLocked(e.ptr)
 		}
 
 	case queue.ReadyEventEmpty, queue.ReadyEventParked:
@@ -3256,7 +3277,7 @@ func (h *ReadyHub) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int
 				h.pushSelectableLocked(e)
 			}
 			if !h.resyncing.Load() {
-				h.wakeOneLocked()
+				h.wakeForPointerLocked(ptr)
 			}
 		}
 		return
@@ -3270,7 +3291,7 @@ func (h *ReadyHub) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int
 	}
 	e, admitted := h.admitNewEntryLocked(ev, 0, false, 0, true)
 	if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
-		h.wakeOneLocked()
+		h.wakeForPointerLocked(e.ptr)
 	}
 }
 
@@ -3340,7 +3361,7 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 			h.pushSelectableLocked(e)
 		}
 		if !h.resyncing.Load() {
-			h.wakeOneLocked()
+			h.wakeForPointerLocked(ptr)
 		}
 	}
 	return true
@@ -3395,11 +3416,19 @@ func (h *ReadyHub) DeferTransient(ptr queue.PointerKey, deadlineMS int64) {
 func (h *ReadyHub) ReleaseExpiredDeferrals(nowMS int64) {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
-	before := h.selectableCount
-	h.releaseExpiredDeferralsLocked(nowMS, 0)
-	if !h.resyncing.Load() {
-		for i := before; i < h.selectableCount; i++ {
-			h.wakeOneLocked()
+	resyncing := h.resyncing.Load()
+	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
+		e := h.deferredHeap[0]
+		h.removeDeferredLocked(e)
+		e.awaitingConfirm = false
+		e.confirmDeadlineMS = 0
+		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && !e.isSelectable() {
+			h.nextVer++
+			e.ver = h.nextVer
+			h.pushSelectableLocked(e)
+			if !resyncing {
+				h.wakeForPointerLocked(e.ptr)
+			}
 		}
 	}
 }
@@ -3850,6 +3879,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 				h.enqueueRotationLocked(e)
 				rotAdded++
 			}
+			h.wakeScopedForPointerLocked(e.ptr)
 			seeded++
 		}
 	}
@@ -4011,6 +4041,7 @@ func (h *ReadyHub) wakeAllLocked() {
 			close(w.ch)
 		}
 	}
+	h.wakeAllScopedLocked()
 	h.pendingSinkWake = -1
 }
 
