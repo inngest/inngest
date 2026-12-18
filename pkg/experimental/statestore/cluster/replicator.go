@@ -80,6 +80,13 @@ const (
 	DefaultSlowFollowerFloorBytesPerSec uint64 = 64 << 20
 
 	defaultAckTimeout = 100 * time.Millisecond
+	// defaultTimeoutEvictAfter is the smallest default TimeoutEvictAfter,
+	// the time a peer in InSync or Expanding can go without an acked batch
+	// before a timed out RPC evicts it.  a peer that misses AckTimeout once,
+	// for example in a GC pause, stays in the commit quorum.  commits stop
+	// while the primary waits for a dead peer, and it evicts that peer at most
+	// one retry backoff and one AckTimeout after this time.
+	defaultTimeoutEvictAfter = 300 * time.Millisecond
 	// Slow-follower / slow-primary / anti-flap latency-SLA defaults are
 	// colocated in controller.go (DefaultSlowFollowerThresholdUS et al.).
 	defaultSlowFollowerThreshold = DefaultSlowFollowerThresholdUS
@@ -159,6 +166,7 @@ type ReplicatorConfig struct {
 	NodeByteBudget               *ReplByteBudget
 	SlowFollowerFloorBytesPerSec uint64
 	AckTimeout                   time.Duration
+	TimeoutEvictAfter            time.Duration
 	BulkAckTimeout               time.Duration
 	SlowFollowerThresholdUS      uint64
 	SlowFollowerDuration         time.Duration
@@ -235,6 +243,9 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	}
 	if c.AckTimeout <= 0 {
 		c.AckTimeout = defaultAckTimeout
+	}
+	if c.TimeoutEvictAfter <= 0 {
+		c.TimeoutEvictAfter = max(c.AckTimeout, defaultTimeoutEvictAfter)
 	}
 	if c.BulkAckTimeout <= 0 {
 		c.BulkAckTimeout = max(c.AckTimeout*10, 2*time.Second)
@@ -630,6 +641,12 @@ type peerState struct {
 	lastIdleHeartbeat      time.Duration
 	hasBootProbe           bool
 	lastBootProbe          time.Duration
+	// a peer whose data batches fail gets TimeoutEvictAfter from
+	// lastAckProgress before eviction.  ackWaitOpen is true from the first
+	// failed data batch until the peer acks records, and a heartbeat ack
+	// without new records does not clear it.
+	lastAckProgress        time.Duration
+	ackWaitOpen            bool
 	nextLSN                uint64
 	ackedLSN               uint64
 	appliedLSN             uint64
@@ -681,6 +698,29 @@ func (p *peerState) resetForNewBootLocked(bootID string, durableLSN, appliedLSN 
 	}
 	p.appliedLSN = min(p.appliedLSN, appliedLSN, p.ackedLSN)
 	p.lastSentCommittedLSN = 0
+}
+
+// openAckWaitLocked starts the eviction window at sentMono, the send time of
+// a failed data batch, when no window is open.  without this, the first write
+// after an idle period evicts the peer on its first timeout.
+func (p *peerState) openAckWaitLocked(sentMono time.Duration) {
+	if !p.ackWaitOpen {
+		p.ackWaitOpen = true
+		p.lastAckProgress = max(p.lastAckProgress, sentMono)
+	}
+}
+
+// closeAckWaitLocked records that the peer acked records or joined the
+// commit quorum at nowMono.
+func (p *peerState) closeAckWaitLocked(nowMono time.Duration) {
+	p.ackWaitOpen = false
+	p.lastAckProgress = nowMono
+}
+
+// ackStalledLocked reports whether a data batch to the peer failed and the
+// peer then acked no records for window.
+func (p *peerState) ackStalledLocked(nowMono, window time.Duration) bool {
+	return p.ackWaitOpen && nowMono-p.lastAckProgress >= window
 }
 
 func (p *peerState) clearOverlayBackpressureLocked() {
@@ -1692,6 +1732,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 
 	// Update existing peers and spawn senders for new peers.
 	minTailLSN := r.cfg.Tail.MinLSN()
+	nowMono := r.cfg.Clock.MonoNow()
 	for id := range replicaSet {
 		isInSync := inSyncSet[id]
 		isTableExpanding := expandingSet[id]
@@ -1713,6 +1754,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 				}
 				if !wasInSync {
 					p.consecutiveErrs = 0
+					p.closeAckWaitLocked(nowMono)
 					p.clearOverlayBackpressureLocked()
 					p.hasSlowSince = false
 					p.slowSince = 0
@@ -1725,6 +1767,7 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 					p.lastExpandAttempt = 0
 					p.hasExpandProbe = false
 					p.consecutiveErrs = 0
+					p.closeAckWaitLocked(nowMono)
 					p.clearOverlayBackpressureLocked()
 				}
 			} else if wasTableExpanding {
@@ -1855,6 +1898,7 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		p.hasExpandAttempt = false
 		p.lastExpandAttempt = 0
 		p.consecutiveErrs = 0
+		p.closeAckWaitLocked(r.cfg.Clock.MonoNow())
 		p.clearOverlayBackpressureLocked()
 		p.hasSlowSince = false
 		p.slowSince = 0
@@ -1913,6 +1957,7 @@ func (r *Replicator) newPeerLocked(peerID string, inSync, expanding, tableExpand
 		ackedLSN:             initialAcked,
 		appliedLSN:           initialAcked,
 		lastSentCommittedLSN: initialAcked,
+		lastAckProgress:      r.cfg.Clock.MonoNow(),
 		lat:                  newLatencyWindow(defaultLatencyWindowDuration),
 		rawLat:               newLatencyWindow(defaultLatencyWindowDuration),
 		inFlightCh:           make(chan struct{}, 1),
@@ -3304,6 +3349,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		// that is busy, for example with a WAL rebuild, answers it late, and a
 		// shrink then forces a full catchup on a shard that has no writes.
 		inQuorum := (inSync || tableExpanding) && !idleOnly
+		stalled := p.ackStalledLocked(endMono, r.cfg.TimeoutEvictAfter)
 		if inQuorum {
 			p.consecutiveErrs++
 		}
@@ -3313,7 +3359,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if (tableExpanding && isTimeout && !idleOnly) || (inQuorum && errs >= 3) {
+		if (tableExpanding && isTimeout && !idleOnly && stalled) || (inQuorum && errs >= 3) {
 			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true
@@ -3463,6 +3509,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		// verified durable prefix so committedLSN does not stall at the old tip.
 		if credited := min(truncLSN, ack.DurableLSN); credited > p.ackedLSN {
 			p.ackedLSN = credited
+			p.closeAckWaitLocked(endMono)
 			truncCredited = true
 		}
 	}
@@ -4302,6 +4349,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			reason = "timeout"
 		}
 		r.recordReplBatchError(p, reason, b.err, true, "first_lsn", firstSentLSN, "last_lsn", lastSentLSN, "bulk", isBulk)
+		nowMono := r.cfg.Clock.MonoNow()
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -4311,6 +4359,8 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		p.clearOverlayBackpressureLocked()
 		inSync := p.inSync
 		inQuorum := inSync || p.tableExpanding
+		p.openAckWaitLocked(b.startMono)
+		stalled := p.ackStalledLocked(nowMono, r.cfg.TimeoutEvictAfter)
 		if inQuorum {
 			p.consecutiveErrs++
 		}
@@ -4325,7 +4375,9 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		if inSync {
 			r.signalPeerFailure()
 		}
-		if inQuorum && (b.isTimeout || errs >= 3) {
+		// one timeout does not evict the peer.  commits stop until the peer
+		// acks or TimeoutEvictAfter passes without an ack.
+		if inQuorum && ((b.isTimeout && stalled) || errs >= 3) {
 			r.notifySlowFollower(p, true, rttUS)
 		}
 		return false, true
@@ -4548,6 +4600,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		}
 		if credited > p.ackedLSN {
 			p.ackedLSN = credited
+			p.closeAckWaitLocked(nowMono)
 		}
 		if applied := min(credited, ack.AppliedLSN); applied > p.appliedLSN {
 			p.appliedLSN = applied
@@ -4625,6 +4678,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		return true, false
 	}
 	p.consecutiveErrs = 0
+	p.closeAckWaitLocked(nowMono)
 	p.clearOverlayBackpressureLocked()
 	if hasPendingTrunc {
 		p.hasPendingTruncate = false

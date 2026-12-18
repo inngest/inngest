@@ -214,6 +214,7 @@ type ReplicaConfig struct {
 	ReplNodeByteBudget           *ReplByteBudget
 	SlowFollowerFloorBytesPerSec uint64
 	AckTimeout                   time.Duration
+	TimeoutEvictAfter            time.Duration
 	SlowFollowerThresholdUS      uint64
 	SlowFollowerDuration         time.Duration
 	CatchupReadyLag              uint64
@@ -2698,6 +2699,7 @@ func (r *Replica) setupPromotionReplicator(
 		NodeByteBudget:               r.cfg.ReplNodeByteBudget,
 		SlowFollowerFloorBytesPerSec: r.cfg.SlowFollowerFloorBytesPerSec,
 		AckTimeout:                   r.cfg.AckTimeout,
+		TimeoutEvictAfter:            r.cfg.TimeoutEvictAfter,
 		SlowFollowerThresholdUS:      r.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:         r.cfg.SlowFollowerDuration,
 		CatchupReadyLag:              r.cfg.CatchupReadyLag,

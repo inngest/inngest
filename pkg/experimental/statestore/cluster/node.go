@@ -369,6 +369,7 @@ type NodeConfig struct {
 	// 1 disables parallel mounting; negative values are rejected.
 	MountConcurrency        int
 	AckTimeout              time.Duration
+	TimeoutEvictAfter       time.Duration
 	SlowFollowerThresholdUS uint64
 	SlowFollowerDuration    time.Duration
 	// Replication pipelining and bulk batching tuning. Zero values apply
@@ -4015,6 +4016,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		PipelineMinControlBatchBytes: n.cfg.ReplPipelineMinControlBatchBytes,
 		ReplNodeByteBudget:           n.replByteBudget,
 		AckTimeout:                   n.cfg.AckTimeout,
+		TimeoutEvictAfter:            n.cfg.TimeoutEvictAfter,
 		SlowFollowerThresholdUS:      n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:         n.cfg.SlowFollowerDuration,
 		CatchupFlushBytesPerSec:      n.cfg.CatchupFlushBytesPerSec,
