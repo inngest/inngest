@@ -45,7 +45,7 @@ require (
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
-	github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e
+	github.com/inngest/expr v0.0.0-20261212210749-c9ce13b00f5c
 	github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d
 	github.com/inngest/inngestgo v0.16.6-0.20261211130855-592a683a4c55
 	github.com/jackc/pgx/v5 v5.9.2
@@ -79,6 +79,7 @@ require (
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/sashabaranov/go-openai v1.35.6
 	github.com/sebdah/goldie/v2 v2.8.0
+	github.com/segmentio/encoding v0.5.4
 	github.com/shirou/gopsutil v3.21.11+incompatible
 	github.com/sourcegraph/conc v0.3.0
 	github.com/spf13/viper v1.10.1
@@ -292,7 +293,6 @@ require (
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/sergi/go-diff v1.3.1 // indirect
 	github.com/sethvargo/go-retry v0.3.0 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.6 // indirect
