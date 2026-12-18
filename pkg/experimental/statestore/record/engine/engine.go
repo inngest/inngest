@@ -516,6 +516,7 @@ type Engine struct {
 	// [0]<=1s, [1]<=10s, [2]<=60s, [3]<=5m, [4]<=15m, [5]<=1h, [6]<=24h, [7]>24h.
 	runAgeAtDelete [telemetryStripes][8]atomic.Uint64
 	flushBytes     flushByteCounters
+	liveRunCensus  atomic.Pointer[LiveRunCensus]
 
 	recovery recoveryStats
 
@@ -1629,6 +1630,7 @@ func (e *Engine) maintenanceLoop() {
 	defer e.maintWG.Done()
 	tickCh := make(chan struct{}, 1)
 	var defrag defragWorker
+	var census liveRunScan
 	defragCh := e.defragKick
 	resume := make(chan struct{}, 1)
 	var delay sys.Timer
@@ -1708,6 +1710,7 @@ func (e *Engine) maintenanceLoop() {
 			return
 		}
 		e.runMaintenanceOnce()
+		census.step(e)
 	}
 }
 

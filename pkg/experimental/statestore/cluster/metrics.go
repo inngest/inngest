@@ -1647,6 +1647,7 @@ func (n *Node) flushTransportMetrics(
 }
 
 var coldFlushReasons = [...]string{"age", "pressure", "wal_budget", "restart", "other"}
+var liveRunAges = [...]string{"0_5m", "5m_1h", "1h_6h", "6h_24h", "1d_7d", "7d_30d", "30d_90d", "90d_365d", "over_365d"}
 var runDeleteAges = [...]string{"0_1s", "1_10s", "10_60s", "1_5m", "5_15m", "15_60m", "1_24h", "over_24h"}
 
 type coldReclaimCounters struct {
@@ -1677,6 +1678,7 @@ func (n *Node) flushShardAndStorageMetrics(
 
 	var (
 		liveRunRecords                int64
+		liveByAge                     engine.LiveRunCensus
 		runIndexLive                  int64
 		runIndexTombstones            int64
 		runIndexCapacity              int64
@@ -1886,6 +1888,13 @@ func (n *Node) flushShardAndStorageMetrics(
 						degraded = true
 					}
 					liveRunRecords += ist.LiveRuns
+					if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.replica.IsOpen() {
+						c := ms.eng.LiveRunCensus()
+						for i := range c.Runs {
+							liveByAge.Runs[i] += c.Runs[i]
+							liveByAge.Bytes[i] += c.Bytes[i]
+						}
+					}
 					runIndexLive += ist.LiveRuns
 					runIndexTombstones += ist.Tombstones
 					runIndexCapacity += ist.Capacity
@@ -2168,6 +2177,11 @@ func (n *Node) flushShardAndStorageMetrics(
 
 	// Storage engine, RunIndex, hot slab, and cold tier gauges/counters.
 	gauge(metrics.GaugeStatestoreLiveRecords, liveRunRecords, map[string]any{"tier": "all", "shard_kind": "run"})
+	for i, age := range liveRunAges {
+		tags := map[string]any{"age": age}
+		gauge(metrics.GaugeStatestoreRunLiveByAge, liveByAge.Runs[i], tags)
+		gauge(metrics.GaugeStatestoreRunLiveBytesByAge, liveByAge.Bytes[i], tags)
+	}
 	gauge(metrics.GaugeStatestoreRunIndexEntries, runIndexLive, map[string]any{"state": "live"})
 	gauge(metrics.GaugeStatestoreRunIndexEntries, runIndexTombstones, map[string]any{"state": "tombstone"})
 	gauge(metrics.GaugeStatestoreRunIndexCapacity, runIndexCapacity, nil)

@@ -16,9 +16,11 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -347,6 +349,35 @@ func makeTestTenantKey(kind kvstore.Kind, tenant, ns, name string) kvstore.Key {
 		panic(err)
 	}
 	return k
+}
+
+func TestNodeMetricsLiveRunCensus(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1700000000, 0))
+	rng := sim.NewRand(5221)
+	n, sid := newSingleRunShardNodeForWatermarkTest(t, clk, sim.NewSimFS(rng), func(cfg *NodeConfig) {
+		cfg.RunMaintInterval = 5 * time.Minute
+	})
+	eng := n.Engine(sid)
+	id := rng.NewULID(uint64(clk.NowMS() - time.Hour.Milliseconds()))
+	_, err := eng.CreateRecord(t.Context(), makeLoadCreateReq(id))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		clk.Advance(10 * time.Second)
+		_, err := n.SendReport(t.Context())
+		return err == nil && eng.LiveRunCensus().Runs[2] == 1
+	}, 5*time.Second, time.Millisecond)
+
+	for _, open := range []bool{true, false} {
+		n.FlushMetrics(t.Context(), open)
+		for metric, want := range map[string]int64{"run_live_by_age": 1, "run_live_bytes_by_age": 4096} {
+			if !open {
+				want = 0
+			}
+			got, ok := clusterGaugeValue(t, "inngest_statestore_"+metric, map[string]string{"age": "1h_6h"})
+			require.True(t, ok)
+			require.Equal(t, want, got)
+		}
+	}
 }
 
 func TestNodeMetricsRunIdemKVAndTransport(t *testing.T) {

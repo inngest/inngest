@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (208 Metrics)](#4-complete-metrics-reference-208-metrics)
+4. [Complete Metrics Reference (210 Metrics)](#4-complete-metrics-reference-210-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
    - [6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes](#66-16h-soak-findings-operational-gotchas-backpressure--recent-fixes)
@@ -164,7 +164,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (208 Metrics)
+## 4. Complete Metrics Reference (210 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -207,11 +207,15 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | `inngest_statestore_transport_accept_errors_total` | Counter | — | Must be `0` (non-zero indicates FD exhaustion or listener errors) |
 | `inngest_statestore_transport_stream_errors_total` | Counter | — | Near `0` in steady state; spikes during peer crashes/partitions |
 
-### 4.2 Run Engine, `RunIndexBudget` & Cold Tier (39 Metrics)
+### 4.2 Run Engine, `RunIndexBudget` & Cold Tier (41 Metrics)
+
+The two live age gauges sum the latest completed scan from each open primary.  A scan takes about five minutes and can take longer under load.  A new primary contributes zero until its first scan completes.  Each run's age comes from its ULID when its index slot is read.  The ranges have inclusive upper limits.  An old run can still be active.
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
 | `inngest_statestore_live_records` | Gauge | `tier`, `shard_kind` | Total live Run records across mounted shards (`tier="all"`) |
+| `inngest_statestore_run_live_by_age` | Gauge | `age` | Live runs in `0_5m`, `5m_1h`, `1h_6h`, `6h_24h`, `1d_7d`, `7d_30d`, `30d_90d`, `90d_365d` and `over_365d` |
+| `inngest_statestore_run_live_bytes_by_age` | Gauge (`By`) | `age` | Estimated hot slab chunks, cold pages and jumbo blocks per range.  Hot defer payloads use their stored length.  Prometheus exports `inngest_statestore_run_live_bytes_by_age_bytes` |
 | `inngest_statestore_hot_slab_bytes` | Gauge (`By`) | `shard_kind` | Allocated hot slab arena bytes; stays `< 75%` of capacity via pressure flush |
 | `inngest_statestore_hot_slab_capacity_bytes` | Gauge (`By`) | `shard_kind` | Total hot slab capacity (`512 MiB × mounted Run shards`) |
 | `inngest_statestore_hot_slab_free_slabs` | Gauge | — | Free 4 MiB slabs in hot pool; watch approaching `0` |

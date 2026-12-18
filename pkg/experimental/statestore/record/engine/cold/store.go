@@ -3664,6 +3664,24 @@ func (s *Store) appendManifestDeltaWriteLocked(
 	return newLoc, queuedFrees, nil
 }
 
+// RunBytes includes the blocks and delta pages that a manifest references.
+// the manifest alone omits most of the storage for a large run.
+func (s *Store) RunBytes(loc ColdLoc) int64 {
+	n := int64(loc.PageCnt()) * PageSize
+	if !loc.IsManifest() {
+		return n
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if acct := s.largeRuns[loc]; acct != nil {
+		n += int64(len(acct.JumboBlocks)) * BlockSize
+		for _, ref := range acct.DeltaRefs {
+			n += int64(ref.PageCnt) * PageSize
+		}
+	}
+	return n
+}
+
 func buildLargeRunAccounting(runID ulid.ULID, manLoc ColdLoc, gen uint32, segments []SegmentEntry) *largeRunAccounting {
 	acct := &largeRunAccounting{
 		RunID:       runID,

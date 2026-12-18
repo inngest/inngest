@@ -129,6 +129,8 @@ func TestStatestoreMetrics(t *testing.T) {
 		"transport_bulk_recv_bytes":         {fn: GaugeStatestoreTransportBulkRecvBytes, unit: "By"},
 		"transport_bulk_recv_limit_bytes":   {fn: GaugeStatestoreTransportBulkRecvLimitBytes, unit: "By"},
 		"live_records":                      {fn: GaugeStatestoreLiveRecords},
+		"run_live_by_age":                   {fn: GaugeStatestoreRunLiveByAge},
+		"run_live_bytes_by_age":             {fn: GaugeStatestoreRunLiveBytesByAge, unit: "By"},
 		"hot_slab_bytes":                    {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
 		"hot_slab_capacity_bytes":           {fn: GaugeStatestoreHotSlabCapacityBytes, unit: "By"},
 		"hot_slab_free_slabs":               {fn: GaugeStatestoreHotSlabFreeSlabs},
@@ -405,6 +407,8 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreTransportStreamErrorsCounter(ctx, 1, cOpt)
 
 	GaugeStatestoreLiveRecords(ctx, 10, gOpt)
+	GaugeStatestoreRunLiveByAge(ctx, 10, gOpt)
+	GaugeStatestoreRunLiveBytesByAge(ctx, 4096, gOpt)
 	GaugeStatestoreHotSlabBytes(ctx, 4096, gOpt)
 	GaugeStatestoreHotSlabCapacityBytes(ctx, 16384, gOpt)
 	GaugeStatestoreHotSlabFreeSlabs(ctx, 4, gOpt)
@@ -538,6 +542,8 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NotEmpty(t, families)
 
 	expected := map[string]float64{
+		"inngest_statestore_run_live_by_age":                                 10,
+		"inngest_statestore_run_live_bytes_by_age_bytes":                     4096,
 		"inngest_statestore_cold_live_bytes":                                 1,
 		"inngest_statestore_cold_nonlive_bytes":                              1,
 		"inngest_statestore_cold_defrag_eligible_blocks":                     1,
@@ -576,5 +582,5 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 		}
 	}
 	require.Empty(t, expected)
-	require.Equal(t, 144, statestoreCount)
+	require.Equal(t, 146, statestoreCount)
 }

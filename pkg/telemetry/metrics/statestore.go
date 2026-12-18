@@ -208,6 +208,14 @@ func GaugeStatestoreLiveRecords(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "live_records", "Live records indexed in the state store engine, tagged by tier and shard_kind", "", opts)
 }
 
+func GaugeStatestoreRunLiveByAge(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_live_by_age", "Live runs on primary shards by age at observation", "", opts)
+}
+
+func GaugeStatestoreRunLiveBytesByAge(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_live_bytes_by_age", "Estimated storage for live runs on primary shards by age at observation", "By", opts)
+}
+
 func GaugeStatestoreHotSlabBytes(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "hot_slab_bytes", "Bytes currently allocated in the hot off-heap slab arena, tagged by shard_kind", "By", opts)
 }
