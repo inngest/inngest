@@ -631,19 +631,15 @@ func (i *grpcConnector) routeAndAssignWorker(
 	span oteltrace.Span,
 	assignErrMsg string,
 ) (*routing.RouteResult, error) {
-	var rejectedWorkers map[string]struct{}
-	for range maxRouteAssignAttempts {
+	for attempt := range maxRouteAssignAttempts {
 		route, err := i.router.GetRoute(ctx, i.rnd, i.tracer, l, opts.Data)
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, "failed to route message")
 
 			if errors.Is(err, routing.ErrAllWorkersAtCapacity) {
-				if len(rejectedWorkers) > 0 {
-					return nil, syscode.Error{
-						Code:    syscode.CodeConnectRequestAssignWorkerReachedCapacity,
-						Message: "Assigned workers at capacity",
-					}
+				if attempt > 0 {
+					break
 				}
 				return nil, syscode.Error{
 					Code:    syscode.CodeConnectAllWorkersAtCapacity,
@@ -661,17 +657,10 @@ func (i *grpcConnector) routeAndAssignWorker(
 			return nil, fmt.Errorf("failed to route message: %w", err)
 		}
 
-		if _, seen := rejectedWorkers[route.InstanceID]; seen {
-			continue
-		}
-
 		assignErr := i.stateManager.AssignRequestToWorker(ctx, opts.EnvID, route.InstanceID, opts.Data.RequestId)
 		if assignErr != nil {
 			if errors.Is(assignErr, state.ErrWorkerCapacityExceeded) {
-				if rejectedWorkers == nil {
-					rejectedWorkers = make(map[string]struct{}, maxRouteAssignAttempts)
-				}
-				rejectedWorkers[route.InstanceID] = struct{}{}
+				// GetRoute rechecks capacity, so even this worker may have a free slot on retry.
 				continue
 			}
 
