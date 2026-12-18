@@ -1,8 +1,11 @@
 package dashboards
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -264,4 +267,140 @@ func parseFunctionMap(m map[string]any) (FunctionRef, error) {
 		return FunctionRef{}, err
 	}
 	return FunctionRef{Slug: slug, AppID: appID, AppName: appName}, nil
+}
+
+// asStrings decodes a ClickHouse Array(String) column ([]string or []any),
+// returning nil for SQL NULL or an empty slice.
+func asStrings(v any, col string) ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch items := v.(type) {
+	case []string:
+		if len(items) == 0 {
+			return nil, nil
+		}
+		return items, nil
+	case []any:
+		if len(items) == 0 {
+			return nil, nil
+		}
+		out := make([]string, len(items))
+		for i, item := range items {
+			s, err := asString(item, fmt.Sprintf("%s[%d]", col, i))
+			if err != nil {
+				return nil, err
+			}
+			out[i] = s
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected string array for column %q, got %T (%v)", col, v, v)
+	}
+}
+
+func asFloat64(v any, col string) (float64, error) {
+	switch n := v.(type) {
+	case float64:
+		return n, nil
+	case *float64:
+		if n != nil {
+			return *n, nil
+		}
+	case float32:
+		return float64(n), nil
+	case *float32:
+		if n != nil {
+			return float64(*n), nil
+		}
+	default:
+		i, err := asInt64(v, col)
+		if err != nil {
+			return 0, fmt.Errorf("expected float for column %q, got %T (%v)", col, v, v)
+		}
+		return float64(i), nil
+	}
+	return 0, fmt.Errorf("expected float for column %q, got %T (%v)", col, v, v)
+}
+
+// asWeights decodes variant weights selected as raw JSON object text (variant
+// -> weight), ignoring non-numeric/non-finite entries and sorting by variant so
+// the order is stable.
+func asWeights(v any) ([]ExperimentWeight, error) {
+	s, err := asNullableString(v)
+	if err != nil || s == "" || s == "null" {
+		return nil, err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
+		return nil, fmt.Errorf("parsing variant weights: %w", err)
+	}
+	out := make([]ExperimentWeight, 0, len(raw))
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		if w, ok := raw[k].(float64); ok && !math.IsNaN(w) && !math.IsInf(w, 0) {
+			out = append(out, ExperimentWeight{Variant: k, Weight: w})
+		}
+	}
+	return out, nil
+}
+
+// asMetrics decodes ClickHouse's Array(Tuple(String, Float64, Float64, Float64))
+// variant metrics column (key, avg, min, max), returning an empty non-nil slice
+// when a variant has no scores.
+func asMetrics(v any) ([]ExperimentMetric, error) {
+	out := []ExperimentMetric{}
+	if v == nil {
+		return out, nil
+	}
+	switch items := v.(type) {
+	case [][]any:
+		out = make([]ExperimentMetric, 0, len(items))
+		for i, tup := range items {
+			m, err := parseMetricTuple(tup, i)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	case []any:
+		out = make([]ExperimentMetric, 0, len(items))
+		for i, item := range items {
+			tup, ok := item.([]any)
+			if !ok {
+				return nil, fmt.Errorf("expected tuple for metrics[%d], got %T (%v)", i, item, item)
+			}
+			m, err := parseMetricTuple(tup, i)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected tuple array for column %q, got %T (%v)", "metrics", v, v)
+	}
+}
+
+func parseMetricTuple(tup []any, idx int) (ExperimentMetric, error) {
+	if len(tup) != 4 {
+		return ExperimentMetric{}, fmt.Errorf("expected 4-element tuple for metrics[%d], got %d", idx, len(tup))
+	}
+	key, err := asString(tup[0], "metrics[].key")
+	if err != nil {
+		return ExperimentMetric{}, err
+	}
+	avg, err := asFloat64(tup[1], "metrics[].avg")
+	if err != nil {
+		return ExperimentMetric{}, err
+	}
+	minV, err := asFloat64(tup[2], "metrics[].min")
+	if err != nil {
+		return ExperimentMetric{}, err
+	}
+	maxV, err := asFloat64(tup[3], "metrics[].max")
+	if err != nil {
+		return ExperimentMetric{}, err
+	}
+	return ExperimentMetric{Key: key, Avg: avg, Min: minV, Max: maxV}, nil
 }
