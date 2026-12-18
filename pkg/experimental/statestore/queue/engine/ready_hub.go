@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -109,173 +108,52 @@ func cloneColdProbeCursor(c coldProbeCursor) coldProbeCursor {
 type readyEntry struct {
 	ptr               queue.PointerKey
 	routeHash         uint64
+	entryID           uint64 // monotonic per-entry tie-breaker for inner readyWeightTree
 	minAtMS           int64
+	indexedMinAtMS    int64  // minAtMS currently keyed in owning l4ReadyGroup.ptrs
 	count             int64
 	priority          uint16
+	treeWeight        uint16 // cached resolved weight >= 1 when indexed in l4ReadyGroup.ptrs (0 when solo/non-selectable)
+	selectable        bool
 	awaitingConfirm   bool
 	confirmDeadlineMS int64
 	ver               uint64
 	authSeq           uint64
-	dueIdx            int    // 0-based index in owning l4ReadyGroup.duePtrs (-1 if not in due set)
-	dueMinIdx         int    // index in owning l4ReadyGroup.dueMin (-1 if not in due set)
-	dueMaxIdx         int    // index in owning l4ReadyGroup.dueMax (-1 if not in due set)
-	futureIdx         int    // index in owning l4ReadyGroup.futurePtrs (-1 if not in future set)
-	dueWeight         uint16 // cached effective weight >= 1 when in duePtrs (0 if not in due set)
-	scopeMaxHeapIdx   int    // index in owning l4ReadyGroup.ptrsMax (max-heap, -1 if not in heap)
-	maxHeapIdx        int    // index in ReadyHub.selectableMaxHeap (max-heap, -1 if not in heap)
-	deferredIdx       int    // index in ReadyHub.deferredHeap (min-heap, -1 if not in heap)
-	deferredMaxIdx    int    // index in ReadyHub.deferredMaxHeap (max-heap, -1 if not in heap)
-	scopeDefMaxIdx    int    // index in ReadyHub.scopeDeferredMax[l4] (max-heap, -1 if not in heap)
-	inRotationQueue   bool   // true iff linked into ReadyHub's intrusive rotation FIFO
+	maxHeapIdx        int  // index in ReadyHub.selectableMaxHeap (max-heap, -1 if not in heap)
+	deferredIdx       int  // index in ReadyHub.deferredHeap (min-heap, -1 if not in heap)
+	deferredMaxIdx    int  // index in ReadyHub.deferredMaxHeap (max-heap, -1 if not in heap)
+	scopeDefMaxIdx    int  // index in ReadyHub.scopeDeferredMax[l4] (max-heap, -1 if not in heap)
+	inRotationQueue   bool // true iff linked into ReadyHub's intrusive rotation FIFO
 	rotPrev           *readyEntry
 	rotNext           *readyEntry
 }
 
 func (e *readyEntry) isSelectable() bool {
-	return e.dueIdx >= 0 || e.futureIdx >= 0
+	return e.selectable
 }
 
-func newReadyEntry(ev queue.ReadyEvent, prio uint16, ver uint64) *readyEntry {
+func (e *readyEntry) treeKey() readyTreeKey {
+	return readyTreeKey{minAt: e.indexedMinAtMS, hi: e.routeHash, lo: e.entryID}
+}
+
+func newReadyEntry(ev queue.ReadyEvent, prio uint16, ver uint64, entryID uint64) *readyEntry {
 	return &readyEntry{
 		ptr:               ev.Pointer,
 		routeHash:         ev.Pointer.RouteHash(),
+		entryID:           entryID,
 		minAtMS:           ev.MinAtMS,
+		indexedMinAtMS:    ev.MinAtMS,
 		count:             ev.Count,
 		priority:          prio,
 		awaitingConfirm:   ev.AwaitingConfirm,
 		confirmDeadlineMS: ev.ProvisionalLeaseUntilMS,
 		ver:               ver,
 		authSeq:           ev.EventSeq,
-		dueIdx:            -1,
-		dueMinIdx:         -1,
-		dueMaxIdx:         -1,
-		futureIdx:         -1,
-		scopeMaxHeapIdx:   -1,
 		maxHeapIdx:        -1,
 		deferredIdx:       -1,
 		deferredMaxIdx:    -1,
 		scopeDefMaxIdx:    -1,
 	}
-}
-
-func readyEntryLessMin(a, b *readyEntry) bool {
-	if a.minAtMS != b.minAtMS {
-		return a.minAtMS < b.minAtMS
-	}
-	return a.routeHash < b.routeHash
-}
-
-type ptrDueMinHeap []*readyEntry
-
-func (h ptrDueMinHeap) Len() int           { return len(h) }
-func (h ptrDueMinHeap) Less(i, j int) bool { return readyEntryLessMin(h[i], h[j]) }
-
-func (h ptrDueMinHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].dueMinIdx = i
-	h[j].dueMinIdx = j
-}
-
-func (h *ptrDueMinHeap) Push(x any) {
-	e := x.(*readyEntry)
-	e.dueMinIdx = len(*h)
-	*h = append(*h, e)
-}
-
-func (h *ptrDueMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	e := old[n-1]
-	old[n-1] = nil
-	e.dueMinIdx = -1
-	*h = old[:n-1]
-	return e
-}
-
-type ptrDueMaxHeap []*readyEntry
-
-func (h ptrDueMaxHeap) Len() int           { return len(h) }
-func (h ptrDueMaxHeap) Less(i, j int) bool { return readyEntryLessMin(h[j], h[i]) }
-
-func (h ptrDueMaxHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].dueMaxIdx = i
-	h[j].dueMaxIdx = j
-}
-
-func (h *ptrDueMaxHeap) Push(x any) {
-	e := x.(*readyEntry)
-	e.dueMaxIdx = len(*h)
-	*h = append(*h, e)
-}
-
-func (h *ptrDueMaxHeap) Pop() any {
-	old := *h
-	n := len(old)
-	e := old[n-1]
-	old[n-1] = nil
-	e.dueMaxIdx = -1
-	*h = old[:n-1]
-	return e
-}
-
-type ptrFutureMinHeap []*readyEntry
-
-func (h ptrFutureMinHeap) Len() int           { return len(h) }
-func (h ptrFutureMinHeap) Less(i, j int) bool { return readyEntryLessMin(h[i], h[j]) }
-
-func (h ptrFutureMinHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].futureIdx = i
-	h[j].futureIdx = j
-}
-
-func (h *ptrFutureMinHeap) Push(x any) {
-	e := x.(*readyEntry)
-	e.futureIdx = len(*h)
-	*h = append(*h, e)
-}
-
-func (h *ptrFutureMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	e := old[n-1]
-	old[n-1] = nil
-	e.futureIdx = -1
-	*h = old[:n-1]
-	return e
-}
-
-type scopeReadyMaxHeap []*readyEntry
-
-func (h scopeReadyMaxHeap) Len() int { return len(h) }
-func (h scopeReadyMaxHeap) Less(i, j int) bool {
-	if h[i].minAtMS != h[j].minAtMS {
-		return h[i].minAtMS > h[j].minAtMS
-	}
-	return h[i].routeHash > h[j].routeHash
-}
-
-func (h scopeReadyMaxHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].scopeMaxHeapIdx = i
-	h[j].scopeMaxHeapIdx = j
-}
-
-func (h *scopeReadyMaxHeap) Push(x any) {
-	e := x.(*readyEntry)
-	e.scopeMaxHeapIdx = len(*h)
-	*h = append(*h, e)
-}
-
-func (h *scopeReadyMaxHeap) Pop() any {
-	old := *h
-	n := len(old)
-	e := old[n-1]
-	old[n-1] = nil
-	e.scopeMaxHeapIdx = -1
-	*h = old[:n-1]
-	return e
 }
 
 type globalReadyMaxHeap []*readyEntry
@@ -315,23 +193,12 @@ type l4ReadyGroup struct {
 	ancestorScope  queue.ScopePath // L1/L2/L3 of first entry pushed into this group
 	mixedAncestors bool            // true if entries with distinct L1/L2/L3 share this L4 (e.g., zero L4)
 
-	// Disjoint per-L4 due/future partition of selectable entries.
-	// When hasCutoff is true:
-	//   - duePtrs / dueMin / dueMax hold all entries with minAtMS <= lastCutoffMS
-	//   - futurePtrs holds all entries with minAtMS > lastCutoffMS
-	// When hasCutoff is false:
-	//   - duePtrs / dueMin / dueMax are empty; all entries live in futurePtrs.
-	duePtrs        []*readyEntry    // dense 0-indexed slice of due-now entries (O(1) swap-remove)
-	dueBit         []uint64         // lazy 1-indexed Fenwick tree (nil while all due entries share uniformWeight)
-	dueTotalWeight uint64           // sum of due entry weights when dueBit != nil
-	uniformWeight  uint16           // common weight of all duePtrs when dueBit == nil && len(duePtrs) > 0
-	dueMin         ptrDueMinHeap    // min-heap of due entries for O(1) earliestEntry()
-	dueMax         ptrDueMaxHeap    // max-heap of due entries for O(k log K) demotion on shrinking cutoff
-	futurePtrs     ptrFutureMinHeap // min-heap of future entries (minAtMS > lastCutoffMS, or all before hasCutoff)
-	hasCutoff      bool
-	lastCutoffMS   int64
-
-	ptrsMax scopeReadyMaxHeap // max-heap of all selectable entries for O(log K) scope eviction
+	// Selectable entries in this L4 scope:
+	//   - len == 1: stored inline in solo (ptrs == nil, zero extra allocations).
+	//   - len >= 2: stored in ptrs (solo == nil), a weight-augmented B+Tree
+	//               ordered by (minAtMS, routeHash, entryID).
+	solo *readyEntry
+	ptrs *readyWeightTree[*readyEntry]
 
 	minAtMS    int64  // cached earliestEntry().minAtMS
 	l4Hi       uint64 // big-endian l4[:8] for native key ordering
@@ -344,193 +211,131 @@ func (g *l4ReadyGroup) treeKey() readyTreeKey {
 }
 
 func (g *l4ReadyGroup) len() int {
-	return len(g.duePtrs) + len(g.futurePtrs)
+	if g.ptrs != nil {
+		return g.ptrs.len()
+	}
+	if g.solo != nil {
+		return 1
+	}
+	return 0
 }
 
 func (g *l4ReadyGroup) earliestEntry() *readyEntry {
-	if len(g.dueMin) > 0 {
-		return g.dueMin[0]
+	if g.ptrs != nil {
+		e, _ := g.ptrs.min()
+		return e
 	}
-	if len(g.futurePtrs) > 0 {
-		return g.futurePtrs[0]
-	}
-	return nil
+	return g.solo
 }
 
-// materializeDueBit upgrades a uniform due partition (dueBit == nil) to a
-// 1-indexed Fenwick tree in O(K) when heterogeneous pointer weights appear.
-func (g *l4ReadyGroup) materializeDueBit() {
-	n := len(g.duePtrs)
-	w := g.uniformWeight
-	w64 := uint64(w)
-	bit := make([]uint64, n+1)
-	for i, e := range g.duePtrs {
-		e.dueWeight = w
-		bit[i+1] = w64
+func (g *l4ReadyGroup) latestEntry() *readyEntry {
+	if g.ptrs != nil {
+		e, _ := g.ptrs.max()
+		return e
 	}
-	for pos := 1; pos <= n; pos++ {
-		if parent := pos + (pos & -pos); parent <= n {
-			bit[parent] += bit[pos]
-		}
-	}
-	g.dueBit = bit
-	g.dueTotalWeight = w64 * uint64(n)
-	g.uniformWeight = 0
+	return g.solo
 }
 
-func (g *l4ReadyGroup) addDueEntry(e *readyEntry, weight uint16) {
-	n := len(g.duePtrs)
-	if n == 0 {
-		e.dueIdx = 0
-		e.dueWeight = weight
-		g.duePtrs = append(g.duePtrs, e)
-		g.uniformWeight = weight
-		g.dueBit = nil
-		g.dueTotalWeight = 0
-		heap.Push(&g.dueMin, e)
-		heap.Push(&g.dueMax, e)
+func (g *l4ReadyGroup) addEntry(e *readyEntry, resolveWeight func(*readyEntry) uint16) {
+	if g.ptrs == nil && g.solo == nil {
+		e.selectable = true
+		e.indexedMinAtMS = e.minAtMS
+		e.treeWeight = 0
+		g.solo = e
 		return
 	}
-	if g.dueBit == nil {
-		if weight == g.uniformWeight {
-			e.dueIdx = n
-			e.dueWeight = weight
-			g.duePtrs = append(g.duePtrs, e)
-			heap.Push(&g.dueMin, e)
-			heap.Push(&g.dueMax, e)
-			return
-		}
-		g.materializeDueBit()
+	if g.ptrs == nil {
+		// Upgrade 1 -> 2: allocate inner B+Tree and insert both entries with
+		// their resolved weights.
+		ptrs := &readyWeightTree[*readyEntry]{}
+		old := g.solo
+		g.solo = nil
+		oldW := resolveWeight(old)
+		old.indexedMinAtMS = old.minAtMS
+		old.treeWeight = oldW
+		ptrs.insert(old.treeKey(), old, uint64(oldW))
+
+		newW := resolveWeight(e)
+		e.selectable = true
+		e.indexedMinAtMS = e.minAtMS
+		e.treeWeight = newW
+		ptrs.insert(e.treeKey(), e, uint64(newW))
+		g.ptrs = ptrs
+		return
 	}
-
-	idx := len(g.duePtrs)
-	e.dueIdx = idx
-	e.dueWeight = weight
-	g.duePtrs = append(g.duePtrs, e)
-
-	pos := idx + 1
-	parent := pos - (pos & -pos)
-	sum := uint64(weight)
-	for j := pos - 1; j > parent; j -= j & -j {
-		sum += g.dueBit[j]
-	}
-	g.dueBit = append(g.dueBit, sum)
-	g.dueTotalWeight += uint64(weight)
-
-	heap.Push(&g.dueMin, e)
-	heap.Push(&g.dueMax, e)
+	w := resolveWeight(e)
+	e.selectable = true
+	e.indexedMinAtMS = e.minAtMS
+	e.treeWeight = w
+	g.ptrs.insert(e.treeKey(), e, uint64(w))
 }
 
-func (g *l4ReadyGroup) updateDueEntryWeight(e *readyEntry, newWeight uint16) {
-	if e.dueIdx < 0 {
+func (g *l4ReadyGroup) updateEntry(e *readyEntry, resolveWeight func(*readyEntry) uint16) {
+	if g.solo == e {
+		e.indexedMinAtMS = e.minAtMS
 		return
 	}
-	if g.dueBit == nil {
-		if newWeight == g.uniformWeight {
-			e.dueWeight = newWeight
-			return
-		}
-		if len(g.duePtrs) == 1 {
-			g.uniformWeight = newWeight
-			e.dueWeight = newWeight
-			return
-		}
-		g.materializeDueBit()
-	}
-	if e.dueWeight == newWeight {
+	if g.ptrs == nil {
 		return
 	}
-	diff := uint64(newWeight) - uint64(e.dueWeight)
-	e.dueWeight = newWeight
-	g.dueTotalWeight += diff
-	n := len(g.duePtrs)
-	for pos := e.dueIdx + 1; pos <= n; pos += pos & -pos {
-		g.dueBit[pos] += diff
+	newW := resolveWeight(e)
+	if e.minAtMS != e.indexedMinAtMS {
+		g.ptrs.delete(e.treeKey())
+		e.indexedMinAtMS = e.minAtMS
+		e.treeWeight = newW
+		g.ptrs.insert(e.treeKey(), e, uint64(newW))
+		return
+	}
+	if e.treeWeight != newW {
+		e.treeWeight = newW
+		g.ptrs.updateWeight(e.treeKey(), uint64(newW))
 	}
 }
 
-func (g *l4ReadyGroup) removeDueEntry(e *readyEntry) {
-	idx := e.dueIdx
-	if idx < 0 {
+func (g *l4ReadyGroup) removeEntry(e *readyEntry) {
+	if !e.selectable {
 		return
 	}
-	if e.dueMinIdx >= 0 {
-		heap.Remove(&g.dueMin, e.dueMinIdx)
-	}
-	if e.dueMaxIdx >= 0 {
-		heap.Remove(&g.dueMax, e.dueMaxIdx)
-	}
-
-	n := len(g.duePtrs)
-	lastIdx := n - 1
-	removedWeight := e.dueWeight
-
-	if g.dueBit == nil {
-		if idx != lastIdx {
-			last := g.duePtrs[lastIdx]
-			g.duePtrs[idx] = last
-			last.dueIdx = idx
-		}
-		g.duePtrs[lastIdx] = nil
-		g.duePtrs = g.duePtrs[:lastIdx]
-		e.dueIdx = -1
-		e.dueWeight = 0
-		if lastIdx == 0 {
-			g.uniformWeight = 0
-			g.dueTotalWeight = 0
-		}
+	if g.solo == e {
+		g.solo = nil
+		e.selectable = false
+		e.treeWeight = 0
 		return
 	}
-
-	g.dueTotalWeight -= uint64(removedWeight)
-	if idx == lastIdx {
-		g.duePtrs[lastIdx] = nil
-		g.duePtrs = g.duePtrs[:lastIdx]
-		g.dueBit = g.dueBit[:n]
-	} else {
-		last := g.duePtrs[lastIdx]
-		g.duePtrs[idx] = last
-		last.dueIdx = idx
-		g.duePtrs[lastIdx] = nil
-		g.duePtrs = g.duePtrs[:lastIdx]
-		g.dueBit = g.dueBit[:n]
-		if diff := uint64(last.dueWeight) - uint64(removedWeight); diff != 0 {
-			for pos := idx + 1; pos <= lastIdx; pos += pos & -pos {
-				g.dueBit[pos] += diff
-			}
+	if g.ptrs != nil {
+		g.ptrs.delete(e.treeKey())
+		e.selectable = false
+		e.treeWeight = 0
+		if g.ptrs.len() == 1 {
+			// Demote 2 -> 1 back to inline solo so the B+Tree leaf is freed.
+			rem, _ := g.ptrs.min()
+			g.ptrs = nil
+			g.solo = rem
+			rem.treeWeight = 0
+		} else if g.ptrs.len() == 0 {
+			g.ptrs = nil
 		}
-	}
-	e.dueIdx = -1
-	e.dueWeight = 0
-	if len(g.duePtrs) == 0 {
-		g.dueBit = nil
-		g.dueTotalWeight = 0
-		g.uniformWeight = 0
 	}
 }
 
-// findDuePtrByWeight returns the first due entry whose cumulative weight
-// strictly exceeds target (0 <= target < dueTotalWeight) in O(log K).
-func (g *l4ReadyGroup) findDuePtrByWeight(target uint64) *readyEntry {
-	n := len(g.duePtrs)
-	if n == 0 {
-		return nil
+func (g *l4ReadyGroup) forEachEntry(fn func(*readyEntry) bool) {
+	if g.ptrs != nil {
+		g.ptrs.forEach(fn)
+		return
 	}
-	if n == 1 {
-		return g.duePtrs[0]
+	if g.solo != nil {
+		fn(g.solo)
 	}
-	pos := 0
-	for step := 1 << (bits.Len(uint(n)) - 1); step > 0; step >>= 1 {
-		next := pos + step
-		if next <= n && g.dueBit[next] <= target {
-			target -= g.dueBit[next]
-			pos = next
-		}
+}
+
+func (g *l4ReadyGroup) forEachEntryReverse(fn func(*readyEntry) bool) {
+	if g.ptrs != nil {
+		g.ptrs.forEachReverse(fn)
+		return
 	}
-	if pos >= n {
-		return g.duePtrs[n-1]
+	if g.solo != nil {
+		fn(g.solo)
 	}
-	return g.duePtrs[pos]
 }
 
 func deferredEntryLessMin(a, b *readyEntry) bool {
@@ -688,8 +493,9 @@ type ReadyHub struct {
 
 	resolvePriority func(queue.PointerKey) uint16
 
-	nextVer   uint64
-	selectSeq uint64
+	nextVer     uint64
+	nextEntryID uint64
+	selectSeq   uint64
 	rng       *rand.Rand
 
 	// Overflow tracking and resumable probe cursors (mutated under mu).
@@ -886,8 +692,8 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 				var victim *readyEntry
 				if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
 					victim = (*sd)[0]
-				} else if g := h.groups[l4]; g != nil && len(g.ptrsMax) > 0 {
-					victim = g.ptrsMax[0]
+				} else if g := h.groups[l4]; g != nil {
+					victim = g.latestEntry()
 				}
 				if victim == nil {
 					break
@@ -1178,68 +984,14 @@ func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
 	h.groupTree.insert(g.treeKey(), g, newWeight)
 }
 
-// syncGroupDueLocked lazily synchronizes g's internal due/future L5 partition
-// to cutoffMS. Called ONLY on the winning L4 scope inside SelectNext so
-// steady-state monotonic calls execute in O(1) without scanning other groups.
-func (h *ReadyHub) syncGroupDueLocked(g *l4ReadyGroup, cutoffMS int64) {
-	if !g.hasCutoff || cutoffMS > g.lastCutoffMS {
-		for len(g.futurePtrs) > 0 && g.futurePtrs[0].minAtMS <= cutoffMS {
-			e := heap.Pop(&g.futurePtrs).(*readyEntry)
-			g.addDueEntry(e, h.entryWeightLocked(e))
-		}
-	} else if cutoffMS < g.lastCutoffMS {
-		for len(g.dueMax) > 0 && g.dueMax[0].minAtMS > cutoffMS {
-			e := g.dueMax[0]
-			g.removeDueEntry(e)
-			heap.Push(&g.futurePtrs, e)
-		}
+func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
+	if g.ptrs != nil {
+		g.ptrs.refreshWeights(func(e *readyEntry) uint64 {
+			w := h.entryWeightLocked(e)
+			e.treeWeight = w
+			return uint64(w)
+		})
 	}
-	g.lastCutoffMS = cutoffMS
-	g.hasCutoff = true
-}
-
-func (h *ReadyHub) refreshGroupDueWeightsLocked(g *l4ReadyGroup) {
-	n := len(g.duePtrs)
-	if n == 0 {
-		g.dueBit = nil
-		g.dueTotalWeight = 0
-		g.uniformWeight = 0
-		return
-	}
-	firstW := h.entryWeightLocked(g.duePtrs[0])
-	g.duePtrs[0].dueWeight = firstW
-	uniform := true
-	total := uint64(firstW)
-	for i := 1; i < n; i++ {
-		w := h.entryWeightLocked(g.duePtrs[i])
-		g.duePtrs[i].dueWeight = w
-		total += uint64(w)
-		if w != firstW {
-			uniform = false
-		}
-	}
-	if uniform {
-		g.dueBit = nil
-		g.dueTotalWeight = 0
-		g.uniformWeight = firstW
-		return
-	}
-	if cap(g.dueBit) >= n+1 {
-		g.dueBit = g.dueBit[:n+1]
-	} else {
-		g.dueBit = make([]uint64, n+1)
-	}
-	g.dueBit[0] = 0
-	for i, e := range g.duePtrs {
-		g.dueBit[i+1] = uint64(e.dueWeight)
-	}
-	for pos := 1; pos <= n; pos++ {
-		if parent := pos + (pos & -pos); parent <= n {
-			g.dueBit[parent] += g.dueBit[pos]
-		}
-	}
-	g.dueTotalWeight = total
-	g.uniformWeight = 0
 }
 
 func (h *ReadyHub) hasDueWorkLocked(cutoffMS int64) bool {
@@ -1249,9 +1001,7 @@ func (h *ReadyHub) hasDueWorkLocked(cutoffMS int64) bool {
 
 func (h *ReadyHub) refreshAllDueWeightsLocked() {
 	for _, g := range h.groups {
-		if len(g.duePtrs) > 0 {
-			h.refreshGroupDueWeightsLocked(g)
-		}
+		h.refreshGroupWeightsLocked(g)
 	}
 	h.groupTree.refreshWeights(func(g *l4ReadyGroup) uint64 {
 		w := h.computeGroupWeightLocked(g)
@@ -1276,8 +1026,7 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 			minAtMS:       e.minAtMS,
 		}
 		h.groups[l4] = g
-		heap.Push(&g.futurePtrs, e)
-		heap.Push(&g.ptrsMax, e)
+		g.addEntry(e, h.entryWeightLocked)
 		heap.Push(&h.selectableMaxHeap, e)
 		g.treeWeight = h.computeGroupWeightLocked(g)
 		h.groupTree.insert(g.treeKey(), g, g.treeWeight)
@@ -1287,12 +1036,7 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 	if !g.mixedAncestors && (e.ptr.Scope.L1 != g.ancestorScope.L1 || e.ptr.Scope.L2 != g.ancestorScope.L2 || e.ptr.Scope.L3 != g.ancestorScope.L3) {
 		g.mixedAncestors = true
 	}
-	if g.hasCutoff && e.minAtMS <= g.lastCutoffMS {
-		g.addDueEntry(e, h.entryWeightLocked(e))
-	} else {
-		heap.Push(&g.futurePtrs, e)
-	}
-	heap.Push(&g.ptrsMax, e)
+	g.addEntry(e, h.entryWeightLocked)
 	heap.Push(&h.selectableMaxHeap, e)
 	h.selectableCount++
 	h.reconcileGroupAfterMutationLocked(g)
@@ -1306,29 +1050,7 @@ func (h *ReadyHub) fixSelectableLocked(e *readyEntry) {
 	if g == nil {
 		return
 	}
-	shouldBeDue := g.hasCutoff && e.minAtMS <= g.lastCutoffMS
-	if e.dueIdx >= 0 {
-		if !shouldBeDue {
-			g.removeDueEntry(e)
-			heap.Push(&g.futurePtrs, e)
-		} else {
-			heap.Fix(&g.dueMin, e.dueMinIdx)
-			heap.Fix(&g.dueMax, e.dueMaxIdx)
-			g.updateDueEntryWeight(e, h.entryWeightLocked(e))
-		}
-	} else {
-		if shouldBeDue {
-			if e.futureIdx >= 0 {
-				heap.Remove(&g.futurePtrs, e.futureIdx)
-			}
-			g.addDueEntry(e, h.entryWeightLocked(e))
-		} else if e.futureIdx >= 0 {
-			heap.Fix(&g.futurePtrs, e.futureIdx)
-		}
-	}
-	if e.scopeMaxHeapIdx >= 0 {
-		heap.Fix(&g.ptrsMax, e.scopeMaxHeapIdx)
-	}
+	g.updateEntry(e, h.entryWeightLocked)
 	if e.maxHeapIdx >= 0 {
 		heap.Fix(&h.selectableMaxHeap, e.maxHeapIdx)
 	}
@@ -1342,25 +1064,14 @@ func (h *ReadyHub) removeSelectableLocked(e *readyEntry) {
 	}
 	g := h.groups[e.ptr.Scope.L4]
 	if g == nil {
-		e.dueIdx = -1
-		e.dueMinIdx = -1
-		e.dueMaxIdx = -1
-		e.futureIdx = -1
-		e.dueWeight = 0
-		e.scopeMaxHeapIdx = -1
+		e.selectable = false
+		e.treeWeight = 0
 		if e.maxHeapIdx >= 0 {
 			heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
 		}
 		return
 	}
-	if e.dueIdx >= 0 {
-		g.removeDueEntry(e)
-	} else if e.futureIdx >= 0 {
-		heap.Remove(&g.futurePtrs, e.futureIdx)
-	}
-	if e.scopeMaxHeapIdx >= 0 {
-		heap.Remove(&g.ptrsMax, e.scopeMaxHeapIdx)
-	}
+	g.removeEntry(e)
 	if e.maxHeapIdx >= 0 {
 		heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
 	}
@@ -1523,34 +1234,28 @@ func (h *ReadyHub) pickSelectableVictimLocked(
 ) *readyEntry {
 	if scopeOnly {
 		g := h.groups[incomingL4]
-		if g == nil || len(g.ptrsMax) == 0 {
+		if g == nil || g.len() == 0 {
 			return nil
 		}
-		// Inspect at most rotLen+1 entries from g.ptrsMax in O(rotCap log K)
-		// to prefer evicting a non-rotation entry before replacing a rotating
-		// entry in the same scope.
-		var popped [40]*readyEntry
-		poppedSlice := popped[:0]
+		// Walk entries in descending (minAtMS, routeHash) order in O(rotLen)
+		// without mutating the index, preferring a non-rotation victim over a
+		// rotating entry in the same scope.
 		var nonRotVictim *readyEntry
 		var rotVictim *readyEntry
 		rotDue := rotateAdmit && incomingMinAtMS <= cutoffMS
-		for len(g.ptrsMax) > 0 {
-			top := g.ptrsMax[0]
+		g.forEachEntryReverse(func(top *readyEntry) bool {
 			if !rotDue && top.minAtMS <= incomingMinAtMS {
-				break
+				return false
 			}
 			if !top.inRotationQueue {
 				nonRotVictim = top
-				break
+				return false
 			}
 			if rotVictim == nil && top.minAtMS > incomingMinAtMS {
 				rotVictim = top
 			}
-			poppedSlice = append(poppedSlice, heap.Pop(&g.ptrsMax).(*readyEntry))
-		}
-		for _, e := range poppedSlice {
-			heap.Push(&g.ptrsMax, e)
-		}
+			return true
+		})
 		if nonRotVictim != nil {
 			return nonRotVictim
 		}
@@ -1705,7 +1410,8 @@ func (h *ReadyHub) admitNewEntryLocked(
 			}
 		}
 		h.nextVer++
-		e := newReadyEntry(ev, prio, h.nextVer)
+		h.nextEntryID++
+		e := newReadyEntry(ev, prio, h.nextVer, h.nextEntryID)
 		h.insertReadyMapLocked(e)
 		h.addOrUpdateDeferredLocked(e)
 		return e, true
@@ -1746,7 +1452,8 @@ func (h *ReadyHub) admitNewEntryLocked(
 	}
 
 	h.nextVer++
-	e := newReadyEntry(ev, prio, h.nextVer)
+	h.nextEntryID++
+	e := newReadyEntry(ev, prio, h.nextVer, h.nextEntryID)
 	e.awaitingConfirm = false
 	e.confirmDeadlineMS = 0
 	h.insertReadyMapLocked(e)
@@ -1780,9 +1487,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 		if cur, ok := h.ready[e.ptr]; !ok || cur != e {
 			return fmt.Errorf("readyHub: deferredHeap[%d] not in ready map", i)
 		}
-		if e.dueIdx >= 0 || e.dueMinIdx >= 0 || e.dueMaxIdx >= 0 || e.futureIdx >= 0 || e.dueWeight != 0 || e.scopeMaxHeapIdx >= 0 || e.maxHeapIdx >= 0 {
-			return fmt.Errorf("readyHub: deferred entry also has selectable idx (%d,%d,%d,%d,%d,%d,%d)",
-				e.dueIdx, e.dueMinIdx, e.dueMaxIdx, e.futureIdx, e.dueWeight, e.scopeMaxHeapIdx, e.maxHeapIdx)
+		if e.selectable || e.treeWeight != 0 || e.maxHeapIdx >= 0 {
+			return fmt.Errorf("readyHub: deferred entry also has selectable state (selectable=%v treeWeight=%d maxHeapIdx=%d)",
+				e.selectable, e.treeWeight, e.maxHeapIdx)
 		}
 		if e.inRotationQueue {
 			return fmt.Errorf("readyHub: deferred entry is in rotation queue")
@@ -1849,174 +1556,64 @@ func (h *ReadyHub) VerifyInvariants() error {
 		if gLen == 0 {
 			return fmt.Errorf("readyHub: empty l4ReadyGroup %x still indexed", g.l4)
 		}
-		if gLen != len(g.ptrsMax) {
-			return fmt.Errorf("readyHub: group %x len (%d) != ptrsMax (%d)", g.l4, gLen, len(g.ptrsMax))
-		}
-		gDueN := len(g.duePtrs)
-		if gDueN != len(g.dueMin) || gDueN != len(g.dueMax) {
-			return fmt.Errorf("readyHub: group %x duePtrs (%d) != dueMin (%d) or dueMax (%d)", g.l4, gDueN, len(g.dueMin), len(g.dueMax))
-		}
-		if !g.hasCutoff && gDueN > 0 {
-			return fmt.Errorf("readyHub: group %x has duePtrs (%d) while hasCutoff=false", g.l4, gDueN)
+		if gLen == 1 {
+			if g.solo == nil || g.ptrs != nil {
+				return fmt.Errorf("readyHub: group %x len=1 must use solo (solo=%v ptrs=%v)", g.l4, g.solo != nil, g.ptrs != nil)
+			}
+			e := g.solo
+			if e.ptr.Scope.L4 != g.l4 || !e.selectable || e.indexedMinAtMS != e.minAtMS || e.treeWeight != 0 {
+				return fmt.Errorf("readyHub: group %x solo entry invalid state (sel=%v idxMin=%d min=%d tw=%d)",
+					g.l4, e.selectable, e.indexedMinAtMS, e.minAtMS, e.treeWeight)
+			}
+			if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
+				return fmt.Errorf("readyHub: solo selectable entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
+			}
+			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+				return fmt.Errorf("readyHub: group %x solo entry not in ready map", g.l4)
+			}
+		} else {
+			if g.solo != nil || g.ptrs == nil {
+				return fmt.Errorf("readyHub: group %x len=%d must use ptrs tree (solo=%v ptrs=%v)", g.l4, gLen, g.solo != nil, g.ptrs != nil)
+			}
+			if err := g.ptrs.verify(
+				func(e *readyEntry) readyTreeKey { return e.treeKey() },
+				func(e *readyEntry) uint64 { return uint64(h.entryWeightLocked(e)) },
+			); err != nil {
+				return fmt.Errorf("readyHub: group %x ptrs tree: %w", g.l4, err)
+			}
+			var entryErr error
+			g.ptrs.forEach(func(e *readyEntry) bool {
+				if e.ptr.Scope.L4 != g.l4 {
+					entryErr = fmt.Errorf("readyHub: group %x entry has wrong L4 %x", g.l4, e.ptr.Scope.L4)
+					return false
+				}
+				if !e.selectable || e.indexedMinAtMS != e.minAtMS {
+					entryErr = fmt.Errorf("readyHub: group %x entry invalid state (sel=%v idxMin=%d min=%d)",
+						g.l4, e.selectable, e.indexedMinAtMS, e.minAtMS)
+					return false
+				}
+				wantW := h.entryWeightLocked(e)
+				if e.treeWeight != wantW || e.treeWeight == 0 {
+					entryErr = fmt.Errorf("readyHub: group %x entry treeWeight=%d, want %d", g.l4, e.treeWeight, wantW)
+					return false
+				}
+				if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
+					entryErr = fmt.Errorf("readyHub: selectable entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
+					return false
+				}
+				if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+					entryErr = fmt.Errorf("readyHub: group %x entry not in ready map", g.l4)
+					return false
+				}
+				return true
+			})
+			if entryErr != nil {
+				return entryErr
+			}
 		}
 		earliest := g.earliestEntry()
 		if earliest == nil || g.minAtMS != earliest.minAtMS {
 			return fmt.Errorf("readyHub: group %x minAtMS (%d) != earliestEntry (%v)", g.l4, g.minAtMS, earliest)
-		}
-
-		if gDueN == 0 {
-			if g.dueBit != nil || g.dueTotalWeight != 0 || g.uniformWeight != 0 {
-				return fmt.Errorf("readyHub: group %x empty due set has bit=%v total=%d uniform=%d",
-					g.l4, g.dueBit != nil, g.dueTotalWeight, g.uniformWeight)
-			}
-		} else if g.dueBit == nil {
-			if g.uniformWeight == 0 || g.dueTotalWeight != 0 {
-				return fmt.Errorf("readyHub: group %x uniform due set has uniform=%d total=%d",
-					g.l4, g.uniformWeight, g.dueTotalWeight)
-			}
-		} else {
-			if g.uniformWeight != 0 {
-				return fmt.Errorf("readyHub: group %x BIT due set has uniformWeight=%d", g.l4, g.uniformWeight)
-			}
-			if len(g.dueBit) != gDueN+1 {
-				return fmt.Errorf("readyHub: group %x dueBit len (%d) != duePtrs+1 (%d)", g.l4, len(g.dueBit), gDueN+1)
-			}
-			if g.dueBit[0] != 0 {
-				return fmt.Errorf("readyHub: group %x dueBit[0] = %d, want 0", g.l4, g.dueBit[0])
-			}
-		}
-
-		var gPrefix []uint64
-		if g.dueBit != nil {
-			gPrefix = make([]uint64, gDueN+1)
-		}
-		var gSumWeight uint64
-		for j, e := range g.duePtrs {
-			if e.ptr.Scope.L4 != g.l4 {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] has wrong L4 %x", g.l4, j, e.ptr.Scope.L4)
-			}
-			if e.dueIdx != j {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d].dueIdx = %d", g.l4, j, e.dueIdx)
-			}
-			if e.futureIdx != -1 {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] also has futureIdx = %d", g.l4, j, e.futureIdx)
-			}
-			if e.dueMinIdx < 0 || e.dueMinIdx >= gDueN || g.dueMin[e.dueMinIdx] != e {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] dueMinIdx = %d mismatch", g.l4, j, e.dueMinIdx)
-			}
-			if e.dueMaxIdx < 0 || e.dueMaxIdx >= gDueN || g.dueMax[e.dueMaxIdx] != e {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] dueMaxIdx = %d mismatch", g.l4, j, e.dueMaxIdx)
-			}
-			if e.scopeMaxHeapIdx < 0 || e.scopeMaxHeapIdx >= len(g.ptrsMax) || g.ptrsMax[e.scopeMaxHeapIdx] != e {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] scopeMaxHeapIdx = %d mismatch", g.l4, j, e.scopeMaxHeapIdx)
-			}
-			if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
-				return fmt.Errorf("readyHub: selectable due entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
-			}
-			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] not in ready map", g.l4, j)
-			}
-			if e.minAtMS > g.lastCutoffMS {
-				return fmt.Errorf("readyHub: group %x duePtrs[%d] minAtMS (%d) > group lastCutoffMS (%d)", g.l4, j, e.minAtMS, g.lastCutoffMS)
-			}
-			wantW := h.entryWeightLocked(e)
-			if g.dueBit == nil {
-				if wantW != g.uniformWeight {
-					return fmt.Errorf("readyHub: group %x uniform duePtrs[%d] weight = %d, want uniformWeight %d", g.l4, j, wantW, g.uniformWeight)
-				}
-			} else {
-				if e.dueWeight != wantW || e.dueWeight == 0 {
-					return fmt.Errorf("readyHub: group %x BIT duePtrs[%d] weight = %d, want %d", g.l4, j, e.dueWeight, wantW)
-				}
-				gSumWeight += uint64(e.dueWeight)
-				gPrefix[j+1] = gSumWeight
-			}
-		}
-		if g.dueBit != nil {
-			if gSumWeight != g.dueTotalWeight {
-				return fmt.Errorf("readyHub: group %x dueTotalWeight = %d, want %d", g.l4, g.dueTotalWeight, gSumWeight)
-			}
-			for pos := 1; pos <= gDueN; pos++ {
-				wantCell := gPrefix[pos] - gPrefix[pos-(pos&-pos)]
-				if g.dueBit[pos] != wantCell {
-					return fmt.Errorf("readyHub: group %x dueBit[%d] = %d, want %d", g.l4, pos, g.dueBit[pos], wantCell)
-				}
-			}
-		}
-		for j, e := range g.dueMin {
-			if e.dueMinIdx != j {
-				return fmt.Errorf("readyHub: group %x dueMin[%d].dueMinIdx = %d", g.l4, j, e.dueMinIdx)
-			}
-			if e.dueIdx < 0 || e.dueIdx >= gDueN || g.duePtrs[e.dueIdx] != e {
-				return fmt.Errorf("readyHub: group %x dueMin[%d] not in duePtrs", g.l4, j)
-			}
-			if j > 0 {
-				parent := (j - 1) / 2
-				if g.dueMin.Less(j, parent) {
-					return fmt.Errorf("readyHub: group %x dueMin order violated at %d < parent %d", g.l4, j, parent)
-				}
-			}
-		}
-		for j, e := range g.dueMax {
-			if e.dueMaxIdx != j {
-				return fmt.Errorf("readyHub: group %x dueMax[%d].dueMaxIdx = %d", g.l4, j, e.dueMaxIdx)
-			}
-			if e.dueIdx < 0 || e.dueIdx >= gDueN || g.duePtrs[e.dueIdx] != e {
-				return fmt.Errorf("readyHub: group %x dueMax[%d] not in duePtrs", g.l4, j)
-			}
-			if j > 0 {
-				parent := (j - 1) / 2
-				if g.dueMax.Less(j, parent) {
-					return fmt.Errorf("readyHub: group %x dueMax order violated at %d < parent %d", g.l4, j, parent)
-				}
-			}
-		}
-		for j, e := range g.futurePtrs {
-			if e.ptr.Scope.L4 != g.l4 {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d] has wrong L4 %x", g.l4, j, e.ptr.Scope.L4)
-			}
-			if e.futureIdx != j {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d].futureIdx = %d", g.l4, j, e.futureIdx)
-			}
-			if e.dueIdx != -1 || e.dueMinIdx != -1 || e.dueMaxIdx != -1 || e.dueWeight != 0 {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d] has due state (%d,%d,%d,%d)",
-					g.l4, j, e.dueIdx, e.dueMinIdx, e.dueMaxIdx, e.dueWeight)
-			}
-			if e.scopeMaxHeapIdx < 0 || e.scopeMaxHeapIdx >= len(g.ptrsMax) || g.ptrsMax[e.scopeMaxHeapIdx] != e {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d] scopeMaxHeapIdx = %d mismatch", g.l4, j, e.scopeMaxHeapIdx)
-			}
-			if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
-				return fmt.Errorf("readyHub: selectable future entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
-			}
-			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d] not in ready map", g.l4, j)
-			}
-			if g.hasCutoff && e.minAtMS <= g.lastCutoffMS {
-				return fmt.Errorf("readyHub: group %x futurePtrs[%d] minAtMS (%d) <= group lastCutoffMS (%d)", g.l4, j, e.minAtMS, g.lastCutoffMS)
-			}
-			if j > 0 {
-				parent := (j - 1) / 2
-				if g.futurePtrs.Less(j, parent) {
-					return fmt.Errorf("readyHub: group %x futurePtrs order violated at %d < parent %d", g.l4, j, parent)
-				}
-			}
-		}
-		for j, e := range g.ptrsMax {
-			if e.scopeMaxHeapIdx != j {
-				return fmt.Errorf("readyHub: group %x ptrsMax[%d].scopeMaxHeapIdx = %d", g.l4, j, e.scopeMaxHeapIdx)
-			}
-			if (e.dueIdx >= 0) == (e.futureIdx >= 0) {
-				return fmt.Errorf("readyHub: group %x ptrsMax[%d] partition violation (dueIdx=%d, futureIdx=%d)", g.l4, j, e.dueIdx, e.futureIdx)
-			}
-			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
-				return fmt.Errorf("readyHub: group %x ptrsMax[%d] not in ready map", g.l4, j)
-			}
-			if j > 0 {
-				parent := (j - 1) / 2
-				if g.ptrsMax.Less(j, parent) {
-					return fmt.Errorf("readyHub: group %x ptrsMax order violated at %d < parent %d", g.l4, j, parent)
-				}
-			}
 		}
 		return nil
 	}
@@ -2155,9 +1752,7 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 	switch level {
 	case queue.ScopeLevelL4:
 		if g := h.groups[scopeID]; g != nil {
-			if len(g.duePtrs) > 0 {
-				h.refreshGroupDueWeightsLocked(g)
-			}
+			h.refreshGroupWeightsLocked(g)
 			if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
 				h.groupTree.updateWeight(g.treeKey(), w)
 				g.treeWeight = w
@@ -2165,8 +1760,11 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 		}
 	case queue.ScopeLevelPointer:
 		if g := h.groups[ptr.Scope.L4]; g != nil {
-			if e, ok := h.ready[ptr]; ok && e.dueIdx >= 0 {
-				g.updateDueEntryWeight(e, h.entryWeightLocked(e))
+			if e, ok := h.ready[ptr]; ok && e.selectable && g.ptrs != nil {
+				if newW := h.entryWeightLocked(e); newW != e.treeWeight {
+					e.treeWeight = newW
+					g.ptrs.updateWeight(e.treeKey(), uint64(newW))
+				}
 			}
 			if g.earliestEntry().ptr == ptr {
 				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
@@ -2178,9 +1776,7 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 	case queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3:
 		for _, g := range h.groups {
 			if g.mixedAncestors || pointerMatchesScope(g.earliestEntry().ptr, level, scopeID) {
-				if len(g.duePtrs) > 0 {
-					h.refreshGroupDueWeightsLocked(g)
-				}
+				h.refreshGroupWeightsLocked(g)
 				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
 					h.groupTree.updateWeight(g.treeKey(), w)
 					g.treeWeight = w
@@ -2541,12 +2137,13 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 func (h *ReadyHub) evictPausedScopeLocked(level uint8, scopeID [16]byte) int {
 	var victims []*readyEntry
 	if level == queue.ScopeLevelL4 {
-		if g := h.groups[scopeID]; g != nil && len(g.ptrsMax) > 0 {
-			for _, e := range g.ptrsMax {
+		if g := h.groups[scopeID]; g != nil && g.len() > 0 {
+			g.forEachEntry(func(e *readyEntry) bool {
 				if !queue.IsFinalizePointer(e.ptr) {
 					victims = append(victims, e)
 				}
-			}
+				return true
+			})
 		}
 		if sd := h.scopeDeferredMax[scopeID]; sd != nil && len(*sd) > 0 {
 			for _, e := range *sd {
@@ -2888,37 +2485,16 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 		winG = h.groupTree.findByWeight(h.rng.Uint64N(dueW))
 	}
 
-	if winG.len() == 1 {
-		e := winG.earliestEntry()
+	if winG.solo != nil {
+		e := winG.solo
 		h.removeFromRotationQueueLocked(e)
 		return e.ptr, h.entryWeightLocked(e), 0, e.ver, true
 	}
 
-	// Lazily sync only the winning L4 scope's due/future L5 partition, then
-	// sample all due L5s in O(1) (uniform) or O(log K) (heterogeneous BIT).
-	h.syncGroupDueLocked(winG, cutoffMS)
-
-	var chosen *readyEntry
-	var chosenWeight uint16
-	dueN := len(winG.duePtrs)
-	if dueN == 1 {
-		chosen = winG.duePtrs[0]
-		if winG.dueBit == nil {
-			chosenWeight = winG.uniformWeight
-		} else {
-			chosenWeight = chosen.dueWeight
-		}
-	} else if winG.dueBit == nil {
-		chosen = winG.duePtrs[h.rng.IntN(dueN)]
-		chosenWeight = winG.uniformWeight
-	} else {
-		target := h.rng.Uint64N(winG.dueTotalWeight)
-		chosen = winG.findDuePtrByWeight(target)
-		chosenWeight = chosen.dueWeight
-	}
-
+	dueW := winG.ptrs.prefixWeight(cutoffMS)
+	chosen := winG.ptrs.findByWeight(h.rng.Uint64N(dueW))
 	h.removeFromRotationQueueLocked(chosen)
-	return chosen.ptr, chosenWeight, 0, chosen.ver, true
+	return chosen.ptr, chosen.treeWeight, 0, chosen.ver, true
 }
 
 // HasDueWork reports whether ReadyHub currently has at least one selectable

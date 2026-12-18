@@ -1249,19 +1249,20 @@ func TestReadyHub_IntraL4NoScopeCapStarvation(t *testing.T) {
 		}
 	}
 
-	// Uniform-priority L4 must stay on the zero-alloc O(1) slice path (dueBit == nil).
+	// Verify all numBuckets entries live in g.ptrs with exact total weight.
 	hub.mu.Lock()
-	if g.dueBit != nil {
+	if g.solo != nil || g.ptrs == nil {
 		hub.mu.Unlock()
-		t.Fatal("uniform-priority L4 unexpectedly materialized dueBit")
+		t.Fatal("multi-bucket L4 must use inner B+Tree (ptrs != nil, solo == nil)")
 	}
-	if g.uniformWeight != 100 {
+	if g.ptrs.len() != numBuckets {
+		gotLen := g.ptrs.len()
 		hub.mu.Unlock()
-		t.Fatalf("uniformWeight = %d, want 100", g.uniformWeight)
+		t.Fatalf("g.ptrs.len() = %d, want %d", gotLen, numBuckets)
 	}
-	if len(g.duePtrs) != numBuckets {
+	if gotW := g.ptrs.prefixWeight(nowMS); gotW != uint64(numBuckets)*100 {
 		hub.mu.Unlock()
-		t.Fatalf("len(duePtrs) = %d, want %d", len(g.duePtrs), numBuckets)
+		t.Fatalf("g.ptrs.prefixWeight(nowMS) = %d, want %d", gotW, uint64(numBuckets)*100)
 	}
 	hub.mu.Unlock()
 
@@ -1334,17 +1335,17 @@ func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
 	l4 := ptrs[0].Scope.L4
 	hub.mu.Lock()
 	g := hub.groups[l4]
-	if g.dueBit != nil || g.uniformWeight != queue.DefaultScopePriority {
+	if g.ptrs == nil || g.ptrs.totalWeight() != uint64(numBuckets)*uint64(queue.DefaultScopePriority) {
 		hub.mu.Unlock()
-		t.Fatalf("expected uniform mode before overrides: dueBit=%v uniformWeight=%d", g.dueBit != nil, g.uniformWeight)
+		t.Fatalf("expected initial inner B+Tree totalWeight=%d", uint64(numBuckets)*uint64(queue.DefaultScopePriority))
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants uniform: %v", err)
 	}
 
-	// Edge case: pointer override numerically equal to current uniform weight,
-	// followed by an L4 priority change must detect divergence and materialize dueBit.
+	// Edge case: pointer override numerically equal to current default weight,
+	// followed by an L4 priority change must diverge cleanly (ptr[0]=100, others=200).
 	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
 		Level: queue.ScopeLevelPointer, Pointer: ptrs[0], Priority: queue.DefaultScopePriority, Version: 1, Explicit: true,
 	}); err != nil {
@@ -1356,9 +1357,10 @@ func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
 		t.Fatalf("SetScopePriority L4=200: %v", err)
 	}
 	hub.mu.Lock()
-	if g.dueBit == nil {
+	wantDiverged := uint64(queue.DefaultScopePriority) + uint64(numBuckets-1)*200
+	if gotW := g.ptrs.totalWeight(); gotW != wantDiverged {
 		hub.mu.Unlock()
-		t.Fatal("expected dueBit materialized after L4 change diverged from pointer override")
+		t.Fatalf("after equal-value pointer + L4=200: totalWeight=%d, want %d", gotW, wantDiverged)
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
@@ -1387,25 +1389,26 @@ func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
 		t.Fatalf("VerifyInvariants after 10 pointer overrides: %v", err)
 	}
 
-	// Exhaustively verify binary-lifting boundaries across all due entries in g.
+	// Exhaustively verify weighted lookup boundaries across all due entries in g.
 	hub.mu.Lock()
 	var acc uint64
-	for _, e := range g.duePtrs {
+	g.ptrs.forEach(func(e *readyEntry) bool {
 		lo := acc
-		hi := acc + uint64(e.dueWeight) - 1
-		if got := g.findDuePtrByWeight(lo); got != e {
+		hi := acc + uint64(e.treeWeight) - 1
+		if got := g.ptrs.findByWeight(lo); got != e {
 			hub.mu.Unlock()
-			t.Fatalf("findDuePtrByWeight(%d) returned bucket %d, want %d", lo, got.ptr.BucketID, e.ptr.BucketID)
+			t.Fatalf("findByWeight(%d) returned bucket %d, want %d", lo, got.ptr.BucketID, e.ptr.BucketID)
 		}
-		if got := g.findDuePtrByWeight(hi); got != e {
+		if got := g.ptrs.findByWeight(hi); got != e {
 			hub.mu.Unlock()
-			t.Fatalf("findDuePtrByWeight(%d) returned bucket %d, want %d", hi, got.ptr.BucketID, e.ptr.BucketID)
+			t.Fatalf("findByWeight(%d) returned bucket %d, want %d", hi, got.ptr.BucketID, e.ptr.BucketID)
 		}
-		acc += uint64(e.dueWeight)
-	}
-	if acc != 18_000 || g.dueTotalWeight != 18_000 {
+		acc += uint64(e.treeWeight)
+		return true
+	})
+	if acc != 18_000 || g.ptrs.totalWeight() != 18_000 {
 		hub.mu.Unlock()
-		t.Fatalf("dueTotalWeight = %d (sum=%d), want 18000", g.dueTotalWeight, acc)
+		t.Fatalf("g.ptrs.totalWeight = %d (sum=%d), want 18000", g.ptrs.totalWeight(), acc)
 	}
 	hub.mu.Unlock()
 
@@ -1481,9 +1484,9 @@ func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
 		t.Fatalf("SetScopePriority L4=250: %v", err)
 	}
 	hub.mu.Lock()
-	if g.dueBit != nil || g.uniformWeight != 250 {
+	if gotW := g.ptrs.totalWeight(); gotW != uint64(numBuckets)*250 {
 		hub.mu.Unlock()
-		t.Fatalf("expected collapse to uniform mode after clearing overrides: dueBit=%v uniformWeight=%d", g.dueBit != nil, g.uniformWeight)
+		t.Fatalf("after clearing overrides & L4=250: totalWeight=%d, want %d", gotW, uint64(numBuckets)*250)
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
@@ -1532,7 +1535,18 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 		t.Fatalf("VerifyInvariants initial: %v", err)
 	}
 
-	// 1. Cutoff baseMS+100 promotes exactly 10 entries (+10..+100); +110..+300 remain future.
+	countDue := func(g *l4ReadyGroup, cutoffMS int64) int {
+		n := 0
+		g.forEachEntry(func(e *readyEntry) bool {
+			if e.minAtMS <= cutoffMS {
+				n++
+			}
+			return true
+		})
+		return n
+	}
+
+	// 1. Cutoff baseMS+100 selects only from the 10 due entries (+10..+100); +110..+300 remain future.
 	for range 200 {
 		ptr, _, _, _, ok := hub.SelectNext(baseMS+100, 0)
 		if !ok {
@@ -1544,9 +1558,9 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 	}
 	hub.mu.Lock()
 	g := hub.groups[l4]
-	if len(g.duePtrs) != 10 || len(g.futurePtrs) != 20 || g.dueBit == nil {
+	if dueN := countDue(g, baseMS+100); dueN != 10 || g.len() != 30 {
 		hub.mu.Unlock()
-		t.Fatalf("at +100: due=%d future=%d dueBit=%v, want 10/20/non-nil", len(g.duePtrs), len(g.futurePtrs), g.dueBit != nil)
+		t.Fatalf("at +100: due=%d total=%d, want 10/30", dueN, g.len())
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
@@ -1561,37 +1575,36 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 		}
 	}
 	hub.mu.Lock()
-	if len(g.duePtrs) != 20 || len(g.futurePtrs) != 10 {
+	if dueN := countDue(g, baseMS+200); dueN != 20 || g.len() != 30 {
 		hub.mu.Unlock()
-		t.Fatalf("at +200: due=%d future=%d, want 20/10", len(g.duePtrs), len(g.futurePtrs))
+		t.Fatalf("at +200: due=%d total=%d, want 20/30", dueN, g.len())
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants at +200: %v", err)
 	}
 
-	// 3. Shrink cutoff back to +50 -> demotes +60..+200 back to futurePtrs via dueMax.
+	// 3. Shrink cutoff back to +50 -> only buckets 1..5 are eligible.
 	for range 200 {
 		ptr, _, _, _, ok := hub.SelectNext(baseMS+50, 0)
 		if !ok {
 			t.Fatal("SelectNext(baseMS+50) returned ok=false")
 		}
 		if ptr.BucketID > 5 {
-			t.Fatalf("selected demoted bucket %d after cutoff shrank to +50", ptr.BucketID)
+			t.Fatalf("selected future bucket %d after cutoff shrank to +50", ptr.BucketID)
 		}
 	}
 	hub.mu.Lock()
-	if len(g.duePtrs) != 5 || len(g.futurePtrs) != 25 {
+	if dueN := countDue(g, baseMS+50); dueN != 5 || g.len() != 30 {
 		hub.mu.Unlock()
-		t.Fatalf("at +50: due=%d future=%d, want 5/25", len(g.duePtrs), len(g.futurePtrs))
+		t.Fatalf("at +50: due=%d total=%d, want 5/30", dueN, g.len())
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants at +50: %v", err)
 	}
 
-	// 4. Shrink cutoff below all entries (+0): group demotes to futureHeap;
-	// then advance to +30: group re-promotes and syncGroupDueLocked demotes +40,+50.
+	// 4. Shrink cutoff below all entries (+0), then advance to +30 -> only buckets 1..3 due.
 	_, _, wakeMS, _, ok := hub.SelectNext(baseMS, 0)
 	if ok || wakeMS != baseMS+10 {
 		t.Fatalf("SelectNext(baseMS) = (ok=%v, wake=%d), want (false, %d)", ok, wakeMS, baseMS+10)
@@ -1606,16 +1619,16 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 		}
 	}
 	hub.mu.Lock()
-	if len(g.duePtrs) != 3 || len(g.futurePtrs) != 27 {
+	if dueN := countDue(g, baseMS+30); dueN != 3 || g.len() != 30 {
 		hub.mu.Unlock()
-		t.Fatalf("at +30: due=%d future=%d, want 3/27", len(g.duePtrs), len(g.futurePtrs))
+		t.Fatalf("at +30: due=%d total=%d, want 3/30", dueN, g.len())
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants at +30: %v", err)
 	}
 
-	// 5. Remove all 3 due entries -> dueBit must be cleared to nil (memory reclaimed).
+	// 5. Remove all 3 due entries -> prefixWeight at +30 must drop to 0 cleanly.
 	for b := uint64(1); b <= 3; b++ {
 		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: testReadyHubPtrID(42, b)})
 		if err := hub.VerifyInvariants(); err != nil {
@@ -1623,10 +1636,9 @@ func TestReadyHub_IntraL4FuturePromotionDemotionAndEviction(t *testing.T) {
 		}
 	}
 	hub.mu.Lock()
-	if len(g.duePtrs) != 0 || g.dueBit != nil || g.dueTotalWeight != 0 || g.uniformWeight != 0 {
+	if pw := g.ptrs.prefixWeight(baseMS + 30); pw != 0 || g.len() != 27 {
 		hub.mu.Unlock()
-		t.Fatalf("expected cleared due state after draining duePtrs: len=%d bit=%v total=%d uniform=%d",
-			len(g.duePtrs), g.dueBit != nil, g.dueTotalWeight, g.uniformWeight)
+		t.Fatalf("after draining buckets 1..3: prefixWeight(+30)=%d len=%d, want 0/27", pw, g.len())
 	}
 	hub.mu.Unlock()
 
@@ -1887,5 +1899,123 @@ func TestReadyHub_EmptyStateMemoryReclamationAndRepeatedBursts(t *testing.T) {
 	gotPtr, gotPrio, _, _, ok := hub.SelectNext(dueAt, 0)
 	if !ok || gotPtr != keep1 || gotPrio != 200 {
 		t.Fatalf("SelectNext after SyncReady reset = (%+v, %d, ok=%v), want keep1/200", gotPtr, gotPrio, ok)
+	}
+}
+
+func TestReadyHub_SoloToTreeTransitionsAndPrefixCache(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	p1 := testReadyHubPtrID(99, 1)
+	p2 := testReadyHubPtrID(99, 2)
+	p3 := testReadyHubPtrID(99, 3)
+	l4 := p1.Scope.L4
+
+	// 1 entry -> solo mode (ptrs == nil).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS, Count: 1, Priority: 100})
+	hub.mu.Lock()
+	g := hub.groups[l4]
+	if g.solo == nil || g.ptrs != nil {
+		hub.mu.Unlock()
+		t.Fatalf("1 entry: want solo != nil && ptrs == nil, got solo=%v ptrs=%v", g.solo != nil, g.ptrs != nil)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants 1 entry: %v", err)
+	}
+
+	// 1 -> 2: upgrades to inner B+Tree; add a 3rd future entry so cutoff=nowMS exercises prefixWeight cache.
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, Priority: 300})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p3, MinAtMS: nowMS + 500, Count: 1, Priority: 200})
+	hub.mu.Lock()
+	if g.solo != nil || g.ptrs == nil || g.ptrs.prefixWeight(nowMS) != 400 {
+		hub.mu.Unlock()
+		t.Fatalf("3 entries: want ptrs with prefixWeight(nowMS)=400")
+	}
+	hub.mu.Unlock()
+
+	// Prime weighted selection at cutoff=nowMS (populates inner prefixWeight cache).
+	for range 8 {
+		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok || ptr == p3 {
+			t.Fatalf("SelectNext(nowMS) selected future p3 or failed: ptr=%+v ok=%v", ptr, ok)
+		}
+	}
+
+	// Drain 3 -> 2 -> 1: must demote cleanly back to solo (ptrs == nil).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: p2})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: p3})
+	hub.mu.Lock()
+	if g.solo == nil || g.solo.ptr != p1 || g.ptrs != nil {
+		hub.mu.Unlock()
+		t.Fatalf("after 3->1 demotion: want solo=p1 && ptrs==nil, got solo=%v ptrs=%v", g.solo, g.ptrs != nil)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after 3->1: %v", err)
+	}
+
+	// Re-upgrade 1 -> 2 with fresh weights and verify exact prefixWeight & VerifyInvariants.
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, Priority: 500})
+	hub.mu.Lock()
+	if g.solo != nil || g.ptrs == nil || g.ptrs.prefixWeight(nowMS) != 600 {
+		hub.mu.Unlock()
+		t.Fatalf("after re-upgrade 1->2: want ptrs with prefixWeight(nowMS)=600")
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after re-upgrade 1->2: %v", err)
+	}
+}
+
+func BenchmarkReadyHubSelectNextBurst(b *testing.B) {
+	for _, numScopes := range []int{1_000, 10_000, 50_000, 100_000} {
+		b.Run(fmt.Sprintf("G=%d", numScopes), func(b *testing.B) {
+			baseTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			clk := sim.NewSimClock(baseTime)
+			hub := NewReadyHub(clk, 0, 4)
+			defer hub.Close()
+
+			nowMS := clk.NowMS()
+			dueAt := nowMS + 10_000
+			rng := rand.New(rand.NewPCG(0x20261218, uint64(numScopes)))
+			for i := range numScopes {
+				var l1, l2, l4 [16]byte
+				l1[0] = 1
+				l2[0] = 2
+				binary.BigEndian.PutUint64(l4[:8], rng.Uint64())
+				binary.BigEndian.PutUint64(l4[8:], rng.Uint64())
+				hub.OnReadyEvent(queue.ReadyEvent{
+					Kind:     queue.ReadyEventReady,
+					Pointer:  queue.PointerKey{Scope: queue.ScopePath{L1: l1, L2: l2, L4: l4}, BucketID: 1},
+					MinAtMS:  dueAt,
+					Count:    1,
+					Priority: uint16(50 + (i % 200)),
+				})
+			}
+			// Add 1 far-future sentinel so prefixWeight walks the tree on every cutoff jump.
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  testReadyHubPtrID(0xFFFFFFFF, 1),
+				MinAtMS:  dueAt + 1_000_000,
+				Count:    1,
+				Priority: 100,
+			})
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				// Alternate across the burst boundary (dueAt-1 <-> dueAt) so every
+				// due call exercises a fresh burst cutoff transition.
+				hub.SelectNext(dueAt-1, 0)
+				_, _, _, _, ok := hub.SelectNext(dueAt+int64(i%2), 0)
+				if !ok {
+					b.Fatal("SelectNext returned ok=false")
+				}
+			}
+		})
 	}
 }

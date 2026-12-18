@@ -484,14 +484,16 @@ func hubInspectDueSnapshot(h *ReadyHub, cutoffMS int64) (map[[16]byte]uint64, ma
 	dueEntries := make(map[[16]byte]map[queue.PointerKey]uint16)
 	h.groupTree.forEachDue(cutoffMS, func(g *l4ReadyGroup, w uint64) bool {
 		dueGroups[g.l4] = w
-		h.syncGroupDueLocked(g, cutoffMS)
-		em := make(map[queue.PointerKey]uint16, len(g.duePtrs))
-		for _, e := range g.duePtrs {
-			pw := e.dueWeight
-			if g.dueBit == nil {
-				pw = g.uniformWeight
+		em := make(map[queue.PointerKey]uint16)
+		if g.solo != nil {
+			if g.solo.minAtMS <= cutoffMS {
+				em[g.solo.ptr] = h.entryWeightLocked(g.solo)
 			}
-			em[e.ptr] = pw
+		} else if g.ptrs != nil {
+			g.ptrs.forEachDue(cutoffMS, func(e *readyEntry, pw uint64) bool {
+				em[e.ptr] = uint16(pw)
+				return true
+			})
 		}
 		dueEntries[g.l4] = em
 		return true
