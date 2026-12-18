@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -396,8 +397,10 @@ func TestInterruptedColdRefillPreservesPoppedItemsOnPowerLoss(t *testing.T) {
 		env.crashAndReopen(ctx)
 		tbl = env.sh.Table()
 
-		if st := tbl.Stats(); st.BacklogSize != 4 || st.HotItemCount != 1 || st.ColdItemCount != 3 || st.InProgCount != 0 {
-			t.Fatalf("expected BacklogSize=4 (1 hot + 2 live cold + 1 lazy-canceled cold) InProgCount=0 after crash, got %+v", st)
+		// the refill pops j1 and skips the canceled j1b in one coldGateMu lock
+		// before the injected error, so no canceled item stays in cold.
+		if st := tbl.Stats(); st.BacklogSize != 3 || st.HotItemCount != 1 || st.ColdItemCount != 2 || st.InProgCount != 0 {
+			t.Fatalf("expected BacklogSize=3 (1 hot + 2 live cold) InProgCount=0 after crash, got %+v", st)
 		}
 		clm, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 5, ClientID: "w2"})
 		if err != nil {
@@ -931,5 +934,379 @@ func TestRefillNormPoppedMaxAtMSNoTOCTOUOutOfOrder(t *testing.T) {
 		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken}); err != nil {
 			t.Fatalf("AckLease %s: %v", want.id, err)
 		}
+	}
+}
+
+// popRecordColdWrapper records the lane and the items of every PopFIFO call
+// while record is true.  when gate is set, gates gets the gate value of each
+// call, so calls with the same value ran in the same coldGateMu lock.
+type popRecordColdWrapper struct {
+	coldqueue.ColdQueueStore
+	record atomic.Bool
+	calls  []string
+	gate   func() uint64
+	gates  []uint64
+}
+
+func (w *popRecordColdWrapper) PopFIFO(
+	ctx context.Context,
+	vshard coldqueue.VShardID,
+	ptr coldqueue.PointerHash,
+	lane coldqueue.LaneID,
+	maxItems int,
+	maxBytes int64,
+	isCanceled coldqueue.ItemTombstoneCheck,
+	dst *[]coldqueue.ColdItem,
+) (coldqueue.PopStats, error) {
+	first := len(*dst)
+	st, err := w.ColdQueueStore.PopFIFO(ctx, vshard, ptr, lane, maxItems, maxBytes, isCanceled, dst)
+	if w.record.Load() {
+		name := "normal"
+		if lane == coldqueue.LanePriority {
+			name = "priority"
+		}
+		call := fmt.Sprintf("%s:skipped=%d", name, st.ItemsSkipped)
+		for _, ci := range (*dst)[first:] {
+			call += " " + string(ci.ItemID)
+		}
+		w.calls = append(w.calls, call)
+		if w.gate != nil {
+			w.gates = append(w.gates, w.gate())
+		}
+	}
+	return st, err
+}
+
+func TestDualLaneRefillPopsUnderOneColdGateLock(t *testing.T) {
+	ctx := context.Background()
+	env := openRealEnv(t, 2801, nil, func(o *ShardOptions) {
+		o.MaxKHot = 1
+		o.MinKHot = 1
+		o.AutoPersist = true
+	})
+	tbl := env.sh.Table()
+	wrap := &popRecordColdWrapper{ColdQueueStore: env.cold}
+	tbl.cold = wrap
+
+	ptr := makePtr(1, 0, 2801)
+	now := env.clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	// hot-5 stays hot.  the norm items spill in order to LaneNormal.  the prio
+	// items are earlier than the LaneNormal tail, so they spill to LanePriority.
+	for _, spec := range []struct {
+		id string
+		at int64
+	}{
+		{"hot-5", now + 5},
+		{"norm-20-cancel", now + 20},
+		{"norm-40", now + 40},
+		{"norm-60", now + 60},
+		{"norm-80", now + 80},
+		{"prio-30", now + 30},
+		{"prio-50", now + 50},
+		{"prio-55", now + 55},
+		{"prio-70", now + 70},
+	} {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(spec.id),
+			GroupID: gid,
+			AtMS:    spec.at,
+			Payload: []byte(spec.id),
+		}); err != nil {
+			t.Fatalf("Enqueue %s: %v", spec.id, err)
+		}
+	}
+	tbl.DrainAsyncSpills()
+
+	// claim and ack hot-5 so the head window is empty.  hot-5 is before both
+	// cold lanes, so this claim does not refill.
+	env.clk.Advance(time.Second)
+	c0, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w0"})
+	if err != nil || len(c0.Items) != 1 || string(c0.Items[0].ItemID) != "hot-5" {
+		t.Fatalf("Claim hot-5: items=%+v err=%v", c0.Items, err)
+	}
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: c0.Items[0].ItemIDHash,
+		LeaseToken: c0.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("Ack hot-5: %v", err)
+	}
+	if err := tbl.CancelItem(ctx, queue.CancelItemReq{
+		Pointer:    ptr,
+		ItemIDHash: queue.HashItemID([]byte("norm-20-cancel")),
+		GroupID:    gid,
+	}); err != nil {
+		t.Fatalf("CancelItem norm-20-cancel: %v", err)
+	}
+
+	ptrHash := ptr.PointerHash()
+	wm0 := env.cold.ColdWatermarkMS(env.shOpts.VShard, ptrHash, coldqueue.LanePriority)
+	wm1 := env.cold.ColdWatermarkMS(env.shOpts.VShard, ptrHash, coldqueue.LaneNormal)
+	if wm0 != now+30 || wm1 != now+20 || tbl.Stats().HotItemCount != 0 {
+		t.Fatalf("expected wm0=%d wm1=%d hot=0, got wm0=%d wm1=%d stats=%+v",
+			now+30, now+20, wm0, wm1, tbl.Stats())
+	}
+
+	// a refill for 6 items stops at the item budget while both lanes still
+	// contain items.
+	gateBefore := tbl.ColdGateStats().Phases[ColdGateWaitRefill].Count
+	wrap.record.Store(true)
+	if err := tbl.refillPointerFromCold(ctx, ptr, 6, 6); err != nil {
+		t.Fatalf("refillPointerFromCold: %v", err)
+	}
+	wrap.record.Store(false)
+	if n := tbl.ColdGateStats().Phases[ColdGateWaitRefill].Count - gateBefore; n != 1 {
+		t.Fatalf("expected the refill to lock coldGateMu once, got %d", n)
+	}
+
+	// each call pops 1 item from the lane with the earlier watermark.  the
+	// first call skips the canceled LaneNormal head and pops norm-40, which
+	// raises the LaneNormal watermark to 60 for the next calls.
+	wantCalls := []string{
+		"normal:skipped=1 norm-40",
+		"priority:skipped=0 prio-30",
+		"priority:skipped=0 prio-50",
+		"priority:skipped=0 prio-55",
+		"normal:skipped=0 norm-60",
+		"priority:skipped=0 prio-70",
+	}
+	if fmt.Sprint(wrap.calls) != fmt.Sprint(wantCalls) {
+		t.Fatalf("PopFIFO calls:\n got %q\nwant %q", wrap.calls, wantCalls)
+	}
+
+	st := tbl.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	hwLen, coldFloor, normPoppedMax := ps.hw.Len(), ps.hw.coldFloorMS, ps.normPoppedMaxAtMS
+	st.mu.Unlock()
+	if hwLen != 6 || coldFloor != now+80 || normPoppedMax != now+60 {
+		t.Fatalf("expected hw=6 coldFloorMS=%d normPoppedMaxAtMS=%d, got hw=%d coldFloorMS=%d normPoppedMaxAtMS=%d",
+			now+80, now+60, hwLen, coldFloor, normPoppedMax)
+	}
+
+	var got []string
+	for {
+		clm, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w1"})
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if len(clm.Items) == 0 {
+			break
+		}
+		got = append(got, string(clm.Items[0].ItemID))
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: clm.Items[0].ItemIDHash,
+			LeaseToken: clm.Items[0].LeaseToken,
+		}); err != nil {
+			t.Fatalf("Ack %s: %v", clm.Items[0].ItemID, err)
+		}
+	}
+	want := []string{"prio-30", "norm-40", "prio-50", "prio-55", "norm-60", "prio-70", "norm-80"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("claim order: got %v want %v", got, want)
+	}
+}
+
+func TestDualLaneRefillCapsPopCallsPerColdGateLock(t *testing.T) {
+	ctx := context.Background()
+	env := openRealEnv(t, 2802, nil, func(o *ShardOptions) {
+		o.MaxKHot = 1
+		o.MinKHot = 1
+		o.AutoPersist = true
+	})
+	tbl := env.sh.Table()
+	wrap := &popRecordColdWrapper{
+		ColdQueueStore: env.cold,
+		gate: func() uint64 {
+			return tbl.ColdGateStats().Phases[ColdGateWaitRefill].Count
+		},
+	}
+	tbl.cold = wrap
+
+	ptr := makePtr(1, 0, 2802)
+	now := env.clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	type laneItem struct {
+		id       string
+		at       int64
+		canceled bool
+	}
+	// LaneNormal gets norm items at 10, 20, ... and 2 of every 3 are
+	// canceled.  LanePriority gets prio items at 15, 25, ... which are
+	// earlier than the LaneNormal tail.
+	const nNorm = 3 * maxDualLanePopCalls
+	const nPrio = 2 * maxDualLanePopCalls
+	var norm, prio []laneItem
+	for i := 1; i <= nNorm; i++ {
+		norm = append(norm, laneItem{
+			id:       fmt.Sprintf("norm-%04d", i*10),
+			at:       now + int64(i*10),
+			canceled: i%3 != 0,
+		})
+	}
+	for i := 1; i <= nPrio; i++ {
+		prio = append(prio, laneItem{
+			id: fmt.Sprintf("prio-%04d", i*10+5),
+			at: now + int64(i*10+5),
+		})
+	}
+	enq := func(id string, at int64) {
+		t.Helper()
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(id),
+			GroupID: gid,
+			AtMS:    at,
+			Payload: []byte(id),
+		}); err != nil {
+			t.Fatalf("Enqueue %s: %v", id, err)
+		}
+	}
+	enq("hot-1", now+1)
+	for _, it := range norm {
+		enq(it.id, it.at)
+	}
+	for _, it := range prio {
+		enq(it.id, it.at)
+	}
+	tbl.DrainAsyncSpills()
+
+	env.clk.Advance(time.Hour)
+	c0, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w0"})
+	if err != nil || len(c0.Items) != 1 || string(c0.Items[0].ItemID) != "hot-1" {
+		t.Fatalf("Claim hot-1: items=%+v err=%v", c0.Items, err)
+	}
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: c0.Items[0].ItemIDHash,
+		LeaseToken: c0.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("Ack hot-1: %v", err)
+	}
+	canceled := 0
+	for _, it := range norm {
+		if !it.canceled {
+			continue
+		}
+		canceled++
+		if err := tbl.CancelItem(ctx, queue.CancelItemReq{
+			Pointer:    ptr,
+			ItemIDHash: queue.HashItemID([]byte(it.id)),
+			GroupID:    gid,
+		}); err != nil {
+			t.Fatalf("CancelItem %s: %v", it.id, err)
+		}
+	}
+	if canceled <= maxDualLanePopCalls {
+		t.Fatalf("expected more than %d canceled LaneNormal items, got %d", maxDualLanePopCalls, canceled)
+	}
+	ptrHash := ptr.PointerHash()
+	wm0 := env.cold.ColdWatermarkMS(env.shOpts.VShard, ptrHash, coldqueue.LanePriority)
+	wm1 := env.cold.ColdWatermarkMS(env.shOpts.VShard, ptrHash, coldqueue.LaneNormal)
+	if wm0 != prio[0].at || wm1 != norm[0].at {
+		t.Fatalf("expected wm0=%d wm1=%d, got wm0=%d wm1=%d", prio[0].at, norm[0].at, wm0, wm1)
+	}
+
+	// model the one-item-at-a-time lane rule.  a lane watermark includes
+	// canceled items that are not yet popped.  a LaneNormal call skips the
+	// canceled head items and pops the next live item.
+	var wantCalls []string
+	ni, pi := 0, 0
+	normPoppedMax := emptyColdTailMaxMS
+	for ni < len(norm) && pi < len(prio) {
+		effWM1 := max(norm[ni].at, normPoppedMax)
+		if prio[pi].at <= effWM1 {
+			wantCalls = append(wantCalls, "priority:skipped=0 "+prio[pi].id)
+			pi++
+			continue
+		}
+		skipped := 0
+		for ni < len(norm) && norm[ni].canceled {
+			skipped++
+			ni++
+		}
+		call := fmt.Sprintf("normal:skipped=%d", skipped)
+		if ni < len(norm) {
+			call += " " + norm[ni].id
+			normPoppedMax = max(normPoppedMax, norm[ni].at)
+			ni++
+		}
+		wantCalls = append(wantCalls, call)
+	}
+	var tailPop []string
+	live := 0
+	for _, it := range norm {
+		if !it.canceled {
+			live++
+		}
+	}
+	live += len(prio)
+
+	wrap.record.Store(true)
+	if err := tbl.refillPointerFromCold(ctx, ptr, live, live); err != nil {
+		t.Fatalf("refillPointerFromCold: %v", err)
+	}
+	wrap.record.Store(false)
+
+	// the calls after the model ends pop the lane that is left as one batch.
+	if len(wrap.calls) < len(wantCalls) {
+		t.Fatalf("expected at least %d PopFIFO calls, got %d: %q", len(wantCalls), len(wrap.calls), wrap.calls)
+	}
+	for i := range wantCalls {
+		if wrap.calls[i] != wantCalls[i] {
+			t.Fatalf("PopFIFO call %d: got %q want %q", i, wrap.calls[i], wantCalls[i])
+		}
+	}
+	tailPop = wrap.calls[len(wantCalls):]
+	perLock := map[uint64]int{}
+	for i := range wantCalls {
+		perLock[wrap.gates[i]]++
+	}
+	sawFullLock := false
+	for gate, n := range perLock {
+		if n > maxDualLanePopCalls {
+			t.Fatalf("coldGateMu lock %d ran %d dual-lane PopFIFO calls, want at most %d", gate, n, maxDualLanePopCalls)
+		}
+		if n == maxDualLanePopCalls {
+			sawFullLock = true
+		}
+	}
+	if !sawFullLock || len(perLock) < 2 {
+		t.Fatalf("expected the cap to split the dual-lane calls over more than 1 lock, got %v", perLock)
+	}
+
+	var want []string
+	for _, it := range norm {
+		if !it.canceled {
+			want = append(want, it.id)
+		}
+	}
+	for _, it := range prio {
+		want = append(want, it.id)
+	}
+	sort.Slice(want, func(i, j int) bool {
+		return want[i][5:] < want[j][5:]
+	})
+	var got []string
+	for {
+		clm, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w1"})
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if len(clm.Items) == 0 {
+			break
+		}
+		got = append(got, string(clm.Items[0].ItemID))
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: clm.Items[0].ItemIDHash,
+			LeaseToken: clm.Items[0].LeaseToken,
+		}); err != nil {
+			t.Fatalf("Ack %s: %v", clm.Items[0].ItemID, err)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("claim order:\n got %v\nwant %v\ntail pops %q", got, want, tailPop)
 	}
 }

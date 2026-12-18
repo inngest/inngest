@@ -880,6 +880,11 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 	return t.refillPointerFromColdOpts(ctx, ptr, kHot, minNeed, false)
 }
 
+// maxDualLanePopCalls limits the PopFIFO calls in one coldGateMu lock when a
+// refill pops from both cold lanes.  without it, a long run of canceled items
+// keeps coldGateMu locked, and checkpoints and other refills wait for the run.
+const maxDualLanePopCalls = 64
+
 func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.PointerKey, kHot, minNeed int, strictOrder bool) error {
 	if t.cold == nil {
 		return nil
@@ -1433,34 +1438,74 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 				return nil
 			}
 
-			effWM1 := wm1
-			if effWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effWM1 {
-				effWM1 = normPoppedMax
-			}
-
-			// Pick strictly ONE lane per iteration so already-popped items from
-			// Lane 0 are always registered and inserted before attempting Lane 1.
-			// When BOTH lanes are non-empty, pop 1 item per iteration and re-check
-			// wm0 vs effWM1 after each pop so skipping a canceled head item in
-			// LaneNormal never jumps past an earlier item in LanePriority.
-			var lane coldqueue.LaneID
+			// roundNormPoppedMax is the highest AtMS popped from LaneNormal in
+			// this round.  it stays emptyColdTailMaxMS when this round pops
+			// nothing from LaneNormal.
+			roundNormPoppedMax := emptyColdTailMaxMS
 			batchSize = rem
 			if wm0 != coldqueue.EmptyWatermarkMS && wm1 != coldqueue.EmptyWatermarkMS {
 				batchSize = 1
-				if wm0 <= effWM1 {
-					lane = coldqueue.LanePriority
-				} else {
-					lane = coldqueue.LaneNormal
-				}
-			} else if wm0 != coldqueue.EmptyWatermarkMS {
-				lane = coldqueue.LanePriority
-			} else {
-				lane = coldqueue.LaneNormal
-			}
+				// while both lanes are non-empty, pop 1 item per PopFIFO call and
+				// compare wm0 with effWM1 again before each call.  if a canceled
+				// head item in LaneNormal is skipped, the next call can still take
+				// an earlier item from LanePriority.  all calls run in one
+				// coldGateMu lock, so a long checkpoint delays the refill once and
+				// not once for each item.
+				var popBytes int64
+				for calls := 1; ; calls++ {
+					effWM1 := wm1
+					if effWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effWM1 {
+						effWM1 = normPoppedMax
+					}
+					lane := coldqueue.LaneNormal
+					if wm0 <= effWM1 {
+						lane = coldqueue.LanePriority
+					}
 
-			stats, popErr = t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, batchSize, remBytes, tombCheck, &roundPopped)
-			if popErr != nil {
-				t.recordColdFatalErr(popErr)
+					first := len(roundPopped)
+					callStats, callErr := t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, 1, remBytes-popBytes, tombCheck, &roundPopped)
+					stats.ItemsPopped += callStats.ItemsPopped
+					stats.ItemsSkipped += callStats.ItemsSkipped
+					stats.SkippedKeys = append(stats.SkippedKeys, callStats.SkippedKeys...)
+					for i := first; i < len(roundPopped); i++ {
+						ci := &roundPopped[i]
+						popBytes += int64(coldqueue.ItemRecordOverhead + len(ci.ItemID) + len(ci.ConstraintKeys) + len(ci.Payload))
+						if lane == coldqueue.LaneNormal {
+							roundNormPoppedMax = max(roundNormPoppedMax, ci.AtMS)
+						}
+					}
+					normPoppedMax = max(normPoppedMax, roundNormPoppedMax)
+					if callErr != nil {
+						popErr = callErr
+						t.recordColdFatalErr(popErr)
+						break
+					}
+					if (callStats.ItemsPopped == 0 && callStats.ItemsSkipped == 0) || stats.ItemsPopped >= rem || popBytes >= remBytes ||
+						calls >= maxDualLanePopCalls {
+						break
+					}
+					// when one lane is empty, the next round pops the other lane
+					// with the single-lane batch below.
+					wm0 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+					wm1 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+					if wm0 == coldqueue.EmptyWatermarkMS || wm1 == coldqueue.EmptyWatermarkMS {
+						break
+					}
+				}
+			} else {
+				lane := coldqueue.LaneNormal
+				if wm0 != coldqueue.EmptyWatermarkMS {
+					lane = coldqueue.LanePriority
+				}
+				stats, popErr = t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, batchSize, remBytes, tombCheck, &roundPopped)
+				if popErr != nil {
+					t.recordColdFatalErr(popErr)
+				}
+				if lane == coldqueue.LaneNormal {
+					for i := range roundPopped {
+						roundNormPoppedMax = max(roundNormPoppedMax, roundPopped[i].AtMS)
+					}
+				}
 			}
 			if popErr != nil && len(roundPopped) == 0 && stats.ItemsSkipped == 0 && len(stats.SkippedKeys) == 0 {
 				t.coldGateMu.Unlock()
@@ -1533,11 +1578,9 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 						updatedNormPoppedMax = emptyColdTailMaxMS
 						psCur.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 						psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
-					} else if lane == coldqueue.LaneNormal && len(roundPopped) > 0 {
-						for i := range roundPopped {
-							if roundPopped[i].AtMS > updatedNormPoppedMax {
-								updatedNormPoppedMax = roundPopped[i].AtMS
-							}
+					} else if roundNormPoppedMax != emptyColdTailMaxMS {
+						if roundNormPoppedMax > updatedNormPoppedMax {
+							updatedNormPoppedMax = roundNormPoppedMax
 						}
 						if updatedNormPoppedMax > psCur.normPoppedMaxAtMS {
 							psCur.normPoppedMaxAtMS = updatedNormPoppedMax
