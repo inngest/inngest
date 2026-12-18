@@ -106,10 +106,10 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		const GiB = int64(1 << 30)
 
 		// Combined KV + Queue exact boundary:
-		// 4 KV * 2 * 20 MiB (160 MiB) + 8 Queue * 2 * 4 MiB (64 MiB) + 256 MiB = 480 MiB.
-		require.NoError(t, ValidateSharedPebbleCacheBudget(480*MiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
+		// 4 KV * 3 * 20 MiB (240 MiB) + 8 Queue * 2 * 4 MiB (64 MiB) + 256 MiB = 560 MiB.
+		require.NoError(t, ValidateSharedPebbleCacheBudget(560*MiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
 		require.NoError(t, ValidateSharedPebbleCacheBudget(1*GiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
-		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(480*MiB-1, 256*MiB, 4, 20*MiB, 8, 4*MiB), statestore.ErrInvalidArg)
+		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(560*MiB-1, 256*MiB, 4, 20*MiB, 8, 4*MiB), statestore.ErrInvalidArg)
 
 		// Queue-only and zero-replica edge cases.
 		require.NoError(t, ValidateSharedPebbleCacheBudget(320*MiB, 256*MiB, 0, 0, 8, 4*MiB))
@@ -141,14 +141,14 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(math.MaxInt64, math.MaxInt64-100, 0, 0, 1, 1*MiB), statestore.ErrInvalidArg)
 
 		// ValidateKVCacheBudget delegates to ValidateSharedPebbleCacheBudget.
-		require.NoError(t, ValidateKVCacheBudget(896*MiB, 20*MiB, 16, 256*MiB))
-		require.ErrorIs(t, ValidateKVCacheBudget(896*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
+		require.NoError(t, ValidateKVCacheBudget(1216*MiB, 20*MiB, 16, 256*MiB))
+		require.ErrorIs(t, ValidateKVCacheBudget(1216*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
 	})
 
 	t.Run("shared pebble cache between KV and Queue shards on one Node", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
-		// Budget = 24 MiB: fits 1 KV (2*4 MiB = 8 MiB) + 1 Queue (2*4 MiB = 8 MiB) + 8 MiB min block cache = 24 MiB.
-		// Adding a 3rd Pebble replica (either KV or Queue) requires 32 MiB > 24 MiB and must fail.
+		// Budget = 28 MiB: fits 1 KV (3*4 MiB = 12 MiB) + 1 Queue (2*4 MiB = 8 MiB) + 8 MiB min block cache = 28 MiB.
+		// Adding a 2nd Queue (+8 MiB = 36 MiB) or 2nd KV (+12 MiB = 40 MiB) exceeds 28 MiB and must fail.
 		n, err := NewNode(NodeConfig{
 			NodeID:                      "n-shared",
 			Addr:                        "n-shared:9000",
@@ -157,7 +157,7 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			ShardFSFactory:              makeQueueSimShardFSFactory(8100),
 			KeyTTL:                      time.Hour,
 			ClaimTTL:                    time.Hour,
-			KVCacheBytes:                24 << 20,
+			KVCacheBytes:                28 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
 			KVPebbleFS:                  vfs.NewMem(),
@@ -191,12 +191,12 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		n.kvCacheMu.Unlock()
 		require.Same(t, sharedCache, afterQueueCache, "KV and Queue Pebble shards must share one *pebble.Cache")
 
-		// Mounting a 2nd Queue Pebble shard exceeds combined budget (32 MiB > 24 MiB).
+		// Mounting a 2nd Queue Pebble shard exceeds combined budget (36 MiB > 28 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 3, Kind: ShardKindQueue}})
 		require.ErrorIs(t, mountErrs[3], statestore.ErrInvalidArg)
 		require.Nil(t, n.QueueShard(3))
 
-		// Mounting a 2nd KV Pebble shard also exceeds combined budget (32 MiB > 24 MiB).
+		// Mounting a 2nd KV Pebble shard also exceeds combined budget (40 MiB > 28 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 4, Kind: ShardKindKV}})
 		require.ErrorIs(t, mountErrs[4], statestore.ErrInvalidArg)
 		require.Nil(t, n.KVShard(4))

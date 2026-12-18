@@ -96,7 +96,6 @@ func RequiredSharedPebbleCacheBytes(
 // every mounted KV replica and two memtables (active plus recycled) for every
 // mounted Queue PebbleColdIndex replica while retaining at least
 // minBlockCacheBytes for index, filter, and hot data blocks.
-// least minBlockCacheBytes for index, filter, and hot data blocks.
 func ValidateSharedPebbleCacheBudget(
 	cacheBytes, minBlockCacheBytes int64,
 	kvReplicas int, kvMemTableBytes int64,
@@ -114,16 +113,17 @@ func ValidateSharedPebbleCacheBudget(
 	}
 	if cacheBytes < required {
 		return fmt.Errorf(
-			"cluster: shared pebble kv cache %d bytes < required %d bytes (%d kv replicas * 2 * %d + %d queue replicas * 2 * %d + %d min block cache): %w",
-			cacheBytes, required, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
+			"cluster: shared pebble kv cache %d bytes < required %d bytes (%d kv replicas * %d * %d + %d queue replicas * 2 * %d + %d min block cache): %w",
+			cacheBytes, required, kvReplicas, kvpebble.DefaultMemTableStopWritesThreshold, kvMemTableBytes, queueReplicas, queueMemTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
 		)
 	}
 	return nil
 }
 
 // ValidateKVCacheBudget verifies that a node's shared Pebble cache is large
-// enough to fit two memtables (active plus recycled) per KV replica while
-// retaining at least minBlockCacheBytes for index, filter, and hot data blocks.
+// enough to fit DefaultMemTableStopWritesThreshold (3) memtables per KV replica
+// while retaining at least minBlockCacheBytes for index, filter, and hot data
+// blocks.
 func ValidateKVCacheBudget(cacheBytes, memTableBytes int64, replicasPerNode int, minBlockCacheBytes int64) error {
 	return ValidateSharedPebbleCacheBudget(cacheBytes, minBlockCacheBytes, replicasPerNode, memTableBytes, 0, 0)
 }

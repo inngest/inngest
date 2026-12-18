@@ -1032,15 +1032,15 @@ func TestValidateKVCacheBudget(t *testing.T) {
 	const MiB = int64(1 << 20)
 	const GiB = int64(1 << 30)
 
-	// 16 replicas * 2 * 20 MiB + 256 MiB = 896 MiB <= 1 GiB.
-	require.NoError(t, ValidateKVCacheBudget(1*GiB, 20*MiB, 16, DefaultMinKVBlockCacheBytes))
-	// Exact boundary: 896 MiB == 896 MiB.
-	require.NoError(t, ValidateKVCacheBudget(896*MiB, 20*MiB, 16, 256*MiB))
+	// 16 replicas * 3 * 16 MiB + 256 MiB = 1024 MiB == 1 GiB.
+	require.NoError(t, ValidateKVCacheBudget(1*GiB, 16*MiB, 16, DefaultMinKVBlockCacheBytes))
+	// Exact boundary: 16 * 3 * 20 MiB + 256 MiB = 1216 MiB.
+	require.NoError(t, ValidateKVCacheBudget(1216*MiB, 20*MiB, 16, 256*MiB))
 	// 1 byte below boundary fails.
-	require.ErrorIs(t, ValidateKVCacheBudget(896*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
-	// 16 replicas * 2 * 64 MiB + 256 MiB = 2304 MiB > 1 GiB (starves block cache).
+	require.ErrorIs(t, ValidateKVCacheBudget(1216*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
+	// 16 replicas * 3 * 64 MiB + 256 MiB = 3328 MiB > 1 GiB (starves block cache).
 	require.ErrorIs(t, ValidateKVCacheBudget(1*GiB, 64*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
-	// 16 replicas * 2 * 36 MiB + 256 MiB = 1408 MiB <= 2 GiB.
+	// 16 replicas * 3 * 36 MiB + 256 MiB = 1984 MiB <= 2 GiB.
 	require.NoError(t, ValidateKVCacheBudget(2*GiB, 36*MiB, 16, 256*MiB))
 	// Zero replicas only requires minBlockCacheBytes.
 	require.NoError(t, ValidateKVCacheBudget(256*MiB, 0, 0, 256*MiB))

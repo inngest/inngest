@@ -77,7 +77,10 @@ func TestCheckpoint(t *testing.T) {
 			lower, upper := opts.CompactionConcurrencyRange()
 			require.Equal(t, 1, lower)
 			require.Equal(t, 2, upper)
+			require.Equal(t, 32<<20, DefaultMemTableBytes)
+			require.Equal(t, 3, DefaultMemTableStopWritesThreshold)
 			require.Equal(t, int(e.l0StopWritesThreshold), opts.L0StopWritesThreshold)
+			require.Equal(t, DefaultMemTableStopWritesThreshold, opts.MemTableStopWritesThreshold)
 		}
 	}
 	// Pebble can merge the two SST files before the checkpoint links them.

@@ -395,12 +395,12 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 			BootstrapExpect:   3,
 			KeyTTL:            24 * time.Hour,
 			Admission: AdmissionConfig{
-				NodeMemoryTotalBytes: 64 << 30,
+				NodeMemoryTotalBytes: 96 << 30,
 			},
 		}
 	}
 
-	t.Run("default_256x4_on_64GiB_3_nodes_RF3_passes_and_auto_sizes_pebble_caches", func(t *testing.T) {
+	t.Run("default_256x4_on_96GiB_3_nodes_RF3_passes_and_auto_sizes_pebble_caches", func(t *testing.T) {
 		cfg := base256()
 		require.NoError(t, cfg.Validate())
 
@@ -416,7 +416,7 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 
 		// Default zero Pebble caches auto-size to exact required memtable + block cache floors.
 		def := cfg.withDefaults()
-		wantKVCache := int64(256)*2*int64(cluster.DefaultKVMemTableBytes) +
+		wantKVCache := int64(256)*3*int64(cluster.DefaultKVMemTableBytes) +
 			int64(256)*2*int64(cluster.DefaultQueueColdIndexMemTableBytes) +
 			cluster.DefaultMinKVBlockCacheBytes
 		wantIdemCache := int64(256)*2*cluster.DefaultIdemPebbleMemTableBytes +
@@ -424,6 +424,13 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 		require.Equal(t, wantKVCache, def.Tuning.KVCacheBytes)
 		require.Equal(t, wantIdemCache, def.Tuning.IdemPebbleCacheBytes)
 		require.NoError(t, def.Validate())
+	})
+
+	t.Run("256x4_on_64GiB_passes_with_smaller_kv_memtable", func(t *testing.T) {
+		cfg := base256()
+		cfg.Admission.NodeMemoryTotalBytes = 64 << 30
+		cfg.Tuning.KVMemTableBytes = 16 << 20
+		require.NoError(t, cfg.Validate())
 	})
 
 	t.Run("explicit_too_small_caches_still_rejected", func(t *testing.T) {
@@ -545,11 +552,11 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				require.Equal(t, runIdxBefore, runIdxAfter)
 				require.Equal(t, int64(16<<30), planBefore.NodeRunArenaBudgetBytes)
 
-				// Verify the resolved caches pass mount-time Pebble budget validation for 100+ shards.
+				// Verify the resolved caches pass mount-time Pebble budget validation for dense shard layouts.
 				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
 					def.Tuning.KVCacheBytes,
 					cluster.DefaultMinKVBlockCacheBytes,
-					120,
+					50,
 					int64(cluster.DefaultKVMemTableBytes),
 					0,
 					0,
@@ -557,9 +564,9 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
 					def.Tuning.KVCacheBytes,
 					cluster.DefaultMinKVBlockCacheBytes,
-					100,
+					45,
 					int64(cluster.DefaultKVMemTableBytes),
-					100,
+					45,
 					int64(cluster.DefaultQueueColdIndexMemTableBytes),
 				))
 				require.NoError(t, cluster.ValidateIdemPebbleCacheBudget(
