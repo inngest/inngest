@@ -32,6 +32,16 @@ func TestNormalizeAppURL(t *testing.T) {
 			expectedURL: "http://localhost:3000/api/inngest?fnId=hello&step=step",
 		},
 		{
+			name:        "127.0.0.1 without a port should translate to 'localhost'",
+			inputURL:    "http://127.0.0.1/api/inngest",
+			expectedURL: "http://localhost/api/inngest",
+		},
+		{
+			name:        "0.0.0.0 without a port should translate to 'localhost'",
+			inputURL:    "http://0.0.0.0/api/inngest",
+			expectedURL: "http://localhost/api/inngest",
+		},
+		{
 			name:        "force https",
 			inputURL:    "http://api.example.com/api/inngest",
 			expectedURL: "https://api.example.com/api/inngest",

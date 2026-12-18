@@ -59,6 +59,12 @@ func NormalizeAppURL(u string, forceHTTPS bool) string {
 		}
 	}
 
+	// Without a port, unify localhost variants the same way as above.
+	switch parsed.Host {
+	case "127.0.0.1", "0.0.0.0":
+		parsed.Host = "localhost"
+	}
+
 	return parsed.String()
 }
 
