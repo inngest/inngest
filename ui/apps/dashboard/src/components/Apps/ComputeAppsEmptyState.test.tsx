@@ -104,3 +104,28 @@ it('allows UI review without sending discovery events', () => {
   expect(navigate).toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 });
+
+it.each([
+  ['REQUIRED', '/verify?account_id=acct&source=dashboard'],
+  ['VERIFIED', null],
+] as const)(
+  'links a %s account to verification before the deploy command',
+  (status, href) => {
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    render(
+      <ComputeAppsEmptyState
+        tracking={{ accountID: 'acct', status }}
+        envSlug="production"
+      />,
+    );
+    const verify = screen.queryByRole('link', { name: 'Verify account' });
+    expect(verify?.getAttribute('href') ?? null).toBe(href);
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
+  },
+);

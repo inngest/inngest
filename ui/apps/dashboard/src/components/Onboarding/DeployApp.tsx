@@ -187,6 +187,7 @@ function DeploymentMethods({
             <ComputeSetupInstructions
               track={track}
               guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=app-onboarding-deploy-app#1-create-an-app"
+              tracking={access ?? undefined}
             />
             <p className="text-subtle text-sm">
               Once your app syncs, continue to invoke your function.

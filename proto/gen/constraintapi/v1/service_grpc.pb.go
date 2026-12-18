@@ -22,6 +22,7 @@ const (
 	ConstraintAPI_Check_FullMethodName                   = "/constraintapi.v1.ConstraintAPI/Check"
 	ConstraintAPI_Acquire_FullMethodName                 = "/constraintapi.v1.ConstraintAPI/Acquire"
 	ConstraintAPI_ExtendLease_FullMethodName             = "/constraintapi.v1.ConstraintAPI/ExtendLease"
+	ConstraintAPI_AddLeaseConstraints_FullMethodName     = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraints"
 	ConstraintAPI_Release_FullMethodName                 = "/constraintapi.v1.ConstraintAPI/Release"
 	ConstraintAPI_SetSemaphoreCapacity_FullMethodName    = "/constraintapi.v1.ConstraintAPI/SetSemaphoreCapacity"
 	ConstraintAPI_AdjustSemaphoreCapacity_FullMethodName = "/constraintapi.v1.ConstraintAPI/AdjustSemaphoreCapacity"
@@ -36,6 +37,7 @@ type ConstraintAPIClient interface {
 	Check(ctx context.Context, in *CapacityCheckRequest, opts ...grpc.CallOption) (*CapacityCheckResponse, error)
 	Acquire(ctx context.Context, in *CapacityAcquireRequest, opts ...grpc.CallOption) (*CapacityAcquireResponse, error)
 	ExtendLease(ctx context.Context, in *CapacityExtendLeaseRequest, opts ...grpc.CallOption) (*CapacityExtendLeaseResponse, error)
+	AddLeaseConstraints(ctx context.Context, in *AddLeaseConstraintsRequest, opts ...grpc.CallOption) (*AddLeaseConstraintsResponse, error)
 	Release(ctx context.Context, in *CapacityReleaseRequest, opts ...grpc.CallOption) (*CapacityReleaseResponse, error)
 	// Semaphore management
 	SetSemaphoreCapacity(ctx context.Context, in *SemaphoreSetCapacityRequest, opts ...grpc.CallOption) (*SemaphoreResponse, error)
@@ -76,6 +78,16 @@ func (c *constraintAPIClient) ExtendLease(ctx context.Context, in *CapacityExten
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CapacityExtendLeaseResponse)
 	err := c.cc.Invoke(ctx, ConstraintAPI_ExtendLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *constraintAPIClient) AddLeaseConstraints(ctx context.Context, in *AddLeaseConstraintsRequest, opts ...grpc.CallOption) (*AddLeaseConstraintsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AddLeaseConstraintsResponse)
+	err := c.cc.Invoke(ctx, ConstraintAPI_AddLeaseConstraints_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +151,7 @@ type ConstraintAPIServer interface {
 	Check(context.Context, *CapacityCheckRequest) (*CapacityCheckResponse, error)
 	Acquire(context.Context, *CapacityAcquireRequest) (*CapacityAcquireResponse, error)
 	ExtendLease(context.Context, *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, error)
+	AddLeaseConstraints(context.Context, *AddLeaseConstraintsRequest) (*AddLeaseConstraintsResponse, error)
 	Release(context.Context, *CapacityReleaseRequest) (*CapacityReleaseResponse, error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *SemaphoreSetCapacityRequest) (*SemaphoreResponse, error)
@@ -163,6 +176,9 @@ func (UnimplementedConstraintAPIServer) Acquire(context.Context, *CapacityAcquir
 }
 func (UnimplementedConstraintAPIServer) ExtendLease(context.Context, *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ExtendLease not implemented")
+}
+func (UnimplementedConstraintAPIServer) AddLeaseConstraints(context.Context, *AddLeaseConstraintsRequest) (*AddLeaseConstraintsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AddLeaseConstraints not implemented")
 }
 func (UnimplementedConstraintAPIServer) Release(context.Context, *CapacityReleaseRequest) (*CapacityReleaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Release not implemented")
@@ -250,6 +266,24 @@ func _ConstraintAPI_ExtendLease_Handler(srv interface{}, ctx context.Context, de
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ConstraintAPIServer).ExtendLease(ctx, req.(*CapacityExtendLeaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConstraintAPI_AddLeaseConstraints_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AddLeaseConstraintsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConstraintAPIServer).AddLeaseConstraints(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConstraintAPI_AddLeaseConstraints_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConstraintAPIServer).AddLeaseConstraints(ctx, req.(*AddLeaseConstraintsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -362,6 +396,10 @@ var ConstraintAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ExtendLease",
 			Handler:    _ConstraintAPI_ExtendLease_Handler,
+		},
+		{
+			MethodName: "AddLeaseConstraints",
+			Handler:    _ConstraintAPI_AddLeaseConstraints_Handler,
 		},
 		{
 			MethodName: "Release",

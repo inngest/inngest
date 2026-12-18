@@ -447,9 +447,11 @@ func TestUpdateWebhookTool(t *testing.T) {
 	}{
 		{"name only", `{"name":"Renamed"}`, map[string]any{"name": "Renamed"}},
 		{"transform only", `{"transform":"return evt;"}`, map[string]any{"transform": "return evt;"}},
-		{"both fields", `{"name":"Renamed","transform":"return evt;"}`, map[string]any{"name": "Renamed", "transform": "return evt;"}},
+		{"response only", `{"response":"function respond() { return {status: 200, body: 'ok'}; }"}`, map[string]any{"response": "function respond() { return {status: 200, body: 'ok'}; }"}},
+		{"all fields", `{"name":"Renamed","transform":"return evt;","response":"function respond() { return {status: 200, body: 'ok'}; }"}`, map[string]any{"name": "Renamed", "transform": "return evt;", "response": "function respond() { return {status: 200, body: 'ok'}; }"}},
 		{"empty name", `{"name":""}`, map[string]any{"name": ""}},
 		{"empty transform", `{"transform":""}`, map[string]any{"transform": ""}},
+		{"empty response", `{"response":""}`, map[string]any{"response": ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.fields["id"] = "11111111-1111-1111-1111-111111111111"

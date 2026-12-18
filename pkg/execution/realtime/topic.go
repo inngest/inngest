@@ -16,6 +16,10 @@ import (
 	"github.com/redis/rueidis"
 )
 
+// maxUnconfirmedSubscribeRetries bounds resending SUBSCRIBE when a stale
+// `unsubscribe` push ends Receive before the subscription is confirmed.
+const maxUnconfirmedSubscribeRetries = 3
+
 // readyErr is published by closing ready; every initial subscriber observes
 // the same result. done includes Redis cleanup, not just Receive returning.
 type topicWorker struct {
@@ -102,10 +106,20 @@ func (b *broadcaster) runTopic(t Topic, worker, previous *topicWorker) {
 		return
 	}
 	attempted = true
-	err := b.receiveTopic(worker.ctx, t, func() {
+	onReady := func() {
 		worker.initialized.Store(true)
 		worker.signalReady(nil)
-	})
+	}
+	err := b.receiveTopic(worker.ctx, t, onReady)
+	// A predecessor's UNSUBSCRIBE may time out before Redis answers it. Its
+	// late `unsubscribe` push then closes our listener for the same channel,
+	// and Receive returns nil before our SUBSCRIBE is confirmed. Redis has
+	// already applied our SUBSCRIBE after that UNSUBSCRIBE, so resending it
+	// confirms.
+	for attempt := 0; attempt < maxUnconfirmedSubscribeRetries &&
+		err == nil && !worker.initialized.Load() && worker.ctx.Err() == nil; attempt++ {
+		err = b.receiveTopic(worker.ctx, t, onReady)
+	}
 	if !worker.initialized.Load() {
 		if err == nil {
 			err = fmt.Errorf("Redis subscription ended before confirmation")

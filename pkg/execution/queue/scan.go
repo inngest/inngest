@@ -209,29 +209,37 @@ func (q *queueProcessor) scan(ctx context.Context, dispatch DispatchFunc) error 
 }
 
 func (q *queueProcessor) ScanAccountPartitions(ctx context.Context, accountID uuid.UUID, peekLimit int64, peekUntil time.Time, metricShardName string, reportPeekedPartitions *int64, dispatch DispatchFunc) error {
+	timing := &scanTiming{start: time.Now()}
+	ctx = context.WithValue(ctx, scanTimingKey{}, timing)
 	partitions, err := q.Shard().PeekAccountPartitions(ctx, accountID, peekLimit, peekUntil, q.isSequential())
 	if err != nil {
 		return fmt.Errorf("could not peek account partitions: %w", err)
 	}
 
-	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
+	peekDuration := time.Since(timing.start)
+	defer timing.log(ctx, q.Shard().Name(), "account", len(partitions), peekDuration)
+	return q.processScannedPartitions(ctx, partitions, peekUntil, timing, reportPeekedPartitions, dispatch)
 }
 
 // ScanGlobalPartitions scans the partiton of partitions across all fns.
 func (q *queueProcessor) ScanGlobalPartitions(ctx context.Context, peekLimit int64, peekUntil time.Time, metricShardName string, reportPeekedPartitions *int64, dispatch DispatchFunc) error {
+	timing := &scanTiming{start: time.Now()}
+	ctx = context.WithValue(ctx, scanTimingKey{}, timing)
 	partitions, err := q.Shard().PartitionPeek(ctx, q.isSequential(), peekUntil, peekLimit)
 	if err != nil {
 		return fmt.Errorf("could not peek global partitions: %w", err)
 	}
 
-	return q.processScannedPartitions(ctx, partitions, peekUntil, metricShardName, reportPeekedPartitions, dispatch)
+	peekDuration := time.Since(timing.start)
+	defer timing.log(ctx, q.Shard().Name(), "global", len(partitions), peekDuration)
+	return q.processScannedPartitions(ctx, partitions, peekUntil, timing, reportPeekedPartitions, dispatch)
 }
 
 func (q *queueProcessor) processScannedPartitions(
 	ctx context.Context,
 	partitions []*QueuePartition,
 	peekUntil time.Time,
-	metricShardName string,
+	timing *scanTiming,
 	reportPeekedPartitions *int64,
 	dispatch DispatchFunc,
 ) error {
@@ -264,7 +272,12 @@ func (q *queueProcessor) processScannedPartitions(
 				metrics.IncrQueueScanNoCapacityCounter(ctx, metrics.CounterOpt{PkgName: pkgName, Tags: map[string]any{"queue_shard": shard.Name()}})
 				return nil
 			}
-			err := q.ProcessPartition(ctx, &p, 0, false, dispatch)
+			part := &partitionTiming{}
+			partCtx := context.WithValue(ctx, partitionTimingKey{}, part)
+			start := time.Now()
+			err := q.ProcessPartition(partCtx, &p, 0, false, dispatch)
+			part.total = time.Since(start)
+			timing.record(part)
 
 			metrics.IncrQueuePartitionProcessedCounter(ctx, metrics.CounterOpt{
 				PkgName: pkgName,

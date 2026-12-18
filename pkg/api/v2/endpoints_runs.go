@@ -478,7 +478,14 @@ func parseRunsPageOpts(cursor string, requestedLimit int32, defaultLimit, maxLim
 
 func validRunsCursor(cursor string) bool {
 	pageCursor := cqrs.TracePageCursor{}
-	return pageCursor.Decode(cursor) == nil && pageCursor.ID != "" && len(pageCursor.Cursors) > 0
+	if err := pageCursor.Decode(cursor); err != nil {
+		return false
+	}
+	if pageCursor.ID == "" || len(pageCursor.Cursors) == 0 {
+		return false
+	}
+	_, err := ulid.ParseStrict(pageCursor.ID)
+	return err == nil
 }
 
 func runsPage(runs []*RunListItem, limit int, hasMore bool) *apiv2.Page {

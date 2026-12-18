@@ -21,6 +21,7 @@ import { useExecutionLimit } from '@/components/ExecutionLimit/useExecutionLimit
 import { ClientFeatureFlag } from '@/components/FeatureFlags/ClientFeatureFlag';
 import { BillingPaymentStatusBanner } from '@/components/PaymentStatusBanner/BillingPaymentStatusBanner';
 import { CreditsOverview } from '@/components/Billing/Credits/CreditsOverview';
+import { PreSwitchBanner } from '@/components/Billing/Credits/MigrationBanner';
 import { BillingModel } from '@/gql/graphql';
 import {
   billingDetails as getBillingDetails,
@@ -249,6 +250,11 @@ function AllowanceOverview({
   return (
     <>
       <BillingPaymentStatusBanner canManageBilling={canManageBilling} />
+      <PreSwitchBanner
+        className="mb-4"
+        change={currentSubscription?.upcomingPlanChange}
+        executionLimit={executions?.limit ?? null}
+      />
       <div className="grid grid-cols-3 gap-4">
         <Card className="col-span-2">
           {!overageAllowed && !isHobbyFreePlan(currentPlan) && (

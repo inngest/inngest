@@ -3,6 +3,7 @@ import {
   ActionButton,
   ErrorMessage,
   Heading,
+  NonUSNote,
   Panel,
   useAction,
 } from './shared';
@@ -22,8 +23,9 @@ export function CardScreen({
     <Panel>
       <VerificationSteps phone={state.phone} card={state.card} />
       <Heading step={2} title="Verify a card">
-        Use a US credit or debit card for verification. It becomes your default
-        payment method but can be changed later.
+        Use a US credit or debit card for verification. Verifying doesn’t charge
+        it, and the free plan doesn’t charge it either. On a paid plan it
+        becomes the card we bill. You can change it anytime in Billing.
       </Heading>
       <form
         className="flex flex-col gap-5"
@@ -70,6 +72,7 @@ export function CardScreen({
           </span>
         )}
       </form>
+      <NonUSNote />
     </Panel>
   );
 }

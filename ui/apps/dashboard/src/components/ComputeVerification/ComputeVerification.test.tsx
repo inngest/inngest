@@ -114,6 +114,17 @@ describe('supplied verification state', () => {
       ).not.toBeNull();
     },
   );
+  it.each(['happy', 'saved'] as const)(
+    'offers people outside the US a way to ask for access in the %s scenario',
+    (id) => {
+      setup(scenarioState(id));
+      expect(
+        screen
+          .getByRole('link', { name: 'Email us to request access' })
+          .getAttribute('href'),
+      ).toMatch(/^mailto:hello@inngest\.com\?/);
+    },
+  );
   it('shows the admin-required explanation without a status breakdown or active forms', () => {
     setup(scenarioState('admin'));
     expect(screen.getByRole('heading').textContent).toBe(
