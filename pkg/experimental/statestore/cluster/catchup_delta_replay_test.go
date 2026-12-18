@@ -50,7 +50,7 @@ func newDeltaReplayPrimary(t *testing.T, segments int) (*Replica, *sim.SimFS, *s
 }
 
 func TestCatchupDeltaScanBudget(t *testing.T) {
-	r, fs, _, req := newDeltaReplayPrimary(t, maxCatchupDeltaSegments+1)
+	r, fs, _, req := newDeltaReplayPrimary(t, minCatchupDeltaSegments+1)
 	before := fs.Stats().BytesRead
 	resp := r.HandleCatchupStart(context.Background(), req)
 	require.True(t, resp.OK, resp.ErrMsg)
@@ -65,9 +65,69 @@ func TestCatchupDeltaScanBudget(t *testing.T) {
 	resp = r.HandleCatchupStart(context.Background(), req)
 	require.True(t, resp.OK, resp.ErrMsg)
 	require.True(t, resp.DeltaMode)
-	require.Len(t, resp.DeltaRecords, maxCatchupDeltaSegments-1)
+	require.Len(t, resp.DeltaRecords, minCatchupDeltaSegments-1)
 	require.Greater(t, fs.Stats().BytesRead, before)
 	require.Equal(t, 1, r.ActiveCatchupSessions())
+}
+
+func TestCatchupDeltaScanBudgetWithDiskSpace(t *testing.T) {
+	r, fs, _, req := newDeltaReplayPrimary(t, maxCatchupDeltaSegments+1)
+	coord := r.cfg.WALCoord
+	fs.SetCapacityLimit(200 << 30)
+	before := fs.Stats().BytesRead
+	resp := r.HandleCatchupStart(t.Context(), req)
+	require.True(t, resp.OK, resp.ErrMsg)
+	require.False(t, resp.DeltaMode)
+	require.Equal(t, before, fs.Stats().BytesRead)
+
+	req.SessionID++
+	req.LocalLSN++
+	req.LocalPrefixHash = wal.NextPrefixHash(req.LocalPrefixHash, 1, req.LocalLSN, wal.RecKVOp, nil)
+	resp = r.HandleCatchupStart(t.Context(), req)
+	require.True(t, resp.OK, resp.ErrMsg)
+	require.True(t, resp.DeltaMode)
+	require.Len(t, resp.DeltaRecords, maxCatchupDeltaSegments-1)
+	require.Greater(t, fs.Stats().BytesRead, before)
+	vol, _ := coord.DiskSpaceByVolume()
+	require.False(t, vol.Known)
+
+	// the cached WAL sample takes precedence over the direct probe.
+	// even with 150 GiB free, this volume has crossed the reject threshold.
+	require.True(t, coord.UpdateDiskSpace(150<<30, 2000<<30))
+	req.SessionID++
+	before = fs.Stats().BytesRead
+	resp = r.HandleCatchupStart(t.Context(), req)
+	require.True(t, resp.OK, resp.ErrMsg)
+	require.False(t, resp.DeltaMode)
+	require.Equal(t, before, fs.Stats().BytesRead)
+}
+
+func TestCatchupDeltaReplayLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		segmentBytes int64
+		freeBytes    uint64
+		want         wal.ReplayLimits
+	}{
+		{"unknown", 16 << 20, 0, wal.ReplayLimits{MaxSegments: 32, MaxBytes: 2 << 30}},
+		{"low", 64 << 20, 10 << 30, wal.ReplayLimits{MaxSegments: 32, MaxBytes: 2 << 30}},
+		{"default", 64 << 20, 40 << 30, wal.ReplayLimits{MaxSegments: 64, MaxBytes: 4 << 30}},
+		{"small", 32 << 20, 40 << 30, wal.ReplayLimits{MaxSegments: 128, MaxBytes: 4 << 30}},
+		{"tiny", 1024, 200 << 30, wal.ReplayLimits{MaxSegments: 192, MaxBytes: 12 << 30}},
+		{"large", 256 << 20, 40 << 30, wal.ReplayLimits{MaxSegments: 32, MaxBytes: 4 << 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := sim.NewSimFS(sim.NewRand(32))
+			w, err := wal.Open(fs, wal.WithSegmentBytes(tc.segmentBytes))
+			require.NoError(t, err)
+			coord := wal.NewNodeWALCoordinator(w, sim.NewSimClock(time.Unix(1, 0)))
+			t.Cleanup(func() { require.NoError(t, coord.Close()) })
+			if tc.freeBytes > 0 {
+				coord.UpdateDiskSpace(tc.freeBytes, 2*tc.freeBytes)
+			}
+			require.Equal(t, tc.want, catchupDeltaReplayLimits(coord))
+		})
+	}
 }
 
 func TestCatchupDeltaReplayCanceled(t *testing.T) {
@@ -186,7 +246,7 @@ func TestCatchupCanceledSnapshotScanWakesReclaim(t *testing.T) {
 }
 
 func TestCatchupCanceledDuringSnapshotPin(t *testing.T) {
-	r, _, _, req := newDeltaReplayPrimary(t, maxCatchupDeltaSegments+1)
+	r, _, _, req := newDeltaReplayPrimary(t, minCatchupDeltaSegments+1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := r.store.(*mockBoundShardStore)

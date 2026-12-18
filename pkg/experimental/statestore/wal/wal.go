@@ -364,30 +364,32 @@ func isTruncatedByRules(rules []shardTruncateRule, segID uint64, batchOff int64,
 	return false
 }
 
-func applyTruncateSpan(spans map[uint32]*ShardSpan, off int64, rec *Record) {
-	if sp, exists := spans[rec.ShardID]; !exists {
-		spans[rec.ShardID] = &ShardSpan{
-			ShardID:        rec.ShardID,
-			FirstOff:       uint32(off),
-			LastOff:        uint32(off),
-			MinLSN:         rec.LSN,
-			MaxLSN:         rec.LSN,
-			RecordCount:    1,
-			LastTerm:       rec.Term,
-			LastPrefixHash: rec.PrefixHash,
+// updateShardSpan keeps the last batch offset and size together so replay
+// charges the full batch after a truncate.  a reset starts a new span so
+// earlier LSNs cannot block reclaim.
+func updateShardSpan(spans map[uint32]*ShardSpan, off int64, batchBytes uint32, rec *Record) {
+	sp := spans[rec.ShardID]
+	if sp == nil || rec.Type == RecShardReset {
+		sp = &ShardSpan{
+			ShardID:  rec.ShardID,
+			FirstOff: uint32(off),
+			MinLSN:   rec.LSN,
+			MaxLSN:   rec.LSN,
 		}
+		spans[rec.ShardID] = sp
 	} else {
-		sp.LastOff = uint32(off)
-		if sp.MaxLSN > rec.LSN {
-			sp.MaxLSN = rec.LSN
+		sp.MinLSN = min(sp.MinLSN, rec.LSN)
+		if rec.Type == RecShardTruncate {
+			sp.MaxLSN = min(sp.MaxLSN, rec.LSN)
+		} else {
+			sp.MaxLSN = max(sp.MaxLSN, rec.LSN)
 		}
-		if sp.MinLSN > rec.LSN {
-			sp.MinLSN = rec.LSN
-		}
-		sp.RecordCount++
-		sp.LastTerm = rec.Term
-		sp.LastPrefixHash = rec.PrefixHash
 	}
+	sp.LastOff = uint32(off)
+	sp.LastBatchBytes = batchBytes
+	sp.RecordCount++
+	sp.LastTerm = rec.Term
+	sp.LastPrefixHash = rec.PrefixHash
 }
 
 func resetTargetCkpt(newLSN uint64) uint64 {
@@ -975,47 +977,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			}
 			segRecCount++
 
-			switch rec.Type {
-			case RecShardReset:
-				// Reset the shard's span in this segment so pre-reset LSNs
-				// never inflate MaxLSN or pin reclamation.
-				shardSpans[rec.ShardID] = &ShardSpan{
-					ShardID:        rec.ShardID,
-					FirstOff:       uint32(off),
-					LastOff:        uint32(off),
-					MinLSN:         rec.LSN,
-					MaxLSN:         rec.LSN,
-					RecordCount:    1,
-					LastTerm:       rec.Term,
-					LastPrefixHash: rec.PrefixHash,
-				}
-			case RecShardTruncate:
-				applyTruncateSpan(shardSpans, off, rec)
-			default:
-				if sp, exists := shardSpans[rec.ShardID]; !exists {
-					shardSpans[rec.ShardID] = &ShardSpan{
-						ShardID:        rec.ShardID,
-						FirstOff:       uint32(off),
-						LastOff:        uint32(off),
-						MinLSN:         rec.LSN,
-						MaxLSN:         rec.LSN,
-						RecordCount:    1,
-						LastTerm:       rec.Term,
-						LastPrefixHash: rec.PrefixHash,
-					}
-				} else {
-					sp.LastOff = uint32(off)
-					if rec.LSN < sp.MinLSN {
-						sp.MinLSN = rec.LSN
-					}
-					if rec.LSN > sp.MaxLSN {
-						sp.MaxLSN = rec.LSN
-					}
-					sp.RecordCount++
-					sp.LastTerm = rec.Term
-					sp.LastPrefixHash = rec.PrefixHash
-				}
-			}
+			updateShardSpan(shardSpans, off, uint32(frameEnd-off), rec)
 			w.durableShards[rec.ShardID] = ShardState{
 				ShardID:    rec.ShardID,
 				LastTerm:   rec.Term,
@@ -1261,16 +1223,6 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 				clampCommitMap(w.committed, rec.ShardID, rec.LSN)
 				clampCommitMap(w.persistedCommitted, rec.ShardID, rec.LSN)
 				clampCommitMap(segCommitted, rec.ShardID, rec.LSN)
-				shardSpans[rec.ShardID] = &ShardSpan{
-					ShardID:        rec.ShardID,
-					FirstOff:       uint32(off),
-					LastOff:        uint32(off),
-					MinLSN:         rec.LSN,
-					MaxLSN:         rec.LSN,
-					RecordCount:    1,
-					LastTerm:       rec.Term,
-					LastPrefixHash: rec.PrefixHash,
-				}
 			case RecShardTruncate:
 				batchHasTruncate = true
 				w.shardTruncates[rec.ShardID] = append(w.shardTruncates[rec.ShardID], shardTruncateRule{
@@ -1282,37 +1234,13 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 				clampCommitMap(w.committed, rec.ShardID, rec.LSN)
 				clampCommitMap(w.persistedCommitted, rec.ShardID, rec.LSN)
 				clampCommitMap(segCommitted, rec.ShardID, rec.LSN)
-				applyTruncateSpan(shardSpans, off, rec)
 			default:
 				prev := w.durableShards[rec.ShardID]
 				if err := checkTerm(prev, rec); err != nil {
 					return nil, nil, nil, fmt.Errorf("%w: %s shard %d lsn %d: %v", ErrCorruptSegment, sf.name, rec.ShardID, rec.LSN, err)
 				}
-				sp, exists := shardSpans[rec.ShardID]
-				if !exists {
-					shardSpans[rec.ShardID] = &ShardSpan{
-						ShardID:        rec.ShardID,
-						FirstOff:       uint32(off),
-						LastOff:        uint32(off),
-						MinLSN:         rec.LSN,
-						MaxLSN:         rec.LSN,
-						RecordCount:    1,
-						LastTerm:       rec.Term,
-						LastPrefixHash: rec.PrefixHash,
-					}
-				} else {
-					sp.LastOff = uint32(off)
-					if rec.LSN < sp.MinLSN {
-						sp.MinLSN = rec.LSN
-					}
-					if rec.LSN > sp.MaxLSN {
-						sp.MaxLSN = rec.LSN
-					}
-					sp.RecordCount++
-					sp.LastTerm = rec.Term
-					sp.LastPrefixHash = rec.PrefixHash
-				}
 			}
+			updateShardSpan(shardSpans, off, uint32(nextOff-off), rec)
 			w.durableShards[rec.ShardID] = ShardState{
 				ShardID:    rec.ShardID,
 				LastTerm:   rec.Term,
@@ -3267,18 +3195,6 @@ func (w *WAL) leadFlushLocked() error {
 			}
 			w.shardResetGen[r.ShardID]++
 			resetClamps = append(resetClamps, resetClamp{shardID: r.ShardID, maxLSN: r.LSN})
-			// Reset the shard's span in this segment so pre-reset LSNs do not
-			// inflate MaxLSN, ShardSealedMaxLSN, or pin reclamation.
-			w.active.shardSpans[r.ShardID] = &ShardSpan{
-				ShardID:        r.ShardID,
-				FirstOff:       uint32(batchOff),
-				LastOff:        uint32(batchOff),
-				MinLSN:         r.LSN,
-				MaxLSN:         r.LSN,
-				RecordCount:    1,
-				LastTerm:       r.Term,
-				LastPrefixHash: r.PrefixHash,
-			}
 		case RecShardTruncate:
 			w.active.hasShardReset = true
 			batchHasTruncate = true
@@ -3290,32 +3206,8 @@ func (w *WAL) leadFlushLocked() error {
 			})
 			w.shardResetGen[r.ShardID]++
 			resetClamps = append(resetClamps, resetClamp{shardID: r.ShardID, maxLSN: r.LSN})
-			applyTruncateSpan(w.active.shardSpans, batchOff, r)
-		default:
-			if sp, exists := w.active.shardSpans[r.ShardID]; !exists {
-				w.active.shardSpans[r.ShardID] = &ShardSpan{
-					ShardID:        r.ShardID,
-					FirstOff:       uint32(batchOff),
-					LastOff:        uint32(batchOff),
-					MinLSN:         r.LSN,
-					MaxLSN:         r.LSN,
-					RecordCount:    1,
-					LastTerm:       r.Term,
-					LastPrefixHash: r.PrefixHash,
-				}
-			} else {
-				sp.LastOff = uint32(batchOff)
-				if r.LSN < sp.MinLSN {
-					sp.MinLSN = r.LSN
-				}
-				if r.LSN > sp.MaxLSN {
-					sp.MaxLSN = r.LSN
-				}
-				sp.RecordCount++
-				sp.LastTerm = r.Term
-				sp.LastPrefixHash = r.PrefixHash
-			}
 		}
+		updateShardSpan(w.active.shardSpans, batchOff, uint32(len(frame)), r)
 		w.durableShards[r.ShardID] = ShardState{
 			ShardID:    r.ShardID,
 			LastTerm:   r.Term,
@@ -3669,8 +3561,8 @@ func (w *WAL) ReplayShardRange(shardID uint32, fromLSN, maxLSN uint64, fn func(R
 }
 
 // ReplayLimits bounds a shard scan before it reads any batch headers.
-// MaxBytes counts from the first batch to the end of the data in each
-// matching segment, including later batches for other shards.  zero disables each limit.
+// MaxBytes counts through the last batch for the shard or through the end
+// of the segment data if the footer is the only index.  zero disables each limit.
 type ReplayLimits struct {
 	MaxSegments int
 	MaxBytes    int64
@@ -3725,15 +3617,17 @@ func (w *WAL) ReplayShardRangeContext(ctx context.Context, shardID uint32, fromL
 			skipBatchOff = resetLoc.batchOff
 			skipUpToIdx = resetLoc.recIdx
 		}
-		// LastOff points to the start of the last batch.  use the end of
-		// the segment data to include that batch without reading its header.
-		dataEnd := seg.endOfBatches()
+		spanEnd := seg.endOfBatches()
+		if span.LastBatchBytes > 0 {
+			spanEnd = min(spanEnd, int64(span.LastOff)+int64(span.LastBatchBytes))
+		}
+		scanBytes := spanEnd - startOff
 		if (limits.MaxSegments > 0 && len(plans) >= limits.MaxSegments) ||
-			(limits.MaxBytes > 0 && dataEnd-startOff > remaining) {
+			(limits.MaxBytes > 0 && scanBytes > remaining) {
 			w.mu.Unlock()
 			return ErrReplayLimit
 		}
-		remaining -= dataEnd - startOff
+		remaining -= scanBytes
 		plans = append(plans, replaySegPlan{
 			seg:          seg,
 			segID:        seg.id,
@@ -3741,7 +3635,7 @@ func (w *WAL) ReplayShardRangeContext(ctx context.Context, shardID uint32, fromL
 			file:         seg.file,
 			startOff:     startOff,
 			endLimit:     int64(span.LastOff),
-			dataEnd:      dataEnd,
+			dataEnd:      spanEnd,
 			skipBatchOff: skipBatchOff,
 			skipUpToIdx:  skipUpToIdx,
 		})
@@ -5208,6 +5102,12 @@ func (w *WAL) FileStore() sys.FileStore {
 		return nil
 	}
 	return w.fs
+}
+
+// SegmentBytes returns the rotation target so catchup can limit how
+// many segment files it pins for a given byte budget.
+func (w *WAL) SegmentBytes() int64 {
+	return w.segmentBytes
 }
 
 // DiskSpace reports available and total disk space from the WAL's backing

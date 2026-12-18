@@ -72,21 +72,74 @@ func TestReplayShardRangeLimitsAndCancellation(t *testing.T) {
 	require.Equal(t, 3, reclaimed)
 }
 
-func TestReplayShardRangeCountsTrailingBatches(t *testing.T) {
-	fs := sim.NewSimFS(sim.NewRand(33))
-	w, err := wal.Open(fs, wal.WithPerShardLSN(true), wal.WithLZ4(false))
-	require.NoError(t, err)
-	defer w.Close()
+func TestReplayShardRangeLastBatchBytes(t *testing.T) {
+	for _, last := range []wal.RecordType{wal.RecKVOp, wal.RecShardReset, wal.RecShardTruncate} {
+		t.Run(last.String(), func(t *testing.T) {
+			fs := sim.NewSimFS(sim.NewRand(33))
+			open := func() *wal.WAL {
+				t.Helper()
+				w, err := wal.Open(fs, wal.WithPerShardLSN(true), wal.WithLZ4(true))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, w.Close()) })
+				return w
+			}
+			w := open()
+			rec := wal.Record{ShardID: 32, Type: wal.RecKVOp, Term: 1, Payload: make([]byte, 4096)}
+			_, err := w.Append(rec)
+			require.NoError(t, err)
+			st, ok := w.ShardState(32)
+			require.True(t, ok)
+			var start int64
+			wantRecords := 1
+			switch last {
+			case wal.RecShardReset:
+				start = w.Stats().DiskBytesWritten
+				require.NoError(t, w.AppendShardReset(32, 2, 1, st.PrefixHash))
+				wantRecords = 0
+			case wal.RecShardTruncate:
+				_, err = w.Append(rec)
+				require.NoError(t, err)
+				require.NoError(t, w.AppendShardTruncate(32, 1, 1, st.PrefixHash))
+			}
+			span := w.Stats().DiskBytesWritten - start
+			rec.ShardID = 1
+			_, err = w.Append(rec)
+			require.NoError(t, err)
+			all := w.Stats().DiskBytesWritten - start
 
-	_, err = w.Append(wal.Record{ShardID: 32, Type: wal.RecKVOp, Term: 1})
-	require.NoError(t, err)
-	limits := wal.ReplayLimits{MaxBytes: 1024}
-	ctx := context.Background()
-	visit := func(wal.Record) error { return nil }
-	require.NoError(t, w.ReplayShardRangeContext(ctx, 32, 1, 1, limits, visit))
-	_, err = w.Append(wal.Record{ShardID: 1, Type: wal.RecKVOp, Term: 1, Payload: make([]byte, 2048)})
-	require.NoError(t, err)
-	before := fs.Stats().BytesRead
-	require.ErrorIs(t, w.ReplayShardRangeContext(ctx, 32, 1, 1, limits, visit), wal.ErrReplayLimit)
-	require.Equal(t, before, fs.Stats().BytesRead)
+			check := func(limit int64) {
+				t.Helper()
+				before := fs.Stats().BytesRead
+				var calls int
+				visit := func(wal.Record) error {
+					calls++
+					return nil
+				}
+				limits := wal.ReplayLimits{MaxBytes: limit - 1}
+				require.ErrorIs(t, w.ReplayShardRangeContext(t.Context(), 32, 1, 0, limits, visit), wal.ErrReplayLimit)
+				require.Equal(t, before, fs.Stats().BytesRead)
+				require.Zero(t, calls)
+				limits.MaxBytes = limit
+				require.NoError(t, w.ReplayShardRangeContext(t.Context(), 32, 1, 0, limits, visit))
+				require.Equal(t, wantRecords, calls)
+				require.Equal(t, span, fs.Stats().BytesRead-before)
+			}
+
+			check(span)
+			require.NoError(t, w.Close())
+			w = open()
+			check(span)
+			require.NoError(t, w.SealActiveSegment())
+			check(span)
+			require.NoError(t, w.Close())
+			w = open()
+			// a reset or truncate forces recovery to read the batch headers
+			// again.  the footer alone cannot exclude trailing batches.
+			if last == wal.RecKVOp {
+				check(all)
+			} else {
+				check(span)
+			}
+		})
+	}
 }

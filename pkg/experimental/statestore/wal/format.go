@@ -95,9 +95,12 @@ var (
 // ShardSpan records the byte range, LSN bounds, and latest shard state for a
 // single virtual shard inside a sealed (or active) WAL segment.
 type ShardSpan struct {
-	ShardID        uint32
-	FirstOff       uint32
-	LastOff        uint32
+	ShardID  uint32
+	FirstOff uint32
+	LastOff  uint32
+	// LastBatchBytes includes the header and encoded payload at LastOff.
+	// the segment footer omits this size, so a span read from it has zero here.
+	LastBatchBytes uint32
 	MinLSN         uint64
 	MaxLSN         uint64
 	RecordCount    uint32

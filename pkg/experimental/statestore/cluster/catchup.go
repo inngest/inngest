@@ -34,8 +34,10 @@ const (
 	maxCatchupDeltaBytes = 36 << 20
 	// a small delta can span many batches from other shards.  reclaim
 	// stops at the first pinned segment until the scan ends.
-	maxCatchupDeltaSegments         = 32
-	maxCatchupDeltaScanBytes        = 2 << 30
+	minCatchupDeltaSegments         = 32
+	maxCatchupDeltaSegments         = 192
+	minCatchupDeltaScanBytes        = 2 << 30
+	maxCatchupDeltaScanBytes        = 12 << 30
 	catchupReplayMaxBatchRecords    = 1024
 	catchupReplayDefaultMaxBytes    = 8 << 20
 	catchupReplayMaxBytesCap        = 16 << 20
@@ -1184,6 +1186,24 @@ func (r *Replica) waitCommittedForCatchup(ctx context.Context, snapLSN uint64) e
 	return nil
 }
 
+func catchupDeltaReplayLimits(coord *wal.NodeWALCoordinator) wal.ReplayLimits {
+	vol, _ := coord.DiskSpaceByVolume()
+	if !vol.Known || vol.TotalBytes == 0 {
+		// before the first disk probe, read the WAL volume without
+		// changing which writes the node accepts.
+		vol.FreeBytes, vol.TotalBytes, vol.Known = coord.WAL().DiskSpace()
+	}
+	if !vol.Known || vol.TotalBytes == 0 || vol.DiskFull {
+		return wal.ReplayLimits{MaxSegments: minCatchupDeltaSegments, MaxBytes: minCatchupDeltaScanBytes}
+	}
+
+	// leave room for new writes while replay pins the oldest segment.
+	// small segments still need a separate limit on the number of pins.
+	bytes := clampInt64(int64(vol.FreeBytes/10), minCatchupDeltaScanBytes, maxCatchupDeltaScanBytes)
+	segments := clampInt64(bytes/coord.WAL().SegmentBytes(), minCatchupDeltaSegments, maxCatchupDeltaSegments)
+	return wal.ReplayLimits{MaxSegments: int(segments), MaxBytes: bytes}
+}
+
 func (r *Replica) tryCollectDeltaRecords(
 	ctx context.Context,
 	localTerm uint64,
@@ -1272,7 +1292,7 @@ func (r *Replica) tryCollectDeltaRecords(
 		lastHash = anchor.PrefixHash
 		replayFrom = localLSN + 1
 	}
-	limits := wal.ReplayLimits{MaxSegments: maxCatchupDeltaSegments, MaxBytes: maxCatchupDeltaScanBytes}
+	limits := catchupDeltaReplayLimits(r.cfg.WALCoord)
 	err := w.ReplayShardRangeContext(ctx, r.shardID, replayFrom, snapLSN, limits, func(rec wal.Record) error {
 		if !anchorMatched {
 			if rec.LSN != localLSN || rec.PrefixHash != localPrefixHash || (localTerm != 0 && rec.Term != localTerm) {
