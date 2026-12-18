@@ -159,6 +159,22 @@ it.each([undefined, 0, 1])(
   },
 );
 
+it('lets the user switch or cancel when their role grants no requested permissions', async () => {
+  permissionGroups = [];
+  renderApproval();
+  await screen.findByText(/doesn’t include any of the permissions/);
+  expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+  expect(
+    screen.getByRole('link', { name: 'Switch organization' }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await screen.findByRole('heading', { name: 'Access denied' });
+  expect(fetchAuthorization).toHaveBeenLastCalledWith(
+    expect.objectContaining({ pathname: '/oauth/authorization/deny' }),
+    expect.objectContaining({ method: 'POST' }),
+  );
+});
+
 it('offers switching when the current organization has disabled CLI login', async () => {
   fetchAuthorization.mockResolvedValueOnce(
     Response.json({ error: 'CLI login disabled' }, { status: 403 }),
