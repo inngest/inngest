@@ -1,6 +1,7 @@
 import { memo, useState } from 'react';
 import { Input } from '@inngest/components/Forms/Input';
 import { Pill } from '@inngest/components/Pill';
+import { Skeleton } from '@inngest/components/Skeleton';
 import {
   Tooltip,
   TooltipContent,
@@ -32,7 +33,36 @@ export function hasOtherAdmin(members: Member[], userId: string) {
   );
 }
 
+const memberRow =
+  'max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:items-center max-md:gap-3 max-md:p-3 md:h-16';
+
+function MemberSkeleton() {
+  return (
+    <tr className={memberRow} aria-hidden="true">
+      <td className="max-md:col-span-2 md:pl-3 md:pr-4">
+        <div className="flex items-center gap-4">
+          <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+          <div className="flex h-9 min-w-0 flex-1 flex-col justify-center gap-2">
+            <Skeleton className="h-3 w-28 max-w-full" />
+            <Skeleton className="h-3 w-44 max-w-full" />
+          </div>
+        </div>
+      </td>
+      <td className="md:px-4">
+        <Skeleton className="h-8 w-full md:max-w-[190px]" />
+      </td>
+      <td className="max-md:col-span-2 max-md:row-start-2 max-md:pl-12 md:px-4">
+        <Skeleton className="h-4 w-24 max-w-full" />
+      </td>
+      <td className="md:px-4">
+        <Skeleton className="ml-auto h-6 w-14" />
+      </td>
+    </tr>
+  );
+}
+
 export const MembersTable = memo(function MembersTable({
+  loading,
   members,
   roles,
   busy,
@@ -40,6 +70,7 @@ export const MembersTable = memo(function MembersTable({
   assign,
   setConfirmation,
 }: {
+  loading: boolean;
   members: Member[];
   roles: Role[];
   busy: boolean;
@@ -73,6 +104,7 @@ export const MembersTable = memo(function MembersTable({
         <Input
           type="search"
           name="memberFilter"
+          disabled={loading}
           aria-label="Find a member"
           placeholder="Search by name or email"
           value={filter}
@@ -81,6 +113,7 @@ export const MembersTable = memo(function MembersTable({
         <RoleSelect
           roles={roleOptions}
           label="Filter by role"
+          disabled={loading}
           placeholder="All roles"
           value={roleId}
           onChange={setRoleFilter}
@@ -89,6 +122,7 @@ export const MembersTable = memo(function MembersTable({
       <div className="bg-canvasSubtle rounded-lg px-0.5 pb-0.5 max-md:pt-0.5">
         <table
           aria-label="Members"
+          aria-busy={loading}
           className="w-full table-fixed text-left text-sm max-md:block"
         >
           <thead className="text-muted max-md:sr-only [&_th]:h-[42px] [&_th]:px-4 [&_th]:font-normal">
@@ -100,6 +134,8 @@ export const MembersTable = memo(function MembersTable({
             </tr>
           </thead>
           <tbody className="bg-canvasBase divide-light divide-y rounded-md outline outline-1 outline-subtle max-md:block">
+            {loading &&
+              Array.from({ length: 3 }, (_, i) => <MemberSkeleton key={i} />)}
             {visibleMembers.map(({ member, index }) => {
               const self = member.clerkUserId === userId;
               const locked =
@@ -132,12 +168,9 @@ export const MembersTable = memo(function MembersTable({
                 />
               );
               return (
-                <tr
-                  key={member.clerkUserId}
-                  className="max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:items-center max-md:gap-3 max-md:p-3 md:h-16"
-                >
+                <tr key={member.clerkUserId} className={memberRow}>
                   <td className="min-w-0 max-md:col-span-2 md:py-2 md:pl-3 md:pr-4">
-                    <div className="flex items-center gap-4">
+                    <div className="flex min-h-9 items-center gap-4">
                       <DirectoryAvatar index={index}>
                         {initials(name || member.email)}
                       </DirectoryAvatar>
@@ -199,7 +232,7 @@ export const MembersTable = memo(function MembersTable({
                 </tr>
               );
             })}
-            {!visibleMembers.length && (
+            {!loading && !visibleMembers.length && (
               <tr>
                 <td colSpan={4} className="text-muted p-6 text-center">
                   {members.length

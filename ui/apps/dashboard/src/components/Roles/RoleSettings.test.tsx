@@ -265,9 +265,13 @@ async function openTab(name: RegExp) {
 }
 
 it('filters members by name, email and assigned role without changing the counts', async () => {
-  const search = await screen.findByRole('searchbox', {
-    name: 'Find a member',
-  });
+  const search = screen.getByRole('searchbox', { name: 'Find a member' });
+  const table = screen.getByRole('table', { name: 'Members' });
+  expect(table.getAttribute('aria-busy')).toBe('true');
+  expect(screen.queryByText('No members yet.')).toBeNull();
+  await screen.findByRole('tab', { name: /Members 5/ });
+  expect(table.getAttribute('aria-busy')).toBe('false');
+  expect(screen.getByRole('searchbox')).toBe(search);
   expect(screen.getAllByText('Dec 14, 2026')).toHaveLength(5);
   fireEvent.change(search, { target: { value: '  chen ' } });
   expect(screen.getByText('reader@example.com')).toBeTruthy();
@@ -332,7 +336,8 @@ it('sends the Clerk membership ID when changing roles', async () => {
 });
 
 it('requires an explicit role before sending an invitation', async () => {
-  fireEvent.click(await screen.findByRole('button', { name: 'Invite member' }));
+  await screen.findByRole('tab', { name: /Members 5/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Invite member' }));
   const email = 'new@example.com';
   fireEvent.change(await screen.findByLabelText('Email address'), {
     target: { value: email },
@@ -368,7 +373,8 @@ it('combines older and role invitations and revokes each through its owner', asy
 });
 
 it('invites an admin through Clerk', async () => {
-  fireEvent.click(await screen.findByRole('button', { name: 'Invite member' }));
+  await screen.findByRole('tab', { name: /Members 5/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Invite member' }));
   fireEvent.change(await screen.findByLabelText('Email address'), {
     target: { value: 'newadmin@example.com' },
   });
@@ -871,7 +877,7 @@ it('updates grants but prevents deleting an assigned role', async () => {
 
 it('keeps older grants on rename and asks before expanding them', async () => {
   const save = vi.fn();
-  const old = ['runs:read:get'];
+  const old = ['runs:read:get', 'insights:read:query'];
   render(
     <TooltipProvider delayDuration={0}>
       <RoleEditor
@@ -880,7 +886,7 @@ it('keeps older grants on rename and asks before expanding them', async () => {
         groups={[
           {
             resource: 'runs',
-            read: [...old, 'runs:read:get_trace'],
+            read: ['runs:read:get', 'runs:read:get_trace'],
             write: ['runs:write:cancel'],
           },
           { resource: 'insights', read: ['insights:read:query'], write: [] },
@@ -901,6 +907,9 @@ it('keeps older grants on rename and asks before expanding them', async () => {
   expect(save).toHaveBeenCalledWith(
     expect.objectContaining({ body: { name: 'Renamed', grants: old } }),
   );
+  fireEvent.click(screen.getByRole('checkbox', { name: /view run traces/ }));
+  expect(button.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('radio', { name: 'Insights: None' }));
   fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
   expect(button.disabled).toBe(true);
   fireEvent.click(screen.getByRole('checkbox', { name: /view run traces/ }));
