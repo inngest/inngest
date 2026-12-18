@@ -1546,23 +1546,28 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 
 	migrationDuration := time.Since(migrationStart)
 
-	// Check whether each function is paused concurrently. A local cache answers
-	// most checks; each miss waits on a remote cache, and done one after another
-	// the misses stall the scan. Results keep the peek order for the loop below.
+	// Batch pause checks when supported; the single-getter fallback stays serial.
+	// Requeues below still follow peek order, regardless of lookup order.
 	pausedStart := time.Now()
-	pausedInfos := make([]osqueue.PartitionPausedInfo, len(partitions))
-	pausedEg := errgroup.Group{}
-	pausedEg.SetLimit(int(osqueue.PartitionSelectionMax))
-	for n, item := range partitions {
-		if item == nil || item.FunctionID == nil {
-			continue
+	var pausedInfos map[uuid.UUID]osqueue.PartitionPausedInfo
+	if len(fnIDs) > 0 && q.PartitionPausedBatchGetter != nil {
+		dbCtx, cancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+		pausedInfos = q.PartitionPausedBatchGetter(dbCtx, fnIDs)
+		if dbCtx.Err() == context.DeadlineExceeded {
+			metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags:    map[string]any{"operation": "partition_paused_getter"},
+			})
 		}
-		pausedEg.Go(func() error {
-			// PartitionPausedGetter does not return errors and simply returns a zero value of
-			// info.Paused = false when it encounters an error.
+		cancel()
+	} else {
+		pausedInfos = make(map[uuid.UUID]osqueue.PartitionPausedInfo, len(fnIDs))
+		for _, item := range partitions {
+			if item == nil || item.FunctionID == nil {
+				continue
+			}
 			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
-			defer dbCtxCancel()
-			pausedInfos[n] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
+			pausedInfos[*item.FunctionID] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
 			if dbCtx.Err() == context.DeadlineExceeded {
 				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
 					PkgName: pkgName,
@@ -1571,10 +1576,9 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 					},
 				})
 			}
-			return nil
-		})
+			dbCtxCancel()
+		}
 	}
-	_ = pausedEg.Wait()
 	pausedDuration := time.Since(pausedStart)
 
 	var priorityDuration time.Duration
@@ -1591,7 +1595,7 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 
 		if item.FunctionID != nil {
-			info := pausedInfos[n]
+			info := pausedInfos[*item.FunctionID]
 			checks++
 			if info.Stale {
 				stale++
