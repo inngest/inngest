@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,6 +60,44 @@ func TestPartitionPeekScanDynamicLimit(t *testing.T) {
 				require.Equal(t, want, shard.limits)
 			}
 			require.Equal(t, 3, calls, "evaluate once per scan")
+		})
+	}
+}
+
+func TestExecutionScanWorkerCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		workers   int32
+		busy      int64
+		wantPeeks int
+	}{
+		{"one idle worker", 1, 0, 1},
+		{"four idle workers", 4, 0, 1},
+		{"one busy in a small pool", 4, 1, 0},
+		{"five idle workers", 5, 0, 1},
+		{"four free in a larger pool", 6, 2, 0},
+		{"five free in a larger pool", 6, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				shard := &partitionPeekScanShard{mockShardForIterator: &mockShardForIterator{name: "ss3"}}
+				registry, err := NewSingleShardRegistry(shard)
+				require.NoError(t, err)
+				q, err := New(t.Context(), "test", registry, WithNumWorkers(tc.workers), WithRunMode(QueueRunMode{Partition: true}))
+				require.NoError(t, err)
+				defer q.peekSizeCache.Stop()
+				require.True(t, q.Semaphore().TryAcquire(tc.busy))
+
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- q.executionScan(ctx, nil) }()
+				synctest.Wait()
+				time.Sleep(q.pollTick)
+				synctest.Wait()
+				cancel()
+				require.NoError(t, <-done)
+				require.Len(t, shard.limits, tc.wantPeeks)
+			})
 		})
 	}
 }
