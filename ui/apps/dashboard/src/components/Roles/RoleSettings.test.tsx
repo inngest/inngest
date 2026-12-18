@@ -903,13 +903,84 @@ it('keeps older grants on rename and asks before expanding them', async () => {
   );
   fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
   expect(button.disabled).toBe(true);
-  fireEvent.click(
-    screen.getByRole('checkbox', { name: /Include runs:read:get_trace/ }),
-  );
+  fireEvent.click(screen.getByRole('checkbox', { name: /view run traces/ }));
   expect(button.disabled).toBe(false);
   fireEvent.click(screen.getByRole('radio', { name: 'Insights: Read' }));
   expect(button.disabled).toBe(true);
   expect(
     screen.getByText(/Select Read or Write for both Events and Runs/),
   ).toBeTruthy();
+});
+
+it('keeps bulk actions separate from individual runs and preserves older grants', () => {
+  const save = vi.fn();
+  const functions = {
+    resource: 'functions',
+    read: ['functions:read:get', 'replays:read:get', 'cancellations:read:list'],
+    write: [
+      'functions:write:pause',
+      'runs:write:replay',
+      'runs:write:bulk_cancel',
+    ],
+  };
+  const runs = {
+    resource: 'runs',
+    read: ['runs:read:get'],
+    write: ['runs:write:cancel', 'runs:write:rerun'],
+  };
+  const old = [
+    ...runs.read,
+    ...runs.write,
+    'runs:write:replay',
+    'runs:write:bulk_cancel',
+  ];
+  render(
+    <RoleEditor
+      busy={false}
+      role={{ name: 'Support', id: 'old', grants: old }}
+      groups={[functions, runs]}
+      assigned={[]}
+      close={vi.fn()}
+      save={save}
+    />,
+  );
+  expect(screen.getByText(/Rerun or cancel individual runs/)).toBeTruthy();
+  expect(screen.getByText(/Invoke, pause, resume/)).toBeTruthy();
+  expect(screen.queryByText(/write bulk cancel/)).toBeNull();
+  const submit = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Save changes',
+  });
+  fireEvent.click(submit);
+  expect(save).toHaveBeenLastCalledWith(
+    expect.objectContaining({ body: { name: 'Support', grants: old } }),
+  );
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Read' }));
+  expect(submit.disabled).toBe(true);
+  expect(
+    screen.getByRole('checkbox', { name: /pause functions/ }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole('radio', { name: 'Functions: None' }));
+  fireEvent.click(screen.getByRole('radio', { name: 'Runs: Write' }));
+  fireEvent.click(submit);
+  expect(save).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      body: { name: 'Support', grants: [...runs.read, ...runs.write] },
+    }),
+  );
+  fireEvent.click(screen.getByRole('radio', { name: 'Functions: Write' }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /pause functions/ }));
+  fireEvent.click(submit);
+  expect(save).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      body: {
+        name: 'Support',
+        grants: [
+          ...functions.read,
+          ...functions.write,
+          ...runs.read,
+          ...runs.write,
+        ].sort(),
+      },
+    }),
+  );
 });

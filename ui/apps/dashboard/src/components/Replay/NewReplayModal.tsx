@@ -20,6 +20,7 @@ import { useMutation } from 'urql';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
 import { ReplayRunStatus } from '@/gql/graphql';
+import { usePermissions } from '@/queries/usePermissions';
 import { pathCreator } from '@/utils/urls';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { useNavigate } from '@tanstack/react-router';
@@ -102,6 +103,7 @@ export default function NewReplayModal({
   onClose,
 }: NewReplayModalProps) {
   const navigate = useNavigate();
+  const can = usePermissions();
   const [name, setName] = useState<string>('');
   const [timeRange, setTimeRange] = useState<DateRange>();
   const [selectedStatuses, setSelectedStatuses] = useState<
@@ -193,12 +195,14 @@ export default function NewReplayModal({
       loading: 'Loading...',
       success: () => {
         onClose();
-        navigate({
-          to: pathCreator.functionReplays({
-            envSlug: environment.slug,
-            functionSlug: functionSlug,
-          }),
-        });
+        if (can('replays:read:get')) {
+          navigate({
+            to: pathCreator.functionReplays({
+              envSlug: environment.slug,
+              functionSlug: functionSlug,
+            }),
+          });
+        }
 
         return 'Replay created!';
       },

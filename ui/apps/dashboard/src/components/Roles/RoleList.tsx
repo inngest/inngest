@@ -3,7 +3,10 @@ import { RiUserLine } from '@remixicon/react';
 
 import type { PermissionGroup } from '@/components/OAuth/PermissionPicker';
 import { permissionResourceCopy } from '@/components/OAuth/permissionResourceCopy';
-import { requestedPermissionLevels } from '@/components/OAuth/permissionSelection';
+import {
+  requestedPermissionLevels,
+  selectedPermissionGrants,
+} from '@/components/OAuth/permissionSelection';
 
 import { DirectoryAvatar } from './DirectoryAvatar';
 import { isBuiltIn, type Role } from './RoleEditor';
@@ -18,6 +21,13 @@ function description(role: Role, groups: PermissionGroup[]) {
     return 'Standard access for teammates, including running functions and sending events.';
 
   const levels = requestedPermissionLevels({ groups, scopes: role.grants });
+  if (
+    selectedPermissionGrants(groups, levels).some(
+      (id) => !role.grants.includes(id),
+    )
+  ) {
+    return 'This role has partial access. Open it to review permissions.';
+  }
   const resources = (level: 'read' | 'write') =>
     groups
       .filter((g) => levels[g.resource] === level)
