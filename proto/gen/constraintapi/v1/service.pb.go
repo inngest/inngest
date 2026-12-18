@@ -2707,6 +2707,430 @@ func (x *SemaphoreResponse) GetCapacity() int64 {
 	return 0
 }
 
+type SemaphoreOwner struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	Id            string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SemaphoreOwner) Reset() {
+	*x = SemaphoreOwner{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SemaphoreOwner) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SemaphoreOwner) ProtoMessage() {}
+
+func (x *SemaphoreOwner) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SemaphoreOwner.ProtoReflect.Descriptor instead.
+func (*SemaphoreOwner) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *SemaphoreOwner) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *SemaphoreOwner) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type AcquireForOwnerRequest struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Acquire       *CapacityAcquireRequest `protobuf:"bytes,1,opt,name=acquire,proto3" json:"acquire,omitempty"`
+	Owner         *SemaphoreOwner         `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AcquireForOwnerRequest) Reset() {
+	*x = AcquireForOwnerRequest{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AcquireForOwnerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AcquireForOwnerRequest) ProtoMessage() {}
+
+func (x *AcquireForOwnerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AcquireForOwnerRequest.ProtoReflect.Descriptor instead.
+func (*AcquireForOwnerRequest) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *AcquireForOwnerRequest) GetAcquire() *CapacityAcquireRequest {
+	if x != nil {
+		return x.Acquire
+	}
+	return nil
+}
+
+func (x *AcquireForOwnerRequest) GetOwner() *SemaphoreOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
+type AddLeaseConstraintsForOwnerRequest struct {
+	state         protoimpl.MessageState      `protogen:"open.v1"`
+	Update        *AddLeaseConstraintsRequest `protobuf:"bytes,1,opt,name=update,proto3" json:"update,omitempty"`
+	Owner         *SemaphoreOwner             `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddLeaseConstraintsForOwnerRequest) Reset() {
+	*x = AddLeaseConstraintsForOwnerRequest{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddLeaseConstraintsForOwnerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddLeaseConstraintsForOwnerRequest) ProtoMessage() {}
+
+func (x *AddLeaseConstraintsForOwnerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddLeaseConstraintsForOwnerRequest.ProtoReflect.Descriptor instead.
+func (*AddLeaseConstraintsForOwnerRequest) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *AddLeaseConstraintsForOwnerRequest) GetUpdate() *AddLeaseConstraintsRequest {
+	if x != nil {
+		return x.Update
+	}
+	return nil
+}
+
+func (x *AddLeaseConstraintsForOwnerRequest) GetOwner() *SemaphoreOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
+type CloseSemaphoreOwnerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AccountId     string                 `protobuf:"bytes,1,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
+	Owner         *SemaphoreOwner        `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSemaphoreOwnerRequest) Reset() {
+	*x = CloseSemaphoreOwnerRequest{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSemaphoreOwnerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSemaphoreOwnerRequest) ProtoMessage() {}
+
+func (x *CloseSemaphoreOwnerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSemaphoreOwnerRequest.ProtoReflect.Descriptor instead.
+func (*CloseSemaphoreOwnerRequest) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *CloseSemaphoreOwnerRequest) GetAccountId() string {
+	if x != nil {
+		return x.AccountId
+	}
+	return ""
+}
+
+func (x *CloseSemaphoreOwnerRequest) GetOwner() *SemaphoreOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
+type CloseSemaphoreOwnerResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSemaphoreOwnerResponse) Reset() {
+	*x = CloseSemaphoreOwnerResponse{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSemaphoreOwnerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSemaphoreOwnerResponse) ProtoMessage() {}
+
+func (x *CloseSemaphoreOwnerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSemaphoreOwnerResponse.ProtoReflect.Descriptor instead.
+func (*CloseSemaphoreOwnerResponse) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{34}
+}
+
+type SemaphoreOwnerCursor struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Shard         string                 `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
+	Position      uint64                 `protobuf:"varint,2,opt,name=position,proto3" json:"position,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SemaphoreOwnerCursor) Reset() {
+	*x = SemaphoreOwnerCursor{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SemaphoreOwnerCursor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SemaphoreOwnerCursor) ProtoMessage() {}
+
+func (x *SemaphoreOwnerCursor) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SemaphoreOwnerCursor.ProtoReflect.Descriptor instead.
+func (*SemaphoreOwnerCursor) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *SemaphoreOwnerCursor) GetShard() string {
+	if x != nil {
+		return x.Shard
+	}
+	return ""
+}
+
+func (x *SemaphoreOwnerCursor) GetPosition() uint64 {
+	if x != nil {
+		return x.Position
+	}
+	return 0
+}
+
+type SemaphoreOwnerRecord struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Owner         *SemaphoreOwner        `protobuf:"bytes,1,opt,name=owner,proto3" json:"owner,omitempty"`
+	AccountId     string                 `protobuf:"bytes,2,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
+	EnvId         string                 `protobuf:"bytes,3,opt,name=env_id,json=envId,proto3" json:"env_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,4,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SemaphoreOwnerRecord) Reset() {
+	*x = SemaphoreOwnerRecord{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SemaphoreOwnerRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SemaphoreOwnerRecord) ProtoMessage() {}
+
+func (x *SemaphoreOwnerRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SemaphoreOwnerRecord.ProtoReflect.Descriptor instead.
+func (*SemaphoreOwnerRecord) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *SemaphoreOwnerRecord) GetOwner() *SemaphoreOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
+func (x *SemaphoreOwnerRecord) GetAccountId() string {
+	if x != nil {
+		return x.AccountId
+	}
+	return ""
+}
+
+func (x *SemaphoreOwnerRecord) GetEnvId() string {
+	if x != nil {
+		return x.EnvId
+	}
+	return ""
+}
+
+func (x *SemaphoreOwnerRecord) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+type ListSemaphoreOwnersResponse struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Shard         string                  `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
+	Next          *SemaphoreOwnerCursor   `protobuf:"bytes,2,opt,name=next,proto3" json:"next,omitempty"`
+	Records       []*SemaphoreOwnerRecord `protobuf:"bytes,3,rep,name=records,proto3" json:"records,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSemaphoreOwnersResponse) Reset() {
+	*x = ListSemaphoreOwnersResponse{}
+	mi := &file_constraintapi_v1_service_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSemaphoreOwnersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSemaphoreOwnersResponse) ProtoMessage() {}
+
+func (x *ListSemaphoreOwnersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_constraintapi_v1_service_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSemaphoreOwnersResponse.ProtoReflect.Descriptor instead.
+func (*ListSemaphoreOwnersResponse) Descriptor() ([]byte, []int) {
+	return file_constraintapi_v1_service_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *ListSemaphoreOwnersResponse) GetShard() string {
+	if x != nil {
+		return x.Shard
+	}
+	return ""
+}
+
+func (x *ListSemaphoreOwnersResponse) GetNext() *SemaphoreOwnerCursor {
+	if x != nil {
+		return x.Next
+	}
+	return nil
+}
+
+func (x *ListSemaphoreOwnersResponse) GetRecords() []*SemaphoreOwnerRecord {
+	if x != nil {
+		return x.Records
+	}
+	return nil
+}
+
 var File_constraintapi_v1_service_proto protoreflect.FileDescriptor
 
 const file_constraintapi_v1_service_proto_rawDesc = "" +
@@ -2917,7 +3341,35 @@ const file_constraintapi_v1_service_proto_rawDesc = "" +
 	"\x06weight\x18\x05 \x01(\x03R\x06weight\"I\n" +
 	"\x11SemaphoreResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x12\x1a\n" +
-	"\bcapacity\x18\x02 \x01(\x03R\bcapacity*\xd2\x01\n" +
+	"\bcapacity\x18\x02 \x01(\x03R\bcapacity\"4\n" +
+	"\x0eSemaphoreOwner\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\x94\x01\n" +
+	"\x16AcquireForOwnerRequest\x12B\n" +
+	"\aacquire\x18\x01 \x01(\v2(.constraintapi.v1.CapacityAcquireRequestR\aacquire\x126\n" +
+	"\x05owner\x18\x02 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x05owner\"\xa2\x01\n" +
+	"\"AddLeaseConstraintsForOwnerRequest\x12D\n" +
+	"\x06update\x18\x01 \x01(\v2,.constraintapi.v1.AddLeaseConstraintsRequestR\x06update\x126\n" +
+	"\x05owner\x18\x02 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x05owner\"s\n" +
+	"\x1aCloseSemaphoreOwnerRequest\x12\x1d\n" +
+	"\n" +
+	"account_id\x18\x01 \x01(\tR\taccountId\x126\n" +
+	"\x05owner\x18\x02 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x05owner\"\x1d\n" +
+	"\x1bCloseSemaphoreOwnerResponse\"H\n" +
+	"\x14SemaphoreOwnerCursor\x12\x14\n" +
+	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1a\n" +
+	"\bposition\x18\x02 \x01(\x04R\bposition\"\xa5\x01\n" +
+	"\x14SemaphoreOwnerRecord\x126\n" +
+	"\x05owner\x18\x01 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x05owner\x12\x1d\n" +
+	"\n" +
+	"account_id\x18\x02 \x01(\tR\taccountId\x12\x15\n" +
+	"\x06env_id\x18\x03 \x01(\tR\x05envId\x12\x1f\n" +
+	"\vfunction_id\x18\x04 \x01(\tR\n" +
+	"functionId\"\xb1\x01\n" +
+	"\x1bListSemaphoreOwnersResponse\x12\x14\n" +
+	"\x05shard\x18\x01 \x01(\tR\x05shard\x12:\n" +
+	"\x04next\x18\x02 \x01(\v2&.constraintapi.v1.SemaphoreOwnerCursorR\x04next\x12@\n" +
+	"\arecords\x18\x03 \x03(\v2&.constraintapi.v1.SemaphoreOwnerRecordR\arecords*\xd2\x01\n" +
 	"\x1bConstraintApiRateLimitScope\x12/\n" +
 	"+CONSTRAINT_API_RATE_LIMIT_SCOPE_UNSPECIFIED\x10\x00\x12,\n" +
 	"(CONSTRAINT_API_RATE_LIMIT_SCOPE_FUNCTION\x10\x01\x12'\n" +
@@ -2942,11 +3394,11 @@ const file_constraintapi_v1_service_proto_rawDesc = "" +
 	")CONSTRAINT_API_CONSTRAINT_KIND_RATE_LIMIT\x10\x01\x12.\n" +
 	"*CONSTRAINT_API_CONSTRAINT_KIND_CONCURRENCY\x10\x02\x12+\n" +
 	"'CONSTRAINT_API_CONSTRAINT_KIND_THROTTLE\x10\x03\x12,\n" +
-	"(CONSTRAINT_API_CONSTRAINT_KIND_SEMAPHORE\x10\x04*\xbc\x01\n" +
+	"(CONSTRAINT_API_CONSTRAINT_KIND_SEMAPHORE\x10\x04*\xef\x01\n" +
 	"!ConstraintApiSemaphoreReleaseMode\x125\n" +
 	"1CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_UNSPECIFIED\x10\x00\x12.\n" +
 	"*CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_AUTO\x10\x01\x120\n" +
-	",CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_MANUAL\x10\x02*\xc0\x01\n" +
+	",CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_MANUAL\x10\x02\"\x04\b\x03\x10\x03*+CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_OWNED*\xc0\x01\n" +
 	"\x1eConstraintApiRunProcessingMode\x122\n" +
 	".CONSTRAINT_API_RUN_PROCESSING_MODE_UNSPECIFIED\x10\x00\x121\n" +
 	"-CONSTRAINT_API_RUN_PROCESSING_MODE_BACKGROUND\x10\x01\x127\n" +
@@ -2963,13 +3415,17 @@ const file_constraintapi_v1_service_proto_rawDesc = "" +
 	"%CONSTRAINT_API_LEASE_SERVICE_NEW_RUNS\x10\x01\x12)\n" +
 	"%CONSTRAINT_API_LEASE_SERVICE_EXECUTOR\x10\x02\x12$\n" +
 	" CONSTRAINT_API_LEASE_SERVICE_API\x10\x03\x12-\n" +
-	")CONSTRAINT_API_LEASE_CONSTRAINT_SCAVENGER\x10\x042\xc2\a\n" +
+	")CONSTRAINT_API_LEASE_CONSTRAINT_SCAVENGER\x10\x042\x91\v\n" +
 	"\rConstraintAPI\x12X\n" +
 	"\x05Check\x12&.constraintapi.v1.CapacityCheckRequest\x1a'.constraintapi.v1.CapacityCheckResponse\x12^\n" +
 	"\aAcquire\x12(.constraintapi.v1.CapacityAcquireRequest\x1a).constraintapi.v1.CapacityAcquireResponse\x12j\n" +
 	"\vExtendLease\x12,.constraintapi.v1.CapacityExtendLeaseRequest\x1a-.constraintapi.v1.CapacityExtendLeaseResponse\x12r\n" +
 	"\x13AddLeaseConstraints\x12,.constraintapi.v1.AddLeaseConstraintsRequest\x1a-.constraintapi.v1.AddLeaseConstraintsResponse\x12^\n" +
-	"\aRelease\x12(.constraintapi.v1.CapacityReleaseRequest\x1a).constraintapi.v1.CapacityReleaseResponse\x12j\n" +
+	"\aRelease\x12(.constraintapi.v1.CapacityReleaseRequest\x1a).constraintapi.v1.CapacityReleaseResponse\x12f\n" +
+	"\x0fAcquireForOwner\x12(.constraintapi.v1.AcquireForOwnerRequest\x1a).constraintapi.v1.CapacityAcquireResponse\x12\x82\x01\n" +
+	"\x1bAddLeaseConstraintsForOwner\x124.constraintapi.v1.AddLeaseConstraintsForOwnerRequest\x1a-.constraintapi.v1.AddLeaseConstraintsResponse\x12r\n" +
+	"\x13CloseSemaphoreOwner\x12,.constraintapi.v1.CloseSemaphoreOwnerRequest\x1a-.constraintapi.v1.CloseSemaphoreOwnerResponse\x12l\n" +
+	"\x13ListSemaphoreOwners\x12&.constraintapi.v1.SemaphoreOwnerCursor\x1a-.constraintapi.v1.ListSemaphoreOwnersResponse\x12j\n" +
 	"\x14SetSemaphoreCapacity\x12-.constraintapi.v1.SemaphoreSetCapacityRequest\x1a#.constraintapi.v1.SemaphoreResponse\x12p\n" +
 	"\x17AdjustSemaphoreCapacity\x120.constraintapi.v1.SemaphoreAdjustCapacityRequest\x1a#.constraintapi.v1.SemaphoreResponse\x12u\n" +
 	"\x14GetSemaphoreCapacity\x12-.constraintapi.v1.SemaphoreGetCapacityRequest\x1a..constraintapi.v1.SemaphoreGetCapacityResponse\x12b\n" +
@@ -2988,50 +3444,58 @@ func file_constraintapi_v1_service_proto_rawDescGZIP() []byte {
 }
 
 var file_constraintapi_v1_service_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
-var file_constraintapi_v1_service_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_constraintapi_v1_service_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
 var file_constraintapi_v1_service_proto_goTypes = []any{
-	(ConstraintApiRateLimitScope)(0),       // 0: constraintapi.v1.ConstraintApiRateLimitScope
-	(ConstraintApiConcurrencyScope)(0),     // 1: constraintapi.v1.ConstraintApiConcurrencyScope
-	(ConstraintApiThrottleScope)(0),        // 2: constraintapi.v1.ConstraintApiThrottleScope
-	(ConstraintApiConcurrencyMode)(0),      // 3: constraintapi.v1.ConstraintApiConcurrencyMode
-	(ConstraintApiConstraintKind)(0),       // 4: constraintapi.v1.ConstraintApiConstraintKind
-	(ConstraintApiSemaphoreReleaseMode)(0), // 5: constraintapi.v1.ConstraintApiSemaphoreReleaseMode
-	(ConstraintApiRunProcessingMode)(0),    // 6: constraintapi.v1.ConstraintApiRunProcessingMode
-	(ConstraintApiCallerLocation)(0),       // 7: constraintapi.v1.ConstraintApiCallerLocation
-	(ConstraintApiLeaseService)(0),         // 8: constraintapi.v1.ConstraintApiLeaseService
-	(*RateLimitConfig)(nil),                // 9: constraintapi.v1.RateLimitConfig
-	(*CustomConcurrencyLimit)(nil),         // 10: constraintapi.v1.CustomConcurrencyLimit
-	(*ConcurrencyConfig)(nil),              // 11: constraintapi.v1.ConcurrencyConfig
-	(*ThrottleConfig)(nil),                 // 12: constraintapi.v1.ThrottleConfig
-	(*Semaphore)(nil),                      // 13: constraintapi.v1.Semaphore
-	(*ConstraintConfig)(nil),               // 14: constraintapi.v1.ConstraintConfig
-	(*RateLimitConstraint)(nil),            // 15: constraintapi.v1.RateLimitConstraint
-	(*ConcurrencyConstraint)(nil),          // 16: constraintapi.v1.ConcurrencyConstraint
-	(*ThrottleConstraint)(nil),             // 17: constraintapi.v1.ThrottleConstraint
-	(*SemaphoreConstraint)(nil),            // 18: constraintapi.v1.SemaphoreConstraint
-	(*ConstraintItem)(nil),                 // 19: constraintapi.v1.ConstraintItem
-	(*ConstraintUsage)(nil),                // 20: constraintapi.v1.ConstraintUsage
-	(*CapacityLease)(nil),                  // 21: constraintapi.v1.CapacityLease
-	(*LeaseSource)(nil),                    // 22: constraintapi.v1.LeaseSource
-	(*CapacityCheckRequest)(nil),           // 23: constraintapi.v1.CapacityCheckRequest
-	(*CapacityCheckResponse)(nil),          // 24: constraintapi.v1.CapacityCheckResponse
-	(*CapacityAcquireRequest)(nil),         // 25: constraintapi.v1.CapacityAcquireRequest
-	(*CapacityAcquireResponse)(nil),        // 26: constraintapi.v1.CapacityAcquireResponse
-	(*CapacityExtendLeaseRequest)(nil),     // 27: constraintapi.v1.CapacityExtendLeaseRequest
-	(*CapacityExtendLeaseResponse)(nil),    // 28: constraintapi.v1.CapacityExtendLeaseResponse
-	(*AddLeaseConstraintsRequest)(nil),     // 29: constraintapi.v1.AddLeaseConstraintsRequest
-	(*AddLeaseConstraintsResponse)(nil),    // 30: constraintapi.v1.AddLeaseConstraintsResponse
-	(*CapacityReleaseRequest)(nil),         // 31: constraintapi.v1.CapacityReleaseRequest
-	(*CapacityReleaseResponse)(nil),        // 32: constraintapi.v1.CapacityReleaseResponse
-	(*SemaphoreSetCapacityRequest)(nil),    // 33: constraintapi.v1.SemaphoreSetCapacityRequest
-	(*SemaphoreAdjustCapacityRequest)(nil), // 34: constraintapi.v1.SemaphoreAdjustCapacityRequest
-	(*SemaphoreGetCapacityRequest)(nil),    // 35: constraintapi.v1.SemaphoreGetCapacityRequest
-	(*SemaphoreGetCapacityResponse)(nil),   // 36: constraintapi.v1.SemaphoreGetCapacityResponse
-	(*SemaphoreReleaseRequest)(nil),        // 37: constraintapi.v1.SemaphoreReleaseRequest
-	(*SemaphoreResponse)(nil),              // 38: constraintapi.v1.SemaphoreResponse
-	nil,                                    // 39: constraintapi.v1.CapacityAcquireRequest.LeaseRunIdsEntry
-	(*timestamppb.Timestamp)(nil),          // 40: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),            // 41: google.protobuf.Duration
+	(ConstraintApiRateLimitScope)(0),           // 0: constraintapi.v1.ConstraintApiRateLimitScope
+	(ConstraintApiConcurrencyScope)(0),         // 1: constraintapi.v1.ConstraintApiConcurrencyScope
+	(ConstraintApiThrottleScope)(0),            // 2: constraintapi.v1.ConstraintApiThrottleScope
+	(ConstraintApiConcurrencyMode)(0),          // 3: constraintapi.v1.ConstraintApiConcurrencyMode
+	(ConstraintApiConstraintKind)(0),           // 4: constraintapi.v1.ConstraintApiConstraintKind
+	(ConstraintApiSemaphoreReleaseMode)(0),     // 5: constraintapi.v1.ConstraintApiSemaphoreReleaseMode
+	(ConstraintApiRunProcessingMode)(0),        // 6: constraintapi.v1.ConstraintApiRunProcessingMode
+	(ConstraintApiCallerLocation)(0),           // 7: constraintapi.v1.ConstraintApiCallerLocation
+	(ConstraintApiLeaseService)(0),             // 8: constraintapi.v1.ConstraintApiLeaseService
+	(*RateLimitConfig)(nil),                    // 9: constraintapi.v1.RateLimitConfig
+	(*CustomConcurrencyLimit)(nil),             // 10: constraintapi.v1.CustomConcurrencyLimit
+	(*ConcurrencyConfig)(nil),                  // 11: constraintapi.v1.ConcurrencyConfig
+	(*ThrottleConfig)(nil),                     // 12: constraintapi.v1.ThrottleConfig
+	(*Semaphore)(nil),                          // 13: constraintapi.v1.Semaphore
+	(*ConstraintConfig)(nil),                   // 14: constraintapi.v1.ConstraintConfig
+	(*RateLimitConstraint)(nil),                // 15: constraintapi.v1.RateLimitConstraint
+	(*ConcurrencyConstraint)(nil),              // 16: constraintapi.v1.ConcurrencyConstraint
+	(*ThrottleConstraint)(nil),                 // 17: constraintapi.v1.ThrottleConstraint
+	(*SemaphoreConstraint)(nil),                // 18: constraintapi.v1.SemaphoreConstraint
+	(*ConstraintItem)(nil),                     // 19: constraintapi.v1.ConstraintItem
+	(*ConstraintUsage)(nil),                    // 20: constraintapi.v1.ConstraintUsage
+	(*CapacityLease)(nil),                      // 21: constraintapi.v1.CapacityLease
+	(*LeaseSource)(nil),                        // 22: constraintapi.v1.LeaseSource
+	(*CapacityCheckRequest)(nil),               // 23: constraintapi.v1.CapacityCheckRequest
+	(*CapacityCheckResponse)(nil),              // 24: constraintapi.v1.CapacityCheckResponse
+	(*CapacityAcquireRequest)(nil),             // 25: constraintapi.v1.CapacityAcquireRequest
+	(*CapacityAcquireResponse)(nil),            // 26: constraintapi.v1.CapacityAcquireResponse
+	(*CapacityExtendLeaseRequest)(nil),         // 27: constraintapi.v1.CapacityExtendLeaseRequest
+	(*CapacityExtendLeaseResponse)(nil),        // 28: constraintapi.v1.CapacityExtendLeaseResponse
+	(*AddLeaseConstraintsRequest)(nil),         // 29: constraintapi.v1.AddLeaseConstraintsRequest
+	(*AddLeaseConstraintsResponse)(nil),        // 30: constraintapi.v1.AddLeaseConstraintsResponse
+	(*CapacityReleaseRequest)(nil),             // 31: constraintapi.v1.CapacityReleaseRequest
+	(*CapacityReleaseResponse)(nil),            // 32: constraintapi.v1.CapacityReleaseResponse
+	(*SemaphoreSetCapacityRequest)(nil),        // 33: constraintapi.v1.SemaphoreSetCapacityRequest
+	(*SemaphoreAdjustCapacityRequest)(nil),     // 34: constraintapi.v1.SemaphoreAdjustCapacityRequest
+	(*SemaphoreGetCapacityRequest)(nil),        // 35: constraintapi.v1.SemaphoreGetCapacityRequest
+	(*SemaphoreGetCapacityResponse)(nil),       // 36: constraintapi.v1.SemaphoreGetCapacityResponse
+	(*SemaphoreReleaseRequest)(nil),            // 37: constraintapi.v1.SemaphoreReleaseRequest
+	(*SemaphoreResponse)(nil),                  // 38: constraintapi.v1.SemaphoreResponse
+	(*SemaphoreOwner)(nil),                     // 39: constraintapi.v1.SemaphoreOwner
+	(*AcquireForOwnerRequest)(nil),             // 40: constraintapi.v1.AcquireForOwnerRequest
+	(*AddLeaseConstraintsForOwnerRequest)(nil), // 41: constraintapi.v1.AddLeaseConstraintsForOwnerRequest
+	(*CloseSemaphoreOwnerRequest)(nil),         // 42: constraintapi.v1.CloseSemaphoreOwnerRequest
+	(*CloseSemaphoreOwnerResponse)(nil),        // 43: constraintapi.v1.CloseSemaphoreOwnerResponse
+	(*SemaphoreOwnerCursor)(nil),               // 44: constraintapi.v1.SemaphoreOwnerCursor
+	(*SemaphoreOwnerRecord)(nil),               // 45: constraintapi.v1.SemaphoreOwnerRecord
+	(*ListSemaphoreOwnersResponse)(nil),        // 46: constraintapi.v1.ListSemaphoreOwnersResponse
+	nil,                                        // 47: constraintapi.v1.CapacityAcquireRequest.LeaseRunIdsEntry
+	(*timestamppb.Timestamp)(nil),              // 48: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),                // 49: google.protobuf.Duration
 }
 var file_constraintapi_v1_service_proto_depIdxs = []int32{
 	0,  // 0: constraintapi.v1.RateLimitConfig.scope:type_name -> constraintapi.v1.ConstraintApiRateLimitScope
@@ -3062,56 +3526,72 @@ var file_constraintapi_v1_service_proto_depIdxs = []int32{
 	19, // 25: constraintapi.v1.CapacityCheckRequest.constraints:type_name -> constraintapi.v1.ConstraintItem
 	19, // 26: constraintapi.v1.CapacityCheckResponse.limiting_constraints:type_name -> constraintapi.v1.ConstraintItem
 	20, // 27: constraintapi.v1.CapacityCheckResponse.usage:type_name -> constraintapi.v1.ConstraintUsage
-	40, // 28: constraintapi.v1.CapacityCheckResponse.retry_after:type_name -> google.protobuf.Timestamp
+	48, // 28: constraintapi.v1.CapacityCheckResponse.retry_after:type_name -> google.protobuf.Timestamp
 	19, // 29: constraintapi.v1.CapacityCheckResponse.exhausted_constraints:type_name -> constraintapi.v1.ConstraintItem
 	14, // 30: constraintapi.v1.CapacityAcquireRequest.configuration:type_name -> constraintapi.v1.ConstraintConfig
 	19, // 31: constraintapi.v1.CapacityAcquireRequest.constraints:type_name -> constraintapi.v1.ConstraintItem
-	39, // 32: constraintapi.v1.CapacityAcquireRequest.lease_run_ids:type_name -> constraintapi.v1.CapacityAcquireRequest.LeaseRunIdsEntry
-	40, // 33: constraintapi.v1.CapacityAcquireRequest.current_time:type_name -> google.protobuf.Timestamp
-	41, // 34: constraintapi.v1.CapacityAcquireRequest.duration:type_name -> google.protobuf.Duration
-	41, // 35: constraintapi.v1.CapacityAcquireRequest.maximum_lifetime:type_name -> google.protobuf.Duration
-	41, // 36: constraintapi.v1.CapacityAcquireRequest.blocking_threshold:type_name -> google.protobuf.Duration
+	47, // 32: constraintapi.v1.CapacityAcquireRequest.lease_run_ids:type_name -> constraintapi.v1.CapacityAcquireRequest.LeaseRunIdsEntry
+	48, // 33: constraintapi.v1.CapacityAcquireRequest.current_time:type_name -> google.protobuf.Timestamp
+	49, // 34: constraintapi.v1.CapacityAcquireRequest.duration:type_name -> google.protobuf.Duration
+	49, // 35: constraintapi.v1.CapacityAcquireRequest.maximum_lifetime:type_name -> google.protobuf.Duration
+	49, // 36: constraintapi.v1.CapacityAcquireRequest.blocking_threshold:type_name -> google.protobuf.Duration
 	22, // 37: constraintapi.v1.CapacityAcquireRequest.source:type_name -> constraintapi.v1.LeaseSource
-	40, // 38: constraintapi.v1.CapacityAcquireRequest.request_time:type_name -> google.protobuf.Timestamp
+	48, // 38: constraintapi.v1.CapacityAcquireRequest.request_time:type_name -> google.protobuf.Timestamp
 	21, // 39: constraintapi.v1.CapacityAcquireResponse.leases:type_name -> constraintapi.v1.CapacityLease
 	19, // 40: constraintapi.v1.CapacityAcquireResponse.limiting_constraints:type_name -> constraintapi.v1.ConstraintItem
-	40, // 41: constraintapi.v1.CapacityAcquireResponse.retry_after:type_name -> google.protobuf.Timestamp
+	48, // 41: constraintapi.v1.CapacityAcquireResponse.retry_after:type_name -> google.protobuf.Timestamp
 	19, // 42: constraintapi.v1.CapacityAcquireResponse.exhausted_constraints:type_name -> constraintapi.v1.ConstraintItem
 	20, // 43: constraintapi.v1.CapacityAcquireResponse.usage:type_name -> constraintapi.v1.ConstraintUsage
-	41, // 44: constraintapi.v1.CapacityExtendLeaseRequest.duration:type_name -> google.protobuf.Duration
+	49, // 44: constraintapi.v1.CapacityExtendLeaseRequest.duration:type_name -> google.protobuf.Duration
 	22, // 45: constraintapi.v1.CapacityExtendLeaseRequest.source:type_name -> constraintapi.v1.LeaseSource
-	40, // 46: constraintapi.v1.CapacityExtendLeaseRequest.lease_issued_at:type_name -> google.protobuf.Timestamp
+	48, // 46: constraintapi.v1.CapacityExtendLeaseRequest.lease_issued_at:type_name -> google.protobuf.Timestamp
 	20, // 47: constraintapi.v1.CapacityExtendLeaseResponse.usage:type_name -> constraintapi.v1.ConstraintUsage
 	27, // 48: constraintapi.v1.AddLeaseConstraintsRequest.lease:type_name -> constraintapi.v1.CapacityExtendLeaseRequest
 	19, // 49: constraintapi.v1.AddLeaseConstraintsRequest.constraints:type_name -> constraintapi.v1.ConstraintItem
 	28, // 50: constraintapi.v1.AddLeaseConstraintsResponse.lease:type_name -> constraintapi.v1.CapacityExtendLeaseResponse
 	19, // 51: constraintapi.v1.AddLeaseConstraintsResponse.exhausted_constraints:type_name -> constraintapi.v1.ConstraintItem
 	22, // 52: constraintapi.v1.CapacityReleaseRequest.source:type_name -> constraintapi.v1.LeaseSource
-	40, // 53: constraintapi.v1.CapacityReleaseRequest.lease_issued_at:type_name -> google.protobuf.Timestamp
+	48, // 53: constraintapi.v1.CapacityReleaseRequest.lease_issued_at:type_name -> google.protobuf.Timestamp
 	20, // 54: constraintapi.v1.CapacityReleaseResponse.usage:type_name -> constraintapi.v1.ConstraintUsage
-	23, // 55: constraintapi.v1.ConstraintAPI.Check:input_type -> constraintapi.v1.CapacityCheckRequest
-	25, // 56: constraintapi.v1.ConstraintAPI.Acquire:input_type -> constraintapi.v1.CapacityAcquireRequest
-	27, // 57: constraintapi.v1.ConstraintAPI.ExtendLease:input_type -> constraintapi.v1.CapacityExtendLeaseRequest
-	29, // 58: constraintapi.v1.ConstraintAPI.AddLeaseConstraints:input_type -> constraintapi.v1.AddLeaseConstraintsRequest
-	31, // 59: constraintapi.v1.ConstraintAPI.Release:input_type -> constraintapi.v1.CapacityReleaseRequest
-	33, // 60: constraintapi.v1.ConstraintAPI.SetSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreSetCapacityRequest
-	34, // 61: constraintapi.v1.ConstraintAPI.AdjustSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreAdjustCapacityRequest
-	35, // 62: constraintapi.v1.ConstraintAPI.GetSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreGetCapacityRequest
-	37, // 63: constraintapi.v1.ConstraintAPI.ReleaseSemaphore:input_type -> constraintapi.v1.SemaphoreReleaseRequest
-	24, // 64: constraintapi.v1.ConstraintAPI.Check:output_type -> constraintapi.v1.CapacityCheckResponse
-	26, // 65: constraintapi.v1.ConstraintAPI.Acquire:output_type -> constraintapi.v1.CapacityAcquireResponse
-	28, // 66: constraintapi.v1.ConstraintAPI.ExtendLease:output_type -> constraintapi.v1.CapacityExtendLeaseResponse
-	30, // 67: constraintapi.v1.ConstraintAPI.AddLeaseConstraints:output_type -> constraintapi.v1.AddLeaseConstraintsResponse
-	32, // 68: constraintapi.v1.ConstraintAPI.Release:output_type -> constraintapi.v1.CapacityReleaseResponse
-	38, // 69: constraintapi.v1.ConstraintAPI.SetSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreResponse
-	38, // 70: constraintapi.v1.ConstraintAPI.AdjustSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreResponse
-	36, // 71: constraintapi.v1.ConstraintAPI.GetSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreGetCapacityResponse
-	38, // 72: constraintapi.v1.ConstraintAPI.ReleaseSemaphore:output_type -> constraintapi.v1.SemaphoreResponse
-	64, // [64:73] is the sub-list for method output_type
-	55, // [55:64] is the sub-list for method input_type
-	55, // [55:55] is the sub-list for extension type_name
-	55, // [55:55] is the sub-list for extension extendee
-	0,  // [0:55] is the sub-list for field type_name
+	25, // 55: constraintapi.v1.AcquireForOwnerRequest.acquire:type_name -> constraintapi.v1.CapacityAcquireRequest
+	39, // 56: constraintapi.v1.AcquireForOwnerRequest.owner:type_name -> constraintapi.v1.SemaphoreOwner
+	29, // 57: constraintapi.v1.AddLeaseConstraintsForOwnerRequest.update:type_name -> constraintapi.v1.AddLeaseConstraintsRequest
+	39, // 58: constraintapi.v1.AddLeaseConstraintsForOwnerRequest.owner:type_name -> constraintapi.v1.SemaphoreOwner
+	39, // 59: constraintapi.v1.CloseSemaphoreOwnerRequest.owner:type_name -> constraintapi.v1.SemaphoreOwner
+	39, // 60: constraintapi.v1.SemaphoreOwnerRecord.owner:type_name -> constraintapi.v1.SemaphoreOwner
+	44, // 61: constraintapi.v1.ListSemaphoreOwnersResponse.next:type_name -> constraintapi.v1.SemaphoreOwnerCursor
+	45, // 62: constraintapi.v1.ListSemaphoreOwnersResponse.records:type_name -> constraintapi.v1.SemaphoreOwnerRecord
+	23, // 63: constraintapi.v1.ConstraintAPI.Check:input_type -> constraintapi.v1.CapacityCheckRequest
+	25, // 64: constraintapi.v1.ConstraintAPI.Acquire:input_type -> constraintapi.v1.CapacityAcquireRequest
+	27, // 65: constraintapi.v1.ConstraintAPI.ExtendLease:input_type -> constraintapi.v1.CapacityExtendLeaseRequest
+	29, // 66: constraintapi.v1.ConstraintAPI.AddLeaseConstraints:input_type -> constraintapi.v1.AddLeaseConstraintsRequest
+	31, // 67: constraintapi.v1.ConstraintAPI.Release:input_type -> constraintapi.v1.CapacityReleaseRequest
+	40, // 68: constraintapi.v1.ConstraintAPI.AcquireForOwner:input_type -> constraintapi.v1.AcquireForOwnerRequest
+	41, // 69: constraintapi.v1.ConstraintAPI.AddLeaseConstraintsForOwner:input_type -> constraintapi.v1.AddLeaseConstraintsForOwnerRequest
+	42, // 70: constraintapi.v1.ConstraintAPI.CloseSemaphoreOwner:input_type -> constraintapi.v1.CloseSemaphoreOwnerRequest
+	44, // 71: constraintapi.v1.ConstraintAPI.ListSemaphoreOwners:input_type -> constraintapi.v1.SemaphoreOwnerCursor
+	33, // 72: constraintapi.v1.ConstraintAPI.SetSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreSetCapacityRequest
+	34, // 73: constraintapi.v1.ConstraintAPI.AdjustSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreAdjustCapacityRequest
+	35, // 74: constraintapi.v1.ConstraintAPI.GetSemaphoreCapacity:input_type -> constraintapi.v1.SemaphoreGetCapacityRequest
+	37, // 75: constraintapi.v1.ConstraintAPI.ReleaseSemaphore:input_type -> constraintapi.v1.SemaphoreReleaseRequest
+	24, // 76: constraintapi.v1.ConstraintAPI.Check:output_type -> constraintapi.v1.CapacityCheckResponse
+	26, // 77: constraintapi.v1.ConstraintAPI.Acquire:output_type -> constraintapi.v1.CapacityAcquireResponse
+	28, // 78: constraintapi.v1.ConstraintAPI.ExtendLease:output_type -> constraintapi.v1.CapacityExtendLeaseResponse
+	30, // 79: constraintapi.v1.ConstraintAPI.AddLeaseConstraints:output_type -> constraintapi.v1.AddLeaseConstraintsResponse
+	32, // 80: constraintapi.v1.ConstraintAPI.Release:output_type -> constraintapi.v1.CapacityReleaseResponse
+	26, // 81: constraintapi.v1.ConstraintAPI.AcquireForOwner:output_type -> constraintapi.v1.CapacityAcquireResponse
+	30, // 82: constraintapi.v1.ConstraintAPI.AddLeaseConstraintsForOwner:output_type -> constraintapi.v1.AddLeaseConstraintsResponse
+	43, // 83: constraintapi.v1.ConstraintAPI.CloseSemaphoreOwner:output_type -> constraintapi.v1.CloseSemaphoreOwnerResponse
+	46, // 84: constraintapi.v1.ConstraintAPI.ListSemaphoreOwners:output_type -> constraintapi.v1.ListSemaphoreOwnersResponse
+	38, // 85: constraintapi.v1.ConstraintAPI.SetSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreResponse
+	38, // 86: constraintapi.v1.ConstraintAPI.AdjustSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreResponse
+	36, // 87: constraintapi.v1.ConstraintAPI.GetSemaphoreCapacity:output_type -> constraintapi.v1.SemaphoreGetCapacityResponse
+	38, // 88: constraintapi.v1.ConstraintAPI.ReleaseSemaphore:output_type -> constraintapi.v1.SemaphoreResponse
+	76, // [76:89] is the sub-list for method output_type
+	63, // [63:76] is the sub-list for method input_type
+	63, // [63:63] is the sub-list for extension type_name
+	63, // [63:63] is the sub-list for extension extendee
+	0,  // [0:63] is the sub-list for field type_name
 }
 
 func init() { file_constraintapi_v1_service_proto_init() }
@@ -3127,7 +3607,7 @@ func file_constraintapi_v1_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_constraintapi_v1_service_proto_rawDesc), len(file_constraintapi_v1_service_proto_rawDesc)),
 			NumEnums:      9,
-			NumMessages:   31,
+			NumMessages:   39,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

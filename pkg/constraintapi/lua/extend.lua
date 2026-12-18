@@ -107,7 +107,16 @@ local function addConcurrencyUsage(target, index, value)
 	table.insert(target, usage)
 end
 
+-- $include(helper/semaphore_owner.lua)
+
 local additions = ARGV[9] and cjson.decode(ARGV[9])
+local owner = ARGV[10]
+if owner == "" then
+	owner = nil
+end
+if isSemaphoreOwnerClosed(owner) then
+	return { 0, cjson.encode({ s = 5 }) }
+end
 
 -- Handle operation idempotency
 local opIdempotency = call("GET", keyOperationIdempotency)
@@ -180,9 +189,14 @@ if additions then
 	local exhausted = {}
 	for index, sem in ipairs(additions) do
 		local held = existing[sem.k]
+		local owned = ownedSemaphoreWeight(owner, sem)
 		if held then
-			if held.w ~= sem.w or held.rel ~= sem.rel then
+			if held.w ~= sem.w or held.rel ~= sem.rel or isOwnedSemaphore(owner, sem) then
 				return redis.error_reply("ERR incompatible semaphore on lease")
+			end
+		elseif owned ~= nil then
+			if owned ~= sem.w then
+				return redis.error_reply("ERR owned semaphore weight changed")
 			end
 		else
 			local usage = tonumber(call("GET", sem.k)) or 0
@@ -198,14 +212,20 @@ if additions then
 		return { 0, cjson.encode({ s = 6, es = exhausted }) }
 	end
 
+	local addedToLease = false
 	for _, sem in ipairs(missing) do
 		call("INCRBY", sem.k, sem.w)
-		table.insert(constraints, { k = 4, sem = sem })
+		if isOwnedSemaphore(owner, sem) then
+			claimOwnedSemaphore(owner, sem, sem.w, cjson.decode(ARGV[11]), accountID, requestDetails.e, requestDetails.f)
+		else
+			table.insert(constraints, { k = 4, sem = sem })
+			addedToLease = true
+		end
 	end
 
 	-- The old request may back a whole batch. Only this lease gains the
 	-- additional item-owned constraints, so give it a private request record.
-	if #missing > 0 then
+	if addedToLease then
 		local oldRequest = cjson.decode(requestStateStr)
 		oldRequest.a = oldRequest.a - 1
 		if oldRequest.a == 0 then

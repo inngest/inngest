@@ -30,10 +30,12 @@ type stateMetadata struct {
 // NOTE: This does not represent one individual lease but is used by
 // all leases generated in the Acquire call.
 type redisRequestState struct {
-	OperationIdempotencyKey string    `json:"k,omitempty"`
-	EnvID                   uuid.UUID `json:"e,omitempty"`
-	FunctionID              uuid.UUID `json:"f,omitempty"`
-	AppID                   uuid.UUID `json:"ai,omitempty"`
+	OwnerClaimKey           string          `json:"ow,omitempty"`
+	Owner                   *SemaphoreOwner `json:"oi,omitempty"`
+	OperationIdempotencyKey string          `json:"k,omitempty"`
+	EnvID                   uuid.UUID       `json:"e,omitempty"`
+	FunctionID              uuid.UUID       `json:"f,omitempty"`
+	AppID                   uuid.UUID       `json:"ai,omitempty"`
 
 	// SortedConstraints represents the list of constraints
 	// included in the request sorted to execute in the expected
@@ -73,7 +75,13 @@ func buildRequestState(req *CapacityAcquireRequest) (
 	string,
 	error,
 ) {
+	return buildRequestStateForOwner(req, "", nil)
+}
+
+func buildRequestStateForOwner(req *CapacityAcquireRequest, ownerKey string, owner *SemaphoreOwner) ([]byte, []ConstraintItem, map[string]string, string, error) {
 	state := &redisRequestState{
+		OwnerClaimKey:           ownerKey,
+		Owner:                   owner,
 		OperationIdempotencyKey: req.IdempotencyKey,
 		EnvID:                   req.EnvID,
 		FunctionID:              req.FunctionID,
@@ -173,6 +181,10 @@ type acquireScriptResponse struct {
 }
 
 func (r *redisCapacityManager) Acquire(ctx context.Context, req *CapacityAcquireRequest) (*CapacityAcquireResponse, errs.InternalError) {
+	return r.acquire(ctx, req, "", nil)
+}
+
+func (r *redisCapacityManager) acquire(ctx context.Context, req *CapacityAcquireRequest, ownerKey string, owner *SemaphoreOwner) (*CapacityAcquireResponse, errs.InternalError) {
 	l := logger.StdlibLogger(ctx)
 
 	requestID, err := ulid.New(ulid.Timestamp(r.clock.Now()), rand.Reader)
@@ -224,7 +236,7 @@ func (r *redisCapacityManager) Acquire(ctx context.Context, req *CapacityAcquire
 		initialLeaseIDs[i] = leaseID
 	}
 
-	requestState, sortedConstraints, hashedLeaseIdempotencyKeysMap, fingerprint, err := buildRequestState(req)
+	requestState, sortedConstraints, hashedLeaseIdempotencyKeysMap, fingerprint, err := buildRequestStateForOwner(req, ownerKey, owner)
 	if err != nil {
 		return nil, errs.Wrap(0, false, "could not build request state: %w", err)
 	}
@@ -359,6 +371,9 @@ func (r *redisCapacityManager) Acquire(ctx context.Context, req *CapacityAcquire
 	err = json.Unmarshal(rawRes, &parsedResponse)
 	if err != nil {
 		return nil, errs.Wrap(0, false, "invalid response structure: %w", err)
+	}
+	if parsedResponse.Status == 5 {
+		return nil, errs.Wrap(0, false, "%w", ErrSemaphoreOwnerClosed)
 	}
 	if operationIdempotencyHit {
 		parsedResponse.OperationIdempotencyHit = 1

@@ -46,6 +46,8 @@ enum ConstraintApiSemaphoreReleaseMode {
   CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_UNSPECIFIED = 0;
   CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_AUTO = 1;
   CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_MANUAL = 2;
+  reserved 3;
+  reserved "CONSTRAINT_API_SEMAPHORE_RELEASE_MODE_OWNED";
 }
 
 enum ConstraintApiRunProcessingMode {
@@ -315,12 +317,58 @@ message SemaphoreResponse {
   int64 capacity = 2;
 }
 
+message SemaphoreOwner {
+  string type = 1;
+  string id = 2;
+}
+
+message AcquireForOwnerRequest {
+  CapacityAcquireRequest acquire = 1;
+  SemaphoreOwner owner = 2;
+}
+
+message AddLeaseConstraintsForOwnerRequest {
+  AddLeaseConstraintsRequest update = 1;
+  SemaphoreOwner owner = 2;
+}
+
+message CloseSemaphoreOwnerRequest {
+  string account_id = 1;
+  SemaphoreOwner owner = 2;
+}
+
+message CloseSemaphoreOwnerResponse {}
+
+message SemaphoreOwnerCursor {
+  string shard = 1;
+  uint64 position = 2;
+}
+
+message SemaphoreOwnerRecord {
+  SemaphoreOwner owner = 1;
+  string account_id = 2;
+  string env_id = 3;
+  string function_id = 4;
+}
+
+message ListSemaphoreOwnersResponse {
+  string shard = 1;
+  SemaphoreOwnerCursor next = 2;
+  repeated SemaphoreOwnerRecord records = 3;
+}
+
 service ConstraintAPI {
   rpc Check(CapacityCheckRequest) returns (CapacityCheckResponse);
   rpc Acquire(CapacityAcquireRequest) returns (CapacityAcquireResponse);
   rpc ExtendLease(CapacityExtendLeaseRequest) returns (CapacityExtendLeaseResponse);
   rpc AddLeaseConstraints(AddLeaseConstraintsRequest) returns (AddLeaseConstraintsResponse);
   rpc Release(CapacityReleaseRequest) returns (CapacityReleaseResponse);
+
+  // Owner operations use separate RPCs so older servers reject them explicitly.
+  rpc AcquireForOwner(AcquireForOwnerRequest) returns (CapacityAcquireResponse);
+  rpc AddLeaseConstraintsForOwner(AddLeaseConstraintsForOwnerRequest) returns (AddLeaseConstraintsResponse);
+  rpc CloseSemaphoreOwner(CloseSemaphoreOwnerRequest) returns (CloseSemaphoreOwnerResponse);
+  rpc ListSemaphoreOwners(SemaphoreOwnerCursor) returns (ListSemaphoreOwnersResponse);
 
   // Semaphore management
   rpc SetSemaphoreCapacity(SemaphoreSetCapacityRequest) returns (SemaphoreResponse);

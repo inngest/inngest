@@ -226,6 +226,9 @@ func (ci ConstraintItem) Valid() error {
 		if ci.Semaphore.ID == "" {
 			return fmt.Errorf("semaphore constraint must include ID")
 		}
+		if ci.Semaphore.Release != SemaphoreReleaseAuto && ci.Semaphore.Release != SemaphoreReleaseManual {
+			return fmt.Errorf("semaphore constraint must use item or manual release")
+		}
 		if ci.Semaphore.Weight <= 0 {
 			return fmt.Errorf("semaphore constraint weight must be > 0")
 		}

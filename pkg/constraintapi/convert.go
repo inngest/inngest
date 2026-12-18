@@ -1214,3 +1214,17 @@ func CapacityReleaseResponseFromProto(pbResp *pb.CapacityReleaseResponse) (*Capa
 		OperationIdempotencyHit: pbResp.OperationIdempotencyHit,
 	}, nil
 }
+
+func SemaphoreOwnerToProto(owner *SemaphoreOwner) *pb.SemaphoreOwner {
+	if owner == nil {
+		return nil
+	}
+	return &pb.SemaphoreOwner{Type: owner.Type, Id: owner.ID}
+}
+
+func SemaphoreOwnerFromProto(owner *pb.SemaphoreOwner) *SemaphoreOwner {
+	if owner == nil {
+		return nil
+	}
+	return &SemaphoreOwner{Type: owner.GetType(), ID: owner.GetId()}
+}
