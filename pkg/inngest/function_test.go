@@ -196,6 +196,53 @@ func TestValidateDurations(t *testing.T) {
 			},
 			wantErr: "The debounce timeout of 'soon' is invalid",
 		},
+		{
+			name: "valid throttle period",
+			mutate: func(f *Function) {
+				f.Throttle = &Throttle{Limit: 1, Period: time.Second}
+			},
+		},
+		{
+			name: "sub-second throttle period",
+			mutate: func(f *Function) {
+				f.Throttle = &Throttle{Limit: 1, Period: 500 * time.Millisecond}
+			},
+			wantErr: "The throttle period of '500ms' is less than the min of: 1s",
+		},
+		{
+			name: "zero throttle period",
+			mutate: func(f *Function) {
+				f.Throttle = &Throttle{Limit: 1}
+			},
+			wantErr: "The throttle period of '0s' is less than the min of: 1s",
+		},
+		{
+			name: "valid rate limit period",
+			mutate: func(f *Function) {
+				f.RateLimit = &RateLimit{Limit: 1, Period: "1s"}
+			},
+		},
+		{
+			name: "sub-second rate limit period",
+			mutate: func(f *Function) {
+				f.RateLimit = &RateLimit{Limit: 1, Period: "500ms"}
+			},
+			wantErr: "period must be at least 1s",
+		},
+		{
+			name: "zero rate limit period",
+			mutate: func(f *Function) {
+				f.RateLimit = &RateLimit{Limit: 1, Period: "0s"}
+			},
+			wantErr: "period must be at least 1s",
+		},
+		{
+			name: "negative rate limit period",
+			mutate: func(f *Function) {
+				f.RateLimit = &RateLimit{Limit: 1, Period: "-1m"}
+			},
+			wantErr: "period must be at least 1s",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := Function{
