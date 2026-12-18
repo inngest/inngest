@@ -2153,6 +2153,487 @@ func TestReadyHub_MultiLeafRotationScopeEvictionAndSimClockRetreat(t *testing.T)
 	}
 }
 
+func TestReadyHub_SelectNextBoundedDeferralRelease(t *testing.T) {
+	t.Run("BurstOf500DueExpiredDeferrals", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+		clk := sim.NewSimClock(baseTime)
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+
+		nowMS := clk.NowMS()
+		const total = 500
+		for i := range total {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:                    queue.ReadyEventReady,
+				Pointer:                 testReadyHubPtrID(uint32(i+1), 1),
+				MinAtMS:                 nowMS - 100,
+				Count:                   1,
+				Priority:                100,
+				AwaitingConfirm:         true,
+				ProvisionalLeaseUntilMS: nowMS - int64(total-i),
+			})
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after seeding 500 deferrals: %v", err)
+		}
+
+		expectedBatches := (total + readyHubSelectDeferralReleaseBatch - 1) / readyHubSelectDeferralReleaseBatch
+		remaining := total
+		for call := 1; call <= expectedBatches; call++ {
+			ptr, _, nextWake, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatalf("SelectNext call %d returned ok=false (nextWake=%d), want due pick", call, nextWake)
+			}
+			if ptr == (queue.PointerKey{}) {
+				t.Fatalf("SelectNext call %d returned zero pointer", call)
+			}
+			released := min(remaining, readyHubSelectDeferralReleaseBatch)
+			remaining -= released
+
+			hub.mu.Lock()
+			gotDef := len(hub.deferred)
+			gotSel := hub.selectableCount
+			hub.mu.Unlock()
+			if gotDef != remaining {
+				t.Fatalf("after SelectNext call %d: deferred=%d, want %d", call, gotDef, remaining)
+			}
+			if gotSel != total-remaining {
+				t.Fatalf("after SelectNext call %d: selectable=%d, want %d", call, gotSel, total-remaining)
+			}
+			if err := hub.VerifyInvariants(); err != nil {
+				t.Fatalf("VerifyInvariants after SelectNext call %d: %v", call, err)
+			}
+		}
+	})
+
+	t.Run("FutureFirstBatchThenDueAndNonPositiveDeadlines", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 18, 18, 5, 0, 0, time.UTC)
+		clk := sim.NewSimClock(baseTime)
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+
+		nowMS := clk.NowMS()
+		const futureCount = readyHubSelectDeferralReleaseBatch + 72 // 200 future pointers
+		for i := range futureCount {
+			// Include non-positive deadlines (0 and negative) so even if a remaining
+			// expired deferral has deadline <= 0, nextWakeMS is strictly > 0 and <= nowMS.
+			dl := int64(0)
+			if i == 0 {
+				dl = -5
+			}
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:                    queue.ReadyEventReady,
+				Pointer:                 testReadyHubPtrID(uint32(i+1), 1),
+				MinAtMS:                 nowMS + 60_000,
+				Count:                   1,
+				Priority:                100,
+				AwaitingConfirm:         true,
+				ProvisionalLeaseUntilMS: dl,
+			})
+		}
+		duePtr := testReadyHubPtrID(9999, 1)
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:                    queue.ReadyEventReady,
+			Pointer:                 duePtr,
+			MinAtMS:                 nowMS - 10,
+			Count:                   1,
+			Priority:                100,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: nowMS - 1,
+		})
+
+		// First SelectNext releases only the first 128 future pointers (all deadline <= 0),
+		// leaving remaining expired deferrals with deadline == 0 -> nextWakeMS clamped to 1 (<= nowMS).
+		_, _, nextWake, _, ok := hub.SelectNext(nowMS, 0)
+		if ok {
+			t.Fatal("first SelectNext unexpectedly found due work in first 128 future deferrals")
+		}
+		if nextWake <= 0 || nextWake > nowMS {
+			t.Fatalf("first SelectNext nextWakeMS = %d, want in [1, %d]", nextWake, nowMS)
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after batch 1: %v", err)
+		}
+
+		// WaitForReady must return nil immediately while expired deferrals remain (must not park).
+		if err := hub.WaitForReady(context.Background(), 0, nextWake, time.Hour); err != nil {
+			t.Fatalf("WaitForReady with remaining expired deferrals = %v, want immediate nil", err)
+		}
+
+		// Second SelectNext releases the remaining 73 deferrals and picks duePtr.
+		gotPtr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok || gotPtr != duePtr {
+			t.Fatalf("second SelectNext = (%+v, ok=%v), want (%+v, true)", gotPtr, ok, duePtr)
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after batch 2: %v", err)
+		}
+	})
+
+	t.Run("ReleaseExpiredDeferralsStillDrainsAll", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 18, 18, 10, 0, 0, time.UTC)
+		clk := sim.NewSimClock(baseTime)
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+
+		nowMS := clk.NowMS()
+		const total = 500
+		for i := range total {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:                    queue.ReadyEventReady,
+				Pointer:                 testReadyHubPtrID(uint32(i+1), 1),
+				MinAtMS:                 nowMS - 10,
+				Count:                   1,
+				Priority:                100,
+				AwaitingConfirm:         true,
+				ProvisionalLeaseUntilMS: nowMS - 1,
+			})
+		}
+		hub.ReleaseExpiredDeferrals(nowMS)
+		hub.mu.Lock()
+		gotDef := len(hub.deferred)
+		gotSel := hub.selectableCount
+		hub.mu.Unlock()
+		if gotDef != 0 || gotSel != total {
+			t.Fatalf("after ReleaseExpiredDeferrals: deferred=%d selectable=%d, want 0 and %d", gotDef, gotSel, total)
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+	})
+}
+
+func TestReadyHub_WakeOneIfDue(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 18, 20, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+
+	// 1. Fast path with zero local waiters and no wakeSink is a safe no-op.
+	hub.WakeOneIfDue(nowMS, 0, true)
+	hub.WakeOneIfDue(nowMS, 0, false)
+
+	parkWaiter := func() chan error {
+		ch := make(chan error, 1)
+		go func() {
+			ch <- hub.WaitForReady(context.Background(), 0, 0, time.Hour)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for hub.WaiterCount() < 1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if hub.WaiterCount() < 1 {
+			t.Fatalf("waiter did not park; WaiterCount=%d", hub.WaiterCount())
+		}
+		return ch
+	}
+
+	// 2. With a parked waiter and no due work: force=false does NOT wake, force=true DOES wake.
+	wCh := parkWaiter()
+	hub.WakeOneIfDue(nowMS, 0, false)
+	select {
+	case err := <-wCh:
+		t.Fatalf("WakeOneIfDue(force=false) unexpectedly woke waiter with no due work: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	if hub.WaiterCount() != 1 {
+		t.Fatalf("WaiterCount = %d, want 1", hub.WaiterCount())
+	}
+	hub.WakeOneIfDue(nowMS, 0, true)
+	select {
+	case err := <-wCh:
+		if err != nil {
+			t.Fatalf("WakeOneIfDue(force=true) err = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WakeOneIfDue(force=true) did not wake parked waiter")
+	}
+
+	// 3. With due selectable work present: force=false wakes waiter.
+	futurePtr := testReadyHubPtrID(1, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:    queue.ReadyEventReady,
+		Pointer: futurePtr,
+		MinAtMS: nowMS + 500,
+		Count:   1,
+	})
+	wCh = parkWaiter()
+	hub.WakeOneIfDue(nowMS, 0, false) // still future at nowMS
+	select {
+	case err := <-wCh:
+		t.Fatalf("WakeOneIfDue woke waiter for future work: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	hub.WakeOneIfDue(nowMS+500, 0, false) // now due at nowMS+500
+	select {
+	case err := <-wCh:
+		if err != nil {
+			t.Fatalf("WakeOneIfDue(due) err = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WakeOneIfDue did not wake waiter when work became due")
+	}
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: futurePtr})
+
+	// 4. With only an expired deferral present: force=false wakes waiter so it can release & claim.
+	defPtr := testReadyHubPtrID(2, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:                    queue.ReadyEventReady,
+		Pointer:                 defPtr,
+		MinAtMS:                 nowMS + 100,
+		Count:                   1,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: nowMS + 100,
+	})
+	wCh = parkWaiter()
+	clk.Advance(100 * time.Millisecond)
+	hub.WakeOneIfDue(clk.NowMS(), 0, false)
+	select {
+	case err := <-wCh:
+		if err != nil {
+			t.Fatalf("WakeOneIfDue(expired deferral) err = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WakeOneIfDue did not wake waiter for expired deferral")
+	}
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: defPtr})
+
+	// 5. External wakeSink + externalWaiterCheck fast path.
+	var sinkWakes atomic.Int64
+	var extHasWaiters atomic.Bool
+	hub.SetWakeSink(func(wake int) {
+		if wake != 0 {
+			sinkWakes.Add(1)
+		}
+	})
+	hub.SetExternalWaiterCheck(extHasWaiters.Load)
+
+	// No local waiters and externalWaiterCheck=false -> fast path skips wakeSink.
+	hub.WakeOneIfDue(clk.NowMS(), 0, true)
+	if got := sinkWakes.Load(); got != 0 {
+		t.Fatalf("sinkWakes with no waiters = %d, want 0", got)
+	}
+
+	// externalWaiterCheck=true -> force=false without due work does not wake; force=true wakes once.
+	extHasWaiters.Store(true)
+	hub.WakeOneIfDue(clk.NowMS(), 0, false)
+	if got := sinkWakes.Load(); got != 0 {
+		t.Fatalf("sinkWakes with no due work = %d, want 0", got)
+	}
+	hub.WakeOneIfDue(clk.NowMS(), 0, true)
+	if got := sinkWakes.Load(); got != 1 {
+		t.Fatalf("sinkWakes with external waiter + force=true = %d, want 1", got)
+	}
+
+	// Resyncing suppresses wakeSink signals.
+	hub.SetResyncing(true)
+	hub.WakeOneIfDue(clk.NowMS(), 0, true)
+	if got := sinkWakes.Load(); got != 1 {
+		t.Fatalf("sinkWakes while resyncing = %d, want 1", got)
+	}
+	hub.SetResyncing(false)
+	// SetResyncing(false) broadcasts (-1) to wakeSink; reset counter to test nil externalWaiterCheck.
+	sinkWakes.Store(0)
+	hub.SetExternalWaiterCheck(nil)
+	hub.WakeOneIfDue(clk.NowMS(), 0, true)
+	if got := sinkWakes.Load(); got != 1 {
+		t.Fatalf("sinkWakes with wakeSink and nil externalWaiterCheck = %d, want 1", got)
+	}
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}
+
+func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 18, 30, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	sc := newScopeControl()
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+	hub.SetPriorityResolver(sc.ResolvePriority)
+
+	nowMS := clk.NowMS()
+	makePtr := func(l1ID, l2ID, l3ID, l4ID uint32, bucket uint64) queue.PointerKey {
+		var l1, l2, l3, l4 [16]byte
+		binary.BigEndian.PutUint32(l1[12:], l1ID)
+		binary.BigEndian.PutUint32(l2[12:], l2ID)
+		binary.BigEndian.PutUint32(l3[12:], l3ID)
+		if l4ID != 0 {
+			binary.BigEndian.PutUint32(l4[12:], l4ID)
+		}
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: l1, L2: l2, L3: l3, L4: l4},
+			BucketID: bucket,
+		}
+	}
+	scopeID := func(id uint32) [16]byte {
+		var b [16]byte
+		binary.BigEndian.PutUint32(b[12:], id)
+		return b
+	}
+
+	// Tenant A (L1=1, L2=10, L3=100): 10 L4 groups (<= readyHubPriorityBatchThreshold),
+	// spanning solo (1), small (3), and inner B+Tree (10) tiers.
+	for i := uint32(1); i <= 10; i++ {
+		buckets := uint64(1)
+		if i == 2 {
+			buckets = 3
+		} else if i == 3 {
+			buckets = 10
+		}
+		for b := uint64(1); b <= buckets; b++ {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  makePtr(1, 10, 100, i, b),
+				MinAtMS:  nowMS - 10,
+				Count:    1,
+				Priority: 100,
+			})
+		}
+	}
+
+	// Tenant B (L1=2, L2=20, L3=200 & 201): 120 L4 groups (> readyHubPriorityBatchThreshold,
+	// forcing a multi-leaf outer groupTree) spanning solo, small, and inner B+Tree tiers.
+	for i := uint32(1); i <= 120; i++ {
+		l3 := uint32(200)
+		if i > 60 {
+			l3 = 201
+		}
+		buckets := uint64(1)
+		if i%20 == 0 {
+			buckets = 3
+		} else if i%30 == 0 {
+			buckets = 10
+		}
+		for b := uint64(1); b <= buckets; b++ {
+			hub.OnReadyEvent(queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  makePtr(2, 20, l3, 1000+i, b),
+				MinAtMS:  nowMS - 10,
+				Count:    1,
+				Priority: 100,
+			})
+		}
+	}
+
+	// Mixed-ancestor group (L4=0) with entries from both Tenant A and Tenant B.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  makePtr(1, 10, 100, 0, 1),
+		MinAtMS:  nowMS - 20,
+		Count:    1,
+		Priority: 100,
+	})
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  makePtr(2, 20, 200, 0, 2),
+		MinAtMS:  nowMS - 5,
+		Count:    1,
+		Priority: 100,
+	})
+
+	// Add 1 future sentinel so groupTree.prefixWeight populates its prefix cache.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  makePtr(9, 90, 900, 9999, 1),
+		MinAtMS:  nowMS + 60_000,
+		Count:    1,
+		Priority: 100,
+	})
+
+	hub.mu.Lock()
+	if hub.groupTree.rootInternal == nil {
+		hub.mu.Unlock()
+		t.Fatal("expected multi-leaf outer groupTree for 132 L4 groups")
+	}
+	hub.mu.Unlock()
+
+	// Prime the prefixWeight cache via weighted SelectNext.
+	for range queue.EarliestDuePickInterval + 1 {
+		if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+	}
+
+	// 1. Small batch (<= 16 groups): L1 change on Tenant A (10 groups + mixed L4=0).
+	sc.ApplySetPriority(queue.ScopeLevelL1, scopeID(1), queue.PointerKey{}, 250, 1, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL1, scopeID(1), queue.PointerKey{})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after Tenant A L1 change (<=16): %v", err)
+	}
+
+	// 2. Large batch (> 16 groups): L1 change on Tenant B (120 groups + mixed L4=0).
+	sc.ApplySetPriority(queue.ScopeLevelL1, scopeID(2), queue.PointerKey{}, 40, 2, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL1, scopeID(2), queue.PointerKey{})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after Tenant B L1 change (>16): %v", err)
+	}
+
+	// Re-prime prefix cache, then apply L2 and L3 changes on Tenant B (>16 groups each).
+	for range queue.EarliestDuePickInterval + 1 {
+		hub.SelectNext(nowMS, 0)
+	}
+	sc.ApplySetPriority(queue.ScopeLevelL2, scopeID(20), queue.PointerKey{}, 25, 3, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL2, scopeID(20), queue.PointerKey{})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after Tenant B L2 change (>16): %v", err)
+	}
+
+	sc.ApplySetPriority(queue.ScopeLevelL3, scopeID(200), queue.PointerKey{}, 10, 4, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL3, scopeID(200), queue.PointerKey{})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after Tenant B L3=200 change (>16): %v", err)
+	}
+
+	// Verify exact weights in Tenant B: L3=200 groups have prio 10, L3=201 groups inherit L2=25.
+	hub.mu.Lock()
+	g200 := hub.groups[scopeID(1001)]
+	g201 := hub.groups[scopeID(1061)]
+	if g200.treeWeight != 10 {
+		w := g200.treeWeight
+		hub.mu.Unlock()
+		t.Fatalf("L3=200 solo group treeWeight = %d, want 10", w)
+	}
+	if g201.treeWeight != 25 {
+		w := g201.treeWeight
+		hub.mu.Unlock()
+		t.Fatalf("L3=201 solo group treeWeight = %d, want 25", w)
+	}
+	hub.mu.Unlock()
+
+	// 3. Boost Tenant A L3=100 (<= 16 groups) to 5000 and verify weighted selection strongly favors Tenant A.
+	sc.ApplySetPriority(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{}, 5000, 5, true)
+	hub.OnScopePriorityChanged(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after Tenant A L3 boost: %v", err)
+	}
+
+	tenantAHits := 0
+	weightedCalls := 0
+	for range 2000 {
+		seq := hub.SelectSeq()
+		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+		if seq%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		weightedCalls++
+		if ptr.Scope.L1 == scopeID(1) {
+			tenantAHits++
+		}
+	}
+	// Tenant A total weight is 10 groups (8*1 + 3 + 4 = 15 capped buckets * 5000 = 75000) + L4=0 (2*5000=10000) = 85000
+	// vs Tenant B total weight ~2600 -> Tenant A must get >90% of weighted picks.
+	if share := float64(tenantAHits) / float64(weightedCalls); share < 0.90 {
+		t.Fatalf("Tenant A weighted pick share = %.3f (%d/%d), want >= 0.90", share, tenantAHits, weightedCalls)
+	}
+}
+
 func BenchmarkReadyHubSelectNextBurst(b *testing.B) {
 	for _, numScopes := range []int{1_000, 10_000, 50_000, 100_000} {
 		b.Run(fmt.Sprintf("G=%d", numScopes), func(b *testing.B) {

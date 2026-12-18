@@ -53,6 +53,14 @@ const (
 	// readyWeightTree demotes back to the compact sorted slice, avoiding leaf
 	// allocation churn when scope cardinality oscillates around readyGroupSmallMax.
 	readyGroupSmallDemote = 4
+	// readyHubSelectDeferralReleaseBatch caps how many expired deferrals a
+	// single SelectNext call releases back into the selectable index under
+	// ReadyHub.mu, bounding lock hold time during mass lease-expiry bursts.
+	readyHubSelectDeferralReleaseBatch = 128
+	// readyHubPriorityBatchThreshold is the number of outer group weight changes
+	// above which OnScopePriorityChanged switches from per-group O(log G)
+	// updateWeight calls to a single O(G) bottom-up refreshWeights pass.
+	readyHubPriorityBatchThreshold = 16
 )
 
 var (
@@ -632,6 +640,7 @@ type ReadyHub struct {
 	waitHead            *readyWaiter
 	waitTail            *readyWaiter
 	waitCount           int
+	waitCountAtomic     atomic.Int64 // mirrors waitCount for lock-free WaiterCount and WakeOneIfDue
 	wakeSink            atomic.Pointer[func(wake int)]
 	externalWaiterCheck atomic.Pointer[func() bool]
 	pendingSinkWake     int
@@ -1907,6 +1916,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 	if got := h.rotLenAtomic.Load(); got != int32(h.rotLen) {
 		return fmt.Errorf("readyHub: rotLenAtomic (%d) != rotLen (%d)", got, h.rotLen)
 	}
+	if got := h.waitCountAtomic.Load(); got != int64(h.waitCount) {
+		return fmt.Errorf("readyHub: waitCountAtomic (%d) != waitCount (%d)", got, h.waitCount)
+	}
 	if h.rotLen > h.rotationQueueCap() {
 		return fmt.Errorf("readyHub: rotation queue len (%d) exceeds cap (%d)", h.rotLen, h.rotationQueueCap())
 	}
@@ -1959,13 +1971,31 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 			}
 		}
 	case queue.ScopeLevelL1, queue.ScopeLevelL2, queue.ScopeLevelL3:
+		var smallChanged [readyHubPriorityBatchThreshold]*l4ReadyGroup
+		changedN := 0
+		needBulkRefresh := false
 		for _, g := range h.groups {
 			if g.mixedAncestors || pointerMatchesScope(g.earliestEntry().ptr, level, scopeID) {
 				h.refreshGroupWeightsLocked(g)
 				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
-					h.groupTree.updateWeight(g.treeKey(), w)
 					g.treeWeight = w
+					if changedN < len(smallChanged) {
+						smallChanged[changedN] = g
+						changedN++
+					} else {
+						needBulkRefresh = true
+					}
 				}
+			}
+		}
+		if needBulkRefresh {
+			h.groupTree.refreshWeights(func(g *l4ReadyGroup) uint64 {
+				return g.treeWeight
+			})
+		} else {
+			for i := range changedN {
+				g := smallChanged[i]
+				h.groupTree.updateWeight(g.treeKey(), g.treeWeight)
 			}
 		}
 	default:
@@ -2518,7 +2548,7 @@ func (h *ReadyHub) ReleaseExpiredDeferrals(nowMS int64) {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	before := h.selectableCount
-	h.releaseExpiredDeferralsLocked(nowMS)
+	h.releaseExpiredDeferralsLocked(nowMS, 0)
 	if !h.resyncing.Load() {
 		for i := before; i < h.selectableCount; i++ {
 			h.wakeOneLocked()
@@ -2526,8 +2556,20 @@ func (h *ReadyHub) ReleaseExpiredDeferrals(nowMS int64) {
 	}
 }
 
-func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64) int64 {
+func (h *ReadyHub) hasExpiredDeferralLocked(nowMS int64) bool {
+	return len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS
+}
+
+// releaseExpiredDeferralsLocked moves up to maxRelease expired deferred entries
+// back into the selectable index (maxRelease <= 0 drains all expired entries).
+// Returns the earliest remaining deferral deadline clamped to >= 1 when any
+// deferred entries remain, or 0 when deferredHeap is empty.
+func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64, maxRelease int) int64 {
+	released := 0
 	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
+		if maxRelease > 0 && released >= maxRelease {
+			break
+		}
 		e := h.deferredHeap[0]
 		h.removeDeferredLocked(e)
 		e.awaitingConfirm = false
@@ -2537,9 +2579,14 @@ func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64) int64 {
 			e.ver = h.nextVer
 			h.pushSelectableLocked(e)
 		}
+		released++
 	}
 	if len(h.deferredHeap) > 0 {
-		return h.deferredHeap[0].confirmDeadlineMS
+		earliest := h.deferredHeap[0].confirmDeadlineMS
+		if earliest <= 0 {
+			return 1
+		}
+		return earliest
 	}
 	return 0
 }
@@ -2602,9 +2649,7 @@ func (h *ReadyHub) SelectSeq() uint64 {
 
 // WaiterCount returns the number of currently parked WaitForReady* callers.
 func (h *ReadyHub) WaiterCount() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.waitCount
+	return int(h.waitCountAtomic.Load())
 }
 
 func wakeAtFromMinMS(minAtMS, lookaheadMS int64) int64 {
@@ -2642,7 +2687,7 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 		return queue.PointerKey{}, 0, 0, 0, false
 	}
 
-	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS)
+	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS, readyHubSelectDeferralReleaseBatch)
 	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
 
 	minG, hasAny := h.groupTree.min()
@@ -2724,6 +2769,46 @@ func (h *ReadyHub) WakeOne() {
 	h.mu.Lock()
 	h.wakeOneLocked()
 	h.unlockAndNotify()
+}
+
+func (h *ReadyHub) hasPotentialWaiters() bool {
+	if h.waitCountAtomic.Load() > 0 {
+		return true
+	}
+	if h.wakeSink.Load() == nil {
+		return false
+	}
+	if check := h.externalWaiterCheck.Load(); check != nil {
+		return (*check)()
+	}
+	// A wakeSink is registered without an externalWaiterCheck predicate, so we
+	// cannot prove no external waiter is listening; take the locked path.
+	return true
+}
+
+// WakeOneIfDue wakes a single parked waiter (and signals any registered wakeSink)
+// when force is true or ReadyHub currently has due selectable work, an expired
+// deferral pending release, or a pending external overflow probe at
+// (nowMS, lookaheadMS).
+//
+// When no local waiters are parked and no external waiters can be listening,
+// WakeOneIfDue returns immediately without acquiring ReadyHub.mu. Otherwise it
+// combines the readiness check and wake into a single ReadyHub.mu acquisition.
+func (h *ReadyHub) WakeOneIfDue(nowMS, lookaheadMS int64, force bool) {
+	if !h.hasPotentialWaiters() || h.closed.Load() || h.resyncing.Load() {
+		return
+	}
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() || h.resyncing.Load() || !h.hasPotentialWaiters() {
+		return
+	}
+	if force ||
+		h.hasDueWorkLocked(claimCutoffMS(nowMS, lookaheadMS)) ||
+		h.hasExpiredDeferralLocked(nowMS) ||
+		h.HasPendingExternalProbeAt(nowMS, lookaheadMS) {
+		h.wakeOneLocked()
+	}
 }
 
 // WakeAll wakes every sleeping WaitForReady* caller (used on Fence after
@@ -3038,6 +3123,7 @@ func (h *ReadyHub) enqueueWaiterLocked(w *readyWaiter) {
 	}
 	h.waitTail = w
 	h.waitCount++
+	h.waitCountAtomic.Store(int64(h.waitCount))
 }
 
 func (h *ReadyHub) unlinkWaiterLocked(w *readyWaiter) {
@@ -3058,6 +3144,7 @@ func (h *ReadyHub) unlinkWaiterLocked(w *readyWaiter) {
 	w.next = nil
 	w.linked = false
 	h.waitCount--
+	h.waitCountAtomic.Store(int64(h.waitCount))
 }
 
 func (h *ReadyHub) wakeOneLocked() {
@@ -3172,7 +3259,7 @@ func (h *ReadyHub) waitForReadyWithAbortAt(
 	if cur := h.clock.NowMS(); cur > nowMS {
 		nowMS = cur
 	}
-	if !h.resyncing.Load() && h.hasDueWorkLocked(claimCutoffMS(nowMS, lookaheadMS)) {
+	if !h.resyncing.Load() && (h.hasDueWorkLocked(claimCutoffMS(nowMS, lookaheadMS)) || h.hasExpiredDeferralLocked(nowMS)) {
 		h.mu.Unlock()
 		return nil
 	}

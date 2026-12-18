@@ -891,3 +891,289 @@ func TestClaimWorkWallAbortAndCheckPrimaryWrite(t *testing.T) {
 		t.Fatalf("replay.Len() = %d, exceeds maxEntries=32", replay.Len())
 	}
 }
+
+func TestClaimWork_BoundedDeferralReleaseFindsDuePastFirstBatch(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 18, 19, 0, 0, 0, time.UTC)
+	clk, hub, tbl, deps := newTestClaimWorkEnv(t, baseTime)
+	nowMS := clk.NowMS()
+
+	const futureCount = readyHubSelectDeferralReleaseBatch + 72 // 200 > 128 batch cap
+	for i := range futureCount {
+		ptr := testReadyHubPtrID(uint32(i+1), 1)
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("fut-%d", i)),
+			AtMS:    nowMS + 60_000,
+		}); err != nil {
+			t.Fatalf("Enqueue future %d: %v", i, err)
+		}
+		hub.DeferTransient(ptr, nowMS-int64(futureCount-i+10))
+	}
+
+	duePtr1 := testReadyHubPtrID(9001, 1)
+	duePtr2 := testReadyHubPtrID(9002, 1)
+	for idx, ptr := range []queue.PointerKey{duePtr1, duePtr2} {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("due-%d", idx+1)),
+			AtMS:    nowMS - 10,
+		}); err != nil {
+			t.Fatalf("Enqueue due %d: %v", idx+1, err)
+		}
+	}
+
+	// 1. RunClaimWork with MaxWait=0 (non-blocking) must drain past the 200 future-due
+	// expired deferrals and immediately claim duePtr1 without advancing SimClock.
+	hub.DeferTransient(duePtr1, nowMS-2)
+	hub.DeferTransient(duePtr2, nowMS-1)
+	resp, err := RunClaimWork(ctx, deps, queue.ClaimWorkReq{
+		MaxItems:    1,
+		Provisional: true,
+		LeaseTTLMS:  5000,
+		MaxWait:     0,
+		OwnerID:     [16]byte{1},
+	})
+	if err != nil {
+		t.Fatalf("RunClaimWork(MaxWait=0): %v", err)
+	}
+	if len(resp.Items) != 1 || (resp.Pointer != duePtr1 && resp.Pointer != duePtr2) {
+		t.Fatalf("RunClaimWork got (%+v, items=%d), want one of duePtr1/duePtr2", resp.Pointer, len(resp.Items))
+	}
+
+	// 2. Re-defer the 200 future pointers and the remaining due pointer; TryClaimWorkOnce
+	// must also spin past the first 128-entry batch and immediately claim the remaining due item.
+	remPtr := duePtr2
+	if resp.Pointer == duePtr2 {
+		remPtr = duePtr1
+	}
+	for i := range futureCount {
+		hub.DeferTransient(testReadyHubPtrID(uint32(i+1), 1), nowMS-int64(futureCount-i+10))
+	}
+	hub.DeferTransient(remPtr, nowMS-1)
+
+	tr, err := TryClaimWorkOnce(ctx, deps, queue.ClaimWorkReq{
+		MaxItems:    1,
+		Provisional: true,
+		LeaseTTLMS:  5000,
+		OwnerID:     [16]byte{2},
+	})
+	if err != nil {
+		t.Fatalf("TryClaimWorkOnce: %v", err)
+	}
+	if len(tr.Resp.Items) != 1 || tr.Resp.Pointer != remPtr {
+		t.Fatalf("TryClaimWorkOnce got (%+v, items=%d), want %+v", tr.Resp.Pointer, len(tr.Resp.Items), remPtr)
+	}
+}
+
+func TestClaimWork_ConcurrentWaitersWakeOneIfDueNoLostWakeup(t *testing.T) {
+	t.Run("NonProvisionalSameAtMSCascade", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sys.NewRealClock()
+		hub := NewReadyHub(clk, 64, 4)
+		defer hub.Close()
+
+		ll := NewLocalLog()
+		tbl, err := NewTable(TableOptions{
+			VShard:   1,
+			Log:      ll,
+			Clock:    clk,
+			Observer: hub,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		defer func() { _ = tbl.Close() }()
+		ll.BindTable(tbl)
+		tbl.SyncReadyHub(hub)
+
+		deps := ClaimWorkDeps{
+			Clock: clk,
+			Hub:   hub,
+			WithTable: func(fn func(*Table) error) error {
+				return fn(tbl)
+			},
+		}
+
+		const (
+			numWaiters = 8
+			numItems   = 16
+		)
+		var (
+			claimedCount atomic.Int32
+			mu           sync.Mutex
+			seen         = make(map[string]int, numItems)
+			errCh        = make(chan error, numWaiters)
+			wg           sync.WaitGroup
+		)
+		claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		for w := range numWaiters {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				var owner [16]byte
+				owner[0] = byte(id + 1)
+				for claimedCount.Load() < numItems {
+					resp, cErr := RunClaimWork(claimCtx, deps, queue.ClaimWorkReq{
+						OwnerID:     owner,
+						ClientID:    fmt.Sprintf("w-%d", id),
+						MaxItems:    1,
+						Provisional: false,
+						LeaseTTLMS:  5000,
+						MaxWait:     2 * time.Second,
+					})
+					if cErr != nil {
+						if errors.Is(cErr, context.Canceled) {
+							return
+						}
+						errCh <- cErr
+						return
+					}
+					for _, it := range resp.Items {
+						mu.Lock()
+						seen[string(it.ItemID)]++
+						mu.Unlock()
+						if claimedCount.Add(1) >= numItems {
+							cancel()
+							return
+						}
+					}
+				}
+			}(w)
+		}
+
+		waitForHubWaiters(t, hub, numWaiters)
+
+		// Enqueue all items with the exact same AtMS on a single pointer so only the
+		// first enqueue fires an edge-triggered OnReadyEvent; WakeOneIfDue must
+		// cascade wakes across all parked waiters for the remaining items.
+		ptr := testReadyHubPtr(1, 1)
+		sameAt := clk.NowMS() - 10
+		for i := range numItems {
+			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("same-at-%d", i)),
+				AtMS:    sameAt,
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+
+		wg.Wait()
+		close(errCh)
+		for cErr := range errCh {
+			t.Fatalf("RunClaimWork error: %v", cErr)
+		}
+		if got := claimedCount.Load(); got != numItems {
+			t.Fatalf("claimedCount = %d, want %d", got, numItems)
+		}
+		if len(seen) != numItems {
+			t.Fatalf("unique claimed items = %d, want %d", len(seen), numItems)
+		}
+	})
+
+	t.Run("ProvisionalMultiPointerCascade", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sys.NewRealClock()
+		hub := NewReadyHub(clk, 64, 4)
+		defer hub.Close()
+
+		ll := NewLocalLog()
+		tbl, err := NewTable(TableOptions{
+			VShard:   1,
+			Log:      ll,
+			Clock:    clk,
+			Observer: hub,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		defer func() { _ = tbl.Close() }()
+		ll.BindTable(tbl)
+		tbl.SyncReadyHub(hub)
+
+		deps := ClaimWorkDeps{
+			Clock: clk,
+			Hub:   hub,
+			WithTable: func(fn func(*Table) error) error {
+				return fn(tbl)
+			},
+		}
+
+		const (
+			numWaiters = 8
+			numItems   = 24
+		)
+		var (
+			claimedCount atomic.Int32
+			mu           sync.Mutex
+			seen         = make(map[string]int, numItems)
+			errCh        = make(chan error, numWaiters)
+			wg           sync.WaitGroup
+		)
+		claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		for w := range numWaiters {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				var owner [16]byte
+				owner[0] = byte(id + 1)
+				for claimedCount.Load() < numItems {
+					resp, cErr := RunClaimWork(claimCtx, deps, queue.ClaimWorkReq{
+						OwnerID:     owner,
+						ClientID:    fmt.Sprintf("pw-%d", id),
+						MaxItems:    1,
+						Provisional: true,
+						LeaseTTLMS:  5000,
+						MaxWait:     2 * time.Second,
+					})
+					if cErr != nil {
+						if errors.Is(cErr, context.Canceled) {
+							return
+						}
+						errCh <- cErr
+						return
+					}
+					for _, it := range resp.Items {
+						mu.Lock()
+						seen[string(it.ItemID)]++
+						mu.Unlock()
+						if claimedCount.Add(1) >= numItems {
+							cancel()
+							return
+						}
+					}
+				}
+			}(w)
+		}
+
+		waitForHubWaiters(t, hub, numWaiters)
+
+		nowMS := clk.NowMS()
+		for i := range numItems {
+			if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: testReadyHubPtrID(uint32(i+1), 1),
+				ItemID:  []byte(fmt.Sprintf("prov-%d", i)),
+				AtMS:    nowMS - 10,
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+
+		wg.Wait()
+		close(errCh)
+		for cErr := range errCh {
+			t.Fatalf("RunClaimWork error: %v", cErr)
+		}
+		if got := claimedCount.Load(); got != numItems {
+			t.Fatalf("claimedCount = %d, want %d", got, numItems)
+		}
+		if len(seen) != numItems {
+			t.Fatalf("unique claimed items = %d, want %d", len(seen), numItems)
+		}
+	})
+}

@@ -630,6 +630,12 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+		if !ok && nextWakeMS > 0 && nextWakeMS <= nowMS {
+			// SelectNext hit its bounded deferral-release batch cap while more
+			// expired deferrals remain; retry immediately to drain the next batch
+			// without stalling ReadyHub.mu or falling into Table/probe scans.
+			continue
+		}
 		coldDeferred := false
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
@@ -797,12 +803,9 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				// ready pointer), wake the next sleeping ClaimWork waiter so it
 				// doesn't sleep its full timeout after an edge-triggered enqueue
 				// with the same AtMS.
-				if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
-					(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
-					deps.Hub.HasDueWork(nowMS, req.LookaheadMS) ||
-					deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
-					deps.Hub.WakeOne()
-				}
+				hasRemainingDue := batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
+					(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)
+				deps.Hub.WakeOneIfDue(nowMS, req.LookaheadMS, hasRemainingDue)
 				return out, nil
 			}
 
@@ -1033,6 +1036,12 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+		if !ok && nextWakeMS > 0 && nextWakeMS <= nowMS {
+			// SelectNext hit its bounded deferral-release batch cap while more
+			// expired deferrals remain; spin to release the next batch (capped by
+			// maxTryClaimWorkSpins, after which ShouldRetryImmediate is returned).
+			continue
+		}
 		coldDeferred := false
 		if !ok {
 			promoted := 0
@@ -1194,12 +1203,9 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 			}
 			maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
-			if (batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
-				(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)) ||
-				deps.Hub.HasDueWork(nowMS, req.LookaheadMS) ||
-				deps.Hub.HasPendingExternalProbeAt(nowMS, req.LookaheadMS) {
-				deps.Hub.WakeOne()
-			}
+			hasRemainingDue := batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&
+				(batchResp.NextAtMS == 0 || batchResp.NextAtMS <= nowMS+req.LookaheadMS)
+			deps.Hub.WakeOneIfDue(nowMS, req.LookaheadMS, hasRemainingDue)
 			return TryClaimWorkResult{Resp: out}, nil
 		}
 
