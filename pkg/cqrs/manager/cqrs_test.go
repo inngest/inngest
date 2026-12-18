@@ -298,7 +298,7 @@ func TestCQRSGetAppByURLStoredBeforeNormalization(t *testing.T) {
 	// Store the URL as given, the way it was saved before port-less
 	// 127.0.0.1 URLs were normalized to localhost.
 	oldID := uuid.New()
-	oldURL := "http://127.0.0.1/api/inngest"
+	oldURL := "http://127.0.0.1/api/inngest?a=1&b=2"
 	_, err := cm.(wrapper).q.UpsertApp(ctx, dbpkg.UpsertAppParams{
 		ID:       oldID,
 		Name:     "Old App",
@@ -308,10 +308,21 @@ func TestCQRSGetAppByURLStoredBeforeNormalization(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	app, err := cm.GetAppByURL(ctx, envID, oldURL)
-	require.NoError(t, err)
-	assert.Equal(t, oldID, app.ID)
-	assert.Equal(t, oldURL, app.Url)
+	// Lookups that found the row before still find it, including ones with
+	// internal query params or a reordered query.
+	for _, lookup := range []string{
+		oldURL,
+		"http://127.0.0.1/api/inngest?a=1&b=2&probe=1",
+		"http://127.0.0.1/api/inngest?a=1&b=2&deployId=x",
+		"http://127.0.0.1/api/inngest?b=2&a=1",
+	} {
+		t.Run(lookup, func(t *testing.T) {
+			app, err := cm.GetAppByURL(ctx, envID, lookup)
+			require.NoError(t, err)
+			assert.Equal(t, oldID, app.ID)
+			assert.Equal(t, oldURL, app.Url)
+		})
+	}
 
 	// A new app is stored and found under the normalized URL.
 	newID := uuid.New()
@@ -323,7 +334,7 @@ func TestCQRSGetAppByURLStoredBeforeNormalization(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	app, err = cm.GetAppByURL(ctx, envID, "http://localhost/api/other")
+	app, err := cm.GetAppByURL(ctx, envID, "http://localhost/api/other")
 	require.NoError(t, err)
 	assert.Equal(t, newID, app.ID)
 	assert.Equal(t, "http://localhost/api/other", app.Url)

@@ -1377,9 +1377,11 @@ func (w wrapper) GetAppByURL(ctx context.Context, envID uuid.UUID, url string) (
 	normalized := util.NormalizeAppURL(url, forceHTTPS)
 
 	app, err := w.q.GetAppByURL(ctx, normalized)
-	if errors.Is(err, sql.ErrNoRows) && normalized != url {
-		// An app saved before a normalization change keeps its old URL.
-		app, err = w.q.GetAppByURL(ctx, url)
+	legacy := util.LegacyNormalizeAppURL(url, forceHTTPS)
+	if errors.Is(err, sql.ErrNoRows) && legacy != normalized {
+		// An app saved before port-less 127.0.0.1 and 0.0.0.0 were mapped to
+		// localhost keeps its old URL.
+		app, err = w.q.GetAppByURL(ctx, legacy)
 	}
 	if err != nil {
 		return nil, err
