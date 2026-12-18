@@ -512,3 +512,82 @@ func TestLoadTraceOutputReturnsDecodeError(t *testing.T) {
 	require.Nil(t, result)
 	require.Error(t, err)
 }
+
+func TestValidRunsCursor(t *testing.T) {
+	encodeCursor := func(t *testing.T, id string, cursors map[string]cqrs.TraceCursor) string {
+		t.Helper()
+		encoded, err := (&cqrs.TracePageCursor{
+			ID:      id,
+			Cursors: cursors,
+		}).Encode()
+		require.NoError(t, err)
+		return encoded
+	}
+
+	defaultCursors := map[string]cqrs.TraceCursor{
+		"start_time": {Field: "start_time", Value: int64(1700000000000000)},
+	}
+
+	tests := []struct {
+		name   string
+		cursor string
+		want   bool
+	}{
+		{
+			name:   "valid uppercase ULID",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CY", defaultCursors),
+			want:   true,
+		},
+		{
+			name:   "valid lowercase ULID",
+			cursor: encodeCursor(t, "01hp1zx8m3ng9vp6qn0xk7j4cy", defaultCursors),
+			want:   true,
+		},
+		{
+			name:   "empty ID",
+			cursor: encodeCursor(t, "", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "missing cursors map",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CY", nil),
+			want:   false,
+		},
+		{
+			name:   "invalid base64",
+			cursor: "not-a-cursor",
+			want:   false,
+		},
+		{
+			name:   "invalid ULID characters",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4C!", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "invalid Crockford base32 character",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CI", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "wrong ULID length",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4C", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "overflow ULID",
+			cursor: encodeCursor(t, "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "SQLi-style ID",
+			cursor: encodeCursor(t, "x')))) UNION ALL SELECT 1 --", defaultCursors),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, validRunsCursor(tc.cursor))
+		})
+	}
+}

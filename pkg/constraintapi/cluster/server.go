@@ -405,6 +405,10 @@ func (n *Node) onRequests(first Message, s Stream) {
 // the shard and whether resp must wait for that shard's commit handle.
 func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *Response, q *Request) (shard int, waits bool) {
 	p.ID = q.ID
+	if q.Op == OpAddLeaseConstraints && tbl.ActiveProtocol() < leaseConstraintsProtocol {
+		p.Err = &ResponseError{Message: constraintapi.ErrAddLeaseConstraintsUnsupported.Error()}
+		return -1, false
+	}
 	account, ok := q.account()
 	if !ok {
 		p.Err = &ResponseError{Message: "cluster: request has no body for its op"}
@@ -459,6 +463,15 @@ func (n *Node) serve(base context.Context, tbl *Table, batches []shardBatch, p *
 			return shard, false
 		}
 		p.Extend = resp
+		waits = resp.LeaseID != nil && q.Extend.CommitLevel != constraintapi.CommitLevelPrimary
+	case OpAddLeaseConstraints:
+		resp, exhausted, ierr := mgr.AddLeaseConstraints(ctx, q.Extend, q.LeaseConstraints)
+		if ierr != nil {
+			p.Err = respErr(ierr)
+			return shard, false
+		}
+		p.Extend = resp
+		p.ExhaustedLeaseConstraints = exhausted
 		waits = resp.LeaseID != nil && q.Extend.CommitLevel != constraintapi.CommitLevelPrimary
 	case OpRelease:
 		resp, ierr := mgr.Release(ctx, q.Release)

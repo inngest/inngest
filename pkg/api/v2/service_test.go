@@ -1204,13 +1204,35 @@ func TestService_ListRuns(t *testing.T) {
 	})
 
 	t.Run("validates cursor", func(t *testing.T) {
-		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
-		resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
-			Cursor: new("not-a-cursor"),
-		})
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
 
-		require.Nil(t, resp)
-		require.ErrorContains(t, err, "Cursor is invalid")
+		for _, tc := range []struct {
+			name   string
+			cursor string
+		}{
+			{name: "malformed", cursor: "not-a-cursor"},
+			{name: "non-ULID SQLi cursor ID", cursor: sqliCursor},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reader := &mockRunProvider{}
+				service := NewService(ServiceOptions{Runs: reader})
+				resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+					Cursor: new(tc.cursor),
+				})
+
+				require.Nil(t, resp)
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+				require.ErrorContains(t, err, "Cursor is invalid")
+				reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+			})
+		}
 	})
 
 	t.Run("uses a provider cursor for an empty continuing page", func(t *testing.T) {
@@ -1320,6 +1342,29 @@ func TestService_ListFunctionRuns(t *testing.T) {
 
 		require.Nil(t, resp)
 		require.ErrorContains(t, err, apiv2base.ErrorQueryTooLong)
+	})
+
+	t.Run("rejects cursor with non-ULID ID", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		reader := &mockRunProvider{}
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListFunctionRuns(t.Context(), &apiv2.ListFunctionRunsRequest{
+			AppId:      "my-app",
+			FunctionId: "test-fn",
+			Cursor:     new(sqliCursor),
+		})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+		require.ErrorContains(t, err, "Cursor is invalid")
+		reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
 	})
 }
 
@@ -1599,6 +1644,28 @@ func TestService_GetEventRuns(t *testing.T) {
 
 		require.Nil(t, resp)
 		require.ErrorContains(t, err, "Cursor is invalid")
+	})
+
+	t.Run("rejects cursor with non-ULID ID", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		reader := &mockRunProvider{}
+		resp, err := NewService(ServiceOptions{Runs: reader}).GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
+			EventId: eventID.String(),
+			Cursor:  new(sqliCursor),
+		})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+		require.ErrorContains(t, err, "Cursor is invalid")
+		reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
 	})
 }
 

@@ -47,7 +47,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking, preview }: Props) {
         </p>
       </div>
       <div className="space-y-6">
-        <ComputeSetupInstructions track={track} />
+        <ComputeSetupInstructions track={track} tracking={tracking} />
         <p className="text-subtle text-sm">
           Your app will appear here after it syncs.
         </p>

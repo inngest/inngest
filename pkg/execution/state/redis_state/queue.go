@@ -1384,6 +1384,7 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		return nil, err
 	}
 
+	luaStart := time.Now()
 	peekRet, err := scripts["queue/partitionPeek"].Exec(
 		redis_telemetry.WithScriptName(ctx, "partitionPeek"),
 		client,
@@ -1393,6 +1394,7 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		},
 		args,
 	).ToAny()
+	luaDuration := time.Since(luaStart)
 	// NOTE: We use ToAny to force return a []any, allowing us to update the slice value with
 	// a JSON-decoded item without allocations
 	if err != nil {
@@ -1498,6 +1500,7 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 	}
 
+	migrationStart := time.Now()
 	migrateLocks := make(map[uuid.UUID]time.Time)
 	migrateLocksMu := &sync.Mutex{}
 
@@ -1541,6 +1544,9 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 	}
 
+	migrationDuration := time.Since(migrationStart)
+	var pausedDuration, priorityDuration time.Duration
+	var checks, stale int
 	ignored := 0
 	for n, item := range partitions {
 		// NOTE: Nil partitions were already reported above. If we got to this point, they're
@@ -1557,7 +1563,13 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 			// PartitionPausedGetter does not return errors and simply returns a zero value of
 			// info.Paused = false when it encounters an error.
 			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+			start := time.Now()
 			info := q.PartitionPausedGetter(dbCtx, *item.FunctionID)
+			pausedDuration += time.Since(start)
+			checks++
+			if info.Stale {
+				stale++
+			}
 
 			if dbCtx.Err() == context.DeadlineExceeded {
 				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
@@ -1629,9 +1641,12 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 
 		items[n-ignored] = item
+		start := time.Now()
 		partPriority := q.PartitionPriorityFinder(ctx, *item)
+		priorityDuration += time.Since(start)
 		weights = append(weights, float64(10-partPriority))
 	}
+	osqueue.RecordPartitionPeek(ctx, luaDuration, migrationDuration, pausedDuration, priorityDuration, checks, stale)
 
 	// Remove any ignored items from the slice.
 	items = items[0 : len(items)-ignored]
