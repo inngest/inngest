@@ -4,8 +4,14 @@ import { Route } from './chat';
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
+  request: vi.fn(),
   send: vi.fn(),
 }));
+
+vi.mock('@/components/FeatureFlags/ServerLaunchDarkly', () => ({
+  getLaunchDarklyClient: async () => ({ variation: async () => true }),
+}));
+vi.mock('graphql-request', () => ({ request: mocks.request }));
 
 vi.mock('@clerk/tanstack-react-start/server', () => ({
   auth: mocks.auth,
@@ -33,7 +39,15 @@ afterEach(() => {
 
 describe('POST /api/chat', () => {
   it('routes messages only to the authenticated user channel', async () => {
-    mocks.auth.mockResolvedValue({ userId: 'user_authenticated' });
+    mocks.auth.mockResolvedValue({
+      userId: 'user_authenticated',
+      orgId: 'org',
+      sessionClaims: { accountID: 'account' },
+      getToken: async () => 'clerk',
+    });
+    mocks.request.mockResolvedValue({
+      session: { permissions: ['insights:read:prompt'] },
+    });
     mocks.send.mockResolvedValue(undefined);
 
     const response = await post({
