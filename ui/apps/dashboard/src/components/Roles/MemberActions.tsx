@@ -92,10 +92,7 @@ export function MemberConfirmation({
       return user.leaveOrganization(organization.id);
     }
     if (action === 'remove') return organization.removeMember(userId);
-    return organization.updateMember({
-      userId,
-      role: action === 'promote' ? 'org:admin' : 'org:member',
-    });
+    return organization.updateMember({ userId, role: 'org:admin' });
   };
   return (
     <AlertModal
@@ -111,7 +108,10 @@ export function MemberConfirmation({
       onClose={() => {
         if (!busy) close();
       }}
-      onSubmit={() => save({ sync: { ...change, userId, email }, run })}
+      onSubmit={() => {
+        const sync = { ...change, userId, email };
+        save(action === 'demote' ? { sync } : { sync, run });
+      }}
     />
   );
 }

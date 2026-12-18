@@ -14,7 +14,6 @@ export type LocalMember = {
   clerkMembershipId?: string;
   role: string;
   clerkUserId?: string;
-  roleAfterDemotion?: string;
 };
 export type Member = {
   clerkMembershipId: string;
@@ -45,13 +44,15 @@ type MembershipChange = { userId: string; email: string } & (
 );
 
 export type OrganizationAction =
-  | { run: () => Promise<unknown>; sync?: MembershipChange }
-  | { run?: never; sync: MembershipChange };
+  | { run: () => Promise<unknown>; sync?: MembershipChange; retry?: never }
+  | { run?: never; sync: MembershipChange; retry?: boolean };
 
 export class MembershipSyncError extends Error {
   constructor(readonly change: MembershipChange, cause?: unknown) {
     super(
-      `Clerk saved the change for ${change.email}, but Inngest couldn't confirm it.`,
+      change.action === 'demote'
+        ? `Could not confirm the role change for ${change.email}.`
+        : `Clerk saved the change for ${change.email}, but Inngest couldn't confirm it.`,
       { cause },
     );
   }
@@ -259,7 +260,7 @@ export function useOrganizationActions(
     }
     return current.local;
   };
-  const apply = async ({ run: update, sync }: OrganizationAction) => {
+  const apply = async ({ run: update, sync, retry }: OrganizationAction) => {
     const steppingDown = sync?.userId === userId && sync.action === 'demote';
     const leaving = sync?.action === 'leave';
     const leavingId =
@@ -269,14 +270,12 @@ export function useOrganizationActions(
         'Could not confirm your membership. Refresh and try again.',
       );
     }
-    if (update) {
-      if (steppingDown || leaving) await checkOtherAdmin(organization, userId);
-      if (sync?.action === 'promote') await ensureLocal(sync.member);
-      const prepare = sync?.action === 'demote';
-      if (prepare) {
-        const local = await ensureLocal(sync.member);
-        const response = await request(
-          `/dashboard/roles/members/${local.id}/demotion`,
+    if (sync?.action === 'demote' && !retry) {
+      const local = await ensureLocal(sync.member);
+      let response: Response;
+      try {
+        response = await request(
+          `/dashboard/roles/members/${local.id}/demote`,
           {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -284,25 +283,25 @@ export function useOrganizationActions(
               role: sync.role,
               clerkMembershipId: sync.member.clerkMembershipId,
             }),
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(10000),
           },
         );
-        if (!response.ok) {
-          await refresh();
-          throw new Error(
-            'Could not save the new role. Check the member list and try again.',
-          );
-        }
+      } catch (cause) {
+        throw new MembershipSyncError(sync, cause);
       }
+      if (response.status === 504) throw new MembershipSyncError(sync);
+      if (!response.ok) {
+        await refresh();
+        throw new Error(
+          (await response.text()).trim() || 'Could not save the new role.',
+        );
+      }
+    } else if (update) {
+      if (leaving) await checkOtherAdmin(organization, userId);
+      if (sync?.action === 'promote') await ensureLocal(sync.member);
       try {
         await run(update);
       } catch {
-        if (prepare) {
-          await refresh();
-          throw new Error(
-            'Clerk didn’t confirm this change. The selected role is saved for when admin access ends.',
-          );
-        }
         throw new Error(
           'Could not confirm this change with Clerk. Refresh and try again.',
         );
@@ -310,33 +309,48 @@ export function useOrganizationActions(
     }
     if (!sync) return;
 
+    const unchanged = new Error(
+      'Admin access is unchanged. Try the role change again.',
+    );
     try {
-      const response =
-        leaving || steppingDown
-          ? await request(
-              leaving
-                ? `/dashboard/roles/members/${leavingId}/sync-leave`
-                : '/dashboard/roles/members/me/sync-demotion',
-              {
-                method: 'POST',
-                signal: AbortSignal.timeout(8000),
-              },
-            )
-          : await syncMember(sync.userId);
-      if (response.ok) {
-        if (leaving) {
-          window.location.replace('/organization-list');
-          return;
-        }
-        if (steppingDown) {
-          await getToken({ skipCache: true });
-          window.location.replace('/');
-          return;
-        }
-        const { data, isError } = await refresh();
-        if (!isError && data && matches(sync, data)) return;
+      if (sync.action !== 'demote' || retry) {
+        const response =
+          leaving || steppingDown
+            ? await request(
+                leaving
+                  ? `/dashboard/roles/members/${leavingId}/sync-leave`
+                  : '/dashboard/roles/members/me/sync-demotion',
+                { method: 'POST', signal: AbortSignal.timeout(8000) },
+              )
+            : await syncMember(sync.userId);
+        if (steppingDown && response.status === 409) throw unchanged;
+        if (!response.ok) throw new Error('Could not sync membership.');
+      }
+      if (leaving) {
+        window.location.replace('/organization-list');
+        return;
+      }
+      if (steppingDown) {
+        await getToken({ skipCache: true });
+        window.location.replace('/');
+        return;
+      }
+      const { data, isError } = await refresh();
+      if (!isError && data) {
+        if (matches(sync, data)) return;
+        if (
+          retry &&
+          sync.action === 'demote' &&
+          data.roster.some(
+            (m) =>
+              m.clerkMembershipId === sync.member.clerkMembershipId &&
+              m.local?.role === 'org:admin',
+          )
+        )
+          throw unchanged;
       }
     } catch (cause) {
+      if (cause === unchanged) throw cause;
       throw new MembershipSyncError(sync, cause);
     }
     throw new MembershipSyncError(sync);
