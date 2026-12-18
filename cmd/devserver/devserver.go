@@ -57,10 +57,6 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		SQLiteDir:               localconfig.GetValue(cmd, "sqlite-dir", ""),
 		EnableDuckDB:            localconfig.GetBoolValue(cmd, "duckdb", false),
 		EnableDuckDBReads:       localconfig.GetBoolValue(cmd, "duckdb-reads", false),
-		UseConstraintAPI:        localconfig.GetBoolValue(cmd, "constraintapi", false),
-		UseStatestore:           localconfig.GetBoolValue(cmd, "statestore", false),
-		UseSSQueue:              localconfig.GetBoolValue(cmd, "ssqueue", false),
-		StatestoreDir:           localconfig.GetValue(cmd, "statestore-dir", ""),
 		PostgresURI:             localconfig.GetValue(cmd, "postgres-uri", ""),
 		PostgresMaxIdleConns:    localconfig.GetIntValue(cmd, "postgres-max-idle-conns", 10),
 		PostgresMaxOpenConns:    localconfig.GetIntValue(cmd, "postgres-max-open-conns", 100),
@@ -68,6 +64,8 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		PostgresConnMaxLifetime: localconfig.GetIntValue(cmd, "postgres-conn-max-lifetime", 30),
 		DebugAPIPort:            localconfig.GetIntValue(cmd, "debug-api-port", devserver.DefaultDebugAPIPort),
 	}
+
+	configureStores(cmd, &opts)
 
 	// a second signal always exits at once.  without --duckdb or a disk-backed
 	// statestore, the first signal exits at once too, because nothing needs to
@@ -111,4 +109,11 @@ func action(ctx context.Context, cmd *cli.Command) error {
 	defer closeTracers()
 
 	return devserver.New(ctx, opts)
+}
+
+func configureStores(cmd *cli.Command, opts *devserver.StartOpts) {
+	opts.UseStatestore = localconfig.GetBoolValue(cmd, "statestore", false)
+	opts.UseConstraintAPI = localconfig.GetBoolValue(cmd, "constraintapi", opts.UseStatestore)
+	opts.UseSSQueue = localconfig.GetBoolValue(cmd, "ssqueue", opts.UseStatestore)
+	opts.StatestoreDir = localconfig.GetValue(cmd, "statestore-dir", "")
 }

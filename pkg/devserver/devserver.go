@@ -130,8 +130,7 @@ type StartOpts struct {
 	// default (also enabled via INNGEST_DEV_IN_MEMORY_CONSTRAINT_STORE=true).
 	UseConstraintAPI bool `json:"use_constraintapi"`
 
-	// UseStatestore opts into the embedded single-node statestore engine as
-	// the RunService backend instead of Redis. Off by default.
+	// UseStatestore stores run state and loop data on the same embedded node.
 	UseStatestore bool `json:"use_statestore"`
 
 	// UseSSQueue opts into the embedded statestore queue (ssqueue) as the

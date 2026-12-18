@@ -8,10 +8,14 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/realtime"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/kvstatestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/redis/rueidis"
 	"go.uber.org/fx"
@@ -220,7 +224,7 @@ func (r *inMemoryRedis) close() {
 	r.Close()
 }
 
-// redisState are the run state, pause, and queue clients on Redis.
+// redisState provides the Redis clients and the selected run and loop stores.
 type redisState struct {
 	fx.Out
 
@@ -228,6 +232,8 @@ type redisState struct {
 	Sharded    *redis_state.ShardedClient
 	Pauses     pauses.Manager
 	RunService sv2.RunService
+	LoopKV     loops.InboxKV
+	Embedded   *cluster.Embedded
 }
 
 func newRedisState(
@@ -251,19 +257,23 @@ func newRedisState(
 
 	var (
 		runService sv2.RunService
+		loopKV     loops.InboxKV
+		embedded   *cluster.Embedded
 		err        error
 	)
 	if opts.UseStatestore {
-		runService, err = newEmbeddedStatestoreRunService(opts, pauseMgr, log, lifecycle)
+		runService, embedded, err = newEmbeddedStatestoreRunService(opts, pauseMgr, log, lifecycle)
 		if err != nil {
 			return redisState{}, err
 		}
+		loopKV = kvstatestore.New(embedded.Client())
 	} else {
 		sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
 		if err != nil {
 			return redisState{}, err
 		}
 		runService = redis_state.MustRunServiceV2(sm)
+		loopKV = kvredis.New(clients.unsharded, "{kv}:")
 	}
 
 	return redisState{
@@ -271,6 +281,8 @@ func newRedisState(
 		Sharded:    sharded,
 		Pauses:     pauseMgr,
 		RunService: runService,
+		LoopKV:     loopKV,
+		Embedded:   embedded,
 	}, nil
 }
 

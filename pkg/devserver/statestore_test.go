@@ -24,6 +24,7 @@ import (
 func newTestRunStateApp(
 	t *testing.T,
 	opts StartOpts,
+	options ...fx.Option,
 ) (*fx.App, sv2.RunService, pauses.Manager) {
 	t.Helper()
 
@@ -42,6 +43,7 @@ func newTestRunStateApp(
 			newRedisState,
 		),
 		fx.Populate(&runSvc, &pauseMgr),
+		fx.Options(options...),
 	)
 	require.NoError(t, app.Err())
 

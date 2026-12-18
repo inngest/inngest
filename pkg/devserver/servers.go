@@ -40,7 +40,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/runner"
-	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/metrics"
@@ -75,6 +74,7 @@ type apiParams struct {
 	DualWrite      *dualWrite
 	Clients        *redisClients
 	RunService     sv2.RunService
+	LoopKV         loops.InboxKV
 	Broadcaster    realtime.Broadcaster
 	Shard          queue.QueueShard
 	Registry       queue.ShardRegistryController
@@ -275,10 +275,10 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 			},
 			MissingStateLoader: scoreMetadataLoader(p.CQRS),
 		}),
-		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+		LoopStates: loops.NewStore(p.LoopKV),
 		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
 			State:     p.RunService,
-			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+			LoopInbox: loops.NewInboxStore(p.LoopKV),
 			Auth: func(ctx context.Context) (uuid.UUID, error) {
 				return consts.DevServerAccountID, nil
 			},

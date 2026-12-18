@@ -18,16 +18,14 @@ import (
 // local development does not reserve gigabytes of virtual memory.
 const defaultDevStatestoreArenaBytes = 64 << 20
 
-// newEmbeddedStatestoreRunService constructs a single-node in-process
-// statestore cluster (1 Run shard + 1 Idem shard, RF=1) wrapped as an
-// execution sv2.RunService and registers emb.Start/emb.Close on the Fx
-// lifecycle so storage and background loops only open during OnStart.
+// newEmbeddedStatestoreRunService shares the embedded node with loop storage.
+// the Fx lifecycle opens storage only after all constructors succeed.
 func newEmbeddedStatestoreRunService(
 	opts StartOpts,
 	pauseDeleter state.PauseDeleter,
 	log logger.Logger,
 	lifecycle fx.Lifecycle,
-) (sv2.RunService, error) {
+) (sv2.RunService, *cluster.Embedded, error) {
 	emb, err := cluster.NewEmbeddedStopped(cluster.EmbeddedConfig{
 		DataDir: opts.StatestoreDir,
 		KeyTTL:  consts.FunctionIdempotencyPeriod,
@@ -36,7 +34,7 @@ func newEmbeddedStatestoreRunService(
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("could not create embedded statestore cluster: %w", err)
+		return nil, nil, fmt.Errorf("could not create embedded statestore cluster: %w", err)
 	}
 
 	lifecycle.Append(fx.Hook{
@@ -44,7 +42,7 @@ func newEmbeddedStatestoreRunService(
 			if err := emb.Start(ctx); err != nil {
 				return fmt.Errorf("could not start embedded statestore cluster: %w", err)
 			}
-			log.Info("using embedded statestore run service", "dir", opts.StatestoreDir)
+			log.Info("using embedded statestore for runs and loops", "dir", opts.StatestoreDir)
 			return nil
 		},
 		OnStop: func(context.Context) error {
@@ -52,5 +50,5 @@ func newEmbeddedStatestoreRunService(
 		},
 	})
 
-	return execstatestore.New(emb.Client(), execstatestore.WithPauseDeleter(pauseDeleter)), nil
+	return execstatestore.New(emb.Client(), execstatestore.WithPauseDeleter(pauseDeleter)), emb, nil
 }

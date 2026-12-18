@@ -18,12 +18,11 @@ const (
 	embeddedNodeAddr = "embedded-1:local"
 	embeddedRunID    = uint32(1)
 	embeddedIdemID   = uint32(2)
+	embeddedKVID     = uint32(3)
 )
 
-// EmbeddedConfig configures a single-node in-process Run + Idem cluster.
-// When DataDir is empty, the cluster runs purely in memory with no WAL, cold
-// storage, or disk snapshots. When DataDir is set, shared WAL, cold blocks,
-// and idem.snap persist under DataDir.
+// EmbeddedConfig selects storage for the embedded node.  set DataDir to
+// keep run state, idempotency keys and KV data across restarts.
 type EmbeddedConfig struct {
 	DataDir    string
 	KeyTTL     time.Duration
@@ -52,8 +51,7 @@ func (t *directNodeTransport) CallBulk(ctx context.Context, addr string, msgID u
 	return t.Call(ctx, addr, msgID, payload)
 }
 
-// Embedded wraps a single-node in-process Statestore cluster with 1 Run shard
-// and 1 Idem shard (RF=1) over an in-process RPCTransport.
+// Embedded hosts one run shard, one idempotency shard and one KV shard on a single node.
 type Embedded struct {
 	cfg    EmbeddedConfig
 	clk    sys.Clock
@@ -71,10 +69,8 @@ type Embedded struct {
 	closeErr  error
 }
 
-// NewEmbeddedStopped constructs an Embedded cluster and its Client without
-// initializing on-disk state, opening WAL locks, or starting background
-// goroutines. Call Start(ctx) (for example from an Fx OnStart hook) to open
-// storage and bring the embedded Run + Idem primaries online.
+// NewEmbeddedStopped creates the client before the node opens storage.
+// this lets the dev server build its services without locking the WAL.
 func NewEmbeddedStopped(cfg EmbeddedConfig) (*Embedded, error) {
 	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: EmbeddedConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
@@ -112,9 +108,7 @@ func NewEmbeddedStopped(cfg EmbeddedConfig) (*Embedded, error) {
 	}, nil
 }
 
-// Start initializes the embedded table, opens storage, starts the embedded
-// Node, and blocks until both Run and Idem shards are open primaries (or ctx
-// expires).
+// Start waits for all three primaries to open so the client can use every shard.
 func (e *Embedded) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -142,6 +136,7 @@ func (e *Embedded) Start(ctx context.Context) error {
 		}},
 		NumRunShards:  1,
 		NumIdemShards: 1,
+		NumKVShards:   1,
 		RF:            1,
 		LeaseTTLMS:    (365 * 24 * time.Hour).Milliseconds(),
 	}); err != nil {
@@ -185,8 +180,7 @@ func (e *Embedded) Start(ctx context.Context) error {
 	return nil
 }
 
-// NewEmbedded starts a single-node in-process Run + Idem cluster and blocks
-// until both shards are mounted and open primaries (or ctx expires).
+// NewEmbedded starts a single node and waits for its shards to open.
 func NewEmbedded(ctx context.Context, cfg EmbeddedConfig) (*Embedded, error) {
 	emb, err := NewEmbeddedStopped(cfg)
 	if err != nil {
@@ -200,23 +194,28 @@ func NewEmbedded(ctx context.Context, cfg EmbeddedConfig) (*Embedded, error) {
 }
 
 func (e *Embedded) waitReady(ctx context.Context) error {
+	node := e.Node()
+	ready := func() bool {
+		for _, id := range [...]uint32{embeddedRunID, embeddedIdemID, embeddedKVID} {
+			rep := node.Replica(id)
+			if rep == nil || rep.Mode() != ModePrimary || !rep.IsOpen() {
+				return false
+			}
+		}
+		return true
+	}
+
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		node := e.Node()
-		runRep := node.Replica(embeddedRunID)
-		idemRep := node.Replica(embeddedIdemID)
-		if runRep != nil && runRep.Mode() == ModePrimary && runRep.IsOpen() &&
-			idemRep != nil && idemRep.Mode() == ModePrimary && idemRep.IsOpen() {
+		if ready() {
 			return nil
 		}
-		// Pump a report in case a shard finished promotion after the initial
-		// Start() report and needs its lease grant refreshed immediately.
+		// a shard promoted after the first report needs a new lease grant to open.
 		_, _ = node.SendReport(ctx)
-		if runRep != nil && runRep.Mode() == ModePrimary && runRep.IsOpen() &&
-			idemRep != nil && idemRep.Mode() == ModePrimary && idemRep.IsOpen() {
+		if ready() {
 			return nil
 		}
 		if time.Now().After(deadline) {
