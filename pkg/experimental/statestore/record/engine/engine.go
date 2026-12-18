@@ -1132,6 +1132,17 @@ func (e *Engine) SetMaxActiveArenaBytes(maxBytes int64) {
 	e.maybeKickPressureMaint()
 }
 
+// ArenaUsage reads the current cap and live bytes from the same allocator.
+// a snapshot install replaces the allocator and invalidates the old counters.
+func (e *Engine) ArenaUsage() (limit, allocated int64) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.isWipingOrInstalling() || e.alloc == nil {
+		return 0, 0
+	}
+	return e.alloc.MaxActiveBytes(), e.alloc.AllocatedBytes()
+}
+
 // MaxActiveArenaBytes returns the current active slab arena cap in bytes
 // (0 when the engine is closed).
 func (e *Engine) MaxActiveArenaBytes() int64 {

@@ -301,6 +301,12 @@ func nodeCommand() *cli.Command {
 			},
 
 			// Memory & Disk
+			&cli.BoolFlag{
+				Name:     "disable-dynamic-gomemlimit",
+				Category: catMemoryDisk,
+				Sources:  env("DISABLE_DYNAMIC_GOMEMLIMIT"),
+				Usage:    "Keep the startup Go memory limit fixed. An explicit GOMEMLIMIT always takes precedence.",
+			},
 			&cli.Int64Flag{
 				Name:     "node-memory-total-bytes",
 				Category: catMemoryDisk,
@@ -701,6 +707,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			DiskRejectUsedPct:         cmd.Int("disk-reject-used-pct"),
 			DiskRecoverUsedPct:        cmd.Int("disk-recover-used-pct"),
 			DiskProbeInterval:         cmd.Duration("disk-probe-interval"),
+			DisableDynamicGoMemLimit:  cmd.Bool("disable-dynamic-gomemlimit"),
 			NodeMemoryTotalBytes:      cmd.Int64("node-memory-total-bytes"),
 			NodeRunArenaBudgetBytes:   cmd.Int64("node-run-arena-budget-bytes"),
 			NodeQueueArenaBudgetBytes: cmd.Int64("node-queue-arena-budget-bytes"),

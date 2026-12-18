@@ -468,8 +468,22 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 		return tbl
 	}
 
+	plan := NodeMemoryPlan{
+		NodeRunArenaBudgetBytes:      runBudget,
+		NodeQueueArenaBudgetBytes:    queueBudget,
+		NodeQueueFinalizeBudgetBytes: finalizeBudget,
+		OffHeapReservedBytes:         runBudget + queueBudget + finalizeBudget,
+		GoHeapReservedBytes:          tailBudget + stagingBudget,
+	}
+	require.Equal(t, startupPools(plan), node.memoryPools(plan))
+
 	// 2 Run + 12 Queue + 1 KV + 1 Idem = 16 total shards.
 	require.NoError(t, node.ReconcileTable(ctx, buildTable(1, runIDs, queueIDs, kvIDs, idemIDs)))
+
+	pools := node.memoryPools(plan)
+	require.True(t, pools.mounted)
+	require.Equal(t, plan.OffHeapReservedBytes, pools.capacity)
+	require.Equal(t, plan.GoHeapReservedBytes+2*GoroutineReservePerRunShardBytes+14*GoroutineReservePerPebbleShardBytes, pools.floor)
 
 	// Run arena + follower staging caps.
 	for _, rid := range runIDs {
@@ -513,6 +527,10 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 
 	// unmount down to 1 of each (4 total shards) -> all caps expand dynamically.
 	require.NoError(t, node.ReconcileTable(ctx, buildTable(2, runIDs[:1], queueIDs[:1], kvIDs, idemIDs)))
+
+	pools = node.memoryPools(plan)
+	require.True(t, pools.mounted)
+	require.Equal(t, runBudget+queueBudget+DefaultQueueFinalizePoolPerShardBytes, pools.capacity)
 
 	require.Equal(t, int64(128<<20), node.Engine(runIDs[0]).MaxActiveArenaBytes())
 	require.Equal(t, int64(16<<20), node.Engine(runIDs[0]).MaxFollowerStagingBytes())

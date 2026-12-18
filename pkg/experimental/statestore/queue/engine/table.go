@@ -1310,6 +1310,11 @@ func (t *Table) SetArenaMaxBytes(maxBytes int64) {
 	}
 }
 
+// ArenaMappedBytes includes the finalize pool.  its slabs share the arena mapping count.
+func (t *Table) ArenaMappedBytes() int64 {
+	return t.arena.MappedBytes()
+}
+
 // ArenaAllocatedBytes returns the exact off-heap chunk bytes currently allocated in the arena.
 func (t *Table) ArenaAllocatedBytes() int64 {
 	return t.arena.AllocatedBytes()

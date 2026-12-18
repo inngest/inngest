@@ -188,6 +188,8 @@ type AdmissionConfig struct {
 	// multi-node harnesses do not mutate process-wide runtime limits; enabled
 	// automatically by clusterfx.Run().
 	ApplyProcessGoMemLimit bool
+	// DisableDynamicGoMemLimit keeps the startup limit for the life of the process.
+	DisableDynamicGoMemLimit bool
 }
 
 // TuningConfig holds engine sizing, replication, WAL, catchup, lifecycle, and
@@ -1317,6 +1319,7 @@ type Store struct {
 	ctrl                       *cluster.Controller
 	node                       *cluster.Node
 	nodePtr                    atomic.Pointer[cluster.Node]
+	memLimitTuner              *cluster.MemLimitTuner
 	replicaHealthFn            func(shardID uint32) replicaHealth
 	healthSrv                  *http.Server
 	healthDone                 chan struct{}
@@ -1534,7 +1537,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		skippedGoMemLimitEnv bool
 	)
 	if cfg.Admission.ApplyProcessGoMemLimit {
-		appliedGoMemLimit, skippedGoMemLimitEnv = cluster.ApplyGoMemLimit(memPlan.RecommendedGoMemLimit)
+		appliedGoMemLimit, skippedGoMemLimitEnv = cluster.ApplyGoMemLimit(memPlan.StartupGoMemLimit())
 	}
 	_, hasQueue, hasKV, hasIdem := cfg.activeShardKinds()
 	effectiveQueueArenaBudget := memPlan.NodeQueueArenaBudgetBytes
@@ -1816,6 +1819,15 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	s.runCtx, s.runCancel = context.WithCancel(context.Background())
+	if appliedGoMemLimit > 0 && !cfg.Admission.DisableDynamicGoMemLimit {
+		joining := cfg.isJoiningUnknownClusterSize() || !cfg.hasBootstrapShards()
+		s.memLimitTuner = cluster.NewMemLimitTuner(node, memPlan, joining)
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			s.memLimitTuner.Run(s.runCtx)
+		}()
+	}
 	if s.ctrl != nil {
 		s.ctrl.Start(s.runCtx)
 	}

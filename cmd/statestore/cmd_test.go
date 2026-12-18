@@ -74,6 +74,7 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, clusterfx.MetricsPrometheus, cfg.Observability.Metrics)
 	require.False(t, cfg.Observability.Pprof)
 	require.False(t, cfg.Tuning.SkipDrain)
+	require.False(t, cfg.Admission.DisableDynamicGoMemLimit)
 	require.Zero(t, cfg.Tuning.VoterReplaceAfter)
 	require.False(t, cfg.Tuning.DisableAutoVoterReplace)
 
@@ -161,6 +162,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--metrics", "none",
 		"--pprof",
 		"--skip-drain",
+		"--disable-dynamic-gomemlimit",
 		"--disable-lz4-wal",
 		"--max-concurrent-catchups", "6",
 		"--catchup-bandwidth-bytes-per-sec", "67108864",
@@ -212,6 +214,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, clusterfx.MetricsNone, cfg.Observability.Metrics)
 	require.True(t, cfg.Observability.Pprof)
 	require.True(t, cfg.Tuning.SkipDrain)
+	require.True(t, cfg.Admission.DisableDynamicGoMemLimit)
 	require.True(t, cfg.Tuning.DisableLZ4WAL)
 	require.Equal(t, 6, cfg.Tuning.MaxConcurrentCatchups)
 	require.Equal(t, int64(67108864), cfg.Tuning.CatchupBandwidthBytesPerSec)
@@ -683,6 +686,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(authTokenEnv, "")
 	dataDir := t.TempDir()
 	t.Setenv(envPrefix+"NODE_ID", "env-node-1")
+	t.Setenv(envPrefix+"DISABLE_DYNAMIC_GOMEMLIMIT", "true")
 	t.Setenv(envPrefix+"BIND_ADDR", "127.0.0.1:9101")
 	t.Setenv(envPrefix+"RAFT_ADDR", "127.0.0.1:9102")
 	t.Setenv(envPrefix+"RAFT_ADVERTISE_ADDR", "10.0.0.9:9102")
@@ -709,6 +713,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, "env-node-1", cfg.NodeID)
+	require.True(t, cfg.Admission.DisableDynamicGoMemLimit)
 	require.Equal(t, "127.0.0.1:9101", cfg.BindAddr)
 	require.Equal(t, "127.0.0.1:9102", cfg.RaftAddr)
 	require.Equal(t, "10.0.0.9:9102", cfg.RaftAdvertiseAddr)

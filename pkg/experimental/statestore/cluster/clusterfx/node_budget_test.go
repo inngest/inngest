@@ -183,6 +183,7 @@ func TestClusterFXStartupAppliesGoMemLimit(t *testing.T) {
 			_ = s.Stop(context.Background())
 		})
 
+		require.Nil(t, s.memLimitTuner)
 		require.Equal(t, sentinel, debug.SetMemoryLimit(-1), "default library Store.Start must not mutate process-wide GOMEMLIMIT")
 	})
 
@@ -204,10 +205,32 @@ func TestClusterFXStartupAppliesGoMemLimit(t *testing.T) {
 			_ = s.Stop(context.Background())
 		})
 
-		require.Equal(t, wantPlan.RecommendedGoMemLimit, debug.SetMemoryLimit(-1))
+		require.NotNil(t, s.memLimitTuner)
+		limit := debug.SetMemoryLimit(-1)
+		require.LessOrEqual(t, limit, wantPlan.RecommendedGoMemLimit)
+		require.GreaterOrEqual(t, limit, max(cluster.MinGoMemLimitBytes, wantPlan.GoHeapReservedBytes))
 		curGC := debug.SetGCPercent(-1)
 		debug.SetGCPercent(curGC)
 		require.Equal(t, prevGC, curGC, "startup must never modify GOGC")
+	})
+
+	t.Run("dynamic_opt_out_keeps_startup_limit", func(t *testing.T) {
+		t.Setenv("GOMEMLIMIT", "")
+		debug.SetMemoryLimit(1 << 20)
+		cfg := newCfg(t)
+		cfg.Admission.ApplyProcessGoMemLimit = true
+		cfg.Admission.DisableDynamicGoMemLimit = true
+		s, err := New(cfg)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, s.Start(ctx))
+		t.Cleanup(func() {
+			s.CutDrain()
+			_ = s.Stop(context.Background())
+		})
+		require.Nil(t, s.memLimitTuner)
+		require.GreaterOrEqual(t, debug.SetMemoryLimit(-1), cluster.MinGoMemLimitBytes)
 	})
 
 	t.Run("skips_when_enabled_and_GOMEMLIMIT_env_set", func(t *testing.T) {
@@ -228,6 +251,7 @@ func TestClusterFXStartupAppliesGoMemLimit(t *testing.T) {
 			_ = s.Stop(context.Background())
 		})
 
+		require.Nil(t, s.memLimitTuner)
 		require.Equal(t, sentinel, debug.SetMemoryLimit(-1), "explicit GOMEMLIMIT env must not be overridden")
 	})
 }

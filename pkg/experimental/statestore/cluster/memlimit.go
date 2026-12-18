@@ -601,6 +601,7 @@ type NodeMemoryPlan struct {
 	OffHeapReservedBytes  int64
 	GoHeapReservedBytes   int64
 	RecommendedGoMemLimit int64
+	stackReserveBytes     int64
 
 	// Effective node-wide budgets after deriving defaults. All five budgets
 	// govern dynamic per-shard cap rebalancing when shards mount or unmount.
@@ -1161,6 +1162,7 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		OffHeapReservedBytes:           offHeap,
 		GoHeapReservedBytes:            goHeap,
 		RecommendedGoMemLimit:          recommendedGoMemLimit,
+		stackReserveBytes:              goroutineReserve,
 		NodeRunArenaBudgetBytes:        nodeRunArena,
 		NodeQueueArenaBudgetBytes:      nodeQueueArena,
 		NodeQueueFinalizeBudgetBytes:   queueFinalizePool,
@@ -1309,20 +1311,25 @@ func parseCgroupV1MemoryLimit(data []byte) (int64, bool) {
 
 // parseProcMemInfoTotal extracts MemTotal in bytes from Linux /proc/meminfo.
 func parseProcMemInfoTotal(data []byte) (int64, bool) {
+	total, ok := parseProcMemInfo(data, "MemTotal:")
+	return total, ok && total > 0
+}
+
+func parseProcMemInfo(data []byte, key string) (int64, bool) {
 	for _, rawLine := range bytes.Split(data, []byte{'\n'}) {
 		line := strings.TrimSpace(string(rawLine))
-		if !strings.HasPrefix(line, "MemTotal:") {
+		if !strings.HasPrefix(line, key) {
 			continue
 		}
-		fields := strings.Fields(line[len("MemTotal:"):])
+		fields := strings.Fields(line[len(key):])
 		if len(fields) == 0 {
 			return 0, false
 		}
 		v, err := strconv.ParseInt(fields[0], 10, 64)
-		if err != nil || v <= 0 {
+		if err != nil || v < 0 {
 			return 0, false
 		}
-		mult := int64(1024) // /proc/meminfo MemTotal is in kB
+		mult := int64(1024)
 		if len(fields) >= 2 {
 			switch strings.ToLower(fields[1]) {
 			case "b":
@@ -1434,46 +1441,66 @@ func joinCgroupRelPath(root, relPath string) string {
 	return filepath.Join(cleanRoot, strings.TrimPrefix(cleaned, "/"))
 }
 
-// detectCgroupV2LimitFromFS walks from the process's cgroup v2 directory up
-// through every ancestor to cgroupRoot, returning the minimum finite memory.max.
-func detectCgroupV2LimitFromFS(cgroupRoot, v2RelPath string) int64 {
-	root := filepath.Clean(cgroupRoot)
-	cur := joinCgroupRelPath(root, v2RelPath)
+// each parent charges all its children.  pair each limit with memory.current
+// from the same directory so sibling processes count against the parent.
+func cgroupV2Limits(root, rel string, pressure *memoryPressure) int64 {
+	root = filepath.Clean(root)
 	var limit int64
-	for {
-		if data, err := os.ReadFile(filepath.Join(cur, "memory.max")); err == nil {
+	for dir := joinCgroupRelPath(root, rel); ; dir = filepath.Dir(dir) {
+		var local int64
+		for _, name := range []string{"memory.max", "memory.high"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				if pressure != nil && (dir != root || !os.IsNotExist(err)) {
+					pressure.complete = false
+				}
+				continue
+			}
 			if v, ok := parseCgroupV2MemoryMax(data); ok {
-				limit = minPositiveInt64(limit, v)
+				local = minPositiveInt64(local, v)
+			} else if pressure != nil && strings.TrimSpace(string(data)) != "max" {
+				pressure.complete = false
 			}
 		}
-		if cur == root {
-			break
+		if local > 0 {
+			limit = minPositiveInt64(limit, local)
+			if pressure != nil {
+				statData, statErr := os.ReadFile(filepath.Join(dir, "memory.stat"))
+				pressure.cgroupWithStat(local, filepath.Join(dir, "memory.current"), statData, statErr, "inactive_file")
+			}
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
+		if dir == root || filepath.Dir(dir) == dir {
+			return limit
 		}
-		cur = parent
 	}
-	return limit
 }
 
 // detectCgroupV1LimitFromFS walks from the process's cgroup v1 memory directory
 // up to cgroupRoot/memory, reading both memory.limit_in_bytes and
 // memory.stat's hierarchical_memory_limit and returning the minimum valid limit.
-func detectCgroupV1LimitFromFS(cgroupRoot, v1RelPath string) int64 {
+func detectCgroupV1LimitFromFS(cgroupRoot, v1RelPath string, pressure *memoryPressure) int64 {
 	memRoot := filepath.Join(filepath.Clean(cgroupRoot), "memory")
 	cur := joinCgroupRelPath(memRoot, v1RelPath)
 	var limit int64
 	for {
+		var local int64
 		if data, err := os.ReadFile(filepath.Join(cur, "memory.limit_in_bytes")); err == nil {
 			if v, ok := parseCgroupV1MemoryLimit(data); ok {
-				limit = minPositiveInt64(limit, v)
+				local = minPositiveInt64(local, v)
+			}
+		} else if pressure != nil {
+			pressure.complete = false
+		}
+		statData, statErr := os.ReadFile(filepath.Join(cur, "memory.stat"))
+		if statErr == nil {
+			if v, ok := parseCgroupV1HierarchicalMemoryLimit(statData); ok {
+				local = minPositiveInt64(local, v)
 			}
 		}
-		if data, err := os.ReadFile(filepath.Join(cur, "memory.stat")); err == nil {
-			if v, ok := parseCgroupV1HierarchicalMemoryLimit(data); ok {
-				limit = minPositiveInt64(limit, v)
+		if local > 0 {
+			limit = minPositiveInt64(limit, local)
+			if pressure != nil {
+				pressure.cgroupWithStat(local, filepath.Join(cur, "memory.usage_in_bytes"), statData, statErr, "total_inactive_file")
 			}
 		}
 		if cur == memRoot {
@@ -1495,10 +1522,10 @@ func detectCgroupMemoryFromFS(procSelfCgroup, cgroupRoot string, hostRAM int64) 
 	if data, err := os.ReadFile(procSelfCgroup); err == nil {
 		v2Path, v1MemPath = parseProcSelfCgroup(data)
 	}
-	cgroupV2 := detectCgroupV2LimitFromFS(cgroupRoot, v2Path)
+	cgroupV2 := cgroupV2Limits(cgroupRoot, v2Path, nil)
 	var cgroupV1 int64
 	if cgroupV2 == 0 {
-		cgroupV1 = detectCgroupV1LimitFromFS(cgroupRoot, v1MemPath)
+		cgroupV1 = detectCgroupV1LimitFromFS(cgroupRoot, v1MemPath, nil)
 	}
 	return effectiveMemoryLimit(hostRAM, cgroupV2, cgroupV1)
 }
