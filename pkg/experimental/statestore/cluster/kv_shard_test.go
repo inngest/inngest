@@ -6556,3 +6556,62 @@ func TestKVShardPebblePinSnapshotUsesTwoPhaseOffLock(t *testing.T) {
 	require.True(t, registered)
 	require.Equal(t, appliedBeforeErr+10, safeLSN, "WAL pin must be released on FinishPinSnapshot failure")
 }
+
+// TestKVShardFlushForSnapshotFlushesBufferedWAL verifies that when WALDelay > 0
+// at RF>=2 allows a record to quorum-commit before the primary's local WAL
+// fsyncs it (CommittedLSN >= snapLSN > DurableLSN), FlushForSnapshot syncs the
+// buffered WAL instead of aborting catchup start.
+func TestKVShardFlushForSnapshotFlushesBufferedWAL(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(7742)
+
+	walFS := sim.NewSimFS(rng.Derive("wal"))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(time.Hour), wal.WithLZ4(false))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	t.Cleanup(func() { _ = wc.Close() })
+
+	snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		Dir:           "/data/kv-buffered",
+		FS:            vfs.NewMem(),
+		MemTableBytes: 256 << 10,
+	})
+	require.NoError(t, err)
+
+	kv, err := OpenKVShard(KVShardConfig{
+		ShardID:          kvTestShard,
+		Clock:            clk,
+		WALCoord:         wc,
+		WAL:              w,
+		Backend:          snap,
+		CommitTracking:   true,
+		DeferEngineApply: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kv.Close() })
+
+	// Simulate RF>=2 buffered primary WAL where peer quorum ack commits before local Fdatasync.
+	wc.SetShardAutoSync(kvTestShard, false)
+	kv.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		kv.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+
+	k1 := kvTestKey(t, kvstore.KindValue, "ns", "buffered-k1")
+	require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
+		_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+		return setErr
+	}))
+
+	snapLSN := kv.CommittedLSN()
+	require.Positive(t, snapLSN)
+	require.Less(t, kv.DurableLSN(), snapLSN, "precondition: committed record must still be buffered in local WAL")
+
+	require.NoError(t, kv.FlushForSnapshot(ctx, snapLSN, 0))
+	require.GreaterOrEqual(t, kv.DurableLSN(), snapLSN)
+
+	// Genuinely unstaged future LSN must still be rejected.
+	kv.SetCommittedLSN(snapLSN + 1)
+	require.ErrorIs(t, kv.FlushForSnapshot(ctx, snapLSN+1, 0), ErrCatchupAborted)
+}

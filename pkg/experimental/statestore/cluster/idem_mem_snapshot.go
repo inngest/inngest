@@ -102,7 +102,15 @@ func (a idemMemFileSnap) FlushForSnapshot(ctx context.Context, snapLSN uint64, _
 			return fmt.Errorf("%w: idem committed lsn %d < snap lsn %d", ErrCatchupAborted, s.rt.CommittedLSN(), snapLSN)
 		}
 		if s.wal != nil && snapLSN > s.DurableLSN() {
-			return fmt.Errorf("%w: idem snap lsn %d exceeds durable wal lsn %d", ErrCatchupAborted, snapLSN, s.DurableLSN())
+			// Under WALDelay > 0 at RF>=2, a record can quorum-commit via peers
+			// while still buffered in the primary's local WAL. Sync it before
+			// failing on DurableLSN.
+			if err := s.rt.FlushWAL(); err != nil {
+				return mapIdemShardErr(err)
+			}
+			if snapLSN > s.DurableLSN() {
+				return fmt.Errorf("%w: idem snap lsn %d exceeds durable wal lsn %d", ErrCatchupAborted, snapLSN, s.DurableLSN())
+			}
 		}
 		if !s.rt.CommitTracking() && s.rt.CommittedLSN() < snapLSN {
 			s.rt.AdvanceCommit(snapLSN)

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -1240,4 +1241,65 @@ func TestIdemStoreCloseDrainsInFlightStageWAL(t *testing.T) {
 
 	_, _, err = f.Claim(context.Background(), "acct", "after-close", idemTestRun(2), time.Hour)
 	require.ErrorIs(t, err, engine.ErrEngineClosed)
+}
+
+// TestIdemFlushForSnapshotFlushesBufferedWAL verifies both memory and Pebble
+// Idem FileSnapshotStores sync buffered local WAL records that already
+// quorum-committed under WALDelay > 0 instead of failing catchup start.
+func TestIdemFlushForSnapshotFlushesBufferedWAL(t *testing.T) {
+	for _, pebbleMode := range []bool{false, true} {
+		name := "mem"
+		if pebbleMode {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC))
+			walFS := sim.NewSimFS(sim.NewRand(7745))
+			w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(time.Hour), wal.WithLZ4(false))
+			require.NoError(t, err)
+			coord := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = coord.Close() })
+
+			cfg := IdemStoreConfig{
+				ShardID:        idemTestShard,
+				Clock:          clk,
+				WAL:            w,
+				WALCoord:       coord,
+				CommitTracking: true,
+				DefaultTTL:     24 * time.Hour,
+			}
+			if pebbleMode {
+				cfg.PebbleDir = "/idem-buffered"
+				cfg.PebbleFS = vfs.NewMem()
+			} else {
+				cfg.SnapFS = sim.NewSimFS(sim.NewRand(7746))
+			}
+			s, err := NewIdemStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() })
+
+			// Simulate RF>=2 peer quorum ack committing the staged record before local Fdatasync.
+			s.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+				s.SetCommittedLSN(rec.LSN)
+				return nil
+			}))
+
+			_, status, err := s.Claim(ctx, "acct", "buffered-idem", idemTestRun(1), time.Hour)
+			require.NoError(t, err)
+			require.Equal(t, IdemClaimCreated, status)
+
+			snapLSN := s.CommittedLSN()
+			require.Positive(t, snapLSN)
+			require.Less(t, s.DurableLSN(), snapLSN, "precondition: committed record must still be buffered in local WAL")
+
+			fss := s.FileSnapshotStore()
+			require.NoError(t, fss.FlushForSnapshot(ctx, snapLSN, 0))
+			require.GreaterOrEqual(t, s.DurableLSN(), snapLSN)
+
+			// Genuinely unstaged future LSN must still be rejected.
+			s.SetCommittedLSN(snapLSN + 1)
+			require.ErrorIs(t, fss.FlushForSnapshot(ctx, snapLSN+1, 0), ErrCatchupAborted)
+		})
+	}
 }

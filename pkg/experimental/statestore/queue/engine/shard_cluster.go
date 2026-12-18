@@ -590,9 +590,14 @@ func (s *Shard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64) e
 		if snapLSN > committed {
 			return fmt.Errorf("%w: flush snap lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, snapLSN, committed)
 		}
-		if s.wal != nil {
-			durable := s.rt.DurableLSN()
-			if snapLSN > durable {
+		if s.wal != nil && snapLSN > s.rt.DurableLSN() {
+			// Under WALDelay > 0 at RF>=2, a record can quorum-commit via peers
+			// while still buffered in the primary's local WAL. Sync it before
+			// failing on DurableLSN.
+			if err := s.rt.FlushWAL(); err != nil {
+				return mapShardErr(err)
+			}
+			if durable := s.rt.DurableLSN(); snapLSN > durable {
 				return fmt.Errorf("%w: flush snap lsn %d > durable lsn %d", coldqueue.ErrSnapshotTooNew, snapLSN, durable)
 			}
 		}

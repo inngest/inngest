@@ -1203,6 +1203,70 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 			t.Fatalf("MinActiveSnapLSN() after unpin = %d, want 0", gotMin)
 		}
 	})
+
+	t.Run("FlushForSnapshotFlushesBufferedWAL", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_075_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(7743))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(time.Hour), wal.WithLZ4(false))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = coord.Close() }()
+
+		c, err := coldqueue.Open(coldqueue.Options{FS: sim.NewSimFS(sim.NewRand(7744)), Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:        22,
+			VShard:         22,
+			WAL:            w,
+			WALCoord:       coord,
+			Cold:           c,
+			ColdIndex:      NewMemColdIndex(),
+			Clock:          clk,
+			CommitTracking: true,
+		})
+		if err != nil {
+			t.Fatalf("OpenShard: %v", err)
+		}
+		defer func() { _ = sh.Close() }()
+
+		// Simulate RF>=2 buffered primary WAL where peer quorum ack commits before local Fdatasync.
+		coord.SetShardAutoSync(22, false)
+		sh.SetReplicationHook(repHookFunc(func(_ context.Context, rec wal.Record) error {
+			sh.SetCommittedLSN(rec.LSN)
+			return nil
+		}))
+
+		ptr := makePtr(1, 22, 1)
+		gid := makeGroupIDWithTS(clk.NowMS(), 1)
+		res, err := sh.Table().Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("buffered-1"), GroupID: gid, AtMS: clk.NowMS() + 5000, Payload: []byte("p"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		snapLSN := res.LSN
+		if sh.CommittedLSN() < snapLSN {
+			t.Fatalf("CommittedLSN = %d, want >= %d", sh.CommittedLSN(), snapLSN)
+		}
+		if dur := sh.DurableLSN(); dur >= snapLSN {
+			t.Fatalf("precondition failed: DurableLSN = %d >= snapLSN %d", dur, snapLSN)
+		}
+		if err := sh.FlushForSnapshot(ctx, snapLSN, 0); err != nil {
+			t.Fatalf("FlushForSnapshot(%d) with buffered WAL failed: %v", snapLSN, err)
+		}
+		if dur := sh.DurableLSN(); dur < snapLSN {
+			t.Fatalf("DurableLSN = %d after FlushForSnapshot, want >= %d", dur, snapLSN)
+		}
+		// Genuinely unstaged future LSN must still fail with ErrSnapshotTooNew.
+		sh.SetCommittedLSN(snapLSN + 1)
+		if err := sh.FlushForSnapshot(ctx, snapLSN+1, 0); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
+			t.Fatalf("FlushForSnapshot(%d) = %v, want ErrSnapshotTooNew", snapLSN+1, err)
+		}
+	})
 }
 
 func TestQueueShard_ClusterLifecycleHooks(t *testing.T) {
