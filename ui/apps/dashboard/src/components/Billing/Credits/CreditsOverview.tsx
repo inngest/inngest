@@ -67,7 +67,11 @@ export function CreditsOverview({
             <OrganizationUsage invoice={invoice} />
           </Section>
           <Section title="Platform add-ons">
-            <PlatformAddons addons={platformAddons} />
+            <PlatformAddons
+              addons={platformAddons}
+              planName={displayPlanName(plan.name)}
+              canManageBilling={canManageBilling}
+            />
           </Section>
         </div>
         <Section title="Current bill">
