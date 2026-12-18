@@ -455,12 +455,18 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshotContext(ctx context.Context, min
 		}
 		meta.PinnedCount++
 		pinnedIDs = append(pinnedIDs, id)
-		live = append(live, pendingSnapBlock{
+		pb := pendingSnapBlock{
 			blockID:    id,
 			blockType:  meta.BlockType,
 			blockEpoch: meta.BlockEpoch,
 			meta:       meta,
-		})
+		}
+		if meta.hasCachedCRC && meta.cachedCRCEpoch == meta.BlockEpoch {
+			pb.cachedCRC32C = meta.cachedCRC32C
+			pb.cachedCRCSize = meta.cachedCRCSize
+			pb.hasCachedCRC = true
+		}
+		live = append(live, pb)
 	}
 	pinID := s.nextPinID
 	s.nextPinID++
@@ -509,6 +515,22 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 		s.mu.Unlock()
 		return nil, nil, ErrNeedsCatchup
 	}
+	// Refresh cached CRC entries under s.mu so overlapping BeginPinSnapshot calls
+	// benefit from CRCs populated by an earlier concurrent FinishPinSnapshot.
+	for i := range pending.live {
+		ent := &pending.live[i]
+		if !ent.hasCachedCRC {
+			if cur, exists := s.blocks[ent.blockID]; exists &&
+				cur == ent.meta &&
+				cur.BlockEpoch == ent.blockEpoch &&
+				cur.hasCachedCRC &&
+				cur.cachedCRCEpoch == ent.blockEpoch {
+				ent.cachedCRC32C = cur.cachedCRC32C
+				ent.cachedCRCSize = cur.cachedCRCSize
+				ent.hasCachedCRC = true
+			}
+		}
+	}
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
@@ -516,11 +538,17 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 	sort.Slice(live, func(i, j int) bool { return live[i].blockID < live[j].blockID })
 
 	// Stat and checksum each pinned block file completely outside s.mu.
+	type computedBlockCRC struct {
+		ent  pendingSnapBlock
+		size int64
+		crc  uint32
+	}
 	files := make([]SnapshotFile, 0, len(live))
 	fileMap := make(map[string]SnapshotFile, len(live))
 	var (
-		statErr error
-		crcBuf  [64 << 10]byte
+		computed []computedBlockCRC
+		statErr  error
+		crcBuf   [64 << 10]byte
 	)
 	for _, ent := range live {
 		if statErr = ctx.Err(); statErr != nil {
@@ -532,14 +560,29 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 			break
 		}
 		sz, err := h.file.Size()
-		var crcVal uint32
+		var (
+			crcVal   uint32
+			cacheHit bool
+		)
 		if err == nil {
-			crcVal, err = crc32cColdFile(ctx, s.io, h.file, sz, crcBuf[:])
+			if ent.hasCachedCRC && ent.cachedCRCSize == sz {
+				crcVal = ent.cachedCRC32C
+				cacheHit = true
+			} else {
+				crcVal, err = crc32cColdFile(ctx, s.io, h.file, sz, crcBuf[:])
+			}
 		}
 		s.releaseHandle(h)
 		if err != nil {
 			statErr = fmt.Errorf("coldqueue: stat/checksum pinned block %d: %w", ent.blockID, err)
 			break
+		}
+		if !cacheHit {
+			computed = append(computed, computedBlockCRC{
+				ent:  ent,
+				size: sz,
+				crc:  crcVal,
+			})
 		}
 		sf := SnapshotFile{
 			Name:       blockFileName(ent.blockID),
@@ -571,6 +614,17 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 	if s.resetGen != pending.pinGen {
 		s.mu.Unlock()
 		return nil, nil, ErrNeedsCatchup
+	}
+	for _, c := range computed {
+		if cur, exists := s.blocks[c.ent.blockID]; exists &&
+			cur == c.ent.meta &&
+			cur.BlockEpoch == c.ent.blockEpoch &&
+			(cur.State == BlockStateSealed || cur.State == BlockStatePendingRecycle) {
+			cur.cachedCRC32C = c.crc
+			cur.cachedCRCSize = c.size
+			cur.cachedCRCEpoch = c.ent.blockEpoch
+			cur.hasCachedCRC = true
+		}
 	}
 	s.pins[pinID] = &snapshotPin{
 		pinID:    pinID,
@@ -816,6 +870,9 @@ func (s *ODirectFIFOWheelStore) WriteSnapshotChunk(name string, off int64, data 
 		s.mu.Unlock()
 		return ErrStoreClosed
 	}
+	if meta, exists := s.blocks[blockID]; exists {
+		meta.clearCachedCRC()
+	}
 	writeGen := s.resetGen
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
@@ -887,6 +944,11 @@ func (s *ODirectFIFOWheelStore) FinalizeSnapshotFile(name string, expectedChecks
 	}
 	if gotCRC != expectedChecksum {
 		s.releaseHandle(h)
+		s.mu.Lock()
+		if meta, exists := s.blocks[blockID]; exists {
+			meta.clearCachedCRC()
+		}
+		s.mu.Unlock()
 		s.evictHandle(blockID)
 		mismatchErr := fmt.Errorf("%w: snapshot block %q CRC mismatch (got 0x%08x, want 0x%08x)",
 			ErrCorruptData, name, gotCRC, expectedChecksum)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1348,4 +1349,471 @@ func TestFinishPinContextCancelCleansUpCheckpoint(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("mgr.Close blocked after canceled FinishPinContext")
 	}
+}
+
+func TestFinishPinCachesImmutableSSTCRCsAndInvalidates(t *testing.T) {
+	base := vfs.NewMem()
+	var (
+		sstReads     atomic.Int32
+		mutableReads atomic.Int32
+	)
+	hfs := &hookVFS{
+		FS: base,
+		onReadAt: func(name string) {
+			if !strings.Contains(name, ".ckpt-") {
+				return
+			}
+			baseName := base.PathBase(name)
+			if pebblesnap.IsImmutableFile(baseName) {
+				sstReads.Add(1)
+			} else {
+				mutableReads.Add(1)
+			}
+		},
+	}
+
+	mgr, err := pebblesnap.NewManager("/data/db", hfs)
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	db := openTestPebble(t, mgr.Dir(), base)
+	require.NoError(t, db.Set([]byte("k1"), bytes.Repeat([]byte("a"), 16<<10), pebble.NoSync))
+	require.NoError(t, db.Flush())
+	require.NoError(t, db.Set([]byte("k2"), bytes.Repeat([]byte("b"), 16<<10), pebble.NoSync))
+	require.NoError(t, db.Flush())
+
+	// 1. First FinishPin hashes both immutable .sst files and mutable metadata files.
+	_, files1, unpin1, err := mgr.PinWithHandle(func(destDir string) error {
+		return db.Checkpoint(destDir)
+	})
+	require.NoError(t, err)
+	defer unpin1()
+	require.NotEmpty(t, files1)
+	require.Greater(t, sstReads.Load(), int32(0), "first FinishPin must hash .sst files")
+	require.Greater(t, mutableReads.Load(), int32(0), "first FinishPin must hash mutable files")
+
+	// 2. Second FinishPin skips ReadAt on unchanged .sst files, still hashes mutable files,
+	//    and returns identical checksums.
+	sstReads.Store(0)
+	mutableReads.Store(0)
+	_, files2, unpin2, err := mgr.PinWithHandle(func(destDir string) error {
+		return db.Checkpoint(destDir)
+	})
+	require.NoError(t, err)
+	defer unpin2()
+	require.Zero(t, sstReads.Load(), "second FinishPin must not ReadAt unchanged .sst files")
+	require.Greater(t, mutableReads.Load(), int32(0), "second FinishPin must still hash mutable files")
+	require.Equal(t, files1, files2)
+
+	// 3. RotateInstanceID invalidates the SST CRC cache.
+	mgr.RotateInstanceID()
+	sstReads.Store(0)
+	mutableReads.Store(0)
+	_, files3, unpin3, err := mgr.PinWithHandle(func(destDir string) error {
+		return db.Checkpoint(destDir)
+	})
+	require.NoError(t, err)
+	defer unpin3()
+	require.Greater(t, sstReads.Load(), int32(0), "RotateInstanceID must invalidate cached SST CRCs")
+	require.Equal(t, files1, files3)
+	require.NoError(t, db.Close())
+
+	// Helper to create synthetic checkpoint files directly on baseFS.
+	writeSynthCkpt := func(entries map[string][]byte) func(string) error {
+		return func(destDir string) error {
+			if err := base.MkdirAll(destDir, 0o755); err != nil {
+				return err
+			}
+			for name, data := range entries {
+				f, err := base.Create(base.PathJoin(destDir, name), vfs.WriteCategoryUnspecified)
+				if err != nil {
+					return err
+				}
+				if len(data) > 0 {
+					// Clone data because Pebble's vfs.NewMem mutates the Write
+					// buffer in place when invariants (-race) are enabled.
+					if _, err := f.Write(bytes.Clone(data)); err != nil {
+						_ = f.Close()
+						return err
+					}
+				}
+				if err := f.Close(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	tbl := crc32.MakeTable(crc32.Castagnoli)
+
+	// 4. WipeLocal invalidates cached SST CRCs even if same filename & size reappear.
+	payloadA := []byte("aaaa-same-size-payload")
+	payloadB := []byte("bbbb-same-size-payload")
+	require.Len(t, payloadB, len(payloadA))
+
+	_, fW1, uW1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst":      payloadA,
+		"MANIFEST-000001": []byte("m1"),
+	}))
+	require.NoError(t, err)
+	uW1()
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fW1[0].CRC32C, "fW1=%+v", fW1)
+
+	require.NoError(t, mgr.WipeLocal())
+	sstReads.Store(0)
+	_, fW2, uW2, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst":      payloadB,
+		"MANIFEST-000001": []byte("m2"),
+	}))
+	require.NoError(t, err)
+	uW2()
+	require.Greater(t, sstReads.Load(), int32(0), "WipeLocal must invalidate cached SST CRCs")
+	require.Equal(t, crc32.Checksum(payloadB, tbl), fW2[0].CRC32C)
+
+	// 5. CommitInstall invalidates cached SST CRCs even if same filename & size reappear.
+	require.NoError(t, mgr.PrepareInstallStaging())
+	require.NoError(t, mgr.WriteChunk("000001.sst", 0, payloadA))
+	require.NoError(t, mgr.FinalizeFile("000001.sst", crc32.Checksum(payloadA, tbl)))
+	require.NoError(t, mgr.CommitInstall(""))
+
+	sstReads.Store(0)
+	_, fC1, uC1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+	}))
+	require.NoError(t, err)
+	uC1()
+	require.Greater(t, sstReads.Load(), int32(0), "CommitInstall must invalidate cached SST CRCs")
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fC1[0].CRC32C)
+
+	// 6. Pruning compacted SSTs: after a pin without 000001.sst finishes with no pending pins,
+	//    000001.sst is pruned from the cache while 000002.sst stays cached.
+	payload2 := []byte("second-sst-payload")
+	_, _, uP1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+		"000002.sst": payload2,
+	}))
+	require.NoError(t, err)
+	uP1()
+
+	sstReads.Store(0)
+	_, fP2, uP2, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000002.sst": payload2,
+	}))
+	require.NoError(t, err)
+	uP2()
+	require.Zero(t, sstReads.Load(), "000002.sst must hit cache")
+	require.Equal(t, crc32.Checksum(payload2, tbl), fP2[0].CRC32C)
+
+	// Re-presenting 000001.sst must miss cache because it was pruned when compacted away.
+	sstReads.Store(0)
+	_, fP3, uP3, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+		"000002.sst": payload2,
+	}))
+	require.NoError(t, err)
+	uP3()
+	require.Greater(t, sstReads.Load(), int32(0), "pruned compacted SST 000001.sst must be re-hashed if re-presented")
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fP3[0].CRC32C)
+
+	// 7. Size change on an SST name misses cache and updates the cached CRC.
+	payloadLonger := []byte("aaaa-same-size-payload-extended")
+	sstReads.Store(0)
+	_, fS1, uS1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadLonger,
+	}))
+	require.NoError(t, err)
+	uS1()
+	require.Greater(t, sstReads.Load(), int32(0), "size change on SST must bypass cache")
+	require.Equal(t, int64(len(payloadLonger)), fS1[0].Size)
+	require.Equal(t, crc32.Checksum(payloadLonger, tbl), fS1[0].CRC32C)
+
+	sstReads.Store(0)
+	_, fS2, uS2, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadLonger,
+	}))
+	require.NoError(t, err)
+	uS2()
+	require.Zero(t, sstReads.Load(), "updated size/CRC entry must hit cache on subsequent pin")
+	require.Equal(t, fS1, fS2)
+
+	// 8. 0-byte .sst file caches CRC 0 and hits cache on 2nd pin.
+	sstReads.Store(0)
+	_, fZ1, uZ1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000099.sst": nil,
+	}))
+	require.NoError(t, err)
+	uZ1()
+	require.Len(t, fZ1, 1)
+	require.Zero(t, fZ1[0].Size)
+	require.Zero(t, fZ1[0].CRC32C)
+	require.Greater(t, sstReads.Load(), int32(0), "first pin of 0-byte .sst reads once to EOF")
+
+	sstReads.Store(0)
+	_, fZ2, uZ2, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000099.sst": nil,
+	}))
+	require.NoError(t, err)
+	uZ2()
+	require.Zero(t, sstReads.Load(), "second pin of 0-byte .sst must hit cache with 0 ReadAt")
+	require.Equal(t, fZ1, fZ2)
+
+	// 9. Quarantine invalidates cached SST CRCs even when same name & size reappear.
+	_, fQ1, uQ1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+	}))
+	require.NoError(t, err)
+	uQ1()
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fQ1[0].CRC32C)
+
+	require.NoError(t, mgr.Quarantine("", 42, time.Unix(1_700_000_042, 0), slog.LevelInfo))
+	sstReads.Store(0)
+	_, fQ2, uQ2, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadB,
+	}))
+	require.NoError(t, err)
+	uQ2()
+	require.Greater(t, sstReads.Load(), int32(0), "Quarantine must invalidate cached SST CRCs")
+	require.Equal(t, crc32.Checksum(payloadB, tbl), fQ2[0].CRC32C)
+
+	// 10. PrepareInstallStaging rejects concurrent BeginPin, and AbortInstall invalidates cache.
+	require.NoError(t, mgr.PrepareInstallStaging())
+	_, err = mgr.BeginPin(writeSynthCkpt(map[string][]byte{"000001.sst": payloadA}))
+	require.ErrorIs(t, err, pebblesnap.ErrPinNotActive, "BeginPin must be rejected during active install")
+	require.NoError(t, mgr.AbortInstall())
+
+	sstReads.Store(0)
+	_, fA1, uA1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+	}))
+	require.NoError(t, err)
+	uA1()
+	require.Greater(t, sstReads.Load(), int32(0), "AbortInstall must invalidate cached SST CRCs")
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fA1[0].CRC32C)
+
+	// 11. EnsureInitialized rotates SnapshotInstanceID and invalidates cache when needsInit runs.
+	require.NoError(t, base.RemoveAll(mgr.Dir()))
+	instBeforeInit := mgr.SnapshotInstanceID()
+	require.NoError(t, mgr.EnsureInitialized(func(initDir string) error {
+		return writeSynthCkpt(map[string][]byte{"000001.sst": payloadB})(initDir)
+	}))
+	require.NotEqual(t, instBeforeInit, mgr.SnapshotInstanceID(), "EnsureInitialized must rotate SnapshotInstanceID")
+	sstReads.Store(0)
+	_, fI1, uI1, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadB,
+	}))
+	require.NoError(t, err)
+	uI1()
+	require.Greater(t, sstReads.Load(), int32(0), "EnsureInitialized must invalidate cached SST CRCs")
+	require.Equal(t, crc32.Checksum(payloadB, tbl), fI1[0].CRC32C)
+
+	// 12. BeginPin + RotateInstanceID + FinishPin: pre-rotation pin must NOT poison post-rotation cache.
+	preRotPin, err := mgr.BeginPin(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadA,
+	}))
+	require.NoError(t, err)
+	mgr.RotateInstanceID()
+	fPre, uPre, err := mgr.FinishPin(preRotPin)
+	require.NoError(t, err)
+	uPre()
+	require.Equal(t, crc32.Checksum(payloadA, tbl), fPre[0].CRC32C)
+
+	sstReads.Store(0)
+	_, fPost, uPost, err := mgr.PinWithHandle(writeSynthCkpt(map[string][]byte{
+		"000001.sst": payloadB,
+	}))
+	require.NoError(t, err)
+	uPost()
+	require.Greater(t, sstReads.Load(), int32(0), "pre-rotation FinishPin must not populate post-rotation cache")
+	require.Equal(t, crc32.Checksum(payloadB, tbl), fPost[0].CRC32C)
+}
+
+func TestCommitInstallSyncParentDirFailureStillInvalidatesCRCCache(t *testing.T) {
+	base := vfs.NewMem()
+	ffs := &faultVFS{FS: base}
+	mgr, err := pebblesnap.NewManager("/data/db", ffs)
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	tbl := crc32.MakeTable(crc32.Castagnoli)
+	payloadA := []byte("commit-sync-fail-payload-a")
+	payloadB := []byte("commit-sync-fail-payload-b")
+	require.Len(t, payloadB, len(payloadA))
+
+	writeCkpt := func(data []byte) func(string) error {
+		return func(destDir string) error {
+			if err := base.MkdirAll(destDir, 0o755); err != nil {
+				return err
+			}
+			f, err := base.Create(base.PathJoin(destDir, "000001.sst"), vfs.WriteCategoryUnspecified)
+			if err != nil {
+				return err
+			}
+			_, err = f.Write(bytes.Clone(data))
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+			return f.Close()
+		}
+	}
+
+	_, f1, u1, err := mgr.PinWithHandle(writeCkpt(payloadA))
+	require.NoError(t, err)
+	u1()
+	require.Equal(t, crc32.Checksum(payloadA, tbl), f1[0].CRC32C)
+
+	require.NoError(t, mgr.PrepareInstallStaging())
+	require.NoError(t, mgr.WriteChunk("000001.sst", 0, payloadB))
+	require.NoError(t, mgr.FinalizeFile("000001.sst", crc32.Checksum(payloadB, tbl)))
+
+	// Fail the 2nd SyncDir inside CommitInstall (1st is SyncDir(stagingDir), 2nd is SyncParentDir after Rename).
+	instBefore := mgr.SnapshotInstanceID()
+	ffs.syncDirErrs = []error{nil, errFaultSyncDir}
+	err = mgr.CommitInstall("")
+	require.ErrorIs(t, err, errFaultSyncDir)
+	require.NotEqual(t, instBefore, mgr.SnapshotInstanceID(), "CommitInstall must still rotate SnapshotInstanceID on post-rename SyncParentDir error")
+
+	// Next pin must NOT serve stale payloadA CRC.
+	_, f2, u2, err := mgr.PinWithHandle(writeCkpt(payloadB))
+	require.NoError(t, err)
+	u2()
+	require.Equal(t, crc32.Checksum(payloadB, tbl), f2[0].CRC32C)
+}
+
+func TestFinishPinConcurrentOverlappingPinsRace(t *testing.T) {
+	base := vfs.NewMem()
+	mgr, err := pebblesnap.NewManager("/data/db", base)
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	db := openTestPebble(t, mgr.Dir(), base)
+	defer func() { _ = db.Close() }()
+	for i := range 5 {
+		require.NoError(t, db.Set([]byte(fmt.Sprintf("k%d", i)), bytes.Repeat([]byte{'a' + byte(i)}, 8<<10), pebble.NoSync))
+		require.NoError(t, db.Flush())
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*3)
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 3 {
+				pinID, err := mgr.BeginPin(func(destDir string) error {
+					return db.Checkpoint(destDir)
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if id == 0 && iter == 1 {
+					mgr.RotateInstanceID()
+				}
+				files, unpin, err := mgr.FinishPin(pinID)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(files) == 0 {
+					unpin()
+					errs <- errors.New("expected non-empty checkpoint files")
+					return
+				}
+				unpin()
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+type shortReadVFS struct {
+	vfs.FS
+	fakeStatSize int64
+	zeroRead     bool
+}
+
+func (s *shortReadVFS) Stat(name string) (vfs.FileInfo, error) {
+	fi, err := s.FS.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() && strings.HasSuffix(name, ".sst") && s.fakeStatSize > 0 {
+		return fakeSizeFI{FileInfo: fi, sz: s.fakeStatSize}, nil
+	}
+	return fi, nil
+}
+
+func (s *shortReadVFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
+	f, err := s.FS.Open(name, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(name, ".sst") && s.zeroRead {
+		return &zeroReadVFSFile{File: f}, nil
+	}
+	return f, nil
+}
+
+type zeroReadVFSFile struct {
+	vfs.File
+}
+
+func (f *zeroReadVFSFile) ReadAt(_ []byte, _ int64) (int, error) {
+	return 0, nil
+}
+
+func TestFinishPinRejectsShortReadAndZeroProgressWithoutPoisoningCache(t *testing.T) {
+	base := vfs.NewMem()
+	sfs := &shortReadVFS{FS: base, fakeStatSize: 1024}
+	mgr, err := pebblesnap.NewManager("/data/db", sfs)
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	payload := []byte("real-short-sst-payload")
+	writeCkpt := func(destDir string) error {
+		if err := base.MkdirAll(destDir, 0o755); err != nil {
+			return err
+		}
+		f, err := base.Create(base.PathJoin(destDir, "000001.sst"), vfs.WriteCategoryUnspecified)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(bytes.Clone(payload)); err != nil {
+			_ = f.Close()
+			return err
+		}
+		return f.Close()
+	}
+
+	// Case 1: Stat reports 1024 bytes but ReadAt hits EOF after len(payload) bytes.
+	pin1, err := mgr.BeginPin(writeCkpt)
+	require.NoError(t, err)
+	ckptDir1 := fmt.Sprintf("%s.ckpt-%d", mgr.Dir(), pin1)
+	_, _, err = mgr.FinishPin(pin1)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, statErr := base.Stat(ckptDir1)
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "failed FinishPin must clean up checkpoint dir")
+
+	// Case 2: ReadAt returns (0, nil) -> must fail with io.ErrUnexpectedEOF (no infinite loop).
+	sfs.fakeStatSize = 0
+	sfs.zeroRead = true
+	pin2, err := mgr.BeginPin(writeCkpt)
+	require.NoError(t, err)
+	_, _, err = mgr.FinishPin(pin2)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Case 3: Restore normal reads -> FinishPin computes real CRC (cache was not poisoned).
+	sfs.zeroRead = false
+	_, files, unpin, err := mgr.PinWithHandle(writeCkpt)
+	require.NoError(t, err)
+	defer unpin()
+	require.Len(t, files, 1)
+	require.Equal(t, int64(len(payload)), files[0].Size)
+	require.Equal(t, crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli)), files[0].CRC32C)
 }

@@ -87,8 +87,16 @@ type pinnedCheckpoint struct {
 	removed  bool
 }
 
+const maxCRCCacheEntries = 16384
+
+type cachedFileCRC struct {
+	size int64
+	crc  uint32
+}
+
 type pendingPin struct {
 	dir        string
+	instID     uint64
 	finalizing bool
 }
 
@@ -101,18 +109,20 @@ type Manager struct {
 
 	instanceID atomic.Uint64
 
-	mu              sync.Mutex
-	ioCond          *sync.Cond
-	closed          bool
-	nextPinID       uint64
-	pinsByID        map[uint64]*pinnedCheckpoint
-	pendingPins     map[uint64]*pendingPin
-	activePinReads  int
-	installing      bool
-	installDraining bool
-	installDir      string
-	finalizedFiles  map[string]struct{}
-	activeInstallIO int
+	mu               sync.Mutex
+	ioCond           *sync.Cond
+	closed           bool
+	nextPinID        uint64
+	pinsByID         map[uint64]*pinnedCheckpoint
+	pendingPins      map[uint64]*pendingPin
+	activePinReads   int
+	crcCacheInstance uint64
+	crcCache         map[string]cachedFileCRC
+	installing       bool
+	installDraining  bool
+	installDir       string
+	finalizedFiles   map[string]struct{}
+	activeInstallIO  int
 }
 
 func defaultLogger(l *slog.Logger) *slog.Logger {
@@ -176,18 +186,24 @@ func (m *Manager) SnapshotInstanceID() uint64 {
 }
 
 // RotateInstanceID generates a fresh non-zero SnapshotInstanceID strictly
-// distinct from the previous value and returns it.
+// distinct from the previous value, clears any cached SST CRCs, and returns it.
 func (m *Manager) RotateInstanceID() uint64 {
+	m.mu.Lock()
+	var next uint64
 	for {
 		prev := m.instanceID.Load()
-		next := nextInstanceID()
+		next = nextInstanceID()
 		if next == 0 || next == prev {
 			continue
 		}
 		if m.instanceID.CompareAndSwap(prev, next) {
-			return next
+			break
 		}
 	}
+	m.crcCache = nil
+	m.crcCacheInstance = 0
+	m.mu.Unlock()
+	return next
 }
 
 // IsImmutableFile reports whether name is an immutable Pebble SST within this
@@ -361,6 +377,7 @@ func (m *Manager) EnsureInitialized(initFn func(initDir string) error) error {
 	if err := m.fs.Rename(initDir, m.dir); err != nil {
 		return cleanupInit(fmt.Errorf("pebblesnap: rename staged init dir: %w", err))
 	}
+	m.RotateInstanceID()
 	if err := SyncParentDir(m.fs, m.ParentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("pebblesnap: sync parent dir after init rename: %w", err)
 	}
@@ -398,6 +415,10 @@ func (m *Manager) WipeLocal() error {
 	m.mu.Unlock()
 
 	defer func() {
+		// Rotate again after removing m.dir so any concurrent BeginPin that
+		// slipped in before RemoveAll cannot attach old files to the post-wipe
+		// instance ID.
+		m.RotateInstanceID()
 		m.mu.Lock()
 		m.installDraining = false
 		m.ioCond.Broadcast()
@@ -439,13 +460,20 @@ func (m *Manager) BeginPin(checkpointFn func(destDir string) error) (uint64, err
 		m.mu.Unlock()
 		return 0, ErrClosed
 	}
+	if m.installing || m.installDraining {
+		m.mu.Unlock()
+		return 0, fmt.Errorf("%w: snapshot install in progress", ErrPinNotActive)
+	}
 	m.nextPinID++
 	pinID := m.nextPinID
 	ckptDir := fmt.Sprintf("%s.ckpt-%d", m.dir, pinID)
 	if m.pendingPins == nil {
 		m.pendingPins = make(map[uint64]*pendingPin)
 	}
-	m.pendingPins[pinID] = &pendingPin{dir: ckptDir}
+	m.pendingPins[pinID] = &pendingPin{
+		dir:    ckptDir,
+		instID: m.SnapshotInstanceID(),
+	}
 	m.activePinReads++
 	m.mu.Unlock()
 
@@ -527,6 +555,7 @@ func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInf
 	}
 	pp.finalizing = true
 	ckptDir := pp.dir
+	instID := pp.instID
 	m.activePinReads++
 	m.mu.Unlock()
 
@@ -550,8 +579,13 @@ func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInf
 	}
 	sort.Strings(names)
 
+	type computedFileCRC struct {
+		name  string
+		entry cachedFileCRC
+	}
 	files := make([]FileInfo, 0, len(names))
 	fileSet := make(map[string]struct{}, len(names))
+	var computed []computedFileCRC
 	var crcBuf [64 << 10]byte
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
@@ -568,13 +602,49 @@ func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInf
 		if info.IsDir() {
 			continue
 		}
-		crc, crcErr := crc32cPath(ctx, m.fs, fullPath, crcBuf[:])
-		if crcErr != nil {
-			return cleanupAndDrop(fmt.Errorf("pebblesnap: checksum checkpoint file %s: %w", name, crcErr))
+		sz := info.Size()
+		immutable := IsImmutableFile(name)
+		var (
+			crc    uint32
+			cached bool
+		)
+		if immutable {
+			m.mu.Lock()
+			curInst := m.SnapshotInstanceID()
+			if m.crcCache != nil && m.crcCacheInstance != curInst {
+				m.crcCache = nil
+				m.crcCacheInstance = 0
+			}
+			if curInst == instID && m.crcCacheInstance == instID {
+				if ent, ok := m.crcCache[name]; ok && ent.size == sz {
+					crc = ent.crc
+					cached = true
+				}
+			}
+			m.mu.Unlock()
+		}
+		if !cached {
+			var (
+				bytesRead int64
+				crcErr    error
+			)
+			crc, bytesRead, crcErr = crc32cPath(ctx, m.fs, fullPath, crcBuf[:])
+			if crcErr != nil {
+				return cleanupAndDrop(fmt.Errorf("pebblesnap: checksum checkpoint file %s: %w", name, crcErr))
+			}
+			if bytesRead != sz {
+				return cleanupAndDrop(fmt.Errorf("pebblesnap: checksum checkpoint file %s: %w (read %d, stat %d)", name, io.ErrUnexpectedEOF, bytesRead, sz))
+			}
+			if immutable {
+				computed = append(computed, computedFileCRC{
+					name:  name,
+					entry: cachedFileCRC{size: sz, crc: crc},
+				})
+			}
 		}
 		files = append(files, FileInfo{
 			Name:   name,
-			Size:   info.Size(),
+			Size:   sz,
 			CRC32C: crc,
 		})
 		fileSet[name] = struct{}{}
@@ -599,6 +669,29 @@ func (m *Manager) FinishPinContext(ctx context.Context, pinID uint64) ([]FileInf
 		m.pinsByID = make(map[uint64]*pinnedCheckpoint)
 	}
 	m.pinsByID[pinID] = pin
+	if curInst := m.SnapshotInstanceID(); curInst == instID {
+		if m.crcCacheInstance != instID {
+			m.crcCache = make(map[string]cachedFileCRC, min(len(computed), maxCRCCacheEntries))
+			m.crcCacheInstance = instID
+		} else if m.crcCache == nil && len(computed) > 0 {
+			m.crcCache = make(map[string]cachedFileCRC, min(len(computed), maxCRCCacheEntries))
+		}
+		if len(m.pendingPins) == 0 && pinID == m.nextPinID && m.crcCache != nil {
+			for name := range m.crcCache {
+				if _, keep := fileSet[name]; !keep {
+					delete(m.crcCache, name)
+				}
+			}
+		}
+		for _, item := range computed {
+			if _, exists := m.crcCache[item.name]; exists || len(m.crcCache) < maxCRCCacheEntries {
+				m.crcCache[item.name] = item.entry
+			}
+		}
+	} else if m.crcCache != nil && m.crcCacheInstance != curInst {
+		m.crcCache = nil
+		m.crcCacheInstance = 0
+	}
 	m.activePinReads--
 	if m.activePinReads == 0 {
 		m.ioCond.Broadcast()
@@ -912,7 +1005,7 @@ func (m *Manager) FinalizeFile(name string, expectedCRC32C uint32) error {
 		return err
 	}
 	var buf [64 << 10]byte
-	gotCRC, crcErr := crc32cReaderAt(context.Background(), f, buf[:])
+	gotCRC, _, crcErr := crc32cReaderAt(context.Background(), f, buf[:])
 	if crcErr != nil {
 		_ = f.Close()
 		return fmt.Errorf("pebblesnap: checksum staged file %q: %w", name, crcErr)
@@ -1061,6 +1154,11 @@ func (m *Manager) CommitInstall(targetDir string) error {
 	// stagingDir while it is being committed.
 	renamed := false
 	defer func() {
+		if renamed {
+			// Always rotate after Rename before clearing installDraining so even
+			// a post-rename SyncParentDir error cannot leave stale SST CRCs cached.
+			m.RotateInstanceID()
+		}
 		m.mu.Lock()
 		if renamed {
 			m.installing = false
@@ -1114,6 +1212,7 @@ func (m *Manager) CommitInstall(targetDir string) error {
 	if err := SyncDir(m.fs, stagingDir); err != nil {
 		return err
 	}
+	m.RotateInstanceID()
 	if err := m.fs.RemoveAll(targetDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -1121,13 +1220,13 @@ func (m *Manager) CommitInstall(targetDir string) error {
 		return err
 	}
 	// Mark renamed immediately after Rename so a post-rename error never leaves
-	// m.installing/m.installDir pointing at the moved directory.
+	// m.installing/m.installDir pointing at the moved directory and always
+	// rotates SnapshotInstanceID in the defer.
 	renamed = true
 
 	if err := SyncParentDir(m.fs, m.fs.PathDir(targetDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	m.RotateInstanceID()
 	return nil
 }
 
@@ -1149,6 +1248,9 @@ func (m *Manager) AbortInstall() error {
 	m.mu.Unlock()
 
 	defer func() {
+		// Rotate again after removing staging dir so no concurrent pin can
+		// bind pre-abort state to the post-abort instance ID.
+		m.RotateInstanceID()
 		m.mu.Lock()
 		m.installDraining = false
 		m.ioCond.Broadcast()
@@ -1196,6 +1298,9 @@ func (m *Manager) Quarantine(targetDir string, lsn uint64, now time.Time, level 
 		}
 		return err
 	}
+	// Rotate again after removing or renaming targetDir so a concurrent BeginPin
+	// racing before Rename/RemoveAll cannot populate the post-quarantine cache.
+	defer m.RotateInstanceID()
 	size, err := m.dirTotalBytes(targetDir)
 	if err != nil {
 		return err
@@ -1306,6 +1411,8 @@ func (m *Manager) Close() error {
 	dir := m.installDir
 	m.installDir = ""
 	m.finalizedFiles = nil
+	m.crcCache = nil
+	m.crcCacheInstance = 0
 
 	var removeDirs []string
 	for id, pp := range m.pendingPins {
@@ -1336,25 +1443,25 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 
-func crc32cPath(ctx context.Context, fs vfs.FS, path string, buf []byte) (uint32, error) {
+func crc32cPath(ctx context.Context, fs vfs.FS, path string, buf []byte) (uint32, int64, error) {
 	f, err := fs.Open(path)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	sum, readErr := crc32cReaderAt(ctx, f, buf)
+	sum, n, readErr := crc32cReaderAt(ctx, f, buf)
 	closeErr := f.Close()
 	if readErr != nil {
-		return 0, readErr
+		return 0, n, readErr
 	}
-	return sum, closeErr
+	return sum, n, closeErr
 }
 
-func crc32cReaderAt(ctx context.Context, r io.ReaderAt, buf []byte) (uint32, error) {
+func crc32cReaderAt(ctx context.Context, r io.ReaderAt, buf []byte) (uint32, int64, error) {
 	h := crc32.New(crc32cTable)
 	var off int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, off, err
 		}
 		n, err := r.ReadAt(buf, off)
 		if n > 0 {
@@ -1362,10 +1469,13 @@ func crc32cReaderAt(ctx context.Context, r io.ReaderAt, buf []byte) (uint32, err
 			off += int64(n)
 		}
 		if errors.Is(err, io.EOF) {
-			return h.Sum32(), nil
+			return h.Sum32(), off, nil
 		}
 		if err != nil {
-			return 0, err
+			return 0, off, err
+		}
+		if n == 0 {
+			return 0, off, io.ErrUnexpectedEOF
 		}
 	}
 }

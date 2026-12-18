@@ -353,8 +353,10 @@ func TestRunEngineResetFromColdSnapshotCanonicalN13Order(t *testing.T) {
 
 type snapshotTestHookFileStore struct {
 	sys.FileStore
-	onPread  func(name string)
-	onRemove func(name string) error
+	onPread     func(name string)
+	onPwrite    func(name string, off int64) error
+	onFdatasync func(name string) error
+	onRemove    func(name string) error
 }
 
 func (s *snapshotTestHookFileStore) Open(name string) (sys.File, error) {
@@ -385,6 +387,24 @@ func (f *snapshotTestHookFile) Pread(p []byte, off int64) (int, error) {
 		f.store.onPread(f.name)
 	}
 	return f.File.Pread(p, off)
+}
+
+func (f *snapshotTestHookFile) Pwrite(p []byte, off int64) (int, error) {
+	if f.store.onPwrite != nil {
+		if err := f.store.onPwrite(f.name, off); err != nil {
+			return 0, err
+		}
+	}
+	return f.File.Pwrite(p, off)
+}
+
+func (f *snapshotTestHookFile) Fdatasync() error {
+	if f.store.onFdatasync != nil {
+		if err := f.store.onFdatasync(f.name); err != nil {
+			return err
+		}
+	}
+	return f.File.Fdatasync()
 }
 
 func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *testing.T) {
@@ -1101,5 +1121,485 @@ func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing
 		require.True(t, marked)
 		_, hasReset := dst.rt.WAL().ShardResetAnchor(82)
 		require.False(t, hasReset)
+	})
+}
+
+func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(8301))
+	baseColdFS := sim.NewSimFS(sim.NewRand(8302))
+
+	var blkPreads atomic.Int32
+	var preadsMu sync.Mutex
+	preadByFile := make(map[string]int)
+	coldFS := &snapshotTestHookFileStore{
+		FileStore: baseColdFS,
+		onPread: func(name string) {
+			if strings.HasPrefix(name, "blk-") {
+				blkPreads.Add(1)
+				preadsMu.Lock()
+				preadByFile[name]++
+				preadsMu.Unlock()
+			}
+		},
+	}
+
+	eng, err := New(
+		WithShardID(83),
+		WithClock(clk),
+		WithWALStore(walFS),
+		WithColdStore(coldFS),
+		WithKeyTTL(time.Hour),
+		WithArenaBytes(8<<20),
+	)
+	require.NoError(t, err)
+	defer func() { _ = eng.Close() }()
+
+	// Create one small standard run and one large (>256 KiB) Jumbo run.
+	runStd := makeFenceTestRunID(8301)
+	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runStd, "std-run"))
+	require.NoError(t, err)
+	_, err = engAppendItem(ctx, eng, runStd, "step-std", bytes.Repeat([]byte("S"), 1024), 0)
+	require.NoError(t, err)
+
+	runJumbo := makeFenceTestRunID(8302)
+	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runJumbo, "jumbo-run"))
+	require.NoError(t, err)
+	_, err = engAppendItem(ctx, eng, runJumbo, "step-jumbo", bytes.Repeat([]byte("J"), 300<<10), 0)
+	require.NoError(t, err)
+
+	lsn1 := eng.DurableLSN()
+	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn1, 0))
+
+	// 1. First PinCatchupSnapshotUpTo reads sealed + Jumbo blocks from disk and populates CRC cache.
+	blkPreads.Store(0)
+	preadsMu.Lock()
+	clear(preadByFile)
+	preadsMu.Unlock()
+
+	snap1, err := eng.PinCatchupSnapshotUpTo(lsn1)
+	require.NoError(t, err)
+	require.Greater(t, blkPreads.Load(), int32(0), "first pin must read cold blocks to compute CRCs")
+
+	var (
+		hasStd     bool
+		jumboBlock cold.BlockFileInfo
+		stdBlock   cold.BlockFileInfo
+	)
+	for _, b := range snap1.ColdBlocks {
+		require.True(t, b.Immutable, "block %s must be immutable after seal", b.Filename)
+		require.NotZero(t, b.BlockEpoch64)
+		if b.IsJumbo {
+			jumboBlock = b
+		} else if !hasStd {
+			hasStd = true
+			stdBlock = b
+		}
+	}
+	require.True(t, hasStd, "expected at least one sealed standard block")
+	require.NotEmpty(t, jumboBlock.Filename, "expected at least one Jumbo block")
+
+	// Verify returned CRCs match actual raw bytes.
+	tbl := crc32.MakeTable(crc32.Castagnoli)
+	readAllBlock := func(pinID uint64, b cold.BlockFileInfo) []byte {
+		raw := make([]byte, b.Size)
+		var off int64
+		for off < b.Size {
+			n, rErr := eng.ReadSnapshotChunkForPin(pinID, b.Filename, off, raw[off:])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr)
+			}
+			off += int64(n)
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		return raw
+	}
+	for _, b := range snap1.ColdBlocks {
+		raw := readAllBlock(snap1.PinID, b)
+		require.Equal(t, snap1.Checksums[b.Filename], crc32.Checksum(raw, tbl))
+	}
+	snap1.Unpin()
+
+	// 2. Second PinCatchupSnapshotUpTo does zero cold Preads and returns identical checksums.
+	blkPreads.Store(0)
+	preadsMu.Lock()
+	clear(preadByFile)
+	preadsMu.Unlock()
+
+	snap2, err := eng.PinCatchupSnapshotUpTo(lsn1)
+	require.NoError(t, err)
+	require.Zero(t, blkPreads.Load(), "second pin must perform zero cold Preads on unchanged sealed/Jumbo blocks")
+	require.Equal(t, snap1.Checksums, snap2.Checksums)
+	snap2.Unpin()
+
+	// 3. Recycling a Jumbo block invalidates its cached CRC; reusing that blockID with a
+	//    bumped epoch re-hashes from disk while unchanged sealed blocks stay cached.
+	require.NoError(t, eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: runJumbo}))
+	lsnDel := eng.DurableLSN()
+	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsnDel, 0))
+	_, err = eng.cold.FlushTombstones()
+	require.NoError(t, err)
+	recycled, err := eng.cold.RecycleFreedBlocks()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, recycled, 1, "deleted Jumbo block must recycle")
+
+	_, ok := eng.cold.CachedBlockCRC(jumboBlock.BlockID, jumboBlock.BlockEpoch64, jumboBlock.Size)
+	require.False(t, ok, "recycled Jumbo block must not return a cached CRC")
+
+	// Write a fresh Jumbo run that reuses the recycled blockID with a bumped BlockEpoch.
+	runJumbo2 := makeFenceTestRunID(8303)
+	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runJumbo2, "jumbo-run-2"))
+	require.NoError(t, err)
+	_, err = engAppendItem(ctx, eng, runJumbo2, "step-jumbo-2", bytes.Repeat([]byte("K"), 300<<10), 0)
+	require.NoError(t, err)
+	lsn2 := eng.DurableLSN()
+	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn2, 0))
+
+	blkPreads.Store(0)
+	preadsMu.Lock()
+	clear(preadByFile)
+	preadsMu.Unlock()
+
+	snap3, err := eng.PinCatchupSnapshotUpTo(lsn2)
+	require.NoError(t, err)
+	require.Greater(t, blkPreads.Load(), int32(0), "new/reused cold blocks must be hashed from disk")
+
+	preadsMu.Lock()
+	stdReads := preadByFile[stdBlock.Filename]
+	jumboReusedReads := preadByFile[jumboBlock.Filename]
+	preadsMu.Unlock()
+	require.Zero(t, stdReads, "unchanged sealed standard block %s must still hit CRC cache", stdBlock.Filename)
+
+	var reusedFound bool
+	for _, b := range snap3.ColdBlocks {
+		if b.BlockID == jumboBlock.BlockID {
+			reusedFound = true
+			require.Greater(t, b.BlockEpoch64, jumboBlock.BlockEpoch64, "reused Jumbo block must have bumped epoch")
+			require.Greater(t, jumboReusedReads, 0, "reused Jumbo block %s must be re-hashed from disk", b.Filename)
+			require.NotEqual(t, snap1.Checksums[jumboBlock.Filename], snap3.Checksums[b.Filename])
+		}
+		raw := readAllBlock(snap3.PinID, b)
+		require.Equal(t, snap3.Checksums[b.Filename], crc32.Checksum(raw, tbl))
+	}
+	require.True(t, reusedFound, "expected recycled Jumbo blockID %d to be reused", jumboBlock.BlockID)
+
+	// Capture snapshot3 image to test wipe invalidation.
+	snapTerm, snapLSN, _, snapHash := eng.WALState()
+	require.GreaterOrEqual(t, snapLSN, lsn2)
+	snap3Images := make(map[string][]byte, len(snap3.ColdBlocks))
+	for _, b := range snap3.ColdBlocks {
+		snap3Images[b.Filename] = readAllBlock(snap3.PinID, b)
+	}
+	snap3Checksums := make(map[string]uint32, len(snap3.Checksums))
+	for k, v := range snap3.Checksums {
+		snap3Checksums[k] = v
+	}
+	snap3.Unpin()
+
+	// 4. WipeColdAndAuxForInstall + reinstall invalidates cached CRCs.
+	maxFlushedBeforeWipe := eng.coldMaxFlushedLSN.Load()
+	require.NoError(t, eng.WipeColdAndAuxForInstall())
+	for name, data := range snap3Images {
+		require.NoError(t, eng.WriteColdBlockChunk(name, 0, data))
+		require.NoError(t, eng.FinalizeColdBlockWithChecksum(name, snap3Checksums[name]))
+	}
+	eng.WriteRunCutForTest(t, lsn2, maxFlushedBeforeWipe)
+	// Need snapHash for lsn2; use WALState at lsn2 if snapLSN == lsn2.
+	require.Equal(t, lsn2, snapLSN)
+	require.NoError(t, eng.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash))
+	eng.Unfence(snapTerm)
+
+	blkPreads.Store(0)
+	snap4, err := eng.PinCatchupSnapshotUpTo(lsn2)
+	require.NoError(t, err)
+	require.Greater(t, blkPreads.Load(), int32(0), "pin after wipe+reinstall must hash blocks from disk")
+	require.Equal(t, snap3Checksums, snap4.Checksums)
+	snap4.Unpin()
+
+	blkPreads.Store(0)
+	snap5, err := eng.PinCatchupSnapshotUpTo(lsn2)
+	require.NoError(t, err)
+	require.Zero(t, blkPreads.Load(), "second pin after wipe+reinstall must hit CRC cache")
+	require.Equal(t, snap3Checksums, snap5.Checksums)
+	snap5.Unpin()
+}
+
+func TestRunEngineColdCRCCacheDefragRecycleRollbackGuardsAndDifferentBytesReinstall(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_000_000, 0))
+
+	t.Run("defrag_recycle_and_failed_recycle_rollback_invalidate_cache", func(t *testing.T) {
+		walFS := sim.NewSimFS(sim.NewRand(8401))
+		baseColdFS := sim.NewSimFS(sim.NewRand(8402))
+		var (
+			failRecyclePwrite atomic.Bool
+			failTargetFile    atomic.Value
+		)
+		failTargetFile.Store("")
+		injectedPwriteErr := errors.New("injected recycle page0 pwrite error")
+		coldFS := &snapshotTestHookFileStore{
+			FileStore: baseColdFS,
+			onPwrite: func(name string, off int64) error {
+				if failRecyclePwrite.Load() && off == 0 && name == failTargetFile.Load().(string) {
+					return injectedPwriteErr
+				}
+				return nil
+			},
+		}
+
+		eng, err := New(
+			WithShardID(84),
+			WithClock(clk),
+			WithWALStore(walFS),
+			WithColdStore(coldFS),
+			WithKeyTTL(time.Hour),
+			WithArenaBytes(8<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = eng.Close() }()
+
+		// Create run1 and seal it in standard block 1.
+		run1 := makeFenceTestRunID(8401)
+		_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "defrag-run-1"))
+		require.NoError(t, err)
+		_, err = engAppendItem(ctx, eng, run1, "s1", bytes.Repeat([]byte("D"), 2048), 0)
+		require.NoError(t, err)
+		lsn1 := eng.DurableLSN()
+		require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn1, 0))
+
+		snap1, err := eng.PinCatchupSnapshotUpTo(lsn1)
+		require.NoError(t, err)
+		require.Len(t, snap1.ColdBlocks, 1)
+		blk1 := snap1.ColdBlocks[0]
+		require.True(t, blk1.Immutable)
+		require.False(t, blk1.IsJumbo)
+		snap1.Unpin()
+
+		// Confirm blk1's CRC is cached.
+		cachedCRC, ok := eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
+		require.True(t, ok)
+		require.Equal(t, snap1.Checksums[blk1.Filename], cachedCRC)
+
+		// Delete run1 and flush tombstones into a new sealed block so blk1 becomes
+		// an empty (LiveBytes == 0) defrag candidate.
+		require.NoError(t, eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: run1}))
+		lsnDel := eng.DurableLSN()
+		require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsnDel, 0))
+		_, err = eng.cold.FlushTombstones()
+		require.NoError(t, err)
+		require.NoError(t, eng.cold.SealActiveBlock())
+
+		// 1. Inject Pwrite error on Page 0 during DefragOneBlock's recycle step.
+		//    defrag.go reverts m.recycling=false and m.State=BlockSealed with the OLD BlockEpoch.
+		//    Even after clearing the halt latch (without touching s.blocks), CachedBlockCRC
+		//    MUST still return false because recycleClaimedBlock cleared hasCachedCRC before I/O.
+		failTargetFile.Store(blk1.Filename)
+		failRecyclePwrite.Store(true)
+		_, err = eng.cold.DefragOneBlock(cold.DefragCallbacks{})
+		failRecyclePwrite.Store(false)
+		require.ErrorIs(t, err, cold.ErrColdHalted)
+		require.ErrorContains(t, err, injectedPwriteErr.Error())
+
+		metaAfterRollback, exists := eng.cold.BlockMetaCopy(blk1.BlockID)
+		require.True(t, exists)
+		require.Equal(t, cold.BlockSealed, metaAfterRollback.State)
+		require.Equal(t, blk1.BlockEpoch64, metaAfterRollback.BlockEpoch)
+		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
+		require.False(t, ok, "halted store must reject cached CRC")
+
+		// Clear halt latch only; hasCachedCRC must STILL be false on the rolled-back BlockSealed slot!
+		eng.cold.ClearHaltOnInstallComplete()
+		require.False(t, eng.cold.Halted())
+		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
+		require.False(t, ok, "failed recycleClaimedBlock rollback must leave cached CRC cleared")
+
+		// 2. Re-populate cache on blk1, then let DefragOneBlock succeed recycling blk1.
+		eng.cold.SetCachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size, cachedCRC)
+		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
+		require.True(t, ok)
+
+		res, err := eng.cold.DefragOneBlock(cold.DefragCallbacks{})
+		require.NoError(t, err)
+		require.Equal(t, blk1.BlockID, res.BlockID)
+		require.Greater(t, res.NewEpoch, blk1.BlockEpoch64)
+		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
+		require.False(t, ok, "DefragOneBlock recycle must invalidate cached CRC")
+	})
+
+	t.Run("cache_guards_active_wrong_args_wiped_and_halted", func(t *testing.T) {
+		baseColdFS := sim.NewSimFS(sim.NewRand(8403))
+		var failSync atomic.Bool
+		coldFS := &snapshotTestHookFileStore{
+			FileStore: baseColdFS,
+			onFdatasync: func(name string) error {
+				if failSync.Load() && strings.HasPrefix(name, "blk-") {
+					return errors.New("injected fdatasync halt")
+				}
+				return nil
+			},
+		}
+		st, err := cold.Open(coldFS, cold.WithClock(clk), cold.WithSyncIO(true))
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		// Write one small run without sealing -> block is BlockActive (Immutable == false).
+		runID := makeFenceTestRunID(8402)
+		loc, err := st.WriteRun(&cold.ColdRunData{
+			RunID:      runID,
+			Generation: 1,
+			MetaBytes:  []byte("meta"),
+		})
+		require.NoError(t, err)
+		activeBlockID := loc.BlockID()
+		activeMeta, exists := st.BlockMetaCopy(activeBlockID)
+		require.True(t, exists)
+		require.Equal(t, cold.BlockActive, activeMeta.State)
+
+		// Active block MUST reject SetCachedBlockCRC / CachedBlockCRC.
+		st.SetCachedBlockCRC(activeBlockID, activeMeta.BlockEpoch, 8192, 0x12345678)
+		_, ok := st.CachedBlockCRC(activeBlockID, activeMeta.BlockEpoch, 8192)
+		require.False(t, ok, "BlockActive must never be cached")
+
+		// Seal the block -> now immutable and cacheable.
+		require.NoError(t, st.SealActiveBlock())
+		infos, unpin, err := st.SnapshotBlocks()
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		b := infos[0]
+		require.True(t, b.Immutable)
+		unpin()
+
+		// Negative size must be rejected.
+		st.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, -1, 0xabcdef01)
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, -1)
+		require.False(t, ok, "negative size must not be cached")
+
+		// Valid cache set; wrong epoch / wrong size must miss.
+		st.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, 0xabcdef01)
+		got, ok := st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+		require.True(t, ok)
+		require.Equal(t, uint32(0xabcdef01), got)
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64+1, b.Size)
+		require.False(t, ok, "wrong epoch must miss")
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size+1)
+		require.False(t, ok, "wrong size must miss")
+
+		// WriteBlockFile on an existing blockID clears cached CRC.
+		require.NoError(t, st.WriteBlockFile(b.Filename, 0, nil))
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+		require.False(t, ok, "WriteBlockFile must clear cached CRC")
+
+		// Halted store must reject both SetCachedBlockCRC and CachedBlockCRC.
+		st.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, 0xabcdef01)
+		failSync.Store(true)
+		_, writeErr := st.WriteRun(&cold.ColdRunData{
+			RunID:      makeFenceTestRunID(8403),
+			Generation: 1,
+			MetaBytes:  []byte("trigger-halt"),
+		})
+		failSync.Store(false)
+		require.Error(t, writeErr)
+		require.True(t, st.Halted())
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+		require.False(t, ok, "halted store must never serve cached CRCs")
+		st.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, 0x99999999)
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+		require.False(t, ok)
+
+		// Wiped store must also clear and reject cached CRCs.
+		require.NoError(t, st.WipeForInstall())
+		require.True(t, st.Wiped())
+		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+		require.False(t, ok, "wiped store must never serve cached CRCs")
+	})
+
+	t.Run("reinstall_different_bytes_same_block_id_epoch_size", func(t *testing.T) {
+		buildSource := func(seed uint64, payloadByte byte) (*Engine, *CatchupSnapshot, uint64, uint64, uint64, uint64) {
+			src, err := New(
+				WithShardID(85),
+				WithClock(clk),
+				WithWALStore(sim.NewSimFS(sim.NewRand(seed))),
+				WithColdStore(sim.NewSimFS(sim.NewRand(seed+1))),
+				WithKeyTTL(time.Hour),
+				WithArenaBytes(4<<20),
+			)
+			require.NoError(t, err)
+			runID := makeFenceTestRunID(8501)
+			createReq := makeFenceTestCreateState(runID, "same-shape-run")
+			createReq.Events = [][]byte{append([]byte(`{"name":"test/event","data":{"p":"`), append(bytes.Repeat([]byte{payloadByte}, 256), []byte(`"}}`)...)...)}
+			_, err = src.CreateRecord(ctx, createReq)
+			require.NoError(t, err)
+			_, err = engAppendItem(ctx, src, runID, "s1", bytes.Repeat([]byte{payloadByte}, 1024), 0)
+			require.NoError(t, err)
+			term, lsn, _, hash := src.WALState()
+			require.NoError(t, src.FlushDirtyForSnapshot(ctx, lsn, 0))
+			snap, err := src.PinCatchupSnapshotUpTo(lsn)
+			require.NoError(t, err)
+			return src, snap, term, lsn, hash, src.coldMaxFlushedLSN.Load()
+		}
+
+		srcA, snapA, termA, lsnA, hashA, maxFlushedA := buildSource(8500, 'A')
+		defer func() { snapA.Unpin(); _ = srcA.Close() }()
+		srcB, snapB, termB, lsnB, hashB, maxFlushedB := buildSource(8510, 'B')
+		defer func() { snapB.Unpin(); _ = srcB.Close() }()
+
+		require.Len(t, snapA.ColdBlocks, 1)
+		require.Len(t, snapB.ColdBlocks, 1)
+		require.Equal(t, snapA.ColdBlocks[0].BlockID, snapB.ColdBlocks[0].BlockID)
+		require.Equal(t, snapA.ColdBlocks[0].BlockEpoch64, snapB.ColdBlocks[0].BlockEpoch64)
+		require.Equal(t, snapA.ColdBlocks[0].Size, snapB.ColdBlocks[0].Size)
+		require.NotEqual(t, snapA.Checksums[snapA.ColdBlocks[0].Filename], snapB.Checksums[snapB.ColdBlocks[0].Filename])
+
+		dst, err := New(
+			WithShardID(85),
+			WithClock(clk),
+			WithWALStore(sim.NewSimFS(sim.NewRand(8520))),
+			WithColdStore(sim.NewSimFS(sim.NewRand(8521))),
+			WithKeyTTL(time.Hour),
+			WithArenaBytes(4<<20),
+		)
+		require.NoError(t, err)
+		defer func() { _ = dst.Close() }()
+
+		installFrom := func(src *Engine, snap *CatchupSnapshot, term, lsn, hash, maxFlushed uint64) {
+			require.NoError(t, dst.WipeColdAndAuxForInstall())
+			buf := make([]byte, 8192)
+			for _, b := range snap.ColdBlocks {
+				for off := int64(0); off < b.Size; {
+					n, rErr := src.ReadSnapshotChunkForPin(snap.PinID, b.Filename, off, buf)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						require.NoError(t, rErr)
+					}
+					if n > 0 {
+						require.NoError(t, dst.WriteColdBlockChunk(b.Filename, off, buf[:n]))
+						off += int64(n)
+					}
+					if errors.Is(rErr, io.EOF) {
+						break
+					}
+				}
+				require.NoError(t, dst.FinalizeColdBlockWithChecksum(b.Filename, snap.Checksums[b.Filename]))
+			}
+			dst.WriteRunCutForTest(t, lsn, maxFlushed)
+			require.NoError(t, dst.ResetFromColdSnapshot(term, lsn, hash))
+			dst.Unfence(term)
+		}
+
+		// Install A and pin to populate dst's CRC cache.
+		installFrom(srcA, snapA, termA, lsnA, hashA, maxFlushedA)
+		dstSnapA, err := dst.PinCatchupSnapshotUpTo(lsnA)
+		require.NoError(t, err)
+		require.Equal(t, snapA.Checksums, dstSnapA.Checksums)
+		dstSnapA.Unpin()
+
+		// Reinstall B (different bytes, exact same BlockID, BlockEpoch64, Size).
+		installFrom(srcB, snapB, termB, lsnB, hashB, maxFlushedB)
+		dstSnapB, err := dst.PinCatchupSnapshotUpTo(lsnB)
+		require.NoError(t, err)
+		require.Equal(t, snapB.Checksums, dstSnapB.Checksums, "reinstall with different bytes must not return stale cached CRC from A")
+		dstSnapB.Unpin()
 	})
 }

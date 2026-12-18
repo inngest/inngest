@@ -219,10 +219,27 @@ type BlockMeta struct {
 	Slots [SharedSlotsPerBlock]*coldSegRef
 	// For active 0x11 blocks: writer currently owning appends to this block, plus
 	// deferred-free state when all existing slots drain while an off-lock slot write
-	// or sync/seal is in flight (w.ioBusy == true).
+	// or sync/seal is in flight (w.ioBusy == true). dedicatedFlushing provides the
+	// equivalent guard for 0x10/0x12 dedicated blocks while flushDedicatedLocked
+	// writes pages/footer off-lock.
 	activeWriter         *sharedBlockWriter
+	dedicatedFlushing    bool
 	pendingFreeAfterIO   bool
 	pendingFreeDeferCkpt bool
+
+	// Cached full-file Castagnoli CRC32C for immutable sealed/pending-recycle blocks
+	// (protected by s.mu). Cleared before recycling touches disk.
+	cachedCRC32C   uint32
+	cachedCRCSize  int64
+	cachedCRCEpoch uint64
+	hasCachedCRC   bool
+}
+
+func (m *BlockMeta) clearCachedCRC() {
+	m.cachedCRC32C = 0
+	m.cachedCRCSize = 0
+	m.cachedCRCEpoch = 0
+	m.hasCachedCRC = false
 }
 
 // stagingSlab is an in-RAM Tier-1 64 KiB staging buffer for either a FIFO
@@ -371,10 +388,13 @@ type snapshotPin struct {
 }
 
 type pendingSnapBlock struct {
-	blockID    uint32
-	blockType  BlockType
-	blockEpoch uint64
-	meta       *BlockMeta
+	blockID       uint32
+	blockType     BlockType
+	blockEpoch    uint64
+	meta          *BlockMeta
+	cachedCRC32C  uint32
+	cachedCRCSize int64
+	hasCachedCRC  bool
 }
 
 type pendingSnapshotPin struct {
@@ -971,6 +991,7 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 				if epoch > prevMeta.BlockEpoch {
 					prevMeta.BlockEpoch = epoch
 				}
+				prevMeta.clearCachedCRC()
 				prevMeta.State = BlockStateFree
 				s.blocks[blockID] = prevMeta
 			} else {
@@ -1093,10 +1114,11 @@ func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt b
 		meta.State == BlockStateRecycling {
 		return false
 	}
-	// Never transition an active 0x11 shared block to PendingRecycle while its
-	// writer is performing off-lock slot write/sync/seal I/O; defer the free
-	// check until w.ioBusy clears so an in-flight next slot is never lost.
-	if s.isSharedWriterBusyLocked(meta) {
+	// Never transition an active 0x11 shared block or an active 0x10/0x12 dedicated
+	// block to PendingRecycle while off-lock write/sync/seal I/O is in flight;
+	// defer the free check until the I/O finishes so BeginPinSnapshot never pins
+	// and caches a half-written block and no in-flight write is lost.
+	if s.isSharedWriterBusyLocked(meta) || meta.dedicatedFlushing {
 		meta.pendingFreeAfterIO = true
 		if deferUntilCkpt {
 			meta.pendingFreeDeferCkpt = true
@@ -1179,6 +1201,10 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 		freeEpoch = meta.BlockEpoch + 1
 	}
 	s.nextBlockEpoch = freeEpoch + 1
+	// Clear cached CRC before entering BlockStateRecycling and releasing s.mu:
+	// off-lock recycle I/O overwrites Page 0 and restores BlockStatePendingRecycle
+	// with the old BlockEpoch if Truncate/Fdatasync fails.
+	meta.clearCachedCRC()
 	meta.State = BlockStateRecycling
 
 	hdr := BlockHeader{

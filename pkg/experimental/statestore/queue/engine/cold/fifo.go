@@ -840,6 +840,8 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	db.flushing = true
 	flushDone := make(chan struct{})
 	db.flushDone = flushDone
+	meta.clearCachedCRC()
+	meta.dedicatedFlushing = true
 	meta.ReadPins++
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
@@ -892,8 +894,12 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	}
 
 	curMeta, metaExists := s.blocks[blockID]
-	if metaExists && curMeta == meta && curMeta.ReadPins > 0 {
-		curMeta.ReadPins--
+	if metaExists && curMeta == meta {
+		curMeta.dedicatedFlushing = false
+		curMeta.clearCachedCRC()
+		if curMeta.ReadPins > 0 {
+			curMeta.ReadPins--
+		}
 	}
 
 	if dataSynced {
@@ -928,7 +934,7 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	}
 
 	if metaExists && curMeta == meta {
-		s.maybeRecycleDeferredLocked(curMeta)
+		s.finishPendingFreeAfterIOLocked(curMeta)
 	}
 	if ioErr != nil {
 		return ioErr

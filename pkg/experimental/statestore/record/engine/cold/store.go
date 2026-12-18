@@ -331,9 +331,20 @@ type pendingTombstone struct {
 
 type blockSlot struct {
 	BlockMeta
-	readPins     atomic.Int32
-	recycling    bool
-	tombRetrySec uint32
+	readPins       atomic.Int32
+	recycling      bool
+	tombRetrySec   uint32
+	cachedCRC32C   uint32
+	cachedCRCSize  int64
+	cachedCRCEpoch uint64
+	hasCachedCRC   bool
+}
+
+func (b *blockSlot) clearCachedCRC() {
+	b.cachedCRC32C = 0
+	b.cachedCRCSize = 0
+	b.cachedCRCEpoch = 0
+	b.hasCachedCRC = false
 }
 
 // Store keeps run state on disk so the record engine can free memory used by
@@ -1324,6 +1335,7 @@ func (s *Store) allocateBlockLocked(state BlockState) (*blockSlot, error) {
 		meta.PinnedCount = 0
 		meta.OwnerRunID = ulid.ULID{}
 		meta.OwnerGen = 0
+		meta.clearCachedCRC()
 		return meta, nil
 	}
 	if s.nextBlockID > MaxBlockID {
@@ -1386,6 +1398,7 @@ func (s *Store) returnUnusedBlockWriteLocked(meta *blockSlot) {
 	}
 	s.mu.Lock()
 	oldEpoch := meta.BlockEpoch
+	meta.clearCachedCRC()
 	meta.State = BlockFree
 	meta.LiveBytes = 0
 	meta.OwnerRunID = ulid.ULID{}
@@ -2045,6 +2058,7 @@ func (s *Store) freeJumboBlockWriteLocked(ref BlockRef) error {
 		s.mu.Unlock()
 		return nil
 	}
+	meta.clearCachedCRC()
 	meta.recycling = true
 	if meta.readPins.Load() > 0 || meta.PinnedCount > 0 {
 		s.recycleQueue = append(s.recycleQueue, meta)
@@ -2071,6 +2085,7 @@ func (s *Store) queueJumboRecycleLocked(ref BlockRef) {
 	if !ok || meta.State != BlockJumbo || meta.BlockEpoch != ref.BlockEpoch || meta.recycling {
 		return
 	}
+	meta.clearCachedCRC()
 	meta.recycling = true
 	s.recycleQueue = append(s.recycleQueue, meta)
 }
@@ -2132,10 +2147,13 @@ func (s *Store) recycleQueuedBlocks() (int, error) {
 // freeBlocks (or retires it on MaxBlockGen). On error the block stays marked
 // recycling and is not reused. The caller does not lock s.mu.
 func (s *Store) recycleClaimedBlock(meta *blockSlot, pruneRunIDs, pruneTombRunIDs []ulid.ULID) (uint64, error) {
-	s.mu.RLock()
+	// Clear cached CRC before recycleBlockIO touches disk so a failed recycle
+	// that restores BlockSealed with the old BlockEpoch never reuses stale CRC.
+	s.mu.Lock()
+	meta.clearCachedCRC()
 	blockID := meta.BlockID
 	oldEpoch := meta.BlockEpoch
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	newEpoch := oldEpoch + 1
 
 	if err := s.recycleBlockIO(blockID, newEpoch); err != nil {
@@ -2166,6 +2184,7 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot, pruneRunIDs, pruneTombRunID
 	meta.PinnedCount = 0
 	meta.OwnerRunID = ulid.ULID{}
 	meta.OwnerGen = 0
+	meta.clearCachedCRC()
 	meta.recycling = false
 	s.freeBlocks = append(s.freeBlocks, blockID)
 	s.mu.Unlock()
@@ -2176,6 +2195,7 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot, pruneRunIDs, pruneTombRunID
 // writeMu + s.mu.Lock() on empty unsealed blocks or orphan Jumbo blocks
 // (neither of which have entries in runBlockIdx or tombBlockIdx).
 func (s *Store) recycleBlockLocked(meta *blockSlot) (uint64, error) {
+	meta.clearCachedCRC()
 	oldEpoch := meta.BlockEpoch
 	newEpoch := oldEpoch + 1
 

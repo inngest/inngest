@@ -2117,12 +2117,25 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 		for _, b := range blocks {
 			// Checksumming runs completely outside reclaimMu, applyMu, and
 			// engine write locks (cold blocks and WAL tail are already pinned).
-			crcVal, crcErr := e.computeColdBlockCRC32C(b.Filename, b.Size, crcBuf[:])
-			if crcErr != nil {
-				if unpinCold != nil {
-					unpinCold()
+			var (
+				crcVal uint32
+				crcErr error
+				hit    bool
+			)
+			if b.Immutable {
+				crcVal, hit = e.cold.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
+			}
+			if !hit {
+				crcVal, crcErr = e.computeColdBlockCRC32C(b.Filename, b.Size, crcBuf[:])
+				if crcErr != nil {
+					if unpinCold != nil {
+						unpinCold()
+					}
+					return nil, fmt.Errorf("engine: checksum pinned cold block %q: %w", b.Filename, crcErr)
 				}
-				return nil, fmt.Errorf("engine: checksum pinned cold block %q: %w", b.Filename, crcErr)
+				if b.Immutable {
+					e.cold.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, crcVal)
+				}
 			}
 			checksums[b.Filename] = crcVal
 			fileMap[b.Filename] = b

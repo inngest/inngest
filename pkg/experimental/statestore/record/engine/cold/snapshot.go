@@ -11,11 +11,13 @@ import (
 // BlockFileInfo describes a live on-disk cold block file pinned for raw block
 // snapshot streaming.
 type BlockFileInfo struct {
-	BlockID    uint32
-	Filename   string
-	Size       int64
-	IsJumbo    bool
-	BlockEpoch uint32
+	BlockID      uint32
+	Filename     string
+	Size         int64
+	IsJumbo      bool
+	BlockEpoch   uint32
+	BlockEpoch64 uint64
+	Immutable    bool
 }
 
 // RawBlockData contains a complete raw cold block file image for bulk snapshot
@@ -63,9 +65,11 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 	}
 
 	type snapEntry struct {
-		blockID    uint32
-		isJumbo    bool
-		blockEpoch uint32
+		blockID      uint32
+		isJumbo      bool
+		blockEpoch   uint32
+		blockEpoch64 uint64
+		immutable    bool
 	}
 
 	s.mu.Lock()
@@ -85,9 +89,11 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 		meta.PinnedCount++
 		pinnedIDs = append(pinnedIDs, id)
 		entries = append(entries, snapEntry{
-			blockID:    id,
-			isJumbo:    meta.State == BlockJumbo,
-			blockEpoch: uint32(meta.BlockEpoch),
+			blockID:      id,
+			isJumbo:      meta.State == BlockJumbo,
+			blockEpoch:   uint32(meta.BlockEpoch),
+			blockEpoch64: meta.BlockEpoch,
+			immutable:    meta.State == BlockSealed || meta.State == BlockJumbo,
 		})
 	}
 	s.mu.Unlock()
@@ -110,11 +116,13 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 			return nil, nil, fmt.Errorf("cold: stat block %d for snapshot: %w", ent.blockID, err)
 		}
 		infos = append(infos, BlockFileInfo{
-			BlockID:    ent.blockID,
-			Filename:   blockFileName(ent.blockID),
-			Size:       sz,
-			IsJumbo:    ent.isJumbo,
-			BlockEpoch: ent.blockEpoch,
+			BlockID:      ent.blockID,
+			Filename:     blockFileName(ent.blockID),
+			Size:         sz,
+			IsJumbo:      ent.isJumbo,
+			BlockEpoch:   ent.blockEpoch,
+			BlockEpoch64: ent.blockEpoch64,
+			Immutable:    ent.immutable,
 		})
 	}
 
@@ -125,6 +133,48 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 		})
 	}
 	return infos, unpin, nil
+}
+
+// CachedBlockCRC returns the cached Castagnoli CRC32C checksum for an immutable
+// sealed or Jumbo cold block matching (blockID, blockEpoch, size).
+func (s *Store) CachedBlockCRC(blockID uint32, blockEpoch uint64, size int64) (uint32, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.wiped.Load() || s.halted.Load() {
+		return 0, false
+	}
+	slot, ok := s.blocks[blockID]
+	if !ok || slot.recycling || (slot.State != BlockSealed && slot.State != BlockJumbo) {
+		return 0, false
+	}
+	if !slot.hasCachedCRC || slot.BlockEpoch != blockEpoch || slot.cachedCRCEpoch != blockEpoch || slot.cachedCRCSize != size {
+		return 0, false
+	}
+	return slot.cachedCRC32C, true
+}
+
+// SetCachedBlockCRC stores a computed Castagnoli CRC32C checksum for an
+// immutable sealed or Jumbo cold block matching (blockID, blockEpoch).
+func (s *Store) SetCachedBlockCRC(blockID uint32, blockEpoch uint64, size int64, crc uint32) {
+	if size < 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.wiped.Load() || s.halted.Load() {
+		return
+	}
+	slot, ok := s.blocks[blockID]
+	if !ok || slot.recycling || (slot.State != BlockSealed && slot.State != BlockJumbo) {
+		return
+	}
+	if slot.BlockEpoch != blockEpoch {
+		return
+	}
+	slot.cachedCRC32C = crc
+	slot.cachedCRCSize = size
+	slot.cachedCRCEpoch = blockEpoch
+	slot.hasCachedCRC = true
 }
 
 // ReadBlockChunk reads up to len(buf) bytes from cold block file filename at
@@ -193,6 +243,13 @@ func (s *Store) wipeInternal(allowHalted bool) error {
 	}
 
 	s.wiped.Store(true)
+	// Clear all cached CRCs before removing any block files so a partial wipe
+	// error cannot leave stale cached CRCs for deleted blocks.
+	s.mu.Lock()
+	for _, slot := range s.blocks {
+		slot.clearCachedCRC()
+	}
+	s.mu.Unlock()
 	_ = s.closeAllHandles(false)
 
 	names, err := s.fs.List()
@@ -275,6 +332,11 @@ func (s *Store) writeBlockFileInternal(filename string, off int64, data []byte, 
 	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if slot, exists := s.blocks[blockID]; exists {
+		slot.clearCachedCRC()
+	}
+	s.mu.Unlock()
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
 		return err
@@ -321,6 +383,11 @@ func (s *Store) finalizeBlockFileInternal(filename string, allowHalted bool) err
 	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if slot, exists := s.blocks[blockID]; exists {
+		slot.clearCachedCRC()
+	}
+	s.mu.Unlock()
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
 		return err
@@ -347,6 +414,11 @@ func (s *Store) RemoveBlockFile(filename string) error {
 	}
 	defer s.endOp()
 
+	s.mu.Lock()
+	if slot, exists := s.blocks[blockID]; exists {
+		slot.clearCachedCRC()
+	}
+	s.mu.Unlock()
 	s.evictHandle(blockID)
 	if err := s.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

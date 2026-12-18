@@ -3,6 +3,7 @@ package coldqueue
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -812,6 +813,14 @@ func TestBeginFinishAbortPendingSnapshotPin(t *testing.T) {
 	}
 	unpin()
 
+	// Append a fresh uncached block so the next FinishPinSnapshotContext performs
+	// disk reads and exercises mid-scan cancellation.
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(2), LaneNormal, false, []ColdItem{
+		makeTestItem(2, PointerHashFromUint64(2), now+2, now, 2, 70<<10),
+	}); err != nil {
+		t.Fatalf("AppendFIFO ptr=2: %v", err)
+	}
+
 	cancelID, _, err := st.BeginPinSnapshot(0)
 	if err != nil {
 		t.Fatal(err)
@@ -910,5 +919,593 @@ func TestBeginPinSnapshotCancelWaitingForPop(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("snapshot kept waiting after cancellation")
+	}
+}
+
+func TestFinishPinSnapshotCachesSealedBlockCRCs(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	hfs := newHookFS(9030)
+	st, err := Open(Options{FS: hfs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := clk.NowMS()
+	// Create a sealed 0x10 dedicated block and a 0x11 shared slab block.
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+		makeTestItem(1, PointerHashFromUint64(1), now+1, now, 1, 70<<10),
+	}); err != nil {
+		t.Fatalf("AppendFIFO dedicated: %v", err)
+	}
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(2), LaneNormal, false, []ColdItem{
+		makeTestItem(2, PointerHashFromUint64(2), now+2, now, 2, 512),
+	}); err != nil {
+		t.Fatalf("AppendFIFO shared: %v", err)
+	}
+
+	var preadCalls, sizeCalls atomic.Int32
+	hfs.mu.Lock()
+	hfs.onReadAt = func(_ string, _ []byte, _ int64) error {
+		preadCalls.Add(1)
+		return nil
+	}
+	hfs.onSize = func(_ string) error {
+		sizeCalls.Add(1)
+		return nil
+	}
+	hfs.mu.Unlock()
+
+	// 1. First FinishPinSnapshot computes CRCs from disk.
+	pin1, _, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot 1: %v", err)
+	}
+	files1, unpin1, err := st.FinishPinSnapshot(pin1)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot 1: %v", err)
+	}
+	if len(files1) < 2 {
+		t.Fatalf("expected at least 2 sealed blocks, got %d", len(files1))
+	}
+	if preadCalls.Load() == 0 {
+		t.Fatalf("first FinishPinSnapshot must read blocks to compute CRCs")
+	}
+	if sizeCalls.Load() == 0 {
+		t.Fatalf("first FinishPinSnapshot must stat block sizes")
+	}
+	unpin1()
+
+	// 2. Second FinishPinSnapshot does zero Preads on unchanged sealed blocks,
+	//    still checks Size(), and returns identical checksums.
+	preadCalls.Store(0)
+	sizeCalls.Store(0)
+	pin2, _, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot 2: %v", err)
+	}
+	files2, unpin2, err := st.FinishPinSnapshot(pin2)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot 2: %v", err)
+	}
+	if got := preadCalls.Load(); got != 0 {
+		t.Fatalf("second FinishPinSnapshot performed %d Preads; want 0", got)
+	}
+	if got := sizeCalls.Load(); got == 0 {
+		t.Fatalf("second FinishPinSnapshot must still stat block sizes")
+	}
+	if len(files2) != len(files1) {
+		t.Fatalf("file count mismatch: got %d want %d", len(files2), len(files1))
+	}
+	for i := range files1 {
+		if files2[i] != files1[i] {
+			t.Fatalf("SnapshotFile[%d] mismatch: got %+v want %+v", i, files2[i], files1[i])
+		}
+	}
+	unpin2()
+
+	// 3. Failed recycleBlockLocked (Fdatasync error after Page 0 overwrite) MUST
+	//    clear hasCachedCRC before releasing s.mu even though State reverts to
+	//    BlockStatePendingRecycle with the old BlockEpoch.
+	targetBlockID := files1[0].BlockID
+	targetOldEpoch := files1[0].BlockEpoch
+	targetOldCRC := files1[0].Checksum
+	hfs.mu.Lock()
+	hfs.onReadAt = nil
+	hfs.onSize = nil
+	hfs.mu.Unlock()
+
+	var popped []ColdItem
+	if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(1), LaneNormal, 10, 0, nil, &popped); err != nil {
+		t.Fatalf("PopFIFO ptr=1: %v", err)
+	}
+
+	// Trigger physical recycling of both drained blocks via WriteCheckpoint:
+	// targetBlockID recycles cleanly to BlockStateFree, while block2ID fails
+	// Fdatasync inside recycleBlockLocked after overwriting Page 0 and must
+	// revert to BlockStatePendingRecycle with hasCachedCRC == false.
+	block2ID := files1[1].BlockID
+	var failFdatasync atomic.Bool
+	hfs.mu.Lock()
+	hfs.onFdatasync = func(name string) error {
+		if failFdatasync.Load() && name == blockFileName(block2ID) {
+			return errors.New("injected recycle fdatasync failure")
+		}
+		return nil
+	}
+	hfs.mu.Unlock()
+	popped = popped[:0]
+	if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(2), LaneNormal, 10, 0, nil, &popped); err != nil {
+		t.Fatalf("PopFIFO ptr=2: %v", err)
+	}
+	failFdatasync.Store(true)
+	if err := st.WriteCheckpoint(ctx, 0, CheckpointData{
+		CheckpointLSN:      2,
+		PersistedCommitLSN: 2,
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint to trigger recycle: %v", err)
+	}
+	failFdatasync.Store(false)
+	hfs.mu.Lock()
+	hfs.onFdatasync = nil
+	hfs.mu.Unlock()
+
+	st.mu.Lock()
+	m2 := st.blocks[block2ID]
+	if m2 == nil || m2.State != BlockStatePendingRecycle {
+		st.mu.Unlock()
+		t.Fatalf("expected block %d to remain BlockStatePendingRecycle after failed recycle, got %+v", block2ID, m2)
+	}
+	if m2.hasCachedCRC {
+		st.mu.Unlock()
+		t.Fatalf("block %d still has hasCachedCRC=true after failed recycleBlockLocked!", block2ID)
+	}
+	// Finish recycling block 2 now that the fault is cleared.
+	st.recycleBlockLocked(m2)
+	st.mu.Unlock()
+
+	// 4. Reallocating a recycled blockID with a bumped BlockEpoch invalidates
+	//    the old CRC and computes the new CRC from disk.
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(3), LaneNormal, false, []ColdItem{
+		makeTestItem(3, PointerHashFromUint64(3), now+3, now, 3, 90<<10),
+	}); err != nil {
+		t.Fatalf("AppendFIFO ptr=3 (reusing recycled block): %v", err)
+	}
+	preadCalls.Store(0)
+	hfs.mu.Lock()
+	hfs.onReadAt = func(_ string, _ []byte, _ int64) error {
+		preadCalls.Add(1)
+		return nil
+	}
+	hfs.mu.Unlock()
+
+	pin3, _, err := st.BeginPinSnapshot(0)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot 3: %v", err)
+	}
+	files3, unpin3, err := st.FinishPinSnapshot(pin3)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot 3: %v", err)
+	}
+	if preadCalls.Load() == 0 {
+		t.Fatalf("FinishPinSnapshot after recycle/reuse must read block from disk")
+	}
+	var reusedFound bool
+	for _, f := range files3 {
+		if f.BlockID == targetBlockID {
+			reusedFound = true
+			if f.BlockEpoch <= targetOldEpoch {
+				t.Fatalf("expected bumped BlockEpoch for reused block %d: got %d <= %d", targetBlockID, f.BlockEpoch, targetOldEpoch)
+			}
+			if f.Checksum == targetOldCRC {
+				t.Fatalf("reused block %d unexpectedly kept old checksum 0x%x", targetBlockID, targetOldCRC)
+			}
+		}
+	}
+	if !reusedFound {
+		t.Fatalf("expected recycled blockID %d to be reused in %+v", targetBlockID, files3)
+	}
+
+	// 5. Reset (WipeForInstall + reinstall + ResetFromSnapshot) invalidates cached CRCs.
+	hfs.mu.Lock()
+	hfs.onReadAt = nil
+	hfs.mu.Unlock()
+	rxFS := newHookFS(9031)
+	rx, err := Open(Options{FS: rxFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open receiver: %v", err)
+	}
+	defer func() { _ = rx.Close() }()
+	if err := rx.WipeForInstall(); err != nil {
+		t.Fatalf("rx WipeForInstall: %v", err)
+	}
+	copySnapshotToStore(t, st, pin3, files3, rx)
+	unpin3()
+	if err := rx.ResetFromSnapshot(ctx); err != nil {
+		t.Fatalf("rx ResetFromSnapshot: %v", err)
+	}
+
+	var rxPreads atomic.Int32
+	rxFS.mu.Lock()
+	rxFS.onReadAt = func(_ string, _ []byte, _ int64) error {
+		rxPreads.Add(1)
+		return nil
+	}
+	rxFS.mu.Unlock()
+
+	// Pin 1 on receiver populates cache; pin 2 hits cache with 0 Preads.
+	rPin1, _, rFiles1, rUnpin1, err := rx.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("rx PinSnapshotWithHandle 1: %v", err)
+	}
+	if rxPreads.Load() == 0 {
+		t.Fatalf("first pin after ResetFromSnapshot must compute CRCs from disk")
+	}
+	rxPreads.Store(0)
+	_, _, rFiles2, rUnpin2, err := rx.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("rx PinSnapshotWithHandle 2: %v", err)
+	}
+	if rxPreads.Load() != 0 {
+		t.Fatalf("second pin on receiver did %d Preads; want 0", rxPreads.Load())
+	}
+	rUnpin2()
+
+	// Re-wipe and reinstall on rx -> resetGen bumps and blocks map is replaced,
+	// so the next pin MUST re-read from disk.
+	// Read raw snapshot bytes first from rPin1 into a buffer before wiping rx.
+	type rawBlock struct {
+		name string
+		crc  uint32
+		data []byte
+	}
+	var rawBlocks []rawBlock
+	for _, f := range rFiles1 {
+		data := make([]byte, f.Size)
+		var off int64
+		for off < f.Size {
+			n, rErr := rx.ReadSnapshotChunkForPin(rPin1, f.Name, off, data[off:])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadSnapshotChunkForPin: %v", rErr)
+			}
+			off += int64(n)
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		rawBlocks = append(rawBlocks, rawBlock{name: f.Name, crc: f.Checksum, data: data})
+	}
+	rUnpin1()
+
+	rxFS.mu.Lock()
+	rxFS.onReadAt = nil
+	rxFS.mu.Unlock()
+	if err := rx.WipeForInstall(); err != nil {
+		t.Fatalf("rx second WipeForInstall: %v", err)
+	}
+	for _, rb := range rawBlocks {
+		if err := rx.WriteSnapshotChunk(rb.name, 0, rb.data); err != nil {
+			t.Fatalf("WriteSnapshotChunk %s: %v", rb.name, err)
+		}
+		if err := rx.FinalizeSnapshotFile(rb.name, rb.crc); err != nil {
+			t.Fatalf("FinalizeSnapshotFile %s: %v", rb.name, err)
+		}
+	}
+	if err := rx.ResetFromSnapshot(ctx); err != nil {
+		t.Fatalf("rx second ResetFromSnapshot: %v", err)
+	}
+
+	rxPreads.Store(0)
+	rxFS.mu.Lock()
+	rxFS.onReadAt = func(_ string, _ []byte, _ int64) error {
+		rxPreads.Add(1)
+		return nil
+	}
+	rxFS.mu.Unlock()
+	_, _, rFiles3, rUnpin3, err := rx.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("rx PinSnapshotWithHandle after reset: %v", err)
+	}
+	defer rUnpin3()
+	if rxPreads.Load() == 0 {
+		t.Fatalf("pin after WipeForInstall + ResetFromSnapshot must re-hash blocks from disk")
+	}
+	if len(rFiles3) != len(rFiles2) {
+		t.Fatalf("post-reset file count mismatch: got %d want %d", len(rFiles3), len(rFiles2))
+	}
+	for i := range rFiles2 {
+		if rFiles3[i].Checksum != rFiles2[i].Checksum {
+			t.Fatalf("post-reset checksum mismatch for %s: got 0x%x want 0x%x", rFiles3[i].Name, rFiles3[i].Checksum, rFiles2[i].Checksum)
+		}
+	}
+}
+
+// TestFlushDedicatedRaceWithRetireSegAndBeginPinSnapshot reproduces the race
+// where PopFIFO -> retireSegLocked -> freeBlockLocked runs while
+// flushDedicatedLocked is writing data pages/seal footer off-lock.
+// The block MUST stay BlockStateActive (deferred via pendingFreeAfterIO) so a
+// concurrent BeginPinSnapshot cannot pin and cache a half-written block.
+func TestFlushDedicatedRaceWithRetireSegAndBeginPinSnapshot(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	hfs := newHookFS(9040)
+	st, err := Open(Options{FS: hfs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := clk.NowMS()
+	ptr := PointerHashFromUint64(42)
+	hints, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
+		makeTestItem(1, ptr, now+1, now, 1, 70<<10),
+	})
+	if err != nil {
+		t.Fatalf("AppendFIFO: %v", err)
+	}
+	if len(hints) != 1 || !hints[0].Valid {
+		t.Fatalf("expected dedicated block hint, got %+v", hints)
+	}
+	blockID := hints[0].BlockID
+
+	enteredWrite := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var writeOnce sync.Once
+	hfs.mu.Lock()
+	hfs.onWriteAt = func(name string, _ []byte, off int64) error {
+		if name == blockFileName(blockID) && off == PageSize {
+			writeOnce.Do(func() {
+				close(enteredWrite)
+				<-releaseWrite
+			})
+		}
+		return nil
+	}
+	hfs.mu.Unlock()
+
+	flushErrCh := make(chan error, 1)
+	go func() {
+		flushErrCh <- st.FlushUpTo(ctx, 0, 1)
+	}()
+
+	select {
+	case <-enteredWrite:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flushDedicatedLocked to enter off-lock data write")
+	}
+
+	// Drop the active dedicated block while flushDedicatedLocked is paused
+	// mid-write. DropPointerFIFO -> retireSegLocked -> detachDedicatedLocked +
+	// freeBlockLocked must defer recycling instead of moving the block to
+	// BlockStatePendingRecycle!
+	if _, err := st.DropPointerFIFO(0, ptr, 0); err != nil {
+		close(releaseWrite)
+		t.Fatalf("DropPointerFIFO during flushDedicatedLocked: %v", err)
+	}
+
+	st.mu.Lock()
+	meta := st.blocks[blockID]
+	if meta == nil {
+		st.mu.Unlock()
+		close(releaseWrite)
+		t.Fatalf("missing BlockMeta for block %d", blockID)
+	}
+	if meta.State != BlockStateActive || !meta.dedicatedFlushing || !meta.pendingFreeAfterIO {
+		st.mu.Unlock()
+		close(releaseWrite)
+		t.Fatalf("expected block %d Active+dedicatedFlushing+pendingFreeAfterIO during in-flight flush, got state=%v flushing=%v pendingFree=%v",
+			blockID, meta.State, meta.dedicatedFlushing, meta.pendingFreeAfterIO)
+	}
+	st.mu.Unlock()
+
+	// Concurrent BeginPinSnapshot + FinishPinSnapshot while flushDedicatedLocked
+	// is still mid-write MUST NOT pin or cache the half-written block.
+	pinID, _, files, unpin, err := st.PinSnapshotWithHandle(0)
+	if err != nil {
+		close(releaseWrite)
+		t.Fatalf("PinSnapshotWithHandle during flush: %v", err)
+	}
+	_ = pinID
+	for _, f := range files {
+		if f.BlockID == blockID {
+			unpin()
+			close(releaseWrite)
+			t.Fatalf("PinSnapshotWithHandle pinned half-written dedicated block %d!", blockID)
+		}
+	}
+	unpin()
+
+	st.mu.Lock()
+	if meta.hasCachedCRC {
+		st.mu.Unlock()
+		close(releaseWrite)
+		t.Fatalf("half-written dedicated block %d must not have cached CRC", blockID)
+	}
+	st.mu.Unlock()
+
+	// Release flushDedicatedLocked and verify deferred free completes cleanly.
+	close(releaseWrite)
+	if err := <-flushErrCh; err != nil {
+		t.Fatalf("FlushUpTo failed: %v", err)
+	}
+
+	st.mu.Lock()
+	if meta.dedicatedFlushing || meta.pendingFreeAfterIO {
+		st.mu.Unlock()
+		t.Fatalf("block %d still has dedicatedFlushing=%v pendingFreeAfterIO=%v after flush", blockID, meta.dedicatedFlushing, meta.pendingFreeAfterIO)
+	}
+	if meta.State != BlockStatePendingRecycle {
+		st.mu.Unlock()
+		t.Fatalf("block %d state = %v after deferred free; want BlockStatePendingRecycle", blockID, meta.State)
+	}
+	if meta.hasCachedCRC {
+		st.mu.Unlock()
+		t.Fatalf("block %d unexpectedly has hasCachedCRC=true after flush completion", blockID)
+	}
+	st.mu.Unlock()
+}
+
+func TestFinishPinSnapshotPendingRecycleCacheHitOverlappingPinsAndDifferentBytesReinstall(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	now := clk.NowMS()
+
+	// 1. Overlapping BeginPinSnapshot calls + checkpoint-pinned BlockStatePendingRecycle cache hit.
+	hfs := newHookFS(9041)
+	st, err := Open(Options{FS: hfs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ptr := PointerHashFromUint64(55)
+	hints, err := st.AppendFIFO(1, ptr, LaneNormal, false, []ColdItem{
+		makeTestItem(1, ptr, now+1, now, 1, 70<<10),
+	})
+	if err != nil {
+		t.Fatalf("AppendFIFO: %v", err)
+	}
+	blockID := hints[0].BlockID
+	if err := st.FlushUpTo(ctx, 1, 1); err != nil {
+		t.Fatalf("FlushUpTo: %v", err)
+	}
+	if err := st.WriteCheckpoint(ctx, 1, CheckpointData{
+		CheckpointLSN:      1,
+		PersistedCommitLSN: 1,
+		Payload:            []byte("hot-ckpt"),
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
+	}
+	// PopFIFO drains blockID into checkpoint-pinned BlockStatePendingRecycle.
+	var popped []ColdItem
+	if _, err := st.PopFIFO(ctx, 1, ptr, LaneNormal, 10, 0, nil, &popped); err != nil {
+		t.Fatalf("PopFIFO: %v", err)
+	}
+	st.mu.Lock()
+	if st.blocks[blockID].State != BlockStatePendingRecycle || !st.isCheckpointPinnedLocked(st.blocks[blockID]) {
+		st.mu.Unlock()
+		t.Fatalf("expected block %d to be checkpoint-pinned PendingRecycle", blockID)
+	}
+	st.mu.Unlock()
+
+	// Start TWO overlapping BeginPinSnapshot calls while the CRC cache is cold.
+	pinA, _, err := st.BeginPinSnapshot(1)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot A: %v", err)
+	}
+	pinB, _, err := st.BeginPinSnapshot(1)
+	if err != nil {
+		t.Fatalf("BeginPinSnapshot B: %v", err)
+	}
+
+	var preads atomic.Int32
+	hfs.mu.Lock()
+	hfs.onReadAt = func(_ string, _ []byte, _ int64) error {
+		preads.Add(1)
+		return nil
+	}
+	hfs.mu.Unlock()
+
+	filesA, unpinA, err := st.FinishPinSnapshot(pinA)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot A: %v", err)
+	}
+	defer unpinA()
+	if preads.Load() == 0 {
+		t.Fatalf("FinishPinSnapshot A must read cold blocks on cold cache")
+	}
+
+	// FinishPinSnapshot B refreshes cached CRCs from s.blocks and does 0 Preads
+	// even on the checkpoint-pinned BlockStatePendingRecycle block!
+	preads.Store(0)
+	filesB, unpinB, err := st.FinishPinSnapshot(pinB)
+	if err != nil {
+		t.Fatalf("FinishPinSnapshot B: %v", err)
+	}
+	defer unpinB()
+	if got := preads.Load(); got != 0 {
+		t.Fatalf("overlapping FinishPinSnapshot B performed %d Preads; want 0", got)
+	}
+	if len(filesB) != len(filesA) {
+		t.Fatalf("file count mismatch: got %d want %d", len(filesB), len(filesA))
+	}
+	var foundPending bool
+	for i := range filesA {
+		if filesB[i] != filesA[i] {
+			t.Fatalf("SnapshotFile[%d] mismatch: got %+v want %+v", i, filesB[i], filesA[i])
+		}
+		if filesA[i].BlockID == blockID {
+			foundPending = true
+		}
+	}
+	if !foundPending {
+		t.Fatalf("expected checkpoint-pinned PendingRecycle block %d in snapshot", blockID)
+	}
+
+	// 2. Reinstall with DIFFERENT bytes at the exact same (BlockID, BlockEpoch, Size):
+	//    receiver must compute the new CRC and never return the pre-wipe cached CRC.
+	srcA, _, _ := openTestStore(t, 9042, func(o *Options) { o.Clock = clk })
+	srcB, _, _ := openTestStore(t, 9043, func(o *Options) { o.Clock = clk })
+	itemA := makeTestItem(10, PointerHashFromUint64(10), now+1, now, 1, 70<<10)
+	itemB := makeTestItem(10, PointerHashFromUint64(10), now+1, now, 1, 70<<10)
+	itemB.Payload[0] ^= 0xFF
+	if _, err := srcA.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{itemA}); err != nil {
+		t.Fatalf("srcA AppendFIFO: %v", err)
+	}
+	if _, err := srcB.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{itemB}); err != nil {
+		t.Fatalf("srcB AppendFIFO: %v", err)
+	}
+
+	pinSrcA, _, filesSrcA, unpinSrcA, err := srcA.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("srcA PinSnapshotWithHandle: %v", err)
+	}
+	defer unpinSrcA()
+	pinSrcB, _, filesSrcB, unpinSrcB, err := srcB.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("srcB PinSnapshotWithHandle: %v", err)
+	}
+	defer unpinSrcB()
+	if len(filesSrcA) != 1 || len(filesSrcB) != 1 ||
+		filesSrcA[0].BlockID != filesSrcB[0].BlockID ||
+		filesSrcA[0].BlockEpoch != filesSrcB[0].BlockEpoch ||
+		filesSrcA[0].Size != filesSrcB[0].Size ||
+		filesSrcA[0].Checksum == filesSrcB[0].Checksum {
+		t.Fatalf("test setup error: want identical (ID,Epoch,Size) with distinct CRCs; A=%+v B=%+v", filesSrcA, filesSrcB)
+	}
+
+	rx, _, _ := openTestStore(t, 9044, func(o *Options) { o.Clock = clk })
+	if err := rx.WipeForInstall(); err != nil {
+		t.Fatalf("rx WipeForInstall A: %v", err)
+	}
+	copySnapshotToStore(t, srcA, pinSrcA, filesSrcA, rx)
+	if err := rx.ResetFromSnapshot(ctx); err != nil {
+		t.Fatalf("rx ResetFromSnapshot A: %v", err)
+	}
+	_, _, rxFilesA, rxUnpinA, err := rx.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("rx PinSnapshotWithHandle A: %v", err)
+	}
+	rxUnpinA()
+	if rxFilesA[0].Checksum != filesSrcA[0].Checksum {
+		t.Fatalf("rx checksum A = 0x%x, want 0x%x", rxFilesA[0].Checksum, filesSrcA[0].Checksum)
+	}
+
+	// Reinstall srcB (different bytes, same BlockID, BlockEpoch, Size).
+	if err := rx.WipeForInstall(); err != nil {
+		t.Fatalf("rx WipeForInstall B: %v", err)
+	}
+	copySnapshotToStore(t, srcB, pinSrcB, filesSrcB, rx)
+	if err := rx.ResetFromSnapshot(ctx); err != nil {
+		t.Fatalf("rx ResetFromSnapshot B: %v", err)
+	}
+	_, _, rxFilesB, rxUnpinB, err := rx.PinSnapshotWithHandle(0)
+	if err != nil {
+		t.Fatalf("rx PinSnapshotWithHandle B: %v", err)
+	}
+	rxUnpinB()
+	if rxFilesB[0].Checksum != filesSrcB[0].Checksum {
+		t.Fatalf("rx checksum B = 0x%x, want 0x%x (stale cached CRC from A!)", rxFilesB[0].Checksum, filesSrcB[0].Checksum)
 	}
 }
