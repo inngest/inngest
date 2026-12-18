@@ -4,6 +4,7 @@ import { pathCreator } from '@/utils/urls';
 import { VerificationPage } from './VerificationPage';
 import { adaptVerification } from './adapter';
 import { useComputeVerification } from './useComputeVerification';
+import { useVerificationTracking } from './useVerificationTracking';
 import { StripeVerification } from './StripeVerification';
 import type { EntrySource, VerificationActions } from './types';
 export function ConnectedVerification({
@@ -21,7 +22,10 @@ export function ConnectedVerification({
   profileID: string;
   onManageEmail: () => void;
 }): JSX.Element {
-  const controller = useComputeVerification(account_id);
+  const controller = useComputeVerification(
+    account_id,
+    useVerificationTracking(account_id, source),
+  );
   const account = controller.account;
   // The link names an account UUID; show the user's matching organization.
   const { userMemberships } = useOrganizationList({

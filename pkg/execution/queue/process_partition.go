@@ -69,8 +69,13 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 	// items are dynamic generators).  This means that we have to delay
 	// processing the partition by N seconds, meaning the latency is increased by
 	// up to this period for scheduled items behind the concurrency limits.
+	timing, _ := ctx.Value(partitionTimingKey{}).(*partitionTiming)
 	_, err := Duration(ctx, shard.Name(), "partition_lease", q.Clock().Now(), func(ctx context.Context) (any, error) {
+		start := time.Now()
 		l, err := shard.PartitionLease(ctx, p, PartitionLeaseDuration)
+		if timing != nil {
+			timing.lease += time.Since(start)
+		}
 		p.LeaseID = l
 		return nil, err
 	})
@@ -138,7 +143,12 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 				},
 			})
 			span.SetAttributes(attribute.String("status", "deleted_account"))
-			return q.requeueDeletedAccountPartition(ctx, shard, p)
+			start := time.Now()
+			err := q.requeueDeletedAccountPartition(ctx, shard, p)
+			if timing != nil {
+				timing.requeue += time.Since(start)
+			}
+			return err
 		}
 	}
 
@@ -172,6 +182,7 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		return peek, nil
 	})
 
+	peekStart := time.Now()
 	queue, err := Duration(peekCtx, shard.Name(), "peek", q.Clock().Now(), func(ctx context.Context) ([]*QueueItem, error) {
 		// NOTE: would love to instrument this value to see it over time per function but
 		// it's likely too high of a cardinality
@@ -189,6 +200,10 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		}
 		return shard.Peek(peekCtx, p, fetch, peek)
 	})
+	if timing != nil {
+		timing.peek += time.Since(peekStart)
+		timing.peeked += len(queue)
+	}
 	if err != nil {
 		span.RecordError(err)
 		return err
@@ -324,7 +339,12 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		Parallel:             parallel,
 	}
 
-	if err := iter.Iterate(ctx); err != nil {
+	iterateStart := time.Now()
+	err = iter.Iterate(ctx)
+	if timing != nil {
+		timing.iterate += time.Since(iterateStart)
+	}
+	if err != nil {
 		// Report the eerror.
 		l.Error("error iterating queue items", "error", err, "partition", p)
 		span.RecordError(err)
@@ -337,12 +357,21 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		}
 	}
 
+	requeuePartition := func(ctx context.Context, at time.Time, force bool) error {
+		start := time.Now()
+		err := shard.PartitionRequeue(ctx, p, at, force)
+		if timing != nil {
+			timing.requeue += time.Since(start)
+		}
+		return err
+	}
+
 	if iter.IsRequeuable() && iter.IsCustomKeyLimitOnly.Load() && !randomOffset && parallel {
 		// We hit custom concurrency key issues.  Re-process this partition at a random offset, as long
 		// as random offset is currently false (so we don't loop forever)
 
 		// Note: we must requeue the partition to remove the lease.
-		err := shard.PartitionRequeue(ctx, p, q.Clock().Now().Truncate(time.Second).Add(PartitionConcurrencyLimitRequeueExtension), true)
+		err := requeuePartition(ctx, q.Clock().Now().Truncate(time.Second).Add(PartitionConcurrencyLimitRequeueExtension), true)
 		if err != nil {
 			l.Warn("error requeuieng partition for random peek", "error", err)
 		}
@@ -377,7 +406,7 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 
 		// Requeue this partition as we hit concurrency limits.
 		metrics.IncrQueuePartitionConcurrencyLimitCounter(ctx, metrics.CounterOpt{PkgName: pkgName, Tags: map[string]any{"queue_shard": shard.Name()}})
-		err = shard.PartitionRequeue(ctx, p, q.Clock().Now().Truncate(time.Second).Add(requeue), true)
+		err = requeuePartition(ctx, q.Clock().Now().Truncate(time.Second).Add(requeue), true)
 		if errors.Is(err, ErrPartitionGarbageCollected) {
 			q.removeContinue(ctx, p, false)
 		}
@@ -409,8 +438,7 @@ func (q *queueProcessor) ProcessPartition(ctx context.Context, p *QueuePartition
 		requeueExtension = 0
 	}
 	_, err = DurationWithTags(ctx, shard.Name(), "partition_requeue", q.Clock().Now(), func(ctx context.Context) (any, error) {
-		err = shard.PartitionRequeue(ctx, p, q.Clock().Now().Add(requeueExtension), forceRepairRequeue)
-		return nil, err
+		return nil, requeuePartition(ctx, q.Clock().Now().Add(requeueExtension), forceRepairRequeue)
 	}, map[string]any{"no_peek": noPeek})
 	if err == ErrPartitionGarbageCollected {
 		q.removeContinue(ctx, p, false)

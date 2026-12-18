@@ -40,6 +40,8 @@ const (
 	RecIdem
 	// RecSeqs carries the 16 lease sequence counters in Seqs.
 	RecSeqs
+	// RecExtendWithConstraints moves a lease to a new set and accounts for the added semaphores.
+	RecExtendWithConstraints
 )
 
 // Record is one physical change to a Manager.  the primary of a shard emits

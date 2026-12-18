@@ -21,6 +21,15 @@ export function useComputeAccessState(enabled: boolean, accountID: unknown) {
   return { compute, isPending: checkAccess && !!access.fetching };
 }
 
+/** The verify page for an account the compute cards show, as Sandboxes links it. */
+export function computeVerifyHref(accountID: string) {
+  const query = new URLSearchParams({
+    account_id: accountID,
+    source: 'dashboard',
+  });
+  return `/verify?${query}`;
+}
+
 export function useComputeAccess(enabled: boolean, accountID: unknown) {
   return useComputeAccessState(enabled, accountID).compute;
 }

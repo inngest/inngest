@@ -84,6 +84,7 @@ local function addConcurrencyUsage(target, index, value)
 	usage["u"] = getConcurrencyCount(value.c.ilk)
 	table.insert(target, usage)
 end
+local additions = ARGV[9] and cjson.decode(ARGV[9])
 local opIdempotency = call("GET", keyOperationIdempotency)
 if opIdempotency ~= nil and opIdempotency ~= false then
 	debug("hit operation idempotency")
@@ -121,6 +122,54 @@ end
 local constraints = requestDetails.s
 if not constraints then
 	return redis.error_reply("ERR constraints array is nil")
+end
+if additions then
+	local existing = {}
+	for _, value in ipairs(constraints) do
+		if value.k == 4 then
+			existing[value.sem.k] = value.sem
+		end
+	end
+	local missing = {}
+	local exhausted = {}
+	for index, sem in ipairs(additions) do
+		local held = existing[sem.k]
+		if held then
+			if held.w ~= sem.w or held.rel ~= sem.rel then
+				return redis.error_reply("ERR incompatible semaphore on lease")
+			end
+		else
+			local usage = tonumber(call("GET", sem.k)) or 0
+			local capacity = tonumber(call("GET", sem.ck)) or 0
+			if capacity - usage < sem.w then
+				table.insert(exhausted, index)
+			end
+			table.insert(missing, sem)
+		end
+	end
+	if #exhausted > 0 then
+		return { 0, cjson.encode({ s = 6, es = exhausted }) }
+	end
+	for _, sem in ipairs(missing) do
+		call("INCRBY", sem.k, sem.w)
+		table.insert(constraints, { k = 4, sem = sem })
+	end
+	if #missing > 0 then
+		local oldRequest = cjson.decode(requestStateStr)
+		oldRequest.a = oldRequest.a - 1
+		if oldRequest.a == 0 then
+			call("DEL", keyRequestState)
+		else
+			call("SET", keyRequestState, cjson.encode(oldRequest))
+		end
+		requestID = newLeaseID
+		requestDetails.a = 1
+		requestDetails.r = 1
+		requestDetails.g = 1
+		requestDetails.lik = { hashedLeaseIdempotencyKey }
+		requestDetails.lri = { [hashedLeaseIdempotencyKey] = leaseRunID }
+		call("SET", string.format("%s:rs:%s", scopedKeyPrefix, requestID), cjson.encode(requestDetails))
+	end
 end
 local constraintUsage = {}
 for index, value in ipairs(constraints) do

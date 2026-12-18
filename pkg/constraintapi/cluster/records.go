@@ -50,7 +50,7 @@ func AppendRecords(dst []byte, recs []memory.Record) []byte {
 		if r.Force {
 			kind |= forceBit
 		}
-		idem := r.Value != 0 && (r.Kind == memory.RecGrant || r.Kind == memory.RecExtend)
+		idem := r.Value != 0 && (r.Kind == memory.RecGrant || r.Kind == memory.RecExtend || r.Kind == memory.RecExtendWithConstraints)
 		if idem {
 			kind |= idemBit
 		}
@@ -76,9 +76,12 @@ func AppendRecords(dst []byte, recs []memory.Record) []byte {
 			}
 		case memory.RecTake:
 			dst = appendSeq(dst, r.Seq)
-		case memory.RecExtend:
+		case memory.RecExtend, memory.RecExtendWithConstraints:
 			dst = appendSeq(dst, r.Seq)
 			dst = appendSeq(dst, r.NewSeq)
+			if r.Kind == memory.RecExtendWithConstraints {
+				dst = binary.AppendUvarint(dst, r.SetID)
+			}
 			dst = binary.AppendVarint(dst, r.ExpiresAtMS)
 			if idem {
 				dst = appendIdem(dst, r)
@@ -314,9 +317,12 @@ func (r *reader) record(rec *memory.Record) {
 		}
 	case memory.RecTake:
 		rec.Seq = r.seq()
-	case memory.RecExtend:
+	case memory.RecExtend, memory.RecExtendWithConstraints:
 		rec.Seq = r.seq()
 		rec.NewSeq = r.seq()
+		if rec.Kind == memory.RecExtendWithConstraints {
+			rec.SetID = r.uvarint()
+		}
 		rec.ExpiresAtMS = r.varint()
 		if idem {
 			r.idem(rec)
@@ -340,7 +346,7 @@ func (r *reader) record(rec *memory.Record) {
 	default:
 		r.fail(fmt.Errorf("cluster: unknown record kind %d", rec.Kind))
 	}
-	if idem && rec.Kind != memory.RecGrant && rec.Kind != memory.RecExtend {
+	if idem && rec.Kind != memory.RecGrant && rec.Kind != memory.RecExtend && rec.Kind != memory.RecExtendWithConstraints {
 		r.fail(fmt.Errorf("cluster: record kind %d cannot carry an idempotency record", rec.Kind))
 	}
 }

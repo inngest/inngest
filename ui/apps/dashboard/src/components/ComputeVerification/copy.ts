@@ -1,5 +1,11 @@
 import type { CardError, CodeError, EntrySource, PhoneError } from './types';
 
+// Where someone without a US phone or card asks for compute access.  INF-867's
+// access request replaces this email once it exists.
+export const nonUSAccessHref = `mailto:hello@inngest.com?subject=${encodeURIComponent(
+  'Compute access outside the US',
+)}`;
+
 export const phoneErrors: Record<PhoneError, string> = {
   unsupported: 'Use a US mobile number. VoIP numbers are unsupported.',
   'already-used':

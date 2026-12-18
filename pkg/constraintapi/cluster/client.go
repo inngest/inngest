@@ -1297,6 +1297,11 @@ func (c *Client) do(ctx context.Context, account uuid.UUID, req *Request) (Respo
 		failedAddr := ""
 		retry := retryNoTable
 		tbl := c.table.Load()
+		if tbl != nil && req.Op == OpAddLeaseConstraints && tbl.ActiveProtocol() < leaseConstraintsProtocol {
+			// Refresh in the background so dispatch can use the existing path during rollout.
+			c.startRefresh("", "", tbl.Version)
+			return Response{}, errs.Wrap(0, false, "%w", constraintapi.ErrAddLeaseConstraintsUnsupported)
+		}
 		var targetAddr string
 		var targetPeer ProtocolRange
 		if tbl != nil {
@@ -1434,6 +1439,7 @@ func cloneRequest(req *Request) Request {
 	if req.Extend != nil {
 		e := *req.Extend
 		cp.Extend = &e
+		cp.LeaseConstraints = cloneConstraintItems(req.LeaseConstraints)
 	}
 	if req.Release != nil {
 		r := *req.Release
@@ -1538,6 +1544,28 @@ func (c *Client) ExtendLease(ctx context.Context, req *constraintapi.CapacityExt
 		return nil, internalError(resp.Err)
 	}
 	return resp.Extend, nil
+}
+
+// AddLeaseConstraints implements constraintapi.LeaseConstraintAdder.
+func (c *Client) AddLeaseConstraints(ctx context.Context, req *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	if err := constraintapi.ValidateLeaseConstraints(req.AccountID, constraints); err != nil {
+		return nil, nil, errs.Wrap(0, false, "%w", err)
+	}
+	resp, err := c.do(ctx, req.AccountID, &Request{
+		Op:               OpAddLeaseConstraints,
+		Extend:           req,
+		LeaseConstraints: constraints,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.Err != nil {
+		if resp.Err.Message == constraintapi.ErrAddLeaseConstraintsUnsupported.Error() {
+			return nil, nil, errs.Wrap(0, false, "%w", constraintapi.ErrAddLeaseConstraintsUnsupported)
+		}
+		return nil, nil, internalError(resp.Err)
+	}
+	return resp.Extend, resp.ExhaustedLeaseConstraints, nil
 }
 
 // Release implements constraintapi.CapacityManager.

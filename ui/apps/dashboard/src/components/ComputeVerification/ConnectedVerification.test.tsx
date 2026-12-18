@@ -27,6 +27,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('urql', () => ({ useClient: () => mocks }));
 vi.mock('@clerk/tanstack-react-start', () => ({
   useOrganizationList: () => ({ userMemberships: { data: [] } }),
+  useUser: () => ({ user: { externalId: 'user' } }),
+  useOrganization: () => ({
+    organization: { publicMetadata: { accountID: 'target' } },
+  }),
 }));
 vi.mock('./VerificationPage', async () => {
   const { ComputeVerification } = await import('./ComputeVerification');
@@ -112,8 +116,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  vi.resetAllMocks();
   vi.unstubAllGlobals();
+  vi.resetAllMocks();
   mocks.rateLimited = false;
 });
 function setup(target = 'target') {
@@ -142,6 +146,8 @@ async function verifyPhone() {
 }
 describe('connected verification page', () => {
   it('checks email, sends/checks SMS and completes only from the final API status', async () => {
+    const send = vi.fn();
+    vi.stubGlobal('inngest', { send });
     const assign = vi.fn();
     vi.stubGlobal('location', { ...window.location, assign });
     setup();
@@ -152,6 +158,18 @@ describe('connected verification page', () => {
     expect(mocks.mutation.mock.calls[2][1]).toEqual({
       phoneNumber: '+14155550100',
       code: '000000',
+    });
+    expect(send.mock.calls.map(([event]) => event.name)).toEqual([
+      'app/compute.verification.opened',
+      'app/compute.verification.code_sent',
+      'app/compute.verification.phone_verified',
+      'app/compute.verification.card_submitted',
+      'app/compute.verification.verified',
+    ]);
+    expect(send.mock.calls[0][0].data).toEqual({
+      account_id: 'target',
+      source: 'api',
+      verification_status: Status.Required,
     });
     fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
     expect(assign).toHaveBeenCalledWith('/env/production/apps');
