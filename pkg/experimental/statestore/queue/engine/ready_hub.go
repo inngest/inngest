@@ -73,19 +73,45 @@ var (
 	}()
 )
 
-// ReadyHubOptions configures ReadyHub's selector weights, memory bounds, and
-// overflow rotation cadence. Zero MaxEntries, MaxEntriesPerScope, and
-// MaxEntriesPerL1 leave the hub unbounded (matching NewReadyHub).
+// ReadyHubOptions configures ReadyHub's hierarchical selector caps, memory
+// bounds, and overflow rotation cadence.
+//
+// OPERATIONAL NOTE FOR MULTI-TENANT SYSTEMS:
+// Zero MaxEntries, MaxEntriesPerScope, and MaxEntriesPerL1 leave the hub
+// unbounded (matching NewReadyHub). While the hierarchical L1 -> L2 -> L3 -> L4
+// -> L5 selector guarantees fair weighted dispatch (default L1ScopeCap=1 gives
+// strict 1:1 per-tenant odds even if one tenant has 10,000 functions), fair
+// *admission* into a bounded ReadyHub ALSO requires setting MaxEntriesPerL1:
+// without MaxEntriesPerL1, a single tenant with thousands of distinct L4
+// functions (each below MaxEntriesPerScope) can consume the global MaxEntries
+// budget and evict smaller tenants into overflow probes. Multi-tenant
+// production systems SHOULD always configure MaxEntries, MaxEntriesPerScope,
+// and MaxEntriesPerL1 (see DefaultReadyHubMaxEntriesPerL1) and ensure callers
+// populate non-zero Scope.L1 tenant IDs on every PointerKey.
 type ReadyHubOptions struct {
-	Clock                    sys.Clock
-	TopN                     int    // retained for config compatibility; weighted selection samples all due scopes in O(log N)
-	ScopeCap                 int    // L4 -> L5 bucket fan-out cap (default DefaultReadySelectorScopeCap = 4)
-	L1ScopeCap               int    // L1 -> L2 tenant fan-out cap (default DefaultReadySelectorL1Cap = 1)
-	L2ScopeCap               int    // L2 -> L3 env fan-out cap (default DefaultReadySelectorL2Cap = 4)
-	L3ScopeCap               int    // L3 -> L4 app fan-out cap (default DefaultReadySelectorL3Cap = 4)
-	MaxEntries               int    // 0 = unbounded total ready+deferred entries
-	MaxEntriesPerScope       int    // 0 = unbounded per-L4 ready+deferred entries
-	MaxEntriesPerL1          int    // 0 = unbounded per-L1 ready+deferred entries
+	Clock sys.Clock
+	TopN  int // retained for config compatibility; weighted selection samples all due scopes in O(log N)
+	// ScopeCap caps how many L5 key-queue buckets per L4 function contribute
+	// weight (default DefaultReadySelectorScopeCap = 4).
+	ScopeCap int
+	// L1ScopeCap caps how many L2 child scopes per L1 tenant contribute weight
+	// at the top-level selector (default DefaultReadySelectorL1Cap = 1 for strict
+	// 1:1 per-tenant fairness).
+	L1ScopeCap int
+	// L2ScopeCap caps how many L3 apps per L2 environment contribute weight
+	// inside an L1 tenant (default DefaultReadySelectorL2Cap = 4; set to 1 if
+	// accounts run many multi-app preview envs alongside a single-app prod env).
+	L2ScopeCap int
+	// L3ScopeCap caps how many L4 functions per L3 app contribute weight inside
+	// an L2 environment (default DefaultReadySelectorL3Cap = 4).
+	L3ScopeCap         int
+	MaxEntries         int // 0 = unbounded total ready+deferred entries
+	MaxEntriesPerScope int // 0 = unbounded per-L4 ready+deferred entries
+	// MaxEntriesPerL1 caps total selectable + deferred entries per effective L1
+	// tenant (0 = unbounded, lazy heaps disabled). MUST be set in bounded
+	// multi-tenant deployments (see DefaultReadyHubMaxEntriesPerL1) so a single
+	// high-function-count tenant cannot monopolize MaxEntries.
+	MaxEntriesPerL1          int
 	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (8)
 	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (4)
 }
@@ -737,6 +763,14 @@ var (
 // NewReadyHub constructs an unbounded ReadyHub driven by clock (defaults to
 // sys.NewRealClock() if nil). topN is retained for API compatibility; a
 // non-positive scopeCap falls back to DefaultReadySelectorScopeCap.
+//
+// IMPORTANT (MULTI-TENANT SYSTEMS): NewReadyHub leaves MaxEntries,
+// MaxEntriesPerScope, and MaxEntriesPerL1 unbounded (0). Multi-tenant
+// production deployments SHOULD construct ReadyHub via NewReadyHubWithOptions
+// with explicit MaxEntries, MaxEntriesPerScope, and MaxEntriesPerL1 (see
+// DefaultReadyHubMaxEntriesPerL1) — or call SetLimits + SetL1Limit — so a
+// single tenant fanning out across thousands of L4 functions cannot exhaust
+// resident DRAM slots and force smaller tenants into overflow probes.
 func NewReadyHub(clock sys.Clock, topN, scopeCap int) *ReadyHub {
 	return NewReadyHubWithOptions(ReadyHubOptions{
 		Clock:    clock,
@@ -745,8 +779,23 @@ func NewReadyHub(clock sys.Clock, topN, scopeCap int) *ReadyHub {
 	})
 }
 
-// NewReadyHubWithOptions constructs a ReadyHub with optional global and
-// per-L4 entry bounds and overflow rotation intervals.
+// NewReadyHubWithOptions constructs a ReadyHub with hierarchical L1 -> L2 -> L3
+// -> L4 -> L5 fairness, optional global/per-L4/per-L1 memory bounds, and
+// overflow rotation intervals.
+//
+// OPERATIONAL GUIDANCE (MULTI-TENANT SYSTEMS):
+//   - Always set MaxEntriesPerL1 > 0 whenever MaxEntries > 0 in a multi-tenant
+//     cluster (e.g., DefaultReadyHubMaxEntriesPerL1 divided by mounted shards).
+//     MaxEntriesPerL1 defaults to 0 (no per-L1 admission cap, zero heap
+//     overhead) for standalone/single-tenant callers; leaving it at 0 in a
+//     bounded multi-tenant deployment allows one noisy L1 tenant with thousands
+//     of L4 functions to fill MaxEntries while staying under MaxEntriesPerScope
+//     on every individual function.
+//   - Keep L1ScopeCap at its default (DefaultReadySelectorL1Cap = 1) for strict
+//     1:1 per-tenant weighted fairness, and ensure all PointerKeys populate a
+//     non-zero Scope.L1 (zero Scope.L1 falls back to synthetic per-L4 roots).
+//   - Consider setting L2ScopeCap = 1 if tenants run many multi-app preview
+//     environments alongside a single-app production environment.
 func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	clk := opts.Clock
 	if clk == nil {
@@ -973,6 +1022,12 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 // SetL1Limit dynamically updates the optional per-L1 entry cap (0 = unbounded)
 // and evicts excess entries per L1 immediately while favoring claimable entries
 // over deferred entries.
+//
+// In multi-tenant deployments using dynamic per-shard memory rebalancing (such
+// as cluster nodes calling SetLimits on shard mount/unmount), callers SHOULD
+// also call SetL1Limit with a proportional per-shard L1 budget (derived from
+// DefaultReadyHubMaxEntriesPerL1) so per-tenant admission isolation scales with
+// MaxEntries.
 func (h *ReadyHub) SetL1Limit(maxEntriesPerL1 int) {
 	if maxEntriesPerL1 < 0 {
 		maxEntriesPerL1 = 0

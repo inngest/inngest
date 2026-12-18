@@ -63,14 +63,39 @@ const (
 	DefaultReadyHubMaxEntries = 500_000
 	// DefaultReadyHubMaxEntriesPerScope caps ready+deferred pointer entries per
 	// L4 scope in a bounded ReadyHub (2,500 = 0.5% of DefaultReadyHubMaxEntries).
-	// Prevents a single noisy tenant from filling the hub while preserving
-	// healthy per-shard shares under rebalancePerShardMemoryCaps (156/shard at
-	// 16 shards/node, 39/shard at 64 shards/node).
+	// Prevents a single noisy L4 function with thousands of key-queue buckets
+	// from filling the hub while preserving healthy per-shard shares under
+	// rebalancePerShardMemoryCaps (156/shard at 16 shards/node, 39/shard at 64
+	// shards/node). Note: this only bounds a single L4 function; multi-tenant
+	// systems MUST ALSO configure ReadyHubOptions.MaxEntriesPerL1 so one L1
+	// tenant with tens of thousands of distinct L4 functions cannot exhaust the
+	// global MaxEntries budget and crowd out smaller tenants.
 	// Higher: allows one wide L4 scope to keep more ready buckets resident, at
-	// the cost of crowding out smaller tenants when near the global cap.
-	// Lower: stronger tenant isolation, at the cost of more overflow probes for
-	// legitimate high-bucket-count functions.
+	// the cost of crowding out smaller functions when near the global cap.
+	// Lower: stronger per-function isolation, at the cost of more overflow probes
+	// for legitimate high-bucket-count functions.
 	DefaultReadyHubMaxEntriesPerScope = 2_500
+	// DefaultReadyHubMaxEntriesPerL1 is the recommended per-L1 (account/tenant)
+	// ready+deferred pointer cap for multi-tenant bounded ReadyHub deployments
+	// (25,000 = 5% of DefaultReadyHubMaxEntries; cluster nodes should divide this
+	// across mounted queue shards just like DefaultReadyHubMaxEntries).
+	//
+	// OPERATIONAL REQUIREMENT (MULTI-TENANT SYSTEMS):
+	// ReadyHubOptions.MaxEntriesPerL1 defaults to 0 (unbounded) for standalone
+	// and single-tenant compatibility, which leaves global MaxEntries vulnerable
+	// to a single tenant fanning out across thousands of distinct L4 functions
+	// (each individually below MaxEntriesPerScope) and evicting smaller tenants'
+	// entries into overflow probes. Multi-tenant production systems SHOULD always
+	// set MaxEntriesPerL1 (e.g., DefaultReadyHubMaxEntriesPerL1 divided by local
+	// shard count, or tuned via SetL1Limit) alongside MaxEntries and
+	// MaxEntriesPerScope.
+	// Higher: allows a single large tenant with thousands of active functions to
+	// stay fully resident in DRAM without overflow probing, at the cost of
+	// reducing resident headroom for other tenants during global cap pressure.
+	// Lower: stronger cross-tenant DRAM isolation and faster discovery for small
+	// tenants during whale bursts, at the cost of earlier overflow probing for
+	// legitimate high-function-count enterprise tenants.
+	DefaultReadyHubMaxEntriesPerL1 = 25_000
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when

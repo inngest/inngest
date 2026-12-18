@@ -31,13 +31,18 @@ const (
 	// contribute weight to ReadyHub's top-level weighted-priority selector (1).
 	// Strict 1:1 per-tenant fairness prevents a tenant with thousands of active
 	// functions from outweighing a single-function tenant at equal priority.
+	// Multi-tenant systems MUST populate non-zero Scope.L1 IDs on PointerKeys and
+	// pair this selector cap with a bounded ReadyHubOptions.MaxEntriesPerL1 so
+	// admission isolation matches dispatch fairness.
 	// Higher: gives multi-env/multi-function tenants proportionally more share,
 	// at the cost of noisy-neighbor skew against smaller tenants.
 	// Lower (1): strict equal share per tenant weighted only by priority.
 	DefaultReadySelectorL1Cap = 1
 
 	// DefaultReadySelectorL2Cap caps how many L3 apps per L2 environment
-	// contribute weight inside an L1 tenant's subtree (4).
+	// contribute weight inside an L1 tenant's subtree (4). Set to 1 in
+	// ReadyHubOptions.L2ScopeCap if accounts commonly run many multi-app preview
+	// environments alongside a single-app production environment.
 	DefaultReadySelectorL2Cap = 4
 
 	// DefaultReadySelectorL3Cap caps how many L4 functions per L3 app
