@@ -1,5 +1,6 @@
 import { Alert } from '@inngest/components/Alert';
 import { Card } from '@inngest/components/Card/Card';
+import ProgressBar from '@inngest/components/ProgressBar/ProgressBar';
 import {
   Tooltip,
   TooltipContent,
@@ -90,9 +91,27 @@ export function OrganizationUsage({ invoice }: Props) {
 
   const bill = summarizeBill(invoice);
   const meters = usageByMeter(bill.usage);
+  const granted = invoice.grantedUsageCents;
 
   return (
     <Card>
+      {granted ? (
+        <Card.Content className="border-subtle flex flex-col gap-2 border-b">
+          <p className="text-muted text-xs font-medium uppercase">
+            Included usage
+          </p>
+          <ProgressBar
+            size="small"
+            limit={granted}
+            value={Math.min(bill.usageSubtotalCents, granted)}
+            className="bg-canvasMuted h-2 rounded-full"
+            indicatorClassName="bg-btnPrimary"
+          />
+          <p className="text-basis text-right text-xs">
+            {Math.round((bill.usageSubtotalCents / granted) * 100)}%
+          </p>
+        </Card.Content>
+      ) : null}
       <Card.Content className="flex items-center gap-6">
         <Donut meters={meters} totalCents={bill.usageSubtotalCents} />
         <div className="flex w-48 flex-col gap-2">

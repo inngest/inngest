@@ -464,6 +464,7 @@ const upcomingInvoiceDocument = graphql(`
         taxCents
         balanceAppliedCents
         amountDueCents
+        grantedUsageCents
         credits {
           kind
           amountCents
