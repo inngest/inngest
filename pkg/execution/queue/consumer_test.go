@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,6 +25,7 @@ func TestConsumerDequeueResolvesUserShard(t *testing.T) {
 		{name: "implicit user shard", wantResolve: true},
 		{name: "explicit shard", shard: "old"},
 		{name: "missing scope", changeItem: func(i *QueueItem) { i.Data.Identifier.AccountID = uuid.Nil }, wantError: true},
+		{name: "leased item", changeItem: func(i *QueueItem) { i.LeaseID = new(ulid.Make()) }, wantError: true},
 		{name: "system item", changeItem: func(i *QueueItem) { i.QueueName = new("system") }, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

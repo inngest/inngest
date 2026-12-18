@@ -156,7 +156,7 @@ type Producer interface {
 
 type Consumer interface {
 	// Dequeue removes an item from the named shard. An empty shard name resolves
-	// the current shard for a user queue item using its account and function scope.
+	// the current shard for a lease-less user queue item using its account and function scope.
 	Dequeue(ctx context.Context, shardName string, i QueueItem, opts ...DequeueOptionFn) error
 }
 
