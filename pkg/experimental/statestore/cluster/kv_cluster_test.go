@@ -1942,10 +1942,8 @@ func TestKVClusterRollingRestartUsesDeltaCatchup(t *testing.T) {
 	require.NotNil(t, restartedRep)
 	require.Zero(t, restartedKV.rt.ResetGen(), "delta catchup must not wipe or reset the Pebble engine")
 	require.False(t, restartedRep.NeedsCatchup(), "NeedsCatchup must remain false during delta catchup")
-	// MsgCatchupStartReq uses the bulk lane once; delta catchup sends zero
-	// snapshot chunk fetches afterwards.
-	require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
-		"delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+	require.Equal(t, bulkBefore+2, tc.transports[followerID].Stats().BulkRequests,
+		"expected one bulk start and one delta chunk pull")
 
 	primaryDump := snapshotKVEngineState(t, tc.nodes[primaryID].KVShard(sid))
 	followerDump := snapshotKVEngineState(t, restartedKV)
@@ -2034,8 +2032,8 @@ func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
 		})
 
 		require.False(t, tc.nodes[followerID].Replica(runSID).NeedsCatchup(), "run shard must rejoin via delta catchup")
-		require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
-			"run delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+		require.Equal(t, bulkBefore+2, tc.transports[followerID].Stats().BulkRequests,
+			"expected one bulk start and one delta chunk pull for the run shard")
 
 		require.NoError(t, tc.nodes[primaryID].executeTransferPrimary(ctx, runSID, followerID))
 		for _, rec := range records {
@@ -2139,8 +2137,8 @@ func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
 		})
 
 		require.False(t, tc.nodes[followerID].Replica(idemSID).NeedsCatchup(), "idem shard must rejoin via delta catchup")
-		require.Equal(t, bulkBefore+1, tc.transports[followerID].Stats().BulkRequests,
-			"idem delta catchup should only issue MsgCatchupStartReq on bulk lane (no snapshot chunks)")
+		require.Equal(t, bulkBefore+2, tc.transports[followerID].Stats().BulkRequests,
+			"expected one bulk start and one delta chunk pull for the idem shard")
 
 		require.NoError(t, tc.nodes[primaryID].executeTransferPrimary(ctx, idemSID, followerID))
 		for _, rec := range records {

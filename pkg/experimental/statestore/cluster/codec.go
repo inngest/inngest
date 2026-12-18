@@ -575,9 +575,23 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 	return m, nil
 }
 
+// deltaStreamFlag leaves streaming off when an older peer sends no
+// extension.  an incomplete extension cannot select a transfer mode.
+func (r *binReader) deltaStreamFlag() (bool, error) {
+	ext, ok, err := r.readExtension()
+	if err != nil || !ok {
+		return false, err
+	}
+	flag, err := ext.getBool()
+	if err != nil {
+		return false, err
+	}
+	return flag, ext.checkDone()
+}
+
 // EncodeCatchupStartReq encodes a CatchupStartReqMsg.
 func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
-	w := newBinWriter(67 + len(m.FollowerID) + len(m.FollowerAddr))
+	w := newBinWriter(68 + len(m.FollowerID) + len(m.FollowerAddr))
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
@@ -590,6 +604,7 @@ func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
 	w.putBool(m.NeedsFullSnapshot)
 	w.putBool(m.SkipLiveStream)
 	w.putBool(m.PacePrewarm)
+	w.putExtension(func(ext *binWriter) { ext.putBool(m.SupportsDeltaStream) })
 	return w.buf
 }
 
@@ -632,6 +647,9 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 		return m, err
 	}
 	if m.PacePrewarm, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.SupportsDeltaStream, err = r.deltaStreamFlag(); err != nil {
 		return m, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -678,6 +696,7 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 		w.putUint64(seg.SegID)
 	}
 	w.putUint64(m.SnapshotInstanceID)
+	w.putExtension(func(ext *binWriter) { ext.putBool(m.DeltaStream) })
 	return w.buf
 }
 
@@ -794,10 +813,117 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 	if m.SnapshotInstanceID, err = r.getUint64(); err != nil {
 		return m, err
 	}
+	if m.DeltaStream, err = r.deltaStreamFlag(); err != nil {
+		return m, err
+	}
 	if err := r.checkDone(); err != nil {
 		return m, err
 	}
 	return m, nil
+}
+
+func EncodeCatchupDeltaChunkReq(m CatchupDeltaChunkReqMsg) []byte {
+	w := newBinWriter(40 + len(m.FollowerID))
+	w.putUint32(m.ShardID)
+	w.putUint64(m.SessionID)
+	w.putString(m.FollowerID)
+	w.putUint64(m.Term)
+	w.putUint64(m.FromLSN)
+	w.putUint64(m.PrevPrefixHash)
+	return w.buf
+}
+
+func DecodeCatchupDeltaChunkReq(b []byte) (CatchupDeltaChunkReqMsg, error) {
+	r := newBinReader(b)
+	var m CatchupDeltaChunkReqMsg
+	var err error
+	if m.ShardID, err = r.getUint32(); err != nil {
+		return m, err
+	}
+	if m.SessionID, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.FollowerID, err = r.getString(); err != nil {
+		return m, err
+	}
+	if m.Term, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.FromLSN, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.PrevPrefixHash, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	return m, r.checkDone()
+}
+
+func EncodeCatchupDeltaChunkResp(m CatchupDeltaChunkRespMsg) []byte {
+	hint := 31 + len(m.ErrMsg)
+	for i := range m.Records {
+		hint += replRecordHeaderBytes + len(m.Records[i].Payload)
+	}
+	w := newBinWriter(hint)
+	w.putUint32(m.ShardID)
+	w.putUint64(m.SessionID)
+	w.putUint64(m.Term)
+	w.putBool(m.OK)
+	w.putBool(m.EOF)
+	w.putBool(m.NeedSnapshot)
+	w.putString(m.ErrMsg)
+	w.putUint32(uint32(len(m.Records)))
+	for i := range m.Records {
+		w.putWALRecord(m.Records[i])
+	}
+	return w.buf
+}
+
+func DecodeCatchupDeltaChunkResp(b []byte) (CatchupDeltaChunkRespMsg, error) {
+	r := newBinReader(b)
+	var m CatchupDeltaChunkRespMsg
+	var err error
+	if m.ShardID, err = r.getUint32(); err != nil {
+		return m, err
+	}
+	if m.SessionID, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.Term, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.OK, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.EOF, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.NeedSnapshot, err = r.getBool(); err != nil {
+		return m, err
+	}
+	if m.ErrMsg, err = r.getString(); err != nil {
+		return m, err
+	}
+	count, err := r.getUint32()
+	if err != nil {
+		return m, err
+	}
+	// bound the record reader before it allocates any payloads.  the
+	// rest of the frame can contain fields from a newer peer.
+	size := min(r.remaining(), maxCatchupDeltaChunkBytes)
+	if count > uint32(size/replRecordHeaderBytes) {
+		return m, fmt.Errorf("%w: implausible delta chunk record count %d", ErrInvalidMessage, count)
+	}
+	if count > 0 {
+		records := newBinReader(r.b[r.off : r.off+size])
+		m.Records = make([]wal.Record, count)
+		for i := range m.Records {
+			if m.Records[i], err = records.getWALRecord(); err != nil {
+				return m, err
+			}
+		}
+		r.off += records.off
+	}
+	return m, r.checkDone()
 }
 
 // EncodeCatchupLiveBatch encodes a CatchupLiveBatchMsg.

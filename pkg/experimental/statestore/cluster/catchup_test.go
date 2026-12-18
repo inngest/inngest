@@ -597,12 +597,19 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		deltaIDs = append(deltaIDs, id)
 	}
 
-	// Heal partition and count any MsgCatchupBlockChunkReq RPCs.
+	// the gap check uses the block RPC with an empty filename.
+	// only a named file transfers snapshot data.
 	mt.Heal(n1.addr, n2.addr)
 	var chunkRPCs atomic.Int32
-	mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
-		if msgID == cluster.MsgCatchupBlockChunkReq {
-			chunkRPCs.Add(1)
+	mt.SetDropHook(func(_, _ string, msgID uint8, payload []byte, _ bool) error {
+		if msgID == cluster.MsgCatchupBlockChunkReq || msgID == cluster.MsgCatchupAuxChunkReq {
+			req, err := cluster.DecodeCatchupChunkReq(payload)
+			if err != nil {
+				return err
+			}
+			if req.Filename != "" {
+				chunkRPCs.Add(1)
+			}
 		}
 		return nil
 	})

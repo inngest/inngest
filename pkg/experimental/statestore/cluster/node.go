@@ -4896,6 +4896,17 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			OK:        false,
 			ErrMsg:    ErrWrongShard.Error(),
 		}), nil
+	case MsgCatchupDeltaChunkReq:
+		req, err := DecodeCatchupDeltaChunkReq(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		return MsgCatchupDeltaChunkResp, EncodeCatchupDeltaChunkResp(CatchupDeltaChunkRespMsg{
+			ShardID:   shardID,
+			SessionID: req.SessionID,
+			Term:      req.Term,
+			ErrMsg:    ErrWrongShard.Error(),
+		}), nil
 	case MsgCatchupBlockChunkReq, MsgCatchupAuxChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)
 		if err != nil {

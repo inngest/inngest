@@ -1,8 +1,8 @@
 --------------------------- MODULE CatchupSession ---------------------------
 (*
  * one catchup session of one follower against one primary, with a client
- * that keeps writing.  the code is catchup.go and tail.go in
- * pkg/statestore/cluster.
+ * that keeps writing.  see catchup.go, catchup_delta.go and tail.go in
+ * pkg/experimental/statestore/cluster.
  *
  * the primary.
  *   - the Tail keeps the last MaxTail records.  a write evicts the oldest
@@ -25,7 +25,7 @@
  *
  * the follower.
  *   - a delta session starts when the follower is at most DeltaCap records
- *     behind.  the primary sends the missing records in the start reply.
+ *     behind.  the primary sends records inline or in separate chunks.
  *     a full session copies the snapshot in CopySteps steps.
  *   - live batches go to catchupWAL while the session runs.
  *   - live replays catchupWAL while the live stream stays open.  it
@@ -56,14 +56,14 @@
  * all positions are lags behind the Tail head.  a write adds one to each lag.
  * this keeps the state space finite while the client writes for ever.
  *
- * abstractions.  one shard, one follower, no crashes, no term changes, no
- * divergence, no byte sizes.  the delta records are applied in the start
- * step.  the shared WAL always has the delta range, so only DeltaCap decides
- * between delta and full.  MaxRejects bounds the rejects for a stall or a
- * lost primary role.  MaxStalls bounds the follower pauses.
+ * one shard and one follower.  CatchupDelta.tla checks the record hashes
+ * and the WAL pins.  with both protocols enabled, MaxRejects bounds delta
+ * failures and lost replies so each retry can finish.
  *
  * configs.
  *   - CatchupSession.cfg must pass.
+ *   - CatchupSession_Stream.cfg checks that the follower reaches InSync
+ *     when writes arrive during pulls.
  *   - CatchupSession_LiveStreamRate.cfg has StreamRate > BatchMax.  it fails
  *     EventuallyInSync.
  *   - CatchupSession_SlowReplay.cfg writes 2 records per 3 replayed with a
@@ -197,7 +197,7 @@ VARIABLES
     bursts,       \* writes above StreamRate so far
     fPhase,       \* the follower phase
     appliedLag,   \* head minus the applied LSN of the follower
-    snapLag,      \* head minus snapLSN of a full session
+    snapLag,      \* head minus snapLSN during snapshot or delta transfer
     walLag,       \* head minus the last LSN in catchupWAL
     targetLag,    \* head minus the last LSN that the current replay pass applies
     sentLag,      \* head minus the last LSN that the replicator sent
@@ -221,8 +221,8 @@ VARIABLES
     pacedEver,    \* the primary paced the client at least once
     needCatchup,  \* the previous session ended in need_catchup or live overflow
     prewarmed,    \* PrewarmOnOverflow: immutable SSTs cached from a prewarm pass
-    \* N12 (Primary Snapshot Send) & N13 (Follower Snapshot Install) state
-    \* (constant defaults when EnableSnapshotProtocol = FALSE).
+    \* EnableSnapshotProtocol checks the snapshot files and install marker.
+    \* StreamDelta checks the follower state between retries.
     snapSendPhase,          \* "idle" | "need_flush" | "flushed" | "pinned"
     walPinned,              \* TRUE while primary uses PinWAL(actualSnapLSN)
     walRetainedLag,         \* lag of oldest primary WAL record still retained
@@ -232,9 +232,13 @@ VARIABLES
     installPhase,           \* "idle"|"need_marker"|"marker_written"|"wiped"|"chunks_done"|"finalized"|"cut_verified"|"verified"|"wal_reset"|"coord_reset"|"commit_persisted"|"marker_removed"
     installFaults,          \* count of transient N13 faults injected so far (<= MaxInstallFaults)
     fInstallMarker,         \* durable install marker on follower disk
-    fFenced,                \* follower shard fenced during install
+    fFenced,                \* the store rejects writes until the follower receives Done
+    fModeCatchup,           \* the replica rejects MsgReplBatch while in ModeCatchup
+    fReceiver,              \* the last transfer or the failure that requires a snapshot
+    fStalled,               \* MarkStalled keeps a verified prefix available on retry
+    fFatalDiverged,         \* SetNeedsCatchup sets this latch but MarkStalled leaves it clear
     fReadsFailFast,         \* WipeForInstall fails reads immediately with transient error
-    fNeedsCatchup,          \* follower needsCatchup latch (kept TRUE across aborts/crashes, cleared at install complete)
+    fNeedsCatchup,          \* the store clears its latch at install completion
     fWALRegistered,         \* follower WAL registration (registered ONLY at install complete)
     fileCorrupted,          \* staged snapshot file suffered corruption before FinalizeSnapshotFile
     blockCutID,             \* SnapshotFamilyBlock cut ID on follower (0=none, 1..2=cut ID)
@@ -250,14 +254,19 @@ VARIABLES
     readFastFailed,              \* a concurrent client read fast-failed during the current wipe
     readObservedWipe             \* a concurrent client read proceeded during wipe and observed wiped state
 
-snapVars == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
-              recvChunkCut, installPhase, installFaults, fInstallMarker, fFenced,
+followerVars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged>>
+
+snapshotFields == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
+              recvChunkCut, installPhase, installFaults, fInstallMarker,
               fReadsFailFast, fNeedsCatchup, fWALRegistered, fileCorrupted,
               blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
               fHealthLatched, fHealthLatchedAtInstallStart, fSharedWALHalted,
               fSharedWALHaltEver, abortedInstall, readFastFailed, readObservedWipe>>
 
-vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
+snapVars == <<snapshotFields, fFenced>>
+
+vars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged,
+          credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
           liveReplaySteps, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed,
@@ -281,9 +290,17 @@ InstallPhases == {"idle", "need_marker", "marker_written", "wiped", "chunks_done
 CutConsistent ==
     blockCutID > 0 /\ auxCutID > 0 /\ blockCutID = auxCutID
 
-Phases == {"idle", "copy", "prewarm", "pre", "post", "doneSent", "expanding", "acking",
+\* the default keeps inline replies for peers that do not advertise streaming.
+\* CatchupSession_Stream.cfg enables writes between pulls.
+StreamDelta == FALSE
+BugDeltaFence == "none"
+DeltaFailures == {"invalid", "stage_limit", "missing"}
+AcceptsReplBatch == ~fModeCatchup
+NeedsCatchup == fNeedsCatchup \/ fFatalDiverged \/ fStalled
+
+Phases == {"idle", "copy", "delta", "prewarm", "pre", "post", "doneSent", "expanding", "acking",
            "insync"}
-SessionPhases == {"copy", "pre", "post", "doneSent"}
+SessionPhases == {"copy", "delta", "pre", "post", "doneSent"}
 Lags == 0..LagCap
 
 Min(a, b) == IF a < b THEN a ELSE b
@@ -329,6 +346,10 @@ TypeOK ==
     /\ installFaults \in 0..MaxInstallFaults
     /\ fInstallMarker \in BOOLEAN
     /\ fFenced \in BOOLEAN
+    /\ fModeCatchup \in BOOLEAN
+    /\ fReceiver \in {"open", "stream", "partial", "inline", "snapshot", "fallback", "inline_failed"} \cup DeltaFailures
+    /\ fStalled \in BOOLEAN
+    /\ fFatalDiverged \in BOOLEAN
     /\ fReadsFailFast \in BOOLEAN
     /\ fNeedsCatchup \in BOOLEAN
     /\ fWALRegistered \in BOOLEAN
@@ -390,6 +411,10 @@ Init ==
     /\ installFaults = 0
     /\ fInstallMarker = FALSE
     /\ fFenced = FALSE
+    /\ fModeCatchup = FALSE
+    /\ fReceiver = "open"
+    /\ fStalled = FALSE
+    /\ fFatalDiverged = FALSE
     /\ fReadsFailFast = FALSE
     /\ fNeedsCatchup = (EnableSnapshotProtocol /\ appliedLag > DeltaCap)
     /\ fWALRegistered = (EnableSnapshotProtocol /\ appliedLag <= DeltaCap)
@@ -483,7 +508,7 @@ Write ==
     /\ credit' = credit - 1
     /\ sinceSend' = IF streamOn THEN sinceSend + 1 ELSE sinceSend
     /\ appliedLag' = Inc(appliedLag)
-    /\ snapLag' = IF fPhase \in {"copy", "prewarm"} THEN Inc(snapLag) ELSE snapLag
+    /\ snapLag' = IF fPhase \in {"copy", "delta", "prewarm"} THEN Inc(snapLag) ELSE snapLag
     /\ walLag' = IF fPhase \in SessionPhases THEN Inc(walLag) ELSE walLag
     /\ targetLag' = IF fPhase \in SessionPhases THEN Inc(targetLag) ELSE targetLag
     /\ sentLag' = IF fPhase = "acking" THEN Inc(sentLag) ELSE sentLag
@@ -509,6 +534,7 @@ Write ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 -----------------------------------------------------------------------------
 \* the primary.
@@ -531,6 +557,7 @@ Send ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* the follower answers a live batch.  an open receiver appends it to
 \* catchupWAL.  a closing receiver refuses it, and the stream detaches the
@@ -554,6 +581,7 @@ Answer ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* the stream finds its channel closed by an overflow and aborts the session
 \* at once.  abortCatchupSession removes the subscriber and releases pacing.
@@ -573,6 +601,7 @@ StreamSeesOverflow ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED <<liveReplaySteps, prevGap, noShrink, pacedEver, prewarmed>>
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* HandleCatchupDone.  it rejects on an overflow mark, on an abort, on a
 \* copy-only SkipLiveStream session (unless BugPrewarmDoneWithoutLive disables
@@ -591,6 +620,13 @@ HandleDone ==
                           \/ (streamOn /\ sub = "overflowed")
                           \/ other
             IN /\ fPhase' = IF reject THEN "idle" ELSE "expanding"
+               /\ fFenced' = IF reject THEN fFenced ELSE FALSE
+               /\ fModeCatchup' = (reject /\ fModeCatchup)
+               /\ fReceiver' = CASE ~reject -> "open"
+                                    [] fReceiver = "inline" -> "inline_failed"
+                                    [] OTHER -> fReceiver
+               /\ fStalled' = (reject /\ fReceiver = "stream" /\ fStalled)
+               /\ fFatalDiverged' = (reject /\ (fFatalDiverged \/ fReceiver = "inline"))
                /\ paced' = IF reject \/ ~PaceWrites THEN FALSE ELSE paced
                /\ needCatchup' = IF PrewarmOnOverflow /\ sub = "overflowed" THEN TRUE ELSE needCatchup
                /\ gap' = IF ~reject /\ sub = "skipped" /\ appliedLag > 0 THEN TRUE ELSE gap
@@ -598,6 +634,22 @@ HandleDone ==
     /\ UNCHANGED <<pacedEver, prewarmed>>
     /\ UNCHANGED <<credit, appliedLag, sentLag, aborted>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED snapshotFields
+
+\* the primary registered the peer but the follower did not get the reply.
+\* its next start can use the verified prefix while MsgReplBatch stays blocked.
+LoseDoneReply ==
+    /\ StreamDelta
+    /\ fPhase = "doneSent"
+    /\ fReceiver = "stream"
+    /\ ~aborted /\ sub # "overflowed"
+    /\ rejects < MaxRejects
+    /\ rejects' = rejects + 1
+    /\ fPhase' = "idle"
+    /\ EndSession
+    /\ fModeCatchup' = (NeedsCatchup /\ BugDeltaFence # "early_batch")
+    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, bursts, stalls, gap,
+                   fReceiver, fStalled, fFatalDiverged>>
     /\ UNCHANGED snapVars
 
 \* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
@@ -620,13 +672,13 @@ ExpandSend ==
                    streamOn, inflight, inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 -----------------------------------------------------------------------------
 \* the follower.  a step that does real work gives the client MaxBurst writes.
 
-\* CatchupStart subscribes at the head.  a delta session applies the missing
-\* records at once.  a full session copies the snapshot of the head.  with
-\* write pacing enabled, a session following need_catchup starts paced.
+\* CatchupStart subscribes at the head so live writes can arrive before
+\* the first delta record.  only an inline reply applies the delta here.
 Start ==
     LET startPaced == (PaceWrites \/ PrewarmOnOverflow) /\ needCatchup
         fullSteps == IF PrewarmOnOverflow /\ prewarmed /\ copyLeft > 0 THEN copyLeft ELSE CopySteps
@@ -645,13 +697,27 @@ Start ==
     /\ snapLag' = 0
     /\ replaying' = FALSE
     /\ passes' = 0
-    /\ IF appliedLag <= DeltaCap /\ ~(EnableSnapshotProtocol /\ fHealthLatched)
-         THEN /\ fPhase' = "pre"
+    /\ fModeCatchup' = StreamDelta
+    /\ fFenced' = (StreamDelta \/ fFenced)
+    /\ IF appliedLag <= DeltaCap /\ ~(EnableSnapshotProtocol /\ (fHealthLatched \/ fNeedsCatchup))
+          /\ (~fFatalDiverged \/ BugDeltaFence = "retry_delta")
+         THEN /\ fPhase' = IF StreamDelta /\ appliedLag > 0 THEN "delta" ELSE "pre"
               /\ gap' = (gap \/ appliedLag > DeltaCap)
-              /\ appliedLag' = 0
+              /\ appliedLag' = IF StreamDelta THEN appliedLag ELSE 0
               /\ copyLeft' = 0
-              /\ UNCHANGED snapVars
+              /\ fReceiver' = CASE ~StreamDelta -> "open"
+                                   [] appliedLag > 0 -> "stream"
+                                   [] OTHER -> "inline"
+              /\ fStalled' = IF StreamDelta /\ appliedLag > 0
+                               THEN (BugDeltaFence # "skip_stalled") ELSE fStalled
+              /\ fFatalDiverged' = fFatalDiverged
+              /\ UNCHANGED snapshotFields
          ELSE /\ fPhase' = "copy"
+              /\ fReceiver' = CASE ~StreamDelta -> "open"
+                                   [] fReceiver \in DeltaFailures \cup {"fallback"} -> "fallback"
+                                   [] OTHER -> "snapshot"
+              /\ fStalled' = FALSE
+              /\ fFatalDiverged' = StreamDelta
               /\ copyLeft' = fullSteps
               /\ UNCHANGED <<appliedLag, gap>>
               /\ IF EnableSnapshotProtocol
@@ -672,10 +738,10 @@ Start ==
                         /\ fHealthLatchedAtInstallStart' = FALSE
                         /\ readFastFailed' = FALSE
                         /\ UNCHANGED <<latestCut, installFaults, fInstallMarker,
-                                       fFenced, fWALRegistered, fHealthLatched,
+                                       fWALRegistered, fHealthLatched,
                                        fSharedWALHalted, fSharedWALHaltEver,
                                        abortedInstall, readObservedWipe>>
-                   ELSE UNCHANGED snapVars
+                   ELSE UNCHANGED snapshotFields
     /\ ResetReplayState
     /\ paced' = startPaced
     /\ pacedEver' = (pacedEver \/ startPaced)
@@ -690,7 +756,7 @@ Start ==
 \* unpins primary snapshot+WAL, preserves installMarker/health latches, and
 \* leaves fNeedsCatchup=TRUE.
 SeeAbort ==
-    /\ fPhase \in {"copy", "pre", "post"}
+    /\ fPhase \in {"copy", "delta", "pre", "post"}
     /\ aborted
     /\ (EnableSnapshotProtocol /\ fPhase = "copy") =>
          installPhase \in {"need_marker", "marker_written", "wiped", "chunks_done", "finalized", "cut_verified"}
@@ -731,6 +797,7 @@ SeeAbort ==
                    ELSE UNCHANGED snapVars
     /\ UNCHANGED <<appliedLag, sentLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED followerVars
 
 \* copy-only prewarm pass (SkipLiveStream): transfers remaining immutable SSTs
 \* with no live Tail subscriber attached (cannot overflow live buffer).
@@ -746,6 +813,7 @@ PrewarmCopyStep ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* prewarm finishes and closes its copy-only session (Abort=true) with
 \* immutable SSTs cached (prewarmed'=TRUE), returning to idle for the final
@@ -779,6 +847,43 @@ PrewarmFinish ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED <<liveReplaySteps, prevGap, noShrink, pacedEver, needCatchup>>
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
+
+\* each pull applies one historical record.  live writes change both lags,
+\* so the last pull still ends at the LSN captured by Start.
+DeltaChunk ==
+    /\ StreamDelta
+    /\ fPhase = "delta"
+    /\ ~aborted
+    /\ appliedLag > snapLag
+    /\ appliedLag' = appliedLag - 1
+    /\ fPhase' = IF appliedLag' = snapLag THEN "pre" ELSE "delta"
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, snapLag, walLag, targetLag, sentLag, replaying,
+                   passes, copyLeft, recvClosing, sub, buf, streamOn, inflight,
+                   inflightLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED pacingVars
+    /\ UNCHANGED snapVars
+    /\ fReceiver' = IF fPhase' = "delta" THEN "partial" ELSE "stream"
+    /\ UNCHANGED <<fModeCatchup, fStalled, fFatalDiverged>>
+
+\* a bad record, an indivisible staging failure or a missing WAL range
+\* requires a snapshot even when the last valid prefix is still in the tail.
+DeltaFailure ==
+    /\ StreamDelta
+    /\ EnableSnapshotProtocol
+    /\ fPhase = "delta"
+    /\ ~aborted
+    /\ rejects < MaxRejects
+    /\ rejects' = rejects + 1
+    /\ fPhase' = "idle"
+    /\ EndSession
+    /\ fReceiver' \in DeltaFailures
+    /\ fStalled' = FALSE
+    /\ fFatalDiverged' = (BugDeltaFence # "skip_latch")
+    /\ fFenced' = (fFenced /\ BugDeltaFence # "unfence")
+    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, bursts, stalls, gap, fModeCatchup>>
+    /\ UNCHANGED snapshotFields
 
 CopyStep ==
     /\ ~EnableSnapshotProtocol
@@ -792,6 +897,7 @@ CopyStep ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* the installed snapshot puts the applied LSN at snapLSN (abstract mode).
 Install ==
@@ -807,6 +913,7 @@ Install ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 -----------------------------------------------------------------------------
 \* N12 (Primary Snapshot Send) and N13 (Follower Snapshot Install) explicit
@@ -832,6 +939,7 @@ PrimaryFlushForSnapshot ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N12.2: PinSnapshotWithHandle returns pinID (bound to sessionPinCut),
 \* actualSnapLSN, and file manifest with per-file checksums & PrefixHash,
@@ -858,6 +966,7 @@ PrimaryPinSnapshot ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* Primary background WAL reclamation runs concurrently while sending.
 \* With PinWAL active (walPinned = TRUE), reclaim clamps at actualSnapLSN + 1
@@ -883,6 +992,7 @@ PrimaryWALReclaim ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* Another overlapping catchup session creates a newer snapshot pin/cut on
 \* the primary while this session is transferring chunks.
@@ -905,6 +1015,7 @@ PrimaryOverlappingPin ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.1: WriteInstallMarker writes durable install marker BEFORE WipeLocal.
 FollowerWriteInstallMarker ==
@@ -927,6 +1038,7 @@ FollowerWriteInstallMarker ==
                    blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
                    fHealthLatched, fSharedWALHalted, fSharedWALHaltEver,
                    abortedInstall, readFastFailed, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.1 (fault): Indeterminate WriteInstallMarker failure.  Marker may now be
 \* durable on disk, WipeLocal does NOT run, needsCatchup stays TRUE, and the
@@ -951,6 +1063,7 @@ FollowerMarkerWriteIndeterminate ==
     /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
     /\ UNCHANGED <<latestCut, fHealthLatched,
                    fSharedWALHalted, fSharedWALHaltEver, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.2: WipeForInstall runs strictly AFTER WriteInstallMarker.  Fences shard,
 \* fails concurrent reads immediately with transient error (fReadsFailFast),
@@ -981,6 +1094,7 @@ FollowerWipeForInstall ==
                    prefixHashVerified, fHealthLatchedAtInstallStart,
                    fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.2: Concurrent follower client read during WipeForInstall.  When
 \* fReadsFailFast is active (and ~BugReadProceedsDuringWipe), the read fails
@@ -1010,6 +1124,7 @@ FollowerClientRead ==
                    cutVerified, prefixHashVerified, fHealthLatched,
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall>>
+    /\ UNCHANGED followerVars
 
 \* N12.3 + N13.3 (chunk transfer): ReadSnapshotChunkForPin reads a chunk bound
 \* strictly to sessionPinCut (unless BugMissingPinIDBinding falls back to
@@ -1048,6 +1163,7 @@ ReadSnapshotChunkForPin ==
                    cutVerified, prefixHashVerified, fHealthLatched,
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.3 (finalize): FinalizeSnapshotFile verifies the per-file checksum
 \* against the manifest (rejecting corrupted files unless BugSkipFileChecksum).
@@ -1090,6 +1206,7 @@ FollowerFinalizeFile ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.4a: VerifyCut(manifest, opened) across file families (blockCutID = auxCutID)
 \* strictly BEFORE PrefixHash check, RecShardReset, and marker removal.
@@ -1115,6 +1232,7 @@ FollowerVerifyCut ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.4b: PrefixHash verification at install, strictly BEFORE RecShardReset
 \* and marker removal.
@@ -1140,6 +1258,7 @@ FollowerVerifyPrefixHash ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5a: Append RecShardReset to follower WAL (marker stays on disk).
 \* Fails when the follower's shared WAL is halted (~fSharedWALHalted).
@@ -1163,6 +1282,7 @@ FollowerAppendShardReset ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5b: Coordinator checkpoint reset (strictly after RecShardReset, while
 \* install marker still stays on disk).
@@ -1185,6 +1305,7 @@ FollowerResetCoordinator ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5c: Persist committed LSN (strictly after coordinator checkpoint reset,
 \* while install marker still stays on disk).
@@ -1207,6 +1328,7 @@ FollowerPersistCommit ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5d: RemoveInstallMarker strictly after RecShardReset, coordinator reset,
 \* and persist commit.
@@ -1229,6 +1351,7 @@ FollowerRemoveInstallMarker ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* RemoveInstallMarker unlinks install.inprogress and fails SyncDir
 \* (ErrInstallMarkerIndeterminate) after RecShardReset/commit_persisted.
@@ -1254,6 +1377,7 @@ FollowerRemoveInstallMarkerIndeterminate ==
                    fHealthLatched, fHealthLatchedAtInstallStart,
                    fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
                    readFastFailed, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5d + N12.4: Register WAL, advance follower appliedLag to snapLag,
 \* clear shard-local health latch ONLY here (never clearing shared-WAL halt
@@ -1280,6 +1404,7 @@ FollowerCompleteInstall ==
     /\ UNCHANGED pacingVars
     /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
                    fSharedWALHaltEver, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5e + N12.4: AbortSnapshotInstall on any verification/checksum failure or
 \* halted shared WAL during ResetFromSnapshot.  Keeps fNeedsCatchup = TRUE,
@@ -1304,6 +1429,7 @@ FollowerAbortInstall ==
     /\ UNCHANGED <<latestCut, installFaults, fFenced,
                    fWALRegistered, fHealthLatched, fSharedWALHalted,
                    fSharedWALHaltEver, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5f (fault): Follower crashes mid-install while durable fInstallMarker is
 \* on disk (at any point between WriteInstallMarker and RemoveInstallMarker) and
@@ -1330,6 +1456,7 @@ FollowerCrashAndRecover ==
     /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
     /\ UNCHANGED <<latestCut, fInstallMarker, fHealthLatched,
                    fSharedWALHalted, fSharedWALHaltEver, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5b (fault): Shard-local fatal engine error latches fHealthLatched,
 \* requiring a full snapshot install to clear (never cleared on abort or
@@ -1360,6 +1487,7 @@ FollowerLatchFatalHealth ==
                    blockCutID, auxCutID, prefixHashValid, cutVerified, prefixHashVerified,
                    fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
                    readFastFailed, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* N13.5c (fault): Shared WAL suffers a fatal I/O error on this follower node
 \* (e.g., from another shard sharing the WAL).  Gated by AllowSharedWALHalt so
@@ -1384,6 +1512,7 @@ FollowerSharedWALHalt ==
                    cutVerified, prefixHashVerified, fHealthLatched,
                    fHealthLatchedAtInstallStart, abortedInstall,
                    readFastFailed, readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* the start of a live replay pass.  without write pacing it closes the receiver when
 \* catchupWAL has nothing new, when a later pass finds at most Converged
@@ -1426,6 +1555,7 @@ PassStart ==
                    inflightLag, aborted, rejects, gap, liveReplaySteps, needCatchup, prewarmed>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 ReplayStep ==
     LET k == Min(ReplayBatch, appliedLag - targetLag)
@@ -1455,6 +1585,7 @@ ReplayStep ==
                    inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* final replay replays catchupWAL up to the close point.
 PostReplayStep ==
@@ -1471,6 +1602,7 @@ PostReplayStep ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 SendDone ==
     /\ fPhase = "post"
@@ -1483,10 +1615,12 @@ SendDone ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* the follower applies the replicator batch and acks it.  the follower is
 \* then InSync, and pacing ends (clause d).
 ExpandAck ==
+    /\ AcceptsReplBatch
     /\ fPhase = "acking"
     /\ fPhase' = "insync"
     /\ appliedLag' = sentLag
@@ -1508,6 +1642,7 @@ ExpandAck ==
                    fHealthLatchedAtInstallStart, fSharedWALHalted,
                    fSharedWALHaltEver, abortedInstall, readFastFailed,
                    readObservedWipe>>
+    /\ UNCHANGED followerVars
 
 \* the follower pauses, for example for a slow disk or a GC pause, while the
 \* client keeps writing.
@@ -1521,9 +1656,11 @@ Stall ==
                    gap>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 \* an InSync follower applies each batch, so the client keeps writing.
 SteadyApply ==
+    /\ AcceptsReplBatch
     /\ fPhase = "insync"
     /\ appliedLag' = 0
     /\ credit' = Refill
@@ -1533,6 +1670,7 @@ SteadyApply ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
+    /\ UNCHANGED followerVars
 
 -----------------------------------------------------------------------------
 
@@ -1542,9 +1680,12 @@ Next ==
     \/ Answer
     \/ StreamSeesOverflow
     \/ HandleDone
+    \/ LoseDoneReply
+    \/ DeltaFailure
     \/ ExpandSend
     \/ Start
     \/ SeeAbort
+    \/ DeltaChunk
     \/ CopyStep
     \/ PrewarmCopyStep
     \/ PrewarmFinish
@@ -1588,6 +1729,7 @@ Fairness ==
     /\ WF_vars(ExpandSend)
     /\ WF_vars(Start)
     /\ WF_vars(SeeAbort)
+    /\ WF_vars(DeltaChunk)
     /\ WF_vars(CopyStep)
     /\ WF_vars(PrewarmCopyStep)
     /\ WF_vars(PrewarmFinish)
@@ -1621,6 +1763,24 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* the follower reaches InSync while the client keeps writing.
 EventuallyInSync == <>InSync
 
+\* a failed session can return to idle with a verified prefix.
+\* only a successful Done reply lets the replica accept ordinary batches.
+FenceUntilDone ==
+    StreamDelta =>
+        /\ ((fPhase \in SessionPhases \/ fReceiver # "open") =>
+             (fFenced /\ ~AcceptsReplBatch))
+        /\ (fPhase \in {"expanding", "acking", "insync"} =>
+             (AcceptsReplBatch /\ ~fFenced /\ ~NeedsCatchup))
+        /\ (fReceiver \in {"stream", "partial"} => fStalled)
+
+\* the store clears its install latch at completion.  the follower keeps
+\* the fatal latch through live replay until SyncFromStore after Done.
+FatalRequiresSnapshot ==
+    StreamDelta =>
+        /\ (fFatalDiverged = (fReceiver \in DeltaFailures \cup {"snapshot", "fallback", "inline_failed"}))
+        /\ (fFatalDiverged => (fPhase # "delta" /\ fReceiver # "inline"))
+        /\ (fFatalDiverged => ~fStalled)
+
 \* the follower applies its records in order with no record left out.
 \* without this the follower has a replica that the primary log does not
 \* match.
@@ -1638,6 +1798,7 @@ ReplayInsideCatchupWAL ==
 \* not change a decision.
 LagsExact ==
     /\ fPhase = "copy" => snapLag < LagCap
+    /\ fPhase = "delta" => walLag <= snapLag /\ snapLag < appliedLag /\ appliedLag < LagCap
     /\ fPhase \in SessionPhases => walLag < LagCap /\ targetLag < LagCap
     /\ fPhase \in {"pre", "post", "doneSent", "expanding"} => appliedLag < LagCap
 

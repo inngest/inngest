@@ -693,19 +693,28 @@ func TestKVCatchupDeltaReplayExceedsOverlay(t *testing.T) {
 		deltaValueBytes             = 512 << 10 // 16 x 512 KiB = 8 MiB (4x overlay budget!)
 	)
 
-	var sawDeltaMode atomic.Bool
+	var sawDeltaStream atomic.Bool
 	n1 := newKVCatchupReplicaNode(t, shardID, "n1", "n1:9000", clk, coord, mt, 64<<20, false,
 		func(msgID uint8, _ []byte, next func() (uint8, []byte, error)) (uint8, []byte, error) {
 			respID, respPayload, err := next()
 			if err == nil && msgID == MsgCatchupStartReq && respID == MsgCatchupStartResp {
-				if resp, decErr := DecodeCatchupStartResp(respPayload); decErr == nil && resp.OK && resp.DeltaMode {
-					sawDeltaMode.Store(true)
+				if resp, decErr := DecodeCatchupStartResp(respPayload); decErr == nil && resp.OK && resp.DeltaMode && resp.DeltaStream {
+					sawDeltaStream.Store(true)
 				}
 			}
 			return respID, respPayload, err
 		},
 	)
 	n2 := newKVCatchupReplicaNode(t, shardID, "n2", "n2:9000", clk, coord, mt, followerOverlayBytes, true, nil)
+
+	// the test writes the base records directly to the follower WAL.
+	// normal replication can append LSN 1 first or fill the gap before catchup.
+	mt.SetDropHook(func(_, to string, id uint8, _ []byte, _ bool) error {
+		if to == n2.addr && id == MsgReplBatch {
+			return ErrPeerUnavailable
+		}
+		return nil
+	})
 
 	_, err := coord.Propose(ctx, Command{
 		Type: CmdInit,
@@ -762,9 +771,6 @@ func TestKVCatchupDeltaReplayExceedsOverlay(t *testing.T) {
 	require.Equal(t, uint64(0), n2.shard.CommittedLSN())
 	require.Greater(t, n2.shard.Table().OverlayBytes(), int64(0))
 
-	// Disconnect follower replication while primary writes 16 x 512 KiB = 8 MiB
-	// of delta records (4x the follower's 2 MiB overlay budget).
-	mt.Partition(n1.addr, n2.addr)
 	deltaKeys := make(map[string][]byte, deltaWriteCount)
 	for i := range deltaWriteCount {
 		name := fmt.Sprintf("delta-%02d", i)
@@ -772,15 +778,14 @@ func TestKVCatchupDeltaReplayExceedsOverlay(t *testing.T) {
 		deltaKeys[name] = val
 		recordKVSetOnPrimary(t, ctx, n1.shard, makeKVTestKey("delta", name), val)
 	}
-	mt.Heal(n1.addr, n2.addr)
-
 	// RunCatchup should choose DeltaMode and replay all 8 MiB cleanly with
 	// byte-bounded batches + overlay drains (including draining the pre-existing
 	// uncommitted base records!).
 	catchupFS := sim.NewSimFS(sim.NewRand(888))
 	err = n2.replica.RunCatchup(ctx, n1.addr, catchupFS)
 	require.NoError(t, err, "delta RunCatchup must succeed without ErrOverlayFull")
-	require.True(t, sawDeltaMode.Load(), "expected RunCatchup to use DeltaMode")
+	mt.SetDropHook(nil)
+	require.True(t, sawDeltaStream.Load())
 
 	primaryCommitted := n1.shard.CommittedLSN()
 	n2.shard.SetCommittedLSN(primaryCommitted)

@@ -691,7 +691,11 @@ var (
 		Add:  metrics.IncrStatestoreCatchupTransferBytesCounter,
 		Tag1: "kind",
 	}
-	evFences = &storemetrics.Event{
+	evDeltaChunks    = &storemetrics.Event{Add: metrics.IncrStatestoreCatchupDeltaChunks, Tag1: "source"}
+	evDeltaBytes     = &storemetrics.Event{Add: metrics.IncrStatestoreCatchupDeltaBytes, Tag1: "kind"}
+	evDeltaPinTime   = &storemetrics.Event{Add: metrics.IncrStatestoreCatchupDeltaPinTime}
+	evDeltaFallbacks = &storemetrics.Event{Add: metrics.IncrStatestoreCatchupDeltaFallbacks, Tag1: "reason"}
+	evFences         = &storemetrics.Event{
 		Add:  metrics.IncrStatestoreFencesCounter,
 		Tag1: "shard_kind",
 		Tag2: "reason",
@@ -1002,6 +1006,32 @@ func (m *nodeMetrics) recordCatchupStreamTX(n uint64) {
 		return
 	}
 	m.catchupStreamTXBytes.Add(n)
+}
+
+func (m *nodeMetrics) recordDeltaFallback(reason string) {
+	if m != nil {
+		m.events.Inc(evDeltaFallbacks, reason, "")
+	}
+}
+
+func (m *nodeMetrics) recordDeltaUnpin(scanned uint64, elapsed time.Duration) {
+	if m != nil {
+		m.events.Add(evDeltaBytes, int64(scanned), "wal_read", "")
+		m.events.Add(evDeltaPinTime, elapsed.Microseconds(), "", "")
+	}
+}
+
+func (m *nodeMetrics) recordDeltaChunk(fromWAL bool, payload uint64) {
+	if m == nil {
+		return
+	}
+	source := "tail"
+	if fromWAL {
+		source = "wal"
+	}
+	m.events.Inc(evDeltaChunks, source, "")
+	m.events.Add(evDeltaBytes, int64(payload), "payload", "")
+	m.recordCatchupStreamTX(payload)
 }
 
 func (m *nodeMetrics) recordCatchupStreamRX(n uint64) {

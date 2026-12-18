@@ -28,12 +28,14 @@ const (
 	MsgCatchupDoneReq        uint8 = 13
 	MsgCatchupDoneResp       uint8 = 14
 	// Wire IDs 15 and 16 are reserved.
-	MsgIdemTombstoneReq    uint8 = 17
-	MsgIdemTombstoneResp   uint8 = 18
-	MsgPrimaryShrinkReq    uint8 = 19
-	MsgPrimaryShrinkResp   uint8 = 20
-	MsgTransferPrimaryReq  uint8 = 21
-	MsgTransferPrimaryResp uint8 = 22
+	MsgIdemTombstoneReq      uint8 = 17
+	MsgIdemTombstoneResp     uint8 = 18
+	MsgPrimaryShrinkReq      uint8 = 19
+	MsgPrimaryShrinkResp     uint8 = 20
+	MsgTransferPrimaryReq    uint8 = 21
+	MsgTransferPrimaryResp   uint8 = 22
+	MsgCatchupDeltaChunkReq  uint8 = 23
+	MsgCatchupDeltaChunkResp uint8 = 24
 
 	// State Store Client RPCs (32..63).
 	MsgCreateRun          uint8 = 32
@@ -352,6 +354,9 @@ type CatchupStartReqMsg struct {
 	// prewarm pass (used after an unpaced prewarm round was not enough to
 	// shrink the delta below the live-buffer window).
 	PacePrewarm bool
+	// SupportsDeltaStream lets the primary send the delta in separate
+	// replies.  an older follower expects all records in the start reply.
+	SupportsDeltaStream bool
 }
 
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup
@@ -371,6 +376,33 @@ type CatchupStartRespMsg struct {
 	DeltaMode          bool
 	DeltaRecords       []wal.Record
 	SnapshotInstanceID uint64
+	// DeltaStream requires the follower to pull records through SnapLSN
+	// before it replays live records.
+	DeltaStream bool
+}
+
+// CatchupDeltaChunkReqMsg requests records starting at FromLSN.
+// PrevPrefixHash identifies the history through the preceding LSN.
+type CatchupDeltaChunkReqMsg struct {
+	ShardID        uint32
+	SessionID      uint64
+	FollowerID     string
+	Term           uint64
+	FromLSN        uint64
+	PrevPrefixHash uint64
+}
+
+// CatchupDeltaChunkRespMsg ends the delta at the SnapLSN in the start
+// reply.  NeedSnapshot tells the follower to retry with a full snapshot.
+type CatchupDeltaChunkRespMsg struct {
+	ShardID      uint32
+	SessionID    uint64
+	Term         uint64
+	OK           bool
+	Records      []wal.Record
+	EOF          bool
+	NeedSnapshot bool
+	ErrMsg       string
 }
 
 // CatchupLiveBatchMsg streams live mutations with LSN > SnapLSN from the

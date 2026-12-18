@@ -600,6 +600,10 @@ type Replica struct {
 	nextCatchupSessionID atomic.Uint64
 	nextCatchupStart     atomic.Uint64
 
+	// only the follower catchup task accesses this state.  a retry can
+	// distinguish a stalled WAL range from a new primary or prefix.
+	deltaStall deltaStall
+
 	primarySnap atomic.Pointer[replicaPrimarySnap]
 
 	// primaryContactTerm and primaryContactMono are the term and the monotonic
@@ -653,10 +657,11 @@ type Replica struct {
 	stopOnce   sync.Once
 	batchGate  sync.RWMutex
 
-	catchupMu              sync.Mutex
-	catchupSessions        map[uint64]*primaryCatchupSession
-	recentOverflowOrder    []uint64
-	recentOverflowSessions map[uint64]struct{}
+	catchupMu             sync.Mutex
+	catchupSessions       map[uint64]*primaryCatchupSession
+	finishingCatchups     map[string]*primaryCatchupSession
+	catchupFailureOrder   []uint64
+	recentCatchupFailures map[uint64]error
 
 	catchupRecvMu sync.Mutex
 	catchupRecv   *followerCatchupReceiver
@@ -5096,6 +5101,14 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		}
 		ack := r.HandleCatchupLiveBatch(req)
 		return MsgCatchupLiveAck, EncodeCatchupLiveAck(ack), nil
+
+	case MsgCatchupDeltaChunkReq:
+		req, err := DecodeCatchupDeltaChunkReq(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		resp := r.HandleCatchupDeltaChunk(ctx, req)
+		return MsgCatchupDeltaChunkResp, EncodeCatchupDeltaChunkResp(resp), nil
 
 	case MsgCatchupBlockChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)

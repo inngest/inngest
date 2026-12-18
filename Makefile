@@ -157,6 +157,8 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"IdemPipeline.cfg:IdemPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \
+		"CatchupSession_Stream.cfg:CatchupSession.tla:-lncheck final" \
+		"CatchupDelta.cfg:CatchupDelta.tla:-lncheck final" \
 		"CatchupSession_ReplayFasterThanWrites.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_Install.cfg:CatchupSession.tla:-lncheck final" \
@@ -322,7 +324,7 @@ statestore-tla-coverage: ## Verify shard spec assume-guarantee links and TLA+ mo
 .PHONY: statestore-tla-conform
 statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing|TestStuckFenceEscalationConform' ./pkg/experimental/statestore/cluster
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestReplicaRebalanceDeathTimerConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestShardEverystateConform|TestShardSpecSharing|TestStuckFenceEscalationConform|TestCatchupDeltaConform' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform|TestQueueColdCopiesDrainStepsConform|TestQueueColdTombstoneGCConform' ./pkg/experimental/statestore/queue/engine
 

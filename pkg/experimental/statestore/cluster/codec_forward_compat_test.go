@@ -64,6 +64,21 @@ func assertWireForwardCompat[T any](
 	}
 }
 
+func assertCatchupStartForwardCompat[T any](t *testing.T, name string, wire []byte, want T, decode func([]byte) (T, error)) {
+	t.Helper()
+	assertWireForwardCompat(t, name, wire, want, decode, false)
+	// an older peer ends the frame just before the length and flag.
+	// every other cut leaves a partial field.
+	for cut := range len(wire) {
+		if cut == len(wire)-5 {
+			continue
+		}
+		if _, err := decode(wire[:cut]); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("%s: truncated at %d/%d: got err=%v, want ErrInvalidMessage", name, cut, len(wire), err)
+		}
+	}
+}
+
 func TestWireCodecForwardCompatibility(t *testing.T) {
 	hdr := ClientHeader{ShardID: 11, Epoch: 5, TableVersion: 23}
 	var runID ulid.ULID
@@ -140,7 +155,7 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 			SkipLiveStream:    true,
 			PacePrewarm:       true,
 		}
-		assertWireForwardCompat(t, "CatchupStartReq", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartReq", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq)
 	})
 
 	t.Run("codec/CatchupStartReq_default", func(t *testing.T) {
@@ -150,7 +165,7 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 			FollowerID:   "n2",
 			FollowerAddr: "n2:9000",
 		}
-		assertWireForwardCompat(t, "CatchupStartReq_default", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartReq_default", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq)
 	})
 
 	t.Run("codec/CatchupStartReq_skip_only", func(t *testing.T) {
@@ -160,7 +175,7 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 			SkipLiveStream: true,
 			PacePrewarm:    false,
 		}
-		assertWireForwardCompat(t, "CatchupStartReq_skip_only", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartReq_skip_only", EncodeCatchupStartReq(in), in, DecodeCatchupStartReq)
 	})
 
 	t.Run("codec/CatchupStartResp", func(t *testing.T) {
@@ -178,12 +193,12 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 			AuxSegments:        []CatchupAuxInfo{{Filename: "aux-1", Size: 512, Checksum: 0x77, Kind: "idx", SegID: 1}},
 			SnapshotInstanceID: 0x123456789abcdef0,
 		}
-		assertWireForwardCompat(t, "CatchupStartResp", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartResp", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp)
 	})
 
 	t.Run("codec/CatchupStartResp_default", func(t *testing.T) {
 		in := CatchupStartRespMsg{ShardID: 7, OK: true, SessionID: 99}
-		assertWireForwardCompat(t, "CatchupStartResp_default", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartResp_default", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp)
 	})
 
 	t.Run("codec/CatchupStartResp_aux_only", func(t *testing.T) {
@@ -193,7 +208,25 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 			SessionID:   99,
 			AuxSegments: []CatchupAuxInfo{{Filename: "aux-1", Size: 512, Checksum: 0x77, Kind: "idx", SegID: 1}},
 		}
-		assertWireForwardCompat(t, "CatchupStartResp_aux_only", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp, true)
+		assertCatchupStartForwardCompat(t, "CatchupStartResp_aux_only", EncodeCatchupStartResp(in), in, DecodeCatchupStartResp)
+	})
+
+	t.Run("codec/CatchupDeltaChunkReq", func(t *testing.T) {
+		in := CatchupDeltaChunkReqMsg{ShardID: 7, SessionID: 99, FollowerID: "n2", Term: 3, FromLSN: 42, PrevPrefixHash: 123}
+		assertWireForwardCompat(t, "CatchupDeltaChunkReq", EncodeCatchupDeltaChunkReq(in), in, DecodeCatchupDeltaChunkReq, true)
+	})
+
+	t.Run("codec/CatchupDeltaChunkResp", func(t *testing.T) {
+		in := CatchupDeltaChunkRespMsg{
+			ShardID: 7, SessionID: 99, Term: 3, OK: true, EOF: true,
+			Records: []wal.Record{
+				{Type: wal.RecKVOp, ShardID: 7, Term: 3, LSN: 42, PrefixHash: 456, Payload: []byte("rec")},
+				{Type: wal.RecTermBarrier, ShardID: 7, Term: 3, LSN: 43, PrefixHash: 789},
+			},
+		}
+		assertWireForwardCompat(t, "CatchupDeltaChunkResp", EncodeCatchupDeltaChunkResp(in), in, DecodeCatchupDeltaChunkResp, true)
+		in = CatchupDeltaChunkRespMsg{ShardID: 7, SessionID: 99, Term: 3, NeedSnapshot: true, ErrMsg: "history unavailable"}
+		assertWireForwardCompat(t, "CatchupDeltaChunkResp_error", EncodeCatchupDeltaChunkResp(in), in, DecodeCatchupDeltaChunkResp, true)
 	})
 
 	t.Run("codec/CatchupDoneReq", func(t *testing.T) {

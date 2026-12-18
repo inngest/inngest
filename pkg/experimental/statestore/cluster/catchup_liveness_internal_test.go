@@ -44,16 +44,17 @@ const (
 	// move the sim clock.
 	livenessLeaseTTL = 30 * time.Second
 	// livenessLargeRecord is the default event size of one large write.  a
-	// gap above maxCatchupDeltaBytes then needs few records.
+	// gap above maxCatchupInlineDeltaBytes then needs few records.
 	livenessLargeRecord = 256 << 10
 )
 
 type livenessNode struct {
-	id       string
-	addr     string
-	eng      *engine.Engine
-	walCoord *wal.NodeWALCoordinator
-	replica  *Replica
+	id            string
+	addr          string
+	eng           *engine.Engine
+	walCoord      *wal.NodeWALCoordinator
+	walFS, coldFS *sim.SimFS
+	replica       *Replica
 }
 
 func (n *livenessNode) close() {
@@ -72,7 +73,13 @@ func newLivenessNode(
 	onPeerNeedCatchup func(peerID string, ack ReplAckMsg),
 ) *livenessNode {
 	t.Helper()
-	w, err := wal.Open(sim.NewSimFS(sim.NewRand(seed)),
+	return openLivenessNode(t, nodeID, sim.NewSimFS(sim.NewRand(seed)), sim.NewSimFS(sim.NewRand(seed+100)), clk, coord, mt, onPeerNeedCatchup)
+}
+
+func openLivenessNode(t *testing.T, nodeID string, walFS, coldFS *sim.SimFS, clk *sim.SimClock,
+	coord Coordinator, mt *MemTransport, onPeerNeedCatchup func(string, ReplAckMsg)) *livenessNode {
+	t.Helper()
+	w, err := wal.Open(walFS,
 		wal.WithClock(clk),
 		wal.WithPerShardLSN(true),
 		wal.WithSegmentBytes(8<<20),
@@ -88,7 +95,7 @@ func newLivenessNode(
 		engine.WithArenaBytes(64<<20),
 		engine.WithMaxOverflowBytes(64<<20),
 		engine.WithMaxRuns(1<<14),
-		engine.WithColdStore(sim.NewSimFS(sim.NewRand(seed+100)), cold.WithSyncIO(true)),
+		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
 		engine.WithCommitTracking(true),
@@ -128,7 +135,8 @@ func newLivenessNode(
 		addr:     addr,
 		eng:      eng,
 		walCoord: walCoord,
-		replica:  rep,
+		walFS:    walFS, coldFS: coldFS,
+		replica: rep,
 	}
 }
 
@@ -137,6 +145,7 @@ type livenessStart struct {
 	deltaAttempt bool
 	ok           bool
 	deltaMode    bool
+	deltaStream  bool
 	deltaBytes   int
 }
 
@@ -335,6 +344,7 @@ func (cl *livenessCluster) primaryHandler(ctx context.Context, msgID uint8, payl
 					deltaAttempt: !req.NeedsFullSnapshot && req.LocalLSN > 0 && req.LocalPrefixHash != 0,
 					ok:           sr.OK,
 					deltaMode:    sr.DeltaMode,
+					deltaStream:  sr.DeltaStream,
 					deltaBytes:   deltaBytes,
 				})
 				cl.mu.Unlock()
@@ -799,14 +809,27 @@ type staleCatchupResult struct {
 	gapBytes  int
 }
 
-// runStaleCatchup makes the follower stale by more than maxCatchupDeltaBytes
+// runStaleCatchup makes the follower stale by more than maxCatchupInlineDeltaBytes
 // and then runs catchup sessions until the follower is in InSync or
 // maxSessions sessions ran.  during each replay the primary writes one large
 // record and its delete for each applyPerWrite records that the follower
 // applies.
-func runStaleCatchup(t *testing.T, largeSize int, applyPerWrite int64, backlog int, maxSessions int) staleCatchupResult {
+func runStaleCatchup(t *testing.T, largeSize int, applyPerWrite int64, backlog int, maxSessions int, legacy bool) staleCatchupResult {
 	t.Helper()
 	cl := newLivenessCluster(t, true)
+	if legacy {
+		cl.mt.Register(cl.primary.addr, func(ctx context.Context, id uint8, data []byte) (uint8, []byte, error) {
+			if id == MsgCatchupStartReq {
+				req, err := DecodeCatchupStartReq(data)
+				if err != nil {
+					return 0, nil, err
+				}
+				req.SupportsDeltaStream = false
+				data = EncodeCatchupStartReq(req)
+			}
+			return cl.primaryHandler(ctx, id, data)
+		})
+	}
 	cl.w.largeSize = largeSize
 	seedColdRuns(t, cl, 4)
 	if err := cl.catchup(true); err != nil {
@@ -820,7 +843,7 @@ func runStaleCatchup(t *testing.T, largeSize int, applyPerWrite int64, backlog i
 	// the primary writes more than the delta cap.
 	cl.shrinkFollower()
 	cl.mt.Partition(cl.primary.addr, cl.follower.addr)
-	for i := range maxCatchupDeltaBytes/largeSize + 16 {
+	for i := range maxCatchupInlineDeltaBytes/largeSize + 16 {
 		cl.w.write(true)
 		if err := cl.w.firstErr(); err != nil {
 			t.Fatalf("gap write %d: %v", i, err)
@@ -855,8 +878,8 @@ func runStaleCatchup(t *testing.T, largeSize int, applyPerWrite int64, backlog i
 	t.Logf("gap %d bytes, starts %+v, writes %d, applied %d, primary lsn %d, tail %+v",
 		res.gapBytes, res.starts, cl.w.writes.Load(), cl.w.applied.Load(), pLSN, cl.primary.replica.Tail().Stats())
 	for i, s := range res.starts {
-		if s.deltaBytes > maxCatchupDeltaBytes {
-			t.Fatalf("catchup start %d sent a delta of %d bytes, above maxCatchupDeltaBytes %d", i, s.deltaBytes, maxCatchupDeltaBytes)
+		if s.deltaBytes > maxCatchupInlineDeltaBytes {
+			t.Fatalf("catchup start %d sent a delta of %d bytes, above maxCatchupInlineDeltaBytes %d", i, s.deltaBytes, maxCatchupInlineDeltaBytes)
 		}
 	}
 	if v := cl.w.firstViolation(); v != "" {
@@ -868,18 +891,22 @@ func runStaleCatchup(t *testing.T, largeSize int, applyPerWrite int64, backlog i
 	return res
 }
 
-// TestCatchupLivenessGapAboveDeltaCapConverges starts a follower whose WAL
-// prefix matches the primary but is more than maxCatchupDeltaBytes behind, so
-// the delta attempt falls back to a full snapshot.  during that snapshot the
-// primary writes large records while the follower replays.  when the follower
-// closes the live stream before it replays, those writes go only to the Tail,
-// the gap after CatchupDone is again above the delta cap, and each retry is a
-// new full snapshot.  the follower must reach InSync with one full snapshot.
+func TestCatchupLivenessStreamAboveInlineCap(t *testing.T) {
+	res := runStaleCatchup(t, livenessLargeRecord, 4, 4*(maxCatchupInlineDeltaBytes/livenessLargeRecord+16), 1, false)
+	if res.gapBytes <= maxCatchupInlineDeltaBytes || !res.converged || len(res.starts) != 1 ||
+		!res.starts[0].deltaStream || !res.starts[0].deltaMode || res.starts[0].deltaBytes != 0 {
+		t.Fatalf("expected one streamed delta with no inline records, got %+v", res)
+	}
+}
+
+// TestCatchupLivenessGapAboveDeltaCapConverges checks a peer without
+// streaming support.  closing the live stream too early forces a second
+// full snapshot after the tail drops the writes made during replay.
 func TestCatchupLivenessGapAboveDeltaCapConverges(t *testing.T) {
 	const maxFullSnapshots = 1
-	res := runStaleCatchup(t, livenessLargeRecord, 4, 4*(maxCatchupDeltaBytes/livenessLargeRecord+16), maxFullSnapshots+1)
-	if res.gapBytes <= maxCatchupDeltaBytes {
-		t.Fatalf("gap of %d bytes is not above maxCatchupDeltaBytes %d", res.gapBytes, maxCatchupDeltaBytes)
+	res := runStaleCatchup(t, livenessLargeRecord, 4, 4*(maxCatchupInlineDeltaBytes/livenessLargeRecord+16), maxFullSnapshots+1, true)
+	if res.gapBytes <= maxCatchupInlineDeltaBytes {
+		t.Fatalf("gap of %d bytes is not above maxCatchupInlineDeltaBytes %d", res.gapBytes, maxCatchupInlineDeltaBytes)
 	}
 	if len(res.starts) == 0 || !res.starts[0].deltaAttempt || !res.starts[0].ok || res.starts[0].deltaMode {
 		t.Fatalf("first catchup start %+v, want a delta attempt that the primary answers with a full snapshot", res.starts)
@@ -912,7 +939,7 @@ func TestCatchupLivenessReplayPaceAboveHalf(t *testing.T) {
 		maxSessions      = 4
 		maxFullSnapshots = 1
 	)
-	res := runStaleCatchup(t, 1<<20, 3, 10*livenessTailRecords, maxSessions)
+	res := runStaleCatchup(t, 1<<20, 3, 10*livenessTailRecords, maxSessions, true)
 	full := 0
 	for _, s := range res.starts {
 		if s.ok && !s.deltaMode {

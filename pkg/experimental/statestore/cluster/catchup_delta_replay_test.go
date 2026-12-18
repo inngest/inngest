@@ -35,7 +35,7 @@ func newDeltaReplayPrimary(t *testing.T, segments int) (*Replica, *sim.SimFS, *s
 	}
 	r, err := NewReplica(ReplicaConfig{
 		ShardID: shardID, Kind: ShardKindKV, NodeID: "n3", BootID: "boot-n3", SelfAddr: "n3",
-		Clock: clk, Transport: NewMemTransport(clk), Store: store, WALCoord: coord,
+		Clock: clk, Transport: NewMemTransport(clk), Store: store, WALCoord: coord, metrics: &nodeMetrics{},
 		ResolveAddr: func(id string) string { return id },
 	})
 	require.NoError(t, err)
