@@ -189,7 +189,6 @@ beforeEach(() => {
           clerkMembershipId: 'om_admin123',
           email: 'admin@example.com',
           role: otherAdminRole,
-          roleAfterDemotion: 'r1',
         },
         {
           ...member,
@@ -471,7 +470,6 @@ it('shows Clerk admins without reusing a previous membership for role changes', 
     role: 'org:admin',
     email: 'me@example.com',
     clerkUserId: 'user',
-    roleAfterDemotion: 'r1',
   };
   const { roster } = memberRoster([membership], [old], []);
   expect(roster[0]).toMatchObject({ role: 'org:admin', local: undefined });
@@ -606,7 +604,7 @@ it.each([204, 503])(
   },
 );
 
-it('lets another admin choose Member instead of the previous custom role', async () => {
+it('demotes another admin to Member through the backend', async () => {
   fireEvent.click(
     await screen.findByRole('button', { name: /Role for admin@example.com/ }),
   );
@@ -618,12 +616,7 @@ it('lets another admin choose Member instead of the previous custom role', async
   expect(screen.getByText(/will have the Member role/)).toBeTruthy();
   otherAdminRole = 'org:member';
   fireEvent.click(confirm);
-  await waitFor(() =>
-    expect(clerk.updateMember).toHaveBeenCalledWith({
-      userId: 'admin123',
-      role: 'org:member',
-    }),
-  );
+  expect(clerk.updateMember).not.toHaveBeenCalled();
   const locked = await screen.findByLabelText('Why is my role locked?');
   fireEvent.focus(locked);
   expect((await screen.findByRole('tooltip')).textContent).toContain(
@@ -635,7 +628,7 @@ it('lets another admin choose Member instead of the previous custom role', async
     }).disabled,
   ).toBe(true);
   expect(request).toHaveBeenCalledWith(
-    '/dashboard/roles/members/admin/demotion',
+    '/dashboard/roles/members/admin/demote',
     expect.objectContaining({
       method: 'PUT',
       body: JSON.stringify({
@@ -660,79 +653,100 @@ async function stepDown() {
   return screen.findByRole('button', { name: 'Give up admin access' });
 }
 
-it('blocks self-demotion when the other admin has left Clerk', async () => {
-  const confirm = await stepDown();
-  clerk.getMemberships.mockResolvedValueOnce({
-    data: [{ role: 'org:admin', publicUserData: { userId: 'user' } }],
-  });
-  fireEvent.click(confirm);
-  expect(await screen.findByText(/Make another member an admin/)).toBeTruthy();
-  expect(clerk.updateMember).not.toHaveBeenCalled();
-});
-
-it('confirms giving up access and retries just the demotion sync before leaving the admin page', async () => {
+it('steps down to a custom role in one request and refreshes the session', async () => {
   const replace = vi.fn();
   vi.stubGlobal('location', { ...window.location, replace });
   const confirm = await stepDown();
-  clerk.updateMember.mockImplementationOnce(async () => {
-    identity.orgRole = 'org:member';
-  });
   expect(screen.getByText(/You’ll have the Read only role/)).toBeTruthy();
+  request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  fireEvent.click(confirm);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
+  expect(getToken).toHaveBeenCalledWith({ skipCache: true });
   expect(clerk.updateMember).not.toHaveBeenCalled();
-  request
-    .mockResolvedValueOnce(new Response(null, { status: 204 }))
-    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  expect(
+    request.mock.calls.filter(([, init]) => init?.method === 'PUT'),
+  ).toEqual([
+    [
+      '/dashboard/roles/members/self/demote',
+      expect.objectContaining({
+        body: JSON.stringify({ role: 'r1', clerkMembershipId: 'om_user' }),
+      }),
+    ],
+  ]);
+  expect(request.mock.calls.some(([path]) => path.includes('/sync'))).toBe(
+    false,
+  );
+});
+
+it('retries only the status check if Clerk may have demoted the caller', async () => {
+  const replace = vi.fn();
+  vi.stubGlobal('location', { ...window.location, replace });
+  const confirm = await stepDown();
+  request.mockResolvedValueOnce(new Response(null, { status: 504 }));
   fireEvent.click(confirm);
   const retry = await screen.findByRole('button', { name: 'Retry sync' });
   expect(replace).not.toHaveBeenCalled();
   expect(screen.queryByText('pending@example.com')).toBeNull();
-  expect(clerk.updateMember).toHaveBeenCalledWith({
-    userId: 'user',
-    role: 'org:member',
-  });
+  request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  fireEvent.click(retry);
+  await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
   expect(request).toHaveBeenCalledWith(
     '/dashboard/roles/members/me/sync-demotion',
     expect.objectContaining({ method: 'POST' }),
   );
-  fireEvent.click(retry);
-  await waitFor(() => expect(replace).toHaveBeenCalledWith('/'));
-  expect(clerk.updateMember).toHaveBeenCalledOnce();
-  expect(getToken).toHaveBeenCalledWith({ skipCache: true });
-  const path = '/dashboard/roles/members/self/demotion';
-  expect(request).toHaveBeenCalledWith(
-    path,
-    expect.objectContaining({
-      method: 'PUT',
-      body: JSON.stringify({
-        role: 'r1',
-        clerkMembershipId: 'om_user',
-      }),
-    }),
-  );
-  expect(request.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+  expect(clerk.updateMember).not.toHaveBeenCalled();
   expect(
-    request.mock.calls.filter(([url]) => url === '/dashboard/roles/'),
+    request.mock.calls.filter(([url]) => url.endsWith('/demote')),
   ).toHaveLength(1);
 });
 
-it('saves the role even when it matches the last known assignment', async () => {
+it('returns to the member list when a retry confirms the caller is still an admin', async () => {
+  const confirm = await stepDown();
+  request.mockRejectedValueOnce(new Error('connection lost'));
+  fireEvent.click(confirm);
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  request.mockResolvedValueOnce(new Response(null, { status: 409 }));
+  fireEvent.click(retry);
+  expect(await screen.findByText(/Admin access is unchanged/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to members' }));
+  expect(
+    await screen.findByRole('button', { name: /Role for me@example.com/ }),
+  ).toBeTruthy();
+  expect(screen.queryByText('Retry sync')).toBeNull();
+  expect(
+    request.mock.calls.filter(([url]) => url.endsWith('/demote')),
+  ).toHaveLength(1);
+});
+
+it('stops retrying when Clerk confirms another admin kept their role', async () => {
   await chooseReadOnly(/Role for admin@example.com/);
   const confirm = await screen.findByRole('button', {
     name: 'Remove admin access',
   });
-  clerk.updateMember.mockRejectedValueOnce(new Error('Rejected'));
+  request.mockResolvedValueOnce(new Response(null, { status: 504 }));
   fireEvent.click(confirm);
-  expect(await screen.findByText(/The selected role is saved/)).toBeTruthy();
-  expect(request).toHaveBeenCalledWith(
-    '/dashboard/roles/members/admin/demotion',
-    expect.objectContaining({
-      method: 'PUT',
-      body: JSON.stringify({
-        role: 'r1',
-        clerkMembershipId: 'om_admin123',
-      }),
-    }),
+  const retry = await screen.findByRole('button', { name: 'Retry sync' });
+  request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  fireEvent.click(retry);
+  expect(await screen.findByText(/Admin access is unchanged/)).toBeTruthy();
+  expect(screen.queryByText('Retry sync')).toBeNull();
+  expect(
+    request.mock.calls.filter(([url]) => url.endsWith('/demote')),
+  ).toHaveLength(1);
+});
+
+it('shows a rejected demotion without suggesting the role is saved', async () => {
+  await chooseReadOnly(/Role for admin@example.com/);
+  const confirm = await screen.findByRole('button', {
+    name: 'Remove admin access',
+  });
+  request.mockResolvedValueOnce(
+    new Response('Clerk rejected the role change.', { status: 502 }),
   );
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/Clerk rejected/)).toBeTruthy();
+  expect(screen.queryByText('Retry sync')).toBeNull();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
   expect(request.mock.calls.some(([path]) => path === syncPath)).toBe(false);
 });
 
@@ -835,9 +849,7 @@ it('updates grants but prevents deleting an assigned role', async () => {
       .checked,
   ).toBe(true);
   expect(screen.queryByRole('button', { name: 'Delete role' })).toBeNull();
-  expect(
-    screen.getByText(/admin@example.com will return to this role/),
-  ).toBeTruthy();
+  expect(screen.queryByText('Clear reserved role')).toBeNull();
   expect(
     screen.getByText(/Saving changes affects reader@example.com/),
   ).toBeTruthy();
@@ -857,28 +869,6 @@ it('updates grants but prevents deleting an assigned role', async () => {
   );
 });
 
-it('clears the reserved role without demoting the admin', async () => {
-  await openTab(/Roles 3/);
-  fireEvent.click(screen.getByRole('button', { name: 'Edit Read only role' }));
-  fireEvent.click(
-    await screen.findByRole('button', { name: 'Clear reserved role' }),
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm clear' }));
-  await waitFor(() =>
-    expect(request).toHaveBeenCalledWith(
-      '/dashboard/roles/members/admin/demotion',
-      expect.objectContaining({
-        method: 'DELETE',
-        body: JSON.stringify({
-          role: 'r1',
-          clerkMembershipId: 'om_admin123',
-        }),
-      }),
-    ),
-  );
-  expect(clerk.updateMember).not.toHaveBeenCalled();
-});
-
 it('keeps older grants on rename and asks before expanding them', async () => {
   const save = vi.fn();
   const old = ['runs:read:get'];
@@ -896,7 +886,6 @@ it('keeps older grants on rename and asks before expanding them', async () => {
           { resource: 'insights', read: ['insights:read:query'], write: [] },
         ]}
         assigned={[]}
-        restoredFor={[]}
         close={vi.fn()}
         save={save}
       />

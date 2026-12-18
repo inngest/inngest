@@ -63,6 +63,22 @@ export function RoleSettings() {
     pending.userId === userId &&
     (pending.leaving || pending.orgId === orgId)
   ) {
+    if (retry.error && !(retry.error instanceof MembershipSyncError)) {
+      return (
+        <Alert severity="error">
+          {retry.error.message}{' '}
+          <button
+            className="underline"
+            onClick={() => {
+              retry.reset();
+              setPending(undefined);
+            }}
+          >
+            Back to members
+          </button>
+        </Alert>
+      );
+    }
     return (
       <Alert severity="error">
         {pending.message}{' '}
@@ -187,7 +203,7 @@ function DirectoryEditor({
         orgId,
         leaving: sync.action === 'leave',
         message: error.message,
-        retry: () => actions.apply({ sync }),
+        retry: () => actions.apply({ sync, retry: true }),
       });
     },
     onSuccess: () => setPanel(undefined),
@@ -244,7 +260,7 @@ function DirectoryEditor({
       {retry && (
         <button
           className="underline"
-          onClick={() => change.mutate({ sync: retry })}
+          onClick={() => change.mutate({ sync: retry, retry: true })}
         >
           Retry sync
         </button>
@@ -498,9 +514,7 @@ function DirectoryEditor({
           (m) =>
             m.clerkMembershipId === confirmation.member.clerkMembershipId &&
             m.role === confirmation.member.role &&
-            m.clerkUserId === confirmation.member.clerkUserId &&
-            m.local?.roleAfterDemotion ===
-              confirmation.member.local?.roleAfterDemotion,
+            m.clerkUserId === confirmation.member.clerkUserId,
         ) && (
           <MemberConfirmation
             change={confirmation}
@@ -544,17 +558,6 @@ function DirectoryEditor({
               busy={busy}
               assigned={[...members, ...invitations].filter(
                 (m) => panel.id && m.role === panel.id,
-              )}
-              restoredFor={members.flatMap((m) =>
-                panel.id && m.local?.roleAfterDemotion === panel.id
-                  ? [
-                      {
-                        id: m.local.id,
-                        clerkMembershipId: m.clerkMembershipId,
-                        email: m.email,
-                      },
-                    ]
-                  : [],
               )}
               close={() => edit()}
               save={change.mutate}
