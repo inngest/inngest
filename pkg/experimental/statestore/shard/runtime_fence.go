@@ -124,7 +124,11 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 func (r *Runtime) SetFenced(fenced bool) {
 	if fenced {
 		r.unfenceMu.Lock()
-		r.fenced.Store(true)
+		// a reclaim pass compares stageGen to see a fence that started during
+		// the pass.  without the change it publishes a floor for the old state.
+		if !r.fenced.Swap(true) {
+			r.stageGen.Add(1)
+		}
 		if !r.fenceChClosed {
 			close(r.fenceCh)
 			r.fenceChClosed = true

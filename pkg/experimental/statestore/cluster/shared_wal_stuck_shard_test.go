@@ -313,9 +313,16 @@ type stuckWALNode struct {
 	// quiet stops the heartbeats that churn sends to the stuck shard, as a
 	// follower that is cut off from its primary sees.
 	quiet bool
+	// memIdem keeps idem shards in memory and SnapFS with no Pebble, as on a
+	// sim node.
+	memIdem bool
 }
 
 func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
+	return newStuckWALNodeWith(t, seed, false)
+}
+
+func newStuckWALNodeWith(t *testing.T, seed uint64, memIdem bool) *stuckWALNode {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC))
@@ -376,6 +383,7 @@ func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
 		kvVals:     make(map[uint32]map[kvstore.Key][]byte),
 		kvNext:     make(map[uint32]int),
 		queueItems: make(map[uint32]map[stqueue.ItemKey][]byte),
+		memIdem:    memIdem,
 	}
 	n.open(0)
 	t.Cleanup(func() {
@@ -390,6 +398,10 @@ func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
 // open as primary.
 func (n *stuckWALNode) open(skip uint32) {
 	n.t.Helper()
+	idemFS := n.disks.pebbleFS(n.disks.idPebble)
+	if n.memIdem {
+		idemFS = nil
+	}
 	node, err := NewNode(NodeConfig{
 		NodeID:             "n1",
 		Addr:               "n1",
@@ -404,7 +416,7 @@ func (n *stuckWALNode) open(skip uint32) {
 		StuckFenceEscalateBytes: stuckNodeKeepReplay + 2*stuckNodeSegBytes,
 		DisableLZ4WAL:           true,
 		ShardFSFactory:          n.disks.shardFiles,
-		IdemPebbleFS:            n.disks.pebbleFS(n.disks.idPebble),
+		IdemPebbleFS:            idemFS,
 		KVPebbleFS:              n.disks.pebbleFS(n.disks.kvPebble),
 		QueuePebbleFS:           n.disks.pebbleFS(n.disks.qPebble),
 		Clock:                   n.clk,
@@ -504,6 +516,36 @@ func (n *stuckWALNode) wal() *wal.WAL { return n.node.WALCoordinator().WAL() }
 func (n *stuckWALNode) heartbeat(sid uint32) {
 	n.t.Helper()
 	n.mounted(sid).replica.notePrimaryContact(stuckNodeTerm)
+}
+
+// appendUncommittedRecord copies the last data record of shard sid in w to the
+// next LSN of store and passes the current commit point as the leader commit.
+// this is a follower whose primary sent a record and stopped before the
+// commit arrived.  the record is durable and not applied, so the WAL floor of
+// the shard must stop at it.  it returns the LSN of the record.
+func appendUncommittedRecord(t *testing.T, w *wal.WAL, store followerStore, sid uint32) uint64 {
+	t.Helper()
+	term, durable, _, prefixHash := store.WALState()
+	committed := store.CommittedLSN()
+	var rec wal.Record
+	require.NoError(t, w.ReplayShardRange(sid, 0, durable, func(r wal.Record) error {
+		switch r.Type {
+		case wal.RecTermBarrier, wal.RecShardReset, wal.RecShardTruncate, wal.RecCheckpoint:
+			return nil
+		}
+		rec = r
+		rec.Payload = bytes.Clone(r.Payload)
+		return nil
+	}))
+	require.NotZero(t, rec.LSN, "shard %d has no data record in the WAL", sid)
+	rec.Term = term
+	rec.LSN = durable + 1
+	rec.PrefixHash = wal.NextPrefixHash(prefixHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+	require.NoError(t, store.ApplyReplicatedWithCommit([]wal.Record{rec}, committed))
+	_, durable, _, _ = store.WALState()
+	require.Equal(t, rec.LSN, durable, "shard %d did not append the record", sid)
+	require.Equal(t, committed, store.CommittedLSN(), "shard %d committed the record", sid)
+	return rec.LSN
 }
 
 func (n *stuckWALNode) writeRun(sid uint32) error {
@@ -707,11 +749,13 @@ func (n *stuckWALNode) churn(stuck uint32, rounds int, bound int64) {
 		}
 		n.applyKV(stuck)
 		// RunMaintInterval is -1 in newStuckWALNode to keep SimClock
-		// deterministic, so run FlushForWALBudget for unfenced healthy run
-		// shards here (matching record/engine's background maintenance tick).
+		// deterministic, so run FlushForWALBudget here as the background
+		// maintenance tick does.  the tick skips a fenced shard, and the node
+		// kicks the flush for it when the WAL is over its budget.
 		for _, sid := range n.runs {
 			eng := n.node.Engine(sid)
-			if !eng.IsFenced() && !eng.NeedsCatchup() {
+			kick := !eng.IsFenced() || shouldKickRunWALBudget(n.mounted(sid), w.Stats())
+			if kick && !eng.NeedsCatchup() {
 				if _, err := eng.FlushForWALBudget(); err != nil {
 					n.t.Fatalf("round %d run shard %d FlushForWALBudget: %v", r, sid, err)
 				}
@@ -998,12 +1042,13 @@ func TestNodeSharedWALStuckShardBoundedGrowth(t *testing.T) {
 }
 
 // TestNodeSharedWALFencedShardBoundedGrowth checks a fenced follower outside
-// InSync of each shard kind.  it keeps unflushed records in the oldest WAL
-// segment.  when its pinned WAL bytes pass the byte trigger, it must write
-// install.inprogress, need catchup and release the segments, so the node WAL
-// stays in its bound.  the receiver_latch case also sets the follower receiver
-// latch, as every failed catchup does after the fence.  then it reopens after
-// a crash with NeedsCatchup and recovers with a snapshot install.
+// InSync of each shard kind.  its primary sent one more record and went silent
+// before the commit, so the follower WAL floor stops at that record.  when its
+// pinned WAL bytes pass the byte trigger, it must write install.inprogress,
+// need catchup and release the segments, so the node WAL stays in its bound.
+// the receiver_latch case also sets the follower receiver latch, as every
+// failed catchup does after the fence.  then it reopens after a crash with
+// NeedsCatchup and recovers with a snapshot install.
 func TestNodeSharedWALFencedShardBoundedGrowth(t *testing.T) {
 	for _, kind := range stuckNodeKinds() {
 		for _, receiverLatch := range []bool{false, true} {
@@ -1028,20 +1073,30 @@ func testFencedShardBoundedGrowth(t *testing.T, kind stuckNodeKind, receiverLatc
 	require.NoError(t, n.writeRound(0, false))
 	n.applyKV(0)
 
-	// stuck becomes a follower of n2 outside InSync.  the fence stops
-	// its WAL checkpoint, as a catchup that keeps failing does.
+	// stuck becomes a follower of n2 outside InSync and is fenced, as a
+	// catchup that keeps failing leaves it.  it has a durable record above
+	// its commit point.
 	require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
-	_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+	store := n.mounted(stuck).mountedStore()
+	_, _, _, err := store.Fence()
 	require.NoError(t, err)
-	require.True(t, n.mounted(stuck).mountedStore().IsFenced())
+	require.True(t, store.IsFenced())
 	require.False(t, n.mounted(stuck).snap.NeedsCatchup())
+	pending := appendUncommittedRecord(t, n.wal(), store, stuck)
+	require.Equal(t, store.CommittedLSN()+1, pending)
 	if receiverLatch {
 		n.mounted(stuck).replica.Follower().SetNeedsCatchup(true)
 		require.True(t, n.mounted(stuck).replica.NeedsCatchup())
 	}
 
+	// the fenced follower checkpoints its applied records, and its WAL floor
+	// stops at the record that is not committed.
 	n.maxDisk = 0
-	n.churn(stuck, rounds, bound)
+	n.churn(stuck, 1, bound)
+	floor, registered := n.node.WALCoordinator().EffectiveSafeLSN(stuck)
+	require.True(t, registered)
+	require.Equal(t, pending, floor, "fenced follower %d must move its WAL floor to the record above its commit point", stuck)
+	n.churn(stuck, rounds-1, bound)
 	require.LessOrEqual(t, n.maxDisk, bound, "node WAL grew past the bound while %s shard %d is fenced", kind.name, stuck)
 	require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "fenced follower %d must escalate to NeedsCatchup", stuck)
 	require.True(t, n.mounted(stuck).replica.NeedsCatchup(), "follower replica %d must report NeedsCatchup", stuck)
@@ -1223,7 +1278,7 @@ func TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault(t *testing.T) {
 }
 
 func TestNodeStuckFenceRechecksByteTrigger(t *testing.T) {
-	for _, event := range []string{"install", "unregistered", "checkpoint", "refenced", "expanding", "new_term", "checkpoint_after_cancel", "still_pinned"} {
+	for _, event := range []string{"install", "unregistered", "checkpoint", "refenced", "expanding", "new_term", "checkpoint_after_cancel", "still_pinned", "creeps"} {
 		t.Run(event, func(t *testing.T) {
 			n := newStuckWALNode(t, 5959)
 			sid := n.runs[0]
@@ -1245,6 +1300,8 @@ func TestNodeStuckFenceRechecksByteTrigger(t *testing.T) {
 			ms.catchupCancel = cancel
 			ms.catchupMu.Unlock()
 			coord := n.node.WALCoordinator()
+			// a floor above the last record of the shard ends its pin.
+			_, durable, _, _ := ms.mountedStore().WALState()
 			switch event {
 			case "install":
 				// before the marker write, the old floor still pins the WAL
@@ -1266,7 +1323,11 @@ func TestNodeStuckFenceRechecksByteTrigger(t *testing.T) {
 			case "unregistered":
 				coord.UnregisterShard(sid)
 			case "checkpoint":
+				coord.ResetShardCheckpoint(sid, durable+1)
+			case "creeps":
+				// the floor moves, and the shard still pins more than the cap.
 				coord.ResetShardCheckpoint(sid, st.safeLSN+1)
+				require.True(t, n.node.isShardPinningWALAbove(sid, st.safeLSN+1, st.byteCap))
 			case "refenced":
 				n.node.resetFencedTracking(ms)
 				ms.recordCatchupFailure()
@@ -1286,13 +1347,13 @@ func TestNodeStuckFenceRechecksByteTrigger(t *testing.T) {
 				go func() {
 					defer ms.catchupWG.Done()
 					<-ctx.Done()
-					coord.ResetShardCheckpoint(sid, st.safeLSN+1)
+					coord.ResetShardCheckpoint(sid, durable+1)
 				}()
 			}
 
 			escalated := n.node.escalateStuckFencedShard(ms, st)
-			require.Equal(t, event == "still_pinned", escalated)
-			if event == "still_pinned" || event == "checkpoint_after_cancel" {
+			require.Equal(t, event == "still_pinned" || event == "creeps", escalated)
+			if event == "still_pinned" || event == "creeps" || event == "checkpoint_after_cancel" {
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
 			} else {
 				require.NoError(t, ctx.Err())
@@ -1354,6 +1415,51 @@ func TestNodeStuckFenceByteTriggerDuringReplay(t *testing.T) {
 	require.True(t, escalated)
 	require.True(t, n.wal().IsShardForgotten(sid))
 	require.True(t, ms.snap.NeedsCatchup())
+}
+
+// TestNodeStuckFenceGraceIgnoresProgress checks an InSync follower that
+// replays a record before each assessment and still pins more than the byte
+// trigger.  it must report Stuck one grace after the first assessment that
+// found it over the trigger.  if progress restarts the grace, the follower
+// never reports Stuck and its pinned WAL can fill the disk.
+func TestNodeStuckFenceGraceIgnoresProgress(t *testing.T) {
+	n := newStuckWALNode(t, 5964)
+	src := newStuckWALNode(t, 5965)
+	sid := n.queues[0]
+	require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(sid)))
+	ms := n.mounted(sid)
+	store := ms.mountedStore()
+	n.installFrom(src, sid, func() {})
+	require.NoError(t, n.wal().SealActiveSegment())
+	next := n.node.tablePtr.Load().Clone()
+	next.Version++
+	sr := next.Shards[sid]
+	sr.InSync = append(slices.Clone(sr.InSync), n.node.cfg.NodeID)
+	next.Shards[sid] = sr
+	n.node.advanceTable(next, false)
+	require.True(t, store.IsFenced())
+
+	grace := n.node.stuckFenceMinBytesFence()
+	require.Positive(t, grace)
+	const steps = 4
+	for step := 0; step <= steps+1; step++ {
+		if step > 0 {
+			n.clk.Advance(grace / steps)
+			before := store.AppliedLSN()
+			require.NoError(t, src.writeShard(sid, false))
+			more, err := n.replayNext(src, sid)
+			require.NoError(t, err)
+			require.True(t, more)
+			require.Greater(t, store.AppliedLSN(), before, "step %d made no progress", step)
+		}
+		st := n.node.assessFencedShard(ms, n.node.tablePtr.Load(), n.clk.MonoNow(), 1, n.node.stuckFenceTimeCap())
+		require.False(t, st.eligibleForEscalate, "an InSync follower must not escalate")
+		require.Equal(t, step >= steps, st.triggered, "step %d of %d", step, steps)
+		if st.triggered {
+			require.Equal(t, "bytes", st.triggerReason)
+		}
+		require.Equal(t, st.triggered, ms.stuckFenced.Load())
+	}
 }
 
 func TestQueueCatchupRetryLSNHistories(t *testing.T) {
@@ -1767,9 +1873,11 @@ func TestNodeStuckFenceEscalationNeedsLivePrimary(t *testing.T) {
 
 // TestNodeStuckFenceByteTriggerIgnoresQuietPrimary checks that a fenced
 // follower outside InSync that hears nothing from its primary escalates when
-// its pinned WAL bytes pass the byte trigger.  the WAL disk is capped at four
-// times the node bound, so a follower that keeps its segments stops the
-// writes of every healthy shard with ErrWALHalted.  the time trigger is off,
+// its pinned WAL bytes pass the byte trigger.  the primary sent one record and
+// went quiet before the commit, so the follower WAL floor stops at that
+// record and the follower pins every later segment.  the WAL disk is capped
+// at four times the node bound, so a follower that keeps its segments stops
+// the writes of every healthy shard with ErrWALHalted.  the time trigger is off,
 // not yet due, or already due while the primary is quiet.
 func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
 	for _, kind := range stuckNodeKinds() {
@@ -1807,12 +1915,17 @@ func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
 				require.NoError(t, n.writeRound(0, false))
 				n.applyKV(0)
 				require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
-				_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+				store := n.mounted(stuck).mountedStore()
+				_, _, _, err := store.Fence()
 				require.NoError(t, err)
+				pending := appendUncommittedRecord(t, n.wal(), store, stuck)
 				n.heartbeat(stuck)
 				_, err = n.node.ReclaimSharedWAL()
 				require.NoError(t, err)
 				fencedAt := n.clk.MonoNow()
+				floor, registered := n.node.WALCoordinator().EffectiveSafeLSN(stuck)
+				require.True(t, registered)
+				require.LessOrEqual(t, floor, pending, "fenced follower %d moved its WAL floor past a record that is not committed", stuck)
 
 				// the primary goes quiet for longer than the contact bound.
 				n.quiet = true
@@ -1849,8 +1962,10 @@ func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
 // RF=2 cluster removes a stuck follower and lets it rejoin.
 //
 //  1. ShardReport.Stuck round-trips cleanly over JSON/RPC wire encoding.
-//  2. A fenced InSync follower hitting the stuck trigger reports Stuck=true
-//     and does NOT escalate locally while still in InSync.
+//  2. A fenced InSync follower with a durable record above its commit point
+//     moves its WAL floor only up to that record.  when it hits the stuck
+//     trigger it reports Stuck=true and does NOT escalate locally while still
+//     in InSync.
 //  3. Controller observes Stuck=true with len(InSync) > 1 and healthy primary,
 //     and proposes CmdShrinkInSync.
 //  4. Once the follower observes removal from InSync, local escalation
@@ -2004,8 +2119,13 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 		require.NoError(t, err)
 		created = append(created, id)
 	}
-	// Seal n2's WAL so sid has an unflushed record in a sealed segment.
-	require.NoError(t, n2.WALCoordinator().WAL().SealActiveSegment())
+	// n2 flushes the committed runs, so they do not keep its WAL floor down.
+	for _, id := range created {
+		require.Eventually(t, func() bool {
+			_ = n2.Engine(sid).FlushPendingReplicated()
+			return n2.Engine(sid).FlushRun(id) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	}
 	// Also write enough on healthyRun to produce additional sealed segments on n2.
 	var healthyCreated []ulid.ULID
 	for i := range 10 {
@@ -2045,12 +2165,26 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	n2.mu.RLock()
 	ms2 := n2.replicas[sid]
 	n2.mu.RUnlock()
-	_, _, _, err = ms2.mountedStore().Fence()
+	store2 := ms2.mountedStore()
+	_, _, _, err = store2.Fence()
 	require.NoError(t, err)
+	// n2 contains a durable record of sid above its commit point, as a
+	// follower does when the commit of a record it received never arrives.
+	// the sealed segment with that record must stay until n2 escalates.
+	pendingLSN := appendUncommittedRecord(t, n2.WALCoordinator().WAL(), store2, sid)
+	require.NoError(t, n2.WALCoordinator().WAL().SealActiveSegment())
 
-	// First report starts the fenced-since timer; advance past
-	// StuckFenceEscalateAfter (10s) in lease-preserving steps so n1 keeps its
-	// primary lease live.
+	// the fenced follower checkpoints its applied records and moves its WAL
+	// floor up to the pending record.  this first pass also starts the
+	// fenced-since timer.
+	_, err = n2.ReclaimSharedWAL()
+	require.NoError(t, err)
+	floor, registered := n2.WALCoordinator().EffectiveSafeLSN(sid)
+	require.True(t, registered)
+	require.Equal(t, pendingLSN, floor, "n2 must move its WAL floor of shard %d to the record above its commit point", sid)
+
+	// advance past StuckFenceEscalateAfter (10s) in lease-preserving steps so
+	// n1 keeps its primary lease live.
 	_, err = n1.SendReport(ctx)
 	require.NoError(t, err)
 	_, err = n2.SendReport(ctx)
@@ -2067,6 +2201,8 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	require.True(t, ms2.mountedStore().IsFenced(), "n2 shard %d must still be fenced", sid)
 	_, err = n2.ReclaimSharedWAL()
 	require.NoError(t, err)
+	floor, _ = n2.WALCoordinator().EffectiveSafeLSN(sid)
+	require.Equal(t, pendingLSN, floor, "n2 moved its WAL floor of shard %d past a record that is not committed", sid)
 
 	// While still in InSync: MUST report Stuck=true and MUST NOT locally escalate!
 	require.True(t, coord.LatestReports()["n2"].Report.Shards[sid].Stuck,

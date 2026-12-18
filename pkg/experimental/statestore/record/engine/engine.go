@@ -1077,6 +1077,15 @@ func (e *Engine) isFenced() bool {
 	return e.rt != nil && e.rt.Fenced()
 }
 
+// walFlushFenced reports a fenced shard that must not flush runs for the WAL
+// budget.  a fenced follower in catchup flushes, else its WAL floor does not
+// move and the byte trigger forgets the shard.  a fenced former primary with
+// applied records above the commit point does not, because a truncate can
+// remove those records.
+func (e *Engine) walFlushFenced() bool {
+	return e.isFenced() && e.rt.AppliedLSN() > e.rt.CommittedLSN()
+}
+
 func (e *Engine) isWipingOrInstalling() bool {
 	return e.rt != nil && (e.rt.Wiping() || e.rt.Installing())
 }
@@ -1585,7 +1594,7 @@ func (e *Engine) KickWALBudgetFlush() {
 	if e.walBudgetKick == nil || e.cold == nil || !e.hasWAL() {
 		return
 	}
-	if e.isFenced() || e.persistencePaused() || e.isClosing() || e.UnhealthyError() != nil {
+	if e.walFlushFenced() || e.persistencePaused() || e.isClosing() || e.UnhealthyError() != nil {
 		return
 	}
 	now := int64(e.clock.MonoNow())
@@ -1667,7 +1676,7 @@ func (e *Engine) maintenanceLoop() {
 					timer.Stop()
 					return
 				}
-				if e.cold != nil && e.hasWAL() && !e.isFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
+				if e.cold != nil && e.hasWAL() && !e.walFlushFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
 					prevCkpt := e.rt.CheckpointLSN()
 					flushed, err := e.flushForWALBudget(walBudgetTickTimeBudget, true)
 					e.reportMaintErr(MaintStageFlushWALBudget, err)
@@ -1676,7 +1685,7 @@ func (e *Engine) maintenanceLoop() {
 					// coordinator; only standalone engines owning their WAL
 					// need a trailing ReclaimWAL to unlink sealed segments.
 					if err == nil && e.initCfg.walCoord == nil && (flushed > 0 || e.rt.CheckpointLSN() > prevCkpt) &&
-						!e.isClosing() && !e.isFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
+						!e.isClosing() && !e.walFlushFenced() && !e.persistencePaused() && e.UnhealthyError() == nil {
 						_, rErr := e.ReclaimWAL(e.keepReplayBytes)
 						e.reportMaintErr(MaintStageReclaimWAL, rErr)
 					}
@@ -1738,9 +1747,11 @@ func (e *Engine) runMaintenanceOnce() {
 		return
 	}
 	if e.isFenced() {
-		// Fenced followers skip all persistent cold/WAL maintenance, but still
-		// advise excess free hot slabs back to the OS and shrink idle index
-		// sprigs so idle follower shards release unused RSS cleanly.
+		// Periodic maintenance skips aged/pressure cold flushes, tombstones,
+		// defrag, and WAL reclaim while fenced (WAL-budget kicks still flush
+		// committed runs when applied <= committed), but still advises excess
+		// free hot slabs back to the OS and shrinks idle index sprigs so idle
+		// follower shards release unused RSS cleanly.
 		e.releaseIdleSlabs()
 		_, _ = e.ShrinkIdleSprigs()
 		return

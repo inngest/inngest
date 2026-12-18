@@ -1659,10 +1659,14 @@ func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint
 	if s.rt.Closed() {
 		return shard.CheckpointResult{Err: engine.ErrEngineClosed}
 	}
-	if s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() {
+	if s.rt.NeedsCatchup() || s.rt.Installing() {
 		return shard.CheckpointResult{Deferred: true}
 	}
 
+	// a fence or Close during the snapshot write changes stageGen.  a fence
+	// that was in place before the write does not, so a fenced follower in
+	// catchup still moves its WAL floor.
+	snapStageGen := s.rt.StageGen()
 	snapResetGen := s.rt.ResetGen()
 	var walResetGen uint64
 	if s.wal != nil {
@@ -1718,8 +1722,8 @@ func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint
 			if err := s.stageDiskSnapshotLocked(metaTerm, safeLSN, metaHash, items); err != nil {
 				return shard.CheckpointResult{Err: err}
 			}
-			if s.rt.Closed() || s.rt.Fenced() || s.rt.NeedsCatchup() || s.rt.Installing() ||
-				s.rt.ResetGen() != snapResetGen ||
+			if s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() ||
+				s.rt.StageGen() != snapStageGen || s.rt.ResetGen() != snapResetGen ||
 				(s.wal != nil && s.wal.ShardResetGen(s.shardID) != walResetGen) {
 				_ = s.snapFS.Remove(idemSnapTmpFilename)
 				if s.rt.Closed() {
@@ -2014,7 +2018,8 @@ func (s *IdemStore) ReclaimWALContext(ctx context.Context) error {
 	if s.wal == nil {
 		return nil
 	}
-	if !s.rt.Fenced() && !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
+	// a fenced follower drains too.  its WAL floor stops at the applied LSN.
+	if !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
 		if target := s.rt.CommittedLSN(); s.rt.AppliedLSN() < target {
 			if err := s.drainCommittedToApplied(ctx, target); err != nil {
 				return mapIdemShardErr(err)

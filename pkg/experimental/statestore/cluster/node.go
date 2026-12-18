@@ -695,6 +695,8 @@ type mountedShard struct {
 	fencedSinceMono        time.Duration
 	fencedSafeLSN          uint64
 	fencedAppliedLSN       uint64
+	pinnedTracked          bool          // an assessment found the shard over the byte trigger
+	pinnedSinceMono        time.Duration // replay progress does not reset it, so a slow InSync follower still reports Stuck
 	stuckFenced            atomic.Bool
 	unfenceReclaimNotified atomic.Bool
 }
@@ -2182,11 +2184,16 @@ func (n *Node) syncRunWALBudgets() {
 }
 
 func shouldKickRunWALBudget(ms *mountedShard, wst wal.Stats) bool {
-	if ms == nil || ms.eng == nil || ms.eng.IsFenced() {
+	if ms == nil || ms.eng == nil {
 		return false
 	}
 	rt := ms.eng.Runtime()
 	if rt == nil || rt.NeedsCatchup() || rt.Installing() || rt.UnhealthyError() != nil {
+		return false
+	}
+	// a fenced former primary can contain applied records that a truncate
+	// removes.  it does not flush them.
+	if rt.Fenced() && rt.AppliedLSN() > rt.CommittedLSN() {
 		return false
 	}
 	budget := ms.eng.WALCheckpointBudget()
@@ -2374,6 +2381,8 @@ func (n *Node) resetFencedTracking(ms *mountedShard) {
 	ms.fencedSinceMono = 0
 	ms.fencedSafeLSN = 0
 	ms.fencedAppliedLSN = 0
+	ms.pinnedTracked = false
+	ms.pinnedSinceMono = 0
 	ms.catchupMu.Unlock()
 	ms.stuckFenced.Store(false)
 }
@@ -2456,10 +2465,15 @@ func (n *Node) assessFencedShard(
 		if !ms.fencedRetry {
 			ms.fencedTracked = false
 		}
+		// the shard pins nothing while it installs.  the grace starts again
+		// at the next assessment that finds it over the byte trigger.
+		ms.pinnedTracked = false
 		ms.catchupMu.Unlock()
 		ms.stuckFenced.Store(false)
 		return fencedShardAssessment{}
 	}
+
+	pinned := byteCap > 0 && n.isShardPinningWALAbove(ms.shardID, safeLSN, byteCap)
 
 	ms.catchupMu.Lock()
 	applied := store.AppliedLSN()
@@ -2475,7 +2489,14 @@ func (n *Node) assessFencedShard(
 		ms.fencedSafeLSN = safeLSN
 		ms.fencedAppliedLSN = applied
 	}
+	if !pinned {
+		ms.pinnedTracked = false
+	} else if !ms.pinnedTracked {
+		ms.pinnedTracked = true
+		ms.pinnedSinceMono = nowMono
+	}
 	fencedDur := nowMono - ms.fencedSinceMono
+	pinnedDur := nowMono - ms.pinnedSinceMono
 	fenceGen, timerGen := ms.fenceGen, ms.fenceTimerGen
 	ms.catchupMu.Unlock()
 
@@ -2487,8 +2508,8 @@ func (n *Node) assessFencedShard(
 		triggered     bool
 		triggerReason string
 	)
-	bytesAllowed := !inProtectedSet || fencedDur >= n.stuckFenceMinBytesFence()
-	if byteCap > 0 && bytesAllowed && n.isShardPinningWALAbove(ms.shardID, safeLSN, byteCap) {
+	bytesAllowed := !inProtectedSet || pinnedDur >= n.stuckFenceMinBytesFence()
+	if pinned && bytesAllowed {
 		triggered = true
 		triggerReason = "bytes"
 	} else if timeCap > 0 && fencedDur >= timeCap {
@@ -2532,10 +2553,10 @@ func (n *Node) fenceTriggerCurrentLocked(ms *mountedShard, st fencedShardAssessm
 		return false
 	}
 	if st.triggerReason == "bytes" {
-		// replay can apply records without releasing the WAL, and a report
-		// then restarts the timer.  if either stops the escalation, the
-		// pinned segments can fill the disk.
-		return safeLSN == st.safeLSN
+		// decide on the WAL floor of now.  replay, a report or a floor that
+		// moves a little do not stop the escalation while the shard still
+		// pins more than the cap, else the pinned segments can fill the disk.
+		return n.isShardPinningWALAbove(ms.shardID, safeLSN, st.byteCap)
 	}
 	if ms.fenceTimerGen != st.fenceTimerGen {
 		return false
@@ -2575,7 +2596,8 @@ func (n *Node) fencedEscalationTarget(ms *mountedShard, st fencedShardAssessment
 	// a silent primary can leave this follower as the only election candidate.
 	// a full WAL disk stops all shards, so the byte limit still applies.
 	if st.triggerReason == "bytes" {
-		if !n.isShardPinningWALAbove(ms.shardID, st.safeLSN, st.byteCap) {
+		safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+		if !registered || !n.isShardPinningWALAbove(ms.shardID, safeLSN, st.byteCap) {
 			return ShardRow{}, nil
 		}
 	} else {

@@ -166,8 +166,8 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 		{
 			Name:       "BugFlushRunAboveCommit",
 			File:       "tiering.go",
-			Anchor:     "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
-			Replace:    "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif false && (lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint) {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
+			Anchor:     "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() || e.isFenced() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
+			Replace:    "\t\tvar commitPoint uint64\n\t\tif e.isCommitTracking() || e.isFenced() {\n\t\t\tcommitPoint = e.CommittedLSN()\n\t\t\tif false && (lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint) {\n\t\t\t\tsp.mu.Unlock()\n\t\t\t\treturn false, false, nil\n\t\t\t}\n\t\t}",
 			TargetTest: "^TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted$",
 			BugCfg:     "RunPipeline_BugFlushAboveCommit.cfg",
 		},

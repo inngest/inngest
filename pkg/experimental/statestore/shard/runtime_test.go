@@ -883,6 +883,103 @@ func TestRuntimeReclaimGuardsAndPins(t *testing.T) {
 	require.Equal(t, uint64(3), env.rt.ReclaimFloor(), "ReclaimWAL must NOT advance F after concurrent Fence")
 }
 
+// TestRuntimeReclaimWhileFenced checks ReclaimWAL on a fenced shard.  a
+// follower in catchup has applied only committed records, so it checkpoints
+// and moves its WAL floor.  without that the shared WAL keeps every segment
+// from the fence on.  a former primary with applied records above the commit
+// point does not checkpoint, because a truncate can remove those records.
+func TestRuntimeReclaimWhileFenced(t *testing.T) {
+	ctx := context.Background()
+	t.Run("committed", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 44, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.DisableBackgroundApplier = true
+		})
+		for i := 1; i <= 2; i++ {
+			st, err := env.eng.StageOnly(env.rt, mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+		}
+		env.rt.AdvanceCommit(2)
+		require.NoError(t, env.rt.DrainApply(ctx))
+		_, _, _, err := env.rt.Fence()
+		require.NoError(t, err)
+		require.NoError(t, env.rt.ReclaimWAL(ctx))
+		require.Equal(t, uint64(2), env.rt.CheckpointLSN())
+		require.Equal(t, uint64(3), env.rt.ReclaimFloor())
+	})
+	t.Run("applied_above_commit", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 45, mapEngineConfig{Mode: VisibilityPrimaryPreCommit}, func(c *RuntimeConfig) {
+			c.RecordType = wal.RecRunOp
+			c.VisibilityMode = VisibilityPrimaryPreCommit
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.CommitTracking = true
+			c.DisableBackgroundApplier = true
+		})
+		for i := 1; i <= 3; i++ {
+			st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"}), func(id RecordID) error {
+				env.rt.AdvancePrimaryAppliedLSN(id.LSN)
+				return nil
+			})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+		}
+		env.rt.AdvanceCommit(1)
+		_, _, _, err := env.rt.Fence()
+		require.NoError(t, err)
+		require.Greater(t, env.rt.AppliedLSN(), env.rt.CommittedLSN())
+		checkpoints := 0
+		env.eng.mu.Lock()
+		env.eng.onCheckpointHook = func() { checkpoints++ }
+		env.eng.mu.Unlock()
+		require.NoError(t, env.rt.ReclaimWAL(ctx))
+		require.Zero(t, checkpoints, "a fenced shard with applied records above the commit point must not checkpoint")
+		require.Zero(t, env.rt.CheckpointLSN())
+	})
+	t.Run("applied_above_commit_during_pass", func(t *testing.T) {
+		// a primary write that passed the fence check before Fence can apply
+		// its record above the commit point while a reclaim pass runs.  the
+		// pass read the applied LSN before that, so it must not publish a floor.
+		env := newTestRuntimeEnv(t, 47, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.AllowPrimaryApplyBeforeCommit = true
+			c.DisableBackgroundApplier = true
+		})
+		for i := 1; i <= 2; i++ {
+			st, err := env.eng.StageOnly(env.rt, mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"})
+			require.NoError(t, err)
+			require.NoError(t, env.w.WaitDurable(st.Append))
+		}
+		env.rt.AdvanceCommit(1)
+		require.NoError(t, env.rt.DrainApply(ctx))
+		_, _, _, err := env.rt.Fence()
+		require.NoError(t, err)
+		floor := env.rt.ReclaimFloor()
+		env.eng.mu.Lock()
+		env.eng.onCheckpointHook = func() { env.rt.AdvancePrimaryAppliedLSN(2) }
+		env.eng.mu.Unlock()
+		require.NoError(t, env.rt.ReclaimWAL(ctx))
+		require.Equal(t, uint64(1), env.rt.CheckpointLSN(), "the pass must checkpoint the committed record")
+		require.Greater(t, env.rt.AppliedLSN(), env.rt.CommittedLSN())
+		require.Equal(t, floor, env.rt.ReclaimFloor(), "a pass that missed a record above the commit point must not publish a floor")
+	})
+	t.Run("set_fenced_during_pass", func(t *testing.T) {
+		env := newTestRuntimeEnv(t, 46, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+			c.DisableBackgroundApplier = true
+		})
+		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k", Val: "v"})
+		require.NoError(t, err)
+		require.NoError(t, env.w.WaitDurable(st.Append))
+		env.rt.AdvanceCommit(1)
+		require.NoError(t, env.rt.DrainApply(ctx))
+		env.eng.mu.Lock()
+		env.eng.onCheckpointHook = func() { env.rt.SetFenced(true) }
+		env.eng.mu.Unlock()
+		floor := env.rt.ReclaimFloor()
+		require.NoError(t, env.rt.ReclaimWAL(ctx))
+		require.True(t, env.rt.Fenced())
+		require.Equal(t, floor, env.rt.ReclaimFloor(), "a fence during the pass must stop the floor publication")
+	})
+}
+
 func TestRuntimeReclaimDuringReplicatedReset(t *testing.T) {
 	env := newTestRuntimeEnv(t, 41, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.DisableBackgroundApplier = true

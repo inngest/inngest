@@ -230,7 +230,9 @@ func (e *idemShardEngine) Checkpoint(ctx context.Context, upTo uint64, _ func(ui
 		if err := ctx.Err(); err != nil {
 			return shard.CheckpointResult{Err: contextCauseOrErr(ctx)}
 		}
-		persisted, err := s.drainOverlayToPebbleReclaimLocked(upTo, false, true)
+		// a fenced follower in catchup flushes its committed records, else
+		// its WAL floor does not move and the byte trigger forgets the shard.
+		persisted, err := s.drainOverlayToPebbleReclaimLocked(upTo, true, true)
 		if err != nil {
 			s.pebble.recordPersistErr(err)
 			return shard.CheckpointResult{Err: err}

@@ -1010,7 +1010,7 @@ func (e *Engine) flushRunWithOpts(
 
 		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
-		if e.isCommitTracking() {
+		if e.isCommitTracking() || e.isFenced() {
 			commitPoint = e.CommittedLSN()
 			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
@@ -1568,7 +1568,7 @@ func (e *Engine) flushRunsBatchWithStop(
 
 		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
-		if e.isCommitTracking() {
+		if e.isCommitTracking() || e.isFenced() {
 			commitPoint = e.CommittedLSN()
 			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
@@ -1979,7 +1979,7 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 }
 
 func (e *Engine) advanceWALCheckpointAfterFlush() {
-	if e.rt == nil || e.isClosing() || e.isFenced() || e.persistencePaused() || e.UnhealthyError() != nil {
+	if e.rt == nil || e.isClosing() || e.walFlushFenced() || e.persistencePaused() || e.UnhealthyError() != nil {
 		return
 	}
 	ctx := e.closeCtx
@@ -2017,7 +2017,7 @@ func (e *Engine) flushForWALBudget(timeBudget time.Duration, incremental bool) (
 	if !e.hasWAL() || e.coldFS == nil || budget <= 0 || e.persistencePaused() {
 		return 0, nil
 	}
-	if incremental && (e.isFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil) {
+	if incremental && (e.walFlushFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil) {
 		return 0, nil
 	}
 	wst := e.rt.WALStats()
@@ -2100,7 +2100,7 @@ func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget 
 		e.lifecycleMu.RUnlock(0)
 		return 0, ErrEngineClosed
 	}
-	if e.cold == nil || e.persistencePaused() || (incremental && e.isFenced()) {
+	if e.cold == nil || e.persistencePaused() || (incremental && e.walFlushFenced()) {
 		e.lifecycleMu.RUnlock(0)
 		return 0, nil
 	}
@@ -2198,7 +2198,7 @@ func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget 
 		if e.isClosing() {
 			return totalFlushed, ErrEngineClosed
 		}
-		if e.persistencePaused() || (incremental && (e.isFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil)) {
+		if e.persistencePaused() || (incremental && (e.walFlushFenced() || e.maintStopSignaled() || e.UnhealthyError() != nil)) {
 			break
 		}
 		if timeBudget > 0 && off > 0 && (timeBudgetExceeded || e.clock.MonoNow()-startMono >= timeBudget) {
@@ -2212,7 +2212,7 @@ func (e *Engine) flushWALRuns(ctx context.Context, cutoffLSN uint64, timeBudget 
 			e.lifecycleMu.RUnlock(0)
 			return totalFlushed, ErrEngineClosed
 		}
-		if e.cold == nil || e.persistencePaused() || (incremental && e.isFenced()) {
+		if e.cold == nil || e.persistencePaused() || (incremental && e.walFlushFenced()) {
 			e.lifecycleMu.RUnlock(0)
 			break
 		}

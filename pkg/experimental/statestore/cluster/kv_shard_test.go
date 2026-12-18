@@ -532,7 +532,7 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			require.NoError(t, err)
 		})
 
-		t.Run("skips_fenced_and_never_passes_flushed", func(t *testing.T) {
+		t.Run("fenced_stops_at_commit_and_never_passes_flushed", func(t *testing.T) {
 			h := newKVBackendHarness(t, kind, 40)
 			f, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(41)), h.newBackend(t), func(c *KVShardConfig) {
 				c.CommitTracking = true
@@ -547,21 +547,37 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 			// Commit LSN 2 only; LSN 3..4 remain uncommitted in overlay.
 			require.NoError(t, f.ApplyReplicatedWithCommit(recs, 2))
 			require.Equal(t, uint64(2), f.EngineAppliedLSN())
+			_, durable, _, _ := f.WALState()
+			require.Equal(t, uint64(4), durable)
 
-			// Fenced: ReclaimWAL is a no-op and must not advance checkpoint past initial floor 1.
+			// a fenced follower with A == C checkpoints and moves its WAL floor
+			// to C+1.  records 3 and 4 are durable above the commit point, so
+			// a floor past 3 lets the WAL delete records the primary can still
+			// commit.
 			require.True(t, f.IsFenced())
 			require.NoError(t, f.ReclaimWAL())
 			safe, ok := coord.EffectiveSafeLSN(kvTestShard)
 			require.True(t, ok)
-			require.Equal(t, uint64(1), safe)
+			require.Equal(t, uint64(3), safe)
 
-			// Unfence: ReclaimWAL flushes engine (at LSN 2) and sets checkpoint to 3 (flushedLSN+1),
-			// never past flushedLSN even though WAL durableLSN is 4.
+			// the commit point moves to 3 while the fence stays.  the floor
+			// follows it to C+1, which is record 4.
+			require.NoError(t, f.ApplyReplicatedWithCommit(nil, 3))
+			require.Equal(t, uint64(3), f.EngineAppliedLSN())
+			require.True(t, f.IsFenced())
+			require.NoError(t, f.ReclaimWAL())
+			safe, ok = coord.EffectiveSafeLSN(kvTestShard)
+			require.True(t, ok)
+			require.Equal(t, uint64(4), safe)
+
+			// after the unfence, ReclaimWAL flushes the engine at LSN 3 and
+			// keeps the floor at 4, one past the flushed LSN.  record 4 stays
+			// in the WAL.
 			f.Unfence(1)
 			require.NoError(t, f.ReclaimWAL())
 			safe, ok = coord.EffectiveSafeLSN(kvTestShard)
 			require.True(t, ok)
-			require.Equal(t, uint64(3), safe)
+			require.Equal(t, uint64(4), safe)
 		})
 
 		t.Run("drops_pass_overlapping_reset_and_releases_applyMu", func(t *testing.T) {

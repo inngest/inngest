@@ -26,6 +26,12 @@
  * fenceState = "fenced".  no invariant here depends on staging stopping at a
  * fence, so staging stays enabled while fenced.
  *
+ * PrimaryPreCommitSpec adds a running primary that applies records above C
+ * (allowPrimaryApplyBeforeCommit) and a truncate that rebuilds engine memory
+ * from the checkpoint and the WAL.  ShardApply_PrimaryPreCommit.cfg checks it.
+ * the engine writes no run whose last change is above C, so a truncate and
+ * rebuild finds no discarded record in the checkpoint.
+ *
  * ShardApply_Liveness.cfg checks the QuiesceCompletes liveness property.
  *   everystate -workers 12 -config ShardApply_Liveness.cfg ShardApply.tla
  *
@@ -53,7 +59,8 @@ CONSTANTS
     BugFenceReleasesReservation,
     BugReleaseBudgetTwice,
     BugReservationOutlivesRecord,
-    BugResetClearsHealthEarly
+    BugResetClearsHealthEarly,
+    BugFlushAboveCommit
 
 VARIABLES
     lsnS,                   \* Staged (and durable in Apply's view) watermark
@@ -181,6 +188,20 @@ AssumeResetClearsStagedAndResume(nextStaged, nextPartial, nextResume) ==
     /\ nextPartial = 0
     /\ nextResume = 0
 
+\* PrimaryCommitOrder is the order K <= P <= C <= S of a primary with A > C.
+\* ShardCommit does not model apply before commit, so no module proves it.
+\* ReclaimWAL persists at most min(A, C, D), which keeps P <= C.
+PrimaryCommitOrder(nextP, nextC) ==
+    /\ lsnK <= nextP
+    /\ nextP <= nextC
+    /\ nextC <= lsnS
+
+\* CommitOrder picks the ordering fact for the next P and C.  A > C only
+\* happens in PrimaryPreCommitSpec.
+CommitOrder(nextP, nextC) ==
+    IF lsnA > lsnC THEN PrimaryCommitOrder(nextP, nextC)
+    ELSE AssumeLSNOrderInv(nextP, nextC)
+
 -----------------------------------------------------------------------------
 \* Helper: match a published outcome against the waiting caller.
 
@@ -262,7 +283,7 @@ StageFailRelease ==
 EnvAdvanceCommit ==
     /\ ~engineClosed
     /\ \E nextC \in (lsnC + 1)..MaxLSN :
-        /\ AssumeLSNOrderInv(lsnP, nextC)
+        /\ CommitOrder(lsnP, nextC)
         /\ lsnC' = nextC
     /\ UNCHANGED <<lsnS, lsnP, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
@@ -275,7 +296,7 @@ EnvAdvanceCommit ==
 EnvPersistCommit ==
     /\ ~engineClosed
     /\ \E nextP \in (lsnP + 1)..MaxLSN :
-        /\ AssumeLSNOrderInv(nextP, lsnC)
+        /\ CommitOrder(nextP, lsnC)
         /\ lsnP' = nextP
     /\ UNCHANGED <<lsnS, lsnC, lsnA, lsnK, wal, engineMap, ckptMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
@@ -631,14 +652,21 @@ ReadValidationError ==
 -----------------------------------------------------------------------------
 \* Checkpoint interaction (CheckpointNeverPassesPartialApply, Deferred != error).
 
+\* the engine skips every run whose last change is above C, fenced or not, so
+\* the checkpoint is the committed prefix up to the target.  the runtime does
+\* not checkpoint a fenced shard with A > C, and BugFlushAboveCommit writes all
+\* of engine memory when A > C.
 CheckpointComplete ==
     /\ ~engineClosed
     /\ health = "ok"
     /\ partialApplyLSN = 0
+    /\ (~fenced \/ lsnA <= lsnC)
     /\ lsnK < MinLSN(lsnA, lsnP)
     /\ LET target == MinLSN(lsnA, lsnP) IN
        /\ lsnK' = target
-       /\ ckptMap' = IF target = lsnA THEN engineMap ELSE FoldCommitted(wal, target)
+       /\ ckptMap' = IF target = lsnA \/ (BugFlushAboveCommit /\ lsnA > lsnC)
+                     THEN engineMap
+                     ELSE FoldCommitted(wal, target)
     /\ UNCHANGED <<lsnS, lsnC, lsnP, lsnA, wal, engineMap, term, stageGen, fenced, staged,
                    budgetUsed, pendingReserve, partialApplyLSN, resumePos,
                    applyPC, applyActive, applyLockHolder, quiescePC,
@@ -659,6 +687,67 @@ CheckpointDeferred ==
                    quiesceRequested, engineClosed, health, fatalSeen,
                    appliedAfterFatal, appliedAfterClose,
                    releasedWithoutOutcome, waiter, validationErrSeen, everFatal>>
+
+-----------------------------------------------------------------------------
+\* primary apply before commit (allowPrimaryApplyBeforeCommit).  Next does not
+\* list these steps, and PrimaryPreCommitSpec adds them.
+
+\* a running primary applies the head record before C reaches it.  the commit
+\* path publishes the outcome later, and this module does not model it.
+PrimaryApplyBeforeCommit ==
+    /\ ~fenced
+    /\ applyPC = "idle"
+    /\ ~quiesceRequested
+    /\ ~engineClosed
+    /\ health = "ok"
+    /\ partialApplyLSN = 0
+    /\ Len(staged) > 0
+    /\ Head(staged).id.lsn > lsnC
+    /\ LET h  == Head(staged)
+           op == wal[h.id.lsn]
+       IN
+       /\ lsnA' = h.id.lsn
+       /\ engineMap' = [engineMap EXCEPT ![op.key] = op.val]
+       /\ staged' = Tail(staged)
+       /\ budgetUsed' = budgetUsed - 1
+    /\ UNCHANGED <<lsnS, lsnC, lsnP, lsnK, wal, ckptMap, term, stageGen, fenced,
+                   pendingReserve, partialApplyLSN, resumePos, applyPC,
+                   applyActive, applyLockHolder, quiescePC, quiesceRequested,
+                   engineClosed, health, fatalSeen, appliedAfterFatal,
+                   appliedAfterClose, releasedWithoutOutcome, waiter,
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
+
+\* a fenced former primary discards the applied records above C.  the rebuild
+\* loads the checkpoint at lsnK, replays the WAL up to the anchor and cuts the
+\* WAL there.  the runtime refuses an anchor below C, P or the checkpoint.
+EnvTruncateAndRebuild ==
+    /\ fenced
+    /\ ~engineClosed
+    /\ ~applyActive
+    /\ applyPC = "idle"
+    /\ quiescePC = "idle"
+    /\ term < MaxTerm
+    /\ stageGen < MaxStageGen
+    /\ lsnA > lsnC
+    /\ \E anchor \in lsnC..(lsnA - 1) :
+        /\ anchor >= lsnP
+        /\ anchor >= lsnK
+        /\ LET kept == KeepUpTo(staged, anchor) IN
+           /\ staged' = kept
+           /\ budgetUsed' = budgetUsed - (Len(staged) - Len(kept))
+        /\ engineMap' = FoldRange(wal, ckptMap, lsnK + 1, anchor)
+        /\ wal' = SubSeq(wal, 1, anchor)
+        /\ lsnS' = anchor
+        /\ lsnA' = anchor
+    /\ term' = term + 1
+    /\ stageGen' = stageGen + 1
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ UNCHANGED <<lsnC, lsnP, lsnK, ckptMap, fenced, pendingReserve, applyPC,
+                   applyActive, applyLockHolder, quiescePC, quiesceRequested,
+                   engineClosed, health, fatalSeen, appliedAfterFatal,
+                   appliedAfterClose, releasedWithoutOutcome, waiter,
+                   validationErrSeen, ckptDeferredSeen, everFatal>>
 
 -----------------------------------------------------------------------------
 \* N14: Quiesce and close.
@@ -791,6 +880,13 @@ Done ==
 
 Spec == Init /\ [][Next \/ Done]_vars
 
+PrimaryPreCommitNext ==
+    \/ Next
+    \/ PrimaryApplyBeforeCommit
+    \/ EnvTruncateAndRebuild
+
+PrimaryPreCommitSpec == Init /\ [][PrimaryPreCommitNext \/ Done]_vars
+
 \* Weak fairness on every step that drains an apply call and on every quiesce
 \* and close step.  nothing else is fair, so the environment can stop forever.
 LivenessSpec ==
@@ -841,6 +937,11 @@ CheckpointNeverPassesPartialApply ==
     /\ (partialApplyLSN > 0 => lsnK < partialApplyLSN)
     /\ ckptMap = FoldCommitted(wal, lsnK)
     /\ \A k \in Keys : ckptMap[k] /= PartialVal
+
+\* engine memory equals the WAL prefix up to A.  after a truncate, no record
+\* that the truncate discarded is left in engine memory.
+EngineHasNoTruncatedRecord ==
+    partialApplyLSN = 0 => engineMap = FoldCommitted(wal, lsnA)
 
 BudgetConservation ==
     /\ budgetUsed >= 0

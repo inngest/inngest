@@ -189,13 +189,16 @@ func TestIdemReplayKeepsCommittedEntryUnderUncommittedTail(t *testing.T) {
 	}
 }
 
-// a fenced store can be between TruncateWAL and RebuildFromWAL.  ReclaimWAL
-// must not write idem.snap from its memory.
-func TestIdemReclaimWALSkipsFencedStore(t *testing.T) {
+// a fenced follower in catchup writes idem.snap for its committed records, so
+// its WAL floor moves.  the checkpoint must stop at the commit point, because
+// a truncate can remove the records above it.
+func TestIdemReclaimWALFencedStoreCheckpointsCommitted(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	recs := idemPrimaryRecords(t, clk, []idemTestClaim{
 		{key: "K", run: idemTestRun(1)},
+		{key: "J", run: idemTestRun(2)},
 	}, nil)
+	require.Len(t, recs, 2)
 	snapFS := sim.NewSimFS(sim.NewRand(3))
 	f, coord := openIdemFollower(t, clk, sim.NewSimFS(sim.NewRand(2)), snapFS)
 	defer func() {
@@ -204,19 +207,20 @@ func TestIdemReclaimWALSkipsFencedStore(t *testing.T) {
 	}()
 	_, err := f.AppendTermBarrier(1)
 	require.NoError(t, err)
-	require.NoError(t, f.ApplyReplicatedWithCommit(recs, 2))
+	committed := recs[0].LSN
+	require.NoError(t, f.ApplyReplicatedWithCommit(recs, committed))
+	_, durable, _, _ := f.WALState()
+	require.Greater(t, durable, committed, "the follower must contain a record above the commit point")
 
 	require.True(t, f.IsFenced())
 	require.NoError(t, f.ReclaimWAL())
 	names, err := snapFS.List()
 	require.NoError(t, err)
-	require.NotContains(t, names, idemSnapFilename)
-
-	f.Unfence(1)
-	require.NoError(t, f.ReclaimWAL())
-	names, err = snapFS.List()
-	require.NoError(t, err)
 	require.Contains(t, names, idemSnapFilename)
+	require.Equal(t, committed, f.rt.CheckpointLSN())
+	safe, ok := coord.EffectiveSafeLSN(idemTestShard)
+	require.True(t, ok)
+	require.Equal(t, committed+1, safe, "the WAL floor must keep the record above the commit point")
 }
 
 // a RecShardReset is written while ReclaimWAL syncs idem.snap.tmp.  the

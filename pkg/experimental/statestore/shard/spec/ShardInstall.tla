@@ -6,9 +6,11 @@
  * Models:
  *   - N9:  Release WAL floor (durable install marker before needs-catch-up
  *          latch and coordinator ForgetShard).
- *   - N10: Reclaim (capture resetGen, off-lock engine checkpoint with
- *          CheckpointResult.Deferred on partial apply without latching
- *          health, fence/resetGen recheck, publish floor F and wal.ckpt R).
+ *   - N10: Reclaim (capture resetGen and stageGen, off-lock engine
+ *          checkpoint with CheckpointResult.Deferred on partial apply without
+ *          latching health, stageGen/resetGen recheck, publish floor F and
+ *          wal.ckpt R).  a fenced shard also reclaims, so a follower that
+ *          replays after a snapshot install moves its floor.
  *   - N11: Recovery with durable coverage check and every zero case
  *          (K > D quarantine, D = 0 with engine data quarantine, R > K + 1 /
  *          resetAnchor > K / missing WAL prefix reset empty, R = 0 no ckpt,
@@ -58,7 +60,8 @@ CONSTANTS
     BugForgetZeroesDiskFacts,
     BugForgetZeroesReplayStart,
     BugCrashKeepsGuardedWrite,
-    BugAbortWipesWithoutMarker
+    BugAbortWipesWithoutMarker,
+    BugReclaimIgnoresStageGen
 
 VARIABLES
     phase,                  \* "running" | "crashed" | "quarantine_move"
@@ -91,6 +94,9 @@ VARIABLES
     reclaimPC,              \* N10: "idle" | "started" | "ckpt_done"
     reclaimSnapGen,         \* resetGen captured at ReclaimStart
     reclaimTargetK,         \* K checkpointed by in-flight reclaim
+    stageGen,               \* stageGen of the runtime, kept relative to the reclaim pass (see NextStageGen)
+    reclaimStageGen,        \* stageGen captured at ReclaimStart
+    staleStageFloor,        \* TRUE once a reclaim published a floor after stageGen changed during its pass
     snapSendPC,             \* N12: "idle" | "pinned"
     snapSendLSN,            \* Snapshot LSN being sent (0 when idle)
     snapSendMap,            \* Snapshot KV map captured at SnapshotSendStart
@@ -124,6 +130,7 @@ vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
           installMarker, quarantineMarker, walRegistered, engineHasData,
           stagedCount, partialApplyLSN, resumePos, healthLatched, diskAnomaly,
           crashes, releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+          stageGen, reclaimStageGen, staleStageFloor,
           snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
           installSnapLSN, installSrcWAL, installSnapMap, installCutValid,
           installLSNValid, installCutVerified, installLSNVerified,
@@ -178,6 +185,9 @@ Init ==
     /\ reclaimPC = "idle"
     /\ reclaimSnapGen = 0
     /\ reclaimTargetK = 0
+    /\ stageGen = 0
+    /\ reclaimStageGen = 0
+    /\ staleStageFloor = FALSE
     /\ snapSendPC = "idle"
     /\ snapSendLSN = 0
     /\ snapSendMap = EmptyMap
@@ -205,6 +215,12 @@ Init ==
     /\ persistedFloor = 0
     /\ replayStartFloor = 0
     /\ recoveredFloorBad = FALSE
+
+\* NextStageGen is stageGen after a fence, an install step or a reset changes it.
+\* reclaim only compares stageGen with its value at ReclaimStart, so the model
+\* keeps 0 while no reclaim runs and 1 after a change during a pass.  this keeps
+\* the state space finite.
+NextStageGen == IF reclaimPC = "idle" THEN 0 ELSE 1
 
 -----------------------------------------------------------------------------
 \* Named assumptions (proved in ShardCommit and ShardApply).  each environment
@@ -241,6 +257,7 @@ EnvStageAndSync ==
     /\ lsnD' = lsnD + 1
     /\ stagedCount' = stagedCount + 1
     /\ recoveredValid' = FALSE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnA, lsnR, lsnF, walMinLSN,
                    engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -265,6 +282,7 @@ EnvAdvanceCommit ==
     /\ \E nextC \in (lsnC + 1)..LSNLimit :
         /\ AssumeLSNOrderInv(lsnP, nextC)
         /\ lsnC' = nextC
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -290,6 +308,7 @@ EnvPersistCommit ==
         /\ AssumeLSNOrderInv(nextP, lsnC)
         /\ lsnP' = nextP
         /\ persistedFloor' = MaxLSN(persistedFloor, nextP)
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -319,6 +338,7 @@ EnvApplyComplete ==
        /\ AssumeAppliedIsCompletePrefix(lsnA')
        /\ engineMap' = [engineMap EXCEPT ![op.key] = op.val]
        /\ stagedCount' = stagedCount - 1
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
                    wal, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -345,6 +365,7 @@ EnvApplyStartPartial ==
     /\ AssumeAppliedIsCompletePrefix(lsnA + 1)
     /\ partialApplyLSN' = lsnA + 1
     /\ resumePos' = 1
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -375,6 +396,7 @@ EnvApplyFinishPartial ==
        /\ stagedCount' = stagedCount - 1
        /\ partialApplyLSN' = 0
        /\ resumePos' = 0
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
                    wal, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -401,6 +423,8 @@ EnvFence ==
     /\ \E nextCount \in 0..stagedCount :
         /\ AssumeFenceKeepsStagedRecords(nextCount)
         /\ stagedCount' = nextCount
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, needsCatchup, installMarker,
@@ -427,6 +451,7 @@ EnvUnfence ==
     /\ installPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ fenced' = FALSE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, needsCatchup, installMarker,
@@ -456,6 +481,7 @@ EnvLatchFatalHealth ==
     /\ ~healthLatched
     /\ healthLatched' = TRUE
     /\ healthLatchActive' = TRUE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -480,6 +506,7 @@ EnvWALHalt ==
     /\ ~walHalted
     /\ walHalted' = TRUE
     /\ walHaltLatched' = TRUE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -516,6 +543,7 @@ ReleaseFloorWriteMarker ==
            /\ installMarker' = TRUE
            /\ releaseFloorPC' = "marker_written"
            /\ UNCHANGED <<walRegistered, needsCatchup, lsnF>>
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, quarantineMarker,
@@ -540,6 +568,7 @@ ReleaseFloorLatchNeedsCatchup ==
     /\ partialApplyLSN' = 0
     /\ resumePos' = 0
     /\ releaseFloorPC' = "latched"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, installMarker,
@@ -564,6 +593,7 @@ ReleaseFloorForgetShard ==
     /\ lsnP' = IF BugForgetZeroesDiskFacts THEN 0 ELSE lsnP
     /\ lsnR' = IF BugForgetZeroesReplayStart THEN 0 ELSE lsnR
     /\ releaseFloorPC' = "idle"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnC, lsnD, lsnA, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -582,13 +612,32 @@ ReleaseFloorForgetShard ==
                    recoveredFloorBad>>
 
 -----------------------------------------------------------------------------
-\* N10: Reclaim (capture resetGen, off-lock checkpoint, recheck, publish F & R).
+\* N10: Reclaim (capture resetGen and stageGen, off-lock checkpoint, recheck,
+\* publish F & R).  a fenced shard reclaims too.  a fence, install step or
+\* reset that starts during the pass changes stageGen or resetGen, and the
+\* pass then aborts.
+
+\* ReclaimInstallIdle is TRUE when no install runs and the shard does not wait
+\* for a snapshot.
+ReclaimInstallIdle ==
+    /\ ~needsCatchup
+    /\ installPC = "idle"
+
+\* FencedAboveCommit is TRUE for a fenced shard with A > C.  ReclaimWAL checks
+\* it before the pass and again before the floor publication.  this model never
+\* applies past C, so it is always FALSE here, and ShardApply.tla checks A > C.
+FencedAboveCommit == fenced /\ lsnA > lsnC
+
+\* ReclaimGenCurrent is TRUE when no reset and no stageGen change happened
+\* since ReclaimStart.
+ReclaimGenCurrent ==
+    /\ (BugReclaimIgnoresFenceOrGen \/ resetGen = reclaimSnapGen)
+    /\ (BugReclaimIgnoresFenceOrGen \/ BugReclaimIgnoresStageGen \/ stageGen = reclaimStageGen)
 
 ReclaimStart ==
     /\ phase = "running"
-    /\ ~fenced
-    /\ ~needsCatchup
-    /\ installPC = "idle"
+    /\ ReclaimInstallIdle
+    /\ ~FencedAboveCommit
     /\ reclaimPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ walRegistered
@@ -596,6 +645,8 @@ ReclaimStart ==
     /\ ~walHalted
     /\ reclaimPC' = "started"
     /\ reclaimSnapGen' = resetGen
+    /\ reclaimStageGen' = stageGen
+    /\ UNCHANGED <<stageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -619,8 +670,7 @@ ReclaimStart ==
 ReclaimCheckpointComplete ==
     /\ phase = "running"
     /\ reclaimPC = "started"
-    /\ installPC = "idle"
-    /\ ~needsCatchup
+    /\ ReclaimInstallIdle
     /\ ~healthLatched
     /\ ~walHalted
     /\ IF BugCheckpointPassesPartialApply /\ partialApplyLSN > 0 THEN
@@ -638,6 +688,7 @@ ReclaimCheckpointComplete ==
               /\ engineHasData' = IF target > 0 THEN TRUE ELSE engineHasData
               /\ reclaimTargetK' = target
               /\ reclaimPC' = "ckpt_done"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -664,6 +715,9 @@ ReclaimCheckpointDeferred ==
     /\ reclaimSnapGen' = 0
     /\ reclaimTargetK' = 0
     /\ healthLatched' = IF BugDeferredFailsReclaim THEN TRUE ELSE healthLatched
+    /\ stageGen' = 0
+    /\ reclaimStageGen' = 0
+    /\ UNCHANGED staleStageFloor
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -690,8 +744,11 @@ ReclaimPublishFloor ==
            /\ UNCHANGED <<lsnR, walMinLSN, replayStartFloor>>
        ELSE
            /\ reclaimPC = "ckpt_done"
-           /\ (BugReclaimIgnoresFenceOrGen \/
-               (~fenced /\ ~needsCatchup /\ ~healthLatched /\ ~walHalted /\ installPC = "idle" /\ resetGen = reclaimSnapGen))
+           /\ ReclaimInstallIdle
+           /\ ~healthLatched
+           /\ ~walHalted
+           /\ ~FencedAboveCommit
+           /\ ReclaimGenCurrent
            /\ LET rawFloor == reclaimTargetK + 1
                   effFloor == IF livePin > 0 THEN MinLSN(rawFloor, livePin) ELSE rawFloor
               IN
@@ -702,6 +759,9 @@ ReclaimPublishFloor ==
               /\ reclaimPC' = "idle"
               /\ reclaimSnapGen' = 0
               /\ reclaimTargetK' = 0
+    /\ staleStageFloor' = (staleStageFloor \/ stageGen /= reclaimStageGen)
+    /\ stageGen' = 0
+    /\ reclaimStageGen' = 0
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, wal, engineMap, ckptMap,
                    resetGen, resetAnchor,
                    fenced, needsCatchup, installMarker, quarantineMarker,
@@ -717,14 +777,20 @@ ReclaimPublishFloor ==
                    healthLatchActive, walHalted,
                    walHaltLatched, persistedFloor, recoveredFloorBad>>
 
-\* Clean abort of an in-flight reclaim when fence, install, health, WAL halt, or resetGen changed.
+\* clean abort of an in-flight reclaim when install, health, WAL halt,
+\* FencedAboveCommit, resetGen or stageGen changed.  a fence that starts during the pass changes
+\* stageGen.  a fence that was in place at ReclaimStart does not abort the pass.
 ReclaimAbortStale ==
     /\ phase = "running"
     /\ reclaimPC \in {"started", "ckpt_done"}
-    /\ (fenced \/ needsCatchup \/ healthLatched \/ walHalted \/ installPC /= "idle" \/ resetGen /= reclaimSnapGen)
+    /\ (needsCatchup \/ healthLatched \/ walHalted \/ installPC /= "idle" \/
+        FencedAboveCommit \/ resetGen /= reclaimSnapGen \/ stageGen /= reclaimStageGen)
     /\ reclaimPC' = "idle"
     /\ reclaimSnapGen' = 0
     /\ reclaimTargetK' = 0
+    /\ stageGen' = 0
+    /\ reclaimStageGen' = 0
+    /\ UNCHANGED staleStageFloor
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -760,6 +826,7 @@ SnapshotSendStart ==
     /\ snapSendMap' = ckptMap
     /\ livePin' = lsnK + 1
     /\ lsnF' = IF lsnF > 0 THEN MinLSN(lsnF, lsnK + 1) ELSE lsnF
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -783,6 +850,7 @@ SnapshotSendFinish ==
     /\ snapSendLSN' = 0
     /\ snapSendMap' = EmptyMap
     /\ livePin' = 0
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -847,6 +915,8 @@ InstallStart ==
        ELSE
            /\ UNCHANGED <<walRegistered, lsnF>>
     /\ healthLatched' = IF BugResetClearsHealthEarly THEN FALSE ELSE healthLatched
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnD, walMinLSN, wal, resetGen, resetAnchor,
                    quarantineMarker, diskAnomaly,
                    crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
@@ -873,6 +943,7 @@ InstallCommitFiles ==
                ELSE EmptyMap
         /\ engineHasData' = pair[1]
     /\ installPC' = "verify"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -897,6 +968,7 @@ InstallVerifyCutAndLSN ==
     /\ installCutVerified' = installCutValid
     /\ installLSNVerified' = installLSNValid
     /\ installPC' = "wal_reset"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -924,6 +996,8 @@ InstallAbortBadCut ==
     /\ installSnapMap' = EmptyMap
     /\ installCutValid' = FALSE
     /\ installLSNValid' = FALSE
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -954,6 +1028,8 @@ InstallAbortBadLSN ==
     /\ installSnapMap' = EmptyMap
     /\ installCutValid' = FALSE
     /\ installLSNValid' = FALSE
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -976,10 +1052,11 @@ InstallAppendWALReset ==
            /\ installMarker' = FALSE
            /\ UNCHANGED <<installWALResetDone, resetGen, resetAnchor, wal, lsnD,
                           lsnP, lsnC, walMinLSN, stagedCount, partialApplyLSN,
-                          resumePos, installPC, persistedFloor>>
+                          resumePos, installPC, persistedFloor, stageGen>>
        ELSE
            /\ installWALResetDone' = TRUE
            /\ resetGen' = resetGen + 1
+           /\ stageGen' = NextStageGen
            /\ resetAnchor' = installSnapLSN
            /\ wal' = installSrcWAL
            /\ lsnD' = installSnapLSN
@@ -1007,7 +1084,8 @@ InstallAppendWALReset ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, replayStartFloor, recoveredFloorBad>>
+                   walHaltLatched, replayStartFloor, recoveredFloorBad,
+                   reclaimStageGen, staleStageFloor>>
 
 \* N13 step 3 (ResetCoord -> PersistCommittedLSN): reset coordinator checkpoint
 \* (R = snapLSN + 1) and persist committed LSN (P = C = snapLSN) strictly after
@@ -1034,6 +1112,7 @@ InstallResetCoordinator ==
            /\ installPC' = "remove_marker"
            /\ UNCHANGED <<lsnF, walMinLSN>>
     /\ healthLatched' = IF BugClearHealthBeforeMarkerRemoved THEN FALSE ELSE healthLatched
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnD, lsnA, wal, engineMap, ckptMap,
                    resetGen, resetAnchor,
                    fenced, needsCatchup, installMarker, quarantineMarker,
@@ -1054,6 +1133,7 @@ InstallRemoveMarker ==
     /\ installPC = "remove_marker"
     /\ installMarker' = FALSE
     /\ installPC' = "set_watermarks"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup,
@@ -1079,6 +1159,7 @@ InstallRemoveMarkerIndeterminate ==
     /\ installPC = "remove_marker"
     /\ installMarker' = FALSE
     /\ installPC' = "marker_remove_failed"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup,
@@ -1125,6 +1206,7 @@ InstallAbortRestoreMarkerAndWipe ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnD, walMinLSN,
                    wal,
                    resetGen, resetAnchor, fenced, needsCatchup,
@@ -1171,6 +1253,7 @@ InstallAbortMarkerUnavailable ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, walMinLSN,
                    wal,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1195,6 +1278,7 @@ InstallSetWatermarks ==
     /\ engineHasData' = TRUE
     /\ installedLSNMismatch' = (installedLSNMismatch \/ ~installLSNVerified)
     /\ installPC' = "register_wal"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN, wal, ckptMap,
                    resetGen,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -1239,6 +1323,7 @@ InstallComplete ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, installMarker, quarantineMarker,
@@ -1277,6 +1362,9 @@ DropVolatileOnCrash ==
     /\ reclaimPC' = IF BugCrashKeepsGuardedWrite THEN reclaimPC ELSE "idle"
     /\ reclaimSnapGen' = IF BugCrashKeepsGuardedWrite THEN reclaimSnapGen ELSE 0
     /\ reclaimTargetK' = 0
+    /\ stageGen' = 0
+    /\ reclaimStageGen' = IF BugCrashKeepsGuardedWrite THEN reclaimStageGen ELSE 0
+    /\ UNCHANGED staleStageFloor
     /\ snapSendPC' = "idle"
     /\ snapSendLSN' = 0
     /\ snapSendMap' = EmptyMap
@@ -1486,6 +1574,7 @@ CompleteRecoveryReplay ==
     /\ diskAnomaly' = FALSE
     /\ fenced' = FALSE
     /\ phase' = "running"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
                    resetGen, resetAnchor,
                    needsCatchup, installMarker, quarantineMarker,
@@ -1531,6 +1620,8 @@ RecoverInstallMarker ==
     /\ walRegistered' = FALSE
     /\ diskAnomaly' = FALSE
     /\ phase' = "running"
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<quarantineMarker, healthLatched, crashes, releaseFloorPC,
                    reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
                    snapSendLSN, snapSendMap, livePin, installPC, installSnapLSN,
@@ -1575,6 +1666,8 @@ RecoverQuarantineMarker ==
     /\ walRegistered' = FALSE
     /\ diskAnomaly' = FALSE
     /\ phase' = "running"
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<healthLatched, crashes, releaseFloorPC, reclaimPC,
                    reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
                    snapSendMap, livePin, installPC, installSnapLSN,
@@ -1596,6 +1689,7 @@ RecoverQuarantineKAheadOfD ==
     /\ lsnD > 0
     /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
     /\ phase' = "quarantine_move"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1622,6 +1716,7 @@ RecoverQuarantineWALEmptyWithData ==
     /\ engineHasData
     /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
     /\ phase' = "quarantine_move"
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1668,6 +1763,8 @@ QuarantineMoveFilesAndFinish ==
     /\ walRegistered' = FALSE
     /\ diskAnomaly' = FALSE
     /\ phase' = "running"
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<healthLatched,
                    crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
                    reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
@@ -1707,6 +1804,8 @@ FinishMissingPrefixResetEmpty ==
     /\ walRegistered' = FALSE
     /\ diskAnomaly' = FALSE
     /\ phase' = "running"
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<quarantineMarker, healthLatched,
                    crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
                    reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
@@ -1974,6 +2073,12 @@ RecoveryFloorMatchesDisk ==
 ForgottenShardPreservesDiskFacts ==
     /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => lsnF = 0
     /\ (phase = "running" /\ ~diskAnomaly) => (lsnP >= persistedFloor /\ lsnR >= replayStartFloor)
+
+\* a fence, install step or reset that starts during a reclaim pass changes
+\* stageGen.  that pass must not publish its floor, because the floor comes
+\* from a checkpoint taken before the change.
+StageChangeAbortsReclaimFloor ==
+    ~staleStageFloor
 
 \* Crash resets in-memory resetGen = 0 and simultaneously clears
 \* every in-flight guarded checkpoint write and snapshot pin.

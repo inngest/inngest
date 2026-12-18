@@ -45,7 +45,14 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	if err := r.UnhealthyError(); err != nil {
 		return err
 	}
-	if r.fenced.Load() || r.installing.Load() {
+	if r.installing.Load() {
+		return nil
+	}
+	// a fenced follower in catchup must move its WAL floor, else the shared
+	// WAL keeps every segment from the fence on and the byte trigger forgets
+	// the shard.  a fenced former primary can contain applied records that a
+	// truncate removes, so it does not checkpoint them.
+	if r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load() {
 		return nil
 	}
 
@@ -180,14 +187,15 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	}, nil)
 	sim.BuggifyYield("shard.reclaim.after_checkpoint")
 
-	// the checkpoint can finish after a fence or reset.  publishing its floor
-	// would let the WAL discard records needed by the new state.
+	// the checkpoint can finish after a fence that started during the pass or
+	// after a reset.  publishing its floor would let the WAL discard records
+	// needed by the new state.
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
-	if r.fenced.Load() ||
-		r.needsCatchup.Load() ||
+	if r.needsCatchup.Load() ||
 		r.installing.Load() ||
+		(r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load()) ||
 		r.UnhealthyError() != nil ||
 		!r.walRegistered.Load() ||
 		r.stageGen.Load() != snapStageGen ||
@@ -216,8 +224,9 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 			map[uint32]uint64{r.shardID: effFloor},
 			map[uint32]uint64{r.shardID: walResetGen},
 			func(_ uint32, lsn uint64) (uint64, bool) {
-				if r.closed.Load() || r.closing.Load() || r.fenced.Load() || r.needsCatchup.Load() ||
+				if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() ||
 					r.installing.Load() || r.UnhealthyError() != nil || r.resetting.Load() ||
+					(r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load()) ||
 					r.stageGen.Load() != snapStageGen || r.resetGen.Load() != snapResetGen {
 					return 0, false
 				}

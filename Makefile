@@ -163,6 +163,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"QueueCatchupReplay.cfg:QueueCatchupReplay.tla:-lncheck final" \
 		"StuckFenceEscalation.cfg:StuckFenceEscalation.tla" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_FencedReplayForever.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
 		"RaftMembership_JoinWithFreshID.cfg:RaftMembership.tla" \
 		"RaftMembership_JoinWithExistingID.cfg:RaftMembership.tla" \
@@ -223,6 +224,7 @@ statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more tha
 		"SharedWALReclaim_IfFollowerFenceEnds.cfg:SharedWALReclaim.tla" \
 		"SharedWALReclaim_FencedFollowerEscalation.cfg:SharedWALReclaim.tla" \
 		"SharedWALReclaim_ShrinkStuckInSyncFollower.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_FormerPrimaryEscalation.cfg:SharedWALReclaim.tla" \
 		"CatchupSession_WritePacing.cfg:CatchupSession.tla:-deadlock -lncheck final" \
 		"CatchupSession_PaceOnReplayBudgetExpiry.cfg:CatchupSession.tla:-deadlock -lncheck final" \
 		"CatchupSession_WritesKeepUpWithReplay.cfg:CatchupSession.tla:-deadlock -lncheck final" \
@@ -282,6 +284,7 @@ statestore-tla-shard: ## Model-check the shared shard runtime TLA+ specs (ShardC
 		"ShardCommit_Liveness.cfg:ShardCommit.tla" \
 		"ShardApply.cfg:ShardApply.tla" \
 		"ShardApply_Liveness.cfg:ShardApply.tla" \
+		"ShardApply_PrimaryPreCommit.cfg:ShardApply.tla" \
 		"ShardApplyPause.cfg:ShardApplyPause.tla" \
 		"ShardInstall.cfg:ShardInstall.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \

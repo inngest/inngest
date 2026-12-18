@@ -29,7 +29,9 @@ import (
 )
 
 // TestNeedsCatchupKVAndIdemDoNotPinSharedWAL verifies
-//   - A merely fenced healthy shard keeps its WAL floor pinned.
+//   - A fenced healthy shard with A == C moves its WAL floor to C+1.  a durable
+//     record above its commit point keeps the floor there and pins the
+//     segments from that record on.
 //   - A shard explicitly latched needsCatchup releases its shared WAL floor via
 //     walCoord.ForgetShard on ReclaimWAL so sealed WAL segments shared with
 //     healthy shards reclaim cleanly.
@@ -93,14 +95,36 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 		require.Greater(t, w.Stats().SealedSegments, 1, "expected multiple sealed WAL segments")
 
 		// 1. Healthy shard 2 that is merely fenced (NOT needsCatchup) MUST NOT be forgotten.
+		// it receives a record whose commit never arrives.  a fenced shard
+		// with A == C moves its WAL floor to C+1, which is that record, so
+		// the segments from the record on stay.
 		kv2.SetFenced(true)
+		pending := appendUncommittedRecord(t, w, kv2, 2)
+		require.Equal(t, kv2.CommittedLSN()+1, pending)
+		for i := range 25 {
+			val[0] = byte(i)
+			k1 := kvstore.Key{Kind: kvstore.KindValue}
+			k1.NSLen = uint8(copy(k1.NS[:], "ns"))
+			k1.NameLen = uint8(copy(k1.Name[:], fmt.Sprintf("s1-after-%03d", i)))
+			require.NoError(t, kv1.WithTable(func(tbl *kvengine.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: val})
+				return setErr
+			}))
+		}
+		require.NoError(t, w.Flush())
 		require.NoError(t, kv1.ReclaimWAL())
 		require.NoError(t, kv2.ReclaimWAL())
 		require.False(t, w.IsShardForgotten(2), "merely fenced healthy kv shard must not be forgotten")
-		_, reg := coord.EffectiveSafeLSN(2)
+		safe, reg := coord.EffectiveSafeLSN(2)
 		require.True(t, reg, "merely fenced healthy kv shard must remain registered")
+		require.Equal(t, pending, safe, "fenced kv shard must move its WAL floor to the record above its commit point")
 
+		// the segments before the record go.  the segment with the record and
+		// every later segment stay.
+		_, err = coord.Reclaim(0)
+		require.NoError(t, err)
 		segsBefore := w.Stats().SealedSegments
+		require.Greater(t, segsBefore, 1, "fenced kv shard must keep the segments from its record on")
 		reclaimedWhileFenced, err := coord.Reclaim(0)
 		require.NoError(t, err)
 		require.Equal(t, 0, reclaimedWhileFenced, "fenced healthy shard without needsCatchup must keep shared segments pinned")
@@ -205,13 +229,31 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 		require.Greater(t, w.Stats().SealedSegments, 1)
 
 		// 1. Merely fenced healthy shard 11 must NOT be forgotten.
+		// it receives a record whose commit never arrives.  a fenced shard
+		// with A == C moves its WAL floor to C+1, which is that record, so
+		// the segments from the record on stay.
 		_, _, _, err = idem2.Fence()
 		require.NoError(t, err)
+		pending := appendUncommittedRecord(t, w, idem2, 11)
+		require.Equal(t, idem2.CommittedLSN()+1, pending)
+		for i := range 80 {
+			_, _, err := idem1.Claim(ctx, "acct-1", fmt.Sprintf("k1-after-%04d-padding-for-wal-rotation", i), ulid.MustNew(uint64(2000+i), nil), time.Hour)
+			require.NoError(t, err)
+		}
+		require.NoError(t, w.Flush())
 		require.NoError(t, idem1.ReclaimWAL())
 		require.NoError(t, idem2.ReclaimWAL())
 		require.False(t, w.IsShardForgotten(11), "merely fenced healthy idem shard must not be forgotten")
+		safe, registered := coord.EffectiveSafeLSN(11)
+		require.True(t, registered)
+		require.Equal(t, pending, safe, "fenced idem shard must move its WAL floor to the record above its commit point")
 
+		// the segments before the record go.  the segment with the record and
+		// every later segment stay.
+		_, err = coord.Reclaim(0)
+		require.NoError(t, err)
 		segsBefore := w.Stats().SealedSegments
+		require.Greater(t, segsBefore, 1, "fenced idem shard must keep the segments from its record on")
 		reclaimedFenced, err := coord.Reclaim(0)
 		require.NoError(t, err)
 		require.Equal(t, 0, reclaimedFenced)
