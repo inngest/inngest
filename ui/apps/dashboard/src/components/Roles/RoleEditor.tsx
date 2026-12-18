@@ -12,6 +12,8 @@ import {
 } from '@/components/OAuth/permissionSelection';
 import { PermissionSummary } from '@/components/Settings/PermissionSummary';
 
+import { describeAdditions, describeRoleGroup } from './rolePermissions';
+
 export type Role = { id: string; name: string; grants: string[] };
 export type Change = {
   method: 'PUT' | 'POST' | 'DELETE';
@@ -95,10 +97,8 @@ export function RoleEditor({
           </span>
         </div>
         <p className="text-subtle text-sm">
-          Everyone can open the dashboard and choose an environment. Run access
-          includes payloads and traces. Custom roles can’t view keys or manage
-          roles. Insights requires read access to Events and Runs. App health
-          checks require Apps write access.
+          Everyone can open the dashboard and choose an environment. Custom
+          roles can’t view keys or manage roles. Write includes read access.
         </p>
         {needsReads && (
           <p role="alert" className="text-error text-sm">
@@ -108,8 +108,8 @@ export function RoleEditor({
         {expanded.length > 0 && (
           <div className="text-subtle text-sm">
             <p>
-              New permissions are available for the selected resources. Renaming
-              alone keeps existing access.
+              This role has fewer permissions than the levels shown below.
+              Renaming it keeps its current access.
             </p>
             <label className="mt-2 flex items-start gap-2">
               <input
@@ -119,13 +119,18 @@ export function RoleEditor({
                 onChange={(e) => setAcceptAdditions(e.target.checked)}
               />
               <span className="break-words">
-                Include {expanded.join(', ')} when saving.
+                Also allow members to {describeAdditions(expanded)}.
               </span>
             </label>
           </div>
         )}
         <PermissionPicker
           groups={groups}
+          describe={
+            groups.some((g) => g.resource === 'replays')
+              ? undefined
+              : describeRoleGroup
+          }
           levels={levels}
           onChange={(nextLevels) => {
             setLevels(nextLevels);
