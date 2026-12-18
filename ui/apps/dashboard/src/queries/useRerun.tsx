@@ -6,6 +6,7 @@ import { useMutation } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
+import { RerunDocument } from '@/gql/graphql';
 import { pathCreator } from '@/utils/urls';
 
 const mutation = graphql(`
@@ -22,20 +23,21 @@ const mutation = graphql(`
 export const useRerun = () => {
   const env = useEnvironment();
   const [, mutate] = useMutation(mutation);
+  const [, rerunByID] = useMutation(RerunDocument);
 
   async function rerun({ fnID, runID }: RerunPayload): Promise<RerunResult> {
     try {
-      if (!fnID || !runID) {
-        throw new Error('envID, fnID, and runID are required');
-      }
+      if (!runID) throw new Error('A run ID is required');
 
-      const { data, error } = await mutate({
-        environmentID: env.id,
-        functionID: fnID,
-        functionRunID: runID,
-      });
-
-      const newRunID = data?.retryWorkflowRun?.id;
+      const { data, error } = fnID
+        ? await mutate({
+            environmentID: env.id,
+            functionID: fnID,
+            functionRunID: runID,
+          })
+        : await rerunByID({ envID: env.id, runID, fromStep: null });
+      const newRunID =
+        data && ('rerun' in data ? data.rerun : data.retryWorkflowRun?.id);
       return {
         error,
         data: { newRunID },

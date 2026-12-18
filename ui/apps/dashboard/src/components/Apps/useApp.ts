@@ -5,15 +5,16 @@ import {
 } from '@inngest/components/utils/appsParser';
 
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const query = graphql(`
-  query App($envID: ID!, $externalAppID: String!) {
+  query App($envID: ID!, $externalAppID: String!, $includeFunctions: Boolean!) {
     environment: workspace(id: $envID) {
       app: appByExternalID(externalID: $externalAppID) {
         id
         externalID
-        functions {
+        functions @include(if: $includeFunctions) {
           id
           name
           slug
@@ -68,10 +69,14 @@ export const useApp = ({
   envID: string;
   externalAppID: string;
 }) => {
+  const includeFunctions = useCanQuery(
+    'functions:read:list',
+    'functions:read:get',
+  );
   const res = useGraphQLQuery({
     pollIntervalInMilliseconds: 10_000,
     query,
-    variables: { envID, externalAppID },
+    variables: { envID, externalAppID, includeFunctions },
   });
 
   if (res.data) {

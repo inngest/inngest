@@ -253,29 +253,31 @@ export function FunctionConfiguration({
     <div className="border-subtle flex h-full flex-col overflow-hidden overflow-y-auto border-l-[0.5px]">
       {header}
       <ConfigurationCategory title="Overview">
-        <ConfigurationSection title="App">
-          <ConfigurationBlock
-            icon={<AppsIcon className="h-5 w-5" />}
-            mainContent={inngestFunction.app.name}
-            subContent={
-              deployCreatedAt ? <Time format="relative" value={new Date(deployCreatedAt)} /> : ''
-            }
-            rightElement={
-              getAppLink ? (
-                <RiArrowRightSLine className="h-5 w-5" />
-              ) : (
-                <Button
-                  label="Go to apps"
-                  href="/apps"
-                  appearance="ghost"
-                  icon={<RiArrowRightUpLine />}
-                  iconSide="right"
-                />
-              )
-            }
-            href={getAppLink ? getAppLink() : undefined}
-          />
-        </ConfigurationSection>
+        {inngestFunction.app && (
+          <ConfigurationSection title="App">
+            <ConfigurationBlock
+              icon={<AppsIcon className="h-5 w-5" />}
+              mainContent={inngestFunction.app.name}
+              subContent={
+                deployCreatedAt ? <Time format="relative" value={new Date(deployCreatedAt)} /> : ''
+              }
+              rightElement={
+                getAppLink ? (
+                  <RiArrowRightSLine className="h-5 w-5" />
+                ) : (
+                  <Button
+                    label="Go to apps"
+                    href="/apps"
+                    appearance="ghost"
+                    icon={<RiArrowRightUpLine />}
+                    iconSide="right"
+                  />
+                )
+              }
+              href={getAppLink ? getAppLink() : undefined}
+            />
+          </ConfigurationSection>
+        )}
 
         <ConfigurationSection title="Triggers">
           {triggers?.map((trigger) => {

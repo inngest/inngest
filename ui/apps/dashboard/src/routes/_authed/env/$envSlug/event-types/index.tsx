@@ -14,6 +14,7 @@ import {
   useEventTypes,
 } from '@/components/EventTypes/useEventTypes';
 import SendEventButton from '@/components/Events/SendEventButton';
+import { useCanQuery } from '@/queries/usePermissions';
 import { pathCreator } from '@/utils/urls';
 
 export const Route = createFileRoute('/_authed/env/$envSlug/event-types/')({
@@ -40,7 +41,8 @@ function EventTypesComponent() {
         }),
     };
   }, [envSlug]);
-  const getEventTypes = useEventTypes();
+  const includeFunctions = useCanQuery('functions:read:list');
+  const getEventTypes = useEventTypes(includeFunctions);
   const getEventTypeVolume = useEventTypeVolume();
 
   return (
@@ -58,6 +60,7 @@ function EventTypesComponent() {
       <ClientOnly>
         <EventTypesTable
           key={envSlug}
+          includeFunctions={includeFunctions}
           pathCreator={internalPathCreator}
           getEventTypes={getEventTypes}
           getEventTypeVolume={getEventTypeVolume}

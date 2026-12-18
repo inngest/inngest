@@ -5,10 +5,11 @@ import { useClient } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 
 // prettier-ignore
 const query = graphql(`
-  query GetEventTypesV2($envID: ID!, $cursor: String, $archived: Boolean, $nameSearch: String) {
+  query GetEventTypesV2($envID: ID!, $cursor: String, $archived: Boolean, $nameSearch: String, $includeFunctions: Boolean!) {
     environment: workspace(id: $envID) {
       eventTypesV2(
         after: $cursor
@@ -18,7 +19,7 @@ const query = graphql(`
         edges {
           node {
             name
-            functions {
+            functions @include(if: $includeFunctions) {
               edges {
                 node {
                   id
@@ -46,7 +47,7 @@ type QueryVariables = {
   cursor: string | null;
 };
 
-export function useEventTypes() {
+export function useEventTypes(includeFunctions: boolean) {
   const envID = useEnvironment().id;
   const client = useClient();
   return useCallback(
@@ -59,6 +60,7 @@ export function useEventTypes() {
             archived,
             cursor,
             nameSearch,
+            includeFunctions,
           },
           { requestPolicy: 'network-only' },
         )
@@ -75,7 +77,7 @@ export function useEventTypes() {
       const eventTypesData = result.data.environment.eventTypesV2;
       const events = eventTypesData.edges.map(({ node }) => ({
         name: node.name,
-        functions: node.functions.edges.map((f) => f.node),
+        functions: node.functions?.edges.map((f) => f.node) ?? [],
         archived,
       }));
 
@@ -84,7 +86,7 @@ export function useEventTypes() {
         pageInfo: eventTypesData.pageInfo,
       };
     },
-    [client, envID],
+    [client, envID, includeFunctions],
   );
 }
 
@@ -163,11 +165,11 @@ export function useEventTypeVolume() {
 
 // prettier-ignore
 const eventTypeQuery = graphql(`
-  query GetEventType($envID: ID!, $eventName: String!) {
+  query GetEventType($envID: ID!, $eventName: String!, $includeFunctions: Boolean!) {
     environment: workspace(id: $envID) {
       eventType(name: $eventName) {
         name
-        functions {
+        functions @include(if: $includeFunctions) {
           edges {
             node {
               id
@@ -182,14 +184,15 @@ const eventTypeQuery = graphql(`
 `);
 
 export function useEventType({ eventName }: { eventName: string }) {
+  const includeFunctions = useCanQuery('functions:read:list');
   const envID = useEnvironment().id;
   const client = useClient();
 
   return useQuery({
-    queryKey: ['event-type', envID, eventName],
+    queryKey: ['event-type', envID, eventName, includeFunctions],
     queryFn: async () => {
       const result = await client
-        .query(eventTypeQuery, { envID, eventName })
+        .query(eventTypeQuery, { envID, eventName, includeFunctions })
         .toPromise();
 
       if (result.error) {
@@ -204,7 +207,7 @@ export function useEventType({ eventName }: { eventName: string }) {
 
       return {
         ...eventType,
-        functions: eventType.functions.edges.map(({ node }) => node),
+        functions: eventType.functions?.edges.map(({ node }) => node),
       };
     },
   });

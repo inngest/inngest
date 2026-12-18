@@ -27,6 +27,7 @@ function AppPage() {
   const { externalID, envSlug } = Route.useParams();
   const navigate = useNavigate();
   const canReadWorkers = useCanQuery('workers:read:list');
+  const canReadSyncs = useCanQuery('apps:read:list_syncs');
   const getWorkerCount = useWorkersCount();
 
   const env = useEnvironment();
@@ -76,6 +77,7 @@ function AppPage() {
               })
             }
             label="See all syncs"
+            disabled={!canReadSyncs}
           />
         </div>
 
@@ -106,19 +108,25 @@ function AppPage() {
           <WorkersSection appID={appRes.data.id} />
         )}
 
-        <div>
-          <h4 className="text-subtle mb-4 text-xl">
-            Functions ({appRes.data.functions.length})
-          </h4>
-          <FunctionList
-            envSlug={envSlug}
-            functions={appRes.data.functions}
-            pathCreator={{
-              function: pathCreator.function,
-              eventType: pathCreator.eventType,
-            }}
-          />
-        </div>
+        {appRes.data.functions ? (
+          <div>
+            <h4 className="text-subtle mb-4 text-xl">
+              Functions ({appRes.data.functions.length})
+            </h4>
+            <FunctionList
+              envSlug={envSlug}
+              functions={appRes.data.functions}
+              pathCreator={{
+                function: pathCreator.function,
+                eventType: pathCreator.eventType,
+              }}
+            />
+          </div>
+        ) : (
+          <p className="text-subtle text-sm">
+            You need access to functions to see this list.
+          </p>
+        )}
       </div>
     </div>
   );

@@ -22,12 +22,14 @@ import EventTypesStatusFilter from './EventTypesStatusFilter';
 import { useColumns } from './columns';
 
 export function EventTypesTable({
+  includeFunctions = true,
   getEventTypes,
   getEventTypeVolume,
   pathCreator,
   emptyActions,
   eventTypeActions,
 }: {
+  includeFunctions?: boolean;
   emptyActions: React.ReactNode;
   eventTypeActions: (props: Row<EventType>) => React.ReactElement;
   pathCreator: {
@@ -50,7 +52,9 @@ export function EventTypesTable({
   }) => Promise<Pick<EventType, 'volume' | 'name'>>;
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, eventTypeActions, getEventTypeVolume });
+  const columns = useColumns({ pathCreator, eventTypeActions, getEventTypeVolume }).filter(
+    (column) => includeFunctions || column.id !== 'functions'
+  );
   const [sorting] = useState<SortingState>([
     {
       id: 'name',
@@ -114,7 +118,7 @@ export function EventTypesTable({
     refetch,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ['event-types', { orderBy, archived, nameSearch }],
+    queryKey: ['event-types', { orderBy, archived, nameSearch, includeFunctions }],
     queryFn: ({ pageParam }: { pageParam: string | null }) =>
       getEventTypes({ orderBy, cursor: pageParam, archived, nameSearch }),
     refetchOnWindowFocus: false,

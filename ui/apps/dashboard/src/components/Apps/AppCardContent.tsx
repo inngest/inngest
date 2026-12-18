@@ -60,6 +60,20 @@ const getAppCardContent = ({
       </Link>
     ) : null;
 
+  if (!app.functions) {
+    return {
+      appKind,
+      status,
+      footerHeaderTitle,
+      footerHeaderSecondaryCTA,
+      footerContent: (
+        <p className="text-subtle">
+          You need access to functions to see this list.
+        </p>
+      ),
+    };
+  }
+
   const footerContent =
     app.functionCount === 0 ? (
       <>

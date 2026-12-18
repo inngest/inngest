@@ -32,16 +32,6 @@ const query = graphql(`
       sdkLanguage
       sdkVersion
       status
-      removedFunctions: removedFunctions {
-        id
-        name
-        slug
-      }
-      syncedFunctions: deployedFunctions {
-        id
-        name
-        slug
-      }
       url
       vercelDeploymentID
       vercelDeploymentURL

@@ -247,6 +247,7 @@ export function useInfraDashboardData(timeRange: TimeRangeOption) {
     pause: !access.functions,
     variables: {
       appIDs: null,
+      includeApp: access.functions,
       archived: false,
       environmentID: env.id,
       page: 1,

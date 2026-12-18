@@ -12,6 +12,7 @@ import { useEnvironment } from '@/components/Environments/environment-context';
 type GetRunLinkageQueryVariables = {
   envID: string;
   runID: string;
+  includeFunction: boolean;
 };
 
 type GetRunLinkageQuery = {
@@ -28,7 +29,7 @@ const query: TypedDocumentNode<
   GetRunLinkageQuery,
   GetRunLinkageQueryVariables
 > = gql`
-  query GetRunLinkage($envID: ID!, $runID: String!) {
+  query GetRunLinkage($envID: ID!, $runID: String!, $includeFunction: Boolean!) {
     workspace(id: $envID) {
       run(runID: $runID) {
         defers {
@@ -39,7 +40,7 @@ const query: TypedDocumentNode<
         }
         deferredFrom {
           runID
-          function {
+          function @include(if: $includeFunction) {
             name
             slug
           }
@@ -57,7 +58,7 @@ const query: TypedDocumentNode<
     userlandDeferID
     fnSlug
     status
-    function {
+    function @include(if: $includeFunction) {
       name
       slug
     }
@@ -73,9 +74,16 @@ export function useGetRunLinkage() {
   const client = useClient();
 
   return useCallback(
-    async ({ runID }: GetRunLinkagePayload): Promise<GetRunLinkageResult> => {
+    async ({
+      runID,
+      includeFunction,
+    }: GetRunLinkagePayload): Promise<GetRunLinkageResult> => {
       const result = await client
-        .query(query, { envID, runID }, { requestPolicy: 'network-only' })
+        .query(
+          query,
+          { envID, runID, includeFunction },
+          { requestPolicy: 'network-only' },
+        )
         .toPromise();
 
       if (result.error) {
