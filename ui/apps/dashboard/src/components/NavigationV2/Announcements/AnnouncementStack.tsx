@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 
+import { trackingReadyEvent } from '@/utils/tracking';
 import AnnouncementCard from './AnnouncementCard';
 import { useAnnouncements } from './useAnnouncements';
 
@@ -48,14 +49,25 @@ export default function AnnouncementStack({
   }, [announcements.length, activeIndex]);
 
   // Count each card that surfaces to the front as a view (deduped per session
-  // inside trackView). Skip while collapsed or pre-hydration — nothing is shown.
+  // inside trackView). Skip while hidden or before hydration.
   const frontId =
     announcements.length > 0
       ? announcements[activeIndex % announcements.length]?.id
       : undefined;
   useEffect(() => {
     if (collapsed || !isReady || !frontId) return;
-    trackView(frontId);
+    // Match the breakpoint where SideBarV2 hides the announcement stack.
+    const hidden = window.matchMedia('(max-height: 720px)');
+    const recordView = () => {
+      if (!hidden.matches) trackView(frontId);
+    };
+    window.addEventListener(trackingReadyEvent, recordView);
+    hidden.addEventListener('change', recordView);
+    recordView();
+    return () => {
+      window.removeEventListener(trackingReadyEvent, recordView);
+      hidden.removeEventListener('change', recordView);
+    };
   }, [collapsed, isReady, frontId, trackView]);
 
   // Hidden when collapsed, before hydration, or once everything is dismissed.
@@ -76,10 +88,8 @@ export default function AnnouncementStack({
     .filter(({ depth }) => depth < MAX_VISIBLE);
 
   return (
-    // Fixed height = one card (h-[192px] content + border ≈ 194px; padding is
-    // now inside the content) plus headroom for the peeking cards fanned above
-    // it. Keep in sync with CARD_CONTENT_HEIGHT_CLASS in AnnouncementCard.
-    <div className="relative mb-3 h-[228px]">
+    // One card plus headroom for the cards peeking above it.
+    <div className="relative mb-3 h-[238px]">
       <AnimatePresence initial={false}>
         {stack.map(({ announcement, index, depth }) => {
           const target = DEPTH_STYLES[Math.min(depth, DEPTH_STYLES.length - 1)];
@@ -116,7 +126,9 @@ export default function AnnouncementStack({
                 isFront={isFront}
                 onDismiss={isFront ? () => dismiss(announcement.id) : undefined}
                 onCtaClick={
-                  isFront ? () => trackClick(announcement.id) : undefined
+                  isFront
+                    ? (cta) => trackClick(announcement.id, cta)
+                    : undefined
                 }
               />
             </motion.div>

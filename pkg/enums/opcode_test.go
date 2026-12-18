@@ -7,20 +7,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestOpcodeLoopReturn(t *testing.T) {
-	require.Equal(t, "LoopReturn", OpcodeLoopReturn.String())
+func TestOpcodeObjectReturn(t *testing.T) {
+	require.Equal(t, "ObjectReturn", OpcodeObjectReturn.String())
 
-	parsed, err := OpcodeString("LoopReturn")
+	parsed, err := OpcodeString("ObjectReturn")
 	require.NoError(t, err)
-	require.Equal(t, OpcodeLoopReturn, parsed)
+	require.Equal(t, OpcodeObjectReturn, parsed)
 
-	byt, err := json.Marshal(OpcodeLoopReturn)
+	byt, err := json.Marshal(OpcodeObjectReturn)
 	require.NoError(t, err)
-	require.Equal(t, `"LoopReturn"`, string(byt))
+	require.Equal(t, `"ObjectReturn"`, string(byt))
 
 	var op Opcode
 	require.NoError(t, json.Unmarshal(byt, &op))
-	require.Equal(t, OpcodeLoopReturn, op)
+	require.Equal(t, OpcodeObjectReturn, op)
 
-	require.False(t, OpcodeIsSync(OpcodeLoopReturn))
+	require.False(t, OpcodeIsSync(OpcodeObjectReturn))
 }

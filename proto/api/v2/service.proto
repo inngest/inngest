@@ -993,7 +993,7 @@ service V2 {
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Update webhook"
-      description: "Updates a webhook's name or transform. Omitted fields are left unchanged."
+      description: "Updates a webhook's name, transform, or response. Omitted fields are left unchanged."
       tags: "Webhooks"
       parameters: {
         headers: {
@@ -1449,7 +1449,7 @@ service V2 {
     option (authz) = { require_authz: true permission: "images:write:create" };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create a build"
-      description: "Upload one linux/amd64 docker-save tar or tar.gz to upload_url in a PUT request with every header in upload_headers, then commit the upload to start conversion. Requires image-build access."
+      description: "Build and docker save one linux/amd64 image locally. All image fields are required: tag (tag only, e.g. local), architecture (amd64), uploadSizeBytes (archive byte count), and uploadSha256 (archive SHA256, 64 lowercase hex characters without a prefix). Example: {\"name\":\"python-tools\",\"tag\":\"local\",\"architecture\":\"amd64\",\"uploadSizeBytes\":123,\"uploadSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}. Use the actual size and hash of your archive. PUT the tar or tar.gz to uploadUrl with every uploadHeaders entry and Content-Length equal to uploadSizeBytes; allow enough time for large uploads. After the PUT succeeds, call commit_build with name and data.id, then poll get_build until ready or failed. Requires image-build access."
       tags: "Builds" tags: "Beta"
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
@@ -1496,7 +1496,7 @@ service V2 {
     option (authz) = { require_authz: true permission: "images:write:create" };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Create a deploy"
-      description: "Provide config from the selected apps entry in inngest.toml with exactly one of serve or connect. Memory defaults to 2048 MiB, CPU to 1 vCPU, and connect replicas to 1. Serve path defaults to /api/inngest and an omitted port is discovered from the image's exposed ports at launch. Omitted serve_config settings use node defaults. Upload one linux/amd64 docker-save tar or tar.gz to upload_url in a PUT request with every header in upload_headers, then commit the upload to build a function artifact. Runtime ENV, ENTRYPOINT, and CMD come from the image. Requires image-build access."
+      description: "Build and docker save one linux/amd64 image locally. All image fields are required: tag (tag only, e.g. local), architecture (amd64), uploadSizeBytes (archive byte count), and uploadSha256 (archive SHA256, 64 lowercase hex characters without a prefix). Provide config from the selected apps entry in inngest.toml with exactly one of serve or connect. Example: {\"name\":\"hello-compute\",\"tag\":\"local\",\"architecture\":\"amd64\",\"uploadSizeBytes\":123,\"uploadSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"config\":{\"serve\":{\"port\":8080,\"path\":\"/api/inngest\"}}}. Use the actual size and hash of your archive. Memory defaults to 2048 MiB, CPU to 1 vCPU, and connect replicas to 1. Serve path defaults to /api/inngest and an omitted port is discovered from the image's exposed ports at launch. Omitted serve_config settings use node defaults. PUT the tar or tar.gz to uploadUrl with every uploadHeaders entry and Content-Length equal to uploadSizeBytes; allow enough time for large uploads. After the PUT succeeds, call commit_deploy with name and data.id, then poll get_deploy until ready or failed. Ready means the artifact is published; for serve apps, also wait for data.sync.status to be synced, or inspect a failed sync before invoking a function. Runtime ENV, ENTRYPOINT, and CMD come from the image. Requires image-build access."
       tags: "Deploys" tags: "Beta"
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
@@ -3352,36 +3352,36 @@ service V2 {
     };
   }
 
-  rpc GetLoopInbox(GetLoopInboxRequest) returns (GetLoopInboxResponse) {
+  rpc GetObjectInbox(GetObjectInboxRequest) returns (GetObjectInboxResponse) {
     option (google.api.http) = {
-      get: "/execution/runs/{run_id}/loop/inboxes/{inbox}"
+      get: "/execution/runs/{run_id}/object/inboxes/{inbox}"
     };
     option (authz) = {
       require_authz: true
       permission: "runs:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get loop inbox events"
+      summary: "Get object inbox events"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the unread events from a loop inbox for a run.  Only events that were in the inbox at the run's first request are returned."
+      description: "Fetches the unread events from an object inbox for a run.  Only events that were in the inbox at the run's first request are returned."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
 
-  rpc GetLoopState(GetLoopStateRequest) returns (GetLoopStateResponse) {
+  rpc GetObjectState(GetObjectStateRequest) returns (GetObjectStateResponse) {
     option (google.api.http) = {
-      get: "/apps/{app_id}/functions/{function_id}/loop"
+      get: "/apps/{app_id}/functions/{function_id}/object"
     };
     option (authz) = {
       require_authz: true
       permission: "functions:read:get"
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Get loop state"
+      summary: "Get object state"
       tags: "Execution"
       tags: "Beta"
-      description: "Fetches the committed state of the instance of a loop function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
+      description: "Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since."
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -4214,8 +4214,8 @@ message CreateWebhookRequest {
   ];
   optional string response = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Optional inline JS function which is called to respond to GET requests"
-      example: "\"function respond(body, headers) { return { status: 200, headers: {}, body: JSON.parse(body)?.challenge } };\""
+      description: "Optional inline JS function which is called to respond to GET and POST requests"
+      example: "\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\""
     }
   ];
   optional EventFilter event_filter = 4 [
@@ -4285,6 +4285,12 @@ message UpdateWebhookRequest {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "New inline JS transform function for incoming events"
       example: "\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\""
+    }
+  ];
+  optional string response = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "New inline JS response function for GET and POST requests. Pass an empty string to remove the custom response."
+      example: "\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\""
     }
   ];
 }
@@ -5677,11 +5683,11 @@ message FeedbackData {
   ];
 }
 
-message GetLoopInboxRequest {
+message GetObjectInboxRequest {
   string run_id = 1 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "ULID of the loop run"
+      description: "ULID of the object run"
     }
   ];
   string inbox = 2 [
@@ -5697,10 +5703,10 @@ message GetLoopInboxRequest {
   ];
 }
 
-message LoopInboxEvent {
+message ObjectInboxEvent {
   string id = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Internal ULID of the event in the inbox, echoed back in LoopReturn.Read"
+      description: "Internal ULID of the event in the inbox, echoed back in ObjectReturn.Read"
     }
   ];
   google.protobuf.Struct event = 2 [
@@ -5710,12 +5716,12 @@ message LoopInboxEvent {
   ];
 }
 
-message GetLoopInboxResponse {
-  repeated LoopInboxEvent data = 1;
+message GetObjectInboxResponse {
+  repeated ObjectInboxEvent data = 1;
   ResponseMetadata metadata = 2;
 }
 
-message GetLoopStateRequest {
+message GetObjectStateRequest {
   string app_id = 1 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -5725,13 +5731,13 @@ message GetLoopStateRequest {
   string function_id = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "User-defined ID of the loop function"
+      description: "User-defined ID of the object function"
     }
   ];
   string key = 3 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Key of the loop instance"
+      description: "Key of the object instance"
     }
   ];
   optional string version = 4 [
@@ -5741,12 +5747,12 @@ message GetLoopStateRequest {
   ];
   optional string scope = 5 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Scope of the loop instance, for a loop function that sets a scope expression. Leave it out for an unscoped loop"
+      description: "Scope of the object instance, for an object function that sets a scope expression. Leave it out for an unscoped object"
     }
   ];
 }
 
-message LoopState {
+message ObjectState {
   google.protobuf.Value state = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Committed state of the instance. Null when there is none, and left out when unchanged is true"
@@ -5764,7 +5770,7 @@ message LoopState {
   ];
 }
 
-message GetLoopStateResponse {
-  LoopState data = 1;
+message GetObjectStateResponse {
+  ObjectState data = 1;
   ResponseMetadata metadata = 2;
 }

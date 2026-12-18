@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
+	authcmd "github.com/inngest/inngest/cmd/auth"
 	"github.com/inngest/inngest/cmd/compute/internal/docker"
+	cliauth "github.com/inngest/inngest/cmd/internal/auth"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/urfave/cli/v3"
 )
@@ -41,7 +44,13 @@ Run ` + "`inngest deploy example-config`" + ` for a commented example.
 Arguments after -- go to docker build for every app, as in
 ` + "`inngest image build`" + `, such as ` + "`inngest deploy web worker -- --build-arg VERSION=1`" + `.
 
-Log in with ` + "`inngest login`" + ` first.  INNGEST_ENV selects the environment.`,
+Without a login, it opens your browser to log in first, and then deploys.
+Without a terminal, log in with ` + "`inngest login`" + ` first.  INNGEST_ENV
+selects the environment.
+
+Before the first deploy, Inngest verifies the account once.  inngest deploy
+checks this before it builds, opens the verify page, and continues once the
+account is verified.  Without a terminal, it prints the link and stops.`,
 		Commands: []*cli.Command{
 			{
 				Name:  "example-config",
@@ -100,8 +109,17 @@ func deployAppCommand(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	api, err := newClient(ctx)
+	// a person at a terminal logs in here.  without one, such as in CI, the
+	// device flow would wait minutes for nobody, so it fails instead.
+	var login func(context.Context) error
+	if isTerminal(stdin, stdout) {
+		login = func(ctx context.Context) error { return authcmd.ComputeLogin(ctx, stdout) }
+	}
+	api, err := newClient(ctx, login)
 	if err != nil {
+		return err
+	}
+	if err := checkAccess(ctx, stdout, api, isTerminal(stdin, stdout)); err != nil {
 		return err
 	}
 	if len(names) == 1 {
@@ -129,6 +147,76 @@ func deployAppCommand(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("%d of %d apps failed to deploy: %s", len(failed), len(names), strings.Join(failed, ", "))
 	}
 	return nil
+}
+
+// openBrowser is replaced in tests.
+var openBrowser = cliauth.OpenBrowser
+
+// checkAccess asks the API whether the account can deploy before anything is
+// built, since listing deploys checks the same access as creating one.  an
+// account that has not been verified yet is sent to the verify page.  at a
+// terminal, checkAccess opens the page and waits until the account is
+// verified, so the deploy goes on; otherwise it returns the link.
+func checkAccess(ctx context.Context, stdout io.Writer, api *client, wait bool) error {
+	err := api.listDeploys(ctx)
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.code != "verification_required" {
+		return err
+	}
+	link := verifyLink(apiErr.msg)
+	if link == "" {
+		return err
+	}
+	if !wait {
+		return fmt.Errorf(`this account needs a one-time check before its first deploy: Inngest verifies a US mobile number and a US credit or debit card to prevent abuse.  It takes about a minute, and verifying doesn't charge your card.
+Verify at %s, then run inngest deploy again`, link)
+	}
+
+	fmt.Fprintf(stdout, `This account needs a one-time check before its first deploy.
+To prevent abuse, Inngest verifies a US mobile number and a US credit or debit card.
+It takes about a minute, and verifying doesn't charge your card.
+
+Opening %s
+Waiting for you to finish.  The deploy continues after that, or press Ctrl+C to stop.
+`, link)
+	_ = openBrowser(link)
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+		err := api.listDeploys(ctx)
+		if errors.As(err, &apiErr) && apiErr.code == "verification_required" {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "\nThe account is verified.  Continuing the deploy.\n\n")
+		return nil
+	}
+}
+
+// verifyLink returns the link at the end of a verification_required message,
+// marked as coming from the CLI so the verify page tells the person to go
+// back to the terminal.  it returns "" when the message ends without a link.
+func verifyLink(msg string) string {
+	fields := strings.Fields(msg)
+	if len(fields) == 0 {
+		return ""
+	}
+	u, err := url.Parse(fields[len(fields)-1])
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return ""
+	}
+	q := u.Query()
+	q.Set("source", "cli")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 var errNoAppsFile = errors.New(appsFile + ` not found in the current directory.  inngest deploy reads the apps to deploy from it.

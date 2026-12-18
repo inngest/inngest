@@ -620,10 +620,10 @@ func TestDuplicateCronExpressionRejected(t *testing.T) {
 	require.ErrorContains(t, err, "duplicate cron expression")
 }
 
-func TestLoopJSON(t *testing.T) {
+func TestObjectJSON(t *testing.T) {
 	t.Run("round trip stores durations as strings", func(t *testing.T) {
-		in := Loop{
-			Kind:    "loop",
+		in := Object{
+			Kind:    "object",
 			Key:     "event.data.id",
 			Tick:    30 * time.Second,
 			IdleTTL: 90 * time.Minute,
@@ -635,13 +635,13 @@ func TestLoopJSON(t *testing.T) {
 		require.Contains(t, string(byt), `"idle_ttl":"1h30m"`)
 		require.NotContains(t, string(byt), "30000000000")
 
-		out := Loop{}
+		out := Object{}
 		require.NoError(t, json.Unmarshal(byt, &out))
 		require.Equal(t, in, out)
 	})
 
 	t.Run("zero durations are omitted and empty strings read back as defaults", func(t *testing.T) {
-		in := Loop{
+		in := Object{
 			Kind: "fsm",
 			Key:  "event.data.id",
 		}
@@ -650,32 +650,32 @@ func TestLoopJSON(t *testing.T) {
 		require.NotContains(t, string(byt), "tick")
 		require.NotContains(t, string(byt), "idle_ttl")
 
-		out := Loop{}
+		out := Object{}
 		require.NoError(t, json.Unmarshal([]byte(`{"kind":"fsm","key":"event.data.id","tick":"","idle_ttl":""}`), &out))
-		require.Equal(t, Loop{
+		require.Equal(t, Object{
 			Kind:    "fsm",
 			Key:     "event.data.id",
-			IdleTTL: consts.DefaultLoopIdleTTL,
+			IdleTTL: consts.DefaultObjectIdleTTL,
 		}, out)
 	})
 
 	t.Run("missing idle_ttl reads back as the default", func(t *testing.T) {
-		out := Loop{
+		out := Object{
 			IdleTTL: time.Hour,
 		}
-		require.NoError(t, json.Unmarshal([]byte(`{"kind":"loop","key":"event.data.id","tick":"30s"}`), &out))
-		require.Equal(t, Loop{
-			Kind:    "loop",
+		require.NoError(t, json.Unmarshal([]byte(`{"kind":"object","key":"event.data.id","tick":"30s"}`), &out))
+		require.Equal(t, Object{
+			Kind:    "object",
 			Key:     "event.data.id",
 			Tick:    30 * time.Second,
-			IdleTTL: consts.DefaultLoopIdleTTL,
+			IdleTTL: consts.DefaultObjectIdleTTL,
 		}, out)
 	})
 
 	t.Run("round trips inside a function", func(t *testing.T) {
 		fn := Function{
-			Name: "loop",
-			Loop: &Loop{
+			Name: "object",
+			Object: &Object{
 				Kind:    "agent",
 				Key:     "event.data.id",
 				Tick:    time.Minute,
@@ -684,51 +684,51 @@ func TestLoopJSON(t *testing.T) {
 		}
 		byt, err := json.Marshal(fn)
 		require.NoError(t, err)
-		require.Contains(t, string(byt), `"loop":{"kind":"agent","key":"event.data.id","tick":"1m","idle_ttl":"1h"}`)
+		require.Contains(t, string(byt), `"object":{"kind":"agent","key":"event.data.id","tick":"1m","idle_ttl":"1h"}`)
 
 		out := Function{}
 		require.NoError(t, json.Unmarshal(byt, &out))
-		require.Equal(t, fn.Loop, out.Loop)
+		require.Equal(t, fn.Object, out.Object)
 	})
 
 	t.Run("invalid duration errors", func(t *testing.T) {
-		out := Loop{}
-		err := json.Unmarshal([]byte(`{"kind":"loop","key":"event.data.id","tick":"soon"}`), &out)
+		out := Object{}
+		err := json.Unmarshal([]byte(`{"kind":"object","key":"event.data.id","tick":"soon"}`), &out)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "loop tick")
+		require.Contains(t, err.Error(), "object tick")
 	})
 
 	t.Run("invalid idle_ttl errors", func(t *testing.T) {
-		out := Loop{}
-		err := json.Unmarshal([]byte(`{"kind":"loop","key":"event.data.id","idle_ttl":"later"}`), &out)
+		out := Object{}
+		err := json.Unmarshal([]byte(`{"kind":"object","key":"event.data.id","idle_ttl":"later"}`), &out)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "loop idle_ttl")
+		require.Contains(t, err.Error(), "object idle_ttl")
 	})
 
 	t.Run("numeric tick errors", func(t *testing.T) {
-		out := Loop{}
-		err := json.Unmarshal([]byte(`{"kind":"loop","key":"event.data.id","tick":30}`), &out)
+		out := Object{}
+		err := json.Unmarshal([]byte(`{"kind":"object","key":"event.data.id","tick":30}`), &out)
 		require.Error(t, err)
 	})
 
-	t.Run("null loop decodes to nil", func(t *testing.T) {
+	t.Run("null object decodes to nil", func(t *testing.T) {
 		out := Function{}
-		require.NoError(t, json.Unmarshal([]byte(`{"name":"fn","loop":null}`), &out))
-		require.Nil(t, out.Loop)
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"fn","object":null}`), &out))
+		require.Nil(t, out.Object)
 	})
 }
 
-func TestValidateLoop(t *testing.T) {
+func TestValidateObject(t *testing.T) {
 	ctx := context.Background()
 
-	// base returns a valid loop function.  each case changes one thing.
+	// base returns a valid object function.  each case changes one thing.
 	base := func() Function {
 		return Function{
-			Name: "loop",
+			Name: "object",
 			Triggers: []Trigger{
 				{
 					EventTrigger: &EventTrigger{
-						Event: "loop/start",
+						Event: "object/start",
 					},
 				},
 			},
@@ -739,8 +739,8 @@ func TestValidateLoop(t *testing.T) {
 					URI:  "http://example.com/api/inngest",
 				},
 			},
-			Loop: &Loop{
-				Kind:    "loop",
+			Object: &Object{
+				Kind:    "object",
 				Key:     "event.data.id",
 				Tick:    30 * time.Second,
 				IdleTTL: time.Hour,
@@ -748,15 +748,15 @@ func TestValidateLoop(t *testing.T) {
 		}
 	}
 
-	t.Run("valid loop passes", func(t *testing.T) {
+	t.Run("valid object passes", func(t *testing.T) {
 		f := base()
 		require.NoError(t, f.Validate(ctx))
 	})
 
 	t.Run("every kind passes", func(t *testing.T) {
-		for _, kind := range []string{"loop", "fsm", "agent"} {
+		for _, kind := range []string{"object", "fsm", "agent"} {
 			f := base()
-			f.Loop.Kind = kind
+			f.Object.Kind = kind
 			require.NoError(t, f.Validate(ctx), kind)
 		}
 	})
@@ -778,7 +778,7 @@ func TestValidateLoop(t *testing.T) {
 		f := base()
 		f.Cancel = []Cancel{
 			{
-				Event: "loop/stop",
+				Event: "object/stop",
 			},
 		}
 		require.NoError(t, f.Validate(ctx))
@@ -786,56 +786,56 @@ func TestValidateLoop(t *testing.T) {
 
 	t.Run("missing key", func(t *testing.T) {
 		f := base()
-		f.Loop.Key = ""
+		f.Object.Key = ""
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "A loop key is required")
+		require.Contains(t, err.Error(), "An object key is required")
 	})
 
 	t.Run("invalid key expression", func(t *testing.T) {
 		f := base()
-		f.Loop.Key = "event.data.id ==="
+		f.Object.Key = "event.data.id ==="
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loop key expression is invalid")
+		require.Contains(t, err.Error(), "Object key expression is invalid")
 	})
 
 	t.Run("valid scope expression", func(t *testing.T) {
 		f := base()
-		f.Loop.Scope = "event.data.user_id"
+		f.Object.Scope = "event.data.user_id"
 		require.NoError(t, f.Validate(ctx))
 
-		raw, err := json.Marshal(f.Loop)
+		raw, err := json.Marshal(f.Object)
 		require.NoError(t, err)
-		var out Loop
+		var out Object
 		require.NoError(t, json.Unmarshal(raw, &out))
 		require.Equal(t, "event.data.user_id", out.Scope)
 	})
 
 	t.Run("invalid scope expression", func(t *testing.T) {
 		f := base()
-		f.Loop.Scope = "event.data.user_id ==="
+		f.Object.Scope = "event.data.user_id ==="
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loop scope expression is invalid")
+		require.Contains(t, err.Error(), "Object scope expression is invalid")
 	})
 
 	t.Run("bad kind", func(t *testing.T) {
 		f := base()
-		f.Loop.Kind = "workflow"
+		f.Object.Kind = "workflow"
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "The loop kind of 'workflow' is invalid")
+		require.Contains(t, err.Error(), "The object kind of 'workflow' is invalid")
 	})
 
 	t.Run("negative tick and idle ttl", func(t *testing.T) {
 		f := base()
-		f.Loop.Tick = -time.Second
-		f.Loop.IdleTTL = -time.Second
+		f.Object.Tick = -time.Second
+		f.Object.IdleTTL = -time.Second
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "loop tick")
-		require.Contains(t, err.Error(), "loop idle_ttl")
+		require.Contains(t, err.Error(), "object tick")
+		require.Contains(t, err.Error(), "object idle_ttl")
 	})
 
 	t.Run("idle ttl range", func(t *testing.T) {
@@ -866,25 +866,25 @@ func TestValidateLoop(t *testing.T) {
 		}
 		for _, tt := range tests {
 			f := base()
-			f.Loop.IdleTTL = tt.ttl
+			f.Object.IdleTTL = tt.ttl
 			err := f.Validate(ctx)
 			if tt.ok {
 				require.NoError(t, err, tt.ttl)
 				continue
 			}
 			require.Error(t, err, tt.ttl)
-			require.Contains(t, err.Error(), "The loop idle_ttl of", tt.ttl)
+			require.Contains(t, err.Error(), "The object idle_ttl of", tt.ttl)
 		}
 	})
 
 	t.Run("tick less than one minute below the idle ttl rejected", func(t *testing.T) {
 		for _, tick := range []time.Duration{
-			base().Loop.IdleTTL,
-			base().Loop.IdleTTL - time.Second,
-			base().Loop.IdleTTL - consts.MinLoopTickTTLGap + time.Second,
+			base().Object.IdleTTL,
+			base().Object.IdleTTL - time.Second,
+			base().Object.IdleTTL - consts.MinObjectTickTTLGap + time.Second,
 		} {
 			f := base()
-			f.Loop.Tick = tick
+			f.Object.Tick = tick
 			err := f.Validate(ctx)
 			require.Error(t, err, tick)
 			require.Contains(t, err.Error(), "must be at least 1m0s less than the idle_ttl", tick)
@@ -893,14 +893,14 @@ func TestValidateLoop(t *testing.T) {
 
 	t.Run("tick one minute below the idle ttl passes", func(t *testing.T) {
 		f := base()
-		f.Loop.Tick = f.Loop.IdleTTL - consts.MinLoopTickTTLGap
+		f.Object.Tick = f.Object.IdleTTL - consts.MinObjectTickTTLGap
 		require.NoError(t, f.Validate(ctx))
 	})
 
 	t.Run("longest tick at the shortest idle ttl passes", func(t *testing.T) {
 		f := base()
-		f.Loop.IdleTTL = consts.MinLoopIdleTTL
-		f.Loop.Tick = consts.MinLoopIdleTTL - consts.MinLoopTickTTLGap
+		f.Object.IdleTTL = consts.MinObjectIdleTTL
+		f.Object.Tick = consts.MinObjectIdleTTL - consts.MinObjectTickTTLGap
 		require.NoError(t, f.Validate(ctx))
 	})
 
@@ -914,7 +914,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "A loop cannot run on a sync endpoint")
+		require.Contains(t, err.Error(), "An object cannot run on a sync endpoint")
 	})
 
 	t.Run("async endpoint with driver metadata passes", func(t *testing.T) {
@@ -936,7 +936,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loops and singletons are mutually exclusive")
+		require.Contains(t, err.Error(), "Objects and singletons are mutually exclusive")
 	})
 
 	t.Run("batching rejected", func(t *testing.T) {
@@ -947,7 +947,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loops and batching are mutually exclusive")
+		require.Contains(t, err.Error(), "Objects and batching are mutually exclusive")
 	})
 
 	t.Run("debounce rejected", func(t *testing.T) {
@@ -957,7 +957,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loops and debouncing are mutually exclusive")
+		require.Contains(t, err.Error(), "Objects and debouncing are mutually exclusive")
 	})
 
 	t.Run("function concurrency rejected", func(t *testing.T) {
@@ -971,7 +971,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "A loop cannot set function concurrency")
+		require.Contains(t, err.Error(), "An object cannot set function concurrency")
 	})
 
 	t.Run("keyed step concurrency rejected", func(t *testing.T) {
@@ -987,7 +987,7 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loops and keyed step concurrency limits are mutually exclusive")
+		require.Contains(t, err.Error(), "Objects and keyed step concurrency limits are mutually exclusive")
 	})
 
 	t.Run("keyed legacy concurrency rejected", func(t *testing.T) {
@@ -1003,6 +1003,6 @@ func TestValidateLoop(t *testing.T) {
 		}
 		err := f.Validate(ctx)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Loops and keyed step concurrency limits are mutually exclusive")
+		require.Contains(t, err.Error(), "Objects and keyed step concurrency limits are mutually exclusive")
 	})
 }

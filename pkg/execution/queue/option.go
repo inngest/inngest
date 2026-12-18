@@ -382,7 +382,9 @@ func WithPeekSizeForFunction(mapping map[string]int64) QueueOpt {
 }
 
 // WithScavengePeekSizeForQueue overrides the number of expired jobs recovered
-// per pass for named system queues. Other partitions retain the default limit.
+// per pass for named system queues. A key also applies to queue names it
+// prefixes before a colon, so "cron" covers bucketed partitions like
+// "cron:prod:5". Other partitions retain the default limit.
 func WithScavengePeekSizeForQueue(mapping map[string]int64) QueueOpt {
 	return func(q *QueueOptions) {
 		q.scavengePeekSizes = mapping
@@ -392,6 +394,11 @@ func WithScavengePeekSizeForQueue(mapping map[string]int64) QueueOpt {
 func (o QueueOptions) ScavengePeekSizeForQueue(queueName string) int64 {
 	if limit := o.scavengePeekSizes[queueName]; limit > 0 {
 		return limit
+	}
+	if prefix, _, ok := strings.Cut(queueName, ":"); ok {
+		if limit := o.scavengePeekSizes[prefix]; limit > 0 {
+			return limit
+		}
 	}
 	return ScavengeConcurrencyQueuePeekSize
 }

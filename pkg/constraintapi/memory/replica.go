@@ -158,22 +158,42 @@ func (m *Manager) apply(r *Record) error {
 		}
 		sl.req.Store(0)
 
-	case RecExtend:
+	case RecExtend, RecExtendWithConstraints:
 		sl := m.slab.get(r.Seq)
 		if sl == nil {
 			return nil
 		}
 		reqID := sl.req.Load()
 		rs := m.reqs.get(reqID)
-		if rs == nil || !m.slab.take(r.Seq, sl) {
+		if rs == nil {
 			return nil
 		}
 		set := rs.set.Load()
-		newReqID, _ := m.reqs.clone(rs)
+		updated := set
+		if r.Kind == RecExtendWithConstraints {
+			updated = m.replSets[r.SetID]
+			if updated == nil || set == nil {
+				return fmt.Errorf("lease update references unknown constraint set %d", r.SetID)
+			}
+		}
+		if !m.slab.take(r.Seq, sl) {
+			return nil
+		}
+		newReqID, newReq := m.reqs.clone(rs)
+		newReq.set.Store(updated)
 		if !m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, newReqID) {
 			m.reqs.release(newReqID)
 			if set != nil {
 				set.activeLeases.Add(-1)
+			}
+		} else if updated != set {
+			set.activeLeases.Add(-1)
+			updated.activeLeases.Add(1)
+			for i := range updated.constraints {
+				rc := &updated.constraints[i]
+				if rc.item.Kind == constraintapi.ConstraintKindSemaphore && !hasSemaphoreBucket(set, rc) {
+					m.addCell(&rc.usage, rc.usageKey, rc.weight)
+				}
 			}
 		}
 		if rs.active.Add(-1) == 0 {
@@ -181,7 +201,7 @@ func (m *Manager) apply(r *Record) error {
 		}
 		sl.req.Store(0)
 		if set != nil {
-			m.keepExtend(r, set)
+			m.keepExtend(r, updated)
 		}
 
 	case RecTAT:

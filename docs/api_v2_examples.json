@@ -586,7 +586,7 @@
         "errors": [
           {
             "code": "missing_field",
-            "message": "Name or transform is required"
+            "message": "Name, transform, or response is required"
           }
         ]
       },

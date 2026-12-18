@@ -7,6 +7,7 @@ import {
   ActionButton,
   ErrorMessage,
   Heading,
+  NonUSNote,
   Panel,
   useAction,
   useRefocusAfterPending,
@@ -41,6 +42,14 @@ export function PhoneScreen({
       <Heading step={1} title="Verify your phone">
         Use a US mobile number. VoIP numbers are unsupported.
       </Heading>
+      <div className="border-subtle bg-canvasSubtle rounded-md border p-3">
+        <p className="text-basis text-sm">One-time account check</p>
+        <p className="text-muted mt-0.5 text-xs leading-4">
+          To help prevent abuse, we verify your phone with a text code, then a
+          US-issued credit or debit card. It takes about a minute, and you won’t
+          be charged for verification.
+        </p>
+      </div>
       <form
         noValidate
         className="flex flex-col gap-5"
@@ -109,6 +118,7 @@ export function PhoneScreen({
           </span>
         )}
       </form>
+      <NonUSNote />
     </Panel>
   );
 }

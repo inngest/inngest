@@ -11,7 +11,10 @@ import (
 // older binary cannot read raises it, and the change is registered with the
 // new version.  the Raft leader uses the new version only after every node
 // in the table speaks it.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
+
+// leaseConstraintsProtocol introduces the lease constraints request and WAL record.
+const leaseConstraintsProtocol = 2
 
 // ProtocolRange is the protocol versions one binary speaks.  a zero Min or
 // Max is version 1.

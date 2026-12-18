@@ -240,6 +240,16 @@ message CapacityExtendLeaseResponse {
   bool operation_idempotency_hit = 7;
 }
 
+message AddLeaseConstraintsRequest {
+  CapacityExtendLeaseRequest lease = 1;
+  repeated ConstraintItem constraints = 2;
+}
+
+message AddLeaseConstraintsResponse {
+  CapacityExtendLeaseResponse lease = 1;
+  repeated ConstraintItem exhausted_constraints = 2;
+}
+
 message CapacityReleaseRequest {
   string idempotency_key = 1;
   string account_id = 2;
@@ -309,6 +319,7 @@ service ConstraintAPI {
   rpc Check(CapacityCheckRequest) returns (CapacityCheckResponse);
   rpc Acquire(CapacityAcquireRequest) returns (CapacityAcquireResponse);
   rpc ExtendLease(CapacityExtendLeaseRequest) returns (CapacityExtendLeaseResponse);
+  rpc AddLeaseConstraints(AddLeaseConstraintsRequest) returns (AddLeaseConstraintsResponse);
   rpc Release(CapacityReleaseRequest) returns (CapacityReleaseResponse);
 
   // Semaphore management

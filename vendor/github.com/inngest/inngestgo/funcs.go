@@ -69,8 +69,8 @@ func CreateFunction[T any](
 	if err != nil {
 		return nil, err
 	}
-	if fc.Loop != nil {
-		return nil, errors.New("loop is set, use CreateLoop or CreateFSM")
+	if fc.Object != nil {
+		return nil, errors.New("object is set, use CreateObject or CreateFSM")
 	}
 
 	if fc.Checkpoint == nil {
@@ -148,10 +148,10 @@ func CronTriggerWithJitter(cron string, jitter time.Duration) fn.Trigger {
 //	}
 type SDKFunction[T any] func(ctx context.Context, input Input[T]) (any, error)
 
-// LoopOpts configures a loop or fsm.  Key is a CEL expression over the
+// ObjectOpts configures an object or fsm.  Key is a CEL expression over the
 // event that names the instance.  Initial is the state an instance has
 // before its first commit.
-type LoopOpts[STATE any] struct {
+type ObjectOpts[STATE any] struct {
 	FunctionOpts
 	Key     string
 	Tick    time.Duration
@@ -159,83 +159,83 @@ type LoopOpts[STATE any] struct {
 	Initial STATE
 }
 
-// LoopFunction is a loop or fsm handler.  the handler mutates the state
+// ObjectFunction is an object or fsm handler.  the handler mutates the state
 // through the pointer.  a nil return commits that state.  an error return
 // commits nothing.  a new pointer assigned to the parameter is lost.
-type LoopFunction[STATE any, EVENT any] func(ctx context.Context, input LoopInput[EVENT], state *STATE) error
+type ObjectFunction[STATE any, EVENT any] func(ctx context.Context, input ObjectInput[EVENT], state *STATE) error
 
-// CreateLoop creates a loop function which can be registered within a handler.
+// CreateObject creates an object function which can be registered within a handler.
 // opts.Key picks the instance.  each run gets the instance state as the
 // handler's third argument and the handler mutates it through the pointer.
 // a nil return commits that state.  an error return commits nothing.  a
 // new pointer assigned to the parameter is lost.
-func CreateLoop[STATE any, EVENT any](
+func CreateObject[STATE any, EVENT any](
 	c Client,
-	opts LoopOpts[STATE],
+	opts ObjectOpts[STATE],
 	trigger fn.Triggerable,
-	f LoopFunction[STATE, EVENT],
+	f ObjectFunction[STATE, EVENT],
 ) (ServableFunction, error) {
-	return createLoop(c, fn.LoopKindLoop, opts, trigger, f)
+	return createObject(c, fn.ObjectKindObject, opts, trigger, f)
 }
 
 // CreateFSM creates an fsm function which can be registered within a
-// handler.  an fsm is a loop that cannot subscribe to events.  the handler
+// handler.  an fsm is an object that cannot subscribe to events.  the handler
 // mutates the state through the pointer.  a nil return commits that state.
 // an error return commits nothing.  a new pointer assigned to the
 // parameter is lost.
 func CreateFSM[STATE any, EVENT any](
 	c Client,
-	opts LoopOpts[STATE],
+	opts ObjectOpts[STATE],
 	trigger fn.Triggerable,
-	f LoopFunction[STATE, EVENT],
+	f ObjectFunction[STATE, EVENT],
 ) (ServableFunction, error) {
-	return createLoop(c, fn.LoopKindFSM, opts, trigger, f)
+	return createObject(c, fn.ObjectKindFSM, opts, trigger, f)
 }
 
-func createLoop[STATE any, EVENT any](
+func createObject[STATE any, EVENT any](
 	c Client,
 	kind string,
-	opts LoopOpts[STATE],
+	opts ObjectOpts[STATE],
 	trigger fn.Triggerable,
-	f LoopFunction[STATE, EVENT],
+	f ObjectFunction[STATE, EVENT],
 ) (ServableFunction, error) {
 	fc := opts.FunctionOpts
 	if err := fc.Validate(); err != nil {
 		return nil, err
 	}
-	if fc.Loop != nil {
-		return nil, errors.New("loop is set on FunctionOpts, set Key, Tick, and IdleTTL on LoopOpts")
+	if fc.Object != nil {
+		return nil, errors.New("object is set on FunctionOpts, set Key, Tick, and IdleTTL on ObjectOpts")
 	}
 	if opts.Key == "" {
-		return nil, errors.New("loop key is required")
+		return nil, errors.New("object key is required")
 	}
 	if opts.Tick < 0 {
-		return nil, errors.New("loop tick must not be negative")
+		return nil, errors.New("object tick must not be negative")
 	}
 	if opts.IdleTTL < 0 {
-		return nil, errors.New("loop idle ttl must not be negative")
+		return nil, errors.New("object idle ttl must not be negative")
 	}
 	if fc.Singleton != nil {
-		return nil, errors.New("loops and singletons are mutually exclusive")
+		return nil, errors.New("objects and singletons are mutually exclusive")
 	}
 	if fc.BatchEvents != nil {
-		return nil, errors.New("loops and batching are mutually exclusive")
+		return nil, errors.New("objects and batching are mutually exclusive")
 	}
 	if fc.Debounce != nil {
-		return nil, errors.New("loops and debouncing are mutually exclusive")
+		return nil, errors.New("objects and debouncing are mutually exclusive")
 	}
 	if fc.Concurrency != nil && len(fc.Concurrency.Fn) > 0 {
-		return nil, errors.New("loops cannot set function concurrency, a loop always runs one input per key")
+		return nil, errors.New("objects cannot set function concurrency, an object always runs one input per key")
 	}
 	if fc.Concurrency != nil {
 		for _, limit := range fc.Concurrency.Step {
 			if limit.Key != nil {
-				return nil, errors.New("loops and keyed step concurrency limits are mutually exclusive")
+				return nil, errors.New("objects and keyed step concurrency limits are mutually exclusive")
 			}
 		}
 	}
 
-	fc.Loop = &fn.Loop{
+	fc.Object = &fn.Object{
 		Kind:    kind,
 		Key:     opts.Key,
 		Tick:    opts.Tick,
@@ -254,17 +254,17 @@ func createLoop[STATE any, EVENT any](
 	// the handler gets a *STATE.  a pointer STATE would give it a double
 	// pointer and a nil Initial that marshals to null.
 	if reflect.TypeFor[STATE]().Kind() == reflect.Pointer {
-		return nil, errors.New("STATE must not be a pointer type, use CreateLoop[State, Event] with the value type")
+		return nil, errors.New("STATE must not be a pointer type, use CreateObject[State, Event] with the value type")
 	}
 
 	// marshal the pointer so a pointer receiver MarshalJSON on STATE is
 	// used, which matches the form the handler returns from *STATE.
 	initial, err := json.Marshal(&opts.Initial)
 	if err != nil {
-		return nil, fmt.Errorf("error marshalling initial loop state: %w", err)
+		return nil, fmt.Errorf("error marshalling initial object state: %w", err)
 	}
 	if string(initial) == "null" {
-		return nil, errors.New("Initial marshals to null, set a non-nil Initial value")
+		return nil, errors.New("initial state marshals to null, set a non-nil Initial value")
 	}
 
 	sf := servableFunc{
@@ -293,12 +293,12 @@ type servableFunc struct {
 	fc      FunctionOpts
 	trigger fn.Triggerable
 	f       any
-	// initialState is the marshalled LoopOpts.Initial.  nil for functions
+	// initialState is the marshalled ObjectOpts.Initial.  nil for functions
 	// made with CreateFunction.
 	initialState json.RawMessage
 }
 
-// InitialState returns the state a loop instance has before its first
+// InitialState returns the state an object instance has before its first
 // commit.  it is nil for functions made with CreateFunction.
 func (s servableFunc) InitialState() json.RawMessage {
 	return s.initialState

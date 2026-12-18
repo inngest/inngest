@@ -781,3 +781,7 @@ func TestLedgerErrors(t *testing.T) {
 	defer cancel()
 	require.ErrorIs(t, l.checkExtendable(short, m), context.DeadlineExceeded)
 }
+
+func (*fakeManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

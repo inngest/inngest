@@ -386,6 +386,18 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 	}, nil
 }
 
+func semaphoreConstraintItem(sem constraintapi.Semaphore) constraintapi.ConstraintItem {
+	return constraintapi.ConstraintItem{
+		Kind: constraintapi.ConstraintKindSemaphore,
+		Semaphore: &constraintapi.SemaphoreConstraint{
+			ID:               sem.ID,
+			EvaluatedKeyHash: sem.EvaluatedKeyHash,
+			Weight:           sem.Weight,
+			Release:          sem.Release,
+		},
+	}
+}
+
 // itemConstraintIdempotencyKey keeps repeated acquisitions within one execution
 // attempt idempotent, while a new attempt must consume throttle capacity again.
 // Refill and item leasing must share this key to avoid charging twice at dispatch.
@@ -452,39 +464,6 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		}
 	)
 
-	// A refilled item can wait in the ready queue long enough that its capacity
-	// lease no longer covers the first renewal interval. Refresh a still-active
-	// lease before dispatch so it cannot expire while the step is running but
-	// before ProcessItem's first renewal tick.
-	if item.CapacityLease != nil &&
-		!q.hasReusableCapacityLease(item, now) &&
-		item.CapacityLease.LeaseID.Timestamp().After(now) {
-		currentLease := item.CapacityLease
-		res, err := q.CapacityManager.ExtendLease(ctx, &constraintapi.CapacityExtendLeaseRequest{
-			AccountID:      *shadowPart.AccountID,
-			IdempotencyKey: currentLease.LeaseID.String(),
-			LeaseID:        currentLease.LeaseID,
-			Duration:       QueueLeaseDuration,
-			Source: constraintapi.LeaseSource{
-				Location:          constraintapi.CallerLocationItemLease,
-				Service:           constraintapi.ServiceExecutor,
-				RunProcessingMode: constraintapi.RunProcessingModeBackground,
-			},
-			LeaseIssuedAt: time.UnixMilli(currentLease.IssuedAtMS),
-		})
-		if err != nil {
-			return ItemLeaseConstraintCheckResult{}, fmt.Errorf("could not refresh capacity lease before processing: %w", err)
-		}
-		if res.LeaseID == nil {
-			return ItemLeaseConstraintCheckResult{}, fmt.Errorf("could not refresh capacity lease before processing: lease expired")
-		}
-
-		item.CapacityLease = &CapacityLease{
-			LeaseID:    *res.LeaseID,
-			IssuedAtMS: currentLease.IssuedAtMS,
-		}
-	}
-
 	// Archived Connect apps have no worker capacity, so their app semaphore can
 	// otherwise prevent queue items from ever reaching the executor's archived
 	// workspace check and being dequeued. This bypass is deliberately limited to
@@ -508,7 +487,23 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		ArchivedWorkspaceAppSemaphoreBypassed: bypassAppSemaphore,
 	}
 
-	switch q.hasReusableCapacityLease(item, now) {
+	needsSemaphores := len(item.Data.Semaphores) > 0 &&
+		!q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) &&
+		(!bypassAppSemaphore || hasNonAppSemaphore(item.Data.Semaphores))
+	activeRefillLease := item.CapacityLease != nil && item.CapacityLease.LeaseID.Timestamp().After(now)
+
+	// A refilled item can wait in the ready queue long enough that its capacity
+	// lease no longer covers the first renewal interval. Refresh a still-active
+	// lease before dispatch so it cannot expire while the step is running but
+	// before ProcessItem's first renewal tick.
+	if activeRefillLease && !needsSemaphores && !q.hasReusableCapacityLease(item, now) {
+		if err := q.renewRefillLease(ctx, *shadowPart.AccountID, item); err != nil {
+			return ItemLeaseConstraintCheckResult{}, err
+		}
+	}
+
+	// An expired refill ID can still replay a successful dispatch update.
+	switch q.hasReusableCapacityLease(item, now) || (needsSemaphores && item.CapacityLease != nil) {
 	case true:
 		// in this case, key queues claimed a bunch of constraints up front and we already have some
 		// capacity claimed.
@@ -522,13 +517,53 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			},
 		})
 
-		if len(item.Data.Semaphores) == 0 ||
-			q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) ||
-			(bypassAppSemaphore && !hasNonAppSemaphore(item.Data.Semaphores)) {
-			// backlog lease covers everything, no semaphores — skip Acquire entirely.
+		if !needsSemaphores {
+			// The refill lease already covers all required capacity.
 			span.SetAttributes(attribute.Bool("valid_lease", true))
 			result.CapacityLease = item.CapacityLease
 			return result, nil
+		}
+
+		var additions []constraintapi.ConstraintItem
+		for _, sem := range item.Data.Semaphores {
+			if bypassAppSemaphore && sem.Kind() == constraintapi.SemaphoreKindApp {
+				continue
+			}
+			additions = append(additions, semaphoreConstraintItem(sem))
+		}
+		current := item.CapacityLease
+		res, exhausted, err := q.CapacityManager.AddLeaseConstraints(ctx, &constraintapi.CapacityExtendLeaseRequest{
+			AccountID:      *shadowPart.AccountID,
+			LeaseID:        current.LeaseID,
+			IdempotencyKey: current.LeaseID.String(),
+			Duration:       QueueLeaseDuration,
+			LeaseIssuedAt:  time.UnixMilli(current.IssuedAtMS),
+			Source: constraintapi.LeaseSource{
+				Location:          constraintapi.CallerLocationItemLease,
+				Service:           constraintapi.ServiceExecutor,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		}, additions)
+		switch {
+		case err != nil:
+			return ItemLeaseConstraintCheckResult{}, fmt.Errorf("could not add semaphores to capacity lease: %w", err)
+		case len(exhausted) > 0:
+			result.LimitingConstraint = enums.QueueConstraintSemaphore
+			result.ExhaustedSemaphores = exhaustedSemaphores(exhausted)
+			return result, nil
+		case res.LeaseID != nil && res.LeaseID.Timestamp().After(q.Clock().Now()):
+			lease, err := q.prepareUpdatedCapacityLease(ctx, *shadowPart.AccountID, *res.LeaseID, current.IssuedAtMS)
+			if err != nil {
+				return ItemLeaseConstraintCheckResult{}, err
+			}
+			result.CapacityLease = lease
+			return result, nil
+		default:
+			// The lease disappeared before dispatch. Claim all applicable
+			// constraints with a single fresh acquire.
+			item.CapacityLease = nil
+			constraintItems = constraintItemsFromBacklog(backlog, constraints)
+			config = ConstraintConfigFromConstraints(constraints)
 		}
 	case false:
 		// release expired/near-expiring lease in the background so that capacity
@@ -541,7 +576,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			service.Go(func() {
 				_, err := q.CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
 					AccountID:      *shadowPart.AccountID,
-					IdempotencyKey: idempotencyKey,
+					IdempotencyKey: expiredLease.LeaseID.String(),
 					LeaseID:        expiredLease.LeaseID,
 					Source: constraintapi.LeaseSource{
 						Location:          constraintapi.CallerLocationItemLease,
@@ -570,15 +605,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		if bypassAppSemaphore && sem.Kind() == constraintapi.SemaphoreKindApp {
 			continue
 		}
-		constraintItems = append(constraintItems, constraintapi.ConstraintItem{
-			Kind: constraintapi.ConstraintKindSemaphore,
-			Semaphore: &constraintapi.SemaphoreConstraint{
-				ID:               sem.ID,
-				EvaluatedKeyHash: sem.EvaluatedKeyHash,
-				Weight:           sem.Weight,
-				Release:          sem.Release,
-			},
-		})
+		constraintItems = append(constraintItems, semaphoreConstraintItem(sem))
 		config.Semaphores = append(config.Semaphores, sem)
 	}
 
@@ -657,6 +684,39 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		IssuedAtMS: now.UnixMilli(),
 	}
 	return result, nil
+}
+
+func (q *queueProcessor) prepareUpdatedCapacityLease(ctx context.Context, accountID uuid.UUID, leaseID ulid.ULID, issuedAtMS int64) (*CapacityLease, error) {
+	item := &QueueItem{CapacityLease: &CapacityLease{LeaseID: leaseID, IssuedAtMS: issuedAtMS}}
+	if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+		if err := q.renewRefillLease(ctx, accountID, item); err != nil {
+			return nil, err
+		}
+		if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+			return nil, fmt.Errorf("refreshed capacity lease expires before first renewal")
+		}
+	}
+	return item.CapacityLease, nil
+}
+
+func (q *queueProcessor) renewRefillLease(ctx context.Context, accountID uuid.UUID, item *QueueItem) error {
+	currentLease := item.CapacityLease
+	res, err := q.CapacityManager.ExtendLease(ctx, &constraintapi.CapacityExtendLeaseRequest{
+		AccountID: accountID, IdempotencyKey: currentLease.LeaseID.String(), LeaseID: currentLease.LeaseID,
+		Duration: QueueLeaseDuration, LeaseIssuedAt: time.UnixMilli(currentLease.IssuedAtMS),
+		Source: constraintapi.LeaseSource{
+			Location: constraintapi.CallerLocationItemLease, Service: constraintapi.ServiceExecutor,
+			RunProcessingMode: constraintapi.RunProcessingModeBackground,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("could not refresh capacity lease before processing: %w", err)
+	}
+	if res.LeaseID == nil {
+		return fmt.Errorf("could not refresh capacity lease before processing: lease expired")
+	}
+	item.CapacityLease = &CapacityLease{LeaseID: *res.LeaseID, IssuedAtMS: currentLease.IssuedAtMS}
+	return nil
 }
 
 // exhaustedSemaphores returns the semaphore constraints in the given exhausted

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -394,6 +395,40 @@ func TestHTTPGateway_RunListRoutes(t *testing.T) {
 		require.Contains(t, rec.Body.String(), `unsupported include value \"unknown\"`)
 		runs.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
 	})
+
+	t.Run("rejects non-ULID cursor ID with 400", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: int64(1700000000000000)},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		eventID := ulid.MustParse("01hp1zyb8p2nb5kvm2a6x1h9ae")
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "ListRuns", path: "/api/v2/runs"},
+			{name: "ListFunctionRuns", path: "/api/v2/apps/my-app/functions/test-fn/runs"},
+			{name: "GetEventRuns", path: "/api/v2/events/" + eventID.String() + "/runs"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runs := &mockRunProvider{}
+				handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{Runs: runs}, HTTPHandlerOptions{})
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodGet, tc.path+"?cursor="+url.QueryEscape(sqliCursor), nil)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Cursor is invalid")
+				runs.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+			})
+		}
+	})
 }
 
 func TestHTTPGateway_Rerun(t *testing.T) {
@@ -477,7 +512,7 @@ func TestHTTPGateway_RerunFromStepErrors(t *testing.T) {
 	}{
 		{name: "missing step", stepID: "missing", err: ErrRerunStepNotFound, message: "Step not found in original run"},
 		{name: "ambiguous step", stepID: "duplicate", err: ErrRerunStepAmbiguous, message: "Step name matches multiple steps in original run"},
-		{name: "loop run", stepID: "step", err: ErrLoopRerunFromStep, message: "A loop run cannot be rerun from a step. Rerun the whole run instead"},
+		{name: "object run", stepID: "step", err: ErrObjectRerunFromStep, message: "An object run cannot be rerun from a step. Rerun the whole run instead"},
 	}
 
 	for _, tt := range tests {

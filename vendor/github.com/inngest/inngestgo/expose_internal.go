@@ -105,29 +105,29 @@ type (
 	// function ID, step ID, attempt, etc.
 	InputCtx = fn.InputCtx
 
-	// LoopInput is the read-only input for a loop or fsm run.  Loop says
+	// ObjectInput is the read-only input for an object or fsm run.  Object says
 	// what started it.  the state is the handler's third argument.
-	LoopInput[EVENT any] = fn.LoopInput[EVENT]
+	ObjectInput[EVENT any] = fn.ObjectInput[EVENT]
 
-	// LoopCtx says what started a loop run and which state version it loaded.
-	LoopCtx = fn.LoopCtx
+	// ObjectCtx says what started an object run and which state version it loaded.
+	ObjectCtx = fn.ObjectCtx
 
-	// LoopInputKind names the kinds of input that start a loop run.
-	LoopInputKind = fn.LoopInputKind
+	// ObjectInputKind names the kinds of input that start an object run.
+	ObjectInputKind = fn.ObjectInputKind
 )
 
 const (
-	// LoopInputEvent is a run started by a triggering event.
-	LoopInputEvent = fn.LoopInputEvent
-	// LoopInputSubscription is a run started by an event the instance
-	// subscribed to.  LoopCtx.ID is the subscription id.
-	LoopInputSubscription = fn.LoopInputSubscription
-	// LoopInputWake is a run started by a wake the instance asked for.
-	// LoopCtx.ID is the wake id.
-	LoopInputWake = fn.LoopInputWake
-	// LoopInputTick is a run started by the tick interval in LoopOpts.
-	LoopInputTick = fn.LoopInputTick
-	// LoopInputExpired is a run started after a subscription reached its
-	// ttl and was removed.  LoopCtx.ID is the subscription id.
-	LoopInputExpired = fn.LoopInputExpired
+	// ObjectInputEvent is a run started by a triggering event.
+	ObjectInputEvent = fn.ObjectInputEvent
+	// ObjectInputSubscription is a run started by an event the instance
+	// subscribed to.  ObjectCtx.ID is the subscription id.
+	ObjectInputSubscription = fn.ObjectInputSubscription
+	// ObjectInputWake is a run started by a wake the instance asked for.
+	// ObjectCtx.ID is the wake id.
+	ObjectInputWake = fn.ObjectInputWake
+	// ObjectInputTick is a run started by the tick interval in ObjectOpts.
+	ObjectInputTick = fn.ObjectInputTick
+	// ObjectInputExpired is a run started after a subscription reached its
+	// ttl and was removed.  ObjectCtx.ID is the subscription id.
+	ObjectInputExpired = fn.ObjectInputExpired
 )

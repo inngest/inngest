@@ -8,6 +8,7 @@ type ButtonCopyProps = {
   ariaLabel?: string;
   className?: string;
   iconOnly?: boolean;
+  showIcon?: boolean;
   isCopying: boolean;
   handleCopyClick: (code: string) => void;
   size?: 'small' | 'medium' | 'large';
@@ -22,6 +23,7 @@ export function CopyButton({
   label: copyLabel = 'Copy',
   disabled,
   iconOnly,
+  showIcon,
   isCopying,
   handleCopyClick,
   appearance = 'solid',
@@ -38,7 +40,8 @@ export function CopyButton({
       onClick={code ? () => handleCopyClick(code) : undefined}
       label={iconOnly ? undefined : label}
       appearance={iconOnly ? 'ghost' : isCopying ? 'solid' : appearance}
-      icon={iconOnly && icon}
+      iconSide={!iconOnly && showIcon ? 'left' : undefined}
+      icon={(iconOnly || showIcon) && icon}
       title="Click to copy"
       aria-label={ariaLabel}
     />
