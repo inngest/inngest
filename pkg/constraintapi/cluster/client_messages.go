@@ -26,6 +26,7 @@ const (
 	OpAdjustCapacity
 	OpGetCapacity
 	OpReleaseSemaphore
+	OpAddLeaseConstraints
 )
 
 // SemaphoreArgs are the arguments of one SemaphoreManager call.  Value is
@@ -41,13 +42,14 @@ type SemaphoreArgs struct {
 // Request is one call inside a RequestFrame.  the field for its Op is set
 // and the others are nil.  the commit level travels inside the request.
 type Request struct {
-	ID        uint64
-	Op        Op
-	Acquire   *constraintapi.CapacityAcquireRequest
-	Extend    *constraintapi.CapacityExtendLeaseRequest
-	Release   *constraintapi.CapacityReleaseRequest
-	Check     *constraintapi.CapacityCheckRequest
-	Semaphore *SemaphoreArgs
+	ID               uint64
+	Op               Op
+	Acquire          *constraintapi.CapacityAcquireRequest
+	LeaseConstraints []constraintapi.ConstraintItem
+	Extend           *constraintapi.CapacityExtendLeaseRequest
+	Release          *constraintapi.CapacityReleaseRequest
+	Check            *constraintapi.CapacityCheckRequest
+	Semaphore        *SemaphoreArgs
 }
 
 // account returns the account the request is for.  ok is false when the
@@ -58,7 +60,7 @@ func (r *Request) account() (id uuid.UUID, ok bool) {
 		if r.Acquire != nil {
 			return r.Acquire.AccountID, true
 		}
-	case OpExtend:
+	case OpExtend, OpAddLeaseConstraints:
 		if r.Extend != nil {
 			return r.Extend.AccountID, true
 		}
@@ -97,13 +99,14 @@ type ResponseError struct {
 
 // Response answers the Request with the same ID.  Err is nil on success.
 type Response struct {
-	ID        uint64
-	Err       *ResponseError
-	Acquire   *constraintapi.CapacityAcquireResponse
-	Extend    *constraintapi.CapacityExtendLeaseResponse
-	Release   *constraintapi.CapacityReleaseResponse
-	Check     *constraintapi.CapacityCheckResponse
-	Semaphore *SemaphoreResult
+	ID                        uint64
+	Err                       *ResponseError
+	Acquire                   *constraintapi.CapacityAcquireResponse
+	ExhaustedLeaseConstraints []constraintapi.ConstraintItem
+	Extend                    *constraintapi.CapacityExtendLeaseResponse
+	Release                   *constraintapi.CapacityReleaseResponse
+	Check                     *constraintapi.CapacityCheckResponse
+	Semaphore                 *SemaphoreResult
 }
 
 // RequestFrame is many requests sent as one message.  a client stream
@@ -613,7 +616,7 @@ func appendRequest(dst []byte, q *Request) ([]byte, error) {
 		dst = binary.AppendVarint(dst, int64(a.RequestAttempt))
 		dst = appendTime(dst, a.RequestTime)
 		return dst, nil
-	case OpExtend:
+	case OpExtend, OpAddLeaseConstraints:
 		e := q.Extend
 		dst = append(dst, byte(e.CommitLevel))
 		dst = appendString(dst, e.IdempotencyKey)
@@ -623,6 +626,9 @@ func appendRequest(dst []byte, q *Request) ([]byte, error) {
 		dst = appendSource(dst, e.Source)
 		dst = binary.AppendVarint(dst, int64(e.RequestAttempt))
 		dst = appendTime(dst, e.LeaseIssuedAt)
+		if q.Op == OpAddLeaseConstraints {
+			dst = appendConstraintItems(dst, q.LeaseConstraints)
+		}
 		return dst, nil
 	case OpRelease:
 		rl := q.Release
@@ -704,7 +710,7 @@ func readRequest(r *wireReader, q *Request) {
 		a.RequestAttempt = int(r.varint())
 		a.RequestTime = r.time()
 		q.Acquire = a
-	case OpExtend:
+	case OpExtend, OpAddLeaseConstraints:
 		q.Extend = &constraintapi.CapacityExtendLeaseRequest{
 			CommitLevel:    constraintapi.CommitLevel(r.byte()),
 			IdempotencyKey: r.str(),
@@ -714,6 +720,9 @@ func readRequest(r *wireReader, q *Request) {
 			Source:         r.source(),
 			RequestAttempt: int(r.varint()),
 			LeaseIssuedAt:  r.time(),
+		}
+		if q.Op == OpAddLeaseConstraints {
+			q.LeaseConstraints = r.constraintItems()
 		}
 	case OpRelease:
 		q.Release = &constraintapi.CapacityReleaseRequest{
@@ -757,6 +766,7 @@ const (
 	bodyRelease
 	bodyCheck
 	bodySemaphore
+	bodyExtendConstraints
 )
 
 func encodeResponseFrame(dst []byte, m Message) ([]byte, error) {
@@ -806,7 +816,11 @@ func appendResponse(dst []byte, p *Response) ([]byte, error) {
 		return dst, nil
 	case p.Extend != nil:
 		e := p.Extend
-		dst = append(dst, bodyExtend)
+		body := bodyExtend
+		if len(p.ExhaustedLeaseConstraints) > 0 {
+			body = bodyExtendConstraints
+		}
+		dst = append(dst, body)
 		dst = appendBool(dst, e.LeaseID != nil)
 		if e.LeaseID != nil {
 			dst = append(dst, (*e.LeaseID)[:]...)
@@ -817,6 +831,9 @@ func appendResponse(dst []byte, p *Response) ([]byte, error) {
 		dst = append(dst, e.FunctionID[:]...)
 		dst = appendUsage(dst, e.Usage)
 		dst = appendBool(dst, e.OperationIdempotencyHit)
+		if body == bodyExtendConstraints {
+			dst = appendConstraintItems(dst, p.ExhaustedLeaseConstraints)
+		}
 		return dst, nil
 	case p.Release != nil:
 		rl := p.Release
@@ -906,7 +923,7 @@ func readResponse(r *wireReader, p *Response) {
 		a.OperationIdempotencyHit = r.byte() != 0
 		a.RetryAfter = r.time()
 		p.Acquire = a
-	case bodyExtend:
+	case bodyExtend, bodyExtendConstraints:
 		e := &constraintapi.CapacityExtendLeaseResponse{}
 		if r.byte() != 0 {
 			id := r.ulid()
@@ -919,6 +936,9 @@ func readResponse(r *wireReader, p *Response) {
 		e.Usage = r.usage()
 		e.OperationIdempotencyHit = r.byte() != 0
 		p.Extend = e
+		if kind == bodyExtendConstraints {
+			p.ExhaustedLeaseConstraints = r.constraintItems()
+		}
 	case bodyRelease:
 		p.Release = &constraintapi.CapacityReleaseResponse{
 			AccountID:               r.uuid(),

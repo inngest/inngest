@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@inngest/components/Button';
 import type { ButtonProps } from '@inngest/components/Button/Button';
+import { defaultLinkStyles } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
+import { nonUSAccessHref } from './copy';
 import phone from './assets/phone.svg';
 import card from './assets/card.svg';
 import email from './assets/email.svg';
@@ -86,6 +88,20 @@ export function Heading({
         <div className="text-subtle text-sm leading-5">{children}</div>
       )}
     </div>
+  );
+}
+
+/** Tells people without a US phone or card how to ask for access. */
+export function NonUSNote() {
+  return (
+    <p className="text-muted text-xs leading-4">
+      Outside the US? Verification needs a US mobile number and a US-issued
+      card.{' '}
+      <a href={nonUSAccessHref} className={defaultLinkStyles}>
+        Email us to request access
+      </a>
+      .
+    </p>
   );
 }
 

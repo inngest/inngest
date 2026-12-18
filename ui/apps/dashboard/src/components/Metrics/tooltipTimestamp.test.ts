@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
 
 import { createTooltipTimestamp } from './tooltipTimestamp';
-import { tooltipFormatter } from './utils';
+import { getLineChartOptions, tooltipFormatter } from './utils';
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -50,7 +50,10 @@ describe('tooltip timestamp', () => {
       'Nov',
       'Dec',
     ][date.getUTCMonth()];
-    const utc = `${utcDate.slice(8, 10)} ${utcMonth} ${date.getUTCFullYear()}, ${utcDate.slice(11, 19)}`;
+    const utc = `${utcDate.slice(
+      8,
+      10,
+    )} ${utcMonth} ${date.getUTCFullYear()}, ${utcDate.slice(11, 19)}`;
 
     expect(times[0]?.textContent).toBe(local);
     expect(times[1]?.textContent).toBe(utc);
@@ -135,6 +138,39 @@ describe('tooltip timestamp', () => {
 });
 
 describe('metrics tooltip', () => {
+  it.each([
+    { top: 40, viewport: 800, expectedY: 300, maxHeight: 300 },
+    { top: 410, viewport: 800, expectedY: -300, maxHeight: 300 },
+    { top: 125, viewport: 540, expectedY: -117, maxHeight: 117 },
+  ])(
+    'keeps the newest bucket visible and its tooltip reachable at chart top $top',
+    ({ top, viewport, expectedY, maxHeight }) => {
+      vi.stubGlobal('innerHeight', viewport);
+      const { tooltip } = getLineChartOptions({});
+      if (
+        Array.isArray(tooltip) ||
+        typeof tooltip?.position !== 'function' ||
+        typeof tooltip.appendTo !== 'function'
+      ) {
+        throw new Error('Expected HTML tooltip callbacks');
+      }
+      const chart = document.createElement('div');
+      chart.getBoundingClientRect = () => new DOMRect(0, top, 480, 300);
+      tooltip.appendTo(chart);
+      const panel = document.createElement('div');
+      expect(tooltip.enterable).toBe(true);
+      for (const y of [40, 250]) {
+        expect(
+          tooltip.position([475, y], [], panel, null, {
+            viewSize: [480, 300],
+            contentSize: [240, 300],
+          }),
+        ).toEqual([240, expectedY]);
+      }
+      expect(panel.style.maxHeight).toBe(`${maxHeight}px`);
+    },
+  );
+
   it('renders function names as text rather than HTML', () => {
     const name = '<img src=x onerror=alert(1)> & "quoted"';
     const tooltip = tooltipFormatter([

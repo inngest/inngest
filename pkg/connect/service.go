@@ -445,21 +445,28 @@ func (c *connectGatewaySvc) gc(ctx context.Context) {
 }
 
 func (c *connectGatewaySvc) Run(ctx context.Context) error {
-	c.runCtx = ctx
-
-	addr := fmt.Sprintf(":%d", c.gatewayPublicPort)
-	server := &http.Server{
-		Addr:    addr,
-		Handler: c.gatewayRoutes,
-	}
-
 	grpcAddr := fmt.Sprintf(":%d", c.grpcConfig.Gateway.Port)
 	grpcListener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		c.logger.Error("could not listen for connect gateway grpc", "error", err, "addr", grpcAddr)
 		return fmt.Errorf("could not listen for connect gateway grpc: %w", err)
 	}
-	c.logger.Info("starting connect gateway grpc server", "addr", grpcAddr)
+	defer grpcListener.Close()
+
+	httpAddr := fmt.Sprintf(":%d", c.gatewayPublicPort)
+	httpListener, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		return fmt.Errorf("could not listen for connect gateway api: %w", err)
+	}
+	defer httpListener.Close()
+
+	return c.serve(ctx, httpListener, grpcListener)
+}
+
+func (c *connectGatewaySvc) serve(ctx context.Context, httpListener, grpcListener net.Listener) error {
+	c.runCtx = ctx
+	server := &http.Server{Handler: c.gatewayRoutes}
+	c.logger.Info("starting connect gateway grpc server", "addr", grpcListener.Addr().String())
 
 	go func() {
 		<-ctx.Done()
@@ -484,8 +491,8 @@ func (c *connectGatewaySvc) Run(ctx context.Context) error {
 	eg := errgroup.Group{}
 
 	eg.Go(func() error {
-		c.logger.Info(fmt.Sprintf("starting gateway api at %s", addr))
-		err := server.ListenAndServe()
+		c.logger.Info("starting gateway api", "addr", httpListener.Addr().String())
+		err := server.Serve(httpListener)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}

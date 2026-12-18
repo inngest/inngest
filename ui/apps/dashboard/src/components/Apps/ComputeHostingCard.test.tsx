@@ -81,6 +81,17 @@ it.each(['REQUIRED', 'VERIFIED'])(
   },
 );
 
+it.each([
+  ['REQUIRED', '/verify?account_id=account&source=dashboard'],
+  ['VERIFIED', null],
+])('links a %s account to verification', (status, href) => {
+  mocks.query.mockReturnValue(result(status));
+  render(<Apps />);
+  const verify = screen.queryByRole('link', { name: 'Verify account' });
+  expect(verify?.getAttribute('href') ?? null).toBe(href);
+  expect(guide()).toBeTruthy();
+});
+
 it('hides the card for excluded, failed and mismatched accounts', () => {
   mocks.query.mockReturnValue(result('NOT_ELIGIBLE'));
   const { rerender } = render(<Apps />);

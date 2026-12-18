@@ -23,3 +23,42 @@ function transform(evt, headers = {}, queryParams = {}, raw = "") {
 };
 
 export const defaultTransform = createTransform({});
+
+export const defaultResponse = `// respond runs on GET and POST requests to your webhook URL (max 2 KB).
+// Return { status, headers, body } to customize the HTTP response.
+// Replace "YOUR_VERIFY_TOKEN" with your provider's verification token.
+function respond(body, headers = {}, queryParams = {}, method = "POST") {
+  if (method === "GET") {
+    if (
+      queryParams["hub.mode"]?.[0] === "subscribe" &&
+      queryParams["hub.verify_token"]?.[0] === "YOUR_VERIFY_TOKEN"
+    ) {
+      return {
+        status: 200,
+        headers: { "Content-Type": "text/plain" },
+        body: queryParams["hub.challenge"]?.[0] ?? "",
+      };
+    }
+    return { status: 403, body: "Forbidden" };
+  }
+
+  return {
+    status: 200,
+    headers: { "Content-Type": "text/plain" },
+    body: "OK",
+  };
+}`;
+
+export function mergeIngestKeyMetadata(
+  existing: Record<string, unknown> | null | undefined,
+  key: 'transform' | 'response',
+  value: string | undefined,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = existing ? { ...existing } : {};
+  if (value) {
+    next[key] = value;
+  } else {
+    delete next[key];
+  }
+  return next;
+}
