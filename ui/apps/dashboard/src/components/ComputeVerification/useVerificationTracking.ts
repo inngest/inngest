@@ -8,6 +8,10 @@ import type { EntrySource } from './types';
 /** The verify page's steps, in order, so the funnel shows where people stop. */
 export type VerificationStep =
   | 'opened'
+  | 'started'
+  | 'request_access_clicked'
+  | 'phone_failed'
+  | 'card_viewed'
   | 'code_sent'
   | 'phone_verified'
   | 'card_submitted'

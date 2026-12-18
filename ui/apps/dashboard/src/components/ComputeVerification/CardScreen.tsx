@@ -23,9 +23,7 @@ export function CardScreen({
     <Panel>
       <VerificationSteps phone={state.phone} card={state.card} />
       <Heading step={2} title="Verify a card">
-        Use a US credit or debit card for verification. Verifying doesn’t charge
-        it, and the free plan doesn’t charge it either. On a paid plan it
-        becomes the card we bill. You can change it anytime in Billing.
+        Use a US-issued credit or debit card for verification.
       </Heading>
       <form
         className="flex flex-col gap-5"
@@ -59,6 +57,13 @@ export function CardScreen({
           </div>
           <p className="text-basis text-xl">$0.00</p>
         </div>
+        <p className="text-muted text-xs leading-4">
+          {state.isFreePlan === true
+            ? 'Your card won’t be charged on the free plan.'
+            : state.isFreePlan === false
+              ? 'This card will become your default payment method. You can change it in Billing.'
+              : 'On a paid plan, this becomes your default payment method. You can change it in Billing.'}
+        </p>
         <ActionButton
           type="submit"
           label={action.pending ? 'Verifying card…' : 'Verify card'}
@@ -72,7 +77,7 @@ export function CardScreen({
           </span>
         )}
       </form>
-      <NonUSNote />
+      <NonUSNote cardOnly onRequestAccess={actions.onRequestAccess} />
     </Panel>
   );
 }

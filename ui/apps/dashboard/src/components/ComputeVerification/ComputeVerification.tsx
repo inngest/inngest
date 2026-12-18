@@ -5,6 +5,7 @@ import {
   BlockedScreen,
   CompletionScreen,
   EmailScreen,
+  IntroductionScreen,
   MismatchScreen,
 } from './ContextScreens';
 import { CodeScreen, PhoneScreen } from './PhoneScreens';
@@ -47,7 +48,31 @@ export function ComputeVerification(props: VerificationProps) {
 
 function VerificationContent(props: VerificationProps) {
   const { state, actions } = props;
-  const screen = getVerificationScreen(state);
+  const next = getVerificationScreen(state);
+  const { accountID, profileID } = state.selectedAccount;
+  const startKey = `computeVerification.started:${accountID}:${profileID}`;
+  const [started, setStarted] = useState(() => {
+    try {
+      return localStorage.getItem(startKey) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const screen =
+    next === 'phone' &&
+    !started &&
+    !state.phoneError &&
+    !state.pending &&
+    state.card !== 'complete'
+      ? 'intro'
+      : next;
+  const viewedCard = useRef(false);
+  useEffect(() => {
+    if (screen === 'card' && !viewedCard.current) {
+      viewedCard.current = true;
+      actions.onCardViewed?.();
+    }
+  }, [screen, actions.onCardViewed]);
   const [phone, setPhone] = useState('');
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -63,6 +88,23 @@ function VerificationContent(props: VerificationProps) {
       break;
     case 'email':
       content = <EmailScreen state={state} actions={actions} />;
+      break;
+    case 'intro':
+      content = (
+        <IntroductionScreen
+          companyName={state.selectedAccount.companyName}
+          onRequestAccess={actions.onRequestAccess}
+          onStart={() => {
+            setStarted(true);
+            try {
+              localStorage.setItem(startKey, '1');
+            } catch {
+              // Continue in memory when browser storage is disabled.
+            }
+            actions.onStart?.();
+          }}
+        />
+      );
       break;
     case 'phone':
       content = (
